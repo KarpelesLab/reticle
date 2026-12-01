@@ -127,8 +127,7 @@ class Trace:
         e(lines, tok(SLICE_HDR, (h.slice_type << 20) | (h.idr << 19) | (h.nal_ref_idc << 17)
                      | (pps.entropy_coding_mode << 16) | (pps.constrained_intra_pred << 15)
                      | (pps.transform_8x8_mode << 14) | (pps.weighted_pred << 13)
-                     | (pps.weighted_bipred_idc << 11) | (h.direct_spatial << 10)
-                     | (h.cabac_init_idc << 8) | pps.pps_id),
+                     | (pps.weighted_bipred_idc << 11) | pps.pps_id),
           "SLICE_HDR type %d idr %d nal_ref_idc %d cabac %d" % (
               h.slice_type, h.idr, h.nal_ref_idc, pps.entropy_coding_mode))
         e(lines, tok(SLICE_FIRST, h.first_mb), "SLICE_FIRST %d" % h.first_mb)
@@ -178,7 +177,10 @@ class Trace:
                      | s_bits(pps.second_chroma_qp_index_offset, 8)),
           "SLICE_QP %d chroma offsets %d %d" % (
               h.qp, pps.chroma_qp_index_offset, pps.second_chroma_qp_index_offset))
-        e(lines, tok(SLICE_DBLK, (h.disable_deblocking << 22) | (s_bits(h.alpha_off, 8) << 8)
+        # direct_spatial_mv_pred_flag and cabac_init_idc ride here (section
+        # 1.3 says why); both are 0 where the slice does not carry them.
+        e(lines, tok(SLICE_DBLK, (h.disable_deblocking << 22) | (h.direct_spatial << 21)
+                     | (h.cabac_init_idc << 19) | (s_bits(h.alpha_off, 8) << 8)
                      | s_bits(h.beta_off, 8)),
           "SLICE_DBLK idc %d A %d B %d" % (h.disable_deblocking, h.alpha_off, h.beta_off))
 

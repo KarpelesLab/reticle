@@ -140,6 +140,10 @@ enc idr_32x32_gop3    "$(rot 32x32)"   7 "keyint=3:min-keyint=1:scenecut=0:qp=28
 # crop is avoided on purpose: ffmpeg 6.1.1 does not apply one; it wrote
 # 44-wide frames where the SPS said 42.)
 craft craft_pcm
+# The same with CABAC, which libx264 does not write I_PCM in either: the
+# terminating bin, the alignment, the samples and the engine starting
+# again (9.3.1.2), with contexts beside it that look at an I_PCM neighbour.
+craft craft_cabac_pcm
 craft craft_mmco_poc0
 craft craft_mmco_poc1
 craft craft_mmco_poc2
@@ -153,6 +157,17 @@ profile=main
 enc cabac_i_qp1       "$(noisy 48x32)" 2 "keyint=1:qp=1"
 enc cabac_p_64x48     "$(rot 64x48)"   6 "keyint=60:qp=26:bframes=0:partitions=all:ref=3"
 enc cabac_aq_64x48    "$(noisy 64x48)" 5 "keyint=60:crf=26:aq-mode=2:aq-strength=2:bframes=0"
+# cabac_init_idc 1 and 2 (libx264 writes 0 unless told), and three CABAC
+# slices a picture: the contexts start again at each, and a neighbour in
+# another slice is not available to a ctxIdxInc. These four,
+# high_p8x8_64x48 and the reference of craft_cabac_pcm were made with
+# ffmpeg 9.0.1 and its libx264, not the 6.1.1 of the rest.
+enc cabac_idc1_64x48  "$(rot 64x48)"   3 "keyint=60:qp=30:bframes=0:partitions=all:ref=2:cabac-idc=1"
+enc cabac_idc2_64x48  "$(noisy 64x48)" 3 "keyint=60:qp=40:bframes=0:cabac-idc=2"
+enc cabac_slices_64x48 "$(rot4 64x48)" 4 "keyint=60:qp=28:slices=3:bframes=0:partitions=all:ref=2"
+# Seventeen macroblocks across and two down: the neighbour above comes from
+# a line buffer, and every other CABAC stream here is at most eight wide.
+enc cabac_wide_272x32 "$(rot 272x32)"  2 "keyint=60:qp=28:bframes=0:partitions=all:ref=1"
 enc b_spatial_64x48   "$(rot 64x48)"   8 "keyint=60:qp=26:bframes=2:b-adapt=0:b-pyramid=none:direct=spatial:weightb=0:partitions=all"
 enc b_temporal_64x48  "$(rot 64x48)"   8 "keyint=60:qp=26:bframes=2:b-adapt=0:b-pyramid=none:direct=temporal:weightb=0:partitions=all"
 enc b_pyramid_64x48   "$(rot4 64x48)" 10 "keyint=60:qp=26:bframes=3:b-adapt=0:b-pyramid=normal:direct=auto:weightb=1:partitions=all:ref=3"
@@ -163,6 +178,8 @@ profile=high
 enc high_8x8_64x48    "$(rot4 64x48)"  6 "keyint=60:qp=24:bframes=2:b-adapt=0:8x8dct=1:partitions=all"
 enc high_cqm_64x48    "$(rot4 64x48)"  6 "keyint=60:qp=24:bframes=2:b-adapt=0:8x8dct=1:cqm=jvt:partitions=all"
 enc high_cavlc_64x48  "$(rot4 64x48)"  6 "keyint=60:qp=24:bframes=0:cabac=0:8x8dct=1:partitions=all"
+# The 8x8 transform with CABAC and no B pictures: what h264_parse decodes.
+enc high_p8x8_64x48   "$(rot4 64x48)"  5 "keyint=60:qp=24:bframes=0:8x8dct=1:partitions=all:ref=2"
 enc i8_cabac_128x96   "$(mand 128x96)" 2 "keyint=1:qp=30:8x8dct=1"
 enc i8_cavlc_128x96   "cellauto=s=128x96:r=30,format=yuv420p,boxblur=2" 2 "keyint=1:qp=24:8x8dct=1:cabac=0"
 enc i8_cqm_128x96     "cellauto=s=128x96:r=30,format=yuv420p,boxblur=2" 2 "keyint=1:qp=24:8x8dct=1:cqm=jvt"

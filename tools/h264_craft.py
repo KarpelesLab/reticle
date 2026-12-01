@@ -14,6 +14,12 @@ predicted and no residual (so every mode is DC), P_L0_16x16 macroblocks with
 a chosen ref_idx and mvd and no residual, I_PCM inside P slices, and P_Skip
 runs. With no residual there is no CAVLC to get right here.
 
+The same macroblocks can be written with CABAC (`Stream(cabac=True)`): the
+arithmetic encoder is clause 9.3.4's, and each bin's ctxIdx is derived here
+from 9.3.3.1 for just these macroblock types. That is what makes I_PCM
+under CABAC -- the terminating bin, the alignment, the samples and the
+encoder starting again (9.3.1.2) -- which libx264 does not write either.
+
 Usage: h264_craft.py NAME OUT.264      NAME is one of the STREAMS below
 """
 
@@ -77,6 +83,92 @@ def nal(ref_idc, typ, bw):
     return b"\x00\x00\x00\x01" + bytes([(ref_idc << 5) | typ]) + escape(bw.bytes())
 
 
+class CabacEncoder:
+    """The arithmetic encoder of 9.3.4.2 to 9.3.4.5, writing into a
+    BitWriter, with the context variables of 9.3.1.1."""
+
+    def __init__(self, bw, slice_qp, table):
+        import h264_cabac_tables as CT
+        self.CT = CT
+        self.bw = bw
+        self.state = []
+        self.mps = []
+        qp = min(51, max(0, slice_qp))
+        for (m, n) in CT.CTX_INIT[table][:460]:
+            pre = min(126, max(1, ((m * qp) >> 4) + n))
+            self.state.append(63 - pre if pre <= 63 else pre - 64)
+            self.mps.append(0 if pre <= 63 else 1)
+        self.start()
+
+    def start(self):
+        self.low = 0
+        self.range = 510
+        self.first = True
+        self.outstanding = 0
+
+    def put_bit(self, b):
+        if self.first:
+            self.first = False
+        else:
+            self.bw.u(1, b)
+        while self.outstanding:
+            self.bw.u(1, 1 - b)
+            self.outstanding -= 1
+
+    def renorm(self):
+        while self.range < 256:
+            if self.low < 256:
+                self.put_bit(0)
+            elif self.low >= 512:
+                self.low -= 512
+                self.put_bit(1)
+            else:
+                self.low -= 256
+                self.outstanding += 1
+            self.range <<= 1
+            self.low <<= 1
+
+    def decision(self, ctx, b):
+        s = self.state[ctx]
+        rlps = self.CT.RANGE_LPS[s][(self.range >> 6) & 3]
+        self.range -= rlps
+        if b != self.mps[ctx]:
+            self.low += self.range
+            self.range = rlps
+            if s == 0:
+                self.mps[ctx] = 1 - self.mps[ctx]
+            self.state[ctx] = self.CT.TRANS_LPS[s]
+        else:
+            self.state[ctx] = self.CT.TRANS_MPS[s]
+        self.renorm()
+
+    def bypass(self, b):
+        self.low <<= 1
+        if b:
+            self.low += self.range
+        if self.low >= 1024:
+            self.put_bit(1)
+            self.low -= 1024
+        elif self.low < 512:
+            self.put_bit(0)
+        else:
+            self.low -= 512
+            self.outstanding += 1
+
+    def terminate(self, b):
+        self.range -= 2
+        if b:
+            self.low += self.range
+            # EncodeFlush: its last bit, a one, is rbsp_stop_one_bit at the
+            # end of a slice and the bit before the alignment of I_PCM.
+            self.range = 2
+            self.renorm()
+            self.put_bit((self.low >> 9) & 1)
+            self.bw.u(2, ((self.low >> 7) & 3) | 1)
+        else:
+            self.renorm()
+
+
 class Rng:
     """A fixed linear congruential generator, so the streams are reproducible."""
 
@@ -90,7 +182,9 @@ class Rng:
 
 class Stream:
     def __init__(self, w_mbs, h_mbs, poc_type=2, max_refs=4, log2_fn=4,
-                 log2_poc=6, chroma_qp_offset=0, crop=None, poc_cycle=None):
+                 log2_poc=6, chroma_qp_offset=0, crop=None, poc_cycle=None,
+                 cabac=False):
+        self.cabac = cabac
         self.w = w_mbs
         self.h = h_mbs
         self.poc_type = poc_type
@@ -105,8 +199,12 @@ class Stream:
 
     def headers(self):
         b = BitWriter()
-        b.u(8, 66)          # profile_idc: Baseline
-        b.u(8, 0xC0)        # constraint_set0/1
+        if self.cabac:
+            b.u(8, 77)      # profile_idc: Main
+            b.u(8, 0x40)    # constraint_set1
+        else:
+            b.u(8, 66)      # profile_idc: Baseline
+            b.u(8, 0xC0)    # constraint_set0/1
         b.u(8, 30)          # level 3.0
         b.ue(0)             # seq_parameter_set_id
         b.ue(self.log2_fn - 4)
@@ -138,7 +236,7 @@ class Stream:
         b = BitWriter()
         b.ue(0)             # pic_parameter_set_id
         b.ue(0)             # seq_parameter_set_id
-        b.u(1, 0)           # entropy_coding_mode_flag
+        b.u(1, 1 if self.cabac else 0)   # entropy_coding_mode_flag
         b.u(1, 0)           # bottom_field_pic_order_in_frame_present_flag
         b.ue(0)             # num_slice_groups_minus1
         b.ue(0)             # num_ref_idx_l0_default_active_minus1
@@ -156,7 +254,7 @@ class Stream:
 
     def slice(self, kind, mbs, frame_num, ref_idc=1, idr=False, idr_id=0,
               poc_lsb=0, nref=1, rplm=None, mmco=None, long_term=False,
-              qp=26, dbk=(0, 0, 0), first_mb=0, delta_poc=0):
+              qp=26, dbk=(0, 0, 0), first_mb=0, delta_poc=0, cabac_init_idc=0):
         """kind 'I' or 'P'. mbs: list of macroblocks for addresses first_mb..,
         each ('pcm', rng) / ('i4',) / ('p', ref_idx, mvdx, mvdy) / ('skip',)."""
         b = BitWriter()
@@ -197,11 +295,17 @@ class Stream:
                 b.ue(0)
             else:
                 b.u(1, 0)
+        if self.cabac and kind == "P":
+            b.ue(cabac_init_idc)
         b.se(qp - 26)                    # slice_qp_delta
         b.ue(dbk[0])                     # disable_deblocking_filter_idc
         if dbk[0] != 1:
             b.se(dbk[1])
             b.se(dbk[2])
+        if self.cabac:
+            self.slice_data_cabac(b, kind, mbs, first_mb, nref, qp, cabac_init_idc)
+            self.out += nal(ref_idc, 5 if idr else 1, b)
+            return
         skip = 0
         for m in mbs:
             if m[0] == "skip":
@@ -238,6 +342,109 @@ class Stream:
         self.out += nal(ref_idc, 5 if idr else 1, b)
 
 
+    def slice_data_cabac(self, b, kind, mbs, first_mb, nref, qp, idc):
+        """slice_data() of 7.3.4 with entropy_coding_mode_flag 1, for the
+        macroblocks slice() takes. The ctxIdxInc rules are 9.3.3.1.1's, cut
+        down to what these macroblocks can be: none has a residual, an
+        intra_chroma_pred_mode other than 0 or an mb_qp_delta."""
+        while len(b.bits) % 8:
+            b.bits.append(1)             # cabac_alignment_one_bit
+        enc = CabacEncoder(b, qp, 3 if kind == "I" else idc)
+        done = {}                        # address -> the macroblock
+
+        def nb(addr):
+            a = done.get(addr - 1) if addr % self.w else None
+            return a, done.get(addr - self.w)
+
+        def cbp(m, a, bb):
+            # coded_block_pattern 0: four luma bins, then one chroma bin.
+            # A neighbour inside this macroblock has its bit clear, so its
+            # condTermFlag is 1; one outside is 0 when it is absent or
+            # I_PCM, and 1 otherwise (every pattern here is 0).
+            def cond(n):
+                return 0 if n is None or n[0] == "pcm" else 1
+            for b8 in range(4):
+                ca = 1 if b8 & 1 else cond(a)
+                cb = 1 if b8 & 2 else cond(bb)
+                enc.decision(73 + ca + 2 * cb, 0)
+            enc.decision(77 + sum(w for n, w in ((a, 1), (bb, 2)) if n is not None and n[0] == "pcm"), 0)
+
+        def pcm(m):
+            enc.terminate(1)
+            b.align_zero()               # pcm_alignment_zero_bit
+            for i in range(384):
+                b.u(8, m[1].next(256))
+            enc.start()
+
+        def i4(a, bb):
+            for i in range(16):
+                enc.decision(68, 1)      # prev_intra4x4_pred_mode_flag
+            enc.decision(64, 0)          # intra_chroma_pred_mode: DC
+
+        def mvd(base, v, total):
+            inc = 0 if total < 3 else (1 if total <= 32 else 2)
+            n = min(abs(v), 9)
+            for j in range(n):
+                enc.decision(base + (inc if j == 0 else min(j + 2, 6)), 1)
+            if n < 9:
+                enc.decision(base + (inc if n == 0 else min(n + 2, 6)), 0)
+            else:
+                rest, k = abs(v) - 9, 3
+                while rest >= (1 << k):
+                    enc.bypass(1)
+                    rest -= 1 << k
+                    k += 1
+                enc.bypass(0)
+                while k:
+                    k -= 1
+                    enc.bypass((rest >> k) & 1)
+            if v:
+                enc.bypass(1 if v < 0 else 0)
+
+        for i, m in enumerate(mbs):
+            addr = first_mb + i
+            a, bb = nb(addr)
+            if kind == "P":
+                inc = sum(1 for n in (a, bb) if n is not None and n[0] != "skip")
+                enc.decision(11 + inc, 1 if m[0] == "skip" else 0)
+            if m[0] == "skip":
+                pass
+            elif kind == "I":
+                inc = sum(1 for n in (a, bb) if n is not None and n[0] != "i4")
+                enc.decision(3 + inc, 0 if m[0] == "i4" else 1)
+                if m[0] == "pcm":
+                    pcm(m)
+                else:
+                    i4(a, bb)
+                    cbp(m, a, bb)
+            elif m[0] == "p":
+                _, ref, mx, my = m
+                enc.decision(14, 0)      # P_L0_16x16: 0 0 0
+                enc.decision(15, 0)
+                enc.decision(16, 0)
+                if nref > 1:
+                    inc = sum(w for n, w in ((a, 1), (bb, 2))
+                              if n is not None and n[0] == "p" and n[1] > 0)
+                    for j in range(ref):
+                        enc.decision(54 + (inc if j == 0 else (4 if j == 1 else 5)), 1)
+                    enc.decision(54 + (inc if ref == 0 else (4 if ref == 1 else 5)), 0)
+                for c, base in ((2, 40), (3, 47)):
+                    total = sum(abs(n[c]) for n in (a, bb) if n is not None and n[0] == "p")
+                    mvd(base, m[c], total)
+                cbp(m, a, bb)
+            else:
+                enc.decision(14, 1)      # the intra prefix
+                enc.decision(17, 0 if m[0] == "i4" else 1)
+                if m[0] == "pcm":
+                    pcm(m)
+                else:
+                    i4(a, bb)
+                    cbp(m, a, bb)
+            done[addr] = m
+            enc.terminate(1 if i == len(mbs) - 1 else 0)   # end_of_slice_flag
+        b.align_zero()                   # the flush wrote rbsp_stop_one_bit
+
+
 def all_mbs(s, f):
     return [f(i) for i in range(s.w * s.h)]
 
@@ -252,6 +459,25 @@ def pcm_stream():
     s.slice("I", all_mbs(s, lambda i: ("pcm", r) if i in (0, 3) else ("i4",)), 1, qp=44)
     s.slice("P", [("p", 0, 3, -2), ("pcm", r), ("skip",), ("p", 0, -5, 7)], 2, qp=40)
     s.slice("P", [("pcm", r), ("skip",), ("p", 0, 1, 1), ("pcm", r)], 3, qp=51)
+    return bytes(s.out)
+
+
+def cabac_pcm_stream():
+    """craft_pcm's macroblocks coded with CABAC, and more: I_PCM as the
+    first, a middle and the last macroblock of a slice, beside Intra_4x4
+    and P macroblocks whose contexts look at it, an mvd long enough for the
+    Exp-Golomb suffix (40) and for each ctxIdxInc of its first bin, ref_idx
+    over three references, and cabac_init_idc 0, 1 and 2."""
+    s = Stream(2, 2, max_refs=3, cabac=True)
+    r = Rng(11)
+    s.slice("I", all_mbs(s, lambda i: ("pcm", r)), 0, idr=True, qp=30)
+    s.slice("I", all_mbs(s, lambda i: ("pcm", r) if i in (0, 3) else ("i4",)), 1, qp=44)
+    s.slice("P", [("p", 0, 3, -2), ("pcm", r), ("skip",), ("p", 0, -5, 7)], 2, qp=40)
+    s.slice("P", [("pcm", r), ("skip",), ("p", 1, 1, 1), ("pcm", r)], 3, qp=51, nref=3,
+            cabac_init_idc=1)
+    s.slice("P", [("p", 2, -40, 12), ("p", 1, 2, -1), ("p", 0, 9, 30), ("i4",)], 4, qp=35, nref=3,
+            cabac_init_idc=2)
+    s.slice("P", [("i4",), ("p", 0, 0, 0), ("skip",), ("skip",)], 5, qp=28)
     return bytes(s.out)
 
 
@@ -328,6 +554,7 @@ def dbk2_stream():
 
 STREAMS = {
     "craft_pcm": pcm_stream,
+    "craft_cabac_pcm": cabac_pcm_stream,
     "craft_mmco_poc0": lambda: mmco_stream(0),
     "craft_mmco_poc1": lambda: mmco_stream(1),
     "craft_mmco_poc2": lambda: mmco_stream(2),
