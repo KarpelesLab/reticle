@@ -1,0 +1,579 @@
+# A Super Nintendo compatible console: the plan and the contracts
+
+A console compatible with the Super Nintendo Entertainment System / Super
+Famicom, built from IP packages the way [`examples/nes`](../examples/nes)
+is. This file is the **plan** and the **interface between the packages**:
+what the console divides into, what each piece promises the others, the
+order to build them in, and how each will be shown to be right.
+
+One piece exists: [`ip/cpu/w65c816`](../ip/cpu/w65c816), the processor.
+Everything else on this page is a plan, and is written in the future
+tense on purpose.
+
+```text
+                 ┌──────────────────────── examples/snes: the board ───────────────────────┐
+                 │                                                                          │
+ cartridge ◄────►│  cpu5a22 ─────────── bus A (24-bit) ──────────► work RAM, cartridge      │
+ (ROM, SRAM)     │   ├ w65c816                                                              │
+                 │   ├ clock stretch, multiply/divide, timers                               │
+ controllers ───►│   ├ DMA / HDMA, auto-joypad ── bus B ($21xx) ──► ppu5c77 ──► video       │
+                 │                                     │                                    │
+                 │                                     └─ $2140-$2143 ──► spc700 + sdsp ──► audio
+                 └──────────────────────────────────────────────────────────────────────────┘
+```
+
+## 0. What is checked and what is only quoted
+
+**Every hardware fact in this document is *quoted* unless it carries the
+word *measured*.** Quoted means: it is what public documentation of the
+machine says, nothing in this repository has compared it with anything,
+and a piece of this console that depends on it must find a test that
+measures it before the fact is promoted. The sources:
+
+| Key | What |
+|-----|------|
+| [WDC] | Western Design Center, *W65C816S 8/16-bit Microprocessor* datasheet |
+| [FS] | Martin Korth (nocash), *Fullsnes — Nocash SNES Specs* |
+| [SDW] | the SNESdev Wiki, `snes.nesdev.org` |
+| [ANO] | anomie's SNES documents: `regs.txt`, `timing.txt`, `memmap.txt`, `spc700.txt`, `apudsp.txt` |
+| [DS] | the FPGA and memory vendors' datasheets: Lattice *ECP5 Family Data Sheet*, Xilinx DS180, Winbond W9825G6KH |
+
+**A second caveat, and it is the larger one.** The quotations below were
+written from knowledge of those documents and **none of them was
+re-read while this page was written**. A figure here is therefore a
+quotation *from memory of* a source — good enough to plan with and to
+size memories with, not good enough to build a timing-critical state
+machine from. Whoever implements a section re-reads its sources first
+and corrects this page, leaving the wrong reading visible with its
+reason.
+
+What *is* measured so far is in §6.1: the processor, against 5 080 400
+single-step vectors, bus cycle by bus cycle.
+
+## 1. The legal position
+
+**There is no game here and there will not be.** Every commercial Super
+Nintendo cartridge is copyrighted. None is in this repository, none is
+needed, and no test depends on one. What a 5A22 does with an opcode and
+what the picture unit does with a tile map are publicly documented facts
+about a machine; this is an implementation of them from that
+documentation. **No emulator's source and no other FPGA core's source is
+read** — not for the processor, which is finished, and not for anything
+that follows. Test suites are used as black-box data.
+
+Three pieces of the real machine are somebody's property in a way an
+opcode table is not, and the plan has to say what stands in for each:
+
+- **The sound processor's boot ROM.** The S-SMP has 64 bytes of mask ROM
+  at `$FFC0`–`$FFFF` [FS] that run at reset and implement the upload
+  handshake every game uses to load its sound driver. It is copyrighted
+  firmware and is **not** committed. The plan (§3.7) is a functionally
+  compatible loader **written for this repository from the documented
+  handshake** — what the main processor sees on the four ports — kept in
+  `examples/snes/sw/ipl.s` and assembled by the tests, as the NES demo
+  is. A user who owns the original may supply it as a file instead
+  through a parameter naming a hex file; the default build never needs
+  it. *Which of the two is the default is an open decision (§9).*
+- **The lockout chip (CIC).** The console and every cartridge carry a
+  pair of microcontrollers that hold the console in reset unless they
+  agree. Its program is copyrighted, it does nothing a game can observe,
+  and it is **not implemented**: there is no CIC in this console and no
+  cartridge-side one is expected.
+- **Enhancement chips' firmware.** The DSP-1 family and the ST-01x are
+  NEC µPD77C25-class signal processors with mask ROM programs; those
+  programs are copyrighted. See §3.6: they are out of scope, and if one
+  is ever built, its program is a file the user supplies.
+
+## 2. The packages
+
+| Package | Where | What it is | State |
+|---------|-------|-----------|-------|
+| `w65c816` | `ip/cpu/` | the WDC 65C816 processor core | **built, measured** (§6.1) |
+| `cpu5a22` | `ip/cpu/` | the rest of the Ricoh 5A22: clock stretching, multiply and divide, the H/V timers and NMI, auto-joypad read, DMA and HDMA, the `$42xx` / `$43xx` registers. Instantiates `w65c816` | planned |
+| `ppu5c77` | `ip/video/` | the function of both picture chips (5C77 and 5C78): VRAM, OAM and CGRAM access, backgrounds in modes 0–7, sprites, windows, colour math, mode 7, hi-res and interlace | planned |
+| `spc700` | `ip/cpu/` | the Sony SPC700 processor core alone | planned |
+| `sdsp` | `ip/audio/` | the S-DSP: eight voices, BRR decoding, envelopes, Gaussian interpolation, echo, noise, pitch modulation | planned |
+| `snes_apu` | `ip/audio/` | the audio module: `spc700`, `sdsp`, 64 KiB of RAM, three timers, the four ports, the boot ROM slot | planned |
+| the board | `examples/snes/` | work RAM, the address decoder, the cartridge (LoROM / HiROM, SRAM), controllers, the frame buffer and video output, audio output | planned |
+
+The names follow the library's habit of naming a block after the part
+(`mos6502`, `ppu2c02`, `z80`). `ppu5c77` is one package for two chips
+because the split between them is an accident of 1990 packaging, not an
+interface anybody programs against; the registers are one map.
+
+**`w65c816` is not `mos6502` with more opcodes**, and `mos6502` is not
+touched. The 65C816's emulation mode is close to a 65C02, not to the
+NMOS 6502 that `mos6502` reproduces fault for fault (the indirect `JMP`
+bug, the decimal flags), and the NES and Apple II examples depend on
+those faults.
+
+## 3. The contracts
+
+### 3.1 `w65c816` ⇄ `cpu5a22`: the processor bus
+
+Fixed, because the core exists. One **bus cycle** per rising edge of
+`clk` at which `ce` and `rdy` are both high.
+
+```text
+ce, rdy             in    a cycle ends when both are high
+addr[23:0]          out   bank and address, valid for the whole cycle
+dout[7:0], we       out   a write, valid for the whole cycle
+din[7:0]            in    a read, taken at the edge that ends the cycle
+vda, vpa            out   11 opcode fetch, 01 operand, 10 data, 00 internal
+vp, ml              out   vector pull; read-modify-write in progress
+emu, mf, xf         out   the E, M and X flags
+irq, nmi            in    active high, synchronous; nmi is an edge
+waiting, stopped    out   WAI is waiting; STP has stopped
+```
+
+What the wrapper may rely on, all *measured* (§6.1):
+
+- **The address of an internal cycle is the real one.** The 5A22 chooses
+  each cycle's length from `addr`, `vda` and `vpa` *before* the cycle
+  ends, so the core's address and cycle type are functions of registers
+  only — never of `din`. (The one decode that looks at `din`, the opcode
+  fetch choosing the *next* state, affects only what follows.)
+- An internal cycle transfers nothing: `din` is ignored.
+- In emulation mode a read-modify-write's middle cycle has `we` high with
+  `vda` low — the 6502's write-back. A wrapper that wants it to reach a
+  register honours `we` alone; one that wants the native-mode behaviour
+  everywhere gates writes with `vda`.
+
+What it must **not** rely on: interrupt timing to the cycle. The core
+decides in an instruction's last cycle; the part samples a cycle
+earlier [WDC]. Until a test ROM measures it, `cpu5a22` owns the question
+of when `nmi` and `irq` are presented, and should expect to delay them.
+
+### 3.2 `cpu5a22` ⇄ the board: bus A
+
+`cpu5a22` re-exports the processor bus with the cycle length applied,
+plus what the chip adds:
+
+```text
+clk, rst_n
+mclk_en             in    one pulse per master clock (21.477 MHz), §4
+a_addr[23:0], a_dout[7:0], a_din[7:0]
+a_rd, a_wr          out   strobes: high in the last system clock of an access
+a_valid             out   the cycle is an access, not internal
+hblank, vblank      in    from ppu5c77, with the H and V counters
+h[8:0], v[8:0]      in
+joy_clk, joy_latch  out   the two controller ports' serial lines
+joy1_d[1:0], joy2_d[1:0]  in
+```
+
+The processor's `irq` and `nmi` do not appear: the chip raises them
+itself, from its timers and from the vertical blank.
+
+**Cycle length** [ANO `timing.txt`, SDW "Memory map"], in master clocks:
+
+| Access | Length |
+|--------|--------|
+| internal cycle (`vda` = `vpa` = 0) | 6 |
+| `$00–$3F`/`$80–$BF`: `$0000–$1FFF` (work RAM mirror) | 8 |
+| … `$2000–$3FFF` (bus B and unused) | 6 |
+| … `$4000–$41FF` (the old-style joypad registers) | 12 |
+| … `$4200–$5FFF` (the chip's own registers) | 6 |
+| … `$6000–$7FFF` (cartridge expansion) | 8 |
+| … `$8000–$FFFF`, and all of `$40–$7D` | 8 |
+| `$7E–$7F` (work RAM) | 8 |
+| `$80–$FF` where the same range of `$00–$7D` is ROM | 8, or 6 once `$420D` bit 0 selects fast ROM |
+
+`cpu5a22` implements this by **withholding `ce`**: it counts master
+clocks after an access begins and raises `ce` for one system clock when
+the count for that address is reached. `rdy` is how DMA takes the bus:
+low for as long as a transfer runs.
+
+**Inside the chip** [FS "CPU registers", ANO `regs.txt`]: `$4200`
+interrupt enables; `$4201` the programmable I/O port; `$4202–$4206`
+unsigned 8 × 8 multiply and 16 ÷ 8 divide, results at `$4214–$4217`,
+which take eight and sixteen processor cycles on the part and may be
+read mid-way by a program that wants a partial result; `$4207–$420A` the
+H and V timer compare values; `$420B` DMA enable, `$420C` HDMA enable;
+`$420D` ROM speed; `$4210` NMI flag and chip version, `$4211` IRQ flag,
+`$4212` blanking and auto-joypad status; `$4218–$421F` the auto-joypad
+results; `$43x0–$43xA` eight DMA channels.
+
+**DMA** [FS, ANO]: eight channels, each a control byte (direction, fixed
+or stepping A address, one of eight transfer patterns over one to four
+B registers), a B address, a 24-bit A address and a 16-bit count. A
+general transfer stops the processor, costs 8 master clocks per byte
+plus 8 per channel plus a start-up alignment, and runs channels in
+order. **HDMA** runs the same channels from a table, one entry per
+scanline, in the horizontal blanking of each visible line, with a
+direct and an indirect table form and a repeat flag in the line count.
+
+### 3.3 Bus B: `$2100–$21FF`
+
+Eight address bits and eight data bits, shared by the picture unit
+(`$2100–$213F`), the audio ports (`$2140–$2143`, mirrored through
+`$217F`) and the work RAM's serial access port (`$2180–$2183`). During
+DMA it is driven *together with* bus A — one is read while the other is
+written — which is the reason it is a separate bus at all.
+
+```text
+b_addr[7:0], b_dout[7:0], b_din[7:0], b_rd, b_wr
+```
+
+### 3.4 `ppu5c77`
+
+```text
+clk, rst_n
+dot_en              in    one pulse per dot: every fourth master clock
+b_addr[5:0], b_din[7:0], b_dout[7:0], b_rd, b_wr     registers $2100–$213F
+h[8:0], v[8:0], hblank, vblank, field                 out, to cpu5a22
+pix_valid, pix_x[8:0], pix_y[8:0], pix_rgb[14:0]      out, to the frame buffer
+hires                                                  out: 512 dots this line
+```
+
+Memories the package holds [FS "PPU memory"]: **64 KiB of VRAM** (two
+32 KiB halves, addressed as 32 K words), **544 bytes of OAM** (128
+sprites × 4 bytes, plus 32 bytes of ninth X bits and size bits), **512
+bytes of CGRAM** (256 colours × 15 bits).
+
+The raster [ANO `timing.txt`]: 340 dots of four master clocks to a line,
+with two dots one master clock longer, so **1364 master clocks per
+line**; 262 lines to an NTSC frame and 312 to a PAL one, one line of
+every other non-interlaced NTSC frame being four master clocks short.
+224 visible lines, or 239 with overscan enabled.
+
+Function, in the order §7 builds it: the register file and the three
+memories' access ports with their latches and increment modes; **modes 0
+and 1** (two-bit and four-bit-per-pixel tiled backgrounds, 8 × 8 and
+16 × 16 tiles, 32 × 32 to 64 × 64 maps, scroll, per-tile priority and
+palette and flips); **sprites** (two sizes chosen from eight pairs, 32
+per line and 34 tiles per line with the range-over and time-over flags,
+priority rotation); **main and sub screen** with **colour math** (add or
+subtract, halve, fixed colour, per-layer enables); the two **windows**
+with their four combining logics per layer and the colour window;
+**modes 2, 4 and 6** (offset-per-tile), **mode 3** (eight bits per pixel
+and direct colour), **modes 5 and 6** (hi-res: 512 dots, main and sub
+screen interleaved); **mode 7** (one 128 × 128 map of 8-bit tiles under
+an affine matrix with signed 16-bit coefficients, wrap or
+transparent-outside, EXTBG); **mosaic**; **interlace** and
+pseudo-hi-res; and the multiplier at `$2134–$2136`, which is mode 7's
+own and is exposed to programs.
+
+### 3.5 `snes_apu`: `spc700` + `sdsp`
+
+```text
+clk, rst_n
+aclk_en             in    one pulse per 2.048 MHz: the audio oscillator ÷ 12, §4
+port_addr[1:0], port_din[7:0], port_dout[7:0], port_rd, port_wr   $2140–$2143
+audio_valid, audio_l[15:0], audio_r[15:0]                          32 kHz, signed
+```
+
+The four ports are the only connection to the rest of the console: four
+bytes written by the main processor and read by the sound processor at
+`$F4–$F7`, and four the other way. They cross from the master-clock
+domain to the audio one; on one FPGA clock that is a register, not a
+synchroniser.
+
+**`spc700`** is a processor package like `mos6502`: 16-bit address, 8-bit
+data, one bus cycle per enable — every SPC700 cycle is a bus cycle, the
+part has no cycle without one [ANO `spc700.txt`] — A, X, Y, SP, PC and a
+status byte with a direct-page flag that moves page zero to page one.
+256 opcodes, no undefined ones. It runs at **1.024 MHz**: one cycle per
+two `aclk_en`.
+
+**The module around it** [FS "APU"]: 64 KiB of RAM; **three timers** —
+two counting at 8 kHz and one at 64 kHz, each an 8-bit divider feeding a
+4-bit counter that clears on read; the control register at `$F1` (timer
+enables, port clears, boot ROM enable); the DSP's address and data at
+`$F2`/`$F3`; and the boot ROM overlaid on `$FFC0–$FFFF` while its enable
+bit is set, with writes passing through to the RAM underneath.
+
+**`sdsp`** [ANO `apudsp.txt`, FS "DSP"]: 128 registers; **eight voices**,
+each decoding **BRR** — nine-byte blocks of a header (shift, filter 0–3,
+loop and end flags) and sixteen 4-bit samples through one of four
+second-order filters — and resampling by a 14-bit pitch through a
+**four-point Gaussian interpolation** from a 512-entry table; an
+envelope per voice in **ADSR** or **gain** mode (direct, linear and
+exponential rise and fall, on a shared 30-step rate table and counter);
+**pitch modulation** by the previous voice; a 15-bit LFSR **noise**
+source; per-voice left and right volume, master volume, mute and reset
+flags; and the **echo**: a ring buffer in the sound RAM itself up to
+240 ms long, an eight-tap FIR, feedback and its own volume. One output
+sample every 32 sound-processor cycles — **32 kHz** — produced by a
+fixed 32-step schedule that visits the voices in order; the schedule is
+what a cycle-accurate S-DSP reproduces.
+
+The Gaussian table is 512 numbers the part contains. They are
+*data about* the part, published in every one of the sources above; the
+plan is to generate them from a closed form if one reproduces all 512
+exactly and to commit the table as measured data otherwise, saying
+which. That check has not been done.
+
+### 3.6 The cartridge, and work RAM
+
+**Work RAM**: 128 KiB at `$7E0000–$7FFFFF`, its first 8 KiB mirrored at
+`$0000–$1FFF` of banks `$00–$3F` and `$80–$BF`, and reachable a byte at
+a time through `$2180–$2183` on bus B.
+
+**The cartridge** is a board, not a package, until there are two:
+
+```text
+cart_addr[23:0], cart_din[7:0], cart_dout[7:0], cart_rd, cart_wr
+cart_rom_sel, cart_ram_sel      out, from the mapper
+```
+
+- **LoROM** [SDW "Memory map"]: 32 KiB pages at `$8000–$FFFF` of each
+  bank; address line 15 is dropped, so ROM offset = `{bank[6:0],
+  addr[14:0]}`. Battery RAM at `$70–$7D:$0000–$7FFF`.
+- **HiROM**: 64 KiB pages filling banks `$C0–$FF`, their upper halves
+  mirrored at `$00–$3F:$8000–$FFFF`; offset = `{bank[5:0], addr[15:0]}`.
+  Battery RAM at `$20–$3F:$6000–$7FFF`.
+- The header at ROM offset `$7FC0` (LoROM) or `$FFC0` (HiROM) names the
+  mapping, the sizes and the checksum; the board reads the mapping from
+  a parameter, not from the header, so that a wrong header cannot
+  silently choose.
+- **Out of scope**: ExHiROM and ExLoROM (more than 4 MiB), and every
+  enhancement chip — SA-1, Super FX (GSU), DSP-1/2/3/4, ST-010/011/018,
+  S-DD1, SPC7110, Cx4, OBC-1, S-RTC, the Satellaview and Sufami Turbo
+  adapters, the Super Game Boy. Each is a second processor or a
+  decompressor with its own documentation problem, and several carry
+  copyrighted programs (§1). *Whether any is ever in scope is the
+  owner's decision (§9).*
+
+### 3.7 The sound processor's loader
+
+What the main processor sees [FS "APU boot ROM", SDW]: after reset the
+ports read `$AA`, `$BB`; the main processor writes a destination
+address to ports 2–3, a non-zero byte to port 1 and `$CC` to port 0, and
+waits for port 0 to echo it; then for each byte, the byte to port 1 and
+an incrementing counter to port 0, waiting for the echo; a write to
+port 0 that jumps the counter by two or more with port 1 non-zero
+starts another block at the address in ports 2–3, and with port 1 zero
+jumps to that address.
+
+A loader that does this — written from that description, sixty-four
+bytes or fewer so that it fits the same window — is functionally
+compatible with every program that uses the handshake as documented. It
+is **not** byte-identical, so a program that reads the ROM's bytes, or
+jumps into the middle of it, or depends on the registers it leaves
+behind, will differ. Those dependencies are reported to exist [SDW];
+how many programs have them is not known here.
+
+## 4. Clocking: one FPGA clock, and enables
+
+As in the NES example ("Clocking: one clock for the whole design"),
+there is **one clock** and everything below it is an enable. The real
+machine has two unrelated oscillators:
+
+| Oscillator | Frequency | What it runs |
+|-----------|-----------|--------------|
+| master (NTSC) | 21.477272 MHz = 945/44 MHz [FS] | processor cycles of 6, 8 or 12 master clocks (3.58, 2.68, 1.79 MHz); a dot every 4 (5.37 MHz) |
+| master (PAL) | 21.281370 MHz [FS] | the same ratios |
+| audio | 24.576 MHz ceramic resonator [FS] | ÷ 12 = 2.048 MHz to the sound module; the SPC700 at 1.024 MHz; samples at 32 kHz (÷ 768) |
+
+**The plan**: a system clock of **four times the master clock,
+85.909 MHz**, so that `mclk_en` is every fourth clock exactly and every
+5A22 cycle and every dot is a whole number of system clocks. The
+processor's fastest cycle is then 24 system clocks long, which is what
+makes an SDRAM read inside one access possible. The period is 11.64 ns;
+`w65c816` routes at **10.66 ns** on the XC7A100T at speed grade 2
+(*measured* by the flow's own timing model behind a four-pin harness,
+one seed, not by Vivado and not on a part —
+`ip/cpu/w65c816/README.md`). That is a nanosecond of margin for the
+only piece that exists, so the clock is a plan and not a promise.
+
+`aclk_en` (2.048 MHz) comes from a **phase accumulator** on the same
+clock: add a constant each system clock, pulse on carry. The two
+oscillators of a real console are not locked, so no fixed ratio is
+"right" and an enable that jitters by one system clock (11.6 ns in
+488 ns) is a smaller error than the resonator's own tolerance. The
+increment is a parameter: consoles are reported [SDW] to run their audio
+a little fast of nominal, near 32 040 Hz, and a few programs are
+sensitive to the ratio.
+
+**Video is decoupled by a frame buffer**, as `nes_video.v` does it: the
+picture unit writes 15-bit pixels at its own dot rate and the monitor's
+raster reads them at its own. That costs memory (§5) and buys freedom
+from the 60.0988 Hz / 15.7 kHz timing no monitor accepts. Whether the
+system clock is 85.909 MHz from a PLL with the video clock derived
+separately, or a video-friendly clock with `mclk_en` from a second phase
+accumulator, depends on the board and its PLLs and is **open** (§9); the
+second is easier to build and makes every processor cycle jitter by a
+system clock, which no program can observe but a cycle-exact trace
+comparison can.
+
+## 5. Memory, against the boards this repository targets
+
+What the console needs [FS], before any frame buffer:
+
+| Memory | Size | Notes |
+|--------|------|-------|
+| work RAM | 128 KiB | written every frame; read latency inside one 6-clock cycle |
+| VRAM | 64 KiB | two byte-wide halves, read up to several times per dot by the renderer |
+| sound RAM | 64 KiB | read by the SPC700 and by the DSP in the same sample |
+| OAM, CGRAM | 544 B, 512 B | small enough for anything |
+| cartridge ROM | 256 KiB – 4 MiB | 6 MiB with the extended maps, out of scope |
+| cartridge RAM | 0 – 32 KiB typical | |
+| frame buffer | 256 × 224 × 15 bits = 105 KiB; four times that for hi-res interlace | or line-doubling with two line buffers and no frame buffer |
+
+**256 KiB of RAM before the cartridge.** Against that [DS]:
+
+| Board | Part | Block RAM | Logic | Verdict |
+|-------|------|-----------|-------|---------|
+| Cynthion | ECP5 LFE5U-12F | 32 × 18 Kbit = 72 KiB | 12 k LUT4 | **No.** Not the three RAMs, and the NES does not fit it either. Useful for one thing: `w65c816` and a serial console, as `examples/mos6502_monitor` is — a real part running the core |
+| ULX3S-class | ECP5 LFE5U-45F | 108 × 18 Kbit = 243 KiB | 44 k LUT4 | **Not on block RAM alone**: 13 KiB short of the three RAMs with no ROM and no frame buffer. A ULX3S carries an SDRAM and [`sdram_ctrl`](../ip/memory/sdram_ctrl) targets the ECP5, so it is possible in principle; but this repository's own ECP5 place-and-route knows only the 12F (*measured*: `no Project Trellis part is known for device ecp5-45f-CABGA381`), its 45F package database holds nine pins (`examples/apple2/board/ulx3s.rcf` says so), and the flow would end at a netlist for nextpnr |
+| Basys 3 | XC7A35T | 50 × 36 Kbit = 225 KiB | 20.8 k LUT6 | **No** for the console: 31 KiB short before a ROM, and no external RAM on the board. Yes for milestones 1–3 of §7 with a cut-down work RAM |
+| XC7A100T-FGG484 board | XC7A100T + W9825G6KH | 135 × 36 Kbit = 607 KiB, **plus 32 MiB SDRAM** | 63.4 k LUT6 | **Yes, and the only one.** The three RAMs on block RAM (256 KiB), a frame buffer (105 KiB), and the cartridge ROM in SDRAM |
+
+So **the proposed target is the XC7A100T-FGG484 with its SDRAM**
+(§9 asks the owner to confirm). The split:
+
+- **Block RAM**: work RAM, VRAM, sound RAM, the frame buffer. All are
+  read under timing the console dictates — VRAM several times a dot —
+  and block RAM answers in a clock.
+- **SDRAM, through [`ip/memory/sdram_burst`](../ip/memory/sdram_burst)**:
+  the cartridge ROM and its battery RAM. One client port, single-word
+  bursts (`cmd_len` = 0), sixteen-bit words used as two bytes. A ROM
+  read has the whole of a processor cycle — at least 24 system clocks,
+  279 ns — against the part's 60 ns row cycle [DS], so even a read that
+  has to open a row should fit, issued when the cycle begins and held
+  for `ce`. *That is arithmetic, not a measurement*: the controller was
+  written for 166 MHz and has not been built at this clock, a refresh
+  can land in front of a read and that case has not been worked, and
+  the controller itself has never run on a board (its README says so).
+  So **the full console on hardware depends on a part of the library
+  that is unproved on silicon**. The
+  ROM is loaded into the SDRAM at power-up by something — a UART, an SD
+  card, JTAG — that is also not designed.
+
+The fallback that needs no SDRAM: a ROM of up to about 128 KiB in block
+RAM beside everything else on the XC7A100T. The test ROMs of §6 are
+expected to fit that — their sizes have not been checked — so
+**verification should not have to wait for the SDRAM**; only large
+programs do.
+
+## 6. How each piece is verified
+
+The method is the project's: find what an independent party recorded of
+the real part, compare everything, and say what the comparison cannot
+see. **No suite is committed.** Each is fetched into
+`~/.cache/reticle/<name>/<commit>/` or pointed at by an environment
+variable, the way `RETICLE_TRELLISDB` is found, and a test that does not
+find it **skips, printing why** — so a green gate may have skipped
+them, and a change to one of these packages runs them by hand. The gate
+itself carries small sets written for this repository.
+
+| Piece | Suite | Licence | State |
+|-------|-------|---------|-------|
+| `w65c816` | [SingleStepTests/65816](https://github.com/SingleStepTests/65816): 10 000 cases per opcode per mode, each with every bus cycle | MIT (*checked*: the repository's `LICENCE`) | **run: 5 080 400 of 5 080 400 pass** |
+| `spc700` | [SingleStepTests/spc700](https://github.com/SingleStepTests/spc700): the same shape | MIT (*checked* through GitHub's licence field; the file itself not read) | planned |
+| `cpu5a22`, `ppu5c77` | Peter Lemon's `PeterLemon/SNES` test ROMs: processor instruction tests, PPU feature demos per mode, with source | **no licence file** (*checked*: GitHub reports none). They may be fetched and run; nothing derived from them may be committed, and that includes expected-output images | planned |
+| `cpu5a22` timing | `gilyon/snes-tests` (processor and SPC instruction tests that report on screen) | MIT (*checked* through GitHub's licence field) | planned |
+| `cpu5a22`, `ppu5c77` timing | `undisbeliever/snes-test-roms`: HDMA, IRQ and auto-joypad timing, with source | zlib (*checked* through GitHub's licence field) | planned |
+| `snes_apu` | blargg's SPC and DSP test ROMs (`spc_dsp6`, `spc_smp`, `spc_timer`, `spc_mem_access_times`) | **not checked.** Distributed by their author as archives; the terms have to be read before anything is fetched by a script | planned |
+| `sdsp` | none that is single-step. The DSP's check is a sample-exact comparison of its output against a reference rendering of a `.spc` state written for this repository | — | **no independent oracle identified**; see below |
+
+"*Checked* through GitHub's licence field" means the API was asked on
+1 December 2026 and that is all; the licence text was read only for the
+65816 vectors.
+
+### 6.1 `w65c816`: what was measured
+
+[`tests/w65c816.rs`](../tests/w65c816.rs) runs the RTL in the compiled
+simulator against each case: the registers are loaded, the bus is
+answered from the case's memory, and **every cycle's address, data,
+read/write, VDA, VPA, VPB, E, M, X and MLB** is compared, then the final
+registers and memory. The instruction must end exactly when the case's
+cycles do.
+
+- **512 of 512 files pass completely** — 256 opcodes × 2 modes —
+  **5 080 400 of 5 080 400 cases**, at commit `307c63f5` of the suite.
+- **No case is excused.** The harness makes one accommodation, and it
+  is about the vectors: emulation-mode cases start with a stack pointer
+  whose high byte is not `$01`, which the part cannot hold, and behave
+  exactly as if it were. That is loaded as `$01`.
+- **The suite does not reach everything**, and deliberate faults found
+  where. Thirteen faults were put into the RTL one at a time; eleven
+  are caught by the suite, by between 1 and 10 000 cases of a file.
+  **Two are caught by none of its five million cases**: that the
+  pointer of `(d)` and of `(d),y` wraps inside the direct page in
+  emulation mode when DL = 0. Those two rules are in the core as a
+  reading of [WDC] and of the 6502 it is emulating, are held by
+  hand-written cases in the gate, and are **quoted, not measured**. The
+  neighbouring rule for `(d,x)` is measured by exactly one case in
+  80 000.
+- **Nothing about interrupts, reset, WAI's wake-up, `rdy` or `ce` is
+  measured**: no vector has them. A program in the gate holds them to
+  the datasheet's description.
+
+`ip/cpu/w65c816/README.md` has the per-fault counts and the footprint.
+
+### 6.2 What the later pieces can and cannot be held to
+
+- **`spc700`** has the same quality of oracle as the processor and
+  should be built the same way: harness first, core second.
+- **`cpu5a22`'s arithmetic and registers** can be driven directly in
+  simulation from documented behaviour; that is a reading. Its
+  **timing** — when an IRQ fires relative to a dot, how long DMA stalls
+  — is only checkable by the timing test ROMs, each of which prints a
+  pass or a number on the *picture unit's* screen. So the timing of the
+  wrapper cannot be measured before a background layer and a font work
+  (milestone 4), and the plan orders the work that way.
+- **`ppu5c77`** has **no vector-style oracle at all.** The ROMs show a
+  picture a person compares with a description. The NES example's
+  method applies: a model in the test computes the expected frame from
+  the same VRAM, OAM and registers, and the RTL's frame is compared
+  pixel for pixel. That proves the RTL matches *this repository's
+  reading*, twice. What would make it a measurement is frames captured
+  from a real console, and none is in hand.
+- **`sdsp`** is the weakest: no single-step data, an output that is a
+  stream of samples, and a reference that would have to be a real
+  console's digital output. Plan to say so in its README rather than to
+  imply more.
+
+## 7. The order to build in
+
+Each step ends in something a test asserts. Sizes are guesses and are
+marked as such.
+
+| # | Step | The milestone a test asserts |
+|---|------|------------------------------|
+| 1 | `w65c816` | **done**: the vectors, §6.1 |
+| 2 | `cpu5a22` without DMA: clock stretching, multiply/divide, the map decoder; a board with work RAM and a ROM in block RAM, and a UART on a spare register | a program written here prints a line over the serial wire in simulation — `tests/mos6502_computer.rs` again — and the count of master clocks it took is the one the speed table predicts, cycle for cycle |
+| 3 | The same on a part: `w65c816` + monitor on the Cynthion or the Basys 3 | the first hardware milestone, and the only one the small boards can host. *Owner's decision whether it is wanted* |
+| 4 | `ppu5c77`: registers, VRAM/CGRAM ports, mode 0/1 backgrounds, the frame buffer | a frame hashed off the video port equals the frame a model in the test computes; then the processor test ROMs can report |
+| 5 | NMI, the H/V timers, auto-joypad, general DMA | the timing test ROMs' own pass screens, read from the frame by the test |
+| 6 | Sprites, main/sub screen, colour math, windows | model against RTL, per feature |
+| 7 | HDMA | the HDMA timing ROMs; a gradient written here |
+| 8 | `spc700` | the SingleStepTests vectors, as §6.1 |
+| 9 | `snes_apu` without the DSP: RAM, timers, ports, the loader of §3.7 | the documented upload handshake, driven from the main processor's side, puts a program in sound RAM and starts it |
+| 10 | `sdsp`: BRR and one voice; then envelopes; then Gaussian; then echo, noise, pitch modulation | per stage, against a model; then the SPC/DSP test ROMs |
+| 11 | Modes 2–7, mosaic, hi-res, interlace | model against RTL; Peter Lemon's per-mode ROMs by eye and then by hash |
+| 12 | LoROM/HiROM with battery RAM; the ROM in SDRAM; a loader | a multi-megabyte image of generated data read back whole through the map |
+| 13 | The console on the XC7A100T board | a picture and sound from a program written here |
+
+Steps 8–10 depend on nothing in 2–7 but the four ports and can be built
+in parallel by someone else; that is why §3.5 is a contract.
+
+## 8. What will not be modelled
+
+Decided now, so that nobody assumes otherwise: no CIC; no enhancement
+chips; no ExHiROM; no composite or S-Video output and none of the
+analogue behaviour that goes with it; no expansion port; no multitap, no
+mouse, no Super Scope — two standard controllers; no open-bus
+behaviour until a test needs it; PAL only as a parameter that changes
+line counts, not as a tested configuration.
+
+## 9. Decisions the owner has to make
+
+1. **The target board.** §5 says only the XC7A100T-FGG484 with its
+   SDRAM can hold the console. Confirm it, or name another with external
+   memory. That choice fixes the system clock (§4).
+2. **The boot ROM** (§1, §3.7): the loader written here as the default
+   with the original as an optional user-supplied file — the proposal —
+   or the user-supplied file required and no loader shipped.
+3. **Enhancement chips**: all out of scope — the proposal — or one
+   named as a later goal. A DSP-1 needs its program supplied by the
+   user whichever way that goes.
+4. **Whether step 3 is wanted**: a hardware milestone on a small board
+   that the finished console cannot use.
+5. **What an oracle for the picture is** (§6.2). Without frames from a
+   real console the picture unit is proved against this repository's
+   reading only. If a console and a capture device exist, that changes
+   what milestone 4 can claim.
+6. **Unlicensed test ROMs** (`PeterLemon/SNES`): fetch-and-run only, as
+   proposed, or not used at all.
