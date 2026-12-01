@@ -21,12 +21,17 @@
 //! - **the pad and its IO logic say what a tristate needs**, feature by
 //!   feature, on the half of the tile the package pin is on.
 //!
-//! What none of it can reach is whether `OLOGIC_Y<n>.ZINV_T1` set really
-//! means "`T` not inverted" on silicon. That is quoted from prjxray's
-//! `fuzzers/036-iob-ologic` and nextpnr-xilinx, and no Vivado bitstream
-//! in `artix7/harness/` has a tristate pin to measure it against.
-//! `the_enable_reaches_the_pad_the_right_way_round` checks the whole
-//! chain *given* that reading; only a board checks the reading.
+//! That Vivado **writes** `OLOGIC_Y<n>.ZINV_T1` for a routed, not-inverted
+//! `T1` is now measured: `testdata/fpga/vivado/iologic/obuft_tristate` is a
+//! plain `OBUFT` on each half of two tiles, and `tests/fpga_xray_ioreg.rs`
+//! holds its `OLOGIC` to Vivado's bitstream, `ZINV_T1` and
+//! `OSERDES.DATA_RATE_TQ.BUF` with it, against the same design's plain
+//! registered output that writes the buffer bit without `ZINV_T1`. That
+//! agrees with prjxray's `fuzzers/036-iob-ologic` and nextpnr-xilinx. What
+//! none of it can reach is whether the bit **set** means "`T` not inverted"
+//! on *silicon* rather than in Vivado's model;
+//! `the_enable_reaches_the_pad_the_right_way_round` checks the whole chain
+//! *given* that reading, and only a board checks the reading itself.
 
 #![cfg(all(feature = "fpga", feature = "verilog", feature = "synth"))]
 

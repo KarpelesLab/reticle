@@ -816,14 +816,19 @@ fn single_clock_bridges() -> Vec<PassThrough> {
 ///   one releases the pad — UG471's `OBUFT` truth table, and the sense
 ///   `xc7.dev`'s `oen=T` declares.
 ///
-/// **Both are quoted, not measured.** No Vivado bitstream in
-/// `artix7/harness/` has a tristate pin — every `OLOGIC` they configure
-/// is a plain output — so no oracle here sets `ZINV_T1` at all. And the
-/// one thing a board has said is compatible with either reading: an
-/// `OBUF` leaves `ZINV_T1` clear and `T1` unrouted, and `sw_led`'s LED
-/// lit, which fits "inverted, and an unrouted `T1` reads one" exactly as
-/// well as "not inverted, and it reads zero". `examples/basys3/pmod_bidir.v`
-/// is the design that tells the two apart on a part.
+/// **Both are measured on Vivado 2026.1**, `testdata/fpga/vivado/iologic/
+/// obuft_tristate`: a plain `OBUFT` whose `I` and `T` are both routed off the
+/// fabric, four of them on the two halves of two tiles, which Vivado buffers
+/// through the `OLOGIC` exactly as this hop and the data hop beside it do. Each
+/// writes `OLOGIC_Y<n>.OMUX.D1`, `OQUSED`, `OSERDES.DATA_RATE_TQ.BUF` and
+/// `ZINV_T1` — the last set, for a `T1` routed and not inverted, which is the
+/// polarity prjxray's fuzzer and nextpnr-xilinx said and a board could not tell
+/// apart (an `OBUF`'s `ZINV_T1` is clear with `T1` unrouted either way). The
+/// `r` output on that design's `J1`, a plain registered output with no
+/// tristate, writes the three data features and **not** `ZINV_T1`, which is the
+/// contrast that settles it. `tests/fpga_xray_ioreg.rs` holds the four to
+/// Vivado's bitstream; before this the two were only quoted, because no Vivado
+/// bitstream in `artix7/harness/` had a tristate pin.
 fn tristate_through(side: &str, wire: u32, n: u32) -> PassThrough {
     PassThrough {
         to: format!("{side}_OLOGIC{wire}_TQ"),
@@ -2179,10 +2184,13 @@ mod tests {
     /// What this catches: the hop declared without `ZINV_T1` (a blank
     /// tile inverts `T1`, so every `IOBUF` would drive exactly when it
     /// was told to release), or with the other half's bit (one pad's
-    /// enable inverted by the routing of its neighbour). What it cannot
-    /// catch: that `ZINV_T1` set really means "not inverted" on silicon.
-    /// That is quoted from prjxray's fuzzer and nextpnr-xilinx, and only a
-    /// part can check it — `examples/basys3/pmod_bidir.v`.
+    /// enable inverted by the routing of its neighbour). That Vivado
+    /// writes `ZINV_T1` for a routed, not-inverted `T1` is now measured
+    /// (`testdata/fpga/vivado/iologic/obuft_tristate`,
+    /// `tests/fpga_xray_ioreg.rs`), which agrees with prjxray's fuzzer and
+    /// nextpnr-xilinx. What it cannot catch: that the bit **set** really
+    /// means "not inverted" on *silicon* rather than in Vivado's model —
+    /// only a part proves that, `examples/basys3/pmod_bidir.v`.
     #[test]
     fn the_tristate_hop_holds_t_uninverted_and_passes_it_straight_through() {
         for n in 0..2u32 {

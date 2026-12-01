@@ -108,6 +108,47 @@ SING_ODDR = [
     [{"pin:R": "c1"}, {"IS_C_INVERTED": "1'b1"}],
 ]
 
+# A combinational tristate: a plain `OBUFT` whose data `I` and enable `T` are
+# both routed from the fabric, so Vivado buffers both through the `OLOGIC` --
+# the `tristate_through` path this flow places for an `OBUFT`/`IOBUF`. It writes
+# `OLOGIC_Y<n>.OSERDES.DATA_RATE_TQ.BUF` for the buffered tristate and
+# `OLOGIC_Y<n>.ZINV_T1` for a `T1` that is routed and not inverted (an `OBUFT`
+# has no inverter of its own; the sense lives in the fabric). Both were quoted
+# from prjxray's fuzzer and nextpnr-xilinx until these measured them. Each is
+# one `OBUFT` a pad, with `I` and `T` drawn from different control ports.
+OBUFT = [
+    {},
+    {"i": "c3", "t": "c1"},
+    {"i": "c0", "t": "c2"},
+    {"i": "c1", "t": "c3"},
+]
+
+
+def tristate_design(name, settings, pads=None):
+    """One design, a plain `OBUFT` a pad, `I` from `i` and `T` from `t`."""
+    ports, body, xdc, index = [], [], [], []
+    for k, setting in enumerate(settings):
+        pad = (pads or PADS)[k]
+        p = f"p{k}"
+        data = setting.get("i", "c2")
+        enable = setting.get("t", "c0")
+        ports.append(f"output {p}")
+        body.append(f"OBUFT u{k}(.I({data}), .T({enable}), .O({p}));")
+        xdc.append(f"set_property -dict {{PACKAGE_PIN {pad} IOSTANDARD LVCMOS33}} [get_ports {p}]")
+        index.append(f"{name} {p} {pad} OBUFT {tag(setting)}")
+    # A tri-stated output cannot be read back, so drive `r` off the controls to
+    # keep the design from being optimised away.
+    text = (f"module {name}(input clk, input c0, input c1, input c2, input c3, output reg r"
+            f"{''.join(', ' + x for x in ports)});\n"
+            + "".join(f"  {b}\n" for b in body)
+            + "  always @(posedge clk) r <= c0 ^ c1 ^ c2 ^ c3;\nendmodule\n")
+    open(f"{OUT}/{name}.v", "w").write(text)
+    for port, ball in HELPERS.items():
+        xdc.append(f"set_property -dict {{PACKAGE_PIN {ball} IOSTANDARD LVCMOS33}} [get_ports {port}]")
+    xdc.append("create_clock -period 10 [get_ports clk]")
+    open(f"{OUT}/{name}.xdc", "w").write("\n".join(xdc) + "\n")
+    return index
+
 
 def tag(p):
     return ",".join(f"{k}={v}".replace('"', "").replace("1'b", "") for k, v in sorted(p.items())) or "default"
@@ -537,6 +578,7 @@ def main():
     index += serdes_design("oserdes_tristate", "OSERDESE2", OSERDES_TRISTATE)
     index += serdes_design("oserdes_wide", "OSERDESE2", OSERDES_WIDE, "pairs")
     index += serdes_design("serdes_feedback", "OSERDESE2", FEEDBACK)
+    index += tristate_design("obuft_tristate", OBUFT)
     for name, (primitive, setting) in ALONE.items():
         index += serdes_design(name, primitive, [setting])
     open(f"{OUT}/index.txt", "w").write("# design port ball primitive setting\n" + "\n".join(index) + "\n")

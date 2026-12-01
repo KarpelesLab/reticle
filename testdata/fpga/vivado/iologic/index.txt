@@ -260,6 +260,10 @@ serdes_feedback p0 F4 ISERDESE2 ofb=True
 serdes_feedback p0 F4 OSERDESE2 ofb=True
 serdes_feedback p1 F3 ISERDESE2 DATA_WIDTH=8,INTERFACE_TYPE=NETWORKING,TRISTATE_WIDTH=1,ofb=True,pin:OCLK=open,pin:OCLKB=open
 serdes_feedback p1 F3 OSERDESE2 DATA_WIDTH=8,INTERFACE_TYPE=NETWORKING,TRISTATE_WIDTH=1,ofb=True,pin:OCLK=open,pin:OCLKB=open
+obuft_tristate p0 F4 OBUFT default
+obuft_tristate p1 F3 OBUFT i=c3,t=c1
+obuft_tristate p2 G5 OBUFT i=c0,t=c2
+obuft_tristate p3 G4 OBUFT i=c1,t=c3
 oserdes_wide_tri4 p0 F4 OSERDESE2 DATA_WIDTH=8
 oserdes_tq_sdr_tri4 p0 F4 OSERDESE2 DATA_RATE_TQ=SDR
 iserdes_clkb_same p0 F4 ISERDESE2 IS_CLKB_INVERTED=1
