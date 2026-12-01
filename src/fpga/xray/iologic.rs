@@ -198,21 +198,23 @@ pub(super) fn measured_features(tile_type: &str) -> Vec<super::Feature> {
     out
 }
 
-/// An IO register (`IDDR`, `ODDR`, a serialiser) on the pad of a `_SING` IO
-/// tile, refused before anything is placed, with the ball. The tile's
-/// `OLOGIC` and `ILOGIC` are placed beside the pad since 2026-11-27
-/// (`parse::bels_of`), but the pips into their clocks are named in the tile's
-/// own wires (`IOI_SING_LEAF_GCLK<n>`) and given bits only in the two-pad
-/// tile's (`IOI_LEAF_GCLK<n>`), so nothing would clock the register and the
-/// router would say so only after placing. Taking the two-pad tile's bits for
-/// them was tried, and routed: it is a reading of the names no Vivado
-/// bitstream has confirmed, and the extra pips moved five of the probes
-/// `tests/fpga_xray_placed.rs` holds to Vivado's bitstreams, so it was not
-/// kept (`docs/fpga-xray.md`, "An `ODDR` on a `_SING` pad").
+/// A **serialiser** (`ISERDESE2`, `OSERDESE2`) on the pad of a `_SING` IO
+/// tile, refused before anything is placed, with the ball.
+///
+/// An `IDDR`, `IDDR_2CLK` or `ODDR` there is built: its clock is bridged to
+/// the bit-bearing pips the `super::TileAlias` carries
+/// (`sites::single_clock_bridges`), and Vivado's own bitstreams of the same
+/// placements hold every bit of it (`testdata/fpga/vivado/iologic/sing_*`,
+/// `tests/fpga_xray_ioreg.rs`). A serialiser is not: its `CLKDIV` and `OCLK`
+/// run through more of the tile's clocking, whose index-`1` wires a `_SING`
+/// tile's `ppips` leave on index `0` and no Vivado bitstream here has measured,
+/// so this refuses one rather than guess (`docs/fpga-xray.md`, "An `ODDR` on a
+/// `_SING` pad"). The tile's `OLOGIC` and `ILOGIC` are placed beside the pad
+/// since 2026-11-27 (`parse::bels_of`).
 ///
 /// # Errors
 ///
-/// The refusal, naming the register, the ball and the tile.
+/// The refusal, naming the serialiser, the ball and the tile.
 pub fn check_single_pad_registers(
     netlist: &Netlist,
     arch: &crate::fpga::arch::Arch,
@@ -227,8 +229,8 @@ pub fn check_single_pad_registers(
         if !tile_type.contains("_SING") {
             continue;
         }
-        // An IO register beside the buffer: an instance of the IO logic's
-        // kinds on a signal the buffer drives or reads.
+        // A serialiser beside the buffer: an instance of the IO logic's kinds,
+        // whose primitive is one, on a signal the buffer drives or reads.
         let register = io
             .pins
             .iter()
@@ -241,14 +243,16 @@ pub fn check_single_pad_registers(
                     .chain(signal.sinks.iter().copied())
             })
             .map(|p| &netlist.instances[netlist.pins[p].instance])
-            .find(|i| matches!(i.kind.as_str(), "ddr_in" | "ddr_out"));
+            .find(|i| {
+                matches!(i.kind.as_str(), "ddr_in" | "ddr_out")
+                    && matches!(i.primitive.as_str(), "ISERDESE2" | "OSERDESE2")
+            });
         if let Some(register) = register {
             return Err(format!(
-                "`{}` ({}) is the IO register of ball {ball}, which is on a single-pad IO tile \
-                 (`{tile_type}`): the database names that tile's clock pips in another tile's \
-                 wires, so this flow cannot clock an IO register there. Put the signal on \
-                 another ball, or its register in the fabric (docs/fpga-xray.md, \
-                 \"An `ODDR` on a `_SING` pad\")",
+                "`{}` ({}) is the serialiser of ball {ball}, which is on a single-pad IO tile \
+                 (`{tile_type}`): this flow has no Vivado-measured reading of a serialiser's \
+                 clocking on a `_SING` tile. Put the signal on another ball, or its serialiser \
+                 in the fabric (docs/fpga-xray.md, \"An `ODDR` on a `_SING` pad\")",
                 register.name, register.primitive
             ));
         }
@@ -438,7 +442,15 @@ const OSERDES_FEATURES: [&str; 34] = [
 ///
 /// The wire numbering follows [`super::sites::pass_throughs`]: half `n`'s
 /// wires carry the number `n`, except in a `_SING` tile, whose one half's
-/// wires are all numbered 0.
+/// wires are all numbered 0. **That both-halves-on-wire-`0` model is what
+/// Vivado writes**: `ppips_rioi3_sing.db` names every site pin of the lone
+/// `ILOGICE3`/`OLOGICE3` on the index-`0` wires, and `testdata/fpga/vivado/
+/// iologic/sing_*` decode to the `ILOGIC_Y0`/`OLOGIC_Y0` features of the
+/// bank's bottom (even-`Y`) tile and the `_Y1` features of its top, so the one
+/// half the alias keeps is the one Vivado uses and the feature filter in
+/// `parse::bels_of` drops the other. The clock is the one wire the database
+/// names on the two-pad tile's index instead of `0`; it reaches the register
+/// through `sites::single_clock_bridges`, measured on those same bitstreams.
 ///
 /// A serialiser's pins are the same sites': an `ISERDESE2` is an `ILOGIC`,
 /// as an `IDDR` is, and an `OSERDESE2` an `OLOGIC`. Its cascade is half 0's

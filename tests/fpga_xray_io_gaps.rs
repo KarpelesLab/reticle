@@ -193,25 +193,43 @@ fn bitstream(name: &str, source: &str, xdc: &str, root: &str) -> (Output, Vec<St
     (out, lines)
 }
 
-/// **An `ODDR` on the pad of a single-pad IO tile is refused before placing,
-/// with the ball; a plain output there still builds.** Both of bank 35's
-/// (`F4`, `IO_0`; `L6`, `IO_25`), clocked from a global buffer and from the
-/// fabric. It used to place the `ODDR` in another tile and fail in the router;
-/// the clock pips such a register needs have no bits under the tile's own wire
-/// names (`xray::check_single_pad_registers`). Would catch the refusal lost, or
-/// moved after placing, and a plain output on such a ball refused with it.
-/// Would not catch the refusal being needless, should the pips turn out to be
-/// the two-pad tile's after all: that needs a Vivado bitstream nobody here has.
+/// **An `ODDR` on the pad of a single-pad IO tile builds and decodes to
+/// exactly what it routed; a serialiser there is still refused; a plain output
+/// builds.** Both of bank 35's `_SING` pads (`F4`, `IO_0`; `L6`, `IO_25`),
+/// clocked from a global buffer as Vivado's measured designs are.
+///
+/// It used to be refused: the clock pips such a register needs have no bits
+/// under the tile's own `IOI_SING_LEAF_GCLK<n>` wire names, so taking them for
+/// free would clock nothing. Vivado 2026.1 builds an `IDDR`, `IDDR_2CLK` and
+/// `ODDR` on both pads from a `BUFG`, and `xray::sites::single_clock_bridges`
+/// now joins the fed leaf clock to the bit-bearing pips the alias carries, so
+/// the register clocks with every bit decoding; `tests/fpga_xray_ioreg.rs`
+/// holds each to Vivado's bitstream. A serialiser's `CLKDIV`/`OCLK` clocking,
+/// and a register clocked straight off the fabric rather than a global buffer
+/// (which a two-pad tile routes through `IOI_IMUX31` but no Vivado bitstream
+/// here has measured on a `_SING` one), are not built: the serialiser is
+/// refused before placing by `xray::check_single_pad_registers`, the fabric
+/// clock left to fail in the router.
+///
+/// Would catch the register build lost or a bit left unexplained, the
+/// serialiser refusal lost or moved after placing, and a plain output refused
+/// with the serialiser. Would not catch which `IOI_LEAF_GCLK` track the clock
+/// takes, which `fpga_xray_ioreg.rs` compares as a leaf clock, not by track.
 #[test]
-fn an_io_register_on_a_single_pad_tile_is_refused_with_its_ball() {
+fn an_io_register_on_a_single_pad_tile_builds_but_a_serialiser_is_refused() {
     let Some(root) = chipdb() else { return };
-    let fabric = "module top (input wire clk, input wire d, output wire q);\n\
-                  ODDR #(.DDR_CLK_EDGE(\"SAME_EDGE\"), .INIT(1'b0)) od (\n\
-                  .Q(q), .C(clk), .CE(1'b1), .D1(d), .D2(d), .R(1'b0), .S(1'b0));\nendmodule\n";
     let global = "module top (input wire clk, input wire d, output wire q);\n\
                   wire g;\n  BUFG bg (.I(clk), .O(g));\n\
                   ODDR #(.DDR_CLK_EDGE(\"SAME_EDGE\"), .INIT(1'b0)) od (\n\
                   .Q(q), .C(g), .CE(1'b1), .D1(d), .D2(d), .R(1'b0), .S(1'b0));\nendmodule\n";
+    // A serialiser on the same pad: still refused, since nothing here has
+    // measured its `CLKDIV`/`OCLK` clocking on a `_SING` tile.
+    let serdes = "module top (input wire clk, input wire d, output wire q);\n\
+                  wire g;\n  BUFG bg (.I(clk), .O(g));\n\
+                  OSERDESE2 #(.DATA_RATE_OQ(\"DDR\"), .DATA_RATE_TQ(\"BUF\"), .DATA_WIDTH(4),\n\
+                  .TRISTATE_WIDTH(1), .SERDES_MODE(\"MASTER\")) os (.OQ(q), .CLK(g), .CLKDIV(g),\n\
+                  .D1(d), .D2(d), .D3(d), .D4(d), .OCE(1'b1), .RST(1'b0), .T1(1'b0), .TCE(1'b1));\n\
+                  endmodule\n";
     let plain = "module top (input wire clk, input wire d, output reg q);\n\
                  always @(posedge clk) q <= d;\nendmodule\n";
     let mut wrong = Vec::new();
@@ -221,19 +239,24 @@ fn an_io_register_on_a_single_pad_tile_is_refused_with_its_ball() {
              set_property -dict {{PACKAGE_PIN B2 IOSTANDARD LVCMOS33}} [get_ports d]\n\
              set_property -dict {{PACKAGE_PIN {ball} IOSTANDARD LVCMOS33}} [get_ports q]\n"
         );
-        for (clock, source) in [("fabric", fabric), ("global", global)] {
-            let name = format!("single-{ball}-{clock}");
-            let (out, _) = bitstream(&name, source, &xdc, &root);
-            let log = text(&out);
-            let said = format!(
-                "`od` (ODDR) is the IO register of ball {ball}, which is on a single-pad IO tile"
-            );
-            if out.status.success() || !log.contains(&said) {
-                wrong.push(format!("{name}: not refused as it should be:\n{log}"));
-            }
-            if log.contains("placed on real sites") || log.contains("router") {
-                wrong.push(format!("{name}: refused after placing:\n{log}"));
-            }
+        let name = format!("single-{ball}-global");
+        let (out, _) = bitstream(&name, global, &xdc, &root);
+        let log = text(&out);
+        if !out.status.success() || !log.contains(" 0 bit(s) unexplained") {
+            wrong.push(format!(
+                "{name}: an `ODDR` did not build and decode:\n{log}"
+            ));
+        }
+        let name = format!("single-{ball}-serdes");
+        let (out, _) = bitstream(&name, serdes, &xdc, &root);
+        let log = text(&out);
+        let said =
+            format!("`os` (OSERDESE2) is the serialiser of ball {ball}, which is on a single-pad");
+        if out.status.success() || !log.contains(&said) {
+            wrong.push(format!("{name}: a serialiser was not refused:\n{log}"));
+        }
+        if log.contains("placed on real sites") || log.contains("router") {
+            wrong.push(format!("{name}: refused after placing:\n{log}"));
         }
         let name = format!("single-{ball}-plain");
         let (out, _) = bitstream(&name, plain, &xdc, &root);

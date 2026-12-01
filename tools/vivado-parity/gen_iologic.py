@@ -85,18 +85,41 @@ ODDR = [
     {"IS_C_INVERTED": "1'b1", "INIT": "1'b1"},
 ]
 
+# Single-pad `_SING` IO tiles. Bank 35 has exactly two: `E6`
+# (`RIOB33_SING_X57Y149`, the bank's top, whose lone site prjxray keeps as the
+# `_Y1` half) and `K5` (`RIOB33_SING_X57Y100`, the bottom, kept as `_Y0`). The
+# register path on these tiles (`xray::iologic::io_logic_bels`'s `single`
+# branch, `place`'s `_SING` legalisation) had never had a Vivado bitstream
+# behind it, so a handful of each primitive go on the two pads here — both
+# halves see the default so a half swapped is caught, and a spread of the
+# features each sets lands on one half or the other.
+SING_PADS = ["E6", "K5"]
+SING_IDDR = [
+    [{}, {}],
+    [{"DDR_CLK_EDGE": '"SAME_EDGE"'}, {"INIT_Q1": "1'b1"}],
+    [{"pin:R": "c1"}, {"IS_C_INVERTED": "1'b1"}],
+]
+SING_IDDR_2CLK = [
+    [{}, {"cb": "clk_n"}],
+]
+SING_ODDR = [
+    [{}, {}],
+    [{"DDR_CLK_EDGE": '"SAME_EDGE"'}, {"INIT": "1'b1"}],
+    [{"pin:R": "c1"}, {"IS_C_INVERTED": "1'b1"}],
+]
+
 
 def tag(p):
     return ",".join(f"{k}={v}".replace('"', "").replace("1'b", "") for k, v in sorted(p.items())) or "default"
 
 
-def design(name, primitive, settings):
+def design(name, primitive, settings, pads=None):
     ports, body, reads, xdc, index = [], [], [], [], []
     clocks = "clk"
     if any("cb" in s and s["cb"] == "clk2" for s in settings):
         clocks += ", input clk2"
     for k, setting in enumerate(settings):
-        pad = PADS[k]
+        pad = (pads or PADS)[k]
         params = {k2: v for k2, v in setting.items() if not k2.startswith("pin:") and k2 != "cb"}
         pins = {k2[4:]: v for k2, v in setting.items() if k2.startswith("pin:")}
         par = ",".join(f".{k2}({v})" for k2, v in params.items())
@@ -498,6 +521,12 @@ def main():
     index += design("iddr_both", "IDDR", BOTH)
     index += design("oddr_both", "ODDR", BOTH)
     index += design("iddr_2clk_same", "IDDR_2CLK", SAME_CLOCK)
+    for k, s in enumerate(SING_IDDR):
+        index += design(f"sing_iddr_{k}", "IDDR", s, SING_PADS)
+    for k, s in enumerate(SING_IDDR_2CLK):
+        index += design(f"sing_iddr_2clk_{k}", "IDDR_2CLK", s, SING_PADS)
+    for k, s in enumerate(SING_ODDR):
+        index += design(f"sing_oddr_{k}", "ODDR", s, SING_PADS)
     index += serdes_design("iserdes_sweep", "ISERDESE2", ISERDES)
     index += serdes_design("iserdes_pins", "ISERDESE2", ISERDES_PINS_SWEEP)
     index += serdes_design("iserdes_wide", "ISERDESE2", ISERDES_WIDE, "pairs")

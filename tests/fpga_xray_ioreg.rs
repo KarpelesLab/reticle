@@ -11,14 +11,26 @@
 //! when `RETICLE_IOLOGIC_BITS` names `run_all.sh`'s output and `UPDATE_EXPECT`
 //! is set.
 //!
+//! The `sing_*` designs put an `IDDR`, `IDDR_2CLK` or `ODDR` on each of bank
+//! 35's two single-pad `_SING` pads — `E6` (`RIOI3_SING_X57Y149`, the bank's
+//! top, kept as `_Y1`) and `K5` (`RIOI3_SING_X57Y100`, the bottom, `_Y0`) —
+//! which until Vivado built them had no bitstream behind their register path
+//! and were refused before placing. [`registers`] reads the kept half of a
+//! `_SING` tile from its `Y`, and the controls there from the tile's own
+//! interconnect row rather than the row above.
+//!
 //! # What these would and would not catch
 //!
 //! [`every_register_is_what_vivado_wrote`] builds each design and compares every
 //! `ILOGIC` and `OLOGIC` feature of every IO logic tile, so a setting's bit
-//! wrong, missing or extra on any of the 58 registers is caught; interconnect is
-//! not compared, and Vivado routes an `ODDR`'s `CLKB` through `IOI_OCLKM` where
-//! this flow takes `IOI_OCLK`, the same clock to the same pin. It says nothing of
-//! what a register does on a part, which no test here can.
+//! wrong, missing or extra on any register, including the `_SING` ones, is
+//! caught; interconnect is not compared, and Vivado routes an `ODDR`'s `CLKB`
+//! through `IOI_OCLKM` where this flow takes `IOI_OCLK`, the same clock to the
+//! same pin. The clock source of each register is compared as a leaf clock or
+//! the interconnect, not by which track, so a `_SING` register clocked on a
+//! different `IOI_LEAF_GCLK` than Vivado's still passes — what matters is that
+//! it is clocked, on the half's own wires, with every bit decoding. It says
+//! nothing of what a register does on a part, which no test here can.
 //! [`what_vivado_refuses_is_refused`] would catch `REQP-76`, `REQP-77` or
 //! `REQP-129` let through.
 //!
@@ -88,7 +100,18 @@ fn chipdb() -> Option<String> {
 /// The IO logic beside each register's ball, as `(tile place, half)`, from
 /// `index.txt` and the package: `X57Y115`, `0` for `G2`. Only these are
 /// compared, so a clock's own pad is left to the clock buffers'.
-fn registers(root: &str) -> Vec<(String, char)> {
+///
+/// A two-pad tile's half is its pad's place in a differential pair: the `_P`
+/// ball is `_Y0`, the `_N` ball `_Y1` (`IO_L17P_…` is `G2`, half `0`). A
+/// single-pad `_SING` tile keeps only one half — prjxray aliases its bits onto
+/// the neighbouring two-pad type's and a bit window picks the half — and its
+/// pin function (`IO_0_35`, `IO_25_35`) names no pair, so the heuristic above
+/// is read from the tile's `Y` instead: the bank's bottom `_SING` tile sits at
+/// an even `Y` (`X57Y100`) and keeps its `_Y0`, its top tile at an odd `Y`
+/// (`X57Y149`) its `_Y1`. CHECKED against every `LIOI3_SING`/`RIOI3_SING` tile
+/// of `tilegrid.json`: an even `Y` is `start_offset` 2 (the `_Y0` window) and
+/// an odd `Y` `start_offset` 0 (the `_Y1` window), with no exceptions.
+fn registers(root: &str) -> Vec<(String, char, bool)> {
     let index = std::fs::read_to_string(fixtures().join("index.txt")).unwrap_or_default();
     let balls: Vec<&str> = index
         .lines()
@@ -105,10 +128,21 @@ fn registers(root: &str) -> Vec<(String, char)> {
             continue;
         }
         let place = f[3].rsplit_once('_').map_or(f[3], |(_, at)| at).to_owned();
-        let p = f[4]
-            .split('_')
-            .any(|w| w.starts_with('L') && w.ends_with('P'));
-        out.push((place, if p { '0' } else { '1' }));
+        let single = f[3].contains("_SING");
+        let half = if single {
+            // The bit window, read off the tile's `Y`: even keeps `_Y0`.
+            let y: u32 = place
+                .rsplit_once('Y')
+                .and_then(|(_, y)| y.parse().ok())
+                .unwrap_or(0);
+            if y.is_multiple_of(2) { '0' } else { '1' }
+        } else {
+            let p = f[4]
+                .split('_')
+                .any(|w| w.starts_with('L') && w.ends_with('P'));
+            if p { '0' } else { '1' }
+        };
+        out.push((place, half, single));
     }
     out
 }
@@ -132,7 +166,7 @@ fn logic_of(root: &str, bit: &Path) -> Vec<String> {
         .filter(|(tile, f)| {
             let place = tile.rsplit_once('_').map_or(tile.as_str(), |(_, at)| at);
             let half = f.chars().nth(f.find("_Y").unwrap_or(0) + 2).unwrap_or('?');
-            keep.iter().any(|(p, h)| p == place && *h == half)
+            keep.iter().any(|(p, h, _)| p == place && *h == half)
         })
         .map(|(tile, f)| {
             let place = tile.rsplit_once('_').map_or(tile.as_str(), |(_, at)| at);
@@ -144,7 +178,7 @@ fn logic_of(root: &str, bit: &Path) -> Vec<String> {
     // names the ones measured, so a line here is one that was not).
     for (tile, bit) in &decoded.leftovers {
         let place = tile.rsplit_once('_').map_or(tile.as_str(), |(_, at)| at);
-        if tile.contains("IOI3") && keep.iter().any(|(p, _)| p == place) {
+        if tile.contains("IOI3") && keep.iter().any(|(p, _, _)| p == place) {
             out.push(format!("{place} ? {:02}_{:02}", bit.row, bit.col));
         }
     }
@@ -190,7 +224,7 @@ fn logic_of(root: &str, bit: &Path) -> Vec<String> {
         .filter(|(tile, f)| tile.starts_with("INT_") && f.starts_with("CLK0."))
         .map(|(tile, f)| (tile.as_str(), &f[5..]))
         .collect();
-    for (place, half) in &keep {
+    for (place, half, single) in &keep {
         let Some((x, y)) = place
             .strip_prefix('X')
             .and_then(|r| r.split_once('Y'))
@@ -198,7 +232,10 @@ fn logic_of(root: &str, bit: &Path) -> Vec<String> {
         else {
             continue;
         };
-        let row = if *half == '0' { y + 1 } else { y };
+        // A two-pad tile's `_Y0` controls are in the interconnect row above it,
+        // its `_Y1`'s in its own; a `_SING` tile has one row of logic and its
+        // controls are in its own row whichever half the tile keeps.
+        let row = if *single || *half == '1' { y } else { y + 1 };
         for (wire, pin) in FIRST_CONTROLS {
             let at = |side: &str| format!("INT_{side}_X{x}Y{row}");
             if grounded.contains(&(at("R").as_str(), wire))
@@ -258,7 +295,7 @@ fn logic_of(root: &str, bit: &Path) -> Vec<String> {
         };
         if !keep
             .iter()
-            .any(|(p, h)| p == place && h.to_string() == pin.0)
+            .any(|(p, h, _)| p == place && h.to_string() == pin.0)
         {
             continue;
         }

@@ -727,6 +727,64 @@ pub(super) fn pass_throughs_in(tile_type: &str, model: LutRamModel) -> Vec<PassT
         });
         out.push(tristate_through(side, w, n));
     }
+    if single {
+        out.extend(single_clock_bridges());
+    }
+    out
+}
+
+/// The free metal that lets a clock reach an IO register on a `_SING` tile.
+///
+/// **Measured on Vivado 2026.1**, `testdata/fpga/vivado/iologic/sing_*`: an
+/// `IDDR` on each of bank 35's two `_SING` pads writes
+/// `IOI_ILOGIC<half>_CLK.IOI_LEAF_GCLK5` and `…_CLKB.…`, and an `ODDR`
+/// `IOI_OCLK_<half>.IOI_LEAF_GCLK5` with the `IOI_OCLKM_<half>` beside it, where
+/// `<half>` is `0` on the bank's bottom (even-`Y`) tile and `1` on its top. The
+/// bits are the two-pad `RIOI3`/`LIOI3` tile's, which `super::TileAlias` shifts
+/// into whichever half this tile keeps, so they are already the pips
+/// `build_arch` gives this tile from its (aliased) `segbits`. What the database
+/// does **not** give is the metal joining those bit-bearing pips to the wires a
+/// `_SING` register is actually reached on, and that is what this adds, as
+/// zero-bit hops so nothing new decodes:
+///
+/// - The leaf clock arrives on `IOI_SING_LEAF_GCLK<m>` (the tile's own name, the
+///   `tileconn` join from the two-pad tile beside it), but the bit-bearing pip
+///   reads `IOI_LEAF_GCLK<m>` (the two-pad name the alias carries). The two are
+///   one wire, so `IOI_LEAF_GCLK<m> ← IOI_SING_LEAF_GCLK<m>` bridges them.
+/// - The site's clock pins sit on the index-`0` wires (`ppips_rioi3_sing.db`:
+///   `IOI_ILOGIC0_CLK`, `IOI_OLOGIC0_CLK ← IOI_OCLK_0`), but on the top tile the
+///   bit-bearing pip's sink is the index-`1` wire. Again one wire, bridged
+///   `IOI_ILOGIC0_CLK ← IOI_ILOGIC1_CLK` and so on; on the bottom tile the
+///   index-`1` wire is unfed and the hop is never taken.
+///
+/// This replaces the refusal `iologic::check_single_pad_registers` kept until a
+/// bitstream confirmed the bits (`docs/fpga-xray.md`, "An `ODDR` on a `_SING`
+/// pad"). `IOI_OCLKM_<half>` is left to `XrayFabric::drive_output_clock_mirrors`,
+/// which finds `IOI_OCLK_<half>` in the routes and sets it, exactly as for a
+/// two-pad `ODDR`.
+fn single_clock_bridges() -> Vec<PassThrough> {
+    let free = |to: String, from: String| PassThrough {
+        to,
+        from,
+        features: Vec::new(),
+    };
+    let mut out = Vec::new();
+    for m in 0..6 {
+        out.push(free(
+            format!("IOI_LEAF_GCLK{m}"),
+            format!("IOI_SING_LEAF_GCLK{m}"),
+        ));
+    }
+    // The top (`_Y1`) tile's bit-bearing clock pips land on the index-`1`
+    // wires; its site pins are the index-`0` ones. The bottom tile keeps the
+    // `_Y0` bits, so its index-`1` wires are unfed and these are never taken.
+    for (to, from) in [
+        ("IOI_ILOGIC0_CLK", "IOI_ILOGIC1_CLK"),
+        ("IOI_ILOGIC0_CLKB", "IOI_ILOGIC1_CLKB"),
+        ("IOI_OCLK_0", "IOI_OCLK_1"),
+    ] {
+        out.push(free(to.to_owned(), from.to_owned()));
+    }
     out
 }
 
@@ -2049,9 +2107,11 @@ mod tests {
     }
 
     /// A `_SING` IO logic tile offers both halves' features on the one
-    /// wire pair it has, and the half the tile is keeps its hop.
+    /// wire pair it has, and the half the tile is keeps its hop. After
+    /// those six it offers the nine bit-less clock bridges
+    /// [`single_clock_bridges`] adds.
     ///
-    /// Which half that is, this function does not know and must not
+    /// Which half the tile is, this function does not know and must not
     /// guess: `build_arch` drops the hop whose features the tile type's
     /// feature set does not hold, and that set has already been cut to
     /// one half by `super::TileAlias`. So the table's job is to offer
@@ -2061,7 +2121,7 @@ mod tests {
     fn a_single_io_logic_tile_offers_both_halves_on_the_one_wire_set() {
         for (tile_type, side) in [("LIOI3_SING", "LIOI"), ("RIOI3_SING", "RIOI")] {
             let p = pass_throughs(tile_type);
-            assert_eq!(p.len(), 6, "{tile_type}");
+            assert_eq!(p.len(), 15, "{tile_type}");
             for (i, half) in [(0usize, 0u32), (3, 1)] {
                 assert_eq!(p[i].to, "IOI_ILOGIC0_O");
                 assert_eq!(p[i].from, format!("{side}_ILOGIC0_D"));
@@ -2079,6 +2139,17 @@ mod tests {
                 assert_eq!(p[i + 2].to, format!("{side}_OLOGIC0_TQ"));
                 assert_eq!(p[i + 2].from, "IOI_OLOGIC0_T1");
             }
+            // The clock bridges, all bit-less and side-independent.
+            let bridges: Vec<(&str, &str)> = p[6..]
+                .iter()
+                .map(|h| (h.to.as_str(), h.from.as_str()))
+                .collect();
+            assert!(p[6..].iter().all(|h| h.features.is_empty()), "{tile_type}");
+            assert!(bridges.contains(&("IOI_LEAF_GCLK0", "IOI_SING_LEAF_GCLK0")));
+            assert!(bridges.contains(&("IOI_LEAF_GCLK5", "IOI_SING_LEAF_GCLK5")));
+            assert!(bridges.contains(&("IOI_ILOGIC0_CLK", "IOI_ILOGIC1_CLK")));
+            assert!(bridges.contains(&("IOI_ILOGIC0_CLKB", "IOI_ILOGIC1_CLKB")));
+            assert!(bridges.contains(&("IOI_OCLK_0", "IOI_OCLK_1")));
         }
     }
 
