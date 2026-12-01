@@ -574,20 +574,36 @@ fn a_long_random_run_agrees_with_the_model() {
             .arg(&hex)
             .output()
             .expect("run the model");
-        if !traced.status.success() {
-            // The generator made a program the model cannot run to its
-            // halt (a random word that jumped away, say): not a verdict
-            // on the core, and counted so that it cannot hide one.
-            skipped += 1;
-            continue;
-        }
-        let trace = String::from_utf8(traced.stdout).expect("text");
         let program = bench::parse_program(&bench::read_file(&hex));
         let build = Build {
             branch_pred: (seed % 3) as u32,
             mul_fast: seed % 2 == 0,
             ..Build::new(&program.config)
         };
+        if !traced.status.success() {
+            // The generator made a program the model cannot run to its
+            // halt (a random word that turned out to be a jump into
+            // nowhere, say). That is no verdict on the core, but it must
+            // not hide one either: the core may not halt where the model
+            // runs away, and the program is counted.
+            let design = designs.get(&build);
+            let hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|_| {}));
+            let halted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut bench = Bench::new(design, RAM_WORDS, 0, seed);
+                program.load_into(&mut bench);
+                bench.run_quiet(100_000);
+            }))
+            .is_ok();
+            std::panic::set_hook(hook);
+            assert!(
+                !halted,
+                "seed {seed}, kind {kind}, {build:?}: the core halts and the model does not"
+            );
+            skipped += 1;
+            continue;
+        }
+        let trace = String::from_utf8(traced.stdout).expect("text");
         let got = core_trace(designs.get(&build), &program, seed % 4, seed);
         let expected: Vec<&str> = trace.lines().collect();
         if let Some(diff) = bench::first_difference(&expected, &got) {
@@ -595,6 +611,9 @@ fn a_long_random_run_agrees_with_the_model() {
         }
         ran += 1;
         records += expected.len();
+        if (ran + skipped) % 25 == 0 {
+            println!("... {ran} programs agree, {skipped} unusable");
+        }
     }
     let _ = fs::remove_dir_all(&scratch);
     println!("{ran} programs, {records} records, {skipped} the model could not run");

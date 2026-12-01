@@ -948,7 +948,11 @@ def main(argv):
         plat = load(words)
         hart = Hart(Config(letters), plat)
         writer = TraceWriter()
-        count = run(hart, getattr(args, "max", 5_000_000), writer)
+        # A generated program is a few thousand instructions. One that has
+        # not halted in two hundred thousand is not going to (a random
+        # word that turned out to be a jump backwards, say), and saying so
+        # at once matters to a caller that makes hundreds of them.
+        count = run(hart, getattr(args, "max", 200_000), writer)
         if args.cmd == "trace":
             sys.stdout.write(writer.text())
         else:
