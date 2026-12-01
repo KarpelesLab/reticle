@@ -957,7 +957,7 @@ def main(argv):
             sys.stdout.write(writer.text())
         else:
             if args.trace:
-                with open(args.trace, "w") as handle:
+                with open(args.trace, "w", newline="\n") as handle:
                     handle.write(writer.text())
             sys.stdout.write(plat.console.decode("latin-1"))
             print("halt=%#x records=%d retired=%d" % (plat.halted, count, hart.retired))
@@ -980,7 +980,7 @@ def main(argv):
             rv32imac_gen.write_corpus(args.dir)
         else:
             text = rv32imac_gen.program_text(args.kind, args.seed, args.config, args.size)
-            with open(args.output, "w") as handle:
+            with open(args.output, "w", newline="\n") as handle:
                 handle.write(text)
 
 

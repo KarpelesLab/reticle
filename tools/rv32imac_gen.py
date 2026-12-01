@@ -815,7 +815,7 @@ def write_corpus(directory):
     for name, kind, seed, letters, size in CORPUS:
         text = program_text(kind, seed, letters, size)
         trace = trace_text(text, letters)
-        with open(os.path.join(directory, name + ".hex"), "w") as handle:
+        with open(os.path.join(directory, name + ".hex"), "w", newline="\n") as handle:
             handle.write(text)
-        with open(os.path.join(directory, name + ".trace"), "w") as handle:
+        with open(os.path.join(directory, name + ".trace"), "w", newline="\n") as handle:
             handle.write(trace)
