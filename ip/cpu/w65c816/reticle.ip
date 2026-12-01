@@ -1,0 +1,36 @@
+# w65c816: the WDC 65C816 in a bus-cycle-accurate core — all 256 opcodes
+# in emulation and native mode, eight- and sixteen-bit M and X, the
+# 24-bit address with its bank byte, and one bus cycle per enabled clock
+# with VDA and VPA saying which cycles are internal. It is the processor
+# inside the Super Nintendo's 5A22; docs/snes.md is the plan it is the
+# first piece of.
+name w65c816
+version 0.1.0
+license MIT
+description "WDC 65C816 core: all 256 opcodes, emulation and native modes, 24-bit addressing, bus-cycle accurate with VDA / VPA, decimal mode, MVN / MVP, WAI / STP, RES / NMI / IRQ / BRK / COP"
+
+top w65c816
+target ice40
+target ecp5
+
+source rtl/w65c816.v
+
+port clk in
+port rst_n in
+port ce in
+port rdy in
+port addr out 24
+port dout out 8
+port din in 8
+port we out
+port vda out
+port vpa out
+port vp out
+port ml out
+port emu out
+port mf out
+port xf out
+port irq in
+port nmi in
+port waiting out
+port stopped out

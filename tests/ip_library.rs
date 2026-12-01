@@ -424,6 +424,11 @@ const VARIANTS: &[Variant] = &[
         params: &[("TRACE", "1")],
     },
     Variant {
+        package: "w65c816",
+        top: "w65c816",
+        params: &[],
+    },
+    Variant {
         package: "eth_mac_rmii",
         top: "eth_mac_rmii",
         params: &[("IFG_CYCLES", "48")],

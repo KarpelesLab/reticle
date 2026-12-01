@@ -37,6 +37,7 @@ ip/
               rtl/vr4300_muldiv.v  rtl/vr4300.v
     rv32imac/ reticle.ip  README.md  rtl/rv32imac_expand.v
               rtl/rv32imac_muldiv.v  rtl/rv32imac.v
+    w65c816/  reticle.ip  README.md  rtl/w65c816.v
   crypto/
     chacha20/  reticle.ip  README.md  rtl/chacha20_qr.v
                rtl/chacha20_core.v  rtl/chacha20.v
@@ -140,6 +141,7 @@ It is distributed as part of the repository instead.
 | `rv32imac` | `rv32imac`, `rv32imac_expand`, `rv32imac_muldiv` | RV32IMAC_Zicsr_Zifencei in a five-stage pipeline with machine and user modes: forwarding, branch prediction, precise traps, `mtvec` direct and vectored, `mtval`, LR/SC and the AMOs, the whole RV32C set, an iterative divider, a retirement trace on the RISC-V Formal Interface, and every extension a parameter — on `rv32i`'s bus; `ip/cpu/rv32imac/README.md` | — |
 | `mos6502` | `mos6502` | the documented MOS 6502: 56 mnemonics, 13 addressing modes, decimal mode, RES / NMI / IRQ / BRK, documented cycle counts, a `halt` that stops reads and not writes, and behind `UNOFFICIAL` the undocumented opcodes of the NMOS part | — |
 | `armv4t` | `armv4t` | ARMv4T-compatible core: the ARM and Thumb instruction sets, seven modes with banked registers, all seven exceptions, restartable aborts on the base-restored model; multi-cycle on `rv32i`'s bus and **not** cycle-exact. An independent implementation from public documentation, not an Arm product; `ip/cpu/armv4t/README.md` | — |
+| `w65c816` | `w65c816` | the WDC 65C816, bus-cycle accurate: all 256 opcodes in emulation and native mode, 24-bit addressing, VDA / VPA, decimal mode in both widths, MVN / MVP, WAI / STP; `ip/cpu/w65c816/README.md` | — |
 | `eth_mac_rmii` | `eth_mac_rmii`, `eth_mac_tx`, `eth_mac_rx` | Ethernet MAC over RMII: preamble, frame check sequence, inter-frame gap | — |
 | `spiflash_xip` | `spiflash_xip` | execute-in-place SPI flash reader, read only and cache-less | — |
 | `sdram_ctrl` | `sdram_ctrl` | SDR SDRAM controller for x16 parts: power-up sequence, refresh, open rows per bank, datasheet timings in nanoseconds | — |
@@ -359,6 +361,23 @@ binary-coded decimal arithmetic, which is where most 6502
 implementations are wrong and which `DECIMAL_MODE` can compile out. The
 two of them between them exercise almost disjoint parts of the
 toolchain.
+
+`w65c816` is a third, and is tested differently from both, because for
+it somebody else had already written the test. The 65C816 is the 6502's
+sixteen-bit successor — two modes, registers that change width under
+two flags, a 24-bit address — and it is the processor inside a Super
+Nintendo, where the chip around it chooses the length of every bus
+cycle from the address and from whether the cycle is an access at all.
+So the core is held to **every bus cycle of every instruction**, not to
+a cycle count: `tests/w65c816.rs` runs it against the SingleStepTests
+65816 vectors, five million single instructions each recorded with the
+address, data and pins of each cycle, and all of them match. Those
+vectors are 2.6 GB and are not in the repository; the gate carries
+sixty-six cases written here in the same format, and a list of
+deliberate faults that each has to fail one of them.
+[`ip/cpu/w65c816/README.md`](../ip/cpu/w65c816/README.md) has the
+result, including the two rules of the core that *no* vector reaches,
+and [`snes.md`](snes.md) is the console it is the first piece of.
 
 What is general about packaging a processor and what is specific to each
 of those two — the manifest, the bus contract, testing a core so the test
@@ -3030,6 +3049,10 @@ exactly what this table is for.
 | `armv4t` | `armv4t` | TRACE=1 | LUT6 | 48 x dff, 4319 x lut, 1 x memory 32x32, 3 x memrd, 1 x memwr | 40 |
 | `armv4t` | `armv4t` | TRACE=1 | iCE40 HX1K | 486 x SB_CARRY, 1303 x SB_DFFE, 231 x SB_DFFER, 2 x SB_DFFES, 115 x SB_DFFR, 2 x SB_DFFS, 1 x SB_GB, 416 x SB_IO, 8622 x SB_LUT4 | 24 |
 | `armv4t` | `armv4t` | TRACE=1 | ECP5 45F | 265 x CCU2C, 1 x DCCA, 4644 x LUT4, 48 x TRELLIS_DPR16X4, 629 x TRELLIS_FF, 416 x TRELLIS_IO | 24 |
+| `w65c816` | `w65c816` | (defaults) | LUT4 | 27 x dff, 4223 x lut | 24 |
+| `w65c816` | `w65c816` | (defaults) | LUT6 | 27 x dff, 3379 x lut | 22 |
+| `w65c816` | `w65c816` | (defaults) | iCE40 HX1K | 403 x SB_CARRY, 203 x SB_DFFER, 11 x SB_DFFES, 1 x SB_DFFR, 1 x SB_GB, 56 x SB_IO, 4283 x SB_LUT4 | 15 |
+| `w65c816` | `w65c816` | (defaults) | ECP5 45F | 280 x CCU2C, 1 x DCCA, 3847 x LUT4, 215 x TRELLIS_FF, 56 x TRELLIS_IO | 14 |
 | `eth_mac_rmii` | `eth_mac_rmii` | IFG_CYCLES=48 | LUT4 | 26 x dff, 314 x lut | 3 |
 | `eth_mac_rmii` | `eth_mac_rmii` | IFG_CYCLES=48 | LUT6 | 26 x dff, 278 x lut | 3 |
 | `eth_mac_rmii` | `eth_mac_rmii` | IFG_CYCLES=48 | iCE40 HX1K | 10 x SB_CARRY, 127 x SB_DFFER, 64 x SB_DFFES, 3 x SB_DFFR, 1 x SB_GB, 34 x SB_IO, 313 x SB_LUT4 | 3 |
