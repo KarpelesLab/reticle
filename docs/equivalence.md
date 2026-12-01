@@ -195,6 +195,15 @@ the 68 is proved, not merely unrefuted. The work is bounded by the graphs and by
 `MapVerifyOptions`, never by a clock, which is what CI on a slower machine
 needs.
 
+Those counts are from when that paragraph was written, and `rv32i` is no
+longer the largest. `rv32imac` with every extension and its iterative
+multiplier is **14 147 AIG nodes and 5810 cells** at LUT4 (14 485 and 4187
+as the 7 series maps), two and a half times `rv32i`, and it is proved in
+each of the five mappings the test now makes of a block (measured
+2026-12-01). With its single-product multiplier it is not in the test at
+all: nothing that test maps puts a product on a DSP block, so it would be
+proving a 33 x 33 multiplier in lookup tables, which nobody builds.
+
 ## Not yet
 
 The sequential case (bounded search and k-induction over a miter with

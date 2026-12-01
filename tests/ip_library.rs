@@ -362,6 +362,28 @@ const VARIANTS: &[Variant] = &[
         top: "rv32i",
         params: &[("REGFILE_BRAM", "1")],
     },
+    // rv32imac twice: the smallest build, and every extension with the
+    // shift-and-add multiplier. The single-product multiplier is left out
+    // on purpose: nothing these rows measure puts a product on a DSP
+    // block, so with it they would be measuring a 33 x 33 multiplier in
+    // lookup tables, which is what MUL_FAST = 0 is there to avoid.
+    // `ip/cpu/rv32imac/README.md` has the figures with DSP blocks.
+    Variant {
+        package: "rv32imac",
+        top: "rv32imac",
+        params: &[
+            ("EXT_M", "0"),
+            ("EXT_A", "0"),
+            ("EXT_C", "0"),
+            ("EXT_U", "0"),
+            ("BRANCH_PRED", "0"),
+        ],
+    },
+    Variant {
+        package: "rv32imac",
+        top: "rv32imac",
+        params: &[("MUL_FAST", "0")],
+    },
     Variant {
         package: "mos6502",
         top: "mos6502",

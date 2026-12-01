@@ -35,6 +35,8 @@ ip/
     rv32i/    reticle.ip  rtl/rv32i.v
     vr4300/   reticle.ip  README.md  rtl/vr4300_tlb.v
               rtl/vr4300_muldiv.v  rtl/vr4300.v
+    rv32imac/ reticle.ip  README.md  rtl/rv32imac_expand.v
+              rtl/rv32imac_muldiv.v  rtl/rv32imac.v
   crypto/
     chacha20/  reticle.ip  README.md  rtl/chacha20_qr.v
                rtl/chacha20_core.v  rtl/chacha20.v
@@ -134,6 +136,7 @@ It is distributed as part of the repository instead.
 | `axil_gpio` | `axil_gpio` | AXI4-Lite GPIO subordinate: data, direction and set registers | `cdc_sync` |
 | `ram_wrapper` | `ram_sdp`, `ram_sp` | portable block RAM wrappers, single and simple dual port, optional output register | — |
 | `rv32i` | `rv32i` | the whole RV32I base integer set, multi-cycle, machine-mode CSRs, traps and interrupts | — |
+| `rv32imac` | `rv32imac`, `rv32imac_expand`, `rv32imac_muldiv` | RV32IMAC_Zicsr_Zifencei in a five-stage pipeline with machine and user modes: forwarding, branch prediction, precise traps, `mtvec` direct and vectored, `mtval`, LR/SC and the AMOs, the whole RV32C set, an iterative divider, a retirement trace on the RISC-V Formal Interface, and every extension a parameter — on `rv32i`'s bus; `ip/cpu/rv32imac/README.md` | — |
 | `mos6502` | `mos6502` | the documented MOS 6502: 56 mnemonics, 13 addressing modes, decimal mode, RES / NMI / IRQ / BRK, documented cycle counts | — |
 | `armv4t` | `armv4t` | ARMv4T-compatible core: the ARM and Thumb instruction sets, seven modes with banked registers, all seven exceptions, restartable aborts on the base-restored model; multi-cycle on `rv32i`'s bus and **not** cycle-exact. An independent implementation from public documentation, not an Arm product; `ip/cpu/armv4t/README.md` | — |
 | `eth_mac_rmii` | `eth_mac_rmii`, `eth_mac_tx`, `eth_mac_rx` | Ethernet MAC over RMII: preamble, frame check sequence, inter-frame gap | — |
@@ -1945,6 +1948,12 @@ is the part that matters:
   output register, and the read-first behaviour on a write.
 - **`rv32i`** — real machine code, assembled in the test and run. See
   [below](#what-the-processor-actually-executes).
+- **`rv32imac`** — three layers that do not share an author's reading
+  where that could be arranged: its retirement trace against an
+  instruction-set model, the official architecture tests against the
+  signatures the suite ships, and C compiled by GCC against what the
+  same C prints on the host. See
+  [below](#and-what-the-pipelined-core-is-held-to).
 - **`mos6502`** — real 6502 machine code, assembled in the test from the
   documented opcode matrix and run against a 64 KiB memory, with the
   cycle count of every instruction checked against the reference.
@@ -2457,6 +2466,36 @@ flavours run every program.
 | `rv32i_sums_an_array_in_a_loop` | eight words summed through a `lw` / `add` / `addi` / `bne` loop and the total stored past the end of the array |
 | `rv32i_runs_a_recursive_function_on_the_stack` | Fibonacci of ten by the definition: two nested calls per frame, the return address and the argument saved on a stack, 177 calls and about two thousand instructions, and the stack pointer back where it started |
 
+### And what the pipelined core is held to
+
+`rv32imac` is a pipeline, and a pipeline's faults are the ones a handful
+of directed programs do not find: a value forwarded from the wrong stage,
+a store that still writes under an interrupt, an instruction fetched
+down a path that was left. So it is not tested the way `rv32i` is. It
+has a **retirement trace** — the RISC-V Formal Interface, one record an
+instruction — and three things to compare it or its results with, each
+from a different source. `tests/ip_rv32imac.rs` and
+`tests/ip_rv32imac_sw.rs`; the package's
+[README](../ip/cpu/rv32imac/README.md) has what each would and would not
+catch, and the table of which claim rests on which.
+
+| Test | What it holds |
+|------|---------------|
+| `the_corpus_retires_as_the_model_says` | ten generated programs (`testdata/ip/rv32imac/`, five configurations of the core) retire exactly what `tools/rv32imac_model.py`, an instruction-set model with no pipeline in it, says: pc, instruction, next pc, trap, privilege mode, source and destination registers with their values, the memory access, and `mstatus` / `mepc` / `mcause` / `mtval` afterwards — with no wait states, with random ones, under each branch predictor and with the iterative multiplier. Every run also checks the bus contract cycle by cycle |
+| `interrupts_at_random_cycles_change_nothing_but_the_handler` | two programs with the bench raising an interrupt line at random cycles, thousands of interrupts in all: outside the handler the core retires exactly what the model retires with no interrupt |
+| `the_committed_corpus_is_what_the_model_writes` | the corpus is byte for byte what the generator and the model write today |
+| `planted_faults_are_caught` | thirteen one-line faults planted in the RTL text — forwarding from the wrong stage, no load-use stall, `mepc` of an interrupted instruction, a C.JAL immediate bit, SC.W without a reservation, and eight more — each makes a corpus program fail, and the unmodified core does not |
+| `arch_i`, `arch_m`, `arch_c`, `arch_zifencei`, `arch_privilege` | the official `riscv-arch-test` 2.7.4, fetched and never committed, against **the signatures the suite ships**: 89 tests run and pass; one (`jalr-01`) is not assembled by current binutils and is reported as that |
+| `arch_a` | the nine AMO tests of release 3.9.1, which ships no signatures: they come from the model, so this one is not independent of the first row and says so when it runs |
+| `compiled_c_runs` | a CRC, three sorts, a division torture and four benchmark-style kernels, compiled by GCC for RV32IMAC and for RV32I, print on the core what the same sources print when built for the host |
+| `the_model_runs_the_compiled_c` | the model, given the binaries of two of those programs, prints the same — the reference of the first row held to something other than its author |
+| `the_soc_example_runs_on_this_core` | `examples/soc`'s top level with its `rv32i` instance swapped for `rv32imac` prints the example's line; and without holding the fetch off the ROM port the example shares between its buses, it does not |
+
+The architecture tests and the compiler are skipped with a printed reason
+where they are not installed, so a green run on another machine may have
+run only the first four rows. The suite at those releases has no test
+for Zicsr, interrupts, WFI, user mode or LR/SC: those rest on the model.
+
 ### And what the 6502 executes
 
 `mos6502` is tested the same way and harder, because on a 6502 being
@@ -2598,6 +2637,79 @@ more `SB_CARRY`. The LUT depth does not move, because the decimal path
 is beside the binary one and not in front of it, so the parameter buys
 area back and nothing else. Off, D is still a flag — SED, CLD, PHP and
 PLP all see it — and ADC and SBC simply ignore it.
+
+### Two RISC-V cores, side by side
+
+`rv32i` and `rv32imac` are in the table below like every other block,
+`rv32imac` twice: its smallest build (no M, A, C or user mode, no branch
+prediction) and every extension with the shift-and-add multiplier. The
+table's rows cannot show the single-product multiplier fairly, because
+nothing they measure puts a product on a DSP block, and they have no
+clock rate in them. So the two cores were also built through `reticle
+fpga` the way a person would, each behind the same four-pin harness
+(`testdata/fpga/rv32imac/`: inputs from a shift register, outputs into a
+register XORed down to one pin, 208 flip-flops of its own around `rv32i`
+and 209 around `rv32imac`), on 2026-12-01:
+
+| Device | Core and build | LUTs | Flip-flops | Block RAM | DSP | Carry | Depth | Routed estimate |
+|---|---|---|---|---|---|---|---|---|
+| XC7A100T-FGG484, grade 2 | `rv32i`, `REGFILE_BRAM=1` | 1487 LUT6 | 571 | 2 RAMB18E1 | 0 | 60 CARRY4 | 8 | **10.16 ns** |
+| | `rv32imac`, smallest | 2476 LUT6 | 1077 | 2 RAMB18E1 | 0 | 92 CARRY4 | 9 | **11.28 ns** |
+| | `rv32imac`, full | 3841 LUT6 | 1448 | 2 RAMB18E1 | 4 DSP48E1 | 174 CARRY4 | 10 | **11.24 ns** |
+| LFE5U-12F-CABGA256 | `rv32i`, `REGFILE_BRAM=1` | 2101 LUT4 | 568 | 4 DP16KD | 0 | 117 CCU2C | 33 | none: see below |
+| | `rv32imac`, smallest | 3149 LUT4 | 1074 | 4 DP16KD | 0 | 179 CCU2C | 45 | none |
+| | `rv32imac`, full, `MUL_FAST=0` | 5037 LUT4 | 1380 | 4 DP16KD | 0 | 213 CCU2C | 43 | none |
+| iCE40 HX8K-CT256 | `rv32i`, `REGFILE_BRAM=1` | 2420 SB_LUT4 | 568 | 4 SB_RAM40_4K | 0 | 220 SB_CARRY | 34 | not routed |
+| | `rv32imac`, smallest | 3341 SB_LUT4 | 1074 | 4 SB_RAM40_4K | 0 | 336 SB_CARRY | 45 | not routed |
+| | `rv32imac`, full, `MUL_FAST=0` | 5255 SB_LUT4 | 1380 | 4 SB_RAM40_4K | 0 | 399 SB_CARRY | 43 | not routed |
+
+What each column is worth:
+
+- **The 7-series estimate is the flow's own** (`--timing-driven
+  --speed-grade 2`, the delay model fitted to Vivado's timer), placed and
+  routed by this crate to a bitstream whose every set bit decodes back
+  through the database. It is a model's opinion and no part was loaded.
+- **The ECP5 has no estimate in nanoseconds**, because this flow has no
+  delay model for the family: [`fpga-trellis.md`](fpga-trellis.md) says so
+  under "What is still a reading", and the slack `reticle timing` prints
+  there is a count of logic levels. What is in the table is the depth, in
+  cells with each carry cell counted. What the flow does say about the ECP5 builds is that they fit and
+route: each was placed and routed on the 12F to a bitstream whose set
+bits all decode back through the database with none unexplained, and
+whose arcs are exactly the ones the router chose — 74 149 bits for
+`rv32i`, 116 918 for the smallest `rv32imac` and 183 351 for the
+full one. That is a statement about the fabric and not about speed, and
+no bitstream was loaded into a part.
+- **The iCE40 rows are mapping only**: no IceStorm database was fetched,
+  so nothing was placed. All three fit an HX8K's 7680 lookup tables by
+  count (31%, 44% and 68%).
+- **The full build is `MUL_FAST=0` everywhere but the 7 series.** A
+  Verilog multiply only reaches a DSP block in this flow on the 7 series
+  (`fpga-trellis.md`, "Why nobody met it sooner", is why for the ECP5; the
+  iCE40 mapper infers none). Mapped anyway with the single product, the
+  full build is 9612 LUT4 at depth 123 on the ECP5 — a 33 x 33 multiplier
+  in lookup tables — against 5037 at depth 43 with the iterative one.
+
+And the trade, which is the point of having both:
+
+| | `rv32i` | `rv32imac`, smallest | `rv32imac`, full |
+|---|---|---|---|
+| instructions per clock, memories that answer at once | 0.33 to 0.5 (two clocks, three with a data access, by its header) | 0.68 to 0.79 on compiled C | 0.70 to 0.84 on compiled C, 0.52 on a division torture |
+| lookup tables, ECP5 (the full build with `MUL_FAST=0`) | 2101 | 3149 | 5037 |
+| flip-flops, ECP5, less the harness | 360 | 865 | 1171 |
+| 7-series routed estimate | 10.16 ns | 11.28 ns | 11.24 ns |
+| what a compiler can target | RV32I | RV32I | RV32IMAC, user mode |
+
+`rv32imac` is not faster by the clock: by the flow's estimate it is
+11.28 ns for the smallest build and 11.24 ns for the full one against
+10.16 ns, because its execute stage does what `rv32i`'s EXEC state does —
+add, compare, choose the next pc — with forwarding in front of it. What it
+buys is clocks per instruction, and what it costs is half as many lookup
+tables again for the smallest build and nearly two and a half times for
+the full one.
+The instructions-per-clock figures are counted retirements over counted
+clocks, from programs of this repository's own; the package's README has
+the table and what it does not show.
 
 **The two crypto blocks are where `LUT depth` and the carry chain part
 company, and the numbers say which backend infers one.** A ChaCha20
@@ -2880,6 +2992,14 @@ exactly what this table is for.
 | `rv32i` | `rv32i` | REGFILE_BRAM=1 | LUT6 | 16 x dff, 2176 x lut, 1 x memory 32x32, 2 x memrd, 1 x memwr | 28 |
 | `rv32i` | `rv32i` | REGFILE_BRAM=1 | iCE40 HX1K | 220 x SB_CARRY, 2 x SB_DFFE, 292 x SB_DFFER, 66 x SB_DFFR, 1 x SB_GB, 208 x SB_IO, 2358 x SB_LUT4, 4 x SB_RAM40_4K | 34 |
 | `rv32i` | `rv32i` | REGFILE_BRAM=1 | ECP5 45F | 117 x CCU2C, 1 x DCCA, 4 x DP16KD, 2041 x LUT4, 360 x TRELLIS_FF, 208 x TRELLIS_IO | 33 |
+| `rv32imac` | `rv32imac` | EXT_M=0, EXT_A=0, EXT_C=0, EXT_U=0, BRANCH_PRED=0 | LUT4 | 69 x dff, 3743 x lut, 1 x memory 32x32, 2 x memrd, 1 x memwr | 53 |
+| `rv32imac` | `rv32imac` | EXT_M=0, EXT_A=0, EXT_C=0, EXT_U=0, BRANCH_PRED=0 | LUT6 | 69 x dff, 2904 x lut, 1 x memory 32x32, 2 x memrd, 1 x memwr | 47 |
+| `rv32imac` | `rv32imac` | EXT_M=0, EXT_A=0, EXT_C=0, EXT_U=0, BRANCH_PRED=0 | iCE40 HX1K | 336 x SB_CARRY, 662 x SB_DFFER, 203 x SB_DFFR, 1 x SB_GB, 720 x SB_IO, 3279 x SB_LUT4, 4 x SB_RAM40_4K | 45 |
+| `rv32imac` | `rv32imac` | EXT_M=0, EXT_A=0, EXT_C=0, EXT_U=0, BRANCH_PRED=0 | ECP5 45F | 179 x CCU2C, 1 x DCCA, 4 x DP16KD, 3088 x LUT4, 865 x TRELLIS_FF, 720 x TRELLIS_IO | 45 |
+| `rv32imac` | `rv32imac` | MUL_FAST=0 | LUT4 | 153 x dff, 5810 x lut, 1 x memory 32x32, 2 x memrd, 1 x memwr | 52 |
+| `rv32imac` | `rv32imac` | MUL_FAST=0 | LUT6 | 153 x dff, 4481 x lut, 1 x memory 32x32, 2 x memrd, 1 x memwr | 47 |
+| `rv32imac` | `rv32imac` | MUL_FAST=0 | iCE40 HX1K | 399 x SB_CARRY, 966 x SB_DFFER, 2 x SB_DFFES, 203 x SB_DFFR, 1 x SB_GB, 720 x SB_IO, 5198 x SB_LUT4, 4 x SB_RAM40_4K | 43 |
+| `rv32imac` | `rv32imac` | MUL_FAST=0 | ECP5 45F | 213 x CCU2C, 1 x DCCA, 4 x DP16KD, 4981 x LUT4, 1171 x TRELLIS_FF, 720 x TRELLIS_IO | 43 |
 | `mos6502` | `mos6502` | DECIMAL_MODE=1 | LUT4 | 25 x dff, 1710 x lut | 18 |
 | `mos6502` | `mos6502` | DECIMAL_MODE=1 | LUT6 | 25 x dff, 1364 x lut | 18 |
 | `mos6502` | `mos6502` | DECIMAL_MODE=1 | iCE40 HX1K | 179 x SB_CARRY, 132 x SB_DFFER, 4 x SB_DFFES, 3 x SB_DFFR, 1 x SB_GB, 57 x SB_IO, 1731 x SB_LUT4 | 16 |

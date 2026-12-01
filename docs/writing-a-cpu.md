@@ -143,6 +143,26 @@ run **both ways through almost every test** — `const DECIMALS: [&str; 2]
 same expectations, because a program that does not use decimal mode has
 to behave identically on each.
 
+**The library's second RISC-V core goes the other way, and the paragraph
+above is the bill for it.**
+[`ip/cpu/rv32imac`](../ip/cpu/rv32imac) has `EXT_M`, `DIVIDER`, `EXT_A`,
+`EXT_C` and `EXT_U`: parameters that change which programs run, which is
+exactly what this section says not to have. They are there because RISC-V
+is itself defined that way — the extensions are the architecture's own
+options, a compiler is told the same letters with `-march`, and `misa`
+reports them — so a build without `C` is not a second core wearing the
+first one's name, it is RV32IMA and says so. The test matrix does
+multiply, and it is paid rather than waved away: the instruction-set
+model takes the same letters, the generator emits programs for a
+configuration, the committed corpus has programs for five of them, and
+an instruction of an extension that is not built has to trap in both the
+model and the core. What is *not* run is every combination against every
+layer: the architecture tests run on the full build only, the compiled C
+on the full build and the smallest and nothing in between, and the
+package's README says so in its table of what rests on what. A core whose architecture is not
+modular in its own specification has no such excuse, and for those the
+rule stands.
+
 ### Ports
 
 `port <name> <in|out|inout> [width]`, one line each. These are the
