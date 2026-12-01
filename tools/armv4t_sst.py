@@ -35,7 +35,11 @@ test that is not in the first bin, which is what `tests/ip_armv4t.rs`
 holds the core to on those tests.
 
 Usage:
-  armv4t_sst.py DIR [--limit N] [--only NAME] [--show K] [--expect OUT]
+  armv4t_sst.py DIR [--limit N] [--only PART] [--class NAME] [--show K]
+                [--expect OUT] [-v]
+
+`--only` takes every class whose name contains PART, `--class` the one
+class of exactly that name.
 """
 
 import glob
@@ -215,6 +219,7 @@ def main(argv):
     where = argv[0]
     limit = None
     only = None
+    exactly = None
     show = 3
     expect = None
     verbose = False
@@ -224,6 +229,8 @@ def main(argv):
             limit = int(argv[i + 1])
         elif argv[i] == "--only":
             only = argv[i + 1]
+        elif argv[i] == "--class":
+            exactly = argv[i + 1]
         elif argv[i] == "--show":
             show = int(argv[i + 1])
         elif argv[i] == "--expect":
@@ -243,6 +250,8 @@ def main(argv):
     for path in files:
         name = os.path.basename(path)[:-9]
         if only and only not in name:
+            continue
+        if exactly and exactly != name:
             continue
         counts = dict.fromkeys(bins, 0)
         shown = []

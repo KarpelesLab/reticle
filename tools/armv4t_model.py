@@ -742,9 +742,11 @@ class Cpu:
                 else:
                     self.put(r, word, bank)
             else:
-                if r == rn and not first and wb and not user_bank:
+                if r == rn and not first and wb and not user_bank and rn != 15:
                     # The base, not first in the list: UNPREDICTABLE, and
-                    # the value stored is the written-back one.
+                    # the value stored is the written-back one. (Not the
+                    # PC, which is never written back: it is stored as
+                    # it is stored anywhere.)
                     self.unp()
                     value = final
                 else:
