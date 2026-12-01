@@ -1,0 +1,312 @@
+# `h264_dec`
+
+The H.264 decoder joined: an Annex B byte stream in, decoded pictures in
+SDRAM through two `sdram_burst` client ports, and the order to show them
+in.
+
+| module | what it is |
+|---|---|
+| `h264_dec` | the package's `top`: `h264_parse`, `h264_mvpred`, `h264_dpb`, `h264_recon` and `h264_inter` wired as [`docs/h264-decoder.md`](../../../docs/h264-decoder.md) lays the contract out |
+| `h264_dpb` | the decoded picture buffer manager: picture order count (8.2.1), reference list construction and modification for P slices (8.2.4), reference marking (8.2.5), which frame slot each picture is written to and each ref_idx names, and output order (C.4.5.3) |
+
+Written from ITU-T Recommendation H.264, edition V16 (06/2026); clause
+numbers are that edition's. No other decoder's source was read. ffmpeg is
+run as a black box, to decode streams for comparison.
+
+**Nothing here has been on a board.** What is proved is what
+`tests/ip_h264_dec.rs` and `tests/ip_h264_dpb.rs` check in simulation, and
+what the FPGA flow reports; *What is checked* says which is which.
+
+It decodes what its stages decode: CAVLC I and P slices of 8-bit 4:2:0
+frame pictures with the 4x4 transform. *Not done* is at the end.
+
+## `h264_dpb`
+
+`docs/h264-decoder.md`, "The decoded picture buffer", is its interface:
+ports, what it does at each token, and what B slices will need of it. In
+short, it sits in the token stream last before the fork to `h264_recon`
+and `h264_inter`, passes every token unchanged, and
+
+- holds a picture's `SLICE_FIRST` until it has found the picture a frame
+  slot that is not a reference, not waiting for output and not with the
+  display;
+- builds each P slice's list 0 from the `SLICE_REF`, `RPLM` tokens as
+  they pass, and has it on `map_frames` by the slice's `SLICE_QP`;
+- gives `h264_recon` each motion vector with the *frame slot* its
+  reference index names, so that boundary strengths compare pictures;
+- after `PIC_END`, takes nothing more until `h264_recon` says the picture
+  is all in memory, then does the marking and hands pictures to the
+  display in output order.
+
+**How it is built.** Sixteen slots: two 16-bit vectors say which are
+short-term and long-term references, two more which wait for output and
+which the display has; FrameNum, LongTermFrameIdx and PicOrderCnt of each
+are distributed RAM. Everything that searches — the next entry of the
+initial list, the picture an `RPLM` or an `MMCO` names, the sliding
+window's oldest picture, the smallest order count to output — is one scan
+of the sixteen slots, a slot a cycle, with one FrameNumWrap subtractor
+and one comparator shared by all of them. The list is seventeen 5-bit
+registers (`{names a picture, slot}`), the seventeenth being the entry
+8.2.4.3 makes the list temporarily longer by.
+
+**What it costs in cycles**, all between tokens, none per macroblock:
+a P slice's initial list is 17 cycles an entry (at most 16 entries), a
+list modification about 20 plus one per entry behind it, marking 17 a
+memory_management_control_operation, a picture output 18. At 720p that
+is a few hundred cycles a picture against 3 600 macroblocks of some 900
+each.
+
+**The frame slots.** `NSLOT` of them, at most 16 (the frame index is four
+bits in `h264_recon` and `h264_inter`), and no more than the memory holds:
+`frame_addr`'s README gives 23 frames of 1280x720, and the same
+arithmetic gives 22 of 720x1280 (40 x 6 + 2 x 20 x 3 = 360 rows a frame
+in each bank, of 8 192). The buffer of C.4.5.3 is min(MaxDpbFrames,
+`NSLOT` − 2) frames. At Level 3.1, 720p, MaxDpbFrames is 18 000 / 3 600
+= 5.
+
+## `h264_dec`
+
+```text
+bytes ─► h264_parse ─► h264_mvpred ─► h264_dpb ─┬─► h264_recon ─► port 0 (writes)
+                                                │        ▲ prediction
+                                                └─► h264_inter ◄─ port 1 (reads)
+```
+
+| port | |
+|---|---|
+| `in_byte`, `in_valid`, `in_last`, `in_ready` | the Annex B byte stream; `in_last` with the final byte |
+| `cmd_*`, `wr_*`, `rd_*` | two `sdram_burst` client ports, packed as the controller packs them (port *p* is bits `[p*W +: W]`): port 0 is `h264_recon`'s and only writes, port 1 `h264_inter`'s and only reads |
+| `disp_valid`, `disp_ready`, `disp_frame[3:0]`, `disp_poc[31:0]` | the next picture to show |
+| `rel_valid`, `rel_frame[3:0]` | the display gives a slot back |
+| `status[7:0]` | `h264_dpb`'s, sticky |
+
+| parameter | |
+|---|---|
+| `MAX_W_MBS` | the widest picture in macroblocks, for the stages' line buffers (80) |
+| `TW`, `TH` | `frame_addr`'s luma tiles across and down — the picture's size in 32-sample tiles, rounded up — handed to **both** of its users, `h264_recon` and `h264_inter`. 40 and 23 for 1280x720 (the default); **23 and 40 for 720x1280** |
+| `NSLOT` | frame slots, 3 to 16 |
+| `REORDER` | what the VUI's max_num_reorder_frames would say; 16 is "not known" |
+| `EOS_WAIT` | quiet cycles after the byte marked `in_last` before the pictures still waiting are output |
+
+### For a display
+
+**`disp_valid` means: the picture in slot `disp_frame` is completely
+written to SDRAM, and it is the next one to show.** Both halves hold by
+construction — a picture is only entered into the buffer after
+`h264_recon`'s `pic_done`, which follows the last beat of its last burst
+— and the end-to-end test reads every sample of the frame out of the
+memory model in the very cycle `disp_valid` is taken, so a frame offered
+early would fail it (and did: the fault that starts the next picture
+before `pic_done` is caught at "never written").
+
+The display takes the frame with `disp_ready`, reads it through its own
+`sdram_burst` port with `frame_addr` at the same `TW` and `TH`, and from
+that cycle owns the slot: the decoder will not write there until the
+display returns it on `rel_valid` / `rel_frame`. The usual pattern is to
+return the previous frame once the flip to the new one has happened. A
+display that holds `disp_ready` low stalls the decoder between pictures,
+which is how it paces a stream that arrives faster than it is shown. A
+display that never returns slots stops the decoder when they run out.
+With Constrained Baseline as libx264 writes it (pic_order_cnt_type 2, or
+no reordering) each picture is offered as soon as it is written, in
+decoding order.
+
+Nothing orders port 0 against port 1 in the controller. What keeps a
+reference read behind the write it needs is that `h264_dpb` lets no token
+of the next picture through until the current one's `pic_done`.
+
+### Picture height
+
+Asked of every stage for 720x1280 (45 x 80 macroblocks), read from the
+source, and then run:
+
+| where | what counts rows | limit |
+|---|---|---|
+| `h264_parse` | FrameHeightInMbs and the macroblock row, 12 bits; the macroblock address, 16 | 4 095 rows; its line buffer is by width (`MAX_W_MBS` 128) |
+| `h264_mvpred` | the macroblock row, 12 bits | line buffer by width (80) |
+| `h264_recon` | `mb_y` and the height, 7 bits; CurrMbAddr and first_mb_in_slice, 13; a row record's sample row, 11 | 127 rows, 8 191 macroblocks, 2 047 lines; line buffers by width (80) |
+| `h264_inter` | the height, 7 bits; sample rows, 11; the cache tag's row, `y[10:5]` | 127 rows, 2 047 lines |
+| `h264_dpb` | PicSizeInMbs for MaxDpbFrames, 16 bits | none on height |
+| `frame_addr` | `y` 11 bits, the row 13 | 2 047 lines; 22 frames at `TW` 23, `TH` 40, of which this uses at most 16 |
+
+So nothing limits the height below 2 032 lines. **What was wrong was the
+layout**: `h264_recon`'s `frame_addr` was instantiated at its defaults
+with no way to change them, and so was `h264_inter`'s once the stub was
+replaced, so a 720x1280 picture would have been addressed as if it were
+1280x720 — rows past 736 running into the chroma planes and the next
+frame's. Both now take `TW` and `TH`, and `h264_dec` hands the same pair
+to both.
+
+## What is checked
+
+"Matches ffmpeg" below means the md5 of each cropped I420 frame, read out
+of the memory model in the order the decoder displays them, equals the
+md5 of the frame ffmpeg's decoder wrote (`testdata/ip/h264/*.md5`, which
+`tools/h264_model.py` is held to as well).
+
+| claim | test | checked or quoted |
+|---|---|---|
+| Annex B bytes in, every sample of every picture out, in output order | `dec_decodes_streams_end_to_end`: 5 streams, 44 pictures, in the gate. `dec_decodes_every_baseline_stream` (ignored: six minutes): **all 29 streams of the corpus inside the scope, 183 pictures, every frame matches ffmpeg** | **checked** |
+| the same with the input, both memory ports and the display stalling three cycles in ten, a slower memory, and `REORDER` 2 and 16 | `dec_keeps_output_order_with_*` | **checked** |
+| `REORDER` is used, and order is compared and not only content | `dec_shows_pictures_out_of_order_when_told_there_is_no_reordering`: `craft_reorder` with `REORDER` 0 must fail | **checked** |
+| the comparison fails when the design is wrong | nine `fault_*` tests, below | **checked** |
+| lists, slots, order counts, output order, token pass-through, against a model in the Recommendation's shape | `dpb_matches_the_model_on_random_sequences`: 1 600 pictures, 2 939 list modifications (548 naming a long-term picture), 159 pictures output ahead of one decoded earlier | **checked**, against a model by the same hand |
+| no_output_of_prior_pics_flag | `dpb_drops_what_an_idr_says_not_to_output`: 53 pictures dropped | **checked** against that model only: no stream sets the flag, so ffmpeg has not been asked |
+| handshakes are functions of registers | `dpb_handshakes_are_functions_of_registers` | **checked** on the timing graph |
+| a stream outside the scope is refused | `dec_reports_a_stream_it_cannot_decode`: CABAC gives `status[0]` and no frame | **checked** for CABAC only; see *Not done* for what is decoded wrongly instead |
+| 720x1280 | `dec_decodes_720x1280` (ignored; the stream is made by `tools/h264_streams.sh --hd`) | see *Full-size pictures* |
+| a reference read never overtakes its write in the real controller | — | **argued** from `sdram_burst`'s header, not measured: the memory in these tests is a model of the port |
+| Table A-1's MaxDpbMbs | — | **quoted** |
+
+### The deliberate faults
+
+Each is one edit to one source file, applied by the test before it
+elaborates, and each must make a stream fail:
+
+| fault | stream | how it shows |
+|---|---|---|
+| the MMCOs ignored | `craft_mmco_poc0` | frame 5 differs |
+| the sliding window never drops a picture | `craft_mmco_poc0` | frame 6 differs |
+| list modification left out | `craft_mmco_poc0` | frame 5 differs |
+| the initial list starts with its long-term pictures | `craft_mmco_poc0` | frame 4 differs |
+| FrameNumWrap taken as FrameNum | `craft_mmco_poc0` | frame 18 differs: the first picture after frame_num wraps |
+| a picture written over a short-term reference | `craft_mmco_poc0` | the decoder stops with `status[2]` after 3 frames |
+| ref_idx 0 and 1 given each other's slots | `p_32x32_dump` | frame 2 differs |
+| the next picture started before this one is in memory | `p_32x32_dump` | frame 0: a sample "never written" |
+| boundary strengths from ref_idx, not the picture | `craft_dup_list` | frame 1 differs |
+
+Eleven more were tried on `tests/ip_h264_dpb.rs` once, by hand, and each
+failed it: operation 4's bound off by one, picNumL0NoWrap not wrapped,
+the largest order count bumped instead of the smallest, operation 3
+keeping the old holder of its index, the display's slot reused,
+PicOrderCntMsb never moving, FrameNumOffset never moving, the closing-up
+of 8.2.4.3 left out, operation 1 ignored, an IDR picture's
+long_term_reference_flag ignored, no_output_of_prior_pics_flag ignored.
+
+### What these tests would not catch
+
+- A marking mistake that no later picture predicts from and that does not
+  change the output order. The random test sees every list, so a wrong
+  marking shows at the next P slice; a mistake only visible in *when* a
+  slot is freed would not show at all unless slots ran out.
+- Anything about *when* a picture is output, beyond its order: C.4.5.3's
+  timing is not compared with another decoder's.
+- `tests/ip_h264_dpb.rs`'s model is by the same hand as the hardware. It
+  **was wrong three times while it was written**, each time about what a
+  legal stream is and not about the hardware: an operation 5's picture
+  put in the old output period, a full buffer of long-term pictures left
+  to a sliding window that cannot empty it, and an operation 4 that
+  removed the long-term index operation 6 had just given the current
+  picture. The crafted streams against ffmpeg are the independent check.
+- The real controller. The memory model answers as the port's contract
+  says and checks the port's rules; it has no refresh, no arbitration and
+  no calibration.
+
+## What joining the stages exposed
+
+1. **`h264_inter` asked for its reference map at `SLICE_HDR`, which
+   deadlocks.** The list is built from tokens that follow the header
+   (`SLICE_POC`, `SLICE_REF`, `RPLM`), and `h264_inter` took none of them
+   until it had the map. Its tests supplied the map from outside, so it
+   never showed. It now waits at `SLICE_QP`, the first token after
+   everything a list depends on.
+2. **`frame_addr` was at its defaults in `h264_recon` with no parameter to
+   change them** — found by the question about 720x1280, not by a test.
+   Any picture not laid out as 40 x 23 tiles would have been written over
+   its own chroma. `TW` and `TH` now reach both instances.
+3. **`h264_recon` is not eligible for the compiled simulator**, so the
+   joined decoder runs on the event-driven one: about 7 000 cycles a
+   second here, which is why the full-size runs are an hour and ignored.
+   Not a fault of the design; it is why the gate's end-to-end test is
+   five small streams.
+4. **A picture offered to the display is the first place cropping
+   matters**, and nothing in the RTL crops: the frame in SDRAM is the
+   whole coded picture, and `SPS_CROP` is the display's to apply. The
+   test applies it from the parser's token.
+5. **Streams outside the scope are not all refused.** CABAC and B slices
+   are (`ERROR`), but a CAVLC stream that uses the 8x8 transform is
+   decoded *wrongly*, with nothing said: `i8_cavlc_128x96` comes out with
+   frames that differ and `status` 0, and so did `high_cavlc_64x48`
+   (which also uses weighted prediction). The parser passes the syntax on
+   and `h264_recon` ignores `MB_CBP[8]`, `h264_inter` `PWT`. The 8x8
+   transform is being added to `h264_recon` elsewhere, so nothing flags
+   it here; for weighted prediction `h264_dpb` now raises `status[7]` at
+   a P slice whose `SLICE_HDR[13]` is set. Weighted prediction *alone*
+   was not observed going wrong: the corpus's only CAVLC stream with it
+   also has the 8x8 transform.
+6. **A stream that is refused never ends.** After an `ERROR` the picture
+   has no `PIC_END`, `h264_recon` never raises `pic_done`, and pictures
+   already decoded stay undisplayed (`b_cavlc_64x48`: 4 of 8 frames out,
+   `status` 0x07). Both READMEs said so of their own stage; joined, it
+   means one bad slice stops the decoder until reset.
+
+No fault was found in `h264_parse`, `h264_mvpred` or `h264_recon`'s
+arithmetic: the first joined run of an I stream and of a P stream both
+matched ffmpeg.
+
+## Measured
+
+**Cycles a macroblock**, whole decoder, memory answering in 12 cycles and
+never refusing, from `dec_decodes_every_baseline_stream`. These pictures
+are 4 to 30 macroblocks, so each carries a large fixed cost — the
+4 096-cycle wait at the end of the stream and `h264_inter`'s 3 072-cycle
+cache flush per picture are spread over a handful of macroblocks — and
+the numbers say little about 720p:
+
+| stream | macroblocks | cycles / macroblock |
+|---|---|---|
+| `p_80x48_pan` (6 pictures of 15) | 90 | 873 |
+| `p_64x48_ref4` (10 of 12) | 120 | 989 |
+| `p_64x48_parts` (6 of 12) | 72 | 1 107 |
+| `craft_mmco_poc0` (22 of 4) | 88 | 1 557 |
+| `intra_48x32_qp1` (2 of 6, QP 1) | 12 | 2 549 |
+
+The budget at 720p30 and 100 MHz is 925. See *Full-size pictures* for a
+measurement that means something.
+
+## Not done
+
+- **B slices**: list 1, the POC-ordered initial lists, the co-located
+  picture. `docs/h264-decoder.md`, "What B slices will need", lists what
+  each takes; the stages before and after need theirs too.
+- **pic_order_cnt_type 1.** Its expected deltas are SPS syntax the parser
+  skips, so `h264_dpb` cannot compute the order count: `status[5]`, and
+  the pictures are output in decoding order. A P slice's lists do not use
+  the order count, so the *pictures* are right — `craft_mmco_poc1` matches
+  ffmpeg frame for frame — but a type 1 stream whose output order is not
+  its decoding order would be shown in the wrong order.
+- **The VUI**: max_num_reorder_frames and max_dec_frame_buffering are not
+  parsed, so `REORDER` is a parameter. Left at 16, pictures of a stream
+  with pic_order_cnt_type 0 are only output when the buffer of
+  MaxDpbFrames is full, which is correct and late: five pictures at 720p,
+  Level 3.1. A stream of type 2, which is what libx264 writes for
+  Baseline, is not affected.
+- **Gaps in frame_num** (8.2.5.2): `status[1]`, and no frames are
+  invented.
+- **Errors.** One refused or damaged slice stops the decoder (above).
+  Nothing is concealed, and nothing resynchronises the picture buffer at
+  the next IDR picture.
+- **Weighted prediction** (`status[7]`), the 8x8 transform (no flag at
+  all), CABAC, interlace: the stages'.
+- **Two slices of one picture with different PPSs**: `h264_recon` notes
+  its chroma QP assumption; the lists are per slice here and correct.
+- **More than 32 memory_management_control_operations** in one slice
+  header: `status[4]`, the rest ignored. The syntax has no bound; 32 is
+  twice the most references there can be.
+- **A display.** The third `sdram_burst` client, with cropping from
+  `SPS_CROP`, is somebody else's; this hands it frames.
+- **`sdram_burst` itself is not in any test here**, and the two were
+  never simulated together: the memory behind `h264_dec` in these tests
+  is a model of the port.
+- **Nothing has run on a part.**
+
+## Regenerating
+
+```sh
+python3 tools/h264_craft.py craft_dup_list testdata/ip/h264/craft_dup_list.264
+tools/h264_streams.sh            # the whole corpus and ffmpeg's md5s
+tools/h264_streams.sh --hd DIR   # hd_720x1280, hd_1280x720: not committed
+RETICLE_H264_HD=DIR cargo test --all-features --test ip_h264_dec dec_decodes_720x1280 -- --ignored --nocapture
+RETICLE_H264_STREAMS=b_cavlc_64x48,high_cavlc_64x48 \
+    cargo test --all-features --test ip_h264_dec dec_tries -- --ignored --nocapture
+```

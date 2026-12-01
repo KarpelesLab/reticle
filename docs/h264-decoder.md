@@ -4,10 +4,14 @@ A 720p30 H.264 decoder for an XC7A100T, built as a pipeline of IP
 packages:
 
 ```text
-bytes ─► h264_parse ─► tokens ─► h264_mvpred ─► tokens ─► h264_recon ─► SDRAM
-                                     │                        ▲
-                                     └──► h264_inter ─────────┘ prediction samples
+bytes ─► h264_parse ─► h264_mvpred ─► h264_dpb ─┬─► h264_recon ─► SDRAM (writes)
+                                                │        ▲ prediction samples
+                                                └─► h264_inter ◄─ SDRAM (reads)
 ```
+
+`ip/video/h264_dec` is the five joined (`h264_dec`) and holds `h264_dpb`,
+the decoded picture buffer manager; its section is below the inter
+prediction's.
 
 Everything here is written from ITU-T Recommendation H.264, edition V16
 (06/2026). Clause and table numbers below are that
@@ -280,7 +284,7 @@ Left to later stages:
 - picture order count, frame_num gaps, reference list construction and
   modification, and reference marking — the parser **surfaces** the syntax
   (`SLICE_POC`, `SLICE_REF`, `RPLM`, `DRPM`, `MMCO`) for the DPB manager,
-  which is outside the parser;
+  `h264_dpb` (below);
 - chroma QP (Table 8-15 with chroma_qp_index_offset), dequantisation,
   inverse scan and transforms, intra prediction, deblocking (`h264_recon`).
 
@@ -358,10 +362,11 @@ has it.
 
 ### `h264_inter`'s ports
 
-- `tok`, `tok_valid`, `tok_ready`: the stream behind `h264_mvpred`, as a
-  tap. It takes every token and changes nothing, so the integration forks
-  `h264_mvpred`'s output to `h264_recon` and here, a token moving when both
-  are ready. `tok_ready` falls only at a `SLICE_HDR` (below) and when both of
+- `tok`, `tok_valid`, `tok_ready`: the stream behind `h264_mvpred` (and
+  `h264_dpb`, which changes nothing in it), as a tap. It takes every token
+  and changes nothing, so the integration forks the stream to `h264_recon`
+  and here, a token moving when both are ready. `tok_ready` falls only at
+  a `SLICE_QP` (below) and when both of
   its two vector banks are full, which is when the prediction for an
   earlier macroblock is still waiting for `h264_recon` to take it.
   The fork cannot deadlock as long as `h264_recon` takes a macroblock's
@@ -369,14 +374,148 @@ has it.
   prediction: the vectors are in front of `MB_CBP`, and the prediction is
   only needed to add the residual.
 - `map_frames[63:0]`, `map_valid`, `map_ready`: refIdxL0 0..15 to a 4-bit
-  frame index, refIdxL0 0 in bits 3:0. After taking each `SLICE_HDR`,
-  `h264_inter` raises `map_ready` and takes no token until `map_valid`; the
-  DPB logic puts that slice's table on the wires and raises `map_valid`.
+  frame index, refIdxL0 0 in bits 3:0. After taking each `SLICE_QP`,
+  `h264_inter` raises `map_ready` and takes no token until `map_valid`;
+  `h264_dpb` has that slice's table on the wires by then. **It was
+  `SLICE_HDR` until the two were joined**, and that could not have worked:
+  the list is not known at the header, because the list modification and
+  the marking follow it in the stream (§1.3) — a manager that needs
+  `RPLM` to build the map can never answer a block that will not let
+  `RPLM` pass until it has the map. `SLICE_QP` is the first token behind
+  them.
 - `cmd_*`, `wr_*`, `rd_*`: one `sdram_burst` client port, reads only, bursts
-  of 1..16 words inside one 32x32 tile row of the contract's layout.
+  of 1..16 words inside one 32x32 tile row of the contract's layout, at
+  the addresses `frame_addr` gives with the parameters `TW` and `TH`.
 - `pred_data`, `pred_valid`, `pred_ready`: per inter macroblock, luma 16 rows
   of 4 words, Cb 8 rows of 2, Cr 8 rows of 2, four samples a word, the
   leftmost in bits 7:0.
+
+## The decoded picture buffer: `h264_dpb`, and the decoder joined
+
+Both are in `ip/video/h264_dec`; its `README.md` has what is checked
+against what, the faults joining the stages exposed, and the resources.
+
+### Where it sits
+
+`h264_dpb` is in the token stream, last before the fork: every token
+passes through it unchanged and in order, and it reads the slice-level
+ones on the way. That place is what makes the rest simple. The list it
+holds is the list of the slice whose tokens are passing, so a consumer
+needs no handshake to know which slice a map belongs to; it can hold a
+token back, which is all the flow control a picture needs; and it sees
+`PIC_END` go by, which is when marking is due.
+
+| port | |
+|---|---|
+| `in_tok`, `in_valid`, `in_ready` | the stream from `h264_mvpred` |
+| `out_tok`, `out_valid`, `out_ready` | the same stream, for `h264_inter` |
+| `out_tok_pic` | the same again with one change, for `h264_recon`: in a vertical `MV` of list 0, `[17:13]` is `{0, frame slot}` of the picture refIdxL0 names, not refIdxL0. One handshake serves both views |
+| `frame_idx[3:0]` | the slot the picture being decoded is written to; settled before its `SLICE_FIRST` 0 is let through, which is where `h264_recon` samples it |
+| `pic_done` | from `h264_recon`: the picture's last burst has had its last beat accepted |
+| `map_frames[63:0]`, `map_used[15:0]`, `map_valid` | list 0 of the passing slice: refIdxL0 *i*'s slot in bits 4*i* + 3 : 4*i*, and whether that entry names a picture at all; valid from the slice's `SLICE_QP` until the next `SLICE_HDR` |
+| `disp_valid`, `disp_ready`, `disp_frame[3:0]`, `disp_poc[31:0]` | the next picture in output order |
+| `rel_valid`, `rel_frame[3:0]` | the display gives a slot back |
+| `reorder_max[4:0]` | what the VUI's max_num_reorder_frames would say, which the parser does not read; 16 or more is "not known" |
+| `flush` | the stream has ended: output what waits |
+| `status[7:0]` | sticky: `[0]` an `ERROR` token passed, `[1]` a gap in frame_num, `[2]` an `RPLM` named a picture that is not a reference, `[3]` no slot can ever be freed, `[4]` more than 32 MMCOs, `[5]` pic_order_cnt_type 1, `[6]` a picture was output early to free a slot, `[7]` a B slice passed, or a P slice with weighted_pred_flag, which the stages behind do not apply |
+
+### What it does at each token
+
+| token | |
+|---|---|
+| `SPS_DIMS`, `SPS_INFO`, `SPS_POC` | kept: the picture's size and level_idc (for the buffer's size), max_num_ref_frames, pic_order_cnt_type and the two log2 maxima |
+| `SLICE_HDR` | slice type, IdrPicFlag, nal_ref_idc; `map_valid` falls |
+| `SLICE_FIRST` 0 | **held** until the picture has a slot: one that is not a reference, not waiting for output and not with the display. An IDR picture's references are unmarked first. If none is free, the picture with the smallest order count is output early (`status[6]`) |
+| `SLICE_POC` | pic_order_cnt_lsb and delta_pic_order_cnt_bottom |
+| `SLICE_REF` | on the picture's first slice, PicOrderCnt (8.2.1); for a P slice the initial list 0 (8.2.4.2.1), found by scanning the slots once per entry. Nothing more is taken until it is done |
+| `RPLM` (list 0) | one modification (8.2.4.3), before the next token is taken |
+| `DRPM`, `MMCO` | kept, from the picture's first slice |
+| `SLICE_QP` | the list is final: `map_valid` |
+| `MV` | passes, with its slot looked up for `out_tok_pic` |
+| `PIC_END` | passes; then nothing is taken until `pic_done`. Then marking (8.2.5), the picture's own entry, and bumping (C.4.5.3) |
+
+**So picture *n* + 1 does not start until picture *n* is whole in memory.**
+That is what keeps a reference read behind the write it depends on —
+the two are on different `sdram_burst` ports, and the controller orders
+nothing between ports — and it is why a frame handed to the display is
+always complete.
+
+### The display
+
+`disp_valid` with a slot in `disp_frame` means: **this picture is
+completely written, and it is the next to show.** A display flips on it.
+From the cycle it takes one (`disp_ready`) the slot is the display's, and
+`h264_dpb` will not give it to another picture until the display returns
+it with `rel_valid` and `rel_frame` — typically once it has flipped to a
+later frame. A display that is still showing a frame keeps its slot; one
+that never returns slots stops the decoder when they run out, which is
+back-pressure and not an error. If the display is not ready the decoder
+waits, between pictures.
+
+Pictures come out by C.4.5.3's "bumping": the one with the smallest
+PicOrderCnt, whenever more wait than `reorder_max`, or the buffer holds
+more than its size, and all of them before an IDR picture or a
+memory_management_control_operation 5, and on `flush`. A stream of
+pic_order_cnt_type 2 is output as it is decoded, whatever `reorder_max`
+says, because 8.2.1.3 makes its output order its decoding order. The
+buffer's size is min(MaxDpbFrames, NSLOT − 2): MaxDpbFrames from Table
+A-1's MaxDpbMbs for level_idc and the picture's size, two slots kept for
+the picture being decoded and the one on screen.
+
+### What was checked, and what is only quoted
+
+| claim | how |
+|---|---|
+| lists, slots, order counts and output order | **checked** against a model of 8.2.1, 8.2.4 and 8.2.5 in `tests/ip_h264_dpb.rs`, written in the Recommendation's shape: 1600 pictures of random marking, 2939 list modifications; and eleven deliberate faults each fail it |
+| the same, against another reader of the Recommendation | **checked** end to end: `tests/ip_h264_dec.rs` holds every frame `h264_dec` displays to ffmpeg's, 29 streams, three of them crafted for exactly this (`craft_mmco_poc0/1/2`) |
+| Table A-1's MaxDpbMbs, as `h264_dpb` has it | **quoted** from the Recommendation. No test moves a level's number: the tests show the buffer bounded and the order right, not that the bound is Table A-1's |
+| *when* a picture is output | **quoted** from C.4.5.3. The tests check the order, and that every picture comes out once; nothing here measures the delay against another decoder's |
+| a reference read never overtakes its write | **argued**, from `sdram_burst`'s header (a write joins the queue when its last word is collected, and the queue is in order), and from `pic_done` coming after that word. The end-to-end test's memory is a model of the port and not the controller, so this is not measured |
+| pic_order_cnt_type 1 | not computed: see below. `craft_mmco_poc1` decodes bit for bit, because P slices' lists do not use the order count, and comes out in the right order only because its output order is its decoding order |
+
+### What B slices will need
+
+The interface was laid out so that these are additions:
+
+- **List 1** is a second `map_frames`/`map_used` pair and a second list
+  register; the list-1 bit is already in `RPLM`, `REF_IDX` and `MV`, and
+  `h264_dpb` already ignores list-1 `RPLM`s by that bit. The
+  modification machine is the same one run on the other list.
+- **The initial lists** of 8.2.4.2.3 are ordered by PicOrderCnt, which
+  every slot already has (`s_poc`), around the current picture's (`poc`):
+  the same scan as the P list with a different key, twice, and the rule
+  that list 1 swaps its first two entries when it equals list 0.
+- **The co-located picture** is RefPicList1[0]: its slot is one more
+  output. Temporal direct and implicit weights need the PicOrderCnt of the
+  current picture and of each list entry, and whether an entry is
+  long-term: a read port on `s_poc` by slot, and `is_long`.
+- **Motion vectors of reference pictures**, for direct prediction, are
+  `h264_mvpred`'s to store; the slot index is the key, and `frame_idx` is
+  already there for it.
+- **Boundary strengths** compare two pictures per block in B slices;
+  `out_tok_pic` gives list 1's `MV` its slot the same way.
+- **Output order** is already by PicOrderCnt. What B streams add is a
+  real `reorder_max`: the VUI's max_num_reorder_frames, which the parser
+  would have to read, or the buffer's fullness decides and pictures come
+  late.
+- **pic_order_cnt_type 1** matters once lists depend on the order count.
+  Its offset_for_ref_frame cycle (up to 255 values of 32 bits, per SPS)
+  is not in the parser's SPS store, and `SPS_POC` has no room for it:
+  it needs a token of its own and a memory for it.
+
+### `h264_dec`
+
+| port | |
+|---|---|
+| `in_byte`, `in_valid`, `in_last`, `in_ready` | the Annex B byte stream, `h264_parse`'s port |
+| `cmd_*`, `wr_*`, `rd_*` | two `sdram_burst` client ports, packed as the controller packs them: port 0 `h264_recon`'s (writes), port 1 `h264_inter`'s (reads) |
+| `disp_*`, `rel_*`, `status` | `h264_dpb`'s |
+
+Parameters: `TW` and `TH`, `frame_addr`'s luma tiles across and down,
+given to both of its users so that what one writes the other reads (40 and
+23 for 1280x720, 23 and 40 for 720x1280); `NSLOT`; `REORDER`; and
+`EOS_WAIT`, the quiet cycles after the byte marked `in_last` before what
+still waits is output.
 
 ## The software model
 
@@ -396,11 +535,14 @@ It is the golden reference of the hardware: the corpora in
 `testdata/ip/h264_*.txt` are its dumps. That is worth exactly as much as the
 model is right, so the model is held to ffmpeg, frame by frame:
 
-* **Checked:** every frame of every stream in `testdata/ip/h264/` (57
+* **Checked:** every frame of every stream in `testdata/ip/h264/` (59
   streams) decodes to the same bytes as ffmpeg's decoder: 6.1.1's for the
   first 42, 9.0.1's for the nine `i8_48x32_modes` and `high8_*` streams
   added for `h264_recon`'s High-profile tools and for the six added with
-  the parser's CABAC, which that version also encoded. The `.md5`
+  the parser's CABAC, which that version also encoded, and for
+  `craft_dup_list` and `craft_reorder`, which were added
+  later (9.0.1 reproduces the 6.1.1 digests of the two older crafted
+  streams it was tried on, `craft_mmco_poc0` and `craft_pcm`). The `.md5`
   beside each stream is the md5 of each cropped I420 frame ffmpeg wrote;
   `tests/h264_model.rs` runs the model on every stream and fails on any
   frame that differs, on a missing frame, or on an extra one. A deliberately
@@ -476,6 +618,8 @@ would. What each covers (the full tally is
 | `craft_pcm` | I_PCM alone, beside Intra_4x4, and inside P slices; deblocking across PCM edges |
 | `craft_mmco_poc0/1/2` | MMCO 1..6, long-term references, list modification idc 0/1/2 (with MaxPicNum wrap), frame_num wrapping, a non-reference picture; POC types 0, 1, 2 |
 | `craft_dbk2_crop` | disable_deblocking_filter_idc 2 across a slice edge, cropping right, top and bottom |
+| `craft_dup_list` | reference lists that name one picture twice ([A, A] and [A, B, A], by list modification with a difference of MaxPicNum), over nearly flat I_PCM so that a boundary strength taken from ref_idx instead of from the picture changes samples |
+| `craft_reorder` | P pictures whose output order is not their decoding order (picture order counts 0, 8, 4, 2, 6, 16...), non-reference P pictures, and a VUI with max_num_reorder_frames 2 |
 | `cabac_i_qp1`, `cabac_p_64x48`, `cabac_aq_64x48` | CABAC: intra at QP 1, P with three references, mb_qp_delta |
 | `cabac_idc1_64x48`, `cabac_idc2_64x48` | cabac_init_idc 1 and 2 (libx264 writes 0 unless told `cabac-idc`) |
 | `cabac_slices_64x48` | three CABAC slices per picture: the contexts start again, and no ctxIdxInc sees across a slice edge |

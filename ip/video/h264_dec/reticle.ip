@@ -1,0 +1,64 @@
+# h264_dec -- the H.264 decoder, joined: an Annex B byte stream in, the
+# decoded pictures in SDRAM through two sdram_burst client ports, and the
+# order to show them in.
+#
+# `h264_dec` wires h264_parse, h264_mvpred, h264_recon and h264_inter as
+# docs/h264-decoder.md lays the contract out, around `h264_dpb`, the
+# decoded picture buffer manager, which is this package's own: picture
+# order count (8.2.1), reference list construction and modification for
+# P slices (8.2.4), reference marking with the sliding window and every
+# memory_management_control_operation (8.2.5), the frame slot each
+# picture is written to and each ref_idx names, and output by bumping
+# (C.4.5.3).
+#
+# CAVLC I and P slices, as the stages are today. README.md says which
+# streams decode bit for bit against ffmpeg end to end, and what is not
+# done: B slices, picture order count type 1, weighted prediction.
+name h264_dec
+version 0.1.0
+license MIT
+description "H.264 decoder top: parser, motion vectors, reconstruction and inter prediction joined around a decoded picture buffer manager (POC, reference lists, marking, frame slots, output order); Annex B in, frames in SDRAM out, every frame checked against ffmpeg"
+
+top h264_dec
+target xc7
+
+depends h264_parse ^0.1.0
+depends h264_inter ^0.1.0
+depends h264_recon ^0.1.0
+depends sdram_burst ^1.0.0
+
+source rtl/h264_dpb.v
+source rtl/h264_dec.v
+
+param MAX_W_MBS int 80 1..128
+param TW int 40 1..64
+param TH int 23 1..64
+param NSLOT int 16 3..16
+param REORDER int 16 0..16
+param EOS_WAIT int 4096 64..65535
+
+port clk in
+port rst_n in
+port in_byte in 8
+port in_valid in
+port in_last in
+port in_ready out
+port cmd_valid out 2
+port cmd_ready in 2
+port cmd_we out 2
+port cmd_addr out 48
+port cmd_len out 8
+port wr_valid out 2
+port wr_ready in 2
+port wr_data out 32
+port wr_be out 4
+port rd_valid in 2
+port rd_data in 32
+port rd_last in 2
+port disp_valid out
+port disp_ready in
+port disp_frame out 4
+port disp_poc out 32
+port rel_valid in
+port rel_frame in 4
+port status out 8
