@@ -543,8 +543,6 @@ model is right, so the model is held to ffmpeg, frame by frame:
   `craft_dup_list`, `craft_reorder`, `tall_32x1280` and `wide_720x32`, which were added
   later (9.0.1 reproduces the 6.1.1 digests of the two older crafted
   streams it was tried on, `craft_mmco_poc0` and `craft_pcm`). The `.md5`
-  later (9.0.1 reproduces the 6.1.1 digests of the two older crafted
-  streams it was tried on, `craft_mmco_poc0` and `craft_pcm`). The `.md5`
   beside each stream is the md5 of each cropped I420 frame ffmpeg wrote;
   `tests/h264_model.rs` runs the model on every stream and fails on any
   frame that differs, on a missing frame, or on an extra one. A deliberately
