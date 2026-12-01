@@ -394,6 +394,13 @@ const VARIANTS: &[Variant] = &[
         top: "mos6502",
         params: &[("DECIMAL_MODE", "0")],
     },
+    // The processor of an NES: no decimal arithmetic, and the
+    // undocumented opcodes doing what the NMOS part does with them.
+    Variant {
+        package: "mos6502",
+        top: "mos6502",
+        params: &[("DECIMAL_MODE", "0"), ("UNOFFICIAL", "1")],
+    },
     Variant {
         package: "z80",
         top: "z80",
@@ -483,6 +490,11 @@ const VARIANTS: &[Variant] = &[
     Variant {
         package: "adpcm_ima",
         top: "adpcm_ima_dec",
+        params: &[],
+    },
+    Variant {
+        package: "apu2a03",
+        top: "apu2a03",
         params: &[],
     },
     Variant {
@@ -8584,7 +8596,9 @@ impl<'d> Mos<'d> {
     }
 
     fn start(&mut self) {
-        for line in [self.irq, self.nmi] {
+        // Nothing here takes the bus away from the processor.
+        let halt = net(&self.sim, &format!("{}.halt", self.sim.top_name()));
+        for line in [self.irq, self.nmi, halt] {
             self.sim.set(line, bit(false));
         }
         self.sim.set(self.ready, bit(true));
@@ -10317,6 +10331,389 @@ irq:    inc $32
         cpu.bus_addr(),
         handler,
         "and the interrupt it was meant to keep out is taken anyway"
+    );
+}
+
+/// The core as the processor of an NES is configured: no decimal
+/// arithmetic, and the undocumented opcodes decoded.
+fn mos6502_nmos_design() -> Design {
+    design_of(
+        "mos6502",
+        "mos6502",
+        &[("DECIMAL_MODE", "0"), ("UNOFFICIAL", "1")],
+    )
+}
+
+/// The undocumented opcodes, each against a value worked out here from
+/// the usual description of it, with `UNOFFICIAL` on — and the same
+/// bytes doing nothing with it off.
+///
+/// Would catch a wrong operation, a wrong flag, a wrong length or a
+/// wrong cycle count for the opcodes below. It runs one addressing mode
+/// of each and a handful of operands, so it would not catch a fault in
+/// a mode it does not use; AccuracyCoin, when it is present, runs every
+/// mode of every one (`tests/nes_accuracy.rs`).
+#[test]
+fn mos6502_runs_the_undocumented_opcodes_when_asked() {
+    const PROGRAM: &str = "
+        .org $0200
+reset:  ldx #$ff
+        txs
+        lda #$5a
+        sta $10
+        lda #$00
+lax:    .byte $a7, $10      ; LAX $10       A = X = $5A
+        lda #$f3
+        ldx #$3c
+sax:    .byte $87, $11      ; SAX $11       $11 = A & X = $30
+        lda #$01
+        clc
+slo:    .byte $07, $10      ; SLO $10       $10 = $B4, A = $B5, C = 0
+        sec
+rla:    .byte $27, $10      ; RLA $10       $10 = $69, A = $21, C = 1
+sre:    .byte $47, $10      ; SRE $10       $10 = $34, A = $15, C = 1
+rra:    .byte $67, $10      ; RRA $10       $10 = $9A, A = $AF, C = 0
+        lda #$9a
+dcp:    .byte $c7, $10      ; DCP $10       $10 = $99, compare: C = 1
+        lda #$a0
+        sec
+isc:    .byte $e7, $10      ; ISC $10       $10 = $9A, A = $06
+        lda #$ff
+anc:    .byte $0b, $80      ; ANC #$80      A = $80, C = N = 1
+        lda #$ff
+asr:    .byte $4b, $03      ; ASR #$03      A = $01, C = 1
+        lda #$ff
+        sec
+arr:    .byte $6b, $60      ; ARR #$60      A = $B0, C = 0, V = 1
+        lda #$f0
+        ldx #$3f
+axs:    .byte $cb, $10      ; AXS #$10      X = $30 - $10 = $20
+        lda #$a0
+        sec
+usbc:   .byte $eb, $20      ; SBC #$20      A = $80
+nop2:   .byte $04, $ff      ; NOP $FF       two bytes, three cycles
+nop3:   .byte $1c, $ff, $12 ; NOP $12FF,X   three bytes, five across a page
+done:   jmp done
+";
+    let design = mos6502_nmos_design();
+    let mut cpu = Mos::boot(&design, PROGRAM, 0);
+    let step = |cpu: &mut Mos<'_>, label: &str| -> u32 {
+        let at = cpu.label(label);
+        cpu.run_until_fetch(at, 200);
+        cpu.next()
+    };
+
+    assert_eq!(step(&mut cpu, "lax"), 3);
+    assert_eq!((cpu.a(), cpu.x()), (0x5A, 0x5A), "LAX loads both");
+    assert_eq!(step(&mut cpu, "sax"), 3);
+    assert_eq!(cpu.byte_at(0x11), 0x30, "SAX stores A & X");
+    assert_eq!(step(&mut cpu, "slo"), 5);
+    assert_eq!((cpu.byte_at(0x10), cpu.a()), (0xB4, 0xB5), "SLO");
+    assert!(
+        !cpu.flag(0) && cpu.flag(7),
+        "SLO's carry is the shift's, N the OR's"
+    );
+    assert_eq!(step(&mut cpu, "rla"), 5);
+    assert_eq!((cpu.byte_at(0x10), cpu.a()), (0x69, 0x21), "RLA");
+    assert!(cpu.flag(0));
+    assert_eq!(step(&mut cpu, "sre"), 5);
+    assert_eq!((cpu.byte_at(0x10), cpu.a()), (0x34, 0x15), "SRE");
+    assert!(cpu.flag(0));
+    assert_eq!(step(&mut cpu, "rra"), 5);
+    // ROR $34 with C = 1 is $9A and shifts out a zero, which is the
+    // carry *into* the addition: $15 + $9A + 0.
+    assert_eq!((cpu.byte_at(0x10), cpu.a()), (0x9A, 0xAF), "RRA");
+    assert!(!cpu.flag(0), "RRA's carry is the addition's");
+    assert_eq!(step(&mut cpu, "dcp"), 5);
+    assert_eq!(cpu.byte_at(0x10), 0x99, "DCP decrements");
+    assert_eq!(cpu.a(), 0x9A, "and only compares");
+    assert!(cpu.flag(0) && !cpu.flag(1), "$9A >= $99, and not equal");
+    assert_eq!(step(&mut cpu, "isc"), 5);
+    assert_eq!((cpu.byte_at(0x10), cpu.a()), (0x9A, 0x06), "ISC");
+    assert_eq!(step(&mut cpu, "anc"), 2);
+    assert_eq!(cpu.a(), 0x80);
+    assert!(
+        cpu.flag(0) && cpu.flag(7),
+        "ANC copies bit 7 into the carry"
+    );
+    assert_eq!(step(&mut cpu, "asr"), 2);
+    assert_eq!(cpu.a(), 0x01);
+    assert!(cpu.flag(0), "ASR shifts the AND's bit 0 out");
+    assert_eq!(step(&mut cpu, "arr"), 2);
+    assert_eq!(cpu.a(), 0xB0);
+    assert!(!cpu.flag(0), "ARR's carry is bit 6 of the result");
+    assert!(cpu.flag(6), "and its overflow is bit 6 xor bit 5");
+    assert_eq!(step(&mut cpu, "axs"), 2);
+    assert_eq!(cpu.x(), 0x20, "AXS subtracts from A & X with no borrow in");
+    assert!(cpu.flag(0));
+    assert_eq!(step(&mut cpu, "usbc"), 2);
+    assert_eq!(cpu.a(), 0x80, "$EB is SBC");
+    let nop3 = cpu.label("nop3");
+    assert_eq!(step(&mut cpu, "nop2"), 3);
+    assert_eq!(cpu.bus_addr(), nop3, "a two-byte NOP is two bytes");
+    let done = cpu.label("done");
+    assert_eq!(cpu.next(), 5, "NOP abs,X pays for the page it crosses");
+    assert_eq!(cpu.bus_addr(), done, "and is three bytes");
+
+    // With the parameter off every one of them is the two-cycle,
+    // one-byte NOP the header promises, so the same LAX leaves A alone
+    // and its operand byte is fetched as the next opcode.
+    for decimal in DECIMALS {
+        let design = mos6502_design(decimal);
+        let mut cpu = Mos::boot(&design, PROGRAM, 0);
+        let lax = cpu.label("lax");
+        cpu.run_until_fetch(lax, 60);
+        assert_eq!(cpu.next(), 2, "an undocumented opcode is two cycles");
+        assert_eq!(cpu.bus_addr(), lax + 1, "and one byte");
+        assert_eq!((cpu.a(), cpu.x()), (0x00, 0xFF), "and moves nothing");
+    }
+}
+
+/// The four stores whose value is the register ANDed with the high byte
+/// of the address plus one, and what a halt in the cycle before the
+/// store does to them.
+///
+/// Would catch the AND being left out, taken from the wrong byte, or
+/// surviving a halt. The page-crossing corruption of the address is
+/// checked for SHX only.
+#[test]
+fn mos6502_ands_the_unstable_stores_with_the_high_byte_unless_halted() {
+    const PROGRAM: &str = "
+        .org $0200
+reset:  ldx #$ff
+        txs
+        ldy #$02
+        ldx #$ff
+shx:    .byte $9e, $00, $05 ; SHX $0500,Y   $0502 = X & $06
+        ldx #$07
+shx2:   .byte $9e, $ff, $06 ; SHX $06FF,Y   crosses: the page is $07 & X
+        ldx #$ff
+        lda #$ff
+sha:    .byte $9f, $10, $05 ; SHA $0510,Y   $0512 = A & X & $06
+done:   jmp done
+";
+    let design = mos6502_nmos_design();
+    let mut cpu = Mos::boot(&design, PROGRAM, 0);
+    let at = cpu.label("shx");
+    cpu.run_until_fetch(at, 60);
+    assert_eq!(cpu.next(), 5);
+    assert_eq!(cpu.byte_at(0x0502), 0x06, "SHX stores X & (high + 1)");
+    let at = cpu.label("shx2");
+    cpu.run_until_fetch(at, 60);
+    cpu.next();
+    assert_eq!(
+        cpu.byte_at(0x0701),
+        0x07,
+        "across a page the value is also the page it lands on"
+    );
+
+    // The same SHA, with the processor halted for two cycles in the
+    // fix-up cycle that comes just before the write: the value stored
+    // is no longer ANDed with anything but the registers.
+    let at = cpu.label("sha");
+    cpu.run_until_fetch(at, 60);
+    cpu.run(3);
+    let halt = net(&cpu.sim, &format!("{}.halt", cpu.sim.top_name()));
+    let held = cpu.bus_addr();
+    cpu.sim.set(halt, bit(true));
+    cpu.run(2);
+    assert_eq!(cpu.bus_addr(), held, "a halted read is repeated");
+    cpu.sim.set(halt, bit(false));
+    cpu.run(2);
+    assert_eq!(cpu.byte_at(0x0512), 0xFF, "the high byte dropped out");
+}
+
+/// `halt` is the original's RDY: it stops a read and repeats it, and it
+/// does not stop a write.
+///
+/// Would catch a halt that froze a write, one that lost the read it
+/// interrupted, and one that let the processor run on. It does not
+/// check every state; the DMA tests of AccuracyCoin are what do.
+#[test]
+fn mos6502_halt_repeats_a_read_and_lets_a_write_through() {
+    let design = mos6502_nmos_design();
+    let mut cpu = Mos::boot(
+        &design,
+        "
+        .org $0200
+reset:  ldx #$ff
+        txs
+        lda #$11
+load:   lda $1234
+store:  inc $40
+done:   jmp done
+        .org $1234
+        .byte $77
+",
+        0,
+    );
+    let halt = net(&cpu.sim, &format!("{}.halt", cpu.sim.top_name()));
+    let load = cpu.label("load");
+    cpu.run_until_fetch(load, 40);
+    cpu.run(3);
+    assert_eq!(cpu.bus_addr(), 0x1234, "the operand read");
+    cpu.sim.set(halt, bit(true));
+    cpu.record();
+    cpu.run(4);
+    assert_eq!(
+        cpu.addresses(),
+        [0x1234; 4],
+        "the read is repeated while halted"
+    );
+    assert_eq!(cpu.a(), 0x11, "and nothing is taken from it");
+    cpu.sim.set(halt, bit(false));
+    cpu.run(1);
+    assert_eq!(cpu.a(), 0x77, "until the halt ends");
+
+    // INC is read, write, write. A halt raised during the read holds
+    // nothing back once the writes begin: both go through, and the
+    // processor stops at the read after them.
+    let store = cpu.label("store");
+    cpu.run_until_fetch(store, 40);
+    cpu.run(3);
+    cpu.sim.set(halt, bit(true));
+    cpu.run(2);
+    assert_eq!(
+        cpu.byte_at(0x40),
+        1,
+        "both writes of INC went through the halt"
+    );
+    let stopped = cpu.bus_addr();
+    assert!(cpu.at_fetch(), "and it stopped at the next read, a fetch");
+    cpu.run(3);
+    assert_eq!(cpu.bus_addr(), stopped);
+    cpu.sim.set(halt, bit(false));
+}
+
+/// Where the interrupt lines are looked at. The decision is made in an
+/// instruction's last cycle from the lines as they were a cycle
+/// earlier; a taken branch looks in its second cycle and not its third;
+/// and an NMI arriving while a BRK is pushing takes its vector.
+///
+/// Would catch polling a cycle early or late for these three shapes of
+/// instruction and a BRK that could not be hijacked. It does not walk
+/// every instruction, and it does not cover an IRQ hijacked by an NMI.
+#[test]
+fn mos6502_polls_interrupts_a_cycle_before_the_end_and_lets_an_nmi_take_a_brk() {
+    const PROGRAM: &str = "
+        .org $0200
+reset:  ldx #$ff
+        txs
+        cli
+        lda #$00
+first:  lda $10         ; three cycles
+second: lda $11
+third:  beq taken       ; taken, same page: three cycles
+        nop
+taken:  nop
+fourth: nop
+done:   jmp done
+        .org $0300
+irq:    inc $32
+        rti
+        .org $0400
+nmi:    inc $33
+        rti
+";
+    let design = mos6502_nmos_design();
+
+    // Raised during the second-to-last cycle: seen at the end.
+    let mut cpu = Mos::boot(&design, PROGRAM, 0);
+    let (first, second, handler) = (cpu.label("first"), cpu.label("second"), cpu.label("irq"));
+    cpu.run_until_fetch(first, 40);
+    cpu.run(1);
+    cpu.set_irq(true);
+    cpu.run(2);
+    cpu.set_irq(false);
+    assert_eq!(
+        cpu.bus_addr(),
+        second,
+        "the interrupt sequence starts where the fetch would be"
+    );
+    assert!(!cpu.at_fetch(), "and it is not a fetch");
+    cpu.run(7);
+    assert_eq!(cpu.bus_addr(), handler);
+
+    // Raised during the last cycle: too late for this instruction, and
+    // taken after the next one.
+    let mut cpu = Mos::boot(&design, PROGRAM, 0);
+    cpu.run_until_fetch(first, 40);
+    cpu.run(2);
+    cpu.set_irq(true);
+    cpu.run(1);
+    assert!(
+        cpu.at_fetch(),
+        "an interrupt in the last cycle does not stop the next fetch"
+    );
+    cpu.run(3);
+    assert!(!cpu.at_fetch(), "it is taken an instruction later");
+
+    // A taken branch: fetch, operand, add. The line is looked at before
+    // the operand cycle — so raising it during the fetch is in time —
+    // and not again before the add.
+    let third = cpu.label("third");
+    let mut cpu = Mos::boot(&design, PROGRAM, 0);
+    cpu.run_until_fetch(third, 60);
+    cpu.set_irq(true);
+    cpu.run(1);
+    cpu.set_irq(false);
+    cpu.run(2);
+    assert!(
+        !cpu.at_fetch(),
+        "seen by the branch's first poll, and remembered"
+    );
+
+    let mut cpu = Mos::boot(&design, PROGRAM, 0);
+    let fourth = cpu.label("fourth");
+    cpu.run_until_fetch(third, 60);
+    cpu.run(1);
+    cpu.set_irq(true);
+    cpu.run(2);
+    assert!(
+        cpu.at_fetch(),
+        "the branch does not look again before its third cycle"
+    );
+    cpu.run(2);
+    assert_eq!(cpu.bus_addr(), fourth, "so one more instruction runs");
+    assert!(!cpu.at_fetch(), "before it is taken");
+
+    // BRK, with the NMI line rising while it pushes the return address:
+    // the status byte goes on the stack with B set, as a BRK's does,
+    // and the vector is the NMI's.
+    let mut cpu = Mos::boot(
+        &design,
+        "
+        .org $0200
+reset:  ldx #$ff
+        txs
+break:  brk
+        nop
+done:   jmp done
+        .org $0300
+irq:    inc $32
+        rti
+        .org $0400
+nmi:    inc $33
+        rti
+",
+        0,
+    );
+    let (brk, nmi) = (cpu.label("break"), cpu.label("nmi"));
+    cpu.run_until_fetch(brk, 40);
+    cpu.run(2);
+    cpu.set_nmi(true);
+    cpu.run(5);
+    assert_eq!(cpu.bus_addr(), nmi, "the BRK left through the NMI vector");
+    assert_eq!(
+        cpu.byte_at(0x01FD) & 0x10,
+        0x10,
+        "with B set in what it pushed"
+    );
+    cpu.run_to_done(60);
+    assert_eq!(
+        (cpu.byte_at(0x32), cpu.byte_at(0x33)),
+        (0, 1),
+        "the NMI handler ran once and the BRK handler never did"
     );
 }
 

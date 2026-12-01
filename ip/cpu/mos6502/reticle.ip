@@ -3,11 +3,16 @@
 # bus access per clock, so a program's cycle count is the one the tables
 # print. DECIMAL_MODE builds the packed binary-coded decimal arithmetic
 # ADC and SBC use when the D flag is set; turn it off and the flag stays
-# but the two adders it needs are not synthesised.
+# but the two adders it needs are not synthesised. UNOFFICIAL decodes
+# the undocumented opcodes of the NMOS part — SLO, RLA, SRE, RRA, DCP,
+# ISC, LAX, SAX and the rest — as the part executes them; off, which is
+# the default, each is a two-cycle NOP and none of it is built. `halt`
+# is the part's RDY pin: it stops a read cycle and lets a write through,
+# which is what a DMA unit needs.
 name mos6502
 version 1.0.0
 license MIT
-description "MOS 6502 core: all 56 documented opcodes, 13 addressing modes, cycle-accurate counts, decimal mode, RES / NMI / IRQ / BRK"
+description "MOS 6502 core: all 56 documented opcodes, 13 addressing modes, cycle-accurate counts, decimal mode, RES / NMI / IRQ / BRK, and optionally the undocumented opcodes of the NMOS part"
 
 top mos6502
 target ice40
@@ -16,6 +21,7 @@ target ecp5
 source rtl/mos6502.v
 
 param DECIMAL_MODE int 1 0..1
+param UNOFFICIAL int 0 0..1
 
 port clk in
 port rst_n in
@@ -24,6 +30,7 @@ port dout out 8
 port din in 8
 port we out
 port ready in
+port halt in
 port sync out
 port irq in
 port nmi in

@@ -47,6 +47,7 @@ library ../../ip
 
 depends mos6502 ^1.0.0
 depends ppu2c02 ^1.0.0
+depends apu2a03 ^1.0.0
 depends dvi_tx ^1.0.0
 depends vga_out ^1.0.0
 depends mjpeg_enc ^0.1.0

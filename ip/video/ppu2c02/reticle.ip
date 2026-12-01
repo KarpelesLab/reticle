@@ -1,8 +1,10 @@
 # ppu2c02: the picture processing unit of an NES-compatible console —
 # the 256 x 240 raster, nametables and attribute tables, the pattern
 # fetch pipeline that makes scrolling work, the shared $2005 / $2006
-# write latch, 64 sprites with per-line evaluation, the eight-per-line
-# limit, priority and sprite zero hit. `ppu_palette` in the same package
+# write latch, 64 sprites eight or sixteen lines tall with per-line
+# evaluation through OAMADDR — the sprite overflow bug included — the
+# eight-per-line limit, priority and sprite zero hit, the latch on the
+# data pins, and the odd frame that is a dot short. `ppu_palette` in the same package
 # turns the six-bit palette index the video port emits into RGB.
 #
 # Everything here is implemented from the published description of the
@@ -11,7 +13,7 @@
 name ppu2c02
 version 1.0.0
 license MIT
-description "NES-compatible picture processing unit: 256x240 raster, nametables, scrolling through v/t/x/w, 8x8 sprites with evaluation, priority and sprite zero hit"
+description "NES-compatible picture processing unit: 256x240 raster, nametables, scrolling through v/t/x/w, 8x8 and 8x16 sprites with the real evaluation, priority and sprite zero hit, open bus"
 
 top ppu2c02
 target ice40

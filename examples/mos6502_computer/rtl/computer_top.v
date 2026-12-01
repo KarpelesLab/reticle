@@ -112,6 +112,7 @@ module computer_top #(
         .din        (cpu_din),
         .we         (cpu_we),
         .ready      (bus_ready),
+        .halt       (1'b0),
         // Nothing here follows the opcode fetches or the retirement
         // trace; a testbench would.
         .sync       (),

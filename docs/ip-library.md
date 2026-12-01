@@ -86,6 +86,7 @@ ip/
                  rtl/adpcm_ima_enc.v  rtl/adpcm_ima_dec.v
     audio_out/   reticle.ip  README.md  rtl/audio_rate.v
                  rtl/audio_sdm.v  rtl/audio_out.v
+    apu2a03/     reticle.ip  README.md  rtl/apu2a03.v
   video/
     dvi_tx/      reticle.ip  rtl/tmds_encoder.v  rtl/video_timing.v
                  rtl/dvi_tx.v
@@ -137,7 +138,7 @@ It is distributed as part of the repository instead.
 | `ram_wrapper` | `ram_sdp`, `ram_sp` | portable block RAM wrappers, single and simple dual port, optional output register | — |
 | `rv32i` | `rv32i` | the whole RV32I base integer set, multi-cycle, machine-mode CSRs, traps and interrupts | — |
 | `rv32imac` | `rv32imac`, `rv32imac_expand`, `rv32imac_muldiv` | RV32IMAC_Zicsr_Zifencei in a five-stage pipeline with machine and user modes: forwarding, branch prediction, precise traps, `mtvec` direct and vectored, `mtval`, LR/SC and the AMOs, the whole RV32C set, an iterative divider, a retirement trace on the RISC-V Formal Interface, and every extension a parameter — on `rv32i`'s bus; `ip/cpu/rv32imac/README.md` | — |
-| `mos6502` | `mos6502` | the documented MOS 6502: 56 mnemonics, 13 addressing modes, decimal mode, RES / NMI / IRQ / BRK, documented cycle counts | — |
+| `mos6502` | `mos6502` | the documented MOS 6502: 56 mnemonics, 13 addressing modes, decimal mode, RES / NMI / IRQ / BRK, documented cycle counts, a `halt` that stops reads and not writes, and behind `UNOFFICIAL` the undocumented opcodes of the NMOS part | — |
 | `armv4t` | `armv4t` | ARMv4T-compatible core: the ARM and Thumb instruction sets, seven modes with banked registers, all seven exceptions, restartable aborts on the base-restored model; multi-cycle on `rv32i`'s bus and **not** cycle-exact. An independent implementation from public documentation, not an Arm product; `ip/cpu/armv4t/README.md` | — |
 | `eth_mac_rmii` | `eth_mac_rmii`, `eth_mac_tx`, `eth_mac_rx` | Ethernet MAC over RMII: preamble, frame check sequence, inter-frame gap | — |
 | `spiflash_xip` | `spiflash_xip` | execute-in-place SPI flash reader, read only and cache-less | — |
@@ -160,7 +161,8 @@ It is distributed as part of the repository instead.
 | `usb_host_ulpi` | `usb_host_ulpi`, `usb_ulpi_host_link`, `usb_host_sie`, `usb_host_enum` | the **other end of the wire**: a USB full-speed host behind a ULPI transceiver — a frame every millisecond, tokens with CRC5, data packets with CRC16, handshakes, a timeout with retries, a bus reset driven from the transceiver's own terminations, and an enumeration that reads the device and configuration descriptors and sets an address and a configuration | `usb_device_fs` |
 | `usb_cdc_acm` | `usb_cdc_acm`, `usb_cdc_req`, `usb_cdc_acm_fs`, `usb_cdc_acm_ulpi` | a USB serial port the operating system's own driver binds to: two interfaces with the union functional descriptor, the line-coding and control-line requests, a notification endpoint that sends SERIAL_STATE and a 64-byte bulk pair, behind either link layer | `usb_device_fs`, `usb_device_ulpi` |
 | `usb_hub` | `usb_hub`, `usb_hub_req`, `usb_hub_fs`, `usb_hub_ulpi` | a USB 2.0 full-speed **hub**, which is the other class every operating system already has a driver for: the hub and port class requests of USB 2.0 §11.24.2, the hub descriptor of §11.23.2.1, one interrupt IN status-change endpoint and **no bulk endpoint at all**, with a port whose state is read from a second USB controller on the other side of the die | `usb_device_fs`, `usb_device_ulpi` |
-| `ppu2c02` | `ppu2c02`, `ppu_palette` | NES-compatible picture unit: 256x240 raster, nametables and attributes, scrolling through `v`/`t`/`x`/`w`, 8x8 sprites with per-line evaluation, priority and sprite zero hit | — |
+| `ppu2c02` | `ppu2c02`, `ppu_palette` | NES-compatible picture unit: 256x240 raster, nametables and attributes, scrolling through `v`/`t`/`x`/`w`, 8x8 and 8x16 sprites with the part's own evaluation through OAMADDR (sprite overflow bug included), priority and sprite zero hit, the latch on the data pins, the odd frame a dot short | — |
+| `apu2a03` | `apu2a03` | NES-compatible sound unit: two pulses, triangle, noise and the sample channel, the frame counter and both interrupt flags, `$4015`, and the sample channel's requests for a DMA unit to answer. **Nothing listens to its output**; see its README | — |
 | `sha256` | `sha256`, `sha256_core` | FIPS 180-4 SHA-256 over a byte stream, **padding included**: one round per cycle, 129 cycles a block, fixed latency for a given message length | — |
 | `chacha20` | `chacha20`, `chacha20_core`, `chacha20_qr` | RFC 8439 ChaCha20: the quarter round, the block function at one round per cycle (22 cycles a block), and the stream cipher over a 32-bit port, with a stop when the block counter runs out | — |
 | `inflate` | `inflate`, `inflate_window`, `inflate_adler` | RFC 1951 DEFLATE **decompressing**, with RFC 1950's zlib framing: all three block types, a 32 KiB sliding window in block RAM, a copy engine that stalls mid-match, and every malformed stream reported on a code | — |
@@ -3000,14 +3002,18 @@ exactly what this table is for.
 | `rv32imac` | `rv32imac` | MUL_FAST=0 | LUT6 | 153 x dff, 4481 x lut, 1 x memory 32x32, 2 x memrd, 1 x memwr | 47 |
 | `rv32imac` | `rv32imac` | MUL_FAST=0 | iCE40 HX1K | 399 x SB_CARRY, 966 x SB_DFFER, 2 x SB_DFFES, 203 x SB_DFFR, 1 x SB_GB, 720 x SB_IO, 5198 x SB_LUT4, 4 x SB_RAM40_4K | 43 |
 | `rv32imac` | `rv32imac` | MUL_FAST=0 | ECP5 45F | 213 x CCU2C, 1 x DCCA, 4 x DP16KD, 4981 x LUT4, 1171 x TRELLIS_FF, 720 x TRELLIS_IO | 43 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=1 | LUT4 | 25 x dff, 1710 x lut | 18 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=1 | LUT6 | 25 x dff, 1364 x lut | 18 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=1 | iCE40 HX1K | 179 x SB_CARRY, 132 x SB_DFFER, 4 x SB_DFFES, 3 x SB_DFFR, 1 x SB_GB, 57 x SB_IO, 1731 x SB_LUT4 | 16 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=1 | ECP5 45F | 119 x CCU2C, 1 x DCCA, 1588 x LUT4, 139 x TRELLIS_FF, 57 x TRELLIS_IO | 16 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=0 | LUT4 | 25 x dff, 1658 x lut | 18 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=0 | LUT6 | 25 x dff, 1332 x lut | 18 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=0 | iCE40 HX1K | 125 x SB_CARRY, 132 x SB_DFFER, 4 x SB_DFFES, 3 x SB_DFFR, 1 x SB_GB, 57 x SB_IO, 1645 x SB_LUT4 | 16 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=0 | ECP5 45F | 83 x CCU2C, 1 x DCCA, 1542 x LUT4, 139 x TRELLIS_FF, 57 x TRELLIS_IO | 16 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=1 | LUT4 | 29 x dff, 1767 x lut | 18 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=1 | LUT6 | 29 x dff, 1396 x lut | 17 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=1 | iCE40 HX1K | 179 x SB_CARRY, 137 x SB_DFFER, 3 x SB_DFFES, 2 x SB_DFFR, 1 x SB_GB, 58 x SB_IO, 1774 x SB_LUT4 | 16 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=1 | ECP5 45F | 119 x CCU2C, 1 x DCCA, 1660 x LUT4, 142 x TRELLIS_FF, 58 x TRELLIS_IO | 16 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=0 | LUT4 | 29 x dff, 1714 x lut | 18 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=0 | LUT6 | 29 x dff, 1360 x lut | 17 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=0 | iCE40 HX1K | 125 x SB_CARRY, 137 x SB_DFFER, 3 x SB_DFFES, 2 x SB_DFFR, 1 x SB_GB, 58 x SB_IO, 1677 x SB_LUT4 | 16 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=0 | ECP5 45F | 83 x CCU2C, 1 x DCCA, 1606 x LUT4, 142 x TRELLIS_FF, 58 x TRELLIS_IO | 16 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=0, UNOFFICIAL=1 | LUT4 | 30 x dff, 2188 x lut | 24 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=0, UNOFFICIAL=1 | LUT6 | 30 x dff, 1812 x lut | 23 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=0, UNOFFICIAL=1 | iCE40 HX1K | 125 x SB_CARRY, 138 x SB_DFFER, 3 x SB_DFFES, 2 x SB_DFFR, 1 x SB_GB, 58 x SB_IO, 2173 x SB_LUT4 | 22 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=0, UNOFFICIAL=1 | ECP5 45F | 83 x CCU2C, 1 x DCCA, 2058 x LUT4, 143 x TRELLIS_FF, 58 x TRELLIS_IO | 22 |
 | `z80` | `z80` | UNDOCUMENTED_FLAGS=1 | LUT4 | 44 x dff, 4318 x lut | 19 |
 | `z80` | `z80` | UNDOCUMENTED_FLAGS=1 | LUT6 | 44 x dff, 3684 x lut | 18 |
 | `z80` | `z80` | UNDOCUMENTED_FLAGS=1 | iCE40 HX1K | 299 x SB_CARRY, 254 x SB_DFFESR, 49 x SB_DFFESS, 2 x SB_DFFSR, 1 x SB_DFFSS, 1 x SB_GB, 63 x SB_IO, 4274 x SB_LUT4 | 17 |
@@ -3076,6 +3082,10 @@ exactly what this table is for.
 | `adpcm_ima` | `adpcm_ima_dec` | (defaults) | LUT6 | 8 x dff, 481 x lut | 12 |
 | `adpcm_ima` | `adpcm_ima_dec` | (defaults) | iCE40 HX1K | 74 x SB_CARRY, 63 x SB_DFFER, 12 x SB_DFFR, 3 x SB_DFFS, 1 x SB_GB, 73 x SB_IO, 560 x SB_LUT4 | 14 |
 | `adpcm_ima` | `adpcm_ima_dec` | (defaults) | ECP5 45F | 42 x CCU2C, 1 x DCCA, 489 x LUT4, 78 x TRELLIS_FF, 73 x TRELLIS_IO | 14 |
+| `apu2a03` | `apu2a03` | (defaults) | LUT4 | 81 x dff, 1249 x lut | 26 |
+| `apu2a03` | `apu2a03` | (defaults) | LUT6 | 81 x dff, 949 x lut | 21 |
+| `apu2a03` | `apu2a03` | (defaults) | iCE40 HX1K | 208 x SB_CARRY, 345 x SB_DFFER, 7 x SB_DFFES, 1 x SB_GB, 70 x SB_IO, 1216 x SB_LUT4 | 14 |
+| `apu2a03` | `apu2a03` | (defaults) | ECP5 45F | 129 x CCU2C, 1 x DCCA, 1001 x LUT4, 352 x TRELLIS_FF, 70 x TRELLIS_IO | 13 |
 | `pattern_gen` | `pattern_gen` | H_ACTIVE=640, V_ACTIVE=480 | LUT4 | 1 x dff, 208 x lut | 11 |
 | `pattern_gen` | `pattern_gen` | H_ACTIVE=640, V_ACTIVE=480 | LUT6 | 1 x dff, 166 x lut | 10 |
 | `pattern_gen` | `pattern_gen` | H_ACTIVE=640, V_ACTIVE=480 | iCE40 HX1K | 120 x SB_CARRY, 12 x SB_DFFER, 1 x SB_GB, 56 x SB_IO, 379 x SB_LUT4 | 13 |

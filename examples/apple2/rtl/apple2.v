@@ -138,6 +138,7 @@ module apple2 #(
         .din        (cpu_din),
         .we         (cpu_we),
         .ready      (cpu_ready),
+        .halt       (1'b0),
         .sync       (),
         // Nothing raises one. A real Apple II has no interrupt source on
         // the motherboard either: IRQ and NMI come from the slots.

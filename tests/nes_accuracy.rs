@@ -251,10 +251,19 @@ fn menu(cart: &Cartridge) -> Result<(Vec<String>, Vec<Test>), String> {
                     .ok_or("a menu string runs off the end of the cartridge")?;
                 match byte {
                     0xFF => return Ok(out),
-                    0xF0 => out.push_str("Indirect"),
-                    0xF1 => out.push_str("Zero Page"),
-                    0xF2 => out.push_str("Absolute"),
-                    0xF3 => out.push_str("Immediate"),
+                    // The four addressing-mode words follow a mnemonic
+                    // with no space of their own in the table.
+                    0xF0..=0xF3 => {
+                        if !out.is_empty() && !out.ends_with(' ') {
+                            out.push(' ');
+                        }
+                        out.push_str(match byte {
+                            0xF0 => "Indirect",
+                            0xF1 => "Zero Page",
+                            0xF2 => "Absolute",
+                            _ => "Immediate",
+                        });
+                    }
                     0xF4 => out.push_str("Unofficial Instructions: "),
                     0x20..=0x7E => out.push(char::from(byte)),
                     other => write!(out, "<{other:02X}>").expect("a string"),
@@ -342,8 +351,9 @@ fn rom_path() -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 /// The console's sources, relative to the repository.
-const SOURCES: [&str; 3] = [
+const SOURCES: [&str; 4] = [
     "ip/cpu/mos6502/rtl/mos6502.v",
+    "ip/audio/apu2a03/rtl/apu2a03.v",
     "ip/video/ppu2c02/rtl/ppu2c02.v",
     "examples/nes/rtl/nes_console.v",
 ];
@@ -900,7 +910,7 @@ fn the_menu_table_is_parsed_from_the_cartridge() {
     let page0: Vec<u8> = [
         b"First\xFF".as_slice(),
         b"One\xFF\x05\x04\x00\x90",
-        b"$0F   SLO \xF2,X\xFF\x0B\x04\x00\x91",
+        b"$0F   SLO\xF2,X\xFF\x0B\x04\x00\x91",
         b"\xFF",
     ]
     .concat();

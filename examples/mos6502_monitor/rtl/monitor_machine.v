@@ -134,6 +134,7 @@ module monitor_machine #(
         .din        (cpu_din),
         .we         (cpu_we),
         .ready      (cpu_ready),
+        .halt       (1'b0),
         .sync       (),
         .irq        (1'b0),
         .nmi        (1'b0),

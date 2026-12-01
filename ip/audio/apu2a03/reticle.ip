@@ -1,0 +1,43 @@
+# apu2a03: the sound and timing unit of an NES-compatible console — two
+# pulse channels, a triangle, a noise channel and the delta modulation
+# channel, the frame counter that clocks their envelopes, sweeps and
+# length counters, both interrupt flags and the status register at
+# $4015.
+#
+# The delta modulation channel plays bytes out of the cartridge, and
+# this block asks for them: `dmc_req` and `dmc_addr` go to whoever owns
+# the bus, which stops the processor, reads the byte on a get cycle and
+# answers with `dmc_ack`. `put` says which half of the two-cycle sound
+# clock a cycle is, which that owner needs to know.
+#
+# Everything here is implemented from the published description of the
+# part's behaviour. What a program can observe — flags, counters and
+# cycle numbers — is tested; nothing listens to `pcm`. README.md says
+# which is which.
+name apu2a03
+version 1.0.0
+license MIT
+description "NES-compatible sound unit: two pulses, triangle, noise and DMC, frame counter, length counters, both IRQs, $4015, and the DMC's sample requests for a DMA unit"
+
+top apu2a03
+target ice40
+target ecp5
+target xc7
+
+source rtl/apu2a03.v
+
+port clk in
+port rst_n in
+port ce in
+port addr in 5
+port din in 8
+port we in
+port re in
+port dout out 8
+port irq out
+port put out
+port dmc_req out
+port dmc_addr out 16
+port dmc_ack in
+port dmc_din in 8
+port pcm out 16

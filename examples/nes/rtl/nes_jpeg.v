@@ -151,6 +151,7 @@ module nes_jpeg #(
         // No controller is wired to this top: every button reads released.
         .pad1       (8'd0),
         .pad2       (8'd0),
+        .audio      (),
         .vid_de     (vid_de),
         .vid_x      (vid_x),
         .vid_y      (vid_y),

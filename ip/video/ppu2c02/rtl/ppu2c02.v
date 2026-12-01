@@ -15,12 +15,22 @@
 //
 //     0-239    visible. Dots 1-256 each emit one pixel on `vid_*`.
 //     240      post-render, nothing happens.
-//     241      vblank begins at dot 1: the flag is set and `nmi` rises
-//              if $2000 bit 7 says so.
+//     241      vblank begins at dot 1: the flag is set, and `nmi`
+//              rises a dot behind it if $2000 bit 7 says so.
 //     242-260  vblank continues.
 //     261      pre-render: the three status flags are cleared at dot 1,
 //              vert(v) is reloaded during dots 280-304, and the first
 //              two tiles of scanline 0 are prefetched at dots 321-336.
+//              With the picture on, every other frame leaves out the
+//              last dot of this line, so frames alternate between
+//              89,342 and 89,341 dots.
+//
+//   The race at dot 1 of line 241. A read of $2002 on the dot the flag
+//   goes up finds it down *and stops it going up*, so that frame has no
+//   vblank flag and no interrupt; a read on the next dot finds it up,
+//   clears it, and the interrupt line — a dot behind the flag — never
+//   rises. Programs that poll $2002 in a loop miss a frame now and then
+//   for exactly this reason, on the part and here.
 //
 //   The registers, at $2000-$2007 of the processor's map. `reg_addr` is
 //   the three address bits, `reg_we` and `reg_re` are one-`en` strobes,
@@ -37,6 +47,20 @@
 //     $2005 PPUSCROLL w   two writes, fine X then the rest
 //     $2006 PPUADDR   w   two writes, high six bits then low eight
 //     $2007 PPUDATA   rw  through `v`, which then advances by 1 or 32
+//
+//   The data pins have a latch. Every write to any of the eight loads
+//   it and every read loads it with what was read; a bit a read does
+//   not drive comes from it. So a write-only register reads back the
+//   last byte written to *any* register, $2002 gives its three flags
+//   over the latch's low five bits, and a palette entry gives its six
+//   bits under the latch's top two.
+//
+//   While the picture is being drawn the two data ports are not what
+//   they are in vblank. $2004 reads $FF during dots 1-64 and 257-320
+//   and the evaluator's current byte in between, and a write to it
+//   stores nothing and moves OAMADDR on by a whole sprite. A $2007
+//   access moves `v` one tile across *and* one line down, which is what
+//   the raster's own two increments do when both fire at once.
 //
 //   The internal registers are the ones the reverse-engineered
 //   description names: `v` and `t`, fifteen bits each, `x`, three bits
@@ -62,17 +86,40 @@
 //   The pixel selects bit 15 - x of a sixteen-bit shift register, so
 //   fine X costs nothing at all.
 //
-//   Sprites. 256 bytes of OAM inside the part, four bytes a sprite.
-//   During dots 65-256 of a visible line the evaluator walks OAM one
-//   byte per two dots looking for sprites whose Y puts them on the
-//   *next* line, copies the first eight it finds, and sets the overflow
-//   flag if a ninth is in range. During dots 257-320 the eight copied
-//   sprites have their pattern bytes fetched, flipped if the attribute
-//   says so. During the next line's dots 1-256 the eight compare their
-//   X against the pixel, the lowest-numbered opaque one wins, and its
+//   Sprites. 256 bytes of OAM inside the part, four bytes a sprite,
+//   eight lines tall or sixteen as $2000 bit 5 says; a sixteen-line
+//   sprite is two tiles, from the pattern table bit 0 of its tile
+//   number names. During dots 65-256 of a visible line the evaluator
+//   walks OAM one byte per two dots looking for sprites whose Y puts
+//   them on the *next* line, and copies the first eight it finds into a
+//   second, 32-byte OAM that dots 1-64 cleared to $FF. During dots
+//   257-320 those eight have their pattern bytes fetched, flipped if
+//   the attribute says so, and a slot whose sprite is not on the line —
+//   judged again, with the height $2000 holds at that moment — is
+//   loaded with nothing. During the next line's dots 1-256 the eight
+//   count down to their X, the lowest-numbered opaque one wins, and its
 //   attribute bit 5 decides whether it is drawn over or under an opaque
-//   background pixel. Sprite 0 hit is set on the dot where sprite
-//   zero's own opaque pixel meets an opaque background pixel.
+//   background pixel. Sprite 0 hit is set on the dot where the first
+//   slot's opaque pixel meets an opaque background pixel, if the sprite
+//   in it was the first one the evaluator looked at.
+//
+//   The evaluator walks OAM *through OAMADDR*, as the part does, and
+//   that is where three things programs can see come from:
+//
+//     * it starts wherever OAMADDR was left, so the "sprite zero" of a
+//       line is the first sprite evaluated and not necessarily the one
+//       at offset 0. The sprite fetches hold OAMADDR at zero, so from
+//       the second drawn line on it does start at offset 0;
+//     * **the sprite overflow bug.** Once it has eight sprites it goes
+//       on looking for a ninth, and steps from one candidate to the
+//       next by adding five to OAMADDR instead of four. So the first
+//       candidate's Y is read honestly, and after that it reads tile
+//       numbers, attributes and X positions as if they were Y — and
+//       both misses a ninth sprite that is there and reports one that
+//       is not;
+//     * a sprite is drawn one line below its OAM Y, and none can be on
+//       line 0, because evaluation runs on the line before and there is
+//       none before line 0.
 //
 //   The bus. `vram_addr` is presented for the dot and `vram_din` is
 //   expected on the *next* `en`, which is what a synchronous memory
@@ -88,42 +135,36 @@
 //   backdrop, which is what a blanked screen looks like.
 //
 // What it does not do
-//   **8 x 16 sprites.** $2000 bit 5 is stored and ignored; every sprite
-//   is eight by eight.
+//   **Everything that depends on the bus being shared mid-fetch.** The
+//   real part performs a $2007 access during rendering against an
+//   address its own fetch counter is scribbling on, and a $2006 write
+//   in the middle of a fetch changes the address of the fetch in
+//   flight. Here a $2007 access during rendering moves `v` as the part
+//   does and leaves pattern and nametable memory alone, and the read
+//   buffer is not loaded from whatever the raster fetched.
 //
-//   **The sprite overflow bug.** The flag is set when a ninth in-range
-//   sprite is found, which is what the flag is *for*; the real part's
-//   evaluator also increments the byte index when it should not, so it
-//   both misses overflows and invents them. That bug is not reproduced.
+//   **OAM's decay and its corruption.** The part's OAM is dynamic
+//   memory: it fades if rendering is off for long, and switching
+//   rendering off in the middle of evaluation copies one row of it over
+//   another. Neither happens here. The data latch does not fade either.
+//
+//   **The evaluator's finer misalignments.** It is right for an OAMADDR
+//   that is a multiple of four and for the overflow walk. What the part
+//   does when OAMADDR starts between sprites — which bytes it then
+//   takes for Y, and when it snaps back to a multiple of four — is
+//   followed only as far as "copy four bytes from wherever it is".
+//
+//   **The pre-render line's sprite fetch.** The part fetches for line 0
+//   from whatever the second OAM still held from line 239, which can
+//   put a stale sprite on the top line. Here those fetches find nothing
+//   in range.
 //
 //   **Colour emphasis.** $2001 bits 5-7 are stored and ignored, because
 //   they tint an analogue signal this block does not generate.
 //
-//   **The odd-frame dot skip.** The real part drops dot 339 of the
-//   pre-render line on odd frames when rendering is on, to keep the
-//   colour burst from walking. Every frame here is 341 x 262 dots.
-//
-//   **Memory accesses through $2007 while rendering.** The real part
-//   performs them, against an address its own fetch counter is
-//   scribbling on, and the result is glitched pixels and a corrupted
-//   `v`. Here a $2007 access during rendering leaves pattern and
-//   nametable memory alone; `v` still advances, so a program that does
-//   it sees the increment but not the access. Palette writes are not
-//   on that bus and do happen.
-//
-//   **Open bus.** $2002's low five bits, $2007's top two in the palette
-//   range and a read of a write-only register all give zero here, where
-//   the real part gives whatever was last on its data bus.
-//
-//   **Sprites on scanline 0.** Evaluation does not run on the
-//   pre-render line, so the topmost line a sprite can reach is 1. On
-//   the real part a sprite is drawn one line below its OAM Y for the
-//   same reason.
-//
-//   **OAMADDR's corners.** Evaluation always starts at sprite zero,
-//   where the real part starts at OAMADDR and shuffles priorities when
-//   a program leaves it elsewhere, and OAMADDR is not forced to zero
-//   during the sprite fetches.
+//   **A warm-up.** The real part ignores writes to several registers
+//   for about a frame after power on. This one is ready the moment
+//   reset is released.
 //
 //   No analogue output, no NTSC or PAL colour encoding and no
 //   composite artefacts: the output is a palette index per pixel.
@@ -171,15 +212,19 @@ module ppu2c02 (
 
     reg [8:0] dot;
     reg [8:0] line;
+    reg       odd_frame;
+    wire      skip_dot;    // the dot an odd frame leaves out
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            dot  <= 9'd0;
-            line <= 9'd0;
+            dot       <= 9'd0;
+            line      <= 9'd0;
+            odd_frame <= 1'b0;
         end else if (en) begin
-            if (dot == DOT_LAST) begin
+            if ((dot == DOT_LAST) || skip_dot) begin
                 dot  <= 9'd0;
                 line <= (line == LINE_LAST) ? 9'd0 : line + 9'd1;
+                if (line == LINE_LAST) odd_frame <= ~odd_frame;
             end else begin
                 dot <= dot + 9'd1;
             end
@@ -209,6 +254,7 @@ module ppu2c02 (
     reg [7:0]  read_buffer;
     reg        fill_buffer;
     reg [7:0]  oam_addr;
+    reg [7:0]  io_latch;   // what was last on the data pins
 
     // $2000 bit 2 picks how far a $2007 access moves `v`: down a row of
     // the nametable, or along it.
@@ -220,10 +266,19 @@ module ppu2c02 (
     wire render_line   = visible_line | pre_line;
     wire rendering_now = rendering & render_line;
 
+    // With rendering on, every other frame is one dot short: the
+    // pre-render line goes from dot 339 straight to dot 0 of line 0.
+    assign skip_dot = rendering & odd_frame & (line == LINE_LAST) & (dot == 9'd339);
+
     // $3F00-$3FFF is the palette, which lives here and not on the bus.
     wire pal_sel = (v[13:8] == 6'b111111);
 
-    assign nmi = st_vblank & ctrl[7];
+    // The interrupt line follows the flag a dot behind, and falls with
+    // it at once — so a read of $2002 in the dot after the flag went up
+    // sees the flag and takes the interrupt away before the processor
+    // has seen it.
+    reg  vbl_q;
+    assign nmi = st_vblank & vbl_q & ctrl[7];
 
     // -----------------------------------------------------------------
     // Fetch windows
@@ -280,22 +335,35 @@ module ppu2c02 (
     // and a vector is what says so to every tool.
     reg [7:0]  sp_plane0;
 
-    reg [63:0] se_tile;
-    reg [63:0] se_x;
-    reg [63:0] se_attr;
-    reg [23:0] se_row;
-    reg [7:0]  se_zero;
-    reg [3:0] se_count;
+    // The second OAM: the eight sprites found for the next line, four
+    // bytes each, byte `i` in bits `i * 8 +: 8`.
+    reg [255:0] sec;
+    reg [3:0]   sec_count;   // sprites copied so far
+    reg         sec_zero;    // the first one evaluated was in range
 
-    reg [5:0] eval_n;      // which sprite the evaluator is reading
-    reg [1:0] eval_m;      // which of its four bytes
-    reg       eval_done;
+    // The evaluator's state. It walks OAM through OAMADDR itself, the
+    // way the part does, which is where its oddities come from: it
+    // starts wherever a program left OAMADDR, and once eight sprites
+    // are found it steps to the next one by adding five instead of
+    // four — so it reads the following sprites' tile, attribute and X
+    // bytes as if they were Y. That is the sprite overflow bug.
+    localparam [2:0] EV_Y    = 3'd0;  // this byte is a sprite's Y
+    localparam [2:0] EV_COPY = 3'd1;  // copying the other three bytes
+    localparam [2:0] EV_OVF  = 3'd2;  // eight found: looking for a ninth
+    localparam [2:0] EV_OVFC = 3'd3;  // found: reading its other three
+    localparam [2:0] EV_DONE = 3'd4;  // all of OAM has been walked
+    reg [2:0] ev_state;
+    reg [1:0] ev_m;
+    reg       ev_first;
 
     wire eval_window = rendering_now & visible_line
                      & (dot >= 9'd65) & (dot <= 9'd256);
     // One byte per two dots, as the part does it: the odd dot presents
     // the address, the even dot takes the byte.
-    wire eval_step   = eval_window & ~eval_done & (dot[0] == 1'b0);
+    wire eval_step   = eval_window & (dot[0] == 1'b0);
+
+    // Sprites are eight lines tall, or sixteen when $2000 bit 5 says so.
+    wire [7:0] sp_height = ctrl[5] ? 8'd16 : 8'd8;
 
     // -----------------------------------------------------------------
     // Object attribute memory: one write port and one registered read
@@ -308,8 +376,12 @@ module ppu2c02 (
     // -----------------------------------------------------------------
     reg  [7:0] oam [0:255];
     reg  [7:0] oam_q;
-    wire [7:0] oam_raddr = eval_window ? {eval_n, eval_m} : oam_addr;
-    wire [7:0] eval_diff = line[7:0] - oam_q;
+    reg  [1:0] oam_ra_q;     // which byte of a sprite `oam_q` is
+    wire [7:0] oam_raddr = oam_addr;
+    // Nine bits, so that a sprite parked at Y = $FF is below every line
+    // and not one line above line 0.
+    wire [8:0] eval_diff = line - {1'b0, oam_q};
+    wire       eval_in   = (eval_diff < {1'b0, sp_height});
 
     // The read port is on its own, with no reset on it: a block RAM has
     // nowhere to put one, and a memory whose read sits in a process with
@@ -319,10 +391,14 @@ module ppu2c02 (
     // The write port is here too, for the same reason, and because the
     // compiled simulator only takes a memory written on a plain clock
     // edge.
-    wire oam_we = reg_we & (reg_addr == 3'd4);
+    //
+    // A write through $2004 while the picture is being drawn stores
+    // nothing: the part bumps OAMADDR instead.
+    wire oam_we = reg_we & (reg_addr == 3'd4) & ~rendering_now;
     always @(posedge clk) begin
         if (en) begin
-            oam_q <= oam[oam_raddr];
+            oam_q    <= oam[oam_raddr];
+            oam_ra_q <= oam_raddr[1:0];
             if (oam_we) oam[oam_addr] <= reg_din;
         end
     end
@@ -342,7 +418,43 @@ module ppu2c02 (
         input [191:0] p;
         input [4:0]   a;
         begin
-            pal_at = p >> ({3'd0, a} * 8'd6);
+            // A 32-way multiplexer, written out as one: a shift by
+            // `a * 6` says the same thing and costs a multiplier and a
+            // barrel shifter 192 bits wide.
+            case (a)
+                5'd0:  pal_at = p[5:0];
+                5'd1:  pal_at = p[11:6];
+                5'd2:  pal_at = p[17:12];
+                5'd3:  pal_at = p[23:18];
+                5'd4:  pal_at = p[29:24];
+                5'd5:  pal_at = p[35:30];
+                5'd6:  pal_at = p[41:36];
+                5'd7:  pal_at = p[47:42];
+                5'd8:  pal_at = p[53:48];
+                5'd9:  pal_at = p[59:54];
+                5'd10: pal_at = p[65:60];
+                5'd11: pal_at = p[71:66];
+                5'd12: pal_at = p[77:72];
+                5'd13: pal_at = p[83:78];
+                5'd14: pal_at = p[89:84];
+                5'd15: pal_at = p[95:90];
+                5'd16: pal_at = p[101:96];
+                5'd17: pal_at = p[107:102];
+                5'd18: pal_at = p[113:108];
+                5'd19: pal_at = p[119:114];
+                5'd20: pal_at = p[125:120];
+                5'd21: pal_at = p[131:126];
+                5'd22: pal_at = p[137:132];
+                5'd23: pal_at = p[143:138];
+                5'd24: pal_at = p[149:144];
+                5'd25: pal_at = p[155:150];
+                5'd26: pal_at = p[161:156];
+                5'd27: pal_at = p[167:162];
+                5'd28: pal_at = p[173:168];
+                5'd29: pal_at = p[179:174];
+                5'd30: pal_at = p[185:180];
+                default: pal_at = p[191:186];
+            endcase
         end
     endfunction
 
@@ -363,31 +475,58 @@ module ppu2c02 (
     wire [13:0] at_addr = {2'b10, v[11:10], 4'b1111, v[9:7], v[4:2]};
     wire [13:0] bg_pat  = {1'b0, ctrl[4], nt_byte, 1'b0, v[14:12]};
 
-    // The slot the sprite fetch is on. Verilog has no bit-select of an
-    // array element to spare us the copies, so the word comes out once.
-    wire [5:0]  sp_slot8    = {sp_slot, 3'd0};
-    wire [7:0]  sp_attr_now = se_attr >> sp_slot8;
-    wire [7:0]  sp_tile_now = se_tile >> sp_slot8;
-    wire [2:0]  sp_row_now  = se_row >> ({2'd0, sp_slot} * 5'd3);
-    wire [7:0]  sp_x_now    = se_x >> sp_slot8;
-    wire        sp_zero_now = se_zero >> sp_slot;
+    // The slot the sprite fetch is on: its four bytes out of the second
+    // OAM.
+    reg  [31:0] sp_now;
+    always @* begin
+        case (sp_slot)
+            3'd0:    sp_now = sec[31:0];
+            3'd1:    sp_now = sec[63:32];
+            3'd2:    sp_now = sec[95:64];
+            3'd3:    sp_now = sec[127:96];
+            3'd4:    sp_now = sec[159:128];
+            3'd5:    sp_now = sec[191:160];
+            3'd6:    sp_now = sec[223:192];
+            default: sp_now = sec[255:224];
+        endcase
+    end
+    wire [7:0]  sp_y_now    = sp_now[7:0];
+    wire [7:0]  sp_tile_now = sp_now[15:8];
+    wire [7:0]  sp_attr_now = sp_now[23:16];
+    wire [7:0]  sp_x_now    = sp_now[31:24];
+    wire        sp_zero_now = sec_zero & (sp_slot == 3'd0);
+
+    // Which row of the sprite this line is, worked out again here from
+    // the height `$2000` has *now* — an empty slot holds $FF and is
+    // never in range, and a sprite a program resized after evaluation
+    // is judged by its new height.
+    wire [8:0]  sp_row_now  = line - {1'b0, sp_y_now};
+    wire        sp_in_now   = visible_line & (sp_row_now < {1'b0, sp_height});
 
     // Horizontal flip is the byte read backwards, which is where the
     // part does it too: the shift register only ever shifts one way.
-    wire [7:0]  sp_fetch_lo = sp_attr_now[6]
+    wire [7:0]  sp_flip_lo  = sp_attr_now[6]
                             ? {sp_plane0[0], sp_plane0[1], sp_plane0[2],
                                sp_plane0[3], sp_plane0[4], sp_plane0[5],
                                sp_plane0[6], sp_plane0[7]}
                             : sp_plane0;
-    wire [7:0]  sp_fetch_hi = sp_attr_now[6]
+    wire [7:0]  sp_flip_hi  = sp_attr_now[6]
                             ? {vram_din[0], vram_din[1], vram_din[2],
                                vram_din[3], vram_din[4], vram_din[5],
                                vram_din[6], vram_din[7]}
                             : vram_din;
+    // A slot with no sprite in range on this line is loaded with
+    // nothing, which is transparent.
+    wire [7:0]  sp_fetch_lo = sp_in_now ? sp_flip_lo : 8'd0;
+    wire [7:0]  sp_fetch_hi = sp_in_now ? sp_flip_hi : 8'd0;
 
-    // Vertical flip picks the row from the other end of the tile.
-    wire [2:0]  sp_line = sp_attr_now[7] ? (3'd7 - sp_row_now) : sp_row_now;
-    wire [13:0] sp_pat  = {1'b0, ctrl[3], sp_tile_now, 1'b0, sp_line};
+    // Vertical flip picks the row from the other end of the sprite. A
+    // sixteen-line sprite is two tiles, the even one on top, out of the
+    // pattern table bit 0 of its tile number names.
+    wire [3:0]  sp_line = sp_attr_now[7] ? ~sp_row_now[3:0] : sp_row_now[3:0];
+    wire [13:0] sp_pat  = ctrl[5]
+                        ? {1'b0, sp_tile_now[0], sp_tile_now[7:1], sp_line[3], 1'b0, sp_line[2:0]}
+                        : {1'b0, ctrl[3], sp_tile_now, 1'b0, sp_line[2:0]};
 
     always @* begin
         if (rendering_now && bg_window) begin
@@ -474,7 +613,7 @@ module ppu2c02 (
                         palette <= sp_attr_now[1:0];
                         prio    <= sp_attr_now[5];
                         zero    <= sp_zero_now;
-                        rem     <= ({1'b0, sp_slot} < se_count) ? 4'd8 : 4'd0;
+                        rem     <= 4'd8;
                     end else if (sp_shift) begin
                         if (cnt != 8'd0) begin
                             cnt <= cnt - 8'd1;
@@ -568,6 +707,13 @@ module ppu2c02 (
         end
     end
 
+    // What a $2007 access does to `v`: the step $2000 chose, or, while
+    // the picture is being drawn, the raster's own two steps at once —
+    // one tile across and one line down.
+    wire [14:0] data_step = rendering_now
+                          ? {inc_y[14:11], inc_x[10], inc_y[9:5], inc_x[4:0]}
+                          : (v + addr_step);
+
     integer i;
 
     always @(posedge clk or negedge rst_n) begin
@@ -584,6 +730,7 @@ module ppu2c02 (
             read_buffer <= 8'd0;
             fill_buffer <= 1'b0;
             oam_addr    <= 8'd0;
+            io_latch    <= 8'd0;
             nt_byte     <= 8'd0;
             at_byte     <= 8'd0;
             pat_lo      <= 8'd0;
@@ -592,21 +739,20 @@ module ppu2c02 (
             sr_hi       <= 16'd0;
             sr_al       <= 16'd0;
             sr_ah       <= 16'd0;
-            se_count    <= 4'd0;
-            eval_n      <= 6'd0;
-            eval_m      <= 2'd0;
-            eval_done   <= 1'b0;
+            sec_count   <= 4'd0;
+            sec_zero    <= 1'b0;
+            ev_state    <= EV_Y;
+            ev_m        <= 2'd0;
+            ev_first    <= 1'b0;
+            vbl_q       <= 1'b0;
             // The palette can afford a reset. OAM is 256 bytes read
             // one at a time, so it is a block RAM and has none: a
             // program fills it before it shows a sprite.
-            pal <= 192'd0;
-            se_tile     <= 64'd0;
-            se_x        <= 64'd0;
-            se_attr     <= 64'd0;
-            se_row      <= 24'd0;
-            se_zero     <= 8'd0;
+            pal         <= 192'd0;
+            sec         <= {256{1'b1}};
         end else if (en) begin
             // ---- the flags the raster owns -------------------------
+            vbl_q <= st_vblank;
             if ((line == 9'd241) && (dot == 9'd1)) st_vblank <= 1'b1;
             if (pre_line && (dot == 9'd1)) begin
                 st_vblank   <= 1'b0;
@@ -625,8 +771,11 @@ module ppu2c02 (
                     sr_al <= {sr_al[14:7], {8{at_bits[0]}}};
                     sr_ah <= {sr_ah[14:7], {8{at_bits[1]}}};
                 end else begin
-                    sr_lo <= {sr_lo[14:0], 1'b0};
-                    sr_hi <= {sr_hi[14:0], 1'b0};
+                    // The two pattern registers shift a one in behind,
+                    // which nothing sees while they are reloaded every
+                    // eight dots.
+                    sr_lo <= {sr_lo[14:0], 1'b1};
+                    sr_hi <= {sr_hi[14:0], 1'b1};
                     sr_al <= {sr_al[14:0], 1'b0};
                     sr_ah <= {sr_ah[14:0], 1'b0};
                 end
@@ -655,54 +804,79 @@ module ppu2c02 (
             end
 
             // ---- sprite evaluation ---------------------------------
-            if (render_line && (dot == 9'd64)) begin
-                se_count  <= 4'd0;
-                eval_n    <= 6'd0;
-                eval_m    <= 2'd0;
-                eval_done <= 1'b0;
+            // Dots 1-64 of a line that draws clear the second OAM; it
+            // is done in one go here, on the last of them.
+            if (rendering_now && visible_line && (dot == 9'd64)) begin
+                sec       <= {256{1'b1}};
+                sec_count <= 4'd0;
+                sec_zero  <= 1'b0;
+                ev_state  <= EV_Y;
+                ev_m      <= 2'd0;
+                ev_first  <= 1'b1;
             end
             if (eval_step) begin
-                if (eval_m == 2'd0) begin
-                    // The byte is the sprite's Y, and a sprite is drawn
-                    // on the eight lines *below* it.
-                    if (eval_diff < 8'd8) begin
-                        if (se_count < 4'd8) begin
-                            for (i = 0; i < 8; i = i + 1) begin
-                                if (se_count[2:0] == i[2:0]) begin
-                                    se_row[i * 3 +: 3] <= eval_diff[2:0];
-                                    se_zero[i]         <= (eval_n == 6'd0);
-                                end
-                            end
-                            eval_m                 <= 2'd1;
-                        end else begin
-                            st_overflow <= 1'b1;
-                            if (eval_n == 6'd63) eval_done <= 1'b1;
-                            eval_n <= eval_n + 6'd1;
+                ev_first <= 1'b0;
+                case (ev_state)
+                    EV_Y: begin
+                        for (i = 0; i < 8; i = i + 1) begin
+                            if (sec_count[2:0] == i[2:0]) sec[i * 32 +: 8] <= oam_q;
                         end
-                    end else begin
-                        if (eval_n == 6'd63) eval_done <= 1'b1;
-                        eval_n <= eval_n + 6'd1;
+                        if (eval_in) begin
+                            // Whatever is evaluated first is "sprite
+                            // zero", wherever OAMADDR happened to be.
+                            if (ev_first) sec_zero <= 1'b1;
+                            ev_state <= EV_COPY;
+                            ev_m     <= 2'd1;
+                            oam_addr <= oam_addr + 8'd1;
+                        end else begin
+                            oam_addr <= {oam_addr[7:2] + 6'd1, 2'b00};
+                            if (oam_addr[7:2] == 6'd63) ev_state <= EV_DONE;
+                        end
                     end
-                end else if (eval_m == 2'd1) begin
-                    for (i = 0; i < 8; i = i + 1) begin
-                        if (se_count[2:0] == i[2:0]) se_tile[i * 8 +: 8] <= oam_q;
+                    EV_COPY: begin
+                        for (i = 0; i < 8; i = i + 1) begin
+                            if (sec_count[2:0] == i[2:0]) begin
+                                case (ev_m)
+                                    2'd1:    sec[i * 32 + 8 +: 8]  <= oam_q;
+                                    2'd2:    sec[i * 32 + 16 +: 8] <= oam_q;
+                                    default: sec[i * 32 + 24 +: 8] <= oam_q;
+                                endcase
+                            end
+                        end
+                        oam_addr <= oam_addr + 8'd1;
+                        ev_m     <= ev_m + 2'd1;
+                        if (ev_m == 2'd3) begin
+                            sec_count <= sec_count + 4'd1;
+                            if (oam_addr == 8'd255)        ev_state <= EV_DONE;
+                            else if (sec_count == 4'd7)    ev_state <= EV_OVF;
+                            else                           ev_state <= EV_Y;
+                        end
                     end
-                    eval_m                 <= 2'd2;
-                end else if (eval_m == 2'd2) begin
-                    for (i = 0; i < 8; i = i + 1) begin
-                        if (se_count[2:0] == i[2:0]) se_attr[i * 8 +: 8] <= oam_q;
+                    EV_OVF: begin
+                        if (eval_in) begin
+                            st_overflow <= 1'b1;
+                            ev_state    <= EV_OVFC;
+                            ev_m        <= 2'd1;
+                            oam_addr    <= oam_addr + 8'd1;
+                        end else begin
+                            // The bug: the byte index moves on with the
+                            // sprite index, and without a carry.
+                            oam_addr <= {oam_addr[7:2] + 6'd1, oam_addr[1:0] + 2'd1};
+                            if (oam_addr[7:2] == 6'd63) ev_state <= EV_DONE;
+                        end
                     end
-                    eval_m                 <= 2'd3;
-                end else begin
-                    for (i = 0; i < 8; i = i + 1) begin
-                        if (se_count[2:0] == i[2:0]) se_x[i * 8 +: 8] <= oam_q;
+                    EV_OVFC: begin
+                        oam_addr <= oam_addr + 8'd1;
+                        ev_m     <= ev_m + 2'd1;
+                        if ((ev_m == 2'd3) || (oam_addr == 8'd255)) ev_state <= EV_DONE;
                     end
-                    se_count            <= se_count + 4'd1;
-                    eval_m              <= 2'd0;
-                    if (eval_n == 6'd63) eval_done <= 1'b1;
-                    eval_n <= eval_n + 6'd1;
-                end
+                    default: oam_addr <= {oam_addr[7:2] + 6'd1, oam_addr[1:0]};
+                endcase
             end
+            // The sprite fetches hold OAMADDR at zero, which is why
+            // evaluation starts at sprite zero on every line after the
+            // first.
+            if (rendering_now && sp_window) oam_addr <= 8'd0;
 
             // ---- the low plane of the sprite being fetched ----------
             if (rendering_now && sp_window && (sp_phase == 3'd5)) begin
@@ -719,6 +893,9 @@ module ppu2c02 (
             // Last, so a write that lands on the same dot as one of the
             // raster's own reloads wins, which is the order the part
             // gives them.
+            if (reg_we) io_latch <= reg_din;
+            if (reg_re) io_latch <= reg_dout;
+
             if (reg_we) begin
                 case (reg_addr)
                     3'd0: begin
@@ -727,8 +904,13 @@ module ppu2c02 (
                     end
                     3'd1: mask <= reg_din;
                     3'd3: oam_addr <= reg_din;
-                    // The byte itself is stored by OAM's own process.
-                    3'd4: oam_addr <= oam_addr + 8'd1;
+                    // The byte itself is stored by OAM's own process —
+                    // or, while the picture is being drawn, is not, and
+                    // OAMADDR moves on a whole sprite.
+                    3'd4: begin
+                        if (rendering_now) oam_addr <= {oam_addr[7:2] + 6'd1, 2'b00};
+                        else               oam_addr <= oam_addr + 8'd1;
+                    end
                     3'd5: begin
                         if (!w) begin
                             t[4:0] <= reg_din[7:3];
@@ -753,7 +935,7 @@ module ppu2c02 (
                         for (i = 0; i < 32; i = i + 1) begin
                             if (pal_sel && (pal_v == i[4:0])) pal[i * 6 +: 6] <= reg_din[5:0];
                         end
-                        v <= v + addr_step;
+                        v <= data_step;
                     end
                     default: ;
                 endcase
@@ -767,7 +949,7 @@ module ppu2c02 (
                     end
                     3'd7: begin
                         if (!rendering_now) fill_buffer <= 1'b1;
-                        v <= v + addr_step;
+                        v <= data_step;
                     end
                     default: ;
                 endcase
@@ -777,13 +959,33 @@ module ppu2c02 (
 
     // -----------------------------------------------------------------
     // What a read of the eight registers gives back
+    //
+    // The part has one eight-bit latch on its data pins. Every write to
+    // any register loads it, every read loads it with what was read,
+    // and whatever a read does not drive comes from it: all of a
+    // write-only register, the low five bits of $2002, the top two of
+    // a palette entry.
     // -----------------------------------------------------------------
+    //
+    // $2004 gives the byte OAM's read port is on — which during sprite
+    // evaluation is the evaluator's — except while the second OAM is
+    // being cleared and while the sprites are being fetched, when the
+    // part reads $FF. Bits 2-4 of a sprite's attribute byte do not
+    // exist and read as zero.
+    wire       oam_ff   = rendering_now
+                        & (((dot >= 9'd1) & (dot <= 9'd64)) | sp_window);
+    wire [7:0] oam_read = oam_ff               ? 8'hFF
+                        : (oam_ra_q == 2'd2)   ? (oam_q & 8'hE3)
+                                               : oam_q;
+    // Greyscale masks a palette read as it masks a pixel.
+    wire [5:0] pal_grey = mask[0] ? {pal_read[5:4], 4'b0000} : pal_read;
+
     always @* begin
         case (reg_addr)
-            3'd2:    reg_dout = {st_vblank, st_sprite0, st_overflow, 5'd0};
-            3'd4:    reg_dout = oam_q;
-            3'd7:    reg_dout = pal_sel ? {2'd0, pal_read} : read_buffer;
-            default: reg_dout = 8'd0;
+            3'd2:    reg_dout = {st_vblank, st_sprite0, st_overflow, io_latch[4:0]};
+            3'd4:    reg_dout = oam_read;
+            3'd7:    reg_dout = pal_sel ? {io_latch[7:6], pal_grey} : read_buffer;
+            default: reg_dout = io_latch;
         endcase
     end
 endmodule

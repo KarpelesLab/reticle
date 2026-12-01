@@ -90,6 +90,10 @@ module nes_console #(
     output wire [5:0]  vid_color,
     output wire        vid_frame,
 
+    // The sound, unsigned, one sample per processor cycle. Nothing in
+    // this example listens to it.
+    output wire [15:0] audio,
+
     // For a testbench.
     output wire [8:0]  dbg_dot,
     output wire [8:0]  dbg_line,
@@ -115,19 +119,20 @@ module nes_console #(
     // -----------------------------------------------------------------
     wire [15:0] cpu_addr;
     wire [7:0]  cpu_dout;
-    reg  [7:0]  cpu_din;
+    wire [7:0]  cpu_din;
     wire        cpu_we;
     wire        ppu_nmi;
-
-    wire dma_active;
-    wire cpu_ready = cpu_tick & ~dma_active;
-    wire cpu_write = cpu_we & cpu_ready;
+    wire        apu_irq;
+    wire        cpu_halt;
 
     mos6502 #(
         // An NES processor is a 6502 with decimal mode disabled. See
         // the note at the top of this file: this is the part, not a
         // saving.
-        .DECIMAL_MODE (0)
+        .DECIMAL_MODE (0),
+        // And it is an NMOS 6502, whose undocumented opcodes do what
+        // the silicon does with them. Programs use them.
+        .UNOFFICIAL   (1)
     ) u_cpu (
         .clk        (clk),
         .rst_n      (rst_n),
@@ -135,12 +140,12 @@ module nes_console #(
         .dout       (cpu_dout),
         .din        (cpu_din),
         .we         (cpu_we),
-        .ready      (cpu_ready),
+        .ready      (cpu_tick),
+        .halt       (cpu_halt),
         .sync       (),
-        // Nothing in an NROM console raises an IRQ: there is no sound
-        // hardware to interrupt at the end of a frame counter step and
-        // no mapper with a scanline counter.
-        .irq        (1'b0),
+        // The sound unit's two interrupts: the frame counter's and the
+        // sample channel's. An NROM cartridge has none of its own.
+        .irq        (apu_irq),
         .nmi        (ppu_nmi),
         .dbg_pc     (dbg_pc),
         .dbg_retire (dbg_retire),
@@ -148,35 +153,74 @@ module nes_console #(
     );
 
     // -----------------------------------------------------------------
-    // Sprite DMA
+    // DMA: who has the bus this cycle
     //
-    // Writing a page number to $4014 copies that whole page into the
-    // picture unit's OAM, one byte per processor cycle, through the
-    // same $2004 port a program would use — which is what the real
-    // console does and why OAMADDR ends up back where it started.
-    // The processor is stopped for the whole of it by `ready`.
+    // Two units take the bus away from the processor, and both do it
+    // the same way: they hold `halt`, the processor stops at its next
+    // *read* cycle — a write goes through, so a halt can be put off by
+    // up to three cycles — and from then on it repeats that read every
+    // cycle it is not given something else to do.
     //
-    // 513 cycles: one to line up, then 256 pairs of a read and a write.
-    // The real part spends a 514th when the write to $4014 lands on an
-    // odd cycle, which this one does not model.
+    // Sprite DMA. A write to $4014 copies page $XX into the picture
+    // unit's OAM through $2004. It needs one cycle to stop the
+    // processor, reads on get cycles and writes on put cycles, so it is
+    // 513 cycles when the write to $4014 was on a get cycle and 514
+    // when it was on a put cycle and a cycle goes on lining up.
+    //
+    // Sample DMA. When the sound unit wants a byte it raises `dmc_req`.
+    // That costs a cycle to stop the processor, a dummy cycle, and then
+    // the read on the next get cycle: three cycles or four.
+    //
+    // The two overlap. The sample read takes a get cycle that sprite
+    // DMA wanted, which then waits for the next one; everything else of
+    // the sample DMA happens underneath the sprite DMA's own cycles.
+    //
+    // **The repeated read is real and has side effects.** In every
+    // cycle the processor is stopped and neither unit is using, the bus
+    // carries the processor's own read again: a program stopped in the
+    // middle of reading $2002, $2007 or a controller has read it two,
+    // three or four times.
     // -----------------------------------------------------------------
-    reg        dma_run;
-    reg [7:0]  dma_page;
-    reg [7:0]  dma_index;
-    reg [9:0]  dma_step;
-    reg [7:0]  dma_byte;
+    wire        apu_put;
+    wire        dmc_req;
+    wire [15:0] dmc_addr;
 
-    assign dma_active = dma_run;
-    assign dbg_dma    = dma_run;
+    reg        oam_req;      // $4014 was written, the processor not yet stopped
+    reg        oam_run;      // it is stopped and the copy is under way
+    reg        oam_have;     // a byte has been read and not yet written
+    reg [7:0]  oam_page;
+    reg [7:0]  oam_index;
+    reg [7:0]  oam_byte;
+    reg [1:0]  dmc_step;     // 0 to stop the processor, 1 dummy, 2 read
 
-    wire dma_start = cpu_write & (cpu_addr == 16'h4014);
-    // The even steps write what the odd steps read.
-    wire dma_write = dma_run & cpu_tick & (dma_step != 10'd0) & ~dma_step[0];
-    wire dma_read  = dma_run & cpu_tick & dma_step[0];
+    assign cpu_halt = oam_req | oam_run | dmc_req;
+    assign dbg_dma  = oam_req | oam_run;
 
-    // The address on the console's bus: the processor's, or the DMA
-    // engine's while it has the machine.
-    wire [15:0] bus_addr = dma_run ? {dma_page, dma_index} : cpu_addr;
+    // The processor is stopped in this cycle.
+    wire stopped = cpu_halt & ~cpu_we;
+    wire dmc_get = stopped & dmc_req & (dmc_step == 2'd2) & ~apu_put;
+    wire oam_get = stopped & oam_run & ~oam_have & ~apu_put & ~dmc_get;
+    wire oam_put = stopped & oam_run & oam_have & apu_put;
+
+    // -----------------------------------------------------------------
+    // The bus
+    //
+    // One address, one direction and one byte a cycle. `db` is what was
+    // on the data lines in the cycle before: nothing drives them when
+    // the processor reads an address nobody decodes, so that is what it
+    // reads back. The part calls it open bus and programs can see it.
+    // -----------------------------------------------------------------
+    wire [15:0] bus_addr  = dmc_get ? dmc_addr
+                          : oam_get ? {oam_page, oam_index}
+                          : oam_put ? 16'h2004
+                                    : cpu_addr;
+    wire        bus_we    = oam_put | (cpu_we & ~stopped);
+    wire [7:0]  bus_wdata = oam_put ? oam_byte : cpu_dout;
+    wire        bus_write = bus_we & cpu_tick;
+    wire        bus_read  = ~bus_we & cpu_tick;
+
+    reg  [7:0]  db;
+    reg  [7:0]  bus_q;        // what a read sees, worked out below
 
     // -----------------------------------------------------------------
     // Memory
@@ -189,52 +233,35 @@ module nes_console #(
     initial $readmemh(PRG_FILE, prg);
 
     wire sel_ram = (bus_addr[15:13] == 3'b000);
+    wire sel_ppu = (bus_addr[15:13] == 3'b001);
     wire sel_prg = bus_addr[15];
-    wire ram_we  = cpu_write & (cpu_addr[15:13] == 3'b000);
 
     always @(posedge clk) begin
         if (en) begin
-            if (ram_we) ram[bus_addr[10:0]] <= cpu_dout;
+            if (bus_write & sel_ram) ram[bus_addr[10:0]] <= bus_wdata;
             ram_q <= ram[bus_addr[10:0]];
             prg_q <= prg[bus_addr[PRG_BITS-1:0]];
         end
     end
 
-    // What the bus answers with, for the processor and for the DMA
-    // engine alike. Anything the console does not decode reads as zero.
-    reg [7:0] bus_q;
-    always @* begin
-        if (sel_prg)      bus_q = prg_q;
-        else if (sel_ram) bus_q = ram_q;
-        else              bus_q = 8'h00;
-    end
-
     // -----------------------------------------------------------------
     // The picture unit
     // -----------------------------------------------------------------
-    wire        ppu_sel = (cpu_addr[15:13] == 3'b001);
     wire [7:0]  ppu_dout;
     wire [13:0] ppu_addr;
     wire [7:0]  ppu_wdata;
     wire        ppu_we;
     reg  [7:0]  ppu_rdata;
 
-    // The DMA engine reaches OAM through $2004, exactly as a program
-    // writing one sprite at a time would.
-    wire [2:0] ppu_reg_addr = dma_write ? 3'd4      : cpu_addr[2:0];
-    wire [7:0] ppu_reg_din  = dma_write ? dma_byte  : cpu_dout;
-    wire       ppu_reg_we   = dma_write | (ppu_sel & cpu_write);
-    wire       ppu_reg_re   = ppu_sel & ~cpu_we & cpu_ready;
-
     ppu2c02 u_ppu (
         .clk       (clk),
         .rst_n     (rst_n),
         .en        (en),
-        .reg_addr  (ppu_reg_addr),
-        .reg_din   (ppu_reg_din),
+        .reg_addr  (bus_addr[2:0]),
+        .reg_din   (bus_wdata),
         .reg_dout  (ppu_dout),
-        .reg_we    (ppu_reg_we),
-        .reg_re    (ppu_reg_re),
+        .reg_we    (bus_write & sel_ppu),
+        .reg_re    (bus_read & sel_ppu),
         .nmi       (ppu_nmi),
         .vram_addr (ppu_addr),
         .vram_dout (ppu_wdata),
@@ -250,6 +277,40 @@ module nes_console #(
     );
 
     // -----------------------------------------------------------------
+    // The sound unit, and how the 2A03 decodes its own registers
+    //
+    // The registers at $4000-$401F are selected by the *processor's*
+    // address bits 15-5 and the *bus's* bits 4-0. Those are the same
+    // thing until a DMA unit has the bus — and then a sample fetched
+    // from $C015 while the stopped processor was reading $4016 reads
+    // $4015. That is the part's behaviour and it is kept.
+    // -----------------------------------------------------------------
+    wire        io_sel   = (cpu_addr[15:5] == 11'b0100_0000_000);
+    wire [4:0]  io_reg   = bus_addr[4:0];
+    wire        sel_stat = io_sel & (io_reg == 5'h15);
+    wire        sel_pad1 = io_sel & (io_reg == 5'h16);
+    wire        sel_pad2 = io_sel & (io_reg == 5'h17);
+    wire [7:0]  apu_dout;
+
+    apu2a03 u_apu (
+        .clk      (clk),
+        .rst_n    (rst_n),
+        .ce       (cpu_tick),
+        .addr     (io_reg),
+        .din      (bus_wdata),
+        .we       (io_sel & bus_we & ~oam_put),
+        .re       (sel_stat & ~bus_we),
+        .dout     (apu_dout),
+        .irq      (apu_irq),
+        .put      (apu_put),
+        .dmc_req  (dmc_req),
+        .dmc_addr (dmc_addr),
+        .dmc_ack  (dmc_get & cpu_tick),
+        .dmc_din  (bus_q),
+        .pcm      (audio)
+    );
+
+    // -----------------------------------------------------------------
     // The controllers
     //
     // A standard pad is an eight-bit parallel-in shift register. Bit 0
@@ -258,38 +319,75 @@ module nes_console #(
     // over; once it is low each read of $4016 (or $4017, for the second
     // pad) hands over one button and shifts, with ones coming in behind
     // — which is why a ninth read gives a one.
+    //
+    // Two details are the console's and not the pad's. The strobe is
+    // latched from the write at the end of a get cycle, so one written
+    // on a put cycle arrives a cycle late. And the pad's clock is the
+    // read enable itself, which stays down across consecutive cycles
+    // reading the same port: two reads in a row — a stopped processor
+    // repeating itself — shift once, when the run of them ends.
     // -----------------------------------------------------------------
+    reg        out_pend;
     reg        pad_strobe;
     reg [7:0]  pad1_sr;
     reg [7:0]  pad2_sr;
+    reg        pad1_rd_q;
+    reg        pad2_rd_q;
 
-    wire sel_pad1 = (cpu_addr == 16'h4016);
-    wire sel_pad2 = (cpu_addr == 16'h4017);
-    wire cpu_read = ~cpu_we & cpu_ready;
+    wire pad1_rd   = sel_pad1 & ~bus_we;
+    wire pad2_rd   = sel_pad2 & ~bus_we;
+    wire out_write = io_sel & (io_reg == 5'h16) & bus_we & ~oam_put;
+    wire out_now   = out_write ? bus_wdata[0] : out_pend;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            out_pend   <= 1'b0;
             pad_strobe <= 1'b0;
             pad1_sr    <= 8'd0;
             pad2_sr    <= 8'd0;
-        end else if (en) begin
-            if (cpu_write & sel_pad1) pad_strobe <= cpu_dout[0];
+            pad1_rd_q  <= 1'b0;
+            pad2_rd_q  <= 1'b0;
+        end else if (cpu_tick) begin
+            out_pend  <= out_now;
+            if (!apu_put) pad_strobe <= out_now;
+            pad1_rd_q <= pad1_rd;
+            pad2_rd_q <= pad2_rd;
             if (pad_strobe) begin
                 pad1_sr <= pad1;
                 pad2_sr <= pad2;
             end else begin
-                if (cpu_read & sel_pad1) pad1_sr <= {1'b1, pad1_sr[7:1]};
-                if (cpu_read & sel_pad2) pad2_sr <= {1'b1, pad2_sr[7:1]};
+                if (pad1_rd_q & ~pad1_rd) pad1_sr <= {1'b1, pad1_sr[7:1]};
+                if (pad2_rd_q & ~pad2_rd) pad2_sr <= {1'b1, pad2_sr[7:1]};
             end
         end
     end
 
+    // -----------------------------------------------------------------
+    // What a read sees
+    //
+    // First whatever the address decodes to outside the 2A03 — memory,
+    // the picture unit, or nothing at all, which is `db` — and then the
+    // 2A03's own registers over it. A controller port drives five bits
+    // and leaves the top three as they were; the status register is
+    // read inside the chip and never reaches the data lines at all, so
+    // it is the one read that does not change `db`, and its bit 5 comes
+    // from there.
+    // -----------------------------------------------------------------
+    reg [7:0] under;
     always @* begin
-        if (ppu_sel)       cpu_din = ppu_dout;
-        else if (sel_pad1) cpu_din = {7'd0, pad1_sr[0]};
-        else if (sel_pad2) cpu_din = {7'd0, pad2_sr[0]};
-        else               cpu_din = bus_q;
+        if (sel_prg)      under = prg_q;
+        else if (sel_ram) under = ram_q;
+        else if (sel_ppu) under = ppu_dout;
+        else              under = db;
     end
+
+    always @* begin
+        if (sel_pad1)      bus_q = {under[7:5], 4'b0000, pad1_sr[0]};
+        else if (sel_pad2) bus_q = {under[7:5], 4'b0000, pad2_sr[0]};
+        else               bus_q = under;
+    end
+
+    assign cpu_din = sel_stat ? {apu_dout[7:6], db[5], apu_dout[4:0]} : bus_q;
 
     // -----------------------------------------------------------------
     // The cartridge's side of the picture bus
@@ -328,27 +426,60 @@ module nes_console #(
     end
 
     // -----------------------------------------------------------------
-    // The DMA engine's own state
+    // The DMA units' own state, and the data lines
     // -----------------------------------------------------------------
+    wire oam_write = io_sel & (io_reg == 5'h14) & bus_we & ~oam_put;
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            dma_run   <= 1'b0;
-            dma_page  <= 8'd0;
-            dma_index <= 8'd0;
-            dma_step  <= 10'd0;
-            dma_byte  <= 8'd0;
-        end else if (en) begin
-            if (dma_read)  dma_byte  <= bus_q;
-            if (dma_write) dma_index <= dma_index + 8'd1;
-            if (dma_run && cpu_tick) begin
-                if (dma_step == 10'd512) dma_run <= 1'b0;
-                else                     dma_step <= dma_step + 10'd1;
+            oam_req   <= 1'b0;
+            oam_run   <= 1'b0;
+            oam_have  <= 1'b0;
+            oam_page  <= 8'd0;
+            oam_index <= 8'd0;
+            oam_byte  <= 8'd0;
+            dmc_step  <= 2'd0;
+            db        <= 8'd0;
+        end else if (cpu_tick) begin
+            // The data lines keep what was last on them. The status
+            // register is read inside the chip and puts nothing there:
+            // what is on the lines during such a read is whatever else
+            // was driving them — nothing, when the processor reads
+            // $4015, and the cartridge, when a sample fetch from $xx15
+            // lands on it.
+            if (bus_we)        db <= bus_wdata;
+            else if (sel_stat) db <= under;
+            else               db <= bus_q;
+
+            if (stopped) begin
+                // The first stopped cycle is the one that stops it.
+                if (oam_req) begin
+                    oam_req   <= 1'b0;
+                    oam_run   <= 1'b1;
+                    oam_have  <= 1'b0;
+                    oam_index <= 8'd0;
+                end
+                if (oam_get) begin
+                    oam_byte <= bus_q;
+                    oam_have <= 1'b1;
+                end
+                if (oam_put) begin
+                    oam_have  <= 1'b0;
+                    oam_index <= oam_index + 8'd1;
+                    if (oam_index == 8'd255) oam_run <= 1'b0;
+                end
+                if (dmc_req) begin
+                    if (dmc_get)                dmc_step <= 2'd0;
+                    else if (dmc_step != 2'd2)  dmc_step <= dmc_step + 2'd1;
+                end
             end
-            if (dma_start) begin
-                dma_run   <= 1'b1;
-                dma_page  <= cpu_dout;
-                dma_index <= 8'd0;
-                dma_step  <= 10'd0;
+            if (!dmc_req) dmc_step <= 2'd0;
+
+            // The page is the last one written: INC $4014 writes twice
+            // before the processor can be stopped, and the second wins.
+            if (oam_write) begin
+                oam_req  <= 1'b1;
+                oam_page <= bus_wdata;
             end
         end
     end

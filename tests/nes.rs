@@ -492,6 +492,7 @@ fn the_project_resolves_and_elaborates() {
             ("mos6502", "rtl/mos6502.v"),
             ("ppu2c02", "rtl/ppu_palette.v"),
             ("ppu2c02", "rtl/ppu2c02.v"),
+            ("apu2a03", "rtl/apu2a03.v"),
             ("dvi_tx", "rtl/tmds_encoder.v"),
             ("dvi_tx", "rtl/video_timing.v"),
             ("dvi_tx", "rtl/dvi_tx.v"),
@@ -507,8 +508,8 @@ fn the_project_resolves_and_elaborates() {
             ("nes", "rtl/nes_basys3.v"),
             ("nes", "rtl/nes_jpeg.v"),
         ],
-        "the processor, the picture unit, the two video outputs and the encoder come \
-         from the library"
+        "the processor, the picture unit, the sound unit, the two video outputs and the \
+         encoder come from the library"
     );
     // `vga_out` reaches the build through its own `depends dvi_tx`, and
     // `video_timing` appears once for both video paths and not twice.
@@ -1260,6 +1261,297 @@ fn nine_sprites_on_a_line_set_the_overflow_flag() {
         Some(41),
         "the overflow flag goes up on the line that finds a ninth sprite"
     );
+}
+
+/// Fills OAM through $2003 and $2004 with the picture off: the sprites
+/// given, and every other one parked below the screen.
+fn load_oam(ppu: &mut Ppu<'_>, sprites: &[[u8; 4]]) {
+    ppu.write(3, 0);
+    for index in 0..64 {
+        let entry = sprites.get(index).copied().unwrap_or([0xF8; 4]);
+        for byte in entry {
+            ppu.write(4, byte);
+        }
+    }
+}
+
+/// Runs to the end of line 60 with the picture on, and says whether the
+/// sprite overflow flag went up on the way.
+fn overflows_by_line_60(ppu: &mut Ppu<'_>, ctrl: u8) -> bool {
+    ppu.write(0, ctrl);
+    ppu.write(1, 0x1E);
+    let mut seen = false;
+    while ppu.line() < 60 {
+        seen |= ppu.read(2) & 0x20 != 0;
+    }
+    seen
+}
+
+/// The sprite overflow flag is not "more than eight sprites on a line".
+/// Once the evaluator has its eight it steps on by five bytes instead
+/// of four, so it reads the next sprites' tile, attribute and X bytes
+/// as if they were Y — and both misses a ninth sprite that is there and
+/// finds one that is not.
+///
+/// Would catch an evaluator that counts sprites honestly, which is what
+/// this block used to do, and one whose diagonal walk starts a sprite
+/// early or late. It checks the first two steps of the walk and not its
+/// whole length. AccuracyCoin's "Sprite overflow behavior" is the
+/// outside check, and it tests only the honest half: nine set the flag
+/// and eight do not.
+#[test]
+fn the_overflow_flag_misses_and_invents_sprites_as_the_part_does() {
+    let Some(dir) = example() else { return };
+    let design = ppu_design(&dir);
+    let on_line = |x: u8| [40, 1, 0, x];
+    let eight: Vec<[u8; 4]> = (0..8).map(|n| on_line(n * 8)).collect();
+
+    // Eight on the line, one that is not, and then a ninth that is. The
+    // ninth is sprite 9, and what the evaluator looks at of sprite 9 is
+    // its second byte — a tile number of $F8, which is on no line.
+    let mut sprites = eight.clone();
+    sprites.push([0xF8; 4]);
+    sprites.push([40, 0xF8, 0, 200]);
+    let mut ppu = Ppu::boot(&design);
+    load_oam(&mut ppu, &sprites);
+    assert!(
+        !overflows_by_line_60(&mut ppu, 0x08),
+        "nine sprites on a line, and the walk steps over the ninth"
+    );
+
+    // Eight on the line and no ninth — but sprite 9's tile number is
+    // 40, and read as a Y that is on the line.
+    let mut sprites = eight.clone();
+    sprites.push([0xF8; 4]);
+    sprites.push([0xF8, 40, 0, 200]);
+    let mut ppu = Ppu::boot(&design);
+    load_oam(&mut ppu, &sprites);
+    assert!(
+        overflows_by_line_60(&mut ppu, 0x08),
+        "eight sprites on a line, and a tile number taken for a ninth"
+    );
+
+    // Sixty-four sprites parked at Y = $FF are on no line at all — not
+    // even the top ones, which is where an eight-bit comparison puts
+    // them. AccuracyCoin found that: its menu parks every sprite there,
+    // and the flag went up on every frame.
+    let parked = vec![[0xFF; 4]; 64];
+    let mut ppu = Ppu::boot(&design);
+    load_oam(&mut ppu, &parked);
+    assert!(
+        !overflows_by_line_60(&mut ppu, 0x08),
+        "sprites at Y = $FF were found on a line"
+    );
+
+    // And the first check after the eighth is an honest one.
+    let mut sprites = eight;
+    sprites.push([40, 0xF8, 0, 200]);
+    let mut ppu = Ppu::boot(&design);
+    load_oam(&mut ppu, &sprites);
+    assert!(overflows_by_line_60(&mut ppu, 0x08));
+}
+
+/// $2000 bit 5 makes a sprite sixteen lines tall, seen here through the
+/// evaluator: a ninth sprite ten lines above the other eight is on
+/// their line only when it is tall.
+///
+/// Would catch the bit being ignored in evaluation. It does not look at
+/// a pixel, so it would not catch the second tile being fetched from
+/// the wrong place; nothing in the gate does, and AccuracyCoin's
+/// "Suddenly Resize Sprite" is what exercises the fetch.
+#[test]
+fn bit_five_of_2000_makes_sprites_sixteen_lines_tall() {
+    let Some(dir) = example() else { return };
+    let design = ppu_design(&dir);
+    let mut sprites: Vec<[u8; 4]> = (0..8).map(|n| [40, 1, 0, n * 8]).collect();
+    sprites.push([30, 1, 0, 200]);
+
+    let mut ppu = Ppu::boot(&design);
+    load_oam(&mut ppu, &sprites);
+    assert!(
+        !overflows_by_line_60(&mut ppu, 0x08),
+        "eight lines tall, the ninth has ended before the others begin"
+    );
+    let mut ppu = Ppu::boot(&design);
+    load_oam(&mut ppu, &sprites);
+    assert!(
+        overflows_by_line_60(&mut ppu, 0x28),
+        "sixteen lines tall, it is still there"
+    );
+}
+
+/// The part has one latch on its data pins: a write to any register
+/// loads it, and whatever a read does not drive comes back out of it.
+///
+/// Would catch write-only registers reading as zero, which they used
+/// to, and $2002 driving more than its three flags. It does not check
+/// that the latch decays, because here it does not: on the part it
+/// fades in under a second.
+#[test]
+fn a_read_nothing_drives_gives_back_the_last_byte_on_the_pins() {
+    let Some(dir) = example() else { return };
+    let design = ppu_design(&dir);
+    let mut ppu = Ppu::boot(&design);
+    ppu.write(5, 0x5A);
+    for reg in [0, 1, 3, 5, 6] {
+        assert_eq!(
+            ppu.read(reg),
+            0x5A,
+            "${:04X} is write-only",
+            0x2000 + u16::from(reg)
+        );
+    }
+    // $2002 drives its top three bits and leaves the other five.
+    ppu.write(5, 0xFF);
+    assert_eq!(ppu.read(2) & 0x1F, 0x1F);
+    // And what it drove is on the pins afterwards.
+    assert_eq!(ppu.read(0) & 0xE0, 0x00, "no flag was set yet");
+    assert_eq!(ppu.read(0) & 0x1F, 0x1F);
+}
+
+/// Three things about one frame boundary, each on its dot.
+///
+/// - A read of $2002 on the very dot the vblank flag goes up finds it
+///   down, and it then never goes up that frame; a read one dot later
+///   finds it up. Either way the interrupt line never rises.
+/// - Left alone, the line rises one dot after the flag.
+/// - With the picture on, every other frame is one dot short.
+///
+/// Would catch the flag or the interrupt moving by a dot relative to
+/// each other, and the missing dot. It pins this block against itself:
+/// where the flag sits relative to a *processor's* read is a property
+/// of the console's clocking, and AccuracyCoin's "VBlank beginning",
+/// "NMI Timing" and "NMI Suppression" are what check that.
+#[test]
+fn the_vblank_flag_a_read_and_the_interrupt_race_on_one_dot() {
+    let Some(dir) = example() else { return };
+    let design = ppu_design(&dir);
+    let to = |ppu: &mut Ppu<'_>, line: u64, dot: u64| {
+        while !(ppu.line() == line && ppu.dot() == dot) {
+            ppu.step();
+        }
+    };
+
+    // Left alone.
+    let mut ppu = Ppu::boot(&design);
+    let nmi = ppu.run.net("ppu2c02.nmi");
+    ppu.write(0, 0x80);
+    to(&mut ppu, 241, 1);
+    assert_eq!(ppu.run.get(nmi), 0, "nothing before the flag");
+    ppu.step();
+    assert_eq!(
+        ppu.run.get(nmi),
+        0,
+        "the flag is up and the line is not yet"
+    );
+    ppu.step();
+    assert_eq!(ppu.run.get(nmi), 1, "the line follows a dot behind");
+
+    // Read on the dot the flag goes up.
+    let mut ppu = Ppu::boot(&design);
+    ppu.write(0, 0x80);
+    to(&mut ppu, 241, 1);
+    assert_eq!(ppu.read(2) & 0x80, 0, "the read finds the flag down");
+    let mut rose = false;
+    for _ in 0..600 {
+        rose |= ppu.run.get(nmi) == 1;
+        ppu.step();
+    }
+    assert_eq!(ppu.read(2) & 0x80, 0, "and it never goes up that frame");
+    assert!(!rose, "nor does the interrupt");
+
+    // Read one dot later.
+    let mut ppu = Ppu::boot(&design);
+    ppu.write(0, 0x80);
+    to(&mut ppu, 241, 2);
+    assert_eq!(ppu.read(2) & 0x80, 0x80, "a dot later the read finds it up");
+    let mut rose = false;
+    for _ in 0..600 {
+        rose |= ppu.run.get(nmi) == 1;
+        ppu.step();
+    }
+    assert!(
+        !rose,
+        "and takes the interrupt away before it was ever raised"
+    );
+
+    // The length of four frames, picture off and picture on.
+    for (mask, lengths) in [
+        (0x00u8, [DOTS_PER_FRAME; 3]),
+        (
+            0x08u8,
+            [DOTS_PER_FRAME - 1, DOTS_PER_FRAME, DOTS_PER_FRAME - 1],
+        ),
+    ] {
+        let mut ppu = Ppu::boot(&design);
+        // OAM comes up undefined, and a drawn line fetches from it.
+        load_oam(&mut ppu, &[]);
+        ppu.write(1, mask);
+        to(&mut ppu, 0, 0);
+        ppu.step();
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let before = ppu.dots;
+            to(&mut ppu, 0, 0);
+            ppu.step();
+            seen.push(ppu.dots - before);
+        }
+        // Which frame is the short one depends on how many went by
+        // before this began; that they alternate is the claim.
+        if mask == 0 {
+            assert_eq!(seen, lengths, "with the picture off every frame is whole");
+        } else {
+            let mut sorted = seen.clone();
+            sorted.sort_unstable();
+            assert!(
+                seen == lengths || seen == [DOTS_PER_FRAME, DOTS_PER_FRAME - 1, DOTS_PER_FRAME],
+                "with the picture on the frames were {seen:?} dots long"
+            );
+            assert_eq!(sorted[0], DOTS_PER_FRAME - 1);
+        }
+    }
+}
+
+/// $2004 while the picture is being drawn: $FF while the part clears
+/// its second OAM in dots 1-64, and a write that stores nothing.
+///
+/// Would catch $2004 behaving in a drawn line as it does in vblank. The
+/// byte it gives during dots 65-256 — whatever the evaluator is on — is
+/// not checked here; AccuracyCoin's "$2004 Stress Test" is what would.
+#[test]
+fn oam_data_reads_ff_while_the_second_oam_is_cleared() {
+    let Some(dir) = example() else { return };
+    let design = ppu_design(&dir);
+    let mut ppu = Ppu::boot(&design);
+    load_oam(&mut ppu, &[[0x11, 0x22, 0x03, 0x44]]);
+    ppu.write(3, 0);
+    assert_eq!(
+        ppu.read(4),
+        0x11,
+        "with the picture off it is the byte at OAMADDR"
+    );
+    ppu.write(3, 2);
+    ppu.step();
+    assert_eq!(
+        ppu.read(4),
+        0x03,
+        "and an attribute byte has no bits 2 to 4"
+    );
+
+    ppu.write(3, 0);
+    ppu.write(1, 0x18);
+    while !(ppu.line() == 10 && ppu.dot() == 20) {
+        ppu.step();
+    }
+    assert_eq!(ppu.read(4), 0xFF, "dots 1-64 of a drawn line read $FF");
+    ppu.write(4, 0x99);
+    while ppu.line() != 245 {
+        ppu.step();
+    }
+    ppu.write(1, 0x00);
+    ppu.write(3, 0);
+    ppu.step();
+    assert_eq!(ppu.read(4), 0x11, "and a write there stored nothing");
 }
 
 // ---------------------------------------------------------------------------
@@ -2225,22 +2517,26 @@ fn the_console_maps_onto_the_artix7_for_the_basys3() {
     // 100 RAMB18E1, which `the_artix7_matches_its_datasheet_figures` in
     // tests/fpga_flow.rs holds to the datasheet.
     //
-    // The last measured footprint was 3887 LUT6, 81 CARRY4, 1082
-    // flip-flops and 39 RAMB18E1, the subtractions in lookup tables
-    // (2026-10-26; 3920 and 90 with those of sixteen bits and more on the
-    // chain); with adders alone, before other changes, it was
-    // 3786 LUT6 and 80 CARRY4, depth 23, the figures the comparison below
-    // is in. The same console behind
-    // `dvi_tx` on the same part is 4184 LUT6, 137 CARRY4, 1154
-    // flip-flops and the same 39 RAMB18E1, depth 24 — a part it cannot
-    // actually be built for, but a fair measure of what the three TMDS
-    // encoders, their running-disparity registers and the three
-    // serialisers cost. Dropping them is the whole difference: 398
-    // LUT6, 57 CARRY4 and 72 flip-flops, and the memory is untouched
-    // because the frame buffer is on the other side of the swap. The
-    // bounds below are loose enough to survive an unrelated change and
-    // tight enough that the carry chain or the saving silently going
-    // away fails here.
+    // The last measured footprint is 4965 LUT6, 89 CARRY4, 1284
+    // flip-flops and 39 RAMB18E1, depth 31 (2026-12-01), with the sound
+    // unit, the undocumented opcodes, the two DMA units and the picture
+    // unit's real sprite evaluation in the console. Before those it was
+    // 3887 LUT6, 81 CARRY4 and 1082 flip-flops, depth 23.
+    //
+    // What this target is *for* is not needing `dvi_tx`. When the swap
+    // was made, the same console behind `dvi_tx` on this part measured
+    // 398 LUT6, 57 CARRY4 and 72 flip-flops more — three TMDS encoders,
+    // their running-disparity registers and three serialisers — with
+    // the memory untouched, because the frame buffer is on the console's
+    // side of the swap. That comparison has not been measured again
+    // since the console grew, and this test no longer makes it: it used
+    // to hold the LUT count under the DVI build's 4184, a number the
+    // console alone has now passed. What it holds instead is what can
+    // still be checked here — that there is no serialiser, no PLL and
+    // no double-data-rate register in the netlist, further down — and a
+    // band around the footprint, loose enough to survive an unrelated
+    // change and tight enough that a block silently vanishing or
+    // doubling fails.
     let luts = flow.count("LUT6");
     let brams = flow.count("RAMB18E1");
     let carries = flow.count("CARRY4");
@@ -2252,14 +2548,11 @@ fn the_console_maps_onto_the_artix7_for_the_basys3() {
         (55..=110).contains(&carries),
         "{carries} CARRY4 is not the carry chain this console has"
     );
-    assert!(luts > 2500, "{luts} LUT6 is too few for a console");
+    assert!(luts > 4000, "{luts} LUT6 is too few for this console");
+    assert!(luts < 6000, "{luts} LUT6 is too many for this console");
     assert!(
-        luts < 4184,
-        "{luts} LUT6 is no better than the DVI build, which is the saving this target is for"
-    );
-    assert!(
-        flops < 1154,
-        "{flops} flip-flops is no better than the DVI build's 1154"
+        (1100..1500).contains(&flops),
+        "{flops} flip-flops is not this console's 1284"
     );
     assert_eq!(brams, 39, "the memory is not the ECP5 build's 39 blocks");
     assert!(luts <= 20_800, "{luts} LUT6 does not fit the XC7A35T");
@@ -2410,8 +2703,9 @@ fn reticle(dir: &Path, args: &[&str]) -> (i32, String, String) {
 /// The library sources the project pulls in, as `reticle sim` and
 /// `reticle fpga` want them on a command line.
 #[cfg(feature = "cli")]
-const LIBRARY: [&str; 6] = [
+const LIBRARY: [&str; 7] = [
     "../../ip/cpu/mos6502/rtl/mos6502.v",
+    "../../ip/audio/apu2a03/rtl/apu2a03.v",
     "../../ip/video/ppu2c02/rtl/ppu_palette.v",
     "../../ip/video/ppu2c02/rtl/ppu2c02.v",
     "../../ip/video/dvi_tx/rtl/tmds_encoder.v",
@@ -2438,7 +2732,7 @@ fn reticle_build_builds_the_project() {
     // to count came from — and why adding `nes_jpeg`, `nes_luma` and
     // `mjpeg_enc`'s four modules moved the source count and not this one.
     assert!(
-        err.contains("note: built `nes`: 9 module(s) from 17 source(s)"),
+        err.contains("note: built `nes`: 10 module(s) from 18 source(s)"),
         "{err}"
     );
     assert!(

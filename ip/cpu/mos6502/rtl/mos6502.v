@@ -3,7 +3,8 @@
 // What it does
 //   The whole documented instruction set of the NMOS 6502: all fifty-six
 //   official mnemonics in every addressing mode they are defined for,
-//   which is 151 of the 256 opcodes. ADC, AND, ASL, BCC, BCS, BEQ, BIT,
+//   which is 151 of the 256 opcodes — and, behind a parameter, what the
+//   part does with the other 105. ADC, AND, ASL, BCC, BCS, BEQ, BIT,
 //   BMI, BNE, BPL, BRK, BVC, BVS, CLC, CLD, CLI, CLV, CMP, CPX, CPY,
 //   DEC, DEX, DEY, EOR, INC, INX, INY, JMP, JSR, LDA, LDX, LDY, LSR,
 //   NOP, ORA, PHA, PHP, PLA, PLP, ROL, ROR, RTI, RTS, SBC, SEC, SED,
@@ -63,6 +64,44 @@
 //   `docs/ip-library.md` has both, which is the point of the
 //   parameter: decimal mode is two more adders and a pair of
 //   comparators, and a design that does not want them should not pay.
+//
+//   The undocumented opcodes, when UNOFFICIAL is 1. The NMOS part
+//   decodes its opcode with a sparse array of gates, and the 105 byte
+//   values nobody assigned still fire some of them. What comes out is
+//   fixed, mostly useful, and used by programs:
+//
+//     SLO RLA SRE RRA   ASL / ROL / LSR / ROR the byte in memory, then
+//                       ORA / AND / EOR / ADC the accumulator with it
+//     DCP ISC           DEC / INC the byte, then CMP / SBC with it
+//     LAX SAX           load A and X together; store A & X
+//     ANC ASR ARR AXS   AND an immediate, then: copy bit 7 to C; LSR A;
+//                       ROR A with C = bit 6 and V = bit 6 ^ bit 5;
+//                       X = (A & X) - immediate
+//     SBC ($EB)         the documented SBC under a second opcode
+//     NOP               with an operand, which it reads: immediate,
+//                       zero page, zero page,X, absolute, absolute,X
+//     SHA SHX SHY SHS   store a register ANDed with the high byte of the
+//                       operand address plus one
+//     LAE               A = X = S = memory & S
+//     ANE LXA           (A | magic) & X & immediate; (A | magic) &
+//                       immediate into A and X
+//
+//   The cycle counts are those of the documented instruction with the
+//   same shape, with one difference: the six read-modify-writes exist
+//   in (zp,X), (zp),Y and absolute,Y, which no documented one does, at
+//   8, 8 and 7 cycles.
+//
+//   The last two rows are the unstable ones, and this is what is built:
+//   `magic` is the constant $EE. The four SH* stores use A & X (X for
+//   SHX, Y for SHY); when the index carries into the high byte, the
+//   address's high byte is ANDed with the same register value, and when
+//   `halt` stops the processor in the cycle before the write the AND
+//   with the high byte does not happen. The twelve opcodes that jam the
+//   part ($02, $12, ... $F2) stay two-cycle NOPs: a hardware block that
+//   can only be got out of with reset is not something to build.
+//
+//   With UNOFFICIAL = 0 none of this is synthesised and every
+//   undocumented opcode is a two-cycle, one-byte NOP.
 //
 //   Interrupts, in the priority RES > NMI > IRQ > BRK:
 //
@@ -127,10 +166,31 @@
 //       instruction after that.
 //       (`mos6502_delays_the_effect_of_cli_and_sei_by_one_instruction`)
 //
+//   When the lines are looked at. The two detectors sample `irq` and
+//   `nmi` once a bus cycle, and what an instruction's last cycle acts
+//   on is what they held at the end of the cycle *before* it. A branch
+//   is the exception the part has: it looks in its second cycle whether
+//   it is taken or not, does not look again in the third, and looks
+//   once more in the fourth if crossing a page gives it one — and what
+//   the first look found is kept. An interrupt sequence does not look
+//   at all, so the first instruction of a handler always runs.
+//
+//   Hijacking. The vector is chosen after the return address has been
+//   pushed, by what is pending then: an NMI arriving in the first
+//   cycles of a BRK or of an IRQ's sequence takes it over, and the
+//   sequence leaves through $FFFA with the status byte the BRK or the
+//   IRQ would have pushed.
+//   (`mos6502_polls_interrupts_a_cycle_before_the_end_and_lets_an_nmi_take_a_brk`)
+//
 //   The bus. One access per cycle: `addr` and `we` are valid for the
 //   whole cycle, a write presents `dout`, a read takes `din` at the
 //   rising edge. `ready` low stalls the core with the access held, so
-//   slow memory costs whole cycles and nothing else; `sync` is high
+//   slow memory costs whole cycles and nothing else. `halt` is the
+//   original's RDY pin: high, it stops the core in a *read* cycle and
+//   the read is repeated, at the same address, every bus cycle until
+//   it is low; a write cycle is not stopped, so a halt raised during
+//   one takes effect at the next read. It is what a DMA unit holds.
+//   (`mos6502_halt_repeats_a_read_and_lets_a_write_through`) `sync` is high
 //   during an opcode fetch, the same signal the original brings out on
 //   its SYNC pin. The three `dbg_*` outputs exist for a testbench and
 //   can be left unconnected.
@@ -143,20 +203,21 @@
 //   valid for all of it, and `ready` stalls reads and writes alike —
 //   where the original's RDY only stops it on a read and lets a write
 //   through. So a program's cycle count matches the tables exactly, and
-//   an oscilloscope would not.
+//   an oscilloscope would not. `halt`, unlike `ready`, does tell a read
+//   from a write.
 //
-//   The 105 undocumented opcodes are **out of scope and defined
-//   anyway**: every one of them behaves exactly like NOP — two cycles,
-//   one discarded read of the byte after the opcode, no register and no
-//   flag touched. That is deterministic and documented, but it is not
-//   what the NMOS part does, so a program that uses LAX or SLO will run
-//   off the rails here. It will do so the same way every time.
+//   With UNOFFICIAL = 0, which is the default, the 105 undocumented
+//   opcodes are **defined and wrong**: every one of them behaves
+//   exactly like NOP — two cycles, one discarded read of the byte after
+//   the opcode, no register and no flag touched. That is deterministic
+//   and documented, but it is not what the NMOS part does, so a program
+//   that uses LAX or SLO will run off the rails. It will do so the same
+//   way every time.
 //
-//   No interrupt hijacking: an NMI arriving during a BRK does not
-//   redirect it to the NMI vector, as it does on the real part. No
-//   interrupt polled inside a taken branch, so the "branch delays an
-//   IRQ" corner is not reproduced. Interrupts are decided once, at the
-//   end of each instruction; nothing is sampled mid-instruction.
+//   With UNOFFICIAL = 1 the unstable ones are one chip's behaviour
+//   frozen: a real ANE or LXA depends on a constant that varies between
+//   parts and with temperature, and a real SHA has been seen to behave
+//   in at least three ways. The twelve jamming opcodes do not jam.
 //
 //   No 65C02 and no 65816: none of the added opcodes, none of the
 //   added addressing modes, and none of the fixes — the indirect JMP
@@ -168,15 +229,17 @@
 //   "undefined" is not a thing this core is allowed to be. I is set by
 //   the reset sequence, as it is on the original, and S ends at $FD.
 //
-//   There is no SO pin, no RDY-during-write, no bus-error input and no
-//   halt: a memory that cannot answer must simply hold `ready` low, and
-//   the core waits for ever. `dout` is driven in every cycle rather
+//   There is no SO pin and no bus-error input: a memory that cannot
+//   answer must simply hold `ready` low, and the core waits for ever. `dout` is driven in every cycle rather
 //   than floating on a read, because this is a pair of unidirectional
 //   buses and not the original's bidirectional one.
 module mos6502 #(
     // 1 builds the packed binary-coded decimal arithmetic ADC and SBC
     // use when the D flag is set; 0 leaves D a flag nothing reads.
-    parameter DECIMAL_MODE = 1
+    parameter DECIMAL_MODE = 1,
+    // 1 decodes the undocumented opcodes of the NMOS part as the part
+    // executes them; 0 leaves every one of them a two-cycle NOP.
+    parameter UNOFFICIAL = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -188,6 +251,11 @@ module mos6502 #(
     input  wire [7:0]  din,
     output wire        we,
     input  wire        ready,
+    // The original's RDY pin, inverted: high stops the core in a *read*
+    // cycle, which it then repeats — same address, every bus cycle —
+    // until `halt` is low again. A write cycle is not stopped. Tie it
+    // low when nothing takes the bus away from the processor.
+    input  wire        halt,
     // High for the cycle that fetches an opcode.
     output wire        sync,
 
@@ -221,55 +289,82 @@ module mos6502 #(
     // -----------------------------------------------------------------
     // Operations.
     // -----------------------------------------------------------------
-    localparam [5:0] OP_NOP = 6'd0;
-    localparam [5:0] OP_ORA = 6'd1;
-    localparam [5:0] OP_AND = 6'd2;
-    localparam [5:0] OP_EOR = 6'd3;
-    localparam [5:0] OP_ADC = 6'd4;
-    localparam [5:0] OP_SBC = 6'd5;
-    localparam [5:0] OP_CMP = 6'd6;
-    localparam [5:0] OP_CPX = 6'd7;
-    localparam [5:0] OP_CPY = 6'd8;
-    localparam [5:0] OP_BIT = 6'd9;
-    localparam [5:0] OP_LDA = 6'd10;
-    localparam [5:0] OP_LDX = 6'd11;
-    localparam [5:0] OP_LDY = 6'd12;
-    localparam [5:0] OP_STA = 6'd13;
-    localparam [5:0] OP_STX = 6'd14;
-    localparam [5:0] OP_STY = 6'd15;
-    localparam [5:0] OP_ASL = 6'd16;
-    localparam [5:0] OP_LSR = 6'd17;
-    localparam [5:0] OP_ROL = 6'd18;
-    localparam [5:0] OP_ROR = 6'd19;
-    localparam [5:0] OP_INC = 6'd20;
-    localparam [5:0] OP_DEC = 6'd21;
-    localparam [5:0] OP_TAX = 6'd22;
-    localparam [5:0] OP_TAY = 6'd23;
-    localparam [5:0] OP_TXA = 6'd24;
-    localparam [5:0] OP_TYA = 6'd25;
-    localparam [5:0] OP_TSX = 6'd26;
-    localparam [5:0] OP_TXS = 6'd27;
-    localparam [5:0] OP_INX = 6'd28;
-    localparam [5:0] OP_INY = 6'd29;
-    localparam [5:0] OP_DEX = 6'd30;
-    localparam [5:0] OP_DEY = 6'd31;
-    localparam [5:0] OP_CLC = 6'd32;
-    localparam [5:0] OP_SEC = 6'd33;
-    localparam [5:0] OP_CLI = 6'd34;
-    localparam [5:0] OP_SEI = 6'd35;
-    localparam [5:0] OP_CLV = 6'd36;
-    localparam [5:0] OP_CLD = 6'd37;
-    localparam [5:0] OP_SED = 6'd38;
-    localparam [5:0] OP_JMP = 6'd39;
-    localparam [5:0] OP_JSR = 6'd40;
-    localparam [5:0] OP_RTS = 6'd41;
-    localparam [5:0] OP_RTI = 6'd42;
-    localparam [5:0] OP_BRK = 6'd43;
-    localparam [5:0] OP_PHA = 6'd44;
-    localparam [5:0] OP_PHP = 6'd45;
-    localparam [5:0] OP_PLA = 6'd46;
-    localparam [5:0] OP_PLP = 6'd47;
-    localparam [5:0] OP_BRA = 6'd48;  // the eight conditional branches
+    localparam [6:0] OP_NOP = 7'd0;
+    localparam [6:0] OP_ORA = 7'd1;
+    localparam [6:0] OP_AND = 7'd2;
+    localparam [6:0] OP_EOR = 7'd3;
+    localparam [6:0] OP_ADC = 7'd4;
+    localparam [6:0] OP_SBC = 7'd5;
+    localparam [6:0] OP_CMP = 7'd6;
+    localparam [6:0] OP_CPX = 7'd7;
+    localparam [6:0] OP_CPY = 7'd8;
+    localparam [6:0] OP_BIT = 7'd9;
+    localparam [6:0] OP_LDA = 7'd10;
+    localparam [6:0] OP_LDX = 7'd11;
+    localparam [6:0] OP_LDY = 7'd12;
+    localparam [6:0] OP_STA = 7'd13;
+    localparam [6:0] OP_STX = 7'd14;
+    localparam [6:0] OP_STY = 7'd15;
+    localparam [6:0] OP_ASL = 7'd16;
+    localparam [6:0] OP_LSR = 7'd17;
+    localparam [6:0] OP_ROL = 7'd18;
+    localparam [6:0] OP_ROR = 7'd19;
+    localparam [6:0] OP_INC = 7'd20;
+    localparam [6:0] OP_DEC = 7'd21;
+    localparam [6:0] OP_TAX = 7'd22;
+    localparam [6:0] OP_TAY = 7'd23;
+    localparam [6:0] OP_TXA = 7'd24;
+    localparam [6:0] OP_TYA = 7'd25;
+    localparam [6:0] OP_TSX = 7'd26;
+    localparam [6:0] OP_TXS = 7'd27;
+    localparam [6:0] OP_INX = 7'd28;
+    localparam [6:0] OP_INY = 7'd29;
+    localparam [6:0] OP_DEX = 7'd30;
+    localparam [6:0] OP_DEY = 7'd31;
+    localparam [6:0] OP_CLC = 7'd32;
+    localparam [6:0] OP_SEC = 7'd33;
+    localparam [6:0] OP_CLI = 7'd34;
+    localparam [6:0] OP_SEI = 7'd35;
+    localparam [6:0] OP_CLV = 7'd36;
+    localparam [6:0] OP_CLD = 7'd37;
+    localparam [6:0] OP_SED = 7'd38;
+    localparam [6:0] OP_JMP = 7'd39;
+    localparam [6:0] OP_JSR = 7'd40;
+    localparam [6:0] OP_RTS = 7'd41;
+    localparam [6:0] OP_RTI = 7'd42;
+    localparam [6:0] OP_BRK = 7'd43;
+    localparam [6:0] OP_PHA = 7'd44;
+    localparam [6:0] OP_PHP = 7'd45;
+    localparam [6:0] OP_PLA = 7'd46;
+    localparam [6:0] OP_PLP = 7'd47;
+    localparam [6:0] OP_BRA = 7'd48;  // the eight conditional branches
+    // The undocumented ones, decoded only when UNOFFICIAL is set.
+    localparam [6:0] OP_SLO = 7'd49;  // ASL the byte, then ORA it
+    localparam [6:0] OP_RLA = 7'd50;  // ROL, then AND
+    localparam [6:0] OP_SRE = 7'd51;  // LSR, then EOR
+    localparam [6:0] OP_RRA = 7'd52;  // ROR, then ADC
+    localparam [6:0] OP_SAX = 7'd53;  // store A & X
+    localparam [6:0] OP_LAX = 7'd54;  // load A and X
+    localparam [6:0] OP_DCP = 7'd55;  // DEC, then CMP
+    localparam [6:0] OP_ISC = 7'd56;  // INC, then SBC
+    localparam [6:0] OP_ANC = 7'd57;  // AND #, carry = bit 7
+    localparam [6:0] OP_ASR = 7'd58;  // AND #, then LSR A
+    localparam [6:0] OP_ARR = 7'd59;  // AND #, then ROR A, odd flags
+    localparam [6:0] OP_ANE = 7'd60;  // A = (A | magic) & X & #
+    localparam [6:0] OP_LXA = 7'd61;  // A = X = (A | magic) & #
+    localparam [6:0] OP_AXS = 7'd62;  // X = (A & X) - #
+    localparam [6:0] OP_SHA = 7'd63;  // store A & X & (high byte + 1)
+    localparam [6:0] OP_SHX = 7'd64;  // store X & (high byte + 1)
+    localparam [6:0] OP_SHY = 7'd65;  // store Y & (high byte + 1)
+    localparam [6:0] OP_SHS = 7'd66;  // S = A & X, then as SHA
+    localparam [6:0] OP_LAE = 7'd67;  // A = X = S = byte & S
+    localparam [6:0] OP_NPR = 7'd68;  // a NOP that reads its operand
+
+    // The constant ANE and LXA OR into A before they AND. On the part
+    // it is analogue and varies from chip to chip and with temperature;
+    // $EE is one of the values commonly seen, and a program that relies
+    // on any value is relying on luck.
+    localparam [7:0] MAGIC = 8'hEE;
 
     // What the addressing mode has to do with memory once the effective
     // address is known.
@@ -277,12 +372,6 @@ module mos6502 #(
     localparam [1:0] K_READ  = 2'd1;  // read it
     localparam [1:0] K_WRITE = 2'd2;  // write it
     localparam [1:0] K_RMW   = 2'd3;  // read it, write it back, write the result
-
-    // Which sequence put the core into the interrupt states.
-    localparam [1:0] K_BRK = 2'd0;
-    localparam [1:0] K_IRQ = 2'd1;
-    localparam [1:0] K_NMI = 2'd2;
-    localparam [1:0] K_RES = 2'd3;
 
     // -----------------------------------------------------------------
     // States. One state is one bus cycle.
@@ -350,9 +439,14 @@ module mos6502 #(
     reg [7:0]  adh;       // effective address, high
     reg        fix;       // an indexed address whose high byte is one short
     reg [5:0]  st;
-    reg [1:0]  int_kind;
-    reg        nmi_q;     // `nmi` one cycle ago, for the edge
+    reg        int_res;   // the sequence in progress is the reset
+    reg        int_brk;   // it is a BRK, so P is pushed with bit 4 set
+    reg        vec_nmi;   // and it leaves through the NMI vector
+    reg        nmi_q;     // `nmi` one bus cycle ago, for the edge
     reg        nmi_pend;  // an edge seen and not yet serviced
+    reg        irq_s;     // `irq` as it was at the end of the last cycle
+    reg        int_seen;  // a branch's first poll found an interrupt
+    reg        hz;        // `halt` stopped the fix-up cycle of a store
     reg [15:0] op_pc;     // where the opcode being executed came from
 
     // -----------------------------------------------------------------
@@ -363,7 +457,7 @@ module mos6502 #(
     wire [7:0] opc = (st == S_FETCH) ? din : ir;
 
     reg [3:0] am;
-    reg [5:0] op;
+    reg [6:0] op;
     always @(*) begin
         // Every opcode not named below is undocumented, and is NOP.
         am = AM_IMP;
@@ -542,6 +636,95 @@ module mos6502 #(
             8'h98: begin op = OP_TYA; am = AM_IMP; end
             default: begin op = OP_NOP; am = AM_IMP; end
         endcase
+        if (UNOFFICIAL != 0) begin
+            case (opc)
+                // SLO, RLA, SRE, RRA, DCP, ISC: a read-modify-write
+                // and an accumulator operation on its result, in the
+                // seven modes the bit pattern gives them.
+                8'h03: begin op = OP_SLO; am = AM_IZX; end
+                8'h07: begin op = OP_SLO; am = AM_ZP;  end
+                8'h0F: begin op = OP_SLO; am = AM_ABS; end
+                8'h13: begin op = OP_SLO; am = AM_IZY; end
+                8'h17: begin op = OP_SLO; am = AM_ZPX; end
+                8'h1B: begin op = OP_SLO; am = AM_ABY; end
+                8'h1F: begin op = OP_SLO; am = AM_ABX; end
+                8'h23: begin op = OP_RLA; am = AM_IZX; end
+                8'h27: begin op = OP_RLA; am = AM_ZP;  end
+                8'h2F: begin op = OP_RLA; am = AM_ABS; end
+                8'h33: begin op = OP_RLA; am = AM_IZY; end
+                8'h37: begin op = OP_RLA; am = AM_ZPX; end
+                8'h3B: begin op = OP_RLA; am = AM_ABY; end
+                8'h3F: begin op = OP_RLA; am = AM_ABX; end
+                8'h43: begin op = OP_SRE; am = AM_IZX; end
+                8'h47: begin op = OP_SRE; am = AM_ZP;  end
+                8'h4F: begin op = OP_SRE; am = AM_ABS; end
+                8'h53: begin op = OP_SRE; am = AM_IZY; end
+                8'h57: begin op = OP_SRE; am = AM_ZPX; end
+                8'h5B: begin op = OP_SRE; am = AM_ABY; end
+                8'h5F: begin op = OP_SRE; am = AM_ABX; end
+                8'h63: begin op = OP_RRA; am = AM_IZX; end
+                8'h67: begin op = OP_RRA; am = AM_ZP;  end
+                8'h6F: begin op = OP_RRA; am = AM_ABS; end
+                8'h73: begin op = OP_RRA; am = AM_IZY; end
+                8'h77: begin op = OP_RRA; am = AM_ZPX; end
+                8'h7B: begin op = OP_RRA; am = AM_ABY; end
+                8'h7F: begin op = OP_RRA; am = AM_ABX; end
+                8'hC3: begin op = OP_DCP; am = AM_IZX; end
+                8'hC7: begin op = OP_DCP; am = AM_ZP;  end
+                8'hCF: begin op = OP_DCP; am = AM_ABS; end
+                8'hD3: begin op = OP_DCP; am = AM_IZY; end
+                8'hD7: begin op = OP_DCP; am = AM_ZPX; end
+                8'hDB: begin op = OP_DCP; am = AM_ABY; end
+                8'hDF: begin op = OP_DCP; am = AM_ABX; end
+                8'hE3: begin op = OP_ISC; am = AM_IZX; end
+                8'hE7: begin op = OP_ISC; am = AM_ZP;  end
+                8'hEF: begin op = OP_ISC; am = AM_ABS; end
+                8'hF3: begin op = OP_ISC; am = AM_IZY; end
+                8'hF7: begin op = OP_ISC; am = AM_ZPX; end
+                8'hFB: begin op = OP_ISC; am = AM_ABY; end
+                8'hFF: begin op = OP_ISC; am = AM_ABX; end
+                // SAX and LAX
+                8'h83: begin op = OP_SAX; am = AM_IZX; end
+                8'h87: begin op = OP_SAX; am = AM_ZP;  end
+                8'h8F: begin op = OP_SAX; am = AM_ABS; end
+                8'h97: begin op = OP_SAX; am = AM_ZPY; end
+                8'hA3: begin op = OP_LAX; am = AM_IZX; end
+                8'hA7: begin op = OP_LAX; am = AM_ZP;  end
+                8'hAF: begin op = OP_LAX; am = AM_ABS; end
+                8'hB3: begin op = OP_LAX; am = AM_IZY; end
+                8'hB7: begin op = OP_LAX; am = AM_ZPY; end
+                8'hBF: begin op = OP_LAX; am = AM_ABY; end
+                // the immediates
+                8'h0B, 8'h2B: begin op = OP_ANC; am = AM_IMM; end
+                8'h4B: begin op = OP_ASR; am = AM_IMM; end
+                8'h6B: begin op = OP_ARR; am = AM_IMM; end
+                8'h8B: begin op = OP_ANE; am = AM_IMM; end
+                8'hAB: begin op = OP_LXA; am = AM_IMM; end
+                8'hCB: begin op = OP_AXS; am = AM_IMM; end
+                8'hEB: begin op = OP_SBC; am = AM_IMM; end
+                // the stores whose value depends on the address
+                8'h93: begin op = OP_SHA; am = AM_IZY; end
+                8'h9F: begin op = OP_SHA; am = AM_ABY; end
+                8'h9B: begin op = OP_SHS; am = AM_ABY; end
+                8'h9C: begin op = OP_SHY; am = AM_ABX; end
+                8'h9E: begin op = OP_SHX; am = AM_ABY; end
+                8'hBB: begin op = OP_LAE; am = AM_ABY; end
+                // the NOPs with an operand, which they read
+                8'h80, 8'h82, 8'h89, 8'hC2, 8'hE2:
+                       begin op = OP_NPR; am = AM_IMM; end
+                8'h04, 8'h44, 8'h64:
+                       begin op = OP_NPR; am = AM_ZP;  end
+                8'h14, 8'h34, 8'h54, 8'h74, 8'hD4, 8'hF4:
+                       begin op = OP_NPR; am = AM_ZPX; end
+                8'h0C: begin op = OP_NPR; am = AM_ABS; end
+                8'h1C, 8'h3C, 8'h5C, 8'h7C, 8'hDC, 8'hFC:
+                       begin op = OP_NPR; am = AM_ABX; end
+                // $1A, $3A, $5A, $7A, $DA and $FA are one-byte NOPs,
+                // which is what the default already made them, and the
+                // twelve that jam the part are left NOPs as well.
+                default: ;
+            endcase
+        end
     end
 
     // What the instruction does with the byte at its effective address.
@@ -549,8 +732,13 @@ module mos6502 #(
     always @(*) begin
         case (op)
             OP_ORA, OP_AND, OP_EOR, OP_ADC, OP_SBC, OP_CMP, OP_CPX,
-            OP_CPY, OP_BIT, OP_LDA, OP_LDX, OP_LDY: kind = K_READ;
-            OP_STA, OP_STX, OP_STY:                 kind = K_WRITE;
+            OP_CPY, OP_BIT, OP_LDA, OP_LDX, OP_LDY,
+            OP_LAX, OP_LAE, OP_NPR, OP_ANC, OP_ASR, OP_ARR, OP_ANE,
+            OP_LXA, OP_AXS:                         kind = K_READ;
+            OP_STA, OP_STX, OP_STY,
+            OP_SAX, OP_SHA, OP_SHX, OP_SHY, OP_SHS: kind = K_WRITE;
+            OP_SLO, OP_RLA, OP_SRE, OP_RRA, OP_DCP, OP_ISC:
+                                                    kind = K_RMW;
             OP_ASL, OP_LSR, OP_ROL, OP_ROR, OP_INC, OP_DEC:
                 kind = (am == AM_ACC) ? K_NONE : K_RMW;
             default:                                kind = K_NONE;
@@ -581,20 +769,41 @@ module mos6502 #(
     // -----------------------------------------------------------------
     // Arithmetic and logic.
     // -----------------------------------------------------------------
-    wire [7:0] m = din;
+    // The operand is the byte on the bus, except in the last cycle of
+    // one of the undocumented read-modify-writes, where it is the byte
+    // being written back — and RRA's carry in is the bit ROR just
+    // shifted out.
+    reg  [7:0] sh_res;
+    reg        sh_c;
+    //
+    // `UNOFF` gates every piece of the undocumented datapath by name,
+    // so that with the parameter off it is gone and not merely
+    // unreachable: a design that does not ask for it does not pay.
+    localparam UNOFF = (UNOFFICIAL != 0);
+    wire       rmw_exec = UNOFF & (st == S_RMWW2);
+    wire [7:0] m   = rmw_exec ? sh_res : din;
+    wire       cin = (rmw_exec & (op == OP_RRA)) ? sh_c : p_c;
+    wire [7:0] ax  = a_r & x_r;
 
     wire [7:0] r_ora = a_r | m;
     wire [7:0] r_and = a_r & m;
     wire [7:0] r_eor = a_r ^ m;
 
-    wire [8:0] bin_add = {1'b0, a_r} + {1'b0, m} + {8'd0, p_c};
-    wire [8:0] bin_sub = {1'b0, a_r} - {1'b0, m} - {8'd0, ~p_c};
+    wire [8:0] bin_add = {1'b0, a_r} + {1'b0, m} + {8'd0, cin};
+    wire [8:0] bin_sub = {1'b0, a_r} - {1'b0, m} - {8'd0, ~cin};
     wire       bin_v   = (~(a_r[7] ^ m[7])) & (a_r[7] ^ bin_add[7]);
     wire       sbc_v   = (a_r[7] ^ m[7]) & (a_r[7] ^ bin_sub[7]);
 
     wire [8:0] cmp_a = {1'b0, a_r} - {1'b0, m};
     wire [8:0] cmp_x = {1'b0, x_r} - {1'b0, m};
     wire [8:0] cmp_y = {1'b0, y_r} - {1'b0, m};
+
+    // What the undocumented immediates compute.
+    wire [7:0] r_arr = {p_c, r_and[7:1]};
+    wire [7:0] r_ane = (a_r | MAGIC) & x_r & m;
+    wire [7:0] r_lxa = (a_r | MAGIC) & m;
+    wire [8:0] r_axs = {1'b0, ax} - {1'b0, m};
+    wire [7:0] r_lae = m & s_r;
 
     wire [7:0] adc_res;
     wire       adc_c;
@@ -607,7 +816,7 @@ module mos6502 #(
             // ADC: the low nibble is corrected first, N and V are read
             // off the intermediate that correction leaves, and only then
             // is the high nibble corrected.
-            wire [9:0] dlo0 = {6'd0, a_r[3:0]} + {6'd0, m[3:0]} + {9'd0, p_c};
+            wire [9:0] dlo0 = {6'd0, a_r[3:0]} + {6'd0, m[3:0]} + {9'd0, cin};
             wire       dadj = (dlo0 > 10'd9);
             wire [9:0] dlo  = dadj ? (dlo0 + 10'd6) : dlo0;
             wire [9:0] dhi0 = {2'd0, a_r[7:4], 4'd0} + {2'd0, m[7:4], 4'd0}
@@ -621,7 +830,7 @@ module mos6502 #(
 
             // SBC: only the accumulator differs; every flag is the
             // binary subtraction's.
-            wire [4:0] slo0 = {1'b0, a_r[3:0]} - {1'b0, m[3:0]} - {4'd0, ~p_c};
+            wire [4:0] slo0 = {1'b0, a_r[3:0]} - {1'b0, m[3:0]} - {4'd0, ~cin};
             wire [4:0] slo  = slo0[4] ? (slo0 - 5'd6) : slo0;
             wire [4:0] shi0 = {1'b0, a_r[7:4]} - {1'b0, m[7:4]} - {4'd0, slo0[4]};
             wire [4:0] shi  = shi0[4] ? (shi0 - 5'd6) : shi0;
@@ -639,17 +848,19 @@ module mos6502 #(
     // The shifts, rotates and the two counters, over the accumulator or
     // over the byte a read-modify-write latched.
     wire [7:0] sh_src = (am == AM_ACC) ? a_r : md;
-    reg  [7:0] sh_res;
-    reg        sh_c;
     always @(*) begin
         sh_c   = p_c;
         sh_res = sh_src - 8'd1;
         case (op)
-            OP_ASL: begin sh_res = {sh_src[6:0], 1'b0}; sh_c = sh_src[7]; end
-            OP_ROL: begin sh_res = {sh_src[6:0], p_c};  sh_c = sh_src[7]; end
-            OP_LSR: begin sh_res = {1'b0, sh_src[7:1]}; sh_c = sh_src[0]; end
-            OP_ROR: begin sh_res = {p_c, sh_src[7:1]};  sh_c = sh_src[0]; end
-            OP_INC: sh_res = sh_src + 8'd1;
+            OP_ASL, OP_SLO:
+                begin sh_res = {sh_src[6:0], 1'b0}; sh_c = sh_src[7]; end
+            OP_ROL, OP_RLA:
+                begin sh_res = {sh_src[6:0], p_c};  sh_c = sh_src[7]; end
+            OP_LSR, OP_SRE:
+                begin sh_res = {1'b0, sh_src[7:1]}; sh_c = sh_src[0]; end
+            OP_ROR, OP_RRA:
+                begin sh_res = {p_c, sh_src[7:1]};  sh_c = sh_src[0]; end
+            OP_INC, OP_ISC: sh_res = sh_src + 8'd1;
             default: sh_res = sh_src - 8'd1;
         endcase
     end
@@ -678,18 +889,30 @@ module mos6502 #(
     // -----------------------------------------------------------------
     wire [7:0] p_brk = {p_n, p_v, 1'b1, 1'b1, p_d, p_i, p_z, p_c};
     wire [7:0] p_int = {p_n, p_v, 1'b1, 1'b0, p_d, p_i, p_z, p_c};
-    wire       is_res = (int_kind == K_RES);
+    wire       is_res = int_res;
     wire [7:0] push_d = (op == OP_PHP) ? p_brk : a_r;
-    wire [7:0] int_d  = (int_kind == K_BRK) ? p_brk : p_int;
+    wire [7:0] int_d  = int_brk ? p_brk : p_int;
 
-    reg [15:0] vec;
-    always @(*) begin
-        case (int_kind)
-            K_NMI:   vec = 16'hFFFA;
-            K_RES:   vec = 16'hFFFC;
-            default: vec = 16'hFFFE;
-        endcase
-    end
+    // The vector is chosen late — after the two address bytes are
+    // pushed — and by what is pending then, not by what started the
+    // sequence. That is the original's interrupt hijacking: an NMI
+    // arriving during the first cycles of a BRK or of an IRQ takes the
+    // sequence over and it leaves through $FFFA, with the B bit pushed
+    // as the BRK or the IRQ would have pushed it.
+    wire [15:0] vec = int_res ? 16'hFFFC
+                    : vec_nmi ? 16'hFFFA
+                              : 16'hFFFE;
+
+    // SHA, SHX, SHY and SHS store a register ANDed with the operand's
+    // high byte plus one, which the fix-up cycle left in `md` — unless
+    // `halt` stopped the processor in that cycle, when the AND does
+    // not happen and the register is stored as it is.
+    wire       is_sh  = UNOFF & ((op == OP_SHA) | (op == OP_SHX) | (op == OP_SHY)
+                               | (op == OP_SHS));
+    wire [7:0] sh_reg = (op == OP_SHX) ? x_r
+                      : (op == OP_SHY) ? y_r
+                                       : ax;
+    wire [7:0] adh_inc = adh + 8'd1;
 
     reg [7:0] store_d;
     always @(*) begin
@@ -698,6 +921,10 @@ module mos6502 #(
             OP_STY:  store_d = y_r;
             default: store_d = a_r;
         endcase
+        if (UNOFF) begin
+            if (op == OP_SAX) store_d = ax;
+            if (is_sh)        store_d = hz ? sh_reg : (sh_reg & md);
+        end
     end
 
     // -----------------------------------------------------------------
@@ -705,8 +932,30 @@ module mos6502 #(
     // instruction and with the flags as they were before it — which is
     // what gives CLI, SEI and PLP their one-instruction delay.
     // -----------------------------------------------------------------
-    wire       take_int  = nmi_pend | (irq & ~p_i);
-    wire [5:0] nxt_fetch = take_int ? S_INTD : S_FETCH;
+    //
+    // What is polled is the two detectors' outputs, which are the lines
+    // as they stood at the end of the *previous* cycle: `nmi_pend` and
+    // `irq_s` are registers. So it is the state of the pins at the end
+    // of the second-to-last cycle of an instruction that decides.
+    //
+    // A branch polls differently. It polls in its second cycle whether
+    // or not it is taken, does not poll in the third, and polls again
+    // in the fourth if it has one — and an interrupt found by the first
+    // poll is remembered even if the line has gone away by the last
+    // cycle.
+    wire       take_now  = nmi_pend | (irq_s & ~p_i);
+    reg        do_int;
+    always @(*) begin
+        case (st)
+            S_BR1:   do_int = int_seen;
+            S_BR2:   do_int = int_seen | take_now;
+            // An interrupt sequence does not poll: the first
+            // instruction of a handler always runs.
+            S_VECH:  do_int = 1'b0;
+            default: do_int = take_now;
+        endcase
+    end
+    wire [5:0] nxt_fetch = do_int ? S_INTD : S_FETCH;
 
     wire [5:0] after_addr = (kind == K_READ)  ? S_READ
                           : needs_fix         ? S_WRFIX
@@ -832,26 +1081,41 @@ module mos6502 #(
         endcase
     end
 
+    // Whether the cycle writes is a function of the state alone, and
+    // has a process of its own for the same reason the address has: a
+    // board decides who has the bus from it.
     reg        we_c;
-    reg [7:0]  dout_c;
     always @(*) begin
-        we_c   = 1'b0;
-        dout_c = a_r;
         case (st)
-            S_WRITE: begin we_c = 1'b1; dout_c = store_d; end
-            S_RMWW1: begin we_c = 1'b1; dout_c = md;      end
-            S_RMWW2: begin we_c = 1'b1; dout_c = sh_res;  end
-            S_PUSH:  begin we_c = 1'b1;   dout_c = push_d;   end
-            S_JSRPH: begin we_c = 1'b1;   dout_c = pc[15:8]; end
-            S_JSRPL: begin we_c = 1'b1;   dout_c = pc[7:0];  end
+            S_WRITE, S_RMWW1, S_RMWW2, S_PUSH, S_JSRPH, S_JSRPL:
+                     we_c = 1'b1;
             // The reset sequence goes through the motions of the three
             // pushes but reads, exactly as the original does.
-            S_INTPH: begin we_c = ~is_res; dout_c = pc[15:8]; end
-            S_INTPL: begin we_c = ~is_res; dout_c = pc[7:0];  end
-            S_INTP:  begin we_c = ~is_res; dout_c = int_d;    end
+            S_INTPH, S_INTPL, S_INTP:
+                     we_c = ~is_res;
             default: we_c = 1'b0;
         endcase
     end
+
+    reg [7:0]  dout_c;
+    always @(*) begin
+        case (st)
+            S_WRITE: dout_c = store_d;
+            S_RMWW1: dout_c = md;
+            S_RMWW2: dout_c = sh_res;
+            S_PUSH:  dout_c = push_d;
+            S_JSRPH: dout_c = pc[15:8];
+            S_JSRPL: dout_c = pc[7:0];
+            S_INTPH: dout_c = pc[15:8];
+            S_INTPL: dout_c = pc[7:0];
+            S_INTP:  dout_c = int_d;
+            default: dout_c = a_r;
+        endcase
+    end
+
+    // A bus cycle completes when the bus says so, and — in a read cycle
+    // — when nothing is holding the processor.
+    wire go = ready & ~(halt & ~we_c);
 
     assign addr = addr_c;
     assign we   = we_c;
@@ -898,18 +1162,26 @@ module mos6502 #(
             // Releasing reset runs the seven-cycle reset sequence, which
             // is the interrupt sequence with reads for the pushes.
             st       <= S_INTD;
-            int_kind <= K_RES;
+            int_res  <= 1'b1;
+            int_brk  <= 1'b0;
+            vec_nmi  <= 1'b0;
             nmi_q    <= 1'b0;
             nmi_pend <= 1'b0;
+            irq_s    <= 1'b0;
+            int_seen <= 1'b0;
+            hz       <= 1'b0;
             op_pc    <= 16'h0000;
             dbg_pc_q <= 16'h0000;
             dbg_retire_q <= 1'b0;
             dbg_trap_q   <= 1'b0;
         end else begin
-            dbg_retire_q <= ready & last_cycle & (st != S_VECH);
-            dbg_trap_q   <= ready & (st == S_VECH);
+            dbg_retire_q <= go & last_cycle & (st != S_VECH);
+            dbg_trap_q   <= go & (st == S_VECH);
 
-            if (ready) begin
+            // A store's fix-up cycle that `halt` stopped.
+            if (UNOFF & ready & halt & (st == S_WRFIX)) hz <= 1'b1;
+
+            if (go) begin
                 st <= nxt;
                 if (last_cycle) dbg_pc_q <= op_pc;
 
@@ -918,12 +1190,17 @@ module mos6502 #(
                         ir    <= din;
                         op_pc <= pc;
                         pc    <= pc + 16'd1;
-                        if (op == OP_BRK) int_kind <= K_BRK;
+                        hz    <= 1'b0;
+                        if (op == OP_BRK) begin
+                            int_brk <= 1'b1;
+                            int_res <= 1'b0;
+                        end
                     end
                     S_IMM: pc <= pc + 16'd1;
                     S_REL: begin
-                        md <= din;
-                        pc <= pc + 16'd1;
+                        md       <= din;
+                        pc       <= pc + 16'd1;
+                        int_seen <= take_now;
                     end
                     S_BR1: pc <= {pc[15:8], br_sum[7:0]};
                     S_BR2: pc <= {md[7] ? (pc[15:8] - 8'd1) : (pc[15:8] + 8'd1), pc[7:0]};
@@ -970,10 +1247,17 @@ module mos6502 #(
                         adh <= adh + 8'd1;
                         fix <= 1'b0;
                     end
-                    S_WRFIX: if (fix) begin
-                        adh <= adh + 8'd1;
-                        fix <= 1'b0;
+                    S_WRFIX: begin
+                        if (fix) begin
+                            // Crossing a page, the unstable stores put
+                            // the value they are about to write on the
+                            // address bus's high byte as well.
+                            adh <= is_sh ? (adh_inc & sh_reg) : adh_inc;
+                            fix <= 1'b0;
+                        end
+                        if (is_sh) md <= adh_inc;
                     end
+                    S_WRITE: if (UNOFF && (op == OP_SHS)) s_r <= ax;
                     S_RMWR: md <= din;
                     S_PUSH: s_r <= s_r - 8'd1;
                     S_PULLD: s_r <= s_r + 8'd1;
@@ -1016,9 +1300,18 @@ module mos6502 #(
                     S_INTP: begin
                         s_r <= s_r - 8'd1;
                         p_i <= 1'b1;
+                        // This is where the vector is decided: an NMI
+                        // edge seen as late as the end of the cycle
+                        // that pushed the low address byte takes it.
+                        vec_nmi <= nmi_pend & ~int_res;
+                        if (!int_res) nmi_pend <= 1'b0;
                     end
                     S_VECL: md <= din;
-                    S_VECH: pc <= {din, md};
+                    S_VECH: begin
+                        pc      <= {din, md};
+                        int_res <= 1'b0;
+                        int_brk <= 1'b0;
+                    end
                     // S_IMPL, S_STKD, S_JSRD, S_INTD and S_INTD2 move
                     // no register of their own.
                     default: pc <= pc;
@@ -1116,6 +1409,47 @@ module mos6502 #(
                         end
                         default: p_c <= p_c;
                     endcase
+                    if (UNOFF) case (op)
+                        OP_LAX: begin
+                            a_r <= m; x_r <= m; p_n <= m[7]; p_z <= (m == 8'h00);
+                        end
+                        OP_LAE: begin
+                            a_r <= r_lae; x_r <= r_lae; s_r <= r_lae;
+                            p_n <= r_lae[7]; p_z <= (r_lae == 8'h00);
+                        end
+                        OP_ANC: begin
+                            a_r <= r_and; p_n <= r_and[7]; p_z <= (r_and == 8'h00);
+                            p_c <= r_and[7];
+                        end
+                        OP_ASR: begin
+                            a_r <= {1'b0, r_and[7:1]};
+                            p_n <= 1'b0;
+                            p_z <= (r_and[7:1] == 7'd0);
+                            p_c <= r_and[0];
+                        end
+                        // ARR's carry and overflow are the adder's own
+                        // wires showing through: bit 6, and bit 6 xor
+                        // bit 5, of what it leaves in A.
+                        OP_ARR: begin
+                            a_r <= r_arr; p_n <= r_arr[7]; p_z <= (r_arr == 8'h00);
+                            p_c <= r_arr[6];
+                            p_v <= r_arr[6] ^ r_arr[5];
+                        end
+                        OP_ANE: begin
+                            a_r <= r_ane; p_n <= r_ane[7]; p_z <= (r_ane == 8'h00);
+                        end
+                        OP_LXA: begin
+                            a_r <= r_lxa; x_r <= r_lxa;
+                            p_n <= r_lxa[7]; p_z <= (r_lxa == 8'h00);
+                        end
+                        OP_AXS: begin
+                            x_r <= r_axs[7:0];
+                            p_c <= ~r_axs[8];
+                            p_n <= r_axs[7];
+                            p_z <= (r_axs[7:0] == 8'h00);
+                        end
+                        default: ;
+                    endcase
                 end
 
                 // A read-modify-write sets its flags as it writes the
@@ -1125,23 +1459,59 @@ module mos6502 #(
                     p_c <= sh_c;
                     p_n <= sh_res[7];
                     p_z <= (sh_res == 8'h00);
+                    // The undocumented ones then work on the
+                    // accumulator with the byte they wrote, and its
+                    // flags are the ones left standing.
+                    if (UNOFF) case (op)
+                        OP_SLO: begin
+                            a_r <= r_ora; p_n <= r_ora[7]; p_z <= (r_ora == 8'h00);
+                        end
+                        OP_RLA: begin
+                            a_r <= r_and; p_n <= r_and[7]; p_z <= (r_and == 8'h00);
+                        end
+                        OP_SRE: begin
+                            a_r <= r_eor; p_n <= r_eor[7]; p_z <= (r_eor == 8'h00);
+                        end
+                        OP_RRA: begin
+                            a_r <= adc_res;
+                            p_c <= adc_c;
+                            p_n <= adc_n;
+                            p_v <= adc_v;
+                            p_z <= (bin_add[7:0] == 8'h00);
+                        end
+                        OP_DCP: begin
+                            p_c <= ~cmp_a[8];
+                            p_n <= cmp_a[7];
+                            p_z <= (cmp_a[7:0] == 8'h00);
+                        end
+                        OP_ISC: begin
+                            a_r <= sbc_res;
+                            p_c <= ~bin_sub[8];
+                            p_n <= bin_sub[7];
+                            p_v <= sbc_v;
+                            p_z <= (bin_sub[7:0] == 8'h00);
+                        end
+                        default: ;
+                    endcase
                 end
 
-                // An interrupt is decided at the end of an instruction.
-                if (last_cycle && take_int) begin
-                    if (nmi_pend) begin
-                        int_kind <= K_NMI;
-                        nmi_pend <= 1'b0;
-                    end else begin
-                        int_kind <= K_IRQ;
-                    end
+                // An interrupt found: the sequence that follows is not
+                // a BRK and not the reset.
+                if (last_cycle && do_int) begin
+                    int_brk <= 1'b0;
+                    int_res <= 1'b0;
                 end
             end
 
-            // The NMI edge is watched whatever the bus is doing, and a
-            // fresh edge in the cycle one is serviced is kept.
-            nmi_q <= nmi;
-            if (nmi & ~nmi_q) nmi_pend <= 1'b1;
+            // The two detectors look at their pins once a bus cycle,
+            // halted or not, and what they see is what the *next* cycle
+            // polls. An NMI edge found in the cycle one is serviced is
+            // kept, because this comes last.
+            if (ready) begin
+                nmi_q <= nmi;
+                if (nmi & ~nmi_q) nmi_pend <= 1'b1;
+                irq_s <= irq;
+            end
         end
     end
 endmodule
