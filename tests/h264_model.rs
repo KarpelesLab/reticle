@@ -108,6 +108,8 @@ const DUMPS: &[(&str, u32)] = &[
     ("intra_48x32_qp12", 1),
     ("p_32x32_dump", 3),
     ("craft_pcm", 4),
+    ("i8_48x32_modes", 3),
+    ("high8_cip_48x32", 4),
 ];
 
 #[test]

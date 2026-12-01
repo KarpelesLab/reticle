@@ -1520,6 +1520,9 @@ def collect_stats(dec, mb):
             st("intra MB with constrained_intra_pred")
     if mb.t8:
         st("transform_size_8x8")
+        st("transform_size_8x8, " + ("intra" if mb.is_intra else "inter"))
+        if mb.kind == "I8" and mb.slice_type != SLICE_I and mb.hdr.pps.constrained_intra_pred:
+            st("I8x8 with constrained_intra_pred")
     for lx in (0, 1):
         for r in range(16):
             if mb.pred_flag[lx][r]:

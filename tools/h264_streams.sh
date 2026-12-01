@@ -9,12 +9,19 @@
 #
 # Usage: tools/h264_streams.sh [outdir]          the small committed corpus
 #        tools/h264_streams.sh --hd [outdir]     only the 1280x720 stream
+#        ONLY="NAME NAME" tools/h264_streams.sh  only the streams named
+#
+# ONLY is how a stream is added without rewriting the others: an encoder
+# of another build writes other bytes for the same options, and every
+# committed stream has dumps and reference pictures that depend on its.
 #
 # Each stream NAME gets NAME.264 (Annex B byte stream) and NAME.md5 (one
 # line per output frame: "<index> <md5 of the cropped I420 frame>"). The
 # md5 is of ffmpeg's rawvideo yuv420p output, which is the cropped picture.
 # Re-running regenerates identical files only with the same ffmpeg and
-# libx264 builds; the committed files were made with ffmpeg 6.1.1.
+# libx264 builds; the committed files were made with ffmpeg 6.1.1, except
+# the `i8_48x32_modes` and `high8_*` streams at the end, made with ffmpeg
+# 9.0.1 (and decoded by it for their reference pictures).
 
 set -euo pipefail
 
@@ -29,6 +36,10 @@ mkdir -p "$out"
 # with filter_units: the decoder ignores SEI, and the corpus stays smaller.
 base=(-hide_banner -loglevel error -y)
 profile=baseline
+wanted() {
+    # wanted NAME: is this stream to be made?
+    [ -z "${ONLY:-}" ] || [[ " $ONLY " == *" $1 "* ]]
+}
 x264() { echo -c:v libx264 -profile:v "$profile" -threads 1 -bsf:v filter_units=remove_types=6; }
 
 ref() {
@@ -44,6 +55,7 @@ enc() {
     # enc NAME SOURCE FRAMES X264PARAMS [extra ffmpeg args...]
     local name=$1 src=$2 frames=$3 params=$4
     shift 4
+    wanted "$name" || return 0
     # shellcheck disable=SC2046
     ffmpeg "${base[@]}" -f lavfi -i "$src" -frames:v "$frames" $(x264) \
         -x264-params "$params" "$@" -f h264 "$out/$name.264"
@@ -52,6 +64,7 @@ enc() {
 
 craft() {
     # craft NAME: a stream written by tools/h264_craft.py, decoded by ffmpeg
+    wanted "$1" || return 0
     python3 "$(dirname "$0")/h264_craft.py" "$1" "$out/$1.264"
     ref "$1"
 }
@@ -155,3 +168,38 @@ enc i8_cavlc_128x96   "cellauto=s=128x96:r=30,format=yuv420p,boxblur=2" 2 "keyin
 enc i8_cqm_128x96     "cellauto=s=128x96:r=30,format=yuv420p,boxblur=2" 2 "keyint=1:qp=24:8x8dct=1:cqm=jvt"
 enc high_mix_128x96   "mandelbrot=s=128x96:r=30,format=yuv420p,rotate=a=0.02*n" 8 \
     "keyint=60:qp=26:8x8dct=1:bframes=2:b-adapt=0:partitions=all:ref=3"
+
+# High profile for `h264_recon`: the 8x8 transform and Intra_8x8 without
+# what the hardware does not take — CAVLC (CABAC where said), no B
+# pictures, no scaling matrices, and weightp=0, because x264's weighted
+# prediction puts one picture in the list twice and `h264_recon` compares
+# references by ref_idx (its README, "Not done"). The source is a
+# cellular automaton, blurred: detailed enough that x264 picks Intra_8x8
+# in pictures this small, with a seed so that it is the same every time.
+cell() { echo "cellauto=s=$1:r=30:seed=$2,format=yuv420p,boxblur=2"; }
+cellrot() { echo "$(cell "$1" "$2"),rotate=a=$3*n"; }
+h8="8x8dct=1:cabac=0:weightp=0:bframes=0"
+# All nine Intra_8x8 modes at least three times each in 18 macroblocks,
+# beside Intra_4x4 macroblocks.
+enc i8_48x32_modes    "$(cell 48x32 9)" 3 "keyint=1:qp=25:$h8"
+# Intra_8x8 inside P slices under constrained_intra_pred, and 8x8-
+# transformed inter macroblocks beside 4x4-transformed ones.
+enc high8_cip_48x32   "$(cellrot 48x32 5 0.03)" 4 \
+    "keyint=3:intra-refresh=1:qp=26:partitions=all:constrained-intra=1:ref=1:$h8"
+enc high8_cip_64x48   "$(cellrot 64x48 9 0.03)" 6 \
+    "keyint=4:intra-refresh=1:qp=26:partitions=all:constrained-intra=1:ref=1:$h8"
+# P pictures over two references.
+enc high8_p_64x48     "$(cellrot 64x48 4 0.04)" 6 "keyint=60:qp=24:partitions=all:ref=2:$h8"
+# The ends of the QP range.
+enc high8_qp1_48x32   "$(cellrot 48x32 9 0.02)" 3 "keyint=60:qp=1:partitions=all:ref=1:$h8"
+enc high8_qp51_48x32  "$(cellrot 48x32 9 0.02)" 3 "keyint=60:qp=51:partitions=all:ref=1:$h8"
+# Three slices: Intra_8x8 with neighbours in another slice, and the
+# deblocking of 8x8-transformed macroblocks across slice edges.
+enc high8_slices_64x48 "$(cellrot 64x48 7 0.03)" 4 "keyint=60:qp=26:slices=3:partitions=all:ref=2:$h8"
+# mb_qp_delta: the filter's QP average between 4x4- and 8x8-transformed
+# macroblocks of different QP.
+enc high8_aq_64x48    "$(cellrot 64x48 3 0.03),noise=alls=20:allf=t" 4 \
+    "keyint=60:crf=26:aq-mode=2:aq-strength=2:partitions=all:ref=1:$h8"
+# CABAC, whose 8x8 blocks arrive whole (COEF_BLK category 7).
+enc high8_cabac_64x48 "$(cellrot 64x48 4 0.04)" 5 \
+    "keyint=60:qp=24:partitions=all:ref=1:8x8dct=1:cabac=1:weightp=0:bframes=0"

@@ -363,8 +363,11 @@ It is the golden reference of the hardware: the corpora in
 `testdata/ip/h264_*.txt` are its dumps. That is worth exactly as much as the
 model is right, so the model is held to ffmpeg, frame by frame:
 
-* **Checked:** every frame of every stream in `testdata/ip/h264/` (42
-  streams) decodes to the same bytes as ffmpeg 6.1.1's decoder. The `.md5`
+* **Checked:** every frame of every stream in `testdata/ip/h264/` (51
+  streams) decodes to the same bytes as ffmpeg's decoder: 6.1.1's for the
+  first 42, 9.0.1's for the nine `i8_48x32_modes` and `high8_*` streams
+  added for `h264_recon`'s High-profile tools, which that version also
+  encoded. The `.md5`
   beside each stream is the md5 of each cropped I420 frame ffmpeg wrote;
   `tests/h264_model.rs` runs the model on every stream and fails on any
   frame that differs, on a missing frame, or on an extra one. A deliberately
@@ -449,6 +452,22 @@ would. What each covers (the full tally is
 | `high_cqm_64x48`, `i8_cqm_128x96` | scaling matrices (the JVT defaults, sent in the PPS) |
 | `i8_cabac_128x96`, `i8_cavlc_128x96` | all nine Intra_8x8 modes |
 | `high_mix_128x96` | High profile with everything at once |
+| `i8_48x32_modes` | all nine Intra_8x8 modes at least three times each in 18 macroblocks, beside Intra_4x4 |
+| `high8_cip_48x32`, `high8_cip_64x48` | Intra_8x8 inside P slices under constrained_intra_pred; the 8x8 transform in inter macroblocks beside 4x4-transformed ones |
+| `high8_p_64x48` | the 8x8 transform in P pictures over two references |
+| `high8_qp1_48x32`, `high8_qp51_48x32` | the 8x8 transform and Intra_8x8 at QP 1 and QP 51 |
+| `high8_slices_64x48` | three slices: Intra_8x8 with neighbours in another slice |
+| `high8_aq_64x48` | mb_qp_delta between 4x4- and 8x8-transformed macroblocks |
+| `high8_cabac_64x48` | CABAC with the 8x8 transform in I and P pictures, no B |
+
+The `high8_*` streams and `i8_48x32_modes` are what `h264_recon` can take
+of High profile: no B pictures, no scaling matrices, and `weightp=0`.
+**x264's weighted P prediction (its default from Main profile up) names
+one picture twice in list 0**, with different weights, and `h264_recon`
+tells references apart by ref_idx — `high_cavlc_64x48` is such a stream,
+and its third picture comes out of `h264_recon` with boundary strengths
+of 1 where the two indices are the same picture (observed 2026-12-01;
+`ip/video/h264_recon/README.md`, "Not done").
 
 Across them every boundary strength 0..4 occurs, every mv fraction, and
 every macroblock type.
@@ -466,6 +485,8 @@ not exactly what the current model writes. The committed corpora:
 | `intra_48x32_qp12` | 1 IDR, 3x2 MBs, Intra_4x4 and Intra_16x16 | tokens, recon |
 | `p_32x32_dump` | IDR + 2 P, 2x2 MBs, P_8x8 sub-partitions, two references | tokens, recon, inter |
 | `craft_pcm` | 4 pictures, 2x2 MBs: I_PCM alone, beside Intra_4x4, and in P slices | tokens, recon, inter |
+| `i8_48x32_modes` | 3 IDRs, 3x2 MBs, High profile: Intra_8x8 with every prediction mode, beside Intra_4x4 | tokens, recon |
+| `high8_cip_48x32` | IDR + 3 P, 3x2 MBs, High profile: the 8x8 transform in inter macroblocks, Intra_8x8 under constrained_intra_pred | tokens, recon, inter |
 
 Every file is line-oriented: a line starts with a keyword, `#` starts a
 comment, blank lines separate pictures. All numbers are decimal unless they
