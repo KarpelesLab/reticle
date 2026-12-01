@@ -3,15 +3,16 @@
 #
 # Start codes and emulation prevention, a 32-bit bit window, SPS and PPS
 # stored by id, the whole slice header (reference list modification,
-# weights and reference marking surfaced as tokens for the DPB), and CAVLC
-# I and P slice data down to every coefficient, with the intra modes and
-# nC resolved from a block RAM line buffer of neighbours.
+# weights and reference marking surfaced as tokens for the DPB), and I and
+# P slice data down to every coefficient with CAVLC or CABAC, the intra
+# modes, nC and CABAC's context increments resolved from block RAM line
+# buffers of neighbours.
 #
 # What it is checked against, and how far: ip/video/h264_parse/README.md.
 name h264_parse
 version 0.1.0
 license MIT
-description "H.264 syntax parser: Annex B bytes in, macroblock and CAVLC coefficient tokens out, with intra modes and nC resolved; CAVLC I and P slices"
+description "H.264 syntax parser: Annex B bytes in, macroblock and coefficient tokens out, with intra modes resolved; CAVLC and CABAC, I and P slices"
 
 top h264_parse
 target xc7
@@ -20,6 +21,8 @@ source rtl/h264_vlc.v
 source rtl/h264_nal.v
 source rtl/h264_bits.v
 source rtl/h264_cavlc.v
+source rtl/h264_cabac_tables.v
+source rtl/h264_cabac.v
 source rtl/h264_parse.v
 
 port clk in

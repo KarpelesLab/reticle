@@ -1,0 +1,59 @@
+# cabac: made by `ffmpeg -f lavfi -i testsrc=size=64x48:rate=25 -frames:v 3 -c:v libx264 -profile:v main -x264-params bframes=0 -pix_fmt yuv420p -bsf:v filter_units=remove_types=6 -f h264`
+# macroblock classes and QPY from ffmpeg -debug mb_type / -debug qp
+stream 00000001674d400ad9047b011000000300100000030320f12264800000000168
+stream ebc3cb20000001658884097f0cbc96b52a17ff0c6af948a192cb41657b77c46a
+stream 12b5f82569926c6d2b9aa7d93caa4bf0ea2890817dca8f6b83d06f5456ce2eda
+stream c23f2ae903cfcfdb1e02bed3a930a823a19c72fc1d663ce6f09bdd043d25ac62
+stream f6ff9a5d9bb38a82b911c7c44c846e59bc85d271c6b1973b4636b1af7e72a71b
+stream 86feaca6964ddc0f3ad81490f902dd71037f02379e80a61e9d940d198347683e
+stream 56cbd0dbf281c1f05fdfdf119d8c9610f7216fc29219f0ff7fd33bfdd12ab5bb
+stream 6a90755a4119cb3495813a13e019e3c8ab42e779a46f1caaad935f17a77657e6
+stream 08b2cebd1a2be6920166059ce96bd83b4845450ac0a823d670b8f5b3ecac8422
+stream 5996ca2ecdaba2b89edf7d123054a3c4281f570e35d658d56f1fe5f71489f48f
+stream 08f6fb2066cb9f8d59548102709660505bc9516bab7879e55537518d4d40c6e1
+stream b331b574d1c443d8d0de6d116c99e22ad3f12c02f6c5a259b9ece918c3049f3c
+stream f6d1c04675ef457963650c4781ad57098cb2ed64f2aaad0705936f2b01ade497
+stream 52ab783158d8dcbb0ed18c6bbd5f8626eb0c221fc24d2dc92c8dae76df347403
+stream 86f12418a27d44486631e7f0e2d0bfcad256d5e3e2be571aea52a3a6571f53cf
+stream c4b7cb43e6398af5facf303243fb5cbdc00cdb44e5b51755b419275bc5686c16
+stream bd0fd89e71a3df2f64aca2b2e19900000001419a3b10a78946fc50cf80000000
+stream 01419a4f0864ca610c7f37db55c3e90a54a4bd541ca5199d
+pic 4 3
+mb i 32
+mb i 30
+mb i 30
+mb i 32
+mb i 32
+mb I 32
+mb I 32
+mb i 32
+mb i 32
+mb i 32
+mb i 32
+mb i 32
+pic 4 3
+mb S 33
+mb S 33
+mb P16 33
+mb S 33
+mb S 33
+mb S 33
+mb S 33
+mb S 33
+mb P16 33
+mb S 33
+mb S 33
+mb S 33
+pic 4 3
+mb S 35
+mb S 35
+mb S 35
+mb S 35
+mb S 35
+mb S 35
+mb S 35
+mb S 35
+mb P16 35
+mb P16 35
+mb P16 35
+mb P16 35

@@ -190,7 +190,7 @@ qP = 0 (8.7.2.2) is recon's to apply; `MB_QP` carries the syntax's value.
 | 4 | ChromaDCLevel, Cr | 0 | 0..3 |
 | 5 | ChromaACLevel, Cb | chroma4x4BlkIdx (0..3) | 1..15 |
 | 6 | ChromaACLevel, Cr | chroma4x4BlkIdx | 1..15 |
-| 7 | LumaLevel8x8 | luma8x8BlkIdx | 0..63 (CABAC only; spare until then) |
+| 7 | LumaLevel8x8 | luma8x8BlkIdx | 0..63 (CABAC only) |
 | 8..15 | spare (4:4:4's Cb and Cr luma-like categories) | | |
 
 **A scan position is the coefficient's index in the block's full zig-zag
@@ -209,15 +209,33 @@ and no token. Order is parse order: luma DC, luma blocks by luma4x4BlkIdx,
 Cb DC, Cr DC, Cb AC 0..3, Cr AC 0..3.
 
 **`COEF` tokens follow their `COEF_BLK`, one per nonzero level, TotalCoeff of
-them, in descending scan position** — the order CAVLC codes them in.
-A consumer must not depend on that order: CABAC codes coefficients upward,
-and its tokens will come in ascending order.
+them, in descending scan position** — the order CAVLC codes them in, and
+the order CABAC does too: its significance map goes up the scan, but the
+levels after it are coded from the last coefficient down (7.3.5.3.3), and
+a level is a token as it is decoded. A consumer should still not depend on
+the order.
+
+*This paragraph said, before CABAC was written, that CABAC's tokens would
+come in ascending order. That was a reading of the significance map alone;
+the model's dumps had it right, and `h264_parse` emits what they hold.*
 
 **8x8 transform with CAVLC.** CAVLC codes an 8x8 block as four interleaved
 4x4 residual_block()s (7.3.5.3.2). The parser emits them as what they are in
 the syntax: category 2, block indices 4·luma8x8BlkIdx + i, positions 0..15.
 The 8x8 position is `4 * position + (block index & 3)`; recon applies it.
 TotalCoeff is the 4x4 parse's.
+
+**8x8 transform with CABAC.** CABAC codes an 8x8 block as one
+residual block of 64 coefficients (7.3.5.3.1), so that is what the parser
+emits: one `COEF_BLK` of category 7 for each 8x8 whose coded_block_pattern
+bit is set, block index luma8x8BlkIdx, positions 0..63 in the 8x8 zig-zag
+scan. It has no coded_block_flag in 4:2:0, so its TotalCoeff is at least 1;
+and the field is five bits, so **it saturates at 31**: a block with 31
+coefficients or more says 31, and a consumer counts the `COEF` tokens that
+follow. The two forms of an 8x8 block are therefore different tokens for
+the same coefficients, by `SLICE_HDR[16]`: four category-2 blocks with
+CAVLC, one category-7 block with CABAC. Position p of the 8x8 scan is
+position p >> 2 of CAVLC's block p & 3.
 
 **I_PCM** is 128 `PCM` tokens: 256 luma samples in raster order within the
 macroblock, then 64 Cb, then 64 Cr, three to a token. 8-bit only.
@@ -244,7 +262,17 @@ Resolved by the parser:
   neighbouring blocks, kept across the picture in a block RAM line buffer
   (I_PCM neighbours count 16, skipped ones 0);
 - the whole of CAVLC: coeff_token, trailing ones, levels with suffixLength
-  adaptation, total_zeros, run_before, to (position, level) pairs.
+  adaptation, total_zeros, run_before, to (position, level) pairs;
+- **the whole of CABAC** (9.3) for I and P slices: the context variables
+  from SliceQPY and cabac_init_idc, the arithmetic decoding engine, every
+  binarisation, and every ctxIdxInc that looks at a neighbour (mb_skip_flag,
+  mb_type, coded_block_pattern, mb_qp_delta, ref_idx, mvd,
+  intra_chroma_pred_mode, coded_block_flag, transform_size_8x8_flag), kept
+  across the picture in a second line buffer. A CABAC slice's tokens are a
+  CAVLC slice's but for the 8x8 block above: mb_skip_flag is a P_Skip
+  macroblock like one of an mb_skip_run, mb_type and coded_block_pattern
+  are the same numbers, and no token says which coder a macroblock came
+  through.
 
 Left to later stages:
 
@@ -267,9 +295,9 @@ Left to later stages:
 | 1 | unsupported SPS: chroma_format_idc ≠ 1, bit depth ≠ 8, frame_mbs_only_flag = 0, or a picture wider than the line buffer |
 | 2 | unsupported PPS: num_slice_groups_minus1 > 0 (FMO) |
 | 3 | a slice names a PPS or SPS that was never received |
-| 4 | unsupported slice: SP or SI, CABAC (until it is written), or scaling matrices |
-| 5 | invalid syntax in slice data: no coeff_token matches, mb_type out of range, TotalCoeff + total_zeros too large, a run longer than the zeros left, a level out of range, a macroblock past the end of the picture |
-| 6 | the slice NAL ended inside a macroblock |
+| 4 | unsupported slice: B, SP or SI, or scaling matrices |
+| 5 | invalid syntax in slice data: no coeff_token matches, mb_type out of range, TotalCoeff + total_zeros too large, a run longer than the zeros left, a level out of range, a macroblock past the end of the picture; with CABAC, a ref_idx, mb_qp_delta, mvd or level whose binarisation runs past what the element can hold |
+| 6 | the slice NAL ended inside a macroblock; with CABAC, the arithmetic decoder needed a bit the NAL unit does not have |
 
 `detail` is the macroblock address for codes 5 and 6 and zero otherwise.
 For code 6 the token of the read that ran off the end, if that read emitted
@@ -277,16 +305,21 @@ one, comes out before the `ERROR`, made from bits the NAL unit did not
 have: the parser learns of the shortfall from the bit reader a state later,
 which is what keeps the check off its longest path. An `ERROR` ends the
 slice: nothing more is emitted for it — no `MB_END`,
-`SLICE_END` or `PIC_END` — and the parser resumes at the next NAL unit. A
+`SLICE_END` or `PIC_END` — and the parser resumes at the next NAL unit.
+**A damaged CABAC slice may not be reported at all**, or only macroblocks
+after the damage: every bin after a wrong one is noise, and noise is a
+valid stream until it asks for something impossible. What is guaranteed is
+that the slice ends — in an `ERROR` or a `SLICE_END` — within the
+picture's macroblocks. A
 consumer resynchronises at the next `SLICE_HDR`. Unsupported SPS and PPS are
 reported when a slice activates them, not when they arrive, so a stream that
 carries one it never uses decodes cleanly.
 
 ### 1.9 Room left
 
-- **CABAC** emits the same tokens. Its coefficient order is ascending, which
-  is why consumers may not rely on order; category 7 (LumaLevel8x8) and
-  positions up to 63 are already in the format.
+- **CABAC** is written, for I and P slices; it added no token. Category 7
+  (LumaLevel8x8) and positions up to 63, which were in the format for it,
+  are now emitted.
 - **8x8 transform**: `I8_MODE`, `MB_CBP[8]` and category 7 exist now.
 - **B slices**: kinds 10..15, the list-1 bit of every list field, the
   partition prediction bits of `MB_TYPE`, `SUB_MB_TYPE`'s four bits per
@@ -363,11 +396,11 @@ It is the golden reference of the hardware: the corpora in
 `testdata/ip/h264_*.txt` are its dumps. That is worth exactly as much as the
 model is right, so the model is held to ffmpeg, frame by frame:
 
-* **Checked:** every frame of every stream in `testdata/ip/h264/` (51
+* **Checked:** every frame of every stream in `testdata/ip/h264/` (57
   streams) decodes to the same bytes as ffmpeg's decoder: 6.1.1's for the
   first 42, 9.0.1's for the nine `i8_48x32_modes` and `high8_*` streams
-  added for `h264_recon`'s High-profile tools, which that version also
-  encoded. The `.md5`
+  added for `h264_recon`'s High-profile tools and for the six added with
+  the parser's CABAC, which that version also encoded. The `.md5`
   beside each stream is the md5 of each cropped I420 frame ffmpeg wrote;
   `tests/h264_model.rs` runs the model on every stream and fails on any
   frame that differs, on a missing frame, or on an extra one. A deliberately
@@ -444,6 +477,11 @@ would. What each covers (the full tally is
 | `craft_mmco_poc0/1/2` | MMCO 1..6, long-term references, list modification idc 0/1/2 (with MaxPicNum wrap), frame_num wrapping, a non-reference picture; POC types 0, 1, 2 |
 | `craft_dbk2_crop` | disable_deblocking_filter_idc 2 across a slice edge, cropping right, top and bottom |
 | `cabac_i_qp1`, `cabac_p_64x48`, `cabac_aq_64x48` | CABAC: intra at QP 1, P with three references, mb_qp_delta |
+| `cabac_idc1_64x48`, `cabac_idc2_64x48` | cabac_init_idc 1 and 2 (libx264 writes 0 unless told `cabac-idc`) |
+| `cabac_slices_64x48` | three CABAC slices per picture: the contexts start again, and no ctxIdxInc sees across a slice edge |
+| `cabac_wide_272x32` | CABAC at 17 macroblocks across and two down: a decoder's line of upper neighbours, which the other CABAC streams' four or eight columns barely use |
+| `high_p8x8_64x48` | the 8x8 transform with CABAC in intra and inter macroblocks, no B pictures |
+| `craft_cabac_pcm` | I_PCM with CABAC — the terminating bin, the alignment, the samples, the engine starting again — as the first, a middle and the last macroblock of a slice and beside Intra_4x4 and P macroblocks; an mvd with an Exp-Golomb suffix; cabac_init_idc 0, 1 and 2. Written by `tools/h264_craft.py`'s own arithmetic encoder (9.3.4) |
 | `b_spatial_64x48`, `b_temporal_64x48` | B slices, each direct mode, every B partition shape |
 | `b_pyramid_64x48` | B pyramid (reference B pictures), MMCO 1 written by x264, implicit weighted bi-prediction |
 | `b_cavlc_64x48` | B slices with CAVLC |
@@ -488,6 +526,14 @@ not exactly what the current model writes. The committed corpora:
 | `i8_48x32_modes` | 3 IDRs, 3x2 MBs, High profile: Intra_8x8 with every prediction mode, beside Intra_4x4 | tokens, recon |
 | `high8_cip_48x32` | IDR + 3 P, 3x2 MBs, High profile: the 8x8 transform in inter macroblocks, Intra_8x8 under constrained_intra_pred | tokens, recon, inter |
 
+Ten more streams have their **token dump alone** committed, for
+`h264_parse`'s CABAC (`tokens` lines of `tools/h264_dumps.sh`;
+`tests/ip_h264_parse.rs` fails if one is not what the model writes):
+`cabac_i_qp1` (1 picture), `cabac_p_64x48` (3), `cabac_aq_64x48` (2),
+`cabac_idc1_64x48` (2), `cabac_idc2_64x48` (2), `cabac_slices_64x48` (2),
+`cabac_wide_272x32` (2),
+`high_p8x8_64x48` (2), `i8_cabac_128x96` (1) and `craft_cabac_pcm` (6).
+
 Every file is line-oriented: a line starts with a keyword, `#` starts a
 comment, blank lines separate pictures. All numbers are decimal unless they
 are said to be hex. Samples are hex, two digits per sample, a row left to
@@ -523,8 +569,8 @@ nothing the tokens do not.
 Where section 1 leaves a choice, the dumps make this one (a parser that
 differs should say so here, and the model will follow). `h264_parse`
 makes the same ones, and section 1 now states the first three; its own
-tokens match the four committed dumps token for token
-(`tests/ip_h264_parse.rs`):
+tokens match every committed dump token for token, the four above and
+the ten CABAC ones below (`tests/ip_h264_parse.rs`):
 
 * `SLICE_REF` of an I slice has both num_ref_idx fields 0.
 * `MB_TYPE`'s partition prediction bits are 0 for P_Skip and B_Skip, as for
@@ -536,6 +582,13 @@ tokens match the four committed dumps token for token
   7), which can have 64; count the `COEF` tokens instead.
 * The SPS tokens come before the `SLICE_HDR` of every slice whose
   first_mb_in_slice is 0, even when the SPS has not changed.
+
+One thing the dumps had wrong, found when the first CABAC stream with a
+nonzero cabac_init_idc was compared: they carried direct_spatial_mv_pred_flag
+and cabac_init_idc in `SLICE_HDR[10:8]`, bits section 1.2 does not define,
+and left them out of `SLICE_DBLK`, where 1.2 puts both (1.3 says why). The
+dumps now follow section 1. No committed dump changed:
+the four that existed are CAVLC I and P streams, where both fields are 0.
 
 ### `h264_recon_NAME.txt`: reconstruction
 

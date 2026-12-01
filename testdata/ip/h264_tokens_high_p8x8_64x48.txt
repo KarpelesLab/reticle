@@ -1,0 +1,2653 @@
+# H.264 model dump: NAL units and the syntax token stream (h264-model-dump 2).
+# Stream high_p8x8_64x48: CABAC: the 8x8 transform in intra and inter macroblocks
+# Made by tools/h264_model.py (clean-room, checked bit-exact against ffmpeg)
+# from testdata/ip/h264/high_p8x8_64x48.264; the format is in docs/h264-decoder.md,
+# section "Model dumps". Do not edit: regenerate with
+#   python3 tools/h264_model.py dump testdata/ip/h264/high_p8x8_64x48.264 testdata/ip --frames 2
+stream high_p8x8_64x48 4 3
+nal 6764000aacb623d80880000003008000001e07891370
+nal 68eac2cb22c0
+nal 6588843f655efd474ee1525da51b4a16690e498514c24be95933f4d29c4bbf0b384936dc65dc73063721954f8adb0cf17253fd448a291a17e51fb80a82a412468f6494499c41f484742267826e411dda4be71e76b6ca0ff544d0e4472910060cb68171df196b48e365fc1f027852185d09ad5b74323db3eb50aa8ddd3909e63e4c69398f31e2c929197f2431bd973436dc58bfba76abff27b988971ae3c3f6968e587178268f8af1713c8e74586734848bf432461cb8bbcc0849f04542b365b2d4ad909d12f5a597fc871c9efbe9b49e8f5c81c5d7f3c76d28fb5ad087d6710301e5856c4cf834f021f1e07a13ba3b33e2a301d305b04a35ad07472c43a1aea07045716df239c6bdaf2c70afdbc9b6825f471a2a173f94ac42055a84e36cc0cdd6189a50dc0d1f357f4f09271a3c91ed13c81ac69a8605f7c2f75477ea2e3a16a0d8848bf7c0bbf88ef0c1814c06e4fc4809beb8ae3d406edbcf91c5bff2c06ce6730401c97163a7615e8a0131e9bf868e8f62ae4d95f22b5c4c74b3eb95e10c8f02d34cb8c10229436e148c2d2bea1e275303d8d1188bf5546ab99b3e7921ffe6255cfe80b2f65bc46390207c8a20929178f8c906021721e190438083cc60a3e1c4935f8958e33f3a3c782c5f3088d6f36a2510a092facab251ceb81b6c212b5282b8f0b3fc7028150df85b2a27f0155f5c9ace252dcaedfebd88c2548a54a9dc47d3f51a9ff4f9e5cb0065bc9413a052dd35b0179a8fee1fe18d9ba340df370fecfdce8ee23f3f1d9637f7f2439750c3092a98bf5f17fd26bbbfff645cee25e07ad46cd4e869c84a2f02fd472e93a62b923f4919eb757e944c51075f7a6f88466cbcbb826316b8c7368ed45d48fef1b71739e8d5b16de6aaef38e4d3ede44ac96746cc0905be9c48746540bb2a3abbc0fd4cdb8f2c1aa0bdf283d011909ec3aa2958e86cb0ace5c362cee1fbb61fe36350c63ee88ca100568b8ec436f0059b9cb9236a08015ebad4ec24d153076ef98d629cd33d5ea99607d1603f1bb6ca44206d4738bb6841eade4ca1c13cc4b286c24a2444d81c184889eb6ddc196fa20cd558cb12cff213cce5a587c7b0338009e3800d0248d78c6e4b68d77dc719ab247e3f1b8367adb946ceae4881ff9f8575c132c7ea43c994cfc44cf1dd9e611c8b5aedbb35cb3ffe85fd4be516e1da8fe57a80cafd43648435f539c54db1de6ce884b58ee888e5f9643078b6416e2354bf62c93ad330fb2aa8825389b0410d129846887eaae511ee0abb112b64769a4fd5d70515fc32875cc3b5493925ec34e595b2dd257eb26100f61a8cf9
+nal 419a38c783e340fc80405fdbe89bfe7cf82b38a3423f131c4ec3ecc153d18b27f7b4b266c2daf875a8f7b49d839795578ef786eb35b63715a5ee85b507d20f4830b778399db86d64fb4340f4ae0dfda5a7fca3b833ecbee927120b7ccbc98372f4ac10e4de8e6898a4423a4ebb84b867725a2236839fc0e4ddcc2650033d08f337e05b84367ce639798a33fbf5244224e989ae1ca7c6e2a4e96a991de6f746141138a6863bffe79c44c1d7c0e6adf0d4e2fbcc7c237935cefb4972645c119781e6e97723cddf7e955ba98ce0ff3aea5e253430742ae481df723ccfea11955d6457c9bca2059355f47d502d6b3e809832d2d8290bd80a97bb670b56ad35c03ea7c8fce7b1113872d6bf33337a477e5e051c98c0f01e1c99cde8520ac8366062c0f1905c816bee28287400e1ff82adaede49baff86c92583debe71d663f303739003630268f60bdc372c9843f2e3fca90fcb1983c4dc7b6275737a
+
+pic 0 I poc 0 frame_num 0 ref 1 idr 1
+slice 0 type 2 qp 21 dbk 0 0 0 nref 0 0
+tok 01004003 SPS_DIMS 4x3 MBs
+tok 07640a16 SPS_INFO profile 100 level 10 refs 2
+tok 08880400 SPS_POC type 2 log2_max_frame_num 4 log2_max_poc_lsb 0
+tok 09000000 SPS_CROP 0 0 0 0
+tok 022f6000 SLICE_HDR type 2 idr 1 nal_ref_idc 3 cabac 1
+tok 06000000 SLICE_FIRST 0
+tok 05000000 SLICE_REF l0 0 l1 0 frame_num 0
+tok 0e000000 DRPM adaptive 0
+tok 0315fefe SLICE_QP 21 chroma offsets -2 -2
+tok 04000000 SLICE_DBLK idc 0 A 0 B 0
+mb 0 0 0 I_NxN
+tok 10000000 MB_START 0 0
+tok 11000000 MB_TYPE I_NxN
+tok 13000002 I4_MODE blk 0 mode 2
+tok 13000011 I4_MODE blk 1 mode 1
+tok 13000022 I4_MODE blk 2 mode 2
+tok 13000031 I4_MODE blk 3 mode 1
+tok 13000041 I4_MODE blk 4 mode 1
+tok 13000051 I4_MODE blk 5 mode 1
+tok 13000062 I4_MODE blk 6 mode 2
+tok 13000071 I4_MODE blk 7 mode 1
+tok 13000087 I4_MODE blk 8 mode 7
+tok 13000091 I4_MODE blk 9 mode 1
+tok 130000a2 I4_MODE blk 10 mode 2
+tok 130000b1 I4_MODE blk 11 mode 1
+tok 130000c1 I4_MODE blk 12 mode 1
+tok 130000d1 I4_MODE blk 13 mode 1
+tok 130000e0 I4_MODE blk 14 mode 0
+tok 130000f0 I4_MODE blk 15 mode 0
+tok 1900002f MB_CBP cbp 47 chroma_pred 0 t8 0
+tok 12000015 MB_QP 21
+tok 2020000c COEF_BLK Luma4x4 0 total 12
+tok 21300001
+tok 212c0001
+tok 2128ffff
+tok 21240004
+tok 21200001
+tok 211c0002
+tok 2114ffff
+tok 21100003
+tok 210cfffe
+tok 2108fff8
+tok 2104fffc
+tok 2100ffe0
+tok 20210009 COEF_BLK Luma4x4 1 total 9
+tok 2138ffff
+tok 212cfffe
+tok 2124ffff
+tok 2120ffff
+tok 211cfffe
+tok 21140005
+tok 210c0003
+tok 21080003
+tok 2100fff8
+tok 20220007 COEF_BLK Luma4x4 2 total 7
+tok 21180003
+tok 21140004
+tok 2110ffff
+tok 210c0001
+tok 21080001
+tok 21040003
+tok 2100ffe8
+tok 20230008 COEF_BLK Luma4x4 3 total 8
+tok 21380001
+tok 2128ffff
+tok 21200001
+tok 21140001
+tok 210cfffe
+tok 21080002
+tok 2104fffe
+tok 21000003
+tok 2024000b COEF_BLK Luma4x4 4 total 11
+tok 213cffff
+tok 21380001
+tok 2134ffff
+tok 2130ffff
+tok 212c0002
+tok 21240002
+tok 2120fffe
+tok 211c0002
+tok 2110fffa
+tok 21080002
+tok 21040003
+tok 2025000b COEF_BLK Luma4x4 5 total 11
+tok 21300001
+tok 212c0001
+tok 21200001
+tok 211c0001
+tok 2118ffff
+tok 2114fffd
+tok 21100003
+tok 210cfffe
+tok 2108fffb
+tok 2104fffb
+tok 2100000a
+tok 20260008 COEF_BLK Luma4x4 6 total 8
+tok 21280001
+tok 21240001
+tok 2114ffff
+tok 21100002
+tok 210cffff
+tok 21080001
+tok 2104fffe
+tok 2100fffb
+tok 20270003 COEF_BLK Luma4x4 7 total 3
+tok 210c0001
+tok 21040001
+tok 2100fffd
+tok 20280006 COEF_BLK Luma4x4 8 total 6
+tok 211c0001
+tok 21140001
+tok 21100001
+tok 210cfffc
+tok 2108fff5
+tok 21000012
+tok 20290002 COEF_BLK Luma4x4 9 total 2
+tok 2108ffff
+tok 2100ffff
+tok 202a0000 COEF_BLK Luma4x4 10 total 0
+tok 202b0000 COEF_BLK Luma4x4 11 total 0
+tok 202c000c COEF_BLK Luma4x4 12 total 12
+tok 21300001
+tok 212cffff
+tok 21240001
+tok 21200001
+tok 211cfffe
+tok 2118fffd
+tok 21140006
+tok 21100003
+tok 210cffff
+tok 2108fffe
+tok 2104fff8
+tok 21000006
+tok 202d0007 COEF_BLK Luma4x4 13 total 7
+tok 212cffff
+tok 21280001
+tok 2124ffff
+tok 21200001
+tok 210cffff
+tok 2104ffff
+tok 21000004
+tok 202e0000 COEF_BLK Luma4x4 14 total 0
+tok 202f0002 COEF_BLK Luma4x4 15 total 2
+tok 21140001
+tok 21040001
+tok 20300004 COEF_BLK ChromaDCB 0 total 4
+tok 210cfffd
+tok 2108000e
+tok 2104000c
+tok 2100ffcf
+tok 20400004 COEF_BLK ChromaDCR 0 total 4
+tok 210cffe2
+tok 2108fff0
+tok 21040033
+tok 2100002e
+tok 2050000d COEF_BLK ChromaACB 0 total 13
+tok 21340001
+tok 21300003
+tok 212c0002
+tok 21280003
+tok 21240005
+tok 21200003
+tok 211c0005
+tok 21180002
+tok 21140003
+tok 21100004
+tok 210c0007
+tok 2108fffe
+tok 21040003
+tok 2051000a COEF_BLK ChromaACB 1 total 10
+tok 21380002
+tok 212c0002
+tok 21240002
+tok 21200002
+tok 211cffff
+tok 2114ffff
+tok 21100001
+tok 210c0002
+tok 2108fffc
+tok 21040001
+tok 20520003 COEF_BLK ChromaACB 2 total 3
+tok 21240002
+tok 210c0004
+tok 21080005
+tok 20530009 COEF_BLK ChromaACB 3 total 9
+tok 2128ffff
+tok 21240004
+tok 2120ffff
+tok 211cffff
+tok 21140003
+tok 2110ffff
+tok 210c0006
+tok 21080007
+tok 2104000a
+tok 2060000c COEF_BLK ChromaACR 0 total 12
+tok 2134ffff
+tok 2130fffe
+tok 212cfffe
+tok 2128ffff
+tok 2120fffc
+tok 211cfffd
+tok 21180001
+tok 21140002
+tok 2110fffc
+tok 210c0002
+tok 21080006
+tok 21040004
+tok 2061000b COEF_BLK ChromaACR 1 total 11
+tok 2138ffff
+tok 2130ffff
+tok 21280004
+tok 2124fffa
+tok 21200004
+tok 211c0005
+tok 21140005
+tok 21100006
+tok 210cfffd
+tok 21080002
+tok 2104000a
+tok 2062000b COEF_BLK ChromaACR 2 total 11
+tok 21300001
+tok 212c0001
+tok 2124fff9
+tok 21200001
+tok 211c0001
+tok 21180001
+tok 21140001
+tok 21100001
+tok 210cfff5
+tok 2108fff3
+tok 21040001
+tok 2063000c COEF_BLK ChromaACR 3 total 12
+tok 2138fffe
+tok 212cfffd
+tok 2128fffa
+tok 21240002
+tok 2120fff6
+tok 211cfffd
+tok 2118ffff
+tok 21140014
+tok 2110fff4
+tok 210c0003
+tok 21080004
+tok 21040035
+tok 3f000000 MB_END
+mb 1 1 0 I_NxN
+tok 10001000 MB_START 1 0
+tok 11000000 MB_TYPE I_NxN
+tok 13000001 I4_MODE blk 0 mode 1
+tok 13000011 I4_MODE blk 1 mode 1
+tok 13000021 I4_MODE blk 2 mode 1
+tok 13000034 I4_MODE blk 3 mode 4
+tok 13000042 I4_MODE blk 4 mode 2
+tok 13000052 I4_MODE blk 5 mode 2
+tok 13000060 I4_MODE blk 6 mode 0
+tok 13000070 I4_MODE blk 7 mode 0
+tok 13000081 I4_MODE blk 8 mode 1
+tok 13000091 I4_MODE blk 9 mode 1
+tok 130000a1 I4_MODE blk 10 mode 1
+tok 130000b4 I4_MODE blk 11 mode 4
+tok 130000c0 I4_MODE blk 12 mode 0
+tok 130000d6 I4_MODE blk 13 mode 6
+tok 130000e6 I4_MODE blk 14 mode 6
+tok 130000f6 I4_MODE blk 15 mode 6
+tok 1900006f MB_CBP cbp 47 chroma_pred 1 t8 0
+tok 12000015 MB_QP 21
+tok 20200007 COEF_BLK Luma4x4 0 total 7
+tok 212cfffd
+tok 2124ffff
+tok 211cfffd
+tok 21140007
+tok 210c0002
+tok 21080007
+tok 2100fff7
+tok 2021000b COEF_BLK Luma4x4 1 total 11
+tok 212cffff
+tok 2128ffff
+tok 21240003
+tok 2120fffe
+tok 211cffff
+tok 2114ffff
+tok 2110fffd
+tok 210c0002
+tok 21080001
+tok 2104fffc
+tok 21000008
+tok 20220004 COEF_BLK Luma4x4 2 total 4
+tok 210c0001
+tok 21080001
+tok 21040001
+tok 2100fffe
+tok 2023000a COEF_BLK Luma4x4 3 total 10
+tok 21340001
+tok 21300001
+tok 212cfffe
+tok 2120ffff
+tok 21140002
+tok 21100002
+tok 210cffff
+tok 2108fff6
+tok 2104ffff
+tok 2100fff9
+tok 2024000d COEF_BLK Luma4x4 4 total 13
+tok 21380001
+tok 2130ffff
+tok 212c0001
+tok 21280004
+tok 21240003
+tok 21200003
+tok 21180002
+tok 2114fff8
+tok 21100002
+tok 210c0003
+tok 21080002
+tok 2104ffe6
+tok 21000021
+tok 20250004 COEF_BLK Luma4x4 5 total 4
+tok 21180002
+tok 2114fffe
+tok 21040002
+tok 2100ffff
+tok 2026000d COEF_BLK Luma4x4 6 total 13
+tok 2130ffff
+tok 212cffff
+tok 21280001
+tok 21240001
+tok 2120ffff
+tok 211cfffe
+tok 2118ffff
+tok 2114ffff
+tok 2110fffd
+tok 210cffff
+tok 2108fffe
+tok 2104ffff
+tok 2100fffe
+tok 20270000 COEF_BLK Luma4x4 7 total 0
+tok 20280006 COEF_BLK Luma4x4 8 total 6
+tok 2128ffff
+tok 21240002
+tok 21100001
+tok 210cffff
+tok 2108fffe
+tok 21000001
+tok 20290009 COEF_BLK Luma4x4 9 total 9
+tok 2128ffff
+tok 2124ffff
+tok 2120ffff
+tok 21140001
+tok 2110ffff
+tok 210c0003
+tok 21080002
+tok 2104ffff
+tok 2100fffd
+tok 202a0000 COEF_BLK Luma4x4 10 total 0
+tok 202b000b COEF_BLK Luma4x4 11 total 11
+tok 212cffff
+tok 21280002
+tok 2124fffe
+tok 21200003
+tok 211cffff
+tok 2114fffa
+tok 21100003
+tok 210cfffd
+tok 2108fffc
+tok 2104fff4
+tok 21000013
+tok 202c000c COEF_BLK Luma4x4 12 total 12
+tok 21380001
+tok 21300001
+tok 212cfffd
+tok 21280001
+tok 2120ffff
+tok 211cfffb
+tok 2118fffd
+tok 21140003
+tok 2110fff2
+tok 210cfffd
+tok 2104000a
+tok 2100fffe
+tok 202d000a COEF_BLK Luma4x4 13 total 10
+tok 212c0001
+tok 21240001
+tok 211cffff
+tok 21180001
+tok 2114ffff
+tok 21100001
+tok 210cffff
+tok 21080001
+tok 21040001
+tok 2100fffe
+tok 202e000a COEF_BLK Luma4x4 14 total 10
+tok 2138ffff
+tok 21300001
+tok 212c0001
+tok 2128ffff
+tok 21240001
+tok 21100001
+tok 210cfffd
+tok 2108ffff
+tok 2104fffe
+tok 21000004
+tok 202f0008 COEF_BLK Luma4x4 15 total 8
+tok 21380001
+tok 212cffff
+tok 2124ffff
+tok 21200002
+tok 2114ffff
+tok 210c0001
+tok 2108fffe
+tok 21000003
+tok 20300004 COEF_BLK ChromaDCB 0 total 4
+tok 210c001d
+tok 2108ffe6
+tok 21040012
+tok 2100ffed
+tok 20400004 COEF_BLK ChromaDCR 0 total 4
+tok 210cfffe
+tok 2108fff7
+tok 2104fff2
+tok 2100001a
+tok 2050000a COEF_BLK ChromaACB 0 total 10
+tok 21340001
+tok 2130ffff
+tok 212cffff
+tok 2128ffff
+tok 2124fffe
+tok 211c0001
+tok 2114fffe
+tok 21100001
+tok 210cfffe
+tok 21040005
+tok 20510008 COEF_BLK ChromaACB 1 total 8
+tok 212cffff
+tok 2124fffc
+tok 2120ffff
+tok 21180003
+tok 2114000d
+tok 210cfffe
+tok 21080006
+tok 21040008
+tok 2052000d COEF_BLK ChromaACB 2 total 13
+tok 2138ffff
+tok 21340001
+tok 2130ffff
+tok 212cfffe
+tok 21280001
+tok 2124ffff
+tok 21200002
+tok 211c0003
+tok 2114ffff
+tok 2110fffa
+tok 210cffff
+tok 21080006
+tok 21040002
+tok 2053000b COEF_BLK ChromaACB 3 total 11
+tok 21300003
+tok 212c0009
+tok 2128fffc
+tok 2120fffe
+tok 211c0003
+tok 2118ffff
+tok 21140003
+tok 21100013
+tok 210cffe6
+tok 2108ffee
+tok 2104fff8
+tok 2060000e COEF_BLK ChromaACR 0 total 14
+tok 213cffff
+tok 21380001
+tok 2134ffff
+tok 21300001
+tok 212c0002
+tok 21240004
+tok 2120ffff
+tok 211cffff
+tok 2118ffff
+tok 21140005
+tok 2110fffe
+tok 210c0002
+tok 21080001
+tok 2104fff5
+tok 20610008 COEF_BLK ChromaACR 1 total 8
+tok 213cffff
+tok 2138ffff
+tok 2128ffff
+tok 2124000b
+tok 21180001
+tok 2110ffff
+tok 210c0009
+tok 21040001
+tok 2062000c COEF_BLK ChromaACR 2 total 12
+tok 21380001
+tok 2134ffff
+tok 21300002
+tok 212c0004
+tok 2128fffd
+tok 2120fffd
+tok 211cfff9
+tok 2118fffe
+tok 21140006
+tok 2110000f
+tok 2108fff4
+tok 2104fff5
+tok 2063000c COEF_BLK ChromaACR 3 total 12
+tok 21380001
+tok 21340001
+tok 2130fffe
+tok 212cfffa
+tok 21280006
+tok 2124fff4
+tok 21200009
+tok 211cffff
+tok 2110ffed
+tok 210c000e
+tok 2108fffc
+tok 21040001
+tok 3f000000 MB_END
+mb 2 2 0 I_NxN
+tok 10002000 MB_START 2 0
+tok 11000000 MB_TYPE I_NxN
+tok 13000002 I4_MODE blk 0 mode 2
+tok 13000012 I4_MODE blk 1 mode 2
+tok 13000020 I4_MODE blk 2 mode 0
+tok 13000031 I4_MODE blk 3 mode 1
+tok 13000042 I4_MODE blk 4 mode 2
+tok 13000052 I4_MODE blk 5 mode 2
+tok 13000064 I4_MODE blk 6 mode 4
+tok 13000076 I4_MODE blk 7 mode 6
+tok 13000080 I4_MODE blk 8 mode 0
+tok 13000091 I4_MODE blk 9 mode 1
+tok 130000a4 I4_MODE blk 10 mode 4
+tok 130000b6 I4_MODE blk 11 mode 6
+tok 130000c0 I4_MODE blk 12 mode 0
+tok 130000d4 I4_MODE blk 13 mode 4
+tok 130000e0 I4_MODE blk 14 mode 0
+tok 130000f8 I4_MODE blk 15 mode 8
+tok 1900002f MB_CBP cbp 47 chroma_pred 0 t8 0
+tok 12000015 MB_QP 21
+tok 20200004 COEF_BLK Luma4x4 0 total 4
+tok 21180002
+tok 21140002
+tok 21040002
+tok 2100ffa8
+tok 2021000b COEF_BLK Luma4x4 1 total 11
+tok 213c0001
+tok 2130fffd
+tok 2128fffd
+tok 21240004
+tok 21180003
+tok 2114ffff
+tok 2110000b
+tok 210cffff
+tok 2108fff4
+tok 2104fff3
+tok 2100000e
+tok 20220000 COEF_BLK Luma4x4 2 total 0
+tok 20230000 COEF_BLK Luma4x4 3 total 0
+tok 20240005 COEF_BLK Luma4x4 4 total 5
+tok 211cffff
+tok 2118fffc
+tok 21140009
+tok 2104fff5
+tok 2100ffed
+tok 20250001 COEF_BLK Luma4x4 5 total 1
+tok 21000002
+tok 2026000c COEF_BLK Luma4x4 6 total 12
+tok 21380001
+tok 21340002
+tok 2124fffc
+tok 2120fffb
+tok 211cfff9
+tok 2118fff8
+tok 21140002
+tok 2110ffff
+tok 210cfffa
+tok 21080006
+tok 2104fffc
+tok 2100000e
+tok 20270009 COEF_BLK Luma4x4 7 total 9
+tok 2130ffff
+tok 212c0001
+tok 211cffff
+tok 21180001
+tok 21140001
+tok 210cffff
+tok 2108ffff
+tok 21040001
+tok 21000004
+tok 20280000 COEF_BLK Luma4x4 8 total 0
+tok 20290000 COEF_BLK Luma4x4 9 total 0
+tok 202a000f COEF_BLK Luma4x4 10 total 15
+tok 213cffff
+tok 21380003
+tok 2134ffff
+tok 21300001
+tok 212cfffc
+tok 2124fffe
+tok 21200006
+tok 211cfffc
+tok 2118ffff
+tok 21140001
+tok 2110fffd
+tok 210cfff9
+tok 21080004
+tok 2104fffb
+tok 21000001
+tok 202b0008 COEF_BLK Luma4x4 11 total 8
+tok 2138ffff
+tok 212c0001
+tok 21280001
+tok 21240002
+tok 2120ffff
+tok 210cfffe
+tok 21080002
+tok 2100ffff
+tok 202c000e COEF_BLK Luma4x4 12 total 14
+tok 21380001
+tok 2130ffff
+tok 212c0001
+tok 2128ffff
+tok 21240001
+tok 2120ffff
+tok 211c0001
+tok 21180001
+tok 2114fffc
+tok 2110fffe
+tok 210c0001
+tok 21080002
+tok 21040005
+tok 2100fffe
+tok 202d0009 COEF_BLK Luma4x4 13 total 9
+tok 212c0001
+tok 21240002
+tok 21200003
+tok 211c0003
+tok 21180002
+tok 2110ffff
+tok 2108ffff
+tok 2104ffff
+tok 2100fffd
+tok 202e0009 COEF_BLK Luma4x4 14 total 9
+tok 2128ffff
+tok 2124ffff
+tok 21200001
+tok 211cffff
+tok 2110ffff
+tok 210c0001
+tok 2108ffff
+tok 21040001
+tok 21000001
+tok 202f0001 COEF_BLK Luma4x4 15 total 1
+tok 21000003
+tok 20300004 COEF_BLK ChromaDCB 0 total 4
+tok 210c0004
+tok 2108002d
+tok 2104000c
+tok 210000e2
+tok 20400004 COEF_BLK ChromaDCR 0 total 4
+tok 210c0004
+tok 2108ffdc
+tok 2104ffcd
+tok 21000020
+tok 2050000f COEF_BLK ChromaACB 0 total 15
+tok 213cfffe
+tok 21380003
+tok 2134ffff
+tok 21300001
+tok 212c0003
+tok 2128fffc
+tok 21240004
+tok 2120fffc
+tok 211cfffe
+tok 2118ffff
+tok 2114fff9
+tok 21100003
+tok 210c0003
+tok 2108fffe
+tok 21040001
+tok 2051000b COEF_BLK ChromaACB 1 total 11
+tok 2138fffd
+tok 212c0003
+tok 2128fffc
+tok 2124fffe
+tok 21200002
+tok 2118ffff
+tok 21140003
+tok 21100004
+tok 210c0001
+tok 21080005
+tok 21040006
+tok 2052000b COEF_BLK ChromaACB 2 total 11
+tok 2138ffff
+tok 212c0002
+tok 2128fffe
+tok 21240001
+tok 211cfffe
+tok 2118fffe
+tok 2114fffd
+tok 21100005
+tok 210cfffb
+tok 2108000c
+tok 2104fff7
+tok 2053000a COEF_BLK ChromaACB 3 total 10
+tok 21380002
+tok 212c0002
+tok 2128fffe
+tok 21240001
+tok 2120ffff
+tok 211c0001
+tok 21140004
+tok 21100003
+tok 2108fffd
+tok 2104000f
+tok 2060000b COEF_BLK ChromaACR 0 total 11
+tok 21380001
+tok 212c0001
+tok 2128ffff
+tok 21240001
+tok 2120ffff
+tok 211cffff
+tok 21180001
+tok 21100001
+tok 210c0001
+tok 2108ffff
+tok 21040002
+tok 2061000b COEF_BLK ChromaACR 1 total 11
+tok 2138fffc
+tok 212c0005
+tok 2128ffff
+tok 21240001
+tok 21200001
+tok 211cfffb
+tok 2114fff7
+tok 21100002
+tok 210cfffd
+tok 21080005
+tok 2104ffdc
+tok 2062000b COEF_BLK ChromaACR 2 total 11
+tok 2138fffe
+tok 21300001
+tok 212c0002
+tok 2128fffd
+tok 21240001
+tok 2118ffff
+tok 2114ffff
+tok 21100009
+tok 210cfff9
+tok 21080011
+tok 2104fff7
+tok 2063000c COEF_BLK ChromaACR 3 total 12
+tok 21380006
+tok 212c0006
+tok 2128fffa
+tok 21240003
+tok 2120fffc
+tok 211c0003
+tok 21180001
+tok 2114fff4
+tok 21100007
+tok 210cffff
+tok 2108fff6
+tok 2104ffe6
+tok 3f000000 MB_END
+mb 3 3 0 I_NxN
+tok 10003000 MB_START 3 0
+tok 11000000 MB_TYPE I_NxN
+tok 13000002 I4_MODE blk 0 mode 2
+tok 13000012 I4_MODE blk 1 mode 2
+tok 13000022 I4_MODE blk 2 mode 2
+tok 13000030 I4_MODE blk 3 mode 0
+tok 13000042 I4_MODE blk 4 mode 2
+tok 13000052 I4_MODE blk 5 mode 2
+tok 13000060 I4_MODE blk 6 mode 0
+tok 13000070 I4_MODE blk 7 mode 0
+tok 13000080 I4_MODE blk 8 mode 0
+tok 13000090 I4_MODE blk 9 mode 0
+tok 130000a0 I4_MODE blk 10 mode 0
+tok 130000b0 I4_MODE blk 11 mode 0
+tok 130000c0 I4_MODE blk 12 mode 0
+tok 130000d0 I4_MODE blk 13 mode 0
+tok 130000e0 I4_MODE blk 14 mode 0
+tok 130000f0 I4_MODE blk 15 mode 0
+tok 19000021 MB_CBP cbp 33 chroma_pred 0 t8 0
+tok 12000015 MB_QP 21
+tok 20200000 COEF_BLK Luma4x4 0 total 0
+tok 20210003 COEF_BLK Luma4x4 1 total 3
+tok 2114fffb
+tok 2104fff1
+tok 21000017
+tok 20220000 COEF_BLK Luma4x4 2 total 0
+tok 20230000 COEF_BLK Luma4x4 3 total 0
+tok 20300003 COEF_BLK ChromaDCB 0 total 3
+tok 2108fff7
+tok 21040012
+tok 2100ffe6
+tok 20400003 COEF_BLK ChromaDCR 0 total 3
+tok 2108ffea
+tok 21040067
+tok 2100ff4f
+tok 20500003 COEF_BLK ChromaACB 0 total 3
+tok 21180002
+tok 2114fffb
+tok 2104000a
+tok 20510000 COEF_BLK ChromaACB 1 total 0
+tok 20520003 COEF_BLK ChromaACB 2 total 3
+tok 21180002
+tok 2114fffb
+tok 2104000a
+tok 20530000 COEF_BLK ChromaACB 3 total 0
+tok 20600003 COEF_BLK ChromaACR 0 total 3
+tok 2118000a
+tok 2114ffe2
+tok 21040037
+tok 20610000 COEF_BLK ChromaACR 1 total 0
+tok 20620003 COEF_BLK ChromaACR 2 total 3
+tok 2118000a
+tok 2114ffe2
+tok 21040037
+tok 20630000 COEF_BLK ChromaACR 3 total 0
+tok 3f000000 MB_END
+mb 4 0 1 I_16x16_0_0_0
+tok 10000001 MB_START 0 1
+tok 11080000 MB_TYPE I_16x16_0_0_0
+tok 19000080 MB_CBP cbp 0 chroma_pred 2 t8 0
+tok 12000015 MB_QP 21
+tok 20000002 COEF_BLK Intra16x16DC 0 total 2
+tok 2104ffff
+tok 2100ffff
+tok 3f000000 MB_END
+mb 5 1 1 I_NxN
+tok 10001001 MB_START 1 1
+tok 11000000 MB_TYPE I_NxN
+tok 13000001 I4_MODE blk 0 mode 1
+tok 13000010 I4_MODE blk 1 mode 0
+tok 13000021 I4_MODE blk 2 mode 1
+tok 13000030 I4_MODE blk 3 mode 0
+tok 13000040 I4_MODE blk 4 mode 0
+tok 13000056 I4_MODE blk 5 mode 6
+tok 13000060 I4_MODE blk 6 mode 0
+tok 13000070 I4_MODE blk 7 mode 0
+tok 13000081 I4_MODE blk 8 mode 1
+tok 13000090 I4_MODE blk 9 mode 0
+tok 130000a1 I4_MODE blk 10 mode 1
+tok 130000b0 I4_MODE blk 11 mode 0
+tok 130000c0 I4_MODE blk 12 mode 0
+tok 130000d0 I4_MODE blk 13 mode 0
+tok 130000e0 I4_MODE blk 14 mode 0
+tok 130000f0 I4_MODE blk 15 mode 0
+tok 190000a2 MB_CBP cbp 34 chroma_pred 2 t8 0
+tok 12000015 MB_QP 21
+tok 20240000 COEF_BLK Luma4x4 4 total 0
+tok 20250004 COEF_BLK Luma4x4 5 total 4
+tok 21180002
+tok 2114fffe
+tok 21040002
+tok 2100ffff
+tok 20260000 COEF_BLK Luma4x4 6 total 0
+tok 20270000 COEF_BLK Luma4x4 7 total 0
+tok 20300002 COEF_BLK ChromaDCB 0 total 2
+tok 21040020
+tok 2100ffe2
+tok 20400002 COEF_BLK ChromaDCR 0 total 2
+tok 2104ffe0
+tok 2100001f
+tok 20500002 COEF_BLK ChromaACB 0 total 2
+tok 21140001
+tok 2104ffff
+tok 20510003 COEF_BLK ChromaACB 1 total 3
+tok 21180002
+tok 2114fffc
+tok 2104001c
+tok 20520001 COEF_BLK ChromaACB 2 total 1
+tok 2104ffff
+tok 20530003 COEF_BLK ChromaACB 3 total 3
+tok 21180002
+tok 2114fffc
+tok 2104001c
+tok 20600002 COEF_BLK ChromaACR 0 total 2
+tok 2114fffe
+tok 21040001
+tok 20610003 COEF_BLK ChromaACR 1 total 3
+tok 2118fffd
+tok 21140004
+tok 2104ffe2
+tok 20620002 COEF_BLK ChromaACR 2 total 2
+tok 2114fffe
+tok 21040001
+tok 20630003 COEF_BLK ChromaACR 3 total 3
+tok 2118fffd
+tok 21140005
+tok 2104ffe2
+tok 3f000000 MB_END
+mb 6 2 1 I_NxN
+tok 10002001 MB_START 2 1
+tok 11000000 MB_TYPE I_NxN
+tok 13000003 I4_MODE blk 0 mode 3
+tok 13000016 I4_MODE blk 1 mode 6
+tok 13000020 I4_MODE blk 2 mode 0
+tok 13000032 I4_MODE blk 3 mode 2
+tok 13000048 I4_MODE blk 4 mode 8
+tok 13000056 I4_MODE blk 5 mode 6
+tok 13000063 I4_MODE blk 6 mode 3
+tok 13000071 I4_MODE blk 7 mode 1
+tok 13000080 I4_MODE blk 8 mode 0
+tok 13000090 I4_MODE blk 9 mode 0
+tok 130000a0 I4_MODE blk 10 mode 0
+tok 130000b0 I4_MODE blk 11 mode 0
+tok 130000c0 I4_MODE blk 12 mode 0
+tok 130000d0 I4_MODE blk 13 mode 0
+tok 130000e0 I4_MODE blk 14 mode 0
+tok 130000f0 I4_MODE blk 15 mode 0
+tok 190000ab MB_CBP cbp 43 chroma_pred 2 t8 0
+tok 12000015 MB_QP 21
+tok 2020000b COEF_BLK Luma4x4 0 total 11
+tok 2138fffe
+tok 212cfffe
+tok 21280001
+tok 21240003
+tok 2120ffff
+tok 21140002
+tok 2110fffa
+tok 210c0009
+tok 21080006
+tok 2104fff5
+tok 2100ffe0
+tok 20210009 COEF_BLK Luma4x4 1 total 9
+tok 21380001
+tok 2130ffff
+tok 2128fffe
+tok 2124ffff
+tok 21180001
+tok 2110ffff
+tok 210c0003
+tok 21040006
+tok 2100fff2
+tok 20220003 COEF_BLK Luma4x4 2 total 3
+tok 21180001
+tok 21140001
+tok 2100ffff
+tok 20230000 COEF_BLK Luma4x4 3 total 0
+tok 2024000d COEF_BLK Luma4x4 4 total 13
+tok 21380001
+tok 2134ffff
+tok 2130ffff
+tok 212c0001
+tok 21240001
+tok 211c0002
+tok 2118ffff
+tok 21140002
+tok 2110ffff
+tok 210cffff
+tok 2108fffb
+tok 21040001
+tok 2100fffd
+tok 20250008 COEF_BLK Luma4x4 5 total 8
+tok 2138ffff
+tok 212cffff
+tok 21280002
+tok 21100001
+tok 210c0002
+tok 2108fffe
+tok 2104ffff
+tok 21000003
+tok 2026000c COEF_BLK Luma4x4 6 total 12
+tok 2138ffff
+tok 212cffff
+tok 21280001
+tok 2124ffff
+tok 21200001
+tok 211cfffe
+tok 2118fffc
+tok 21140006
+tok 210cfffe
+tok 21080001
+tok 2104fff8
+tok 21000003
+tok 20270008 COEF_BLK Luma4x4 7 total 8
+tok 212c0001
+tok 2128fffe
+tok 21240002
+tok 2120fffe
+tok 21100001
+tok 2108fffd
+tok 21040002
+tok 2100fffe
+tok 202c0002 COEF_BLK Luma4x4 12 total 2
+tok 21040001
+tok 2100ffff
+tok 202d0000 COEF_BLK Luma4x4 13 total 0
+tok 202e0000 COEF_BLK Luma4x4 14 total 0
+tok 202f0007 COEF_BLK Luma4x4 15 total 7
+tok 21280001
+tok 21240001
+tok 2120ffff
+tok 2114ffff
+tok 21100001
+tok 2108fffa
+tok 21000007
+tok 20300004 COEF_BLK ChromaDCB 0 total 4
+tok 210cfff9
+tok 21080002
+tok 2104001b
+tok 2100001e
+tok 20400004 COEF_BLK ChromaDCR 0 total 4
+tok 210c0003
+tok 2108fff6
+tok 21040037
+tok 2100001b
+tok 20500009 COEF_BLK ChromaACB 0 total 9
+tok 21380001
+tok 212c0002
+tok 2124fffd
+tok 211c0001
+tok 2114fffb
+tok 21100002
+tok 210cfffb
+tok 2108fff9
+tok 2104000c
+tok 2051000a COEF_BLK ChromaACB 1 total 10
+tok 21380001
+tok 21280001
+tok 2124ffff
+tok 21200003
+tok 211cfffc
+tok 2114fffd
+tok 2110fffe
+tok 210cfffc
+tok 21080002
+tok 2104fffb
+tok 20520002 COEF_BLK ChromaACB 2 total 2
+tok 2114fffa
+tok 2104000b
+tok 2053000b COEF_BLK ChromaACB 3 total 11
+tok 2134ffff
+tok 21300001
+tok 2128fffe
+tok 21240002
+tok 21200003
+tok 2118ffff
+tok 21140001
+tok 2110fffc
+tok 210cfffd
+tok 21080005
+tok 21040004
+tok 2060000a COEF_BLK ChromaACR 0 total 10
+tok 21380001
+tok 212c0002
+tok 2128ffff
+tok 2124fffc
+tok 211c0002
+tok 21180003
+tok 21100002
+tok 210cfffa
+tok 2108fff7
+tok 21040015
+tok 2061000d COEF_BLK ChromaACR 1 total 13
+tok 2138fffd
+tok 2130fffe
+tok 212cffff
+tok 2128ffff
+tok 21240004
+tok 2120fff7
+tok 211c0007
+tok 2118fffe
+tok 21140008
+tok 21100001
+tok 210c000a
+tok 2108fff5
+tok 2104000a
+tok 20620003 COEF_BLK ChromaACR 2 total 3
+tok 21180003
+tok 2114ffff
+tok 21040013
+tok 2063000c COEF_BLK ChromaACR 3 total 12
+tok 213c0001
+tok 2134fffe
+tok 21300002
+tok 2128fffc
+tok 21240004
+tok 21200007
+tok 2118fffe
+tok 21140001
+tok 2110fff6
+tok 210cfff9
+tok 2108000a
+tok 21040009
+tok 3f000000 MB_END
+mb 7 3 1 I_NxN
+tok 10003001 MB_START 3 1
+tok 11000000 MB_TYPE I_NxN
+tok 13000006 I4_MODE blk 0 mode 6
+tok 13000010 I4_MODE blk 1 mode 0
+tok 13000028 I4_MODE blk 2 mode 8
+tok 13000036 I4_MODE blk 3 mode 6
+tok 13000040 I4_MODE blk 4 mode 0
+tok 13000050 I4_MODE blk 5 mode 0
+tok 13000066 I4_MODE blk 6 mode 6
+tok 13000076 I4_MODE blk 7 mode 6
+tok 13000082 I4_MODE blk 8 mode 2
+tok 13000091 I4_MODE blk 9 mode 1
+tok 130000a0 I4_MODE blk 10 mode 0
+tok 130000b0 I4_MODE blk 11 mode 0
+tok 130000c6 I4_MODE blk 12 mode 6
+tok 130000d6 I4_MODE blk 13 mode 6
+tok 130000e2 I4_MODE blk 14 mode 2
+tok 130000f1 I4_MODE blk 15 mode 1
+tok 190000af MB_CBP cbp 47 chroma_pred 2 t8 0
+tok 12000015 MB_QP 21
+tok 20200000 COEF_BLK Luma4x4 0 total 0
+tok 20210000 COEF_BLK Luma4x4 1 total 0
+tok 20220006 COEF_BLK Luma4x4 2 total 6
+tok 212cffff
+tok 21240001
+tok 21140001
+tok 210c0004
+tok 21040001
+tok 2100fffb
+tok 20230009 COEF_BLK Luma4x4 3 total 9
+tok 2128ffff
+tok 21240001
+tok 2120ffff
+tok 2114ffff
+tok 2110ffff
+tok 210c0001
+tok 21080001
+tok 2104ffff
+tok 21000006
+tok 20240000 COEF_BLK Luma4x4 4 total 0
+tok 20250000 COEF_BLK Luma4x4 5 total 0
+tok 2026000b COEF_BLK Luma4x4 6 total 11
+tok 21380001
+tok 2130ffff
+tok 212cfffe
+tok 21280002
+tok 2124ffff
+tok 21200002
+tok 2110fffe
+tok 210c0002
+tok 21080004
+tok 21040001
+tok 2100fffb
+tok 2027000b COEF_BLK Luma4x4 7 total 11
+tok 2138ffff
+tok 212c0002
+tok 21240002
+tok 2120ffff
+tok 211cfffe
+tok 21140001
+tok 21100001
+tok 210cfffd
+tok 21080003
+tok 2104ffff
+tok 2100fffd
+tok 20280000 COEF_BLK Luma4x4 8 total 0
+tok 2029000b COEF_BLK Luma4x4 9 total 11
+tok 212cffff
+tok 21280002
+tok 2124fffe
+tok 21200003
+tok 211cffff
+tok 2114fffa
+tok 21100004
+tok 210cfffc
+tok 2108fffc
+tok 2104fff4
+tok 21000013
+tok 202a0000 COEF_BLK Luma4x4 10 total 0
+tok 202b0008 COEF_BLK Luma4x4 11 total 8
+tok 21280001
+tok 21240001
+tok 211cffff
+tok 21140001
+tok 2110fffd
+tok 2108ffff
+tok 21040004
+tok 21000002
+tok 202c000a COEF_BLK Luma4x4 12 total 10
+tok 2138ffff
+tok 21300001
+tok 212c0002
+tok 2128fffe
+tok 21240002
+tok 2120fffe
+tok 21100002
+tok 210cfffe
+tok 2108fffd
+tok 21000001
+tok 202d0009 COEF_BLK Luma4x4 13 total 9
+tok 21380001
+tok 212cfffe
+tok 2124fffe
+tok 21200001
+tok 211c0002
+tok 2114ffff
+tok 210c0002
+tok 2108fffc
+tok 21040003
+tok 202e0001 COEF_BLK Luma4x4 14 total 1
+tok 21000001
+tok 202f0000 COEF_BLK Luma4x4 15 total 0
+tok 20300003 COEF_BLK ChromaDCB 0 total 3
+tok 21080007
+tok 21040007
+tok 2100fffb
+tok 20400004 COEF_BLK ChromaDCR 0 total 4
+tok 210c0012
+tok 2108fffb
+tok 2104ffe0
+tok 2100002d
+tok 20500008 COEF_BLK ChromaACB 0 total 8
+tok 21240001
+tok 2120fffe
+tok 211cffff
+tok 21140001
+tok 21100002
+tok 210cffff
+tok 2108fffd
+tok 2104ffff
+tok 20510009 COEF_BLK ChromaACB 1 total 9
+tok 212c0001
+tok 2128ffff
+tok 21240002
+tok 21200001
+tok 211cfffe
+tok 21140001
+tok 2110ffff
+tok 210cfffe
+tok 21080003
+tok 2052000a COEF_BLK ChromaACB 2 total 10
+tok 2134ffff
+tok 21300001
+tok 2128ffff
+tok 21240002
+tok 21200002
+tok 2118ffff
+tok 2110fffc
+tok 210cfffe
+tok 21080004
+tok 21040002
+tok 2053000c COEF_BLK ChromaACB 3 total 12
+tok 21380002
+tok 21300001
+tok 212c0002
+tok 2128ffff
+tok 21240001
+tok 21200001
+tok 21180001
+tok 2114ffff
+tok 21100008
+tok 210cfffd
+tok 2108fff6
+tok 21040008
+tok 2060000e COEF_BLK ChromaACR 0 total 14
+tok 213c0001
+tok 21380001
+tok 2134fffe
+tok 21300004
+tok 212c0007
+tok 2128fffc
+tok 21240002
+tok 211cfff1
+tok 2118fffc
+tok 2114000b
+tok 2110001b
+tok 210c0009
+tok 2108ffee
+tok 2104ffe1
+tok 2061000d COEF_BLK ChromaACR 1 total 13
+tok 21380005
+tok 21340001
+tok 2130fffd
+tok 212cfffc
+tok 2128fffe
+tok 2124fff3
+tok 21200009
+tok 21180002
+tok 21140001
+tok 2110ffed
+tok 210c0018
+tok 2108ffde
+tok 21040011
+tok 2062000d COEF_BLK ChromaACR 2 total 13
+tok 21380001
+tok 2134fffb
+tok 21300002
+tok 212c0006
+tok 2128fffc
+tok 21240004
+tok 2120fffc
+tok 2118fffb
+tok 21140006
+tok 2110fffa
+tok 210c0002
+tok 21080008
+tok 2104fffe
+tok 2063000f COEF_BLK ChromaACR 3 total 15
+tok 213c0001
+tok 2138fffc
+tok 21340002
+tok 2130fffe
+tok 212cfff9
+tok 2128000d
+tok 21240005
+tok 21200008
+tok 211cfffc
+tok 2118fffd
+tok 2114ffff
+tok 2110fff2
+tok 210c0018
+tok 21080038
+tok 2104ffee
+tok 3f000000 MB_END
+mb 8 0 2 I_16x16_0_2_1
+tok 10000002 MB_START 0 2
+tok 11080000 MB_TYPE I_16x16_0_2_1
+tok 190000af MB_CBP cbp 47 chroma_pred 2 t8 0
+tok 12000015 MB_QP 21
+tok 20000006 COEF_BLK Intra16x16DC 0 total 6
+tok 21300001
+tok 211cffff
+tok 21180001
+tok 2114ffff
+tok 21100001
+tok 2108ffff
+tok 20100000 COEF_BLK Intra16x16AC 0 total 0
+tok 20110000 COEF_BLK Intra16x16AC 1 total 0
+tok 20120000 COEF_BLK Intra16x16AC 2 total 0
+tok 20130000 COEF_BLK Intra16x16AC 3 total 0
+tok 20140000 COEF_BLK Intra16x16AC 4 total 0
+tok 20150006 COEF_BLK Intra16x16AC 5 total 6
+tok 211c0001
+tok 21180001
+tok 2114ffff
+tok 2110ffff
+tok 21080001
+tok 21040002
+tok 20160000 COEF_BLK Intra16x16AC 6 total 0
+tok 20170006 COEF_BLK Intra16x16AC 7 total 6
+tok 211cffff
+tok 21180001
+tok 2114ffff
+tok 21100001
+tok 2108ffff
+tok 21040002
+tok 20180000 COEF_BLK Intra16x16AC 8 total 0
+tok 20190000 COEF_BLK Intra16x16AC 9 total 0
+tok 201a0000 COEF_BLK Intra16x16AC 10 total 0
+tok 201b0000 COEF_BLK Intra16x16AC 11 total 0
+tok 201c0000 COEF_BLK Intra16x16AC 12 total 0
+tok 201d0000 COEF_BLK Intra16x16AC 13 total 0
+tok 201e0000 COEF_BLK Intra16x16AC 14 total 0
+tok 201f0000 COEF_BLK Intra16x16AC 15 total 0
+tok 20300004 COEF_BLK ChromaDCB 0 total 4
+tok 210cfffe
+tok 21080002
+tok 2104fffe
+tok 21000002
+tok 20400004 COEF_BLK ChromaDCR 0 total 4
+tok 210cfffe
+tok 21080002
+tok 2104fffd
+tok 21000003
+tok 20500000 COEF_BLK ChromaACB 0 total 0
+tok 20510007 COEF_BLK ChromaACB 1 total 7
+tok 21340002
+tok 212cfffd
+tok 21200004
+tok 2118fffd
+tok 21140004
+tok 210cfffd
+tok 2104fffb
+tok 20520000 COEF_BLK ChromaACB 2 total 0
+tok 20530000 COEF_BLK ChromaACB 3 total 0
+tok 20600000 COEF_BLK ChromaACR 0 total 0
+tok 20610007 COEF_BLK ChromaACR 1 total 7
+tok 21340003
+tok 212cfffc
+tok 21200005
+tok 2118fffc
+tok 21140006
+tok 210cfffc
+tok 2104fffb
+tok 20620000 COEF_BLK ChromaACR 2 total 0
+tok 20630000 COEF_BLK ChromaACR 3 total 0
+tok 3f000000 MB_END
+mb 9 1 2 I_NxN
+tok 10001002 MB_START 1 2
+tok 11000000 MB_TYPE I_NxN
+tok 13000004 I4_MODE blk 0 mode 4
+tok 13000010 I4_MODE blk 1 mode 0
+tok 13000028 I4_MODE blk 2 mode 8
+tok 13000030 I4_MODE blk 3 mode 0
+tok 13000040 I4_MODE blk 4 mode 0
+tok 13000050 I4_MODE blk 5 mode 0
+tok 13000060 I4_MODE blk 6 mode 0
+tok 13000070 I4_MODE blk 7 mode 0
+tok 13000082 I4_MODE blk 8 mode 2
+tok 13000090 I4_MODE blk 9 mode 0
+tok 130000a2 I4_MODE blk 10 mode 2
+tok 130000b0 I4_MODE blk 11 mode 0
+tok 130000c0 I4_MODE blk 12 mode 0
+tok 130000d0 I4_MODE blk 13 mode 0
+tok 130000e0 I4_MODE blk 14 mode 0
+tok 130000f0 I4_MODE blk 15 mode 0
+tok 190000a5 MB_CBP cbp 37 chroma_pred 2 t8 0
+tok 12000015 MB_QP 21
+tok 20200000 COEF_BLK Luma4x4 0 total 0
+tok 20210000 COEF_BLK Luma4x4 1 total 0
+tok 20220007 COEF_BLK Luma4x4 2 total 7
+tok 211cffff
+tok 2118ffff
+tok 2114ffff
+tok 2110ffff
+tok 210c0001
+tok 2104ffff
+tok 21000002
+tok 20230000 COEF_BLK Luma4x4 3 total 0
+tok 20280001 COEF_BLK Luma4x4 8 total 1
+tok 2100ffff
+tok 20290000 COEF_BLK Luma4x4 9 total 0
+tok 202a0000 COEF_BLK Luma4x4 10 total 0
+tok 202b0000 COEF_BLK Luma4x4 11 total 0
+tok 20300004 COEF_BLK ChromaDCB 0 total 4
+tok 210c0002
+tok 21080002
+tok 21040002
+tok 21000002
+tok 20400004 COEF_BLK ChromaDCR 0 total 4
+tok 210c0002
+tok 21080002
+tok 21040002
+tok 21000002
+tok 20500007 COEF_BLK ChromaACB 0 total 7
+tok 2134fffe
+tok 212cfffd
+tok 2120fffc
+tok 21180002
+tok 21140005
+tok 210cfffd
+tok 21040004
+tok 20510000 COEF_BLK ChromaACB 1 total 0
+tok 20520000 COEF_BLK ChromaACB 2 total 0
+tok 20530000 COEF_BLK ChromaACB 3 total 0
+tok 20600007 COEF_BLK ChromaACR 0 total 7
+tok 2134fffd
+tok 212cfffc
+tok 2120fffb
+tok 21180004
+tok 21140005
+tok 210cfffc
+tok 21040006
+tok 20610000 COEF_BLK ChromaACR 1 total 0
+tok 20620000 COEF_BLK ChromaACR 2 total 0
+tok 20630000 COEF_BLK ChromaACR 3 total 0
+tok 3f000000 MB_END
+mb 10 2 2 I_NxN
+tok 10002002 MB_START 2 2
+tok 11000000 MB_TYPE I_NxN
+tok 13000000 I4_MODE blk 0 mode 0
+tok 13000010 I4_MODE blk 1 mode 0
+tok 13000020 I4_MODE blk 2 mode 0
+tok 13000030 I4_MODE blk 3 mode 0
+tok 13000047 I4_MODE blk 4 mode 7
+tok 13000052 I4_MODE blk 5 mode 2
+tok 13000065 I4_MODE blk 6 mode 5
+tok 13000072 I4_MODE blk 7 mode 2
+tok 13000080 I4_MODE blk 8 mode 0
+tok 13000090 I4_MODE blk 9 mode 0
+tok 130000a0 I4_MODE blk 10 mode 0
+tok 130000b0 I4_MODE blk 11 mode 0
+tok 130000c0 I4_MODE blk 12 mode 0
+tok 130000d2 I4_MODE blk 13 mode 2
+tok 130000e0 I4_MODE blk 14 mode 0
+tok 130000f0 I4_MODE blk 15 mode 0
+tok 190000aa MB_CBP cbp 42 chroma_pred 2 t8 0
+tok 12000015 MB_QP 21
+tok 2024000b COEF_BLK Luma4x4 4 total 11
+tok 2138ffff
+tok 21280002
+tok 21240004
+tok 2120ffff
+tok 2118fffc
+tok 21140005
+tok 2110fffd
+tok 210cffff
+tok 2108fffb
+tok 21040008
+tok 2100ffff
+tok 20250004 COEF_BLK Luma4x4 5 total 4
+tok 2124ffff
+tok 211cffff
+tok 21080006
+tok 2100fffe
+tok 2026000d COEF_BLK Luma4x4 6 total 13
+tok 21380002
+tok 21300002
+tok 2128ffff
+tok 2124fffb
+tok 2120ffff
+tok 211cffff
+tok 2118fffd
+tok 21140007
+tok 21100001
+tok 210cffff
+tok 21080008
+tok 21040003
+tok 21000002
+tok 20270004 COEF_BLK Luma4x4 7 total 4
+tok 21240002
+tok 211c0001
+tok 2108fffa
+tok 21000004
+tok 202c0000 COEF_BLK Luma4x4 12 total 0
+tok 202d0004 COEF_BLK Luma4x4 13 total 4
+tok 2124ffff
+tok 210c0001
+tok 21080007
+tok 21000002
+tok 202e0001 COEF_BLK Luma4x4 14 total 1
+tok 21180001
+tok 202f0000 COEF_BLK Luma4x4 15 total 0
+tok 20300004 COEF_BLK ChromaDCB 0 total 4
+tok 210c0008
+tok 2108fff8
+tok 2104fffe
+tok 21000003
+tok 20400004 COEF_BLK ChromaDCR 0 total 4
+tok 210c000a
+tok 2108fff6
+tok 2104fff4
+tok 2100000c
+tok 20500000 COEF_BLK ChromaACB 0 total 0
+tok 20510008 COEF_BLK ChromaACB 1 total 8
+tok 2134fffd
+tok 212c0001
+tok 2124ffff
+tok 2120000f
+tok 21180003
+tok 2114ffff
+tok 210c0002
+tok 2104fff0
+tok 20520000 COEF_BLK ChromaACB 2 total 0
+tok 2053000a COEF_BLK ChromaACB 3 total 10
+tok 2134ffff
+tok 2130ffff
+tok 21280002
+tok 2124fffe
+tok 21200004
+tok 21180002
+tok 21100005
+tok 210cfffc
+tok 2108fffb
+tok 2104fff7
+tok 20600000 COEF_BLK ChromaACR 0 total 0
+tok 20610008 COEF_BLK ChromaACR 1 total 8
+tok 2134fff9
+tok 212cfffe
+tok 2124ffff
+tok 21200014
+tok 21180006
+tok 21140003
+tok 210cfffa
+tok 2104ffea
+tok 20620000 COEF_BLK ChromaACR 2 total 0
+tok 2063000b COEF_BLK ChromaACR 3 total 11
+tok 213cffff
+tok 2134fffe
+tok 2130fffe
+tok 21280004
+tok 2124fffb
+tok 21200007
+tok 21180005
+tok 2110000a
+tok 210cfff8
+tok 2108fff5
+tok 2104ffea
+tok 3f000000 MB_END
+mb 11 3 2 I_NxN
+tok 10003002 MB_START 3 2
+tok 11000000 MB_TYPE I_NxN
+tok 13000002 I4_MODE blk 0 mode 2
+tok 13000010 I4_MODE blk 1 mode 0
+tok 13000022 I4_MODE blk 2 mode 2
+tok 13000030 I4_MODE blk 3 mode 0
+tok 13000040 I4_MODE blk 4 mode 0
+tok 13000050 I4_MODE blk 5 mode 0
+tok 13000060 I4_MODE blk 6 mode 0
+tok 13000070 I4_MODE blk 7 mode 0
+tok 13000080 I4_MODE blk 8 mode 0
+tok 13000090 I4_MODE blk 9 mode 0
+tok 130000a0 I4_MODE blk 10 mode 0
+tok 130000b0 I4_MODE blk 11 mode 0
+tok 130000c0 I4_MODE blk 12 mode 0
+tok 130000d0 I4_MODE blk 13 mode 0
+tok 130000e0 I4_MODE blk 14 mode 0
+tok 130000f0 I4_MODE blk 15 mode 0
+tok 190000a5 MB_CBP cbp 37 chroma_pred 2 t8 0
+tok 12000015 MB_QP 21
+tok 20200005 COEF_BLK Luma4x4 0 total 5
+tok 21240001
+tok 211c0001
+tok 210c0001
+tok 2108fffa
+tok 21000003
+tok 20210005 COEF_BLK Luma4x4 1 total 5
+tok 211c0001
+tok 2114ffff
+tok 21100003
+tok 21080001
+tok 2104fffd
+tok 20220006 COEF_BLK Luma4x4 2 total 6
+tok 2124ffff
+tok 211cffff
+tok 2110ffff
+tok 21080006
+tok 2104ffff
+tok 2100fffc
+tok 20230006 COEF_BLK Luma4x4 3 total 6
+tok 211cffff
+tok 21140002
+tok 2110fffd
+tok 2108fffe
+tok 21040004
+tok 21000001
+tok 20280000 COEF_BLK Luma4x4 8 total 0
+tok 20290006 COEF_BLK Luma4x4 9 total 6
+tok 211c0001
+tok 2114fffe
+tok 21100003
+tok 21080002
+tok 2104fffc
+tok 2100fffe
+tok 202a0001 COEF_BLK Luma4x4 10 total 1
+tok 2114ffff
+tok 202b0000 COEF_BLK Luma4x4 11 total 0
+tok 20300004 COEF_BLK ChromaDCB 0 total 4
+tok 210cfffb
+tok 2108fffa
+tok 21040002
+tok 21000002
+tok 20400004 COEF_BLK ChromaDCR 0 total 4
+tok 210cfff6
+tok 2108fff6
+tok 2104fffd
+tok 2100fffd
+tok 20500007 COEF_BLK ChromaACB 0 total 7
+tok 2134fffc
+tok 2120000a
+tok 21180003
+tok 21140001
+tok 210c0001
+tok 21080001
+tok 2104fff4
+tok 20510000 COEF_BLK ChromaACB 1 total 0
+tok 2052000c COEF_BLK ChromaACB 2 total 12
+tok 213cffff
+tok 2134ffff
+tok 2130fffe
+tok 21280001
+tok 2124fffe
+tok 21200002
+tok 211c0001
+tok 21180002
+tok 21100003
+tok 210cfffd
+tok 2108fffc
+tok 2104fff8
+tok 20530000 COEF_BLK ChromaACB 3 total 0
+tok 2060000a COEF_BLK ChromaACR 0 total 10
+tok 213c0001
+tok 2134fff5
+tok 212c0004
+tok 2120000f
+tok 211cffff
+tok 2118000a
+tok 2114fffd
+tok 210c0009
+tok 21080001
+tok 2104ffef
+tok 20610000 COEF_BLK ChromaACR 1 total 0
+tok 2062000e COEF_BLK ChromaACR 2 total 14
+tok 213cfffe
+tok 21380002
+tok 2134fffd
+tok 2130fffc
+tok 212c0003
+tok 2124fffe
+tok 21200001
+tok 211c0004
+tok 21180009
+tok 2114fff8
+tok 21100001
+tok 210cfffd
+tok 2108fffc
+tok 2104fffd
+tok 20630000 COEF_BLK ChromaACR 3 total 0
+tok 3f000000 MB_END
+tok 40000000 SLICE_END
+tok 41000000 PIC_END
+
+pic 1 P poc 2 frame_num 1 ref 1 idr 0
+slice 0 type 0 qp 24 dbk 0 0 0 nref 1 0
+tok 01004003 SPS_DIMS 4x3 MBs
+tok 07640a16 SPS_INFO profile 100 level 10 refs 2
+tok 08880400 SPS_POC type 2 log2_max_frame_num 4 log2_max_poc_lsb 0
+tok 09000000 SPS_CROP 0 0 0 0
+tok 02056000 SLICE_HDR type 0 idr 0 nal_ref_idc 2 cabac 1
+tok 06000000 SLICE_FIRST 0
+tok 05000001 SLICE_REF l0 0 l1 0 frame_num 1
+tok 0c000035 PWT_DENOM luma 5 chroma 6
+tok 0d001f03 PWT L0 ref 0 comp 0 w 31 o 3
+tok 0d013f01 PWT L0 ref 0 comp 1 w 63 o 1
+tok 0d024000 PWT L0 ref 0 comp 2 w 64 o 0
+tok 0e000000 DRPM adaptive 0
+tok 0318fefe SLICE_QP 24 chroma offsets -2 -2
+tok 04000000 SLICE_DBLK idc 0 A 0 B 0
+mb 0 0 0 P_8x8
+tok 10000000 MB_START 0 0
+tok 11380000 MB_TYPE P_8x8
+tok 15003100 SUB_MB_TYPE P_L0_4x4 P_L0_8x4 P_L0_8x8 P_L0_8x8
+tok 18000000 REF_IDX L0 part 0 0
+tok 18200000 REF_IDX L0 part 1 0
+tok 18400000 REF_IDX L0 part 2 0
+tok 18600000 REF_IDX L0 part 3 0
+tok 1400fffc MVD L0 part 0 sub 0 x -4
+tok 14040007 MVD L0 part 0 sub 0 y 7
+tok 14080000 MVD L0 part 0 sub 1 x 0
+tok 140cfffe MVD L0 part 0 sub 1 y -2
+tok 14100000 MVD L0 part 0 sub 2 x 0
+tok 14140001 MVD L0 part 0 sub 2 y 1
+tok 14180000 MVD L0 part 0 sub 3 x 0
+tok 141cffff MVD L0 part 0 sub 3 y -1
+tok 14200000 MVD L0 part 1 sub 0 x 0
+tok 1424ffff MVD L0 part 1 sub 0 y -1
+tok 14280003 MVD L0 part 1 sub 1 x 3
+tok 142cfffe MVD L0 part 1 sub 1 y -2
+tok 1440fffd MVD L0 part 2 sub 0 x -3
+tok 14440002 MVD L0 part 2 sub 0 y 2
+tok 14600002 MVD L0 part 3 sub 0 x 2
+tok 1464ffff MVD L0 part 3 sub 0 y -1
+tok 1900002b MB_CBP cbp 43 chroma_pred 0 t8 0
+tok 12000018 MB_QP 24
+tok 2020000c COEF_BLK Luma4x4 0 total 12
+tok 213c0001
+tok 21380001
+tok 212cfffe
+tok 21240001
+tok 2120ffff
+tok 211c0001
+tok 21180002
+tok 21140004
+tok 21100004
+tok 210cfffd
+tok 21040006
+tok 21000005
+tok 20210002 COEF_BLK Luma4x4 1 total 2
+tok 210c0001
+tok 2100ffff
+tok 20220001 COEF_BLK Luma4x4 2 total 1
+tok 2100ffff
+tok 20230000 COEF_BLK Luma4x4 3 total 0
+tok 20240005 COEF_BLK Luma4x4 4 total 5
+tok 212cffff
+tok 21200001
+tok 210c0001
+tok 21080002
+tok 2100fffe
+tok 20250003 COEF_BLK Luma4x4 5 total 3
+tok 2120ffff
+tok 21100001
+tok 2100ffff
+tok 20260000 COEF_BLK Luma4x4 6 total 0
+tok 20270000 COEF_BLK Luma4x4 7 total 0
+tok 202c0002 COEF_BLK Luma4x4 12 total 2
+tok 21180001
+tok 2114ffff
+tok 202d0004 COEF_BLK Luma4x4 13 total 4
+tok 2114ffff
+tok 21080001
+tok 2104ffff
+tok 21000001
+tok 202e0000 COEF_BLK Luma4x4 14 total 0
+tok 202f0000 COEF_BLK Luma4x4 15 total 0
+tok 20300000 COEF_BLK ChromaDCB 0 total 0
+tok 20400002 COEF_BLK ChromaDCR 0 total 2
+tok 2108fffe
+tok 2104fffe
+tok 20500000 COEF_BLK ChromaACB 0 total 0
+tok 20510000 COEF_BLK ChromaACB 1 total 0
+tok 20520000 COEF_BLK ChromaACB 2 total 0
+tok 20530000 COEF_BLK ChromaACB 3 total 0
+tok 20600002 COEF_BLK ChromaACR 0 total 2
+tok 2114ffff
+tok 2104ffff
+tok 20610000 COEF_BLK ChromaACR 1 total 0
+tok 20620000 COEF_BLK ChromaACR 2 total 0
+tok 20630004 COEF_BLK ChromaACR 3 total 4
+tok 211cffff
+tok 2110ffff
+tok 21080002
+tok 2104ffff
+tok 3f000000 MB_END
+mb 1 1 0 P_8x8
+tok 10001000 MB_START 1 0
+tok 11380000 MB_TYPE P_8x8
+tok 15000030 SUB_MB_TYPE P_L0_8x8 P_L0_8x8 P_L0_4x4 P_L0_8x8
+tok 18000000 REF_IDX L0 part 0 0
+tok 18200000 REF_IDX L0 part 1 0
+tok 18400000 REF_IDX L0 part 2 0
+tok 18600000 REF_IDX L0 part 3 0
+tok 14000000 MVD L0 part 0 sub 0 x 0
+tok 1404ffff MVD L0 part 0 sub 0 y -1
+tok 14200000 MVD L0 part 1 sub 0 x 0
+tok 1424fffe MVD L0 part 1 sub 0 y -2
+tok 14400000 MVD L0 part 2 sub 0 x 0
+tok 14440000 MVD L0 part 2 sub 0 y 0
+tok 14480000 MVD L0 part 2 sub 1 x 0
+tok 144cffff MVD L0 part 2 sub 1 y -1
+tok 14500000 MVD L0 part 2 sub 2 x 0
+tok 14540000 MVD L0 part 2 sub 2 y 0
+tok 14580002 MVD L0 part 2 sub 3 x 2
+tok 145cfffc MVD L0 part 2 sub 3 y -4
+tok 14600003 MVD L0 part 3 sub 0 x 3
+tok 1464fffc MVD L0 part 3 sub 0 y -4
+tok 1900002f MB_CBP cbp 47 chroma_pred 0 t8 0
+tok 12000018 MB_QP 24
+tok 20200002 COEF_BLK Luma4x4 0 total 2
+tok 2124ffff
+tok 21080001
+tok 20210006 COEF_BLK Luma4x4 1 total 6
+tok 212cffff
+tok 2120ffff
+tok 21140001
+tok 2110ffff
+tok 210c0004
+tok 2100ffff
+tok 20220002 COEF_BLK Luma4x4 2 total 2
+tok 210c0001
+tok 2100ffff
+tok 20230002 COEF_BLK Luma4x4 3 total 2
+tok 2114ffff
+tok 210c0001
+tok 20240008 COEF_BLK Luma4x4 4 total 8
+tok 2128ffff
+tok 2124ffff
+tok 2118ffff
+tok 2114ffff
+tok 21100001
+tok 210c0001
+tok 2104ffff
+tok 2100fffd
+tok 20250001 COEF_BLK Luma4x4 5 total 1
+tok 21000001
+tok 20260006 COEF_BLK Luma4x4 6 total 6
+tok 2124ffff
+tok 21200001
+tok 211c0001
+tok 21100001
+tok 210c0001
+tok 2104fffe
+tok 20270001 COEF_BLK Luma4x4 7 total 1
+tok 21000001
+tok 20280004 COEF_BLK Luma4x4 8 total 4
+tok 2128ffff
+tok 21100001
+tok 21040001
+tok 21000001
+tok 20290006 COEF_BLK Luma4x4 9 total 6
+tok 2128ffff
+tok 21240001
+tok 21200001
+tok 2110ffff
+tok 210c0002
+tok 21080001
+tok 202a0000 COEF_BLK Luma4x4 10 total 0
+tok 202b0001 COEF_BLK Luma4x4 11 total 1
+tok 21000001
+tok 202c000c COEF_BLK Luma4x4 12 total 12
+tok 2130ffff
+tok 212c0001
+tok 2128fffe
+tok 2124fffe
+tok 2120fffc
+tok 211c0003
+tok 2118ffff
+tok 21140002
+tok 21100002
+tok 210cfffc
+tok 21040004
+tok 21000002
+tok 202d0003 COEF_BLK Luma4x4 13 total 3
+tok 211c0001
+tok 2114ffff
+tok 21000001
+tok 202e0004 COEF_BLK Luma4x4 14 total 4
+tok 21100001
+tok 21080001
+tok 21040001
+tok 21000002
+tok 202f0000 COEF_BLK Luma4x4 15 total 0
+tok 20300000 COEF_BLK ChromaDCB 0 total 0
+tok 20400004 COEF_BLK ChromaDCR 0 total 4
+tok 210cffff
+tok 2108ffff
+tok 21040001
+tok 2100fffe
+tok 20500000 COEF_BLK ChromaACB 0 total 0
+tok 20510001 COEF_BLK ChromaACB 1 total 1
+tok 21040001
+tok 20520000 COEF_BLK ChromaACB 2 total 0
+tok 20530007 COEF_BLK ChromaACB 3 total 7
+tok 21240001
+tok 2120ffff
+tok 211cffff
+tok 2114ffff
+tok 21100002
+tok 210c0001
+tok 2108fffe
+tok 20600002 COEF_BLK ChromaACR 0 total 2
+tok 21100001
+tok 2108ffff
+tok 20610001 COEF_BLK ChromaACR 1 total 1
+tok 2104ffff
+tok 20620005 COEF_BLK ChromaACR 2 total 5
+tok 2120ffff
+tok 21100001
+tok 210c0001
+tok 21080001
+tok 21040002
+tok 20630004 COEF_BLK ChromaACR 3 total 4
+tok 2124ffff
+tok 21200001
+tok 2110fffe
+tok 210cffff
+tok 3f000000 MB_END
+mb 2 2 0 P_8x8
+tok 10002000 MB_START 2 0
+tok 11380000 MB_TYPE P_8x8
+tok 15002320 SUB_MB_TYPE P_L0_4x8 P_L0_4x4 P_L0_4x8 P_L0_8x8
+tok 18000000 REF_IDX L0 part 0 0
+tok 18200000 REF_IDX L0 part 1 0
+tok 18400000 REF_IDX L0 part 2 0
+tok 18600000 REF_IDX L0 part 3 0
+tok 14000000 MVD L0 part 0 sub 0 x 0
+tok 1404ffff MVD L0 part 0 sub 0 y -1
+tok 1408ffff MVD L0 part 0 sub 1 x -1
+tok 140cffff MVD L0 part 0 sub 1 y -1
+tok 1420ffff MVD L0 part 1 sub 0 x -1
+tok 14240000 MVD L0 part 1 sub 0 y 0
+tok 14280001 MVD L0 part 1 sub 1 x 1
+tok 142c0000 MVD L0 part 1 sub 1 y 0
+tok 14300000 MVD L0 part 1 sub 2 x 0
+tok 1434ffff MVD L0 part 1 sub 2 y -1
+tok 14380008 MVD L0 part 1 sub 3 x 8
+tok 143c0000 MVD L0 part 1 sub 3 y 0
+tok 14400002 MVD L0 part 2 sub 0 x 2
+tok 1444fffe MVD L0 part 2 sub 0 y -2
+tok 14480008 MVD L0 part 2 sub 1 x 8
+tok 144c0000 MVD L0 part 2 sub 1 y 0
+tok 14600002 MVD L0 part 3 sub 0 x 2
+tok 1464ffff MVD L0 part 3 sub 0 y -1
+tok 1900002f MB_CBP cbp 47 chroma_pred 0 t8 0
+tok 12000018 MB_QP 24
+tok 20200006 COEF_BLK Luma4x4 0 total 6
+tok 211cffff
+tok 2118ffff
+tok 2114ffff
+tok 21080001
+tok 21040002
+tok 21000001
+tok 20210000 COEF_BLK Luma4x4 1 total 0
+tok 20220005 COEF_BLK Luma4x4 2 total 5
+tok 2114ffff
+tok 21100001
+tok 21080001
+tok 2104ffff
+tok 2100fffe
+tok 20230000 COEF_BLK Luma4x4 3 total 0
+tok 20240003 COEF_BLK Luma4x4 4 total 3
+tok 211c0001
+tok 21100001
+tok 2104fffe
+tok 20250000 COEF_BLK Luma4x4 5 total 0
+tok 20260009 COEF_BLK Luma4x4 6 total 9
+tok 212cffff
+tok 2128ffff
+tok 2120ffff
+tok 2118fffe
+tok 21140002
+tok 21100002
+tok 210c0001
+tok 2104ffff
+tok 21000002
+tok 20270000 COEF_BLK Luma4x4 7 total 0
+tok 20280007 COEF_BLK Luma4x4 8 total 7
+tok 211c0001
+tok 2118ffff
+tok 21140001
+tok 21100001
+tok 21080001
+tok 21040005
+tok 21000003
+tok 20290001 COEF_BLK Luma4x4 9 total 1
+tok 2100ffff
+tok 202a0002 COEF_BLK Luma4x4 10 total 2
+tok 21140001
+tok 2100ffff
+tok 202b0002 COEF_BLK Luma4x4 11 total 2
+tok 2108ffff
+tok 21040001
+tok 202c0000 COEF_BLK Luma4x4 12 total 0
+tok 202d0003 COEF_BLK Luma4x4 13 total 3
+tok 2114ffff
+tok 2104ffff
+tok 2100ffff
+tok 202e0004 COEF_BLK Luma4x4 14 total 4
+tok 21140001
+tok 21100001
+tok 2104fffd
+tok 21000001
+tok 202f0000 COEF_BLK Luma4x4 15 total 0
+tok 20300003 COEF_BLK ChromaDCB 0 total 3
+tok 210c0001
+tok 2108ffff
+tok 2100ffff
+tok 20400002 COEF_BLK ChromaDCR 0 total 2
+tok 210c0001
+tok 2108ffff
+tok 20500005 COEF_BLK ChromaACB 0 total 5
+tok 2124ffff
+tok 211cfffe
+tok 2114ffff
+tok 2108fffd
+tok 21040001
+tok 2051000a COEF_BLK ChromaACB 1 total 10
+tok 213cffff
+tok 2138ffff
+tok 212cffff
+tok 2128ffff
+tok 2124ffff
+tok 2120ffff
+tok 211cffff
+tok 2110fffe
+tok 210cffff
+tok 2104fffe
+tok 20520009 COEF_BLK ChromaACB 2 total 9
+tok 21240001
+tok 2120ffff
+tok 211cffff
+tok 2118ffff
+tok 2114ffff
+tok 2110fffe
+tok 210cffff
+tok 2108ffff
+tok 2104ffff
+tok 20530000 COEF_BLK ChromaACB 3 total 0
+tok 20600000 COEF_BLK ChromaACR 0 total 0
+tok 20610009 COEF_BLK ChromaACR 1 total 9
+tok 213cffff
+tok 21380001
+tok 21300002
+tok 211cfffe
+tok 2118fffc
+tok 2110fffe
+tok 210cffff
+tok 21080002
+tok 21040002
+tok 20620004 COEF_BLK ChromaACR 2 total 4
+tok 2120ffff
+tok 21100001
+tok 210cffff
+tok 21080001
+tok 20630002 COEF_BLK ChromaACR 3 total 2
+tok 2114ffff
+tok 2108ffff
+tok 3f000000 MB_END
+mb 3 3 0 P_L0_L0_16x8
+tok 10003000 MB_START 3 0
+tok 112a8000 MB_TYPE P_L0_L0_16x8
+tok 18000000 REF_IDX L0 part 0 0
+tok 18200000 REF_IDX L0 part 1 0
+tok 14000001 MVD L0 part 0 sub 0 x 1
+tok 14040000 MVD L0 part 0 sub 0 y 0
+tok 14200000 MVD L0 part 1 sub 0 x 0
+tok 14240000 MVD L0 part 1 sub 0 y 0
+tok 19000027 MB_CBP cbp 39 chroma_pred 0 t8 0
+tok 12000018 MB_QP 24
+tok 20200000 COEF_BLK Luma4x4 0 total 0
+tok 2021000a COEF_BLK Luma4x4 1 total 10
+tok 2138ffff
+tok 212cffff
+tok 21280001
+tok 21200002
+tok 211cfffe
+tok 2114ffff
+tok 21100002
+tok 2108ffff
+tok 21040002
+tok 2100ffff
+tok 20220000 COEF_BLK Luma4x4 2 total 0
+tok 20230000 COEF_BLK Luma4x4 3 total 0
+tok 20240004 COEF_BLK Luma4x4 4 total 4
+tok 2124fffd
+tok 210cfffc
+tok 2108fffb
+tok 2100fffc
+tok 20250004 COEF_BLK Luma4x4 5 total 4
+tok 2124fffd
+tok 210cfffc
+tok 2108fffb
+tok 2100fffc
+tok 20260000 COEF_BLK Luma4x4 6 total 0
+tok 20270000 COEF_BLK Luma4x4 7 total 0
+tok 20280000 COEF_BLK Luma4x4 8 total 0
+tok 20290000 COEF_BLK Luma4x4 9 total 0
+tok 202a0000 COEF_BLK Luma4x4 10 total 0
+tok 202b0002 COEF_BLK Luma4x4 11 total 2
+tok 2114ffff
+tok 21000001
+tok 20300001 COEF_BLK ChromaDCB 0 total 1
+tok 21000001
+tok 20400002 COEF_BLK ChromaDCR 0 total 2
+tok 21080001
+tok 2100ffff
+tok 20500000 COEF_BLK ChromaACB 0 total 0
+tok 20510000 COEF_BLK ChromaACB 1 total 0
+tok 20520000 COEF_BLK ChromaACB 2 total 0
+tok 20530000 COEF_BLK ChromaACB 3 total 0
+tok 20600003 COEF_BLK ChromaACR 0 total 3
+tok 211c0001
+tok 2110ffff
+tok 21080001
+tok 20610000 COEF_BLK ChromaACR 1 total 0
+tok 20620003 COEF_BLK ChromaACR 2 total 3
+tok 2110ffff
+tok 21080001
+tok 21040002
+tok 20630000 COEF_BLK ChromaACR 3 total 0
+tok 3f000000 MB_END
+mb 4 0 1 P_L0_L0_16x8
+tok 10000001 MB_START 0 1
+tok 112a8000 MB_TYPE P_L0_L0_16x8
+tok 18000000 REF_IDX L0 part 0 0
+tok 18200000 REF_IDX L0 part 1 0
+tok 14000003 MVD L0 part 0 sub 0 x 3
+tok 14040000 MVD L0 part 0 sub 0 y 0
+tok 14200002 MVD L0 part 1 sub 0 x 2
+tok 14240000 MVD L0 part 1 sub 0 y 0
+tok 1900012a MB_CBP cbp 42 chroma_pred 0 t8 1
+tok 12000018 MB_QP 24
+tok 20710005 COEF_BLK Luma8x8 1 total 5
+tok 213c0001
+tok 211c0001
+tok 2118ffff
+tok 2108ffff
+tok 21000001
+tok 20730002 COEF_BLK Luma8x8 3 total 2
+tok 2108ffff
+tok 2104ffff
+tok 20300000 COEF_BLK ChromaDCB 0 total 0
+tok 20400000 COEF_BLK ChromaDCR 0 total 0
+tok 20500000 COEF_BLK ChromaACB 0 total 0
+tok 20510000 COEF_BLK ChromaACB 1 total 0
+tok 20520000 COEF_BLK ChromaACB 2 total 0
+tok 20530000 COEF_BLK ChromaACB 3 total 0
+tok 20600000 COEF_BLK ChromaACR 0 total 0
+tok 20610003 COEF_BLK ChromaACR 1 total 3
+tok 211cffff
+tok 21140001
+tok 21080001
+tok 20620000 COEF_BLK ChromaACR 2 total 0
+tok 20630002 COEF_BLK ChromaACR 3 total 2
+tok 21100001
+tok 21080001
+tok 3f000000 MB_END
+mb 5 1 1 P_8x8
+tok 10001001 MB_START 1 1
+tok 11380000 MB_TYPE P_8x8
+tok 15001001 SUB_MB_TYPE P_L0_8x4 P_L0_8x8 P_L0_8x8 P_L0_8x4
+tok 18000000 REF_IDX L0 part 0 0
+tok 18200000 REF_IDX L0 part 1 0
+tok 18400000 REF_IDX L0 part 2 0
+tok 18600000 REF_IDX L0 part 3 0
+tok 14000000 MVD L0 part 0 sub 0 x 0
+tok 14040000 MVD L0 part 0 sub 0 y 0
+tok 14080001 MVD L0 part 0 sub 1 x 1
+tok 140c0000 MVD L0 part 0 sub 1 y 0
+tok 14200001 MVD L0 part 1 sub 0 x 1
+tok 14240001 MVD L0 part 1 sub 0 y 1
+tok 14400001 MVD L0 part 2 sub 0 x 1
+tok 1444fffe MVD L0 part 2 sub 0 y -2
+tok 14600000 MVD L0 part 3 sub 0 x 0
+tok 14640000 MVD L0 part 3 sub 0 y 0
+tok 14680000 MVD L0 part 3 sub 1 x 0
+tok 146c0000 MVD L0 part 3 sub 1 y 0
+tok 1900000e MB_CBP cbp 14 chroma_pred 0 t8 0
+tok 12000018 MB_QP 24
+tok 20240001 COEF_BLK Luma4x4 4 total 1
+tok 21000001
+tok 20250001 COEF_BLK Luma4x4 5 total 1
+tok 21000001
+tok 20260001 COEF_BLK Luma4x4 6 total 1
+tok 21000001
+tok 20270001 COEF_BLK Luma4x4 7 total 1
+tok 21000001
+tok 20280000 COEF_BLK Luma4x4 8 total 0
+tok 20290001 COEF_BLK Luma4x4 9 total 1
+tok 2104ffff
+tok 202a0000 COEF_BLK Luma4x4 10 total 0
+tok 202b0001 COEF_BLK Luma4x4 11 total 1
+tok 21000001
+tok 202c0001 COEF_BLK Luma4x4 12 total 1
+tok 21000001
+tok 202d0004 COEF_BLK Luma4x4 13 total 4
+tok 2114ffff
+tok 2110ffff
+tok 21080001
+tok 21040002
+tok 202e0001 COEF_BLK Luma4x4 14 total 1
+tok 21000001
+tok 202f0004 COEF_BLK Luma4x4 15 total 4
+tok 2118ffff
+tok 2110ffff
+tok 21080001
+tok 21040002
+tok 3f000000 MB_END
+mb 6 2 1 P_8x8
+tok 10002001 MB_START 2 1
+tok 11380000 MB_TYPE P_8x8
+tok 15001103 SUB_MB_TYPE P_L0_8x4 P_L0_8x4 P_L0_8x8 P_L0_4x4
+tok 18000000 REF_IDX L0 part 0 0
+tok 18200000 REF_IDX L0 part 1 0
+tok 18400000 REF_IDX L0 part 2 0
+tok 18600000 REF_IDX L0 part 3 0
+tok 14000001 MVD L0 part 0 sub 0 x 1
+tok 1404ffff MVD L0 part 0 sub 0 y -1
+tok 14080000 MVD L0 part 0 sub 1 x 0
+tok 140c0001 MVD L0 part 0 sub 1 y 1
+tok 14200002 MVD L0 part 1 sub 0 x 2
+tok 1424fffe MVD L0 part 1 sub 0 y -2
+tok 14280001 MVD L0 part 1 sub 1 x 1
+tok 142cffff MVD L0 part 1 sub 1 y -1
+tok 14400000 MVD L0 part 2 sub 0 x 0
+tok 1444fffd MVD L0 part 2 sub 0 y -3
+tok 14600000 MVD L0 part 3 sub 0 x 0
+tok 14640000 MVD L0 part 3 sub 0 y 0
+tok 14680000 MVD L0 part 3 sub 1 x 0
+tok 146c0000 MVD L0 part 3 sub 1 y 0
+tok 14700001 MVD L0 part 3 sub 2 x 1
+tok 14740000 MVD L0 part 3 sub 2 y 0
+tok 14780000 MVD L0 part 3 sub 3 x 0
+tok 147c0001 MVD L0 part 3 sub 3 y 1
+tok 19000027 MB_CBP cbp 39 chroma_pred 0 t8 0
+tok 12000018 MB_QP 24
+tok 20200006 COEF_BLK Luma4x4 0 total 6
+tok 21240001
+tok 2120ffff
+tok 211c0001
+tok 210c0001
+tok 21040002
+tok 2100ffff
+tok 20210003 COEF_BLK Luma4x4 1 total 3
+tok 2124ffff
+tok 21200001
+tok 2100ffff
+tok 20220005 COEF_BLK Luma4x4 2 total 5
+tok 21140001
+tok 21100001
+tok 21080001
+tok 21040002
+tok 21000001
+tok 20230001 COEF_BLK Luma4x4 3 total 1
+tok 2100ffff
+tok 20240001 COEF_BLK Luma4x4 4 total 1
+tok 2100ffff
+tok 20250000 COEF_BLK Luma4x4 5 total 0
+tok 20260001 COEF_BLK Luma4x4 6 total 1
+tok 2100ffff
+tok 20270002 COEF_BLK Luma4x4 7 total 2
+tok 21080001
+tok 2100ffff
+tok 20280000 COEF_BLK Luma4x4 8 total 0
+tok 20290001 COEF_BLK Luma4x4 9 total 1
+tok 2100ffff
+tok 202a0001 COEF_BLK Luma4x4 10 total 1
+tok 2100ffff
+tok 202b0001 COEF_BLK Luma4x4 11 total 1
+tok 2100ffff
+tok 20300002 COEF_BLK ChromaDCB 0 total 2
+tok 210cffff
+tok 21000001
+tok 20400001 COEF_BLK ChromaDCR 0 total 1
+tok 21080001
+tok 20500006 COEF_BLK ChromaACB 0 total 6
+tok 2128ffff
+tok 2124ffff
+tok 2118ffff
+tok 2114ffff
+tok 210cffff
+tok 2104ffff
+tok 20510000 COEF_BLK ChromaACB 1 total 0
+tok 20520000 COEF_BLK ChromaACB 2 total 0
+tok 20530000 COEF_BLK ChromaACB 3 total 0
+tok 20600003 COEF_BLK ChromaACR 0 total 3
+tok 21100001
+tok 210cffff
+tok 21040001
+tok 20610000 COEF_BLK ChromaACR 1 total 0
+tok 20620000 COEF_BLK ChromaACR 2 total 0
+tok 20630007 COEF_BLK ChromaACR 3 total 7
+tok 212c0001
+tok 211cffff
+tok 2118ffff
+tok 21140001
+tok 210cffff
+tok 21080001
+tok 21040001
+tok 3f000000 MB_END
+mb 7 3 1 P_8x8
+tok 10003001 MB_START 3 1
+tok 11380000 MB_TYPE P_8x8
+tok 15002010 SUB_MB_TYPE P_L0_4x8 P_L0_8x8 P_L0_8x4 P_L0_8x8
+tok 18000000 REF_IDX L0 part 0 0
+tok 18200000 REF_IDX L0 part 1 0
+tok 18400000 REF_IDX L0 part 2 0
+tok 18600000 REF_IDX L0 part 3 0
+tok 14000003 MVD L0 part 0 sub 0 x 3
+tok 1404fffd MVD L0 part 0 sub 0 y -3
+tok 14080002 MVD L0 part 0 sub 1 x 2
+tok 140cfffb MVD L0 part 0 sub 1 y -5
+tok 14200000 MVD L0 part 1 sub 0 x 0
+tok 1424fffa MVD L0 part 1 sub 0 y -6
+tok 14400001 MVD L0 part 2 sub 0 x 1
+tok 1444ffff MVD L0 part 2 sub 0 y -1
+tok 14480001 MVD L0 part 2 sub 1 x 1
+tok 144c0000 MVD L0 part 2 sub 1 y 0
+tok 14600000 MVD L0 part 3 sub 0 x 0
+tok 1464ffff MVD L0 part 3 sub 0 y -1
+tok 19000028 MB_CBP cbp 40 chroma_pred 0 t8 0
+tok 12000018 MB_QP 24
+tok 202c0000 COEF_BLK Luma4x4 12 total 0
+tok 202d0002 COEF_BLK Luma4x4 13 total 2
+tok 2114ffff
+tok 210cffff
+tok 202e0000 COEF_BLK Luma4x4 14 total 0
+tok 202f0004 COEF_BLK Luma4x4 15 total 4
+tok 21140001
+tok 210c0001
+tok 2108ffff
+tok 2100ffff
+tok 20300002 COEF_BLK ChromaDCB 0 total 2
+tok 21080001
+tok 21000001
+tok 20400001 COEF_BLK ChromaDCR 0 total 1
+tok 21080001
+tok 20500000 COEF_BLK ChromaACB 0 total 0
+tok 20510000 COEF_BLK ChromaACB 1 total 0
+tok 20520000 COEF_BLK ChromaACB 2 total 0
+tok 20530000 COEF_BLK ChromaACB 3 total 0
+tok 20600005 COEF_BLK ChromaACR 0 total 5
+tok 2128ffff
+tok 21240001
+tok 21200001
+tok 2110ffff
+tok 2104ffff
+tok 20610004 COEF_BLK ChromaACR 1 total 4
+tok 212cffff
+tok 21280001
+tok 2120ffff
+tok 2108ffff
+tok 20620005 COEF_BLK ChromaACR 2 total 5
+tok 21280001
+tok 2124ffff
+tok 21200002
+tok 211cfffe
+tok 210cfffe
+tok 2063000b COEF_BLK ChromaACR 3 total 11
+tok 2138ffff
+tok 2134ffff
+tok 2130ffff
+tok 212c0001
+tok 21240003
+tok 2120ffff
+tok 211c0001
+tok 21100001
+tok 210cfffe
+tok 2108fffb
+tok 2104ffff
+tok 3f000000 MB_END
+mb 8 0 2 P_L0_L0_16x8
+tok 10000002 MB_START 0 2
+tok 112a8000 MB_TYPE P_L0_L0_16x8
+tok 18000000 REF_IDX L0 part 0 0
+tok 18200000 REF_IDX L0 part 1 0
+tok 14000002 MVD L0 part 0 sub 0 x 2
+tok 1404ffff MVD L0 part 0 sub 0 y -1
+tok 14200001 MVD L0 part 1 sub 0 x 1
+tok 14240000 MVD L0 part 1 sub 0 y 0
+tok 19000122 MB_CBP cbp 34 chroma_pred 0 t8 1
+tok 12000018 MB_QP 24
+tok 2071000a COEF_BLK Luma8x8 1 total 10
+tok 2174ffff
+tok 216cffff
+tok 21400001
+tok 213cffff
+tok 21340001
+tok 2120ffff
+tok 21140001
+tok 210c0001
+tok 2108ffff
+tok 2100ffff
+tok 20300004 COEF_BLK ChromaDCB 0 total 4
+tok 210cffff
+tok 21080001
+tok 2104ffff
+tok 21000001
+tok 20400004 COEF_BLK ChromaDCR 0 total 4
+tok 210cfffd
+tok 21080003
+tok 2104fffe
+tok 21000002
+tok 20500000 COEF_BLK ChromaACB 0 total 0
+tok 20510005 COEF_BLK ChromaACB 1 total 5
+tok 21200001
+tok 21140001
+tok 210cffff
+tok 21080001
+tok 2104fffe
+tok 20520000 COEF_BLK ChromaACB 2 total 0
+tok 20530000 COEF_BLK ChromaACB 3 total 0
+tok 20600000 COEF_BLK ChromaACR 0 total 0
+tok 20610008 COEF_BLK ChromaACR 1 total 8
+tok 2130ffff
+tok 212cffff
+tok 21200002
+tok 2118ffff
+tok 21140001
+tok 210cfffe
+tok 21080002
+tok 2104fffe
+tok 20620000 COEF_BLK ChromaACR 2 total 0
+tok 20630002 COEF_BLK ChromaACR 3 total 2
+tok 21100001
+tok 21080001
+tok 3f000000 MB_END
+mb 9 1 2 P_8x8
+tok 10001002 MB_START 1 2
+tok 11380000 MB_TYPE P_8x8
+tok 15002100 SUB_MB_TYPE P_L0_4x8 P_L0_8x4 P_L0_8x8 P_L0_8x8
+tok 18000000 REF_IDX L0 part 0 0
+tok 18200000 REF_IDX L0 part 1 0
+tok 18400000 REF_IDX L0 part 2 0
+tok 18600000 REF_IDX L0 part 3 0
+tok 1400fffe MVD L0 part 0 sub 0 x -2
+tok 14040000 MVD L0 part 0 sub 0 y 0
+tok 14080002 MVD L0 part 0 sub 1 x 2
+tok 140c0000 MVD L0 part 0 sub 1 y 0
+tok 14200001 MVD L0 part 1 sub 0 x 1
+tok 14240000 MVD L0 part 1 sub 0 y 0
+tok 14280000 MVD L0 part 1 sub 1 x 0
+tok 142c0000 MVD L0 part 1 sub 1 y 0
+tok 14400001 MVD L0 part 2 sub 0 x 1
+tok 14440000 MVD L0 part 2 sub 0 y 0
+tok 14600001 MVD L0 part 3 sub 0 x 1
+tok 14640000 MVD L0 part 3 sub 0 y 0
+tok 1900002f MB_CBP cbp 47 chroma_pred 0 t8 0
+tok 12000018 MB_QP 24
+tok 20200000 COEF_BLK Luma4x4 0 total 0
+tok 20210001 COEF_BLK Luma4x4 1 total 1
+tok 2104fffe
+tok 20220000 COEF_BLK Luma4x4 2 total 0
+tok 20230001 COEF_BLK Luma4x4 3 total 1
+tok 21000001
+tok 20240001 COEF_BLK Luma4x4 4 total 1
+tok 21000001
+tok 20250005 COEF_BLK Luma4x4 5 total 5
+tok 2118fffe
+tok 21140001
+tok 2110ffff
+tok 21080001
+tok 21040002
+tok 20260001 COEF_BLK Luma4x4 6 total 1
+tok 21000001
+tok 20270005 COEF_BLK Luma4x4 7 total 5
+tok 2118ffff
+tok 21140001
+tok 2110ffff
+tok 21080001
+tok 21000001
+tok 20280000 COEF_BLK Luma4x4 8 total 0
+tok 20290001 COEF_BLK Luma4x4 9 total 1
+tok 21000001
+tok 202a0000 COEF_BLK Luma4x4 10 total 0
+tok 202b0001 COEF_BLK Luma4x4 11 total 1
+tok 21000002
+tok 202c0001 COEF_BLK Luma4x4 12 total 1
+tok 21000001
+tok 202d0005 COEF_BLK Luma4x4 13 total 5
+tok 21140001
+tok 2110ffff
+tok 21080001
+tok 2104ffff
+tok 21000002
+tok 202e0001 COEF_BLK Luma4x4 14 total 1
+tok 21000001
+tok 202f0006 COEF_BLK Luma4x4 15 total 6
+tok 211cffff
+tok 2118ffff
+tok 21140001
+tok 21080001
+tok 21040002
+tok 2100ffff
+tok 20300002 COEF_BLK ChromaDCB 0 total 2
+tok 21040001
+tok 2100ffff
+tok 20400001 COEF_BLK ChromaDCR 0 total 1
+tok 21080001
+tok 20500002 COEF_BLK ChromaACB 0 total 2
+tok 21180001
+tok 21040001
+tok 20510000 COEF_BLK ChromaACB 1 total 0
+tok 20520000 COEF_BLK ChromaACB 2 total 0
+tok 20530003 COEF_BLK ChromaACB 3 total 3
+tok 211cffff
+tok 21100001
+tok 2108ffff
+tok 20600004 COEF_BLK ChromaACR 0 total 4
+tok 211c0001
+tok 2118fffe
+tok 21100001
+tok 21040002
+tok 20610000 COEF_BLK ChromaACR 1 total 0
+tok 20620000 COEF_BLK ChromaACR 2 total 0
+tok 20630000 COEF_BLK ChromaACR 3 total 0
+tok 3f000000 MB_END
+mb 10 2 2 P_8x8
+tok 10002002 MB_START 2 2
+tok 11380000 MB_TYPE P_8x8
+tok 15002300 SUB_MB_TYPE P_L0_4x8 P_L0_4x4 P_L0_8x8 P_L0_8x8
+tok 18000000 REF_IDX L0 part 0 0
+tok 18200000 REF_IDX L0 part 1 0
+tok 18400000 REF_IDX L0 part 2 0
+tok 18600000 REF_IDX L0 part 3 0
+tok 14000001 MVD L0 part 0 sub 0 x 1
+tok 14040000 MVD L0 part 0 sub 0 y 0
+tok 14080001 MVD L0 part 0 sub 1 x 1
+tok 140c0001 MVD L0 part 0 sub 1 y 1
+tok 14200000 MVD L0 part 1 sub 0 x 0
+tok 14240002 MVD L0 part 1 sub 0 y 2
+tok 14280001 MVD L0 part 1 sub 1 x 1
+tok 142c0001 MVD L0 part 1 sub 1 y 1
+tok 14300001 MVD L0 part 1 sub 2 x 1
+tok 14340001 MVD L0 part 1 sub 2 y 1
+tok 14380001 MVD L0 part 1 sub 3 x 1
+tok 143c0000 MVD L0 part 1 sub 3 y 0
+tok 14400001 MVD L0 part 2 sub 0 x 1
+tok 1444ffff MVD L0 part 2 sub 0 y -1
+tok 14600001 MVD L0 part 3 sub 0 x 1
+tok 1464ffff MVD L0 part 3 sub 0 y -1
+tok 1900001e MB_CBP cbp 30 chroma_pred 0 t8 0
+tok 12000018 MB_QP 24
+tok 20240006 COEF_BLK Luma4x4 4 total 6
+tok 2120ffff
+tok 21180001
+tok 2114ffff
+tok 210cffff
+tok 21080001
+tok 2104ffff
+tok 20250000 COEF_BLK Luma4x4 5 total 0
+tok 20260006 COEF_BLK Luma4x4 6 total 6
+tok 21280001
+tok 21240001
+tok 2110ffff
+tok 2108ffff
+tok 2104ffff
+tok 2100ffff
+tok 20270000 COEF_BLK Luma4x4 7 total 0
+tok 20280000 COEF_BLK Luma4x4 8 total 0
+tok 20290001 COEF_BLK Luma4x4 9 total 1
+tok 2100ffff
+tok 202a0000 COEF_BLK Luma4x4 10 total 0
+tok 202b0001 COEF_BLK Luma4x4 11 total 1
+tok 2100ffff
+tok 202c0001 COEF_BLK Luma4x4 12 total 1
+tok 2100fffe
+tok 202d0000 COEF_BLK Luma4x4 13 total 0
+tok 202e0000 COEF_BLK Luma4x4 14 total 0
+tok 202f0000 COEF_BLK Luma4x4 15 total 0
+tok 20300001 COEF_BLK ChromaDCB 0 total 1
+tok 21000002
+tok 20400000 COEF_BLK ChromaDCR 0 total 0
+tok 3f000000 MB_END
+mb 11 3 2 P_8x8
+tok 10003002 MB_START 3 2
+tok 11380000 MB_TYPE P_8x8
+tok 15000000 SUB_MB_TYPE P_L0_8x8 P_L0_8x8 P_L0_8x8 P_L0_8x8
+tok 18000000 REF_IDX L0 part 0 0
+tok 18200000 REF_IDX L0 part 1 0
+tok 18400000 REF_IDX L0 part 2 0
+tok 18600000 REF_IDX L0 part 3 0
+tok 14000002 MVD L0 part 0 sub 0 x 2
+tok 14040001 MVD L0 part 0 sub 0 y 1
+tok 14200001 MVD L0 part 1 sub 0 x 1
+tok 14240000 MVD L0 part 1 sub 0 y 0
+tok 14400001 MVD L0 part 2 sub 0 x 1
+tok 14440000 MVD L0 part 2 sub 0 y 0
+tok 14600000 MVD L0 part 3 sub 0 x 0
+tok 14640000 MVD L0 part 3 sub 0 y 0
+tok 1900012e MB_CBP cbp 46 chroma_pred 0 t8 1
+tok 12000018 MB_QP 24
+tok 20710001 COEF_BLK Luma8x8 1 total 1
+tok 21000001
+tok 20720003 COEF_BLK Luma8x8 2 total 3
+tok 211c0001
+tok 21140001
+tok 2108ffff
+tok 20730001 COEF_BLK Luma8x8 3 total 1
+tok 21000001
+tok 20300001 COEF_BLK ChromaDCB 0 total 1
+tok 21000001
+tok 20400001 COEF_BLK ChromaDCR 0 total 1
+tok 21040001
+tok 20500000 COEF_BLK ChromaACB 0 total 0
+tok 20510000 COEF_BLK ChromaACB 1 total 0
+tok 20520000 COEF_BLK ChromaACB 2 total 0
+tok 20530000 COEF_BLK ChromaACB 3 total 0
+tok 20600004 COEF_BLK ChromaACR 0 total 4
+tok 21200001
+tok 211cffff
+tok 2114fffe
+tok 210c0001
+tok 20610000 COEF_BLK ChromaACR 1 total 0
+tok 20620002 COEF_BLK ChromaACR 2 total 2
+tok 211cffff
+tok 21080001
+tok 20630000 COEF_BLK ChromaACR 3 total 0
+tok 3f000000 MB_END
+tok 40000000 SLICE_END
+tok 41000000 PIC_END

@@ -7,10 +7,16 @@
 //   sequence and picture parameter sets stored by id, the slice header
 //   with its reference list modification, weight table and reference
 //   marking surfaced as tokens for a DPB manager outside, and the slice
-//   data of CAVLC I and P slices -- mb_skip_run, macroblock_layer,
-//   mb_pred, sub_mb_pred, coded_block_pattern, mb_qp_delta, I_PCM, and
-//   every residual block through `h264_cavlc`. Section numbers below are
-//   ITU-T H.264 (V16, 06/2026)'s.
+//   data of I and P slices -- mb_skip_run or mb_skip_flag,
+//   macroblock_layer, mb_pred, sub_mb_pred, coded_block_pattern,
+//   mb_qp_delta, I_PCM, and every residual block -- with either entropy
+//   coder: CAVLC through `h264_cavlc`, CABAC through `h264_cabac`. Section
+//   numbers below are ITU-T H.264 (V16, 06/2026)'s.
+//
+//   The two coders share the macroblock states. Where a CAVLC slice reads
+//   a syntax element off the bit window, a CABAC slice asks `h264_cabac`
+//   for it (`RT_CAB`) and gets the same value back, so what a state does
+//   with the element, and the token it emits, is one piece of logic.
 //
 //   The parser resolves what needs the neighbours: the Intra4x4PredMode
 //   and Intra8x8PredMode of 8.3.1.1 / 8.3.2.1 and the nC of 9.2.1 for
@@ -21,10 +27,10 @@
 //   macroblock to the left is in registers.
 //
 // What it reports instead
-//   An `ERROR` token (docs/h264-decoder.md §1.8) for anything outside
-//   Baseline-with-the-8x8-transform as this version decodes it: CABAC, B,
-//   SP and SI slices, FMO, interlace, chroma other than 4:2:0, bit depth
-//   other than 8, scaling matrices, pictures wider than `MAX_W_MBS`. And
+//   An `ERROR` token (docs/h264-decoder.md §1.8) for anything outside I
+//   and P slices of 4:2:0 8-bit frame pictures: B, SP and SI slices, FMO,
+//   interlace, chroma other than 4:2:0, bit depth other than 8, scaling
+//   matrices, pictures wider than `MAX_W_MBS`. And
 //   for a stream that breaks the syntax. Then it drops the NAL unit and
 //   carries on at the next one.
 //
@@ -154,7 +160,11 @@ module h264_parse #(
         S_IPRED     = 8'd129, S_CPM       = 8'd130, S_REF       = 8'd131,
         S_MVD       = 8'd132, S_CBP       = 8'd133, S_T8B       = 8'd134,
         S_CBPTOK    = 8'd135, S_QPD       = 8'd136, S_QPTOK     = 8'd137,
-        S_RES       = 8'd138, S_RESW      = 8'd139, S_RES2      = 8'd140;
+        S_RES       = 8'd138, S_RESW      = 8'd139, S_RES2      = 8'd140,
+        // CABAC: cabac_init_idc, and slice data with entropy_coding_mode_flag 1
+        S_SH_CII    = 8'd141, S_CB_ALIGN  = 8'd142, S_CB_INIT   = 8'd143,
+        S_CB_LOOP   = 8'd144, S_CB_SKIP   = 8'd145, S_CB_EOS    = 8'd146,
+        S_CB_RES    = 8'd147, S_CB_REINIT = 8'd148;
 
     // MB_TYPE kinds, docs/h264-decoder.md §1.4.
     localparam [4:0] K_INXN = 5'd0, K_I16 = 5'd1, K_PCM = 5'd2,
@@ -443,6 +453,7 @@ module h264_parse #(
     reg [15:0] mmco_x_q;
     reg [5:0]  sqp_q;
     reg [1:0]  dfi_q;
+    reg [1:0]  cii_q;            // cabac_init_idc
     reg [7:0]  fa_q, fb_q;
     reg [7:0]  err_code_q;
     reg [15:0] err_detail_q;
@@ -773,6 +784,11 @@ module h264_parse #(
     reg [1:0]  r_kind;
     reg [3:0]  r_cat;
     reg [3:0]  r_blk;
+    // CABAC codes an 8x8 block as one residual block of 64 (7.3.5.3.1),
+    // where CAVLC codes four of 16: category 7 at the first 4x4 index of
+    // each 8x8, and nothing at the other three.
+    wire       r_c8   = ap_cabac && t8_q && (res_q != 5'd0) && (res_q <= 5'd16);
+    wire       r_skip = r_c8 && (rblk[1:0] != 2'd0);
     always @* begin
         r_coded = 1'b0;
         r_cls   = 3'd0;
@@ -785,9 +801,11 @@ module h264_parse #(
             r_cat   = 4'd0;
             r_blk   = 4'd0;
         end else if (res_q <= 5'd16) begin
-            r_coded = cbp_q[rblk[3:2]];
+            r_coded = cbp_q[rblk[3:2]] && !r_skip;
             r_kind  = (kind_q == K_I16) ? 2'd1 : 2'd0;
-            r_cat   = (kind_q == K_I16) ? 4'd1 : 4'd2;
+            r_cat   = r_c8 ? 4'd7 : (kind_q == K_I16) ? 4'd1 : 4'd2;
+            if (r_c8)
+                r_blk = {2'd0, rblk[3:2]};
         end else if (res_q <= 5'd18) begin
             r_coded = (cbp_q[5:4] != 2'd0);
             r_cls   = 3'd4;
@@ -834,6 +852,57 @@ module h264_parse #(
         .cbp_valid(cbp_valid), .cbp_val(cbp_val)
     );
     wire cbp_ok = cbp_valid && (uev < 32'd48);
+    // CABAC decodes the pattern itself, not its me(v) code.
+    wire [5:0] cbp_new = ap_cabac ? uev[5:0] : cbp_val;
+
+    // ======================================================================
+    // CABAC (9.3): `h264_cabac` decodes a syntax element where a CAVLC
+    // slice reads one off the window
+    // ======================================================================
+    localparam [3:0] OP_INIT = 4'd0,  OP_SKIP = 4'd1,  OP_MBT = 4'd2,
+                     OP_SUB  = 4'd3,  OP_T8   = 4'd4,  OP_IPRED = 4'd5,
+                     OP_CPM  = 4'd6,  OP_REF  = 4'd7,  OP_MVD = 4'd8,
+                     OP_CBP  = 4'd9,  OP_QPD  = 4'd10, OP_EOS = 4'd11,
+                     OP_RES  = 4'd12, OP_PCMA = 4'd13, OP_PCM = 4'd14,
+                     OP_ENG  = 4'd15;
+    reg  [3:0]  cab_op;
+    always @* begin
+        case (st_q)
+        S_CB_INIT:    cab_op = OP_INIT;
+        S_CB_SKIP:    cab_op = OP_SKIP;
+        S_MB_TYPE:    cab_op = OP_MBT;
+        S_SUB:        cab_op = OP_SUB;
+        S_T8A, S_T8B: cab_op = OP_T8;
+        S_IPRED:      cab_op = OP_IPRED;
+        S_CPM:        cab_op = OP_CPM;
+        S_REF:        cab_op = OP_REF;
+        S_MVD:        cab_op = OP_MVD;
+        S_CBP:        cab_op = OP_CBP;
+        S_QPD:        cab_op = OP_QPD;
+        S_CB_EOS:     cab_op = OP_EOS;
+        S_CB_RES:     cab_op = OP_RES;
+        S_PCM_ALIGN:  cab_op = OP_PCMA;
+        S_PCM_DATA:   cab_op = OP_PCM;
+        default:      cab_op = OP_ENG;
+        endcase
+    end
+    wire        cab_req, cab_take, cab_done, cab_err, cab_short, cab_tok_we;
+    wire        cab_mb_begin, cab_mb_end;
+    wire [23:0] cab_val;
+    wire [31:0] cab_tok;
+    h264_cabac #(.MAX_W_MBS(MAX_W_MBS)) u_cab (
+        .clk(clk), .rst_n(rst_n),
+        .byte_in(win[31:24]), .byte_ok(avail[6:3] != 4'd0),
+        .nomore(at_end && (avail == 7'd0)), .take(cab_take),
+        .req(cab_req), .op(cab_op), .abort(st_q == S_ERR),
+        .mb_begin(cab_mb_begin), .mb_end(cab_mb_end),
+        .is_p(is_p), .slice_qp(sqp_q), .init_idc(cii_q),
+        .mbx(mbx_q), .avail_a(avail_a), .avail_b(avail_b),
+        .kind(kind_q), .part(part_q), .subp(subp_q), .comp(comp_q), .sub(sub_q),
+        .t8(t8_q), .cbp(cbp_q), .cpm(cpm_q), .rcat(rq_cat), .rblk(rq_blk),
+        .ofree(ofree), .done(cab_done), .val(cab_val), .err(cab_err),
+        .short(cab_short), .tok_we(cab_tok_we), .tok(cab_tok)
+    );
 
     // ======================================================================
     // mb_type, Tables 7-11 and 7-13
@@ -890,8 +959,10 @@ module h264_parse #(
     // ======================================================================
     // Per-state reads: what `consume` takes and whether the window is needed
     // ======================================================================
+    // RT_CAB: the element is `h264_cabac`'s to decode; the state's second
+    // phase follows its `done` instead of a latch of the window.
     localparam [2:0] RT_NONE = 3'd0, RT_UE = 3'd1, RT_U = 3'd2, RT_CAV = 3'd3,
-                     RT_SPEC = 3'd4;
+                     RT_SPEC = 3'd4, RT_CAB = 3'd5;
     reg [2:0] rt;
     reg [5:0] rn;       // bits, for RT_U and RT_SPEC
     reg       need_win;
@@ -903,8 +974,15 @@ module h264_parse #(
         need_more = 1'b0;
         case (st_q)
         S_DROP, S_ERR, S_LONG3, S_SH_ACT1, S_SH_ACT2, S_SH_ACT3, S_SH_ACT4,
-        S_SPS_STORE, S_PPS_STORE, S_SD_DIV, S_RES, S_RES2:
+        S_SPS_STORE, S_PPS_STORE, S_SD_DIV, S_RES, S_RES2, S_CB_LOOP:
             need_win = 1'b0;
+        S_CB_INIT, S_CB_SKIP, S_CB_EOS, S_CB_RES, S_CB_REINIT:
+            rt = RT_CAB;
+        S_CB_ALIGN:  begin rt = RT_SPEC; rn = {3'd0, 3'd0 - bitpos}; end
+        S_MB_TYPE, S_SUB, S_CPM, S_MVD, S_CBP, S_QPD:
+            rt = ap_cabac ? RT_CAB : RT_UE;
+        S_T8A, S_T8B:
+            begin rt = ap_cabac ? RT_CAB : RT_U; rn = 6'd1; end
         S_PPS_MORE, S_AFTER: begin
             need_win  = 1'b0;
             need_more = 1'b1;
@@ -917,7 +995,7 @@ module h264_parse #(
         S_SPS_MBAFF, S_SPS_D8, S_SPS_CROPF, S_SCL_FLAG,
         S_PPS_ENT, S_PPS_BFP, S_PPS_WP, S_PPS_DFC, S_PPS_CIP, S_PPS_RPC,
         S_PPS_T8, S_PPS_SCF, S_SH_OVR, S_RPLM_F, S_PWT_LF, S_PWT_CF,
-        S_DRPM_A, S_T8A, S_T8B:
+        S_DRPM_A:
             begin rt = RT_U; rn = 6'd1; end
         S_PPS_WB, S_DRPM_IDR:
             begin rt = RT_U; rn = 6'd2; end
@@ -931,16 +1009,17 @@ module h264_parse #(
         S_SH_FIRST, S_SH_TYPE, S_SH_PPS, S_SH_IDR, S_SH_DPB, S_SH_DP0, S_SH_DP1,
         S_SH_RPC, S_SH_L0, S_RPLM_IDC, S_RPLM_V, S_PWT_LD, S_PWT_CD, S_PWT_LW,
         S_PWT_LO, S_PWT_CW, S_PWT_CO, S_MMCO_OP, S_MMCO_X, S_MMCO_Y, S_SH_QPD,
-        S_SH_DFI, S_SH_FA, S_SH_FB,
-        S_SKIPRUN, S_MB_TYPE, S_SUB, S_CPM, S_MVD, S_CBP, S_QPD:
+        S_SH_DFI, S_SH_FA, S_SH_FB, S_SH_CII,
+        S_SKIPRUN:
             rt = RT_UE;
         S_REF:
             if (kind_q == K_P8R0 || l0_q == 4'd0) rt = RT_NONE;
+            else if (ap_cabac) rt = RT_CAB;
             else if (l0_q == 4'd1) begin rt = RT_U; rn = 6'd1; end
             else rt = RT_UE;
-        S_IPRED:     begin rt = RT_U; rn = w31_q ? 6'd1 : 6'd4; end
-        S_PCM_ALIGN: begin rt = RT_SPEC; rn = {3'd0, 3'd0 - bitpos}; end
-        S_PCM_DATA:  begin rt = RT_U; rn = 6'd24; end
+        S_IPRED:     begin rt = ap_cabac ? RT_CAB : RT_U; rn = w31_q ? 6'd1 : 6'd4; end
+        S_PCM_ALIGN: begin rt = ap_cabac ? RT_CAB : RT_SPEC; rn = {3'd0, 3'd0 - bitpos}; end
+        S_PCM_DATA:  begin rt = ap_cabac ? RT_CAB : RT_U; rn = 6'd24; end
         S_RESW:      rt = RT_CAV;
         default: ;
         endcase
@@ -959,7 +1038,11 @@ module h264_parse #(
     wire go = (st_q == S_DROP) ||
               (ofree && (ph_q ? !(cons_cav_q && cav_hold) : (!reads && (!need_more || more_ok))));
     // The first phase of a reading state: the window is there to decode.
-    wire latch = reads && !ph_q && win_ok;
+    wire is_cab = !resw_q && (rt == RT_CAB);
+    wire latch = reads && !ph_q && win_ok && !is_cab;
+    assign cab_req      = is_cab && !ph_q;
+    assign cab_mb_begin = go && (st_q == S_CB_LOOP);
+    assign cab_mb_end   = lb_we && ap_cabac;
     assign cav_go = resw_q && ofree && (ph_q ? !cav_hold : !cav_reads);
     assign cav_latch = latch && resw_q;
     assign cav_start = go && (st_q == S_RES2);
@@ -984,7 +1067,7 @@ module h264_parse #(
     // read that went past its end, and the state after it reports it. The
     // token that read's state emitted, if any, goes out first, from bits
     // that were not there.
-    wire overrun = short && (st_q != S_ERR) && (st_q != S_DROP) && (st_q != S_NAL);
+    wire overrun = (short || cab_short) && (st_q != S_ERR) && (st_q != S_DROP) && (st_q != S_NAL);
     reg        cons_cav_q;
     // Only a reading state's second phase consumes, so `consume` is a
     // function of registers and of the output slot: the bit reader's next
@@ -992,7 +1075,11 @@ module h264_parse #(
     // state machine's decode of its own state. Not gated by `overrun`: that
     // cycle fails the NAL unit, and the bits it takes are dropped with the
     // rest.
-    always @* consume = (ph_q && ofree && !(cons_cav_q && cav_hold)) ?
+    // In a CABAC slice's data the bytes go to `h264_cabac`, one at a time,
+    // on a signal that is a function of its registers; nothing else
+    // consumes then.
+    always @* consume = cab_take ? 6'd8 :
+                        (ph_q && ofree && !(cons_cav_q && cav_hold)) ?
                         (cons_cav_q ? cav_dlen : want_q) : 6'd0;
     // One cycle only: a second would throw away a header byte the first kept.
     assign drop = (st_q == S_DROP);
@@ -1003,6 +1090,10 @@ module h264_parse #(
     // ======================================================================
     // The machine
     // ======================================================================
+
+    // After dec_ref_pic_marking: cabac_init_idc, which only P and B slices
+    // of a CABAC picture carry (7.3.3), then slice_qp_delta.
+    wire [7:0] s_qpd = (ap_cabac && is_p) ? S_SH_CII : S_SH_QPD;
 
     // Reports `code` with `detail` and abandons the NAL unit.
     task fail;
@@ -1063,7 +1154,7 @@ module h264_parse #(
             if (nri_q != 2'd0)
                 st_q <= idr_q ? S_DRPM_IDR : S_DRPM_A;
             else
-                st_q <= S_SH_QPD;
+                st_q <= s_qpd;
         end
     endtask
 
@@ -1130,7 +1221,7 @@ module h264_parse #(
             poc1_q <= 24'd0; l0_q <= 4'd0; rplm_cnt_unused <= 5'd0;
             pwt_i_q <= 5'd0; pwt_j_q <= 1'b0; pwt_w_q <= 8'd0;
             mmco_op_q <= 3'd0; mmco_x_q <= 16'd0;
-            sqp_q <= 6'd26; dfi_q <= 2'd0; fa_q <= 8'd0; fb_q <= 8'd0;
+            sqp_q <= 6'd26; dfi_q <= 2'd0; cii_q <= 2'd0; fa_q <= 8'd0; fb_q <= 8'd0;
             err_code_q <= 8'd0; err_detail_q <= 16'd0;
             mbx_q <= 7'd0; mby_q <= 12'd0; addr_q <= 16'd0; rem_q <= 16'd0;
             cnt_q <= 8'd0; pic_done_q <= 1'b0; in_skip_q <= 1'b0; skip_q <= 16'd0;
@@ -1169,11 +1260,27 @@ module h264_parse #(
                 wrem_q  <= win[30:28];
                 ph_q    <= 1'b1;
             end
+            // A CABAC element arrives the way a latch of the window does.
+            if (cab_done) begin
+                uev     <= {8'd0, cab_val};
+                sev     <= {{15{cab_val[16]}}, cab_val[16:0]};
+                uval    <= {8'd0, cab_val};
+                w31_q   <= cab_val[3];
+                wrem_q  <= cab_val[2:0];
+                mpred_q <= mpred;
+                want_q  <= 6'd0;
+                cons_cav_q <= 1'b0;
+                ph_q    <= 1'b1;
+            end
             if (go)
                 ph_q <= 1'b0;
+            if (cab_tok_we)
+                emit(cab_tok[31:24], cab_tok[23:0]);
 
             if (overrun) begin
                 fail(E_SHORT, addr_q);
+            end else if (cab_err) begin
+                fail(E_SYNTAX, addr_q);
             end else if (go && rt == RT_UE && ue_long) begin
                 // A code too long for the window: two cycles more.
                 ret_q <= st_q;
@@ -1500,7 +1607,7 @@ module h264_parse #(
                         fail(E_PPS, 16'd0);
                     else if (ap_bad)
                         fail(E_PPS, 16'd0);
-                    else if (ap_cabac || ap_scal || sps_rd_q[SPSW-2] ||
+                    else if (ap_scal || sps_rd_q[SPSW-2] ||
                              (stype_q != 3'd0 && stype_q != 3'd2))
                         fail(E_UNSUP, 16'd0);
                     else
@@ -1509,6 +1616,7 @@ module h264_parse #(
                 S_SH_FN: begin
                     fn_q   <= uval[15:0];
                     npoc_q <= 2'd0;
+                    cii_q  <= 2'd0;
                     if (idr_q) st_q <= S_SH_IDR;
                     else if (a_poct == 2'd0) st_q <= S_SH_POCL;
                     else if (a_poct == 2'd1 && !a_dpoaz) st_q <= S_SH_DP0;
@@ -1654,16 +1762,16 @@ module h264_parse #(
                 end
                 S_DRPM_IDR: begin
                     emit(8'h0E, {21'd0, uval[1:0], 1'b0});
-                    st_q <= S_SH_QPD;
+                    st_q <= s_qpd;
                 end
                 S_DRPM_A: begin
                     emit(8'h0E, {23'd0, uval[0]});
-                    st_q <= uval[0] ? S_MMCO_OP : S_SH_QPD;
+                    st_q <= uval[0] ? S_MMCO_OP : s_qpd;
                 end
                 S_MMCO_OP: begin
                     mmco_op_q <= uev[2:0];
                     mmco_x_q  <= 16'd0;
-                    if (uev == 32'd0) st_q <= S_SH_QPD;
+                    if (uev == 32'd0) st_q <= s_qpd;
                     else if (uev > 32'd6) fail(E_SYNTAX, 16'd0);
                     else if (uev <= 32'd3) st_q <= S_MMCO_X;
                     else if (uev == 32'd5) emit(8'h0F, {3'd5, 21'd0});
@@ -1684,6 +1792,10 @@ module h264_parse #(
                         emit(8'h0F, {mmco_op_q, uev[4:0], mmco_x_q});
                         st_q <= S_MMCO_OP;
                     end
+                end
+                S_SH_CII: begin
+                    cii_q <= uev[1:0];
+                    if (uev > 32'd2) fail(E_SYNTAX, 16'd0); else st_q <= S_SH_QPD;
                 end
                 S_SH_QPD: begin
                     // SliceQPY = 26 + pic_init_qp_minus26 + slice_qp_delta.
@@ -1721,7 +1833,7 @@ module h264_parse #(
                     st_q <= S_E_DBLK;
                 end
                 S_E_DBLK: begin
-                    emit(8'h04, {dfi_q, 6'd0, fa_q, fb_q});
+                    emit(8'h04, {dfi_q, 1'b0, cii_q, 3'd0, fa_q, fb_q});
                     qp_q   <= sqp_q;
                     rem_q  <= first_q;
                     mby_q  <= 12'd0;
@@ -1738,8 +1850,31 @@ module h264_parse #(
                         mby_q <= mby_q + 12'd1;
                     end else begin
                         mbx_q <= rem_q[6:0];
-                        st_q  <= S_SD_LOOP;
+                        st_q  <= ap_cabac ? S_CB_ALIGN : S_SD_LOOP;
                     end
+                end
+
+                // ---------------------------------------------------------
+                // Slice data, 7.3.4, with CABAC: cabac_alignment_one_bit,
+                // the initialisation of 9.3.1, then per macroblock an
+                // mb_skip_flag (P), the macroblock and end_of_slice_flag.
+                S_CB_ALIGN:
+                    st_q <= S_CB_INIT;
+                S_CB_INIT:
+                    st_q <= S_CB_LOOP;
+                S_CB_LOOP:
+                    st_q <= is_p ? S_CB_SKIP : S_MB_START;
+                S_CB_SKIP: begin
+                    skip_q <= 16'd1;
+                    st_q   <= uval[0] ? S_SK_START : S_MB_START;
+                end
+                S_CB_EOS:
+                    st_q <= uval[0] ? S_SLICE_END : S_CB_LOOP;
+                S_CB_REINIT:
+                    st_q <= S_MB_END;
+                S_CB_RES: begin
+                    res_q <= res_q + 5'd1;
+                    st_q  <= S_RES;
                 end
 
                 // ---------------------------------------------------------
@@ -1796,6 +1931,10 @@ module h264_parse #(
                     end else begin
                         ret_q <= S_SD_LOOP;
                         st_q  <= S_AFTER;
+                    end
+                    if (ap_cabac) begin
+                        in_skip_q <= 1'b0;
+                        st_q      <= S_CB_EOS;
                     end
                 end
                 S_AFTER:
@@ -1856,7 +1995,8 @@ module h264_parse #(
                     pcm_q <= pcm_q + 7'd1;
                     if (pcm_q == 7'd127) begin
                         clear_mb(5'd16);
-                        st_q <= S_MB_END;
+                        // 9.3.1.2: the engine starts again after the samples.
+                        st_q <= ap_cabac ? S_CB_REINIT : S_MB_END;
                     end
                 end
                 S_SUB: begin
@@ -1897,10 +2037,11 @@ module h264_parse #(
                 S_REF: begin
                     // ref_idx_l0, te(v) with range num_ref_idx_l0_active_minus1;
                     // emitted even when inferred to be 0.
-                    if (rt == RT_UE && uev > {28'd0, l0_q}) fail(E_SYNTAX, addr_q);
+                    if ((rt == RT_UE || rt == RT_CAB) && uev > {28'd0, l0_q}) fail(E_SYNTAX, addr_q);
                     else begin
                         emit(8'h18, {1'b0, part_q, 16'd0,
-                                     (rt == RT_UE) ? uev[4:0] : (rt == RT_U) ? {4'd0, !uval[0]} : 5'd0});
+                                     (rt == RT_UE || rt == RT_CAB) ? uev[4:0] :
+                                     (rt == RT_U) ? {4'd0, !uval[0]} : 5'd0});
                         part_q <= part_q + 2'd1;
                         if (part_q == nparts_m1) begin
                             part_q <= 2'd0;
@@ -1926,9 +2067,9 @@ module h264_parse #(
                     end
                 end
                 S_CBP: begin
-                    cbp_q <= cbp_val;
-                    if (!cbp_ok) fail(E_SYNTAX, addr_q);
-                    else if (cbp_val[3:0] != 4'd0 && ap_t8 && kind_q != K_INXN &&
+                    cbp_q <= cbp_new;
+                    if (!cbp_ok && !ap_cabac) fail(E_SYNTAX, addr_q);
+                    else if (cbp_new[3:0] != 4'd0 && ap_t8 && kind_q != K_INXN &&
                              !((kind_q == K_P8 || kind_q == K_P8R0) && sub_q != 8'd0))
                         st_q <= S_T8B;
                     else
@@ -1963,7 +2104,7 @@ module h264_parse #(
                         rq_kind <= r_kind;
                         rq_cat  <= r_cat;
                         rq_blk  <= r_blk;
-                        st_q    <= S_RES2;
+                        st_q    <= ap_cabac ? S_CB_RES : S_RES2;
                     end else
                         res_q <= res_q + 5'd1;
                 end

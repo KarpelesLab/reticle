@@ -14,18 +14,34 @@ them.
 | `h264_bits` | the bit reader: a registered 32-bit window over an eight-byte ring, any number of bits consumed a cycle, `more_rbsp_data()` |
 | `h264_cavlc` | one `residual_block_cavlc()` (7.3.5.3.2, 9.2) into `COEF_BLK` and `COEF` tokens |
 | `h264_vlc` | the CAVLC tables and the coded_block_pattern mapping as decoders, **generated** by `tools/gen_vlc.py` from `testdata/ip/h264_parse_vlc_tables.txt` |
+| `h264_cabac` | CABAC (9.3): the arithmetic decoding engine, the context memory and its initialisation, every binarisation of the macroblock layer, the neighbour-dependent context increments, and `residual_block_cabac()` into `COEF_BLK` and `COEF` tokens |
+| `h264_cabac_tables.v` | Tables 9-12 to 9-33 (m and n), 9-44 (rangeTabLPS), 9-45 (state transitions) and the residual context offsets of 9-34, 9-40 and 9-43, **generated** by `tools/gen_cabac.py` from the tables the software model decodes with |
 
 ## What it decodes, and what it reports instead
 
-Decoded: CAVLC I and P slices of 4:2:0 8-bit frame pictures, which is
-Baseline plus the parts of Main and High that CAVLC streams use — the 8x8
-transform (`transform_size_8x8_flag`, Intra_8x8 modes), explicit weighted
-prediction tables, multiple reference frames with list modification, and
-adaptive reference marking. Every sequence and picture parameter set is
-stored by id (32 SPS, 256 PPS) and the one a slice names is activated.
+Decoded: I and P slices of 4:2:0 8-bit frame pictures, **with CAVLC or
+CABAC**, which is Baseline and the parts of Main and High that do not need
+B slices — the 8x8 transform (`transform_size_8x8_flag`, Intra_8x8 modes,
+and with CABAC the 8x8 residual block), explicit weighted prediction
+tables, multiple reference frames with list modification, and adaptive
+reference marking. Every sequence and picture parameter set is stored by
+id (32 SPS, 256 PPS) and the one a slice names is activated, so a stream
+may change entropy coder from picture to picture.
+
+Under CABAC that is the whole of 9.3 for these slices: the context
+variables from SliceQPY and cabac_init_idc, mb_skip_flag, mb_type,
+sub_mb_type, the intra prediction mode flags, intra_chroma_pred_mode,
+ref_idx, mvd, coded_block_pattern, transform_size_8x8_flag, mb_qp_delta,
+end_of_slice_flag, coded_block_flag, the significance maps and levels of
+ctxBlockCat 0 to 5, and I_PCM with its alignment and the engine starting
+again (9.3.1.2). The tokens are the ones CAVLC gives, in the same order,
+with one difference that the syntax makes: an 8x8 block is one category-7
+`COEF_BLK` of up to 64 coefficients, where CAVLC's is four category-2
+blocks of 16 (docs/h264-decoder.md §1.6).
 
 Reported with an `ERROR` token and the NAL unit dropped
-(docs/h264-decoder.md §1.8): CABAC, B, SP and SI slices, slice groups (FMO),
+(docs/h264-decoder.md §1.8): B slices (with either coder: no stage after
+this one can use them yet), SP and SI slices, slice groups (FMO),
 interlace, chroma other than 4:2:0, bit depth other than 8, lossless
 (`qpprime_y_zero_transform_bypass_flag`), scaling matrices, a picture wider
 than `MAX_W_MBS` (128 macroblocks, 2048 samples), a `level_prefix` above
@@ -45,10 +61,14 @@ prediction, and everything after the residual.
 |---|---|---|
 | the table transcription: every VLC prefix-free, Kraft sums as each table's shape implies, cbp columns permutations of 0..47 | `the_vlc_transcription_is_a_set_of_prefix_codes` | `h264_parse_vlc_tables.txt` |
 | `h264_vlc` decodes every code of that transcription, under five paddings | `h264_vlc_decodes_every_code_of_the_tables` | the same |
-| every macroblock's class and QPY are what ffmpeg's decoder reports, picture for picture, and the token grammar holds | `h264_parse_agrees_with_ffmpeg_on_every_macroblock` | six streams, below |
-| the same tokens under random backpressure on both sides | `h264_parse_holds_a_stream_under_backpressure` | the smallest |
-| a slice cut short is one `ERROR` code 6 and costs only its own picture; 40 single-bit corruptions of slice data never stop the parser or lose the last picture's end | `h264_parse_reports_truncation_and_survives_corruption` | `tiny` |
-| token for token against the software model's dumps | `h264_parse_matches_the_models_token_dumps` | the four committed `h264_tokens_*.txt`: 6 279 tokens |
+| every macroblock's class and QPY are what ffmpeg's decoder reports, picture for picture, and the token grammar holds | `h264_parse_agrees_with_ffmpeg_on_every_macroblock` | eight streams, below: six CAVLC, two CABAC |
+| the same tokens under random backpressure on both sides | `h264_parse_holds_a_stream_under_backpressure` | the smallest CAVLC corpus and the smallest CABAC one |
+| a slice cut short is one `ERROR` code 6 and costs only its own picture; 40 single-bit corruptions of slice data never stop the parser or lose the last picture's end | `h264_parse_reports_truncation_and_survives_corruption` | `tiny` (CAVLC) and `cabac` |
+| token for token against the software model's dumps | `h264_parse_matches_the_models_token_dumps` | the fourteen committed `h264_tokens_*.txt`: 39 628 tokens, 33 349 of them from ten CABAC dumps |
+| CABAC I and P slices are decoded and B slices refused, one `ERROR` code 4 each and nothing else | `h264_parse_decodes_cabac_and_refuses_b_slices` | `testdata/ip/h264/high_8x8_64x48.264` |
+| three deliberate faults in `h264_cabac.v` each fail the model comparison | `a_wrong_cabac_context_or_sign_is_caught` | `h264_tokens_cabac_aq_64x48.txt` |
+| the generated tables are the generator's output, and the CABAC dumps the model's | `the_cabac_tables_are_what_the_generator_writes`, `the_cabac_token_dumps_are_what_the_model_writes` | need `python3`; skip, saying so, without it |
+| every stream of `testdata/ip/h264/` whole, against the model run there and then | `h264_parse_matches_the_model_on_whole_streams` (`#[ignore]`d: minutes) | run once on this RTL: 40 streams matched whole, 178 937 tokens, eleven of them CABAC (62 783 tokens); the six with B slices and the two with scaling matrices refused with code 4 and nothing else. And the 720p stream of *Throughput*, which is not committed: 178 770 tokens, matched |
 
 **The truncation test found two faults** that every valid stream had
 missed, both in how a failure is left behind. A NAL unit that ended inside
@@ -60,8 +80,10 @@ latched window. The first P slice after the cut then parsed one macroblock
 past the end of its picture. `h264_cavlc` now has an `abort`, and a
 failure clears the phase.
 
-The six structural corpora (`testdata/ip/h264_parse_*.txt`, each the stream
-in hex and ffmpeg's `-debug mb_type` and `-debug qp` maps):
+The eight structural corpora (`testdata/ip/h264_parse_*.txt`, each the stream
+in hex and ffmpeg's `-debug mb_type` and `-debug qp` maps; the two CABAC
+ones were made with ffmpeg 9.0.1, whose maps carry a row and a column of
+coordinates that 6.1.1's did not, which `make_corpus.py` now takes off):
 
 | corpus | made by | what it exercises |
 |---|---|---|
@@ -70,6 +92,8 @@ in hex and ffmpeg's `-debug mb_type` and `-debug qp` maps):
 | `lowqp` | libx264 Baseline, QP 1, intra | large levels, the level_prefix escapes (levels to 739) |
 | `openh264` | libopenh264, 128x96, 6 pictures | a second encoder; POC lsb, reference list modification |
 | `high8x8` | libx264 High with CAVLC, 8x8 transform, weighted prediction, 2 references | `transform_size_8x8_flag`, `PWT_DENOM`/`PWT`, `RPLM` |
+| `cabac` | libx264 Main, 64x48, 3 pictures: `tiny`'s pictures with CABAC | CABAC I_NxN, I_16x16, P_L0_16x16, P_Skip |
+| `cabac8x8` | libx264 High with CABAC, 128x96, 3 pictures, 8x8 transform, weighted prediction, 2 references, all partitions | every P partition shape under CABAC, `transform_size_8x8_flag` and the 8x8 residual block, ref_idx |
 | `pcm` | `tools/make_pcm.py`, by hand from the syntax tables | I_PCM in I and P slices (with emulation prevention in the samples), an I_16x16 whose nC comes from an I_PCM neighbour, MMCO, deblocking offsets, pic_order_cnt_type 1, and Exp-Golomb codes of 33 to 37 bits (idr_pic_id 65535, offset_for_non_ref_pic -100000, delta_pic_order_cnt 70000), which take the two-state long path |
 
 **What the ffmpeg comparison would and would not catch.** ffmpeg prints a
@@ -88,6 +112,74 @@ predecessor's, and that is what `MB_QP` carries. ffmpeg's own map agrees:
 the macroblock after an I_PCM one continues from the predecessor's QPY, not
 from 0.
 
+**What each check would and would not catch under CABAC.** An arithmetic
+decoder has one failure mode the CAVLC path lacks: every bin after a wrong
+one is noise. So a wrong context index, a context state off by one, a
+range table entry or a renormalisation off by a bit all end the same way,
+in an `ERROR` or in macroblocks ffmpeg does not report, and **the ffmpeg
+comparison catches them** as surely as the model does. What only the model
+catches is what is decoded right and used wrong: a level's or an mvd's
+sign (bypass bins, which change no later context), a scan position, the
+block index of a `COEF_BLK`, a resolved intra mode.
+`a_wrong_cabac_context_or_sign_is_caught` puts three faults into
+`h264_cabac.v`, one at a time, and runs the first two pictures of
+`cabac_aq_64x48` (1 941 tokens):
+
+| fault | the model comparison | macroblock kinds and QPY alone (what ffmpeg prints) |
+|---|---|---|
+| coded_block_flag's ctxIdxInc with the two neighbours' weights swapped | fails at token 35 | differ too |
+| mb_skip_flag's ctxIdxInc counting skipped neighbours for unskipped | fails at token 1 207, in the P picture | differ too |
+| a level's sign inverted | fails at token 31 | **still agree** |
+
+The test asserts each row, so it also pins which faults the weaker check
+is blind to. It is three faults, not a survey: it shows the comparison has
+teeth, and nothing about faults it does not inject.
+
+What the ten CABAC dumps reach: every syntax element of I and P
+macroblocks, every partition shape, both transforms, Intra_8x8, I_PCM
+(first, middle and last of a slice, and as the neighbour of Intra_4x4 and
+P macroblocks), three slices a picture, a picture seventeen macroblocks
+wide, cabac_init_idc 0, 1 and 2, ref_idx 0 to 3, levels to 672 (QP 1:
+nine bits into the Exp-Golomb escape) and an mvd of 40 (into its
+escape). What they do not: a ref_idx above 3, a level beyond 672 or an
+mvd beyond 40, a slice that starts in the middle of a macroblock row (the
+three-slice stream's start at rows), and a picture wider than seventeen
+macroblocks. That last is covered outside the gate: the 720p stream of
+*Throughput*, eighty macroblocks wide, was run once through the ignored
+whole-stream test and its 178 770 tokens are the model's. It is 54 KB and
+its dump would be megabytes, so neither is committed.
+
+**A corrupted arithmetic stream is bounded, not detected.** The same
+single-bit corruptions that CAVLC reports 28 times in 40 on `tiny`, CABAC
+reports 38 times in 40 on `cabac`, usually far from the bit that was
+flipped; the other two decode to the end of their slice as a valid stream
+of the wrong picture. Nothing in CABAC says where it went wrong. What ends
+a damaged slice is that every binarisation has a longest form (a unary
+ref_idx past 31, an mb_qp_delta past 62 and an escape past 15 bits are
+`ERROR` code 5), every macroblock a fixed number of elements, the picture
+a last macroblock, and the NAL unit a last bit (code 6): the test gives
+the parser 400 cycles a byte and fails if it has not finished.
+
+**Found by these checks, and where.** The first CABAC stream with a
+nonzero cabac_init_idc failed the model comparison at a `SLICE_HDR`: the
+model's dumps carried cabac_init_idc and direct_spatial_mv_pred_flag in
+bits of `SLICE_HDR` that docs/h264-decoder.md §1.2 leaves zero, and not in
+`SLICE_DBLK` where it puts them. No committed dump had shown it, because
+all four were CAVLC I and P. The dumps now follow the document. And the
+document said CABAC's `COEF` tokens would come in ascending scan position;
+they come in descending order, because the levels are coded from the last
+coefficient down (7.3.5.3.3), which the model already had right. Neither
+was a fault in the RTL. The RTL matched every CABAC dump the first time it
+simulated, which is worth saying because it is the less convincing
+outcome: a comparison that has never failed has not shown it can. The
+fault test above is why it is believed.
+
+`tools/h264_craft.py` grew an arithmetic *encoder* (9.3.4) to write
+`craft_cabac_pcm`, since libx264 writes no I_PCM. That is the same reader
+of the Recommendation as the decoder here, so its agreement with this
+parser would prove little; what it is checked by is ffmpeg, which decodes
+the stream to the pictures the model does.
+
 **Against the software model, token for token.** `tools/h264_model.py`
 was written by another agent from the same Recommendation, without this
 parser's source, and is checked byte for byte against ffmpeg's decoded
@@ -98,8 +190,10 @@ committed because it is the model's whole corpus: every stream in
 including crops, MMCOs under all three POC types, constrained intra, four
 references, slices, Intra_8x8 and High CAVLC — and the six structural
 corpora above, dumped by the model, 48 136 tokens. The two streams of the
-sweep that did not match are CABAC, and the parser reports them with
-`ERROR` code 4 as it should.
+sweep that did not match were CABAC, which the parser then reported with
+`ERROR` code 4. *That was before CABAC was written; the sweep is a test
+now, `h264_parse_matches_the_model_on_whole_streams`, and the table above
+has what it found the last time it was run.*
 
 One difference was found and settled on the model's side of the format:
 `MB_TYPE`'s partition prediction bits for P_8x8 and P_8x8ref0 are 0, since
@@ -112,44 +206,6 @@ check. It found two bugs, both in the Python: dcPredModePredictedFlag taken
 per macroblock instead of per block, and a picture's end missed when its
 last macroblocks are a skip run.
 
-**The truncation test found two faults** that every valid stream had
-missed, both in how a failure is left behind. A NAL unit that ended inside
-a residual block left `h264_cavlc` in the middle of that block, so the next
-slice's first block was decoded by a machine already half way through
-another; and a failure that landed between a state's two phases left the
-second phase armed, so the next NAL unit's header was taken from the old
-latched window. The first P slice after the cut then parsed one macroblock
-past the end of its picture. `h264_cavlc` now has an `abort`, and a
-failure clears the phase.
-
-The six structural corpora (`testdata/ip/h264_parse_*.txt`, each the stream
-in hex and ffmpeg's `-debug mb_type` and `-debug qp` maps):
-
-| corpus | made by | what it exercises |
-|---|---|---|
-| `tiny` | libx264 Baseline, 64x48, 3 pictures | I_NxN, I_16x16, P_L0_16x16, P_Skip |
-| `slices` | libx264 Baseline, 176x144, 5 pictures, 3 slices, 3 references, all partitions | slices, every P partition shape and sub-macroblock type, ref_idx te(v) |
-| `lowqp` | libx264 Baseline, QP 1, intra | large levels, the level_prefix escapes (levels to 739) |
-| `openh264` | libopenh264, 128x96, 6 pictures | a second encoder; POC lsb, reference list modification |
-| `high8x8` | libx264 High with CAVLC, 8x8 transform, weighted prediction, 2 references | `transform_size_8x8_flag`, `PWT_DENOM`/`PWT`, `RPLM` |
-| `pcm` | `tools/make_pcm.py`, by hand from the syntax tables | I_PCM in I and P slices (with emulation prevention in the samples), an I_16x16 whose nC comes from an I_PCM neighbour, MMCO, deblocking offsets, pic_order_cnt_type 1, and Exp-Golomb codes of 33 to 37 bits (idr_pic_id 65535, offset_for_non_ref_pic -100000, delta_pic_order_cnt 70000), which take the two-state long path |
-
-**What the ffmpeg comparison would and would not catch.** ffmpeg prints a
-class and a QPY per macroblock, so a wrong coefficient, a wrong intra mode or
-a wrong motion vector difference is invisible to it — **unless** it changes
-how many bits are read, and in CAVLC almost every mistake does: the next
-element is then read from the wrong place and the stream leaves the rails
-within a macroblock or two, which is a class or QP mismatch or an `ERROR`.
-A wrong level *sign*, a wrong scan position or a wrong resolved intra mode
-reads the same bits, and only the model's token dumps can catch it.
-
-One ffmpeg number is not compared: the QPY of an I_PCM macroblock. ffmpeg
-prints 0, which is the qP deblocking uses for one (8.7.2.2); 7.4.5 infers
-mb_qp_delta = 0 for every macroblock without one, so its QPY is its
-predecessor's, and that is what `MB_QP` carries. ffmpeg's own map agrees:
-the macroblock after an I_PCM one continues from the predecessor's QPY, not
-from 0.
-
 **Checked a second way, and why that is weaker than it sounds.** During
 development a second implementation of the token format was written in
 Python from the same syntax tables, and the RTL's output matches it token
@@ -160,6 +216,75 @@ macroblocks are a skip run. But it is the same reader of the same
 specification, so where both are wrong in the same way it agrees; it is not
 committed, and it is not the model. The model's dumps are the independent
 check, and until they land the claim is the ffmpeg one above.
+
+## CABAC
+
+`h264_cabac` is a second decoder of syntax elements beside the bit window.
+The parser's macroblock states are shared: where a CAVLC slice reads an
+element off the window, a CABAC slice asks `h264_cabac` for it and gets
+back the same number (mb_type as Table 7-11 or 7-13 numbers it,
+coded_block_pattern as the pattern), so what a state does with the element
+and the token it emits are written once. Only the slice data loop
+(mb_skip_flag and end_of_slice_flag in place of mb_skip_run and
+more_rbsp_data()) and the walk over an 8x8 block's residual differ.
+
+**Two cycles a bin: 0.5 bins a cycle at best, 0.37 to 0.49 measured.** A
+bin is asked for on one cycle and decoded on the next. In the first the
+machine acts on the bin before it, decides which bin is next and puts its
+ctxIdx on the context memory's address; in the second the context is
+there and the engine does 9.3.3.2: rangeTabLPS, the comparison, the new
+range, the context's next state. The decision of what to decode and the
+arithmetic of decoding it are never in one cycle. Bypass and terminate
+bins take the same two cycles: they need no context, but which bin comes
+next still hangs on their value. One bin a cycle would need the next
+context read before this bin's value is known, for both values; it was
+not attempted.
+
+codIOffset is 9 bits, as 9.3.1.2 has it, so the engine never holds bits
+the Recommendation has not read: I_PCM finds its alignment where 7.3.5
+says, and the bit reader's own end-of-NAL bookkeeping stays true. The bits
+come through a 24-bit buffer filled a byte a cycle.
+
+**The contexts are a block RAM**, 512 entries of {pStateIdx, valMPS}, of
+which a frame picture's slices use 314: ctxIdx 0 to 276 and 399 to 435
+(the rest are the field-coded and 4:4:4 contexts). **A slice start costs
+325 to 332 cycles**, measured from the last header token to the first
+macroblock's: 314 contexts at one a cycle through a four-stage pipeline —
+m and n from a generated ROM of 4 x 512 entries (cabac_init_idc 0, 1, 2
+and the I column), m x SliceQPY as six shifted adds (no multiplier
+block), the clip of 9.3.1.1, the write — then the 9 bits of the engine.
+At a slice a picture and 30 pictures a second that is 10 000 cycles of
+the second's 100 million; a stream of many small slices pays it each
+time, and 1 000 slices a second would be a third of a percent. It is not
+interleaved with the first macroblock because nothing is short of those
+cycles.
+
+**The neighbours** a ctxIdxInc looks at are, for the macroblock to the
+left, registers, and for the one above a second line buffer of 71 bits a
+macroblock column (block RAM, beside the CAVLC one of 57): mb_skip_flag,
+whether it is I_NxN, whether intra_chroma_pred_mode is nonzero,
+coded_block_pattern, transform_size_8x8_flag, ref_idx > 0 per 8x8, the two
+absolute mvd components per 4x4 of its bottom row, and its edge blocks'
+coded_block_flags. Each is stored in the form 9.3.3.1.1 gives a skipped,
+I_PCM or inter neighbour, so only availability is decided at use. The mvd
+magnitudes are kept in 6 bits, saturating at 63: 9.3.3.1.1.7 only compares
+the sum of two with 3 and with 32.
+
+**The tables are generated.** `tools/gen_cabac.py` imports
+`tools/h264_cabac_tables.py` and `tools/h264_model.py` — the tables the
+model decodes with — and writes `rtl/h264_cabac_tables.v`: the m and n ROM,
+rangeTabLPS with the renormalisation shift each entry implies, the two
+state transition tables, and the residual context offsets and 8x8 maps of
+Tables 9-34, 9-40 and 9-43. A test regenerates it and compares.
+
+**Where B slices go.** The ROM already holds every cabac_init_idc column
+for ctxIdx 0 to 276, B's contexts among them (mb_skip_flag at 24, mb_type
+at 27, sub_mb_type at 36), the context offsets are named constants with
+B's beside P's, and the mb_type and sub_mb_type states say where B's
+binarisations start. What is missing is those binarisations (Table 9-37),
+a second copy of the ref_idx and mvd neighbour state for list 1, the
+B_Skip and B_Direct rules of the ctxIdxInc — and behind the parser,
+everything that would use the result.
 
 ## Throughput
 
@@ -196,27 +321,144 @@ Skipped macroblocks cost 5 cycles, one a token. An intra macroblock is
 dominated by its residual: about five cycles a coefficient (h264_cavlc.v's
 header counts them).
 
+Those rows are CAVLC, and they are to the cycle what they were before
+CABAC was added. With CABAC the same test also counts bins (`u_cab.d_exec`):
+
+| stream | bytes | MBs | cycles / MB | cycles / byte | bins / byte | cycles / bin |
+|---|---|---|---|---|---|---|
+| `cabac` (`tiny`'s pictures) | 568 | 36 | 367 | 23.3 | 8.4 | 2.55 |
+| `cabac8x8` | 3 283 | 144 | 527 | 23.1 | 9.7 | 2.35 |
+| `cabac_p_64x48`, 3 pictures | 2 098 | 36 | 1 324 | 22.7 | 9.5 | 2.33 |
+| `i8_cabac_128x96`, 1 picture | 3 143 | 48 | 1 415 | 21.6 | 9.5 | 2.25 |
+| `cabac_i_qp1`, 1 picture (QP 1, intra) | 3 188 | 6 | 18 301 | 34.4 | 17.0 | 2.03 |
+| `craft_cabac_pcm` | 3 582 | 24 | 389 | 2.6 | 0.1 | — |
+| 720p, libx264 Main 4 Mbit/s, 3 pictures (not committed) | 53 617 | 10 800 | **150** | 30.3 | 11.1 | 2.73 |
+
+**Half a bin a cycle is the ceiling, and 0.37 to 0.49 is what is
+measured**: two cycles a bin, and around them the cycles that are not
+bins — a request and its answer for each syntax element, one for each
+residual block's `COEF_BLK`, a token a cycle for a skipped macroblock
+(16 cycles, where CAVLC's is 5: its mb_skip_flag and end_of_slice_flag
+are two bins of five cycles each). Those come to 40 to 230 cycles a
+macroblock on these streams, and 280 where I_PCM's 128 tokens are among
+them.
+
+The 720p row is the one that answers the system's question: **150 cycles a
+macroblock of the 925 that 720p30 at 100 MHz allows, six times inside**,
+where the CAVLC stream of the same kind is thirteen times inside. That is
+measured, on one stream, at 4 Mbit/s, whose tokens are the model's. It
+counts cycles, and *Timing* says they are not yet 10 ns each.
+
+**The worst case the level allows is not bounded here, and the margin to
+it is thin.** What CABAC costs is bins, not bits, and a byte holds more
+bins the better the contexts predict: 8 to 11 on ordinary streams, 17 at
+QP 1 where nearly every significance flag is a foregone conclusion. So the
+parser spends 21 to 34 cycles a byte against CAVLC's 7 to 10, and 100 MHz
+is 23 to 37 Mbit/s sustained. Level 3.1 caps the stream at 14 Mbit/s for
+Main and 17.5 for High, which leaves a factor of 1.3 to 2.6 on these
+measurements — against CAVLC's five to six — and less on a stream with
+more bins to the byte than any here. The Recommendation limits that: as
+remembered, 7.4.2.10 holds a picture's bins to 32/3 a byte plus 96 a
+macroblock, which would put Level 3.1's worst second at 29 million bins
+(Main) or 34 million (High), 58 to 91 million cycles at the 2.0 to 2.7
+measured, inside 100 million. **That clause is quoted from memory and was
+not re-read, and one stream here breaks it as quoted**: `cabac_i_qp1` has
+54 061 bins in 3 188 bytes of six macroblocks, half as many again. Either
+the quotation is wrong or libx264 does not pad such a picture; until one
+of the two is settled the bound is a reading, not a result.
+
+A single large picture is beyond one frame time, as with CAVLC and more
+so: at 23 to 30 cycles a byte a 100 KB picture takes 0.7 to 0.9 of a
+frame time and one of 440 KB, the size of CAVLC's stress case, would take
+three to four. That was computed, not measured: the 720p noise picture
+was not run with CABAC. The decoder around the parser has to be elastic
+by that much, in coded bytes before it or tokens after it, or drop to a
+lower frame rate through such a picture.
+
+What would move the ceiling is one bin a cycle, which needs the next
+bin's context read for both values of this one, or bypass bins taken
+several at a time, which is where a QP 1 stream spends itself. Neither
+was tried: the two-cycle engine is already at the clock (*Timing*).
+
 ## Timing
 
-**9.10 to 9.37 ns routed at speed grade 2, on all three placement seeds
-tried**, on `xc7a100t-fgg484` (the target XC7A100T-2FGG484I's own device
-file): `reticle fpga --device xc7a100t-fgg484 --timing-driven --bitstream`,
-a 10 ns clock and the 47 ports on banks 34 and 35. Measured by Reticle's
-delay model fitted to Vivado's -- not by Vivado, and not on a part:
+**With CABAC the parser does not hold 100 MHz: 9.65, 11.42 and 10.07 ns
+routed at speed grade 2 on the three placement seeds tried.** One seed is
+inside the clock, one is at it and one is 1.4 ns over. On `xc7a100t-fgg484`
+(the target XC7A100T-2FGG484I's own device file): `reticle fpga
+ip/video/h264_parse/rtl/*.v --top h264_parse --device xc7a100t-fgg484
+--speed-grade 2 --timing-driven --bitstream`, a 10 ns clock and the 47
+ports on banks 34 and 35. Measured by Reticle's delay model fitted to
+Vivado's -- not by Vivado, and not on a part. The CAVLC column is the
+commit before CABAC, built again the same day with the same flow, because
+the flow has moved since the 9.37 / 9.10 / 9.12 ns this section used to
+give for it:
 
-| `--place-seed` | routed | bitstream decoded back |
-|---|---|---|
-| 1 (the default) | **9.37 ns** | 486 476 bits, none unexplained |
-| 2 | **9.10 ns** | 471 432 bits, none unexplained |
-| 3 | **9.12 ns** | 470 688 bits, none unexplained |
+| `--place-seed` | CAVLC only | with CABAC | bitstream decoded back (with CABAC) |
+|---|---|---|---|
+| 1 (the default) | 9.74 ns | **9.65 ns** | 746 435 bits, none unexplained |
+| 2 | 9.55 ns | **11.42 ns** | 727 549 bits, none unexplained |
+| 3 | 9.17 ns | **10.07 ns** | 721 657 bits, none unexplained |
 
 and in each, the interconnect the bits select is exactly what the router
-chose. The latest path of all three is now the fixed-length read of a
-header field: the state register, the field's width, the shift of the
-window by it, into `uval`.
+chose.
 
-It took eight rounds, each found by reading the latest path the router
-reported, and the path to the answer is the useful part:
+**What is late, by seed.** At seed 3 one endpoint is over the clock, by
+0.07 ns, and it is the path this section has always ended on: the
+fixed-length read of a header field, from the state register through the
+field's width and the shift of the window by it into `uval`. At seed 2
+that path is 11.42 ns and it is not alone: the context memory's write
+data is 11.10, and a dozen enables decoded from the state register
+(`mpred_q`, `wrem_q`, `t8_q`, the output slot) are between 10.3 and 11.1.
+
+Read side by side, the builds whose late paths were listed (seeds 2 and
+3, and round 9's seed 1 below) say the same thing. The paths from the
+state register all go through one lookup table of its decode, and each
+time the placer put that table 47 to 56 rows from the register, in the
+rows where CABAC's block RAMs are, so the first three levels of every one
+of those paths take 4.8 to 5.8 ns, most of it the routes there and back.
+**The likely reason, which was not checked, is that `h264_cabac` reads
+the same decode through `op` and its request**, and one table is being
+pulled between two halves of the design. The context's write data, which
+is the arithmetic decoder's own path, has the same shape at seed 2: the
+comparison that decides the bin is ready at 6.5 ns, and the last table
+before the RAM's data input was placed 38 rows from the RAM. That table
+also takes the slice-start initialisation's value, which may be why; that
+was not checked either.
+
+So the summary is: **the range and offset loop is not what loses
+100 MHz** — nothing of `h264_cabac` is late at seeds 1 and 3, and at seed
+2 its logic is done at 7.5 ns — **but the design is half as large again
+as it was, the state register now reaches both halves, and the placement
+no longer keeps its decode together.** The parser was 0.3 to 0.8 ns inside
+the clock before; it had no room to give.
+
+What would be tried next, none of it measured: `op` and the request
+registered on the parser's side, so that CABAC reads a register of its
+own and not the state's decode (a cycle more for each syntax element);
+the initialisation's value held in a register that the write data's last
+table can sit beside; and the header read as
+`{32'd0, win} << rn` taking the top half, which is the same value without
+the subtraction of `rn` from 32 in the middle of the late path. Each
+build of this design took one to two hours on the machine as it was
+loaded when this was written, which is why they are a list.
+
+The first CABAC engine was further out, and that round is worth keeping:
+
+| round | change | routed, seed 1 |
+|---|---|---|
+| 9 | CABAC: a bin decoded whole in its second cycle -- the context out of the block RAM, rangeTabLPS, the two subtractions, the renormalising shift of codIOffset and of the bit buffer | 11.16 ns, into the buffer |
+| 10 | the shift moved to the cycle after, from registers: the machine needs only the bin there; the bit buffer 24 bits and filled whenever it holds 16 or fewer, so `take` is a comparison of one register | **9.65 ns** (11.42 and 10.07 at seeds 2 and 3) |
+
+A block RAM's output arrives 2.3 ns into the cycle, where a flip-flop's
+arrives in 0.5, and the context has to come from one or the other. Round
+10 kept the RAM and shortened what follows it: the comparison that decides
+the bin is at 6.6 ns of round 9's path, and everything after it there was
+the shifter. Round 10 added no cycle: every stream is the same number of
+cycles after it as before. Round 9 was built at seed 1 only.
+
+Before CABAC it took eight rounds, each found by reading the latest path
+the router reported, and the path to the answer is the useful part:
 
 | round | change | routed |
 |---|---|---|
@@ -246,23 +488,50 @@ nine times inside the budget on the streams 720p30 actually sends.
 
 ## Resources
 
-On `xc7a100t-fgg484`, from the seed-1 build (`--report`): **7 827 LUTs**
-(12.3 % of the part's 63 400), **1 971 flip-flops** (1 926 `FDCE`, 45
-`FDPE`), 332 `CARRY4`, 380 `MUXF7` and 154 `MUXF8`, **3 `RAMB36E1` and 1
-`RAMB18E1`**, no DSP. Mapped logic depth 10. Round 8 cost about 1 200
-lookup tables, nearly all of it the sixteen parallel Exp-Golomb
-subtractors and negators and the duplicated neighbour lookup.
+On `xc7a100t-fgg484`, from the seed-1 build (`--report`), before CABAC
+and with it:
 
-The block RAMs are the line buffer (one 57-bit word per macroblock column,
-128 columns), the PPS store (256 x 43) and the SPS store (32 x 95). The
-flip-flops are mostly the current macroblock's context (16 TotalCoeffs and
-16 modes, the chroma counts, the left neighbour's column), the CAVLC
-block's 16 levels, the active parameter sets and the 256 PPS valid bits.
+| | CAVLC only | with CABAC | of the XC7A100T |
+|---|---|---|---|
+| LUTs | 7 827 | **11 458** | 18.1 % of 63 400 |
+| flip-flops (`FDCE` + `FDPE`) | 1 971 (1 926 + 45) | **2 559** (2 506 + 53) | 2.0 % of 126 800 |
+| `CARRY4` | 332 | 479 | |
+| `MUXF7` / `MUXF8` | 381 / 154 | 584 / 208 | |
+| `RAMB36E1` / `RAMB18E1` | 3 / 1 | **5 / 2** | 135 RAMB36 |
+| DSP | 0 | 0 | |
+| mapped logic depth | 10 | 10 | |
+
+The left column was built again from the commit before CABAC with the
+same flow as the right, so the two are comparable; it is what this
+section said before (one `MUXF7` aside).
+
+CABAC is 3 631 lookup tables, 588 flip-flops and three block RAMs: the
+context memory (512 x 7, a `RAMB18E1`), its line buffer of upper
+neighbours (128 x 71, a `RAMB36E1`) and the initialisation ROM (2 048 x
+16, a `RAMB36E1` with contents). The other block RAMs are the CAVLC line
+buffer (one 57-bit word per macroblock column, 128 columns), the PPS store
+(256 x 43) and the SPS store (32 x 95). No multiplier: m x SliceQPY is six
+shifted adds on carry chains, once a context at a slice's start.
+
+The lookup tables are the machine that picks the next bin and its context
+— some twenty ctxIdx sums, one for each place a bin is asked for — the two
+96-bit vectors of mvd magnitudes with a write mask a partition wide, and
+the 64-bit significance map with its priority encoder. Nothing was done
+to make it small; round 8 of *Timing* had already spent 1 200 on the
+sixteen parallel Exp-Golomb subtractors.
+
+The flip-flops are mostly the current macroblock's context (16
+TotalCoeffs and 16 modes, the chroma counts, the left neighbour's column,
+and for CABAC the mvd magnitudes, coded_block_flags and the significance
+map), the CAVLC block's 16 levels, the active parameter sets and the 256
+PPS valid bits.
 
 ## Regenerating
 
 ```sh
 python3 ip/video/h264_parse/tools/gen_vlc.py > ip/video/h264_parse/rtl/h264_vlc.v
+python3 ip/video/h264_parse/tools/gen_cabac.py > ip/video/h264_parse/rtl/h264_cabac_tables.v
+tools/h264_dumps.sh        # the model's token dumps, testdata/ip/h264_tokens_*.txt
 python3 ip/video/h264_parse/tools/make_corpus.py NAME 'FFMPEG ARGS' > testdata/ip/h264_parse_NAME.txt
 python3 ip/video/h264_parse/tools/make_pcm.py /tmp/pcm.264
 python3 ip/video/h264_parse/tools/make_corpus.py pcm file:/tmp/pcm.264:2 > testdata/ip/h264_parse_pcm.txt
@@ -270,12 +539,18 @@ python3 ip/video/h264_parse/tools/make_corpus.py pcm file:/tmp/pcm.264:2 > testd
 
 `H264_DUMP_DIR=<dir>` makes `h264_parse_agrees_with_ffmpeg_on_every_macroblock`
 write each corpus's tokens there, one hex word a line, for comparing with
-another decoder.
+another decoder. `RETICLE_H264_STREAMS=<dir>` points
+`h264_parse_matches_the_model_on_whole_streams` at another directory of
+`.264` streams, and `RETICLE_H264_EXTRA=<dir>` adds its streams to what
+`h264_parse_cycles_per_macroblock` measures (`RETICLE_H264_EXTRA_ONLY`
+measures nothing else).
 
 ## Open
 
-- CABAC, B slices (the format has room for both), interlace and MBAFF,
-  4:2:2 and 4:4:4, high bit depth, scaling matrices.
+- B slices, with either coder (the format has room, and *CABAC* above says
+  what its decoder lacks for them), interlace and MBAFF, 4:2:2 and 4:4:4,
+  high bit depth, scaling matrices.
+- CABAC at more than half a bin a cycle. *Throughput* has what that costs.
 - `level_prefix` 17 to 19, which a High profile stream at very low QP may
   use: the window is 32 bits and the code is up to 36.
 - Nothing here has run on a part.

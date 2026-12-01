@@ -52,7 +52,23 @@ def ff_maps(path, what):
             cur = None
             continue
         cur.append(t)
-    return frames
+    return [strip_axes(f) for f in frames]
+
+
+def strip_axes(lines):
+    """ffmpeg 6.1.1 prints a map as its rows alone. A later one (9.0.1 was
+    seen to) puts a row of x coordinates above it and each row's y
+    coordinate, a number and a space, in front: take both off."""
+    if len(lines) < 2 or not re.fullmatch(r'\s+0[\s\d]*', lines[0]) \
+            or not re.match(r' *0 ', lines[1]):
+        return lines
+    out = []
+    for row, line in enumerate(lines[1:]):
+        m = re.match(r' *%d ' % (16 * row), line)
+        if not m:
+            raise ValueError('map row %d does not start with its coordinate: %r' % (row, line))
+        out.append(line[m.end():])
+    return out
 
 
 def cells(lines, w):

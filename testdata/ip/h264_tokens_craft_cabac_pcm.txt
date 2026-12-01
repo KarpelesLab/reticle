@@ -1,0 +1,1486 @@
+# H.264 model dump: NAL units and the syntax token stream (h264-model-dump 2).
+# Stream craft_cabac_pcm: CABAC: I_PCM alone, beside Intra_4x4 and in P slices; cabac_init_idc 0, 1, 2
+# Made by tools/h264_model.py (clean-room, checked bit-exact against ffmpeg)
+# from testdata/ip/h264/craft_cabac_pcm.264; the format is in docs/h264-decoder.md,
+# section "Model dumps". Do not edit: regenerate with
+#   python3 tools/h264_model.py dump testdata/ip/h264/craft_cabac_pcm.264 testdata/ip --frames 6
+stream craft_cabac_pcm 2 2
+nal 674d401ed90964
+nal 68ee3c80
+nal 25888411fffef88eb94391b1e4f465538721d69f5dd70182e4e2c2a756cdb57cb0e6352bae375fa1cb8d0f894573e15116363023fae219ec6f437858afe5e9d2b713c78743da2f63ce06fd129522cdff947cfa57871ea106ead59eb8f82c8dd8ae70c994c8ad6fd6c1af5b4ad602295e03f1343c048999d1559634c831a4a18f95fe3b503db11ff8a48929330711f56c6296ded07125014baf873a895a4b24f56cbb1dbca1e43fca779267cb2851302ab16cf815cef0d975faa9b0f97322180c33a96fd9f648cf4d3acb151339c0dc99f07182091beb215035fa961a7b2a7cd2e9c631a53bdbcf7fed35330c3a5ff8b71fa77bad5817d9da607bebea7461504890136221709e3f6190cec0b42b2f84863e0ce502847200157b2db16a5dc8946f2791044e95921ef42298be0c0c2e80044da1bf06a1fd98ff860ee79b36604845ae3e162aaab56e36a5912c15dc5dec324b6709baaeb9a09981208d7bff276ccb251b98b7af082e2918ba0acd9dbdc8113a5cc31faba418e46c61a30bb81f00028c298af3a48c5efdc0cb7b1458364e4c149f1981ed3398c000de46d2294c614603e8e366ecdf883ffe1dce9d164eef0ccfdde8d787f8750b588811741f3cfa9d777f2ad4be7c5d230e201156441680fbfbcca75c916c428620e3cc4585dd82255bc5607100c822368ed24440e28f011a976a56120a90ff3258ed77465a2dfbdcafbb873eb1c4d7797e346759efb7726aa3b9f5f7f465ab0dffa81278a02d64c373629e3cd3717ceddd4779a36d8fd3e91fb7840c4ee9481817129dd956debddba7b8a56965cd1190ad097c1c5b1823980b650252181dd5549f2c186b7c3e06224bbe9cc667da9663ed7c6fc5b950647867c471c7520252bf97f7832c124e3f9a5f758354d9960b679d9e529f8739958733d2d06cfc96bf5bff71dd1d180f6841e2db5a11bb026f9abd7025a8c5d1b6c76e901f4216db1c26d79b283f8e7f8118d6f221ff0d1fc4fe4df3e8e17319c7361aff5e47a0cf69211f76639074a089203ab8d71ccfeb09914d259b4b9112c8d5361d8d7d9973a64dd7008e11c97082570e2e7e6900673e54bdfdc0073ee41ebab9a5c2ecace203c8d2a8fe3ba9c38ff06bbe525515e7a29463489c9ad0ae1c129aa4be6abb77ddccef339625b4a4c5214456062b9c94b470786becdc53a78a1b6ad32a98b93d2780fcef9ebfafb66b010d1d2ab1137136fd7dbeaccfc6d068d32b330677a832e1e5f9da160a9af78191c615bee87a7f28397242dc71292ab63cdcc2520587570bf9e6f6fe04746807d26f3cc1ced1bc8a2556f57cc37cb374547d820d4356ada5bec34156ae3f0afdc208933565182a5cc22bd98cc6bf6ca21c0e7139321532af3290bc1e09fadb6363901b19ab4ec79e0ef0ec0c78f25640958f90d5d0c4e828564d685613a5dc38b309d26da175944f0aa52ffcda156f4dbd00e0e11f63cd122bf943fdce400e7eb372b931488c9271b74aa35bed27b9cb95615f5d1df2e26caf964e1538cb6f3464cbd1659e93bf0313df462baf2a32b91eb10e49cb702836e3238a9d5246015ac4141809a48a1c052064196b221ddb1756f2eea52adf9d70c8a0f5951db1c2f0d44d901d5b71aa77dcd91d1bc6804400b5e53f23fd71383e421a5c0d91fd970bb3f6957637a0c1486759483d503b16d3be23d7443dacf68d1834a16a5cd5c156d56c058f0e94d80f55ab6592b4cb9996f7d11f55ac5865cc1dbe95b7571d9c912652269716f89ec5726d31d747cbcb4961ef18564b7483fb53b739f483d526bca7a7f6904dcc146cbf9ead0c0a3badecfa7cc0471b00521ab8218e20defc61d7596d7679b4103b033d40da31fe1a407ec47a18281afcd0294dfb923d69944be23aa3a7524cc4118aea52b646216a8201bde821f84968fe271345464a259ce5dd4c49871b13e89701c7d4434b742a7574e6c6d9b9a944dd1608ffab47101430c88d5f17d40b7cce68d5c67f40f85a17d74014426a38906bf52d29bf342cfc2aa2fee5587d327fb4bf12286b24abfa692ac9d25a0bf84ba9c483c384117754d46da0db481689f34b0680fa08f98f0a6c6d8200229ce777988308cdf8def21c2f287141e99e11d7913c1d3c54bea28a1ea06c9e9b1d06133632be461c9b9e5439d372163917c82b8763eaed5073e57afe80
+nal 218888127ffee080c385abc38e561f85d1a330f14779fbf46ea45c3980afef2e7ae80ffd1859d993d5cf299befd59b8360b88a75e484135ef90512ead9c723848115a159adfca955d84817243f848731defe54a971c09b787497384a220ec78a7872a36632cfe9c8cbf1755c8064e3904d738e8eee2b9343df58ce5a5b86db415f001522a7d399eaaecb4345b173af9eac1838225bc7fbbd3949d41b842d5ea736bdf78e0b06b9bc81d481ddd2b3ea5cfbee5267b892d3e7846b4a8b9d0452befdab49ab606a493f440d2f25e32296cb3af3dc5b058d1bc2bfbc30aca50cb684b3c80b77a5fd4971f7774d1ee4c1b2e96929d5ff42b9d34cea3d857c9e438afa5a153cf3dac0b9539a10dac6d5913eb8888e3f546e14fa8705ef4bfc87aace21f193de20ffb498e62cdad81eb6903a36972319588b9f927110d0812d604282f77840f0fc14d7e828afd3462786bfa66495e9630c985b9a0b0be2270d2909a67def1d7289192aa81b22fc24df471f824384de1d7195461256f6233d9de2013ab4562b64c50eaed8036ab1d780bd85567248f8aeced1630347858262fa50d094c3de8b283d9aad68c6b1f261780fd8df3060996e890f3259e14a5fad52fa9b36b9ce247fb131f4d6984ec74588121b985e282a5db5fef1deebbe2c281a5556071f6fac0795772a73da9a8c5808c44e82fca1ab7c519ca09464e2e9d4525f0108f4bf25bee96d51408b96419bf826719b09c91ccc5deb3f794eb795aff91a9c3a3abf8ea5ad14683ead43e60f573983e587a17d4bd9e9ce8ea83b32ba1184279bf070e7bde16a6f6b3f9f7bb227fb865e752acdfac5974cd4726fbff6999ea22d16d03004857066c841ac0085676e7907d3620eda21f6bb49ac543c6191690deeace0697c99274d56b368758917905ce1a14b3fe9ed041aee56e8a9fdf9e367dfb2a192231c8d241395d4d9bc37622feadfe3602928c269c4702d06c8d10db2012811abfa10a4eb01e7f12e20c7e5f2238d2b7198d431a8c9fa2153c319e8ed520e32b302746aa11ea9bd73b3c717a58dab247237f04fd7fff3c590efd17218d36302ac3948e0486bda39a87637fe80
+nal 219a421cffefccb684f9482638cc63077c1ef6645d1abc4af8ad3385298295a08c07dfe97c66cd6a168cdaf036244406789c05f9371ed9d590973e665fb36e3840dd66968e42e28d66ce5de9a42d1435e4ca03bf81d2e69198313978059337ff6463dd7310cfe7e026c1d01282e5d595c0a9f2b43b37e37c107c24b91b23f0f7f89a4481020bdc645663336cd04e86240c37d1d9654bd098f876fe2aa164991efb809bbe64f7c017f6b586f58e6627e4c775a02fff10ade35020c9cc975432756f17e22c369495fb06b8c9aebc2eb8d3f3645fb409847a5e187b849dfdf5bafd535d18c978e05a0e866afc985aa739f28f020e6a82a8370a50852f9ed24533b4a7533f9629dc0f5176cc1fb167cfaa429b51ad4f6c7de3e5f740cad018459c9b6bfa56944b89b4c5d5df31fbe5a70bc1174f3c64c60180f00faa5531cef6f5b39f505dc1dde54968a5a13474d3305b7003fdbaaa90350d2c97c4d0c3f4563efa4356541edff2ce3be514271d31689c505f5c291fca1a8a978f8f3b848a667772570d3bac51ae433f95bb4fbaa0
+nal 219a762065fffecdc0360af7ff51cd5f2b6a88c474aef733f70995759027a019da731269331aa772b508dd003de9ee9f6628d79a8ef354fecf33e0970697b9f0ce8ad9578537fcd6458ba039eb31ff0e1297169f18e7a1f9170e1be8ecb8c1f832508f744703416945bd53a3092a00ad2eb545d5118bde25cf9846694188ba2f06c636c1787f762cb59ff63c96d2f17dba84643a7be00a80f6d3611b0708a3964aedcd3f1aac9b2094328806942ad27cb60273cf55e4270b8ebd6cfc3d397c2efec354ec2c88b043e4740bff0233a2ab223071959f9834c79657670ee31945f52249cbc9ae15b596a4677e28e0eb630bfe0f608a59fd31b20ea2524ff9a9feedb68032d7a051aa1ad409e1822e54149a4a9d3faf83111ecef69c2cc07feaa714b9668914023d8ecd745b340bec6cb55a05db0e051dd6fb194e46f76275da406b2dfdd082d4da63b1845e77c41a34464931cacd8a274ac89416a1b233db7bc8f31143061f162628c40410aaaeb8adc768cd687c40a06e85404eab5d34b0cb41aa65392decc722dd07f4eb0f81d472cdc7c5d538b8d9b71b258a43311bf566f866f6cbaa9129e044eae9cf827b5385df1143ad993755b5aa3ae4c7ce260dd083c7ac7c03a95d364b177b2b171e2347e28a3136e9e641632880aefb5b6295eafe59d2dc4cf0013c42747d389cf163bad5338f6e2ac69dc297f5e8e0d8cd8db5691a68ec856815f32902eff411f513dcb80d5d575bd569d0f69a92744569f52fc30b6eadae0f985900bfd160752833ae8b169bef7c15a48e4570acb9a234cd590e2de41dc7e68c70c7ad237dca8cc3314e4f49378d8450fd847536adef2f1534497eca3ecfeef0367dcae5490f1fc36301b967308e236c1bb3ab2f512c5bcdbe74ff1f0ec825c4ac241716c544e23345a452f4d87ff3f8ead21099a658b6f4f98fb1e58eb18c08d3bb95b8f269d612d8361cf23060f2f468e1a573aa75418ce39a921bbf8a24bca94242cace7ef9621ab915603930216096df6bbd5e82fd947d95a4c19f53ebe02fb91f4c5b834c220d2c3e3ef1f1813c75ce6077c37fe80cc880e5d72f0ce37466202d3e9778d052fe80
+nal 219a963097e31c53705afac59d8c4c88
+nal 219aa24ffe801cd19b80
+
+pic 0 I poc 0 frame_num 0 ref 1 idr 1
+slice 0 type 2 qp 30 dbk 0 0 0 nref 0 0
+tok 01002002 SPS_DIMS 2x2 MBs
+tok 074d1e1e SPS_INFO profile 77 level 30 refs 3
+tok 08880400 SPS_POC type 2 log2_max_frame_num 4 log2_max_poc_lsb 0
+tok 09000000 SPS_CROP 0 0 0 0
+tok 022b0000 SLICE_HDR type 2 idr 1 nal_ref_idc 1 cabac 1
+tok 06000000 SLICE_FIRST 0
+tok 05000000 SLICE_REF l0 0 l1 0 frame_num 0
+tok 0e000000 DRPM adaptive 0
+tok 031e0000 SLICE_QP 30 chroma offsets 0 0
+tok 04000000 SLICE_DBLK idc 0 A 0 B 0
+mb 0 0 0 I_PCM
+tok 10000000 MB_START 0 0
+tok 11100000 MB_TYPE I_PCM
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 1200001e MB_QP 30
+tok 3043b98e
+tok 30e4b191
+tok 305365f4
+tok 30d62187
+tok 30d75d9f
+tok 30e48201
+tok 30a7c2e2
+tok 30b5cd56
+tok 30e6b07c
+tok 30ae2b35
+tok 30a15f37
+tok 300f8dcb
+tok 30734589
+tok 301651e1
+tok 30233036
+tok 3019e2fa
+tok 30436fec
+tok 30af5878
+tok 30d2e9e5
+tok 30c713b7
+tok 30da4387
+tok 30ce632f
+tok 3012fd06
+tok 30cd2295
+tok 307c94ff
+tok 308757fa
+tok 3006a11e
+tok 309ed5ea
+tok 302cf8b8
+tok 30aed88d
+tok 3094c970
+tok 306fadc8
+tok 30afc1d6
+tok 30d64a5b
+tok 305e2902
+tok 3034f103
+tok 3089043c
+tok 3055d199
+tok 30c83496
+tok 30a1a431
+tok 30fe958f
+tok 303d503b
+tok 30f81fb1
+tok 302989a4
+tok 30110733
+tok 30626cf5
+tok 30d0de96
+tok 30012571
+tok 3087af4b
+tok 305a893a
+tok 30f5244b
+tok 301dbb6c
+tok 30e4a1bc
+tok 3077ca3f
+tok 30cb6792
+tok 30305128
+tok 306cb12a
+tok 30ce15f8
+tok 3075d9f0
+tok 30b0a9fa
+tok 302273f9
+tok 30330c18
+tok 30d96fa9
+tok 30cf48f6
+tok 30cb3a4d
+tok 30391315
+tok 3099dcc0
+tok 308271f0
+tok 30eb1b09
+tok 30355021
+tok 301a96fa
+tok 307c2a7b
+tok 30c6e9d2
+tok 303ba531
+tok 307fcfdb
+tok 303335ed
+tok 305f3a0c
+tok 301fb7f8
+tok 30ad7ba7
+tok 30d91758
+tok 307b60da
+tok 3074eaeb
+tok 30485061
+tok 30621390
+tok 309e7021
+tok 3090613f
+tok 30b4c0ce
+tok 30842f2b
+tok 300c3e86
+tok 308402e5
+tok 30150072
+tok 30b12d7b
+tok 30c85d6a
+tok 30276f94
+tok 304e0491
+tok 301e9295
+tok 309822f4
+tok 300c0cbe
+tok 3004802e
+tok 30bfa14d
+tok 30fda106
+tok 3086ff98
+tok 309be70e
+tok 30486036
+tok 303eae45
+tok 30aa2a16
+tok 30366eb5
+tok 302c91a5
+tok 305ddc15
+tok 304b32ec
+tok 30ba0967
+tok 30a0b9ae
+tok 30208199
+tok 30ff7b8d
+tok 30cb6c27
+tok 30981b25
+tok 3008afb7
+tok 3018292e
+tok 30cd0aba
+tok 30c8bd9d
+tok 305c3a11
+tok 30ab1fc3
+tok 30e418a4
+tok 30a3616c
+tok 301fb80b
+tok 308c0200
+tok 30f38a29
+tok 305e8ca4
+tok 3f000000 MB_END
+mb 1 1 0 I_PCM
+tok 10001000 MB_START 1 0
+tok 11100000 MB_TYPE I_PCM
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 1200001e MB_QP 30
+tok 30147bcb
+tok 304e3658
+tok 309f144c
+tok 30ed8119
+tok 30c09833
+tok 3046de00
+tok 304c29d2
+tok 30034661
+tok 3066e3e8
+tok 3088dfec
+tok 301dfe3f
+tok 30169dce
+tok 300cef4e
+tok 30e8ddcf
+tok 30f887d7
+tok 30580b75
+tok 30741188
+tok 30fa3c1f
+tok 307f779d
+tok 30bed42a
+tok 30235d7c
+tok 3011200e
+tok 30164456
+tok 30fbfb80
+tok 305ca7cc
+tok 30426c91
+tok 30e32086
+tok 308545cc
+tok 302582dd
+tok 3060c55b
+tok 30c80071
+tok 308e3622
+tok 304044d2
+tok 30018fe2
+tok 306a971a
+tok 300a1256
+tok 3032ff90
+tok 3077ed58
+tok 302d5a46
+tok 30afdcfb
+tok 303e87bb
+tok 30d7c4b1
+tok 30347e79
+tok 30ef5967
+tok 306a72b7
+tok 30f5b9a3
+tok 3065f4f7
+tok 30ff0dab
+tok 307812a8
+tok 30642da0
+tok 306273c3
+tok 30d33c9e
+tok 30ed7c71
+tok 307947dd
+tok 308f6da3
+tok 301fe9d3
+tok 300c84b7
+tok 3048e94e
+tok 30121718
+tok 3056d99d
+tok 30dbbdde
+tok 30a5b8a7
+tok 30cd6569
+tok 30ad9011
+tok 301c7c09
+tok 3023185b
+tok 30650b98
+tok 30185202
+tok 3054d51d
+tok 30182c9f
+tok 303e7c6b
+tok 304b2206
+tok 30c69cbe
+tok 3096da67
+tok 307ced63
+tok 30b9c56f
+tok 30786450
+tok 3071c467
+tok 300252c7
+tok 3097bf52
+tok 302c83f7
+tok 303f4e12
+tok 30755f9a
+tok 30d95483
+tok 30670b96
+tok 30529e9d
+tok 3039879f
+tok 30338795
+tok 306cd0d2
+tok 30bf96fc
+tok 3071ff5b
+tok 30181ddd
+tok 3041680f
+tok 305adbe2
+tok 3002bb11
+tok 30bd9a6f
+tok 30a82570
+tok 30b6d1c5
+tok 30906ec7
+tok 3016421f
+tok 30261cdb
+tok 30289bd7
+tok 307f8e3f
+tok 30d61881
+tok 30ff21f2
+tok 30c41f0d
+tok 30f34dfe
+tok 3073e1e8
+tok 3036c719
+tok 305eff1a
+tok 30cfa047
+tok 301f2169
+tok 30906376
+tok 3089a074
+tok 30b83a20
+tok 30cf1cd7
+tok 309109eb
+tok 309b254d
+tok 3012914b
+tok 3036d5c8
+tok 307d8d1d
+tok 30a67399
+tok 3000d74d
+tok 30c9118e
+tok 30578270
+tok 307e2e0e
+tok 30670069
+tok 30bd543e
+tok 3f000000 MB_END
+mb 2 0 1 I_PCM
+tok 10000001 MB_START 0 1
+tok 11100000 MB_TYPE I_PCM
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 1200001e MB_QP 30
+tok 30e43e07
+tok 30b9ba1e
+tok 30ecc2a5
+tok 3003e2ac
+tok 30a8d2c8
+tok 30a93bfe
+tok 30f08fc3
+tok 3052be6b
+tok 30e71555
+tok 306394a2
+tok 309a9c48
+tok 301caed0
+tok 30a49a12
+tok 30bb6abe
+tok 30ccdd77
+tok 309633ef
+tok 30a4b425
+tok 304421c5
+tok 302b0656
+tok 30b4949c
+tok 306b7870
+tok 3053dcec
+tok 301b8aa7
+tok 302ad36a
+tok 303db998
+tok 30fc8027
+tok 30bf9eef
+tok 306bb6af
+tok 301d0d01
+tok 3013b12a
+tok 30fd3671
+tok 30acbe7d
+tok 30d0c6cf
+tok 302bd368
+tok 30770633
+tok 30e132a8
+tok 30daf9e5
+tok 309a0a16
+tok 309181f7
+tok 30be15c6
+tok 307f7ae8
+tok 30723928
+tok 3071dc42
+tok 30b62a29
+tok 30c2dc3c
+tok 30870552
+tok 30f90b57
+tok 30fef6e6
+tok 30687404
+tok 306fd207
+tok 30cec13c
+tok 308abcd1
+tok 30f55625
+tok 307cc37c
+tok 305474b3
+tok 300d827d
+tok 30ad5643
+tok 30c3bea5
+tok 30ae5641
+tok 30fd0a3f
+tok 309308c2
+tok 30186535
+tok 30c25c2a
+tok 308cd92b
+tok 306cbfc6
+tok 300e1ca2
+tok 30323971
+tok 30af3215
+tok 30bc9032
+tok 30fa091e
+tok 306363db
+tok 30191b90
+tok 30c74eab
+tok 30f00e9e
+tok 30780cec
+tok 304056f2
+tok 30908f95
+tok 30c4d0d5
+tok 305628e8
+tok 3056684d
+tok 30dca513
+tok 3009b338
+tok 30a16dd2
+tok 304f9475
+tok 302fa50a
+tok 3015dafc
+tok 30bd4d6f
+tok 30e1e000
+tok 30cd631f
+tok 30f92b12
+tok 30cefd43
+tok 307e0e40
+tok 30b972b3
+tok 308c4831
+tok 30b77192
+tok 305ba34a
+tok 30b927ed
+tok 306195cb
+tok 301d5d5f
+tok 306ce2f2
+tok 304e96af
+tok 30cb3815
+tok 3064346f
+tok 3065d1cb
+tok 30bf939e
+tok 30df1303
+tok 30af2b46
+tok 30b9322a
+tok 300eb11e
+tok 3070cb49
+tok 30e33628
+tok 309d8a23
+tok 30014652
+tok 3014c45a
+tok 30a40918
+tok 30051c8a
+tok 30196420
+tok 301d226b
+tok 305617db
+tok 30a5eef2
+tok 309ddf2a
+tok 30a0c870
+tok 301d95f5
+tok 30f0c2b1
+tok 30904dd4
+tok 30715b1d
+tok 30dc77aa
+tok 301b1dd9
+tok 3f000000 MB_END
+mb 3 1 1 I_PCM
+tok 10001001 MB_START 1 1
+tok 11100000 MB_TYPE I_PCM
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 1200001e MB_QP 30
+tok 30b50044
+tok 30233fe5
+tok 303871fd
+tok 301a423e
+tok 30910d5c
+tok 300b97fd
+tok 3095f6b3
+tok 30a03776
+tok 306748c1
+tok 303d4859
+tok 30163b50
+tok 3023bed3
+tok 303d44d7
+tok 308df6ac
+tok 30a13418
+tok 30d55c6a
+tok 30d556c1
+tok 308f056c
+tok 30d8940e
+tok 30ab550f
+tok 30b49265
+tok 309699cb
+tok 301fd1f7
+tok 3058ac55
+tok 301dcc65
+tok 30b795be
+tok 309c1d57
+tok 30522691
+tok 30169726
+tok 30c59ef8
+tok 30316d72
+tok 30cb47d7
+tok 306149cb
+tok 305618ef
+tok 3083744b
+tok 30b753fb
+tok 3083f439
+tok 30bc26d5
+tok 30f6a7a7
+tok 30cc4d90
+tok 30bf6c14
+tok 300cad9e
+tok 30ad3b0a
+tok 307cfaec
+tok 301b47c0
+tok 301a5200
+tok 308e21b8
+tok 30fcde20
+tok 3059d761
+tok 3079766d
+tok 303b10b4
+tok 30403d03
+tok 30fe31da
+tok 307e401a
+tok 30187ac4
+tok 30fc1a28
+tok 304d29d0
+tok 303d92fb
+tok 304b9469
+tok 30a33ae2
+tok 304c52a7
+tok 308a11c4
+tok 30b652ea
+tok 306a2146
+tok 30bd0182
+tok 30f821e8
+tok 30fe6849
+tok 30451327
+tok 30254a46
+tok 30dde59c
+tok 3087494c
+tok 30e8131b
+tok 30c70197
+tok 304b43d4
+tok 30752a74
+tok 30c6e674
+tok 30a9b9d9
+tok 3016dd44
+tok 30abff08
+tok 30141047
+tok 308dc830
+tok 30d4175f
+tok 30ce7c0b
+tok 30c6d568
+tok 30f8407f
+tok 30d7175a
+tok 30421440
+tok 3090386a
+tok 302df56b
+tok 3034bf29
+tok 302afc2c
+tok 30e5fea2
+tok 30327d58
+tok 30bfb47f
+tok 306b2812
+tok 30faab24
+tok 30c92a69
+tok 300b5ad2
+tok 30a94bf8
+tok 30c383c4
+tok 30771184
+tok 306dd454
+tok 3048dba0
+tok 30f38916
+tok 3080064b
+tok 30f908fa
+tok 306c0a8f
+tok 3000826d
+tok 30e79c22
+tok 30839877
+tok 30f8cd08
+tok 301cf2de
+tok 3071282f
+tok 309ee941
+tok 3091d711
+tok 303c1d3c
+tok 30a2be54
+tok 30a01e8a
+tok 309b9e6c
+tok 3013061d
+tok 30be3236
+tok 309b1c46
+tok 3039549e
+tok 301672d3
+tok 30c81739
+tok 3063872b
+tok 3050edea
+tok 307ae573
+tok 3f000000 MB_END
+tok 40000000 SLICE_END
+tok 41000000 PIC_END
+
+pic 1 I poc 2 frame_num 1 ref 1 idr 0
+slice 0 type 2 qp 44 dbk 0 0 0 nref 0 0
+tok 01002002 SPS_DIMS 2x2 MBs
+tok 074d1e1e SPS_INFO profile 77 level 30 refs 3
+tok 08880400 SPS_POC type 2 log2_max_frame_num 4 log2_max_poc_lsb 0
+tok 09000000 SPS_CROP 0 0 0 0
+tok 02230000 SLICE_HDR type 2 idr 0 nal_ref_idc 1 cabac 1
+tok 06000000 SLICE_FIRST 0
+tok 05000001 SLICE_REF l0 0 l1 0 frame_num 1
+tok 0e000000 DRPM adaptive 0
+tok 032c0000 SLICE_QP 44 chroma offsets 0 0
+tok 04000000 SLICE_DBLK idc 0 A 0 B 0
+mb 0 0 0 I_PCM
+tok 10000000 MB_START 0 0
+tok 11100000 MB_TYPE I_PCM
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 1200002c MB_QP 44
+tok 3085c380
+tok 308ec3ab
+tok 30851f56
+tok 3030a3d1
+tok 307947f1
+tok 306ef4fb
+tok 30395ca4
+tok 30efaf80
+tok 30e87a2e
+tok 3018fd0f
+tok 3093d959
+tok 3029cfd5
+tok 30d5ef9b
+tok 3060839b
+tok 30758ab8
+tok 301384e4
+tok 3005f95e
+tok 30d9ea12
+tok 308423c7
+tok 30a11581
+tok 30fcad59
+tok 30d855a9
+tok 30241748
+tok 3087843f
+tok 30fede31
+tok 3071a954
+tok 30789bc0
+tok 30389774
+tok 300e224a
+tok 30788ac7
+tok 3066a372
+tok 30e9cf32
+tok 30f1cbc8
+tok 30805c75
+tok 3090e364
+tok 308e734d
+tok 302bee8e
+tok 30df4393
+tok 305ace58
+tok 30db865b
+tok 30005f41
+tok 30a72215
+tok 30ea99d3
+tok 3043cbae
+tok 3073b145
+tok 30ac9eaf
+tok 30223818
+tok 30fbc75b
+tok 304939bd
+tok 30841bd4
+tok 30a75e2d
+tok 30f7bd36
+tok 30060b8e
+tok 3081bcb9
+tok 30dd81d4
+tok 30eab3d2
+tok 30eefb5c
+tok 30b86752
+tok 30e7d392
+tok 304a6b84
+tok 30049d8b
+tok 30fdbe52
+tok 30ab49ab
+tok 30496a60
+tok 300d443f
+tok 30e3252f
+tok 30cb9622
+tok 30dcf33a
+tok 308d055b
+tok 30bfc21b
+tok 30ac30bc
+tok 30b60ca5
+tok 30c8b384
+tok 30a5770b
+tok 307149fd
+tok 304d77f7
+tok 30c1e41e
+tok 3069e9b2
+tok 30ffd529
+tok 30d3b942
+tok 303dea4c
+tok 309e7c85
+tok 30fa8a43
+tok 303c155a
+tok 30c0daf3
+tok 309a53b9
+tok 30c6da10
+tok 303e91d5
+tok 308e88b8
+tok 306e543f
+tok 3087fa14
+tok 304bef05
+tok 30aa87fc
+tok 30f121ce
+tok 3020de93
+tok 3098b4ff
+tok 30da2ce6
+tok 30b61ed8
+tok 30363a90
+tok 30192397
+tok 309f8b58
+tok 30107192
+tok 302d81d0
+tok 30824260
+tok 304078f7
+tok 3014fcf0
+tok 3028e8d7
+tok 3046d3af
+tok 30bf8627
+tok 309564a6
+tok 300c63e9
+tok 309a5b98
+tok 30e20b0b
+tok 30290d27
+tok 307da609
+tok 30721def
+tok 302a1989
+tok 30221ba8
+tok 30df24fc
+tok 30821f47
+tok 30de8443
+tok 3095711d
+tok 30561246
+tok 303d23f6
+tok 3001e29d
+tok 3056b43a
+tok 30c5642b
+tok 30d8ae0e
+tok 3f000000 MB_END
+mb 1 1 0 I_NxN
+tok 10001000 MB_START 1 0
+tok 11000000 MB_TYPE I_NxN
+tok 13000002 I4_MODE blk 0 mode 2
+tok 13000012 I4_MODE blk 1 mode 2
+tok 13000022 I4_MODE blk 2 mode 2
+tok 13000032 I4_MODE blk 3 mode 2
+tok 13000042 I4_MODE blk 4 mode 2
+tok 13000052 I4_MODE blk 5 mode 2
+tok 13000062 I4_MODE blk 6 mode 2
+tok 13000072 I4_MODE blk 7 mode 2
+tok 13000082 I4_MODE blk 8 mode 2
+tok 13000092 I4_MODE blk 9 mode 2
+tok 130000a2 I4_MODE blk 10 mode 2
+tok 130000b2 I4_MODE blk 11 mode 2
+tok 130000c2 I4_MODE blk 12 mode 2
+tok 130000d2 I4_MODE blk 13 mode 2
+tok 130000e2 I4_MODE blk 14 mode 2
+tok 130000f2 I4_MODE blk 15 mode 2
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 1200002c MB_QP 44
+tok 3f000000 MB_END
+mb 2 0 1 I_NxN
+tok 10000001 MB_START 0 1
+tok 11000000 MB_TYPE I_NxN
+tok 13000002 I4_MODE blk 0 mode 2
+tok 13000012 I4_MODE blk 1 mode 2
+tok 13000022 I4_MODE blk 2 mode 2
+tok 13000032 I4_MODE blk 3 mode 2
+tok 13000042 I4_MODE blk 4 mode 2
+tok 13000052 I4_MODE blk 5 mode 2
+tok 13000062 I4_MODE blk 6 mode 2
+tok 13000072 I4_MODE blk 7 mode 2
+tok 13000082 I4_MODE blk 8 mode 2
+tok 13000092 I4_MODE blk 9 mode 2
+tok 130000a2 I4_MODE blk 10 mode 2
+tok 130000b2 I4_MODE blk 11 mode 2
+tok 130000c2 I4_MODE blk 12 mode 2
+tok 130000d2 I4_MODE blk 13 mode 2
+tok 130000e2 I4_MODE blk 14 mode 2
+tok 130000f2 I4_MODE blk 15 mode 2
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 1200002c MB_QP 44
+tok 3f000000 MB_END
+mb 3 1 1 I_PCM
+tok 10001001 MB_START 1 1
+tok 11100000 MB_TYPE I_PCM
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 1200002c MB_QP 44
+tok 305685bd
+tok 30f84872
+tok 30d1ceae
+tok 30470363
+tok 30628285
+tok 30d050fa
+tok 30dec394
+tok 303d288b
+tok 3068ad9a
+tok 30f2b1c6
+tok 300f7861
+tok 3030dfd8
+tok 306e9960
+tok 30320f89
+tok 304ae159
+tok 3052ad5f
+tok 30369bfa
+tok 3024ceb9
+tok 3031b17f
+tok 3098d6f4
+tok 3045c74e
+tok 301b1288
+tok 30285e98
+tok 30b55d2a
+tok 30def1fe
+tok 302cbeeb
+tok 30551a28
+tok 301f0756
+tok 3007ac6f
+tok 302a7795
+tok 309ada73
+tok 3008588c
+tok 30824ec4
+tok 30aba1fc
+tok 309c517c
+tok 306494a0
+tok 30d4e9e2
+tok 30015f52
+tok 30bff408
+tok 30e9be25
+tok 3040516d
+tok 3041968b
+tok 3026f89b
+tok 30099b71
+tok 30cc1cc9
+tok 303feb5d
+tok 30b74e79
+tok 30f9af95
+tok 303a9c1a
+tok 308ebf3a
+tok 3014ada5
+tok 30ad3e68
+tok 300fe643
+tok 30833957
+tok 30a187e5
+tok 30d94b7d
+tok 308ecee9
+tok 30323ba8
+tok 308411ba
+tok 30f09b27
+tok 30bde770
+tok 306f6ae1
+tok 309f3f6b
+tok 3027b27b
+tok 305e86fb
+tok 30cd2a75
+tok 3097c5fa
+tok 3072d44c
+tok 30f6bf6f
+tok 30a29e99
+tok 30d0162d
+tok 30850430
+tok 30c86670
+tok 3000ac41
+tok 306e6785
+tok 30d30779
+tok 30da0e62
+tok 30bbf621
+tok 3054ac49
+tok 3091613c
+tok 30ee0d69
+tok 3069e0ac
+tok 3027997c
+tok 30b3564d
+tok 30897568
+tok 305c9017
+tok 304ba1e1
+tok 30ede93f
+tok 30ee1a04
+tok 30a9e856
+tok 30e3f9fd
+tok 30b2df67
+tok 302392a1
+tok 30248d1c
+tok 30d49513
+tok 3037bcd9
+tok 30ea2f62
+tok 3060e3df
+tok 30c22829
+tok 3070c469
+tok 30c8062d
+tok 30b20dd1
+tok 30112801
+tok 3010faab
+tok 3001eba4
+tok 302ef1e7
+tok 30e5c720
+tok 308d23f2
+tok 3098712b
+tok 30a831d4
+tok 3021fac9
+tok 3019c353
+tok 3052ede8
+tok 30b3320e
+tok 306a7402
+tok 30a91ea1
+tok 30b373bd
+tok 30a517c7
+tok 3024ab8d
+tok 30f03772
+tok 30ffd74f
+tok 3090c5f3
+tok 3072d1ef
+tok 3063d318
+tok 3039ac02
+tok 3048e048
+tok 3039da6b
+tok 303776a8
+tok 3f000000 MB_END
+tok 40000000 SLICE_END
+tok 41000000 PIC_END
+
+pic 2 P poc 4 frame_num 2 ref 1 idr 0
+slice 0 type 0 qp 40 dbk 0 0 0 nref 1 0
+tok 01002002 SPS_DIMS 2x2 MBs
+tok 074d1e1e SPS_INFO profile 77 level 30 refs 3
+tok 08880400 SPS_POC type 2 log2_max_frame_num 4 log2_max_poc_lsb 0
+tok 09000000 SPS_CROP 0 0 0 0
+tok 02030000 SLICE_HDR type 0 idr 0 nal_ref_idc 1 cabac 1
+tok 06000000 SLICE_FIRST 0
+tok 05000002 SLICE_REF l0 0 l1 0 frame_num 2
+tok 0e000000 DRPM adaptive 0
+tok 03280000 SLICE_QP 40 chroma offsets 0 0
+tok 04000000 SLICE_DBLK idc 0 A 0 B 0
+mb 0 0 0 P_L0_16x16
+tok 10000000 MB_START 0 0
+tok 11220000 MB_TYPE P_L0_16x16
+tok 18000000 REF_IDX L0 part 0 0
+tok 14000003 MVD L0 part 0 sub 0 x 3
+tok 1404fffe MVD L0 part 0 sub 0 y -2
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 12000028 MB_QP 40
+tok 3f000000 MB_END
+mb 1 1 0 I_PCM
+tok 10001000 MB_START 1 0
+tok 11100000 MB_TYPE I_PCM
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 12000028 MB_QP 40
+tok 302648f9
+tok 3063cc38
+tok 301e7c07
+tok 305d64f6
+tok 304abc1a
+tok 3033adf8
+tok 30822985
+tok 308ca095
+tok 30e9df07
+tok 30cd667c
+tok 308c166a
+tok 3036f0da
+tok 30064424
+tok 30059c78
+tok 301e37f9
+tok 3090d5d9
+tok 30663e97
+tok 306eb35f
+tok 30dd4038
+tok 308e9666
+tok 308de242
+tok 305dce66
+tok 302da4e9
+tok 30e43514
+tok 30bf03ca
+tok 30e6d281
+tok 30319891
+tok 30057839
+tok 30ff3793
+tok 30dd6364
+tok 30cf1073
+tok 3026e0e7
+tok 3012d0c1
+tok 30d5e582
+tok 30a9c095
+tok 303bb4f2
+tok 307ce337
+tok 30247c10
+tok 30231bb9
+tok 30f8f7f0
+tok 3081449a
+tok 30dc0b02
+tok 30635664
+tok 30d06c33
+tok 3024864e
+tok 30d1370c
+tok 304b65d9
+tok 30f898d0
+tok 302afe76
+tok 309964a1
+tok 3080fb1e
+tok 3064be9b
+tok 3017c0f7
+tok 3086b5f6
+tok 30668ef5
+tok 30c7e427
+tok 302fa075
+tok 30ad10ff
+tok 302050e3
+tok 3097ccc9
+tok 30753254
+tok 30e2176f
+tok 3094362c
+tok 3006fb95
+tok 30aec9b8
+tok 30b82ebc
+tok 3064f3d3
+tok 3009b45f
+tok 305e7a84
+tok 30847b18
+tok 30f5fd9d
+tok 3053fdba
+tok 30c9185d
+tok 305ae078
+tok 306a860e
+tok 305a98fc
+tok 30f239a7
+tok 300e028f
+tok 30a8826a
+tok 30500a37
+tok 309e2f85
+tok 303345d2
+tok 3053a7b4
+tok 3029963f
+tok 30510fdc
+tok 301fcc76
+tok 30cf67b1
+tok 309b42aa
+tok 304fad51
+tok 30e37d6c
+tok 3040f7e5
+tok 3018d0ca
+tok 309b9c45
+tok 3056fa6b
+tok 30894b94
+tok 30d5c5b4
+tok 30fb31df
+tok 300ba7e5
+tok 304f17c1
+tok 30c6643c
+tok 30f08001
+tok 3055aa0f
+tok 30f6ce31
+tok 309fb3f5
+tok 30c15d50
+tok 3049e5dd
+tok 30a1a568
+tok 30d37434
+tok 30705b30
+tok 30bafd03
+tok 303590aa
+tok 30972c0d
+tok 30c3d0c4
+tok 303e56f4
+tok 305643fa
+tok 30df1e54
+tok 303bcef2
+tok 302714e5
+tok 3068311d
+tok 305f509c
+tok 301f295c
+tok 308a1aca
+tok 308f8f97
+tok 308a843b
+tok 30727766
+tok 303b0d57
+tok 30ae51ac
+tok 30953f43
+tok 3f000000 MB_END
+mb 2 0 1 P_Skip
+tok 10000001 MB_START 0 1
+tok 11480000 MB_TYPE P_Skip
+tok 19000000 MB_CBP 0
+tok 12000028 MB_QP 40
+tok 3f000000 MB_END
+mb 3 1 1 P_L0_16x16
+tok 10001001 MB_START 1 1
+tok 11220000 MB_TYPE P_L0_16x16
+tok 18000000 REF_IDX L0 part 0 0
+tok 1400fffb MVD L0 part 0 sub 0 x -5
+tok 14040007 MVD L0 part 0 sub 0 y 7
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 12000028 MB_QP 40
+tok 3f000000 MB_END
+tok 40000000 SLICE_END
+tok 41000000 PIC_END
+
+pic 3 P poc 6 frame_num 3 ref 1 idr 0
+slice 0 type 0 qp 51 dbk 0 0 0 nref 3 0
+tok 01002002 SPS_DIMS 2x2 MBs
+tok 074d1e1e SPS_INFO profile 77 level 30 refs 3
+tok 08880400 SPS_POC type 2 log2_max_frame_num 4 log2_max_poc_lsb 0
+tok 09000000 SPS_CROP 0 0 0 0
+tok 02030000 SLICE_HDR type 0 idr 0 nal_ref_idc 1 cabac 1
+tok 06000000 SLICE_FIRST 0
+tok 05200003 SLICE_REF l0 2 l1 0 frame_num 3
+tok 0e000000 DRPM adaptive 0
+tok 03330000 SLICE_QP 51 chroma offsets 0 0
+tok 04080000 SLICE_DBLK idc 0 A 0 B 0
+mb 0 0 0 I_PCM
+tok 10000000 MB_START 0 0
+tok 11100000 MB_TYPE I_PCM
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 12000033 MB_QP 51
+tok 30f70a36
+tok 30cd51ff
+tok 306a2b5f
+tok 3074c488
+tok 3033f7ae
+tok 309509f7
+tok 30279075
+tok 30da19a0
+tok 30691273
+tok 30a71a33
+tok 3008b572
+tok 303d00dd
+tok 309feee9
+tok 30d72866
+tok 30f38e9a
+tok 30cffe54
+tok 3097e033
+tok 30b99706
+tok 308acef0
+tok 308557d9
+tok 30d6fc37
+tok 30a08b45
+tok 3031eb39
+tok 30120eff
+tok 309f1697
+tok 30a1e718
+tok 300e17f9
+tok 30ece81b
+tok 30f8c1b8
+tok 308f5032
+tok 30034774
+tok 30456941
+tok 30a353bd
+tok 30002a09
+tok 30b52ead
+tok 3011d545
+tok 3025de8b
+tok 304698cf
+tok 30884169
+tok 30062fba
+tok 30c136c6
+tok 30767f78
+tok 309fb52c
+tok 30963cf6
+tok 307df1d2
+tok 306484ba
+tok 30e07b3a
+tok 30f6800a
+tok 301b61d3
+tok 30a30807
+tok 30ed4a96
+tok 301a3fcd
+tok 30209bac
+tok 30883294
+tok 302a9406
+tok 30b67cd2
+tok 30cf7302
+tok 3027e455
+tok 30bd8e0b
+tok 303dfc6c
+tok 302e7c39
+tok 3054c3fe
+tok 30882cec
+tok 30e443b0
+tok 30ff0b74
+tok 30a23302
+tok 303022ab
+tok 309f9571
+tok 30c73498
+tok 30675796
+tok 3019e30e
+tok 3022f545
+tok 30c9cb49
+tok 30b515ae
+tok 3067a496
+tok 30e0287e
+tok 300b63eb
+tok 30600ffe
+tok 30fd598a
+tok 300eb231
+tok 304f52a2
+tok 30fea9f9
+tok 3080b6ed
+tok 30a0d732
+tok 301aaa51
+tok 30e109d4
+tok 30542e82
+tok 304a9a14
+tok 30af3f9d
+tok 301e1183
+tok 309cf6ce
+tok 307fc02c
+tok 3014a7ea
+tok 308966b9
+tok 303d0214
+tok 3074cd8e
+tok 300b345b
+tok 30b56cec
+tok 30db055a
+tok 301d050e
+tok 3019fbd6
+tok 30f7464e
+tok 30da7562
+tok 302d6b40
+tok 3082d0fd
+tok 3063dad4
+tok 305e84b1
+tok 301ac477
+tok 30494634
+tok 30cdca31
+tok 304a278a
+tok 301694c8
+tok 3033b2a1
+tok 30c87bdb
+tok 304311f3
+tok 30161f06
+tok 30c42826
+tok 30aa1004
+tok 30adb8ae
+tok 30cd68c7
+tok 30407c68
+tok 30856ea0
+tok 30ab4e40
+tok 30b0345d
+tok 30aa41cb
+tok 302d3965
+tok 3022c7ec
+tok 30f407dd
+tok 3f000000 MB_END
+mb 1 1 0 P_Skip
+tok 10001000 MB_START 1 0
+tok 11480000 MB_TYPE P_Skip
+tok 19000000 MB_CBP 0
+tok 12000033 MB_QP 51
+tok 3f000000 MB_END
+mb 2 0 1 P_L0_16x16
+tok 10000001 MB_START 0 1
+tok 11220000 MB_TYPE P_L0_16x16
+tok 18000001 REF_IDX L0 part 0 1
+tok 14000001 MVD L0 part 0 sub 0 x 1
+tok 14040001 MVD L0 part 0 sub 0 y 1
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 12000033 MB_QP 51
+tok 3f000000 MB_END
+mb 3 1 1 I_PCM
+tok 10001001 MB_START 1 1
+tok 11100000 MB_TYPE I_PCM
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 12000033 MB_QP 51
+tok 30c7cd72
+tok 3038d5c5
+tok 30b7d9b8
+tok 308a251b
+tok 301b3143
+tok 30f866f5
+tok 30cbf666
+tok 302991aa
+tok 30ea44e0
+tok 3082cfe9
+tok 3085537b
+tok 304311df
+tok 303799ad
+tok 30aab555
+tok 30c7e43a
+tok 300d26ce
+tok 30c783d0
+tok 30037cac
+tok 30365da9
+tok 307b174b
+tok 301e172b
+tok 30e24723
+tok 3036318a
+tok 3041e6e9
+tok 30802863
+tok 305bfbae
+tok 30ea9562
+tok 30d259fe
+tok 30f04cdc
+tok 30423c01
+tok 30387d74
+tok 3063f19c
+tok 3033d5ba
+tok 302a6e8f
+tok 30c29dc6
+tok 30e8f597
+tok 30cdd8e0
+tok 3069b58d
+tok 30ec681a
+tok 30156885
+tok 300229f3
+tok 3011f4ef
+tok 30dc13f5
+tok 305d0db8
+tok 30d55b57
+tok 30f6d069
+tok 3074929a
+tok 30f56945
+tok 300bc32f
+tok 30aead6e
+tok 3059980f
+tok 30d1bf00
+tok 30287560
+tok 308bae33
+tok 30ef9b16
+tok 30a4157c
+tok 3070458e
+tok 30a2b9ac
+tok 3059cd34
+tok 30e42d0e
+tok 30e6c71d
+tok 30c7708c
+tok 307d23ad
+tok 30c38cca
+tok 304f4e31
+tok 308d3749
+tok 30fd5084
+tok 30367584
+tok 302fefad
+tok 30493415
+tok 303eca7e
+tok 30f0eecf
+tok 30ca7d36
+tok 300f49e5
+tok 3063c31f
+tok 3067b901
+tok 30238e30
+tok 30b31b6c
+tok 30512fab
+tok 30cd5b2c
+tok 30ff74be
+tok 30c80e1f
+tok 30acc425
+tok 30161724
+tok 30e244c5
+tok 30a44533
+tok 30d8f452
+tok 30f8f37f
+tok 3010d2ea
+tok 3058a699
+tok 30f9f4b6
+tok 30e5b18f
+tok 308cb18e
+tok 30bbd308
+tok 30f2b895
+tok 3012d669
+tok 301c36d8
+tok 306030f2
+tok 3068f4f2
+tok 3073a5e1
+tok 304175aa
+tok 309ae38c
+tok 30bf1b92
+tok 30bc248a
+tok 304242a9
+tok 307ececa
+tok 301a62f9
+tok 306015b9
+tok 30213039
+tok 30df9660
+tok 305ebd6b
+tok 3094fd82
+tok 30a4957d
+tok 30539fc1
+tok 302fe0eb
+tok 304c1fb9
+tok 304c835b
+tok 302c0d22
+tok 30f13e3e
+tok 303c81f1
+tok 3060ce75
+tok 307fc377
+tok 30c80ce8
+tok 30d7e580
+tok 30e30c2f
+tok 30206674
+tok 30973e2d
+tok 3052d078
+tok 3f000000 MB_END
+tok 40000000 SLICE_END
+tok 41000000 PIC_END
+
+pic 4 P poc 8 frame_num 4 ref 1 idr 0
+slice 0 type 0 qp 35 dbk 0 0 0 nref 3 0
+tok 01002002 SPS_DIMS 2x2 MBs
+tok 074d1e1e SPS_INFO profile 77 level 30 refs 3
+tok 08880400 SPS_POC type 2 log2_max_frame_num 4 log2_max_poc_lsb 0
+tok 09000000 SPS_CROP 0 0 0 0
+tok 02030000 SLICE_HDR type 0 idr 0 nal_ref_idc 1 cabac 1
+tok 06000000 SLICE_FIRST 0
+tok 05200004 SLICE_REF l0 2 l1 0 frame_num 4
+tok 0e000000 DRPM adaptive 0
+tok 03230000 SLICE_QP 35 chroma offsets 0 0
+tok 04100000 SLICE_DBLK idc 0 A 0 B 0
+mb 0 0 0 P_L0_16x16
+tok 10000000 MB_START 0 0
+tok 11220000 MB_TYPE P_L0_16x16
+tok 18000002 REF_IDX L0 part 0 2
+tok 1400ffd8 MVD L0 part 0 sub 0 x -40
+tok 1404000c MVD L0 part 0 sub 0 y 12
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 12000023 MB_QP 35
+tok 3f000000 MB_END
+mb 1 1 0 P_L0_16x16
+tok 10001000 MB_START 1 0
+tok 11220000 MB_TYPE P_L0_16x16
+tok 18000001 REF_IDX L0 part 0 1
+tok 14000002 MVD L0 part 0 sub 0 x 2
+tok 1404ffff MVD L0 part 0 sub 0 y -1
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 12000023 MB_QP 35
+tok 3f000000 MB_END
+mb 2 0 1 P_L0_16x16
+tok 10000001 MB_START 0 1
+tok 11220000 MB_TYPE P_L0_16x16
+tok 18000000 REF_IDX L0 part 0 0
+tok 14000009 MVD L0 part 0 sub 0 x 9
+tok 1404001e MVD L0 part 0 sub 0 y 30
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 12000023 MB_QP 35
+tok 3f000000 MB_END
+mb 3 1 1 I_NxN
+tok 10001001 MB_START 1 1
+tok 11000000 MB_TYPE I_NxN
+tok 13000002 I4_MODE blk 0 mode 2
+tok 13000012 I4_MODE blk 1 mode 2
+tok 13000022 I4_MODE blk 2 mode 2
+tok 13000032 I4_MODE blk 3 mode 2
+tok 13000042 I4_MODE blk 4 mode 2
+tok 13000052 I4_MODE blk 5 mode 2
+tok 13000062 I4_MODE blk 6 mode 2
+tok 13000072 I4_MODE blk 7 mode 2
+tok 13000082 I4_MODE blk 8 mode 2
+tok 13000092 I4_MODE blk 9 mode 2
+tok 130000a2 I4_MODE blk 10 mode 2
+tok 130000b2 I4_MODE blk 11 mode 2
+tok 130000c2 I4_MODE blk 12 mode 2
+tok 130000d2 I4_MODE blk 13 mode 2
+tok 130000e2 I4_MODE blk 14 mode 2
+tok 130000f2 I4_MODE blk 15 mode 2
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 12000023 MB_QP 35
+tok 3f000000 MB_END
+tok 40000000 SLICE_END
+tok 41000000 PIC_END
+
+pic 5 P poc 10 frame_num 5 ref 1 idr 0
+slice 0 type 0 qp 28 dbk 0 0 0 nref 1 0
+tok 01002002 SPS_DIMS 2x2 MBs
+tok 074d1e1e SPS_INFO profile 77 level 30 refs 3
+tok 08880400 SPS_POC type 2 log2_max_frame_num 4 log2_max_poc_lsb 0
+tok 09000000 SPS_CROP 0 0 0 0
+tok 02030000 SLICE_HDR type 0 idr 0 nal_ref_idc 1 cabac 1
+tok 06000000 SLICE_FIRST 0
+tok 05000005 SLICE_REF l0 0 l1 0 frame_num 5
+tok 0e000000 DRPM adaptive 0
+tok 031c0000 SLICE_QP 28 chroma offsets 0 0
+tok 04000000 SLICE_DBLK idc 0 A 0 B 0
+mb 0 0 0 I_NxN
+tok 10000000 MB_START 0 0
+tok 11000000 MB_TYPE I_NxN
+tok 13000002 I4_MODE blk 0 mode 2
+tok 13000012 I4_MODE blk 1 mode 2
+tok 13000022 I4_MODE blk 2 mode 2
+tok 13000032 I4_MODE blk 3 mode 2
+tok 13000042 I4_MODE blk 4 mode 2
+tok 13000052 I4_MODE blk 5 mode 2
+tok 13000062 I4_MODE blk 6 mode 2
+tok 13000072 I4_MODE blk 7 mode 2
+tok 13000082 I4_MODE blk 8 mode 2
+tok 13000092 I4_MODE blk 9 mode 2
+tok 130000a2 I4_MODE blk 10 mode 2
+tok 130000b2 I4_MODE blk 11 mode 2
+tok 130000c2 I4_MODE blk 12 mode 2
+tok 130000d2 I4_MODE blk 13 mode 2
+tok 130000e2 I4_MODE blk 14 mode 2
+tok 130000f2 I4_MODE blk 15 mode 2
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 1200001c MB_QP 28
+tok 3f000000 MB_END
+mb 1 1 0 P_L0_16x16
+tok 10001000 MB_START 1 0
+tok 11220000 MB_TYPE P_L0_16x16
+tok 18000000 REF_IDX L0 part 0 0
+tok 14000000 MVD L0 part 0 sub 0 x 0
+tok 14040000 MVD L0 part 0 sub 0 y 0
+tok 19000000 MB_CBP cbp 0 chroma_pred 0 t8 0
+tok 1200001c MB_QP 28
+tok 3f000000 MB_END
+mb 2 0 1 P_Skip
+tok 10000001 MB_START 0 1
+tok 11480000 MB_TYPE P_Skip
+tok 19000000 MB_CBP 0
+tok 1200001c MB_QP 28
+tok 3f000000 MB_END
+mb 3 1 1 P_Skip
+tok 10001001 MB_START 1 1
+tok 11480000 MB_TYPE P_Skip
+tok 19000000 MB_CBP 0
+tok 1200001c MB_QP 28
+tok 3f000000 MB_END
+tok 40000000 SLICE_END
+tok 41000000 PIC_END

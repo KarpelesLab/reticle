@@ -7,8 +7,13 @@
 //! | `h264_parse_agrees_with_ffmpeg_on_every_macroblock` | every structural corpus decodes to the macroblock classes and QPY ffmpeg's decoder reports, picture for picture, with no `ERROR` token and the token grammar of docs/h264-decoder.md §1 respected |
 //! | `h264_parse_holds_a_stream_under_backpressure` | the same token stream comes out when the consumer stalls at random and the producer gaps at random |
 //! | `h264_parse_reports_truncation_and_survives_corruption` | a slice cut short is one `ERROR` code 6 and costs only its picture; forty single-bit corruptions of slice data never stop the parser or lose the last picture's end |
-//! | `h264_parse_matches_the_models_token_dumps` | token for token against `tools/h264_model.py`'s dumps, `testdata/ip/h264_tokens_*.txt` |
-//! | `h264_parse_cycles_per_macroblock` (`#[ignore]`) | prints cycles per macroblock on each corpus |
+//! | `h264_parse_matches_the_models_token_dumps` | token for token against `tools/h264_model.py`'s dumps, `testdata/ip/h264_tokens_*.txt`: four CAVLC and ten CABAC |
+//! | `h264_parse_decodes_cabac_and_refuses_b_slices` | a Main profile stream with B pictures: every I and P slice is decoded with CABAC, every B slice is one `ERROR` code 4 and nothing else |
+//! | `a_wrong_cabac_context_or_sign_is_caught` | three deliberate faults in `h264_cabac.v` each make the model comparison fail, and says which of them the ffmpeg comparison would also have seen |
+//! | `the_cabac_tables_are_what_the_generator_writes` | `rtl/h264_cabac_tables.v` is `tools/gen_cabac.py`'s output from the model's tables (needs python3) |
+//! | `the_cabac_token_dumps_are_what_the_model_writes` | each committed CABAC token dump is the model's, regenerated (needs python3) |
+//! | `h264_parse_matches_the_model_on_whole_streams` (`#[ignore]`) | every stream of `testdata/ip/h264/` in full against the model run there and then; B and scaling-matrix streams must be refused (needs python3) |
+//! | `h264_parse_cycles_per_macroblock` (`#[ignore]`) | prints cycles per macroblock on each corpus and each dump |
 //!
 //! What the ffmpeg comparison catches and what it does not: ffmpeg prints a
 //! class and a QPY per macroblock, so a wrong coefficient value or a wrong
@@ -18,11 +23,19 @@
 //! the rails within a macroblock or two. A wrong level *sign*, a wrong
 //! scan position or a wrong resolved intra mode consumes the same bits and
 //! is caught only by the model's dumps.
+//!
+//! CABAC is the same and more so: a wrong context index, a wrong bin or a
+//! context state off by one changes the arithmetic decoder's interval, and
+//! every bin after it is noise, so the slice ends in an `ERROR` or in
+//! classes ffmpeg does not report. What it leaves alone is what is decoded
+//! in bypass and changes no later context: a level's or an mvd's sign.
+//! `a_wrong_cabac_context_or_sign_is_caught` shows one of each.
 #![cfg(all(feature = "verilog", feature = "sim"))]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use reticle::diag::Diagnostics;
 use reticle::ip::IpManifest;
@@ -65,10 +78,16 @@ fn sources() -> Vec<(String, String)> {
 }
 
 fn design(top: &str) -> Design {
+    design_of(top, sources())
+}
+
+/// `top` elaborated from `sources`: the package's, or a copy with a fault
+/// put in.
+fn design_of(top: &str, sources: Vec<(String, String)>) -> Design {
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();
     let mut files = Vec::new();
-    for (path, text) in sources() {
+    for (path, text) in sources {
         let id = map.add(path.clone(), &text).expect("fits");
         files.push(parse_source(
             &mut map,
@@ -379,6 +398,9 @@ struct Run {
     /// The cycle each token left on.
     cycles: Vec<u64>,
     total_cycles: u64,
+    /// Bins the arithmetic decoder decoded: decisions, bypass and
+    /// terminate alike.
+    bins: u64,
 }
 
 /// A small deterministic generator for stalls.
@@ -405,6 +427,8 @@ fn run(sim: &mut CompiledSim<'_>, stream: &[u8], stall: u32, seed: u64) -> Run {
     let tok = net(sim, "tok");
     let tok_valid = net(sim, "tok_valid");
     let tok_ready = net(sim, "tok_ready");
+    // High on the cycle a CABAC bin is decoded.
+    let bin = net(sim, "u_cab.d_exec");
     let mut rng = Lcg(seed);
 
     sim.set(in_valid, Logic::from_bool(false));
@@ -421,6 +445,7 @@ fn run(sim: &mut CompiledSim<'_>, stream: &[u8], stall: u32, seed: u64) -> Run {
         tokens: Vec::new(),
         cycles: Vec::new(),
         total_cycles: 0,
+        bins: 0,
     };
     let mut idle = 0u64;
     let mut cycle = 0u64;
@@ -438,6 +463,7 @@ fn run(sim: &mut CompiledSim<'_>, stream: &[u8], stall: u32, seed: u64) -> Run {
         sim.set(tok_ready, Logic::from_bool(accept));
         let took = offer && get(sim, in_ready) == 1;
         let gave = accept && get(sim, tok_valid) == 1;
+        out.bins += get(sim, bin);
         if gave {
             out.tokens
                 .push(u32::try_from(get(sim, tok)).expect("32 bits"));
@@ -564,9 +590,16 @@ fn structure(tokens: &[u32]) -> Vec<Picture> {
                 }
                 let mut blocks = 0;
                 while tag(tokens[i]) == 0x20 {
-                    let tc = data(tokens[i]) & 0x1F;
+                    let mut tc = data(tokens[i]) & 0x1F;
                     let cat = (data(tokens[i]) >> 20) & 0xF;
                     i += 1;
+                    if cat == 7 && tc == 31 {
+                        // An 8x8 block's TotalCoeff saturates at 31: count
+                        // its COEF tokens instead.
+                        let n = tokens[i..].iter().take_while(|t| tag(**t) == 0x21).count();
+                        tc = u32::try_from(n).expect("a count of tokens");
+                        assert!((31..=64).contains(&tc), "{tc} coefficients in an 8x8 block");
+                    }
                     let mut last = 64;
                     for _ in 0..tc {
                         assert_eq!(tag(tokens[i]), 0x21, "COEF at {i}");
@@ -575,8 +608,8 @@ fn structure(tokens: &[u32]) -> Vec<Picture> {
                         let level = data(tokens[i]) & 0xFFFF;
                         assert!(level != 0, "a zero level at {i}");
                         let limit = match cat {
-                            0 | 2 => 16,
                             3 | 4 => 4,
+                            7 => 64,
                             _ => 16,
                         };
                         assert!(p < limit, "position {p} in category {cat}");
@@ -666,11 +699,25 @@ fn h264_parse_holds_a_stream_under_backpressure() {
     let d = design("h264_parse");
     let mut sim = compiled(&d);
     let all = corpora();
-    let corpus = all.iter().min_by_key(|c| c.stream.len()).expect("a corpus");
-    let clean = run(&mut sim, &corpus.stream, 0, 1);
-    for (stall, seed) in [(30, 7u64), (70, 11)] {
-        let r = run(&mut sim, &corpus.stream, stall, seed);
-        assert_eq!(r.tokens, clean.tokens, "{} at {stall}% stalls", corpus.name);
+    // The smallest CAVLC corpus and the smallest CABAC one: the arithmetic
+    // decoder takes its bytes on a path of its own and holds a token until
+    // the output slot is free, so it needs the stalls as much.
+    for cabac in [false, true] {
+        let corpus = all
+            .iter()
+            .filter(|c| c.name.starts_with("cabac") == cabac)
+            .min_by_key(|c| c.stream.len())
+            .expect("a corpus");
+        let clean = run(&mut sim, &corpus.stream, 0, 1);
+        assert!(
+            clean.tokens.iter().any(|t| t >> 24 == 0x41),
+            "{}: no picture came out",
+            corpus.name
+        );
+        for (stall, seed) in [(30, 7u64), (70, 11)] {
+            let r = run(&mut sim, &corpus.stream, stall, seed);
+            assert_eq!(r.tokens, clean.tokens, "{} at {stall}% stalls", corpus.name);
+        }
     }
 }
 
@@ -692,15 +739,28 @@ fn nal_starts(stream: &[u8]) -> Vec<usize> {
 /// parser taking input (`run` asserts every byte was taken). What it would
 /// not: a corruption decoded into plausible but wrong tokens, which no
 /// parser can tell from a valid stream.
+///
+/// Once with CAVLC (`tiny`) and once with CABAC (`cabac`, the same
+/// pictures). A corrupted arithmetic stream never says where it went
+/// wrong: every bin after the fault is noise, and what bounds the decoding
+/// is that each syntax element has a longest binarisation, each macroblock
+/// a fixed number of elements, and the picture a last macroblock. `run`
+/// gives the parser 400 cycles a byte and fails if it has not finished.
 #[test]
 fn h264_parse_reports_truncation_and_survives_corruption() {
     let d = design("h264_parse");
     let mut sim = compiled(&d);
     let all = corpora();
-    let corpus = all
-        .iter()
-        .find(|c| c.name == "tiny")
-        .expect("the tiny corpus");
+    for name in ["tiny", "cabac"] {
+        let corpus = all
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("the {name} corpus"));
+        truncation_and_corruption(&mut sim, corpus);
+    }
+}
+
+fn truncation_and_corruption(sim: &mut CompiledSim<'_>, corpus: &Corpus) {
     let starts = nal_starts(&corpus.stream);
     // The IDR slice, NAL type 5, and the NAL unit after it.
     let idr = starts
@@ -710,7 +770,7 @@ fn h264_parse_reports_truncation_and_survives_corruption() {
     let (from, to) = (starts[idr], starts[idr + 1] - 4);
     let mut cut = corpus.stream[..from + (to - from) / 2].to_vec();
     cut.extend_from_slice(&corpus.stream[to..]);
-    let r = run(&mut sim, &cut, 0, 1);
+    let r = run(sim, &cut, 0, 1);
     let errors: Vec<u32> = r
         .tokens
         .iter()
@@ -742,7 +802,7 @@ fn h264_parse_reports_truncation_and_survives_corruption() {
         // A byte of slice data: past the first slice's header bytes.
         let at = from + 4 + (rng.next() as usize) % (to - from - 4);
         bad[at] ^= 1 << (rng.next() % 8);
-        let r = run(&mut sim, &bad, 0, 1);
+        let r = run(sim, &bad, 0, 1);
         if r.tokens.iter().any(|t| *t >> 24 == 0x7F) {
             reported += 1;
         }
@@ -754,7 +814,10 @@ fn h264_parse_reports_truncation_and_survives_corruption() {
             "corruption at {at}"
         );
     }
-    println!("{reported} of {trials} single-bit corruptions reported an ERROR");
+    println!(
+        "{}: {reported} of {trials} single-bit corruptions reported an ERROR",
+        corpus.name
+    );
 }
 
 #[test]
@@ -762,7 +825,45 @@ fn h264_parse_reports_truncation_and_survives_corruption() {
 fn h264_parse_cycles_per_macroblock() {
     let d = design("h264_parse");
     let mut sim = compiled(&d);
-    for corpus in corpora() {
+    // The structural corpora, and the streams of the model's token dumps.
+    let mut all = corpora();
+    for (file, text) in dumps() {
+        let (stream, _) = parse_dump(&text);
+        all.push(Corpus {
+            name: file
+                .trim_start_matches("h264_tokens_")
+                .trim_end_matches(".txt")
+                .to_owned(),
+            stream,
+            pics: Vec::new(),
+        });
+    }
+    // And any streams too large to commit: every `.264` of the directory
+    // `RETICLE_H264_EXTRA` names.
+    if let Some(dir) = std::env::var_os("RETICLE_H264_EXTRA") {
+        let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
+            .expect("RETICLE_H264_EXTRA")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "264"))
+            .collect();
+        paths.sort();
+        if std::env::var_os("RETICLE_H264_EXTRA_ONLY").is_some() {
+            all.clear();
+        }
+        for path in paths {
+            all.push(Corpus {
+                name: path
+                    .file_stem()
+                    .expect("a name")
+                    .to_string_lossy()
+                    .into_owned(),
+                stream: fs::read(&path).expect("the stream"),
+                pics: Vec::new(),
+            });
+        }
+    }
+    for corpus in all {
         let r = run(&mut sim, &corpus.stream, 0, 1);
         // Cycles between consecutive MB_START tokens, per macroblock kind.
         let mut starts = Vec::new();
@@ -780,14 +881,37 @@ fn h264_parse_cycles_per_macroblock() {
             e.2 = e.2.max(span);
         }
         let mbs = starts.len().max(1) as u64;
+        // What a CABAC slice costs before its first macroblock: the cycles
+        // from SLICE_DBLK, the last header token, to the first MB_START.
+        let mut slice_start = Vec::new();
+        for (k, t) in r.tokens.iter().enumerate() {
+            if t >> 24 == 0x04 && r.tokens.get(k + 1).is_some_and(|n| n >> 24 == 0x10) {
+                slice_start.push(r.cycles[k + 1] - r.cycles[k]);
+            }
+        }
         println!(
-            "{}: {} bytes, {mbs} macroblocks, {} cycles, {:.1} cycles/MB overall, {:.2} cycles/byte",
+            "{}: {} bytes, {mbs} macroblocks, {} cycles, {:.1} cycles/MB overall, {:.2} cycles/byte, slice start {:?}..{:?} cycles",
             corpus.name,
             corpus.stream.len(),
             r.total_cycles,
             r.total_cycles as f64 / mbs as f64,
-            r.total_cycles as f64 / corpus.stream.len() as f64
+            r.total_cycles as f64 / corpus.stream.len() as f64,
+            slice_start.iter().min(),
+            slice_start.iter().max()
         );
+        if r.bins != 0 {
+            // The cycles of slice data alone: everything but the slices'
+            // starts, over the bins decoded.
+            let data = r.total_cycles - slice_start.iter().sum::<u64>();
+            println!(
+                "    {} bins, {:.1} bins/MB, {:.2} bins/byte, {:.2} cycles/bin over slice data, {:.0} cycles/MB beyond two a bin",
+                r.bins,
+                r.bins as f64 / mbs as f64,
+                r.bins as f64 / corpus.stream.len() as f64,
+                data as f64 / r.bins as f64,
+                (data as f64 - 2.0 * r.bins as f64) / mbs as f64
+            );
+        }
         for (kind, (n, sum, max)) in by_kind {
             println!(
                 "    kind {kind:2}: {n:5} MBs, mean {:.1}, max {max} cycles",
@@ -795,6 +919,66 @@ fn h264_parse_cycles_per_macroblock() {
             );
         }
     }
+}
+
+/// One of the model's token dumps as the parser's input and expected
+/// output: its `nal` lines, each behind a four-byte start code, and its
+/// `tok` lines.
+fn parse_dump(text: &str) -> (Vec<u8>, Vec<u32>) {
+    let mut stream = Vec::new();
+    let mut want = Vec::new();
+    for line in text.lines() {
+        let p: Vec<&str> = line.split_whitespace().collect();
+        match p.first() {
+            Some(&"nal") => {
+                stream.extend_from_slice(&[0, 0, 0, 1]);
+                for i in (0..p[1].len()).step_by(2) {
+                    stream.push(u8::from_str_radix(&p[1][i..i + 2], 16).expect("hex"));
+                }
+            }
+            Some(&"tok") => want.push(u32::from_str_radix(p[1], 16).expect("hex")),
+            _ => {}
+        }
+    }
+    (stream, want)
+}
+
+/// The committed token dumps, by file name, in name order.
+fn dumps() -> Vec<(String, String)> {
+    let dir = root().join("testdata/ip");
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .expect("testdata/ip")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("h264_tokens_") && n.ends_with(".txt"))
+        .collect();
+    names.sort();
+    names
+        .into_iter()
+        .map(|file| {
+            let text = read(&format!("testdata/ip/{file}"));
+            (file, text)
+        })
+        .collect()
+}
+
+/// Whether a token stream is a CABAC one: its first `SLICE_HDR` says so.
+fn is_cabac(tokens: &[u32]) -> bool {
+    tokens
+        .iter()
+        .find(|t| *t >> 24 == 0x02)
+        .is_some_and(|t| t >> 16 & 1 == 1)
+}
+
+/// Fails at the first token that is not the model's.
+fn assert_tokens(name: &str, got: &[u32], want: &[u32]) {
+    for (k, (g, w)) in got.iter().zip(want).enumerate() {
+        assert_eq!(
+            g, w,
+            "{name}: token {k}: got {g:08x}, the model says {w:08x}"
+        );
+    }
+    assert_eq!(got.len(), want.len(), "{name}: token count");
 }
 
 /// The software model's token dumps, `testdata/ip/h264_tokens_*.txt`
@@ -806,46 +990,419 @@ fn h264_parse_cycles_per_macroblock() {
 /// was written separately from the same Recommendation and is bit-exact
 /// with ffmpeg's decoded pictures, so a level sign, a scan position, a
 /// resolved intra mode or an mvd that is wrong here is caught here.
+///
+/// What it would not catch: a fault in a part of the syntax no dump
+/// reaches. For CABAC the ten dumps reach every element of I and P
+/// macroblocks, both transforms, I_PCM, three slices a picture, a picture
+/// seventeen macroblocks wide and all three cabac_init_idc tables; they do
+/// not reach a level beyond 672 (what QP 1 gives) or an mvd beyond 40, a
+/// ref_idx above 3, or a slice that starts in the middle of a row.
 #[test]
 fn h264_parse_matches_the_models_token_dumps() {
-    let dir = root().join("testdata/ip");
-    let mut names: Vec<String> = fs::read_dir(&dir)
-        .expect("testdata/ip")
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with("h264_tokens_") && n.ends_with(".txt"))
-        .collect();
-    names.sort();
-    assert!(!names.is_empty(), "no testdata/ip/h264_tokens_*.txt");
+    let all = dumps();
+    assert!(!all.is_empty(), "no testdata/ip/h264_tokens_*.txt");
     let d = design("h264_parse");
     let mut sim = compiled(&d);
-    let mut total = 0;
-    for file in &names {
-        let text = read(&format!("testdata/ip/{file}"));
-        let mut stream = Vec::new();
-        let mut want = Vec::new();
-        for line in text.lines() {
-            let p: Vec<&str> = line.split_whitespace().collect();
-            match p.first() {
-                Some(&"nal") => {
-                    stream.extend_from_slice(&[0, 0, 0, 1]);
-                    for i in (0..p[1].len()).step_by(2) {
-                        stream.push(u8::from_str_radix(&p[1][i..i + 2], 16).expect("hex"));
-                    }
-                }
-                Some(&"tok") => want.push(u32::from_str_radix(p[1], 16).expect("hex")),
-                _ => {}
-            }
-        }
+    let (mut total, mut cabac, mut cabac_dumps) = (0, 0, 0);
+    for (file, text) in &all {
+        let (stream, want) = parse_dump(text);
         let r = run(&mut sim, &stream, 0, 1);
-        for (k, (g, w)) in r.tokens.iter().zip(&want).enumerate() {
-            assert_eq!(
-                g, w,
-                "{file}: token {k}: got {g:08x}, the model says {w:08x}"
-            );
-        }
-        assert_eq!(r.tokens.len(), want.len(), "{file}: token count");
+        assert_tokens(file, &r.tokens, &want);
         total += want.len();
+        if is_cabac(&want) {
+            cabac += want.len();
+            cabac_dumps += 1;
+        }
     }
-    println!("{} model dumps, {total} tokens, matched", names.len());
+    assert!(cabac_dumps >= 10, "the CABAC dumps are missing");
+    println!(
+        "{} model dumps, {total} tokens, matched; {cabac_dumps} of them CABAC, {cabac} tokens",
+        all.len()
+    );
+}
+
+/// The slice_type (0..9) of a slice NAL unit whose payload starts at
+/// `at`, or `None` for another NAL unit type. first_mb_in_slice and
+/// slice_type are the first two ue(v) of the header; neither is long
+/// enough here for an emulation prevention byte to fall inside them.
+fn slice_type(stream: &[u8], at: usize) -> Option<u32> {
+    if !matches!(stream[at] & 0x1F, 1 | 5) {
+        return None;
+    }
+    let bit = |n: usize| u32::from(stream[at + 1 + n / 8] >> (7 - n % 8) & 1);
+    let mut pos = 0;
+    let mut ue = || {
+        let mut zeros = 0;
+        while bit(pos) == 0 {
+            zeros += 1;
+            pos += 1;
+        }
+        let mut v = 0;
+        for _ in 0..=zeros {
+            v = v << 1 | bit(pos);
+            pos += 1;
+        }
+        v - 1
+    };
+    let _first_mb = ue();
+    Some(ue())
+}
+
+/// CABAC is decoded, and B slices are still refused.
+///
+/// This parser used to report every CABAC slice with `ERROR` code 4. It
+/// decodes the I and P ones now; a B slice, CABAC or not, is still code 4,
+/// because nothing after the parser can use one yet. The stream is
+/// `high_8x8_64x48`: High profile, CABAC, the 8x8 transform, an IDR, P
+/// pictures and B pictures between them.
+///
+/// What it would catch: a CABAC slice refused, a B slice let through as
+/// if it were P, a refusal that takes the slice after it along, and a
+/// decoded picture with a macroblock missing. What it would not: a wrong
+/// token inside a decoded slice, which is the dump comparison's to find.
+#[test]
+fn h264_parse_decodes_cabac_and_refuses_b_slices() {
+    let stream = fs::read(root().join("testdata/ip/h264/high_8x8_64x48.264")).expect("the stream");
+    let types: Vec<u32> = nal_starts(&stream)
+        .into_iter()
+        .filter_map(|at| slice_type(&stream, at))
+        .map(|t| t % 5)
+        .collect();
+    let b = types.iter().filter(|&&t| t == 1).count();
+    let ip = types.iter().filter(|&&t| t == 0 || t == 2).count();
+    assert!(b >= 2 && ip >= 2, "{b} B slices and {ip} I or P slices");
+    assert_eq!(b + ip, types.len(), "only I, P and B slices");
+
+    let d = design("h264_parse");
+    let mut sim = compiled(&d);
+    let r = run(&mut sim, &stream, 0, 1);
+    let errors: Vec<u32> = r
+        .tokens
+        .iter()
+        .filter(|t| *t >> 24 == 0x7F)
+        .copied()
+        .collect();
+    assert_eq!(errors.len(), b, "one ERROR a B slice: {errors:08x?}");
+    for e in &errors {
+        assert_eq!(
+            e >> 16 & 0xFF,
+            4,
+            "ERROR {e:08x}: the code for an unsupported slice"
+        );
+    }
+    let headers: Vec<u32> = r
+        .tokens
+        .iter()
+        .filter(|t| *t >> 24 == 0x02)
+        .copied()
+        .collect();
+    assert_eq!(
+        headers.len(),
+        ip,
+        "a SLICE_HDR for each I and P slice, none for a B slice"
+    );
+    for h in &headers {
+        assert_eq!(
+            h >> 16 & 1,
+            1,
+            "SLICE_HDR {h:08x}: entropy_coding_mode_flag"
+        );
+        assert!(matches!(h >> 20 & 0xF, 0 | 2), "SLICE_HDR {h:08x}: I or P");
+    }
+    // One slice a picture here, so each decoded slice is a whole picture:
+    // 4x3 macroblocks, and its end.
+    let count = |tag: u32| r.tokens.iter().filter(|t| *t >> 24 == tag).count();
+    assert_eq!(count(0x41), ip, "PIC_END for each decoded picture");
+    assert_eq!(
+        count(0x10),
+        ip * 12,
+        "every macroblock of each decoded picture"
+    );
+    assert_eq!(count(0x3F), ip * 12, "and its MB_END");
+    println!(
+        "{ip} I and P slices decoded with CABAC, {b} B slices refused, {} tokens",
+        r.tokens.len()
+    );
+}
+
+/// What ffmpeg's maps say of a token stream: per macroblock its position,
+/// kind and QPY, or `None` when the stream holds an `ERROR`.
+fn classes(tokens: &[u32]) -> Option<Vec<(u32, u32, u32)>> {
+    let mut out = Vec::new();
+    for (k, t) in tokens.iter().enumerate() {
+        match t >> 24 {
+            0x7F => return None,
+            0x10 => out.push((t & 0xFF_FFFF, tokens.get(k + 1)? >> 19 & 0x1F, 0)),
+            0x12 => out.last_mut()?.2 = t & 0xFF,
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+/// Deliberate faults in the CABAC decoder, and which check sees each.
+///
+/// Each fault is one edit of `h264_cabac.v`, simulated on the stream of
+/// one of the model's CABAC dumps. The model comparison must fail for all
+/// three. The second verdict is what the ffmpeg comparison could have
+/// seen: whether the macroblock kinds and QPY, which is all ffmpeg's maps
+/// hold, still agree with the model's.
+///
+/// * coded_block_flag's ctxIdxInc with the two neighbours' weights
+///   swapped (9.3.3.1.1.9 has condTermFlagA + 2 * condTermFlagB): a wrong
+///   context, so the decoder's interval is wrong from that bin on and both
+///   checks see it.
+/// * mb_skip_flag's ctxIdxInc counting skipped neighbours instead of
+///   unskipped ones: the same.
+/// * a level's sign inverted: a bypass bin, read correctly and used
+///   wrongly, so every later bin is right. Only the model sees it. This is
+///   the kind of fault the dumps exist for.
+///
+/// What this test would not catch is a fault it does not inject; it is
+/// here to show that the comparison has teeth, not to enumerate faults.
+#[test]
+fn a_wrong_cabac_context_or_sign_is_caught() {
+    let text = read("testdata/ip/h264_tokens_cabac_aq_64x48.txt");
+    let (stream, want) = parse_dump(&text);
+    let want_classes = classes(&want).expect("the model's dump has no ERROR");
+    let faults: [(&str, &str, &str, bool); 3] = [
+        (
+            "coded_block_flag ctxIdxInc swapped",
+            "inc_n = {cbf_b, cbf_a};",
+            "inc_n = {cbf_a, cbf_b};",
+            true,
+        ),
+        (
+            "mb_skip_flag ctxIdxInc inverted",
+            "{1'b0, avail_a && !l_skip_q} + {1'b0, avail_b && !t_skip}",
+            "{1'b0, avail_a && l_skip_q} + {1'b0, avail_b && t_skip}",
+            true,
+        ),
+        (
+            "level sign inverted",
+            "bin_q ? (16'd0 - lvl[15:0]) : lvl[15:0]",
+            "bin_q ? lvl[15:0] : (16'd0 - lvl[15:0])",
+            false,
+        ),
+    ];
+    for (what, from, to, ffmpeg_sees) in faults {
+        let mut src = sources();
+        let file = src
+            .iter_mut()
+            .find(|(p, _)| p.ends_with("h264_cabac.v"))
+            .expect("h264_cabac.v");
+        assert_eq!(file.1.matches(from).count(), 1, "{what}: the line to break");
+        file.1 = file.1.replace(from, to);
+        let d = design_of("h264_parse", src);
+        let mut sim = compiled(&d);
+        let r = run(&mut sim, &stream, 0, 1);
+        assert_ne!(
+            r.tokens, want,
+            "{what}: the model comparison did not see it"
+        );
+        let seen = classes(&r.tokens).is_none_or(|c| c != want_classes);
+        assert_eq!(
+            seen, ffmpeg_sees,
+            "{what}: whether macroblock kinds and QPY alone show it"
+        );
+        let first = r
+            .tokens
+            .iter()
+            .zip(&want)
+            .position(|(g, w)| g != w)
+            .unwrap_or(want.len().min(r.tokens.len()));
+        println!(
+            "{what}: first wrong token {first} of {}; kinds and QPY {}",
+            want.len(),
+            if seen { "differ too" } else { "still agree" }
+        );
+    }
+}
+
+/// The Python interpreter, or `None` (with the reason printed) when there
+/// is none.
+fn python() -> Option<&'static str> {
+    match Command::new("python3").arg("--version").output() {
+        Ok(o) if o.status.success() => Some("python3"),
+        _ => {
+            println!("skipping: python3 is not installed");
+            None
+        }
+    }
+}
+
+/// `rtl/h264_cabac_tables.v` is what `tools/gen_cabac.py` writes from the
+/// tables the model decodes with, so the two cannot hold different ones.
+///
+/// What it would catch: the generated file edited by hand, or left behind
+/// by a change to the model's tables or to the generator. What it would
+/// not: a table wrong in the model too, which is `tests/h264_model.rs`'s to
+/// find, against ffmpeg's pictures.
+#[test]
+fn the_cabac_tables_are_what_the_generator_writes() {
+    let Some(py) = python() else { return };
+    let out = Command::new(py)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .arg(root().join(format!("{PACKAGE}/tools/gen_cabac.py")))
+        .output()
+        .expect("run gen_cabac.py");
+    assert!(
+        out.status.success(),
+        "gen_cabac.py failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let fresh = String::from_utf8(out.stdout)
+        .expect("text")
+        .replace("\r\n", "\n");
+    assert!(
+        fresh == read(&format!("{PACKAGE}/rtl/h264_cabac_tables.v")),
+        "rtl/h264_cabac_tables.v is not what tools/gen_cabac.py writes; regenerate it"
+    );
+}
+
+/// The committed token-only dumps: (stream, frames). The same list as the
+/// `tokens` lines of `tools/h264_dumps.sh`, which regenerates them.
+const TOKENS: &[(&str, u32)] = &[
+    ("cabac_i_qp1", 1),
+    ("cabac_p_64x48", 3),
+    ("cabac_aq_64x48", 2),
+    ("cabac_idc1_64x48", 2),
+    ("cabac_idc2_64x48", 2),
+    ("cabac_slices_64x48", 2),
+    ("cabac_wide_272x32", 2),
+    ("high_p8x8_64x48", 2),
+    ("i8_cabac_128x96", 1),
+    ("craft_cabac_pcm", 6),
+];
+
+/// Runs the model's `dump` on `stream` into a scratch directory and
+/// returns the token file's text.
+fn model_tokens(py: &str, stream: &Path, frames: Option<u32>, desc: Option<&str>) -> String {
+    let name = stream.file_stem().expect("a name").to_string_lossy();
+    let scratch =
+        std::env::temp_dir().join(format!("reticle-h264-parse-{}-{name}", std::process::id()));
+    fs::create_dir_all(&scratch).expect("scratch directory");
+    let mut cmd = Command::new(py);
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1")
+        .arg(root().join("tools/h264_model.py"))
+        .arg("dump")
+        .arg(stream)
+        .arg(&scratch);
+    if let Some(n) = frames {
+        cmd.args(["--frames", &n.to_string()]);
+    }
+    if let Some(d) = desc {
+        cmd.args(["--desc", d]);
+    }
+    let out = cmd.output().expect("run the model");
+    assert!(
+        out.status.success(),
+        "dump of {name} failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = fs::read_to_string(scratch.join(format!("h264_tokens_{name}.txt")))
+        .expect("the token dump")
+        .replace("\r\n", "\n");
+    let _ = fs::remove_dir_all(&scratch);
+    text
+}
+
+/// The committed CABAC token dumps are what the model writes now.
+/// `tests/h264_model.rs` does this for the dumps that come with their
+/// recon and inter files; these are the token file alone.
+#[test]
+fn the_cabac_token_dumps_are_what_the_model_writes() {
+    let Some(py) = python() else { return };
+    let script = read("tools/h264_dumps.sh");
+    let mut stale = Vec::new();
+    for (name, frames) in TOKENS {
+        let line = script
+            .lines()
+            .find(|l| l.starts_with("tokens ") && l.split_whitespace().nth(1) == Some(name))
+            .unwrap_or_else(|| panic!("{name} is not a tokens line of tools/h264_dumps.sh"));
+        assert_eq!(
+            line.split_whitespace().nth(2),
+            Some(frames.to_string().as_str()),
+            "tools/h264_dumps.sh and TOKENS disagree about {name}"
+        );
+        let desc = line.split('"').nth(1).expect("a quoted description");
+        let stream = root().join(format!("testdata/ip/h264/{name}.264"));
+        let fresh = model_tokens(py, &stream, Some(*frames), Some(desc));
+        if fresh != read(&format!("testdata/ip/h264_tokens_{name}.txt")) {
+            stale.push(*name);
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "these dumps differ from what the model writes now; run tools/h264_dumps.sh: {stale:?}"
+    );
+}
+
+/// Every stream of `testdata/ip/h264/` (or of `RETICLE_H264_STREAMS`), in
+/// full, against the model run on it there and then. A stream with B
+/// slices or scaling matrices must be refused with `ERROR` code 4 and
+/// nothing worse; every other stream must match token for token.
+///
+/// Ignored because it simulates every picture of fifty streams, which
+/// takes minutes; the committed dumps are a few pictures of the same
+/// streams. Run with `cargo test --test ip_h264_parse -- --ignored whole`.
+#[test]
+#[ignore = "minutes of simulation; the committed dumps are its short form"]
+fn h264_parse_matches_the_model_on_whole_streams() {
+    let Some(py) = python() else { return };
+    let dir = std::env::var_os("RETICLE_H264_STREAMS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root().join("testdata/ip/h264"));
+    let mut streams: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "264"))
+        .collect();
+    streams.sort();
+    let d = design("h264_parse");
+    let mut sim = compiled(&d);
+    let (mut matched, mut tokens, mut cabac, mut cabac_tokens) = (0, 0, 0, 0);
+    let mut refused = Vec::new();
+    for path in &streams {
+        let name = path
+            .file_stem()
+            .expect("a name")
+            .to_string_lossy()
+            .into_owned();
+        let (stream, want) = parse_dump(&model_tokens(py, path, None, None));
+        let r = run(&mut sim, &stream, 0, 1);
+        let b = want.iter().any(|t| t >> 24 == 0x02 && t >> 20 & 0xF == 1);
+        let errors: Vec<u32> = r
+            .tokens
+            .iter()
+            .filter(|t| *t >> 24 == 0x7F)
+            .copied()
+            .collect();
+        if b || name.contains("cqm") {
+            // B slices, or scaling matrices: refused, and only refused.
+            assert!(!errors.is_empty(), "{name}: not refused");
+            for e in &errors {
+                assert_eq!(e >> 16 & 0xFF, 4, "{name}: ERROR {e:08x}");
+            }
+            refused.push(name);
+            continue;
+        }
+        assert_tokens(&name, &r.tokens, &want);
+        matched += 1;
+        tokens += want.len();
+        if is_cabac(&want) {
+            cabac += 1;
+            cabac_tokens += want.len();
+        }
+        println!(
+            "{name}: {} tokens, {} cycles{}",
+            want.len(),
+            r.total_cycles,
+            if is_cabac(&want) { ", CABAC" } else { "" }
+        );
+    }
+    println!(
+        "{matched} streams matched the model, {tokens} tokens; {cabac} of them CABAC, {cabac_tokens} tokens; refused: {refused:?}"
+    );
 }
