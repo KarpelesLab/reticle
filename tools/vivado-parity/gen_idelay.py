@@ -196,6 +196,27 @@ def more():
     return index
 
 
+def sing():
+    """A sweep on bank 35's two `_SING` balls, where a single-pad tile has one
+    delay: E6, which is `IO_0_35`, the `Y1` half of `RIOI3_SING_X57Y149`, and
+    K5, `IO_25_35`, the `Y0` half of `RIOI3_SING_X57Y100`. It holds that the
+    bits alias (`XrayTile::feature_type`) moves every frame-32-to-35 feature to
+    the right half of each: a default fixed tap is already `idelay_more`'s and a
+    variable with `IS_C_INVERTED` is `c_inverted`'s, so these add a full tap
+    beside `HIGH_PERFORMANCE_MODE`, a `CINVCTRL_SEL`, a `PIPE_SEL` and a loaded
+    `VAR_LOAD`, each with the controller its bank's region needs."""
+    sing_pads = ["E6", "K5"]
+    index = design("idelay_sing", [
+        {"IDELAY_VALUE": "31", "HIGH_PERFORMANCE_MODE": '"TRUE"'},
+        dict(VARIABLE, IDELAY_TYPE='"VARIABLE"', CINVCTRL_SEL='"TRUE"', **{"pin:CINVCTRL": "c2"}),
+    ], pads=sing_pads)
+    index += design("idelay_sing_load", [
+        dict(PIPE, IDELAY_TYPE='"VAR_LOAD_PIPE"', PIPE_SEL='"TRUE"'),
+        dict(LOAD, IDELAY_TYPE='"VAR_LOAD"', IDELAY_VALUE="16"),
+    ], pads=sing_pads)
+    return index
+
+
 def controllers():
     """Where an `IDELAYCTRL` goes, and how many."""
     # Delays in banks 35 and 34, two clock regions, and one controller.
@@ -407,6 +428,7 @@ def main():
     index += design("idelay_iddr", TO_IDDR)
     index += design("idelay_lvds", [{}, {"IDELAY_VALUE": "6"}], pads=["G2", "H2"], diff=True)
     index += more()
+    index += sing()
     fabric_source()
     controllers()
     dci_reset()

@@ -24,7 +24,14 @@
 //! [`what_reticle_writes_is_what_vivado_wrote`] builds a few designs in the gate
 //! and [`every_design_is_what_vivado_wrote`] all of them: a feature wrong,
 //! missing or extra on any delay, a control grounded that Vivado leaves open or
-//! the reverse, a controller missing from a region or put in the wrong one. It
+//! the reverse, a controller missing from a region or put in the wrong one. The
+//! `idelay_sing*` designs set a tap, a `HIGH_PERFORMANCE_MODE`, a `CINVCTRL_SEL`,
+//! a `PIPE_SEL` and a loaded value on each of bank 35's two `_SING` balls (E6,
+//! the `Y1` half of `RIOI3_SING_X57Y149`, and K5, the `Y0` half of
+//! `RIOI3_SING_X57Y100`), where a single-pad tile has one delay; with
+//! `idelay_more` and `c_inverted`, which also sit a delay on those balls, they
+//! would catch a frame-32-to-35 feature the bits alias moved to the wrong half
+//! of a `_SING` tile, or a `_SING` delay placed or routed unlike Vivado. It
 //! would not catch which leaf clock a controller's reference takes, or the route
 //! of a signal, which are not compared, nor what a delay does on a part, which no
 //! test here can. [`what_vivado_refuses_is_refused`] would catch `PLIDC-10`,
@@ -480,9 +487,10 @@ fn compare(name: &str, theirs: &[String], root: &str) -> Result<usize, String> {
 }
 
 /// A few designs in the gate: the sweep of settings, a delay into an `IDDR`,
-/// a `_SING` tile's delay and the bit the database does not name, two regions'
-/// controllers, a delay of the fabric, and delays into an `ISERDESE2`'s
-/// `DDLY`: a setting a pad, a master and slave, and `IOBDELAY("NONE")`.
+/// a `_SING` tile's delay and the bit the database does not name, a sweep of
+/// settings on both of a bank's `_SING` balls, two regions' controllers, a
+/// delay of the fabric, and delays into an `ISERDESE2`'s `DDLY`: a setting a
+/// pad, a master and slave, and `IOBDELAY("NONE")`.
 #[test]
 fn what_reticle_writes_is_what_vivado_wrote() {
     let (Some(root), Some(answers)) = (chipdb(), answers()) else {
@@ -494,6 +502,8 @@ fn what_reticle_writes_is_what_vivado_wrote() {
         "idelay_sweep",
         "idelay_iddr",
         "c_inverted",
+        "idelay_sing",
+        "idelay_sing_load",
         "ctrl_two_banks",
         "datain_variable",
         "ddly_sweep",
