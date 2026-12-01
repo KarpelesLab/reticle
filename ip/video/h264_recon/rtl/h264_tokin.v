@@ -7,7 +7,8 @@
 //   - writes its coefficient levels into a half of `h264_residual`'s
 //     coefficient memory at their raster positions — the inverse
 //     zig-zag of 8.5.6 (Table 8-13) — with a mask per block, or its
-//     I_PCM samples;
+//     I_PCM samples; an 8x8 block's levels (transform_size_8x8_flag) go
+//     through the 8x8 zig-zag instead, see below;
 //   - keeps what the deblocking filter's boundary strengths depend on
 //     (8.7.2.1): whether each macroblock is intra, which 4x4 luma
 //     blocks have non-zero coefficients, and every 4x4 block's motion
@@ -34,7 +35,31 @@
 //     macroblock, 2 where either 4x4 block has non-zero coefficients
 //     (a LumaLevel4x4 block with TotalCoeff > 0), 1 where the two blocks'
 //     reference or either motion vector component differs by 4 quarter
-//     samples or more, else 0.
+//     samples or more, else 0. In a macroblock with
+//     transform_size_8x8_flag the coefficient test is the 8x8 block's
+//     ("the 8x8 luma transform block associated with the 8x8 luma block
+//     containing the sample p0 contains non-zero transform coefficient
+//     levels"), so each of its four 4x4 blocks carries
+//     the 8x8 block's answer — here, in the left column and in the line
+//     buffer, which is what makes an edge between a 4x4-transformed and
+//     an 8x8-transformed macroblock come out right from either side.
+//     Which inner edges an 8x8-transformed macroblock filters at all is
+//     `h264_deblock`'s, from `d_t8x8`.
+//
+// 8x8 blocks
+//   CAVLC codes an 8x8 block as four interleaved 4x4 blocks, and they
+//   arrive as that: category 2, block index 4 * luma8x8BlkIdx + n,
+//   positions 0..15, the 8x8 scan position being 4 * position + n
+//   (docs/h264-decoder.md §1.6). CABAC's arrive whole, category 7,
+//   positions 0..63. Either way a level goes through the 8x8 zig-zag of
+//   8.5.7 to its raster position 8i + j and is written at
+//   {luma8x8BlkIdx, 8i + j} — the sixty-four words the quadrant's four
+//   4x4 blocks would have had — with a sixty-four-bit mask that leaves
+//   as those four blocks' masks when the 8x8 block ends, three cycles
+//   in which no token is taken.
+//   Intra8x8PredMode of block b (`I8_MODE`) is kept where
+//   Intra4x4PredMode of block 4b would be: a macroblock has one or the
+//   other.
 //
 // What is not
 //   - "different reference pictures" is decided on ref_idx, which is the
@@ -43,7 +68,7 @@
 //     slices of one picture with different lists, would need the
 //     picture each index names; the DPB manager has it and this does
 //     not.
-//   - B macroblocks (two motion vectors), 8x8 transforms, SI/SP.
+//   - B macroblocks (two motion vectors), SI/SP.
 //   - Errors: an `ERROR` token inside a macroblock ends it as if it were
 //     complete, so the later stages stay in step. Concealment is not
 //     done.
@@ -94,7 +119,7 @@ module h264_tokin #(
     output reg  [6:0]   d_mb_x,
     output reg  [1:0]   d_i16_mode,
     output reg  [1:0]   d_c_mode,
-    output reg  [63:0]  d_i4_modes,
+    output reg  [63:0]  d_i4_modes,       // Intra8x8PredMode[b] at [16b +: 4] with d_t8x8
     output reg  [3:0]   d_avail,          // {D, C, B, A}
     // For h264_deblock.
     output reg  [6:0]   d_mb_y,
@@ -121,6 +146,7 @@ module h264_tokin #(
     localparam [7:0] T_MB_QP      = 8'h12;
     localparam [7:0] T_I4_MODE    = 8'h13;
     localparam [7:0] T_MV         = 8'h16;
+    localparam [7:0] T_I8_MODE    = 8'h17;
     localparam [7:0] T_MB_CBP     = 8'h19;
     localparam [7:0] T_COEF_BLK   = 8'h20;
     localparam [7:0] T_COEF       = 8'h21;
@@ -174,9 +200,14 @@ module h264_tokin #(
 
     // The block whose levels are arriving.
     reg        blk_open;
-    reg [4:0]  blk;
+    reg [4:0]  blk;                 // for a part of an 8x8 block, {0, luma8x8BlkIdx, part}
     reg        blk_zz;              // its positions go through the zig-zag
-    reg [15:0] mask;
+    reg        blk8;                // it is an 8x8 block, or a part of one
+    reg        blk_c7;              // ... given whole (category 7)
+    reg [63:0] mask;                // a 4x4 block uses the low sixteen
+    reg [1:0]  m8_b;                // the 8x8 block whose mask is leaving
+    reg [1:0]  m8_n;                // which sixteen bits of it
+    reg        m8_end;              // ... and the macroblock ends after it
     reg [8:0]  pcm_n;               // I_PCM samples written
     reg [1:0]  pcm_k;               // sample of the token being written
 
@@ -203,6 +234,80 @@ module h264_tokin #(
                 4'd13: zigzag = 4'd11;
                 4'd14: zigzag = 4'd14;
                 default: zigzag = 4'd15;
+            endcase
+        end
+    endfunction
+
+    // The 8x8 zig-zag (frame) scan of 8.5.7 and its table: scan index
+    // -> raster position 8i + j.
+    function [5:0] zigzag8;
+        input [5:0] idx;
+        begin
+            case (idx)
+                6'd0:  zigzag8 = 6'd0;
+                6'd1:  zigzag8 = 6'd1;
+                6'd2:  zigzag8 = 6'd8;
+                6'd3:  zigzag8 = 6'd16;
+                6'd4:  zigzag8 = 6'd9;
+                6'd5:  zigzag8 = 6'd2;
+                6'd6:  zigzag8 = 6'd3;
+                6'd7:  zigzag8 = 6'd10;
+                6'd8:  zigzag8 = 6'd17;
+                6'd9:  zigzag8 = 6'd24;
+                6'd10: zigzag8 = 6'd32;
+                6'd11: zigzag8 = 6'd25;
+                6'd12: zigzag8 = 6'd18;
+                6'd13: zigzag8 = 6'd11;
+                6'd14: zigzag8 = 6'd4;
+                6'd15: zigzag8 = 6'd5;
+                6'd16: zigzag8 = 6'd12;
+                6'd17: zigzag8 = 6'd19;
+                6'd18: zigzag8 = 6'd26;
+                6'd19: zigzag8 = 6'd33;
+                6'd20: zigzag8 = 6'd40;
+                6'd21: zigzag8 = 6'd48;
+                6'd22: zigzag8 = 6'd41;
+                6'd23: zigzag8 = 6'd34;
+                6'd24: zigzag8 = 6'd27;
+                6'd25: zigzag8 = 6'd20;
+                6'd26: zigzag8 = 6'd13;
+                6'd27: zigzag8 = 6'd6;
+                6'd28: zigzag8 = 6'd7;
+                6'd29: zigzag8 = 6'd14;
+                6'd30: zigzag8 = 6'd21;
+                6'd31: zigzag8 = 6'd28;
+                6'd32: zigzag8 = 6'd35;
+                6'd33: zigzag8 = 6'd42;
+                6'd34: zigzag8 = 6'd49;
+                6'd35: zigzag8 = 6'd56;
+                6'd36: zigzag8 = 6'd57;
+                6'd37: zigzag8 = 6'd50;
+                6'd38: zigzag8 = 6'd43;
+                6'd39: zigzag8 = 6'd36;
+                6'd40: zigzag8 = 6'd29;
+                6'd41: zigzag8 = 6'd22;
+                6'd42: zigzag8 = 6'd15;
+                6'd43: zigzag8 = 6'd23;
+                6'd44: zigzag8 = 6'd30;
+                6'd45: zigzag8 = 6'd37;
+                6'd46: zigzag8 = 6'd44;
+                6'd47: zigzag8 = 6'd51;
+                6'd48: zigzag8 = 6'd58;
+                6'd49: zigzag8 = 6'd59;
+                6'd50: zigzag8 = 6'd52;
+                6'd51: zigzag8 = 6'd45;
+                6'd52: zigzag8 = 6'd38;
+                6'd53: zigzag8 = 6'd31;
+                6'd54: zigzag8 = 6'd39;
+                6'd55: zigzag8 = 6'd46;
+                6'd56: zigzag8 = 6'd53;
+                6'd57: zigzag8 = 6'd60;
+                6'd58: zigzag8 = 6'd61;
+                6'd59: zigzag8 = 6'd54;
+                6'd60: zigzag8 = 6'd47;
+                6'd61: zigzag8 = 6'd55;
+                6'd62: zigzag8 = 6'd62;
+                default: zigzag8 = 6'd63;
             endcase
         end
     endfunction
@@ -311,6 +416,7 @@ module h264_tokin #(
     localparam [2:0] S_TOP   = 3'd3;   // MB_END: read the row above
     localparam [2:0] S_BS    = 3'd4;   // the 32 boundary strengths
     localparam [2:0] S_DESC  = 3'd5;   // descriptor, line buffer, hand-off
+    localparam [2:0] S_M8    = 3'd6;   // the rest of an 8x8 block's mask
 
     reg [2:0]  st;
     reg        in_mb;
@@ -328,6 +434,17 @@ module h264_tokin #(
 
     assign tok_ready = (st == S_TOK);
     wire take = tok_valid && tok_ready;
+
+    // A COEF_BLK: is it (a part of) an 8x8 block, and of the one open?
+    wire [3:0] cb_cat  = data[23:20];
+    wire       cb_c7   = (cb_cat == 4'd7);
+    wire       cb_8    = cb_c7 || (t8x8 && cb_cat == 4'd2);
+    wire [1:0] cb_b8   = cb_c7 ? data[17:16] : data[19:18];
+    wire       cb_same = blk_open && blk8 && !blk_c7 && cb_8 && !cb_c7 && (cb_b8 == blk[3:2]);
+    // A COEF: where its level goes.
+    wire [5:0] co_scan8 = blk_c7 ? data[23:18] : {data[21:18], blk[1:0]};
+    wire [5:0] co_pos   = blk8 ? zigzag8(co_scan8) :
+                          {2'b00, blk_zz ? zigzag(data[21:18]) : data[21:18]};
 
     // luma4x4BlkIdx of the 4x4 block at (x, y), in blocks.
     function [3:0] blk_at;
@@ -388,7 +505,8 @@ module h264_tokin #(
             off_a <= 5'sd0; off_b <= 5'sd0; cqp_off <= 5'sd0; cqp_off2 <= 5'sd0; frame <= 4'd0;
             mb_x <= 7'd0; mb_y <= 7'd0; kind <= K_I4; i16_mode <= 2'd0; c_mode <= 2'd0;
             i4_modes <= 64'd0; qp <= 6'd0; t8x8 <= 1'b0; nz <= 16'd0;
-            blk_open <= 1'b0; blk <= 5'd0; blk_zz <= 1'b0; mask <= 16'd0;
+            blk_open <= 1'b0; blk <= 5'd0; blk_zz <= 1'b0; mask <= 64'd0;
+            blk8 <= 1'b0; blk_c7 <= 1'b0; m8_b <= 2'd0; m8_n <= 2'd0; m8_end <= 1'b0;
             pcm_n <= 9'd0; pcm_k <= 2'd0; pcm_data <= 24'd0;
             bs <= 96'd0; addr <= 13'd0;
             l_intra <= 1'b0; l_qp <= 6'd0; l_nz <= 4'd0;
@@ -452,6 +570,10 @@ module h264_tokin #(
                             i16_mode <= data[14:13];
                         end
                         T_I4_MODE: i4_modes[4 * data[7:4] +: 4] <= data[3:0];
+                        T_I8_MODE: begin
+                            for (i = 0; i < 4; i = i + 1)
+                                if (data[5:4] == i) i4_modes[16 * i +: 4] <= data[3:0];
+                        end
                         // List 0 only: list 1 is B's.
                         T_MV: if (!data[23]) begin
                             if (data[18]) begin
@@ -467,33 +589,50 @@ module h264_tokin #(
                         end
                         T_MB_QP: qp <= data[5:0];
                         T_COEF_BLK: begin
-                            // The last block's mask goes first.
-                            if (blk_open) begin
+                            // The last block's mask goes first — unless
+                            // this is another part of the same 8x8 block.
+                            if (blk_open && !cb_same) begin
                                 mw_en   <= 1'b1;
-                                mw_addr <= {half, blk};
-                                mw_mask <= mask;
+                                mw_addr <= blk8 ? {half, 1'b0, blk[3:2], 2'd0} : {half, blk};
+                                mw_mask <= mask[15:0];
+                                mask    <= {16'd0, mask[63:16]};
+                                if (blk8) begin
+                                    m8_b   <= blk[3:2];
+                                    m8_n   <= 2'd1;
+                                    m8_end <= 1'b0;
+                                    st     <= S_M8;
+                                end
                             end
                             blk_open <= 1'b1;
-                            mask     <= 16'd0;
-                            blk_zz   <= (data[23:20] != 4'd3) && (data[23:20] != 4'd4);
-                            case (data[23:20])
+                            blk8     <= cb_8;
+                            blk_c7   <= cb_c7;
+                            blk_zz   <= (cb_cat != 4'd3) && (cb_cat != 4'd4);
+                            case (cb_cat)
                                 4'd0: blk <= 5'd24;
                                 4'd1: blk <= {1'b0, data[19:16]};
-                                4'd2: begin
-                                    blk <= {1'b0, data[19:16]};
-                                    if (data[4:0] != 5'd0) nz[data[19:16]] <= 1'b1;
-                                end
+                                4'd2: blk <= {1'b0, data[19:16]};
                                 4'd3: blk <= 5'd25;
                                 4'd4: blk <= 5'd26;
                                 4'd5: blk <= {3'b100, data[17:16]};
+                                4'd7: blk <= {1'b0, data[17:16], 2'd0};
                                 default: blk <= {3'b101, data[17:16]};
                             endcase
+                            // 8.7.2.1's "contains non-zero transform
+                            // coefficients": the 4x4 block's own, or the
+                            // 8x8 block's for all four of its quarters.
+                            if ((cb_cat == 4'd2 || cb_c7) && data[4:0] != 5'd0) begin
+                                for (i = 0; i < 16; i = i + 1)
+                                    if (cb_8 ? (cb_b8 == i / 4) : (data[19:16] == i))
+                                        nz[i] <= 1'b1;
+                            end
                         end
                         T_COEF: begin
                             cw_en   <= 1'b1;
-                            cw_addr <= {half, blk, blk_zz ? zigzag(data[21:18]) : data[21:18]};
+                            cw_addr <= blk8 ? {half, 1'b0, blk[3:2], co_pos}
+                                            : {half, blk, co_pos[3:0]};
                             cw_data <= data[15:0];
-                            mask[blk_zz ? zigzag(data[21:18]) : data[21:18]] <= 1'b1;
+                            for (i = 0; i < 64; i = i + 1)
+                                if (co_pos == i) mask[i] <= 1'b1;
                         end
                         T_PCM: begin
                             pcm_data <= data;
@@ -502,13 +641,20 @@ module h264_tokin #(
                         end
                         T_MB_END, T_ERROR: begin
                             if (in_mb) begin
+                                st     <= S_TOP;
                                 if (blk_open) begin
                                     mw_en   <= 1'b1;
-                                    mw_addr <= {half, blk};
-                                    mw_mask <= mask;
+                                    mw_addr <= blk8 ? {half, 1'b0, blk[3:2], 2'd0} : {half, blk};
+                                    mw_mask <= mask[15:0];
+                                    mask    <= {16'd0, mask[63:16]};
+                                    if (blk8) begin
+                                        m8_b   <= blk[3:2];
+                                        m8_n   <= 2'd1;
+                                        m8_end <= 1'b1;
+                                        st     <= S_M8;
+                                    end
                                 end
                                 blk_open <= 1'b0;
-                                st       <= S_TOP;
                                 step     <= 6'd0;
                                 tmv_ra   <= {mb_x, 2'd0};
                             end
@@ -525,6 +671,7 @@ module h264_tokin #(
                     in_mb    <= 1'b1;
                     nz       <= 16'd0;
                     blk_open <= 1'b0;
+                    mask     <= 64'd0;
                     pcm_n    <= 9'd0;
                     t8x8     <= 1'b0;
                     c_mode   <= 2'd0;
@@ -543,6 +690,18 @@ module h264_tokin #(
                     pcm_n   <= pcm_n + 9'd1;
                     pcm_k   <= pcm_k + 2'd1;
                     if (pcm_k == 2'd2) st <= S_TOK;
+                end
+
+                // An 8x8 block's mask, sixteen bits a cycle: the first
+                // went as its last token was taken, and the mask is
+                // empty again after the fourth.
+                S_M8: begin
+                    mw_en   <= 1'b1;
+                    mw_addr <= {half, 1'b0, m8_b, m8_n};
+                    mw_mask <= mask[15:0];
+                    mask    <= {16'd0, mask[63:16]};
+                    m8_n    <= m8_n + 2'd1;
+                    if (m8_n == 2'd3) st <= m8_end ? S_TOP : S_TOK;
                 end
 
                 // The row above's entry for this column: four motion

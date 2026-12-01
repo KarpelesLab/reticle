@@ -11,11 +11,15 @@
 //! | `dbf_tables_match_tables_8_16_and_8_17` | all 52 indices of α′, β′ and every bS of t′C0 |
 //! | `dbf_filter_matches_8_7_2_3_and_8_7_2_4` | the edge filter, luma and chroma, every bS, against the equations |
 //! | `residual_matches_8_5_for_every_kind` | scaling, transforms, Hadamard, chroma DC and I_PCM against 8.5 |
+//! | `residual_matches_8_5_13_for_8x8_blocks` | LevelScale8x8 and the 8x8 transform against 8.5.13, beside 4x4-transformed macroblocks in the same memory |
 //! | `intra_constructs_pictures_as_8_3_says` | every intra mode, availability and the line buffer over whole pictures |
+//! | `intra_8x8_constructs_pictures_as_8_3_2_says` | Intra_8x8: the reference sample filter and every mode under every availability, among the other kinds |
 //! | `deblock_filters_pictures_as_8_7_says` | the deblocking order, slots, line buffer and output records |
 //! | `recon_decodes_pictures_through_the_sdram_port` | the whole package end to end with every port stalling |
 //! | `recon_keeps_within_the_720p30_budget` | cycles a macroblock in steady state, at most 925 |
-//! | `recon_matches_the_models_dumps_of_real_streams` | every sample of four libx264/crafted streams as the ffmpeg-exact model decodes them |
+//! | `recon_keeps_within_the_budget_with_the_8x8_transform` | the same count for macroblocks with every 8x8 block coded, Intra_8x8 and inter |
+//! | `recon_matches_the_models_dumps_of_real_streams` | every sample of six libx264/crafted streams as the ffmpeg-exact model decodes them, two of them High profile |
+//! | `the_high_profile_dumps_cover_what_they_are_for` | the two High dumps hold every Intra_8x8 mode, 8x8-transformed inter macroblocks, Intra_8x8 under constrained intra prediction and 4x4/8x8 macroblock edges |
 
 #![cfg(all(feature = "verilog", feature = "sim"))]
 // The model transcribes the Recommendation's indexed equations, which
@@ -862,6 +866,7 @@ fn residual_matches_8_5_for_every_kind() {
             ("go", 1),
             ("half", 1),
             ("kind", 3),
+            ("t8", 1),
             ("qp_y", 6),
             ("qp_cb", 6),
             ("qp_cr", 6),
@@ -897,6 +902,271 @@ fn residual_matches_8_5_for_every_kind() {
 }
 
 // ---------------------------------------------------------------------------
+// The model: §8.5.13, the 8x8 transform
+// ---------------------------------------------------------------------------
+
+/// 8.5.9's v for 8x8 blocks (normAdjust8x8), v[m][column].
+const NORM8: [[i64; 6]; 6] = [
+    [20, 18, 32, 19, 25, 24],
+    [22, 19, 35, 21, 28, 26],
+    [26, 23, 42, 24, 33, 31],
+    [28, 25, 45, 26, 35, 33],
+    [32, 28, 51, 30, 40, 38],
+    [36, 32, 58, 34, 46, 43],
+];
+
+/// LevelScale8x8(m, i, j) with the flat weights of Flat_8x8_16.
+fn level_scale8(m: usize, i: usize, j: usize) -> i64 {
+    // 8.5.9's cases in its order — (i % 4, j % 4) equal to (0, 0), (i %
+    // 2, j % 2) equal to (1, 1), and so on — each as the pair of
+    // remainders by four.
+    let col = match (i % 4, j % 4) {
+        (0, 0) => 0,
+        (1 | 3, 1 | 3) => 1,
+        (2, 2) => 2,
+        (0, 1 | 3) | (1 | 3, 0) => 3,
+        (0, 2) | (2, 0) => 4,
+        _ => 5,
+    };
+    16 * NORM8[m][col]
+}
+
+/// 8.5.13.1: the scaling of an 8x8 block, raster positions 8i + j.
+fn scale_8x8(c: &[i64; 64], qp: i32) -> [i64; 64] {
+    let (m, q6) = (ix(qp % 6), qp / 6);
+    let mut d = [0i64; 64];
+    for i in 0..8 {
+        for j in 0..8 {
+            let v = c[8 * i + j] * level_scale8(m, i, j);
+            d[8 * i + j] = if qp >= 36 {
+                v << (q6 - 6)
+            } else {
+                (v + (1 << (5 - q6))) >> (6 - q6)
+            };
+        }
+    }
+    d
+}
+
+/// 8.5.13.2's one-dimensional transform, with every intermediate value
+/// it names: the eight a's and b's and the eight results.
+fn pass8(v: [i64; 8]) -> ([i64; 8], [i64; 16]) {
+    let a0 = v[0] + v[4];
+    let a4 = v[0] - v[4];
+    let a2 = (v[2] >> 1) - v[6];
+    let a6 = v[2] + (v[6] >> 1);
+    let b0 = a0 + a6;
+    let b2 = a4 + a2;
+    let b4 = a4 - a2;
+    let b6 = a0 - a6;
+    let a1 = -v[3] + v[5] - v[7] - (v[7] >> 1);
+    let a3 = v[1] + v[7] - v[3] - (v[3] >> 1);
+    let a5 = -v[1] + v[7] + v[5] + (v[5] >> 1);
+    let a7 = v[3] + v[5] + v[1] + (v[1] >> 1);
+    let b1 = a1 + (a7 >> 2);
+    let b7 = a7 - (a1 >> 2);
+    let b3 = a3 + (a5 >> 2);
+    let b5 = (a3 >> 2) - a5;
+    (
+        [
+            b0 + b7,
+            b2 + b5,
+            b4 + b3,
+            b6 + b1,
+            b6 - b1,
+            b4 - b3,
+            b2 - b5,
+            b0 - b7,
+        ],
+        [
+            a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7,
+        ],
+    )
+}
+
+/// 8.5.13: an 8x8 block's residual from its levels — rows first, then
+/// columns, then (m + 32) >> 6 — or `None` when a value on the way
+/// leaves the sixteen bits the clause's bitstream constraint keeps a
+/// conforming stream inside, where the HDL's widths may differ.
+fn residual_8x8(c: &[i64; 64], qp: i32) -> Option<[i64; 64]> {
+    const LIM: i64 = 1 << 15;
+    let ok = |v: i64| (-LIM..LIM).contains(&v);
+    let d = scale_8x8(c, qp);
+    if !d.iter().all(|&v| ok(v)) {
+        return None;
+    }
+    let mut g = [0i64; 64];
+    for i in 0..8 {
+        let mut row = [0i64; 8];
+        row.copy_from_slice(&d[8 * i..8 * i + 8]);
+        let (out, mid) = pass8(row);
+        if !mid.iter().chain(out.iter()).all(|&v| ok(v)) {
+            return None;
+        }
+        g[8 * i..8 * i + 8].copy_from_slice(&out);
+    }
+    let mut r = [0i64; 64];
+    for j in 0..8 {
+        let mut col = [0i64; 8];
+        for i in 0..8 {
+            col[i] = g[8 * i + j];
+        }
+        let (out, mid) = pass8(col);
+        if !mid.iter().all(|&v| ok(v)) || !out.iter().all(|&v| (-LIM..LIM - 32).contains(&v)) {
+            return None;
+        }
+        for i in 0..8 {
+            r[8 * i + j] = (out[i] + 32) >> 6;
+        }
+    }
+    Some(r)
+}
+
+/// Draws the four 8x8 luma blocks of a macroblock with
+/// transform_size_8x8_flag: each coded or not, a few levels reaching a
+/// random way into the block, thinned until 8.5.13 stays in range.
+fn draw_levels8(rng: &mut Rng, qp: i32) -> [Option<[i64; 64]>; 4] {
+    let mut out = [None; 4];
+    for blk in &mut out {
+        if rng.below(4) == 0 {
+            continue;
+        }
+        let mut amp = 1 + rng.below(40);
+        loop {
+            let mut c = [0i64; 64];
+            let n = 1 + rng.below(12);
+            let reach = 1 + rng.below(8);
+            for _ in 0..n {
+                let i = usize::try_from(rng.below(reach)).expect("small");
+                let j = usize::try_from(rng.below(reach)).expect("small");
+                let v = i64::try_from(1 + rng.below(amp)).expect("small");
+                c[8 * i + j] = if rng.below(2) == 0 { v } else { -v };
+            }
+            if residual_8x8(&c, qp).is_some() {
+                *blk = Some(c);
+                break;
+            }
+            amp = (amp / 2).max(1);
+        }
+    }
+    out
+}
+
+/// `h264_residual` against §8.5.13 for macroblocks with
+/// transform_size_8x8_flag, alternating in the same two halves of the
+/// coefficient memory with 4x4-transformed ones.
+///
+/// The levels go in as stage A leaves them: an 8x8 block's level at
+/// raster position 8i + j is word (8i + j) % 16 of block 4 b8 + (8i + j)
+/// / 16, and all four of those blocks get a mask, empty or not. Chroma
+/// is 4x4 as ever, and is checked too, because it shares the residual
+/// buffer's one write port with the 8x8 transform's late words.
+///
+/// Would catch: a wrong normAdjust8x8 entry or position class, the
+/// shift of 8.5.13.1 starting at the 4x4 one's place, the rounding of
+/// either, a wrong term or a wrong `>>` in the one-dimensional
+/// transform, columns before rows, (m + 32) >> 6 rounded otherwise, a
+/// word written to the wrong quarter or row of the quadrant, an 8x8
+/// block with no level not reported as zero, levels left over from the
+/// macroblock before, and a chroma word lost to an 8x8 word. Would not
+/// catch a misreading of 8.5.13 that the model above shares — the
+/// dumps of real streams are for that — nor anything stage A does to
+/// get the levels there (the 8x8 zig-zag, CAVLC's interleaving).
+#[test]
+fn residual_matches_8_5_13_for_8x8_blocks() {
+    let design = design("h264_residual");
+    let mut bench = Bench::new(
+        &design,
+        &[
+            ("cw_en", 1),
+            ("cw_addr", 10),
+            ("cw_data", 16),
+            ("mw_en", 1),
+            ("mw_addr", 6),
+            ("mw_mask", 16),
+            ("clr_en", 1),
+            ("clr_half", 1),
+            ("go", 1),
+            ("half", 1),
+            ("kind", 3),
+            ("t8", 1),
+            ("qp_y", 6),
+            ("qp_cb", 6),
+            ("qp_cr", 6),
+            ("rr_addr", 8),
+        ],
+        &["busy", "done", "rr_data", "zf0", "zf1"],
+    );
+    let mut rng = Rng(0x8A8A_0006);
+    let mut worst = 0u64;
+    let (mut coded8, mut empty8) = (0u32, 0u32);
+    for case in 0..60u32 {
+        // Two macroblocks in three are 8x8-transformed; the third is a
+        // 4x4 one over the same memory.
+        let t8 = case % 3 != 2;
+        let kind = if case % 2 == 0 { 0 } else { 2 };
+        let qp = match case {
+            0..=3 => 51,
+            4..=7 => 0,
+            8..=11 => 36,
+            12..=15 => 35,
+            _ => rng.range(0, 51),
+        };
+        let offset = rng.range(-12, 12);
+        let qpc = [
+            chroma_qp(qp, offset),
+            chroma_qp(qp, offset + rng.range(-1, 1)),
+        ];
+        let mut lv = draw_levels(&mut rng, kind, qp, qpc);
+        let mut want = mb_residuals(&lv, kind, qp, qpc);
+        if t8 {
+            let blocks = draw_levels8(&mut rng, qp);
+            for (b8, blk) in blocks.iter().enumerate() {
+                for q in 0..4 {
+                    lv.blocks[4 * b8 + q] = [0; 16];
+                    lv.coded[4 * b8 + q] = blk.is_some();
+                    want[4 * b8 + q] = [0; 16];
+                }
+                let Some(c) = blk else {
+                    empty8 += 1;
+                    continue;
+                };
+                coded8 += 1;
+                for (pos, &v) in c.iter().enumerate() {
+                    lv.blocks[4 * b8 + pos / 16][pos % 16] = v;
+                }
+                let r = residual_8x8(c, qp).expect("drawn to conform");
+                for i in 0..8 {
+                    for j in 0..8 {
+                        want[4 * b8 + 2 * (i / 4) + j / 4][4 * (i % 4) + j % 4] = r[8 * i + j];
+                    }
+                }
+            }
+        }
+        let half = u64::from(case % 2);
+        residual_load(&mut bench, half, &lv, false);
+        bench.set("t8", u64::from(t8));
+        let (got, spent) = residual_run(&mut bench, half, kind, qp, qpc);
+        bench.set("t8", 0);
+        worst = worst.max(spent);
+        for b in 0..24 {
+            assert_eq!(
+                got[b], want[b],
+                "case {case}: t8 {t8} kind {kind} qp {qp} qpc {qpc:?} block {b}\nlevels {:?}",
+                lv.blocks[b]
+            );
+        }
+    }
+    println!(
+        "h264_residual, 8x8: {coded8} coded and {empty8} empty 8x8 blocks, at most {worst} cycles a macroblock"
+    );
+    assert!(
+        coded8 >= 80 && empty8 >= 20,
+        "the draw: {coded8} coded, {empty8} empty"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // The model: §8.3, intra prediction, and §8.5.14, picture construction
 // ---------------------------------------------------------------------------
 
@@ -926,6 +1196,11 @@ struct MbDesc {
     i16_mode: u32,
     c_mode: u32,
     i4_modes: [u32; 16],
+    /// transform_size_8x8_flag. Only the construction test sets it, on
+    /// I_NxN macroblocks, which makes them Intra_8x8 with
+    /// Intra8x8PredMode of block b in `i4_modes[4 * b]`, where the HDL
+    /// keeps it.
+    t8: bool,
     qp: i32,
     levels: Levels,
     /// Inter prediction: 256 luma, 64 Cb, 64 Cr, each raster.
@@ -1188,6 +1463,214 @@ fn pred_intra4x4(
     out
 }
 
+/// 8.3.2.2: the Intra_8x8 prediction of block `b8`, from the picture as
+/// constructed so far — the neighbours, 8.3.2.2.1's filter over them,
+/// then the mode's equations over the filtered p′, each as the clause
+/// writes it. A sample that is not available is `None`, and a mode that
+/// reads one panics: the draw only uses a mode where it may be used.
+fn pred_intra8x8(
+    pl: &Planes,
+    mx: usize,
+    my: usize,
+    b8: usize,
+    mode: u32,
+    av: [bool; 4],
+) -> [i32; 64] {
+    let (xo, yo) = (8 * si(b8 % 2), 8 * si(b8 / 2));
+    let fetch = |x: i32, y: i32| -> Option<i32> {
+        let (xn, yn) = (xo + x, yo + y);
+        // 6.4.11.2: inside the macroblock a neighbour is an 8x8 block
+        // that comes earlier, which every one this asks for is, except
+        // above and to the right of block 3 — and that location is
+        // outside the macroblock, to its right.
+        let ok = match neighbour_of(xn, yn, 16, 16) {
+            4 => true,
+            5 => false,
+            k => av[k],
+        };
+        if !ok {
+            return None;
+        }
+        let gx = usize::try_from(i32::try_from(mx * 16).expect("fits") + xn).expect("inside");
+        let gy = usize::try_from(i32::try_from(my * 16).expect("fits") + yn).expect("inside");
+        Some(pl.at(0, gx, gy))
+    };
+    let mut top: [Option<i32>; 16] = [None; 16];
+    for (x, t) in top.iter_mut().enumerate() {
+        *t = fetch(si(x), -1);
+    }
+    // 8.3.2.2: when p[x, -1] with x = 8..15 are not available and
+    // p[7, -1] is, "the sample value of p[7, -1] is substituted for" them.
+    if top[8].is_none() && top[7].is_some() {
+        let t7 = top[7];
+        for t in top.iter_mut().skip(8) {
+            *t = t7;
+        }
+    }
+    let mut left: [Option<i32>; 8] = [None; 8];
+    for (y, l) in left.iter_mut().enumerate() {
+        *l = fetch(-1, si(y));
+    }
+    let corner = fetch(-1, -1);
+
+    // 8.3.2.2.1, the reference sample filtering.
+    let mut ft: [Option<i32>; 16] = [None; 16];
+    if let (Some(t0), Some(t1)) = (top[0], top[1]) {
+        ft[0] = Some(match corner {
+            Some(c) => (c + 2 * t0 + t1 + 2) >> 2,
+            None => (3 * t0 + t1 + 2) >> 2,
+        });
+        for x in 1..15 {
+            let (a, b, c) = (top[x - 1], top[x], top[x + 1]);
+            ft[x] = Some(
+                (a.expect("the row above")
+                    + 2 * b.expect("the row above")
+                    + c.expect("its right")
+                    + 2)
+                    >> 2,
+            );
+        }
+        ft[15] = Some((top[14].expect("its right") + 3 * top[15].expect("its right") + 2) >> 2);
+    }
+    let fc = corner.map(|c| match (top[0], left[0]) {
+        (Some(t), Some(l)) => (t + 2 * c + l + 2) >> 2,
+        (Some(t), None) => (3 * c + t + 2) >> 2,
+        (None, Some(l)) => (3 * c + l + 2) >> 2,
+        (None, None) => c,
+    });
+    let mut fl: [Option<i32>; 8] = [None; 8];
+    if let (Some(l0), Some(l1)) = (left[0], left[1]) {
+        fl[0] = Some(match corner {
+            Some(c) => (c + 2 * l0 + l1 + 2) >> 2,
+            None => (3 * l0 + l1 + 2) >> 2,
+        });
+        for y in 1..7 {
+            fl[y] = Some(
+                (left[y - 1].expect("the column")
+                    + 2 * left[y].expect("the column")
+                    + left[y + 1].expect("the column")
+                    + 2)
+                    >> 2,
+            );
+        }
+        fl[7] = Some((left[6].expect("the column") + 3 * left[7].expect("the column") + 2) >> 2);
+    }
+
+    // p′[x, y].
+    let p = |x: i32, y: i32| -> i32 {
+        let v = if y == -1 && x >= 0 {
+            ft[ix(x)]
+        } else if x == -1 && y == -1 {
+            fc
+        } else {
+            fl[ix(y)]
+        };
+        v.unwrap_or_else(|| {
+            panic!("mode {mode} of 8x8 block {b8} reads p'[{x}, {y}], which is not available")
+        })
+    };
+    let mut out = [0i32; 64];
+    for y in 0..8i32 {
+        for x in 0..8i32 {
+            let v = match mode {
+                0 => p(x, -1),
+                1 => p(-1, y),
+                2 => {
+                    let t = ft[0].is_some();
+                    let l = fl[0].is_some();
+                    let st: i32 = if t { (0..8).map(|k| p(k, -1)).sum() } else { 0 };
+                    let sl: i32 = if l { (0..8).map(|k| p(-1, k)).sum() } else { 0 };
+                    match (t, l) {
+                        (true, true) => (st + sl + 8) >> 4,
+                        (false, true) => (sl + 4) >> 3,
+                        (true, false) => (st + 4) >> 3,
+                        (false, false) => 128,
+                    }
+                }
+                3 => {
+                    if x == 7 && y == 7 {
+                        (p(14, -1) + 3 * p(15, -1) + 2) >> 2
+                    } else {
+                        (p(x + y, -1) + 2 * p(x + y + 1, -1) + p(x + y + 2, -1) + 2) >> 2
+                    }
+                }
+                4 => {
+                    if x > y {
+                        (p(x - y - 2, -1) + 2 * p(x - y - 1, -1) + p(x - y, -1) + 2) >> 2
+                    } else if x < y {
+                        (p(-1, y - x - 2) + 2 * p(-1, y - x - 1) + p(-1, y - x) + 2) >> 2
+                    } else {
+                        (p(0, -1) + 2 * p(-1, -1) + p(-1, 0) + 2) >> 2
+                    }
+                }
+                5 => {
+                    let z = 2 * x - y;
+                    if z >= 0 && z % 2 == 0 {
+                        (p(x - (y >> 1) - 1, -1) + p(x - (y >> 1), -1) + 1) >> 1
+                    } else if z >= 0 {
+                        (p(x - (y >> 1) - 2, -1)
+                            + 2 * p(x - (y >> 1) - 1, -1)
+                            + p(x - (y >> 1), -1)
+                            + 2)
+                            >> 2
+                    } else if z == -1 {
+                        (p(-1, 0) + 2 * p(-1, -1) + p(0, -1) + 2) >> 2
+                    } else {
+                        (p(-1, y - 2 * x - 1) + 2 * p(-1, y - 2 * x - 2) + p(-1, y - 2 * x - 3) + 2)
+                            >> 2
+                    }
+                }
+                6 => {
+                    let z = 2 * y - x;
+                    if z >= 0 && z % 2 == 0 {
+                        (p(-1, y - (x >> 1) - 1) + p(-1, y - (x >> 1)) + 1) >> 1
+                    } else if z >= 0 {
+                        (p(-1, y - (x >> 1) - 2)
+                            + 2 * p(-1, y - (x >> 1) - 1)
+                            + p(-1, y - (x >> 1))
+                            + 2)
+                            >> 2
+                    } else if z == -1 {
+                        (p(-1, 0) + 2 * p(-1, -1) + p(0, -1) + 2) >> 2
+                    } else {
+                        (p(x - 2 * y - 1, -1) + 2 * p(x - 2 * y - 2, -1) + p(x - 2 * y - 3, -1) + 2)
+                            >> 2
+                    }
+                }
+                7 => {
+                    if y % 2 == 0 {
+                        (p(x + (y >> 1), -1) + p(x + (y >> 1) + 1, -1) + 1) >> 1
+                    } else {
+                        (p(x + (y >> 1), -1)
+                            + 2 * p(x + (y >> 1) + 1, -1)
+                            + p(x + (y >> 1) + 2, -1)
+                            + 2)
+                            >> 2
+                    }
+                }
+                _ => {
+                    let z = x + 2 * y;
+                    if z > 13 {
+                        p(-1, 7)
+                    } else if z == 13 {
+                        (p(-1, 6) + 3 * p(-1, 7) + 2) >> 2
+                    } else if z % 2 == 0 {
+                        (p(-1, y + (x >> 1)) + p(-1, y + (x >> 1) + 1) + 1) >> 1
+                    } else {
+                        (p(-1, y + (x >> 1))
+                            + 2 * p(-1, y + (x >> 1) + 1)
+                            + p(-1, y + (x >> 1) + 2)
+                            + 2)
+                            >> 2
+                    }
+                }
+            };
+            out[ix(8 * y + x)] = v;
+        }
+    }
+    out
+}
+
 /// The neighbours of a whole macroblock of component `c` for 8.3.3 and
 /// 8.3.4: the row above, the column to the left and the corner, each
 /// None when its macroblock is not available.
@@ -1347,7 +1830,19 @@ fn construct(pic: &PicDesc, residuals: &[[[i64; 16]; 24]]) -> Planes {
         let av = pic.avail(addr, mb.kind != K_INTER);
         let res = &residuals[addr];
         // Luma.
-        if mb.kind == K_I4 {
+        if mb.kind == K_I4 && mb.t8 {
+            for b8 in 0..4 {
+                let pred = pred_intra8x8(&pl, mx, my, b8, mb.i4_modes[4 * b8], av);
+                let (ox, oy) = (8 * (b8 % 2), 8 * (b8 / 2));
+                for y in 0..8 {
+                    for x in 0..8 {
+                        let r = res[blk_at((ox + x) / 4, (oy + y) / 4)][4 * (y % 4) + x % 4];
+                        let v = clip1(pred[8 * y + x] + i32::try_from(r).expect("small"));
+                        pl.put(0, mx * 16 + ox + x, my * 16 + oy + y, v);
+                    }
+                }
+            }
+        } else if mb.kind == K_I4 {
             for blk in 0..16 {
                 let pred = pred_intra4x4(&pl, mx, my, blk, mb.i4_modes[blk], av);
                 let (bx, by) = blk_xy(blk);
@@ -1464,6 +1959,40 @@ fn draw_modes(rng: &mut Rng, mb: &mut MbDesc, av: [bool; 4]) {
     }
 }
 
+/// Makes an I_NxN macroblock Intra_8x8 and draws each block a mode it
+/// may use (8.3.2.2.2 to .10, "shall be used only when"): Vertical,
+/// Diagonal_Down_Left and Vertical_Left want the row above, Horizontal
+/// and Horizontal_Up the column to the left, the other three diagonals
+/// both and the corner. The modes that are rarest because they want the
+/// most are drawn twice as often where they may be.
+fn draw_modes8(rng: &mut Rng, mb: &mut MbDesc, av: [bool; 4]) {
+    let [a, b, _, d] = av;
+    mb.t8 = true;
+    mb.i4_modes = [0; 16];
+    for b8 in 0..4 {
+        let (bx, by) = (b8 % 2, b8 / 2);
+        let top = by > 0 || b;
+        let left = bx > 0 || a;
+        let corner = match (bx, by) {
+            (0, 0) => d,
+            (0, _) => a,
+            (_, 0) => b,
+            _ => true,
+        };
+        let mut ok = vec![2u32];
+        if top {
+            ok.extend([0, 3, 7]);
+        }
+        if left {
+            ok.extend([1, 8]);
+        }
+        if top && left && corner {
+            ok.extend([4, 5, 6, 4, 5, 6]);
+        }
+        mb.i4_modes[4 * b8] = ok[usize::try_from(rng.below(ok.len() as u64)).expect("small")];
+    }
+}
+
 /// A random macroblock of `kind`, its modes drawn after the fact by
 /// `draw_modes`.
 fn blank_mb(rng: &mut Rng, kind: u32, qp: i32) -> MbDesc {
@@ -1487,6 +2016,7 @@ fn blank_mb(rng: &mut Rng, kind: u32, qp: i32) -> MbDesc {
         i16_mode: 2,
         c_mode: 0,
         i4_modes: [2; 16],
+        t8: false,
         qp,
         levels: Levels::zero(),
         pred,
@@ -1654,6 +2184,34 @@ fn first_difference(got: &Planes, want: &Planes) -> String {
 /// `residual_matches_8_5_for_every_kind` covers.
 #[test]
 fn intra_constructs_pictures_as_8_3_says() {
+    intra_pictures(false);
+}
+
+/// `h264_intra` with Intra_8x8 macroblocks among the others: the same
+/// pictures as `intra_constructs_pictures_as_8_3_says` draws — three
+/// slices, constrained intra prediction, inter and I_PCM neighbours —
+/// with two in three of the I_NxN macroblocks made Intra_8x8, each block
+/// with a mode its neighbours allow, against 8.3.2.2 written out in
+/// `pred_intra8x8`.
+///
+/// Would catch: the reference sample filter left off or wrong at an end
+/// or round a missing corner, p[7, -1] not standing in for a missing
+/// p[8..15, -1], a wrong entry of the selection table for any mode, the
+/// DC's rounding, which neighbour an 8x8 block's corner and top right
+/// come from, the neighbour registers left wrong for the block or the
+/// macroblock after, and Intra_4x4 broken by sharing its averages and
+/// its table with Intra_8x8. Would not catch: a misreading of 8.3.2.2
+/// that `pred_intra8x8` shares (the dumps of real streams are for
+/// that), nor the two forms of p'[-1, -1] with the row above or the
+/// column to the left missing — no mode that may be used then reads
+/// that sample, so no conforming stream can show them either.
+#[test]
+fn intra_8x8_constructs_pictures_as_8_3_2_says() {
+    intra_pictures(true);
+}
+
+/// The body of the two tests above.
+fn intra_pictures(with_i8: bool) {
     let design = design("h264_intra");
     let mut b = Bench::new(
         &design,
@@ -1664,6 +2222,7 @@ fn intra_constructs_pictures_as_8_3_says() {
             ("i16_mode", 2),
             ("c_mode", 2),
             ("i4_modes", 64),
+            ("t8", 1),
             ("avail_a", 1),
             ("avail_b", 1),
             ("avail_c", 1),
@@ -1684,15 +2243,26 @@ fn intra_constructs_pictures_as_8_3_says() {
             "ow_data",
         ],
     );
-    let mut rng = Rng(0x1A7A_0002);
+    let mut rng = Rng(if with_i8 { 0x1A7A_0808 } else { 0x1A7A_0002 });
     let mut worst = [0u64; 4];
+    let mut worst_i8 = 0u64;
+    let mut used_i8 = [0u32; 9];
     let mut used_i4 = [0u32; 9];
     let mut used_i16 = [0u32; 4];
     let mut used_c = [0u32; 4];
-    for round in 0..10 {
-        let pic = draw_picture(&mut rng, 5, 4, 1 + round % 3, round % 3 == 0);
+    for round in 0..(if with_i8 { 16 } else { 10 }) {
+        let mut pic = draw_picture(&mut rng, 5, 4, 1 + round % 3, round % 3 == 0);
+        if with_i8 {
+            for addr in 0..pic.mbs.len() {
+                if pic.mbs[addr].kind == K_I4 && rng.below(3) != 0 {
+                    let av = pic.avail(addr, true);
+                    draw_modes8(&mut rng, &mut pic.mbs[addr], av);
+                }
+            }
+        }
         for mb in &pic.mbs {
             match mb.kind {
+                K_I4 if mb.t8 => (0..4).for_each(|b| used_i8[mb.i4_modes[4 * b] as usize] += 1),
                 K_I4 => mb.i4_modes.iter().for_each(|&m| used_i4[m as usize] += 1),
                 K_I16 => used_i16[mb.i16_mode as usize] += 1,
                 _ => {}
@@ -1730,6 +2300,7 @@ fn intra_constructs_pictures_as_8_3_says() {
                 .enumerate()
                 .fold(0u64, |acc, (k, &m)| acc | (u64::from(m) << (4 * k)));
             b.set("i4_modes", modes);
+            b.set("t8", u64::from(mb.t8));
             for (k, name) in ["avail_a", "avail_b", "avail_c", "avail_d"]
                 .iter()
                 .enumerate()
@@ -1782,7 +2353,11 @@ fn intra_constructs_pictures_as_8_3_says() {
             }
             let spent = b.cycles - start;
             let k = usize::try_from(mb.kind).expect("small");
-            worst[k] = worst[k].max(spent);
+            if mb.t8 {
+                worst_i8 = worst_i8.max(spent);
+            } else {
+                worst[k] = worst[k].max(spent);
+            }
             if mb.kind == K_INTER {
                 assert_eq!(sent, 96, "macroblock {addr} took {sent} prediction words");
             }
@@ -1799,6 +2374,18 @@ fn intra_constructs_pictures_as_8_3_says() {
         worst[0], worst[1], worst[2], worst[3]
     );
     println!("modes used: Intra_4x4 {used_i4:?}, Intra_16x16 {used_i16:?}, chroma {used_c:?}");
+    if with_i8 {
+        println!("Intra_8x8: worst {worst_i8} cycles a macroblock, modes used {used_i8:?}");
+        assert!(
+            used_i8.iter().all(|&n| n >= 12),
+            "Intra_8x8 modes {used_i8:?}"
+        );
+        assert!(
+            used_i4.iter().all(|&n| n >= 8),
+            "Intra_4x4 modes {used_i4:?}"
+        );
+        return;
+    }
     // Every mode, often enough that a wrong one would have shown.
     assert!(
         used_i4.iter().all(|&n| n >= 20),
@@ -2898,6 +3485,146 @@ fn recon_keeps_within_the_720p30_budget() {
     println!("h264_recon throughput:\n  {}", report.join("\n  "));
 }
 
+/// The tokens of one macroblock with transform_size_8x8_flag and as
+/// much residual as one can carry: every 8x8 luma block coded, as
+/// CAVLC's four parts with two levels each, both chroma DC blocks and
+/// all eight chroma AC blocks. Intra_8x8 with DC prediction, or
+/// P_L0_16x16 with a zero vector.
+fn dense_8x8_mb(t: &mut Vec<u32>, mx: u32, my: u32, intra: bool) {
+    t.push(tok(0x10, (mx << 12) | my));
+    t.push(tok(0x11, if intra { 0 } else { 4 << 19 }));
+    if intra {
+        for b in 0..4 {
+            t.push(tok(0x17, (b << 4) | 2));
+        }
+    } else {
+        for b in 0..16 {
+            t.push(tok(0x16, b << 19));
+            t.push(tok(0x16, (b << 19) | (1 << 18)));
+        }
+    }
+    t.push(tok(0x19, (1 << 8) | 0x2F));
+    t.push(tok(0x12, 28));
+    for b in 0..16 {
+        t.push(tok(0x20, (2 << 20) | (b << 16) | 2));
+        t.push(tok(0x21, (3 << 18) | 1));
+        t.push(tok(0x21, field(-1, 16)));
+    }
+    for cat in [3, 4] {
+        t.push(tok(0x20, (cat << 20) | 1));
+        t.push(tok(0x21, 2));
+    }
+    for cat in [5, 6] {
+        for k in 0..4 {
+            t.push(tok(0x20, (cat << 20) | (k << 16) | 1));
+            t.push(tok(0x21, (1 << 18) | 1));
+        }
+    }
+    t.push(tok(0x3F, 0));
+}
+
+/// Cycles a macroblock with the 8x8 transform, as
+/// `recon_keeps_within_the_720p30_budget` counts them: the interval
+/// between macroblocks leaving the deblocker over the middle row of a
+/// 10x3 picture, nothing outside stalling, for a picture of Intra_8x8
+/// macroblocks and one of inter macroblocks, every 8x8 block and every
+/// chroma block of both coded — the most the residual stage is given by
+/// an 8x8-transformed macroblock, four passes through `h264_itrans8`.
+///
+/// **No sample is compared here**: the pictures are whatever these
+/// tokens decode to, and what `h264_recon` makes of the 8x8 tools is
+/// checked against the model's dumps. This counts cycles of a
+/// deterministic simulation and would catch a stage whose cost with
+/// 8x8 blocks went past the deblocker's, or past the budget; it would
+/// not catch a wrong picture.
+#[test]
+fn recon_keeps_within_the_budget_with_the_8x8_transform() {
+    let design = design("h264_recon");
+    let mut b = recon_bench(&design);
+    let c_cnt = b
+        .sim
+        .net(&format!("{}.c_cnt", b.sim.top_name()))
+        .expect("c_cnt");
+    let (w, h) = (10u32, 3u32);
+    let mbs = usize::try_from(w * h).expect("small");
+    let mut report = Vec::new();
+    for (name, intra) in [
+        ("dense Intra_8x8", true),
+        ("dense inter with the 8x8 transform", false),
+    ] {
+        let mut tokens = vec![
+            tok(0x01, (w << 12) | h),
+            tok(0x02, 0),
+            tok(0x06, 0),
+            tok(0x05, 0),
+            tok(0x03, field(26, 8) << 16),
+            tok(0x04, 0),
+        ];
+        for my in 0..h {
+            for mx in 0..w {
+                dense_8x8_mb(&mut tokens, mx, my, intra);
+            }
+        }
+        tokens.push(tok(0x40, 0));
+        tokens.push(tok(0x41, 0));
+        let preds = if intra { 0 } else { 96 * mbs };
+        let (mut ti, mut pi) = (0usize, 0usize);
+        let mut last_c = get_u64(&b.sim, c_cnt);
+        let mut c_done = Vec::new();
+        let start = b.cycles;
+        b.set("frame_idx", 1);
+        b.set("cmd_ready", 1);
+        b.set("wr_ready", 1);
+        b.set("pred_data", 0x8080_8080);
+        loop {
+            let tv = ti < tokens.len();
+            b.set("tok_valid", u64::from(tv));
+            b.set("tok", u64::from(tokens.get(ti).copied().unwrap_or(0)));
+            let pv = pi < preds;
+            b.set("pred_valid", u64::from(pv));
+            let tok_taken = tv && b.get("tok_ready") == 1;
+            let pred_taken = pv && b.get("pred_ready") == 1;
+            let pic_done = b.get("pic_done") == 1;
+            b.cycle();
+            let c_now = get_u64(&b.sim, c_cnt);
+            if c_now != last_c {
+                c_done.push(b.cycles - start);
+                last_c = c_now;
+            }
+            ti += usize::from(tok_taken);
+            pi += usize::from(pred_taken);
+            if pic_done {
+                break;
+            }
+            assert!(
+                b.cycles - start < 100_000,
+                "{name}: stalled at token {ti} of {}, prediction word {pi}",
+                tokens.len()
+            );
+        }
+        assert_eq!(ti, tokens.len(), "{name}: tokens left over");
+        assert_eq!(pi, preds, "{name}: prediction words left over");
+        assert_eq!(
+            c_done.len(),
+            mbs,
+            "{name}: macroblocks through the deblocker"
+        );
+        let steady = (c_done[19] - c_done[9]) / 10;
+        report.push(format!(
+            "{name}: {steady} cycles a macroblock in steady state, {} for the picture",
+            b.cycles - start
+        ));
+        assert!(
+            steady <= 925,
+            "{name}: {steady} cycles a macroblock is over the 720p30 budget"
+        );
+    }
+    println!(
+        "h264_recon throughput, 8x8 transform:\n  {}",
+        report.join("\n  ")
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Against the model agent's dumps: streams libx264 wrote, ffmpeg decoded
 // ---------------------------------------------------------------------------
@@ -3050,7 +3777,8 @@ fn read_dump(dir: &Path, name: &str) -> DumpStream {
 /// are taken from the model's inter dump, so this checks recon alone,
 /// every sample of every picture: Intra_4x4 at QP 23 and Intra_16x16 at
 /// QP 12, P pictures with P_8x8 sub-partitions over two references, and
-/// I_PCM alone, beside Intra_4x4 and inside P slices with P_Skip.
+/// I_PCM alone, beside Intra_4x4 and inside P slices with P_Skip; and
+/// the two High-profile streams of `HIGH_DUMPS`.
 ///
 /// Would catch: any misreading of the Recommendation in this package
 /// that the model does not share — which the tests above, against a
@@ -3063,9 +3791,176 @@ fn recon_matches_the_models_dumps_of_real_streams() {
         "intra_48x32_qp12",
         "p_32x32_dump",
         "craft_pcm",
-    ] {
+    ]
+    .iter()
+    .chain(HIGH_DUMPS.iter())
+    {
         decode_dump(&dir, name);
     }
+}
+
+/// The committed dumps of High-profile streams: Intra_8x8 with every
+/// mode, and P pictures with the 8x8 transform, Intra_8x8 under
+/// constrained intra prediction and 4x4-transformed macroblocks beside
+/// 8x8-transformed ones.
+const HIGH_DUMPS: [&str; 2] = ["i8_48x32_modes", "high8_cip_48x32"];
+
+/// What a stream's token dump holds of the High-profile tools.
+#[derive(Default, Debug)]
+struct HighCoverage {
+    /// Intra_8x8 blocks by Intra8x8PredMode.
+    i8_modes: [u32; 9],
+    /// Macroblocks with transform_size_8x8_flag: Intra_8x8, and inter.
+    t8_intra: u32,
+    t8_inter: u32,
+    /// 8x8 blocks of inter macroblocks with a non-zero level: the bS 2
+    /// of an 8x8 block.
+    t8_inter_coded: u32,
+    /// Intra_8x8 macroblocks of P slices with constrained_intra_pred_flag.
+    i8_constrained: u32,
+    /// Macroblock edges inside a picture with an 8x8-transformed
+    /// macroblock on one side and a 4x4-transformed one with luma
+    /// coefficients, or an intra one, on the other.
+    mixed_edges: u32,
+}
+
+/// Counts `HighCoverage` over a token dump, from the tokens alone.
+fn high_coverage(dir: &Path, name: &str, cov: &mut HighCoverage) {
+    let text = fs::read_to_string(dir.join(format!("h264_tokens_{name}.txt")))
+        .expect("a tokens dump")
+        .replace("\r\n", "\n");
+    #[derive(Clone, Copy, Default)]
+    struct Mb {
+        t8: bool,
+        intra: bool,
+        luma: bool,
+    }
+    let (mut w, mut h) = (0usize, 0usize);
+    let mut pics: Vec<Vec<Mb>> = Vec::new();
+    let (mut cip, mut p_slice) = (false, false);
+    let mut mb = Mb::default();
+    let mut addr = 0usize;
+    let mut i8_seen = false;
+    let mut open8: Option<u32> = None;
+    let mut coded8 = [false; 4];
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        match f.first() {
+            Some(&"stream") => {
+                w = f[2].parse().expect("width");
+                h = f[3].parse().expect("height");
+            }
+            Some(&"pic") => pics.push(vec![Mb::default(); w * h]),
+            Some(&"mb") => addr = f[1].parse().expect("an address"),
+            Some(&"tok") => {
+                let t = u32::from_str_radix(f[1], 16).expect("a token");
+                let (tag, data) = (t >> 24, t & 0x00FF_FFFF);
+                match tag {
+                    0x02 => {
+                        cip = data >> 15 & 1 == 1;
+                        p_slice = data >> 20 == 0;
+                    }
+                    0x10 => {
+                        mb = Mb::default();
+                        i8_seen = false;
+                        open8 = None;
+                        coded8 = [false; 4];
+                    }
+                    0x11 => mb.intra = (data >> 19) < 4,
+                    0x17 => {
+                        cov.i8_modes[usize::try_from(data & 15).expect("small")] += 1;
+                        i8_seen = true;
+                    }
+                    0x19 => mb.t8 = data >> 8 & 1 == 1,
+                    0x20 => {
+                        let cat = data >> 20;
+                        let idx = data >> 16 & 15;
+                        open8 = match cat {
+                            2 if mb.t8 => Some(idx >> 2),
+                            7 => Some(idx),
+                            _ => None,
+                        };
+                        if cat <= 2 && data & 31 != 0 {
+                            mb.luma = true;
+                        }
+                    }
+                    0x21 => {
+                        if let Some(b8) = open8 {
+                            coded8[usize::try_from(b8).expect("small")] = true;
+                        }
+                    }
+                    0x3F => {
+                        if mb.t8 && mb.intra {
+                            cov.t8_intra += 1;
+                        }
+                        if mb.t8 && !mb.intra {
+                            cov.t8_inter += 1;
+                            cov.t8_inter_coded +=
+                                u32::try_from(coded8.iter().filter(|&&c| c).count())
+                                    .expect("small");
+                        }
+                        if i8_seen && p_slice && cip {
+                            cov.i8_constrained += 1;
+                        }
+                        pics.last_mut().expect("a picture")[addr] = mb;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    for pic in &pics {
+        for a in 0..w * h {
+            let mut pair = |b: usize| {
+                let (p, q) = (pic[a], pic[b]);
+                if p.t8 != q.t8 {
+                    let other = if p.t8 { q } else { p };
+                    if other.intra || other.luma {
+                        cov.mixed_edges += 1;
+                    }
+                }
+            };
+            if a % w != 0 {
+                pair(a - 1);
+            }
+            if a >= w {
+                pair(a - w);
+            }
+        }
+    }
+}
+
+/// The two committed High dumps hold what `HIGH_DUMPS` says they do,
+/// counted here from their tokens, not taken from the generator's word:
+/// every Intra8x8PredMode at least three times, 8x8-transformed inter
+/// macroblocks with coded 8x8 blocks, Intra_8x8 in P slices with
+/// constrained_intra_pred_flag, and macroblock edges with the 8x8
+/// transform on one side only.
+///
+/// Would catch: a dump regenerated from a stream that has lost one of
+/// these (another encoder build, another seed), which would leave
+/// `recon_matches_the_models_dumps_of_real_streams` passing with less
+/// to say. Would not catch a tool that is present but never matters to
+/// a sample — the deliberate faults in the package's README are what
+/// showed that these do.
+#[test]
+fn the_high_profile_dumps_cover_what_they_are_for() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/ip");
+    let mut cov = HighCoverage::default();
+    for name in HIGH_DUMPS {
+        high_coverage(&dir, name, &mut cov);
+    }
+    println!("High-profile dumps: {cov:?}");
+    assert!(
+        cov.i8_modes.iter().all(|&n| n >= 3),
+        "Intra_8x8 modes {:?}",
+        cov.i8_modes
+    );
+    assert!(cov.t8_intra >= 16, "{cov:?}");
+    assert!(cov.t8_inter >= 3 && cov.t8_inter_coded >= 3, "{cov:?}");
+    assert!(cov.i8_constrained >= 2, "{cov:?}");
+    assert!(cov.mixed_edges >= 8, "{cov:?}");
 }
 
 /// More of the model's dumps than are committed: every

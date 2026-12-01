@@ -63,8 +63,11 @@
 //   and FilterOffsetB of this macroblock's slice (8.7.2: "the slice that
 //   contains ... q0").
 //   `t8x8` is transform_size_8x8_flag: luma edges 1 and 3 are left
-//   unfiltered when it is set (8.7, the dashed edges). Nothing upstream
-//   sets it yet.
+//   unfiltered when it is set (8.7: "only the solid bold luma edges
+//   are filtered", the dashed ones of its figure being those two). The
+//   rule for 4:2:0 chroma does not mention the flag, so chroma is
+//   filtered as ever. The bS of the edges that remain was derived
+//   upstream with the 8x8 block's coefficients.
 //
 // Output records (`op_*`, 34 bits)
 //   [33:32] = 1, a header: [31:28] frame, [27:26] plane (0 Y, 1 Cb, 2 Cr),

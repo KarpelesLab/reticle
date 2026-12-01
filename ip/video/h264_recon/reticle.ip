@@ -2,9 +2,10 @@
 # token stream (after h264_mvpred) and h264_inter's prediction in, the
 # deblocked picture out through one sdram_burst client port in the tiled
 # frame layout. Dequantisation and inverse transforms (8.5), intra
-# prediction (8.3), the deblocking filter (8.7). README.md says what is
-# checked against what: every sample of seventeen libx264 streams as the
-# ffmpeg-exact model decodes them.
+# prediction (8.3), the deblocking filter (8.7): Baseline, and High
+# profile's 8x8 transform and Intra_8x8 without B slices or scaling
+# matrices. README.md says what is checked against what: every sample of
+# libx264's and crafted streams as the ffmpeg-exact model decodes them.
 name h264_recon
 version 0.1.0
 license MIT
@@ -18,6 +19,9 @@ depends sdram_burst ^1.0.0
 source rtl/h264_dbf_tables.v
 source rtl/h264_dbf_filter.v
 source rtl/h264_itrans4.v
+source rtl/h264_itrans8.v
+source rtl/h264_intra_sel_rom.v
+source rtl/h264_intra_line.v
 source rtl/h264_residual.v
 source rtl/h264_intra.v
 source rtl/h264_deblock.v

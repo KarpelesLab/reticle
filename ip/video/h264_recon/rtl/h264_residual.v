@@ -44,16 +44,33 @@
 //   d = (c * LevelScale4x4(qP % 6, i, j)) << (qP / 6 - 4)     qP >= 24
 //   d = (c * LevelScale4x4 + 2^(3 - qP/6)) >> (4 - qP / 6)    qP <  24
 //   with LevelScale4x4 = weightScale4x4(i, j) * normAdjust4x4 (8-313).
-//   **The weights are the flat 16 of Flat_4x4_16**, which is what every
-//   stream without scaling matrices (all of Baseline and Main) uses.
-//   `weight` below is the one place a scaling list would enter: High
-//   profile's ScalingList4x4[iYCbCr + 3 * mbIsInterFlag] read through
-//   the inverse zig-zag (8.5.9), and the 8x8 transform's own LevelScale8x8
-//   beside it, which has not been written.
+//   **The weights are the flat 16 of Flat_4x4_16 and Flat_8x8_16**,
+//   which is what every stream without scaling matrices uses (all of
+//   Baseline and Main, and High unless the SPS or PPS sends lists — which
+//   `h264_parse` refuses). `weight` and `weight8` below are the two
+//   places a scaling list would enter: ScalingList4x4[iYCbCr + 3 *
+//   mbIsInterFlag] and ScalingList8x8[mbIsInterFlag], each read through
+//   its inverse zig-zag (8.5.9).
+//
+// The 8x8 transform (`t8`, transform_size_8x8_flag)
+//   Stage A writes an 8x8 luma block's levels at their raster position
+//   8i + j across the four blocks its quadrant has in this memory —
+//   block 4 b8 + (8i + j) / 16, position (8i + j) % 16 — so the walk
+//   below reads the block in raster order by doing what it always
+//   does, sixty-four positions on end. They are scaled by 8.5.13.1,
+//     d = (c * LevelScale8x8(qP % 6, i, j)) << (qP / 6 - 6)      qP >= 36
+//     d = (c * LevelScale8x8 + 2^(5 - qP/6)) >> (6 - qP / 6)     qP <  36
+//   on the multiplier the 4x4 blocks use, and go to `h264_itrans8`,
+//   whose sixteen words land in the residual buffer as the four 4x4
+//   blocks of the quadrant. Whether an 8x8 block has any level at all
+//   is `any8`, kept from stage A's mask writes.
 //
 // Timing
 //   One coefficient a cycle: a coded 4x4 block costs sixteen cycles, an
-//   uncoded one one. An I_PCM macroblock costs 384.
+//   uncoded one one; a coded 8x8 block sixty-five, an uncoded one two,
+//   and a macroblock with a coded 8x8 block waits once, up to 25
+//   cycles, for the last of them to leave the transform before chroma.
+//   An I_PCM macroblock costs 384.
 module h264_residual (
     input  wire        clk,
     input  wire        rst_n,
@@ -75,6 +92,7 @@ module h264_residual (
     input  wire        go,
     input  wire        half,
     input  wire [2:0]  kind,
+    input  wire        t8,                // transform_size_8x8_flag
     input  wire [5:0]  qp_y,
     input  wire [5:0]  qp_cb,
     input  wire [5:0]  qp_cr,
@@ -121,6 +139,26 @@ module h264_residual (
     end
 
     wire [26:0] coded = half ? coded1 : coded0;
+
+    // Per half and luma quadrant: some block of it was given a level.
+    // For an 8x8-transformed macroblock that is "the 8x8 block is not
+    // all zero"; for any other it is not read.
+    reg [3:0] any8_0, any8_1;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            any8_0 <= 4'd0;
+            any8_1 <= 4'd0;
+        end else begin
+            if (clr_en && !clr_half) any8_0 <= 4'd0;
+            else if (mw_en && !mw_addr[5] && !mw_addr[4] && mw_mask != 16'd0)
+                any8_0[mw_addr[3:2]] <= 1'b1;
+            if (clr_en && clr_half) any8_1 <= 4'd0;
+            else if (mw_en && mw_addr[5] && !mw_addr[4] && mw_mask != 16'd0)
+                any8_1[mw_addr[3:2]] <= 1'b1;
+        end
+    end
+
+    wire [3:0] any8 = half ? any8_1 : any8_0;
 
     // -----------------------------------------------------------------
     // Quantiser arithmetic
@@ -192,23 +230,108 @@ module h264_residual (
         end
     endfunction
 
-    // 8-336 / 8-337.
+    // normAdjust8x8 (8.5.9's v for 8x8): row m = qP % 6, column by the
+    // position's class below.
+    function [5:0] norm_adjust8;
+        input [2:0] m;
+        input [2:0] cls;
+        begin
+            case ({m, cls})
+                {3'd0, 3'd0}: norm_adjust8 = 6'd20;
+                {3'd0, 3'd1}: norm_adjust8 = 6'd18;
+                {3'd0, 3'd2}: norm_adjust8 = 6'd32;
+                {3'd0, 3'd3}: norm_adjust8 = 6'd19;
+                {3'd0, 3'd4}: norm_adjust8 = 6'd25;
+                {3'd0, 3'd5}: norm_adjust8 = 6'd24;
+                {3'd1, 3'd0}: norm_adjust8 = 6'd22;
+                {3'd1, 3'd1}: norm_adjust8 = 6'd19;
+                {3'd1, 3'd2}: norm_adjust8 = 6'd35;
+                {3'd1, 3'd3}: norm_adjust8 = 6'd21;
+                {3'd1, 3'd4}: norm_adjust8 = 6'd28;
+                {3'd1, 3'd5}: norm_adjust8 = 6'd26;
+                {3'd2, 3'd0}: norm_adjust8 = 6'd26;
+                {3'd2, 3'd1}: norm_adjust8 = 6'd23;
+                {3'd2, 3'd2}: norm_adjust8 = 6'd42;
+                {3'd2, 3'd3}: norm_adjust8 = 6'd24;
+                {3'd2, 3'd4}: norm_adjust8 = 6'd33;
+                {3'd2, 3'd5}: norm_adjust8 = 6'd31;
+                {3'd3, 3'd0}: norm_adjust8 = 6'd28;
+                {3'd3, 3'd1}: norm_adjust8 = 6'd25;
+                {3'd3, 3'd2}: norm_adjust8 = 6'd45;
+                {3'd3, 3'd3}: norm_adjust8 = 6'd26;
+                {3'd3, 3'd4}: norm_adjust8 = 6'd35;
+                {3'd3, 3'd5}: norm_adjust8 = 6'd33;
+                {3'd4, 3'd0}: norm_adjust8 = 6'd32;
+                {3'd4, 3'd1}: norm_adjust8 = 6'd28;
+                {3'd4, 3'd2}: norm_adjust8 = 6'd51;
+                {3'd4, 3'd3}: norm_adjust8 = 6'd30;
+                {3'd4, 3'd4}: norm_adjust8 = 6'd40;
+                {3'd4, 3'd5}: norm_adjust8 = 6'd38;
+                {3'd5, 3'd0}: norm_adjust8 = 6'd36;
+                {3'd5, 3'd1}: norm_adjust8 = 6'd32;
+                {3'd5, 3'd2}: norm_adjust8 = 6'd58;
+                {3'd5, 3'd3}: norm_adjust8 = 6'd34;
+                {3'd5, 3'd4}: norm_adjust8 = 6'd46;
+                {3'd5, 3'd5}: norm_adjust8 = 6'd43;
+                default:      norm_adjust8 = 6'd0;
+            endcase
+        end
+    endfunction
+
+    // The column of v a position of an 8x8 block takes: 0 for
+    // (i % 4, j % 4) = (0, 0), 1 for both odd, 2 for (2, 2), 3 for one
+    // a multiple of four and the other odd, 4 for (0, 2) and (2, 0), 5
+    // otherwise.
+    function [2:0] pos_class8;
+        input [5:0] pos;               // i = pos[5:3], j = pos[2:0]
+        reg [1:0] i4, j4;
+        begin
+            i4 = pos[4:3];
+            j4 = pos[1:0];
+            if (i4 == 2'd0 && j4 == 2'd0)                      pos_class8 = 3'd0;
+            else if (i4[0] && j4[0])                           pos_class8 = 3'd1;
+            else if (i4 == 2'd2 && j4 == 2'd2)                 pos_class8 = 3'd2;
+            else if ((i4 == 2'd0 && j4[0]) || (i4[0] && j4 == 2'd0))
+                                                               pos_class8 = 3'd3;
+            else if ((i4 == 2'd0 && j4 == 2'd2) || (i4 == 2'd2 && j4 == 2'd0))
+                                                               pos_class8 = 3'd4;
+            else                                               pos_class8 = 3'd5;
+        end
+    endfunction
+
+    // weightScale8x8(i, j): Flat_8x8_16. The place for a scaling list.
+    function [7:0] weight8;
+        input [5:0] pos;
+        begin
+            weight8 = 8'd16;
+        end
+    endfunction
+
+    // 8-336 / 8-337 for a 4x4 block (`pos[3:0]`), and their 8x8
+    // counterparts of 8.5.13.1 (`pos`, with `is8`): the same product,
+    // and a shift that starts two places further down.
     function signed [15:0] scale_ac;
         input signed [15:0] c;
         input [6:0] dm;                // {qP / 6, qP % 6}
-        input [3:0] pos;
-        reg        [12:0] lsu;
+        input [5:0] pos;
+        input       is8;
+        reg        [13:0] lsu;
         reg signed [29:0] ls;
         reg signed [29:0] prod;
         reg signed [29:0] r;
+        reg        [3:0]  base;
         begin
-            lsu  = weight(pos) * norm_adjust(dm[2:0], pos_class(pos));
-            ls   = $signed({17'd0, lsu});
-            prod = $signed({{14{c[15]}}, c}) * ls;
-            if (dm[6:3] >= 4'd4)
-                r = prod <<< (dm[6:3] - 4'd4);
+            if (is8)
+                lsu = weight8(pos) * norm_adjust8(dm[2:0], pos_class8(pos));
             else
-                r = (prod + (30'sd1 <<< (4'd3 - dm[6:3]))) >>> (4'd4 - dm[6:3]);
+                lsu = weight(pos[3:0]) * norm_adjust(dm[2:0], pos_class(pos[3:0]));
+            ls   = $signed({16'd0, lsu});
+            prod = $signed({{14{c[15]}}, c}) * ls;
+            base = is8 ? 4'd6 : 4'd4;
+            if (dm[6:3] >= base)
+                r = prod <<< (dm[6:3] - base);
+            else
+                r = (prod + (30'sd1 <<< (base - 4'd1 - dm[6:3]))) >>> (base - dm[6:3]);
             scale_ac = r[15:0];
         end
     endfunction
@@ -257,16 +380,17 @@ module h264_residual (
     // -----------------------------------------------------------------
     // The walk
     // -----------------------------------------------------------------
-    localparam [2:0] S_IDLE  = 3'd0;
-    localparam [2:0] S_LDC   = 3'd1;   // read the luma DC block
-    localparam [2:0] S_LDCW  = 3'd2;   // wait for its Hadamard
-    localparam [2:0] S_CDC   = 3'd3;   // read the two chroma DC blocks
-    localparam [2:0] S_CDCW  = 3'd4;   // scale them
-    localparam [2:0] S_BLK   = 3'd5;   // the 24 blocks
-    localparam [2:0] S_DRAIN = 3'd6;   // the transform empties
-    localparam [2:0] S_PCM   = 3'd7;   // copy the samples
+    localparam [3:0] S_IDLE  = 4'd0;
+    localparam [3:0] S_LDC   = 4'd1;   // read the luma DC block
+    localparam [3:0] S_LDCW  = 4'd2;   // wait for its Hadamard
+    localparam [3:0] S_CDC   = 4'd3;   // read the two chroma DC blocks
+    localparam [3:0] S_CDCW  = 4'd4;   // scale them
+    localparam [3:0] S_BLK   = 4'd5;   // the 24 blocks
+    localparam [3:0] S_DRAIN = 4'd6;   // the transform empties
+    localparam [3:0] S_PCM   = 4'd7;   // copy the samples
+    localparam [3:0] S_W8    = 4'd8;   // after an 8x8 block: let its transform go
 
-    reg [2:0]  state;
+    reg [3:0]  state;
     reg [4:0]  blk;
     reg [3:0]  pos;
     reg [3:0]  dcrows;                 // Hadamard rows still to come back
@@ -299,7 +423,11 @@ module h264_residual (
                                               : dcy[blk_raster(blk[3:0])];
     wire [15:0] blk_mask = mmem[{half, blk}];
     wire        blk_coded = coded[blk] && (blk_mask != 16'd0);
-    wire        blk_work  = blk_coded || (blk_has_dc && blk_dc != 16'sd0);
+    // A luma block of an 8x8-transformed macroblock is a quarter of an
+    // 8x8 block, and the whole of it is worked or none.
+    wire        blk8      = t8 && !blk[4];
+    wire        blk_work  = blk8 ? any8[blk[3:2]]
+                                 : (blk_coded || (blk_has_dc && blk_dc != 16'sd0));
 
     // Read stage: address now, data and context next cycle.
     reg         r_v;
@@ -357,7 +485,13 @@ module h264_residual (
     wire signed [15:0] r_dc = (r_blk >= 5'd16) ? dcc[r_blk[2:0]]
                                                : dcy[blk_raster(r_blk[3:0])];
 
+    wire r_is8 = t8 && !r_blk[4];
+    // One call, so one multiplier: the position is the 8x8 block's or
+    // the 4x4 block's.
+    wire signed [15:0] r_scaled =
+        scale_ac(lvl, r_dm, r_is8 ? {r_blk[1:0], r_pos} : {2'b00, r_pos}, r_is8);
     reg               t_v;
+    reg               t_v8;
     reg signed [15:0] t_d;
     reg               t_had;
     reg        [5:0]  t_tag;
@@ -374,6 +508,22 @@ module h264_residual (
         .out_valid(o_valid), .out_row(o_row), .out_tag(o_tag), .out_had(o_had),
         .out_data(o_data)
     );
+
+    wire        o8_valid;
+    wire [3:0]  o8_idx;
+    wire [1:0]  o8_tag;
+    wire [39:0] o8_data;
+    wire        x8_busy;
+
+    h264_itrans8 xform8 (
+        .clk(clk), .rst_n(rst_n),
+        .in_valid(t_v8), .in_d(t_d), .in_tag(t_tag[3:2]),
+        .busy(x8_busy),
+        .out_valid(o8_valid), .out_idx(o8_idx), .out_tag(o8_tag), .out_data(o8_data)
+    );
+
+    // Nothing of an 8x8 block is on its way to the residual buffer.
+    wire x8_idle = !r_v && !t_v8 && !x8_busy;
 
     // The PCM gather: four samples make a residual word.
     reg [29:0] pcm_acc;
@@ -404,7 +554,7 @@ module h264_residual (
             blk <= 5'd0; pos <= 4'd0; dcrows <= 4'd0; drain <= 4'd0;
             done <= 1'b0;
             r_v <= 1'b0; r_blk <= 5'd0; r_pos <= 4'd0; r_bit <= 1'b0; r_what <= 2'd0;
-            t_v <= 1'b0; t_d <= 16'sd0; t_had <= 1'b0; t_tag <= 6'd0;
+            t_v <= 1'b0; t_v8 <= 1'b0; t_d <= 16'sd0; t_had <= 1'b0; t_tag <= 6'd0;
             pcm_acc <= 30'd0;
             zf0 <= 24'd0; zf1 <= 24'd0;
             cdc0 <= 16'sd0; cdc1 <= 16'sd0; cdc2 <= 16'sd0; cdc3 <= 16'sd0;
@@ -422,13 +572,16 @@ module h264_residual (
             r_what <= rd_what;
 
             // ---- scale stage ----
-            t_v   <= r_v && (r_what == 2'd0 || r_what == 2'd1);
+            t_v   <= r_v && ((r_what == 2'd0 && !r_is8) || r_what == 2'd1);
+            t_v8  <= r_v && r_what == 2'd0 && r_is8;
             t_had <= (r_what == 2'd1);
             t_tag <= {1'b0, r_blk};
             if (r_what == 2'd1)
                 t_d <= lvl;
+            else if (r_dcpos && !r_is8)
+                t_d <= r_dc;
             else
-                t_d <= r_dcpos ? r_dc : scale_ac(lvl, r_dm, r_pos);
+                t_d <= r_scaled;
 
             if (r_v && r_what == 2'd2) begin
                 case (r_pos[2:0])
@@ -513,8 +666,20 @@ module h264_residual (
                                 drain <= 4'd8;
                                 state <= S_DRAIN;
                             end
+                            // The last quarter of an 8x8 block.
+                            if (blk8 && blk[1:0] == 2'd3) state <= S_W8;
                             blk <= blk + 5'd1;
                         end
+                    end else if (blk8) begin
+                        // An 8x8 block with no level: its four quarters
+                        // are zero, in one cycle.
+                        for (k = 0; k < 4; k = k + 1) begin
+                            if (half) zf1[{blk[3:2], k[1:0]}] <= 1'b1;
+                            else      zf0[{blk[3:2], k[1:0]}] <= 1'b1;
+                        end
+                        pos <= 4'd0;
+                        blk <= blk + 5'd4;
+                        state <= S_W8;
                     end else begin
                         if (half) zf1[blk] <= 1'b1; else zf0[blk] <= 1'b1;
                         pos <= 4'd0;
@@ -536,6 +701,12 @@ module h264_residual (
                         blk <= blk + 5'd1;
                     end
                 end
+                // One cycle at least, which is the gap `h264_itrans8`
+                // asks for between blocks; and before chroma, until the
+                // last 8x8 block's words are in the residual buffer —
+                // they and a chroma block's would want its one write
+                // port on the same cycle.
+                S_W8: if (!blk[4] || x8_idle) state <= S_BLK;
                 S_DRAIN: begin
                     if (drain != 4'd0) drain <= drain - 4'd1;
                     else begin
@@ -554,9 +725,14 @@ module h264_residual (
     wire [39:0] xf_word  = {o_data[69:60], o_data[49:40], o_data[29:20], o_data[9:0]};
 
     // One write port, so the buffer is one block RAM.
-    wire        rb_we = pcm_w || (o_valid && !o_had);
-    wire [7:0]  rb_wa = pcm_w ? {half, r_blk, r_pos[3:2]} : {half, o_tag[4:0], o_row};
-    wire [39:0] rb_wd = pcm_w ? pcm_word : xf_word;
+    // An 8x8 block's word: row o8_idx[3:1] of the block, its left or
+    // right half, which is row [2:1] of quarter {row[2], half}.
+    wire [7:0]  o8_wa = {half, 1'b0, o8_tag, o8_idx[3], o8_idx[0], o8_idx[2:1]};
+
+    wire        rb_we = pcm_w || (o_valid && !o_had) || o8_valid;
+    wire [7:0]  rb_wa = pcm_w ? {half, r_blk, r_pos[3:2]} :
+                        o8_valid ? o8_wa : {half, o_tag[4:0], o_row};
+    wire [39:0] rb_wd = pcm_w ? pcm_word : o8_valid ? o8_data : xf_word;
 
     always @(posedge clk) begin
         if (rb_we) rbuf[rb_wa] <= rb_wd;

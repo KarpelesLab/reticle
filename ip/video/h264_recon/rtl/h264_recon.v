@@ -112,21 +112,21 @@ module h264_recon #(
     );
 
     // The descriptor ring, one copy a reader.
-    reg [20:0]  ring1 [0:7];    // B1: kind, QPs
-    reg [81:0]  ring2 [0:7];    // B2: position, modes, availability
+    reg [21:0]  ring1 [0:7];    // B1: 8x8 transform, kind, QPs
+    reg [82:0]  ring2 [0:7];    // B2: 8x8 transform, position, modes, availability
     reg [183:0] ring3 [0:7];    // C: everything the filter wants
 
     always @(posedge clk) begin
         if (d_we) begin
-            ring1[d_idx] <= {d_kind, d_qp_y, d_qp_cb, d_qp_cr};
-            ring2[d_idx] <= {d_mb_x, d_kind, d_i16_mode, d_c_mode, d_i4_modes, d_avail};
+            ring1[d_idx] <= {d_t8x8, d_kind, d_qp_y, d_qp_cb, d_qp_cr};
+            ring2[d_idx] <= {d_t8x8, d_mb_x, d_kind, d_i16_mode, d_c_mode, d_i4_modes, d_avail};
             ring3[d_idx] <= {d_mb_x, d_mb_y, d_last_col, d_last_row, d_frame, d_filt, d_t8x8,
                              d_bs, d_qps, d_off_a, d_off_b};
         end
     end
 
-    wire [20:0]  r1 = ring1[b1_cnt];
-    wire [81:0]  r2 = ring2[b2_cnt];
+    wire [21:0]  r1 = ring1[b1_cnt];
+    wire [82:0]  r2 = ring2[b2_cnt];
     wire [183:0] r3 = ring3[c_cnt];
 
     // -----------------------------------------------------------------
@@ -145,7 +145,7 @@ module h264_recon #(
         .cw_en(cw_en), .cw_addr(cw_addr), .cw_data(cw_data),
         .mw_en(mw_en), .mw_addr(mw_addr), .mw_mask(mw_mask),
         .clr_en(clr_en), .clr_half(clr_half),
-        .go(b1_go), .half(b1_cnt[0]), .kind(r1[20:18]),
+        .go(b1_go), .half(b1_cnt[0]), .kind(r1[20:18]), .t8(r1[21]),
         .qp_y(r1[17:12]), .qp_cb(r1[11:6]), .qp_cr(r1[5:0]),
         .busy(b1_busy), .done(b1_done),
         .rr_addr(rr_addr), .rr_data(rr_data), .zf0(zf0), .zf1(zf1)
@@ -166,7 +166,7 @@ module h264_recon #(
         .clk(clk), .rst_n(rst_n),
         .go(b2_go), .busy(b2_busy), .done(b2_done),
         .mb_x(r2[81:75]), .kind(r2[74:72]), .i16_mode(r2[71:70]), .c_mode(r2[69:68]),
-        .i4_modes(r2[67:4]),
+        .i4_modes(r2[67:4]), .t8(r2[82]),
         .avail_a(r2[0]), .avail_b(r2[1]), .avail_c(r2[2]), .avail_d(r2[3]),
         .half(b2_cnt[0]),
         .rr_addr(rr_addr), .rr_data(rr_data), .zf(b2_cnt[0] ? zf1 : zf0),
