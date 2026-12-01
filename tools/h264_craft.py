@@ -183,7 +183,7 @@ class Rng:
 class Stream:
     def __init__(self, w_mbs, h_mbs, poc_type=2, max_refs=4, log2_fn=4,
                  log2_poc=6, chroma_qp_offset=0, crop=None, poc_cycle=None,
-                 cabac=False):
+                 cabac=False, reorder=None):
         self.cabac = cabac
         self.w = w_mbs
         self.h = h_mbs
@@ -194,6 +194,7 @@ class Stream:
         self.cqo = chroma_qp_offset
         self.crop = crop
         self.poc_cycle = poc_cycle or [2]
+        self.reorder = reorder
         self.out = bytearray()
         self.headers()
 
@@ -230,7 +231,29 @@ class Stream:
                 b.ue(v)
         else:
             b.u(1, 0)
-        b.u(1, 0)           # vui_parameters_present_flag
+        if self.reorder is None:
+            b.u(1, 0)       # vui_parameters_present_flag
+        else:
+            # vui_parameters() (E.1.1) with nothing in it but the bitstream
+            # restriction, which is where a decoder learns how far the
+            # output order may differ from the decoding order.
+            b.u(1, 1)       # vui_parameters_present_flag
+            b.u(1, 0)       # aspect_ratio_info_present_flag
+            b.u(1, 0)       # overscan_info_present_flag
+            b.u(1, 0)       # video_signal_type_present_flag
+            b.u(1, 0)       # chroma_loc_info_present_flag
+            b.u(1, 0)       # timing_info_present_flag
+            b.u(1, 0)       # nal_hrd_parameters_present_flag
+            b.u(1, 0)       # vcl_hrd_parameters_present_flag
+            b.u(1, 0)       # pic_struct_present_flag
+            b.u(1, 1)       # bitstream_restriction_flag
+            b.u(1, 1)       # motion_vectors_over_pic_boundaries_flag
+            b.ue(0)         # max_bytes_per_pic_denom
+            b.ue(0)         # max_bits_per_mb_denom
+            b.ue(16)        # log2_max_mv_length_horizontal
+            b.ue(16)        # log2_max_mv_length_vertical
+            b.ue(self.reorder)      # max_num_reorder_frames
+            b.ue(self.max_refs)     # max_dec_frame_buffering
         b.trailing()
         self.out += nal(3, 7, b)
         b = BitWriter()
@@ -256,7 +279,10 @@ class Stream:
               poc_lsb=0, nref=1, rplm=None, mmco=None, long_term=False,
               qp=26, dbk=(0, 0, 0), first_mb=0, delta_poc=0, cabac_init_idc=0):
         """kind 'I' or 'P'. mbs: list of macroblocks for addresses first_mb..,
-        each ('pcm', rng) / ('i4',) / ('p', ref_idx, mvdx, mvdy) / ('skip',)."""
+        each ('pcm', rng) / ('flat', rng) / ('i4',) / ('p', ref_idx, mvdx, mvdy) /
+        ('skip',). 'flat' is I_PCM with samples 100..107: nearly flat, which
+        the deblocking filter changes wherever it is applied, where it
+        leaves the full-range noise of 'pcm' alone."""
         b = BitWriter()
         b.ue(first_mb)
         b.ue(7 if kind == "I" else 5)    # slice_type: all slices of the picture alike
@@ -314,12 +340,12 @@ class Stream:
             if kind == "P":
                 b.ue(skip)
                 skip = 0
-            if m[0] == "pcm":
+            if m[0] in ("pcm", "flat"):
                 b.ue(25 if kind == "I" else 30)
                 b.align_zero()
                 rng = m[1]
                 for i in range(384):
-                    b.u(8, rng.next(256))
+                    b.u(8, rng.next(256) if m[0] == "pcm" else 100 + rng.next(8))
             elif m[0] == "i4":
                 b.ue(0 if kind == "I" else 5)   # I_NxN
                 for i in range(16):
@@ -552,9 +578,65 @@ def dbk2_stream():
     return bytes(s.out)
 
 
+def dup_list_stream():
+    """A reference list that names one picture twice, which only list
+    modification can make: with one reference, [A, A]; with two, [A, B, A].
+    Neighbouring macroblocks then predict from the same picture with the
+    same vector through different ref_idx values, and the deblocking
+    filter's boundary strength is 0 between them (8.7.2.1 asks whether the
+    reference *pictures* differ), where a decoder comparing ref_idx would
+    filter with strength 1. The pictures are nearly flat I_PCM, so that
+    filtering shows; the second P picture also sets A beside B, two
+    pictures with the same samples, where the strength is 1."""
+    s = Stream(2, 2, max_refs=2, log2_fn=4)
+    r = Rng(11)
+    s.slice("I", all_mbs(s, lambda i: ("flat", r)), 0, idr=True)
+    # frame_num 1: A is picNum 0. Initial list [A, -]. Operation 0 with
+    # abs_diff_pic_num_minus1 0 names picNum 1 - 1 = 0, A, at index 0; the
+    # same with 15 subtracts MaxPicNum, which wraps to A again, at index 1.
+    s.slice("P", [("p", 0, 0, 0), ("p", 1, 0, 0), ("p", 1, 0, 0), ("p", 0, 0, 0)], 1,
+            nref=2, rplm=[(0, 0), (0, 15)], qp=40)
+    # frame_num 2: B (the picture above) is picNum 1, A is picNum 0.
+    # Initial list [B, A, -]; A to index 0 (2 - 2), B to index 1 (0 + 1),
+    # A again to index 2 (1 - 1): [A, B, A].
+    s.slice("P", [("p", 0, 0, 0), ("p", 2, 0, 0), ("p", 1, 0, 0), ("p", 2, 0, 0)], 2,
+            nref=3, rplm=[(0, 1), (1, 0), (0, 0)], qp=40)
+    return bytes(s.out)
+
+
+def reorder_stream():
+    """P pictures whose output order is not their decoding order: picture
+    order count type 0 with the counts 0, 8, 4, 2, 6, 16, 12, 10, 14, 24...
+    — a pyramid without B slices, which Baseline allows. Two pictures at
+    most precede a picture in decoding order and follow it in output
+    order, and the VUI says so (max_num_reorder_frames 2). The pictures at
+    counts 2, 6, 10... are not references; the others predict from the
+    two before them."""
+    s = Stream(2, 2, poc_type=0, max_refs=3, log2_fn=4, log2_poc=6, reorder=2)
+    r = Rng(5)
+    s.slice("I", all_mbs(s, lambda i: ("pcm", r)), 0, idr=True, poc_lsb=0)
+    fn = 1
+    k = 0
+    refs = 1                 # reference pictures a list can name, up to 3
+    for base in (0, 8, 16):
+        for off, is_ref in ((8, 1), (4, 1), (2, 0), (6, 0)):
+            mbs = [("p", (k + i) % refs, (k * 5 + i * 3) % 9 - 4, (k + 2 * i) % 7 - 3)
+                   for i in range(4)]
+            if k % 5 == 3:
+                mbs[2] = ("pcm", r)
+            s.slice("P", mbs, fn % 16, ref_idc=is_ref, nref=refs,
+                    poc_lsb=(base + off) % 64, qp=30 + k)
+            fn += is_ref
+            refs = min(refs + is_ref, 3)
+            k += 1
+    return bytes(s.out)
+
+
 STREAMS = {
     "craft_pcm": pcm_stream,
     "craft_cabac_pcm": cabac_pcm_stream,
+    "craft_dup_list": dup_list_stream,
+    "craft_reorder": reorder_stream,
     "craft_mmco_poc0": lambda: mmco_stream(0),
     "craft_mmco_poc1": lambda: mmco_stream(1),
     "craft_mmco_poc2": lambda: mmco_stream(2),

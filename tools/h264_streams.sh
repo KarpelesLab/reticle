@@ -8,7 +8,7 @@
 # source is never read (see the clean-room rule in docs/h264-decoder.md).
 #
 # Usage: tools/h264_streams.sh [outdir]          the small committed corpus
-#        tools/h264_streams.sh --hd [outdir]     only the 1280x720 stream
+#        tools/h264_streams.sh --hd [outdir]     only the 1280x720 and 720x1280 streams
 #        ONLY="NAME NAME" tools/h264_streams.sh  only the streams named
 #
 # ONLY is how a stream is added without rewriting the others: an encoder
@@ -84,6 +84,11 @@ if [ "$hd" = 1 ]; then
     # Rotating, so every partition shape and fractional position occurs.
     enc hd_1280x720 "testsrc2=s=1280x720:r=30,rotate=a=0.01*n:c=gray" 3 \
         "keyint=60:crf=23:ref=2:partitions=all"
+    # Portrait, the board's panel: 45 x 80 macroblocks, Level 3.1, one I
+    # and two P pictures over two references. tests/ip_h264_dec.rs runs
+    # the whole decoder on it (`dec_decodes_720x1280`).
+    enc hd_720x1280 "testsrc2=s=720x1280:r=30,rotate=a=0.01*n:c=gray" 3 \
+        "keyint=60:crf=26:ref=2:partitions=all:level=3.1"
     profile=high
     enc hd_1280x720_high "testsrc2=s=1280x720:r=30,rotate=a=0.01*n:c=gray" 5 \
         "keyint=60:crf=23:ref=3:bframes=2:b-adapt=0:8x8dct=1:partitions=all"
@@ -148,6 +153,11 @@ craft craft_mmco_poc0
 craft craft_mmco_poc1
 craft craft_mmco_poc2
 craft craft_dbk2_crop
+# For the decoded picture buffer: a list that names one picture twice
+# (boundary strengths by picture, not by ref_idx), and P pictures whose
+# output order is not their decoding order. Made with ffmpeg 9.0.1.
+craft craft_dup_list
+craft craft_reorder
 
 # Main and High: CABAC, B slices, the 8x8 transform, scaling matrices and
 # weighted prediction. b-adapt=0 forces B pictures, which x264's adaptive
