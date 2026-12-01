@@ -386,9 +386,11 @@ reticle fpga testdata/ip/h264_dec_fpga.v ip/memory/sdram_burst/rtl/frame_addr.v 
 ```
 
 It maps and it places. The placer's own timing estimates in its rounds 1
-to 3 were 26.1, 23.3 and 25.0 ns against 10; for comparison
+to 3 were 26.1, 23.3 and 25.0 ns against 10, and after its last pass over
+the cells on late paths the longest was 16.3 ns; for comparison
 `h264_dpb`'s placement estimate was 11.3 ns and it routed at 8.4, so a
-placement estimate overstates, but not by a factor of two and a half.
+placement estimate overstates, by about a third there. A third off 16.3
+is still over 10.
 The run had not routed when this was written — the machine was shared
 with several other builds, and it had taken an hour to get that far —
 so there is **no routed delay, no bitstream and no decode-back for the
@@ -418,14 +420,19 @@ the memory port and not `sdram_burst` with a display beside it, so it is
 a floor on what the decoder itself needs and not a claim about the
 system.
 
-**Both at once, 3 600 macroblocks a picture: not completed.**
-`dec_decodes_720x1280` runs `hd_720x1280` (an I and two P pictures over
-two references, Constrained Baseline, Level 3.1, made by
-`tools/h264_streams.sh --hd`). The
-event-driven simulator does about 7 000 cycles a second of this design on
-an idle machine, which makes it roughly half an hour; on the shared
-machine it had not shown its first frame after an hour and a half. What
-it would add to the two tests above is what needs both dimensions
-together: macroblock addresses past 255, the reference cache at full
-width and height at once, and every tile of the layout. Until it has
-run to the end, **720x1280 as a whole is not verified**.
+**Both at once, 3 600 macroblocks a picture: the I picture checked, the
+P pictures not.** `dec_decodes_720x1280` runs `hd_720x1280` (an I and two
+P pictures over two references, Constrained Baseline, Level 3.1, made by
+`tools/h264_streams.sh --hd`; the model matches ffmpeg on all three
+frames). On a machine shared with several other builds the run showed
+its first frame after about two hours: **frame 0, all 3 600 macroblocks
+of the I picture, read out of slot 0 with the digest ffmpeg's frame 0
+has** (`bb65bcf7b5174c8fa57c546396e30af8`), displayed at cycle 2 061 932,
+which is 573 cycles a macroblock. The machine was then restarted and the
+run lost before either P picture was displayed. So the parser, intra
+reconstruction, deblocking, the frame writer and the 23 x 40 layout are
+checked at full size, and **inter prediction at full size is not**: what
+the two small tests above cannot show and this run would — macroblock
+addresses past 255 in `h264_mvpred`'s and `h264_recon`'s neighbour
+logic for P macroblocks, and the reference cache at full width and
+height at once — is still unverified.
