@@ -1,0 +1,150 @@
+// vr4300_tlb — the 32 joint entries of the VR4300's translation buffer.
+//
+// What it does
+//   Holds 32 entries, each mapping a pair of pages: a region, a virtual
+//   page number of the pair, an address space number, a global bit, a
+//   page mask and two frames. It answers three questions.
+//
+//     lookup   which entry, if any, matches a region, a page number and
+//              an address space number. An entry matches when its region
+//              is the address's, its page number equals the address's in
+//              every bit its mask does not cover, and it is global or its
+//              address space number is the one asked for. `hit` and
+//              `hidx` are combinational; the lowest-numbered match wins.
+//     read     the whole entry at `ridx`, combinationally.
+//     write    on a rising edge with `we`, entry `widx` takes the fields
+//              on the `w*` ports.
+//
+//   The page mask is kept as six bits, one per pair of mask bits, which
+//   is all a VR4300 entry keeps of the twelve written (README.md says
+//   where that is measured). The page number is stored with the bits its
+//   mask covers already cleared, so a read gives them back as zeros.
+//
+//   The match fields are flip-flops, because all 32 are compared at
+//   once; the whole entry is also in `ram`, read at one address, which
+//   is distributed RAM. `raddr_sel` picks that address: the matching
+//   entry while a translation is being made, `ridx` otherwise.
+//
+// What it does not do
+//   It does not detect two entries matching one address. The part's
+//   behaviour then is undefined (and it has a shutdown bit for it); here
+//   the lower-numbered entry is used.
+//
+//   The match fields reset to zero. `ram` has no reset — a simulation
+//   must clear it, as it must the processor's registers — so after reset
+//   every entry matches page zero of address space zero and holds
+//   whatever frames the RAM powers up with. Software that uses the TLB
+//   writes all 32 entries first, on this core as on the part.
+module vr4300_tlb (
+    input  wire        clk,
+    input  wire        rst_n,
+
+    // Write one entry.
+    input  wire        we,
+    input  wire [4:0]  widx,
+    input  wire [5:0]  wmask,     // one bit per pair of PageMask bits
+    input  wire [1:0]  wr,        // region, address bits 63:62
+    input  wire [26:0] wvpn2,     // address bits 39:13
+    input  wire [7:0]  wasid,
+    input  wire        wg,
+    input  wire [24:0] wlo0,      // EntryLo bits 25:1: frame, C, D, V
+    input  wire [24:0] wlo1,
+
+    // Look an address up.
+    input  wire [1:0]  lr,
+    input  wire [26:0] lvpn2,
+    input  wire [7:0]  lasid,
+    output wire        hit,
+    output wire [4:0]  hidx,
+
+    // Read one entry: the matching one, or the one at `ridx`.
+    input  wire        raddr_sel,
+    input  wire [4:0]  ridx,
+    output wire [5:0]  rmask,
+    output wire [1:0]  rr,
+    output wire [26:0] rvpn2,
+    output wire [7:0]  rasid,
+    output wire        rg,
+    output wire [24:0] rlo0,
+    output wire [24:0] rlo1
+);
+    // Each mask bit covers two bits of the page number.
+    function [11:0] spread;
+        input [5:0] m;
+        begin
+            spread = {m[5], m[5], m[4], m[4], m[3], m[3],
+                      m[2], m[2], m[1], m[1], m[0], m[0]};
+        end
+    endfunction
+
+    wire [26:0] wvpn2_kept = wvpn2 & ~{15'd0, spread(wmask)};
+
+    // -----------------------------------------------------------------
+    // The match fields, one set of flip-flops per entry.
+    // -----------------------------------------------------------------
+    wire [31:0] match;
+
+    genvar gi;
+    generate
+        for (gi = 0; gi < 32; gi = gi + 1) begin : g_entry
+            reg [5:0]  mask;
+            reg [1:0]  r;
+            reg [26:0] vpn2;
+            reg [7:0]  asid;
+            reg        g;
+
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    mask <= 6'd0;
+                    r    <= 2'd0;
+                    vpn2 <= 27'd0;
+                    asid <= 8'd0;
+                    g    <= 1'b0;
+                end else if (we && widx == gi) begin
+                    mask <= wmask;
+                    r    <= wr;
+                    vpn2 <= wvpn2_kept;
+                    asid <= wasid;
+                    g    <= wg;
+                end
+            end
+
+            wire [26:0] diff = (vpn2 ^ lvpn2) & ~{15'd0, spread(mask)};
+            assign match[gi] = (r == lr) & (diff == 27'd0)
+                             & (g | (asid == lasid));
+        end
+    endgenerate
+
+    // The lowest-numbered match.
+    reg [4:0] first;
+    integer i;
+    always @(*) begin
+        first = 5'd0;
+        for (i = 31; i >= 0; i = i - 1) begin
+            if (match[i]) first = i[4:0];
+        end
+    end
+
+    assign hit  = |match;
+    assign hidx = first;
+
+    // -----------------------------------------------------------------
+    // The whole entry, for the frames and for TLBR.
+    // -----------------------------------------------------------------
+    reg [93:0] ram [0:31];
+
+    always @(posedge clk) begin
+        if (we) ram[widx] <= {wmask, wr, wvpn2_kept, wasid, wg, wlo0, wlo1};
+    end
+
+    wire [4:0]  raddr = raddr_sel ? first : ridx;
+    wire [93:0] rd    = ram[raddr];
+
+    assign rmask = rd[93:88];
+    assign rr    = rd[87:86];
+    assign rvpn2 = rd[85:59];
+    assign rasid = rd[58:51];
+    assign rg    = rd[50];
+    assign rlo0  = rd[49:25];
+    assign rlo1  = rd[24:0];
+endmodule

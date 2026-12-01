@@ -1,0 +1,1343 @@
+// vr4300 — the integer core and system coprocessor of a NEC VR4300.
+//
+// What it does
+//   The whole MIPS III integer instruction set in 64 bits, big-endian,
+//   with the VR4300's CP0: kernel, supervisor and user modes in their
+//   32-bit and 64-bit address spaces, the 32-entry TLB, precise
+//   exceptions with their vectors and the branch-delay bit, the timer
+//   and five external interrupts, and NMI. README.md lists every
+//   instruction and register, says which behaviours are the manual's,
+//   which were measured on consoles by somebody else's test ROM, and
+//   which are this core's own choice; tools/vr4300_model.py is the same
+//   machine as a program, and tests/ip_vr4300.rs holds this to it.
+//
+//   It is a multi-cycle machine, not the part's five-stage pipeline:
+//   one instruction is in flight at a time, so there are no hazards and
+//   an exception is precise by construction. What software can see of
+//   the pipeline is kept — a branch takes effect after the instruction
+//   that follows it, and that slot's address is what a link and a
+//   branch target are counted from — and what it cannot see is not.
+//   Against a memory that answers in the cycle it is asked:
+//
+//     2 clocks   anything that is neither of the below
+//     3 clocks   a load or store of a word or less
+//     4 clocks   a load or store of a doubleword (two bus transfers)
+//     +1         for an access through the TLB (and so +2 on a load or
+//                store whose instruction is itself fetched through it)
+//     8 and 11   MULT / MULTU and DMULT / DMULTU
+//     35 and 67  DIV / DIVU and DDIV / DDIVU
+//
+//   The states:
+//
+//     FETCH   an NMI or an interrupt is taken here, between
+//             instructions. Otherwise the program counter is checked
+//             and translated and the instruction read.
+//     EXEC    decode, register read, the adder, the shifter, the
+//             branch decision, CP0. Everything but a load, a store, a
+//             multiply, a divide and TLBP ends here.
+//     MEM     the address EXEC computed is checked and translated and
+//             the first (or only) word transferred.
+//     MEM2    the second word of a doubleword.
+//     TLB     one cycle in which the TLB is searched for the address
+//             FETCH or MEM needs, or for TLBP. The answer is
+//             registered, so the 32 comparisons are a path of their
+//             own and not part of the fetch.
+//     MD      waiting for vr4300_muldiv.
+//
+//   The bus is one port for instructions and data, since they never
+//   overlap. `bus_addr` is a physical address and always word aligned;
+//   `bus_req` is held, with everything else, until a rising edge sees
+//   `bus_ready`, and that edge is the transfer. A read is a whole word.
+//   A write drives `bus_wdata` and `bus_be`, where bit 3 enables bits
+//   31:24 — the byte at the lowest address, this being big-endian. A
+//   doubleword goes as two transfers, upper word first. `bus_fetch`
+//   marks an instruction fetch.
+//
+//   `irq` is Cause.IP6..IP2, level sensitive and synchronous to `clk`.
+//   `nmi` is taken once per rising edge of the input. Both wait for the
+//   instruction in flight.
+//
+//   Count advances on `count_tick`, which a system pulses at half the
+//   part's clock rate (46.875 MHz in the console) whatever `clk` is, so
+//   that time as software measures it stays real. With COUNT_ON_STEP
+//   set it advances once per instruction instead, which is what the
+//   model does and what the vectors are run with.
+//
+//   `dbg_step` is high in the cycle whose rising edge completes an
+//   instruction or takes an exception; `dbg_trap` says which. `dbg_pc`
+//   is that instruction's address, and `dbg_reg` / `dbg_data` the
+//   general register it writes, zero for none. They are combinational,
+//   exist for a testbench, and are free to be left unconnected.
+//
+// What it does not do
+//   There is no floating-point unit: every CP1 instruction raises
+//   Coprocessor Unusable whatever Status.CU1 says, which is how a
+//   machine without one behaves, and is not how an N64 behaves. That is
+//   the next step and README.md says what it has to be held to.
+//
+//   No caches, so CACHE does nothing but check privilege, and nothing
+//   is ever stale. No pipeline, so the part's load-delay interlock, its
+//   CP0 hazards (a read one instruction after a write, where the part
+//   returns the old value) and its cycle counts are absent; Count and
+//   Random see instructions, not the part's cycles. No bus error, no
+//   watchpoint exception (WatchLo and WatchHi are only registers), no
+//   reverse-endian mode (Status.RE is only a bit), no soft reset pin
+//   apart from NMI, no cold-reset sequencing.
+//
+//   The general registers are not cleared by reset, exactly as on the
+//   part, and neither are the TLB's frames; a simulation clears both.
+module vr4300 #(
+    // 1 advances Count once per instruction and ignores `count_tick`.
+    parameter COUNT_ON_STEP = 0
+) (
+    input  wire        clk,
+    input  wire        rst_n,
+
+    // The bus: physical, word aligned, big-endian.
+    output wire [31:0] bus_addr,
+    output wire        bus_req,
+    output wire        bus_we,
+    output wire        bus_fetch,
+    output wire [3:0]  bus_be,
+    output wire [31:0] bus_wdata,
+    input  wire        bus_ready,
+    input  wire [31:0] bus_rdata,
+
+    // Interrupts, synchronous to `clk`.
+    input  wire [4:0]  irq,
+    input  wire        nmi,
+    // One pulse per increment of Count.
+    input  wire        count_tick,
+
+    // The step that completes on the next edge.
+    output wire        dbg_step,
+    output wire        dbg_trap,
+    output wire [63:0] dbg_pc,
+    output wire [4:0]  dbg_reg,
+    output wire [63:0] dbg_data
+);
+    localparam [2:0] S_FETCH = 3'd0;
+    localparam [2:0] S_EXEC  = 3'd1;
+    localparam [2:0] S_MEM   = 3'd2;
+    localparam [2:0] S_MEM2  = 3'd3;
+    localparam [2:0] S_TLB   = 3'd4;
+    localparam [2:0] S_MD    = 3'd5;
+
+    // Who asked for the TLB.
+    localparam [1:0] T_FETCH = 2'd0;
+    localparam [1:0] T_MEM   = 2'd1;
+    localparam [1:0] T_PROBE = 2'd2;
+
+    // Cause.ExcCode.
+    localparam [4:0] X_INT  = 5'd0;
+    localparam [4:0] X_MOD  = 5'd1;
+    localparam [4:0] X_TLBL = 5'd2;
+    localparam [4:0] X_TLBS = 5'd3;
+    localparam [4:0] X_ADEL = 5'd4;
+    localparam [4:0] X_ADES = 5'd5;
+    localparam [4:0] X_SYS  = 5'd8;
+    localparam [4:0] X_BP   = 5'd9;
+    localparam [4:0] X_RI   = 5'd10;
+    localparam [4:0] X_CPU  = 5'd11;
+    localparam [4:0] X_OV   = 5'd12;
+    localparam [4:0] X_TR   = 5'd13;
+
+    localparam [63:0] RESET_PC = 64'hFFFF_FFFF_BFC0_0000;
+
+    // -----------------------------------------------------------------
+    // State.
+    // -----------------------------------------------------------------
+    reg [2:0]  state;
+    reg [1:0]  tlb_for;
+    reg [63:0] pc;          // the instruction in flight
+    reg [63:0] npc;         // the one after it
+    reg        bd;          // pc is a delay slot
+    reg [63:0] bpc;         // ... of the branch at this address
+    reg [31:0] ir;
+    reg [63:0] maddr;       // a load or store's virtual address
+    reg [31:0] mem_hi;      // the first word of a doubleword read
+    reg        fetch_busy;  // a fetch is on the bus and must finish
+    reg        nmi_q;
+    reg        nmi_pend;
+    reg        llbit;
+
+    // A translation the TLB state made for the access in progress.
+    reg        xl_ok;
+    reg        xl_hit;
+    reg        xl_v;
+    reg        xl_d;
+    reg [19:0] xl_pfn;      // physical bits 31:12
+
+    // CP0. Each register is as wide as what it can hold.
+    reg        index_p;
+    reg [5:0]  index_i;
+    reg [5:0]  random;
+    reg [5:0]  wired;
+    reg        wired_late;  // Wired was written by the last step
+    reg [29:0] entrylo0;
+    reg [29:0] entrylo1;
+    reg [40:0] ctx_pte;     // Context 63:23
+    reg [30:0] xctx_pte;    // XContext 63:33
+    reg [1:0]  bad_r;       // the region and page pair of the last
+    reg [26:0] bad_vpn2;    // address fault, for both of them
+    reg [11:0] pagemask;    // PageMask 24:13
+    reg [63:0] badvaddr;
+    reg [31:0] count;
+    reg [1:0]  ehi_r;
+    reg [26:0] ehi_vpn2;
+    reg [7:0]  ehi_asid;
+    reg [31:0] compare;
+    reg [11:0] st_hi;       // Status 31:20
+    reg [18:0] st_lo;       // Status 18:0; bit 19 does not exist
+    reg        cause_bd;
+    reg [1:0]  cause_ce;
+    reg        cause_ip7;
+    reg [1:0]  cause_sw;
+    reg [4:0]  cause_code;
+    reg [63:0] epc;
+    reg [3:0]  cfg_ep;      // Config 27:24
+    reg        cfg_be;      // Config 15
+    reg [3:0]  cfg_k0;      // Config 3:0
+    reg [31:0] lladdr;
+    reg [28:0] watchlo_hi;  // WatchLo 31:3
+    reg [1:0]  watchlo_rw;  // WatchLo 1:0
+    reg [3:0]  watchhi;
+    reg [7:0]  perr;
+    reg [21:0] taglo;       // TagLo 27:6
+    reg [63:0] errorepc;
+    reg [63:0] latch;       // what the unused register numbers read
+    reg [63:0] cp2;         // the one register CP2 has
+
+    wire [31:0] status = {st_hi, 1'b0, st_lo};
+    wire        st_ie  = st_lo[0];
+    wire        st_exl = st_lo[1];
+    wire        st_erl = st_lo[2];
+    wire [1:0]  st_ksu = st_lo[4:3];
+    wire        st_ux  = st_lo[5];
+    wire        st_sx  = st_lo[6];
+    wire        st_kx  = st_lo[7];
+    wire [7:0]  st_im  = st_lo[15:8];
+    wire        st_bev = st_hi[2];
+    wire        st_cu0 = st_hi[8];
+    wire        st_cu2 = st_hi[10];
+
+    wire m_kernel = (st_ksu == 2'd0) | st_exl | st_erl;
+    wire m_sup    = ~m_kernel & (st_ksu == 2'd1);
+    wire m_user   = ~m_kernel & st_ksu[1];
+    wire cp0_ok   = m_kernel | st_cu0;
+    wire wide_ok  = m_kernel | (m_sup & st_sx) | (m_user & st_ux);
+
+    wire [7:0]  cause_ip = {cause_ip7, irq, cause_sw};
+    wire [31:0] cause = {cause_bd, 1'b0, cause_ce, 12'd0, cause_ip, 1'b0,
+                         cause_code, 2'b00};
+    wire        irq_now = st_ie & ~st_exl & ~st_erl & ((cause_ip & st_im) != 8'd0);
+
+    // -----------------------------------------------------------------
+    // Decode.
+    // -----------------------------------------------------------------
+    wire [5:0]  op  = ir[31:26];
+    wire [4:0]  rs  = ir[25:21];
+    wire [4:0]  rt  = ir[20:16];
+    wire [4:0]  rd  = ir[15:11];
+    wire [4:0]  sa  = ir[10:6];
+    wire [5:0]  fn  = ir[5:0];
+    wire [15:0] imm = ir[15:0];
+    wire [63:0] simm = {{48{imm[15]}}, imm};
+
+    // What the result is.
+    localparam [3:0] R_NONE  = 4'd0;
+    localparam [3:0] R_ADD32 = 4'd1;
+    localparam [3:0] R_ADD64 = 4'd2;
+    localparam [3:0] R_AND   = 4'd3;
+    localparam [3:0] R_OR    = 4'd4;
+    localparam [3:0] R_XOR   = 4'd5;
+    localparam [3:0] R_NOR   = 4'd6;
+    localparam [3:0] R_SLT   = 4'd7;
+    localparam [3:0] R_SLTU  = 4'd8;
+    localparam [3:0] R_SHIFT = 4'd9;
+    localparam [3:0] R_LUI   = 4'd10;
+    localparam [3:0] R_LINK  = 4'd11;
+    localparam [3:0] R_HI    = 4'd12;
+    localparam [3:0] R_LO    = 4'd13;
+    localparam [3:0] R_CP    = 4'd14;
+
+    // Where it goes.
+    localparam [1:0] D_NONE = 2'd0;
+    localparam [1:0] D_RD   = 2'd1;
+    localparam [1:0] D_RT   = 2'd2;
+    localparam [1:0] D_RA   = 2'd3;
+
+    // What a branch or a trap tests.
+    localparam [3:0] C_TRUE = 4'd0;
+    localparam [3:0] C_EQ   = 4'd1;
+    localparam [3:0] C_NE   = 4'd2;
+    localparam [3:0] C_LT   = 4'd3;
+    localparam [3:0] C_GE   = 4'd4;
+    localparam [3:0] C_LTU  = 4'd5;
+    localparam [3:0] C_GEU  = 4'd6;
+    localparam [3:0] C_LEZ  = 4'd7;
+    localparam [3:0] C_GTZ  = 4'd8;
+    localparam [3:0] C_LTZ  = 4'd9;
+    localparam [3:0] C_GEZ  = 4'd10;
+
+    reg        d_ri;        // reserved instruction
+    reg [1:0]  d_ri_ce;
+    reg        d_cpu;       // coprocessor unusable
+    reg [1:0]  d_cpu_ce;
+    reg        d_wide;      // a 64-bit instruction
+    reg [3:0]  d_res;
+    reg [1:0]  d_dest;
+    reg        d_sub;
+    reg        d_imm;       // the second operand is the immediate
+    reg        d_zimm;      // ... zero-extended
+    reg        d_ovf;       // traps on 32-bit overflow
+    reg        d_ovf64;     // ... on 64-bit overflow
+    reg        d_branch;
+    reg        d_likely;
+    reg        d_jabs;
+    reg        d_jreg;
+    reg [3:0]  d_cond;
+    reg        d_trap;
+    reg        d_sys;
+    reg        d_brk;
+    reg        d_mem;
+    reg        d_md;
+    reg        d_mthi;
+    reg        d_mtlo;
+    reg        d_c0rd;
+    reg        d_c0wr;
+    reg        d_tlbr;
+    reg        d_tlbwi;
+    reg        d_tlbwr;
+    reg        d_tlbp;
+    reg        d_eret;
+    reg        d_c2rd;
+    reg        d_c2wr;
+
+    always @(*) begin
+        d_ri     = 1'b0;
+        d_ri_ce  = 2'd0;
+        d_cpu    = 1'b0;
+        d_cpu_ce = 2'd0;
+        d_wide   = 1'b0;
+        d_res    = R_NONE;
+        d_dest   = D_NONE;
+        d_sub    = 1'b0;
+        d_imm    = 1'b0;
+        d_zimm   = 1'b0;
+        d_ovf    = 1'b0;
+        d_ovf64  = 1'b0;
+        d_branch = 1'b0;
+        d_likely = 1'b0;
+        d_jabs   = 1'b0;
+        d_jreg   = 1'b0;
+        d_cond   = C_TRUE;
+        d_trap   = 1'b0;
+        d_sys    = 1'b0;
+        d_brk    = 1'b0;
+        d_mem    = 1'b0;
+        d_md     = 1'b0;
+        d_mthi   = 1'b0;
+        d_mtlo   = 1'b0;
+        d_c0rd   = 1'b0;
+        d_c0wr   = 1'b0;
+        d_tlbr   = 1'b0;
+        d_tlbwi  = 1'b0;
+        d_tlbwr  = 1'b0;
+        d_tlbp   = 1'b0;
+        d_eret   = 1'b0;
+        d_c2rd   = 1'b0;
+        d_c2wr   = 1'b0;
+        case (op)
+            6'd0: begin
+                case (fn)
+                    6'd0, 6'd2, 6'd3, 6'd4, 6'd6, 6'd7: begin
+                        d_res = R_SHIFT; d_dest = D_RD;
+                    end
+                    6'd20, 6'd22, 6'd23,
+                    6'd56, 6'd58, 6'd59, 6'd60, 6'd62, 6'd63: begin
+                        d_res = R_SHIFT; d_dest = D_RD; d_wide = 1'b1;
+                    end
+                    6'd8: begin
+                        d_branch = 1'b1; d_jreg = 1'b1;
+                    end
+                    6'd9: begin
+                        d_branch = 1'b1; d_jreg = 1'b1;
+                        d_res = R_LINK; d_dest = D_RD;
+                    end
+                    6'd12: d_sys = 1'b1;
+                    6'd13: d_brk = 1'b1;
+                    6'd15: d_res = R_NONE;                 // SYNC
+                    6'd16: begin d_res = R_HI; d_dest = D_RD; end
+                    6'd17: d_mthi = 1'b1;
+                    6'd18: begin d_res = R_LO; d_dest = D_RD; end
+                    6'd19: d_mtlo = 1'b1;
+                    6'd24, 6'd25, 6'd26, 6'd27: d_md = 1'b1;
+                    6'd28, 6'd29, 6'd30, 6'd31: begin
+                        d_md = 1'b1; d_wide = 1'b1;
+                    end
+                    6'd32: begin d_res = R_ADD32; d_dest = D_RD; d_ovf = 1'b1; end
+                    6'd33: begin d_res = R_ADD32; d_dest = D_RD; end
+                    6'd34: begin
+                        d_res = R_ADD32; d_dest = D_RD; d_sub = 1'b1; d_ovf = 1'b1;
+                    end
+                    6'd35: begin d_res = R_ADD32; d_dest = D_RD; d_sub = 1'b1; end
+                    6'd36: begin d_res = R_AND; d_dest = D_RD; end
+                    6'd37: begin d_res = R_OR;  d_dest = D_RD; end
+                    6'd38: begin d_res = R_XOR; d_dest = D_RD; end
+                    6'd39: begin d_res = R_NOR; d_dest = D_RD; end
+                    6'd42: begin d_res = R_SLT;  d_dest = D_RD; d_sub = 1'b1; end
+                    6'd43: begin d_res = R_SLTU; d_dest = D_RD; d_sub = 1'b1; end
+                    6'd44: begin
+                        d_res = R_ADD64; d_dest = D_RD; d_ovf64 = 1'b1; d_wide = 1'b1;
+                    end
+                    6'd45: begin d_res = R_ADD64; d_dest = D_RD; d_wide = 1'b1; end
+                    6'd46: begin
+                        d_res = R_ADD64; d_dest = D_RD; d_sub = 1'b1;
+                        d_ovf64 = 1'b1; d_wide = 1'b1;
+                    end
+                    6'd47: begin
+                        d_res = R_ADD64; d_dest = D_RD; d_sub = 1'b1; d_wide = 1'b1;
+                    end
+                    6'd48: begin d_trap = 1'b1; d_sub = 1'b1; d_cond = C_GE;  end
+                    6'd49: begin d_trap = 1'b1; d_sub = 1'b1; d_cond = C_GEU; end
+                    6'd50: begin d_trap = 1'b1; d_sub = 1'b1; d_cond = C_LT;  end
+                    6'd51: begin d_trap = 1'b1; d_sub = 1'b1; d_cond = C_LTU; end
+                    6'd52: begin d_trap = 1'b1; d_cond = C_EQ; end
+                    6'd54: begin d_trap = 1'b1; d_cond = C_NE; end
+                    default: d_ri = 1'b1;
+                endcase
+            end
+            6'd1: begin
+                case (rt)
+                    5'd0:  begin d_branch = 1'b1; d_cond = C_LTZ; end
+                    5'd1:  begin d_branch = 1'b1; d_cond = C_GEZ; end
+                    5'd2:  begin d_branch = 1'b1; d_cond = C_LTZ; d_likely = 1'b1; end
+                    5'd3:  begin d_branch = 1'b1; d_cond = C_GEZ; d_likely = 1'b1; end
+                    5'd8:  begin
+                        d_trap = 1'b1; d_imm = 1'b1; d_sub = 1'b1; d_cond = C_GE;
+                    end
+                    5'd9:  begin
+                        d_trap = 1'b1; d_imm = 1'b1; d_sub = 1'b1; d_cond = C_GEU;
+                    end
+                    5'd10: begin
+                        d_trap = 1'b1; d_imm = 1'b1; d_sub = 1'b1; d_cond = C_LT;
+                    end
+                    5'd11: begin
+                        d_trap = 1'b1; d_imm = 1'b1; d_sub = 1'b1; d_cond = C_LTU;
+                    end
+                    5'd12: begin d_trap = 1'b1; d_imm = 1'b1; d_cond = C_EQ; end
+                    5'd14: begin d_trap = 1'b1; d_imm = 1'b1; d_cond = C_NE; end
+                    5'd16: begin
+                        d_branch = 1'b1; d_cond = C_LTZ;
+                        d_res = R_LINK; d_dest = D_RA;
+                    end
+                    5'd17: begin
+                        d_branch = 1'b1; d_cond = C_GEZ;
+                        d_res = R_LINK; d_dest = D_RA;
+                    end
+                    5'd18: begin
+                        d_branch = 1'b1; d_cond = C_LTZ; d_likely = 1'b1;
+                        d_res = R_LINK; d_dest = D_RA;
+                    end
+                    5'd19: begin
+                        d_branch = 1'b1; d_cond = C_GEZ; d_likely = 1'b1;
+                        d_res = R_LINK; d_dest = D_RA;
+                    end
+                    default: d_ri = 1'b1;
+                endcase
+            end
+            6'd2: begin d_branch = 1'b1; d_jabs = 1'b1; end
+            6'd3: begin
+                d_branch = 1'b1; d_jabs = 1'b1; d_res = R_LINK; d_dest = D_RA;
+            end
+            6'd4:  begin d_branch = 1'b1; d_cond = C_EQ;  end
+            6'd5:  begin d_branch = 1'b1; d_cond = C_NE;  end
+            6'd6:  begin d_branch = 1'b1; d_cond = C_LEZ; end
+            6'd7:  begin d_branch = 1'b1; d_cond = C_GTZ; end
+            6'd20: begin d_branch = 1'b1; d_cond = C_EQ;  d_likely = 1'b1; end
+            6'd21: begin d_branch = 1'b1; d_cond = C_NE;  d_likely = 1'b1; end
+            6'd22: begin d_branch = 1'b1; d_cond = C_LEZ; d_likely = 1'b1; end
+            6'd23: begin d_branch = 1'b1; d_cond = C_GTZ; d_likely = 1'b1; end
+            6'd8: begin
+                d_res = R_ADD32; d_dest = D_RT; d_imm = 1'b1; d_ovf = 1'b1;
+            end
+            6'd9:  begin d_res = R_ADD32; d_dest = D_RT; d_imm = 1'b1; end
+            6'd10: begin
+                d_res = R_SLT; d_dest = D_RT; d_imm = 1'b1; d_sub = 1'b1;
+            end
+            6'd11: begin
+                d_res = R_SLTU; d_dest = D_RT; d_imm = 1'b1; d_sub = 1'b1;
+            end
+            6'd12: begin
+                d_res = R_AND; d_dest = D_RT; d_imm = 1'b1; d_zimm = 1'b1;
+            end
+            6'd13: begin
+                d_res = R_OR; d_dest = D_RT; d_imm = 1'b1; d_zimm = 1'b1;
+            end
+            6'd14: begin
+                d_res = R_XOR; d_dest = D_RT; d_imm = 1'b1; d_zimm = 1'b1;
+            end
+            6'd15: begin d_res = R_LUI; d_dest = D_RT; end
+            6'd24: begin
+                d_res = R_ADD64; d_dest = D_RT; d_imm = 1'b1;
+                d_ovf64 = 1'b1; d_wide = 1'b1;
+            end
+            6'd25: begin
+                d_res = R_ADD64; d_dest = D_RT; d_imm = 1'b1; d_wide = 1'b1;
+            end
+            6'd16: begin
+                if (!cp0_ok) begin
+                    d_cpu = 1'b1;
+                end else if (rs == 5'd0 || rs == 5'd1) begin
+                    d_c0rd = 1'b1; d_res = R_CP; d_dest = D_RT; d_wide = rs[0];
+                end else if (rs == 5'd4 || rs == 5'd5) begin
+                    d_c0wr = 1'b1; d_wide = rs[0];
+                end else if (rs[4]) begin
+                    case (fn)
+                        6'd1:    d_tlbr  = 1'b1;
+                        6'd2:    d_tlbwi = 1'b1;
+                        6'd6:    d_tlbwr = 1'b1;
+                        6'd8:    d_tlbp  = 1'b1;
+                        6'd24:   d_eret  = 1'b1;
+                        default: d_ri    = 1'b1;
+                    endcase
+                end else begin
+                    d_ri = 1'b1;
+                end
+            end
+            // No floating-point unit: CP1 is never usable.
+            6'd17, 6'd49, 6'd53, 6'd57, 6'd61: begin
+                d_cpu = 1'b1; d_cpu_ce = 2'd1;
+            end
+            6'd18: begin
+                d_cpu_ce = 2'd2; d_ri_ce = 2'd2;
+                if (!st_cu2) begin
+                    d_cpu = 1'b1;
+                end else if (rs == 5'd0 || rs == 5'd1 || rs == 5'd2) begin
+                    d_c2rd = 1'b1; d_res = R_CP; d_dest = D_RT;
+                end else if (rs == 5'd4 || rs == 5'd5 || rs == 5'd6) begin
+                    d_c2wr = 1'b1;
+                end else begin
+                    d_ri = 1'b1;
+                end
+            end
+            // What CP2's loads and stores do on the part is not known
+            // well enough to build.
+            6'd50, 6'd54, 6'd58, 6'd62: begin
+                d_cpu_ce = 2'd2; d_ri_ce = 2'd2;
+                if (!st_cu2) d_cpu = 1'b1;
+                else         d_ri  = 1'b1;
+            end
+            6'd26, 6'd27, 6'd44, 6'd45, 6'd52, 6'd55, 6'd60, 6'd63: begin
+                d_mem = 1'b1; d_imm = 1'b1; d_wide = 1'b1;
+            end
+            6'd32, 6'd33, 6'd34, 6'd35, 6'd36, 6'd37, 6'd38, 6'd39,
+            6'd40, 6'd41, 6'd42, 6'd43, 6'd46, 6'd48, 6'd56: begin
+                d_mem = 1'b1; d_imm = 1'b1;
+            end
+            6'd47: d_cpu = ~cp0_ok;                        // CACHE
+            default: d_ri = 1'b1;
+        endcase
+    end
+
+    // -----------------------------------------------------------------
+    // The register file.
+    // -----------------------------------------------------------------
+    reg  [63:0] regs [0:31];
+    wire        rf_we;
+    wire [4:0]  rf_wa;
+    wire [63:0] rf_wd;
+
+    always @(posedge clk) begin
+        if (rf_we) regs[rf_wa] <= rf_wd;
+    end
+
+    wire [63:0] a = (rs == 5'd0) ? 64'd0 : regs[rs];
+    wire [63:0] b = (rt == 5'd0) ? 64'd0 : regs[rt];
+
+    // -----------------------------------------------------------------
+    // The adder, the comparisons and the shifter.
+    // -----------------------------------------------------------------
+    wire [63:0] opb   = d_imm ? (d_zimm ? {48'd0, imm} : simm) : b;
+    wire [63:0] addb  = d_sub ? ~opb : opb;
+    wire [64:0] sum65 = {1'b0, a} + {1'b0, addb} + {64'd0, d_sub};
+    wire [63:0] sum   = sum65[63:0];
+    wire        ltu   = ~sum65[64];
+    wire        lt    = (a[63] != opb[63]) ? a[63] : sum[63];
+    wire        eq    = (a == opb);
+    wire        ov32  = (a[31] == addb[31]) & (sum[31] != a[31]);
+    wire        ov64  = (a[63] == addb[63]) & (sum[63] != a[63]);
+    wire        a_zero = (a == 64'd0);
+
+    // SPECIAL's shifts: bit 2 of the function says the amount is a
+    // register, bits 1:0 the direction, and the 64-bit ones are 20 to
+    // 23 and 56 to 63, the last four of which add 32 to the amount.
+    wire        sh_64   = (fn[5:3] == 3'b111) | (fn[5:3] == 3'b010);
+    wire        sh_var  = ~fn[5] & fn[2];
+    wire        sh_p32  = fn[5] & fn[2];
+    wire        sh_left = (fn[1:0] == 2'b00);
+    wire        sh_arith = fn[0];
+    wire [5:0]  shamt   = sh_var ? {sh_64 & a[5], a[4:0]} : {sh_p32, sa};
+    wire [63:0] shl     = b << shamt;
+    // A 32-bit logical shift sees a zero-extended word. A 32-bit
+    // arithmetic one sees all 64 bits, which is the part's fault and
+    // is kept (README.md).
+    wire [64:0] shr_in  = (sh_64 | sh_arith) ? {sh_arith & b[63], b}
+                                             : {33'd0, b[31:0]};
+    wire [64:0] shr65   = $signed(shr_in) >>> shamt;
+    wire [63:0] sh_raw  = sh_left ? shl : shr65[63:0];
+    wire [63:0] sh_res  = sh_64 ? sh_raw : {{32{sh_raw[31]}}, sh_raw[31:0]};
+
+    reg cond;
+    always @(*) begin
+        case (d_cond)
+            C_EQ:    cond = eq;
+            C_NE:    cond = ~eq;
+            C_LT:    cond = lt;
+            C_GE:    cond = ~lt;
+            C_LTU:   cond = ltu;
+            C_GEU:   cond = ~ltu;
+            C_LEZ:   cond = a[63] | a_zero;
+            C_GTZ:   cond = ~(a[63] | a_zero);
+            C_LTZ:   cond = a[63];
+            C_GEZ:   cond = ~a[63];
+            default: cond = 1'b1;
+        endcase
+    end
+
+    // -----------------------------------------------------------------
+    // The program counter. A link and a branch target are counted from
+    // the delay slot, which is `npc` — and is not pc + 4 when this
+    // instruction is itself in the slot of a taken branch.
+    // -----------------------------------------------------------------
+    wire [63:0] npc4     = npc + 64'd4;
+    wire [63:0] npc8     = npc + 64'd8;
+    wire [63:0] rel_tgt  = npc + {simm[61:0], 2'b00};
+    wire [63:0] abs_tgt  = {npc[63:28], ir[25:0], 2'b00};
+    wire [63:0] br_tgt   = d_jreg ? a : d_jabs ? abs_tgt : rel_tgt;
+    wire        taken    = d_branch & cond;
+    wire        nullify  = d_branch & d_likely & ~cond;
+    wire [63:0] eret_tgt = st_erl ? errorepc : epc;
+
+    // -----------------------------------------------------------------
+    // Addresses: which segment, and the TLB.
+    // -----------------------------------------------------------------
+    wire        use_pc = (state == S_FETCH) | ((state == S_TLB) & (tlb_for == T_FETCH));
+    wire [63:0] xva    = use_pc ? pc : maddr;
+
+    wire [1:0]  x_top    = xva[63:62];
+    wire        x_low40  = (xva[61:40] == 22'd0);
+    wire        x_low31  = (xva[63:31] == 33'd0);
+    wire        x_sext   = (xva[63:32] == {32{xva[31]}});
+    wire        x_compat = (xva[63:31] == {33{1'b1}});
+    wire        x_csseg  = x_compat & (xva[30:29] == 2'b10);
+
+    // A refill uses the XTLB vector when the current mode's own X bit
+    // is set.
+    wire       seg_xtlb = m_user ? st_ux : m_sup ? st_sx : st_kx;
+
+    reg        seg_bad;
+    reg        seg_direct;
+    reg [31:0] seg_pa;
+    always @(*) begin
+        seg_bad    = 1'b0;
+        seg_direct = 1'b0;
+        seg_pa     = xva[31:0];
+        if (m_user) begin
+            seg_bad = st_ux ? ~((x_top == 2'd0) & x_low40) : ~x_low31;
+        end else if (m_sup) begin
+            if (st_sx)
+                seg_bad = ~((~x_top[1] & x_low40) | x_csseg);
+            else
+                seg_bad = ~(x_low31 | x_csseg);
+        end else if (st_kx & ~x_compat) begin
+            case (x_top)
+                2'd0: begin
+                    if (~x_low40)              seg_bad    = 1'b1;
+                    else if (st_erl & x_low31) seg_direct = 1'b1;
+                end
+                2'd1: seg_bad = ~x_low40;
+                2'd2: begin
+                    if (xva[58:32] != 27'd0) seg_bad    = 1'b1;
+                    else                     seg_direct = 1'b1;
+                end
+                default: seg_bad = ~(x_low40 & (xva[39:31] != 9'h1FF));
+            endcase
+        end else if (~x_sext) begin
+            seg_bad = 1'b1;
+        end else if (~xva[31]) begin
+            seg_direct = st_erl;
+        end else if (~xva[30]) begin
+            seg_direct = 1'b1;
+            seg_pa     = {3'b000, xva[28:0]};
+        end
+    end
+    wire seg_mapped = ~seg_bad & ~seg_direct;
+
+    // The TLB is searched for the address in hand, or for EntryHi.
+    wire        probing  = (state == S_TLB) & (tlb_for == T_PROBE);
+    wire        tlb_we;
+    wire [4:0]  tlb_widx;
+    wire        tlb_hit;
+    wire [4:0]  tlb_hidx;
+    wire [5:0]  tr_mask;
+    wire [1:0]  tr_r;
+    wire [26:0] tr_vpn2;
+    wire [7:0]  tr_asid;
+    wire        tr_g;
+    wire [24:0] tr_lo0;
+    wire [24:0] tr_lo1;
+
+    // An entry keeps one bit per pair of PageMask bits: the upper.
+    wire [5:0] pm_pairs = {pagemask[11], pagemask[9], pagemask[7],
+                           pagemask[5],  pagemask[3], pagemask[1]};
+
+    vr4300_tlb u_tlb (
+        .clk       (clk),
+        .rst_n     (rst_n),
+        .we        (tlb_we),
+        .widx      (tlb_widx),
+        .wmask     (pm_pairs),
+        .wr        (ehi_r),
+        .wvpn2     (ehi_vpn2),
+        .wasid     (ehi_asid),
+        .wg        (entrylo0[0] & entrylo1[0]),
+        .wlo0      (entrylo0[25:1]),
+        .wlo1      (entrylo1[25:1]),
+        .lr        (probing ? ehi_r    : xva[63:62]),
+        .lvpn2     (probing ? ehi_vpn2 : xva[39:13]),
+        .lasid     (ehi_asid),
+        .hit       (tlb_hit),
+        .hidx      (tlb_hidx),
+        .raddr_sel (state == S_TLB),
+        .ridx      (index_i[4:0]),
+        .rmask     (tr_mask),
+        .rr        (tr_r),
+        .rvpn2     (tr_vpn2),
+        .rasid     (tr_asid),
+        .rg        (tr_g),
+        .rlo0      (tr_lo0),
+        .rlo1      (tr_lo1)
+    );
+
+    // The page is as large as the run of mask pairs set from the
+    // bottom; the address bit just above it picks the frame, and the
+    // bits below it pass through.
+    wire [5:0] run = {&tr_mask[5:0], &tr_mask[4:0], &tr_mask[3:0],
+                      &tr_mask[2:0], &tr_mask[1:0], tr_mask[0]};
+    wire       odd = run[5] ? xva[24] : run[4] ? xva[22] : run[3] ? xva[20]
+                   : run[2] ? xva[18] : run[1] ? xva[16] : run[0] ? xva[14]
+                   :          xva[12];
+    wire [24:0] t_lo  = odd ? tr_lo1 : tr_lo0;
+    wire [11:0] t_off = {run[5], run[5], run[4], run[4], run[3], run[3],
+                         run[2], run[2], run[1], run[1], run[0], run[0]};
+    wire [19:0] t_pfn = {t_lo[24:17], (t_lo[16:5] & ~t_off) | (xva[23:12] & t_off)};
+
+    wire [31:0] x_pa = seg_mapped ? {xl_pfn, xva[11:0]} : seg_pa;
+
+    // -----------------------------------------------------------------
+    // FETCH: what happens between instructions, and the fetch.
+    // -----------------------------------------------------------------
+    wire in_fetch = (state == S_FETCH);
+    wire f_nmi    = in_fetch & ~fetch_busy & (nmi_pend | (nmi & ~nmi_q));
+    wire f_int    = in_fetch & ~fetch_busy & ~f_nmi & irq_now;
+    wire f_free   = in_fetch & ~f_nmi & ~f_int;
+    wire f_adr    = (pc[1:0] != 2'b00) | seg_bad;
+    wire f_miss   = seg_mapped & xl_ok & ~xl_hit;
+    wire f_inv    = seg_mapped & xl_ok & xl_hit & ~xl_v;
+    wire f_fault  = f_free & (f_adr | f_miss | f_inv);
+    wire f_need   = f_free & ~f_adr & seg_mapped & ~xl_ok;
+    wire f_go     = f_free & ~f_adr & (~seg_mapped | (xl_ok & xl_hit & xl_v));
+
+    // -----------------------------------------------------------------
+    // EXEC: the exceptions an instruction raises by itself.
+    // -----------------------------------------------------------------
+    wire in_exec = (state == S_EXEC);
+    wire e_ri    = d_ri | (d_wide & ~wide_ok);
+    wire e_tr    = d_trap & cond;
+    wire e_ov    = (d_ovf & ov32) | (d_ovf64 & ov64);
+    wire e_any   = d_cpu | e_ri | d_sys | d_brk | e_tr | e_ov;
+    wire e_fault = in_exec & e_any;
+    wire [4:0] e_code = d_cpu ? X_CPU : e_ri ? X_RI : d_sys ? X_SYS
+                      : d_brk ? X_BP  : e_tr ? X_TR : X_OV;
+    wire [1:0] e_ce   = d_cpu ? d_cpu_ce : e_ri ? d_ri_ce : 2'd0;
+
+    // -----------------------------------------------------------------
+    // MEM: a load or store.
+    // -----------------------------------------------------------------
+    wire in_mem  = (state == S_MEM);
+    wire in_mem2 = (state == S_MEM2);
+    wire m_store = (op[5:3] == 3'b101) | (op == 6'd56) | (op == 6'd60) | (op == 6'd63);
+    wire m_dword = (op == 6'd26) | (op == 6'd27) | (op == 6'd44) | (op == 6'd45)
+                 | (op == 6'd52) | (op == 6'd55) | (op == 6'd60) | (op == 6'd63);
+    wire m_sc    = (op == 6'd56) | (op == 6'd60);
+    wire m_ll    = (op == 6'd48) | (op == 6'd52);
+    wire m_half  = (op == 6'd33) | (op == 6'd37) | (op == 6'd41);
+    wire m_word  = (op == 6'd35) | (op == 6'd39) | (op == 6'd43)
+                 | (op == 6'd48) | (op == 6'd56);
+    wire m_full  = (op == 6'd52) | (op == 6'd55) | (op == 6'd60) | (op == 6'd63);
+    wire [2:0] m_align = m_full ? 3'b111 : m_word ? 3'b011 : m_half ? 3'b001 : 3'b000;
+
+    wire m_adr   = ((maddr[2:0] & m_align) != 3'b000) | seg_bad;
+    wire m_miss  = seg_mapped & xl_ok & ~xl_hit;
+    wire m_inv   = seg_mapped & xl_ok & xl_hit & ~xl_v;
+    wire m_mod   = seg_mapped & xl_ok & xl_hit & xl_v & m_store & ~xl_d;
+    wire m_fault = in_mem & (m_adr | m_miss | m_inv | m_mod);
+    wire m_need  = in_mem & ~m_adr & seg_mapped & ~xl_ok;
+    wire m_ready = in_mem & ~m_adr & (~seg_mapped | (xl_ok & xl_hit & xl_v & ~m_mod));
+    wire [4:0] m_code = m_adr ? (m_store ? X_ADES : X_ADEL)
+                      : m_mod ? X_MOD
+                      :         (m_store ? X_TLBS : X_TLBL);
+
+    wire [1:0] bo  = maddr[1:0];
+    wire [2:0] bo8 = maddr[2:0];
+
+    // What a store puts on the bus.
+    reg [31:0] st_w1;
+    reg [3:0]  st_be1;
+    reg [63:0] st_dw;
+    reg [7:0]  st_be8;
+    always @(*) begin
+        st_w1  = b[31:0];
+        st_be1 = 4'b1111;
+        st_dw  = b;
+        st_be8 = 8'hFF;
+        case (op)
+            6'd40: begin                                   // SB
+                st_w1  = {4{b[7:0]}};
+                st_be1 = 4'b1000 >> bo;
+            end
+            6'd41: begin                                   // SH
+                st_w1  = {2{b[15:0]}};
+                st_be1 = bo[1] ? 4'b0011 : 4'b1100;
+            end
+            6'd42: begin                                   // SWL
+                st_w1  = b[31:0] >> {bo, 3'b000};
+                st_be1 = 4'b1111 >> bo;
+            end
+            6'd46: begin                                   // SWR
+                st_w1  = b[31:0] << {~bo, 3'b000};
+                st_be1 = 4'b1111 << ~bo;
+            end
+            6'd44: begin                                   // SDL
+                st_dw  = b >> {bo8, 3'b000};
+                st_be8 = 8'hFF >> bo8;
+            end
+            6'd45: begin                                   // SDR
+                st_dw  = b << {~bo8, 3'b000};
+                st_be8 = 8'hFF << ~bo8;
+            end
+            default: begin
+                st_w1 = b[31:0];
+            end
+        endcase
+    end
+    wire [3:0]  be_first  = m_dword ? st_be8[7:4]  : st_be1;
+    wire [31:0] wd_first  = m_dword ? st_dw[63:32] : st_w1;
+
+    wire m_sc_fail = m_sc & ~llbit;
+    wire m_skip1   = m_dword & m_store & (st_be8[7:4] == 4'd0);
+    wire m_skip2   = m_dword & m_store & (st_be8[3:0] == 4'd0);
+    wire m_bus1    = m_ready & ~m_sc_fail & ~m_skip1;
+
+    // What a load makes of what came back.
+    wire [31:0] w  = bus_rdata;
+    wire [63:0] dw = {mem_hi, bus_rdata};
+    wire [7:0]  ld_byte = (bo == 2'd0) ? w[31:24] : (bo == 2'd1) ? w[23:16]
+                        : (bo == 2'd2) ? w[15:8]  :                w[7:0];
+    wire [15:0] ld_half = bo[1] ? w[15:0] : w[31:16];
+
+    reg [31:0] lwl_w;
+    reg [63:0] lwr_v;
+    reg [63:0] ldl_v;
+    reg [63:0] ldr_v;
+    always @(*) begin
+        case (bo)
+            2'd0:    lwl_w = w;
+            2'd1:    lwl_w = {w[23:0], b[7:0]};
+            2'd2:    lwl_w = {w[15:0], b[15:0]};
+            default: lwl_w = {w[7:0],  b[23:0]};
+        endcase
+        // Only the load that reaches bit 31 sign-extends; the others
+        // leave the register's upper word as it was (README.md).
+        case (bo)
+            2'd0:    lwr_v = {b[63:8],  w[31:24]};
+            2'd1:    lwr_v = {b[63:16], w[31:16]};
+            2'd2:    lwr_v = {b[63:24], w[31:8]};
+            default: lwr_v = {{32{w[31]}}, w};
+        endcase
+        case (bo8)
+            3'd0:    ldl_v = dw;
+            3'd1:    ldl_v = {dw[55:0], b[7:0]};
+            3'd2:    ldl_v = {dw[47:0], b[15:0]};
+            3'd3:    ldl_v = {dw[39:0], b[23:0]};
+            3'd4:    ldl_v = {dw[31:0], b[31:0]};
+            3'd5:    ldl_v = {dw[23:0], b[39:0]};
+            3'd6:    ldl_v = {dw[15:0], b[47:0]};
+            default: ldl_v = {dw[7:0],  b[55:0]};
+        endcase
+        case (bo8)
+            3'd0:    ldr_v = {b[63:8],  dw[63:56]};
+            3'd1:    ldr_v = {b[63:16], dw[63:48]};
+            3'd2:    ldr_v = {b[63:24], dw[63:40]};
+            3'd3:    ldr_v = {b[63:32], dw[63:32]};
+            3'd4:    ldr_v = {b[63:40], dw[63:24]};
+            3'd5:    ldr_v = {b[63:48], dw[63:16]};
+            3'd6:    ldr_v = {b[63:56], dw[63:8]};
+            default: ldr_v = dw;
+        endcase
+    end
+
+    reg [63:0] ld_val;
+    always @(*) begin
+        case (op)
+            6'd32:   ld_val = {{56{ld_byte[7]}}, ld_byte};         // LB
+            6'd36:   ld_val = {56'd0, ld_byte};                    // LBU
+            6'd33:   ld_val = {{48{ld_half[15]}}, ld_half};        // LH
+            6'd37:   ld_val = {48'd0, ld_half};                    // LHU
+            6'd39:   ld_val = {32'd0, w};                          // LWU
+            6'd34:   ld_val = {{32{lwl_w[31]}}, lwl_w};            // LWL
+            6'd38:   ld_val = lwr_v;                               // LWR
+            6'd26:   ld_val = ldl_v;                               // LDL
+            6'd27:   ld_val = ldr_v;                               // LDR
+            6'd52, 6'd55: ld_val = dw;                             // LLD, LD
+            6'd56, 6'd60: ld_val = {63'd0, llbit};                 // SC, SCD
+            default: ld_val = {{32{w[31]}}, w};                    // LW, LL
+        endcase
+    end
+
+    // -----------------------------------------------------------------
+    // Multiply and divide.
+    // -----------------------------------------------------------------
+    wire        md_done;
+    wire        md_busy;
+    wire [63:0] hi;
+    wire [63:0] lo;
+    wire        exec_ok = in_exec & ~e_any;
+
+    vr4300_muldiv u_md (
+        .clk   (clk),
+        .rst_n (rst_n),
+        .start (exec_ok & d_md),
+        .op    (fn[2:0]),
+        .a     (a),
+        .b     (b),
+        .busy  (md_busy),
+        .done  (md_done),
+        .wr_hi (exec_ok & d_mthi),
+        .wr_lo (exec_ok & d_mtlo),
+        .hi    (hi),
+        .lo    (lo)
+    );
+
+    // -----------------------------------------------------------------
+    // CP0 as MFC0 and DMFC0 read it.
+    // -----------------------------------------------------------------
+    wire [11:0] pm_spread = {tr_mask[5], tr_mask[5], tr_mask[4], tr_mask[4],
+                             tr_mask[3], tr_mask[3], tr_mask[2], tr_mask[2],
+                             tr_mask[1], tr_mask[1], tr_mask[0], tr_mask[0]};
+    wire [31:0] config_w = {4'h7, cfg_ep, 8'h06, cfg_be, 11'h646, cfg_k0};
+    wire [63:0] entryhi  = {ehi_r, 22'd0, ehi_vpn2, 5'd0, ehi_asid};
+
+    reg [63:0] c0_64;       // a 64-bit register, whole
+    reg [31:0] c0_32;       // a 32-bit register
+    reg        c0_is64;
+    always @(*) begin
+        c0_64   = 64'd0;
+        c0_32   = 32'd0;
+        c0_is64 = 1'b0;
+        case (rd)
+            5'd0:  c0_32 = {index_p, 25'd0, index_i};
+            5'd1:  c0_32 = {26'd0, random};
+            5'd2:  begin c0_is64 = 1'b1; c0_64 = {34'd0, entrylo0}; end
+            5'd3:  begin c0_is64 = 1'b1; c0_64 = {34'd0, entrylo1}; end
+            5'd4:  begin
+                c0_is64 = 1'b1; c0_64 = {ctx_pte, bad_vpn2[18:0], 4'd0};
+            end
+            5'd5:  c0_32 = {7'd0, pagemask, 13'd0};
+            5'd6:  c0_32 = {26'd0, wired};
+            5'd8:  begin c0_is64 = 1'b1; c0_64 = badvaddr; end
+            5'd9:  c0_32 = count;
+            5'd10: begin c0_is64 = 1'b1; c0_64 = entryhi; end
+            5'd11: c0_32 = compare;
+            5'd12: c0_32 = status;
+            5'd13: c0_32 = cause;
+            5'd14: begin c0_is64 = 1'b1; c0_64 = epc; end
+            5'd15: c0_32 = 32'h0000_0B22;
+            5'd16: c0_32 = config_w;
+            // LLAddr is 32 bits and DMFC0 does not sign-extend it.
+            5'd17: begin c0_is64 = 1'b1; c0_64 = {32'd0, lladdr}; end
+            5'd18: c0_32 = {watchlo_hi, 1'b0, watchlo_rw};
+            5'd19: c0_32 = {28'd0, watchhi};
+            5'd20: begin
+                c0_is64 = 1'b1; c0_64 = {xctx_pte, bad_r, bad_vpn2, 4'd0};
+            end
+            5'd26: c0_32 = {24'd0, perr};
+            5'd27: c0_32 = 32'd0;
+            5'd28: c0_32 = {4'd0, taglo, 6'd0};
+            5'd29: c0_32 = 32'd0;
+            5'd30: begin c0_is64 = 1'b1; c0_64 = errorepc; end
+            default: begin c0_is64 = 1'b1; c0_64 = latch; end
+        endcase
+    end
+    wire [63:0] c0_val = c0_is64 ? c0_64 : {{32{c0_32[31]}}, c0_32};
+    // MFC0 gives the low word, sign-extended; so do MFC2 and CFC2.
+    wire [63:0] cp_raw = d_c2rd ? cp2 : c0_val;
+    wire [63:0] cp_val = rs[0] ? cp_raw : {{32{cp_raw[31]}}, cp_raw[31:0]};
+
+    // -----------------------------------------------------------------
+    // The result of an instruction that ends in EXEC.
+    // -----------------------------------------------------------------
+    reg [63:0] ex_val;
+    always @(*) begin
+        case (d_res)
+            R_ADD32: ex_val = {{32{sum[31]}}, sum[31:0]};
+            R_ADD64: ex_val = sum;
+            R_AND:   ex_val = a & opb;
+            R_OR:    ex_val = a | opb;
+            R_XOR:   ex_val = a ^ opb;
+            R_NOR:   ex_val = ~(a | opb);
+            R_SLT:   ex_val = {63'd0, lt};
+            R_SLTU:  ex_val = {63'd0, ltu};
+            R_SHIFT: ex_val = sh_res;
+            R_LUI:   ex_val = {{32{imm[15]}}, imm, 16'd0};
+            R_LINK:  ex_val = npc4;
+            R_HI:    ex_val = hi;
+            R_LO:    ex_val = lo;
+            R_CP:    ex_val = cp_val;
+            default: ex_val = 64'd0;
+        endcase
+    end
+    wire [4:0] ex_dest = (d_dest == D_RD) ? rd : (d_dest == D_RT) ? rt
+                       : (d_dest == D_RA) ? 5'd31 : 5'd0;
+
+    // -----------------------------------------------------------------
+    // Where each kind of instruction ends.
+    // -----------------------------------------------------------------
+    wire commit_exec  = exec_ok & ~d_mem & ~d_md & ~d_tlbp;
+    wire commit_md    = (state == S_MD) & md_done;
+    wire commit_probe = probing;
+    wire mem1_done    = m_bus1 & bus_ready;
+    wire commit_mem   = (m_ready & m_sc_fail)
+                      | (mem1_done & (~m_dword | m_skip2))
+                      | (in_mem2 & bus_ready);
+    wire retire       = commit_exec | commit_md | commit_probe | commit_mem;
+
+    wire take_exc = f_int | f_fault | e_fault | m_fault;
+    wire step     = retire | take_exc | f_nmi;
+
+    wire [4:0]  ex_code = f_int ? X_INT
+                        : f_fault ? (f_adr ? X_ADEL : X_TLBL)
+                        : e_fault ? e_code : m_code;
+    wire [1:0]  ex_ce   = e_fault ? e_ce : 2'd0;
+    wire        ex_addr = f_fault | m_fault;
+    wire        ex_refill = (f_fault & ~f_adr & f_miss) | (m_fault & ~m_adr & m_miss);
+
+    // The vector: the bootstrap ones are in the ROM.
+    wire [11:0] vec_off = (ex_refill & ~st_exl) ? (seg_xtlb ? 12'h080 : 12'h000)
+                                                : 12'h180;
+    wire [63:0] vector  = st_bev ? {52'hFFFF_FFFF_BFC00, 12'h200 + vec_off}
+                                 : {52'hFFFF_FFFF_80000, vec_off};
+
+    wire mem_writes_reg = ~m_store | m_sc;
+    assign rf_we = (commit_exec & (ex_dest != 5'd0))
+                 | (commit_mem & mem_writes_reg & (rt != 5'd0));
+    assign rf_wa = commit_mem ? rt : ex_dest;
+    assign rf_wd = commit_mem ? ld_val : ex_val;
+
+    assign bus_req   = f_go | m_bus1 | in_mem2;
+    assign bus_fetch = in_fetch;
+    assign bus_we    = (in_mem | in_mem2) & m_store;
+    assign bus_addr  = in_fetch ? {x_pa[31:2], 2'b00}
+                     : in_mem2  ? {x_pa[31:3], 3'b100}
+                     : m_dword  ? {x_pa[31:3], 3'b000}
+                     :            {x_pa[31:2], 2'b00};
+    assign bus_be    = ~m_store ? 4'b1111 : in_mem2 ? st_be8[3:0] : be_first;
+    assign bus_wdata = in_mem2 ? st_dw[31:0] : wd_first;
+
+    assign tlb_we   = commit_exec & (d_tlbwi | d_tlbwr);
+    assign tlb_widx = d_tlbwr ? random[4:0] : index_i[4:0];
+
+    assign dbg_step = step;
+    assign dbg_trap = take_exc | f_nmi;
+    assign dbg_pc   = pc;
+    assign dbg_reg  = rf_we ? rf_wa : 5'd0;
+    assign dbg_data = rf_we ? rf_wd : 64'd0;
+
+    // CP0 writes: MTC0 gives the low word sign-extended, DMTC0 all 64.
+    wire        c0_we = commit_exec & d_c0wr;
+    wire [63:0] c0_wd = rs[0] ? b : {{32{b[31]}}, b[31:0]};
+    wire        wr_count   = c0_we & (rd == 5'd9);
+    wire        wr_compare = c0_we & (rd == 5'd11);
+    wire        wr_wired   = c0_we & (rd == 5'd6);
+    wire        tick       = (COUNT_ON_STEP != 0) ? step : count_tick;
+    wire [31:0] count_next = count + 32'd1;
+
+    // -----------------------------------------------------------------
+    // The sequential core.
+    // -----------------------------------------------------------------
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state      <= S_FETCH;
+            tlb_for    <= T_FETCH;
+            pc         <= RESET_PC;
+            npc        <= RESET_PC + 64'd4;
+            bd         <= 1'b0;
+            bpc        <= 64'd0;
+            ir         <= 32'd0;
+            maddr      <= 64'd0;
+            mem_hi     <= 32'd0;
+            xl_pfn     <= 20'd0;
+            fetch_busy <= 1'b0;
+            nmi_q      <= 1'b0;
+            nmi_pend   <= 1'b0;
+            llbit      <= 1'b0;
+            xl_ok      <= 1'b0;
+            xl_hit     <= 1'b0;
+            xl_v       <= 1'b0;
+            xl_d       <= 1'b0;
+            index_p    <= 1'b0;
+            index_i    <= 6'd0;
+            random     <= 6'd31;
+            wired      <= 6'd0;
+            wired_late <= 1'b0;
+            entrylo0   <= 30'd0;
+            entrylo1   <= 30'd0;
+            ctx_pte    <= 41'd0;
+            xctx_pte   <= 31'd0;
+            bad_r      <= 2'd0;
+            bad_vpn2   <= 27'd0;
+            pagemask   <= 12'd0;
+            badvaddr   <= 64'd0;
+            count      <= 32'd0;
+            ehi_r      <= 2'd0;
+            ehi_vpn2   <= 27'd0;
+            ehi_asid   <= 8'd0;
+            compare    <= 32'd0;
+            st_hi      <= 12'h004;      // BEV
+            st_lo      <= 19'h00004;    // ERL
+            cause_bd   <= 1'b0;
+            cause_ce   <= 2'd0;
+            cause_ip7  <= 1'b0;
+            cause_sw   <= 2'd0;
+            cause_code <= 5'd0;
+            epc        <= 64'd0;
+            cfg_ep     <= 4'd0;
+            cfg_be     <= 1'b1;
+            cfg_k0     <= 4'd3;
+            lladdr     <= 32'd0;
+            watchlo_hi <= 29'd0;
+            watchlo_rw <= 2'd0;
+            watchhi    <= 4'd0;
+            perr       <= 8'd0;
+            taglo      <= 22'd0;
+            errorepc   <= 64'd0;
+            latch      <= 64'd0;
+            cp2        <= 64'd0;
+        end else begin
+            nmi_q <= nmi;
+            if (nmi & ~nmi_q) nmi_pend <= 1'b1;
+
+            // Count, and the timer interrupt it raises on reaching
+            // Compare. A write to either wins over the count.
+            if (tick & ~wr_count) begin
+                count <= count_next;
+                if (count_next == compare) cause_ip7 <= 1'b1;
+            end
+
+            // Random moves once a step, and a write to Wired puts 31
+            // in it one step late.
+            if (step) begin
+                wired_late <= wr_wired;
+                if (wired_late)           random <= 6'd31;
+                else if (random == wired) random <= 6'd31;
+                else                      random <= random - 6'd1;
+            end
+
+            if (step) xl_ok <= 1'b0;
+
+            // ---- states ----
+            case (state)
+                S_FETCH: begin
+                    if (f_need) begin
+                        state   <= S_TLB;
+                        tlb_for <= T_FETCH;
+                    end else if (f_go) begin
+                        fetch_busy <= ~bus_ready;
+                        if (bus_ready) begin
+                            ir    <= bus_rdata;
+                            state <= S_EXEC;
+                            xl_ok <= 1'b0;
+                        end
+                    end
+                end
+                S_EXEC: begin
+                    if (~e_any) begin
+                        if (d_mem) begin
+                            maddr <= sum;
+                            state <= S_MEM;
+                        end else if (d_md) begin
+                            state <= S_MD;
+                        end else if (d_tlbp) begin
+                            state   <= S_TLB;
+                            tlb_for <= T_PROBE;
+                        end
+                    end
+                end
+                S_MEM: begin
+                    if (m_need) begin
+                        state   <= S_TLB;
+                        tlb_for <= T_MEM;
+                    end else if (m_ready & ~m_sc_fail & m_skip1) begin
+                        state <= S_MEM2;
+                    end else if (mem1_done & m_dword & ~m_skip2) begin
+                        mem_hi <= bus_rdata;
+                        state  <= S_MEM2;
+                    end
+                end
+                S_TLB: begin
+                    if (tlb_for == T_PROBE) begin
+                        index_p <= ~tlb_hit;
+                        index_i <= tlb_hit ? {1'b0, tlb_hidx} : 6'd0;
+                    end else begin
+                        xl_ok  <= 1'b1;
+                        xl_hit <= tlb_hit;
+                        xl_v   <= t_lo[0];
+                        xl_d   <= t_lo[1];
+                        xl_pfn <= t_pfn;
+                        state  <= (tlb_for == T_FETCH) ? S_FETCH : S_MEM;
+                    end
+                end
+                default: begin
+                    // MEM2 and MD only wait for their commit.
+                end
+            endcase
+
+            // ---- an instruction completes ----
+            if (retire) begin
+                state <= S_FETCH;
+                if (commit_exec & d_eret) begin
+                    pc    <= eret_tgt;
+                    npc   <= eret_tgt + 64'd4;
+                    bd    <= 1'b0;
+                    llbit <= 1'b0;
+                    if (st_erl) st_lo[2] <= 1'b0;
+                    else        st_lo[1] <= 1'b0;
+                end else if (commit_exec & nullify) begin
+                    pc  <= npc4;
+                    npc <= npc8;
+                    bd  <= 1'b0;
+                end else begin
+                    pc  <= npc;
+                    npc <= (commit_exec & taken) ? br_tgt : npc4;
+                    bd  <= commit_exec & d_branch;
+                    bpc <= pc;
+                end
+            end
+
+            if (commit_mem & m_ll) begin
+                llbit  <= 1'b1;
+                lladdr <= {4'd0, x_pa[31:4]};
+            end
+
+            if (commit_exec & d_c2wr) cp2 <= b;
+
+            if (commit_exec & d_tlbr) begin
+                pagemask <= pm_spread;
+                ehi_r    <= tr_r;
+                ehi_vpn2 <= tr_vpn2;
+                ehi_asid <= tr_asid;
+                entrylo0 <= {4'd0, tr_lo0, tr_g};
+                entrylo1 <= {4'd0, tr_lo1, tr_g};
+            end
+
+            if (c0_we) begin
+                latch <= c0_wd;
+                case (rd)
+                    5'd0: begin
+                        index_p <= c0_wd[31];
+                        index_i <= c0_wd[5:0];
+                    end
+                    5'd2:  entrylo0 <= c0_wd[29:0];
+                    5'd3:  entrylo1 <= c0_wd[29:0];
+                    5'd4:  ctx_pte  <= c0_wd[63:23];
+                    5'd5:  pagemask <= c0_wd[24:13];
+                    5'd6:  wired    <= c0_wd[5:0];
+                    5'd9:  count    <= c0_wd[31:0];
+                    5'd10: begin
+                        ehi_r    <= c0_wd[63:62];
+                        ehi_vpn2 <= c0_wd[39:13];
+                        ehi_asid <= c0_wd[7:0];
+                    end
+                    5'd11: begin
+                        compare   <= c0_wd[31:0];
+                        cause_ip7 <= 1'b0;
+                    end
+                    5'd12: begin
+                        st_hi <= c0_wd[31:20];
+                        st_lo <= c0_wd[18:0];
+                    end
+                    5'd13: cause_sw <= c0_wd[9:8];
+                    5'd14: epc      <= c0_wd;
+                    5'd16: begin
+                        cfg_ep <= c0_wd[27:24];
+                        cfg_be <= c0_wd[15];
+                        cfg_k0 <= c0_wd[3:0];
+                    end
+                    5'd17: lladdr <= c0_wd[31:0];
+                    5'd18: begin
+                        watchlo_hi <= c0_wd[31:3];
+                        watchlo_rw <= c0_wd[1:0];
+                    end
+                    5'd19: watchhi  <= c0_wd[3:0];
+                    5'd20: xctx_pte <= c0_wd[63:33];
+                    5'd26: perr     <= c0_wd[7:0];
+                    5'd28: taglo    <= c0_wd[27:6];
+                    5'd30: errorepc <= c0_wd;
+                    default: begin
+                        // Random, BadVAddr, PRId, CacheErr, TagHi and
+                        // the unused numbers take nothing but the latch.
+                    end
+                endcase
+            end
+
+            // ---- an exception is taken ----
+            if (take_exc) begin
+                if (ex_addr) begin
+                    badvaddr <= xva;
+                    bad_r    <= xva[63:62];
+                    bad_vpn2 <= xva[39:13];
+                    ehi_r    <= xva[63:62];
+                    ehi_vpn2 <= xva[39:13];
+                end
+                cause_code <= ex_code;
+                cause_ce   <= ex_ce;
+                if (~st_exl) begin
+                    epc      <= bd ? bpc : pc;
+                    cause_bd <= bd;
+                end
+                st_lo[1] <= 1'b1;
+                pc       <= vector;
+                npc      <= {vector[63:3], 3'b100};
+                bd       <= 1'b0;
+                state    <= S_FETCH;
+            end
+
+            if (f_nmi) begin
+                nmi_pend <= 1'b0;
+                errorepc <= bd ? bpc : pc;
+                st_lo[2] <= 1'b1;       // ERL
+                st_hi[0] <= 1'b1;       // SR
+                st_hi[2] <= 1'b1;       // BEV
+                pc       <= RESET_PC;
+                npc      <= RESET_PC + 64'd4;
+                bd       <= 1'b0;
+                state    <= S_FETCH;
+            end
+        end
+    end
+
+    // `md_busy` is the divider's own business; nothing here needs it.
+    wire unused = md_busy;
+endmodule

@@ -1,0 +1,37 @@
+# vr4300: the MIPS III integer core and CP0 of the Nintendo 64's
+# processor, multi-cycle, on one request/ready bus. COUNT_ON_STEP makes
+# Count follow instructions instead of `count_tick`, which is what its
+# model and its vectors do. README.md says what is done, what it was held
+# to, and that there is no floating-point unit yet.
+name vr4300
+version 0.1.0
+license MIT
+description "NEC VR4300 integer core: MIPS III in 64 bits, big-endian, with CP0, the 32-entry TLB, precise exceptions and interrupts; no FPU yet"
+
+top vr4300
+target xc7
+
+source rtl/vr4300_tlb.v
+source rtl/vr4300_muldiv.v
+source rtl/vr4300.v
+
+param COUNT_ON_STEP int 0 0..1
+
+port clk in
+port rst_n in
+port bus_addr out 32
+port bus_req out
+port bus_we out
+port bus_fetch out
+port bus_be out 4
+port bus_wdata out 32
+port bus_ready in
+port bus_rdata in 32
+port irq in 5
+port nmi in
+port count_tick in
+port dbg_step out
+port dbg_trap out
+port dbg_pc out 64
+port dbg_reg out 5
+port dbg_data out 64

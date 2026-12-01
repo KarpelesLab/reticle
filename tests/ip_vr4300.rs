@@ -1,0 +1,875 @@
+//! `ip/cpu/vr4300`, the Nintendo 64's processor, in simulation.
+//!
+//! The core is held to `tools/vr4300_model.py`, a model of the same
+//! machine written as a program, and the model is held to what real
+//! consoles returned. The two halves answer different questions and
+//! neither is worth much alone:
+//!
+//! * **the RTL against the model.** `testdata/ip/vr4300_corpus.txt` is
+//!   what the model says a set of programs does: for each, every step's
+//!   event — an instruction retiring at an address and the register it
+//!   wrote, or an exception taken — folded into a hash, then the
+//!   registers, HI, LO, the program counter and every word of memory
+//!   written, as the run ends. The RTL runs the same memory image and
+//!   must give the same hash and the same end. This is what catches a
+//!   wrong wire.
+//! * **the model against the part.** A model and an RTL written by one
+//!   reader share that reader's mistakes, so the model's `selftest`
+//!   compares it with values n64-systemtest's source says consoles
+//!   return, its `systemtest` reads all of that ROM's arithmetic tests
+//!   out of a copy of it and runs them, and its `qemu` runs random
+//!   programs on QEMU's R4000 as well — an implementation of MIPS III
+//!   nobody here wrote, which says nothing about what is particular to
+//!   the VR4300. The first runs here whenever there is a `python3`; the
+//!   other two need something that is not committed, and skip without
+//!   it.
+//!
+//! | Test | What it proves |
+//! |------|----------------|
+//! | `the_core_runs_the_corpus_as_the_model_does` | every case, against a bus that answers at once |
+//! | `the_core_runs_the_corpus_on_a_bus_that_makes_it_wait` | the same events when every transfer is held up for a varying number of cycles, so nothing depends on the bus's timing |
+//! | `a_broken_core_does_not_pass` | five deliberate faults, each in a behaviour a named case exists for, are each caught by that case |
+//! | `instructions_take_the_clocks_the_header_says` | the clocks each kind of instruction takes, counted, and the corpus's average |
+//! | `the_committed_corpus_is_what_the_model_writes` | the corpus is byte for byte what the model generates now |
+//! | `the_model_returns_what_consoles_returned` | the model's `selftest`: 762 values measured on hardware |
+//! | `the_model_runs_n64_systemtests_arithmetic` | 371 tests read out of an n64-systemtest checkout (`RETICLE_N64_SYSTEMTEST`) |
+//! | `the_model_agrees_with_qemus_r4000` | random programs of what MIPS III fully defines end the same on the model and on QEMU's R4000, run as a black box (`RETICLE_QEMU_MIPS64`) |
+//! | `an_extended_corpus_runs_too` | a larger corpus the generator wrote (`RETICLE_VR4300_VECTORS`) |
+//! | `simulated_clocks_per_second` (`#[ignore]`) | prints how fast this simulates; never asserted |
+//!
+//! What none of this catches: a misreading the model and the RTL share
+//! in something no console value pins. `ip/cpu/vr4300/README.md` lists
+//! those choices one by one. And nothing here has run on a part.
+
+#![cfg(all(feature = "verilog", feature = "sim"))]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use reticle::diag::Diagnostics;
+use reticle::ir::Design;
+use reticle::logic::Logic;
+use reticle::sim::compiled::{CompileOptions, CompiledSim};
+use reticle::sim::{MemHandle, NetHandle};
+use reticle::source::SourceMap;
+use reticle::verilog::{Dialect, ElabOptions, NoIncludes, elaborate, parse_source};
+
+// ---------------------------------------------------------------------------
+// Elaboration
+// ---------------------------------------------------------------------------
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// The package's sources, in the order its manifest lists them.
+fn sources() -> Vec<(String, String)> {
+    let dir = root().join("ip/cpu/vr4300");
+    let manifest = fs::read_to_string(dir.join("reticle.ip")).expect("the manifest");
+    manifest
+        .lines()
+        .filter_map(|l| l.strip_prefix("source "))
+        .map(|rel| {
+            let path = dir.join(rel.trim());
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+                .replace("\r\n", "\n");
+            (format!("ip/cpu/vr4300/{}", rel.trim()), text)
+        })
+        .collect()
+}
+
+/// Elaborates the core from `sources`, with Count following instructions
+/// as the model's does.
+fn design_from(sources: &[(String, String)]) -> Design {
+    let mut map = SourceMap::new();
+    let mut diags = Diagnostics::new();
+    let mut files = Vec::new();
+    for (path, text) in sources {
+        let id = map.add(path.clone(), text).expect("the source fits");
+        files.push(parse_source(
+            &mut map,
+            id,
+            Dialect::Verilog2005,
+            &mut NoIncludes,
+            &mut diags,
+        ));
+    }
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    let refs: Vec<_> = files.iter().collect();
+    let options = ElabOptions::new(Dialect::Verilog2005)
+        .with_top("vr4300")
+        .with_param("COUNT_ON_STEP", "1");
+    let design = elaborate(&refs, &options, &mut diags);
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    design.expect("a design")
+}
+
+fn core_design() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| design_from(&sources()))
+}
+
+// ---------------------------------------------------------------------------
+// The corpus
+// ---------------------------------------------------------------------------
+
+/// One step as the model or the core reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Event {
+    trap: bool,
+    pc: u64,
+    reg: u64,
+    value: u64,
+}
+
+/// One case of the corpus.
+#[derive(Default)]
+struct Case {
+    name: String,
+    /// Physical word address to word, before the run.
+    image: BTreeMap<u32, u32>,
+    /// Step to (interrupt pins, NMI).
+    pins: BTreeMap<u64, (u64, bool)>,
+    steps: u64,
+    /// Every step, when the corpus was written with `--trace`.
+    events: Vec<Event>,
+    hash: u64,
+    gpr: [u64; 32],
+    hi: u64,
+    lo: u64,
+    pc: u64,
+    /// Every word the run wrote, as it ends.
+    out: BTreeMap<u32, u32>,
+}
+
+fn hex(word: &str) -> u64 {
+    u64::from_str_radix(word, 16).unwrap_or_else(|e| panic!("`{word}` is not hex: {e}"))
+}
+
+fn dec(word: &str) -> u64 {
+    word.parse()
+        .unwrap_or_else(|e| panic!("`{word}` is not a number: {e}"))
+}
+
+fn word32(value: u64) -> u32 {
+    u32::try_from(value).expect("a 32-bit word")
+}
+
+fn parse_corpus(text: &str) -> Vec<Case> {
+    let mut cases = Vec::new();
+    let mut cur: Option<Case> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words[0] == "case" {
+            cur = Some(Case {
+                name: words[1].to_owned(),
+                ..Case::default()
+            });
+            continue;
+        }
+        let case = cur.as_mut().expect("a line outside a case");
+        match words[0] {
+            "mem" | "out" => {
+                let base = word32(hex(words[1]));
+                let map = if words[0] == "mem" {
+                    &mut case.image
+                } else {
+                    &mut case.out
+                };
+                for (i, w) in words[2..].iter().enumerate() {
+                    let at = base + 4 * u32::try_from(i).expect("a short line");
+                    map.insert(at, word32(hex(w)));
+                }
+            }
+            "pin" => {
+                case.pins
+                    .insert(dec(words[1]), (hex(words[2]), words[3] == "1"));
+            }
+            "steps" => case.steps = dec(words[1]),
+            "ev" => case.events.push(Event {
+                trap: words[1] == "T",
+                pc: hex(words[2]),
+                reg: dec(words[3]),
+                value: hex(words[4]),
+            }),
+            "hash" => case.hash = hex(words[1]),
+            "gpr" => case.gpr[usize::try_from(dec(words[1])).expect("a register")] = hex(words[2]),
+            "hilo" => {
+                case.hi = hex(words[1]);
+                case.lo = hex(words[2]);
+                case.pc = hex(words[3]);
+            }
+            "end" => cases.push(cur.take().expect("a case to end")),
+            other => panic!("the corpus has a `{other}` line"),
+        }
+    }
+    assert!(cur.is_none(), "the corpus ends inside a case");
+    cases
+}
+
+fn corpus() -> &'static [Case] {
+    static CORPUS: OnceLock<Vec<Case>> = OnceLock::new();
+    CORPUS.get_or_init(|| {
+        let path = root().join("testdata/ip/vr4300_corpus.txt");
+        let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        parse_corpus(&text)
+    })
+}
+
+/// FNV-1a over the eight bytes of each value, low byte first: the hash
+/// `vr4300_model.py` folds its events into.
+fn fnv(mut h: u64, values: &[u64]) -> u64 {
+    for v in values {
+        for byte in v.to_le_bytes() {
+            h = (h ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+    h
+}
+
+const FNV_START: u64 = 0xCBF2_9CE4_8422_2325;
+
+// ---------------------------------------------------------------------------
+// The core with a memory on its bus
+// ---------------------------------------------------------------------------
+
+/// How long the bus makes a transfer wait.
+#[derive(Clone, Copy)]
+enum Bus {
+    /// It answers in the cycle it is asked.
+    Prompt,
+    /// It holds each transfer up for between nothing and this many
+    /// cycles, by a generator seeded here.
+    Waits(u64, u64),
+}
+
+struct Core<'d> {
+    sim: CompiledSim<'d>,
+    rst_n: NetHandle,
+    bus_addr: NetHandle,
+    bus_req: NetHandle,
+    bus_we: NetHandle,
+    bus_be: NetHandle,
+    bus_wdata: NetHandle,
+    bus_ready: NetHandle,
+    bus_rdata: NetHandle,
+    irq: NetHandle,
+    nmi: NetHandle,
+    dbg_step: NetHandle,
+    dbg_trap: NetHandle,
+    dbg_pc: NetHandle,
+    dbg_reg: NetHandle,
+    dbg_data: NetHandle,
+    pc: NetHandle,
+    hi: NetHandle,
+    lo: NetHandle,
+    regs: MemHandle,
+    mem: BTreeMap<u32, u32>,
+    bus: Bus,
+    /// Cycles the transfer in progress still has to wait.
+    wait: Option<u64>,
+    rng: u64,
+    /// Clocks since reset.
+    clocks: u64,
+    /// Bus transfers completed.
+    transfers: u64,
+}
+
+impl<'d> Core<'d> {
+    fn new(design: &'d Design, image: &BTreeMap<u32, u32>, bus: Bus) -> Core<'d> {
+        let options = CompileOptions {
+            zero_init: true,
+            ..CompileOptions::default()
+        };
+        let sim = CompiledSim::new(design, options).unwrap_or_else(|problems| {
+            let why: Vec<String> = problems.iter().map(ToString::to_string).collect();
+            panic!(
+                "the core does not qualify for compiled simulation:\n  {}",
+                why.join("\n  ")
+            )
+        });
+        let net = |name: &str| {
+            let path = format!("{}.{name}", sim.top_name());
+            sim.net(&path)
+                .unwrap_or_else(|| panic!("no net `{path}` in the simulation"))
+        };
+        let regs = sim
+            .memory(&format!("{}.regs", sim.top_name()))
+            .expect("the register file is a memory");
+        let count_tick = net("count_tick");
+        let mut core = Core {
+            rst_n: net("rst_n"),
+            bus_addr: net("bus_addr"),
+            bus_req: net("bus_req"),
+            bus_we: net("bus_we"),
+            bus_be: net("bus_be"),
+            bus_wdata: net("bus_wdata"),
+            bus_ready: net("bus_ready"),
+            bus_rdata: net("bus_rdata"),
+            irq: net("irq"),
+            nmi: net("nmi"),
+            dbg_step: net("dbg_step"),
+            dbg_trap: net("dbg_trap"),
+            dbg_pc: net("dbg_pc"),
+            dbg_reg: net("dbg_reg"),
+            dbg_data: net("dbg_data"),
+            pc: net("pc"),
+            hi: net("hi"),
+            lo: net("lo"),
+            regs,
+            sim,
+            mem: image.clone(),
+            bus,
+            wait: None,
+            rng: match bus {
+                Bus::Prompt => 1,
+                Bus::Waits(_, seed) => seed | 1,
+            },
+            clocks: 0,
+            transfers: 0,
+        };
+        core.sim.set(count_tick, Logic::from_bool(false));
+        core.set(core.bus_ready, 1, 0);
+        core.set(core.bus_rdata, 32, 0);
+        core.set(core.irq, 5, 0);
+        core.set(core.nmi, 1, 0);
+        core.set(core.rst_n, 1, 0);
+        core.sim.step();
+        core.sim.step();
+        core.set(core.rst_n, 1, 1);
+        core
+    }
+
+    fn set(&mut self, net: NetHandle, width: u32, value: u64) {
+        self.sim.set(net, Logic::from_u64(value, width));
+    }
+
+    fn get(&mut self, net: NetHandle) -> u64 {
+        let value = self.sim.get(net);
+        value
+            .to_u64()
+            .unwrap_or_else(|| panic!("{} holds x: {value}", self.sim.net_name(net)))
+    }
+
+    fn reg(&self, index: u64) -> u64 {
+        if index == 0 {
+            return 0;
+        }
+        self.sim
+            .get_mem(self.regs, index)
+            .and_then(|v| v.to_u64())
+            .unwrap_or_else(|| panic!("r{index} holds x"))
+    }
+
+    /// Whether the transfer the core is asking for completes this cycle.
+    fn answer(&mut self) -> bool {
+        match self.bus {
+            Bus::Prompt => true,
+            Bus::Waits(most, _) => {
+                let left = match self.wait {
+                    Some(left) => left,
+                    None => {
+                        // xorshift64, so a run repeats.
+                        self.rng ^= self.rng << 13;
+                        self.rng ^= self.rng >> 7;
+                        self.rng ^= self.rng << 17;
+                        self.rng % (most + 1)
+                    }
+                };
+                if left == 0 {
+                    self.wait = None;
+                    true
+                } else {
+                    self.wait = Some(left - 1);
+                    false
+                }
+            }
+        }
+    }
+
+    /// Answers the bus and takes one clock edge. Returns the step that
+    /// edge completed, if it completed one.
+    fn clock(&mut self) -> Option<Event> {
+        let asked = self.get(self.bus_req) == 1;
+        let mut write = None;
+        if asked {
+            let addr = word32(self.get(self.bus_addr));
+            assert_eq!(addr & 3, 0, "the bus address {addr:#x} is not word aligned");
+            let held = self.mem.get(&addr).copied().unwrap_or(0);
+            let ready = self.answer();
+            self.set(self.bus_rdata, 32, u64::from(held));
+            self.set(self.bus_ready, 1, u64::from(ready));
+            if ready {
+                self.transfers += 1;
+                if self.get(self.bus_we) == 1 {
+                    let be = self.get(self.bus_be);
+                    let data = word32(self.get(self.bus_wdata));
+                    let mut word = held;
+                    for lane in 0..4 {
+                        if be >> lane & 1 == 1 {
+                            let mask = 0xFFu32 << (lane * 8);
+                            word = (word & !mask) | (data & mask);
+                        }
+                    }
+                    assert_ne!(be, 0, "a write to {addr:#x} enables no byte");
+                    write = Some((addr, word));
+                }
+            }
+        } else {
+            self.set(self.bus_ready, 1, 0);
+        }
+        let event = if self.get(self.dbg_step) == 1 {
+            Some(Event {
+                trap: self.get(self.dbg_trap) == 1,
+                pc: self.get(self.dbg_pc),
+                reg: self.get(self.dbg_reg),
+                value: self.get(self.dbg_data),
+            })
+        } else {
+            None
+        };
+        if let Some((addr, word)) = write {
+            self.mem.insert(addr, word);
+        }
+        self.sim.step();
+        self.clocks += 1;
+        event
+    }
+
+    /// Runs until the next step completes.
+    fn step(&mut self) -> Event {
+        for _ in 0..2000 {
+            if let Some(event) = self.clock() {
+                return event;
+            }
+        }
+        panic!("no instruction completed in 2000 clocks");
+    }
+}
+
+/// Runs one case and says how the core's run differs from the model's,
+/// or `Ok` with the clocks it took.
+fn run_case(design: &Design, case: &Case, bus: Bus) -> Result<u64, String> {
+    let mut core = Core::new(design, &case.image, bus);
+    let mut hash = FNV_START;
+    for step in 0..case.steps {
+        if let Some(&(irq, _)) = case.pins.get(&step) {
+            core.set(core.irq, 5, irq);
+        }
+        let nmi = case.pins.get(&step).is_some_and(|p| p.1);
+        core.set(core.nmi, 1, u64::from(nmi));
+        let event = core.step();
+        hash = fnv(
+            hash,
+            &[
+                if event.trap { 0x54 } else { 0x52 },
+                event.pc,
+                event.reg,
+                event.value,
+            ],
+        );
+        if let Some(want) = case.events.get(usize::try_from(step).expect("fits"))
+            && event != *want
+        {
+            return Err(format!(
+                "{}: step {step} is {event:x?} in the core and {want:x?} in the model",
+                case.name
+            ));
+        }
+    }
+    let mut wrong = Vec::new();
+    if hash != case.hash {
+        wrong.push(format!(
+            "the events hash to {hash:016x}, the model's to {:016x} \
+             (`tools/vr4300_model.py gen --trace --out FILE` writes every step, and \
+             RETICLE_VR4300_VECTORS=FILE runs it)",
+            case.hash
+        ));
+    }
+    for index in 1..32 {
+        let got = core.reg(index);
+        let want = case.gpr[usize::try_from(index).expect("fits")];
+        if got != want {
+            wrong.push(format!("r{index} is {got:x}, not {want:x}"));
+        }
+    }
+    for (name, net, want) in [
+        ("HI", core.hi, case.hi),
+        ("LO", core.lo, case.lo),
+        ("the program counter", core.pc, case.pc),
+    ] {
+        let got = core.get(net);
+        if got != want {
+            wrong.push(format!("{name} is {got:x}, not {want:x}"));
+        }
+    }
+    for (&addr, &want) in &case.out {
+        let got = core.mem.get(&addr).copied().unwrap_or(0);
+        if got != want {
+            wrong.push(format!("memory at {addr:x} is {got:x}, not {want:x}"));
+        }
+    }
+    for (&addr, &got) in &core.mem {
+        if case.image.get(&addr).copied().unwrap_or(0) != got && !case.out.contains_key(&addr) {
+            wrong.push(format!(
+                "memory at {addr:x} was written and the model's was not"
+            ));
+        }
+    }
+    if wrong.is_empty() {
+        Ok(core.clocks)
+    } else {
+        Err(format!("{}: {}", case.name, wrong.join("; ")))
+    }
+}
+
+fn run_all(cases: &[Case], bus: Bus) -> (u64, u64) {
+    let design = core_design();
+    let mut failures = Vec::new();
+    let mut clocks = 0;
+    let mut steps = 0;
+    for case in cases {
+        match run_case(design, case, bus) {
+            Ok(n) => {
+                clocks += n;
+                steps += case.steps;
+            }
+            Err(why) => failures.push(why),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases differ from the model:\n  {}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n  ")
+    );
+    (steps, clocks)
+}
+
+// ---------------------------------------------------------------------------
+// The RTL against the model
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_core_runs_the_corpus_as_the_model_does() {
+    let cases = corpus();
+    assert!(cases.len() >= 40, "only {} cases", cases.len());
+    let (steps, clocks) = run_all(cases, Bus::Prompt);
+    println!(
+        "{} cases, {steps} steps, {clocks} clocks: the core and the model agree on every one",
+        cases.len()
+    );
+}
+
+/// The same events, the same registers and the same memory when every
+/// transfer waits a varying number of cycles. What it catches is a core
+/// that samples something in the cycle it asks rather than the cycle it
+/// is answered, or that lets an interrupt in halfway through a fetch.
+#[test]
+fn the_core_runs_the_corpus_on_a_bus_that_makes_it_wait() {
+    let cases = corpus();
+    // Every directed case, and enough of the random ones.
+    let chosen: Vec<&Case> = cases
+        .iter()
+        .filter(|c| !c.name.starts_with("random_") || c.name.ends_with('0'))
+        .collect();
+    let design = core_design();
+    let mut failures = Vec::new();
+    for (i, case) in chosen.iter().enumerate() {
+        let seed = 0x5EED_0000 + u64::try_from(i).expect("fits");
+        if let Err(why) = run_case(design, case, Bus::Waits(3, seed)) {
+            failures.push(why);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "with a bus that waits:\n  {}",
+        failures.join("\n  ")
+    );
+    println!(
+        "{} cases agree with up to 3 wait states a transfer",
+        chosen.len()
+    );
+}
+
+/// A harness that cannot fail proves nothing, so the core is broken on
+/// purpose, one behaviour at a time, and the case that exists for that
+/// behaviour has to notice. Each fault is one a real implementation
+/// could make: four of the five are the reading the manual gives, where
+/// the part does something else.
+#[test]
+fn a_broken_core_does_not_pass() {
+    // (what is broken, the text to find, what replaces it, the case)
+    let faults = [
+        (
+            "SRA shifts the 32-bit word, as the manual says, not all 64 bits",
+            "(sh_64 | sh_arith) ? {sh_arith & b[63], b}",
+            "sh_64 ? {sh_arith & b[63], b} : sh_arith ? {{33{b[31]}}, b[31:0]}",
+            "sext32_noncanonical",
+        ),
+        (
+            "LWR sign-extends at every offset",
+            "2'd0:    lwr_v = {b[63:8],  w[31:24]};",
+            "2'd0:    lwr_v = {{32{b[31]}}, b[31:8], w[31:24]};",
+            "unaligned",
+        ),
+        (
+            "a link is pc + 8 even in a delay slot",
+            "R_LINK:  ex_val = npc4;",
+            "R_LINK:  ex_val = pc + 64'd8;",
+            "delay_slots",
+        ),
+        (
+            "a TLB miss with EXL set still uses the refill vector",
+            "(ex_refill & ~st_exl) ?",
+            "ex_refill ?",
+            "tlb_translate",
+        ),
+        (
+            "the timer interrupt is raised one count late",
+            "if (count_next == compare) cause_ip7 <= 1'b1;",
+            "if (count == compare) cause_ip7 <= 1'b1;",
+            "count_compare",
+        ),
+    ];
+    for (what, find, replace, name) in faults {
+        let mut sources = sources();
+        let mut found = 0;
+        for (_, text) in &mut sources {
+            found += text.matches(find).count();
+            *text = text.replace(find, replace);
+        }
+        assert_eq!(
+            found, 1,
+            "the text for `{what}` is in the RTL {found} times"
+        );
+        let design = design_from(&sources);
+        let case = corpus()
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("no case `{name}`"));
+        let result = run_case(&design, case, Bus::Prompt);
+        assert!(result.is_err(), "a core in which {what} passes `{name}`");
+        println!("caught: {what}\n  {}", result.err().unwrap_or_default());
+    }
+}
+
+/// The clocks an instruction takes against a bus that answers at once,
+/// counted. These are the figures in the core's header and README.
+#[test]
+fn instructions_take_the_clocks_the_header_says() {
+    // A program at the reset vector, which is in kseg1 and so needs no
+    // TLB: (the instruction, the clocks it must take).
+    let program: [(u32, u64, &str); 16] = [
+        (0x3C14_A000, 2, "LUI"),
+        (0x3694_4000, 2, "ORI"),
+        (0x0282_1821, 2, "ADDU"),
+        (0x8E83_0000, 3, "LW"),
+        (0xAE83_0004, 3, "SW"),
+        (0xDE83_0000, 4, "LD"),
+        (0xFE83_0008, 4, "SD"),
+        (0x6A83_0000, 4, "LDL"),
+        (0x1000_0001, 2, "BEQ"),
+        (0x0000_0000, 2, "NOP, in the delay slot"),
+        (0x0000_0000, 2, "NOP, at the target"),
+        (0x0294_0018, 8, "MULT"),
+        (0x0294_001C, 11, "DMULT"),
+        (0x0294_001A, 35, "DIV"),
+        (0x0294_001E, 67, "DDIV"),
+        (0x4200_0008, 3, "TLBP"),
+    ];
+    let mut image = BTreeMap::new();
+    for (i, (word, _, _)) in program.iter().enumerate() {
+        image.insert(0x1FC0_0000 + 4 * u32::try_from(i).expect("fits"), *word);
+    }
+    let mut core = Core::new(core_design(), &image, Bus::Prompt);
+    for (_, clocks, name) in &program {
+        let before = core.clocks;
+        let event = core.step();
+        assert!(!event.trap, "{name} trapped");
+        assert_eq!(
+            core.clocks - before,
+            *clocks,
+            "{name} took {} clocks",
+            core.clocks - before
+        );
+    }
+
+    // And what that comes to over the corpus, which is not a benchmark:
+    // it is a quarter exception handlers and TLB misses.
+    let (steps, clocks) = run_all(corpus(), Bus::Prompt);
+    println!(
+        "{steps} steps in {clocks} clocks: {:.2} clocks a step over the corpus",
+        clocks as f64 / steps as f64
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The model against the part
+// ---------------------------------------------------------------------------
+
+/// The Python interpreter, or `None` (with the reason printed) when there
+/// is none or the model is not in this copy of the crate.
+fn python() -> Option<&'static str> {
+    if !root().join("tools/vr4300_model.py").exists() {
+        println!("skipping: tools/vr4300_model.py is not in this copy of the crate");
+        return None;
+    }
+    match Command::new("python3").arg("--version").output() {
+        Ok(o) if o.status.success() => Some("python3"),
+        _ => {
+            println!("skipping: python3 is not installed");
+            None
+        }
+    }
+}
+
+fn model(py: &str, args: &[&str]) -> (bool, String) {
+    let out = Command::new(py)
+        .arg(root().join("tools/vr4300_model.py"))
+        .args(args)
+        .output()
+        .expect("python3 runs");
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.success(), text)
+}
+
+/// A corpus that the model no longer writes would let a model fix leave
+/// stale vectors behind, and the RTL be held to the old ones.
+#[test]
+fn the_committed_corpus_is_what_the_model_writes() {
+    let Some(py) = python() else { return };
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let fresh = dir.join("vr4300_corpus.txt");
+    let (ok, text) = model(py, &["gen", "--out", fresh.to_str().expect("a path")]);
+    assert!(ok, "the model does not generate:\n{text}");
+    let committed = fs::read_to_string(root().join("testdata/ip/vr4300_corpus.txt"))
+        .expect("the corpus")
+        .replace("\r\n", "\n");
+    let written = fs::read_to_string(&fresh).expect("what the model wrote");
+    assert!(
+        committed == written,
+        "testdata/ip/vr4300_corpus.txt is not what tools/vr4300_model.py gen writes; \
+         run it and commit the result"
+    );
+}
+
+/// The model's own check against 762 values n64-systemtest's source says
+/// real consoles return: divides by zero, the shifts on operands that are
+/// not words, LWL to LDR at every offset, the CP0 write masks, Random
+/// against Wired, exception vectors, Cause, Context and EntryHi, 34
+/// addresses of the 64-bit map, 39 of the segments of the three modes,
+/// the 64-bit instructions reserved outside kernel mode, the TLB's page
+/// masks and what TLBR reads back, JAL in a delay slot, LL and SC, and
+/// CP2's latch.
+#[test]
+fn the_model_returns_what_consoles_returned() {
+    let Some(py) = python() else { return };
+    let (ok, text) = model(py, &["selftest"]);
+    assert!(ok, "the model disagrees with hardware:\n{text}");
+    assert!(
+        text.contains("762 checks") && text.contains("0 failed"),
+        "{text}"
+    );
+}
+
+/// n64-systemtest's 371 arithmetic tests, read out of its source — each
+/// is a few instructions and the values hardware leaves — and run
+/// through the model. The checkout is somebody else's work under its own
+/// licence and is not committed: `RETICLE_N64_SYSTEMTEST` names one.
+#[test]
+fn the_model_runs_n64_systemtests_arithmetic() {
+    let Some(py) = python() else { return };
+    let Ok(checkout) = std::env::var("RETICLE_N64_SYSTEMTEST") else {
+        println!(
+            "skipping: RETICLE_N64_SYSTEMTEST does not name a checkout of \
+             https://github.com/lemmy-64/n64-systemtest"
+        );
+        return;
+    };
+    let (ok, text) = model(py, &["systemtest", &checkout]);
+    assert!(ok, "the model disagrees with n64-systemtest:\n{text}");
+    println!("{}", text.trim());
+}
+
+/// Random programs that keep to what MIPS III defines — 32-bit operations
+/// on sign-extended words, no division by zero, nothing of CP0 beyond
+/// what the exception handler reads — on the model and on QEMU's R4000,
+/// which is run and never read. It holds the model's arithmetic,
+/// branches, delay slots, loads and stores, traps and address errors to
+/// an implementation nobody here wrote, and says nothing about anything
+/// the VR4300 does differently from an R4000. It waits on another
+/// program's start-up, so it runs only when `RETICLE_QEMU_MIPS64` names
+/// the binary.
+#[test]
+fn the_model_agrees_with_qemus_r4000() {
+    let Some(py) = python() else { return };
+    let Ok(qemu) = std::env::var("RETICLE_QEMU_MIPS64") else {
+        println!("skipping: RETICLE_QEMU_MIPS64 does not name a qemu-system-mips64");
+        return;
+    };
+    let (ok, text) = model(py, &["qemu", "--cases", "24", "--qemu", &qemu]);
+    assert!(ok, "the model and QEMU's R4000 disagree:\n{text}");
+    println!("{}", text.trim());
+}
+
+/// The generator writes corpora of any size; the committed one is kept
+/// small. `RETICLE_VR4300_VECTORS` names a larger one to run as well.
+#[test]
+fn an_extended_corpus_runs_too() {
+    let Ok(path) = std::env::var("RETICLE_VR4300_VECTORS") else {
+        println!(
+            "skipping: RETICLE_VR4300_VECTORS does not name a corpus \
+             (`tools/vr4300_model.py gen --random N --out FILE` writes one)"
+        );
+        return;
+    };
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let cases = parse_corpus(&text);
+    let (steps, clocks) = run_all(&cases, Bus::Prompt);
+    println!("{} cases, {steps} steps, {clocks} clocks", cases.len());
+}
+
+/// How fast the core simulates. Printed, never asserted: the number is
+/// the machine's as much as the simulator's.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn simulated_clocks_per_second() {
+    let cases = corpus();
+    let start = std::time::Instant::now();
+    let (steps, clocks) = run_all(cases, Bus::Prompt);
+    let took = start.elapsed().as_secs_f64();
+    println!(
+        "{clocks} clocks and {steps} instructions in {took:.2} s: {:.0} clocks/s, \
+         {:.0} instructions/s (compiled mode, this harness's bus model and {} \
+         elaborations of the simulator included)",
+        clocks as f64 / took,
+        steps as f64 / took,
+        cases.len()
+    );
+
+    // The engine alone: the same design clocked with nothing answering
+    // its bus. A compiled cycle is the same straight-line program
+    // whatever the design is doing, so this is the ceiling a testbench
+    // written against `CompiledSim` could reach.
+    let mut core = Core::new(core_design(), &BTreeMap::new(), Bus::Prompt);
+    let stats = core.sim.stats();
+    let n = 200_000;
+    let start = std::time::Instant::now();
+    core.sim.run_cycles(n);
+    let took = start.elapsed().as_secs_f64();
+    println!(
+        "{n} clocks of the engine alone in {took:.2} s: {:.0} clocks/s ({stats})",
+        n as f64 / took
+    );
+}
