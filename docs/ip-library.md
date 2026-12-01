@@ -173,9 +173,9 @@ nothing, and the thirteen that are this core's own choice because
 nothing said. Like `ppu2c02` it is not in the footprint table below; on
 the XC7A100T-FGG484 it is 8 955 LUT6 twelve levels deep, 2 760
 flip-flops, 38 RAM32M of distributed RAM, three DSP48E1 and no block
-RAM, with a routed estimate of 14.6 ns (68 MHz) at speed grade 2 that
-the README hedges: low placement effort on a loaded machine, and a run
-not seen to finish. It is a
+RAM, with a routed estimate of 14.56 ns (68 MHz) at speed grade 2
+behind a four-pin harness — at low placement effort on a loaded machine,
+with the TLB search its latest path. It is a
 multi-cycle machine at 2 clocks for most instructions and 3 for a load
 or store, which is well short of the part's speed, and its README says
 so with the arithmetic.

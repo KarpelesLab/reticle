@@ -313,42 +313,49 @@ register file is read through two ports where a clocked read would let
 it be block RAM. A core that had to be small could be made noticeably
 smaller; this one was written to be checked.
 
-**Timing: 14.6 ns between registers, 68 MHz, and that figure needs its
-caveats.** It is the flow's own timing model (`--timing-driven`, fitted
-to Vivado's timer at grade 2) for the core behind a four-pin harness —
-its inputs out of a shift register, its registered outputs XORed to one
-pin, on pins R4, T1, U2 and U3, as the H.264 blocks were timed:
+**Timing: 14.56 ns between registers, 68 MHz.** That is the flow's own
+timing model (`--timing-driven`, fitted to Vivado's timer at grade 2)
+for the core behind a four-pin harness — its inputs out of a shift
+register, its registered outputs XORed to one pin, on pins R4, T1, U2
+and U3 of bank 34, as the H.264 blocks were timed:
 
 ```sh
 reticle fpga harness.v ip/cpu/vr4300/rtl/*.v --top vr4300_harness \
     --device xc7a100t-fgg484 --speed-grade 2 --constraints harness.rcf \
-    --timing-driven --place-effort 1 --bitstream harness.bit
+    --timing-driven --place-effort 1 --bitstream harness.bit \
+    --timing-endpoints endpoints.txt
 ```
 
-- It is at `--place-effort 1`, a tenth of the default, because the
-  machine was running seven other builds at a load average over 150; a
-  run at the default effort stopped before it had placed. A full-effort
-  placement is normally better. The placer's own estimate before routing
-  was 21.8 ns; routing brought the longest path to **14.58 ns**.
-- That is the figure the build printed after its first routing round
-  ("the longest 14.582 ns before, 14.576 ns after" moving cells on late
-  paths within their tiles), a round that ended with two routing nodes
-  still contested. It then routes again; that second round reached no
-  contested node, and **its closing report had not been printed when
-  this was written**, an hour and a quarter in. So this is a routed
-  estimate from a run that was not seen to end, and the worst paths'
-  names were never printed.
-- Nothing has been run on a part.
+`routed timing estimate: sys 14.56 ns of 10 ns`, with 3 568 of the
+core's endpoints later than 10 ns. The latest paths, by the register
+they end at:
 
-So: on this estimate it reaches neither 93.75 MHz nor 75, and it should
-be re-timed at full effort before anything is planned around its clock.
+| Ends at | ns | What the path is |
+|---|---|---|
+| `xl_pfn`, `xl_v`, `xl_d` | 14.56 | the TLB search: 27 masked bits compared in 32 entries, a priority encode, a read of the matching entry out of distributed RAM, the frame select. Fifteen lookup tables and a RAM read, and 12.5 ns of the 14.56 is wire |
+| `u_md.hi_r` | 13.73 | the multiplier's partial sum or the divider's subtract, with its operand selection |
+| `ehi_vpn2`, `pagemask`, `ehi_asid` | 13.35 | TLBR, through the same RAM read |
+| the register file's write enable | 13.10 | EXEC: operands, the adder, overflow and trap, and so whether anything is written |
 
-Where the long paths are, from the structure and not from a report: the
-TLB search (27 masked bits compared in 32 entries, a priority encode, a
-read of the matching entry and the frame select, into a register — which
-is why it has a state to itself), and EXEC (register file read, the
-64-bit adder or the shifter, the overflow and trap decisions, and the
-enables of everything an exception changes).
+Three things qualify the figure:
+
+- **It is at `--place-effort 1`**, a tenth of the default, because the
+  machine was running seven other builds at a load average over 150 and
+  this run took 74 minutes as it was; a run at the default effort was
+  stopped before it had placed. A full-effort placement is normally
+  better, and most of the worst path is routing.
+- **The search is the worst path, and it already has a state to
+  itself.** Registering the 32 match bits and encoding them in a second
+  cycle would take it off the top of the list, at one more clock for
+  every access through the TLB, and leave the multiplier's 13.7 ns as
+  the limit. Not done.
+- **Nothing has been run on a part.** The bitstream that build wrote was
+  never loaded anywhere. Its own check passed: 601 542 configuration
+  bits set, all of them decoded back through the database with none
+  unexplained, and the interconnect arcs they select are exactly the
+  ones the router chose.
+
+So: 68 MHz as built, perhaps 73 with the search split, and not 93.75.
 
 ## The FPU, which is not here
 
