@@ -29,7 +29,8 @@
 //! | `the_core_runs_the_corpus_as_the_model_does` | every case, against a bus that answers at once |
 //! | `the_core_runs_the_corpus_on_a_bus_that_makes_it_wait` | the same events when every transfer is held up for a varying number of cycles, so nothing depends on the bus's timing |
 //! | `a_broken_core_does_not_pass` | five deliberate faults, each in a behaviour a named case exists for, are each caught by that case |
-//! | `instructions_take_the_clocks_the_header_says` | the clocks each kind of instruction takes, counted, and the corpus's average |
+//! | `instructions_take_the_clocks_the_header_says` | the clocks each kind of instruction takes, counted |
+//! | `count_follows_count_tick_when_it_is_not_counting_steps` | with `COUNT_ON_STEP` clear, Count is the number of ticks and IP7 rises on the tick that reaches Compare |
 //! | `the_committed_corpus_is_what_the_model_writes` | the corpus is byte for byte what the model generates now |
 //! | `the_model_returns_what_consoles_returned` | the model's `selftest`: 762 values measured on hardware |
 //! | `the_model_runs_n64_systemtests_arithmetic` | 371 tests read out of an n64-systemtest checkout (`RETICLE_N64_SYSTEMTEST`) |
@@ -82,9 +83,9 @@ fn sources() -> Vec<(String, String)> {
         .collect()
 }
 
-/// Elaborates the core from `sources`, with Count following instructions
-/// as the model's does.
-fn design_from(sources: &[(String, String)]) -> Design {
+/// Elaborates the core from `sources`. With `count_on_step` Count follows
+/// instructions, as the model's does; without, it follows `count_tick`.
+fn design_from(sources: &[(String, String)], count_on_step: bool) -> Design {
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();
     let mut files = Vec::new();
@@ -102,7 +103,7 @@ fn design_from(sources: &[(String, String)]) -> Design {
     let refs: Vec<_> = files.iter().collect();
     let options = ElabOptions::new(Dialect::Verilog2005)
         .with_top("vr4300")
-        .with_param("COUNT_ON_STEP", "1");
+        .with_param("COUNT_ON_STEP", if count_on_step { "1" } else { "0" });
     let design = elaborate(&refs, &options, &mut diags);
     assert!(!diags.has_errors(), "{}", diags.render(&map));
     design.expect("a design")
@@ -110,7 +111,7 @@ fn design_from(sources: &[(String, String)]) -> Design {
 
 fn core_design() -> &'static Design {
     static DESIGN: OnceLock<Design> = OnceLock::new();
-    DESIGN.get_or_init(|| design_from(&sources()))
+    DESIGN.get_or_init(|| design_from(&sources(), true))
 }
 
 // ---------------------------------------------------------------------------
@@ -268,6 +269,7 @@ struct Core<'d> {
     dbg_pc: NetHandle,
     dbg_reg: NetHandle,
     dbg_data: NetHandle,
+    count_tick: NetHandle,
     pc: NetHandle,
     hi: NetHandle,
     lo: NetHandle,
@@ -321,6 +323,7 @@ impl<'d> Core<'d> {
             dbg_pc: net("dbg_pc"),
             dbg_reg: net("dbg_reg"),
             dbg_data: net("dbg_data"),
+            count_tick,
             pc: net("pc"),
             hi: net("hi"),
             lo: net("lo"),
@@ -336,7 +339,7 @@ impl<'d> Core<'d> {
             clocks: 0,
             transfers: 0,
         };
-        core.sim.set(count_tick, Logic::from_bool(false));
+        core.set(core.count_tick, 1, 0);
         core.set(core.bus_ready, 1, 0);
         core.set(core.bus_rdata, 32, 0);
         core.set(core.irq, 5, 0);
@@ -564,9 +567,13 @@ fn the_core_runs_the_corpus_as_the_model_does() {
     let cases = corpus();
     assert!(cases.len() >= 40, "only {} cases", cases.len());
     let (steps, clocks) = run_all(cases, Bus::Prompt);
+    // The average is the corpus's and not a benchmark's: a quarter of it
+    // is exception handlers and TLB traffic.
     println!(
-        "{} cases, {steps} steps, {clocks} clocks: the core and the model agree on every one",
-        cases.len()
+        "{} cases, {steps} steps, {clocks} clocks ({:.2} a step): the core and the model \
+         agree on every one",
+        cases.len(),
+        clocks as f64 / steps as f64
     );
 }
 
@@ -652,7 +659,7 @@ fn a_broken_core_does_not_pass() {
             found, 1,
             "the text for `{what}` is in the RTL {found} times"
         );
-        let design = design_from(&sources);
+        let design = design_from(&sources, true);
         let case = corpus()
             .iter()
             .find(|c| c.name == name)
@@ -703,13 +710,59 @@ fn instructions_take_the_clocks_the_header_says() {
             core.clocks - before
         );
     }
+}
 
-    // And what that comes to over the corpus, which is not a benchmark:
-    // it is a quarter exception handlers and TLB misses.
-    let (steps, clocks) = run_all(corpus(), Bus::Prompt);
-    println!(
-        "{steps} steps in {clocks} clocks: {:.2} clocks a step over the corpus",
-        clocks as f64 / steps as f64
+/// With `COUNT_ON_STEP` clear — which is how a console builds the core —
+/// Count advances on `count_tick` and on nothing else, and the timer
+/// interrupt is raised by the tick that brings it to Compare. Every other
+/// test here runs with the parameter set, as the model counts; this is
+/// the only one that drives the pin.
+///
+/// It would not catch a tick lost while the core is in a state this short
+/// program never enters (a multiply, a TLB search).
+#[test]
+fn count_follows_count_tick_when_it_is_not_counting_steps() {
+    const COMPARE: u64 = 8;
+    let mut image = BTreeMap::new();
+    // ADDIU r3, r0, 8; MTC0 r3, Compare; then Count and Cause, read in
+    // turn into r2, forty times over.
+    image.insert(
+        0x1FC0_0000,
+        0x2403_0000 | u32::try_from(COMPARE).expect("fits"),
+    );
+    image.insert(0x1FC0_0004, 0x4083_5800);
+    for i in 0..40u32 {
+        let word = if i % 2 == 0 { 0x4002_4800 } else { 0x4002_6800 };
+        image.insert(0x1FC0_0008 + 4 * i, word);
+    }
+    let design = design_from(&sources(), false);
+    let mut core = Core::new(&design, &image, Bus::Prompt);
+    // A tick on one clock in four, and how many there have been before
+    // the cycle now beginning.
+    let mut ticks = 0u64;
+    let mut reads = 0;
+    let mut raised = 0;
+    while reads < 40 {
+        let tick = core.clocks % 4 == 1;
+        core.set(core.count_tick, 1, u64::from(tick));
+        if let Some(event) = core.clock() {
+            assert!(!event.trap, "nothing here traps");
+            if event.reg == 2 {
+                if reads % 2 == 0 {
+                    assert_eq!(event.value, ticks, "Count after {ticks} ticks");
+                } else {
+                    let ip7 = event.value >> 15 & 1 == 1;
+                    assert_eq!(ip7, ticks >= COMPARE, "IP7 after {ticks} ticks");
+                    raised += u32::from(ip7);
+                }
+                reads += 1;
+            }
+        }
+        ticks += u64::from(tick);
+    }
+    assert!(
+        raised > 0 && raised < 20,
+        "IP7 was seen both clear and set: set {raised} times of 20"
     );
 }
 
