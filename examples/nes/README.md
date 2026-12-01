@@ -1,8 +1,9 @@
 # An NES-compatible console from the IP library
 
 A console that draws a scrolling landscape with sprites walking across
-it, out of a picture unit, a processor and a video transmitter from
-Reticle's IP library, and puts it on a monitor at 640 x 480.
+it, out of a picture unit, a sound unit, a processor and a video
+transmitter from Reticle's IP library, and puts it on a monitor at
+640 x 480.
 
 Two boards, one console. `nes_top` drives DVI, for an ECP5 with a
 digital video connector; `nes_basys3` puts VGA on the end, through
@@ -26,6 +27,16 @@ what a 2C02 does with a nametable byte are publicly documented facts
 about a machine, and this is an implementation of them from that
 documentation. It is a console, not a way to play anything.
 
+**How close a console, is measured.** [AccuracyCoin](https://github.com/100thCoin/AccuracyCoin)
+is a cartridge of 147 accuracy tests for exactly this machine, written
+by somebody else and MIT licensed. It is a test program and not a game,
+it is fetched and never shipped — it is not in this repository — and
+[`tests/nes_accuracy.rs`](../../tests/nes_accuracy.rs) runs it on this
+console in simulation. What was measured — 109 passes among the 110
+tests measured on the console as it stands, and what the other 37 are
+known and not known to do — is under [AccuracyCoin](#accuracycoin)
+below.
+
 This is [`examples/mos6502_computer`](../mos6502_computer) again with a
 picture instead of a serial line, and the two are meant to be read side
 by side: same manifest format, same testbench shape, same test list, the
@@ -37,8 +48,8 @@ this page.**
 
 ```text
 examples/nes/
-  reticle.proj            the project: mos6502, ppu2c02, dvi_tx, vga_out, mjpeg_enc
-  rtl/nes_console.v       the console board: the map, the cartridge, sprite DMA
+  reticle.proj            the project: mos6502, ppu2c02, apu2a03, dvi_tx, vga_out, mjpeg_enc
+  rtl/nes_console.v       the console board: the map, the cartridge, the two DMA units, the controllers
   rtl/nes_video.v         the frame buffer, and the doubling onto 640 x 480
   rtl/nes_luma.v          a palette index as one eight-bit sample
   rtl/nes_top.v           one top: the three of them on one clock, DVI on the end
@@ -54,8 +65,9 @@ examples/nes/
   board/basys3.rcf        pins and clock for the Basys 3's XC7A35T
 ```
 
-Five library packages and six files of HDL. `mos6502` is the processor,
+Six library packages and six files of HDL. `mos6502` is the processor,
 [`ppu2c02`](../../ip/video/ppu2c02) is the picture unit,
+[`apu2a03`](../../ip/audio/apu2a03) is the sound unit,
 [`dvi_tx`](../../ip/video/dvi_tx) and [`vga_out`](../../ip/video/vga_out)
 are the two video outputs and
 [`mjpeg_enc`](../../ip/video/mjpeg_enc) is the encoder; everything else
@@ -78,6 +90,16 @@ parameter on and once with it off, which is the check that the zero
 setting still has D as a flag and still does binary arithmetic. This
 example is what that setting is for.
 
+It is also `mos6502` with `UNOFFICIAL = 1`, for the same kind of reason.
+The 2A03's processor is an NMOS 6502, whose 105 unassigned opcodes do
+fixed and mostly useful things — `LAX` loads two registers at once,
+`DCP` decrements and compares — and programs for this machine use them.
+The library block leaves them out by default, as two-cycle NOPs, so
+that [`examples/mos6502_computer`](../mos6502_computer) and
+[`examples/apple2`](../apple2) do not pay for them; here they are part
+of what the machine is. What they cost is under
+[Resource use](#resource-use).
+
 ## The map
 
 One bus, as on any 6502:
@@ -88,8 +110,12 @@ One bus, as on any 6502:
 | `$0800`–`$1FFF` | the same RAM again | only eleven address bits are decoded, so a program really can find its stack at `$1100` |
 | `$2000`–`$2007` | the picture unit | |
 | `$2008`–`$3FFF` | the same eight registers again | only three address bits are decoded inside the range |
-| `$4014` | sprite DMA | writing `$XX` copies `$XX00`–`$XXFF` into OAM and stops the processor for 513 cycles |
-| `$4000`–`$4017` | otherwise sound and controllers | not built: writes are dropped, reads give zero |
+| `$4000`–`$4013` | the sound unit's channels | write only; a read gives whatever was last on the data lines |
+| `$4014` | sprite DMA | writing `$XX` copies `$XX00`–`$XXFF` into OAM and stops the processor for 513 or 514 cycles |
+| `$4015` | sound status and enables | the one register read *inside* the chip: it never reaches the data lines |
+| `$4016` | controller strobe; controller 1 | bit 0 of a read is a button, bits 7–5 are whatever was last on the data lines |
+| `$4017` | frame counter; controller 2 | |
+| `$4018`–`$7FFF` | nothing | a read gives whatever was last on the data lines |
 | `$8000`–`$FFFF` | the cartridge's program ROM | NROM-128, so 16 KiB seen twice and the vectors at the top |
 
 The mirroring rows are not decoration. A program that writes `$07FF` and
@@ -98,8 +124,16 @@ because both decode eleven bits and not thirteen; a program that writes
 `$3F00` through `$2006` reaches the same register as one writing `$2006`.
 Games depend on both.
 
+"Whatever was last on the data lines" is **open bus**, and it is in the
+table because programs can see it. Nothing drives the data lines when
+the processor reads an address nobody decodes, so they keep the last
+byte that was on them — usually the high byte of the address just
+fetched, which is why `LDA $5000` reads `$50`. The console keeps that
+byte in one register, `db`.
+
 The cartridge is an **NROM board**, the simplest one there is: 16 KiB of
-program ROM with no mapper at all, 8 KiB of pattern ROM on the picture
+program ROM by default and 32 KiB when `PRG_BYTES` says so, with no
+mapper at all, 8 KiB of pattern ROM on the picture
 unit's own bus, and the two nametables wired side by side (vertical
 mirroring), which is what a program scrolling sideways wants.
 
@@ -127,8 +161,16 @@ sprite DMA. Every cycle count inside the console is therefore the one the
 What the single clock costs is 2.2 %: 126 / 24 is 5.25 MHz where a real
 part runs at 5.369, so a frame takes 17.02 ms instead of 16.64 and the
 console runs at 58.8 frames a second rather than 60.1. Nothing inside
-can tell. A stopwatch can, and so could music — which is one more reason
-the sound hardware is not here.
+can tell. A stopwatch can, and so can an ear: every note the sound unit
+plays is 2.2 % flat, about a third of a semitone.
+
+Which dot of its three the processor's bus access lands on is the
+console's **alignment**, and a real console has one of several at random
+each time it is switched on. This one always has the same: the access
+completes on the last of the three dots. Tests that time the picture
+unit to the dot — AccuracyCoin has a page of them — can tell alignments
+apart, and where the cartridge accepts more than one answer for that
+reason it says so.
 
 What it buys is that **nothing in this design crosses between clocks**.
 There are no synchronisers, no asynchronous FIFO and no timing arcs
@@ -160,6 +202,53 @@ which is what every Basys 3 VGA design does and what monitors take.
 slightly closer than the ECP5 build's 2.2 %. `dvi_tx` needed a PLL
 because it runs at five times the pixel rate; VGA does not, so there is
 none in that build.
+
+## Who has the bus: the two DMA units
+
+Two things take the bus away from the processor, and they do it the way
+the 2A03 does: by holding the processor's `halt` — the 6502's RDY pin —
+which stops it at its next *read* and lets a write through.
+
+- **Sprite DMA.** A write to `$4014` copies a page into OAM, reading on
+  the sound clock's *get* cycles and writing on its *put* cycles: 513
+  processor cycles, or 514 when the write landed on the wrong half and a
+  cycle goes on lining up. `INC $4014` writes twice before the processor
+  can be stopped, and the page copied is the second.
+- **Sample DMA.** The sound unit's sample channel plays bytes out of the
+  cartridge, and when it wants one the console stops the processor,
+  spends a dummy cycle, waits for a get cycle and reads: three cycles
+  for the first byte of a sample and four for every refill. It happens
+  when the *sound unit* decides, in the middle of whatever instruction
+  the program was running.
+
+The two overlap — a sample fetch in the middle of a sprite copy costs
+two cycles and not four — and **a stopped processor repeats its read**.
+For every cycle it is stopped and neither unit is using the bus, the
+read it was stopped in goes out again. A program stopped while reading
+`$2002`, `$2007` or a controller has read it two, three or four times,
+with every side effect that has. That is a property of the real machine
+that real programs have to work around, and it is here because the test
+cartridge checks for it.
+
+One more thing the 2A03 does is kept, because it is the same wires: its
+own registers are decoded from the *processor's* high address bits and
+the *bus's* low five. Those differ only while a DMA unit has the bus —
+so a sample fetched from `$FFD6` while the stopped processor was reading
+`$4000` reads controller 1.
+
+## The controllers
+
+Two standard controllers, as sixteen wires: `pad1` and `pad2` are the
+eight buttons of each, A first, in the order the pad's shift register
+hands them over. `$4016` bit 0 is the strobe, and each read of `$4016`
+or `$4017` shifts one button out with ones coming in behind.
+
+**No top wires them to anything.** `nes_top`, `nes_basys3` and
+`nes_jpeg` tie both to zero, because the demo takes no input and neither
+board file names a pin for a controller. They exist for
+`tests/nes_accuracy.rs`, which is how the test cartridge's menu is
+driven. A board with a controller socket would need two outputs and an
+input per pad and a shift register read back, which is not here.
 
 ## The screen
 
@@ -348,7 +437,7 @@ so it would fit with room to spare, and the Cynthion's ULPI PHY is high
 speed anyway.
 
 **That arithmetic assumes a 60 MHz clock this design has not been shown
-to reach.** 25 levels of four-input LUT is deep, and
+to reach.** 34 levels of four-input LUT is deep, and
 `docs/fpga-trellis.md` puts 19 levels below 60 MHz on an ECP5 — which
 that page is careful to call an inference from the level count and a
 placement experiment rather than a measurement, because Reticle's delay
@@ -440,11 +529,11 @@ From this directory:
 reticle build --synth reticle.proj
 ```
 
-resolves the four packages, writes `reticle.lock`, elaborates the design
+resolves the six packages, writes `reticle.lock`, elaborates the design
 and synthesises it:
 
 ```text
-note: built `nes`: 9 module(s) from 11 source(s)
+note: built `nes`: 10 module(s) from 18 source(s)
 ```
 
 Simulation and the FPGA flow from the command line:
@@ -452,6 +541,7 @@ Simulation and the FPGA flow from the command line:
 ```sh
 reticle sim tb/nes_tb.v rtl/nes_console.v \
   ../../ip/cpu/mos6502/rtl/mos6502.v \
+  ../../ip/audio/apu2a03/rtl/apu2a03.v \
   ../../ip/video/ppu2c02/rtl/ppu_palette.v ../../ip/video/ppu2c02/rtl/ppu2c02.v \
   ../../ip/video/dvi_tx/rtl/tmds_encoder.v ../../ip/video/dvi_tx/rtl/video_timing.v \
   ../../ip/video/dvi_tx/rtl/dvi_tx.v
@@ -470,6 +560,7 @@ reticle fpga --device ecp5-45f-CABGA381 --top nes_top \
   --constraints board/ecp5_dvi.rcf \
   rtl/nes_top.v rtl/nes_console.v rtl/nes_video.v \
   ../../ip/cpu/mos6502/rtl/mos6502.v \
+  ../../ip/audio/apu2a03/rtl/apu2a03.v \
   ../../ip/video/ppu2c02/rtl/ppu_palette.v ../../ip/video/ppu2c02/rtl/ppu2c02.v \
   ../../ip/video/dvi_tx/rtl/tmds_encoder.v ../../ip/video/dvi_tx/rtl/video_timing.v \
   ../../ip/video/dvi_tx/rtl/dvi_tx.v
@@ -484,6 +575,7 @@ reticle fpga --device xc7a35t-cpg236 --top nes_basys3 \
   --constraints board/basys3.rcf \
   rtl/nes_basys3.v rtl/nes_console.v rtl/nes_video.v \
   ../../ip/cpu/mos6502/rtl/mos6502.v \
+  ../../ip/audio/apu2a03/rtl/apu2a03.v \
   ../../ip/video/ppu2c02/rtl/ppu_palette.v ../../ip/video/ppu2c02/rtl/ppu2c02.v \
   ../../ip/video/dvi_tx/rtl/video_timing.v ../../ip/video/vga_out/rtl/vga_out.v
 ```
@@ -506,7 +598,7 @@ cargo test --all-features --test nes
 | `demo_hex_is_the_assembled_source` | `sw/demo.hex` is `sw/demo.s` assembled, with the three vectors pointing at the labels the source names |
 | `chr_hex_is_the_assembled_source` | and `sw/chr.hex` is `sw/chr.s` assembled, with sprite tile 0 blank because an unused slot still fetches it |
 | `the_tiles_are_the_art_drawn_above_them` | all eleven tiles' bytes are the art in the comment over them |
-| `the_project_resolves_and_elaborates` | the manifest builds from exactly five library packages and six user sources |
+| `the_project_resolves_and_elaborates` | the manifest builds from exactly six library packages and six user sources |
 | `the_console_synthesises_without_errors_or_latches` | no error, no warning and no latch, and both cartridge memories hold their hex files — with every byte the files did not name still `x` |
 | **`the_frame_comes_out_of_the_video_port`** | **two frames of the demo, and every one of the 61,440 pixels of the second compared against a frame buffer computed independently from the nametable, the tiles and the palette** |
 | `the_screen_doubles_the_console_onto_the_tmds_lanes` | and the other half of the chain: a painted frame buffer read back off the four output pins, TMDS symbols decoded, doubled, centred, black border |
@@ -515,9 +607,14 @@ cargo test --all-features --test nes
 | `four_bits_a_channel_merges_one_pair_of_the_palette` | 54 colours become 53 on this board, and which pair stops being two |
 | `sprite_zero_hits_on_the_dot_the_pixels_meet` | the flag on exactly the dot the two opaque pixels meet, and never with the background off |
 | `nine_sprites_on_a_line_set_the_overflow_flag` | eight on one line and nine on the next |
+| `the_overflow_flag_misses_and_invents_sprites_as_the_part_does` | the sprite overflow bug both ways, and 64 sprites parked at `$FF` being on no line — which AccuracyCoin found they were |
+| `bit_five_of_2000_makes_sprites_sixteen_lines_tall` | a ninth sprite that is on the line only when sprites are tall |
+| `a_read_nothing_drives_gives_back_the_last_byte_on_the_pins` | the latch on the picture unit's data pins |
+| `the_vblank_flag_a_read_and_the_interrupt_race_on_one_dot` | a read of `$2002` on the dot the flag goes up and on the next, the interrupt a dot behind, and every other frame a dot short |
+| `oam_data_reads_ff_while_the_second_oam_is_cleared` | `$2004` in a drawn line |
 | `the_write_latch_is_shared_by_2005_and_2006` | one `w` toggle between the two registers, read off the address pins |
 | `the_data_port_reads_one_access_behind_and_steps_by_what_2000_says` | the buffered `$2007` read, the palette read that is not buffered, `$3F10` being `$3F00`, and `$2000`'s increment and nametable bits |
-| `oam_dma_copies_a_page_and_stops_the_processor` | 513 processor cycles, and nothing retired in them |
+| `oam_dma_copies_a_page_and_stops_the_processor` | 513 processor cycles for the demo's write — the count is 514 for a write on the other half of the sound clock, which this test does not exercise — and nothing retired in them |
 | `the_luma_is_the_luma_of_the_palettes_own_colours` | all 64 of `nes_luma`'s samples against the palette's own RGB, weighted independently |
 | `the_captured_frame_is_one_whole_frame` | what `nes_jpeg` hands the encoder is one frame of the demo and not a torn pair, hashed against the frame the test above checked pixel by pixel |
 | **`the_frame_comes_out_as_a_jpeg_file`** | **the picture back as 8370 bytes of `.jpg`, `SOI` to `EOI`, byte for byte against a file ffmpeg decoded** |
@@ -596,33 +693,58 @@ The ECP5 flow in `tests/nes.rs`, for `ecp5-45f-CABGA381`:
 
 | Resource | Used | The 45F has |
 |----------|------|-------------|
-| `LUT4` | 4946 | 43848 |
-| `TRELLIS_FF` | 1154 | 43848 |
-| `CCU2C` | 313 | — |
+| `LUT4` | 6562 | 43848 |
+| `TRELLIS_FF` | 1356 | 43848 |
+| `CCU2C` | 324 | — |
 | `DP16KD` | 39 | — |
 | `ODDRX1F` | 4 | — |
 | `TRELLIS_IO` | 5 | — |
 | `DCCA` | 1 | 16 |
 
-Logic depth 25 — a four-input LUT on an ECP5, so not directly comparable
-with `examples/mos6502_computer`'s 23 on an iCE40, but the same order:
-adding a picture unit and a serialiser to a 6502 did not make the
-longest path much longer.
+Logic depth **35** — a four-input LUT on an ECP5, so not directly
+comparable with `examples/mos6502_computer`'s on an iCE40. It was 25
+before the console could run a test cartridge, and the ten levels are
+the price of two things: the undocumented opcodes, which take the
+processor alone from 16 levels to 22, and the shared bus, where whether
+the processor is writing now decides who has the bus, which decides the
+address, which decides the byte the processor decodes. Nothing here
+measures what clock that depth reaches; see *timing* at the end.
 
-Every memory in the machine is in block RAM:
+### What running a test cartridge cost
 
-| Memory | Shape | `DP16KD` |
-|--------|-------|----------|
-| `u_video.fb` | 65536 x 6 | 24 |
-| `u_console.prg` | 16384 x 8 | 8 |
-| `u_console.chr` | 8192 x 8 | 4 |
-| `u_console.ram` | 2048 x 8 | 1 |
-| `u_console.nt` | 2048 x 8 | 1 |
-| `u_console.u_ppu.oam` | 256 x 8 | 1 |
+The same build before this work was 4946 `LUT4`, 1154 flip-flops and
+313 `CCU2C`, depth 25. The difference is **1616 `LUT4` and 202
+flip-flops**, and the library blocks measured on their own — the
+footprint table in [`docs/ip-library.md`](../../docs/ip-library.md),
+which a test regenerates — say where most of it went:
 
-`src/fpga/devices/ecp5.dev` does not state how many block RAMs the part
-has, so the flow does not check the count; the 45F's published figure is
-108, which this repository has not verified against a part.
+| | `LUT4` on an ECP5, alone | flip-flops | depth |
+|---|---|---|---|
+| `mos6502`, `DECIMAL_MODE = 0`, before | 1542 | 139 | 16 |
+| the same now: `halt`, later interrupt polling, hijacking | 1606 | 142 | 16 |
+| with `UNOFFICIAL = 1`, as the console has it | 2058 | 143 | 22 |
+| `apu2a03` | 1001 (and 129 `CCU2C`) | 352 | 13 |
+
+So the undocumented opcodes are **452 `LUT4`** and six levels of logic,
+and a plain 6502 that asks for neither them nor a DMA unit pays 64
+`LUT4` for a `halt` input and for looking at its interrupt lines when
+the part does.
+
+**The sound unit's row is not what it costs here, and the reason is
+worth a sentence.** Alone it is about 1000 `LUT4` and 350 flip-flops.
+In these builds its `audio` output goes nowhere, so the flow removes
+everything that only makes sound — the waveform generators, the
+envelopes, the sweeps, the mixer — and keeps what a program can
+observe: the frame counter, the length counters, the sample channel's
+reader and the interrupt flags. The whole console grew by 202
+flip-flops, which is less than the sound unit alone has. A top that
+brought `audio` to a pin would pay the rest; none does, and so the
+figure for this console *with sound* is not on this page.
+
+The remainder of the growth is the picture unit — a second OAM of 256
+flip-flops where it had 224 bits of evaluated sprites, and the evaluator
+that walks OAMADDR — and the console's own two DMA units, controllers
+and open bus.
 
 ### And on the Basys 3's XC7A35T
 
@@ -630,17 +752,20 @@ The 7-series flow in `tests/nes.rs`, for `xc7a35t-cpg236`:
 
 | Resource | `nes_basys3` | `nes_top` on the same part | The XC7A35T has |
 |----------|--------------|----------------------------|-----------------|
-| `LUT6` | 3887 | 4184 | 20800 |
-| `CARRY4` | 81 | 137 | — |
-| flip-flops | 1082 | 1154 | 41600 |
+| `LUT6` | 4965 | 4184 | 20800 |
+| `CARRY4` | 89 | 137 | — |
+| flip-flops | 1284 | 1154 | 41600 |
 | `RAMB18E1` | 39 | 39 | 100 |
 | `BUFG` | 1 | 1 | 32 |
-| logic depth | 23 | 24 | — |
+| logic depth | 31 | 24 | — |
 
 The middle column is a measurement and not a buildable target, and it is
-an **older** one: the left column is what `tests/nes.rs` reports today
-and the middle is what `docs/fpga.md` recorded when the swap was made,
-so the saving below is that round's and not a subtraction of these two.
+an **older** one — **older now than the console itself**: the left
+column is what `tests/nes.rs` reports today, with the sound unit and the
+rest in it, and the middle is what `docs/fpga.md` recorded when the swap
+was made, for the console as it then was. The two can no longer be read
+against each other, and the DVI build on this part has not been measured
+again. The saving below is that round's.
 `nes_top` cannot be built *for a board* on this part — its four TMDS ports have
 nowhere to go, which the next section quotes — so that column is what
 the flow reports when it is asked for the netlist and not for pins. It
@@ -660,9 +785,9 @@ in front of it.
 ### It does not fit the iCE40 HX8K
 
 `examples/soc` and `examples/mos6502_computer` both fit on an
-`ice40-hx8k-ct256`, and this does not. The logic would fit — 4946
+`ice40-hx8k-ct256`, and this does not. The logic might fit — 6562
 four-input LUTs against the HX8K's 7680, though an iCE40 mapping is not
-an ECP5 one — but **the memory is nowhere near**: 39 `DP16KD` is 638,976
+an ECP5 one and that is closer than it was — but **the memory is nowhere near**: 39 `DP16KD` is 638,976
 bits, and the HX8K's 32 `SB_RAM40_4K` are 131,072. The frame buffer alone
 is three times the whole part.
 
@@ -682,11 +807,11 @@ The ECP5 flow in `tests/nes.rs`, for `ecp5-45f-CABGA381`:
 
 | Resource | `nes_jpeg` | `nes_top` | The 45F has |
 |----------|-----------|-----------|-------------|
-| `LUT4` | 7863 | 4946 | 43848 |
-| `TRELLIS_FF` | 1932 | 1154 | 43848 |
-| `CCU2C` | 645 | 313 | — |
+| `LUT4` | 9307 | 6562 | 43848 |
+| `TRELLIS_FF` | 2134 | 1356 | 43848 |
+| `CCU2C` | 659 | 324 | — |
 | `DP16KD` | 46 | 39 | — |
-| logic depth | 25 | 25 | — |
+| logic depth | 34 | 35 | — |
 
 The two columns are not a difference anyone can subtract: `nes_jpeg`
 has no transmitter in it, so what the encoder added and what `dvi_tx`
@@ -702,8 +827,8 @@ exact — **the encoder's five memories are 7 `DP16KD`**, which is what
 | `u_enc.u_quant.blk` | 1 |
 | `u_enc.u_quant.tbl` | 1 |
 
-The logic depth did not move, which says the encoder's longest path is
-shorter than the console's.
+The logic depth is the console's in both, which says the encoder's
+longest path is shorter than the console's.
 
 ### It does not fit the Cynthion either
 
@@ -793,8 +918,9 @@ instead of `dvi_tx`, with three things only a board needs.
   transcribed from the comment block in `examples/soc/board/basys3.rcf`,
   which is Digilent's published `Basys-3-Master.xdc`. This design uses
   fifteen of them: the oscillator, twelve colour bits and two syncs. The
-  console has no serial port, no sound and no controller, so none of the
-  board's other connectors is touched.
+  console has no serial port, its sound output is not brought to a pin
+  and its controller ports are tied off, so none of the board's other
+  connectors is touched.
 
 The 7-series flow writes three files, and
 `the_console_maps_onto_the_artix7_for_the_basys3` puts them in
@@ -824,30 +950,421 @@ steps. Whether Vivado accepts the result, and whether a monitor locks to
 what comes out of the DE-15 socket, are separate claims and this
 example makes neither.
 
+## AccuracyCoin
+
+[AccuracyCoin](https://github.com/100thCoin/AccuracyCoin) is one NROM
+cartridge holding 147 scored accuracy tests for an NTSC console with an
+RP2A03G and an RP2C02G, and five more that only draw something. Each
+test ends in a result byte in the console's work RAM, and the menu's
+Start button runs them all.
+
+**It is not in this repository and must not be.** It is somebody else's
+build output, MIT licensed, and this project commits nobody's build
+output. [`tests/nes_accuracy.rs`](../../tests/nes_accuracy.rs) looks for
+it in two places and skips, saying why, when it is in neither:
+
+1. `RETICLE_NES_ACCURACYCOIN`, the path of `AccuracyCoin.nes`;
+2. `~/.cache/reticle/accuracycoin/<commit>/AccuracyCoin.nes` — the
+   per-user cache `reticle fetch` uses for fabric databases, or
+   `$XDG_CACHE_HOME/reticle/...` where that is set. `reticle fetch`
+   itself does not know this cartridge; put the file there by hand.
+
+The measurements below are of commit `fa5e1346` of that repository
+(23 November 2026), whose `AccuracyCoin.nes` has the SHA-256
+`76081aeafa8e0df857eb7cace90a826cb562282aabed3b42123d5b8bd9a9d622`.
+
+```sh
+RETICLE_NES_ACCURACYCOIN=/path/to/AccuracyCoin.nes \
+  cargo test --all-features --test nes_accuracy -- --ignored --nocapture
+```
+
+The harness loads the iNES file into the console's two cartridge
+memories, waits for the program's menu by watching a progress counter
+the program keeps at `$EC`, holds Start on controller 1, and reads each
+result byte from page four of RAM as the program moves on to the next
+test. The names and addresses are parsed out of the cartridge's own menu
+table. A test that never returns is given a frame budget and recorded as
+`HANG`, one that takes the program back into its reset routine as
+`CRASH`, and either is stepped over with a warm reset and the program's
+own skip marks.
+
+### It is slow
+
+The compiled simulator ran this console at **0.24 frames of simulated
+time a second** in the one run measured with little else competing for
+the machine (81 frames in 338 s), and the smaller console this work
+started from at **0.45 to 0.51**. A real console does 60, so the
+simulation is some 250 times slower than the machine. Those are single
+measurements on a shared machine, printed by the harness and asserted
+nowhere. The tests are not short either: the ones that time the picture
+unit synchronise to it by waiting for a frame-long drift a dot at a
+time, and take a few hundred frames each. A whole run by one press of
+Start is hours.
+
+So `RETICLE_NES_ACCURACYCOIN_ONLY` runs one page (`page:14`) or one
+test (`NMI Timing`), and `RETICLE_NES_ACCURACYCOIN_HANG` sets the frame
+budget of a test.
+
+### The scoreboard, and exactly how much of it was measured
+
+**This table is incomplete, and it says where.** It was to be two
+complete columns. What exists is less, because the machine these runs
+were made on was restarted and then ran short of memory while the last
+sweeps were in flight, and their logs went with it.
+
+- **After**, unmarked: the console as committed, one process per page
+  for pages 1 to 11 and one per test after that, each booting the
+  cartridge, walking the menu with the controller and pressing A.
+  **110 tests have such a result, and 109 of them pass.**
+- **After**, marked †: seen earlier the same day on a console that was
+  *changed afterwards* — the comparison of a sprite's Y in nine bits,
+  the cycle the interrupt vector is chosen in, three changes to the
+  sample channel and one to what a status-register conflict leaves on
+  the bus all came later — and not measured again. 32 tests, of which
+  18 passed then. A † is a reading, not a result: two of the changes
+  were made *because of* a failing row that is still shown failing here
+  (`PPU Register Open Bus` and the two `NMI Overlap` tests), and
+  whether they fixed it is not known.
+- **After**, `not measured`: 5 tests whose run never finished at any
+  point.
+- **Before** is the console as it was when the harness first ran: the
+  demo's console plus a 32 KiB program ROM and a controller, which is
+  the least that brings the menu up. **Only page 1 was measured: 5 of
+  9.** A whole run of that console got as far as test 105 and stopped
+  there, when `Implied Dummy Reads` jumped into the program's reset
+  routine and the routine cleared the results — which is what the
+  harness's `CRASH` handling was written for — and the two reruns made
+  after that were both lost before they printed anything. That console
+  treated every undocumented opcode as a NOP and read zero from every
+  sound register, so pages 3 to 11 and 13 to 14 cannot have passed much;
+  but that is an argument and not a measurement, and the column says
+  `not measured`.
+
+None of these is one uninterrupted run of all 147, for either column. A
+test's result can depend on what ran before it, and a run from a single
+press of Start has not been completed.
+
+A bracketed number or letter after `PASS` is the cartridge saying which
+of several behaviours of real hardware it saw.
+
+| Page | Test | Before | After |
+|------|------|--------|-------|
+| **1** | **CPU Behavior** | | |
+| | ROM is not writable | **PASS** | **PASS** |
+| | RAM Mirroring | **PASS** | **PASS** |
+| | PC Wraparound | **PASS** | **PASS** |
+| | The Decimal Flag | **PASS** | **PASS** |
+| | The B Flag | FAIL 3 | **PASS** |
+| | Dummy read cycles | **PASS** | **PASS** |
+| | Dummy write cycles | FAIL 1 | **PASS** |
+| | Open Bus | FAIL 1 | **PASS** |
+| | All NOP instructions | FAIL 1 | **PASS** |
+| **2** | **Addressing mode wraparound** | | |
+| | Absolute Indexed | not measured | **PASS** |
+| | Zero Page Indexed | not measured | **PASS** |
+| | Indirect | not measured | **PASS** |
+| | Indirect, X | not measured | **PASS** |
+| | Indirect, Y | not measured | **PASS** |
+| | Relative | not measured | **PASS** |
+| **3** | **Unofficial Instructions: SLO** | | |
+| | `$03` SLO Indirect,X | not measured | **PASS** |
+| | `$07` SLO Zero Page | not measured | **PASS** |
+| | `$0F` SLO Absolute | not measured | **PASS** |
+| | `$13` SLO Indirect,Y | not measured | **PASS** |
+| | `$17` SLO Zero Page,X | not measured | **PASS** |
+| | `$1B` SLO Absolute,Y | not measured | **PASS** |
+| | `$1F` SLO Absolute,X | not measured | **PASS** |
+| **4** | **Unofficial Instructions: RLA** | | |
+| | `$23` RLA Indirect,X | not measured | **PASS** |
+| | `$27` RLA Zero Page | not measured | **PASS** |
+| | `$2F` RLA Absolute | not measured | **PASS** |
+| | `$33` RLA Indirect,Y | not measured | **PASS** |
+| | `$37` RLA Zero Page,X | not measured | **PASS** |
+| | `$3B` RLA Absolute,Y | not measured | **PASS** |
+| | `$3F` RLA Absolute,X | not measured | **PASS** |
+| **5** | **Unofficial Instructions: SRE** | | |
+| | `$43` SRE Indirect,X | not measured | **PASS** |
+| | `$47` SRE Zero Page | not measured | **PASS** |
+| | `$4F` SRE Absolute | not measured | **PASS** |
+| | `$53` SRE Indirect,Y | not measured | **PASS** |
+| | `$57` SRE Zero Page,X | not measured | **PASS** |
+| | `$5B` SRE Absolute,Y | not measured | **PASS** |
+| | `$5F` SRE Absolute,X | not measured | **PASS** |
+| **6** | **Unofficial Instructions: RRA** | | |
+| | `$63` RRA Indirect,X | not measured | **PASS** |
+| | `$67` RRA Zero Page | not measured | **PASS** |
+| | `$6F` RRA Absolute | not measured | **PASS** |
+| | `$73` RRA Indirect,Y | not measured | **PASS** |
+| | `$77` RRA Zero Page,X | not measured | **PASS** |
+| | `$7B` RRA Absolute,Y | not measured | **PASS** |
+| | `$7F` RRA Absolute,X | not measured | **PASS** |
+| **7** | **Unofficial Instructions: *AX** | | |
+| | `$83` SAX Indirect,X | not measured | **PASS** |
+| | `$87` SAX Zero Page | not measured | **PASS** |
+| | `$8F` SAX Absolute | not measured | **PASS** |
+| | `$97` SAX Zero Page,Y | not measured | **PASS** |
+| | `$A3` LAX Indirect,X | not measured | **PASS** |
+| | `$A7` LAX Zero Page | not measured | **PASS** |
+| | `$AF` LAX Absolute | not measured | **PASS** |
+| | `$B3` LAX Indirect,Y | not measured | **PASS** |
+| | `$B7` LAX Zero Page,Y | not measured | **PASS** |
+| | `$BF` LAX Absolute,Y | not measured | **PASS** |
+| **8** | **Unofficial Instructions: DCP** | | |
+| | `$C3` DCP Indirect,X | not measured | **PASS** |
+| | `$C7` DCP Zero Page | not measured | **PASS** |
+| | `$CF` DCP Absolute | not measured | **PASS** |
+| | `$D3` DCP Indirect,Y | not measured | **PASS** |
+| | `$D7` DCP Zero Page,X | not measured | **PASS** |
+| | `$DB` DCP Absolute,Y | not measured | **PASS** |
+| | `$DF` DCP Absolute,X | not measured | **PASS** |
+| **9** | **Unofficial Instructions: ISC** | | |
+| | `$E3` ISC Indirect,X | not measured | **PASS** |
+| | `$E7` ISC Zero Page | not measured | **PASS** |
+| | `$EF` ISC Absolute | not measured | **PASS** |
+| | `$F3` ISC Indirect,Y | not measured | **PASS** |
+| | `$F7` ISC Zero Page,X | not measured | **PASS** |
+| | `$FB` ISC Absolute,Y | not measured | **PASS** |
+| | `$FF` ISC Absolute,X | not measured | **PASS** |
+| **10** | **Unofficial Instructions: SH*** | | |
+| | `$93` SHA Indirect,Y | not measured | **PASS (1)** |
+| | `$9F` SHA Absolute,Y | not measured | **PASS (1)** |
+| | `$9B` SHS Absolute,Y | not measured | **PASS (1)** |
+| | `$9C` SHY Absolute,X | not measured | **PASS** |
+| | `$9E` SHX Absolute,Y | not measured | **PASS** |
+| | `$BB` LAE Absolute,Y | not measured | **PASS** |
+| **11** | **Unofficial Immediates** | | |
+| | `$0B` ANC Immediate | not measured | **PASS** |
+| | `$2B` ANC Immediate | not measured | **PASS** |
+| | `$4B` ASR Immediate | not measured | **PASS** |
+| | `$6B` ARR Immediate | not measured | **PASS** |
+| | `$8B` ANE Immediate | not measured | **PASS** |
+| | `$AB` LXA Immediate | not measured | **PASS** |
+| | `$CB` AXS Immediate | not measured | **PASS** |
+| | `$EB` SBC Immediate | not measured | **PASS** |
+| **12** | **CPU Interrupts** | | |
+| | Interrupt flag latency | not measured | **PASS** |
+| | NMI Overlap BRK | not measured | FAIL 2 † |
+| | NMI Overlap IRQ | not measured | FAIL 1 † |
+| **13** | **APU Registers and DMA tests** | | |
+| | DMA + Open Bus | not measured | **PASS** |
+| | DMA + $2002 Read | not measured | **PASS (1)** |
+| | DMA + $2007 Read | not measured | **PASS** |
+| | DMA + $2007 Write | not measured | **PASS** |
+| | DMA + $4015 Read | not measured | **PASS** |
+| | DMA + $4016 Read | not measured | **PASS (1)** |
+| | DMC DMA Bus Conflicts | not measured | **PASS** |
+| | DMC DMA + OAM DMA | not measured | **PASS** |
+| | Explicit DMA Abort | not measured | **PASS** |
+| | Implicit DMA Abort | not measured | **PASS (2)** † |
+| **14** | **APU Tests** | | |
+| | Length Counter | not measured | **PASS** |
+| | Length Table | not measured | **PASS** |
+| | Frame Counter IRQ | not measured | **PASS** † |
+| | Frame Counter 4-step | not measured | **PASS** |
+| | Frame Counter 5-step | not measured | **PASS** |
+| | Delta Modulation Channel | not measured | **PASS** |
+| | APU Register Activation | not measured | not measured |
+| | Controller Strobing | not measured | **PASS** |
+| | Controller Clocking | not measured | **PASS (1)** |
+| **15** | **CPU Behavior 2** | | |
+| | Instruction Timing | not measured | **PASS** † |
+| | Implied Dummy Reads | not measured | **PASS** † |
+| | Branch Dummy Reads | not measured | **PASS** |
+| | JSR Edge Cases | not measured | **PASS** |
+| | Internal Data Bus | not measured | FAIL 2 |
+| | DMA Landing on Write | not measured | **PASS (1)** |
+| | DMC Reload Timing | not measured | **PASS** |
+| | DMC Playback Rate | not measured | **PASS** |
+| **17** | **PPU Behavior** | | |
+| | CHR ROM is not writable | not measured | **PASS** |
+| | PPU Register Mirroring | not measured | **PASS** |
+| | PPU Register Open Bus | not measured | FAIL 4 † |
+| | PPU Read Buffer | not measured | **PASS (G)** |
+| | Palette RAM Quirks | not measured | **PASS** † |
+| **18** | **PPU VBlank Timing** | | |
+| | VBlank beginning | not measured | **PASS** † |
+| | VBlank end | not measured | **PASS** † |
+| | NMI Control | not measured | **PASS** † |
+| | NMI Timing | not measured | not measured |
+| | NMI Suppression | not measured | not measured |
+| | NMI at VBlank end | not measured | not measured |
+| | NMI disabled at VBlank | not measured | **PASS** † |
+| **19** | **Sprite Evaluation** | | |
+| | Sprite overflow behavior | not measured | **PASS** |
+| | Sprite 0 Hit behavior | not measured | **PASS** † |
+| | $2002 flag timing | not measured | FAIL 1 † |
+| | Suddenly Resize Sprite | not measured | **PASS** † |
+| | Misaligned OAM DMA | not measured | **PASS** † |
+| | Arbitrary Sprite zero | not measured | **PASS** † |
+| | Misaligned OAM behavior | not measured | FAIL 1 † |
+| | OAM Corruption | not measured | FAIL 2 † |
+| **20** | **PPU Misc.** | | |
+| | t Register Quirks | not measured | **PASS** |
+| | Address $2004 behavior | not measured | **PASS (G)** † |
+| | INC $4014 | not measured | **PASS** † |
+| | Rendering Flag Behavior | not measured | **PASS** † |
+| | $2007 read w/ rendering | not measured | **PASS** † |
+| | $2004 Stress Test | not measured | FAIL 2 † |
+| | $2007 Stress Test | not measured | not measured |
+| **21** | **Advanced Background Evaluation** | | |
+| | Attributes As Tiles | not measured | **PASS** |
+| | Stale BG Shift Registers | not measured | FAIL 4 † |
+| | BG Serial In | not measured | FAIL 2 † |
+| | ALE + Read | not measured | FAIL 2 † |
+| | Hybrid Addresses | not measured | FAIL 2 † |
+| **22** | **Advanced Sprite Evaluation** | | |
+| | Sprites On Scanline 0 | not measured | **PASS (2)** † |
+| | Stale Sprite Shift Regs | not measured | FAIL 3 † |
+| | Frozen OAM2 Increment | not measured | FAIL 2 † |
+| | Misaligned OAM2 Address | not measured | FAIL 3 † |
+
+### What each failure needs
+
+Measured on the console as committed:
+
+- **Internal Data Bus, code 2.** The 2A03 has two data buses. Bit 5 of a
+  `$4015` read comes from the *internal* one, and a sample fetch that
+  collides with `$4015` changes only the *external* one. The console
+  has one register, `db`, for both; it needs a second. This row passed
+  earlier in the day and fails because of the change that made
+  `DMC DMA Bus Conflicts` pass — the cartridge caught the regression,
+  and it is recorded here rather than fixed, because fixing it would
+  have meant measuring everything again.
+
+Seen failing earlier (†), and what the cartridge's own description says
+each is about:
+
+- **PPU Register Open Bus, code 4, then 5.** Code 4 was the sprite
+  overflow flag standing when it should not, which the nine-bit Y
+  comparison was written to fix. Code 5, which will follow it, needs the
+  latch on the picture unit's data pins to fade within a second; here it
+  holds for ever.
+- **NMI Overlap BRK, NMI Overlap IRQ.** The exact cycle up to which an
+  NMI still takes over a BRK or an IRQ, measured a dot at a time across
+  32 offsets. The vector is now chosen a cycle later than when these
+  were seen failing.
+- **`$2002` flag timing.** The part reads its two sprite flags about two
+  dots later in the cycle than its vblank flag. Here all three are read
+  on the same dot.
+- **Misaligned OAM behavior, `$2004` Stress Test, Misaligned OAM2
+  Address, Frozen OAM2 Increment.** The evaluator when OAMADDR starts
+  between sprites, the exact byte `$2004` returns on each dot of
+  evaluation, and the second OAM's own address counter, which this
+  picture unit does not have as a counter at all.
+- **OAM Corruption.** Switching rendering off in mid-evaluation copies
+  one row of OAM over another on the part. Not modelled.
+- **Stale BG Shift Registers, BG Serial In, Stale Sprite Shift Regs.**
+  What the shift registers and sprite counters hold, and whether they
+  move, while rendering is off inside a frame. Here they stop when
+  rendering stops and the line's fetches simply do not happen.
+- **ALE + Read, Hybrid Addresses.** A `$2007` read or a `$2006` write
+  landing inside a background fetch changes the address of that fetch.
+  Here the raster's address and the processor's never mix.
+
+Not measured at all: `$2007 Stress Test` (the read buffer loaded from
+the raster's own fetch, which is not built, so it is expected to fail),
+`APU Register Activation`, `NMI Timing`, `NMI Suppression` and
+`NMI at VBlank end`.
+
+### What a passing test stands behind, and what is only quoted
+
+**Checked** — an unmarked `PASS` above would fail without it:
+
+- every undocumented opcode the cartridge tests, in every addressing
+  mode, including the four unstable stores and what a DMA in the cycle
+  before the write does to them;
+- open bus on the processor's side, the dummy reads and writes of the
+  indexed and read-modify-write instructions, and the B flag through an
+  IRQ the sound unit raises;
+- when the processor looks at its interrupt lines: after `CLI`, `SEI`,
+  `PLP` and `RTI`, and at the three polls of a branch;
+- sample DMA to the cycle: three cycles for a start and four for a
+  refill, the repeated read of `$2002`, `$2007`, `$4015` and `$4016`,
+  its overlap with sprite DMA, the bus conflict with the 2A03's own
+  registers, and the one-cycle fetch that is started and abandoned;
+- the length counters and their table, the frame counter's clocks in
+  both modes to the cycle, the sample channel's registers, rates and
+  reload, and the controllers' strobe and clock;
+- the picture unit's read buffer and register mirrors, the shared write
+  latch through `$2000`, sprite overflow with nine sprites and without,
+  and that pattern ROM is not writable.
+
+**Read, not checked** — a † `PASS`, so true of an earlier console:
+the frame counter's interrupt flag to the cycle, the vblank flag's dot
+at both ends, sprite zero hit's fourteen conditions, 8 x 16 sprites
+through a resize in mid-line, sprite DMA from a non-zero OAMADDR and
+`INC $4014`, `$2004`'s behaviour while the picture is drawn, and the
+palette's mirrors and greyscale.
+
+**Only quoted** from the NESdev wiki, and measured by nothing:
+
+- every sound the sound unit makes: the duty sequences, the triangle,
+  the noise register, the envelopes, the sweeps and the mixer. The
+  cartridge tests the sound unit as a timer and never as a sound;
+- which tile and which row an 8 x 16 sprite's lower half is fetched
+  from;
+- the sprite overflow *bug*. The cartridge checks only that nine sprites
+  set the flag and eight do not; the diagonal walk is held by this
+  repository's own
+  `the_overflow_flag_misses_and_invents_sprites_as_the_part_does`,
+  against the wiki's description;
+- the odd frame being a dot short, which
+  `the_vblank_flag_a_read_and_the_interrupt_race_on_one_dot` holds
+  against the same description;
+- `ANE` and `LXA` beyond operands that hide their constant, which is
+  `$EE` here.
+
+### What the cartridge found that nothing else had
+
+- **sixty-four sprites parked at Y = `$FF` were on lines 0 to 6.** The
+  evaluator compared eight bits, and 0 − 255 is 1. Nothing was drawn —
+  the tile was blank — but the sprite overflow flag went up on every
+  frame, and it was a failing *open bus* test, finding a bit set in
+  `$2002` that should not have been, that showed it. The demo never
+  looks at that flag.
+- **the frame counter restarted a cycle late.** The unit test written
+  for the sound unit from the wiki's numbers failed first, and the
+  cartridge's two frame counter tests then passed on the corrected
+  numbers.
+- **one fix broke another test, and the cartridge said so**: the
+  `Internal Data Bus` row above.
+
 ## What is not modelled
 
 The picture unit's own list is at the top of
 [`ip/video/ppu2c02/rtl/ppu2c02.v`](../../ip/video/ppu2c02/rtl/ppu2c02.v);
 the short version, and what the console adds to it:
 
-- **no sound.** There is no APU: no pulse channels, no triangle, no
-  noise, no sample playback, and no frame counter, so nothing raises the
-  IRQ a frame counter raises. `$4000`–`$4013` and `$4015` are decoded and
-  dropped. This was the last item on the list and it is the one that was
-  not reached; a console with a picture and no sound is honestly half a
-  console.
-- **no controllers.** `$4016` and `$4017` read as zero. The demo needs no
-  input, and a shift register that nothing tests is not worth shipping.
-- **no mapper.** NROM only: 16 KiB of program ROM, 8 KiB of pattern ROM,
-  fixed mirroring, no bank switching and no cartridge RAM. Most cartridges
-  are not NROM.
-- **8 x 8 sprites only.** `$2000` bit 5 is stored and ignored.
-- **the sprite overflow bug is not reproduced.** The flag goes up when a
-  ninth in-range sprite is found, which is what the flag is for; the real
-  evaluator also advances its byte index when it should not, so it both
-  misses overflows and invents them.
-- **no colour emphasis**, no odd-frame dot skip, no open bus, and no
-  `$2007` access to pattern or nametable memory while rendering.
+- **nothing listens to the sound.** [`apu2a03`](../../ip/audio/apu2a03)
+  is in the console and its `audio` output ends at `nes_console`'s port:
+  no top connects it to a pin, a DAC or a file. What is tested about it
+  is everything a *program* can observe — the frame counter's interrupt
+  to the cycle, the length counters, the sample channel's fetches — and
+  nothing a listener could. The waveforms are built from the same
+  documentation and no test has heard one. Its mixer is linear, which
+  the part's is not.
+- **no controller on a board.** The two controller ports exist and the
+  test cartridge is driven through one, but every top ties them to zero.
+- **no mapper.** NROM only: 16 or 32 KiB of program ROM, 8 KiB of
+  pattern ROM, fixed mirroring, no bank switching and no cartridge RAM.
+  Most cartridges are not NROM.
+- **one alignment, and no randomness at power on.** The processor's
+  access always completes on the last of its three dots, the sound clock
+  always starts on a get cycle, and memory starts as the simulator or
+  the FPGA leaves it. A real console differs from one switch-on to the
+  next in all three.
+- **the picture unit's deepest corners.** What a `$2007` or `$2006`
+  access does to a fetch already in flight, the stale contents of the
+  shift registers and of the second OAM when rendering is switched off
+  and on inside a line, OAM's decay and corruption, and the half-dot by
+  which `$2002` reads its sprite flags later than its vblank flag: none
+  of these is modelled, and the failing rows of the scoreboard below are
+  mostly these.
+- **the sample channel's second glitch**, the double fetch of a
+  one-byte sample on chips made after 1990; and **the twelve opcodes
+  that jam the processor**, which are NOPs here.
+- **no colour emphasis**, no warm-up period after power on, and the
+  latch on the picture unit's data pins does not fade.
 - **no composite video.** The output is a palette index per pixel, turned
   into RGB by a table written for this repository. A 2C02 has no colours
   in it; what a screen showed depended on the screen.
@@ -856,7 +1373,7 @@ the short version, and what the console adds to it:
 
 Proved here, by `cargo test`:
 
-- the manifest resolves `mos6502`, `ppu2c02`, `dvi_tx` and `vga_out` from
+- the manifest resolves `mos6502`, `ppu2c02`, `apu2a03`, `dvi_tx` and `vga_out` from
   `ip/` and builds, through `ip::resolve` and `ip::elaborate` and through
   `reticle build`, with four files of user HDL and with `video_timing`
   pulled in once for both video paths;
@@ -920,12 +1437,15 @@ Not proved:
 - **timing.** Nothing checks that the design closes at 126 MHz on the
   real part, and 126 MHz through a TMDS serialiser is the most demanding
   thing in this repository. It is entirely possible that it does not. The
-  Basys 3 build asks for far less — 100 MHz through logic 23 levels deep,
-  and no serialiser at all — but nothing checks that either.
-- **that a commercial game would run.** It would not, and that is not an
-  accident: there is no mapper, no sound, no controller and no 8 x 16
-  sprite, and every cartridge worth naming needs at least three of those.
-  This console runs the program in `sw/`.
+  Basys 3 build asks for less — 100 MHz, and no serialiser at all — but
+  through logic 31 levels deep where it was 23, and nothing checks that
+  either. The console's logic is only *enabled* one clock in nineteen or
+  twenty-four, so its long paths could be given several clocks; no
+  constraint here says so.
+- **that a commercial game would run.** None has been tried and none is
+  here to try. Most would not start: there is no mapper, and most
+  cartridges need one. This console runs the program in `sw/` and, in
+  simulation, one test cartridge.
 - **the whole picture through the whole chain in one simulation, on the
   DVI path.** `the_frame_comes_out_of_the_vga_pins` does exactly that for
   the VGA path, because VGA needs no clock at five times the pixel rate;
@@ -936,7 +1456,14 @@ Not proved:
   no transport behind it, nothing in `ip/usb/` that a host would open as
   a camera, and the rate arithmetic in the JPEG section above assumes a
   60 MHz clock that nothing has shown this design reaches.
-- **anything about sound**, because there is none.
+- **anything about how it sounds.** See above: the sound unit is tested
+  as a timer and an interrupt source and a taker of bus cycles, and not
+  as a source of sound.
+- **AccuracyCoin, in the gate.** The cartridge is not in the repository
+  and a run is hours of simulation, so `cargo test` does not run it. The
+  scoreboard above is a measurement made once, incompletely, by the
+  ignored test, and the gate holds only the small tests written from
+  what it taught.
 
 Building this found **two defects in Reticle**, both in the FPGA flow and
 both fixed, with a regression test each at the bottom of `tests/nes.rs`:
