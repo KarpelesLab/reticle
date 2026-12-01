@@ -76,6 +76,13 @@ module nes_console #(
     // One dot of the picture unit; the processor gets every third.
     input  wire        en,
 
+    // Two standard controllers, as the eight buttons of each: bit 0 is
+    // A, then B, Select, Start, Up, Down, Left and Right, which is the
+    // order the pad's shift register hands them over in. High is
+    // pressed.
+    input  wire [7:0]  pad1,
+    input  wire [7:0]  pad2,
+
     // The picture, one pixel per `en` while `vid_de` is high.
     output wire        vid_de,
     output wire [7:0]  vid_x,
@@ -242,9 +249,46 @@ module nes_console #(
         .dbg_line  (dbg_line)
     );
 
+    // -----------------------------------------------------------------
+    // The controllers
+    //
+    // A standard pad is an eight-bit parallel-in shift register. Bit 0
+    // of a write to $4016 is its strobe: while it is high the register
+    // keeps reloading from the buttons, so a read gives A over and
+    // over; once it is low each read of $4016 (or $4017, for the second
+    // pad) hands over one button and shifts, with ones coming in behind
+    // — which is why a ninth read gives a one.
+    // -----------------------------------------------------------------
+    reg        pad_strobe;
+    reg [7:0]  pad1_sr;
+    reg [7:0]  pad2_sr;
+
+    wire sel_pad1 = (cpu_addr == 16'h4016);
+    wire sel_pad2 = (cpu_addr == 16'h4017);
+    wire cpu_read = ~cpu_we & cpu_ready;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            pad_strobe <= 1'b0;
+            pad1_sr    <= 8'd0;
+            pad2_sr    <= 8'd0;
+        end else if (en) begin
+            if (cpu_write & sel_pad1) pad_strobe <= cpu_dout[0];
+            if (pad_strobe) begin
+                pad1_sr <= pad1;
+                pad2_sr <= pad2;
+            end else begin
+                if (cpu_read & sel_pad1) pad1_sr <= {1'b1, pad1_sr[7:1]};
+                if (cpu_read & sel_pad2) pad2_sr <= {1'b1, pad2_sr[7:1]};
+            end
+        end
+    end
+
     always @* begin
-        if (ppu_sel)      cpu_din = ppu_dout;
-        else              cpu_din = bus_q;
+        if (ppu_sel)       cpu_din = ppu_dout;
+        else if (sel_pad1) cpu_din = {7'd0, pad1_sr[0]};
+        else if (sel_pad2) cpu_din = {7'd0, pad2_sr[0]};
+        else               cpu_din = bus_q;
     end
 
     // -----------------------------------------------------------------

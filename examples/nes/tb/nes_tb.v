@@ -39,6 +39,9 @@ module nes_tb;
         .clk        (clk),
         .rst_n      (rst_n),
         .en         (1'b1),
+        // No controller is wired to this top: every button reads released.
+        .pad1       (8'd0),
+        .pad2       (8'd0),
         .vid_de     (vid_de),
         .vid_x      (vid_x),
         .vid_y      (vid_y),
