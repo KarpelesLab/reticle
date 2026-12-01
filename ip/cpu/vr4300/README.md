@@ -1,0 +1,379 @@
+# vr4300 — the Nintendo 64's processor, integer core and CP0
+
+The MIPS III integer instruction set in 64 bits, big-endian, with the
+NEC VR4300's system coprocessor: three privilege modes in their 32-bit
+and 64-bit address spaces, the 32-entry TLB, precise exceptions, the
+timer and five interrupt pins, NMI. It is the first package of the
+console [`docs/n64.md`](../../../docs/n64.md) plans.
+
+**There is no floating-point unit yet.** Every CP1 instruction raises
+Coprocessor Unusable whatever `Status.CU1` says. That is how a machine
+with no FPU behaves and it is not how an N64 behaves: nothing that uses
+`float` runs on this. The FPU is the next step, it is a separate one on
+purpose, and [the last section](#the-fpu-which-is-not-here) says what it
+has to be held to before it may be called done.
+
+It was written from the *VR4300 User's Manual* (NEC, U10504EJ7V0UM00,
+7th edition), from the n64brew wiki's VR4300 page, and from what public
+test ROMs record of real consoles. **No emulator's source and no other
+core's source was read.** One emulator was *run*: QEMU, as a black box,
+as a second opinion on what MIPS III says.
+
+## What is here
+
+```text
+ip/cpu/vr4300/
+  reticle.ip
+  rtl/vr4300.v           the core: decode, datapath, CP0, the state machine
+  rtl/vr4300_tlb.v       32 entries, compared at once, read at one address
+  rtl/vr4300_muldiv.v    HI, LO and the eight multiplies and divides
+tools/vr4300_model.py    the same machine as a program: the specification
+testdata/ip/vr4300_corpus.txt   what the model says 46 programs do
+tests/ip_vr4300.rs       the core held to the model, the model to hardware
+```
+
+## A multi-cycle machine, and what that costs
+
+The part is a five-stage pipeline. This is not: one instruction is in
+flight at a time, through at most five states.
+
+**Why.** What N64 software can observe of the pipeline is small and is
+all kept: a branch takes effect one instruction late, a link register
+and a branch target are counted from that delay slot, and an exception
+in the slot reports the branch. What it cannot observe — forwarding,
+stalls, which stage an exception was caught in — is where a pipeline's
+faults live, and a multi-cycle machine has none of it: an exception is
+precise because nothing else is in progress. For a first core whose
+purpose is to be *right*, held to a model instruction for instruction,
+that is the trade worth making.
+
+**What it costs is speed, and the cost is not small.** Clocks per
+instruction against a memory that answers at once, counted by
+`instructions_take_the_clocks_the_header_says`:
+
+| Instruction | Clocks |
+|---|---|
+| arithmetic, logic, shifts, branches, jumps, traps, CP0 moves, TLBR/WI/WR, ERET | 2 |
+| a load or store of a word or less | 3 |
+| a load or store of a doubleword (two bus transfers) | 4 |
+| TLBP | 3 |
+| anything through the TLB | +1 for each of the fetch and the data access |
+| MULT, MULTU | 8 |
+| DMULT, DMULTU | 11 |
+| DIV, DIVU | 35 |
+| DDIV, DDIVU | 67 |
+
+With three instructions in ten touching memory that is about **2.3
+clocks an instruction, 0.43 instructions a clock**, before the bus adds
+anything. (Over the test corpus it is 2.48 — but the corpus is a quarter
+exception handlers and TLB traffic, so that is a number about the corpus.)
+
+The part runs at 93.75 MHz and at best retires an instruction a cycle.
+To keep up with that best case this core would need about 215 MHz, which
+no Artix-7 gives. At the 68 MHz its routed estimate allows (the end of
+this page) it delivers about 30 million instructions a second, against
+the part's ceiling of 93.75 million. **How far the real console falls
+short of its own best case is not known here** — its caches miss into
+slow RDRAM, loads interlock, and MULT and DIV stall it for 5 and 37
+cycles (manual, table 3-12) — so how much slower than a console this
+core is has not been measured, and "a third to a half of its speed on
+processor-bound code" is the honest guess.
+
+What makes it faster, in order of what each buys:
+
+1. **Fetch during execute.** Reading the next instruction while the
+   current one executes makes the common case one clock. That is a
+   two-stage pipeline, it needs the bus to accept a fetch every cycle,
+   and it is the first thing to do when speed matters.
+2. **An instruction cache in front of the SDRAM**, which the console
+   needs anyway: the SDRAM answers in several cycles, not one.
+3. **A real pipeline.** The right time is after the FPU, the caches and
+   the test ROMs exist, so that it can be held to them.
+
+`Count` is not tied to any of this. It advances on `count_tick`, which
+the console pulses at 46.875 MHz — half the part's clock, as the manual
+has it (6.3.3) — whatever `clk` is. Software that measures time with
+Count therefore measures real time even on a slow core.
+
+## The bus
+
+One port, for instructions and data, since a multi-cycle core never
+wants both at once.
+
+| Signal | |
+|---|---|
+| `bus_addr[31:0]` | physical, always a multiple of four |
+| `bus_req` | held, with everything else, until an edge sees `bus_ready`; that edge is the transfer |
+| `bus_we`, `bus_be[3:0]`, `bus_wdata[31:0]` | a write; `bus_be[3]` enables bits 31:24, the byte at the lowest address |
+| `bus_rdata[31:0]` | a read is always a whole word |
+| `bus_fetch` | this transfer is an instruction fetch |
+| `irq[4:0]` | `Cause.IP6..IP2`, level sensitive, synchronous |
+| `nmi` | taken once per rising edge |
+| `count_tick` | one pulse per increment of Count |
+| `dbg_*` | the step completing on the next edge; for a testbench |
+
+A doubleword is two transfers, upper word first. A partial doubleword
+store (SDL, SDR) skips a transfer that would enable no byte. There is no
+bus error: a memory that cannot answer does not raise `bus_ready` and
+the core waits, as the console does on an access nothing decodes.
+
+## What is implemented
+
+**Every MIPS III integer instruction**: ADD ADDU SUB SUBU AND OR XOR NOR
+SLT SLTU and their immediate forms, LUI, the fourteen shifts, DADD DADDU
+DSUB DSUBU DADDI DADDIU, MULT MULTU DIV DIVU DMULT DMULTU DDIV DDIVU,
+MFHI MTHI MFLO MTLO, J JAL JR JALR, the twelve branches and their eight
+likely and four linking forms, the twelve traps, SYSCALL BREAK SYNC,
+LB LBU LH LHU LW LWU LD, LWL LWR LDL LDR, SB SH SW SD, SWL SWR SDL SDR,
+LL LLD SC SCD, CACHE (privileged, otherwise nothing: there is no cache),
+MFC0 DMFC0 MTC0 DMTC0, TLBR TLBWI TLBWR TLBP, ERET.
+
+**CP0**, each register as wide as what it can hold:
+
+| No. | Register | Writable bits | From |
+|---|---|---|---|
+| 0 | Index | `0x8000003F` | measured |
+| 1 | Random | none; counts down to Wired, then 31 | measured |
+| 2, 3 | EntryLo0, EntryLo1 | `0x3FFFFFFF`; a TLB entry keeps `0x03FFFFFE` and G as the AND of the two | measured |
+| 4 | Context | bits 63:23; BadVPN2 by exceptions | measured |
+| 5 | PageMask | `0x01FFE000`; an entry keeps one bit per pair, the upper | measured |
+| 6 | Wired | `0x3F`; a write sets Random to 31 one instruction later | measured |
+| 8 | BadVAddr | none | measured |
+| 9 | Count | all 32 | manual |
+| 10 | EntryHi | `0xC00000FFFFFFE0FF` | measured |
+| 11 | Compare | all 32; a write clears IP7 | manual |
+| 12 | Status | all but bit 19 | bit 19 measured; see below |
+| 13 | Cause | IP1:0 | manual |
+| 14, 30 | EPC, ErrorEPC | all 64 | measured |
+| 15 | PRId | none; reads `0x00000B22` | measured |
+| 16 | Config | `0x0F00800F`; reads `0x7006E463` at reset | measured |
+| 17 | LLAddr | all 32; DMFC0 does not sign-extend it | measured |
+| 18, 19 | WatchLo, WatchHi | `0xFFFFFFFB`, `0xF`; registers only | manual |
+| 20 | XContext | bits 63:33; R and BadVPN2 by exceptions | measured |
+| 26, 27 | PErr, CacheErr | `0xFF`, none | measured |
+| 28, 29 | TagLo, TagHi | `0x0FFFFFC0`, none | manual |
+| 7, 21–25, 31 | unused | read back the last value written to *any* CP0 register | measured |
+
+**Exceptions**: interrupt, TLB modification, TLB miss and invalid for
+loads, fetches and stores, address error, syscall, breakpoint, reserved
+instruction, coprocessor unusable, overflow, trap; the refill, XTLB
+refill and general vectors, normal and bootstrap; `Cause.BD` and the
+branch's address in EPC for a fault in a delay slot; EPC and BD left
+alone when EXL is already set; BadVAddr, Context, XContext and EntryHi
+on every address fault. NMI through the reset vector with ErrorEPC, and
+ERET by ERL or EXL.
+
+**Address spaces**: kernel, supervisor and user, each in 32-bit and
+64-bit addressing, as the manual's figures 5-4 to 5-7 draw them, with
+kuseg unmapped while ERL is set. 64-bit instructions are reserved in
+supervisor and user mode without that mode's X bit.
+
+## What is not done
+
+- **The FPU**, as above.
+- **Caches**, and so anything that depends on a stale one. CACHE is a
+  privileged no-op.
+- **Anything the pipeline shows**: the CP0 hazards (a read one
+  instruction after a write returns the old value on the part, the new
+  one here — one of them is measured, see Random below), the load
+  interlock, cycle counts. `Count` and `Random` therefore see
+  *instructions* where the part's see pipeline cycles; with
+  `COUNT_ON_STEP=0` Count is driven from outside instead.
+- **Bus errors, watch exceptions, reverse-endian mode, the soft-reset
+  pin, TLB shutdown** (`Status.TS` is never set; two entries matching is
+  resolved to the lower).
+- **CP2's loads and stores** (LWC2, LDC2, SWC2, SDC2) raise Reserved
+  Instruction. On the part they do *something* — n64-systemtest probes it
+  and calls its own findings unclear — and that is not built.
+
+## Where each behaviour came from
+
+A model and an RTL written by one reader share that reader's mistakes,
+so what matters is how much of the model rests on something else. Three
+kinds of fact, and the model's comments say which is which line by line.
+
+**Measured on consoles by somebody else.** n64-systemtest (MIT) is a
+test ROM whose source states, test by test, the value hardware returns.
+Its source was read as data — what the ROM expects — and the model is
+compared with it:
+
+- `vr4300_model.py selftest`, **762 values**, transcribed by hand:
+  DIV/DIVU/DDIV/DDIVU by zero and on overflow; SRA, SRL and SLL on
+  operands that are not sign-extended words; LWL, LWR, LDL, LDR at every
+  offset; every CP0 write mask in the table above; Random against Wired
+  at all 64 values of Wired; exception vectors, Cause, Status, EPC,
+  BadVAddr, Context, XContext and EntryHi for overflow, address errors
+  and TLB misses, in and out of delay slots; 34 addresses of the 64-bit
+  kernel map and 39 of the segment tables of the three modes; the 28
+  instructions that are or are not reserved in each mode and width;
+  PageMask and the entry registers through TLBWI and TLBR; JAL in the
+  delay slot of J; LL, SC and LLAddr; CP2's single latch.
+- `vr4300_model.py systemtest <checkout>`, **371 tests**: the whole of
+  the ROM's `arithmetic/nemu_port.rs`, read out of the checkout
+  mechanically and run. Not committed; `RETICLE_N64_SYSTEMTEST` names it.
+
+Three things in that list contradict the manual, and the part wins:
+
+- **SRA and SRAV shift all 64 bits** and sign-extend the low word of the
+  result, so `SRA` of `0x0123456789ABCDEF` by 16 is `0x00000000456789AB`
+  and not `0xFFFFFFFFFFFF89AB` (n64brew, and the ROM's shift tests).
+- **LWR only sign-extends when it loads bit 31**; at the other three
+  offsets the register's upper word is left as it was.
+- **A link is the delay slot's address plus four**, which is not the
+  instruction's address plus eight when the linking jump is itself in a
+  taken branch's delay slot: the ROM measures 44 where pc + 8 gives 20.
+
+**The manual, and corroborated nowhere else.** Status's reset value and
+its fields; that Cause's only writable bits are IP1:0; Compare clearing
+IP7; Count against Compare; the masks of WatchLo, WatchHi and TagLo;
+NMI's effect on Status and ErrorEPC; interrupt priority and masking; the
+TLB Modification exception; `kuseg` under ERL; the BEV vectors; which X
+bit selects the XTLB vector when they differ (the manual says the
+current mode's; the ROM only tries all three together).
+
+**QEMU's R4000, run as a black box.** `vr4300_model.py qemu` runs random
+programs on the model and on `qemu-system-mips64 -cpu R4000` and compares
+every register, HI, LO and the data page. 200 programs agreed. The
+programs keep to what MIPS III defines, so this checks the encodings,
+the arithmetic, branches and likely branches, delay slots, loads and
+stores, traps, overflow and address errors against an implementation
+nobody here wrote — and says nothing about anything the VR4300 does
+differently from an R4000. Broken on purpose (a remainder off by one;
+signed comparisons made unsigned) the comparison failed both times.
+
+**Chosen, because nothing said.** These are the claims that rest on the
+model alone:
+
+| Behaviour | What this does |
+|---|---|
+| ADD, ADDI, SUB on operands that are not sign-extended words | adds the low words; overflow is theirs |
+| MULTU, DIVU on such operands | zero-extends the low words |
+| MULT, DIV on such operands | MULT is 64 by 35 bits, DIV 32 by 35, as n64brew describes; n64brew also says DIV's quotient is wrong in an uncharacterised way when bits 63 and 31 of the divisor differ, and that case is simply the formula here |
+| Status bits 21 (TS) and 23 | writable. The manual calls TS read-only and 23 zero; the ROM's masking test only finds bit 19 fixed. Unresolved |
+| Random | compared with Wired as the instruction found it; moves once an instruction |
+| Random read *immediately* after a write to Wired | the old sequence, as measured — but that is the part's CP0 hazard, reproduced here for this one register by delaying the write's effect, not by modelling the hazard |
+| a PageMask with a gap in it | widens the match; the page is as large as the run of pairs set from the bottom |
+| two TLB entries matching | the lower index |
+| an interrupt and a fault on the same fetch | the interrupt |
+| DMFC0, DMTC0 outside kernel mode without the X bit | Reserved Instruction, like the other 64-bit instructions |
+| the latch behind the unused CP0 numbers, on DMTC0 | all 64 bits |
+| SC, SCD | do not clear the link bit; only ERET does |
+| a jump or branch in a delay slot | follows from the two program counters; measured for J, JAL, JR and JALR only |
+
+## What the tests would and would not catch
+
+`tests/ip_vr4300.rs`, on the compiled simulator.
+
+| Test | Catches | Does not catch |
+|---|---|---|
+| `the_core_runs_the_corpus_as_the_model_does` | any difference between the RTL and the model in what a step did: which address, which register, what value, exception or not — over 46 programs and 21 528 steps, then the registers, HI, LO, the program counter and every word written | anything both got wrong; anything no program does. The random programs do not reach user mode or the TLB; the directed ones do |
+| `…_on_a_bus_that_makes_it_wait` | a dependence on the bus answering at once | a memory that answers *wrongly* |
+| `a_broken_core_does_not_pass` | a harness that cannot fail: five faults, each the manual's reading of something the part does differently or an off-by-one, each caught by the case that exists for it | faults outside those five behaviours |
+| `instructions_take_the_clocks_the_header_says` | the table above drifting from the RTL | |
+| `count_follows_count_tick_when_it_is_not_counting_steps` | Count not being the number of ticks, or IP7 rising on the wrong one, in the build a console uses — every other test sets `COUNT_ON_STEP` | a tick lost during a multiply or a TLB search, which its program never does |
+| `the_committed_corpus_is_what_the_model_writes` | a model fix that leaves old vectors behind | |
+| `the_model_returns_what_consoles_returned` | the model drifting from the 762 measured values | a wrong transcription of one that happens to match the model |
+| `the_model_runs_n64_systemtests_arithmetic` | (opt-in) the same, 371 tests, not transcribed by hand | |
+| `the_model_agrees_with_qemus_r4000` | (opt-in) a misreading of MIPS III itself | anything VR4300-specific |
+| `an_extended_corpus_runs_too` | (opt-in) whatever a larger corpus reaches: 678 programs and 194 812 steps agreed | |
+
+The corpus is small on purpose (178 KB). `vr4300_model.py gen --random N
+--tlb M --seed S --out FILE` writes any size, `--trace` adds every step so
+that a failure names the first one that differs, and
+`RETICLE_VR4300_VECTORS=FILE` runs it.
+
+**Not verified at all:** anything on a part; the core inside a system
+(its only memory so far is a test's array); a real program — no compiler
+for MIPS is installed on the machine this was written on, so every
+instruction the core has run was assembled by the model's own assembler,
+whose encodings QEMU accepts; n64-systemtest's own ROM, which needs the
+FPU and the rest of the console before it can run.
+
+## Resources and timing
+
+`reticle fpga ip/cpu/vr4300/rtl/*.v --top vr4300 --device
+xc7a100t-fgg484 --speed-grade 2 --report`, measured:
+
+| | used | of the XC7A100T |
+|---|---|---|
+| LUT6 | 8 955, 12 levels deep at most | 63 400 (14%) |
+| flip-flops | 2 760 | 126 800 |
+| RAM32M (distributed RAM) | 38: 22 for the 32 x 64 register file, 16 for the TLB's entries | |
+| DSP48E1 | 3 | 240 |
+| CARRY4 | 247 | |
+| MUXF7, MUXF8 | 490, 38 | |
+| block RAM | none | 135 RAMB36 |
+
+Half the flip-flops are the TLB's match fields — 32 entries of 44 bits,
+all compared at once — and the three DSP blocks are the multiplier's
+24 x 8, 24 x 8 and 16 x 8 partial products. **Nothing here has been
+reduced.** The divider negates four 64-bit values on separate adders,
+there are two 64-bit barrel shifters where one would do, and the
+register file is read through two ports where a clocked read would let
+it be block RAM. A core that had to be small could be made noticeably
+smaller; this one was written to be checked.
+
+**Timing: 14.6 ns between registers, 68 MHz, and that figure needs its
+caveats.** It is the flow's own timing model (`--timing-driven`, fitted
+to Vivado's timer at grade 2) for the core behind a four-pin harness —
+its inputs out of a shift register, its registered outputs XORed to one
+pin, on pins R4, T1, U2 and U3, as the H.264 blocks were timed:
+
+```sh
+reticle fpga harness.v ip/cpu/vr4300/rtl/*.v --top vr4300_harness \
+    --device xc7a100t-fgg484 --speed-grade 2 --constraints harness.rcf \
+    --timing-driven --place-effort 1 --bitstream harness.bit
+```
+
+- It is at `--place-effort 1`, a tenth of the default, because the
+  machine was running seven other builds at a load average over 150; a
+  run at the default effort stopped before it had placed. A full-effort
+  placement is normally better. The placer's own estimate before routing
+  was 21.8 ns; routing brought the longest path to **14.58 ns**.
+- That is the figure the build printed after its first routing round
+  ("the longest 14.582 ns before, 14.576 ns after" moving cells on late
+  paths within their tiles), a round that ended with two routing nodes
+  still contested. It then routes again; that second round reached no
+  contested node, and **its closing report had not been printed when
+  this was written**, an hour and a quarter in. So this is a routed
+  estimate from a run that was not seen to end, and the worst paths'
+  names were never printed.
+- Nothing has been run on a part.
+
+So: on this estimate it reaches neither 93.75 MHz nor 75, and it should
+be re-timed at full effort before anything is planned around its clock.
+
+Where the long paths are, from the structure and not from a report: the
+TLB search (27 masked bits compared in 32 entries, a priority encode, a
+read of the matching entry and the frame select, into a register — which
+is why it has a state to itself), and EXEC (register file read, the
+64-bit adder or the shifter, the overflow and trap decisions, and the
+enables of everything an exception changes).
+
+## The FPU, which is not here
+
+CP1 is 32 registers of 64 bits with `Status.FR` choosing whether the odd
+ones exist on their own, FCR0 and FCR31 with its rounding mode, cause,
+enable and flag fields, add, subtract, multiply, divide, square root,
+absolute value, negate, the conversions between single, double, word and
+long with their four explicit roundings, the sixteen compares, and the
+branches on the condition bit.
+
+The arithmetic is IEEE 754 and a careful implementation gets it right.
+**What makes it the VR4300's is what it refuses to do**, and
+n64-systemtest's `cop1/mod.rs` states it from hardware in its opening
+comment: an underflow is only *performed* when FCSR's flush bit is set
+and neither the underflow nor the inexact exception is enabled, and is
+otherwise the **unimplemented operation** exception; a signalling NaN
+operand is unimplemented too; a quiet NaN is accepted but raises
+Invalid; every operation except MOV clears the cause bits first; and
+when a floating-point exception fires, `Cause.CE` is whatever the *next*
+instruction's coprocessor number is — which is the pipeline showing, and
+which a multi-cycle core has to imitate deliberately because it will not
+happen by itself.
+
+Those conditions are the whole difficulty and they are measured, not
+specified: that ROM has 5 800 lines of CP1 tests saying what hardware
+does, and a model of the FPU must agree with them before any RTL is
+written. An FPU that is merely IEEE-correct would pass a casual test
+and fail there; it should not be merged as done.

@@ -33,6 +33,8 @@ ip/
     armv4t/   reticle.ip  README.md  rtl/armv4t.v
     mos6502/  reticle.ip  rtl/mos6502.v
     rv32i/    reticle.ip  rtl/rv32i.v
+    vr4300/   reticle.ip  README.md  rtl/vr4300_tlb.v
+              rtl/vr4300_muldiv.v  rtl/vr4300.v
   crypto/
     chacha20/  reticle.ip  README.md  rtl/chacha20_qr.v
                rtl/chacha20_core.v  rtl/chacha20.v
@@ -159,6 +161,24 @@ It is distributed as part of the repository instead.
 | `sha256` | `sha256`, `sha256_core` | FIPS 180-4 SHA-256 over a byte stream, **padding included**: one round per cycle, 129 cycles a block, fixed latency for a given message length | — |
 | `chacha20` | `chacha20`, `chacha20_core`, `chacha20_qr` | RFC 8439 ChaCha20: the quarter round, the block function at one round per cycle (22 cycles a block), and the stream cipher over a 32-bit port, with a stop when the block counter runs out | — |
 | `inflate` | `inflate`, `inflate_window`, `inflate_adler` | RFC 1951 DEFLATE **decompressing**, with RFC 1950's zlib framing: all three block types, a 32 KiB sliding window in block RAM, a copy engine that stalls mid-match, and every malformed stream reported on a code | — |
+
+| `vr4300` | `vr4300`, `vr4300_tlb`, `vr4300_muldiv` | the Nintendo 64's processor, **integer core and CP0 only**: MIPS III in 64 bits, big-endian, multi-cycle on one request/ready bus, with the 32-entry TLB, three privilege modes in 32-bit and 64-bit addressing, precise exceptions, the timer and five interrupts. **No FPU yet**: every CP1 instruction is Coprocessor Unusable. Held instruction for instruction to `tools/vr4300_model.py`, which is held to 762 values measured on consoles | — |
+
+`vr4300` is the first package of a console that does not exist yet,
+[`docs/n64.md`](n64.md) is the plan for the rest, and
+[`ip/cpu/vr4300/README.md`](../ip/cpu/vr4300/README.md) is the page to
+read before using it: which behaviours were measured on real consoles by
+somebody else's test ROM, which are the manual's and corroborated by
+nothing, and the thirteen that are this core's own choice because
+nothing said. Like `ppu2c02` it is not in the footprint table below; on
+the XC7A100T-FGG484 it is 8 955 LUT6 twelve levels deep, 2 760
+flip-flops, 38 RAM32M of distributed RAM, three DSP48E1 and no block
+RAM, with a routed estimate of 14.6 ns (68 MHz) at speed grade 2 that
+the README hedges: low placement effort on a loaded machine, and a run
+not seen to finish. It is a
+multi-cycle machine at 2 clocks for most instructions and 3 for a load
+or store, which is well short of the part's speed, and its README says
+so with the arithmetic.
 
 `ppu2c02` is the block whose *subject* needs a statement rather than only
 its behaviour, so it has a page of its own,
