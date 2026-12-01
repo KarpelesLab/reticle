@@ -33,12 +33,17 @@
 //!
 //! **A test that never returns** would stop the whole run, so the
 //! harness gives each one [`HANG_FRAMES`] frames (or as many as
-//! `RETICLE_NES_ACCURACYCOIN_HANG` says). When one runs out it
-//! is recorded as `HANG`, the console's reset line is pulsed, every test
-//! up to and including that one is marked to be skipped — the program's
-//! own mechanism, `$FF` in the result byte, which is what its B button
-//! does — and Start is pressed again. A table with a `HANG` in it was
-//! therefore produced across a warm reset, and says so.
+//! `RETICLE_NES_ACCURACYCOIN_HANG` says) and records `HANG` when they
+//! run out. A test can also take the program somewhere it does not come
+//! back from — into its own reset routine, usually — and that is
+//! recorded as `CRASH`. Either way the console's reset line is pulsed,
+//! every test up to and including that one is marked to be skipped —
+//! the program's own mechanism, `$FF` in the result byte, which is what
+//! its B button does — and Start is pressed again. A table with a
+//! `HANG` or a `CRASH` in it was therefore produced across a warm
+//! reset, and says so. Each result is read as the program moves on to
+//! the next test, because the reset routine clears the page they are
+//! kept in.
 //!
 //! | Test | What it shows |
 //! |------|---------------|
@@ -49,7 +54,8 @@
 //! Set `RETICLE_NES_ACCURACYCOIN_ONLY` to run less than everything: a
 //! page number (`page:3`, counted from one as the screen counts them)
 //! runs that page, anything else is matched against the test names and
-//! the first test containing it is run alone.
+//! the test of that name — or failing that the first whose name contains
+//! it — is run alone.
 //!
 //! ```sh
 //! cargo test --all-features --test nes_accuracy -- --ignored --nocapture
@@ -514,6 +520,9 @@ enum Outcome {
     Fail(u8),
     /// Did not return inside [`HANG_FRAMES`].
     Hang,
+    /// Took the program out of the run: it ended up back in its reset
+    /// routine, or anywhere else that cleared `RunningAllTests`.
+    Crash,
     /// The program left its result byte at zero.
     NotRun,
 }
@@ -543,6 +552,7 @@ impl Outcome {
             Outcome::Pass(n) => format!("PASS (behaviour {})", code(n)),
             Outcome::Fail(n) => format!("FAIL {}", code(n)),
             Outcome::Hang => "HANG".to_owned(),
+            Outcome::Crash => "CRASH".to_owned(),
             Outcome::NotRun => "not run".to_owned(),
         }
     }
@@ -551,7 +561,12 @@ impl Outcome {
 /// Presses Start on the menu and waits for every test to have run.
 ///
 /// Returns each scored test's outcome by its index in `tests`, and how
-/// many warm resets it took to get past tests that never returned.
+/// many warm resets it took to get past tests that never returned or
+/// that took the program somewhere it did not come back from.
+///
+/// A result is read the moment the program moves on to the next test,
+/// not at the end: a test that crashes the program into its reset
+/// routine takes page four of RAM with it.
 fn run_everything(
     console: &mut Console<'_>,
     tests: &[Test],
@@ -566,23 +581,34 @@ fn run_everything(
         let mut tally = 0;
         let mut since = 0;
         let mut started = false;
-        let hung = loop {
+        // The test that stopped the run, and what to call it.
+        let stuck = loop {
             console.frame();
             let running = console.peek(RUNNING_ALL_TESTS) != 0;
             started |= running;
             if started && !running {
-                break None;
+                if tally == scored.len() {
+                    break None;
+                }
+                // The flag is cleared by the end of the run and by the
+                // reset routine, and this was not the end of the run.
+                break Some((tally.max(1) - 1, Outcome::Crash));
             }
-            let now = console.peek(ALL_TEST_TALLY);
-            if now == tally {
+            let now = usize::from(console.peek(ALL_TEST_TALLY)).min(scored.len());
+            if now == tally || !running {
                 since += 1;
             } else {
-                if now != 0 && usize::from(now) > settled {
+                // Tests `tally` to `now - 1`, counted from one, are done.
+                for at in (tally.max(1) - 1..now - 1).filter(|&at| at >= settled) {
+                    let index = scored[at];
+                    outcomes.insert(index, Outcome::of(console.peek(tests[index].result)));
+                }
+                if now > settled {
                     eprintln!(
                         "  frame {:>6}: {:>3} {}",
                         console.frames(),
                         now,
-                        tests[scored[usize::from(now) - 1]].name
+                        tests[scored[now - 1]].name
                     );
                 }
                 tally = now;
@@ -592,24 +618,29 @@ fn run_everything(
                 if !started || tally == 0 {
                     return Err("Start was pressed and no test began".to_owned());
                 }
-                break Some(usize::from(tally) - 1);
+                break Some((tally - 1, Outcome::Hang));
             }
         };
-        // Everything this pass ran is in RAM now.
-        let upto = hung.unwrap_or(scored.len());
-        for &index in &scored[settled..upto] {
-            outcomes.insert(index, Outcome::of(console.peek(tests[index].result)));
-        }
-        let Some(hung) = hung else {
+        let Some((at, what)) = stuck else {
+            // The last test has nothing after it to move on to.
+            if let Some(&index) = scored.last().filter(|_| settled < scored.len()) {
+                outcomes.insert(index, Outcome::of(console.peek(tests[index].result)));
+            }
             return Ok((outcomes, resets));
         };
-        outcomes.insert(scored[hung], Outcome::Hang);
+        if at < settled {
+            return Err(format!(
+                "the run stopped at `{}`, which was marked to be skipped",
+                tests[scored[at]].name
+            ));
+        }
+        outcomes.insert(scored[at], what);
         eprintln!(
-            "  `{}` did not return in {} frames: reset, and skipping it",
-            tests[scored[hung]].name,
-            hang_frames()
+            "  `{}`: {}; reset, and skipping it",
+            tests[scored[at]].name,
+            what.text()
         );
-        settled = hung + 1;
+        settled = at + 1;
         resets += 1;
         if settled == scored.len() {
             return Ok((outcomes, resets));
@@ -738,7 +769,12 @@ fn accuracycoin_scoreboard() {
                 let wanted = only.to_lowercase();
                 let index = tests
                     .iter()
-                    .position(|t| t.name.to_lowercase().contains(&wanted))
+                    .position(|t| t.name.to_lowercase() == wanted)
+                    .or_else(|| {
+                        tests
+                            .iter()
+                            .position(|t| t.name.to_lowercase().contains(&wanted))
+                    })
                     .unwrap_or_else(|| panic!("{ONLY_ENV}: no test is named like `{only}`"));
                 (vec![index], false)
             };
@@ -769,7 +805,7 @@ fn accuracycoin_scoreboard() {
     );
     if resets != 0 {
         println!(
-            "{resets} test(s) never returned; the table was finished across {resets} warm \
+            "{resets} test(s) hung or crashed; the table was finished across {resets} warm \
              reset(s), with the tests before each marked to be skipped"
         );
     }
