@@ -80,10 +80,14 @@ ip/
                  nine tables tools/aac_dec_model.py generates
     adpcm_ima/   reticle.ip  README.md  rtl/adpcm_step.v
                  rtl/adpcm_ima_enc.v  rtl/adpcm_ima_dec.v
+    audio_out/   reticle.ip  README.md  rtl/audio_rate.v
+                 rtl/audio_sdm.v  rtl/audio_out.v
   video/
     dvi_tx/      reticle.ip  rtl/tmds_encoder.v  rtl/video_timing.v
                  rtl/dvi_tx.v
     dvi_tx_pll/  reticle.ip  rtl/dvi_tx_pll.v
+    frame_scanout/  reticle.ip  README.md  rtl/ycbcr_rgb.v
+                    rtl/yuv420_rgb.v  rtl/frame_scanout.v
     mjpeg_enc/   reticle.ip  README.md  rtl/jpeg_fdct.v
                  rtl/jpeg_quant.v  rtl/jpeg_entropy.v  rtl/mjpeg_enc.v
     pattern_gen/ reticle.ip  README.md  rtl/pattern_gen.v
@@ -142,6 +146,8 @@ It is distributed as part of the repository instead.
 | `mjpeg_enc` | `mjpeg_enc`, `jpeg_fdct`, `jpeg_quant`, `jpeg_entropy` | baseline greyscale JPEG encoder: pixels in and a whole file out, `SOI` to `EOI` — the forward DCT of T.81 A.3.3, quantisation with the zig-zag of A.3.4, the entropy coder of F.1.2, and the markers around them, with the Huffman codes derived from the `DHT` the file carries. Whole files checked against ffmpeg's decoder | — |
 | `aac_dec` | `aac_dec`, `aac_parse`, `aac_huff`, `aac_dequant`, `aac_stereo`, `aac_tns`, `aac_synth`, `aac_pcm_out` | AAC-LC decoder: ADTS or raw access units to 16-bit PCM, mono or stereo up to 48 kHz, every tool of the profile (M/S, intensity, PNS, TNS, pulses, block switching, sine and KBD windows), on DSP slices and block RAM. Bit-exact with its own model, and within one LSB of ffmpeg's decoder, on streams ffmpeg's and faac's encoders made | — |
 | `adpcm_ima` | `adpcm_ima_enc`, `adpcm_ima_dec`, `adpcm_step` | IMA/DVI ADPCM encoder and decoder: four bits a sample at a fixed 4:1, the 89-step table shared, with the predictor and step index a WAV block header carries brought out | — |
+| `audio_out` | `audio_out`, `audio_rate`, `audio_sdm` | PCM output stage for `aac_dec`: samples paired (mono on both channels) into a block-RAM FIFO and played at 7.35 to 48 kHz from a fractional divider of the system clock that is exact in the long run, as I2S and as one-bit sigma-delta, with an underrun flag, the FIFO level and a played-sample count that is an A/V synchroniser's timebase; `ip/audio/audio_out/README.md` | `ram_wrapper` |
+| `frame_scanout` | `frame_scanout`, `ycbcr_rgb`, `yuv420_rgb` | the display's frame reader: a decoded 4:2:0 frame slot out of SDRAM through one `sdram_burst` port, a line ahead of the raster in tile-line bursts, the slot flipped in vertical blanking, cropping and centring, chroma replicated and converted to RGB by BT.709 or BT.601 in integers held to ffmpeg's within one, onto the pixel socket of `dvi_tx` and `vga_out`, across an explicit crossing between the SDRAM clock and the pixel clock; `ip/video/frame_scanout/README.md` | `sdram_burst`, `ram_wrapper`, `cdc_sync` |
 | `eth_mac_rgmii` | `eth_mac_rgmii` | gigabit Ethernet MAC over RGMII: the RMII MAC's frame logic an octet a cycle behind DDR IO, optional IO delays | `eth_mac_rmii` |
 | `usb_device_fs` | `usb_device_fs`, `usb_fs_rx`, `usb_fs_tx`, `usb_dev_core`, `usb_pkt_rx`, `usb_ctrl_ep`, `usb_bulk_ep` | USB full-speed device: NRZI, bit stuffing, SYNC and EOP, CRC5 and CRC16 checked, a control endpoint that enumerates, and a bulk endpoint pair with a byte interface | — |
 | `usb_device_fs_pll` | `usb_device_fs_pll` | `usb_device_fs` with its 48 MHz from the device's PLL and a 12 MHz board clock | `usb_device_fs` |

@@ -1,0 +1,76 @@
+# frame_scanout — the output stage the H.264 decoder had none of: it
+# reads the frame slot it is told to show out of SDRAM, a line ahead of
+# the raster, through one `sdram_burst` client port, replicates 4:2:0
+# chroma, converts limited-range Y'CbCr to full-range RGB and fills the
+# pixel socket `dvi_tx` and `vga_out` hand out.
+#
+# `frame_scanout` is the top; `ycbcr_rgb` is the colour conversion, whose
+# integer arithmetic README.md defines and the tests hold to ffmpeg's,
+# and `yuv420_rgb` is that conversion with the chroma upsampling on a
+# plain valid/ready pixel stream, for a display client that reads the
+# frame layout itself (a MIPI DSI one, for instance).
+# `frame_addr` comes from `sdram_burst`, the line buffers are
+# `ram_wrapper`'s `ram_sdp`, and the one synchroniser is `cdc_sync`.
+#
+# Two clocks: `clk` is the SDRAM controller's, `pix_clk` the raster's.
+# README.md, "The two clocks", lists every crossing.
+name frame_scanout
+version 0.1.0
+license MIT
+description "Frame reader for a display: a decoded 4:2:0 frame slot out of SDRAM in line-sized bursts, a tear-free slot flip in vertical blanking, cropping and centring, chroma replicated and converted to RGB by BT.709 or BT.601, onto the pixel interface of dvi_tx and vga_out"
+
+top frame_scanout
+target xc7
+target ecp5
+
+source rtl/ycbcr_rgb.v
+source rtl/yuv420_rgb.v
+source rtl/frame_scanout.v
+
+depends sdram_burst ^1.0.0
+depends ram_wrapper ^1.0.0
+depends cdc_sync ^1.0.0
+
+param H_ACTIVE int 1280 32..1984
+param V_ACTIVE int 720 8..2047
+param MATRIX int 1 0..1
+param BORDER int 0 0..16777215
+param TW int 40 1..62
+param TH int 23 1..63
+param BASE_ROW int 0 0..8191
+param XW int 11 6..11
+param YW int 10 4..11
+param LT_MAX int 41 2..63
+param CT_MAX int 21 2..32
+param LAW int 10 5..10
+param CAW int 9 5..9
+
+port clk in
+port rst_n in
+port enable in
+port slot in 5
+port pic_w in 11
+port pic_h in 11
+port crop_x in 11
+port crop_y in 11
+port flip out
+port disp_slot out 5
+port disp_on out
+port late out
+port cmd_valid out
+port cmd_ready in
+port cmd_we out
+port cmd_addr out 24
+port cmd_len out 4
+port rd_valid in
+port rd_data in 16
+port rd_last in
+port pix_clk in
+port pix_rst_n in
+port pix_en in
+port de in
+port x in 12
+port y in 12
+port r out 8
+port g out 8
+port b out 8
