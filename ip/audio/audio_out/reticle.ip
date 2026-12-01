@@ -1,0 +1,52 @@
+# audio_out — the output stage `aac_dec` had none of: a PCM sink that
+# pairs the decoder's samples, holds them in a FIFO and plays them at the
+# stream's own rate as I2S and as two one-bit sigma-delta pins.
+#
+# `audio_out` is the top. `audio_rate` is the sample clock — a fractional
+# divider of the system clock that is exact in the long run for all ten
+# AAC-LC rates — and `audio_sdm` the one-bit modulator; both are usable
+# alone. The FIFO's storage is `ram_wrapper`'s `ram_sdp`, reached through
+# the `depends` line, so that it is a block RAM.
+#
+# `samples_played` is the timebase of an audio-master A/V synchroniser:
+# README.md says what it counts and what it does not.
+name audio_out
+version 0.1.0
+license MIT
+description "PCM output stage: a sample FIFO played at 7.35 to 48 kHz from a fractional divider of the system clock, as I2S and as one-bit sigma-delta, with underrun, level and a played-sample count"
+
+top audio_out
+target ice40
+target ecp5
+target xc7
+
+source rtl/audio_rate.v
+source rtl/audio_sdm.v
+source rtl/audio_out.v
+
+depends ram_wrapper ^1.0.0
+
+param CLK_HZ int 100000000 12288000..400000000
+param DEPTH int 2048 2..65536
+param UNDERRUN_HOLD int 1 0..1
+param SD_DIV int 4 1..255
+param LEVEL_WIDTH int 12 2..17
+
+port clk in
+port rst_n in
+port cfg_sfi in 4
+port enable in
+port in_data in 16
+port in_right in
+port in_last in
+port in_valid in
+port in_ready out
+port i2s_bclk out
+port i2s_lrclk out
+port i2s_sdata out
+port sd_left out
+port sd_right out
+port sample_tick out
+port underrun out
+port level out LEVEL_WIDTH
+port samples_played out 32
