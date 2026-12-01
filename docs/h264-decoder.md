@@ -535,12 +535,14 @@ It is the golden reference of the hardware: the corpora in
 `testdata/ip/h264_*.txt` are its dumps. That is worth exactly as much as the
 model is right, so the model is held to ffmpeg, frame by frame:
 
-* **Checked:** every frame of every stream in `testdata/ip/h264/` (59
+* **Checked:** every frame of every stream in `testdata/ip/h264/` (61
   streams) decodes to the same bytes as ffmpeg's decoder: 6.1.1's for the
   first 42, 9.0.1's for the nine `i8_48x32_modes` and `high8_*` streams
   added for `h264_recon`'s High-profile tools and for the six added with
   the parser's CABAC, which that version also encoded, and for
-  `craft_dup_list` and `craft_reorder`, which were added
+  `craft_dup_list`, `craft_reorder`, `tall_32x1280` and `wide_720x32`, which were added
+  later (9.0.1 reproduces the 6.1.1 digests of the two older crafted
+  streams it was tried on, `craft_mmco_poc0` and `craft_pcm`). The `.md5`
   later (9.0.1 reproduces the 6.1.1 digests of the two older crafted
   streams it was tried on, `craft_mmco_poc0` and `craft_pcm`). The `.md5`
   beside each stream is the md5 of each cropped I420 frame ffmpeg wrote;
@@ -614,6 +616,7 @@ would. What each covers (the full tally is
 | `p_64x48_cip` | periodic intra refresh: intra macroblocks in P slices, constrained_intra_pred |
 | `crop_30x18`, `crop_50x38` | frame cropping, picture sizes that are not multiples of 16 |
 | `idr_32x32_gop3` | an IDR every three pictures, frame_num and POC restarting |
+| `tall_32x1280`, `wide_720x32` | the full-size dimensions one at a time: 80 macroblock rows, and 45 macroblock columns |
 | `p_32x32_dump` | the source of the P dump corpus |
 | `craft_pcm` | I_PCM alone, beside Intra_4x4, and inside P slices; deblocking across PCM edges |
 | `craft_mmco_poc0/1/2` | MMCO 1..6, long-term references, list modification idc 0/1/2 (with MaxPicNum wrap), frame_num wrapping, a non-reference picture; POC types 0, 1, 2 |

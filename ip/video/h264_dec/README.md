@@ -154,7 +154,8 @@ md5 of the frame ffmpeg's decoder wrote (`testdata/ip/h264/*.md5`, which
 | no_output_of_prior_pics_flag | `dpb_drops_what_an_idr_says_not_to_output`: 53 pictures dropped | **checked** against that model only: no stream sets the flag, so ffmpeg has not been asked |
 | handshakes are functions of registers | `dpb_handshakes_are_functions_of_registers` | **checked** on the timing graph |
 | a stream outside the scope is refused | `dec_reports_a_stream_it_cannot_decode`: CABAC gives `status[0]` and no frame | **checked** for CABAC only; see *Not done* for what is decoded wrongly instead |
-| 720x1280 | `dec_decodes_720x1280` (ignored; the stream is made by `tools/h264_streams.sh --hd`) | see *Full-size pictures* |
+| 80 macroblock rows, and 45 macroblock columns, in the 720x1280 frame layout | `dec_decodes_the_full_height_and_the_full_width`: `tall_32x1280` (2 x 80 macroblocks, I and P) and `wide_720x32` (45 x 2, I and two P) with `TW` 23 and `TH` 40, in the gate; `fault_tall_picture_in_the_landscape_layout`: the tall one fails in the default layout | **checked**, every frame against ffmpeg's |
+| 720x1280 whole | `dec_decodes_720x1280` (ignored; the stream is made by `tools/h264_streams.sh --hd`) | see *Full-size pictures* |
 | a reference read never overtakes its write in the real controller | — | **argued** from `sdram_burst`'s header, not measured: the memory in these tests is a model of the port |
 | Table A-1's MaxDpbMbs | — | **quoted** |
 
@@ -310,3 +311,121 @@ RETICLE_H264_HD=DIR cargo test --all-features --test ip_h264_dec dec_decodes_720
 RETICLE_H264_STREAMS=b_cavlc_64x48,high_cavlc_64x48 \
     cargo test --all-features --test ip_h264_dec dec_tries -- --ignored --nocapture
 ```
+
+## Resources
+
+`reticle fpga <files> --top <top> --device xc7a100t-fgg484 --speed-grade 2
+--report`, the default (`vivado`) memory mapping, measured on the mapped
+netlist:
+
+| | `h264_dpb` alone | `h264_dec`, everything | of the XC7A100T |
+|---|---|---|---|
+| LUT6 | 2 826 | 42 107 (66 %) | 63 400 |
+| flip-flops | 814 | 12 795 | 126 800 |
+| `CARRY4` | 173 | 3 457 | |
+| `MUXF7` / `MUXF8` | 33 / 10 | 1 308 / 254 | |
+| distributed RAM | 13 `RAM32M`, 2 `RAM32X1D` | 96 `RAM32M`, 10 `RAM32X1D`, 69 `RAM64M`, 3 `RAM64X1D` | |
+| block RAM | none | 21 `RAMB36E1`, 6 `RAMB18E1` | 135 `RAMB36` |
+| `DSP48E1` | none | 21 | 240 |
+| mapped logic depth | 10 | 10 | |
+
+`h264_dpb`'s logic is mostly comparators: the FrameNumWrap subtractor and
+its uses, the 32-bit order counts, the list's seventeen entries each
+loadable from three places. Its 16 x {16, 4, 32} bits of per-slot numbers
+and its 32 stored MMCOs are the distributed RAM. Most of the way from
+the 4 263 LUTs of the first version to this was two things: the list as seventeen registers
+instead of one 85-bit vector indexed by `5 * i` (which the flow builds
+as shifters over the whole vector), and the slots' numbers given one
+write port each so that they map to RAM and not to 832 flip-flops.
+
+Of the whole, `h264_recon` is some 24 000 LUTs, `h264_parse` 7 800,
+`h264_inter` 5 100, `h264_mvpred` 2 400 (their own READMEs), and
+`h264_dpb` 2 800.
+
+**The whole decoder needs more of the die than the flow loads by
+default.** Placed with four pins, the flow loads the fabric around those
+pins, which holds 3 000 carry sites, and refused: "the design needs 3462
+`carry` site(s) and the part has 3000". `--region 0,0,400,400
+--max-pips 90000000` loads the whole XC7A100T, which takes 5 GB.
+
+## Timing
+
+Target: 100 MHz. The figures are the flow's own model of Vivado's timer
+at speed grade 2 (`--timing-driven`), not Vivado's and not a part's.
+
+**`h264_dpb` alone: 8.36 ns routed**, one seed (the default), behind the
+four-pin harness `testdata/ip/h264_dpb_fpga.v` (its inputs shifted in,
+its outputs registered and XORed out, as the other H.264 blocks were
+timed), with the pins and the 10 ns clock of
+`testdata/ip/h264_dec_fpga.xdc`. The bitstream's 169 646 set bits all
+decode back, none unexplained, and the interconnect they select is
+exactly what the router chose. The first version was **10.24 ns and
+failed**: PicSizeInMbs was an 8 x 8 product straight into the
+MaxDpbFrames division's compare, and is a register now. The routed build
+was made one line before the final source (the `status[7]` term for
+weighted prediction was added after it), so the figure is for a design
+one lookup table different.
+
+```sh
+reticle fpga testdata/ip/h264_dpb_fpga.v ip/video/h264_dec/rtl/h264_dpb.v \
+    --top h264_dpb_fpga --device xc7a100t-fgg484 --speed-grade 2 --timing-driven \
+    --constraints testdata/ip/h264_dec_fpga.xdc --bitstream /tmp/dpb.bit
+```
+
+**The whole decoder: no routed figure, and it does not look like one
+that closes.** `testdata/ip/h264_dec_fpga.v` is `h264_dec` behind the same
+four pins:
+
+```sh
+reticle fpga testdata/ip/h264_dec_fpga.v ip/memory/sdram_burst/rtl/frame_addr.v \
+    ip/video/h264_parse/rtl/*.v ip/video/h264_inter/rtl/*.v \
+    ip/video/h264_recon/rtl/*.v ip/video/h264_dec/rtl/*.v \
+    --top h264_dec_fpga --device xc7a100t-fgg484 --speed-grade 2 --timing-driven \
+    --constraints testdata/ip/h264_dec_fpga.xdc --region 0,0,400,400 \
+    --max-pips 90000000 --bitstream /tmp/dec.bit
+```
+
+It maps and it places. The placer's own timing estimates in its rounds 1
+to 3 were 26.1, 23.3 and 25.0 ns against 10; for comparison
+`h264_dpb`'s placement estimate was 11.3 ns and it routed at 8.4, so a
+placement estimate overstates, but not by a factor of two and a half.
+The run had not routed when this was written — the machine was shared
+with several other builds, and it had taken an hour to get that far —
+so there is **no routed delay, no bitstream and no decode-back for the
+whole decoder**. Each stage but `h264_recon` has routed under 10 ns on
+its own (9.1 to 9.4, 6.7, 9.2 and 8.4 ns; their READMEs); `h264_recon`,
+which is more than half of the logic, has never been routed at all, and
+at two thirds of the part's lookup tables the whole has much less room
+than any of them had alone. The honest expectation is that the joined
+design **does not close at 100 MHz as it stands**, and that the first
+thing to do about it is to route `h264_recon` alone and read its latest
+paths, as was done eight times for the parser.
+
+## Full-size pictures
+
+The board's picture is 720x1280, 45 x 80 macroblocks.
+
+**Each dimension on its own, checked, in the gate.** With `TW` 23 and
+`TH` 40: `tall_32x1280` (2 x 80 macroblocks, an I and a P picture) and
+`wide_720x32` (45 x 2, an I and two P pictures) both match ffmpeg frame
+for frame, and the tall one fails in the default layout, as it must
+(frame 0 differs: rows past 736 land in the chroma planes). They also
+give the first cycle counts that are not dominated by picture overheads:
+**629 and 636 cycles a macroblock** over the whole run, end-of-stream
+wait included, with the memory answering in 12 cycles and never
+refusing. The budget at 720p30 and 100 MHz is 925. That is a model of
+the memory port and not `sdram_burst` with a display beside it, so it is
+a floor on what the decoder itself needs and not a claim about the
+system.
+
+**Both at once, 3 600 macroblocks a picture: not completed.**
+`dec_decodes_720x1280` runs `hd_720x1280` (an I and two P pictures over
+two references, Constrained Baseline, Level 3.1, made by
+`tools/h264_streams.sh --hd`). The
+event-driven simulator does about 7 000 cycles a second of this design on
+an idle machine, which makes it roughly half an hour; on the shared
+machine it had not shown its first frame after an hour and a half. What
+it would add to the two tests above is what needs both dimensions
+together: macroblock addresses past 255, the reference cache at full
+width and height at once, and every tile of the layout. Until it has
+run to the end, **720x1280 as a whole is not verified**.

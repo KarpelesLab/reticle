@@ -19,6 +19,7 @@
 //! | `md5_is_rfc_1321s` | the digest the comparison rests on |
 //! | `dec_decodes_streams_end_to_end` | a handful of small streams, every frame, in output order |
 //! | `dec_decodes_every_baseline_stream` (ignored: minutes) | every CAVLC I and P stream of the corpus, 29 |
+//! | `dec_decodes_the_full_height_and_the_full_width` | 80 macroblock rows and 45 macroblock columns, one at a time, in the 720x1280 frame layout |
 //! | `dec_decodes_720x1280`, `dec_decodes_1280x720` (ignored: an hour each, and the streams are not committed) | full-size pictures, portrait with `frame_addr` laid out for it |
 //! | `dec_tries_the_streams_named` (ignored) | nothing: it prints what the decoder makes of any stream |
 //! | `dec_keeps_output_order_with_*` | the bumping at two bounds, with every port and the display stalling |
@@ -895,6 +896,50 @@ fn dec_tries_the_streams_named() {
             Ok(d) => report(name, &d),
             Err(e) => println!("{e}"),
         }
+    }
+}
+
+/// The decoder's full-size dimensions one at a time, with `frame_addr`
+/// laid out for 720 x 1280 (`TW` 23, `TH` 40) in both of its users:
+/// `tall_32x1280` is 80 macroblock rows two macroblocks wide, an I and a
+/// P picture, and `wide_720x32` 45 macroblocks across, two rows high, an
+/// I and two P pictures over two references.
+///
+/// Would catch: a macroblock row, a sample row or a column counted in too
+/// few bits anywhere from the parser to the frame writer; `h264_recon`
+/// and `h264_inter` disagreeing about the layout (the P pictures read
+/// what the I picture wrote, at tile rows 1 to 39 and tile columns 1 to
+/// 22, in all four banks); and a plane's tiles running into the next
+/// plane's, which the default layout does to a picture taller than 736.
+/// Would not catch what needs both at once — 3 600 macroblocks, a
+/// macroblock address past 255 — which is `dec_decodes_720x1280`'s.
+#[test]
+fn dec_decodes_the_full_height_and_the_full_width() {
+    let design = design(&[], &[("TW", "23"), ("TH", "40")]);
+    let drive = Drive {
+        layout: PORTRAIT,
+        ..STEADY
+    };
+    for name in ["tall_32x1280", "wide_720x32"] {
+        match check_stream(&design, name, drive) {
+            Ok(d) => {
+                report(name, &d);
+                assert_eq!(d.status, 0, "{name}: status");
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// The tall stream with `frame_addr` left at its default layout, which
+/// is for a picture 736 lines tall at most: it must fail, or the test
+/// above would say nothing about the layout reaching both users.
+#[test]
+fn fault_tall_picture_in_the_landscape_layout() {
+    let design = design(&[], &[]);
+    match check_stream(&design, "tall_32x1280", STEADY) {
+        Ok(_) => panic!("tall_32x1280 decodes in a layout 736 lines tall"),
+        Err(e) => println!("the default layout: {e}"),
     }
 }
 

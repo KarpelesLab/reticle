@@ -133,6 +133,12 @@ enc crop_50x38        "$(rot 50x38)"   4 "keyint=60:qp=28:partitions=all:ref=2"
 enc p_64x48_cip       "$(rot 64x48)"   6 "keyint=4:intra-refresh=1:qp=30:partitions=all:constrained-intra=1"
 # Small enough to dump in full for the hardware corpora (testdata/ip/h264_*).
 enc p_32x32_dump      "$(rot 32x32)"   3 "keyint=60:qp=26:partitions=all:subme=9:ref=2"
+# The decoder's full-size dimensions one at a time, cheaply: 80 macroblock
+# rows two macroblocks wide, and 45 macroblocks across two rows high. The
+# whole decoder runs these (tests/ip_h264_dec.rs); a 720x1280 picture is an
+# hour of simulation. Made with ffmpeg 9.0.1.
+enc tall_32x1280      "$(rot 32x1280)" 2 "keyint=60:qp=28:partitions=all:ref=1"
+enc wide_720x32       "$(rot 720x32)"  3 "keyint=60:qp=28:partitions=all:ref=2"
 # A second IDR inside the stream (keyint=3), with frame_num restarting.
 enc idr_32x32_gop3    "$(rot 32x32)"   7 "keyint=3:min-keyint=1:scenecut=0:qp=28:partitions=all"
 
