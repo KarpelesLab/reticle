@@ -67,18 +67,26 @@
 //
 // The reference map
 //   `map_frames` is sixteen 4-bit frame indices, refIdxL0 0 in bits 3:0.
-//   At every `SLICE_HDR` this block stops taking tokens and raises
-//   `map_ready` until `map_valid`, then copies the table. The DPB logic
-//   therefore holds `map_valid` low until the table for the slice whose
-//   header is waiting is on the wires.
+//   At every `SLICE_QP` this block stops taking tokens and raises
+//   `map_ready` until `map_valid`, then copies the table. `SLICE_QP` and
+//   not `SLICE_HDR`, because the list is not known at the header: the
+//   reference list modification and the marking follow it in the
+//   stream, and `SLICE_QP` is the first token behind them
+//   (docs/h264-decoder.md §1.3). The DPB manager therefore holds
+//   `map_valid` low from a slice's `SLICE_HDR` until that slice's table
+//   is on the wires.
 //
 // Memory
 //   The sdram_burst client port of the contract, reads only. Addresses come
-//   from `h264_frame_addr_stub`, a placeholder for the SDRAM agent's
-//   `frame_addr` with the same ports. `rd_*` has no ready, so every word is
-//   taken as it arrives.
+//   from `frame_addr` of `ip/memory/sdram_burst`, the one implementation of
+//   the tiled layout, which `h264_recon` writes through too. `rd_*` has no
+//   ready, so every word is taken as it arrives.
 module h264_inter #(
     parameter integer FB    = 4,                     // frame index bits
+    // `frame_addr`'s luma tiles across and down, which every client of
+    // the frame layout must agree on: 40 x 23 is 1280 x 720.
+    parameter integer TW    = 40,
+    parameter integer TH    = 23,
     // 0: every lookup misses, so each window is fetched whole, word for
     // word: the same port traffic as no cache at all, for measuring.
     parameter integer CACHE = 1
@@ -116,7 +124,7 @@ module h264_inter #(
     input  wire        pred_ready
 );
     localparam [7:0] T_SPS_DIMS    = 8'h01;
-    localparam [7:0] T_SLICE_HDR   = 8'h02;
+    localparam [7:0] T_SLICE_QP    = 8'h03;
     localparam [7:0] T_SLICE_FIRST = 8'h06;
     localparam [7:0] T_MB_START    = 8'h10;
     localparam [7:0] T_MB_TYPE     = 8'h11;
@@ -246,7 +254,7 @@ module h264_inter #(
                         pic_w <= tok[18:12];
                         pic_h <= tok[6:0];
                     end
-                    T_SLICE_HDR:   c_state <= C_MAP;
+                    T_SLICE_QP:    c_state <= C_MAP;
                     T_SLICE_FIRST: if (tok[23:0] == 24'd0) c_flush_pend <= 1'b1;
                     T_MB_START: begin
                         c_mbx <= tok[18:12];
@@ -773,13 +781,18 @@ module h264_inter #(
     wire   cmd_load = (!cmd_valid || cmd_go) && (rq_n != 5'd0) &&
                       (pend_n + {4'd0, cmd_valid} < 5'd15);
     wire [23:0] h_addr;
-    h264_frame_addr_stub #(.FB(FB)) u_addr (
-        .frame(h_frame),
+    wire [4:0]  h_run;
+    frame_addr #(.TW(TW), .TH(TH)) u_addr (
+        .frame({{(5-FB){1'b0}}, h_frame}),
         .plane(h_plane),
         .x({h_xl, h_word, 1'b0}),
         .y(h_y),
-        .addr(h_addr)
+        .addr(h_addr),
+        .run(h_run)
     );
+    // A burst here is the lacking words of one line of one tile, so it is
+    // never longer than `run`.
+    wire unused_run = &{1'b0, h_run};
     always @(posedge clk) begin
         if (!rst_n) begin
             cmd_valid <= 1'b0;

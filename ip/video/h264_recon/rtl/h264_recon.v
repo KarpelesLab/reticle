@@ -37,7 +37,11 @@
 // `pic_done` pulses when the picture's last burst has been accepted.
 // Choosing the frame is the DPB manager's job, which is outside this.
 module h264_recon #(
-    parameter integer MAX_W_MBS = 80
+    parameter integer MAX_W_MBS = 80,
+    // `frame_addr`'s luma tiles across and down, which every client of
+    // the frame layout must agree on: 40 x 23 is 1280 x 720.
+    parameter integer TW = 40,
+    parameter integer TH = 23
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -278,7 +282,7 @@ module h264_recon #(
     // -----------------------------------------------------------------
     // Stage D
     // -----------------------------------------------------------------
-    h264_frame_wr writer (
+    h264_frame_wr #(.TW(TW), .TH(TH)) writer (
         .clk(clk), .rst_n(rst_n),
         .op_valid(op_valid), .op_data(op_data), .op_room(op_room),
         .cmd_valid(cmd_valid), .cmd_ready(cmd_ready), .cmd_we(cmd_we),

@@ -40,6 +40,10 @@ use reticle::verilog::{Dialect, ElabOptions, NoIncludes, elaborate, parse_source
 
 const RTL: &str = "ip/video/h264_inter/rtl";
 
+/// `sdram_burst`'s `frame_addr`, which `h264_inter` addresses SDRAM through,
+/// from the package's own directory.
+const FRAME_ADDR: &str = "../../../memory/sdram_burst/rtl/frame_addr.v";
+
 /// Elaborates the package's sources with `top` as the top.
 fn design(files: &[&str], top: &str, params: &[(&str, &str)]) -> Design {
     let mut map = SourceMap::new();
@@ -881,26 +885,24 @@ fn predict_mb(frames: &[Frame], mbx: usize, mby: usize, mv: &[Vec3; 16]) -> Vec<
 // SDRAM behind the burst port
 // ---------------------------------------------------------------------------
 
-/// `h264_frame_addr_stub`'s mapping: the word holding samples (x, x+1),
-/// x even, of row y of a plane of frame `frame`.
-fn stub_addr(frame: usize, plane: usize, x: usize, y: usize) -> usize {
-    let f = frame & 7;
-    if plane == 0 {
-        (f << 21)
-            | (((y >> 5) & 31) << 15)
-            | (((x >> 5) & 63) << 9)
-            | ((y & 31) << 4)
-            | ((x & 31) >> 1)
-    } else {
-        let cr = plane >> 1;
-        (f << 21)
-            | (1 << 20)
-            | (cr << 19)
-            | (((y >> 5) & 15) << 14)
-            | (((x >> 5) & 31) << 9)
-            | ((y & 31) << 4)
-            | ((x & 31) >> 1)
-    }
+/// `sdram_burst`'s `frame_addr` at its defaults (1280x720: 40 x 23 luma
+/// tiles), written again from `ip/memory/sdram_burst/README.md`, "The frame
+/// layout": the word holding samples (x, x+1), x even, of row y of a plane
+/// of frame `frame`. Tile (tx, ty) is in bank (tx + 2 ty) mod 4, at row
+/// frame * 350 + plane base + ty * tiles-across/4 + tx / 4, and the word
+/// inside the tile is (y % 32) * 16 + (x % 32) / 2.
+fn frame_word(frame: usize, plane: usize, x: usize, y: usize) -> usize {
+    let (tx, ty) = (x >> 5, y >> 5);
+    let (luma_rows, chroma_rows) = (23 * 10, 12 * 5);
+    let frame_rows = luma_rows + 2 * chroma_rows;
+    let (base, across) = match plane {
+        0 => (0, 10),
+        1 => (luma_rows, 5),
+        _ => (luma_rows + chroma_rows, 5),
+    };
+    let row = frame * frame_rows + base + ty * across + (tx >> 2);
+    let bank = (tx + 2 * ty) & 3;
+    (row << 11) | (bank << 9) | ((y & 31) << 4) | ((x & 31) >> 1)
 }
 
 /// A behavioural SDRAM: a sparse word store, commands accepted with random
@@ -936,7 +938,7 @@ impl Sdram {
             for y in 0..h {
                 for x in (0..w).step_by(2) {
                     let v = u16::from(px[y * w + x]) | (u16::from(px[y * w + x + 1]) << 8);
-                    self.words.insert(stub_addr(slot, p, x, y), v);
+                    self.words.insert(frame_word(slot, p, x, y), v);
                 }
             }
         }
@@ -1202,11 +1204,7 @@ fn map_word(map: &[usize]) -> u64 {
 }
 
 fn inter_design() -> Design {
-    design(
-        &["h264_frame_addr_stub.v", "h264_inter.v"],
-        "h264_inter",
-        &[],
-    )
+    design(&[FRAME_ADDR, "h264_inter.v"], "h264_inter", &[])
 }
 
 /// `h264_inter` against the model over random pictures and vectors.
@@ -1262,6 +1260,8 @@ fn inter_matches_the_model_on_random_vectors() {
             }
             tokens.push(tok::make(tok::SLICE_HDR, 0));
             tokens.push(tok::make(tok::SLICE_FIRST, 0));
+            // Where `h264_inter` takes the slice's reference map.
+            tokens.push(tok::make(tok::SLICE_QP, 0));
             for mby in 0..hm {
                 for mbx in 0..wm {
                     if rng.chance(10) {
@@ -1505,6 +1505,7 @@ fn dump_stream(
         maps.push(map_word(&map));
         tokens.push(tok::make(tok::SLICE_HDR, 0));
         tokens.push(tok::make(tok::SLICE_FIRST, 0));
+        tokens.push(tok::make(tok::SLICE_QP, 0));
         for mb in pic.mbs.iter().take(limit) {
             let refs: [u32; 16] = std::array::from_fn(|i| mb.mv[i].0);
             let mvs: [(i64, i64); 16] = std::array::from_fn(|i| (mb.mv[i].1, mb.mv[i].2));
@@ -1519,7 +1520,7 @@ fn dump_stream(
 }
 
 /// The decoded pictures of a dump in their SDRAM slots: all of them, or
-/// only those picture `only` refers to (the stub has eight slots, and a
+/// only those picture `only` refers to (the test uses eight slots, and a
 /// long dump would put two pictures in one).
 fn dump_memory(d: &Dump, mem: &mut Sdram, only: Option<usize>) {
     let wanted: Vec<usize> = match only {
@@ -1875,7 +1876,7 @@ fn inter_traffic_on_real_streams() {
     names.sort();
     let with_cache = inter_design();
     let without_cache = design(
-        &["h264_frame_addr_stub.v", "h264_inter.v"],
+        &[FRAME_ADDR, "h264_inter.v"],
         "h264_inter",
         &[("CACHE", "0")],
     );
@@ -2159,11 +2160,7 @@ fn handshakes_are_functions_of_registers() {
         );
     }
     for port in ["tok_ready", "map_ready", "cmd_valid", "pred_valid"] {
-        let inputs = combinational_inputs(
-            &["h264_frame_addr_stub.v", "h264_inter.v"],
-            "h264_inter",
-            port,
-        );
+        let inputs = combinational_inputs(&[FRAME_ADDR, "h264_inter.v"], "h264_inter", port);
         assert!(
             inputs.is_empty(),
             "h264_inter: `{port}` depends combinationally on {inputs:?}"

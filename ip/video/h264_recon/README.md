@@ -236,6 +236,7 @@ depends on it): 32x32 tiles, one SDRAM row each, the four tiles of any
 | `tok_valid`, `tok_ready`, `tok[31:0]` | the token stream, `docs/h264-decoder.md` §1 |
 | `pred_valid`, `pred_ready`, `pred_data[31:0]` | inter prediction from `h264_inter`: per inter macroblock, luma 16 rows of 4 words, Cb 8 rows of 2, Cr 8 rows of 2; four samples a word, the first lowest |
 | `frame_idx[3:0]` | the frame buffer the next picture is written to, sampled with its `SLICE_FIRST` 0; `frame_addr`'s `frame` (16 of its 23 at 720p) |
+| parameters `TW`, `TH` | `frame_addr`'s luma tiles across and down, handed to it: 40 and 23 (1280x720) by default, 23 and 40 for 720x1280. `h264_inter` must be given the same |
 | `pic_done` | one cycle, when a picture's last burst has been accepted |
 | `cmd_*`, `wr_*`, `rd_*` | one `sdram_burst` client port; only writes are made |
 
@@ -423,10 +424,16 @@ dumps alone.
 
 ## Not done
 
-- **Reference pictures are compared by ref_idx** for bS 1, which is the same
-  thing within a slice whose list names no picture twice. A list that names
-  a picture twice, or two slices of one picture with different lists, needs
-  the picture each index names, which the DPB manager has.
+- ~~Reference pictures are compared by ref_idx for bS 1.~~ **Done, outside
+  this package**: in the joined decoder `h264_dpb` hands this block each
+  `MV` with the frame slot its reference index names in the refIdx field
+  (docs/h264-decoder.md, `out_tok_pic`), so `h264_tokin`'s comparison of
+  that field is a comparison of pictures, within a slice and across the
+  slices of a picture, with no change here. `craft_dup_list` is the
+  stream that tells the two apart, and `tests/ip_h264_dec.rs` fails on it
+  when the indices are passed instead. Fed tokens straight from
+  `h264_mvpred`, as this package's own tests do, the field is still the
+  index.
 - **The QPC of a neighbouring macroblock** is computed with the current
   slice's chroma offsets. Two slices of one picture with different
   `chroma_qp_index_offset`s (different PPSs) would differ.

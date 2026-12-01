@@ -7,7 +7,6 @@ Inter prediction for the H.264 decoder: the motion vectors of clause
 |---|---|
 | `h264_mvpred` | in the token stream between `h264_parse` and `h264_recon`: turns `MVD` into final `MV` tokens, P_Skip included |
 | `h264_inter` | the package's `top`: watches the same stream, fetches reference samples from SDRAM through a cache, and sends each P macroblock's prediction to `h264_recon` |
-| `h264_frame_addr_stub` | the tiled frame layout's address, until `ip/memory/sdram_burst`'s `frame_addr` lands |
 
 Everything here was written from ITU-T H.264 (06/2026), clauses 6.4.8 to
 6.4.13 and 8.4, and from nothing else: no decoder's source was read.
@@ -123,17 +122,29 @@ Why it is this shape, and why it is not larger, is the measurement below.
 ### The reference map and the memory port
 
 `map_frames` is sixteen 4-bit frame indices, refIdxL0 0 in bits 3:0. After
-each `SLICE_HDR` this block raises `map_ready` and takes no token until
-`map_valid`; the DPB logic therefore holds `map_valid` low until the table
-for that slice is on the wires.
+each `SLICE_QP` this block raises `map_ready` and takes no token until
+`map_valid`; `h264_dpb` (`ip/video/h264_dec`) holds `map_valid` low from a
+slice's `SLICE_HDR` until that slice's table is on the wires.
+
+**It waited at `SLICE_HDR` until the decoder was joined, and that was a
+deadlock.** The list a slice's indices name is not known at its header:
+the list modification (`RPLM`) and, for the picture order count,
+`SLICE_POC` and `SLICE_REF` come after it. A manager cannot answer with
+a map built from tokens this block will not let through until it has the
+map. Every test here supplied the map from outside, so none could see it.
+`SLICE_QP` is the first token after everything the list depends on
+(docs/h264-decoder.md §1.3).
 
 The `sdram_burst` client port reads only; `cmd_*` come from registers.
 `rd_*` has no ready, and none is needed: every word is written into the
-cache as it arrives. `h264_frame_addr_stub` is a placeholder for
-`frame_addr` with the same idea of ports — frame, plane, sample column and
-row in, word address out — so swapping in the real one is changing an
-instance. Its layout (eight frames of 2^21 words, no bank swizzle) is only
-what the test bench's memory model mirrors.
+cache as it arrives. Addresses come from `frame_addr` of
+`ip/memory/sdram_burst`, the one implementation of the tiled layout, with
+this block's `TW` and `TH` handed to it — the same two `h264_recon` must
+be given, or one reads where the other did not write. It replaced
+`h264_frame_addr_stub`, a placeholder with its own layout (eight frames of
+2^21 words, no bank swizzle); the swap was the instance, a `run` output
+left unused, and the test bench's memory model, which now mirrors the
+real layout.
 
 **Integration.** `h264_inter` and `h264_recon` both take the stream behind
 `h264_mvpred`; a token moves when both are ready. That is deadlock-free if
@@ -293,7 +304,9 @@ and checked against ffmpeg's decoded pictures.
 
 What none of this covers: B slices, which are not implemented; anything
 about a real SDRAM controller, since the memory here is a behavioural
-model of the contract's port; and the board.
+model of the contract's port; and the board. Reading back what
+`h264_recon` actually wrote, with the map `h264_dpb` actually made, is
+`tests/ip_h264_dec.rs`.
 
 ## What is not done
 
@@ -301,9 +314,9 @@ model of the contract's port; and the board.
   (8.4.1.2), which needs the co-located picture's vectors.
 - **Weighted prediction** (8.4.2.3.2): Baseline forbids it. Main allows it
   in P slices, and it is a multiply and a shift after this datapath.
-- **`frame_addr`.** `h264_frame_addr_stub` stands in for the SDRAM agent's
-  module; swapping it is one instance. Its eight frame slots are the
-  stub's, not a limit of this block, which carries 4-bit frame indices.
+- **The cache's tags hold a row's high bits in six**, `y[10:5]` for luma:
+  rows to 2047, so a picture 1280 lines tall is inside it. Checked by
+  reading `tagof`, and by the 720x1280 run of `tests/ip_h264_dec.rs`.
 - **The worst case** above: nothing here bounds the time of a picture of
   unrelated 4x4 vectors.
 - The per-picture flush costs 3 072 cycles, under one a macroblock at

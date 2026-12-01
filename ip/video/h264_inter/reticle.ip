@@ -6,7 +6,7 @@
 # Written from ITU-T H.264 (06/2026) and nothing else. `README.md` says
 # what is checked bit for bit and against what, what the reference cache
 # saves on real 720p streams, and what is not done yet (B slices, weighted
-# prediction, the SDRAM agent's `frame_addr`).
+# prediction).
 #
 # `h264_mvpred` is the other block of the package; it has no SDRAM and
 # sits between `h264_parse` and `h264_recon`. Its ports are in its own
@@ -19,9 +19,13 @@ description "H.264 inter prediction: motion vector prediction in the token strea
 top h264_inter
 target xc7
 
-source rtl/h264_frame_addr_stub.v
+depends sdram_burst ^1.0.0
+
 source rtl/h264_inter.v
 source rtl/h264_mvpred.v
+
+param TW int 40 1..64
+param TH int 23 1..64
 
 port clk in
 port rst_n in

@@ -20,7 +20,11 @@
 // Where a sample goes
 //   `frame_addr` of `ip/memory/sdram_burst` maps (frame, plane, x, y) to
 //   the word address, as every client of the frame layout does.
-module h264_frame_wr (
+module h264_frame_wr #(
+    // `frame_addr`'s luma tiles across and down: 40 x 23 is 1280 x 720.
+    parameter integer TW = 40,
+    parameter integer TH = 23
+) (
     input  wire        clk,
     input  wire        rst_n,
 
@@ -89,7 +93,7 @@ module h264_frame_wr (
 
     wire [23:0] head_addr;
     wire [4:0]  head_run;
-    frame_addr where (
+    frame_addr #(.TW(TW), .TH(TH)) where (
         .frame({1'b0, q_head[31:28]}),
         .plane(q_head[27:26]),
         .x(q_head[14:4]),

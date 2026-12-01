@@ -29,6 +29,9 @@ source rtl/h264_tokin.v
 source rtl/h264_frame_wr.v
 source rtl/h264_recon.v
 
+param TW int 40 1..64
+param TH int 23 1..64
+
 port clk in
 port rst_n in
 port tok_valid in
