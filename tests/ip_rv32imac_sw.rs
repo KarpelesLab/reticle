@@ -10,12 +10,14 @@
 //! |------|----------------|
 //! | `arch_i`, `arch_m`, `arch_c`, `arch_zifencei`, `arch_privilege` | every test of that suite of `riscv-arch-test` 2.7.4 that this toolchain can assemble, run on the core, leaves the signature **the suite ships** for it — produced upstream by the Sail model or Spike, so independent of anything written here |
 //! | `arch_a` | the nine AMO tests of release 3.9.1, which ships no signatures: the expected ones come from `tools/rv32imac_model.py`, so this one is **not** independent of the model layer and says so when it runs |
-//! | `compiled_c_runs` | four C programs (`tests/rv32imac_bench/c/`), compiled for RV32IMAC and for plain RV32I and run on the matching core, print exactly what the same sources print when built for the host — a third opinion that involves neither the model nor the suite |
-//! | `the_soc_example_runs_on_this_core` | `examples/soc`'s top level with its `rv32i` instance swapped for this core prints the example's line on its serial wire |
-//! | `instructions_per_clock` (`#[ignore]`) | prints retirements over clocks for each program and each branch predictor; the README's figures |
+//! | `compiled_c_runs` | four C programs (`tests/rv32imac_bench/c/`), compiled for RV32IMAC and for plain RV32I and run on the matching core, print exactly what the same sources print when built for the host — a third opinion that involves neither the model nor the suite. (`divide` for RV32I is left to the measurement below: without M it is mostly libgcc, and long.) |
+//! | `the_model_runs_the_compiled_c` | the model, given the binaries of two of those programs, prints the same: the model held to compiled C with no hardware in the loop |
+//! | `the_soc_example_runs_on_this_core` | `examples/soc`'s top level with its `rv32i` instance swapped for this core prints the example's line on its serial wire — and does not without the one further edit the test describes |
+//! | `instructions_per_clock` (`#[ignore]`) | prints retirements over clocks for each program, branch predictor and multiplier; the README's figures |
 //!
-//! The suite is other people's work under BSD-3-Clause and Apache-2.0
-//! (`COPYING.*` in it, and an SPDX line in every test) and is never
+//! The suite is other people's work — every test run here says
+//! BSD-3-Clause in its SPDX line, and the release carries `COPYING.BSD`,
+//! `COPYING.APACHE` and `COPYING.CC` — and is never
 //! committed: `tools/riscv_arch_fetch.sh` puts it in the per-user cache,
 //! or `RETICLE_RISCV_ARCH_TEST_OLD` / `RETICLE_RISCV_ARCH_TEST` name an
 //! unpacked copy — the directory holding `riscv-test-suite/`. Without

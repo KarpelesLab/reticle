@@ -69,12 +69,13 @@
 //     8   environment call from U mode     0
 //     11  environment call from M mode     0
 //
-//   Interrupts are `irq_external`, `irq_timer` and `irq_software`, which
-//   are `mip` bits 11, 7 and 3, taken in that order with causes
-//   0x8000000B, 0x80000007 and 0x80000003 when `mie` enables them and
-//   either the hart is in U mode or `mstatus.MIE` is set. One is taken on
-//   the first instruction to arrive in M after it becomes pending and
-//   enabled: `mepc` is that instruction, which has not run.
+//   Interrupts are `irq_external`, `irq_software` and `irq_timer`, which
+//   are `mip` bits 11, 3 and 7 with causes 0x8000000B, 0x80000003 and
+//   0x80000007, and that is their order of priority, as the privileged
+//   manual has it: external, then software, then timer. One is taken when
+//   `mie` enables it and either the hart is in U mode or `mstatus.MIE` is
+//   set, on the first instruction to arrive in M after that: `mepc` is
+//   that instruction, which has not run.
 //
 //   WFI stops in M until an interrupt is pending in `mip & mie`, whether
 //   or not it is enabled globally, and then retires. LR.W takes a
