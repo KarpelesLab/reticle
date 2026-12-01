@@ -1,0 +1,75 @@
+# rv32imac: RV32IMAC_Zicsr_Zifencei with machine and user modes in a
+# five-stage pipeline, with the request/ready memory handshake and the
+# `irq_*` / `dbg_*` ports of `rv32i`, so it sits on the same bus. Every
+# extension is a parameter, so a small build does not pay for A, C, user
+# mode or the divider. README.md says what was checked against what.
+name rv32imac
+version 0.1.0
+license MIT
+description "Pipelined RV32IMAC_Zicsr_Zifencei core, M and U modes, precise traps, forwarding, branch prediction, RVFI trace; checked against an instruction-set model, the official architecture tests and compiled C"
+
+top rv32imac
+target ice40
+target ecp5
+target xc7
+
+source rtl/rv32imac_expand.v
+source rtl/rv32imac_muldiv.v
+source rtl/rv32imac.v
+
+param RESET_VECTOR bits 32'h00000000
+param EXT_M int 1 0..1
+param DIVIDER int 1 0..1
+param MUL_FAST int 1 0..1
+param EXT_A int 1 0..1
+param EXT_C int 1 0..1
+param EXT_U int 1 0..1
+param BRANCH_PRED int 2 0..2
+param BHT_BITS int 6 1..10
+param RVFI int 0 0..1
+
+port clk in
+port rst_n in
+port imem_addr out 32
+port imem_req out
+port imem_ready in
+port imem_rdata in 32
+port dmem_addr out 32
+port dmem_req out
+port dmem_we out
+port dmem_be out 4
+port dmem_wdata out 32
+port dmem_ready in
+port dmem_rdata in 32
+port irq_timer in
+port irq_software in
+port irq_external in
+port dbg_pc out 32
+port dbg_retire out
+port dbg_trap out
+port sleep out
+port rvfi_valid out
+port rvfi_order out 64
+port rvfi_insn out 32
+port rvfi_trap out
+port rvfi_halt out
+port rvfi_intr out
+port rvfi_mode out 2
+port rvfi_ixl out 2
+port rvfi_rs1_addr out 5
+port rvfi_rs2_addr out 5
+port rvfi_rs1_rdata out 32
+port rvfi_rs2_rdata out 32
+port rvfi_rd_addr out 5
+port rvfi_rd_wdata out 32
+port rvfi_pc_rdata out 32
+port rvfi_pc_wdata out 32
+port rvfi_mem_addr out 32
+port rvfi_mem_rmask out 4
+port rvfi_mem_wmask out 4
+port rvfi_mem_rdata out 32
+port rvfi_mem_wdata out 32
+port rvfi_csr_mstatus_wdata out 32
+port rvfi_csr_mepc_wdata out 32
+port rvfi_csr_mcause_wdata out 32
+port rvfi_csr_mtval_wdata out 32
