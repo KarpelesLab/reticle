@@ -274,20 +274,17 @@ module ppu2c02 (
     // next one. The two sets are the part's two OAMs: the fetch during
     // dots 257-320 is what moves a sprite from the second to the first.
     // -----------------------------------------------------------------
-    reg [7:0] sp_cnt   [0:7];   // dots still to walk before the sprite
-    reg [3:0] sp_rem   [0:7];   // pixels of it still to come
-    reg [7:0] sp_lo    [0:7];
-    reg [7:0] sp_hi    [0:7];
-    reg [1:0] sp_pal   [0:7];
-    reg       sp_prio  [0:7];
-    reg       sp_zero  [0:7];
-    reg [7:0] sp_plane0;
+    //
+    // Eight slots of each, and each a single vector with slot `i` in
+    // bits `i * W +: W`: they are registers with a reset, not memories,
+    // and a vector is what says so to every tool.
+    reg [7:0]  sp_plane0;
 
-    reg [7:0] se_tile  [0:7];
-    reg [7:0] se_x     [0:7];
-    reg [7:0] se_attr  [0:7];
-    reg [2:0] se_row   [0:7];
-    reg       se_zero  [0:7];
+    reg [63:0] se_tile;
+    reg [63:0] se_x;
+    reg [63:0] se_attr;
+    reg [23:0] se_row;
+    reg [7:0]  se_zero;
     reg [3:0] se_count;
 
     reg [5:0] eval_n;      // which sprite the evaluator is reading
@@ -318,8 +315,16 @@ module ppu2c02 (
     // nowhere to put one, and a memory whose read sits in a process with
     // an asynchronous reset is read asynchronously as far as the mapper
     // is concerned, which costs it the block RAM it should have had.
+    //
+    // The write port is here too, for the same reason, and because the
+    // compiled simulator only takes a memory written on a plain clock
+    // edge.
+    wire oam_we = reg_we & (reg_addr == 3'd4);
     always @(posedge clk) begin
-        if (en) oam_q <= oam[oam_raddr];
+        if (en) begin
+            oam_q <= oam[oam_raddr];
+            if (oam_we) oam[oam_addr] <= reg_din;
+        end
     end
 
     // -----------------------------------------------------------------
@@ -327,7 +332,19 @@ module ppu2c02 (
     // are not entries of their own, they are the backdrop seen through
     // the sprite half, so bits 1-0 being zero forces bit 4 low.
     // -----------------------------------------------------------------
-    reg [5:0] pal [0:31];
+    //
+    // Thirty-two entries read four ways at once is a register file and
+    // not a memory, so it is declared as what it is: one vector of 192
+    // flip-flops, six to an entry, which can have a reset.
+    reg [191:0] pal;
+
+    function [5:0] pal_at;
+        input [191:0] p;
+        input [4:0]   a;
+        begin
+            pal_at = p >> ({3'd0, a} * 8'd6);
+        end
+    endfunction
 
     function [4:0] pal_index;
         input [4:0] a;
@@ -336,7 +353,8 @@ module ppu2c02 (
         end
     endfunction
 
-    wire [5:0] pal_read = pal[pal_index(v[4:0])];
+    wire [4:0] pal_v    = pal_index(v[4:0]);
+    wire [5:0] pal_read = pal_at(pal, pal_v);
 
     // -----------------------------------------------------------------
     // The address on the bus for this dot
@@ -347,11 +365,12 @@ module ppu2c02 (
 
     // The slot the sprite fetch is on. Verilog has no bit-select of an
     // array element to spare us the copies, so the word comes out once.
-    wire [7:0]  sp_attr_now = se_attr[sp_slot];
-    wire [7:0]  sp_tile_now = se_tile[sp_slot];
-    wire [2:0]  sp_row_now  = se_row[sp_slot];
-    wire [7:0]  sp_x_now    = se_x[sp_slot];
-    wire        sp_zero_now = se_zero[sp_slot];
+    wire [5:0]  sp_slot8    = {sp_slot, 3'd0};
+    wire [7:0]  sp_attr_now = se_attr >> sp_slot8;
+    wire [7:0]  sp_tile_now = se_tile >> sp_slot8;
+    wire [2:0]  sp_row_now  = se_row >> ({2'd0, sp_slot} * 5'd3);
+    wire [7:0]  sp_x_now    = se_x >> sp_slot8;
+    wire        sp_zero_now = se_zero >> sp_slot;
 
     // Horizontal flip is the byte read backwards, which is where the
     // part does it too: the shift register only ever shifts one way.
@@ -410,29 +429,92 @@ module ppu2c02 (
     // sprite's X and it still has pixels left; the pixel is the top bit
     // of its pair of shift registers. The lowest-numbered opaque slot
     // wins, which is the priority the part gives them.
+    //
+    // Each slot is the arrangement the part itself has: a counter that
+    // walks down to the sprite's X and a pair of shift registers that
+    // then put out one pixel a dot for eight dots. No slot compares
+    // itself against the pixel number — it counts — which is both what
+    // the silicon does and eight comparators and eight barrel shifters
+    // cheaper.
+    wire       sp_load  = rendering_now & sp_window & (sp_phase == 3'd7);
+    wire       sp_shift = rendering_now & visible_line & visible_dot;
+    wire [7:0] so_on;     // the slot has an opaque pixel out
+    wire [7:0] so_b0;     // and these are its two pattern bits,
+    wire [7:0] so_b1;
+    wire [7:0] so_p0;     // its palette,
+    wire [7:0] so_p1;
+    wire [7:0] so_prio;   // whether it goes behind the background,
+    wire [7:0] so_zero;   // and whether it is sprite zero
+
+    genvar g;
+    generate
+        for (g = 0; g < 8; g = g + 1) begin : g_slot
+            reg [7:0] cnt;    // dots still to walk before the sprite
+            reg [3:0] rem;    // pixels of it still to come
+            reg [7:0] lo;
+            reg [7:0] hi;
+            reg [1:0] palette;
+            reg       prio;
+            reg       zero;
+
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    cnt     <= 8'd0;
+                    rem     <= 4'd0;
+                    lo      <= 8'd0;
+                    hi      <= 8'd0;
+                    palette <= 2'd0;
+                    prio    <= 1'b0;
+                    zero    <= 1'b0;
+                end else if (en) begin
+                    if (sp_load && (sp_slot == g)) begin
+                        lo      <= sp_fetch_lo;
+                        hi      <= sp_fetch_hi;
+                        cnt     <= sp_x_now;
+                        palette <= sp_attr_now[1:0];
+                        prio    <= sp_attr_now[5];
+                        zero    <= sp_zero_now;
+                        rem     <= ({1'b0, sp_slot} < se_count) ? 4'd8 : 4'd0;
+                    end else if (sp_shift) begin
+                        if (cnt != 8'd0) begin
+                            cnt <= cnt - 8'd1;
+                        end else if (rem != 4'd0) begin
+                            lo  <= {lo[6:0], 1'b0};
+                            hi  <= {hi[6:0], 1'b0};
+                            rem <= rem - 4'd1;
+                        end
+                    end
+                end
+            end
+
+            assign so_on[g]   = (cnt == 8'd0) & (rem != 4'd0) & (hi[7] | lo[7]);
+            assign so_b0[g]   = lo[7];
+            assign so_b1[g]   = hi[7];
+            assign so_p0[g]   = palette[0];
+            assign so_p1[g]   = palette[1];
+            assign so_prio[g] = prio;
+            assign so_zero[g] = zero;
+        end
+    endgenerate
+
+    // The lowest-numbered slot with an opaque pixel wins, which is the
+    // priority the part gives them.
     reg [1:0] sp_bits;
     reg [1:0] sp_pl;
     reg       sp_behind;
     reg       sp_hit0;
-    reg [7:0] sp_byte_lo;
-    reg [7:0] sp_byte_hi;
     integer   s;
     always @* begin
         sp_bits    = 2'b00;
         sp_pl      = 2'b00;
         sp_behind  = 1'b0;
         sp_hit0    = 1'b0;
-        sp_byte_lo = 8'd0;
-        sp_byte_hi = 8'd0;
         for (s = 7; s >= 0; s = s - 1) begin
-            sp_byte_lo = sp_lo[s];
-            sp_byte_hi = sp_hi[s];
-            if ((sp_cnt[s] == 8'd0) && (sp_rem[s] != 4'd0)
-                && ({sp_byte_hi[7], sp_byte_lo[7]} != 2'b00)) begin
-                sp_bits   = {sp_byte_hi[7], sp_byte_lo[7]};
-                sp_pl     = sp_pal[s];
-                sp_behind = sp_prio[s];
-                sp_hit0   = sp_zero[s];
+            if (so_on[s]) begin
+                sp_bits   = {so_b1[s], so_b0[s]};
+                sp_pl     = {so_p1[s], so_p0[s]};
+                sp_behind = so_prio[s];
+                sp_hit0   = so_zero[s];
             end
         end
     end
@@ -440,16 +522,20 @@ module ppu2c02 (
     wire sp_show = mask[4] & (mask[2] | (vid_x >= 8'd8));
     wire sp_op   = sp_show & (sp_bits != 2'b00);
 
-    reg [5:0] raw_color;
+    wire [4:0] sp_entry = pal_index({1'b1, sp_pl, sp_bits});
+    wire [4:0] bg_entry = pal_index({1'b0, bg_pal, bg_bits});
+
+    reg [4:0] px_entry;
     always @* begin
         if (!rendering || (!bg_op && !sp_op)) begin
-            raw_color = pal[5'd0];
+            px_entry = 5'd0;
         end else if (sp_op && (!bg_op || !sp_behind)) begin
-            raw_color = pal[pal_index({1'b1, sp_pl, sp_bits})];
+            px_entry = sp_entry;
         end else begin
-            raw_color = pal[pal_index({1'b0, bg_pal, bg_bits})];
+            px_entry = bg_entry;
         end
     end
+    wire [5:0] raw_color = pal_at(pal, px_entry);
 
     // Greyscale forces every colour onto the grey column of the palette.
     assign vid_color = mask[0] ? {raw_color[5:4], 4'b0000} : raw_color;
@@ -483,7 +569,6 @@ module ppu2c02 (
     end
 
     integer i;
-    integer k;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -511,26 +596,15 @@ module ppu2c02 (
             eval_n      <= 6'd0;
             eval_m      <= 2'd0;
             eval_done   <= 1'b0;
-            // The palette is 32 entries of six bits and it is read four
-            // ways at once, so it is a register file rather than a
-            // memory and it can afford a reset. OAM is 256 bytes read
+            // The palette can afford a reset. OAM is 256 bytes read
             // one at a time, so it is a block RAM and has none: a
             // program fills it before it shows a sprite.
-            for (k = 0; k < 32; k = k + 1) pal[k] <= 6'd0;
-            for (i = 0; i < 8; i = i + 1) begin
-                sp_cnt[i]  <= 8'd0;
-                sp_rem[i]  <= 4'd0;
-                sp_lo[i]   <= 8'd0;
-                sp_hi[i]   <= 8'd0;
-                sp_pal[i]  <= 2'd0;
-                sp_prio[i] <= 1'b0;
-                sp_zero[i] <= 1'b0;
-                se_tile[i] <= 8'd0;
-                se_x[i]    <= 8'd0;
-                se_attr[i] <= 8'd0;
-                se_row[i]  <= 3'd0;
-                se_zero[i] <= 1'b0;
-            end
+            pal <= 192'd0;
+            se_tile     <= 64'd0;
+            se_x        <= 64'd0;
+            se_attr     <= 64'd0;
+            se_row      <= 24'd0;
+            se_zero     <= 8'd0;
         end else if (en) begin
             // ---- the flags the raster owns -------------------------
             if ((line == 9'd241) && (dot == 9'd1)) st_vblank <= 1'b1;
@@ -593,8 +667,12 @@ module ppu2c02 (
                     // on the eight lines *below* it.
                     if (eval_diff < 8'd8) begin
                         if (se_count < 4'd8) begin
-                            se_row[se_count[2:0]]  <= eval_diff[2:0];
-                            se_zero[se_count[2:0]] <= (eval_n == 6'd0);
+                            for (i = 0; i < 8; i = i + 1) begin
+                                if (se_count[2:0] == i[2:0]) begin
+                                    se_row[i * 3 +: 3] <= eval_diff[2:0];
+                                    se_zero[i]         <= (eval_n == 6'd0);
+                                end
+                            end
                             eval_m                 <= 2'd1;
                         end else begin
                             st_overflow <= 1'b1;
@@ -606,13 +684,19 @@ module ppu2c02 (
                         eval_n <= eval_n + 6'd1;
                     end
                 end else if (eval_m == 2'd1) begin
-                    se_tile[se_count[2:0]] <= oam_q;
+                    for (i = 0; i < 8; i = i + 1) begin
+                        if (se_count[2:0] == i[2:0]) se_tile[i * 8 +: 8] <= oam_q;
+                    end
                     eval_m                 <= 2'd2;
                 end else if (eval_m == 2'd2) begin
-                    se_attr[se_count[2:0]] <= oam_q;
+                    for (i = 0; i < 8; i = i + 1) begin
+                        if (se_count[2:0] == i[2:0]) se_attr[i * 8 +: 8] <= oam_q;
+                    end
                     eval_m                 <= 2'd3;
                 end else begin
-                    se_x[se_count[2:0]] <= oam_q;
+                    for (i = 0; i < 8; i = i + 1) begin
+                        if (se_count[2:0] == i[2:0]) se_x[i * 8 +: 8] <= oam_q;
+                    end
                     se_count            <= se_count + 4'd1;
                     eval_m              <= 2'd0;
                     if (eval_n == 6'd63) eval_done <= 1'b1;
@@ -620,35 +704,9 @@ module ppu2c02 (
                 end
             end
 
-            // ---- the eight sprite slots ----------------------------
-            // Each slot is the arrangement the part itself has: a
-            // counter that walks down to the sprite's X and a pair of
-            // shift registers that then put out one pixel a dot for
-            // eight dots. No slot compares itself against the pixel
-            // number — it counts — which is both what the silicon does
-            // and eight comparators and eight barrel shifters cheaper.
+            // ---- the low plane of the sprite being fetched ----------
             if (rendering_now && sp_window && (sp_phase == 3'd5)) begin
                 sp_plane0 <= vram_din;
-            end
-            for (i = 0; i < 8; i = i + 1) begin
-                if (rendering_now && sp_window && (sp_phase == 3'd7)
-                    && (sp_slot == i[2:0])) begin
-                    sp_lo[i]   <= sp_fetch_lo;
-                    sp_hi[i]   <= sp_fetch_hi;
-                    sp_cnt[i]  <= sp_x_now;
-                    sp_pal[i]  <= sp_attr_now[1:0];
-                    sp_prio[i] <= sp_attr_now[5];
-                    sp_zero[i] <= sp_zero_now;
-                    sp_rem[i]  <= ({1'b0, sp_slot} < se_count) ? 4'd8 : 4'd0;
-                end else if (rendering_now && visible_line && visible_dot) begin
-                    if (sp_cnt[i] != 8'd0) begin
-                        sp_cnt[i] <= sp_cnt[i] - 8'd1;
-                    end else if (sp_rem[i] != 4'd0) begin
-                        sp_lo[i]  <= sp_lo[i] << 1;
-                        sp_hi[i]  <= sp_hi[i] << 1;
-                        sp_rem[i] <= sp_rem[i] - 4'd1;
-                    end
-                end
             end
 
             // ---- the deferred half of a $2007 read -----------------
@@ -669,10 +727,8 @@ module ppu2c02 (
                     end
                     3'd1: mask <= reg_din;
                     3'd3: oam_addr <= reg_din;
-                    3'd4: begin
-                        oam[oam_addr] <= reg_din;
-                        oam_addr      <= oam_addr + 8'd1;
-                    end
+                    // The byte itself is stored by OAM's own process.
+                    3'd4: oam_addr <= oam_addr + 8'd1;
                     3'd5: begin
                         if (!w) begin
                             t[4:0] <= reg_din[7:3];
@@ -694,7 +750,9 @@ module ppu2c02 (
                         w <= ~w;
                     end
                     3'd7: begin
-                        if (pal_sel) pal[pal_index(v[4:0])] <= reg_din[5:0];
+                        for (i = 0; i < 32; i = i + 1) begin
+                            if (pal_sel && (pal_v == i[4:0])) pal[i * 6 +: 6] <= reg_din[5:0];
+                        end
                         v <= v + addr_step;
                     end
                     default: ;

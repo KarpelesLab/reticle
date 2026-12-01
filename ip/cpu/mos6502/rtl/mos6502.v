@@ -803,13 +803,15 @@ module mos6502 #(
     // The bus. Exactly one access a cycle, at the address the original
     // would put on its pins.
     // -----------------------------------------------------------------
+    //
+    // The address is worked out in a process of its own, and it reads
+    // nothing but registers: not the opcode on the bus, and so not
+    // `din`. A board's read multiplexer is a function of the address,
+    // so an address that looked as if it depended on the byte being
+    // read would be a combinational loop to any tool that orders whole
+    // processes — which the compiled simulator does.
     reg [15:0] addr_c;
-    reg        we_c;
-    reg [7:0]  dout_c;
     always @(*) begin
-        addr_c = pc;
-        we_c   = 1'b0;
-        dout_c = a_r;
         case (st)
             S_ZPIDX, S_INDL: addr_c = {8'h00, bl};
             // The pointer's high byte comes from the *next* zero-page
@@ -819,23 +821,35 @@ module mos6502 #(
             // The indirect JMP page bug: the pointer's low byte is
             // incremented and there is no carry into its high byte.
             S_JMPH:          addr_c = {adh, adl + 8'd1};
-            S_READ, S_WRFIX, S_RMWR: addr_c = {adh, adl};
-            S_WRITE: begin addr_c = {adh, adl}; we_c = 1'b1; dout_c = store_d; end
-            S_RMWW1: begin addr_c = {adh, adl}; we_c = 1'b1; dout_c = md;      end
-            S_RMWW2: begin addr_c = {adh, adl}; we_c = 1'b1; dout_c = sh_res;  end
-            S_PULLD, S_PULL, S_RTIP, S_RTSPL, S_RTSPH, S_JSRD:
-                addr_c = {8'h01, s_r};
-            S_PUSH:  begin addr_c = {8'h01, s_r}; we_c = 1'b1;   dout_c = push_d;   end
-            S_JSRPH: begin addr_c = {8'h01, s_r}; we_c = 1'b1;   dout_c = pc[15:8]; end
-            S_JSRPL: begin addr_c = {8'h01, s_r}; we_c = 1'b1;   dout_c = pc[7:0];  end
+            S_READ, S_WRFIX, S_RMWR, S_WRITE, S_RMWW1, S_RMWW2:
+                             addr_c = {adh, adl};
+            S_PULLD, S_PULL, S_RTIP, S_RTSPL, S_RTSPH, S_JSRD,
+            S_PUSH, S_JSRPH, S_JSRPL, S_INTPH, S_INTPL, S_INTP:
+                             addr_c = {8'h01, s_r};
+            S_VECL:          addr_c = vec;
+            S_VECH:          addr_c = vec + 16'd1;
+            default:         addr_c = pc;
+        endcase
+    end
+
+    reg        we_c;
+    reg [7:0]  dout_c;
+    always @(*) begin
+        we_c   = 1'b0;
+        dout_c = a_r;
+        case (st)
+            S_WRITE: begin we_c = 1'b1; dout_c = store_d; end
+            S_RMWW1: begin we_c = 1'b1; dout_c = md;      end
+            S_RMWW2: begin we_c = 1'b1; dout_c = sh_res;  end
+            S_PUSH:  begin we_c = 1'b1;   dout_c = push_d;   end
+            S_JSRPH: begin we_c = 1'b1;   dout_c = pc[15:8]; end
+            S_JSRPL: begin we_c = 1'b1;   dout_c = pc[7:0];  end
             // The reset sequence goes through the motions of the three
             // pushes but reads, exactly as the original does.
-            S_INTPH: begin addr_c = {8'h01, s_r}; we_c = ~is_res; dout_c = pc[15:8]; end
-            S_INTPL: begin addr_c = {8'h01, s_r}; we_c = ~is_res; dout_c = pc[7:0];  end
-            S_INTP:  begin addr_c = {8'h01, s_r}; we_c = ~is_res; dout_c = int_d;    end
-            S_VECL:  addr_c = vec;
-            S_VECH:  addr_c = vec + 16'd1;
-            default: addr_c = pc;
+            S_INTPH: begin we_c = ~is_res; dout_c = pc[15:8]; end
+            S_INTPL: begin we_c = ~is_res; dout_c = pc[7:0];  end
+            S_INTP:  begin we_c = ~is_res; dout_c = int_d;    end
+            default: we_c = 1'b0;
         endcase
     end
 
