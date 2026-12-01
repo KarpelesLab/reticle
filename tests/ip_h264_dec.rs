@@ -777,7 +777,8 @@ fn report(name: &str, d: &Decoded) {
 }
 
 /// The streams of `testdata/ip/h264` inside what the hardware decodes:
-/// CAVLC, I and P slices, the 4x4 transform, no weighted prediction.
+/// the CAVLC, 4x4-transform ones without weighted prediction. CABAC and
+/// the 8x8 transform have `dec_decodes_cabac_and_the_8x8_transform`.
 const BASELINE: [&str; 29] = [
     "craft_dbk2_crop",
     "craft_dup_list",
@@ -1181,13 +1182,68 @@ fn fault_frame_num_wrap_ignored() {
     );
 }
 
+/// CABAC and the High-profile 8x8 tools through the whole decoder, which
+/// each stage's own tests cannot see: `cabac_i_qp1` is CABAC intra with
+/// levels to the escape, `high8_cabac_64x48` CABAC with the 8x8 transform
+/// in P pictures (one category-7 block a transform, where CAVLC sends
+/// four), `i8_cavlc_128x96` Intra_8x8 from CAVLC's four interleaved
+/// blocks, `high8_cip_48x32` the 8x8 transform in inter macroblocks under
+/// constrained intra prediction.
+///
+/// This test used to assert that `cabac_i_qp1` was refused with
+/// `status[0]` and no frame, which was true while `h264_parse` had no
+/// CABAC. Would catch: the parser's CABAC tokens and `h264_recon`'s
+/// reading of them disagreeing, in either block form, and either tool
+/// breaking the picture buffer's bookkeeping. Would not catch: anything
+/// with weighted prediction, which every libx264 Main or High stream at
+/// its defaults has (the next test), nor B slices.
+#[test]
+fn dec_decodes_cabac_and_the_8x8_transform() {
+    let design = design(&[], &[]);
+    for name in [
+        "cabac_i_qp1",
+        "high8_cabac_64x48",
+        "i8_cavlc_128x96",
+        "high8_cip_48x32",
+    ] {
+        match check_stream(&design, name, STEADY) {
+            Ok(d) => {
+                report(name, &d);
+                assert_eq!(d.status, 0, "{name}: status {:#04x}", d.status);
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// Weighted prediction is not implemented, and a stream that uses it is
+/// decoded without it: `cabac_p_64x48` is libx264's default P slices,
+/// whose list 0 names one picture twice with different weights. The
+/// pictures come out wrong from the first P picture on, and what this
+/// pins is that the decoder says so: `status[7]`.
+///
+/// Would catch the flag being lost, which is the only warning a user of
+/// such a stream gets. It asserts nothing about the pictures.
+#[test]
+fn dec_flags_weighted_prediction_it_does_not_apply() {
+    let design = design(&[], &[]);
+    let want = reference("cabac_p_64x48").len();
+    let d = decode(&design, &stream_bytes("cabac_p_64x48"), want, STEADY).expect("runs");
+    assert_eq!(d.status & 0x80, 0x80, "status {:#04x}", d.status);
+}
+
 /// A stream outside the hardware's scope is refused, not decoded wrongly:
-/// `cabac_i_qp1` is CABAC, the parser answers each slice with `ERROR`,
-/// and `h264_dpb` raises `status[0]` and displays nothing.
+/// `high_cqm_64x48` carries scaling matrices, the parser answers its
+/// parameter sets with `ERROR`, and `h264_dpb` raises `status[0]` and
+/// displays nothing.
 #[test]
 fn dec_reports_a_stream_it_cannot_decode() {
     let design = design(&[], &[]);
-    let d = decode(&design, &stream_bytes("cabac_i_qp1"), 0, STEADY).expect("runs");
-    assert_eq!(d.frames.len(), 0, "frames from a CABAC stream");
+    let d = decode(&design, &stream_bytes("high_cqm_64x48"), 0, STEADY).expect("runs");
+    assert_eq!(
+        d.frames.len(),
+        0,
+        "frames from a stream with scaling matrices"
+    );
     assert_eq!(d.status & 1, 1, "status {:#04x}", d.status);
 }

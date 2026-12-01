@@ -17,8 +17,12 @@ run as a black box, to decode streams for comparison.
 `tests/ip_h264_dec.rs` and `tests/ip_h264_dpb.rs` check in simulation, and
 what the FPGA flow reports; *What is checked* says which is which.
 
-It decodes what its stages decode: CAVLC I and P slices of 8-bit 4:2:0
-frame pictures with the 4x4 transform. *Not done* is at the end.
+It decodes what its stages decode: CAVLC or CABAC I and P slices of 8-bit
+4:2:0 frame pictures, with the 4x4 or the 8x8 transform, without weighted
+prediction. *Not done* is at the end. (This package was written when the
+stages decoded CAVLC and the 4x4 transform only; CABAC in `h264_parse` and
+the 8x8 tools in `h264_recon` landed beside it, and the sections below say
+where a statement dates from before them.)
 
 ## `h264_dpb`
 
@@ -153,7 +157,9 @@ md5 of the frame ffmpeg's decoder wrote (`testdata/ip/h264/*.md5`, which
 | lists, slots, order counts, output order, token pass-through, against a model in the Recommendation's shape | `dpb_matches_the_model_on_random_sequences`: 1 600 pictures, 2 939 list modifications (548 naming a long-term picture), 159 pictures output ahead of one decoded earlier | **checked**, against a model by the same hand |
 | no_output_of_prior_pics_flag | `dpb_drops_what_an_idr_says_not_to_output`: 53 pictures dropped | **checked** against that model only: no stream sets the flag, so ffmpeg has not been asked |
 | handshakes are functions of registers | `dpb_handshakes_are_functions_of_registers` | **checked** on the timing graph |
-| a stream outside the scope is refused | `dec_reports_a_stream_it_cannot_decode`: CABAC gives `status[0]` and no frame | **checked** for CABAC only; see *Not done* for what is decoded wrongly instead |
+| CABAC and the 8x8 transform through the whole decoder | `dec_decodes_cabac_and_the_8x8_transform`: `cabac_i_qp1`, `high8_cabac_64x48`, `i8_cavlc_128x96`, `high8_cip_48x32`, in the gate | **checked**, every frame against ffmpeg's, `status` 0. By hand once, on 2 December 2026 (`dec_tries_the_streams_named`): all thirteen streams tried with CABAC or the 8x8 transform and no weighted prediction matched — those four, `craft_cabac_pcm`, `i8_48x32_modes`, `i8_cabac_128x96`, `high8_cip_64x48`, `high8_p_64x48`, `high8_qp1_48x32`, `high8_qp51_48x32`, `high8_slices_64x48`, `high8_aq_64x48` — and `cabac_wide_272x32`, which raises `status[7]` and matches all the same |
+| weighted prediction is flagged | `dec_flags_weighted_prediction_it_does_not_apply`: `cabac_p_64x48` gives `status[7]` | **checked** for the flag. The same run by hand: `cabac_idc1_64x48`, `cabac_idc2_64x48`, `cabac_slices_64x48`, `cabac_p_64x48`, `cabac_aq_64x48`, `high_p8x8_64x48`, `high_cavlc_64x48` and `weightp_64x48` all raise it and all differ from ffmpeg from their first or second P picture on |
+| a stream outside the scope is refused | `dec_reports_a_stream_it_cannot_decode`: scaling matrices (`high_cqm_64x48`) give `status[0]` and no frame | **checked** for that stream. The test asserted this of a CABAC stream until CABAC was decoded |
 | 80 macroblock rows, and 45 macroblock columns, in the 720x1280 frame layout | `dec_decodes_the_full_height_and_the_full_width`: `tall_32x1280` (2 x 80 macroblocks, I and P) and `wide_720x32` (45 x 2, I and two P) with `TW` 23 and `TH` 40, in the gate; `fault_tall_picture_in_the_landscape_layout`: the tall one fails in the default layout | **checked**, every frame against ffmpeg's |
 | 720x1280 whole | `dec_decodes_720x1280` (ignored; the stream is made by `tools/h264_streams.sh --hd`) | see *Full-size pictures* |
 | a reference read never overtakes its write in the real controller | — | **argued** from `sdram_burst`'s header, not measured: the memory in these tests is a model of the port |
@@ -224,17 +230,17 @@ long_term_reference_flag ignored, no_output_of_prior_pics_flag ignored.
    matters**, and nothing in the RTL crops: the frame in SDRAM is the
    whole coded picture, and `SPS_CROP` is the display's to apply. The
    test applies it from the parser's token.
-5. **Streams outside the scope are not all refused.** CABAC and B slices
-   are (`ERROR`), but a CAVLC stream that uses the 8x8 transform is
-   decoded *wrongly*, with nothing said: `i8_cavlc_128x96` comes out with
-   frames that differ and `status` 0, and so did `high_cavlc_64x48`
-   (which also uses weighted prediction). The parser passes the syntax on
-   and `h264_recon` ignores `MB_CBP[8]`, `h264_inter` `PWT`. The 8x8
-   transform is being added to `h264_recon` elsewhere, so nothing flags
-   it here; for weighted prediction `h264_dpb` now raises `status[7]` at
-   a P slice whose `SLICE_HDR[13]` is set. Weighted prediction *alone*
-   was not observed going wrong: the corpus's only CAVLC stream with it
-   also has the 8x8 transform.
+5. **Streams outside the scope are not all refused.** *As first written:*
+   CABAC and B slices were refused (`ERROR`), but a CAVLC stream using the
+   8x8 transform was decoded *wrongly*, with nothing said:
+   `i8_cavlc_128x96` came out with frames that differed and `status` 0.
+   *Since:* `h264_recon` has the 8x8 transform and Intra_8x8 and
+   `h264_parse` has CABAC, and those streams now decode (the table above).
+   What is still decoded wrongly is **weighted prediction**: `h264_inter`
+   ignores `PWT`, and `h264_dpb` raises `status[7]` at a P slice whose
+   `SLICE_HDR[13]` is set, which is the only warning. libx264 uses it by
+   default in Main and High profile, so most streams made without
+   `weightp=0` are in this class.
 6. **A stream that is refused never ends.** After an `ERROR` the picture
    has no `PIC_END`, `h264_recon` never raises `pic_done`, and pictures
    already decoded stay undisplayed (`b_cavlc_64x48`: 4 of 8 frames out,
@@ -287,8 +293,8 @@ measurement that means something.
 - **Errors.** One refused or damaged slice stops the decoder (above).
   Nothing is concealed, and nothing resynchronises the picture buffer at
   the next IDR picture.
-- **Weighted prediction** (`status[7]`), the 8x8 transform (no flag at
-  all), CABAC, interlace: the stages'.
+- **Weighted prediction** (`status[7]`, and the pictures are wrong),
+  B slices, scaling matrices, interlace: the stages'.
 - **Two slices of one picture with different PPSs**: `h264_recon` notes
   its chroma QP assumption; the lists are per slice here and correct.
 - **More than 32 memory_management_control_operations** in one slice
