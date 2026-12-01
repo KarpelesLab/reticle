@@ -267,3 +267,80 @@ fn an_io_register_on_a_single_pad_tile_builds_but_a_serialiser_is_refused() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// **An inout bus connected to a concatenation of scalar inout ports maps to
+/// a buffer a port**, each with its own enable, through two levels of
+/// hierarchy: a board's top level with `inout dq_a, dq_b` and a controller
+/// whose PHY has `inout [1:0] dq`. It was `I0033` at flattening ("an inout
+/// port must share a net with its connection"), and Vivado takes it. Needs no
+/// database: it stops at the mapped netlist.
+///
+/// Would catch the refusal coming back, the bits crossed (the first of a
+/// concatenation is the most significant: `dq[1]` is `dq_b`), a port left
+/// without its buffer, and both ports on one enable. Would not catch a buffer
+/// on the wrong pad of a part, there being no constraints here; nor a
+/// concatenation the flattener still refuses on purpose (a part that is not
+/// a net or a constant slice, or a total that is not the port's width).
+#[test]
+fn an_inout_bus_on_a_concatenation_of_inout_ports_maps() {
+    let source = "module pads (input wire clk, input wire [1:0] t, input wire [1:0] d,\n\
+                  output reg [1:0] q, inout wire [1:0] dq);\n\
+                  assign dq[0] = t[0] ? 1'bz : d[0];\n\
+                  assign dq[1] = t[1] ? 1'bz : d[1];\n\
+                  always @(posedge clk) q <= dq;\nendmodule\n\
+                  module wrap (input wire clk, input wire [1:0] t, input wire [1:0] d,\n\
+                  output wire [1:0] q, inout wire [1:0] dq);\n\
+                  pads p (.clk(clk), .t(t), .d(d), .q(q), .dq(dq));\nendmodule\n\
+                  module top (input wire clk, input wire ta, input wire tb,\n\
+                  input wire da, input wire db, output wire [1:0] q,\n\
+                  inout wire dq_a, inout wire dq_b);\n\
+                  wrap w (.clk(clk), .t({tb, ta}), .d({db, da}), .q(q),\n\
+                  .dq({dq_b, dq_a}));\nendmodule\n";
+    let (out, dir) = fpga("inout-concat", source, "xc7a100t-fgg484", &["--top", "top"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let netlist = std::fs::read_to_string(dir.join("top.v")).unwrap();
+    // Each port's buffer, with what drives its `I` and its `T`.
+    let pin = |cell: &str, pin: &str| {
+        let at = cell.find(&format!(".{pin}("))?;
+        let rest = &cell[at + pin.len() + 2..];
+        Some(rest[..rest.find(')')?].trim().to_owned())
+    };
+    let buffer = |port: &str| {
+        netlist
+            .split("IOBUF ")
+            .skip(1)
+            .find(|cell| cell.starts_with(&format!("{port}$io")))
+            .map(|cell| (pin(cell, "I"), pin(cell, "T")))
+    };
+    let (Some(a), Some(b)) = (buffer("dq_a"), buffer("dq_b")) else {
+        panic!("a port has no buffer:\n{netlist}");
+    };
+    // What a net of the netlist is assigned from, one `assign` back.
+    let from = |net: Option<String>| {
+        let net = net?;
+        let line = format!("assign {net} = ");
+        let at = netlist.find(&line)? + line.len();
+        Some(netlist[at..].split(';').next()?.trim().to_owned())
+    };
+    assert_eq!(
+        from(a.0).as_deref(),
+        Some("da$in0"),
+        "`dq_a` is `dq[0]`:\n{netlist}"
+    );
+    assert_eq!(
+        from(b.0).as_deref(),
+        Some("db$in0"),
+        "`dq_b` is `dq[1]`:\n{netlist}"
+    );
+    assert_eq!(from(a.1).as_deref(), Some("ta$in0"), "{netlist}");
+    assert_eq!(from(b.1).as_deref(), Some("tb$in0"), "{netlist}");
+    // And what is read back: bit 0 of `{dq_b, dq_a}`, each its buffer's `O`.
+    for (port, read) in [("dq_a", "dq_a$in0"), ("dq_b", "dq_b$in0")] {
+        assert_eq!(
+            from(Some(port.to_owned())).as_deref(),
+            Some(read),
+            "`{port}` is not read from its buffer:\n{netlist}"
+        );
+    }
+    assert!(netlist.contains("({dq_b, dq_a})"), "{netlist}");
+}

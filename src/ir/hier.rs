@@ -28,6 +28,7 @@
 //! | `Out`   | net, slice or concat      | `assign <connection> = <child port net>` |
 //! | `InOut` | a plain net of equal type | the two nets are merged                  |
 //! | `InOut` | a constant slice or bit of a net, as wide | the port is those bits of the parent's net |
+//! | `InOut` | a concatenation of nets and constant slices, as wide | the port is those pieces, the first the most significant |
 //!
 //! Merging keeps the parent's net, so a chain of direct connections through
 //! several levels collapses onto the top-level net and adds nothing. An
@@ -37,7 +38,14 @@
 //! an `IOBUF` instantiated on each bit of an inout vector, as Vivado takes
 //! it, met it: the child's reads of its port become reads of the slice and
 //! its assignments assignments to it, unless an assignment indexes it at a
-//! variable place or it is a clock or an event, which stay errors.
+//! variable place or it is a clock or an event, which stay errors. *And a
+//! concatenation*, until a board's top level connected a controller's
+//! sixteen-bit data bus to sixteen scalar inout ports, `.dq({dq15, ...,
+//! dq0})`: the port is then bits of several parent nets, so each piece gets
+//! a net in the child's copy that stands for its parent's, a read of the
+//! port reads the pieces concatenated and an assignment to bits of it
+//! assigns the pieces those bits are. The same things stay errors, and a
+//! port named in a sensitivity list with them.
 //!
 //! Instances are left in place, under their hierarchical name, when they
 //! are unresolved (a black box the target flow supplies), when their target
@@ -66,7 +74,7 @@
 //! | `I0030` | The module to flatten, or an instance target, is not in the design |
 //! | `I0031` | The hierarchy is recursive and cannot be flattened                 |
 //! | `I0032` | An output port is connected to something that cannot be driven     |
-//! | `I0033` | An inout port is not connected to a plain net or a slice it can share |
+//! | `I0033` | An inout port is not connected to a net, a slice or a concatenation it can share |
 //! | `I0034` | An instance names a module nothing declares                         |
 //!
 //! # Black boxes and missing modules
@@ -405,6 +413,9 @@ impl<'a> Flattener<'a> {
         // Inout ports that share bits of a wider parent net: (the child's
         // port net, the lowest bit, the parent net's type).
         let mut sliced: Vec<(NetId, u32, super::types::Type)> = Vec::new();
+        // Inout ports connected to a concatenation: the child's port net and
+        // the parent's bits it is, the most significant piece first.
+        let mut joined: Vec<(NetId, Vec<Piece>)> = Vec::new();
         for (i, port) in child.ports.iter().enumerate() {
             let Some(conn) = inst.connection(port.name.as_str()) else {
                 continue;
@@ -428,6 +439,12 @@ impl<'a> Flattener<'a> {
                 net_map[port.net.index()] = Some(net);
                 merged[i] = true;
                 sliced.push((port.net, lo, self.flat.nets[net].ty.clone()));
+            } else if port.dir == PortDir::InOut
+                && free
+                && let Some(pieces) = self.pieces_of(conn, child, port.net)
+            {
+                merged[i] = true;
+                joined.push((port.net, pieces));
             } else if port.dir == PortDir::InOut {
                 self.diags.push(
                     Diagnostic::error(format!(
@@ -448,7 +465,27 @@ impl<'a> Flattener<'a> {
         for (port, lo, ty) in &sliced {
             share_bits(&mut copy, *port, *lo, ty);
         }
+        // A port on a concatenation is several parent nets, and a net maps to
+        // one: each piece gets a net in the copy that stands for its parent's,
+        // and the port's own net is left with nothing naming it.
+        let mut stand_ins: Vec<(NetId, NetId)> = Vec::new();
+        for (port, pieces) in &joined {
+            let pieces: Vec<(Piece, NetId, bool)> = pieces
+                .iter()
+                .map(|piece| {
+                    let parent = self.flat.nets[piece.net].clone();
+                    let whole = piece.lo == 0 && parent.ty.width() == Some(piece.width);
+                    let stand_in = copy.nets.push(parent);
+                    stand_ins.push((stand_in, piece.net));
+                    (*piece, stand_in, whole)
+                })
+                .collect();
+            share_pieces(&mut copy, *port, &pieces);
+        }
         net_map.resize(copy.nets.len(), None);
+        for (stand_in, parent) in stand_ins {
+            net_map[stand_in.index()] = Some(parent);
+        }
 
         // Everything else is copied under the instance path.
         for (id, net) in copy.nets.iter() {
@@ -581,41 +618,113 @@ impl<'a> Flattener<'a> {
         if !parent.ty.is_bits() || hi < lo || hi - lo + 1 != width || hi >= parent.ty.width()? {
             return None;
         }
-        let mut indexed = false;
-        let mut check = |lv: &Lvalue| {
-            let mut stack = vec![lv];
-            while let Some(lv) = stack.pop() {
-                match lv {
-                    Lvalue::Index { net, .. } if *net == port => indexed = true,
-                    Lvalue::Concat(parts) => stack.extend(parts.iter()),
-                    _ => {}
-                }
-            }
-        };
-        for assign in &child.assigns {
-            check(&assign.target);
-        }
-        let mut edge = false;
-        child.for_each_stmt(|stmt| match &stmt.kind {
-            StmtKind::Assign { target, .. } => check(target),
-            StmtKind::For { init, step, .. } => {
-                for (lv, _) in init.iter().chain(step.iter()) {
-                    check(lv);
-                }
-            }
-            StmtKind::Wait(super::process::WaitKind::Event(edges)) => {
-                edge |= edges.iter().any(|e| e.net == port);
-            }
-            _ => {}
-        });
-        for process in child.processes.values() {
-            if let super::process::ProcessKind::Sequential { clocks, resets } = &process.kind {
-                edge |= clocks.iter().chain(resets.iter()).any(|e| e.net == port);
-            }
-        }
-        (!indexed && !edge).then_some((net, lo))
+        can_share(child, port).then_some((net, lo))
     }
 
+    /// The parent's bits an inout port connected to `conn` is, when `conn` is
+    /// a concatenation of nets and constant slices or bits of nets, as wide
+    /// together as the port, and [`share_pieces`] can move what the child
+    /// does with the port onto them (`can_share`, and the port in no
+    /// sensitivity list, which would be left naming a net nothing drives).
+    /// The most significant piece first, nested concatenations flattened.
+    fn pieces_of(&self, conn: ExprId, child: &Module, port: NetId) -> Option<Vec<Piece>> {
+        let width = child.nets.get(port)?.ty.width()?;
+        if child.nets[port].ty != super::types::Type::bits(width) {
+            return None;
+        }
+        if !matches!(self.flat.exprs.get(conn)?.kind, ExprKind::Concat(_)) {
+            return None;
+        }
+        let mut pieces = Vec::new();
+        let mut stack = vec![conn];
+        while let Some(id) = stack.pop() {
+            let expr = self.flat.exprs.get(id)?;
+            let (net, lo, hi) = match &expr.kind {
+                ExprKind::Concat(parts) => {
+                    stack.extend(parts.iter().rev());
+                    continue;
+                }
+                ExprKind::Net(net) => {
+                    let top = self.flat.nets.get(*net)?.ty.width()?.checked_sub(1)?;
+                    (*net, 0, top)
+                }
+                ExprKind::Slice { base, hi, lo } => {
+                    (self.flat.exprs.get(*base)?.as_net()?, *lo, *hi)
+                }
+                ExprKind::Index { base, index } => {
+                    let at = self.flat.exprs.get(*index)?.as_const()?.to_u64()?;
+                    let at = u32::try_from(at).ok()?;
+                    (self.flat.exprs.get(*base)?.as_net()?, at, at)
+                }
+                _ => return None,
+            };
+            let parent = self.flat.nets.get(net)?;
+            if !parent.ty.is_bits() || hi < lo || hi >= parent.ty.width()? {
+                return None;
+            }
+            pieces.push(Piece {
+                net,
+                lo,
+                width: hi - lo + 1,
+            });
+        }
+        let total: u64 = pieces.iter().map(|p| u64::from(p.width)).sum();
+        let listed = child.processes.values().any(|process| {
+            matches!(&process.kind, super::process::ProcessKind::Sensitive(nets)
+                if nets.contains(&port))
+        });
+        (total == u64::from(width) && !listed && can_share(child, port)).then_some(pieces)
+    }
+}
+
+/// Some bits of a parent net that part of an inout port is: `net[lo +: width]`.
+#[derive(Clone, Copy, Debug)]
+struct Piece {
+    net: NetId,
+    lo: u32,
+    width: u32,
+}
+
+/// Whether what `child` does with its inout `port` can be moved onto other
+/// bits: no assignment through a variable index, and the port no clock,
+/// reset or awaited event.
+fn can_share(child: &Module, port: NetId) -> bool {
+    let mut indexed = false;
+    let mut check = |lv: &Lvalue| {
+        let mut stack = vec![lv];
+        while let Some(lv) = stack.pop() {
+            match lv {
+                Lvalue::Index { net, .. } if *net == port => indexed = true,
+                Lvalue::Concat(parts) => stack.extend(parts.iter()),
+                _ => {}
+            }
+        }
+    };
+    for assign in &child.assigns {
+        check(&assign.target);
+    }
+    let mut edge = false;
+    child.for_each_stmt(|stmt| match &stmt.kind {
+        StmtKind::Assign { target, .. } => check(target),
+        StmtKind::For { init, step, .. } => {
+            for (lv, _) in init.iter().chain(step.iter()) {
+                check(lv);
+            }
+        }
+        StmtKind::Wait(super::process::WaitKind::Event(edges)) => {
+            edge |= edges.iter().any(|e| e.net == port);
+        }
+        _ => {}
+    });
+    for process in child.processes.values() {
+        if let super::process::ProcessKind::Sequential { clocks, resets } = &process.kind {
+            edge |= clocks.iter().chain(resets.iter()).any(|e| e.net == port);
+        }
+    }
+    !indexed && !edge
+}
+
+impl Flattener<'_> {
     /// Records the instance path when [`FlattenOptions::annotate_paths`] is
     /// on.
     fn annotate(&self, attrs: &mut Attrs, path: &str) {
@@ -669,32 +778,7 @@ fn share_bits(module: &mut Module, port: NetId, lo: u32, ty: &super::types::Type
     };
     // A cell's output is a whole net: the cell drives a net of its own, and
     // an assignment moves it onto the bits.
-    let drivers: Vec<CellId> = module
-        .cells
-        .iter()
-        .filter(|(_, cell)| cell.outputs.iter().any(|(_, n)| *n == port))
-        .map(|(id, _)| id)
-        .collect();
-    for cell in drivers {
-        let mut own = module.nets[port].clone();
-        own.name = Name::new(format!("{}$drive", own.name));
-        let span = own.span;
-        let ty = own.ty.clone();
-        let own = module.nets.push(own);
-        for (_, n) in &mut module.cells[cell].outputs {
-            if *n == port {
-                *n = own;
-            }
-        }
-        let value = module.add_expr(Expr::new(ExprKind::Net(own), ty, span));
-        module.assigns.push(Assign {
-            target: Lvalue::Net(port),
-            value,
-            delay: None,
-            attrs: Attrs::new(),
-            span,
-        });
-    }
+    own_drivers(module, port);
     let reads: Vec<ExprId> = module
         .exprs
         .iter()
@@ -739,6 +823,146 @@ fn share_bits(module: &mut Module, port: NetId, lo: u32, ty: &super::types::Type
         }
         _ => {}
     });
+}
+
+/// Makes every read and assignment of `port` in `module` one of the pieces
+/// it is connected to: the child of an inout on a concatenation, as
+/// [`share_bits`] is for one on a slice. Each piece comes with the net of
+/// `module` that stands for its parent net, and whether it is the whole of
+/// it; the most significant first. A read of `port` reads the pieces
+/// concatenated, an assignment to `port` or to `port[h:l]` assigns the
+/// pieces those bits are, and a cell driving `port` drives a net of its own
+/// assigned to them. `Flattener::pieces_of` has checked that nothing else
+/// names `port`, whose own net is then named by nothing.
+fn share_pieces(module: &mut Module, port: NetId, pieces: &[(Piece, NetId, bool)]) {
+    let Some(width) = module.nets.get(port).and_then(|n| n.ty.width()) else {
+        return;
+    };
+    own_drivers(module, port);
+    let reads: Vec<ExprId> = module
+        .exprs
+        .iter()
+        .filter(|(_, e)| e.as_net() == Some(port))
+        .map(|(id, _)| id)
+        .collect();
+    for id in reads {
+        let span = module.exprs[id].span;
+        let parts = pieces
+            .iter()
+            .map(|(piece, stand_in, whole)| {
+                let ty = module.nets[*stand_in].ty.clone();
+                let base = module.add_expr(Expr::new(ExprKind::Net(*stand_in), ty, span));
+                if *whole {
+                    return base;
+                }
+                module.add_expr(Expr::new(
+                    ExprKind::Slice {
+                        base,
+                        hi: piece.lo + piece.width - 1,
+                        lo: piece.lo,
+                    },
+                    super::types::Type::bits(piece.width),
+                    span,
+                ))
+            })
+            .collect();
+        module.exprs[id].kind = ExprKind::Concat(parts);
+    }
+    // Bits `lo ..= hi` of the port, as the pieces they are.
+    fn bits(pieces: &[(Piece, NetId, bool)], width: u32, hi: u32, lo: u32) -> Lvalue {
+        let mut out = Vec::new();
+        let mut top = width;
+        for (piece, stand_in, whole) in pieces {
+            // This piece is bits `base ..= top - 1` of the port.
+            let base = top - piece.width;
+            let (from, to) = (lo.max(base), hi.min(top - 1));
+            if from <= to {
+                out.push(if *whole && from == base && to == top - 1 {
+                    Lvalue::Net(*stand_in)
+                } else {
+                    Lvalue::Slice {
+                        net: *stand_in,
+                        hi: piece.lo + (to - base),
+                        lo: piece.lo + (from - base),
+                    }
+                });
+            }
+            top = base;
+        }
+        if out.len() == 1 {
+            out.remove(0)
+        } else {
+            Lvalue::Concat(out)
+        }
+    }
+    fn split(lv: &mut Lvalue, port: NetId, pieces: &[(Piece, NetId, bool)], width: u32) {
+        match lv {
+            Lvalue::Net(net) if *net == port => *lv = bits(pieces, width, width - 1, 0),
+            Lvalue::Slice { net, hi, lo } if *net == port && *lo <= *hi && *hi < width => {
+                *lv = bits(pieces, width, *hi, *lo);
+            }
+            Lvalue::Concat(parts) => {
+                // A concatenation inside one is its targets in place.
+                let mut flat = Vec::with_capacity(parts.len());
+                for mut part in std::mem::take(parts) {
+                    split(&mut part, port, pieces, width);
+                    match part {
+                        Lvalue::Concat(inner) => flat.extend(inner),
+                        other => flat.push(other),
+                    }
+                }
+                *parts = flat;
+            }
+            _ => {}
+        }
+    }
+    if width == 0 {
+        return;
+    }
+    for assign in &mut module.assigns {
+        split(&mut assign.target, port, pieces, width);
+    }
+    module.for_each_stmt_mut(|stmt| match &mut stmt.kind {
+        StmtKind::Assign { target, .. } => split(target, port, pieces, width),
+        StmtKind::For { init, step, .. } => {
+            for (lv, _) in init.iter_mut().chain(step.iter_mut()) {
+                split(lv, port, pieces, width);
+            }
+        }
+        _ => {}
+    });
+}
+
+/// Gives every cell that drives `port` a net of its own, assigned to `port`:
+/// a cell's output is a whole net, and the port is about to be bits of
+/// others.
+fn own_drivers(module: &mut Module, port: NetId) {
+    let drivers: Vec<CellId> = module
+        .cells
+        .iter()
+        .filter(|(_, cell)| cell.outputs.iter().any(|(_, n)| *n == port))
+        .map(|(id, _)| id)
+        .collect();
+    for cell in drivers {
+        let mut own = module.nets[port].clone();
+        own.name = Name::new(format!("{}$drive", own.name));
+        let span = own.span;
+        let ty = own.ty.clone();
+        let own = module.nets.push(own);
+        for (_, n) in &mut module.cells[cell].outputs {
+            if *n == port {
+                *n = own;
+            }
+        }
+        let value = module.add_expr(Expr::new(ExprKind::Net(own), ty, span));
+        module.assigns.push(Assign {
+            target: Lvalue::Net(port),
+            value,
+            delay: None,
+            attrs: Attrs::new(),
+            span,
+        });
+    }
 }
 
 pub(crate) fn expr_to_lvalue(module: &Module, id: ExprId) -> Option<Lvalue> {
@@ -1665,6 +1889,133 @@ mod tests {
                 lo: 1
             }
             && flat.exprs[a.value].as_net() == Some(drive)));
+    }
+
+    /// **An inout port on a concatenation is the nets concatenated**: a bus
+    /// of a child on scalar inout ports of its parent, `.dq({b, a, bus[1]})`,
+    /// which was `I0033` and which Vivado takes. A cell driving the port
+    /// drives a net of its own assigned to all the pieces, an assignment to
+    /// one bit of the port is one to the piece that bit is (a whole net where
+    /// the piece is one), and a read reads the pieces concatenated. Would
+    /// catch the pieces in the wrong order, a slice of the port landing on a
+    /// neighbouring piece, a piece that is some bits of a wider net taking
+    /// the whole of it, and a net left naming a child's number (validation).
+    /// Would not catch what a later stage makes of an assignment to a
+    /// concatenation of pads: `tests/fpga_xray_io_gaps.rs` builds one.
+    #[test]
+    fn an_inout_on_a_concatenation_is_the_nets_concatenated() {
+        let span = span();
+        let mut design = Design::new();
+        let mut pad = ModuleBuilder::new("pad", span);
+        let io = pad.inout("io", Type::bits(3));
+        let o = pad.output("o", Type::bits(3));
+        let d = pad.input("d", Type::bits(3));
+        let en = pad.input("en", Type::bit());
+        let low = pad.input("low", Type::bit());
+        let (dv, env, iov, lowv) = (pad.net(d), pad.net(en), pad.net(io), pad.net(low));
+        pad.cell(
+            "tri",
+            CellKind::Tristate,
+            vec![(Name::new("a"), dv), (Name::new("en"), env)],
+            vec![(Name::new("y"), io)],
+        );
+        pad.assign(o, iov);
+        pad.assign(
+            Lvalue::Slice {
+                net: io,
+                hi: 1,
+                lo: 1,
+            },
+            lowv,
+        );
+        let pad_id = design.add_module(pad.finish());
+
+        let mut b = ModuleBuilder::new("top", span);
+        let pin_b = b.inout("b", Type::bit());
+        let pin_a = b.inout("a", Type::bit());
+        let bus = b.inout("bus", Type::bits(2));
+        let q = b.output("q", Type::bits(3));
+        let src = b.input("src", Type::bits(3));
+        let oe = b.input("oe", Type::bit());
+        let (bv, av, busv) = (b.net(pin_b), b.net(pin_a), b.net(bus));
+        let hi = b.slice(busv, 1, 1);
+        let joined = b.concat(vec![bv, av, hi]);
+        let (qv, srcv, oev) = (b.net(q), b.net(src), b.net(oe));
+        b.instance(
+            "u0",
+            ModuleRef::Resolved(pad_id),
+            vec![
+                (Name::new("io"), joined),
+                (Name::new("o"), qv),
+                (Name::new("d"), srcv),
+                (Name::new("en"), oev),
+                (Name::new("low"), oev),
+            ],
+        );
+        let top = design.add_module(b.finish());
+        let mut refused = design.clone();
+        design.flatten(top, &FlattenOptions::default()).unwrap();
+        assert_valid(&design);
+        let flat = design.module(top);
+        let net = |name: &str| flat.net_by_name(name).unwrap();
+        let (pin_b, pin_a, bus) = (net("b"), net("a"), net("bus"));
+        let pieces = Lvalue::Concat(vec![
+            Lvalue::Net(pin_b),
+            Lvalue::Net(pin_a),
+            Lvalue::Slice {
+                net: bus,
+                hi: 1,
+                lo: 1,
+            },
+        ]);
+        let drive = net("u0.io$drive");
+        assert!(
+            flat.assigns
+                .iter()
+                .any(|a| a.target == pieces && flat.exprs[a.value].as_net() == Some(drive)),
+            "the cell's drive is not on the three pieces"
+        );
+        // `io[1]` is the middle piece, the whole of `a`.
+        assert!(
+            flat.assigns.iter().any(|a| a.target == Lvalue::Net(pin_a)),
+            "the assignment to `io[1]` is not one to `a`"
+        );
+        // And `o` reads `{b, a, bus[1]}`.
+        let read = flat
+            .assigns
+            .iter()
+            .find(|a| matches!(a.target, Lvalue::Net(n) if flat.nets[n].name.as_str() == "u0.o"))
+            .map(|a| &flat.exprs[a.value].kind);
+        let Some(ExprKind::Concat(parts)) = read else {
+            panic!("`o` does not read a concatenation: {read:?}");
+        };
+        assert_eq!(parts.len(), 3);
+        assert_eq!(flat.exprs[parts[0]].as_net(), Some(pin_b));
+        assert_eq!(flat.exprs[parts[1]].as_net(), Some(pin_a));
+        assert!(matches!(
+            flat.exprs[parts[2]].kind,
+            ExprKind::Slice { base, hi: 1, lo: 1 } if flat.exprs[base].as_net() == Some(bus)
+        ));
+
+        // A concatenation of another width has no bits to share: refused.
+        let short = {
+            let module = refused.module_mut(top);
+            let (a, b) = (
+                module.net_by_name("a").unwrap(),
+                module.net_by_name("b").unwrap(),
+            );
+            let a = module.add_expr(Expr::new(ExprKind::Net(a), Type::bit(), span));
+            let b = module.add_expr(Expr::new(ExprKind::Net(b), Type::bit(), span));
+            module.add_expr(Expr::new(ExprKind::Concat(vec![b, a]), Type::bits(2), span))
+        };
+        refused.module_mut(top).instances[InstanceId::from_index(0)].connections[0].1 = short;
+        let diags = refused
+            .flatten(top, &FlattenOptions::default())
+            .unwrap_err();
+        assert_eq!(
+            diags.iter().filter_map(|d| d.code).collect::<Vec<_>>(),
+            [BAD_INOUT]
+        );
     }
 
     #[test]

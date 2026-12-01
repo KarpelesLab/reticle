@@ -313,6 +313,7 @@ Port connections become:
 | `out`   | net, slice or concat      | `assign <connection> = <child port net>` |
 | `inout` | a plain net of equal type | the two nets are merged                  |
 | `inout` | a constant slice or bit of a net, as wide | the port is those bits of the parent's net |
+| `inout` | a concatenation of nets and constant slices, as wide | the port is those pieces, the first the most significant |
 
 An inout on a slice was `I0033` until the SDRAM controller instantiated an
 `IOBUF` on each bit of its data bus, as Vivado takes it (2026-11-27). The
@@ -322,6 +323,19 @@ assignments to it, and a cell that drives the port (the cell library's
 assigned to the slice. An assignment to the port at a variable index, or the
 port used as a clock or an event, still cannot be moved onto the slice and is
 still `I0033`.
+
+An inout on a concatenation was `I0033` too, until a board's top level
+connected the same controller's data bus to sixteen scalar inout ports,
+`.sdram_dq({dq15, ..., dq0})`, which Vivado takes (2026-12-01). It is the
+slice's rewriting with one difference: the port is bits of *several* parent
+nets and a net maps onto one, so each piece gets a net in the child's copy
+that stands for its parent's. A read of the port reads the pieces
+concatenated, an assignment to `port[h:l]` assigns the pieces those bits are
+(a whole net where a piece is one), and a cell driving the port drives a net
+of its own assigned to all of them. The port's own net is left with nothing
+naming it. Refused as before: a variable index, a clock or an event, and the
+port in a sensitivity list; and a concatenation that is not the port's width
+or has a part that is not a net or a constant slice of one.
 
 Merging keeps the parent's net, so a chain of direct connections collapses
 onto the top-level net and costs nothing. Instances stay in place, under
