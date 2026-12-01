@@ -1,0 +1,56 @@
+# armv4t: an ARMv4T-compatible processor core -- the ARM-state and
+# Thumb-state instruction sets, the seven modes with their banked
+# registers, and the seven exceptions -- in a multi-cycle datapath on the
+# request/ready handshake rv32i uses. Software-visible behaviour is the
+# claim; the cycle counts of any particular silicon are not. TRACE builds
+# the retirement trace port the tests follow; turn it off and its
+# registers are not synthesised.
+#
+# An independent implementation written from public documentation. It is
+# not an Arm product, and is not endorsed by or licensed from Arm Ltd.
+name armv4t
+version 1.0.0
+license MIT
+description "ARMv4T-compatible core: ARM and Thumb states, seven modes, all exceptions, restartable aborts (base restored); multi-cycle, not cycle-exact"
+
+top armv4t
+target ice40
+target ecp5
+target xc7
+
+source rtl/armv4t.v
+
+param TRACE int 0 0..1
+
+port clk in
+port rst_n in
+port imem_addr out 32
+port imem_req out
+port imem_ready in
+port imem_rdata in 32
+port imem_abort in
+port dmem_addr out 32
+port dmem_req out
+port dmem_we out
+port dmem_be out 4
+port dmem_wdata out 32
+port dmem_ready in
+port dmem_rdata in 32
+port dmem_abort in
+port irq in
+port fiq in
+port trace_valid out
+port trace_pc out 32
+port trace_insn out 32
+port trace_thumb out
+port trace_exc out 3
+port trace_cpsr out 32
+port trace_spsr out 32
+port trace_reg_we out
+port trace_reg_addr out 5
+port trace_reg_data out 32
+port trace_mem_valid out
+port trace_mem_we out
+port trace_mem_addr out 32
+port trace_mem_be out 4
+port trace_mem_data out 32

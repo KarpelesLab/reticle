@@ -30,6 +30,7 @@ ip/
     inflate/  reticle.ip  README.md  rtl/inflate_adler.v
               rtl/inflate_window.v  rtl/inflate.v
   cpu/
+    armv4t/   reticle.ip  README.md  rtl/armv4t.v
     mos6502/  reticle.ip  rtl/mos6502.v
     rv32i/    reticle.ip  rtl/rv32i.v
   crypto/
@@ -128,6 +129,7 @@ It is distributed as part of the repository instead.
 | `ram_wrapper` | `ram_sdp`, `ram_sp` | portable block RAM wrappers, single and simple dual port, optional output register | — |
 | `rv32i` | `rv32i` | the whole RV32I base integer set, multi-cycle, machine-mode CSRs, traps and interrupts | — |
 | `mos6502` | `mos6502` | the documented MOS 6502: 56 mnemonics, 13 addressing modes, decimal mode, RES / NMI / IRQ / BRK, documented cycle counts | — |
+| `armv4t` | `armv4t` | ARMv4T-compatible core: the ARM and Thumb instruction sets, seven modes with banked registers, all seven exceptions, restartable aborts on the base-restored model; multi-cycle on `rv32i`'s bus and **not** cycle-exact. An independent implementation from public documentation, not an Arm product; `ip/cpu/armv4t/README.md` | — |
 | `eth_mac_rmii` | `eth_mac_rmii`, `eth_mac_tx`, `eth_mac_rx` | Ethernet MAC over RMII: preamble, frame check sequence, inter-frame gap | — |
 | `spiflash_xip` | `spiflash_xip` | execute-in-place SPI flash reader, read only and cache-less | — |
 | `sdram_ctrl` | `sdram_ctrl` | SDR SDRAM controller for x16 parts: power-up sequence, refresh, open rows per bank, datasheet timings in nanoseconds | — |
@@ -2495,6 +2497,34 @@ show a single `Unsynchronised` crossing. That is a real check on how the
 HDL is written, not on whether it compiles — a synchroniser written as
 one shift register instead of separate flops fails it.
 
+### And what the ARMv4T-compatible core executes
+
+`armv4t` is tested differently from the other two, because its
+instruction set is too large and too irregular for a hand-written
+assembler and a test per instruction to be the strongest thing
+available. It has a test file of its own, `tests/ip_armv4t.rs`, and
+three references that do not share an author; its
+[README](../ip/cpu/armv4t/README.md) says which claim rests on which and
+what each would miss.
+
+| Test | What it holds the core to |
+|------|---------------------------|
+| `the_corpus_is_what_the_generator_writes` | the five committed instruction streams in `testdata/ip/armv4t/` are byte for byte what `tools/armv4t_model.py` and `tools/armv4t_gen.py` write today (needs `python3`; skips without) |
+| `the_core_retires_what_the_model_retires` | 3900 retired instructions and exception entries against a clean-room model of the instruction set, record for record: address, word, state, exception, CPSR, SPSR, each register written by *physical* register, each data access with its byte lanes |
+| `wait_states_and_the_trace_parameter_change_nothing` | two of the streams against memories that stall at random on both ports, and a core built with `TRACE = 0` ending a program with the registers and memory the traced one has |
+| `every_exception_in_the_corpus_returns_where_the_manual_says` | the streams themselves, not the core: after each abort, interrupt and undefined instruction the manual's own return instruction resumes where the manual says, in both states — the one check on the link registers that does not go through the model's arithmetic |
+| `the_harness_catches_a_wrong_carry_out_of_lsr_32` | the corpus fails when the RTL's text is edited to clear that carry |
+| `the_harness_catches_a_base_register_loaded_by_its_own_ldm` | and when a block load's base keeps the written-back address, and when `STM` stores the base's new value first; and passes, as it should, with a term removed that turned out to be redundant |
+| `the_harness_catches_a_wrong_return_address_from_a_thumb_interrupt` | and when a Thumb-state interrupt's link register is one instruction short |
+| `the_core_agrees_with_the_single_step_vectors` | 150 of each of the 45 classes of the SingleStepTests ARM7TDMI vectors, on final architectural state and writes; fetched, never committed, skipped with a reason when absent. The vectors' cycle numbers are not read |
+| `compiled_c_runs_in_both_states` | a C program built by `arm-none-eabi-gcc -march=armv4t` as ARM code and as Thumb code — a CRC, a sort, 64-bit multiply and divide by hand, calls between the states, an SWI handler and an IRQ handler — with every result checked against the same arithmetic in Rust; skipped with a reason when the compiler is absent |
+| `a_long_random_run_matches_the_model` (`#[ignore]`) | 160 fresh streams |
+| `the_core_agrees_with_the_single_step_vectors_all_of_them` (`#[ignore]`) | all 2 250 000 vectors |
+
+**A green gate may have skipped three of these**: the corpus check wants
+`python3`, the vectors want `RETICLE_SST_ARM7TDMI` or the cached copy,
+and the C program wants the compiler. Each prints `skipped:` and why.
+
 ### A note on testbench discipline
 
 The two-domain tests present their inputs a fixed `SETUP` before each
@@ -2840,6 +2870,14 @@ exactly what this table is for.
 | `z80` | `z80` | UNDOCUMENTED_FLAGS=0 | LUT6 | 44 x dff, 3659 x lut | 18 |
 | `z80` | `z80` | UNDOCUMENTED_FLAGS=0 | iCE40 HX1K | 292 x SB_CARRY, 254 x SB_DFFESR, 49 x SB_DFFESS, 2 x SB_DFFSR, 1 x SB_DFFSS, 1 x SB_GB, 63 x SB_IO, 4237 x SB_LUT4 | 17 |
 | `z80` | `z80` | UNDOCUMENTED_FLAGS=0 | ECP5 45F | 179 x CCU2C, 1 x DCCA, 4080 x LUT4, 306 x TRELLIS_FF, 63 x TRELLIS_IO | 17 |
+| `armv4t` | `armv4t` | TRACE=0 | LUT4 | 34 x dff, 5027 x lut, 1 x memory 32x32, 3 x memrd, 1 x memwr | 43 |
+| `armv4t` | `armv4t` | TRACE=0 | LUT6 | 34 x dff, 4184 x lut, 1 x memory 32x32, 3 x memrd, 1 x memwr | 40 |
+| `armv4t` | `armv4t` | TRACE=0 | iCE40 HX1K | 486 x SB_CARRY, 1303 x SB_DFFE, 131 x SB_DFFER, 2 x SB_DFFES, 6 x SB_DFFR, 2 x SB_DFFS, 1 x SB_GB, 416 x SB_IO, 8516 x SB_LUT4 | 24 |
+| `armv4t` | `armv4t` | TRACE=0 | ECP5 45F | 265 x CCU2C, 1 x DCCA, 4544 x LUT4, 48 x TRELLIS_DPR16X4, 420 x TRELLIS_FF, 416 x TRELLIS_IO | 24 |
+| `armv4t` | `armv4t` | TRACE=1 | LUT4 | 48 x dff, 5171 x lut, 1 x memory 32x32, 3 x memrd, 1 x memwr | 43 |
+| `armv4t` | `armv4t` | TRACE=1 | LUT6 | 48 x dff, 4319 x lut, 1 x memory 32x32, 3 x memrd, 1 x memwr | 40 |
+| `armv4t` | `armv4t` | TRACE=1 | iCE40 HX1K | 486 x SB_CARRY, 1303 x SB_DFFE, 231 x SB_DFFER, 2 x SB_DFFES, 115 x SB_DFFR, 2 x SB_DFFS, 1 x SB_GB, 416 x SB_IO, 8622 x SB_LUT4 | 24 |
+| `armv4t` | `armv4t` | TRACE=1 | ECP5 45F | 265 x CCU2C, 1 x DCCA, 4644 x LUT4, 48 x TRELLIS_DPR16X4, 629 x TRELLIS_FF, 416 x TRELLIS_IO | 24 |
 | `eth_mac_rmii` | `eth_mac_rmii` | IFG_CYCLES=48 | LUT4 | 26 x dff, 314 x lut | 3 |
 | `eth_mac_rmii` | `eth_mac_rmii` | IFG_CYCLES=48 | LUT6 | 26 x dff, 278 x lut | 3 |
 | `eth_mac_rmii` | `eth_mac_rmii` | IFG_CYCLES=48 | iCE40 HX1K | 10 x SB_CARRY, 127 x SB_DFFER, 64 x SB_DFFES, 3 x SB_DFFR, 1 x SB_GB, 34 x SB_IO, 313 x SB_LUT4 | 3 |

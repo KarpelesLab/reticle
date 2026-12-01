@@ -382,6 +382,18 @@ const VARIANTS: &[Variant] = &[
         top: "z80",
         params: &[("UNDOCUMENTED_FLAGS", "0")],
     },
+    // The ARMv4T-compatible core, without its retirement trace port and
+    // with it. Its own tests are in `tests/ip_armv4t.rs`.
+    Variant {
+        package: "armv4t",
+        top: "armv4t",
+        params: &[("TRACE", "0")],
+    },
+    Variant {
+        package: "armv4t",
+        top: "armv4t",
+        params: &[("TRACE", "1")],
+    },
     Variant {
         package: "eth_mac_rmii",
         top: "eth_mac_rmii",
