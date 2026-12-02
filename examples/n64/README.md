@@ -352,6 +352,18 @@ to disagree with, and `cic_seed` is only ever compared with `78` and
   transfer to end (its README, "the processor reaching a memory during
   a DMA"), so the fetch of the next instruction stands behind each
   megabyte. The boot code is written as if a console does not do that.
+* **A console does not do that, and `n64_rsp` no longer does.** The
+  n64brew wiki's page on the RSP's interface says its memories have no
+  arbiter, and libdragon's boot code runs from DMEM while its
+  transfers out of IMEM clear RDRAM; that package's README, "The
+  processor during a transfer", has both. The processor's access to
+  either memory is now answered within three clocks of a transfer's
+  own, and the same 2 400 000 clocks after a stub of 72 693 retire
+  **359 962 instructions, all agreeing with the executor**, in 560 s of
+  simulation. All but one of the 119 936 values the executor was given
+  are reads of SP_DMA_FULL in the boot code's own loop at `A400_033C`,
+  which is where it now waits: for room to queue the next megabyte.
+  The megabytes themselves are as slow as they were.
 * **What skipping idle clocks in the simulator would change: little, as
   far as can be told without it.** The console is not idle while it
   clears memory. The RSP's DMA, `n64_rdram`'s arbiter and `sdram_burst`
@@ -787,7 +799,7 @@ interrupt line cut; the 4 MiB limit removed.
   Both need the access size and the low address bits, which
   `vr4300`'s bus does not carry.
 * **A test ROM reaching its tests.** n64-systemtest's ROM starts
-  through its own boot code and agrees with the executor for the 141
-  instructions simulation was taken through; its boot then clears
-  8 MiB by SP DMA, which is hours of simulation ("Booting").
+  through its own boot code and agrees with the executor for the
+  359 962 instructions simulation was taken through; its boot clears
+  8 MiB by SP DMA, sixteen million clocks of it ("Booting").
 * **A board.**

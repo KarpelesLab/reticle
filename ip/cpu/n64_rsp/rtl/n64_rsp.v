@@ -102,7 +102,9 @@
 //   is what the executor it is held to does, where a DMA is instant.
 //   DMA_BUSY is real, for the processor to wait on. A third transfer
 //   asked for while one runs and one waits is not refused or lost: the
-//   write waits. And the two memories wait for a transfer to end.
+//   write waits. The two memories do not wait for a transfer to end:
+//   the processor has them in any clock the transfer is not itself
+//   reading or writing one, and sees them as they then are.
 //
 //   Any of the part's timing: the pipeline, the three-cycle latency a
 //   test ROM notes between a multiply and the accumulator, the one
@@ -1016,7 +1018,11 @@ module n64_rsp (
     wire dma_act  = dma_busy & (state == S_IDLE);
     wire dma_far  = dma_ram[23];            // past 8 MiB
     wire dma_put  = dma_act & (dma_st == D_PUT);
-    wire dma_mem_use = dma_act;
+    // The clocks in which a transfer has the memories: the two of a put,
+    // and the two in which it asks for the words it sends. In every other
+    // clock of a transfer — while RDRAM is asked, answers or takes its
+    // beats — they are free, and the processor may have them.
+    wire dma_mem_use = dma_act & ((dma_st == D_PUT) | (dma_st == D_GET0) | (dma_st == D_GET1));
     wire [9:0]  dma_word = {dma_mem[11:3], dma_half};
     wire [31:0] dm_q_w;
     wire [31:0] dma_q    = dma_mem[12] ? im_q : dm_q_w;
@@ -1062,13 +1068,19 @@ module n64_rsp (
     wire       rp_ask   = rq & ~rp_busy;
     wire       go       = ~halted & ~dma_busy & ~rp_ask;
     wire       rp_dmareg = rp_isreg & rq_we & ~rq_addr[4];
-    // While a transfer runs the processor is answered at once, except
-    // that the memories wait for it, and so does a write of a DMA
-    // register once a second transfer is already waiting (or in the one
-    // cycle in which the first ends).
+    // While a transfer runs the processor is answered: a register at
+    // once, and a memory in the first clock in which the transfer is not
+    // itself reading or writing one, so within three. It sees the memory
+    // as it is in that clock. On the part nothing arbitrates at all and
+    // software runs from DMEM while a transfer out of IMEM goes on
+    // (libdragon's boot code does); README.md, "The processor during a
+    // transfer", has the sources. Only a write of a DMA register waits,
+    // once a second transfer is already waiting (or in the one cycle in
+    // which the first ends).
     wire       dma_fin  = dma_act & (dma_st == D_ADV) & dma_last & (dma_cnt == 8'd0);
     wire       rp_grant = rp_ask & in_idle
-                        & ~(dma_busy & (rp_ismem | (rp_dmareg & (q_full | dma_fin))));
+                        & ~(rp_ismem & dma_mem_use)
+                        & ~(dma_busy & rp_dmareg & (q_full | dma_fin));
     wire       rp_sp_rd = rp_grant & rp_isreg & ~rq_we;
     wire       rp_sp_wr = rp_grant & rp_isreg & rq_we;
     // A word of DMEM, for the processor and for DMA: four of the lanes.

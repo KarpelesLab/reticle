@@ -17,6 +17,8 @@
 //! | `the_rdp_reads_dmem_while_the_rsp_runs` | the XBUS port answers with what DMEM held, and takes nothing from the core, a DMA or the processor |
 //! | `a_broken_xbus_does_not_pass` | three faults in that port are each caught |
 //! | `instructions_take_the_clocks_the_header_says` | the clocks each kind of instruction takes, counted |
+//! | `the_processor_reaches_a_memory_while_a_transfer_runs` | the processor's reads and writes of DMEM and IMEM are answered within seven clocks while an SP DMA runs, with what the memory holds, and the transfer moves what it should beside them |
+//! | `a_broken_arbiter_does_not_pass` | three faults in that are each caught |
 //!
 //! What none of this catches: anything the executor has wrong, which only
 //! n64-systemtest stands against, and for the vector unit's arithmetic
@@ -994,8 +996,8 @@ fn a_broken_rsp_does_not_pass() {
         ),
         (
             "the processor's write of a DMA register waits for the transfer to end",
-            "& ~(dma_busy & (rp_ismem | (rp_dmareg & (q_full | dma_fin))));",
-            "& ~(dma_busy & (rp_ismem | rp_dmareg));",
+            "& ~(dma_busy & rp_dmareg & (q_full | dma_fin));",
+            "& ~(dma_busy & rp_dmareg);",
         ),
         (
             "a transfer that waited begins where the one before it ended",
@@ -1145,5 +1147,202 @@ fn a_broken_xbus_does_not_pass() {
             answers.len(),
             wrong.len()
         );
+    }
+}
+
+/// What [`processor_beside_a_transfer`] counted.
+struct Beside {
+    /// Accesses to a memory answered while a transfer ran.
+    answered: u64,
+    /// The most clocks one of them took, from asking to the answer taken.
+    longest: u64,
+    /// What was not as it should be.
+    wrong: Vec<String>,
+}
+
+/// Two transfers, with the processor in the memories all the while, as
+/// libdragon's boot code is: it runs from DMEM, its stack is there, and
+/// it clears RDRAM by SP DMA out of IMEM as it goes.
+///
+/// First 8 KiB out of IMEM to RDRAM, with the processor reading and
+/// writing all of DMEM and reading IMEM. Then 2 KiB from RDRAM into the
+/// lower half of DMEM, with the processor reading and writing the upper
+/// half and IMEM. Every read is compared with a model of the two
+/// memories kept here, and at the end RDRAM, DMEM and IMEM are.
+///
+/// The processor never touches a word a running transfer writes, nor
+/// writes one it reads: what happens there is a matter of clocks, and no
+/// document says.
+fn processor_beside_a_transfer(design: &Design) -> Beside {
+    let mut r = Rsp::new(design);
+    let mut rng = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let low = |v: u64| u32::try_from(v & 0xFFFF_FFFF).expect("32 bits");
+    // [0] is DMEM and [1] IMEM, as the processor should find them.
+    let mut model = [[0u32; 1024]; 2];
+    for (bank, base) in [(0, R_DMEM), (1, R_IMEM)] {
+        for i in 0..1024u64 {
+            let word = low(next());
+            model[bank][usize::try_from(i).expect("small")] = word;
+            r.port(base + i, Some(word));
+        }
+    }
+    let source = model[1];
+    let mut out = Beside {
+        answered: 0,
+        longest: 0,
+        wrong: Vec::new(),
+    };
+    let dma_busy = r.net_named("dma_busy");
+    // `from` is the first word of DMEM the processor may touch, and
+    // `imem` whether it may write IMEM.
+    let mut beside =
+        |r: &mut Rsp, out: &mut Beside, model: &mut [[u32; 1024]; 2], from: u64, imem: bool| {
+            r.bound = Some(7);
+            while r.get(dma_busy) == 1 {
+                let pick = next();
+                let bank = usize::try_from(pick >> 8 & 1).expect("a bit");
+                let index = if bank == 0 {
+                    from + (pick >> 16) % (1024 - from)
+                } else {
+                    (pick >> 16) % 1024
+                };
+                let write = pick & 3 == 0 && (bank == 0 || imem);
+                let base = if bank == 0 { R_DMEM } else { R_IMEM };
+                let slot = &mut model[bank][usize::try_from(index).expect("small")];
+                let before = r.clocks;
+                if write {
+                    *slot = low(next());
+                    r.port(base + index, Some(*slot));
+                } else {
+                    let got = r.port(base + index, None);
+                    if got != *slot && out.wrong.len() < 8 {
+                        out.wrong.push(format!(
+                            "word {index:#x} of memory {bank} read {got:08x} during a transfer and \
+                         holds {:08x}",
+                            *slot
+                        ));
+                    }
+                }
+                out.answered += 1;
+                out.longest = out.longest.max(r.clocks - before);
+                assert!(r.clocks < 400_000, "a transfer does not end");
+            }
+            r.bound = None;
+        };
+
+    // Out of IMEM: two rows of 4 KiB, the second wrapping onto the first.
+    r.port(R_REGS, Some(0x1000));
+    r.port(R_REGS + 1, Some(0));
+    r.port(R_REGS + 3, Some(1 << 12 | 0xFFF));
+    beside(&mut r, &mut out, &mut model, 0, false);
+    for i in 0..2048u32 {
+        let half = |a: u32| u32::from(r.ram.mem.get(&a).copied().unwrap_or(0));
+        let got = half(2 * i) << 16 | half(2 * i + 1);
+        let want = source[(i % 1024) as usize];
+        if got != want && out.wrong.len() < 8 {
+            out.wrong.push(format!(
+                "RDRAM word {i:#x} is {got:08x} after the transfer out of IMEM, not {want:08x}"
+            ));
+        }
+    }
+    // Into the lower half of DMEM, from where RDRAM now holds IMEM's
+    // upper half.
+    r.port(R_REGS, Some(0));
+    r.port(R_REGS + 1, Some(0x800));
+    r.port(R_REGS + 2, Some(0x7FF));
+    model[0][..512].copy_from_slice(&source[512..]);
+    beside(&mut r, &mut out, &mut model, 512, true);
+    for (bank, base) in [(0, R_DMEM), (1, R_IMEM)] {
+        for i in 0..1024u64 {
+            let got = r.port(base + i, None);
+            let want = model[bank][usize::try_from(i).expect("small")];
+            if got != want && out.wrong.len() < 8 {
+                out.wrong.push(format!(
+                    "word {i:#x} of memory {bank} is {got:08x} at the end, not {want:08x}"
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// The console's processor is not held by an SP DMA: it reads and writes
+/// the RSP's two memories while one runs. libdragon's boot code relies on
+/// it — it executes from DMEM, with its stack there, while its own
+/// transfers out of IMEM clear RDRAM "in background" — and the n64brew
+/// wiki says the part has no arbiter there at all (README.md, "The
+/// processor during a transfer").
+///
+/// Catches: a port that makes a memory access wait for the transfer (the
+/// bound is seven clocks; this RTL did exactly that); an access that
+/// returns something other than the memory's word; an access that takes
+/// the memory in a clock the transfer needs it, by what the transfer then
+/// moves; a write by the processor lost.
+///
+/// Does not catch: what the processor sees in a word the running transfer
+/// is writing, or what the transfer sends of a word the processor writes
+/// under it — the test stays out of those, the part corrupts there by the
+/// wiki's account, and here it is a matter of clocks. Nor anything with
+/// the core running: a transfer stops it.
+#[test]
+fn the_processor_reaches_a_memory_while_a_transfer_runs() {
+    let seen = processor_beside_a_transfer(rsp_design());
+    assert!(seen.wrong.is_empty(), "{}", seen.wrong.join("; "));
+    assert!(
+        seen.answered > 1000,
+        "only {} accesses were made while a transfer ran",
+        seen.answered
+    );
+    println!(
+        "{} reads and writes of DMEM and IMEM answered while a transfer ran, the slowest {} \
+         clocks from asking to the answer taken",
+        seen.answered, seen.longest
+    );
+}
+
+/// That test broken three ways, each of which it has to notice.
+#[test]
+fn a_broken_arbiter_does_not_pass() {
+    let faults = [
+        (
+            "the memories wait for a transfer to end",
+            "& ~(rp_ismem & dma_mem_use)",
+            "& ~(rp_ismem & dma_busy)",
+        ),
+        (
+            "the processor takes the memory while a transfer asks for its second word",
+            "(dma_st == D_PUT) | (dma_st == D_GET0) | (dma_st == D_GET1));",
+            "(dma_st == D_PUT) | (dma_st == D_GET0));",
+        ),
+        (
+            "the processor takes the memory from a transfer's put",
+            "(dma_st == D_PUT) | (dma_st == D_GET0) | (dma_st == D_GET1));",
+            "(dma_st == D_GET0) | (dma_st == D_GET1));",
+        ),
+    ];
+    for (what, find, replace) in faults {
+        let mut sources = sources();
+        let mut found = 0;
+        for (_, text) in &mut sources {
+            found += text.matches(find).count();
+            *text = text.replace(find, replace);
+        }
+        assert_eq!(
+            found, 1,
+            "the text for `{what}` is in the RTL {found} times"
+        );
+        let design = design_from(&sources);
+        // A processor kept waiting is a panic in the port; anything else
+        // is in the list.
+        let caught = catch_unwind(AssertUnwindSafe(|| processor_beside_a_transfer(&design)))
+            .map_or(true, |seen| !seen.wrong.is_empty());
+        assert!(caught, "an RSP in which {what} passes");
+        println!("caught: {what}");
     }
 }

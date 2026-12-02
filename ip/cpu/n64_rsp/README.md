@@ -12,7 +12,8 @@ transfer is done, so that what a program sees cannot depend on how long
 RDRAM takes. Software that polls DMA_BUSY is unaffected; software that
 counts on work done during a transfer is slower by it. **The console's
 processor does not stop**: it is answered while a transfer runs, sees
-DMA_BUSY, and may queue the next.
+DMA_BUSY, may queue the next, and reads and writes DMEM and IMEM
+meanwhile ([the processor during a transfer](#the-processor-during-a-transfer)).
 
 **Read [where the rules came from](#where-the-rules-came-from) before
 trusting the vector unit.** Most of its arithmetic is in no document
@@ -46,10 +47,11 @@ testdata/ip/n64_rsp_timing.v     the RSP behind four pins, to time it
 | `xbus_req`, `xbus_addr[11:3]`, `xbus_ready`, `xbus_data[63:0]` | DMEM for the RDP, when its command list is there (DPC_STATUS's XBUS): `xbus_req` held with the address until the cycle `xbus_ready` is up, in which `xbus_data` is the eight bytes at that address, the first highest. Read in any cycle in which neither the core, a DMA nor the processor has DMEM; answered two cycles after that, from a register. The core is not stopped |
 | `dbg_step`, `dbg_pc`, `dbg_reg`, `dbg_data` | the instruction completing on the next edge, for a testbench |
 
-An access by the processor waits for the instruction in flight to end,
-and one to a memory for a DMA to end as well. On the part nothing
-arbitrates and a collision loses the RSP's access; here nothing is lost
-and the order is a matter of clocks.
+An access by the processor waits for the instruction in flight to end.
+It does not wait for a DMA: a memory is the processor's in any clock in
+which the transfer is not itself reading or writing one, which is
+within three. On the part nothing arbitrates and a collision loses the
+RSP's access; here nothing is lost and the order is a matter of clocks.
 
 **The XBUS port is as `n64_rdp`'s owner proposed it** (`docs/n64.md`
 section 10 on their branch), with one thing settled that the proposal
@@ -146,6 +148,50 @@ hold. It used to be that every write of a DMA register waited for the
 running transfer, so a processor queueing transfers stood still for
 each of them.
 
+### The processor during a transfer
+
+**The rule: a read or a write of DMEM or IMEM by the processor is
+answered while a transfer runs, with the memory as it is in that
+clock.** It is made in a clock in which the transfer has neither memory
+— every clock but the two of a put and the two in which it asks for the
+words it sends — so it waits three clocks at most, and the transfer
+loses none.
+
+**This package used to make such an access wait for the transfer's
+end**, and its table of choices said so: "it waits for the transfer;
+the wiki says the part corrupts the access". That was a choice made
+where nothing had been read to settle it, and it was the wrong one. It
+stopped the console's processor for two million clocks a megabyte in
+the one program known to do this, which is a boot code. What was read
+since, and what each says:
+
+| Source | What it says | What it supports |
+|---|---|---|
+| the n64brew wiki, *Reality Signal Processor/Interface*, on DMEM and IMEM | the memory is single-port; "there is no bus arbiter"; when both processors reach it "VR4300 wins the race, so the RSP write is lost"; "if a DMA was in progress, the address of the memory access performed by VR4300 becomes the current address of the DMA transfer, corrupting it"; and so the VR4300 "should access DMEM/IMEM only when RSP is halted". Under SP_STATUS: HALT does not pause a transfer, and software should "wait for `DMA_BUSY` to be cleared before accessing the memory banks, or corruption can happen" | **the processor is never made to wait** — there is nothing that could make it. What suffers on the part is the transfer |
+| libdragon's boot code, `boot/ipl3.c` (read: its header comment, `rsp_bzero_init`, `rsp_bzero_async`, `mem_bank_init`, `stage1pre`) and `boot/minidragon.h` | it runs from DMEM through the uncached segment with its stack at the top of DMEM, and clears RDRAM by transfers of a megabyte each out of a zeroed IMEM "in background ... while the rest of the IPL3 code is running", asking only SP_DMA_FULL before each and SP_DMA_BUSY once at the end. It gives a megabyte as "~2.5 ms" | **fetches, loads and stores in DMEM go on beside a transfer out of IMEM and neither disturbs the other**, on consoles: this is the boot code of every libdragon ROM |
+| n64-systemtest, `src/tests/sp_memory/dma.rs` and `src/rsp/rsp.rs` | every test starts a transfer, waits in `wait_until_dma_completed` on SP_STATUS, and only then reads SP memory | nothing either way: **no test reads or writes a memory during a transfer** |
+
+The wiki and the boot code do not quite agree: by the wiki's sentence a
+processor's fetch from DMEM would move a running transfer's address,
+and the boot code fetches thousands of times beside each megabyte and
+still expects memory cleared. The wiki does not say whether DMEM and
+IMEM are one memory for this purpose. Two readings fit both — the two
+are separate memories and only an access to the one the transfer uses
+disturbs it; or the disturbance is real and harmless there because the
+source is all zeros — and nothing read tells them apart. **So what is
+supported is the half that is built: the processor is answered, and an
+access to the memory a transfer is not using leaves the transfer
+alone.** What an access to the memory a transfer *is* using does on the
+part — corruption, by the wiki — is not built: here it is simply made
+between two of the transfer's own accesses, and both are right.
+
+Where that leaves the executor, on which a transfer is over inside the
+write that starts it: it and this RTL agree wherever software keeps out
+of the words a running transfer writes and does not write the words it
+reads, which is everything the wiki allows and everything the boot code
+does. Inside those words they differ by what the clock decides, the
+part differs from both, and no test here goes there.
+
 ## What is not done
 
 - **Running during a DMA**, as above. And **a third transfer**: a
@@ -158,7 +204,8 @@ each of them.
   is "very buggy" — MFC0 and MTC0 misbehave in it. This does the
   documented intent, one instruction each time HALT is cleared.
 - **The collision of the processor and the RSP on one memory**, which on
-  the part loses an access.
+  the part loses an access; and of the processor and a transfer on one
+  memory, which on the part moves the transfer's address.
 
 ## Where the rules came from
 
@@ -223,7 +270,7 @@ VRSQH read the lane that the low three bits of the element field name.
 | a link taken by a jump inside another branch's delay slot | the address after the slot being executed, as the VR4300 was measured to do; the ROM passes either way |
 | single step | one instruction each time HALT is cleared |
 | the processor and the RSP reaching one memory or register in one cycle | the processor waits |
-| the processor reaching a memory during a DMA | it waits for the transfer; the wiki says the part corrupts the access |
+| the processor reaching the memory a DMA is using | it is answered between two of the transfer's own accesses and neither is disturbed; the wiki says the part corrupts the transfer. (This row said the processor waits for the transfer to end, for either memory. It no longer does: see [the processor during a transfer](#the-processor-during-a-transfer)) |
 | an address register written while no transfer runs | reads back at once; the wiki says the new value is not seen until a transfer takes it. No test here or in the ROM tells the two apart |
 | how many RSP instructions run for one of the processor's | in the executor, one; in a console, whatever the two clocks give. Nothing is timed |
 | the DP's registers through COP0 8 to 15 | passed to another block; no test here reaches them |
@@ -242,6 +289,8 @@ VRSQH read the lane that the low three bits of the element field name.
 | `instructions_take_the_clocks_the_header_says` | the table above drifting from the RTL | |
 | `the_rdp_reads_dmem_while_the_rsp_runs` | the XBUS port: seven cases run with an RDP asking for eight bytes of DMEM after eight bytes at random addresses without a pause — 24 348 reads — every answer compared with what DMEM held in the cycle of the read, and every case still ending as the executor says, so the port takes nothing from the core, a DMA or the processor | what the RDP does with it; that only 801 of those reads fall while the core runs, the cases being short; it learns the cycle of a read from an internal net |
 | `a_broken_xbus_does_not_pass` | that test being unable to fail: a read made while the core has the memory, the second half of a line answered with the first, the RDP's address taking the memory from a DMA — each caught | |
+| `the_processor_reaches_a_memory_while_a_transfer_runs` | a processor held by a transfer, which is what this package did: 8 KiB go out of IMEM and 2 KiB into half of DMEM while the processor makes 3 328 reads and writes of both memories, each answered within seven clocks (six is the slowest counted) and each read compared with a model of the memory; then RDRAM, DMEM and IMEM are compared, so an access that took the memory from the transfer shows in what the transfer moved | what the processor sees in a word the running transfer writes, or what a transfer sends of a word written under it: the test keeps out of both. Anything with the core running, since a transfer stops it. It would not have caught the old behaviour being *wrong* — only a document could — it catches it coming back |
+| `a_broken_arbiter_does_not_pass` | that test being unable to fail: the memories made to wait for the transfer again, the processor given the memory in the clock a transfer asks for its second word, and in the clocks of a put — each caught | |
 
 **Two more cases are of SP DMA started by the processor**
 (`cpu_dma_*`): a dozen transfers each, written to the registers one
