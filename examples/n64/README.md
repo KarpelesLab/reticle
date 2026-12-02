@@ -386,25 +386,20 @@ other. (At 36 453 this paragraph said the console did not fit.)
 
 ## Timing
 
-**The figure below is for the console before the VI, the AI, the SI,
-the processor's FPU and the RSP were added** — 12 733 LUT6, of which
-this one is 28 057 — and with the sources of that console in place of
-the list in the command. **This console has not been placed and
-routed.** Alone on this part, by their own READMEs, the FPU is 14.15 ns
-and the RSP 14.60 ns, both inside the 16 ns; what the whole makes of it
-is not known.
-
-**14.87 ns between registers, against the 16 ns of 62.5 MHz.** That is
-the flow's own timing model (`--timing-driven`, fitted to Vivado's timer
-at grade 2), not Vivado's figure and not a part's, for the console
-placed and routed whole behind [`rtl/n64_timing.v`](rtl/n64_timing.v):
-every input of `n64_console` out of a shift register fed from one pin,
-every output registered and folded into one pin, so that no pinout
-decides the answer. From this directory:
+**15.99 ns between registers, against the 16 ns of 62.5 MHz: this
+console, with the FPU and the RSP in it, routes and meets its clock with
+a hundredth of a nanosecond to spare.** That is the flow's own timing
+model (`--timing-driven`, fitted to Vivado's timer at grade 2), not
+Vivado's figure and not a part's, for the console placed and routed
+whole behind [`rtl/n64_timing.v`](rtl/n64_timing.v): every input of
+`n64_console` out of a shift register fed from one pin, every output
+registered and folded into one pin, so that no pinout decides the
+answer. From this directory:
 
 ```sh
 reticle fpga rtl/n64_timing.v rtl/n64_console.v rtl/n64_core.v \
     rtl/n64_cart.v rtl/n64_boot.v ../../ip/cpu/vr4300/rtl/*.v \
+    ../../ip/cpu/n64_rsp/rtl/*.v \
     ../../ip/memory/n64_rdram/rtl/*.v ../../ip/bus/n64_mi/rtl/n64_mi.v \
     ../../ip/bus/n64_pi/rtl/n64_pi.v ../../ip/bus/n64_si/rtl/n64_si.v \
     ../../ip/video/n64_vi/rtl/n64_vi.v ../../ip/audio/n64_ai/rtl/n64_ai.v \
@@ -415,15 +410,31 @@ reticle fpga rtl/n64_timing.v rtl/n64_console.v rtl/n64_core.v \
     --timing-endpoints endpoints.txt
 ```
 
-`routed timing estimate: sys 14.87 ns of 16 ns`, with no endpoint late.
-The placer's own last estimate before routing was 19.80 ns, which is
-the overstatement the other large designs here have seen.
+`routed timing estimate: sys 15.99 ns of 16 ns`, no endpoint late of
+359 791 lines of them, all 41 760 signals routed. The placer's own last
+estimate before routing was 26.82 ns, which is the overstatement the
+other large designs here have seen, larger. Both checks that are never
+weakened, as the flow printed them: `decoded: 1879253 bit(s) over 13728
+tile(s) into 1181599 feature(s) ... 0 bit(s) unexplained`, and `the
+interconnect arcs those bits select are exactly the ones the router
+chose and the block RAM ties added`.
 
-**The limit is the processor's, not the console's.** The latest 47
-endpoints, everything over 14 ns, are inside `vr4300`: its TLB search
+**The limit is the RSP's.** Of the 307 endpoints over 14 ns, 306 are
+inside `n64_rsp`: the write data of its vector registers first
+(`u_vreg.g_lane[1]`, 15.99 ns, and 122 endpoints over 15 ns, all of
+them the RSP's), then the write enables of its data memory's byte lanes
+at 15.31 ns. The processor's latest is its TLB search (`xl_pfn`) at
+14.09 ns, and outside the two processors the latest is the VI's `left`
+counter at 13.82 ns. The RSP alone, in its own README, is 14.60 ns: the
+console costs it 1.4 ns, which is the fuller part.
+
+**What it was before.** The console of step 3 — no VI, AI, SI, FPU or
+RSP, 12 733 LUT6 — was 14.87 ns by the same command without the RSP's
+sources, the placer's estimate 19.80 ns. The latest 47
+endpoints, everything over 14 ns, were inside `vr4300`: its TLB search
 first (`xl_pfn`, `xl_d`, at 14.87 ns), which is the worst path of the
 core alone in its own README at 14.56 ns, then the registers TLBR
-loads. Outside the processor the latest endpoint is 12.10 ns, on the
+loads. Outside the processor the latest endpoint was 12.10 ns, on the
 way from its bus address into the PI and the boot ROM. The bus's answer
 is chosen by which block answers and not by the address, which keeps
 the address decode off the way back into the processor. A build before
@@ -435,17 +446,28 @@ change's; what the change did is move which paths are last.
 What qualifies the figure:
 
 - **One seed, at `--place-effort 1`**, a tenth of the default, on a
-  machine running other builds; the run took 25 minutes. A
-  full-effort placement is normally better.
+  machine running other builds; the run took 54 minutes, 28 of them
+  placement and the rest two rounds of routing. A full-effort placement
+  is normally better. **A margin of 0.01 ns on one seed is not a margin:
+  another placement may as well be late by as much**, and the next block
+  to go in will be.
+- **The flow that grows its own region did not route it.** A build of
+  the branch that loads more fabric by itself, given this command
+  without `--region`, loaded 33,26 to 147,197, placed, and then routed
+  nothing: `the router gave up: no path exists from the driver of
+  console.core.g_rsp.rsp.imem$rd0_w0_d0[8] to $lut45432.I1[0]: the
+  architecture has no wire joining them`. The same netlist with the
+  whole die given by hand, on this branch's flow, is the result above.
+  Which of the two differences decided it was not found.
 - **`--region 0,0,147,208 --max-pips 90000000` is needed.** With four
   pins the flow loads the fabric around them, which holds 12 000
   lookup-table sites, and it refused an earlier build of this console,
   a hundred tables larger: "the design needs 12116 `lut` site(s) and the
   part has 12000". The whole die is a large thing to load:
   `ip/video/h264_dec/README.md` measured 5 GB for it.
-- **It leaves 1.1 ns, and it is the console at a fifth of its size.**
-  The blocks to come will not make the processor's paths shorter, and a
-  fuller part routes worse.
+- **There is no RDP in it.** At step 3 this list said 1.1 ns were left
+  on a fifth of the part and that a fuller part routes worse; it does,
+  and at 44% nothing is left.
 - **The SDRAM's pins are not in it.** `n64_timing` has no PHY: the
   controller's outputs go to a register and its inputs come from one.
   `sdram_burst`'s own README times the controller with its 7-series

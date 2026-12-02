@@ -209,7 +209,8 @@ it queues and reads it one controller. There is no RSP and no RDP yet,
 no filter on the picture, and no game, ever. On the XC7A100T-FGG484
 that console, with the RSP of [`ip/cpu/n64_rsp`](../ip/cpu/n64_rsp) in
 it, is 28 057 LUT6 and 6 986 flip-flops, 44% of the part's tables with
-no RDP; what has and has not been timed is in its README,
+no RDP, and routes at 15.99 ns of the 16 its clock allows; what
+qualifies that is in its README,
 and none of the six new packages is in the footprint table below;
 their numbers are in `examples/n64/README.md`. Each has a README that
 says, behaviour by behaviour, which sentence of the n64brew wiki it is
