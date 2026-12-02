@@ -188,9 +188,12 @@ fn round_up(rm: u32, sign: bool, odd: bool, half: bool, sticky: bool) -> bool {
 /// `sticky`) to the format. A caller that sets `sticky` must supply at
 /// least `m + 3` significant bits.
 ///
-/// `tiny` is judged before rounding. Measured: judged after, two of
-/// n64-systemtest's `COP1: DIV.S` cases fail — the smallest normal number
-/// divided by 1.0000001, rounded back up to it, is still an underflow.
+/// `tiny` is judged before rounding. Partly measured: a result that
+/// rounds up to the smallest normal number is still an underflow (two of
+/// n64-systemtest's `COP1: DIV.S` cases say so). IEEE's "after rounding"
+/// with an unbounded exponent differs from this only within a quarter of
+/// a unit below that number, and the ROM does not tell them apart; the
+/// model's comment has the account.
 fn round_pack(f: Format, sign: bool, exp: i32, sig: u128, sticky: bool, rm: u32) -> Outcome {
     let m = f.m as i32;
     let emin = 1 - f.bias();

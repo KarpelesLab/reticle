@@ -85,7 +85,8 @@ fn sources() -> Vec<(String, String)> {
 
 /// Elaborates the core from `sources`. With `count_on_step` Count follows
 /// instructions, as the model's does; without, it follows `count_tick`.
-fn design_from(sources: &[(String, String)], count_on_step: bool) -> Design {
+/// With `fpu` it has CP1.
+fn design_from(sources: &[(String, String)], count_on_step: bool, fpu: bool) -> Design {
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();
     let mut files = Vec::new();
@@ -103,7 +104,8 @@ fn design_from(sources: &[(String, String)], count_on_step: bool) -> Design {
     let refs: Vec<_> = files.iter().collect();
     let options = ElabOptions::new(Dialect::Verilog2005)
         .with_top("vr4300")
-        .with_param("COUNT_ON_STEP", if count_on_step { "1" } else { "0" });
+        .with_param("COUNT_ON_STEP", if count_on_step { "1" } else { "0" })
+        .with_param("FPU", if fpu { "1" } else { "0" });
     let design = elaborate(&refs, &options, &mut diags);
     assert!(!diags.has_errors(), "{}", diags.render(&map));
     design.expect("a design")
@@ -111,7 +113,13 @@ fn design_from(sources: &[(String, String)], count_on_step: bool) -> Design {
 
 fn core_design() -> &'static Design {
     static DESIGN: OnceLock<Design> = OnceLock::new();
-    DESIGN.get_or_init(|| design_from(&sources(), true))
+    DESIGN.get_or_init(|| design_from(&sources(), true, false))
+}
+
+/// The core with CP1.
+fn fpu_design() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| design_from(&sources(), true, true))
 }
 
 // ---------------------------------------------------------------------------
@@ -145,6 +153,10 @@ struct Case {
     pc: u64,
     /// Every word the run wrote, as it ends.
     out: BTreeMap<u32, u32>,
+    /// The case is for a core with CP1, and ends with these in it.
+    fpu: bool,
+    fgr: [u64; 32],
+    fcsr: u64,
 }
 
 fn hex(word: &str) -> u64 {
@@ -208,6 +220,9 @@ fn parse_corpus(text: &str) -> Vec<Case> {
                 case.lo = hex(words[2]);
                 case.pc = hex(words[3]);
             }
+            "fpu" => case.fpu = true,
+            "fgr" => case.fgr[usize::try_from(dec(words[1])).expect("a register")] = hex(words[2]),
+            "fcsr" => case.fcsr = hex(words[1]),
             "end" => cases.push(cur.take().expect("a case to end")),
             other => panic!("the corpus has a `{other}` line"),
         }
@@ -274,6 +289,9 @@ struct Core<'d> {
     hi: NetHandle,
     lo: NetHandle,
     regs: MemHandle,
+    /// CP1's registers and FCSR's fields, when the core has an FPU.
+    fgr: Option<MemHandle>,
+    fcsr: Vec<(NetHandle, u32)>,
     mem: BTreeMap<u32, u32>,
     bus: Bus,
     /// Cycles the transfer in progress still has to wait.
@@ -307,6 +325,41 @@ impl<'d> Core<'d> {
             .memory(&format!("{}.regs", sim.top_name()))
             .expect("the register file is a memory");
         let count_tick = net("count_tick");
+        // The unit is inside a generate block; find it by its own names.
+        let fgr = sim
+            .memories()
+            .into_iter()
+            .find(|(name, _)| name.ends_with("u_fpu.fgr"))
+            .map(|(_, handle)| handle);
+        let nets = if fgr.is_some() {
+            sim.nets()
+        } else {
+            Vec::new()
+        };
+        // FCSR is kept as its fields: (the register, the bit it starts at).
+        let fcsr = if fgr.is_some() {
+            [
+                ("c_fs", 24),
+                ("c_c", 23),
+                ("c_cause", 12),
+                ("c_en", 7),
+                ("c_fl", 2),
+                ("c_rm", 0),
+            ]
+            .iter()
+            .map(|&(name, at)| {
+                let suffix = format!("u_fpu.{name}");
+                let net = nets
+                    .iter()
+                    .find(|(path, _)| path.ends_with(&suffix))
+                    .unwrap_or_else(|| panic!("no net `{suffix}` in the simulation"))
+                    .1;
+                (net, at)
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
         let mut core = Core {
             rst_n: net("rst_n"),
             bus_addr: net("bus_addr"),
@@ -328,6 +381,8 @@ impl<'d> Core<'d> {
             hi: net("hi"),
             lo: net("lo"),
             regs,
+            fgr,
+            fcsr,
             sim,
             mem: image.clone(),
             bus,
@@ -514,6 +569,27 @@ fn run_case(design: &Design, case: &Case, bus: Bus) -> Result<u64, String> {
             wrong.push(format!("{name} is {got:x}, not {want:x}"));
         }
     }
+    if case.fpu {
+        let fgr = core.fgr.expect("a CP1 case runs on a core with an FPU");
+        for index in 0..32u64 {
+            let got = core
+                .sim
+                .get_mem(fgr, index)
+                .and_then(|v| v.to_u64())
+                .unwrap_or_else(|| panic!("f{index} holds x"));
+            let want = case.fgr[usize::try_from(index).expect("fits")];
+            if got != want {
+                wrong.push(format!("f{index} is {got:x}, not {want:x}"));
+            }
+        }
+        let mut got = 0;
+        for (net, at) in core.fcsr.clone() {
+            got |= core.get(net) << at;
+        }
+        if got != case.fcsr {
+            wrong.push(format!("FCSR is {got:x}, not {:x}", case.fcsr));
+        }
+    }
     for (&addr, &want) in &case.out {
         let got = core.mem.get(&addr).copied().unwrap_or(0);
         if got != want {
@@ -535,7 +611,10 @@ fn run_case(design: &Design, case: &Case, bus: Bus) -> Result<u64, String> {
 }
 
 fn run_all(cases: &[Case], bus: Bus) -> (u64, u64) {
-    let design = core_design();
+    run_all_on(core_design(), cases, bus)
+}
+
+fn run_all_on(design: &Design, cases: &[Case], bus: Bus) -> (u64, u64) {
     let mut failures = Vec::new();
     let mut clocks = 0;
     let mut steps = 0;
@@ -608,6 +687,190 @@ fn the_core_runs_the_corpus_on_a_bus_that_makes_it_wait() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// CP1
+// ---------------------------------------------------------------------------
+
+fn cp1_corpus() -> &'static [Case] {
+    static CORPUS: OnceLock<Vec<Case>> = OnceLock::new();
+    CORPUS.get_or_init(|| {
+        let path = root().join("testdata/ip/vr4300_cp1_corpus.txt");
+        let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        parse_corpus(&text)
+    })
+}
+
+/// The core built with `FPU = 1` against the model's CP1 corpus: every
+/// step's event, then the general registers, the 32 floating-point
+/// registers, FCSR and memory. The corpus moves FCSR and the result to
+/// general registers after each operation, so each is in the event hash
+/// as well as in the final state.
+///
+/// What it does not catch: what the model and the RTL share — they were
+/// written by one reader — and what stands behind the model on CP1 is
+/// n64-systemtest's tests, through the executor (README.md). And nothing
+/// the corpus's operands do not reach.
+#[test]
+fn the_fpu_runs_the_cp1_corpus_as_the_model_does() {
+    let cases = cp1_corpus();
+    assert!(cases.len() >= 14, "only {} cases", cases.len());
+    let (steps, clocks) = run_all_on(fpu_design(), cases, Bus::Prompt);
+    println!(
+        "{} CP1 cases, {steps} steps, {clocks} clocks: the core and the model agree on \
+         every one",
+        cases.len()
+    );
+}
+
+/// The same when the bus makes every transfer wait: the peek at the next
+/// instruction that a floating-point exception makes is a fetch like any
+/// other, and must not depend on being answered at once.
+#[test]
+fn the_fpu_runs_the_cp1_corpus_on_a_bus_that_makes_it_wait() {
+    let cases = cp1_corpus();
+    let design = fpu_design();
+    let mut failures = Vec::new();
+    for (i, case) in cases.iter().enumerate() {
+        let seed = 0xF00D_0000 + u64::try_from(i).expect("fits");
+        if let Err(why) = run_case(design, case, Bus::Waits(3, seed)) {
+            failures.push(why);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "with a bus that waits:\n  {}",
+        failures.join("\n  ")
+    );
+}
+
+/// The committed CP1 corpus is small. Here the model writes 24 more
+/// programs of random operations from another seed — 2 304 operations —
+/// with every step listed, and the core has to match step for step, so a
+/// difference is named at the instruction it happens on.
+#[test]
+fn the_fpu_runs_the_cp1_vectors_the_model_generates_now() {
+    let Some(py) = python() else { return };
+    let fresh = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vr4300_cp1_vectors.txt");
+    let args = ["gen", "--cp1", "--random", "24", "--seed", "9", "--trace"];
+    let (ok, text) = model(
+        py,
+        &[&args[..], &["--out", fresh.to_str().expect("a path")]].concat(),
+    );
+    assert!(ok, "the model does not generate:\n{text}");
+    let cases = parse_corpus(&fs::read_to_string(&fresh).expect("what the model wrote"));
+    let traps = cases
+        .iter()
+        .flat_map(|c| &c.events)
+        .filter(|e| e.trap)
+        .count();
+    assert!(traps > 100, "only {traps} operations trapped");
+    let (steps, clocks) = run_all_on(fpu_design(), &cases, Bus::Prompt);
+    println!(
+        "{} CP1 cases, {steps} steps, {clocks} clocks, {traps} traps among them",
+        cases.len()
+    );
+}
+
+/// The FPU broken on purpose, one behaviour at a time — each the IEEE
+/// reading, or the obvious one, of something the part does differently
+/// or that is easy to get wrong — and the committed CP1 corpus has to
+/// notice every one.
+#[test]
+fn a_broken_fpu_does_not_pass() {
+    let faults = [
+        (
+            "a tie rounds up instead of to even",
+            "2'd0:    round_up = half & (sticky | odd);",
+            "2'd0:    round_up = half;",
+        ),
+        (
+            "tininess is judged after rounding",
+            "wire        rd_tiny = slt13(r_x, e_min);",
+            "wire        rd_tiny = slt13(rd_x, e_min);",
+        ),
+        (
+            "a quiet NaN does not make the quiet compares Invalid",
+            "if (cmp_un & (fn[3] | a_loud | b_loud)) k_flags <= X_V;",
+            "if (cmp_un & fn[3]) k_flags <= X_V;",
+        ),
+        (
+            "Cause.CE after a floating-point exception is always 1",
+            "wire [1:0]  pk_ce   = (pk_word[31:28] == 4'b0100) ? pk_word[27:26] : 2'd0;",
+            "wire [1:0]  pk_ce   = 2'd1;",
+        ),
+        (
+            "with Status.FR clear an odd fs is still its own register",
+            "wire [4:0]  a_idx  = {a_raw[4:1], a_raw[0] & fr};",
+            "wire [4:0]  a_idx  = a_raw;",
+        ),
+        (
+            "a difference forgets what was shifted out of the smaller operand",
+            ": (add_big - mag - {63'd0, sticky});",
+            ": (add_big - mag);",
+        ),
+        (
+            "a denormal operand is computed with instead of refused",
+            "wire        a_ref = (a_nan & ~a_f[51]) | (a_ez & ~a_fz);",
+            "wire        a_ref = (a_nan & ~a_f[51]);",
+        ),
+        (
+            "MOV clears the cause bits like every other operation",
+            "// MOV\n                                k_apply <= 1'b0;",
+            "// MOV\n                                k_apply <= 1'b1;",
+        ),
+    ];
+    for (what, find, replace) in faults {
+        let mut sources = sources();
+        let mut found = 0;
+        for (_, text) in &mut sources {
+            found += text.matches(find).count();
+            *text = text.replace(find, replace);
+        }
+        assert_eq!(
+            found, 1,
+            "the text for `{what}` is in the RTL {found} times"
+        );
+        let design = design_from(&sources, true, true);
+        let caught = cp1_corpus()
+            .iter()
+            .filter(|case| run_case(&design, case, Bus::Prompt).is_err())
+            .count();
+        assert!(caught > 0, "an FPU in which {what} passes the CP1 corpus");
+        println!("caught by {caught} cases: {what}");
+    }
+}
+
+/// The integer programs on the core with an FPU: the model writes its
+/// directed cases and 24 random ones again for a processor that has CP1,
+/// with every step listed, and the core built with `FPU = 1` runs them.
+/// The integer core must be untouched by the unit being there, and the
+/// random programs — whose random words are now and then CP1
+/// instructions, with garbage in every field — must do on the RTL what
+/// they do on the model.
+#[test]
+fn the_core_with_an_fpu_runs_the_integer_programs_too() {
+    let Some(py) = python() else { return };
+    let fresh = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vr4300_fpu_integer.txt");
+    let (ok, text) = model(
+        py,
+        &[
+            "gen",
+            "--fpu",
+            "--trace",
+            "--out",
+            fresh.to_str().expect("a path"),
+        ],
+    );
+    assert!(ok, "the model does not generate:\n{text}");
+    let cases = parse_corpus(&fs::read_to_string(&fresh).expect("what the model wrote"));
+    assert!(cases.len() >= 40 && cases.iter().all(|c| c.fpu));
+    let (steps, _) = run_all_on(fpu_design(), &cases, Bus::Prompt);
+    println!(
+        "{} integer cases, {steps} steps, agree on the core with an FPU",
+        cases.len()
+    );
+}
+
 /// A harness that cannot fail proves nothing, so the core is broken on
 /// purpose, one behaviour at a time, and the case that exists for that
 /// behaviour has to notice. Each fault is one a real implementation
@@ -659,7 +922,7 @@ fn a_broken_core_does_not_pass() {
             found, 1,
             "the text for `{what}` is in the RTL {found} times"
         );
-        let design = design_from(&sources, true);
+        let design = design_from(&sources, true, false);
         let case = corpus()
             .iter()
             .find(|c| c.name == name)
@@ -735,7 +998,7 @@ fn count_follows_count_tick_when_it_is_not_counting_steps() {
         let word = if i % 2 == 0 { 0x4002_4800 } else { 0x4002_6800 };
         image.insert(0x1FC0_0008 + 4 * i, word);
     }
-    let design = design_from(&sources(), false);
+    let design = design_from(&sources(), false, false);
     let mut core = Core::new(&design, &image, Bus::Prompt);
     // A tick on one clock in four, and how many there have been before
     // the cycle now beginning.

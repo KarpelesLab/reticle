@@ -22,6 +22,7 @@ is what the RTL does when its `count_tick` is tied to its own `dbg_step`.
 
 Usage:
   vr4300_model.py gen [--out FILE] [--random N] [--seed S] [--trace]
+  vr4300_model.py gen --fpu ...      the same programs on a processor with CP1
   vr4300_model.py gen --cp1 [--out FILE] [--random N] [--ops N] [--seed S]
   vr4300_model.py selftest
   vr4300_model.py systemtest <n64-systemtest checkout>
@@ -404,8 +405,15 @@ def fp_exact(bits):
 def fp_round(f, sign, exp, sig, sticky, rm):
     """Rounds sig * 2**exp, plus something below its last bit when
     `sticky`, to the format. `tiny` is "smaller than the smallest normal
-    number, before rounding" — measured: judged after rounding, two of
-    n64-systemtest's `COP1: DIV.S` cases fail on the executor."""
+    number, before rounding".
+
+    How much of that is measured: a result that rounds *up to* the
+    smallest normal number is still an underflow — two of
+    n64-systemtest's `COP1: DIV.S` cases fail on the executor if it is
+    not. IEEE's own "after rounding", which rounds as if the exponent
+    were unbounded and differs only for a result within a quarter of a
+    unit below that number, was tried too and the ROM does not tell it
+    from this. So between those two this is chosen."""
     emin = 1 - f.bias
     top = exp + sig.bit_length() - 1
     tiny = top < emin
@@ -2986,6 +2994,50 @@ def cp1_directed():
     b.word(cop(1, 2, 4, 31))
     cases.append(finish(c, b))
 
+    c = Case("cp1_tiny", "results at the edge of the smallest normal "
+                         "number, in every rounding mode, flushed and not: "
+                         "tininess is judged before rounding")
+    c.fpu = True
+    b = boot(c)
+    b.li32(20, KSEG0 + DATA)
+    data = []
+    n = 0
+    for f, fmt in ((SINGLE, 16), (DOUBLE, 17)):
+        one = f.bias << f.m
+        tiny = 1 << f.m                        # the smallest normal number
+        below_one = one - 1                    # 1 - half a unit
+        # (function, a, b): each exact result is within a unit of `tiny`.
+        trials = [(3, tiny, one | 1),          # just below: rounds back up
+                  (2, tiny, below_one),        # just below, by a product
+                  (2, tiny | 1, below_one),    # a tie at the edge
+                  # Below it by less than a quarter of a unit, so that it
+                  # rounds up to it at any precision: the one place where
+                  # "before rounding" and IEEE's "after rounding" differ.
+                  (2, tiny | 1, one - 2),
+                  (3, tiny, one),              # exactly it: not tiny
+                  (2, tiny, one | 1),          # just above
+                  (1, tiny | 1, tiny),         # exact and denormal
+                  (2, tiny, (f.bias - 1) << f.m),      # half of it
+                  (3, tiny, (f.bias + f.m + 2) << f.m)]  # far below
+        for fn, va, vb in trials:
+            for sign in (0, f.sign_bit):
+                for fcsr in (0x01000000, 0x01000001, 0x01000002, 0x01000003,
+                             0x00000000, 0x01000100, 0x01000080):
+                    data += [(va | sign) >> 32, (va | sign) & M32,
+                             vb >> 32, vb & M32]
+                    b.ld(1, 16 * n, 20)
+                    b.ld(2, 16 * n + 8, 20)
+                    b.word(cop(1, 5, 1, 2))
+                    b.word(cop(1, 5, 2, 4))
+                    b.li32(3, fcsr)
+                    b.word(cop(1, 6, 3, 31))
+                    b.word(fp_op(fmt, fn, 6, 2, 4))
+                    b.word(cop(1, 2, 4, 31))
+                    b.word(cop(1, 1, 5, 6))
+                    n += 1
+    c.put(DATA, data)
+    cases.append(finish(c, b))
+
     c = Case("cp1_unusable", "every kind of CP1 instruction with "
                              "Status.CU1 clear")
     c.fpu = True
@@ -3802,6 +3854,11 @@ def main(argv):
                              int(opt("--seed", "1")),
                              int(opt("--tlb", "4")))
         path = opt("--out", CORPUS)
+        if "--fpu" in argv:
+            # The same programs, for as many steps, on a processor that
+            # has CP1.
+            for c in cases:
+                c.fpu = True
         write_corpus(cases, path, trace="--trace" in argv)
         steps = sum(c.steps for c in cases)
         print("%d cases, %d steps -> %s" % (len(cases), steps, path))

@@ -13,9 +13,11 @@ target xc7
 
 source rtl/vr4300_tlb.v
 source rtl/vr4300_muldiv.v
+source rtl/vr4300_fpu.v
 source rtl/vr4300.v
 
 param COUNT_ON_STEP int 0 0..1
+param FPU int 0 0..1
 
 port clk in
 port rst_n in

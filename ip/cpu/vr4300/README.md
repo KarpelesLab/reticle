@@ -426,9 +426,16 @@ comments, so
 each was removed from the executor to see whether the ROM notices: that
 a long outside 55 bits is not converted to floating point (17 of its
 tests then fail — measured), the 2^53 limit on conversion *to* a long
-(7 fail — measured), and tininess being judged before rounding (judged
-after, 2 fail — measured: the smallest normal number divided by
-1.0000001 and rounded back up to it is still an underflow). The ROM's
+(7 fail — measured), and tininess being judged before rounding. The
+last is **half measured, and an earlier version of this page said
+"measured" too soon**. What the ROM shows (2 of its `DIV.S` cases fail
+otherwise) is that a result which rounds *up to* the smallest normal
+number is still an underflow. IEEE's own "after rounding" — round as if
+the exponent were unbounded — differs from "before rounding" only for a
+result within a quarter of a unit below that number; that was tried as
+well and all of the ROM still passes. Between those two the model picks
+"before", and the corpus's `cp1_tiny` case pins the choice so that the
+three implementations cannot drift apart on it. The ROM's
 `cop1_stress_test` build has not been run.
 
 **The RTL** is to be a parameter of this package, held to the model on

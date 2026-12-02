@@ -69,11 +69,20 @@
 //   general register it writes, zero for none. They are combinational,
 //   exist for a testbench, and are free to be left unconnected.
 //
+//   With FPU set there is CP1, in vr4300_fpu. MFC1, DMFC1, CFC1 and the
+//   branches on its condition end in EXEC like any other instruction;
+//   LWC1, LDC1, SWC1 and SDC1 are loads and stores; everything else
+//   waits in a state of its own, FP, for the unit. When the unit raises
+//   a floating-point exception the core does one more thing before it
+//   takes it: it reads the word after the instruction, because on the
+//   part Cause.CE comes out as the coprocessor number of the *next*
+//   instruction — the pipeline showing — and software has been measured
+//   to see that. An exception therefore costs a fetch.
+//
 // What it does not do
-//   There is no floating-point unit: every CP1 instruction raises
-//   Coprocessor Unusable whatever Status.CU1 says, which is how a
-//   machine without one behaves, and is not how an N64 behaves. That is
-//   the next step and README.md says what it has to be held to.
+//   Without FPU there is no floating-point unit: every CP1 instruction
+//   raises Coprocessor Unusable whatever Status.CU1 says, which is how
+//   a machine without one behaves, and is not how an N64 behaves.
 //
 //   No caches, so CACHE does nothing but check privilege, and nothing
 //   is ever stale. No pipeline, so the part's load-delay interlock, its
@@ -88,7 +97,10 @@
 //   part, and neither are the TLB's frames; a simulation clears both.
 module vr4300 #(
     // 1 advances Count once per instruction and ignores `count_tick`.
-    parameter COUNT_ON_STEP = 0
+    parameter COUNT_ON_STEP = 0,
+    // 1 includes CP1, the floating-point unit (vr4300_fpu). Without it
+    // every CP1 instruction is Coprocessor Unusable.
+    parameter FPU = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -122,6 +134,7 @@ module vr4300 #(
     localparam [2:0] S_MEM2  = 3'd3;
     localparam [2:0] S_TLB   = 3'd4;
     localparam [2:0] S_MD    = 3'd5;
+    localparam [2:0] S_FP    = 3'd6;
 
     // Who asked for the TLB.
     localparam [1:0] T_FETCH = 2'd0;
@@ -141,6 +154,7 @@ module vr4300 #(
     localparam [4:0] X_CPU  = 5'd11;
     localparam [4:0] X_OV   = 5'd12;
     localparam [4:0] X_TR   = 5'd13;
+    localparam [4:0] X_FPE  = 5'd15;
 
     localparam [63:0] RESET_PC = 64'hFFFF_FFFF_BFC0_0000;
 
@@ -160,6 +174,10 @@ module vr4300 #(
     reg        nmi_q;
     reg        nmi_pend;
     reg        llbit;
+    // A floating-point exception is waiting for the word after its
+    // instruction, which decides Cause.CE: FETCH reads it and takes the
+    // exception instead of running it.
+    reg        peek;
 
     // A translation the TLB state made for the access in progress.
     reg        xl_ok;
@@ -219,6 +237,8 @@ module vr4300 #(
     wire [7:0]  st_im  = st_lo[15:8];
     wire        st_bev = st_hi[2];
     wire        st_cu0 = st_hi[8];
+    wire        st_cu1 = st_hi[9];
+    wire        st_fr  = st_hi[6];
     wire        st_cu2 = st_hi[10];
 
     wire m_kernel = (st_ksu == 2'd0) | st_exl | st_erl;
@@ -260,6 +280,7 @@ module vr4300 #(
     localparam [3:0] R_HI    = 4'd12;
     localparam [3:0] R_LO    = 4'd13;
     localparam [3:0] R_CP    = 4'd14;
+    localparam [3:0] R_FP    = 4'd15;
 
     // Where it goes.
     localparam [1:0] D_NONE = 2'd0;
@@ -279,6 +300,8 @@ module vr4300 #(
     localparam [3:0] C_GTZ  = 4'd8;
     localparam [3:0] C_LTZ  = 4'd9;
     localparam [3:0] C_GEZ  = 4'd10;
+    localparam [3:0] C_FPT  = 4'd11;
+    localparam [3:0] C_FPF  = 4'd12;
 
     reg        d_ri;        // reserved instruction
     reg [1:0]  d_ri_ce;
@@ -313,8 +336,10 @@ module vr4300 #(
     reg        d_eret;
     reg        d_c2rd;
     reg        d_c2wr;
+    reg        d_fp;        // an instruction vr4300_fpu runs
 
     always @(*) begin
+        d_fp     = 1'b0;
         d_ri     = 1'b0;
         d_ri_ce  = 2'd0;
         d_cpu    = 1'b0;
@@ -508,9 +533,24 @@ module vr4300 #(
                     d_ri = 1'b1;
                 end
             end
-            // No floating-point unit: CP1 is never usable.
+            // CP1. Without the unit it is never usable. With it, the
+            // loads and stores are loads and stores; MFC1, DMFC1 and
+            // CFC1 read a value and BC1 a condition, here; and the rest
+            // is the unit's.
             6'd17, 6'd49, 6'd53, 6'd57, 6'd61: begin
-                d_cpu = 1'b1; d_cpu_ce = 2'd1;
+                d_cpu_ce = 2'd1;
+                if (FPU == 0 || !st_cu1) begin
+                    d_cpu = 1'b1;
+                end else if (op != 6'd17) begin
+                    d_mem = 1'b1; d_imm = 1'b1;
+                end else if (rs == 5'd0 || rs == 5'd1 || rs == 5'd2) begin
+                    d_res = R_FP; d_dest = D_RT;
+                end else if (rs == 5'd8) begin
+                    d_branch = 1'b1; d_likely = rt[1];
+                    d_cond   = rt[0] ? C_FPT : C_FPF;
+                end else begin
+                    d_fp = 1'b1;
+                end
             end
             6'd18: begin
                 d_cpu_ce = 2'd2; d_ri_ce = 2'd2;
@@ -591,7 +631,8 @@ module vr4300 #(
     wire [63:0] sh_raw  = sh_left ? shl : shr65[63:0];
     wire [63:0] sh_res  = sh_64 ? sh_raw : {{32{sh_raw[31]}}, sh_raw[31:0]};
 
-    reg cond;
+    wire fp_cond;
+    reg  cond;
     always @(*) begin
         case (d_cond)
             C_EQ:    cond = eq;
@@ -604,6 +645,8 @@ module vr4300 #(
             C_GTZ:   cond = ~(a[63] | a_zero);
             C_LTZ:   cond = a[63];
             C_GEZ:   cond = ~a[63];
+            C_FPT:   cond = fp_cond;
+            C_FPF:   cond = ~fp_cond;
             default: cond = 1'b1;
         endcase
     end
@@ -626,7 +669,8 @@ module vr4300 #(
     // Addresses: which segment, and the TLB.
     // -----------------------------------------------------------------
     wire        use_pc = (state == S_FETCH) | ((state == S_TLB) & (tlb_for == T_FETCH));
-    wire [63:0] xva    = use_pc ? pc : maddr;
+    wire [63:0] fpc    = peek ? npc : pc;
+    wire [63:0] xva    = use_pc ? fpc : maddr;
 
     wire [1:0]  x_top    = xva[63:62];
     wire        x_low40  = (xva[61:40] == 22'd0);
@@ -742,15 +786,22 @@ module vr4300 #(
     // FETCH: what happens between instructions, and the fetch.
     // -----------------------------------------------------------------
     wire in_fetch = (state == S_FETCH);
-    wire f_nmi    = in_fetch & ~fetch_busy & (nmi_pend | (nmi & ~nmi_q));
-    wire f_int    = in_fetch & ~fetch_busy & ~f_nmi & irq_now;
+    wire f_nmi    = in_fetch & ~fetch_busy & ~peek & (nmi_pend | (nmi & ~nmi_q));
+    wire f_int    = in_fetch & ~fetch_busy & ~peek & ~f_nmi & irq_now;
     wire f_free   = in_fetch & ~f_nmi & ~f_int;
-    wire f_adr    = (pc[1:0] != 2'b00) | seg_bad;
+    wire f_adr    = (fpc[1:0] != 2'b00) | seg_bad;
     wire f_miss   = seg_mapped & xl_ok & ~xl_hit;
     wire f_inv    = seg_mapped & xl_ok & xl_hit & ~xl_v;
-    wire f_fault  = f_free & (f_adr | f_miss | f_inv);
+    wire f_bad    = f_free & (f_adr | f_miss | f_inv);
+    wire f_fault  = f_bad & ~peek;
     wire f_need   = f_free & ~f_adr & seg_mapped & ~xl_ok;
     wire f_go     = f_free & ~f_adr & (~seg_mapped | (xl_ok & xl_hit & xl_v));
+
+    // The peek: a word that cannot be read counts as none, and Cause.CE
+    // is the coprocessor number of a COPz instruction, else zero.
+    wire        pk_take = peek & (f_bad | (f_go & bus_ready));
+    wire [31:0] pk_word = f_bad ? 32'd0 : bus_rdata;
+    wire [1:0]  pk_ce   = (pk_word[31:28] == 4'b0100) ? pk_word[27:26] : 2'd0;
 
     // -----------------------------------------------------------------
     // EXEC: the exceptions an instruction raises by itself.
@@ -770,15 +821,20 @@ module vr4300 #(
     // -----------------------------------------------------------------
     wire in_mem  = (state == S_MEM);
     wire in_mem2 = (state == S_MEM2);
-    wire m_store = (op[5:3] == 3'b101) | (op == 6'd56) | (op == 6'd60) | (op == 6'd63);
+    wire m_fpld  = (op == 6'd49) | (op == 6'd53);            // LWC1, LDC1
+    wire m_fpst  = (op == 6'd57) | (op == 6'd61);            // SWC1, SDC1
+    wire m_store = (op[5:3] == 3'b101) | (op == 6'd56) | (op == 6'd60) | (op == 6'd63)
+                 | m_fpst;
     wire m_dword = (op == 6'd26) | (op == 6'd27) | (op == 6'd44) | (op == 6'd45)
-                 | (op == 6'd52) | (op == 6'd55) | (op == 6'd60) | (op == 6'd63);
+                 | (op == 6'd52) | (op == 6'd55) | (op == 6'd60) | (op == 6'd63)
+                 | (op == 6'd53) | (op == 6'd61);
     wire m_sc    = (op == 6'd56) | (op == 6'd60);
     wire m_ll    = (op == 6'd48) | (op == 6'd52);
     wire m_half  = (op == 6'd33) | (op == 6'd37) | (op == 6'd41);
     wire m_word  = (op == 6'd35) | (op == 6'd39) | (op == 6'd43)
-                 | (op == 6'd48) | (op == 6'd56);
-    wire m_full  = (op == 6'd52) | (op == 6'd55) | (op == 6'd60) | (op == 6'd63);
+                 | (op == 6'd48) | (op == 6'd56) | (op == 6'd49) | (op == 6'd57);
+    wire m_full  = (op == 6'd52) | (op == 6'd55) | (op == 6'd60) | (op == 6'd63)
+                 | (op == 6'd53) | (op == 6'd61);
     wire [2:0] m_align = m_full ? 3'b111 : m_word ? 3'b011 : m_half ? 3'b001 : 3'b000;
 
     wire m_adr   = ((maddr[2:0] & m_align) != 3'b000) | seg_bad;
@@ -794,6 +850,9 @@ module vr4300 #(
 
     wire [1:0] bo  = maddr[1:0];
     wire [2:0] bo8 = maddr[2:0];
+
+    wire [31:0] fp_st_word;
+    wire [63:0] fp_st_long;
 
     // What a store puts on the bus.
     reg [31:0] st_w1;
@@ -830,6 +889,8 @@ module vr4300 #(
                 st_dw  = b << {~bo8, 3'b000};
                 st_be8 = 8'hFF << ~bo8;
             end
+            6'd57: st_w1 = fp_st_word;                     // SWC1
+            6'd61: st_dw = fp_st_long;                     // SDC1
             default: begin
                 st_w1 = b[31:0];
             end
@@ -991,6 +1052,12 @@ module vr4300 #(
     // -----------------------------------------------------------------
     // The result of an instruction that ends in EXEC.
     // -----------------------------------------------------------------
+    // CP1.
+    wire        fp_done;
+    wire        fp_fault;
+    wire [63:0] fp_rd_val;
+    wire        in_fp = (state == S_FP);
+
     reg [63:0] ex_val;
     always @(*) begin
         case (d_res)
@@ -1008,6 +1075,7 @@ module vr4300 #(
             R_HI:    ex_val = hi;
             R_LO:    ex_val = lo;
             R_CP:    ex_val = cp_val;
+            R_FP:    ex_val = fp_rd_val;
             default: ex_val = 64'd0;
         endcase
     end
@@ -1017,22 +1085,25 @@ module vr4300 #(
     // -----------------------------------------------------------------
     // Where each kind of instruction ends.
     // -----------------------------------------------------------------
-    wire commit_exec  = exec_ok & ~d_mem & ~d_md & ~d_tlbp;
+    wire commit_exec  = exec_ok & ~d_mem & ~d_md & ~d_tlbp & ~d_fp;
+    wire commit_fp    = in_fp & fp_done & ~fp_fault;
     wire commit_md    = (state == S_MD) & md_done;
     wire commit_probe = probing;
     wire mem1_done    = m_bus1 & bus_ready;
     wire commit_mem   = (m_ready & m_sc_fail)
                       | (mem1_done & (~m_dword | m_skip2))
                       | (in_mem2 & bus_ready);
-    wire retire       = commit_exec | commit_md | commit_probe | commit_mem;
+    wire retire       = commit_exec | commit_md | commit_probe | commit_mem
+                      | commit_fp;
 
-    wire take_exc = f_int | f_fault | e_fault | m_fault;
+    wire take_exc = f_int | f_fault | e_fault | m_fault | pk_take;
     wire step     = retire | take_exc | f_nmi;
 
-    wire [4:0]  ex_code = f_int ? X_INT
+    wire [4:0]  ex_code = pk_take ? X_FPE
+                        : f_int ? X_INT
                         : f_fault ? (f_adr ? X_ADEL : X_TLBL)
                         : e_fault ? e_code : m_code;
-    wire [1:0]  ex_ce   = e_fault ? e_ce : 2'd0;
+    wire [1:0]  ex_ce   = pk_take ? pk_ce : e_fault ? e_ce : 2'd0;
     wire        ex_addr = f_fault | m_fault;
     wire        ex_refill = (f_fault & ~f_adr & f_miss) | (m_fault & ~m_adr & m_miss);
 
@@ -1042,7 +1113,7 @@ module vr4300 #(
     wire [63:0] vector  = st_bev ? {52'hFFFF_FFFF_BFC00, 12'h200 + vec_off}
                                  : {52'hFFFF_FFFF_80000, vec_off};
 
-    wire mem_writes_reg = ~m_store | m_sc;
+    wire mem_writes_reg = (~m_store | m_sc) & ~m_fpld;
     assign rf_we = (commit_exec & (ex_dest != 5'd0))
                  | (commit_mem & mem_writes_reg & (rt != 5'd0));
     assign rf_wa = commit_mem ? rt : ex_dest;
@@ -1066,6 +1137,35 @@ module vr4300 #(
     assign dbg_pc   = pc;
     assign dbg_reg  = rf_we ? rf_wa : 5'd0;
     assign dbg_data = rf_we ? rf_wd : 64'd0;
+
+    generate
+        if (FPU != 0) begin : g_fpu
+            vr4300_fpu u_fpu (
+                .clk      (clk),
+                .rst_n    (rst_n),
+                .ir       (ir),
+                .gpr      (b),
+                .fr       (st_fr),
+                .start    (exec_ok & d_fp),
+                .done     (fp_done),
+                .fault    (fp_fault),
+                .ld_we    (commit_mem & m_fpld),
+                .ld_dword (op == 6'd53),
+                .ld_data  (dw),
+                .rd_val   (fp_rd_val),
+                .st_word  (fp_st_word),
+                .st_long  (fp_st_long),
+                .cond     (fp_cond)
+            );
+        end else begin : g_nofpu
+            assign fp_done    = 1'b0;
+            assign fp_fault   = 1'b0;
+            assign fp_rd_val  = 64'd0;
+            assign fp_st_word = 32'd0;
+            assign fp_st_long = 64'd0;
+            assign fp_cond    = 1'b0;
+        end
+    endgenerate
 
     // CP0 writes: MTC0 gives the low word sign-extended, DMTC0 all 64.
     wire        c0_we = commit_exec & d_c0wr;
@@ -1095,6 +1195,7 @@ module vr4300 #(
             nmi_q      <= 1'b0;
             nmi_pend   <= 1'b0;
             llbit      <= 1'b0;
+            peek       <= 1'b0;
             xl_ok      <= 1'b0;
             xl_hit     <= 1'b0;
             xl_v       <= 1'b0;
@@ -1167,7 +1268,7 @@ module vr4300 #(
                         tlb_for <= T_FETCH;
                     end else if (f_go) begin
                         fetch_busy <= ~bus_ready;
-                        if (bus_ready) begin
+                        if (bus_ready & ~peek) begin
                             ir    <= bus_rdata;
                             state <= S_EXEC;
                             xl_ok <= 1'b0;
@@ -1184,7 +1285,15 @@ module vr4300 #(
                         end else if (d_tlbp) begin
                             state   <= S_TLB;
                             tlb_for <= T_PROBE;
+                        end else if (d_fp) begin
+                            state <= S_FP;
                         end
+                    end
+                end
+                S_FP: begin
+                    if (fp_done & fp_fault) begin
+                        state <= S_FETCH;
+                        peek  <= 1'b1;
                     end
                 end
                 S_MEM: begin
@@ -1306,6 +1415,7 @@ module vr4300 #(
 
             // ---- an exception is taken ----
             if (take_exc) begin
+                peek <= 1'b0;
                 if (ex_addr) begin
                     badvaddr <= xva;
                     bad_r    <= xva[63:62];

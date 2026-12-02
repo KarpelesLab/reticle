@@ -399,7 +399,7 @@ fn committed_cp1_corpus() -> String {
 #[test]
 fn the_executor_runs_the_cp1_corpus_as_the_model_does() {
     let cases = parse_corpus(&committed_cp1_corpus());
-    assert!(cases.len() >= 13, "only {} cases", cases.len());
+    assert!(cases.len() >= 14, "only {} cases", cases.len());
     assert!(cases.iter().all(|c| c.fpu), "a CP1 case without an FPU");
     let steps = run_all(&cases);
     println!(
