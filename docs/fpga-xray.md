@@ -6704,6 +6704,43 @@ cannot (an estimate weighted past the true cost makes later entries less
 than earlier ones, and those go to the heap), and the rest the
 expansion's own reads. Neither moved here.
 
+### A way through a table that had no input left (2026-12-03)
+
+The N64 RDP's harness (`feat/n64-rdp-rtl`, `32f44feb`; 7 882 signals) did
+not route: "2 node(s) are still oversubscribed after 100 iteration(s)",
+`out_r[108]` and a flip-flop's data both on `CLBLL_L_B5`, and with the
+retry's seed the same signal against another flip-flop at another site.
+It routed on the whole die, where there are bypass inputs to spare.
+
+A flip-flop may take its data through the lower half of a lookup table
+beside a function of four inputs or fewer, by one of `A1` to `A5` (`thru`).
+Whether a table "leaves room" was counted by the inputs its function
+*reads*. A table can carry a signal on an input it does not read; that
+signal is still routed, and to the pin it was mapped to, because the
+router lets a table's signals change places only among the inputs it
+reads. So a table reading four of five connected inputs was offered as
+having room, the way had no input to come in by, and it fought the unread
+input's signal for one pin until the passes ran out. Room is now counted
+by the inputs that carry a signal: at most four of `I0` to `I4`, and none
+on `I5`, which would put a signal on the `A6` such a table needs left at
+one.
+
+*Run:* that harness, same command, built from a copy of its branch. Before:
+0 of 7 882 signals routed, on both seeds. After: 7 882 of 7 882 on the
+first seed, 260 408 bits decoded with none unexplained, the arcs exactly
+the router's. *Not shown:* that the table in question had a signal on an
+input it does not read. That is the reading that fits ("a LUT's `I4`
+against a flip-flop's `D`", the same signal twice), and the fix made from
+it routes the design; the netlist was not opened to see it.
+
+**This can change a placement**: a table with a signal on an unread input
+no longer has a flip-flop's way put through it. Blink, the counter on
+the FGG484 and `h264_dpb` have none and write the bitstreams they did;
+the RDP harness routes at 8.62 ns of its 16.
+
+Why synthesis leaves a signal on an input a table does not read was not
+looked into; it is wire and a pin spent for nothing, wherever it happens.
+
 ### A second route only where it can matter (2026-12-03)
 
 **This changes which builds are routed twice, and so can change a

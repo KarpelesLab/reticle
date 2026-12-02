@@ -240,11 +240,36 @@ fn reads(init: u64, k: u32) -> bool {
         .any(|i| (init >> i & 1) != (init >> (i | 1 << k) & 1))
 }
 
+/// Whether a lookup table with truth table `init`, whose `O5` is read when
+/// `o5` and whose inputs `I0` to `I5` carry a signal where `connected`,
+/// leaves its lower half to a way through it: one function (no `O5` of its
+/// own) that does not read `I5`, each input it reads a signal, **and at most
+/// four of `I0` to `I4` carrying a signal at all, `I5` none**.
+///
+/// The last was "four inputs read or fewer" until 2026-12-03, and the two are
+/// not the same: a table may have a signal on an input its function does not
+/// read. Such a pin is still routed, and to the physical input it was mapped
+/// to, since the router lets a table's signals change places only among the
+/// inputs it reads (`RouteOptions::equivalent`). A table that reads four of
+/// five connected inputs was counted as leaving room, the way had no input
+/// left to come in by, and it and the unread input's signal wanted one pin
+/// for a hundred passes: the N64 RDP's harness stopped at "2 node(s) are
+/// still oversubscribed", `out_r[108]` on a table's `I4` against a
+/// flip-flop's data on `CLBLL_L_B5`, and again at another site with another
+/// seed. A signal on `I5` would be routed to `A6`, which a table beside a way
+/// needs left at one.
+fn leaves_room(init: u64, o5: bool, connected: [bool; 6]) -> bool {
+    if o5 || reads(init, 5) || connected[5] {
+        return false;
+    }
+    let read_are_signals = (0..5u32).all(|k| !reads(init, k) || connected[k as usize]);
+    read_are_signals && connected[..5].iter().filter(|c| **c).count() <= 4
+}
+
 /// Per instance, whether a lookup table leaves its lower half to a way
-/// through it ([`RouteThroughs::room`]): one function (no `O5` of its own), of
-/// four inputs or fewer, not `I5`, each of them a signal. Its `O6` then reads
-/// the upper half with `A6` unrouted, the lower is free for one input it does
-/// not read, and Vivado puts a way there (`lut4x4`, `lut2x4`).
+/// through it ([`RouteThroughs::room`]): see [`leaves_room`]. Its `O6` then
+/// reads the upper half with `A6` unrouted, the lower is free for one input
+/// that carries nothing, and Vivado puts a way there (`lut4x4`, `lut2x4`).
 #[must_use]
 pub fn route_through_room(design: &Design, top: ModuleId, netlist: &Netlist) -> Vec<bool> {
     let mut out = vec![false; netlist.instances.len()];
@@ -255,20 +280,21 @@ pub fn route_through_room(design: &Design, top: ModuleId, netlist: &Netlist) -> 
         let Some(init) = truth_table(design, top, netlist, index) else {
             continue;
         };
-        let pin = |role: &str| {
+        let signal = |role: &str| {
             inst.pins
                 .iter()
                 .map(|p| &netlist.pins[*p])
-                .find(|p| p.role == role)
+                .any(|p| p.role == role && p.signal.is_some())
         };
-        if pin("o5").is_some_and(|p| p.signal.is_some()) || reads(init, 5) {
-            continue;
-        }
-        let read: Vec<u32> = (0..5u32).filter(|k| reads(init, *k)).collect();
-        let signals = read
-            .iter()
-            .all(|k| pin(&format!("i{k}")).is_some_and(|p| p.signal.is_some()));
-        out[index] = read.len() <= 4 && signals;
+        let connected = [
+            signal("i0"),
+            signal("i1"),
+            signal("i2"),
+            signal("i3"),
+            signal("i4"),
+            signal("i5"),
+        ];
+        out[index] = leaves_room(init, signal("o5"), connected);
     }
     out
 }
@@ -754,5 +780,49 @@ mod tests {
         let xor2 = (0..64u32).fold(0u64, |a, i| a | u64::from((i ^ (i >> 1)) & 1 == 1) << i);
         assert!(reads(xor2, 0) && reads(xor2, 1) && !reads(xor2, 2) && !reads(xor2, 5));
         assert!(reads(0xFFFF_FFFF_0000_0000, 5));
+    }
+
+    /// **A table leaves room for a way only when one of `A1` to `A5` carries
+    /// nothing.** A four-input XOR with four signals does; the same function
+    /// with a signal on a fifth input it does not read does not, which is the
+    /// N64 RDP harness's failure (two signals for one pin, a hundred passes);
+    /// nor with a signal on `I5`, with its `O5` read, with a function of
+    /// `I5`, or with an input it reads tied to a constant.
+    ///
+    /// Would catch room counted by the inputs read again. Would not catch a
+    /// table with room that the router still cannot give a way: five signals
+    /// on five pins have to find a permutation, and nothing here routes.
+    #[test]
+    fn a_table_leaves_room_only_with_an_input_carrying_nothing() {
+        let xor4 = (0..64u32).fold(0u64, |a, i| {
+            a | u64::from((i ^ (i >> 1) ^ (i >> 2) ^ (i >> 3)) & 1 == 1) << i
+        });
+        let four = [true, true, true, true, false, false];
+        assert!(leaves_room(xor4, false, four));
+        // The defect: a signal on `I4`, which the function does not read.
+        assert!(!leaves_room(
+            xor4,
+            false,
+            [true, true, true, true, true, false]
+        ));
+        assert!(!leaves_room(
+            xor4,
+            false,
+            [true, true, true, true, false, true]
+        ));
+        assert!(!leaves_room(xor4, true, four));
+        assert!(!leaves_room(
+            xor4,
+            false,
+            [true, true, true, false, false, false]
+        ));
+        assert!(!leaves_room(0xFFFF_FFFF_0000_0000, false, [false; 6]));
+        // Fewer is room too: two signals, and one it does not read beside them.
+        let xor2 = (0..64u32).fold(0u64, |a, i| a | u64::from((i ^ (i >> 1)) & 1 == 1) << i);
+        assert!(leaves_room(
+            xor2,
+            false,
+            [true, true, false, true, false, false]
+        ));
     }
 }
