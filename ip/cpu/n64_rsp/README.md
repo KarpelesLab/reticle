@@ -10,7 +10,9 @@ console [`docs/n64.md`](../../../docs/n64.md) plans.
 executing beside its DMA; here it waits between instructions until the
 transfer is done, so that what a program sees cannot depend on how long
 RDRAM takes. Software that polls DMA_BUSY is unaffected; software that
-counts on work done during a transfer is slower by it.
+counts on work done during a transfer is slower by it. **The console's
+processor does not stop**: it is answered while a transfer runs, sees
+DMA_BUSY, and may queue the next.
 
 **Read [where the rules came from](#where-the-rules-came-from) before
 trusting the vector unit.** Most of its arithmetic is in no document
@@ -28,7 +30,7 @@ ip/cpu/n64_rsp/
   rtl/n64_rsp_rom.v     the two reciprocal tables (generated)
 tests/n64/rsp.rs        the same machine as a program: the specification
 tests/n64/rsp_corpus.rs programs for it, and what it says they do
-testdata/ip/n64_rsp_corpus.txt   22 of them, written out
+testdata/ip/n64_rsp_corpus.txt   26 of them, written out
 tests/ip_n64_rsp.rs     the RTL held to the corpus
 testdata/ip/n64_rsp_timing.v     the RSP behind four pins, to time it
 ```
@@ -37,21 +39,30 @@ testdata/ip/n64_rsp_timing.v     the RSP behind four pins, to time it
 
 | Signal | |
 |---|---|
-| `reg_req`, `reg_we`, `reg_addr[19:2]`, `reg_wdata`, `reg_ready`, `reg_rdata` | the console's register port (`docs/n64.md` 3.2) for the megabyte at `0400_0000`: DMEM and IMEM, repeating to `0403_FFFF`; the eight SP registers at `0404_0000`; `SP_PC` at `0408_0000`. `reg_req` is held until `reg_ready`. Anything else in the megabyte answers zero |
+| `reg_req`, `reg_we`, `reg_addr[19:2]`, `reg_wdata`, `reg_ready`, `reg_rdata` | the console's register port (`docs/n64.md` 3.2) for the megabyte at `0400_0000`: DMEM and IMEM, repeating to `0403_FFFF`; the eight SP registers at `0404_0000`; `SP_PC` at `0408_0000`. `reg_req` is held until `reg_ready`, which comes three clocks later at the soonest: the port is registered both ways. Anything else in the megabyte answers zero |
 | `irq` | the SP's interrupt, level, to `n64_mi` |
 | `dp_req`, `dp_we`, `dp_addr[2:0]`, `dp_wdata`, `dp_ready`, `dp_rdata` | COP0 registers 8 to 15, which are the RDP's command registers and belong to `n64_rdp`: a register port of the same kind, mastered from here |
 | `cmd_*`, `wr_*`, `rd_*` | the console's RDRAM port (`docs/n64.md` 3.3) as `n64_rdram` builds it, for SP DMA: `cmd_addr[21:0]` a sixteen-bit word's address, `cmd_valid` raised and held until the one cycle of `cmd_ready`, then four beats. Always four words a command — eight bytes, which is the unit a DMA moves in and can never cross a row. The ninth bits are sent as zero and ignored |
+| `xbus_req`, `xbus_addr[11:3]`, `xbus_ready`, `xbus_data[63:0]` | DMEM for the RDP, when its command list is there (DPC_STATUS's XBUS): `xbus_req` held with the address until the cycle `xbus_ready` is up, in which `xbus_data` is the eight bytes at that address, the first highest. Read in any cycle in which neither the core, a DMA nor the processor has DMEM; answered two cycles after that, from a register. The core is not stopped |
 | `dbg_step`, `dbg_pc`, `dbg_reg`, `dbg_data` | the instruction completing on the next edge, for a testbench |
 
-An access to a memory waits for a cycle in which the RSP is not using
-that memory, and one to a register for a cycle in which it is not
-decoding. On the part nothing arbitrates and a collision loses the
-RSP's access; here nothing is lost and the order is a matter of clocks.
+An access by the processor waits for the instruction in flight to end,
+and one to a memory for a DMA to end as well. On the part nothing
+arbitrates and a collision loses the RSP's access; here nothing is lost
+and the order is a matter of clocks.
+
+**The XBUS port is as `n64_rdp`'s owner proposed it** (`docs/n64.md`
+section 10 on their branch), with one thing settled that the proposal
+left open: the answer is registered, so it comes two cycles after the
+read and not one, and `xbus_data` is a register's output for the RDP to
+use as it likes. A request is seen once; it must drop for a cycle
+after `xbus_ready`, or change, before the next.
 
 ## A multi-cycle machine
 
-One instruction is in flight at a time, and the next is read out of
-IMEM while it runs. Counted by
+One instruction is in flight at a time, in a register; the next is
+IMEM's output while it runs, and the one after that is asked for as it
+ends. Every start from idle costs one clock more. Counted by
 `instructions_take_the_clocks_the_header_says`:
 
 | Instruction | Clocks |
@@ -62,8 +73,12 @@ IMEM while it runs. Counted by
 | a vector computation or select | 3 |
 | VRCP, VRCPL, VRSQ, VRSQL | 4 |
 
-**Over the corpus's cases without DMA that is 1.93 clocks an
-instruction.** It was 6.4 when every memory access went a byte at a time
+**Over the corpus's cases without DMA that is 2.02 clocks an
+instruction**, counting every clock the core is not halted. (This page
+said 1.93: that was before the instruction was put in a register, which
+cost 0.04, and by a count that left a clock of each start out; [the
+last section](#the-consoles-clock-again) says what was and was not
+measured of the difference.) It was 6.4 when every memory access went a byte at a time
 and nothing was fetched ahead (a 16-byte LQV took 35 clocks; it takes 3).
 The part runs one a cycle, so at the same clock this is about half an
 RSP on that mix — which is heavy with vector work, much of it sweeps
@@ -117,11 +132,25 @@ measures, and libdragon's boot code does both of the odd cases — a read
 from beyond RDRAM to clear IMEM, and a transfer longer than a memory —
 on the executor every time the ROM boots.
 
+**While a transfer runs the processor is answered.** A read of any SP
+register comes at once, SP_STATUS with DMA_BUSY set and the two
+addresses as far as the transfer has got. A write of SP_STATUS takes
+effect at once. A write of an address is kept, and is the register when
+the transfer ends. A write of a length queues a second transfer, sets
+DMA_FULL (bit 3 of SP_STATUS, and SP_DMA_FULL), and that transfer
+begins as the first ends, at the addresses written for it or, if none
+were, where the first stopped. That is the wiki's *double buffering*;
+on the executor, where a transfer is done as it is asked for, the same
+writes leave the same memory, which is what two cases of the corpus
+hold. It used to be that every write of a DMA register waited for the
+running transfer, so a processor queueing transfers stood still for
+each of them.
+
 ## What is not done
 
-- **Running during a DMA**, as above, and **a queued second DMA**:
-  DMA_FULL never rises, and the processor's write of a DMA register
-  while a transfer runs waits for its end.
+- **Running during a DMA**, as above. And **a third transfer**: a
+  write of a DMA register while one transfer runs and another waits is
+  not refused or lost, as it may be on the part; it waits.
 - **Any of the part's timing**: the pipeline; the latency n64-systemtest
   notes between a multiply and the accumulator being readable; one
   instruction a cycle.
@@ -194,6 +223,8 @@ VRSQH read the lane that the low three bits of the element field name.
 | a link taken by a jump inside another branch's delay slot | the address after the slot being executed, as the VR4300 was measured to do; the ROM passes either way |
 | single step | one instruction each time HALT is cleared |
 | the processor and the RSP reaching one memory or register in one cycle | the processor waits |
+| the processor reaching a memory during a DMA | it waits for the transfer; the wiki says the part corrupts the access |
+| an address register written while no transfer runs | reads back at once; the wiki says the new value is not seen until a transfer takes it. No test here or in the ROM tells the two apart |
 | how many RSP instructions run for one of the processor's | in the executor, one; in a console, whatever the two clocks give. Nothing is timed |
 | the DP's registers through COP0 8 to 15 | passed to another block; no test here reaches them |
 
@@ -203,12 +234,24 @@ VRSQH read the lane that the low three bits of the element field name.
 
 | Test | Catches | Does not catch |
 |---|---|---|
-| `the_rsp_runs_the_corpus_as_the_executor_does` | any difference between the RTL and the executor over 24 programs: every instruction's address and the scalar register it wrote, then all 32 scalar and 32 vector registers, the accumulator, VCO, VCC, VCE, SP_PC, SP_STATUS, the interrupt and every word of DMEM, of IMEM and of the RDRAM the cases use | anything the executor has wrong; anything no program does; the DP registers; a DMA the *processor* starts while the RSP runs |
-| `the_rsp_runs_vectors_the_executor_generates_now` | the same over 16 more programs from another seed, so that the RTL cannot have been fitted to the committed ones | |
-| `a_broken_rsp_does_not_pass` | a corpus that cannot fail: fifteen faults, three of them in the DMA (a transfer running from DMEM on into IMEM, one reading from beyond RDRAM, the skip forgotten), each a rule somebody would write who had not been told — the wiki's lane for a reciprocal, a clamp of the wrong kind, a load that wraps like a store — each caught | faults outside those twelve |
+| `the_rsp_runs_the_corpus_as_the_executor_does` | any difference between the RTL and the executor over 26 programs: every instruction's address and the scalar register it wrote, then all 32 scalar and 32 vector registers, the accumulator, VCO, VCC, VCE, SP_PC, SP_STATUS, the interrupt and every word of DMEM, of IMEM and of the RDRAM the cases use | anything the executor has wrong; anything no program does; the DP registers; a DMA the processor starts while the RSP *runs* (the two cases that start them do so before it does) |
+| `the_rsp_runs_vectors_the_executor_generates_now` | the same over 18 more programs from another seed, so that the RTL cannot have been fitted to the committed ones | |
+| `a_broken_rsp_does_not_pass` | a corpus that cannot fail: seventeen faults, five of them in the DMA (a transfer running from DMEM on into IMEM, one reading from beyond RDRAM, the skip forgotten, the processor's write of a DMA register made to wait for the transfer, a queued transfer beginning where the last ended), each a rule somebody would write who had not been told — the wiki's lane for a reciprocal, a clamp of the wrong kind, a load that wraps like a store — each caught | faults outside those seventeen |
 | `the_committed_corpus_is_what_the_executor_writes` | a fix to the executor leaving stale vectors behind | |
 | `the_committed_tables_are_the_executors` | `n64_rsp_rom.v` drifting from the executor's tables | the tables being wrong: the ROM's exhaustive tests stand against that, with the caveat above |
 | `instructions_take_the_clocks_the_header_says` | the table above drifting from the RTL | |
+| `the_rdp_reads_dmem_while_the_rsp_runs` | the XBUS port: seven cases run with an RDP asking for eight bytes of DMEM after eight bytes at random addresses without a pause — 24 348 reads — every answer compared with what DMEM held in the cycle of the read, and every case still ending as the executor says, so the port takes nothing from the core, a DMA or the processor | what the RDP does with it; that only 801 of those reads fall while the core runs, the cases being short; it learns the cycle of a read from an internal net |
+| `a_broken_xbus_does_not_pass` | that test being unable to fail: a read made while the core has the memory, the second half of a line answered with the first, the RDP's address taking the memory from a DMA — each caught | |
+
+**Two more cases are of SP DMA started by the processor**
+(`cpu_dma_*`): a dozen transfers each, written to the registers one
+after another before the RSP is started. The test plays them as
+software would — it asks SP_DMA_FULL before each write, SP_STATUS
+beside it, SP_DMA_BUSY at the end — and fails if any access through the
+port waits more than four clocks, or if BUSY and FULL are not each seen
+set ten times: so it would not pass a port that made the processor wait
+for a transfer, which is what this one did. What it does not hold is
+anything the console does with a third transfer.
 
 **The corpus is six sweeps, sixteen random programs and two of SP
 DMA** — 24 transfers each, both ways, into and out of both memories, in
@@ -233,6 +276,10 @@ its port; n64-systemtest's RSP tests
 run the ROM (`docs/n64.md` 8.1).
 
 ## Resources and timing
+
+*(As measured on 2026-12-03, before the work of [the last
+section](#the-consoles-clock-again), which has today's figures. Left as
+it was written.)*
 
 `reticle fpga ip/cpu/n64_rsp/rtl/*.v --top n64_rsp --device
 xc7a100t-fgg484 --speed-grade 2 --report`, measured on 2026-12-03:
@@ -331,3 +378,69 @@ What qualifies the figures:
   configuration bits set, all of them decoded back through the database
   with none unexplained, and the interconnect arcs they select are
   exactly the ones the router chose.
+
+## The console's clock, again
+
+The section above is the RSP as first timed: 14.60 ns alone.
+Inside the console it was what set the clock — the whole console routed
+at 15.99 ns of 16, with 306 of the 307 endpoints later than 14 ns in
+this package. Measured again alone, on 2026-12-03, with the flow of
+branch `feat/xc7-flow-speed` (`b67185f9`), no `--region`, and
+`--place-seed`:
+
+| The RSP | seed 1 | seed 2 | clocks an instruction | latest path |
+|---|---|---|---|---|
+| as it was | 14.81 ns | 14.83 ns | 1.93 (old count) | IMEM's output, through the decode, a vector register's read, MTC2's merge, to that register's write |
+| the instruction in a register | 13.30 | 12.89 | 1.97 (old count) | the state, through "is this load transposed", a vector register's read, to its write |
+| the register port registered; the transposition a flag | 12.04 | 12.09 | 2.02 | the state, choosing which four lanes, the lanes, to the vector registers' write |
+| which four lanes, a flag | 12.29 | 11.65 | 2.02 | the instruction, decoded for the lanes, the lanes, the write |
+| the lanes' control word registered | 12.38 | 12.38 | 2.02 | the lanes: operand select, the 48-bit sum, the clamps, the write |
+| **and the XBUS port: as it is** | **12.43** | **12.43** | 2.02 | the lanes, as in the row above |
+
+(Two counts of clocks are in that column, and they are not the same
+thing. The old one, which gave this page its 1.93, began counting when
+the register port answered the write that started the core, which left
+a clock of every start out. The test now counts every clock in which
+the core is not halted. The first two rows were measured by the old
+count and not again by the new; the others by the new. So the cost of
+the instruction register is the 0.04 between the first two rows, and
+the 2.02 is not 0.09 worse than 1.93 — how much of the difference is
+the count was not measured. And asked for 10 ns or for 16 the flow gave
+the same figure, 12.29.)
+
+**What was wrong was one thing.** Every late path began at IMEM's
+output. The instruction in flight was the block RAM's own output during
+its first cycle — 2.2 ns after the clock — and a multiplexer chose
+between that and a register for every later cycle, so every path of
+every state was timed from the memory. The instruction is now always in
+a register: while one runs the next is already IMEM's output, and as it
+ends the one after that is asked for, at the address this one branches
+to if it does. An instruction that ended in one clock still does. What
+it costs is one clock each time the core starts from idle — after a
+halt, a single step, a DMA, an access by the processor — which over
+the corpus, which starts the core 407 times, is the 0.04 between the
+table's first two rows.
+
+The three after it took state decodes out from in front of long paths,
+at no clocks: that a load or store is transposed (LTV, STV), which
+stood before every read of a vector register; which half of the lanes a
+cycle computes; and the fifteen bits that say what the lanes do. They
+moved the latest path each time and the figure hardly at all, which is
+what the end of this road looks like: **what is left is the lane
+itself**, a little over 12 ns from operand to register. Shortening that
+means writing a result the cycle after it is computed, a fourth clock
+on every vector computation — about 2.3 an instruction on this corpus.
+Not done; the figure asked for was 13.
+
+**The register port is registered both ways**, which no figure here
+shows, because a stand-alone run drives the port from registers
+already. In the console the request arrives behind the processor's
+address decode and the answer goes on into the processor. Now neither
+passes through anything here: two clocks more on an access by the
+processor, three from request to answer at the least, and none on an
+instruction. Whether that is what the console's 15.99 was made of is
+for a console build to say.
+
+Resources, by `--report` of 2026-12-03: 9 032 LUT6 (8 589 before),
+1 288 flip-flops (1 036). The flip-flops are the port's registers, the
+instruction's, the XBUS word's 64 and the queued transfer's.

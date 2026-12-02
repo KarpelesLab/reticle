@@ -12,8 +12,10 @@
 //! | `the_committed_corpus_is_what_the_executor_writes` | the corpus is byte for byte what the executor generates now, so a fix to the executor cannot leave stale vectors behind |
 //! | `the_committed_tables_are_the_executors` | `rtl/n64_rsp_rom.v`, the reciprocal tables, likewise |
 //! | `the_rsp_runs_the_corpus_as_the_executor_does` | every case: the events, the scalar and vector registers, the accumulator, the flags, the SP registers and all of DMEM |
-//! | `the_rsp_runs_vectors_the_executor_generates_now` | fourteen more programs from another seed |
-//! | `a_broken_rsp_does_not_pass` | twelve deliberate faults in the RTL are each caught by the committed corpus |
+//! | `the_rsp_runs_vectors_the_executor_generates_now` | eighteen more programs from another seed |
+//! | `a_broken_rsp_does_not_pass` | seventeen deliberate faults in the RTL are each caught by the committed corpus |
+//! | `the_rdp_reads_dmem_while_the_rsp_runs` | the XBUS port answers with what DMEM held, and takes nothing from the core, a DMA or the processor |
+//! | `a_broken_xbus_does_not_pass` | three faults in that port are each caught |
 //! | `instructions_take_the_clocks_the_header_says` | the clocks each kind of instruction takes, counted |
 //!
 //! What none of this catches: anything the executor has wrong, which only
@@ -178,6 +180,29 @@ struct Rsp<'d> {
     seen: (u64, u64),
     /// Clocks in which the core was not halted.
     unhalted: u64,
+    /// The RDP's side of the XBUS port, when a test plays it.
+    xbus: Option<Xbus>,
+}
+
+/// An RDP that does nothing but read DMEM through the XBUS port, one
+/// eight-byte word after another at addresses of its own choosing, for
+/// as long as the run lasts.
+struct Xbus {
+    /// `xbus_req`, `xbus_addr`, `xbus_ready`, `xbus_data`, and `xb_grant`.
+    nets: [NetHandle; 5],
+    /// DMEM's sixteen memories.
+    lanes: Vec<MemHandle>,
+    /// The cycle after an answer, in which nothing is asked.
+    rest: bool,
+    rng: u64,
+    /// The word being asked for, by `xbus_addr`.
+    asking: Option<u64>,
+    /// What DMEM held there in the cycle the RSP made the read.
+    held: Option<u64>,
+    /// Reads answered: all, and those answered while the core ran.
+    answered: (u64, u64),
+    /// How the answers differed from what DMEM held.
+    wrong: Vec<String>,
 }
 
 /// RDRAM behind the console's RDRAM port, as `n64_rdram` builds it
@@ -259,6 +284,7 @@ impl<'d> Rsp<'d> {
             sim,
             clocks: 0,
             unhalted: 0,
+            xbus: None,
             bound: None,
             seen: (0, 0),
             end: Outcome {
@@ -272,6 +298,8 @@ impl<'d> Rsp<'d> {
             ("dp_ready", 1, 1),
             ("dp_rdata", 32, 0),
             ("reg_req", 1, 0),
+            ("xbus_req", 1, 0),
+            ("xbus_addr", 9, 0),
             ("cmd_ready", 1, 0),
             ("wr_ready", 1, 0),
             ("rd_valid", 1, 0),
@@ -398,8 +426,59 @@ impl<'d> Rsp<'d> {
 
     /// One clock edge. An instruction completing on it is folded into the
     /// run's hash, as the executor folds its own.
+    /// The RDP's side of one cycle. What an answer is compared with is
+    /// what the sixteen memories held at the address in the cycle the RSP
+    /// says it read them (`xb_grant`, an internal net: the port itself
+    /// does not say when), which nothing can have written since.
+    fn xbus(&mut self) {
+        let Some(mut x) = self.xbus.take() else {
+            return;
+        };
+        let [req, addr, ready, data, grant] = x.nets;
+        if x.rest {
+            // The request is taken away for a cycle after an answer, as
+            // the register port's is.
+            x.rest = false;
+            self.sim.set(req, Logic::from_u64(0, 1));
+            self.xbus = Some(x);
+            return;
+        }
+        let at = *x.asking.get_or_insert_with(|| {
+            x.rng ^= x.rng << 13;
+            x.rng ^= x.rng >> 7;
+            x.rng ^= x.rng << 17;
+            x.rng % 512
+        });
+        self.sim.set(req, Logic::from_u64(1, 1));
+        self.sim.set(addr, Logic::from_u64(at, 9));
+        if self.get(grant) == 1 {
+            let mut word = 0;
+            for lane in 0..8 {
+                let mem = x.lanes[usize::try_from(8 * (at & 1) + lane).expect("sixteen")];
+                word = word << 8 | self.word(mem, at >> 1);
+            }
+            x.held = Some(word);
+        }
+        if self.get(ready) == 1 {
+            let got = self.get(data);
+            match x.held.take() {
+                Some(want) if want == got => {}
+                want => x.wrong.push(format!(
+                    "the eight bytes at {:#x} came as {got:016x}; DMEM held {want:x?}",
+                    8 * at
+                )),
+            }
+            x.answered.0 += 1;
+            x.answered.1 += u64::from(self.get(self.halted) == 0);
+            x.asking = None;
+            x.rest = true;
+        }
+        self.xbus = Some(x);
+    }
+
     fn clock(&mut self) {
         self.rdram();
+        self.xbus();
         if self.get(self.dbg_step) == 1 {
             let event = [
                 self.get(self.dbg_pc),
@@ -481,7 +560,37 @@ impl<'d> Rsp<'d> {
 /// halts without BREAK — and returns what it did and how many clocks the
 /// instructions took.
 fn run_on_rtl(design: &Design, case: &Case) -> (Outcome, u64) {
+    let (end, clocks, _) = run_with(design, case, false);
+    (end, clocks)
+}
+
+/// The same, and with `xbus` an RDP reads DMEM through the XBUS port all
+/// the while; what it was answered comes back too.
+fn run_with(design: &Design, case: &Case, xbus: bool) -> (Outcome, u64, Option<Xbus>) {
     let mut r = Rsp::new(design);
+    if xbus {
+        let nets = [
+            "xbus_req",
+            "xbus_addr",
+            "xbus_ready",
+            "xbus_data",
+            "xb_grant",
+        ]
+        .map(|name| r.net_named(name));
+        let lanes = (0..16)
+            .map(|lane| r.memory_ending(&format!("g_dm[{lane}].mem")))
+            .collect();
+        r.xbus = Some(Xbus {
+            nets,
+            lanes,
+            rest: false,
+            rng: 0x9E37_79B9_7F4A_7C15,
+            asking: None,
+            held: None,
+            answered: (0, 0),
+            wrong: Vec::new(),
+        });
+    }
     for (&i, &w) in &case.imem {
         r.port(R_IMEM + u64::from(i), Some(w));
     }
@@ -614,7 +723,66 @@ fn run_on_rtl(design: &Design, case: &Case) -> (Outcome, u64) {
         );
     }
     let _ = running;
-    (end, r.unhalted - before)
+    (end, r.unhalted - before, r.xbus.take())
+}
+
+/// The RDP reads its command list out of DMEM through `xbus_*` while the
+/// RSP that is writing it runs. Seven of the corpus's cases — the four
+/// that are loads and stores, one of the control registers with its
+/// halts, and one of each kind of DMA — are run with an RDP asking for
+/// one eight-byte word after another at random addresses, without a
+/// pause.
+///
+/// Catches: an answer that is not what DMEM held when the RSP made the
+/// read, at either half of a line; a read that disturbs the RSP, the
+/// processor or a DMA, since each case must still end as the executor
+/// says; a port that only answers while the core is idle.
+///
+/// Does not catch: anything about what the RDP does with it, which is
+/// another package's; a wait longer than it need be. And it knows when a
+/// read was made from an internal net.
+#[test]
+fn the_rdp_reads_dmem_while_the_rsp_runs() {
+    let chosen = [
+        "mem_000",
+        "mem_001",
+        "mem_002",
+        "mem_003",
+        "ctl_000",
+        "dma_000",
+        "cpu_dma_000",
+    ];
+    let mut total = (0, 0);
+    for name in chosen {
+        let case = committed_cases()
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("no case `{name}`"));
+        let (got, _, xbus) = run_with(rsp_design(), case, true);
+        let wrong = differences(case, &got);
+        assert!(
+            wrong.is_empty(),
+            "{name}, with the RDP reading: {}",
+            wrong.join("; ")
+        );
+        let x = xbus.expect("an RDP");
+        assert!(
+            x.wrong.is_empty(),
+            "{name}: {}",
+            x.wrong[..x.wrong.len().min(4)].join("; ")
+        );
+        total.0 += x.answered.0;
+        total.1 += x.answered.1;
+    }
+    assert!(
+        total.1 > 500,
+        "only {} reads were answered while the core ran",
+        total.1
+    );
+    println!(
+        "{} reads of DMEM answered, {} of them while the core ran",
+        total.0, total.1
+    );
 }
 
 /// How a run on the RTL differs from the executor's, in words.
@@ -921,4 +1089,61 @@ fn instructions_take_the_clocks_the_header_says() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("; "));
+}
+
+/// The XBUS port broken on purpose, three ways, and the test above has
+/// to notice each: by an answer that is not what DMEM held, or by the
+/// case no longer ending as the executor says.
+#[test]
+fn a_broken_xbus_does_not_pass() {
+    // (what is broken, the text to find, what replaces it, the case)
+    let faults = [
+        (
+            "the RDP's read is made while the core has the memory",
+            "wire        xb_free  = ~dm_rsp & ~dma_mem_use & ~(in_idle & rp_ask);",
+            "wire        xb_free  = ~dma_mem_use & ~(in_idle & rp_ask);",
+            "mem_000",
+        ),
+        (
+            "the second eight bytes of a line are its first",
+            "xb_data <= xb_half ? dl_q[63:0] : dl_q[127:64];",
+            "xb_data <= dl_q[127:64];",
+            "mem_000",
+        ),
+        (
+            "the RDP's address takes the memory from a DMA",
+            "wire        xb_free  = ~dm_rsp & ~dma_mem_use & ~(in_idle & rp_ask);",
+            "wire        xb_free  = ~dm_rsp & ~(in_idle & rp_ask);",
+            "cpu_dma_000",
+        ),
+    ];
+    for (what, find, replace, name) in faults {
+        let mut sources = sources();
+        let mut found = 0;
+        for (_, text) in &mut sources {
+            found += text.matches(find).count();
+            *text = text.replace(find, replace);
+        }
+        assert_eq!(
+            found, 1,
+            "the text for `{what}` is in the RTL {found} times"
+        );
+        let design = design_from(&sources);
+        let case = committed_cases()
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("no case `{name}`"));
+        let (got, _, xbus) = run_with(&design, case, true);
+        let wrong = differences(case, &got);
+        let answers = xbus.expect("an RDP").wrong;
+        assert!(
+            !wrong.is_empty() || !answers.is_empty(),
+            "an RSP in which {what} passes `{name}`"
+        );
+        println!(
+            "caught, by {} wrong answers and {} differences: {what}",
+            answers.len(),
+            wrong.len()
+        );
+    }
 }

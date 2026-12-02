@@ -19,12 +19,16 @@
 //   testdata/ip/n64_rsp_corpus.txt. README.md says what that program was
 //   held to, and how much of the vector unit rests on recollection.
 //
-//   One instruction is in flight at a time, and while it runs the one
-//   after it is being read out of IMEM, so that an instruction which
-//   ends in its first cycle takes one clock:
+//   One instruction is in flight at a time, in a register. While it
+//   runs the one after it is IMEM's output, and as it ends the one after
+//   that is asked for, so that an instruction which ends in its first
+//   cycle takes one clock:
 //
 //     IDLE    halted, waiting for a DMA, serving the processor, or the
-//             cycle in which IMEM is read after any of those.
+//             cycle in which IMEM is asked for the first instruction
+//             after any of those.
+//     FETCH   that instruction arrives and the next is asked for: the one
+//             clock more that every start from IDLE costs.
 //     EXEC    decode. Everything scalar that is not a load or store ends
 //             here, and so do the moves, BREAK and the COP0 moves to and
 //             from the SP's registers.
@@ -43,8 +47,8 @@
 //
 //   So an instruction takes 1 clock; a store 2; a load 3; a vector
 //   computation 3; a reciprocal 4. tests/ip_n64_rsp.rs counts them, and
-//   over its corpus's cases without DMA they average 1.93. The part does
-//   each in one.
+//   over its corpus's cases without DMA they average 2.02, starts and
+//   all. The part does each in one.
 //
 //   The lanes are four and not eight to be small: eight copies were
 //   half of a design that was too large for its share of the part, and
@@ -55,12 +59,14 @@
 //   The register port is the console's (docs/n64.md 3.2), for the whole
 //   megabyte at 0400_0000: DMEM and IMEM, repeating up to 0403_FFFF; the
 //   eight SP registers at 0404_0000; SP_PC at 0408_0000. `reg_req` is
-//   held until `reg_ready`. The processor is served between
-//   instructions: its request stops the core after the instruction in
-//   flight, the access is made in that idle cycle and answered in the
-//   next, and the core goes on. Nothing is lost when both reach for the
-//   same thing; which of them goes first is then a matter of clocks and
-//   is not the part's.
+//   held until `reg_ready`. The port is registered both ways, so nothing
+//   here is in a path with what drives it or what it drives. The
+//   processor is served between instructions: its request stops the
+//   core after the instruction in flight, the access is made in that
+//   idle cycle and answered two cycles on, and the core goes on: three
+//   clocks at the least from request to answer. Nothing is lost when
+//   both reach for the same thing; which of them goes first is then a
+//   matter of clocks and is not the part's.
 //
 //   `irq` is the SP's interrupt as MI sees it: set by BREAK when
 //   SP_STATUS asks for that, set and cleared through SP_STATUS.
@@ -77,7 +83,16 @@
 //   n64_rdram builds it: `cmd_valid` raised and held until the one cycle
 //   of `cmd_ready`), eight bytes a command. An address past 8 MiB reads
 //   as zeros and a write there goes nowhere, which the RSP sees to
-//   itself since the port cannot name such an address.
+//   itself since the port cannot name such an address. While one runs
+//   the processor is still answered: SP_STATUS and the other registers
+//   at once, with DMA_BUSY set; the two addresses it writes are kept for
+//   afterwards; and a length it writes queues a second transfer and
+//   sets DMA_FULL, as on the part.
+//
+//   `xbus_*` is DMEM for the RDP, eight bytes at a time, read in any
+//   cycle in which neither the core, a DMA nor the processor has the
+//   memory, and answered two cycles later out of a register. The core
+//   runs on beside it.
 //
 // What it does not do
 //   **Run while a DMA is in progress.** On the part the RSP goes on
@@ -85,9 +100,9 @@
 //   core stops between instructions until the transfer is done, so that
 //   what a program sees does not depend on how long RDRAM takes — which
 //   is what the executor it is held to does, where a DMA is instant.
-//   DMA_BUSY is real, for the processor to wait on. There is no second,
-//   queued transfer: DMA_FULL never rises, and a write of a DMA register
-//   by the processor while one is running waits for it to end.
+//   DMA_BUSY is real, for the processor to wait on. A third transfer
+//   asked for while one runs and one waits is not refused or lost: the
+//   write waits. And the two memories wait for a transfer to end.
 //
 //   Any of the part's timing: the pipeline, the three-cycle latency a
 //   test ROM notes between a multiply and the accumulator, the one
@@ -130,6 +145,15 @@ module n64_rsp (
     input  wire        rd_valid,
     input  wire [17:0] rd_data,
     input  wire        rd_last,
+
+    // DMEM, eight bytes at a time, for the RDP when its command list is
+    // there (DPC_STATUS's XBUS). `xbus_req` is held, with `xbus_addr`,
+    // until the cycle `xbus_ready` is up, in which `xbus_data` is the
+    // eight bytes at that address, the first of them highest.
+    input  wire        xbus_req,
+    input  wire [11:3] xbus_addr,
+    output wire        xbus_ready,
+    output wire [63:0] xbus_data,
 
     // The instruction completing on the next edge.
     output wire        dbg_step,
@@ -1065,6 +1089,22 @@ module n64_rsp (
     assign im_we   = (dma_put & dma_mem[12]) | (rp_grant & rp_ismem & rp_isim & rq_we);
     assign im_wd   = dma_put ? dma_pd : rq_wdata;
 
+    // The RDP's reads of DMEM. The memory's address is the RDP's in every
+    // cycle in which nobody else wants it — the core in MEM and MEMW, a
+    // DMA, the processor — and such a cycle with `xbus_req` up is the
+    // read; the eight bytes are registered a cycle later and offered the
+    // cycle after that. The core is not stopped for it and does not see
+    // it: a load or store never waits for the RDP, the RDP for the two
+    // cycles of one.
+    reg         xb_busy;
+    reg         xb_done;
+    reg         xb_half;
+    reg  [63:0] xb_data;
+    wire        xb_free  = ~dm_rsp & ~dma_mem_use & ~(in_idle & rp_ask);
+    wire        xb_grant = xbus_req & ~xb_busy & ~xb_done & xb_free;
+    assign xbus_ready = xb_done;
+    assign xbus_data  = xb_data;
+
     // DMEM: the core's window, or one word.
     wire [9:0]  wd_addr = dma_mem_use ? dma_word : rq_addr[11:2];
     wire        wd_we   = (dma_put & ~dma_mem[12]) | (rp_grant & rp_ismem & ~rp_isim & rq_we);
@@ -1075,7 +1115,8 @@ module n64_rsp (
         for (g = 0; g < 16; g = g + 1) begin : g_da
             wire [3:0] k = g;
             assign dl_addr[127 - 8 * g -: 8] =
-                dm_rsp ? ((k < w_s) ? w_l1 : w_l) : wd_addr[9:2];
+                dm_rsp  ? ((k < w_s) ? w_l1 : w_l)
+              : xb_free ? xbus_addr[11:4] : wd_addr[9:2];
             assign dl_we[g] = dm_rsp ? (m_wr & st_en[g])
                                      : (wd_we & (wd_addr[1:0] == k[3:2]));
             assign dl_wd[127 - 8 * g -: 8] = rot_out[127 - 8 * g -: 8];
@@ -1164,6 +1205,10 @@ module n64_rsp (
             rq_addr  <= 18'd0;
             rq_wdata <= 32'd0;
             rp_done  <= 1'b0;
+            xb_busy  <= 1'b0;
+            xb_done  <= 1'b0;
+            xb_half  <= 1'b0;
+            xb_data  <= 64'd0;
             rp_out   <= 32'd0;
             spread_r <= 1'b0;
             ph1_r    <= 1'b0;
@@ -1179,6 +1224,10 @@ module n64_rsp (
             // answered, nor in the one after, when the processor has not
             // yet taken it away.
             ph1_r    <= in_vec | in_rcp1;
+            xb_busy  <= xb_grant;
+            xb_done  <= xb_busy;
+            if (xb_grant) xb_half <= xbus_addr[3];
+            if (xb_busy)  xb_data <= xb_half ? dl_q[63:0] : dl_q[127:64];
             rq       <= reg_req & ~rp_busy & ~rp_done;
             rq_we    <= reg_we;
             rq_addr  <= reg_addr;

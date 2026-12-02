@@ -42,6 +42,10 @@ port wr_be out 2
 port rd_valid in
 port rd_data in 18
 port rd_last in
+port xbus_req in
+port xbus_addr in 9
+port xbus_ready out
+port xbus_data out 64
 port dbg_step out
 port dbg_pc out 12
 port dbg_reg out 5
