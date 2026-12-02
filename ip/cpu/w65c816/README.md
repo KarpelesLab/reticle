@@ -156,6 +156,18 @@ bus trace.
 That makes the interrupt sequences **consistent with a reading of the
 datasheet**. It does not make them right.
 
+### A second opinion: a test ROM on the console
+
+gilyon's `cputest-basic.sfc` (MIT; fetched, never committed) — 1 107
+tests of the instructions by their results in registers and memory —
+runs on `examples/snes`'s console with this core inside `cpu5a22`, and
+**the ROM says `Success`** (`tests/snes_oracle.rs`, `#[ignore]`d;
+`docs/snes.md` §6.8). One byte of the ROM is changed, a wait for the
+vertical blank made rarer; the untouched ROM and `cputest-full` have
+not been run. It tests no cycle, no pin and no interrupt, so it adds
+nothing to the five million vectors above but this: the core runs a
+program somebody else wrote, from reset.
+
 ### Not verified at all
 
 - **Interrupt timing to the cycle.** The core decides once, in an

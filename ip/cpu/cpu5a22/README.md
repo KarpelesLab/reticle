@@ -115,6 +115,19 @@ one phase a test reaches.
 The first run of the timer test found a real fault of the same kind as
 these: the flag came up a master clock late, at 415.
 
+### Somebody else's programs, on the console
+
+Two test ROMs by gilyon (MIT; fetched, never committed) run on
+`examples/snes`'s console with this chip in it, and **both say
+`Success`**: `cputest-basic.sfc`, with one byte changed to wait for the
+vertical blank less often, and `spctest.sfc` unchanged, which uploads
+78 KiB to the sound module through `$2140`–`$2143`
+(`tests/snes_oracle.rs`, `#[ignore]`d; `docs/snes.md` §6.8). What that
+exercises of this chip: reset, the bus cycle and the map, a general
+DMA of 64 KiB and one of 2 KiB into video RAM, the blanking flag at
+`$4210`, the four ports. **It measures no timing** — the ROMs say they
+test none — so every number below is as unmeasured as it was.
+
 ### Quoted, and not measured by anything
 
 The model and the RTL were written by the same reading of the same

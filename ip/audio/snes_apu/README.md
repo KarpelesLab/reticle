@@ -262,7 +262,9 @@ wait exists for. The upload now also runs with a main processor that
 lets sixty clocks pass before each write, and with it the fault is
 caught at once: the first data byte, which the test makes zero on
 purpose, is taken for a jump. **A real 5A22 is neither of those two
-models**, and this loader has not yet been driven by `cpu5a22`.
+models.** *This used to end "and this loader has not yet been driven by
+`cpu5a22`". It has been since, by a program somebody else wrote:* see
+the next section.
 
 And **giving the processor whatever the RAM read last** — the DSP's
 bytes included — passed too, as did letting the DSP read in the
@@ -283,6 +285,21 @@ ESA, which is under eight samples, and heard the tail of it. That is
 what this module does. Whether a console's echo hears what its own
 boot ROM leaves there is not known here. The test now places the buffer first; a sound
 driver that sets ESA last would hear the same from this module.
+
+## Somebody else's program, through the loader
+
+gilyon's `spctest.sfc` (MIT; fetched, never committed) on the whole
+console: its 65C816 program uploads three SPC700 programs, 78 KiB,
+through the loader in the slot, starts each, and they run 1 368 tests
+of the SPC700's instructions. **The ROM says `Success`**
+(`gilyon_spctest_uploads_through_the_console` in
+`tests/snes_oracle.rs`, `#[ignore]`d; 183 million clocks). The same
+three programs put straight into this module's RAM pass too.
+
+That is the first main processor not written here to drive the
+handshake, and it is evidence the loader is compatible with *that*
+uploader. The ROM tests no timer, no DSP and no timing, and says so.
+`docs/snes.md` §6.8 has the whole account.
 
 ## Not verified at all
 

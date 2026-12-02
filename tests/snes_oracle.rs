@@ -184,22 +184,6 @@ const ORACLE_TOP: &str = "oracle/snes_oracle.v";
 fn console_design(dir: &Path, bytes: usize) -> Design {
     assert!(bytes.is_power_of_two(), "a ROM of {bytes} bytes");
     let text = fs::read_to_string(dir.join("reticle.proj")).expect("reticle.proj");
-    // Whatever versions of its packages the library holds. The project
-    // names ranges, and on the commit this was written against two of
-    // them were behind the library (`ppu5c77 ^0.2.0` with 0.4.0 there,
-    // `snes_apu ^0.1.0` with 0.2.0): the project did not resolve at all.
-    // That is the project's to put right; this test is about what the
-    // packages do, and takes them as they are.
-    let text: String = text
-        .lines()
-        .map(|line| match line.strip_prefix("depends ") {
-            Some(rest) => format!(
-                "depends {} *\n",
-                rest.split_whitespace().next().unwrap_or_default()
-            ),
-            None => format!("{line}\n"),
-        })
-        .collect();
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();
     let mut project =

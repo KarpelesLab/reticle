@@ -130,6 +130,17 @@ than after. No case failed, in 1 000, because subtracting `$60` cannot
 change a low nibble — the two are the same function. The RTL keeps the
 two-step form the documentation describes.
 
+### A second opinion: a test ROM
+
+gilyon's `spctest.sfc` (MIT; fetched, never committed) — 1 368 tests of
+every opcode but SLEEP and STOP, by their results in registers and
+memory — **says `Success`** with this core in `snes_apu`, both with its
+three programs put straight into sound RAM and with the ROM whole on
+the console, uploading them itself (`tests/snes_oracle.rs`,
+`#[ignore]`d; `docs/snes.md` §6.8). It tests no cycle and no dummy
+read, so it adds nothing to the vectors above but that the core runs
+programs somebody else wrote.
+
 ### Not verified at all
 
 - **A wait cycle's bus.** `docs/snes.md` quoted anomie's `spc700.txt` as
