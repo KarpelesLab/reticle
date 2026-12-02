@@ -2035,8 +2035,14 @@ counter, `h264_dpb`): none of them had a cell on a cut site.
 *And an explicit `--region` that covers part of a clock region without
 its clock row* placed everything and routed nothing, the same class. For
 a clocked design the rows are now added to it, and the build says so.
-Nothing was run that shows this one, beyond the tests that pass a
-`--region` still passing.
+When that was written nothing had been run that showed it. *Run since
+(3 December):* blink with its counter held to rows 88 to 100 and
+`--region 0,86,114,156`, which leaves out the clock row at 78. The binary
+before the change routed 0 of 86 signals ("no path exists from the driver
+of `clk$gb` to `count$ff$ff0.C[0]`"); with it the build loads 0,78 to
+114,156, routes 86 of 86 with all 26 clock pins on the network, and
+decodes whole. `tests/fpga_xray_timing.rs::a_region_without_its_clock_row_is_given_it`
+is that build. A region cut from the clock *column* is still not mended.
 
 **The whole 100T as a graph**, printed by
 `tests/fpga_xray_fgg484.rs::the_whole_xc7a100t_loads_under_the_default_limit`

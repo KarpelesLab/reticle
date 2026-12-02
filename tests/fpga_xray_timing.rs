@@ -491,3 +491,82 @@ fn a_route_far_past_its_period_is_not_routed_again() {
         );
     }
 }
+
+/// **A `--region` that covers part of a clock region without its clock row is
+/// given the row, and the design in it is clocked.** The Basys 3's blink with
+/// its counter held to rows 88 to 100 (a constraint's `region`), which are in
+/// the clock region of rows 53 to 104, and `--region 0,86,114,156`, which
+/// has that clock region's rows from 86 down and not its `HCLK` row, 78.
+///
+/// The binary before this change built exactly this and stopped with "0 of
+/// 86 signal(s) with a reader routed ... no path exists from the driver of
+/// `clk$gb` to `count$ff$ff0.C[0]`" (run by hand, 2026-12-03). That cannot
+/// be run here, so the failure is shown the way it can be: the region as
+/// given holds flip-flop sites in those rows and no tile of row 78 at all,
+/// and `region_with_clock_rows` says it wants one. Then the build: it says
+/// what it loaded instead, routes every signal with all 26 clock pins on the
+/// network, and both checks hold.
+///
+/// Would catch the rows not added to a region from the command line, the
+/// note gone, and a clock taken over general wiring for want of them. Would
+/// not catch a region cut from its clock *column* (the spine and the
+/// buffers), which nothing adds: such a build still fails in routing.
+#[test]
+fn a_region_without_its_clock_row_is_given_it() {
+    use reticle::fpga::xray::{GridRegion, XrayDatabase, XrayOptions};
+    let Some(root) = chipdb() else { return };
+    let given = GridRegion::new(0, 86, 114, 156);
+    let db = XrayDatabase::open(&DiskFiles, &root, DEVICE, &XrayOptions::new()).unwrap();
+    let rows = db.region_with_clock_rows(&DiskFiles, given).unwrap();
+    assert_eq!(rows, GridRegion::new(0, 78, 114, 156));
+    let cut = db
+        .load(&DiskFiles, &XrayOptions::new().with_region(given))
+        .unwrap()
+        .arch
+        .build_graph();
+    assert!(
+        cut.sites
+            .iter()
+            .any(|s| s.kind == "ff" && (88..=100).contains(&s.tile.1)),
+        "no flip-flop site in the rows the counter is held to"
+    );
+    assert!(cut.nodes.iter().all(|n| n.global || n.tile.1 != 78));
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = std::env::temp_dir().join(format!("reticle_clock_row_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let rcf = dir.join("blink.rcf");
+    std::fs::write(
+        &rcf,
+        "set_io -io_standard LVCMOS33 clk W5\nset_io -io_standard LVCMOS33 led U16\n\
+         create_clock -name sys -period 10.0 clk\nclock_domain sys clk\n\
+         region up 20 88 100 100\nassign count* region up\n",
+    )
+    .unwrap();
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_reticle"))
+        .args(["fpga", "--device", DEVICE, "--offline", "--chipdb", &root])
+        .args(["--region", "0,86,114,156"])
+        .arg("--constraints")
+        .arg(&rcf)
+        .arg("--output-dir")
+        .arg(&dir)
+        .arg("--bitstream")
+        .arg(dir.join("blink.bit"))
+        .arg(manifest.join("examples/basys3/blink.v"))
+        .output()
+        .expect("failed to run the reticle binary");
+    let err = String::from_utf8_lossy(&run.stderr).into_owned();
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(run.status.success(), "{err}");
+    for said in [
+        "`--region` 0,86 to 114,156 covers part of a clock region without its clock row; \
+         loading 0,78 to 114,156",
+        "86 of 86 signal(s) with a reader routed",
+        "26 of 26 clock pin(s) a global buffer drives arrived on the global clock network",
+        " 0 bit(s) unexplained, 0 tile(s) with no segbits file",
+        "the interconnect arcs those bits select are exactly the ones the router chose",
+    ] {
+        assert!(err.contains(said), "nothing said `{said}`:\n{err}");
+    }
+}
