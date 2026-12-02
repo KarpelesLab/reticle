@@ -93,7 +93,7 @@ opcode table is not, and the plan has to say what stands in for each:
 |---------|-------|-----------|-------|
 | `w65c816` | `ip/cpu/` | the WDC 65C816 processor core | **built, measured** (§6.1) |
 | `cpu5a22` | `ip/cpu/` | the rest of the Ricoh 5A22: clock stretching, multiply and divide, the H/V timers and NMI, auto-joypad read, DMA and HDMA, the `$42xx` / `$43xx` registers. Instantiates `w65c816` | planned |
-| `ppu5c77` | `ip/video/` | the function of both picture chips (5C77 and 5C78): VRAM, OAM and CGRAM access, backgrounds in modes 0–7, sprites, windows, colour math, mode 7, hi-res and interlace | **in progress**: the register port, the counters and modes 0 and 1 are built and held to a model (§6.2); sprites, the sub screen, windows and the other modes are not |
+| `ppu5c77` | `ip/video/` | the function of both picture chips (5C77 and 5C78): VRAM, OAM and CGRAM access, backgrounds in modes 0–7, sprites, windows, colour math, mode 7, hi-res and interlace | **in progress**: the register port, the counters, modes 0 and 1, sprites, windows and colour math are built and held to a model (§6.2); modes 2 to 7, mosaic, hi-res and interlace are not |
 | `spc700` | `ip/cpu/` | the Sony SPC700 processor core alone | **built, measured** (§6.3) |
 | `sdsp` | `ip/audio/` | the S-DSP: eight voices, BRR decoding, envelopes, Gaussian interpolation, echo, noise, pitch modulation | planned |
 | `snes_apu` | `ip/audio/` | the audio module: `spc700`, `sdsp`, 64 KiB of RAM, three timers, the four ports, the boot ROM slot | **built without the DSP**; held to this page's reading by `tests/ip_snes_apu.rs`, measured against nothing (§6.4) |
@@ -219,10 +219,12 @@ b_addr[7:0], b_dout[7:0], b_din[7:0], b_rd, b_wr
 
 ### 3.4 `ppu5c77`
 
-**State: the first slice is built** — [`ip/video/ppu5c77`](../ip/video/ppu5c77):
+**State: steps 4 and 6 of §7 are built** — [`ip/video/ppu5c77`](../ip/video/ppu5c77):
 the counters and blanking, the whole register port with its three
-memories, and the backgrounds of modes 0 and 1. Everything in this
-section was **re-read** against [FS] and [ANO] on 2 December 2026 while
+memories, the backgrounds of modes 0 and 1, sprites with their two
+limits and flags, the two windows, the main and sub screens and colour
+math. Modes 2 to 7, mosaic, hi-res and interlaced drawing are not.
+Everything in this section was **re-read** against [FS] and [ANO] on 2 December 2026 while
 that was written. Re-read is not measured: it means the sentence now
 says what the documents say, and the corrections below are where it did
 not.
@@ -266,7 +268,7 @@ clock of `b_rd`, and a read's side effect happens at the edge that ends
 the strobe. Strobes at least four clocks apart; a 5A22 cycle is 24.
 
 `pix_x` is the dot minus 22 and `pix_y` the line minus 1, so the first
-pixel of a frame is 0, 0. `pix_valid` is high for one clock, fourteen
+pixel of a frame is 0, 0. `pix_valid` is high for one clock, fifteen
 clocks after the `dot_en` of its dot. With the display forced blank the
 pixels still come, black.
 
@@ -349,6 +351,34 @@ is measured:
 - **Master brightness** is `(N + 1) / 16` with `N = 0` black [FS]. The
   part applies it in its converter; the unit applies it to the five
   bits and keeps five.
+- **When sprites are read.** [FS] gives the dot the range flag goes up —
+  line Y, dot twice the sprite's place in the scan — and the unit looks
+  at one sprite every two dots from dot 0 accordingly, for the line
+  after. When their *tiles* are read neither document knows ([ANO]
+  guesses the horizontal blank). The unit starts at dot 278 and is done
+  within forty dots; `$2101`, OAM or VRAM changed in that time changes
+  the next line's sprites in a way that is the unit's own. The
+  time-over flag goes up at dot 0 of the line the tiles were for, which
+  is [FS]'s.
+- **Which tiles go missing past 34.** [ANO]: tiles are loaded from the
+  last sprite in range back to the first, so the ones dropped belong to
+  the sprites *in front*. The unit does that. It also means the first
+  sprite is on top simply by being drawn last.
+- **The first sprite under `$2103` bit 7** is the one the OAM address
+  points at. On the part drawing disturbs that address, and [ANO]
+  describes a further oddity when it is left in the middle of a sprite;
+  neither is reproduced.
+- **Sprites for a line that is not drawn.** Whether the last drawn line
+  looks at sprites for the first blank one, and can set a flag doing so,
+  the documents do not say. The unit does not.
+- **Colour math and priority.** [FS] says math happens "only if the
+  front-most sub screen pixel has same or higher (XXX or is it same or
+  lower -- or is it ANY priority?) priority than the main screen pixel".
+  [ANO] has no such condition. The unit has none.
+- **Halving.** Both documents: not when the main pixel was clipped to
+  black, and not when the fixed colour is standing in for a sub screen
+  that had nothing on it; but the fixed colour *is* halved when `$2130`
+  bit 1 selects it outright. The unit does that.
 
 ### 3.5 `snes_apu`: `spc700` + `sdsp`
 
@@ -702,10 +732,10 @@ cycles do.
   reading*, twice. What would make it a measurement is frames captured
   from a real console, and none is in hand.
 
-  **Built that way, for the first slice**: `tools/ppu5c77_model.py`
+  **Built that way, for steps 4 and 6**: `tools/ppu5c77_model.py`
   writes a trace for each script of register accesses and dots,
   `tests/ip_ppu5c77.rs` requires the RTL's to be the same, and
-  twenty-four faults planted in the RTL are each caught. The limit
+  sixty-two faults planted in the RTL are each caught. The limit
   showed itself on the first run. Both the model and the RTL decided
   whether a VRAM read steps the address by testing bit 0 of the register
   number — right for `$2118`/`$2119`, where the high byte is the odd
@@ -791,7 +821,7 @@ marked as such.
 | 3 | The same on a part: `w65c816` + monitor on the Cynthion or the Basys 3 | the first hardware milestone, and the only one the small boards can host. *Owner's decision whether it is wanted* |
 | 4 | `ppu5c77`: registers, VRAM/CGRAM ports, mode 0/1 backgrounds, the frame buffer | a frame hashed off the video port equals the frame a model in the test computes; then the processor test ROMs can report. **The unit's half is done** (lines hashed off the pixel port equal the model's, `tests/ip_ppu5c77.rs`); the frame buffer is the board's and is not |
 | 5 | NMI, the H/V timers, auto-joypad, general DMA | the timing test ROMs' own pass screens, read from the frame by the test |
-| 6 | Sprites, main/sub screen, colour math, windows | model against RTL, per feature |
+| 6 | Sprites, main/sub screen, colour math, windows | model against RTL, per feature. **Done**, in that sense and no other: `tests/ip_ppu5c77.rs` |
 | 7 | HDMA | the HDMA timing ROMs; a gradient written here |
 | 8 | `spc700` | **done**: the SingleStepTests vectors, §6.3 |
 | 9 | `snes_apu` without the DSP: RAM, timers, ports, the loader of §3.7 | **done**, against a reading (§6.4): the documented upload handshake, driven from the main processor's side, puts a program in sound RAM and starts it |
