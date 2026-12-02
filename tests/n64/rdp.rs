@@ -721,8 +721,10 @@ impl Rdp {
                     spans.push(span);
                 }
             }
-            major = major.wrapping_add(d_major);
-            minor = minor.wrapping_add(d_minor);
+            // An edge is 28 bits and wraps: one that runs past 2048 comes
+            // back negative. Checked: snapper64, "RDP Rect-Tri - Slopes".
+            major = sext(major.wrapping_add(d_major) as u64 & 0x0FFF_FFFF, 28);
+            minor = sext(minor.wrapping_add(d_minor) as u64 & 0x0FFF_FFFF, 28);
             k += 1;
         }
         spans

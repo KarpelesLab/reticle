@@ -1,0 +1,585 @@
+//! The executor's RDP against a console: the framebuffers snapper64's
+//! author dumped from one.
+//!
+//! snapper64 (`HailToDodongo/snapper64`, MIT) is a test ROM that draws
+//! with the RDP and compares each RGBA32 surface, whole, with a dump taken
+//! on a console; the dumps are in its repository. This does not run the
+//! ROM. It reads the ROM's test sources for how each test builds its
+//! command list and names its dump — `<crc32 of the group's name>_<crc32
+//! of the test's name>_<assertion>.test` — builds the same lists here,
+//! hands them to the model, and compares the same bytes.
+//!
+//! **What that leaves out, said once:** the lists are rebuilt from a
+//! reading of C++ that computes triangle coefficients in single-precision
+//! floats. A slip in the rebuilding shows as a mismatch, not as a false
+//! match — a picture cannot agree by accident over thousands of pixels —
+//! so a match is the console's word on the model and a mismatch is either
+//! the model's fault or this file's. Each group's test says which were
+//! told apart and how.
+//!
+//! Nothing is fetched by a test. `tools/n64_snapper64_fetch.sh` puts the
+//! dumps in `~/.cache/reticle/snapper64/<commit>/dumps/`, or
+//! `RETICLE_SNAPPER64` names a directory holding `dumps/`. Without them
+//! every test here prints why and passes, **so a green run may have
+//! compared nothing**; they are `#[ignore]`d as well, because they are
+//! only worth running where the dumps are:
+//!
+//! ```sh
+//! cargo test --test n64_rdp_snapper -- --ignored --nocapture
+//! ```
+
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::cast_lossless,
+    clippy::cast_precision_loss,
+    clippy::needless_range_loop
+)]
+
+mod n64;
+
+use std::path::PathBuf;
+
+use n64::rdp::{Host, Rdp};
+
+/// The commit `tools/n64_snapper64_fetch.sh` fetches.
+const SNAPPER_COMMIT: &str = "e1cd8a61fc43e87915c5f6b5cceb3493ef0a030f";
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Where the dumps are, or `None` with the reason printed.
+fn dumps() -> Option<PathBuf> {
+    let dir = match std::env::var_os("RETICLE_SNAPPER64") {
+        Some(d) => PathBuf::from(d).join("dumps"),
+        None => {
+            let cache = std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .or_else(|| std::env::var_os("USERPROFILE"))
+                        .map(|home| PathBuf::from(home).join(".cache"))
+                })?;
+            cache
+                .join("reticle/snapper64")
+                .join(SNAPPER_COMMIT)
+                .join("dumps")
+        }
+    };
+    if dir.is_dir() {
+        Some(dir)
+    } else {
+        println!(
+            "skipping: {} is not there; tools/n64_snapper64_fetch.sh fetches it, \
+             or RETICLE_SNAPPER64 names a directory holding dumps/",
+            dir.display()
+        );
+        None
+    }
+}
+
+#[test]
+fn the_fetch_script_names_the_commit_this_file_does() {
+    let script =
+        std::fs::read_to_string(root().join("tools/n64_snapper64_fetch.sh")).expect("the script");
+    assert!(script.contains(SNAPPER_COMMIT));
+}
+
+// ---------------------------------------------------------------------------
+// The ROM's framework, as far as a list and a name need it
+// ---------------------------------------------------------------------------
+
+/// CRC-32, reflected, as the ROM hashes a name `[snapper64: utils/hash.h]`.
+fn crc32(text: &str) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for b in text.bytes() {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
+/// A dump, by group, test and which assertion of the test, from one.
+fn dump(dir: &std::path::Path, group: &str, test: &str, assertion: u32) -> Option<Vec<u8>> {
+    let name = format!(
+        "{:08X}_{:08X}_{assertion:02X}.test",
+        crc32(group),
+        crc32(test)
+    );
+    std::fs::read(dir.join(name)).ok()
+}
+
+const FB: u32 = 0x10_0000;
+const LIST: u32 = 0x30_0000;
+
+/// RDRAM for an RDP on its own.
+struct Mem {
+    ram: Vec<u8>,
+}
+
+impl Host for Mem {
+    fn rdram(&self, addr: u32) -> u8 {
+        self.ram.get(addr as usize).copied().unwrap_or(0)
+    }
+    fn set_rdram(&mut self, addr: u32, value: u8) {
+        if let Some(b) = self.ram.get_mut(addr as usize) {
+            *b = value;
+        }
+    }
+    fn dmem_word(&self, _addr: u32) -> u32 {
+        0
+    }
+}
+
+/// A surface of the ROM's and the RDP drawing to it.
+struct Surface {
+    rdp: Rdp,
+    mem: Mem,
+    width: u32,
+    height: u32,
+}
+
+fn op(n: u64) -> u64 {
+    n << 56
+}
+
+fn to_10_2(v: f32) -> u64 {
+    u64::from((v * 4.0) as u32)
+}
+
+/// `RDP::setScissor`. Its third field is written 21 bits wide, as the
+/// ROM's helper writes it; no value here reaches the extra bits.
+fn set_scissor(x0: f32, y0: f32, x1: f32, y1: f32) -> u64 {
+    op(0x2D) | to_10_2(x0) << 44 | to_10_2(y0) << 32 | to_10_2(x1) << 12 | to_10_2(y1)
+}
+
+fn fill_rect(x0: f32, y0: f32, x1: f32, y1: f32) -> u64 {
+    op(0x36) | to_10_2(x1) << 44 | to_10_2(y1) << 32 | to_10_2(x0) << 12 | to_10_2(y0)
+}
+
+impl Surface {
+    /// `TestSurface{FMT_RGBA32, w, h}` then `attachAndClear(colour)`: the
+    /// processor fills the buffer, and the RDP is pointed at it with a
+    /// scissor of (0, 0, w − 1, h − 1), fill mode and a fill colour of
+    /// zero `[snapper64: renderer/rdp.h, attach]`.
+    fn new(width: u32, height: u32, clear: u32) -> Surface {
+        let mut s = Surface {
+            rdp: Rdp::new(),
+            mem: Mem {
+                ram: vec![0; 4 << 20],
+            },
+            width,
+            height,
+        };
+        s.clear(clear);
+        s.run(&[
+            op(0x27),
+            op(0x3F) | 3 << 51 | u64::from(width - 1) << 32 | u64::from(FB),
+            set_scissor(0.0, 0.0, (width - 1) as f32, (height - 1) as f32),
+            op(0x2F) | 3 << 52,
+            op(0x37),
+        ]);
+        s
+    }
+
+    fn clear(&mut self, value: u32) {
+        for i in 0..self.width * self.height {
+            let at = (FB + 4 * i) as usize;
+            self.mem.ram[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        }
+    }
+
+    /// `DPL::runSync`: the list with a SYNC_FULL after it.
+    fn run(&mut self, words: &[u64]) {
+        let mut at = LIST as usize;
+        for w in words.iter().chain(&[op(0x29)]) {
+            self.mem.ram[at..at + 8].copy_from_slice(&w.to_be_bytes());
+            at += 8;
+        }
+        self.rdp.write(0, LIST, &mut self.mem);
+        self.rdp.write(1, at as u32, &mut self.mem);
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.mem.ram[FB as usize..(FB + 4 * self.width * self.height) as usize]
+    }
+
+    fn pixel(&self, x: u32, y: u32) -> u32 {
+        let at = (4 * (y * self.width + x)) as usize;
+        u32::from_be_bytes(self.bytes()[at..at + 4].try_into().expect("four bytes"))
+    }
+}
+
+/// What a group's comparison found.
+#[derive(Default)]
+struct Tally {
+    pictures: u32,
+    matching: u32,
+    missing: u32,
+    /// Pixels that differ, over all pictures.
+    pixels: u64,
+    /// The first few pictures that differ, described.
+    first: Vec<String>,
+}
+
+impl Tally {
+    /// Compares a surface with its dump and counts.
+    fn compare(&mut self, dir: &std::path::Path, group: &str, test: &str, n: u32, s: &Surface) {
+        let Some(want) = dump(dir, group, test, n) else {
+            self.missing += 1;
+            return;
+        };
+        self.pictures += 1;
+        let got = s.bytes();
+        assert_eq!(got.len(), want.len(), "{group} / {test}: the dump's size");
+        if got == &want[..] {
+            self.matching += 1;
+            return;
+        }
+        let mut bad = Vec::new();
+        for i in 0..got.len() / 4 {
+            if got[4 * i..4 * i + 4] != want[4 * i..4 * i + 4] {
+                bad.push(i as u32);
+            }
+        }
+        self.pixels += bad.len() as u64;
+        if self.first.len() < 6 {
+            let mut text = format!("{test} [{n}]: {} pixels differ;", bad.len());
+            for &i in bad.iter().take(6) {
+                let w = u32::from_be_bytes(
+                    want[4 * i as usize..4 * i as usize + 4]
+                        .try_into()
+                        .expect("four"),
+                );
+                text += &format!(
+                    " ({}, {}) is {:08X}, the console's {:08X};",
+                    i % s.width,
+                    i / s.width,
+                    s.pixel(i % s.width, i / s.width),
+                    w
+                );
+            }
+            self.first.push(text);
+        }
+    }
+
+    fn report(&self, group: &str) {
+        println!(
+            "{group}: {} of {} pictures are the console's ({} pixels differ in the rest; {} dumps not found)",
+            self.matching, self.pictures, self.pixels, self.missing
+        );
+        for line in &self.first {
+            println!("  {line}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The ROM's triangle setup, in the single-precision arithmetic it uses
+// ---------------------------------------------------------------------------
+
+/// `fm_floorf`: the processor's `floor.w.s` and back.
+fn floorf(x: f32) -> f32 {
+    x.floor() as i32 as f32
+}
+
+/// `float_to_s16_16` `[snapper64: renderer/rdp.cpp]`.
+fn s16_16(f: f32) -> u32 {
+    if f >= 32768.0 {
+        return 0x7FFF_FFFF;
+    }
+    if f < -32768.0 {
+        return 0x8000_0000;
+    }
+    floorf(f * 65536.0) as i32 as u32
+}
+
+/// `RDP::TriParams`, the edge part.
+#[derive(Clone, Copy, Debug)]
+struct Tri {
+    lft: bool,
+    y: [i32; 3],
+    xl: f32,
+    xm: f32,
+    xh: f32,
+    isl: i32,
+    ism: i32,
+    ish: i32,
+}
+
+/// `RDP::triangleGen` without attributes: the vertices sorted by Y with
+/// three exchanges, then `rdpq_write_edge_coeffs`.
+fn triangle_gen(mut v: [[f32; 2]; 3]) -> Tri {
+    if v[0][1] > v[1][1] {
+        v.swap(0, 1);
+    }
+    if v[1][1] > v[2][1] {
+        v.swap(1, 2);
+    }
+    if v[0][1] > v[1][1] {
+        v.swap(0, 1);
+    }
+    let [x1, x2, x3] = [v[0][0], v[1][0], v[2][0]];
+    let q = |y: f32| floorf(y * 4.0) / 4.0;
+    let [y1, y2, y3] = [q(v[0][1]), q(v[1][1]), q(v[2][1])];
+    let fixed = |y: f32| (floorf(y * 4.0) as i32).clamp(-4096 * 4, 4095 * 4);
+    let (hx, hy, mx, my) = (x3 - x1, y3 - y1, x2 - x1, y2 - y1);
+    let (lx, ly) = (x3 - x2, y3 - y2);
+    let nz = hx * my - hy * mx;
+    let slope = |dx: f32, dy: f32| {
+        if dy.abs() > f32::MIN_POSITIVE {
+            dx / dy
+        } else {
+            0.0
+        }
+    };
+    let (ish, ism, isl) = (slope(hx, hy), slope(mx, my), slope(lx, ly));
+    let fy = floorf(y1) - y1;
+    Tri {
+        lft: nz < 0.0,
+        y: [fixed(v[0][1]), fixed(v[1][1]), fixed(v[2][1])],
+        xl: x2,
+        xm: x1 + fy * ism,
+        xh: x1 + fy * ish,
+        isl: s16_16(isl) as i32,
+        ism: s16_16(ism) as i32,
+        ish: s16_16(ish) as i32,
+    }
+}
+
+/// `RDP::triangleWrite` without attributes.
+fn triangle_write(p: &Tri) -> [u64; 4] {
+    let y = |v: i32| (v as u64) & 0x3FFF;
+    let edge = |x: f32, slope: i32| u64::from(s16_16(x)) << 32 | u64::from(slope as u32);
+    [
+        op(0x08) | u64::from(p.lft) << 55 | y(p.y[2]) << 32 | y(p.y[1]) << 16 | y(p.y[0]),
+        edge(p.xl, p.isl),
+        edge(p.xh, p.ish),
+        edge(p.xm, p.ism),
+    ]
+}
+
+/// 1-cycle mode with dither off and nothing else `[snapper64: the
+/// OTHER_MODE of several tests]`.
+const ONE_CYCLE_PLAIN: u64 = 0x2F << 56 | 3 << 38 | 3 << 36;
+
+/// `RDPQ_COMBINER1((a, b, c, d), (0, 0, 0, 1))`: both cycles alike
+/// `[libdragon: rdpq_macros.h, __rdpq_1cyc_comb_rgb]`.
+fn combiner1(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let rgb = a << 52 | b << 28 | c << 47 | d << 15 | a << 37 | b << 24 | c << 32 | d << 6;
+    let (aa, ab, ac, ad) = (7u64, 7u64, 7u64, 6u64);
+    rgb | aa << 44 | ab << 12 | ac << 41 | ad << 9 | aa << 21 | ab << 3 | ac << 18 | ad
+}
+
+// ---------------------------------------------------------------------------
+// The groups
+// ---------------------------------------------------------------------------
+
+/// "RDP Rect-Tri - Slopes": a right triangle from (8, 8), 64 wide and 64
+/// tall, in 1-cycle mode without anti-aliasing, white — with the slope
+/// of its *lower* minor edge replaced by 250 values, and again by a
+/// thousand times each. 500 pictures of 260 × 80.
+///
+/// **All 500 are the console's.** What that holds, found by breaking the
+/// model's rules one at a time and counting the pictures that still
+/// match: that without anti-aliasing the pixel's own corner sample
+/// decides (2 of 500 match if any coverage draws); that a sample is
+/// inside from the left edge to before the right (0 either way); the
+/// chequerboard (0 inverted); the sticky bit below a quarter pixel (144
+/// without); the minor edge becoming XL at YM (0 without); that clamp
+/// mode without blending writes coverage less one (9 otherwise); and —
+/// found by this test, the model did not have it — **that an edge is 28
+/// bits and wraps**: 253 matched before.
+///
+/// What it does not hold, by the same count (500 still match with the
+/// rule broken): sublines above YH (YH is whole here), the slope's
+/// dropped low bit, crossed edges, the scissor's two rejections. And the
+/// major edge is upright in every picture and YM is YH, so a slanted
+/// left edge and a change of edge part-way down are not in it.
+#[test]
+#[ignore = "needs snapper64's dumps: tools/n64_snapper64_fetch.sh"]
+fn rect_tri_slopes() {
+    let Some(dir) = dumps() else { return };
+    let group = "RDP Rect-Tri - Slopes";
+    let mut tally = Tally::default();
+    for i in 0..250 {
+        let test = format!("Tri-Rect ISL {i}");
+        let mut s = Surface::new(260, 80, 0);
+        let mut p = triangle_gen([[8.0, 8.0], [72.0, 8.0], [8.0, 72.0]]);
+        p.isl = i * 0x333;
+        let mut list = vec![
+            ONE_CYCLE_PLAIN,
+            op(0x3C) | combiner1(8, 8, 16, 3),
+            op(0x3A) | 0xFFFF_FFFF,
+        ];
+        list.extend(triangle_write(&p));
+        s.run(&list);
+        tally.compare(&dir, group, &test, 1, &s);
+        p.isl = i * 0x333 * 1000;
+        s.clear(0);
+        s.run(&triangle_write(&p));
+        tally.compare(&dir, group, &test, 2, &s);
+    }
+    tally.report(group);
+    assert_eq!((tally.matching, tally.pictures), (500, 500));
+}
+
+/// "RDP Color-Combiner 1C": eleven combiner settings, each over 256 × 256
+/// one-pixel rectangles whose primitive colour is X in one channel or in
+/// all three, by the row, and whose primitive alpha is Y.
+///
+/// **All eleven are the console's**, 65 536 pixels each. Broken in turn:
+/// without the rounding half 3 of 11 still match, with 384–511 saturating
+/// 5, with "1" as 255 6. So the combiner's arithmetic over these inputs
+/// is the console's, rounding and clamp included, and so is a one-pixel
+/// rectangle's inclusion and the coverage byte of a full pixel.
+///
+/// Not in it: any input but PRIM, PRIM_ALPHA, ENV, 1 and 0; the alpha
+/// channel, which a 32-bit image does not show; the first cycle.
+#[test]
+#[ignore = "needs snapper64's dumps: tools/n64_snapper64_fetch.sh"]
+fn colour_combiner_one_cycle() {
+    let Some(dir) = dumps() else { return };
+    let group = "RDP Color-Combiner 1C";
+    let mut tally = Tally::default();
+    // (A, B, C, D): PRIM is 3, ENV 5, "1" 6 for A and D; zero is 8 for A
+    // and B, 16 for C, 7 for D; PRIM_ALPHA is 10 for C.
+    let settings = [
+        (8, 8, 16, 3),
+        (3, 8, 10, 7),
+        (3, 8, 10, 3),
+        (6, 8, 3, 3),
+        (6, 3, 10, 7),
+        (6, 3, 10, 3),
+        (8, 3, 10, 7),
+        (8, 3, 10, 3),
+        (3, 8, 10, 5),
+        (6, 8, 3, 5),
+        (6, 3, 10, 5),
+    ];
+    for (a, b, c, d) in settings {
+        let cc = combiner1(a, b, c, d);
+        let test = format!("CC: {cc:016X}");
+        let mut s = Surface::new(264, 264, 0);
+        s.run(&[
+            op(0x27),
+            ONE_CYCLE_PLAIN,
+            op(0x3C) | cc,
+            op(0x3B) | 0xFFFF_FFFF,
+        ]);
+        for y in 0..256u32 {
+            let mut list = Vec::with_capacity(512);
+            for x in 0..256u32 {
+                let rgb = match y % 4 {
+                    0 => x << 24,
+                    1 => x << 16,
+                    2 => x << 8,
+                    _ => x << 24 | x << 16 | x << 8,
+                };
+                list.push(op(0x3A) | u64::from(rgb | (y & 0xFF)));
+                let (px, py) = (2.0 + x as f32, 2.0 + y as f32);
+                list.push(fill_rect(px, py, px + 1.0, py + 1.0));
+            }
+            s.run(&list);
+        }
+        tally.compare(&dir, group, &test, 1, &s);
+    }
+    tally.report(group);
+    assert_eq!((tally.matching, tally.pictures), (11, 11));
+}
+
+/// The ROM's generator `[snapper64: utils/rng.cpp]`.
+struct Rng(u32);
+
+impl Rng {
+    fn u32(&mut self) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0
+    }
+    fn signed(&mut self) -> f32 {
+        (self.u32() & 0xFFFF) as f32 * (1.0 / 32768.0) - 1.0
+    }
+}
+
+/// "RDP Fill Mode Tri (Sweep)" and "(Random)": triangles in **fill
+/// mode**, which the wiki calls a hazard — "the patterns this creates are
+/// not properly understood", and with the major edge on the right "a
+/// high likelihood of deadlocking". 2 048 pictures of 128 × 128 and
+/// seven of 250 × 160.
+///
+/// The model draws a fill-mode triangle as it draws a rectangle: every
+/// pixel between a line's bounds. This counts how far that is from the
+/// console: **none of the 2 055 pictures match.** The console's spans
+/// begin and end on other pixels than the model's and their end pixels
+/// are written in part — single bytes of a pixel — which is the wiki's
+/// "not understood". Nothing is fixed here; the count is pinned so that
+/// it is seen when it moves.
+#[test]
+#[ignore = "needs snapper64's dumps: tools/n64_snapper64_fetch.sh"]
+fn fill_mode_triangles() {
+    let Some(dir) = dumps() else { return };
+    let group = "RDP Fill Mode Tri (Sweep)";
+    let mut tally = Tally::default();
+    for side in 0..2 {
+        for sweep_y in 0..32 {
+            for sweep_x in 0..32 {
+                let sx = (sweep_x as f32 / 32.0) * 2.0;
+                let sy = (sweep_y as f32 / 32.0) * 2.0;
+                let test = format!("Sweep {side} | {sx:.2} | {sy:.2}");
+                let size = 126.0f32;
+                let mut v = if side == 0 {
+                    [[size - 0.25, 1.0]; 3]
+                } else {
+                    [[1.0, -size], [1.0, size], [1.0, size]]
+                };
+                if side == 0 {
+                    v[2][0] -= size * sx + 4.0;
+                } else {
+                    v[2][0] += size * sx + 4.0;
+                }
+                v[0][1] += size * sy + 4.0;
+                let mut s = Surface::new(128, 128, 0);
+                let mut list = vec![op(0x37) | 0xFFFF_FFFF];
+                list.extend(triangle_write(&triangle_gen(v)));
+                s.run(&list);
+                tally.compare(&dir, group, &test, 1, &s);
+            }
+        }
+    }
+    tally.report(group);
+    // Pinned as found: none. A change that makes one match must say so.
+    assert_eq!((tally.matching, tally.pictures), (0, 2048));
+
+    let group = "RDP Fill Mode Tri (Random)";
+    let mut tally = Tally::default();
+    for seed in [
+        0x3809_113Eu32,
+        0x0A52_12BB,
+        0xE58B_24BE,
+        0x7BE6_6493,
+        0x9F60_5EE7,
+        0x336A_3A0A,
+        0xA3A5_6459,
+    ] {
+        let test = format!("Random 0x{seed:08X}");
+        let mut rng = Rng(seed);
+        let mut s = Surface::new(250, 160, 0);
+        let mut v = [[0.0f32; 2]; 3];
+        for p in &mut v {
+            let (x, y) = (rng.signed(), rng.signed());
+            *p = [x * 250.0 + 125.0, y * 250.0 + 80.0];
+        }
+        let mut list = vec![op(0x37) | u64::from(rng.u32())];
+        list.extend(triangle_write(&triangle_gen(v)));
+        s.run(&list);
+        tally.compare(&dir, group, &test, 1, &s);
+    }
+    tally.report(group);
+    assert_eq!((tally.matching, tally.pictures), (0, 7));
+}
