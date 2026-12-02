@@ -433,6 +433,18 @@ const VARIANTS: &[Variant] = &[
         top: "spc700",
         params: &[],
     },
+    // The chip `w65c816` sits in: the row above it is the core alone,
+    // and the difference is the 5A22's own registers, timers and DMA.
+    Variant {
+        package: "cpu5a22",
+        top: "cpu5a22",
+        params: &[],
+    },
+    Variant {
+        package: "sd_host",
+        top: "sd_host",
+        params: &[],
+    },
     Variant {
         package: "eth_mac_rmii",
         top: "eth_mac_rmii",

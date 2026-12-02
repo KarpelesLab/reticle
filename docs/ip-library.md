@@ -3174,6 +3174,14 @@ exactly what this table is for.
 | `spc700` | `spc700` | (defaults) | LUT6 | 21 x dff, 1639 x lut | 23 |
 | `spc700` | `spc700` | (defaults) | iCE40 HX1K | 173 x SB_CARRY, 96 x SB_DFFER, 1 x SB_DFFES, 1 x SB_GB, 40 x SB_IO, 1997 x SB_LUT4 | 18 |
 | `spc700` | `spc700` | (defaults) | ECP5 45F | 112 x CCU2C, 1 x DCCA, 1865 x LUT4, 97 x TRELLIS_FF, 40 x TRELLIS_IO | 15 |
+| `cpu5a22` | `cpu5a22` | (defaults) | LUT4 | 81 x dff, 5448 x lut, 12 x memory 8x8, 12 x memrd, 12 x memwr | 24 |
+| `cpu5a22` | `cpu5a22` | (defaults) | LUT6 | 81 x dff, 4358 x lut, 12 x memory 8x8, 12 x memrd, 12 x memwr | 24 |
+| `cpu5a22` | `cpu5a22` | (defaults) | iCE40 HX1K | 468 x SB_CARRY, 438 x SB_DFFER, 71 x SB_DFFES, 3 x SB_DFFR, 2 x SB_DFFS, 1 x SB_GB, 131 x SB_IO, 5404 x SB_LUT4, 12 x memory 8x8, 12 x memrd, 12 x memwr | 16 |
+| `cpu5a22` | `cpu5a22` | (defaults) | ECP5 45F | 324 x CCU2C, 1 x DCCA, 4977 x LUT4, 514 x TRELLIS_FF, 131 x TRELLIS_IO, 12 x memory 8x8, 12 x memrd, 12 x memwr | 15 |
+| `sd_host` | `sd_host` | (defaults) | LUT4 | 44 x dff, 980 x lut | 8 |
+| `sd_host` | `sd_host` | (defaults) | LUT6 | 44 x dff, 894 x lut | 9 |
+| `sd_host` | `sd_host` | (defaults) | iCE40 HX1K | 306 x SB_DFFER, 6 x SB_DFFES, 4 x SB_DFFR, 5 x SB_DFFS, 1 x SB_GB, 119 x SB_IO, 949 x SB_LUT4 | 8 |
+| `sd_host` | `sd_host` | (defaults) | ECP5 45F | 1 x DCCA, 948 x LUT4, 321 x TRELLIS_FF, 119 x TRELLIS_IO | 8 |
 | `eth_mac_rmii` | `eth_mac_rmii` | IFG_CYCLES=48 | LUT4 | 26 x dff, 314 x lut | 3 |
 | `eth_mac_rmii` | `eth_mac_rmii` | IFG_CYCLES=48 | LUT6 | 26 x dff, 278 x lut | 3 |
 | `eth_mac_rmii` | `eth_mac_rmii` | IFG_CYCLES=48 | iCE40 HX1K | 10 x SB_CARRY, 127 x SB_DFFER, 64 x SB_DFFES, 3 x SB_DFFR, 1 x SB_GB, 34 x SB_IO, 313 x SB_LUT4 | 3 |
@@ -3186,13 +3194,9 @@ exactly what this table is for.
 | `sdram_ctrl` | `sdram_ctrl` | CLK_MHZ=50, CAS_LATENCY=2 | LUT6 | 36 x dff, 341 x lut | 6 |
 | `sdram_ctrl` | `sdram_ctrl` | CLK_MHZ=50, CAS_LATENCY=2 | iCE40 HX1K | 24 x SB_CARRY, 180 x SB_DFFER, 3 x SB_DFFR, 36 x SB_DFFS, 1 x SB_GB, 121 x SB_IO, 413 x SB_LUT4 | 7 |
 | `sdram_ctrl` | `sdram_ctrl` | CLK_MHZ=50, CAS_LATENCY=2 | ECP5 45F | 16 x CCU2C, 1 x DCCA, 412 x LUT4, 1 x ODDRX1F, 219 x TRELLIS_FF, 121 x TRELLIS_IO | 7 |
-| `sd_host` | `sd_host`, `sd_extent_reader` | SD card host on the four-bit SD bus, **read only**: identification at 400 kHz (CMD0, CMD8, ACMD41 with HCS, CMD2, CMD3, CMD7, ACMD6, CMD16), standard and high capacity addressing, default speed and an optional CMD6 switch to high speed, CMD17 and CMD18 + CMD12 as a byte stream whose back-pressure stops the card clock, CRC7 and CRC16 on every line checked, every wait bounded and every failure a code; and a byte-addressed reader with a block cache that is `mp4_demux`'s read port for a file in one piece. Simulated against a card model by the same author; no card tried; `ip/memory/sd_host/README.md` | — |
 | `hyperram_ctrl` | `hyperram_ctrl` | ADDR_WIDTH=22, CK_DELAY=100 | LUT4 | 26 x dff, 213 x lut | 6 |
-| `sd_host` | `sd_host`, `sd_extent_reader` | SD card host on the four-bit SD bus, **read only**: identification at 400 kHz (CMD0, CMD8, ACMD41 with HCS, CMD2, CMD3, CMD7, ACMD6, CMD16), standard and high capacity addressing, default speed and an optional CMD6 switch to high speed, CMD17 and CMD18 + CMD12 as a byte stream whose back-pressure stops the card clock, CRC7 and CRC16 on every line checked, every wait bounded and every failure a code; and a byte-addressed reader with a block cache that is `mp4_demux`'s read port for a file in one piece. Simulated against a card model by the same author; no card tried; `ip/memory/sd_host/README.md` | — |
 | `hyperram_ctrl` | `hyperram_ctrl` | ADDR_WIDTH=22, CK_DELAY=100 | LUT6 | 26 x dff, 185 x lut | 5 |
-| `sd_host` | `sd_host`, `sd_extent_reader` | SD card host on the four-bit SD bus, **read only**: identification at 400 kHz (CMD0, CMD8, ACMD41 with HCS, CMD2, CMD3, CMD7, ACMD6, CMD16), standard and high capacity addressing, default speed and an optional CMD6 switch to high speed, CMD17 and CMD18 + CMD12 as a byte stream whose back-pressure stops the card clock, CRC7 and CRC16 on every line checked, every wait bounded and every failure a code; and a byte-addressed reader with a block cache that is `mp4_demux`'s read port for a file in one piece. Simulated against a card model by the same author; no card tried; `ip/memory/sd_host/README.md` | — |
 | `hyperram_ctrl` | `hyperram_ctrl` | ADDR_WIDTH=22, CK_DELAY=100 | iCE40 HX1K | 13 x SB_CARRY, 102 x SB_DFFER, 4 x SB_DFFES, 11 x SB_DFFR, 1 x SB_DFFS, 1 x SB_GB, 91 x SB_IO, 213 x SB_LUT4 | 7 |
-| `sd_host` | `sd_host`, `sd_extent_reader` | SD card host on the four-bit SD bus, **read only**: identification at 400 kHz (CMD0, CMD8, ACMD41 with HCS, CMD2, CMD3, CMD7, ACMD6, CMD16), standard and high capacity addressing, default speed and an optional CMD6 switch to high speed, CMD17 and CMD18 + CMD12 as a byte stream whose back-pressure stops the card clock, CRC7 and CRC16 on every line checked, every wait bounded and every failure a code; and a byte-addressed reader with a block cache that is `mp4_demux`'s read port for a file in one piece. Simulated against a card model by the same author; no card tried; `ip/memory/sd_host/README.md` | — |
 | `hyperram_ctrl` | `hyperram_ctrl` | ADDR_WIDTH=22, CK_DELAY=100 | ECP5 45F | 11 x CCU2C, 1 x DCCA, 1 x DELAYG, 9 x IDDRX1F, 208 x LUT4, 10 x ODDRX1F, 118 x TRELLIS_FF, 91 x TRELLIS_IO | 5 |
 | `dvi_tx` | `dvi_tx` | MODE=0 | LUT4 | 18 x dff, 473 x lut | 14 |
 | `dvi_tx` | `dvi_tx` | MODE=0 | LUT6 | 18 x dff, 377 x lut | 11 |
