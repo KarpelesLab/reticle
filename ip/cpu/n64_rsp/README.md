@@ -29,6 +29,7 @@ tests/n64/rsp.rs        the same machine as a program: the specification
 tests/n64/rsp_corpus.rs programs for it, and what it says they do
 testdata/ip/n64_rsp_corpus.txt   22 of them, written out
 tests/ip_n64_rsp.rs     the RTL held to the corpus
+testdata/ip/n64_rsp_timing.v     the RSP behind four pins, to time it
 ```
 
 ## The ports
@@ -197,3 +198,76 @@ on.
 real microcode, which needs DMA to arrive; n64-systemtest's RSP tests
 *on the RTL* — they pass on the executor, and simulation is too slow to
 run the ROM (`docs/n64.md` 8.1).
+
+## Resources and timing
+
+`reticle fpga ip/cpu/n64_rsp/rtl/*.v --top n64_rsp --device
+xc7a100t-fgg484 --speed-grade 2 --report`, measured on 2026-12-02:
+
+| | used | of the XC7A100T |
+|---|---|---|
+| LUT6 | 16 785, 12 levels deep at most | 63 400 (26%) |
+| flip-flops | 1 002 | 126 800 |
+| RAM32M, RAM32X1D (distributed RAM) | 58, 4: 48 for the vector registers, the rest the scalar ones | |
+| DSP48E1 | 8, a 17 x 17 multiply a lane | 240 |
+| block RAM | 1 RAMB36E1 (IMEM), 4 RAMB18E1 (DMEM, a byte each) | 135 RAMB36 |
+| CARRY4 | 800 | |
+
+**That is well over the 8 000 to 12 000 `docs/n64.md` guessed, and the
+lanes are why.** One lane of the vector unit by itself synthesises to
+1 274 lookup tables, and there are eight: ten thousand of the sixteen.
+Each lane has, side by side and all computed every time, a 48-bit adder
+for the multiplies, another for VRNDP and VRNDN, a 32-bit one for VMACQ,
+a 34-bit one for VMULQ, six 16- to 19-bit adders and subtractors for
+the adds, compares and clips, and a multiplexer of some twenty results
+into the accumulator's low sixteen bits. **Nothing here has been
+reduced.** The three wide adders are never needed in the same
+instruction and could be one; so could the six narrow ones be two. The
+reciprocal tables are 1 024 words in lookup tables where a block RAM
+would hold them. A unit that had to be small could be perhaps two
+thirds of this; this one was written to be checked against the
+executor a rule at a time.
+
+**Timing: 15.73 ns between registers, 63.6 MHz — which is the part's
+62.5 MHz, just.** That is the flow's own timing model (`--timing-driven`,
+fitted to Vivado's timer at grade 2) for the RSP behind a four-pin
+harness, `testdata/ip/n64_rsp_timing.v`, with the clock asked for at
+16 ns:
+
+```sh
+reticle fpga testdata/ip/n64_rsp_timing.v ip/cpu/n64_rsp/rtl/*.v \
+    --top n64_rsp_timing --device xc7a100t-fgg484 --speed-grade 2 \
+    --constraints testdata/ip/n64_rsp_timing.rcf \
+    --timing-driven --place-effort 1 --region 40,52,147,155 \
+    --bitstream harness.bit --timing-endpoints endpoints.txt
+```
+
+`routed timing estimate: sys 15.73 ns of 16 ns`, no endpoint later than
+the 16 ns asked for. The latest paths, by where they end:
+
+| Ends at | ns | What the path is |
+|---|---|---|
+| a multiplier's `b` input | 15.73 | EXEC: the instruction out of IMEM's block RAM, which register it names, that register out of distributed RAM, the broadcast's choice of lane, and into the DSP block |
+| DMEM's write data | 13.59 | a store: the step's register and byte chosen, the register read, the byte picked out of it |
+
+What qualifies the figure:
+
+- **Reaching the clock is not reaching the speed.** At 62.5 MHz this
+  runs an instruction every 6.4 clocks where the part runs one every
+  clock. Both numbers have to be said together.
+- **It is at `--place-effort 1`**, a tenth of the default, and took 44
+  minutes on a machine at a load average near 40. A full-effort
+  placement is normally better and has not been run.
+- **The loaded region matters, twice.** The flow loads a box of the
+  fabric and the default box around four pins does not hold this
+  design; `--region` names a larger one. The first one tried,
+  `40,60,147,180`, placed and then did not route a single signal: it
+  included part of a clock region without the row its clocks arrive on,
+  and an explicit region is taken as given where the default one is
+  grown to whole clock regions. `40,52,147,155` is two whole clock
+  regions.
+- **Nothing has been run on a part.** The bitstream that build wrote
+  was never loaded anywhere. Its own check passed: 1 113 476
+  configuration bits set, all of them decoded back through the database
+  with none unexplained, and the interconnect arcs they select are
+  exactly the ones the router chose.
