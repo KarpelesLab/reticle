@@ -148,6 +148,9 @@ struct Span {
     left: [i32; 4],
     right: [i32; 4],
     valid: [bool; 4],
+    /// The major edge's X, s11.16, on the subline attributes are taken
+    /// at.
+    major_x: i32,
 }
 
 /// The RDP's whole state.
@@ -220,6 +223,10 @@ pub struct Rdp {
     /// What a primitive needed that this model does not have, each named
     /// once. Empty means every pixel drawn came from a rule that is here.
     pub unimplemented: Vec<&'static str>,
+    /// The pixel in hand: its shade and its texel, when the primitive
+    /// has them, as the combiner's nine-bit inputs.
+    px_shade: Option<[i32; 4]>,
+    px_tex: Option<[i32; 4]>,
 }
 
 fn sext(v: u64, bits: u32) -> i32 {
@@ -293,6 +300,8 @@ impl Rdp {
             last_depth: [0; 2],
             executed: [0; 64],
             unimplemented: Vec::new(),
+            px_shade: None,
+            px_tex: None,
         }
     }
 
@@ -593,7 +602,8 @@ impl Rdp {
             self.last_depth.copy_from_slice(&w[at..at + 2]);
         }
         let tile = (w[0] >> 48 & 7) as usize;
-        self.draw(&e, tile, None, host);
+        let shade = (op & 4 != 0).then_some(self.last_shade);
+        self.draw(&e, tile, None, shade, host);
     }
 
     /// FILL_RECTANGLE and the two texture rectangles: "a left-major
@@ -633,7 +643,7 @@ impl Rdp {
         } else {
             (0, ([0; 4], false, ulx >> 2, uly >> 2))
         };
-        self.draw(&e, tile, Some(coords), host);
+        self.draw(&e, tile, Some(coords), None, host);
     }
 
     // -- the edge walker ------------------------------------------------------
@@ -677,6 +687,7 @@ impl Rdp {
             left: [0; 4],
             right: [0; 4],
             valid: [false; 4],
+            major_x: 0,
         };
         let (mut all_under, mut all_over) = (true, true);
         let mut k = e.yh & !3;
@@ -708,6 +719,13 @@ impl Rdp {
                 *out = x8.max(clip_l).min(clip_r);
             }
             span.valid[sub] = k >= y_first && k < y_end && !crossed;
+            // `[R]`, unwitnessed: attributes belong to the major edge where
+            // it is on the line's last subline, or its first when the edge
+            // leans away from the primitive.
+            let lean_out = (e.dxhdy < 0) != e.left_major;
+            if sub == if lean_out { 0 } else { 3 } {
+                span.major_x = major;
+            }
             if sub == 3 {
                 let field_ok = !self.scissor_field || (span.y & 1 != 0) == self.scissor_odd;
                 if span.valid.contains(&true) && !all_under && !all_over && field_ok {
@@ -766,6 +784,7 @@ impl Rdp {
         e: &Edges,
         tile: usize,
         rect: Option<([i16; 4], bool, i32, i32)>,
+        shade: Option<[u64; 8]>,
         host: &mut dyn Host,
     ) {
         let spans = self.walk(e);
@@ -796,11 +815,163 @@ impl Rdp {
                 for span in &spans {
                     for x in span.lx..=span.rx {
                         let (cvg, first) = Rdp::coverage(span, x);
+                        self.px_shade = shade.map(|c| Rdp::shade_at(&c, e, span, x));
+                        self.px_tex = rect.map(|(st, flip, x0, y0)| {
+                            self.rect_texel(tile, st, flip, x - x0, span.y - y0)
+                        });
                         self.cycle_pixel(host, x, span.y, cvg, first);
                     }
                 }
             }
         }
+    }
+
+    /// The shade of pixel `x` of a span: red, green, blue, alpha.
+    ///
+    /// The coefficients are the wiki's `[W: Commands, Fill Triangle,
+    /// Optional Shading Properties]`: each channel s15.16 "at (xh,
+    /// floor(yh))", its change along a scanline, and its change along the
+    /// major edge a scanline. So a line's value at the major edge is the
+    /// start plus that many edge steps, and a pixel's is that plus the
+    /// horizontal step for each pixel it is from the edge's.
+    ///
+    /// **`[R]` and unwitnessed**: that the edge's pixel is the integer
+    /// part of its X on the subline `walk` notes, with no correction for
+    /// the fraction; and the nine-bit clamp of the result, which is the
+    /// combiner's. No test here or elsewhere compares a shaded pixel with
+    /// a console's: snapper64's one shade group is of a shade nobody set.
+    fn shade_at(c: &[u64; 8], e: &Edges, span: &Span, x: i32) -> [i32; 4] {
+        let field = |w: u64, ch: usize| (w >> (48 - 16 * ch)) as u16;
+        let lines = span.y - (e.yh >> 2);
+        let across = x - (span.major_x >> 16);
+        let mut out = [0; 4];
+        for (ch, out) in out.iter_mut().enumerate() {
+            let join = |hi: u64, lo: u64| {
+                (i32::from(field(hi, ch) as i16) << 16) | i32::from(field(lo, ch))
+            };
+            let start = join(c[0], c[2]);
+            let (dx, de) = (join(c[1], c[3]), join(c[4], c[6]));
+            let v = start
+                .wrapping_add(de.wrapping_mul(lines))
+                .wrapping_add(dx.wrapping_mul(across));
+            *out = match (v >> 16) & 0x1FF {
+                v @ 0..=255 => v,
+                256..=383 => 255,
+                _ => 0,
+            };
+        }
+        out
+    }
+
+    /// A texel as the combiner sees it: four channels of eight bits.
+    ///
+    /// `[R]` when written, and then found stated: libdragon's
+    /// `test_rdpq_tex_upload` asserts this same table for I4, IA4, I8,
+    /// IA8, IA16, RGBA16, RGBA32 and CI through an RGBA16 palette
+    /// `[libdragon: tests/test_rdpq_tex.c]` — a test run on consoles,
+    /// read and not run here. An IA16 palette is still `[R]` alone. Five
+    /// bits widen by repeating their top three below them; an RGBA16's alpha is its lowest bit; IA is
+    /// intensity then alpha, four bits each widened by repeating at 8, at
+    /// 4 three of intensity and one of alpha; I is the same value in all
+    /// four channels; and with `tlut_en` the texel is an index into the
+    /// palette, whose entries are RGBA16 or IA16 by `tlut_type` `[W:
+    /// Commands, Set Other Modes]`.
+    fn decode(&mut self, tile: &Tile, raw: u32) -> [i32; 4] {
+        let five = |v: u32| ((v & 31) << 3 | (v & 31) >> 2) as i32;
+        let four = |v: u32| ((v & 15) << 4 | (v & 15)) as i32;
+        let sixteen = |w: u32, ia: bool| {
+            if ia {
+                let i = (w >> 8) as i32;
+                [i, i, i, (w & 0xFF) as i32]
+            } else {
+                [
+                    five(w >> 11),
+                    five(w >> 6),
+                    five(w >> 1),
+                    (w & 1) as i32 * 255,
+                ]
+            }
+        };
+        if self.mode(47) {
+            let index = match tile.size {
+                0 => u32::from(tile.palette) << 4 | raw,
+                _ => raw & 0xFF,
+            };
+            let a = 0x800 + index * 8;
+            let w = u32::from(self.tmem[(a & 0xFFF) as usize]) << 8
+                | u32::from(self.tmem[((a + 1) & 0xFFF) as usize]);
+            return sixteen(w, self.mode(46));
+        }
+        match (tile.format, tile.size) {
+            (0, 2) => sixteen(raw, false),
+            (0, 3) => [
+                (raw >> 24) as i32,
+                (raw >> 16 & 0xFF) as i32,
+                (raw >> 8 & 0xFF) as i32,
+                (raw & 0xFF) as i32,
+            ],
+            (3, 2) => sixteen(raw, true),
+            (3, 1) => {
+                let i = four(raw >> 4);
+                [i, i, i, four(raw)]
+            }
+            (3, 0) => {
+                let i3 = raw >> 1 & 7;
+                let i = (i3 << 5 | i3 << 2 | i3 >> 1) as i32;
+                [i, i, i, (raw & 1) as i32 * 255]
+            }
+            (_, 1) if tile.format != 1 => [raw as i32; 4],
+            (_, 0) => [four(raw); 4],
+            _ => {
+                self.lacks("a texel format: YUV, or a size its format does not have");
+                [0; 4]
+            }
+        }
+    }
+
+    /// The texel of a texture rectangle's pixel in 1-cycle and 2-cycle
+    /// mode, point sampled: S and T step a whole DsDx and DtDy a pixel
+    /// `[W: Commands, Texture Rectangle]`, then shift, the tile's corner,
+    /// clamp, mirror and mask `[W: Pipeline, 1-Cycle Pipeline]`.
+    ///
+    /// `[R]`: the clamp holds a coordinate between the tile's two
+    /// corners, and applies when the tile asks for it or has no mask.
+    /// The bilinear filter is not built.
+    fn rect_texel(&mut self, tile: usize, st: [i16; 4], flip: bool, dx: i32, dy: i32) -> [i32; 4] {
+        if self.mode(45) {
+            self.lacks("the bilinear filter");
+        }
+        if self.mode(48) {
+            self.lacks("texture LOD");
+        }
+        let t = self.tiles[tile];
+        let [s0, t0, dsdx, dtdy] = st.map(i32::from);
+        let (along_s, along_t) = if flip { (dy, dx) } else { (dx, dy) };
+        let s = ((s0 << 5) + dsdx * along_s) >> 5;
+        let tt = ((t0 << 5) + dtdy * along_t) >> 5;
+        let axis = |c: i32, shift: u8, lo: u16, hi: u16, clamp: bool, mirror: bool, mask: u8| {
+            let c = if shift <= 10 {
+                c >> shift
+            } else {
+                c << (16 - shift)
+            };
+            let mut c = c - (i32::from(lo) << 3);
+            if clamp || mask == 0 {
+                c = c.clamp(0, (i32::from(hi) - i32::from(lo)).max(0) << 3);
+            }
+            let mut c = c >> 5;
+            if mask != 0 {
+                if mirror && c >> mask & 1 != 0 {
+                    c = !c;
+                }
+                c &= (1 << mask) - 1;
+            }
+            c as u32 & 0x3FF
+        };
+        let ss = axis(s, t.shift_s, t.sl, t.sh, t.clamp_s, t.mirror_s, t.mask_s);
+        let ts = axis(tt, t.shift_t, t.tl, t.th, t.clamp_t, t.mirror_t, t.mask_t);
+        let raw = self.texel(&t, ss, ts);
+        self.decode(&t, raw)
     }
 
     fn pixel_addr(&self, x: i32, y: i32) -> u32 {
@@ -1105,6 +1276,22 @@ impl Rdp {
     /// One input of the colour combiner as a signed value: the three
     /// colour channels and alpha. `which` is 0 for A, 1 for B, 2 for C,
     /// 3 for D `[W: Commands, Set Combine Mode]`; "1" is 256.
+    /// SHADE, or zero and a note when the primitive carries none.
+    fn shade_input(&mut self) -> [i32; 4] {
+        self.px_shade.unwrap_or_else(|| {
+            self.lacks("shade on a primitive without shade coefficients");
+            [0; 4]
+        })
+    }
+
+    /// TEX0, or zero and a note when it is not built for this primitive.
+    fn texel_input(&mut self) -> [i32; 4] {
+        self.px_tex.unwrap_or_else(|| {
+            self.lacks("texture on a triangle, or on a primitive without texture");
+            [0; 4]
+        })
+    }
+
     fn combiner_input(
         &mut self,
         which: u32,
@@ -1121,15 +1308,13 @@ impl Rdp {
                     0
                 }
                 0 => combined[3],
-                1 | 2 => {
-                    self.lacks("texture in 1-cycle and 2-cycle mode");
+                1 => self.texel_input()[3],
+                2 => {
+                    self.lacks("the second texture");
                     0
                 }
                 3 => i32::from(self.prim[3]),
-                4 => {
-                    self.lacks("shade");
-                    0
-                }
+                4 => self.shade_input()[3],
                 5 => i32::from(self.env[3]),
                 6 if which == 2 => i32::from(self.prim_lod_frac),
                 6 => 256,
@@ -1138,15 +1323,21 @@ impl Rdp {
         }
         match (which, sel) {
             (_, 0) => [combined[0], combined[1], combined[2]],
-            (_, 1 | 2) | (2, 8 | 9) => {
-                self.lacks("texture in 1-cycle and 2-cycle mode");
+            (_, 1) => {
+                let t = self.texel_input();
+                [t[0], t[1], t[2]]
+            }
+            (2, 8) => a(self.texel_input()[3]),
+            (_, 2) | (2, 9) => {
+                self.lacks("the second texture");
                 [0; 3]
             }
             (_, 3) => c(self.prim),
-            (_, 4) | (2, 11) => {
-                self.lacks("shade");
-                [0; 3]
+            (_, 4) => {
+                let v = self.shade_input();
+                [v[0], v[1], v[2]]
             }
+            (2, 11) => a(self.shade_input()[3]),
             (_, 5) => c(self.env),
             (0 | 3, 6) => a(256),
             (0, 7) => {
@@ -1324,16 +1515,16 @@ impl Rdp {
         let mut rgb = colour(p_select);
         if blend {
             // The blender: P · A + M · B, the two factors five bits
-            // `[W: Pipeline, Blender]`. `[R]`: B counts one more than its
-            // five bits say, so that A and "1 − A" add up to a whole; and
-            // the sum loses five bits. Forced, there is no division.
+            // `[W: Pipeline, Blender]`. B counts one more than its five
+            // bits say, so that A and "1 − A" add up to a whole, and the
+            // sum loses five bits: `[R]` when written; two results
+            // libdragon's tests assert agree (`tests/n64_rdp.rs`), and
+            // snapper64's dumps do for the one case of a pixel blended
+            // with itself. Forced, there is no division.
             let a = match (self.other_modes >> 26 & 3) as u32 {
                 0 => u32::from(combined[3]),
                 1 => u32::from(self.fog[3]),
-                2 => {
-                    self.lacks("shade");
-                    0
-                }
+                2 => self.shade_input()[3].clamp(0, 255) as u32,
                 _ => 0,
             } >> 3;
             let b = match (self.other_modes >> 18 & 3) as u32 {

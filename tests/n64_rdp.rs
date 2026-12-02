@@ -32,6 +32,9 @@
 //! | `coverage_is_counted_on_the_chequerboard` | a rectangle at quarter-pixel positions with anti-aliasing: the coverage written for edge and corner pixels | the sample pattern being the part's; it is `[R]` |
 //! | `the_small_print_of_the_edge_walker` | six rules that no other test noticed when broken: the sticky bit below a quarter pixel, the slope's dropped bit, edges crossed inside a pixel, a line wholly left or right of the scissor, and clamp mode's coverage less one | that any of the six is the part's: all are `[R]`, the last also the ROM's placeholder table |
 //! | `the_combiner_computes_and_clamps` | (A − B) · C + D over the register inputs, both cycles' selects, and the wiki's clamp of 256–383 and 384–511 | the rounding, which is `[R]` |
+//! | `shade_steps_along_the_edge_and_along_the_line` | a shaded triangle's pixels: the start value, a step a line down the major edge, a step a pixel across, and the nine-bit clamp | that the edge's pixel and the subline are the part's: `[R]`, and no console picture has a shaded pixel in it |
+//! | `a_texture_rectangle_samples_its_tile_in_one_cycle_mode` | TEX0 through the combiner for RGBA16, RGBA32, IA8, I4 and CI4 with an IA16 palette: each texel widened as the model widens it, at one texel a pixel and at two | the widening and the clamp being the part's; bilinear filtering, which is not built |
+//! | `forced_blending_gives_the_constants_libdragon_s_tests_assert` | P·A + M·B with five-bit factors against two results libdragon's own tests assert on a console: over memory, and towards the fog colour | more than those two settings; they are reached here with a rectangle and the primitive colour where libdragon draws textured and shaded triangles, so it is the blender's arithmetic that is compared and nothing before it |
 //! | `what_is_not_built_says_so` | a primitive needing shade, texture, Z or dither is reported in `unimplemented`, and the plain ones report nothing | — |
 
 // A test of a pixel model is indices, coordinates and fields of words.
@@ -1305,10 +1308,16 @@ fn what_is_not_built_says_so() {
     let plain = NO_DITHER | 2 << 8;
     assert!(lacks(plain, PRIM_ONLY, 0x08).is_empty());
     assert_eq!(lacks(2 << 8, PRIM_ONLY, 0x08), ["dither"]);
-    assert_eq!(lacks(plain, [4, 8, 16, 7, 7, 7, 7, 7], 0x0C), ["shade"]);
+    // Shade is built for a triangle that carries it, and asked of one
+    // that does not it is reported.
+    assert!(lacks(plain, [4, 8, 16, 7, 7, 7, 7, 7], 0x0C).is_empty());
+    assert_eq!(
+        lacks(plain, [4, 8, 16, 7, 7, 7, 7, 7], 0x08),
+        ["shade on a primitive without shade coefficients"]
+    );
     assert_eq!(
         lacks(plain, [1, 8, 16, 7, 7, 7, 7, 7], 0x0A),
-        ["texture in 1-cycle and 2-cycle mode"]
+        ["texture on a triangle, or on a primitive without texture"]
     );
     assert_eq!(lacks(plain | 1 << 4, PRIM_ONLY, 0x09), ["the Z-buffer"]);
     // Forced blending is built; an edge blended without it divides, and
@@ -1459,4 +1468,217 @@ fn the_small_print_of_the_edge_walker() {
         }
     }
     assert!(rdp.unimplemented.is_empty(), "{:?}", rdp.unimplemented);
+}
+
+/// The shade coefficients of a triangle: each channel's start, its step
+/// a pixel and its step a line down the major edge, all s15.16.
+fn shade_words(start: [i32; 4], dx: [i32; 4], de: [i32; 4]) -> [u64; 8] {
+    let pack = |v: [i32; 4], hi: bool| {
+        v.iter().fold(0u64, |acc, &c| {
+            acc << 16 | u64::from((if hi { c >> 16 } else { c }) as u16)
+        })
+    };
+    [
+        pack(start, true),
+        pack(dx, true),
+        pack(start, false),
+        pack(dx, false),
+        pack(de, true),
+        0,
+        pack(de, false),
+        0,
+    ]
+}
+
+/// A shaded triangle with an upright left edge at 2.0 from line 1 to
+/// line 5, four pixels wide: red starts at 0x40 and gains 0x10 a pixel
+/// and 4 a line; green falls from 0x08 by 6 a pixel, so it goes below
+/// zero, which is nine bits' 384 to 511 and clamps to zero; blue climbs
+/// from 0xF8 by 4 a pixel into 256 to 383, which clamps to 255.
+///
+/// The model's reading, pinned. Nothing compares a shaded pixel with a
+/// console's.
+#[test]
+fn shade_steps_along_the_edge_and_along_the_line() {
+    let (mut rdp, mut mem) = (Rdp::new(), Mem::new());
+    let e = tri(true, [5, 5, 1], [6, 6, 2], [0, 0, 0]);
+    run(
+        &mut rdp,
+        &mut mem,
+        &[
+            set_color_image(0, 3, 8, FB),
+            set_scissor(0, 0, 8 << 2, 8 << 2),
+            other_modes(NO_DITHER | 2 << 8),
+            // (0 - 0) * 0 + SHADE.
+            combine([8, 8, 16, 7, 7, 7, 7, 7], [8, 8, 16, 4, 7, 7, 7, 7]),
+        ],
+    );
+    let mut words = triangle(0x0C, &e).to_vec();
+    words.extend(shade_words(
+        [0x40 << 16, 0x08 << 16, 0xF8 << 16, 0],
+        [0x10 << 16, -(6 << 16), 4 << 16, 0],
+        [4 << 16, 0, 0, 0],
+    ));
+    run(&mut rdp, &mut mem, &words);
+    for y in 1..5u32 {
+        for x in 2..6u32 {
+            let (dx, dy) = (x - 2, y - 1);
+            let r = 0x40 + 0x10 * dx + 4 * dy;
+            let g = (8i32 - 6 * dx as i32).max(0) as u32;
+            let b = (0xF8 + 4 * dx).min(255);
+            assert_eq!(
+                mem.word32(FB + 4 * (8 * y + x)),
+                r << 24 | g << 16 | b << 8 | 0xE0,
+                "pixel ({x}, {y})"
+            );
+        }
+    }
+    assert!(rdp.unimplemented.is_empty(), "{:?}", rdp.unimplemented);
+}
+
+/// TEX0 through the combiner, for a texture rectangle in 1-cycle mode
+/// with point sampling: five formats, each from a 4 x 2 tile, drawn at one
+/// texel a pixel. The expected values are the model's widening, written
+/// out here by hand.
+#[test]
+fn a_texture_rectangle_samples_its_tile_in_one_cycle_mode() {
+    // (format, size, bytes of the two rows, TLUT?, expected RGB of the
+    // first four pixels of row 0).
+    let draw = |format: u64, size: u64, rows: [&[u8]; 2], modes: u64, palette: Option<&[u16]>| {
+        let (mut rdp, mut mem) = (Rdp::new(), Mem::new());
+        // Each row is padded to a 64-bit word, as LOAD_BLOCK wants.
+        for (r, row) in rows.iter().enumerate() {
+            let at = TEX as usize + 8 * r * row.len().div_ceil(8);
+            mem.ram[at..at + row.len()].copy_from_slice(row);
+        }
+        let words = rows[0].len().div_ceil(8) as u64;
+        let mut list = vec![
+            set_color_image(0, 3, 8, FB),
+            set_scissor(0, 0, 8 << 2, 8 << 2),
+        ];
+        if let Some(entries) = palette {
+            put16(&mut mem, TEX + 0x100, entries.len() as u32, |i| {
+                entries[i as usize]
+            });
+            list.extend([
+                set_texture_image(2, 16, TEX + 0x100),
+                set_tile(7, 2, 0, 0, 0x100, 0),
+                extent(0x30, 7, 0, 0, (entries.len() as u64 - 1) << 2, 0),
+            ]);
+        }
+        let texels = 2 * words * 64 / (4 << size);
+        list.extend([
+            set_texture_image(size, 8, TEX),
+            set_tile(7, format, size, 0, 0, 0),
+            extent(0x33, 7, 0, 0, texels - 1, 0x800 / words),
+            set_tile(0, format, size, words, 0, 1 << 20),
+            extent(0x32, 0, 0, 0, 3 << 2, 1 << 2),
+            other_modes(NO_DITHER | 2 << 8 | modes),
+            combine([8, 8, 16, 7, 7, 7, 7, 7], [8, 8, 16, 1, 7, 7, 7, 7]),
+        ]);
+        list.extend(tex_rect(
+            false,
+            0,
+            0,
+            0,
+            4 << 2,
+            2 << 2,
+            [0, 0, 1 << 10, 1 << 10],
+        ));
+        run(&mut rdp, &mut mem, &list);
+        assert!(rdp.unimplemented.is_empty(), "{:?}", rdp.unimplemented);
+        let row = |y: u32| -> Vec<u32> {
+            (0..4)
+                .map(|x| mem.word32(FB + 4 * (8 * y + x)) >> 8)
+                .collect()
+        };
+        (row(0), row(1))
+    };
+    // RGBA16: five bits widen by repeating their top three.
+    let rgba16: [&[u8]; 2] = [
+        &[0xF8, 0x01, 0x07, 0xC1, 0x00, 0x3F, 0x84, 0x21],
+        &[0xFF, 0xFF, 0x00, 0x00, 0x08, 0x43, 0x10, 0x85],
+    ];
+    let (r0, r1) = draw(0, 2, rgba16, 0, None);
+    assert_eq!(r0, [0xFF_0000, 0x00_FF00, 0x00_00FF, 0x84_8484]);
+    assert_eq!(r1, [0xFF_FFFF, 0x00_0000, 0x08_0808, 0x10_1010]);
+    // RGBA32: as it is, and an odd line's halves exchanged twice over.
+    let rgba32: [&[u8]; 2] = [
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        &[
+            21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
+        ],
+    ];
+    let (r0, r1) = draw(0, 3, rgba32, 0, None);
+    assert_eq!(r0, [0x01_0203, 0x05_0607, 0x09_0A0B, 0x0D_0E0F]);
+    assert_eq!(r1, [0x15_1617, 0x19_1A1B, 0x1D_1E1F, 0x21_2223]);
+    // IA8: intensity is the upper four bits, repeated.
+    let ia8: [&[u8]; 2] = [&[0x0F, 0x1F, 0x80, 0xF0], &[0x33, 0x44, 0xA5, 0xC0]];
+    let (r0, r1) = draw(3, 1, ia8, 0, None);
+    assert_eq!(r0, [0x00_0000, 0x11_1111, 0x88_8888, 0xFF_FFFF]);
+    assert_eq!(r1, [0x33_3333, 0x44_4444, 0xAA_AAAA, 0xCC_CCCC]);
+    // I4: four bits repeated.
+    let i4: [&[u8]; 2] = [&[0x01, 0x8F], &[0x37, 0xC2]];
+    let (r0, r1) = draw(4, 0, i4, 0, None);
+    assert_eq!(r0, [0x00_0000, 0x11_1111, 0x88_8888, 0xFF_FFFF]);
+    assert_eq!(r1, [0x33_3333, 0x77_7777, 0xCC_CCCC, 0x22_2222]);
+    // CI4 through a palette of IA16: the index picks an entry whose
+    // upper byte is the intensity. The tile's palette field is 1, so
+    // index n is entry 16 + n.
+    let palette: Vec<u16> = (0..32).map(|i| (i * 8) << 8 | 0xFF).collect();
+    let ci4: [&[u8]; 2] = [&[0x01, 0x23], &[0xFE, 0xDC]];
+    let (r0, r1) = draw(2, 0, ci4, 1 << 47 | 1 << 46, Some(&palette));
+    let grey = |n: u32| (16 + n) * 8 * 0x01_0101;
+    assert_eq!(r0, [grey(0), grey(1), grey(2), grey(3)]);
+    assert_eq!(r1, [grey(15), grey(14), grey(13), grey(12)]);
+}
+
+/// Two results libdragon's test suite asserts, which is run on consoles
+/// `[libdragon: tests/test_rdpq.c, test_rdpq_blender_memory and
+/// test_rdpq_fog]`, reached by another road: the same blender setting
+/// and the same colour and alpha into it, from a rectangle and the
+/// primitive colour.
+///
+/// * (IN, IN_ALPHA, MEMORY, 1 - A) with a pixel of 0x80 and alpha 0x80
+///   over memory of 0xB0 and of 0x30: libdragon asserts `0x989898e0` and
+///   `0x585858e0`. That is sixteen thirty-seconds of each: A is the
+///   alpha's top five bits, and B counts one more than its own five.
+/// * (IN, alpha, FOG, 1 - A) with a pixel of (255, 0, 255), alpha a
+///   half, and fog of (0, 255, 0): libdragon asserts (0x77, 0x87, 0x77),
+///   fifteen and seventeen thirty-seconds.
+///
+/// **One thing those tests assert that the model does not do**: a second
+/// pass with alpha "1" leaves the first pass's colour exactly as it was,
+/// where thirty-one thirty-seconds of 0x77 would be 0x73. The list
+/// libdragon sends for that case was not seen, so what rule that is, is
+/// open; it is in the 2-cycle blender, which is not built.
+#[test]
+fn forced_blending_gives_the_constants_libdragon_s_tests_assert() {
+    let blend = |prim: u32, modes: u64, fog: u32, memory: u32| {
+        let (mut rdp, mut mem) = (Rdp::new(), Mem::new());
+        mem.ram[FB as usize..FB as usize + 4].copy_from_slice(&memory.to_be_bytes());
+        run(
+            &mut rdp,
+            &mut mem,
+            &[
+                set_color_image(0, 3, 8, FB),
+                set_scissor(0, 0, 8 << 2, 8 << 2),
+                // Forced blending, coverage written full.
+                other_modes(NO_DITHER | 1 << 14 | 2 << 8 | modes),
+                op(0x3A) | u64::from(prim),
+                op(0x38) | u64::from(fog),
+                // Colour and alpha both PRIMITIVE.
+                combine([8, 8, 16, 7, 7, 7, 7, 7], PRIM_ONLY),
+                fill_rect(0, 0, 4, 4),
+            ],
+        );
+        assert!(rdp.unimplemented.is_empty(), "{:?}", rdp.unimplemented);
+        mem.word32(FB)
+    };
+    // M is memory (1 << 22), with image read.
+    let over = |memory| blend(0x8080_8080, 1 << 22 | 1 << 6, 0, memory);
+    assert_eq!(over(0xB0B0_B080), 0x9898_98E0);
+    assert_eq!(over(0x3030_3080), 0x5858_58E0);
+    // M is the fog colour (3 << 22).
+    assert_eq!(blend(0xFF00_FF7F, 3 << 22, 0x00FF_00FF, 0), 0x7787_77E0);
 }
