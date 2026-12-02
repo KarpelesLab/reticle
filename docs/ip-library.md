@@ -3178,10 +3178,10 @@ exactly what this table is for.
 | `spc700` | `spc700` | (defaults) | LUT6 | 21 x dff, 1639 x lut | 23 |
 | `spc700` | `spc700` | (defaults) | iCE40 HX1K | 173 x SB_CARRY, 96 x SB_DFFER, 1 x SB_DFFES, 1 x SB_GB, 40 x SB_IO, 1997 x SB_LUT4 | 18 |
 | `spc700` | `spc700` | (defaults) | ECP5 45F | 112 x CCU2C, 1 x DCCA, 1865 x LUT4, 97 x TRELLIS_FF, 40 x TRELLIS_IO | 15 |
-| `cpu5a22` | `cpu5a22` | (defaults) | LUT4 | 81 x dff, 5448 x lut, 12 x memory 8x8, 12 x memrd, 12 x memwr | 24 |
-| `cpu5a22` | `cpu5a22` | (defaults) | LUT6 | 81 x dff, 4358 x lut, 12 x memory 8x8, 12 x memrd, 12 x memwr | 24 |
-| `cpu5a22` | `cpu5a22` | (defaults) | iCE40 HX1K | 468 x SB_CARRY, 438 x SB_DFFER, 71 x SB_DFFES, 3 x SB_DFFR, 2 x SB_DFFS, 1 x SB_GB, 131 x SB_IO, 5404 x SB_LUT4, 12 x memory 8x8, 12 x memrd, 12 x memwr | 16 |
-| `cpu5a22` | `cpu5a22` | (defaults) | ECP5 45F | 324 x CCU2C, 1 x DCCA, 4977 x LUT4, 514 x TRELLIS_FF, 131 x TRELLIS_IO, 12 x memory 8x8, 12 x memrd, 12 x memwr | 15 |
+| `cpu5a22` | `cpu5a22` | (defaults) | LUT4 | 81 x dff, 5451 x lut, 12 x memory 8x8, 12 x memrd, 12 x memwr | 24 |
+| `cpu5a22` | `cpu5a22` | (defaults) | LUT6 | 81 x dff, 4359 x lut, 12 x memory 8x8, 12 x memrd, 12 x memwr | 24 |
+| `cpu5a22` | `cpu5a22` | (defaults) | iCE40 HX1K | 468 x SB_CARRY, 438 x SB_DFFER, 71 x SB_DFFES, 3 x SB_DFFR, 2 x SB_DFFS, 1 x SB_GB, 132 x SB_IO, 5405 x SB_LUT4, 12 x memory 8x8, 12 x memrd, 12 x memwr | 16 |
+| `cpu5a22` | `cpu5a22` | (defaults) | ECP5 45F | 324 x CCU2C, 1 x DCCA, 4977 x LUT4, 514 x TRELLIS_FF, 132 x TRELLIS_IO, 12 x memory 8x8, 12 x memrd, 12 x memwr | 15 |
 | `sd_host` | `sd_host` | (defaults) | LUT4 | 44 x dff, 980 x lut | 8 |
 | `sd_host` | `sd_host` | (defaults) | LUT6 | 44 x dff, 894 x lut | 9 |
 | `sd_host` | `sd_host` | (defaults) | iCE40 HX1K | 306 x SB_DFFER, 6 x SB_DFFES, 4 x SB_DFFR, 5 x SB_DFFS, 1 x SB_GB, 119 x SB_IO, 949 x SB_LUT4 | 8 |
