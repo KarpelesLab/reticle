@@ -6645,6 +6645,128 @@ cannot (an estimate weighted past the true cost makes later entries less
 than earlier ones, and those go to the heap), and the rest the
 expansion's own reads. Neither moved here.
 
+### A second route only where it can matter (2026-12-03)
+
+**This changes which builds are routed twice, and so can change a
+bitstream.** No golden in the gate moved.
+
+After its first route a timing-driven build gives the cells on late paths
+other bels of their tiles (`place::refine_bels`) and, if any moved, routes
+again and keeps the faster of the two. The second route does start from
+the first (`RouteOptions::start`). It does not stay there: on the whole
+H.264 decoder 2 424 moved cells left 23 322 signals to route again in the
+first pass, the overuse was back at 78 000 nodes by the third, and it took
+29 passes as the first had. It was no faster, and was thrown away.
+
+What the pass's own estimate says beforehand does not tell which builds
+gain (one seed each, 2 December):
+
+| | first route, of its period | `refine_bels`' estimate | the second route |
+|---|---|---|---|
+| `h264_dpb` | 8.83 ns of 10, 0.88 | 8.834 to 8.834 | faster, 8.57, kept |
+| the SNES console | 13.50 of 12, 1.12 | 13.495 to 13.471 | faster by the sum of logarithms, kept |
+| `h264_dec` | 18.36 of 10, 1.84 | 18.356 to 18.356 | no faster, discarded |
+
+So the rule is about what the pass can buy and not what it predicts: a
+route whose longest path is more than **one and a half periods** is not
+given other bels and not routed again (`xray::SECOND_ROUTE_WITHIN`). The
+pass buys tenths of a nanosecond, which is what a design near its period
+needs and cannot bring in one half as long again. 1.5 is about midway
+between the two builds that gained and the one that did not; three points
+are not a fit, and nothing between 1.12 and 1.84 was measured. A domain
+with no period is not counted, so a design with no constraint is built as
+it was, and so is every design within the ratio: `h264_dpb`'s bitstream
+has the hash it had.
+
+The decoder, built before and after with the same seed (`b67185f9` and
+this change), instructions retired over the whole build:
+
+| | before | after |
+|---|---|---|
+| instructions | 7 498.99 G | 5 470.88 G (−27.0 %) |
+| after placement | route, bels, route: 728 s, 8 s, 635 s | route: 677 s |
+| routed estimate | 18.36 ns of 10 | 18.36 ns of 10 |
+| bitstream | `baa71914…` | the same |
+
+The bitstream is the same because the second route was the one thrown
+away. Both builds routed 80 693 of 80 693 signals; in both, the 3 305 936
+set bits decode with none unexplained and the arcs are exactly the
+router's. The seconds are a busy machine's and are there for their
+proportions.
+
+`tests/fpga_xray_timing.rs::a_route_far_past_its_period_is_not_routed_again`
+builds blink at a 1 ns clock and at 10: the first says it was not routed
+again, the second does not, and both decode whole with the router's arcs.
+
+### A design note: routing in parallel, with one answer (2026-12-03)
+
+Not built. Written down so that the reasoning is not lost; nothing in it
+was measured.
+
+**Why it is not a patch.** A pass routes its signals one after another,
+and every search reads the occupancy the ones before it left
+(`State::usage`), which is what makes two signals that want one wire
+disagree about its price. Two searches run at once cannot both see the
+other's result, so any parallel schedule routes differently from this
+one. The question is therefore not whether today's bitstreams can be had
+sooner on eight cores (they cannot) but whether a *different* schedule
+can give one answer whatever the number of threads, and routes as good.
+
+**What would make the answer one.**
+
+- *The batches are the design's, not the machine's.* The signals of a
+  pass are split by where they are: the die is cut in two along its
+  longer side at the median of the signals' boxes, signals whose box
+  (with `bounding_margin`) lies wholly on one side go to that side, the
+  ones that straddle the cut stay at this level, and each side is cut
+  again down to some least count. The tree depends on the placement and
+  the pass and on nothing else. This is the recursive bipartition of
+  ParaLaR and of RWRoute's parallel mode, as their papers describe them:
+  quoted from memory, not re-read for this note.
+- *A batch searches a frozen picture.* The two sides of a cut cannot touch
+  each other's nodes, since a bounded search stays in its box, so each
+  side may route its own signals in order against the usage as it stood
+  when the cut was made plus its own changes. That is exactly what one
+  thread would compute doing the left side and then the right. The
+  straddlers are routed after both, alone, in signal order.
+- *Commits in a fixed order.* Each side keeps its changes to `usage` in
+  its own list and they are applied left then right; nothing reads the
+  clock or the order threads finished in.
+
+Under those three, one thread walking the tree depth-first and eight
+threads walking it together write the same routing, so the test is cheap
+to state: the bitstream's hash at one thread and at many.
+
+**What it changes, and has to be measured.** The order signals are routed
+in within a pass becomes the tree's and not `terminals`' order, so every
+routed bitstream moves once, when the schedule is adopted, even at one
+thread. The searches that leave their box (`unboxed`, after a bounded
+search fails) and the clock network's signals cannot be confined and go
+with the straddlers, serially. How much of a pass is left serial decides
+the gain: on the H.264 decoder's first pass all 80 693 signals are routed,
+and a late pass reroutes a few thousand scattered ones, where there is
+little to split. On that build the first five passes were 640 s of the
+1 132 s the first route's 29 passes took (2026-12-02, a busy machine), and
+they are the ones with the most to split.
+
+**What it costs.** A search's record is one entry a node
+(`Scratch::reached`, 24 bytes) with a bit set and a mark array beside it:
+about 320 MB a thread on the whole XC7A100T's 11.4 million nodes, so eight
+threads are 2.5 GB over a 7 GB build. `unsafe` is forbidden here and
+`usage` is one vector, so a side's writes go to its own list and its
+reads go through "the frozen vector, then my list", which is a map
+lookup the serial router does not pay; that is the part most likely to
+eat the gain, and the first thing a prototype should measure. Threads are
+`std::thread::scope`, the wasm build has none and walks the tree alone,
+and the timing analysis between passes is as serial as it is.
+
+**What would have to be shown before it replaced the router.** The same
+hash at 1, 2 and 8 threads on the corpus; the corpus's routed estimates
+and pass counts against today's, seed for seed, since the order changed;
+every bit decoding and the arcs the router's, as ever; and the decoder's
+route in instructions and in seconds on a quiet machine, since this is
+the one change here whose point is the seconds.
+
 ## What remains before an LED could light
 
 In rough order of how much stands behind each.

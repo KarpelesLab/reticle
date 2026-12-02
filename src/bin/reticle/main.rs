@@ -5273,6 +5273,26 @@ fn write_xc7_bitstream(
             (rules.as_ref(), &routed_at, options.timing.as_ref())
             && let Some((wire, longest)) = routed_longest(routing, &placement, Some(timing))
         {
+            // A route that misses its period by half is not one that other
+            // bels and a second route will bring in, and the second route of a
+            // large design costs as much as the first: see
+            // `xray::SECOND_ROUTE_WITHIN`. A domain with no period is not
+            // counted, so a design with no constraint is built as it was.
+            let over = timing
+                .periods
+                .iter()
+                .zip(&longest)
+                .filter(|(period, longest)| **period > 0.0 && **longest > 0)
+                .map(|(period, longest)| *longest as f64 / 1000.0 / *period)
+                .fold(0.0f64, f64::max);
+            if over > reticle::fpga::xray::SECOND_ROUTE_WITHIN {
+                eprintln!(
+                    "note: the route's longest path is {over:.2} of its period, past {:.2}: its \
+                     cells are not given other bels and it is not routed again",
+                    reticle::fpga::xray::SECOND_ROUTE_WITHIN
+                );
+                break (placement, placement_report, routed_at);
+            }
             let mut moved = placement.clone();
             let refined_bels =
                 refine_bels(&netlist, &graph, rules, &options, timing, &wire, &mut moved);

@@ -425,3 +425,69 @@ fn a_grade_one_part_is_timed_by_grade_ones_figures() {
     assert_eq!(first_estimate(&legacy_one), first_estimate(&legacy_three));
     assert!(!legacy_one.contains("timed at speed grade"), "{legacy_one}");
 }
+
+/// The Basys 3's blink as [`blink`] builds it, but with its clock at
+/// `period` ns: its standard error.
+fn blink_at(root: &str, name: &str, period: &str) -> String {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = std::env::temp_dir().join(format!("reticle_period_{}_{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let rcf = dir.join("blink.rcf");
+    std::fs::write(
+        &rcf,
+        format!(
+            "set_io -io_standard LVCMOS33 clk W5\nset_io -io_standard LVCMOS33 led U16\n\
+             create_clock -name sys -period {period} clk\nclock_domain sys clk\n"
+        ),
+    )
+    .unwrap();
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_reticle"))
+        .args(["fpga", "--device", DEVICE, "--timing-driven", "--offline"])
+        .args(["--chipdb", root])
+        .arg("--constraints")
+        .arg(&rcf)
+        .arg("--output-dir")
+        .arg(&dir)
+        .arg("--bitstream")
+        .arg(dir.join("blink.bit"))
+        .arg(manifest.join("examples/basys3/blink.v"))
+        .output()
+        .expect("failed to run the reticle binary");
+    let err = String::from_utf8_lossy(&run.stderr).into_owned();
+    assert!(run.status.success(), "{err}");
+    let _ = std::fs::remove_dir_all(dir);
+    err
+}
+
+/// **A route that misses its period by more than half is not routed a second
+/// time, and one within that is treated as it was.** Blink routes at two to
+/// three nanoseconds: at a 1 ns clock that is past one and a half periods
+/// (`xray::SECOND_ROUTE_WITHIN`), so its cells are not given other bels and
+/// the build says so; at 10 ns nothing is skipped. Both write a bitstream
+/// every bit of which decodes, with the arcs the router's.
+///
+/// Would catch the skip gone (the decoder's second route was 985 s thrown
+/// away), the skip applied to a design near or inside its period, and a
+/// skipped build left without its checks. Would not catch 1.5 being the wrong
+/// ratio: that came from three builds, and is `SECOND_ROUTE_WITHIN`'s to say.
+#[test]
+fn a_route_far_past_its_period_is_not_routed_again() {
+    let Some(root) = chipdb() else { return };
+    let far = blink_at(&root, "far", "1.0");
+    let near = blink_at(&root, "near", "10.0");
+    let skipped = "its cells are not given other bels and it is not routed again";
+    assert!(far.contains(skipped), "{far}");
+    assert!(!far.contains("given other bels of their tiles"), "{far}");
+    assert!(!near.contains(skipped), "{near}");
+    for err in [&far, &near] {
+        assert!(
+            err.contains(" 0 bit(s) unexplained, 0 tile(s) with no segbits file"),
+            "{err}"
+        );
+        assert!(
+            err.contains("the interconnect arcs those bits select are exactly the ones"),
+            "{err}"
+        );
+    }
+}

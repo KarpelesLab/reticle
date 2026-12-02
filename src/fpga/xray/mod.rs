@@ -4338,6 +4338,24 @@ pub const UNCRITICAL_CAP_UNTIL: usize = 1000;
 /// optimum, and not yet checked on the board.
 pub const CRITICAL_CAP_RUN: u32 = 20;
 
+/// How far past its period a first route's longest path may be and its
+/// cells still be given other bels and routed again (`place::refine_bels`),
+/// as a ratio of the path to the period: one and a half.
+///
+/// The second route starts from the first, but the cells that moved unpin
+/// every signal they touch and the congestion comes back: the whole H.264
+/// decoder's was 985 s after a first of 1 594 s, 29 passes each, and was
+/// thrown away for being no faster. From three builds (2026-12-02, one seed
+/// each): `h264_dpb` at 0.88 of its period was faster for it (8.83 to
+/// 8.57 ns) and the SNES console at 1.12 was kept by a hair; the decoder at
+/// 1.84 gained nothing. What the pass buys is tenths of a nanosecond, which
+/// matters to a design near its period and cannot bring in one half as long
+/// again; 1.5 is about midway between the two that gained and the one that
+/// did not. **Three points are not a fit**, and nothing between 1.12 and
+/// 1.84 was measured. A design with no period is not counted and is built
+/// as it was.
+pub const SECOND_ROUTE_WITHIN: f64 = 1.5;
+
 /// When this fabric's anneal stops for lack of progress
 /// ([`PlaceOptions::flat_steps`](crate::fpga::place::PlaceOptions) and
 /// `flat_fraction`): when ten steps have taken less than 0.2 % off the
