@@ -1,12 +1,12 @@
-//! CP1, the floating-point unit — **provisional**.
+//! CP1, the floating-point unit: `tools/vr4300_model.py`'s, transcribed.
 //!
-//! This is ahead of `tools/vr4300_model.py`, which has no FPU yet, and it
-//! is here because n64-systemtest cannot print a line without one: its
-//! entry point writes FCSR and its runner times every test in `f32`.
-//! Step 2 of `docs/n64.md` section 6 is to hold this to that ROM's CP1
-//! tests and then carry it into the Python model and the RTL. Until then
-//! it is the reading below, and the ROM's verdict says how far that is
-//! from the part.
+//! It is held to the model by `testdata/ip/vr4300_cp1_corpus.txt` and by
+//! vectors the model writes on the spot, and to consoles by
+//! n64-systemtest's CP1 tests, every one of which in the ROM's default
+//! build passes on it. **This file was written first and the model's
+//! from it** — the ROM cannot print a line without an FPU, and only the
+//! executor is fast enough to run the ROM — so the two share a reader,
+//! and what the vectors catch is a slip between them, not a misreading.
 //!
 //! The arithmetic is exact: operands are unpacked to an integer
 //! significand and an exponent, the operation is done in integers wide
@@ -400,7 +400,8 @@ fn sqrt(f: Format, a: Value, rm: u32) -> Outcome {
 
 /// A float to an integer of `bits` bits. `None` is the unimplemented
 /// operation: a NaN, an infinity, or a value out of the range the part
-/// converts (manual 7.5: 2^31 for a word, 2^53 for a long).
+/// converts: 2^31 for a word, 2^53 for a long (measured: the ROM's
+/// `COP1: CVT.L, ROUND.L, …` fails when the second is widened).
 fn to_int(a: Value, bits: u32, rm: u32) -> Option<(u64, u32)> {
     let (sign, exp, sig) = match a {
         Value::Zero(_) => return Some((0, 0)),
@@ -560,7 +561,8 @@ impl Fpu {
                 33 => DOUBLE,
                 _ => return self.raise(UNIMPLEMENTED),
             };
-            // Manual 7.5: a long outside 55 bits is not converted.
+            // Measured (n64-systemtest `COP1: CVT.D.fmt`): a long outside 55
+            // bits is not converted.
             if fmt == 21 && !(-(1i64 << 55)..(1i64 << 55)).contains(&v) {
                 return self.raise(UNIMPLEMENTED);
             }

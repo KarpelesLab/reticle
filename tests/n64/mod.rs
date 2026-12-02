@@ -8,7 +8,7 @@
 //!
 //! - [`cpu`] is `tools/vr4300_model.py` transcribed, one instruction a
 //!   call, and is held to it by the committed corpus.
-//! - [`fpu`] is CP1, which the Python model does not have yet.
+//! - [`fpu`] is CP1, held to the same model by a corpus of its own.
 //! - [`machine`] is the memory map around them, and the boot paths.
 //!
 //! No emulator's source was read for any of it.

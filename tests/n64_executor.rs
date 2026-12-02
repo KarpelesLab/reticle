@@ -23,6 +23,9 @@
 //! |------|----------------|
 //! | `the_executor_runs_the_corpus_as_the_model_does` | every case of `testdata/ip/vr4300_corpus.txt`: the event hash, the registers, HI, LO, the program counter, every word written |
 //! | `the_executor_runs_what_the_model_generates_now` | 90 programs the model writes on the spot with `--trace` — its directed ones again and 72 random ones the committed corpus does not have — compared step by step (needs `python3`) |
+//! | `the_executor_runs_the_cp1_corpus_as_the_model_does` | every case of `testdata/ip/vr4300_cp1_corpus.txt`, on a processor with CP1: the same, and the CP1 registers and FCSR |
+//! | `the_committed_cp1_corpus_is_what_the_model_writes` | that corpus is byte for byte what the model generates now |
+//! | `the_executor_runs_the_cp1_vectors_the_model_generates_now` | 4 608 more random CP1 operations from another seed, step by step, and that they reach every cause bit and flag |
 //! | `a_changed_program_does_not_match` | the comparison can fail: one bit of one instruction changed in each of five cases is noticed in all five |
 //! | `a_program_built_here_boots_prints_and_copies_by_dma` | with no ROM file at all: a cartridge image assembled in the test boots by the stub's path, prints through the IS-Viewer, copies by PI DMA, checks what it copied and prints its own verdict — and prints the other verdict when the data is wrong |
 //! | `the_frame_hash_is_of_the_frame_the_vi_describes` | `Machine::frame_hash` reads the geometry out of the VI registers and hashes exactly those bytes |
@@ -30,9 +33,10 @@
 //! | `instructions_per_second` (`#[ignore]`) | prints how fast the executor is; never asserted |
 //!
 //! What none of this catches is said at each test. The one that matters
-//! most: the corpus has no floating point in it, because the Python model
-//! has none yet, so the executor's CP1 (`tests/n64/fpu.rs`) is held only
-//! to what n64-systemtest's own CP1 tests measure.
+//! most is about CP1: the model's and the executor's were written by one
+//! reader, so the vectors catch a slip between them and not a shared
+//! misreading. What stands behind both is n64-systemtest's CP1 tests,
+//! which pass on the executor.
 
 mod n64;
 
@@ -67,6 +71,10 @@ struct Case {
     lo: u64,
     pc: u64,
     out: BTreeMap<u32, u32>,
+    /// The case runs on a processor with CP1, and ends with these in it.
+    fpu: bool,
+    fgr: [u64; 32],
+    fcsr: u32,
 }
 
 fn hex(word: &str) -> u64 {
@@ -130,6 +138,9 @@ fn parse_corpus(text: &str) -> Vec<Case> {
                 case.lo = hex(words[2]);
                 case.pc = hex(words[3]);
             }
+            "fpu" => case.fpu = true,
+            "fgr" => case.fgr[usize::try_from(dec(words[1])).expect("a register")] = hex(words[2]),
+            "fcsr" => case.fcsr = word32(hex(words[1])),
             "end" => cases.push(cur.take().expect("a case to end")),
             other => panic!("the corpus has a `{other}` line"),
         }
@@ -175,10 +186,12 @@ fn fnv(mut h: u64, values: &[u64]) -> u64 {
     h
 }
 
-/// Runs one case on the executor as the model ran it — no FPU, pins as the
-/// case gives them — and says how it differs, if it does.
+/// Runs one case on the executor as the model ran it — with an FPU only
+/// if the case says so, pins as the case gives them — and says how it
+/// differs, if it does.
 fn run_case(case: &Case) -> Result<(), String> {
     let mut cpu = Cpu::new();
+    cpu.fpu = case.fpu;
     let mut ram = Ram(case.image.iter().map(|(&a, &w)| (a, w)).collect());
     let mut hash = 0xCBF2_9CE4_8422_2325;
     for step in 0..case.steps {
@@ -227,6 +240,19 @@ fn run_case(case: &Case) -> Result<(), String> {
     ] {
         if got != want {
             wrong.push(format!("{name} is {got:x}, not {want:x}"));
+        }
+    }
+    if case.fpu {
+        for index in 0..32 {
+            if cpu.cp1.reg[index] != case.fgr[index] {
+                wrong.push(format!(
+                    "f{index} is {:x}, not {:x}",
+                    cpu.cp1.reg[index], case.fgr[index]
+                ));
+            }
+        }
+        if cpu.cp1.fcsr != case.fcsr {
+            wrong.push(format!("FCSR is {:x}, not {:x}", cpu.cp1.fcsr, case.fcsr));
         }
     }
     for (&addr, &want) in &case.out {
@@ -316,11 +342,29 @@ fn python() -> Option<&'static str> {
 #[test]
 fn the_executor_runs_what_the_model_generates_now() {
     let Some(py) = python() else { return };
-    let fresh = Path::new(env!("CARGO_TARGET_TMPDIR")).join("n64_executor_vectors.txt");
+    let text = generate(
+        py,
+        &["--random", "60", "--tlb", "12", "--seed", "64", "--trace"],
+        "n64_executor_vectors.txt",
+    );
+    let cases = parse_corpus(&text);
+    let traced: usize = cases.iter().map(|c| c.events.len()).sum();
+    assert!(traced > 10_000, "only {traced} steps were traced");
+    let steps = run_all(&cases);
+    println!("{} cases, {steps} steps compared one by one", cases.len());
+}
+
+// ---------------------------------------------------------------------------
+// CP1
+// ---------------------------------------------------------------------------
+
+fn generate(py: &str, args: &[&str], name: &str) -> String {
+    let fresh = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let out = Command::new(py)
         .arg(root().join("tools/vr4300_model.py"))
-        .args(["gen", "--random", "60", "--tlb", "12", "--seed", "64"])
-        .args(["--trace", "--out", fresh.to_str().expect("a path")])
+        .arg("gen")
+        .args(args)
+        .args(["--out", fresh.to_str().expect("a path")])
         .output()
         .expect("python3 runs");
     assert!(
@@ -328,11 +372,93 @@ fn the_executor_runs_what_the_model_generates_now() {
         "the model does not generate:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let cases = parse_corpus(&fs::read_to_string(&fresh).expect("what the model wrote"));
-    let traced: usize = cases.iter().map(|c| c.events.len()).sum();
-    assert!(traced > 10_000, "only {traced} steps were traced");
+    fs::read_to_string(&fresh).expect("what the model wrote")
+}
+
+fn committed_cp1_corpus() -> String {
+    let path = root().join("testdata/ip/vr4300_cp1_corpus.txt");
+    fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .replace("\r\n", "\n")
+}
+
+/// The executor's CP1 is the model's, over the committed CP1 corpus: five
+/// directed programs — the moves, loads and stores in both register
+/// modes, the branches, FCSR and exceptions fired by writing it, CP1
+/// switched off — and eight of 96 random operations each, two of them
+/// with `Status.FR` clear. Every operation's FCSR and result are moved
+/// to general registers, so they are in the event hash; the CP1
+/// registers and FCSR are compared at the end as well.
+///
+/// What it does not catch: anything the two share. They were written by
+/// one reader, the Rust first, and what stands behind both is
+/// n64-systemtest's CP1 tests, which the executor passes
+/// (`n64_systemtest_runs_to_its_last_line`) and the Python model is too
+/// slow to be run on. So a mistake in *transcribing* is caught here, and
+/// a mistake in *reading* only where that ROM tests it.
+#[test]
+fn the_executor_runs_the_cp1_corpus_as_the_model_does() {
+    let cases = parse_corpus(&committed_cp1_corpus());
+    assert!(cases.len() >= 13, "only {} cases", cases.len());
+    assert!(cases.iter().all(|c| c.fpu), "a CP1 case without an FPU");
     let steps = run_all(&cases);
-    println!("{} cases, {steps} steps compared one by one", cases.len());
+    println!(
+        "{} CP1 cases, {steps} steps: the executor and the model agree on every one",
+        cases.len()
+    );
+}
+
+/// A CP1 corpus the model no longer writes would hold the executor, and
+/// later the RTL, to stale vectors.
+#[test]
+fn the_committed_cp1_corpus_is_what_the_model_writes() {
+    let Some(py) = python() else { return };
+    let written = generate(py, &["--cp1"], "n64_cp1_corpus.txt");
+    assert!(
+        committed_cp1_corpus() == written,
+        "testdata/ip/vr4300_cp1_corpus.txt is not what `tools/vr4300_model.py gen --cp1` \
+         writes; run it and commit the result"
+    );
+}
+
+/// The committed CP1 corpus is 768 random operations. Here the model
+/// writes 48 more programs of them from another seed — 4 608 operations
+/// — with every step listed, and the executor has to match step for
+/// step.
+///
+/// So that this cannot pass by the vectors being tame, it also looks at
+/// what they reached: the FCSR values read back after the operations
+/// must between them show every one of the six cause bits and the five
+/// flags, and some operations must have trapped.
+#[test]
+fn the_executor_runs_the_cp1_vectors_the_model_generates_now() {
+    let Some(py) = python() else { return };
+    let text = generate(
+        py,
+        &["--cp1", "--random", "48", "--seed", "9", "--trace"],
+        "n64_cp1_vectors.txt",
+    );
+    let cases = parse_corpus(&text);
+    let random: Vec<&Case> = cases.iter().filter(|c| c.name.contains("_0")).collect();
+    assert_eq!(random.len(), 48);
+    // CFC1 always reads into r4 in these programs.
+    let mut seen = 0u64;
+    let mut traps = 0;
+    for case in &random {
+        for event in &case.events {
+            traps += u32::from(event.trap);
+            if !event.trap && event.reg == 4 {
+                seen |= event.value;
+            }
+        }
+    }
+    assert_eq!(seen & 0x3F07C, 0x3F07C, "causes and flags seen: {seen:x}");
+    assert!(traps > 200, "only {traps} operations trapped");
+    let steps = run_all(&cases);
+    println!(
+        "{} CP1 cases, {steps} steps compared one by one, {traps} traps among them",
+        cases.len()
+    );
 }
 
 /// A comparison that cannot fail proves nothing. One bit of one

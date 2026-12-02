@@ -7,9 +7,10 @@
 //! (`the_executor_runs_the_corpus_as_the_model_does`), and is not a second
 //! opinion on anything.
 //!
-//! The one place it goes beyond the Python model is CP1. With
-//! [`Cpu::fpu`] clear every CP1 instruction is Coprocessor Unusable, as
-//! in the model; with it set they go to [`super::fpu`].
+//! With [`Cpu::fpu`] clear every CP1 instruction is Coprocessor
+//! Unusable — the processor the integer corpus, and the RTL so far, is;
+//! with it set they go to [`super::fpu`], as the model's do with its own
+//! `fpu` set.
 
 use super::fpu::{self, Fpu};
 

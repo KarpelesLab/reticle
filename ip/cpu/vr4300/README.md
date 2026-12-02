@@ -6,12 +6,12 @@ and 64-bit address spaces, the 32-entry TLB, precise exceptions, the
 timer and five interrupt pins, NMI. It is the first package of the
 console [`docs/n64.md`](../../../docs/n64.md) plans.
 
-**There is no floating-point unit yet.** Every CP1 instruction raises
-Coprocessor Unusable whatever `Status.CU1` says. That is how a machine
-with no FPU behaves and it is not how an N64 behaves: nothing that uses
-`float` runs on this. The FPU is the next step, it is a separate one on
-purpose, and [the last section](#the-fpu-which-is-not-here) says what it
-has to be held to before it may be called done.
+**There is no floating-point unit in the RTL yet.** Every CP1
+instruction raises Coprocessor Unusable whatever `Status.CU1` says. That
+is how a machine with no FPU behaves and it is not how an N64 behaves:
+nothing that uses `float` runs on this. The *model* has one now
+(`Cpu(fpu=True)`), and [the last section](#the-fpu-which-is-not-here)
+says what it is held to and what the RTL will have to be.
 
 It was written from the *VR4300 User's Manual* (NEC, U10504EJ7V0UM00,
 7th edition), from the n64brew wiki's VR4300 page, and from what public
@@ -29,6 +29,8 @@ ip/cpu/vr4300/
   rtl/vr4300_muldiv.v    HI, LO and the eight multiplies and divides
 tools/vr4300_model.py    the same machine as a program: the specification
 testdata/ip/vr4300_corpus.txt   what the model says 46 programs do
+testdata/ip/vr4300_cp1_corpus.txt   and 13 more on a processor with CP1,
+                                    which only the executor runs so far
 tests/ip_vr4300.rs       the core held to the model, the model to hardware
 ```
 
@@ -259,7 +261,7 @@ model alone:
 | the latch behind the unused CP0 numbers, on DMTC0 | all 64 bits |
 | SC, SCD | do not clear the link bit; only ERET does |
 | a jump or branch in a delay slot | follows from the two program counters; measured for J, JAL, JR and JALR only |
-| a COP0 instruction with bit 25 set whose function is none of TLBR, TLBWI, TLBWR, TLBP, ERET | nothing at all, and no exception. **This was Reserved Instruction until 2026-12-02 and that was wrong**, as far as can be inferred: n64-systemtest executes functions `0x20`, `0x25` and `0x2C` — an emulator's debug channel, `emux.rs` — before it has installed an exception handler and from inside the handler itself, and it is a ROM that runs on consoles. No test of the ROM *measures* it, so it is here and not in the measured list; found when the ROM first ran on the executor (`tests/n64_executor.rs`) and died on its first line of text. COP0 with bit 25 clear and `rs` not a move is still Reserved Instruction, on nothing but the old guess |
+| a COP0 instruction with bit 25 set whose function is none of TLBR, TLBWI, TLBWR, TLBP, ERET | nothing at all, and no exception. **Inferred from a ROM's behaviour, not measured.** The old reading, Reserved Instruction, stood until 2026-12-02 and is believed wrong for this reason: n64-systemtest executes functions `0x20`, `0x25` and `0x2C` — an emulator's debug channel, `emux.rs` — before it has installed an exception handler and from inside the handler itself, and it is a ROM that runs on consoles. No test of the ROM *measures* it, so it is here and not in the measured list; found when the ROM first ran on the executor (`tests/n64_executor.rs`) and died on its first line of text. COP0 with bit 25 clear and `rs` not a move is still Reserved Instruction, on nothing but the old guess |
 
 ## What the tests would and would not catch
 
@@ -389,11 +391,47 @@ instruction's coprocessor number is — which is the pipeline showing, and
 which a multi-cycle core has to imitate deliberately because it will not
 happen by itself.
 
-**A first model of it exists, in the wrong place.** The executor of
-`docs/n64.md` section 10 has a CP1 (`tests/n64/fpu.rs`) because the ROM
-cannot print without one, and every CP1 test in the ROM's default build
-passes on it. It is not in `tools/vr4300_model.py` yet and there is no
-RTL: carrying it to both is step 2.
+**The model has it; the RTL does not.** `tools/vr4300_model.py` with
+`Cpu(fpu=True)` is CP1 in exact integer arithmetic — no host floating
+point — with the conditions above, the register pairing `Status.FR`
+selects, the compares, the conversions and the branches. How it got
+there is not the order this section asked for, and that should be said:
+
+1. It was written in Rust first, in the executor of `docs/n64.md`
+   section 10 (`tests/n64/fpu.rs`), because n64-systemtest cannot print
+   a line without an FPU and only the executor is fast enough to run it.
+   Every CP1 test in that ROM's default build passes there — the
+   arithmetic, the four roundings, the unimplemented-operation
+   conditions, the NaNs, the compares, `Status.FR` — which is the
+   holding to consoles.
+2. It was then transcribed into the Python model, and the two are held
+   together by `testdata/ip/vr4300_cp1_corpus.txt` (five directed
+   programs and 768 random operations, each with its own operands,
+   rounding mode, enables and flags) and by 4 608 more operations the
+   model writes whenever the test runs
+   (`tests/n64_executor.rs`). Breaking round-to-even in the executor
+   failed 2 of the 13 committed cases and 16 of the 53 generated ones.
+
+**What that does and does not establish.** A slip in transcription is
+caught. A misreading is not, where the ROM does not test it: the model
+and the executor share a reader. The Python model itself has never run
+the ROM — it would take hours — so "the model agrees with consoles on
+CP1" is true through the executor and not directly. Three things in it
+were written from memory of the manual rather than from the ROM's
+comments, so
+each was removed from the executor to see whether the ROM notices: that
+a long outside 55 bits is not converted to floating point (17 of its
+tests then fail — measured), the 2^53 limit on conversion *to* a long
+(7 fail — measured), and tininess being judged before rounding, which
+was **not** tried and rests on that memory. The ROM's `cop1_stress_test`
+build has not been run.
+
+**The RTL** is to be a parameter of this package, held to the model on
+that corpus as the integer core is on the other. The corpus's events
+are the integer core's — a CP1 operation writes no general register —
+so each operation in it is followed by moves of FCSR and of the result
+into general registers, which is how the RTL's `dbg_*` ports will see
+them.
 
 Those conditions are the whole difficulty and they are measured, not
 specified: that ROM has 5 800 lines of CP1 tests saying what hardware

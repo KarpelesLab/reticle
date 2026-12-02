@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""A clean-room model of `ip/cpu/vr4300`: the MIPS III integer core and CP0.
+"""A clean-room model of `ip/cpu/vr4300`: the MIPS III integer core, CP0,
+and — when `Cpu(fpu=True)` — CP1, which the RTL does not have yet.
 
 Written from the NEC VR4300 user's manual, the MIPS R4000 user's manual and
 the observable behaviour that public test ROMs record, and from nothing
@@ -21,6 +22,7 @@ is what the RTL does when its `count_tick` is tied to its own `dbg_step`.
 
 Usage:
   vr4300_model.py gen [--out FILE] [--random N] [--seed S] [--trace]
+  vr4300_model.py gen --cp1 [--out FILE] [--random N] [--ops N] [--seed S]
   vr4300_model.py selftest
   vr4300_model.py systemtest <n64-systemtest checkout>
   vr4300_model.py qemu [--cases N] [--seed S] [--qemu PATH]
@@ -319,9 +321,229 @@ def norm_mask(mask):
             out |= 3 << (13 + 2 * pair)
     return out
 
+# ---------------------------------------------------------------------------
+# CP1's arithmetic
+# ---------------------------------------------------------------------------
+#
+# Exact: an operand is unpacked to an integer significand and an exponent,
+# the operation is done in integers wide enough to lose nothing, and
+# `fp_round` rounds and packs in whichever of the four modes FCSR selects.
+# No host floating point is used anywhere.
+#
+# What is the VR4300's and not IEEE 754's is in `Cpu.fp_*` below, and all
+# of it is measured: n64-systemtest's `tests/cop1/` states what consoles
+# return, and those tests pass on the Rust transcription of this
+# (`tests/n64/fpu.rs`), which runs that ROM and is held to this file by
+# `testdata/ip/vr4300_cp1_corpus.txt`.
+
+FPE = 15                  # Cause.ExcCode: floating-point exception
+FP_I, FP_U, FP_O, FP_Z, FP_V, FP_E = 1, 2, 4, 8, 16, 32
+FCSR_MASK = 0x0183FFFF    # measured (`CFC1 / CTC1 FCSR`)
+FCR0 = 0xA00              # measured (`CFC1 / CTC1 (index 0)`)
+
+
+class FpFault(Exception):
+    """A floating-point exception; FCSR's cause field says which."""
+
+
+class Fmt:
+    """A binary format: exponent bits and fraction bits."""
+
+    def __init__(self, e, m):
+        self.e, self.m = e, m
+        self.bias = (1 << (e - 1)) - 1
+        self.exp_all = (1 << e) - 1
+        self.sign_bit = 1 << (e + m)
+        # The NaN the part produces: every fraction bit but the top one.
+        self.nan = self.exp_all << m | ((1 << (m - 1)) - 1)
+
+    def inf(self, sign):
+        return self.exp_all << self.m | (self.sign_bit if sign else 0)
+
+    def zero(self, sign):
+        return self.sign_bit if sign else 0
+
+    def is_nan(self, x):
+        return (x >> self.m & self.exp_all == self.exp_all
+                and x & ((1 << self.m) - 1) != 0)
+
+
+SINGLE, DOUBLE = Fmt(8, 23), Fmt(11, 52)
+
+
+def fp_unpack(f, bits):
+    """('zero', sign), ('inf', sign), ('nan',) for a NaN the part accepts,
+    ('refused',) for a NaN or a denormal it does not, or ('num', sign,
+    exp, sig) meaning sig * 2**exp."""
+    sign = bool(bits & f.sign_bit)
+    e = bits >> f.m & f.exp_all
+    frac = bits & ((1 << f.m) - 1)
+    if e == f.exp_all:
+        if frac == 0:
+            return ("inf", sign)
+        return ("nan",) if frac >> (f.m - 1) else ("refused",)
+    if e == 0:
+        return ("zero", sign) if frac == 0 else ("refused",)
+    return ("num", sign, e - f.bias - f.m, frac | 1 << f.m)
+
+
+def fp_up(rm, sign, odd, half, sticky):
+    """Whether to round away from zero."""
+    if rm == 0:
+        return half and (sticky or odd)
+    if rm == 1:
+        return False
+    return (not sign if rm == 2 else sign) and (half or sticky)
+
+
+def fp_exact(bits):
+    """An outcome: (bits, flags, tiny, sign)."""
+    return (bits, 0, False, False)
+
+
+def fp_round(f, sign, exp, sig, sticky, rm):
+    """Rounds sig * 2**exp, plus something below its last bit when
+    `sticky`, to the format. `tiny` is "smaller than the smallest normal
+    number, before rounding"."""
+    emin = 1 - f.bias
+    top = exp + sig.bit_length() - 1
+    tiny = top < emin
+    q = max(top, emin) - f.m
+    shift = q - exp
+    if shift <= 0:
+        mant, half = sig << -shift, False
+    else:
+        mant = sig >> shift
+        half = bool(sig >> (shift - 1) & 1)
+        sticky = sticky or sig & ((1 << (shift - 1)) - 1) != 0
+    flags = FP_I if half or sticky else 0
+    if fp_up(rm, sign, bool(mant & 1), half, sticky):
+        mant += 1
+        if mant >> (f.m + 1):
+            mant >>= 1
+            q += 1
+    if mant >> f.m == 0:
+        bits = f.zero(sign) | mant
+    else:
+        biased = q + f.m + f.bias
+        if biased >= f.exp_all:
+            flags |= FP_O | FP_I
+            to_inf = (True, False, not sign, sign)[rm]
+            bits = f.inf(sign) if to_inf else f.inf(sign) - 1
+        else:
+            bits = f.zero(sign) | biased << f.m | mant & ((1 << f.m) - 1)
+    return (bits, flags, tiny, sign)
+
+
+def fp_add(f, a, b, negate_b, rm):
+    if b[0] in ("zero", "inf"):
+        b = (b[0], b[1] ^ negate_b)
+    elif b[0] == "num":
+        b = ("num", b[1] ^ negate_b, b[2], b[3])
+    if a[0] == "inf" and b[0] == "inf":
+        if a[1] == b[1]:
+            return fp_exact(f.inf(a[1]))
+        return (f.nan, FP_V, False, False)
+    if a[0] == "inf":
+        return fp_exact(f.inf(a[1]))
+    if b[0] == "inf":
+        return fp_exact(f.inf(b[1]))
+    if a[0] == "zero" and b[0] == "zero":
+        return fp_exact(f.zero(a[1] if a[1] == b[1] else rm == 3))
+    if a[0] == "zero":
+        return fp_round(f, b[1], b[2], b[3], False, rm)
+    if b[0] == "zero":
+        return fp_round(f, a[1], a[2], a[3], False, rm)
+    # Exactly, on a common exponent: Python's integers are wide enough.
+    exp = min(a[2], b[2])
+    total = ((-1 if a[1] else 1) * (a[3] << (a[2] - exp))
+             + (-1 if b[1] else 1) * (b[3] << (b[2] - exp)))
+    if total == 0:
+        return fp_exact(f.zero(rm == 3))
+    return fp_round(f, total < 0, exp, abs(total), False, rm)
+
+
+def fp_mul(f, a, b, rm):
+    kinds = (a[0], b[0])
+    if kinds in (("inf", "zero"), ("zero", "inf")):
+        return (f.nan, FP_V, False, False)
+    sign = a[1] ^ b[1]
+    if "inf" in kinds:
+        return fp_exact(f.inf(sign))
+    if "zero" in kinds:
+        return fp_exact(f.zero(sign))
+    return fp_round(f, sign, a[2] + b[2], a[3] * b[3], False, rm)
+
+
+def fp_div(f, a, b, rm):
+    kinds = (a[0], b[0])
+    if kinds in (("inf", "inf"), ("zero", "zero")):
+        return (f.nan, FP_V, False, False)
+    sign = a[1] ^ b[1]
+    if a[0] == "inf":
+        return fp_exact(f.inf(sign))
+    if b[0] == "inf" or a[0] == "zero":
+        return fp_exact(f.zero(sign))
+    if b[0] == "zero":
+        return (f.inf(sign), FP_Z, False, False)
+    n = a[3] << 70
+    return fp_round(f, sign, a[2] - b[2] - 70, n // b[3], n % b[3] != 0, rm)
+
+
+def fp_sqrt(f, a, rm):
+    if a[0] == "zero":
+        return fp_exact(f.zero(a[1]))
+    if a[1]:
+        return (f.nan, FP_V, False, False)
+    if a[0] == "inf":
+        return fp_exact(f.inf(False))
+    exp, sig = a[2], a[3]
+    if exp & 1:
+        exp, sig = exp - 1, sig << 1
+    n = sig << 64
+    # The integer square root, by Newton's iteration from above.
+    root = 1 << ((n.bit_length() + 1) // 2)
+    while True:
+        nxt = (root + n // root) // 2
+        if nxt >= root:
+            break
+        root = nxt
+    return fp_round(f, False, (exp - 64) // 2, root, root * root != n, rm)
+
+
+def fp_to_int(a, bits, rm):
+    """A float to an integer of `bits` bits, as (value, flags), or None
+    for the unimplemented operation: a NaN, an infinity, or a value out
+    of the range the part converts: 2**31 for a word, 2**53 for a long
+    (measured: the ROM's `COP1: CVT.L, ROUND.L, ...` tests)."""
+    if a[0] == "zero":
+        return (0, 0)
+    if a[0] != "num":
+        return None
+    sign, exp, sig = a[1], a[2], a[3]
+    half = sticky = False
+    if exp >= 0:
+        if exp > 64:
+            return None
+        mag = sig << exp
+    else:
+        mag = sig >> -exp
+        half = bool(sig >> (-exp - 1) & 1)
+        sticky = sig & ((1 << (-exp - 1)) - 1) != 0
+    if fp_up(rm, sign, bool(mag & 1), half, sticky):
+        mag += 1
+    limit = 1 << (31 if bits == 32 else 53)
+    if mag > limit or (mag == limit and not (sign and bits == 32)):
+        return None
+    return ((-mag if sign else mag) & M64, FP_I if half or sticky else 0)
+
+
 
 class Cpu:
-    def __init__(self):
+    def __init__(self, fpu=False):
+        self.fpu = fpu       # whether CP1 exists
+        self.fgr = [0] * 32  # CP1's registers, 64 bits each
+        self.fcsr = 0
         self.mem = {}        # physical word address -> 32-bit word
         self.written = set()
         self.gpr = [0] * 32
@@ -602,6 +824,203 @@ class Cpu:
         self.pc = base + off
         self.npc = self.pc + 4
         self.bd = False
+
+    # -- CP1 -----------------------------------------------------------------
+    #
+    # The moves, loads and stores. Measured (n64-systemtest,
+    # cop1/full_vs_half_mode.rs): with Status.FR clear an odd register is
+    # the upper half of the even one below it for MTC1, MFC1, LWC1 and
+    # SWC1, and is that even register for the 64-bit forms.
+
+    def fp_word(self, i, fr):
+        if fr or not i & 1:
+            return self.fgr[i] & M32
+        return self.fgr[i - 1] >> 32
+
+    def fp_set_word(self, i, v, fr):
+        v &= M32
+        if fr or not i & 1:
+            self.fgr[i] = self.fgr[i] & ~M32 | v
+        else:
+            self.fgr[i - 1] = self.fgr[i - 1] & M32 | v << 32
+
+    def fp_long(self, i, fr):
+        return self.fgr[i if fr else i & ~1]
+
+    def fp_set_long(self, i, v, fr):
+        self.fgr[i if fr else i & ~1] = v & M64
+
+    def fp_raise(self, flags):
+        """Records what an operation raised. An enabled exception, and
+        the unimplemented operation always, is a fault, and then nothing
+        is written and the sticky flags are left."""
+        self.fcsr |= flags << 12
+        if flags & FP_E or flags & self.fcsr >> 7 & 0x1F:
+            raise FpFault()
+        self.fcsr |= (flags & 0x1F) << 2
+
+    def fp_settle(self, f, outcome):
+        """Applies FCSR to an outcome and returns the bits to store.
+
+        Measured: a result that would be denormal is the unimplemented
+        operation unless FCSR.FS is set and neither Underflow nor Inexact
+        is enabled, and is then flushed — to zero, or to the smallest
+        normal number when the rounding mode points away from zero
+        (the manual's description of FS; the ROM's underflow tests)."""
+        bits, flags, tiny, sign = outcome
+        if not tiny:
+            self.fp_raise(flags)
+            return bits
+        if not self.fcsr >> 24 & 1 or self.fcsr >> 7 & (FP_U | FP_I):
+            self.fp_raise(FP_E)
+        self.fp_raise(FP_U | FP_I)
+        rm = self.fcsr & 3
+        if (rm == 2 and not sign) or (rm == 3 and sign):
+            return 1 << f.m | f.zero(sign)
+        return f.zero(sign)
+
+    def fp_operands(self, f, raw):
+        """Operands as the part takes them, or None when one was a NaN
+        and Invalid was not enabled. Measured: a NaN with its top
+        fraction bit clear, or a denormal, is unimplemented; any other
+        NaN is Invalid."""
+        vals = [fp_unpack(f, x) for x in raw]
+        if any(v[0] == "refused" for v in vals):
+            self.fp_raise(FP_E)
+        if any(v[0] == "nan" for v in vals):
+            self.fp_raise(FP_V)
+            return None
+        return vals
+
+    def fp_arithmetic(self, fmt, w, fr):
+        # Measured (full_vs_half_mode.rs): with Status.FR clear an
+        # operation ignores the low bit of fs — and not of ft or fd.
+        # Whatever the mode a result is written to all 64 bits, a single
+        # or a word with zeros above it, and MOV copies all 64.
+        ft = w >> 16 & 31
+        fs = w >> 11 & (31 if fr else 30)
+        fd = w >> 6 & 31
+        fn = w & 63
+        rm = self.fcsr & 3
+        f = SINGLE if fmt == 16 else DOUBLE
+        if fmt < 20 and fn == 6:
+            # MOV, the one operation that leaves the cause bits.
+            self.fgr[fd] = self.fgr[fs]
+            return
+        self.fcsr &= ~(0x3F << 12)
+        if fmt >= 20:
+            # From a word or a long: only the two conversions exist.
+            v = sx(self.fgr[fs], 32 if fmt == 20 else 64)
+            if fn not in (32, 33):
+                self.fp_raise(FP_E)
+            to = SINGLE if fn == 32 else DOUBLE
+            # Measured (`COP1: CVT.D.fmt`): a long outside 55 bits is
+            # not converted.
+            if fmt == 21 and not -(1 << 55) <= v < 1 << 55:
+                self.fp_raise(FP_E)
+            if v == 0:
+                o = fp_exact(0)
+            else:
+                o = fp_round(to, v < 0, 0, abs(v), False, rm)
+            self.fgr[fd] = self.fp_settle(to, o)
+            return
+        mask = M32 if fmt == 16 else M64
+        a, b = self.fgr[fs] & mask, self.fgr[ft] & mask
+        if fn <= 3:
+            v = self.fp_operands(f, (a, b))
+            if v is None:
+                self.fgr[fd] = f.nan
+                return
+            o = (fp_add(f, v[0], v[1], False, rm) if fn == 0
+                 else fp_add(f, v[0], v[1], True, rm) if fn == 1
+                 else fp_mul(f, v[0], v[1], rm) if fn == 2
+                 else fp_div(f, v[0], v[1], rm))
+            self.fgr[fd] = self.fp_settle(f, o)
+        elif fn in (4, 5, 7):
+            v = self.fp_operands(f, (a,))
+            if v is None:
+                self.fgr[fd] = f.nan
+                return
+            o = (fp_sqrt(f, v[0], rm) if fn == 4
+                 else fp_exact(a & ~f.sign_bit) if fn == 5
+                 else fp_exact(a ^ f.sign_bit))
+            self.fgr[fd] = self.fp_settle(f, o)
+        elif 8 <= fn <= 15 or fn in (36, 37):
+            if fn in (36, 37):
+                bits, mode = (32 if fn == 36 else 64), rm
+            else:
+                bits, mode = (64 if fn < 12 else 32), fn & 3
+            v = fp_unpack(f, a)
+            r = None if v[0] == "refused" else fp_to_int(v, bits, mode)
+            if r is None:
+                self.fp_raise(FP_E)
+            self.fp_raise(r[1])
+            self.fgr[fd] = r[0] & (M32 if bits == 32 else M64)
+        elif fn in (32, 33):
+            to = SINGLE if fn == 32 else DOUBLE
+            if to is f:
+                self.fp_raise(FP_E)
+            v = self.fp_operands(f, (a,))
+            if v is None:
+                self.fgr[fd] = to.nan
+                return
+            v = v[0]
+            o = (fp_exact(to.zero(v[1])) if v[0] == "zero"
+                 else fp_exact(to.inf(v[1])) if v[0] == "inf"
+                 else fp_round(to, v[1], v[2], v[3], False, rm))
+            self.fgr[fd] = self.fp_settle(to, o)
+        elif fn >= 48:
+            # A compare takes denormals as the numbers they are.
+            unordered = f.is_nan(a) or f.is_nan(b)
+            less = equal = False
+            if not unordered:
+                def key(x):
+                    mag = x & ~f.sign_bit
+                    return -mag if x & f.sign_bit else mag
+                less, equal = key(a) < key(b), key(a) == key(b)
+            # Measured (cop1/compares.rs): a NaN with its top fraction
+            # bit set makes every compare Invalid, the eight that are
+            # not meant to signal included.
+            loud = any(f.is_nan(x) and x >> (f.m - 1) & 1 for x in (a, b))
+            if unordered and (fn & 8 or loud):
+                self.fp_raise(FP_V)
+            c = bool(fn & 1 and unordered or fn & 2 and equal
+                     or fn & 4 and less)
+            self.fcsr = self.fcsr & ~(1 << 23) | c << 23
+        else:
+            self.fp_raise(FP_E)
+
+    def cp1(self, w, b, fr):
+        """Runs the COP1 instruction `w`; `b` is general register rt.
+        Returns None, ('gpr', value) or ('branch', taken, likely), or
+        raises FpFault."""
+        rs, ft, fs = w >> 21 & 31, w >> 16 & 31, w >> 11 & 31
+        if rs == 0:
+            return ("gpr", sx32(self.fp_word(fs, fr)))
+        if rs == 1:
+            return ("gpr", self.fp_long(fs, fr))
+        if rs == 2:
+            return ("gpr", FCR0 if fs == 0 else self.fcsr if fs == 31 else 0)
+        if rs == 4:
+            self.fp_set_word(fs, b, fr)
+        elif rs == 5:
+            self.fp_set_long(fs, b, fr)
+        elif rs == 6:
+            if fs == 31:
+                self.fcsr = b & FCSR_MASK
+                # Measured: a cause bit written together with its enable
+                # fires at once.
+                if self.fcsr >> 12 & 0x3F & (self.fcsr >> 7 & 0x1F | FP_E):
+                    raise FpFault()
+        elif rs == 8:
+            return ("branch", (self.fcsr >> 23 & 1) == (ft & 1), bool(ft & 2))
+        elif rs in (16, 17, 20, 21):
+            self.fp_arithmetic(rs, w, fr)
+        else:
+            # DCFC1, DCTC1 and the rest: measured as unimplemented.
+            self.fcsr &= ~(0x3F << 12)
+            self.fp_raise(FP_E)
+        return None
 
     # -- one instruction -----------------------------------------------------
 
@@ -1031,9 +1450,56 @@ class Cpu:
             else:
                 raise Exc(RI)
         elif mn in ("cop1", "lwc1", "ldc1", "swc1", "sdc1"):
-            # There is no FPU yet: every CP1 instruction is unusable,
-            # whatever CU1 says.
-            raise Exc(CPU, ce=1)
+            # Without an FPU every CP1 instruction is unusable, whatever
+            # CU1 says.
+            if not self.fpu or not self.status >> 29 & 1:
+                raise Exc(CPU, ce=1)
+            fr = bool(self.status >> 26 & 1)
+            if mn == "cop1":
+                try:
+                    r = self.cp1(w, b, fr)
+                except FpFault:
+                    # Measured (n64-systemtest, cop1 and cop_unusable):
+                    # Cause.CE is the coprocessor number of the *next*
+                    # instruction when that is a COPz one, and zero when
+                    # it is not — the pipeline showing through.
+                    nxt = 0
+                    if not npc & 3:
+                        try:
+                            nxt = self.rd32(self.translate(npc, False))
+                        except Exc:
+                            pass
+                    ce = nxt >> 26 & 3 if nxt >> 28 == 4 else 0
+                    raise Exc(FPE, ce=ce) from None
+                if r is not None and r[0] == "gpr":
+                    dest, val = rt, r[1]
+                elif r is not None:
+                    cond(r[1], r[2])
+            elif mn == "lwc1":
+                va = addr()
+                if va & 3:
+                    raise Exc(ADEL, badv=va)
+                self.fp_set_word(rt, self.rd32(self.translate(va, False)),
+                                 fr)
+            elif mn == "ldc1":
+                va = addr()
+                if va & 7:
+                    raise Exc(ADEL, badv=va)
+                self.fp_set_long(rt, self.rd64(self.translate(va, False)),
+                                 fr)
+            elif mn == "swc1":
+                va = addr()
+                if va & 3:
+                    raise Exc(ADES, badv=va)
+                self.wr32(self.translate(va, True), self.fp_word(rt, fr))
+            else:
+                va = addr()
+                if va & 7:
+                    raise Exc(ADES, badv=va)
+                pa = self.translate(va, True)
+                v = self.fp_long(rt, fr)
+                self.wr32(pa, v >> 32)
+                self.wr32(pa + 4, v)
         elif mn == "cop2":
             if not self.status >> 30 & 1:
                 raise Exc(CPU, ce=2)
@@ -1117,13 +1583,14 @@ class Case:
         self.image = {}       # physical word address -> word
         self.pins = {}        # step -> (irq, nmi)
         self.steps = 0
+        self.fpu = False      # the processor it runs on has CP1
 
     def put(self, base, words):
         for i, w in enumerate(words):
             self.image[(base + 4 * i) & 0xFFFFFFFC] = w & M32
 
     def run(self, steps=None, trace=None):
-        cpu = Cpu()
+        cpu = Cpu(self.fpu)
         cpu.mem = dict(self.image)
         h = 0xCBF29CE484222325
         for i in range(self.steps if steps is None else steps):
@@ -1191,7 +1658,7 @@ def finish(case, body, steps=None, tail=4):
     end = body.labels["_end"]
     case.put(CODE, body.finish())
     if steps is None:
-        cpu = Cpu()
+        cpu = Cpu(case.fpu)
         cpu.mem = dict(case.image)
         steps = 0
         while cpu.pc != end or cpu.bd:
@@ -2271,6 +2738,230 @@ def tlb_random_case(index, seed):
     return finish(c, b)
 
 
+# ---- CP1 cases ---------------------------------------------------------------
+
+CP1_CORPUS = os.path.join(HERE, "..", "testdata", "ip",
+                          "vr4300_cp1_corpus.txt")
+
+
+def fp_op(fmt, fn, fd=0, fs=0, ft=0):
+    """A COP1 operation: fmt 16 S, 17 D, 20 W, 21 L."""
+    return 17 << 26 | fmt << 21 | ft << 16 | fs << 11 | fd << 6 | fn
+
+
+def fp_values(rng, f):
+    """An operand: the edges of the format, or random bits, or a number
+    with a random fraction near one."""
+    k = rng.below(10)
+    frac = (1 << f.m) - 1
+    if k < 4:
+        return rng.pick([
+            0, f.sign_bit, f.inf(False), f.inf(True),
+            f.bias << f.m, f.bias << f.m | f.sign_bit,     # 1, -1
+            1, frac, f.sign_bit | 1,                       # denormals
+            1 << f.m, 1 << f.m | 1,                        # smallest normal
+            f.inf(False) - 1, f.inf(True) - 1,             # largest
+            f.nan, f.inf(False) | 1 << (f.m - 1),          # the two NaNs
+            f.inf(True) | frac, f.inf(False) | 1,
+            (f.bias + 1) << f.m | 1 << (f.m - 1),          # 3
+            (f.bias - 1) << f.m, (f.bias + f.m) << f.m,    # 0.5, 2**m
+            (f.bias + 31) << f.m, (f.bias + 53) << f.m,    # the int limits
+            (f.bias + 63) << f.m | f.sign_bit,
+        ])
+    if k < 6:
+        return rng.next() & (f.sign_bit << 1) - 1
+    # Close to one, so that sums cancel and products round.
+    e = f.bias + rng.below(5) - 2
+    if k == 9:
+        e = rng.pick([1, 2, f.exp_all - 1, f.bias + f.m, f.bias - f.m])
+    low = rng.next() & frac
+    if rng.below(3) == 0:
+        low &= ~((1 << rng.below(f.m)) - 1)
+    return rng.below(2) << (f.e + f.m) | e << f.m | low
+
+
+def cp1_ops_case(index, seed, status, ops=96):
+    """Random CP1 operations, each with operands and an FCSR of its own.
+    After each, FCSR and the destination are moved to general registers,
+    so every result is in the trace; an operation that faults goes
+    through the handler, whose reads of Cause are in the trace too."""
+    rng = Rng(seed)
+    half = not status >> 26 & 1
+    c = Case("cp1_%s_%03d" % ("half" if half else "ops", index),
+             "random CP1 operations, Status %08x, seed %d" % (status, seed))
+    c.fpu = True
+    b = boot(c, status=status)
+    b.li32(20, KSEG0 + DATA)
+    data = []
+    for i in range(ops):
+        fmt = rng.pick([16, 16, 17, 17, 16, 17, 20, 21])
+        if fmt >= 20:
+            fn = rng.pick([32, 33, 32, 33, 0, 36])
+            va = rng.pick([0, 1, M64, 0x7FFFFFFF, 0x80000000,
+                           (1 << 55) - 1, 1 << 55, M64 - (1 << 55) + 1,
+                           M64 - (1 << 55), (1 << 53) + 1, 0x01000001,
+                           rng.next(), rng.next() >> 20,
+                           sx32(rng.next())])
+            vb = rng.next()
+        else:
+            f = SINGLE if fmt == 16 else DOUBLE
+            fn = rng.pick([0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7,
+                           8, 9, 10, 11, 12, 13, 14, 15, 32, 33, 36, 37,
+                           48 + rng.below(16), 48 + rng.below(16),
+                           rng.below(64)])
+            va = fp_values(rng, f)
+            vb = fp_values(rng, f)
+            if rng.below(4) == 0:
+                vb = va ^ rng.pick([0, f.sign_bit, 1, f.sign_bit | 1])
+            # Above a single, what was there before: it must not matter.
+            if fmt == 16 and rng.below(2):
+                va |= (rng.next() << 32) & M64
+        fs, ft, fd = rng.below(32), rng.below(32), rng.below(32)
+        fcsr = rng.below(4) | rng.below(2) << 24 | rng.below(2) << 23
+        if rng.below(3) == 0:
+            fcsr |= rng.below(32) << 7
+        if rng.below(3) == 0:
+            fcsr |= rng.below(32) << 2
+        data += [va >> 32, va & M32, vb >> 32, vb & M32]
+        b.ld(1, 16 * i, 20)
+        b.ld(2, 16 * i + 8, 20)
+        b.word(cop(1, 5, 1, fs))           # DMTC1
+        b.word(cop(1, 5, 2, ft))
+        b.li32(3, fcsr)
+        b.word(cop(1, 6, 3, 31))           # CTC1
+        b.word(fp_op(fmt, fn, fd, fs, ft))
+        # What follows decides Cause.CE when that faulted.
+        if rng.below(2):
+            b.word(cop(1, 2, 4, 31))       # CFC1
+            b.word(cop(1, 1, 5, fd))       # DMFC1
+        else:
+            b.nop()
+            b.word(cop(1, 1, 5, fd))
+            b.word(cop(1, 2, 4, 31))
+    c.put(DATA, data)
+    return finish(c, b)
+
+
+def cp1_directed():
+    """What the random operations do not reach: the moves and the loads
+    and stores in both register modes, the branches, an exception fired
+    by writing FCSR, and CP1 switched off."""
+    cases = []
+    for name, status in (("cp1_moves_full", 0x24000000),
+                         ("cp1_moves_half", 0x20000000)):
+        c = Case(name, "MTC1, DMTC1, LWC1, LDC1 and their opposites on "
+                       "every register, Status %08x" % status)
+        c.fpu = True
+        b = boot(c, status=status)
+        b.li32(20, KSEG0 + DATA)
+        data = []
+        for r in range(32):
+            data += [0x11110000 * (r % 15 + 1) | r, 0x0F0F0000 | r << 8 | r]
+        c.put(DATA, data)
+        for r in range(32):
+            b.ld(1, 8 * r, 20)
+            b.word(cop(1, 5, 1, r))        # DMTC1
+        for r in range(32):
+            b.word(cop(1, 1, 2, r))        # DMFC1
+            b.word(cop(1, 0, 3, r))        # MFC1
+        for r in range(0, 32, 3):
+            b.li32(1, 0xA0B0C000 | r)
+            b.word(cop(1, 4, 1, r))        # MTC1
+            b.word(cop(1, 1, 2, r))
+            b.word(cop(1, 1, 2, r ^ 1))
+        for r in range(1, 32, 5):
+            b.lwc1(r, 8 * r + 4, 20)
+            b.word(cop(1, 1, 2, r))
+            b.word(cop(1, 1, 2, r ^ 1))
+            b.ldc1(r, 8 * (31 - r), 20)
+            b.word(cop(1, 1, 2, r))
+            b.word(cop(1, 1, 2, r ^ 1))
+            b.swc1(r, 0x200 + 8 * r, 20)
+            b.sdc1(r, 0x300 + 8 * r, 20)
+        b.lwc1(3, 1, 20)                   # unaligned: address errors
+        b.ldc1(3, 4, 20)
+        b.swc1(3, 2, 20)
+        b.sdc1(3, 4, 20)
+        cases.append(finish(c, b))
+
+    c = Case("cp1_branches", "BC1F, BC1T and their likely forms on both "
+                             "values of the condition, with delay slots")
+    c.fpu = True
+    b = boot(c)
+    n = 0
+    for cond_bit in (0, 1):
+        b.li32(3, cond_bit << 23)
+        b.word(cop(1, 6, 3, 31))
+        for kind in range(4):              # F, T, FL, TL
+            n += 1
+            lab = "t%d" % n
+            b.fixups.append((len(b.words), "rel", lab))
+            b.word(17 << 26 | 8 << 21 | kind << 16)
+            b.addiu(5, 5, 1)               # the slot: skipped if nullified
+            b.addiu(6, 6, 1)               # skipped if taken
+            b.label(lab)
+            b.addiu(7, 7, 1)
+    cases.append(finish(c, b))
+
+    c = Case("cp1_fcsr", "FCSR's write mask, an exception fired by "
+                         "writing a cause with its enable, MOV keeping "
+                         "the cause bits, and the other control registers")
+    c.fpu = True
+    b = boot(c)
+    for v in (0, 0xFFFFFFFF, 0x0183F07F, 0x01000800):
+        if v >> 12 & 0x3F & (v >> 7 & 0x1F | 0x20):
+            v &= ~0x3F000                  # not one that fires, yet
+        b.li32(3, v)
+        b.word(cop(1, 6, 3, 31))
+        b.word(cop(1, 2, 4, 31))
+    b.word(cop(1, 2, 4, 0))                # FCR0
+    b.li32(3, 0x123)
+    b.word(cop(1, 6, 3, 0))                # ignored
+    b.word(cop(1, 2, 4, 0))
+    b.word(cop(1, 2, 4, 7))
+    for cause, enable in ((16, 16), (1, 1), (4, 2), (32, 0), (8, 31)):
+        b.li32(3, cause << 12 | enable << 7)
+        b.word(cop(1, 6, 3, 31))           # fires when they meet
+        b.word(cop(1, 2, 4, 31))
+        b.word(cop(1, 6, 0, 31))
+    b.li32(3, 0x1F << 12)                  # causes with nothing enabled
+    b.word(cop(1, 6, 3, 31))
+    b.word(fp_op(16, 6, 2, 4))             # MOV.S keeps them
+    b.word(cop(1, 2, 4, 31))
+    b.word(fp_op(17, 5, 2, 4))             # ABS.D clears them
+    b.word(cop(1, 2, 4, 31))
+    b.word(cop(1, 3, 4, 31))               # DCFC1: unimplemented
+    b.word(cop(1, 7, 4, 31))               # DCTC1
+    b.nop()
+    b.word(cop(1, 3, 4, 31))               # and Cause.CE by what follows
+    b.word(cop(2, 0, 4, 0))
+    b.word(cop(1, 3, 4, 31))
+    b.word(cop(1, 2, 4, 31))
+    cases.append(finish(c, b))
+
+    c = Case("cp1_unusable", "every kind of CP1 instruction with "
+                             "Status.CU1 clear")
+    c.fpu = True
+    b = boot(c, status=0x04000000)
+    b.li32(20, KSEG0 + DATA)
+    for w in (cop(1, 0, 2, 0), cop(1, 5, 2, 0), cop(1, 6, 2, 31),
+              fp_op(16, 0, 1, 2, 3), 17 << 26 | 8 << 21,
+              enc("lwc1", 20, 2), enc("ldc1", 20, 2), enc("swc1", 20, 2),
+              enc("sdc1", 20, 2)):
+        b.word(w)
+        b.nop()
+    cases.append(finish(c, b))
+    return cases
+
+
+def cp1_cases(n_random=8, seed=1, ops=96):
+    cases = cp1_directed()
+    for i in range(n_random):
+        status = 0x24000000 if i % 4 else 0x20000000
+        cases.append(cp1_ops_case(i, seed * 5000 + i, status, ops))
+    return cases
+
+
 def corpus_cases(n_random=24, seed=1, n_tlb=4):
     cases = directed()
     for i in range(n_random):
@@ -2296,11 +2987,24 @@ def write_corpus(cases, path, trace=False):
            "#   hilo HI LO PC       HI, LO and the program counter",
            "#   out ADDR WORD...    every word the run wrote, as it ends",
            ""]
+    if cases and cases[0].fpu:
+        out[0:3] = [
+            "# The vr4300 CP1 corpus: what tools/vr4300_model.py says each",
+            "# of these programs does on a processor with an FPU. Generated;",
+            "# `vr4300_model.py gen --cp1` rewrites it, and",
+            "# tests/n64_executor.rs holds the executor's CP1 to it."]
+        out[-1:] = [
+            "#   fpu                 the case runs on a processor with CP1",
+            "#   fgr R VALUE         a CP1 register that is not zero at the end",
+            "#   fcsr VALUE          FCSR at the end",
+            ""]
     for c in cases:
         events = [] if trace else None
         cpu, h = c.run(trace=events)
         out.append("case %s" % c.name)
         out.append("# %s" % c.what)
+        if c.fpu:
+            out.append("fpu")
         addrs = sorted(c.image)
         i = 0
         while i < len(addrs):
@@ -2322,6 +3026,11 @@ def write_corpus(cases, path, trace=False):
             if cpu.gpr[r]:
                 out.append("gpr %d %x" % (r, cpu.gpr[r]))
         out.append("hilo %x %x %x" % (cpu.hi, cpu.lo, cpu.pc))
+        if c.fpu:
+            for r in range(32):
+                if cpu.fgr[r]:
+                    out.append("fgr %d %x" % (r, cpu.fgr[r]))
+            out.append("fcsr %x" % cpu.fcsr)
         addrs = sorted(cpu.written)
         i = 0
         while i < len(addrs):
@@ -3032,6 +3741,15 @@ def main(argv):
             return argv[argv.index(name) + 1]
         return default
 
+    if cmd == "gen" and "--cp1" in argv:
+        cases = cp1_cases(int(opt("--random", "8")),
+                          int(opt("--seed", "1")),
+                          int(opt("--ops", "96")))
+        path = opt("--out", CP1_CORPUS)
+        write_corpus(cases, path, trace="--trace" in argv)
+        steps = sum(c.steps for c in cases)
+        print("%d cases, %d steps -> %s" % (len(cases), steps, path))
+        return 0
     if cmd == "gen":
         cases = corpus_cases(int(opt("--random", "24")),
                              int(opt("--seed", "1")),
