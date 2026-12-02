@@ -609,7 +609,7 @@ It is the golden reference of the hardware: the corpora in
 `testdata/ip/h264_*.txt` are its dumps. That is worth exactly as much as the
 model is right, so the model is held to ffmpeg, frame by frame:
 
-* **Checked:** every frame of every stream in `testdata/ip/h264/` (65
+* **Checked:** every frame of every stream in `testdata/ip/h264/` (66
   streams) decodes to the same bytes as ffmpeg's decoder: 6.1.1's for the
   first 42, 9.0.1's for the nine `i8_48x32_modes` and `high8_*` streams
   added for `h264_recon`'s High-profile tools and for the six added with
@@ -617,6 +617,7 @@ model is right, so the model is held to ffmpeg, frame by frame:
   `craft_dup_list`, `craft_reorder`, `tall_32x1280` and `wide_720x32`, which were added
   later, for `cqm_p_64x48`, `craft_scl` and `craft_scl_far`, added
   with the hardware's scaling matrices, and for `b_cavlc_skip_64x48`
+  and `craft_b_syntax`
   (9.0.1 reproduces the 6.1.1 digests of the two older crafted
   streams it was tried on, `craft_mmco_poc0` and `craft_pcm`). The `.md5`
   beside each stream is the md5 of each cropped I420 frame ffmpeg wrote;
@@ -651,7 +652,7 @@ Progressive 8-bit 4:2:0, one slice group, frame pictures:
 | P: every partition and sub-partition, P_8x8ref0, P_Skip | checked |
 | B: every partition, B_8x8 sub-types, B_Skip/B_Direct, spatial and temporal direct | checked |
 | MV prediction (8.4.1.3), quarter-sample luma, eighth-sample chroma | checked |
-| weighted prediction: explicit P, implicit B | checked; explicit B (weighted_bipred_idc 1) is implemented, not checked: libx264 never writes it |
+| weighted prediction: explicit P, implicit B, explicit B | checked. *Explicit B (weighted_bipred_idc 1) was implemented and not checked, since libx264 never writes it, until `craft_b_syntax` (3 December 2026), which found nothing wrong in it* |
 | 4x4 and 8x8 transforms, scaling matrices | checked: x264's `cqm=jvt` (the default lists, sent in the PPS), and in `craft_scl` lists in the SPS, in the PPS and in both, every row of Table 7-2 under both fall-back rules, the default-list flag and lists that end early. *Until `craft_scl` (2 December 2026) the SPS-level lists and the fall-back rules were implemented and not checked; the stream found nothing wrong in them.* Not checked: a PPS resolved against an SPS that is sent again before the PPS is used |
 | mb_qp_delta, chroma QP, constrained_intra_pred, intra MBs in P slices | checked |
 | deblocking (8.7): bS, alpha/beta/tC0, offsets, idc 1 and 2 | checked |
@@ -706,6 +707,7 @@ would. What each covers (the full tally is
 | `b_spatial_64x48`, `b_temporal_64x48` | B slices, each direct mode, every B partition shape |
 | `b_pyramid_64x48` | B pyramid (reference B pictures), MMCO 1 written by x264, implicit weighted bi-prediction |
 | `b_cavlc_64x48` | B slices with CAVLC |
+| `craft_b_syntax` | B-slice syntax libx264 never writes, over three I_PCM references: sub_mb_type 4 to 12 (B sub-macroblocks of 8x4, 4x8 and 4x4, on either list and both); `pred_weight_table` in a B slice, for both lists, with entries left to the default and a negative weight; two entries in list 1 and three in list 0, ref_idx_l1 1; list 1 modified, alone and with list 0; both direct modes in B_Direct_16x16, B_Skip and direct sub-macroblocks. No residual |
 | `b_cavlc_skip_64x48` | the same with what that one lacks: B_Skip runs, B_Direct_16x16, direct sub-macroblocks, three references, list modification |
 | `weightp_64x48` | explicit weighted P prediction (and the list modification x264 writes with it) |
 | `high_8x8_64x48`, `high_cavlc_64x48` | the 8x8 transform in inter macroblocks, CABAC and CAVLC |

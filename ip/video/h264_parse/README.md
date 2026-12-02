@@ -77,7 +77,7 @@ prediction, and everything after the residual.
 | scaling lists: every fall-back of Table 7-2 under both rules, the default-list flag, lists that end early, and a picture with none after pictures with some | `h264_parse_resolves_scaling_lists_as_the_model_does` | `craft_scl`, whole, against the model run there and then (needs `python3`): its 2 016 `SCL` tokens and everything else. Twelve one-line faults in the lists' storage and resolution were tried on it, and each fails it (*Scaling matrices*) |
 | a matrix in a parameter set with no room for lists is refused, `ERROR` 4 a slice and nothing else | `h264_parse_refuses_scaling_lists_it_has_no_room_for` | `craft_scl_far` (seq_parameter_set_id 5) |
 | the default lists in the RTL are the model's | `the_default_scaling_lists_are_what_the_generator_writes` | `rtl/h264_scl_rom.v` against `tools/gen_scl.py`; needs `python3` |
-| B slices with CAVLC: the header's list-1 fields, B_Skip, every B kind, ref_idx and mvd of both lists | `h264_parse_decodes_cavlc_b_slices_as_the_model_does` | `b_cavlc_64x48` and `b_cavlc_skip_64x48`, whole, against the model run there and then (needs `python3`); *B slices* says what no stream has |
+| B slices with CAVLC: the header's list-1 fields, B_Skip, every B kind, ref_idx and mvd of both lists | `h264_parse_decodes_cavlc_b_slices_as_the_model_does` | `b_cavlc_64x48`, `b_cavlc_skip_64x48` and the crafted `craft_b_syntax`, whole, against the model run there and then (needs `python3`); *B slices* says what is still unchecked |
 | CABAC I and P slices are decoded and CABAC B slices refused, one `ERROR` code 4 each and nothing else | `h264_parse_decodes_cabac_and_refuses_b_slices` | `testdata/ip/h264/high_8x8_64x48.264` |
 | three deliberate faults in `h264_cabac.v` each fail the model comparison | `a_wrong_cabac_context_or_sign_is_caught` | `h264_tokens_cabac_aq_64x48.txt` |
 | the generated tables are the generator's output, and the CABAC dumps the model's | `the_cabac_tables_are_what_the_generator_writes`, `the_cabac_token_dumps_are_what_the_model_writes` | need `python3`; skip, saying so, without it |
@@ -254,10 +254,15 @@ check, and until they land the claim is the ffmpeg one above.
 
 **Checked**: the tokens of `b_cavlc_64x48` and `b_cavlc_skip_64x48`,
 whole, against the model (14 500 tokens, 122 `REF_IDX` and 244 `MVD` of
-list 1, every kind from 10 to 15). **Not checked, because no stream has
-them** — libx264 writes none — and so written from the syntax alone:
+list 1, every kind from 10 to 15); and `craft_b_syntax` (6 170 tokens),
+written by `tools/h264_craft.py` for what libx264 never writes:
 sub_mb_types 4 to 12, a `pred_weight_table` in a B slice,
-num_ref_idx_l1_active_minus1 above 0, and list-1 `RPLM`.
+num_ref_idx_l1_active_minus1 1 with ref_idx_l1 1, and list-1 `RPLM`.
+The test asserts that each of those occurred. *Those four were written
+from the syntax alone and unchecked for a day; the stream found nothing
+wrong in the parser or in the model, which matches ffmpeg on it.*
+**Still not checked**: num_ref_idx_l1_active_minus1 above 1 (ref_idx_l1
+as ue(v)), and a B macroblock with a residual beside those types.
 
 **CABAC B slices are still refused** (`ERROR` 4): `h264_cabac` has
 neither their mb_type and sub_mb_type binarisations nor a second list

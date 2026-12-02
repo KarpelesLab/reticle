@@ -163,6 +163,10 @@ craft craft_dbk2_crop
 # (boundary strengths by picture, not by ref_idx), and P pictures whose
 # output order is not their decoding order. Made with ffmpeg 9.0.1.
 craft craft_dup_list
+# B-slice syntax libx264 never writes: sub_mb_type 4 to 12, explicit
+# weights in a B slice, two entries in list 1, list 1 modified. Made with
+# ffmpeg 9.0.1.
+craft craft_b_syntax
 craft craft_reorder
 
 # Main and High: CABAC, B slices, the 8x8 transform, scaling matrices and

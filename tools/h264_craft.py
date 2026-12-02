@@ -895,7 +895,223 @@ def scl_far_stream():
     return rewrite_sps(sps, lists, sps_id=5) + rewrite_pps(pps, None, sps_id=5) + slices
 
 
+# ---------------------------------------------------------------------------
+# B slices: the syntax libx264 never writes
+# ---------------------------------------------------------------------------
+
+# Table 7-18: sub_mb_type -> (NumSubMbPart, uses list 0, uses list 1).
+B_SUB_SHAPE = [(0, 0, 0), (1, 1, 0), (1, 0, 1), (1, 1, 1), (2, 1, 0), (2, 1, 0),
+               (2, 0, 1), (2, 0, 1), (2, 1, 1), (2, 1, 1), (4, 1, 0), (4, 0, 1),
+               (4, 1, 1)]
+
+
+def b_syntax_stream():
+    """Three reference pictures of I_PCM noise (picture order counts 0, 8
+    and 16), then four non-reference B pictures between them whose slices
+    use what libx264 never writes:
+
+      * sub_mb_type 4 to 12, B sub-macroblocks of 8x4, 4x8 and 4x4, on
+        either list and both, beside types 0 to 3;
+      * pred_weight_table() in a B slice (weighted_bipred_idc 1): weights
+        for both lists, luma and chroma, some entries left to the default,
+        one weight negative;
+      * num_ref_idx_l1_active_minus1 = 1 and ref_idx_l1 = 1, with three
+        entries in list 0 (ref_idx as ue(v) on one list and as one
+        inverted bit on the other, 9.1's te(v));
+      * ref_pic_list_modification of list 1, alone and with list 0's;
+      * each direct mode, in B_Direct_16x16, B_Skip and sub_mb_type 0.
+
+    No macroblock has a residual, as everywhere in this file."""
+    w, h = 4, 3
+    log2_fn, log2_poc = 4, 6
+    out = bytearray()
+    b = BitWriter()
+    b.u(8, 77)          # profile_idc: Main
+    b.u(8, 0x40)        # constraint_set1_flag
+    b.u(8, 30)          # level 3.0
+    b.ue(0)             # seq_parameter_set_id
+    b.ue(log2_fn - 4)
+    b.ue(0)             # pic_order_cnt_type
+    b.ue(log2_poc - 4)
+    b.ue(3)             # max_num_ref_frames
+    b.u(1, 0)           # gaps_in_frame_num_value_allowed_flag
+    b.ue(w - 1)
+    b.ue(h - 1)
+    b.u(1, 1)           # frame_mbs_only_flag
+    b.u(1, 1)           # direct_8x8_inference_flag
+    b.u(1, 0)           # frame_cropping_flag
+    b.u(1, 1)           # vui_parameters_present_flag
+    for _ in range(8):
+        b.u(1, 0)       # aspect ratio .. pic_struct: none present
+    b.u(1, 1)           # bitstream_restriction_flag
+    b.u(1, 1)           # motion_vectors_over_pic_boundaries_flag
+    b.ue(0)             # max_bytes_per_pic_denom
+    b.ue(0)             # max_bits_per_mb_denom
+    b.ue(16)            # log2_max_mv_length_horizontal
+    b.ue(16)            # log2_max_mv_length_vertical
+    b.ue(2)             # max_num_reorder_frames
+    b.ue(3)             # max_dec_frame_buffering
+    b.trailing()
+    out += nal(3, 7, b)
+    b = BitWriter()
+    b.ue(0)             # pic_parameter_set_id
+    b.ue(0)             # seq_parameter_set_id
+    b.u(1, 0)           # entropy_coding_mode_flag
+    b.u(1, 0)           # bottom_field_pic_order_in_frame_present_flag
+    b.ue(0)             # num_slice_groups_minus1
+    b.ue(0)             # num_ref_idx_l0_default_active_minus1
+    b.ue(0)             # num_ref_idx_l1_default_active_minus1
+    b.u(1, 0)           # weighted_pred_flag
+    b.u(2, 1)           # weighted_bipred_idc: explicit
+    b.se(0)             # pic_init_qp_minus26
+    b.se(0)             # pic_init_qs_minus26
+    b.se(0)             # chroma_qp_index_offset
+    b.u(1, 1)           # deblocking_filter_control_present_flag
+    b.u(1, 0)           # constrained_intra_pred_flag
+    b.u(1, 0)           # redundant_pic_cnt_present_flag
+    b.trailing()
+    out += nal(3, 8, b)
+
+    rng = Rng(0xB51CE)
+
+    def reference(idx):
+        """Picture idx of the three references: I_PCM in an I slice (the
+        first, an IDR picture) or in a P slice."""
+        b = BitWriter()
+        b.ue(0)                         # first_mb_in_slice
+        b.ue(7 if idx == 0 else 5)      # slice_type
+        b.ue(0)                         # pic_parameter_set_id
+        b.u(log2_fn, idx)               # frame_num
+        if idx == 0:
+            b.ue(0)                     # idr_pic_id
+        b.u(log2_poc, 8 * idx)          # pic_order_cnt_lsb
+        if idx != 0:
+            b.u(1, 0)                   # num_ref_idx_active_override_flag
+            b.u(1, 0)                   # ref_pic_list_modification_flag_l0
+            b.u(1, 0)                   # adaptive_ref_pic_marking_mode_flag
+        else:
+            b.u(1, 0)                   # no_output_of_prior_pics_flag
+            b.u(1, 0)                   # long_term_reference_flag
+        b.se(0)                         # slice_qp_delta
+        b.ue(0)                         # disable_deblocking_filter_idc
+        b.se(0)
+        b.se(0)
+        for _ in range(w * h):
+            if idx != 0:
+                b.ue(0)                 # mb_skip_run
+            b.ue(25 if idx == 0 else 30)    # I_PCM
+            b.align_zero()
+            # Smooth enough that a weight or a vector shows as more than
+            # noise: a level a macroblock, plus a little.
+            base = 40 + rng.next(150)
+            for _ in range(384):
+                b.u(8, base + rng.next(24))
+        b.trailing()
+        return nal(3, 5 if idx == 0 else 1, b)
+
+    def mvd(b):
+        b.se(rng.next(25) - 12)
+        b.se(rng.next(25) - 12)
+
+    def b_picture(poc, spatial, rplm0, rplm1, kinds):
+        b = BitWriter()
+        b.ue(0)                         # first_mb_in_slice
+        b.ue(6)                         # slice_type: B
+        b.ue(0)                         # pic_parameter_set_id
+        b.u(log2_fn, 3)                 # frame_num
+        b.u(log2_poc, poc)              # pic_order_cnt_lsb
+        b.u(1, 1 if spatial else 0)     # direct_spatial_mv_pred_flag
+        b.u(1, 1)                       # num_ref_idx_active_override_flag
+        b.ue(2)                         # num_ref_idx_l0_active_minus1
+        b.ue(1)                         # num_ref_idx_l1_active_minus1
+        for ops in (rplm0, rplm1):
+            if ops:
+                b.u(1, 1)               # ref_pic_list_modification_flag_lX
+                for idc, v in ops:
+                    b.ue(idc)
+                    b.ue(v)
+                b.ue(3)
+            else:
+                b.u(1, 0)
+        # pred_weight_table(), 7.3.3.2
+        b.ue(5)                         # luma_log2_weight_denom
+        b.ue(4)                         # chroma_log2_weight_denom
+        for n in (3, 2):
+            for i in range(n):
+                if rng.next(4):
+                    b.u(1, 1)           # luma_weight_lX_flag
+                    b.se(-9 if rng.next(8) == 0 else 20 + rng.next(26))
+                    b.se(rng.next(21) - 10)
+                else:
+                    b.u(1, 0)
+                if rng.next(3):
+                    b.u(1, 1)           # chroma_weight_lX_flag
+                    for _ in range(2):
+                        b.se(10 + rng.next(13))
+                        b.se(rng.next(13) - 6)
+                else:
+                    b.u(1, 0)
+        b.se(0)                         # slice_qp_delta
+        b.ue(0)                         # disable_deblocking_filter_idc
+        b.se(0)
+        b.se(0)
+        skip = 0
+        for kind in kinds:
+            if kind == "skip":
+                skip += 1
+                continue
+            b.ue(skip)                  # mb_skip_run
+            skip = 0
+            if kind == "direct":
+                b.ue(0)                 # B_Direct_16x16
+            elif kind == "bi":
+                b.ue(3)                 # B_Bi_16x16
+                b.ue(rng.next(3))       # ref_idx_l0, te(v) with range 2
+                b.te(1, rng.next(2))    # ref_idx_l1, te(v) with range 1
+                mvd(b)
+                mvd(b)
+            else:
+                b.ue(22)                # B_8x8
+                for t in kind:
+                    b.ue(t)             # sub_mb_type
+                for lx in (0, 1):
+                    for t in kind:
+                        if B_SUB_SHAPE[t][1 + lx]:
+                            if lx == 0:
+                                b.ue(rng.next(3))
+                            else:
+                                b.te(1, rng.next(2))
+                for lx in (0, 1):
+                    for t in kind:
+                        if B_SUB_SHAPE[t][1 + lx]:
+                            for _ in range(B_SUB_SHAPE[t][0]):
+                                mvd(b)
+            b.ue(0)                     # coded_block_pattern 0 (Table 9-4, inter)
+        if skip:
+            b.ue(skip)
+        b.trailing()
+        return nal(0, 1, b)
+
+    for idx in range(3):
+        out += reference(idx)
+    # Every sub_mb_type from 0 to 12 several times over, in each picture.
+    subs = [(4, 5, 6, 7), (8, 9, 10, 11), (12, 0, 1, 2), (3, 12, 11, 10),
+            (9, 8, 7, 6), (5, 4, 0, 12), (10, 4, 8, 3), (11, 6, 9, 0)]
+    kinds = subs[:3] + ["bi", "skip", "direct"] + subs[3:8] + ["skip"]
+    kinds2 = ["direct", "bi"] + subs[4:8] + ["skip", "skip"] + subs[:4]
+    # modification_of_pic_nums_idc 0 with abs_diff_pic_num_minus1 1 names
+    # the picture two before in decoding order: frame_num 1, the middle one.
+    # In rising picture order, so that no picture waits behind more than
+    # the two the VUI allows.
+    out += b_picture(2, True, None, None, kinds)
+    out += b_picture(4, False, None, [(0, 1)], kinds2)
+    out += b_picture(12, False, [(0, 1)], [(0, 0), (0, 0)], kinds)
+    out += b_picture(14, True, [(0, 2)], [(0, 2)], kinds2)
+    return bytes(out)
+
+
 STREAMS = {
+    "craft_b_syntax": b_syntax_stream,
     "craft_scl": scl_stream,
     "craft_scl_far": scl_far_stream,
     "craft_pcm": pcm_stream,

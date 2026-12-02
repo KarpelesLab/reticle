@@ -1386,20 +1386,24 @@ fn b_coverage(want: &[u32]) -> ([u32; 6], std::collections::BTreeSet<u32>, u32, 
 /// and transform_size_8x8_flag asked for or not at the wrong times
 /// (which loses step with the bits, so everything after differs). Would
 /// not catch: a misreading of Tables 7-14 and 7-18 the model shares —
-/// its check is ffmpeg's pictures; anything of CABAC B slices, which the
-/// parser still refuses; **sub_mb_types 4 to 12** (B sub-macroblocks
-/// smaller than 8x8), which libx264 never writes and no stream here
-/// has; a `pred_weight_table` in a B slice (weighted_bipred_idc 1),
-/// which it never writes either; num_ref_idx_l1_active_minus1 above 0;
-/// and list-1 `RPLM`. Those four are written from the syntax and have
-/// never met a bit.
+/// its check is ffmpeg's pictures — nor anything of CABAC B slices,
+/// which the parser still refuses.
+///
+/// `craft_b_syntax` is what libx264 never writes, from
+/// `tools/h264_craft.py`: sub_mb_types 4 to 12, a `pred_weight_table`
+/// in a B slice, two entries in list 1 with ref_idx_l1 1, and list 1
+/// modified. The asserts at the end hold the three streams to having
+/// had all of it. (Until that stream, those four were written from the
+/// syntax and had never met a bit; it found nothing wrong in them.)
 #[test]
 fn h264_parse_decodes_cavlc_b_slices_as_the_model_does() {
     let Some(py) = python() else { return };
     let d = design("h264_parse");
     let mut sim = compiled(&d);
     let mut all = [0u32; 6];
-    for name in ["b_cavlc_64x48", "b_cavlc_skip_64x48"] {
+    let mut all_subs = std::collections::BTreeSet::new();
+    let (mut l1_ref1, mut l1_rplm, mut l1_pwt, mut l1_active) = (0, 0, 0, 0);
+    for name in ["b_cavlc_64x48", "b_cavlc_skip_64x48", "craft_b_syntax"] {
         let path = root().join(format!("testdata/ip/h264/{name}.264"));
         let (stream, want) = parse_dump(&model_tokens(py, &path, None, None));
         let r = run(&mut sim, &stream, 0, 1);
@@ -1414,10 +1418,30 @@ fn h264_parse_decodes_cavlc_b_slices_as_the_model_does() {
         for (a, k) in all.iter_mut().zip(kinds) {
             *a += k;
         }
+        all_subs.extend(subs);
+        for t in &want {
+            let list1 = t >> 23 & 1 == 1;
+            match t >> 24 {
+                0x18 if list1 && t & 31 == 1 => l1_ref1 += 1,
+                0x0B if list1 => l1_rplm += 1,
+                0x0D if list1 => l1_pwt += 1,
+                0x05 if t >> 16 & 15 == 1 => l1_active += 1,
+                _ => {}
+            }
+        }
     }
     assert!(
         all.iter().all(|&n| n > 0),
         "a B kind never occurred: {all:?}"
+    );
+    assert_eq!(
+        all_subs.into_iter().collect::<Vec<u32>>(),
+        (0..=12).collect::<Vec<u32>>(),
+        "the B sub_mb_types that occurred"
+    );
+    assert!(
+        l1_ref1 > 0 && l1_rplm > 0 && l1_pwt > 0 && l1_active > 0,
+        "list 1: {l1_ref1} ref_idx of 1, {l1_rplm} RPLM, {l1_pwt} PWT, {l1_active} slices with two entries"
     );
 }
 
