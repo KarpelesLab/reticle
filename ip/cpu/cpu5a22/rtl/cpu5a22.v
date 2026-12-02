@@ -56,8 +56,9 @@
 //   read is taken at the edge that ends that clock. The core is advanced
 //   one system clock *later*, from a register holding that byte, so the
 //   path from a memory to the core's arithmetic starts at a flip-flop.
-//   What a board sees of this: `a_addr` changes one system clock after
-//   each strobe rather than with it, and every cycle is still exactly
+//   What a board sees of this: `a_addr` changes two system clocks after
+//   each strobe rather than with it (the core's address is registered on
+//   its way out too), and every cycle is still exactly
 //   its length from strobe to strobe.
 //
 //   **Bus B** is $2100-$21FF of banks $00-$3F and $80-$BF. A processor
@@ -289,9 +290,36 @@ module cpu5a22 #(
     // -----------------------------------------------------------------
     // The processor
     // -----------------------------------------------------------------
-    wire [23:0] c_addr;
-    wire [7:0]  c_dout;
-    wire        c_we, c_vda, c_vpa;
+    // The core's bus. Its address, its data and its three strobes are
+    // functions of its state — the address through an adder — and what
+    // they feed here and on a board is long: the length of the cycle, a
+    // decoder, a memory's address pins. So they are taken through a
+    // register, loaded every clock. A bus cycle is six master clocks at
+    // the least, the core changes in the first, and nothing is done with
+    // any of these before the last, so the clock this costs is one a
+    // cycle already had: `a_addr` is new two system clocks after a
+    // strobe and not one.
+    wire [23:0] core_addr;
+    wire [7:0]  core_dout;
+    wire        core_we, core_vda, core_vpa;
+    reg  [23:0] c_addr;
+    reg  [7:0]  c_dout;
+    reg         c_we, c_vda, c_vpa;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            c_addr <= 24'h000000;
+            c_dout <= 8'h00;
+            c_we   <= 1'b0;
+            c_vda  <= 1'b0;
+            c_vpa  <= 1'b0;
+        end else begin
+            c_addr <= core_addr;
+            c_dout <= core_dout;
+            c_we   <= core_we;
+            c_vda  <= core_vda;
+            c_vpa  <= core_vpa;
+        end
+    end
     reg  [7:0]  din_q;
     reg         ce_q;
     reg         nmi_core, irq_core;
@@ -302,12 +330,12 @@ module cpu5a22 #(
         .rst_n   (rst_n),
         .ce      (ce_q),
         .rdy     (1'b1),
-        .addr    (c_addr),
-        .dout    (c_dout),
+        .addr    (core_addr),
+        .dout    (core_dout),
         .din     (din_q),
-        .we      (c_we),
-        .vda     (c_vda),
-        .vpa     (c_vpa),
+        .we      (core_we),
+        .vda     (core_vda),
+        .vpa     (core_vpa),
         .vp      (),
         .ml      (),
         .emu     (),
@@ -656,14 +684,19 @@ module cpu5a22 #(
     // Low for a cycle that reads the port and high again once the byte
     // has been taken, so the rising edge is what asks for the next bit.
     // Registered: these go to pins.
-    reg joy1_clk_q, joy2_clk_q;
+    // The address is the cycle before's for two clocks after a cycle
+    // ends: the clock that ended it and the one after are left out.
+    reg joy1_clk_q, joy2_clk_q, ce_qq;
+    wire joy_live = ~dma_run & ~ce_q & ~ce_qq;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             joy1_clk_q <= 1'b1;
             joy2_clk_q <= 1'b1;
+            ce_qq      <= 1'b0;
         end else begin
-            joy1_clk_q <= ~(aj_clk_low | (rd_4016 & ~dma_run & ~ce_q));
-            joy2_clk_q <= ~(aj_clk_low | (rd_4017 & ~dma_run & ~ce_q));
+            ce_qq      <= ce_q;
+            joy1_clk_q <= ~(aj_clk_low | (rd_4016 & joy_live));
+            joy2_clk_q <= ~(aj_clk_low | (rd_4017 & joy_live));
         end
     end
     assign joy_latch = out0 | aj_latch;

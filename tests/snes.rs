@@ -2258,8 +2258,8 @@ const PAD_FAULTS: &[Fault] = &[
     },
     Fault {
         what: "$4017 clocks port 1",
-        from: "joy2_clk_q <= ~(aj_clk_low | (rd_4017 & ~dma_run & ~ce_q));",
-        to: "joy2_clk_q <= ~(aj_clk_low | (rd_4016 & ~dma_run & ~ce_q));",
+        from: "joy2_clk_q <= ~(aj_clk_low | (rd_4017 & joy_live));",
+        to: "joy2_clk_q <= ~(aj_clk_low | (rd_4016 & joy_live));",
     },
 ];
 
@@ -3435,8 +3435,8 @@ fn ext_rom_design(dir: &Path, top: &str) -> Design {
 /// six master clocks and of eight (`rtl/snes_main.v`). The same two
 /// numbers are in `tests/ip_sdram_burst.rs`, which measures what an
 /// SDRAM takes against them.
-const ROM_DEADLINE_FAST: u64 = 20;
-const ROM_DEADLINE_SLOW: u64 = 28;
+const ROM_DEADLINE_FAST: u64 = 19;
+const ROM_DEADLINE_SLOW: u64 = 27;
 
 /// What `tests/ip_sdram_burst.rs` measures an SDRAM to take for a byte
 /// in the row it has open.

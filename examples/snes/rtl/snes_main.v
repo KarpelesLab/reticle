@@ -76,7 +76,7 @@
 //                 least twelve clocks more**, and high throughout reset.
 //                 It is for a memory with housekeeping to do — an
 //                 SDRAM's refresh — that would otherwise meet a read.
-//                 It comes in the fourth clock of a bus cycle that asked
+//                 It comes in the sixth clock of a bus cycle that asked
 //                 for no byte, and when a byte arrives early in its
 //                 cycle; a bus cycle is 24 clocks at the least and asks
 //                 in its third.
@@ -84,12 +84,12 @@
 //   **The processor is not made to wait.** A bus cycle is as long as
 //   the part's, to the master clock, whatever the memory does; a memory
 //   that is late gives the processor the byte before and `rom_late` says
-//   so. `rom_rd` rises in the third clock of an access (the address is
-//   new in the second and is registered here) and the byte is taken in
+//   so. `rom_rd` rises in the fourth clock of an access (the address is
+//   new in the third and is registered here) and the byte is taken in
 //   the last, so with four clocks to the master clock the memory has
-//   **twenty clocks from the clock of `rom_rd` to the last clock in
+//   **nineteen clocks from the clock of `rom_rd` to the last clock in
 //   which `rom_ready` may first be high** on a six-master-clock cycle,
-//   and twenty-eight on an eight. The byte is asked for once: a cycle
+//   and twenty-seven on an eight. The byte is asked for once: a cycle
 //   that reads the address of the cycle before asks for nothing.
 //
 //   The two TEST registers are not part of a Super Nintendo. $3000 is in
@@ -220,7 +220,7 @@ module snes_main #(
     wire [1:0]  joy1_d, joy2_d;
     wire [7:0]  io_out;
     wire [7:0]  open_bus;
-    wire        cpu_quiet;
+    wire        cpu_quiet_raw;
 
     cpu5a22 #(
         .REFRESH (REFRESH),
@@ -256,7 +256,7 @@ module snes_main #(
         // No cartridge here has an interrupt line.
         .irq_ext     (1'b0),
         .open_bus    (open_bus),
-        .quiet       (cpu_quiet),
+        .quiet       (cpu_quiet_raw),
         .dbg_cycle   (dbg_cycle),
         .dbg_sync    (dbg_sync),
         .dbg_dma     (dbg_dma),
@@ -429,14 +429,20 @@ module snes_main #(
     // and says the address holds for five master clocks more: the next
     // `rom_rd` is at least 23 clocks off. A byte that arrives within
     // eight clocks of it leaves 14.
+    // The processor chip says `quiet` in a cycle's first clock, and its
+    // address is new two clocks later: so it is looked at then.
+    reg  [1:0] quiet_q;
+    wire       cpu_quiet = quiet_q[1];
     reg  [3:0] q_age;
     wire       rom_busy = rom_new | rom_rd | (rom_asked & ~rom_have);
     wire       rom_got  = rom_asked & ~rom_have & ~rom_rd & ~rom_rd_q & rom_ready;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             q_age     <= 4'd15;
+            quiet_q   <= 2'b00;
             rom_quiet <= 1'b1;
         end else begin
+            quiet_q <= {quiet_q[0], cpu_quiet_raw};
             if (cpu_quiet)           q_age <= 4'd0;
             else if (q_age != 4'd15) q_age <= q_age + 4'd1;
             rom_quiet <= (ROM_INTERNAL != 0)
