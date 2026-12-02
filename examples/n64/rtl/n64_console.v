@@ -36,6 +36,9 @@ module n64_console #(
     parameter VCLK_DEN         = 15625000,
     // 1: a stub answers the RSP's and the RDP's addresses.
     parameter RSP_STUB         = 1,
+    // 1: the processor has its floating-point unit, as the console's
+    // does. 0: every CP1 instruction is Coprocessor Unusable.
+    parameter FPU              = 1,
     // The SDRAM controller's: see ip/memory/sdram_burst/README.md.
     parameter SDRAM_CAS        = 2,
     parameter SDRAM_INIT_US    = 200,
@@ -125,7 +128,8 @@ module n64_console #(
     n64_core #(
         .BOOT_FILE(BOOT_FILE), .EXPANSION(EXPANSION),
         .COUNT_NUM(COUNT_NUM), .COUNT_DEN(COUNT_DEN),
-        .VCLK_NUM(VCLK_NUM), .VCLK_DEN(VCLK_DEN), .RSP_STUB(RSP_STUB)
+        .VCLK_NUM(VCLK_NUM), .VCLK_DEN(VCLK_DEN), .RSP_STUB(RSP_STUB),
+        .FPU(FPU)
     ) core (
         .clk(clk), .rst_n(rst_n), .hold(hold),
         .tv_type(tv_type), .cic_seed(cic_seed),
@@ -164,6 +168,8 @@ module n64_console #(
         .sdram_dqm(sdram_dqm), .sdram_dq_o(sdram_dq_o),
         .sdram_dq_oe(sdram_dq_oe),
         .dq_rise(dq_rise), .dq_fall(dq_fall),
-        .dly_tap(dly_tap), .dly_ld(dly_ld)
+        .dly_tap(dly_tap), .dly_ld(dly_ld),
+        // Nothing here needs a refresh held off.
+        .ref_hold(1'b0)
     );
 endmodule

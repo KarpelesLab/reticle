@@ -373,6 +373,7 @@ impl<'d> Console<'d> {
         };
         let dq_fall = pin("dq_fall");
         let cal_req = pin("cal_req");
+        let ref_hold = pin("ref_hold");
         // The part at the console's clock: 62.5 MHz is 16 ns, CAS
         // latency 2, and the short pause the controller was built with.
         let mut timing = Timing::w9825g6kh6(62, 2);
@@ -431,6 +432,7 @@ impl<'d> Console<'d> {
         c.set(dq_fall, Logic::from_u64(0, 16));
         c.set(console.n.dq_rise, Logic::from_u64(0, 16));
         c.set(cal_req, bit(0));
+        c.set(ref_hold, bit(0));
         for (from, to) in &console.n.to_sdram {
             let value = console.sim.get(*from);
             c.set(*to, value);

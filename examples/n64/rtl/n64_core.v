@@ -64,7 +64,10 @@ module n64_core #(
     parameter VCLK_DEN         = 15625000,
     // 1: the RSP's and the RDP's addresses are answered by a stub that
     // reads as a halted RSP. 0: nothing answers them.
-    parameter RSP_STUB         = 1
+    parameter RSP_STUB         = 1,
+    // 1: the processor has its floating-point unit, as the console's
+    // does. 0: every CP1 instruction is Coprocessor Unusable.
+    parameter FPU              = 1
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -188,7 +191,7 @@ module n64_core #(
     wire [4:0]  dbg_reg;
     wire [63:0] dbg_data;
 
-    vr4300 #(.COUNT_ON_STEP(0)) cpu (
+    vr4300 #(.COUNT_ON_STEP(0), .FPU(FPU)) cpu (
         .clk(clk), .rst_n(core_rst_n),
         .bus_addr(bus_addr), .bus_req(bus_req), .bus_we(bus_we),
         .bus_fetch(bus_fetch), .bus_be(bus_be), .bus_wdata(bus_wdata),

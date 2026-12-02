@@ -161,7 +161,8 @@ module n64_rdram_tb #(
         .sdram_we_n(sdram_we_n), .sdram_ba(sdram_ba), .sdram_a(sdram_a),
         .sdram_dqm(sdram_dqm), .sdram_dq_o(sdram_dq_o),
         .sdram_dq_oe(sdram_dq_oe),
-        .dq_rise(dq_rise), .dq_fall(16'd0), .dly_tap(), .dly_ld()
+        .dq_rise(dq_rise), .dq_fall(16'd0), .dly_tap(), .dly_ld(),
+        .ref_hold(1'b0)
     );
 endmodule
 ";

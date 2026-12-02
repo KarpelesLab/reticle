@@ -832,13 +832,14 @@ fn the_project_resolves_and_elaborates() {
 /// The files `reticle fpga` is given to build the console, relative to
 /// `examples/n64`: `fpga` takes a list of files, not a project.
 #[cfg(feature = "cli")]
-const FPGA_SOURCES: [&str; 15] = [
+const FPGA_SOURCES: [&str; 16] = [
     "rtl/n64_console.v",
     "rtl/n64_core.v",
     "rtl/n64_cart.v",
     "rtl/n64_boot.v",
     "../../ip/cpu/vr4300/rtl/vr4300_tlb.v",
     "../../ip/cpu/vr4300/rtl/vr4300_muldiv.v",
+    "../../ip/cpu/vr4300/rtl/vr4300_fpu.v",
     "../../ip/cpu/vr4300/rtl/vr4300.v",
     "../../ip/memory/n64_rdram/rtl/n64_rdram.v",
     "../../ip/memory/n64_rdram/rtl/n64_rdram_cpu.v",
@@ -922,16 +923,17 @@ fn the_console_synthesises_for_the_xc7a100t() {
         cells(&report, "RAMB36E1"),
         cells(&report, "RAMB18E1")
     );
-    // Not a budget, a tripwire: the console as it stands is a fifth of
-    // the part, and the RDP is still to come. README.md has the figure.
+    // Not a budget, a tripwire: the console as it stands is under a
+    // third of the part, and the RSP and the RDP are still to come.
+    // README.md has the figure.
     assert!(
-        (9_000..20_000).contains(&luts),
+        (15_000..24_000).contains(&luts),
         "{luts} LUT6: the console is not the size README.md says"
     );
     assert_eq!(
         cells(&report, "DSP48E1"),
-        4,
-        "the processor's multiplier is three and the VI's scale one"
+        6,
+        "the processor's multiplier is three, its FPU's two and the VI's scale one"
     );
     for file in ["n64_console.v", "n64_console.xdc", "n64_console.tcl"] {
         assert!(out.join(file).is_file(), "the flow did not write {file}");

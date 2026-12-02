@@ -41,7 +41,7 @@ examples/n64/
   board/timing.rcf      those four pins and the clock
   sw/boot.s             the boot stub, in MIPS assembly
   sw/boot.hex           it assembled, which n64_boot loads with $readmemh
-ip/cpu/vr4300           the processor: integer core and CP0, no FPU yet
+ip/cpu/vr4300           the processor: integer core, CP0 and, as a parameter, the FPU
 ip/memory/n64_rdram     RDRAM on SDRAM, the arbiter, the RI registers
 ip/bus/n64_mi           interrupt flags and masks
 ip/bus/n64_pi           the cartridge bus: registers, direct access, DMA
@@ -305,43 +305,48 @@ ROM does, because the PI drops a write made while another is on its way.
 
 `reticle fpga <files> --top n64_console --device xc7a100t-fgg484
 --speed-grade 2 --report`, with no constraints — every port an unplaced
-pin — from this directory (the files are the fifteen
-`the_console_synthesises_for_the_xc7a100t` lists):
+pin — from this directory (the files are the sixteen
+`the_console_synthesises_for_the_xc7a100t` lists), as built with the
+processor's FPU and, with `--param FPU=0`, without:
 
-| | used | of the XC7A100T |
-|---|---|---|
-| LUT6 | 14 582, 12 levels deep at most | 63 400 (23%) |
-| flip-flops | 5 496 | 126 800 |
-| CARRY4 | 588 | |
-| MUXF7, MUXF8 | 615, 82 | |
-| distributed RAM | 38 RAM32M, 6 RAM64M, 24 RAM64X1S | |
-| DSP48E1 | 4 | 240 |
-| block RAM | 2 RAMB36E1 and 2 RAMB18E1: the stub, IS-Viewer's buffer, the VI's two line buffers | 135 RAMB36 |
+| | with the FPU | without | of the XC7A100T |
+|---|---|---|---|
+| LUT6 | 19 042, 12 levels deep at most | 14 435 | 63 400 (30%, 23%) |
+| flip-flops | 5 956 | 5 498 | 126 800 |
+| CARRY4 | 816 | | |
+| MUXF7, MUXF8 | 776, 74 | | |
+| distributed RAM | 60 RAM32M, 6 RAM64M, 24 RAM64X1S | | |
+| DSP48E1 | 6 | 4 | 240 |
+| block RAM | 2 RAMB36E1 and 2 RAMB18E1: the stub, IS-Viewer's buffer, the VI's two line buffers | the same | 135 RAMB36 |
 
 Each block mapped alone, on the same part:
 
 | Block | LUT6 | Flip-flops |
 |---|---|---|
-| `vr4300` | 8 955 (its README) | 2 760 |
+| `vr4300`, with its FPU and without | 13 255 and 8 960 (its README) | 3 215 and 2 760 |
 | `sdram_burst`, three ports, CAS latency 2 | 2 016 | 1 227 |
 | `n64_pi` | 1 072 | 343 |
-| `n64_rdram`, seven ports | 370 | 126 |
 | `n64_vi` | 995, and one DSP48E1, one RAMB36E1, one RAMB18E1 | 483 |
 | `n64_si` | 501 | 199 |
+| `n64_rdram`, seven ports | 370 | 126 |
 | `n64_ai` | 213 | 196 |
 | `n64_mi` | 35 | 50 |
 
 The rest is `n64_core`'s map, the cartridge, the processor's bridge and
-the two clock-enable accumulators. **So the console without RSP or RDP
-is under a quarter of the part**, and `docs/n64.md` §5 puts the RDP
-alone at 20 000 to 30 000.
+the two clock-enable accumulators. (`sdram_burst` was measured before
+it gained an optional input that this console ties off.) **So the
+console without RSP or RDP is under a third of the part**, and
+`docs/n64.md` §5 puts the RDP alone at 20 000 to 30 000 and the RSP at
+8 000 to 12 000.
 
 ## Timing
 
-**The figure below is for the console before the VI, the AI and the SI
-were added** — 12 733 LUT6, of which this one is 14 582 — and with the
-sources of that console in place of the list in the command. This
-console has not been placed and routed yet.
+**The figure below is for the console before the VI, the AI, the SI
+and the processor's FPU were added** — 12 733 LUT6, of which this one is
+19 042 — and with the sources of that console in place of the list in
+the command. **This console has not been placed and routed.** The FPU
+alone, in `vr4300`'s own README, is 14.15 ns on this part, inside the
+16 ns; what the whole makes of it is not known.
 
 **14.87 ns between registers, against the 16 ns of 62.5 MHz.** That is
 the flow's own timing model (`--timing-driven`, fitted to Vivado's timer
@@ -355,7 +360,9 @@ decides the answer. From this directory:
 reticle fpga rtl/n64_timing.v rtl/n64_console.v rtl/n64_core.v \
     rtl/n64_cart.v rtl/n64_boot.v ../../ip/cpu/vr4300/rtl/*.v \
     ../../ip/memory/n64_rdram/rtl/*.v ../../ip/bus/n64_mi/rtl/n64_mi.v \
-    ../../ip/bus/n64_pi/rtl/n64_pi.v ../../ip/memory/sdram_burst/rtl/sdram_burst.v \
+    ../../ip/bus/n64_pi/rtl/n64_pi.v ../../ip/bus/n64_si/rtl/n64_si.v \
+    ../../ip/video/n64_vi/rtl/n64_vi.v ../../ip/audio/n64_ai/rtl/n64_ai.v \
+    ../../ip/memory/sdram_burst/rtl/sdram_burst.v \
     --top n64_timing --device xc7a100t-fgg484 --speed-grade 2 \
     --constraints board/timing.rcf --region 0,0,147,208 --max-pips 90000000 \
     --timing-driven --place-effort 1 --bitstream n64_timing.bit \
@@ -510,8 +517,11 @@ interrupt line cut; the 4 MiB limit removed.
 * **RDRAM's ninth bits.** Reserved, not stored.
 * **Caches**, in the processor or in front of the SDRAM, which is why an
   instruction from RDRAM costs nineteen clocks.
-* **The FPU**: [`vr4300`](../../ip/cpu/vr4300) raises Coprocessor
-  Unusable for every CP1 instruction, so nothing that uses `float` runs.
+* **Any test of the FPU in the console.** The processor is built with
+  its FPU (`FPU` 1, the default; 0 leaves it out and every CP1
+  instruction is then Coprocessor Unusable). No program here executes a
+  CP1 instruction: the FPU is held to its model in `tests/ip_vr4300.rs`
+  and has not been exercised through this console's memory.
 * **Most of a PIF**: no second controller, no accessories, no EEPROM
   or real-time clock on the cartridge's channel, no CIC challenge, no
   five-second watchdog, no reset button.
@@ -524,7 +534,12 @@ interrupt line cut; the 4 MiB limit removed.
   Both need the access size and the low address bits, which
   `vr4300`'s bus does not carry.
 * **Running a test ROM.** The plan's step 3 ends with a CPU test ROM
-  running in RTL in lockstep with a fast executor; the executor is
-  step 1 and was being written at the same time. What runs here are
-  programs written here.
+  running in RTL in lockstep with a fast executor. The executor exists
+  now (`tests/n64/`, `docs/n64.md` section 10) and n64-systemtest runs
+  on it; it was built on another branch at the same time as this
+  console and the two have not been joined. Nor would that ROM start
+  here: it boots through libdragon's own boot code, which runs from the
+  RSP's memory, and this console's stub does a different job
+  (`docs/n64.md` section 7 has the two side by side). What runs here
+  are programs written here.
 * **A board.**
