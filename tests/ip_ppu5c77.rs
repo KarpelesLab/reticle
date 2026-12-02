@@ -14,7 +14,9 @@
 //! | `mode_0_and_mode_1_lines_hash_as_the_model_says` | `mode0_*`, `mode1_*`, `scroll_latch`: ten lines each, every line under new scroll values, tile sizes, map sizes, enables and brightness |
 //! | `sprites_and_their_two_limits_follow_the_model` | `sprite_limits`: 32 sprites and then 33, 34 tiles and then 35, and `$213E` read on the dot before and the dot each flag goes up; `sprites_*`: random sprites over mode 0, mode 1 and a mode with no backgrounds, every line under a new `$2101` and sometimes a new first sprite |
 //! | `windows_and_colour_math_follow_the_model` | `windows_*`, `math_*`: the same scenes with every line under new window edges, enables, inversions and logic, a new sub screen, fixed colour and `$2130`/`$2131` |
-//! | `dots_of_any_length_from_sixteen_clocks_draw_the_same` | four of those scripts again with every dot a different number of clocks long |
+//! | `modes_2_3_and_4_follow_the_model` | `mode2_*`, `mode3_*`, `mode4_*`: offset-per-tile from BG3 maps of random offsets, 256-colour tiles, direct colour by the line; half of them under sprites, windows, colour math or mosaic |
+//! | `mode_7_and_mosaic_follow_the_model` | `mode7_*`: every line a new matrix, centre, scroll, flips, outside rule and EXTBG; `mosaic_*`: sizes kept for a few lines and then changed |
+//! | `dots_of_any_length_from_sixteen_clocks_draw_the_same` | six of those scripts again with every dot a different number of clocks long |
 //! | `the_committed_corpus_is_what_the_model_writes` | the scripts and traces in `testdata/` are byte for byte what the model writes today |
 //! | `planted_faults_are_caught` | the comparison is not vacuous: each of a list of one-line faults planted in the RTL makes a script fail |
 //! | `whole_frames_follow_the_model` (`#[ignore]`) | `frame_*`: two frames each at 60 Hz, with overscan, with interlace, and at 50 Hz with interlace — the vertical blank, the OAM address reload, the short line, the extra line and the long one |
@@ -446,6 +448,10 @@ const REGISTERS: [&str; 3] = ["vram_port", "oam_cgram", "status"];
 const PICTURES: [&str; 5] = ["scroll_latch", "mode0_a", "mode0_b", "mode1_a", "mode1_b"];
 const SPRITES: [&str; 4] = ["sprite_limits", "sprites_a", "sprites_b", "sprites_c"];
 const MATH: [&str; 4] = ["windows_a", "windows_b", "math_a", "math_b"];
+const OFFSET: [&str; 6] = [
+    "mode2_a", "mode2_b", "mode3_a", "mode3_b", "mode4_a", "mode4_b",
+];
+const SEVEN: [&str; 4] = ["mode7_a", "mode7_b", "mosaic_a", "mosaic_b"];
 const FRAMES: [&str; 4] = [
     "frame_ntsc",
     "frame_overscan",
@@ -479,9 +485,26 @@ fn windows_and_colour_math_follow_the_model() {
 }
 
 #[test]
+fn modes_2_3_and_4_follow_the_model() {
+    agree(&OFFSET, Dots::Sixteen);
+}
+
+#[test]
+fn mode_7_and_mosaic_follow_the_model() {
+    agree(&SEVEN, Dots::Sixteen);
+}
+
+#[test]
 fn dots_of_any_length_from_sixteen_clocks_draw_the_same() {
     agree(
-        &["raster", "mode0_a", "sprites_a", "math_b"],
+        &[
+            "raster",
+            "mode0_a",
+            "sprites_a",
+            "math_b",
+            "mode2_b",
+            "mode7_b",
+        ],
         Dots::Ragged(0x5C77),
     );
 }
@@ -561,6 +584,8 @@ fn the_committed_corpus_is_what_the_model_writes() {
                 || PICTURES.contains(&stem)
                 || SPRITES.contains(&stem)
                 || MATH.contains(&stem)
+                || OFFSET.contains(&stem)
+                || SEVEN.contains(&stem)
                 || FRAMES.contains(&stem)
                 || stem == "raster",
             "{name} is in the corpus and no test runs it"
@@ -682,8 +707,8 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "mode 0's BG2 uses BG1's palettes",
-        find: "wire [7:0] n2 = four ? {3'b001, map_q[28:26], c2[1:0]}",
-        replace: "wire [7:0] n2 = four ? {3'b000, map_q[28:26], c2[1:0]}",
+        find: "wire [7:0] n2 = four ? {3'b001, lp2_q[9:7], lp2_q[1:0]}",
+        replace: "wire [7:0] n2 = four ? {3'b000, lp2_q[9:7], lp2_q[1:0]}",
         scripts: &["mode0_a"],
     },
     Fault {
@@ -700,8 +725,8 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "a sixteen-colour row's second plane pair is the first",
-        find: "wire [14:0] o_chr_offset = o_deep ? {1'b0, o_char, out_pair, o_row}",
-        replace: "wire [14:0] o_chr_offset = o_deep ? {1'b0, o_char, 1'b0, o_row}",
+        find: ": (o_depth == 2'd1) ? {1'b0, o_char, out_pair[0], o_row}",
+        replace: ": (o_depth == 2'd1) ? {1'b0, o_char, 1'b0, o_row}",
         scripts: &["mode1_a"],
     },
     Fault {
@@ -742,13 +767,13 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "mode 1's BG3 takes sixteen-colour palettes",
-        find: ": {3'b000, map_q[44:42], col3_q};",
-        replace: ": {1'b0, map_q[44:42], 2'b00, col3_q};",
+        find: ": {3'b000, lp3_q[4:2], lp3_q[1:0]};",
+        replace: ": {1'b0, lp3_q[4:2], 2'b00, lp3_q[1:0]};",
         scripts: &["mode1_a", "mode1_b"],
     },
     Fault {
         name: "forced blank shows the picture",
-        find: "pix_rgb   <= black_q ? 15'd0",
+        find: "pix_rgb   <= tblack_q ? 15'd0",
         replace: "pix_rgb   <= 1'b0 ? 15'd0",
         scripts: &["raster"],
     },
@@ -772,8 +797,8 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "a layer is drawn whatever $212C says",
-        find: "wire [4:0] main_on = opaque & tm_q & ~(tmw_q & inside[4:0]);",
-        replace: "wire [4:0] main_on = opaque & (tm_q | 5'b00010) & ~(tmw_q & inside[4:0]);",
+        find: "wire [4:0] main_on = opaque & tm_q & ~(tmw_q & inside_q[4:0]);",
+        replace: "wire [4:0] main_on = opaque & (tm_q | 5'b00010) & ~(tmw_q & inside_q[4:0]);",
         scripts: &["mode0_a", "mode1_a"],
     },
     Fault {
@@ -844,8 +869,8 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "sprite palettes start at colour 0",
-        find: "wire [7:0] n5 = {1'b1, obj_q[6:0]};",
-        replace: "wire [7:0] n5 = {1'b0, obj_q[6:0]};",
+        find: "wire [7:0] n5 = {1'b1, lpo_q[6:0]};",
+        replace: "wire [7:0] n5 = {1'b0, lpo_q[6:0]};",
         scripts: &["sprites_b"],
     },
     Fault {
@@ -856,7 +881,7 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "the line buffer is never cleared",
-        find: "wire       ob_clear = (st_q == 4'd12);",
+        find: "wire       ob_clear = (st_q == 4'd14);",
         replace: "wire       ob_clear = 1'b0;",
         scripts: &["sprites_b"],
     },
@@ -886,8 +911,8 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "the sub screen is masked by $212E",
-        find: "wire [4:0] sub_on  = opaque & ts_q & ~(tsw_q & inside[4:0]);",
-        replace: "wire [4:0] sub_on  = opaque & ts_q & ~(tmw_q & inside[4:0]);",
+        find: "wire [4:0] sub_on  = opaque & ts_q & ~(tsw_q & inside_q[4:0]);",
+        replace: "wire [4:0] sub_on  = opaque & ts_q & ~(tmw_q & inside_q[4:0]);",
         scripts: &["math_a", "math_b"],
     },
     Fault {
@@ -904,7 +929,7 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "sprites of palettes 0-3 take part in colour math",
-        find: "(cgadsub_q[4] && obj_q[6])",
+        find: "(cgadsub_q[4] && lpo_q[6])",
         replace: "(cgadsub_q[4])",
         scripts: &["math_a", "math_b"],
     },
@@ -928,8 +953,8 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "math is prevented where the clip field says",
-        find: "wire m_prevent = region(cgw_q[2:1], inside[5]);",
-        replace: "wire m_prevent = region(cgw_q[4:3], inside[5]);",
+        find: "wire m_prevent = region(cgw_q[2:1], inside_q[5]);",
+        replace: "wire m_prevent = region(cgw_q[4:3], inside_q[5]);",
         scripts: &["math_a", "math_b"],
     },
     Fault {
@@ -949,6 +974,216 @@ const FAULTS: &[Fault] = &[
         find: "                                           : cgadsub_q[front_main];",
         replace: "                                           : cgadsub_q[front_main == L_BACK ? 3'd0 : front_main];",
         scripts: &["math_a", "math_b"],
+    },
+    Fault {
+        name: "offset per tile reaches the first tile across",
+        find: "wire        i_takes = (i_sum[8:3] != 6'd0) && (in_layer[0] ? vq_hi[6] : vq_hi[5]);",
+        replace: "wire        i_takes = (in_layer[0] ? vq_hi[6] : vq_hi[5]);",
+        scripts: &["mode2_a", "mode4_a"],
+    },
+    Fault {
+        name: "BG1 and BG2 take each other's offset bit",
+        find: "(i_sum[8:3] != 6'd0) && (in_layer[0] ? vq_hi[6] : vq_hi[5]);",
+        replace: "(i_sum[8:3] != 6'd0) && (in_layer[0] ? vq_hi[5] : vq_hi[6]);",
+        scripts: &["mode2_a", "mode4_a"],
+    },
+    Fault {
+        name: "tile n takes BG3's n-th entry",
+        find: "wire [5:0]  o_before = o_sum[8:3] - 6'd1;",
+        replace: "wire [5:0]  o_before = o_sum[8:3];",
+        scripts: &["mode2_a", "mode4_a"],
+    },
+    Fault {
+        name: "both layers take the entry BG1's scroll picks",
+        find: "wire [8:0]  o_sum   = {1'b0, x_q} + {6'd0, o_hofs[2:0]};  // [8:3]: the tile across",
+        replace: "wire [8:0]  o_sum   = {1'b0, x_q} + {6'd0, (o_opt ? hofs_q[2:0] : o_hofs[2:0])};",
+        scripts: &["mode2_a", "mode2_b"],
+    },
+    Fault {
+        name: "the vertical offset is read from BG3's first row",
+        find: "wire [9:0]  opt_py   = vofs_q[29:20] + ((out_kind == K_OPTV) ? 10'd8 : 10'd0);",
+        replace: "wire [9:0]  opt_py   = vofs_q[29:20];",
+        scripts: &["mode2_a", "mode2_b"],
+    },
+    Fault {
+        name: "a horizontal offset is added to the scroll, not put in its place",
+        find: "wire [6:0]  o_coarse = (o_uses && o_oh[7]) ? o_oh[6:0] : o_hofs[9:3];",
+        replace: "wire [6:0]  o_coarse = (o_uses && o_oh[7]) ? (o_oh[6:0] + o_hofs[9:3]) : o_hofs[9:3];",
+        scripts: &["mode2_a", "mode4_a"],
+    },
+    Fault {
+        name: "a vertical offset is ignored",
+        find: "wire [9:0]  o_down   = (o_uses && o_ov[10]) ? o_ov[9:0] : o_vofs;",
+        replace: "wire [9:0]  o_down   = o_vofs;",
+        scripts: &["mode2_a", "mode4_a"],
+    },
+    Fault {
+        name: "mode 4's one entry is a horizontal offset whatever its top bit",
+        find: "opth_q[8 * in_layer[0] +: 8]   <= {i_takes && !vq_hi[7], vq_word[9:3]};",
+        replace: "opth_q[8 * in_layer[0] +: 8]   <= {i_takes, vq_word[9:3]};",
+        scripts: &["mode4_a", "mode4_b"],
+    },
+    Fault {
+        name: "a 256-colour row's last plane pair is its third",
+        find: "wire [14:0] o_chr_offset = (o_depth == 2'd3) ? {o_char, out_pair, o_row}",
+        replace: "wire [14:0] o_chr_offset = (o_depth == 2'd3) ? {o_char, out_pair[1], 1'b0, o_row}",
+        scripts: &["mode3_a", "mode4_a"],
+    },
+    Fault {
+        name: "256 colours take the tile's palette",
+        find: "                  : wide1 ? lp1_q[7:0]\n",
+        replace: "                  : wide1 ? (lp1_q[7:0] + {1'b0, lp1_q[10:8], 4'd0})\n",
+        scripts: &["mode3_a", "mode4_a"],
+    },
+    Fault {
+        name: "mode 4's BG2 has sixteen-colour palettes",
+        find: ": (mode == 3'd4) ? {3'b000, lp2_q[9:7], lp2_q[1:0]}",
+        replace: ": (mode == 3'd4) ? {1'b0, lp2_q[9:7], 2'b00, lp2_q[1:0]}",
+        scripts: &["mode4_a", "mode4_b"],
+    },
+    Fault {
+        name: "modes 2 to 4 order their layers as mode 1 does",
+        find: "wire [1:0] order    = seven ? 2'd2 : (four || one) ? 2'd0 : 2'd1;",
+        replace: "wire [1:0] order    = seven ? 2'd2 : 2'd0;",
+        scripts: &["mode2_b", "mode3_b", "mode2_a"],
+    },
+    Fault {
+        name: "direct colour takes no bits from the tile's palette",
+        find: "wire [14:0] direct   = {lp1_q[7:6], lp1_q[10], 2'b00,",
+        replace: "wire [14:0] direct   = {lp1_q[7:6], 1'b0, 2'b00,",
+        scripts: &["mode3_a", "mode4_a"],
+    },
+    Fault {
+        name: "direct colour's red and green are exchanged",
+        find: "                            lp1_q[5:3], lp1_q[9], 1'b0,\n                            lp1_q[2:0], lp1_q[8], 1'b0};",
+        replace: "                            lp1_q[2:0], lp1_q[9], 1'b0,\n                            lp1_q[5:3], lp1_q[8], 1'b0};",
+        scripts: &["mode3_a", "mode4_a"],
+    },
+    Fault {
+        name: "direct colour reaches the sixteen-colour layer",
+        find: "dmain_q    <= m_direct && (front_main == 3'd0);",
+        replace: "dmain_q    <= m_direct && (front_main[2:1] == 2'd0);",
+        scripts: &["mode3_a", "mode3_b"],
+    },
+    Fault {
+        name: "the sub screen is never a direct colour",
+        find: "dsub_q     <= m_direct && (front_sub == 3'd0);",
+        replace: "dsub_q     <= 1'b0;",
+        scripts: &["mode3_b", "mode7_b"],
+    },
+    Fault {
+        name: "mode 7's products keep their low six bits",
+        find: "wire [27:0] m7_cut = (st_q == 4'd5) ? 28'hFFFFFFF : 28'hFFFFFC0;",
+        replace: "wire [27:0] m7_cut = 28'hFFFFFFF;",
+        scripts: &["mode7_a", "mode7_b"],
+    },
+    Fault {
+        name: "mode 7 takes the whole of HOFS - CX, unclipped",
+        find: "wire [10:0] m7_ch = {m7_dh[13], m7_dh[9:0]};",
+        replace: "wire [10:0] m7_ch = m7_dh[10:0];",
+        scripts: &["mode7_a", "mode7_b"],
+    },
+    Fault {
+        name: "mode 7's centre is not added back",
+        find: "m7ay_q  <= {{7{m7y_q[12]}}, m7y_q, 8'd0};",
+        replace: "m7ay_q  <= 28'd0;",
+        scripts: &["mode7_a", "mode7_b"],
+    },
+    Fault {
+        name: "mode 7's D is its C",
+        find: "                        m7opy_q <= m7d_q;",
+        replace: "                        m7opy_q <= m7c_q;",
+        scripts: &["mode7_a", "mode7_b"],
+    },
+    Fault {
+        name: "mode 7 does not flip across",
+        find: "wire [7:0]  m7_sx = x_q ^ {8{m7sel_q[0]}};",
+        replace: "wire [7:0]  m7_sx = x_q;",
+        scripts: &["mode7_a", "mode7_b"],
+    },
+    Fault {
+        name: "mode 7 does not flip down",
+        find: "wire [7:0]  m7_sy = m7_line[7:0] ^ {8{m7sel_q[1]}};",
+        replace: "wire [7:0]  m7_sy = m7_line[7:0];",
+        scripts: &["mode7_a", "mode7_b"],
+    },
+    Fault {
+        name: "mode 7 always wraps at the map's edge",
+        find: "wire        m7_off = (m7ax_q[27:18] != 10'd0) || (m7ay_q[27:18] != 10'd0);",
+        replace: "wire        m7_off = 1'b0;",
+        scripts: &["mode7_a", "mode7_b"],
+    },
+    Fault {
+        name: "outside mode 7's map is tile 0 when it should be nothing",
+        find: "K_M7CHR: col1_q   <= (m7_off && (m7sel_q[3:2] == 2'd2)) ? 8'd0 : vq_hi;",
+        replace: "K_M7CHR: col1_q   <= vq_hi;",
+        scripts: &["mode7_a", "mode7_b"],
+    },
+    Fault {
+        name: "outside mode 7's map is the map when it should be tile 0",
+        find: "K_M7MAP: m7tile_q <= (m7_off && (m7sel_q[3:2] == 2'd3)) ? 8'd0 : vq_lo;",
+        replace: "K_M7MAP: m7tile_q <= vq_lo;",
+        scripts: &["mode7_a", "mode7_b"],
+    },
+    Fault {
+        name: "mode 7's BG2 is there without EXTBG",
+        find: "wire has2  = has1 && (!seven || extbg_q);",
+        replace: "wire has2  = has1;",
+        scripts: &["mode7_a", "mode7_b"],
+    },
+    Fault {
+        name: "mode 7's BG2 keeps the byte's top bit in its colour",
+        find: ": seven ? {1'b0, lp2_q[6:0]}",
+        replace: ": seven ? {lp2_q[10], lp2_q[6:0]}",
+        scripts: &["mode7_a", "mode7_b"],
+    },
+    Fault {
+        name: "mode 7's low BG2 pixels are in front of BG1",
+        find: "                         : on[0]                    ? 3'd0\n                         : on[4]                    ? L_OBJ\n                         : on[1]                    ? 3'd1\n                         :                            L_BACK;\n            else if (top3",
+        replace: "                         : on[1]                    ? 3'd1\n                         : on[0]                    ? 3'd0\n                         : on[4]                    ? L_OBJ\n                         :                            L_BACK;\n            else if (top3",
+        scripts: &["mode7_a", "mode7_b"],
+    },
+    Fault {
+        name: "$210D does not reach mode 7's scroll",
+        find: "                        if (b_addr == 6'h0D)\n                            m7hofs_q <= {b_din[4:0], m7old_q};\n",
+        replace: "",
+        scripts: &["mode7_a", "mode7_b"],
+    },
+    Fault {
+        name: "mosaic blocks are one dot too wide",
+        find: "mosx_q  <= ((x_n[7:0] == 8'd0) || (mosx_q == mosaic_q[7:4])) ? 4'd0",
+        replace: "mosx_q  <= ((x_n[7:0] == 8'd0) || (mosx_q == mosaic_q[7:4] + 4'd1)) ? 4'd0",
+        scripts: &["mosaic_a", "mosaic_b"],
+    },
+    Fault {
+        name: "a new mosaic size cuts the block of lines short",
+        find: "if ((v_n == 9'd1) || (mosv_q == mossz_q)) begin",
+        replace: "if ((v_n == 9'd1) || (mosv_q >= mosaic_q[7:4])) begin",
+        scripts: &["mosaic_a", "mosaic_b"],
+    },
+    Fault {
+        name: "mosaic repeats dots but not lines",
+        find: "wire [8:0]  o_line  = v_q - {5'd0, mosaic_q[out_layer] ? mosv_q : 4'd0};",
+        replace: "wire [8:0]  o_line  = v_q;",
+        scripts: &["mosaic_a", "mosaic_b"],
+    },
+    Fault {
+        name: "BG2's mosaic follows BG1's bit",
+        find: "lp2_q    <= (mosaic_q[1] && mos_keep) ? lp2_q : fresh2;",
+        replace: "lp2_q    <= (mosaic_q[0] && mos_keep) ? lp2_q : fresh2;",
+        scripts: &["mosaic_a", "mosaic_b", "mode7_b"],
+    },
+    Fault {
+        name: "mode 7 has no mosaic down the screen",
+        find: "wire [8:0]  m7_line = v_q - {5'd0, mosaic_q[0] ? mosv_q : 4'd0};",
+        replace: "wire [8:0]  m7_line = v_q;",
+        scripts: &["mode7_b"],
+    },
+    Fault {
+        name: "sprites are caught in the mosaic",
+        find: "                lpo_q    <= obj_q;",
+        replace: "                lpo_q    <= (mosaic_q[0] && mos_keep) ? lpo_q : obj_q;",
+        scripts: &["mosaic_b", "mode4_b"],
     },
 ];
 

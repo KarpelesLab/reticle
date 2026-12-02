@@ -14,12 +14,14 @@
 //   NOT ALL OF IT IS HERE YET. What is: the raster counters and blanking
 //   flags, the whole register port with its three memories, the
 //   multiplier, the counter latches, the two open-bus latches, the
-//   backgrounds of modes 0 and 1, sprites with their two limits and
-//   flags, the two windows, the main and sub screens and colour math.
-//   What is not: mosaic, modes 2 to 7, hi-res and interlaced drawing
-//   (sprites included). In a mode that is not here the frame is sprites
-//   over the backdrop colour, `hires` stays low, and the registers of a
-//   function that is not here are not stored.
+//   backgrounds of modes 0 to 4 and 7 (offset-per-tile, 256 colours,
+//   direct colour, the mode 7 matrix and EXTBG), mosaic, sprites with
+//   their two limits and flags, the two windows, the main and sub
+//   screens and colour math. What is not: modes 5 and 6, which are the
+//   512-dot ones, pseudo-hi-res, and interlaced drawing (sprites
+//   included). In mode 5 or 6 the frame is sprites over the backdrop
+//   colour, `hires` stays low, and the registers of a function that is
+//   not here are not stored.
 //
 //   The raster. One dot per `dot_en`; `h` counts 0-339 and `v` 0-261
 //   (0-311 with PAL set). The counters start at 0, 0.
@@ -51,30 +53,37 @@
 //   more. With PAL and interlace, line 311 of field 1 has 341 dots.
 //
 //   Clocking. `clk` is the system clock and `dot_en` an enable on it.
-//   **A pixel takes fifteen clocks to make**, so `dot_en` pulses must be
-//   at least sixteen clocks apart — which the console's clock plan gives
-//   exactly (four system clocks to the master clock, four master clocks
-//   to the dot). `pix_valid` is high for one clock, fifteen clocks after
-//   the `dot_en` of its dot. The sprite reader counts on the same
-//   sixteen: its worst line is 600 clocks' work in the 1328 between dot
-//   278 and dot 22.
+//   `dot_en` pulses must be **at least sixteen clocks apart** — which the
+//   console's clock plan gives exactly (four system clocks to the master
+//   clock, four master clocks to the dot). A dot reads VRAM and decides
+//   its pixel in its own fifteen clocks; the colour is then looked up,
+//   mixed and dimmed in four more, alongside the next dot's reads.
+//   `pix_valid` is high for one clock, **twenty clocks after the
+//   `dot_en` of its dot**, with `pix_x` and `pix_y` its own. The sprite
+//   reader counts on the same sixteen: its worst line is 600 clocks'
+//   work in the 1328 between dot 278 and dot 22.
 //
 //   The pixel. Nothing of the backgrounds is remembered from one dot to
-//   the next: each dot reads the tile map entry of every layer and then
-//   the character rows they name, eight words in all, from where the
-//   scroll registers put that dot *now*. A register written between two
-//   dots is in force from the second. The part itself fetches a tile
-//   ahead and shifts it out, so on the part a mid-line write lands some
-//   dots later than here; a write made in the horizontal blank, which is
-//   where a program and HDMA make them, is the same in both.
+//   the next (mosaic apart): each dot reads the tile map entry of every
+//   layer and then the character rows they name, from where the scroll
+//   registers put that dot *now*. A register written between two dots —
+//   sixteen clocks or more after the first's `dot_en` — is in force from
+//   the second. The part itself fetches a tile ahead and shifts it out,
+//   so on the part a mid-line write lands some dots later than here; a
+//   write made in the horizontal blank, which is where a program and
+//   HDMA make them, is the same in both.
 //
-//     clocks 1-8     one VRAM address a clock: the maps, then the
-//                    character rows
-//     clocks 3-10    the words come back, two clocks behind
-//     clock 11       windows; the front-most opaque layer of the main
-//                    screen and of the sub screen each name a colour
-//     clocks 12-14   CGRAM answers twice; colour math; master brightness
-//     clock 15       `pix_valid`
+//     clocks 1-11    one VRAM address a clock at the most, in an order
+//                    that depends on the mode: BG3's offset entries, the
+//                    maps, the character rows; or mode 7's four products
+//                    a coordinate, then its map byte, then its pixel
+//     clocks 3-13    the words come back, two clocks behind
+//     clock 14       each layer's pixel is kept, or with mosaic the one
+//                    its block began with is; the windows
+//     clock 15       the front-most opaque layer of the main screen and
+//                    of the sub screen each name a colour
+//     clocks 16-19   CGRAM answers twice; colour math; master brightness
+//     clock 20       `pix_valid`
 //
 //   Front to back [ANO], with H a tile whose priority bit is set and Sn
 //   a sprite pixel of priority n:
@@ -84,6 +93,13 @@
 //     mode 1     S3 1H 2H S2 1L 2L S1 3H S0 3L
 //                colour 16*pal + c (BG3: 4*pal + c)
 //                with $2105 bit 3, 3H goes to the front
+//     modes 2-4  S3 1H S2 2H S1 1L S0 2L
+//                BG1 of 16 colours in mode 2 and 256 in modes 3 and 4,
+//                where the colour is c alone; BG2 of 16, 16 and 4
+//     mode 7     S3 S2 2H S1 1 S0 2L
+//                BG1's colour is the byte; BG2 is there with EXTBG
+//                ($2133 bit 6) and is the same byte: its low seven bits
+//                the colour, its top bit the priority
 //     sprites    colour 128 + 16*pal + c
 //
 //   Colour 0 of a tile is transparent and CGRAM entry 0 is behind
@@ -92,6 +108,52 @@
 //   (N + 1) / 16, and N = 0 is black [FS]; the result is kept to five
 //   bits, which is this block's choice — the part does it in its
 //   converter.
+//
+//   Direct colour ($2130 bit 0) [FS "Direct Color Mode"]. A 256-colour
+//   BG1 pixel — modes 3, 4 and 7 — is not looked up but is itself the
+//   colour: BBGGGRRR, with the tile's three palette bits as one more bit
+//   of each, to BBb00 GGGg0 RRRr0. Mode 7 has no palette bits. Colour 0
+//   is still transparent. This holds on the sub screen too.
+//
+//   Offset per tile, modes 2 and 4 [ANO "Backgrounds"]. Number a layer's
+//   tiles across the screen from 0 as its own fine scroll cuts them.
+//   Tile 0 is scrolled as usual. Tile n takes the (n-1)-th entry along
+//   the top of BG3's map — at BG3's own scroll, less its low three bits
+//   across — and if that entry's bit for the layer is set (bit 13 for
+//   BG1, 14 for BG2) the entry's low ten bits stand in for the layer's
+//   scroll register: across, where the layer's own low three bits are
+//   kept; or down. In mode 2 the entry for down is the one a tile row
+//   below the entry for across. In mode 4 there is one entry and its
+//   bit 15 says which it is. BG3's tile size counts: with 16 x 16 tiles
+//   one entry serves two tiles of the layer, and the row below is the
+//   same row.
+//
+//   Mode 7 [ANO $211F, FS "SNES PPU Rotation/Scaling"]. One layer whose
+//   map is 128 x 128 bytes in the low bytes of VRAM's first 16 K words
+//   and whose 256 characters are 64 pixels each in the high bytes. For
+//   screen x on line y, with A to D the signed sixteen-bit matrix, CX
+//   and CY the centre and H and V the scroll (thirteen bits, signed):
+//
+//     X = (A*clip(H-CX) & ~63) + (B*y & ~63) + (B*clip(V-CY) & ~63)
+//         + (CX << 8) + A*x
+//     Y = (C*clip(H-CX) & ~63) + (D*y & ~63) + (D*clip(V-CY) & ~63)
+//         + (CY << 8) + C*x
+//
+//   where clip keeps ten bits and the sign, and x and y are turned over
+//   (XOR 255) by $211A's flips. Bits 17-8 of each are the pixel in a
+//   1024 x 1024 field. Beyond it, by $211A bits 7-6: the field repeats,
+//   or the pixel is transparent, or it comes from character 0. The sums
+//   are kept whole, in 28 bits; whether the part keeps as many is not
+//   said by either document.
+//
+//   Mosaic ($2106) [FS, ANO]. Blocks of N x N dots from the left edge
+//   and from line 1; in a layer that has it, every dot of a block shows
+//   the block's first dot of its first line. Across, the layer's pixel
+//   is simply kept for N dots — before windows and priority, so a block
+//   can be partly hidden. Down, the line the layer is read at stays the
+//   block's first; a block that has begun is finished at the size it
+//   began with [FS]. In mode 7 BG2 goes down by BG1's bit and across by
+//   its own [ANO]. Sprites have none.
 //
 //   Sprites [FS "SNES PPU Sprites", ANO "Sprites"]. 128 of them in OAM:
 //   x (nine bits, signed), y, a tile number that is a row and a column
@@ -151,23 +213,28 @@
 //     $2104       w   OAM data: a low byte is held until its high byte
 //                     arrives; the 32 high-table bytes store at once
 //     $2105       w   mode, BG3 priority, 16 x 16 tiles per layer
+//     $2106       w   mosaic size, and which layers
 //     $2107-A     w   map base and size per layer
 //     $210B/C     w   character base per layer
 //     $210D-14    w   scroll, write-twice through one shared latch
 //     $2115       w   VRAM step (1, 32, 128), stepping byte, translation
 //     $2116/7     w   VRAM word address; either write prefetches
 //     $2118/9     w   VRAM data
-//     $211B/C     w   the multiplier's operands (mode 7's A and B)
+//     $211A       w   mode 7: flips, and what lies outside the map
+//     $211B-20    w   mode 7: A, B, C, D, centre X and Y, write-twice
+//                     through one latch shared with $210D/E, which are
+//                     mode 7's scroll as well as BG1's
 //     $2121/2     w   CGRAM address and data
 //     $2123-5     w   windows used and inverted, per layer
 //     $2126-9     w   window edges
 //     $212A/B     w   window combining logic, per layer
 //     $212C/D     w   main and sub screen layers
 //     $212E/F     w   layers the windows remove from main and sub
-//     $2130       w   clip to black, prevent math, sub screen or fixed
+//     $2130       w   clip to black, prevent math, sub screen or fixed,
+//                     direct colour
 //     $2131       w   subtract, halve, math per layer
 //     $2132       w   the fixed colour, a channel or more at a time
-//     $2133       w   overscan, interlace
+//     $2133       w   EXTBG, overscan, interlace
 //     $2134-6     r   signed product of $211B (16 bits) and the last
 //                     byte written to $211C
 //     $2137       r   strobe: latch the counters, if `wrio7` is high
@@ -198,6 +265,15 @@
 // What it does not do, beyond what is not built yet
 //   - The fetch pipeline's delay, as above: a register written in the
 //     middle of a line takes effect at the next dot.
+//   - Offset per tile is read as [ANO]'s prose has it, by tiles. The
+//     formula beside that prose ("hopefully these calculations are
+//     right") rounds the screen position instead and differs from it
+//     when the layer's fine scroll is not zero.
+//   - $2134-6 are always A times the high byte of B. On the part they
+//     show the matrix products while mode 7 is drawn [FS].
+//   - The mosaic's lines are counted at dot 0 of each line and from
+//     line 1. [ANO] has the count restart when $2106 is written, and is
+//     not sure of it; [FS] does not know the dot.
 //   - Sprites are looked at on the dots [FS] gives for the range flag,
 //     but when the part reads their tiles is not known to it or to
 //     [ANO]; dot 278 is this block's choice, and $2101, OAM or VRAM
@@ -271,6 +347,17 @@ module ppu5c77 #(
     reg [7:0]  obsel_q;
     reg        oamrot_q;                // $2103 bit 7
     reg [7:0]  bgmode_q;
+    reg [7:0]  mosaic_q;                // size[3:0], BG4-BG1
+    reg [3:0]  m7sel_q;                 // outside the map[1:0], flip down, flip across
+    reg [7:0]  m7blo_q;
+    reg [15:0] m7c_q;
+    reg [15:0] m7d_q;
+    reg [12:0] m7x_q;
+    reg [12:0] m7y_q;
+    reg [12:0] m7hofs_q;
+    reg [12:0] m7vofs_q;
+    reg        extbg_q;                 // $2133 bit 6
+    reg        direct_q;                // $2130 bit 0
     reg [27:0] bgsc_q;                  // per layer: base[4:0], size[1:0]
     reg [11:0] nba_q;                   // per layer: character base, 3 bits
     reg [43:0] hofs_q;                  // per layer: 11 bits (see header)
@@ -370,74 +457,165 @@ module ppu5c77 #(
     // ------------------------------------------------------------------
     // The pixel engine's clock counter and position.
     // ------------------------------------------------------------------
-    reg [3:0] st_q;                     // 0 idle, 1-15 the clocks of a pixel
+    reg [3:0] st_q;                     // 0 idle, 1-15 the clocks of a dot
     reg [7:0] x_q;
     reg [7:0] y_q;                      // v - 1
     reg       black_q;                  // forced blank when the dot began
 
-    assign pix_x = {1'b0, x_q};
-    assign pix_y = {1'b0, y_q};
-
     wire [8:0] x_n = h_n - 9'd22;
     wire [8:0] y_n = v_q - 9'd1;
 
-    // What each of the eight fetches of a dot is, by mode: valid, a
-    // character row and not a map entry, the layer, the plane pair.
-    function [4:0] slot_of;
+    // Mosaic: where this line is in its block of lines, the size that
+    // block began with, and where this dot is in its block of dots.
+    reg [3:0] mosv_q;
+    reg [3:0] mossz_q;
+    reg [3:0] mosx_q;
+
+    // What goes out to VRAM on each clock of a dot, by mode: valid, what
+    // it is, the layer it is for, the plane pair.
+    localparam [2:0] K_MAP   = 3'd0,    // a tile map entry
+                     K_CHR   = 3'd1,    // a row of two planes of a character
+                     K_OPTH  = 3'd2,    // BG3's entry for a tile's scroll across
+                     K_OPTV  = 3'd3,    // ... and down
+                     K_OPT   = 3'd4,    // mode 4: one entry that is either
+                     K_M7MAP = 3'd5,
+                     K_M7CHR = 3'd6;
+
+    // An entry must be three clocks behind the one it depends on: the
+    // word is back two clocks after its address and registered on the
+    // third.
+    function [7:0] slot_of;
         input [2:0] mode;
-        input [2:0] slot;
+        input [3:0] st;
         begin
-            slot_of = 5'b0_0_00_0;
-            if (mode == 3'd0)
-                slot_of = {1'b1, slot[2], slot[1:0], 1'b0};
-            else if (mode == 3'd1)
-                case (slot)
-                    3'd0: slot_of = 5'b1_0_00_0;
-                    3'd1: slot_of = 5'b1_0_01_0;
-                    3'd2: slot_of = 5'b1_0_10_0;
-                    3'd3: slot_of = 5'b1_1_00_0;
-                    3'd4: slot_of = 5'b1_1_00_1;
-                    3'd5: slot_of = 5'b1_1_01_0;
-                    3'd6: slot_of = 5'b1_1_01_1;
-                    default: slot_of = 5'b1_1_10_0;
-                endcase
+            slot_of = 8'd0;
+            case ({mode, st})
+                {3'd0, 4'd1}:  slot_of = {1'b1, K_MAP, 2'd0, 2'd0};
+                {3'd0, 4'd2}:  slot_of = {1'b1, K_MAP, 2'd1, 2'd0};
+                {3'd0, 4'd3}:  slot_of = {1'b1, K_MAP, 2'd2, 2'd0};
+                {3'd0, 4'd4}:  slot_of = {1'b1, K_MAP, 2'd3, 2'd0};
+                {3'd0, 4'd5}:  slot_of = {1'b1, K_CHR, 2'd0, 2'd0};
+                {3'd0, 4'd6}:  slot_of = {1'b1, K_CHR, 2'd1, 2'd0};
+                {3'd0, 4'd7}:  slot_of = {1'b1, K_CHR, 2'd2, 2'd0};
+                {3'd0, 4'd8}:  slot_of = {1'b1, K_CHR, 2'd3, 2'd0};
+
+                {3'd1, 4'd1}:  slot_of = {1'b1, K_MAP, 2'd0, 2'd0};
+                {3'd1, 4'd2}:  slot_of = {1'b1, K_MAP, 2'd1, 2'd0};
+                {3'd1, 4'd3}:  slot_of = {1'b1, K_MAP, 2'd2, 2'd0};
+                {3'd1, 4'd4}:  slot_of = {1'b1, K_CHR, 2'd0, 2'd0};
+                {3'd1, 4'd5}:  slot_of = {1'b1, K_CHR, 2'd0, 2'd1};
+                {3'd1, 4'd6}:  slot_of = {1'b1, K_CHR, 2'd1, 2'd0};
+                {3'd1, 4'd7}:  slot_of = {1'b1, K_CHR, 2'd1, 2'd1};
+                {3'd1, 4'd8}:  slot_of = {1'b1, K_CHR, 2'd2, 2'd0};
+
+                {3'd2, 4'd1}:  slot_of = {1'b1, K_OPTH, 2'd0, 2'd0};
+                {3'd2, 4'd2}:  slot_of = {1'b1, K_OPTV, 2'd0, 2'd0};
+                {3'd2, 4'd3}:  slot_of = {1'b1, K_OPTH, 2'd1, 2'd0};
+                {3'd2, 4'd4}:  slot_of = {1'b1, K_OPTV, 2'd1, 2'd0};
+                {3'd2, 4'd5}:  slot_of = {1'b1, K_MAP, 2'd0, 2'd0};
+                {3'd2, 4'd7}:  slot_of = {1'b1, K_MAP, 2'd1, 2'd0};
+                {3'd2, 4'd8}:  slot_of = {1'b1, K_CHR, 2'd0, 2'd0};
+                {3'd2, 4'd9}:  slot_of = {1'b1, K_CHR, 2'd0, 2'd1};
+                {3'd2, 4'd10}: slot_of = {1'b1, K_CHR, 2'd1, 2'd0};
+                {3'd2, 4'd11}: slot_of = {1'b1, K_CHR, 2'd1, 2'd1};
+
+                {3'd3, 4'd1}:  slot_of = {1'b1, K_MAP, 2'd0, 2'd0};
+                {3'd3, 4'd2}:  slot_of = {1'b1, K_MAP, 2'd1, 2'd0};
+                {3'd3, 4'd4}:  slot_of = {1'b1, K_CHR, 2'd0, 2'd0};
+                {3'd3, 4'd5}:  slot_of = {1'b1, K_CHR, 2'd0, 2'd1};
+                {3'd3, 4'd6}:  slot_of = {1'b1, K_CHR, 2'd0, 2'd2};
+                {3'd3, 4'd7}:  slot_of = {1'b1, K_CHR, 2'd0, 2'd3};
+                {3'd3, 4'd8}:  slot_of = {1'b1, K_CHR, 2'd1, 2'd0};
+                {3'd3, 4'd9}:  slot_of = {1'b1, K_CHR, 2'd1, 2'd1};
+
+                {3'd4, 4'd1}:  slot_of = {1'b1, K_OPT, 2'd0, 2'd0};
+                {3'd4, 4'd2}:  slot_of = {1'b1, K_OPT, 2'd1, 2'd0};
+                {3'd4, 4'd4}:  slot_of = {1'b1, K_MAP, 2'd0, 2'd0};
+                {3'd4, 4'd5}:  slot_of = {1'b1, K_MAP, 2'd1, 2'd0};
+                {3'd4, 4'd7}:  slot_of = {1'b1, K_CHR, 2'd0, 2'd0};
+                {3'd4, 4'd8}:  slot_of = {1'b1, K_CHR, 2'd0, 2'd1};
+                {3'd4, 4'd9}:  slot_of = {1'b1, K_CHR, 2'd0, 2'd2};
+                {3'd4, 4'd10}: slot_of = {1'b1, K_CHR, 2'd0, 2'd3};
+                {3'd4, 4'd11}: slot_of = {1'b1, K_CHR, 2'd1, 2'd0};
+
+                {3'd7, 4'd6}:  slot_of = {1'b1, K_M7MAP, 2'd0, 2'd0};
+                {3'd7, 4'd9}:  slot_of = {1'b1, K_M7CHR, 2'd0, 2'd0};
+                default: ;
+            endcase
+        end
+    endfunction
+
+    // Bits per pixel of a layer, as a count of plane pairs less one.
+    function [1:0] depth_of;
+        input [2:0] mode;
+        input [1:0] layer;
+        begin
+            depth_of = 2'd0;
+            if (layer == 2'd0)
+                depth_of = (mode == 3'd0) ? 2'd0
+                         : ((mode == 3'd3) || (mode == 3'd4)) ? 2'd3 : 2'd1;
+            else if (layer == 2'd1)
+                depth_of = ((mode == 3'd0) || (mode == 3'd4)) ? 2'd0 : 2'd1;
         end
     endfunction
 
     wire [2:0] mode = bgmode_q[2:0];
 
-    // The fetch going out this clock (clocks 1-8) ...
-    wire [3:0] st_m1 = st_q - 4'd1;
-    wire [4:0] out_slot  = slot_of(mode, st_m1[2:0]);
-    wire       out_go    = (st_q >= 4'd1) && (st_q <= 4'd8) && out_slot[4] && !black_q;
-    wire       out_chr   = out_slot[3];
-    wire [1:0] out_layer = out_slot[2:1];
-    wire       out_pair  = out_slot[0];
-    // ... and the one coming back (clocks 3-10).
-    wire [3:0] st_m3 = st_q - 4'd3;
-    wire [4:0] in_slot  = slot_of(mode, st_m3[2:0]);
-    wire       in_go    = (st_q >= 4'd3) && (st_q <= 4'd10) && in_slot[4] && !black_q;
-    wire       in_chr   = in_slot[3];
-    wire [1:0] in_layer = in_slot[2:1];
-    wire       in_pair  = in_slot[0];
+    // The fetch going out this clock, and the one coming back, two
+    // clocks behind. Both are looked up a clock ahead and registered:
+    // the table is the head of the longest path in the block otherwise.
+    reg  [7:0] out_slot;
+    reg  [7:0] in_slot;
+    wire [3:0] st_next   = pixel_dot ? 4'd1 : (st_q == 4'd0) ? 4'd0 : st_q + 4'd1;
+    wire       out_go    = out_slot[7] && !black_q;
+    wire [2:0] out_kind  = out_slot[6:4];
+    wire [1:0] out_layer = out_slot[3:2];
+    wire [1:0] out_pair  = out_slot[1:0];
+    wire       in_go    = in_slot[7] && !black_q;
+    wire [2:0] in_kind  = in_slot[6:4];
+    wire [1:0] in_layer = in_slot[3:2];
+    wire [1:0] in_pair  = in_slot[1:0];
 
     reg [63:0] map_q;                   // per layer: the map entry
-    reg [3:0]  col1_q;
+    reg [7:0]  col1_q;
     reg [3:0]  col2_q;
     reg [1:0]  col3_q;
     reg [1:0]  col4_q;
+    reg [15:0] opth_q;                  // BG1, BG2: apply, scroll across [9:3]
+    reg [21:0] optv_q;                  // BG1, BG2: apply, scroll down [9:0]
 
-    // Where this dot falls in the outgoing fetch's layer.
-    wire [9:0]  o_hofs = hofs_q[11 * out_layer +: 10];
-    wire [9:0]  o_vofs = vofs_q[10 * out_layer +: 10];
-    wire [6:0]  o_sc   = bgsc_q[7 * out_layer +: 7];
+    // Offset per tile [ANO "Mode 2"]. Number the tiles across the screen
+    // from 0 as the layer's own fine scroll cuts them; every tile but
+    // tile 0 may take its scroll from BG3's map, tile n from the (n-1)-th
+    // entry along the top of BG3. So two layers scrolled differently may
+    // want different entries on the same dot, and each has its own.
+    wire        o_opt   = (out_kind == K_OPTH) || (out_kind == K_OPTV) || (out_kind == K_OPT);
+    wire [1:0]  o_geo   = o_opt ? 2'd2 : out_layer;         // whose map
+    wire [9:0]  o_hofs  = hofs_q[11 * out_layer +: 10];
+    wire [9:0]  o_vofs  = vofs_q[10 * out_layer +: 10];
+    wire [8:0]  o_sum   = {1'b0, x_q} + {6'd0, o_hofs[2:0]};  // [8:3]: the tile across
+    wire        o_uses  = ((mode == 3'd2) || (mode == 3'd4)) && !out_layer[1];
+    wire [7:0]  o_oh    = opth_q[8 * out_layer[0] +: 8];
+    wire [10:0] o_ov    = optv_q[11 * out_layer[0] +: 11];
+    wire [6:0]  o_coarse = (o_uses && o_oh[7]) ? o_oh[6:0] : o_hofs[9:3];
+    wire [9:0]  o_down   = (o_uses && o_ov[10]) ? o_ov[9:0] : o_vofs;
+    // Vertical mosaic: every line of a block is its first line.
+    wire [8:0]  o_line  = v_q - {5'd0, mosaic_q[out_layer] ? mosv_q : 4'd0};
+    wire [9:0]  bg_px   = {1'b0, o_sum} + {o_coarse, 3'b000};
+    wire [9:0]  bg_py   = {1'b0, o_line} + o_down;
+
+    wire [5:0]  o_before = o_sum[8:3] - 6'd1;
+    wire [9:0]  opt_px   = {1'b0, o_before, 3'b000} + {hofs_q[31:25], 3'b000};
+    wire [9:0]  opt_py   = vofs_q[29:20] + ((out_kind == K_OPTV) ? 10'd8 : 10'd0);
+
+    wire [6:0]  o_sc   = bgsc_q[7 * o_geo +: 7];
     wire [2:0]  o_nba  = nba_q[3 * out_layer +: 3];
     wire [15:0] o_map  = map_q[16 * out_layer +: 16];
-    wire        o_big  = bgmode_q[4 + out_layer];
-    wire        o_deep = (mode == 3'd1) && !out_layer[1];   // 16 colours
+    wire        o_big  = bgmode_q[4 + o_geo];
+    wire [1:0]  o_depth = depth_of(mode, out_layer);
 
-    wire [9:0] o_px = {2'b00, x_q} + o_hofs;
-    wire [9:0] o_py = {1'b0, v_q} + o_vofs;
+    wire [9:0] o_px = o_opt ? opt_px : bg_px;
+    wire [9:0] o_py = o_opt ? opt_py : bg_py;
     wire [5:0] o_tx = o_big ? o_px[9:4] : o_px[8:3];
     wire [5:0] o_ty = o_big ? o_py[9:4] : o_py[8:3];
     // Which of the map's screens: one, two side by side, two stacked, four.
@@ -454,17 +632,64 @@ module ppu5c77 #(
     wire       o_lower = o_big && (o_py[3] ^ o_map[15]);
     wire [9:0] o_char  = o_map[9:0] + {5'd0, o_lower, 3'd0, o_right};
     wire [2:0] o_row   = o_py[2:0] ^ {3{o_map[15]}};
-    wire [14:0] o_chr_offset = o_deep ? {1'b0, o_char, out_pair, o_row}
-                                      : {2'b00, o_char, o_row};
+    wire [14:0] o_chr_offset = (o_depth == 2'd3) ? {o_char, out_pair, o_row}
+                             : (o_depth == 2'd1) ? {1'b0, o_char, out_pair[0], o_row}
+                             :                     {2'b00, o_char, o_row};
     wire [14:0] o_chr_addr = {o_nba, 12'd0} + o_chr_offset;
 
-    wire [14:0] fetch_addr = out_chr ? o_chr_addr : o_map_addr;
-
-    // The pixel's bit in a returning character row.
+    // The returning word.
+    wire [15:0] vq_word = {vq_hi, vq_lo};
     wire [9:0]  i_hofs = hofs_q[11 * in_layer +: 10];
     wire [15:0] i_map  = map_q[16 * in_layer +: 16];
     wire [2:0]  i_px   = x_q[2:0] + i_hofs[2:0];
     wire [2:0]  i_bit  = i_px ^ {3{!i_map[14]}};
+    wire [1:0]  i_two  = {vq_hi[i_bit], vq_lo[i_bit]};
+    // A BG3 entry applies to this layer's tile unless the tile is the
+    // first across, and if its bit for the layer is set.
+    wire [8:0]  i_sum  = {1'b0, x_q} + {6'd0, i_hofs[2:0]};
+    wire        i_takes = (i_sum[8:3] != 6'd0) && (in_layer[0] ? vq_hi[6] : vq_hi[5]);
+
+    // ------------------------------------------------------------------
+    // Mode 7 [ANO $211F, FS "SNES PPU Rotation/Scaling"]: where in a
+    // 1024 x 1024 field this dot falls, with eight bits of fraction.
+    //
+    //   X = (A*clip(HOFS-CX) & ~63) + (B*y & ~63) + (B*clip(VOFS-CY) & ~63)
+    //       + (CX << 8) + A*x
+    //
+    // and Y the same with C and D. Four products each, one a clock on
+    // one multiplier each, made anew for every dot.
+    // ------------------------------------------------------------------
+    reg signed [15:0] m7opx_q;
+    reg signed [15:0] m7opy_q;
+    reg signed [10:0] m7opb_q;
+    reg signed [26:0] m7px_q;
+    reg signed [26:0] m7py_q;
+    reg [27:0] m7ax_q;
+    reg [27:0] m7ay_q;
+    reg [7:0]  m7tile_q;
+
+    wire [15:0] m7b = {m7bhi_q, m7blo_q};
+    wire [13:0] m7_dh = {m7hofs_q[12], m7hofs_q} - {m7x_q[12], m7x_q};
+    wire [13:0] m7_dv = {m7vofs_q[12], m7vofs_q} - {m7y_q[12], m7y_q};
+    // "clip": ten bits and the sign.
+    wire [10:0] m7_ch = {m7_dh[13], m7_dh[9:0]};
+    wire [10:0] m7_cv = {m7_dv[13], m7_dv[9:0]};
+    wire [8:0]  m7_line = v_q - {5'd0, mosaic_q[0] ? mosv_q : 4'd0};
+    wire [7:0]  m7_sy = m7_line[7:0] ^ {8{m7sel_q[1]}};
+    wire [7:0]  m7_sx = x_q ^ {8{m7sel_q[0]}};
+
+    wire [27:0] m7_tx = {m7px_q[26], m7px_q};
+    wire [27:0] m7_ty = {m7py_q[26], m7py_q};
+    wire [27:0] m7_cut = (st_q == 4'd5) ? 28'hFFFFFFF : 28'hFFFFFC0;
+    // Bits 17-8 are the pixel; anything above is off the map.
+    wire        m7_off = (m7ax_q[27:18] != 10'd0) || (m7ay_q[27:18] != 10'd0);
+    wire [14:0] m7_map_addr = {1'b0, m7ay_q[17:11], m7ax_q[17:11]};
+    wire [14:0] m7_chr_addr = {1'b0, m7tile_q, m7ay_q[10:8], m7ax_q[10:8]};
+
+    wire [14:0] fetch_addr = (out_kind == K_M7MAP) ? m7_map_addr
+                           : (out_kind == K_M7CHR) ? m7_chr_addr
+                           : (out_kind == K_CHR)   ? o_chr_addr
+                           :                         o_map_addr;
 
     // ------------------------------------------------------------------
     // VRAM: two byte memories on one address.
@@ -666,7 +891,7 @@ module ppu5c77 #(
     reg [8:0] objbuf [0:255];
     reg [8:0] obj_q;
 
-    wire       ob_clear = (st_q == 4'd12);
+    wire       ob_clear = (st_q == 4'd14);
     wire       ob_we    = ob_clear
                        || ((fs_q == F_PIX) && (f_col != 4'd0) && (f_dot[9:8] == 2'b00));
     wire [7:0] ob_wa    = ob_clear ? x_q : f_dot[7:0];
@@ -687,9 +912,10 @@ module ppu5c77 #(
     reg [7:0]  subidx_q;                // the sub screen's
 
     wire       cg_we    = b_wr && (b_addr == 6'h22) && cgaddr_q[0];
-    wire [7:0] cg_raddr = (st_q == 4'd12) ? cgidx_q
-                        : (st_q == 4'd13) ? subidx_q
-                        :                   cgaddr_q[8:1];
+    reg  [2:0] tl_q;                    // 0 idle, 1-4 the clocks after a dot's fifteen
+    wire [7:0] cg_raddr = (tl_q == 3'd1) ? cgidx_q
+                        : (tl_q == 3'd2) ? subidx_q
+                        :                  cgaddr_q[8:1];
 
     always @(posedge clk) begin
         if (cg_we)
@@ -799,35 +1025,82 @@ module ppu5c77 #(
                          area(wsel_q[3:0],   wlog_q[1:0],   in_w1, in_w2)};
 
     // ------------------------------------------------------------------
-    // Compose: on each screen the front-most opaque layer names a colour.
+    // Each layer's pixel as fetched: priority, palette, colour. With
+    // mosaic a layer keeps the pixel its block of dots began with.
     // ------------------------------------------------------------------
     localparam [2:0] L_OBJ = 3'd4, L_BACK = 3'd5;   // $2131's numbering
 
-    wire four = (mode == 3'd0);         // four layers of four colours
-    wire one  = (mode == 3'd1);
+    wire four  = (mode == 3'd0);        // four layers of four colours
+    wire one   = (mode == 3'd1);
+    wire seven = (mode == 3'd7);
+    wire wide1 = (mode == 3'd3) || (mode == 3'd4) || seven;     // BG1 of 256 colours
+    wire has1  = (mode != 3'd5) && (mode != 3'd6);
+    wire has2  = has1 && (!seven || extbg_q);
+    wire has3  = four || one;
+    wire has4  = four;
 
-    wire [3:0] c1 = four ? {2'b00, col1_q[1:0]} : col1_q;
-    wire [3:0] c2 = four ? {2'b00, col2_q[1:0]} : col2_q;
+    wire [7:0] c1 = four ? {6'd0, col1_q[1:0]} : wide1 ? col1_q : {4'd0, col1_q[3:0]};
+    wire [3:0] c2 = (four || (mode == 3'd4)) ? {2'b00, col2_q[1:0]} : col2_q;
 
-    wire [4:0] opaque = {obj_q[3:0] != 4'd0,
-                         four && (col4_q != 2'd0),
-                         (four || one) && (col3_q != 2'd0),
-                         (four || one) && (c2 != 4'd0),
-                         (four || one) && (c1 != 4'd0)};
-    wire [4:0] main_on = opaque & tm_q & ~(tmw_q & inside[4:0]);
-    wire [4:0] sub_on  = opaque & ts_q & ~(tsw_q & inside[4:0]);
+    // In mode 7 there is no map entry: BG1 is the byte, and BG2 the same
+    // byte with its top bit for a priority.
+    wire [11:0] fresh1 = seven ? {4'd0, col1_q} : {map_q[13:10], c1};
+    wire [10:0] fresh2 = seven ? {col1_q[7], 3'd0, col1_q[6:0]} : {map_q[29:26], 3'd0, c2};
+    wire [5:0]  fresh3 = {map_q[45:42], col3_q};
+    wire [5:0]  fresh4 = {map_q[61:58], col4_q};
 
-    wire [3:0] tile_pri = {map_q[61], map_q[45], map_q[29], map_q[13]};
-    wire [1:0] obj_pri  = obj_q[8:7];
+    reg [11:0] lp1_q;
+    reg [10:0] lp2_q;
+    reg [5:0]  lp3_q;
+    reg [5:0]  lp4_q;
+    reg [8:0]  lpo_q;                   // the sprite pixel
+    reg [5:0]  inside_q;
+    wire       mos_keep = (mosx_q != 4'd0);
+
+    // ------------------------------------------------------------------
+    // Compose: on each screen the front-most opaque layer names a colour.
+    // ------------------------------------------------------------------
+    wire [4:0] opaque = {lpo_q[3:0] != 4'd0,
+                         has4 && (lp4_q[1:0] != 2'd0),
+                         has3 && (lp3_q[1:0] != 2'd0),
+                         has2 && (lp2_q[6:0] != 7'd0),
+                         has1 && (lp1_q[7:0] != 8'd0)};
+    wire [4:0] main_on = opaque & tm_q & ~(tmw_q & inside_q[4:0]);
+    wire [4:0] sub_on  = opaque & ts_q & ~(tsw_q & inside_q[4:0]);
+
+    wire [3:0] tile_pri = {lp4_q[5], lp3_q[5], lp2_q[10], lp1_q[11]};
+    wire [1:0] obj_pri  = lpo_q[8:7];
     wire       bg3_top  = one && bgmode_q[3];
+    wire [1:0] order    = seven ? 2'd2 : (four || one) ? 2'd0 : 2'd1;
 
     function [2:0] front_of;
         input [4:0] on;
         input [3:0] hi;                 // the tiles' priority bits
         input [1:0] spr;                // the sprite pixel's priority
         input       top3;               // mode 1 with BG3 in front
+        input [1:0] which;              // modes 0-1, modes 2-6, mode 7
         begin
-            if (top3 && on[2] && hi[2])        front_of = 3'd2;
+            if (which == 2'd1)
+                // S3 1H S2 2H S1 1L S0 2L
+                front_of = (on[4] && (spr == 2'd3)) ? L_OBJ
+                         : (on[0] && hi[0])         ? 3'd0
+                         : (on[4] && (spr == 2'd2)) ? L_OBJ
+                         : (on[1] && hi[1])         ? 3'd1
+                         : (on[4] && (spr == 2'd1)) ? L_OBJ
+                         : on[0]                    ? 3'd0
+                         : on[4]                    ? L_OBJ
+                         : on[1]                    ? 3'd1
+                         :                            L_BACK;
+            else if (which == 2'd2)
+                // S3 S2 2H S1 1 S0 2L
+                front_of = (on[4] && spr[1])        ? L_OBJ
+                         : (on[1] && hi[1])         ? 3'd1
+                         : (on[4] && (spr == 2'd1)) ? L_OBJ
+                         : on[0]                    ? 3'd0
+                         : on[4]                    ? L_OBJ
+                         : on[1]                    ? 3'd1
+                         :                            L_BACK;
+            else if (top3 && on[2] && hi[2])   front_of = 3'd2;
             else if (on[4] && (spr == 2'd3))   front_of = L_OBJ;
             else if (on[0] && hi[0])           front_of = 3'd0;
             else if (on[1] && hi[1])           front_of = 3'd1;
@@ -844,15 +1117,21 @@ module ppu5c77 #(
         end
     endfunction
 
-    wire [2:0] front_main = front_of(main_on, tile_pri, obj_pri, bg3_top);
-    wire [2:0] front_sub  = front_of(sub_on, tile_pri, obj_pri, bg3_top);
+    wire [2:0] front_main = front_of(main_on, tile_pri, obj_pri, bg3_top, order);
+    wire [2:0] front_sub  = front_of(sub_on, tile_pri, obj_pri, bg3_top, order);
 
-    // All six colour numbers; each screen picks one.
-    wire [7:0] n1 = four ? {3'b000, map_q[12:10], c1[1:0]} : {1'b0, map_q[12:10], c1};
-    wire [7:0] n2 = four ? {3'b001, map_q[28:26], c2[1:0]} : {1'b0, map_q[28:26], c2};
-    wire [7:0] n3 = four ? {3'b010, map_q[44:42], col3_q}  : {3'b000, map_q[44:42], col3_q};
-    wire [7:0] n4 = {3'b011, map_q[60:58], col4_q};
-    wire [7:0] n5 = {1'b1, obj_q[6:0]};
+    // All five colour numbers; each screen picks one.
+    wire [7:0] n1 = four ? {3'b000, lp1_q[10:8], lp1_q[1:0]}
+                  : wide1 ? lp1_q[7:0]
+                  :         {1'b0, lp1_q[10:8], lp1_q[3:0]};
+    wire [7:0] n2 = four ? {3'b001, lp2_q[9:7], lp2_q[1:0]}
+                  : seven ? {1'b0, lp2_q[6:0]}
+                  : (mode == 3'd4) ? {3'b000, lp2_q[9:7], lp2_q[1:0]}
+                  :         {1'b0, lp2_q[9:7], lp2_q[3:0]};
+    wire [7:0] n3 = four ? {3'b010, lp3_q[4:2], lp3_q[1:0]}
+                  : {3'b000, lp3_q[4:2], lp3_q[1:0]};
+    wire [7:0] n4 = {3'b011, lp4_q[4:2], lp4_q[1:0]};
+    wire [7:0] n5 = {1'b1, lpo_q[6:0]};
 
     function [7:0] number_of;
         input [2:0]  layer;
@@ -871,6 +1150,13 @@ module ppu5c77 #(
 
     wire [39:0] numbers = {n5, n4, n3, n2, n1};
 
+    // Direct colour: a 256-colour BG1 pixel is BBGGGRRR and its tile's
+    // palette bits are one more bit of each, to BBb00 GGGg0 RRRr0.
+    wire        m_direct = direct_q && wide1;
+    wire [14:0] direct   = {lp1_q[7:6], lp1_q[10], 2'b00,
+                            lp1_q[5:3], lp1_q[9], 1'b0,
+                            lp1_q[2:0], lp1_q[8], 1'b0};
+
     // $2130's two-bit fields: never, outside the colour window, inside
     // it, always.
     function region;
@@ -886,21 +1172,34 @@ module ppu5c77 #(
         end
     endfunction
 
-    wire m_black   = region(cgw_q[4:3], inside[5]);
-    wire m_prevent = region(cgw_q[2:1], inside[5]);
+    wire m_black   = region(cgw_q[4:3], inside_q[5]);
+    wire m_prevent = region(cgw_q[2:1], inside_q[5]);
     // Math for the layer in front; sprites only with palettes 4-7.
-    wire m_layer   = (front_main == L_OBJ) ? (cgadsub_q[4] && obj_q[6])
+    wire m_layer   = (front_main == L_OBJ) ? (cgadsub_q[4] && lpo_q[6])
                                            : cgadsub_q[front_main];
     wire m_empty   = cgw_q[0] && (front_sub == L_BACK);     // nothing on the sub screen
     wire m_math    = m_layer && !m_prevent;
     wire m_halve   = cgadsub_q[6] && !m_black && !m_empty;
     wire m_fixed   = !cgw_q[0] || (front_sub == L_BACK);
 
+    // What a dot decides in its fifteenth clock, kept for the four after.
     reg        math_q;
     reg        halve_q;
     reg        clip_q;
     reg        usefixed_q;
+    reg        dmain_q;                 // the main pixel is a direct colour
+    reg        dsub_q;
+    reg        tsub_q;                  // subtract
+    reg [14:0] tfixed_q;
+    reg [3:0]  tbright_q;
+    reg        tblack_q;
+    reg [7:0]  tx_q;
+    reg [7:0]  ty_q;
     reg [14:0] mainc_q;
+    reg [14:0] mix_q;
+
+    assign pix_x = {1'b0, tx_q};
+    assign pix_y = {1'b0, ty_q};
 
     function [4:0] blend;
         input [4:0] a;
@@ -919,11 +1218,11 @@ module ppu5c77 #(
         end
     endfunction
 
-    wire [14:0] other = usefixed_q ? fixed_q : cg_q;
+    wire [14:0] other = usefixed_q ? tfixed_q : dsub_q ? direct : cg_q;
     wire [14:0] mixed = !math_q ? mainc_q
-                      : {blend(mainc_q[14:10], other[14:10], cgadsub_q[7], halve_q),
-                         blend(mainc_q[9:5],   other[9:5],   cgadsub_q[7], halve_q),
-                         blend(mainc_q[4:0],   other[4:0],   cgadsub_q[7], halve_q)};
+                      : {blend(mainc_q[14:10], other[14:10], tsub_q, halve_q),
+                         blend(mainc_q[9:5],   other[9:5],   tsub_q, halve_q),
+                         blend(mainc_q[4:0],   other[4:0],   tsub_q, halve_q)};
 
     // Master brightness: (N + 1) / 16 of each channel, and nothing at 0.
     function [4:0] dim;
@@ -952,6 +1251,48 @@ module ppu5c77 #(
             obsel_q      <= 8'd0;
             oamrot_q     <= 1'b0;
             bgmode_q     <= 8'h0F;
+            mosaic_q     <= 8'd0;
+            m7sel_q      <= 4'd0;
+            m7blo_q      <= 8'd0;
+            m7c_q        <= 16'd0;
+            m7d_q        <= 16'd0;
+            m7x_q        <= 13'd0;
+            m7y_q        <= 13'd0;
+            m7hofs_q     <= 13'd0;
+            m7vofs_q     <= 13'd0;
+            extbg_q      <= 1'b0;
+            direct_q     <= 1'b0;
+            out_slot     <= 8'd0;
+            in_slot      <= 8'd0;
+            mosv_q       <= 4'd0;
+            mossz_q      <= 4'd0;
+            mosx_q       <= 4'd0;
+            opth_q       <= 16'd0;
+            optv_q       <= 22'd0;
+            m7opx_q      <= 16'sd0;
+            m7opy_q      <= 16'sd0;
+            m7opb_q      <= 11'sd0;
+            m7px_q       <= 27'sd0;
+            m7py_q       <= 27'sd0;
+            m7ax_q       <= 28'd0;
+            m7ay_q       <= 28'd0;
+            m7tile_q     <= 8'd0;
+            lp1_q        <= 12'd0;
+            lp2_q        <= 11'd0;
+            lp3_q        <= 6'd0;
+            lp4_q        <= 6'd0;
+            lpo_q        <= 9'd0;
+            inside_q     <= 6'd0;
+            tl_q         <= 3'd0;
+            dmain_q      <= 1'b0;
+            dsub_q       <= 1'b0;
+            tsub_q       <= 1'b0;
+            tfixed_q     <= 15'd0;
+            tbright_q    <= 4'd0;
+            tblack_q     <= 1'b0;
+            tx_q         <= 8'd0;
+            ty_q         <= 8'd0;
+            mix_q        <= 15'd0;
             bgsc_q       <= 28'd0;
             nba_q        <= 12'd0;
             hofs_q       <= 44'd0;
@@ -1000,7 +1341,7 @@ module ppu5c77 #(
             y_q          <= 8'd0;
             black_q      <= 1'b0;
             map_q        <= 64'd0;
-            col1_q       <= 4'd0;
+            col1_q       <= 8'd0;
             col2_q       <= 4'd0;
             col3_q       <= 2'd0;
             col4_q       <= 2'd0;
@@ -1074,6 +1415,14 @@ module ppu5c77 #(
                 if ((v_n == 9'd0) && !fblank_q) begin
                     range_over_q <= 1'b0;
                     time_over_q  <= 1'b0;
+                end
+                // Blocks of lines from line 1; a block is finished at
+                // the size it began with.
+                if ((v_n == 9'd1) || (mosv_q == mossz_q)) begin
+                    mosv_q  <= 4'd0;
+                    mossz_q <= mosaic_q[7:4];
+                end else begin
+                    mosv_q <= mosv_q + 4'd1;
                 end
             end
 
@@ -1155,47 +1504,111 @@ module ppu5c77 #(
                 x_q     <= x_n[7:0];
                 y_q     <= y_n[7:0];
                 black_q <= fblank_q;
+                mosx_q  <= ((x_n[7:0] == 8'd0) || (mosx_q == mosaic_q[7:4])) ? 4'd0
+                                                                           : mosx_q + 4'd1;
             end else if (st_q != 4'd0) begin
                 st_q <= st_q + 4'd1;        // 15 wraps to idle
+            end
+
+            out_slot <= slot_of(mode, st_next);
+            in_slot  <= slot_of(mode, st_next - 4'd2);
+
+            // Mode 7's eight products, two a clock.
+            m7px_q <= m7opx_q * m7opb_q;
+            m7py_q <= m7opy_q * m7opb_q;
+            if (pixel_dot) begin
+                m7opx_q <= m7a_q;
+                m7opy_q <= m7c_q;
+                m7opb_q <= m7_ch;
+                m7ax_q  <= {{7{m7x_q[12]}}, m7x_q, 8'd0};
+                m7ay_q  <= {{7{m7y_q[12]}}, m7y_q, 8'd0};
+            end else begin
+                case (st_q)
+                    4'd1: begin
+                        m7opx_q <= m7b;
+                        m7opy_q <= m7d_q;
+                        m7opb_q <= {3'b000, m7_sy};
+                    end
+                    4'd2: m7opb_q <= m7_cv;
+                    4'd3: begin
+                        m7opx_q <= m7a_q;
+                        m7opy_q <= m7c_q;
+                        m7opb_q <= {3'b000, m7_sx};
+                    end
+                    default: ;
+                endcase
+                if ((st_q >= 4'd2) && (st_q <= 4'd5)) begin
+                    m7ax_q <= m7ax_q + (m7_tx & m7_cut);
+                    m7ay_q <= m7ay_q + (m7_ty & m7_cut);
+                end
             end
 
             if (out_go)
                 vaddr_q <= fetch_addr;
 
-            if (in_go && !in_chr)
-                map_q[16 * in_layer +: 16] <= {vq_hi, vq_lo};
-            if (in_go && in_chr) begin
-                case (in_layer)
-                    2'd0: begin
-                        if (in_pair) col1_q[3:2] <= {vq_hi[i_bit], vq_lo[i_bit]};
-                        else         col1_q[1:0] <= {vq_hi[i_bit], vq_lo[i_bit]};
+            if (in_go) begin
+                case (in_kind)
+                    K_MAP: map_q[16 * in_layer +: 16] <= vq_word;
+                    K_CHR: begin
+                        case (in_layer)
+                            2'd0:    col1_q[{in_pair, 1'b0} +: 2] <= i_two;
+                            2'd1:    col2_q[{in_pair[0], 1'b0} +: 2] <= i_two;
+                            2'd2:    col3_q <= i_two;
+                            default: col4_q <= i_two;
+                        endcase
                     end
-                    2'd1: begin
-                        if (in_pair) col2_q[3:2] <= {vq_hi[i_bit], vq_lo[i_bit]};
-                        else         col2_q[1:0] <= {vq_hi[i_bit], vq_lo[i_bit]};
+                    K_OPTH: opth_q[8 * in_layer[0] +: 8]   <= {i_takes, vq_word[9:3]};
+                    K_OPTV: optv_q[11 * in_layer[0] +: 11] <= {i_takes, vq_word[9:0]};
+                    K_OPT: begin
+                        opth_q[8 * in_layer[0] +: 8]   <= {i_takes && !vq_hi[7], vq_word[9:3]};
+                        optv_q[11 * in_layer[0] +: 11] <= {i_takes && vq_hi[7], vq_word[9:0]};
                     end
-                    2'd2:    col3_q <= {vq_hi[i_bit], vq_lo[i_bit]};
-                    default: col4_q <= {vq_hi[i_bit], vq_lo[i_bit]};
+                    K_M7MAP: m7tile_q <= (m7_off && (m7sel_q[3:2] == 2'd3)) ? 8'd0 : vq_lo;
+                    K_M7CHR: col1_q   <= (m7_off && (m7sel_q[3:2] == 2'd2)) ? 8'd0 : vq_hi;
+                    default: ;
                 endcase
             end
 
-            if (st_q == 4'd11) begin
+            if (st_q == 4'd14) begin
+                lp1_q    <= (mosaic_q[0] && mos_keep) ? lp1_q : fresh1;
+                lp2_q    <= (mosaic_q[1] && mos_keep) ? lp2_q : fresh2;
+                lp3_q    <= (mosaic_q[2] && mos_keep) ? lp3_q : fresh3;
+                lp4_q    <= (mosaic_q[3] && mos_keep) ? lp4_q : fresh4;
+                lpo_q    <= obj_q;
+                inside_q <= inside;
+            end
+
+            if (st_q == 4'd15) begin
                 cgidx_q    <= number_of(front_main, numbers);
                 subidx_q   <= number_of(front_sub, numbers);
                 math_q     <= m_math;
                 halve_q    <= m_halve;
                 clip_q     <= m_black;
                 usefixed_q <= m_fixed;
+                dmain_q    <= m_direct && (front_main == 3'd0);
+                dsub_q     <= m_direct && (front_sub == 3'd0);
+                tsub_q     <= cgadsub_q[7];
+                tfixed_q   <= fixed_q;
+                tbright_q  <= bright_q;
+                tblack_q   <= black_q;
+                tx_q       <= x_q;
+                ty_q       <= y_q;
+                tl_q       <= 3'd1;
+            end else if (tl_q == 3'd4) begin
+                tl_q <= 3'd0;
+            end else if (tl_q != 3'd0) begin
+                tl_q <= tl_q + 3'd1;
             end
 
-            if (st_q == 4'd13)
-                mainc_q <= clip_q ? 15'd0 : cg_q;
-
-            if (st_q == 4'd14) begin
+            if (tl_q == 3'd2)
+                mainc_q <= clip_q ? 15'd0 : dmain_q ? direct : cg_q;
+            if (tl_q == 3'd3)
+                mix_q <= mixed;
+            if (tl_q == 3'd4) begin
                 pix_valid <= 1'b1;
-                pix_rgb   <= black_q ? 15'd0
-                           : {dim(mixed[14:10], bright_q), dim(mixed[9:5], bright_q),
-                              dim(mixed[4:0], bright_q)};
+                pix_rgb   <= tblack_q ? 15'd0
+                           : {dim(mix_q[14:10], tbright_q), dim(mix_q[9:5], tbright_q),
+                              dim(mix_q[4:0], tbright_q)};
             end
 
             // -- writes ------------------------------------------------
@@ -1223,6 +1636,7 @@ module ppu5c77 #(
                         oamaddr_q <= oamaddr_q + 10'd1;
                     end
                     6'h05: bgmode_q <= b_din;
+                    6'h06: mosaic_q <= b_din;
                     6'h07: bgsc_q[6:0]   <= b_din[6:0];
                     6'h08: bgsc_q[13:7]  <= b_din[6:0];
                     6'h09: bgsc_q[20:14] <= b_din[6:0];
@@ -1238,6 +1652,10 @@ module ppu5c77 #(
                         bgold_q <= b_din;
                         if (ofs_layer == 2'd0)
                             m7old_q <= b_din;
+                        if (b_addr == 6'h0D)
+                            m7hofs_q <= {b_din[4:0], m7old_q};
+                        if (b_addr == 6'h0E)
+                            m7vofs_q <= {b_din[4:0], m7old_q};
                     end
                     6'h15: begin
                         vinc_hi_q <= b_din[7];
@@ -1272,11 +1690,28 @@ module ppu5c77 #(
                         m7a_q   <= {b_din, m7old_q};
                         m7old_q <= b_din;
                     end
+                    6'h1A: m7sel_q <= {b_din[7:6], b_din[1:0]};
                     6'h1C: begin
                         m7bhi_q <= b_din;
+                        m7blo_q <= m7old_q;
                         m7old_q <= b_din;
                     end
-                    6'h1D, 6'h1E, 6'h1F, 6'h20: m7old_q <= b_din;
+                    6'h1D: begin
+                        m7c_q   <= {b_din, m7old_q};
+                        m7old_q <= b_din;
+                    end
+                    6'h1E: begin
+                        m7d_q   <= {b_din, m7old_q};
+                        m7old_q <= b_din;
+                    end
+                    6'h1F: begin
+                        m7x_q   <= {b_din[4:0], m7old_q};
+                        m7old_q <= b_din;
+                    end
+                    6'h20: begin
+                        m7y_q   <= {b_din[4:0], m7old_q};
+                        m7old_q <= b_din;
+                    end
                     6'h21: cgaddr_q <= {b_din, 1'b0};
                     6'h22: begin
                         if (!cgaddr_q[0])
@@ -1296,7 +1731,10 @@ module ppu5c77 #(
                     6'h2D: ts_q  <= b_din[4:0];
                     6'h2E: tmw_q <= b_din[4:0];
                     6'h2F: tsw_q <= b_din[4:0];
-                    6'h30: cgw_q <= {b_din[7:4], b_din[1]};
+                    6'h30: begin
+                        cgw_q    <= {b_din[7:4], b_din[1]};
+                        direct_q <= b_din[0];
+                    end
                     6'h31: cgadsub_q <= b_din;
                     6'h32: begin
                         if (b_din[5]) fixed_q[4:0]   <= b_din[4:0];
@@ -1304,6 +1742,7 @@ module ppu5c77 #(
                         if (b_din[7]) fixed_q[14:10] <= b_din[4:0];
                     end
                     6'h33: begin
+                        extbg_q     <= b_din[6];
                         overscan_q  <= b_din[2];
                         interlace_q <= b_din[0];
                     end

@@ -26,9 +26,10 @@ What is modelled so far (the RTL's header has the same list, and
 `ip/video/ppu5c77/README.md` the reasons): the raster counters and
 blanking flags; the register port with the VRAM, OAM and CGRAM access
 rules; the multiplier; the counter latches; the two open-bus latches; the
-backgrounds of modes 0 and 1; sprites with their two limits and flags;
-the two windows; the main and sub screens and colour math. In every other
-mode a frame is sprites over the backdrop colour.
+backgrounds of modes 0 to 4 and 7 (offset-per-tile, 256 colours, direct
+colour, the mode 7 matrix and EXTBG); mosaic; sprites with their two
+limits and flags; the two windows; the main and sub screens and colour
+math. Modes 5 and 6 are not: a frame of one is sprites over the backdrop.
 
 A script is text, one operation a line:
 
@@ -63,22 +64,24 @@ H_OAM_RELOAD = 10
 H_OBJ_FETCH = 278     # the next line's sprite tiles are read from here
 LONG_DOTS = (323, 327)
 
-# Bits per pixel of BG1..BG4 by mode; 0 is "no such layer". Modes 2-7 are
-# not modelled yet and have no layers here.
+# Bits per pixel of BG1..BG4 by mode; 0 is "no such layer". Modes 5 and 6
+# (hi-res) are not modelled and have no layers here. Mode 7's BG2 exists
+# only with EXTBG.
 DEPTH = {
     0: (2, 2, 2, 2),
     1: (4, 4, 2, 0),
+    2: (4, 4, 0, 0),
+    3: (8, 4, 0, 0),
+    4: (8, 2, 0, 0),
+    7: (8, 7, 0, 0),
 }
 
-# Front to back [ANO "Backgrounds"]. `S3` is a sprite of priority 3 (none
-# yet), `1H` a BG1 pixel whose tile has its priority bit set.
-ORDER = {
-    (0, 0): "S3 1H 2H S2 1L 2L S1 3H 4H S0 3L 4L",
-    (0, 1): "S3 1H 2H S2 1L 2L S1 3H 4H S0 3L 4L",
-    (1, 0): "S3 1H 2H S2 1L 2L S1 3H S0 3L",
-    (1, 1): "3H S3 1H 2H S2 1L 2L S1 S0 3L",
-}
-
+# Front to back [ANO "Backgrounds"]. `S3` is a sprite of priority 3, `1H`
+# a BG1 pixel whose tile has its priority bit set, `1A` one of either.
+ORDER_01 = "S3 1H 2H S2 1L 2L S1 3H 4H S0 3L 4L"
+ORDER_1_BG3 = "3H S3 1H 2H S2 1L 2L S1 S0 3L"
+ORDER_2_6 = "S3 1H S2 2H S1 1L S0 2L"
+ORDER_7 = "S3 S2 2H S1 1A S0 2L"
 
 # Sprite sizes by $2101 bits 7-5: (small, large), each (width, height)
 # [FS "SNES PPU Sprites"]. The last two rows are the undocumented ones.
@@ -98,6 +101,10 @@ ORDER_OBJ_ONLY = "S3 S2 S1 S0"
 
 BACKDROP = 5          # the "layer" of CGRAM entry 0, as $2131 numbers it
 OBJ = 4
+
+
+def s13(x):
+    return x - 0x2000 if x & 0x1000 else x
 
 
 def s16(x):
@@ -135,8 +142,20 @@ class Ppu:
         self.vmadd = 0                  # 15 bits: bit 15 goes nowhere
         self.prefetch = 0
         self.m7a = 0xFFFF
+        self.m7b = 0xFF00
         self.m7b_hi = 0xFF
+        self.m7c = 0
+        self.m7d = 0
+        self.m7x = 0                    # 13 bits, as written
+        self.m7y = 0
+        self.m7hofs = 0
+        self.m7vofs = 0
+        self.m7sel = 0
         self.m7_old = 0
+        self.mosaic = 0
+        self.mos_row = 0                # the line's place in its block
+        self.mos_size = 0               # the size the block began with
+        self.extbg = 0
         self.oam_reload = 0             # 9 bits
         self.oam_addr = 0               # 10 bits
         self.oam_lsb = 0
@@ -213,6 +232,13 @@ class Ppu:
                 self.time_pending = 0
             if v == 0 and not self.fblank:
                 self.range_over = self.time_over = 0
+            # Vertical mosaic: blocks from line 1, and a block is finished
+            # at the size it began with [FS "MOSAIC"].
+            if v == 1 or self.mos_row == self.mos_size:
+                self.mos_row = 0
+                self.mos_size = self.mosaic >> 4
+            else:
+                self.mos_row += 1
             self.spr_range = []
             self.spr_first = (self.oam_addr >> 2) & 0x7F if self.oam_rot else 0
         # Sprites of the next line: one looked at every two dots from dot
@@ -239,13 +265,10 @@ class Ppu:
 
     # -- the picture -------------------------------------------------------
 
-    def bg_sample(self, k, depth, x, y):
-        """Colour number, palette and priority of layer k at screen x, y."""
-        big = (self.bgmode >> (4 + k)) & 1
-        size = 16 if big else 8
-        px = (x + self.hofs[k]) & 0x3FF
-        py = (y + self.vofs[k]) & 0x3FF
-        tx, ty = px // size, py // size
+    def map_entry(self, k, px, py):
+        """Layer k's tile map entry for a position in its own plane."""
+        size = 16 if (self.bgmode >> (4 + k)) & 1 else 8
+        tx, ty = (px & 0x3FF) // size, (py & 0x3FF) // size
         sc = self.bgsc[k]
         addr = ((sc >> 2) << 10) + ((ty & 31) << 5) + (tx & 31)
         wide, tall = sc & 1, (sc >> 1) & 1
@@ -253,7 +276,69 @@ class Ppu:
             addr += 0x400
         if tall and ty & 32:
             addr += 0x800 if wide else 0x400
-        entry = self.vram[addr & 0x7FFF]
+        return self.vram[addr & 0x7FFF]
+
+    def mode7(self, x, line):
+        """The byte mode 7 shows at screen x on a line [ANO $211F]."""
+        a, b, c, d = s16(self.m7a), s16(self.m7b), s16(self.m7c), s16(self.m7d)
+        cx, cy = s13(self.m7x), s13(self.m7y)
+
+        def clip(value):
+            return value | ~0x3FF if value & 0x2000 else value & 0x3FF
+
+        sx = x ^ (0xFF if self.m7sel & 1 else 0)
+        sy = (line & 0xFF) ^ (0xFF if self.m7sel & 2 else 0)
+        dh, dv = clip(s13(self.m7hofs) - cx), clip(s13(self.m7vofs) - cy)
+        fx = ((a * dh) & ~63) + ((b * sy) & ~63) + ((b * dv) & ~63) + (cx << 8) + a * sx
+        fy = ((c * dh) & ~63) + ((d * sy) & ~63) + ((d * dv) & ~63) + (cy << 8) + c * sx
+        px, py = fx >> 8, fy >> 8
+        outside = not (0 <= px < 1024 and 0 <= py < 1024)
+        over = self.m7sel >> 6
+        if outside and over == 2:
+            return 0
+        tile = self.vram[(((py >> 3) & 127) << 7) + ((px >> 3) & 127)] & 0xFF
+        if outside and over == 3:
+            tile = 0
+        return self.vram[(tile << 6) + ((py & 7) << 3) + (px & 7)] >> 8
+
+    def bg_sample(self, k, depth, x):
+        """Colour number, palette and priority of layer k at screen x."""
+        mode = self.bgmode & 7
+        # Mosaic: the block's first column and first line stand for all of
+        # it. In mode 7 BG2 goes down by BG1's bit and across by its own.
+        block = (self.mosaic >> 4) + 1
+        if (self.mosaic >> k) & 1:
+            x -= x % block
+        line = self.v
+        if (self.mosaic >> (0 if mode == 7 else k)) & 1:
+            line -= self.mos_row
+        if mode == 7:
+            byte = self.mode7(x, line)
+            return (byte, 0, None) if k == 0 else (byte & 0x7F, 0, byte >> 7)
+        fine = self.hofs[k] & 7
+        px = x + self.hofs[k]
+        py = line + self.vofs[k]
+        column = (x + fine) >> 3        # which of the 33 tiles across
+        if mode in (2, 4) and column:
+            # Offset per tile [ANO "Mode 2"]: BG3's map, read along the
+            # top of the screen, replaces the scroll of every tile but
+            # the first. The n-th tile takes BG3's (n-1)-th.
+            at = 8 * (column - 1) + (self.hofs[2] & 0x3F8)
+            valid = 0x2000 << k
+            if mode == 2:
+                hval = self.map_entry(2, at, self.vofs[2])
+                vval = self.map_entry(2, at, self.vofs[2] + 8)
+            else:
+                value = self.map_entry(2, at, self.vofs[2])
+                hval, vval = (0, value) if value & 0x8000 else (value, 0)
+            if hval & valid:
+                px = x + fine + (hval & 0x3F8)
+            if vval & valid:
+                py = line + (vval & 0x3FF)
+        px &= 0x3FF
+        py &= 0x3FF
+        entry = self.map_entry(k, px, py)
+        size = 16 if (self.bgmode >> (4 + k)) & 1 else 8
         fx, fy = px % size, py % size
         if entry & 0x4000:
             fx = size - 1 - fx
@@ -346,27 +431,51 @@ class Ppu:
             return two
         return False
 
-    def front(self, x, y, enabled):
+    def front(self, x, enabled):
         """The front-most opaque layer among `enabled`: layer, colour
-        number, and a sprite's palette."""
+        number, a sprite's palette, and a direct colour if it is one."""
         mode = self.bgmode & 7
         depths = DEPTH.get(mode)
-        order = ORDER[(mode, (self.bgmode >> 3) & 1)] if depths else ORDER_OBJ_ONLY
+        if depths is None:
+            order = ORDER_OBJ_ONLY
+        elif mode == 7:
+            order = ORDER_7
+            if not self.extbg:
+                depths = (8, 0, 0, 0)
+        elif mode >= 2:
+            order = ORDER_2_6
+        elif mode == 1 and self.bgmode & 8:
+            order = ORDER_1_BG3
+        else:
+            order = ORDER_01
         for item in order.split():
             if item[0] == "S":
                 dot = self.objbuf[x]
                 if (enabled >> OBJ) & 1 and dot and dot[2] == int(item[1]):
-                    return OBJ, 128 + 16 * dot[1] + dot[0], dot[1]
+                    return OBJ, 128 + 16 * dot[1] + dot[0], dot[1], None
                 continue
             k = int(item[0]) - 1
-            if not (enabled >> k) & 1:
+            if not depths[k] or not (enabled >> k) & 1:
                 continue
-            col, pal, prio = self.bg_sample(k, depths[k], x, y)
-            if col and prio == (item[1] == "H"):
-                if mode == 0:
-                    return k, 32 * k + 4 * pal + col, 0
-                return k, (pal << depths[k]) + col, 0
-        return BACKDROP, 0, 0
+            col, pal, prio = self.bg_sample(k, depths[k], x)
+            if not col or (item[1] != "A" and prio != (item[1] == "H")):
+                continue
+            if depths[k] == 8:
+                direct = None
+                if self.cgwsel & 1:
+                    # BBGGGRRR and the tile's palette bits as bgr, to
+                    # BBb00 GGGg0 RRRr0 [FS "Direct Color Mode"].
+                    red = ((col & 7) << 2) | ((pal & 1) << 1)
+                    green = (((col >> 3) & 7) << 2) | (((pal >> 1) & 1) << 1)
+                    blue = ((col >> 6) << 3) | ((pal >> 2) << 2)
+                    direct = (blue << 10) | (green << 5) | red
+                return k, col, 0, direct
+            if mode == 0:
+                return k, 32 * k + 4 * pal + col, 0, None
+            if mode == 7:
+                return k, col, 0, None
+            return k, (pal << depths[k]) + col, 0, None
+        return BACKDROP, 0, 0, None
 
     def pixel(self, x, y):
         if self.fblank:
@@ -383,9 +492,11 @@ class Ppu:
         def region(code):
             return (False, not inside[5], inside[5], True)[code]
 
-        layer, index, pal = self.front(x, y, screen(self.tm, self.tmw))
+        layer, index, pal, direct = self.front(x, screen(self.tm, self.tmw))
         black = region(self.cgwsel >> 6)
-        colour = 0 if black else self.cgram[index]
+        colour = self.cgram[index] if direct is None else direct
+        if black:
+            colour = 0
         math = (self.cgadsub >> layer) & 1
         if layer == OBJ and pal < 4:
             math = 0
@@ -393,11 +504,11 @@ class Ppu:
             halve = bool(self.cgadsub & 0x40) and not black
             other = self.fixed
             if self.cgwsel & 2:
-                sub, sub_index, _ = self.front(x, y, screen(self.ts, self.tsw))
+                sub, sub_index, _, direct = self.front(x, screen(self.ts, self.tsw))
                 if sub == BACKDROP:
                     halve = False           # the fixed colour, never halved here
                 else:
-                    other = self.cgram[sub_index]
+                    other = self.cgram[sub_index] if direct is None else direct
             out = 0
             for shift in (0, 5, 10):
                 a, b = (colour >> shift) & 31, (other >> shift) & 31
@@ -465,6 +576,8 @@ class Ppu:
             self.oam_addr = (at + 1) & 0x3FF
         elif a == 0x05:
             self.bgmode = d
+        elif a == 0x06:
+            self.mosaic = d
         elif 0x07 <= a <= 0x0A:
             self.bgsc[a - 0x07] = d
         elif a in (0x0B, 0x0C):
@@ -481,8 +594,13 @@ class Ppu:
                 self.hofs[k] = (((d << 8) | (self.bg_old & ~7)
                                  | ((self.hofs[k] >> 8) & 7)) & 0x7FF)
             self.bg_old = d
-            if k == 0:
-                self.m7_old = d             # $210D/E are M7HOFS/VOFS too
+            if k == 0:                      # $210D/E are M7HOFS/VOFS too
+                value = ((d << 8) | self.m7_old) & 0x1FFF
+                if vertical:
+                    self.m7vofs = value
+                else:
+                    self.m7hofs = value
+                self.m7_old = d
         elif a == 0x15:
             self.vmain = d & 0x8F
         elif a == 0x16:
@@ -504,10 +622,22 @@ class Ppu:
         elif a == 0x1B:
             self.m7a = (d << 8) | self.m7_old
             self.m7_old = d
+        elif a == 0x1A:
+            self.m7sel = d
         elif a == 0x1C:
+            self.m7b = (d << 8) | self.m7_old
             self.m7b_hi = d
             self.m7_old = d
         elif 0x1D <= a <= 0x20:
+            value = (d << 8) | self.m7_old
+            if a == 0x1D:
+                self.m7c = value
+            elif a == 0x1E:
+                self.m7d = value
+            elif a == 0x1F:
+                self.m7x = value & 0x1FFF
+            else:
+                self.m7y = value & 0x1FFF
             self.m7_old = d
         elif a == 0x21:
             self.cg_addr = d << 1
@@ -537,7 +667,7 @@ class Ppu:
         elif a == 0x2F:
             self.tsw = d & 0x1F
         elif a == 0x30:
-            self.cgwsel = d & 0xF2          # bit 0, direct colour: not yet
+            self.cgwsel = d
         elif a == 0x31:
             self.cgadsub = d
         elif a == 0x32:
@@ -545,6 +675,7 @@ class Ppu:
                 if d & bit:
                     self.fixed = (self.fixed & ~(31 << shift)) | ((d & 31) << shift)
         elif a == 0x33:
+            self.extbg = (d >> 6) & 1
             self.overscan = (d >> 2) & 1
             self.interlace = d & 1
 
@@ -959,17 +1090,25 @@ blank (black) and with it on.
 H_WRITE = 325
 
 
-def scene(s, rng, mode, lines, sprites=0, windows=False, math=False):
+def scene(s, rng, mode, lines, sprites=0, **features):
     """Random tiles, maps, palette and registers for a few lines of a mode.
 
-    Maps are filled for the rows the lines can reach and character data for
-    the first characters only, so that most of what is drawn was written;
-    what was not reads as zero on both sides.
+    Maps are filled whole and character data for the first characters
+    only, so that most of what is drawn was written; what was not reads as
+    zero on both sides.
     """
     depths = DEPTH.get(mode)
     s.w(0x00, 0x80)
     s.palette(rng)
-    if depths is None:
+    if mode == 7:
+        # One memory, two things: tile numbers in the low bytes of a
+        # 128 x 128 map, pixels in the high bytes of 256 characters. The
+        # first 32 rows of the map and the first 64 characters, which the
+        # tiles keep to.
+        s.vram(0x0000, [rng.randrange(0x40) | (rng.randrange(0x100) << 8)
+                        for _ in range(0x1000)])
+        depths = (0, 0, 0, 0)
+    elif depths is None:
         # No backgrounds in this mode yet: something for sprites to show.
         depths = (0, 0, 0, 0)
         for base in (0x0000, 0x2000, 0x5000):
@@ -988,18 +1127,25 @@ def scene(s, rng, mode, lines, sprites=0, windows=False, math=False):
     for k, depth in enumerate(depths):
         base = 0x18 + k
         s.w(0x07 + k, (base << 2) | rng.randrange(4))
+        words = []
         if depth:
-            words = []
             for _ in range(0x400):
                 char = rng.randrange(0x50)
                 if rng.randrange(8) == 0:
                     char = rng.choice((0x3FF, 0x3F0, 0x00F, 0x1FF))
                 words.append(char | (rng.randrange(64) << 10))
+        elif k == 2 and mode in (2, 4):
+            # BG3 in an offset-per-tile mode: scroll values and the three
+            # bits that say whose and which.
+            for _ in range(0x400):
+                words.append(rng.randrange(0x400) | (rng.choice((0, 0, 1, 2, 3, 4, 5, 6, 7)) << 13))
+        if words:
             s.vram(base << 10, words)
     if sprites:
         oam(s, rng, sprites)
+    state = {}
     for at in range(lines):
-        configure(s, rng, mode, sprites, windows, math)
+        configure(s, rng, mode, state, sprites, **features)
         s.add("to %d %d" % (at, H_WRITE))
         if sprites:
             s.r(0x3E)
@@ -1025,15 +1171,20 @@ def oam(s, rng, count, top=-24, bottom=14):
     s.wb(0x04, low + high)
 
 
-def configure(s, rng, mode, sprites=0, windows=False, math=False):
+def configure(s, rng, mode, state, sprites=0, windows=False, math=False, mosaic=False,
+              direct=False):
     """New scroll, tile sizes, enables and brightness: an HDMA's worth."""
     s.w(0x05, mode | (rng.randrange(2) << 3) | (rng.randrange(16) << 4))
     for k in range(4):
         h, v = rng.randrange(0x400), rng.randrange(0x400)
+        if mode in (2, 4) and k == 2 and rng.randrange(2):
+            v = (0x3F0, 0x3F8, 0x000, 0x008)[rng.randrange(4)] + rng.randrange(8)
         s.wb(0x0D + 2 * k, [h & 0xFF, h >> 8])
         s.wb(0x0E + 2 * k, [v & 0xFF, v >> 8])
         if rng.randrange(4) == 0:
             s.w(0x07 + k, ((0x18 + k) << 2) | rng.randrange(4))
+    if mode == 7:
+        matrix(s, rng)
     tm = rng.randrange(0x20)
     s.w(0x2C, tm if rng.randrange(4) else 0x1F)
     s.w(0x00, rng.choice((0x0F, 0x0F, 0x0F, 0x0F, 0x08, 0x01, 0x00, 0x8F)))
@@ -1043,6 +1194,12 @@ def configure(s, rng, mode, sprites=0, windows=False, math=False):
         if rng.randrange(3) == 0:
             s.wb(0x02, [rng.randrange(0x100)])
             s.w(0x03, 0x80 if rng.randrange(3) else 0x00)
+    if mosaic:
+        # A size is kept for a few lines, so that blocks get finished, and
+        # changed in the middle of one now and then.
+        if "mosaic" not in state or rng.randrange(4) == 0:
+            state["mosaic"] = rng.choice((0, 1, 1, 2, 3, 3, 5, 15))
+        s.w(0x06, (state["mosaic"] << 4) | rng.choice((0x0F, 0x0F, rng.randrange(16))))
     if windows:
         for a in (0x23, 0x24, 0x25, 0x2A, 0x2B, 0x2E, 0x2F):
             s.w(a, rng.randrange(0x100))
@@ -1051,6 +1208,7 @@ def configure(s, rng, mode, sprites=0, windows=False, math=False):
             right = rng.randrange(0x100) if rng.randrange(4) else left
             s.wb(a, [left])
             s.wb(a + 1, [right])
+    cgwsel = rng.randrange(2) if direct else 0
     if math:
         s.w(0x2D, rng.randrange(0x20))
         # Not uniform: with every field random, a rule that needs four of
@@ -1058,12 +1216,56 @@ def configure(s, rng, mode, sprites=0, windows=False, math=False):
         # whole script without being drawn once.
         clip = rng.choice((0, 0, 1, 2, 3, 3))
         prevent = rng.choice((0, 0, 0, 0, 1, 2, 3))
-        s.w(0x30, (clip << 6) | (prevent << 4) | (rng.choice((2, 2, 0))) | rng.randrange(2)
-            | (rng.randrange(4) << 2))
+        cgwsel |= ((clip << 6) | (prevent << 4) | (rng.choice((2, 2, 0)))
+                   | (rng.randrange(4) << 2))
+        if not direct:
+            cgwsel |= rng.randrange(2)
         s.w(0x31, (rng.choice((0x00, 0x00, 0x80)) | rng.choice((0x00, 0x40))
                    | (0x3F if rng.randrange(2) else rng.randrange(0x40))))
         for bit in (0x20, 0x40, 0x80):
             s.w(0x32, bit | rng.randrange(32))
+    if math or direct:
+        s.w(0x30, cgwsel)
+    # Two things that need so much to line up that random lines do not
+    # draw them, each given a line of its own now and then.
+    if math and direct and rng.randrange(3) == 0:
+        # A direct colour on the sub screen, added to whatever is in front.
+        s.w(0x2D, 0x01 | rng.randrange(0x20))
+        s.w(0x30, 0x03)
+        s.w(0x31, rng.choice((0x3F, 0x7F, 0xBF)))
+        s.w(0x00, 0x0F)
+    elif math and mode == 7 and rng.randrange(3) == 0:
+        # EXTBG's two layers are one byte: where BG2's low pixels lie
+        # behind BG1 shows only in which of the two takes the math.
+        s.w(0x33, 0x40)
+        s.w(0x2C, 0x03)
+        s.w(0x2E, 0x00)
+        s.w(0x30, rng.choice((0x00, 0x02)))
+        s.w(0x31, rng.choice((0x01, 0x02, 0x41, 0x82)))
+        s.w(0x00, 0x0F)
+
+
+def matrix(s, rng):
+    """Mode 7's registers for a line: mostly a gentle turn and scale about
+    a centre near the filled corner of the map, sometimes anything."""
+    def word(a, value):
+        s.wb(a, [value & 0xFF, (value >> 8) & 0xFF])
+
+    wild = rng.randrange(5) == 0
+    if wild:
+        a, b, c, d = (rng.randrange(0x10000) for _ in range(4))
+    else:
+        scale = rng.choice((0x100, 0x100, 0x80, 0x180, 0x40, 0x234))
+        skew = rng.choice((0, 0, 0x20, -0x40, 0x100, -0x9B))
+        a, b, c, d = scale, skew, -skew, scale + rng.randrange(-8, 9)
+    for at, value in zip((0x1B, 0x1C, 0x1D, 0x1E), (a, b, c, d)):
+        word(at, value)
+    for at in (0x1F, 0x20, 0x0D, 0x0E):
+        word(at, rng.randrange(0x2000) if wild or rng.randrange(4) == 0
+             else rng.randrange(-0x40, 0x100))
+    # Flips, and what lies outside the map: wrap, nothing, or tile 0.
+    s.w(0x1A, rng.randrange(4) | (rng.choice((0, 0, 1, 2, 2, 3, 3)) << 6))
+    s.w(0x33, rng.choice((0x00, 0x40, 0x40)))
 
 
 def script_mode(mode, seed, lines, about, **features):
@@ -1212,7 +1414,7 @@ $2101 (all eight size pairs, both tables) and sometimes a new first sprite.
     ("sprites_b", script_mode(0, 0x0B2, 10, """
 Sprites over mode 0: 24 of them, so that the limits are mostly not reached.
 """, sprites=24)),
-    ("sprites_c", script_mode(7, 0x0B3, 6, """
+    ("sprites_c", script_mode(5, 0x0B3, 6, """
 Sprites alone, in a mode whose backgrounds are not built.
 """, sprites=40)),
     ("windows_a", script_mode(1, 0x2123, 10, """
@@ -1229,6 +1431,42 @@ the colour window clipping the main screen or preventing the math.
 """, sprites=40, windows=True, math=True)),
     ("math_b", script_mode(0, 0x2131, 12, "Colour math over mode 0.",
                            sprites=16, windows=True, math=True)),
+    ("mode2_a", script_mode(2, 0xA2, 12, """
+Mode 2: two layers of sixteen colours whose every tile but the first takes
+its scroll from BG3's map -- across, down, both or neither, for BG1, BG2,
+both or neither -- with 8 x 8 and 16 x 16 tiles on all three.
+""")),
+    ("mode2_b", script_mode(2, 0xB2, 10, "Mode 2 under sprites, windows and colour math.",
+                            sprites=24, windows=True, math=True)),
+    ("mode3_a", script_mode(3, 0xA3, 10, """
+Mode 3: a layer of 256 colours and one of sixteen, with direct colour on
+some lines.
+""", direct=True)),
+    ("mode3_b", script_mode(3, 0xB3, 10, """
+Mode 3 under sprites, windows and colour math, direct colour on the main
+screen and the sub screen.
+""", sprites=24, windows=True, math=True, direct=True)),
+    ("mode4_a", script_mode(4, 0xA4, 12, """
+Mode 4: 256 colours and four, and offset-per-tile with one BG3 entry a
+tile, which is a horizontal or a vertical scroll by its top bit.
+""", direct=True)),
+    ("mode4_b", script_mode(4, 0xB4, 10, "Mode 4 with mosaic and sprites.",
+                            sprites=24, mosaic=True, direct=True)),
+    ("mode7_a", script_mode(7, 0xA7, 14, """
+Mode 7: every line a new matrix, centre and scroll, flips, the three
+things that lie outside the map, and EXTBG on and off.
+""")),
+    ("mode7_b", script_mode(7, 0xB7, 14, """
+Mode 7 with mosaic (BG2 going down by BG1's bit and across by its own),
+direct colour, sprites, windows and colour math.
+""", sprites=24, windows=True, math=True, mosaic=True, direct=True)),
+    ("mosaic_a", script_mode(1, 0x2106, 24, """
+Mosaic over mode 1 for twenty-four lines: sizes kept for a few lines and
+then changed, sometimes in the middle of a block; a new set of layers
+every line.
+""", mosaic=True)),
+    ("mosaic_b", script_mode(2, 0x2107, 16, "Mosaic over mode 2, windows and sprites.",
+                             sprites=16, windows=True, mosaic=True)),
     ("frame_ntsc", script_frame(False, False, False, """
 Two whole frames at 60 Hz: 262 lines, vertical blank from line 225, the
 OAM address reloaded at dot 10 of that line, the field flag, and the short

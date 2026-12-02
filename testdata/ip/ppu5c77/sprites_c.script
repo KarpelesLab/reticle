@@ -252,7 +252,7 @@ wb 04 73 80 44 e7 00 80 ef da 80 ea 18 b1 70 05 0f 19 00 80 12 ba 05 80 ef b9
 wb 04 fe 80 22 b8 00 80 0a 09 33 f0 ff fa db 80 f0 8a 8a 80 f0 98 00 02 ff 16
 wb 04 c0 80 0f f5 fe eb 35 1a 98 9e 8b d9 ef 71 37 f5 32 06 48 d5 cc fd 7a db
 wb 04 a5 21 fa 1d b5 1f 30 d8 d1 e6 1f 67 e5 f9 f7 7e
-w 05 b7
+w 05 b5
 wb 0d ab 02
 wb 0e 96 02
 w 07 61
@@ -268,7 +268,7 @@ w 00 0f
 w 01 87
 to 0 325
 r 3e
-w 05 bf
+w 05 bd
 wb 0d 53 00
 wb 0e bb 00
 wb 0f a9 00
@@ -283,7 +283,7 @@ w 00 0f
 w 01 b5
 to 1 325
 r 3e
-w 05 2f
+w 05 2d
 wb 0d e0 00
 wb 0e 29 01
 wb 0f 20 00
@@ -298,7 +298,7 @@ w 00 0f
 w 01 6a
 to 2 325
 r 3e
-w 05 bf
+w 05 bd
 wb 0d f9 01
 wb 0e d3 02
 wb 0f de 00
@@ -312,7 +312,7 @@ w 00 0f
 w 01 b9
 to 3 325
 r 3e
-w 05 77
+w 05 75
 wb 0d dc 03
 wb 0e 88 01
 w 07 62
@@ -330,7 +330,7 @@ wb 02 14
 w 03 80
 to 4 325
 r 3e
-w 05 67
+w 05 65
 wb 0d d7 00
 wb 0e 11 01
 wb 0f ef 01
