@@ -6,10 +6,11 @@
 //! touches: RDRAM, the cartridge with PI DMA and the IS-Viewer debug
 //! device, the SP's memories and DMA (libdragon's boot code clears RDRAM
 //! with them), MI, SI and the PIF's RAM with its command byte, and
-//! registers that hold what was written for VI, AI, RI and DP. The RSP
-//! (`rsp.rs`) runs an instruction for each one the processor runs.
-//! **There is no RDP**: it consumes its command list without drawing.
-//! Nothing is timed: a DMA completes inside the write that starts it.
+//! registers that hold what was written for VI, AI and RI. The RSP
+//! (`rsp.rs`) runs an instruction for each one the processor runs, and
+//! the RDP (`rdp.rs`) draws a command list inside the register write that
+//! hands it over. Nothing is timed: a DMA completes inside the write
+//! that starts it.
 //!
 //! Each fact's source is on the line that uses it, with the tags of
 //! `docs/n64.md` section 0: `[W: page]` the n64brew wiki, `[T: file]`
@@ -17,6 +18,7 @@
 //! libdragon's `boot/README.md`, `[chosen]` where nothing said.
 
 use super::cpu::{Bus, Cpu, Event};
+use super::rdp::{self, Rdp};
 use super::rsp::{self, Rsp};
 
 /// Bits of MI_INTERRUPT `[W: MIPS Interface]`.
@@ -61,7 +63,8 @@ pub struct Console {
     rsp: Option<Box<Rsp>>,
     /// What the RSP did on the console's last step, if it ran.
     pub rsp_event: Option<rsp::Event>,
-    dp: [u32; 8],
+    /// The RDP, with the DP registers in it.
+    pub rdp: Rdp,
     mi_mode: u32,
     mi_intr: u32,
     mi_mask: u32,
@@ -99,7 +102,7 @@ impl Console {
             sp_semaphore: false,
             rsp: Some(Box::new(Rsp::new())),
             rsp_event: None,
-            dp: [0; 8],
+            rdp: Rdp::new(),
             mi_mode: 0,
             mi_intr: 0,
             mi_mask: 0,
@@ -515,36 +518,16 @@ impl Console {
         }
     }
 
+    /// A write of a DP register, by the processor or by the RSP. The RDP
+    /// reaches RDRAM and DMEM through this; a SYNC_FULL in what it then
+    /// runs is the DP interrupt `[W: Reality Display Processor/Commands]`.
     fn dp_write(&mut self, pa: u32, v: u32) {
-        match pa & 0x1C {
-            // START is taken once and then held, START_VALID saying so,
-            // until END is written `[T: rdp/mod.rs]`.
-            0x00 => {
-                if self.dp[3] & 0x400 == 0 {
-                    self.dp[0] = v & 0x00FF_FFF8;
-                    self.dp[3] |= 0x400;
-                }
-            }
-            0x04 => {
-                // The list is taken and not drawn: CURRENT catches up with
-                // END at once.
-                self.dp[1] = v & 0x00FF_FFF8;
-                self.dp[2] = self.dp[1];
-                self.dp[3] &= !0x400;
-            }
-            0x0C => {
-                // XBUS, FREEZE and FLUSH as pairs `[W: Reality Display
-                // Processor/Interface]`.
-                for bit in 0..3 {
-                    if v >> (2 * bit) & 1 != 0 {
-                        self.dp[3] &= !(1 << bit);
-                    }
-                    if v >> (2 * bit + 1) & 1 != 0 {
-                        self.dp[3] |= 1 << bit;
-                    }
-                }
-            }
-            _ => {}
+        let mut host = RdpHost {
+            rdram: &mut self.rdram,
+            dmem: &self.spmem[..0x400],
+        };
+        if self.rdp.write(pa >> 2 & 7, v, &mut host) {
+            self.mi_intr |= MI_DP;
         }
     }
 
@@ -617,6 +600,33 @@ impl Console {
     }
 }
 
+/// RDRAM and DMEM as the RDP sees them, while the console's own borrow of
+/// the RDP is out.
+struct RdpHost<'a> {
+    rdram: &'a mut Vec<u32>,
+    dmem: &'a [u32],
+}
+
+impl rdp::Host for RdpHost<'_> {
+    fn rdram(&self, addr: u32) -> u8 {
+        match self.rdram.get((addr >> 2) as usize) {
+            Some(w) => (w >> (24 - 8 * (addr & 3))) as u8,
+            None => 0,
+        }
+    }
+
+    fn set_rdram(&mut self, addr: u32, value: u8) {
+        if let Some(w) = self.rdram.get_mut((addr >> 2) as usize) {
+            let sh = 24 - 8 * (addr & 3);
+            *w = (*w & !(0xFF << sh)) | u32::from(value) << sh;
+        }
+    }
+
+    fn dmem_word(&self, addr: u32) -> u32 {
+        self.dmem[(addr >> 2 & 0x3FF) as usize]
+    }
+}
+
 impl rsp::Host for Console {
     fn imem(&mut self, pc: u32) -> u32 {
         self.spmem[0x400 + (pc >> 2 & 0x3FF) as usize]
@@ -677,10 +687,7 @@ impl Bus for Console {
                 8 => self.rsp().pc,
                 _ => 0,
             },
-            0x041 => match pa & 0x1C {
-                0x0C => self.dp[3] | 0x80, // the command buffer is ready
-                r => self.dp[(r >> 2) as usize],
-            },
+            0x041 => self.rdp.read(pa >> 2 & 7),
             0x043 => match pa & 0xC {
                 0x0 => self.mi_mode,
                 0x4 => 0x0202_0102, // [W: MIPS Interface, MI_VERSION]

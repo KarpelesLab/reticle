@@ -1042,11 +1042,7 @@ fn systemtest_rom() -> Option<(Vec<u8>, bool)> {
 /// Why a test of the ROM's may fail here: what its name starts with, and
 /// what the executor lacks. A failure that fits none of these is a
 /// failure of this test.
-const EXCUSED: [(&str, &str); 3] = [
-    (
-        "RDP ",
-        "there is no RDP: its command list is taken and not drawn",
-    ),
+const EXCUSED: [(&str, &str); 2] = [
     (
         "RE ",
         "Status.RE, reverse endian in user mode, is not built",
@@ -1060,7 +1056,7 @@ const EXCUSED: [(&str, &str); 3] = [
 /// What the pinned ROM says on this executor: tests run, tests failed.
 /// A change that makes more of them pass must lower the second number
 /// here, which is the point of pinning it.
-const PINNED_VERDICT: (u32, u32) = (3721, 15);
+const PINNED_VERDICT: (u32, u32) = (3721, 11);
 
 /// n64-systemtest, booted as a ROM through its own libdragon boot code
 /// (`Machine::boot_ipl3`), runs to its last line of text, and the verdict
@@ -1072,8 +1068,16 @@ const PINNED_VERDICT: (u32, u32) = (3721, 15);
 /// **every failing test's name is one the table above excuses** — so
 /// every test of the processor's arithmetic, exceptions, TLB, CP0,
 /// privilege and CP1, of the two caches, of the RSP's scalar core, vector
-/// unit, registers and DMA, of PI DMA, of MI's interrupts and of the PIF's and SP's
+/// unit, registers and DMA, of the RDP's registers and its list from RDRAM
+/// and from DMEM, of PI DMA, of MI's interrupts and of the PIF's and SP's
 /// memory passes — and, for the pinned commit, the two totals.
+///
+/// **The ROM's RDP tests are six, and they are about the registers.**
+/// Four of them failed until the executor had an RDP and were excused by
+/// the prefix `RDP `; that excuse is gone. They draw one filled rectangle
+/// and look at one pixel of it. The ROM's twelve triangle tests are
+/// commented out of its list by its authors ("not stable on hardware
+/// yet") and do not run; `tests/n64_rdp.rs` says what use is made of them.
 ///
 /// What it does not catch:
 /// * a fault in something the ROM does not test, or tests only inside an
@@ -1118,7 +1122,7 @@ fn n64_systemtest_runs_to_its_last_line() {
         &text[text.len().saturating_sub(2000)..]
     );
 
-    // "Finished in 6.15s. Base: Failed 15 of 3721 tests (99% success rate)"
+    // "Finished in 6.15s. Base: Failed 11 of 3721 tests (99% success rate)"
     let verdict = text
         .lines()
         .find(|l| l.starts_with("Finished in "))
