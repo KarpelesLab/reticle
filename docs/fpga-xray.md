@@ -6794,6 +6794,61 @@ proportions.
 builds blink at a 1 ns clock and at 10: the first says it was not routed
 again, the second does not, and both decode whole with the router's arcs.
 
+### A small design on the whole die places worse, and by how much (2026-12-03)
+
+`h264_parse` behind four pins was reported at 10.68 ns before its scaling
+lists and 14.27 ns after, one seed each, both with `--region 0,0,147,208`
+(the whole die, a workaround from before the region grew by itself).
+Three seeds of each, and of the later version in the region the flow
+chooses unasked (65,67 to 147,182, 9 628 of 30 932 tiles); grade 2,
+`--timing-driven`, a 10 ns clock. Every build routed every signal, decoded
+with none unexplained, and has the router's arcs. *Run*, from copies of
+`feat/h264-weighted` at `a3b4c942` (before) and `c627edce` (after); the
+harness is not on this branch.
+
+| | region | seed | the placement's estimates, round by round | routed | endpoints past 10 ns | of its box's slices, used |
+|---|---|---|---|---|---|---|
+| before | whole die | 1 | 34.3, 19.6, 19.5, 19.4 | 10.68 | 38 | 48 % |
+| before | whole die | 2 | 30.9, 36.6, 23.2, 19.6 | 10.96 | 294 | 38 % |
+| before | whole die | 3 | 32.9, 22.5, 17.3, 17.3 | 11.05 | 6 | 46 % |
+| after | whole die | 1 | 32.4, 27.7, 21.9, 28.9 | 14.27 | 2 001 | 46 % |
+| after | whole die | 2 | 30.5, 27.8, 32.9, 21.6 | 12.35 | 137 | 40 % |
+| after | whole die | 3 | 31.2, 24.7, 19.0, 19.5 | 10.67 | 16 | 37 % |
+| after | the flow's own | 1 | 22.9, 15.8, 14.4, 17.9 | 10.27 | 3 | 72 % |
+| after | the flow's own | 2 | 22.5, 16.3, 15.3, 15.2 | 10.56 | 3 | 69 % |
+| after | the flow's own | 3 | 22.1, 16.1, 16.1 | 9.99 | 0 | 68 % |
+
+- **14.27 ns was a seed.** The same sources on the same die are 10.67 at
+  seed 3. On the whole die the later version spreads 3.6 ns over three
+  seeds; in the flow's own region, 0.6.
+- **The whole die spreads a small design.** Its cells fill 37 to 48 % of
+  the slices of their bounding box there, against 68 to 72 %, and sit in
+  the middle of the die (slice columns 10 to 73) with the pins at its edge.
+  Nothing pulls a placement together but wirelength, and four pins hold
+  little.
+- **The estimate the rounds steer by is loose and does not settle.** It is
+  one and a half to two times what routes, and a round can end later than
+  it began (21.9 to 28.9; 30.9 to 36.6): the weights are one estimate's for
+  a whole round, so a path the round's own moves make late is not seen
+  until the next.
+- **Growing the region to what the design needs is the better default**,
+  and it is what the flow does. Those builds also cost about half the
+  instructions (2 200 to 2 900 G against 4 000 to 4 700 G). The whole-die
+  `--region` in the H.264 blocks' and consoles' build commands is what to
+  take out.
+
+`--place-rounds best` on the later version, whole die: seed 1 kept round
+2 and routed 13.64 for 14.27; seed 2 kept its last round and is the same
+build; seed 3 kept round 2 and routed **12.79 for 10.67**. On `h264_dpb`
+it was better on three seeds of three. An estimate that is half as much
+again as the route is not one to choose a placement by, so the option
+stays off.
+
+Not measured: the earlier version in the flow's own region, more than
+three seeds of anything, and why seed 1 on the whole die is as bad as it
+is. Four of the whole-die builds were run two at a time by mistake; they
+are deterministic, and seed 1 gives the 14.27 ns it gave elsewhere.
+
 ### A design note: routing in parallel, with one answer (2026-12-03)
 
 Not built. Written down so that the reasoning is not lost; nothing in it
