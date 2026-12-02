@@ -320,6 +320,12 @@ to disagree with, and `cic_seed` is only ever compared with `78` and
   processor also waits there was not found documented, and the boot
   code is written as if it does not have to. It is reported to that
   package's author as a question of speed.
+* **Those figures are from `n64_rsp` as it was first built; on the one
+  after its area and speed pass the run was repeated for 600 000 clocks
+  only.** The same 129 instructions agree, with the same one value
+  given, and the processor then stood still to the end of the run, its
+  bus asking for `0400_0358`: the megabyte takes more than 600 000
+  clocks and how many was not measured again.
 
 ## Text
 

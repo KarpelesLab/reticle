@@ -37,6 +37,15 @@
 //! the executor's memory map and this RTL's were written by different
 //! authors on different branches from the same public documents, and
 //! had never been compared before this file.
+//!
+//! **The executor has the processor's caches and the RTL has none**
+//! (`Machine::new` sets `cpu.cache`; `docs/n64.md` section 4 says where
+//! the RTL's are to go). Nothing run here tells the two apart: no
+//! program below writes an instruction it has already run, or reads
+//! through one segment what it wrote through the other without the
+//! CACHE instruction between. A ROM that does will diverge here, and
+//! the divergence will be the RTL's want of a cache, not a fault in
+//! either.
 
 #![cfg(all(feature = "verilog", feature = "sim"))]
 
