@@ -236,3 +236,18 @@ enc high8_aq_64x48    "$(cellrot 64x48 3 0.03),noise=alls=20:allf=t" 4 \
 # CABAC, whose 8x8 blocks arrive whole (COEF_BLK category 7).
 enc high8_cabac_64x48 "$(cellrot 64x48 4 0.04)" 5 \
     "keyint=60:qp=24:partitions=all:ref=1:8x8dct=1:cabac=1:weightp=0:bframes=0"
+
+# Scaling matrices without B pictures, which is what the hardware takes of
+# them: x264's `cqm=jvt` (the default lists of Tables 7-3 and 7-4, sent in
+# the PPS) over a fade, which makes it choose Intra_16x16, Intra_8x8 and
+# inter macroblocks of both transforms in four small pictures, with its
+# weighted prediction left on. Then what x264 never writes, by
+# tools/h264_craft.py from this stream's own slices: lists in the SPS, in
+# both, every fall-back of Table 7-2, lists that end early, and a period
+# with none; and the same under a seq_parameter_set_id of 5. So the two
+# crafted streams must be made after this one, and are made again when it
+# changes. Made with ffmpeg 9.0.1.
+enc cqm_p_64x48       "testsrc2=s=64x48:r=30,fade=t=in:st=0:d=0.3,rotate=a=0.03*n:c=gray" 4 \
+    "keyint=60:qp=26:8x8dct=1:cqm=jvt:bframes=0:partitions=all:ref=2"
+craft craft_scl
+craft craft_scl_far

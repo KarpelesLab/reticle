@@ -44,13 +44,21 @@
 //   d = (c * LevelScale4x4(qP % 6, i, j)) << (qP / 6 - 4)     qP >= 24
 //   d = (c * LevelScale4x4 + 2^(3 - qP/6)) >> (4 - qP / 6)    qP <  24
 //   with LevelScale4x4 = weightScale4x4(i, j) * normAdjust4x4 (8-313).
-//   **The weights are the flat 16 of Flat_4x4_16 and Flat_8x8_16**,
-//   which is what every stream without scaling matrices uses (all of
-//   Baseline and Main, and High unless the SPS or PPS sends lists — which
-//   `h264_parse` refuses). `weight` and `weight8` below are the two
-//   places a scaling list would enter: ScalingList4x4[iYCbCr + 3 *
-//   mbIsInterFlag] and ScalingList8x8[mbIsInterFlag], each read through
-//   its inverse zig-zag (8.5.9).
+//   The weights are a table of 256 bytes that stage A writes from the
+//   picture's `SCL` tokens, already through the inverse zig-zag: the
+//   six 4x4 lists at {0, list, 4i + j} and the two 8x8 ones at
+//   {1, list - 6, 8i + j}. A block reads ScalingList4x4[iYCbCr + 3 *
+//   mbIsInterFlag] or ScalingList8x8[mbIsInterFlag] (8.5.9). **Until
+//   the first write after `scl_clr` every weight is 16**, Flat_4x4_16
+//   and Flat_8x8_16, which is every picture whose parameter sets send no
+//   matrix; a picture that sends one sends all 224 weights.
+//   LevelScale is formed a stage before the multiplier that uses it: the
+//   weight is read beside the level (the same address, the same cycle),
+//   multiplied by normAdjust in lookup tables, and registered, so the
+//   scale stage starts from a register where it used to start from a
+//   table of normAdjust. The three LevelScale(m, 0, 0) of the DC paths
+//   (8-321, 8-322, 8-326) are registers too, from the six weights at
+//   position (0, 0) of the 4x4 lists, which are kept as they are written.
 //
 // The 8x8 transform (`t8`, transform_size_8x8_flag)
 //   Stage A writes an 8x8 luma block's levels at their raster position
@@ -86,6 +94,12 @@ module h264_residual (
     // Forget every block of a half, before stage A fills it again.
     input  wire        clr_en,
     input  wire        clr_half,
+    // Scaling matrices, from stage A, between pictures: `scl_clr` makes
+    // every weight 16 again, and a write sets weightScale at one position.
+    input  wire        scl_clr,
+    input  wire        scl_we,
+    input  wire [7:0]  scl_wa,
+    input  wire [7:0]  scl_wd,
 
     // One macroblock: the half it is in and its parameters, held from
     // `go` until `done`.
@@ -111,6 +125,7 @@ module h264_residual (
 );
     localparam [2:0] K_I4  = 3'd0;
     localparam [2:0] K_I16 = 3'd1;
+    localparam [2:0] K_INT = 3'd2;
     localparam [2:0] K_PCM = 3'd3;
 
     // -----------------------------------------------------------------
@@ -124,6 +139,27 @@ module h264_residual (
     always @(posedge clk) begin
         if (cw_en) cmem[cw_addr] <= cw_data;
         if (mw_en) mmem[mw_addr] <= mw_mask;
+    end
+
+    // weightScale, and whether any has been written since `scl_clr`.
+    // `w00` is the six 4x4 lists' weight at (0, 0), list 0 lowest.
+    reg [7:0]  wtab [0:255];
+    reg        scl_on;
+    reg [47:0] w00;
+    always @(posedge clk) begin
+        if (scl_we) wtab[scl_wa] <= scl_wd;
+    end
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            scl_on <= 1'b0;
+            w00    <= {6{8'd16}};
+        end else if (scl_clr) begin
+            scl_on <= 1'b0;
+            w00    <= {6{8'd16}};
+        end else if (scl_we) begin
+            scl_on <= 1'b1;
+            if (!scl_wa[7] && scl_wa[3:0] == 4'd0) w00[8 * scl_wa[6:4] +: 8] <= scl_wd;
+        end
     end
 
     always @(posedge clk or negedge rst_n) begin
@@ -222,11 +258,16 @@ module h264_residual (
         end
     endfunction
 
-    // weightScale4x4(i, j): Flat_4x4_16. The place for a scaling list.
-    function [7:0] weight;
-        input [3:0] pos;
+    // weightScale * normAdjust: six shifted copies of the weight added,
+    // which the flow maps four lookup tables deep where it made a `*`
+    // of this size fifteen.
+    function [13:0] wmul;
+        input [7:0] w;
+        input [5:0] n;
         begin
-            weight = 8'd16;
+            wmul = (n[0] ? {6'd0, w} : 14'd0) + (n[1] ? {5'd0, w, 1'b0} : 14'd0)
+                 + (n[2] ? {4'd0, w, 2'b00} : 14'd0) + (n[3] ? {3'd0, w, 3'b000} : 14'd0)
+                 + (n[4] ? {2'd0, w, 4'b0000} : 14'd0) + (n[5] ? {1'd0, w, 5'b00000} : 14'd0);
         end
     endfunction
 
@@ -299,32 +340,19 @@ module h264_residual (
         end
     endfunction
 
-    // weightScale8x8(i, j): Flat_8x8_16. The place for a scaling list.
-    function [7:0] weight8;
-        input [5:0] pos;
-        begin
-            weight8 = 8'd16;
-        end
-    endfunction
-
-    // 8-336 / 8-337 for a 4x4 block (`pos[3:0]`), and their 8x8
-    // counterparts of 8.5.13.1 (`pos`, with `is8`): the same product,
-    // and a shift that starts two places further down.
+    // 8-336 / 8-337 for a 4x4 block, and their 8x8 counterparts of
+    // 8.5.13.1 (with `is8`): the same product with the position's
+    // LevelScale, and a shift that starts two places further down.
     function signed [15:0] scale_ac;
         input signed [15:0] c;
         input [6:0] dm;                // {qP / 6, qP % 6}
-        input [5:0] pos;
+        input [13:0] lsu;              // LevelScale(qP % 6, i, j)
         input       is8;
-        reg        [13:0] lsu;
         reg signed [29:0] ls;
         reg signed [29:0] prod;
         reg signed [29:0] r;
         reg        [3:0]  base;
         begin
-            if (is8)
-                lsu = weight8(pos) * norm_adjust8(dm[2:0], pos_class8(pos));
-            else
-                lsu = weight(pos[3:0]) * norm_adjust(dm[2:0], pos_class(pos[3:0]));
             ls   = $signed({16'd0, lsu});
             prod = $signed({{14{c[15]}}, c}) * ls;
             base = is8 ? 4'd6 : 4'd4;
@@ -336,22 +364,16 @@ module h264_residual (
         end
     endfunction
 
-    // LevelScale4x4(qP % 6, 0, 0).
-    function [12:0] ls00;
-        input [2:0] m;
-        begin
-            ls00 = weight(4'd0) * norm_adjust(m, 2'd0);
-        end
-    endfunction
-
-    // 8-321 / 8-322: one Intra_16x16 DC value from its Hadamard result.
+    // 8-321 / 8-322: one Intra_16x16 DC value from its Hadamard result,
+    // with LevelScale4x4(qP % 6, 0, 0).
     function signed [15:0] scale_dcy;
         input signed [19:0] f;
         input [6:0] dm;
+        input [12:0] ls00;
         reg signed [33:0] prod;
         reg signed [33:0] r;
         begin
-            prod = $signed({{14{f[19]}}, f}) * $signed({21'd0, ls00(dm[2:0])});
+            prod = $signed({{14{f[19]}}, f}) * $signed({21'd0, ls00});
             if (dm[6:3] >= 4'd6)
                 r = prod <<< (dm[6:3] - 4'd6);
             else
@@ -364,10 +386,11 @@ module h264_residual (
     function signed [15:0] scale_dcc;
         input signed [19:0] f;
         input [6:0] dm;
+        input [12:0] ls00;
         reg signed [33:0] prod;
         reg signed [33:0] r;
         begin
-            prod = $signed({{14{f[19]}}, f}) * $signed({21'd0, ls00(dm[2:0])});
+            prod = $signed({{14{f[19]}}, f}) * $signed({21'd0, ls00});
             r = (prod <<< dm[6:3]) >>> 5;
             scale_dcc = r[15:0];
         end
@@ -376,6 +399,23 @@ module h264_residual (
     wire [6:0] dm_y  = divmod6(qp_y);
     wire [6:0] dm_cb = divmod6(qp_cb);
     wire [6:0] dm_cr = divmod6(qp_cr);
+
+    // LevelScale4x4(qP % 6, 0, 0) of the three DC paths: the Intra_16x16
+    // DC's is list 0's, a chroma DC's its component's intra or inter
+    // list's. The macroblock's parameters hold from `go`, and the first
+    // of these is used sixteen cycles later (eight for chroma).
+    wire        mb_inter = (kind == K_INT);
+    reg  [12:0] ls_dcy, ls_dccb, ls_dccr;
+    wire [13:0] ls_dcy_n  = wmul(w00[7:0], {1'b0, norm_adjust(dm_y[2:0], 2'd0)});
+    wire [13:0] ls_dccb_n = wmul(mb_inter ? w00[39:32] : w00[15:8],
+                                 {1'b0, norm_adjust(dm_cb[2:0], 2'd0)});
+    wire [13:0] ls_dccr_n = wmul(mb_inter ? w00[47:40] : w00[23:16],
+                                 {1'b0, norm_adjust(dm_cr[2:0], 2'd0)});
+    always @(posedge clk) begin
+        ls_dcy  <= ls_dcy_n[12:0];
+        ls_dccb <= ls_dccb_n[12:0];
+        ls_dccr <= ls_dccr_n[12:0];
+    end
 
     // -----------------------------------------------------------------
     // The walk
@@ -478,6 +518,21 @@ module h264_residual (
         cq <= cmem[rd_a];
     end
 
+    // Beside the level, its LevelScale: the weight of the block's list at
+    // the position being read, times normAdjust.
+    wire        rd_is8  = t8 && !blk[4];
+    wire [2:0]  rd_list = (mb_inter ? 3'd3 : 3'd0) +
+                          ((blk >= 5'd20) ? 3'd2 : ((blk >= 5'd16) ? 3'd1 : 3'd0));
+    wire [7:0]  rd_wa   = rd_is8 ? {1'b1, mb_inter, blk[1:0], pos} : {1'b0, rd_list, pos};
+    wire [7:0]  rd_w    = scl_on ? wtab[rd_wa] : 8'd16;
+    wire [6:0]  rd_dm   = (blk >= 5'd20) ? dm_cr : ((blk >= 5'd16) ? dm_cb : dm_y);
+    wire [5:0]  rd_norm = rd_is8 ? norm_adjust8(rd_dm[2:0], pos_class8({blk[1:0], pos}))
+                                 : {1'b0, norm_adjust(rd_dm[2:0], pos_class(pos))};
+    reg  [13:0] lsq;
+    always @(posedge clk) begin
+        lsq <= wmul(rd_w, rd_norm);
+    end
+
     // Scale stage: the transform's input.
     wire signed [15:0] lvl = r_bit ? $signed(cq) : 16'sd0;
     wire [6:0] r_dm = (r_blk >= 5'd20) ? dm_cr : ((r_blk >= 5'd16) ? dm_cb : dm_y);
@@ -488,8 +543,7 @@ module h264_residual (
     wire r_is8 = t8 && !r_blk[4];
     // One call, so one multiplier: the position is the 8x8 block's or
     // the 4x4 block's.
-    wire signed [15:0] r_scaled =
-        scale_ac(lvl, r_dm, r_is8 ? {r_blk[1:0], r_pos} : {2'b00, r_pos}, r_is8);
+    wire signed [15:0] r_scaled = scale_ac(lvl, r_dm, lsq, r_is8);
     reg               t_v;
     reg               t_v8;
     reg signed [15:0] t_d;
@@ -598,10 +652,10 @@ module h264_residual (
 
             // ---- transform output ----
             if (o_valid && o_had) begin
-                dcy[{o_row, 2'd0}] <= scale_dcy(o_data[19:0],  dm_y);
-                dcy[{o_row, 2'd1}] <= scale_dcy(o_data[39:20], dm_y);
-                dcy[{o_row, 2'd2}] <= scale_dcy(o_data[59:40], dm_y);
-                dcy[{o_row, 2'd3}] <= scale_dcy(o_data[79:60], dm_y);
+                dcy[{o_row, 2'd0}] <= scale_dcy(o_data[19:0],  dm_y, ls_dcy);
+                dcy[{o_row, 2'd1}] <= scale_dcy(o_data[39:20], dm_y, ls_dcy);
+                dcy[{o_row, 2'd2}] <= scale_dcy(o_data[59:40], dm_y, ls_dcy);
+                dcy[{o_row, 2'd3}] <= scale_dcy(o_data[79:60], dm_y, ls_dcy);
             end
 
             // PCM samples: four to a word, written below.
@@ -648,7 +702,8 @@ module h264_residual (
                     end else begin
                         // One a cycle, through one multiplier: Cb's four,
                         // then Cr's.
-                        dcc[pos[2:0]] <= scale_dcc(cdc_f, pos[2] ? dm_cr : dm_cb);
+                        dcc[pos[2:0]] <= scale_dcc(cdc_f, pos[2] ? dm_cr : dm_cb,
+                                                   pos[2] ? ls_dccr : ls_dccb);
                         pos <= pos + 4'd1;
                         if (pos == 4'd7) begin
                             blk   <= 5'd0;

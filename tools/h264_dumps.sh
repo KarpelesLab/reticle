@@ -23,6 +23,7 @@ dump p_32x32_dump     3 "an IDR and two P pictures of 2x2 macroblocks, rotating:
 dump craft_pcm        4 "2x2 macroblocks: an all-I_PCM IDR, I_PCM beside Intra_4x4, I_PCM inside two P pictures"
 dump i8_48x32_modes   3 "three IDR pictures of 3x2 macroblocks, High profile: Intra_8x8 with every prediction mode, beside Intra_4x4"
 dump high8_cip_48x32  4 "an IDR and three P pictures of 3x2 macroblocks, High profile: the 8x8 transform in inter macroblocks, Intra_8x8 under constrained_intra_pred"
+dump cqm_p_64x48      2 "an IDR and a P picture of 4x3 macroblocks, High profile, CABAC: scaling matrices (the default lists, sent in the PPS) over Intra_16x16, Intra_8x8 and inter macroblocks; weighted prediction"
 
 # The token dump alone, for h264_parse's CABAC: the recon and inter files of
 # these are not committed. tests/ip_h264_parse.rs has the same list (TOKENS)

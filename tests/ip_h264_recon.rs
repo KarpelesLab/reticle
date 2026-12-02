@@ -848,7 +848,10 @@ fn residual_run(
 /// DCs assigned to the wrong blocks (Figure 8-6), chroma DC with c01 and
 /// c10 swapped, a chroma block scaled with the luma QP, the transform's
 /// passes in the wrong order, stale coefficients, and a coded block
-/// reported as zero. Would not catch a misreading the model shares.
+/// reported as zero. Would not catch a misreading the model shares, nor
+/// anything about scaling matrices: every weight here is 16, here and
+/// in the 8x8 test below (`recon_matches_the_models_dumps_of_real_streams`
+/// has a stream with matrices, and `tests/ip_h264_dec.rs` more).
 #[test]
 fn residual_matches_8_5_for_every_kind() {
     let design = design("h264_residual");
@@ -863,6 +866,10 @@ fn residual_matches_8_5_for_every_kind() {
             ("mw_mask", 16),
             ("clr_en", 1),
             ("clr_half", 1),
+            ("scl_clr", 1),
+            ("scl_we", 1),
+            ("scl_wa", 8),
+            ("scl_wd", 8),
             ("go", 1),
             ("half", 1),
             ("kind", 3),
@@ -1086,6 +1093,10 @@ fn residual_matches_8_5_13_for_8x8_blocks() {
             ("mw_mask", 16),
             ("clr_en", 1),
             ("clr_half", 1),
+            ("scl_clr", 1),
+            ("scl_we", 1),
+            ("scl_wa", 8),
+            ("scl_wd", 8),
             ("go", 1),
             ("half", 1),
             ("kind", 3),
@@ -3794,10 +3805,17 @@ fn recon_matches_the_models_dumps_of_real_streams() {
     ]
     .iter()
     .chain(HIGH_DUMPS.iter())
+    .chain(SCL_DUMPS.iter())
     {
         decode_dump(&dir, name);
     }
 }
+
+/// The committed dump of a stream with scaling matrices: x264's
+/// `cqm=jvt`, the default lists of Tables 7-3 and 7-4 sent in the PPS,
+/// over a picture of Intra_16x16 macroblocks (the DC path's weight) and
+/// one of Intra_8x8 and inter macroblocks.
+const SCL_DUMPS: [&str; 1] = ["cqm_p_64x48"];
 
 /// The committed dumps of High-profile streams: Intra_8x8 with every
 /// mode, and P pictures with the 8x8 transform, Intra_8x8 under

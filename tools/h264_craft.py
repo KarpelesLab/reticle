@@ -20,9 +20,18 @@ from 9.3.3.1 for just these macroblock types. That is what makes I_PCM
 under CABAC -- the terminating bin, the alignment, the samples and the
 encoder starting again (9.3.1.2) -- which libx264 does not write either.
 
+The `craft_scl*` streams are made another way, because scaling lists
+are only worth anything over real residuals, which this writer does not
+make: they are a committed libx264 stream (`cqm_p_64x48`) whose slices are
+kept bit for bit and whose parameter sets are rewritten, with the
+scaling lists of 7.3.2.1.1.1 this file writes in place of the encoder's.
+The slices then decode to other pictures than the encoder meant, which
+does not matter: ffmpeg and the model are given the same bytes.
+
 Usage: h264_craft.py NAME OUT.264      NAME is one of the STREAMS below
 """
 
+import os
 import sys
 
 
@@ -632,7 +641,263 @@ def reorder_stream():
     return bytes(s.out)
 
 
+# ---------------------------------------------------------------------------
+# Scaling lists: a real stream's slices under rewritten parameter sets
+# ---------------------------------------------------------------------------
+
+class Bits:
+    """A reader over a string of '0' and '1'."""
+
+    def __init__(self, bits):
+        self.bits = bits
+        self.pos = 0
+
+    def u(self, n):
+        v = int(self.bits[self.pos:self.pos + n], 2) if n else 0
+        self.pos += n
+        return v
+
+    def ue(self):
+        zeros = 0
+        while self.bits[self.pos] == "0":
+            zeros += 1
+            self.pos += 1
+        self.pos += 1
+        return (1 << zeros) - 1 + self.u(zeros)
+
+    def se(self):
+        k = self.ue()
+        return (k + 1) // 2 if k % 2 else -(k // 2)
+
+
+def ue_bits(v):
+    b = bin(v + 1)[2:]
+    return "0" * (len(b) - 1) + b
+
+
+def se_bits(v):
+    return ue_bits(2 * v - 1 if v > 0 else -2 * v)
+
+
+def split_nals(data):
+    """The NAL units of an Annex B stream, header byte first, with the
+    emulation prevention bytes still in."""
+    out = []
+    i = 0
+    start = None
+    while i + 3 <= len(data):
+        if data[i:i + 3] == b"\x00\x00\x01":
+            if start is not None:
+                out.append(data[start:i].rstrip(b"\x00"))
+            start = i + 3
+            i += 3
+        else:
+            i += 1
+    out.append(data[start:])
+    return out
+
+
+def rbsp_bits(nal_unit):
+    """A NAL unit's RBSP as a bit string, without rbsp_trailing_bits."""
+    body = bytearray()
+    zeros = 0
+    for b in nal_unit[1:]:
+        if zeros >= 2 and b == 3:
+            zeros = 0
+            continue
+        body.append(b)
+        zeros = zeros + 1 if b == 0 else 0
+    bits = "".join(format(b, "08b") for b in body).rstrip("0")
+    return bits[:-1]
+
+
+def nal_of(header, bits):
+    bits += "1"
+    bits += "0" * (-len(bits) % 8)
+    rbsp = bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
+    return b"\x00\x00\x00\x01" + bytes([header]) + escape(rbsp)
+
+
+def skip_scaling_lists(r, count):
+    for i in range(count):
+        if r.u(1):
+            last = 8
+            nxt = 8
+            for _ in range(16 if i < 6 else 64):
+                if nxt != 0:
+                    nxt = (last + r.se() + 256) % 256
+                if nxt != 0:
+                    last = nxt
+
+
+# One list of a scaling matrix, as it is to be written:
+#   None            scaling_list_present_flag 0: the fall-back rule
+#   "default"       present, and its first delta_scale makes nextScale 0
+#   [v, v, ...]     present; when shorter than the list, a delta_scale
+#                   that makes nextScale 0 follows, and the rest of the
+#                   list repeats the last value
+def scaling_matrix_bits(lists):
+    out = ""
+    for i, lst in enumerate(lists):
+        size = 16 if i < 6 else 64
+        if lst is None:
+            out += "0"
+            continue
+        out += "1"
+        last = 8
+        values = [0] if lst == "default" else list(lst) + ([0] if len(lst) < size else [])
+        for v in values:
+            delta = v - last
+            if delta > 127:
+                delta -= 256
+            if delta < -128:
+                delta += 256
+            out += se_bits(delta)
+            last = v
+    return out
+
+
+def rewrite_sps(nal_unit, lists=None, sps_id=None):
+    """A High-profile 4:2:0 SPS with seq_scaling_matrix replaced (`lists`:
+    eight entries, or None for seq_scaling_matrix_present_flag 0) and, if
+    given, another seq_parameter_set_id. Everything else, the VUI
+    included, is copied bit for bit."""
+    bits = rbsp_bits(nal_unit)
+    r = Bits(bits)
+    assert r.u(8) >= 100, "the base stream is High profile"
+    r.u(16)
+    id_at = r.pos
+    old_id = r.ue()
+    id_end = r.pos
+    assert r.ue() == 1, "4:2:0"
+    r.ue()
+    r.ue()
+    r.u(1)
+    flag_at = r.pos
+    if r.u(1):
+        skip_scaling_lists(r, 8)
+    matrix = "0" if lists is None else "1" + scaling_matrix_bits(lists)
+    new_id = old_id if sps_id is None else sps_id
+    return nal_of(nal_unit[0], bits[:id_at] + ue_bits(new_id) + bits[id_end:flag_at]
+                  + matrix + bits[r.pos:])
+
+
+def rewrite_pps(nal_unit, lists=None, sps_id=None):
+    """A PPS with pic_scaling_matrix replaced (`lists`: six entries and
+    two more when transform_8x8_mode_flag is 1, or None for
+    pic_scaling_matrix_present_flag 0) and, if given, another
+    seq_parameter_set_id."""
+    bits = rbsp_bits(nal_unit)
+    r = Bits(bits)
+    r.ue()
+    id_at = r.pos
+    old_id = r.ue()
+    id_end = r.pos
+    r.u(2)
+    assert r.ue() == 0, "one slice group"
+    r.ue()
+    r.ue()
+    r.u(3)
+    r.se()
+    r.se()
+    r.se()
+    r.u(3)
+    assert r.pos < len(bits), "the base stream's PPS has transform_8x8_mode_flag"
+    t8 = r.u(1)
+    flag_at = r.pos
+    if r.u(1):
+        skip_scaling_lists(r, 6 + 2 * t8)
+    if lists is not None:
+        assert len(lists) == 6 + 2 * t8
+    matrix = "0" if lists is None else "1" + scaling_matrix_bits(lists)
+    new_id = old_id if sps_id is None else sps_id
+    return nal_of(nal_unit[0], bits[:id_at] + ue_bits(new_id) + bits[id_end:flag_at]
+                  + matrix + bits[r.pos:])
+
+
+def scl_base():
+    """The SPS, the PPS and the first three slices -- an IDR picture and
+    two P pictures -- of the committed `cqm_p_64x48`."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "..", "testdata", "ip", "h264", "cqm_p_64x48.264")
+    with open(path, "rb") as f:
+        nals = split_nals(f.read())
+    sps = [n for n in nals if n[0] & 31 == 7]
+    pps = [n for n in nals if n[0] & 31 == 8]
+    slices = [n for n in nals if n[0] & 31 in (1, 5)]
+    assert len(sps) == 1 and len(pps) == 1 and len(slices) + 2 == len(nals)
+    return sps[0], pps[0], b"".join(b"\x00\x00\x00\x01" + n for n in slices[:3])
+
+
+def scl_ramp(n, lo, num, den, wobble):
+    """A list of n weights rising from lo by num/den an entry, with a
+    ripple, so that every entry of every list is told from its neighbours
+    and from the default lists. Kept between 6 and 48, about the range of
+    Tables 7-3 and 7-4, so that the encoder's levels still scale to
+    values 8.5.12.1 allows."""
+    return [min(48, max(6, lo + (j * num) // den + wobble * (j % 3 - 1))) for j in range(n)]
+
+
+def scl_stream():
+    """Four copies of the base stream's three pictures, each an IDR period under
+    its own parameter sets, which between them use every row of Table 7-2
+    and both fall-back rules:
+
+      1  lists in the SPS alone (fall-back rule A)
+      2  the same SPS, and lists in the PPS that fall back to it (rule B)
+      3  lists in the PPS alone (rule A again, from the PPS)
+      4  no lists at all: Flat_4x4_16 and Flat_8x8_16 after three periods
+         of something else
+    """
+    sps, pps, slices = scl_base()
+    sps_lists = [
+        scl_ramp(16, 9, 2, 1, 1),           # 0  Intra Y: explicit
+        None,                               # 1  Intra Cb: list 0
+        "default",                          # 2  Intra Cr: Default_4x4_Intra
+        None,                               # 3  Inter Y: Default_4x4_Inter
+        scl_ramp(5, 12, 3, 1, 0),           # 4  Inter Cb: five, then repeated
+        None,                               # 5  Inter Cr: list 4
+        scl_ramp(64, 8, 1, 2, 1),           # 6  8x8 Intra: explicit
+        None,                               # 7  8x8 Inter: Default_8x8_Inter
+    ]
+    pps_b = [
+        None,                               # 0  the SPS's list 0
+        scl_ramp(16, 10, 3, 2, 2),          # 1  explicit
+        None,                               # 2  list 1
+        "default",                          # 3  Default_4x4_Inter
+        None,                               # 4  list 3, so that default
+        scl_ramp(16, 30, -1, 1, 1),         # 5  explicit, falling
+        None,                               # 6  the SPS's list 6
+        scl_ramp(9, 9, 2, 1, 0),            # 7  nine, then repeated
+    ]
+    pps_a = [
+        None,                               # 0  Default_4x4_Intra
+        None,                               # 1  list 0
+        scl_ramp(16, 9, 2, 1, 2),           # 2  explicit
+        scl_ramp(16, 12, 1, 1, 1),          # 3  explicit
+        "default",                          # 4  Default_4x4_Inter
+        None,                               # 5  list 4
+        "default",                          # 6  Default_8x8_Intra
+        None,                               # 7  Default_8x8_Inter
+    ]
+    out = b""
+    for s_lists, p_lists in ((sps_lists, None), (sps_lists, pps_b), (None, pps_a), (None, None)):
+        out += rewrite_sps(sps, s_lists) + rewrite_pps(pps, p_lists) + slices
+    return out
+
+
+def scl_far_stream():
+    """The base stream's pictures under seq_parameter_set_id 5 with scaling
+    lists in the SPS: a matrix in a parameter set whose id is past the
+    ones `h264_parse` keeps lists for."""
+    sps, pps, slices = scl_base()
+    lists = [scl_ramp(16, 8, 2, 1, 1)] + [None] * 7
+    return rewrite_sps(sps, lists, sps_id=5) + rewrite_pps(pps, None, sps_id=5) + slices
+
+
 STREAMS = {
+    "craft_scl": scl_stream,
+    "craft_scl_far": scl_far_stream,
     "craft_pcm": pcm_stream,
     "craft_cabac_pcm": cabac_pcm_stream,
     "craft_dup_list": dup_list_stream,

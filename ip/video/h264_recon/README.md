@@ -38,8 +38,8 @@ bit-exact with ffmpeg) decodes them — see *What is and is not checked*.
 **Profiles.** Baseline, and of High profile the 8x8 transform (8.5.13),
 Intra_8x8 with its reference sample filter (8.3.2) and the deblocking
 filter's rules for 8x8-transformed macroblocks (8.7), with CAVLC's
-tokens or CABAC's. Not B slices, and not scaling matrices, which
-`h264_parse` refuses: see *Not done*, which also says why **a stream
+tokens or CABAC's, and scaling matrices (since 2 December 2026; *B1 —
+residuals*). Not B slices: see *Not done*, which also says why **a stream
 x264 wrote with its default weighted P prediction does not come out
 right** of this block on its own, and that it does out of `h264_dec`.
 
@@ -129,18 +129,42 @@ know the difference. A coded 8x8 block costs 65 cycles, one with no
 level two, and the macroblock waits once, up to 25 cycles, for the last
 8x8 block's words before chroma, whose words want the same write port.
 
-**Scaling matrices are the flat 16 of Flat_4x4_16 and Flat_8x8_16**,
-which is every stream that sends none. `h264_parse` refuses a stream
-that sends one (`ERROR` 4), and no token carries a list, so explicit
-matrices remain refused by the decoder as a whole. What they would take
-here is small and is not done: a 224-entry table of weights (six 4x4
-lists and two 8x8 ones, written through the inverse zig-zags as the
-lists arrive in tokens that do not exist yet), read by {list, position}
-where `weight` and `weight8` in `h264_residual.v` return 16 today — the
-list being Y/Cb/Cr and intra/inter, 8.5.9; an 8x6 multiplier in front
-of the one DSP block, whose 13-bit operand becomes 14; and the weight
-at position (0, 0) of three lists for the Intra_16x16 and chroma DC
-paths, which use LevelScale4x4(m, 0, 0) alone.
+**Scaling matrices** (8.5.9; added 2 December 2026). `h264_parse` sends a
+picture's eight lists as `SCL` tokens, fall-back rules applied
+(docs/h264-decoder.md §1.3), and stage A writes each weight into a
+256-byte table in `h264_residual` through the inverse zig-zag it already
+has for coefficients: the six 4x4 lists at {0, list, 4i + j}, the two
+8x8 ones at {1, list − 6, 8i + j}. A block reads the list of its
+component and of whether its macroblock is inter: ScalingList4x4[iYCbCr
++ 3 × mbIsInterFlag], ScalingList8x8[mbIsInterFlag].
+
+- *Where the weight enters.* It is read beside the level — the same
+  block and position, the same cycle — multiplied by normAdjust as six
+  shifted adds, and registered as LevelScale. The scale stage's
+  multiplier then starts from that register, where it started from the
+  macroblock's QP: the division of QP by six and the choice of
+  normAdjust have moved a stage earlier, with the weight. The path this
+  file names as its longest (*Resources*) went through exactly those.
+- *The DC paths* (Intra_16x16's 8-321 and 8-322, chroma's 8-326) use
+  LevelScale4x4(m, 0, 0) alone: the weight at (0, 0) of list 0, and of
+  the component's intra or inter list. Those six weights are kept in
+  registers as they are written, and the three products are registers
+  too.
+- *Flat.* `SPS_DIMS` starts every picture. Stage A stops there until the
+  residual stage has finished every macroblock handed to it, then clears
+  one bit; until an `SCL` token sets it again every weight reads as 16.
+  So a picture with no matrix after one with matrices is flat, and no
+  weight changes under a macroblock of the picture before. In `h264_dec`
+  that wait is always over already, because `h264_dpb` holds the next
+  picture's tokens until this one is in memory.
+
+*Until then this paragraph said:* "Scaling matrices are the flat 16 of
+Flat_4x4_16 and Flat_8x8_16 ... What they would take here is small and
+is not done: a 224-entry table of weights ... an 8x6 multiplier in front
+of the one DSP block ... and the weight at position (0, 0) of three
+lists for the DC paths." That is what was built, except that the
+multiplier went a stage in front of the DSP block and not in front of it
+in the same cycle.
 
 ### B2 — prediction plus residual
 
@@ -323,6 +347,25 @@ written, and the difference is the useful part:
   SRL16Es by leaving its reset out; nothing reads a lane the block's own
   rows did not write.
 
+**With scaling matrices** (2 December 2026), the same command on the
+commit before and on this one:
+
+| | before | with scaling matrices |
+|---|---|---|
+| LUT6 | 23 622, 10 levels | 23 947, 10 levels |
+| flip-flops | 7 568 | 7 661 |
+| distributed RAM cells | 61 RAM32M, 24 RAM32X1D, 21 RAM64M, 3 RAM64X1D | the same and 12 RAM64M more (the weights) |
+| block RAM, DSP48E1, SRL16E | 8 + 5, 20, 112 | the same |
+| CARRY4 | 1 793 | 1 839 |
+
+**325 lookup tables and 93 flip-flops**, no multiplier block: the
+table, three small products for the DC paths and one for the blocks.
+(The "before" column is two lookup tables under the table above for the
+same RTL: the flow moved in between.) `h264_residual` alone is 5 653 for
+5 376, `h264_tokin` 3 927 for 3 893.
+
+**Routed with scaling matrices: not measured when this was written.** The routed figures below are the design before them.
+
 Each module on its own, the same way: `h264_intra` 7 179, `h264_residual`
 5 376 (4 054 before; `h264_itrans8` is 1 196 of it), `h264_tokin` 3 893
 (3 596 before).
@@ -386,7 +429,7 @@ turn under the edges (see its header).
 | the table of lanes in `h264_intra_sel_rom` | `tools/h264_recon_tables.py --check` | **not in the gate**: the generator is Python and nothing runs it there. The table is checked through what it predicts, by the two tests above and the streams |
 | the deblocking order, slot and line buffer movement, every sample sent once | whole pictures with back-pressure | **checked** against the model |
 | bS derivation, token fields, the stages in step, bursts inside a row | eight pictures end to end through an SDRAM model | **checked** against the model |
-| **every sample of every picture of real streams** | `recon_matches_the_models_dumps_of_real_streams`: the six committed dumps (`testdata/ip/h264_*_{intra_32x32_qp26,intra_48x32_qp12,p_32x32_dump,craft_pcm,i8_48x32_modes,high8_cip_48x32}.txt`), 16 pictures. `recon_matches_more_of_the_models_dumps` (ignored; `RETICLE_H264_DUMPS`), run on 1 December 2026 over every stream of `testdata/ip/h264` without B slices or weighted prediction, dumped whole: **39 streams, 181 pictures**. 28 are Baseline, crafted or CABAC intra — QP 1 and 51, Intra_16x16, constrained intra prediction, three slices, FilterOffsets −3/+3 and +6/−6, deblocking off and idc 2, P_Skip-heavy, four references, P_8x8 sub-partitions, cropping, long-term references and every MMCO — and **11 are High profile, 42 pictures**: `i8_48x32_modes`, `i8_cavlc_128x96` and `i8_cabac_128x96` (Intra_8x8, every mode, CAVLC's four-part blocks and CABAC's whole ones), `high8_cip_48x32` and `_64x48` (Intra_8x8 under constrained intra prediction, the 8x8 transform in inter macroblocks), `high8_p_64x48`, `high8_qp1_48x32`, `high8_qp51_48x32`, `high8_slices_64x48`, `high8_aq_64x48`, `high8_cabac_64x48` | **checked** against the model's `post` rows, the model being bit-exact with ffmpeg on these streams (`tests/h264_model.rs`). The tokens are the parser's as the model dumps them; the `MV`s and the inter prediction are taken from the model's inter dump, so this is recon alone. **Four streams do not match and are not expected to**: `high_cavlc_64x48`, `cabac_p_64x48`, `cabac_aq_64x48` and `weightp_64x48`, each of which x264 wrote with weighted P prediction and a picture twice in list 0 (see *Not done*). For the first the picture before deblocking was compared and is identical; for the other three only the fact of the repeated picture was looked at |
+| **every sample of every picture of real streams** | `recon_matches_the_models_dumps_of_real_streams`: the seven committed dumps (`testdata/ip/h264_*_{intra_32x32_qp26,intra_48x32_qp12,p_32x32_dump,craft_pcm,i8_48x32_modes,high8_cip_48x32,cqm_p_64x48}.txt`), 18 pictures; the seventh has scaling matrices (the default lists, in the PPS: a picture of Intra_16x16 macroblocks and one of Intra_8x8 and inter ones). By hand on 2 December 2026 with the ignored test below, dumped whole: `craft_scl` (12 pictures: lists from the SPS, the PPS and both, then none), `i8_cqm_128x96` (2) and the first three pictures of `cqm_p_64x48` — **17 pictures with scaling matrices, every sample**; and nine one-line faults in `h264_residual.v` and `h264_tokin.v` each fail `craft_scl`'s (the Intra_16x16 DC's weight left at 16; chroma DC with the intra and inter lists swapped, and Cr's with Cb's weight; the 8x8 lists swapped; Cr blocks with Cb's list; inter 4x4 blocks with the intra lists; 4x4 and 8x8 weights stored without the zig-zag; the table cleared without waiting for the residual stage). `cqm_p_64x48`'s fourth picture does not match here and is not expected to: its list 0 names a picture twice (*Not done*); through `h264_dec` it does. `recon_matches_more_of_the_models_dumps` (ignored; `RETICLE_H264_DUMPS`), run on 1 December 2026 over every stream of `testdata/ip/h264` without B slices or weighted prediction, dumped whole: **39 streams, 181 pictures**. 28 are Baseline, crafted or CABAC intra — QP 1 and 51, Intra_16x16, constrained intra prediction, three slices, FilterOffsets −3/+3 and +6/−6, deblocking off and idc 2, P_Skip-heavy, four references, P_8x8 sub-partitions, cropping, long-term references and every MMCO — and **11 are High profile, 42 pictures**: `i8_48x32_modes`, `i8_cavlc_128x96` and `i8_cabac_128x96` (Intra_8x8, every mode, CAVLC's four-part blocks and CABAC's whole ones), `high8_cip_48x32` and `_64x48` (Intra_8x8 under constrained intra prediction, the 8x8 transform in inter macroblocks), `high8_p_64x48`, `high8_qp1_48x32`, `high8_qp51_48x32`, `high8_slices_64x48`, `high8_aq_64x48`, `high8_cabac_64x48` | **checked** against the model's `post` rows, the model being bit-exact with ffmpeg on these streams (`tests/h264_model.rs`). The tokens are the parser's as the model dumps them; the `MV`s and the inter prediction are taken from the model's inter dump, so this is recon alone. **Four streams do not match and are not expected to**: `high_cavlc_64x48`, `cabac_p_64x48`, `cabac_aq_64x48` and `weightp_64x48`, each of which x264 wrote with weighted P prediction and a picture twice in list 0 (see *Not done*). For the first the picture before deblocking was compared and is identical; for the other three only the fact of the repeated picture was looked at |
 | the two High dumps hold what they are for | `the_high_profile_dumps_cover_what_they_are_for` counts, from the tokens: every Intra8x8PredMode (12, 10, 11, 12, 9, 4, 8, 9, 9 blocks), 21 Intra_8x8 and 3 inter macroblocks with the 8x8 transform, 7 coded 8x8 blocks in the inter ones, 2 Intra_8x8 macroblocks under constrained intra prediction, 19 macroblock edges with the 8x8 transform on one side only | **checked** |
 | throughput with the 8x8 transform | `recon_keeps_within_the_budget_with_the_8x8_transform` | **counted**, no sample compared |
 
@@ -437,10 +480,15 @@ dumps alone.
 - **The QPC of a neighbouring macroblock** is computed with the current
   slice's chroma offsets. Two slices of one picture with different
   `chroma_qp_index_offset`s (different PPSs) would differ.
-- **Scaling matrices** (High profile's ScalingList4x4 and 8x8): flat
-  only. `h264_parse` refuses a stream that carries them, so they are
-  refused by the decoder and not silently wrong; *B1 — residuals* says
-  what they would take here.
+- ~~**Scaling matrices** (High profile's ScalingList4x4 and 8x8): flat
+  only.~~ **Done** on 2 December 2026 (*B1 — residuals*). What is left
+  of them: `residual_matches_8_5_for_every_kind` and its 8x8 counterpart,
+  the tests against this file's own model of 8.5, still run with flat
+  weights only — the weights are checked against the software model's
+  dumps and, through `h264_dec`, against ffmpeg, and not against a model
+  in the test file; and a weight that takes a coefficient past 16 bits,
+  which a conforming stream cannot have, wraps here as every product
+  does.
 - **A reference picture named twice in one list** — which is the first
   item above, and is **what x264 writes by default from Main profile
   up**: its weighted P prediction (`weightp`) lists a picture a second

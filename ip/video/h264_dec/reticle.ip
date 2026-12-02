@@ -11,10 +11,10 @@
 # picture is written to and each ref_idx names, and output by bumping
 # (C.4.5.3).
 #
-# CAVLC and CABAC I and P slices, with explicit weighted prediction, as
-# the stages are today. README.md says which streams decode bit for bit
-# against ffmpeg end to end, and what is not done: B slices, picture
-# order count type 1, scaling matrices.
+# CAVLC and CABAC I and P slices, with explicit weighted prediction and
+# scaling matrices, as the stages are today. README.md says which streams
+# decode bit for bit against ffmpeg end to end, and what is not done: B
+# slices, picture order count type 1.
 name h264_dec
 version 0.1.0
 license MIT

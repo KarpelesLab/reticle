@@ -49,7 +49,8 @@ saturated silently: a value the field cannot hold is an `ERROR` token instead.
 | `0x30`–`0x3E` | raw samples |
 | `0x3F` | `MB_END` |
 | `0x40`–`0x4F` | structure ends |
-| `0x50`–`0x7E` | spare, reserved for the parser (CABAC, 8x8, B extras) |
+| `0x50` | `SCL`, a picture's scaling matrices |
+| `0x51`–`0x7E` | spare, reserved for the parser (B extras) |
 | `0x7F` | `ERROR` |
 | `0x80`–`0xFF` | reserved for tokens a **later stage** inserts; the parser never emits them |
 
@@ -61,6 +62,7 @@ saturated silently: a value the field cannot hold is an `ERROR` token instead.
 | `0x07` | `SPS_INFO` | `[23:16]` profile_idc, `[15:8]` level_idc, `[7:3]` max_num_ref_frames (0..16), `[2]` frame_mbs_only_flag, `[1]` direct_8x8_inference_flag, `[0]` gaps_in_frame_num_value_allowed_flag |
 | `0x08` | `SPS_POC` | `[23:22]` pic_order_cnt_type, `[21:17]` log2_max_frame_num (4..16), `[16:12]` log2_max_pic_order_cnt_lsb (4..16; 0 when pic_order_cnt_type ≠ 0), `[11:10]` chroma_format_idc, `[9:7]` bit_depth_luma_minus8, `[6:4]` bit_depth_chroma_minus8, `[3]` delta_pic_order_always_zero_flag |
 | `0x09` | `SPS_CROP` | `[23:18]` frame_crop_left_offset, `[17:12]` right, `[11:6]` top, `[5:0]` bottom, in the crop units of 7.4.2.1.1 (two luma samples each way for 4:2:0 frames); all zero when frame_cropping_flag is 0 |
+| `0x50` | `SCL` | one weight of the picture's scaling matrices: `[23:21]` list (0..5 the 4x4 lists Intra Y, Cb, Cr, Inter Y, Cb, Cr; 6 and 7 the 8x8 lists Intra Y and Inter Y), `[13:8]` index in the list, which is the zig-zag scan (0..15, or 0..63), `[7:0]` the weight (1..255) |
 | `0x02` | `SLICE_HDR` | `[23:20]` slice_type % 5 (0 P, 1 B, 2 I, 3 SP, 4 SI), `[19]` IdrPicFlag, `[18:17]` nal_ref_idc, `[16]` entropy_coding_mode_flag, `[15]` constrained_intra_pred_flag, `[14]` transform_8x8_mode_flag, `[13]` weighted_pred_flag, `[12:11]` weighted_bipred_idc, `[7:0]` pic_parameter_set_id |
 | `0x06` | `SLICE_FIRST` | `[23:0]` first_mb_in_slice |
 | `0x0A` | `SLICE_POC` | `[23:22]` which: 0 pic_order_cnt_lsb (unsigned), 1 delta_pic_order_cnt_bottom, 2 delta_pic_order_cnt[0], 3 delta_pic_order_cnt[1]; `[21:0]` value, the deltas signed |
@@ -80,7 +82,8 @@ saturated silently: a value the field cannot hold is an `ERROR` token instead.
 Every slice is, in this order:
 
 ```text
-[SPS_DIMS SPS_INFO SPS_POC SPS_CROP]    only when first_mb_in_slice == 0
+[SPS_DIMS SPS_INFO SPS_POC SPS_CROP     only when first_mb_in_slice == 0
+ SCL x224]                              ... and the active SPS or PPS has a matrix
 SLICE_HDR SLICE_FIRST
 SLICE_POC*                              pic_order_cnt_lsb, then the deltas, each when present
 SLICE_REF
@@ -98,6 +101,24 @@ list modification, the weights, the marking), so `SLICE_HDR`, which is
 emitted before those, cannot carry them without the parser buffering every
 `RPLM`, `PWT` and `MMCO` of the slice. `SLICE_DBLK` is the last header token
 and the first place both are known.
+
+**Scaling matrices are a picture's, and are sent whole or not at all.**
+When the active SPS or the active PPS has a scaling matrix, the picture's
+first slice carries all eight lists as 224 `SCL` tokens — lists 0 to 7 in
+order, each list's entries in index order — **with every rule of 7.4.2.1.1
+and 7.4.2.2 already applied**: a list the PPS sends, a list it leaves to
+the SPS (fall-back rule B) or to a default list (rule A), a list that
+falls back to the one before it, a list whose first delta_scale says "the
+default" (Tables 7-3 and 7-4), and a list that ends early and repeats its
+last value. A consumer needs no table of its own and no rule. When neither
+set has a matrix there is no `SCL` token, and every weight is 16
+(Flat_4x4_16, Flat_8x8_16): **a consumer must go back to 16 at every
+`SPS_DIMS`**, which is how it learns that a picture after one with
+matrices has none. The lists are in the syntax's order, the zig-zag scan,
+so `SCL`'s index is a `COEF`'s scan position; weightScale(i, j) is the
+weight at the index the inverse scan of 8.5.6 or 8.5.7 puts at (i, j).
+With transform_8x8_mode_flag 0 lists 6 and 7 are still sent, resolved by
+the same rules, and nothing uses them.
 
 **A picture starts** at a slice whose first_mb_in_slice is 0: arbitrary slice
 order is outside this decoder, so that is the first slice. **A picture ends**
@@ -262,6 +283,12 @@ Resolved by the parser:
 - **Intra4x4PredMode and Intra8x8PredMode**, from prev_intra_pred_mode_flag,
   rem_intra_pred_mode and the neighbours' modes (8.3.1.1, 8.3.2.1),
   including the unavailable, non-I_NxN and constrained_intra_pred rules;
+- **the scaling matrices**: scaling_list() of 7.3.2.1.1.1 in both
+  parameter sets, kept until a picture uses them, and Table 7-2's
+  fall-back rules, applied when a picture starts — not when a PPS
+  arrives, because rule B is about the SPS active with it (the model
+  resolves a PPS against the SPS it names as it parses it, which is the
+  same thing unless an SPS is sent again between a PPS and its use);
 - **nC for every CAVLC coeff_token** (9.2.1) from the TotalCoeff of the
   neighbouring blocks, kept across the picture in a block RAM line buffer
   (I_PCM neighbours count 16, skipped ones 0);
@@ -287,8 +314,9 @@ Left to later stages:
   modification, and reference marking — the parser **surfaces** the syntax
   (`SLICE_POC`, `SLICE_REF`, `RPLM`, `DRPM`, `MMCO`) for the DPB manager,
   `h264_dpb` (below);
-- chroma QP (Table 8-15 with chroma_qp_index_offset), dequantisation,
-  inverse scan and transforms, intra prediction, deblocking (`h264_recon`).
+- chroma QP (Table 8-15 with chroma_qp_index_offset), dequantisation
+  (with the weights `SCL` carries, by the block's list: 8.5.9), inverse
+  scan and transforms, intra prediction, deblocking (`h264_recon`).
 
 ### 1.8 Errors
 
@@ -301,7 +329,7 @@ Left to later stages:
 | 1 | unsupported SPS: chroma_format_idc ≠ 1, bit depth ≠ 8, frame_mbs_only_flag = 0, or a picture wider than the line buffer |
 | 2 | unsupported PPS: num_slice_groups_minus1 > 0 (FMO) |
 | 3 | a slice names a PPS or SPS that was never received |
-| 4 | unsupported slice: B, SP or SI, or scaling matrices |
+| 4 | unsupported slice: B, SP or SI; a scaling matrix in an SPS whose seq_parameter_set_id is above 3 or a PPS whose pic_parameter_set_id is above 7, which is as far as lists are kept; or a slice that names another PPS than its picture's first slice did when either has a matrix (the matrices are sent once a picture). *Until 2 December 2026: "B, SP or SI, or scaling matrices", every one* |
 | 5 | invalid syntax in slice data: no coeff_token matches, mb_type out of range, TotalCoeff + total_zeros too large, a run longer than the zeros left, a level out of range, a macroblock past the end of the picture; with CABAC, a ref_idx, mb_qp_delta, mvd or level whose binarisation runs past what the element can hold |
 | 6 | the slice NAL ended inside a macroblock; with CABAC, the arithmetic decoder needed a bit the NAL unit does not have |
 
@@ -333,7 +361,9 @@ carries one it never uses decodes cleanly.
 - **4:2:2 and 4:4:4**, high bit depth: `SPS_POC` carries chroma_format_idc
   and the bit depths, QP fields are signed for QpBdOffset, categories 8..15
   are spare.
-- Tags `0x50`–`0x7E` are spare for the parser; `0x80`–`0xFF` for later
+- **Scaling matrices** are `SCL`, the first of the spare tags to be
+  used.
+- Tags `0x51`–`0x7E` are spare for the parser; `0x80`–`0xFF` for later
   stages.
 
 ## Inter prediction: `h264_mvpred` and `h264_inter`
@@ -574,13 +604,14 @@ It is the golden reference of the hardware: the corpora in
 `testdata/ip/h264_*.txt` are its dumps. That is worth exactly as much as the
 model is right, so the model is held to ffmpeg, frame by frame:
 
-* **Checked:** every frame of every stream in `testdata/ip/h264/` (61
+* **Checked:** every frame of every stream in `testdata/ip/h264/` (64
   streams) decodes to the same bytes as ffmpeg's decoder: 6.1.1's for the
   first 42, 9.0.1's for the nine `i8_48x32_modes` and `high8_*` streams
   added for `h264_recon`'s High-profile tools and for the six added with
   the parser's CABAC, which that version also encoded, and for
   `craft_dup_list`, `craft_reorder`, `tall_32x1280` and `wide_720x32`, which were added
-  later (9.0.1 reproduces the 6.1.1 digests of the two older crafted
+  later, and for `cqm_p_64x48`, `craft_scl` and `craft_scl_far`, added
+  with the hardware's scaling matrices (9.0.1 reproduces the 6.1.1 digests of the two older crafted
   streams it was tried on, `craft_mmco_poc0` and `craft_pcm`). The `.md5`
   beside each stream is the md5 of each cropped I420 frame ffmpeg wrote;
   `tests/h264_model.rs` runs the model on every stream and fails on any
@@ -615,7 +646,7 @@ Progressive 8-bit 4:2:0, one slice group, frame pictures:
 | B: every partition, B_8x8 sub-types, B_Skip/B_Direct, spatial and temporal direct | checked |
 | MV prediction (8.4.1.3), quarter-sample luma, eighth-sample chroma | checked |
 | weighted prediction: explicit P, implicit B | checked; explicit B (weighted_bipred_idc 1) is implemented, not checked: libx264 never writes it |
-| 4x4 and 8x8 transforms, scaling matrices (x264's `cqm=jvt`, in the PPS) | checked; SPS-level lists and the fall-back rules are implemented, not checked |
+| 4x4 and 8x8 transforms, scaling matrices | checked: x264's `cqm=jvt` (the default lists, sent in the PPS), and in `craft_scl` lists in the SPS, in the PPS and in both, every row of Table 7-2 under both fall-back rules, the default-list flag and lists that end early. *Until `craft_scl` (2 December 2026) the SPS-level lists and the fall-back rules were implemented and not checked; the stream found nothing wrong in them.* Not checked: a PPS resolved against an SPS that is sent again before the PPS is used |
 | mb_qp_delta, chroma QP, constrained_intra_pred, intra MBs in P slices | checked |
 | deblocking (8.7): bS, alpha/beta/tC0, offsets, idc 1 and 2 | checked |
 | several slices per picture, cropping (not on the left: see above) | checked |
@@ -672,6 +703,9 @@ would. What each covers (the full tally is
 | `weightp_64x48` | explicit weighted P prediction (and the list modification x264 writes with it) |
 | `high_8x8_64x48`, `high_cavlc_64x48` | the 8x8 transform in inter macroblocks, CABAC and CAVLC |
 | `high_cqm_64x48`, `i8_cqm_128x96` | scaling matrices (the JVT defaults, sent in the PPS) |
+| `cqm_p_64x48` | the same without B pictures, over a fade: a picture of Intra_16x16 macroblocks, then Intra_8x8 and inter macroblocks of both transforms, with x264's weighted prediction |
+| `craft_scl` | scaling lists libx264 does not write, over `cqm_p_64x48`'s first three pictures four times: lists in the SPS alone; in the SPS and a PPS that falls back to it; in the PPS alone; and none. Every row of Table 7-2 under both fall-back rules, the default-list flag in each set, lists that end early, weights from 6 to 48. The slices are the encoder's, bit for bit, and decode to other pictures than it meant |
+| `craft_scl_far` | three of those pictures with lists in an SPS of seq_parameter_set_id 5: what `h264_parse` keeps no lists for |
 | `i8_cabac_128x96`, `i8_cavlc_128x96` | all nine Intra_8x8 modes |
 | `high_mix_128x96` | High profile with everything at once |
 | `i8_48x32_modes` | all nine Intra_8x8 modes at least three times each in 18 macroblocks, beside Intra_4x4 |
@@ -713,6 +747,7 @@ not exactly what the current model writes. The committed corpora:
 | `craft_pcm` | 4 pictures, 2x2 MBs: I_PCM alone, beside Intra_4x4, and in P slices | tokens, recon, inter |
 | `i8_48x32_modes` | 3 IDRs, 3x2 MBs, High profile: Intra_8x8 with every prediction mode, beside Intra_4x4 | tokens, recon |
 | `high8_cip_48x32` | IDR + 3 P, 3x2 MBs, High profile: the 8x8 transform in inter macroblocks, Intra_8x8 under constrained_intra_pred | tokens, recon, inter |
+| `cqm_p_64x48` | IDR + P, 4x3 MBs, High profile, CABAC: scaling matrices over Intra_16x16, Intra_8x8 and inter macroblocks; weighted prediction | tokens, recon, inter |
 
 Ten more streams have their **token dump alone** committed, for
 `h264_parse`'s CABAC (`tokens` lines of `tools/h264_dumps.sh`;
@@ -750,14 +785,15 @@ Lines common to all three files:
 `nal` lines come first (every NAL unit of the dumped pictures), then the
 token stream picture by picture. Each `tok` is one 32-bit token, 8 hex
 digits, exactly as section 1 lays it out and in section 1's order; the
-comment after it is for people, and COEF and PCM tokens have none. The
+comment after it is for people, and COEF and PCM tokens have none, nor
+an SCL token after its list's first. The
 `pic`, `slice` and `mb` lines are markers for people and tests and carry
 nothing the tokens do not.
 
 Where section 1 leaves a choice, the dumps make this one (a parser that
 differs should say so here, and the model will follow). `h264_parse`
 makes the same ones, and section 1 now states the first three; its own
-tokens match every committed dump token for token, the four above and
+tokens match every committed dump token for token, those above and
 the ten CABAC ones below (`tests/ip_h264_parse.rs`):
 
 * `SLICE_REF` of an I slice has both num_ref_idx fields 0.

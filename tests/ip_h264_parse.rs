@@ -7,7 +7,9 @@
 //! | `h264_parse_agrees_with_ffmpeg_on_every_macroblock` | every structural corpus decodes to the macroblock classes and QPY ffmpeg's decoder reports, picture for picture, with no `ERROR` token and the token grammar of docs/h264-decoder.md §1 respected |
 //! | `h264_parse_holds_a_stream_under_backpressure` | the same token stream comes out when the consumer stalls at random and the producer gaps at random |
 //! | `h264_parse_reports_truncation_and_survives_corruption` | a slice cut short is one `ERROR` code 6 and costs only its picture; forty single-bit corruptions of slice data never stop the parser or lose the last picture's end |
-//! | `h264_parse_matches_the_models_token_dumps` | token for token against `tools/h264_model.py`'s dumps, `testdata/ip/h264_tokens_*.txt`: four CAVLC and ten CABAC |
+//! | `h264_parse_matches_the_models_token_dumps` | token for token against `tools/h264_model.py`'s dumps, `testdata/ip/h264_tokens_*.txt`: six CAVLC and eleven CABAC |
+//! | `h264_parse_resolves_scaling_lists_as_the_model_does`, `h264_parse_refuses_scaling_lists_it_has_no_room_for` | scaling lists: every fall-back of Table 7-2 against the model's tokens of `craft_scl` (needs python3), and the refusal of a parameter set id lists are not kept for |
+//! | `the_default_scaling_lists_are_what_the_generator_writes` | `rtl/h264_scl_rom.v` is `tools/gen_scl.py`'s output from the model's lists (needs python3) |
 //! | `h264_parse_decodes_cabac_and_refuses_b_slices` | a Main profile stream with B pictures: every I and P slice is decoded with CABAC, every B slice is one `ERROR` code 4 and nothing else |
 //! | `a_wrong_cabac_context_or_sign_is_caught` | three deliberate faults in `h264_cabac.v` each make the model comparison fail, and says which of them the ffmpeg comparison would also have seen |
 //! | `the_cabac_tables_are_what_the_generator_writes` | `rtl/h264_cabac_tables.v` is `tools/gen_cabac.py`'s output from the model's tables (needs python3) |
@@ -1260,6 +1262,84 @@ fn the_cabac_tables_are_what_the_generator_writes() {
     );
 }
 
+/// `rtl/h264_scl_rom.v` is what `tools/gen_scl.py` writes from the default
+/// scaling lists the model decodes with (Tables 7-3 and 7-4).
+///
+/// What it would catch: the generated file edited by hand, or left behind
+/// by a change to the model's lists. What it would not: a list wrong in
+/// the model too, which `tests/h264_model.rs` finds against ffmpeg's
+/// pictures of `cqm_p_64x48`, `i8_cqm_128x96` and `craft_scl`, whose
+/// parameter sets fall back to all four.
+#[test]
+fn the_default_scaling_lists_are_what_the_generator_writes() {
+    let Some(py) = python() else { return };
+    let out = Command::new(py)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .arg(root().join(format!("{PACKAGE}/tools/gen_scl.py")))
+        .output()
+        .expect("run gen_scl.py");
+    assert!(
+        out.status.success(),
+        "gen_scl.py failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let fresh = String::from_utf8(out.stdout)
+        .expect("text")
+        .replace("\r\n", "\n");
+    assert!(
+        fresh == read(&format!("{PACKAGE}/rtl/h264_scl_rom.v")),
+        "rtl/h264_scl_rom.v is not what tools/gen_scl.py writes; regenerate it"
+    );
+}
+
+/// The scaling matrices of `craft_scl`, whole, against the model run on
+/// it there and then (so this skips, saying so, where there is no
+/// python3): twelve pictures in four IDR periods, whose parameter sets
+/// send lists in the SPS alone, in the SPS and the PPS, in the PPS
+/// alone, and not at all. Between them every row of Table 7-2 under
+/// both fall-back rules, the default-list flag in both sets, and lists
+/// that end early.
+///
+/// Would catch: a list read from the wrong parameter set or the wrong
+/// default, a fall-back to the wrong list, a list that ends early not
+/// filled with its last value, `SCL` tokens for a picture with no
+/// matrix or none for one that has them, and a stale list of an earlier
+/// parameter set with the same id. Twelve one-line faults in
+/// `h264_parse.v` were tried on it on 2 December 2026, and each fails it
+/// (`ip/video/h264_parse/README.md`, "Scaling matrices", lists them).
+/// Would not catch: a misreading of 7.3.2.1.1.1 or Table 7-2 the model
+/// shares — the model's own check is ffmpeg's pictures of this stream —
+/// nor lists under parameter set ids other than 0.
+#[test]
+fn h264_parse_resolves_scaling_lists_as_the_model_does() {
+    let Some(py) = python() else { return };
+    let path = root().join("testdata/ip/h264/craft_scl.264");
+    let (stream, want) = parse_dump(&model_tokens(py, &path, None, None));
+    let d = design("h264_parse");
+    let mut sim = compiled(&d);
+    let r = run(&mut sim, &stream, 0, 1);
+    assert_tokens("craft_scl", &r.tokens, &want);
+    // Three periods of three pictures with all 224 weights each, and
+    // one with none.
+    let scl = want.iter().filter(|t| *t >> 24 == 0x50).count();
+    assert_eq!(scl, 9 * 224, "SCL tokens in the model's dump");
+}
+
+/// A matrix in a parameter set whose id has no room for lists is refused
+/// with `ERROR` 4, as every matrix was before lists were kept:
+/// `craft_scl_far` is `craft_scl`'s pictures under seq_parameter_set_id 5.
+#[test]
+fn h264_parse_refuses_scaling_lists_it_has_no_room_for() {
+    let d = design("h264_parse");
+    let mut sim = compiled(&d);
+    let stream = fs::read(root().join("testdata/ip/h264/craft_scl_far.264")).expect("the stream");
+    let r = run(&mut sim, &stream, 0, 1);
+    assert_eq!(r.tokens.len(), 3, "tokens: {:08x?}", r.tokens);
+    for t in &r.tokens {
+        assert_eq!(t >> 16, 0x7F04, "token {t:08x}");
+    }
+}
+
 /// The committed token-only dumps: (stream, frames). The same list as the
 /// `tokens` lines of `tools/h264_dumps.sh`, which regenerates them.
 const TOKENS: &[(&str, u32)] = &[
@@ -1340,7 +1420,7 @@ fn the_cabac_token_dumps_are_what_the_model_writes() {
 
 /// Every stream of `testdata/ip/h264/` (or of `RETICLE_H264_STREAMS`), in
 /// full, against the model run on it there and then. A stream with B
-/// slices or scaling matrices must be refused with `ERROR` code 4 and
+/// slices, and `craft_scl_far`, must be refused with `ERROR` code 4 and
 /// nothing worse; every other stream must match token for token.
 ///
 /// Ignored because it simulates every picture of fifty streams, which
@@ -1379,8 +1459,9 @@ fn h264_parse_matches_the_model_on_whole_streams() {
             .filter(|t| *t >> 24 == 0x7F)
             .copied()
             .collect();
-        if b || name.contains("cqm") {
-            // B slices, or scaling matrices: refused, and only refused.
+        if b || name == "craft_scl_far" {
+            // B slices, or scaling lists past the ids they are kept
+            // for: refused, and only refused.
             assert!(!errors.is_empty(), "{name}: not refused");
             for e in &errors {
                 assert_eq!(e >> 16 & 0xFF, 4, "{name}: ERROR {e:08x}");

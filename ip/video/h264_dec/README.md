@@ -18,11 +18,12 @@ run as a black box, to decode streams for comparison.
 what the FPGA flow reports; *What is checked* says which is which.
 
 It decodes what its stages decode: CAVLC or CABAC I and P slices of 8-bit
-4:2:0 frame pictures, with the 4x4 or the 8x8 transform and explicit
-weighted prediction. *Not done* is at the end. (This package was written
-when the stages decoded CAVLC and the 4x4 transform only; CABAC in
-`h264_parse` and the 8x8 tools in `h264_recon` landed beside it, then
-weighted prediction in `h264_inter` on 2 December 2026, and the sections
+4:2:0 frame pictures, with the 4x4 or the 8x8 transform, explicit
+weighted prediction and scaling matrices. *Not done* is at the end. (This
+package was written when the stages decoded CAVLC and the 4x4 transform
+only; CABAC in `h264_parse` and the 8x8 tools in `h264_recon` landed
+beside it, then weighted prediction in `h264_inter` and scaling matrices
+in `h264_parse` and `h264_recon` on 2 December 2026, and the sections
 below say where a statement dates from before them.)
 
 ## `h264_dpb`
@@ -154,13 +155,14 @@ md5 of the frame ffmpeg's decoder wrote (`testdata/ip/h264/*.md5`, which
 | Annex B bytes in, every sample of every picture out, in output order | `dec_decodes_streams_end_to_end`: 5 streams, 44 pictures, in the gate. `dec_decodes_every_baseline_stream` (ignored: six minutes): **all 29 streams of the corpus inside the scope, 183 pictures, every frame matches ffmpeg** | **checked** |
 | the same with the input, both memory ports and the display stalling three cycles in ten, a slower memory, and `REORDER` 2 and 16 | `dec_keeps_output_order_with_*` | **checked** |
 | `REORDER` is used, and order is compared and not only content | `dec_shows_pictures_out_of_order_when_told_there_is_no_reordering`: `craft_reorder` with `REORDER` 0 must fail | **checked** |
-| the comparison fails when the design is wrong | eleven `fault_*` tests, below | **checked** |
+| the comparison fails when the design is wrong | fourteen `fault_*` tests, below | **checked** |
 | lists, slots, order counts, output order, token pass-through, against a model in the Recommendation's shape | `dpb_matches_the_model_on_random_sequences`: 1 600 pictures, 2 939 list modifications (548 naming a long-term picture), 159 pictures output ahead of one decoded earlier | **checked**, against a model by the same hand |
 | no_output_of_prior_pics_flag | `dpb_drops_what_an_idr_says_not_to_output`: 53 pictures dropped | **checked** against that model only: no stream sets the flag, so ffmpeg has not been asked |
 | handshakes are functions of registers | `dpb_handshakes_are_functions_of_registers` | **checked** on the timing graph |
 | CABAC and the 8x8 transform through the whole decoder | `dec_decodes_cabac_and_the_8x8_transform`: `cabac_i_qp1`, `high8_cabac_64x48`, `i8_cavlc_128x96`, `high8_cip_48x32`, in the gate | **checked**, every frame against ffmpeg's, `status` 0. By hand once, on 2 December 2026 (`dec_tries_the_streams_named`): all thirteen streams tried with CABAC or the 8x8 transform and no weighted prediction matched — those four, `craft_cabac_pcm`, `i8_48x32_modes`, `i8_cabac_128x96`, `high8_cip_64x48`, `high8_p_64x48`, `high8_qp1_48x32`, `high8_qp51_48x32`, `high8_slices_64x48`, `high8_aq_64x48` — and `cabac_wide_272x32`, which raises `status[7]` and matches all the same |
 | explicit weighted prediction in P slices | `dec_applies_explicit_weighted_prediction`: `weightp_64x48` and `cabac_p_64x48`, in the gate. `dec_decodes_every_weighted_stream` (ignored: minutes), run on 2 December 2026: **all eight streams of the corpus whose P slices carry weights, 40 pictures, every frame matches ffmpeg, `status` 0** — those two, `cabac_aq_64x48`, `cabac_idc1_64x48`, `cabac_idc2_64x48`, `cabac_slices_64x48`, `high_cavlc_64x48`, `high_p8x8_64x48`. `fault_weights_not_applied` and `fault_weight_by_picture_not_by_ref_idx` | **checked**, for the weights libx264 wrote, 73 of them: luma logWD 0 and 3 to 6, chroma logWD 0 and 5 to 7, weights 1 to 117, offsets −128 to 13, a picture named twice in list 0. Not a negative weight, nor logWD 1 or 2: those are only in `tests/ip_h264_inter.rs`, against a model by the same hand. *Until then this row was "weighted prediction is flagged": `dec_flags_weighted_prediction_it_does_not_apply` asserted that `cabac_p_64x48` gave `status[7]`, and the same eight streams all raised it and all differed from ffmpeg from their first or second P picture on* |
-| a stream outside the scope is refused | `dec_reports_a_stream_it_cannot_decode`: scaling matrices (`high_cqm_64x48`) give `status[0]` and no frame | **checked** for that stream. The test asserted this of a CABAC stream until CABAC was decoded |
+| scaling matrices | `dec_applies_scaling_matrices`: `cqm_p_64x48` (x264's `cqm=jvt`, the default lists in the PPS, with weighted prediction) and `craft_scl` (lists in the SPS, in the PPS and in both, every fall-back of Table 7-2, lists that end early, then a period with none), 16 pictures, in the gate; three `fault_*` tests. By hand the same day (`dec_tries_the_streams_named`): `i8_cqm_128x96`, both frames | **checked**, every frame against ffmpeg's, `status` 0, for weights from 6 to 48 under parameter set ids 0 |
+| a stream outside the scope is refused | `dec_reports_a_stream_it_cannot_decode`: scaling lists in an SPS of id 5 (`craft_scl_far`), which is past the ids lists are kept for, give `status[0]` and no frame | **checked** for that stream. The test asserted this of `high_cqm_64x48` until scaling matrices were decoded (2 December 2026), and of a CABAC stream before that. `high_cqm_64x48` itself now shows its I and two P pictures and stops at its first B slice with `status` 0x07, three of six frames out (by hand) |
 | 80 macroblock rows, and 45 macroblock columns, in the 720x1280 frame layout | `dec_decodes_the_full_height_and_the_full_width`: `tall_32x1280` (2 x 80 macroblocks, I and P) and `wide_720x32` (45 x 2, I and two P) with `TW` 23 and `TH` 40, in the gate; `fault_tall_picture_in_the_landscape_layout`: the tall one fails in the default layout | **checked**, every frame against ffmpeg's |
 | 720x1280 whole | `dec_decodes_720x1280` (ignored; the stream is made by `tools/h264_streams.sh --hd`) | see *Full-size pictures* |
 | a reference read never overtakes its write in the real controller | — | **argued** from `sdram_burst`'s header, not measured: the memory in these tests is a model of the port |
@@ -182,6 +184,9 @@ elaborates, and each must make a stream fail:
 | ref_idx 0 and 1 given each other's slots | `p_32x32_dump` | frame 2 differs |
 | the next picture started before this one is in memory | `p_32x32_dump` | frame 0: a sample "never written" |
 | boundary strengths from ref_idx, not the picture | `craft_dup_list` | frame 1 differs |
+| `SCL` tokens ignored by `h264_recon` (the decoder as it was) | `cqm_p_64x48` | frame 0 differs |
+| a PPS's absent scaling list read from a default list where the SPS has one (rule B as rule A) | `craft_scl` | frame 3 differs: the first picture under both sets' lists |
+| a picture's weights kept for a picture that sends none | `craft_scl` | frame 9 differs: the first flat picture |
 | `PWT` tokens ignored (the decoder as it was) | `weightp_64x48` | frame 1 differs: the first P picture |
 | one weight for both names of a picture in list 0 | `cabac_p_64x48` | frame 2 differs |
 
@@ -299,9 +304,12 @@ measurement that means something.
   Nothing is concealed, and nothing resynchronises the picture buffer at
   the next IDR picture.
 - B slices (with them weighted bi-prediction, explicit and implicit),
-  scaling matrices, interlace: the stages'. *This item began "Weighted
-  prediction (`status[7]`, and the pictures are wrong)" until 2 December
-  2026; explicit weights in P slices are applied now.*
+  interlace: the stages'. *This item began "Weighted prediction
+  (`status[7]`, and the pictures are wrong)" and listed scaling matrices
+  until 2 December 2026; explicit weights in P slices and scaling
+  matrices are applied now.*
+- **Scaling lists past seq_parameter_set_id 3 or pic_parameter_set_id
+  7**: refused, `status[0]` (`h264_parse`'s README, "Scaling matrices").
 - **Two slices of one picture with different PPSs**: `h264_recon` notes
   its chroma QP assumption; the lists are per slice here and correct.
 - **More than 32 memory_management_control_operations** in one slice
@@ -324,6 +332,7 @@ RETICLE_H264_HD=DIR cargo test --all-features --test ip_h264_dec dec_decodes_720
 RETICLE_H264_STREAMS=b_cavlc_64x48,high_cavlc_64x48 \
     cargo test --all-features --test ip_h264_dec dec_tries -- --ignored --nocapture
 cargo test --all-features --test ip_h264_dec dec_decodes_every_weighted_stream -- --ignored --nocapture
+ONLY="cqm_p_64x48 craft_scl craft_scl_far" tools/h264_streams.sh   # in this order: the two crafted ones are made from the first
 ```
 
 ## Resources
@@ -352,9 +361,15 @@ weighted prediction and with it:
 |---|---|---|---|---|---|---|---|
 | before weighted prediction | 45 849 (72 %) | 14 363 | 3 250 | 1 601 / 360 | 24 `RAMB36E1`, 7 `RAMB18E1` | 21 | 10 |
 | with it | 46 191 (73 %) | 14 749 | 3 341 | 1 621 / 363 | 24 `RAMB36E1`, 7 `RAMB18E1` | 21 | 10 |
+| and with scaling matrices | 46 853 (74 %) | 14 945 | 3 380 | 1 591 / 347 | 26 `RAMB36E1`, 6 `RAMB18E1` | 21 | 10 |
 
-So in the decoder the weights are **342 lookup tables and 386
-flip-flops**, and no DSP block; `h264_inter` mapped alone grows by 828
+Scaling matrices are **662 lookup tables, 196 flip-flops and two block
+RAMs** (the lists' store, and the SPS store grown past a `RAMB18E1`),
+and no DSP block; the two stages mapped alone grow by 274 and 325 (their
+READMEs).
+
+In the decoder the weights of weighted prediction are **342 lookup
+tables and 386 flip-flops**, and no DSP block; `h264_inter` mapped alone grows by 828
 (its README), and why the whole grows by less was not looked into. The
 3 742 lookup tables between the first table and the "before" row are
 not this change's: CABAC and the 8x8 tools landed, and the flow moved,

@@ -3,7 +3,8 @@
 #
 # Start codes and emulation prevention, a 32-bit bit window, SPS and PPS
 # stored by id, the whole slice header (reference list modification,
-# weights and reference marking surfaced as tokens for the DPB), and I and
+# weights and reference marking surfaced as tokens for the DPB), each
+# picture's scaling matrices with the fall-back rules applied, and I and
 # P slice data down to every coefficient with CAVLC or CABAC, the intra
 # modes, nC and CABAC's context increments resolved from block RAM line
 # buffers of neighbours.
@@ -23,6 +24,7 @@ source rtl/h264_bits.v
 source rtl/h264_cavlc.v
 source rtl/h264_cabac_tables.v
 source rtl/h264_cabac.v
+source rtl/h264_scl_rom.v
 source rtl/h264_parse.v
 
 port clk in

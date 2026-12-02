@@ -23,6 +23,7 @@ FORMAT = "h264-model-dump 2"
 SPS_DIMS, SLICE_HDR, SLICE_QP, SLICE_DBLK, SLICE_REF, SLICE_FIRST = 0x01, 0x02, 0x03, 0x04, 0x05, 0x06
 SPS_INFO, SPS_POC, SPS_CROP, SLICE_POC, RPLM = 0x07, 0x08, 0x09, 0x0A, 0x0B
 PWT_DENOM, PWT, DRPM, MMCO = 0x0C, 0x0D, 0x0E, 0x0F
+SCL = 0x50
 MB_START, MB_TYPE, MB_QP, I4_MODE, MVD, SUB_MB_TYPE = 0x10, 0x11, 0x12, 0x13, 0x14, 0x15
 I8_MODE, REF_IDX, MB_CBP = 0x17, 0x18, 0x19
 COEF_BLK, COEF, PCM, MB_END, SLICE_END, PIC_END = 0x20, 0x21, 0x30, 0x3F, 0x40, 0x41
@@ -124,6 +125,18 @@ class Trace:
             cl, cr, ct, cb = sps.crop
             e(lines, tok(SPS_CROP, (cl << 18) | (cr << 12) | (ct << 6) | cb),
               "SPS_CROP %d %d %d %d" % sps.crop)
+            # The picture's scaling matrices, when either parameter set
+            # sends any: all eight lists, fall-back rules applied, each
+            # in the order the syntax codes it (the zig-zag scan).
+            lists = pps.scaling_lists if pps.scaling_lists is not None else sps.scaling_lists
+            if lists is not None:
+                for i in range(8):
+                    for j, v in enumerate(lists[i]):
+                        word = tok(SCL, (i << 21) | (j << 8) | v)
+                        if j == 0:
+                            e(lines, word, "SCL list %d" % i)
+                        else:
+                            lines.append("tok %08x" % word)
         e(lines, tok(SLICE_HDR, (h.slice_type << 20) | (h.idr << 19) | (h.nal_ref_idc << 17)
                      | (pps.entropy_coding_mode << 16) | (pps.constrained_intra_pred << 15)
                      | (pps.transform_8x8_mode << 14) | (pps.weighted_pred << 13)

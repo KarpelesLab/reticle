@@ -106,6 +106,13 @@ module h264_tokin #(
     output reg  [15:0]  mw_mask,
     output reg          clr_en,
     output reg          clr_half,
+    // The scaling matrices' table in `h264_residual`: `scl_clr` at every
+    // picture, then one write an `SCL` token, at the raster position its
+    // index has in the zig-zag scan.
+    output reg          scl_clr,
+    output reg          scl_we,
+    output reg  [7:0]   scl_wa,
+    output reg  [7:0]   scl_wd,
 
     // The descriptor of macroblock a_cnt, written on `d_we`.
     output reg          d_we,
@@ -152,6 +159,7 @@ module h264_tokin #(
     localparam [7:0] T_COEF       = 8'h21;
     localparam [7:0] T_PCM        = 8'h30;
     localparam [7:0] T_MB_END     = 8'h3F;
+    localparam [7:0] T_SCL        = 8'h50;
     localparam [7:0] T_ERROR      = 8'h7F;
 
     localparam [2:0] K_I4  = 3'd0;
@@ -417,6 +425,7 @@ module h264_tokin #(
     localparam [2:0] S_BS    = 3'd4;   // the 32 boundary strengths
     localparam [2:0] S_DESC  = 3'd5;   // descriptor, line buffer, hand-off
     localparam [2:0] S_M8    = 3'd6;   // the rest of an 8x8 block's mask
+    localparam [2:0] S_SYNC  = 3'd7;   // SPS_DIMS: wait for the residual stage
 
     reg [2:0]  st;
     reg        in_mb;
@@ -515,6 +524,7 @@ module h264_tokin #(
             cw_en <= 1'b0; cw_addr <= 10'd0; cw_data <= 16'd0;
             mw_en <= 1'b0; mw_addr <= 6'd0; mw_mask <= 16'd0;
             clr_en <= 1'b0; clr_half <= 1'b0;
+            scl_clr <= 1'b0; scl_we <= 1'b0; scl_wa <= 8'd0; scl_wd <= 8'd0;
             d_we <= 1'b0; d_idx <= 3'd0; d_kind <= 3'd0; d_qp_y <= 6'd0; d_qp_cb <= 6'd0;
             d_qp_cr <= 6'd0; d_mb_x <= 7'd0; d_i16_mode <= 2'd0; d_c_mode <= 2'd0;
             d_i4_modes <= 64'd0; d_avail <= 4'd0; d_mb_y <= 7'd0; d_last_col <= 1'b0;
@@ -532,14 +542,28 @@ module h264_tokin #(
             mw_en  <= 1'b0;
             clr_en <= 1'b0;
             d_we   <= 1'b0;
+            scl_clr <= 1'b0;
+            scl_we  <= 1'b0;
             tmv_we <= 1'b0;
 
             case (st)
                 S_TOK: if (take) begin
                     case (tag)
+                        // A picture starts, and with it its scaling
+                        // matrices: none until an `SCL` token says so.
+                        // The table is the residual stage's, which may
+                        // be two macroblocks of the last picture behind.
                         T_SPS_DIMS: begin
                             w_mbs <= data[18:12];
                             h_mbs <= data[6:0];
+                            st    <= S_SYNC;
+                        end
+                        T_SCL: begin
+                            scl_we <= 1'b1;
+                            scl_wa <= (data[23:22] == 2'b11)
+                                      ? {1'b1, data[21], zigzag8(data[13:8])}
+                                      : {1'b0, data[23:21], zigzag(data[11:8])};
+                            scl_wd <= data[7:0];
                         end
                         T_SLICE_HDR: cip <= data[15];
                         T_SLICE_FIRST: begin
@@ -661,6 +685,11 @@ module h264_tokin #(
                         end
                         default: ;
                     endcase
+                end
+
+                S_SYNC: if (a_cnt == b1_cnt) begin
+                    scl_clr <= 1'b1;
+                    st      <= S_TOK;
                 end
 
                 // A macroblock starts when its half and its descriptor

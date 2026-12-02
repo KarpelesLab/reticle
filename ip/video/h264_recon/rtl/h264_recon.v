@@ -80,6 +80,8 @@ module h264_recon #(
     reg  [2:0]  b1_cnt, b2_cnt, c_cnt;
 
     wire        cw_en, mw_en, clr_en, clr_half;
+    wire        scl_clr, scl_we;
+    wire [7:0]  scl_wa, scl_wd;
     wire [9:0]  cw_addr;
     wire [15:0] cw_data;
     wire [5:0]  mw_addr;
@@ -106,6 +108,7 @@ module h264_recon #(
         .cw_en(cw_en), .cw_addr(cw_addr), .cw_data(cw_data),
         .mw_en(mw_en), .mw_addr(mw_addr), .mw_mask(mw_mask),
         .clr_en(clr_en), .clr_half(clr_half),
+        .scl_clr(scl_clr), .scl_we(scl_we), .scl_wa(scl_wa), .scl_wd(scl_wd),
         .d_we(d_we), .d_idx(d_idx),
         .d_kind(d_kind), .d_qp_y(d_qp_y), .d_qp_cb(d_qp_cb), .d_qp_cr(d_qp_cr),
         .d_mb_x(d_mb_x), .d_i16_mode(d_i16_mode), .d_c_mode(d_c_mode),
@@ -149,6 +152,7 @@ module h264_recon #(
         .cw_en(cw_en), .cw_addr(cw_addr), .cw_data(cw_data),
         .mw_en(mw_en), .mw_addr(mw_addr), .mw_mask(mw_mask),
         .clr_en(clr_en), .clr_half(clr_half),
+        .scl_clr(scl_clr), .scl_we(scl_we), .scl_wa(scl_wa), .scl_wd(scl_wd),
         .go(b1_go), .half(b1_cnt[0]), .kind(r1[20:18]), .t8(r1[21]),
         .qp_y(r1[17:12]), .qp_cb(r1[11:6]), .qp_cr(r1[5:0]),
         .busy(b1_busy), .done(b1_done),

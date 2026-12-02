@@ -30,7 +30,8 @@
 //   An `ERROR` token (docs/h264-decoder.md §1.8) for anything outside I
 //   and P slices of 4:2:0 8-bit frame pictures: B, SP and SI slices, FMO,
 //   interlace, chroma other than 4:2:0, bit depth other than 8, scaling
-//   matrices, pictures wider than `MAX_W_MBS`. And
+//   matrices in a parameter set whose id is past the ones lists are kept
+//   for (see "Scaling matrices"), pictures wider than `MAX_W_MBS`. And
 //   for a stream that breaks the syntax. Then it drops the NAL unit and
 //   carries on at the next one.
 //
@@ -122,7 +123,9 @@ module h264_parse #(
         S_SPS_MBAFF = 8'd31,  S_SPS_D8    = 8'd32,  S_SPS_CROPF = 8'd33,
         S_SPS_CROP  = 8'd34,  S_SPS_STORE = 8'd35,
         // scaling lists, shared by both parameter sets
-        S_SCL_FLAG  = 8'd36,  S_SCL_DELTA = 8'd37,
+        S_SCL_FLAG  = 8'd36,  S_SCL_DELTA = 8'd37,  S_SCL_FILL  = 8'd38,
+        // the picture's scaling matrices as tokens
+        S_E_SCL0    = 8'd245, S_E_SCL1    = 8'd246, S_E_SCL2    = 8'd247,
         // picture parameter set
         S_PPS_ID    = 8'd40,  S_PPS_SPS   = 8'd41,  S_PPS_ENT   = 8'd42,
         S_PPS_BFP   = 8'd43,  S_PPS_NSG   = 8'd44,  S_PPS_L0    = 8'd45,
@@ -379,9 +382,57 @@ module h264_parse #(
     reg [7:0]  scl_last_q;
     reg        scl_pps_q;
 
-    // The stores. 95 bits by 32 SPS ids, 43 by 256 PPS ids; a valid bit
+    // Scaling matrices
+    //   What a parameter set says of each of its eight lists is two bits,
+    //   kept with the rest of the set: 0 not present (the fall-back rule
+    //   of Table 7-2), 1 present with values, 2 present and saying "the
+    //   default" (useDefaultScalingMatrixFlag). The values are in one
+    //   block RAM, 256 bytes a parameter set -- the six 4x4 lists at
+    //   16 * list + index and the two 8x8 ones at 128 + 64 * (list - 6)
+    //   + index, the index being the syntax's own, the zig-zag scan --
+    //   **for seq_parameter_set_id 0..3 and pic_parameter_set_id 0..7
+    //   only**: 4 096 bytes. A set with lists and a larger id is refused
+    //   when a slice activates it (`ERROR` 4), as every set with lists
+    //   used to be. Storing them for all 32 and 256 ids would be eighteen
+    //   block RAMs for something encoders send under id 0.
+    //
+    //   Nothing is resolved when a set arrives, because rule B makes a
+    //   PPS's lists depend on the SPS that is active with it. At each
+    //   picture's first slice the eight lists are walked in order, each
+    //   read from where Table 7-2 says -- the PPS's values, the SPS's,
+    //   a default list, or the list before it -- and sent as `SCL`
+    //   tokens behind the SPS tokens, 224 of them, when either active set
+    //   has a matrix; none when neither does (Flat_4x4_16, Flat_8x8_16).
+    reg [15:0] scl_code_q;
+    reg [7:0]  scl_mem [0:4095];
+    reg        scl_we;
+    reg [11:0] scl_wa;
+    reg [7:0]  scl_wd;
+    reg [11:0] scl_ra_q;
+    reg [7:0]  scl_rd_q;
+    always @(posedge clk) begin
+        if (scl_we)
+            scl_mem[scl_wa] <= scl_wd;
+        scl_rd_q <= scl_mem[scl_ra_q];
+    end
+    // A list's entry inside a parameter set's 256 bytes.
+    function [7:0] scl_ea;
+        input [2:0] l;
+        input [5:0] j;
+        begin
+            scl_ea = (l[2:1] == 2'b11) ? {1'b1, l[0], j} : {1'b0, l, j[3:0]};
+        end
+    endfunction
+    // The set being parsed: its 256 bytes, and whether it has any.
+    wire [3:0]  scl_slot = scl_pps_q ? {1'b1, p_id[2:0]} : {2'b00, s_id[1:0]};
+    wire        scl_keep = (scl_i_q < 4'd8) &&
+                           (scl_pps_q ? (p_id[7:3] == 5'd0) : (s_id[4:2] == 3'd0));
+    wire [6:0]  scl_size = (scl_i_q < 4'd6) ? 7'd16 : 7'd64;
+    wire [7:0]  scl_next = sev[7:0] + scl_last_q;
+
+    // The stores. 111 bits by 32 SPS ids, 59 by 256 PPS ids; a valid bit
     // per id in registers, so the memories need no reset.
-    localparam SPSW = 95, PPSW = 43;
+    localparam SPSW = 111, PPSW = 59;
     reg [SPSW-1:0] sps_mem [0:31];
     reg [PPSW-1:0] pps_mem [0:255];
     reg [31:0]     sps_valid_q;
@@ -392,10 +443,13 @@ module h264_parse #(
     reg [PPSW-1:0] pps_rd_q;
     reg            sps_we, pps_we;
 
+    // The lists' two bits each go below the SPS's fields and above the
+    // PPS's, so that the bits this file names by position stay put.
     wire [SPSW-1:0] sps_wd = {s_bad, s_scal, s_prof, s_lvl, s_cf, s_bdy, s_bdc, s_lmfn,
                               s_poct, s_lmpoc, s_dpoaz, s_maxref, s_gaps, s_w, s_h,
-                              s_fmo, s_d8, s_crop};
-    wire [PPSW-1:0] pps_wd = {p_bad, p_sps, p_cabac, p_bfpoc, p_fmo, p_l0, p_l1, p_wp,
+                              s_fmo, s_d8, s_crop, scl_code_q};
+    wire [PPSW-1:0] pps_wd = {scl_code_q,
+                              p_bad, p_sps, p_cabac, p_bfpoc, p_fmo, p_l0, p_l1, p_wp,
                               p_wb, p_qp, p_cqp, p_dfc, p_cip, p_rpc, p_t8, p_scal, p_cqp2};
 
     always @(posedge clk) begin
@@ -432,6 +486,40 @@ module h264_parse #(
     reg [5:0]  ap_qp;
     reg [4:0]  ap_cqp, ap_cqp2;
     reg        ap_dfc, ap_cip, ap_rpc, ap_t8, ap_scal;
+    reg [15:0] a_sclc, ap_sclc;
+
+    // The picture's matrices as tokens: the list and the entry being
+    // sent, where the list before came from, and the PPS the picture's
+    // first slice named.
+    localparam [1:0] SRC_ROM = 2'd0, SRC_SPS = 2'd1, SRC_PPS = 2'd2;
+    reg [2:0]  el_q;
+    reg [5:0]  ej_q;
+    reg [4:0]  eprev_q;
+    reg [7:0]  pic_pps_q;
+    reg        pic_pscal_q;
+    wire [1:0] e_pc   = ap_sclc[2 * el_q +: 2];
+    wire [1:0] e_sc   = a_sclc[2 * el_q +: 2];
+    // Lists 0, 3, 6 and 7 fall back out of their parameter set; the
+    // others to the list before them (Table 7-2).
+    wire       e_base = (el_q == 3'd0) || (el_q == 3'd3) || (el_q[2:1] == 2'b11);
+    // The SPS's own list, when the SPS is all there is ...
+    wire [4:0] e_sps  = (e_sc == 2'd1)           ? {SRC_SPS, el_q} :
+                        (e_sc == 2'd2 || e_base) ? {SRC_ROM, el_q} : eprev_q;
+    // ... and what a PPS's list 0, 3, 6 or 7 falls back to: the SPS's
+    // (rule B), which for those four is its values or a default list, or
+    // with no matrix in the SPS the default list (rule A).
+    wire [4:0] e_fall = (a_scal && e_sc == 2'd1) ? {SRC_SPS, el_q} : {SRC_ROM, el_q};
+    wire [4:0] e_src  = !ap_scal      ? e_sps :
+                        (e_pc == 2'd1) ? {SRC_PPS, el_q} :
+                        (e_pc == 2'd2) ? {SRC_ROM, el_q} :
+                        e_base         ? e_fall : eprev_q;
+    wire [2:0] e_sl   = e_src[2:0];
+    wire [7:0] e_rom;
+    h264_scl_rom scl_rom (
+        .which((e_sl[2:1] == 2'b11) ? {1'b1, e_sl[0]} : {1'b0, (e_sl >= 3'd3)}),
+        .idx(ej_q), .value(e_rom)
+    );
+    wire       e_last = (ej_q == ((el_q[2:1] == 2'b11) ? 6'd63 : 6'd15));
 
     // ======================================================================
     // Slice state
@@ -1095,6 +1183,17 @@ module h264_parse #(
     // of a CABAC picture carry (7.3.3), then slice_qp_delta.
     wire [7:0] s_qpd = (ap_cabac && is_p) ? S_SH_CII : S_SH_QPD;
 
+    // A scaling list has ended: the next one, or on with the set.
+    task scl_list_done;
+        begin
+            scl_i_q <= scl_i_q + 4'd1;
+            if (scl_i_q + 4'd1 == scl_n_q)
+                st_q <= scl_pps_q ? S_PPS_CQP2 : S_SPS_LMFN;
+            else
+                st_q <= S_SCL_FLAG;
+        end
+    endtask
+
     // Reports `code` with `detail` and abandons the NAL unit.
     task fail;
         input [7:0]  code;
@@ -1203,6 +1302,11 @@ module h264_parse #(
             p_cip <= 1'b0; p_rpc <= 1'b0; p_t8 <= 1'b0; p_scal <= 1'b0; p_bad <= 1'b0;
             scl_i_q <= 4'd0; scl_n_q <= 4'd0; scl_j_q <= 7'd0; scl_last_q <= 8'd8;
             scl_pps_q <= 1'b0;
+            scl_code_q <= 16'd0; scl_we <= 1'b0; scl_wa <= 12'd0; scl_wd <= 8'd0;
+            scl_ra_q <= 12'd0;
+            a_sclc <= 16'd0; ap_sclc <= 16'd0;
+            el_q <= 3'd0; ej_q <= 6'd0; eprev_q <= 5'd0;
+            pic_pps_q <= 8'd0; pic_pscal_q <= 1'b0;
             sps_valid_q <= 32'd0;
             pps_valid_q <= 256'd0;
             sps_ra_q <= 5'd0; pps_ra_q <= 8'd0;
@@ -1243,6 +1347,7 @@ module h264_parse #(
                 tv_q <= 1'b0;
             sps_we <= 1'b0;
             pps_we <= 1'b0;
+            scl_we <= 1'b0;
             if (go && rt == RT_UE && !ue_long)
                 long_ok_q <= 1'b0;
             if (latch) begin
@@ -1378,6 +1483,7 @@ module h264_parse #(
                 end
                 S_SPS_SCF: begin
                     s_scal <= uval[0];
+                    scl_code_q <= 16'd0;
                     if (uval[0]) begin
                         scl_pps_q <= 1'b0;
                         scl_i_q   <= 4'd0;
@@ -1465,32 +1571,43 @@ module h264_parse #(
                 end
 
                 // ---------------------------------------------------------
-                // scaling_list(), 7.3.2.1.1.1: parsed to be skipped.
+                // scaling_list(), 7.3.2.1.1.1. A 4:4:4 set's lists past the
+                // eighth are parsed to be skipped: that set is refused.
                 S_SCL_FLAG: begin
                     scl_j_q    <= 7'd0;
                     scl_last_q <= 8'd8;
-                    if (uval[0])
+                    if (uval[0]) begin
+                        if (scl_i_q < 4'd8) scl_code_q[2 * scl_i_q[2:0] +: 2] <= 2'd1;
                         st_q <= S_SCL_DELTA;
-                    else begin
-                        scl_i_q <= scl_i_q + 4'd1;
-                        if (scl_i_q + 4'd1 == scl_n_q)
-                            st_q <= scl_pps_q ? S_PPS_CQP2 : S_SPS_LMFN;
-                    end
+                    end else
+                        scl_list_done;
                 end
                 S_SCL_DELTA: begin
-                    // nextScale = (lastScale + delta_scale + 256) % 256; a
-                    // zero ends the list's explicit values.
-                    if (sev[7:0] + scl_last_q == 8'd0 ||
-                        scl_j_q + 7'd1 == ((scl_i_q < 4'd6) ? 7'd16 : 7'd64)) begin
-                        scl_i_q <= scl_i_q + 4'd1;
-                        if (scl_i_q + 4'd1 == scl_n_q)
-                            st_q <= scl_pps_q ? S_PPS_CQP2 : S_SPS_LMFN;
-                        else
-                            st_q <= S_SCL_FLAG;
+                    // nextScale = (lastScale + delta_scale + 256) % 256. A
+                    // zero ends the list's explicit values: at the first
+                    // it says "the default list", and later that the rest
+                    // of the list repeats the last value.
+                    scl_wa <= {scl_slot, scl_ea(scl_i_q[2:0], scl_j_q[5:0])};
+                    scl_wd <= scl_next;
+                    if (scl_next == 8'd0) begin
+                        if (scl_j_q == 7'd0) begin
+                            if (scl_i_q < 4'd8) scl_code_q[2 * scl_i_q[2:0] +: 2] <= 2'd2;
+                            scl_list_done;
+                        end else
+                            st_q <= S_SCL_FILL;
                     end else begin
-                        scl_last_q <= sev[7:0] + scl_last_q;
+                        scl_we     <= scl_keep;
+                        scl_last_q <= scl_next;
                         scl_j_q    <= scl_j_q + 7'd1;
+                        if (scl_j_q + 7'd1 == scl_size) scl_list_done;
                     end
+                end
+                S_SCL_FILL: begin
+                    scl_we  <= scl_keep;
+                    scl_wa  <= {scl_slot, scl_ea(scl_i_q[2:0], scl_j_q[5:0])};
+                    scl_wd  <= scl_last_q;
+                    scl_j_q <= scl_j_q + 7'd1;
+                    if (scl_j_q + 7'd1 == scl_size) scl_list_done;
                 end
 
                 // ---------------------------------------------------------
@@ -1546,6 +1663,7 @@ module h264_parse #(
                 S_PPS_T8:  begin p_t8 <= uval[0]; st_q <= S_PPS_SCF; end
                 S_PPS_SCF: begin
                     p_scal <= uval[0];
+                    scl_code_q <= 16'd0;
                     if (uval[0]) begin
                         // 6 + 2 * transform_8x8_mode_flag lists for 4:2:0;
                         // 4:4:4's six 8x8 lists are refused with the SPS.
@@ -1585,7 +1703,8 @@ module h264_parse #(
                 S_SH_ACT1:
                     st_q <= S_SH_ACT2;
                 S_SH_ACT2: begin
-                    {ap_bad, ap_sps, ap_cabac, ap_bfpoc, ap_fmo, ap_l0, ap_l1, ap_wp,
+                    {ap_sclc,
+                     ap_bad, ap_sps, ap_cabac, ap_bfpoc, ap_fmo, ap_l0, ap_l1, ap_wp,
                      ap_wb, ap_qp, ap_cqp, ap_dfc, ap_cip, ap_rpc, ap_t8, ap_scal, ap_cqp2} <= pps_rd_q;
                     sps_ra_q <= pps_rd_q[41:37];
                     if (!pps_valid_q[pps_id_q])
@@ -1598,7 +1717,7 @@ module h264_parse #(
                 S_SH_ACT4: begin
                     {a_bad, a_scal, a_prof, a_lvl, a_cf, a_bdy, a_bdc, a_lmfn,
                      a_poct, a_lmpoc, a_dpoaz, a_maxref, a_gaps, a_w, a_h,
-                     a_fmo, a_d8, a_crop} <= sps_rd_q;
+                     a_fmo, a_d8, a_crop, a_sclc} <= sps_rd_q;
                     if (!sps_valid_q[ap_sps])
                         fail(E_MISSING, 16'd0);
                     else if (sps_rd_q[SPSW-1])
@@ -1607,7 +1726,13 @@ module h264_parse #(
                         fail(E_PPS, 16'd0);
                     else if (ap_bad)
                         fail(E_PPS, 16'd0);
-                    else if (ap_scal || sps_rd_q[SPSW-2] ||
+                    // Scaling lists in a set whose id has no room for
+                    // them; and a slice that would change the matrices
+                    // inside a picture, which are sent once a picture.
+                    else if ((ap_scal && pps_id_q[7:3] != 5'd0) ||
+                             (sps_rd_q[SPSW-2] && ap_sps[4:2] != 3'd0) ||
+                             (first_q != 16'd0 && pps_id_q != pic_pps_q &&
+                              (ap_scal || pic_pscal_q)) ||
                              (stype_q != 3'd0 && stype_q != 3'd2))
                         fail(E_UNSUP, 16'd0);
                     else
@@ -1650,7 +1775,12 @@ module h264_parse #(
                     if (uev != 32'd0) st_q <= S_DROP;
                     else st_q <= (first_q == 16'd0) ? S_E_DIMS : S_E_HDR;
                 end
-                S_E_DIMS: begin emit(8'h01, {a_w, a_h}); st_q <= S_E_INFO; end
+                S_E_DIMS: begin
+                    emit(8'h01, {a_w, a_h});
+                    pic_pps_q   <= pps_id_q;
+                    pic_pscal_q <= ap_scal;
+                    st_q <= S_E_INFO;
+                end
                 S_E_INFO: begin
                     emit(8'h07, {a_prof, a_lvl, a_maxref, a_fmo, a_d8, a_gaps});
                     st_q <= S_E_POCT;
@@ -1660,7 +1790,34 @@ module h264_parse #(
                                  a_bdy, a_bdc, a_dpoaz, 3'd0});
                     st_q <= S_E_CROP;
                 end
-                S_E_CROP: begin emit(8'h09, a_crop); st_q <= S_E_HDR; end
+                S_E_CROP: begin
+                    emit(8'h09, a_crop);
+                    el_q <= 3'd0;
+                    ej_q <= 6'd0;
+                    st_q <= (a_scal || ap_scal) ? S_E_SCL0 : S_E_HDR;
+                end
+                // One entry of the picture's matrices: its place in the
+                // lists' memory, a cycle for the memory, and the token.
+                S_E_SCL0: begin
+                    scl_ra_q <= {(e_src[4:3] == SRC_PPS) ? {1'b1, pps_id_q[2:0]}
+                                                         : {2'b00, ap_sps[1:0]},
+                                 scl_ea(e_sl, ej_q)};
+                    st_q <= S_E_SCL1;
+                end
+                S_E_SCL1: st_q <= S_E_SCL2;
+                S_E_SCL2: begin
+                    emit(8'h50, {el_q, 7'd0, ej_q,
+                                 (e_src[4:3] == SRC_ROM) ? e_rom : scl_rd_q});
+                    if (e_last) begin
+                        ej_q    <= 6'd0;
+                        eprev_q <= e_src;
+                        el_q    <= el_q + 3'd1;
+                        st_q    <= (el_q == 3'd7) ? S_E_HDR : S_E_SCL0;
+                    end else begin
+                        ej_q <= ej_q + 6'd1;
+                        st_q <= S_E_SCL0;
+                    end
+                end
                 S_E_HDR: begin
                     emit(8'h02, {1'b0, stype_q, idr_q, nri_q, ap_cabac, ap_cip, ap_t8,
                                  ap_wp, ap_wb, 3'd0, pps_id_q});

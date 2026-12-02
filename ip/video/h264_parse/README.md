@@ -26,7 +26,11 @@ and with CABAC the 8x8 residual block), explicit weighted prediction
 tables, multiple reference frames with list modification, and adaptive
 reference marking. Every sequence and picture parameter set is stored by
 id (32 SPS, 256 PPS) and the one a slice names is activated, so a stream
-may change entropy coder from picture to picture.
+may change entropy coder from picture to picture. **Scaling matrices**
+are decoded too (since 2 December 2026): the lists of both parameter
+sets, and Table 7-2's fall-back rules applied at each picture, come out
+as `SCL` tokens — for sets with ids 0 to 3 (SPS) and 0 to 7 (PPS);
+*Scaling matrices* below says why only those.
 
 Under CABAC that is the whole of 9.3 for these slices: the context
 variables from SliceQPY and cabac_init_idc, mb_skip_flag, mb_type,
@@ -43,7 +47,10 @@ Reported with an `ERROR` token and the NAL unit dropped
 (docs/h264-decoder.md §1.8): B slices (with either coder: no stage after
 this one can use them yet), SP and SI slices, slice groups (FMO),
 interlace, chroma other than 4:2:0, bit depth other than 8, lossless
-(`qpprime_y_zero_transform_bypass_flag`), scaling matrices, a picture wider
+(`qpprime_y_zero_transform_bypass_flag`), a scaling matrix in a parameter
+set whose id is past those lists are kept for (every scaling matrix,
+until 2 December 2026), a slice that would change the matrices inside a
+picture, a picture wider
 than `MAX_W_MBS` (128 macroblocks, 2048 samples), a `level_prefix` above
 16, and every way a stream can break the CAVLC or macroblock syntax.
 Redundant slices are dropped silently; SEI, access unit delimiters and every
@@ -64,7 +71,10 @@ prediction, and everything after the residual.
 | every macroblock's class and QPY are what ffmpeg's decoder reports, picture for picture, and the token grammar holds | `h264_parse_agrees_with_ffmpeg_on_every_macroblock` | eight streams, below: six CAVLC, two CABAC |
 | the same tokens under random backpressure on both sides | `h264_parse_holds_a_stream_under_backpressure` | the smallest CAVLC corpus and the smallest CABAC one |
 | a slice cut short is one `ERROR` code 6 and costs only its own picture; 40 single-bit corruptions of slice data never stop the parser or lose the last picture's end | `h264_parse_reports_truncation_and_survives_corruption` | `tiny` (CAVLC) and `cabac` |
-| token for token against the software model's dumps | `h264_parse_matches_the_models_token_dumps` | the fourteen committed `h264_tokens_*.txt`: 39 628 tokens, 33 349 of them from ten CABAC dumps |
+| token for token against the software model's dumps | `h264_parse_matches_the_models_token_dumps` | the seventeen committed `h264_tokens_*.txt`: 43 518 tokens, 34 319 of them from eleven CABAC dumps, as the test prints. (*This row said fourteen dumps, 39 628 tokens and ten CABAC dumps: it was written before the two High-profile CAVLC dumps were committed, and before `cqm_p_64x48`'s, whose two pictures carry 448 `SCL` tokens.*) |
+| scaling lists: every fall-back of Table 7-2 under both rules, the default-list flag, lists that end early, and a picture with none after pictures with some | `h264_parse_resolves_scaling_lists_as_the_model_does` | `craft_scl`, whole, against the model run there and then (needs `python3`): its 2 016 `SCL` tokens and everything else. Twelve one-line faults in the lists' storage and resolution were tried on it, and each fails it (*Scaling matrices*) |
+| a matrix in a parameter set with no room for lists is refused, `ERROR` 4 a slice and nothing else | `h264_parse_refuses_scaling_lists_it_has_no_room_for` | `craft_scl_far` (seq_parameter_set_id 5) |
+| the default lists in the RTL are the model's | `the_default_scaling_lists_are_what_the_generator_writes` | `rtl/h264_scl_rom.v` against `tools/gen_scl.py`; needs `python3` |
 | CABAC I and P slices are decoded and B slices refused, one `ERROR` code 4 each and nothing else | `h264_parse_decodes_cabac_and_refuses_b_slices` | `testdata/ip/h264/high_8x8_64x48.264` |
 | three deliberate faults in `h264_cabac.v` each fail the model comparison | `a_wrong_cabac_context_or_sign_is_caught` | `h264_tokens_cabac_aq_64x48.txt` |
 | the generated tables are the generator's output, and the CABAC dumps the model's | `the_cabac_tables_are_what_the_generator_writes`, `the_cabac_token_dumps_are_what_the_model_writes` | need `python3`; skip, saying so, without it |
@@ -216,6 +226,59 @@ macroblocks are a skip run. But it is the same reader of the same
 specification, so where both are wrong in the same way it agrees; it is not
 committed, and it is not the model. The model's dumps are the independent
 check, and until they land the claim is the ffmpeg one above.
+
+## Scaling matrices
+
+Written from 7.3.2.1.1.1 (scaling_list()), 7.4.2.1.1 and 7.4.2.2 (Table
+7-2 and the two fall-back rules) and Tables 7-3 and 7-4.
+
+**What is kept.** For each parameter set, two bits a list — not present,
+present with values, present and saying "the default list" — in the
+set's own word of the SPS and PPS stores, and the values in one block
+RAM, 256 bytes a set. A list that ends early (a delta_scale that makes
+nextScale 0 after its first entry) is filled with its last value as it is
+parsed, one entry a cycle, so the memory always holds whole lists.
+
+**For which sets.** seq_parameter_set_id 0 to 3 and pic_parameter_set_id
+0 to 7: twelve sets, 3 072 bytes of a 4 096-byte RAM. Lists for all 32
+and 256 ids would be 73 728 bytes, eighteen block RAMs, for something
+encoders send under id 0. A set with a matrix and a larger id is stored
+like any other and refused when a slice activates it, with `ERROR` 4 —
+which is what every set with a matrix got before. That is a limit of
+this implementation and not of the format: `craft_scl_far` is a stream
+ffmpeg decodes and this refuses.
+
+**When they are resolved.** At each picture's first slice, not when a
+set arrives: fall-back rule B makes a PPS's absent lists the *active
+SPS's*, which is only known then. The eight lists are walked in order.
+Each is read from where Table 7-2 puts it — the PPS's values, the SPS's
+values, a default list (a 160-entry table, `h264_scl_rom`, generated
+from the model's), or wherever the list before it was read from, which
+one five-bit register remembers — and goes out as 224 `SCL` tokens
+behind `SPS_CROP`, three cycles a token: 672 cycles a picture, against
+the 3.3 million a 720p picture has. A picture whose sets have no matrix
+sends none.
+
+**Once a picture.** The matrices go out with the picture's first slice,
+so a later slice of the same picture that names another PPS, where
+either PPS has a matrix, is refused (`ERROR` 4) and not decoded with the
+first slice's lists. No stream here does that.
+
+**What was tried against the test** (`craft_scl` against the model's
+tokens), one line of `h264_parse.v` at a time, on 2 December 2026; each
+fails it: a PPS list read from the SPS's bytes; the inter default taken
+as the intra one, for 4x4 and for 8x8; a PPS list, and an SPS list,
+falling back to a default where Table 7-2 says the list before; rule B
+as rule A; a list that ends early not filled; the default-list flag
+taken as values; the list before never remembered; `SCL` tokens for a
+picture with no matrix; none for a picture whose SPS alone has one; and
+the 8x8 lists stored over the 4x4 ones.
+
+**What is not checked:** sets with ids other than 0 (the four SPS and
+eight PPS slots are told apart by address bits no stream here uses); a
+set sent again with other lists under the same id; 6 lists in a PPS
+with transform_8x8_mode_flag 0; and the refusal of a mid-picture change
+of PPS, which is read from the source and never run.
 
 ## CABAC
 
@@ -513,6 +576,24 @@ buffer (one 57-bit word per macroblock column, 128 columns), the PPS store
 (256 x 43) and the SPS store (32 x 95). No multiplier: m x SliceQPY is six
 shifted adds on carry chains, once a context at a slice's start.
 
+**With scaling matrices** (2 December 2026), mapped the same way, the
+commit before and this one:
+
+| | before | with scaling lists |
+|---|---|---|
+| LUTs | 11 458 | **11 732** |
+| flip-flops | 2 559 | **2 664** |
+| `CARRY4` | 479 | 481 |
+| `MUXF7` / `MUXF8` | 584 / 208 | 586 / 210 |
+| `RAMB36E1` / `RAMB18E1` | 5 / 2 | **7 / 1** |
+| mapped logic depth | 10 | 10 |
+
+274 lookup tables and 105 flip-flops: the list walk, the fill, the
+resolution and the default lists' table. Two block RAMs more and one
+smaller: the lists themselves (4 096 x 8, a `RAMB36E1`), and the SPS
+store, which the sixteen bits of list flags take from 95 bits to 111 and
+so from a `RAMB18E1` to a `RAMB36E1`. Routed: not measured when this was written; *Timing* above is the parser before them.
+
 The lookup tables are the machine that picks the next bin and its context
 — some twenty ctxIdx sums, one for each place a bin is asked for — the two
 96-bit vectors of mvd magnitudes with a write mask a partition wide, and
@@ -549,7 +630,11 @@ measures nothing else).
 
 - B slices, with either coder (the format has room, and *CABAC* above says
   what its decoder lacks for them), interlace and MBAFF, 4:2:2 and 4:4:4,
-  high bit depth, scaling matrices.
+  high bit depth. (*This list ended "scaling matrices" until 2 December
+  2026.*)
+- Scaling lists for a seq_parameter_set_id above 3 or a
+  pic_parameter_set_id above 7, and matrices that change inside a
+  picture.
 - CABAC at more than half a bin a cycle. *Throughput* has what that costs.
 - `level_prefix` 17 to 19, which a High profile stream at very low QP may
   use: the window is 32 bits and the code is up to 36.

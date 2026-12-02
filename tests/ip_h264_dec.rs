@@ -24,10 +24,11 @@
 //! | `dec_tries_the_streams_named` (ignored) | nothing: it prints what the decoder makes of any stream |
 //! | `dec_keeps_output_order_with_*` | the bumping at two bounds, with every port and the display stalling |
 //! | `dec_shows_pictures_out_of_order_when_told_there_is_no_reordering` | that the bound is used, and that order is compared |
-//! | `fault_*` | that the comparison fails when the design is wrong: eleven deliberate faults, each caught |
+//! | `fault_*` | that the comparison fails when the design is wrong: fourteen deliberate faults, each caught |
+//! | `dec_applies_scaling_matrices` | scaling lists from the SPS, the PPS and both, every fall-back, and none after some, every frame |
 //! | `dec_decodes_cabac_and_the_8x8_transform` | CABAC and the High-profile 8x8 tools, every frame |
 //! | `dec_applies_explicit_weighted_prediction` | libx264's weighted P prediction, every frame; `dec_decodes_every_weighted_stream` (ignored: minutes) is all eight such streams of the corpus |
-//! | `dec_reports_a_stream_it_cannot_decode` | scaling matrices are refused with `status[0]`, not decoded wrongly |
+//! | `dec_reports_a_stream_it_cannot_decode` | scaling lists in a parameter set there is no room for are refused with `status[0]`, not decoded wrongly |
 //!
 //! The memory is a behavioural model of the port (`ip/memory/sdram_burst`,
 //! "The port"), not the controller: a write is in memory when its beat is
@@ -1322,18 +1323,88 @@ fn fault_weight_by_picture_not_by_ref_idx() {
     );
 }
 
+/// Scaling matrices through the whole decoder: `h264_parse` keeping the
+/// lists and sending each picture's as `SCL` tokens, `h264_recon`
+/// dequantising with them. Every frame against ffmpeg's, and `status` 0.
+///
+/// `cqm_p_64x48` is libx264's `cqm=jvt`: the default lists of Tables 7-3
+/// and 7-4, sent in the PPS, over a picture of Intra_16x16 macroblocks,
+/// then Intra_8x8 and inter macroblocks of both transforms, with weighted
+/// prediction. `craft_scl` is that stream's first three pictures four
+/// times, under parameter sets `tools/h264_craft.py` writes: lists in the
+/// SPS alone, in the SPS and the PPS, in the PPS alone — between them
+/// every row of Table 7-2 under both fall-back rules, the default-list
+/// flag, lists that end early — and then none at all.
+///
+/// Would catch: a list resolved from the wrong place, a weight at the
+/// wrong position of a block or in the wrong list for its component and
+/// prediction, the DC paths of Intra_16x16 and chroma left at 16, and
+/// the weights of one picture surviving into a picture with none (the
+/// three `fault_*` tests below are those, tried). Would not catch:
+/// lists under parameter set ids other than 0; matrices changing between
+/// two pictures of one IDR period, which no stream here does; a weight
+/// large enough to take a coefficient past 16 bits, which these lists
+/// (6 to 48) do not; or anything in B slices.
+#[test]
+fn dec_applies_scaling_matrices() {
+    weighted(&["cqm_p_64x48", "craft_scl"]);
+}
+
+/// `SCL` tokens ignored by `h264_recon`, which is the dequantiser as it
+/// was: the stream with the default lists must come out wrong.
+#[test]
+fn fault_scaling_lists_not_applied() {
+    fault(
+        "the scaling lists ignored",
+        "cqm_p_64x48",
+        ("h264_tokin.v", "scl_we <= 1'b1;", "scl_we <= 1'b0;"),
+    );
+}
+
+/// Fall-back rule B taken as rule A: a PPS's absent list 0, 3, 6 or 7
+/// read from the default list where the SPS has one of its own, which
+/// `craft_scl`'s second period does.
+#[test]
+fn fault_scaling_fallback_rule_b_as_rule_a() {
+    fault(
+        "a PPS's lists falling back past the SPS",
+        "craft_scl",
+        (
+            "h264_parse.v",
+            "wire [4:0] e_fall = (a_scal && e_sc == 2'd1) ? {SRC_SPS, el_q} : {SRC_ROM, el_q};",
+            "wire [4:0] e_fall = {SRC_ROM, el_q};",
+        ),
+    );
+}
+
+/// The weights left as the last picture had them when a picture sends
+/// none: `craft_scl`'s fourth period is flat after three that are not.
+#[test]
+fn fault_scaling_lists_outlive_their_picture() {
+    fault(
+        "a picture's weights kept for the next",
+        "craft_scl",
+        ("h264_tokin.v", "scl_clr <= 1'b1;", "scl_clr <= 1'b0;"),
+    );
+}
+
 /// A stream outside the hardware's scope is refused, not decoded wrongly:
-/// `high_cqm_64x48` carries scaling matrices, the parser answers its
-/// parameter sets with `ERROR`, and `h264_dpb` raises `status[0]` and
-/// displays nothing.
+/// `craft_scl_far` carries scaling lists in a sequence parameter set with
+/// id 5, and lists are kept for ids 0 to 3 (0 to 7 for picture parameter
+/// sets). The parser answers every slice with `ERROR`, and `h264_dpb`
+/// raises `status[0]` and displays nothing.
+///
+/// This test asserted the same of `high_cqm_64x48` while every scaling
+/// matrix was refused (until 2 December 2026), and of a CABAC stream
+/// before that. `high_cqm_64x48` is still not decoded: it has B slices.
 #[test]
 fn dec_reports_a_stream_it_cannot_decode() {
     let design = design(&[], &[]);
-    let d = decode(&design, &stream_bytes("high_cqm_64x48"), 0, STEADY).expect("runs");
+    let d = decode(&design, &stream_bytes("craft_scl_far"), 0, STEADY).expect("runs");
     assert_eq!(
         d.frames.len(),
         0,
-        "frames from a stream with scaling matrices"
+        "frames from a stream whose scaling lists are not kept"
     );
     assert_eq!(d.status & 1, 1, "status {:#04x}", d.status);
 }
