@@ -782,3 +782,398 @@ fn triangle_shapes_and_coverage() {
     tally.report(group);
     assert_eq!((tally.matching, tally.pictures), (3888, 3888));
 }
+
+// ---------------------------------------------------------------------------
+// The groups first compared on 2026-12-03, second session
+// ---------------------------------------------------------------------------
+
+/// `RDP::triangleGen` and `triangleWrite` with `TriAttr::SHADE`: the
+/// edges as [`triangle_gen`] makes them, and the shade's start, its
+/// gradients along X and Y and along the major edge, as s15.16 in the
+/// eight words of the command. The colours are taken in the order given
+/// and the positions sorted, as the ROM's code does it; every caller here
+/// gives them sorted.
+fn shaded_triangle(v: [[f32; 2]; 3], colour: [[f32; 4]; 3]) -> Vec<u64> {
+    let p = triangle_gen(v);
+    let mut s = v;
+    s.sort_by(|a, b| a[1].total_cmp(&b[1]));
+    let q = |y: f32| floorf(y * 4.0) / 4.0;
+    let [y1, y2, y3] = [q(s[0][1]), q(s[1][1]), q(s[2][1])];
+    let (hx, hy, mx, my) = (s[2][0] - s[0][0], y3 - y1, s[1][0] - s[0][0], y2 - y1);
+    let nz = hx * my - hy * mx;
+    let factor = if nz.abs() > f32::MIN_POSITIVE {
+        -1.0 / nz
+    } else {
+        0.0
+    };
+    let ish = if hy.abs() > f32::MIN_POSITIVE {
+        hx / hy
+    } else {
+        0.0
+    };
+    let fy = floorf(y1) - y1;
+    let (mut start, mut dx, mut de, mut dy) = ([0u32; 4], [0u32; 4], [0u32; 4], [0u32; 4]);
+    for i in 0..4 {
+        let m = (colour[1][i] - colour[0][i]) * 255.0;
+        let h = (colour[2][i] - colour[0][i]) * 255.0;
+        let nx = hy * m - my * h;
+        let ny = mx * h - hx * m;
+        let (ddx, ddy) = (nx * factor, ny * factor);
+        let dde = ddy + ddx * ish;
+        dx[i] = s16_16(ddx);
+        dy[i] = s16_16(ddy);
+        de[i] = s16_16(dde);
+        start[i] = s16_16(colour[0][i] * 255.0 + fy * dde);
+    }
+    let mut out = triangle_write(&p).to_vec();
+    out[0] |= op(0x04);
+    let hi = |v: [u32; 4]| {
+        u64::from(v[0] >> 16) << 48
+            | u64::from(v[1] >> 16) << 32
+            | u64::from(v[2] >> 16) << 16
+            | u64::from(v[3] >> 16)
+    };
+    let lo = |v: [u32; 4]| {
+        u64::from(v[0] & 0xFFFF) << 48
+            | u64::from(v[1] & 0xFFFF) << 32
+            | u64::from(v[2] & 0xFFFF) << 16
+            | u64::from(v[3] & 0xFFFF)
+    };
+    out.extend([
+        hi(start),
+        hi(dx),
+        lo(start),
+        lo(dx),
+        hi(de),
+        hi(dy),
+        lo(de),
+        lo(dy),
+    ]);
+    out
+}
+
+/// "RDP Test-Mode - Span Tri", its first picture: **a shaded triangle**,
+/// red, green and blue at its corners, in 1-cycle mode without
+/// anti-aliasing, at 54 offsets down, across, up and back — 216 pictures
+/// of 76 × 64, many of them cut by the scissor or starting above it.
+///
+/// The group is about the span buffers' test registers, which is its
+/// second picture and is not compared (the model has no span buffer).
+/// But the first is the only console picture found with an interpolated
+/// attribute in it, so it is what holds the model's shade.
+///
+/// **All 216 are the console's — after the model was changed to make
+/// them so.** As first compared none was: the model took the shade at
+/// the major edge's whole pixel and stepped from there, and 173 233
+/// pixels differed, by several units in a channel. What the pictures showed
+/// is that the part corrects for where inside its pixel the edge is.
+/// The rules that came out, each with the count that still match when it
+/// alone is broken, are at `Rdp::attr_at`: the edge value's nine low
+/// bits (12), the three-quarter-line step back up the edge (12, and 4
+/// with the line's first subline used instead), the fraction of X times
+/// DX (0), the start's ten low bits (6), DX's five (11).
+///
+/// What it does not hold: a major edge on the right or leaning outward —
+/// every triangle here is one shape, moved — any step larger than these
+/// (about six a pixel), and the correction a partly covered pixel gets
+/// with anti-aliasing on, which these are not.
+#[test]
+#[ignore = "needs snapper64's dumps: tools/n64_snapper64_fetch.sh"]
+fn shaded_triangles_of_the_span_buffer_group() {
+    let Some(dir) = dumps() else { return };
+    let group = "RDP Test-Mode - Span Tri";
+    let mut tally = Tally::default();
+    for kind in 0..4 {
+        for i in 0..54 {
+            let test = format!("Tri {kind} | {i}");
+            let s = span_tri(kind, i);
+            tally.compare(&dir, group, &test, 1, &s);
+            // The pictures pinned below are the console's own.
+            if let Some(&(_, _, pinned)) = SPAN_TRI_PINS.iter().find(|p| (p.0, p.1) == (kind, i)) {
+                let want = dump(&dir, group, &test, 1).expect("the dump");
+                assert_eq!(
+                    fnv(&want),
+                    pinned,
+                    "{test}: the pin is the console's picture"
+                );
+            }
+        }
+    }
+    tally.report(group);
+    assert_eq!((tally.matching, tally.pictures), (216, 216));
+}
+
+/// The surface of "Tri `kind` | `i`" as the model draws it.
+fn span_tri(kind: u32, i: u32) -> Surface {
+    let mut s = Surface::new(76, 64, 0);
+    let dir = if kind >= 2 { -1.0f32 } else { 1.0 };
+    let v = [[30.0f32, 0.0], [60.0, 33.0], [0.0, 50.0]].map(|[x, y]| {
+        if kind & 1 == 0 {
+            [x + 8.0, y + (4.0 + i as f32 * dir)]
+        } else {
+            [x + (4.0 + i as f32 * dir), y + 8.0]
+        }
+    });
+    let colour = [
+        [1.0f32, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+    ];
+    let mut list = vec![ONE_CYCLE_PLAIN, op(0x3C) | combiner1(8, 8, 16, 4)];
+    list.extend(shaded_triangle(v, colour));
+    s.run(&list);
+    s
+}
+
+/// FNV-1a, 64 bits.
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3)
+    })
+}
+
+/// Four of the 216 pictures by their hash: one from each direction the
+/// group moves its triangle. `shaded_triangles_of_the_span_buffer_group`
+/// asserts that each hash is the hash of the console's dump.
+const SPAN_TRI_PINS: [(u32, u32, u64); 4] = [
+    (0, 0, 0x437C_68AA_E9E7_74D9),
+    (1, 17, 0x52F3_53CF_687A_207C),
+    (2, 3, 0xA714_66C7_5564_F759),
+    (3, 2, 0x11A1_2366_FD1B_3419),
+];
+
+/// The one thing in this file that runs without the dumps: four shaded
+/// triangles are still, byte for byte, pictures whose hashes are a
+/// console's. It is here because the low bits the part drops while it
+/// interpolates are held by those pictures and by nothing else — a model
+/// that keeps the start's low ten bits passes every other test in the
+/// repository — and a gate that skipped the dumps would not see them go.
+///
+/// It would not catch a change that happens to leave these four
+/// pictures alone; the 216 are the test.
+#[test]
+fn four_shaded_triangles_are_still_the_console_s() {
+    for (kind, i, pinned) in SPAN_TRI_PINS {
+        let s = span_tri(kind, i);
+        assert!(s.rdp.unimplemented.is_empty(), "{:?}", s.rdp.unimplemented);
+        assert_eq!(fnv(s.bytes()), pinned, "Tri {kind} | {i}");
+    }
+}
+
+/// The scene of the three "Rect No-Sync" groups: rows of rectangles that
+/// grow, each drawn after its colour is set white and followed at once,
+/// with no sync, by the colour set red, green and blue. Also returns each
+/// rectangle's corner and size in pixels.
+fn no_sync_scene(
+    i: u32,
+    syncs: usize,
+    set: impl Fn(u32) -> u64,
+    shrink: f32,
+) -> (Vec<u64>, Vec<[u32; 4]>) {
+    let (width, height) = (288.0f32, 180.0f32);
+    let (mut bx, mut by) = (1.0f32, (i * 6 + 1) as f32);
+    if i >= 10 {
+        bx = ((i - 10) * 10 + 1) as f32;
+        by = 8.0;
+    }
+    let (mut list, mut rects) = (Vec::new(), Vec::new());
+    let mut pos = [0.0f32, 2.0];
+    for y in 0..16 {
+        pos[0] = 2.0;
+        for x in 0..32 {
+            let (sx, sy) = (x as f32 + bx, y as f32 + by);
+            rects.push([pos[0] as u32, pos[1] as u32, sx as u32, sy as u32]);
+            list.extend(std::iter::repeat_n(op(0x27), syncs));
+            list.push(set(0xFFFF_FFFF));
+            list.push(fill_rect(
+                pos[0],
+                pos[1],
+                pos[0] + (sx - shrink),
+                pos[1] + (sy - shrink),
+            ));
+            list.extend([set(0xFF00_00FF), set(0x00FF_00FF), set(0x0000_FFFF)]);
+            pos[0] += sx + 1.0;
+            if pos[0] + sx + 1.0 > width {
+                break;
+            }
+        }
+        pos[1] += y as f32 + by + 1.0;
+        if pos[1] + y as f32 + by + 1.0 > height {
+            break;
+        }
+    }
+    (list, rects)
+}
+
+/// What the wiki says a missing sync does, applied to a picture the
+/// model drew with every rectangle white `[W: Pipeline,
+/// Synchronization]`: a change to a combiner input reaches the last 24
+/// cycles of the primitive before it, a setter takes one cycle, and a
+/// line ends with a dead cycle that counts. So of a rectangle's cycles
+/// the 24th from the end is drawn red, the 23rd green and the rest blue.
+///
+/// **And one thing the wiki does not say, found here**: a line shorter
+/// than eight pixels takes eight cycles all the same. Without that the
+/// rectangles narrower than eight do not match.
+fn late_colours(picture: &mut [u8], width: u32, rects: &[[u32; 4]]) {
+    for &[x0, y0, w, h] in rects {
+        let slots = w.max(8);
+        let total = (h - 1) * (slots + 1) + slots;
+        for line in 0..h {
+            for px in 0..w {
+                let from_end = total - (line * (slots + 1) + px);
+                let colour: [u8; 3] = match from_end {
+                    25.. => continue,
+                    24 => [0xFF, 0, 0],
+                    23 => [0, 0xFF, 0],
+                    _ => [0, 0, 0xFF],
+                };
+                let at = 4 * ((y0 + line) * width + x0 + px) as usize;
+                picture[at..at + 3].copy_from_slice(&colour);
+            }
+        }
+    }
+}
+
+/// `RDPQ_COMBINER2`, colour only, alpha (0, 0, 0, 1) in both cycles.
+fn combiner2(c0: (u64, u64, u64, u64), c1: (u64, u64, u64, u64)) -> u64 {
+    c0.0 << 52
+        | c0.2 << 47
+        | 7 << 44
+        | 7 << 41
+        | c1.0 << 37
+        | c1.2 << 32
+        | c0.1 << 28
+        | c1.1 << 24
+        | 7 << 21
+        | 7 << 18
+        | c0.3 << 15
+        | 7 << 12
+        | 6 << 9
+        | c1.3 << 6
+        | 7 << 3
+        | 6
+}
+
+/// The three "RDP Rect No-Sync" groups: a register changed behind a
+/// rectangle with no SYNC_PIPE between. 20 pictures in 1-cycle mode, 40
+/// in 2-cycle (the colour taken in the first cycle, then in the second),
+/// 20 in fill mode.
+///
+/// The model has no pipeline to be behind: it draws what a synchronised
+/// list means, every rectangle white, and **none of the 80 pictures is
+/// that**. Pinned.
+///
+/// What the 1-cycle pictures are instead is what the wiki says a missing
+/// sync does, and that is checked here without the model learning it:
+/// [`late_colours`] repaints the model's picture by the wiki's rule and
+/// **all 20 are then the console's**. So the rule is the console's, and
+/// so is the model's rectangle under it. It is applied in this file and
+/// not in the model because an RTL held to the model would then have to
+/// have the part's pipeline, stage for stage.
+///
+/// The 2-cycle and fill-mode pictures were given a bounded look and no
+/// rule. In 2-cycle mode a line's last eleven pixels change — the
+/// wiki's 22 cycles at two a pixel — but a fit of the same shape (two
+/// cycles a pixel, one or two dead cycles a line, a shortest line of 8 to
+/// 18 cycles) matched at best 9 of the 20 pictures whose colour is taken
+/// in the second cycle and none of the other 20. In fill mode whole
+/// lines change, the last two of a rectangle: fill mode writes 64 bits at
+/// a time, and its timing is another one.
+#[test]
+#[ignore = "needs snapper64's dumps: tools/n64_snapper64_fetch.sh"]
+fn rectangles_without_their_syncs() {
+    let Some(dir) = dumps() else { return };
+    let env = |c: u32| op(0x3B) | u64::from(c);
+    let fill = |c: u32| op(0x37) | u64::from(c);
+
+    let group = "RDP Rect No-Sync-Env 1C";
+    let (mut tally, mut ruled) = (Tally::default(), Tally::default());
+    for i in 0..20 {
+        let mut s = Surface::new(288, 180, 0);
+        let mut list = vec![op(0x27), ONE_CYCLE_PLAIN, op(0x3C) | combiner1(8, 8, 16, 5)];
+        let (scene, rects) = no_sync_scene(i, 2, env, 0.0);
+        list.extend(scene);
+        s.run(&list);
+        let test = format!("Rect Env {i}");
+        tally.compare(&dir, group, &test, 1, &s);
+        let mut late = s.bytes().to_vec();
+        late_colours(&mut late, 288, &rects);
+        ruled.compare_bytes(&dir, group, &test, 1, &late, 288);
+    }
+    tally.report(group);
+    ruled.report("the same with the wiki's 24 cycles applied");
+    assert_eq!((tally.matching, tally.pictures), (0, 20));
+    assert_eq!((ruled.matching, ruled.pictures), (20, 20));
+
+    let group = "RDP Rect No-Sync-Env 2C";
+    let mut tally = Tally::default();
+    for cycle in 0..2 {
+        for i in 0..20 {
+            let mut s = Surface::new(288, 180, 0);
+            let cc = if cycle == 0 {
+                combiner2((8, 8, 16, 5), (8, 8, 16, 0))
+            } else {
+                combiner2((8, 8, 16, 7), (8, 8, 16, 5))
+            };
+            let mut list = vec![op(0x27), ONE_CYCLE_PLAIN | 1 << 52, op(0x3C) | cc];
+            list.extend(no_sync_scene(i, 2, env, 0.0).0);
+            s.run(&list);
+            let test = format!("Rect Env {i} | In Cycle-{}", cycle + 1);
+            tally.compare(&dir, group, &test, 1, &s);
+        }
+    }
+    tally.report(group);
+    assert_eq!((tally.matching, tally.pictures), (0, 40));
+
+    let group = "RDP Rect No-Sync-Fill";
+    let mut tally = Tally::default();
+    for i in 0..20 {
+        let mut s = Surface::new(288, 180, 0);
+        let mut list = vec![ONE_CYCLE_PLAIN | 3 << 52];
+        list.extend(no_sync_scene(i, 3, fill, 1.0).0);
+        s.run(&list);
+        tally.compare(&dir, group, &format!("Rect Env {i}"), 1, &s);
+    }
+    tally.report(group);
+    assert_eq!((tally.matching, tally.pictures), (0, 20));
+}
+
+/// "RDP Undefined Shade 1C": 64 random triangles whose combiner asks for
+/// SHADE and whose command carries none, over a surface cleared to
+/// `22222200`.
+///
+/// The wiki calls what SHADE reads then "garbage" `[W: Hazards,
+/// RH#004]`; the model gives zero and says so in `unimplemented`.
+/// **None of the 64 is the console's**: its pixels are not one colour
+/// but change along every line (`8CAB00`, `FFDD00`, `00FF00` on three
+/// neighbours), which is what an interpolator still stepping from
+/// whatever the last shaded primitive left would give. What was drawn
+/// before each of these on the console is not known here, nor a list
+/// this file can rebuild, so the count is pinned and left.
+#[test]
+#[ignore = "needs snapper64's dumps: tools/n64_snapper64_fetch.sh"]
+fn a_shade_nobody_set() {
+    let Some(dir) = dumps() else { return };
+    let group = "RDP Undefined Shade 1C";
+    let mut tally = Tally::default();
+    for i in 0..64u32 {
+        let mut rng = Rng(i * 0x1234 + 0x5678);
+        let mut s = Surface::new(128, 128, 0x2222_2200);
+        let mut v = [[0.0f32; 2]; 3];
+        for p in &mut v {
+            let (x, y) = (rng.signed(), rng.signed());
+            *p = [x * (64.0 * 1.5) + 64.0, y * (64.0 * 1.5) + 64.0];
+        }
+        let mut list = vec![ONE_CYCLE_PLAIN, op(0x3C) | combiner1(8, 8, 16, 4)];
+        list.extend(triangle_write(&triangle_gen(v)));
+        s.run(&list);
+        tally.compare(&dir, group, &format!("Random {i}"), 1, &s);
+        assert_eq!(
+            s.rdp.unimplemented,
+            ["shade on a primitive without shade coefficients"]
+        );
+    }
+    tally.report(group);
+    assert_eq!((tally.matching, tally.pictures), (0, 64));
+}

@@ -32,10 +32,14 @@
 //! | `coverage_is_counted_on_the_chequerboard` | a rectangle at quarter-pixel positions with anti-aliasing: the coverage written for edge and corner pixels | the sample pattern being the part's; it is `[R]` |
 //! | `the_small_print_of_the_edge_walker` | six rules that no other test noticed when broken: the sticky bit below a quarter pixel, the slope's dropped bit, edges crossed inside a pixel, a line wholly left or right of the scissor, and clamp mode's coverage less one | that any of the six is the part's: all are `[R]`, the last also the ROM's placeholder table |
 //! | `the_combiner_computes_and_clamps` | (A − B) · C + D over the register inputs, both cycles' selects, and the wiki's clamp of 256–383 and 384–511 | the rounding, which is `[R]` |
-//! | `shade_steps_along_the_edge_and_along_the_line` | a shaded triangle's pixels: the start value, a step a line down the major edge, a step a pixel across, and the nine-bit clamp | that the edge's pixel and the subline are the part's: `[R]`, and no console picture has a shaded pixel in it |
+//! | `shade_steps_along_the_edge_and_along_the_line` | a shaded triangle's pixels: the start value, a step a line down the major edge, a step a pixel across, and the nine-bit clamp | anything about an edge that is not on a whole pixel: this one is. That is `tests/n64_rdp_pixel.rs` and, against a console, `tests/n64_rdp_snapper.rs` |
 //! | `a_texture_rectangle_samples_its_tile_in_one_cycle_mode` | TEX0 through the combiner for RGBA16, RGBA32, IA8, I4 and CI4 with an IA16 palette: each texel widened as the model widens it, at one texel a pixel and at two | the widening and the clamp being the part's; bilinear filtering, which is not built |
 //! | `forced_blending_gives_the_constants_libdragon_s_tests_assert` | P·A + M·B with five-bit factors against two results libdragon's own tests assert on a console: over memory, and towards the fog colour | more than those two settings; they are reached here with a rectangle and the primitive colour where libdragon draws textured and shaded triangles, so it is the blender's arithmetic that is compared and nothing before it |
-//! | `what_is_not_built_says_so` | a primitive needing shade, texture, Z or dither is reported in `unimplemented`, and the plain ones report nothing | — |
+//! | `what_is_not_built_says_so` | what is still missing — noise, the YUV converter, chroma key, sharpen and detail, an attribute the primitive does not carry, TEX1 past a line's end — is reported in `unimplemented`, and what is built reports nothing | — |
+//!
+//! The pixel pipeline past flat primitives — attributes on triangles,
+//! texture, the 2-cycle blender, depth, dither — is in
+//! `tests/n64_rdp_pixel.rs`.
 
 // A test of a pixel model is indices, coordinates and fields of words.
 #![allow(
@@ -1279,7 +1283,7 @@ fn the_combiner_computes_and_clamps() {
             acc << 8 | (step(step(d)) + env) as u32
         });
     assert_eq!(v, want);
-    assert_eq!(lacks, ["2-cycle mode's second blender pass"]);
+    assert!(lacks.is_empty(), "{lacks:?}");
     let _ = diff;
 }
 
@@ -1307,7 +1311,12 @@ fn what_is_not_built_says_so() {
     };
     let plain = NO_DITHER | 2 << 8;
     assert!(lacks(plain, PRIM_ONLY, 0x08).is_empty());
-    assert_eq!(lacks(2 << 8, PRIM_ONLY, 0x08), ["dither"]);
+    // The two dither matrices are built; noise is not.
+    assert!(lacks(2 << 8, PRIM_ONLY, 0x08).is_empty());
+    assert_eq!(
+        lacks(2 << 38 | 3 << 36 | 2 << 8, PRIM_ONLY, 0x08),
+        ["noise as dither"]
+    );
     // Shade is built for a triangle that carries it, and asked of one
     // that does not it is reported.
     assert!(lacks(plain, [4, 8, 16, 7, 7, 7, 7, 7], 0x0C).is_empty());
@@ -1315,16 +1324,41 @@ fn what_is_not_built_says_so() {
         lacks(plain, [4, 8, 16, 7, 7, 7, 7, 7], 0x08),
         ["shade on a primitive without shade coefficients"]
     );
+    // So is texture — with the filter as a filter, which is bi_lerp;
+    // as the YUV converter it is not built.
+    let tex0 = [1, 8, 16, 7, 7, 7, 7, 7];
+    assert!(lacks(plain | 1 << 43, tex0, 0x0A).is_empty());
     assert_eq!(
-        lacks(plain, [1, 8, 16, 7, 7, 7, 7, 7], 0x0A),
-        ["texture on a triangle, or on a primitive without texture"]
+        lacks(plain, tex0, 0x0A),
+        ["the texture filter as a YUV converter, which a cleared bi_lerp selects"]
     );
-    assert_eq!(lacks(plain | 1 << 4, PRIM_ONLY, 0x09), ["the Z-buffer"]);
-    // Forced blending is built; an edge blended without it divides, and
-    // that is not: anti-aliasing, image read, and a pixel partly covered
-    // over memory that is not full.
+    assert_eq!(
+        lacks(plain | 1 << 43, tex0, 0x08),
+        ["texture on a primitive without texture coordinates"]
+    );
+    // TEX1 in 1-cycle mode is the next pixel's, and the line's last
+    // pixel has none.
+    assert_eq!(
+        lacks(plain | 1 << 43, [2, 8, 16, 7, 7, 7, 7, 7], 0x0A),
+        ["TEX1 where it is the next pixel's and the line has none, which is garbage"]
+    );
+    // The Z-buffer is built; per-pixel depth asked of a triangle with
+    // none is reported.
+    assert!(lacks(plain | 1 << 4, PRIM_ONLY, 0x09).is_empty());
+    assert_eq!(
+        lacks(plain | 1 << 4, PRIM_ONLY, 0x08),
+        ["per-pixel depth on a primitive without depth coefficients"]
+    );
+    assert!(lacks(plain | 1 << 4 | 1 << 2, PRIM_ONLY, 0x08).is_empty());
+    // Blending, forced and dividing, is built.
     assert!(lacks(plain | 1 << 14, PRIM_ONLY, 0x08).is_empty());
+    assert!(lacks(plain | 1 << 3 | 1 << 6, PRIM_ONLY, 0x08).is_empty());
     assert_eq!(lacks(plain, [7, 8, 16, 7, 7, 7, 7, 7], 0x08), ["noise"]);
+    assert_eq!(lacks(plain | 1 << 40, PRIM_ONLY, 0x08), ["chroma key"]);
+    assert_eq!(
+        lacks(plain | 1 << 48 | 1 << 49 | 1 << 43, tex0, 0x0A),
+        ["sharpen and detail textures"]
+    );
     assert_eq!(
         lacks(plain | CYCLE_COPY, PRIM_ONLY, 0x08),
         ["a triangle in copy mode"]
@@ -1573,7 +1607,8 @@ fn a_texture_rectangle_samples_its_tile_in_one_cycle_mode() {
             extent(0x33, 7, 0, 0, texels - 1, 0x800 / words),
             set_tile(0, format, size, words, 0, 1 << 20),
             extent(0x32, 0, 0, 0, 3 << 2, 1 << 2),
-            other_modes(NO_DITHER | 2 << 8 | modes),
+            // bi_lerp_0: the filter is a filter and not the YUV converter.
+            other_modes(NO_DITHER | 2 << 8 | 1 << 43 | modes),
             combine([8, 8, 16, 7, 7, 7, 7, 7], [8, 8, 16, 1, 7, 7, 7, 7]),
         ]);
         list.extend(tex_rect(

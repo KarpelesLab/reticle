@@ -1,19 +1,31 @@
 //! The RDP, the console's rasteriser: its command registers, its command
-//! set, and as much of its pixel pipeline as is built so far.
+//! set, and its pixel pipeline.
 //!
 //! **What is here.** The DP registers with the transfer they start; the
 //! decode of every command and the state each one sets; the edge walker
 //! with scissor and coverage; fill mode; copy mode with TMEM, the three
-//! loads and the tile descriptors; and 1-cycle mode as far as a primitive
-//! whose colour comes from registers alone — the colour combiner over
-//! its register inputs, and the blender's first input passed through.
+//! loads and the tile descriptors; and 1-cycle and 2-cycle mode: shade,
+//! texture coordinates and depth interpolated over a triangle, the
+//! perspective division, the tile's shift, clamp, mirror and mask, the
+//! texel fetch and the filter, the second texture and level of detail,
+//! both cycles of the colour combiner, the alpha fixup, both passes of
+//! the blender with and without its division, the depth compare and
+//! update, and dither by the two matrices.
 //!
 //! **What is not**, and a primitive that needs one of these says so in
-//! [`Rdp::unimplemented`] instead of drawing something plausible: shade
-//! and texture and depth interpolation, texel fetch outside copy mode,
-//! filtering, blending proper, the Z-buffer, dither, noise, YUV, 2-cycle
-//! mode's second blender pass, and every hazard the wiki lists — this
-//! draws what a correctly synchronised list means.
+//! [`Rdp::unimplemented`] instead of drawing something plausible: noise,
+//! alpha dither, the texture filter as a YUV converter, chroma key,
+//! sharpen and detail textures. And, without saying so: every hazard the
+//! wiki lists but TEX1's — this draws what a correctly synchronised list
+//! means — and the counters.
+//!
+//! **How much of it a console holds** is `docs/n64.md` section 10, rule
+//! by rule. In short: the edge walker, coverage, the combiner over
+//! registers, what is written, and shade's interpolation are a
+//! console's, by 4 679 framebuffers; everything about texture and depth
+//! is one reading, and the perspective divider and the blender's
+//! divider are `[chosen]`, because the part's are in nothing that was
+//! read.
 //!
 //! **Where each rule was read**, with the tags of `docs/n64.md` section 0:
 //! `[W: page]` is the n64brew wiki's *Reality Display Processor/page*,
@@ -151,6 +163,66 @@ struct Span {
     /// The major edge's X, s11.16, on the subline attributes are taken
     /// at.
     major_x: i32,
+    /// Whether that subline is the line's last, so that the attribute
+    /// has to be brought back up the edge to the line's first.
+    offset: bool,
+}
+
+/// One interpolated attribute of a triangle: its value "at (xh,
+/// floor(yh))", its change a pixel along a line, a line down the major
+/// edge, and a line straight down `[W: Commands, Fill Triangle]`. Shade
+/// and depth are s15.16; S, T and W are the same 32 bits with the point
+/// ten places further left, so that their upper half is s10.5.
+#[derive(Clone, Copy, Debug, Default)]
+struct Attr {
+    start: i32,
+    dx: i32,
+    de: i32,
+    dy: i32,
+}
+
+/// Where a primitive's texture coordinates come from.
+#[derive(Clone, Copy, Debug)]
+enum Tex {
+    /// A triangle without the texture bit.
+    None,
+    /// A rectangle: S, T, DsDx and DtDy, whether it is flipped, and its
+    /// upper-left pixel.
+    Rect {
+        st: [i16; 4],
+        flip: bool,
+        x0: i32,
+        y0: i32,
+    },
+    /// A triangle: S, T and W.
+    Tri([Attr; 3]),
+}
+
+/// What a primitive carries besides its edges.
+#[derive(Clone, Copy, Debug)]
+struct Prim {
+    tile: usize,
+    /// A triangle's "level": the highest LOD level.
+    level: u32,
+    shade: Option<[Attr; 4]>,
+    tex: Tex,
+    z: Option<Attr>,
+    left_major: bool,
+    yh: i32,
+}
+
+/// The pixel in hand, and what has been worked out for it so far.
+#[derive(Clone, Copy, Debug)]
+struct Px {
+    prim: Prim,
+    span: Span,
+    x: i32,
+    /// Where in the pixel its attributes are taken, in quarters.
+    off: (i32, i32),
+    /// The first texture, the second, the LOD fraction, the first's tile.
+    tex: Option<([i32; 4], [i32; 4], i32, usize)>,
+    /// The first texture at the line's next pixel.
+    next: Option<[i32; 4]>,
 }
 
 /// The RDP's whole state.
@@ -211,8 +283,7 @@ pub struct Rdp {
     /// first written `[W: RDRAM]`.
     ninth: Vec<u8>,
     /// Coefficients of the last triangle that carried them: shade (8
-    /// words), texture (8), depth (2). Decoded and kept; nothing uses
-    /// them yet.
+    /// words), texture (8), depth (2), as the command had them.
     pub last_shade: [u64; 8],
     /// Texture coefficients.
     pub last_texture: [u64; 8],
@@ -223,10 +294,8 @@ pub struct Rdp {
     /// What a primitive needed that this model does not have, each named
     /// once. Empty means every pixel drawn came from a rule that is here.
     pub unimplemented: Vec<&'static str>,
-    /// The pixel in hand: its shade and its texel, when the primitive
-    /// has them, as the combiner's nine-bit inputs.
-    px_shade: Option<[i32; 4]>,
-    px_tex: Option<[i32; 4]>,
+    /// The pixel in hand.
+    px: Option<Px>,
 }
 
 fn sext(v: u64, bits: u32) -> i32 {
@@ -300,8 +369,7 @@ impl Rdp {
             last_depth: [0; 2],
             executed: [0; 64],
             unimplemented: Vec::new(),
-            px_shade: None,
-            px_tex: None,
+            px: None,
         }
     }
 
@@ -601,9 +669,28 @@ impl Rdp {
         if op & 1 != 0 {
             self.last_depth.copy_from_slice(&w[at..at + 2]);
         }
-        let tile = (w[0] >> 48 & 7) as usize;
-        let shade = (op & 4 != 0).then_some(self.last_shade);
-        self.draw(&e, tile, None, shade, host);
+        let tex = if op & 2 != 0 {
+            let [s, t, w, _] = Rdp::lanes(&self.last_texture);
+            Tex::Tri([s, t, w])
+        } else {
+            Tex::None
+        };
+        let d = self.last_depth;
+        let prim = Prim {
+            tile: (w[0] >> 48 & 7) as usize,
+            level: (w[0] >> 51 & 7) as u32,
+            shade: (op & 4 != 0).then(|| Rdp::lanes(&self.last_shade)),
+            tex,
+            z: (op & 1 != 0).then_some(Attr {
+                start: (d[0] >> 32) as i32,
+                dx: d[0] as i32,
+                de: (d[1] >> 32) as i32,
+                dy: d[1] as i32,
+            }),
+            left_major: e.left_major,
+            yh: e.yh,
+        };
+        self.draw(&e, &prim, host);
     }
 
     /// FILL_RECTANGLE and the two texture rectangles: "a left-major
@@ -631,19 +718,32 @@ impl Rdp {
         // A fill rectangle outside fill mode "behaves like a texture
         // rectangle with all texture attributes set to 0" `[W: ibid.,
         // marked TOVERIFY there]`.
-        let (tile, coords) = if textured {
-            let flip = c >> 56 & 1 != 0;
+        let (tile, st, flip) = if textured {
             let st = [
                 (w[1] >> 48) as i16,
                 (w[1] >> 32) as i16,
                 (w[1] >> 16) as i16,
                 w[1] as i16,
             ];
-            ((c >> 24 & 7) as usize, (st, flip, ulx >> 2, uly >> 2))
+            ((c >> 24 & 7) as usize, st, c >> 56 & 1 != 0)
         } else {
-            (0, ([0; 4], false, ulx >> 2, uly >> 2))
+            (0, [0; 4], false)
         };
-        self.draw(&e, tile, Some(coords), None, host);
+        let prim = Prim {
+            tile,
+            level: 0,
+            shade: None,
+            tex: Tex::Rect {
+                st,
+                flip,
+                x0: ulx >> 2,
+                y0: uly >> 2,
+            },
+            z: None,
+            left_major: true,
+            yh: uly,
+        };
+        self.draw(&e, &prim, host);
     }
 
     // -- the edge walker ------------------------------------------------------
@@ -688,6 +788,7 @@ impl Rdp {
             right: [0; 4],
             valid: [false; 4],
             major_x: 0,
+            offset: false,
         };
         let (mut all_under, mut all_over) = (true, true);
         let mut k = e.yh & !3;
@@ -725,6 +826,7 @@ impl Rdp {
             let lean_out = (e.dxhdy < 0) != e.left_major;
             if sub == if lean_out { 0 } else { 3 } {
                 span.major_x = major;
+                span.offset = !lean_out;
             }
             if sub == 3 {
                 let field_ok = !self.scissor_field || (span.y & 1 != 0) == self.scissor_odd;
@@ -750,15 +852,18 @@ impl Rdp {
     }
 
     /// The coverage of pixel `x` of a span: how many of its eight sample
-    /// points are inside, and whether the first one is.
+    /// points are inside, whether the first one is, and where the first
+    /// one inside is, in quarters of a pixel across and down.
     ///
     /// `[R]`: sixteen points a pixel on a quarter grid, of which the
     /// eight of a chequerboard count — offsets 0 and 2 on sublines 0 and
     /// 2, offsets 1 and 3 on the others. A point is inside from the left
     /// edge to *before* the right one, on a subline that counts.
-    fn coverage(span: &Span, x: i32) -> (u32, bool) {
+    /// Checked: snapper64, three groups (`docs/n64.md` section 10).
+    fn coverage(span: &Span, x: i32) -> (u32, bool, (i32, i32)) {
         let mut count = 0;
         let mut first = false;
+        let mut at = None;
         for sub in 0..4 {
             if !span.valid[sub] {
                 continue;
@@ -768,25 +873,17 @@ impl Rdp {
                 if span.left[sub] <= p && p < span.right[sub] {
                     count += 1;
                     first |= sub == 0 && i == 0;
+                    at.get_or_insert((i, sub as i32));
                 }
             }
         }
-        (count, first)
+        (count, first, at.unwrap_or((0, 0)))
     }
 
     // -- drawing --------------------------------------------------------------
 
-    /// A primitive, in whichever of the four modes is set. `rect` is a
-    /// rectangle's texture start and steps (S, T, DsDx, DtDy), whether
-    /// it is flipped, and its upper-left pixel.
-    fn draw(
-        &mut self,
-        e: &Edges,
-        tile: usize,
-        rect: Option<([i16; 4], bool, i32, i32)>,
-        shade: Option<[u64; 8]>,
-        host: &mut dyn Host,
-    ) {
+    /// A primitive, in whichever of the four modes is set.
+    fn draw(&mut self, e: &Edges, prim: &Prim, host: &mut dyn Host) {
         let spans = self.walk(e);
         match self.cycle_type() {
             3 => {
@@ -797,70 +894,113 @@ impl Rdp {
                 }
             }
             2 => {
-                let Some((st, flip, x0, y0)) = rect else {
+                let Tex::Rect { st, flip, x0, y0 } = prim.tex else {
                     // What a triangle draws in copy mode is not described.
                     self.lacks("a triangle in copy mode");
                     return;
                 };
                 for span in &spans {
                     for x in span.lx..=span.rx {
-                        self.copy_pixel(host, tile, x, span.y, st, flip, x - x0, span.y - y0);
+                        self.copy_pixel(host, prim.tile, x, span.y, st, flip, x - x0, span.y - y0);
                     }
                 }
             }
-            cycle => {
-                if cycle == 1 {
-                    self.lacks("2-cycle mode's second blender pass");
-                }
+            _ => {
                 for span in &spans {
                     for x in span.lx..=span.rx {
-                        let (cvg, first) = Rdp::coverage(span, x);
-                        self.px_shade = shade.map(|c| Rdp::shade_at(&c, e, span, x));
-                        self.px_tex = rect.map(|(st, flip, x0, y0)| {
-                            self.rect_texel(tile, st, flip, x - x0, span.y - y0)
-                        });
-                        self.cycle_pixel(host, x, span.y, cvg, first);
+                        self.cycle_pixel(host, prim, span, x);
                     }
                 }
+                self.px = None;
             }
         }
     }
 
-    /// The shade of pixel `x` of a span: red, green, blue, alpha.
+    // -- interpolated attributes ----------------------------------------------
+
+    /// The four attributes of eight coefficient words, sixteen bits each:
+    /// integer parts, then fractions, of the start and the step along X;
+    /// then of the steps along the edge and along Y `[W: Commands, Fill
+    /// Triangle, Optional Shading Properties]`.
+    fn lanes(c: &[u64; 8]) -> [Attr; 4] {
+        let join = |hi: u64, lo: u64, ch: usize| {
+            let field = |w: u64| (w >> (48 - 16 * ch)) as u16;
+            (i32::from(field(hi) as i16) << 16) | i32::from(field(lo))
+        };
+        std::array::from_fn(|ch| Attr {
+            start: join(c[0], c[2], ch),
+            dx: join(c[1], c[3], ch),
+            de: join(c[4], c[6], ch),
+            dy: join(c[5], c[7], ch),
+        })
+    }
+
+    /// An attribute at pixel `x` of a span, before the pixel's own
+    /// correction.
     ///
-    /// The coefficients are the wiki's `[W: Commands, Fill Triangle,
-    /// Optional Shading Properties]`: each channel s15.16 "at (xh,
-    /// floor(yh))", its change along a scanline, and its change along the
-    /// major edge a scanline. So a line's value at the major edge is the
-    /// start plus that many edge steps, and a pixel's is that plus the
-    /// horizontal step for each pixel it is from the edge's.
+    /// What the wiki gives is the coefficients' meaning. How the part
+    /// gets from them to a pixel was `[R]`, and is now **checked:
+    /// snapper64, "RDP Test-Mode - Span Tri"**, 216 pictures of a shaded
+    /// triangle, all the console's with these rules and, with one broken,
+    /// the count in brackets:
     ///
-    /// **`[R]` and unwitnessed**: that the edge's pixel is the integer
-    /// part of its X on the subline `walk` notes, with no correction for
-    /// the fraction; and the nine-bit clamp of the result, which is the
-    /// combiner's. No test here or elsewhere compares a shaded pixel with
-    /// a console's: snapper64's one shade group is of a shade nobody set.
-    fn shade_at(c: &[u64; 8], e: &Edges, span: &Span, x: i32) -> [i32; 4] {
-        let field = |w: u64, ch: usize| (w >> (48 - 16 * ch)) as u16;
-        let lines = span.y - (e.yh >> 2);
-        let across = x - (span.major_x >> 16);
-        let mut out = [0; 4];
-        for (ch, out) in out.iter_mut().enumerate() {
-            let join = |hi: u64, lo: u64| {
-                (i32::from(field(hi, ch) as i16) << 16) | i32::from(field(lo, ch))
-            };
-            let start = join(c[0], c[2]);
-            let (dx, de) = (join(c[1], c[3]), join(c[4], c[6]));
-            let v = start
-                .wrapping_add(de.wrapping_mul(lines))
-                .wrapping_add(dx.wrapping_mul(across));
-            *out = match (v >> 16) & 0x1FF {
-                v @ 0..=255 => v,
-                256..=383 => 255,
-                _ => 0,
-            };
+    /// * the value at the major edge gains DE a line from floor(YH), at
+    ///   full precision;
+    /// * it is taken where the edge is on the subline `walk` notes — the
+    ///   line's last when the edge leans into the primitive, its first
+    ///   otherwise. On the last it is three quarters of a line down the
+    ///   edge, and is brought back to the line by three quarters of DE
+    ///   less three quarters of DY, both without their low nine bits
+    ///   (12 with those bits kept; 4 if the first subline is used and
+    ///   nothing brought back);
+    /// * the edge's own value loses its low nine bits (12);
+    /// * the fraction of the edge's X, eight bits of it, times DX without
+    ///   its low eight bits, is taken off: the value is then the one at
+    ///   the pixel the edge is in (0 without);
+    /// * the result loses its low ten bits (6), and gains DX without its
+    ///   low five (11) for each pixel from there.
+    ///
+    /// **Not in those pictures**: a major edge that leans out (every one
+    /// leans in, and is on the left), so the first-subline case and a
+    /// span walked right to left are `[R]` still; and texture and depth,
+    /// which are given the same arithmetic here by analogy alone.
+    fn attr_at(a: &Attr, yh: i32, span: &Span, x: i32) -> i32 {
+        let lines = span.y - (yh >> 2);
+        let edge = a.start.wrapping_add(a.de.wrapping_mul(lines));
+        let diff = if span.offset {
+            let (de, dy) = (a.de & !0x1FF, a.dy & !0x1FF);
+            (de - (de >> 2)).wrapping_sub(dy - (dy >> 2))
+        } else {
+            0
+        };
+        let frac = (span.major_x >> 8) & 0xFF;
+        let start = (edge & !0x1FF)
+            .wrapping_add(diff)
+            .wrapping_sub(frac.wrapping_mul(a.dx >> 8))
+            & !0x3FF;
+        start.wrapping_add((a.dx & !0x1F).wrapping_mul(x - (span.major_x >> 16)))
+    }
+
+    /// "RGBA and Depth Correction": shade and depth are "subpixel-
+    /// corrected using the computed coverage value" `[W: Pipeline]`. How,
+    /// is `[R]` and **unwitnessed**: a pixel whose own corner is not
+    /// covered takes them at its first covered sample point instead,
+    /// which is `off` quarters across and down. A pixel drawn without
+    /// anti-aliasing always has its corner covered, which is why the
+    /// console's shaded pictures, none anti-aliased, say nothing of it.
+    fn corrected(a: &Attr, v: i32, off: (i32, i32)) -> i32 {
+        let d = i64::from(a.dx) * i64::from(off.0) + i64::from(a.dy) * i64::from(off.1);
+        v.wrapping_add((d >> 2) as i32)
+    }
+
+    /// Nine bits to eight: 256 to 383 are 255 and 384 to 511 are 0, the
+    /// combiner's clamp `[W: Commands, Set Combine Mode]`.
+    fn clamp9(v: i32) -> i32 {
+        match v & 0x1FF {
+            v @ 0..=255 => v,
+            256..=383 => 255,
+            _ => 0,
         }
-        out
     }
 
     /// A texel as the combiner sees it: four channels of eight bits.
@@ -929,49 +1069,291 @@ impl Rdp {
         }
     }
 
-    /// The texel of a texture rectangle's pixel in 1-cycle and 2-cycle
-    /// mode, point sampled: S and T step a whole DsDx and DtDy a pixel
-    /// `[W: Commands, Texture Rectangle]`, then shift, the tile's corner,
-    /// clamp, mirror and mask `[W: Pipeline, 1-Cycle Pipeline]`.
+    /// The texture coordinates of the pixel in hand, or of the one
+    /// `step_x` pixels along its line and `step_y` lines down: S, T and W
+    /// as 32 bits whose upper half is s10.5.
     ///
-    /// `[R]`: the clamp holds a coordinate between the tile's two
-    /// corners, and applies when the tile asks for it or has no mask.
-    /// The bilinear filter is not built.
-    fn rect_texel(&mut self, tile: usize, st: [i16; 4], flip: bool, dx: i32, dy: i32) -> [i32; 4] {
-        if self.mode(45) {
-            self.lacks("the bilinear filter");
-        }
-        if self.mode(48) {
-            self.lacks("texture LOD");
-        }
-        let t = self.tiles[tile];
-        let [s0, t0, dsdx, dtdy] = st.map(i32::from);
-        let (along_s, along_t) = if flip { (dy, dx) } else { (dx, dy) };
-        let s = ((s0 << 5) + dsdx * along_s) >> 5;
-        let tt = ((t0 << 5) + dtdy * along_t) >> 5;
-        let axis = |c: i32, shift: u8, lo: u16, hi: u16, clamp: bool, mirror: bool, mask: u8| {
-            let c = if shift <= 10 {
-                c >> shift
-            } else {
-                c << (16 - shift)
-            };
-            let mut c = c - (i32::from(lo) << 3);
-            if clamp || mask == 0 {
-                c = c.clamp(0, (i32::from(hi) - i32::from(lo)).max(0) << 3);
+    /// A rectangle's are its S and T at its upper-left pixel plus a whole
+    /// DsDx a pixel and DtDy a line, exchanged when flipped `[W:
+    /// Commands, Texture Rectangle]`; nothing is corrected for where in
+    /// the pixel the corner is, and W is zero. A triangle's are
+    /// [`Rdp::attr_at`]'s, **`[R]` by analogy with shade**: no console
+    /// picture has a texture in it.
+    fn coords(px: &Px, step_x: i32, step_y: i32) -> Option<[i32; 3]> {
+        match px.prim.tex {
+            Tex::None => None,
+            Tex::Rect { st, flip, x0, y0 } => {
+                let [s0, t0, dsdx, dtdy] = st.map(i32::from);
+                let (dx, dy) = (px.x - x0 + step_x, px.span.y - y0 + step_y);
+                let (along_s, along_t) = if flip { (dy, dx) } else { (dx, dy) };
+                Some([
+                    (s0 << 16).wrapping_add((dsdx << 11).wrapping_mul(along_s)),
+                    (t0 << 16).wrapping_add((dtdy << 11).wrapping_mul(along_t)),
+                    0,
+                ])
             }
-            let mut c = c >> 5;
-            if mask != 0 {
-                if mirror && c >> mask & 1 != 0 {
-                    c = !c;
-                }
-                c &= (1 << mask) - 1;
-            }
-            c as u32 & 0x3FF
+            Tex::Tri(attrs) => Some(attrs.map(|a| {
+                Rdp::attr_at(&a, px.prim.yh, &px.span, px.x)
+                    .wrapping_add((a.dx & !0x1F).wrapping_mul(step_x))
+                    .wrapping_add((a.dy & !0x1F).wrapping_mul(step_y))
+            })),
+        }
+    }
+
+    /// "Texture Perspective Correction: only if persp_tex_en. Divides
+    /// the (s,t) attributes of each pixel by the pixel's w attribute"
+    /// `[W: Pipeline]`. Takes the three as [`Rdp::coords`] gives them and
+    /// returns S and T as s10.5 in sixteen bits.
+    ///
+    /// **That sentence is all that was read.** The scale is libdragon's
+    /// convention, which its tests assert of the triangle it sends: a W
+    /// of `7FFF` is one `[libdragon: tests/test_rdpq_tri.c,
+    /// test_rdpq_triangle_w1]`. So S / W · 2^15.
+    ///
+    /// The part is understood to do this with one reciprocal of W shared
+    /// by S and T — W normalised, a small table, two multiplies `[R]` —
+    /// and **its table is in no document that was read**. This one is
+    /// `[chosen]`, in that shape so that an RTL can be the same
+    /// arithmetic: W's fifteen bits shifted up until the top one is set;
+    /// its next six bits pick an entry of floor(2^21 / (64 + i)); its low
+    /// eight interpolate to the next entry, rounding the reciprocal
+    /// down; S and T are multiplied by that and shifted down. So a W of
+    /// `7FFF` leaves a coordinate exactly as it is, a W that is a power
+    /// of two divides exactly, and otherwise the quotient is within a few
+    /// thirty-seconds of a texel of the true one: **its low bits are
+    /// this model's, not the console's**. A W of zero or less saturates
+    /// the coordinate by its sign `[chosen]`.
+    fn perspective(&self, c: [i32; 3]) -> (i32, i32) {
+        let (s, t, w) = (c[0] >> 16, c[1] >> 16, c[2] >> 16);
+        if self.mode(51) {
+            Rdp::divide(s, t, w)
+        } else {
+            (s, t)
+        }
+    }
+
+    /// S and T, s10.5, divided by W with `7FFF` as one: the arithmetic
+    /// of [`Rdp::perspective`], on its own so that a test and an RTL's
+    /// corpus can reach it.
+    pub fn divide(s: i32, t: i32, w: i32) -> (i32, i32) {
+        if w <= 0 {
+            let sat = |v: i32| if v < 0 { -0x8000 } else { 0x7FFF };
+            return (sat(s), sat(t));
+        }
+        let shift = (w as u32).leading_zeros() as i32 - 17;
+        let n = w << shift;
+        let (i, frac) = ((n >> 8) & 0x3F, n & 0xFF);
+        let point = (1 << 21) / (64 + i);
+        let next = (1 << 21) / (65 + i);
+        let rcp = point - (((point - next) * frac + 0xFF) >> 8);
+        let div = |v: i32| {
+            ((i64::from(v) * i64::from(rcp)) >> (14 - shift)).clamp(-0x8000, 0x7FFF) as i32
         };
-        let ss = axis(s, t.shift_s, t.sl, t.sh, t.clamp_s, t.mirror_s, t.mask_s);
-        let ts = axis(tt, t.shift_t, t.tl, t.th, t.clamp_t, t.mirror_t, t.mask_t);
-        let raw = self.texel(&t, ss, ts);
-        self.decode(&t, raw)
+        (div(s), div(t))
+    }
+
+    /// One coordinate, s10.5, as a tile sees it: its texel and the five
+    /// bits of fraction the filter uses. "Shift, Clamp, Mirror, Mask …
+    /// subtracting the tile's upper-left coordinates happens between
+    /// shift and clamp" `[W: Pipeline]`; this is the shift, the
+    /// subtraction and the clamp.
+    ///
+    /// `[R]`, unwitnessed: the clamp applies when the tile asks for it or
+    /// has no mask; it holds the texel between the tile's two corners,
+    /// and a clamped coordinate has no fraction.
+    fn tile_axis(c: i32, shift: u8, lo: u16, hi: u16, clamp: bool, mask: u8) -> (i32, i32) {
+        let c = if shift <= 10 {
+            c >> shift
+        } else {
+            c << (16 - shift)
+        };
+        let c = c - (i32::from(lo) << 3);
+        if clamp || mask == 0 {
+            let max = i32::from(hi) - i32::from(lo);
+            if c < 0 {
+                return (0, 0);
+            }
+            if (c >> 3) >= max {
+                return (max.max(0) >> 2, 0);
+            }
+        }
+        (c >> 5, c & 31)
+    }
+
+    /// Mirror, then mask `[W: Pipeline]`: a texel index inside the tile.
+    fn wrap_axis(c: i32, mirror: bool, mask: u8) -> u32 {
+        let mut c = c;
+        if mask != 0 {
+            if mirror && c >> mask & 1 != 0 {
+                c = !c;
+            }
+            c &= (1 << mask) - 1;
+        }
+        c as u32 & 0x3FF
+    }
+
+    /// One texture's colour for the pixel: "four texels are sampled …
+    /// all converted to RGBA32 … combined into a single result by the
+    /// selected filter mode" `[W: Pipeline]`. `second` is the second
+    /// cycle's texture.
+    ///
+    /// Point sampled, it is the texel the coordinate is in. Filtered
+    /// (`sample_type`), it is **`[R]` and unwitnessed**: of the four
+    /// texels round the coordinate three are used — the one it is in and
+    /// its two neighbours when the fractions add to less than one, the
+    /// far corner and the same two otherwise — each difference weighted
+    /// by its five-bit fraction, with a half added before the five bits
+    /// are dropped. With `mid_texel` a coordinate exactly in the middle
+    /// takes the mean of all four `[W: Commands, Set Other Modes,
+    /// "average mode"]`. Each neighbour is mirrored and masked on its
+    /// own, so a filter at a tile's edge reaches round it.
+    ///
+    /// Not built, and said: the filter as a YUV converter, which is what
+    /// a cleared `bi_lerp` selects, and `convert_one`.
+    fn sample(&mut self, index: usize, s: i32, t: i32, second: bool) -> [i32; 4] {
+        let tile = self.tiles[index & 7];
+        if !self.mode(if second { 42 } else { 43 }) {
+            self.lacks("the texture filter as a YUV converter, which a cleared bi_lerp selects");
+        }
+        if second && self.mode(41) {
+            self.lacks("convert_one");
+        }
+        let (si, sf) = Rdp::tile_axis(s, tile.shift_s, tile.sl, tile.sh, tile.clamp_s, tile.mask_s);
+        let (ti, tf) = Rdp::tile_axis(t, tile.shift_t, tile.tl, tile.th, tile.clamp_t, tile.mask_t);
+        let fetch = |this: &mut Rdp, ds: i32, dt: i32| {
+            let ss = Rdp::wrap_axis(si + ds, tile.mirror_s, tile.mask_s);
+            let ts = Rdp::wrap_axis(ti + dt, tile.mirror_t, tile.mask_t);
+            let raw = this.texel(&tile, ss, ts);
+            this.decode(&tile, raw)
+        };
+        let t00 = fetch(self, 0, 0);
+        if !self.mode(45) {
+            return t00;
+        }
+        let (t10, t01, t11) = (fetch(self, 1, 0), fetch(self, 0, 1), fetch(self, 1, 1));
+        let middle = self.mode(44) && sf == 16 && tf == 16;
+        std::array::from_fn(|ch| {
+            if middle {
+                (t00[ch] + t10[ch] + t01[ch] + t11[ch] + 2) >> 2
+            } else if sf + tf < 32 {
+                t00[ch] + ((sf * (t10[ch] - t00[ch]) + tf * (t01[ch] - t00[ch]) + 16) >> 5)
+            } else {
+                t11[ch]
+                    + (((32 - sf) * (t01[ch] - t11[ch]) + (32 - tf) * (t10[ch] - t11[ch]) + 16)
+                        >> 5)
+            }
+        })
+    }
+
+    /// The pixel's two textures, its LOD fraction and the first
+    /// texture's tile, worked out once a pixel and only when asked for.
+    ///
+    /// The second texture is the next tile's at the same coordinates, in
+    /// 2-cycle mode only `[W: Hazards, RH#001]`.
+    ///
+    /// **Level of detail is `[R]` throughout and unwitnessed**; the wiki
+    /// has the bits that switch it on and the triangle's highest level
+    /// and nothing of its arithmetic. As built: the coordinates of the
+    /// line's next pixel and of the pixel below are found the same way
+    /// as this one's, each with its own division; the largest of the
+    /// four differences, never below the primitive colour's minimum
+    /// level, is the scale, with 32 a texel a pixel. Below that the
+    /// texture is magnified: level 0, fraction 0. Otherwise the level is
+    /// the whole part of its logarithm and the fraction the next eight
+    /// bits; at the triangle's highest level and beyond, the level stays
+    /// there, the fraction is 255 and both textures are that level's.
+    /// The first texture's tile is the primitive's plus the level — **in
+    /// 2-cycle mode only**: libdragon forces 2-cycle mode for mipmaps
+    /// "otherwise the RDP will not switch LOD" `[libdragon: rsp_rdpq.inc,
+    /// a comment]`. Sharpen and detail are not built.
+    fn textures(&mut self) -> ([i32; 4], [i32; 4], i32, usize) {
+        let px = self.px.expect("a pixel is in hand");
+        if let Some(t) = px.tex {
+            return t;
+        }
+        let two = self.cycle_type() == 1;
+        let out = if let Some(c) = Rdp::coords(&px, 0, 0) {
+            let (s, t) = self.perspective(c);
+            let (mut tile, mut second, mut frac) = (px.prim.tile, px.prim.tile + 1, 0xFF);
+            if self.mode(48) {
+                if self.mode(49) || self.mode(50) {
+                    self.lacks("sharpen and detail textures");
+                }
+                let along = if px.prim.left_major { 1 } else { -1 };
+                let (sx, tx) = self.perspective(Rdp::coords(&px, along, 0).unwrap_or(c));
+                let (sy, ty) = self.perspective(Rdp::coords(&px, 0, 1).unwrap_or(c));
+                let lod = (sx - s)
+                    .abs()
+                    .max((tx - t).abs())
+                    .max((sy - s).abs())
+                    .max((ty - t).abs())
+                    .clamp(i32::from(self.prim_min_level), 0x7FFF);
+                let mut level = if lod < 32 {
+                    0
+                } else {
+                    31 - (lod as u32 >> 5).leading_zeros()
+                };
+                frac = if lod < 32 {
+                    0
+                } else {
+                    ((lod << 3) >> level) & 0xFF
+                };
+                let distant = level >= px.prim.level;
+                if distant {
+                    level = px.prim.level;
+                    frac = 0xFF;
+                }
+                if two {
+                    tile += level as usize;
+                    second = tile + usize::from(!distant);
+                }
+            }
+            let t0 = self.sample(tile, s, t, false);
+            let t1 = if two {
+                self.sample(second, s, t, true)
+            } else {
+                [0; 4]
+            };
+            (t0, t1, frac, tile)
+        } else {
+            self.lacks("texture on a primitive without texture coordinates");
+            ([0; 4], [0; 4], 0xFF, 0)
+        };
+        if let Some(px) = &mut self.px {
+            px.tex = Some(out);
+        }
+        out
+    }
+
+    /// The first texture at the line's next pixel, which is what TEX1
+    /// reads in 1-cycle mode and in the second cycle of 2-cycle mode
+    /// `[W: Hazards, RH#001, RH#002]`. On a line's last pixel the part
+    /// reads "garbage"; this steps the coordinates once more, and says
+    /// so.
+    fn next_texture(&mut self) -> [i32; 4] {
+        let px = self.px.expect("a pixel is in hand");
+        if let Some(t) = px.next {
+            return t;
+        }
+        let tile = self.textures().3;
+        let along = if px.prim.left_major { 1 } else { -1 };
+        // "The last visible pixel on each scanline": the one after it
+        // has no coverage.
+        let last = Rdp::coverage(&px.span, px.x + along).0 == 0;
+        if last {
+            self.lacks("TEX1 where it is the next pixel's and the line has none, which is garbage");
+        }
+        let out = match Rdp::coords(&px, along, 0) {
+            Some(c) => {
+                let (s, t) = self.perspective(c);
+                self.sample(tile, s, t, false)
+            }
+            None => [0; 4],
+        };
+        if let Some(px) = &mut self.px {
+            px.next = Some(out);
+        }
+        out
     }
 
     fn pixel_addr(&self, x: i32, y: i32) -> u32 {
@@ -1273,27 +1655,52 @@ impl Rdp {
 
     // -- 1-cycle and 2-cycle mode ---------------------------------------------
 
-    /// One input of the colour combiner as a signed value: the three
-    /// colour channels and alpha. `which` is 0 for A, 1 for B, 2 for C,
-    /// 3 for D `[W: Commands, Set Combine Mode]`; "1" is 256.
-    /// SHADE, or zero and a note when the primitive carries none.
+    /// SHADE: the four channels at the pixel, corrected and clamped, or
+    /// zero and a note when the primitive carries none — where the part
+    /// has "garbage" `[W: Hazards, RH#004]`.
     fn shade_input(&mut self) -> [i32; 4] {
-        self.px_shade.unwrap_or_else(|| {
-            self.lacks("shade on a primitive without shade coefficients");
-            [0; 4]
-        })
+        let px = self.px.expect("a pixel is in hand");
+        match px.prim.shade {
+            Some(attrs) => attrs.map(|a| {
+                let v = Rdp::attr_at(&a, px.prim.yh, &px.span, px.x);
+                Rdp::clamp9(Rdp::corrected(&a, v, px.off) >> 16)
+            }),
+            None => {
+                self.lacks("shade on a primitive without shade coefficients");
+                [0; 4]
+            }
+        }
     }
 
-    /// TEX0, or zero and a note when it is not built for this primitive.
-    fn texel_input(&mut self) -> [i32; 4] {
-        self.px_tex.unwrap_or_else(|| {
-            self.lacks("texture on a triangle, or on a primitive without texture");
-            [0; 4]
-        })
+    /// TEX0 (`which` 0) or TEX1 (1) as a cycle of the combiner sees it
+    /// `[W: Hazards, RH#001 and RH#002]`: in the first cycle the
+    /// pixel's first and second texture; in the second cycle of 2-cycle
+    /// mode TEX0 is the *second* texture and TEX1 the first texture of
+    /// the line's next pixel, which is also what TEX1 is in 1-cycle mode.
+    fn texture_input(&mut self, second: bool, which: u32) -> [i32; 4] {
+        let two = self.cycle_type() == 1;
+        match (two, second, which) {
+            (_, false, 0) => self.textures().0,
+            (true, false, _) | (true, true, 0) => self.textures().1,
+            _ => self.next_texture(),
+        }
     }
 
+    /// LOD_FRACTION. With `tex_lod_en` clear what it reads is not known
+    /// here; 255 and a note.
+    fn lod_fraction(&mut self) -> i32 {
+        if !self.mode(48) {
+            self.lacks("LOD_FRACTION without tex_lod_en");
+        }
+        self.textures().2
+    }
+
+    /// One input of the colour combiner as a signed value: the three
+    /// colour channels, or alpha three times. `which` is 0 for A, 1 for
+    /// B, 2 for C, 3 for D `[W: Commands, Set Combine Mode]`; "1" is 256.
     fn combiner_input(
         &mut self,
+        second: bool,
         which: u32,
         sel: u32,
         alpha: bool,
@@ -1303,16 +1710,10 @@ impl Rdp {
         let a = |v: i32| [v; 3];
         if alpha {
             return a(match sel {
-                0 if which == 2 => {
-                    self.lacks("texture LOD");
-                    0
-                }
+                0 if which == 2 => self.lod_fraction(),
                 0 => combined[3],
-                1 => self.texel_input()[3],
-                2 => {
-                    self.lacks("the second texture");
-                    0
-                }
+                1 => self.texture_input(second, 0)[3],
+                2 => self.texture_input(second, 1)[3],
                 3 => i32::from(self.prim[3]),
                 4 => self.shade_input()[3],
                 5 => i32::from(self.env[3]),
@@ -1324,14 +1725,15 @@ impl Rdp {
         match (which, sel) {
             (_, 0) => [combined[0], combined[1], combined[2]],
             (_, 1) => {
-                let t = self.texel_input();
+                let t = self.texture_input(second, 0);
                 [t[0], t[1], t[2]]
             }
-            (2, 8) => a(self.texel_input()[3]),
-            (_, 2) | (2, 9) => {
-                self.lacks("the second texture");
-                [0; 3]
+            (_, 2) => {
+                let t = self.texture_input(second, 1);
+                [t[0], t[1], t[2]]
             }
+            (2, 8) => a(self.texture_input(second, 0)[3]),
+            (2, 9) => a(self.texture_input(second, 1)[3]),
             (_, 3) => c(self.prim),
             (_, 4) => {
                 let v = self.shade_input();
@@ -1355,10 +1757,7 @@ impl Rdp {
             (2, 7) => a(combined[3]),
             (2, 10) => a(i32::from(self.prim[3])),
             (2, 12) => a(i32::from(self.env[3])),
-            (2, 13) => {
-                self.lacks("texture LOD");
-                [0; 3]
-            }
+            (2, 13) => a(self.lod_fraction()),
             (2, 14) => a(i32::from(self.prim_lod_frac)),
             (2, 15) => a(sext(u64::from(self.convert[5]), 9)),
             _ => [0; 3],
@@ -1369,11 +1768,13 @@ impl Rdp {
     /// Commands, Set Combine Mode]`, the first cycle's selects in 2-cycle
     /// mode only and its result, unclamped, the second's COMBINED.
     ///
-    /// The arithmetic is `[R]`: the product is rounded by a half and
-    /// loses eight bits, and the result is nine bits. The clamp is the
-    /// wiki's: of those nine bits 256 to 383 are 255 and 384 to 511 are
-    /// 0 `[W: ibid., Hazards]`. COMBINED in a first cycle is "ill-defined"
-    /// there and zero here.
+    /// The product is rounded by a half and loses eight bits, and the
+    /// result is nine bits; of those 256 to 383 are 255 and 384 to 511
+    /// are 0 `[W: ibid., Hazards]`. Checked: snapper64, "RDP
+    /// Color-Combiner 1C". The nine bits carried between two cycles are
+    /// `[R]`: every console picture compared is 1-cycle, or 2-cycle with
+    /// nothing to carry. COMBINED in a first cycle is the previous
+    /// pixel's `[W: Hazards, RH#003]` and zero here.
     fn combiner(&mut self) -> Rgba {
         let m = self.combine;
         let f = |hi: u32, lo: u32| (m >> lo & ((1 << (hi - lo + 1)) - 1)) as u32;
@@ -1401,15 +1802,29 @@ impl Rdp {
             ],
         ];
         let mut combined = [0i32; 4];
-        let first = if self.cycle_type() == 1 { 0 } else { 1 };
-        for sel in &cycles[first..] {
+        let two = self.cycle_type() == 1;
+        let first = if two { 0 } else { 1 };
+        for (n, sel) in cycles.iter().enumerate().skip(first) {
+            let second = two && n == 1;
             let mut out = [0i32; 4];
-            let ins: Vec<[i32; 3]> = (0..4)
-                .map(|w| self.combiner_input(w, sel[w as usize], false, combined))
-                .collect();
-            let alphas: Vec<i32> = (0..4)
-                .map(|w| self.combiner_input(w, sel[4 + w as usize], true, combined)[0])
-                .collect();
+            // A and B alike are a difference of nothing, and C is then
+            // not asked: libdragon's pass-through cycle is all zeros,
+            // whose alpha C is LOD_FRACTION, and nothing is read of it.
+            let same = sel[0] == sel[1] && sel[0] <= 5;
+            let mut ins = [[0i32; 3]; 4];
+            for w in 0..4 {
+                if !(same && w < 3) {
+                    ins[w] = self.combiner_input(second, w as u32, sel[w], false, combined);
+                }
+            }
+            let same = sel[4] == sel[5];
+            let mut alphas = [0i32; 4];
+            for w in 0..4 {
+                if !(same && w < 3) {
+                    alphas[w] =
+                        self.combiner_input(second, w as u32, sel[4 + w], true, combined)[0];
+                }
+            }
             for ch in 0..3 {
                 out[ch] = ((ins[0][ch] - ins[1][ch]) * ins[2][ch] + (ins[3][ch] << 8) + 0x80) >> 8;
             }
@@ -1417,51 +1832,239 @@ impl Rdp {
             // Nine bits, signed, into the next cycle.
             combined = out.map(|v| sext(v as u64 & 0x1FF, 9));
         }
-        combined.map(|v| match v & 0x1FF {
-            v @ 0..=255 => v as u8,
-            256..=383 => 255,
-            _ => 0,
-        })
+        combined.map(|v| Rdp::clamp9(v) as u8)
     }
 
-    /// One pixel of 1-cycle mode, from its coverage to memory, in the
-    /// order of `[W: Pipeline, 1-Cycle Pipeline]`.
+    // -- depth ----------------------------------------------------------------
+
+    /// A Z-buffer word's fourteen bits as the eighteen of a depth, u15.3.
     ///
-    /// * Without anti-aliasing a pixel is drawn when "the LSB of
-    ///   coverage" is set `[W: ibid.]`; which sample point that is, is
-    ///   `[R]`: the first, the pixel's own corner. With it, when any is.
-    /// * Alpha compare against the blend colour's alpha `[W: Commands,
-    ///   Set Other Modes]`.
-    /// * Blending happens when forced, or with anti-aliasing on a pixel
-    ///   whose coverage added to memory's does not overflow `[W:
-    ///   Pipeline]`, `[R]` for "overflow" being a sum of eight or more.
-    ///   **It is not built**: the pixel is the blender's first input, as
-    ///   a pixel that does not blend is `[W: ibid.]`.
-    /// * Memory's coverage is full when the image is not read `[W:
-    ///   ibid.]`.
-    /// * What is written `[R]`: to a 32-bit image the three channels and,
+    /// The format is `[R]` — it is in the console maker's own manual and
+    /// in no page that was read: three bits of exponent, which is how
+    /// many ones the depth begins with, and eleven of mantissa, which are
+    /// the bits after the zero that follows them. So the nearer half of
+    /// the range is kept to 64 units and the farthest 2048 values
+    /// exactly.
+    pub fn z_decode(word: u16) -> u32 {
+        const SHIFT: [u32; 8] = [6, 5, 4, 3, 2, 1, 0, 0];
+        const BASE: [u32; 8] = [
+            0, 0x2_0000, 0x3_0000, 0x3_8000, 0x3_C000, 0x3_E000, 0x3_F000, 0x3_F800,
+        ];
+        let e = usize::from(word >> 13);
+        (u32::from(word >> 2 & 0x7FF) << SHIFT[e]) + BASE[e]
+    }
+
+    /// The other way: the upper fourteen bits of a Z-buffer word.
+    pub fn z_encode(z: u32) -> u16 {
+        const SHIFT: [u32; 8] = [6, 5, 4, 3, 2, 1, 0, 0];
+        let z = z & 0x3_FFFF;
+        let e = ((!z << 14).leading_zeros()).min(7);
+        ((e << 13) | ((z >> SHIFT[e as usize]) & 0x7FF) << 2) as u16
+    }
+
+    /// The pixel's depth, u15.3, and its dz as a power of two's exponent.
+    ///
+    /// With `z_source_sel` both are the primitive depth register's: the
+    /// depth is "the integer part of the s15.3 value" and dz goes through
+    /// "a cheap integer log2" `[W: Commands, Set Primitive Depth]` — here
+    /// the position of its highest bit. Otherwise `[R]`, unwitnessed: the
+    /// triangle's interpolated depth, corrected as shade is, less its low
+    /// thirteen bits and not below zero; and for dz the sum of the sizes
+    /// of DzDx and DzDy's upper halves, rounded up to a power of two.
+    fn depth(&mut self) -> (u32, u32) {
+        if self.mode(2) {
+            let dz = u32::from(self.prim_dz);
+            return (
+                (u32::from(self.prim_z) << 3) & 0x3_FFFF,
+                31u32.saturating_sub(dz.leading_zeros()).min(15),
+            );
+        }
+        let px = self.px.expect("a pixel is in hand");
+        let Some(a) = px.prim.z else {
+            self.lacks("per-pixel depth on a primitive without depth coefficients");
+            return (0, 0);
+        };
+        let v = Rdp::corrected(&a, Rdp::attr_at(&a, px.prim.yh, &px.span, px.x), px.off);
+        let z = (v >> 13).max(0) as u32 & 0x3_FFFF;
+        let dz = ((a.dx >> 16).unsigned_abs() + (a.dy >> 16).unsigned_abs()).clamp(1, 0x8000);
+        (z, dz.next_power_of_two().trailing_zeros())
+    }
+
+    // -- the blender ----------------------------------------------------------
+
+    /// One pass of the blender on one pixel: P · A + M · B `[W: Commands,
+    /// Set Other Modes, Blender Configuration]`, by the selects of cycle
+    /// `cycle`. `input` is what select 0 of P and M means in this pass.
+    ///
+    /// "The alpha input to the blender is reduced to 5 bits by taking the
+    /// most significant 5 bits" `[W: Pipeline]`. Forced, B counts one
+    /// more than its five bits, so that A and 1 − A make a whole, and the
+    /// sum loses five bits: checked, snapper64 "Tri Shape+CVG" (a pixel
+    /// blended with itself), and asserted by libdragon's
+    /// `test_rdpq_blender_memory` and `test_rdpq_fog` for two more
+    /// settings.
+    ///
+    /// **`[R]`, unwitnessed**: when B is memory's coverage, A loses its
+    /// low two bits and B gains them set, so that coverage counts in
+    /// quarters of the five bits.
+    ///
+    /// **Dividing** — an edge blended without `force_blend` — is "(p·a +
+    /// m·b) / (a + b)" `[W: ibid.]`. As built `[R]`: M counts four more
+    /// in the sum and the divisor is A and B without their low two bits,
+    /// plus four, so that a coverage of c over a memory coverage of m
+    /// weighs 4c against 4(m + 1). **The quotient is `[chosen]`**: the
+    /// true one, truncated and held to 255. The part's divider is in no
+    /// document read and may round otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn blend_pass(
+        &mut self,
+        cycle: u32,
+        input: [u8; 3],
+        mem: [u8; 3],
+        alpha: u32,
+        mem_cvg: u32,
+        divide: bool,
+    ) -> [u8; 3] {
+        let om = self.other_modes;
+        let sel = |shift: u32| (om >> (shift - 2 * cycle) & 3) as u32;
+        let (blend_colour, fog) = (self.blend, self.fog);
+        let colour = |s: u32| match s {
+            0 => input,
+            1 => mem,
+            2 => [blend_colour[0], blend_colour[1], blend_colour[2]],
+            _ => [fog[0], fog[1], fog[2]],
+        };
+        let (p, m) = (colour(sel(30)), colour(sel(22)));
+        let mut a = match sel(26) {
+            0 => alpha,
+            1 => u32::from(self.fog[3]),
+            2 => self.shade_input()[3] as u32,
+            _ => 0,
+        } >> 3;
+        let mut b = match sel(18) {
+            0 => !a & 31,
+            1 => mem_cvg << 2,
+            2 => 31,
+            _ => 0,
+        };
+        let mut out = [0u8; 3];
+        if divide {
+            let den = (a & !3) + (b & !3) + 4;
+            for ch in 0..3 {
+                let num = u32::from(p[ch]) * a + u32::from(m[ch]) * (b + 4);
+                out[ch] = (num / den).min(255) as u8;
+            }
+        } else {
+            if sel(18) == 1 {
+                a &= !3;
+                b |= 3;
+            }
+            for ch in 0..3 {
+                out[ch] = ((u32::from(p[ch]) * a + u32::from(m[ch]) * (b + 1)) >> 5) as u8;
+            }
+        }
+        out
+    }
+
+    /// One pixel of 1-cycle or 2-cycle mode, from its coverage to memory,
+    /// in the order of `[W: Pipeline, 1-Cycle Pipeline]`. Each stage
+    /// says where it was read and what holds it; `docs/n64.md` section
+    /// 10 has the table.
+    ///
+    /// * **Coverage.** With anti-aliasing a pixel is drawn when any
+    ///   sample is covered, without when "the LSB of coverage" is `[W]` —
+    ///   the pixel's own corner. Checked: snapper64 "Rect-Tri".
+    /// * **Combiner**, both cycles in 2-cycle mode.
+    /// * **Alpha fixup** `[W: Pipeline; Commands, Set Other Modes]`:
+    ///   `cvg_x_alpha` multiplies coverage by the combiner's alpha and
+    ///   `alpha_cvg_select` makes the alpha the blender sees the coverage
+    ///   (or that product). The arithmetic is `[R]`, unwitnessed: alpha
+    ///   255 counts as 256, the product of alpha and the count of eight
+    ///   is rounded and loses three bits, its top four bits are the new
+    ///   coverage; a coverage alone as alpha is thirty-two times it, held
+    ///   to 255.
+    /// * **Image read**: memory's colour and coverage, the coverage full
+    ///   when the image is not read `[W]`.
+    /// * **Depth compare** ([`Rdp::depth`]). `[R]`, unwitnessed, and
+    ///   simpler than the part: the stored depth and the larger of the
+    ///   two dz give "farther" (the pixel is not in front of memory by
+    ///   more than dz), "nearer" and "in front". Opaque and
+    ///   interpenetrating surfaces pass in front where coverage
+    ///   overflows and when nearer where it does not; transparent ones
+    ///   pass in front; decals pass when within dz both ways. The
+    ///   farthest depth always loses. **Not built**: the part's widening
+    ///   of memory's dz where the format is coarse, and what an
+    ///   interpenetrating surface does to coverage.
+    /// * **Blend enable** `[W]`: forced, or with anti-aliasing on an
+    ///   edge — a pixel whose coverage added to memory's does not
+    ///   overflow (`[R]`: a sum of eight or more) and that is not in
+    ///   front by more than dz.
+    /// * **Alpha compare** against the blend colour's alpha `[W]`, of
+    ///   the alpha after the fixup `[R]`.
+    /// * **Blender** ([`Rdp::blend_pass`]). In 2-cycle mode the first
+    ///   pass is always made, never divides, and feeds the second;
+    ///   `force_blend` and anti-aliasing gate the second only `[R]`,
+    ///   which is what libdragon's RSP code says of the part too
+    ///   `[libdragon: rsp_rdpq.inc]`. A pass that is not enabled gives
+    ///   its P as it is `[W]`. **And one that is enabled still does not
+    ///   blend when its A is the combiner's alpha, its B is 1 − A and
+    ///   that alpha is 255**: P goes through untouched. `[R]`, asserted
+    ///   by libdragon's `test_rdpq_fog`, whose second pass must leave
+    ///   0x77 as 0x77 where thirty-one thirty-seconds of it is 0x73 —
+    ///   the point `docs/n64.md` had open. With `color_on_cvg` a pixel
+    ///   that does not overflow writes the pass's M input `[W: Commands,
+    ///   Set Other Modes, bit 7]`.
+    /// * **Dither** `[W: Commands, Set Other Modes]` for the two
+    ///   matrices and how they are indexed; `[R]`, unwitnessed, for what
+    ///   one does: a channel whose low three bits exceed the matrix's
+    ///   entry goes up to the next multiple of eight, held to 255. Noise
+    ///   and alpha dither are not built.
+    /// * **What is written**: to a 32-bit image the three channels and,
     ///   in the alpha byte's top three bits, the coverage; to a 16-bit
     ///   one five bits a channel, the coverage's top bit as the sixteenth
-    ///   and its other two as the ninth bits; to an 8-bit one, red. And
-    ///   the coverage written by `cvg_dest` `[W: Commands, Set Other
-    ///   Modes]`: the sum clamped, the sum wrapped, full, or memory's —
-    ///   except that clamp without blending writes the pixel's own
-    ///   coverage less one `[R]`.
-    fn cycle_pixel(&mut self, host: &mut dyn Host, x: i32, y: i32, cvg: u32, first: bool) {
+    ///   and its other two as the ninth bits; to an 8-bit one, red. The
+    ///   coverage by `cvg_dest` `[W]`: the sum clamped, the sum wrapped,
+    ///   full, or memory's — except that clamp without blending writes
+    ///   the pixel's own coverage less one. Checked: snapper64, four
+    ///   groups; an 8-bit image is `[R]`.
+    /// * **Depth write** with `z_update_en`: the depth compressed, dz's
+    ///   upper two bits beside it and its lower two in the ninth bits
+    ///   `[R]`, unwitnessed.
+    ///
+    /// **Not modelled, of what the wiki lists:** chroma key; the 2-cycle
+    /// pipeline's borrowings from the neighbouring pixel other than
+    /// TEX1's — memory's colour and coverage in the first pass, shade
+    /// alpha in the second, the alpha that alpha compare sees `[W:
+    /// Commands, Set Other Modes, Hazards]`.
+    fn cycle_pixel(&mut self, host: &mut dyn Host, prim: &Prim, span: &Span, x: i32) {
+        const MAGIC: [[u8; 4]; 4] = [[0, 6, 1, 7], [4, 2, 5, 3], [3, 5, 2, 4], [7, 1, 6, 0]];
+        const BAYER: [[u8; 4]; 4] = [[0, 4, 1, 5], [4, 0, 5, 1], [3, 7, 2, 6], [7, 3, 6, 2]];
+        let y = span.y;
+        let two = self.cycle_type() == 1;
         let aa = self.mode(3);
+        let (mut cvg, first, off) = Rdp::coverage(span, x);
         if if aa { cvg == 0 } else { !first } {
             return;
         }
-        if self.mode(4) || self.mode(5) {
-            self.lacks("the Z-buffer");
+        self.px = Some(Px {
+            prim: *prim,
+            span: *span,
+            x,
+            off: if first { (0, 0) } else { off },
+            tex: None,
+            next: None,
+        });
+        if self.mode(40) {
+            self.lacks("chroma key");
         }
-        if self.mode(12) || self.mode(13) {
-            self.lacks("coverage times alpha");
-        }
+        let om = self.other_modes;
+        let sel = |shift: u32| (om >> shift & 3) as u32;
+        let force = self.mode(14);
+        let last = u32::from(two);
+
         let addr = self.pixel_addr(x, y);
         let size = self.color_image.size;
-        let read = self.mode(6);
-        let (mem, mem_cvg) = if !read {
+        let (mem, mem_cvg) = if !self.mode(6) {
             ([0u8; 3], 7)
         } else {
             match size {
@@ -1482,67 +2085,136 @@ impl Rdp {
                 _ => ([host.rdram(addr); 3], 7),
             }
         };
-        let overflow = cvg + mem_cvg >= 8;
-        let force = self.mode(14);
-        let blend = force || (aa && !overflow);
         // The combiner is not asked when nothing takes its output, so
-        // that what it lacks is reported only when it mattered.
-        let p_select = (self.other_modes >> 30 & 3) as u32;
-        let blender_takes_it =
-            blend && (self.other_modes >> 26 & 3 == 0 || self.other_modes >> 22 & 3 == 0);
-        let combined = if p_select == 0 || self.mode(0) || blender_takes_it {
-            self.combiner()
-        } else {
-            [0; 4]
-        };
+        // that what it lacks is reported only when it mattered. Alpha
+        // compare, coverage times alpha and 2-cycle mode's first pass
+        // take it whatever happens after.
+        let early = self.mode(0) || self.mode(12) || two;
+        let mut combined = if early { self.combiner() } else { [0; 4] };
+        let mut alpha = u32::from(combined[3]);
+        if self.mode(12) {
+            let product = ((if alpha == 255 { 256 } else { alpha }) * cvg + 4) >> 3;
+            cvg = product >> 5;
+            if self.mode(13) {
+                alpha = product.min(255);
+            }
+            if aa && cvg == 0 {
+                return;
+            }
+        } else if self.mode(13) {
+            alpha = (cvg << 5).min(255);
+        }
+
+        let overflow = cvg + mem_cvg >= 8;
+
+        let mut farther = true;
+        let mut z_out = None;
+        if self.mode(4) || self.mode(5) {
+            let (z, dz) = self.depth();
+            let index = (y as u32)
+                .wrapping_mul(self.color_image.width)
+                .wrapping_add(x as u32);
+            let z_addr = self.z_image.wrapping_add(index << 1) & 0x00FF_FFFF;
+            if self.mode(4) {
+                let word = u16::from(host.rdram(z_addr)) << 8 | u16::from(host.rdram(z_addr + 1));
+                let old = Rdp::z_decode(word);
+                let old_dz = u32::from(word & 3) << 2
+                    | u32::from(self.ninth(z_addr)) << 1
+                    | u32::from(self.ninth(z_addr + 1));
+                let slack = (1u32 << dz.max(old_dz)) << 3;
+                farther = z + slack >= old;
+                let nearer = z.saturating_sub(slack) <= old;
+                let (in_front, farthest) = (z < old, old == 0x3_FFFF);
+                let mode = (om >> 10 & 3) as u32;
+                if mode == 1 && overflow && in_front && farther {
+                    self.lacks("what an interpenetrating surface does to coverage");
+                }
+                let pass = match mode {
+                    0 | 1 => farthest || if overflow { in_front } else { nearer },
+                    2 => in_front || farthest,
+                    _ => farther && nearer && !farthest,
+                };
+                if !pass {
+                    return;
+                }
+            }
+            if self.mode(5) {
+                z_out = Some((z_addr, Rdp::z_encode(z) | (dz >> 2) as u16, (dz & 3) as u8));
+            }
+        }
+        let blend = force || (aa && !overflow && farther);
+
+        let (p_sel, a_sel, m_sel, b_sel) = (
+            sel(30 - 2 * last),
+            sel(26 - 2 * last),
+            sel(22 - 2 * last),
+            sel(18 - 2 * last),
+        );
+        let keep_memory = self.mode(7) && !overflow;
+        if !early {
+            let wanted = if keep_memory {
+                m_sel == 0
+            } else if blend {
+                p_sel == 0 || m_sel == 0 || (a_sel == 0 && !self.mode(13))
+            } else {
+                p_sel == 0
+            };
+            if wanted {
+                combined = self.combiner();
+                if !self.mode(13) {
+                    alpha = u32::from(combined[3]);
+                }
+            }
+        }
+
         if self.mode(0) {
             if self.mode(1) {
                 self.lacks("alpha compare against a random threshold");
-            } else if combined[3] < self.blend[3] {
+            } else if alpha < u32::from(self.blend[3]) {
                 return;
             }
         }
-        if (self.other_modes >> 38 & 3) != 3 {
-            self.lacks("dither");
+        if sel(36) != 3
+            && (self.mode(0) || ((blend || two) && (sel(26) & 1 == 0 || sel(24) & 1 == 0)))
+        {
+            self.lacks("alpha dither");
         }
-        let (blend_colour, fog) = (self.blend, self.fog);
-        let colour = |sel: u32| match sel {
-            0 => [combined[0], combined[1], combined[2]],
+
+        let mut input = [combined[0], combined[1], combined[2]];
+        if two {
+            input = self.blend_pass(0, input, mem, alpha, mem_cvg, false);
+        }
+        let colour = |s: u32, rdp: &Rdp| match s {
+            0 => input,
             1 => mem,
-            2 => [blend_colour[0], blend_colour[1], blend_colour[2]],
-            _ => [fog[0], fog[1], fog[2]],
+            2 => [rdp.blend[0], rdp.blend[1], rdp.blend[2]],
+            _ => [rdp.fog[0], rdp.fog[1], rdp.fog[2]],
         };
-        let mut rgb = colour(p_select);
-        if blend {
-            // The blender: P · A + M · B, the two factors five bits
-            // `[W: Pipeline, Blender]`. B counts one more than its five
-            // bits say, so that A and "1 − A" add up to a whole, and the
-            // sum loses five bits: `[R]` when written; two results
-            // libdragon's tests assert agree (`tests/n64_rdp.rs`), and
-            // snapper64's dumps do for the one case of a pixel blended
-            // with itself. Forced, there is no division.
-            let a = match (self.other_modes >> 26 & 3) as u32 {
-                0 => u32::from(combined[3]),
-                1 => u32::from(self.fog[3]),
-                2 => self.shade_input()[3].clamp(0, 255) as u32,
-                _ => 0,
-            } >> 3;
-            let b = match (self.other_modes >> 18 & 3) as u32 {
-                0 => !a & 31,
-                1 => mem_cvg << 2,
-                2 => 31,
-                _ => 0,
-            };
-            if force {
-                let m = colour((self.other_modes >> 22 & 3) as u32);
-                for ch in 0..3 {
-                    rgb[ch] = ((u32::from(rgb[ch]) * a + u32::from(m[ch]) * (b + 1)) >> 5) as u8;
+        let full = a_sel == 0 && b_sel == 0 && alpha >= 255;
+        let mut rgb = if keep_memory {
+            colour(m_sel, self)
+        } else if blend && !full {
+            self.blend_pass(last, input, mem, alpha, mem_cvg, !force)
+        } else {
+            colour(p_sel, self)
+        };
+
+        match sel(38) {
+            3 => {}
+            2 => self.lacks("noise as dither"),
+            which => {
+                let row = (if self.scissor_field { y >> 1 } else { y }) & 3;
+                let matrix = if which == 0 { &MAGIC } else { &BAYER };
+                let threshold = matrix[row as usize][(x & 3) as usize];
+                for c in &mut rgb {
+                    if *c & 7 > threshold {
+                        *c = (u32::from(*c & 0xF8) + 8).min(255) as u8;
+                    }
                 }
-            } else {
-                self.lacks("blending an edge without force_blend, which divides");
             }
         }
-        let out_cvg = match (self.other_modes >> 8 & 3) as u32 {
+
+        let out_cvg = match sel(8) {
             0 if !blend => cvg.wrapping_sub(1) & 7,
             0 => (cvg + mem_cvg).min(7),
             1 => (cvg + mem_cvg) & 7,
@@ -1565,6 +2237,9 @@ impl Rdp {
             }
             1 => self.put(host, addr, rgb[0], rgb[0] & 1 != 0),
             _ => self.lacks("a 4-bit colour image"),
+        }
+        if let Some((z_addr, word, ninth)) = z_out {
+            self.put16(host, z_addr, word, ninth);
         }
     }
 }
