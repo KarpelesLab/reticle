@@ -1,0 +1,581 @@
+# A game controller over USB, as wires
+
+`usb_hid_host` reads a USB game controller — or a keyboard used as one —
+and brings it out as **wires**: one bit a button, high while it is held,
+plus `connected`. It is meant for a console on an FPGA: `btn_a`, `btn_up`
+and the rest go where a console's controller port goes, and nothing has to
+be strobed or acknowledged to keep them true.
+
+It is the first block in this library that is a USB **class driver**.
+[`ip/usb/usb_host_ulpi`](../usb_host_ulpi/README.md) is the host — the bus,
+the frames, the reset, the enumeration — and this is what a host does with
+a HID device once it has one. That package grew a second top for it,
+`usb_host_port`, and its README §11 is the account of what was added there
+and what it rests on; this page does not repeat it.
+
+**No controller has been plugged into this.** Not a pad, not a keyboard,
+not a hub. Everything this page calls CHECKED was checked in simulation
+against a model of a transceiver and of five devices written in
+`tests/ip_usb_hid_host.rs`, from the same documents as the block. §9 says
+exactly what that establishes, and it is less than it looks.
+
+Nothing was transcribed from anybody's implementation, and no other USB
+host's source was read. The encodings below are read out of published
+documents; the state machines that use them are this repository's own.
+
+## 1. Confidence, and what it is based on
+
+- **HIGH** — stated in a published document, named with the section it was
+  read from. Five documents were fetched and read for this block, and
+  every section cited on this page and in the sources was looked up in
+  the text rather than recalled:
+  the *Universal Serial Bus Specification, Revision 2.0*;
+  the *Device Class Definition for Human Interface Devices (HID), Version
+  1.11*;
+  the *HID Usage Tables, Version 1.4* (HUT);
+  the *UTMI+ Low Pin Interface Specification, Revision 1.1*;
+  the *USB3320 Data Sheet*, Microchip DS00001792E.
+- **MEDIUM** — a reading of one of those which it does not state in so
+  many words.
+- **LOW** — inference with nothing here to check it against.
+- **CHECKED** — a simulation of this block produced it, and the test is
+  named. That is **our block against our own model**: a real test of the
+  logic and no evidence at all about a device.
+- **MEASURED** — a part did it. **Nothing on this page is.**
+
+---
+
+## 2. What it does, in order
+
+`usb_host_port` finds a device and configures it: attach, 100 ms of
+debounce, a bus reset, the device descriptor, an address, the
+configuration descriptor, SET_CONFIGURATION. `usb_hid_class` takes it from
+there, through that port's pipe.
+
+1. **The configuration descriptor, read again**, whole, and walked by
+   `usb_hid_cfg` for the first interface of class `03h` (HID 1.11 §4.1)
+   that has an interrupt IN endpoint. It takes four things from it: the
+   interface number, whether it is a **boot keyboard** (subclass 1,
+   protocol 1; §4.2, §4.3), the endpoint's number and `bInterval`, and the
+   length of the report descriptor out of the HID descriptor (§6.2.1).
+
+   > HIGH for the layout: USB 2.0 Tables 9-12 and 9-13, and §9.6.3 for
+   > every descriptor beginning with its own length. HID 1.11 §4.4's table
+   > makes the interrupt IN pipe required of a HID device.
+   > CHECKED: every test in the file goes through this.
+
+2. **SET_PROTOCOL(boot)**, to a boot keyboard and to nothing else: `21h
+   0Bh`, `wValue` 0, `wIndex` the interface (§7.2.6). "The host should not
+   make any assumptions about the device's state and should set the
+   desired protocol whenever initializing a device" (§7.2.6, quoted).
+
+3. **SET_IDLE(0)**: `21h 0Ah`, `wValue` 0 (§7.2.4), which asks the device
+   to report only when something changes. A device may refuse it with a
+   STALL, and that is taken as an answer.
+
+   > CHECKED: `a_stalled_endpoint_is_cleared_and_polling_goes_on` has a
+   > device that STALLs it and is read anyway. LOW that every real device
+   > either does it or STALLs it cleanly.
+
+4. **The report descriptor**, for anything not in boot protocol: `81h
+   06h`, `wValue` `2200h`, `wIndex` the interface (§7.1.1), read by
+   `usb_hid_report` into a map. §3 and §4 are about that.
+
+5. **One IN on the endpoint every `bInterval` frames**, capped at
+   `POLL_CAP` frames, which is 8. The data toggle is kept here and starts
+   at DATA0: "an interrupt endpoint is initialized to the DATA0 PID by any
+   configuration event" (USB 2.0 §8.5.4, quoted). A report that arrives
+   with the toggle of the one before it is that one again and is dropped
+   (§8.6.4).
+
+   > CHECKED: the first test counts the IN tokens against the frames and
+   > asserts the token's bytes; `a_repeated_report_is_dropped_by_its_toggle`
+   > is the repeat.
+
+The reports go to `usb_hid_decode`, which turns each into the twelve named
+buttons and the sixteen numbered ones, all changing in one cycle.
+
+---
+
+## 3. Which of the two ways of decoding a report, and why both halves
+
+The choice was between (a) a small parser of the report descriptor for the
+usages that matter, and (b) boot-protocol keyboards plus a raw report port
+with a bit map the board supplies. **This block is (a), with the two parts
+of (b) that cost almost nothing.**
+
+**Why not (b) alone.** A boot keyboard is the only HID device whose report
+layout a host knows without asking (HID 1.11 Appendix B.1). A game
+controller has no boot protocol, so under (b) every pad needs its own bit
+map compiled into the design, and a design has one. Two pads from two
+makers would need two bitstreams, which is not what "plug in a controller"
+means.
+
+**Why not a full parser.** The item format is small and the semantics are
+not: nested collections, usage ranges and usage lists that interleave,
+delimiters, arrays, a stack of global state, logical and physical units,
+and Report IDs that may be revisited. A complete one is a processor's job
+and this is a few hundred lookup tables' worth of counting.
+
+**What (a) needs to be, and no more.** A report is its Input fields in the
+order they were declared, packed with no gaps (§8.4), so the position of a
+field is the sum of the sizes of the fields before it. A console wants
+three kinds of field: buttons, X and Y, and a hat switch. Finding them is
+keeping a running bit position and looking at each Input item as it goes
+past, and that is `usb_hid_report`.
+
+**The two parts of (b) that are here anyway.** `report` is the last report
+whole, with `report_len` and `report_strobe`, for a board that wants
+something this did not decode. And a boot keyboard is read as a controller,
+because every keyboard is one and a console with no pad to hand is the
+common case on a bench.
+
+**What the descriptor cannot say, whichever way it is read.** Which button
+is A. The Button page numbers buttons and gives them no meaning (HUT §12),
+so `MAP_A` and its seven neighbours say which HID button each named one
+is, and `btn` is all sixteen for a board that would rather decide.
+
+> The defaults — A is button 2, B is 3, X is 1, Y is 4, L and R are 5 and
+> 6, select and start are 9 and 10 — are **a guess** at a common
+> arrangement, written from no table and checked against no pad. LOW.
+> A board that knows its controller should set them.
+
+---
+
+## 4. What the report descriptor is read for, and what is left out
+
+`usb_hid_report`'s header is the full statement. In short, it reads:
+
+- **Global items**: Usage Page, Report Size, Report Count, Report ID, and
+  as much of Logical Minimum and Maximum as tells a signed axis from an
+  unsigned one and a four-way hat from an eight-way one. **Push and Pop**,
+  one level deep (§6.2.2.7).
+- **Local items**: Usage, by order — the n-th Usage before an Input item
+  names the n-th field of it (§6.2.2.8).
+- **Main items**: Input, including its Constant bit, which is how padding
+  is told from buttons (§6.2.2.5). Output, Feature and the collections are
+  stepped over, which is right for an Input report.
+- **Long items** are stepped over whole (§6.2.2.3).
+
+And it keeps the first of each of: a run of one-bit Button-page fields, up
+to sixteen, with a second run that begins where the first ended joined to
+it; X (`30h`) and Y (`31h`) of the Generic Desktop page (HUT §4.2); the hat
+switch (`39h`, HUT §4.3).
+
+**Directions come from both places a controller puts them**, ORed. An axis
+is a direction when it is in the outer quarter of its range, which a D-pad
+reported as an axis always is. "Report values should increase as controls
+are moved from left to right (X), from far to near (Y)" (HID 1.11 §5.9,
+quoted), so the low end of Y is up. A hat counts clockwise from north and a
+value outside its range is the null state (§5.10).
+
+**Not read**, and each is a controller that will not work, or not fully:
+
+- X and Y declared by **Usage Minimum and Maximum** rather than by two
+  Usage items;
+- a D-pad on the four **D-pad usages** `90h` to `93h` (HUT §4.7);
+- buttons declared as an **array**, or wider than one bit, or one Usage at
+  a time across several items that are not adjacent;
+- a **second level of Push**;
+- a descriptor that **returns to an earlier Report ID** after declaring
+  another;
+- anything past the first `REPORT_BYTES` bytes of the report, which is 8
+  by default and may be 16 or 32;
+- a second stick, triggers, a second hat, anything on a vendor page. The
+  raw report has them.
+
+> CHECKED, for what is read:
+> `the_specifications_own_joystick_is_read_where_its_table_says` is HID
+> 1.11 Appendix D.1 — the specification's own example, with Push, Pop,
+> signed axes, a four-way hat and two runs of buttons — against the table
+> of bit positions the specification prints under it. That is the one test
+> here whose expected values were not written by the author of the block.
+> The bytes of the descriptor *were*: Appendix D.1 gives items in words.
+>
+> **Not checked at all: any descriptor a real controller sends.** They are
+> longer and stranger than the two here, and which of the "not read" list
+> a given pad trips is something only that pad's descriptor says.
+
+---
+
+## 5. A keyboard
+
+A keyboard of the boot subclass is put in boot protocol and sends eight
+bytes: modifiers, a reserved byte and six key codes (Appendix B.1). Each of
+the twelve named buttons has a key code parameter, and is down while any
+of the six slots holds it. The defaults are the arrows, X Z S A for the
+four face buttons, Q and W for the shoulders, Return for start and Tab for
+select; the codes are HUT §10's.
+
+The modifier byte is on `btn[7:0]`. A report whose first slot is `01h`,
+ErrorRollOver, is the keyboard saying it cannot tell which keys are down,
+and it changes nothing.
+
+`KEYBOARD = 0` treats a keyboard like any other HID device: report
+protocol, its descriptor read for buttons and axes it does not have, and
+the raw report.
+
+> CHECKED: `a_low_speed_boot_keyboard_is_read_as_a_controller`, every key
+> of the twelve and one that is none of them, six at once, the modifier
+> byte, and a rollover report. LOW that every keyboard honours
+> SET_PROTOCOL; one that ignores it and has Report IDs in its descriptor
+> would be misread.
+
+---
+
+## 6. Low speed
+
+Most keyboards and many pads are low-speed devices: they pull up D-
+instead of D+. **A low-speed device plugged straight into the port is
+supported**, and the path for it exists in the transceiver:
+
+| | where it is said |
+|---|---|
+| Function Control `46h`: `XcvrSelect = 10b`, `TermSelect = 1`, both pull-downs | DS00001792E Table 5-1, "Host low Speed"; ULPI 1.1 §3.8.5.3.1's figure, "ULPI LS Host" |
+| the transceiver transmits and receives low speed | DS00001792E §6.2.4, "fully supports HS, FS, and LS transmit operations" |
+| a keep-alive in place of a SOF | DS00001792E §6.2.4.2, quoted in `usb_host_sie`'s header |
+| a Link's turnaround at low speed, 77 to 247 clocks | ULPI 1.1 Table 10 |
+
+The host does three things differently and no more: that register value
+after the reset, every count that was in full-speed bit times made eight
+times longer, and the SOF PID sent alone where a SOF token went.
+
+> HIGH for each row as quoted. **LOW for two readings that no part has
+> confirmed**: that the SOF PID with no frame number after it is what the
+> datasheet's sentence about the keep-alive wants, and that the reset
+> write ULPI describes for a full-speed device works for a low-speed one.
+> [`usb_host_ulpi`'s README](../usb_host_ulpi/README.md) §11 has both
+> arguments. CHECKED against the model, which was written from the same
+> two readings and so cannot contradict them.
+
+**A low-speed device behind a hub is not supported, and exactly one thing
+is missing.** Its packets must be preceded by a PRE token on the
+full-speed bus between host and hub (USB 2.0 §8.6.5). The transceiver
+does that when `XcvrSelect = 11b` — "the USB3320 will pre-pend a full
+speed pre-amble before the low speed packet" (DS00001792E §6.2.4.3) — but
+the hub's own packets want `01b`, so each transaction to the device would
+be a register write before it and another after. Nothing does that. Such
+a device is seen in the port's status, reported on `low_speed`, and not
+addressed.
+
+---
+
+## 7. A hub
+
+**One hub, with a full-speed device behind it, works in simulation.** On a
+board whose USB-C ports sink VBUS and cannot source it, a powered hub
+between the board and the controller is the likely real arrangement, which
+is why this is here and on by default.
+
+The host configures the hub, reads its descriptor for the number of ports,
+powers them, and asks each port in turn whether a device is connected
+(USB 2.0 §11.24.2.7). When one is, it waits out the debounce, resets the
+port (§11.24.2.13, §11.5.1.5), clears `C_PORT_RESET`, and enumerates what
+is there at the next address. That device is then what `connected` and the
+buttons are about. Unplugging it from the hub is noticed by its polls
+going unanswered, and the scan starts again; unplugging the hub is an
+ordinary detach.
+
+> HIGH for the requests, the feature selectors (Table 11-17) and the
+> status bits (Table 11-21), read from the text. CHECKED:
+> `a_gamepad_behind_a_hub_is_found` against a four-port model, including a
+> move from one port to another.
+>
+> **LOW that it works with a real hub**, and here is why the model is weak
+> evidence. A real hub is almost always a high-speed one: during this
+> host's reset it will chirp, get no answer, and fall back to full speed
+> (USB 2.0 §7.1.7.5), which the model does not do. A real hub has a
+> status-change endpoint this host never polls and change bits it never
+> clears except one. And a real hub's timing — how long after power a
+> port reports a connection, how long a reset takes — is a property of the
+> hub that 100 ms and 30 ms waits are a guess at.
+
+**What it is not**: it reaches one device, the first it finds, **whatever
+that device is**. A hub with something that is not a HID device on a
+lower-numbered port than the controller gives `unsupported` and stays
+there until that thing is unplugged; and with two controllers on it, the
+lower port's is the one read. A device that stays connected and never
+enumerates keeps the ports after it from being looked at. A hub behind
+the hub is a device with no HID interface.
+
+`HUB = 0` leaves all of it out, for 150 lookup tables.
+
+---
+
+## 8. Unplugging, and everything else that goes wrong
+
+| What happens | What is done | Test |
+|---|---|---|
+| the device NAKs | nothing; that is what "no change" looks like | `naks_are_waited_out` |
+| a control transfer is NAKed | asked again, for up to `NAK_CYCLES` | the same |
+| the endpoint STALLs | CLEAR_FEATURE(ENDPOINT_HALT), toggle back to DATA0 (USB 2.0 §9.4.5), polling goes on | `a_stalled_endpoint_is_cleared_and_polling_goes_on` |
+| a packet of a descriptor is broken | not acknowledged, so sent again; the parser, which already ate it, is restarted and the read done again | `a_broken_packet_in_a_descriptor_starts_the_read_again` |
+| the device is unplugged | SE0 for `DETACH_CYCLES` is a detach from any state: every wire low, back to waiting for an attach | `unplugging_in_the_middle_of_a_transfer_is_survived` |
+| it stops answering but is still there | after `LOST_POLLS` polls with no reply, the port is reset and the device enumerated again | `a_device_that_stops_answering_is_reset_and_found_again` |
+| the enumeration fails | `failed`, `fail_stage`, `fail_status`; then tried again, for ever | the same |
+| it is not a HID device | `unsupported`, and nothing more is sent to it | `an_xinput_pad_is_reported_and_left_alone` |
+
+**There is no state this block stops in.** Every wait is a counter with an
+end, and every failure leads back to an empty port or a fresh reset.
+
+> CHECKED, each by the test beside it. What the unplug test does not
+> model is a plug **bouncing**: the device is there in one clock and gone
+> in the next.
+
+### XInput
+
+**Not supported, and reported as such.** An Xbox-style controller is not a
+HID device. Its interface is vendor class, `FFh`, with no HID descriptor
+and no report descriptor, and its reports are in a format a host has to
+know beforehand. `usb_hid_cfg` looks for class `03h`, does not find it, and
+`unsupported` goes high.
+
+Many such pads have a switch or a button held at power-on that makes them
+a HID device instead, and that mode this block can at least try to read.
+Supporting XInput itself would be a second, fixed-layout decoder beside
+`usb_hid_decode` and a different interface match; the port underneath
+would not change.
+
+> MEDIUM: that these pads present class `FFh` is widely reported and is
+> not in any document cited here. The test's device is this file's own
+> idea of one. The claim that matters is narrower and is HIGH by
+> construction — a device with no class-`03h` interface is left alone.
+
+---
+
+## 9. What has been established, and what has not
+
+### Established: the block against a model
+
+`tests/ip_usb_hid_host.rs` has a transceiver model at the ULPI bus and
+five kinds of device. Its header has a table of every test with what it
+asserts and what it would not catch, which is not repeated here. What
+makes the model more than an echo of the block:
+
+- it **checks the host** as well as answering it: a packet started before
+  the last has left the wire, a handshake outside ULPI's window, a SOF
+  token to a low-speed device, a bad CRC — each is recorded and every test
+  ends by asserting nothing was;
+- its **CRC5 and CRC16 are computed a different way** from the block's and
+  held to the residuals USB 2.0 §8.3.5 states;
+- a device **hears a packet only at its own speed**, by the transceiver's
+  register, so a host that forgot to switch would be talking to nobody;
+- one descriptor is **the specification's own example**, held to the
+  specification's own table.
+
+**Three defects were found while this was written, and none of them by a
+test that failed on its own.** Each was found by reading, and then a test
+was made that fails without the fix — which is the honest order to state
+them in, because it says what the tests are worth: they pin what was
+thought of.
+
+- **An aborted SOF was retried as a transaction**, in `usb_host_sie`, in
+  code that predates this block. Found while writing the model's "the
+  transceiver takes the bus" case. With the fix taken out,
+  `a_frame_token_the_transceiver_refuses_is_not_retried_as_a_transaction`
+  fails and prints the bytes that went out; `usb_host_ulpi`'s README §11
+  has them.
+- **The detach count was as long as a frame**, so it could never finish on
+  a port that was still being framed. Found by reading the datasheet's
+  sentence about receive commands after a transmit. **The model agreed
+  with the block until it was changed too**: it did not report the host's
+  own packets, so a frame's worth of SE0 looked fine. With the model
+  corrected and the count put back to a frame,
+  `an_xinput_pad_is_reported_and_left_alone` fails at the unplug.
+- **A root port's reset is 50 ms, not 10** (USB 2.0 §7.1.7.5), which
+  `usb_host_ulpi` had as 15. Found by going back to the text. No
+  simulation here could find it: the model calls a hundred clocks a reset.
+
+The unplug test's last part — a joystick plugged in where a pad was, and
+read with its own map and not the pad's — is there for a defect that was
+designed against rather than found.
+
+### Not established
+
+- **Anything about a real device.** Both halves are this repository's and
+  were written from one reading of the documents. Where that reading is
+  wrong, they are wrong together and every test passes. The detach count
+  is the worked example: it did.
+- **Any time.** The tests run 100 ms of debounce as 200 clocks.
+  `at_the_timings_a_board_gets` runs the defaults — it takes some twelve
+  million clocks and is `#[ignore]`d — and shows that nothing depends on
+  the waits being short. It cannot show that a device finds them long
+  enough.
+- **The transceiver.** The model takes bytes and returns bytes. The
+  line-level model of `tests/ip_library.rs`, which recovers a bit clock
+  off the pair and has reproduced two measured quirks of a real part, is
+  what `usb_host_ulpi` is held to with all the new parameters **off**. Low
+  speed, the hub and the re-arm have not been run against it, because the
+  device on the other side of it has one speed and no hub.
+- **A USB3320.** The transceiver the existing host has run on is a
+  USB3343 on a Cynthion. The datasheets agree on every row used here, and
+  nothing has been loaded onto a board with a USB3320.
+- **Power.** This block neither switches VBUS nor reads a switch. On a
+  port that cannot source it, nothing attaches without a powered hub.
+
+**The first thing to do with a board** is not to plug in a controller. It
+is to bring `stage`, `line_state`, `attached`, `low_speed`, `failed`,
+`fail_stage` and `fail_status` out to something readable, plug in a
+full-speed device that is known to enumerate elsewhere, and read where it
+stops.
+
+---
+
+## 10. Numbers
+
+`reticle fpga <files> --top usb_hid_host --device xc7a100t-fgg484
+--speed-grade 2`, at the defaults:
+
+| | LUTs | flip-flops | `CARRY4` | `MUXF7` / `MUXF8` | LUT depth |
+|---|---|---|---|---|---|
+| `usb_hid_host` | **2 682** | 1 074 | 123 | 17 / 5 | 11 |
+| `usb_host_ulpi`, for comparison | 1 122 | 546 | 47 | 3 / 0 | 5 |
+
+The LUT figure is the flow's own `2682 LUTs, depth 11` line; the netlist
+it writes has two more `LUT6` cells than that, 2 684.
+
+| setting | LUTs |
+|---|---|
+| defaults | 2 682 |
+| `HUB = 0` | 2 532 |
+| `HUB = 0`, `LOW_SPEED = 0` | 2 512 |
+| and `KEYBOARD = 0` | 2 506 |
+| `REPORT_BYTES = 16` | 2 927 |
+| `REPORT_BYTES = 32` | 3 128 |
+
+So reading a controller costs about 1 560 lookup tables over finding one,
+the hub is 150 of them, and low speed and the keyboard are almost free.
+No block RAM and no DSP on this part. The footprint table in
+[`docs/ip-library.md`](../../../docs/ip-library.md) has the same block at
+generic LUT4 and LUT6, on an iCE40 and on an ECP5, generated by a test.
+
+**Timing.** The flow's own routed estimate (`--timing-driven --bitstream`,
+its delay model fitted to Vivado's timer at grade 2), for the block behind
+a four-pin harness so that what is timed is its register-to-register paths
+and not 150 pads.
+[`testdata/ip/usb_hid_host/timing/`](../../../testdata/ip/usb_hid_host/timing)
+has the harness and its constraints, asking for the transceiver's 60 MHz:
+
+```sh
+reticle fpga testdata/ip/usb_hid_host/timing/usb_hid_host_timing.v \
+    ip/usb/usb_device_fs/rtl/usb_ctrl_ep.v \
+    ip/usb/usb_host_ulpi/rtl/usb_ulpi_host_link.v \
+    ip/usb/usb_host_ulpi/rtl/usb_host_sie.v \
+    ip/usb/usb_host_ulpi/rtl/usb_host_enum.v \
+    ip/usb/usb_host_ulpi/rtl/usb_host_ulpi.v \
+    ip/usb/usb_hid_host/rtl/usb_hid_cfg.v \
+    ip/usb/usb_hid_host/rtl/usb_hid_report.v \
+    ip/usb/usb_hid_host/rtl/usb_hid_decode.v \
+    ip/usb/usb_hid_host/rtl/usb_hid_class.v \
+    ip/usb/usb_hid_host/rtl/usb_hid_host.v \
+    --top usb_hid_host_timing --device xc7a100t-fgg484 --speed-grade 2 \
+    --constraints testdata/ip/usb_hid_host/timing/xc7a100t_fgg484.rcf \
+    --timing-driven --bitstream /tmp/usb_hid_host_timing.bit
+```
+
+`routed timing estimate: ulpi 7.77 ns of 16.667 ns` — the estimate has
+8.9 ns to spare at 60 MHz. All 4 621 signals routed; of the 160 776
+configuration bits the bitstream sets **0 are unexplained**, and the
+interconnect arcs they select are exactly the ones the router chose. The
+latest endpoints are in `usb_hid_report`: the enables of the map's
+registers, behind the add and the compare that place a field, at 7.77 ns,
+and the registered product at 7.69.
+
+That register is why the number is what it is. The first route of this
+block was **12.35 ns**, with the latest endpoint behind a six-by-eight
+multiply, a fifteen-bit add and a compare in one cycle — the arithmetic
+that places a field of the report, for a result nothing was waiting for.
+Registering the product cost 31 lookup tables and 15 flip-flops and took
+4.6 ns off. Everything outside that module is inside 6.1 ns, the latest
+of it being the enumeration's sequencer deciding whether to start a
+transaction, which is where the 11 levels of lookup table are.
+
+The same build either side of a change that narrowed three counters gave
+7.56 and then 7.77 ns, so the second figure after the decimal point is
+the placement's and not the design's.
+
+The reset is not in that figure. `rst_n` is asynchronous and reaches 1 074
+flip-flops from a pad; a design that takes this block's reset from a
+button should release it through a synchroniser, as with any block here.
+
+What that number is and is not: it is this flow's model, **an estimate and
+not a sign-off**; Vivado was not run; and it is the block's internal
+paths only. **It says nothing about the ULPI pins.** A USB3320 clocks its
+data, `dir` and `nxt` against its own 60 MHz output, and the input and
+output delays on those thirteen pins are a board's to constrain. The
+bitstream was written and decoded and never loaded.
+
+---
+
+## 11. Using it
+
+```verilog
+usb_hid_host #(
+    // A board that crosses DP and DM on the way to the connector says so
+    // here; see usb_host_ulpi's README §5.
+    .VENDOR_ADDR (6'h00),
+    .VENDOR_DATA (8'h00)
+) pad (
+    .clk60        (ulpi_clk),     // from the transceiver
+    .rst_n        (rst_n),
+    .en           (1'b1),
+    .ulpi_data_i  (ulpi_data_i),
+    .ulpi_data_o  (ulpi_data_o),
+    .ulpi_data_oe (ulpi_data_oe),
+    .ulpi_dir     (ulpi_dir),
+    .ulpi_nxt     (ulpi_nxt),
+    .ulpi_stp     (ulpi_stp),
+    .ulpi_rst_n   (ulpi_rst_n),
+    .connected    (pad_connected),
+    .btn_up       (pad_up),
+    // ... and the other eleven
+    .btn          (),
+    .report       (),
+    // ... and the status outputs
+);
+```
+
+- **The clock is the transceiver's 60 MHz**, on a board where the
+  transceiver drives it, and everything here is in that clock. The
+  buttons are too: a console on another clock synchronises them, twelve
+  two-flop synchronisers, since each wire is a level that changes at most
+  once a millisecond.
+- **The eight data lines are split** into `_i`, `_o` and `_oe`, as every
+  bidirectional pin in this library is. The three-state buffers belong to
+  the top of the design.
+- **`reticle fpga` takes a file list**, and the ten files of the command in
+  §10 without the harness are it. `reticle build` finds them by name:
+  `depends usb_hid_host ^1.0.0`.
+- **Every wait is a parameter**, and a simulation makes them small. The
+  nine in `tests/ip_usb_hid_host.rs`'s `FAST` are the set; `DETACH_CYCLES`
+  must stay well under `FRAME_CYCLES` and above the 80 clocks of SE0 that
+  end a low-speed packet.
+
+For a NES: `btn_a`, `btn_b`, `btn_select`, `btn_start` and the four
+directions are the eight bits its shift register loads. For a SNES, all
+twelve. An N64's stick wants the axis itself, which is in `report` at the
+position the descriptor gave — and that position is inside this block and
+not on a port, which is the first thing a design for one would need added.
+
+---
+
+## 12. Reading list
+
+- *Device Class Definition for Human Interface Devices (HID)*, Version
+  1.11 — §4 for the class, subclass and protocol codes, §5.6 and §8 for
+  what a report is, §6.2.2 for the item format, §7.1.1 and §7.2 for the
+  requests, Appendix B.1 for the boot keyboard and Appendix D.1 for the
+  joystick whose table one test is held to.
+- *HID Usage Tables*, Version 1.4 — §4 for the Generic Desktop page, §10
+  for the keyboard's key codes, §12 for the Button page.
+- *Universal Serial Bus Specification*, Revision 2.0 — §8.5.4 for
+  interrupt transactions, §8.6 for the data toggle, §9.4 and §9.6 for the
+  standard requests and descriptors, §7.1.7 for attach, detach and reset,
+  §11.24.2 for the hub's requests.
+- *UTMI+ Low Pin Interface (ULPI) Specification*, Revision 1.1, and the
+  *USB3320 Data Sheet*, Microchip DS00001792E — for the low-speed host.
+- [`ip/usb/usb_host_ulpi/README.md`](../usb_host_ulpi/README.md) — the
+  host underneath, and §11 of it for what this block had added there.
+- [`ip/usb/usb_device_ulpi/README.md`](../usb_device_ulpi/README.md) —
+  ULPI fact by fact, from the one block here that has been enumerated by a
+  real host on a real board.

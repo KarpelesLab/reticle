@@ -1,0 +1,9 @@
+# usb_hid_host_timing on an XC7A100T-FGG484: four pins of bank 34, and the
+# 60 MHz a ULPI transceiver clocks its Link at to time against. Not a
+# board: nothing here is meant to be loaded.
+set_io -io_standard LVCMOS33 clk   R4
+set_io -io_standard LVCMOS33 rst_n T1
+set_io -io_standard LVCMOS33 si    U2
+set_io -io_standard LVCMOS33 so    U3
+create_clock -name ulpi -period 16.667 clk
+clock_domain ulpi clk

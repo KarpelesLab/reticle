@@ -1,0 +1,137 @@
+# usb_hid_host: a game controller — or a keyboard used as one — read over
+# USB and brought out as **wires**, one bit a button. It is the first block
+# in this library that is a USB *class driver*: `ip/usb/usb_host_ulpi` is
+# the host, and this is what a host does with a HID device once it has one.
+#
+# Five modules. `usb_hid_cfg` walks a configuration descriptor for a HID
+# interface and its interrupt IN endpoint; `usb_hid_report` reads a report
+# descriptor for where the buttons, X, Y and the hat switch are;
+# `usb_hid_decode` turns one report into twelve named buttons and sixteen
+# numbered ones; `usb_hid_class` is the sequence — SET_PROTOCOL for a boot
+# keyboard, SET_IDLE, the report descriptor, then one IN every few frames —
+# and `usb_hid_host` is that on `usb_host_port`.
+#
+# The port underneath is `usb_host_ulpi`'s with everything switched on: a
+# low-speed device plugged straight in, a device that is unplugged and
+# plugged in again, and **one hub** with a full-speed device behind it,
+# which is what a board whose port cannot supply power needs.
+#
+# `report` is the last report whole, for a board that wants its own
+# mapping, and `MAP_*` and `KEY_*` say which HID button and which key each
+# named button is.
+#
+# **Not XInput**: an Xbox-style controller is vendor class, not HID, and
+# is reported on `unsupported`. **No controller has been plugged into
+# this.** README.md says what was read out of which document, what a
+# simulation of it against a model written here establishes, and what only
+# a controller can.
+name usb_hid_host
+version 1.0.0
+license MIT
+description "USB HID host for game controllers: on a ULPI full-speed host port, finds a HID interface's interrupt IN endpoint, reads the report descriptor for the Button page, X, Y and the hat switch, polls at the device's interval and drives one wire a button, with a boot-protocol keyboard read the same way, low-speed devices, one hub, and unplugging survived"
+
+top usb_hid_host
+target ice40
+target ecp5
+target xc7
+
+source rtl/usb_hid_cfg.v
+source rtl/usb_hid_report.v
+source rtl/usb_hid_decode.v
+source rtl/usb_hid_class.v
+source rtl/usb_hid_host.v
+
+depends usb_host_ulpi ^1.0.0
+
+param RESET_CYCLES int 300 2..65535
+param VENDOR_ADDR bits 6'h00
+param VENDOR_DATA bits 8'h00
+param REG_TRIES int 16 1..255
+param FRAME_CYCLES int 60000 16..16777215
+param TIMEOUT_CYCLES int 4096 16..16777215
+param RETRIES int 3 0..255
+param TX_PER_BYTE int 48 1..255
+param TX_OVERHEAD int 128 0..65535
+param GAP_CYCLES int 12 1..255
+param TURNAROUND int 9 1..255
+param LS_GAP_CYCLES int 100 1..255
+param LS_TURNAROUND int 100 1..255
+param DEBOUNCE_CYCLES int 6000000 1..268435455
+param RESET_HOLD int 3600000 1..268435455
+param RESET_RECOVERY int 1200000 1..268435455
+param ADDR_SETTLE int 300000 1..268435455
+param NAK_CYCLES int 3000000 1..268435455
+param DETACH_CYCLES int 15000 1..268435455
+param HUB_POWER_WAIT int 6000000 1..268435455
+param HUB_RESET_WAIT int 1800000 1..268435455
+param HUB_SCAN_WAIT int 600000 1..268435455
+param DEV_ADDR bits 7'd1
+param FS_LINE bits 2'b01
+param LOW_SPEED int 1 0..1
+param HUB int 1 0..1
+param LEN_W int 10 9..15
+param REPORT_BYTES int 8 8..32
+param KEYBOARD int 1 0..1
+param POLL_CAP int 8 1..255
+param LOST_POLLS int 3 1..15
+param MAP_A bits 4'd1
+param MAP_B bits 4'd2
+param MAP_X bits 4'd0
+param MAP_Y bits 4'd3
+param MAP_L bits 4'd4
+param MAP_R bits 4'd5
+param MAP_SELECT bits 4'd8
+param MAP_START bits 4'd9
+param KEY_UP bits 8'h52
+param KEY_DOWN bits 8'h51
+param KEY_LEFT bits 8'h50
+param KEY_RIGHT bits 8'h4F
+param KEY_A bits 8'h1B
+param KEY_B bits 8'h1D
+param KEY_X bits 8'h16
+param KEY_Y bits 8'h04
+param KEY_L bits 8'h14
+param KEY_R bits 8'h1A
+param KEY_START bits 8'h28
+param KEY_SELECT bits 8'h2B
+
+port clk60 in
+port rst_n in
+port en in
+port ulpi_data_i in 8
+port ulpi_data_o out 8
+port ulpi_data_oe out
+port ulpi_dir in
+port ulpi_nxt in
+port ulpi_stp out
+port ulpi_rst_n out
+port connected out
+port btn_up out
+port btn_down out
+port btn_left out
+port btn_right out
+port btn_a out
+port btn_b out
+port btn_x out
+port btn_y out
+port btn_l out
+port btn_r out
+port btn_start out
+port btn_select out
+port btn out 16
+port report out 64
+port report_len out 7
+port report_strobe out
+port keyboard out
+port mapped out
+port unsupported out
+port phy_ready out
+port line_state out 2
+port vbus_state out 2
+port attached out
+port low_speed out
+port hub out
+port stage out 5
+port failed out
+port fail_stage out 5
+port fail_status out 3

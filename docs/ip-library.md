@@ -69,9 +69,15 @@ ip/
     usb_device_fs_pll/  reticle.ip  rtl/usb_device_fs_pll.v
     usb_device_ulpi/    reticle.ip  README.md  rtl/usb_ulpi_link.v
                         rtl/usb_device_ulpi.v
+    usb_hid_host/       reticle.ip  README.md  rtl/usb_hid_cfg.v
+                        rtl/usb_hid_report.v  rtl/usb_hid_decode.v
+                        rtl/usb_hid_class.v  rtl/usb_hid_host.v
     usb_host_ulpi/      reticle.ip  README.md  rtl/usb_ulpi_host_link.v
                         rtl/usb_host_sie.v  rtl/usb_host_enum.v
                         rtl/usb_host_ulpi.v
+                        (usb_host_ulpi.v holds two modules: usb_host_port
+                        and usb_host_ulpi, which is that with nothing on
+                        its pipe)
     usb_hub/            reticle.ip  README.md  rtl/usb_hub_req.v
                         rtl/usb_hub.v  rtl/usb_hub_fs.v  rtl/usb_hub_ulpi.v
     usb_proxy/          reticle.ip  README.md  rtl/usb_proxy_relay.v
@@ -170,7 +176,8 @@ It is distributed as part of the repository instead.
 | `usb_device_fs` | `usb_device_fs`, `usb_fs_rx`, `usb_fs_tx`, `usb_dev_core`, `usb_pkt_rx`, `usb_ctrl_ep`, `usb_bulk_ep` | USB full-speed device: NRZI, bit stuffing, SYNC and EOP, CRC5 and CRC16 checked, a control endpoint that enumerates, and a bulk endpoint pair with a byte interface | — |
 | `usb_device_fs_pll` | `usb_device_fs_pll` | `usb_device_fs` with its 48 MHz from the device's PLL and a 12 MHz board clock | `usb_device_fs` |
 | `usb_device_ulpi` | `usb_device_ulpi`, `usb_ulpi_link` | the same device behind a ULPI transceiver, which does the line work in silicon: the bus turnaround, transmit and receive commands, register access, one 60 MHz clock and no PLL | `usb_device_fs` |
-| `usb_host_ulpi` | `usb_host_ulpi`, `usb_ulpi_host_link`, `usb_host_sie`, `usb_host_enum` | the **other end of the wire**: a USB full-speed host behind a ULPI transceiver — a frame every millisecond, tokens with CRC5, data packets with CRC16, handshakes, a timeout with retries, a bus reset driven from the transceiver's own terminations, and an enumeration that reads the device and configuration descriptors and sets an address and a configuration | `usb_device_fs` |
+| `usb_host_ulpi` | `usb_host_ulpi`, `usb_host_port`, `usb_ulpi_host_link`, `usb_host_sie`, `usb_host_enum` | the **other end of the wire**: a USB full-speed host behind a ULPI transceiver — a frame every millisecond, tokens with CRC5, data packets with CRC16, handshakes, a timeout with retries, a bus reset driven from the transceiver's own terminations, and an enumeration that reads the device and configuration descriptors and sets an address and a configuration | `usb_device_fs` |
+| `usb_hid_host` | `usb_hid_host`, `usb_hid_class`, `usb_hid_cfg`, `usb_hid_report`, `usb_hid_decode` | a **game controller read over USB**, as wires, and the first class *driver* here: on `usb_host_ulpi`'s port it finds a HID interface's interrupt IN endpoint, reads the report descriptor for the Button page, X, Y and the hat switch, polls at the device's interval and drives one wire a button — with a boot-protocol keyboard read the same way, a low-speed device plugged straight in, one hub, the last report whole for a board that wants its own mapping, and unplugging survived. Not XInput. **No controller has been plugged into it** | `usb_host_ulpi` |
 | `usb_cdc_acm` | `usb_cdc_acm`, `usb_cdc_req`, `usb_cdc_acm_fs`, `usb_cdc_acm_ulpi` | a USB serial port the operating system's own driver binds to: two interfaces with the union functional descriptor, the line-coding and control-line requests, a notification endpoint that sends SERIAL_STATE and a 64-byte bulk pair, behind either link layer | `usb_device_fs`, `usb_device_ulpi` |
 | `usb_hub` | `usb_hub`, `usb_hub_req`, `usb_hub_fs`, `usb_hub_ulpi` | a USB 2.0 full-speed **hub**, which is the other class every operating system already has a driver for: the hub and port class requests of USB 2.0 §11.24.2, the hub descriptor of §11.23.2.1, one interrupt IN status-change endpoint and **no bulk endpoint at all**, with a port whose state is read from a second USB controller on the other side of the die | `usb_device_fs`, `usb_device_ulpi` |
 | `ppu2c02` | `ppu2c02`, `ppu_palette` | NES-compatible picture unit: 256x240 raster, nametables and attributes, scrolling through `v`/`t`/`x`/`w`, 8x8 and 8x16 sprites with the part's own evaluation through OAMADDR (sprite overflow bug included), priority and sprite zero hit, the latch on the data pins, the odd frame a dot short | — |
@@ -317,6 +324,25 @@ two buses to disagree about a packet size. The price of it is a port reset
 that really reaches the device, which is what `ip/usb/usb_hub` gained a
 handshake for, and the consequence of it is that `ip/usb/usb_host_ulpi`'s
 own enumerator is not instantiated in a proxy at all.
+
+[`ip/usb/usb_hid_host/README.md`](../ip/usb/usb_hid_host/README.md) was
+written after the others in this list and is filed here because it is the
+fourth's sequel: the first page about a USB **class driver**, and the
+first whose fourth confidence level is the weakest of all. `usb_cdc_acm`'s
+CHECKED is "a host did this"; `usb_host_ulpi`'s is "our host did this to
+our own device, which a real host has enumerated"; this one's is "**our
+host did this to a device model written in the same sitting**", and the
+page says so in its second paragraph and again in its §9. Its other
+sections worth knowing about are §3, which is why the report descriptor is
+read by counting rather than parsed and what a board has to say that no
+descriptor can — which button is A — and §4's list of what the reader
+leaves out, each entry of which is a controller that will not work.
+`ip/usb/usb_host_ulpi/README.md` gained a §11 for what was added
+underneath: a pipe, low speed, going round again after a detach, and one
+hub, each with what it rests on, and two paragraphs corrected with the
+wrong reading left in — a root port's reset is 50 ms and not 10, and a
+low-speed device on the port wants `XcvrSelect = 10b` and not the `11b`
+that page used to name.
 
 [`ip/crypto/sha256/README.md`](../ip/crypto/sha256/README.md) and
 [`ip/crypto/chacha20/README.md`](../ip/crypto/chacha20/README.md) are the
@@ -2470,6 +2496,47 @@ is the part that matters:
   test, and its load-bearing assertion is one boolean — a child of our hub
   exists in sysfs.
 
+- **`usb_hid_host`** — in a file of its own, `tests/ip_usb_hid_host.rs`,
+  and against **a different transceiver model** from every other USB test
+  here. That one recovers a bit clock off D+ and D-; this one sits at the
+  ULPI bus, takes whole bytes and hands whole bytes back, with each
+  packet's time on the wire counted out in clocks. It is weaker about the
+  line and it is what lets the far side be things `usb_device_ulpi` is not:
+  a second speed, a hub with ports, a device that is unplugged in the
+  middle of a packet. It checks the host as well as answering it — a
+  transmit before the last packet has left the wire, a handshake outside
+  the 7 to 18 clocks ULPI 1.1 Table 10 gives a full-speed Link or the 77 to
+  247 it gives a low-speed one, a SOF token sent to a low-speed device, a
+  bad CRC — and its CRC5 and CRC16 are the shift register of USB 2.0
+  §8.3.5 bit by bit, where the HDL's are reflected and a byte at a time.
+
+  Fifteen tests and one `#[ignore]`d. The model's own packet arithmetic
+  against the residuals USB 2.0 states; a twelve-button pad whose every
+  button, hat position and axis extreme is asserted on its own wire, with
+  the IN tokens counted against the frames; **HID 1.11 Appendix D.1's
+  joystick held to the table the specification prints under it**, which is
+  the one test whose expected values the author of the block did not
+  write; a descriptor with Report IDs; a low-speed boot keyboard, with the
+  register write that makes the transceiver low speed and the keep-alives
+  asserted; NAKs; a STALLed endpoint cleared; a broken packet inside a
+  descriptor; a repeated report dropped by its toggle; a frame's token the
+  transceiver refuses, which must not be retried as a transaction; a
+  device unplugged
+  inside a received packet and a different one plugged in; a device that
+  stops answering; a pad behind a four-port hub, moved from one port to
+  another; a low-speed device behind a hub reported and not addressed; and
+  a vendor-class pad left alone. The ignored one runs every wait at the
+  value a board gets, some twelve million clocks of it.
+
+  **What none of it establishes is anything about a real controller**, and
+  [`ip/usb/usb_hid_host/README.md`](../ip/usb/usb_hid_host/README.md) §9 is
+  blunt about why: the block and the model were written from one reading
+  of the documents, and the one time they were wrong together — a detach
+  count the model could not see was too long, because the model did not
+  report the host's own packets — every test passed. It was found by
+  reading the datasheet again, and the test that pins it now fails without
+  the fix.
+
 - **`sha256`** — the three messages FIPS 180-4 Appendix B works through,
   and the empty one it does not. B.1 is `"abc"`; B.2 is the 56-byte string
   and so is the **padding edge**, where the eight-byte length field does
@@ -3223,6 +3290,10 @@ exactly what this table is for.
 | `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | LUT6 | 212 x dff, 2606 x lut, 1 x memory 2x8, 1 x memory 64x8, 2 x memrd, 2 x memwr | 9 |
 | `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | iCE40 HX1K | 190 x SB_CARRY, 528 x SB_DFFE, 870 x SB_DFFER, 91 x SB_DFFES, 38 x SB_DFFR, 1 x SB_GB, 87 x SB_IO, 4012 x SB_LUT4 | 10 |
 | `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | ECP5 45F | 122 x CCU2C, 1 x DCCA, 2866 x LUT4, 10 x TRELLIS_DPR16X4, 999 x TRELLIS_FF, 87 x TRELLIS_IO | 10 |
+| `usb_hid_host` | `usb_hid_host` | (defaults) | LUT4 | 213 x dff, 3443 x lut | 20 |
+| `usb_hid_host` | `usb_hid_host` | (defaults) | LUT6 | 213 x dff, 2885 x lut | 16 |
+| `usb_hid_host` | `usb_hid_host` | (defaults) | iCE40 HX1K | 244 x SB_CARRY, 1010 x SB_DFFER, 37 x SB_DFFES, 27 x SB_DFFR, 1 x SB_GB, 150 x SB_IO, 3305 x SB_LUT4 | 20 |
+| `usb_hid_host` | `usb_hid_host` | (defaults) | ECP5 45F | 157 x CCU2C, 1 x DCCA, 2951 x LUT4, 1 x MULT18X18D, 1074 x TRELLIS_FF, 150 x TRELLIS_IO | 11 |
 | `sha256` | `sha256_core` | (defaults) | LUT4 | 7 x dff, 3043 x lut | 39 |
 | `sha256` | `sha256_core` | (defaults) | LUT6 | 7 x dff, 2013 x lut | 33 |
 | `sha256` | `sha256_core` | (defaults) | iCE40 HX1K | 568 x SB_CARRY, 902 x SB_DFFER, 136 x SB_DFFES, 1 x SB_DFFR, 1 x SB_GB, 270 x SB_IO, 2393 x SB_LUT4 | 9 |
@@ -3534,7 +3605,12 @@ times anything from the frame sees a different one on each side. Control,
 bulk and interrupt transfers do not depend on it, which is what USB 2.0 §5.6
 to §5.8 make the difference.
 
-**A human interface device is what is not here either**, and it is now a
+**The host side of HID is here now** — `usb_hid_host`, a controller read
+out as wires — and what it leaves out is in its own README: XInput, output
+reports, a low-speed device behind a hub, and a report descriptor read for
+four things rather than parsed.
+
+**A human interface *device* is what is not here either**, and it is now a
 smaller job than it was: a HID needs the report descriptor, which is
 `GET_DESCRIPTOR` with a class descriptor type — a request the hook already
 offers and a class may already claim — plus an interrupt IN endpoint, which

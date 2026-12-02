@@ -617,6 +617,17 @@ const VARIANTS: &[Variant] = &[
         top: "usb_hub_proxy_ulpi",
         params: &[("VID", "16'h1209"), ("PID", "16'h0001")],
     },
+    // The first class **driver** here: `usb_host_ulpi`'s port with low
+    // speed, re-arming and one hub switched on, and the HID class on its
+    // pipe. The row beside `usb_host_ulpi` is what reading a controller
+    // costs over finding one, and most of the difference is the report
+    // descriptor's reader and the walk that turns a report into wires.
+    // `tests/ip_usb_hid_host.rs` is where it is simulated.
+    Variant {
+        package: "usb_hid_host",
+        top: "usb_hid_host",
+        params: &[],
+    },
     // The `crypto` category: two blocks, each measured at every level it
     // offers, because the levels are the area/throughput argument. The
     // quarter round has a row of its own so that the claim "four of them
