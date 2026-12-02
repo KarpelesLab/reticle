@@ -14,3 +14,10 @@ clock_domain sys clk
 # take four periods; ip/audio/snes_apu/README.md has the arithmetic, and
 # what this form of the exception relaxes that it should not.
 set_multicycle_path 4 -setup -to u_console.u_apu.u_cpu.*
+
+# The main processor's core takes a cycle once in 24 of these clocks at
+# the least, and the byte it reads has been in a register for a clock
+# when it does: its registers may take two periods.
+# ip/cpu/cpu5a22/README.md has the argument, and tests/snes.rs holds the
+# console to the spacing it rests on.
+set_multicycle_path 2 -setup -to u_console.u_main.u_cpu.u_core.*

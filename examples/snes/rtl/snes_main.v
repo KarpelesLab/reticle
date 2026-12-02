@@ -76,7 +76,7 @@
 //                 least twelve clocks more**, and high throughout reset.
 //                 It is for a memory with housekeeping to do — an
 //                 SDRAM's refresh — that would otherwise meet a read.
-//                 It comes in the sixth clock of a bus cycle that asked
+//                 It comes in the seventh clock of a bus cycle that asked
 //                 for no byte, and when a byte arrives early in its
 //                 cycle; a bus cycle is 24 clocks at the least and asks
 //                 in its third.
@@ -84,12 +84,12 @@
 //   **The processor is not made to wait.** A bus cycle is as long as
 //   the part's, to the master clock, whatever the memory does; a memory
 //   that is late gives the processor the byte before and `rom_late` says
-//   so. `rom_rd` rises in the fourth clock of an access (the address is
-//   new in the third and is registered here) and the byte is taken in
+//   so. `rom_rd` rises in the fifth clock of an access (the address is
+//   new in the fourth and is registered here) and the byte is taken in
 //   the last, so with four clocks to the master clock the memory has
-//   **nineteen clocks from the clock of `rom_rd` to the last clock in
+//   **eighteen clocks from the clock of `rom_rd` to the last clock in
 //   which `rom_ready` may first be high** on a six-master-clock cycle,
-//   and twenty-seven on an eight. The byte is asked for once: a cycle
+//   and twenty-six on an eight. The byte is asked for once: a cycle
 //   that reads the address of the cycle before asks for nothing.
 //
 //   The two TEST registers are not part of a Super Nintendo. $3000 is in
@@ -296,31 +296,14 @@ module snes_main #(
     wire        sel_uart = (UART != 0) & sys & (a_addr[14:1] == 14'h1800);
 
     // -----------------------------------------------------------------
-    // Bus B's address and its read data, through a register each.
-    //
-    // The processor chip's bus B address comes out of the core's address
-    // logic and the picture unit's read data out of a multiplexer over
-    // its sixty-four registers: end to end, from the core's state to the
-    // processor chip's data register, that was the longest path in the
-    // console. An access holds its address for the whole of a bus cycle
-    // and is strobed in the cycle's last clock, and a DMA holds a byte's
-    // B address for six master clocks before its first strobe, so a
-    // clock's delay out and another back cost nothing, even at one clock
-    // to the master clock. The strobes are not delayed, and neither is
-    // the data written: a DMA's byte is new one master clock before it
-    // is strobed, which at one clock to the master clock is no time.
+    // Bus B. Its address comes out of the processor chip from a
+    // register, and its read data goes back through one here: the
+    // picture unit's is a multiplexer over sixty-four registers, and an
+    // access holds its address for the whole of a bus cycle, so the
+    // clock costs nothing.
     // -----------------------------------------------------------------
-    reg [7:0] b_addr;
-    reg       b_valid;
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            b_addr  <= 8'h00;
-            b_valid <= 1'b0;
-        end else begin
-            b_addr  <= c_b_addr;
-            b_valid <= c_b_valid;
-        end
-    end
+    wire [7:0] b_addr  = c_b_addr;
+    wire       b_valid = c_b_valid;
 
     // -----------------------------------------------------------------
     // Bus B decode
@@ -430,19 +413,19 @@ module snes_main #(
     // `rom_rd` is at least 23 clocks off. A byte that arrives within
     // eight clocks of it leaves 14.
     // The processor chip says `quiet` in a cycle's first clock, and its
-    // address is new two clocks later: so it is looked at then.
-    reg  [1:0] quiet_q;
-    wire       cpu_quiet = quiet_q[1];
+    // address is new three clocks later: so it is looked at then.
+    reg  [2:0] quiet_q;
+    wire       cpu_quiet = quiet_q[2];
     reg  [3:0] q_age;
     wire       rom_busy = rom_new | rom_rd | (rom_asked & ~rom_have);
     wire       rom_got  = rom_asked & ~rom_have & ~rom_rd & ~rom_rd_q & rom_ready;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             q_age     <= 4'd15;
-            quiet_q   <= 2'b00;
+            quiet_q   <= 3'b000;
             rom_quiet <= 1'b1;
         end else begin
-            quiet_q <= {quiet_q[0], cpu_quiet_raw};
+            quiet_q <= {quiet_q[1:0], cpu_quiet_raw};
             if (cpu_quiet)           q_age <= 4'd0;
             else if (q_age != 4'd15) q_age <= q_age + 4'd1;
             rom_quiet <= (ROM_INTERNAL != 0)

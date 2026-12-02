@@ -2230,7 +2230,7 @@ const TIMER_FAULTS: &[Fault] = &[
     // change. It is not evidence that a cycle's delay is right.
     Fault {
         what: "the core sees an interrupt line at once, not a cycle late",
-        from: "if (ce_q) begin\n                irq_core <= timeup | irq_ext;",
+        from: "if (ce_core) begin\n                irq_core <= timeup | irq_ext;",
         to: "if (1'b1) begin\n                irq_core <= timeup | irq_ext;",
     },
 ];
@@ -3435,8 +3435,8 @@ fn ext_rom_design(dir: &Path, top: &str) -> Design {
 /// six master clocks and of eight (`rtl/snes_main.v`). The same two
 /// numbers are in `tests/ip_sdram_burst.rs`, which measures what an
 /// SDRAM takes against them.
-const ROM_DEADLINE_FAST: u64 = 19;
-const ROM_DEADLINE_SLOW: u64 = 27;
+const ROM_DEADLINE_FAST: u64 = 18;
+const ROM_DEADLINE_SLOW: u64 = 26;
 
 /// What `tests/ip_sdram_burst.rs` measures an SDRAM to take for a byte
 /// in the row it has open.
@@ -3931,5 +3931,84 @@ fn the_board_reads_and_writes_battery_ram_while_the_console_is_held() {
         console.ram(0x200),
         0x99,
         "what the program read the second time"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// What the multicycle exceptions rest on
+// ---------------------------------------------------------------------------
+
+/// A board gives two sets of registers more than one clock period
+/// (`testdata/snes/timing_xc7a100t_fgg484.rcf`): the main processor's
+/// core two, and the sound processor four. Each is only true if the
+/// registers are enabled rarely enough and what they read has stood
+/// still long enough, and this holds the console to that, as a board
+/// builds it: four clocks to the master clock.
+///
+/// It would catch a change that made either processor's enable come
+/// sooner, or that put the byte into `din_q` in the clock the core takes
+/// it. It cannot see a path that is late: no simulation here can. And it
+/// does not look at every input of either processor — the interrupt
+/// lines and the sound module's ports are argued in the READMEs, not
+/// measured here.
+#[test]
+fn the_processors_are_enabled_as_rarely_as_their_timing_exceptions_assume() {
+    let Some(dir) = example() else { return };
+    let design = console_design(&dir, None);
+    let mut console = Whole::boot(&design, &dir, &hello());
+    let net = |console: &Whole<'_>, name: &str| {
+        console
+            .sim
+            .net(&format!("snes_console.{name}"))
+            .unwrap_or_else(|| panic!("no net `{name}`"))
+    };
+    let ce_core = net(&console, "u_main.u_cpu.ce_core");
+    let din_q = net(&console, "u_main.u_cpu.din_q");
+    let spc_ce = net(&console, "u_apu.cpu_ce");
+
+    let (mut last_core, mut last_spc) = (None::<u64>, None::<u64>);
+    let (mut least_core, mut least_spc) = (u64::MAX, u64::MAX);
+    let (mut cores, mut spcs) = (0u64, 0u64);
+    let mut din_was = console.get(din_q);
+    for _ in 0..60_000 {
+        let din = console.get(din_q);
+        if console.get(ce_core) != 0 {
+            // The byte the core takes now was already there a clock ago.
+            assert_eq!(
+                din, din_was,
+                "clock {}: din_q changed in the clock before the core took it",
+                console.clocks
+            );
+            if let Some(at) = last_core {
+                least_core = least_core.min(console.clocks - at);
+            }
+            last_core = Some(console.clocks);
+            cores += 1;
+        }
+        if console.get(spc_ce) != 0 {
+            if let Some(at) = last_spc {
+                least_spc = least_spc.min(console.clocks - at);
+            }
+            last_spc = Some(console.clocks);
+            spcs += 1;
+        }
+        din_was = din;
+        console.step();
+    }
+    println!(
+        "{cores} cycles of the main processor, never fewer than {least_core} clocks apart; \
+         {spcs} of the sound processor, never fewer than {least_spc}"
+    );
+    assert!(cores > 500 && spcs > 500, "{cores} and {spcs} cycles");
+    // Six master clocks of four clocks: the shortest bus cycle.
+    assert!(
+        least_core >= 24,
+        "two cycles of the main processor {least_core} clocks apart"
+    );
+    // The sound module's README: four periods ask for nine clocks
+    // between two cycles. It has some eighty.
+    assert!(
+        least_spc >= 9,
+        "two cycles of the sound processor {least_spc} clocks apart"
     );
 }

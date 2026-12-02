@@ -148,12 +148,29 @@ module snes_apu #(
         .sleeping(cpu_sleeping), .stopped(cpu_stopped)
     );
 
-    wire rd_now = cpu_ce & cpu_rd;   // a read ends at this edge
-    wire wr_now = cpu_ce & cpu_we;   // a write lands at this edge
+    // The processor's address, data and strobes are functions of its
+    // state and change only at `cpu_ce`. What decodes them into the
+    // registers below does so through a copy loaded every clock, which
+    // is the same thing by the next `cpu_ce` — two clocks later at the
+    // very least — and starts at a register. The RAM's address and the
+    // DSP's read at `cpu_mid`, which may be the very next clock, use the
+    // processor's own.
+    reg [15:0] q_addr;
+    reg [7:0]  q_dout;
+    reg        q_rd, q_we;
+    always @(posedge clk) begin
+        q_addr <= cpu_addr;
+        q_dout <= cpu_dout;
+        q_rd   <= cpu_rd;
+        q_we   <= cpu_we;
+    end
 
-    wire io_page = (cpu_addr[15:4] == 12'h00F);
-    wire [3:0] io_reg = cpu_addr[3:0];
-    wire in_ipl = (cpu_addr[15:6] == 10'h3FF);
+    wire rd_now = cpu_ce & q_rd;   // a read ends at this edge
+    wire wr_now = cpu_ce & q_we;   // a write lands at this edge
+
+    wire io_page = (q_addr[15:4] == 12'h00F);
+    wire [3:0] io_reg = q_addr[3:0];
+    wire in_ipl = (q_addr[15:6] == 10'h3FF);
 
     // -----------------------------------------------------------------
     // 64 KiB of RAM. Every write lands here whatever else it does.
@@ -165,7 +182,7 @@ module snes_apu #(
     wire        dsp_mem = dsp_mem_rd | dsp_mem_wr;
     wire [15:0] ram_addr  = dsp_mem ? dsp_mem_addr : cpu_addr;
     wire        ram_we    = wr_now | dsp_mem_wr;
-    wire [7:0]  ram_wdata = dsp_mem_wr ? dsp_mem_wdata : cpu_dout;
+    wire [7:0]  ram_wdata = dsp_mem_wr ? dsp_mem_wdata : q_dout;
 
     reg [7:0] ram [0:65535];
     reg [7:0] ram_q;
@@ -212,7 +229,7 @@ module snes_apu #(
 
     wire ctl_wr = wr_now & io_page & (io_reg == 4'h1);
     // A timer's enable bit going from 0 to 1.
-    wire [2:0] timer_start = {3{ctl_wr}} & cpu_dout[2:0] & ~timer_en;
+    wire [2:0] timer_start = {3{ctl_wr}} & q_dout[2:0] & ~timer_en;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -232,20 +249,20 @@ module snes_apu #(
             if (aclk_en & ~phase) from_cpu_q <= from_cpu;
 
             if (ctl_wr) begin
-                rom_en   <= cpu_dout[7];
-                timer_en <= cpu_dout[2:0];
-                if (cpu_dout[4]) begin
+                rom_en   <= q_dout[7];
+                timer_en <= q_dout[2:0];
+                if (q_dout[4]) begin
                     from_cpu[15:0]   <= 16'h0000;
                     from_cpu_q[15:0] <= 16'h0000;
                 end
-                if (cpu_dout[5]) begin
+                if (q_dout[5]) begin
                     from_cpu[31:16]   <= 16'h0000;
                     from_cpu_q[31:16] <= 16'h0000;
                 end
             end
-            if (wr_now & io_page & (io_reg == 4'h2)) dsp_addr <= cpu_dout;
+            if (wr_now & io_page & (io_reg == 4'h2)) dsp_addr <= q_dout;
             if (wr_now & io_page & (io_reg[3:2] == 2'b01))
-                to_cpu[{io_reg[1:0], 3'b000} +: 8] <= cpu_dout;
+                to_cpu[{io_reg[1:0], 3'b000} +: 8] <= q_dout;
 
             // After the clears above, so that it wins.
             if (port_wr) from_cpu[{port_addr, 3'b000} +: 8] <= port_din;
@@ -278,19 +295,19 @@ module snes_apu #(
     snes_apu_timer u_t0 (
         .clk(clk), .rst_n(rst_n),
         .tick(tick8k & timer_en[0]), .start(timer_start[0]),
-        .target_wr(io_wr & (io_reg == 4'hA)), .target(cpu_dout),
+        .target_wr(io_wr & (io_reg == 4'hA)), .target(q_dout),
         .out_rd(io_rd & (io_reg == 4'hD)), .out(t0_out)
     );
     snes_apu_timer u_t1 (
         .clk(clk), .rst_n(rst_n),
         .tick(tick8k & timer_en[1]), .start(timer_start[1]),
-        .target_wr(io_wr & (io_reg == 4'hB)), .target(cpu_dout),
+        .target_wr(io_wr & (io_reg == 4'hB)), .target(q_dout),
         .out_rd(io_rd & (io_reg == 4'hE)), .out(t1_out)
     );
     snes_apu_timer u_t2 (
         .clk(clk), .rst_n(rst_n),
         .tick(tick64k & timer_en[2]), .start(timer_start[2]),
-        .target_wr(io_wr & (io_reg == 4'hC)), .target(cpu_dout),
+        .target_wr(io_wr & (io_reg == 4'hC)), .target(q_dout),
         .out_rd(io_rd & (io_reg == 4'hF)), .out(t2_out)
     );
 
@@ -336,9 +353,15 @@ module snes_apu #(
                 .tick(dsp_tick), .stall(aclk_en),
                 .mem_addr(dsp_mem_addr), .mem_rd(dsp_mem_rd),
                 .mem_wr(dsp_mem_wr), .mem_wdata(dsp_mem_wdata), .mem_rdata(ram_q),
-                .reg_addr(dsp_addr[6:0]), .reg_wdata(cpu_dout),
+                .reg_addr(dsp_addr[6:0]), .reg_wdata(q_dout),
                 .reg_wr(wr_now & dsp_sel & ~dsp_addr[7]),
-                .reg_rd(cpu_mid & cpu_rd & dsp_sel),
+                // The register `dsp_addr` names is read in the middle of
+                // *every* processor cycle, and not only of one that
+                // reads $F3: `reg_rdata` is looked at by no other, the
+                // DSP is held in that clock in any case (`stall`), and
+                // the processor's address — a long way from its state —
+                // then has no part in the DSP's register address.
+                .reg_rd(cpu_mid),
                 .reg_rdata(dsp_rdata),
                 .audio_valid(audio_valid), .audio_l(audio_l), .audio_r(audio_r),
                 .busy(dsp_busy), .overrun(dsp_overrun)

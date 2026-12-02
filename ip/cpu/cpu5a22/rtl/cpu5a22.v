@@ -56,9 +56,10 @@
 //   read is taken at the edge that ends that clock. The core is advanced
 //   one system clock *later*, from a register holding that byte, so the
 //   path from a memory to the core's arithmetic starts at a flip-flop.
-//   What a board sees of this: `a_addr` changes two system clocks after
-//   each strobe rather than with it (the core's address is registered on
-//   its way out too), and every cycle is still exactly
+//   What a board sees of this: `a_addr` changes three system clocks
+//   after each strobe rather than with it (the core is advanced two
+//   clocks after the strobe, and its address is registered on its way
+//   out), and every cycle is still exactly
 //   its length from strobe to strobe.
 //
 //   **Bus B** is $2100-$21FF of banks $00-$3F and $80-$BF. A processor
@@ -321,14 +322,14 @@ module cpu5a22 #(
         end
     end
     reg  [7:0]  din_q;
-    reg         ce_q;
+    reg         ce_q, ce_core;
     reg         nmi_core, irq_core;
     wire        c_waiting, c_stopped;
 
     w65c816 u_core (
         .clk     (clk),
         .rst_n   (rst_n),
-        .ce      (ce_q),
+        .ce      (ce_core),
         .rdy     (1'b1),
         .addr    (core_addr),
         .dout    (core_dout),
@@ -429,7 +430,17 @@ module cpu5a22 #(
     reg [7:0] mdr;       // the last byte on the data bus
 
     wire dma_run = (dst != D_IDLE);
-    wire acc_end = tick & ~dma_run & (cc == c_len - 4'd1);
+    // The count a cycle ends at, through a register: the length is
+    // worked out from the address, which is new in a cycle's fourth
+    // clock at the latest, and is not looked at before its sixth master
+    // clock. From here the end of a cycle goes to every memory's write
+    // enable, and that is far enough without a decoder in front of it.
+    reg [3:0] c_last;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) c_last <= 4'd5;
+        else        c_last <= c_len - 4'd1;
+    end
+    wire acc_end = tick & ~dma_run & (cc == c_last);
     wire c_rd    = acc_end & c_access & ~c_we;
     wire c_wr    = acc_end & c_access &  c_we;
 
@@ -687,14 +698,14 @@ module cpu5a22 #(
     // The address is the cycle before's for two clocks after a cycle
     // ends: the clock that ended it and the one after are left out.
     reg joy1_clk_q, joy2_clk_q, ce_qq;
-    wire joy_live = ~dma_run & ~ce_q & ~ce_qq;
+    wire joy_live = ~dma_run & ~ce_q & ~ce_core & ~ce_qq;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             joy1_clk_q <= 1'b1;
             joy2_clk_q <= 1'b1;
             ce_qq      <= 1'b0;
         end else begin
-            ce_qq      <= ce_q;
+            ce_qq      <= ce_core;
             joy1_clk_q <= ~(aj_clk_low | (rd_4016 & joy_live));
             joy2_clk_q <= ~(aj_clk_low | (rd_4017 & joy_live));
         end
@@ -810,6 +821,7 @@ module cpu5a22 #(
         if (!rst_n) begin
             din_q      <= 8'h00;
             ce_q       <= 1'b0;
+            ce_core    <= 1'b0;
             nmi_core   <= 1'b0;
             irq_core   <= 1'b0;
             memsel     <= 1'b0;
@@ -862,6 +874,13 @@ module cpu5a22 #(
             // The processor's cycle
             // ---------------------------------------------------------
             ce_q <= acc_end;
+            // The core takes the byte a clock after it was put in
+            // `din_q`, and not in the next clock: every path into a
+            // register of the core then has two clocks, which is what
+            // lets a board give the core a multicycle exception of two
+            // (README.md). The core's own registers change only here,
+            // twenty-four clocks apart at the least.
+            ce_core <= ce_q;
             if (acc_end) begin
                 din_q <= c_din;
                 cc    <= 4'd0;
@@ -875,7 +894,7 @@ module cpu5a22 #(
             // cycle before ended; an NMI edge is one cycle wide.
             nmi_line_q <= nmi_line;
             if (nmi_line & ~nmi_line_q) nmi_edge <= 1'b1;
-            if (ce_q) begin
+            if (ce_core) begin
                 irq_core <= timeup | irq_ext;
                 nmi_core <= nmi_edge;
                 if (nmi_edge & ~(nmi_line & ~nmi_line_q)) nmi_edge <= 1'b0;
@@ -1079,7 +1098,7 @@ module cpu5a22 #(
     // of a DMA's step, or any of a DMA's waits.
     wire h_bound = tick & (dma_run ? ((dst == D_ALIGN) | (dst == D_SYNC) |
                                       (slot == 3'd7))
-                                   : (cc == c_len - 4'd1));
+                                   : (cc == c_last));
     wire [7:0] h_live = hdmaen & ~h_term;
     // Another channel waits behind the one being served.
     wire       h_more = ((h_left & ~(8'd1 << hch)) != 8'h00);

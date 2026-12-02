@@ -1145,8 +1145,8 @@ const FAULTS: &[Fault] = &[
     Fault {
         what: "CONTROL bit 4 clears ports 2 and 3, and bit 5 ports 0 and 1",
         file: "ip/audio/snes_apu/rtl/snes_apu.v",
-        from: "if (cpu_dout[4]) begin\n                    from_cpu[15:0]   <= 16'h0000;",
-        to: "if (cpu_dout[5]) begin\n                    from_cpu[15:0]   <= 16'h0000;",
+        from: "if (q_dout[4]) begin\n                    from_cpu[15:0]   <= 16'h0000;",
+        to: "if (q_dout[5]) begin\n                    from_cpu[15:0]   <= 16'h0000;",
         caught_by: check_control,
         dsp: false,
     },

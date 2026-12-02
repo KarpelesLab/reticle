@@ -2489,11 +2489,11 @@ fn snes_rom_sources() -> Option<Vec<(String, String)>> {
 /// and the last clock in which `rom_ready` may first be high, in its own
 /// clocks, on the shortest bus cycle there is: six master clocks of four
 /// clocks each (`examples/snes/rtl/snes_main.v`).
-const ROM_DEADLINE: u64 = 19;
+const ROM_DEADLINE: u64 = 18;
 
 /// The same on a bus cycle of eight master clocks, which is every ROM
 /// cycle unless a program has asked for the fast ones.
-const ROM_DEADLINE_SLOW: u64 = 27;
+const ROM_DEADLINE_SLOW: u64 = 26;
 
 /// Console clocks from one ROM read to the next when every bus cycle is
 /// the shortest: the fastest the console can ask.
