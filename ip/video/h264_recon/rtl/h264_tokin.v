@@ -549,10 +549,29 @@ module h264_tokin #(
             near = (a[32:28] == b[32:28]) && within3(dx) && within3(dy);
         end
     endfunction
-    wire        s_same = (near(p_m0, q_m0) && near(p_m1, q_m1)) ||
-                         (near(p_m0, q_m1) && near(p_m1, q_m0));
-    wire [2:0]  s_bs = (p_intra || cur_intra) ? (s_mb ? 3'd4 : 3'd3) :
-                       (p_nz || nz[q_blk]) ? 3'd2 :
+    // A segment takes two cycles, a segment a cycle: its two sides are
+    // read into registers on one and compared on the next. Reading them
+    // — the vectors' memories, the row above's and the left's registers
+    // — and the four comparisons were one cycle, 11.6 ns of 10 by the
+    // flow's estimate (3 December 2026).
+    reg         bq_v;
+    reg  [4:0]  bq_step;
+    reg         bq_mb, bq_pi, bq_nz;
+    reg  [32:0] bq_p0, bq_p1, bq_q0, bq_q1;
+    always @(posedge clk) begin
+        bq_step <= step[4:0];
+        bq_mb   <= s_mb;
+        bq_pi   <= p_intra;
+        bq_nz   <= p_nz || nz[q_blk];
+        bq_p0   <= p_m0;
+        bq_p1   <= p_m1;
+        bq_q0   <= q_m0;
+        bq_q1   <= q_m1;
+    end
+    wire        s_same = (near(bq_p0, bq_q0) && near(bq_p1, bq_q1)) ||
+                         (near(bq_p0, bq_q1) && near(bq_p1, bq_q0));
+    wire [2:0]  s_bs = (bq_pi || cur_intra) ? (bq_mb ? 3'd4 : 3'd3) :
+                       bq_nz ? 3'd2 :
                        !s_same ? 3'd1 : 3'd0;
 
     // CurrMbAddr and its neighbours' addresses, as the tests of 6.4.9.
@@ -572,11 +591,28 @@ module h264_tokin #(
     wire [5:0] qp_dbf = (kind == K_PCM) ? 6'd0 : qp;
     wire [5:0] top_qp = t_info_q[9:4];
 
+    // What the descriptor takes of the neighbours' addresses and of
+    // Table 8-15, a cycle ahead: everything these read is settled by
+    // `MB_END` and the row above's read, 33 cycles before the descriptor
+    // is written, and changes again only as it is.
+    reg  [3:0]  avail_q;
+    reg  [1:0]  in_q;                  // {b_in, a_in}
+    reg  [35:0] qpc_q;
+    reg  [5:0]  qpcb_q, qpcr_q;
+    always @(posedge clk) begin
+        avail_q <= {av_d, av_c, av_b, av_a};
+        in_q    <= {b_in, a_in};
+        qpc_q   <= {qpc(top_qp, cqp_off2), qpc(l_qp, cqp_off2), qpc(qp_dbf, cqp_off2),
+                    qpc(top_qp, cqp_off), qpc(l_qp, cqp_off), qpc(qp_dbf, cqp_off)};
+        qpcb_q  <= qpc(qp, cqp_off);
+        qpcr_q  <= qpc(qp, cqp_off2);
+    end
+
     integer i;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            st <= S_TOK; in_mb <= 1'b0; step <= 6'd0;
+            st <= S_TOK; in_mb <= 1'b0; step <= 6'd0; bq_v <= 1'b0;
             a_cnt <= 3'd0;
             w_mbs <= 7'd1; h_mbs <= 7'd1; first_mb <= 13'd0; cip <= 1'b0; idc <= 2'd0;
             off_a <= 5'sd0; off_b <= 5'sd0; cqp_off <= 5'sd0; cqp_off2 <= 5'sd0; frame <= 4'd0;
@@ -613,6 +649,10 @@ module h264_tokin #(
             scl_clr <= 1'b0;
             scl_we  <= 1'b0;
             tmv_we <= 1'b0;
+
+            // The segment read last cycle, compared now.
+            bq_v <= (st == S_BS) && !step[5];
+            if (bq_v) bs[3 * bq_step +: 3] <= s_bs;
 
             case (st)
                 S_TOK: if (take) begin
@@ -819,10 +859,11 @@ module h264_tokin #(
                     end
                 end
 
+                // Thirty-two segments read, and one cycle more for the
+                // last to be compared.
                 S_BS: begin
-                    bs[3 * step[4:0] +: 3] <= s_bs;
                     step <= step + 6'd1;
-                    if (step == 6'd31) begin
+                    if (step == 6'd32) begin
                         st   <= S_DESC;
                         step <= 6'd0;
                     end
@@ -836,26 +877,23 @@ module h264_tokin #(
                         d_idx      <= a_cnt;
                         d_kind     <= kind;
                         d_qp_y     <= qp;
-                        d_qp_cb    <= qpc(qp, cqp_off);
-                        d_qp_cr    <= qpc(qp, cqp_off2);
+                        d_qp_cb    <= qpcb_q;
+                        d_qp_cr    <= qpcr_q;
                         d_mb_x     <= mb_x;
                         d_i16_mode <= i16_mode;
                         d_c_mode   <= c_mode;
                         d_i4_modes <= i4_modes;
-                        d_avail    <= {av_d, av_c, av_b, av_a};
+                        d_avail    <= avail_q;
                         d_mb_y     <= mb_y;
                         d_last_col <= (mb_x + 7'd1 == w_mbs);
                         d_last_row <= (mb_y + 7'd1 == h_mbs);
                         d_frame    <= frame;
                         d_filt     <= {idc != 2'd1,
-                                       (mb_y != 7'd0) && (idc != 2'd1) && !(idc == 2'd2 && !b_in),
-                                       (mb_x != 7'd0) && (idc != 2'd1) && !(idc == 2'd2 && !a_in)};
+                                       (mb_y != 7'd0) && (idc != 2'd1) && !(idc == 2'd2 && !in_q[1]),
+                                       (mb_x != 7'd0) && (idc != 2'd1) && !(idc == 2'd2 && !in_q[0])};
                         d_t8x8     <= t8x8;
                         d_bs       <= bs;
-                        d_qps      <= {qpc(top_qp, cqp_off2), qpc(l_qp, cqp_off2),
-                                       qpc(qp_dbf, cqp_off2),
-                                       qpc(top_qp, cqp_off), qpc(l_qp, cqp_off), qpc(qp_dbf, cqp_off),
-                                       top_qp, l_qp, qp_dbf};
+                        d_qps      <= {qpc_q, top_qp, l_qp, qp_dbf};
                         d_off_a    <= off_a;
                         d_off_b    <= off_b;
                         // The row above's entries for this column become

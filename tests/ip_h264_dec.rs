@@ -1543,7 +1543,7 @@ fn fault_boundary_strength_not_across_lists() {
         "craft_b_direct",
         (
             "h264_tokin.v",
-            "(near(p_m0, q_m1) && near(p_m1, q_m0));",
+            "(near(bq_p0, bq_q1) && near(bq_p1, bq_q0));",
             "1'b0;",
         ),
     );
@@ -1635,8 +1635,8 @@ fn fault_boundary_strength_from_list_0_alone() {
         "b_cavlc_64x48",
         (
             "h264_tokin.v",
-            "wire        s_same = (near(p_m0, q_m0) && near(p_m1, q_m1)) ||",
-            "wire        s_same = near(p_m0, q_m0) || 1'b0 &&",
+            "wire        s_same = (near(bq_p0, bq_q0) && near(bq_p1, bq_q1)) ||",
+            "wire        s_same = near(bq_p0, bq_q0) || 1'b0 &&",
         ),
     );
 }
