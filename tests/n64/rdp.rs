@@ -1260,21 +1260,6 @@ impl Rdp {
         if if aa { cvg == 0 } else { !first } {
             return;
         }
-        // The combiner is not asked when nothing takes its output, so
-        // that what it lacks is reported only when it mattered.
-        let p_select = (self.other_modes >> 30 & 3) as u32;
-        let combined = if p_select == 0 || self.mode(0) {
-            self.combiner()
-        } else {
-            [0; 4]
-        };
-        if self.mode(0) {
-            if self.mode(1) {
-                self.lacks("alpha compare against a random threshold");
-            } else if combined[3] < self.blend[3] {
-                return;
-            }
-        }
         if self.mode(4) || self.mode(5) {
             self.lacks("the Z-buffer");
         }
@@ -1306,19 +1291,65 @@ impl Rdp {
             }
         };
         let overflow = cvg + mem_cvg >= 8;
-        let blend = self.mode(14) || (aa && !overflow);
-        if blend {
-            self.lacks("blending");
+        let force = self.mode(14);
+        let blend = force || (aa && !overflow);
+        // The combiner is not asked when nothing takes its output, so
+        // that what it lacks is reported only when it mattered.
+        let p_select = (self.other_modes >> 30 & 3) as u32;
+        let blender_takes_it =
+            blend && (self.other_modes >> 26 & 3 == 0 || self.other_modes >> 22 & 3 == 0);
+        let combined = if p_select == 0 || self.mode(0) || blender_takes_it {
+            self.combiner()
+        } else {
+            [0; 4]
+        };
+        if self.mode(0) {
+            if self.mode(1) {
+                self.lacks("alpha compare against a random threshold");
+            } else if combined[3] < self.blend[3] {
+                return;
+            }
         }
         if (self.other_modes >> 38 & 3) != 3 {
             self.lacks("dither");
         }
-        let rgb = match p_select {
+        let (blend_colour, fog) = (self.blend, self.fog);
+        let colour = |sel: u32| match sel {
             0 => [combined[0], combined[1], combined[2]],
             1 => mem,
-            2 => [self.blend[0], self.blend[1], self.blend[2]],
-            _ => [self.fog[0], self.fog[1], self.fog[2]],
+            2 => [blend_colour[0], blend_colour[1], blend_colour[2]],
+            _ => [fog[0], fog[1], fog[2]],
         };
+        let mut rgb = colour(p_select);
+        if blend {
+            // The blender: P · A + M · B, the two factors five bits
+            // `[W: Pipeline, Blender]`. `[R]`: B counts one more than its
+            // five bits say, so that A and "1 − A" add up to a whole; and
+            // the sum loses five bits. Forced, there is no division.
+            let a = match (self.other_modes >> 26 & 3) as u32 {
+                0 => u32::from(combined[3]),
+                1 => u32::from(self.fog[3]),
+                2 => {
+                    self.lacks("shade");
+                    0
+                }
+                _ => 0,
+            } >> 3;
+            let b = match (self.other_modes >> 18 & 3) as u32 {
+                0 => !a & 31,
+                1 => mem_cvg << 2,
+                2 => 31,
+                _ => 0,
+            };
+            if force {
+                let m = colour((self.other_modes >> 22 & 3) as u32);
+                for ch in 0..3 {
+                    rgb[ch] = ((u32::from(rgb[ch]) * a + u32::from(m[ch]) * (b + 1)) >> 5) as u8;
+                }
+            } else {
+                self.lacks("blending an edge without force_blend, which divides");
+            }
+        }
         let out_cvg = match (self.other_modes >> 8 & 3) as u32 {
             0 if !blend => cvg.wrapping_sub(1) & 7,
             0 => (cvg + mem_cvg).min(7),

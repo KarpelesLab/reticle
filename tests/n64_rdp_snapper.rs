@@ -34,7 +34,10 @@
     clippy::cast_possible_wrap,
     clippy::cast_lossless,
     clippy::cast_precision_loss,
-    clippy::needless_range_loop
+    clippy::needless_range_loop,
+    // The ROM's constants, with every figure its source gives them.
+    clippy::excessive_precision,
+    clippy::approx_constant
 )]
 
 mod n64;
@@ -141,6 +144,8 @@ struct Surface {
     mem: Mem,
     width: u32,
     height: u32,
+    /// Bytes a pixel: 4, or 2 for the one group that draws to RGBA16.
+    bpp: u32,
 }
 
 fn op(n: u64) -> u64 {
@@ -167,6 +172,10 @@ impl Surface {
     /// scissor of (0, 0, w − 1, h − 1), fill mode and a fill colour of
     /// zero `[snapper64: renderer/rdp.h, attach]`.
     fn new(width: u32, height: u32, clear: u32) -> Surface {
+        Surface::sized(width, height, clear, 4)
+    }
+
+    fn sized(width: u32, height: u32, clear: u32, bpp: u32) -> Surface {
         let mut s = Surface {
             rdp: Rdp::new(),
             mem: Mem {
@@ -174,11 +183,12 @@ impl Surface {
             },
             width,
             height,
+            bpp,
         };
         s.clear(clear);
         s.run(&[
             op(0x27),
-            op(0x3F) | 3 << 51 | u64::from(width - 1) << 32 | u64::from(FB),
+            op(0x3F) | u64::from(bpp / 2 + 1) << 51 | u64::from(width - 1) << 32 | u64::from(FB),
             set_scissor(0.0, 0.0, (width - 1) as f32, (height - 1) as f32),
             op(0x2F) | 3 << 52,
             op(0x37),
@@ -187,7 +197,7 @@ impl Surface {
     }
 
     fn clear(&mut self, value: u32) {
-        for i in 0..self.width * self.height {
+        for i in 0..self.width * self.height * self.bpp / 4 {
             let at = (FB + 4 * i) as usize;
             self.mem.ram[at..at + 4].copy_from_slice(&value.to_be_bytes());
         }
@@ -205,12 +215,7 @@ impl Surface {
     }
 
     fn bytes(&self) -> &[u8] {
-        &self.mem.ram[FB as usize..(FB + 4 * self.width * self.height) as usize]
-    }
-
-    fn pixel(&self, x: u32, y: u32) -> u32 {
-        let at = (4 * (y * self.width + x)) as usize;
-        u32::from_be_bytes(self.bytes()[at..at + 4].try_into().expect("four bytes"))
+        &self.mem.ram[FB as usize..(FB + self.bpp * self.width * self.height) as usize]
     }
 }
 
@@ -229,12 +234,24 @@ struct Tally {
 impl Tally {
     /// Compares a surface with its dump and counts.
     fn compare(&mut self, dir: &std::path::Path, group: &str, test: &str, n: u32, s: &Surface) {
+        self.compare_bytes(dir, group, test, n, s.bytes(), s.width);
+    }
+
+    /// The same for an RGBA32 picture that is not a surface as drawn.
+    fn compare_bytes(
+        &mut self,
+        dir: &std::path::Path,
+        group: &str,
+        test: &str,
+        n: u32,
+        got: &[u8],
+        width: u32,
+    ) {
         let Some(want) = dump(dir, group, test, n) else {
             self.missing += 1;
             return;
         };
         self.pictures += 1;
-        let got = s.bytes();
         assert_eq!(got.len(), want.len(), "{group} / {test}: the dump's size");
         if got == &want[..] {
             self.matching += 1;
@@ -257,9 +274,13 @@ impl Tally {
                 );
                 text += &format!(
                     " ({}, {}) is {:08X}, the console's {:08X};",
-                    i % s.width,
-                    i / s.width,
-                    s.pixel(i % s.width, i / s.width),
+                    i % width,
+                    i / width,
+                    u32::from_be_bytes(
+                        got[4 * i as usize..4 * i as usize + 4]
+                            .try_into()
+                            .expect("four")
+                    ),
                     w
                 );
             }
@@ -399,7 +420,8 @@ fn combiner1(a: u64, b: u64, c: u64, d: u64) -> u64 {
 /// rule broken): sublines above YH (YH is whole here), the slope's
 /// dropped low bit, crossed edges, the scissor's two rejections. And the
 /// major edge is upright in every picture and YM is YH, so a slanted
-/// left edge and a change of edge part-way down are not in it.
+/// left edge and a change of edge part-way down are not in it; they are
+/// in `triangle_shapes_and_coverage`.
 #[test]
 #[ignore = "needs snapper64's dumps: tools/n64_snapper64_fetch.sh"]
 fn rect_tri_slopes() {
@@ -515,11 +537,22 @@ impl Rng {
 ///
 /// The model draws a fill-mode triangle as it draws a rectangle: every
 /// pixel between a line's bounds. This counts how far that is from the
-/// console: **none of the 2 055 pictures match.** The console's spans
-/// begin and end on other pixels than the model's and their end pixels
-/// are written in part — single bytes of a pixel — which is the wiki's
-/// "not understood". Nothing is fixed here; the count is pinned so that
-/// it is seen when it moves.
+/// console: **none of the 2 055 pictures match.**
+///
+/// What was seen in the dumps, in a bounded look that did not end in a
+/// rule. With the major edge on the right the part writes a line from
+/// its right end downwards in 64-bit words, and the bytes written in the
+/// two end words are not the line's own: on the simplest pictures the
+/// word holding the right end has only its bytes from the right pixel's
+/// last byte on, and the word holding the left end has its bytes up to
+/// the left pixel's first — five bytes when that pixel is the word's
+/// second, but the whole word when it is the first. A rule built from
+/// that ("the two end masks exchanged") made the first picture differ by
+/// 3 pixels instead of 12 and left the total where it was, 1.45 million
+/// pixels: over all pictures the end words come in at least five
+/// patterns for one parity of the ends, so something else — the edges'
+/// positions on the other sublines, most likely — decides. That rule was
+/// taken out again. The count is pinned so that it is seen when it moves.
 #[test]
 #[ignore = "needs snapper64's dumps: tools/n64_snapper64_fetch.sh"]
 fn fill_mode_triangles() {
@@ -582,4 +615,170 @@ fn fill_mode_triangles() {
     }
     tally.report(group);
     assert_eq!((tally.matching, tally.pictures), (0, 7));
+}
+
+/// "RAM 9th Bit - RDP->CPU": a triangle with three slanted edges drawn
+/// white in 1-cycle mode without anti-aliasing **to a 16-bit image**, at
+/// 32 sub-pixel offsets; then the ninth bits of that image read out
+/// through the RDRAM test mode. Two pictures a test: the image widened
+/// to RGBA32, and the three coverage bits of each pixel — the ROM takes
+/// the upper byte's ninth bit as the highest, the lower byte's next and
+/// the pixel's own lowest bit last — as one of eight colours.
+///
+/// What it holds: a 16-bit pixel as written, its coverage in the ninth
+/// bits, and — the first console pictures with them — a slanted major
+/// edge, a minor edge that changes part-way down, and a YH that is not
+/// on a whole line. **All 64 are the console's**, as first run; with the
+/// ninth bits left zero none of the 32 coverage pictures is, and with
+/// any coverage drawing a pixel none of the 64.
+#[test]
+#[ignore = "needs snapper64's dumps: tools/n64_snapper64_fetch.sh"]
+fn ninth_bit_written_by_the_rdp() {
+    const PALETTE: [u32; 8] = [
+        0x2828_28FF,
+        0xD417_17FF,
+        0xDE70_16FF,
+        0xDEDB_16FF,
+        0x3CCF_25FF,
+        0x46DB_C5FF,
+        0x2541_CFFF,
+        0x9F25_CFFF,
+    ];
+    let Some(dir) = dumps() else { return };
+    let group = "RAM 9th Bit - RDP->CPU";
+    let (mut image, mut bits) = (Tally::default(), Tally::default());
+    for i in 0..32 {
+        let test = format!("RDP write - CPU read | {i}");
+        let mut s = Surface::sized(64, 64, 0, 2);
+        let offset = i as f32 * 0.03f32;
+        let v = [[30.0f32, 0.0], [60.0, 33.0], [0.0, 50.0]]
+            .map(|[x, y]| [x + (1.0 + offset), y + (1.0 + offset)]);
+        let mut list = vec![ONE_CYCLE_PLAIN, op(0x3C) | combiner1(8, 8, 16, 6)];
+        list.extend(triangle_write(&triangle_gen(v)));
+        s.run(&list);
+        let (mut wide, mut cvg) = (Vec::new(), Vec::new());
+        for p in 0..64 * 64u32 {
+            let at = FB + 2 * p;
+            let w = u32::from(s.mem.ram[at as usize]) << 8 | u32::from(s.mem.ram[at as usize + 1]);
+            // `color_from_packed16` then `color_to_packed32` [libdragon].
+            let c = |v: u32| (v & 31) << 3 | (v & 31) >> 2;
+            let rgba = c(w >> 11) << 24 | c(w >> 6) << 16 | c(w >> 1) << 8 | ((w & 1) * 0xFF);
+            wide.extend(rgba.to_be_bytes());
+            let three =
+                u32::from(s.rdp.ninth(at)) << 2 | u32::from(s.rdp.ninth(at + 1)) << 1 | (w & 1);
+            // The ROM leaves the last row of this picture as cleared.
+            let colour = if p < 64 * 63 {
+                PALETTE[three as usize]
+            } else {
+                0
+            };
+            cvg.extend(colour.to_be_bytes());
+        }
+        image.compare_bytes(&dir, group, &test, 1, &wide, 64);
+        bits.compare_bytes(&dir, group, &test, 2, &cvg, 64);
+    }
+    image.report("RAM 9th Bit, the image");
+    bits.report("RAM 9th Bit, the coverage bits");
+    assert_eq!((image.matching, image.pictures), (32, 32));
+    assert_eq!((bits.matching, bits.pictures), (32, 32));
+}
+
+/// `Math::sinf` `[snapper64: utils/vecMath.cpp]`, which is libdragon's
+/// polynomial copied there so that it cannot change, in single precision
+/// in the order written.
+fn sinf(angle: f32) -> f32 {
+    const PI: f32 = 3.141_592_653_59;
+    let two_pi = 2.0 * PI;
+    let a = angle + PI;
+    // `fm_fmodf`: x − trunc(x · (1 / y)) · y.
+    let mut x = (a - ((a * (1.0 / two_pi)) as i32 as f32) * two_pi) - PI;
+    let pi_hi = 3.141_592_74e+00_f32;
+    let pi_lo = -8.742_277_66e-08_f32;
+    let s = x * x;
+    let mut p = 0.0f32;
+    p += 2.522_290_060_3e-6;
+    p *= s;
+    p += -1.735_052_064_7e-4;
+    p *= s;
+    p += 6.620_880_216_3e-3;
+    p *= s;
+    p += -1.013_211_682_4e-1;
+    x = x * ((x - pi_hi) - pi_lo) * ((x + pi_hi) + pi_lo) * p;
+    x
+}
+
+fn cosf(angle: f32) -> f32 {
+    sinf(angle + 3.141_592_653_59_f32 / 2.0)
+}
+
+/// `toRad` and the `_deg` literal: a product in the wider type, narrowed.
+fn rad(deg: f32) -> f32 {
+    (f64::from(deg) * 0.017_453_292_52) as f32
+}
+
+/// "RDP Tri Shape+CVG - Rotation": a triangle turned through 36 angles,
+/// with one, two or three of its corners moved round a circle through 36
+/// more — 3 888 tests — drawn twice in each picture with anti-aliasing,
+/// image read and forced blending: on the left with coverage clamped, on
+/// the right wrapped, over a surface cleared to full coverage.
+///
+/// The blender is set to blend the pixel with itself, so this is not a
+/// test of blending. It is one of **which pixels have any coverage and
+/// how much** — the right half writes each pixel's coverage less one —
+/// for triangles of every shape: slanted major edges both ways, a change
+/// of minor edge at any height, corners off the pixel grid.
+///
+/// **All 3 888 are the console's**, as first run. With a rule broken, how
+/// many still are: the minor edge never becoming XL 60, becoming it one
+/// subline late 65; the walk starting at YH instead of the top of its
+/// line 1 310; the slope keeping its low bit 2 356; the sticky bit
+/// dropped, the chequerboard inverted, wrap mode clamping, or the
+/// blender's second factor not counting one more, 0. Still all 3 888:
+/// sublines above YH counting, crossed edges drawing, a line outside the
+/// scissor kept, X keeping its low bit — so those four are not held.
+#[test]
+#[ignore = "needs snapper64's dumps: tools/n64_snapper64_fetch.sh"]
+fn triangle_shapes_and_coverage() {
+    let Some(dir) = dumps() else { return };
+    let group = "RDP Tri Shape+CVG - Rotation";
+    let mut tally = Tally::default();
+    let circle = |angle: f32, radius: f32, c: [f32; 2]| {
+        [c[0] + cosf(angle) * radius, c[1] + sinf(angle) * radius]
+    };
+    let aa_clamp = ONE_CYCLE_PLAIN | 1 << 3 | 1 << 6 | 1 << 14;
+    for moved in 0..3 {
+        for angle in (0..360).step_by(10) {
+            for turn in (0..360).step_by(10) {
+                let test = format!("Tri {angle}deg | V:{moved} | R:{turn}");
+                let mut s = Surface::new(256, 128, 0xFF);
+                let centre = [64.0f32, 64.0];
+                let base = rad(angle as f32);
+                let mut left = [0.0f32, 120.0, 240.0].map(|k| {
+                    circle(
+                        base + (f64::from(k) * 0.017_453_292_52) as f32,
+                        48.0,
+                        centre,
+                    )
+                });
+                for i in 0..=moved {
+                    let d = circle(rad((turn * (i as i32 + 1)) as f32), 20.0, [0.0, 0.0]);
+                    left[i][0] += d[0];
+                    left[i][1] += d[1];
+                }
+                let right = left.map(|[x, y]| [x + 128.0, y]);
+                let mut list = vec![
+                    op(0x3C) | combiner1(8, 8, 16, 3),
+                    op(0x3A) | 0xFFAA_33FF,
+                    aa_clamp,
+                ];
+                list.extend(triangle_write(&triangle_gen(left)));
+                list.extend([op(0x27), op(0x3A) | 0xFFAA_33FF, aa_clamp | 1 << 8]);
+                list.extend(triangle_write(&triangle_gen(right)));
+                s.run(&list);
+                tally.compare(&dir, group, &test, 1, &s);
+            }
+        }
+    }
+    tally.report(group);
+    assert_eq!((tally.matching, tally.pictures), (3888, 3888));
 }

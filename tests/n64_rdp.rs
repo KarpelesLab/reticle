@@ -32,7 +32,7 @@
 //! | `coverage_is_counted_on_the_chequerboard` | a rectangle at quarter-pixel positions with anti-aliasing: the coverage written for edge and corner pixels | the sample pattern being the part's; it is `[R]` |
 //! | `the_small_print_of_the_edge_walker` | six rules that no other test noticed when broken: the sticky bit below a quarter pixel, the slope's dropped bit, edges crossed inside a pixel, a line wholly left or right of the scissor, and clamp mode's coverage less one | that any of the six is the part's: all are `[R]`, the last also the ROM's placeholder table |
 //! | `the_combiner_computes_and_clamps` | (A − B) · C + D over the register inputs, both cycles' selects, and the wiki's clamp of 256–383 and 384–511 | the rounding, which is `[R]` |
-//! | `what_is_not_built_says_so` | a primitive needing shade, texture, Z, blending or dither is reported in `unimplemented`, and the plain ones report nothing | — |
+//! | `what_is_not_built_says_so` | a primitive needing shade, texture, Z or dither is reported in `unimplemented`, and the plain ones report nothing | — |
 
 // A test of a pixel model is indices, coordinates and fields of words.
 #![allow(
@@ -1311,7 +1311,10 @@ fn what_is_not_built_says_so() {
         ["texture in 1-cycle and 2-cycle mode"]
     );
     assert_eq!(lacks(plain | 1 << 4, PRIM_ONLY, 0x09), ["the Z-buffer"]);
-    assert_eq!(lacks(plain | 1 << 14, PRIM_ONLY, 0x08), ["blending"]);
+    // Forced blending is built; an edge blended without it divides, and
+    // that is not: anti-aliasing, image read, and a pixel partly covered
+    // over memory that is not full.
+    assert!(lacks(plain | 1 << 14, PRIM_ONLY, 0x08).is_empty());
     assert_eq!(lacks(plain, [7, 8, 16, 7, 7, 7, 7, 7], 0x08), ["noise"]);
     assert_eq!(
         lacks(plain | CYCLE_COPY, PRIM_ONLY, 0x08),
