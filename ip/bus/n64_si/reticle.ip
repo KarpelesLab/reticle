@@ -1,0 +1,47 @@
+# n64_si: the Nintendo 64's Serial Interface and what software sees
+# through it: the PIF's 64 bytes of RAM, its command byte, the joybus
+# frame executed when the RAM is read back, and one standard controller
+# whose buttons and stick are plain wires. There is no serial line and
+# no one-wire bus here; README.md says what that leaves out.
+name n64_si
+version 0.1.0
+license MIT
+description "Nintendo 64 Serial Interface with the PIF's RAM and command byte, 64-byte DMA each way, joybus frames with their escapes and error bits, and one standard controller on channel 0 from plain wires"
+
+top n64_si
+target xc7
+
+source rtl/n64_si.v
+
+port clk in
+port rst_n in
+port reg_req in
+port reg_we in
+port reg_addr in 18
+port reg_wdata in 32
+port reg_ready out
+port reg_rdata out 32
+port irq out
+port pif_req in
+port pif_we in
+port pif_addr in 4
+port pif_wdata in 32
+port pif_ready out
+port pif_rdata out 32
+port rom_lock out
+port cmd_valid out
+port cmd_ready in
+port cmd_we out
+port cmd_addr out 22
+port cmd_len out 4
+port wr_valid out
+port wr_ready in
+port wr_data out 18
+port wr_be out 2
+port rd_valid in
+port rd_data in 18
+port rd_last in
+port pad_present in
+port pad_buttons in 16
+port pad_x in 8
+port pad_y in 8

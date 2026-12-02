@@ -1,0 +1,478 @@
+// n64_si — the Nintendo 64's Serial Interface with what is on the far
+// end of it: the PIF's 64 bytes of RAM, its command byte, the joybus
+// frame it executes, and one standard controller.
+//
+// What it does
+//   Written from the n64brew wiki's "Serial Interface", "PIF-NUS" and
+//   "Joybus Protocol" pages; README.md says which sentence each
+//   behaviour is. On a console the SI is a serial link to another chip,
+//   the PIF, which talks to controllers over one wire each. Neither
+//   wire is here. What software can see of them is: the SI's registers,
+//   the PIF's RAM, what the PIF does with the last byte of it, and the
+//   bytes a controller answers with. That is what this is.
+//
+//   The registers, on the register port of docs/n64.md §3.2 at
+//   0480_0000:
+//
+//     00  SI_DRAM_ADDR     24 bits
+//     04  SI_PIF_AD_RD64B  a write copies PIF RAM to RDRAM, after the
+//                          joybus frame in it has been executed
+//     10  SI_PIF_AD_WR64B  a write copies 64 bytes of RDRAM to PIF RAM
+//     18  SI_STATUS        read: DMA busy (0), DMA error (3), interrupt
+//                          (12). Any write clears the interrupt
+//
+//   The interrupt, `irq`, is raised when either copy ends and when a
+//   direct write of PIF RAM ends.
+//
+//   PIF RAM, on the `pif_*` port: the sixteen words the processor sees
+//   at 1FC0_07C0, big-endian, read and written a word at a time.
+//
+//   The command byte, the RAM's last. After every write of the RAM,
+//   by either route, its bits are acted on and cleared as the PIF does:
+//
+//     01  the RAM holds a joybus frame: remembered, and cleared
+//     08  the boot is over: cleared, once; after that it is a flag of
+//         the frame and left alone
+//     10  lock the PIF ROM: `rom_lock` rises and stays; cleared
+//     20  a checksum is offered: cleared, and 80 set to say it was taken
+//     40  check it: cleared; there is no CIC to disagree
+//
+//   The joybus frame, executed each time PIF RAM is copied to RDRAM
+//   once a frame has been announced: handshakes `TX RX tt.. rr..` for
+//   channels 0 to 4 with the escape bytes 00 (skip a channel), FD
+//   (reset it, which here is to skip it), FE (end) and FF (nothing),
+//   the skip bit of TX, and the two error bits of RX, set as the PIF
+//   sets them: 80 when nothing is on the channel, 40 when the device
+//   sent fewer bytes than were asked for.
+//
+//   One controller, on channel 0 while `pad_present` is high. It
+//   answers the three commands a standard controller has: 00 and FF
+//   with 05 00 02 (a controller, nothing in its slot), and 01 with its
+//   state, four bytes:
+//
+//     byte 0   A B Z Start, D-pad up down left right
+//     byte 1   RST 0 L R, C up down left right
+//     byte 2   the stick's X, two's complement
+//     byte 3   the stick's Y, two's complement
+//
+//   from `pad_buttons` in that order, bit 15 being A and bit 0 C-right
+//   (bits 7 and 6 are not buttons and are ignored), `pad_x` and
+//   `pad_y`. L, R and Start held together read as RST with Start clear,
+//   as the controller reports them.
+//
+// What it does not do
+//   Time. A copy takes as long as RDRAM takes, a direct write is done
+//   when it is answered, and SI_STATUS's I/O busy is never set.
+//
+//   The frame is parsed when it is executed and not when it is
+//   announced, so a frame changed afterwards without a new 01 is
+//   executed as changed. A frame is executed in channel order, not
+//   from channel 4 down; with no wire the order cannot be seen.
+//
+//   Channels 1 to 4: nothing is there, EEPROM included. Controller
+//   accessories: commands 02 and 03 are not answered. The CIC's
+//   challenge (command bit 02): left set, never answered. The reset
+//   button. SI_PIF_AD_WR4B and SI_PIF_AD_RD4B: writes are dropped. The
+//   address written to the two copy registers: the copy is always the
+//   whole of PIF RAM.
+module n64_si (
+    input  wire        clk,
+    input  wire        rst_n,
+
+    input  wire        reg_req,
+    input  wire        reg_we,
+    input  wire [19:2] reg_addr,
+    input  wire [31:0] reg_wdata,
+    output wire        reg_ready,
+    output wire [31:0] reg_rdata,
+    output wire        irq,
+
+    // PIF RAM as the processor sees it: sixteen words.
+    input  wire        pif_req,
+    input  wire        pif_we,
+    input  wire [5:2]  pif_addr,
+    input  wire [31:0] pif_wdata,
+    output wire        pif_ready,
+    output wire [31:0] pif_rdata,
+    // The PIF ROM is locked out: it reads zero from now on.
+    output wire        rom_lock,
+
+    // One port of n64_rdram: one word at a time.
+    output wire        cmd_valid,
+    input  wire        cmd_ready,
+    output wire        cmd_we,
+    output wire [21:0] cmd_addr,
+    output wire [3:0]  cmd_len,
+    output wire        wr_valid,
+    input  wire        wr_ready,
+    output wire [17:0] wr_data,
+    output wire [1:0]  wr_be,
+    input  wire        rd_valid,
+    input  wire [17:0] rd_data,
+    input  wire        rd_last,
+
+    // One controller.
+    input  wire        pad_present,
+    input  wire [15:0] pad_buttons,
+    input  wire [7:0]  pad_x,
+    input  wire [7:0]  pad_y
+);
+    localparam [4:0] S_IDLE  = 5'd0,
+                     S_PR    = 5'd1,    // direct read, a byte a cycle
+                     S_PW    = 5'd2,    // direct write, likewise
+                     S_PACK  = 5'd3,    // the direct access is answered
+                     S_CMD   = 5'd4,    // the command byte
+                     S_WC    = 5'd5,    // RDRAM -> PIF: a word's command
+                     S_WD    = 5'd6,    //   its data
+                     S_WB0   = 5'd7,    //   its upper byte into the RAM
+                     S_WB1   = 5'd8,    //   its lower byte
+                     S_JTOP  = 5'd9,    // the frame: a TX byte or an escape
+                     S_JRX   = 5'd10,   //   the RX byte
+                     S_JCMD  = 5'd11,   //   the command the device is sent
+                     S_JFLAG = 5'd12,   //   the RX byte's error bits
+                     S_JREP  = 5'd13,   //   the device's answer
+                     S_RB0   = 5'd14,   // PIF -> RDRAM: a word's upper byte
+                     S_RB1   = 5'd15,   //   its lower byte
+                     S_RC    = 5'd16,   //   its command
+                     S_RD    = 5'd17,   //   its data
+                     S_DONE  = 5'd18;   // a copy has ended
+
+    reg [4:0]  state;
+    reg [23:0] dram;
+    reg        irq_f;
+    reg        dma_error;
+    reg        want_rd, want_wr;   // a copy asked for
+    reg        rd_dir;             // the copy in hand is PIF -> RDRAM
+    reg        frame_set;          // a joybus frame was announced
+    reg        booting;            // 08 has not been seen yet
+    reg        rom_lock_q;
+
+    reg [5:0]  wi;                 // the word of a copy, 0 to 32
+    reg [1:0]  bk;                 // the byte of a direct access
+    reg [15:0] hold;
+    reg [31:0] word;
+    reg        pack;
+
+    // The frame.
+    reg [6:0]  ji;                 // the byte being looked at, 0 to 64
+    reg [2:0]  ch;                 // the channel, 0 to 5
+    reg [5:0]  tx, rx;
+    reg        skip;
+    reg [5:0]  rxpos;              // where the RX byte is
+    reg [7:0]  cmdb;               // the command sent
+    reg [2:0]  rk;                 // the byte of the answer
+    reg [31:0] pad_q;              // the controller's state, as sent
+
+    reg [7:0]  ram [0:63];
+    reg [5:0]  ptr;
+    reg        ram_we;
+    reg [7:0]  ram_d;
+    wire [7:0] rq = ram[ptr];
+
+    always @(posedge clk) begin
+        if (ram_we)
+            ram[ptr] <= ram_d;
+    end
+
+    // ------------------------------------------------------------------
+    // The controller
+    // ------------------------------------------------------------------
+    wire       rst_combo = pad_buttons[5] && pad_buttons[4] && pad_buttons[12];
+    wire [31:0] pad_now  = {pad_buttons[15:13], pad_buttons[12] && !rst_combo,
+                            pad_buttons[11:8],
+                            rst_combo, 1'b0, pad_buttons[5:0],
+                            pad_x, pad_y};
+    wire       present   = (ch == 3'd0) && pad_present;
+    wire       is_info   = (cmdb == 8'h00) || (cmdb == 8'hFF);
+    wire       is_state  = (cmdb == 8'h01);
+    // How many bytes the device answers with.
+    wire [2:0] rlen      = (!present || tx == 6'd0) ? 3'd0
+                         : is_info ? 3'd3 : is_state ? 3'd4 : 3'd0;
+    wire       short     = present && (rx > {3'd0, rlen});
+    wire [2:0] give      = (rx > {3'd0, rlen}) ? rlen : rx[2:0];
+    wire [7:0] info_byte = (rk == 3'd0) ? 8'h05 : (rk == 3'd1) ? 8'h00 : 8'h02;
+    wire [7:0] state_byte = (rk == 3'd0) ? pad_q[31:24]
+                          : (rk == 3'd1) ? pad_q[23:16]
+                          : (rk == 3'd2) ? pad_q[15:8] : pad_q[7:0];
+
+    // Whether the handshake whose RX byte is being read fits the RAM.
+    wire [7:0] hs_end    = {1'b0, ji} + 8'd1 + {2'd0, tx} + {2'd0, rq[5:0]};
+    wire       hs_fits   = (hs_end <= 8'd64);
+    wire [6:0] hs_next   = {1'b0, rxpos} + 7'd1 + {1'b0, tx} + {1'b0, rx};
+
+    // ------------------------------------------------------------------
+    // The command byte
+    // ------------------------------------------------------------------
+    reg [7:0] cb;
+    always @* begin
+        cb = rq;
+        if (rq[0]) cb[0] = 1'b0;
+        if (booting) begin
+            if (rq[4]) cb[4] = 1'b0;
+            if (rq[5]) begin cb[5] = 1'b0; cb[7] = 1'b1; end
+            if (rq[6]) cb[6] = 1'b0;
+            if (rq[3]) cb[3] = 1'b0;
+        end
+    end
+
+    // ------------------------------------------------------------------
+    // The RAM's address, by state; and what is written there. They are
+    // two blocks because the data may depend on what the RAM holds at
+    // that address and the address may not.
+    // ------------------------------------------------------------------
+    always @* begin
+        case (state)
+            S_PR, S_PW:    ptr = {pif_addr, bk};
+            S_WB0, S_RB0:  ptr = {wi[4:0], 1'b0};
+            S_WB1, S_RB1:  ptr = {wi[4:0], 1'b1};
+            S_JTOP, S_JRX: ptr = ji[5:0];
+            S_JCMD:        ptr = rxpos + 6'd1;
+            S_JFLAG:       ptr = rxpos;
+            S_JREP:        ptr = rxpos + 6'd1 + tx + {3'd0, rk};
+            default:       ptr = 6'd63;
+        endcase
+    end
+
+    always @* begin
+        ram_we = 1'b0;
+        ram_d  = 8'd0;
+        case (state)
+            S_PW: begin
+                ram_we = 1'b1;
+                ram_d  = (bk == 2'd0) ? pif_wdata[31:24]
+                       : (bk == 2'd1) ? pif_wdata[23:16]
+                       : (bk == 2'd2) ? pif_wdata[15:8] : pif_wdata[7:0];
+            end
+            S_CMD: begin
+                ram_we = 1'b1;
+                ram_d  = cb;
+            end
+            S_WB0: begin
+                ram_we = 1'b1;
+                ram_d  = hold[15:8];
+            end
+            S_WB1: begin
+                ram_we = 1'b1;
+                ram_d  = hold[7:0];
+            end
+            S_JFLAG: begin
+                ram_we = 1'b1;
+                ram_d  = {!present, short, rx};
+            end
+            S_JREP: begin
+                ram_we = (rk < give);
+                ram_d  = is_info ? info_byte : state_byte;
+            end
+            default: ;
+        endcase
+    end
+
+    // ------------------------------------------------------------------
+    // The ports
+    // ------------------------------------------------------------------
+    reg        ack;
+    reg [31:0] rdata;
+    wire       go  = reg_req && !ack;
+    wire [3:0] num = reg_addr[5:2];
+    wire       dma_busy = want_rd || want_wr ||
+                          (state >= S_WC && state != S_IDLE && state != S_CMD);
+
+    assign reg_ready = ack;
+    assign reg_rdata = rdata;
+    assign irq       = irq_f;
+    assign pif_ready = pack;
+    assign pif_rdata = word;
+    assign rom_lock  = rom_lock_q;
+
+    assign cmd_valid = (state == S_WC) || (state == S_RC);
+    assign cmd_we    = (state == S_RC);
+    assign cmd_addr  = dram[22:1] + {16'd0, wi};
+    assign cmd_len   = 4'd0;
+    assign wr_valid  = (state == S_RD);
+    assign wr_data   = {2'b00, hold};
+    assign wr_be     = 2'b11;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state <= S_IDLE; dram <= 24'd0; irq_f <= 1'b0; dma_error <= 1'b0;
+            want_rd <= 1'b0; want_wr <= 1'b0; rd_dir <= 1'b0;
+            frame_set <= 1'b0; booting <= 1'b1; rom_lock_q <= 1'b0;
+            wi <= 6'd0; bk <= 2'd0; hold <= 16'd0; word <= 32'd0; pack <= 1'b0;
+            ji <= 7'd0; ch <= 3'd0; tx <= 6'd0; rx <= 6'd0; skip <= 1'b0;
+            rxpos <= 6'd0; cmdb <= 8'd0; rk <= 3'd0; pad_q <= 32'd0;
+            ack <= 1'b0; rdata <= 32'd0;
+        end else begin
+            ack  <= go;
+            pack <= 1'b0;
+
+            if (go && !reg_we) begin
+                case (num)
+                    4'd0: rdata <= {8'd0, dram};
+                    4'd6: rdata <= {19'd0, irq_f, 8'd0, dma_error, 2'd0, dma_busy};
+                    default: rdata <= 32'd0;
+                endcase
+            end
+            if (go && reg_we) begin
+                case (num)
+                    4'd0: if (!dma_busy) dram <= reg_wdata[23:0];
+                    4'd1: if (dma_busy) dma_error <= 1'b1; else want_rd <= 1'b1;
+                    4'd4: if (dma_busy) dma_error <= 1'b1; else want_wr <= 1'b1;
+                    4'd6: irq_f <= 1'b0;
+                    default: ;
+                endcase
+            end
+
+            case (state)
+                S_IDLE: begin
+                    bk <= 2'd0;
+                    wi <= 6'd0;
+                    if (pif_req && !pack) begin
+                        state <= pif_we ? S_PW : S_PR;
+                    end else if (want_wr) begin
+                        want_wr <= 1'b0;
+                        rd_dir  <= 1'b0;
+                        state   <= S_WC;
+                    end else if (want_rd) begin
+                        want_rd <= 1'b0;
+                        rd_dir  <= 1'b1;
+                        ji      <= 7'd0;
+                        ch      <= 3'd0;
+                        state   <= frame_set ? S_JTOP : S_RB0;
+                    end
+                end
+
+                // ------------------------------------------------------
+                // The processor's own access
+                // ------------------------------------------------------
+                S_PR: begin
+                    word <= {word[23:0], rq};
+                    bk   <= bk + 2'd1;
+                    if (bk == 2'd3) begin
+                        pack  <= 1'b1;
+                        state <= S_PACK;
+                    end
+                end
+                S_PW: begin
+                    bk <= bk + 2'd1;
+                    if (bk == 2'd3) begin
+                        pack  <= 1'b1;
+                        irq_f <= 1'b1;
+                        state <= S_CMD;
+                    end
+                end
+                S_PACK: state <= S_IDLE;
+
+                // ------------------------------------------------------
+                // The command byte
+                // ------------------------------------------------------
+                S_CMD: begin
+                    if (rq[0])
+                        frame_set <= 1'b1;
+                    if (booting) begin
+                        if (rq[4]) rom_lock_q <= 1'b1;
+                        if (rq[3]) booting <= 1'b0;
+                    end
+                    state <= S_IDLE;
+                end
+
+                // ------------------------------------------------------
+                // RDRAM into PIF RAM
+                // ------------------------------------------------------
+                S_WC: if (cmd_ready) state <= S_WD;
+                S_WD: begin
+                    if (rd_valid) begin
+                        hold  <= rd_data[15:0];
+                        state <= S_WB0;
+                    end
+                end
+                S_WB0: state <= S_WB1;
+                S_WB1: begin
+                    wi    <= wi + 6'd1;
+                    state <= (wi == 6'd31) ? S_DONE : S_WC;
+                end
+
+                // ------------------------------------------------------
+                // The joybus frame
+                // ------------------------------------------------------
+                S_JTOP: begin
+                    if (ch == 3'd5 || ji[6]) begin
+                        state <= S_RB0;
+                    end else if (rq == 8'hFE) begin
+                        state <= S_RB0;
+                    end else if (rq == 8'hFF) begin
+                        ji <= ji + 7'd1;
+                    end else if (rq == 8'h00 || rq == 8'hFD) begin
+                        ji <= ji + 7'd1;
+                        ch <= ch + 3'd1;
+                    end else begin
+                        tx    <= rq[5:0];
+                        skip  <= rq[7];
+                        ji    <= ji + 7'd1;
+                        state <= S_JRX;
+                    end
+                end
+                S_JRX: begin
+                    rx    <= rq[5:0];
+                    rxpos <= ji[5:0];
+                    if (ji[6] || !hs_fits)
+                        state <= S_RB0;
+                    else
+                        state <= S_JCMD;
+                end
+                S_JCMD: begin
+                    cmdb  <= rq;
+                    pad_q <= pad_now;
+                    rk    <= 3'd0;
+                    if (skip) begin
+                        ji    <= hs_next;
+                        ch    <= ch + 3'd1;
+                        state <= S_JTOP;
+                    end else begin
+                        state <= S_JFLAG;
+                    end
+                end
+                S_JFLAG: state <= S_JREP;
+                S_JREP: begin
+                    rk <= rk + 3'd1;
+                    if (rk >= give) begin
+                        ji    <= hs_next;
+                        ch    <= ch + 3'd1;
+                        state <= S_JTOP;
+                    end
+                end
+
+                // ------------------------------------------------------
+                // PIF RAM into RDRAM
+                // ------------------------------------------------------
+                S_RB0: begin
+                    hold[15:8] <= rq;
+                    state      <= S_RB1;
+                end
+                S_RB1: begin
+                    hold[7:0] <= rq;
+                    state     <= S_RC;
+                end
+                S_RC: if (cmd_ready) state <= S_RD;
+                S_RD: begin
+                    if (wr_ready) begin
+                        wi    <= wi + 6'd1;
+                        state <= (wi == 6'd31) ? S_DONE : S_RB0;
+                    end
+                end
+
+                S_DONE: begin
+                    irq_f <= 1'b1;
+                    if (rd_dir) begin
+                        // "it points to the last word in RDRAM that was
+                        // written to".
+                        dram  <= dram + 24'd60;
+                        state <= S_IDLE;
+                    end else begin
+                        state <= S_CMD;
+                    end
+                end
+                default: state <= S_IDLE;
+            endcase
+        end
+    end
+endmodule
