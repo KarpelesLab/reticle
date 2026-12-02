@@ -58,7 +58,8 @@ use reticle::ir::Design;
 
 use n64_asm::{Image, assemble};
 use n64_bench::{
-    Console, ENTRY, Setup, boot_source, boot_stub, core_design, rom_image, root, sdram_design,
+    Console, ENTRY, PRELUDE, Setup, boot_source, boot_stub, core_design, rom_image, root,
+    sdram_design,
 };
 
 /// Whether `examples/n64` is in this copy of the crate. `examples/` is
@@ -206,47 +207,6 @@ fn boot_hex_is_the_assembled_source() {
 // Programs
 // ---------------------------------------------------------------------------
 
-/// What every test program starts with: names for the registers it
-/// uses, and `print`, which sends `a1` bytes at `a0` (word aligned) to
-/// IS-Viewer the way n64-systemtest's `isviewer.rs` does — the text
-/// into the buffer a word at a time, each write after the PI's I/O busy
-/// bit has cleared, then the length.
-const PRELUDE: &str = "
-        .equ  MI_BASE,   0xA4300000
-        .equ  PI_BASE,   0xA4600000
-        .equ  RI_BASE,   0xA4700000
-        .equ  ISV_LEN,   0xB3FF0014
-        .equ  ISV_BUF,   0xB3FF0020
-
-        b     main
-        nop
-
-print:  li    t8, ISV_BUF
-        li    t9, PI_BASE
-        move  t7, a1
-print1: blez  t7, print3
-        nop
-        lw    t6, 0(a0)
-print2: lw    t5, 0x10(t9)
-        andi  t5, t5, 2
-        bnez  t5, print2
-        nop
-        sw    t6, 0(t8)
-        addiu a0, a0, 4
-        addiu t8, t8, 4
-        addiu t7, t7, -4
-        b     print1
-        nop
-print3: lw    t5, 0x10(t9)
-        andi  t5, t5, 2
-        bnez  t5, print3
-        nop
-        li    t8, ISV_LEN
-        sw    a1, 0(t8)
-        jr    ra
-        nop
-";
-
 fn program(body: &str, defines: &[(&str, u64)]) -> Image {
     let source = format!("{PRELUDE}\n{body}");
     assemble(&source, ENTRY, defines).unwrap_or_else(|e| panic!("the test program: {e}"))
@@ -337,8 +297,6 @@ fn a_program_prints_through_the_text_port() {
     assert_eq!(String::from_utf8_lossy(&held), HELLO);
     // What the stub leaves in low memory.
     assert_eq!(console.rdram_word(0x300), 1, "the television system");
-    assert_eq!(console.rdram_word(0x304), 0, "the ROM type");
-    assert_eq!(console.rdram_word(0x308), 0xB000_0000, "the ROM's base");
     assert_eq!(console.rdram_word(0x30C), 0, "the reset type");
     assert_eq!(console.rdram_word(0x318), 0x0080_0000, "the memory size");
     // It is running the program, in RDRAM, and nothing trapped.
@@ -802,6 +760,7 @@ fn the_project_resolves_and_elaborates() {
         "n64_vi",
         "n64_ai",
         "n64_si",
+        "n64_rsp",
         "n64",
     ] {
         assert!(owners.contains(&package), "nothing came from `{package}`");
@@ -832,7 +791,7 @@ fn the_project_resolves_and_elaborates() {
 /// The files `reticle fpga` is given to build the console, relative to
 /// `examples/n64`: `fpga` takes a list of files, not a project.
 #[cfg(feature = "cli")]
-const FPGA_SOURCES: [&str; 16] = [
+const FPGA_SOURCES: [&str; 20] = [
     "rtl/n64_console.v",
     "rtl/n64_core.v",
     "rtl/n64_cart.v",
@@ -841,6 +800,10 @@ const FPGA_SOURCES: [&str; 16] = [
     "../../ip/cpu/vr4300/rtl/vr4300_muldiv.v",
     "../../ip/cpu/vr4300/rtl/vr4300_fpu.v",
     "../../ip/cpu/vr4300/rtl/vr4300.v",
+    "../../ip/cpu/n64_rsp/rtl/n64_rsp_rom.v",
+    "../../ip/cpu/n64_rsp/rtl/n64_rsp_vreg.v",
+    "../../ip/cpu/n64_rsp/rtl/n64_rsp_lane.v",
+    "../../ip/cpu/n64_rsp/rtl/n64_rsp.v",
     "../../ip/memory/n64_rdram/rtl/n64_rdram.v",
     "../../ip/memory/n64_rdram/rtl/n64_rdram_cpu.v",
     "../../ip/bus/n64_mi/rtl/n64_mi.v",
@@ -923,17 +886,17 @@ fn the_console_synthesises_for_the_xc7a100t() {
         cells(&report, "RAMB36E1"),
         cells(&report, "RAMB18E1")
     );
-    // Not a budget, a tripwire: the console as it stands is under a
-    // third of the part, and the RSP and the RDP are still to come.
+    // Not a budget, a tripwire: the console as it stands is 57% of the
+    // part's tables, and the RDP is still to come.
     // README.md has the figure.
     assert!(
-        (15_000..24_000).contains(&luts),
+        (30_000..42_000).contains(&luts),
         "{luts} LUT6: the console is not the size README.md says"
     );
     assert_eq!(
         cells(&report, "DSP48E1"),
-        6,
-        "the processor's multiplier is three, its FPU's two and the VI's scale one"
+        14,
+        "the processor's multiplier is three, its FPU's two, the VI's scale one, the RSP's eight"
     );
     for file in ["n64_console.v", "n64_console.xdc", "n64_console.tcl"] {
         assert!(out.join(file).is_file(), "the flow did not write {file}");

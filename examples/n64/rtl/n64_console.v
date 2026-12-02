@@ -34,7 +34,9 @@ module n64_console #(
     // default.
     parameter VCLK_NUM         = 12170453,
     parameter VCLK_DEN         = 15625000,
-    // 1: a stub answers the RSP's and the RDP's addresses.
+    // 1: the RSP is `n64_rsp`. 0: it is left out.
+    parameter RSP              = 1,
+    // 1: a stub answers the RDP's addresses, and the RSP's without one.
     parameter RSP_STUB         = 1,
     // 1: the processor has its floating-point unit, as the console's
     // does. 0: every CP1 instruction is Coprocessor Unusable.
@@ -56,6 +58,11 @@ module n64_console #(
     // of the cartridge's CIC (3F for a 6102).
     input  wire [1:0]  tv_type,
     input  wire [7:0]  cic_seed,
+    // How the stub boots. 0: the historical way, the megabyte copied to
+    // the header's entry point and entered. 1: the cartridge's own boot
+    // code, its first 4 KiB put in DMEM and entered at A400_0040, which
+    // is how a libdragon ROM starts.
+    input  wire        boot_ipl3,
 
     // The SDRAM, as `sdram_burst` hands it to a PHY.
     output wire        sdram_cke,
@@ -129,10 +136,10 @@ module n64_console #(
         .BOOT_FILE(BOOT_FILE), .EXPANSION(EXPANSION),
         .COUNT_NUM(COUNT_NUM), .COUNT_DEN(COUNT_DEN),
         .VCLK_NUM(VCLK_NUM), .VCLK_DEN(VCLK_DEN), .RSP_STUB(RSP_STUB),
-        .FPU(FPU)
+        .FPU(FPU), .RSP(RSP)
     ) core (
         .clk(clk), .rst_n(rst_n), .hold(hold),
-        .tv_type(tv_type), .cic_seed(cic_seed),
+        .tv_type(tv_type), .cic_seed(cic_seed), .boot_ipl3(boot_ipl3),
         .s_cmd_valid(s_cmd_valid), .s_cmd_ready(s_cmd_ready),
         .s_cmd_we(s_cmd_we), .s_cmd_addr(s_cmd_addr), .s_cmd_len(s_cmd_len),
         .s_wr_valid(s_wr_valid), .s_wr_ready(s_wr_ready),

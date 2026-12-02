@@ -4,11 +4,11 @@ A console that boots a cartridge image out of SDRAM, runs it on a
 VR4300 from RDRAM, prints what the program writes to its debug port,
 scans a framebuffer the program drew out as a pixel stream, plays the
 samples it queues, and tells it what one controller's buttons are.
-**There is no RSP and no RDP**, so nothing is drawn by the machine
+The RSP is in it. **There is no RDP**, so nothing is drawn by the machine
 itself: a program draws by writing pixels. The picture is the
 unfiltered one. These are steps 3 to 5 of the plan in
-[`docs/n64.md`](../../docs/n64.md); the RSP and the RDP are steps 6
-and 7.
+[`docs/n64.md`](../../docs/n64.md) and the RSP of step 6; the RDP is
+step 7.
 
 **There is no game here and there will not be one.** Every commercial
 N64 cartridge is copyrighted. So is the boot ROM in the console's PIF
@@ -48,10 +48,12 @@ ip/bus/n64_pi           the cartridge bus: registers, direct access, DMA
 ip/video/n64_vi         the raster and the framebuffer's scan-out, unfiltered
 ip/audio/n64_ai         the audio DMA and its sample stream
 ip/bus/n64_si           the SI, PIF RAM and its command byte, a controller
+ip/cpu/n64_rsp          the RSP: its core, vector unit, two memories, registers and DMA
 ip/memory/sdram_burst   the SDRAM controller under it all
 tests/n64_asm           the assembler the stub and the test programs are written for
 tests/n64_bench         the console in simulation, with a model of the SDRAM on its pins
 tests/n64_console.rs    programs run on it
+tests/n64_lockstep.rs   the same program on it and on the executor of tests/n64, step for step
 ```
 
 ## The machine, as built
@@ -65,7 +67,8 @@ tests/n64_console.rs    programs run on it
 |---|---|
 | `0000_0000`–`03EF_FFFF` | RDRAM: 8 MiB, or 4 with `EXPANSION` 0; the rest reads zero |
 | `03F0_0000`–`03FF_FFFF` | RDRAM's own registers: answered, read zero, writes dropped |
-| `0400_0000`–`040B_FFFF`, `0410_0000`, `0420_0000` | **a stub**, where the RSP and the RDP will be: see below |
+| `0400_0000`–`040F_FFFF` | [`n64_rsp`](../../ip/cpu/n64_rsp): its two memories, its registers, its program counter |
+| `0410_0000`, `0420_0000` | **a stub**, where the RDP will be: see below |
 | `0430_0000` | [`n64_mi`](../../ip/bus/n64_mi) |
 | `0440_0000` | [`n64_vi`](../../ip/video/n64_vi) |
 | `0450_0000` | [`n64_ai`](../../ip/audio/n64_ai) |
@@ -80,16 +83,14 @@ tests/n64_console.rs    programs run on it
 **Anything else is never answered**, and the processor waits for ever,
 which is what a console does with an address its RCP does not decode.
 
-**The stub.** The RSP (its memories at `0400_0000`, its registers at
-`0404_0000` and `0408_0000`) and the RDP (`0410_0000`, `0420_0000`) are
-being built elsewhere. Until they are here their addresses are answered
-by a stub so that a program which touches them does not hang: every
-word reads zero and drops what is written, except `SP_STATUS`, which
-reads 1, halted, so that a program waiting for the RSP to stop sees
-that it has. **That is an answer with nothing behind it**: a program
-that loads the RSP's memory reads zeros back, and one that starts the
-RSP and waits for it to *do* something waits for ever. `RSP_STUB` 0
-takes the stub away, and those addresses hang again.
+**The stub.** The RDP's two sets of registers are answered by a stub so
+that a program which touches them does not hang: every word reads zero
+and what is written is dropped. The RSP reaches the same registers as
+its COP0 8 to 15, and is answered the same way. **That is an answer
+with nothing behind it**: a display list is taken and nothing is drawn,
+and a program that waits for the RDP to finish waits for ever.
+`RSP_STUB` 0 takes the stub away. `RSP` 0 leaves the RSP out, and the
+stub then answers for it too, with `SP_STATUS` reading halted.
 
 RDRAM's own registers are the one place an answer is given with nothing
 behind it. There are no Rambus devices to have them; a console's boot
@@ -155,8 +156,8 @@ The sequence, on the loader port of `n64_console`:
    in which `ld_ready` is high; that is the word written. Then the
    next, with `ld_valid` low for at least one cycle in between or
    not — either works.
-4. Drop `hold`. The boot stub runs, copies the ROM's megabyte from
-   offset `0x1000` into RDRAM and enters it.
+4. Drop `hold`. The boot stub runs and starts the ROM, one of two ways
+   by the `boot_ipl3` input ("Booting", below).
 
 How long a word takes was not measured; the ROM's reads the other way
 take about seventeen cycles each, which would make twenty megabytes a few seconds
@@ -181,6 +182,7 @@ loader.
 | `clk`, `rst_n` | 62.5 MHz, and a reset |
 | `hold` | high holds the processor and the RCP in reset and leaves the SDRAM and the loader working, as above |
 | `tv_type`, `cic_seed` | what a console's PIF knows: 0 PAL, 1 NTSC, 2 MPAL; and the cartridge's CIC seed, `3F` for the common 6102 |
+| `boot_ipl3` | how the stub starts the ROM: 1 runs the cartridge's own boot code, which is what a libdragon ROM needs; 0 copies the megabyte itself, for a ROM laid out the historical way |
 | `sdram_*`, `dq_rise`, `dq_fall`, `dly_*` | the SDRAM as `sdram_burst` hands it to a PHY — [`sdram_phy_xc7`](../../ip/memory/sdram_burst) on a 7-series part — or instantiate `n64_core` beside `sdram_burst_xc7`, which is the controller with those pins on it |
 | `sdram_ready`, `sdram_cal_ok` | the controller's `init_done` and whether calibration found a window |
 | `ld_valid`, `ld_ready`, `ld_addr[23:0]`, `ld_data[15:0]` | the loader |
@@ -234,9 +236,24 @@ initialises RDRAM, copies a megabyte of the cartridge to the address in
 its header and jumps there (the wiki's *PIF-NUS* page, "Console
 startup"). The PIF ROM and every commercial IPL3 are Nintendo's.
 
-[`sw/boot.s`](sw/boot.s) stands where the PIF ROM stands and does what
-the three stages *leave behind*, not what they do. Each thing it leaves,
-and where that was read:
+[`sw/boot.s`](sw/boot.s) stands where the PIF ROM stands, and boots one
+of two ways, chosen by the console's `boot_ipl3` input.
+
+**The cartridge's own way (`boot_ipl3` 1)** is what a console does: the
+stub does the PIF ROM's part and the cartridge's boot code does the
+rest. It puts the ROM's first 4 KiB in the RSP's data memory, the CIC
+seed in PIF RAM's bytes `26` and `27`, leaves RDRAM alone, and jumps to
+`A400_0040`. Every ROM built with libdragon carries boot code of its
+own that this machine can run.
+
+**The historical way (`boot_ipl3` 0)** is for a ROM laid out as
+cartridges were, whose boot code is Nintendo's and cannot be here: the
+stub does that code's part too. It finds the memory size by writing
+above 4 MiB, writes the three low-memory words, copies a megabyte from
+ROM offset `0x1000` to the header's entry point by PI DMA and jumps
+there.
+
+Each thing it leaves, and where that was read:
 
 | What | Value | From |
 |---|---|---|
@@ -244,49 +261,65 @@ and where that was read:
 | `RI_SELECT` | `0x14` | wiki, *RDRAM Interface*: "IPL3 configures TSEL to `0b0001` and RSEL to `0b0100`" |
 | `RI_MODE`, `RI_REFRESH` | `0x0E`, `0x0006_3634` | the same page's "normally enabled" and "usually set to" for each field — assembled from its field descriptions, not values it states whole |
 | `RI_CONFIG` | `0x40`, automatic current calibration | **chosen**: the page describes the bit and gives no usual value. Nothing here reads it |
-| `8000_0300` television system, `8000_030C` reset type, `8000_0318` memory size | from `tv_type`; 0 (cold); measured | libdragon's `boot/README.md`, which lists these three as what a ROM expecting Nintendo's IPL3 reads |
-| the memory size | 4 or 8 MiB | found by writing above 4 MiB and reading back; `RI_ERROR`'s Ack is left set on a 4 MiB console, which the wiki says is how a real one is left |
-| the copy | 1 MiB from ROM offset `0x1000` to the header's word at offset 8, by PI DMA | wiki, *ROM Header*, "Boot Address" |
-| the entry point | that word, less `0x100000` for CIC seed `78` (6103) and `0x200000` for `85` (6106) | wiki, *ROM Header* and *CIC-NUS* for the adjustment, *PIF-NUS* for the seeds |
-| `8000_0304` ROM type, `8000_0308` ROM base, `8000_0310`, `8000_0314` | 0, `B000_0000`, 0, 0 | **recalled, not cited**: no document was opened that states them |
-| `s3` ROM type, `s4` television system, `s5` reset type, `s6` CIC seed, `s7` 0, `sp` `A400_1FF0` | | **recalled, not cited** |
-| `Status` | `0x3400_0000` | **recalled, not cited**; `Cause` and `Compare` are zeroed |
-| `MI_MASK` | every interrupt masked | libdragon's `boot/README.md`: its IPL3 "Clear[s] MI_MASK before booting"; whether Nintendo's does was not found stated, and a program that wants interrupts unmasks them |
+| `MI_MASK` | every interrupt masked | libdragon's `boot/README.md`: its IPL3 "Clear[s] MI_MASK before booting"; whether Nintendo's does was not found stated |
+| `s3` ROM type, `s4` television system, `s5` reset type, `s6` CIC seed, `s7` 0, `sp` `A400_1FF0`, `Status` `0x3400_0000`; every other general register zero | | **recalled, not cited** in this stub. `docs/n64.md` section 7's table has the same values with a citation of the wiki's *Initial Program Load* page; that page was declined here as a disassembly of the PIF ROM (below), and the owner's decision is that each text keeps its own marking |
+| *the cartridge's way:* DMEM, PIF RAM `26`–`27`, the jump to `A400_0040` | the ROM's first 4 KiB; the seed | `docs/n64.md` section 7's table, and wiki, *PIF-NUS*, "Console startup" |
+| *the historical way:* `8000_0300` television system, `8000_030C` reset type, `8000_0318` memory size | from `tv_type`; 0 (cold); measured | libdragon's `boot/README.md`, which lists these three as what a ROM expecting Nintendo's IPL3 reads |
+| *the historical way:* the copy and the entry point | 1 MiB from ROM offset `0x1000` to the header's word at offset 8, less `0x100000` for CIC seed `78` (6103) and `0x200000` for `85` (6106) | wiki, *ROM Header* and *CIC-NUS*; *PIF-NUS* for the seeds |
 
-The three rows marked recalled are the weak part of the stub. They are
-what a careful program does not rely on — libdragon's own README says
-"register state at boot is undefined" after its IPL3 — and they are
-marked so that whoever finds a document for them, or a program that
-needs something else, knows these were never checked.
+**Four words the stub no longer writes.** It used to write `8000_0304`
+(ROM type), `8000_0308` (the ROM's base, `B000_0000`), `8000_0310` and
+`8000_0314` from recollection. Running in lockstep with the executor
+showed them as a difference in RDRAM: the executor, written from the
+same documents by somebody else, writes only the three words
+libdragon's README names. The documents support the executor, and the
+four are gone.
 
 **One page was opened and closed, and what was seen of it is this.** A
 search of the wiki for the state a console boots into fetched its
 *Initial Program Load* page and printed a dozen lines of it that
 matched "status" or "register" before it was recognised as an annotated
-disassembly of the PIF ROM. `docs/n64.md` asks for the state to be cited
-"from documentation, not copied from the ROM", and a disassembly is the
-ROM: the page was deleted and not read further. The lines seen were
-that ROM's writes to the RSP's, the PI's, the VI's and the AI's
+disassembly of the PIF ROM. `docs/n64.md` asked for the state to be
+cited "from documentation, not copied from the ROM", and a disassembly
+is the ROM: the page was deleted and not read further. The lines seen
+were that ROM's writes to the RSP's, the PI's, the VI's and the AI's
 registers. **One of them coincides with the stub**: the ROM writes 3 to
 `PI_STATUS`, and so does `boot.s`. That value is the register's two
 documented write bits — stop a DMA, clear the interrupt — and is what
 any initialisation of the PI writes; it is recorded here because the
-coincidence is real and the reader should know of it. Nothing else in
-the stub corresponds to anything on those lines, and the stub's
-`Status` value was not among them.
+coincidence is real and the reader should know of it.
 
 **No checksum** is computed over the cartridge, because there is no CIC
 to disagree with, and `cic_seed` is only ever compared with `78` and
 `85`.
 
-**A cartridge that carries libdragon's open-source IPL3 is not yet
-booted by its own boot code.** The stub does what Nintendo's IPL3 would
-have left, and jumps to the header's entry point. A cartridge's own
-IPL3 is run from the RSP's data memory (the wiki's *PIF-NUS* page), and
-libdragon's keeps its stack there, passes its boot flags there (its
-README) and uses the RSP's DMA (`docs/n64.md` section 7). That needs
-`n64_rsp`'s memories and DMA, which are step 6. What is in place for it
-is `RI_SELECT` reading non-zero.
+**How far a libdragon ROM gets**, measured on n64-systemtest's by
+`n64_systemtest_boots_in_lockstep`:
+
+* The stub takes **57 115 clocks** to put the 4 KiB in DMEM and reach
+  `A400_0040`.
+* The boot code then runs **129 instructions** and starts an SP DMA of
+  a megabyte into RDRAM, which is how it clears memory. After 2 600 000
+  more clocks (27 minutes of simulation on a loaded machine) the RTL
+  had retired **141** instructions of the boot code: the first megabyte
+  was done and the second under way. **All 141 agree with the
+  executor**, address, register and value, with one value given to the
+  executor: a read of `Count` at `A400_0064`, which is time and differs
+  by construction.
+* So the boot is right as far as it was taken and was not taken to its
+  end. A megabyte of SP DMA is about 2.0 million clocks here — fifteen
+  clocks for each eight bytes, through `n64_rdram`'s one transaction at
+  a time — and the boot code clears all eight: some 16 million clocks,
+  a quarter of a second on a board and about three hours of this
+  simulation. The executor does the same boot in 5 636 steps because
+  its DMA takes no time.
+* **The processor stands still while that DMA runs.** The boot code
+  runs from DMEM, and `n64_rsp` answers no read of either of its
+  memories while an SP DMA is in progress, the instruction fetch
+  included. Nothing is wrong in what is computed; whether a console's
+  processor also waits there was not found documented, and the boot
+  code is written as if it does not have to. It is reported to that
+  package's author as a question of speed.
 
 ## Text
 
@@ -305,24 +338,25 @@ ROM does, because the PI drops a write made while another is on its way.
 
 `reticle fpga <files> --top n64_console --device xc7a100t-fgg484
 --speed-grade 2 --report`, with no constraints — every port an unplaced
-pin — from this directory (the files are the sixteen
-`the_console_synthesises_for_the_xc7a100t` lists), as built with the
-processor's FPU and, with `--param FPU=0`, without:
+pin — from this directory (the files are the twenty
+`the_console_synthesises_for_the_xc7a100t` lists):
 
-| | with the FPU | without | of the XC7A100T |
-|---|---|---|---|
-| LUT6 | 19 042, 12 levels deep at most | 14 435 | 63 400 (30%, 23%) |
-| flip-flops | 5 956 | 5 498 | 126 800 |
-| CARRY4 | 816 | | |
-| MUXF7, MUXF8 | 776, 74 | | |
-| distributed RAM | 60 RAM32M, 6 RAM64M, 24 RAM64X1S | | |
-| DSP48E1 | 6 | 4 | 240 |
-| block RAM | 2 RAMB36E1 and 2 RAMB18E1: the stub, IS-Viewer's buffer, the VI's two line buffers | the same | 135 RAMB36 |
+| | used | of the XC7A100T |
+|---|---|---|
+| LUT6 | 36 453 | 63 400 (57%) |
+| flip-flops | 7 069 | 126 800 |
+| CARRY4 | 1 640 | |
+| DSP48E1 | 14 | 240 |
+| block RAM | 3 RAMB36E1 and 6 RAMB18E1 | 135 RAMB36 |
+
+Before the RSP went in it was 19 042 LUT6 and 5 956 flip-flops, and
+without the processor's FPU (`--param FPU=0`) 14 435 and 5 498.
 
 Each block mapped alone, on the same part:
 
 | Block | LUT6 | Flip-flops |
 |---|---|---|
+| `n64_rsp` | 16 800 (its README) | |
 | `vr4300`, with its FPU and without | 13 255 and 8 960 (its README) | 3 215 and 2 760 |
 | `sdram_burst`, three ports, CAS latency 2 | 2 016 | 1 227 |
 | `n64_pi` | 1 072 | 343 |
@@ -335,18 +369,19 @@ Each block mapped alone, on the same part:
 The rest is `n64_core`'s map, the cartridge, the processor's bridge and
 the two clock-enable accumulators. (`sdram_burst` was measured before
 it gained an optional input that this console ties off.) **So the
-console without RSP or RDP is under a third of the part**, and
-`docs/n64.md` §5 puts the RDP alone at 20 000 to 30 000 and the RSP at
-8 000 to 12 000.
+console without an RDP is 57% of the part's lookup tables**, and
+`docs/n64.md` §5 puts the RDP alone at 20 000 to 30 000: as the blocks
+stand, the whole console does not fit this part.
 
 ## Timing
 
-**The figure below is for the console before the VI, the AI, the SI
-and the processor's FPU were added** — 12 733 LUT6, of which this one is
-19 042 — and with the sources of that console in place of the list in
-the command. **This console has not been placed and routed.** The FPU
-alone, in `vr4300`'s own README, is 14.15 ns on this part, inside the
-16 ns; what the whole makes of it is not known.
+**The figure below is for the console before the VI, the AI, the SI,
+the processor's FPU and the RSP were added** — 12 733 LUT6, of which
+this one is 36 453 — and with the sources of that console in place of
+the list in the command. **This console has not been placed and
+routed.** Alone on this part, by their own READMEs, the FPU is 14.15 ns
+and the RSP 15.7 ns, both inside the 16 ns and the second barely; what
+the whole makes of it is not known.
 
 **14.87 ns between registers, against the 16 ns of 62.5 MHz.** That is
 the flow's own timing model (`--timing-driven`, fitted to Vivado's timer
@@ -488,6 +523,15 @@ written there and assembled by `tests/n64_asm`.
 | `the_console_synthesises_for_the_xc7a100t` | the console not mapping onto the part; the stub not being in the boot ROM's block RAM; the size leaving the range this page states | timing, placement, routing |
 | `the_stub_copies_a_megabyte` (`#[ignore]`) | the committed stub, unshortened | |
 
+And [`tests/n64_lockstep.rs`](../../tests/n64_lockstep.rs), the console
+against the executor of `tests/n64`:
+
+| Test | Catches | Does not catch |
+|---|---|---|
+| `a_small_program_runs_the_same_on_both` | any difference between the RTL console and the executor in what a program's 175 steps did — arithmetic, loads and stores of every size, a multiply and a divide, an exception and its return, the RSP's memory, a PI DMA, IS-Viewer — and in any word of RDRAM afterwards | what both get wrong; and a load returning wrong data *from PI_STATUS*, the one place a different value is let through, since the two take different times |
+| `the_boot_stub_leaves_what_the_executor_starts_from` | the stub leaving another machine than the executor boots into, either way: all 32 general registers, and for the cartridge's way the 4 KiB in DMEM | the control registers the two set differently and no program has read (RI_MODE, PI's timing) |
+| `n64_systemtest_boots_in_lockstep` (`#[ignore]`) | a divergence in the fetched ROM's boot code, for the clocks it is given | everything after the first megabyte of clearing, which it does not reach |
+
 **The liberty the tests take.** `sdram_burst` does not qualify for the
 compiled simulator, and the processor is far too slow on the event
 simulator. So `n64_core` runs on one and `sdram_burst` on the other, and
@@ -503,10 +547,14 @@ interrupt line cut; the 4 MiB limit removed.
 
 ## What is not built
 
-* **The RSP and the RDP.** A stub answers their addresses. So nothing
-  that draws with the RDP or mixes sound on the RSP works — which is
-  every game and most homebrew; what works is a program that writes its
-  own pixels and samples.
+* **The RDP.** A stub answers its addresses, and the RSP's commands to
+  it. So nothing that draws with the RDP works — which is every game
+  and most homebrew; what works is a program that writes its own
+  pixels.
+* **Any test of the RSP *running* in the console.** It is in the map,
+  its memory is written and read, its DMA runs for the boot code; no
+  program here starts it. It is held to the executor in
+  `tests/ip_n64_rsp.rs`, alone.
 * **The VI's filter**, so the picture is not a console's unless the
   program asked for none.
 * **RDRAM's ninth bits.** Reserved, not stored.
@@ -528,13 +576,8 @@ interrupt line cut; the 4 MiB limit removed.
   space at an address ending in 2, which returns the wrong half on one.
   Both need the access size and the low address bits, which
   `vr4300`'s bus does not carry.
-* **Running a test ROM.** The plan's step 3 ends with a CPU test ROM
-  running in RTL in lockstep with a fast executor. The executor exists
-  now (`tests/n64/`, `docs/n64.md` section 10) and n64-systemtest runs
-  on it; it was built on another branch at the same time as this
-  console and the two have not been joined. Nor would that ROM start
-  here: it boots through libdragon's own boot code, which runs from the
-  RSP's memory, and this console's stub does a different job
-  (`docs/n64.md` section 7 has the two side by side). What runs here
-  are programs written here.
+* **A test ROM reaching its tests.** n64-systemtest's ROM starts
+  through its own boot code and agrees with the executor for the 141
+  instructions simulation was taken through; its boot then clears
+  8 MiB by SP DMA, which is hours of simulation ("Booting").
 * **A board.**

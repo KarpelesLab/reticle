@@ -12,7 +12,7 @@
 //     7BC      the configuration word, read-only: the television
 //              system in bits 1:0 (0 PAL, 1 NTSC, 2 MPAL) and the
 //              cartridge's CIC seed in bits 15:8, from the `tv_type`
-//              and `cic_seed` inputs. A console's PIF ROM is hard-wired
+//              and `cic_seed` inputs, and `boot_ipl3` in bit 16. A console's PIF ROM is hard-wired
 //              for its region and its PIF hands the seed over in PIF
 //              RAM; this word is where the stub reads both.
 //
@@ -37,6 +37,7 @@ module n64_boot #(
 
     input  wire [1:0]  tv_type,
     input  wire [7:0]  cic_seed,
+    input  wire        boot_ipl3,
     // The PIF's ROM lockout: everything here reads zero from now on.
     input  wire        rom_lock
 );
@@ -53,7 +54,7 @@ module n64_boot #(
 
     assign ready = ack;
     assign rdata = rom_lock ? 32'd0
-                 : is_cfg ? {16'd0, cic_seed, 6'd0, tv_type} : rom_q;
+                 : is_cfg ? {15'd0, boot_ipl3, cic_seed, 6'd0, tv_type} : rom_q;
 
     always @(posedge clk) begin
         rom_q <= rom[addr[10:2]];

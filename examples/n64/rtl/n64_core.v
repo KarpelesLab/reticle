@@ -62,7 +62,10 @@ module n64_core #(
     // 48.681812 MHz of 62.5 MHz by default.
     parameter VCLK_NUM         = 12170453,
     parameter VCLK_DEN         = 15625000,
-    // 1: the RSP's and the RDP's addresses are answered by a stub that
+    // 1: the RSP is `n64_rsp`. 0: it is left out.
+    parameter RSP              = 1,
+    // 1: the RDP's addresses, and the RSP's when it is left out, are
+    // answered by a stub that
     // reads as a halted RSP. 0: nothing answers them.
     parameter RSP_STUB         = 1,
     // 1: the processor has its floating-point unit, as the console's
@@ -80,6 +83,11 @@ module n64_core #(
     // of the cartridge's CIC (3F for a 6102).
     input  wire [1:0]  tv_type,
     input  wire [7:0]  cic_seed,
+    // How the stub boots. 0: the historical way, the megabyte copied to
+    // the header's entry point and entered. 1: the cartridge's own boot
+    // code, its first 4 KiB put in DMEM and entered at A400_0040, which
+    // is how a libdragon ROM starts.
+    input  wire        boot_ipl3,
 
     // Three client ports of sdram_burst: RDRAM, the ROM, the loader.
     output wire [2:0]  s_cmd_valid,
@@ -221,8 +229,10 @@ module n64_core #(
     wire sel_boot = sel_pifa && (bus_addr[10:6] != 5'b11111);
     // The RSP's memories and registers (0400_0000-040B_FFFF) and the
     // RDP's two sets (0410_0000, 0420_0000), until they are built.
+    wire sel_sp   = (RSP != 0) && (bus_addr[31:20] == 12'h040);
     wire sel_stub = (RSP_STUB != 0) &&
-                    (((bus_addr[31:20] == 12'h040) && (bus_addr[19:18] != 2'b11)) ||
+                    (((RSP == 0) && (bus_addr[31:20] == 12'h040) &&
+                      (bus_addr[19:18] != 2'b11)) ||
                      (bus_addr[31:20] == 12'h041) || (bus_addr[31:20] == 12'h042));
     // SP_STATUS, wherever its mirrors put it.
     wire stub_sp_status = (bus_addr[31:20] == 12'h040) && (bus_addr[19:18] != 2'b00) &&
@@ -233,8 +243,8 @@ module n64_core #(
 
     wire        ram_ready,  mi_ready,  pi_ready,  ri_ready,  boot_ready, io_ready;
     wire [31:0] ram_rdata,  mi_rdata,  pi_rdata,  ri_rdata,  boot_rdata, io_rdata;
-    wire        vi_ready,   ai_ready,  si_ready,  pif_ready;
-    wire [31:0] vi_rdata,   ai_rdata,  si_rdata,  pif_rdata;
+    wire        vi_ready,   ai_ready,  si_ready,  pif_ready,  sp_ready;
+    wire [31:0] vi_rdata,   ai_rdata,  si_rdata,  pif_rdata,  sp_rdata;
 
     // The stub for what is not built: every register reads zero and
     // drops what is written, but SP_STATUS, which reads as halted, so
@@ -266,12 +276,14 @@ module n64_core #(
     // processor, whose own paths from here are long enough.
     assign bus_ready = ram_ready | rreg_ack | mi_ready | pi_ready |
                        ri_ready  | boot_ready | io_ready | vi_ready |
-                       ai_ready  | si_ready | pif_ready | stub_ack;
+                       ai_ready  | si_ready | pif_ready | stub_ack |
+                       sp_ready;
     assign bus_rdata = ({32{ram_ready}}  & ram_rdata)
                      | ({32{vi_ready}}   & vi_rdata)
                      | ({32{ai_ready}}   & ai_rdata)
                      | ({32{si_ready}}   & si_rdata)
                      | ({32{pif_ready}}  & pif_rdata)
+                     | ({32{sp_ready}}   & sp_rdata)
                      | {31'd0, stub_ack && stub_halted}
                      | ({32{mi_ready}}   & mi_rdata)
                      | ({32{pi_ready}}   & pi_rdata)
@@ -281,11 +293,10 @@ module n64_core #(
 
     // ------------------------------------------------------------------
     // RDRAM and its clients, in docs/n64.md §3.3's order of priority:
-    // VI, AI, RDP, RSP, PI, SI, the processor. The RDP's and the RSP's
-    // are tied off.
+    // VI, AI, RDP, RSP, PI, SI, the processor. The RDP's is tied off.
     // ------------------------------------------------------------------
     localparam NP = 7;
-    localparam P_VI = 0, P_AI = 1, P_PI = 4, P_SI = 5, P_CPU = 6;
+    localparam P_VI = 0, P_AI = 1, P_SP = 3, P_PI = 4, P_SI = 5, P_CPU = 6;
 
     wire [NP-1:0]    r_cmd_valid, r_cmd_ready, r_cmd_we;
     wire [NP*22-1:0] r_cmd_addr;
@@ -316,14 +327,24 @@ module n64_core #(
     wire [17:0] q_wr_data;
     wire [1:0]  q_wr_be;
 
+    wire        s_cmd_valid_sp, s_cmd_we_sp, s_wr_valid_sp;
+    wire [21:0] s_cmd_addr_sp;
+    wire [3:0]  s_cmd_len_sp;
+    wire [17:0] s_wr_data_sp;
+    wire [1:0]  s_wr_be_sp;
+
     // Port 6 first: the processor, SI, PI, the RSP, the RDP, AI, VI.
-    assign r_cmd_valid = {c_cmd_valid, q_cmd_valid, p_cmd_valid, 2'd0, a_cmd_valid, v_cmd_valid};
-    assign r_cmd_we    = {c_cmd_we,    q_cmd_we,    p_cmd_we,    2'd0, 1'b0,        1'b0};
-    assign r_cmd_addr  = {c_cmd_addr,  q_cmd_addr,  p_cmd_addr, 44'd0, a_cmd_addr,  v_cmd_addr};
-    assign r_cmd_len   = {c_cmd_len,   q_cmd_len,   p_cmd_len,   8'd0, a_cmd_len,   v_cmd_len};
-    assign r_wr_valid  = {c_wr_valid,  q_wr_valid,  p_wr_valid,  4'd0};
-    assign r_wr_data   = {c_wr_data,   q_wr_data,   p_wr_data,  72'd0};
-    assign r_wr_be     = {c_wr_be,     q_wr_be,     p_wr_be,     8'd0};
+    assign r_cmd_valid = {c_cmd_valid, q_cmd_valid, p_cmd_valid, s_cmd_valid_sp, 1'b0,
+                          a_cmd_valid, v_cmd_valid};
+    assign r_cmd_we    = {c_cmd_we,    q_cmd_we,    p_cmd_we,    s_cmd_we_sp,    1'b0,
+                          1'b0,        1'b0};
+    assign r_cmd_addr  = {c_cmd_addr,  q_cmd_addr,  p_cmd_addr,  s_cmd_addr_sp, 22'd0,
+                          a_cmd_addr,  v_cmd_addr};
+    assign r_cmd_len   = {c_cmd_len,   q_cmd_len,   p_cmd_len,   s_cmd_len_sp,   4'd0,
+                          a_cmd_len,   v_cmd_len};
+    assign r_wr_valid  = {c_wr_valid,  q_wr_valid,  p_wr_valid,  s_wr_valid_sp,  3'd0};
+    assign r_wr_data   = {c_wr_data,   q_wr_data,   p_wr_data,   s_wr_data_sp,  54'd0};
+    assign r_wr_be     = {c_wr_be,     q_wr_be,     p_wr_be,     s_wr_be_sp,     6'd0};
 
     wire        over_range;
     wire        m_cmd_valid, m_cmd_ready, m_cmd_we;
@@ -368,7 +389,7 @@ module n64_core #(
     // ------------------------------------------------------------------
     // MI
     // ------------------------------------------------------------------
-    wire pi_irq, vi_irq, ai_irq, si_irq;
+    wire pi_irq, vi_irq, ai_irq, si_irq, sp_irq;
     wire dp_clear;
 
     n64_mi mi (
@@ -376,9 +397,53 @@ module n64_core #(
         .reg_req(bus_req && sel_mi), .reg_we(bus_we), .reg_addr(bus_addr[19:2]),
         .reg_wdata(bus_wdata), .reg_ready(mi_ready), .reg_rdata(mi_rdata),
         // SP, SI, AI, VI, PI, DP.
-        .irq_in({1'b0, pi_irq, vi_irq, ai_irq, si_irq, 1'b0}),
+        .irq_in({1'b0, pi_irq, vi_irq, ai_irq, si_irq, sp_irq}),
         .cpu_irq(cpu_irq), .dp_clear(dp_clear)
     );
+
+    // ------------------------------------------------------------------
+    // The RSP. Its COP0 8 to 15 are the RDP's command registers, which
+    // it reaches through `dp_*`; until there is an RDP they are
+    // answered here, zero on a read and a write dropped.
+    // ------------------------------------------------------------------
+    generate
+        if (RSP != 0) begin : g_rsp
+            wire        dp_req;
+            reg         dp_ack;
+            always @(posedge clk or negedge core_rst_n) begin
+                if (!core_rst_n) dp_ack <= 1'b0;
+                else             dp_ack <= dp_req && !dp_ack;
+            end
+
+            n64_rsp rsp (
+                .clk(clk), .rst_n(core_rst_n),
+                .reg_req(bus_req && sel_sp), .reg_we(bus_we),
+                .reg_addr(bus_addr[19:2]), .reg_wdata(bus_wdata),
+                .reg_ready(sp_ready), .reg_rdata(sp_rdata), .irq(sp_irq),
+                .dp_req(dp_req), .dp_we(), .dp_addr(), .dp_wdata(),
+                .dp_ready(dp_ack), .dp_rdata(32'd0),
+                .cmd_valid(s_cmd_valid_sp), .cmd_ready(r_cmd_ready[P_SP]),
+                .cmd_we(s_cmd_we_sp), .cmd_addr(s_cmd_addr_sp),
+                .cmd_len(s_cmd_len_sp),
+                .wr_valid(s_wr_valid_sp), .wr_ready(r_wr_ready[P_SP]),
+                .wr_data(s_wr_data_sp), .wr_be(s_wr_be_sp),
+                .rd_valid(r_rd_valid[P_SP]), .rd_data(r_rd_data[P_SP * 18 +: 18]),
+                .rd_last(r_rd_last[P_SP]),
+                .dbg_step(), .dbg_pc(), .dbg_reg(), .dbg_data()
+            );
+        end else begin : g_no_rsp
+            assign sp_ready       = 1'b0;
+            assign sp_rdata       = 32'd0;
+            assign sp_irq         = 1'b0;
+            assign s_cmd_valid_sp = 1'b0;
+            assign s_cmd_we_sp    = 1'b0;
+            assign s_cmd_addr_sp  = 22'd0;
+            assign s_cmd_len_sp   = 4'd0;
+            assign s_wr_valid_sp  = 1'b0;
+            assign s_wr_data_sp   = 18'd0;
+            assign s_wr_be_sp     = 2'd0;
+        end
+    endgenerate
 
     // ------------------------------------------------------------------
     // VI, AI, SI
@@ -477,7 +542,8 @@ module n64_core #(
         .clk(clk), .rst_n(core_rst_n),
         .req(bus_req && sel_boot), .we(bus_we), .addr(bus_addr[10:2]),
         .wdata(bus_wdata), .ready(boot_ready), .rdata(boot_rdata),
-        .tv_type(tv_type), .cic_seed(cic_seed), .rom_lock(rom_lock)
+        .tv_type(tv_type), .cic_seed(cic_seed), .boot_ipl3(boot_ipl3),
+        .rom_lock(rom_lock)
     );
 
     // ------------------------------------------------------------------

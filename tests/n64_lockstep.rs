@@ -1,0 +1,608 @@
+//! The RTL console of `examples/n64` in lockstep with the executor of
+//! `tests/n64`: one program, two machines, and every step compared.
+//!
+//! The RTL console is simulated as `tests/n64_console.rs` simulates it
+//! and its processor's `dbg_*` port is recorded: for every instruction
+//! retired or exception taken, the address, the register written and
+//! the value. The executor is given the same cartridge and booted into
+//! the state the RTL's boot stub is supposed to leave, and its events
+//! are compared with the RTL's from the first instruction after the
+//! stub, one for one.
+//!
+//! **Time is the one thing the two do not share**, and the comparison
+//! says exactly how it lets that through. The executor's DMAs take no
+//! time and its PI write latch a fixed number of steps; the RTL's take
+//! as long as an SDRAM takes. So a program that polls a status register
+//! reads `busy` a different number of times on each. The rule: **when
+//! both are at the same instruction writing the same register and the
+//! values differ, the executor is given the RTL's value and the event
+//! is recorded as a *patch***, with the instruction and, for a load,
+//! the address it read. Nothing else is forgiven: a different address,
+//! a different register, a trap on one side only, ends the run as a
+//! divergence. A patch could hide a load that returned wrong data, so
+//! the test with a program of its own asserts that every patch is a
+//! read of a status register it names, and the ROM's run prints them
+//! all.
+//!
+//! | Test | What it proves |
+//! |------|----------------|
+//! | `a_small_program_runs_the_same_on_both` | a program of arithmetic, loads and stores of every size, a multiply and a divide, an exception and its return, the RSP's memory, a PI DMA and text through IS-Viewer: every event equal but for patched reads of PI_STATUS; then every word of RDRAM and the text |
+//! | `the_boot_stub_leaves_what_the_executor_starts_from` | both boot paths: the general registers the stub leaves against the executor's after `boot_direct` and `boot_ipl3`, and for the second the 4 KiB of DMEM and the PIF RAM's seed |
+//! | `n64_systemtest_boots_in_lockstep` (`#[ignore]`) | the fetched ROM's own boot code, from `A400_0040`, on both, for as many clocks as it is given; prints how far it got, every patch, and the first divergence if there is one |
+//!
+//! **What these would not catch.** Anything the programs do not do;
+//! anything both machines get wrong, and for the processor that is a
+//! real possibility, since the executor and the RTL were both written
+//! from one Python model. What is independent here is the *console*:
+//! the executor's memory map and this RTL's were written by different
+//! authors on different branches from the same public documents, and
+//! had never been compared before this file.
+
+#![cfg(all(feature = "verilog", feature = "sim"))]
+
+mod n64;
+mod n64_asm;
+mod n64_bench;
+mod sdram_model;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use reticle::ir::Design;
+
+use n64::cpu::Bus;
+use n64::machine::Machine;
+use n64_asm::{Image, assemble};
+use n64_bench::{
+    Console, ENTRY, PRELUDE, Setup, Step, boot_stub, core_design, rom_image, sdram_design,
+};
+
+fn design() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| core_design(true))
+}
+
+fn sdram() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(sdram_design)
+}
+
+fn example() -> bool {
+    let here = n64_bench::root()
+        .join("examples/n64/reticle.proj")
+        .is_file();
+    if !here {
+        println!("skipping: examples/n64 is not in this copy of the crate");
+    }
+    here
+}
+
+/// A 32-bit address as the processor's 64-bit one.
+fn sext(addr: u32) -> u64 {
+    u64::from(addr)
+        | if addr >> 31 == 1 {
+            0xFFFF_FFFF_0000_0000
+        } else {
+            0
+        }
+}
+
+/// An executor value given the RTL's: where, the instruction, and for a
+/// load the address it read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Patch {
+    pc: u64,
+    insn: u32,
+    /// The effective address of a load, zero for anything else.
+    addr: u32,
+}
+
+/// How a comparison ended.
+struct Outcome {
+    /// Events that agreed, patched ones included.
+    agreed: usize,
+    /// Each distinct patch and how often it was applied.
+    patches: BTreeMap<Patch, u64>,
+    /// The first event that could not be reconciled, as text.
+    divergence: Option<String>,
+}
+
+/// Steps the executor once for each RTL event and compares.
+fn lockstep(m: &mut Machine, rtl: &[Step]) -> Outcome {
+    let mut out = Outcome {
+        agreed: 0,
+        patches: BTreeMap::new(),
+        divergence: None,
+    };
+    for (i, want) in rtl.iter().enumerate() {
+        let pc = m.cpu.pc;
+        // The instruction about to run, for the record of a patch. Only
+        // the unmapped segments are looked into, and only RDRAM and the
+        // RSP's memory, where a read changes nothing.
+        let pa = (pc & 0x1FFF_FFFF) as u32;
+        let direct = pc >> 30 & 3 == 2;
+        let insn = if direct && (pa < 0x0080_0000 || (0x0400_0000..0x0400_2000).contains(&pa)) {
+            m.bus.read(pa)
+        } else {
+            0
+        };
+        let base = m.cpu.gpr[(insn >> 21 & 31) as usize];
+        let got = m.step();
+        let same_place = got.trap == want.trap && got.pc == want.pc && got.reg == want.reg;
+        if same_place && got.value == want.value {
+            out.agreed += 1;
+            continue;
+        }
+        if same_place && !got.trap && got.reg != 0 {
+            // Same instruction, same register, another value: time.
+            m.cpu.gpr[usize::try_from(got.reg).expect("a register")] = want.value;
+            let load = matches!(insn >> 26, 0x20..=0x27 | 0x37);
+            let addr = if load {
+                {
+                    let offset = i64::from(i16::from_be_bytes([
+                        (insn >> 8 & 0xFF) as u8,
+                        (insn & 0xFF) as u8,
+                    ]));
+                    u32::try_from(base.wrapping_add(offset.cast_unsigned()) & 0xFFFF_FFFF)
+                        .expect("32 bits")
+                }
+            } else {
+                0
+            };
+            *out.patches.entry(Patch { pc, insn, addr }).or_insert(0) += 1;
+            out.agreed += 1;
+            continue;
+        }
+        out.divergence = Some(format!(
+            "event {i}: the RTL {} at {:#018x} writing r{} = {:#018x}; the executor {} at \
+             {:#018x} writing r{} = {:#018x} (instruction {insn:#010x})",
+            if want.trap { "trapped" } else { "retired" },
+            want.pc,
+            want.reg,
+            want.value,
+            if got.trap { "trapped" } else { "retired" },
+            got.pc,
+            got.reg,
+            got.value
+        ));
+        break;
+    }
+    out
+}
+
+/// The RTL's events from the first one at `start`.
+fn after_stub(trace: &[Step], start: u64) -> &[Step] {
+    let at = trace
+        .iter()
+        .position(|s| s.pc == start && !s.trap)
+        .unwrap_or_else(|| panic!("the RTL never reached {start:#x}"));
+    &trace[at..]
+}
+
+// ---------------------------------------------------------------------------
+// A program written here
+// ---------------------------------------------------------------------------
+
+const TEXT: &str = "lockstep ok\n";
+
+fn small_program() -> Image {
+    let body = format!(
+        "
+        .equ  ROM_PI, 0x10001000 - {ENTRY:#x}
+        .equ  SCRATCH, 0x80200000
+
+main:
+# The exception vector: four instructions that step over what trapped.
+        la    t0, handler
+        li    t1, 0xA0000180
+        lw    t2, 0(t0)
+        sw    t2, 0(t1)
+        lw    t2, 4(t0)
+        sw    t2, 4(t1)
+        lw    t2, 8(t0)
+        sw    t2, 8(t1)
+        lw    t2, 12(t0)
+        sw    t2, 12(t1)
+
+# Arithmetic.
+        li    s0, 0x12345678
+        li    s1, 0xFEDCBA98
+        addu  t0, s0, s1
+        subu  t1, s0, s1
+        xor   t2, t0, t1
+        nor   t3, s0, s1
+        slt   t4, s1, s0
+        sltu  t5, s1, s0
+        sll   t6, s0, 7
+        sra   t7, s1, 9
+        srlv  t8, s1, t4
+        mult  s0, s1
+        mfhi  a0
+        mflo  a1
+        divu  s1, s0
+        mfhi  a2
+        mflo  a3
+        daddu v0, a0, a1
+        dsubu v1, a2, a3
+
+# Memory, every size, through the cached segment.
+        li    t0, SCRATCH
+        sw    a0, 0(t0)
+        sd    v0, 8(t0)
+        sh    a1, 4(t0)
+        sb    a2, 6(t0)
+        sb    a3, 7(t0)
+        lw    t1, 4(t0)
+        lh    t2, 0(t0)
+        lhu   t3, 2(t0)
+        lb    t4, 1(t0)
+        lbu   t5, 3(t0)
+        ld    t6, 8(t0)
+        lwu   t7, 12(t0)
+
+# An exception and its return.
+        syscall
+        addiu s2, zero, 77
+
+# The RSP's data memory, and its status.
+        li    t0, 0xA4000FF0
+        sw    s0, 0(t0)
+        sw    s1, 4(t0)
+        lw    t1, 0(t0)
+        lw    t2, 4(t0)
+        li    t0, 0xA4040010
+        lw    t3, 0(t0)
+
+# A PI DMA of the program's own first 64 bytes, and a look at them.
+        li    t0, PI_BASE
+        li    t1, 0x00300000
+        sw    t1, 0x00(t0)
+        li    t1, 0x10001000
+        sw    t1, 0x04(t0)
+        li    t1, 63
+        sw    t1, 0x0C(t0)
+dma:    lw    t1, 0x10(t0)
+        andi  t1, t1, 1
+        bnez  t1, dma
+        nop
+        li    t1, 2
+        sw    t1, 0x10(t0)
+        li    t0, 0x80300000
+        lw    t4, 0(t0)
+        lw    t5, 60(t0)
+
+        la    a0, msg
+        li    a1, {}
+        jal   print
+        nop
+done:   b     done
+        nop
+handler:
+        mfc0  k0, 14
+        addiu k0, k0, 4
+        mtc0  k0, 14
+        eret
+msg:    .ascii \"{}\"
+",
+        TEXT.len(),
+        TEXT.replace('\n', "\\n")
+    );
+    assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[])
+        .unwrap_or_else(|e| panic!("the lockstep program: {e}"))
+}
+
+#[test]
+fn a_small_program_runs_the_same_on_both() {
+    if !example() {
+        return;
+    }
+    let program = small_program();
+    let rom = rom_image(ENTRY, &program);
+    let stub = boot_stub(u32::try_from(program.words.len() * 4).expect("small"));
+    let mut console = Console::new(design(), sdram(), &stub, &rom, Setup::default());
+    console.trace = Some(Vec::new());
+    console.run_until(200_000, "the program's text", |c| {
+        c.text.len() >= TEXT.len()
+    });
+    for _ in 0..200 {
+        console.clock();
+    }
+    console.check_sdram();
+    assert_eq!(console.text(), TEXT);
+
+    let trace = console.trace.take().expect("a trace");
+    let rtl = after_stub(&trace, sext(ENTRY));
+    // Up to the first step of the final loop: after it the two only
+    // spin.
+    let done = sext(program.symbol("done"));
+    let end = rtl.iter().position(|s| s.pc == done).expect("it finished");
+    let rtl = &rtl[..end];
+
+    let mut m = Machine::new(&rom);
+    m.boot_direct();
+    let out = lockstep(&mut m, rtl);
+    assert!(
+        out.divergence.is_none(),
+        "after {} of {} events: {}",
+        out.agreed,
+        rtl.len(),
+        out.divergence.unwrap_or_default()
+    );
+    assert_eq!(out.agreed, rtl.len());
+    // The exception was taken, on both.
+    assert_eq!(rtl.iter().filter(|s| s.trap).count(), 1, "one syscall");
+
+    // Every patch is a read of PI_STATUS at one of the program's three
+    // polls: the DMA's, and the two in `print`.
+    let polls: Vec<u64> = ["dma", "print2", "print3"]
+        .iter()
+        .map(|l| sext(program.symbol(l)))
+        .collect();
+    for (patch, times) in &out.patches {
+        assert!(
+            polls.contains(&patch.pc) && patch.addr == 0xA460_0010,
+            "the executor was given the RTL's value {times} time(s) at {:#x}, instruction \
+             {:#010x} reading {:#010x}: that is not a poll of PI_STATUS",
+            patch.pc,
+            patch.insn,
+            patch.addr
+        );
+    }
+    let patched: u64 = out.patches.values().sum();
+    assert!(patched > 0, "the DMA took no time on the RTL");
+
+    // RDRAM: every word the RTL's SDRAM was written is the executor's,
+    // and every word the executor holds that is not zero is the RTL's.
+    let mut compared = 0;
+    for word in 0..(8 << 20) / 4u32 {
+        let addr = 4 * word;
+        let theirs = m.bus.rdram_word(addr);
+        let written = console.sdram.mem.contains_key(&(addr / 2))
+            || console.sdram.mem.contains_key(&(addr / 2 + 1));
+        if !written {
+            assert_eq!(
+                theirs, 0,
+                "the executor wrote RDRAM at {addr:#x} and the RTL did not"
+            );
+            continue;
+        }
+        // A word of which the RTL wrote only half holds the SDRAM
+        // model's power-up pattern in the other; nothing here does that.
+        assert_eq!(console.rdram_word(addr), theirs, "RDRAM at {addr:#x}");
+        compared += 1;
+    }
+    assert_eq!(m.text(), TEXT);
+    println!(
+        "{} events agreed in {} clocks of RTL, {patched} of them reads of PI_STATUS given \
+         the RTL's value; {compared} words of RDRAM compared",
+        out.agreed, console.cycle
+    );
+}
+
+/// The general registers of the RTL's processor.
+fn rtl_registers(console: &Console<'_>) -> Vec<u64> {
+    let regs = console
+        .sim
+        .memory(&format!("{}.cpu.regs", console.sim.top_name()))
+        .expect("the register file");
+    (0..32)
+        .map(|i| {
+            if i == 0 {
+                0
+            } else {
+                console
+                    .sim
+                    .get_mem(regs, i)
+                    .and_then(|v| v.to_u64())
+                    .unwrap_or_else(|| panic!("r{i} holds x"))
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn the_boot_stub_leaves_what_the_executor_starts_from() {
+    if !example() {
+        return;
+    }
+    let program = small_program();
+    // A cartridge whose first 4 KiB are not all zero: the header, then
+    // a pattern where boot code would be, with a loop at offset 0x40
+    // for the processor to arrive in.
+    let mut rom = rom_image(ENTRY, &program);
+    for (i, byte) in rom.iter_mut().enumerate().take(0x1000).skip(0x48) {
+        *byte = (i * 11 + 5).to_le_bytes()[0];
+    }
+    rom[0x40..0x48].copy_from_slice(&[0x10, 0x00, 0xFF, 0xFF, 0, 0, 0, 0]); // b .; nop
+
+    for ipl3 in [false, true] {
+        let setup = Setup {
+            boot_ipl3: ipl3,
+            cic_seed: 0x3F,
+            ..Setup::default()
+        };
+        let stub = boot_stub(u32::try_from(program.words.len() * 4).expect("small"));
+        let mut console = Console::new(design(), sdram(), &stub, &rom, setup);
+        let start = if ipl3 { 0xA400_0040 } else { ENTRY };
+        console.run_until(400_000, "the stub's jump", |c| {
+            c.last.is_some_and(|s| s.pc == sext(start))
+        });
+        console.check_sdram();
+        let mut m = Machine::new(&rom);
+        if ipl3 {
+            m.boot_ipl3();
+        } else {
+            m.boot_direct();
+        }
+        // One step on the executor, as the RTL has retired one.
+        m.step();
+        let rtl = rtl_registers(&console);
+        for (i, got) in rtl.iter().enumerate() {
+            assert_eq!(
+                *got,
+                m.cpu.gpr[i],
+                "r{i} after the {} boot",
+                if ipl3 { "cartridge's" } else { "historical" }
+            );
+        }
+        if !ipl3 {
+            continue;
+        }
+        // The cartridge's first 4 KiB, read back out of the RSP's data
+        // memory through the processor's own bus on the executor, and
+        // out of the RTL's memory.
+        let top = console.sim.top_name().to_owned();
+        let lanes: Vec<_> = (0..4)
+            .map(|i| {
+                let suffix = format!("rsp.dmem{i}");
+                let all = console.sim.memories();
+                all.iter()
+                    .find(|(name, _)| name.ends_with(&suffix))
+                    .map(|(_, handle)| *handle)
+                    .unwrap_or_else(|| {
+                        let names: Vec<&String> = all.iter().map(|(n, _)| n).collect();
+                        panic!("no memory ending `{suffix}` under {top}: {names:?}")
+                    })
+            })
+            .collect();
+        for word in 0..0x400u32 {
+            let want = u32::from_be_bytes(rom[(4 * word) as usize..][..4].try_into().expect("4"));
+            assert_eq!(
+                m.bus.spmem_word(4 * word),
+                want,
+                "the executor's DMEM word {word}"
+            );
+            let mut got = 0u32;
+            for lane in &lanes {
+                let byte = console
+                    .sim
+                    .get_mem(*lane, u64::from(word))
+                    .and_then(|v| v.to_u64())
+                    .expect("a byte of DMEM");
+                got = got << 8 | u32::try_from(byte).expect("a byte");
+            }
+            assert_eq!(got, want, "the RTL's DMEM word {word}");
+        }
+        println!(
+            "the cartridge's boot: {} clocks to A400_0040",
+            console.cycle
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The fetched ROM
+// ---------------------------------------------------------------------------
+
+const SYSTEMTEST_COMMIT: &str = "196f5421173220eb2f63a7a99c64795dc0ea0698";
+
+/// n64-systemtest's ROM, as `tests/n64_executor.rs` finds it.
+fn systemtest_rom() -> Option<Vec<u8>> {
+    if let Ok(path) = std::env::var("RETICLE_N64_SYSTEMTEST_ROM") {
+        return Some(std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}")));
+    }
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|home| PathBuf::from(home).join(".cache"))
+        })?;
+    let path = cache
+        .join("reticle/n64-systemtest")
+        .join(SYSTEMTEST_COMMIT)
+        .join("n64-systemtest.z64");
+    match std::fs::read(&path) {
+        Ok(rom) => Some(rom),
+        Err(_) => {
+            println!(
+                "skipping: {} is not there; tools/n64_systemtest_fetch.sh fetches and builds \
+                 it, or RETICLE_N64_SYSTEMTEST_ROM names one",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+/// The ROM's own boot code on both machines. `RETICLE_N64_LOCKSTEP_CLOCKS`
+/// is how many clocks of RTL to give it after the stub; the default,
+/// 300 000, is a minute or two.
+#[test]
+#[ignore = "needs the fetched ROM, and minutes of simulation"]
+fn n64_systemtest_boots_in_lockstep() {
+    if !example() {
+        return;
+    }
+    let Some(rom) = systemtest_rom() else { return };
+    let clocks: u64 = std::env::var("RETICLE_N64_LOCKSTEP_CLOCKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300_000);
+    let setup = Setup {
+        boot_ipl3: true,
+        ..Setup::default()
+    };
+    let stub = boot_stub(0x10_0000);
+    let mut console = Console::new(design(), sdram(), &stub, &rom, setup);
+    console.trace = Some(Vec::new());
+    let start = sext(0xA400_0040);
+    console.run_until(400_000, "the stub's jump", |c| {
+        c.last.is_some_and(|s| s.pc == start)
+    });
+    let stub_clocks = console.cycle;
+    let began = std::time::Instant::now();
+    for _ in 0..clocks {
+        console.clock();
+    }
+    let took = began.elapsed().as_secs_f64();
+    console.check_sdram();
+    let trace = console.trace.take().expect("a trace");
+    let rtl = after_stub(&trace, start);
+
+    let mut m = Machine::new(&rom);
+    m.boot_ipl3();
+    let out = lockstep(&mut m, rtl);
+    println!(
+        "{stub_clocks} clocks of stub, then {clocks} clocks in {took:.0} s: the RTL retired {} \
+         events of the ROM's boot code, of which {} agreed with the executor; the executor \
+         has taken {} steps",
+        rtl.len(),
+        out.agreed,
+        m.steps()
+    );
+    println!("the RTL console: {}", console.status());
+    if std::env::var_os("RETICLE_N64_LOCKSTEP_PROBE").is_some() {
+        for name in std::env::var("RETICLE_N64_LOCKSTEP_PROBE")
+            .unwrap_or_default()
+            .split(',')
+        {
+            let found = console
+                .sim
+                .nets()
+                .into_iter()
+                .find(|(path, _)| path.ends_with(name));
+            match found {
+                Some((path, net)) => println!("  {path} = {:#x}", console.get(net)),
+                None => println!("  no net ends `{name}`"),
+            }
+        }
+    }
+    println!(
+        "the executor's text: {:?}; its next instruction is at {:#x}",
+        m.text(),
+        m.cpu.pc
+    );
+    for (patch, times) in &out.patches {
+        println!(
+            "  given the RTL's value {times} time(s): pc {:#x}, instruction {:#010x}, \
+             reading {:#010x}",
+            patch.pc, patch.insn, patch.addr
+        );
+    }
+    if let Some(d) = &out.divergence {
+        println!("DIVERGENCE: {d}");
+    }
+    assert!(out.divergence.is_none(), "the two diverged");
+}

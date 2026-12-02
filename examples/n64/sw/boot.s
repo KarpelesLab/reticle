@@ -9,7 +9,10 @@
 # where it was read. No checksum is computed, because there is no CIC
 # to disagree with.
 #
-# What it leaves, for a program that starts at the header's entry point:
+# It boots one of two ways, by bit 16 of its configuration word, which
+# is the console's `boot_ipl3` input.
+#
+# Both ways leave:
 #
 #   - Status = 3400_0000: kernel mode, no interrupts, the bootstrap
 #     vectors off, CP1 usable. Cause and Compare zero.
@@ -19,16 +22,34 @@
 #     console usually has them, so that boot code which skips RDRAM
 #     initialisation when RI_SELECT is not zero skips it. RI_CONFIG is a
 #     choice; the wiki gives no usual value for it.
-#   - 8000_0300 the television system, 8000_0304 the ROM type (0, a
-#     cartridge), 8000_0308 the ROM's base (B000_0000), 8000_030C the
-#     reset type (0, cold), 8000_0310 and 8000_0314 zero, 8000_0318 the
-#     size of RDRAM in bytes, found by writing above 4 MiB.
+#   - s3 the ROM type (0), s4 the television system, s5 the reset type
+#     (0), s6 the CIC seed, s7 zero, sp = A400_1FF0, and every other
+#     general register zero, which is the state docs/n64.md section 7's
+#     table gives and the executor of tests/n64 starts in.
+#
+# The historical way (bit 16 clear), for a ROM laid out as cartridges
+# were: what the PIF ROM *and* the cartridge's boot code leave.
+#
+#   - 8000_0300 the television system, 8000_030C the reset type (0,
+#     cold), 8000_0318 the size of RDRAM in bytes, found by writing above
+#     4 MiB. (Four more low-memory words this stub once wrote from
+#     recollection - 304, 308, 310, 314 - are gone: no document read
+#     names them, and the executor, written from the same documents,
+#     never had them.)
 #   - COPY_LEN bytes of the cartridge from offset 1000 copied by PI DMA
 #     to the address in the header's word at offset 8 - less 10_0000 or
 #     20_0000 when the cartridge's CIC seed says its boot code would
-#     have subtracted that (6103: seed 78; 6106: seed 85).
-#   - s3 the ROM type, s4 the television system, s5 the reset type, s6
-#     the CIC seed, s7 zero, sp = A400_1FF0; then a jump to that address.
+#     have subtracted that (6103: seed 78; 6106: seed 85) - and a jump
+#     there.
+#
+# The cartridge's own way (bit 16 set), for a ROM that carries boot code
+# this machine can run, which is every libdragon ROM: what the PIF ROM
+# alone leaves.
+#
+#   - the ROM's first 4 KiB in the RSP's data memory, read a word at a
+#     time off the cartridge bus;
+#   - the CIC seed in PIF RAM's bytes 26 and 27;
+#   - RDRAM untouched, and a jump to A400_0040.
 #
 # tests/n64_console.rs assembles this file with tests/n64_asm and holds
 # sw/boot.hex to the result.
@@ -38,6 +59,7 @@
         .equ  MI_BASE,   0xA4300000
         .equ  PI_BASE,   0xA4600000
         .equ  RI_BASE,   0xA4700000
+        .equ  SI_BASE,   0xA4800000
         .equ  CART,      0xB0000000
         .equ  CONFIG,    0xBFC007BC       # n64_boot's configuration word
         .equ  LOWMEM,    0xA0000300
@@ -87,6 +109,15 @@ start:  li    t0, 0x34000000
         andi  t3, t3, 0x03
         sw    t3, 0x20(t1)                # PI_BSD_DOM1_RLS
 
+        srl   t3, t2, 16
+        andi  t3, t3, 1
+        bnez  t3, ipl3
+        nop
+
+# ---------------------------------------------------------------------
+# The historical way.
+# ---------------------------------------------------------------------
+
 # How much RDRAM is there. A word written above 4 MiB reads back only
 # if something is there to hold it; without the Expansion Pak it reads
 # zero, and RI_ERROR is left saying nothing answered, as it is on a
@@ -103,12 +134,7 @@ start:  li    t0, 0x34000000
 sized:
         li    t1, LOWMEM
         sw    s4, 0x00(t1)                # the television system
-        sw    zero, 0x04(t1)              # the ROM type: a cartridge
-        li    t0, CART
-        sw    t0, 0x08(t1)                # the ROM's base
         sw    zero, 0x0C(t1)              # the reset type: cold
-        sw    zero, 0x10(t1)
-        sw    zero, 0x14(t1)
         sw    s0, 0x18(t1)                # the memory size
 
 # The entry point, as this cartridge's own boot code would have used it.
@@ -141,10 +167,59 @@ wait:   lw    t0, 0x10(t1)                # PI_STATUS
         nop
         li    t0, 2
         sw    t0, 0x10(t1)                # clear the PI's interrupt
+        b     leave
+        move  t9, s1
 
-        move  s3, zero                    # the ROM type
+# ---------------------------------------------------------------------
+# The cartridge's own way.
+# ---------------------------------------------------------------------
+ipl3:   li    t0, 0xA4000000              # DMEM
+        li    t1, 1024
+copy:   lw    t3, 0(a0)
+        sw    t3, 0(t0)
+        addiu a0, a0, 4
+        addiu t0, t0, 4
+        addiu t1, t1, -1
+        bnez  t1, copy
+        nop
+        sll   t3, s6, 8
+        or    t3, t3, s6
+        li    t0, 0xBFC007E4              # PIF RAM, bytes 24 to 27
+        sw    t3, 0(t0)
+        li    t0, SI_BASE
+        sw    zero, 0x18(t0)              # the write's SI interrupt
+        li    t9, 0xA4000040
+
+# ---------------------------------------------------------------------
+# Both: the registers, and away.
+# ---------------------------------------------------------------------
+leave:  move  s3, zero                    # the ROM type
         move  s5, zero                    # the reset type
         move  s7, zero
         li    sp, 0xA4001FF0
-        jr    s1
-        nop
+        move  at, zero
+        move  v0, zero
+        move  v1, zero
+        move  a0, zero
+        move  a1, zero
+        move  a2, zero
+        move  a3, zero
+        move  t0, zero
+        move  t1, zero
+        move  t2, zero
+        move  t3, zero
+        move  t4, zero
+        move  t5, zero
+        move  t6, zero
+        move  t7, zero
+        move  s0, zero
+        move  s1, zero
+        move  s2, zero
+        move  t8, zero
+        move  k0, zero
+        move  k1, zero
+        move  gp, zero
+        move  fp, zero
+        move  ra, zero
+        jr    t9
+        move  t9, zero

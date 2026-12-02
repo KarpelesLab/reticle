@@ -127,6 +127,7 @@ pub fn elaborate_top(sources: &[(String, String)], top: &str, params: &[(&str, S
 /// Every source of `n64_core`, library blocks first.
 pub fn core_sources() -> Vec<(String, String)> {
     let mut sources = package("ip/cpu/vr4300");
+    sources.extend(package("ip/cpu/n64_rsp"));
     sources.extend(package("ip/memory/n64_rdram"));
     sources.extend(package("ip/bus/n64_mi"));
     sources.extend(package("ip/bus/n64_pi"));
@@ -238,6 +239,9 @@ pub fn rom_image(entry_word: u32, program: &Image) -> Vec<u8> {
 pub struct Setup {
     pub tv_type: u64,
     pub cic_seed: u64,
+    /// Boot the cartridge's own boot code from DMEM instead of copying
+    /// the megabyte.
+    pub boot_ipl3: bool,
 }
 
 impl Default for Setup {
@@ -245,6 +249,7 @@ impl Default for Setup {
         Setup {
             tv_type: 1,
             cic_seed: 0x3F,
+            boot_ipl3: false,
         }
     }
 }
@@ -273,6 +278,8 @@ struct Nets {
     dbg_step: NetHandle,
     dbg_trap: NetHandle,
     dbg_pc: NetHandle,
+    dbg_reg: NetHandle,
+    dbg_data: NetHandle,
     bus_req: NetHandle,
     bus_addr: NetHandle,
 }
@@ -283,6 +290,9 @@ struct Nets {
 pub struct Step {
     pub trap: bool,
     pub pc: u64,
+    /// The general register written, zero for none, and the value.
+    pub reg: u64,
+    pub value: u64,
 }
 
 pub struct Console<'d> {
@@ -368,6 +378,8 @@ impl<'d> Console<'d> {
             dbg_step: net("dbg_step"),
             dbg_trap: net("dbg_trap"),
             dbg_pc: net("dbg_pc"),
+            dbg_reg: net("dbg_reg"),
+            dbg_data: net("dbg_data"),
             bus_req: net("bus_req"),
             bus_addr: net("bus_addr"),
         };
@@ -398,6 +410,7 @@ impl<'d> Console<'d> {
         for (name, width, value) in [
             ("tv_type", 2, setup.tv_type),
             ("cic_seed", 8, setup.cic_seed),
+            ("boot_ipl3", 1, u64::from(setup.boot_ipl3)),
             ("s_cmd_ready", 3, 0),
             ("s_wr_ready", 3, 0),
             ("s_rd_valid", 3, 0),
@@ -560,6 +573,8 @@ impl<'d> Console<'d> {
             let step = Step {
                 trap: self.get(self.n.dbg_trap) == 1,
                 pc: self.get(self.n.dbg_pc),
+                reg: self.get(self.n.dbg_reg),
+                value: self.get(self.n.dbg_data),
             };
             self.steps += 1;
             self.traps += u64::from(step.trap);
@@ -644,3 +659,44 @@ impl<'d> Console<'d> {
         );
     }
 }
+
+/// What every test program starts with: names for the registers it
+/// uses, and `print`, which sends `a1` bytes at `a0` (word aligned) to
+/// IS-Viewer the way n64-systemtest's `isviewer.rs` does — the text
+/// into the buffer a word at a time, each write after the PI's I/O busy
+/// bit has cleared, then the length.
+pub const PRELUDE: &str = "
+        .equ  MI_BASE,   0xA4300000
+        .equ  PI_BASE,   0xA4600000
+        .equ  RI_BASE,   0xA4700000
+        .equ  ISV_LEN,   0xB3FF0014
+        .equ  ISV_BUF,   0xB3FF0020
+
+        b     main
+        nop
+
+print:  li    t8, ISV_BUF
+        li    t9, PI_BASE
+        move  t7, a1
+print1: blez  t7, print3
+        nop
+        lw    t6, 0(a0)
+print2: lw    t5, 0x10(t9)
+        andi  t5, t5, 2
+        bnez  t5, print2
+        nop
+        sw    t6, 0(t8)
+        addiu a0, a0, 4
+        addiu t8, t8, 4
+        addiu t7, t7, -4
+        b     print1
+        nop
+print3: lw    t5, 0x10(t9)
+        andi  t5, t5, 2
+        bnez  t5, print3
+        nop
+        li    t8, ISV_LEN
+        sw    a1, 0(t8)
+        jr    ra
+        nop
+";

@@ -20,17 +20,17 @@ module n64_timing (
 );
     // Every input of the console, in the order of the concatenation
     // below.
-    localparam NI = 1 + 2 + 8 + 16 + 16 + 1 + 24 + 16 + 1 + 1 + 16 + 8 + 8;
+    localparam NI = 1 + 1 + 2 + 8 + 16 + 16 + 1 + 24 + 16 + 1 + 1 + 16 + 8 + 8;
 
     reg  [NI-1:0] in_q;
     always @(posedge clk) in_q <= {in_q[NI-2:0], din};
 
-    wire        hold, ld_valid, text_ready, pad_present;
+    wire        hold, boot_ipl3, ld_valid, text_ready, pad_present;
     wire [1:0]  tv_type;
     wire [7:0]  cic_seed, pad_x, pad_y;
     wire [15:0] dq_rise, dq_fall, ld_data, pad_buttons;
     wire [23:0] ld_addr;
-    assign {hold, tv_type, cic_seed, dq_rise, dq_fall, ld_valid, ld_addr,
+    assign {hold, boot_ipl3, tv_type, cic_seed, dq_rise, dq_fall, ld_valid, ld_addr,
             ld_data, text_ready, pad_present, pad_buttons, pad_x, pad_y} = in_q;
 
     wire        sdram_cke, sdram_cs_n, sdram_ras_n, sdram_cas_n, sdram_we_n;
@@ -44,7 +44,7 @@ module n64_timing (
 
     n64_console console (
         .clk(clk), .rst_n(rst_n), .hold(hold),
-        .tv_type(tv_type), .cic_seed(cic_seed),
+        .tv_type(tv_type), .cic_seed(cic_seed), .boot_ipl3(boot_ipl3),
         .sdram_cke(sdram_cke), .sdram_cs_n(sdram_cs_n),
         .sdram_ras_n(sdram_ras_n), .sdram_cas_n(sdram_cas_n),
         .sdram_we_n(sdram_we_n), .sdram_ba(sdram_ba), .sdram_a(sdram_a),

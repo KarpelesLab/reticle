@@ -207,9 +207,9 @@ for it, runs it from RDRAM, prints what the program writes to
 IS-Viewer, scans out a framebuffer the program draws, plays the samples
 it queues and reads it one controller. There is no RSP and no RDP yet,
 no filter on the picture, and no game, ever. On the XC7A100T-FGG484
-that console is 19 042 LUT6 and 5 956 flip-flops with the processor's
-FPU, under a third of the part; what has and has not been timed is in
-its README,
+that console, with the RSP of [`ip/cpu/n64_rsp`](../ip/cpu/n64_rsp) in
+it, is 36 453 LUT6 and 7 069 flip-flops, 57% of the part's tables with
+no RDP; what has and has not been timed is in its README,
 and none of the six new packages is in the footprint table below;
 their numbers are in `examples/n64/README.md`. Each has a README that
 says, behaviour by behaviour, which sentence of the n64brew wiki it is
