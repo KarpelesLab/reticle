@@ -1,0 +1,408 @@
+// n64_vi — the Nintendo 64's Video Interface: its registers, the raster
+// they describe, and the framebuffer scanned out of RDRAM onto it. No
+// filter.
+//
+// What it does
+//   Written from the n64brew wiki's "Video Interface" page; README.md
+//   says which sentence each behaviour is and what was chosen where the
+//   page says nothing.
+//
+//   The sixteen registers at 0440_0000, on the register port of
+//   docs/n64.md §3.2, mirrored every 0x40 bytes.
+//
+//   The raster. One pulse of `vclk_en` is one period of the console's
+//   video clock, a quarter of a pixel. A line is VI_H_TOTAL + 1 of
+//   them, a field is the half-lines 0 to VI_V_TOTAL counted two at a
+//   time, and VI_V_CURRENT is that count with the field in bit 0: with
+//   VI_V_TOTAL odd (progressive) every field is the same; with it even
+//   (interlaced) the field alternates and the odd one is a line
+//   shorter. Nothing runs while VI_CTRL's TYPE is 0: no sync, no
+//   interrupt, VI_V_CURRENT fixed at zero.
+//
+//   The interrupt is raised at the start of the line whose half-line
+//   matches VI_V_INTR — with the part's quirk in interlaced modes when
+//   bit 0 of VI_V_INTR is clear — and cleared by any write of
+//   VI_V_CURRENT. `irq` is that flag, a level.
+//
+//   The picture. A line is active from half-line V_START to V_END and a
+//   pixel of it from H_START to H_END, both from VI_H_VIDEO and
+//   VI_V_VIDEO, the second latched at the start of each field. For each
+//   active pixel one `vid_valid` strobe carries its colour; `vid_hsync`
+//   and `vid_vsync` are levels, VI_BURST's HSYNC_WIDTH pixels and
+//   VSYNC_HEIGHT + 1 half-lines long from the start of the line and of
+//   the field; `vid_frame` pulses at the start of every field and
+//   `vid_field` is which, bit 0 of VI_V_CURRENT. That is
+//   the console's own raster, 640 by some 240 for the usual NTSC
+//   settings: nothing here scales it to a display.
+//
+//   The framebuffer is sampled as the registers say and no more
+//   cleverly: for the pixel `i` of an active line, the framebuffer
+//   pixel (X_OFFSET + i * X_SCALE) >> 10 of the row (Y_OFFSET + line *
+//   Y_SCALE) >> 10, the nearest one below, which is what the part does
+//   with AA_MODE set to REPLICATE. Rows are WIDTH pixels apart from
+//   VI_ORIGIN. TYPE 2 is 5/5/5/3, sixteen bits, red in bits 15:11; TYPE
+//   3 is 8/8/8/8. Five bits become eight by repeating their top three.
+//
+//   A row is read through one port of `n64_rdram` during the line
+//   before it is shown, into one of two line buffers, in bursts that
+//   stop at every sixteenth word; the buffers change places at the
+//   start of the line. `late` pulses when a row had not all arrived by
+//   then.
+//
+// What it does not do
+//   The filter: anti-aliasing, resampling (interpolation), divot,
+//   de-dither, gamma and its dither. Their bits of VI_CTRL are held and
+//   ignored, and the ninth bits of RDRAM, which the filter reads, are
+//   not looked at.
+//
+//   More than 1024 framebuffer pixels in a line: the line buffers hold
+//   that many, and a scale that asks for more shows the first 1024.
+//
+//   The leap registers (PAL's alternating line length), the colour
+//   burst registers, SERRATE's half-line offset of one field, and the
+//   line buffer test registers: held, or reading zero, and without
+//   effect. An active region that begins on a field's very first line
+//   shows that line from a buffer nothing filled.
+module n64_vi (
+    input  wire        clk,
+    input  wire        rst_n,
+    // One pulse per period of the video clock: a quarter pixel.
+    input  wire        vclk_en,
+
+    input  wire        reg_req,
+    input  wire        reg_we,
+    input  wire [19:2] reg_addr,
+    input  wire [31:0] reg_wdata,
+    output wire        reg_ready,
+    output wire [31:0] reg_rdata,
+    output wire        irq,
+
+    // One port of n64_rdram; it only reads.
+    output wire        cmd_valid,
+    input  wire        cmd_ready,
+    output wire [21:0] cmd_addr,
+    output wire [3:0]  cmd_len,
+    input  wire        rd_valid,
+    input  wire [17:0] rd_data,
+    input  wire        rd_last,
+
+    // The console's raster.
+    output wire        vid_valid,
+    output wire [7:0]  vid_r,
+    output wire [7:0]  vid_g,
+    output wire [7:0]  vid_b,
+    output wire        vid_hsync,
+    output wire        vid_vsync,
+    output wire        vid_frame,
+    output wire        vid_field,
+    output wire        late
+);
+    // ------------------------------------------------------------------
+    // The registers
+    // ------------------------------------------------------------------
+    reg [16:0] ctrl;
+    reg [23:0] origin;
+    reg [11:0] width;
+    reg [9:0]  v_intr;
+    reg [29:0] burst;
+    reg [9:0]  v_total;
+    reg [11:0] h_total;
+    reg [4:0]  leap;
+    reg [11:0] leap_a, leap_b;
+    reg [9:0]  h_start, h_end;
+    reg [9:0]  v_start, v_end;
+    reg [9:0]  vb_start, vb_end;
+    reg [11:0] x_off, x_scale;
+    reg [11:0] y_off, y_scale;
+    reg [6:0]  test_addr;
+    reg        irq_f;
+
+    reg        ack;
+    reg [31:0] rdata;
+    wire       go  = reg_req && !ack;
+    wire [3:0] num = reg_addr[5:2];
+
+    assign reg_ready = ack;
+    assign reg_rdata = rdata;
+    assign irq       = irq_f;
+
+    wire       on     = ctrl[1];           // TYPE 2 or 3
+    wire       type32 = ctrl[0];
+
+    // ------------------------------------------------------------------
+    // The raster
+    // ------------------------------------------------------------------
+    reg [11:0] h;              // quarter pixels along the line
+    reg [9:0]  v;              // VI_V_CURRENT: half-lines, the field in bit 0
+    reg [9:0]  vs_l, ve_l;     // VI_V_VIDEO as the field began
+    reg        line_on;        // this line is inside V_START..V_END
+    reg        frame_q;
+
+    wire        line_end = vclk_en && on && (h == h_total);
+    wire [10:0] v_next   = {1'b0, v} + 11'd2;
+    wire        wrap     = (v_next > {1'b0, v_total});
+    wire        field_n  = v_total[0] ? v[0] : ~v[0];
+    wire [9:0]  v_new    = wrap ? {9'd0, field_n} : v_next[9:0];
+    wire [9:0]  vs_new   = wrap ? v_start : vs_l;
+    wire [9:0]  ve_new   = wrap ? v_end : ve_l;
+
+    // The interrupt's match on the line about to begin.
+    wire [9:0]  intr_m1  = (v_intr == 10'd0) ? v_total : v_intr - 10'd1;
+    wire        by_line  = (v_new[9:1] == v_intr[9:1]);
+    wire        match    = (v_total[0] || v_intr[0]) ? by_line
+                         : (v_new == v_intr) || (v_new == intr_m1);
+
+    wire [9:0]  x        = h[11:2];
+    wire        pix      = vclk_en && on && (h[1:0] == 2'd0);
+    wire        pix_on   = pix && line_on && (x >= h_start) && (x < h_end);
+
+    assign vid_hsync = on && (x < {2'd0, burst[7:0]});
+    assign vid_vsync = on && (v <= {6'd0, burst[19:16]});
+    assign vid_frame = frame_q;
+    assign vid_field = v[0];
+
+    // ------------------------------------------------------------------
+    // Fetching a row
+    // ------------------------------------------------------------------
+    localparam [2:0] F_IDLE = 3'd0,
+                     F_ROW  = 3'd1,   // step to the row wanted
+                     F_SIZE = 3'd2,   // how many pixels of it
+                     F_CMD  = 3'd3,   // a burst's command
+                     F_DATA = 3'd4;   // its words
+
+    reg [2:0]  fs;
+    reg        disp_sel;       // the buffer being shown
+    reg        primed;         // the other buffer was asked for the next line
+    reg [21:0] yacc;           // the row wanted, 12.10
+    reg [11:0] yrow;           // the row `off` is at
+    reg [23:0] off;            // its bytes from VI_ORIGIN
+    reg [21:0] wa;             // the next word to read
+    reg [11:0] left;           // words still to read
+    reg [9:0]  wi;             // the next pixel of the buffer to write
+    reg        half;           // the first word of a 32-bit pixel is held
+    reg [15:0] hold;
+    reg        late_q;
+
+    wire [9:0]  npix     = h_end - h_start;
+    // The last framebuffer pixel a line shows, and so how many to read.
+    wire [9:0]  npix_m1  = npix - 10'd1;
+    wire [22:0] prod     = npix_m1 * x_scale + {11'd0, x_off};
+    wire [13:0] n_want   = {1'b0, prod[22:10]} + 14'd1;
+    wire [10:0] n_src    = (n_want > 14'd1024) ? 11'd1024 : n_want[10:0];
+    wire [23:0] row_step = type32 ? {10'd0, width, 2'b00} : {11'd0, width, 1'b0};
+    wire [23:0] row_at   = origin + off;
+    wire [4:0]  to_edge  = 5'd16 - {1'b0, wa[3:0]};
+    wire [4:0]  blen     = (left >= {7'd0, to_edge}) ? to_edge : left[4:0];
+    wire [4:0]  blen_m1  = blen - 5'd1;
+
+    assign cmd_valid = (fs == F_CMD);
+    assign cmd_addr  = wa;
+    assign cmd_len   = blen_m1[3:0];
+    assign late      = late_q;
+
+    // The line about to begin, and the one after it.
+    wire [10:0] v_after  = {1'b0, v_new} + 11'd2;
+    wire        after_on = (v_after <= {1'b0, v_total}) &&
+                           (v_after[9:0] >= vs_new) && (v_after[9:0] < ve_new) &&
+                           (npix != 10'd0);
+    wire        after_first = (v_new < vs_new);
+    wire        new_sel  = primed ? ~disp_sel : disp_sel;
+
+    // ------------------------------------------------------------------
+    // The line buffers: two of 1024 pixels
+    // ------------------------------------------------------------------
+    reg [23:0] lbuf [0:2047];
+    reg [23:0] lq;
+    reg [19:0] xacc;           // the framebuffer pixel wanted, 10.10
+    reg        show;           // `lq` is a pixel to give
+
+    wire [4:0]  r5 = rd_data[15:11];
+    wire [4:0]  g5 = rd_data[10:6];
+    wire [4:0]  b5 = rd_data[5:1];
+    wire [23:0] px16 = {r5, r5[4:2], g5, g5[4:2], b5, b5[4:2]};
+    wire [23:0] px32 = {hold, rd_data[15:8]};
+    wire        lwe  = (fs == F_DATA) && rd_valid && (!type32 || half);
+
+    always @(posedge clk) begin
+        if (lwe)
+            lbuf[{~disp_sel, wi}] <= type32 ? px32 : px16;
+        lq <= lbuf[{disp_sel, xacc[19:10]}];
+    end
+
+    assign vid_valid = show;
+    assign vid_r     = lq[23:16];
+    assign vid_g     = lq[15:8];
+    assign vid_b     = lq[7:0];
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            ctrl <= 17'd0; origin <= 24'd0; width <= 12'd0;
+            v_intr <= 10'h3FF; burst <= 30'd1; v_total <= 10'd0;
+            h_total <= 12'h7FF; leap <= 5'd0; leap_a <= 12'd0; leap_b <= 12'd0;
+            h_start <= 10'd0; h_end <= 10'd0; v_start <= 10'd0; v_end <= 10'd0;
+            vb_start <= 10'd0; vb_end <= 10'd0;
+            x_off <= 12'd0; x_scale <= 12'd0; y_off <= 12'd0; y_scale <= 12'd0;
+            test_addr <= 7'd0; irq_f <= 1'b0;
+            ack <= 1'b0; rdata <= 32'd0;
+            h <= 12'd0; v <= 10'd0; vs_l <= 10'd0; ve_l <= 10'd0;
+            line_on <= 1'b0; frame_q <= 1'b0;
+            fs <= F_IDLE; disp_sel <= 1'b0; primed <= 1'b0;
+            yacc <= 22'd0; yrow <= 12'd0; off <= 24'd0; wa <= 22'd0;
+            left <= 12'd0; wi <= 10'd0; half <= 1'b0; hold <= 16'd0;
+            late_q <= 1'b0; xacc <= 20'd0; show <= 1'b0;
+        end else begin
+            ack     <= go;
+            frame_q <= 1'b0;
+            late_q  <= 1'b0;
+            show    <= pix_on;
+
+            // ----------------------------------------------------------
+            // The raster
+            // ----------------------------------------------------------
+            if (!on) begin
+                h <= 12'd0;
+                v <= 10'd0;
+                line_on <= 1'b0;
+                primed  <= 1'b0;
+            end else if (vclk_en) begin
+                h <= (h == h_total) ? 12'd0 : h + 12'd1;
+            end
+            if (pix_on)
+                xacc <= xacc + {8'd0, x_scale};
+            if (line_end) begin
+                v       <= v_new;
+                vs_l    <= vs_new;
+                ve_l    <= ve_new;
+                frame_q <= wrap;
+                line_on <= (v_new >= vs_new) && (v_new < ve_new);
+                xacc    <= {8'd0, x_off};
+                if (match)
+                    irq_f <= 1'b1;
+                // The buffers change places, and the next row is asked
+                // for.
+                disp_sel <= new_sel;
+                primed   <= after_on;
+                if (primed && fs != F_IDLE)
+                    late_q <= 1'b1;
+                if (after_on) begin
+                    if (after_first) begin
+                        yacc <= {12'd0, y_off[9:0]};
+                        yrow <= 12'd0;
+                        off  <= 24'd0;
+                    end else begin
+                        yacc <= yacc + {10'd0, y_scale};
+                    end
+                    fs <= F_ROW;
+                end else begin
+                    fs <= F_IDLE;
+                end
+            end else begin
+                // ------------------------------------------------------
+                // Fetching
+                // ------------------------------------------------------
+                case (fs)
+                    F_ROW: begin
+                        if (yrow < yacc[21:10]) begin
+                            yrow <= yrow + 12'd1;
+                            off  <= off + row_step;
+                        end else begin
+                            fs <= F_SIZE;
+                        end
+                    end
+                    F_SIZE: begin
+                        wa   <= row_at[22:1];
+                        left <= type32 ? {n_src, 1'b0} : {1'b0, n_src};
+                        wi   <= 10'd0;
+                        half <= 1'b0;
+                        fs   <= F_CMD;
+                    end
+                    F_CMD: begin
+                        if (cmd_ready)
+                            fs <= F_DATA;
+                    end
+                    F_DATA: begin
+                        if (rd_valid) begin
+                            wa   <= wa + 22'd1;
+                            left <= left - 12'd1;
+                            if (type32 && !half) begin
+                                hold <= rd_data[15:0];
+                                half <= 1'b1;
+                            end else begin
+                                half <= 1'b0;
+                                wi   <= wi + 10'd1;
+                            end
+                            if (rd_last)
+                                fs <= (left == 12'd1) ? F_IDLE : F_CMD;
+                        end
+                    end
+                    default: ;
+                endcase
+            end
+
+            // ----------------------------------------------------------
+            // Register access
+            // ----------------------------------------------------------
+            if (go && !reg_we) begin
+                case (num)
+                    4'd0:  rdata <= {15'd0, ctrl};
+                    4'd1:  rdata <= {8'd0, origin};
+                    4'd2:  rdata <= {20'd0, width};
+                    4'd3:  rdata <= {22'd0, v_intr};
+                    4'd4:  rdata <= {22'd0, v};
+                    4'd5:  rdata <= {2'd0, burst};
+                    4'd6:  rdata <= {22'd0, v_total};
+                    4'd7:  rdata <= {11'd0, leap, 4'd0, h_total};
+                    4'd8:  rdata <= {4'd0, leap_a, 4'd0, leap_b};
+                    4'd9:  rdata <= {6'd0, h_start, 6'd0, h_end};
+                    4'd10: rdata <= {6'd0, v_start, 6'd0, v_end};
+                    4'd11: rdata <= {6'd0, vb_start, 6'd0, vb_end};
+                    4'd12: rdata <= {4'd0, x_off, 4'd0, x_scale};
+                    4'd13: rdata <= {4'd0, y_off, 4'd0, y_scale};
+                    4'd14: rdata <= {25'd0, test_addr};
+                    default: rdata <= 32'd0;
+                endcase
+            end
+            if (go && reg_we) begin
+                case (num)
+                    4'd0:  ctrl      <= reg_wdata[16:0];
+                    4'd1:  origin    <= reg_wdata[23:0];
+                    4'd2:  width     <= reg_wdata[11:0];
+                    4'd3:  v_intr    <= reg_wdata[9:0];
+                    4'd4:  irq_f     <= 1'b0;
+                    4'd5:  burst     <= reg_wdata[29:0];
+                    4'd6:  v_total   <= reg_wdata[9:0];
+                    4'd7:  begin
+                        leap    <= reg_wdata[20:16];
+                        h_total <= reg_wdata[11:0];
+                    end
+                    4'd8:  begin
+                        leap_a <= reg_wdata[27:16];
+                        leap_b <= reg_wdata[11:0];
+                    end
+                    4'd9:  begin
+                        h_start <= reg_wdata[25:16];
+                        h_end   <= reg_wdata[9:0];
+                    end
+                    4'd10: begin
+                        v_start <= reg_wdata[25:16];
+                        v_end   <= reg_wdata[9:0];
+                    end
+                    4'd11: begin
+                        vb_start <= reg_wdata[25:16];
+                        vb_end   <= reg_wdata[9:0];
+                    end
+                    4'd12: begin
+                        x_off   <= reg_wdata[27:16];
+                        x_scale <= reg_wdata[11:0];
+                    end
+                    4'd13: begin
+                        y_off   <= reg_wdata[27:16];
+                        y_scale <= reg_wdata[11:0];
+                    end
+                    4'd14: test_addr <= reg_wdata[6:0];
+                    default: ;
+                endcase
+            end
+        end
+    end
+endmodule

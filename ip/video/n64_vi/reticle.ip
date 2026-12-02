@@ -1,0 +1,43 @@
+# n64_vi: the Nintendo 64's Video Interface without its filter. The
+# sixteen registers, the raster they describe counted in pulses of a
+# video-clock enable, the interrupt, and the framebuffer in RDRAM
+# sampled nearest-pixel through VI_X_SCALE and VI_Y_SCALE onto the
+# console's own raster: a strobe and a colour per active pixel, two
+# sync levels and a pulse per field. README.md says what each register
+# does here and which of them are only held.
+name n64_vi
+version 0.1.0
+license MIT
+description "Nintendo 64 Video Interface, unfiltered: registers, raster and interrupt from them, 5/5/5/3 and 8/8/8/8 framebuffers scanned out of RDRAM through the X and Y scale registers as a pixel strobe with RGB, sync levels and a field pulse"
+
+top n64_vi
+target xc7
+
+source rtl/n64_vi.v
+
+port clk in
+port rst_n in
+port vclk_en in
+port reg_req in
+port reg_we in
+port reg_addr in 18
+port reg_wdata in 32
+port reg_ready out
+port reg_rdata out 32
+port irq out
+port cmd_valid out
+port cmd_ready in
+port cmd_addr out 22
+port cmd_len out 4
+port rd_valid in
+port rd_data in 18
+port rd_last in
+port vid_valid out
+port vid_r out 8
+port vid_g out 8
+port vid_b out 8
+port vid_hsync out
+port vid_vsync out
+port vid_frame out
+port vid_field out
+port late out

@@ -1,0 +1,193 @@
+# n64_vi — the Nintendo 64's Video Interface, without its filter
+
+The sixteen VI registers, the raster they describe, the interrupt, and
+the framebuffer in RDRAM sampled onto that raster through the X and Y
+scale registers. It is step 4 of [`docs/n64.md`](../../../docs/n64.md).
+
+**There is no filter.** A console's VI anti-aliases, resamples with
+interpolation, removes divots, de-dithers and gamma-corrects, each as
+`VI_CTRL` asks. None of that is here: every screen pixel is the one
+framebuffer pixel nearest below it, which on a console is the picture
+with `AA_MODE` set to `REPLICATE` and the other filters off. Software
+that sets other modes gets this picture, not the console's.
+
+It was written from the n64brew wiki's *Video Interface* page. **No
+emulator's source and no other core's source was read.** Nothing here
+has been on a board or seen on a display.
+
+## What it gives a board
+
+The console's own raster, in the console's own time. Nothing is scaled,
+rotated or re-timed for a display: that is the board's business.
+
+| Signal | |
+|---|---|
+| `vid_valid` | high for one `clk` cycle with each **active** pixel |
+| `vid_r`, `vid_g`, `vid_b` | that pixel, eight bits a channel, valid in that cycle |
+| `vid_hsync` | a level: high for `HSYNC_WIDTH` pixels from the start of each line |
+| `vid_vsync` | a level: high for `VSYNC_HEIGHT + 1` half-lines from the start of each field |
+| `vid_frame` | one cycle at the start of every field |
+| `vid_field` | a level: bit 0 of `VI_V_CURRENT`, which alternates in interlaced modes and is constant in progressive ones |
+| `late` | one cycle when a row had not been read in time; the line shown then is partly the line two before |
+
+`vclk_en` is the video clock as an enable on `clk`: one pulse is a
+quarter of a pixel, as `VI_H_TOTAL` counts. With the usual NTSC
+registers a line is 3 094 of them and has 640 active pixels, and a
+field is 263 lines of which 237 are active; the pixel rate is a quarter
+of the video clock, 12.17 MHz. A pixel's strobe comes one `clk` cycle
+after the `vclk_en` pulse that begins it, so the strobes are as evenly
+spaced as that enable is.
+
+Blanking is the absence of strobes. A board that wants a position
+counts lines from `vid_frame` and pixels from `vid_hsync`'s rise; the
+first active pixel of a line is `H_START` pixels after it.
+
+## The registers
+
+At `0440_0000` on the register port of `docs/n64.md` §3.2, mirrored
+every 0x40 bytes (the wiki's *Memory map* gives the mask `0x001FFFC0`).
+
+| Offset | Register | Held | Does |
+|---|---|---|---|
+| 00 | `VI_CTRL` | 17 bits | `TYPE` (1:0): 0 and 1 off, 2 sixteen bits, 3 thirty-two. **The rest is held and ignored**: the filter's bits, `SERRATE`, the test bits, `PIXEL_ADVANCE` |
+| 04 | `VI_ORIGIN` | 24 bits | the framebuffer's address; taken afresh for every row |
+| 08 | `VI_WIDTH` | 12 bits | pixels from one row to the next |
+| 0C | `VI_V_INTR` | 10 bits, `0x3FF` at reset | the half-line of the interrupt |
+| 10 | `VI_V_CURRENT` | — | reads the half-line, the field in bit 0; any write clears the interrupt |
+| 14 | `VI_BURST` | 30 bits, 1 at reset | `HSYNC_WIDTH` (7:0) and `VSYNC_HEIGHT` (19:16) time the two syncs; the colour burst's fields are held |
+| 18 | `VI_V_TOTAL` | 10 bits | half-lines in a field, less one; bit 0 clear is interlaced |
+| 1C | `VI_H_TOTAL` | 12 bits, `0x7FF` at reset, and `LEAP` | quarter pixels in a line, less one. `LEAP` is held |
+| 20 | `VI_H_TOTAL_LEAP` | 24 bits | held |
+| 24 | `VI_H_VIDEO` | 10 + 10 bits | the first active pixel and the first after |
+| 28 | `VI_V_VIDEO` | 10 + 10 bits | the first active half-line and the first after; latched at each field's start |
+| 2C | `VI_V_BURST` | 10 + 10 bits | held |
+| 30 | `VI_X_SCALE` | 12 + 12 bits | offset and step along a row, 2.10 |
+| 34 | `VI_Y_SCALE` | 12 + 12 bits | offset (ten bits of it used, as the wiki says) and step down the rows, 2.10 |
+| 38 | `VI_TEST_ADDR` | 7 bits | held |
+| 3C | `VI_STAGED_DATA` | — | reads zero |
+
+## The raster
+
+`VI_V_CURRENT` is the count of half-lines with the field in its bit 0,
+and it steps by two a line. A field ends when the next step would pass
+`VI_V_TOTAL`.
+
+* **Progressive**, `VI_V_TOTAL` odd: every field starts from the same
+  bit 0. With 525 the values are 0, 2, … 0x20C — 263 lines — as the
+  wiki lists them.
+* **Interlaced**, `VI_V_TOTAL` even: bit 0 alternates, and the odd field
+  is a line shorter: with 524, "0x0, 0x2, 0x4, ..., 0x20C, 0x1, 0x3,
+  0x5, ..., 0x20B".
+* **Off**, `TYPE` 0: "this register is fixed to 0, and never changes",
+  there is no sync and "no VI interrupt is ever generated". `TYPE` 1 is
+  reserved on the part and is treated as off here.
+
+The interrupt is raised at the start of the line whose half-line
+matches `VI_V_INTR`, comparing bits 9:1 — except in interlaced modes
+with bit 0 of `VI_V_INTR` clear, where "interrupts in odd fields are
+triggered one line before the actual match": 14 gives 14 and 13, and 0
+gives 0 and the last line of the even field. All three cases are the
+wiki's own examples and `the_interrupt_comes_on_the_half_line_asked_for`
+asserts them.
+
+**What the field bit starts as** after a change from interlaced to
+progressive the wiki calls variable ("sometimes FIELD stays fixed to
+1"). Here it stays whatever it was.
+
+## The picture
+
+For active line *k* of a field (counting from 0) and active pixel *i*
+of it, the colour is framebuffer pixel
+
+    x = (X_OFFSET + i * X_SCALE) >> 10        of row
+    y = (Y_OFFSET + k * Y_SCALE) >> 10
+
+read from `VI_ORIGIN + (y * VI_WIDTH + x) * 2` in 5/5/5/3 — red in bits
+15:11, green 10:6, blue 5:1, bit 0 coverage and ignored — or `* 4` in
+8/8/8/8, red first. "The VI keeps an internal accumulated vertical
+offset ... initialized with Y_OFFSET ... and then Y_SCALE is added to
+it every scanline" is the row; the row's address is `VI_ORIGIN` as it
+stands when the row is read plus an offset that is only ever stepped,
+which is the page's "that offset is *not* reset when ORIGIN changes".
+
+**Five bits become eight by repeating the top three** (`{c, c[4:2]}`),
+so that 31 is 255. What the console's DAC makes of five bits was not
+found stated; this is a choice.
+
+**How it is read.** At the start of each line the row for the *next*
+line is asked for, into the line buffer not being shown: the row's
+address is worked out (a few cycles of stepping, no multiplier), the
+number of pixels the line will use is `((H_END - H_START - 1) * X_SCALE
++ X_OFFSET) >> 10`, plus one (one DSP), and they are read through one
+port of [`n64_rdram`](../../memory/n64_rdram) in bursts that end at
+every sixteenth word. At the next line's start the buffers change
+places. A 320-pixel row of sixteen bits is twenty bursts.
+
+**Whether the console's RDRAM keeps up with the widest rows is not
+known.** A 640-pixel row of thirty-two bits is eighty bursts in the
+3 970 `clk` cycles an NTSC line has at 62.5 MHz, fifty cycles a burst,
+through an arbiter that serves one transaction at a time
+(`tests/ip_n64_rdram.rs` counts 91 cycles for three bursts of eight
+words there, with nothing else asking). It has not been tried; `late`
+is how a board or a test would see it fail.
+
+## What is not done
+
+* **The filter**, as above, and so RDRAM's ninth bits, which only it
+  reads.
+* **More than 1 024 framebuffer pixels a line.** The line buffers hold
+  that many; an `X_SCALE` above 1.6 on a 640-pixel line shows the first
+  1 024.
+* **PAL's leap lines**, the colour burst, and **`SERRATE`**: the odd
+  field is not offset by half a line, because there is no analogue
+  signal for the offset to be in. A board that de-interlaces has
+  `vid_field` to tell the two fields apart, and puts the odd one half a
+  line down itself.
+* **The pixels the part blanks after `H_START`** while its filter
+  loads. The picture here starts at `H_START` exactly.
+* **The part's errata**: the garbage at `X_SCALE` ≤ 0x200 with
+  `H_START` < 128 in 16-bit `REPLICATE` mode, the wrong pixels above
+  0x800 and 0xE00, `Y_SCALE` above 0xC00, the hangs. This shows the
+  picture the registers describe.
+* **An active region on a field's first line**: its row cannot have
+  been asked for a line early, and it is shown from a stale buffer.
+* **The line buffer test registers.**
+
+## What the tests would and would not catch
+
+`tests/ip_n64_vi.rs`: the block alone on the compiled simulator, on a
+model of an RDRAM port that answers after varying delays and whose
+memory is a function of the address. A frame is taken off the outputs
+by cycle, so a pixel a cycle early or on the wrong line fails even with
+the right colour.
+
+| Test | Catches | Does not catch |
+|---|---|---|
+| `lines_of_640_pixels_are_scanned_out` | a wrong pixel, place or colour, on NTSC's line with the usual 320-wide scale | |
+| `a_320_by_240_frame_is_scanned_out` (`#[ignore]`) | the same over a whole NTSC field, 151 680 pixels | |
+| `a_32_bit_frame_through_odd_scales` | 8/8/8/8, both offsets, scales that are not powers of two, a framebuffer not on a 32-byte boundary, more than a row a line | the part's errata at large scales |
+| `fields_alternate_when_v_total_is_even` | the two fields' lengths and active lines | `SERRATE`, which does nothing |
+| `the_interrupt_comes_on_the_half_line_asked_for` | every case the wiki gives of `VI_V_INTR` | |
+| `sync_is_as_long_as_vi_burst_says` | both syncs, counted | whether a display wants these |
+| `the_registers_hold_what_the_wiki_says` | widths, reset values, the mirror, `TYPE` 0 | |
+| `late_says_when_rdram_did_not_keep_up` | `late`, and recovery | |
+
+Broken on purpose, each caught: green a bit low; `VI_V_INTR`'s bit 0
+not ignored; `Y_SCALE`, `X_OFFSET` and `Y_OFFSET` ignored; the early
+interrupt not wrapping; fields never alternating; red and green
+exchanged at 32 bits; 32-bit rows half as far apart; vsync a half-line
+short — the last only after the test's `VSYNC_HEIGHT` was made a value
+where it shows.
+
+The reference the frames are compared with is the two formulas above,
+written by the reader who wrote the RTL from the same page. It catches
+the RTL leaving them. It cannot say they are what a console does, and
+for the unfiltered picture there is no public capture to hold it to
+that this project has found.
+
+## Resources
+
+On the XC7A100T at grade 2, alone: 995 LUT6 three levels deep, 483
+flip-flops, one DSP48E1, and the line buffers in one RAMB36E1 and one
+RAMB18E1. No timing was run on it alone; the console it is in is timed
+in [`examples/n64/README.md`](../../../examples/n64/README.md).

@@ -46,6 +46,8 @@ use reticle::source::SourceMap;
 use reticle::verilog::{Dialect, ElabOptions, NoIncludes, elaborate, parse_source};
 
 use crate::n64_asm::{self, Image};
+
+pub mod unit;
 use crate::sdram_model::{Pins, Sdram, Timing, initial};
 
 /// Where the cartridge's image starts in the SDRAM, in words:
