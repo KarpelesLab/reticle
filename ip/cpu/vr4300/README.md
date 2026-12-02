@@ -259,6 +259,7 @@ model alone:
 | the latch behind the unused CP0 numbers, on DMTC0 | all 64 bits |
 | SC, SCD | do not clear the link bit; only ERET does |
 | a jump or branch in a delay slot | follows from the two program counters; measured for J, JAL, JR and JALR only |
+| a COP0 instruction with bit 25 set whose function is none of TLBR, TLBWI, TLBWR, TLBP, ERET | nothing at all, and no exception. **This was Reserved Instruction until 2026-12-02 and that was wrong**, as far as can be inferred: n64-systemtest executes functions `0x20`, `0x25` and `0x2C` — an emulator's debug channel, `emux.rs` — before it has installed an exception handler and from inside the handler itself, and it is a ROM that runs on consoles. No test of the ROM *measures* it, so it is here and not in the measured list; found when the ROM first ran on the executor (`tests/n64_executor.rs`) and died on its first line of text. COP0 with bit 25 clear and `rs` not a move is still Reserved Instruction, on nothing but the old guess |
 
 ## What the tests would and would not catch
 
@@ -266,7 +267,7 @@ model alone:
 
 | Test | Catches | Does not catch |
 |---|---|---|
-| `the_core_runs_the_corpus_as_the_model_does` | any difference between the RTL and the model in what a step did: which address, which register, what value, exception or not — over 46 programs and 21 528 steps, then the registers, HI, LO, the program counter and every word written | anything both got wrong; anything no program does. The random programs do not reach user mode or the TLB; the directed ones do |
+| `the_core_runs_the_corpus_as_the_model_does` | any difference between the RTL and the model in what a step did: which address, which register, what value, exception or not — over 46 programs and 21 518 steps, then the registers, HI, LO, the program counter and every word written | anything both got wrong; anything no program does. The random programs do not reach user mode or the TLB; the directed ones do |
 | `…_on_a_bus_that_makes_it_wait` | a dependence on the bus answering at once | a memory that answers *wrongly* |
 | `a_broken_core_does_not_pass` | a harness that cannot fail: five faults, each the manual's reading of something the part does differently or an off-by-one, each caught by the case that exists for it | faults outside those five behaviours |
 | `instructions_take_the_clocks_the_header_says` | the table above drifting from the RTL | |
@@ -283,11 +284,20 @@ that a failure names the first one that differs, and
 `RETICLE_VR4300_VECTORS=FILE` runs it.
 
 **Not verified at all:** anything on a part; the core inside a system
-(its only memory so far is a test's array); a real program — no compiler
-for MIPS is installed on the machine this was written on, so every
-instruction the core has run was assembled by the model's own assembler,
-whose encodings QEMU accepts; n64-systemtest's own ROM, which needs the
-FPU and the rest of the console before it can run.
+(its only memory so far is a test's array); a real program *on the RTL* —
+every instruction the core has run was assembled by the model's own
+assembler, whose encodings QEMU accepts.
+
+**The model has since run a real program, and the RTL has not.** The
+model's transcription to Rust (`tests/n64/`, held to the model by this
+corpus) runs n64-systemtest's own ROM, compiled by rustc and booted by
+libdragon's boot code, to its last line: of its 3 721 tests the 321 that
+fail are all tests of something that executor does not have — an RSP, an
+RDP, caches — and every test of the integer core, the exceptions, the
+TLB, CP0 and the privilege modes passes. That is the model held to
+consoles by a ROM rather than by the 762 values transcribed from its
+source, and it found one thing the transcription could not: the COP0
+row in the table above. `docs/n64.md` section 10 has the account.
 
 ## Resources and timing
 
@@ -378,6 +388,12 @@ when a floating-point exception fires, `Cause.CE` is whatever the *next*
 instruction's coprocessor number is — which is the pipeline showing, and
 which a multi-cycle core has to imitate deliberately because it will not
 happen by itself.
+
+**A first model of it exists, in the wrong place.** The executor of
+`docs/n64.md` section 10 has a CP1 (`tests/n64/fpu.rs`) because the ROM
+cannot print without one, and every CP1 test in the ROM's default build
+passes on it. It is not in `tools/vr4300_model.py` yet and there is no
+RTL: carrying it to both is step 2.
 
 Those conditions are the whole difficulty and they are measured, not
 specified: that ROM has 5 800 lines of CP1 tests saying what hardware

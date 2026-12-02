@@ -500,7 +500,9 @@ module vr4300 #(
                         6'd6:    d_tlbwr = 1'b1;
                         6'd8:    d_tlbp  = 1'b1;
                         6'd24:   d_eret  = 1'b1;
-                        default: d_ri    = 1'b1;
+                        // Any other function does nothing: n64-systemtest
+                        // runs three of them with no handler installed.
+                        default: ;
                     endcase
                 end else begin
                     d_ri = 1'b1;

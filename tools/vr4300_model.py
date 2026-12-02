@@ -1020,6 +1020,14 @@ class Cpu:
                 self.llbit = 0
                 self.pc, self.npc, self.bd = to, (to + 4) & M64, False
                 return ("R", pc, 0, 0)
+            elif rs >= 16:
+                # Any other function does nothing, and is not Reserved
+                # Instruction. Inferred, not measured by a test: the ROM
+                # n64-systemtest executes functions 0x20, 0x25 and 0x2C
+                # (`emux.rs`, an emulator's debug channel) before it has
+                # installed an exception handler, and from inside its
+                # handler, and it runs on consoles.
+                pass
             else:
                 raise Exc(RI)
         elif mn in ("cop1", "lwc1", "ldc1", "swc1", "sdc1"):
