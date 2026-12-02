@@ -306,7 +306,11 @@ module h264_deblock #(
     // right from the cycle after the plane or the macroblock changes,
     // and no edge is filtered until a band has been loaded, which is
     // nine cycles or more. They were formed as each line was taken, in
-    // front of the tables.
+    // front of the tables. The QPs and offsets they are made of are
+    // registered first: the descriptor's ring is a block RAM, which
+    // answers 2.2 ns into the cycle.
+    reg  [5:0] qq_r, ql_r, qt_r;
+    reg  signed [4:0] oa_r, ob_r;
     function [11:0] index_ab;             // {indexA, indexB}
         input [5:0] qp_p;
         input [5:0] qp_q;
@@ -314,8 +318,8 @@ module h264_deblock #(
         reg signed [7:0] ia_s, ib_s;
         begin
             qpav = ({1'b0, qp_p} + {1'b0, qp_q} + 7'd1) >> 1;
-            ia_s = $signed({1'b0, qpav}) + {{3{off_a[4]}}, off_a};
-            ib_s = $signed({1'b0, qpav}) + {{3{off_b[4]}}, off_b};
+            ia_s = $signed({1'b0, qpav}) + {{3{oa_r[4]}}, oa_r};
+            ib_s = $signed({1'b0, qpav}) + {{3{ob_r[4]}}, ob_r};
             index_ab = {ia_s[7] ? 6'd0 : ((ia_s > 8'sd51) ? 6'd51 : ia_s[5:0]),
                         ib_s[7] ? 6'd0 : ((ib_s > 8'sd51) ? 6'd51 : ib_s[5:0])};
         end
@@ -328,10 +332,16 @@ module h264_deblock #(
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             ix_in <= 12'd0; ix_left <= 12'd0; ix_top <= 12'd0;
+            qq_r <= 6'd0; ql_r <= 6'd0; qt_r <= 6'd0; oa_r <= 5'sd0; ob_r <= 5'sd0;
         end else begin
-            ix_in   <= index_ab(qp_q, qp_q);
-            ix_left <= index_ab(qp_l, qp_q);
-            ix_top  <= index_ab(qp_t, qp_q);
+            qq_r    <= qp_q;
+            ql_r    <= qp_l;
+            qt_r    <= qp_t;
+            oa_r    <= off_a;
+            ob_r    <= off_b;
+            ix_in   <= index_ab(qq_r, qq_r);
+            ix_left <= index_ab(ql_r, qq_r);
+            ix_top  <= index_ab(qt_r, qq_r);
         end
     end
     wire [11:0] ix = !mb_edge ? ix_in : (op_vert ? ix_left : ix_top);

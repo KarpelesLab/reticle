@@ -52,15 +52,15 @@
 //   the first write after `scl_clr` every weight is 16**, Flat_4x4_16
 //   and Flat_8x8_16, which is every picture whose parameter sets send no
 //   matrix; a picture that sends one sends all 224 weights.
-//   A level takes four stages to the transform: **read** — the level,
+//   A level takes five stages to the transform: **read** — the level,
 //   and beside it (the same address, the same cycle) its weight out of
-//   the table, a block RAM, and the position's normAdjust; **weight** —
-//   LevelScale, their product in lookup tables; **multiply** — one
-//   multiplier block with a register on each operand and on the
-//   product; **shift**. Until 3 December 2026 the last three were one
-//   stage and a half: LevelScale was formed in the read cycle, behind a
-//   table read without a clock, and the multiplier and the shift shared
-//   the next. qP / 6 and qP % 6 are registers, where they were
+//   the table, a block RAM, and the position's normAdjust; **table** —
+//   the weight registered again, or 16; **weight** — LevelScale, their
+//   product in lookup tables; **multiply** — one multiplier block with
+//   a register on each operand and on the product; **shift**. Until 3
+//   December 2026 the last four were one stage and a half: LevelScale
+//   was formed in the read cycle, behind a table read without a clock,
+//   and the multiplier and the shift shared the next. qP / 6 and qP % 6 are registers, where they were
 //   functions of the QPs as the descriptor gave them. The three
 //   LevelScale(m, 0, 0) of the DC paths (8-321, 8-322, 8-326) are
 //   registers too, from the six weights at position (0, 0) of the 4x4
@@ -91,9 +91,9 @@
 //   and a macroblock with a coded 8x8 block waits once, up to 25
 //   cycles, for the last of them to leave the transform before chroma.
 //   An I_PCM macroblock costs 384. The stages between a level and the
-//   transform add their depth once a macroblock, not once a block: 439
+//   transform add their depth once a macroblock, not once a block: 441
 //   cycles for the worst macroblock of this file's test where it was
-//   435, and 447 for 443 with the 8x8 transform.
+//   435, and 449 for 443 with the 8x8 transform.
 module h264_residual (
     input  wire        clk,
     input  wire        rst_n,
@@ -380,7 +380,7 @@ module h264_residual (
     // 8-336 / 8-337 for a 4x4 block, and their 8x8 counterparts of
     // 8.5.13.1 (with `is8`): the same product with the position's
     // LevelScale, and a shift that starts two places further down.
-    // The product c * LevelScale is made a stage earlier (`prod3`), in
+    // The product c * LevelScale is made a stage earlier (`prod4`), in
     // one multiplier block with a register either side of it; this is
     // the shift.
     function signed [15:0] scale_ac;
@@ -599,43 +599,57 @@ module h264_residual (
     reg  [5:0]  nq;                    // normAdjust, beside the weight `wq`
     always @(posedge clk) nq <= rd_norm;
 
-    // Four stages from a position to the transform's input, where there
-    // were two: read (the level, its weight, normAdjust), weight
-    // (LevelScale), multiply, shift. The level, LevelScale and their
-    // product are registers with no reset, so that the multiplier block
-    // may take all three as its own.
+    // Five stages from a position to the transform's input, where there
+    // were two: read (the level, its weight, normAdjust), table (the
+    // weight out of the block RAM, or 16), weight (LevelScale), multiply,
+    // shift. The level, LevelScale and their product are registers with
+    // no reset, so that the multiplier block may take all three as its
+    // own. The table stage is there because a block RAM answers 2.2 ns
+    // into the cycle: LevelScale straight from it was the block's
+    // latest path but one once the rest was inside 9 ns.
     wire signed [15:0] lvl = r_bit ? $signed(cq) : 16'sd0;
 
-    // Weight stage.
+    // Table stage.
     reg                r2_v;
     reg         [4:0]  r2_blk;
     reg         [3:0]  r2_pos;
     reg         [1:0]  r2_what;
     reg  signed [15:0] lvl2;
-    reg         [13:0] lsq;
-    // Multiply stage.
+    reg         [7:0]  wq2;
+    reg         [5:0]  nq2;
+    // Weight stage.
     reg                r3_v;
     reg         [4:0]  r3_blk;
     reg         [3:0]  r3_pos;
     reg         [1:0]  r3_what;
     reg  signed [15:0] lvl3;
-    reg  signed [29:0] prod3;
+    reg         [13:0] lsq;
+    // Multiply stage.
+    reg                r4_v;
+    reg         [4:0]  r4_blk;
+    reg         [3:0]  r4_pos;
+    reg         [1:0]  r4_what;
+    reg  signed [15:0] lvl4;
+    reg  signed [29:0] prod4;
     wire signed [14:0] lsq_s = {1'b0, lsq};
     always @(posedge clk) begin
         lvl2  <= lvl;
-        lsq   <= wmul(scl_on ? wq : 8'd16, nq);
+        wq2   <= scl_on ? wq : 8'd16;
+        nq2   <= nq;
         lvl3  <= lvl2;
-        prod3 <= lvl2 * lsq_s;
+        lsq   <= wmul(wq2, nq2);
+        lvl4  <= lvl3;
+        prod4 <= lvl3 * lsq_s;
     end
 
     // Shift stage: the transform's input.
-    wire [6:0] r3_dm = (r3_blk >= 5'd20) ? dm_cr : ((r3_blk >= 5'd16) ? dm_cb : dm_y);
-    wire r3_dcpos = (r3_pos == 4'd0) && ((r3_blk >= 5'd16) || (kind == K_I16));
-    wire signed [15:0] r3_dc = (r3_blk >= 5'd16) ? dcc[r3_blk[2:0]]
-                                                 : dcy[blk_raster(r3_blk[3:0])];
+    wire [6:0] r4_dm = (r4_blk >= 5'd20) ? dm_cr : ((r4_blk >= 5'd16) ? dm_cb : dm_y);
+    wire r4_dcpos = (r4_pos == 4'd0) && ((r4_blk >= 5'd16) || (kind == K_I16));
+    wire signed [15:0] r4_dc = (r4_blk >= 5'd16) ? dcc[r4_blk[2:0]]
+                                                 : dcy[blk_raster(r4_blk[3:0])];
 
-    wire r3_is8 = t8 && !r3_blk[4];
-    wire signed [15:0] r3_scaled = scale_ac(prod3, r3_dm, r3_is8);
+    wire r4_is8 = t8 && !r4_blk[4];
+    wire signed [15:0] r4_scaled = scale_ac(prod4, r4_dm, r4_is8);
     reg               t_v;
     reg               t_v8;
     reg signed [15:0] t_d;
@@ -669,7 +683,7 @@ module h264_residual (
     );
 
     // Nothing of an 8x8 block is on its way to the residual buffer.
-    wire x8_idle = !r_v && !r2_v && !r3_v && !t_v8 && !x8_busy;
+    wire x8_idle = !r_v && !r2_v && !r3_v && !r4_v && !t_v8 && !x8_busy;
 
     // The PCM gather: four samples make a residual word.
     reg [29:0] pcm_acc;
@@ -724,6 +738,7 @@ module h264_residual (
             r_v <= 1'b0; r_blk <= 5'd0; r_pos <= 4'd0; r_bit <= 1'b0; r_what <= 2'd0;
             r2_v <= 1'b0; r2_blk <= 5'd0; r2_pos <= 4'd0; r2_what <= 2'd0;
             r3_v <= 1'b0; r3_blk <= 5'd0; r3_pos <= 4'd0; r3_what <= 2'd0;
+            r4_v <= 1'b0; r4_blk <= 5'd0; r4_pos <= 4'd0; r4_what <= 2'd0;
             hp_v <= 1'b0; fq_v <= 1'b0; cp_v <= 1'b0;
             t_v <= 1'b0; t_v8 <= 1'b0; t_d <= 16'sd0; t_had <= 1'b0; t_tag <= 6'd0;
             pcm_acc <= 30'd0;
@@ -742,7 +757,7 @@ module h264_residual (
             r_bit  <= rd_coded && rd_mask[rd_mpos];
             r_what <= rd_what;
 
-            // ---- weight and multiply stages ----
+            // ---- table, weight and multiply stages ----
             r2_v    <= r_v;
             r2_blk  <= r_blk;
             r2_pos  <= r_pos;
@@ -751,18 +766,22 @@ module h264_residual (
             r3_blk  <= r2_blk;
             r3_pos  <= r2_pos;
             r3_what <= r2_what;
+            r4_v    <= r3_v;
+            r4_blk  <= r3_blk;
+            r4_pos  <= r3_pos;
+            r4_what <= r3_what;
 
             // ---- shift stage ----
-            t_v   <= r3_v && ((r3_what == 2'd0 && !r3_is8) || r3_what == 2'd1);
-            t_v8  <= r3_v && r3_what == 2'd0 && r3_is8;
-            t_had <= (r3_what == 2'd1);
-            t_tag <= {1'b0, r3_blk};
-            if (r3_what == 2'd1)
-                t_d <= lvl3;
-            else if (r3_dcpos && !r3_is8)
-                t_d <= r3_dc;
+            t_v   <= r4_v && ((r4_what == 2'd0 && !r4_is8) || r4_what == 2'd1);
+            t_v8  <= r4_v && r4_what == 2'd0 && r4_is8;
+            t_had <= (r4_what == 2'd1);
+            t_tag <= {1'b0, r4_blk};
+            if (r4_what == 2'd1)
+                t_d <= lvl4;
+            else if (r4_dcpos && !r4_is8)
+                t_d <= r4_dc;
             else
-                t_d <= r3_scaled;
+                t_d <= r4_scaled;
 
             if (r_v && r_what == 2'd2) begin
                 case (r_pos[2:0])
@@ -850,7 +869,7 @@ module h264_residual (
                         pos <= pos + 4'd1;
                         if (pos == 4'd15) begin
                             if (blk == 5'd23) begin
-                                drain <= 4'd10;
+                                drain <= 4'd11;
                                 state <= S_DRAIN;
                             end
                             // The last quarter of an 8x8 block.
@@ -871,7 +890,7 @@ module h264_residual (
                         if (half) zf1[blk] <= 1'b1; else zf0[blk] <= 1'b1;
                         pos <= 4'd0;
                         if (blk == 5'd23) begin
-                            drain <= 4'd10;
+                            drain <= 4'd11;
                             state <= S_DRAIN;
                         end
                         blk <= blk + 5'd1;
