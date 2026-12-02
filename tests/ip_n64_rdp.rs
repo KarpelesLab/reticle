@@ -227,8 +227,15 @@ impl<'d> Rdp<'d> {
 
     fn with_engine(design: &'d Design, event: bool) -> Rdp<'d> {
         if event {
-            let mut sim = Simulator::new(design, SimOptions::default())
-                .unwrap_or_else(|_| panic!("the netlist does not simulate"));
+            let mut sim =
+                Simulator::new(design, SimOptions::default()).unwrap_or_else(|problems| {
+                    let why: Vec<&str> = problems
+                        .iter()
+                        .map(|d| d.message.as_str())
+                        .take(8)
+                        .collect();
+                    panic!("the netlist does not simulate:\n  {}", why.join("\n  "))
+                });
             let clk = sim
                 .net(&format!("{}.clk", sim.top_name()))
                 .expect("a clock");
@@ -453,10 +460,13 @@ impl<'d> Rdp<'d> {
 /// Runs a case on the RTL as `rdp_corpus::run_on_executor` runs it on the
 /// executor, and says in words how what it did differs.
 fn differences(design: &Design, case: &Case) -> (Vec<String>, [u32; 17]) {
-    differences_on(Rdp::new(design), case)
+    let (wrong, bursts, _) = differences_on(Rdp::new(design), case, 2_000_000);
+    (wrong, bursts)
 }
 
-fn differences_on(mut r: Rdp, case: &Case) -> (Vec<String>, [u32; 17]) {
+/// The same on a simulation already made, each access given `limit`
+/// clocks to come to rest; and how many clocks the case took.
+fn differences_on(mut r: Rdp, case: &Case, limit: u64) -> (Vec<String>, [u32; 17], u64) {
     for (i, w) in case.list.iter().enumerate() {
         for half in 0..4u32 {
             let word = (w >> (48 - 16 * half)) as u32 & 0xFFFF;
@@ -484,7 +494,7 @@ fn differences_on(mut r: Rdp, case: &Case) -> (Vec<String>, [u32; 17]) {
                 a.reg, a.value
             ));
         }
-        if !r.settle(2_000_000) {
+        if !r.settle(limit) {
             wrong.push(format!("access {n}: the RDP never came to rest"));
             break;
         }
@@ -514,7 +524,7 @@ fn differences_on(mut r: Rdp, case: &Case) -> (Vec<String>, [u32; 17]) {
             wrong.push(format!("word {w:x} was written, outside the window"));
         }
     }
-    (wrong, r.bursts)
+    (wrong, r.bursts, r.clocks)
 }
 
 fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
@@ -1001,7 +1011,8 @@ endmodule
 /// It needs the netlist, which the command line writes:
 /// `reticle fpga ip/video/n64_rdp/rtl/n64_rdp.v --top n64_rdp --device
 /// xc7a100t-fgg484 --output-dir DIR`, then `RETICLE_RDP_NETLIST=DIR/n64_rdp.v`.
-/// Without it the test says so and passes.
+/// Without it the test says so and passes. The netlist has to be the
+/// RTL's as it is now: a stale one fails.
 ///
 /// What it does not catch: a primitive whose model here is wrong in the
 /// same way as its use, and anything placement, routing or the bitstream
@@ -1032,7 +1043,17 @@ fn the_mapped_netlist_runs_the_corpus() {
     names.dedup();
     assert!(names.iter().any(|n| n == "DSP48E1"), "{names:?}");
     println!("primitives: {names:?}");
-    names.push("xc7_sim_lut".to_owned());
+    // And the pieces the models are themselves made of.
+    let models = fs::read_to_string(root().join("src/fpga/devices/xc7_sim.v")).expect("the models");
+    for line in models.lines() {
+        if let Some(rest) = line.strip_prefix("module xc7_sim_") {
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            names.push(format!("xc7_sim_{name}"));
+        }
+    }
     let library =
         reticle::fpga::simulation_source("xc7", &names).expect("models of the primitives");
     let design = design_with_top(
@@ -1043,16 +1064,34 @@ fn the_mapped_netlist_runs_the_corpus() {
         ],
         "n64_rdp_mapped",
     );
-    let cases = committed_cases();
-    for case in cases {
-        let (wrong, _) = differences_on(Rdp::with_engine(&design, true), case);
+    // The event simulator makes some twenty clocks a second of this
+    // netlist, so RETICLE_RDP_CASES may name the cases to run, by a part
+    // of their names; and a case gets no longer to come to rest than the
+    // RTL took for all of it.
+    let only = std::env::var("RETICLE_RDP_CASES").ok();
+    let mut ran = 0;
+    for case in committed_cases() {
+        if only
+            .as_ref()
+            .is_some_and(|o| !case.name.contains(o.as_str()))
+        {
+            continue;
+        }
+        let (_, _, clocks) = differences_on(Rdp::new(rdp_design()), case, 2_000_000);
+        let (wrong, _, mapped) = differences_on(Rdp::with_engine(&design, true), case, clocks);
         assert!(wrong.is_empty(), "{}:\n  {}", case.name, wrong.join("\n  "));
-        println!("{}: as the executor's", case.name);
+        assert_eq!(
+            mapped, clocks,
+            "{}: the netlist took other clocks than the RTL",
+            case.name
+        );
+        println!(
+            "{}: as the executor's, in the RTL's {clocks} clocks",
+            case.name
+        );
+        ran += 1;
     }
-    println!(
-        "{} cases, the executor's on the mapped netlist",
-        cases.len()
-    );
+    println!("{ran} cases, the executor's on the mapped netlist");
 }
 
 /// How many clocks a pixel costs, counted and printed, never asserted:
