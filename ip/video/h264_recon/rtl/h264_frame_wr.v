@@ -19,7 +19,11 @@
 //
 // Where a sample goes
 //   `frame_addr` of `ip/memory/sdram_burst` maps (frame, plane, x, y) to
-//   the word address, as every client of the frame layout does.
+//   the word address, as every client of the frame layout does. It is
+//   asked on the way into the queue, between two registers, and a
+//   header waits in the queue as its address: asked at the queue's head
+//   it stood between the queue's lookup-table memory and `cmd_addr`,
+//   10.7 ns of 10 by the flow's estimate (3 December 2026).
 module h264_frame_wr #(
     // `frame_addr`'s luma tiles across and down: 40 x 23 is 1280 x 720.
     parameter integer TW = 40,
@@ -58,12 +62,33 @@ module h264_frame_wr #(
     wire [33:0] q_head = q[rp];
     reg        pop;
 
-    // Eight free entries: a whole luma record and the deblocker's
-    // registered push in flight.
+    // Eight free entries: a whole luma record of five, and the three
+    // pushes that may be on their way when the deblocker looks — its
+    // own registered one and the record waiting here for its address.
     assign op_room = (count <= 7'd56);
 
+    // A record on its way in. A header leaves for the queue as
+    // {01, 0, address[23:0], words - 1}.
+    reg         in_v;
+    reg  [33:0] in_d;
+    wire [23:0] in_addr;
+    wire [4:0]  in_run;
+    frame_addr #(.TW(TW), .TH(TH)) where (
+        .frame({1'b0, in_d[31:28]}),
+        .plane(in_d[27:26]),
+        .x(in_d[14:4]),
+        .y(in_d[25:15]),
+        .addr(in_addr),
+        .run(in_run)
+    );
+    // A row segment starts at a multiple of 16 (luma) or 8 (chroma)
+    // samples, so `run` is always at least the 8 or 4 words of a burst.
+    wire unused_run = &{1'b0, in_run};
+    wire [33:0] q_in = (in_d[33:32] == 2'b01) ? {2'b01, 5'd0, in_addr, in_d[2:0]} : in_d;
+
     always @(posedge clk) begin
-        if (op_valid) q[wp] <= op_data;
+        in_d <= op_data;
+        if (in_v) q[wp] <= q_in;
     end
 
     always @(posedge clk or negedge rst_n) begin
@@ -71,10 +96,12 @@ module h264_frame_wr #(
             wp <= 6'd0;
             rp <= 6'd0;
             count <= 7'd0;
+            in_v <= 1'b0;
         end else begin
-            if (op_valid) wp <= wp + 6'd1;
+            in_v <= op_valid;
+            if (in_v) wp <= wp + 6'd1;
             if (pop) rp <= rp + 6'd1;
-            count <= count + {6'd0, op_valid} - {6'd0, pop};
+            count <= count + {6'd0, in_v} - {6'd0, pop};
         end
     end
 
@@ -90,20 +117,6 @@ module h264_frame_wr #(
     reg [2:0]  ws;
     reg [2:0]  words;          // record words not yet taken from the queue
     reg [15:0] word_hi;
-
-    wire [23:0] head_addr;
-    wire [4:0]  head_run;
-    frame_addr #(.TW(TW), .TH(TH)) where (
-        .frame({1'b0, q_head[31:28]}),
-        .plane(q_head[27:26]),
-        .x(q_head[14:4]),
-        .y(q_head[25:15]),
-        .addr(head_addr),
-        .run(head_run)
-    );
-    // A row segment starts at a multiple of 16 (luma) or 8 (chroma)
-    // samples, so `run` is always at least the 8 or 4 words of a burst.
-    wire unused_run = &{1'b0, head_run};
 
     // The high beat accepted with another word waiting: take it at once.
     wire next_now = (ws == W_HI) && wr_ready && (words != 3'd0) && !q_empty;
@@ -131,7 +144,7 @@ module h264_frame_wr #(
                         pic_done <= 1'b1;
                     end else if (q_head[33:32] == 2'b01) begin
                         cmd_valid <= 1'b1;
-                        cmd_addr  <= head_addr;
+                        cmd_addr  <= q_head[26:3];
                         cmd_len   <= {q_head[2:0], 1'b1};
                         words     <= q_head[2:0] + 3'd1;
                         ws        <= W_CMD;
