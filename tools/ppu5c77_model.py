@@ -746,7 +746,7 @@ blank (black) and with it on.
     s.add("dots 3")                          # three pixels of line 2
     s.w(0x00, 0x07)                          # dimmer from the fourth
     s.add("to 2 150")
-    s.w(0x00, 0x80)                          # blanked mid-line
+    s.w(0x00, 0x8F)                          # blanked mid-line, at full brightness
     s.add("to 2 200")
     s.w(0x00, 0x0A)
     s.add("to 3 0")
