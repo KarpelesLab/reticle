@@ -1,6 +1,6 @@
 //! `ip/video/n64_rdp`, the Nintendo 64's rasteriser, in simulation: as
 //! far as it is built, which is flat and shaded primitives in 1-cycle
-//! mode.
+//! mode, TMEM with its three loads, and copy mode.
 //!
 //! The RTL is held to the executor's RDP (`tests/n64/rdp.rs`), which is
 //! the specification. What stands behind *that* is said in
@@ -24,8 +24,10 @@
 //! What none of this catches: anything the executor has wrong — of
 //! shade, a console's pictures hold an edge on the left leaning in and
 //! no anti-aliasing, and the rest is the model's reading and the RTL's
-//! alike; anything outside what is built, which the corpus does not
-//! contain — textures, copy mode, blending, image read, depth, XBUS,
+//! alike, and of TMEM, the loads and copy mode nothing is a console's;
+//! anything outside what is built, which the corpus does not
+//! contain — textured pixels outside copy mode, copy mode to an 8-bit
+//! image, blending, image read, depth, XBUS,
 //! SHADE on a primitive that carries none; and the real
 //! `n64_rdram`, whose port is modelled here from its description. Nothing
 //! has run on a part.
@@ -463,6 +465,15 @@ fn differences_on(mut r: Rdp, case: &Case) -> (Vec<String>, [u32; 17]) {
         }
     }
     let list_words = rdp_corpus::LIST / 2..rdp_corpus::LIST / 2 + 4 * case.list.len() as u32;
+    // What a case has to load textures from, which must be left as it is.
+    let mut texture = HashMap::new();
+    if let Some(seed) = case.texture {
+        for (i, pair) in rdp_corpus::texture_bytes(seed).chunks(2).enumerate() {
+            let word = u32::from(pair[0]) << 8 | u32::from(pair[1]);
+            texture.insert(rdp_corpus::TEXTURE / 2 + i as u32, word);
+        }
+        r.mem.extend(&texture);
+    }
     let mut wrong = Vec::new();
     for (n, a) in case.accesses.iter().enumerate() {
         // The two ports turn about.
@@ -498,8 +509,8 @@ fn differences_on(mut r: Rdp, case: &Case) -> (Vec<String>, [u32; 17]) {
     if bad > 4 {
         wrong.push(format!("and {} more words", bad - 4));
     }
-    for &w in r.mem.keys() {
-        if !(from..to).contains(&w) && !list_words.contains(&w) {
+    for (&w, &word) in &r.mem {
+        if !(from..to).contains(&w) && !list_words.contains(&w) && texture.get(&w) != Some(&word) {
             wrong.push(format!("word {w:x} was written, outside the window"));
         }
     }
@@ -521,7 +532,7 @@ fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
 #[test]
 fn the_rdp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 2 + 7 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 2 + 8 * CORPUS.0 as usize);
     let written: usize = cases.iter().map(|c| c.out.len()).sum();
     assert!(written > 5000, "the corpus draws: {written} words");
     let bursts = run_all(rdp_design(), cases);
@@ -626,7 +637,7 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "a fill rectangle's last line is left out",
-            "e_yl  <= {2'd0, c[43:34], fill_mode ? 2'b11 : c[33:32]};",
+            "e_yl  <= {2'd0, c[43:34], om_cyc[1] ? 2'b11 : c[33:32]};",
             "e_yl  <= {2'd0, c[43:32]};",
         ),
         (
@@ -673,6 +684,156 @@ fn a_broken_rdp_does_not_pass() {
             "a burst runs on past the end of a row",
             "wire [9:0]  to_row = 10'd512 - {1'b0, wa[8:0]};",
             "wire [9:0]  to_row = 10'd512;",
+        ),
+        (
+            "in copy mode S moves a whole DsDx a pixel",
+            "wire signed [26:0] step_s = r_flip ? ps1 : ps1 >>> 2;",
+            "wire signed [26:0] step_s = ps1;",
+        ),
+        (
+            "a flipped rectangle's S follows X",
+            "wire signed [10:0] al_s  = {1'b0, r_flip ? c_dy : c_dx};",
+            "wire signed [10:0] al_s  = {1'b0, c_dx};",
+        ),
+        (
+            "a rectangle's S at its corner is not counted",
+            "$signed({st_s0, 5'd0}) + step_s;",
+            "$signed(21'd0) + step_s;",
+        ),
+        (
+            "a copy rectangle's last line is left out",
+            "e_yl  <= {2'd0, c[43:34], om_cyc[1] ? 2'b11 : c[33:32]};",
+            "e_yl  <= {2'd0, c[43:34], fill_mode ? 2'b11 : c[33:32]};",
+        ),
+        (
+            "FILL_RECTANGLE in copy mode takes a tile from its own bits",
+            "wire [2:0]  tix    = op == 6'h36 ? 3'd0 : c[26:24];",
+            "wire [2:0]  tix    = c[26:24];",
+        ),
+        (
+            "a tile's low S is not taken off",
+            ".low    (t_sl),",
+            ".low    (12'd0),",
+        ),
+        (
+            "a tile's mirror is ignored",
+            "(mirror && bit_m[0]) ? ~whole : whole;",
+            "whole;",
+        ),
+        (
+            "a tile's mask is ignored",
+            "mask == 4'd0 ? whole : (turned & keep);",
+            "whole;",
+        ),
+        (
+            "a tile's shift above ten is a shift right",
+            "shift <= 4'd10 ? coord >>> shift : coord << left;",
+            "coord >>> shift;",
+        ),
+        (
+            "SET_TILE_SIZE writes nothing",
+            "(op == 6'h30 || op == 6'h32 || op == 6'h33 || op == 6'h34))",
+            "(op == 6'h30 || op == 6'h33 || op == 6'h34))",
+        ),
+        (
+            "LOAD_TILE does not leave its extent as the tile's",
+            "(op == 6'h30 || op == 6'h32 || op == 6'h33 || op == 6'h34))",
+            "(op == 6'h30 || op == 6'h32 || op == 6'h33))",
+        ),
+        (
+            "a texel's row does not count the tile's line",
+            "wire [8:0]  tx_row = t_tmem + row3;",
+            "wire [8:0]  tx_row = t_tmem;",
+        ),
+        (
+            "an odd row is read without its halves exchanged",
+            "+ tx_off) ^ {9'd0, todd3, 2'b00};",
+            "+ tx_off);",
+        ),
+        (
+            "an 8-bit texel is addressed as a 4-bit one",
+            "t_size == 2'd1 ? {2'd0, ss3}",
+            "t_size == 2'd1 ? {3'd0, ss3[9:1]}",
+        ),
+        (
+            "a 4-bit texel's two halves of a byte are exchanged",
+            "nib4 ? tx_byte[3:0] : tx_byte[7:4];",
+            "nib4 ? tx_byte[7:4] : tx_byte[3:0];",
+        ),
+        (
+            "a CI4 texel's index does not have the tile's palette above it",
+            "{t_pal, tx_nib}",
+            "{4'd0, tx_nib}",
+        ),
+        (
+            "the palette is not looked up",
+            "wire [15:0] c_value = om_tlut ? {q_pe, q_po} : raw5;",
+            "wire [15:0] c_value = raw5;",
+        ),
+        (
+            "alpha compare is ignored in copy mode",
+            "wire        c_put   = !(om_ac && !c_value[0]);",
+            "wire        c_put   = 1'b1;",
+        ),
+        (
+            "a copied pixel's ninth bits are left clear",
+            "{b_rgb[0], b_rgb[0], b_rgb[15:0]}",
+            "{2'b00, b_rgb[15:0]}",
+        ),
+        (
+            "the texture image is a pixel narrower",
+            "tex_width <= {1'b0, c[41:32]} + 11'd1;",
+            "tex_width <= {1'b0, c[41:32]};",
+        ),
+        (
+            "a load from an odd address begins a byte early",
+            "skip   <= ld_from[0];",
+            "skip   <= 1'b0;",
+        ),
+        (
+            "LOAD_BLOCK's counter moves nothing",
+            "ld_kind == L_BLOCK ? ld_cnt[19:11] :",
+            "ld_kind == L_BLOCK ? 9'd0 :",
+        ),
+        (
+            "LOAD_BLOCK loads more than 2048 texels",
+            "c[23:12] >= c[55:44] && lc_n <= 12'd2048)",
+            "c[23:12] >= c[55:44])",
+        ),
+        (
+            "LOAD_TILE's rows all go to the first row's place",
+            "ld_kind == L_TILE ? ld_row[8:0] : 9'd0;",
+            "9'd0;",
+        ),
+        (
+            "LOAD_TILE reads every row from the first row's place",
+            "wire [11:0] ld_y    = ld_tl + {2'd0, ld_row};",
+            "wire [11:0] ld_y    = ld_tl;",
+        ),
+        (
+            "an odd line is loaded without its halves exchanged",
+            "{wto, bi[2] ^ wodd, bi[1:0]};",
+            "{wto, bi[2:0]};",
+        ),
+        (
+            "a 32-bit tile is loaded like any other",
+            "ld_32    <= op != 6'h30 && ta_now[43:42] == 2'd3;",
+            "ld_32    <= 1'b0;",
+        ),
+        (
+            "LOAD_TLUT reads the image in its own size, not in sixteen bits",
+            "wire [24:0] ld_off  = ld_kind == L_TLUT ? {1'b0, ld_pix, 1'b0}",
+            "wire [24:0] ld_off  = ld_kind == L_TLUT && tex_size == 2'd2 ? {1'b0, ld_pix, 1'b0}",
+        ),
+        (
+            "a palette entry is written once, not four times",
+            "if (tc == 2'd3) begin",
+            "if (tc == 2'd0) begin",
+        ),
+        (
+            "a load's burst runs on past the end of a row",
+            "wire [4:0]  l_len   = l_row < {5'd0, l_most} ? l_row[4:0] : l_most;",
+            "wire [4:0]  l_len   = l_most;",
         ),
         (
             "a piece is written before its last pixels are through the pipeline",
@@ -761,8 +922,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "alpha compare is decided by a line's first pixel",
-            "pbuf[i4] <= {put4 && draws, cw4, rgb};",
-            "pbuf[i4] <= {put4 && (i4 == 4'd0 ? draws : pbuf[0][27]), cw4, rgb};",
+            ": {put4 && draws, cw4, rgb};",
+            ": {put4 && (i4 == 4'd0 ? draws : pbuf[0][27]), cw4, rgb};",
         ),
     ];
     let original = sources();

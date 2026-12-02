@@ -25,6 +25,8 @@ use super::rdp::{Host, Rdp, command_words};
 pub const LIST: u32 = 0x2000;
 /// Where its image is.
 pub const IMAGE: u32 = 0x4000;
+/// Where a case that loads textures has 4 KiB of something to load.
+pub const TEXTURE: u32 = 0x1000;
 /// The window compared afterwards, as sixteen-bit word addresses: the
 /// image and a margin either side, where nothing may be written.
 pub const WINDOW: (u32, u32) = (0x3F00 / 2, 0x5000 / 2);
@@ -49,11 +51,20 @@ pub struct Case {
     pub list: Vec<u64>,
     /// The accesses, in order; each is made when the RDP is idle.
     pub accesses: Vec<Access>,
+    /// The seed of the bytes at [`TEXTURE`] before the list runs, if the
+    /// case has any there: [`texture_bytes`] of it.
+    pub texture: Option<u64>,
     /// Whether the DP interrupt is raised at the end.
     pub irq: bool,
     /// The window's words that are not zero, by word address: sixteen
     /// bits, and above them the upper byte's ninth bit and the lower's.
     pub out: BTreeMap<u32, u32>,
+}
+
+/// The 4 KiB a case with this seed has at [`TEXTURE`].
+pub fn texture_bytes(seed: u64) -> Vec<u8> {
+    let mut rng = Rng(seed | 1);
+    (0..0x1000).map(|_| (rng.next() >> 24) as u8).collect()
 }
 
 struct Mem(Vec<u8>);
@@ -79,6 +90,10 @@ pub fn run_on_executor(case: &mut Case) {
     for (i, w) in case.list.iter().enumerate() {
         let at = LIST as usize + 8 * i;
         mem.0[at..at + 8].copy_from_slice(&w.to_be_bytes());
+    }
+    let texture = case.texture.map(texture_bytes);
+    if let Some(bytes) = &texture {
+        mem.0[TEXTURE as usize..TEXTURE as usize + bytes.len()].copy_from_slice(bytes);
     }
     let mut rdp = Rdp::new();
     case.irq = false;
@@ -111,8 +126,12 @@ pub fn run_on_executor(case: &mut Case) {
     for (i, b) in mem.0.iter().enumerate() {
         let w = i as u32 / 2;
         let in_list = (LIST..LIST + 8 * case.list.len() as u32).contains(&(i as u32));
+        let as_loaded = texture
+            .as_ref()
+            .and_then(|t| t.get(i.wrapping_sub(TEXTURE as usize)))
+            == Some(b);
         assert!(
-            *b == 0 || in_list || (WINDOW.0..WINDOW.1).contains(&w),
+            *b == 0 || in_list || as_loaded || (WINDOW.0..WINDOW.1).contains(&w),
             "{}: the executor wrote byte {i:#x}, outside the window",
             case.name
         );
@@ -213,6 +232,16 @@ fn scissor(rng: &mut Rng, width: u64, height: u64) -> u64 {
     };
     let field = if rng.chance(15) { 2 | rng.below(2) } else { 0 };
     op(0x2D) | l << 44 | t << 32 | field << 24 | r << 12 | b
+}
+
+/// FILL_RECTANGLE, anywhere, with something in the bits where a texture
+/// rectangle has its tile: this one's tile is 0 whatever they are.
+fn rectangle_at(rng: &mut Rng, width: u64, height: u64) -> u64 {
+    let x0 = rng.below((width + 2) << 2);
+    let y0 = rng.below((height + 2) << 2);
+    let x1 = (x0 + rng.below(width << 2)).min(0xFFF);
+    let y1 = (y0 + rng.below(height << 2)).min(0xFFF);
+    op(0x36) | x1 << 44 | y1 << 32 | rng.below(8) << 24 | x0 << 12 | y0
 }
 
 fn rectangle(rng: &mut Rng, width: u64, height: u64) -> Vec<u64> {
@@ -373,8 +402,13 @@ fn generated(name: String, seed: u64, fill: bool, size: u64, shade: bool, prims:
             list.push(op(0x29));
         }
     }
+    handed_over(name, list, &mut rng, None)
+}
+
+/// A generated list as a case: a SYNC_FULL at its end, handed over in one
+/// piece or with END moved along it, every register read afterwards.
+fn handed_over(name: String, mut list: Vec<u64>, rng: &mut Rng, texture: Option<u64>) -> Case {
     list.push(op(0x29));
-    // The list is handed over in one piece, or END is moved along it.
     let end = LIST + 8 * list.len() as u32;
     let mut accesses = vec![Access {
         write: true,
@@ -409,10 +443,227 @@ fn generated(name: String, seed: u64, fill: bool, size: u64, shade: bool, prims:
         name,
         list,
         accesses,
+        texture,
         ..Case::default()
     };
     run_on_executor(&mut case);
     case
+}
+
+fn pick(rng: &mut Rng, from: &[u64]) -> u64 {
+    from[rng.below(from.len() as u64) as usize]
+}
+
+/// SET_TILE for `tile` with texels of `size`: any format, a short line,
+/// an address mostly among the first words of TMEM — where the loads put
+/// things — or, for a palette's load tile, in its upper half; masks,
+/// mirrors and shifts of every kind, the plain ones most often.
+fn set_tile(rng: &mut Rng, tile: u64, size: u64, upper: bool) -> u64 {
+    let line = pick(rng, &[0, 1, 1, 2, 2, 3, 4, 8, 9]);
+    let tmem = if upper {
+        256 + rng.below(256)
+    } else if rng.chance(75) {
+        rng.below(48)
+    } else {
+        rng.below(512)
+    };
+    let axis = |rng: &mut Rng| {
+        let shift = if rng.chance(70) { 0 } else { rng.below(16) };
+        rng.below(4) << 8 | pick(rng, &[0, 0, 2, 3, 4, 5, 6, 10]) << 4 | shift
+    };
+    let (t, s_axis) = (axis(rng), axis(rng));
+    op(0x35)
+        | rng.below(5) << 53
+        | size << 51
+        | line << 41
+        | tmem << 32
+        | tile << 24
+        | rng.below(16) << 20
+        | t << 10
+        | s_axis
+}
+
+/// SET_TEXTURE_IMAGE: any size and width, somewhere in the case's
+/// texture, at an odd address as readily as an even one.
+fn texture_image(rng: &mut Rng) -> u64 {
+    op(0x3D)
+        | rng.below(5) << 53
+        | rng.below(4) << 51
+        | rng.below(64) << 32
+        | (u64::from(TEXTURE) + rng.below(0x800))
+}
+
+/// LOAD_BLOCK: up to three hundred texels and any DxT, the ones that
+/// step a line every few words most often; now and then one that loads
+/// nothing, because its end is before its start or it is too long.
+fn load_block(rng: &mut Rng, tile: u64) -> u64 {
+    let sl = rng.below(8);
+    let sh = match rng.below(20) {
+        0 => sl.saturating_sub(1 + rng.below(4)),
+        1 => sl + 2048 + rng.below(8),
+        _ => sl + rng.below(300),
+    };
+    let dxt = match rng.below(6) {
+        0 => rng.below(4096),
+        n => [0, 0x800, 0x400, 0x200, 0x155][n as usize - 1],
+    };
+    op(0x33) | sl << 44 | rng.below(4) << 32 | tile << 24 | sh << 12 | dxt
+}
+
+/// LOAD_TILE: a rectangle of up to forty texels by twelve rows, its
+/// corners with fractions that are dropped.
+fn load_tile(rng: &mut Rng, tile: u64) -> u64 {
+    let sl = rng.below(16 << 2);
+    let tl = rng.below(8 << 2);
+    let sh = if rng.chance(5) {
+        sl / 2
+    } else {
+        sl + rng.below(40 << 2)
+    };
+    let th = tl + rng.below(12 << 2);
+    op(0x34) | sl << 44 | tl << 32 | tile << 24 | sh << 12 | th
+}
+
+/// LOAD_TLUT: up to 256 entries.
+fn load_tlut(rng: &mut Rng, tile: u64) -> u64 {
+    let sl = rng.below(64 << 2);
+    let sh = (sl + rng.below(256 << 2)).min(0xFFF);
+    op(0x30) | sl << 44 | rng.below(4 << 2) << 32 | tile << 24 | sh << 12 | rng.below(4096)
+}
+
+/// A texture rectangle's two words: any corners, S and T a little way
+/// into a texture or a little before it, and the steps copy mode is
+/// meant for — four texels a step along, one down — most often.
+fn texture_rectangle(rng: &mut Rng, width: u64, height: u64, tile: u64) -> Vec<u64> {
+    let x0 = rng.below((width + 2) << 2);
+    let y0 = rng.below((height + 2) << 2);
+    let x1 = (x0 + rng.below(width << 2)).min(0xFFF);
+    let y1 = (y0 + rng.below(height << 2)).min(0xFFF);
+    let coord = |rng: &mut Rng, texels: u64| {
+        let v = rng.below(texels << 5) as i64 - if rng.chance(15) { 16 << 5 } else { 0 };
+        v as u64 & 0xFFFF
+    };
+    let (s, t) = (coord(rng, 64), coord(rng, 32));
+    let dsdx = match rng.below(8) {
+        0 => rng.next() & 0xFFFF,
+        1 => 0x400,
+        2 => 0x800,
+        _ => 0x1000,
+    };
+    let dtdy = match rng.below(8) {
+        0 => rng.next() & 0xFFFF,
+        1 => 0x800,
+        _ => 0x400,
+    };
+    vec![
+        op(0x24 + u64::from(rng.chance(25))) | x1 << 44 | y1 << 32 | tile << 24 | x0 << 12 | y0,
+        s << 48 | t << 32 | dsdx << 16 | dtdy,
+    ]
+}
+
+/// One generated case of copy mode on a 16-bit image: tiles set, TMEM
+/// loaded by all three loads from a texture image that moves about, and
+/// rectangles copied out of it, with and without a palette.
+///
+/// The model has copy mode from a 16-bit texel — a tile of that size, or
+/// a smaller one through a palette — and reports anything else, so a
+/// rectangle's tile is always one that fits the mode, set that way just
+/// before if none is. No triangles: what one draws in copy mode is not
+/// described.
+fn copied(name: String, seed: u64, prims: u64) -> Case {
+    let mut rng = Rng(seed | 1);
+    for _ in 0..8 {
+        rng.next();
+    }
+    let width = 8 + rng.below(25);
+    let height = 16;
+    let mut tlut = rng.chance(40);
+    let modes = |rng: &mut Rng, tlut: bool| {
+        op(0x2F)
+            | 2 << 52
+            | u64::from(tlut) << 47
+            | rng.below(2) << 46
+            | 3 << 38
+            | 3 << 36
+            | u64::from(rng.chance(25))
+    };
+    let fits = |size: u64, tlut: bool| if tlut { size <= 1 } else { size == 2 };
+    let mut sizes = [0u64; 8];
+    let mut list = vec![
+        op(0x3F) | 2 << 51 | (width - 1) << 32 | u64::from(IMAGE),
+        op(0x2D) | width << 14 | height << 2,
+        modes(&mut rng, tlut),
+        op(0x39) | rng.next() >> 32,
+    ];
+    for tile in 0..8 {
+        sizes[tile as usize] = pick(&mut rng, &[0, 1, 2, 2, 2, 3]);
+        list.push(set_tile(&mut rng, tile, sizes[tile as usize], false));
+    }
+    // All of TMEM first, so that a texel is seldom nothing: 2 048
+    // sixteen-bit texels from the texture's start through tile 7 at
+    // address 0, which is then set again like the others.
+    list.push(op(0x3D) | 2 << 51 | 63 << 32 | u64::from(TEXTURE));
+    list.push(op(0x35) | 2 << 51 | 7 << 24);
+    list.push(op(0x33) | 7 << 24 | 2047 << 12);
+    list.push(texture_image(&mut rng));
+    list.push(set_tile(&mut rng, 7, sizes[7], false));
+    // A plain rectangle across the top two lines, with 5 where a texture
+    // rectangle names its tile: it is tile 0's first texel all the same.
+    if !fits(sizes[0], tlut) {
+        sizes[0] = if tlut { 1 } else { 2 };
+        list.push(set_tile(&mut rng, 0, sizes[0], false));
+    }
+    list.push(op(0x36) | width << 46 | 8 << 32 | 5 << 24);
+    for _ in 0..prims {
+        let tile = rng.below(8);
+        match rng.below(20) {
+            0..=7 => {
+                // A rectangle, from a tile the mode can copy; FILL_RECTANGLE
+                // is one from tile 0 at texel nothing.
+                let plain = rng.chance(12);
+                let tile = if plain { 0 } else { tile };
+                if !fits(sizes[tile as usize], tlut) {
+                    sizes[tile as usize] = if tlut { rng.below(2) } else { 2 };
+                    list.push(set_tile(&mut rng, tile, sizes[tile as usize], false));
+                }
+                if plain {
+                    list.push(rectangle_at(&mut rng, width, height));
+                } else {
+                    list.extend(texture_rectangle(&mut rng, width, height, tile));
+                }
+            }
+            8 | 9 => list.push(load_block(&mut rng, tile)),
+            10 | 11 => list.push(load_tile(&mut rng, tile)),
+            12 | 13 => {
+                // A palette, most often through a tile that points at
+                // TMEM's upper half, where palettes are read.
+                if rng.chance(70) {
+                    sizes[tile as usize] = pick(&mut rng, &[0, 1, 2, 3]);
+                    list.push(set_tile(&mut rng, tile, sizes[tile as usize], true));
+                }
+                list.push(load_tlut(&mut rng, tile));
+            }
+            14 | 15 => {
+                sizes[tile as usize] = pick(&mut rng, &[0, 1, 2, 2, 2, 3]);
+                list.push(set_tile(&mut rng, tile, sizes[tile as usize], false));
+            }
+            16 => list.push(op(0x32) | (rng.next() >> 8 & !(7 << 24)) | tile << 24),
+            17 => list.push(texture_image(&mut rng)),
+            18 => {
+                tlut = rng.chance(50);
+                list.push(modes(&mut rng, tlut));
+            }
+            _ => match rng.below(4) {
+                0 => list.push(scissor(&mut rng, width, height)),
+                1 => list.push(op(0x39) | rng.next() >> 32),
+                2 => list.push(op(0x29)),
+                _ => {
+                    list.push(op(pick(&mut rng, &[0x00, 0x26, 0x27, 0x28, 0x31])) | rng.next() >> 8)
+                }
+            },
+        }
+    }
+    handed_over(name, list, &mut rng, Some(seed))
 }
 
 /// The registers on their own: masking, START held while pending, an
@@ -553,7 +804,8 @@ fn small_print() -> Case {
 }
 
 /// The corpus: the registers, the small print, then `count` generated
-/// cases of each of the seven kinds from `seed`.
+/// cases of each of the seven kinds from `seed`, and as many of copy
+/// mode.
 pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
     let mut all = vec![registers(), small_print()];
     for n in 0..count {
@@ -578,6 +830,10 @@ pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
                 prims,
             ));
         }
+        let s = seed
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(u64::from(n) * 131 + 1000);
+        all.push(copied(format!("copy16_{n}"), s, prims));
     }
     all
 }
@@ -586,11 +842,15 @@ pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
 pub fn render(cases: &[Case]) -> String {
     let mut out = String::from(
         "# The RDP's corpus: written by tests/n64/rdp_corpus.rs, never by hand.\n\
-         # case NAME / l WORD64.. the list / w REG VALUE, r REG VALUE the accesses /\n\
+         # case NAME / t SEED of the bytes at 0x1000 / l WORD64.. the list /\n\
+         # w REG VALUE, r REG VALUE the accesses /\n\
          # i the interrupt / o WORDADDR WORD18.. the window's words that are not zero.\n",
     );
     for case in cases {
         let _ = writeln!(out, "case {}", case.name);
+        if let Some(seed) = case.texture {
+            let _ = writeln!(out, "t {seed:x}");
+        }
         for chunk in case.list.chunks(4) {
             out.push('l');
             for w in chunk {
@@ -659,6 +919,7 @@ pub fn parse(text: &str) -> Vec<Case> {
                     value,
                 });
             }
+            Some("t") => case.texture = Some(hex(words.next().expect("a seed"))),
             Some("i") => case.irq = words.next() == Some("1"),
             Some("o") => {
                 let at = hex(words.next().expect("an address")) as u32;
