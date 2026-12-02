@@ -30,7 +30,9 @@ block's coefficients. For them the clause numbers given are that
 edition's, which the ones this file already cited match, and no equation
 number is given, because those move between editions.
 
-**Nothing in this package has been run on a board.** In simulation it
+**Nothing in this package has been run on a board.** Routed alone it is
+inside 10 ns by the flow's estimate, on two seeds, since 3 December 2026
+(*Timing*); until then it was 16. In simulation it
 reproduces, sample for sample, every picture of 39 libx264 and crafted
 streams as the model agent's decoder (`tools/h264_model.py`, itself
 bit-exact with ffmpeg) decodes them — see *What is and is not checked*.
@@ -81,7 +83,8 @@ where Intra4x4PredMode of block 4b would be.
 
 On `MB_END` it derives, for the descriptor:
 
-- **bS** for all 32 luma edge segments (8.7.2.1, frames): 4 on a
+- **bS** for all 32 luma edge segments (8.7.2.1, frames), a segment a
+  cycle, its two sides read on one cycle and compared on the next: 4 on a
   macroblock edge with an intra macroblock (I_PCM counts) on either side, 3
   inside an intra macroblock, 2 where either 4x4 luma block has non-zero
   coefficients (a LumaLevel4x4 `COEF_BLK` with TotalCoeff > 0), 1 where the
@@ -113,6 +116,10 @@ the blocks, an Intra_16x16 macroblock's DC block goes through the Hadamard
 8-322, and each component's chroma DC through 8-324 and 8-326; each block
 then takes its DC from there, unscaled again (8-335). An uncoded block costs
 one cycle; a coded one sixteen. I_PCM samples are copied through (8.3.5).
+A level is five stages from the coefficient memory to the transform —
+read, the weight out of its table, LevelScale, the product, the shift —
+where it was two until 3 December 2026 (*Timing*); they are depth and
+not rate, a few cycles a macroblock.
 
 **An 8x8-transformed macroblock's luma** is four 8x8 blocks instead:
 8.5.13.1's scaling, LevelScale8x8 = weightScale8x8 × normAdjust8x8 with
@@ -126,7 +133,7 @@ apart are a column, and eight more shifts bring the other seven columns
 past the same taps. Its results leave as sixteen words in the residual
 buffer's own layout — a row of a 4x4 block each — so stage B2 does not
 know the difference. A coded 8x8 block costs 65 cycles, one with no
-level two, and the macroblock waits once, up to 25 cycles, for the last
+level two, and the macroblock waits once, up to 26 cycles, for the last
 8x8 block's words before chroma, whose words want the same write port.
 
 **Scaling matrices** (8.5.9; added 2 December 2026). `h264_parse` sends a
@@ -199,8 +206,8 @@ substitution of p[3, -1] for a missing p[4..7, -1], or 8.3.2.2's of p[7,
 -1]), into `h264_intra_line` — twelve 32-byte lookup-table memories
 with the same contents, so that four samples can each read three lanes
 in one cycle. **Predict**: a word of four samples a cycle, the table's
-lanes read on one cycle and added on the next, with the residual. The DC
-is summed as the lanes go by.
+lanes read on one cycle, added on the next, and the residual added on
+the one after. The DC is summed as the lanes go by.
 
 **Intra_8x8's reference sample filter** (8.3.2.2.1) is the same
 expression along the line — p′[lane] from the lanes either side, the two
@@ -210,15 +217,20 @@ left is missing — and is done as the lanes are gathered: the lane
 before, the lane and the lane after are three consecutive cycles of the
 gather's multiplexer.
 
-An Intra_4x4 block costs 20 cycles and an Intra_8x8 block 44, where an
+An Intra_4x4 block costs 21 cycles and an Intra_8x8 block 45, where an
 Intra_4x4 block used to cost 5. That was a choice of size over speed
-this stage could afford (see *Resources*): 368 cycles for the slowest
-Intra_4x4 macroblock and 224 for an Intra_8x8 one, under the deblocker's
-576.
+this stage could afford (see *Resources*): 394 cycles for the slowest
+Intra_4x4 macroblock and 238 for an Intra_8x8 one, under the deblocker's
+575. (20 and 44 a block, 368 and 224 a macroblock, until 3 December
+2026: the residual is added a cycle after the prediction is chosen, and
+the macroblock's setup is eleven cycles where it was two. *Timing*.)
 
 Intra_16x16, chroma, inter and I_PCM have no dependency inside the
 macroblock and run a word of four samples a cycle in raster order; plane
-prediction is set up once a macroblock.
+prediction is set up once a macroblock — its H and V a term a cycle, the
+last first, so that the sum of the running sums is the weighted sum and
+nothing is multiplied — and after that is one addition a word as the
+fetch walks the plane and one a sample.
 
 ### C — deblocking
 
@@ -230,6 +242,10 @@ In a macroblock with transform_size_8x8_flag luma edges 1 and 3 of both
 directions are not filtered (8.7: the transform block edges are the 8x8
 ones); chroma, whose transform stays 4x4, is filtered as ever. The edge
 is still walked, with a bS of 0, so the cost does not depend on it.
+A line crosses the filter in two cycles, a register between what its
+samples decide and the arithmetic (`h264_dbf_filter_a`, `_b`), and is
+written back three cycles after it was taken; a row comes round again
+four lines later, so no edge waits for it.
 The left macroblock's columns are filtered in its own slot, and the
 macroblock above's bottom rows (luma 12..15, chroma 6..7) come from a line
 buffer sized for 1280-sample pictures.
@@ -282,26 +298,65 @@ have.
 
 ## Measured
 
-**Cycles a macroblock, 576 in steady state**, from
+**Cycles a macroblock, 575 in steady state** (576 until 3 December
+2026), from
 `recon_keeps_within_the_720p30_budget`, for a dense I picture (every block
 coded), a P picture and a P_Skip-only one alike: the deblocker's fixed
-cost sets the rate. The budget for 1280x720 at 30 pictures a second at
+cost sets the rate. *The 575 is not a cycle saved.* The test divides ten
+macroblocks' cycles by ten and rounds down, the dense I picture as a
+whole takes 13 cycles more than it did (18 407 for 18 394), and which of
+the day's changes moved the quotient under 576 was not looked into. The budget for 1280x720 at 30 pictures a second at
 100 MHz is 925 (3600 macroblocks, 30 times a second). It assumes the
 token stream keeps up at a token a cycle; on a dense I picture the parser
 is the real limit. With every port stalling at random,
 `recon_decodes_pictures_through_the_sdram_port` sees 626.
 
-**The 8x8 transform does not change it: 576**, from
+**The 8x8 transform does not change it: 575** (576 until the same
+day), from
 `recon_keeps_within_the_budget_with_the_8x8_transform`, for a picture of
 Intra_8x8 macroblocks and one of inter macroblocks with every 8x8 block
 and every chroma block coded. The stages in front of the deblocker are
 all under it: the residual stage's worst 8x8-transformed macroblock took
-443 cycles in its own test (435 for the worst 4x4 one), and the
-prediction stage 224 for Intra_8x8 and 368 for Intra_4x4 — which was 128
+450 cycles in its own test (441 for the worst 4x4 one), and the
+prediction stage 238 for Intra_8x8 and 394 for Intra_4x4 — which was 128
 before the block-at-a-time predictor was made a lane at a time, and is
-why the dense I picture's figure matters: it is still 576.
+why the dense I picture's figure matters: it is still 575. (443, 435,
+224 and 368 until 3 December 2026; *Timing* has what each change cost.)
 
 ## Resources
+
+**As it is since 3 December 2026**, `h264_recon` mapped alone (`--report`,
+no harness) at the commit this work started from and after it, by one
+build of the flow (`feat/xc7-flow-speed`, `c73c8546`):
+
+| | before | after | of the XC7A100T |
+|---|---|---|---|
+| LUT6 | 23 527, 10 levels deep at most | **21 685, 7 levels** | 63 400 |
+| flip-flops | 7 489 | 8 770 | 126 800 |
+| `CARRY4` | 1 884 | 1 498 | |
+| `DSP48E1` | 20 | 8 | 240 |
+| RAMB36E1 + RAMB18E1 | 8 + 6 | 11 + 7 | 135 RAMB36 |
+| distributed RAM cells | 85 RAM32M, 24 RAM32X1D, 33 RAM64M, 3 RAM64X1D | 54 RAM32M, 24 RAM32X1D, 16 RAM64M, 2 RAM64X1D | |
+| SRL16E | 112 | 128 | |
+
+**1 842 lookup tables fewer, twelve multiplier blocks fewer, four block
+RAMs more**, from changes made for timing (*Timing* lists them). Where
+the tables went, each stage mapped alone before and after by that
+build: `h264_intra` 7 175 to 5 502 (plane prediction walked instead of
+multiplied, the setup's sums a term a cycle), `h264_residual` 5 654 to
+5 460 (the products at their own widths), `h264_tokin` 3 526 to 3 282
+(a vector difference tested without its absolute value); and two that
+grew, `h264_deblock` 6 434 to 6 472 and `h264_frame_wr` 156 to 182, for
+the registers put in them. The block RAMs are the descriptor ring's widest copy (three) and
+the scaling weights' table (one), which became block RAMs when their
+reads were given a clock; the multiplier blocks were six products each
+written sign-extended to its result's width, which the flow builds from
+three blocks and a carry chain, and are one block each written at their
+operands' widths.
+
+*Everything below in this section is from 1 and 2 December 2026 and
+earlier builds of the flow; its routed figures are superseded by
+*Timing*.*
 
 `reticle fpga ip/video/h264_recon/rtl/*.v ip/memory/sdram_burst/rtl/frame_addr.v
 --top h264_recon --device xc7a100t-fgg484 --speed-grade 2 --report`,
@@ -461,6 +516,101 @@ of an edge picked out of any byte of its 144 bytes of band registers,
 through part-selects at computed offsets, which this flow builds as
 shifters across the whole vector — and is 6 432 now that the registers
 turn under the edges (see its header).
+
+## Timing
+
+Target: 100 MHz. The figures are the flow's own model of Vivado's timer
+at speed grade 2, not Vivado's and not a part's: **quoted from the
+flow, measured on nothing.**
+
+**8.64 and 8.97 ns routed on seeds 1 and 3, asked for 9.0** (3 December
+2026; seed 2 of the final netlist is a placement the flow cannot route,
+below). `h264_recon` behind `testdata/ip/h264_recon_fpga.v` and the four
+pins of `testdata/ip/h264_dec_fpga.xdc` with its clock at 9.000 ns
+instead of 10 (`testdata/ip/h264_dec_fpga_9ns.xdc`) — the flow stops improving a placement once it meets its
+period, so 9.0 was asked to see where it stops — on the flow of
+`feat/xc7-flow-speed` at `c73c8546`:
+
+```sh
+reticle fpga testdata/ip/h264_recon_fpga.v ip/video/h264_recon/rtl/*.v \
+    ip/memory/sdram_burst/rtl/frame_addr.v --top h264_recon_fpga \
+    --device xc7a100t-fgg484 --speed-grade 2 --timing-driven \
+    --constraints testdata/ip/h264_dec_fpga_9ns.xdc --place-seed 1 --place-rounds best \
+    --bitstream recon.bit --timing-endpoints recon.endpoints
+```
+
+No `--region`: the flow loads 45,26 to 147,185, about half the die, for
+a design that wants 31 600 lookup-table sites with room to route.
+
+| build | what changed | seed 1 | seed 2 | seed 3 | latest endpoint |
+|---|---|---|---|---|---|
+| the commit this started from (`aa2be0aa`) | — | **16.04 ns**, 1 756 endpoints over 9.0 | not run | not run | `h264_intra`'s `colb`, from `s1_y` |
+| round 2 | everything in the list below down to the gather | **9.15 ns**, 6 over | **9.63 ns**, 25 over | not run | `h264_deblock`'s `ix_top`, from the descriptor ring's block RAM |
+| round 3 | a register behind that block RAM and the weights' | not run | **9.90 ns**, 72 over | not run | `h264_itrans8`'s `o*`, the column pass |
+| round 4, as committed | the column registered before it is rounded | **8.64 ns**, none over | **not routed: the flow** | **8.97 ns**, none over | nothing over 9.0, where the flow stops |
+
+**Seed 2 of the final netlist did not build, and that is the flow's
+fault to find, not this design's.** It placed 34 633 cells and then
+routed none of 40 339 signals: "the router gave up: no path exists from
+the driver of `dut.deblock.filter_a.mid[21]` to
+`dut.deblock.s2_mid$ff$ff21.D[0]`: the architecture has no wire joining
+them". A cell on a site with no wire to its reader is a placement the
+flow should not make; seed 3 was built in its place. (The first build of
+round 1, not in the table, failed another way at seed 1: two nodes still
+oversubscribed after 100 routing passes, one of them a constant's.)
+
+In every build of the table that routed, every signal with a reader
+routed (43 154 at the start, 40 339 at the end), **every set bit decoded back with none
+unexplained and no tile without a segbits file** — 1 637 219 bits at the
+start, 1 538 525 and 1 546 843 in round 2, 1 542 841 in round 3,
+1 534 415 and 1 547 949 in round 4 — **and the interconnect arcs those
+bits select were exactly the ones the router chose** and the block RAM
+ties added.
+
+Round 3 is worse than round 2 at the same seed and is kept in the table
+for that: its change removed the two paths round 2 ended on, and the
+placement it drew put a path that had been inside 9.0 at 9.9. **A seed,
+or a netlist a few registers different, moves this design by half a
+nanosecond**; the two columns are two placements and not a margin.
+
+**What was late at the start, by group, and what was done.** The first
+column is the latest endpoint of each group in the build of `aa2be0aa`
+(9.0 asked, so "late" there is anything over 9.0; a path the placer
+gave up on because worse ones existed reads longer than it need be).
+
+| group | at the start | what it was | what was done | cycles |
+|---|---|---|---|---|
+| `h264_intra`: `colb`, `rowr*`, `cg`, `lb_wd`, `ow_data` | 16.04 ns | a raster word's prediction chosen — plane prediction's two multiplications by a position among the choices — its residual added, clipped, and written into the neighbour registers, in one cycle | the prediction is chosen in one stage and the residual added in the next; plane prediction is one addition a word as the fetch walks, and one a sample | a block +1 (20 to 21, 44 to 45), a macroblock +2 |
+| `h264_residual`: `dcy`, `dcc` | 15.76 ns | the DC paths: a multiplier of three blocks and a carry chain, its rounding and shift, into sixteen registers | each product at its operands' widths, one block, and registered before its shift | none a macroblock (the values are wanted later) |
+| `h264_intra`: `dc16`, `h16_q`, `v16_q`, `*_base`, `dcc_*` | 14.17 ns | the macroblock's setup: two sums of sixteen, and plane prediction's H and V of three planes, eight weighted differences each, formed at once | a term a cycle over eight cycles, the last first; chroma DC's sums registered before they are combined; the constant part made a cycle after b and c | a macroblock +8 |
+| `h264_residual`: `t_d`, `lsq` | 14.04 ns | LevelScale behind a table read without a clock, then the multiplier, rounding and shift | read, table, weight, multiply, shift: five stages for two; qP / 6 and qP % 6 registered once a macroblock | a macroblock +6 in this stage |
+| `h264_deblock`: `s2_out` | 12.96 ns | a line through all of 8.7.2.3 and 8.7.2.4 | the filter in two halves with a register between | none: the phase had a spare cycle |
+| `h264_tokin`: `bs` | 11.58 ns | a segment's two sides read and compared four ways | read on one cycle, compared on the next, and the comparison without an absolute value | a macroblock +1 in stage A |
+| `h264_intra`: `w_hi`, the line's write data | 11.22 ns | which neighbour holds a lane, and the sixteen-way choice of it | the place is a register, the choice the cycle after | none: the block's steps already had the room |
+| every stage, from `b1_cnt`, `b2_cnt`, `c_cnt` | 11 ns | the descriptor read out of the ring's lookup-table memory in front of what used it | a register a reader; `h264_residual` and `h264_intra` wait a cycle for it after their `done`; `h264_deblock`'s indexA and indexB registered per kind of edge | one each for B1 and B2, none for the deblocker |
+| `h264_residual`: `blk`, `state` enables | 10.81 ns | "has this block anything to transform", from the mask memory and a choice of sixteen DC values | a bit a block kept as the mask is written, a bit a DC value | none |
+| `h264_frame_wr`: `cmd_addr` | 10.72 ns | `frame_addr` asked at the queue's head | asked on the way into the queue | none on the rate; a record is queued a cycle later |
+| `h264_itrans8`: `o*` | 10.93 ns | a column's butterfly and its rounding | the column registered between them | an 8x8 block's words a cycle later |
+
+**What it cost in cycles a macroblock.** In `h264_recon` whole, none
+that the tests can see: the steady state is the deblocker's, 575 (576
+before; see *Measured* for why that is not a saving), and the stages in
+front of it have their costs inside its shadow — `h264_intra` 394, 238
+and 122 cycles for the worst Intra_4x4, Intra_8x8 and other macroblock
+(368, 224, 112), `h264_residual` 441 and 450 (435, 443), stage A one
+more cycle for the boundary strengths. With every port stalling at
+random `recon_decodes_pictures_through_the_sdram_port` sees 626, as
+before. Through the whole decoder (`tests/ip_h264_dec.rs`, the two
+full-dimension streams): 629 and 638 cycles a macroblock where they
+were 631 and 637, against 925.
+
+**What these figures are not.** Two seeds of one netlist, by a
+model. Not Vivado's timer, and nothing on a part. The 9.0 ns asked is
+not the clock: at the decoder's 10 ns the same placements have that much
+more room, and the builds were not made again at 10 to see whether the
+flow then stops sooner. And this is the block alone, in half the die;
+the whole decoder shares the die with four other blocks
+(`ip/video/h264_dec/README.md`, *Timing*).
 
 ## What is and is not checked
 

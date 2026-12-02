@@ -455,6 +455,18 @@ the two is the 9.60 was not read. One seed, so the figure is that
 build's. Its 253 660 set bits all decode back, none unexplained, and
 the interconnect they select is what the router chose.
 
+**Routed again later the same day, the block unchanged: 8.21 and 8.47 ns
+on seeds 1 and 2, asked for 9.0.** The same harness and pins with the
+clock at 9.000 ns, no `--region`, `--place-rounds best`, on the flow of
+`feat/xc7-flow-speed` at `c73c8546`, which chooses the region itself and
+stops improving once the period asked is met — so these are "inside
+9.0", not the block's limit. 240 756 and 241 544 set bits, every one
+decoded back with none unexplained, and the arcs they select exactly the
+router's; 6 241 of 6 241 signals routed in each. The 9.60 above was
+that build's region and placement: nothing in `h264_mvpred` was changed
+to move it, and the depth-9 path that paragraph names was not read
+because no endpoint is late.
+
 **With weighted prediction** (2 December 2026). The table above is the
 block before it, as it was measured when written. Measured again that
 day, with the flow as it then was, `h264_inter` alone before and after,

@@ -502,6 +502,72 @@ was tried: the two-cycle engine is already at the clock (*Timing*).
 
 ## Timing
 
+**As it is on 3 December 2026, with B slices and scaling matrices in:
+9.5 to 10.1 ns routed alone, asked for 9.0, and not below 9.5 on two
+seeds of any one netlist.** `testdata/ip/h264_parse_fpga.v` behind the
+four pins of `testdata/ip/h264_dec_fpga.xdc` with the clock at 9.000 ns
+(`testdata/ip/h264_dec_fpga_9ns.xdc`; the flow stops improving once it meets the period it is given, so 9.0
+was asked to see where it stops), `--timing-driven --place-rounds best`
+and **no `--region`**, on the flow of `feat/xc7-flow-speed` at
+`c73c8546`, which loads 65,67 to 147,182 for the parser's 11 887 lookup
+tables — under a third of the die, where the whole die was handed to
+the placer by hand and the parser made 10.67 to 14.88 (*B slices*,
+*Resources*).
+The flow's model of Vivado's timer at grade 2, not Vivado's and not a
+part's.
+
+| netlist | seed 1 | seed 2 | latest endpoints |
+|---|---|---|---|
+| the commit this started from (`aa2be0aa`) | **9.70 ns**, 22 endpoints over 9.0 | not run | `uev` from `stype_q` through `h264_cabac`'s `val`; the context memory's write data; its address from `mbx_q` |
+| three registers in `h264_cabac` (below) | **9.48 ns**, 22 over | **10.08 ns**, 172 over | `win_q` from `h264_cabac`'s `cnt_q` (the byte it takes); `sev` and `d_signs` from `win_q` |
+| and the bit reader's byte path | **9.92 ns**, 156 over | **9.51 ns**, 20 over | `d_signs`, `sev`, `uev` from `win_q`; `tok_q` from `h264_cabac`'s `v_q`; `st_q`'s enable from `kind_q` |
+
+In all five builds every signal with a reader routed (18 386 to 18 854),
+**every set bit decoded back with none unexplained and no tile without a
+segbits file** (760 967; 757 721 and 760 769; 832 655 and 783 293),
+**and the interconnect arcs those bits select were exactly the ones the
+router chose** and the block RAM ties added.
+
+What was changed, each a path that crossed between the parser and
+`h264_cabac`, and none of it a cycle a symbol:
+
+- **An Intra_16x16 mb_type** was four additions from the slice type to
+  the parser's register of the value; all but its last bin is summed a
+  state earlier (`ms_q`).
+- **The contexts' initial value** was a sum and a clip in front of the
+  memory's write data, beside the bin's own next state — the table this
+  section guessed at below ("the last table before the RAM's data input
+  ... also takes the slice-start initialisation's value"). It is a
+  register; a slice's initialisation is one cycle longer.
+- **mbAddrA and mbAddrB available** were the parser's comparisons of its
+  position in front of every context increment that asks a neighbour;
+  they are registered as the macroblock begins.
+- **The byte `h264_cabac` takes** went through `consume`, the read
+  pointer's sum and the 64-bit rotator. It has an input of its own on
+  the bit reader, which chooses the window one byte on — four bytes of
+  the ring, no rotator, because the reader is at a byte's first bit
+  whenever CABAC takes one — at the last table.
+
+**What that table does and does not show.** Each change removed the path
+it was aimed at from the late list: the first row's three are gone from
+the second, the second's `win_q` from `cnt_q` is gone from the third.
+**The total did not follow**: 9.70, then 9.48 and 10.08, then 9.92 and
+9.51. What is left is the wall this section has described since round
+8: a dozen paths of nine to eleven lookup tables from the window
+register (`win_q` to the leading-zero count to the selected field to
+`sev`; `win_q` through the CAVLC decode to `d_signs`) and from the state
+register's decode to enables, each of them three or four connections of
+1 to 2 ns longer than its logic, and a different one of them latest in
+each placement. Half a nanosecond lies between two seeds of one netlist
+and between two netlists at one seed, so no row of this table is better
+than another. **The parser alone is at 100 MHz and not inside it**, and
+shortening it further is the logic of those paths — a third phase for
+an Exp-Golomb read, the CAVLC sign path split — which costs a cycle a
+symbol and was not done.
+
+*What follows is the section as it stood before, on earlier builds of
+the flow and with a region given by hand.*
+
 **With CABAC the parser does not hold 100 MHz: 9.65, 11.42 and 10.07 ns
 routed at speed grade 2 on the three placement seeds tried.** One seed is
 inside the clock, one is at it and one is 1.4 ns over. On `xc7a100t-fgg484`
