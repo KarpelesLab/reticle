@@ -494,6 +494,19 @@ fn a_design_too_big_for_its_pins_neighbourhood_is_given_the_room() {
             .unwrap(),
         135
     );
+    // The region that has them is enough however many times it was asked
+    // for: a second asking sizes the next region more generously, and does
+    // not want more of this one. (It did: 77 block RAMs were found short of
+    // 72 and a quarter, and three loads later the die was loaded.)
+    let needed_rams = [("bram36".to_owned(), 72)];
+    for again in 0..3 {
+        assert_eq!(
+            db.region_to_fit(&DiskFiles, roomy, &with_rams, &needed_rams, again)
+                .unwrap(),
+            None,
+            "asked {again} time(s) before"
+        );
+    }
     // A kind the region has none of is not looked for: the placer says so.
     assert_eq!(fit(&[("no such kind", 3)]), None);
 

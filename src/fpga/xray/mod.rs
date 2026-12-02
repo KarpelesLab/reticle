@@ -419,7 +419,8 @@ pub const REGION_FILL: (usize, usize) = (3, 4);
 /// `again` is how many loads have already come up short of what this asked
 /// for, and each adds a quarter to every count: the region is sized by an
 /// estimate, and asking for the same number of an estimate that was wrong
-/// need never end.
+/// need never end. It is for sizing a region and not for judging one:
+/// whether a design fits is asked with `again` at nought.
 pub fn sites_wanted(needed: &[(String, usize)], again: usize) -> Vec<(String, usize)> {
     needed
         .iter()
@@ -2572,7 +2573,11 @@ impl XrayDatabase {
         if region == die {
             return Ok(None);
         }
-        let short = short_of(&sites_wanted(needed, again), &graph.site_counts());
+        // Whether it fits is asked of what the design wants, and never of
+        // more: `again` is for the estimate below. Asked of both, a region
+        // with 77 block RAMs for a design of 72 was found short of the 90
+        // that a second asking made of it, and the die was loaded for it.
+        let short = short_of(&sites_wanted(needed, 0), &graph.site_counts());
         if short.is_empty() {
             return Ok(None);
         }
@@ -2591,7 +2596,7 @@ impl XrayDatabase {
         let (kind, wanted_of_it, had) = (*first).clone();
         let wanted: Vec<(String, usize)> = to_be_had
             .iter()
-            .map(|(kind, want, _)| (kind.clone(), *want))
+            .map(|(kind, want, _)| (kind.clone(), want + want * again / 4))
             .collect();
         let mut grown = self.region_with_room(files, region, graph, &wanted)?;
         // The estimate said what is loaded is enough, and the count says it
