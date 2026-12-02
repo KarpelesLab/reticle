@@ -385,14 +385,32 @@ So the LevelScale registers are reset with the rest of the stage's
 state, and the flow then leaves them flip-flops of
 the fabric: `BREG` 0 on every block again, 27 flip-flops more than the
 first build had (7 688: the table above is this design), the lookup
-tables unchanged. **What that design routes at was not
-measured when this was written**: the build was still placing after an
-hour, on a machine at a load above 100. What is known of it is the first
-build's other endpoints, which the change does not touch: the raster
-path of `h264_intra` (`colb`) at 18.10 ns and the first half of the path
-above at 10.6. The same build of the design *before* scaling matrices,
-for a like-for-like figure against the 16.39 ns below (an earlier build
-of the flow, and a harness that was not kept), was not finished either.
+tables unchanged.
+
+**Routed after that, 16.31 ns of 10, against 16.68 for the design before
+scaling matrices built the same way the same night** (one seed each;
+1 678 567 and 1 647 767 set bits, all decoded, none unexplained, the
+arcs exactly the router's):
+
+| | before scaling matrices | with them |
+|---|---|---|
+| routed estimate | 16.68 ns | 16.31 ns |
+| latest endpoint | `h264_residual`'s `t_d`, 16.68 | `h264_intra`'s `colb`, 16.31 |
+| `h264_residual.t_d` | 16.68 ns | 14.26 ns |
+| `h264_intra.colb` | 16.66 ns | 16.31 ns |
+| LevelScale (`lsq`), new | — | 11.49 ns |
+| the DC paths' (`ls_dcy`), new | — | 10.10 ns |
+
+So scaling matrices did not make this block's worst path worse, and the
+path this file named as its longest — descriptor, QP, division by six,
+normAdjust, multiplier, in one cycle — is 2.4 ns shorter for having the
+first four moved in front of a register, which is what the weight
+needed anyway. The block is still 6 ns from 100 MHz, now on the raster
+path of `h264_intra`, as before. The stage that forms LevelScale is
+itself late, 11.49 ns: the table read, the choice of normAdjust and
+three adders. Two placements of two netlists: 0.4 ns between the totals
+is not a measurement of anything; the `t_d` row is the one with a
+reason behind it.
 
 Each module on its own, the same way: `h264_intra` 7 179, `h264_residual`
 5 376 (4 054 before; `h264_itrans8` is 1 196 of it), `h264_tokin` 3 893

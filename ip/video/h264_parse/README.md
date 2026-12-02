@@ -592,12 +592,40 @@ commit before and this one:
 resolution and the default lists' table. Two block RAMs more and one
 smaller: the lists themselves (4 096 x 8, a `RAMB36E1`), and the SPS
 store, which the sixteen bits of list flags take from 95 bits to 111 and
-so from a `RAMB18E1` to a `RAMB36E1`. **Routed: not measured when this
-was written**; *Timing* above is the parser before them. A build behind
-`testdata/ip/h264_parse_fpga.v` on the whole die was still placing after
-an hour on a machine at a load above 100. The lists are parsed and sent
-in states of their own that read no bin and no CAVLC code, and the
-mapped depth is unchanged; neither is a measurement.
+so from a `RAMB18E1` to a `RAMB36E1`.
+
+**Routed, the parser with the lists is 14.27 ns where the parser
+before them is 10.68: by this measurement the scaling lists made its
+worst path 3.6 ns worse, and why is not established.** Both built the
+same way, one placement seed each, measured 2 to 3 December 2026:
+`testdata/ip/h264_parse_fpga.v` (the parser behind four pins),
+`testdata/ip/h264_dec_fpga.xdc`, `--region 0,0,147,208 --max-pips
+90000000 --timing-driven --place-seed 1`, grade 2. Neither is comparable
+with *Timing* above, which is the parser with its 47 ports on two banks
+in the box the flow draws round them; the whole die was needed here
+because the box round four pins holds 10 640 lookup-table sites and the
+parser with the lists wants 11 175.
+
+| | before the lists | with them |
+|---|---|---|
+| routed estimate | 10.68 ns | **14.27 ns** |
+| endpoints later than 10 ns | 38 | 2 001 |
+| latest endpoints | the bit window (`win_q`), then `uval`, `uev`, `sev`: the path *Timing* has always ended on | the CAVLC neighbour registers (`ltcy_v`, `lmd_v`), then `tcy_v` and the line buffer's write enables |
+| latest endpoint of the lists' own | — | `pic_pps_q`'s enable, 11.78 ns |
+| bitstream | 716 587 set bits | 739 473 set bits |
+
+Both bitstreams decode whole, none unexplained, the arcs exactly the
+router's. What was read of the 14.27 ns path: it starts at the state
+register, passes eight lookup tables, and crosses the die three times at
+some 3 ns a crossing; its endpoints are registers this change does not
+write. What that says and does not: the logic depth mapped is 10 in both
+and the lists' states read no bin and no CAVLC code, so this looks like a
+placement that spread a design 274 lookup tables larger — but **one seed
+each cannot tell a placement from a real cost**, such as the state
+decode grown by four states. No second seed was run: each build took
+over an hour on a machine at a load above 100. It is the first thing for
+the timing work to read in this block, and it is recorded here as a
+regression until a measurement says otherwise.
 
 The lookup tables are the machine that picks the next bin and its context
 — some twenty ctxIdx sums, one for each place a bin is asked for — the two
