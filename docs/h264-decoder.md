@@ -281,6 +281,8 @@ Resolved by the parser:
 Left to later stages:
 
 - motion vector prediction, P_Skip and direct vectors (`h264_mvpred`);
+- weighted sample prediction: the parser surfaces the table (`PWT_DENOM`,
+  `PWT`) and `h264_inter` applies it to P slices;
 - picture order count, frame_num gaps, reference list construction and
   modification, and reference marking — the parser **surfaces** the syntax
   (`SLICE_POC`, `SLICE_REF`, `RPLM`, `DRPM`, `MMCO`) for the DPB manager,
@@ -366,9 +368,11 @@ has it.
   `h264_dpb`, which changes nothing in it), as a tap. It takes every token
   and changes nothing, so the integration forks the stream to `h264_recon`
   and here, a token moving when both are ready. `tok_ready` falls only at
-  a `SLICE_QP` (below) and when both of
+  a `SLICE_QP` (below), when both of
   its two vector banks are full, which is when the prediction for an
-  earlier macroblock is still waiting for `h264_recon` to take it.
+  earlier macroblock is still waiting for `h264_recon` to take it, and
+  after the `SLICE_HDR` of a weighted P slice or of the slice following
+  one (*Weights*, below).
   The fork cannot deadlock as long as `h264_recon` takes a macroblock's
   tokens up to its `MB_CBP` without waiting for that macroblock's
   prediction: the vectors are in front of `MB_CBP`, and the prediction is
@@ -389,6 +393,41 @@ has it.
 - `pred_data`, `pred_valid`, `pred_ready`: per inter macroblock, luma 16 rows
   of 4 words, Cb 8 rows of 2, Cr 8 rows of 2, four samples a word, the
   leftmost in bits 7:0.
+
+### Weights (`h264_inter`)
+
+`h264_inter` reads `PWT_DENOM` and `PWT` from the same tap and applies
+8.4.2.3.2 to P slices: a sample of a partition whose refIdxL0 has a `PWT`
+for its component becomes Clip1(((p × w + 2^(logWD − 1)) >> logWD) + o),
+or Clip1(p × w + o) when logWD is 0, and a sample whose entry was not
+sent is left alone — the weight 2^logWD and offset 0 the syntax infers
+come to the same thing, and 2^7 would not fit `PWT`'s signed eight bits
+anyway. The `pred_*` words are the weighted samples, so `h264_recon`
+knows nothing of this.
+
+Two things about the tokens it depends on, which a change to either side
+must keep:
+
+- **A slice is weighted when `SLICE_HDR[13]` is set and its type is P or
+  SP**, and only then are its `PWT` tokens of list 0 taken. In such a
+  slice two blocks are one partition only if their refIdxL0 are equal as
+  well as their picture and vector, because a list may name one picture
+  twice with different weights; `MV`'s `[17:13]` is where the index comes
+  from, which is why `h264_inter` taps the stream before `h264_dpb`'s
+  `out_tok_pic` replaces it with the slot.
+- **The table is per slice and the filters are a pipeline**, so at the
+  `SLICE_HDR` of a weighted slice, and of the slice after one, no more
+  tokens are taken until every macroblock already collected has its
+  weights. That wait needs `h264_recon` to keep taking predictions
+  without being given tokens, which it does: every token before the
+  `SLICE_HDR` has moved by then.
+
+**Checked** against ffmpeg through the whole decoder on the eight streams
+of the corpus whose P slices carry weights (`tests/ip_h264_dec.rs`), and
+against 8-453 written out in `tests/ip_h264_inter.rs` for what libx264
+did not write there (negative weights; logWD drawn from 0 to 7).
+Weighted bi-prediction, explicit and implicit, is B slices' and is not
+done.
 
 ## The decoded picture buffer: `h264_dpb`, and the decoder joined
 
@@ -417,7 +456,7 @@ token back, which is all the flow control a picture needs; and it sees
 | `rel_valid`, `rel_frame[3:0]` | the display gives a slot back |
 | `reorder_max[4:0]` | what the VUI's max_num_reorder_frames would say, which the parser does not read; 16 or more is "not known" |
 | `flush` | the stream has ended: output what waits |
-| `status[7:0]` | sticky: `[0]` an `ERROR` token passed, `[1]` a gap in frame_num, `[2]` an `RPLM` named a picture that is not a reference, `[3]` no slot can ever be freed, `[4]` more than 32 MMCOs, `[5]` pic_order_cnt_type 1, `[6]` a picture was output early to free a slot, `[7]` a B slice passed, or a P slice with weighted_pred_flag, which the stages behind do not apply |
+| `status[7:0]` | sticky: `[0]` an `ERROR` token passed, `[1]` a gap in frame_num, `[2]` an `RPLM` named a picture that is not a reference, `[3]` no slot can ever be freed, `[4]` more than 32 MMCOs, `[5]` pic_order_cnt_type 1, `[6]` a picture was output early to free a slot, `[7]` a B slice passed, which the stages behind do not decode (until 2 December 2026 also a P slice with weighted_pred_flag; `h264_inter` applies the weights now) |
 
 ### What it does at each token
 
@@ -650,7 +689,11 @@ one picture twice in list 0**, with different weights, and `h264_recon`
 tells references apart by ref_idx — `high_cavlc_64x48` is such a stream,
 and its third picture comes out of `h264_recon` with boundary strengths
 of 1 where the two indices are the same picture (observed 2026-12-01;
-`ip/video/h264_recon/README.md`, "Not done").
+`ip/video/h264_recon/README.md`, "Not done"). That is `h264_recon` fed
+the parser's tokens alone. In `h264_dec`, `h264_dpb` gives it the picture
+in place of the index and, since 2026-12-02, `h264_inter` applies the
+weights: `high_cavlc_64x48` and the seven other streams with weighted P
+slices match ffmpeg there (`tests/ip_h264_dec.rs`).
 
 Across them every boundary strength 0..4 occurs, every mv fraction, and
 every macroblock type.

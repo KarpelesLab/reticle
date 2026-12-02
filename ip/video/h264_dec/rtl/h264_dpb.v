@@ -76,10 +76,10 @@
 //   * B slices: list 1, the POC-ordered initial lists of 8.2.4.2.3, and
 //     the co-located picture. `RPLM` operations of list 1 are passed and
 //     ignored and `status[7]` is raised.
-//   * Explicit weighted prediction is `h264_inter`'s not to do; a P slice
-//     whose PPS sets weighted_pred_flag raises `status[7]` here, because
-//     nothing else says the samples are wrong. `docs/h264-decoder.md` says what
-//     adding them takes.
+//   * Explicit weighted prediction is `h264_inter`'s, and it does it now
+//     (8.4.2.3.2, P slices). Until it did, a P slice whose PPS sets
+//     weighted_pred_flag raised `status[7]` here, because nothing else
+//     said the samples were wrong; it no longer does.
 //   * pic_order_cnt_type 1: its expected deltas (offset_for_ref_frame and
 //     the rest) are in the SPS and the parser does not surface them.
 //     Such a stream decodes — a P slice's lists do not depend on the
@@ -95,9 +95,8 @@
 //   [1] a gap in frame_num                 [5] pic_order_cnt_type 1
 //   [2] an RPLM or MMCO named a picture    [6] a picture was output early,
 //       that is not a reference                to free a slot
-//   [3] no slot can ever be freed          [7] a B slice passed, or a P
-//                                              slice with weighted_pred_flag:
-//                                              the picture is not decoded right
+//   [3] no slot can ever be freed          [7] a B slice passed: the
+//                                              picture is not decoded right
 module h264_dpb #(
     // Frame slots this decoder may use, 3 to 16.
     parameter integer NSLOT = 16
@@ -545,10 +544,9 @@ module h264_dpb #(
                         idr       <= data[19];
                         is_ref    <= (data[18:17] != 2'd0);
                         map_valid <= 1'b0;
-                        // What the stages behind this cannot decode and the
-                        // parser lets through: explicit weighted prediction.
-                        if ((data[23:20] == 4'd1) || ((data[23:20] == 4'd0) && data[13]))
-                            status[7] <= 1'b1;
+                        // What the stages behind this cannot decode, should
+                        // the parser let it through: a B slice.
+                        if (data[23:20] == 4'd1) status[7] <= 1'b1;
                     end
                     T_SLICE_FIRST: begin
                         first_slice <= (data == 24'd0);

@@ -1,7 +1,8 @@
 # `h264_inter`
 
 Inter prediction for the H.264 decoder: the motion vectors of clause
-8.4.1 and the prediction samples of clause 8.4.2, for P slices.
+8.4.1 and the prediction samples of clause 8.4.2, for P slices, with
+explicit weighted prediction (8.4.2.3.2).
 
 | module | what it is |
 |---|---|
@@ -9,7 +10,8 @@ Inter prediction for the H.264 decoder: the motion vectors of clause
 | `h264_inter` | the package's `top`: watches the same stream, fetches reference samples from SDRAM through a cache, and sends each P macroblock's prediction to `h264_recon` |
 
 Everything here was written from ITU-T H.264 (06/2026), clauses 6.4.8 to
-6.4.13 and 8.4, and from nothing else: no decoder's source was read.
+6.4.13, 7.3.3.2 and 8.4, and from nothing else: no decoder's source was
+read.
 `docs/h264-decoder.md` has the token format and both blocks' ports.
 
 **Nothing here has been on a board.** What is proved is what
@@ -70,7 +72,8 @@ compared with the blocks that could share a partition with it, and at
 `MB_CBP` the macroblock becomes the coarsest set of rectangles with one
 vector each: 16x16, 16x8, 8x16, or per 8x8 one of 8x8, 8x4, 4x8, 4x4. That
 is the coded partitioning or coarser; equal vectors predict equal samples,
-so the merge changes the work and nothing else.
+so the merge changes the work and nothing else. In a weighted slice the
+reference index is kept with the vector and must be equal too (*Weights*).
 
 **Tasks.** Each rectangle is three tasks, Y then Cb then Cr. A task's
 window is the partition, plus the filter's margin where the vector has a
@@ -100,6 +103,41 @@ shifts and adds, and an eighth-sample weight is three of them.
 interpolates. Consecutive tasks are always of different planes, and the
 planes have disjoint parts of the cache, so a check can never evict a line
 the interpolation in front of it is reading.
+
+**Weights** (8.4.2.3.2, added 2 December 2026). A slice's `PWT_DENOM` and
+`PWT` tokens fill a table of {weight, offset} by {refIdxL0, component} —
+48 entries of 16 bits in distributed RAM, a sent-bit each, and the two
+logWDs. Three stages behind the filters do the arithmetic on the four
+samples of a row at once: p × w as two halves (p times the weight's low
+four bits and p times its high four, each four shifted copies of p
+added); their sum with the rounding term, shifted by logWD; the offset
+and Clip1. The product is in halves because a 9 x 8 multiply is too small
+for the flow to give a DSP block, as it is for Vivado, and written as one
+`*` it mapped fifteen lookup tables deep in one stage (measured; the
+block's depth was 4 before and is 4 now). A row takes
+its weight at the last filter stage; an entry that was not sent is weight
+1 under logWD 0, which leaves the sample as it is and is what the
+inferred 2^logWD comes to. So **every** prediction goes through the three
+stages, weighted slice or not, and is three cycles later than it was.
+
+Two consequences of the table being a slice's:
+
+- *One picture under two indices.* A list may name a picture twice with
+  different weights — libx264's weighted P prediction does, by default,
+  from Main profile up — so in a weighted slice (`SLICE_HDR[13]`, P or
+  SP) the reference index is part of a block's stored vector, part of
+  what the merge compares, and travels with the task to pick the weight.
+  In any other slice it is stored as zero, and the merge, the tasks and
+  the fetches are exactly what they were.
+- *The wait at a slice header.* A new slice's weights must not reach a
+  row of the slice before. At the `SLICE_HDR` of a weighted slice, or of
+  the slice after one, the collector takes nothing until both vector
+  banks are free and nothing is left in the generator, the check or the
+  filters; then it clears the sent-bits and goes on. A stream with no
+  weighted slice never waits. The wait is at most the two macroblocks the
+  banks hold, and needs `h264_recon` to keep taking predictions meanwhile,
+  which it does (`tests/ip_h264_dec.rs`, three weighted slices a picture
+  in `cabac_slices_64x48`).
 
 **Stream.** The prediction buffer holds two macroblocks; one is sent while
 the next is computed.
@@ -276,6 +314,43 @@ On the XC7A100T (63 400 LUTs, 135 RAMB36, 240 DSP48) the two together
 are 12% of the logic, 8% of the block RAM and no DSP: the filters are
 shifts and adds.
 
+**With weighted prediction** (2 December 2026). The table above is the
+block before it, as it was measured when written. Measured again that
+day, with the flow as it then was, `h264_inter` alone before and after,
+on the mapped netlist (`--report`) and routed behind
+`testdata/ip/h264_inter_fpga.v` at the default seed:
+
+| `h264_inter` | LUT6 | flip-flops | `CARRY4` | distributed RAM cells | RAMB36 | DSP48 | mapped depth | routed estimate |
+|---|---|---|---|---|---|---|---|---|
+| before | 5 175 | 2 367 | 747 | 66 | 10 | 1 | 4 | 9.34 ns |
+| with weights | 6 003 | 2 755 | 844 | 73 | 10 | 1 | 4 | 8.89 ns |
+
+So explicit weights cost **828 lookup tables and 388 flip-flops**: four
+samples' worth of two four-term sums, a 16-bit shifter and a clip each,
+the 48 sent-bits, the table, and four more bits in every stored vector
+and what compares them. The one DSP block is `frame_addr`'s row product
+and was there before; the weights' multiplies are in logic (*Weights*).
+The routed figures are one seed each, and two placements of two
+netlists are not a measurement of the change between them: what they say
+is that **the block still closes at 10 ns**, not that it got faster. Which
+path is now the longest was not read: the flow lists the endpoints that
+are late, and none is. The bitstream of the routed
+build with weights: 434 076 set bits, all decoded back, none unexplained,
+and the interconnect they select exactly what the router chose.
+
+```sh
+reticle fpga testdata/ip/h264_inter_fpga.v ip/memory/sdram_burst/rtl/frame_addr.v \
+    ip/video/h264_inter/rtl/h264_inter.v --top h264_inter_fpga \
+    --device xc7a100t-fgg484 --speed-grade 2 --timing-driven \
+    --constraints testdata/ip/h264_dec_fpga.xdc --bitstream /tmp/inter.bit
+```
+
+Every prediction is three cycles later than it was, weighted or not: in
+`tests/ip_h264_dec.rs`, `tall_32x1280` is 631 cycles a macroblock where
+`ip/video/h264_dec/README.md` recorded 629, and `wide_720x32` 637 for
+636. In the whole decoder the weights are 342 lookup tables, not 828:
+that README has the two mappings.
+
 ## What is checked
 
 All in `tests/ip_h264_inter.rs`, on the compiled simulator. "Bit-exact"
@@ -288,6 +363,7 @@ below means every output word equal, not a tolerance.
 | `mvpred_matches_large_dumps` (ignored) | the same, for 720p | bit-exact over 17 738 inter macroblocks of `pan720` and 5 797 of `zoom720hq` (5 P pictures each) |
 | `inter_matches_the_model_on_random_vectors` | a model of 8.4.2.2 in the test file | bit-exact prediction over random pictures, every partition shape, every fraction, vectors far outside the picture, a reference map that changes per picture, and an SDRAM with random latency and stalls; and the hardware's bursts and words equal to the fetch model's |
 | `inter_matches_the_model_dump` | the model agent's dump | bit-exact prediction for a real stream's P_8x8 macroblocks |
+| `inter_weights_explicit_p_prediction` | 8-453 written out in the test file, over the sample model above | bit-exact weighted prediction over several slices a picture at random edges, each with its own random table or none, a list naming each picture twice, weights from −128 to 127, offsets from −128 to 127, logWD 0 to 7 separately for luma and chroma, entries not sent. Fifteen one-line faults were tried on it (listed in the test's comment); fourteen fail it, and the fifteenth — the wait at a slice header ending one filter stage early — is not a fault: that row reads the table in the cycle the wait ends |
 | `inter_traffic_on_real_streams` (ignored) | the 720p dumps | bit-exact prediction of 12 600 inter macroblocks of five streams, with and without the cache, and the tables above |
 | `handshakes_are_functions_of_registers` | the timing graph | `in_ready`, `out_valid`, `tok_ready`, `map_ready`, `cmd_valid` and `pred_valid` depend on no input combinationally; checked by breaking `in_ready`, which fails it |
 
@@ -302,7 +378,9 @@ agree. A misreading the two share would pass them both, which is what the
 model agent's dumps are for: they come from a decoder written separately
 and checked against ffmpeg's decoded pictures.
 
-What none of this covers: B slices, which are not implemented; anything
+What none of this covers: B slices, which are not implemented; a
+weighted slice's *traffic*, since the fetch model merges by picture and
+vector and is held to the hardware only on unweighted slices; anything
 about a real SDRAM controller, since the memory here is a behavioural
 model of the contract's port; and the board. Reading back what
 `h264_recon` actually wrote, with the map `h264_dpb` actually made, is
@@ -312,8 +390,19 @@ model of the contract's port; and the board. Reading back what
 
 - **B slices.** List 1, bi-prediction's average and direct prediction
   (8.4.1.2), which needs the co-located picture's vectors.
-- **Weighted prediction** (8.4.2.3.2): Baseline forbids it. Main allows it
-  in P slices, and it is a multiply and a shift after this datapath.
+- **Weighted bi-prediction**, explicit (8.4.2.3.2 with two lists) and
+  implicit (8.4.2.3.1): B slices'. *Until 2 December 2026 this item was
+  "Weighted prediction: Baseline forbids it. Main allows it in P slices,
+  and it is a multiply and a shift after this datapath" — which it was,
+  plus the two consequences under* Weights *above; explicit weights in P
+  slices are done.*
+- **A refIdxL0 above 15** in a weighted slice: the table, like the
+  reference map, has sixteen entries, and frames have no more. A `PWT`
+  for an index of 16 or more is dropped.
+- **The model agent's dumps hold no weighted macroblock.** The three
+  committed inter dumps are unweighted streams, so the independent check
+  of the weights is the whole decoder against ffmpeg
+  (`tests/ip_h264_dec.rs`), not this block alone against the model.
 - **The cache's tags hold a row's high bits in six**, `y[10:5]` for luma:
   rows to 2047, so a picture 1280 lines tall is inside it. Checked by
   reading `tagof`, and by the 720x1280 run of `tests/ip_h264_dec.rs`.

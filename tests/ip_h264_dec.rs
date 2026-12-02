@@ -24,8 +24,10 @@
 //! | `dec_tries_the_streams_named` (ignored) | nothing: it prints what the decoder makes of any stream |
 //! | `dec_keeps_output_order_with_*` | the bumping at two bounds, with every port and the display stalling |
 //! | `dec_shows_pictures_out_of_order_when_told_there_is_no_reordering` | that the bound is used, and that order is compared |
-//! | `fault_*` | that the comparison fails when the design is wrong: nine deliberate faults, each caught |
-//! | `dec_reports_a_stream_it_cannot_decode` | CABAC is refused with `status[0]`, not decoded wrongly |
+//! | `fault_*` | that the comparison fails when the design is wrong: eleven deliberate faults, each caught |
+//! | `dec_decodes_cabac_and_the_8x8_transform` | CABAC and the High-profile 8x8 tools, every frame |
+//! | `dec_applies_explicit_weighted_prediction` | libx264's weighted P prediction, every frame; `dec_decodes_every_weighted_stream` (ignored: minutes) is all eight such streams of the corpus |
+//! | `dec_reports_a_stream_it_cannot_decode` | scaling matrices are refused with `status[0]`, not decoded wrongly |
 //!
 //! The memory is a behavioural model of the port (`ip/memory/sdram_burst`,
 //! "The port"), not the controller: a write is in memory when its beat is
@@ -778,7 +780,8 @@ fn report(name: &str, d: &Decoded) {
 
 /// The streams of `testdata/ip/h264` inside what the hardware decodes:
 /// the CAVLC, 4x4-transform ones without weighted prediction. CABAC and
-/// the 8x8 transform have `dec_decodes_cabac_and_the_8x8_transform`.
+/// the 8x8 transform have `dec_decodes_cabac_and_the_8x8_transform`, and
+/// weighted prediction `dec_applies_explicit_weighted_prediction`.
 const BASELINE: [&str; 29] = [
     "craft_dbk2_crop",
     "craft_dup_list",
@@ -1196,7 +1199,7 @@ fn fault_frame_num_wrap_ignored() {
 /// reading of them disagreeing, in either block form, and either tool
 /// breaking the picture buffer's bookkeeping. Would not catch: anything
 /// with weighted prediction, which every libx264 Main or High stream at
-/// its defaults has (the next test), nor B slices.
+/// its defaults has (the next tests), nor B slices.
 #[test]
 fn dec_decodes_cabac_and_the_8x8_transform() {
     let design = design(&[], &[]);
@@ -1216,20 +1219,107 @@ fn dec_decodes_cabac_and_the_8x8_transform() {
     }
 }
 
-/// Weighted prediction is not implemented, and a stream that uses it is
-/// decoded without it: `cabac_p_64x48` is libx264's default P slices,
-/// whose list 0 names one picture twice with different weights. The
-/// pictures come out wrong from the first P picture on, and what this
-/// pins is that the decoder says so: `status[7]`.
-///
-/// Would catch the flag being lost, which is the only warning a user of
-/// such a stream gets. It asserts nothing about the pictures.
-#[test]
-fn dec_flags_weighted_prediction_it_does_not_apply() {
+/// The streams of the corpus whose P slices carry a `pred_weight_table`:
+/// what libx264 writes from Main profile up unless told `weightp=0`.
+/// `cabac_wide_272x32` is not among them: its PPS sets weighted_pred_flag
+/// and its one P slice sends no weight, so it decoded before there were
+/// any.
+const WEIGHTED: [&str; 8] = [
+    "weightp_64x48",
+    "cabac_p_64x48",
+    "cabac_aq_64x48",
+    "cabac_idc1_64x48",
+    "cabac_idc2_64x48",
+    "cabac_slices_64x48",
+    "high_cavlc_64x48",
+    "high_p8x8_64x48",
+];
+
+fn weighted(names: &[&str]) {
     let design = design(&[], &[]);
-    let want = reference("cabac_p_64x48").len();
-    let d = decode(&design, &stream_bytes("cabac_p_64x48"), want, STEADY).expect("runs");
-    assert_eq!(d.status & 0x80, 0x80, "status {:#04x}", d.status);
+    for name in names {
+        match check_stream(&design, name, STEADY) {
+            Ok(d) => {
+                report(name, &d);
+                assert_eq!(d.status, 0, "{name}: status {:#04x}", d.status);
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// Explicit weighted prediction of P slices (8.4.2.3.2) through the whole
+/// decoder: the parser's `PWT_DENOM` and `PWT` tokens, `h264_inter`
+/// applying them, `h264_dpb` no longer flagging the slice. Every frame
+/// against ffmpeg's, and `status` 0.
+///
+/// `weightp_64x48` is a fade encoded with `weightp=2`: 25 weights over
+/// seven P pictures, logWD 0, 3, 5 and 6 for luma and 0, 5 and 6 for
+/// chroma, offsets down to -128, in both chroma planes. `cabac_p_64x48`
+/// is libx264's defaults, whose list 0 names one picture twice — once
+/// as it is and once with weight 1, offset -1 under logWD 0 — and has
+/// logWD 4 for luma and 7 for chroma.
+///
+/// **This test was `dec_flags_weighted_prediction_it_does_not_apply`**,
+/// and asserted that `cabac_p_64x48` raised `status[7]`, with nothing
+/// about its pictures, which were wrong from the first P picture on.
+/// That was true until `h264_inter` applied the weights (2 December
+/// 2026); `status[7]` now means a B slice and nothing else.
+///
+/// Would catch: the weights not applied or applied to the wrong
+/// component or reference index, the rounding or the clip wrong for the
+/// logWDs and offsets above, the two names of one picture merged into one
+/// partition, and the table of one slice used for another's macroblocks
+/// (the two `fault_*` tests below are the first and the third, tried).
+/// Would not catch: a negative weight, logWD 1 or 2, a weight above 117
+/// — libx264 wrote none here, and `tests/ip_h264_inter.rs` has them
+/// only against a model by the same hand — nor weighted bi-prediction,
+/// explicit or implicit, which B slices need and nothing here does.
+#[test]
+fn dec_applies_explicit_weighted_prediction() {
+    weighted(&["weightp_64x48", "cabac_p_64x48"]);
+}
+
+/// All eight streams of the corpus with weighted P slices: CABAC and
+/// CAVLC, the 8x8 transform, three slices a picture, cabac_init_idc 1 and
+/// 2, mb_qp_delta. Ignored because it is minutes of simulation, not
+/// because it fails: it was run on 2 December 2026 and every frame of
+/// every one matched ffmpeg's, 40 pictures.
+#[test]
+#[ignore = "minutes of simulation"]
+fn dec_decodes_every_weighted_stream() {
+    weighted(&WEIGHTED);
+}
+
+/// `PWT` tokens ignored, which is the decoder as it was before weighted
+/// prediction: the fade must come out wrong.
+#[test]
+fn fault_weights_not_applied() {
+    fault(
+        "the weights ignored",
+        "weightp_64x48",
+        (
+            "h264_inter.v",
+            "T_PWT: if (pwt_take) begin",
+            "T_PWT: if (1'b0) begin",
+        ),
+    );
+}
+
+/// The reference index left out of what `h264_inter` keeps of a block, so
+/// that two indices naming one picture share a partition and a weight:
+/// libx264's default list, in `cabac_p_64x48`.
+#[test]
+fn fault_weight_by_picture_not_by_ref_idx() {
+    fault(
+        "one weight for both names of a picture",
+        "cabac_p_64x48",
+        (
+            "h264_inter.v",
+            "{c_wp ? tok[16:13] : 4'd0, rmap_sh[FB-1:0]",
+            "{4'd0, rmap_sh[FB-1:0]",
+        ),
+    );
 }
 
 /// A stream outside the hardware's scope is refused, not decoded wrongly:

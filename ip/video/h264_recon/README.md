@@ -41,7 +41,7 @@ filter's rules for 8x8-transformed macroblocks (8.7), with CAVLC's
 tokens or CABAC's. Not B slices, and not scaling matrices, which
 `h264_parse` refuses: see *Not done*, which also says why **a stream
 x264 wrote with its default weighted P prediction does not come out
-right**.
+right** of this block on its own, and that it does out of `h264_dec`.
 
 ## The pipeline
 
@@ -450,7 +450,11 @@ dumps alone.
   `weightp=0`, differs from the model at the third picture, macroblock 5
   (a filtered sample 142 where the model has 141), with the picture
   before deblocking identical. Every High stream checked here was made
-  with `weightp=0`.
+  with `weightp=0`. *This is `h264_recon` given the parser's ref_idx, as
+  its own tests give it. In `h264_dec` it is given the picture instead
+  (`h264_dpb`'s `out_tok_pic`), and since 2 December 2026 `h264_inter`
+  applies the weights, so there `high_cavlc_64x48` and the other streams
+  with weighted P slices match ffmpeg (`tests/ip_h264_dec.rs`).*
 - B slices (two motion vectors); SP and SI; MBAFF and fields.
 - **Errors**: an `ERROR` token ends the current macroblock as if it were
   complete, so the stages stay in step, but nothing is concealed and a

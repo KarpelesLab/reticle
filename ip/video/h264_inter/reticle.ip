@@ -5,8 +5,8 @@
 #
 # Written from ITU-T H.264 (06/2026) and nothing else. `README.md` says
 # what is checked bit for bit and against what, what the reference cache
-# saves on real 720p streams, and what is not done yet (B slices, weighted
-# prediction).
+# saves on real 720p streams, and what is not done yet (B slices). Explicit
+# weighted prediction of P slices (8.4.2.3.2) is applied.
 #
 # `h264_mvpred` is the other block of the package; it has no SDRAM and
 # sits between `h264_parse` and `h264_recon`. Its ports are in its own

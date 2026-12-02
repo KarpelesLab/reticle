@@ -143,6 +143,8 @@ mod tok {
     pub(crate) const SLICE_QP: u32 = 0x03;
     pub(crate) const SLICE_REF: u32 = 0x05;
     pub(crate) const SLICE_FIRST: u32 = 0x06;
+    pub(crate) const PWT_DENOM: u32 = 0x0C;
+    pub(crate) const PWT: u32 = 0x0D;
     pub(crate) const MB_START: u32 = 0x10;
     pub(crate) const MB_TYPE: u32 = 0x11;
     pub(crate) const MB_QP: u32 = 0x12;
@@ -1347,6 +1349,304 @@ fn inter_matches_the_model_on_random_vectors() {
         "a chroma position never occurred"
     );
     assert!(outside > 0, "no block read from wholly outside the picture");
+}
+
+// ---------------------------------------------------------------------------
+// Explicit weighted prediction, 8.4.2.3.2
+// ---------------------------------------------------------------------------
+
+/// One explicit weight of a slice: (weight, offset), both in [-128, 127].
+type Weight = Option<(i64, i64)>;
+
+/// A slice's `pred_weight_table` for list 0 as the tokens carry it: the two
+/// logWDs, and per refIdxL0 the luma, Cb and Cr entries that were sent.
+#[derive(Clone)]
+struct Weights {
+    luma_log2: u32,
+    chroma_log2: u32,
+    w: Vec<[Weight; 3]>,
+}
+
+/// 8-453 for one sample: `Clip1(((p * w + 2^(logWD - 1)) >> logWD) + o)`,
+/// or `Clip1(p * w + o)` when logWD is 0. An entry that was not sent has
+/// the inferred weight 2^logWD and offset 0, computed here as such and not
+/// skipped, so that the hardware's "leave the sample alone" is held to it.
+fn weigh_sample(p: u8, entry: Weight, log_wd: u32) -> u8 {
+    let (w, o) = entry.unwrap_or((1 << log_wd, 0));
+    let p = i64::from(p);
+    let v = if log_wd >= 1 {
+        ((p * w + (1 << (log_wd - 1))) >> log_wd) + o
+    } else {
+        p * w + o
+    };
+    clip1(v) as u8
+}
+
+/// Applies a slice's weights to a macroblock's 96 prediction words, every
+/// sample by its own 4x4 block's refIdx. Returns (samples clipped to 0,
+/// samples clipped to 255) so that a run can say both happened.
+fn weigh_mb(pred: &mut [u32], refs: &[u32; 16], wt: &Weights) -> (u64, u64) {
+    let mut clipped = (0, 0);
+    let mut one = |word: &mut u32, lane: usize, blk: usize, comp: usize| {
+        let log_wd = if comp == 0 {
+            wt.luma_log2
+        } else {
+            wt.chroma_log2
+        };
+        let entry = wt.w[refs[blk] as usize][comp];
+        let p = (*word >> (8 * lane)) as u8;
+        let q = weigh_sample(p, entry, log_wd);
+        if entry.is_some() && q == 0 && p != 0 {
+            clipped.0 += 1;
+        }
+        if entry.is_some() && q == 255 && p != 255 {
+            clipped.1 += 1;
+        }
+        *word = (*word & !(0xFF << (8 * lane))) | (u32::from(q) << (8 * lane));
+    };
+    for r in 0..16 {
+        for c in 0..16 {
+            one(&mut pred[r * 4 + c / 4], c % 4, (r / 4) * 4 + c / 4, 0);
+        }
+    }
+    for comp in 1..3 {
+        for r in 0..8 {
+            for c in 0..8 {
+                let word = 64 + 16 * (comp - 1) + r * 2 + c / 4;
+                one(&mut pred[word], c % 4, (r / 2) * 4 + c / 2, comp);
+            }
+        }
+    }
+    clipped
+}
+
+/// A random table for `nref` reference indices. Weights are mostly near
+/// 2^logWD, where a prediction stays in range and a wrong rounding or
+/// shift shows as an off-by-one; some are anything, negative included.
+fn random_weights(rng: &mut Rng, nref: usize) -> Weights {
+    let luma_log2 = rng.below(8) as u32;
+    let chroma_log2 = rng.below(8) as u32;
+    let entry = |rng: &mut Rng, log_wd: u32| -> Weight {
+        if rng.chance(25) {
+            return None;
+        }
+        let unit = 1i64 << log_wd;
+        let w = if rng.chance(20) {
+            rng.range(-128, 127)
+        } else {
+            (unit + rng.range(-(unit / 2) - 1, unit / 2 + 1)).clamp(-128, 127)
+        };
+        let o = if rng.chance(30) {
+            rng.range(-128, 127)
+        } else {
+            rng.range(-12, 12)
+        };
+        Some((w, o))
+    };
+    let w = (0..nref)
+        .map(|_| {
+            [
+                entry(rng, luma_log2),
+                entry(rng, chroma_log2),
+                entry(rng, chroma_log2),
+            ]
+        })
+        .collect();
+    Weights {
+        luma_log2,
+        chroma_log2,
+        w,
+    }
+}
+
+/// The `PWT_DENOM` and `PWT` tokens of a table, in the order of 7.3.3.2.
+fn weight_tokens(wt: &Weights, out: &mut Vec<u32>) {
+    out.push(tok::make(
+        tok::PWT_DENOM,
+        (wt.chroma_log2 << 3) | wt.luma_log2,
+    ));
+    for (i, e) in wt.w.iter().enumerate() {
+        for (comp, entry) in e.iter().enumerate() {
+            if let Some((w, o)) = *entry {
+                out.push(tok::make(
+                    tok::PWT,
+                    ((i as u32) << 18)
+                        | ((comp as u32) << 16)
+                        | ((w as u32 & 0xFF) << 8)
+                        | (o as u32 & 0xFF),
+                ));
+            }
+        }
+    }
+}
+
+/// `h264_inter`'s explicit weighted prediction against 8-453, over random
+/// slices: slice edges at random macroblocks, each slice weighted with
+/// its own random table or not weighted at all, over a reference list
+/// that names each picture twice.
+///
+/// What this would catch — each tried as a one-line fault in
+/// `h264_inter.v` on 2 December 2026, and each fails it: the rounding
+/// term left out; logWD 0 given a rounding term; the offset taken as
+/// unsigned; the weight taken as unsigned; chroma using luma's logWD; Cr
+/// reading Cb's entry; Clip1 missing at either end; the reference index
+/// left out of what two blocks must share to be merged into one
+/// rectangle, or stored and not compared (one picture, one vector, two
+/// indices, two weights); the table changed at a slice header while rows
+/// of the slice before are still in the filters, with no wait at all or
+/// with one that ignores the filter stages; and the sent-flags of luma
+/// or of Cr not cleared, so that an unweighted slice or an entry that
+/// was not sent keeps the last slice's weight. The asserts at the end
+/// hold the run to having met those cases at all. (A fifteenth, the wait
+/// ending one filter stage early, passes, and is not a fault: a row at
+/// that stage reads the table in the cycle the wait ends.)
+///
+/// What it would not: a misreading of 8.4.2.3.2 shared with this file's
+/// `weigh_sample`, which the same hand wrote — `tests/ip_h264_dec.rs`
+/// against ffmpeg is the independent check, on the weights libx264
+/// chooses, which are never negative there; bi-prediction, which is not
+/// implemented; and anything that changes only how much is fetched: a
+/// weighted slice merges fewer blocks, and this test does not hold the
+/// bursts to the fetch model as the unweighted one does.
+#[test]
+fn inter_weights_explicit_p_prediction() {
+    let d = inter_design();
+    let nref = 4usize;
+    // Coverage the run must have had.
+    let mut log_wd0 = 0u64; // a sent luma entry under logWD 0
+    let mut negative = 0u64; // a negative weight
+    let mut not_sent = 0u64; // an entry left to the default in a weighted slice
+    let mut same_picture = 0u64; // one vector, one picture, two indices, in one 8x8 row
+    let mut unweighted_after = 0u64; // an unweighted slice following a weighted one
+    let mut clipped = (0u64, 0u64);
+    for seed in 1..=3u64 {
+        let mut rng = Rng(0x0057_E167 ^ (seed << 32));
+        let (wm, hm) = (3usize, 2 + rng.below(2) as usize);
+        let frames: Vec<Frame> = (0..2)
+            .map(|_| Frame::random(&mut rng, 16 * wm, 16 * hm))
+            .collect();
+        let mut mem = Sdram::new(seed, 4 + seed, 10 * seed);
+        for (i, f) in frames.iter().enumerate() {
+            mem.store(i, f);
+        }
+        // refIdxL0 0..3 over two pictures: each is named twice.
+        let map = [0usize, 1, 0, 1];
+        let mut tokens = Vec::new();
+        let mut maps = Vec::new();
+        let mut want = Vec::new();
+        let mut was_weighted = false;
+        for pic in 0..4 {
+            if pic == 0 {
+                tokens.push(tok::make(tok::SPS_DIMS, ((wm as u32) << 12) | hm as u32));
+            }
+            let mbs = wm * hm;
+            // A slice edge before each of these macroblocks.
+            let mut starts = vec![0usize];
+            for a in 1..mbs {
+                if rng.chance(35) {
+                    starts.push(a);
+                }
+            }
+            let mut wt: Option<Weights> = None;
+            for addr in 0..mbs {
+                if starts.contains(&addr) {
+                    if addr != 0 {
+                        tokens.push(tok::make(tok::SLICE_END, 0));
+                    }
+                    wt = if rng.chance(75) {
+                        Some(random_weights(&mut rng, nref))
+                    } else {
+                        None
+                    };
+                    if wt.is_none() && was_weighted {
+                        unweighted_after += 1;
+                    }
+                    was_weighted = wt.is_some();
+                    // SLICE_HDR: a P slice, weighted_pred_flag in bit 13.
+                    tokens.push(tok::make(tok::SLICE_HDR, u32::from(wt.is_some()) << 13));
+                    tokens.push(tok::make(tok::SLICE_FIRST, addr as u32));
+                    if let Some(wt) = &wt {
+                        weight_tokens(wt, &mut tokens);
+                        for e in &wt.w {
+                            if wt.luma_log2 == 0 && e[0].is_some() {
+                                log_wd0 += 1;
+                            }
+                            for entry in e {
+                                match entry {
+                                    Some((w, _)) if *w < 0 => negative += 1,
+                                    None => not_sent += 1,
+                                    Some(_) => {}
+                                }
+                            }
+                        }
+                    }
+                    tokens.push(tok::make(tok::SLICE_QP, 0));
+                    maps.push(map_word(&map));
+                }
+                let (mbx, mby) = (addr % wm, addr / wm);
+                let (mut refs, mut mvs) = random_mb_vectors(&mut rng, nref as u32, false);
+                if rng.chance(40) {
+                    // One vector for the whole macroblock and an index per
+                    // 8x8 or per block, half of them the other name of the
+                    // same picture: what must not be merged when weighted.
+                    let v = (rng.range(-24, 24), rng.range(-24, 24));
+                    let fine = rng.chance(50);
+                    let picture = rng.below(2) as u32;
+                    let second: [bool; 16] = std::array::from_fn(|_| rng.chance(50));
+                    for b in 0..16usize {
+                        mvs[b] = v;
+                        let group = if fine { b } else { (b / 8) * 2 + (b % 4) / 2 };
+                        refs[b] = picture + 2 * u32::from(second[group]);
+                    }
+                    if wt.is_some() {
+                        same_picture += 1;
+                    }
+                }
+                mb_tokens(mbx, mby, &refs, &mvs, &mut tokens);
+                let v: [Vec3; 16] = std::array::from_fn(|i| Vec3 {
+                    frame: map[refs[i] as usize],
+                    x: mvs[i].0,
+                    y: mvs[i].1,
+                });
+                let mut pred = predict_mb(&frames, mbx, mby, &v);
+                if let Some(wt) = &wt {
+                    let c = weigh_mb(&mut pred, &refs, wt);
+                    clipped.0 += c.0;
+                    clipped.1 += c.1;
+                }
+                want.extend(pred);
+            }
+            tokens.push(tok::make(tok::SLICE_END, 0));
+            tokens.push(tok::make(tok::PIC_END, 0));
+        }
+        let mut dut = Inter::new(&d);
+        let run = dut.run(&tokens, &maps, &mut mem, want.len(), 5 * seed);
+        if let Some(diff) = first_difference(&run.pred, &want) {
+            let at = run
+                .pred
+                .iter()
+                .zip(&want)
+                .position(|(a, b)| a != b)
+                .unwrap_or(0);
+            panic!(
+                "seed {seed}: macroblock {} word {}: {diff}",
+                at / 96,
+                at % 96
+            );
+        }
+    }
+    assert!(log_wd0 > 0, "no luma weight under logWD 0");
+    assert!(negative > 0, "no negative weight");
+    assert!(not_sent > 0, "no entry left to its default");
+    assert!(same_picture > 0, "no picture under two indices");
+    assert!(
+        unweighted_after > 0,
+        "no unweighted slice after a weighted one"
+    );
+    assert!(
+        clipped.0 > 0 && clipped.1 > 0,
+        "Clip1 never cut at both ends: {clipped:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
