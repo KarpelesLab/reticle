@@ -1,0 +1,656 @@
+//! `ip/audio/sdsp` against `tools/sdsp_model.py`, sample for sample.
+//!
+//! **There is no independent oracle for this block.** Nobody publishes
+//! single-step data for the S-DSP, and what these tests compare the RTL
+//! with is a model written for this repository from the same public
+//! documentation, by the same hand. What a pass means is that the RTL and
+//! the model are one reading written twice — in Verilog as a state machine
+//! over a shared multiplier, in Python as arithmetic on integers — and
+//! that neither has a slip the other lacks. A misreading of the
+//! documentation is in both and passes. `ip/audio/sdsp/README.md` says
+//! which rules are the documentation's formula and which are a choice.
+//!
+//! | Test | Scenarios of `testdata/sdsp/scenarios.txt` |
+//! |------|--------------------------------------------|
+//! | `brr_and_one_voice_match_the_model` | the four filters, every shift including 13 to 15, the clamp and the wrap to fifteen bits, a loop into the middle of a sample, an end without a loop |
+//! | `envelopes_match_the_model` | ADSR through attack, decay, sustain and release; direct gain and the four custom modes, and a change of mode in flight — at the fast rates |
+//! | `interpolation_matches_the_model` | pitches that put the fraction everywhere, the fastest, zero, changes in flight; the table's overflow on a run of the most negative sample |
+//! | `mixing_and_keying_match_the_model` | eight voices into the clamp with volumes of both signs, master volume, mute; key on and off against the every-other-sample poll, a key on in flight, soft reset, ENDX |
+//! | `noise_and_pitch_modulation_match_the_model` | noise at seven rates through an envelope; a voice modulating the next two, one of them into the limit |
+//! | `holding_the_block_changes_no_sample` | a scenario again with `stall` held in a pattern and the registers read while it runs: the same samples |
+//! | `the_long_scenarios_match_the_model` (`#[ignore]`) | the envelopes, the noise and the pitch modulation again over 20 000 samples, at the slow rates: twenty-four of the thirty-one, the slowest included |
+//! | `each_deliberate_fault_is_caught` | faults put into the RTL text one at a time; each must fail the scenario group named beside it |
+//!
+//! Each scenario is a memory image, register writes at chosen samples, and
+//! the model's stereo output for every sample; afterwards every voice's
+//! ENVX and OUTX and the ENDX register are read back and compared too.
+//!
+//! # What these would and would not catch
+//!
+//! A wrong sample anywhere in the gate's 4 900, from any cause, is caught,
+//! and so is a register that reads back wrong at the end of a scenario.
+//! Not caught: anything the scenarios do not do — they were chosen by the
+//! person who wrote both sides — and **anything the model has wrong**.
+//! **The gate does not reach the slow rates**: an envelope or noise rate
+//! below about 24 steps less often than its scenarios are long, so a
+//! fault in one of those is caught only by the ignored test. The echo is
+//! not built and no scenario uses it.
+//!
+//! No test here asserts a time. The ignored test prints the most clocks
+//! any sample took and asserts nothing about it.
+
+#![cfg(all(feature = "verilog", feature = "sim"))]
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::PathBuf;
+
+use reticle::diag::Diagnostics;
+use reticle::ir::Design;
+use reticle::logic::Logic;
+use reticle::sim::NetHandle;
+use reticle::sim::compiled::{CompileOptions, CompiledSim};
+use reticle::source::SourceMap;
+use reticle::verilog::{Dialect, ElabOptions, NoIncludes, elaborate, parse_source};
+
+// ---------------------------------------------------------------------------
+// The design
+// ---------------------------------------------------------------------------
+
+const SOURCES: &[&str] = &["ip/audio/sdsp/rtl/sdsp_gauss.v", "ip/audio/sdsp/rtl/sdsp.v"];
+const RTL: &str = "ip/audio/sdsp/rtl/sdsp.v";
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// A file of the repository, or `None` — having said so — in a copy of
+/// the crate that does not ship `ip/`.
+fn read(rel: &str) -> Option<String> {
+    match fs::read_to_string(root().join(rel)) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            println!("skipping: {rel} is not in this copy of the crate");
+            None
+        }
+    }
+}
+
+/// Elaborates the block, each source passed through `edit` first.
+fn design_with(edit: impl Fn(&str, &str) -> String) -> Option<Design> {
+    let mut map = SourceMap::new();
+    let mut diags = Diagnostics::new();
+    let mut files = Vec::new();
+    for rel in SOURCES {
+        let text = edit(rel, &read(rel)?);
+        let id = map.add((*rel).to_owned(), &text).expect("the source fits");
+        files.push(parse_source(
+            &mut map,
+            id,
+            Dialect::Verilog2005,
+            &mut NoIncludes,
+            &mut diags,
+        ));
+    }
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    let options = ElabOptions::new(Dialect::Verilog2005).with_top("sdsp");
+    let refs: Vec<_> = files.iter().collect();
+    let design = elaborate(&refs, &options, &mut diags);
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    Some(design.expect("a design"))
+}
+
+fn design() -> Option<Design> {
+    design_with(|_, text| text.to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// The scenarios
+// ---------------------------------------------------------------------------
+
+/// The model's scenarios and its output for each.
+const CORPUS: &str = include_str!("../testdata/sdsp/scenarios.txt");
+
+#[derive(Default)]
+struct Scenario {
+    name: String,
+    memory: Vec<(u16, u8)>,
+    /// Sample, register, value: in file order.
+    writes: Vec<(usize, u8, u8)>,
+    /// Left and right, per sample.
+    samples: Vec<(u16, u16)>,
+    /// Register and what it reads afterwards.
+    readback: Vec<(u8, u8)>,
+}
+
+fn hex8(text: &str) -> u8 {
+    u8::from_str_radix(text, 16).unwrap_or_else(|_| panic!("`{text}` is not a hex byte"))
+}
+
+fn hex16(text: &str) -> u16 {
+    u16::from_str_radix(text, 16).unwrap_or_else(|_| panic!("`{text}` is not a hex word"))
+}
+
+fn scenarios() -> Vec<Scenario> {
+    let mut out = Vec::new();
+    let mut current: Option<Scenario> = None;
+    let mut left = 0usize;
+    for line in CORPUS.lines() {
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("scenario ") {
+            current = Some(Scenario {
+                name: name.to_owned(),
+                ..Scenario::default()
+            });
+            continue;
+        }
+        let sc = current.as_mut().expect("a line outside a scenario");
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if left > 0 {
+            sc.samples.push((hex16(fields[0]), hex16(fields[1])));
+            left -= 1;
+            continue;
+        }
+        match fields[0] {
+            "m" => {
+                let base = hex16(fields[1]);
+                for (i, byte) in fields[2..].iter().enumerate() {
+                    let addr = base.wrapping_add(u16::try_from(i).expect("short"));
+                    sc.memory.push((addr, hex8(byte)));
+                }
+            }
+            "w" => sc.writes.push((
+                fields[1].parse().expect("a sample number"),
+                hex8(fields[2]),
+                hex8(fields[3]),
+            )),
+            "run" => left = fields[1].parse().expect("a count"),
+            "r" => sc.readback.push((hex8(fields[1]), hex8(fields[2]))),
+            "end" => out.push(current.take().expect("a scenario to end")),
+            other => panic!("a line starting `{other}`"),
+        }
+    }
+    assert!(current.is_none(), "the last scenario has no `end`");
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The block, with a memory behind it
+// ---------------------------------------------------------------------------
+
+fn bit(value: bool) -> Logic {
+    Logic::from_bool(value)
+}
+
+fn word(width: u32, value: u64) -> Logic {
+    Logic::from_u64(value, width)
+}
+
+struct Dsp<'d> {
+    sim: CompiledSim<'d>,
+    ram: Vec<u8>,
+    tick: NetHandle,
+    stall: NetHandle,
+    mem_addr: NetHandle,
+    mem_rd: NetHandle,
+    mem_rdata: NetHandle,
+    reg_addr: NetHandle,
+    reg_wdata: NetHandle,
+    reg_wr: NetHandle,
+    reg_rd: NetHandle,
+    reg_rdata: NetHandle,
+    audio_valid: NetHandle,
+    audio_l: NetHandle,
+    audio_r: NetHandle,
+    overrun: NetHandle,
+    /// `stall` is high in the clocks whose number, modulo the length,
+    /// selects a one here.
+    stall_pattern: Vec<bool>,
+    clocks: u64,
+    /// The most clocks one sample took.
+    worst: u64,
+}
+
+impl<'d> Dsp<'d> {
+    fn new(design: &'d Design, memory: &[(u16, u8)]) -> Dsp<'d> {
+        let options = CompileOptions {
+            zero_init: true,
+            ..CompileOptions::default()
+        };
+        let sim = CompiledSim::new(design, options).unwrap_or_else(|problems| {
+            let mut text = String::new();
+            for p in &problems {
+                let _ = writeln!(text, "{p:?}");
+            }
+            panic!("the block is not eligible for compiled simulation:\n{text}")
+        });
+        let top = sim.top_name().to_owned();
+        let name = |what: &str| {
+            sim.net(&format!("{top}.{what}"))
+                .unwrap_or_else(|| panic!("no net `{what}`"))
+        };
+        let rst_n = name("rst_n");
+        let mut ram = vec![0u8; 0x1_0000];
+        for (addr, byte) in memory {
+            ram[usize::from(*addr)] = *byte;
+        }
+        let mut dsp = Dsp {
+            ram,
+            tick: name("tick"),
+            stall: name("stall"),
+            mem_addr: name("mem_addr"),
+            mem_rd: name("mem_rd"),
+            mem_rdata: name("mem_rdata"),
+            reg_addr: name("reg_addr"),
+            reg_wdata: name("reg_wdata"),
+            reg_wr: name("reg_wr"),
+            reg_rd: name("reg_rd"),
+            reg_rdata: name("reg_rdata"),
+            audio_valid: name("audio_valid"),
+            audio_l: name("audio_l"),
+            audio_r: name("audio_r"),
+            overrun: name("overrun"),
+            stall_pattern: vec![false],
+            clocks: 0,
+            worst: 0,
+            sim,
+        };
+        for net in [dsp.tick, dsp.stall, dsp.reg_wr, dsp.reg_rd] {
+            dsp.sim.set(net, bit(false));
+        }
+        dsp.sim.set(dsp.mem_rdata, word(8, 0));
+        dsp.sim.set(dsp.reg_addr, word(7, 0));
+        dsp.sim.set(dsp.reg_wdata, word(8, 0));
+        dsp.sim.set(rst_n, bit(false));
+        dsp.sim.step();
+        dsp.sim.set(rst_n, bit(true));
+        dsp
+    }
+
+    fn get(&mut self, net: NetHandle) -> u64 {
+        self.sim.get(net).to_u64().expect("two-state")
+    }
+
+    /// One clock, with the memory answering a read the clock after.
+    fn clock(&mut self) {
+        let index = usize::try_from(self.clocks).expect("small") % self.stall_pattern.len();
+        // A register access is a clock of its own: the block holds itself.
+        let accessing = self.get(self.reg_wr) != 0 || self.get(self.reg_rd) != 0;
+        self.sim
+            .set(self.stall, bit(self.stall_pattern[index] && !accessing));
+        let reading = self.get(self.mem_rd) != 0;
+        let addr = usize::try_from(self.get(self.mem_addr)).expect("sixteen bits");
+        self.sim.step();
+        self.clocks += 1;
+        if reading {
+            self.sim
+                .set(self.mem_rdata, word(8, u64::from(self.ram[addr])));
+        } else {
+            // What a shared memory would hold after somebody else's read.
+            self.sim.set(self.mem_rdata, word(8, 0xA5));
+        }
+    }
+
+    fn write(&mut self, reg: u8, value: u8) {
+        self.sim.set(self.reg_addr, word(7, u64::from(reg)));
+        self.sim.set(self.reg_wdata, word(8, u64::from(value)));
+        self.sim.set(self.reg_wr, bit(true));
+        self.clock();
+        self.sim.set(self.reg_wr, bit(false));
+    }
+
+    fn read(&mut self, reg: u8) -> u8 {
+        self.sim.set(self.reg_addr, word(7, u64::from(reg)));
+        self.sim.set(self.reg_rd, bit(true));
+        self.clock();
+        self.sim.set(self.reg_rd, bit(false));
+        self.clock();
+        self.clock();
+        u8::try_from(self.get(self.reg_rdata)).expect("eight bits")
+    }
+
+    /// One sample: `tick`, and clocks until it is out. `meanwhile` is
+    /// called once, part of the way through.
+    fn sample(&mut self, meanwhile: impl FnOnce(&mut Dsp<'d>)) -> (u16, u16) {
+        let start = self.clocks;
+        self.sim.set(self.tick, bit(true));
+        self.clock();
+        self.sim.set(self.tick, bit(false));
+        let mut meanwhile = Some(meanwhile);
+        while self.get(self.audio_valid) == 0 {
+            assert!(
+                self.clocks - start < 20_000,
+                "a sample was asked for and never came"
+            );
+            if self.clocks - start == 97
+                && let Some(f) = meanwhile.take()
+            {
+                f(self);
+            }
+            self.clock();
+        }
+        self.worst = self.worst.max(self.clocks - start);
+        let left = u16::try_from(self.get(self.audio_l)).expect("sixteen bits");
+        let right = u16::try_from(self.get(self.audio_r)).expect("sixteen bits");
+        (left, right)
+    }
+}
+
+/// Runs one scenario and says how the block differs from the model, if
+/// it does. `disturb` holds the block and reads registers as it goes.
+fn run_scenario(design: &Design, sc: &Scenario, disturb: bool) -> Result<u64, String> {
+    let mut dsp = Dsp::new(design, &sc.memory);
+    if disturb {
+        dsp.stall_pattern = vec![false, true, true, false, false, true, false];
+    }
+    let mut next_write = 0;
+    for (n, want) in sc.samples.iter().enumerate() {
+        while next_write < sc.writes.len() && sc.writes[next_write].0 == n {
+            let (_, reg, value) = sc.writes[next_write];
+            dsp.write(reg, value);
+            next_write += 1;
+        }
+        let got = dsp.sample(|dsp| {
+            if disturb {
+                // A register nothing here writes: the read must cost the
+                // sample nothing.
+                let _ = dsp.read(0x7A);
+            }
+        });
+        if got != *want {
+            return Err(format!(
+                "sample {n}: {:04x} {:04x}, the model has {:04x} {:04x}",
+                got.0, got.1, want.0, want.1
+            ));
+        }
+    }
+    assert_eq!(next_write, sc.writes.len(), "a write past the last sample");
+    for (reg, want) in &sc.readback {
+        let got = dsp.read(*reg);
+        if got != *want {
+            return Err(format!(
+                "register {reg:02x} reads {got:02x} afterwards, the model has {want:02x}"
+            ));
+        }
+    }
+    if dsp.get(dsp.overrun) != 0 {
+        return Err("`overrun` is set".to_owned());
+    }
+    Ok(dsp.worst)
+}
+
+/// What the names of the scenarios too long for the gate start with.
+const LONG: &str = "long ";
+
+/// The gate's scenarios whose names start with one of `prefixes`.
+fn group<'a>(all: &'a [Scenario], prefixes: &[&str]) -> Vec<&'a Scenario> {
+    let chosen: Vec<&Scenario> = all
+        .iter()
+        .filter(|sc| prefixes.iter().any(|p| sc.name.starts_with(p)))
+        .filter(|sc| !sc.name.starts_with(LONG))
+        .collect();
+    assert!(!chosen.is_empty(), "no scenario starts with {prefixes:?}");
+    chosen
+}
+
+const BRR: &[&str] = &["brr "];
+const ENVELOPES: &[&str] = &["adsr", "gain:"];
+const INTERPOLATION: &[&str] = &["pitch:", "gauss "];
+const MIXING: &[&str] = &["eight voices", "key on and off"];
+const NOISE: &[&str] = &["noise ", "pitch modulation"];
+
+/// The first difference in a group, or `None`.
+fn first_difference(design: &Design, prefixes: &[&str]) -> Option<String> {
+    let all = scenarios();
+    group(&all, prefixes).into_iter().find_map(|sc| {
+        run_scenario(design, sc, false)
+            .err()
+            .map(|why| format!("{}: {why}", sc.name))
+    })
+}
+
+fn check(prefixes: &[&str]) {
+    let Some(design) = design() else { return };
+    if let Some(why) = first_difference(&design, prefixes) {
+        panic!("{why}");
+    }
+}
+
+#[test]
+fn the_corpus_is_the_one_this_file_was_written_against() {
+    let all = scenarios();
+    let samples = |long: bool| -> usize {
+        all.iter()
+            .filter(|s| s.name.starts_with(LONG) == long)
+            .map(|s| s.samples.len())
+            .sum()
+    };
+    assert_eq!(all.len(), 17);
+    assert_eq!(samples(false), 4_900, "the gate's scenarios");
+    assert_eq!(samples(true), 20_000, "the long ones");
+    let grouped: usize = [BRR, ENVELOPES, INTERPOLATION, MIXING, NOISE]
+        .iter()
+        .map(|p| group(&all, p).len())
+        .sum();
+    let long = all.iter().filter(|s| s.name.starts_with(LONG)).count();
+    assert_eq!(
+        grouped + long,
+        all.len(),
+        "every scenario is in exactly one group or is a long one"
+    );
+}
+
+/// The scenarios the gate does not carry the time for: the same subjects
+/// over thousands of samples, which is what the slow rates need — the
+/// slowest envelope step comes every 2 048 samples. Prints the most
+/// clocks any sample took, which is what a board needs to know; nothing
+/// is asserted of that number.
+#[test]
+#[ignore = "20 000 samples: minutes of simulation"]
+fn the_long_scenarios_match_the_model() {
+    let Some(design) = design() else { return };
+    let mut worst = 0;
+    for sc in scenarios().iter().filter(|s| s.name.starts_with(LONG)) {
+        let took = run_scenario(&design, sc, false).unwrap_or_else(|e| panic!("{}: {e}", sc.name));
+        worst = worst.max(took);
+    }
+    println!("the longest sample took {worst} clocks");
+}
+
+#[test]
+fn brr_and_one_voice_match_the_model() {
+    check(BRR);
+}
+
+#[test]
+fn envelopes_match_the_model() {
+    check(ENVELOPES);
+}
+
+#[test]
+fn interpolation_matches_the_model() {
+    check(INTERPOLATION);
+}
+
+#[test]
+fn mixing_and_keying_match_the_model() {
+    check(MIXING);
+}
+
+#[test]
+fn noise_and_pitch_modulation_match_the_model() {
+    check(NOISE);
+}
+
+#[test]
+fn holding_the_block_changes_no_sample() {
+    let Some(design) = design() else { return };
+    let all = scenarios();
+    for prefix in ["eight voices", "noise "] {
+        let sc = group(&all, &[prefix])[0];
+        let free = run_scenario(&design, sc, false).unwrap_or_else(|e| panic!("{}: {e}", sc.name));
+        let held = run_scenario(&design, sc, true).unwrap_or_else(|e| panic!("{}: {e}", sc.name));
+        assert!(held > free, "{}: holding the block cost no clock", sc.name);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deliberate faults
+// ---------------------------------------------------------------------------
+
+struct Fault {
+    what: &'static str,
+    from: &'static str,
+    to: &'static str,
+    caught_by: &'static [&'static str],
+}
+
+const FAULTS: &[Fault] = &[
+    Fault {
+        what: "filter 2 takes the sample before last at full weight",
+        from: "f_p2 = (older >>> 4) - older;",
+        to: "f_p2 = -older;",
+        caught_by: BRR,
+    },
+    Fault {
+        what: "a decoded sample saturates at fifteen bits instead of wrapping",
+        from: "wire [14:0] f_new = (f_sum > 21'sd32767) ? 15'h7FFF",
+        to: "wire [14:0] f_new = (f_sum > 21'sd16383) ? 15'h3FFF",
+        caught_by: BRR,
+    },
+    Fault {
+        what: "shifts 13 to 15 are treated as 12",
+        from: "wire signed [20:0] brr_s = (brr_shift > 4'd12)",
+        to: "wire signed [20:0] brr_s = (1'b0)",
+        caught_by: BRR,
+    },
+    Fault {
+        what: "an end without a loop does not silence the voice",
+        from: "if (~m_data[1]) begin\n                                w_est <= E_RELEASE;\n                                w_env <= 11'h000;",
+        to: "if (~m_data[1]) begin\n                                w_est <= E_RELEASE;",
+        caught_by: BRR,
+    },
+    Fault {
+        what: "after an end block comes the next block, not the loop address",
+        from: "if (w_hdr[0]) begin\n                                doff <= 1'b1;",
+        to: "if (1'b0) begin\n                                doff <= 1'b1;",
+        caught_by: BRR,
+    },
+    Fault {
+        what: "attack turns to decay only at the top of the range",
+        from: "if (w_est == E_ATTACK && e_lim >= 11'h7E0) w_est <= E_DECAY;",
+        to: "if (w_est == E_ATTACK && e_lim >= 11'h7FF) w_est <= E_DECAY;",
+        caught_by: ENVELOPES,
+    },
+    Fault {
+        what: "the exponential step is one less",
+        from: "wire [3:0]  exp_dec = (w_env == 11'd0) ? 4'd0 : ({1'b0, env_m1[10:8]} + 4'd1);",
+        to: "wire [3:0]  exp_dec = (w_env == 11'd0) ? 4'd0 : ({1'b0, env_m1[10:8]});",
+        caught_by: ENVELOPES,
+    },
+    Fault {
+        what: "bent increase does not slow down at $600",
+        from: "default: e_new = env_s + ((w_env < 11'h600) ? 13'sd32 : 13'sd8);",
+        to: "default: e_new = env_s + 13'sd32;",
+        caught_by: ENVELOPES,
+    },
+    Fault {
+        what: "the rates that are five times a power of two step a sample late",
+        from: ": (q_kind == 2'd2) ? (cnt3 == 2'd1) : (cnt5 == 3'd4);",
+        to: ": (q_kind == 2'd2) ? (cnt3 == 2'd1) : (cnt5 == 3'd3);",
+        caught_by: ENVELOPES,
+    },
+    Fault {
+        what: "the third addition of the interpolation saturates instead of wrapping",
+        from: "else acc <= g_sum[15:0];",
+        to: "else acc <= g_sat;",
+        caught_by: INTERPOLATION,
+    },
+    Fault {
+        what: "the interpolation's first two table entries are swapped",
+        from: "2'd0: g_addr = {1'b0, ~gi};   // 255 - i",
+        to: "2'd0: g_addr = {1'b1, ~gi};   // 255 - i",
+        caught_by: INTERPOLATION,
+    },
+    Fault {
+        what: "the mix wraps instead of saturating",
+        from: "if (lr) main_r <= mix_sat;",
+        to: "if (lr) main_r <= mix_sum[15:0];",
+        caught_by: MIXING,
+    },
+    Fault {
+        what: "key on is looked at on every sample",
+        from: "if (~poll) begin\n                            kon_now  <= kon_pend;",
+        to: "if (1'b1) begin\n                            kon_now  <= kon_pend;",
+        caught_by: MIXING,
+    },
+    Fault {
+        what: "the silence after a key on is four samples",
+        from: "w_kd    <= 3'd5;",
+        to: "w_kd    <= 3'd4;",
+        caught_by: MIXING,
+    },
+    Fault {
+        what: "the noise generator taps bits 0 and 2",
+        from: "lfsr <= {lfsr[0] ^ lfsr[1], lfsr[14:1]};",
+        to: "lfsr <= {lfsr[0] ^ lfsr[2], lfsr[14:1]};",
+        caught_by: NOISE,
+    },
+    Fault {
+        what: "a modulated pitch is not limited",
+        from: "step <= (pm_step > 20'h03FFF) ? 14'h3FFF : pm_step[13:0];",
+        to: "step <= pm_step[13:0];",
+        caught_by: NOISE,
+    },
+    Fault {
+        what: "pitch modulation takes the voice before's output unshifted",
+        from: "wire signed [14:0] pm_sh = prev_out >>> 4;",
+        to: "wire signed [14:0] pm_sh = prev_out >>> 3;",
+        caught_by: NOISE,
+    },
+];
+
+/// Each fault, put in alone, makes some scenario of its group differ.
+/// The faults are independent, so they are run a few at a time.
+#[test]
+fn each_deliberate_fault_is_caught() {
+    if read(RTL).is_none() {
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let missed = std::sync::Mutex::new(Vec::new());
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(6));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(fault) = FAULTS.get(i) else { break };
+                    let design = design_with(|path, text| {
+                        if path != RTL {
+                            return text.to_owned();
+                        }
+                        assert_eq!(
+                            text.matches(fault.from).count(),
+                            1,
+                            "the line this fault replaces is no longer in the RTL: `{}`",
+                            fault.from
+                        );
+                        text.replace(fault.from, fault.to)
+                    })
+                    .expect("the sources are here");
+                    if first_difference(&design, fault.caught_by).is_none() {
+                        missed.lock().expect("no worker panicked").push(fault.what);
+                    }
+                }
+            });
+        }
+    });
+    let missed = missed.into_inner().expect("no worker panicked");
+    assert!(
+        missed.is_empty(),
+        "with each of these faults every scenario of its group still matches: {missed:#?}"
+    );
+}

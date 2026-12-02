@@ -1,0 +1,10 @@
+# sdsp timing_harness on an XC7A100T-FGG484: four pins of bank 34, and a
+# clock asked for at the console's planned 85.909 MHz. Every path of the
+# block is a single clock: it has no enable to hide behind.
+set_io -io_standard LVCMOS33 clk R4
+set_io -io_standard LVCMOS33 sh  T1
+set_io -io_standard LVCMOS33 si  U2
+set_io -io_standard LVCMOS33 so  U3
+
+create_clock -name sys -period 11.64 clk
+clock_domain sys clk

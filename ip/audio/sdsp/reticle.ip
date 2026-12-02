@@ -1,0 +1,36 @@
+# sdsp: the Super Nintendo's S-DSP without its echo — eight voices of BRR
+# samples through the four-point Gaussian interpolation and an ADSR or
+# GAIN envelope, noise, pitch modulation, key on and off, and a stereo
+# mix at one sample per `tick`. It reads its samples from a memory it is
+# a master on and is written through a 128-register port; `snes_apu`
+# gives it both. Written from public documentation and held to a model
+# written from the same documentation (tools/sdsp_model.py): README.md
+# says what that proves and what it cannot.
+name sdsp
+version 0.1.0
+license MIT
+description "Super Nintendo S-DSP without the echo: eight BRR voices, Gaussian interpolation, ADSR and GAIN envelopes, noise, pitch modulation, 16-bit stereo, one sample per tick"
+
+top sdsp
+target ecp5
+
+source rtl/sdsp_gauss.v
+source rtl/sdsp.v
+
+port clk in
+port rst_n in
+port tick in
+port stall in
+port mem_addr out 16
+port mem_rd out
+port mem_rdata in 8
+port reg_addr in 7
+port reg_wdata in 8
+port reg_wr in
+port reg_rd in
+port reg_rdata out 8
+port audio_valid out
+port audio_l out 16
+port audio_r out 16
+port busy out
+port overrun out
