@@ -12,7 +12,10 @@
 // What it does not do
 //   Work. Nothing useful comes out of `dout`, the SDRAM it talks to is
 //   a shift register, and no program runs. It exists to be timed.
-module n64_timing (
+module n64_timing #(
+    // The console's: 1 with the processor's caches, 0 without.
+    parameter CACHE = 1
+) (
     input  wire clk,
     input  wire rst_n,
     input  wire din,
@@ -42,7 +45,7 @@ module n64_timing (
     wire        text_valid, vid_valid, vid_hsync, vid_vsync, vid_frame, vid_field, aud_valid;
     wire [7:0]  text_data, vid_r, vid_g, vid_b;
 
-    n64_console console (
+    n64_console #(.CACHE(CACHE)) console (
         .clk(clk), .rst_n(rst_n), .hold(hold),
         .tv_type(tv_type), .cic_seed(cic_seed), .boot_ipl3(boot_ipl3),
         .sdram_cke(sdram_cke), .sdram_cs_n(sdram_cs_n),

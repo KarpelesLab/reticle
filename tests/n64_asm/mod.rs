@@ -527,6 +527,17 @@ fn encode(line: &Line, symbols: &BTreeMap<String, u64>) -> Result<Vec<u32>, Stri
             let (offset, base) = memory(&a[1], symbols)?;
             i_type(op, base, reg(0)?, offset)
         }
+        "cache" => {
+            // CACHE op, offset(base): the operation is where a load has
+            // its register.
+            need(2)?;
+            let op = val(0)?;
+            if op > 31 {
+                return Err(format!("CACHE has no operation {op}"));
+            }
+            let (offset, base) = memory(&a[1], symbols)?;
+            i_type(0x2F, base, shift_amount(op), offset)
+        }
         "beq" | "bne" => {
             need(3)?;
             let op = if m == "beq" { 0x04 } else { 0x05 };

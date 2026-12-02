@@ -36,6 +36,17 @@
 //   of any address returns the latched word and another write is
 //   dropped. PI_CART_ADDR ends up four past the address either way.
 //
+//   `io_odd` is bit 1 of the address the processor's access was made
+//   at, which a word's address does not carry (`vr4300`'s `bus_lo[1]`,
+//   set only by a byte or a halfword load in the second half of a
+//   word). The bus is read from the address as given, so with it set
+//   the two reads are two bytes further on: a halfword load at an
+//   address ending in 2 returns the halfword after the one it asked
+//   for, which is what n64-systemtest's "cart: Read16" and "cart:
+//   Read8" record of a console. The open-bus value and PI_CART_ADDR
+//   are left as for the word's own address: neither is measured there.
+//   A write does not look at it.
+//
 //   DMA from the bus into RDRAM, block by block, as the wiki describes
 //   what a console is observed to do — including what it does with a
 //   misaligned RDRAM address or an odd length:
@@ -92,6 +103,7 @@ module n64_pi (
     input  wire        io_req,
     input  wire        io_we,
     input  wire [31:2] io_addr,
+    input  wire        io_odd,
     input  wire [31:0] io_wdata,
     output wire        io_ready,
     output wire [31:0] io_rdata,
@@ -171,6 +183,7 @@ module n64_pi (
     reg [31:0] io_latch;      // the word being written
     reg [31:0] io_word;       // the word read
     reg [31:2] io_a;
+    reg        io_o;          // the read in progress was asked for two bytes on
 
     reg [15:0] buffer [0:63];
     wire [15:0] buf_q = buffer[idx[5:0]];
@@ -238,7 +251,7 @@ module n64_pi (
 
     assign cart_req   = io_state || (state == S_WFETCH) || (state == S_RPUT);
     assign cart_we    = (state == S_IOW0) || (state == S_IOW1) || (state == S_RPUT);
-    assign cart_addr  = io_state ? {io_a, io_second} : cart;
+    assign cart_addr  = io_state ? ({io_a, io_second} + {30'd0, io_o}) : cart;
     assign cart_wdata = (state == S_IOW0) ? io_latch[31:16]
                       : (state == S_IOW1) ? io_latch[15:0]
                       : (beyond ? 16'd0 : buf_q);
@@ -302,6 +315,7 @@ module n64_pi (
             io_latch  <= 32'd0;
             io_word   <= 32'd0;
             io_a      <= 30'd0;
+            io_o      <= 1'b0;
             ack       <= 1'b0;
             rdata     <= 32'd0;
         end else begin
@@ -376,6 +390,7 @@ module n64_pi (
                 S_IDLE: begin
                     if (io_go && !io_busy) begin
                         io_a    <= io_addr;
+                        io_o    <= io_odd && !io_we;
                         open_lo <= {io_addr[15:2], 2'b00};
                         if (io_we) begin
                             io_latch <= io_wdata;

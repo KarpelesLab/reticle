@@ -214,9 +214,10 @@ IS-Viewer, scans out a framebuffer the program draws, plays the samples
 it queues and reads it one controller. The RDP is not in it yet, there is
 no filter on the picture, and no game, ever. On the XC7A100T-FGG484
 that console, with the RSP of [`ip/cpu/n64_rsp`](../ip/cpu/n64_rsp) in
-it, is 28 057 LUT6 and 6 986 flip-flops, 44% of the part's tables with
-no RDP, and routes at 15.99 ns of the 16 its clock allows; what
-qualifies that is in its README,
+it and the processor's caches, is 28 957 LUT6 and 7 115 flip-flops, 46%
+of the part's tables with no RDP; without the caches it routes at
+15.99 ns of the 16 its clock allows, and with them it has not been
+routed. What qualifies that is in its README,
 and none of the six new packages is in the footprint table below;
 their numbers are in `examples/n64/README.md`. Each has a README that
 says, behaviour by behaviour, which sentence of the n64brew wiki it is

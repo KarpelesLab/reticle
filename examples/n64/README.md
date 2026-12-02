@@ -261,6 +261,7 @@ Each thing it leaves, and where that was read:
 | `RI_SELECT` | `0x14` | wiki, *RDRAM Interface*: "IPL3 configures TSEL to `0b0001` and RSEL to `0b0100`" |
 | `RI_MODE`, `RI_REFRESH` | `0x0E`, `0x0006_3634` | the same page's "normally enabled" and "usually set to" for each field — assembled from its field descriptions, not values it states whole |
 | `RI_CONFIG` | `0x40`, automatic current calibration | **chosen**: the page describes the bit and gives no usual value. Nothing here reads it |
+| the processor's caches | every line of both invalid: `TagLo` zero stored to each by Index_Store_Tag | VR4300 manual, chapter 16, CACHE. **Why** is this console's: the caches are memories nothing resets, so a console released from `hold` a second time would run the last program's lines. That a cartridge's boot code does this on a console is **recalled, not cited** |
 | `MI_MASK` | every interrupt masked | libdragon's `boot/README.md`: its IPL3 "Clear[s] MI_MASK before booting"; whether Nintendo's does was not found stated |
 | `s3` ROM type, `s4` television system, `s5` reset type, `s6` CIC seed, `s7` 0, `sp` `A400_1FF0`, `Status` `0x3400_0000`; every other general register zero | | **recalled, not cited** in this stub. `docs/n64.md` section 7's table has the same values with a citation of the wiki's *Initial Program Load* page; that page was declined here as a disassembly of the PIF ROM (below), and the owner's decision is that each text keeps its own marking |
 | *the cartridge's way:* DMEM, PIF RAM `26`–`27`, the jump to `A400_0040` | the ROM's first 4 KiB; the seed | `docs/n64.md` section 7's table, and wiki, *PIF-NUS*, "Console startup" |
@@ -297,7 +298,8 @@ to disagree with, and `cic_seed` is only ever compared with `78` and
 `n64_systemtest_boots_in_lockstep`:
 
 * The stub takes **57 115 clocks** to put the 4 KiB in DMEM and reach
-  `A400_0040`.
+  `A400_0040` (70 422 since it also stores an invalid tag to each line
+  of the processor's two caches).
 * The boot code then runs **129 instructions** and starts an SP DMA of
   a megabyte into RDRAM, which is how it clears memory. After 2 600 000
   more clocks (27 minutes of simulation on a loaded machine) the RTL
@@ -349,11 +351,16 @@ pin — from this directory (the files are the twenty
 
 | | used | of the XC7A100T |
 |---|---|---|
-| LUT6 | 28 057 | 63 400 (44%) |
-| flip-flops | 6 986 | 126 800 |
-| CARRY4 | 983 | |
+| LUT6 | 28 957 | 63 400 (46%) |
+| flip-flops | 7 115 | 126 800 |
+| CARRY4 | 999 | |
 | DSP48E1 | 14 | 240 |
-| block RAM | 3 RAMB36E1 and 19 RAMB18E1 | 135 RAMB36 |
+| block RAM | 7 RAMB36E1 and 25 RAMB18E1 | 135 RAMB36 |
+
+That is with the processor's caches, the default. With `--param CACHE=0`
+it is 28 057 LUT6, 6 986 flip-flops, 983 CARRY4, 3 RAMB36E1 and 19
+RAMB18E1: the caches are 900 lookup tables here, four RAMB36 and six
+RAMB18.
 
 Before the RSP went in it was 19 042 LUT6 and 5 956 flip-flops, and
 without the processor's FPU (`--param FPU=0`) 14 435 and 5 498. With the
@@ -378,17 +385,25 @@ Each block mapped alone, on the same part:
 The rest is `n64_core`'s map, the cartridge, the processor's bridge and
 the two clock-enable accumulators. (`sdram_burst` was measured before
 it gained an optional input that this console ties off.) **So the
-console without an RDP is 44% of the part's lookup tables**, and
-`docs/n64.md` §5 puts the RDP alone at 20 000 to 30 000: 48 000 to
-58 000 of 63 400 for the whole, which is a fit on paper at one end of
+console without an RDP is 46% of the part's lookup tables**, and
+`docs/n64.md` §5 puts the RDP alone at 20 000 to 30 000: 49 000 to
+59 000 of 63 400 for the whole, which is a fit on paper at one end of
 that estimate and not one a router would thank anybody for at the
 other. (At 36 453 this paragraph said the console did not fit.)
 
 ## Timing
 
-**15.99 ns between registers, against the 16 ns of 62.5 MHz: this
-console, with the FPU and the RSP in it, routes and meets its clock with
-a hundredth of a nanosecond to spare.** That is the flow's own timing
+**The console as it is by default, with the processor's caches, has not
+been placed and routed.** The figure below is the console built with
+`--param CACHE=0`, which is what it was when the run was made. Alone,
+by its own README, the processor is 13.96 ns without its caches and
+15.77 ns with them, so the caches make the processor's paths the
+console's longest again, beside the RSP's; what the whole comes to is
+not known.
+
+**15.99 ns between registers, against the 16 ns of 62.5 MHz: the
+console without the caches, with the FPU and the RSP in it, routes and
+meets its clock with a hundredth of a nanosecond to spare.** That is the flow's own timing
 model (`--timing-driven`, fitted to Vivado's timer at grade 2), not
 Vivado's figure and not a part's, for the console placed and routed
 whole behind [`rtl/n64_timing.v`](rtl/n64_timing.v): every input of
@@ -404,7 +419,7 @@ reticle fpga rtl/n64_timing.v rtl/n64_console.v rtl/n64_core.v \
     ../../ip/bus/n64_pi/rtl/n64_pi.v ../../ip/bus/n64_si/rtl/n64_si.v \
     ../../ip/video/n64_vi/rtl/n64_vi.v ../../ip/audio/n64_ai/rtl/n64_ai.v \
     ../../ip/memory/sdram_burst/rtl/sdram_burst.v \
-    --top n64_timing --device xc7a100t-fgg484 --speed-grade 2 \
+    --top n64_timing --device xc7a100t-fgg484 --speed-grade 2 --param CACHE=0 \
     --constraints board/timing.rcf --region 0,0,147,208 --max-pips 90000000 \
     --timing-driven --place-effort 1 --bitstream n64_timing.bit \
     --timing-endpoints endpoints.txt
@@ -480,23 +495,49 @@ What qualifies the figure:
 
 ## How slow it is
 
-**The machine: an instruction from RDRAM costs 19 clocks.** Counted by
-`a_program_prints_through_the_text_port` over 2 000 clocks of its final
-loop, a branch and a `nop`: 105 instructions. Two of the 19 are the
-processor's; the other 17 are the fetch — one word of its bus as a
-two-word read through `n64_rdram_cpu`, `n64_rdram`'s arbiter,
-`sdram_burst`'s three-step arbiter and queue, CAS latency 2 and the
-read path's latency, and back. At 62.5 MHz that is **3.3 million
-instructions a second**, where the real processor's ceiling is 93.75
-million.
+**The machine: with the processor's caches, the processor's own clocks;
+without them, twenty an instruction.** Counted on both builds by
+`the_caches_hold_a_store_until_it_is_written_back`, over 3 000 clocks of
+a loop in the cached segment — a load, an add, a store, a count, a
+branch and its slot:
 
-That is the cost of having no instruction cache, and it is the first
-thing to fix when speed matters: the real machine fetches from a 16 KiB
-cache and touches RDRAM on a miss. `docs/n64.md` section 4 expected the
-processor to be the limit at a third of real speed. As built, memory is
-the limit, at a thirtieth. Nothing in the tests depends on it, and
-`Count` still runs at its real rate, so software sees a slow processor
-and not a slow clock.
+| | instructions in 3 000 clocks | clocks an instruction |
+|---|---|---|
+| `CACHE = 1`, the default | 1 286 | **2.33** |
+| `CACHE = 0` | 125 | **24.00** |
+
+2.33 is the figure `ip/cpu/vr4300/README.md` gives for the same loop
+against a memory that answers at once: code and data that are in the
+caches do not touch RDRAM at all. At 62.5 MHz that is 27 million
+instructions a second where the real processor's ceiling is 93.75
+million, and 2.6 million without the caches. A branch and a `nop`
+alone, the final loop of `a_program_prints_through_the_text_port`, are
+2.0 clocks each with the caches and were 19.2 without.
+
+What a miss costs was not measured by itself. A line is one RDRAM
+transaction — `n64_rdram_cpu` opens a burst of sixteen 16-bit words for
+an instruction line and eight for a data line, from the processor's
+`bus_len` — where without the caches every word is a transaction of
+two: 17 clocks through `n64_rdram`'s arbiter, `sdram_burst`'s
+three-step arbiter and queue, CAS latency 2 and the read path's
+latency, and back.
+
+**This is the second account of this section.** As first built the
+console had no cache, an instruction from RDRAM cost 19 clocks, and
+this page said memory, not the processor, was the limit at a thirtieth
+of the part's speed. `docs/n64.md` section 4 has why the remedy had to
+be the part's own caches inside the processor and not a transparent
+one in front of RDRAM. `Count` runs at its real rate on either build,
+so software sees a slow processor and not a slow clock.
+
+**What the caches change for a program, and for a test here**: a store
+through the cached segment is not in RDRAM when the instruction
+retires. The same test holds that: the word is the cartridge's until
+Hit_Write_Back and the program's after, on the cached build, and the
+program's at once on the other. The VI, the AI, a DMA and a test
+reading the SDRAM model all see RDRAM, so the programs here write
+through the uncached segment or write their lines back, as software
+for the part does.
 
 **Simulation.** `cargo test --test n64_console -- --ignored --nocapture
 simulated_clocks_per_second`, on an 18-core machine at a load average of
@@ -508,11 +549,13 @@ simulated_clocks_per_second`, on an 18-core machine at a load average of
 | `n64_core` alone on the compiled simulator, nothing driving it (4 081 combinational and 2 946 edge operations a clock) | 16 277 clocks a second |
 
 The difference is `sdram_burst` on the event simulator, the SDRAM model,
-and carrying the client ports between the two every cycle. At 19 clocks
-an instruction that is some 250 instructions a second of a program
-running from RDRAM, so the tests' programs are a few hundred
+and carrying the client ports between the two every cycle. Those
+figures are from before the caches and were not taken again. At 19
+clocks an instruction they were some 250 instructions a second of a
+program running from RDRAM, so the tests' programs are a few hundred
 instructions and the stub is run with a copy of a few hundred bytes
-instead of its megabyte.
+instead of its megabyte; with the caches a program in them runs eight
+times that.
 
 **The megabyte.** `the_stub_copies_a_megabyte` (`#[ignore]`) runs the
 committed stub unshortened: **8 786 409 clocks** from reset to the
@@ -551,7 +594,8 @@ written there and assembled by `tests/n64_asm`.
 |---|---|---|
 | `the_assembler_encodes_what_the_manual_says` | a wrong encoding of any form of instruction the assembler has, against words worked out by hand from the manual's formats | a format misread by the hand that worked them out |
 | `boot_hex_is_the_assembled_source` | `boot.hex` not being `boot.s`; the stub outgrowing the ROM; the committed stub not copying a megabyte | |
-| `a_program_prints_through_the_text_port` | anything between reset and a program's text: the stub, the cartridge, PI DMA, RDRAM on SDRAM, the processor running from it, byte and halfword stores reaching the right bytes, IS-Viewer; the low-memory words; an exception taken | what a program of some seventy instructions does not do |
+| `a_program_prints_through_the_text_port` | anything between reset and a program's text: the stub, the cartridge, PI DMA, RDRAM on SDRAM, the processor running from it, byte and halfword stores reaching the right bytes once their lines are written back, IS-Viewer; the low-memory words; an exception taken | what a program of some seventy instructions does not do |
+| `the_caches_hold_a_store_until_it_is_written_back` | a console whose data cache writes through, or whose Hit_Write_Back does not reach RDRAM; a console built with `CACHE = 0` that holds a store back; caches that do not make a loop at least three times faster, counted in instructions over the same clocks | what a miss costs; anything about the instruction cache but that a loop runs out of it |
 | `a_console_without_the_expansion_pak_says_four_megabytes` | the 4 MiB build's memory probe, and `RI_ERROR` as the probe leaves it | |
 | `a_program_copies_a_block_by_pi_dma_and_checks_it` | a DMA of 300 bytes landing wrong, by the program's own comparison with direct reads of the ROM *and* by reading RDRAM out of the SDRAM model; the PI's interrupt not reaching `Cause` through MI's mask; its clear; the open bus | the misaligned and odd cases, which are `tests/ip_n64_pi.rs`'s |
 | `a_program_draws_a_framebuffer_and_it_is_scanned_out` | a program's pixels not coming out of `vid_*` where and when the VI's registers say, each compared by cycle with a frame the test computes; the VI's interrupt not reaching `Cause`; the framebuffer not being in RDRAM | a raster of a real size: this one is 100 pixels by 10 lines so that it takes seconds. The filter, which is not built |
@@ -568,7 +612,7 @@ against the executor of `tests/n64`:
 
 | Test | Catches | Does not catch |
 |---|---|---|
-| `a_small_program_runs_the_same_on_both` | any difference between the RTL console and the executor in what a program's 175 steps did — arithmetic, loads and stores of every size, a multiply and a divide, an exception and its return, the RSP's memory, a PI DMA, IS-Viewer — and in any word of RDRAM afterwards | what both get wrong; and a load returning wrong data *from PI_STATUS*, the one place a different value is let through, since the two take different times |
+| `a_small_program_runs_the_same_on_both` | any difference between the RTL console and the executor in what a program's 375 steps did (191 on the build without caches, which `…_without_caches` runs against the executor with its own switched off) — arithmetic, loads and stores of every size, a multiply and a divide, an exception and its return, halfwords and bytes off the cartridge from both halves of a word, a doubleword stored to the RSP's memory, a PI DMA, IS-Viewer — and in any word of RDRAM afterwards | what both get wrong; and a load returning wrong data *from PI_STATUS*, the one place a different value is let through, since the two take different times |
 | `the_boot_stub_leaves_what_the_executor_starts_from` | the stub leaving another machine than the executor boots into, either way: all 32 general registers, and for the cartridge's way the 4 KiB in DMEM | the control registers the two set differently and no program has read (RI_MODE, PI's timing) |
 | `n64_systemtest_boots_in_lockstep` (`#[ignore]`) | a divergence in the fetched ROM's boot code, for the clocks it is given | everything after the first megabyte of clearing, which it does not reach |
 
@@ -598,8 +642,11 @@ interrupt line cut; the 4 MiB limit removed.
 * **The VI's filter**, so the picture is not a console's unless the
   program asked for none.
 * **RDRAM's ninth bits.** Reserved, not stored.
-* **Caches**, in the processor or in front of the SDRAM, which is why an
-  instruction from RDRAM costs nineteen clocks.
+* **The ROM's cache tests on this console.** The caches are the
+  processor's own (`CACHE` 1, the default; 0 leaves them out), held to
+  their model in `tests/ip_vr4300.rs`. Here they are held to one
+  program's store and write-back and to the executor over the lockstep
+  program; n64-systemtest's nine cache tests have not run on the RTL.
 * **Any test of the FPU in the console.** The processor is built with
   its FPU (`FPU` 1, the default; 0 leaves it out and every CP1
   instruction is then Coprocessor Unusable). No program here executes a

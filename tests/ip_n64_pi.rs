@@ -14,6 +14,7 @@
 //! | `dma_matches_the_reference_at_every_misalignment_and_length` | the RTL against a reference written from the same page, at four misalignments, every length to 140 and a spread beyond, and three distances from the end of an RDRAM page |
 //! | `a_dma_continues_where_the_last_one_ended` | a second length written with no addresses continues the first |
 //! | `dma_out_of_rdram_puts_the_words_on_the_bus` | RDRAM to the bus: the words written, in order, and the registers after |
+//! | `a_read_asked_for_in_a_words_second_half_is_two_bytes_on` | `io_odd`: the two bus reads of a read made at an address with bit 1 set are two bytes on, a write's are not, and the read after is not |
 //! | `direct_access_reads_two_words_and_latches_a_write` | a read is two bus reads; a write releases the processor and is finished behind it; a read meanwhile returns the latch and a write is dropped |
 //! | `an_open_bus_returns_the_address` | a direct read of nothing, and a DMA from nothing with the page address renewed at each page |
 //! | `the_registers_hold_what_the_wiki_says_they_hold` | widths, the bit 0 that cannot be written, 7F from the lengths, the interrupt and its clear, stopping a DMA |
@@ -102,6 +103,7 @@ struct Nets {
     io_req: NetHandle,
     io_we: NetHandle,
     io_addr: NetHandle,
+    io_odd: NetHandle,
     io_wdata: NetHandle,
     io_ready: NetHandle,
     io_rdata: NetHandle,
@@ -193,6 +195,7 @@ impl<'d> Pi<'d> {
             io_req: net("io_req"),
             io_we: net("io_we"),
             io_addr: net("io_addr"),
+            io_odd: net("io_odd"),
             io_wdata: net("io_wdata"),
             io_ready: net("io_ready"),
             io_rdata: net("io_rdata"),
@@ -268,9 +271,17 @@ impl<'d> Pi<'d> {
             Some((we, addr, data)) => (1, u64::from(we), u64::from(addr >> 2), u64::from(data)),
             None => (0, 0, 0, 0),
         };
-        let (io_req, io_we, io_addr, io_wdata) = match self.io {
-            Some((we, addr, data)) => (1, u64::from(we), u64::from(addr >> 2), u64::from(data)),
-            None => (0, 0, 0, 0),
+        // Bit 1 of a direct access's address is the processor's
+        // `bus_lo[1]`: the block's `io_odd`.
+        let (io_req, io_we, io_addr, io_odd, io_wdata) = match self.io {
+            Some((we, addr, data)) => (
+                1,
+                u64::from(we),
+                u64::from(addr >> 2),
+                u64::from(addr >> 1 & 1),
+                u64::from(data),
+            ),
+            None => (0, 0, 0, 0, 0),
         };
         let (rd_valid, rd_data, rd_last) = match self.s_rd {
             Some((data, last)) => (1, u64::from(data), u64::from(last)),
@@ -288,6 +299,7 @@ impl<'d> Pi<'d> {
             (n.io_req, 1, io_req),
             (n.io_we, 1, io_we),
             (n.io_addr, 30, io_addr),
+            (n.io_odd, 1, io_odd),
             (n.io_wdata, 32, io_wdata),
             (n.cmd_ready, 1, u64::from(self.s_cmd_ready)),
             (n.wr_ready, 1, u64::from(self.s_wr_ready)),
@@ -895,6 +907,42 @@ fn direct_access_reads_two_words_and_latches_a_write() {
         "the first write went out, in two halves, and the second did not"
     );
     assert_eq!(pi.read_reg(CART_ADDR), 0x13FF_0024);
+    pi.check();
+}
+
+#[test]
+fn a_read_asked_for_in_a_words_second_half_is_two_bytes_on() {
+    let mut pi = Pi::new(4);
+    // n64-systemtest's "cart: Read16": a halfword load at an address
+    // ending in 2 gets the halfword after the one it asked for. The
+    // processor's bus carries the word's address and bit 1 beside it;
+    // the two bus reads are at the address as given.
+    let addr = 0x1000_1232;
+    let (value, _) = pi.direct(false, addr, 0);
+    let want = (u32::from(rom_word(addr)) << 16) | u32::from(rom_word(addr + 2));
+    assert_eq!(value, want);
+    assert_eq!(pi.bus, vec![(false, addr, 0), (false, addr + 2, 0)]);
+    // PI_CART_ADDR is left as for the word, which nothing measures.
+    assert_eq!(pi.read_reg(CART_ADDR), 0x1000_1234);
+    // A write does not look at it: the word's own two halves go out.
+    pi.bus.clear();
+    pi.direct(true, 0x13FF_0022, 0x0BAD_CAFE);
+    for _ in 0..200 {
+        if pi.read_reg(STATUS) & 2 == 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        pi.bus,
+        vec![(true, 0x13FF_0020, 0x0BAD), (true, 0x13FF_0022, 0xCAFE)]
+    );
+    // And the read after it is not left two bytes on.
+    pi.bus.clear();
+    pi.direct(false, 0x1000_0040, 0);
+    assert_eq!(
+        pi.bus,
+        vec![(false, 0x1000_0040, 0), (false, 0x1000_0042, 0)]
+    );
     pi.check();
 }
 

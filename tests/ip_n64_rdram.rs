@@ -14,6 +14,7 @@
 //! | `clients_read_back_what_was_written` | random bursts of 1 to 16 words with random byte enables from three clients at once, with stalls: every word read is the word written, in the port's order with `rd_last` right; and the SDRAM holds each word big end first |
 //! | `the_lowest_numbered_port_is_served_first` | with all three asking at once, the grants come in port order, whatever order they asked in |
 //! | `the_processors_word_goes_in_big_end_first` | `n64_rdram_cpu`: a word, each byte enable alone, and where each byte lands in the SDRAM |
+//! | `a_cache_line_is_one_transaction` | `n64_rdram_cpu` with `len`: lines of four and of eight words written and read back as the processor runs them, each one command of the right length, every word in its place in the SDRAM, a line read back a word at a time the same, and a line beyond the port answered a word at a time |
 //! | `above_eight_megabytes_nothing_answers` | the processor's range beyond the port: zero, nothing written, RI_ERROR's Over bit |
 //! | `without_the_expansion_pak_the_upper_half_is_not_there` | 4 MiB: reads of the upper half are zeros of the right length, writes reach no SDRAM word, RI_ERROR's Ack bit, and its clearing |
 //! | `the_ri_registers_hold_what_software_writes` | reset values, widths, what RI_CURRENT_LOAD reads, the mirror |
@@ -72,6 +73,7 @@ module n64_rdram_tb #(
     input  wire        req,
     input  wire        we,
     input  wire [25:2] addr,
+    input  wire [2:0]  len,
     input  wire [3:0]  be,
     input  wire [31:0] wdata,
     output wire        ready,
@@ -135,7 +137,7 @@ module n64_rdram_tb #(
 
     n64_rdram_cpu cpu (
         .clk(clk), .rst_n(rst_n),
-        .req(req), .we(we), .addr(addr), .be(be), .wdata(wdata),
+        .req(req), .we(we), .addr(addr), .len(len), .be(be), .wdata(wdata),
         .ready(ready), .rdata(rdata), .over(over),
         .cmd_valid(c_cmd_valid), .cmd_ready(a_cmd_ready[3]), .cmd_we(c_cmd_we),
         .cmd_addr(c_cmd_addr), .cmd_len(c_cmd_len),
@@ -240,6 +242,10 @@ struct Nets {
     req: NetHandle,
     we: NetHandle,
     addr: NetHandle,
+    len: NetHandle,
+    c_cmd_valid: NetHandle,
+    c_cmd_len: NetHandle,
+    a_cmd_ready: NetHandle,
     be: NetHandle,
     wdata: NetHandle,
     ready: NetHandle,
@@ -317,6 +323,10 @@ impl<'d> Bench<'d> {
             req: h("req"),
             we: h("we"),
             addr: h("addr"),
+            len: h("len"),
+            c_cmd_valid: h("c_cmd_valid"),
+            c_cmd_len: h("c_cmd_len"),
+            a_cmd_ready: h("a_cmd_ready"),
             be: h("be"),
             wdata: h("wdata"),
             ready: h("ready"),
@@ -372,6 +382,7 @@ impl<'d> Bench<'d> {
             (b.n.req, 1),
             (b.n.we, 1),
             (b.n.addr, 24),
+            (b.n.len, 3),
             (b.n.be, 4),
             (b.n.wdata, 32),
             (b.n.reg_req, 1),
@@ -598,6 +609,51 @@ impl<'d> Bench<'d> {
         );
     }
 
+    /// A run of the processor's bus through `n64_rdram_cpu`, as
+    /// `vr4300` makes one (its README, "The caches"): the request never
+    /// dropped, and on the cycle after each word is taken the address
+    /// four higher, `len` one less and, for a write, the next word.
+    /// Returns what was read and the length of each command the
+    /// adapter was granted meanwhile.
+    fn cpu_line(&mut self, we: bool, addr: u32, data: &[u32]) -> (Vec<u32>, Vec<u64>) {
+        let mut read = Vec::new();
+        let mut commands = Vec::new();
+        let words = data.len();
+        let mut i = 0;
+        self.set(self.n.req, 1, 1);
+        self.set(self.n.we, 1, u64::from(we));
+        self.set(self.n.be, 4, 0xF);
+        while i < words {
+            let at = addr + 4 * u32::try_from(i).expect("a few words");
+            self.set(self.n.addr, 24, u64::from(at >> 2));
+            self.set(self.n.len, 3, (words - 1 - i) as u64);
+            self.set(self.n.wdata, 32, u64::from(data[i]));
+            let mut waited = 0;
+            loop {
+                self.step();
+                if self.get(self.n.c_cmd_valid) == 1 && self.get(self.n.a_cmd_ready) >> 3 & 1 == 1 {
+                    commands.push(self.get(self.n.c_cmd_len));
+                }
+                if self.get(self.n.ready) == 1 {
+                    read.push(cast(self.get(self.n.rdata)));
+                    // The edge that sees `ready` is the transfer; the
+                    // next word is shown after it.
+                    self.step();
+                    break;
+                }
+                waited += 1;
+                assert!(
+                    waited < 400,
+                    "word {i} of the line at {addr:#x} was never answered"
+                );
+            }
+            i += 1;
+        }
+        self.set(self.n.req, 1, 0);
+        self.set(self.n.len, 3, 0);
+        (read, commands)
+    }
+
     /// One word of the processor's bus through `n64_rdram_cpu`.
     fn cpu(&mut self, we: bool, addr: u32, be: u64, wdata: u32) -> u32 {
         self.set(self.n.req, 1, 1);
@@ -778,6 +834,63 @@ fn the_processors_word_goes_in_big_end_first() {
     // The neighbours are untouched.
     assert_eq!(b.stored(at / 2 - 1), None);
     assert_eq!(b.stored(at / 2 + 2), None);
+    b.check();
+}
+
+#[test]
+fn a_cache_line_is_one_transaction() {
+    let mut b = Bench::new(design8(), true, 21);
+    let mut rng = Rng(0x51CE);
+    // A data line of sixteen bytes, an instruction line of thirty-two,
+    // and one that ends on the last word of a 512-word row.
+    for (at, words) in [(0x0004_5670u32, 4usize), (0x0012_3460, 8), (0x0000_03E0, 8)] {
+        let line: Vec<u32> = (0..words).map(|_| cast(rng.next() & 0xFFFF_FFFF)).collect();
+        let (_, commands) = b.cpu_line(true, at, &line);
+        assert_eq!(
+            commands,
+            vec![2 * words as u64 - 1],
+            "the write of {words} words at {at:#x} was not one command of all of them"
+        );
+        let (read, commands) = b.cpu_line(false, at, &vec![0; words]);
+        assert_eq!(read, line, "the line at {at:#x} read back");
+        assert_eq!(commands, vec![2 * words as u64 - 1], "the read at {at:#x}");
+        // A word at a time it is the same memory.
+        for (i, want) in line.iter().enumerate() {
+            let a = at + 4 * u32::try_from(i).expect("a few");
+            assert_eq!(b.cpu(false, a, 0, 0), *want, "word {i} alone");
+        }
+        for _ in 0..40 {
+            b.step();
+        }
+        for (i, want) in line.iter().enumerate() {
+            let w = at / 2 + 2 * u32::try_from(i).expect("a few");
+            assert_eq!(
+                b.stored(w),
+                Some(w16(*want >> 16)),
+                "the SDRAM's word {w:#x}"
+            );
+            assert_eq!(
+                b.stored(w + 1),
+                Some(w16(*want)),
+                "the SDRAM's word {:#x}",
+                w + 1
+            );
+        }
+        assert_eq!(b.stored(at / 2 - 1), None, "the word before the line");
+        assert_eq!(
+            b.stored(at / 2 + 2 * u32::try_from(words).expect("a few")),
+            None,
+            "the word after it"
+        );
+    }
+    // Beyond the port a line is still answered, a word at a time, with
+    // no command at all.
+    let (read, commands) = b.cpu_line(false, 0x0080_0000, &[0; 4]);
+    assert_eq!(read, vec![0; 4]);
+    assert!(
+        commands.is_empty(),
+        "a command for memory that is not there"
+    );
     b.check();
 }
 

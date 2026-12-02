@@ -22,7 +22,7 @@ was read.**
 | module | what it is |
 |---|---|
 | `n64_rdram` | the arbiter, the address and byte order, the 4 MiB limit, the RI registers; the package's `top` |
-| `n64_rdram_cpu` | the processor's client: one 32-bit word of `vr4300`'s bus as one two-word transaction |
+| `n64_rdram_cpu` | the processor's client: one 32-bit word of `vr4300`'s bus as one two-word transaction, and a cache line of four or eight of them (`len`, the processor's `bus_len`) as one transaction of eight or sixteen, the processor answered once for each pair of beats |
 
 `n64_rdram` does not instantiate `sdram_burst`. A console has other
 things in the same SDRAM — its cartridge image, for one — so the
@@ -181,6 +181,7 @@ latency 2, against the datasheet model.
 | `clients_read_back_what_was_written` | a word stored in the wrong place, a byte enable on the wrong byte, a port given another's data or a wrong `rd_last`, over 360 random bursts with stalls from three clients at once; a word's bytes in the wrong order in the SDRAM; any command that breaks the datasheet at this clock | what the traffic does not provoke; a misreading of the datasheet the model shares with the controller |
 | `the_lowest_numbered_port_is_served_first` | the arbiter's order, including the processor's port being last | starvation over a long run, which fixed priority allows by design |
 | `the_processors_word_goes_in_big_end_first` | `n64_rdram_cpu`'s byte order and each byte enable alone | |
+| `a_cache_line_is_one_transaction` | a line that is not one command of `2 * len + 1`, a word of it in the wrong place or order, either way, a line that runs past its last word, and a command opened for memory beyond the port | whether the bench drives `len`, the address and the data as `vr4300` does: it imitates the processor's README, and the console's tests are where the two meet |
 | `above_eight_megabytes_nothing_answers` | the processor's unmapped range and `RI_ERROR`'s Over | the non-zero words a console returns there |
 | `without_the_expansion_pak_the_upper_half_is_not_there` | a 4 MiB build mirroring or storing its upper half; a read of it with the wrong number of words; `RI_ERROR`'s Ack | |
 | `the_ri_registers_hold_what_software_writes` | widths, reset values, the mirror, `RI_CURRENT_LOAD`'s read | whether those are a console's values where the wiki says TOVERIFY |

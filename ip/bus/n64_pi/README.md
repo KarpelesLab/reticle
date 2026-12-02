@@ -77,6 +77,18 @@ of [`vr4300`](../../cpu/vr4300)'s bus at a time.
 
 * **A read is two bus reads**, at the address and two bytes on, upper
   half first.
+* **The address is the access's own, down to bit 1.** The processor's
+  bus carries a word's address; `io_odd` is the bit below it,
+  `vr4300`'s `bus_lo[1]`, set by a halfword or a byte load in the second
+  half of a word. With it set the two reads are two bytes further on,
+  so a halfword load at an address ending in 2 returns the halfword
+  after the one it asked for. That is not the wiki's: it is what
+  n64-systemtest's `cart: Read16` and `cart: Read8` record of a console
+  (`src/tests/cart_memory/mod.rs`), read as a statement of behaviour.
+  **Checked** against the executor of `tests/n64`, which passes those
+  two tests, by `tests/n64_lockstep.rs`. The open-bus value and
+  `PI_CART_ADDR` are left as for the word's own address, which those
+  tests do not measure; a write does not look at the bit.
 * **A write is latched and the processor released at once.** "Making a
   write in this area will in fact just cause the PI to latch the value
   internally, and release the VR4300 immediately. The write will then
@@ -185,6 +197,7 @@ varying number of cycles.
 | `dma_matches_the_reference_at_every_misalignment_and_length` | any difference from a reference written from the same page, over 1 896 transfers: four misalignments, every length to 140 and eighteen beyond to 640, at three distances from an RDRAM page's end — which bytes are written, their values, both addresses, the length's readback, the status | **the reading itself**: the reference and the RTL are one reader's. A wrong carry or block boundary shows; a wrong rule does not |
 | `a_dma_continues_where_the_last_one_ended` | the registers not being left where the transfer ended | |
 | `dma_out_of_rdram_puts_the_words_on_the_bus` | the words, their order, their addresses, the registers after | whether a console does the same for odd or misaligned ones |
+| `a_read_asked_for_in_a_words_second_half_is_two_bytes_on` | `io_odd` ignored, applied to a write, or left set for the next read | whether two bytes on is what a console does: that is the lockstep test's, through the executor |
 | `direct_access_reads_two_words_and_latches_a_write` | a read that is not two bus reads; a write that holds the processor; a read during it that is not the latch; a second write getting through | |
 | `an_open_bus_returns_the_address` | the open bus's value on a direct read, and on a DMA across page boundaries | when a console really renews the address |
 | `the_registers_hold_what_the_wiki_says_they_hold` | widths, reset values, the mirror, the interrupt and its clear, a stopped DMA going on | where a console stops one |

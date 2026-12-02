@@ -140,13 +140,20 @@ pub fn core_sources() -> Vec<(String, String)> {
     sources
 }
 
-/// The console without its SDRAM controller.
+/// The console without its SDRAM controller, as it is by default: the
+/// processor with its caches.
 pub fn core_design(expansion: bool) -> Design {
+    core_design_with(expansion, true)
+}
+
+/// The same with the processor's caches chosen.
+pub fn core_design_with(expansion: bool, cache: bool) -> Design {
     elaborate_top(
         &core_sources(),
         "n64_core",
         &[
             ("EXPANSION", u32::from(expansion).to_string()),
+            ("CACHE", u32::from(cache).to_string()),
             // The video clock at the console's own rate, a pulse every
             // cycle, so that a field of video is thousands of clocks
             // and not hundreds of thousands. The ratio is a parameter

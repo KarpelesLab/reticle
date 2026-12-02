@@ -1,14 +1,14 @@
 // n64_core — a Nintendo 64 compatible console, as far as it is built,
-// without its SDRAM controller: the processor, RDRAM's arbiter, the MI,
-// PI and RI, a cartridge whose ROM image lives in the SDRAM, and a boot
-// stub.
+// without its SDRAM controller: the processor with its FPU and caches,
+// the RSP, RDRAM's arbiter, the MI, PI, RI, VI, AI and SI, a cartridge
+// whose ROM image lives in the SDRAM, and a boot stub.
 //
 // What it does
 //   `n64_console` is this and `sdram_burst`, wired; a board whose SDRAM
 //   controller comes with its pins (`sdram_burst_xc7`) instantiates
 //   this and that instead. It has no vendor primitive and one clock.
 //   README.md has the map, the clocks and what a board has to supply;
-//   docs/n64.md is the plan this is step 3 of.
+//   docs/n64.md is the plan.
 //
 //   One clock. Everything here runs on `clk`, 62.5 MHz: the rate of
 //   the console's RCP, which is also a rate the multi-cycle `vr4300`
@@ -16,41 +16,51 @@
 //   SDRAM at with CAS latency 2. The processor's Count is kept honest
 //   whatever `clk` is: `count_tick` is pulsed COUNT_NUM times in every
 //   COUNT_DEN cycles, 3 in 4 of 62.5 MHz being the 46.875 MHz the
-//   part's Count advances at.
+//   part's Count advances at. The video clock is an enable made the
+//   same way.
 //
 //   The map, decoded from the processor's bus (docs/n64.md §1):
 //
 //     0000_0000-03EF_FFFF  RDRAM, through `n64_rdram_cpu`
 //     03F0_0000-03FF_FFFF  RDRAM's own registers: answered, read zero
+//     0400_0000            `n64_rsp`: its two memories and its registers
+//     0410_0000, 0420_0000 the RDP's registers: a stub, until it is here
 //     0430_0000            `n64_mi`
+//     0440_0000            `n64_vi`
+//     0450_0000            `n64_ai`
 //     0460_0000            `n64_pi`
 //     0470_0000            the RI registers, in `n64_rdram`
+//     0480_0000            `n64_si`
 //     0500_0000-1FBF_FFFF  the cartridge bus, through `n64_pi`
-//     1FC0_0000-1FC0_07FF  `n64_boot`: the stub, then PIF RAM's stand-in
+//     1FC0_0000-1FC0_07BF  `n64_boot`: the stub and its configuration
+//     1FC0_07C0-1FC0_07FF  PIF RAM, in `n64_si`
 //     1FD0_0000-7FFF_FFFF  the cartridge bus again
 //
 //   Anything else is never answered and the processor waits for ever,
 //   which is what the console does with an address its RCP does not
-//   decode — and also, for now, with the blocks that are not built:
-//   the RSP, the RDP, the VI, the AI and the SI.
+//   decode.
+//
+//   What the processor's bus says beside an address, and who listens.
+//   `bus_len`, the words of a cache line still to come, goes to
+//   `n64_rdram_cpu`, which makes a line one burst. `bus_lo[1]` goes to
+//   the PI: the cartridge is read from the address as the access gave
+//   it. `bus_size` is looked at here, once: SP memory takes only the
+//   first half of a doubleword store. Nothing else looks at either.
 //
 //   The SDRAM side is three client ports of `sdram_burst`, packed as
 //   that controller packs them: port 0 is RDRAM (`n64_rdram`, which
 //   arbitrates the console's own clients first), port 1 the
 //   cartridge's ROM, and port 2 the loader `ld_*`, through which a
-//   board writes a ROM image a word at a time while `run` is low.
-//   `run` low holds the processor and the RCP in reset and leaves the
-//   loader working.
+//   board writes a ROM image a word at a time while `hold` is high.
+//   `hold` high holds the processor and the RCP in reset and leaves
+//   the loader working.
 //
 //   Text. A program writes to the IS-Viewer device on the cartridge
 //   bus and the bytes come out of `text_*`; a board puts a UART behind
 //   it, a testbench reads it.
 //
 // What it does not do
-//   Video, audio and controllers. The ports are here so that a board
-//   top does not change when they arrive, and they are tied off:
-//   `vid_*` and `aud_*` are zero and `pad_*` is not read. See
-//   README.md, "What is not built".
+//   The RDP. README.md, "What is not built", has the rest.
 module n64_core #(
     parameter BOOT_FILE        = "sw/boot.hex",
     // 1: 8 MiB of RDRAM. 0: 4 MiB.
@@ -70,7 +80,11 @@ module n64_core #(
     parameter RSP_STUB         = 1,
     // 1: the processor has its floating-point unit, as the console's
     // does. 0: every CP1 instruction is Coprocessor Unusable.
-    parameter FPU              = 1
+    parameter FPU              = 1,
+    // 1: the processor has its two caches, as the console's does, and
+    // a line of one is one burst of RDRAM. 0: it has neither, every
+    // access is a transfer on the bus, and CACHE does nothing.
+    parameter CACHE            = 1
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -192,6 +206,12 @@ module n64_core #(
     wire [31:0] bus_wdata;
     wire        bus_ready;
     wire [31:0] bus_rdata;
+    // What an address and byte enables do not say: how many more words
+    // of a cache line follow, how wide the access is, and where in the
+    // word a byte or a halfword is.
+    wire [2:0]  bus_len;
+    wire [1:0]  bus_size;
+    wire [1:0]  bus_lo;
     wire        cpu_irq;
     wire        dbg_step;
     wire        dbg_trap;
@@ -199,11 +219,12 @@ module n64_core #(
     wire [4:0]  dbg_reg;
     wire [63:0] dbg_data;
 
-    vr4300 #(.COUNT_ON_STEP(0), .FPU(FPU)) cpu (
+    vr4300 #(.COUNT_ON_STEP(0), .FPU(FPU), .CACHE(CACHE)) cpu (
         .clk(clk), .rst_n(core_rst_n),
         .bus_addr(bus_addr), .bus_req(bus_req), .bus_we(bus_we),
         .bus_fetch(bus_fetch), .bus_be(bus_be), .bus_wdata(bus_wdata),
         .bus_ready(bus_ready), .bus_rdata(bus_rdata),
+        .bus_len(bus_len), .bus_size(bus_size), .bus_lo(bus_lo),
         // Int0 is the RCP's. Int1 is the cartridge's and Int2 the reset
         // button's warning; nothing drives them here.
         .irq({4'd0, cpu_irq}), .nmi(1'b0), .count_tick(count_tick),
@@ -229,7 +250,14 @@ module n64_core #(
     wire sel_boot = sel_pifa && (bus_addr[10:6] != 5'b11111);
     // The RSP's memories and registers (0400_0000-040B_FFFF) and the
     // RDP's two sets (0410_0000, 0420_0000), until they are built.
-    wire sel_sp   = (RSP != 0) && (bus_addr[31:20] == 12'h040);
+    // SP memory takes only the first half of a doubleword store
+    // (n64-systemtest's "spmem: SD"): the second, which the processor
+    // marks with a doubleword's size at an address with bit 2 set, is
+    // answered here and goes nowhere. `n64_rsp`'s port has no wire to
+    // tell it, so it is not shown the transfer at all.
+    wire sp_second = bus_we && (bus_size == 2'd3) && bus_addr[2] &&
+                     (bus_addr[31:20] == 12'h040) && (bus_addr[19:18] == 2'b00);
+    wire sel_sp   = (RSP != 0) && (bus_addr[31:20] == 12'h040) && !sp_second;
     wire sel_stub = (RSP_STUB != 0) &&
                     (((RSP == 0) && (bus_addr[31:20] == 12'h040) &&
                       (bus_addr[19:18] != 2'b11)) ||
@@ -262,10 +290,13 @@ module n64_core #(
     end
 
     // RDRAM's own registers: there is no Rambus device to have them.
+    // The same acknowledgement drops the second half of a doubleword
+    // stored to SP memory.
     reg rreg_ack;
     always @(posedge clk or negedge core_rst_n) begin
         if (!core_rst_n) rreg_ack <= 1'b0;
-        else             rreg_ack <= bus_req && sel_rreg && !rreg_ack;
+        else             rreg_ack <= bus_req && !rreg_ack &&
+                                     (sel_rreg || ((RSP != 0) && sp_second));
     end
 
     // The answer is chosen by who answers, not by the address. Each
@@ -376,6 +407,7 @@ module n64_core #(
     n64_rdram_cpu ram (
         .clk(clk), .rst_n(core_rst_n),
         .req(bus_req && sel_ram), .we(bus_we), .addr(bus_addr[25:2]),
+        .len(bus_len),
         .be(bus_be), .wdata(bus_wdata), .ready(ram_ready), .rdata(ram_rdata),
         .over(over_range),
         .cmd_valid(c_cmd_valid), .cmd_ready(r_cmd_ready[P_CPU]), .cmd_we(c_cmd_we),
@@ -509,6 +541,7 @@ module n64_core #(
         .reg_wdata(bus_wdata), .reg_ready(pi_ready), .reg_rdata(pi_rdata),
         .irq(pi_irq),
         .io_req(bus_req && sel_cart), .io_we(bus_we), .io_addr(bus_addr[31:2]),
+        .io_odd(bus_lo[1]),
         .io_wdata(bus_wdata), .io_ready(io_ready), .io_rdata(io_rdata),
         .cmd_valid(p_cmd_valid), .cmd_ready(r_cmd_ready[P_PI]), .cmd_we(p_cmd_we),
         .cmd_addr(p_cmd_addr), .cmd_len(p_cmd_len),

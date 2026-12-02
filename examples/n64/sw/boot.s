@@ -18,6 +18,14 @@
 #     vectors off, CP1 usable. Cause and Compare zero.
 #   - MI: every interrupt masked. PI: idle, its interrupt clear, domain
 #     1's timing from the first word of the ROM's header.
+#   - Both of the processor's caches with every line invalid: TagLo
+#     zero, stored to each of the 512 lines of each (VR4300 manual,
+#     chapter 16, CACHE: Index_Store_Tag). The caches are memories and
+#     nothing resets them, so a console released from `hold` a second
+#     time would otherwise run the lines of the program before. On a
+#     console this is the cartridge's boot code's work; that it does it
+#     is recalled and was not read anywhere. On a processor built
+#     without caches the instruction does nothing.
 #   - RI: RI_SELECT, RI_MODE and RI_REFRESH as the wiki says a booted
 #     console usually has them, so that boot code which skips RDRAM
 #     initialisation when RI_SELECT is not zero skips it. RI_CONFIG is a
@@ -68,6 +76,18 @@ start:  li    t0, 0x34000000
         mtc0  t0, 12                      # Status
         mtc0  zero, 13                    # Cause
         mtc0  zero, 11                    # Compare
+
+        mtc0  zero, 28                    # TagLo: an invalid line
+        li    t0, 0x80000000
+        move  t3, t0
+        li    t1, 512
+tags:   cache 8, 0(t0)                    # Index_Store_Tag, instructions
+        cache 9, 0(t3)                    # Index_Store_Tag, data
+        addiu t0, t0, 32                  # a line of eight words
+        addiu t3, t3, 16                  # a line of four
+        addiu t1, t1, -1
+        bnez  t1, tags
+        nop
 
         li    t1, MI_BASE
         li    t0, 0x0555                  # the six clear-mask bits

@@ -41,6 +41,9 @@ module n64_console #(
     // 1: the processor has its floating-point unit, as the console's
     // does. 0: every CP1 instruction is Coprocessor Unusable.
     parameter FPU              = 1,
+    // 1: the processor has its two caches, as the console's does. 0: it
+    // has neither and every access goes to RDRAM.
+    parameter CACHE            = 1,
     // The SDRAM controller's: see ip/memory/sdram_burst/README.md.
     parameter SDRAM_CAS        = 2,
     parameter SDRAM_INIT_US    = 200,
@@ -136,7 +139,7 @@ module n64_console #(
         .BOOT_FILE(BOOT_FILE), .EXPANSION(EXPANSION),
         .COUNT_NUM(COUNT_NUM), .COUNT_DEN(COUNT_DEN),
         .VCLK_NUM(VCLK_NUM), .VCLK_DEN(VCLK_DEN), .RSP_STUB(RSP_STUB),
-        .FPU(FPU), .RSP(RSP)
+        .FPU(FPU), .RSP(RSP), .CACHE(CACHE)
     ) core (
         .clk(clk), .rst_n(rst_n), .hold(hold),
         .tv_type(tv_type), .cic_seed(cic_seed), .boot_ipl3(boot_ipl3),

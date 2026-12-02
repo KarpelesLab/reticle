@@ -26,7 +26,7 @@
 //!
 //! | Test | What it proves |
 //! |------|----------------|
-//! | `a_small_program_runs_the_same_on_both` | a program of arithmetic, loads and stores of every size, a multiply and a divide, an exception and its return, the RSP's memory, a PI DMA and text through IS-Viewer: every event equal but for patched reads of PI_STATUS; then every word of RDRAM and the text |
+//! | `a_small_program_runs_the_same_on_both`, and `…_without_caches` | a program of arithmetic, loads and stores of every size, a multiply and a divide, an exception and its return, halfwords and bytes off the cartridge from each half of a word, a doubleword stored to the RSP's memory, a PI DMA and text through IS-Viewer: every event equal but for patched reads of PI_STATUS; then every word of RDRAM and the text |
 //! | `the_boot_stub_leaves_what_the_executor_starts_from` | both boot paths: the general registers the stub leaves against the executor's after `boot_direct` and `boot_ipl3`, and for the second the 4 KiB of DMEM and the PIF RAM's seed |
 //! | `n64_systemtest_boots_in_lockstep` (`#[ignore]`) | the fetched ROM's own boot code, from `A400_0040`, on both, for as many clocks as it is given; prints how far it got, every patch, and the first divergence if there is one |
 //!
@@ -38,14 +38,12 @@
 //! authors on different branches from the same public documents, and
 //! had never been compared before this file.
 //!
-//! **The executor has the processor's caches and the RTL has none**
-//! (`Machine::new` sets `cpu.cache`; `docs/n64.md` section 4 says where
-//! the RTL's are to go). Nothing run here tells the two apart: no
-//! program below writes an instruction it has already run, or reads
-//! through one segment what it wrote through the other without the
-//! CACHE instruction between. A ROM that does will diverge here, and
-//! the divergence will be the RTL's want of a cache, not a fault in
-//! either.
+//! **The two are the same machine as to caches.** The console's
+//! processor has its two by default and so has the executor's
+//! (`Machine::new` sets `cpu.cache`); the small program is also run on
+//! the console built without them against the executor with them
+//! switched off. What is compared of RDRAM is then memory as it is on
+//! each: a store still in the data cache is in neither.
 
 #![cfg(all(feature = "verilog", feature = "sim"))]
 
@@ -64,12 +62,19 @@ use n64::cpu::Bus;
 use n64::machine::Machine;
 use n64_asm::{Image, assemble};
 use n64_bench::{
-    Console, ENTRY, PRELUDE, Setup, Step, boot_stub, core_design, rom_image, sdram_design,
+    Console, ENTRY, PRELUDE, Setup, Step, boot_stub, core_design, core_design_with, rom_image,
+    sdram_design,
 };
 
 fn design() -> &'static Design {
     static DESIGN: OnceLock<Design> = OnceLock::new();
     DESIGN.get_or_init(|| core_design(true))
+}
+
+/// The console whose processor has no caches.
+fn design_uncached() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| core_design_with(true, false))
 }
 
 fn sdram() -> &'static Design {
@@ -263,6 +268,25 @@ main:
         li    t0, 0xA4040010
         lw    t3, 0(t0)
 
+# What the processor's bus says beside an address. The cartridge is read
+# from the address as given, so a halfword or a byte in the second half
+# of a word comes from two bytes further on; and SP memory takes only
+# the first half of a doubleword.
+        li    t0, 0xB0001008
+        lhu   t1, 0(t0)
+        lhu   t2, 2(t0)
+        lh    t3, 6(t0)
+        lbu   t4, 1(t0)
+        lbu   t5, 2(t0)
+        lb    t6, 3(t0)
+        lw    t7, 4(t0)
+        li    t0, 0xA4000FE0
+        sw    s0, 0(t0)
+        sw    s0, 4(t0)
+        sd    s1, 0(t0)
+        lw    t1, 0(t0)
+        lw    t2, 4(t0)
+
 # A PI DMA of the program's own first 64 bytes, and a look at them.
         li    t0, PI_BASE
         li    t1, 0x00300000
@@ -303,13 +327,25 @@ msg:    .ascii \"{}\"
 
 #[test]
 fn a_small_program_runs_the_same_on_both() {
+    small_program_in_lockstep(true);
+}
+
+#[test]
+fn a_small_program_runs_the_same_on_both_without_caches() {
+    small_program_in_lockstep(false);
+}
+
+/// The small program on the RTL console and on the executor, both with
+/// the processor's caches or both without.
+fn small_program_in_lockstep(cached: bool) {
     if !example() {
         return;
     }
     let program = small_program();
     let rom = rom_image(ENTRY, &program);
     let stub = boot_stub(u32::try_from(program.words.len() * 4).expect("small"));
-    let mut console = Console::new(design(), sdram(), &stub, &rom, Setup::default());
+    let design = if cached { design() } else { design_uncached() };
+    let mut console = Console::new(design, sdram(), &stub, &rom, Setup::default());
     console.trace = Some(Vec::new());
     console.run_until(200_000, "the program's text", |c| {
         c.text.len() >= TEXT.len()
@@ -329,6 +365,7 @@ fn a_small_program_runs_the_same_on_both() {
     let rtl = &rtl[..end];
 
     let mut m = Machine::new(&rom);
+    m.cpu.cache = cached;
     m.boot_direct();
     let out = lockstep(&mut m, rtl);
     assert!(
@@ -383,8 +420,8 @@ fn a_small_program_runs_the_same_on_both() {
     }
     assert_eq!(m.text(), TEXT);
     println!(
-        "{} events agreed in {} clocks of RTL, {patched} of them reads of PI_STATUS given \
-         the RTL's value; {compared} words of RDRAM compared",
+        "caches {cached}: {} events agreed in {} clocks of RTL, {patched} of them reads of \
+         PI_STATUS given the RTL's value; {compared} words of RDRAM compared",
         out.agreed, console.cycle
     );
 }

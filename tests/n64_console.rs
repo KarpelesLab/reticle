@@ -15,6 +15,7 @@
 //! | `the_assembler_encodes_what_the_manual_says` | one line of each form the assembler has, against a word worked out by hand |
 //! | `boot_hex_is_the_assembled_source` | the committed stub image is what `boot.s` assembles to, and fits under the configuration word |
 //! | `a_program_prints_through_the_text_port` | the console boots a ROM and the ROM's text comes out, with what the stub leaves in memory and in the registers |
+//! | `the_caches_hold_a_store_until_it_is_written_back` | on the console with the processor's caches a store through the cached segment is not in RDRAM until Hit_Write_Back and is after it; on the console without them it is there at once; and a loop runs more than three times the instructions in the same clocks with them. Prints the clocks an instruction of both |
 //! | `a_console_without_the_expansion_pak_says_four_megabytes` | the stub's memory probe on a 4 MiB build, and RI_ERROR left as the probe leaves it |
 //! | `a_program_copies_a_block_by_pi_dma_and_checks_it` | a DMA the program starts lands in RDRAM byte for byte, the PI's interrupt reaches the processor through MI, and the open bus reads as the address |
 //! | `a_cic_6103_entry_point_is_adjusted` | the entry point of a ROM whose boot code would have subtracted 0x100000 |
@@ -58,8 +59,8 @@ use reticle::ir::Design;
 
 use n64_asm::{Image, assemble};
 use n64_bench::{
-    Console, ENTRY, PRELUDE, Setup, boot_source, boot_stub, core_design, rom_image, root,
-    sdram_design,
+    Console, ENTRY, PRELUDE, Setup, boot_source, boot_stub, core_design, core_design_with,
+    rom_image, root, sdram_design,
 };
 
 /// Whether `examples/n64` is in this copy of the crate. `examples/` is
@@ -81,6 +82,12 @@ fn design8() -> &'static Design {
 fn design4() -> &'static Design {
     static DESIGN: OnceLock<Design> = OnceLock::new();
     DESIGN.get_or_init(|| core_design(false))
+}
+
+/// The console whose processor has no caches.
+fn design_uncached() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| core_design_with(true, false))
 }
 
 fn sdram() -> &'static Design {
@@ -120,11 +127,12 @@ here:   lui   t0, K
         mfc0  t1, 13
         move  s3, zero
         nop
+        cache 9, 0x10(t0)
         .word 0xDEADBEEF, here + 4
         .ascii \"AB\\n\"
 ";
     let image = assemble(source, 0x8000_0400, &[]).expect("it assembles");
-    let want: [u32; 25] = [
+    let want: [u32; 26] = [
         0x3C08_1234, // lui  t0, 0x1234
         0x3508_5678, // ori  t0, t0, 0x5678
         0x3C09_A460, // li   t1: lui
@@ -147,6 +155,7 @@ here:   lui   t0, K
         0x4009_6800, // mfc0 t1, Cause
         0x0000_9825, // or   s3, zero, zero
         0x0000_0000, // nop
+        0xBD09_0010, // cache 9, 0x10(t0): 2F, t0, the operation, the offset
         0xDEAD_BEEF,
         0x8000_0404,
         0x4142_0A00, // "AB\n" and a zero
@@ -244,7 +253,9 @@ const HELLO: &str = "Hello from RDRAM on SDRAM\n";
 /// `RDRAM` goes, and the program fills them in with stores of a byte
 /// and of a halfword at each offset in a word, so that the text is
 /// right only if the processor's byte enables reach the right bytes of
-/// the SDRAM.
+/// the SDRAM. It then writes the message's lines back out of the data
+/// cache, as a program must before anything but the processor reads
+/// them; on a console built without caches that does nothing.
 fn hello() -> Image {
     let body = format!(
         "
@@ -263,6 +274,9 @@ main:   la    t0, msg
         li    a1, {}
         jal   print
         nop
+        la    t0, msg
+        cache 0x19, 0(t0)                 # Hit_Write_Back, data
+        cache 0x19, 15(t0)
 done:   b     done
         nop
 msg:    .ascii \"{}\"
@@ -315,9 +329,11 @@ fn a_program_prints_through_the_text_port() {
         console.cycle as f64 / console.steps as f64
     );
 
-    // What an instruction costs when it is fetched from RDRAM and does
-    // nothing else: the two instructions of the final loop, counted.
-    // Printed for README.md; asserted only as "it is still running".
+    // What an instruction costs when it does nothing else: the two
+    // instructions of the final loop, counted, out of the instruction
+    // cache. `the_caches_hold_a_store_until_it_is_written_back` has the
+    // same from RDRAM. Printed for README.md; asserted only as "it is
+    // still running".
     let before = console.steps;
     for _ in 0..2_000 {
         console.clock();
@@ -329,6 +345,114 @@ fn a_program_prints_through_the_text_port() {
         2_000.0 / ran as f64
     );
     console.check_sdram();
+}
+
+/// A store through the cached segment, the text `1`, a wait until the
+/// test changes the console's `cic_seed` input, the line written back,
+/// the text `2`, and a loop of a load, an add, a store, a count and a
+/// branch.
+fn store_and_wait() -> Image {
+    let body = "
+main:   la    s0, cell
+        li    t1, 0x600DCAFE
+        sw    t1, 0(s0)
+        la    a0, one
+        li    a1, 1
+        jal   print
+        nop
+        li    s1, 0xBFC007BC              # the boot ROM's configuration word
+hold:   lw    t6, 0(s1)
+        srl   t6, t6, 8
+        andi  t6, t6, 0xFF
+        li    t7, 0x3F
+        beq   t6, t7, hold
+        nop
+        cache 0x19, 0(s0)                 # Hit_Write_Back, data
+        la    a0, two
+        li    a1, 1
+        jal   print
+        nop
+        move  t1, zero
+done:   lw    t2, 0(s0)
+        addu  t2, t2, t1
+        sw    t2, 4(s0)
+        addiu t1, t1, 1
+        b     done
+        nop
+cell:   .word 0x0BADF00D, 0
+one:    .ascii \"1\"
+two:    .ascii \"2\"
+";
+    program(body, &[])
+}
+
+#[test]
+fn the_caches_hold_a_store_until_it_is_written_back() {
+    if !example() {
+        return;
+    }
+    let program = store_and_wait();
+    let cell = program.symbol("cell") & 0x00FF_FFFF;
+    let done = u64::from(program.symbol("done")) | 0xFFFF_FFFF_0000_0000;
+    let mut ran = [0u64; 2];
+    for (which, cached) in [true, false].into_iter().enumerate() {
+        let design = if cached { design8() } else { design_uncached() };
+        let rom = rom_image(ENTRY, &program);
+        let stub = boot_stub(u32::try_from(program.words.len() * 4).expect("small"));
+        let mut console = Console::new(design, sdram(), &stub, &rom, Setup::default());
+        console.run_until(60_000, "the first text", |c| !c.text.is_empty());
+        // Long enough for a write that was on its way to arrive.
+        for _ in 0..400 {
+            console.clock();
+        }
+        assert_eq!(console.text(), "1");
+        // The store has been made and the program is waiting. With the
+        // caches it is in the data cache and RDRAM still holds what the
+        // cartridge had there; without, it is in RDRAM.
+        assert_eq!(
+            console.rdram_word(cell),
+            if cached { 0x0BAD_F00D } else { 0x600D_CAFE },
+            "RDRAM before the line is written back, caches {cached}"
+        );
+        console.input("cic_seed", 0);
+        console.run_until(60_000, "the second text", |c| c.text.len() >= 2);
+        for _ in 0..400 {
+            console.clock();
+        }
+        assert_eq!(console.text(), "12");
+        assert_eq!(
+            console.rdram_word(cell),
+            0x600D_CAFE,
+            "RDRAM after Hit_Write_Back, caches {cached}"
+        );
+        assert_eq!(console.traps, 0, "an exception was taken");
+        // The loop, counted over the same clocks on each.
+        let before = console.steps;
+        for _ in 0..3_000 {
+            console.clock();
+        }
+        ran[which] = console.steps - before;
+        let last = console.last.expect("it ran");
+        assert!(
+            (done..done + 24).contains(&last.pc),
+            "the program is at {:#x}, not in its loop at {done:#x}",
+            last.pc
+        );
+        println!(
+            "3000 clocks of a load, an add, a store, a count and a branch, caches {cached}: \
+             {} instructions, {:.2} clocks each",
+            ran[which],
+            3_000.0 / ran[which] as f64
+        );
+        console.check_sdram();
+    }
+    // Not a time: the same clocks on both, and the work done in them.
+    assert!(
+        ran[0] > 3 * ran[1],
+        "with its caches the console ran {} instructions and without them {}",
+        ran[0],
+        ran[1]
+    );
 }
 
 #[test]
@@ -646,6 +770,10 @@ fn the_stub_copies_a_megabyte() {
         c.text.len() >= HELLO.len()
     });
     println!("{} clocks for the megabyte and the program", console.cycle);
+    // The program writes its message's lines back after printing it.
+    for _ in 0..400 {
+        console.clock();
+    }
     assert_eq!(console.text(), HELLO);
     console.check_sdram();
     // RDRAM is the megabyte, but for the five bytes of its own message
@@ -886,7 +1014,7 @@ fn the_console_synthesises_for_the_xc7a100t() {
         cells(&report, "RAMB36E1"),
         cells(&report, "RAMB18E1")
     );
-    // Not a budget, a tripwire: the console as it stands is 44% of the
+    // Not a budget, a tripwire: the console as it stands is 46% of the
     // part's tables, and the RDP is still to come.
     // README.md has the figure.
     assert!(
@@ -897,6 +1025,13 @@ fn the_console_synthesises_for_the_xc7a100t() {
         cells(&report, "DSP48E1"),
         14,
         "the processor's multiplier is three, its FPU's two, the VI's scale one, the RSP's eight"
+    );
+    // The processor's caches are there: four RAMB36 of instructions
+    // beside the boot ROM, the VI's line and the RSP's IMEM.
+    assert_eq!(
+        cells(&report, "RAMB36E1"),
+        7,
+        "the block RAM is not README.md's"
     );
     for file in ["n64_console.v", "n64_console.xdc", "n64_console.tcl"] {
         assert!(out.join(file).is_file(), "the flow did not write {file}");
