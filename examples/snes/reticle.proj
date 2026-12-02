@@ -1,0 +1,29 @@
+# A Super Nintendo compatible console, as far as it goes without a
+# picture unit or a sound module: the processor chip, work RAM, a LoROM
+# cartridge in block RAM, two controllers and a serial port on a spare
+# register for a program to say something through.
+#
+# The processor chip is `cpu5a22`, which brings `w65c816` with it; the
+# serial port is `uart`. All three come from the Reticle IP library in
+# this repository's ip/ directory. rtl/snes_console.v is the only HDL
+# written for the project.
+#
+# No part of any commercial cartridge is here and none is needed: the
+# program in sw/ was written for this example. See README.md and
+# docs/snes.md.
+name snes
+top snes_console
+
+# The only board this repository targets that can hold the finished
+# console: docs/snes.md section 5. The speed grade is a command-line
+# option (`--speed-grade 2`), not a manifest line.
+device xc7a100t-fgg484
+
+source rtl/snes_console.v
+testbench tb/snes_far_side.v
+testbench tb/snes_tb.v
+
+library ../../ip
+
+depends cpu5a22 ^0.1.0
+depends uart ^1.0.0

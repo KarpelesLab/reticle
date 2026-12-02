@@ -1,0 +1,58 @@
+# cpu5a22: the rest of the Super Nintendo's processor chip, the Ricoh
+# 5A22, around the `w65c816` core — the clock generator that gives each
+# bus cycle six, eight or twelve master clocks by its address, the
+# refresh pause, the 8 x 8 multiplier and 16 / 8 divider, the
+# vertical-blank NMI, the H/V timer interrupt, the controller port with
+# its automatic read, and general-purpose DMA between the 24-bit bus A
+# and the 8-bit bus B. HDMA is not built. docs/snes.md is the plan this
+# is the second piece of, and its section 3.2 is this block's contract.
+name cpu5a22
+version 0.1.0
+license MIT
+description "Ricoh 5A22 around the w65c816 core: 6 / 8 / 12 master-clock bus cycles by address, refresh pause, multiply and divide registers, vertical-blank NMI, H/V timer IRQ, auto-joypad read, eight general-purpose DMA channels; no HDMA"
+
+top cpu5a22
+target ice40
+target ecp5
+
+source rtl/cpu5a22.v
+
+depends w65c816 ^0.1.0
+
+param REFRESH int 1 0..1
+param VERSION int 2 0..15
+
+port clk in
+port rst_n in
+port mclk_en in
+port a_addr out 24
+port a_dout out 8
+port a_din in 8
+port a_rd out
+port a_wr out
+port a_valid out
+port b_addr out 8
+port b_dout out 8
+port b_din in 8
+port b_rd out
+port b_wr out
+port b_valid out
+port hblank in
+port vblank in
+port h in 9
+port v in 9
+port joy_latch out
+port joy1_clk out
+port joy2_clk out
+port joy1_d in 2
+port joy2_d in 2
+port io_out out 8
+port io_in in 8
+port irq_ext in
+port open_bus out 8
+port dbg_cycle out
+port dbg_sync out
+port dbg_dma out
+port dbg_refresh out
+port dbg_waiting out
+port dbg_stopped out

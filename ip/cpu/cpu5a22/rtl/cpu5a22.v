@@ -1,0 +1,913 @@
+// cpu5a22 — the rest of the Ricoh 5A22 around a `w65c816`.
+//
+// Where it comes from
+//   Written from public documentation of the Super Nintendo's processor
+//   chip: Martin Korth's Fullsnes [FS], the SNESdev wiki [SDW] and
+//   anomie's timing notes as the Super Famicom Development Wiki carries
+//   them [ANO]. All three were re-read for this file on 2 December 2026.
+//   No emulator's source and no other core's was read. **Nothing here
+//   has been compared with a part or with a test ROM**: every rule below
+//   is a reading of those documents, and `README.md` beside this file
+//   says which of them a test here holds the RTL to.
+//
+// What it does
+//   The 5A22 is a 65C816 with a clock generator that gives each bus
+//   cycle one of three lengths, an 8 x 8 multiplier and a 16 / 8 divider,
+//   a vertical-blank NMI, an H/V timer interrupt, a controller port that
+//   can read itself, and eight DMA channels that copy between the 24-bit
+//   bus A and the 8-bit bus B at $2100-$21FF. This is that, on one clock.
+//
+//   **Clocking.** One system clock; `mclk_en` marks the system clocks
+//   that are master clocks (21.477 MHz on an NTSC machine). Everything
+//   here counts master clocks. `docs/snes.md` plans a system clock of
+//   four times the master clock; a simulation may tie `mclk_en` high and
+//   nothing changes but the ratio.
+//
+//   **The length of a cycle** [FS "CPU Clock Cycles", SDW "Timing"], in
+//   master clocks, from the address the core drives and from `vda` /
+//   `vpa`:
+//
+//     internal cycle (vda = vpa = 0)                        6
+//     $00-$3F, $80-$BF : $0000-$1FFF   work RAM             8
+//                        $2000-$3FFF   bus B, unused        6
+//                        $4000-$41FF   the serial joypad    12
+//                        $4200-$5FFF   the chip's registers 6
+//                        $6000-$7FFF   expansion            8
+//     $00-$3F : $8000-$FFFF, $40-$7F                        8
+//     $80-$BF : $8000-$FFFF, $C0-$FF                        8, or 6 when
+//                                                           $420D bit 0
+//                                                           is set
+//
+//   **The refresh pause** [ANO, FS]. The part stops its processor clock
+//   for 40 master clocks in the middle of every scanline, to refresh the
+//   work RAM. Here that is master clocks 536 to 575 of a line, counted
+//   from the clock in which `h` is first seen at zero; the cycle under
+//   way simply lasts 40 clocks longer, and so does a DMA. [ANO] has the
+//   pause begin at 538 on the first line after reset and then drift by
+//   multiples of eight to stay near 536; that drift is not modelled.
+//   Whether a DMA is paused too is not stated by any of the three
+//   documents and is an assumption here. REFRESH = 0 removes the pause.
+//
+//   **How a cycle is shaped on the buses.** The access is strobed —
+//   `a_rd` or `a_wr`, and `b_rd` or `b_wr` when the address is on bus B
+//   — in the system clock of the cycle's last master clock, and the byte
+//   read is taken at the edge that ends that clock. The core is advanced
+//   one system clock *later*, from a register holding that byte, so the
+//   path from a memory to the core's arithmetic starts at a flip-flop.
+//   What a board sees of this: `a_addr` changes one system clock after
+//   each strobe rather than with it, and every cycle is still exactly
+//   its length from strobe to strobe.
+//
+//   **Bus B** is $2100-$21FF of banks $00-$3F and $80-$BF. A processor
+//   access there strobes both buses; `b_valid` is high for the whole of
+//   such a cycle and for a DMA's byte, so a board can steer a memory
+//   port before the strobe arrives.
+//
+//   **The registers** [FS "I/O Map", SDW "MMIO registers"], in the same
+//   banks. Reads of a write-only or absent register, and the bits a
+//   register does not have, return the last byte that was on the data
+//   bus.
+//
+//     $4016 w  bit 0 is the controllers' latch line
+//     $4016 r  bits 1:0 = joy1_d; clocks port 1
+//     $4017 r  bits 4:2 = 111, bits 1:0 = joy2_d; clocks port 2
+//     $4200 w  NMITIMEN: bit 7 NMI enable, bits 5:4 timer mode, bit 0
+//              auto-joypad enable
+//     $4201 w  WRIO -> io_out, $FF after reset
+//     $4202 w  WRMPYA          $4203 w  WRMPYB, and start multiplying
+//     $4204/5 w WRDIV          $4206 w  WRDIVB, and start dividing
+//     $4207/8 w HTIME (9 bits) $4209/A w VTIME (9 bits)
+//     $420B w  MDMAEN: start a DMA on the channels set
+//     $420C w  HDMAEN: **ignored** — see below
+//     $420D w  MEMSEL: bit 0 selects the 6-clock cycle for $80-$FF
+//     $4210 r  RDNMI: bit 7 the vertical-blank flag, cleared by the
+//              read; bits 3:0 the chip version, 2
+//     $4211 r  TIMEUP: bit 7 the timer flag, cleared by the read
+//     $4212 r  HVBJOY: bit 7 vblank, bit 6 hblank, bit 0 auto-joypad busy
+//     $4213 r  RDIO <- io_in
+//     $4214/5 r RDDIV          $4216/7 r RDMPY
+//     $4218-$421F r  JOY1..JOY4, low byte first
+//     $43n0-$43nA rw the DMA channel n: DMAP, BBAD, A1T (16), A1B, DAS
+//              (16), DASB, A2A (16), NTRL; $43nB and its mirror $43nF
+//              are a byte of storage
+//
+//   **Multiply and divide** [SDW "Multiplication", "Division"]. A write
+//   to $4203 loads RDMPY with zero and RDDIV with the byte written, and
+//   the product is then built in eight steps, one at the end of each of
+//   the next eight processor cycles, whatever their length: bit k of
+//   WRMPYA adds WRMPYB << k. That order is what the documented rule "if
+//   the top n bits of WRMPYA are zero the result is ready n cycles
+//   sooner" implies, and it is all that is known here about the partial
+//   results. A write to $4206 loads RDMPY with the dividend and takes
+//   sixteen steps of restoring division, most significant quotient bit
+//   first; dividing by zero gives a quotient of $FFFF and the dividend
+//   as remainder without being a special case. Starting either while
+//   one is running corrupts the result on the part in a way the
+//   documents do not describe; here it simply starts again.
+//
+//   **NMI** [FS "PPU Interrupts", ANO]. The flag in $4210 goes up two
+//   master clocks after `vblank` rises (H = 0.5) and down when `vblank`
+//   falls or the register is read. The processor's NMI is the rising
+//   edge of *flag AND enable*, so enabling it while the flag is up
+//   raises another.
+//
+//   **The H/V timer** [ANO]. With mode bits 01 the flag in $4211 goes up
+//   on every line, with 10 once a frame on line VTIME, with 11 on line
+//   VTIME at HTIME. The point in the line is 14 + 4 x HTIME master
+//   clocks after the line begins, or 10 clocks after for HTIME = 0 (and
+//   for mode 10, which ignores HTIME). Here the comparison is made when
+//   the line's own count of master clocks reaches 4 x HTIME, and the
+//   flag follows 14 or 10 clocks later; `v` is compared when the
+//   comparison is made. HTIME above 339 never matches. The flag is
+//   cleared by reading $4211 and by writing mode 00. The IRQ the core
+//   sees is the flag, or `irq_ext`.
+//
+//   **When the core sees an interrupt** [ANO]: "the actual check occurs
+//   just before the final CPU cycle of the instruction". The core makes
+//   its decision *in* the last cycle, so both lines reach it one
+//   processor cycle late: the value it sees during a cycle is the one
+//   sampled when the cycle before ended. An NMI edge is remembered while
+//   a DMA holds the processor and is taken after it.
+//
+//   **Auto-joypad read** [ANO, FS]. On the first line of vertical blank,
+//   at the first multiple of 256 master clocks (of a counter that runs
+//   from reset) that falls 130 clocks or more into the line, and only if
+//   $4200 bit 0 is set at that moment: `joy_latch` high for 128 clocks,
+//   then sixteen bits clocked in from each of the four data lines, one
+//   every 256 clocks, 4224 clocks in all with $4212 bit 0 set
+//   throughout. The first bit read ends in bit 15. The four words are
+//   shifted in place, so a read while it runs sees a partial value, as
+//   the documents warn.
+//
+//   The controller lines here are **logical**: `joy_latch` high loads
+//   the pad's shift register, a rising edge of `joyN_clk` asks for the
+//   next bit, and `joyN_d` is 1 for a pressed button. A board with real
+//   controller ports inverts the data pins.
+//
+//   **DMA** [ANO, SDW "DMA registers"]. A write of a non-zero byte to
+//   $420B lets the processor finish one more cycle and then stops it.
+//   The transfer waits for the count of master clocks since reset to
+//   reach a multiple of eight (one to eight clocks), spends eight clocks
+//   of overhead, then for each channel set, lowest first, eight more and
+//   eight per byte. Then it waits for a whole number of processor
+//   cycles — of the length of the cycle the processor is about to run —
+//   to have passed since it stopped (again never zero clocks), and the
+//   processor resumes. Each byte: the source bus is strobed in the
+//   seventh master clock of its eight and the destination in the
+//   eighth. DMAP bit 7 chooses bus B to bus A; bits 4:3 step the A
+//   address up, not at all, or down, inside its bank; bits 2:0 choose
+//   the B address pattern
+//
+//     0: +0          1: +0 +1       2, 6: +0 +0     3, 7: +0 +0 +1 +1
+//     4: +0 +1 +2 +3                5: +0 +1 +0 +1
+//
+//   DAS counts bytes and ends at zero, so zero means 65536; the channel's
+//   bit in $420B clears when it is done. On the A side a DMA cannot
+//   reach the chip's own registers or bus B ($2100-$21FF, $4000-$43FF of
+//   the system banks): no strobe is given and the byte "read" is $FF,
+//   which is what [FS "Open Bus for DMA"] reports of the part. That
+//   section also says $4210-$421F *can* be read by a transfer; here they
+//   cannot.
+//
+// What it does not do
+//   **HDMA.** A write to $420C is ignored. $43n8-$43nA are storage.
+//   **The work RAM's own DMA fault** (a transfer between work RAM and
+//   $2180) is the board's business: the port at $2180 is on the board.
+//   **Open bus** beyond the one latch, which `open_bus` brings out: what
+//   a board returns for an address nothing answers is the board's choice.
+//   **The drift of the refresh pause and of the auto-joypad start
+//   between frames, the long and short scanlines' effect on the timer,
+//   and the exact master clock of anything** — the documents give dots
+//   and half dots, and no test ROM has yet been run against this.
+module cpu5a22 #(
+    // 1: stop the processor clock for 40 master clocks in every line.
+    parameter REFRESH = 1,
+    // The chip version $4210 reports.
+    parameter [3:0] VERSION = 4'd2
+) (
+    input  wire        clk,
+    input  wire        rst_n,
+    // One pulse per master clock.
+    input  wire        mclk_en,
+
+    // Bus A. The strobes are high for one system clock, the last master
+    // clock of an access; `a_din` is taken at the edge that ends it.
+    output wire [23:0] a_addr,
+    output wire [7:0]  a_dout,
+    input  wire [7:0]  a_din,
+    output wire        a_rd,
+    output wire        a_wr,
+    output wire        a_valid,
+
+    // Bus B: $2100-$21FF.
+    output wire [7:0]  b_addr,
+    output wire [7:0]  b_dout,
+    input  wire [7:0]  b_din,
+    output wire        b_rd,
+    output wire        b_wr,
+    output wire        b_valid,
+
+    // The raster, from the picture unit.
+    input  wire        hblank,
+    input  wire        vblank,
+    input  wire [8:0]  h,
+    input  wire [8:0]  v,
+
+    // The two controller ports. Logical levels: see the header.
+    output wire        joy_latch,
+    output wire        joy1_clk,
+    output wire        joy2_clk,
+    input  wire [1:0]  joy1_d,
+    input  wire [1:0]  joy2_d,
+
+    // The programmable I/O port, $4201 and $4213.
+    output wire [7:0]  io_out,
+    input  wire [7:0]  io_in,
+
+    // The cartridge's interrupt line, active high.
+    input  wire        irq_ext,
+
+    // The last byte that was on the data bus, for a board that wants an
+    // address nothing answers to read as the part's does.
+    output wire [7:0]  open_bus,
+
+    // For a testbench or a debugger; nothing in a console needs these.
+    output wire        dbg_cycle,    // a processor cycle ends in this clock
+    output wire        dbg_sync,     // ... and it was an opcode fetch
+    output wire        dbg_dma,      // a DMA has stopped the processor
+    output wire        dbg_refresh,  // the refresh pause
+    output wire        dbg_waiting,  // WAI is waiting
+    output wire        dbg_stopped   // STP has stopped the processor
+);
+    // -----------------------------------------------------------------
+    // The processor
+    // -----------------------------------------------------------------
+    wire [23:0] c_addr;
+    wire [7:0]  c_dout;
+    wire        c_we, c_vda, c_vpa;
+    reg  [7:0]  din_q;
+    reg         ce_q;
+    reg         nmi_core, irq_core;
+    wire        c_waiting, c_stopped;
+
+    w65c816 u_core (
+        .clk     (clk),
+        .rst_n   (rst_n),
+        .ce      (ce_q),
+        .rdy     (1'b1),
+        .addr    (c_addr),
+        .dout    (c_dout),
+        .din     (din_q),
+        .we      (c_we),
+        .vda     (c_vda),
+        .vpa     (c_vpa),
+        .vp      (),
+        .ml      (),
+        .emu     (),
+        .mf      (),
+        .xf      (),
+        .irq     (irq_core),
+        .nmi     (nmi_core),
+        .waiting (c_waiting),
+        .stopped (c_stopped)
+    );
+
+    wire        c_access = c_vda | c_vpa;
+    wire [7:0]  c_bank   = c_addr[23:16];
+    wire [15:0] c_lo     = c_addr[15:0];
+    // Banks $00-$3F and $80-$BF, whose lower half is the system area.
+    wire        c_sys    = ~c_bank[6] & ~c_lo[15];
+
+    // -----------------------------------------------------------------
+    // The length of the cycle the core is asking for
+    // -----------------------------------------------------------------
+    reg memsel;
+
+    reg [3:0] c_len;
+    always @(*) begin
+        if (!c_access)                     c_len = 4'd6;
+        else if (c_bank[6]) begin
+            // $40-$7F and $C0-$FF.
+            c_len = (c_bank[7] & memsel) ? 4'd6 : 4'd8;
+        end else if (c_lo[15]) begin
+            c_len = (c_bank[7] & memsel) ? 4'd6 : 4'd8;
+        end else begin
+            case (c_lo[14:13])
+                2'd0:    c_len = 4'd8;                       // $0000-$1FFF
+                2'd1:    c_len = 4'd6;                       // $2000-$3FFF
+                2'd2:    c_len = (c_lo[12:9] == 4'd0) ? 4'd12 : 4'd6;
+                default: c_len = 4'd8;                       // $6000-$7FFF
+            endcase
+        end
+    end
+
+    // -----------------------------------------------------------------
+    // The line: master clocks since `h` was first seen at zero
+    // -----------------------------------------------------------------
+    reg  [8:0]  h_q;
+    reg  [10:0] lx;
+    reg         refresh;
+    wire        line_start = (h == 9'd0) & (h_q != 9'd0);
+    wire [10:0] lx_now     = line_start ? 11'd0 : lx;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            h_q     <= 9'h1FF;
+            lx      <= 11'd0;
+            refresh <= 1'b0;
+        end else if (mclk_en) begin
+            h_q <= h;
+            if (lx_now != 11'h7FF) lx <= lx_now + 11'd1;
+            if (lx_now == 11'd535)      refresh <= (REFRESH != 0);
+            else if (lx_now == 11'd575) refresh <= 1'b0;
+            else if (line_start)        refresh <= 1'b0;
+        end
+    end
+
+    // A master clock the processor's side of the chip counts.
+    wire tick = mclk_en & ~refresh;
+
+    // -----------------------------------------------------------------
+    // The cycle, and the DMA that takes its place
+    // -----------------------------------------------------------------
+    localparam [2:0] D_IDLE  = 3'd0;
+    localparam [2:0] D_ALIGN = 3'd1;  // to a multiple of eight since reset
+    localparam [2:0] D_INIT  = 3'd2;  // eight clocks for the whole transfer
+    localparam [2:0] D_CHAN  = 3'd3;  // eight clocks for a channel
+    localparam [2:0] D_BYTE  = 3'd4;  // eight clocks for a byte
+    localparam [2:0] D_SYNC  = 3'd5;  // back to a whole processor cycle
+
+    reg [2:0] dst;
+    reg [3:0] cc;        // master clocks of this processor cycle so far
+    reg [2:0] g8;        // master clocks since reset, modulo eight
+    reg [2:0] slot;      // master clock within a DMA step
+    reg [3:0] pc_cnt;    // processor clocks since the pause, modulo c_len
+    reg [7:0] mdmaen;
+    reg       dma_go;    // $420B was written; stop after the next cycle
+    reg [2:0] dch;       // the channel being transferred
+    reg [1:0] dstep;     // the byte's place in the B address pattern
+    reg [7:0] dma_data;
+    reg [7:0] mdr;       // the last byte on the data bus
+
+    wire dma_run = (dst != D_IDLE);
+    wire acc_end = tick & ~dma_run & (cc == c_len - 4'd1);
+    wire c_rd    = acc_end & c_access & ~c_we;
+    wire c_wr    = acc_end & c_access &  c_we;
+
+    // The lowest channel still set.
+    reg [2:0] next_ch;
+    always @(*) begin
+        casez (mdmaen)
+            8'b???????1: next_ch = 3'd0;
+            8'b??????10: next_ch = 3'd1;
+            8'b?????100: next_ch = 3'd2;
+            8'b????1000: next_ch = 3'd3;
+            8'b???10000: next_ch = 3'd4;
+            8'b??100000: next_ch = 3'd5;
+            8'b?1000000: next_ch = 3'd6;
+            default:     next_ch = 3'd7;
+        endcase
+    end
+
+    // The lowest channel set once the current one is cleared.
+    wire [7:0] mdmaen_rest = mdmaen & ~(8'd1 << dch);
+    reg  [2:0] next_after;
+    always @(*) begin
+        casez (mdmaen_rest)
+            8'b???????1: next_after = 3'd0;
+            8'b??????10: next_after = 3'd1;
+            8'b?????100: next_after = 3'd2;
+            8'b????1000: next_after = 3'd3;
+            8'b???10000: next_after = 3'd4;
+            8'b??100000: next_after = 3'd5;
+            8'b?1000000: next_after = 3'd6;
+            default:     next_after = 3'd7;
+        endcase
+    end
+
+    // The channel registers. One index reaches them: the processor's
+    // when it has the bus, the transfer's when it does not.
+    // They are eleven small memories of a byte each, written at one
+    // address a clock, and they hold $FF from power-on — not from reset,
+    // which leaves them alone [SDW].
+    reg [7:0] dmap  [0:7];
+    reg [7:0] bbad  [0:7];
+    reg [7:0] a1tl  [0:7];
+    reg [7:0] a1th  [0:7];
+    reg [7:0] a1b   [0:7];
+    reg [7:0] dasl  [0:7];
+    reg [7:0] dash  [0:7];
+    reg [7:0] dasb  [0:7];
+    reg [7:0] a2al  [0:7];
+    reg [7:0] a2ah  [0:7];
+    reg [7:0] ntrl  [0:7];
+    reg [7:0] spare [0:7];
+
+    integer i;
+    initial begin
+        for (i = 0; i < 8; i = i + 1) begin
+            dmap[i]  = 8'hFF;
+            bbad[i]  = 8'hFF;
+            a1tl[i]  = 8'hFF;
+            a1th[i]  = 8'hFF;
+            a1b[i]   = 8'hFF;
+            dasl[i]  = 8'hFF;
+            dash[i]  = 8'hFF;
+            dasb[i]  = 8'hFF;
+            a2al[i]  = 8'hFF;
+            a2ah[i]  = 8'hFF;
+            ntrl[i]  = 8'hFF;
+            spare[i] = 8'hFF;
+        end
+    end
+
+    wire [2:0]  ch      = dma_run ? dch : c_lo[6:4];
+    wire [7:0]  ch_dmap = dmap[ch];
+    wire [7:0]  ch_bbad = bbad[ch];
+    wire [15:0] ch_a1t  = {a1th[ch], a1tl[ch]};
+    wire [7:0]  ch_a1b  = a1b[ch];
+    wire [15:0] ch_das  = {dash[ch], dasl[ch]};
+
+    // The B address of this byte.
+    reg [1:0] b_off;
+    always @(*) begin
+        case (ch_dmap[2:0])
+            3'd0:       b_off = 2'd0;
+            3'd1:       b_off = {1'b0, dstep[0]};
+            3'd2, 3'd6: b_off = 2'd0;
+            3'd3, 3'd7: b_off = {1'b0, dstep[1]};
+            3'd4:       b_off = dstep;
+            default:    b_off = {1'b0, dstep[0]};
+        endcase
+    end
+    wire [7:0]  d_b_addr = ch_bbad + {6'd0, b_off};
+    wire [23:0] d_a_addr = {ch_a1b, ch_a1t};
+    wire        d_to_a   = ch_dmap[7];
+    // What a transfer cannot reach on the A side.
+    wire        d_a_own  = ~ch_a1b[6] & ((ch_a1t[15:8] == 8'h21) |
+                                         (ch_a1t[15:10] == 6'b0100_00));
+
+    wire d_byte   = (dst == D_BYTE);
+    wire d_src    = d_byte & tick & (slot == 3'd6);
+    wire d_dst    = d_byte & tick & (slot == 3'd7);
+    wire [15:0] das_next = ch_das - 16'd1;
+    wire        d_last   = (das_next == 16'd0);
+
+    // -----------------------------------------------------------------
+    // The buses
+    // -----------------------------------------------------------------
+    wire c_b_sel = c_access & c_sys & (c_lo[15:8] == 8'h21);
+
+    assign a_addr  = dma_run ? d_a_addr : c_addr;
+    assign a_dout  = dma_run ? dma_data : c_dout;
+    assign a_valid = dma_run ? (d_byte & ~d_a_own) : c_access;
+    assign a_rd    = dma_run ? (d_src & ~d_to_a & ~d_a_own) : c_rd;
+    assign a_wr    = dma_run ? (d_dst &  d_to_a & ~d_a_own) : c_wr;
+
+    assign b_addr  = dma_run ? d_b_addr : c_lo[7:0];
+    assign b_dout  = dma_run ? dma_data : c_dout;
+    assign b_valid = dma_run ? d_byte : c_b_sel;
+    assign b_rd    = dma_run ? (d_src &  d_to_a) : (c_rd & c_b_sel);
+    assign b_wr    = dma_run ? (d_dst & ~d_to_a) : (c_wr & c_b_sel);
+
+    // -----------------------------------------------------------------
+    // Register decode, for the processor only
+    // -----------------------------------------------------------------
+    wire reg_joy = c_access & c_sys & (c_lo[15:1] == 15'h200B);   // $4016/7
+    wire reg_cpu = c_access & c_sys & (c_lo[15:5] == 11'h210);    // $4200-1F
+    wire reg_dma = c_access & c_sys & (c_lo[15:7] == 9'h086);     // $4300-7F
+    wire [4:0] rn = c_lo[4:0];
+
+    wire wr_cpu = c_wr & reg_cpu;
+    wire rd_cpu = c_rd & reg_cpu;
+
+    // -----------------------------------------------------------------
+    // Interrupt and timer state
+    // -----------------------------------------------------------------
+    reg        nmi_en, joy_en;
+    reg [1:0]  hv_mode;
+    reg [8:0]  htime, vtime;
+    reg [7:0]  wrio;
+    reg        rdnmi, timeup;
+    reg        vblank_q;
+    reg        nmi_due;        // the flag goes up at the next master clock
+    reg        nmi_line_q, nmi_edge;
+    reg [3:0]  irq_dly;        // master clocks until the timer flag
+    reg        irq_armed;
+
+    wire nmi_line = rdnmi & nmi_en;
+
+    wire h_match = (lx_now[1:0] == 2'd0) &
+                   (lx_now[10:2] == (hv_mode == 2'd2 ? 9'd0 : htime)) &
+                   (lx_now[10:2] <= 9'd339);
+    wire v_match = (v == vtime);
+    wire hv_hit  = h_match & (hv_mode != 2'd0) & (v_match | (hv_mode == 2'd1));
+    wire h_zero  = (hv_mode == 2'd2) | (htime == 9'd0);
+
+    // -----------------------------------------------------------------
+    // Multiply and divide
+    // -----------------------------------------------------------------
+    reg [7:0]  wrmpya;
+    reg [15:0] wrdiv;
+    reg [15:0] rddiv, rdmpy;
+    reg [22:0] shifter;
+    reg [7:0]  mul_a;
+    reg [4:0]  math_n;         // steps left
+    reg        math_div;
+
+    wire div_fits = ({7'd0, rdmpy} >= shifter);
+
+    // -----------------------------------------------------------------
+    // The controllers
+    // -----------------------------------------------------------------
+    reg        out0;
+    reg [7:0]  jtick;          // master clocks since reset, modulo 256
+    reg        aj_armed, aj_busy, aj_latch, aj_clk_low;
+    reg [5:0]  aj_step;        // half periods of 128 master clocks
+    reg [15:0] joy1, joy2, joy3, joy4;
+
+    wire rd_4016 = reg_joy & ~c_we & ~c_lo[0];
+    wire rd_4017 = reg_joy & ~c_we &  c_lo[0];
+
+    // Low for a cycle that reads the port and high again once the byte
+    // has been taken, so the rising edge is what asks for the next bit.
+    // Registered: these go to pins.
+    reg joy1_clk_q, joy2_clk_q;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            joy1_clk_q <= 1'b1;
+            joy2_clk_q <= 1'b1;
+        end else begin
+            joy1_clk_q <= ~(aj_clk_low | (rd_4016 & ~dma_run & ~ce_q));
+            joy2_clk_q <= ~(aj_clk_low | (rd_4017 & ~dma_run & ~ce_q));
+        end
+    end
+    assign joy_latch = out0 | aj_latch;
+    assign joy1_clk  = joy1_clk_q;
+    assign joy2_clk  = joy2_clk_q;
+    assign io_out    = wrio;
+
+    // -----------------------------------------------------------------
+    // What the processor reads
+    // -----------------------------------------------------------------
+    reg [7:0] reg_rdata;
+    reg       reg_hit;
+    always @(*) begin
+        reg_rdata = mdr;
+        reg_hit   = 1'b0;
+        if (reg_joy) begin
+            reg_hit   = 1'b1;
+            reg_rdata = c_lo[0] ? {mdr[7:5], 3'b111, joy2_d}
+                                : {mdr[7:2], joy1_d};
+        end else if (reg_cpu) begin
+            reg_hit = 1'b1;
+            case (rn)
+                5'h10: reg_rdata = {rdnmi, mdr[6:4], VERSION};
+                5'h11: reg_rdata = {timeup, mdr[6:0]};
+                5'h12: reg_rdata = {vblank, hblank, mdr[5:1], aj_busy};
+                5'h13: reg_rdata = io_in;
+                5'h14: reg_rdata = rddiv[7:0];
+                5'h15: reg_rdata = rddiv[15:8];
+                5'h16: reg_rdata = rdmpy[7:0];
+                5'h17: reg_rdata = rdmpy[15:8];
+                5'h18: reg_rdata = joy1[7:0];
+                5'h19: reg_rdata = joy1[15:8];
+                5'h1A: reg_rdata = joy2[7:0];
+                5'h1B: reg_rdata = joy2[15:8];
+                5'h1C: reg_rdata = joy3[7:0];
+                5'h1D: reg_rdata = joy3[15:8];
+                5'h1E: reg_rdata = joy4[7:0];
+                5'h1F: reg_rdata = joy4[15:8];
+                default: reg_rdata = mdr;
+            endcase
+        end else if (reg_dma) begin
+            reg_hit = 1'b1;
+            case (c_lo[3:0])
+                4'h0: reg_rdata = ch_dmap;
+                4'h1: reg_rdata = ch_bbad;
+                4'h2: reg_rdata = ch_a1t[7:0];
+                4'h3: reg_rdata = ch_a1t[15:8];
+                4'h4: reg_rdata = ch_a1b;
+                4'h5: reg_rdata = ch_das[7:0];
+                4'h6: reg_rdata = ch_das[15:8];
+                4'h7: reg_rdata = dasb[ch];
+                4'h8: reg_rdata = a2al[ch];
+                4'h9: reg_rdata = a2ah[ch];
+                4'hA: reg_rdata = ntrl[ch];
+                4'hB, 4'hF: reg_rdata = spare[ch];
+                default: reg_rdata = mdr;
+            endcase
+        end
+    end
+
+    wire [7:0] c_din = reg_hit ? reg_rdata : c_b_sel ? b_din : a_din;
+    // What a transfer's source puts on the bus.
+    wire [7:0] d_din = d_to_a ? b_din : d_a_own ? 8'hFF : a_din;
+
+    // -----------------------------------------------------------------
+    // The channel registers: the processor writes one, a transfer steps
+    // the address and the count of its own channel
+    // -----------------------------------------------------------------
+    wire        wr_dma = c_wr & reg_dma;
+    wire [3:0]  dn     = c_lo[3:0];
+    reg  [15:0] a1t_next;
+    always @(*) begin
+        case (ch_dmap[4:3])
+            2'd0:    a1t_next = ch_a1t + 16'd1;
+            2'd2:    a1t_next = ch_a1t - 16'd1;
+            default: a1t_next = ch_a1t;
+        endcase
+    end
+
+    always @(posedge clk) begin
+        if (wr_dma & (dn == 4'h0)) dmap[ch] <= c_dout;
+        if (wr_dma & (dn == 4'h1)) bbad[ch] <= c_dout;
+        // One write a memory: the processor and a transfer never write
+        // in the same clock, so the transfer's byte is chosen in front.
+        if ((wr_dma & (dn == 4'h2)) | d_dst)
+            a1tl[ch] <= d_dst ? a1t_next[7:0] : c_dout;
+        if ((wr_dma & (dn == 4'h3)) | d_dst)
+            a1th[ch] <= d_dst ? a1t_next[15:8] : c_dout;
+        if (wr_dma & (dn == 4'h4)) a1b[ch]  <= c_dout;
+        if ((wr_dma & (dn == 4'h5)) | d_dst)
+            dasl[ch] <= d_dst ? das_next[7:0] : c_dout;
+        if ((wr_dma & (dn == 4'h6)) | d_dst)
+            dash[ch] <= d_dst ? das_next[15:8] : c_dout;
+        if (wr_dma & (dn == 4'h7)) dasb[ch] <= c_dout;
+        if (wr_dma & (dn == 4'h8)) a2al[ch] <= c_dout;
+        if (wr_dma & (dn == 4'h9)) a2ah[ch] <= c_dout;
+        if (wr_dma & (dn == 4'hA)) ntrl[ch] <= c_dout;
+        if (wr_dma & ((dn == 4'hB) | (dn == 4'hF))) spare[ch] <= c_dout;
+    end
+
+    // -----------------------------------------------------------------
+    // Everything else
+    // -----------------------------------------------------------------
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            din_q      <= 8'h00;
+            ce_q       <= 1'b0;
+            nmi_core   <= 1'b0;
+            irq_core   <= 1'b0;
+            memsel     <= 1'b0;
+            dst        <= D_IDLE;
+            cc         <= 4'd0;
+            g8         <= 3'd0;
+            slot       <= 3'd0;
+            pc_cnt     <= 4'd0;
+            mdmaen     <= 8'h00;
+            dma_go     <= 1'b0;
+            dch        <= 3'd0;
+            dstep      <= 2'd0;
+            dma_data   <= 8'h00;
+            mdr        <= 8'h00;
+            nmi_en     <= 1'b0;
+            joy_en     <= 1'b0;
+            hv_mode    <= 2'd0;
+            htime      <= 9'h1FF;
+            vtime      <= 9'h1FF;
+            wrio       <= 8'hFF;
+            rdnmi      <= 1'b0;
+            timeup     <= 1'b0;
+            vblank_q   <= 1'b0;
+            nmi_due    <= 1'b0;
+            nmi_line_q <= 1'b0;
+            nmi_edge   <= 1'b0;
+            irq_dly    <= 4'd0;
+            irq_armed  <= 1'b0;
+            wrmpya     <= 8'hFF;
+            wrdiv      <= 16'hFFFF;
+            rddiv      <= 16'h0000;
+            rdmpy      <= 16'h0000;
+            shifter    <= 23'd0;
+            mul_a      <= 8'h00;
+            math_n     <= 5'd0;
+            math_div   <= 1'b0;
+            out0       <= 1'b0;
+            jtick      <= 8'd2;
+            aj_armed   <= 1'b0;
+            aj_busy    <= 1'b0;
+            aj_latch   <= 1'b0;
+            aj_clk_low <= 1'b0;
+            aj_step    <= 6'd0;
+            joy1       <= 16'h0000;
+            joy2       <= 16'h0000;
+            joy3       <= 16'h0000;
+            joy4       <= 16'h0000;
+        end else begin
+            // ---------------------------------------------------------
+            // The processor's cycle
+            // ---------------------------------------------------------
+            ce_q <= acc_end;
+            if (acc_end) begin
+                din_q <= c_din;
+                cc    <= 4'd0;
+                if (c_rd)      mdr <= c_din;
+                else if (c_wr) mdr <= c_dout;
+            end else if (tick & ~dma_run) begin
+                cc <= cc + 4'd1;
+            end
+
+            // The lines the core sees are the ones that stood when the
+            // cycle before ended; an NMI edge is one cycle wide.
+            nmi_line_q <= nmi_line;
+            if (nmi_line & ~nmi_line_q) nmi_edge <= 1'b1;
+            if (ce_q) begin
+                irq_core <= timeup | irq_ext;
+                nmi_core <= nmi_edge;
+                if (nmi_edge & ~(nmi_line & ~nmi_line_q)) nmi_edge <= 1'b0;
+            end
+
+            // ---------------------------------------------------------
+            // Registers the processor writes
+            // ---------------------------------------------------------
+            if (c_wr & reg_joy & ~c_lo[0]) out0 <= c_dout[0];
+            if (wr_cpu) begin
+                case (rn)
+                    5'h00: begin
+                        nmi_en   <= c_dout[7];
+                        hv_mode  <= c_dout[5:4];
+                        joy_en   <= c_dout[0];
+                    end
+                    5'h01: wrio        <= c_dout;
+                    5'h02: wrmpya      <= c_dout;
+                    5'h04: wrdiv[7:0]  <= c_dout;
+                    5'h05: wrdiv[15:8] <= c_dout;
+                    5'h07: htime[7:0]  <= c_dout;
+                    5'h08: htime[8]    <= c_dout[0];
+                    5'h09: vtime[7:0]  <= c_dout;
+                    5'h0A: vtime[8]    <= c_dout[0];
+                    5'h0D: memsel      <= c_dout[0];
+                    default: ;
+                endcase
+            end
+
+            // ---------------------------------------------------------
+            // Multiply and divide: a step at the end of each cycle
+            // ---------------------------------------------------------
+            if (wr_cpu & (rn == 5'h03)) begin
+                rdmpy    <= 16'h0000;
+                rddiv    <= {8'h00, c_dout};
+                shifter  <= {15'd0, c_dout};
+                mul_a    <= wrmpya;
+                math_n   <= 5'd8;
+                math_div <= 1'b0;
+            end else if (wr_cpu & (rn == 5'h06)) begin
+                rdmpy    <= wrdiv;
+                rddiv    <= 16'h0000;
+                shifter  <= {c_dout, 15'd0};
+                math_n   <= 5'd16;
+                math_div <= 1'b1;
+            end else if (acc_end & (math_n != 5'd0)) begin
+                math_n <= math_n - 5'd1;
+                if (math_div) begin
+                    shifter <= {1'b0, shifter[22:1]};
+                    rddiv   <= {rddiv[14:0], div_fits};
+                    if (div_fits) rdmpy <= rdmpy - shifter[15:0];
+                end else begin
+                    shifter <= {shifter[21:0], 1'b0};
+                    mul_a   <= {1'b0, mul_a[7:1]};
+                    if (mul_a[0]) rdmpy <= rdmpy + shifter[15:0];
+                end
+            end
+
+            // ---------------------------------------------------------
+            // DMA
+            // ---------------------------------------------------------
+            if (mclk_en) g8 <= g8 + 3'd1;
+
+            if (wr_cpu & (rn == 5'h0B)) begin
+                mdmaen <= c_dout;
+                dma_go <= (c_dout != 8'h00);
+            end
+
+            case (dst)
+                D_IDLE: begin
+                    // The cycle after the write has just ended.
+                    if (acc_end & dma_go) begin
+                        dma_go <= 1'b0;
+                        dst    <= D_ALIGN;
+                        pc_cnt <= 4'd0;
+                    end
+                end
+                D_ALIGN: if (tick & (g8 == 3'd7)) begin
+                    dst  <= D_INIT;
+                    slot <= 3'd0;
+                end
+                D_INIT: if (tick) begin
+                    slot <= slot + 3'd1;
+                    if (slot == 3'd7) begin
+                        dst <= D_CHAN;
+                        dch <= next_ch;
+                    end
+                end
+                D_CHAN: if (tick) begin
+                    slot <= slot + 3'd1;
+                    if (slot == 3'd7) begin
+                        dst   <= D_BYTE;
+                        dstep <= 2'd0;
+                    end
+                end
+                D_BYTE: if (tick) begin
+                    slot <= slot + 3'd1;
+                    if (d_src) begin
+                        dma_data <= d_din;
+                        mdr      <= d_din;
+                    end
+                    if (d_dst) begin
+                        dstep <= dstep + 2'd1;
+                        if (d_last) begin
+                            mdmaen[dch] <= 1'b0;
+                            dch         <= next_after;
+                            // Is another channel waiting behind this one?
+                            if (mdmaen_rest != 8'h00) dst <= D_CHAN;
+                            else                      dst <= D_SYNC;
+                        end
+                    end
+                end
+                D_SYNC: if (tick & (pc_cnt == c_len - 4'd1)) begin
+                    dst <= D_IDLE;
+                    cc  <= 4'd0;
+                end
+                default: dst <= D_IDLE;
+            endcase
+            if (dma_run & tick)
+                pc_cnt <= (pc_cnt == c_len - 4'd1) ? 4'd0 : pc_cnt + 4'd1;
+
+            // ---------------------------------------------------------
+            // The vertical-blank flag and the NMI
+            // ---------------------------------------------------------
+            if (rd_cpu & (rn == 5'h10)) rdnmi <= 1'b0;
+            if (mclk_en) begin
+                vblank_q <= vblank;
+                nmi_due  <= vblank & ~vblank_q;
+                // Going up wins over a read in the same clock.
+                if (nmi_due) rdnmi <= 1'b1;
+                if (~vblank) rdnmi <= 1'b0;
+            end
+
+            // ---------------------------------------------------------
+            // The H/V timer
+            // ---------------------------------------------------------
+            if (rd_cpu & (rn == 5'h11)) timeup <= 1'b0;
+            if (wr_cpu & (rn == 5'h00) & (c_dout[5:4] == 2'd0)) timeup <= 1'b0;
+            if (mclk_en) begin
+                if (hv_hit) begin
+                    // The flag is set at the end of the master clock in
+                    // which this reaches one, and is seen in the next:
+                    // 14 after the match, or 10.
+                    irq_armed <= 1'b1;
+                    irq_dly   <= h_zero ? 4'd9 : 4'd13;
+                end else if (irq_armed) begin
+                    irq_dly <= irq_dly - 4'd1;
+                    if (irq_dly == 4'd1) begin
+                        irq_armed <= 1'b0;
+                        if (hv_mode != 2'd0) timeup <= 1'b1;
+                    end
+                end
+            end
+
+            // ---------------------------------------------------------
+            // Auto-joypad read
+            // ---------------------------------------------------------
+            if (mclk_en) begin
+                jtick <= jtick + 8'd1;
+                if (vblank & ~vblank_q) aj_armed <= 1'b1;
+                if (~vblank)            aj_armed <= 1'b0;
+
+                if (aj_armed & (jtick == 8'd0) & (lx_now >= 11'd130)) begin
+                    aj_armed <= 1'b0;
+                    if (joy_en) begin
+                        aj_busy  <= 1'b1;
+                        aj_latch <= 1'b1;
+                        aj_step  <= 6'd0;
+                    end
+                end else if (aj_busy & (jtick[6:0] == 7'd0)) begin
+                    aj_step <= aj_step + 6'd1;
+                    if (aj_step == 6'd0) begin
+                        aj_latch <= 1'b0;
+                    end else if (aj_step[0]) begin
+                        // An odd half period: the clock goes low.
+                        aj_clk_low <= 1'b1;
+                    end else begin
+                        // An even one: take the bit and let the clock rise.
+                        aj_clk_low <= 1'b0;
+                        joy1 <= {joy1[14:0], joy1_d[0]};
+                        joy3 <= {joy3[14:0], joy1_d[1]};
+                        joy2 <= {joy2[14:0], joy2_d[0]};
+                        joy4 <= {joy4[14:0], joy2_d[1]};
+                        if (aj_step == 6'd32) aj_busy <= 1'b0;
+                    end
+                end
+            end
+        end
+    end
+
+    assign open_bus    = mdr;
+    assign dbg_cycle   = acc_end;
+    assign dbg_sync    = acc_end & c_vda & c_vpa;
+    assign dbg_dma     = dma_run;
+    assign dbg_refresh = refresh;
+    assign dbg_waiting = c_waiting;
+    assign dbg_stopped = c_stopped;
+endmodule

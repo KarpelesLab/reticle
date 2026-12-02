@@ -6,11 +6,14 @@ is. This file is the **plan** and the **interface between the packages**:
 what the console divides into, what each piece promises the others, the
 order to build them in, and how each will be shown to be right.
 
-Three pieces exist: [`ip/cpu/w65c816`](../ip/cpu/w65c816), the processor;
+Five pieces exist: [`ip/cpu/w65c816`](../ip/cpu/w65c816), the processor;
+[`ip/cpu/cpu5a22`](../ip/cpu/cpu5a22), the chip around it, with the
+skeleton of the board in [`examples/snes`](../examples/snes);
+[`ip/video/ppu5c77`](../ip/video/ppu5c77), the picture unit, in part;
 [`ip/cpu/spc700`](../ip/cpu/spc700), the sound module's processor; and
 [`ip/audio/snes_apu`](../ip/audio/snes_apu), the sound module around it,
-without its DSP. Everything else on this page is a plan, and is written in the future
-tense on purpose.
+without its DSP. §2 says what state each is in. Everything else on this
+page is a plan, and is written in the future tense on purpose.
 
 ```text
                  ┌──────────────────────── examples/snes: the board ───────────────────────┐
@@ -76,7 +79,8 @@ opcode table is not, and the plan has to say what stands in for each:
   `examples/snes/sw/ipl.s` and assembled by the tests, as the NES demo
   is. A user who owns the original may supply it as a file instead
   through a parameter naming a hex file; the default build never needs
-  it. *Which of the two is the default is an open decision (§9).*
+  it. *Decided, 2 December 2026 (§9): the loader written here is the
+  default, and the original is an optional file the user supplies.*
 - **The lockout chip (CIC).** The console and every cartridge carry a
   pair of microcontrollers that hold the console in reset unless they
   agree. Its program is copyrighted, it does nothing a game can observe,
@@ -92,12 +96,12 @@ opcode table is not, and the plan has to say what stands in for each:
 | Package | Where | What it is | State |
 |---------|-------|-----------|-------|
 | `w65c816` | `ip/cpu/` | the WDC 65C816 processor core | **built, measured** (§6.1) |
-| `cpu5a22` | `ip/cpu/` | the rest of the Ricoh 5A22: clock stretching, multiply and divide, the H/V timers and NMI, auto-joypad read, DMA and HDMA, the `$42xx` / `$43xx` registers. Instantiates `w65c816` | planned |
+| `cpu5a22` | `ip/cpu/` | the rest of the Ricoh 5A22: clock stretching, multiply and divide, the H/V timers and NMI, auto-joypad read, DMA and HDMA, the `$42xx` / `$43xx` registers. Instantiates `w65c816` | **built except HDMA; held to a reading, not measured** (§3.2, §6.5) |
 | `ppu5c77` | `ip/video/` | the function of both picture chips (5C77 and 5C78): VRAM, OAM and CGRAM access, backgrounds in modes 0–7, sprites, windows, colour math, mode 7, hi-res and interlace | **in progress**: the register port, the counters, modes 0 and 1, sprites, windows and colour math are built and held to a model (§6.2); modes 2 to 7, mosaic, hi-res and interlace are not |
 | `spc700` | `ip/cpu/` | the Sony SPC700 processor core alone | **built, measured** (§6.3) |
 | `sdsp` | `ip/audio/` | the S-DSP: eight voices, BRR decoding, envelopes, Gaussian interpolation, echo, noise, pitch modulation | planned |
 | `snes_apu` | `ip/audio/` | the audio module: `spc700`, `sdsp`, 64 KiB of RAM, three timers, the four ports, the boot ROM slot | **built without the DSP**; held to this page's reading by `tests/ip_snes_apu.rs`, measured against nothing (§6.4) |
-| the board | `examples/snes/` | work RAM, the address decoder, the cartridge (LoROM / HiROM, SRAM), controllers, the frame buffer and video output, audio output | planned |
+| the board | `examples/snes/` | work RAM, the address decoder, the cartridge (LoROM / HiROM, SRAM), controllers, the frame buffer and video output, audio output | **a skeleton**: `cpu5a22`, work RAM, a LoROM image in block RAM, two controllers, a test serial port; the picture unit's and the sound module's ports brought out and not yet filled |
 
 The names follow the library's habit of naming a block after the part
 (`mos6502`, `ppu2c02`, `z80`). `ppu5c77` is one package for two chips
@@ -147,10 +151,27 @@ decides in an instruction's last cycle; the part samples a cycle
 earlier [WDC]. Until a test ROM measures it, `cpu5a22` owns the question
 of when `nmi` and `irq` are presented, and should expect to delay them.
 
+*What `cpu5a22` does about it*: [ANO] says the same thing of the 5A22 —
+"the actual check occurs just before the final CPU cycle of the
+instruction" — so both lines reach the core one processor cycle late:
+what it sees during a cycle is what stood when the cycle before ended.
+That is a reading built in, and still not measured.
+
+**`rdy` is not used.** This section's last line of §3.2 used to say
+"`rdy` is how DMA takes the bus". `cpu5a22` ties `rdy` high and stops
+the core for a DMA the way it stretches a cycle, by not giving `ce`;
+one mechanism was enough, and `rdy` is measured only by the core's own
+stall test.
+
 ### 3.2 `cpu5a22` ⇄ the board: bus A
 
 `cpu5a22` re-exports the processor bus with the cycle length applied,
 plus what the chip adds:
+
+**State: built, except HDMA** — [`ip/cpu/cpu5a22`](../ip/cpu/cpu5a22).
+This section was **re-read** against [FS], [SDW] and [ANO] on
+2 December 2026 while that was written; the corrections are marked.
+Re-read is not measured.
 
 ```text
 clk, rst_n
@@ -160,12 +181,55 @@ a_rd, a_wr          out   strobes: high in the last system clock of an access
 a_valid             out   the cycle is an access, not internal
 hblank, vblank      in    from ppu5c77, with the H and V counters
 h[8:0], v[8:0]      in
-joy_clk, joy_latch  out   the two controller ports' serial lines
+joy_latch           out   the controllers' latch line, both ports
+joy1_clk, joy2_clk  out   one clock line per port
 joy1_d[1:0], joy2_d[1:0]  in
+io_out[7:0], io_in[7:0]   the programmable I/O port, $4201 and $4213
+irq_ext             in    the cartridge's interrupt line, active high
+open_bus[7:0]       out   the last byte on the data bus
+b_addr … b_valid          bus B, §3.3
+dbg_cycle, dbg_sync, dbg_dma, dbg_refresh, dbg_waiting, dbg_stopped   out
 ```
 
 The processor's `irq` and `nmi` do not appear: the chip raises them
 itself, from its timers and from the vertical blank.
+
+What building it **added to or changed in this contract**:
+
+- **`joy_clk` became `joy1_clk` and `joy2_clk`.** Reading `$4016` clocks
+  port 1 and reading `$4017` clocks port 2 [FS "Controllers I/O Ports -
+  Manual Reading"]; one wire could not say which.
+- **The controller lines are logical, not the pins' levels**: `joy_latch`
+  high loads a pad's shift register, a *rising* edge of `joyN_clk` asks
+  for the next bit, and `joyN_d` is 1 for a pressed button. On the part
+  the data pins are low for pressed; a board with real ports inverts.
+- **`io_out`, `io_in`** — `$4201` and `$4213`. Bit 7 of `io_out` is the
+  `wrio7` that §3.4 asks for.
+- **`irq_ext`**, because [ANO] has `$4211`'s line ORed with the
+  cartridge's.
+- **`open_bus`**, so that a board (and the picture unit's `b_oe`) can
+  answer an unmapped read with what the part would.
+- **When the strobe is, exactly.** `a_rd` / `a_wr` are high for the one
+  system clock in which the access's last `mclk_en` is high, and `a_din`
+  is taken at the edge that ends it. The core is advanced one system
+  clock *after* that, from a register, so **`a_addr` changes one system
+  clock after a strobe**, not with it. Every cycle is still its exact
+  length from strobe to strobe. A memory read on a clock edge has at
+  least six master clocks of stable address before the strobe.
+- **`a_rd` / `a_wr` strobe for every access**, the chip's own registers
+  and bus B included; a board decodes the address.
+
+**The refresh pause** — *this section did not mention it, and the
+milestone of step 2 cannot be met without it.* The part stops its
+processor clock for 40 master clocks in the middle of every line, to
+refresh the work RAM [ANO "Clocks & Refresh", FS "CPU Clock Notes"]:
+1324 of a line's 1364 master clocks are the processor's. `cpu5a22`
+pauses for master clocks 536–575 of each line, counted from the clock
+in which `h` is first seen at zero; the cycle under way is 40 clocks
+longer. [ANO] has the pause start at 538 on the first line after reset
+and then move by multiples of eight to stay near 536. That drift is not
+modelled. Whether a DMA pauses too is in none of the three documents;
+here it does.
 
 **Cycle length** [ANO `timing.txt`, SDW "Memory map"], in master clocks:
 
@@ -181,10 +245,16 @@ itself, from its timers and from the vertical blank.
 | `$7E–$7F` (work RAM) | 8 |
 | `$80–$FF` where the same range of `$00–$7D` is ROM | 8, or 6 once `$420D` bit 0 selects fast ROM |
 
+*Re-read against [FS "CPU Clock Cycles"] and [SDW "Timing"]: the table
+is right.* One row's wording was loose: the fast region is `$80–$BF`:
+`$8000–$FFFF` and all of `$C0–$FF` [FS "SNES Memory Control"], whatever
+the cartridge puts there; the lower half of `$80–$BF` is the system
+area again and is timed like `$00–$3F`'s.
+
 `cpu5a22` implements this by **withholding `ce`**: it counts master
 clocks after an access begins and raises `ce` for one system clock when
-the count for that address is reached. `rdy` is how DMA takes the bus:
-low for as long as a transfer runs.
+the count for that address is reached. ~~`rdy` is how DMA takes the bus:
+low for as long as a transfer runs.~~ A DMA withholds `ce` too (§3.1).
 
 **Inside the chip** [FS "CPU registers", ANO `regs.txt`]: `$4200`
 interrupt enables; `$4201` the programmable I/O port; `$4202–$4206`
@@ -196,14 +266,60 @@ H and V timer compare values; `$420B` DMA enable, `$420C` HDMA enable;
 `$4212` blanking and auto-joypad status; `$4218–$421F` the auto-joypad
 results; `$43x0–$43xA` eight DMA channels.
 
+What the re-reading settled about those registers, each built as
+stated and none measured:
+
+- **Multiply** [SDW "Multiplication"]: the product is built one bit of
+  `$4202` per processor cycle, least significant first — which is what
+  the documented rule "if the top *n* bits of `$4202` are zero the
+  result is ready *n* cycles sooner" implies — and a program that reads
+  with `lda absolute` needs five cycles between the write and that
+  instruction. A multiplication also loads the quotient register with
+  the byte written to `$4203` [FS, SDW]. **Divide**: sixteen cycles,
+  thirteen before an `lda absolute`; a divisor of zero gives `$FFFF`
+  and the dividend. What a read *during* either sees is known here only
+  as far as that rule goes.
+- **The NMI flag** in `$4210` goes up at H = 0.5 of the first line of
+  vertical blank — two master clocks in — and down at the end of the
+  blank or when read [FS "PPU Interrupts"]. The NMI itself is the
+  rising edge of *flag AND enable*, so enabling with the flag up raises
+  another [FS, SDW].
+- **The timer flag** in `$4211` goes up `14 + 4 × HTIME` master clocks
+  into the line, or 10 when HTIME is zero or the mode ignores it [ANO];
+  cleared by a read and by writing mode 0.
+- **Auto-joypad read** begins between dots 32.5 and 95.5 of the first
+  line of vertical blank, at a multiple of 256 master clocks, and lasts
+  4224 [ANO]; `$4016` bit 0 must be low for it to work [SDW].
+
 **DMA** [FS, ANO]: eight channels, each a control byte (direction, fixed
 or stepping A address, one of eight transfer patterns over one to four
 B registers), a B address, a 24-bit A address and a 16-bit count. A
 general transfer stops the processor, costs 8 master clocks per byte
 plus 8 per channel plus a start-up alignment, and runs channels in
-order. **HDMA** runs the same channels from a table, one entry per
+order.
+
+> **Corrected.** "Plus a start-up alignment" was a third of it. [ANO
+> "DMA"]: after the write to `$420B` the processor gets **one more
+> cycle**; then the transfer waits one to eight master clocks for the
+> count since reset to be a multiple of eight; then **eight for the
+> whole transfer**, eight per channel and eight per byte; then it waits
+> again, for a whole number of *processor* cycles — of the length of the
+> cycle about to run — to have passed since the processor stopped, and
+> that wait is never zero. `cpu5a22` does exactly that, and
+> `tests/snes.rs` holds it to the arithmetic. One channel and six bytes
+> stop the processor for 112 master clocks where "8 per byte plus 8 per
+> channel" says 56.
+
+Also from the re-reading: the A address steps inside its bank; a count
+of zero is 65536; a transfer cannot reach `$2100–$21FF` or
+`$4000–$43FF` on the A side and reads `$FF` there [FS "Open Bus for
+DMA"] (that section says `$4210–$421F` can be read by a transfer;
+`cpu5a22` does not let it).
+
+**HDMA** runs the same channels from a table, one entry per
 scanline, in the horizontal blanking of each visible line, with a
 direct and an indirect table form and a repeat flag in the line count.
+**Not built**: `cpu5a22` ignores `$420C`, and `$43x8–$43xA` are storage.
 
 ### 3.3 Bus B: `$2100–$21FF`
 
@@ -215,7 +331,23 @@ written — which is the reason it is a separate bus at all.
 
 ```text
 b_addr[7:0], b_dout[7:0], b_din[7:0], b_rd, b_wr
+b_valid             out   this cycle, or this DMA byte, is on bus B
 ```
+
+As `cpu5a22` drives it (names from its side: `b_dout` is what it
+writes). A processor access to `$2100–$21FF` of banks `$00–$3F` and
+`$80–$BF` strobes `b_rd` or `b_wr` in the same system clock as `a_rd`
+or `a_wr`, and `b_din` is taken at the edge that ends the strobe, so a
+register's read data must be a function of `b_addr` — which is what
+§3.4 promises. `b_valid` was **added**: it is high for the whole of
+such a cycle, so that a board can steer a memory's address (work RAM
+behind `$2180`) before the strobe arrives.
+
+"Driven *together with* bus A" is nearly right. In a DMA byte's eight
+master clocks `cpu5a22` strobes the **source** bus in the seventh and
+the **destination** in the eighth, with the byte in a register between
+them. Strobes on one bus are never closer than eight master clocks.
+The part has one data bus and no register; no program can tell.
 
 ### 3.4 `ppu5c77`
 
@@ -628,8 +760,8 @@ What the console needs [FS], before any frame buffer:
 | Basys 3 | XC7A35T | 50 × 36 Kbit = 225 KiB | 20.8 k LUT6 | **No** for the console: 31 KiB short before a ROM, and no external RAM on the board. Yes for milestones 1–3 of §7 with a cut-down work RAM |
 | XC7A100T-FGG484 board | XC7A100T + W9825G6KH | 135 × 36 Kbit = 607 KiB, **plus 32 MiB SDRAM** | 63.4 k LUT6 | **Yes, and the only one.** The three RAMs on block RAM (256 KiB), a frame buffer (105 KiB), and the cartridge ROM in SDRAM |
 
-So **the proposed target is the XC7A100T-FGG484 with its SDRAM**
-(§9 asks the owner to confirm). The split:
+So **the target is the XC7A100T-FGG484 with its SDRAM** (confirmed by
+the owner, §9). The split:
 
 - **Block RAM**: work RAM, VRAM, sound RAM, the frame buffer. All are
   read under timing the console dictates — VRAM several times a dot —
@@ -670,6 +802,7 @@ itself carries small sets written for this repository.
 |-------|-------|---------|-------|
 | `w65c816` | [SingleStepTests/65816](https://github.com/SingleStepTests/65816): 10 000 cases per opcode per mode, each with every bus cycle | MIT (*checked*: the repository's `LICENCE`) | **run: 5 080 400 of 5 080 400 pass** |
 | `spc700` | [SingleStepTests/spc700](https://github.com/SingleStepTests/spc700): 1 000 cases per opcode, each with every cycle | MIT (*checked*: the repository's `LICENSE`, read on 2 December 2026) | **run: 256 000 of 256 000 pass** (§6.3) |
+| `cpu5a22` | programs written here, against a model of the documents in [`tests/snes.rs`](../tests/snes.rs) | — | **run** (§6.5): a reading held, not a measurement |
 | `cpu5a22`, `ppu5c77` | Peter Lemon's `PeterLemon/SNES` test ROMs: processor instruction tests, PPU feature demos per mode, with source | **no licence file** (*checked*: GitHub reports none). They may be fetched and run; nothing derived from them may be committed, and that includes expected-output images | planned |
 | `cpu5a22` timing | `gilyon/snes-tests` (processor and SPC instruction tests that report on screen) | MIT (*checked* through GitHub's licence field) | planned |
 | `cpu5a22`, `ppu5c77` timing | `undisbeliever/snes-test-roms`: HDMA, IRQ and auto-joypad timing, with source | zlib (*checked* through GitHub's licence field) | planned |
@@ -809,6 +942,33 @@ outputs' changes.
 - The timers are held to rates and to the zero-means-256 rule as
   §3.5 states them, which is a quotation; their phase is not asserted.
 
+### 6.5 `cpu5a22`: what was checked, and it is not a measurement
+
+[`tests/snes.rs`](../tests/snes.rs) runs programs written for it on
+`examples/snes` in the compiled simulator, one master clock per step,
+with a raster and two register files standing in for the picture unit
+and the sound module.
+
+- **Every bus cycle from reset to `STP`** of the program that prints a
+  line — 750 cycles, 5756 master clocks — ends on the master clock a
+  model in the test predicts from the address, `vda`, `vpa`, `$420D` and
+  the refresh pause. All eleven rows of the speed table are reached.
+- Products, quotients, the documented waits, an early read; the NMI
+  flag's master clock and its three ways down; the timer flag's master
+  clock in each mode; the automatic controller read's 4224 clocks and
+  its bits; five DMA transfers with every strobe's clock, address and
+  byte and the clocks each stopped the processor for.
+- **Thirty-seven deliberate faults**, each one line of the RTL made wrong,
+  each failing the test named for it — and one that fails nothing,
+  kept as a test so that it is known.
+
+**What that is.** The model is a second statement of the same reading
+of [FS], [SDW] and [ANO] that the RTL is a first statement of. It
+catches the RTL departing from the reading. It cannot catch the reading
+being wrong, and §6.2's sentence stands: the timing of this chip is
+measured only when a timing test ROM reports on the picture unit's
+screen. `ip/cpu/cpu5a22/README.md` lists what is quoted and unmeasured.
+
 ## 7. The order to build in
 
 Each step ends in something a test asserts. Sizes are guesses and are
@@ -817,10 +977,10 @@ marked as such.
 | # | Step | The milestone a test asserts |
 |---|------|------------------------------|
 | 1 | `w65c816` | **done**: the vectors, §6.1 |
-| 2 | `cpu5a22` without DMA: clock stretching, multiply/divide, the map decoder; a board with work RAM and a ROM in block RAM, and a UART on a spare register | a program written here prints a line over the serial wire in simulation — `tests/mos6502_computer.rs` again — and the count of master clocks it took is the one the speed table predicts, cycle for cycle |
-| 3 | The same on a part: `w65c816` + monitor on the Cynthion or the Basys 3 | the first hardware milestone, and the only one the small boards can host. *Owner's decision whether it is wanted* |
+| 2 | `cpu5a22` without DMA: clock stretching, multiply/divide, the map decoder; a board with work RAM and a ROM in block RAM, and a UART on a spare register | **done** (§6.5): a program written here prints a line over the serial wire in simulation — `tests/mos6502_computer.rs` again — and the count of master clocks it took is the one the speed table predicts, cycle for cycle |
+| 3 | The same on a part: `w65c816` + monitor on the Cynthion or the Basys 3 | **skipped** — the owner's decision, §9 |
 | 4 | `ppu5c77`: registers, VRAM/CGRAM ports, mode 0/1 backgrounds, the frame buffer | a frame hashed off the video port equals the frame a model in the test computes; then the processor test ROMs can report. **The unit's half is done** (lines hashed off the pixel port equal the model's, `tests/ip_ppu5c77.rs`); the frame buffer is the board's and is not |
-| 5 | NMI, the H/V timers, auto-joypad, general DMA | the timing test ROMs' own pass screens, read from the frame by the test |
+| 5 | NMI, the H/V timers, auto-joypad, general DMA | **built, and held to the documents by programs written here** (§6.5). The milestone itself — the timing test ROMs' own pass screens, read from the frame by the test — waits for step 4's picture |
 | 6 | Sprites, main/sub screen, colour math, windows | model against RTL, per feature. **Done**, in that sense and no other: `tests/ip_ppu5c77.rs` |
 | 7 | HDMA | the HDMA timing ROMs; a gradient written here |
 | 8 | `spc700` | **done**: the SingleStepTests vectors, §6.3 |
@@ -842,22 +1002,36 @@ mouse, no Super Scope — two standard controllers; no open-bus
 behaviour until a test needs it; PAL only as a parameter that changes
 line counts, not as a tested configuration.
 
-## 9. Decisions the owner has to make
+## 9. Decisions the owner has made
+
+Taken on **2 December 2026**. The questions are kept as they were asked.
 
 1. **The target board.** §5 says only the XC7A100T-FGG484 with its
    SDRAM can hold the console. Confirm it, or name another with external
    memory. That choice fixes the system clock (§4).
+   **Decided: the XC7A100T-FGG484 with the W9825G6KH SDRAM** (the
+   "rui30" board), built with `--device xc7a100t-fgg484 --speed-grade
+   2`. The console core stays board-neutral — a pixel stream out,
+   sixteen-bit stereo samples out, controller state in as plain wires —
+   and the board top with the display lives in another repository.
 2. **The boot ROM** (§1, §3.7): the loader written here as the default
    with the original as an optional user-supplied file — the proposal —
    or the user-supplied file required and no loader shipped.
+   **Decided: the proposal.** The loader written here is the default;
+   the original is an optional file the user supplies.
 3. **Enhancement chips**: all out of scope — the proposal — or one
    named as a later goal. A DSP-1 needs its program supplied by the
    user whichever way that goes.
+   **Decided: none.**
 4. **Whether step 3 is wanted**: a hardware milestone on a small board
    that the finished console cannot use.
+   **Decided: no.** Step 3 is skipped.
 5. **What an oracle for the picture is** (§6.2). Without frames from a
    real console the picture unit is proved against this repository's
    reading only. If a console and a capture device exist, that changes
    what milestone 4 can claim.
+   *Still open.*
 6. **Unlicensed test ROMs** (`PeterLemon/SNES`): fetch-and-run only, as
    proposed, or not used at all.
+   **Decided: fetch-and-run only.** Never committed, and nothing
+   derived from them either.
