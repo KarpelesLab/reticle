@@ -528,8 +528,10 @@ it** — `reciprocal` reads all sixty-four at four places each, but the
 fault test breaks one; anything
 outside what is built, which the corpus leaves out on purpose; SHADE on a primitive without it; and the real
 `n64_rdram`, whose port is modelled in the test from its description.
-The ninth bits are written to a port whose other end does not store
-them yet. Nothing has run on a part.
+The ninth bits are written to a port whose other end now stores them
+(`n64_rdram`'s `NINTH_WR`; the console's rectangle test compares them
+with the executor's), which this package's own tests do not reach.
+Nothing has run on a part.
 
 ## What each rule is held to
 

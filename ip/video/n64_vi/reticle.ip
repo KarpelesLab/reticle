@@ -29,6 +29,7 @@ port cmd_valid out
 port cmd_ready in
 port cmd_addr out 22
 port cmd_len out 4
+port cmd_nine out
 port rd_valid in
 port rd_data in 18
 port rd_last in

@@ -46,13 +46,35 @@
 //   code which skips RDRAM initialisation when RI_SELECT is non-zero
 //   finds what the boot stub left there.
 //
-// What it does not do
-//   The ninth bit. A word on the port is 18 bits; bits 17:16 are the
-//   ninth bits of its two bytes, which only the RDP and the VI's filter
-//   use. NOTHING STORES THEM YET: they read as zero and a write of them
-//   is dropped. The SDRAM region for them is reserved (README.md), and
-//   they are to be built with the first client that needs them.
+//   The ninth bits. A word on the port is 18 bits; bits 17:16 are the
+//   ninth bits of its two bytes, bit 17 the byte at the lower address,
+//   which only the RDP and the VI may see. They are stored in the SDRAM
+//   too, in a region of their own that begins at NINTH_BASE: one byte
+//   of SDRAM for each word of RDRAM, so that the SDRAM's byte enables
+//   address one word's two bits and nothing is read before it is
+//   written. RDRAM's word `a` has its two in SDRAM word NINTH_BASE +
+//   (a >> 1), in the byte at bits 15:8 when `a` is even and at bits 7:0
+//   when it is odd, and in bits 1:0 of that byte.
 //
+//   Two parameters say whose they are, a bit a port. A port in
+//   NINTH_WR writes them: its beats' two bits and enables are kept
+//   beside the data as it goes down, and a second write, to the ninth
+//   region, follows the first inside the same transaction. A port in
+//   NINTH_RD reads them: the ninth region is read first, then the data,
+//   and each word goes up with its two bits. Either costs the port a
+//   second SDRAM command for every one of its own, so such a port says
+//   with each command whether it wants them, on `cmd_nine`: low, and
+//   that transaction is an ordinary one — a write leaves the ninth
+//   bits, a read returns zeros for them. A port in neither
+//   reads zeros there and its writes leave the stored bits as they
+//   were — which is a choice: what a console does to a word's ninth
+//   bits when the processor writes the word was not read anywhere.
+//
+//   A write that enables one byte of a word writes both of the word's
+//   ninth bits, the enabled byte's as given and the other's as zero:
+//   the unit the SDRAM can address is the pair.
+//
+// What it does not do
 //   No reordering, no overlap: a second client waits for the whole of
 //   the first one's transaction, including the SDRAM's latency. That is
 //   correct and slow, and is the first thing to change when speed
@@ -69,6 +91,12 @@ module n64_rdram #(
     // Where RDRAM's word 0 is in the SDRAM. A multiple of 512, so that a
     // burst inside one of the console's rows is inside one SDRAM row.
     parameter [23:0] SDRAM_BASE = 24'h000000,
+    // Which ports write the ninth bits and which read them: bit `p` is
+    // port `p`. And where the ninth bits' region begins in the SDRAM, a
+    // multiple of 512 as well; it is half of RDRAM's size in words.
+    parameter NINTH_WR    = 0,
+    parameter NINTH_RD    = 0,
+    parameter [23:0] NINTH_BASE = 24'h400000,
     // The packed ports' widths, for the manifest.
     parameter ADDR_BITS   = NPORTS * 22,
     parameter LEN_BITS    = NPORTS * 4,
@@ -84,6 +112,10 @@ module n64_rdram #(
     input  wire [NPORTS-1:0]    cmd_we,
     input  wire [ADDR_BITS-1:0] cmd_addr,
     input  wire [LEN_BITS-1:0]  cmd_len,
+    // With the command, for a port NINTH_WR or NINTH_RD names: this
+    // transaction has the ninth bits. A port that always wants them
+    // ties its bit high; for any other port it is not looked at.
+    input  wire [NPORTS-1:0]    cmd_nine,
     input  wire [NPORTS-1:0]    wr_valid,
     output wire [NPORTS-1:0]    wr_ready,
     input  wire [DATA_BITS-1:0] wr_data,
@@ -120,15 +152,18 @@ module n64_rdram #(
 );
     localparam PW = (NPORTS <= 2) ? 1 : $clog2(NPORTS);
 
-    localparam [2:0] S_IDLE  = 3'd0,   // nobody granted
-                     S_GRANT = 3'd1,   // cmd_ready is up for one cycle
-                     S_CMD   = 3'd2,   // the command, to the SDRAM
-                     S_WR    = 3'd3,   // write beats, passed down
-                     S_RD    = 3'd4,   // read words, passed up
-                     S_SINK  = 3'd5,   // write beats nobody stores
-                     S_ZERO  = 3'd6;   // read words nobody holds
+    localparam [3:0] S_IDLE  = 4'd0,   // nobody granted
+                     S_GRANT = 4'd1,   // cmd_ready is up for one cycle
+                     S_CMD   = 4'd2,   // the command, to the SDRAM
+                     S_WR    = 4'd3,   // write beats, passed down
+                     S_RD    = 4'd4,   // read words, passed up
+                     S_SINK  = 4'd5,   // write beats nobody stores
+                     S_ZERO  = 4'd6,   // read words nobody holds
+                     S_NCMD  = 4'd7,   // the ninth region's command
+                     S_NWR   = 4'd8,   // the ninth bits, written
+                     S_NRD   = 4'd9;   // the ninth bits, read
 
-    reg  [2:0]        state;
+    reg  [3:0]        state;
     reg  [PW-1:0]     who;        // the granted port
     reg  [NPORTS-1:0] grant;      // the same, one-hot: cmd_ready
     reg               c_we;
@@ -137,6 +172,26 @@ module n64_rdram #(
     reg  [3:0]        left;       // beats still to go, minus one
     reg               err_ack;    // RI_ERROR bit 0
     reg               err_over;   // RI_ERROR bit 2
+
+    // The ninth bits of the transaction in flight, a pair for each of
+    // its words, by the word's place in the ninth region's burst: entry
+    // 0 is the even word of that burst's first SDRAM word. A burst of
+    // sixteen that begins at an odd word spans nine SDRAM words there,
+    // which is eighteen entries.
+    wire [NPORTS-1:0] ninth_wr = NINTH_WR;
+    wire [NPORTS-1:0] ninth_rd = NINTH_RD;
+    reg               c_nw;       // this write stores ninth bits
+    reg               c_nr;       // this read fetches them
+    reg  [17:0]       n_hi;       // the byte at the lower address
+    reg  [17:0]       n_lo;
+    reg  [17:0]       n_en;       // a write: the word is written at all
+    reg  [4:0]        n_wp;       // the next entry filled
+    reg  [4:0]        n_rp;       // the next entry used
+    wire [17:0]       u_hi   = n_hi >> n_rp;
+    wire [17:0]       u_lo   = n_lo >> n_rp;
+    wire [17:0]       u_en   = n_en >> n_rp;
+    wire [4:0]        n_span = {1'b0, c_len} + {4'd0, c_addr[0]};
+    wire [3:0]        n_len  = n_span[4:1];
 
     // The highest-priority port that is asking.
     reg  [PW-1:0]     pick;
@@ -161,19 +216,24 @@ module n64_rdram #(
     wire        g_wr_valid = wr_valid[who];
     wire [15:0] g_wr_data  = wr_data[who * 18 +: 16];
     wire [1:0]  g_wr_be    = wr_be[who * 2 +: 2];
+    wire [1:0]  g_wr_nine  = wr_data[who * 18 + 16 +: 2];
 
     // Without the Expansion Pak the upper 4 MiB answer nothing.
     wire        absent     = (EXPANSION == 0) && g_addr[21];
 
     assign cmd_ready   = grant;
 
-    assign m_cmd_valid = (state == S_CMD);
+    wire        ninth      = (state == S_NCMD) || (state == S_NWR);
+    assign m_cmd_valid = (state == S_CMD) || (state == S_NCMD);
     assign m_cmd_we    = c_we;
-    assign m_cmd_addr  = SDRAM_BASE + {2'b00, c_addr};
-    assign m_cmd_len   = c_len;
-    assign m_wr_valid  = (state == S_WR) && g_wr_valid;
-    assign m_wr_data   = g_wr_data;
-    assign m_wr_be     = g_wr_be;
+    assign m_cmd_addr  = ninth ? NINTH_BASE + {3'b000, c_addr[21:1]}
+                               : SDRAM_BASE + {2'b00, c_addr};
+    assign m_cmd_len   = ninth ? n_len : c_len;
+    assign m_wr_valid  = (state == S_NWR) || ((state == S_WR) && g_wr_valid);
+    assign m_wr_data   = ninth ? {6'd0, u_hi[0], u_lo[0], 6'd0, u_hi[1], u_lo[1]}
+                               : g_wr_data;
+    assign m_wr_be     = ninth ? {u_en[0], u_en[1]}
+                               : g_wr_be;
 
     wire wr_take = (state == S_WR) ? m_wr_ready : (state == S_SINK);
     wire rd_give = (state == S_RD) ? m_rd_valid : (state == S_ZERO);
@@ -186,15 +246,24 @@ module n64_rdram #(
             assign wr_ready[p] = mine && wr_take;
             assign rd_valid[p] = mine && rd_give;
             assign rd_last[p]  = mine && rd_give && rd_end;
-            // The ninth bits are not stored: they read as zero.
+            // The ninth bits go up with the word to a port that reads
+            // them, and are zero to every other.
             assign rd_data[p * 18 +: 18] =
-                (state == S_RD) ? {2'b00, m_rd_data} : 18'd0;
+                (state == S_RD) ? {c_nr ? {u_hi[0], u_lo[0]} : 2'b00, m_rd_data} : 18'd0;
         end
     endgenerate
 
-    reg set_ack;
+    reg     set_ack;
+    integer k;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            c_nw    <= 1'b0;
+            c_nr    <= 1'b0;
+            n_hi    <= 18'd0;
+            n_lo    <= 18'd0;
+            n_en    <= 18'd0;
+            n_wp    <= 5'd0;
+            n_rp    <= 5'd0;
             state   <= S_IDLE;
             who     <= {PW{1'b0}};
             grant   <= {NPORTS{1'b0}};
@@ -220,11 +289,23 @@ module n64_rdram #(
                         c_addr <= g_addr;
                         c_len  <= g_len;
                         left   <= g_len;
+                        // A write fills an entry a beat from where its
+                        // first word is and the ninth region's write
+                        // uses two a beat from the start; a read is the
+                        // other way round.
+                        c_nw   <= 1'b0;
+                        c_nr   <= 1'b0;
+                        n_en   <= 18'd0;
+                        n_wp   <= g_we ? {4'd0, g_addr[0]} : 5'd0;
+                        n_rp   <= g_we ? 5'd0 : {4'd0, g_addr[0]};
                         if (absent) begin
                             set_ack <= 1'b1;
                             state   <= g_we ? S_SINK : S_ZERO;
                         end else begin
-                            state   <= S_CMD;
+                            c_nw    <= g_we && ninth_wr[who] && cmd_nine[who];
+                            c_nr    <= !g_we && ninth_rd[who] && cmd_nine[who];
+                            state   <= (!g_we && ninth_rd[who] && cmd_nine[who])
+                                       ? S_NCMD : S_CMD;
                         end
                     end else begin
                         state <= S_IDLE;
@@ -238,7 +319,43 @@ module n64_rdram #(
                     if (g_wr_valid && m_wr_ready) begin
                         left <= left - 4'd1;
                         if (left == 4'd0)
+                            state <= c_nw ? S_NCMD : S_IDLE;
+                        for (k = 0; k < 18; k = k + 1) begin
+                            if (n_wp == k) begin
+                                n_en[k] <= g_wr_be[1] | g_wr_be[0];
+                                n_hi[k] <= g_wr_nine[1] & g_wr_be[1];
+                                n_lo[k] <= g_wr_nine[0] & g_wr_be[0];
+                            end
+                        end
+                        n_wp <= n_wp + 5'd1;
+                    end
+                end
+                S_NCMD: begin
+                    left <= n_len;
+                    if (m_cmd_ready)
+                        state <= c_we ? S_NWR : S_NRD;
+                end
+                S_NWR: begin
+                    if (m_wr_ready) begin
+                        left <= left - 4'd1;
+                        n_rp <= n_rp + 5'd2;
+                        if (left == 4'd0)
                             state <= S_IDLE;
+                    end
+                end
+                S_NRD: begin
+                    if (m_rd_valid) begin
+                        for (k = 0; k < 18; k = k + 2) begin
+                            if (n_wp == k) begin
+                                n_hi[k]     <= m_rd_data[9];
+                                n_lo[k]     <= m_rd_data[8];
+                                n_hi[k + 1] <= m_rd_data[1];
+                                n_lo[k + 1] <= m_rd_data[0];
+                            end
+                        end
+                        n_wp <= n_wp + 5'd2;
+                        if (m_rd_last)
+                            state <= S_CMD;
                     end
                 end
                 S_SINK: begin
@@ -249,6 +366,8 @@ module n64_rdram #(
                     end
                 end
                 S_RD: begin
+                    if (m_rd_valid)
+                        n_rp <= n_rp + 5'd1;
                     if (m_rd_valid && m_rd_last)
                         state <= S_IDLE;
                 end

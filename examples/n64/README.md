@@ -90,11 +90,12 @@ README says exactly. It is on both of its register ports — the
 processor's at `0410_0000` and the RSP's COP0 8 to 15 — fetches its
 list from RDRAM and writes its pixels there on `n64_rdram`'s third
 port, raises the DP interrupt into `n64_mi`, and has it cleared by
-MI_MODE's bit 11. **Its ninth bits go nowhere**: it writes them on bits
-17 and 16 of its port and `n64_rdram` stores sixteen, so coverage, which
-is what those bits carry in a 16-bit image, is lost, and a program that
-reads it back through the RDP or a VI that filtered by it would see
-zeros. `RDP` 0 leaves it out.
+MI_MODE's bit 11. **Its ninth bits are stored**: it writes them on bits
+17 and 16 of its port and `n64_rdram` keeps them, a byte of SDRAM for
+each word, where the RDP's port and the VI's read them back and nobody
+else's does. (This said they went nowhere, and until `n64_rdram` had
+its two parameters they did.) Nothing reads them yet: the RDP's image
+read and the VI's filter are not built. `RDP` 0 leaves it out.
 
 **The stub.** The RDP's span registers at `0420_0000` are answered by a
 stub so that a program which touches them does not hang: every word
@@ -145,7 +146,7 @@ sixteen-bit words of the SDRAM's own address:
 | Words | Size | What |
 |---|---|---|
 | `00_0000`–`3F_FFFF` | 8 MiB | RDRAM |
-| `40_0000`–`5F_FFFF` | 4 MiB | reserved for RDRAM's ninth bits; **nothing uses it yet** |
+| `40_0000`–`5F_FFFF` | 4 MiB | RDRAM's ninth bits, a byte for each sixteen-bit word of RDRAM: word `a`'s two in SDRAM word `40_0000 + (a >> 1)`, bits 9:8 for an even `a` and 1:0 for an odd one |
 | `60_0000`–`FF_FDFF` | 20 MiB less 1 KiB | the cartridge's ROM image, its offset 0 at word `60_0000` |
 | `FF_FE00`–`FF_FFFF` | 1 KiB | the row the controller's read calibration writes its pattern in |
 
@@ -415,6 +416,7 @@ is built, the defaults. How it got there, each measured when that block went in:
 | on the processor after its timing pass | 31 896 | 8 361 |
 | and `n64_rdp`'s second stage, its pixel pipeline and shade | 33 496 | 9 006 |
 | on `n64_rsp` after its timing pass, with its XBUS port tied off | 33 253 | 9 191 |
+| with RDRAM's ninth bits stored, and the processor answered in SP memory during a DMA, on the RDP's first two stages | 33 499 | 9 258 |
 | and `n64_rdp`'s third stage: TMEM, the three loads and copy mode | 34 814 | 9 609 |
 | and its fourth, texture in 1-cycle mode (measured 2026-12-04) | 37 152 | 10 549 |
 | and its fifth, 2-cycle mode, image read and the blender (measured 2026-12-04) | 38 433 | 11 143 |
@@ -732,6 +734,7 @@ written there and assembled by `tests/n64_asm`.
 | `a_program_copies_a_block_by_pi_dma_and_checks_it` | a DMA of 300 bytes landing wrong, by the program's own comparison with direct reads of the ROM *and* by reading RDRAM out of the SDRAM model; the PI's interrupt not reaching `Cause` through MI's mask; its clear; the open bus | the misaligned and odd cases, which are `tests/ip_n64_pi.rs`'s |
 | `a_program_draws_a_framebuffer_and_it_is_scanned_out` | a program's pixels not coming out of `vid_*` where and when the VI's registers say, each compared by cycle with a frame the test computes; the VI's interrupt not reaching `Cause`; the framebuffer not being in RDRAM | a raster of a real size: this one is 100 pixels by 10 lines so that it takes seconds. The filter, which is not built |
 | `the_rdp_fills_a_rectangle_and_it_is_scanned_out` | the RDP not on the processor's register port, not fetching its list from RDRAM, not writing its pixels there, its interrupt not reaching `Cause` through MI or not cleared by MI_MODE; a framebuffer that differs in any of sixty pixels from the one the executor's RDP draws from the same ROM, or a rectangle that is not where the list put it; a pixel out of `vid_*` that is not that framebuffer's | anything but one fill rectangle in a 16-bit image; the RSP's port to the RDP, which no program here uses; the ninth bits, which are not stored |
+| `a_full_width_line_is_fetched_inside_its_line` | a row of 640 pixels, of sixteen bits or of thirty-two, not fetched within a line of NTSC's length — which is what happened to every 32-bit row while the VI asked for the ninth bits of every word (4 700 clocks of 3 972). As built a 16-bit row, with its ninth bits, is 2 294 clocks from first grant to last and a 32-bit row, without, 2 406 | the same with anything else on RDRAM: the processor sits in a cached loop. An RDP or a DMA taking a transaction between each two of the VI's has about 1 600 clocks of a line to do it in, which this does not try |
 | `a_program_reads_a_controller_and_finds_the_rsp_halted` | a joybus frame built by a program, copied both ways by SI DMA, not coming back with the pad wires' state; SP_STATUS not reading halted; the RDP's status at reset; the span registers' stub hanging; the PIF's ROM lockout | a second controller, an accessory, EEPROM |
 | `a_program_plays_a_buffer_and_the_samples_come_out` | a program's eight samples not coming out of `aud_*`, in order, 200 video clocks apart; the AI's interrupt at the buffer's start | the rate on the real video clock: the tests run the enable every cycle |
 | `a_cic_6103_entry_point_is_adjusted` | the stub not subtracting what a 6103's boot code would | 6106, which is the same four instructions and is not run |
@@ -768,15 +771,17 @@ interrupt line cut; the 4 MiB limit removed.
   its fifth stage: fill and copy modes, shade, textures and both
   combiner cycles, image read and the blender, but no Z-buffer and no
   dither — which is nearly every game. (This said the first stage
-  only: fill mode and flat primitives.) And **RDRAM's ninth bits**, which the RDP
-  writes and nothing stores.
+  only: fill mode and flat primitives.)
 * **Any test of the RSP *running* in the console.** It is in the map,
   its memory is written and read, its DMA runs for the boot code; no
   program here starts it. It is held to the executor in
   `tests/ip_n64_rsp.rs`, alone.
 * **The VI's filter**, so the picture is not a console's unless the
   program asked for none.
-* **RDRAM's ninth bits.** Reserved, not stored.
+* **Anything that reads RDRAM's ninth bits.** They are stored, and the
+  rectangle test compares what the RDP wrote of them with the executor;
+  the RDP's own read of an image and the VI's filter, which are what
+  they are for, are not built.
 * **The ROM's cache tests on this console.** The caches are the
   processor's own (`CACHE` 1, the default; 0 leaves them out), held to
   their model in `tests/ip_vr4300.rs`. Here they are held to one

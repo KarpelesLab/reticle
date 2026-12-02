@@ -21,6 +21,7 @@
 //! | `a_cic_6103_entry_point_is_adjusted` | the entry point of a ROM whose boot code would have subtracted 0x100000 |
 //! | `a_program_draws_a_framebuffer_and_it_is_scanned_out` | a program writes a 12 x 5 framebuffer and sets the VI up; every pixel out of `vid_*` is compared, by the cycle it comes in, with a frame computed here; the VI's interrupt reaches the processor |
 //! | `the_rdp_fills_a_rectangle_and_it_is_scanned_out` | a program hands `n64_rdp` a list in RDRAM — colour image, scissor, fill mode, fill colour, a rectangle, SYNC_FULL — and waits for the DP interrupt through MI; the framebuffer in RDRAM is then the one the executor's RDP draws from the same ROM, pixel for pixel, the rectangle where the list put it; every pixel out of `vid_*` is that frame; and MI_MODE's bit 11 clears the interrupt |
+//! | `a_full_width_line_is_fetched_inside_its_line` | 640 pixels a line on a line as long as NTSC's, at sixteen and at thirty-two bits: every row is fetched before its line with nothing else using RDRAM, the VI reading the ninth bits of the first and not of the second; prints the clocks a row takes |
 //! | `a_program_reads_a_controller_and_finds_the_rsp_halted` | a joybus frame copied into PIF RAM and back by SI DMA returns the pad wires' state; the stub in the RSP's place answers; the PIF locks the boot ROM |
 //! | `a_program_plays_a_buffer_and_the_samples_come_out` | eight samples of the program's own come out of `aud_*`, in order and on time, with the AI's interrupt at the start |
 //! | `the_console_top_is_the_two_halves_wired` | `n64_console.v` connects the core and the SDRAM controller as these tests carry them between two simulators |
@@ -1232,6 +1233,137 @@ msg:    .ascii \"VI     @\"
     }
 }
 
+/// What one row's fetch took: the commands the VI was granted for the
+/// last whole field's rows, the most clocks from a row's first grant to
+/// its last, and how often `late` rose in that field.
+fn a_wide_line(depth32: bool) -> (usize, u64, usize) {
+    // A line as long as NTSC's is at the console's clock — 3 094 quarter
+    // pixels at 48.68 MHz are 3 972 clocks of 62.5 MHz, and the bench
+    // runs the video clock at the system's — with 640 pixels of it
+    // shown one for one, five lines of ten. Nothing draws: what is
+    // fetched is whatever the SDRAM powered up with.
+    const LINE: u64 = 3972;
+    let body = format!(
+        "
+        .equ  VI_BASE, 0xA4400000
+main:   li    t0, VI_BASE
+        li    t1, 0x00100000
+        sw    t1, 0x04(t0)                # VI_ORIGIN
+        li    t1, 640
+        sw    t1, 0x08(t0)                # VI_WIDTH
+        li    t1, 0x00010004
+        sw    t1, 0x14(t0)                # VI_BURST
+        li    t1, 19
+        sw    t1, 0x18(t0)                # VI_V_TOTAL: ten lines
+        li    t1, {}
+        sw    t1, 0x1C(t0)                # VI_H_TOTAL: NTSC's line, in clocks
+        li    t1, 0x006402E4
+        sw    t1, 0x24(t0)                # VI_H_VIDEO: pixels 100 to 740
+        li    t1, 0x00060010
+        sw    t1, 0x28(t0)                # VI_V_VIDEO: half-lines 6 to 16
+        li    t1, 0x400
+        sw    t1, 0x30(t0)                # VI_X_SCALE: one
+        sw    t1, 0x34(t0)                # VI_Y_SCALE: one
+        li    t1, {}
+        sw    t1, 0x00(t0)                # VI_CTRL: the pixel size, on
+        la    a0, msg
+        li    a1, 8
+        jal   print
+        nop
+done:   b     done
+        nop
+msg:    .ascii \"VI wide\\n\"
+",
+        LINE - 1,
+        if depth32 { 3 } else { 2 }
+    );
+    let program = program(&body, &[]);
+    let mut ids = (0, 0, 0);
+    let mut console = boot_with(&program, "VI wide\n", 200_000, |c| {
+        ids = (
+            c.watch("vid_frame", &[]),
+            c.watch("vi_late", &[]),
+            c.watch("vi.cmd_ready", &[]),
+        );
+    });
+    let (frame, late, grant) = ids;
+    for _ in 0..3 * 10 * LINE {
+        console.clock();
+    }
+    console.check_sdram();
+    let starts: Vec<u64> = console
+        .log
+        .iter()
+        .filter(|e| e.1 == frame)
+        .map(|e| e.0)
+        .collect();
+    let n = starts.len();
+    assert!(n >= 3, "{n} fields began");
+    let (from, to) = (starts[n - 2], starts[n - 1]);
+    assert_eq!(to - from, 10 * LINE, "a field is ten lines");
+    let within = |e: &&(u64, usize, Vec<u64>)| e.0 > from && e.0 <= to;
+    let lates = console
+        .log
+        .iter()
+        .filter(within)
+        .filter(|e| e.1 == late)
+        .count();
+    let grants: Vec<u64> = console
+        .log
+        .iter()
+        .filter(within)
+        .filter(|e| e.1 == grant)
+        .map(|e| e.0)
+        .collect();
+    // A row's grants follow one another at once, and a row that is in
+    // time is followed by a pause until the next line.
+    let mut longest = 0;
+    let mut first = grants.first().copied().unwrap_or(0);
+    for pair in grants.windows(2) {
+        if pair[1] - pair[0] > 200 {
+            first = pair[1];
+        }
+        longest = longest.max(pair[1] - first);
+    }
+    (grants.len(), longest, lates)
+}
+
+/// The VI reads RDRAM's ninth bits in the console while its pixels are
+/// sixteen bits, so each of its bursts is then two SDRAM commands where
+/// it was one. This is whether a row still arrives before its line: 640
+/// pixels across, on a line as long as NTSC's, sixteen bits a pixel and
+/// thirty-two. It is what found that the VI must not ask for the ninth
+/// bits of 32-bit pixels: with them every such row was late.
+///
+/// Catches: a row of a full-width picture that is not fetched within
+/// its line when nothing else is using RDRAM.
+///
+/// Does not catch: the same with the RDP, a DMA or an uncached
+/// processor taking a transaction between each two of the VI's, which
+/// is where the margin goes — the processor here sits in a cached loop.
+/// The clocks printed say how much of a line is left for that.
+#[test]
+fn a_full_width_line_is_fetched_inside_its_line() {
+    if !example() {
+        return;
+    }
+    for depth32 in [false, true] {
+        let (grants, longest, lates) = a_wide_line(depth32);
+        println!(
+            "640 pixels of {} bits: {} commands a row, a row's last granted {longest} clocks \
+             after its first, of a line of 3972; late {lates} time(s) in a field",
+            if depth32 { 32 } else { 16 },
+            grants / 5
+        );
+        assert_eq!(
+            grants,
+            5 * if depth32 { 80 } else { 40 },
+            "sixteen words a command"
+        );
+        assert_eq!(lates, 0, "a row came late");
+    }
+}
+
 #[test]
 fn the_rdp_fills_a_rectangle_and_it_is_scanned_out() {
     if !example() {
@@ -1401,6 +1533,7 @@ list:   .word 0x3F10000B, FB              # SET_COLOR_IMAGE: 16 bits, 12 wide
     ] {
         assert_eq!(at(x, y), colour, "the executor's pixel at {x},{y}");
     }
+    let mut ninth_seen = 0;
     for n in 0..W * H {
         let a = 0x0010_0000 + 2 * n;
         let held = u32::from(console.rdram_byte(a)) << 8 | u32::from(console.rdram_byte(a + 1));
@@ -1411,7 +1544,30 @@ list:   .word 0x3F10000B, FB              # SET_COLOR_IMAGE: 16 bits, 12 wide
             n % W,
             n / W
         );
+        // And the pixel's two ninth bits, which fill mode writes and
+        // `n64_rdram` keeps a byte a word in the SDRAM's 4 MiB after
+        // RDRAM: the executor's for every pixel the RDP painted, and
+        // nothing written at all for a pixel only the processor wrote.
+        let word = a / 2;
+        let stored = console.sdram.mem.get(&(0x40_0000 + word / 2)).copied();
+        let painted = want_fb[n as usize] == PAINT;
+        let theirs = u16::from(m.bus.rdp.ninth(a)) << 1 | u16::from(m.bus.rdp.ninth(a + 1));
+        match stored {
+            Some(pair) if painted => {
+                let ours = if word & 1 == 0 { pair >> 8 } else { pair } & 3;
+                assert_eq!(ours, theirs, "the ninth bits of pixel {},{}", n % W, n / W);
+                ninth_seen += u32::from(ours);
+            }
+            Some(_) => {}
+            None => assert!(
+                !painted,
+                "the ninth bits of a painted pixel were never written"
+            ),
+        }
     }
+    // The colour's lowest bit is set, and by the model's rule both
+    // ninth bits of every painted pixel then are: 3 a pixel, 24 pixels.
+    assert_eq!(ninth_seen, 3 * 8 * 3, "the ninth bits of the rectangle");
 
     // The field scanned out is that framebuffer.
     let starts: Vec<u64> = console

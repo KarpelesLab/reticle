@@ -134,7 +134,11 @@ is how a board or a test would see it fail.
 ## What is not done
 
 * **The filter**, as above, and so RDRAM's ninth bits, which only it
-  reads.
+  reads. `cmd_nine` asks `n64_rdram` for them while the pixels are
+  sixteen bits — a 32-bit pixel carries its coverage itself — and in
+  the console they then arrive on bits 17:16 of every word this block
+  is sent; it does not look at them yet. Asking costs a second SDRAM
+  command a read: `examples/n64/README.md` has what a row takes.
 * **More than 1 024 framebuffer pixels a line.** The line buffers hold
   that many; an `X_SCALE` above 1.6 on a 640-pixel line shows the first
   1 024.

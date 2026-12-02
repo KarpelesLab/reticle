@@ -18,7 +18,7 @@
 //! | `above_eight_megabytes_nothing_answers` | the processor's range beyond the port: zero, nothing written, RI_ERROR's Over bit |
 //! | `without_the_expansion_pak_the_upper_half_is_not_there` | 4 MiB: reads of the upper half are zeros of the right length, writes reach no SDRAM word, RI_ERROR's Ack bit, and its clearing |
 //! | `the_ri_registers_hold_what_software_writes` | reset values, widths, what RI_CURRENT_LOAD reads, the mirror |
-//! | `the_ninth_bits_are_not_stored` | what the README says is not built: a ninth bit written reads back zero |
+//! | `the_ninth_bits_are_stored_for_the_ports_that_have_them` | a port that writes the ninth bits reads them back, and a port that only reads them sees them; a port with neither reads zeros and its writes — the processor's too — leave them as they were; a write of one byte stores that byte's bit and a zero for the other; a burst of sixteen from an odd word; and where each pair is in the SDRAM. (It was `the_ninth_bits_are_not_stored`, and pinned that they read as zero) |
 //!
 //! **What these would and would not catch.** A word stored in the wrong
 //! place or order, a byte enable on the wrong byte, a port answered
@@ -45,6 +45,10 @@ use reticle::sim::{NetHandle, SimOptions, Simulator};
 use n64_bench::{cast, n32};
 use sdram_model::{Pins, Sdram, Timing};
 
+/// Where the ninth bits' region begins in the SDRAM: `n64_rdram`'s
+/// default, and the console's.
+const NINTH_BASE: u32 = 0x40_0000;
+
 /// The sixteen stored bits of an 18-bit word of the port.
 fn w16(word: u32) -> u16 {
     u16::try_from(word & 0xFFFF).expect("sixteen bits")
@@ -63,6 +67,7 @@ module n64_rdram_tb #(
     input  wire [2:0]  cmd_we,
     input  wire [65:0] cmd_addr,
     input  wire [11:0] cmd_len,
+    input  wire [2:0]  cmd_nine,
     input  wire [2:0]  wr_valid,
     output wire [2:0]  wr_ready,
     input  wire [53:0] wr_data,
@@ -117,11 +122,14 @@ module n64_rdram_tb #(
     assign rd_last   = a_rd_last[2:0];
     assign rd_data   = a_rd_data[53:0];
 
-    n64_rdram #(.NPORTS(4), .EXPANSION(EXPANSION)) dut (
+    // Port 0 writes and reads the ninth bits, as the RDP does; port 1
+    // only reads them, as the VI does; port 2 and the processor have
+    // neither.
+    n64_rdram #(.NPORTS(4), .EXPANSION(EXPANSION), .NINTH_WR(1), .NINTH_RD(3)) dut (
         .clk(clk), .rst_n(rst_n),
         .cmd_valid({c_cmd_valid, cmd_valid}), .cmd_ready(a_cmd_ready),
         .cmd_we({c_cmd_we, cmd_we}), .cmd_addr({c_cmd_addr, cmd_addr}),
-        .cmd_len({c_cmd_len, cmd_len}),
+        .cmd_len({c_cmd_len, cmd_len}), .cmd_nine({1'b1, cmd_nine}),
         .wr_valid({c_wr_valid, wr_valid}), .wr_ready(a_wr_ready),
         .wr_data({c_wr_data, wr_data}), .wr_be({c_wr_be, wr_be}),
         .rd_valid(a_rd_valid), .rd_data(a_rd_data), .rd_last(a_rd_last),
@@ -232,6 +240,7 @@ struct Nets {
     cmd_we: NetHandle,
     cmd_addr: NetHandle,
     cmd_len: NetHandle,
+    cmd_nine: NetHandle,
     wr_valid: NetHandle,
     wr_ready: NetHandle,
     wr_data: NetHandle,
@@ -279,6 +288,11 @@ struct Bench<'d> {
     clients: [Client; 3],
     /// The console's memory as the clients should see it, by word.
     shadow: HashMap<u32, u16>,
+    /// The two ninth bits of each word, where a port that may has
+    /// written them.
+    ninth: HashMap<u32, u8>,
+    /// Every word a raw client read, with its port, in order.
+    log: Vec<(usize, u32)>,
     /// Whether the upper 4 MiB exist.
     expansion: bool,
     rng: Rng,
@@ -313,6 +327,7 @@ impl<'d> Bench<'d> {
             cmd_we: h("cmd_we"),
             cmd_addr: h("cmd_addr"),
             cmd_len: h("cmd_len"),
+            cmd_nine: h("cmd_nine"),
             wr_valid: h("wr_valid"),
             wr_ready: h("wr_ready"),
             wr_data: h("wr_data"),
@@ -359,6 +374,8 @@ impl<'d> Bench<'d> {
             model: Sdram::new(timing),
             clients: [Client::default(), Client::default(), Client::default()],
             shadow: HashMap::new(),
+            ninth: HashMap::new(),
+            log: Vec::new(),
             expansion,
             rng: Rng(seed | 1),
             cycle: 0,
@@ -401,6 +418,9 @@ impl<'d> Bench<'d> {
             s.set(b.n.clk, Logic::from_u64(0, 1));
         }
         s.set(b.n.rst_n, Logic::from_u64(1, 1));
+        // Every port wants the ninth bits with every command, until a
+        // test says otherwise.
+        s.set(b.n.cmd_nine, Logic::from_u64(7, 3));
         while b.get(b.n.init_done) == 0 {
             b.step();
             assert!(b.cycle < 5_000, "init_done never rose");
@@ -427,6 +447,20 @@ impl<'d> Bench<'d> {
             .shadow
             .get(&addr)
             .unwrap_or(&sdram_model::initial(addr))
+    }
+
+    /// A word's two ninth bits, as a port that reads them finds them:
+    /// what was written, or what the part powered up with in the byte
+    /// of the ninth region that is the word's.
+    fn held9(&self, addr: u32) -> u8 {
+        if !self.expansion && addr >= 0x20_0000 {
+            return 0;
+        }
+        self.ninth.get(&addr).copied().unwrap_or_else(|| {
+            let word = sdram_model::initial(NINTH_BASE + addr / 2);
+            let byte = if addr & 1 == 0 { word >> 8 } else { word };
+            u8::try_from(byte & 3).expect("two bits")
+        })
     }
 
     /// One clock of the three raw clients, the controller and the part.
@@ -510,6 +544,7 @@ impl<'d> Bench<'d> {
                 }
                 let got: u32 = cast(field(&data, 18 * n32(p), 18));
                 let last = rl >> p & 1 == 1;
+                self.log.push((p, got));
                 match self.clients[p].expect.pop_front() {
                     None => self
                         .errors
@@ -561,13 +596,24 @@ impl<'d> Bench<'d> {
                 }
                 if self.expansion || a < 0x20_0000 {
                     self.shadow.insert(a, v);
+                    // Port 0 alone writes the ninth bits: a word it
+                    // writes any byte of gets both, the bit of a byte
+                    // it does not write as zero.
+                    if p == 0 && be != 0 {
+                        let hi = u8::from(d >> 17 & 1 != 0 && be & 2 != 0);
+                        let lo = u8::from(d >> 16 & 1 != 0 && be & 1 != 0);
+                        self.ninth.insert(a, hi << 1 | lo);
+                    }
                 }
                 self.clients[p].beats.push_back((d, be));
             }
         } else {
             for i in 0..r.words {
                 let a = r.addr + i;
-                let v = u32::from(self.held(a));
+                // Ports 0 and 1 read the ninth bits; port 2 reads
+                // zeros there.
+                let nine = if p < 2 { self.held9(a) } else { 0 };
+                let v = u32::from(nine) << 16 | u32::from(self.held(a));
                 self.clients[p].expect.push_back((v, i == r.words - 1, a));
             }
         }
@@ -701,7 +747,9 @@ impl<'d> Bench<'d> {
 fn write_req(rng: &mut Rng, addr: u32, words: u32, partial: bool) -> Req {
     let data = (0..words)
         .map(|_| {
-            let d = (rng.next() & 0xFFFF) as u32;
+            // All eighteen bits, whoever writes: a port that may not
+            // write the ninth bits has them ignored.
+            let d = (rng.next() & 0x3_FFFF) as u32;
             let be = if partial {
                 1 + cast::<u8>(rng.below(3))
             } else {
@@ -770,7 +818,25 @@ fn clients_read_back_what_was_written() {
         let got = b.stored(addr).unwrap_or_else(|| sdram_model::initial(addr));
         assert_eq!(got, want, "SDRAM word {addr:#x}");
     }
-    println!("{} words written in {} clocks", b.shadow.len(), b.cycle);
+    // And the ninth bits port 0 wrote are in the ninth region, a byte a
+    // word: the even word of a pair in bits 9:8, the odd one in 1:0.
+    assert!(
+        b.ninth.len() > 150,
+        "only {} words' ninth bits written",
+        b.ninth.len()
+    );
+    for (&addr, &want) in &b.ninth {
+        let at = NINTH_BASE + addr / 2;
+        let word = b.stored(at).unwrap_or_else(|| sdram_model::initial(at));
+        let got = if addr & 1 == 0 { word >> 8 } else { word } & 3;
+        assert_eq!(got, u16::from(want), "the ninth bits of word {addr:#x}");
+    }
+    println!(
+        "{} words written and {} words' ninth bits, in {} clocks",
+        b.shadow.len(),
+        b.ninth.len(),
+        b.cycle
+    );
 }
 
 #[test]
@@ -937,11 +1003,16 @@ fn without_the_expansion_pak_the_upper_half_is_not_there() {
     b.clients[2].pending.push_back(read_req(0x3F_FE00, 1));
     b.drain(20_000);
     b.check();
+    // Port 0 writes the ninth bits too: the lower burst is its sixteen
+    // words and the eight of the ninth region that hold their pairs,
+    // and the upper one is neither.
     assert_eq!(
         b.model.mem.len(),
-        written + 16,
+        written + 16 + 8,
         "only the lower burst was stored"
     );
+    assert!(b.stored(NINTH_BASE + 0x0F_FFF8).is_some());
+    assert!(b.stored(NINTH_BASE + 0x10_0000).is_none());
     assert!(b.stored(0x20_0000).is_none());
     // "MissingAck. Set when RI doesn't see an Ack (like when no RDRAM
     // device was mapped to that address)."
@@ -999,22 +1070,117 @@ fn the_ri_registers_hold_what_software_writes() {
     b.check();
 }
 
+/// The ninth bits: stored for the ports the parameters name, in the
+/// region the README gives. This test was `the_ninth_bits_are_not_stored`
+/// and pinned that a ninth bit written read back as zero; it now pins
+/// the opposite, value by value.
+///
+/// Catches: the bits lost or stored for the wrong word or the wrong
+/// byte of a word; a port that should not see them seeing them, or one
+/// that should not write them writing them; a write by such a port, or
+/// by the processor, disturbing them; the pair of a word of which one
+/// byte is written; a burst that begins at an odd word, whose pairs sit
+/// across the SDRAM's words, read back from an even one and from the odd
+/// one; the place of each pair in the SDRAM.
+///
+/// Does not catch: whether a console keeps a word's ninth bits when the
+/// processor writes the word — that they are kept here is this
+/// package's choice and its README says so; anything about what the RDP
+/// puts in them.
 #[test]
-fn the_ninth_bits_are_not_stored() {
-    // This pins what the README says is NOT built. When the ninth bits
-    // are stored, this test is rewritten to read back what it wrote.
+fn the_ninth_bits_are_stored_for_the_ports_that_have_them() {
     let mut b = Bench::new(design8(), true, 25);
-    let req = Req {
-        we: true,
-        addr: 0x4000,
-        data: vec![(0x3_1234, 3), (0x1_5678, 3)],
-        words: 2,
+    let write = |b: &mut Bench, p: usize, addr: u32, data: Vec<(u32, u8)>| {
+        let words = n32(data.len());
+        b.clients[p].pending.push_back(Req {
+            we: true,
+            addr,
+            data,
+            words,
+        });
+        b.drain(5_000);
     };
-    b.clients[0].pending.push_back(req);
-    // The bench expects the shadow's sixteen bits and zeros above them.
-    b.clients[0].pending.push_back(read_req(0x4000, 2));
-    b.drain(5_000);
-    b.check();
+    // What port `p` reads of `words` words from `addr`.
+    let read = |b: &mut Bench, p: usize, addr: u32, words: u32| -> Vec<u32> {
+        b.log.clear();
+        b.clients[p].pending.push_back(read_req(addr, words));
+        b.drain(5_000);
+        assert!(b.log.iter().all(|&(port, _)| port == p));
+        b.log.iter().map(|&(_, word)| word).collect()
+    };
+
+    // Port 0 writes them, and they are read back; port 1 sees them and
+    // port 2 does not.
+    write(&mut b, 0, 0x4000, vec![(0x3_1234, 3), (0x1_5678, 3)]);
+    assert_eq!(read(&mut b, 0, 0x4000, 2), [0x3_1234, 0x1_5678]);
+    assert_eq!(read(&mut b, 1, 0x4000, 2), [0x3_1234, 0x1_5678]);
+    assert_eq!(read(&mut b, 2, 0x4000, 2), [0x0_1234, 0x0_5678]);
+    // In the SDRAM: the data where it always was, and the two pairs in
+    // one word of the ninth region, the even word's in the upper byte.
     assert_eq!(b.stored(0x4000), Some(0x1234));
     assert_eq!(b.stored(0x4001), Some(0x5678));
+    assert_eq!(b.stored(NINTH_BASE + 0x2000), Some(0x0301));
+
+    // A port with neither parameter writes the words and leaves their
+    // ninth bits; so does the processor; so does a port that only reads
+    // them, whatever it puts on bits 17:16.
+    write(&mut b, 2, 0x4000, vec![(0x3_AAAA, 3), (0x3_BBBB, 3)]);
+    assert_eq!(read(&mut b, 0, 0x4000, 2), [0x3_AAAA, 0x1_BBBB]);
+    b.cpu(true, 0x8000, 0xF, 0xCCCC_DDDD);
+    // (The bench's own account of memory does not follow the processor.)
+    b.shadow.insert(0x4000, 0xCCCC);
+    b.shadow.insert(0x4001, 0xDDDD);
+    assert_eq!(read(&mut b, 1, 0x4000, 2), [0x3_CCCC, 0x1_DDDD]);
+    write(&mut b, 1, 0x4000, vec![(0x0_1111, 3), (0x2_2222, 3)]);
+    assert_eq!(read(&mut b, 0, 0x4000, 2), [0x3_1111, 0x1_2222]);
+    assert_eq!(b.stored(NINTH_BASE + 0x2000), Some(0x0301));
+
+    // One byte of a word: its bit as given, the other byte's as zero.
+    write(&mut b, 0, 0x4000, vec![(0x3_00EE, 1)]);
+    write(&mut b, 0, 0x4001, vec![(0x3_7700, 2)]);
+    assert_eq!(read(&mut b, 0, 0x4000, 2), [0x1_11EE, 0x2_7722]);
+    // And a beat with no byte enabled leaves the pair alone.
+    write(&mut b, 0, 0x4000, vec![(0x2_0000, 0), (0x1_0000, 0)]);
+    assert_eq!(read(&mut b, 1, 0x4000, 2), [0x1_11EE, 0x2_7722]);
+
+    // A command without `cmd_nine` is an ordinary one, on a port that
+    // has the ninth bits too: its write leaves them and its read gets
+    // zeros. (The bench's own account knows nothing of that wire, so
+    // these go round it: `log` is what was read.)
+    b.set(b.n.cmd_nine, 3, 0);
+    b.clients[0].pending.push_back(Req {
+        we: true,
+        addr: 0x4000,
+        data: vec![(0x2_3333, 3), (0x1_4444, 3)],
+        words: 2,
+    });
+    b.drain(5_000);
+    b.log.clear();
+    b.errors.clear();
+    b.clients[1].pending.push_back(read_req(0x4000, 2));
+    b.drain(5_000);
+    assert_eq!(b.log, [(1, 0x0_3333), (1, 0x0_4444)]);
+    b.errors.clear();
+    b.ninth.insert(0x4000, 1);
+    b.ninth.insert(0x4001, 2);
+    b.set(b.n.cmd_nine, 3, 7);
+    assert_eq!(read(&mut b, 0, 0x4000, 2), [0x1_3333, 0x2_4444]);
+
+    // Sixteen words from an odd one: nine words of the ninth region,
+    // the first and the last written in one byte only.
+    let burst: Vec<(u32, u8)> = (0..16u32)
+        .map(|i| (((i * 7 + 1) % 4) << 16 | i, 3))
+        .collect();
+    let want: Vec<u32> = burst.iter().map(|&(d, _)| d).collect();
+    write(&mut b, 0, 0x4202, vec![(0x3_FFFF, 3)]);
+    write(&mut b, 0, 0x4213, vec![(0x3_FFFF, 3)]);
+    write(&mut b, 0, 0x4203, burst);
+    assert_eq!(read(&mut b, 1, 0x4203, 16), want);
+    // From the even word below, which the burst must not have touched,
+    // and from an odd word up to the word above it, likewise.
+    let around = read(&mut b, 0, 0x4202, 16);
+    assert_eq!(around[0], 0x3_FFFF);
+    assert_eq!(around[1..], want[..15]);
+    assert_eq!(read(&mut b, 0, 0x4211, 3), [want[14], want[15], 0x3_FFFF]);
+    b.check();
 }

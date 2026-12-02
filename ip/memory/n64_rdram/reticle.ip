@@ -6,12 +6,12 @@
 # bus as one two-word transaction on a port.
 #
 # The port is docs/n64.md §3.3's. README.md says what is behind it, what
-# the eight RI registers hold, and that the ninth bit of each byte is not
-# stored yet.
+# the eight RI registers hold, and where the ninth bit of each byte is
+# kept for the ports NINTH_WR and NINTH_RD name.
 name n64_rdram
 version 0.1.0
 license MIT
-description "Nintendo 64 RDRAM on SDRAM: the console's clients arbitrated by fixed priority onto one sdram_burst port, big-endian sixteen-bit words, 4 or 8 MiB, with the RI registers; the ninth bits are not stored yet"
+description "Nintendo 64 RDRAM on SDRAM: the console's clients arbitrated by fixed priority onto one sdram_burst port, big-endian sixteen-bit words, 4 or 8 MiB, with the RI registers; the ninth bits stored a byte a word for the ports that have them"
 
 top n64_rdram
 target xc7
@@ -22,6 +22,9 @@ source rtl/n64_rdram_cpu.v
 param NPORTS int 7 1..8
 param EXPANSION int 1 0..1
 param SDRAM_BASE int 0 0..16777215
+param NINTH_WR int 0 0..255
+param NINTH_RD int 0 0..255
+param NINTH_BASE int 4194304 0..16777215
 param ADDR_BITS int 154 22..176
 param LEN_BITS int 28 4..32
 param DATA_BITS int 126 18..144
@@ -34,6 +37,7 @@ port cmd_ready out NPORTS
 port cmd_we in NPORTS
 port cmd_addr in ADDR_BITS
 port cmd_len in LEN_BITS
+port cmd_nine in NPORTS
 port wr_valid in NPORTS
 port wr_ready out NPORTS
 port wr_data in DATA_BITS

@@ -82,6 +82,10 @@ module n64_vi (
     input  wire        cmd_ready,
     output wire [21:0] cmd_addr,
     output wire [3:0]  cmd_len,
+    // With the command: the words' ninth bits are wanted. Only a
+    // sixteen-bit pixel has any; `n64_rdram` fetches them in a second
+    // command, so they are not asked for where they are not used.
+    output wire        cmd_nine,
     input  wire        rd_valid,
     input  wire [17:0] rd_data,
     input  wire        rd_last,
@@ -196,6 +200,9 @@ module n64_vi (
     wire [4:0]  blen_m1  = blen - 5'd1;
 
     assign cmd_valid = (fs == F_CMD);
+    // The ninth bits are part of a sixteen-bit pixel only: a 32-bit one
+    // has its coverage in its own low byte.
+    assign cmd_nine  = !type32;
     assign cmd_addr  = wa;
     assign cmd_len   = blen_m1[3:0];
     assign late      = late_q;

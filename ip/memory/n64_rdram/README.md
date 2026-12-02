@@ -6,9 +6,11 @@ client, arbitrated by fixed priority onto one client port of
 registers beside it. It is step 3 of [`docs/n64.md`](../../../docs/n64.md),
 and the port is that page's §3.3.
 
-**The ninth bit of each byte is not stored.** A word on the port is 18
-bits and only 16 of them go anywhere; [the section below](#the-ninth-bits-which-are-not-here)
-says what is reserved for the rest. Nothing built so far uses them.
+**The ninth bit of each byte is stored, for the ports that are told
+they have it.** A word on the port is 18 bits; two parameters say which
+ports write bits 17:16 and which read them, and [the section
+below](#the-ninth-bits) says where they are kept and what was chosen
+where nothing was read.
 
 **Nothing here has run on a board.** What is checked is what
 `tests/ip_n64_rdram.rs` and `tests/n64_console.rs` check in simulation,
@@ -44,6 +46,8 @@ wr_data[17:0], wr_be[1:0]   command is taken; wr_be[1] is the byte at the
                             lower address
 rd_valid, rd_data[17:0],    the read's data, in order, rd_last on the
 rd_last                     last; there is no ready
+cmd_nine                    with the command, on a port that has the ninth
+                            bits: this transaction wants them
 ```
 
 The rules a client keeps are `sdram_burst`'s, because its port is what
@@ -76,6 +80,9 @@ And two things are the console's and not the SDRAM's:
 | `NPORTS` | 7 | clients; port 0 has the highest priority |
 | `EXPANSION` | 1 | 1 is 8 MiB, the console with an Expansion Pak; 0 is 4 MiB |
 | `SDRAM_BASE` | 0 | where RDRAM's word 0 is in the SDRAM |
+| `NINTH_WR` | 0 | the ports that write the ninth bits, a bit a port |
+| `NINTH_RD` | 0 | the ports that read them |
+| `NINTH_BASE` | `40_0000` | where the ninth bits' region begins in the SDRAM: a multiple of 512, half of RDRAM's size long |
 
 ## One transaction at a time
 
@@ -149,26 +156,61 @@ The reset values are zero except `RI_LATENCY`. The wiki's register
 tables give reset values for some fields and not others; where it gave
 none this is zero, and that is a choice.
 
-## The ninth bits, which are not here
+## The ninth bits
 
 Each byte of RDRAM has a ninth bit, visible only to the RDP and the VI,
 which keep coverage in it (the wiki's *RDRAM* page). The port carries
-them as bits 17:16 of a word, one for each byte.
+them as bits 17:16 of a word, bit 17 the byte at the lower address.
 
-**As built they read as zero and a write of them is dropped.** Every
-client that exists ties them off, as the contract says every client but
-the RDP and the VI must, so nothing is lost yet;
-`the_ninth_bits_are_not_stored` pins that behaviour so that whoever
-builds them has a test to rewrite.
+**Where they are.** One *byte* of SDRAM for each word of RDRAM, in a
+region of their own: RDRAM's word `a` has its two bits in SDRAM word
+`NINTH_BASE + (a >> 1)`, in bits 9:8 when `a` is even and bits 1:0 when
+it is odd, bit 17 of the port the higher of the two. The other six bits
+of each byte are written as zero and mean nothing. `examples/n64` keeps
+SDRAM words `40_0000` to `5F_FFFF`, the 4 MiB after RDRAM, for this. A
+byte a word, where two bits a word would fit in a megabyte, because the
+SDRAM's byte enables then address one word's pair exactly and nothing
+has to be read before it is written.
 
-What is reserved for them: the SDRAM is 32 MiB and the console's memory
-is 8, and `examples/n64` keeps SDRAM words `40_0000` to `5F_FFFF` — the
-4 MiB after RDRAM — for nothing else. At one *byte* per RDRAM word that
-region holds the two ninth bits of every word with no read-modify-write,
-because the SDRAM's byte enables then address one word's bits exactly;
-at two bits per word it would need a megabyte and a read before every
-write. Which of those is right depends on how the RDP wants to use them,
-which is why they are not built before it.
+**Who has them** is two parameters, a bit a port:
+
+* A port in `NINTH_WR` writes them. Its beats' bits 17:16 and byte
+  enables are kept beside the data as that goes down — sixteen pairs at
+  most — and a second write, to the ninth region, follows inside the
+  same transaction: up to nine SDRAM words, since a burst of sixteen
+  that begins at an odd word lies across nine.
+* A port in `NINTH_RD` reads them. The ninth region is read first and
+  then the data, each word going up with its pair.
+* Any other port reads zeros in bits 17:16, and what it puts there on a
+  write is ignored.
+
+Either parameter costs its port a second SDRAM command for each of its
+own, so a port's transactions take about twice as long: the VI's
+sixteen-word read is 31 clocks without the ninth bits and 59 with them,
+counted in the console (`a_full_width_line_is_fetched_inside_its_line`).
+**That is why there is `cmd_nine`**: a port says with each command
+whether this transaction has the ninth bits, and one that is low is an
+ordinary transaction — a write that leaves them, a read that returns
+zeros for them. A port that always wants them ties it high. The console
+gives the RDP both parameters and the VI the second, and the VI asks
+only while its pixels are sixteen bits, which is the only size whose
+coverage is in the ninth bits: with `cmd_nine` tied high a row of 640
+pixels of thirty-two bits took 4 700 clocks of a line of 3 972, and
+every row came late.
+
+**Three things were decided here, and they are choices, not readings:**
+
+| | What this does | |
+|---|---|---|
+| a write that enables one byte of a word | writes the word's pair: the enabled byte's bit as given, **the other byte's as zero** | the unit the SDRAM can address is the pair; keeping the other bit would take a read first. No client that exists writes one byte of a word with ninth bits it cares about |
+| a write by a port that is not in `NINTH_WR` — the processor's, a DMA's | **leaves the word's ninth bits as they were** | what a console does to them then was not read anywhere: the wiki's *RDRAM* page says who can see the bits and not what an ordinary write makes of them |
+| a beat with no byte enabled | leaves the pair alone | |
+
+**This section used to be called "The ninth bits, which are not here"**
+and said they read as zero and a write of them was dropped, with
+`the_ninth_bits_are_not_stored` pinning that. That test is now
+`the_ninth_bits_are_stored_for_the_ports_that_have_them` and pins the
+opposite.
 
 ## What the tests would and would not catch
 
@@ -185,13 +227,26 @@ latency 2, against the datasheet model.
 | `above_eight_megabytes_nothing_answers` | the processor's unmapped range and `RI_ERROR`'s Over | the non-zero words a console returns there |
 | `without_the_expansion_pak_the_upper_half_is_not_there` | a 4 MiB build mirroring or storing its upper half; a read of it with the wrong number of words; `RI_ERROR`'s Ack | |
 | `the_ri_registers_hold_what_software_writes` | widths, reset values, the mirror, `RI_CURRENT_LOAD`'s read | whether those are a console's values where the wiki says TOVERIFY |
-| `the_ninth_bits_are_not_stored` | this page's claim about what is missing | |
+| `the_ninth_bits_are_stored_for_the_ports_that_have_them` | the ninth bits lost, or kept for the wrong word or byte; a port that should not see or write them doing so; a write by such a port or by the processor disturbing them; the pair of a word written one byte at a time; a burst from an odd word; where each pair is in the SDRAM, by value | whether a console keeps the bits when the processor writes a word; what the RDP puts in them |
+
+`clients_read_back_what_was_written` now sends all eighteen bits from
+all three clients, of which one writes and reads the ninth bits, one
+reads them and one has neither, and checks every pair against the
+ninth region afterwards.
 
 Broken on purpose, each of these was caught by the test named: the
 priority reversed; a 4 MiB build with no limit; byte enables ignored;
 `RI_ERROR` reading zero; in `n64_rdram_cpu`, the two halves of a word
 swapped on a read, and its byte enables swapped (the last by the
-console's tests, whose program stores bytes).
+console's tests, whose program stores bytes). **And ten faults in the
+ninth bits**, each caught by `the_ninth_bits_are_stored_…` and all but
+one by the random test as well: the even word's pair in the low byte;
+the ninth write's two byte enables exchanged; a read, and a write, from
+an odd word starting at the even word's entry; every port writing them;
+every port reading them; a byte that is not enabled keeping its bit as
+given; a beat with no byte enabled writing its pair (the one the random
+test does not make); the ninth region's burst a word short; the two
+bits of a pair exchanged on the way up.
 
 **Not verified at all:** anything on a board; the timing of anything
 against a console's; `RI_MODE`, `RI_CONFIG` and `RI_REFRESH` having any

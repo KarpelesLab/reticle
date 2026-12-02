@@ -60,10 +60,13 @@
 //   bus and the bytes come out of `text_*`; a board puts a UART behind
 //   it, a testbench reads it.
 //
+//   RDRAM's ninth bits are stored, in the SDRAM's 4 MiB after RDRAM:
+//   the RDP's port writes and reads them and the VI's reads them, and
+//   every other client's writes leave them as they were (`n64_rdram`'s
+//   two parameters).
+//
 // What it does not do
-//   Store RDRAM's ninth bits: the RDP writes them to its port and
-//   `n64_rdram` drops them. README.md, "What is not built", has the
-//   rest.
+//   README.md, "What is not built".
 module n64_core #(
     parameter BOOT_FILE        = "sw/boot.hex",
     // 1: 8 MiB of RDRAM. 0: 4 MiB.
@@ -358,7 +361,7 @@ module n64_core #(
     wire [17:0] p_wr_data;
     wire [1:0]  p_wr_be;
 
-    wire        v_cmd_valid, a_cmd_valid;
+    wire        v_cmd_valid, a_cmd_valid, v_cmd_nine;
     wire [21:0] v_cmd_addr,  a_cmd_addr;
     wire [3:0]  v_cmd_len,   a_cmd_len;
     wire        q_cmd_valid, q_cmd_we, q_wr_valid;
@@ -405,10 +408,17 @@ module n64_core #(
     wire        m_rd_valid, m_rd_last;
     wire [15:0] m_rd_data;
 
-    n64_rdram #(.NPORTS(NP), .EXPANSION(EXPANSION)) rdram (
+    n64_rdram #(
+        .NPORTS(NP), .EXPANSION(EXPANSION),
+        // The ninth bits are the RDP's to write and read and the VI's
+        // to read; nobody else sees them.
+        .NINTH_WR(1 << P_DP), .NINTH_RD((1 << P_DP) | (1 << P_VI))
+    ) rdram (
         .clk(clk), .rst_n(core_rst_n),
         .cmd_valid(r_cmd_valid), .cmd_ready(r_cmd_ready), .cmd_we(r_cmd_we),
         .cmd_addr(r_cmd_addr), .cmd_len(r_cmd_len),
+        // The RDP always has the ninth bits; the VI says when.
+        .cmd_nine({{(NP-1){1'b1}}, v_cmd_nine}),
         .wr_valid(r_wr_valid), .wr_ready(r_wr_ready),
         .wr_data(r_wr_data), .wr_be(r_wr_be),
         .rd_valid(r_rd_valid), .rd_data(r_rd_data), .rd_last(r_rd_last),
@@ -552,7 +562,7 @@ module n64_core #(
         .reg_wdata(bus_wdata), .reg_ready(vi_ready), .reg_rdata(vi_rdata),
         .irq(vi_irq),
         .cmd_valid(v_cmd_valid), .cmd_ready(r_cmd_ready[P_VI]),
-        .cmd_addr(v_cmd_addr), .cmd_len(v_cmd_len),
+        .cmd_addr(v_cmd_addr), .cmd_len(v_cmd_len), .cmd_nine(v_cmd_nine),
         .rd_valid(r_rd_valid[P_VI]), .rd_data(r_rd_data[P_VI * 18 +: 18]),
         .rd_last(r_rd_last[P_VI]),
         .vid_valid(vid_valid), .vid_r(vid_r), .vid_g(vid_g), .vid_b(vid_b),
