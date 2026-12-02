@@ -886,11 +886,11 @@ fn the_console_synthesises_for_the_xc7a100t() {
         cells(&report, "RAMB36E1"),
         cells(&report, "RAMB18E1")
     );
-    // Not a budget, a tripwire: the console as it stands is 57% of the
+    // Not a budget, a tripwire: the console as it stands is 44% of the
     // part's tables, and the RDP is still to come.
     // README.md has the figure.
     assert!(
-        (30_000..42_000).contains(&luts),
+        (25_000..31_000).contains(&luts),
         "{luts} LUT6: the console is not the size README.md says"
     );
     assert_eq!(

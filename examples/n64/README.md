@@ -343,20 +343,23 @@ pin — from this directory (the files are the twenty
 
 | | used | of the XC7A100T |
 |---|---|---|
-| LUT6 | 36 453 | 63 400 (57%) |
-| flip-flops | 7 069 | 126 800 |
-| CARRY4 | 1 640 | |
+| LUT6 | 28 057 | 63 400 (44%) |
+| flip-flops | 6 986 | 126 800 |
+| CARRY4 | 983 | |
 | DSP48E1 | 14 | 240 |
-| block RAM | 3 RAMB36E1 and 6 RAMB18E1 | 135 RAMB36 |
+| block RAM | 3 RAMB36E1 and 19 RAMB18E1 | 135 RAMB36 |
 
 Before the RSP went in it was 19 042 LUT6 and 5 956 flip-flops, and
-without the processor's FPU (`--param FPU=0`) 14 435 and 5 498.
+without the processor's FPU (`--param FPU=0`) 14 435 and 5 498. With the
+RSP as it was first built, 16 800 lookup tables of it, the console was
+36 453 and 57% of the part; its author's area pass took 8 400 of them
+back.
 
 Each block mapped alone, on the same part:
 
 | Block | LUT6 | Flip-flops |
 |---|---|---|
-| `n64_rsp` | 16 800 (its README) | |
+| `n64_rsp` | 8 589 (its README) | 1 036 |
 | `vr4300`, with its FPU and without | 13 255 and 8 960 (its README) | 3 215 and 2 760 |
 | `sdram_burst`, three ports, CAS latency 2 | 2 016 | 1 227 |
 | `n64_pi` | 1 072 | 343 |
@@ -369,19 +372,21 @@ Each block mapped alone, on the same part:
 The rest is `n64_core`'s map, the cartridge, the processor's bridge and
 the two clock-enable accumulators. (`sdram_burst` was measured before
 it gained an optional input that this console ties off.) **So the
-console without an RDP is 57% of the part's lookup tables**, and
-`docs/n64.md` §5 puts the RDP alone at 20 000 to 30 000: as the blocks
-stand, the whole console does not fit this part.
+console without an RDP is 44% of the part's lookup tables**, and
+`docs/n64.md` §5 puts the RDP alone at 20 000 to 30 000: 48 000 to
+58 000 of 63 400 for the whole, which is a fit on paper at one end of
+that estimate and not one a router would thank anybody for at the
+other. (At 36 453 this paragraph said the console did not fit.)
 
 ## Timing
 
 **The figure below is for the console before the VI, the AI, the SI,
 the processor's FPU and the RSP were added** — 12 733 LUT6, of which
-this one is 36 453 — and with the sources of that console in place of
+this one is 28 057 — and with the sources of that console in place of
 the list in the command. **This console has not been placed and
 routed.** Alone on this part, by their own READMEs, the FPU is 14.15 ns
-and the RSP 15.7 ns, both inside the 16 ns and the second barely; what
-the whole makes of it is not known.
+and the RSP 14.60 ns, both inside the 16 ns; what the whole makes of it
+is not known.
 
 **14.87 ns between registers, against the 16 ns of 62.5 MHz.** That is
 the flow's own timing model (`--timing-driven`, fitted to Vivado's timer

@@ -451,11 +451,12 @@ fn the_boot_stub_leaves_what_the_executor_starts_from() {
         }
         // The cartridge's first 4 KiB, read back out of the RSP's data
         // memory through the processor's own bus on the executor, and
-        // out of the RTL's memory.
+        // out of the RTL's memory: sixteen memories of bytes there, one
+        // for each address modulo sixteen (`n64_rsp.v`, "The memories").
         let top = console.sim.top_name().to_owned();
-        let lanes: Vec<_> = (0..4)
+        let lanes: Vec<_> = (0..16)
             .map(|i| {
-                let suffix = format!("rsp.dmem{i}");
+                let suffix = format!("rsp.g_dm[{i}].mem");
                 let all = console.sim.memories();
                 all.iter()
                     .find(|(name, _)| name.ends_with(&suffix))
@@ -474,10 +475,10 @@ fn the_boot_stub_leaves_what_the_executor_starts_from() {
                 "the executor's DMEM word {word}"
             );
             let mut got = 0u32;
-            for lane in &lanes {
+            for at in 4 * word..4 * word + 4 {
                 let byte = console
                     .sim
-                    .get_mem(*lane, u64::from(word))
+                    .get_mem(lanes[(at % 16) as usize], u64::from(at / 16))
                     .and_then(|v| v.to_u64())
                     .expect("a byte of DMEM");
                 got = got << 8 | u32::try_from(byte).expect("a byte");

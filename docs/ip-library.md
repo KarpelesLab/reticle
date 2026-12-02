@@ -208,7 +208,7 @@ IS-Viewer, scans out a framebuffer the program draws, plays the samples
 it queues and reads it one controller. There is no RSP and no RDP yet,
 no filter on the picture, and no game, ever. On the XC7A100T-FGG484
 that console, with the RSP of [`ip/cpu/n64_rsp`](../ip/cpu/n64_rsp) in
-it, is 36 453 LUT6 and 7 069 flip-flops, 57% of the part's tables with
+it, is 28 057 LUT6 and 6 986 flip-flops, 44% of the part's tables with
 no RDP; what has and has not been timed is in its README,
 and none of the six new packages is in the footprint table below;
 their numbers are in `examples/n64/README.md`. Each has a README that
