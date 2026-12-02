@@ -30,13 +30,14 @@ as a second opinion on what MIPS III says.
 ip/cpu/vr4300/
   reticle.ip
   rtl/vr4300.v           the core: decode, datapath, CP0, the state machine
+  rtl/vr4300_seg.v       which segment an address is in, in which mode
   rtl/vr4300_tlb.v       32 entries, compared at once, read at one address
   rtl/vr4300_muldiv.v    HI, LO and the eight multiplies and divides
   rtl/vr4300_fpu.v       CP1, when the parameter FPU is 1
 tools/vr4300_model.py    the same machine as a program: the specification
-testdata/ip/vr4300_corpus.txt   what the model says 46 programs do
+testdata/ip/vr4300_corpus.txt   what the model says 47 programs do
 testdata/ip/vr4300_cp1_corpus.txt   and 14 more on a processor with CP1
-testdata/ip/vr4300_cache_corpus.txt and 20 on one with its caches
+testdata/ip/vr4300_cache_corpus.txt and 21 on one with its caches
 testdata/ip/vr4300_timing.v     the core behind four pins, to time it
 tests/ip_vr4300.rs       the core held to the model, the model to hardware
 ```
@@ -67,6 +68,7 @@ instruction against a memory that answers at once, counted by
 | a load or store of a doubleword (two bus transfers) | 4 |
 | TLBP | 3 |
 | anything through the TLB | +1 for each of the fetch and the data access |
+| the instruction after an exception is taken, an ERET, a likely branch that nullifies its slot, or a write to Status or Config | +1: its segment is judged again ([The console's clock](#the-consoles-clock-16-ns)) |
 | MULT, MULTU | 8 |
 | DMULT, DMULTU | 11 |
 | DIV, DIVU | 35 |
@@ -74,7 +76,7 @@ instruction against a memory that answers at once, counted by
 
 With three instructions in ten touching memory that is about **2.3
 clocks an instruction, 0.43 instructions a clock**, before the bus adds
-anything. (Over the test corpus it is 2.48 — but the corpus is a quarter
+anything. (Over the test corpus it is 2.61 — but the corpus is a quarter
 exception handlers and TLB traffic, so that is a number about the corpus.)
 
 The part runs at 93.75 MHz and at best retires an instruction a cycle.
@@ -202,7 +204,7 @@ supervisor and user mode without that mode's X bit.
   interlock, cycle counts. `Count` and `Random` therefore see
   *instructions* where the part's see pipeline cycles; with
   `COUNT_ON_STEP=0` Count is driven from outside instead.
-- **Bus errors, watch exceptions, reverse-endian mode, the soft-reset
+- **Bus errors, watch exceptions, the soft-reset
   pin, TLB shutdown** (`Status.TS` is never set; two entries matching is
   resolved to the lower).
 - **CP2's loads and stores** (LWC2, LDC2, SWC2, SDC2) raise Reserved
@@ -290,9 +292,9 @@ model alone:
 
 | Test | Catches | Does not catch |
 |---|---|---|
-| `the_core_runs_the_corpus_as_the_model_does` | any difference between the RTL and the model in what a step did: which address, which register, what value, exception or not — over 46 programs and 21 518 steps, then the registers, HI, LO, the program counter and every word written | anything both got wrong; anything no program does. The random programs do not reach user mode or the TLB; the directed ones do |
+| `the_core_runs_the_corpus_as_the_model_does` | any difference between the RTL and the model in what a step did: which address, which register, what value, exception or not — over 47 programs and 22 976 steps, then the registers, HI, LO, the program counter and every word written | anything both got wrong; anything no program does. The random programs do not reach user mode or the TLB; the directed ones do |
 | `…_on_a_bus_that_makes_it_wait` | a dependence on the bus answering at once | a memory that answers *wrongly* |
-| `a_broken_core_does_not_pass` | a harness that cannot fail: five faults, each the manual's reading of something the part does differently or an off-by-one, each caught by the case that exists for it | faults outside those five behaviours |
+| `a_broken_core_does_not_pass` | a harness that cannot fail: nine faults — five the manual's reading of something the part does differently or an off-by-one, three of Status.RE, and a fetch that does not wait for its segment to be judged again — each caught by the case that exists for it | faults outside those nine behaviours |
 | `instructions_take_the_clocks_the_header_says` | the table above drifting from the RTL | |
 | `count_follows_count_tick_when_it_is_not_counting_steps` | Count not being the number of ticks, or IP7 rising on the wrong one, in the build a console uses — every other test sets `COUNT_ON_STEP` | a tick lost during a multiply or a TLB search, which its program never does |
 | `the_committed_corpus_is_what_the_model_writes` | a model fix that leaves old vectors behind | |
@@ -314,10 +316,11 @@ assembler, whose encodings QEMU accepts.
 **The model has since run a real program, and the RTL has not.** The
 model's transcription to Rust (`tests/n64/`, held to the model by this
 corpus) runs n64-systemtest's own ROM, compiled by rustc and booted by
-libdragon's boot code, to its last line: of its 3 721 tests the 15 that
+libdragon's boot code, to its last line: of its 3 721 tests the 9 that
 fail are all tests of something that executor does not have — an RDP,
-reverse endian, MI's repeat mode — and every test of the integer core, the
-exceptions, the TLB, CP0, the privilege modes, CP1 and the caches passes. That is the model held to
+MI's repeat mode — and every test of the integer core, the exceptions,
+the TLB, CP0, the privilege modes, CP1, the caches and reverse endian
+passes. That is the model held to
 consoles by a ROM rather than by the 762 values transcribed from its
 source, and it found one thing the transcription could not: the COP0
 row in the table above. `docs/n64.md` section 10 has the account.
@@ -428,6 +431,10 @@ What qualifies these figures:
 
 So: about 71 MHz as built with the FPU, and not 93.75.
 
+(That was the core of 2026-12-02. Its latest paths have since been
+shortened and it is 12 to 13 ns with the FPU, with or without the
+caches: [The console's clock](#the-consoles-clock-16-ns).)
+
 ## The caches
 
 With `CACHE = 1` the core has the part's two caches, and with the
@@ -481,8 +488,9 @@ slow for the ROM. The chain is the one the FPU has —
    else's.
 2. `tools/vr4300_model.py` with `Cpu(cache=True)` is the same caches,
    and `testdata/ip/vr4300_cache_corpus.txt` is what it says 20
-   programs do: six directed — one each for those three rules, which is
-   all that holds them anywhere — ten random and four that work the
+   programs do: seven directed — one each for those three rules, which
+   is all that holds them anywhere, and one of Status.RE — ten random
+   and four that work the
    TLB. With the caches, "memory at the end" is memory *as it is*,
    without what the data cache still holds, so a store that reached the
    bus when it should not have, or did not when it should, is a word
@@ -491,10 +499,10 @@ slow for the ROM. The chain is the one the FPU has —
 
 | Test | Catches | Does not catch |
 |---|---|---|
-| `the_cached_core_runs_the_cache_corpus_as_the_model_does` | any difference from the model over the 20 programs, 8 422 steps: each step's event, the registers, and memory as the caches left it. And the bus's promise: a word `bus_len` announces others after is followed by them, at the next addresses, the request never dropped | what the model and the RTL share; *when* anything happens — a cache that never hit would pass |
+| `the_cached_core_runs_the_cache_corpus_as_the_model_does` | any difference from the model over the 21 programs, 9 880 steps: each step's event, the registers, and memory as the caches left it. And the bus's promise: a word `bus_len` announces others after is followed by them, at the next addresses, the request never dropped | what the model and the RTL share; *when* anything happens — a cache that never hit would pass |
 | `…_on_a_bus_that_makes_it_wait` | a fill or a write-back that depends on the bus's timing | |
 | `the_cached_core_runs_the_cache_vectors_the_model_generates_now` | the same over 52 more random programs, step by step (needs `python3`) | |
-| `a_broken_cache_does_not_pass` | a corpus that cannot fail: thirteen faults — the three rules above; a store that does not make its line dirty; a dirty line replaced without being written back; Hit_Invalidate writing back; a line written back to the wrong home; TagLo's states read and stored wrongly; Fill reading nothing; an instruction line four words long; an instruction or a doubleword's second half taken from where the last lookup was — each caught by a named case | faults outside those |
+| `a_broken_cache_does_not_pass` | a corpus that cannot fail: fifteen faults — the three rules above; a store that does not make its line dirty; a dirty line replaced without being written back; Hit_Invalidate writing back; a line written back to the wrong home; TagLo's states read and stored wrongly; Fill reading nothing; an instruction line four words long; a fetch that does not wait when its segment and its line were another address's; a doubleword's second half taken from where its first was; with Status.RE an instruction or a word taken from the cache where it lies — each caught by a named case | faults outside those |
 | `the_caches_make_a_loop_faster` | a cache that does not hit: a loop that is in the caches makes **no bus transfer at all**, counted, and takes the clocks of the table at the top of this page whatever the memory | how long a miss takes |
 | `the_fpu_and_the_caches_run_the_cp1_programs_together` | the two options meeting: the CP1 programs generated for a processor with both (`gen --cp1 --cached`), where the fetch a floating-point exception makes comes through the instruction cache and the unit's loads and stores through the data cache — 14 programs, 312 exceptions (needs `python3`) | |
 | `the_bus_says_what_an_access_is` | `bus_size` and `bus_lo` on each kind of access, with and without the caches | either during a fill, where nothing reads them |
@@ -508,9 +516,10 @@ first, and the corpus changed with it.
 edge before the state that wants them — the next instruction's address
 while this one completes, a load's while EXEC adds it up — so the table
 at the top of this page holds unchanged for code and data that are in.
-Where the address could not be given early (after an exception, ERET or
-a nullified likely branch; the second half of a doubleword; an
-unaligned doubleword) the lookup takes one clock more. A miss is the
+Where the address could not be given early (after an exception, ERET, a
+nullified likely branch or a write to Status or Config; the second half
+of a doubleword; an unaligned doubleword) the lookup takes one clock
+more. A miss is the
 line's words on the bus, four or eight, and three clocks around them; a
 dirty line being replaced is four more words first.
 
@@ -592,6 +601,11 @@ the 0.2 ns by which the cached build fits 62.5 MHz is less than that.
 **It is not established that the core with its caches closes the
 console's clock.**)
 
+**That was so on 2026-12-03 and is no longer the state of things.** The
+path named below was shortened afterwards and the build the console
+uses was timed on two seeds: [The console's clock](#the-consoles-clock-16-ns).
+What follows is left as it was written.
+
 With the caches the latest endpoints are the enables of `npc`, `pc`,
 `random`, `lladdr` and `bd`, 15.5 to 15.8 ns, and the register file at
 15.0: one path, from the state register through the address's segment
@@ -625,8 +639,177 @@ The build with the FPU *and* the caches has not been timed.
 **Not verified:** anything on a part; the caches in a console, which
 `examples/n64` does not yet build; a real program on this RTL —
 n64-systemtest's cache tests pass on the executor and have never run
-here. `Status.RE` is still not built, and six of that ROM's tests are
-about what it does to a cache line.
+here.
+
+## The console's clock: 16 ns
+
+`examples/n64` runs everything on one 62.5 MHz clock, and builds this
+core with its FPU and its caches. That build had never been timed, and
+the nearest thing that had — the caches without the FPU, 15.77 ns in
+[The caches](#the-caches) — fitted by less than two runs of one build
+differ by. Measured on 2026-12-03, with the flow of branch
+`feat/xc7-flow-speed` (`b67185f9`), which loads as much of the part as
+the design wants, so no `--region`:
+
+```sh
+reticle fpga testdata/ip/vr4300_timing.v ip/cpu/vr4300/rtl/*.v \
+    --top vr4300_timing --param FPU=1 --param CACHE=1 \
+    --device xc7a100t-fgg484 --speed-grade 2 \
+    --constraints testdata/ip/vr4300_timing.rcf \
+    --timing-driven --place-effort 1 --place-seed <1|2> \
+    --bitstream harness.bit --timing-endpoints endpoints.txt
+```
+
+| FPU | caches | the core | seed 1 | seed 2 | seed 3 | latest endpoint |
+|---|---|---|---|---|---|---|
+| yes | yes | as it was (`c2d46caa`) | 15.95 ns | 15.68 ns | | `bpc`, `pc`, `npc`: a cache hit to `retire` |
+| yes | yes | the segment judged early, the TLB's match registered | 13.12 ns | 13.45 ns | | `u_md.hi_r`: the multiplier |
+| yes | yes | and Status.RE | 14.39 ns | 14.08 ns | | the floating-point registers' write data, by way of the adder; `u_md.hi_r` |
+| yes | yes | **and the two below: as it is** | **12.17 ns** | **12.95 ns** | **12.31 ns** | the TLB entries' write enables: EXEC's commit |
+| yes | no | as it is | 12.08 ns | | | the same |
+| no | yes | as it is | 13.60 ns | 13.03 ns | | the register file's write enable: EXEC's commit |
+| no | no | as it is | 11.97 ns | | | the TLB's registered match; `st_lo` |
+
+**With its FPU and its caches the core is 12.2, 12.3 and 13.0 ns on three placement
+seeds, against the console's 16 and the 14 that was asked for.** The
+uncached builds are still there and are faster. These are this flow's
+estimates at a tenth of the default placement effort; nothing has been
+loaded into a part. Every one of the bitstreams decoded back with no bit
+unexplained and the arcs the router chose (the first seed of the last
+FPU-and-caches row: 935 430 bits).
+
+Two changes made the difference, and neither is on the path of a hit;
+two more took out what the third row shows:
+
+**The segment is judged a state early** (`rtl/vr4300_seg.v`). Which
+segment an address is in — a comparison of its upper 33 bits, then the
+mode — used to be worked out in the state that used the address, ahead
+of everything else that state did; it was the first six nanoseconds of
+the path from a cache hit to the program counter. It is now worked out
+beside the address and registered with it: for a load or a store, out
+of the adder in EXEC as `maddr` is; for a fetch, out of `npc` while the
+instruction before is in flight. `npc` is where the program counter
+goes next unless the instruction faults, returns or nullifies its slot,
+and the mode it is judged in stands unless Status or Config is written;
+in those cases FETCH waits one clock while it is judged again
+(`fs_good`). That clock is the one the instruction cache's lookup
+already cost in the first three cases, so with the caches only a write
+to Status or Config is slower than before.
+
+**The TLB's match is registered** (`rtl/vr4300_tlb.v`). The 32
+comparisons, the priority encode, the read of the entry they pick and
+the choice of frame were one path in the TLB state, and had been the
+core's latest since its first build. The comparisons are now made in
+the state *before* — the FETCH or MEM that finds it needs a
+translation, the EXEC that decodes TLBP, each of which had the address
+in a register and nothing to do with it — and the entry is read in the
+TLB state from the registered match. No clock is added anywhere.
+
+**Status.RE moved nothing itself, and the row with it is a lesson about
+these figures.** It is three XORs on address bits; the paths that came
+out latest with it are in the FPU and the multiplier, which it does not
+touch, and they were 13.0 and 13.1 ns one row up. A netlist a little
+different is placed differently, and at this placement effort that is
+worth a nanosecond on a path with a long hop in it. So those two paths
+were shortened rather than argued with:
+
+- **What starts the FPU, the multiplier and the divider no longer waits
+  for the adder.** They were started by "EXEC found no exception", and
+  two of EXEC's exceptions — overflow and trap — come out of the 64-bit
+  adder. No instruction that goes to one of those units can raise
+  either, so they are started by the four exceptions the decode alone
+  knows. Nothing changes but the path.
+- **The multiplicand is registered** when a multiply starts (64
+  flip-flops). It came out of the register file through the
+  instruction's decode on every one of the multiplier's cycles, ahead
+  of three products and two sums.
+
+Neither adds a clock.
+
+What each costs, in clocks, counted by the tests on the corpora as they
+were before the reverse-endian cases were added:
+
+| | the loop in the caches | integer corpus, no caches (21 518 steps) | cache corpus (8 422 steps) | CP1 corpus (14 637 steps) |
+|---|---|---|---|---|
+| before | 2.33 an instruction | 53 325: 2.478 a step | 30 328: 3.601 | 47 022: 3.213 |
+| the segment judged early | 2.33 | 54 893: 2.551 | 30 362: 3.605 | 47 728: 3.261 |
+| the TLB's match registered | 2.33 | 54 893 | 30 362 | 47 728 |
+| the units' start; the multiplicand | 2.33 | the same | the same | the same |
+
+The loop pays nothing. The integer corpus pays 2.9 per cent because a
+quarter of it is exception handlers, and without the caches every
+exception and every ERET now costs the clock; the cache corpus pays a
+thousandth. Status.RE adds no state and no clock; with its two cases
+the corpora are 22 976 steps in 60 000 clocks and 9 880 in 36 831.
+
+In lookup tables and flip-flops, by `--report` with one binary, all of
+it and Status.RE together:
+
+| FPU | caches | LUT6 before | now | flip-flops before | now |
+|---|---|---|---|---|---|
+| no | no | 8 936 | 9 081 | 2 762 | 2 832 |
+| no | yes | 9 759 | 9 861 | 2 877 | 2 947 |
+| yes | no | 13 318 | 13 511 | 3 216 | 3 284 |
+| yes | yes | 14 158 | 14 439 | 3 335 | 3 403 |
+
+What is latest now, in every build, is EXEC's commit: operands out of
+the register file, the 64-bit adder, overflow and trap, and then
+whatever the instruction enables — the TLB's entries, the register
+file, Status. It is 12 to 13 ns, and 13.6 on one seed of the cached
+build without the FPU. The row for Status.RE says how far to trust a
+single figure here: about half a nanosecond either way.
+**Not done:** giving the instructions that can overflow or trap a
+second clock in EXEC, which would take the adder out of every other
+instruction's commit as well.
+
+## Reverse endian
+
+`Status.RE` in user mode makes memory little-endian. On a big-endian
+bus that is nothing but the address: the byte at address A is the one
+at `A ^ 7`, the halfword the one at `A ^ 6`, the word — and so an
+instruction — the one at `A ^ 4`, and the doubleword where it was. The
+unaligned loads and stores (LWL, LWR, LDL, LDR and the four stores) are
+their big-endian selves at `A ^ 7`. What is checked for alignment,
+translated, and reported in BadVAddr is the address the program used. A
+cache line holds memory as memory has it, since only where in its
+doubleword an access lands has changed.
+
+**Where it comes from.** That RE exists and is user mode's: the manual,
+figure 6-5 and 12.9.2. Everything else above: n64-systemtest's
+`endian_re/mod.rs`, eight tests — execution from cached and uncached
+pages, every size of load and store with CP1's, the unaligned ones at
+every offset, a cache line filled with RE set and written back with it
+clear, and BadVAddr. All eight pass on the executor (`tests/n64/cpu.rs`);
+six failed before and the excuse is gone, which leaves that ROM at 9
+failures of 3 721, none of them the processor's.
+
+Seven of the rules were then broken in the executor one at a time. The
+ROM notices six: a byte placed as a halfword, an instruction fetched
+where it lies, the unaligned loads given the word's rule, the unaligned
+doubleword stores not reversed, the reversed address reported, LWC1 not
+reversed. It does **not** notice supervisor mode being reversed too —
+it only tries user mode — so that RE leaves supervisor and kernel mode
+alone is the manual's word and nothing else's.
+
+**How the RTL is held.** The model has it (`Cpu.rev`), and one program
+of every size of load and store, the unaligned ones at every offset, a
+TLB miss and two address errors is in both committed corpora
+(`reverse_endian`, and `cache_reverse_endian` out of the caches). It
+runs four times: in user mode with RE in 32-bit and in 64-bit
+addressing, from a page where its instructions lie in exchanged pairs;
+and in supervisor mode with RE and user mode without, from a page where
+they lie straight — which is the case that holds the supervisor rule.
+In the RTL it is an XOR on three address bits after everything that
+checks them. Five deliberate faults: supervisor mode reversed, a fetch
+not reversed, a byte placed as a halfword (`a_broken_core_does_not_pass`),
+and an instruction or a word taken from the cache where it lies
+(`a_broken_cache_does_not_pass`).
+
+**Not checked:** LWR's rule that only a load reaching bit 31
+sign-extends is applied to the reversed offset, and the ROM's operand
+there has a zero upper word, so that is unmeasured; `bus_lo` under RE
+is the reversed low bits, and what a device makes of them nobody has
+measured; and, as everywhere here, nothing on a part.
 
 ## The FPU
 
