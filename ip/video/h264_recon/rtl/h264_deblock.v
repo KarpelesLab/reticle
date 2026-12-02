@@ -296,17 +296,43 @@ module h264_deblock #(
                             : (filt_inner && !(luma && t8x8 && (op_vert ? op_e[0] : band[0])));
     wire [2:0] op_bs = edge_on ? op_bs_raw : 3'd0;
 
-    // qPav (8-453): with the left or top macroblock on a macroblock edge.
+    // indexA and indexB (8-453 to 8-455) of the plane's three kinds of
+    // edge: inside the macroblock, its left edge and its top edge, with
+    // the macroblock on the other side's QP in qPav. They are registers,
+    // right from the cycle after the plane or the macroblock changes,
+    // and no edge is filtered until a band has been loaded, which is
+    // nine cycles or more. They were formed as each line was taken, in
+    // front of the tables.
+    function [11:0] index_ab;             // {indexA, indexB}
+        input [5:0] qp_p;
+        input [5:0] qp_q;
+        reg [6:0] qpav;
+        reg signed [7:0] ia_s, ib_s;
+        begin
+            qpav = ({1'b0, qp_p} + {1'b0, qp_q} + 7'd1) >> 1;
+            ia_s = $signed({1'b0, qpav}) + {{3{off_a[4]}}, off_a};
+            ib_s = $signed({1'b0, qpav}) + {{3{off_b[4]}}, off_b};
+            index_ab = {ia_s[7] ? 6'd0 : ((ia_s > 8'sd51) ? 6'd51 : ia_s[5:0]),
+                        ib_s[7] ? 6'd0 : ((ib_s > 8'sd51) ? 6'd51 : ib_s[5:0])};
+        end
+    endfunction
+
     wire [5:0] qp_q = (plane == 2'd0) ? qp_y : (plane == 2'd1) ? qp_cb : qp_cr;
-    wire [5:0] qp_p = !mb_edge ? qp_q :
-                      op_vert ? ((plane == 2'd0) ? qp_y_left : (plane == 2'd1) ? qp_cb_left : qp_cr_left)
-                              : ((plane == 2'd0) ? qp_y_top  : (plane == 2'd1) ? qp_cb_top  : qp_cr_top);
-    wire [6:0] qpav = ({1'b0, qp_p} + {1'b0, qp_q} + 7'd1) >> 1;
-    wire signed [7:0] ia_s = $signed({1'b0, qpav}) + {{3{off_a[4]}}, off_a};
-    wire signed [7:0] ib_s = $signed({1'b0, qpav}) + {{3{off_b[4]}}, off_b};
-    // 8-454 / 8-455.
-    wire [5:0] index_a = ia_s[7] ? 6'd0 : ((ia_s > 8'sd51) ? 6'd51 : ia_s[5:0]);
-    wire [5:0] index_b = ib_s[7] ? 6'd0 : ((ib_s > 8'sd51) ? 6'd51 : ib_s[5:0]);
+    wire [5:0] qp_l = (plane == 2'd0) ? qp_y_left : (plane == 2'd1) ? qp_cb_left : qp_cr_left;
+    wire [5:0] qp_t = (plane == 2'd0) ? qp_y_top  : (plane == 2'd1) ? qp_cb_top  : qp_cr_top;
+    reg  [11:0] ix_in, ix_left, ix_top;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            ix_in <= 12'd0; ix_left <= 12'd0; ix_top <= 12'd0;
+        end else begin
+            ix_in   <= index_ab(qp_q, qp_q);
+            ix_left <= index_ab(qp_l, qp_q);
+            ix_top  <= index_ab(qp_t, qp_q);
+        end
+    end
+    wire [11:0] ix = !mb_edge ? ix_in : (op_vert ? ix_left : ix_top);
+    wire [5:0]  index_a = ix[11:6];
+    wire [5:0]  index_b = ix[5:0];
 
     wire [7:0] tb_alpha;
     wire [4:0] tb_beta;

@@ -132,9 +132,24 @@ module h264_recon #(
         end
     end
 
-    wire [21:0]  r1 = ring1[b1_cnt];
-    wire [82:0]  r2 = ring2[b2_cnt];
-    wire [183:0] r3 = ring3[c_cnt];
+    // Each reader has its entry in a register, a cycle behind its
+    // counter: the entry was written before the stage ahead finished the
+    // macroblock, so the only cycle in which the register is not yet the
+    // entry is the one after the reader's own `done`. `h264_residual`
+    // and `h264_intra` read their parameters in the cycle of `go`, so
+    // their `go` waits that cycle out (`b1_hold`, `b2_hold`);
+    // `h264_deblock` reads nothing until the cycle after, and does not
+    // wait. Until 3 December 2026 the stages read the ring's lookup-table
+    // memory directly, in front of everything they did with it.
+    reg [21:0]  r1;
+    reg [82:0]  r2;
+    reg [183:0] r3;
+    always @(posedge clk) begin
+        r1 <= ring1[b1_cnt];
+        r2 <= ring2[b2_cnt];
+        r3 <= ring3[c_cnt];
+    end
+    reg         b1_hold, b2_hold;
 
     // -----------------------------------------------------------------
     // Stage B1
@@ -145,7 +160,7 @@ module h264_recon #(
     wire [39:0] rr_data;
     wire [23:0] zf0, zf1;
     wire [2:0]  b1_ahead_b2 = b1_cnt - b2_cnt;
-    wire        b1_go = !b1_run && (a_cnt != b1_cnt) && (b1_ahead_b2 <= 3'd1);
+    wire        b1_go = !b1_run && !b1_hold && (a_cnt != b1_cnt) && (b1_ahead_b2 <= 3'd1);
 
     h264_residual residual (
         .clk(clk), .rst_n(rst_n),
@@ -168,7 +183,7 @@ module h264_recon #(
     wire [6:0]  ow_addr;
     wire [31:0] ow_data;
     wire [2:0]  b2_ahead_c = b2_cnt - c_cnt;
-    wire        b2_go = !b2_run && (b1_cnt != b2_cnt) && (b2_ahead_c <= 3'd2);
+    wire        b2_go = !b2_run && !b2_hold && (b1_cnt != b2_cnt) && (b2_ahead_c <= 3'd2);
 
     h264_intra #(.MAX_W_MBS(MAX_W_MBS)) intra (
         .clk(clk), .rst_n(rst_n),
@@ -302,7 +317,10 @@ module h264_recon #(
         if (!rst_n) begin
             b1_cnt <= 3'd0; b2_cnt <= 3'd0; c_cnt <= 3'd0;
             b1_run <= 1'b0; b2_run <= 1'b0; c_run <= 1'b0;
+            b1_hold <= 1'b0; b2_hold <= 1'b0;
         end else begin
+            b1_hold <= b1_done;
+            b2_hold <= b2_done;
             if (b1_go) b1_run <= 1'b1;
             if (b1_done) begin
                 b1_run <= 1'b0;
