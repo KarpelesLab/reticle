@@ -18,6 +18,7 @@
 //! | `the_rdp_runs_lists_the_executor_generates_now` | more cases from another seed |
 //! | `a_broken_rdp_does_not_pass` | deliberate faults in the RTL are each caught by the committed corpus |
 //! | `the_flag_is_cleared_by_mi_and_the_rsp_reaches_the_registers` | `dp_clear` lowers the interrupt; both register ports asking at once are both answered |
+//! | `the_mapped_netlist_runs_the_corpus` | the corpus on the netlist the flow maps the RTL to, when `RETICLE_RDP_NETLIST` names one; skipped, and says so, otherwise |
 //! | `clocks_a_pixel` (ignored) | nothing: it prints what a pixel costs in clocks |
 //!
 //! What none of this catches: anything the executor has wrong — of
@@ -48,8 +49,8 @@ use n64::rdp_corpus::{self, Case};
 use reticle::diag::Diagnostics;
 use reticle::ir::Design;
 use reticle::logic::Logic;
-use reticle::sim::NetHandle;
 use reticle::sim::compiled::{CompileOptions, CompiledSim};
+use reticle::sim::{NetHandle, SimOptions, Simulator};
 use reticle::source::SourceMap;
 use reticle::verilog::{Dialect, ElabOptions, NoIncludes, elaborate, parse_source};
 
@@ -114,6 +115,10 @@ fn sources() -> Vec<(String, String)> {
 }
 
 fn design_from(sources: &[(String, String)]) -> Design {
+    design_with_top(sources, "n64_rdp")
+}
+
+fn design_with_top(sources: &[(String, String)], top: &str) -> Design {
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();
     let mut files = Vec::new();
@@ -129,7 +134,7 @@ fn design_from(sources: &[(String, String)]) -> Design {
     }
     assert!(!diags.has_errors(), "{}", diags.render(&map));
     let refs: Vec<_> = files.iter().collect();
-    let options = ElabOptions::new(Dialect::Verilog2005).with_top("n64_rdp");
+    let options = ElabOptions::new(Dialect::Verilog2005).with_top(top);
     let design = elaborate(&refs, &options, &mut diags);
     assert!(!diags.has_errors(), "{}", diags.render(&map));
     design.expect("a design")
@@ -153,8 +158,58 @@ enum RamState {
 /// the port has been seen asking; a write's beats are taken as they are
 /// offered; a read's come a few cycles on, with no ready. A word is
 /// eighteen bits here: the ninth bits are kept.
+/// The RTL runs compiled, a step a clock. The netlist the flow maps it
+/// to does not qualify for that — its carry chains read as loops — and
+/// runs on the event simulator, the clock raised and lowered by hand.
+enum Engine<'d> {
+    Compiled(Box<CompiledSim<'d>>),
+    Event(Box<Simulator<'d>>),
+}
+
+impl Engine<'_> {
+    fn top_name(&self) -> &str {
+        match self {
+            Engine::Compiled(s) => s.top_name(),
+            Engine::Event(s) => s.top_name(),
+        }
+    }
+    fn net(&self, path: &str) -> Option<NetHandle> {
+        match self {
+            Engine::Compiled(s) => s.net(path),
+            Engine::Event(s) => s.net(path),
+        }
+    }
+    fn set(&mut self, net: NetHandle, value: Logic) {
+        match self {
+            Engine::Compiled(s) => s.set(net, value),
+            Engine::Event(s) => s.set(net, value),
+        }
+    }
+    fn get(&mut self, net: NetHandle) -> Logic {
+        match self {
+            Engine::Compiled(s) => s.get(net),
+            Engine::Event(s) => s.get(net),
+        }
+    }
+    fn step(&mut self) {
+        match self {
+            Engine::Compiled(s) => {
+                s.step();
+            }
+            Engine::Event(s) => {
+                let clk = s.net(&format!("{}.clk", s.top_name())).expect("a clock");
+                // A clock of 16 ns, in the primitive models' picoseconds.
+                s.run_for(8000);
+                s.set(clk, Logic::from_u64(1, 1));
+                s.run_for(8000);
+                s.set(clk, Logic::from_u64(0, 1));
+            }
+        }
+    }
+}
+
 struct Rdp<'d> {
-    sim: CompiledSim<'d>,
+    sim: Engine<'d>,
     /// Eighteen-bit words by their address.
     mem: HashMap<u32, u32>,
     state: RamState,
@@ -165,6 +220,22 @@ struct Rdp<'d> {
 
 impl<'d> Rdp<'d> {
     fn new(design: &'d Design) -> Rdp<'d> {
+        Rdp::with_engine(design, false)
+    }
+
+    fn with_engine(design: &'d Design, event: bool) -> Rdp<'d> {
+        if event {
+            let mut sim = Simulator::new(design, SimOptions::default())
+                .unwrap_or_else(|_| panic!("the netlist does not simulate"));
+            let clk = sim
+                .net(&format!("{}.clk", sim.top_name()))
+                .expect("a clock");
+            sim.set(clk, Logic::from_u64(0, 1));
+            // The models hold every register for the 100 ns after
+            // configuration that the part's global reset lasts.
+            sim.run_for(200_000);
+            return Rdp::reset(Engine::Event(Box::new(sim)));
+        }
         let options = CompileOptions {
             zero_init: true,
             ..CompileOptions::default()
@@ -176,6 +247,10 @@ impl<'d> Rdp<'d> {
                 why.join("\n  ")
             )
         });
+        Rdp::reset(Engine::Compiled(Box::new(sim)))
+    }
+
+    fn reset(sim: Engine<'d>) -> Rdp<'d> {
         let mut rdp = Rdp {
             sim,
             mem: HashMap::new(),
@@ -376,7 +451,10 @@ impl<'d> Rdp<'d> {
 /// Runs a case on the RTL as `rdp_corpus::run_on_executor` runs it on the
 /// executor, and says in words how what it did differs.
 fn differences(design: &Design, case: &Case) -> (Vec<String>, [u32; 17]) {
-    let mut r = Rdp::new(design);
+    differences_on(Rdp::new(design), case)
+}
+
+fn differences_on(mut r: Rdp, case: &Case) -> (Vec<String>, [u32; 17]) {
     for (i, w) in case.list.iter().enumerate() {
         for half in 0..4u32 {
             let word = (w >> (48 - 16 * half)) as u32 & 0xFFFF;
@@ -709,6 +787,111 @@ fn a_broken_rdp_does_not_pass() {
         }
     }
     assert!(missed.is_empty(), "the corpus did not notice: {missed:#?}");
+}
+
+/// The RDP's ports again, round the netlist the flow maps it to: the
+/// mapped top's own nets carry the names of its pads.
+const MAPPED_WRAPPER: &str = "
+module n64_rdp_mapped (
+    input  wire        clk, rst_n, reg_req, reg_we,
+    input  wire [19:2] reg_addr,
+    input  wire [31:0] reg_wdata,
+    output wire        reg_ready,
+    output wire [31:0] reg_rdata,
+    output wire        irq,
+    input  wire        dp_clear, dp_req, dp_we,
+    input  wire [2:0]  dp_addr,
+    input  wire [31:0] dp_wdata,
+    output wire        dp_ready,
+    output wire [31:0] dp_rdata,
+    output wire        cmd_valid,
+    input  wire        cmd_ready,
+    output wire        cmd_we,
+    output wire [21:0] cmd_addr,
+    output wire [3:0]  cmd_len,
+    output wire        wr_valid,
+    input  wire        wr_ready,
+    output wire [17:0] wr_data,
+    output wire [1:0]  wr_be,
+    input  wire        rd_valid,
+    input  wire [17:0] rd_data,
+    input  wire        rd_last,
+    output wire        busy
+);
+    n64_rdp u (
+        .clk(clk), .rst_n(rst_n), .reg_req(reg_req), .reg_we(reg_we), .reg_addr(reg_addr),
+        .reg_wdata(reg_wdata), .reg_ready(reg_ready), .reg_rdata(reg_rdata), .irq(irq),
+        .dp_clear(dp_clear), .dp_req(dp_req), .dp_we(dp_we), .dp_addr(dp_addr),
+        .dp_wdata(dp_wdata), .dp_ready(dp_ready), .dp_rdata(dp_rdata),
+        .cmd_valid(cmd_valid), .cmd_ready(cmd_ready), .cmd_we(cmd_we), .cmd_addr(cmd_addr),
+        .cmd_len(cmd_len), .wr_valid(wr_valid), .wr_ready(wr_ready), .wr_data(wr_data),
+        .wr_be(wr_be), .rd_valid(rd_valid), .rd_data(rd_data), .rd_last(rd_last), .busy(busy)
+    );
+endmodule
+";
+
+/// The corpus again, on what the flow *maps* the RDP to: lookup tables,
+/// carry cells, flip-flops and DSP48E1s with the registers the mapper
+/// moved into them, each simulated by the flow's own model of the
+/// primitive. This is the check that the mapping kept the design — a
+/// register absorbed into a block with the wrong enable computes
+/// something else, and no simulation of the RTL can see it.
+///
+/// It needs the netlist, which the command line writes:
+/// `reticle fpga ip/video/n64_rdp/rtl/n64_rdp.v --top n64_rdp --device
+/// xc7a100t-fgg484 --output-dir DIR`, then `RETICLE_RDP_NETLIST=DIR/n64_rdp.v`.
+/// Without it the test says so and passes.
+///
+/// What it does not catch: a primitive whose model here is wrong in the
+/// same way as its use, and anything placement, routing or the bitstream
+/// do afterwards.
+#[test]
+fn the_mapped_netlist_runs_the_corpus() {
+    let Some(path) = std::env::var_os("RETICLE_RDP_NETLIST") else {
+        println!("skipped: RETICLE_RDP_NETLIST does not name a mapped netlist of the RDP");
+        return;
+    };
+    let netlist = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e}", PathBuf::from(&path).display()));
+    // Every primitive the netlist instantiates: a line of two spaces, a
+    // name in capitals, and its parameters or its instance name.
+    let mut names: Vec<String> = netlist
+        .lines()
+        .filter_map(|l| l.strip_prefix("  "))
+        .filter_map(|l| l.split([' ', '#']).next())
+        .filter(|n| {
+            n.len() > 2
+                && n.starts_with(|c: char| c.is_ascii_uppercase())
+                && n.chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        })
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    names.dedup();
+    assert!(names.iter().any(|n| n == "DSP48E1"), "{names:?}");
+    println!("primitives: {names:?}");
+    names.push("xc7_sim_lut".to_owned());
+    let library =
+        reticle::fpga::simulation_source("xc7", &names).expect("models of the primitives");
+    let design = design_with_top(
+        &[
+            ("n64_rdp_mapped.v".to_owned(), netlist),
+            ("xc7_sim.v".to_owned(), library),
+            ("wrapper.v".to_owned(), MAPPED_WRAPPER.to_owned()),
+        ],
+        "n64_rdp_mapped",
+    );
+    let cases = committed_cases();
+    for case in cases {
+        let (wrong, _) = differences_on(Rdp::with_engine(&design, true), case);
+        assert!(wrong.is_empty(), "{}:\n  {}", case.name, wrong.join("\n  "));
+        println!("{}: as the executor's", case.name);
+    }
+    println!(
+        "{} cases, the executor's on the mapped netlist",
+        cases.len()
+    );
 }
 
 /// How many clocks a pixel costs, counted and printed, never asserted:

@@ -231,6 +231,7 @@ anti-aliased, which is where a pixel's shade is taken off its corner.
 | `the_rdp_runs_lists_the_executor_generates_now` | ten more lists from another seed |
 | `a_broken_rdp_does_not_pass` | 45 deliberate faults in the RTL, each caught by the committed corpus. The first stage's 25: a command's length, the second START, the empty transfer, FREEZE, the interrupt, each coverage rule, the sticky bit, the change to XL, where the walk starts, the slope's dropped bit, crossed edges, the scissor's rejection and its field bit, a rectangle's last line, the fill colour's bytes, a line's first byte, the combiner's rounding, clamp and sign, alpha compare, the coverage written, the ninth bits, a burst at a row's end. And 20 for the pipeline and shade: a piece written before the pipeline is empty; the order of the coefficient words; the subline shade is taken on; the way back up the edge, missing and unasked; the line count's origin; the edge's fraction; each of the three sets of dropped bits; the run from the edge's pixel; the step along the line; the correction across, down and its two dropped bits; the clamp, both ways; shade's alpha as the colour's C; alpha compare decided once and not a pixel |
 | `the_flag_is_cleared_by_mi_and_the_rsp_reaches_the_registers` | `dp_clear`, and both register ports asking at once |
+| `the_mapped_netlist_runs_the_corpus` | the corpus again on **what the flow maps the RDP to** — lookup tables, carry cells, flip-flops, and DSP48E1s with the registers moved into them — each primitive simulated by the flow's own model of it. It needs the netlist the command line writes (`reticle fpga … --output-dir DIR`, then `RETICLE_RDP_NETLIST=DIR/n64_rdp.v`), says so and passes without it, and takes some minutes with it: the netlist does not qualify for the compiled simulator |
 | `clocks_a_pixel` (ignored) | prints, and asserts nothing: half a 320 by 240 image as one triangle costs 2.58 clocks a pixel flat and 2.61 shaded |
 
 Five of those faults were not caught by the corpus as first generated;
@@ -285,13 +286,26 @@ xc7a100t-fgg484 --speed-grade 2 --report`, as built on 2026-12-03:
 | LUT6 | 2 955 | **4 311**, six levels deep at most |
 | flip-flops | | 1 820 |
 | CARRY4 | 196 | 328 |
-| DSP48E1 | 0 | **8**: four for the combiner, a channel each, and four for the attribute datapath, whose three products the flow maps to four blocks (which of them is two was not looked at) |
+| DSP48E1 | 0 | **8**: four for the combiner, a channel each, three for the attribute datapath's three products, and one for the line's address, Y times the image's width |
 | RAM32M | 0 | 5: the piece's buffer |
 | block RAM | 0 | 0 |
 
-The combiner's multiply and the line address's were in lookup tables;
-the combiner's is in its blocks now and the line address's ten by
-eleven still is not.
+The combiner's multiply and the line address's were in lookup tables
+and both are in blocks now. (This said the attribute datapath took four
+blocks, one product split in two, and that the line address was still
+in lookup tables: nobody had looked. The eighth block is the line
+address.)
+
+**What the flow moved into the blocks**, read off the netlist it
+writes: into each combiner block its three input registers and its sum
+(`AREG`, `BREG`, `CREG`, `PREG`); into the three attribute blocks their
+product registers, and into two of them a copy of an operand register
+with that register's own enable on `CEB2` — the line count, and the
+major edge's fraction; into the line address's block both operands,
+the image's width and the line's Y, each with its own enable. Every
+one is the register the RTL has, with the enable the RTL gives it.
+`the_mapped_netlist_runs_the_corpus` is the check that this is so by
+more than reading.
 
 **Where the 1 350 went** is not measured piece by piece. By count of
 what was written: each channel of shade keeps 111 bits of coefficients
