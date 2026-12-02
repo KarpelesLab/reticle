@@ -570,9 +570,10 @@ dumps alone.
   `b_cavlc_skip_64x48` (`tests/ip_h264_dec.rs`, where boundary strengths
   from list 0 alone fail): this package's own tests feed it no B
   macroblock, so nothing here holds a B picture's `bs` rows to the
-  software model's, and the cross comparison — a block on list 0 beside
-  one on list 1 of the same picture — has not been told apart from the
-  straight one by any fault tried.
+  software model's. The cross comparison — a block on list 0 beside
+  one on list 1 of the same picture — was not told apart from the
+  straight one until `craft_b_direct` (3 December 2026), where
+  `fault_boundary_strength_not_across_lists` now fails.
 - SP and SI; MBAFF and fields.
 - **Errors**: an `ERROR` token ends the current macroblock as if it were
   complete, so the stages stay in step, but nothing is concealed and a

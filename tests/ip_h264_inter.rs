@@ -2812,11 +2812,10 @@ fn check_mvpred_b(sim: &mut CompiledSim<'_>, name: &str, rng: &mut Rng) -> [usiz
 /// sub-macroblocks not being there for the partitions after them, a
 /// wrong block set in the tokens of a list. Seven one-line faults were
 /// tried on it, 3 December 2026; six fail it.
-/// Would not catch: **colZeroFlag taken from list 0 alone** — the
-/// seventh fault, which passes: where these streams predict in spatial
-/// direct mode the co-located picture is a P picture, whose blocks all
-/// use list 0, so the fall-back to the co-located block's list 1 has
-/// met nothing; temporal direct, which is not built — the pictures that
+/// The seventh, colZeroFlag taken from the co-located block's list 0
+/// alone, passed until `craft_b_direct` was added, whose co-located
+/// picture is a B picture predicted from list 1; it fails now.
+/// Would not catch: temporal direct, which is not built — the pictures that
 /// use it are counted and left out, `b_pyramid_64x48`'s reference B
 /// pictures among them; col_short 0 (no stream has a long-term
 /// RefPicList1[0]); a misreading the model shares, whose check is
@@ -2834,6 +2833,7 @@ fn mvpred_matches_the_model_on_b_slices() {
         "b_cavlc_64x48",
         "b_cavlc_skip_64x48",
         "craft_b_syntax",
+        "craft_b_direct",
         "b_spatial_64x48",
         "b_pyramid_64x48",
         "high_mix_128x96",
@@ -3063,4 +3063,198 @@ fn inter_matches_the_model_on_b_slices() {
             "{name}: {two} two-list blocks, {one1} list-1 blocks"
         );
     }
+}
+
+/// Random B macroblocks through `h264_inter`: each list with its own
+/// random partitioning, reference and vectors, and each 8x8 predicted
+/// from list 0, list 1 or both, so that the rectangles the two lists
+/// would each merge into disagree in every way. weighted_bipred_idc 0;
+/// expected is this file's sample model for each list, and the rounded
+/// mean where a block has both.
+///
+/// It exists for faults the streams do not separate: the merge losing
+/// one of list 0's equalities once list 1 has vectors. On vectors laid
+/// out as partitions those bits are redundant with one another, so four
+/// macroblocks in ten have one of two vectors a block at random. Would
+/// catch: two blocks made one rectangle that differ in either list or
+/// in which lists they use, a rectangle's second pass combining with
+/// another rectangle's scratch words. Would not catch: the weights
+/// (the model's streams have those), nor a misreading of the mean
+/// shared with this file, which three lines cannot hide much of.
+#[test]
+fn inter_merges_two_lists_on_random_b_macroblocks() {
+    let design = inter_design();
+    let (mut split, mut both, mut corner) = (0, 0, 0);
+    for seed in 1..=10u64 {
+        let mut rng = Rng(0xB1B1_0000 ^ seed);
+        let (wm, hm) = (3usize, 2usize);
+        let frames: Vec<Frame> = (0..3)
+            .map(|_| Frame::random(&mut rng, 16 * wm, 16 * hm))
+            .collect();
+        let mut mem = Sdram::new(seed, 5, 15);
+        for (i, f) in frames.iter().enumerate() {
+            mem.store(i, f);
+        }
+        let mut dut = Inter::new(&design);
+        // List 0 names the frames in order, list 1 in reverse.
+        dut.list1.push(map_word(&[2, 1, 0]));
+        let maps = [map_word(&[0, 1, 2])];
+        let mut tokens = vec![
+            tok::make(tok::SPS_DIMS, ((wm as u32) << 12) | hm as u32),
+            tok::make(tok::SLICE_HDR, 1 << 20),
+            tok::make(tok::SLICE_FIRST, 0),
+            tok::make(tok::SLICE_QP, 0),
+        ];
+        let mut want = Vec::new();
+        for mby in 0..hm {
+            for mbx in 0..wm {
+                let mut lists = [
+                    random_mb_vectors(&mut rng, 3, false),
+                    random_mb_vectors(&mut rng, 3, false),
+                ];
+                // Four macroblocks in ten: one of two vectors a block,
+                // whichever way they fall, as sixteen 4x4 blocks may
+                // come out. Partition-shaped vectors alone leave the
+                // merge's bits redundant with one another, and a fault
+                // in one of them passes.
+                for l in &mut lists {
+                    let pick = [(l.0[0], l.1[0]), (l.0[15], l.1[15])];
+                    match rng.below(10) {
+                        0..=3 => {
+                            for i in 0..16 {
+                                let (r, v) = pick[rng.below(2) as usize];
+                                l.0[i] = r;
+                                l.1[i] = v;
+                            }
+                        }
+                        // And three in ten one of two an 8x8, for the
+                        // bits between 8x8s.
+                        4..=6 => {
+                            let q: [usize; 4] = std::array::from_fn(|_| rng.below(2) as usize);
+                            for i in 0..16 {
+                                let (r, v) = pick[q[(i / 8) * 2 + (i % 4) / 2]];
+                                l.0[i] = r;
+                                l.1[i] = v;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // Which lists each 8x8 uses: 1, 2 or 3.
+                // Three in ten: list 1 one vector throughout and list 0
+                // one vector in three 8x8s and another in the fourth,
+                // both lists used everywhere — where 16x16, 16x8 and
+                // 8x16 hang on list 0's bits between 8x8s alone.
+                let odd = rng.chance(30).then(|| (mbx + mby) % 4);
+                if let Some(q) = odd {
+                    let base = (lists[0].0[0], lists[0].1[0]);
+                    let other = (base.0, (base.1.0 + 5, base.1.1));
+                    let one = (lists[1].0[0], lists[1].1[0]);
+                    for i in 0..16 {
+                        let mine = (i / 8) * 2 + (i % 4) / 2 == q;
+                        (lists[0].0[i], lists[0].1[i]) = if mine { other } else { base };
+                        (lists[1].0[i], lists[1].1[i]) = one;
+                    }
+                    if q == 3 {
+                        corner += 1;
+                    }
+                }
+                let all = odd.is_some() || rng.chance(50);
+                let uses: [u64; 4] =
+                    std::array::from_fn(|_| if all { 3 } else { 1 + rng.below(3) });
+                let used = |lx: usize, i: usize| uses[(i / 8) * 2 + (i % 4) / 2] >> lx & 1 == 1;
+                tokens.push(tok::make(tok::MB_START, ((mbx as u32) << 12) | mby as u32));
+                tokens.push(tok::make(tok::MB_TYPE, 14 << 19));
+                let mut preds = Vec::new();
+                for (lx, (refs, mvs)) in lists.iter().enumerate() {
+                    for b in 0..16usize {
+                        let c = (b & 1) | ((b >> 1) & 2);
+                        let r = ((b >> 1) & 1) | ((b >> 2) & 2);
+                        let i = r * 4 + c;
+                        if !used(lx, i) {
+                            continue;
+                        }
+                        let bb = (lx as u32) << 23 | (b as u32) << 19;
+                        tokens.push(tok::make(tok::MV, bb | (mvs[i].0 as u32 & 0xFFFF)));
+                        tokens.push(tok::make(
+                            tok::MV,
+                            bb | (1 << 18) | (refs[i] << 13) | (mvs[i].1 as u32 & 0x1FFF),
+                        ));
+                    }
+                    let v: [Vec3; 16] = std::array::from_fn(|i| Vec3 {
+                        frame: if lx == 0 {
+                            refs[i] as usize
+                        } else {
+                            2 - refs[i] as usize
+                        },
+                        x: mvs[i].0,
+                        y: mvs[i].1,
+                    });
+                    preds.push(predict_mb(&frames, mbx, mby, &v));
+                }
+                tokens.push(tok::make(tok::MB_CBP, 0));
+                tokens.push(tok::make(tok::MB_QP, 26));
+                tokens.push(tok::make(tok::MB_END, 0));
+                for w in 0..96usize {
+                    let mut word = 0u32;
+                    for lane in 0..4usize {
+                        let i = if w < 64 {
+                            (w / 16) * 4 + w % 4
+                        } else {
+                            let k = (w - 64) % 16;
+                            (k / 4) * 4 + (4 * (k % 2) + lane) / 2
+                        };
+                        let a = preds[0][w] >> (8 * lane) & 255;
+                        let b = preds[1][w] >> (8 * lane) & 255;
+                        let px = match (used(0, i), used(1, i)) {
+                            (true, true) => (a + b + 1) >> 1,
+                            (true, false) => a,
+                            _ => b,
+                        };
+                        word |= px << (8 * lane);
+                    }
+                    want.push(word);
+                }
+                // The case the test is for: a top pair equal in list 1
+                // and not in list 0, both lists used.
+                for (q, lists_used) in uses.iter().enumerate() {
+                    let i = (q / 2) * 8 + (q % 2) * 2;
+                    if *lists_used == 3 {
+                        both += 1;
+                        let same = |lx: usize| {
+                            lists[lx].0[i] == lists[lx].0[i + 1]
+                                && lists[lx].1[i] == lists[lx].1[i + 1]
+                        };
+                        if same(1) && !same(0) {
+                            split += 1;
+                        }
+                    }
+                }
+            }
+        }
+        tokens.push(tok::make(tok::SLICE_END, 0));
+        tokens.push(tok::make(tok::PIC_END, 0));
+        let run = dut.run(&tokens, &maps, &mut mem, want.len(), 10);
+        if let Some(diff) = first_difference(&run.pred, &want) {
+            let at = run
+                .pred
+                .iter()
+                .zip(&want)
+                .position(|(a, b)| a != b)
+                .unwrap_or(0);
+            panic!(
+                "seed {seed}: macroblock {} word {}: {diff}",
+                at / 96,
+                at % 96
+            );
+        }
+    }
+    println!(
+        "{both} 8x8s from both lists, {split} with a top pair equal in list 1 only, {corner} \
+         macroblocks whose last 8x8 alone differs in list 0"
+    );
+    assert!(
+        split > 3 && corner > 1,
+        "the cases never occurred: {split}, {corner}"
+    );
 }

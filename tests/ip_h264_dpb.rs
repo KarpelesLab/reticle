@@ -1608,12 +1608,12 @@ fn run_dump(design: &Design, name: &str, text: &str, rng: &mut Rng) -> Seen {
 /// wrong side, list 1's exchange done when it should not be, list 1's
 /// modification applied to list 0 or started from list 0's prediction,
 /// a scale factor from the wrong pictures or rounded another way.
-/// Would not catch: **the exchange of list 1's first two entries left
-/// out or done wrongly** — no stream of the corpus has a B slice with
-/// every reference on one side of it, which the last assert states, so
-/// that rule has met nothing here or in the model; a long-term picture
-/// in a B slice's list, for the same reason, so the long-term bits of
-/// the table are only ever 0; nor an order count wrong in the model
+/// The exchange of list 1's first two entries is in one slice,
+/// `craft_b_direct`'s last (until that stream, 3 December 2026, it was
+/// in none, and this test asserted so).
+/// Would not catch: a long-term picture in a B slice's list — no stream
+/// has one, so the long-term bits of the table are only ever 0; nor an
+/// order count wrong in the model
 /// too, whose check is ffmpeg's pictures (`tests/h264_model.rs`).
 #[test]
 fn dpb_builds_b_lists_as_the_model_does() {
@@ -1625,6 +1625,7 @@ fn dpb_builds_b_lists_as_the_model_does() {
         "b_cavlc_64x48",
         "b_cavlc_skip_64x48",
         "craft_b_syntax",
+        "craft_b_direct",
         "b_pyramid_64x48",
         "b_spatial_64x48",
         "b_temporal_64x48",
@@ -1646,9 +1647,8 @@ fn dpb_builds_b_lists_as_the_model_does() {
     assert!(all.b_slices > 20, "B slices: {}", all.b_slices);
     assert!(all.l1_entries > 1, "no list 1 of two entries");
     assert!(all.modified_l1 > 0, "no modification of list 1");
-    // No stream of the corpus has a B slice whose references are all on
-    // one side of it: 8.2.4.2.3's exchange is built and has met no stream.
-    assert_eq!(all.exchanged, 0, "a stream has the exchange now: assert it");
+    // `craft_b_direct`'s last picture follows all its references.
+    assert!(all.exchanged > 0, "no slice whose lists start equal");
     assert!(all.weights.len() > 2, "implicit weights: {:?}", all.weights);
     assert!(all.out_of_order > 0, "no reordering");
 }

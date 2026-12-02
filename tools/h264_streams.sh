@@ -167,6 +167,12 @@ craft craft_dup_list
 # weights in a B slice, two entries in list 1, list 1 modified. Made with
 # ffmpeg 9.0.1.
 craft craft_b_syntax
+# What the B streams above leave unseparated: a reference B picture
+# predicted from list 1 alone as the co-located picture of spatial direct
+# prediction; a B picture after all its references, whose list 1 has its
+# first two entries exchanged; and one picture named by both lists in
+# neighbouring macroblocks. weighted_bipred_idc 0. Made with ffmpeg 9.0.1.
+craft craft_b_direct
 craft craft_reorder
 
 # Main and High: CABAC, B slices, the 8x8 transform, scaling matrices and

@@ -1110,7 +1110,198 @@ def b_syntax_stream():
     return bytes(out)
 
 
+def b_direct_stream():
+    """What the B streams of the corpus leave unseparated, over I_PCM
+    references, with weighted_bipred_idc 0 (the plain mean):
+
+      * a **reference B picture as RefPicList1[0]** of a later B picture
+        with spatial direct prediction, its macroblocks predicted from
+        list 1 alone with vectors of a quarter sample or none, or from
+        list 0 with larger ones: colZeroFlag (8.4.1.2.2) has to come
+        from the co-located block's list 1 where it has no list 0;
+      * a B picture **after every reference in output order**, so that
+        the two initial lists are equal and list 1's first two entries
+        change places (8.2.4.2.3), with two entries active in list 0:
+        refIdxL0 1 and refIdxL1 0 are then one picture, and macroblocks
+        predicted from it through one list lie beside macroblocks
+        predicted from it through the other with the same vector, where
+        the boundary strength is 0 only if pictures are compared across
+        lists (8.7.2.1). Its QP is 36 so that a strength of 1 there
+        would move samples.
+
+    Decoding order, by picture order count: 0 (IDR), 16 (P), 8 (B, a
+    reference), 4 (B), 20 (B). No macroblock has a residual."""
+    w, h = 4, 3
+    log2_fn, log2_poc = 4, 6
+    out = bytearray()
+    b = BitWriter()
+    b.u(8, 77)          # profile_idc: Main
+    b.u(8, 0x40)        # constraint_set1_flag
+    b.u(8, 30)          # level 3.0
+    b.ue(0)             # seq_parameter_set_id
+    b.ue(log2_fn - 4)
+    b.ue(0)             # pic_order_cnt_type
+    b.ue(log2_poc - 4)
+    b.ue(3)             # max_num_ref_frames
+    b.u(1, 0)           # gaps_in_frame_num_value_allowed_flag
+    b.ue(w - 1)
+    b.ue(h - 1)
+    b.u(1, 1)           # frame_mbs_only_flag
+    b.u(1, 1)           # direct_8x8_inference_flag
+    b.u(1, 0)           # frame_cropping_flag
+    b.u(1, 1)           # vui_parameters_present_flag
+    for _ in range(8):
+        b.u(1, 0)       # aspect ratio .. pic_struct: none present
+    b.u(1, 1)           # bitstream_restriction_flag
+    b.u(1, 1)           # motion_vectors_over_pic_boundaries_flag
+    b.ue(0)             # max_bytes_per_pic_denom
+    b.ue(0)             # max_bits_per_mb_denom
+    b.ue(16)            # log2_max_mv_length_horizontal
+    b.ue(16)            # log2_max_mv_length_vertical
+    b.ue(2)             # max_num_reorder_frames
+    b.ue(3)             # max_dec_frame_buffering
+    b.trailing()
+    out += nal(3, 7, b)
+    b = BitWriter()
+    b.ue(0)             # pic_parameter_set_id
+    b.ue(0)             # seq_parameter_set_id
+    b.u(1, 0)           # entropy_coding_mode_flag
+    b.u(1, 0)           # bottom_field_pic_order_in_frame_present_flag
+    b.ue(0)             # num_slice_groups_minus1
+    b.ue(0)             # num_ref_idx_l0_default_active_minus1
+    b.ue(0)             # num_ref_idx_l1_default_active_minus1
+    b.u(1, 0)           # weighted_pred_flag
+    b.u(2, 0)           # weighted_bipred_idc: the mean
+    b.se(0)             # pic_init_qp_minus26
+    b.se(0)             # pic_init_qs_minus26
+    b.se(0)             # chroma_qp_index_offset
+    b.u(1, 1)           # deblocking_filter_control_present_flag
+    b.u(1, 0)           # constrained_intra_pred_flag
+    b.u(1, 0)           # redundant_pic_cnt_present_flag
+    b.trailing()
+    out += nal(3, 8, b)
+
+    rng = Rng(0xD12EC7)
+
+    def reference(idx):
+        """The I_PCM picture idx (0 the IDR picture, 1 a P slice's)."""
+        b = BitWriter()
+        b.ue(0)                         # first_mb_in_slice
+        b.ue(7 if idx == 0 else 5)      # slice_type
+        b.ue(0)                         # pic_parameter_set_id
+        b.u(log2_fn, idx)               # frame_num
+        if idx == 0:
+            b.ue(0)                     # idr_pic_id
+        b.u(log2_poc, 16 * idx)         # pic_order_cnt_lsb
+        if idx != 0:
+            b.u(1, 0)                   # num_ref_idx_active_override_flag
+            b.u(1, 0)                   # ref_pic_list_modification_flag_l0
+            b.u(1, 0)                   # adaptive_ref_pic_marking_mode_flag
+        else:
+            b.u(1, 0)                   # no_output_of_prior_pics_flag
+            b.u(1, 0)                   # long_term_reference_flag
+        b.se(0)                         # slice_qp_delta
+        b.ue(0)                         # disable_deblocking_filter_idc
+        b.se(0)
+        b.se(0)
+        for _ in range(w * h):
+            if idx != 0:
+                b.ue(0)                 # mb_skip_run
+            b.ue(25 if idx == 0 else 30)    # I_PCM
+            b.align_zero()
+            base = 40 + rng.next(150)
+            for _ in range(384):
+                b.u(8, base + rng.next(24))
+        b.trailing()
+        return nal(3, 5 if idx == 0 else 1, b)
+
+    def b_picture(poc, frame_num, ref_idc, n_l0, qp_delta, mbs):
+        """mbs: per macroblock "skip", "direct", or (mb_type, ref_idx_l0,
+        [mvd of each list the type uses])."""
+        b = BitWriter()
+        b.ue(0)                         # first_mb_in_slice
+        b.ue(6)                         # slice_type: B
+        b.ue(0)                         # pic_parameter_set_id
+        b.u(log2_fn, frame_num)
+        b.u(log2_poc, poc)              # pic_order_cnt_lsb
+        b.u(1, 1)                       # direct_spatial_mv_pred_flag
+        if n_l0 == 1:
+            b.u(1, 0)                   # num_ref_idx_active_override_flag
+        else:
+            b.u(1, 1)
+            b.ue(n_l0 - 1)              # num_ref_idx_l0_active_minus1
+            b.ue(0)                     # num_ref_idx_l1_active_minus1
+        b.u(1, 0)                       # ref_pic_list_modification_flag_l0
+        b.u(1, 0)                       # ref_pic_list_modification_flag_l1
+        if ref_idc:
+            b.u(1, 0)                   # adaptive_ref_pic_marking_mode_flag
+        b.se(qp_delta)                  # slice_qp_delta
+        b.ue(0)                         # disable_deblocking_filter_idc
+        b.se(0)
+        b.se(0)
+        skip = 0
+        for mb in mbs:
+            if mb == "skip":
+                skip += 1
+                continue
+            b.ue(skip)                  # mb_skip_run
+            skip = 0
+            if mb == "direct":
+                b.ue(0)                 # B_Direct_16x16
+            else:
+                mb_type, ref0, mvds = mb
+                b.ue(mb_type)           # 1 L0, 2 L1, 3 Bi, all 16x16
+                if mb_type in (1, 3) and n_l0 > 1:
+                    b.te(n_l0 - 1, ref0)    # ref_idx_l0
+                for dx, dy in mvds:
+                    b.se(dx)
+                    b.se(dy)
+            b.ue(0)                     # coded_block_pattern 0 (Table 9-4, inter)
+        if skip:
+            b.ue(skip)
+        b.trailing()
+        return nal(ref_idc, 1, b)
+
+    def small():
+        return (rng.next(3) - 1, rng.next(3) - 1)
+
+    def large():
+        return (rng.next(25) - 12, rng.next(25) - 12)
+
+    out += reference(0)
+    out += reference(1)
+    # Order count 8, kept as a reference: from list 1 alone and nearly
+    # still, but for every fourth macroblock, which is from list 0 and
+    # moves.
+    mbs = [(1, 0, [large()]) if i % 4 == 2 else (2, 0, [small() if i < 2 else (0, 0)])
+           for i in range(w * h)]
+    out += b_picture(8, 2, 2, 1, 0, mbs)
+    # Order count 4: RefPicList1[0] is that B picture. Direct and skipped
+    # macroblocks between bi-predicted ones that move.
+    mbs = []
+    for i in range(w * h):
+        if i % 3 == 0:
+            mbs.append((3, 0, [large(), large()]))
+        else:
+            mbs.append("direct" if i % 2 else "skip")
+    out += b_picture(4, 3, 0, 1, 0, mbs)
+    # Order count 20, after every reference: list 0 is 16, 8 and list 1,
+    # exchanged, 8. Macroblocks from order count 8 through list 0 and
+    # through list 1 in a checkerboard, all with the vector the first one
+    # is given.
+    mbs = []
+    for i in range(w * h):
+        first = [(2, -3)] if i == 0 else [(0, 0)]
+        if (i % w + i // w) % 2 == 0:
+            mbs.append((1, 1, first))
+        else:
+            mbs.append((2, 0, [(2, -3)] if i == 1 else [(0, 0)]))
+    out += b_picture(20, 3, 0, 2, 10, mbs)
+    return bytes(out)
+
+
 STREAMS = {
+    "craft_b_direct": b_direct_stream,
     "craft_b_syntax": b_syntax_stream,
     "craft_scl": scl_stream,
     "craft_scl_far": scl_far_stream,

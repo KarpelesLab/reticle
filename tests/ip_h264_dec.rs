@@ -1482,6 +1482,73 @@ fn dec_decodes_b_slices_under_back_pressure() {
     }
 }
 
+/// `craft_b_direct` (`tools/h264_craft.py`): what the two encoded
+/// streams above leave unseparated, with the plain mean of two
+/// predictions (weighted_bipred_idc 0). Every frame against ffmpeg's,
+/// `status` 0.
+///
+/// Would catch, each tried by the three `fault_*` tests after it:
+/// colZeroFlag taken from the co-located block's list 0 where the block
+/// has only list 1 (the co-located picture is a reference B picture
+/// predicted from list 1 alone); the exchange of list 1's first two
+/// entries left out (its last picture follows all its references);
+/// boundary strengths compared list for list only, where one picture
+/// is named through list 0 in one macroblock and through list 1 in the
+/// next. Would not catch: a long-term picture in either role, or
+/// anything of residuals beside these, since the stream has none.
+#[test]
+fn dec_decodes_b_direct_from_a_b_picture_and_crossed_lists() {
+    let design = design(&[], &[]);
+    match check_stream(&design, "craft_b_direct", STEADY) {
+        Ok(d) => {
+            report("craft_b_direct", &d);
+            assert_eq!(d.status, 0, "status {:#04x}", d.status);
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// colZeroFlag from the co-located block's list 0 alone: a block
+/// predicted from list 1 only then never counts as still.
+#[test]
+fn fault_col_zero_flag_from_list_0_alone() {
+    fault(
+        "colZeroFlag from list 0 alone",
+        "craft_b_direct",
+        (
+            "h264_mvpred.v",
+            "wire       cm_cz = cur0_rd[37] ? still(cur1_rd) : still(cur0_rd);",
+            "wire       cm_cz = still(cur0_rd);",
+        ),
+    );
+}
+
+/// 8.2.4.2.3's exchange of list 1's first two entries left out.
+#[test]
+fn fault_list_1_not_exchanged() {
+    fault(
+        "list 1 left equal to list 0",
+        "craft_b_direct",
+        ("h264_dpb.v", "if (swap1) begin", "if (1'b0) begin"),
+    );
+}
+
+/// Boundary strengths compared list for list only: a picture reached
+/// through list 0 on one side of an edge and list 1 on the other then
+/// counts as two pictures.
+#[test]
+fn fault_boundary_strength_not_across_lists() {
+    fault(
+        "boundary strengths list for list only",
+        "craft_b_direct",
+        (
+            "h264_tokin.v",
+            "(near(p_m0, q_m1) && near(p_m1, q_m0));",
+            "1'b0;",
+        ),
+    );
+}
+
 /// What B slices still do wrong, said and not hidden: `craft_b_syntax`
 /// has two pictures with direct_spatial_mv_pred_flag 0, whose direct
 /// macroblocks need the co-located picture's vectors. `h264_mvpred`
