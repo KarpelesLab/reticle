@@ -1,0 +1,27 @@
+# n64_mi: the Nintendo 64's MIPS Interface. Four registers on the
+# console's register port: the mode, the version, the six interrupt
+# flags and their masks. The flags are levels held by the blocks that
+# raise them; this block masks them into the processor's Int0.
+# README.md says what each register reads and that the mode bits are
+# held and have no effect.
+name n64_mi
+version 0.1.0
+license MIT
+description "Nintendo 64 MIPS Interface: MI_MODE, MI_VERSION, MI_INTERRUPT and MI_MASK with its set and clear pairs, six interrupt levels masked into the processor's Int0"
+
+top n64_mi
+target xc7
+
+source rtl/n64_mi.v
+
+port clk in
+port rst_n in
+port reg_req in
+port reg_we in
+port reg_addr in 18
+port reg_wdata in 32
+port reg_ready out
+port reg_rdata out 32
+port irq_in in 6
+port cpu_irq out
+port dp_clear out
