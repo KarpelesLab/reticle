@@ -1,8 +1,20 @@
 #!/usr/bin/env bash
 #
-# Fetches the test ROM n64-systemtest into the per-user cache and builds
-# it there, where tests/n64_executor.rs looks for it. It is somebody
-# else's work and is never committed here.
+# THIS CHANGES YOUR MACHINE, beyond writing into ~/.cache/reticle:
+#
+#   - it installs a pinned nightly Rust toolchain, nightly-2022-07-10 with
+#     rust-src, INTO YOUR RUSTUP (about 1 GiB, and it stays there:
+#     `rustup toolchain uninstall nightly-2022-07-10` removes it);
+#   - it downloads and compiles other people's code: n64-systemtest, the
+#     crates it depends on, and the tool `nust64` from crates.io.
+#
+# Do not run it if that is not wanted. Nothing else needs it: every test
+# that uses the ROM skips, saying so, when the ROM is not there, and
+# RETICLE_N64_SYSTEMTEST_ROM can name a ROM built somewhere else.
+#
+# What it is for: it fetches the test ROM n64-systemtest into the per-user
+# cache and builds it there, where tests/n64_executor.rs looks for it. It
+# is somebody else's work and is never committed here.
 #
 #   ~/.cache/reticle/n64-systemtest/<commit>/                  the source
 #   ~/.cache/reticle/n64-systemtest/<commit>/n64-systemtest.z64   the ROM
@@ -68,7 +80,8 @@ if [ ! -x "$root/tools/bin/nust64" ]; then
     rustup run stable cargo install nust64 --locked --root "$root/tools"
 fi
 
-echo "building the ROM (the first run installs the toolchain it names)"
+echo "building the ROM. The first run installs the toolchain"
+echo "nightly-2022-07-10 into your rustup; interrupt now if that is not wanted."
 # `cargo run` in that checkout builds the ELF and hands it to nust64, which
 # writes the .z64 next to it. Reticle's own build settings must not leak in.
 (
