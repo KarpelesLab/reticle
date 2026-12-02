@@ -53,7 +53,9 @@
 //   cycles, the last for the item's whole width. The product is
 //   registered before it is added to anything: a six-by-eight multiply, a
 //   fifteen-bit add and a compare in one cycle was the longest routed
-//   path in the block when it was not.
+//   path in the block when it was not. The multiply and the choice of
+//   index in front of it are the longest now: 10.15 ns of the 16.667 on an
+//   XC7A100T at grade 2, by this flow's estimate.
 //
 //   **Report IDs.** A Report ID item starts a new report whose first byte
 //   is the ID (§5.6, §6.2.2.7), so the count starts again at bit 8. The

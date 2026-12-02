@@ -13,7 +13,7 @@
 #
 # The port underneath is `usb_host_ulpi`'s with everything switched on: a
 # low-speed device plugged straight in, a device that is unplugged and
-# plugged in again, and **one hub** with a full-speed device behind it,
+# plugged in again, and **one hub** with a device of either speed behind it,
 # which is what a board whose port cannot supply power needs.
 #
 # `report` is the last report whole, for a board that wants its own

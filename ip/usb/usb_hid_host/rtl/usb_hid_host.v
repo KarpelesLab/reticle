@@ -27,10 +27,9 @@
 // What it does not do
 //   Everything `usb_hid_class`, `usb_hid_report` and `usb_host_enum` say
 //   they do not, and the short list is: not XInput; no output reports; one
-//   device; a low-speed device only when it is plugged straight into the
-//   port and not behind a hub; and a report descriptor read for six
-//   axes, one hat, the D-pad usages and the Button page, not parsed in
-//   general.
+//   device, so not two pads behind one hub; and a report descriptor read
+//   for six axes, one hat, the D-pad usages and the Button page, not
+//   parsed in general.
 //
 //   **It does not switch VBUS and it does not read a switch.** A port that
 //   has to supply power needs a board that does it. On a board whose port

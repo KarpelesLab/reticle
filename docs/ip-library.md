@@ -2511,7 +2511,7 @@ is the part that matters:
   bad CRC — and its CRC5 and CRC16 are the shift register of USB 2.0
   §8.3.5 bit by bit, where the HDL's are reflected and a byte at a time.
 
-  Fifteen tests and one `#[ignore]`d. The model's own packet arithmetic
+  Eighteen tests and one `#[ignore]`d. The model's own packet arithmetic
   against the residuals USB 2.0 states; a twelve-button pad whose every
   button, hat position and axis extreme is asserted on its own wire, with
   the IN tokens counted against the frames; **HID 1.11 Appendix D.1's
@@ -2525,8 +2525,11 @@ is the part that matters:
   device unplugged
   inside a received packet and a different one plugged in; a device that
   stops answering; a pad behind a four-port hub, moved from one port to
-  another; a low-speed device behind a hub reported and not addressed; and
-  a vendor-class pad left alone. The ignored one runs every wait at the
+  another; a low-speed keyboard behind a hub read through the
+  transceiver's preamble mode, with the model refusing a frame sent in
+  that mode or a preamble in front of anything for the hub; two sticks as
+  signed numbers; axes named by usage range in fields wider than their
+  range, with the D-pad usages; and a vendor-class pad left alone. The ignored one runs every wait at the
   value a board gets, some twelve million clocks of it.
 
   **What none of it establishes is anything about a real controller**, and
@@ -3295,10 +3298,10 @@ exactly what this table is for.
 | `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | LUT6 | 212 x dff, 2606 x lut, 1 x memory 2x8, 1 x memory 64x8, 2 x memrd, 2 x memwr | 9 |
 | `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | iCE40 HX1K | 190 x SB_CARRY, 528 x SB_DFFE, 870 x SB_DFFER, 91 x SB_DFFES, 38 x SB_DFFR, 1 x SB_GB, 87 x SB_IO, 4012 x SB_LUT4 | 10 |
 | `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | ECP5 45F | 122 x CCU2C, 1 x DCCA, 2866 x LUT4, 10 x TRELLIS_DPR16X4, 999 x TRELLIS_FF, 87 x TRELLIS_IO | 10 |
-| `usb_hid_host` | `usb_hid_host` | (defaults) | LUT4 | 252 x dff, 4397 x lut | 22 |
-| `usb_hid_host` | `usb_hid_host` | (defaults) | LUT6 | 252 x dff, 3606 x lut | 20 |
-| `usb_hid_host` | `usb_hid_host` | (defaults) | iCE40 HX1K | 401 x SB_CARRY, 1238 x SB_DFFER, 37 x SB_DFFES, 27 x SB_DFFR, 1 x SB_GB, 184 x SB_IO, 4517 x SB_LUT4 | 23 |
-| `usb_hid_host` | `usb_hid_host` | (defaults) | ECP5 45F | 262 x CCU2C, 1 x DCCA, 4005 x LUT4, 1 x MULT18X18D, 1302 x TRELLIS_FF, 184 x TRELLIS_IO | 11 |
+| `usb_hid_host` | `usb_hid_host` | (defaults) | LUT4 | 254 x dff, 4423 x lut | 22 |
+| `usb_hid_host` | `usb_hid_host` | (defaults) | LUT6 | 254 x dff, 3623 x lut | 20 |
+| `usb_hid_host` | `usb_hid_host` | (defaults) | iCE40 HX1K | 401 x SB_CARRY, 1241 x SB_DFFER, 37 x SB_DFFES, 27 x SB_DFFR, 1 x SB_GB, 184 x SB_IO, 4543 x SB_LUT4 | 23 |
+| `usb_hid_host` | `usb_hid_host` | (defaults) | ECP5 45F | 262 x CCU2C, 1 x DCCA, 4032 x LUT4, 1 x MULT18X18D, 1305 x TRELLIS_FF, 184 x TRELLIS_IO | 11 |
 | `sha256` | `sha256_core` | (defaults) | LUT4 | 7 x dff, 3043 x lut | 39 |
 | `sha256` | `sha256_core` | (defaults) | LUT6 | 7 x dff, 2013 x lut | 33 |
 | `sha256` | `sha256_core` | (defaults) | iCE40 HX1K | 568 x SB_CARRY, 902 x SB_DFFER, 136 x SB_DFFES, 1 x SB_DFFR, 1 x SB_GB, 270 x SB_IO, 2393 x SB_LUT4 | 9 |
@@ -3612,8 +3615,8 @@ to §5.8 make the difference.
 
 **The host side of HID is here now** — `usb_hid_host`, a controller read
 out as wires — and what it leaves out is in its own README: XInput, output
-reports, a low-speed device behind a hub, and a report descriptor read for
-four things rather than parsed.
+reports, a second pad behind the same hub, and a report descriptor read
+for the fields a pad has rather than parsed.
 
 **A human interface *device* is what is not here either**, and it is now a
 smaller job than it was: a HID needs the report descriptor, which is

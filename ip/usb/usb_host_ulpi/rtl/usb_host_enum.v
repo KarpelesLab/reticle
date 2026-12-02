@@ -197,12 +197,48 @@
 //   does not need cleared to go on working. It reaches **one** device, the
 //   first it finds, and a device that stays connected and never
 //   enumerates keeps the ports after it from being looked at. A hub
-//   behind the hub is just a device with no class driver. And **a
-//   low-speed device behind the hub is reported on `low_speed` and not
-//   spoken to**: its packets need a PRE token in front of them, which this
-//   transceiver sends when `XcvrSelect = 11b` (ULPI 1.1 §3.8.5.2), and the
-//   hub's own packets need `01b`, so every transaction would be a register
-//   write before and after. That is the missing piece and it is all of it.
+//   behind the hub is just a device with no class driver.
+//
+// A LOW-SPEED DEVICE BEHIND THE HUB, WHICH IS A REGISTER WRITE EACH WAY
+//   With `HUB` and `LOW_SPEED` both set, a port whose status says low
+//   speed is not passed over. The device behind it is enumerated like any
+//   other, and every transaction addressed to it is wrapped:
+//
+//     Function Control <- 47h      XcvrSelect = 11b
+//     the transaction              token, data and handshake, each with a
+//                                  PRE in front that the transceiver adds
+//     Function Control <- 45h      XcvrSelect = 01b again
+//
+//   "To enter preamble mode, the Link sets XcvrSelect = 11b in the
+//   Function Control register. When in preamble mode, the PHY operates
+//   identically to full speed mode ... Whenever the Link transmits a USB
+//   packet in preamble mode, the PHY must automatically send a preamble
+//   header at full speed bitrate before sending the Link packet at low
+//   speed bitrate ... In preamble mode, the PHY can also receive low speed
+//   packets from the full speed bus" (ULPI 1.1 §3.8.5.2, quoted), and the
+//   USB3320 says it does this "in host mode (DpPulldown and DmPulldown
+//   both asserted)" (DS00001792E §6.2.4.3). `47h` is a row of that part's
+//   Table 5-1: "Host Full Speed" is `XcvrSelect = X1b`.
+//
+//   **Once a transaction and not once a device**, for the frame's sake. A
+//   SOF is the hub's packet and must go out with no preamble, the hub
+//   needs one every millisecond to stay awake and to make the keep-alive
+//   its low-speed port owes (USB 2.0 §11.8.4.1), and a control transfer
+//   that is being NAKed can last fifty of them. So `sof_en` is low only
+//   from the first write to the second, the first waits for
+//   `usb_host_sie` to be idle, and a frame that fell due in between goes
+//   out late by one low-speed transaction — a tenth of a frame when the
+//   device answers, and `RETRIES` timeouts when it does not.
+//
+//   `ls` is raised for exactly as long as the register says `11b`, which
+//   is what makes `usb_host_sie` count in low-speed bit times; the
+//   preamble's own sixteen full-speed bits are inside `TX_OVERHEAD` many
+//   times over once that is multiplied by eight.
+//
+//   A write the transceiver refuses is not noticed: the transaction then
+//   goes out at the wrong speed, nothing answers it, and it fails as a
+//   timeout. **No hub and no low-speed device have been attached to this
+//   on a part.**
 //
 // What it does not do
 //   **String descriptors**, which need a language ID read first and are
@@ -311,6 +347,7 @@ module usb_host_enum #(
     // To `usb_host_sie`.
     output wire       sof_en,
     output wire       ls,
+    input  wire       sie_idle,
     output wire       trn_start,
     output wire [1:0] trn_kind,
     output wire [6:0] trn_addr,
@@ -412,6 +449,9 @@ module usb_host_enum #(
     localparam [5:0] REG_DEBUG     = 6'h15;
     localparam [7:0] FUNC_CTRL_FS  = 8'h45;
     localparam [7:0] FUNC_CTRL_LS  = 8'h46;
+    // `45h` with XcvrSelect = 11b: full speed with a preamble in front of
+    // every packet, for a low-speed device behind a hub.
+    localparam [7:0] FUNC_CTRL_PRE = 8'h47;
     localparam [7:0] FUNC_CTRL_SE0 = 8'h50;
 
     localparam [1:0] LINE_SE0 = 2'b00;
@@ -465,6 +505,15 @@ module usb_host_enum #(
     // Which descriptor the bytes belong to.
     localparam TAG_DEVICE = 1'b0;
     localparam TAG_CONFIG = 1'b1;
+
+    // The register around a transaction to a low-speed device behind the
+    // hub: full speed; `47h` asked for; preamble mode, the transaction
+    // running; `45h` asked for.
+    localparam [1:0] P_OFF  = 2'd0;
+    localparam [1:0] P_ARM  = 2'd1;
+    localparam [1:0] P_ON   = 2'd2;
+    localparam [1:0] P_REST = 2'd3;
+    localparam PRE_EN = (HUB != 0) && (LOW_SPEED != 0);
 
     // Which of its three waits `E_HUBSCAN` is.
     localparam [1:0] HW_SCAN  = 2'd0;
@@ -548,6 +597,10 @@ module usb_host_enum #(
     reg [1:0]  hub_wsel;
     reg        flush_hub;
     reg        pst_conn, pst_enable, pst_reset, pst_ls;
+    // The device behind the hub is a low-speed one, and where the
+    // register is around the transaction to it.
+    reg        dev_ls;
+    reg [1:0]  pre;
 
     reg        c_done_q;
     reg [2:0]  c_status_q;
@@ -584,10 +637,16 @@ module usb_host_enum #(
     // Frames go out from the end of the reset for as long as a device is
     // being talked to. `E_FAIL` and `E_FLUSH` are numbered above
     // `E_RECOVER` and are not that.
+    // A transaction to the low-speed device behind the hub, which is every
+    // one while that device is the one being enumerated or reached.
+    wire need_pre = PRE_EN & tier & dev_ls;
+
+    // No frame while the register says anything but full speed: a SOF
+    // with a preamble in front of it is not a SOF.
     assign sof_en     = (stg >= E_RECOVER) & (stg != E_FAIL)
-                      & (stg != E_FLUSH);
-    assign ls         = ls_q;
-    assign trn_start  = trn_start_q;
+                      & (stg != E_FLUSH) & (pre == P_OFF);
+    assign ls         = ls_q | (pre == P_ON);
+    assign trn_start  = trn_start_q & (~need_pre | (pre == P_ON));
     assign trn_kind   = trn_kind_q;
     assign trn_addr   = ctl_addr;
     // **Endpoint 0, except for the pipe's one IN.** Every transfer this
@@ -756,6 +815,8 @@ module usb_host_enum #(
             pst_enable    <= 1'b0;
             pst_reset     <= 1'b0;
             pst_ls        <= 1'b0;
+            dev_ls        <= 1'b0;
+            pre           <= P_OFF;
             c_done_q      <= 1'b0;
             c_status_q    <= 3'd0;
             reg_start_q   <= 1'b0;
@@ -819,6 +880,7 @@ module usb_host_enum #(
             if (!en || !phy_ready) begin
                 stg <= E_OFF;
                 ctl <= C_IDLE;
+                pre <= P_OFF;
             end else begin
                 // ------------------------------------------------------
                 // The control-transfer engine. It runs whenever a stage
@@ -1231,16 +1293,19 @@ module usb_host_enum #(
                                                      || !pst_enable) begin
                                             // The hub has not finished.
                                             stg <= E_HUBRWAIT;
-                                        end else if (pst_ls) begin
+                                        end else if (pst_ls && !PRE_EN) begin
                                             // A low-speed device behind a
-                                            // hub: reported, and the scan
-                                            // goes on to the next port.
+                                            // hub, and this build does
+                                            // not talk to one: reported,
+                                            // and the scan goes on to the
+                                            // next port.
                                             low_speed_q <= 1'b1;
                                             hub_deb     <= 1'b0;
                                             hport       <= hport_next;
                                             hub_wsel    <= HW_SCAN;
                                             stg         <= E_HUBSCAN;
                                         end else begin
+                                            dev_ls <= pst_ls;
                                             control(request(8'h23, 8'h01,
                                                         C_PORT_RESET,
                                                         {12'd0, hport},
@@ -1339,11 +1404,13 @@ module usb_host_enum #(
                     end
                     E_FLUSH: begin
                         // Nothing of the device that has gone may still be
-                        // in flight when the next one is asked anything.
-                        if (!trn_busy && !trn_start_q) begin
+                        // in flight when the next one is asked anything,
+                        // and the transceiver is at full speed again.
+                        if (!trn_busy && !trn_start_q && pre == P_OFF) begin
                             ctl      <= C_IDLE;
                             ctl_pipe <= 1'b0;
                             tier     <= 1'b0;
+                            dev_ls   <= 1'b0;
                             addr_q   <= 7'd0;
                             wait_cnt <= 0;
                             nak_cnt  <= 0;
@@ -1398,7 +1465,7 @@ module usb_host_enum #(
                     E_HUBREC: begin
                         if (HUB != 0) begin
                             if (wait_cnt == RESET_RECOVERY[WAIT_W-1:0]) begin
-                                low_speed_q <= 1'b0;
+                                low_speed_q <= dev_ls;
                                 tier        <= 1'b1;
                                 stg         <= E_FIRST;
                             end else begin
@@ -1410,6 +1477,49 @@ module usb_host_enum #(
                         // Nothing more is sent.
                     end
                 endcase
+
+                // ------------------------------------------------------
+                // The register around a transaction to a low-speed device
+                // behind the hub. `reg_done` is tested before a write is
+                // asked for, for the reason `E_RST_ON` gives.
+                // ------------------------------------------------------
+                if (PRE_EN) begin
+                    case (pre)
+                        P_OFF: begin
+                            // `sof_en` falls with this, and the engine is
+                            // looked at from the cycle after.
+                            if (trn_start_q && need_pre) pre <= P_ARM;
+                        end
+                        P_ARM: begin
+                            if (reg_done) begin
+                                pre <= P_ON;
+                            end else if (sie_idle && !reg_start_q
+                                         && !reg_busy) begin
+                                reg_write_q <= 1'b1;
+                                reg_addr_q  <= REG_FUNC_CTRL;
+                                reg_wdata_q <= FUNC_CTRL_PRE;
+                                reg_start_q <= 1'b1;
+                            end
+                        end
+                        P_ON: begin
+                            // The transaction is over — or was never
+                            // taken, because the device has gone.
+                            if (trn_done || (stg == E_FLUSH && !trn_busy
+                                             && !trn_start_q))
+                                pre <= P_REST;
+                        end
+                        default: begin
+                            if (reg_done) begin
+                                pre <= P_OFF;
+                            end else if (!reg_start_q && !reg_busy) begin
+                                reg_write_q <= 1'b1;
+                                reg_addr_q  <= REG_FUNC_CTRL;
+                                reg_wdata_q <= FUNC_CTRL_FS;
+                                reg_start_q <= 1'b1;
+                            end
+                        end
+                    endcase
+                end
 
                 // ------------------------------------------------------
                 // A detach, which overrides whatever the stage wanted.

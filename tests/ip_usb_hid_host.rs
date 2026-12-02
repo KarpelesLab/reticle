@@ -63,7 +63,8 @@
 //! | `unplugging_in_the_middle_of_a_transfer_is_survived` | detach inside a received packet of the report descriptor: back to idle in bounded time, every wire low, then a different device plugged in and read | contact bounce; a detach the transceiver reports late |
 //! | `a_device_that_stops_answering_is_reset_and_found_again` | three polls unanswered, then a second bus reset and a second enumeration | a device that answers wrongly rather than not at all |
 //! | `a_gamepad_behind_a_hub_is_found` | hub descriptor, port power, port status, port reset, the device at the next address and polled there; unplugged from the hub and plugged into another port; the hub unplugged | a real hub's timing; a hub with more than fifteen ports |
-//! | `a_low_speed_device_behind_a_hub_is_reported_and_not_addressed` | `low_speed`, and not one low-speed packet | |
+//! | `a_low_speed_keyboard_behind_a_hub_is_read_through_a_preamble` | `47h` before and `45h` after every transaction to the keyboard, no frame in preamble mode, no preamble for the hub, frames and polls at their rates, keys on the wires, then a full-speed pad in the same hub with no preamble | what a real hub does with a preamble; a real transceiver's timing in that mode |
+//! | `a_low_speed_device_behind_a_hub_is_reported_and_not_addressed` | with `LOW_SPEED = 0`: `low_speed`, and not one low-speed packet | |
 //! | `an_xinput_pad_is_reported_and_left_alone` | a vendor-class interface gives `unsupported` and no polling; and its unplug, where the host's own frames are the only traffic — the test that fails if `DETACH_CYCLES` is as long as a frame | a real pad's descriptors, which nobody here has read off one |
 //! | `at_the_timings_a_board_gets` (ignored) | the same enumeration with every wait at its default, so 100 ms of debounce is six million clocks | that a real device finds those waits long enough |
 //!
@@ -519,21 +520,55 @@ impl Dev {
         out
     }
 
-    /// One packet from the host, at `speed`. What comes back, if anything.
-    fn packet(&mut self, packet: &[u8], speed: Speed) -> Option<Vec<u8>> {
-        if self.dead || speed != self.speed {
+    /// One packet from the host, at `speed`, with a preamble in front of it
+    /// or not. What comes back, if anything.
+    ///
+    /// A preamble is a full-speed PRE token and then the packet at low
+    /// speed (USB 2.0 §8.6.5). Only a full-speed hub makes anything of
+    /// one: it opens its low-speed ports for the packet that follows and
+    /// takes no notice of that packet itself. Everything else on a
+    /// full-speed bus sees a PID that is not for it and then signalling it
+    /// cannot read. Without a preamble a hub's low-speed ports hear
+    /// nothing of full-speed traffic.
+    fn packet(&mut self, packet: &[u8], speed: Speed, pre: bool) -> Option<Vec<u8>> {
+        if self.dead {
+            return None;
+        }
+        if pre {
+            if self.speed != Speed::Full || self.ports.is_empty() {
+                return None;
+            }
+            // A token says who it is for, and the hub is not at low speed.
+            if packet.len() == 3 && self.addr != 0 && packet[1] & 0x7F == self.addr {
+                self.problems.push(format!(
+                    "a preamble in front of a packet for the hub itself: {packet:02x?}"
+                ));
+            }
+            for port in &mut self.ports {
+                if port.enabled
+                    && port.reset_left == 0
+                    && let Some(dev) = &mut port.dev
+                    && dev.speed == Speed::Low
+                    && let Some(reply) = dev.packet(packet, Speed::Low, false)
+                {
+                    return Some(reply);
+                }
+            }
+            return None;
+        }
+        if speed != self.speed {
             return None;
         }
         if let Some(reply) = self.own_packet(packet) {
             return Some(reply);
         }
-        // A hub repeats what it hears to its enabled ports (USB 2.0
-        // §11.1), and whichever device is addressed answers.
+        // A hub repeats what it hears to its enabled ports of its own
+        // speed (USB 2.0 §11.1), and whichever device is addressed answers.
         for port in &mut self.ports {
             if port.enabled
                 && port.reset_left == 0
                 && let Some(dev) = &mut port.dev
-                && let Some(reply) = dev.packet(packet, speed)
+                && let Some(reply) = dev.packet(packet, speed, false)
             {
                 return Some(reply);
             }
@@ -1263,6 +1298,8 @@ enum PhyState {
 struct Flight {
     bytes: Vec<u8>,
     speed: Speed,
+    /// Sent with a preamble in front of it.
+    pre: bool,
     lands: u64,
     said_se0: bool,
 }
@@ -1294,6 +1331,8 @@ struct Phy {
     packets: Vec<(Speed, Vec<u8>)>,
     writes: Vec<(u8, u8)>,
     keep_alives: u64,
+    /// Packets sent with a preamble in front of them.
+    preambles: u64,
     handshake_delays: Vec<u64>,
     problems: Vec<String>,
 }
@@ -1331,6 +1370,7 @@ impl Phy {
             packets: Vec::new(),
             writes: Vec::new(),
             keep_alives: 0,
+            preambles: 0,
             handshake_delays: Vec::new(),
             problems: Vec::new(),
         }
@@ -1346,13 +1386,27 @@ impl Phy {
         self.func_ctrl() & 0x07 == 0x00
     }
 
-    /// The speed a packet sent now goes out at, by `XcvrSelect`
-    /// (DS00001792E §7.1.1.5).
-    fn tx_speed(&self) -> Option<Speed> {
+    /// The speed a packet sent now goes out at, and whether a preamble
+    /// goes in front of it, by `XcvrSelect` (DS00001792E §7.1.1.5): `11b`
+    /// is "FS preamble automatically pre-pended" to a low-speed packet.
+    fn tx_speed(&self) -> Option<(Speed, bool)> {
         match self.func_ctrl() & 0x03 {
-            0b01 => Some(Speed::Full),
-            0b10 => Some(Speed::Low),
+            0b01 => Some((Speed::Full, false)),
+            0b10 => Some((Speed::Low, false)),
+            0b11 => Some((Speed::Low, true)),
             _ => None,
+        }
+    }
+
+    /// Whether the transceiver can hear a packet at `speed` as it is set:
+    /// its own speed, and in preamble mode "the PHY can also receive low
+    /// speed packets from the full speed bus" (ULPI 1.1 §3.8.5.2).
+    fn hears(&self, speed: Speed) -> bool {
+        match self.func_ctrl() & 0x03 {
+            0b01 => speed == Speed::Full,
+            0b10 => speed == Speed::Low,
+            0b11 => true,
+            _ => false,
         }
     }
 
@@ -1405,7 +1459,7 @@ impl Phy {
                 self.commands.push_back(Phy::rx_cmd(line, false));
                 self.line_told = line;
                 if let Some(root) = &mut self.root
-                    && let Some(reply) = root.packet(&flight.bytes, flight.speed)
+                    && let Some(reply) = root.packet(&flight.bytes, flight.speed, flight.pre)
                 {
                     // A device answers two to six and a half bit times
                     // after the packet (USB 2.0 §7.1.18): three here.
@@ -1585,6 +1639,12 @@ impl Phy {
         } else if self.reply.as_ref().is_some_and(|r| self.now >= r.1) {
             let (bytes, _, speed) = self.reply.take().expect("it is there");
             let pid = bytes[0] & 0xF;
+            if !self.hears(speed) {
+                self.problems.push(format!(
+                    "an answer at {speed:?} speed arrived with Function Control at {:#04x}",
+                    self.func_ctrl()
+                ));
+            }
             // A data packet whose CRC16 is good is owed a handshake; one
             // that was broken on purpose is owed silence.
             let good = bytes.len() >= 3 && {
@@ -1674,7 +1734,7 @@ impl Phy {
     /// The Link ended its packet with `stp`.
     fn transmitted(&mut self) {
         let bytes = std::mem::take(&mut self.tx);
-        let Some(speed) = self.tx_speed() else {
+        let Some((speed, pre)) = self.tx_speed() else {
             self.problems.push(format!(
                 "a packet sent with Function Control at {:#04x}",
                 self.func_ctrl()
@@ -1683,6 +1743,14 @@ impl Phy {
         };
         let sof = bytes[0] == pid_byte(PID_SOF);
         let cpb = speed.clocks_per_bit();
+        if pre && sof {
+            // A frame is the hub's, at full speed. With a preamble in
+            // front of it the hub would open its low-speed ports for a
+            // token no low-speed device may be sent.
+            self.problems
+                .push("a SOF sent with the transceiver in preamble mode".into());
+            return;
+        }
         if speed == Speed::Low && sof {
             // "the USB3320 will send out two Low speed bit times of SE0
             // when a SOF PID is received" (DS00001792E §6.2.4.2).
@@ -1696,6 +1764,7 @@ impl Phy {
             self.flight = Some(Flight {
                 bytes: Vec::new(),
                 speed,
+                pre: false,
                 lands: self.now + 3 * cpb,
                 said_se0: false,
             });
@@ -1705,14 +1774,24 @@ impl Phy {
             self.problems
                 .push("a SOF PID with no frame number at full speed".into());
         }
-        // SYNC, the bytes, and the three bit times of an end of packet.
+        // SYNC, the bytes, and the three bit times of an end of packet;
+        // and before all of it, for a preamble, a full-speed SYNC and PRE
+        // PID and the four full-speed bit times ULPI 1.1 §3.8.5.2 has the
+        // transceiver leave after them, with as much again for margin.
         let bits = 8 + 8 * bytes.len() as u64 + 3;
+        let header = if pre {
+            self.preambles += 1;
+            24 * Speed::Full.clocks_per_bit()
+        } else {
+            0
+        };
         self.packets.push((speed, bytes.clone()));
         self.told_of_own_packet(speed);
         self.flight = Some(Flight {
             bytes,
             speed,
-            lands: self.now + bits * cpb,
+            pre,
+            lands: self.now + header + bits * cpb,
             said_se0: false,
         });
     }
@@ -2653,9 +2732,6 @@ fn a_gamepad_behind_a_hub_is_found() {
     let design = design(FRAME_FS, &[]);
     let mut rig = Rig::new(&design);
     let mut four = hub(4);
-    // A low-speed keyboard on port 1, which this host cannot reach behind
-    // a hub, and the pad on port 3.
-    four.plug(1, keyboard());
     four.plug(3, gamepad());
     rig.plug(four);
     rig.connect(1_000_000);
@@ -2677,11 +2753,7 @@ fn a_gamepad_behind_a_hub_is_found() {
     assert_eq!(pad.addr, 2);
     assert!(pad.configured);
     assert_eq!(pad.resets, 1);
-    // The keyboard was reset — that is how its speed is learnt — and then
-    // never addressed: it is still at address 0, unconfigured.
-    let kbd = hub_dev.behind(1);
-    assert_eq!(kbd.addr, 0);
-    assert!(!kbd.configured);
+    assert_eq!(rig.phy.preambles, 0, "a preamble for a full-speed device");
 
     // Polled at address 2, endpoint 1, and at no other address.
     rig.send_behind(3, &pad_report(0xFF, 0x80, 1 << 1, HAT_NONE), 60_000);
@@ -2735,12 +2807,126 @@ impl Rig<'_> {
     }
 }
 
-/// A hub with only a low-speed device behind it: reported, and left
-/// alone, because its packets would need a PRE token this host does not
-/// send.
+/// A low-speed keyboard behind a hub, read through a preamble: the
+/// arrangement a board whose ports cannot supply power will most often
+/// have.
+///
+/// What the model holds the host to is the three things that are easy to
+/// get wrong and silent when they are: that **no frame goes out in
+/// preamble mode**, that **nothing for the hub itself has a preamble**,
+/// and that the transceiver is where it can hear the answer when the
+/// answer comes. What the test adds is that the register goes back —
+/// as many `45h` as `47h` — that frames keep coming at their rate while a
+/// low-speed device is being polled, and that a full-speed pad plugged
+/// into the same hub afterwards is read with no preamble at all.
+///
+/// What it does not establish is anything a hub does with a preamble: the
+/// hub here opens its low-speed ports because this file says so.
+#[test]
+fn a_low_speed_keyboard_behind_a_hub_is_read_through_a_preamble() {
+    // A low-speed transaction is longer than a full-speed frame scaled
+    // down as far as `FRAME_FS`, so the frame is the low-speed tests'.
+    let design = design(FRAME_LS, &[("POLL_CAP", "2")]);
+    let mut rig = Rig::new(&design);
+    let mut four = hub(4);
+    four.plug(2, keyboard());
+    rig.plug(four);
+    rig.connect(6_000_000);
+    assert!(rig.flag("hub"));
+    assert!(rig.flag("low_speed"));
+    assert!(rig.flag("keyboard"));
+    assert_eq!(rig.value("u_port.hub_port"), 2);
+
+    // The keyboard is at address 2, in boot protocol, behind a hub at 1.
+    assert_eq!(rig.dev().addr, 1);
+    let kbd = rig.dev().behind(2);
+    assert_eq!(kbd.addr, 2);
+    assert!(kbd.configured);
+    assert_eq!(kbd.protocols, vec![0], "SET_PROTOCOL(boot)");
+    assert_eq!(kbd.resets, 1);
+
+    // Keys arrive.
+    let keys = |codes: &[u8]| {
+        let mut r = vec![0u8; 8];
+        r[2..2 + codes.len()].copy_from_slice(codes);
+        r
+    };
+    for (code, want) in [(0x52, UP), (0x1B, A), (0x28, START), (0x4F, RIGHT)] {
+        rig.send_behind(2, &keys(&[code]), 800_000);
+        assert_eq!(rig.pad(), want, "key {code:#04x}");
+    }
+    rig.send_behind(2, &keys(&[0x50, 0x1D]), 800_000);
+    assert_eq!(rig.pad(), LEFT | B);
+
+    // Frames kept coming while it was polled: twenty frames' worth of
+    // clocks is twenty frames, give or take the one a transaction delays.
+    let (frames, polls) = (rig.frames, rig.dev().behind(2).polls);
+    rig.run(20 * 24_000);
+    let framed = rig.frames - frames;
+    assert!((19..=21).contains(&framed), "{framed} frames in twenty");
+    let polled = rig.dev().behind(2).polls - polls;
+    assert!(
+        (9..=11).contains(&polled),
+        "{polled} polls in twenty frames"
+    );
+
+    // The register: `47h` before each transaction to the keyboard and
+    // `45h` after it, and the host is at full speed now.
+    let writes = |value: u8| {
+        rig.phy
+            .writes
+            .iter()
+            .filter(|w| **w == (REG_FUNC_CTRL, value))
+            .count()
+    };
+    assert!(writes(0x47) > 40, "{} writes of 47h", writes(0x47));
+    // One `45h` is the start-up's and one follows the bus reset.
+    let back = writes(0x45) - 2;
+    assert!(
+        back == writes(0x47) || back + 1 == writes(0x47),
+        "{} writes of 47h and {back} of 45h after them",
+        writes(0x47)
+    );
+    assert_eq!(writes(0x46), 0, "the root port is not a low-speed one");
+    assert!(rig.phy.preambles > 80, "{} preambles", rig.phy.preambles);
+    // No keep-alive: behind a hub that is the hub's to make.
+    assert_eq!(rig.phy.keep_alives, 0);
+    // Every packet that had a preamble was at low speed, and every frame
+    // was not.
+    assert!(
+        rig.phy
+            .packets
+            .iter()
+            .all(|(speed, p)| p[0] != pid_byte(PID_SOF) || (*speed == Speed::Full && p.len() == 3)),
+        "a frame that was not a full-speed SOF token"
+    );
+
+    // The keyboard pulled out and a full-speed pad put in the next port:
+    // found, and read with not one preamble more.
+    rig.dev().unplug(2);
+    assert!(
+        rig.until(2_000_000, |r| !r.flag("connected")),
+        "{}",
+        rig.state()
+    );
+    rig.run(4);
+    assert_eq!(rig.pad(), 0);
+    rig.dev().plug(3, gamepad());
+    rig.connect(6_000_000);
+    assert!(!rig.flag("low_speed"));
+    assert!(!rig.flag("keyboard"));
+    let before = rig.phy.preambles;
+    rig.send_behind(3, &pad_report(0x80, 0x80, 1 << 1, 4), 400_000);
+    assert_eq!(rig.pad(), A | DOWN);
+    assert_eq!(rig.phy.preambles, before, "a preamble for a full-speed pad");
+    rig.assert_clean();
+}
+
+/// The same hub and keyboard under a build with `LOW_SPEED = 0`: the
+/// keyboard is reported, and left alone.
 #[test]
 fn a_low_speed_device_behind_a_hub_is_reported_and_not_addressed() {
-    let design = design(FRAME_FS, &[]);
+    let design = design(FRAME_FS, &[("LOW_SPEED", "0")]);
     let mut rig = Rig::new(&design);
     let mut two = hub(2);
     two.plug(2, keyboard());

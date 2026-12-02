@@ -197,7 +197,7 @@ module usb_host_port #(
     wire [5:0] e_reg_addr;
     wire [7:0] e_reg_wdata;
 
-    wire       sof_en, ls;
+    wire       sof_en, ls, sie_idle;
     wire       trn_start, trn_busy, trn_done, trn_toggle;
     wire [1:0] trn_kind;
     wire [6:0] trn_addr, trn_len, trn_index;
@@ -288,6 +288,7 @@ module usb_host_port #(
         .sof_en     (sof_en),
         .frame      (frame),
         .sof_sent   (sof_sent),
+        .idle       (sie_idle),
         .trn_start  (trn_start),
         .trn_kind   (trn_kind),
         .trn_addr   (trn_addr),
@@ -340,6 +341,7 @@ module usb_host_port #(
         .reg_busy    (l_reg_busy),
         .sof_en      (sof_en),
         .ls          (ls),
+        .sie_idle    (sie_idle),
         .trn_start   (trn_start),
         .trn_kind    (trn_kind),
         .trn_addr    (trn_addr),

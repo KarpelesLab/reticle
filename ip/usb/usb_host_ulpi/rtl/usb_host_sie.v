@@ -146,9 +146,16 @@
 //   a keep-alive can reach the wire. **No low-speed device has been attached
 //   to this engine on a part.**
 //
-//   There is still no PRE token, so a low-speed device **behind a hub** is
-//   out of reach: that needs `XcvrSelect = 11b` for its packets and `01b`
-//   for the hub's own, switched per transaction (ULPI 1.1 §3.8.5.2).
+//   **A low-speed device behind a hub** is the same counts and a
+//   different frame. Its packets go out with a PRE token in front of them,
+//   which the transceiver sends when `XcvrSelect = 11b` (ULPI 1.1
+//   §3.8.5.2), and the hub's own, the SOF among them, with `01b`. That
+//   register is `usb_host_enum`'s, which writes it before and after each
+//   such transaction and raises `ls` only in between, with `sof_en` low:
+//   so this engine never sends a frame while `ls` means a preamble, and
+//   the keep-alive above is only ever sent to a device on the port. `idle`
+//   is how the sequencer knows nothing of this engine's is on the wire
+//   when it changes the register.
 //
 //   **No data toggle of its own.** `trn_toggle` says which of DATA0 and
 //   DATA1 the packet this transaction sends carries, and `trn_rx_pid`
@@ -249,6 +256,9 @@ module usb_host_sie #(
     input  wire        sof_en,
     output wire [10:0] frame,
     output wire        sof_sent,
+    // Nothing is in flight and nothing has been asked of the Link: no
+    // frame, no transaction, and the last packet has left the wire.
+    output wire        idle,
 
     // One transaction. Assert `trn_start` and hold it until `trn_busy`
     // goes high, then drop it and wait for `trn_done`. The address,
@@ -438,6 +448,7 @@ module usb_host_sie #(
                                        : TURNAROUND[GAP_W-1:0];
 
     assign frame      = frame_q;
+    assign idle       = (state == H_IDLE) & ~tx_start_q;
     assign sof_sent   = sof_sent_q;
     assign trn_busy   = trn_act;
     assign trn_done   = done_q;

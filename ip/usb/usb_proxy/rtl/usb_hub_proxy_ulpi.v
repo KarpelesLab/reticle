@@ -387,6 +387,7 @@ module usb_hub_proxy_ulpi #(
         .sof_en     (sof_en),
         .frame      (dn_frame),
         .sof_sent   (),
+        .idle       (),
         .trn_start  (trn_start),
         .trn_kind   (trn_kind),
         .trn_addr   (trn_addr),

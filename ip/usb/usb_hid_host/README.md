@@ -294,15 +294,53 @@ times longer, and the SOF PID sent alone where a SOF token went.
 > arguments. CHECKED against the model, which was written from the same
 > two readings and so cannot contradict them.
 
-**A low-speed device behind a hub is not supported, and exactly one thing
-is missing.** Its packets must be preceded by a PRE token on the
-full-speed bus between host and hub (USB 2.0 §8.6.5). The transceiver
-does that when `XcvrSelect = 11b` — "the USB3320 will pre-pend a full
-speed pre-amble before the low speed packet" (DS00001792E §6.2.4.3) — but
-the hub's own packets want `01b`, so each transaction to the device would
-be a register write before it and another after. Nothing does that. Such
-a device is seen in the port's status, reported on `low_speed`, and not
-addressed.
+### Behind a hub
+
+**A low-speed device behind a hub works in simulation**, which is the
+arrangement a board whose ports cannot supply power will most often have:
+a powered hub, and a keyboard or a cheap pad in it.
+
+Its packets must be preceded by a PRE token on the full-speed bus between
+host and hub (USB 2.0 §8.6.5), and the transceiver does that by itself in
+one mode:
+
+> "To enter preamble mode, the Link sets XcvrSelect = 11b in the Function
+> Control register. When in preamble mode, the PHY operates identically
+> to full speed mode ... Whenever the Link transmits a USB packet in
+> preamble mode, the PHY must automatically send a preamble header at
+> full speed bitrate before sending the Link packet at low speed bitrate
+> ... In preamble mode, the PHY can also receive low speed packets from
+> the full speed bus."
+>
+> *Provenance*: ULPI 1.1 §3.8.5.2, quoted. HIGH. The USB3320 says it does
+> this as a host — "the USB3320 will pre-pend a full speed pre-amble
+> before the low speed packet" (DS00001792E §6.2.4.3) — and `47h`, which
+> is `45h` with `XcvrSelect = 11b`, is inside its Table 5-1: the "Host
+> Full Speed" row is `XcvrSelect = X1b`.
+
+So every transaction addressed to that device is wrapped in two register
+writes, `47h` before and `45h` after, and the engine counts in low-speed
+bit times in between. **It is once a transaction and not once a device**
+because a SOF is the hub's packet and must have no preamble, and the hub
+needs one every millisecond: no frame is sent between the two writes, and
+one that falls due there goes out late by one low-speed transaction,
+about a tenth of a frame.
+
+The earlier version of this section said this was not supported and that
+"exactly one thing is missing", the register write each way. That was the
+whole of it.
+
+> CHECKED: `a_low_speed_keyboard_behind_a_hub_is_read_through_a_preamble`.
+> The model holds the host to no frame in preamble mode, no preamble for
+> the hub itself, and the transceiver being able to hear the answer when
+> it comes; with the gate on frames taken out of the sequencer the test
+> fails on the first of those. **LOW that it works on a part**, for three
+> reasons the model cannot speak to: the hub in the model opens its
+> low-speed ports because the model says so; nothing here knows how long
+> a USB3320 takes to act on a write to Function Control, and the
+> transaction starts a few clocks after the write is acknowledged; and a
+> frame late by a tenth is outside what USB 2.0 §7.1.12 allows a host,
+> which hubs tolerate or do not.
 
 ---
 
@@ -336,15 +374,20 @@ ordinary detach.
 > port reports a connection, how long a reset takes — is a property of the
 > hub that 100 ms and 30 ms waits are a guess at.
 
-**What it is not**: it reaches one device, the first it finds, **whatever
-that device is**. A hub with something that is not a HID device on a
+**What it is not**: it reaches **one** device, the first it finds,
+**whatever that device is**. Two pads behind one hub are not read, and
+that was looked at and left: it wants a second address, a second copy of
+the class driver's state and of the report reader's map, the hub scan
+carrying on after a device is up, and the pipe shared between the two —
+which is most of a second `usb_hid_class` and a scheduler this host has
+never had, not a parameter. A second player today is a second port. A hub with something that is not a HID device on a
 lower-numbered port than the controller gives `unsupported` and stays
 there until that thing is unplugged; and with two controllers on it, the
 lower port's is the one read. A device that stays connected and never
 enumerates keeps the ports after it from being looked at. A hub behind
 the hub is a device with no HID interface.
 
-`HUB = 0` leaves all of it out, for 150 lookup tables.
+`HUB = 0` leaves all of it out, for 164 lookup tables.
 
 ---
 
@@ -474,23 +517,32 @@ stops.
 
 | | LUTs | flip-flops | `CARRY4` | `MUXF7` / `MUXF8` | LUT depth |
 |---|---|---|---|---|---|
-| `usb_hid_host` | **2 682** | 1 074 | 123 | 17 / 5 | 11 |
+| `usb_hid_host` | **3 431** | 1 305 | 227 | 38 / 12 | 12 |
 | `usb_host_ulpi`, for comparison | 1 122 | 546 | 47 | 3 / 0 | 5 |
 
-The LUT figure is the flow's own `2682 LUTs, depth 11` line; the netlist
-it writes has two more `LUT6` cells than that, 2 684.
+The LUT figure is the flow's own `3431 LUTs, depth 12` line; the netlist
+it writes has two more `LUT6` cells than that, 3 433.
 
 | setting | LUTs |
 |---|---|
-| defaults | 2 682 |
-| `HUB = 0` | 2 532 |
-| `HUB = 0`, `LOW_SPEED = 0` | 2 512 |
-| and `KEYBOARD = 0` | 2 506 |
-| `REPORT_BYTES = 16` | 2 927 |
-| `REPORT_BYTES = 32` | 3 128 |
+| defaults | 3 431 |
+| `HUB = 0` | 3 267 |
+| `HUB = 0`, `LOW_SPEED = 0` | 3 247 |
+| `REPORT_BYTES = 16` | 3 728 |
+| `REPORT_BYTES = 32` | 3 936 |
 
-So reading a controller costs about 1 560 lookup tables over finding one,
-the hub is 150 of them, and low speed and the keyboard are almost free.
+So reading a controller costs about 2 300 lookup tables over finding one,
+and the hub is 164 of them, low speed behind it included.
+
+**It was 2 682 before the sticks.** Six axes kept and brought out, usage
+ranges and the D-pad usages cost 750 lookup tables and 230 flip-flops,
+and most of it is comparators that run side by side for no reason but
+simplicity: eleven usages matched against a range at once in
+`usb_hid_report`, and six axes each asking of every bit of the walk
+whether it is theirs in `usb_hid_decode`. Both could take turns, since a
+descriptor is read once and a report arrives once a millisecond. That
+has not been done.
+
 No block RAM and no DSP on this part. The footprint table in
 [`docs/ip-library.md`](../../../docs/ip-library.md) has the same block at
 generic LUT4 and LUT6, on an iCE40 and on an ECP5, generated by a test.
@@ -519,28 +571,22 @@ reticle fpga testdata/ip/usb_hid_host/timing/usb_hid_host_timing.v \
     --timing-driven --bitstream /tmp/usb_hid_host_timing.bit
 ```
 
-`routed timing estimate: ulpi 7.77 ns of 16.667 ns` — the estimate has
-8.9 ns to spare at 60 MHz. All 4 621 signals routed; of the 160 776
+`routed timing estimate: ulpi 10.15 ns of 16.667 ns` — the estimate has
+6.5 ns to spare at 60 MHz. All 6 126 signals routed; of the 213 796
 configuration bits the bitstream sets **0 are unexplained**, and the
 interconnect arcs they select are exactly the ones the router chose. The
-latest endpoints are in `usb_hid_report`: the enables of the map's
-registers, behind the add and the compare that place a field, at 7.77 ns,
-and the registered product at 7.69.
+latest endpoints are the registered product in `usb_hid_report`: the
+choice of which of seven field indices to multiply, and the multiply.
 
-That register is why the number is what it is. The first route of this
-block was **12.35 ns**, with the latest endpoint behind a six-by-eight
-multiply, a fifteen-bit add and a compare in one cycle — the arithmetic
-that places a field of the report, for a result nothing was waiting for.
-Registering the product cost 31 lookup tables and 15 flip-flops and took
-4.6 ns off. Everything outside that module is inside 6.1 ns, the latest
-of it being the enumeration's sequencer deciding whether to start a
-transaction, which is where the 11 levels of lookup table are.
+That register has a history. The first route of this block was
+**12.35 ns**, with a six-by-eight multiply, a fifteen-bit add and a
+compare in one cycle; registering the product took it to **7.77 ns**.
+Reading six axes and a hat where there were two and a hat put a
+seven-way choice in front of the multiplier and the figure went back up
+to this one. Registering the chosen index as well would take it down
+again, and at 6.5 ns of slack that was left alone.
 
-The same build either side of a change that narrowed three counters gave
-7.56 and then 7.77 ns, so the second figure after the decimal point is
-the placement's and not the design's.
-
-The reset is not in that figure. `rst_n` is asynchronous and reaches 1 074
+The reset is not in that figure. `rst_n` is asynchronous and reaches 1 305
 flip-flops from a pad; a design that takes this block's reset from a
 button should release it through a synchroniser, as with any block here.
 

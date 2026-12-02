@@ -494,9 +494,9 @@ Deliberately not implemented, with reasons:
   low-speed device is still **detected and reported** rather than
   ignored, because telling the difference between "nothing is attached"
   and "something this host cannot talk to" is the useful part.
-- **Split transactions and the PRE token.** So nothing high-speed, and no
-  low-speed device behind a hub. **One hub** with a full-speed device
-  behind it is §11's `HUB`.
+- **Split transactions.** So nothing high-speed. **One hub** with a
+  device behind it is §11's `HUB`, and a low-speed one there is reached
+  through the transceiver's preamble mode, also §11.
 - **Isochronous transfers**, and bulk: the transaction engine can do a
   bulk transfer and nothing drives it to. An **interrupt IN** is one IN
   transaction on another endpoint, and `usb_host_port`'s pipe asks for
@@ -938,8 +938,25 @@ port power, port status one port at a time until one has a device, the
 debounce, a port reset, and `C_PORT_RESET` cleared — and the first
 full-speed device found is enumerated at `DEV_ADDR + 1` and is what `up`
 then means. The feature selectors are Table 11-17's and the status bits
-Table 11-21's, read from the text. A low-speed device behind the hub is
-reported and not addressed; that is the PRE token again.
+Table 11-21's, read from the text.
+
+**A low-speed device behind the hub**, with `HUB` and `LOW_SPEED` both
+set. Every transaction addressed to it is wrapped in two register writes:
+Function Control `47h` before, which is `XcvrSelect = 11b`, and `45h`
+after. In that mode "the PHY must automatically send a preamble header at
+full speed bitrate before sending the Link packet at low speed bitrate"
+and "can also receive low speed packets from the full speed bus" (ULPI
+1.1 §3.8.5.2, quoted; DS00001792E §6.2.4.3 says the USB3320 does it as a
+host). `usb_host_sie` gained an `idle` output so that the first write
+waits for a frame in flight, and no frame is sent between the two: a SOF
+with a preamble in front of it is not a SOF. This paragraph used to say
+such a device "is reported and not addressed; that is the PRE token
+again", and with either parameter zero it still is.
+
+> HIGH for the mode as quoted. **LOW for what is around it**: how soon
+> after the write the transceiver is in the mode, which this does not
+> wait for beyond the write's own acknowledgement; and that a hub is
+> content with a frame late by one low-speed transaction.
 
 **What any of this has been run against.** Not the line-level transceiver
 model of `tests/ip_library.rs` and not `ip/usb/usb_device_ulpi`: that
