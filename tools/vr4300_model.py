@@ -3354,6 +3354,7 @@ def cache_directed():
                 "caches with every state, and the invalidates as TagLo "
                 "shows them")
     b.li32(24, KSEG0 + 0x3000)     # an instruction line nothing runs from
+    b.lw(2, 0, 20)                 # A's words in the line, to be seen moved
     for data in (True, False):
         base = 20 if data else 24
         for state in (2, 3, 0, 1, 3):

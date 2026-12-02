@@ -28,6 +28,11 @@
 //! |------|----------------|
 //! | `the_core_runs_the_corpus_as_the_model_does` | every case, against a bus that answers at once |
 //! | `the_core_runs_the_corpus_on_a_bus_that_makes_it_wait` | the same events when every transfer is held up for a varying number of cycles, so nothing depends on the bus's timing |
+//! | `the_cached_core_runs_the_cache_corpus_as_the_model_does` | the core with `CACHE = 1` against `testdata/ip/vr4300_cache_corpus.txt`, memory compared as the caches left it, and every run `bus_len` announces carried through |
+//! | `the_cached_core_runs_the_cache_corpus_on_a_bus_that_makes_it_wait` | the same when every word of a fill or a write-back waits |
+//! | `the_cached_core_runs_the_cache_vectors_the_model_generates_now` | 52 more random programs out of the caches, step by step |
+//! | `a_broken_cache_does_not_pass` | thirteen deliberate faults in the caches, each caught by the directed case for its rule |
+//! | `the_caches_make_a_loop_faster` | a loop that is in the caches makes no bus transfer at all, counted |
 //! | `a_broken_core_does_not_pass` | five deliberate faults, each in a behaviour a named case exists for, are each caught by that case |
 //! | `instructions_take_the_clocks_the_header_says` | the clocks each kind of instruction takes, counted |
 //! | `count_follows_count_tick_when_it_is_not_counting_steps` | with `COUNT_ON_STEP` clear, Count is the number of ticks and IP7 rises on the tick that reaches Compare |
@@ -87,6 +92,16 @@ fn sources() -> Vec<(String, String)> {
 /// instructions, as the model's does; without, it follows `count_tick`.
 /// With `fpu` it has CP1.
 fn design_from(sources: &[(String, String)], count_on_step: bool, fpu: bool) -> Design {
+    design_with(sources, count_on_step, fpu, false)
+}
+
+/// The same, and with `cache` the core has its two caches.
+fn design_with(
+    sources: &[(String, String)],
+    count_on_step: bool,
+    fpu: bool,
+    cache: bool,
+) -> Design {
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();
     let mut files = Vec::new();
@@ -105,7 +120,8 @@ fn design_from(sources: &[(String, String)], count_on_step: bool, fpu: bool) -> 
     let options = ElabOptions::new(Dialect::Verilog2005)
         .with_top("vr4300")
         .with_param("COUNT_ON_STEP", if count_on_step { "1" } else { "0" })
-        .with_param("FPU", if fpu { "1" } else { "0" });
+        .with_param("FPU", if fpu { "1" } else { "0" })
+        .with_param("CACHE", if cache { "1" } else { "0" });
     let design = elaborate(&refs, &options, &mut diags);
     assert!(!diags.has_errors(), "{}", diags.render(&map));
     design.expect("a design")
@@ -120,6 +136,12 @@ fn core_design() -> &'static Design {
 fn fpu_design() -> &'static Design {
     static DESIGN: OnceLock<Design> = OnceLock::new();
     DESIGN.get_or_init(|| design_from(&sources(), true, true))
+}
+
+/// The core with its caches.
+fn cache_design() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| design_with(&sources(), true, false, true))
 }
 
 // ---------------------------------------------------------------------------
@@ -157,6 +179,9 @@ struct Case {
     fpu: bool,
     fgr: [u64; 32],
     fcsr: u64,
+    /// The case is for a core with its caches: `out` is memory as the
+    /// run leaves it, without what the data cache still holds.
+    cache: bool,
 }
 
 fn hex(word: &str) -> u64 {
@@ -221,6 +246,7 @@ fn parse_corpus(text: &str) -> Vec<Case> {
                 case.pc = hex(words[3]);
             }
             "fpu" => case.fpu = true,
+            "cache" => case.cache = true,
             "fgr" => case.fgr[usize::try_from(dec(words[1])).expect("a register")] = hex(words[2]),
             "fcsr" => case.fcsr = hex(words[1]),
             "end" => cases.push(cur.take().expect("a case to end")),
@@ -265,6 +291,9 @@ enum Bus {
     /// It holds each transfer up for between nothing and this many
     /// cycles, by a generator seeded here.
     Waits(u64, u64),
+    /// It holds every transfer up for exactly this many cycles: a memory
+    /// that is simply slow.
+    Slow(u64),
 }
 
 struct Core<'d> {
@@ -275,6 +304,7 @@ struct Core<'d> {
     bus_we: NetHandle,
     bus_be: NetHandle,
     bus_wdata: NetHandle,
+    bus_len: NetHandle,
     bus_ready: NetHandle,
     bus_rdata: NetHandle,
     irq: NetHandle,
@@ -289,6 +319,8 @@ struct Core<'d> {
     hi: NetHandle,
     lo: NetHandle,
     regs: MemHandle,
+    /// The data cache's tags, when the core has caches: what says it has.
+    cache: Option<MemHandle>,
     /// CP1's registers and FCSR's fields, when the core has an FPU.
     fgr: Option<MemHandle>,
     fcsr: Vec<(NetHandle, u32)>,
@@ -301,6 +333,11 @@ struct Core<'d> {
     clocks: u64,
     /// Bus transfers completed.
     transfers: u64,
+    /// What `bus_len` promised of the next cycle: the request still up,
+    /// at this address, in this direction, with this many words after it.
+    run: Option<(u32, bool, u64)>,
+    /// Transfers that were a word of such a run.
+    in_runs: u64,
 }
 
 impl<'d> Core<'d> {
@@ -330,6 +367,11 @@ impl<'d> Core<'d> {
             .memories()
             .into_iter()
             .find(|(name, _)| name.ends_with("u_fpu.fgr"))
+            .map(|(_, handle)| handle);
+        let cache = sim
+            .memories()
+            .into_iter()
+            .find(|(name, _)| name.ends_with("g_cache.dc_tag"))
             .map(|(_, handle)| handle);
         let nets = if fgr.is_some() {
             sim.nets()
@@ -367,6 +409,7 @@ impl<'d> Core<'d> {
             bus_we: net("bus_we"),
             bus_be: net("bus_be"),
             bus_wdata: net("bus_wdata"),
+            bus_len: net("bus_len"),
             bus_ready: net("bus_ready"),
             bus_rdata: net("bus_rdata"),
             irq: net("irq"),
@@ -381,6 +424,7 @@ impl<'d> Core<'d> {
             hi: net("hi"),
             lo: net("lo"),
             regs,
+            cache,
             fgr,
             fcsr,
             sim,
@@ -390,9 +434,12 @@ impl<'d> Core<'d> {
             rng: match bus {
                 Bus::Prompt => 1,
                 Bus::Waits(_, seed) => seed | 1,
+                Bus::Slow(_) => 1,
             },
             clocks: 0,
             transfers: 0,
+            run: None,
+            in_runs: 0,
         };
         core.set(core.count_tick, 1, 0);
         core.set(core.bus_ready, 1, 0);
@@ -431,9 +478,10 @@ impl<'d> Core<'d> {
     fn answer(&mut self) -> bool {
         match self.bus {
             Bus::Prompt => true,
-            Bus::Waits(most, _) => {
+            Bus::Waits(most, _) | Bus::Slow(most) => {
                 let left = match self.wait {
                     Some(left) => left,
+                    None if matches!(self.bus, Bus::Slow(_)) => most,
                     None => {
                         // xorshift64, so a run repeats.
                         self.rng ^= self.rng << 13;
@@ -458,6 +506,14 @@ impl<'d> Core<'d> {
     fn clock(&mut self) -> Option<Event> {
         let asked = self.get(self.bus_req) == 1;
         let mut write = None;
+        // A run that `bus_len` announced goes on as it said: a memory
+        // that started a burst on its word is owed every word of it.
+        if let Some((addr, we, len)) = self.run {
+            assert!(asked, "the request dropped inside a run, before {addr:#x}");
+            assert_eq!(word32(self.get(self.bus_addr)), addr, "a run's next word");
+            assert_eq!(self.get(self.bus_we) == 1, we, "a run turned round");
+            assert_eq!(self.get(self.bus_len), len, "a run's count at {addr:#x}");
+        }
         if asked {
             let addr = word32(self.get(self.bus_addr));
             assert_eq!(addr & 3, 0, "the bus address {addr:#x} is not word aligned");
@@ -467,6 +523,12 @@ impl<'d> Core<'d> {
             self.set(self.bus_ready, 1, u64::from(ready));
             if ready {
                 self.transfers += 1;
+                let len = self.get(self.bus_len);
+                if self.run.is_some() || len != 0 {
+                    self.in_runs += 1;
+                }
+                let writing = self.get(self.bus_we) == 1;
+                self.run = (len != 0).then_some((addr + 4, writing, len.wrapping_sub(1)));
                 if self.get(self.bus_we) == 1 {
                     let be = self.get(self.bus_be);
                     let data = word32(self.get(self.bus_wdata));
@@ -517,6 +579,12 @@ impl<'d> Core<'d> {
 /// or `Ok` with the clocks it took.
 fn run_case(design: &Design, case: &Case, bus: Bus) -> Result<u64, String> {
     let mut core = Core::new(design, &case.image, bus);
+    assert_eq!(
+        core.cache.is_some(),
+        case.cache,
+        "{}: a case for the caches runs on a core with them, and no other",
+        case.name
+    );
     let mut hash = FNV_START;
     for step in 0..case.steps {
         if let Some(&(irq, _)) = case.pins.get(&step) {
@@ -685,6 +753,278 @@ fn the_core_runs_the_corpus_on_a_bus_that_makes_it_wait() {
         "{} cases agree with up to 3 wait states a transfer",
         chosen.len()
     );
+}
+
+// ---------------------------------------------------------------------------
+// The caches
+// ---------------------------------------------------------------------------
+
+fn cache_corpus() -> &'static [Case] {
+    static CORPUS: OnceLock<Vec<Case>> = OnceLock::new();
+    CORPUS.get_or_init(|| {
+        let path = root().join("testdata/ip/vr4300_cache_corpus.txt");
+        let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        parse_corpus(&text)
+    })
+}
+
+/// The core built with `CACHE = 1` against the model's cache corpus: every
+/// step's event, the registers, and memory **as the run leaves it** —
+/// which, with a data cache that writes back, is not what the program
+/// stored but what reached the bus. A store let through to memory that
+/// the cache should have held, a line written back that was clean, a line
+/// not written back that was dirty: each is a word of memory that
+/// differs.
+///
+/// The harness's memory also holds the core to what `bus_len` says: a
+/// word announced as followed by others is followed by them, at the next
+/// addresses, with the request never dropped.
+///
+/// What it does not catch: what the model and the RTL share. Behind the
+/// model here is the executor, which is the model transcribed and runs
+/// n64-systemtest; three of the rules — Config.K0, Create_Dirty_Exclusive
+/// making its line dirty, Hit_Write_Back making it clean — no test of that
+/// ROM notices, and they are the manual's word (README.md). Nor does it
+/// catch anything about *when*: a cache that never hit would pass.
+/// `the_caches_make_a_loop_faster` is what holds that.
+#[test]
+fn the_cached_core_runs_the_cache_corpus_as_the_model_does() {
+    let cases = cache_corpus();
+    assert!(cases.len() >= 20, "only {} cases", cases.len());
+    let (steps, clocks) = run_all_on(cache_design(), cases, Bus::Prompt);
+    println!(
+        "{} cache cases, {steps} steps, {clocks} clocks ({:.2} a step): the core and the \
+         model agree on every one",
+        cases.len(),
+        clocks as f64 / steps as f64
+    );
+}
+
+/// The same when every word of every line fill and write-back waits a
+/// varying number of cycles.
+#[test]
+fn the_cached_core_runs_the_cache_corpus_on_a_bus_that_makes_it_wait() {
+    let design = cache_design();
+    let mut failures = Vec::new();
+    for (i, case) in cache_corpus().iter().enumerate() {
+        let seed = 0xCAC4_0000 + u64::try_from(i).expect("fits");
+        if let Err(why) = run_case(design, case, Bus::Waits(3, seed)) {
+            failures.push(why);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "with a bus that waits:\n  {}",
+        failures.join("\n  ")
+    );
+}
+
+/// Forty more random programs and twelve that work the TLB, from another
+/// seed, with every step listed, so a difference is named at the
+/// instruction it happens on.
+#[test]
+fn the_cached_core_runs_the_cache_vectors_the_model_generates_now() {
+    let Some(py) = python() else { return };
+    let fresh = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vr4300_cache_vectors.txt");
+    let args = [
+        "gen", "--cache", "--random", "40", "--tlb", "12", "--seed", "3", "--trace",
+    ];
+    let (ok, text) = model(
+        py,
+        &[&args[..], &["--out", fresh.to_str().expect("a path")]].concat(),
+    );
+    assert!(ok, "the model does not generate:\n{text}");
+    let cases = parse_corpus(&fs::read_to_string(&fresh).expect("what the model wrote"));
+    let (steps, clocks) = run_all_on(cache_design(), &cases, Bus::Prompt);
+    println!(
+        "{} cache cases, {steps} steps, {clocks} clocks",
+        cases.len()
+    );
+}
+
+/// The caches broken on purpose, one rule at a time, and the directed
+/// case that exists for the rule has to notice. The first three are the
+/// rules n64-systemtest does not notice broken (the executor's mutation
+/// run, `docs/n64.md`), so these cases are all that holds them, here and
+/// in the executor both.
+#[test]
+fn a_broken_cache_does_not_pass() {
+    // (what is broken, the text to find, what replaces it, the case)
+    let faults = [
+        (
+            "Config.K0 does not switch kseg0's cache off",
+            "seg_c      = ~xva[29] & k0_on;",
+            "seg_c      = ~xva[29];",
+            "cache_config_k0",
+        ),
+        (
+            "Create_Dirty_Exclusive leaves its line clean",
+            "cop_tag  = {2'b11, x_pa[31:12]};",
+            "cop_tag  = {2'b10, x_pa[31:12]};",
+            "cache_dirty_exclusive",
+        ),
+        (
+            "Hit_Write_Back leaves its line dirty",
+            "cop_tagw = cop_hit & cop_dty;\n                    cop_tag",
+            "cop_tagw = 1'b0;\n                    cop_tag",
+            "cache_write_back_cleans",
+        ),
+        (
+            "a store that hits does not make its line dirty",
+            "seq ? c_tag : {2'b11, x_pa[31:12]};",
+            "seq ? c_tag : {2'b10, x_pa[31:12]};",
+            "cache_data",
+        ),
+        (
+            "a dirty line is replaced without being written back",
+            "cs     <= (dt_q[21] & dt_q[20]) ? C_WBR : C_FILL;",
+            "cs     <= C_FILL;",
+            "cache_data",
+        ),
+        (
+            "Hit_Invalidate writes its line back",
+            "3'd4: cop_tagw = cop_hit;",
+            "3'd4: begin cop_tagw = cop_hit; cop_wb = cop_hit & cop_dty; end",
+            "cache_data",
+        ),
+        (
+            "a line is written back to its index, not to the eight bits of it a frame holds",
+            ": {c_old, c_idx[7:0], c_cnt[1:0], 2'b00};",
+            ": {c_old[19:1], c_idx, c_cnt[1:0], 2'b00};",
+            "cache_tags",
+        ),
+        (
+            "Index_Load_Tag reads a valid data line as state 2",
+            "taglo <= {cop_frm, cop_v, cop_v & cop_d};",
+            "taglo <= {cop_frm, cop_v, 1'b0};",
+            "cache_tags",
+        ),
+        (
+            "Index_Store_Tag's state 3 does not make a data line dirty",
+            "cop_tag  = {taglo[1], cop_d & taglo[1] & taglo[0], taglo[21:2]};",
+            "cop_tag  = {taglo[1], 1'b0, taglo[21:2]};",
+            "cache_tags",
+        ),
+        (
+            "Fill marks the line valid and reads nothing",
+            "cop_fill = 1'b1;",
+            "cop_fill = 1'b0;",
+            "cache_instructions",
+        ),
+        (
+            "an instruction line is as long as a data line",
+            "wire [2:0] c_last = c_i ? 3'd7 : 3'd3;",
+            "wire [2:0] c_last = 3'd3;",
+            "cache_instructions",
+        ),
+        (
+            "an instruction is looked for where the last one was",
+            "wire ic_ok  = ic_vld & (ic_ra_q == fpc[13:2]);",
+            "wire ic_ok  = ic_vld;",
+            "cache_random_001",
+        ),
+        (
+            "a doubleword's second half is the word its first half was",
+            "wire dd_ok  = dc_vld & (dc_ra_q == d_need);",
+            "wire dd_ok  = dc_vld;",
+            "cache_data",
+        ),
+    ];
+    for (what, find, replace, name) in faults {
+        let mut sources = sources();
+        let mut found = 0;
+        for (_, text) in &mut sources {
+            found += text.matches(find).count();
+            *text = text.replace(find, replace);
+        }
+        assert_eq!(
+            found, 1,
+            "the text for `{what}` is in the RTL {found} times"
+        );
+        let design = design_with(&sources, true, false, true);
+        let case = cache_corpus()
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("no case `{name}`"));
+        let result = run_case(&design, case, Bus::Prompt);
+        assert!(result.is_err(), "a core in which {what} passes `{name}`");
+        println!("caught: {what}\n  {}", result.err().unwrap_or_default());
+    }
+}
+
+/// A loop in kseg0 — a load, an add, a store, a count and a branch, over
+/// one line of data — on the core without caches and with them, against a
+/// memory that answers at once and one that takes eight more cycles a
+/// word. Work is counted, never time: with the caches, once the loop's
+/// lines are in, **no transfer is made at all**, and an instruction takes
+/// the clocks the header says whatever the memory is; without, every
+/// instruction is a transfer and every load and store another.
+///
+/// This is the test a cache that never hit would fail; the corpus cannot
+/// see that.
+#[test]
+fn the_caches_make_a_loop_faster() {
+    // At the reset vector, in kseg1: jump to the loop in kseg0.
+    let mut image = BTreeMap::new();
+    let boot: [u32; 4] = [
+        0x3C08_8000, // LUI   r8, 0x8000
+        0x3508_1000, // ORI   r8, r8, 0x1000
+        0x0100_0008, // JR    r8
+        0x3509_2000, // ORI   r9, r8, 0x2000    data at 0x80003000
+    ];
+    let body: [u32; 6] = [
+        0x8D2A_0000, // LW    r10, 0(r9)
+        0x014B_5021, // ADDU  r10, r10, r11
+        0xAD2A_0004, // SW    r10, 4(r9)
+        0x256B_0001, // ADDIU r11, r11, 1
+        0x1000_FFFB, // BEQ   r0, r0, the loop
+        0x0000_0000, // NOP
+    ];
+    for (i, word) in boot.iter().enumerate() {
+        image.insert(0x1FC0_0000 + 4 * u32::try_from(i).expect("fits"), *word);
+    }
+    for (i, word) in body.iter().enumerate() {
+        image.insert(0x1000 + 4 * u32::try_from(i).expect("fits"), *word);
+    }
+    const ROUNDS: u64 = 50;
+    let measure = |design: &Design, bus: Bus| {
+        let mut core = Core::new(design, &image, bus);
+        // The boot, and one round to bring the lines in.
+        for _ in 0..boot.len() + body.len() {
+            assert!(!core.step().trap);
+        }
+        let (clocks, transfers) = (core.clocks, core.transfers);
+        for _ in 0..ROUNDS * 6 {
+            assert!(!core.step().trap);
+        }
+        (core.clocks - clocks, core.transfers - transfers)
+    };
+    let steps = ROUNDS * 6;
+    let mut rows = Vec::new();
+    for (name, bus) in [
+        ("answers at once", Bus::Prompt),
+        ("8 cycles a word", Bus::Slow(8)),
+    ] {
+        let (plain, plain_transfers) = measure(core_design(), bus);
+        let (cached, cached_transfers) = measure(cache_design(), bus);
+        // Without: a fetch an instruction, and the load and the store.
+        assert_eq!(plain_transfers, ROUNDS * 8);
+        // With: nothing, and so the same clocks on either memory.
+        assert_eq!(cached_transfers, 0, "the loop runs out of the caches");
+        assert_eq!(
+            cached,
+            ROUNDS * 14,
+            "two clocks an instruction, three for the load and the store"
+        );
+        rows.push((name, plain, cached));
+    }
+    for (name, plain, cached) in rows {
+        println!(
+            "a memory that {name}: {:.2} clocks an instruction without the caches, {:.2} with",
+            plain as f64 / steps as f64,
+            cached as f64 / steps as f64
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

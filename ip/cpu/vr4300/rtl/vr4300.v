@@ -100,7 +100,10 @@ module vr4300 #(
     parameter COUNT_ON_STEP = 0,
     // 1 includes CP1, the floating-point unit (vr4300_fpu). Without it
     // every CP1 instruction is Coprocessor Unusable.
-    parameter FPU = 0
+    parameter FPU = 0,
+    // 1 includes the two caches: 16 KiB of instructions and 8 KiB of data.
+    // Without them every access goes to the bus, one word at a time.
+    parameter CACHE = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -110,6 +113,10 @@ module vr4300 #(
     output wire        bus_req,
     output wire        bus_we,
     output wire        bus_fetch,
+    // How many more words of the same cache line follow this one, at the
+    // addresses after it: a hint, for a memory that can read or write a
+    // run faster than word by word. Always zero without the caches.
+    output wire [2:0]  bus_len,
     output wire [3:0]  bus_be,
     output wire [31:0] bus_wdata,
     input  wire        bus_ready,
@@ -184,6 +191,7 @@ module vr4300 #(
     reg        xl_hit;
     reg        xl_v;
     reg        xl_d;
+    reg        xl_nc;       // the page is not cached
     reg [19:0] xl_pfn;      // physical bits 31:12
 
     // CP0. Each register is as wide as what it can hold.
@@ -578,7 +586,10 @@ module vr4300 #(
             6'd40, 6'd41, 6'd42, 6'd43, 6'd46, 6'd48, 6'd56: begin
                 d_mem = 1'b1; d_imm = 1'b1;
             end
-            6'd47: d_cpu = ~cp0_ok;                        // CACHE
+            6'd47: begin                                   // CACHE
+                d_cpu = ~cp0_ok;
+                if (CACHE != 0) begin d_mem = 1'b1; d_imm = 1'b1; end
+            end
             default: d_ri = 1'b1;
         endcase
     end
@@ -685,10 +696,13 @@ module vr4300 #(
 
     reg        seg_bad;
     reg        seg_direct;
+    reg        seg_c;       // an unmapped address that is cached
     reg [31:0] seg_pa;
+    wire       k0_on = (cfg_k0[2:0] != 3'd2);
     always @(*) begin
         seg_bad    = 1'b0;
         seg_direct = 1'b0;
+        seg_c      = 1'b0;
         seg_pa     = xva[31:0];
         if (m_user) begin
             seg_bad = st_ux ? ~((x_top == 2'd0) & x_low40) : ~x_low31;
@@ -706,7 +720,10 @@ module vr4300 #(
                 2'd1: seg_bad = ~x_low40;
                 2'd2: begin
                     if (xva[58:32] != 27'd0) seg_bad    = 1'b1;
-                    else                     seg_direct = 1'b1;
+                    else begin
+                        seg_direct = 1'b1;
+                        seg_c      = (xva[61:59] != 3'd2);
+                    end
                 end
                 default: seg_bad = ~(x_low40 & (xva[39:31] != 9'h1FF));
             endcase
@@ -716,6 +733,7 @@ module vr4300 #(
             seg_direct = st_erl;
         end else if (~xva[30]) begin
             seg_direct = 1'b1;
+            seg_c      = ~xva[29] & k0_on;         // kseg0, not kseg1
             seg_pa     = {3'b000, xva[28:0]};
         end
     end
@@ -785,9 +803,14 @@ module vr4300 #(
     // -----------------------------------------------------------------
     // FETCH: what happens between instructions, and the fetch.
     // -----------------------------------------------------------------
+    // An access the core makes is answered by `a_ready` with `a_rdata`:
+    // the bus's own answer, or the cache's.
+    wire        a_ready;
+    wire [31:0] a_rdata;
+    wire        c_idle;
     wire in_fetch = (state == S_FETCH);
-    wire f_nmi    = in_fetch & ~fetch_busy & ~peek & (nmi_pend | (nmi & ~nmi_q));
-    wire f_int    = in_fetch & ~fetch_busy & ~peek & ~f_nmi & irq_now;
+    wire f_nmi    = in_fetch & ~fetch_busy & ~peek & c_idle & (nmi_pend | (nmi & ~nmi_q));
+    wire f_int    = in_fetch & ~fetch_busy & ~peek & c_idle & ~f_nmi & irq_now;
     wire f_free   = in_fetch & ~f_nmi & ~f_int;
     wire f_adr    = (fpc[1:0] != 2'b00) | seg_bad;
     wire f_miss   = seg_mapped & xl_ok & ~xl_hit;
@@ -799,8 +822,8 @@ module vr4300 #(
 
     // The peek: a word that cannot be read counts as none, and Cause.CE
     // is the coprocessor number of a COPz instruction, else zero.
-    wire        pk_take = peek & (f_bad | (f_go & bus_ready));
-    wire [31:0] pk_word = f_bad ? 32'd0 : bus_rdata;
+    wire        pk_take = peek & (f_bad | (f_go & a_ready));
+    wire [31:0] pk_word = f_bad ? 32'd0 : a_rdata;
     wire [1:0]  pk_ce   = (pk_word[31:28] == 4'b0100) ? pk_word[27:26] : 2'd0;
 
     // -----------------------------------------------------------------
@@ -823,8 +846,12 @@ module vr4300 #(
     wire in_mem2 = (state == S_MEM2);
     wire m_fpld  = (op == 6'd49) | (op == 6'd53);            // LWC1, LDC1
     wire m_fpst  = (op == 6'd57) | (op == 6'd61);            // SWC1, SDC1
-    wire m_store = (op[5:3] == 3'b101) | (op == 6'd56) | (op == 6'd60) | (op == 6'd63)
-                 | m_fpst;
+    wire m_cop   = (CACHE != 0) & (op == 6'd47);              // CACHE
+    wire m_store = ((op[5:3] == 3'b101) & ~m_cop) | (op == 6'd56) | (op == 6'd60)
+                 | (op == 6'd63) | m_fpst;
+    // The CACHE operations about a line number, and those for neither
+    // cache, translate nothing and so cannot fault.
+    wire m_cop_nt = m_cop & (rt[1] | (rt[4:2] < 3'd3));
     wire m_dword = (op == 6'd26) | (op == 6'd27) | (op == 6'd44) | (op == 6'd45)
                  | (op == 6'd52) | (op == 6'd55) | (op == 6'd60) | (op == 6'd63)
                  | (op == 6'd53) | (op == 6'd61);
@@ -841,8 +868,8 @@ module vr4300 #(
     wire m_miss  = seg_mapped & xl_ok & ~xl_hit;
     wire m_inv   = seg_mapped & xl_ok & xl_hit & ~xl_v;
     wire m_mod   = seg_mapped & xl_ok & xl_hit & xl_v & m_store & ~xl_d;
-    wire m_fault = in_mem & (m_adr | m_miss | m_inv | m_mod);
-    wire m_need  = in_mem & ~m_adr & seg_mapped & ~xl_ok;
+    wire m_fault = in_mem & ~m_cop_nt & (m_adr | m_miss | m_inv | m_mod);
+    wire m_need  = in_mem & ~m_cop_nt & ~m_adr & seg_mapped & ~xl_ok;
     wire m_ready = in_mem & ~m_adr & (~seg_mapped | (xl_ok & xl_hit & xl_v & ~m_mod));
     wire [4:0] m_code = m_adr ? (m_store ? X_ADES : X_ADEL)
                       : m_mod ? X_MOD
@@ -902,11 +929,11 @@ module vr4300 #(
     wire m_sc_fail = m_sc & ~llbit;
     wire m_skip1   = m_dword & m_store & (st_be8[7:4] == 4'd0);
     wire m_skip2   = m_dword & m_store & (st_be8[3:0] == 4'd0);
-    wire m_bus1    = m_ready & ~m_sc_fail & ~m_skip1;
+    wire m_bus1    = m_ready & ~m_cop & ~m_sc_fail & ~m_skip1;
 
     // What a load makes of what came back.
-    wire [31:0] w  = bus_rdata;
-    wire [63:0] dw = {mem_hi, bus_rdata};
+    wire [31:0] w  = a_rdata;
+    wire [63:0] dw = {mem_hi, a_rdata};
     wire [7:0]  ld_byte = (bo == 2'd0) ? w[31:24] : (bo == 2'd1) ? w[23:16]
                         : (bo == 2'd2) ? w[15:8]  :                w[7:0];
     wire [15:0] ld_half = bo[1] ? w[15:0] : w[31:16];
@@ -1089,12 +1116,13 @@ module vr4300 #(
     wire commit_fp    = in_fp & fp_done & ~fp_fault;
     wire commit_md    = (state == S_MD) & md_done;
     wire commit_probe = probing;
-    wire mem1_done    = m_bus1 & bus_ready;
-    wire commit_mem   = (m_ready & m_sc_fail)
+    wire mem1_done    = m_bus1 & a_ready;
+    wire commit_mem   = (m_ready & ~m_cop & m_sc_fail)
                       | (mem1_done & (~m_dword | m_skip2))
-                      | (in_mem2 & bus_ready);
+                      | (in_mem2 & a_ready);
+    wire commit_cop;
     wire retire       = commit_exec | commit_md | commit_probe | commit_mem
-                      | commit_fp;
+                      | commit_fp | commit_cop;
 
     wire take_exc = f_int | f_fault | e_fault | m_fault | pk_take;
     wire step     = retire | take_exc | f_nmi;
@@ -1113,21 +1141,225 @@ module vr4300 #(
     wire [63:0] vector  = st_bev ? {52'hFFFF_FFFF_BFC00, 12'h200 + vec_off}
                                  : {52'hFFFF_FFFF_80000, vec_off};
 
-    wire mem_writes_reg = (~m_store | m_sc) & ~m_fpld;
+    wire mem_writes_reg = (~m_store | m_sc) & ~m_fpld & ~m_cop;
     assign rf_we = (commit_exec & (ex_dest != 5'd0))
                  | (commit_mem & mem_writes_reg & (rt != 5'd0));
     assign rf_wa = commit_mem ? rt : ex_dest;
     assign rf_wd = commit_mem ? ld_val : ex_val;
 
-    assign bus_req   = f_go | m_bus1 | in_mem2;
+    // -----------------------------------------------------------------
+    // The caches (README.md, "The caches", has the manual's sections).
+    //
+    // Both are direct mapped, indexed by the virtual address and tagged
+    // with the physical frame: 512 lines of eight words of instructions,
+    // found by VA(13:5), and 512 lines of four words of data, found by
+    // VA(12:4). Data and tags are memories read on a clock edge. The
+    // address a lookup will want is given a cycle early — the next
+    // instruction's while this one completes, a load's while EXEC adds
+    // it up — so that a hit costs no cycle; where that guess was not made
+    // or was wrong, `ic_ok` and `dc_ok` say so and the lookup waits one.
+    //
+    // A miss, and everything the CACHE instruction does, is the work of a
+    // sequencer beside the core's own states: write a line back, fill a
+    // line, write a tag. The core's state does not move while it runs.
+    // -----------------------------------------------------------------
+    localparam [2:0] C_IDLE = 3'd0;
+    localparam [2:0] C_WBR  = 3'd1;     // the line's first word out of its memory
+    localparam [2:0] C_WBW  = 3'd2;     // a word onto the bus, the next one out
+    localparam [2:0] C_FILL = 3'd3;
+    localparam [2:0] C_TAG  = 3'd4;
+
+    reg [2:0]  cs;
+    reg        c_i;         // the instruction cache
+    reg [8:0]  c_idx;
+    reg [2:0]  c_cnt;
+    reg        c_fill;
+    reg        c_tagw;
+    reg [21:0] c_tag;       // valid, dirty, the frame
+    reg [19:0] c_old;       // the frame of the line being written back
+    reg [31:4] c_pa;        // the line being filled
+    reg        c_cop;       // it is a CACHE instruction's, which then ends
+    reg [11:0] ic_ra_q;
+    reg        ic_vld;
+    reg [10:0] dc_ra_q;
+    reg        dc_vld;
+
+    wire [31:0] ic_q;
+    wire [20:0] ic_tq;      // valid, the frame
+    wire [31:0] dc_q;
+    wire [21:0] dt_q;       // valid, dirty, the frame
+
+    assign c_idle = (cs == C_IDLE);
+    wire [2:0] c_last = c_i ? 3'd7 : 3'd3;
+    wire       c_end  = (c_cnt == c_last);
+
+    // What the core wants, and whether it is cached.
+    wire acc_want = f_go | m_bus1 | in_mem2;
+    wire acc_c    = (CACHE != 0) & (seg_mapped ? ~xl_nc : seg_c);
+    wire acc_bus  = acc_want & ~acc_c;
+    wire acc_hit  = acc_want & acc_c & c_idle;
+
+    // The lookups.
+    wire [10:0] d_need = in_mem2 ? {maddr[12:3], 1'b1}
+                       : m_dword ? {maddr[12:3], 1'b0} : maddr[12:2];
+    wire ic_ok  = ic_vld & (ic_ra_q == fpc[13:2]);
+    wire ic_cok = ic_vld & (ic_ra_q[11:3] == maddr[13:5]);   // for CACHE
+    wire dt_ok  = dc_vld & (dc_ra_q[10:2] == maddr[12:4]);
+    wire dd_ok  = dc_vld & (dc_ra_q == d_need);
+    wire i_hit  = ic_tq[20] & (ic_tq[19:0] == x_pa[31:12]);
+    wire d_hit  = dt_q[21] & (dt_q[19:0] == x_pa[31:12]);
+
+    wire f_hit   = acc_hit & in_fetch & ic_ok & i_hit;
+    wire f_cmiss = acc_hit & in_fetch & ic_ok & ~i_hit;
+    wire l_hit   = acc_hit & ~in_fetch & ~m_store & dd_ok & d_hit;
+    wire s_hit   = acc_hit & ~in_fetch & m_store & dt_ok & d_hit;
+    wire d_cmiss = acc_hit & ~in_fetch & dt_ok & ~d_hit;
+
+    assign a_ready = acc_c ? (f_hit | l_hit | s_hit) : (bus_ready & c_idle);
+    assign a_rdata = ~acc_c ? bus_rdata : in_fetch ? ic_q : dc_q;
+
+    // The CACHE instruction, once its address is translated (if it has
+    // one to translate) and the line's tag is out.
+    wire        cop_d    = rt[0];
+    wire [2:0]  cop_op   = rt[4:2];
+    wire        cop_fire = in_mem & m_cop & c_idle & (m_cop_nt | m_ready)
+                         & (cop_d ? dt_ok : ic_cok);
+    wire        cop_v    = cop_d ? dt_q[21] : ic_tq[20];
+    wire        cop_dty  = cop_d & dt_q[20];
+    wire [19:0] cop_frm  = cop_d ? dt_q[19:0] : ic_tq[19:0];
+    wire        cop_hit  = cop_v & (cop_frm == x_pa[31:12]);
+    reg         cop_wb;
+    reg         cop_fill;
+    reg         cop_tagw;
+    reg  [21:0] cop_tag;
+    reg         cop_load;
+    always @(*) begin
+        cop_wb   = 1'b0;
+        cop_fill = 1'b0;
+        cop_tagw = 1'b0;
+        cop_tag  = {2'b00, cop_frm};
+        cop_load = 1'b0;
+        if (~rt[1]) begin
+            case (cop_op)
+                // Index_Invalidate; Index_Write_Back_Invalidate.
+                3'd0: begin cop_wb = cop_v & cop_dty; cop_tagw = 1'b1; end
+                3'd1: cop_load = 1'b1;                      // Index_Load_Tag
+                // Index_Store_Tag: a state of 2 is valid, and for data
+                // clean; of 3, for data, dirty.
+                3'd2: begin
+                    cop_tagw = 1'b1;
+                    cop_tag  = {taglo[1], cop_d & taglo[1] & taglo[0], taglo[21:2]};
+                end
+                // Create_Dirty_Exclusive: the line is this address's and
+                // dirty, with nothing read; what was there goes out first.
+                3'd3: if (cop_d) begin
+                    cop_wb   = ~cop_hit & cop_v & cop_dty;
+                    cop_tagw = 1'b1;
+                    cop_tag  = {2'b11, x_pa[31:12]};
+                end
+                3'd4: cop_tagw = cop_hit;                   // Hit_Invalidate
+                // Fill; Hit_Write_Back_Invalidate.
+                3'd5: if (cop_d) begin
+                    cop_wb = cop_hit & cop_dty; cop_tagw = cop_hit;
+                end else begin
+                    cop_fill = 1'b1; cop_tagw = 1'b1;
+                    cop_tag  = {2'b10, x_pa[31:12]};
+                end
+                // Hit_Write_Back: data if it is dirty, and then it is
+                // clean; instructions always.
+                3'd6: if (cop_d) begin
+                    cop_wb = cop_hit & cop_dty; cop_tagw = cop_hit & cop_dty;
+                    cop_tag = {2'b10, cop_frm};
+                end else begin
+                    cop_wb = cop_hit;
+                end
+                default: ;
+            endcase
+        end
+    end
+    assign commit_cop = (cs == C_TAG) & c_cop;
+
+    // The memories' addresses. A lookup: the instruction after this one
+    // when this one is about to complete in the ordinary way, else the
+    // one being fetched; and for data the address EXEC is adding up, else
+    // the word wanted.
+    wire        seq     = ~c_idle;
+    wire        plain   = retire & ~(commit_exec & (d_eret | nullify));
+    // Written back, a line's next word is asked for as this one is taken.
+    wire [2:0]  c_nx    = ((cs == C_WBW) & bus_ready) ? c_cnt + 3'd1 : c_cnt;
+    wire [11:0] ic_ra   = seq               ? {c_idx, c_nx}
+                        : (in_mem & m_cop)  ? {maddr[13:5], 3'd0}
+                        : plain             ? npc[13:2] : fpc[13:2];
+    wire [10:0] dc_ra   = seq     ? {c_idx, c_nx[1:0]}
+                        : in_exec ? sum[12:2] : d_need;
+    wire        c_beat  = (cs == C_FILL) & bus_ready;
+    wire        ic_we   = c_beat & c_i;
+    wire        it_we   = (cs == C_TAG) & c_tagw & c_i;
+    wire [3:0]  s_be    = in_mem2 ? st_be8[3:0] : be_first;
+    wire [3:0]  dc_we   = (c_beat & ~c_i) ? 4'b1111 : s_hit ? s_be : 4'b0000;
+    wire [10:0] dc_wa   = seq ? {c_idx, c_cnt[1:0]} : d_need;
+    wire [31:0] dc_wd   = seq ? bus_rdata : in_mem2 ? st_dw[31:0] : wd_first;
+    wire        dt_we   = ((cs == C_TAG) & c_tagw & ~c_i) | s_hit;
+    wire [8:0]  dt_wa   = seq ? c_idx : maddr[12:4];
+    wire [21:0] dt_wd   = seq ? c_tag : {2'b11, x_pa[31:12]};
+
+    generate
+        if (CACHE != 0) begin : g_cache
+            reg [31:0] ic_data [0:4095];
+            reg [20:0] ic_tag  [0:511];
+            reg [7:0]  dc_b3   [0:2047];    // the byte at the lowest address
+            reg [7:0]  dc_b2   [0:2047];
+            reg [7:0]  dc_b1   [0:2047];
+            reg [7:0]  dc_b0   [0:2047];
+            reg [21:0] dc_tag  [0:511];
+            reg [31:0] ic_q_r;
+            reg [20:0] ic_tq_r;
+            reg [31:0] dc_q_r;
+            reg [21:0] dt_q_r;
+            always @(posedge clk) begin
+                if (ic_we) ic_data[{c_idx, c_cnt}] <= bus_rdata;
+                ic_q_r <= ic_data[ic_ra];
+                if (it_we) ic_tag[c_idx] <= {c_tag[21], c_tag[19:0]};
+                ic_tq_r <= ic_tag[ic_ra[11:3]];
+            end
+            always @(posedge clk) begin
+                if (dc_we[3]) dc_b3[dc_wa] <= dc_wd[31:24];
+                if (dc_we[2]) dc_b2[dc_wa] <= dc_wd[23:16];
+                if (dc_we[1]) dc_b1[dc_wa] <= dc_wd[15:8];
+                if (dc_we[0]) dc_b0[dc_wa] <= dc_wd[7:0];
+                dc_q_r <= {dc_b3[dc_ra], dc_b2[dc_ra], dc_b1[dc_ra], dc_b0[dc_ra]};
+                if (dt_we) dc_tag[dt_wa] <= dt_wd;
+                dt_q_r <= dc_tag[dc_ra[10:2]];
+            end
+            assign ic_q  = ic_q_r;
+            assign ic_tq = ic_tq_r;
+            assign dc_q  = dc_q_r;
+            assign dt_q  = dt_q_r;
+        end else begin : g_nocache
+            assign ic_q  = 32'd0;
+            assign ic_tq = 21'd0;
+            assign dc_q  = 32'd0;
+            assign dt_q  = 22'd0;
+        end
+    endgenerate
+
+    // The bus: the core's own word, or a word of a line.
+    wire        c_wbw   = (cs == C_WBW);
+    wire [31:0] c_home  = c_i ? {c_old, c_idx[6:0], c_cnt, 2'b00}
+                              : {c_old, c_idx[7:0], c_cnt[1:0], 2'b00};
+    wire [31:0] c_from  = c_i ? {c_pa[31:5], c_cnt, 2'b00}
+                              : {c_pa[31:4], c_cnt[1:0], 2'b00};
+    assign bus_req   = seq ? (c_wbw | (cs == C_FILL)) : acc_bus;
     assign bus_fetch = in_fetch;
-    assign bus_we    = (in_mem | in_mem2) & m_store;
-    assign bus_addr  = in_fetch ? {x_pa[31:2], 2'b00}
+    assign bus_we    = seq ? c_wbw : ((in_mem | in_mem2) & m_store);
+    assign bus_addr  = seq ? (c_wbw ? c_home : c_from)
+                     : in_fetch ? {x_pa[31:2], 2'b00}
                      : in_mem2  ? {x_pa[31:3], 3'b100}
                      : m_dword  ? {x_pa[31:3], 3'b000}
                      :            {x_pa[31:2], 2'b00};
-    assign bus_be    = ~m_store ? 4'b1111 : in_mem2 ? st_be8[3:0] : be_first;
-    assign bus_wdata = in_mem2 ? st_dw[31:0] : wd_first;
+    assign bus_be    = seq ? 4'b1111 : ~m_store ? 4'b1111 : in_mem2 ? st_be8[3:0] : be_first;
+    assign bus_wdata = seq ? (c_i ? ic_q : dc_q) : in_mem2 ? st_dw[31:0] : wd_first;
+    assign bus_len   = (c_wbw | (cs == C_FILL)) ? (c_last - c_cnt) : 3'd0;
 
     assign tlb_we   = commit_exec & (d_tlbwi | d_tlbwr);
     assign tlb_widx = d_tlbwr ? random[4:0] : index_i[4:0];
@@ -1196,10 +1428,25 @@ module vr4300 #(
             nmi_pend   <= 1'b0;
             llbit      <= 1'b0;
             peek       <= 1'b0;
+            cs         <= C_IDLE;
+            c_i        <= 1'b0;
+            c_idx      <= 9'd0;
+            c_cnt      <= 3'd0;
+            c_fill     <= 1'b0;
+            c_tagw     <= 1'b0;
+            c_tag      <= 22'd0;
+            c_old      <= 20'd0;
+            c_pa       <= 28'd0;
+            c_cop      <= 1'b0;
+            ic_ra_q    <= 12'd0;
+            ic_vld     <= 1'b0;
+            dc_ra_q    <= 11'd0;
+            dc_vld     <= 1'b0;
             xl_ok      <= 1'b0;
             xl_hit     <= 1'b0;
             xl_v       <= 1'b0;
             xl_d       <= 1'b0;
+            xl_nc      <= 1'b0;
             index_p    <= 1'b0;
             index_i    <= 6'd0;
             random     <= 6'd31;
@@ -1267,9 +1514,9 @@ module vr4300 #(
                         state   <= S_TLB;
                         tlb_for <= T_FETCH;
                     end else if (f_go) begin
-                        fetch_busy <= ~bus_ready;
-                        if (bus_ready & ~peek) begin
-                            ir    <= bus_rdata;
+                        fetch_busy <= ~a_ready;
+                        if (a_ready & ~peek) begin
+                            ir    <= a_rdata;
                             state <= S_EXEC;
                             xl_ok <= 1'b0;
                         end
@@ -1303,7 +1550,7 @@ module vr4300 #(
                     end else if (m_ready & ~m_sc_fail & m_skip1) begin
                         state <= S_MEM2;
                     end else if (mem1_done & m_dword & ~m_skip2) begin
-                        mem_hi <= bus_rdata;
+                        mem_hi <= a_rdata;
                         state  <= S_MEM2;
                     end
                 end
@@ -1316,6 +1563,7 @@ module vr4300 #(
                         xl_hit <= tlb_hit;
                         xl_v   <= t_lo[0];
                         xl_d   <= t_lo[1];
+                        xl_nc  <= (t_lo[4:2] == 3'd2);
                         xl_pfn <= t_pfn;
                         state  <= (tlb_for == T_FETCH) ? S_FETCH : S_MEM;
                     end
@@ -1323,6 +1571,60 @@ module vr4300 #(
                 default: begin
                     // MEM2 and MD only wait for their commit.
                 end
+            endcase
+
+            // ---- the caches' sequencer ----
+            ic_ra_q <= ic_ra;
+            ic_vld  <= c_idle;
+            dc_ra_q <= dc_ra;
+            dc_vld  <= c_idle;
+            case (cs)
+                C_IDLE: begin
+                    c_cnt <= 3'd0;
+                    c_cop <= 1'b0;
+                    if (f_cmiss) begin
+                        c_i    <= 1'b1;
+                        c_idx  <= fpc[13:5];
+                        c_pa   <= x_pa[31:4];
+                        c_fill <= 1'b1;
+                        c_tagw <= 1'b1;
+                        c_tag  <= {2'b10, x_pa[31:12]};
+                        cs     <= C_FILL;
+                    end else if (d_cmiss) begin
+                        // What is there goes to memory first, if it was
+                        // written to.
+                        c_i    <= 1'b0;
+                        c_idx  <= maddr[12:4];
+                        c_pa   <= x_pa[31:4];
+                        c_old  <= dt_q[19:0];
+                        c_fill <= 1'b1;
+                        c_tagw <= 1'b1;
+                        c_tag  <= {2'b10, x_pa[31:12]};
+                        cs     <= (dt_q[21] & dt_q[20]) ? C_WBR : C_FILL;
+                    end else if (cop_fire) begin
+                        c_i    <= ~cop_d;
+                        c_idx  <= cop_d ? maddr[12:4] : maddr[13:5];
+                        c_pa   <= x_pa[31:4];
+                        c_old  <= cop_frm;
+                        c_fill <= cop_fill;
+                        c_tagw <= cop_tagw;
+                        c_tag  <= cop_tag;
+                        c_cop  <= 1'b1;
+                        cs     <= cop_wb ? C_WBR : cop_fill ? C_FILL : C_TAG;
+                        if (cop_load)
+                            taglo <= {cop_frm, cop_v, cop_v & cop_d};
+                    end
+                end
+                C_WBR: cs <= C_WBW;
+                C_WBW: if (bus_ready) begin
+                    c_cnt <= c_end ? 3'd0 : c_cnt + 3'd1;
+                    cs    <= ~c_end ? C_WBW : c_fill ? C_FILL : C_TAG;
+                end
+                C_FILL: if (bus_ready) begin
+                    c_cnt <= c_cnt + 3'd1;
+                    if (c_end) cs <= C_TAG;
+                end
+                default: cs <= C_IDLE;                      // C_TAG
             endcase
 
             // ---- an instruction completes ----
