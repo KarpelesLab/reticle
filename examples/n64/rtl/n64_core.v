@@ -57,12 +57,21 @@ module n64_core #(
     parameter EXPANSION        = 1,
     // Count advances COUNT_NUM times in COUNT_DEN cycles of `clk`.
     parameter COUNT_NUM        = 3,
-    parameter COUNT_DEN        = 4
+    parameter COUNT_DEN        = 4,
+    // The video clock is VCLK_NUM / VCLK_DEN of `clk`: NTSC's
+    // 48.681812 MHz of 62.5 MHz by default.
+    parameter VCLK_NUM         = 12170453,
+    parameter VCLK_DEN         = 15625000,
+    // 1: the RSP's and the RDP's addresses are answered by a stub that
+    // reads as a halted RSP. 0: nothing answers them.
+    parameter RSP_STUB         = 1
 ) (
     input  wire        clk,
     input  wire        rst_n,
-    // Low: the processor and the RCP are held in reset.
-    input  wire        run,
+    // High: the processor and the RCP are held in reset, and the SDRAM
+    // and the loader go on working. A board holds it while it loads a
+    // ROM image.
+    input  wire        hold,
 
     // What a console's PIF knows: 0 PAL, 1 NTSC, 2 MPAL; and the seed
     // of the cartridge's CIC (3F for a 6102).
@@ -95,20 +104,30 @@ module n64_core #(
     output wire [7:0]  text_data,
     input  wire        text_ready,
 
-    // The picture: not built, zero.
+    // The picture, in the console's own raster: a strobe and a colour
+    // for each active pixel, the two syncs as levels, a pulse at the
+    // start of every field and which field it is. `n64_vi`'s header
+    // has the timing.
     output wire        vid_valid,
-    output wire        vid_hsync,
-    output wire        vid_vsync,
     output wire [7:0]  vid_r,
     output wire [7:0]  vid_g,
     output wire [7:0]  vid_b,
+    output wire        vid_hsync,
+    output wire        vid_vsync,
+    output wire        vid_frame,
+    output wire        vid_field,
 
-    // The sound: not built, zero.
+    // The sound: a strobe with each 16-bit stereo sample.
     output wire        aud_valid,
     output wire [15:0] aud_l,
     output wire [15:0] aud_r,
 
-    // One controller: not built, not read.
+    // One controller, in port 1. `pad_buttons` is a wire a button, in
+    // the order the controller sends them: 15 A, 14 B, 13 Z, 12 Start,
+    // 11 to 8 the D-pad's up, down, left, right, 5 L, 4 R, 3 to 0 the C
+    // buttons' up, down, left, right; 7 and 6 are not buttons. The
+    // stick is two's complement, X positive to the right and Y positive
+    // when pushed away, up.
     input  wire        pad_present,
     input  wire [15:0] pad_buttons,
     input  wire [7:0]  pad_x,
@@ -118,11 +137,11 @@ module n64_core #(
     // Reset and time
     // ------------------------------------------------------------------
     // The reset of everything but the loader: a register, low while
-    // `rst_n` is or `run` is not.
+    // `rst_n` is or `hold` is high.
     reg core_rst_n;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) core_rst_n <= 1'b0;
-        else        core_rst_n <= run;
+        else        core_rst_n <= !hold;
     end
 
     // The accumulator holds less than COUNT_DEN; the sum may reach
@@ -136,6 +155,19 @@ module n64_core #(
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) count_acc <= {AW{1'b0}};
         else        count_acc <= count_tick ? count_wrap[AW-1:0] : count_sum[AW-1:0];
+    end
+
+    // The video clock, as an enable: the VI counts quarter pixels by
+    // it and the AI sample periods.
+    localparam VAW = $clog2(VCLK_DEN);
+    localparam VCW = $clog2(VCLK_DEN + VCLK_NUM);
+    reg  [VAW-1:0] vclk_acc;
+    wire [VCW-1:0] vclk_sum  = {{(VCW-VAW){1'b0}}, vclk_acc} + VCLK_NUM[VCW-1:0];
+    wire           vclk_en   = (vclk_sum >= VCLK_DEN[VCW-1:0]);
+    wire [VCW-1:0] vclk_wrap = vclk_sum - VCLK_DEN[VCW-1:0];
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) vclk_acc <= {VAW{1'b0}};
+        else        vclk_acc <= vclk_en ? vclk_wrap[VAW-1:0] : vclk_sum[VAW-1:0];
     end
 
     // ------------------------------------------------------------------
@@ -174,15 +206,47 @@ module n64_core #(
     wire sel_ram  = (bus_addr[31:26] == 6'd0) && (bus_addr[25:20] != 6'h3F);
     wire sel_rreg = (bus_addr[31:20] == 12'h03F);
     wire sel_mi   = (bus_addr[31:20] == 12'h043);
+    wire sel_vi   = (bus_addr[31:20] == 12'h044);
+    wire sel_ai   = (bus_addr[31:20] == 12'h045);
     wire sel_pi   = (bus_addr[31:20] == 12'h046);
     wire sel_ri   = (bus_addr[31:20] == 12'h047);
-    wire sel_boot = (bus_addr[31:11] == 21'h03F800);
+    wire sel_si   = (bus_addr[31:20] == 12'h048);
+    // 1FC0_0000-07BF is the stub and its configuration word, and
+    // 07C0-07FF PIF RAM, which is the SI's.
+    wire sel_pifa = (bus_addr[31:11] == 21'h03F800);
+    wire sel_pif  = sel_pifa && (bus_addr[10:6] == 5'b11111);
+    wire sel_boot = sel_pifa && (bus_addr[10:6] != 5'b11111);
+    // The RSP's memories and registers (0400_0000-040B_FFFF) and the
+    // RDP's two sets (0410_0000, 0420_0000), until they are built.
+    wire sel_stub = (RSP_STUB != 0) &&
+                    (((bus_addr[31:20] == 12'h040) && (bus_addr[19:18] != 2'b11)) ||
+                     (bus_addr[31:20] == 12'h041) || (bus_addr[31:20] == 12'h042));
+    // SP_STATUS, wherever its mirrors put it.
+    wire stub_sp_status = (bus_addr[31:20] == 12'h040) && (bus_addr[19:18] != 2'b00) &&
+                          (bus_addr[4:2] == 3'd4);
     wire sel_cart = !bus_addr[31] &&
                     ((bus_addr >= 32'h0500_0000 && bus_addr < 32'h1FC0_0000) ||
                      (bus_addr >= 32'h1FD0_0000));
 
     wire        ram_ready,  mi_ready,  pi_ready,  ri_ready,  boot_ready, io_ready;
     wire [31:0] ram_rdata,  mi_rdata,  pi_rdata,  ri_rdata,  boot_rdata, io_rdata;
+    wire        vi_ready,   ai_ready,  si_ready,  pif_ready;
+    wire [31:0] vi_rdata,   ai_rdata,  si_rdata,  pif_rdata;
+
+    // The stub for what is not built: every register reads zero and
+    // drops what is written, but SP_STATUS, which reads as halted, so
+    // that software waiting for the RSP to stop sees that it has.
+    reg stub_ack;
+    reg stub_halted;
+    always @(posedge clk or negedge core_rst_n) begin
+        if (!core_rst_n) begin
+            stub_ack    <= 1'b0;
+            stub_halted <= 1'b0;
+        end else begin
+            stub_ack    <= bus_req && sel_stub && !stub_ack;
+            stub_halted <= stub_sp_status && !bus_we;
+        end
+    end
 
     // RDRAM's own registers: there is no Rambus device to have them.
     reg rreg_ack;
@@ -198,8 +262,14 @@ module n64_core #(
     // on the way into the blocks and not on the way back into the
     // processor, whose own paths from here are long enough.
     assign bus_ready = ram_ready | rreg_ack | mi_ready | pi_ready |
-                       ri_ready  | boot_ready | io_ready;
+                       ri_ready  | boot_ready | io_ready | vi_ready |
+                       ai_ready  | si_ready | pif_ready | stub_ack;
     assign bus_rdata = ({32{ram_ready}}  & ram_rdata)
+                     | ({32{vi_ready}}   & vi_rdata)
+                     | ({32{ai_ready}}   & ai_rdata)
+                     | ({32{si_ready}}   & si_rdata)
+                     | ({32{pif_ready}}  & pif_rdata)
+                     | {31'd0, stub_ack && stub_halted}
                      | ({32{mi_ready}}   & mi_rdata)
                      | ({32{pi_ready}}   & pi_rdata)
                      | ({32{ri_ready}}   & ri_rdata)
@@ -208,11 +278,11 @@ module n64_core #(
 
     // ------------------------------------------------------------------
     // RDRAM and its clients, in docs/n64.md §3.3's order of priority:
-    // VI, AI, RDP, RSP, PI, SI, the processor. Only PI and the
-    // processor exist; the others are tied off.
+    // VI, AI, RDP, RSP, PI, SI, the processor. The RDP's and the RSP's
+    // are tied off.
     // ------------------------------------------------------------------
     localparam NP = 7;
-    localparam P_PI = 4, P_CPU = 6;
+    localparam P_VI = 0, P_AI = 1, P_PI = 4, P_SI = 5, P_CPU = 6;
 
     wire [NP-1:0]    r_cmd_valid, r_cmd_ready, r_cmd_we;
     wire [NP*22-1:0] r_cmd_addr;
@@ -234,13 +304,23 @@ module n64_core #(
     wire [17:0] p_wr_data;
     wire [1:0]  p_wr_be;
 
-    assign r_cmd_valid = {c_cmd_valid, 1'b0, p_cmd_valid, 4'd0};
-    assign r_cmd_we    = {c_cmd_we,    1'b0, p_cmd_we,    4'd0};
-    assign r_cmd_addr  = {c_cmd_addr, 22'd0, p_cmd_addr, 88'd0};
-    assign r_cmd_len   = {c_cmd_len,   4'd0, p_cmd_len,  16'd0};
-    assign r_wr_valid  = {c_wr_valid,  1'b0, p_wr_valid,  4'd0};
-    assign r_wr_data   = {c_wr_data,  18'd0, p_wr_data,  72'd0};
-    assign r_wr_be     = {c_wr_be,     2'd0, p_wr_be,     8'd0};
+    wire        v_cmd_valid, a_cmd_valid;
+    wire [21:0] v_cmd_addr,  a_cmd_addr;
+    wire [3:0]  v_cmd_len,   a_cmd_len;
+    wire        q_cmd_valid, q_cmd_we, q_wr_valid;
+    wire [21:0] q_cmd_addr;
+    wire [3:0]  q_cmd_len;
+    wire [17:0] q_wr_data;
+    wire [1:0]  q_wr_be;
+
+    // Port 6 first: the processor, SI, PI, the RSP, the RDP, AI, VI.
+    assign r_cmd_valid = {c_cmd_valid, q_cmd_valid, p_cmd_valid, 2'd0, a_cmd_valid, v_cmd_valid};
+    assign r_cmd_we    = {c_cmd_we,    q_cmd_we,    p_cmd_we,    2'd0, 1'b0,        1'b0};
+    assign r_cmd_addr  = {c_cmd_addr,  q_cmd_addr,  p_cmd_addr, 44'd0, a_cmd_addr,  v_cmd_addr};
+    assign r_cmd_len   = {c_cmd_len,   q_cmd_len,   p_cmd_len,   8'd0, a_cmd_len,   v_cmd_len};
+    assign r_wr_valid  = {c_wr_valid,  q_wr_valid,  p_wr_valid,  4'd0};
+    assign r_wr_data   = {c_wr_data,   q_wr_data,   p_wr_data,  72'd0};
+    assign r_wr_be     = {c_wr_be,     q_wr_be,     p_wr_be,     8'd0};
 
     wire        over_range;
     wire        m_cmd_valid, m_cmd_ready, m_cmd_we;
@@ -285,7 +365,7 @@ module n64_core #(
     // ------------------------------------------------------------------
     // MI
     // ------------------------------------------------------------------
-    wire pi_irq;
+    wire pi_irq, vi_irq, ai_irq, si_irq;
     wire dp_clear;
 
     n64_mi mi (
@@ -293,7 +373,59 @@ module n64_core #(
         .reg_req(bus_req && sel_mi), .reg_we(bus_we), .reg_addr(bus_addr[19:2]),
         .reg_wdata(bus_wdata), .reg_ready(mi_ready), .reg_rdata(mi_rdata),
         // SP, SI, AI, VI, PI, DP.
-        .irq_in({1'b0, pi_irq, 4'd0}), .cpu_irq(cpu_irq), .dp_clear(dp_clear)
+        .irq_in({1'b0, pi_irq, vi_irq, ai_irq, si_irq, 1'b0}),
+        .cpu_irq(cpu_irq), .dp_clear(dp_clear)
+    );
+
+    // ------------------------------------------------------------------
+    // VI, AI, SI
+    // ------------------------------------------------------------------
+    wire vi_late;
+
+    n64_vi vi (
+        .clk(clk), .rst_n(core_rst_n), .vclk_en(vclk_en),
+        .reg_req(bus_req && sel_vi), .reg_we(bus_we), .reg_addr(bus_addr[19:2]),
+        .reg_wdata(bus_wdata), .reg_ready(vi_ready), .reg_rdata(vi_rdata),
+        .irq(vi_irq),
+        .cmd_valid(v_cmd_valid), .cmd_ready(r_cmd_ready[P_VI]),
+        .cmd_addr(v_cmd_addr), .cmd_len(v_cmd_len),
+        .rd_valid(r_rd_valid[P_VI]), .rd_data(r_rd_data[P_VI * 18 +: 18]),
+        .rd_last(r_rd_last[P_VI]),
+        .vid_valid(vid_valid), .vid_r(vid_r), .vid_g(vid_g), .vid_b(vid_b),
+        .vid_hsync(vid_hsync), .vid_vsync(vid_vsync), .vid_frame(vid_frame),
+        .vid_field(vid_field), .late(vi_late)
+    );
+
+    n64_ai ai (
+        .clk(clk), .rst_n(core_rst_n), .vclk_en(vclk_en),
+        .reg_req(bus_req && sel_ai), .reg_we(bus_we), .reg_addr(bus_addr[19:2]),
+        .reg_wdata(bus_wdata), .reg_ready(ai_ready), .reg_rdata(ai_rdata),
+        .irq(ai_irq),
+        .cmd_valid(a_cmd_valid), .cmd_ready(r_cmd_ready[P_AI]),
+        .cmd_addr(a_cmd_addr), .cmd_len(a_cmd_len),
+        .rd_valid(r_rd_valid[P_AI]), .rd_data(r_rd_data[P_AI * 18 +: 18]),
+        .rd_last(r_rd_last[P_AI]),
+        .aud_valid(aud_valid), .aud_l(aud_l), .aud_r(aud_r)
+    );
+
+    wire rom_lock;
+
+    n64_si si (
+        .clk(clk), .rst_n(core_rst_n),
+        .reg_req(bus_req && sel_si), .reg_we(bus_we), .reg_addr(bus_addr[19:2]),
+        .reg_wdata(bus_wdata), .reg_ready(si_ready), .reg_rdata(si_rdata),
+        .irq(si_irq),
+        .pif_req(bus_req && sel_pif), .pif_we(bus_we), .pif_addr(bus_addr[5:2]),
+        .pif_wdata(bus_wdata), .pif_ready(pif_ready), .pif_rdata(pif_rdata),
+        .rom_lock(rom_lock),
+        .cmd_valid(q_cmd_valid), .cmd_ready(r_cmd_ready[P_SI]), .cmd_we(q_cmd_we),
+        .cmd_addr(q_cmd_addr), .cmd_len(q_cmd_len),
+        .wr_valid(q_wr_valid), .wr_ready(r_wr_ready[P_SI]),
+        .wr_data(q_wr_data), .wr_be(q_wr_be),
+        .rd_valid(r_rd_valid[P_SI]), .rd_data(r_rd_data[P_SI * 18 +: 18]),
+        .rd_last(r_rd_last[P_SI]),
+        .pad_present(pad_present), .pad_buttons(pad_buttons),
+        .pad_x(pad_x), .pad_y(pad_y)
     );
 
     // ------------------------------------------------------------------
@@ -342,7 +474,7 @@ module n64_core #(
         .clk(clk), .rst_n(core_rst_n),
         .req(bus_req && sel_boot), .we(bus_we), .addr(bus_addr[10:2]),
         .wdata(bus_wdata), .ready(boot_ready), .rdata(boot_rdata),
-        .tv_type(tv_type), .cic_seed(cic_seed)
+        .tv_type(tv_type), .cic_seed(cic_seed), .rom_lock(rom_lock)
     );
 
     // ------------------------------------------------------------------
@@ -385,17 +517,4 @@ module n64_core #(
     assign s_wr_valid  = {ld_state == 2'd2, 1'b0, m_wr_valid};
     assign s_wr_data   = {ld_data, 16'd0, m_wr_data};
     assign s_wr_be     = {2'b11, 2'b00, m_wr_be};
-
-    // ------------------------------------------------------------------
-    // Not built
-    // ------------------------------------------------------------------
-    assign vid_valid = 1'b0;
-    assign vid_hsync = 1'b0;
-    assign vid_vsync = 1'b0;
-    assign vid_r     = 8'd0;
-    assign vid_g     = 8'd0;
-    assign vid_b     = 8'd0;
-    assign aud_valid = 1'b0;
-    assign aud_l     = 16'd0;
-    assign aud_r     = 16'd0;
 endmodule

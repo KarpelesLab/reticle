@@ -1,11 +1,14 @@
 # A Nintendo 64 compatible console from the IP library — the first part of one
 
 A console that boots a cartridge image out of SDRAM, runs it on a
-VR4300 from RDRAM, and prints what the program writes to its debug port.
-**That is all it does yet.** There is no picture, no sound and no
-controller: this is step 3 of the plan in
-[`docs/n64.md`](../../docs/n64.md), and the RSP, the RDP, the VI, the AI
-and the SI are steps 4 to 8.
+VR4300 from RDRAM, prints what the program writes to its debug port,
+scans a framebuffer the program drew out as a pixel stream, plays the
+samples it queues, and tells it what one controller's buttons are.
+**There is no RSP and no RDP**, so nothing is drawn by the machine
+itself: a program draws by writing pixels. The picture is the
+unfiltered one. These are steps 3 to 5 of the plan in
+[`docs/n64.md`](../../docs/n64.md); the RSP and the RDP are steps 6
+and 7.
 
 **There is no game here and there will not be one.** Every commercial
 N64 cartridge is copyrighted. So is the boot ROM in the console's PIF
@@ -29,10 +32,10 @@ below is about simulation or about what the FPGA flow reports.
 
 ```text
 examples/n64/
-  reticle.proj          the project: vr4300, sdram_burst, n64_rdram, n64_mi, n64_pi
+  reticle.proj          the project: vr4300, sdram_burst, n64_rdram, n64_mi, n64_pi, n64_vi, n64_ai, n64_si
   rtl/n64_core.v        the console without its SDRAM controller: the map, the clock, the reset
   rtl/n64_cart.v        the cartridge bus's devices: a ROM image in SDRAM, and IS-Viewer
-  rtl/n64_boot.v        the reset vector: the stub, a configuration word, PIF RAM's stand-in
+  rtl/n64_boot.v        the reset vector: the stub and a configuration word
   rtl/n64_console.v     the board-neutral top: n64_core and sdram_burst, wired
   rtl/n64_timing.v      the top behind four pins, to be timed
   board/timing.rcf      those four pins and the clock
@@ -42,6 +45,9 @@ ip/cpu/vr4300           the processor: integer core and CP0, no FPU yet
 ip/memory/n64_rdram     RDRAM on SDRAM, the arbiter, the RI registers
 ip/bus/n64_mi           interrupt flags and masks
 ip/bus/n64_pi           the cartridge bus: registers, direct access, DMA
+ip/video/n64_vi         the raster and the framebuffer's scan-out, unfiltered
+ip/audio/n64_ai         the audio DMA and its sample stream
+ip/bus/n64_si           the SI, PIF RAM and its command byte, a controller
 ip/memory/sdram_burst   the SDRAM controller under it all
 tests/n64_asm           the assembler the stub and the test programs are written for
 tests/n64_bench         the console in simulation, with a model of the SDRAM on its pins
@@ -59,19 +65,31 @@ tests/n64_console.rs    programs run on it
 |---|---|
 | `0000_0000`–`03EF_FFFF` | RDRAM: 8 MiB, or 4 with `EXPANSION` 0; the rest reads zero |
 | `03F0_0000`–`03FF_FFFF` | RDRAM's own registers: answered, read zero, writes dropped |
+| `0400_0000`–`040B_FFFF`, `0410_0000`, `0420_0000` | **a stub**, where the RSP and the RDP will be: see below |
 | `0430_0000` | [`n64_mi`](../../ip/bus/n64_mi) |
+| `0440_0000` | [`n64_vi`](../../ip/video/n64_vi) |
+| `0450_0000` | [`n64_ai`](../../ip/audio/n64_ai) |
 | `0460_0000` | [`n64_pi`](../../ip/bus/n64_pi) |
 | `0470_0000` | the RI registers, in [`n64_rdram`](../../ip/memory/n64_rdram) |
+| `0480_0000` | [`n64_si`](../../ip/bus/n64_si) |
 | `0500_0000`–`1FBF_FFFF` | the cartridge bus, through `n64_pi` |
-| `1FC0_0000`–`1FC0_07FF` | `n64_boot` |
+| `1FC0_0000`–`1FC0_07BF` | `n64_boot`: the stub, until the PIF is told to lock its ROM, then zeros |
+| `1FC0_07C0`–`1FC0_07FF` | PIF RAM, in `n64_si` |
 | `1FD0_0000`–`7FFF_FFFF` | the cartridge bus again |
 
-**Anything else is never answered**, and the processor waits for ever.
-For the addresses the console's RCP does not decode that is what a
-console does. For `0400_0000` (the RSP), `0410_0000` (the RDP),
-`0440_0000` (the VI), `0450_0000` (the AI) and `0480_0000` (the SI) it
-is what *this* does because those blocks are not built: a program that
-touches one hangs, visibly, rather than being told something untrue.
+**Anything else is never answered**, and the processor waits for ever,
+which is what a console does with an address its RCP does not decode.
+
+**The stub.** The RSP (its memories at `0400_0000`, its registers at
+`0404_0000` and `0408_0000`) and the RDP (`0410_0000`, `0420_0000`) are
+being built elsewhere. Until they are here their addresses are answered
+by a stub so that a program which touches them does not hang: every
+word reads zero and drops what is written, except `SP_STATUS`, which
+reads 1, halted, so that a program waiting for the RSP to stop sees
+that it has. **That is an answer with nothing behind it**: a program
+that loads the RSP's memory reads zeros back, and one that starts the
+RSP and waits for it to *do* something waits for ever. `RSP_STUB` 0
+takes the stub away, and those addresses hang again.
 
 RDRAM's own registers are the one place an answer is given with nothing
 behind it. There are no Rambus devices to have them; a console's boot
@@ -91,6 +109,15 @@ clock domains and a crossing on every bus access, for nothing. The
 SDRAM runs at the same 62.5 MHz with CAS latency 2 (`CLK_PS` 16000), so
 there is no crossing there either.
 
+**The video clock is an enable, not a clock.** The VI counts quarter
+pixels and the AI sample periods by `vclk_en`, a pulse `VCLK_NUM` times
+in every `VCLK_DEN` cycles of `clk`: 12 170 453 in 15 625 000 by
+default, which is NTSC's 48.681812 MHz out of 62.5 MHz. The pulses are
+as even as that fraction allows — three or four cycles in every five —
+so a pixel's strobe moves by a `clk` cycle against an ideal pixel clock
+and never drifts. A PAL console is another pair of numbers
+(49.656530 MHz) and is not selected by `tv_type`: it is a parameter.
+
 **Time is kept honest all the same.** The processor's `Count` advances
 on `count_tick`, pulsed three cycles in every four: 46.875 MHz, half the
 real part's clock, which is the rate the VR4300 manual gives for it.
@@ -98,7 +125,7 @@ Software that times itself by `Count` sees real time and a slow
 processor, not a slow clock. `COUNT_NUM` and `COUNT_DEN` are the ratio,
 for a board whose clock is something else.
 
-### The SDRAM
+### The SDRAM, and loading a ROM into it
 
 One W9825G6KH, 32 MiB, holds all of the console's large memory. In
 sixteen-bit words of the SDRAM's own address:
@@ -110,37 +137,94 @@ sixteen-bit words of the SDRAM's own address:
 | `60_0000`–`FF_FDFF` | 20 MiB less 1 KiB | the cartridge's ROM image, its offset 0 at word `60_0000` |
 | `FF_FE00`–`FF_FFFF` | 1 KiB | the row the controller's read calibration writes its pattern in |
 
-**Everything is big-endian in its word**: the byte at the lower address
-is bits 15:8. A `.z64` image goes in as it is, two bytes to a word.
+**A loader writes the ROM from SDRAM word `60_0000`**: the image's
+bytes 2*i* and 2*i* + 1 are word `60_0000` + *i*, with **the byte at
+the lower offset in bits 15:8**. A `.z64` image, which is big-endian,
+goes in as it is, two bytes to a word. The image may be up to
+20 970 496 bytes (`9F_FE00` words); the console reads nothing past it
+as ROM, and an image shorter than what a program reads leaves the rest
+as whatever the SDRAM held.
+
+The sequence, on the loader port of `n64_console`:
+
+1. Hold `hold` high from reset. The processor and the RCP stay in
+   reset; the SDRAM controller initialises and calibrates.
+2. Wait for `sdram_ready`.
+3. For each word: put its address on `ld_addr[23:0]` and its data on
+   `ld_data[15:0]`, raise `ld_valid`, and hold all three until a cycle
+   in which `ld_ready` is high; that is the word written. Then the
+   next, with `ld_valid` low for at least one cycle in between or
+   not — either works.
+4. Drop `hold`. The boot stub runs, copies the ROM's megabyte from
+   offset `0x1000` into RDRAM and enters it.
+
+How long a word takes was not measured; the ROM's reads the other way
+take about seventeen cycles each, which would make twenty megabytes a few seconds
+at 62.5 MHz. Raising `hold` again resets the console; the SDRAM keeps
+its contents, RDRAM included, so a warm start finds the old RDRAM. The
+loader may write any SDRAM word, RDRAM's too, which is how a board
+could preload memory; the stub does not clear RDRAM.
+
+**Everything is big-endian in its word**, RDRAM as well: the byte at
+the lower address is bits 15:8.
 
 The controller has three clients: `n64_rdram` (which arbitrates the
 console's own clients onto one port), the cartridge's ROM, and the
 loader.
 
-### What a board supplies
+### What a board supplies, and what it gets
 
 `n64_console` has no pins. Its ports are:
 
 | Port | |
 |---|---|
 | `clk`, `rst_n` | 62.5 MHz, and a reset |
-| `run` | low holds the processor and the RCP in reset and leaves the SDRAM and the loader working: a board loads a ROM, then raises it |
+| `hold` | high holds the processor and the RCP in reset and leaves the SDRAM and the loader working, as above |
 | `tv_type`, `cic_seed` | what a console's PIF knows: 0 PAL, 1 NTSC, 2 MPAL; and the cartridge's CIC seed, `3F` for the common 6102 |
 | `sdram_*`, `dq_rise`, `dq_fall`, `dly_*` | the SDRAM as `sdram_burst` hands it to a PHY — [`sdram_phy_xc7`](../../ip/memory/sdram_burst) on a 7-series part — or instantiate `n64_core` beside `sdram_burst_xc7`, which is the controller with those pins on it |
 | `sdram_ready`, `sdram_cal_ok` | the controller's `init_done` and whether calibration found a window |
-| `ld_valid`, `ld_ready`, `ld_addr[23:0]`, `ld_data[15:0]` | the loader: one SDRAM word per handshake, at the SDRAM's own address — `60_0000` plus half the ROM offset |
+| `ld_valid`, `ld_ready`, `ld_addr[23:0]`, `ld_data[15:0]` | the loader |
 | `text_valid`, `text_data[7:0]`, `text_ready` | IS-Viewer's text, a byte per handshake; a board puts a UART here |
-| `vid_*`, `aud_*` | **tied to zero**: a pixel stream and 16-bit stereo samples, when there is a VI and an AI |
-| `pad_*` | **not read**: one controller's buttons and stick as plain wires, when there is an SI |
+| `vid_valid`, `vid_r`, `vid_g`, `vid_b` | **the picture**: one `clk`-cycle strobe with eight bits a channel for each active pixel of the console's own raster |
+| `vid_hsync`, `vid_vsync` | levels, as long as the program's `VI_BURST` makes them, from the start of each line and field |
+| `vid_frame`, `vid_field` | a pulse at the start of every field, and which field: constant in progressive modes, alternating in interlaced ones |
+| `aud_valid`, `aud_l[15:0]`, `aud_r[15:0]` | **the sound**: a strobe with each stereo sample, two's complement; no strobe while nothing plays |
+| `pad_present`, `pad_buttons[15:0]`, `pad_x[7:0]`, `pad_y[7:0]` | **one controller**, in the console's first port |
 
-The last two rows are there so that a board top does not change shape
-when those blocks arrive.
+**The raster is the console's, untouched**: for the usual NTSC
+registers 640 pixels on each of 237 lines of a 263-line field, sixty
+fields a second, a pixel every 5.1 `clk` cycles on average. Nothing is
+scaled, rotated, doubled or buffered for a display, and a program may
+change the raster at any time by writing the VI's registers. Blanking
+is the absence of strobes. [`ip/video/n64_vi/README.md`](../../ip/video/n64_vi/README.md)
+has the timing exactly.
+
+**The controller's wires** are a wire a button, high when pressed, in
+the order the controller sends them:
+
+| Bit | Button | Bit | Button |
+|---|---|---|---|
+| 15 | A | 7, 6 | not buttons: ignored |
+| 14 | B | 5 | L |
+| 13 | Z | 4 | R |
+| 12 | Start | 3 | C up |
+| 11 | D-pad up | 2 | C down |
+| 10 | D-pad down | 1 | C left |
+| 9 | D-pad left | 0 | C right |
+| 8 | D-pad right | | |
+
+and the stick as two signed bytes: **`pad_x` positive to the right,
+`pad_y` positive when the stick is pushed away from the player, up.**
+A USB HID host that gives Y negative when pushed away must be negated
+on the way in (−128 has no negation in a byte: clamp it).
+[`ip/bus/n64_si/README.md`](../../ip/bus/n64_si/README.md) says where
+that sign comes from, which is recall and not a document.
 
 **What a board must get right, that simulation does not test:** the
 SDRAM PHY and its calibration (`SDRAM_CAL_EN` 1 and `SDRAM_PHY_RD_LAT`
 8 are the defaults, for `sdram_phy_xc7`; the tests run with an ideal
-PHY and no calibration), a 62.5 MHz clock, and `run` held low until the
-image is loaded and `sdram_ready` is high.
+PHY and no calibration), a 62.5 MHz clock, and `hold` kept high until
+the image is loaded and `sdram_ready` is high.
 
 ## Booting
 
@@ -221,18 +305,18 @@ ROM does, because the PI drops a write made while another is on its way.
 
 `reticle fpga <files> --top n64_console --device xc7a100t-fgg484
 --speed-grade 2 --report`, with no constraints — every port an unplaced
-pin — from this directory (the files are the twelve
+pin — from this directory (the files are the fifteen
 `the_console_synthesises_for_the_xc7a100t` lists):
 
 | | used | of the XC7A100T |
 |---|---|---|
-| LUT6 | 12 733, 12 levels deep at most | 63 400 (20%) |
-| flip-flops | 4 627 | 126 800 |
-| CARRY4 | 433 | |
-| MUXF7, MUXF8 | 602, 75 | |
-| distributed RAM | 38 RAM32M, 32 RAM32X1S, 6 RAM64M, 16 RAM64X1S | |
-| DSP48E1 | 3 | 240 |
-| block RAM | 1 RAMB36E1 (the stub), 1 RAMB18E1 (IS-Viewer's buffer) | 135 RAMB36 |
+| LUT6 | 14 582, 12 levels deep at most | 63 400 (23%) |
+| flip-flops | 5 496 | 126 800 |
+| CARRY4 | 588 | |
+| MUXF7, MUXF8 | 615, 82 | |
+| distributed RAM | 38 RAM32M, 6 RAM64M, 24 RAM64X1S | |
+| DSP48E1 | 4 | 240 |
+| block RAM | 2 RAMB36E1 and 2 RAMB18E1: the stub, IS-Viewer's buffer, the VI's two line buffers | 135 RAMB36 |
 
 Each block mapped alone, on the same part:
 
@@ -242,14 +326,22 @@ Each block mapped alone, on the same part:
 | `sdram_burst`, three ports, CAS latency 2 | 2 016 | 1 227 |
 | `n64_pi` | 1 072 | 343 |
 | `n64_rdram`, seven ports | 370 | 126 |
+| `n64_vi` | 995, and one DSP48E1, one RAMB36E1, one RAMB18E1 | 483 |
+| `n64_si` | 501 | 199 |
+| `n64_ai` | 213 | 196 |
 | `n64_mi` | 35 | 50 |
 
-The rest of the 12 733 is `n64_core`'s map, the cartridge and the
-processor's bridge. **So the console without video, sound, RSP or RDP is
-a fifth of the part**, and `docs/n64.md` §5 puts the RDP alone at 20 000
-to 30 000.
+The rest is `n64_core`'s map, the cartridge, the processor's bridge and
+the two clock-enable accumulators. **So the console without RSP or RDP
+is under a quarter of the part**, and `docs/n64.md` §5 puts the RDP
+alone at 20 000 to 30 000.
 
 ## Timing
+
+**The figure below is for the console before the VI, the AI and the SI
+were added** — 12 733 LUT6, of which this one is 14 582 — and with the
+sources of that console in place of the list in the command. This
+console has not been placed and routed yet.
 
 **14.87 ns between registers, against the 16 ns of 62.5 MHz.** That is
 the flow's own timing model (`--timing-driven`, fitted to Vivado's timer
@@ -385,6 +477,9 @@ written there and assembled by `tests/n64_asm`.
 | `a_program_prints_through_the_text_port` | anything between reset and a program's text: the stub, the cartridge, PI DMA, RDRAM on SDRAM, the processor running from it, byte and halfword stores reaching the right bytes, IS-Viewer; the low-memory words; an exception taken | what a program of some seventy instructions does not do |
 | `a_console_without_the_expansion_pak_says_four_megabytes` | the 4 MiB build's memory probe, and `RI_ERROR` as the probe leaves it | |
 | `a_program_copies_a_block_by_pi_dma_and_checks_it` | a DMA of 300 bytes landing wrong, by the program's own comparison with direct reads of the ROM *and* by reading RDRAM out of the SDRAM model; the PI's interrupt not reaching `Cause` through MI's mask; its clear; the open bus | the misaligned and odd cases, which are `tests/ip_n64_pi.rs`'s |
+| `a_program_draws_a_framebuffer_and_it_is_scanned_out` | a program's pixels not coming out of `vid_*` where and when the VI's registers say, each compared by cycle with a frame the test computes; the VI's interrupt not reaching `Cause`; the framebuffer not being in RDRAM | a raster of a real size: this one is 100 pixels by 10 lines so that it takes seconds. The filter, which is not built |
+| `a_program_reads_a_controller_and_finds_the_rsp_halted` | a joybus frame built by a program, copied both ways by SI DMA, not coming back with the pad wires' state; the RSP stub hanging or not reading halted; the PIF's ROM lockout | a second controller, an accessory, EEPROM |
+| `a_program_plays_a_buffer_and_the_samples_come_out` | a program's eight samples not coming out of `aud_*`, in order, 200 video clocks apart; the AI's interrupt at the buffer's start | the rate on the real video clock: the tests run the enable every cycle |
 | `a_cic_6103_entry_point_is_adjusted` | the stub not subtracting what a 6103's boot code would | 6106, which is the same four instructions and is not run |
 | `the_console_top_is_the_two_halves_wired` | `n64_console.v` wiring the core and the controller differently from how the tests carry them | |
 | `the_project_resolves_and_elaborates` | `reticle.proj` not building | |
@@ -406,16 +501,20 @@ interrupt line cut; the 4 MiB limit removed.
 
 ## What is not built
 
-* **The RSP, the RDP, the VI, the AI and the SI.** Their addresses hang
-  the processor. `docs/n64.md` §6 has the order.
+* **The RSP and the RDP.** A stub answers their addresses. So nothing
+  that draws with the RDP or mixes sound on the RSP works — which is
+  every game and most homebrew; what works is a program that writes its
+  own pixels and samples.
+* **The VI's filter**, so the picture is not a console's unless the
+  program asked for none.
 * **RDRAM's ninth bits.** Reserved, not stored.
 * **Caches**, in the processor or in front of the SDRAM, which is why an
   instruction from RDRAM costs nineteen clocks.
 * **The FPU**: [`vr4300`](../../ip/cpu/vr4300) raises Coprocessor
   Unusable for every CP1 instruction, so nothing that uses `float` runs.
-* **A PIF.** PIF RAM is sixteen words of plain memory: no command byte,
-  no joybus, no handshake at `0x3F`. A program that waits for the PIF to
-  answer waits for ever.
+* **Most of a PIF**: no second controller, no accessories, no EEPROM
+  or real-time clock on the cartridge's channel, no CIC challenge, no
+  five-second watchdog, no reset button.
 * **Save memory and the 64DD**: nothing answers there, which is the open
   bus.
 * **MI's repeat, EBus and upper modes**, which are held and do nothing.

@@ -30,6 +30,12 @@ module n64_console #(
     // Count advances COUNT_NUM times in COUNT_DEN cycles of `clk`.
     parameter COUNT_NUM        = 3,
     parameter COUNT_DEN        = 4,
+    // The video clock is VCLK_NUM / VCLK_DEN of `clk`: NTSC's by
+    // default.
+    parameter VCLK_NUM         = 12170453,
+    parameter VCLK_DEN         = 15625000,
+    // 1: a stub answers the RSP's and the RDP's addresses.
+    parameter RSP_STUB         = 1,
     // The SDRAM controller's: see ip/memory/sdram_burst/README.md.
     parameter SDRAM_CAS        = 2,
     parameter SDRAM_INIT_US    = 200,
@@ -38,8 +44,10 @@ module n64_console #(
 ) (
     input  wire        clk,
     input  wire        rst_n,
-    // Low: the processor and the RCP are held in reset.
-    input  wire        run,
+    // High: the processor and the RCP are held in reset, and the SDRAM
+    // and the loader go on working. A board holds it while it loads a
+    // ROM image.
+    input  wire        hold,
 
     // What a console's PIF knows: 0 PAL, 1 NTSC, 2 MPAL; and the seed
     // of the cartridge's CIC (3F for a 6102).
@@ -76,20 +84,30 @@ module n64_console #(
     output wire [7:0]  text_data,
     input  wire        text_ready,
 
-    // The picture: not built, zero.
+    // The picture, in the console's own raster: a strobe and a colour
+    // for each active pixel, the two syncs as levels, a pulse at the
+    // start of every field and which field it is. `n64_vi`'s header
+    // has the timing.
     output wire        vid_valid,
-    output wire        vid_hsync,
-    output wire        vid_vsync,
     output wire [7:0]  vid_r,
     output wire [7:0]  vid_g,
     output wire [7:0]  vid_b,
+    output wire        vid_hsync,
+    output wire        vid_vsync,
+    output wire        vid_frame,
+    output wire        vid_field,
 
-    // The sound: not built, zero.
+    // The sound: a strobe with each 16-bit stereo sample.
     output wire        aud_valid,
     output wire [15:0] aud_l,
     output wire [15:0] aud_r,
 
-    // One controller: not built, not read.
+    // One controller, in port 1. `pad_buttons` is a wire a button, in
+    // the order the controller sends them: 15 A, 14 B, 13 Z, 12 Start,
+    // 11 to 8 the D-pad's up, down, left, right, 5 L, 4 R, 3 to 0 the C
+    // buttons' up, down, left, right; 7 and 6 are not buttons. The
+    // stick is two's complement, X positive to the right and Y positive
+    // when pushed away, up.
     input  wire        pad_present,
     input  wire [15:0] pad_buttons,
     input  wire [7:0]  pad_x,
@@ -106,9 +124,10 @@ module n64_console #(
 
     n64_core #(
         .BOOT_FILE(BOOT_FILE), .EXPANSION(EXPANSION),
-        .COUNT_NUM(COUNT_NUM), .COUNT_DEN(COUNT_DEN)
+        .COUNT_NUM(COUNT_NUM), .COUNT_DEN(COUNT_DEN),
+        .VCLK_NUM(VCLK_NUM), .VCLK_DEN(VCLK_DEN), .RSP_STUB(RSP_STUB)
     ) core (
-        .clk(clk), .rst_n(rst_n), .run(run),
+        .clk(clk), .rst_n(rst_n), .hold(hold),
         .tv_type(tv_type), .cic_seed(cic_seed),
         .s_cmd_valid(s_cmd_valid), .s_cmd_ready(s_cmd_ready),
         .s_cmd_we(s_cmd_we), .s_cmd_addr(s_cmd_addr), .s_cmd_len(s_cmd_len),
@@ -118,8 +137,9 @@ module n64_console #(
         .ld_valid(ld_valid), .ld_ready(ld_ready),
         .ld_addr(ld_addr), .ld_data(ld_data),
         .text_valid(text_valid), .text_data(text_data), .text_ready(text_ready),
-        .vid_valid(vid_valid), .vid_hsync(vid_hsync), .vid_vsync(vid_vsync),
-        .vid_r(vid_r), .vid_g(vid_g), .vid_b(vid_b),
+        .vid_valid(vid_valid), .vid_r(vid_r), .vid_g(vid_g), .vid_b(vid_b),
+        .vid_hsync(vid_hsync), .vid_vsync(vid_vsync), .vid_frame(vid_frame),
+        .vid_field(vid_field),
         .aud_valid(aud_valid), .aud_l(aud_l), .aud_r(aud_r),
         .pad_present(pad_present), .pad_buttons(pad_buttons),
         .pad_x(pad_x), .pad_y(pad_y)

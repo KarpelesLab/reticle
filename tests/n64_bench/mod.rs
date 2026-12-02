@@ -130,6 +130,9 @@ pub fn core_sources() -> Vec<(String, String)> {
     sources.extend(package("ip/memory/n64_rdram"));
     sources.extend(package("ip/bus/n64_mi"));
     sources.extend(package("ip/bus/n64_pi"));
+    sources.extend(package("ip/video/n64_vi"));
+    sources.extend(package("ip/audio/n64_ai"));
+    sources.extend(package("ip/bus/n64_si"));
     for name in ["n64_cart", "n64_boot", "n64_core"] {
         sources.push(file(&format!("examples/n64/rtl/{name}.v")));
     }
@@ -141,7 +144,15 @@ pub fn core_design(expansion: bool) -> Design {
     elaborate_top(
         &core_sources(),
         "n64_core",
-        &[("EXPANSION", u32::from(expansion).to_string())],
+        &[
+            ("EXPANSION", u32::from(expansion).to_string()),
+            // The video clock at the console's own rate, a pulse every
+            // cycle, so that a field of video is thousands of clocks
+            // and not hundreds of thousands. The ratio is a parameter
+            // of the console and nothing in the logic depends on it.
+            ("VCLK_NUM", "2".to_owned()),
+            ("VCLK_DEN", "2".to_owned()),
+        ],
     )
 }
 
@@ -292,6 +303,9 @@ pub struct Console<'d> {
     pub last: Option<Step>,
     /// Every step, when asked for.
     pub trace: Option<Vec<Step>>,
+    watches: Vec<(NetHandle, Vec<NetHandle>)>,
+    /// What [`Console::watch`] recorded: (cycle, which watch, values).
+    pub log: Vec<(u64, usize, Vec<u64>)>,
 }
 
 impl<'d> Console<'d> {
@@ -375,6 +389,8 @@ impl<'d> Console<'d> {
             traps: 0,
             last: None,
             trace: None,
+            watches: Vec::new(),
+            log: Vec::new(),
         };
         console.load(ROM_BASE, rom);
         let top = console.sim.top_name().to_owned();
@@ -394,7 +410,7 @@ impl<'d> Console<'d> {
             ("pad_buttons", 16, 0),
             ("pad_x", 8, 0),
             ("pad_y", 8, 0),
-            ("run", 1, 1),
+            ("hold", 1, 0),
             ("rst_n", 1, 0),
         ] {
             let net = console
@@ -471,6 +487,22 @@ impl<'d> Console<'d> {
             .unwrap_or_else(|| panic!("the core has no net `{path}`"))
     }
 
+    /// Records `values` in every cycle `strobe` is high; returns the
+    /// watch's number in [`Console::log`]. The names are the core's.
+    pub fn watch(&mut self, strobe: &str, values: &[&str]) -> usize {
+        let strobe = self.core_net(strobe);
+        let values = values.iter().map(|v| self.core_net(v)).collect();
+        self.watches.push((strobe, values));
+        self.watches.len() - 1
+    }
+
+    /// Sets an input of the core.
+    pub fn input(&mut self, name: &str, value: u64) {
+        let net = self.core_net(name);
+        let width = self.sim.get(net).width();
+        self.sim.set(net, Logic::from_u64(value, width));
+    }
+
     /// The value of a net of the core.
     pub fn get(&mut self, net: NetHandle) -> u64 {
         let value = self.sim.get(net);
@@ -510,6 +542,14 @@ impl<'d> Console<'d> {
         self.ctl.set(self.n.dq_rise, Logic::from_u64(dq, 16));
 
         // What this cycle shows, before its edge.
+        for i in 0..self.watches.len() {
+            let strobe = self.watches[i].0;
+            if self.get(strobe) == 1 {
+                let nets = self.watches[i].1.clone();
+                let values = nets.into_iter().map(|n| self.get(n)).collect();
+                self.log.push((m, i, values));
+            }
+        }
         if self.get(self.n.text_valid) == 1 {
             let byte = self.get(self.n.text_data);
             self.text.push(cast(byte));

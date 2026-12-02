@@ -18,6 +18,9 @@
 //! | `a_console_without_the_expansion_pak_says_four_megabytes` | the stub's memory probe on a 4 MiB build, and RI_ERROR left as the probe leaves it |
 //! | `a_program_copies_a_block_by_pi_dma_and_checks_it` | a DMA the program starts lands in RDRAM byte for byte, the PI's interrupt reaches the processor through MI, and the open bus reads as the address |
 //! | `a_cic_6103_entry_point_is_adjusted` | the entry point of a ROM whose boot code would have subtracted 0x100000 |
+//! | `a_program_draws_a_framebuffer_and_it_is_scanned_out` | a program writes a 12 x 5 framebuffer and sets the VI up; every pixel out of `vid_*` is compared, by the cycle it comes in, with a frame computed here; the VI's interrupt reaches the processor |
+//! | `a_program_reads_a_controller_and_finds_the_rsp_halted` | a joybus frame copied into PIF RAM and back by SI DMA returns the pad wires' state; the stub in the RSP's place answers; the PIF locks the boot ROM |
+//! | `a_program_plays_a_buffer_and_the_samples_come_out` | eight samples of the program's own come out of `aud_*`, in order and on time, with the AI's interrupt at the start |
 //! | `the_console_top_is_the_two_halves_wired` | `n64_console.v` connects the core and the SDRAM controller as these tests carry them between two simulators |
 //! | `the_project_resolves_and_elaborates` | `reticle.proj` builds through `ip::resolve`, the five packages by name |
 //! | `the_console_synthesises_for_the_xc7a100t` | `reticle fpga`, with no constraints, maps the console onto the part, with the stub in its boot ROM; prints the size |
@@ -796,6 +799,9 @@ fn the_project_resolves_and_elaborates() {
         "n64_rdram",
         "n64_mi",
         "n64_pi",
+        "n64_vi",
+        "n64_ai",
+        "n64_si",
         "n64",
     ] {
         assert!(owners.contains(&package), "nothing came from `{package}`");
@@ -826,7 +832,7 @@ fn the_project_resolves_and_elaborates() {
 /// The files `reticle fpga` is given to build the console, relative to
 /// `examples/n64`: `fpga` takes a list of files, not a project.
 #[cfg(feature = "cli")]
-const FPGA_SOURCES: [&str; 12] = [
+const FPGA_SOURCES: [&str; 15] = [
     "rtl/n64_console.v",
     "rtl/n64_core.v",
     "rtl/n64_cart.v",
@@ -838,6 +844,9 @@ const FPGA_SOURCES: [&str; 12] = [
     "../../ip/memory/n64_rdram/rtl/n64_rdram_cpu.v",
     "../../ip/bus/n64_mi/rtl/n64_mi.v",
     "../../ip/bus/n64_pi/rtl/n64_pi.v",
+    "../../ip/video/n64_vi/rtl/n64_vi.v",
+    "../../ip/audio/n64_ai/rtl/n64_ai.v",
+    "../../ip/bus/n64_si/rtl/n64_si.v",
     "../../ip/memory/sdram_burst/rtl/sdram_burst.v",
 ];
 
@@ -919,8 +928,452 @@ fn the_console_synthesises_for_the_xc7a100t() {
         (9_000..20_000).contains(&luts),
         "{luts} LUT6: the console is not the size README.md says"
     );
-    assert_eq!(cells(&report, "DSP48E1"), 3, "the processor's multiplier");
+    assert_eq!(
+        cells(&report, "DSP48E1"),
+        4,
+        "the processor's multiplier is three and the VI's scale one"
+    );
     for file in ["n64_console.v", "n64_console.xdc", "n64_console.tcl"] {
         assert!(out.join(file).is_file(), "the flow did not write {file}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Video, sound and a controller
+// ---------------------------------------------------------------------------
+
+/// Boots `program`, waits for `text`, and returns the console with it
+/// still running; `prepare` is given the console before its first
+/// clock, to set inputs and watches.
+fn boot_with<'d>(
+    program: &Image,
+    text: &str,
+    limit: u64,
+    prepare: impl FnOnce(&mut Console<'d>),
+) -> Console<'d> {
+    let rom = rom_image(ENTRY, program);
+    let copy = u32::try_from(program.words.len() * 4).expect("a small program");
+    let stub = boot_stub(copy);
+    let mut console = Console::new(design8(), sdram(), &stub, &rom, Setup::default());
+    prepare(&mut console);
+    console.run_until(limit, "the program's text", |c| c.text.len() >= text.len());
+    assert_eq!(console.text(), text);
+    console
+}
+
+#[test]
+fn a_program_draws_a_framebuffer_and_it_is_scanned_out() {
+    if !example() {
+        return;
+    }
+    // Twelve by five pixels of 5/5/5/3 at 1 MiB, each a function of its
+    // number, with the coverage bit set so that it is seen to be
+    // ignored; then a raster of ten lines of a hundred pixels with the
+    // picture in the middle of it, twice as wide as the framebuffer, as
+    // a 320-wide one is shown on a console. The program waits for the
+    // VI's interrupt and says what it found.
+    const W: u32 = 12;
+    const H: u32 = 5;
+    const LINE: u64 = 400;
+    let body = "
+        .equ  VI_BASE, 0xA4400000
+        .equ  FB,      0x00100000
+
+main:   move  s0, zero
+        li    t0, 0xA0000000 + FB
+        move  t1, zero
+fill:   andi  t2, t1, 31                  # red
+        srl   t3, t1, 2
+        andi  t3, t3, 31                  # green
+        addiu t4, zero, 31
+        subu  t4, t4, t2                  # blue
+        sll   t5, t2, 11
+        sll   t3, t3, 6
+        or    t5, t5, t3
+        sll   t4, t4, 1
+        or    t5, t5, t4
+        ori   t5, t5, 1                   # coverage, which nothing shows
+        sh    t5, 0(t0)
+        addiu t0, t0, 2
+        addiu t1, t1, 1
+        slti  t6, t1, 60
+        bnez  t6, fill
+        nop
+
+        li    t0, VI_BASE
+        li    t1, FB
+        sw    t1, 0x04(t0)                # VI_ORIGIN
+        li    t1, 12
+        sw    t1, 0x08(t0)                # VI_WIDTH
+        li    t1, 2
+        sw    t1, 0x0C(t0)                # VI_V_INTR
+        li    t1, 0x00010004
+        sw    t1, 0x14(t0)                # VI_BURST
+        li    t1, 19
+        sw    t1, 0x18(t0)                # VI_V_TOTAL: ten lines
+        li    t1, 399
+        sw    t1, 0x1C(t0)                # VI_H_TOTAL: a hundred pixels
+        li    t1, 0x000A0022
+        sw    t1, 0x24(t0)                # VI_H_VIDEO: pixels 10 to 34
+        li    t1, 0x00060010
+        sw    t1, 0x28(t0)                # VI_V_VIDEO: half-lines 6 to 16
+        li    t1, 0x200
+        sw    t1, 0x30(t0)                # VI_X_SCALE: a half
+        li    t1, 0x400
+        sw    t1, 0x34(t0)                # VI_Y_SCALE: one
+        li    t1, 2
+        sw    t1, 0x00(t0)                # VI_CTRL: sixteen bits, on
+
+        li    t3, MI_BASE
+        li    t1, 0x0080                  # set the VI's mask
+        sw    t1, 0x0C(t3)
+wait:   mfc0  t1, 13
+        andi  t1, t1, 0x0400
+        beqz  t1, wait
+        nop
+        lw    t1, 0x08(t3)                # MI_INTERRUPT: the VI's bit
+        li    t2, 8
+        beq   t1, t2, mi_ok
+        nop
+        ori   s0, s0, 1
+mi_ok:  lw    t1, 0x10(t0)                # VI_V_CURRENT: on or past line 1
+        sltiu t2, t1, 2
+        beqz  t2, v_ok
+        nop
+        ori   s0, s0, 2
+v_ok:   sw    zero, 0x10(t0)              # and that clears it
+        lw    t1, 0x08(t3)
+        beqz  t1, clr_ok
+        nop
+        ori   s0, s0, 4
+clr_ok: la    a0, msg
+        lw    t2, 4(a0)
+        addu  t2, t2, s0
+        sw    t2, 4(a0)
+        li    a1, 8
+        jal   print
+        nop
+done:   b     done
+        nop
+msg:    .ascii \"VI     @\"
+";
+    let program = program(body, &[]);
+    let mut ids = (0, 0, 0);
+    let mut console = boot_with(&program, "VI     @", 200_000, |c| {
+        ids = (
+            c.watch("vid_valid", &["vid_r", "vid_g", "vid_b"]),
+            c.watch("vid_frame", &[]),
+            c.watch("vi_late", &[]),
+        );
+    });
+    let (pixel, frame, late) = ids;
+    // Three more fields, and the last whole one is looked at.
+    for _ in 0..3 * 10 * LINE {
+        console.clock();
+    }
+    console.check_sdram();
+    assert_eq!(console.traps, 0, "an exception was taken");
+    let starts: Vec<u64> = console
+        .log
+        .iter()
+        .filter(|e| e.1 == frame)
+        .map(|e| e.0)
+        .collect();
+    let n = starts.len();
+    assert!(n >= 3, "{n} fields began");
+    let (from, to) = (starts[n - 2], starts[n - 1]);
+    assert_eq!(to - from, 10 * LINE, "a field is ten lines");
+    assert!(
+        console.log.iter().all(|e| e.1 != late || e.0 < from),
+        "a row came late"
+    );
+
+    // The frame the registers and the framebuffer say, computed here.
+    let wide = |five: u32| u64::from(five << 3 | five >> 2);
+    let mut want = std::collections::BTreeMap::new();
+    for row in 0..H {
+        // Half-lines 6 to 14 are lines 3 to 7 of the field.
+        let line = 3 + row;
+        for x in 10..34u32 {
+            let n = row * W + ((x - 10) >> 1);
+            let (r, g, b) = (n & 31, (n >> 2) & 31, 31 - (n & 31));
+            want.insert((line, x), [wide(r), wide(g), wide(b)]);
+        }
+    }
+    let mut got = std::collections::BTreeMap::new();
+    for (cycle, which, values) in &console.log {
+        if *which != pixel || *cycle <= from || *cycle > to {
+            continue;
+        }
+        let d = cycle - from - 1;
+        assert_eq!(d % LINE % 4, 0, "a pixel off the pixel clock");
+        let key = (
+            u32::try_from(d / LINE).expect("a line"),
+            u32::try_from(d % LINE / 4).expect("a pixel"),
+        );
+        got.insert(key, [values[0], values[1], values[2]]);
+    }
+    assert_eq!(got.len(), want.len(), "120 pixels a field");
+    assert_eq!(got, want, "the frame scanned out");
+    // And the framebuffer is in RDRAM as the program wrote it.
+    for n in 0..W * H {
+        let (r, g, b) = (n & 31, (n >> 2) & 31, 31 - (n & 31));
+        let word = r << 11 | g << 6 | b << 1 | 1;
+        let at = 0x0010_0000 + 2 * n;
+        let held = u32::from(console.rdram_byte(at)) << 8 | u32::from(console.rdram_byte(at + 1));
+        assert_eq!(held, word, "pixel {n} in RDRAM");
+    }
+}
+
+#[test]
+fn a_program_reads_a_controller_and_finds_the_rsp_halted() {
+    if !example() {
+        return;
+    }
+    // A joybus frame asking channel 0 for its state, copied into PIF
+    // RAM by SI DMA and executed on the copy back; the answer compared
+    // with what the test put on the pad wires. Then the stub in the
+    // RSP's and the RDP's place, and the PIF's ROM lockout.
+    const BUTTONS: u64 = 0x8418; // A, D-pad down, R, C-up
+    const X: u64 = 0x23;
+    const Y: u64 = 0xD5;
+    let exp0 = 0x0104_0100 | (BUTTONS >> 8);
+    let exp1 = (BUTTONS & 0xFF) << 24 | X << 16 | Y << 8 | 0xFE;
+    let body = "
+        .equ  SI_BASE, 0xA4800000
+        .equ  BUF,     0xA0002000
+
+main:   move  s0, zero
+        li    t0, BUF
+        li    t1, 0x010401FF              # TX 1, RX 4, command 1, a byte to fill
+        sw    t1, 0(t0)
+        li    t1, 0xFFFFFFFE              # three more, and the end
+        sw    t1, 4(t0)
+        addiu t2, t0, 8
+        li    t3, 13
+clear:  sw    zero, 0(t2)
+        addiu t2, t2, 4
+        addiu t3, t3, -1
+        bnez  t3, clear
+        nop
+        li    t1, 1                       # the command byte: a frame
+        sw    t1, 60(t0)
+
+        li    t4, SI_BASE
+        li    t1, 0x2000
+        sw    t1, 0x00(t4)                # SI_DRAM_ADDR
+        sw    zero, 0x10(t4)              # SI_PIF_AD_WR64B
+w1:     lw    t1, 0x18(t4)
+        andi  t1, t1, 1
+        bnez  t1, w1
+        nop
+        li    t1, 0x2100
+        sw    t1, 0x00(t4)
+        sw    zero, 0x04(t4)              # SI_PIF_AD_RD64B
+w2:     lw    t1, 0x18(t4)
+        andi  t1, t1, 1
+        bnez  t1, w2
+        nop
+        lw    t1, 0x18(t4)                # the interrupt, and nothing else
+        li    t2, 0x1000
+        beq   t1, t2, st_ok
+        nop
+        ori   s0, s0, 1
+st_ok:  sw    zero, 0x18(t4)
+        li    t0, 0xA0002100
+        lw    t1, 0(t0)
+        li    t2, EXP0
+        beq   t1, t2, b0_ok
+        nop
+        ori   s0, s0, 2
+b0_ok:  lw    t1, 4(t0)
+        li    t2, EXP1
+        beq   t1, t2, b1_ok
+        nop
+        ori   s0, s0, 4
+b1_ok:
+
+# Where the RSP will be: SP_STATUS reads halted, the RDP's status zero,
+# and neither hangs.
+        li    t0, 0xA4040010
+        lw    t1, 0(t0)
+        li    t2, 1
+        beq   t1, t2, sp_ok
+        nop
+        ori   s0, s0, 8
+sp_ok:  sw    zero, 0(t0)
+        li    t0, 0xA410000C
+        lw    t1, 0(t0)
+        beqz  t1, dp_ok
+        nop
+        ori   s0, s0, 8
+dp_ok:
+
+# The boot ROM is there until the PIF is told to lock it.
+        li    t5, 0xBFC00000
+        lw    t1, 0(t5)
+        bnez  t1, rom_ok
+        nop
+        ori   s0, s0, 16
+rom_ok: li    t1, 0x10
+        sw    t1, 0x7FC(t5)
+        lw    t1, 0x7FC(t5)               # the command byte is cleared
+        beqz  t1, cmd_ok
+        nop
+        ori   s0, s0, 16
+cmd_ok: lw    t1, 0(t5)
+        beqz  t1, lck_ok
+        nop
+        ori   s0, s0, 16
+lck_ok: la    a0, msg
+        lw    t2, 4(a0)
+        addu  t2, t2, s0
+        sw    t2, 4(a0)
+        li    a1, 8
+        jal   print
+        nop
+done:   b     done
+        nop
+msg:    .ascii \"PAD    @\"
+";
+    let program = program(body, &[("EXP0", exp0), ("EXP1", exp1)]);
+    let console = boot_with(&program, "PAD    @", 200_000, |c| {
+        c.input("pad_present", 1);
+        c.input("pad_buttons", BUTTONS);
+        c.input("pad_x", X);
+        c.input("pad_y", Y);
+    });
+    console.check_sdram();
+    assert_eq!(console.traps, 0, "an exception was taken");
+    // The frame as it came back, read out of RDRAM here too.
+    let back: Vec<u8> = (0..8).map(|i| console.rdram_byte(0x2100 + i)).collect();
+    assert_eq!(back, [0x01, 0x04, 0x01, 0x84, 0x18, 0x23, 0xD5, 0xFE]);
+    assert_eq!(console.rdram_byte(0x2100 + 63), 0, "the command byte");
+}
+
+#[test]
+fn a_program_plays_a_buffer_and_the_samples_come_out() {
+    if !example() {
+        return;
+    }
+    // Eight stereo samples that are part of the program, played from
+    // where the boot stub put them, a sample every 200 video clocks.
+    let samples: [(u16, u16); 8] = [
+        (0x0000, 0x7FFF),
+        (0x2000, 0x6000),
+        (0x4000, 0x4000),
+        (0x6000, 0x2000),
+        (0x7FFF, 0x0000),
+        (0x8000, 0xFFFF),
+        (0xC000, 0x1234),
+        (0xFFFE, 0x8001),
+    ];
+    let words: String = samples
+        .iter()
+        .map(|(l, r)| {
+            format!(
+                "        .word {:#010x}\n",
+                u32::from(*l) << 16 | u32::from(*r)
+            )
+        })
+        .collect();
+    let build = |pad: &str| {
+        let body = format!(
+            "
+        .equ  AI_BASE, 0xA4500000
+
+main:   move  s0, zero
+        li    t4, AI_BASE
+        li    t1, 199
+        sw    t1, 0x10(t4)                # AI_DACRATE
+        li    t1, 1
+        sw    t1, 0x08(t4)                # AI_CONTROL
+        la    t1, tone
+        li    t2, 0x00FFFFFF
+        and   t1, t1, t2
+        sw    t1, 0x00(t4)                # AI_DRAM_ADDR
+        li    t1, 32
+        sw    t1, 0x04(t4)                # AI_LENGTH
+        li    t3, MI_BASE
+        li    t1, 0x0020                  # set the AI's mask
+        sw    t1, 0x0C(t3)
+        mfc0  t1, 13                      # the buffer started: Int0 already
+        andi  t1, t1, 0x0400
+        bnez  t1, irq_ok
+        nop
+        ori   s0, s0, 1
+irq_ok: sw    zero, 0x0C(t4)              # AI_STATUS: acknowledged
+        lw    t1, 0x08(t3)
+        beqz  t1, wait
+        nop
+        ori   s0, s0, 2
+wait:   lw    t1, 0x0C(t4)
+        srl   t1, t1, 30
+        andi  t1, t1, 1
+        bnez  t1, wait
+        nop
+        lw    t1, 0x04(t4)                # nothing left
+        beqz  t1, len_ok
+        nop
+        ori   s0, s0, 4
+len_ok: la    a0, msg
+        lw    t2, 4(a0)
+        addu  t2, t2, s0
+        sw    t2, 4(a0)
+        li    a1, 8
+        jal   print
+        nop
+done:   b     done
+        nop
+msg:    .ascii \"AI     @\"
+{pad}tone:
+{words}"
+        );
+        program(&body, &[])
+    };
+    // The AI wants its buffer on a multiple of eight bytes.
+    let mut program = build("");
+    if program.symbol("tone") % 8 != 0 {
+        program = build("        .word 0\n");
+    }
+    assert_eq!(program.symbol("tone") % 8, 0);
+    let mut id = 0;
+    let mut console = boot_with(&program, "AI     @", 200_000, |c| {
+        id = c.watch("aud_valid", &["aud_l", "aud_r"]);
+    });
+    for _ in 0..600 {
+        console.clock();
+    }
+    console.check_sdram();
+    assert_eq!(console.traps, 0, "an exception was taken");
+    let got: Vec<(u64, u64, u64)> = console
+        .log
+        .iter()
+        .filter(|e| e.1 == id)
+        .map(|e| (e.0, e.2[0], e.2[1]))
+        .collect();
+    let values: Vec<(u16, u16)> = got
+        .iter()
+        .map(|g| {
+            (
+                u16::try_from(g.1).expect("sixteen bits"),
+                u16::try_from(g.2).expect("sixteen bits"),
+            )
+        })
+        .collect();
+    assert_eq!(values, samples, "eight samples, and no ninth");
+    // One every 200 clocks, give or take what the processor's own
+    // traffic on RDRAM holds a read up by.
+    for pair in got.windows(2) {
+        let gap = pair[1].0 - pair[0].0;
+        assert!(
+            (120..=280).contains(&gap),
+            "{gap} clocks between two samples"
+        );
+    }
+    let span = got[7].0 - got[0].0;
+    assert!(
+        (1320..=1480).contains(&span),
+        "{span} clocks for seven periods"
+    );
 }
