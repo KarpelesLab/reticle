@@ -5,8 +5,8 @@ the [`w65c816`](../w65c816) core: the clock generator that makes each
 bus cycle six, eight or twelve master clocks long by its address, the
 refresh pause, the 8 × 8 multiplier and 16 ÷ 8 divider, the
 vertical-blank NMI, the H/V timer interrupt, the controller port with
-its automatic read, and eight channels of general-purpose DMA between
-the 24-bit bus A and the 8-bit bus B.
+its automatic read, and eight channels of DMA between the 24-bit bus A
+and the 8-bit bus B, general-purpose and HDMA.
 
 It is the second piece of the console planned in
 [`docs/snes.md`](../../../docs/snes.md), whose section 3.2 is this
@@ -19,8 +19,6 @@ measure a 5A22's timing report on the picture unit's screen, and there
 is no picture unit yet. What is checked is that the RTL does what a
 *reading* of the public documents says, and *What is checked and what
 is quoted* below is exact about the difference.
-
-**HDMA is not built.** A write to `$420C` is ignored.
 
 The header of [`rtl/cpu5a22.v`](rtl/cpu5a22.v) is the reference for
 behaviour, register by register. This page is about evidence.
@@ -81,10 +79,20 @@ did with what a model written in the test says the documents require.
 | the controllers | sixteen bits from each port by the automatic read and again by hand; the busy flag up for 4224 master clocks from the clock the model predicts |
 | DMA | five transfers: each byte's master clock, bus B address and value; both directions; two channels in one write; a fixed and a falling A address; the count and address registers afterwards; the master clocks the processor was stopped for — 112, 96, 60, 150 and 42 |
 
+**HDMA** is held by `hdma_follows_its_tables_line_by_line_and_takes_the_documented_time`:
+three channels over two frames and the start of a third — a direct
+table with a wait, a repeat and an end; an indirect one whose data is
+elsewhere; and one whose third entry falls in the vertical blank. Every
+byte written is compared, with its register and its master clock; so
+is every line's stop — eighteen master clocks and eight for each byte
+moved, each table byte read and each channel's line step — line 0's
+set-up, the vertical blank in which nothing runs, the next frame
+starting the tables again, and the channels' registers at the end.
+
 ### Checked: the tests against deliberate faults
 
-Thirty-seven faults, each one line of the RTL replaced by a wrong one,
-each run against the test that should notice. **All thirty-seven fail
+Forty-three faults, each one line of the RTL replaced by a wrong one,
+each run against the test that should notice. **All forty-three fail
 it.**
 
 | Test | Faults it catches |
@@ -94,6 +102,7 @@ it.**
 | NMI | `$4210` not clearing on read; the enable ignored; the flag a master clock early; the flag left up after the blank |
 | timer | the flag a master clock early; mode 2 with mode 3's delay; mode 3 ignoring the line; mode 2 looking at HTIME; `$4211` not clearing; mode 0 not clearing; the interrupt lines reaching the core at once instead of a cycle late (see below) |
 | controllers | fifteen bits; JOY2 read from port 1; no latch; the enable ignored; `$4017` clocking port 1 |
+| HDMA | the repeat flag ignored; an indirect channel reading the table; running in the vertical blank; a zero line counter not ending a channel; sixteen clocks of overhead; "do transfer" clear after the set-up |
 | DMA | pattern 1 on one address; pattern 3 alternating; no wait for a multiple of eight; no wait for the processor's clock; the address never falling; a fixed address stepping; stopping a cycle early; reading the chip's own registers; source and destination strobed together |
 
 **One fault is caught by nothing**, and
@@ -141,9 +150,21 @@ and **if the reading is wrong, no test here would say so**:
   a register here: the core marks that cycle internal, and it is timed
   and treated as one.
 
+- **HDMA's time and place.** Anomie's "~18" is taken as 18, and "at
+  about H = 278" as the first bus cycle to end from master clock 1112
+  of the line. The processor resumes with a whole cycle and is not
+  re-synchronised as after a DMA; anomie presumes it is.
+- **HDMA against a DMA under way.** It is built — the DMA stops between
+  two of its bytes — and no test does it. Nor does any test run HDMA in
+  the direction of bus A, or with a table in work RAM.
+- **A channel enabled in the middle of a frame** runs on whatever its
+  line counter and table address hold. That is the documents' reading,
+  and the test's first frame does it without looking at the result.
+
 ### Not built
 
-HDMA. The drift of the refresh pause and of the automatic read between
+HDMA's one-byte indirect read on the last channel of a line (the header
+of the RTL has it). The drift of the refresh pause and of the automatic read between
 frames. Open bus beyond one latch. The CPU-revision faults the
 documents list (a DMA ending as an HDMA begins; `BBAD` of zero).
 

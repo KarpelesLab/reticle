@@ -15,12 +15,13 @@ module timing_harness (
     output reg  so
 );
     reg  [50:0] in_r;
-    reg  [78:0] out_r;
+    reg  [80:0] out_r;
 
     wire [23:0] a_addr;
     wire [7:0]  a_dout, b_addr, b_dout, io_out, open_bus;
     wire        a_rd, a_wr, a_valid, b_rd, b_wr, b_valid;
     wire        joy_latch, joy1_clk, joy2_clk;
+    wire        quiet, dbg_hdma;
     wire        dbg_cycle, dbg_sync, dbg_dma, dbg_refresh, dbg_waiting, dbg_stopped;
 
     cpu5a22 u_cpu (
@@ -33,7 +34,7 @@ module timing_harness (
         .joy_latch(joy_latch), .joy1_clk(joy1_clk), .joy2_clk(joy2_clk),
         .joy1_d(in_r[39:38]), .joy2_d(in_r[41:40]),
         .io_out(io_out), .io_in(in_r[49:42]), .irq_ext(in_r[50]),
-        .open_bus(open_bus),
+        .open_bus(open_bus), .quiet(quiet), .dbg_hdma(dbg_hdma),
         .dbg_cycle(dbg_cycle), .dbg_sync(dbg_sync), .dbg_dma(dbg_dma),
         .dbg_refresh(dbg_refresh), .dbg_waiting(dbg_waiting),
         .dbg_stopped(dbg_stopped)
@@ -45,7 +46,7 @@ module timing_harness (
                   a_rd, a_wr, a_valid, b_rd, b_wr, b_valid,
                   joy_latch, joy1_clk, joy2_clk,
                   dbg_cycle, dbg_sync, dbg_dma, dbg_refresh, dbg_waiting,
-                  dbg_stopped};
+                  dbg_stopped, quiet, dbg_hdma};
         so    <= ^out_r;
     end
 endmodule

@@ -3,13 +3,13 @@
 # bus cycle six, eight or twelve master clocks by its address, the
 # refresh pause, the 8 x 8 multiplier and 16 / 8 divider, the
 # vertical-blank NMI, the H/V timer interrupt, the controller port with
-# its automatic read, and general-purpose DMA between the 24-bit bus A
-# and the 8-bit bus B. HDMA is not built. docs/snes.md is the plan this
+# its automatic read, and DMA and HDMA between the 24-bit bus A and the
+# 8-bit bus B. docs/snes.md is the plan this
 # is the second piece of, and its section 3.2 is this block's contract.
 name cpu5a22
 version 0.1.0
 license MIT
-description "Ricoh 5A22 around the w65c816 core: 6 / 8 / 12 master-clock bus cycles by address, refresh pause, multiply and divide registers, vertical-blank NMI, H/V timer IRQ, auto-joypad read, eight general-purpose DMA channels; no HDMA"
+description "Ricoh 5A22 around the w65c816 core: 6 / 8 / 12 master-clock bus cycles by address, refresh pause, multiply and divide registers, vertical-blank NMI, H/V timer IRQ, auto-joypad read, eight DMA channels, general-purpose and HDMA"
 
 top cpu5a22
 target ice40
@@ -55,6 +55,7 @@ port quiet out
 port dbg_cycle out
 port dbg_sync out
 port dbg_dma out
+port dbg_hdma out
 port dbg_refresh out
 port dbg_waiting out
 port dbg_stopped out

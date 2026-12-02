@@ -80,7 +80,7 @@
 //     $4204/5 w WRDIV          $4206 w  WRDIVB, and start dividing
 //     $4207/8 w HTIME (9 bits) $4209/A w VTIME (9 bits)
 //     $420B w  MDMAEN: start a DMA on the channels set
-//     $420C w  HDMAEN: **ignored** — see below
+//     $420C w  HDMAEN: the channels that run as HDMA
 //     $420D w  MEMSEL: bit 0 selects the 6-clock cycle for $80-$FF
 //     $4210 r  RDNMI: bit 7 the vertical-blank flag, cleared by the
 //              read; bits 3:0 the chip version, 2
@@ -171,8 +171,43 @@
 //   section also says $4210-$421F *can* be read by a transfer; here they
 //   cannot.
 //
+//   **HDMA** [ANO "HDMA", SDW "DMA registers"]. The channels set in
+//   $420C run from a table, one entry a line, in the horizontal blank.
+//
+//   At master clock 24 of line 0 (H = 6), for every channel set: the
+//   table address A2A becomes A1T; the line counter NTRL is read from
+//   the table; with DMAP bit 6 (indirect) the two bytes after it are
+//   read into DAS; and the channel's "do transfer" is set. A channel
+//   whose NTRL comes out zero is finished for the frame.
+//
+//   At master clock 1112 (H = 278) of every line outside the vertical
+//   blank, for every channel set and not finished, lowest first: if "do
+//   transfer" is set, one unit of the pattern in DMAP bits 2:0 — one,
+//   two or four bytes — goes from the table at A1B:A2A, or with the
+//   indirect bit from DASB:DAS, to the B addresses the pattern names (or
+//   the other way with DMAP bit 7), the address stepping up. Then NTRL
+//   loses one; "do transfer" becomes its bit 7, the repeat flag; and if
+//   its low seven bits are zero the next entry is read: NTRL, and for
+//   an indirect channel DAS, with "do transfer" set again and a zero
+//   NTRL finishing the channel.
+//
+//   Time. The processor finishes its bus cycle, or a DMA its byte, and
+//   then stops for 18 master clocks and eight more for each byte moved
+//   and each table byte read; a channel's line step is eight whether or
+//   not it reads. That is [ANO]'s "~18, 8 a channel, 16 for an indirect
+//   address, 8 a byte". The processor resumes with a whole bus cycle;
+//   [ANO] presumes HDMA re-synchronises as a DMA does, and that is not
+//   built. The first master clock of the pause is whenever the cycle
+//   under way ends, so "H = 278" is the earliest it can be.
+//
+//   Not as the part: [ANO] reports that the last channel of a line,
+//   reading a zero NTRL for an indirect entry, reads one byte of the
+//   address and not two. Here it reads two. A channel enabled in the
+//   middle of a frame starts with "do transfer" clear, which is one of
+//   the two things [ANO] says may happen. The CPU-revision fault where a
+//   DMA ends as an HDMA begins is not reproduced.
+//
 // What it does not do
-//   **HDMA.** A write to $420C is ignored. $43n8-$43nA are storage.
 //   **The work RAM's own DMA fault** (a transfer between work RAM and
 //   $2180) is the board's business: the port at $2180 is on the board.
 //   **Open bus** beyond the one latch, which `open_bus` brings out: what
@@ -245,6 +280,7 @@ module cpu5a22 #(
     // For a testbench or a debugger; nothing in a console needs these.
     output wire        dbg_cycle,    // a processor cycle ends in this clock
     output wire        dbg_sync,     // ... and it was an opcode fetch
+    output wire        dbg_hdma,     // HDMA has the buses
     output wire        dbg_dma,      // a DMA has stopped the processor
     output wire        dbg_refresh,  // the refresh pause
     output wire        dbg_waiting,  // WAI is waiting
@@ -336,7 +372,11 @@ module cpu5a22 #(
     end
 
     // A master clock the processor's side of the chip counts.
-    wire tick = mclk_en & ~refresh;
+    // ... and one that is not HDMA's: the processor's cycle and a DMA
+    // both stand still while HDMA has the buses.
+    wire htick = mclk_en & ~refresh;
+    wire hrun;
+    wire tick  = htick & ~hrun;
 
     // -----------------------------------------------------------------
     // The cycle, and the DMA that takes its place
@@ -432,7 +472,39 @@ module cpu5a22 #(
         end
     end
 
-    wire [2:0]  ch      = dma_run ? dch : c_lo[6:4];
+    // -----------------------------------------------------------------
+    // HDMA's state. Its steps are eight master clocks each, a table byte
+    // or a byte moved: the source is strobed in the seventh and the
+    // register it changes is written in the eighth.
+    // -----------------------------------------------------------------
+    localparam [2:0] H_IDLE = 3'd0;
+    localparam [2:0] H_OVER = 3'd1;  // eighteen master clocks, once
+    localparam [2:0] H_PICK = 3'd2;  // the next channel, or the end
+    localparam [2:0] H_INIT = 3'd3;  // line 0: NTRL from the table's start
+    localparam [2:0] H_XFER = 3'd4;  // a byte of the unit
+    localparam [2:0] H_LINE = 3'd5;  // NTRL counts, or is read again
+    localparam [2:0] H_IND0 = 3'd6;  // the indirect address, low
+    localparam [2:0] H_IND1 = 3'd7;  // ... and high
+
+    reg [2:0] hst;
+    reg [4:0] hcnt;      // master clocks of the eighteen
+    reg [2:0] hslot;     // master clock within a step
+    reg [2:0] hch;       // the channel
+    reg [1:0] hbyte;     // the byte of the unit
+    reg [7:0] h_left;    // channels still to serve this time
+    reg [7:0] h_do;      // "do transfer"
+    reg [7:0] h_term;    // finished for the frame
+    reg [7:0] hdmaen;
+    reg       h_req;     // asked for; waiting for the bus cycle to end
+    reg       h_kind;    // 0: line 0's set-up. 1: a line's transfers
+
+    assign hrun = (hst != H_IDLE);
+    wire h_step = (hst == H_INIT) | (hst == H_XFER) | (hst == H_LINE) |
+                  (hst == H_IND0) | (hst == H_IND1);
+    wire h_s6   = h_step & htick & (hslot == 3'd6);
+    wire h_s7   = h_step & htick & (hslot == 3'd7);
+
+    wire [2:0]  ch      = hrun ? hch : dma_run ? dch : c_lo[6:4];
     wire [7:0]  ch_dmap = dmap[ch];
     wire [7:0]  ch_bbad = bbad[ch];
     wire [15:0] ch_a1t  = {a1th[ch], a1tl[ch]};
@@ -440,15 +512,25 @@ module cpu5a22 #(
     wire [15:0] ch_das  = {dash[ch], dasl[ch]};
 
     // The B address of this byte.
-    reg [1:0] b_off;
+    wire [1:0] bstep = hrun ? hbyte : dstep;
+    reg  [1:0] b_off;
     always @(*) begin
         case (ch_dmap[2:0])
             3'd0:       b_off = 2'd0;
-            3'd1:       b_off = {1'b0, dstep[0]};
+            3'd1:       b_off = {1'b0, bstep[0]};
             3'd2, 3'd6: b_off = 2'd0;
-            3'd3, 3'd7: b_off = {1'b0, dstep[1]};
-            3'd4:       b_off = dstep;
-            default:    b_off = {1'b0, dstep[0]};
+            3'd3, 3'd7: b_off = {1'b0, bstep[1]};
+            3'd4:       b_off = bstep;
+            default:    b_off = {1'b0, bstep[0]};
+        endcase
+    end
+    // The last byte of an HDMA unit: one, two or four to a line.
+    reg [1:0] h_last;
+    always @(*) begin
+        case (ch_dmap[2:0])
+            3'd0:             h_last = 2'd0;
+            3'd1, 3'd2, 3'd6: h_last = 2'd1;
+            default:          h_last = 2'd3;
         endcase
     end
     wire [7:0]  d_b_addr = ch_bbad + {6'd0, b_off};
@@ -457,6 +539,31 @@ module cpu5a22 #(
     // What a transfer cannot reach on the A side.
     wire        d_a_own  = ~ch_a1b[6] & ((ch_a1t[15:8] == 8'h21) |
                                          (ch_a1t[15:10] == 6'b0100_00));
+
+    // HDMA's addresses and what it does to the channel's registers.
+    wire [15:0] ch_a2a   = {a2ah[ch], a2al[ch]};
+    wire [7:0]  ch_ntrl  = ntrl[ch];
+    wire        h_ind    = ch_dmap[6];
+    wire [7:0]  ntrl_dec = ch_ntrl - 8'd1;
+    wire        h_reload = (ntrl_dec[6:0] == 7'd0);
+    wire        h_x_ind  = (hst == H_XFER) & h_ind;
+    wire [23:0] h_a_addr = h_x_ind ? {dasb[ch], ch_das}
+                         : {ch_a1b, (hst == H_INIT) ? ch_a1t : ch_a2a};
+    wire        h_a_own  = ~h_a_addr[22] & ((h_a_addr[15:8] == 8'h21) |
+                                           (h_a_addr[15:10] == 6'b0100_00));
+    wire        h_xfer   = (hst == H_XFER);
+    // A step that reads the table.
+    wire        h_table  = (hst == H_INIT) | (hst == H_IND0) | (hst == H_IND1) |
+                           ((hst == H_LINE) & h_reload);
+    wire        h_to_a   = h_xfer & d_to_a;
+    wire [15:0] a2a_inc  = ch_a2a + 16'd1;
+    wire [15:0] das_inc  = ch_das + 16'd1;
+    wire        h_a2a_we = h_s7 & (h_table | (h_xfer & ~h_ind));
+    wire [15:0] h_a2a_d  = (hst == H_INIT) ? ch_a1t + 16'd1 : a2a_inc;
+    wire        h_dasl_we = h_s7 & ((hst == H_IND0) | h_x_ind);
+    wire        h_dash_we = h_s7 & ((hst == H_IND1) | h_x_ind);
+    wire        h_ntrl_we = h_s7 & ((hst == H_INIT) | (hst == H_LINE));
+    wire        h_load    = (hst == H_INIT) | h_reload;
 
     wire d_byte   = (dst == D_BYTE);
     wire d_src    = d_byte & tick & (slot == 3'd6);
@@ -469,17 +576,23 @@ module cpu5a22 #(
     // -----------------------------------------------------------------
     wire c_b_sel = c_access & c_sys & (c_lo[15:8] == 8'h21);
 
-    assign a_addr  = dma_run ? d_a_addr : c_addr;
-    assign a_dout  = dma_run ? dma_data : c_dout;
-    assign a_valid = dma_run ? (d_byte & ~d_a_own) : c_access;
-    assign a_rd    = dma_run ? (d_src & ~d_to_a & ~d_a_own) : c_rd;
-    assign a_wr    = dma_run ? (d_dst &  d_to_a & ~d_a_own) : c_wr;
+    wire stopped = hrun | dma_run;
+    assign a_addr  = hrun ? h_a_addr : dma_run ? d_a_addr : c_addr;
+    assign a_dout  = stopped ? dma_data : c_dout;
+    assign a_valid = hrun ? ((h_table | h_xfer) & ~h_a_own)
+                   : dma_run ? (d_byte & ~d_a_own) : c_access;
+    assign a_rd    = hrun ? (h_s6 & (h_table | (h_xfer & ~h_to_a)) & ~h_a_own)
+                   : dma_run ? (d_src & ~d_to_a & ~d_a_own) : c_rd;
+    assign a_wr    = hrun ? (h_s7 & h_to_a & ~h_a_own)
+                   : dma_run ? (d_dst &  d_to_a & ~d_a_own) : c_wr;
 
-    assign b_addr  = dma_run ? d_b_addr : c_lo[7:0];
-    assign b_dout  = dma_run ? dma_data : c_dout;
-    assign b_valid = dma_run ? d_byte : c_b_sel;
-    assign b_rd    = dma_run ? (d_src &  d_to_a) : (c_rd & c_b_sel);
-    assign b_wr    = dma_run ? (d_dst & ~d_to_a) : (c_wr & c_b_sel);
+    assign b_addr  = stopped ? d_b_addr : c_lo[7:0];
+    assign b_dout  = stopped ? dma_data : c_dout;
+    assign b_valid = hrun ? h_xfer : dma_run ? d_byte : c_b_sel;
+    assign b_rd    = hrun ? (h_s6 & h_to_a)
+                   : dma_run ? (d_src &  d_to_a) : (c_rd & c_b_sel);
+    assign b_wr    = hrun ? (h_s7 & h_xfer & ~h_to_a)
+                   : dma_run ? (d_dst & ~d_to_a) : (c_wr & c_b_sel);
 
     // -----------------------------------------------------------------
     // Register decode, for the processor only
@@ -614,6 +727,7 @@ module cpu5a22 #(
     wire [7:0] c_din = reg_hit ? reg_rdata : c_b_sel ? b_din : a_din;
     // What a transfer's source puts on the bus.
     wire [7:0] d_din = d_to_a ? b_din : d_a_own ? 8'hFF : a_din;
+    wire [7:0] h_din = h_to_a ? b_din : h_a_own ? 8'hFF : a_din;
 
     // -----------------------------------------------------------------
     // The channel registers: the processor writes one, a transfer steps
@@ -640,14 +754,19 @@ module cpu5a22 #(
         if ((wr_dma & (dn == 4'h3)) | d_dst)
             a1th[ch] <= d_dst ? a1t_next[15:8] : c_dout;
         if (wr_dma & (dn == 4'h4)) a1b[ch]  <= c_dout;
-        if ((wr_dma & (dn == 4'h5)) | d_dst)
-            dasl[ch] <= d_dst ? das_next[7:0] : c_dout;
-        if ((wr_dma & (dn == 4'h6)) | d_dst)
-            dash[ch] <= d_dst ? das_next[15:8] : c_dout;
+        if ((wr_dma & (dn == 4'h5)) | d_dst | h_dasl_we)
+            dasl[ch] <= h_dasl_we ? (h_xfer ? das_inc[7:0] : dma_data)
+                      : d_dst ? das_next[7:0] : c_dout;
+        if ((wr_dma & (dn == 4'h6)) | d_dst | h_dash_we)
+            dash[ch] <= h_dash_we ? (h_xfer ? das_inc[15:8] : dma_data)
+                      : d_dst ? das_next[15:8] : c_dout;
         if (wr_dma & (dn == 4'h7)) dasb[ch] <= c_dout;
-        if (wr_dma & (dn == 4'h8)) a2al[ch] <= c_dout;
-        if (wr_dma & (dn == 4'h9)) a2ah[ch] <= c_dout;
-        if (wr_dma & (dn == 4'hA)) ntrl[ch] <= c_dout;
+        if ((wr_dma & (dn == 4'h8)) | h_a2a_we)
+            a2al[ch] <= h_a2a_we ? h_a2a_d[7:0] : c_dout;
+        if ((wr_dma & (dn == 4'h9)) | h_a2a_we)
+            a2ah[ch] <= h_a2a_we ? h_a2a_d[15:8] : c_dout;
+        if ((wr_dma & (dn == 4'hA)) | h_ntrl_we)
+            ntrl[ch] <= h_ntrl_we ? (h_load ? dma_data : ntrl_dec) : c_dout;
         if (wr_dma & ((dn == 4'hB) | (dn == 4'hF))) spare[ch] <= c_dout;
     end
 
@@ -845,6 +964,12 @@ module cpu5a22 #(
             if (dma_run & tick)
                 pc_cnt <= (pc_cnt == c_len - 4'd1) ? 4'd0 : pc_cnt + 4'd1;
 
+            // What an HDMA step reads, for the step's last clock.
+            if (h_s6) begin
+                dma_data <= h_din;
+                mdr      <= h_din;
+            end
+
             // ---------------------------------------------------------
             // The vertical-blank flag and the NMI
             // ---------------------------------------------------------
@@ -914,13 +1039,127 @@ module cpu5a22 #(
         end
     end
 
+    // -----------------------------------------------------------------
+    // HDMA
+    // -----------------------------------------------------------------
+    // Where the bus can be taken: the last master clock of a bus cycle,
+    // of a DMA's step, or any of a DMA's waits.
+    wire h_bound = tick & (dma_run ? ((dst == D_ALIGN) | (dst == D_SYNC) |
+                                      (slot == 3'd7))
+                                   : (cc == c_len - 4'd1));
+    wire [7:0] h_live = hdmaen & ~h_term;
+    // Another channel waits behind the one being served.
+    wire       h_more = ((h_left & ~(8'd1 << hch)) != 8'h00);
+    reg  [2:0] h_low;
+    always @(*) begin
+        casez (h_left)
+            8'b???????1: h_low = 3'd0;
+            8'b??????10: h_low = 3'd1;
+            8'b?????100: h_low = 3'd2;
+            8'b????1000: h_low = 3'd3;
+            8'b???10000: h_low = 3'd4;
+            8'b??100000: h_low = 3'd5;
+            8'b?1000000: h_low = 3'd6;
+            default:     h_low = 3'd7;
+        endcase
+    end
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            hst    <= H_IDLE;
+            hcnt   <= 5'd0;
+            hslot  <= 3'd0;
+            hch    <= 3'd0;
+            hbyte  <= 2'd0;
+            h_left <= 8'h00;
+            h_do   <= 8'h00;
+            h_term <= 8'h00;
+            hdmaen <= 8'h00;
+            h_req  <= 1'b0;
+            h_kind <= 1'b0;
+        end else begin
+            if (wr_cpu & (rn == 5'h0C)) hdmaen <= c_dout;
+
+            // The two moments of a line.
+            if (mclk_en) begin
+                if ((v == 9'd0) & (lx_now == 11'd24)) begin
+                    h_term <= 8'h00;
+                    h_do   <= 8'h00;
+                    if (hdmaen != 8'h00) begin
+                        h_req  <= 1'b1;
+                        h_kind <= 1'b0;
+                    end
+                end else if (~vblank & (lx_now == 11'd1112) & (h_live != 8'h00)) begin
+                    h_req  <= 1'b1;
+                    h_kind <= 1'b1;
+                end
+            end
+
+            case (hst)
+                H_IDLE: if (h_req & h_bound) begin
+                    h_req  <= 1'b0;
+                    hst    <= H_OVER;
+                    hcnt   <= 5'd0;
+                    h_left <= h_kind ? h_live : hdmaen;
+                end
+                H_OVER: if (htick) begin
+                    hcnt <= hcnt + 5'd1;
+                    if (hcnt == 5'd17) hst <= H_PICK;
+                end
+                H_PICK: begin
+                    // No master clock is spent choosing: one that falls
+                    // in this clock is the step's first.
+                    hslot <= htick ? 3'd1 : 3'd0;
+                    hbyte <= 2'd0;
+                    hch   <= h_low;
+                    if (h_left == 8'h00) hst <= H_IDLE;
+                    else if (!h_kind)    hst <= H_INIT;
+                    else if (h_do[h_low]) hst <= H_XFER;
+                    else                  hst <= H_LINE;
+                end
+                default: if (htick) begin
+                    hslot <= hslot + 3'd1;
+                    if (hslot == 3'd7) begin
+                        case (hst)
+                            H_XFER: begin
+                                hbyte <= hbyte + 2'd1;
+                                if (hbyte == h_last) hst <= H_LINE;
+                            end
+                            H_INIT, H_LINE: begin
+                                if (h_load) begin
+                                    // `dma_data` is the NTRL just read.
+                                    h_do[hch]   <= 1'b1;
+                                    h_term[hch] <= (dma_data == 8'h00);
+                                end else begin
+                                    h_do[hch]   <= ntrl_dec[7];
+                                end
+                                if (h_load & h_ind) hst <= H_IND0;
+                                else begin
+                                    h_left[hch] <= 1'b0;
+                                    hst         <= h_more ? H_PICK : H_IDLE;
+                                end
+                            end
+                            H_IND0: hst <= H_IND1;
+                            default: begin
+                                h_left[hch] <= 1'b0;
+                                hst         <= h_more ? H_PICK : H_IDLE;
+                            end
+                        endcase
+                    end
+                end
+            endcase
+        end
+    end
+
     assign open_bus    = mdr;
-    assign quiet       = tick & (dma_run ? ((slot == 3'd0) & ((dst == D_INIT) |
+    assign quiet       = hrun ? (htick & (h_step ? (hslot == 3'd0) : (hst == H_PICK)))
+                       : tick & (dma_run ? ((slot == 3'd0) & ((dst == D_INIT) |
                                              (dst == D_CHAN) | (dst == D_BYTE)))
                                          : (cc == 4'd0));
     assign dbg_cycle   = acc_end;
     assign dbg_sync    = acc_end & c_vda & c_vpa;
     assign dbg_dma     = dma_run;
+    assign dbg_hdma    = hrun;
     assign dbg_refresh = refresh;
     assign dbg_waiting = c_waiting;
     assign dbg_stopped = c_stopped;

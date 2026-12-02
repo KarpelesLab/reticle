@@ -16,7 +16,7 @@ directory came from one. The programs are written for this example.
 **It is not a finished console**, because its pieces are not: the
 picture unit draws modes 0 and 1 with sprites, windows and colour math
 and nothing else yet; the sound module has no DSP and its samples are
-silence; the processor chip has no HDMA. Each package's README says
+silence. Each package's README says
 what it does and what was checked. This page is about what putting
 them together adds.
 
@@ -263,7 +263,7 @@ hundred thousand.
 
 **The processor's side alone** (`tb/snes_far_side.v`, one master clock
 a clock): every bus cycle's length, multiply and divide, the NMI, the
-timer, the controllers, DMA, and thirty-seven deliberate faults.
+timer, the controllers, DMA, HDMA, and forty-three deliberate faults.
 [`ip/cpu/cpu5a22/README.md`](../../ip/cpu/cpu5a22/README.md) has that
 table and what it leaves open.
 

@@ -97,7 +97,7 @@ opcode table is not, and the plan has to say what stands in for each:
 | Package | Where | What it is | State |
 |---------|-------|-----------|-------|
 | `w65c816` | `ip/cpu/` | the WDC 65C816 processor core | **built, measured** (§6.1) |
-| `cpu5a22` | `ip/cpu/` | the rest of the Ricoh 5A22: clock stretching, multiply and divide, the H/V timers and NMI, auto-joypad read, DMA and HDMA, the `$42xx` / `$43xx` registers. Instantiates `w65c816` | **built except HDMA; held to a reading, not measured** (§3.2, §6.5) |
+| `cpu5a22` | `ip/cpu/` | the rest of the Ricoh 5A22: clock stretching, multiply and divide, the H/V timers and NMI, auto-joypad read, DMA and HDMA, the `$42xx` / `$43xx` registers. Instantiates `w65c816` | **built; held to a reading, not measured** (§3.2, §6.5) |
 | `ppu5c77` | `ip/video/` | the function of both picture chips (5C77 and 5C78): VRAM, OAM and CGRAM access, backgrounds in modes 0–7, sprites, windows, colour math, mode 7, hi-res and interlace | **built**, and held to a model its author wrote (§6.2): nothing has been compared with a console. Not built: `$2134–6` showing mode 7's products |
 | `spc700` | `ip/cpu/` | the Sony SPC700 processor core alone | **built, measured** (§6.3) |
 | `sdsp` | `ip/audio/` | the S-DSP: eight voices, BRR decoding, envelopes, Gaussian interpolation, echo, noise, pitch modulation | **built**, but for the part's 32-step schedule; held sample for sample to a model written here, measured against nothing (§6.6) |
@@ -169,7 +169,7 @@ stall test.
 `cpu5a22` re-exports the processor bus with the cycle length applied,
 plus what the chip adds:
 
-**State: built, except HDMA** — [`ip/cpu/cpu5a22`](../ip/cpu/cpu5a22).
+**State: built** — [`ip/cpu/cpu5a22`](../ip/cpu/cpu5a22).
 This section was **re-read** against [FS], [SDW] and [ANO] on
 2 December 2026 while that was written; the corrections are marked.
 Re-read is not measured.
@@ -321,7 +321,18 @@ DMA"] (that section says `$4210–$421F` can be read by a transfer;
 **HDMA** runs the same channels from a table, one entry per
 scanline, in the horizontal blanking of each visible line, with a
 direct and an indirect table form and a repeat flag in the line count.
-**Not built**: `cpu5a22` ignores `$420C`, and `$43x8–$43xA` are storage.
+**Built** (3 December 2026), from [ANO]'s account of it, re-read then:
+at H = 6 of line 0 each channel set in `$420C` takes its table address
+and reads its first line counter (and, indirect, its first pointer);
+at H = 278 of every line outside the vertical blank each channel still
+alive moves one unit if its "do transfer" is set, counts the line, and
+reads its next entry when the count's low seven bits reach zero, a
+zero entry ending it for the frame. The stop is 18 master clocks and 8
+for each byte moved, each table byte read and each channel's line
+step. Two things are not as [ANO] has them and are stated in the RTL:
+the processor is not re-synchronised afterwards, and the last channel
+of a line reading a zero entry for an indirect table reads both bytes
+of the pointer after it.
 
 ### 3.3 Bus B: `$2100–$21FF`
 
@@ -1272,7 +1283,7 @@ and the sound module.
   clock in each mode; the automatic controller read's 4224 clocks and
   its bits; five DMA transfers with every strobe's clock, address and
   byte and the clocks each stopped the processor for.
-- **Thirty-seven deliberate faults**, each one line of the RTL made wrong,
+- **Forty-three deliberate faults**, each one line of the RTL made wrong,
   each failing the test named for it — and one that fails nothing,
   kept as a test so that it is known.
 
@@ -1347,7 +1358,7 @@ marked as such.
 | 4 | `ppu5c77`: registers, VRAM/CGRAM ports, mode 0/1 backgrounds, the frame buffer | a frame hashed off the video port equals the frame a model in the test computes; then the processor test ROMs can report. **The unit's half is done** (lines hashed off the pixel port equal the model's, `tests/ip_ppu5c77.rs`); the frame buffer is the board's and is not |
 | 5 | NMI, the H/V timers, auto-joypad, general DMA | **built, and held to the documents by programs written here** (§6.5). The milestone itself — the timing test ROMs' own pass screens, read from the frame by the test — waits for step 4's picture |
 | 6 | Sprites, main/sub screen, colour math, windows | model against RTL, per feature. **Done**, in that sense and no other: `tests/ip_ppu5c77.rs` |
-| 7 | HDMA | the HDMA timing ROMs; a gradient written here |
+| 7 | HDMA | **built, and held to [ANO]'s description by a program written here** (`tests/snes.rs`): three tables, every byte and every line's stop. The milestone — the HDMA timing ROMs, and a gradient on the screen — waits for a test that runs them |
 | 8 | `spc700` | **done**: the SingleStepTests vectors, §6.3 |
 | 9 | `snes_apu` without the DSP: RAM, timers, ports, the loader of §3.7 | **done**, against a reading (§6.4): the documented upload handshake, driven from the main processor's side, puts a program in sound RAM and starts it |
 | 10 | `sdsp`: BRR and one voice; then envelopes; then Gaussian; then echo, noise, pitch modulation | **done**, against a model written here (§6.6): BRR, envelopes, Gaussian, noise, pitch modulation, echo. **Not done**: the part's 32-step schedule and its group-of-four BRR decoding (§3.5); the SPC/DSP test ROMs, whose terms could not be found (§6.7) |

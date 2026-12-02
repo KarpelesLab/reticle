@@ -241,6 +241,7 @@ module snes_main #(
         .dbg_cycle   (dbg_cycle),
         .dbg_sync    (dbg_sync),
         .dbg_dma     (dbg_dma),
+        .dbg_hdma    (),
         .dbg_refresh (dbg_refresh),
         .dbg_waiting (),
         .dbg_stopped (dbg_stopped)

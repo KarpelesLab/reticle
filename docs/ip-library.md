@@ -156,7 +156,7 @@ It is distributed as part of the repository instead.
 | `armv4t` | `armv4t` | ARMv4T-compatible core: the ARM and Thumb instruction sets, seven modes with banked registers, all seven exceptions, restartable aborts on the base-restored model; multi-cycle on `rv32i`'s bus and **not** cycle-exact. An independent implementation from public documentation, not an Arm product; `ip/cpu/armv4t/README.md` | — |
 | `w65c816` | `w65c816` | the WDC 65C816, bus-cycle accurate: all 256 opcodes in emulation and native mode, 24-bit addressing, VDA / VPA, decimal mode in both widths, MVN / MVP, WAI / STP; `ip/cpu/w65c816/README.md` | — |
 | `spc700` | `spc700` | the Sony SPC700, cycle accurate: all 256 opcodes, each cycle a read, a write or a wait, the direct-page flag, the bit and word instructions, MUL / DIV, SLEEP / STOP; `ip/cpu/spc700/README.md` | — |
-| `cpu5a22` | `cpu5a22` | the rest of the Super Nintendo's Ricoh 5A22 around `w65c816`: bus cycles of 6, 8 or 12 master clocks by address, the refresh pause, the multiply and divide registers, vertical-blank NMI, H/V timer IRQ, auto-joypad read, eight general-purpose DMA channels between a 24-bit and an 8-bit bus. No HDMA. Held to a reading of the public documents, not measured; `ip/cpu/cpu5a22/README.md` | `w65c816` |
+| `cpu5a22` | `cpu5a22` | the rest of the Super Nintendo's Ricoh 5A22 around `w65c816`: bus cycles of 6, 8 or 12 master clocks by address, the refresh pause, the multiply and divide registers, vertical-blank NMI, H/V timer IRQ, auto-joypad read, eight DMA channels between a 24-bit and an 8-bit bus, general-purpose and HDMA. Held to a reading of the public documents, not measured; `ip/cpu/cpu5a22/README.md` | `w65c816` |
 | `eth_mac_rmii` | `eth_mac_rmii`, `eth_mac_tx`, `eth_mac_rx` | Ethernet MAC over RMII: preamble, frame check sequence, inter-frame gap | — |
 | `spiflash_xip` | `spiflash_xip` | execute-in-place SPI flash reader, read only and cache-less | — |
 | `sdram_ctrl` | `sdram_ctrl` | SDR SDRAM controller for x16 parts: power-up sequence, refresh, open rows per bank, datasheet timings in nanoseconds | — |
@@ -449,7 +449,7 @@ many master clocks a DMA stops the processor for — is in public
 documents as prose and half-dots, and the programs that measure it on
 a console report on a screen this library cannot draw yet. So
 `tests/snes.rs` holds the RTL to a *model of the documents* written in
-the test, cycle by cycle and strobe by strobe, proves with thirty-seven
+the test, cycle by cycle and strobe by strobe, proves with forty-three
 deliberate faults that the comparison can fail, and says in so many
 words that a model and an RTL written from one reading agree about the
 reading and prove nothing about the part.

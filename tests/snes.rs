@@ -18,7 +18,8 @@
 //! | `the_timer_raises_its_flag_where_the_formula_says` | the three timer modes, the flag's master clock in the line for each, the IRQ taken, `$4211`'s acknowledge |
 //! | `the_controllers_are_read_by_the_chip_and_by_hand` | the automatic read's 4224 master clocks and its sixteen bits in order from both ports, and the same bits again through `$4016` and `$4017` |
 //! | `dma_copies_in_the_documented_pattern_and_takes_the_documented_time` | five transfers: every byte's bus B address and value in order, both directions, two channels in one write, a fixed and a falling A address, the registers afterwards, and the master clocks each one stopped the processor for |
-//! | six `the_..._test_catches_each_deliberate_fault` | thirty-seven faults, each one line of `cpu5a22.v` made wrong, each failing the test above that should notice |
+//! | `hdma_follows_its_tables_line_by_line_and_takes_the_documented_time` | three HDMA channels over two frames: every byte with its register and master clock, every line's stop, line 0's set-up, nothing in the vertical blank, the registers afterwards |
+//! | seven `the_..._test_catches_each_deliberate_fault` | forty-three faults, each one line of `cpu5a22.v` made wrong, each failing the test above that should notice |
 //! | `some_faults_are_caught_by_nothing_here` | one fault every test passes with, kept so that it is known |
 //! | `the_main_processor_uploads_a_sound_program_and_talks_to_it` | the documented upload handshake, by a 65C816 program on the real `cpu5a22` against the real `snes_apu` loader: the bytes in sound RAM, the program started and answering |
 //! | `a_mode_1_picture_set_up_by_a_program_hashes_as_the_model_says`, `the_picture_script_and_trace_are_what_the_model_says` | six lines of a mode 1 picture a program set up by register writes and DMA hash as `tools/ppu5c77_model.py` says for the same writes |
@@ -1741,6 +1742,338 @@ fn dma_copies_in_the_documented_pattern_and_takes_the_documented_time() {
 }
 
 // ---------------------------------------------------------------------------
+// HDMA
+// ---------------------------------------------------------------------------
+
+/// Master clocks to a frame of the far side's raster, which has no
+/// short line.
+const FRAME: u64 = 262 * LINE;
+
+/// Where the three HDMA tables and the two indirect blocks are.
+const HDMA_T0: u16 = 0x9000;
+const HDMA_T1: u16 = 0x9010;
+const HDMA_T2: u16 = 0x9020;
+const HDMA_PA: u16 = 0x9030;
+const HDMA_PB: u16 = 0x9034;
+
+/// The program: three channels set up, `$420C` written, `STP`.
+///
+/// * Channel 0, direct, one byte a line to `$2105`: `$11` and then two
+///   lines of nothing; `$21` and `$22` on two lines running (the repeat
+///   flag); `$33`; the end.
+/// * Channel 1, indirect, two bytes a line to `$2110` and `$2111`: a
+///   pair, a line of nothing, another pair from somewhere else, the end.
+/// * Channel 2, direct, to `$2106`: `$55` and 126 lines of nothing,
+///   `$56` and 126 more, and a `$57` that is due on line 254, in the
+///   vertical blank, where HDMA does not run.
+fn hdma_program() -> Rom {
+    let mut rom = Rom::new();
+    let mut a = Asm::at(0x8000);
+    a.prologue();
+    for (ch, mode, port, table) in [
+        (0u16, 0x00u8, 0x05u8, HDMA_T0),
+        (1, 0x41, 0x10, HDMA_T1),
+        (2, 0x00, 0x06, HDMA_T2),
+    ] {
+        let base = 0x4300 + 0x10 * ch;
+        let [lo, hi] = table.to_le_bytes();
+        a.poke(base, mode);
+        a.poke(base + 1, port);
+        a.poke(base + 2, lo);
+        a.poke(base + 3, hi);
+        a.poke(base + 4, 0x00); //      the table's bank
+        a.poke(base + 7, 0x00); //      the indirect bank
+    }
+    a.poke(0x420C, 0x07);
+    a.op(&[0xDB]); // stp
+    a.finish(&mut rom);
+    vector(&mut rom, VEC_RESET, 0x8000);
+
+    let [pa_lo, pa_hi] = HDMA_PA.to_le_bytes();
+    let [pb_lo, pb_hi] = HDMA_PB.to_le_bytes();
+    let tables: [(u16, &[u8]); 5] = [
+        (HDMA_T0, &[0x03, 0x11, 0x82, 0x21, 0x22, 0x01, 0x33, 0x00]),
+        (
+            HDMA_T1,
+            &[0x02, pa_lo, pa_hi, 0x81, pb_lo, pb_hi, 0x00, 0xEE, 0xEE],
+        ),
+        (HDMA_T2, &[0x7F, 0x55, 0x7F, 0x56, 0x7F, 0x57, 0x00]),
+        (HDMA_PA, &[0xA1, 0xA2]),
+        (HDMA_PB, &[0xB1, 0xB2]),
+    ];
+    for (at, bytes) in tables {
+        for (i, byte) in bytes.iter().enumerate() {
+            let address = u32::from(at) + u32::try_from(i).expect("small");
+            rom.insert(address & 0x7FFF, *byte);
+        }
+    }
+    rom
+}
+
+/// What HDMA does on a line of the program's frame: how many
+/// eight-master-clock steps, and the bytes it writes as `(step,
+/// register, byte)`, the step being the one whose last clock strobes it.
+fn hdma_line(line: u64) -> (u64, Vec<(u64, u8, u8)>) {
+    // Channel 2 is alive on every line: a byte and its line step on the
+    // lines it writes, the line step alone on the others.
+    match line {
+        // 0: a byte and a step; 1: two bytes and a step; 2: the same.
+        0 => (
+            7,
+            vec![
+                (0, 0x05, 0x11),
+                (2, 0x10, 0xA1),
+                (3, 0x11, 0xA2),
+                (5, 0x06, 0x55),
+            ],
+        ),
+        // 0 counts; 1 counts out and reads its entry and its pointer.
+        1 => (5, vec![]),
+        // 0 counts out and reads; 1 writes, counts out, reads the end
+        // and, being indirect, the two bytes after it.
+        2 => (7, vec![(1, 0x10, 0xB1), (2, 0x11, 0xB2)]),
+        3 => (3, vec![(0, 0x05, 0x21)]),
+        4 => (3, vec![(0, 0x05, 0x22)]),
+        5 => (3, vec![(0, 0x05, 0x33)]),
+        127 => (2, vec![(0, 0x06, 0x56)]),
+        _ => (1, vec![]),
+    }
+}
+
+/// Two frames and the start of a third: the program's own frame, which
+/// began before `$420C` was written; a frame of HDMA; and enough of the
+/// next to see it begin again.
+fn hdma_body(design: &Design, dir: &Path) -> Result<(), String> {
+    hdma_run(design, dir, 2 * FRAME + 2 * LINE)
+}
+
+/// The first eight lines of the frame of HDMA, which is where most of
+/// what can go wrong shows.
+fn hdma_body_short(design: &Design, dir: &Path) -> Result<(), String> {
+    hdma_run(design, dir, FRAME + 8 * LINE)
+}
+
+fn hdma_run(design: &Design, dir: &Path, until: u64) -> Result<(), String> {
+    let whole = until >= 2 * FRAME + 2 * LINE;
+    let mut console = Console::boot(design, dir, &hdma_program(), 0, 0);
+    let hdma = console
+        .sim
+        .net("snes_far_side.u_main.u_cpu.dbg_hdma")
+        .ok_or("no dbg_hdma")?;
+    let mut busy: Vec<u64> = Vec::new();
+    while console.m < until {
+        let m = console.m;
+        if console.get(hdma) != 0 {
+            busy.push(m);
+        }
+        console.step();
+    }
+
+    // The first frame is not looked at. Line 0 had gone by when `$420C`
+    // was written, so the channels ran on the line counters and table
+    // addresses power-on leaves — `$FF`, whose repeat flag is set — and
+    // what they wrote is what that makes.
+    let writes: Vec<&BusB> = console
+        .bus_b
+        .iter()
+        .filter(|s| !s.dma && s.write && s.at >= FRAME)
+        .collect();
+
+    // The second frame, line by line.
+    let cycle_ends: Vec<u64> = console.cycles.iter().map(|c| c.end).collect();
+    let after = |m: u64| -> Result<u64, String> {
+        let i = cycle_ends.partition_point(|e| *e < m);
+        cycle_ends
+            .get(i)
+            .copied()
+            .ok_or_else(|| format!("no bus cycle ends after master clock {m}"))
+    };
+    let mut want: Vec<BusB> = Vec::new();
+    let mut want_busy = 0u64;
+    // Line 0's set-up, at H = 6: eighteen, and a step for each table
+    // byte read — one for a direct channel, three for an indirect one.
+    for frame in [1u64, 2] {
+        let asked = frame * FRAME + 24;
+        if asked + 200 > until {
+            continue;
+        }
+        let taken = after(asked + 1)?;
+        let steps = 5;
+        let resumed = after(taken + 1)?;
+        check_eq!(
+            resumed - taken,
+            18 + 8 * steps + 6,
+            "frame {frame}: master clocks from the cycle the set-up waited for to the next"
+        );
+        want_busy += 18 + 8 * steps;
+    }
+    for (frame, lines) in [(1u64, 0..262u64), (2, 0..2)] {
+        for line in lines {
+            let asked = frame * FRAME + line * LINE + 1112;
+            if asked + 200 > until {
+                continue;
+            }
+            let taken = after(asked + 1)?;
+            let resumed = after(taken + 1)?;
+            // The vertical blank: nothing, and the processor's cycles
+            // one after another.
+            if line >= VBLANK_LINE {
+                check_eq!(
+                    resumed - taken,
+                    6,
+                    "line {line}: a bus cycle in the vertical blank"
+                );
+                continue;
+            }
+            let (steps, bytes) = hdma_line(line);
+            check_eq!(
+                resumed - taken,
+                18 + 8 * steps + 6,
+                "frame {frame}, line {line}: master clocks the processor was stopped, and a cycle"
+            );
+            want_busy += 18 + 8 * steps;
+            for (step, reg, byte) in bytes {
+                want.push(BusB {
+                    at: taken + 18 + 8 * (step + 1),
+                    dma: false,
+                    write: true,
+                    addr: reg,
+                    data: byte,
+                });
+            }
+        }
+    }
+    let got: Vec<BusB> = writes.iter().map(|s| (*s).clone()).collect();
+    check_eq!(got.len(), want.len(), "bytes HDMA wrote: {got:?}");
+    for (g, w) in got.iter().zip(&want) {
+        check_eq!(g, w, "a byte HDMA wrote");
+    }
+
+    // Master clocks HDMA had the buses for. (In the first frame it ran
+    // too, on line counters nobody had set: that is not counted.)
+    let later = u64::try_from(busy.iter().filter(|m| **m >= FRAME).count()).expect("small");
+    check_eq!(
+        later,
+        want_busy,
+        "master clocks of HDMA from the second frame on"
+    );
+
+    if !whole {
+        return Ok(());
+    }
+    // Where it left the channels, in the third frame's second line:
+    // channel 0 two lines into its first entry, channel 1 waiting out
+    // its first, channel 2 one line into 127.
+    let cpu_mem = |console: &Console<'_>, name: &str, ch: u64| -> Result<u8, String> {
+        let handle = console
+            .sim
+            .memory(&format!("snes_far_side.u_main.u_cpu.{name}"))
+            .ok_or_else(|| format!("no memory {name}"))?;
+        let value = console
+            .sim
+            .get_mem(handle, ch)
+            .and_then(|v| v.to_u64())
+            .ok_or_else(|| format!("{name}[{ch}] is not a number"))?;
+        Ok(u8::try_from(value).expect("a byte"))
+    };
+    let word = |console: &Console<'_>, lo: &str, hi: &str, ch: u64| -> Result<u16, String> {
+        Ok(u16::from_le_bytes([
+            cpu_mem(console, lo, ch)?,
+            cpu_mem(console, hi, ch)?,
+        ]))
+    };
+    check_eq!(
+        cpu_mem(&console, "ntrl", 0)?,
+        0x01,
+        "channel 0's line counter"
+    );
+    check_eq!(
+        word(&console, "a2al", "a2ah", 0)?,
+        HDMA_T0 + 2,
+        "channel 0's table address"
+    );
+    check_eq!(
+        cpu_mem(&console, "ntrl", 1)?,
+        0x81,
+        "channel 1's line counter"
+    );
+    check_eq!(
+        word(&console, "a2al", "a2ah", 1)?,
+        HDMA_T1 + 6,
+        "channel 1's table address"
+    );
+    check_eq!(
+        word(&console, "dasl", "dash", 1)?,
+        HDMA_PB,
+        "channel 1's indirect address"
+    );
+    check_eq!(
+        cpu_mem(&console, "ntrl", 2)?,
+        0x7D,
+        "channel 2's line counter"
+    );
+    // The table's start is not touched.
+    check_eq!(
+        word(&console, "a1tl", "a1th", 1)?,
+        HDMA_T1,
+        "channel 1's A1T"
+    );
+    println!(
+        "{} bytes written by HDMA in a frame and two lines; {later} master clocks of it",
+        got.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn hdma_follows_its_tables_line_by_line_and_takes_the_documented_time() {
+    let Some(dir) = example() else { return };
+    let design = far_side_design(&dir, None);
+    hdma_body(&design, &dir).unwrap_or_else(|e| panic!("{e}"));
+}
+
+const HDMA_FAULTS: &[Fault] = &[
+    Fault {
+        what: "the repeat flag is ignored",
+        from: "h_do[hch]   <= ntrl_dec[7];",
+        to: "h_do[hch]   <= 1'b0;",
+    },
+    Fault {
+        what: "an indirect channel reads its data from the table",
+        from: "wire        h_x_ind  = (hst == H_XFER) & h_ind;",
+        to: "wire        h_x_ind  = 1'b0;",
+    },
+    Fault {
+        what: "a zero line counter does not finish a channel",
+        from: "h_term[hch] <= (dma_data == 8'h00);",
+        to: "h_term[hch] <= 1'b0;",
+    },
+    Fault {
+        what: "the overhead is sixteen master clocks",
+        from: "if (hcnt == 5'd17) hst <= H_PICK;",
+        to: "if (hcnt == 5'd15) hst <= H_PICK;",
+    },
+    Fault {
+        what: "the set-up leaves do-transfer clear",
+        from: "h_do[hch]   <= 1'b1;",
+        to: "h_do[hch]   <= (hst == H_LINE);",
+    },
+];
+
+/// The one fault that shows only in the vertical blank, 225 lines in.
+const HDMA_BLANK_FAULTS: &[Fault] = &[Fault {
+    what: "HDMA runs in the vertical blank",
+    from: "end else if (~vblank & (lx_now == 11'd1112) & (h_live != 8'h00)) begin",
+    to: "end else if ((lx_now == 11'd1112) & (h_live != 8'h00)) begin",
+}];
+
+#[test]
+fn the_hdma_test_catches_each_deliberate_fault() {
+    each_fault_is_caught(HDMA_FAULTS, hdma_body_short);
+    each_fault_is_caught(HDMA_BLANK_FAULTS, hdma_body);
+}
+
+// ---------------------------------------------------------------------------
 // Deliberate faults
 //
 // A test that passes proves nothing until it has been seen to fail. Each
@@ -1933,13 +2266,13 @@ const PAD_FAULTS: &[Fault] = &[
 const DMA_FAULTS: &[Fault] = &[
     Fault {
         what: "pattern 1 writes one address",
-        from: "3'd1:       b_off = {1'b0, dstep[0]};",
+        from: "3'd1:       b_off = {1'b0, bstep[0]};",
         to: "3'd1:       b_off = 2'd0;",
     },
     Fault {
         what: "pattern 3 alternates every byte",
-        from: "3'd3, 3'd7: b_off = {1'b0, dstep[1]};",
-        to: "3'd3, 3'd7: b_off = {1'b0, dstep[0]};",
+        from: "3'd3, 3'd7: b_off = {1'b0, bstep[1]};",
+        to: "3'd3, 3'd7: b_off = {1'b0, bstep[0]};",
     },
     Fault {
         what: "a transfer does not wait for a multiple of eight",
@@ -3028,7 +3361,7 @@ const WHOLE_FAULTS: &[(Fault, Body)] = &[
     (
         Fault {
             what: "pattern 1 writes one address",
-            from: "3'd1:       b_off = {1'b0, dstep[0]};",
+            from: "3'd1:       b_off = {1'b0, bstep[0]};",
             to: "3'd1:       b_off = 2'd0;",
         },
         picture_body,
@@ -3036,8 +3369,8 @@ const WHOLE_FAULTS: &[(Fault, Body)] = &[
     (
         Fault {
             what: "a transfer's last byte is not written",
-            from: "assign b_wr    = dma_run ? (d_dst & ~d_to_a) : (c_wr & c_b_sel);",
-            to: "assign b_wr    = dma_run ? (d_dst & ~d_to_a & ~d_last) : (c_wr & c_b_sel);",
+            from: ": dma_run ? (d_dst & ~d_to_a) : (c_wr & c_b_sel);",
+            to: ": dma_run ? (d_dst & ~d_to_a & ~d_last) : (c_wr & c_b_sel);",
         },
         picture_body,
     ),
