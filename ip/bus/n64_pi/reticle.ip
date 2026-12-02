@@ -1,0 +1,52 @@
+# n64_pi: the Nintendo 64's Parallel Interface. Its thirteen registers,
+# the processor's direct 32-bit access to the cartridge bus with the
+# latched write and the open bus, and the DMA between that bus and
+# RDRAM in blocks of up to 128 bytes — including what the n64brew wiki
+# records a console doing with a misaligned RDRAM address or an odd
+# length. The bus is a port of sixteen-bit transactions, not pins.
+# README.md says which behaviour is which sentence of the wiki, and what
+# was chosen where the wiki says nothing.
+name n64_pi
+version 0.1.0
+license MIT
+description "Nintendo 64 Parallel Interface: registers, direct access to the cartridge bus with its latched write and open-bus reads, and DMA to and from RDRAM in 128-byte blocks with the documented misaligned and odd-length cases"
+
+top n64_pi
+target xc7
+
+source rtl/n64_pi.v
+
+port clk in
+port rst_n in
+port reg_req in
+port reg_we in
+port reg_addr in 18
+port reg_wdata in 32
+port reg_ready out
+port reg_rdata out 32
+port irq out
+port io_req in
+port io_we in
+port io_addr in 30
+port io_wdata in 32
+port io_ready out
+port io_rdata out 32
+port cmd_valid out
+port cmd_ready in
+port cmd_we out
+port cmd_addr out 22
+port cmd_len out 4
+port wr_valid out
+port wr_ready in
+port wr_data out 18
+port wr_be out 2
+port rd_valid in
+port rd_data in 18
+port rd_last in
+port cart_req out
+port cart_we out
+port cart_addr out 31
+port cart_wdata out 16
+port cart_ready in
+port cart_none in
+port cart_rdata in 16

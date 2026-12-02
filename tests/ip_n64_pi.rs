@@ -1,0 +1,1009 @@
+//! `ip/bus/n64_pi`, the Nintendo 64's Parallel Interface, in simulation.
+//!
+//! The block is alone here, on the compiled simulator, between two
+//! models written in this file: an RDRAM that speaks `n64_rdram`'s port
+//! (and checks the port's rules: at most sixteen words, never across a
+//! 512-word row, data only after its command), and a cartridge bus
+//! whose every word is a function of its address, with a hole nothing
+//! answers. Both answer after a varying number of cycles, so nothing
+//! passes because a handshake happened to line up.
+//!
+//! | Test | What it proves |
+//! |------|----------------|
+//! | `dma_does_what_the_wiki_says_a_console_does` | the wiki's own worked examples of misaligned and odd transfers, each asserted as the number the wiki gives |
+//! | `dma_matches_the_reference_at_every_misalignment_and_length` | the RTL against a reference written from the same page, at four misalignments, every length to 140 and a spread beyond, and three distances from the end of an RDRAM page |
+//! | `a_dma_continues_where_the_last_one_ended` | a second length written with no addresses continues the first |
+//! | `dma_out_of_rdram_puts_the_words_on_the_bus` | RDRAM to the bus: the words written, in order, and the registers after |
+//! | `direct_access_reads_two_words_and_latches_a_write` | a read is two bus reads; a write releases the processor and is finished behind it; a read meanwhile returns the latch and a write is dropped |
+//! | `an_open_bus_returns_the_address` | a direct read of nothing, and a DMA from nothing with the page address renewed at each page |
+//! | `the_registers_hold_what_the_wiki_says_they_hold` | widths, the bit 0 that cannot be written, 7F from the lengths, the interrupt and its clear, stopping a DMA |
+//!
+//! **What these would and would not catch.** The directed test is the
+//! one with outside authority: its numbers are the wiki's sentences,
+//! which describe consoles. The sweep holds the RTL to a *reference
+//! written by the same reader from the same page*, so it catches the
+//! RTL departing from that reading — a wrong carry, a block boundary, a
+//! byte enable — and cannot catch the reading being wrong. The public
+//! hardware dumps that would (n64_pi_dma_test, which the wiki's page
+//! names) are not used: see the package's README, "Not verified".
+//! Nothing here times a transfer, because the block does not imitate
+//! the bus's timing.
+
+#![cfg(all(feature = "verilog", feature = "sim"))]
+
+mod n64_asm;
+mod n64_bench;
+mod sdram_model;
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::OnceLock;
+
+use reticle::ir::Design;
+use reticle::logic::Logic;
+use reticle::sim::NetHandle;
+use reticle::sim::compiled::{CompileOptions, CompiledSim};
+
+use n64_bench::cast;
+
+/// The low byte of a bus word: the byte at the higher address.
+fn lo(word: u16) -> u8 {
+    word.to_be_bytes()[1]
+}
+
+fn design() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| {
+        n64_bench::elaborate_top(&n64_bench::package("ip/bus/n64_pi"), "n64_pi", &[])
+    })
+}
+
+/// xorshift64, so a run repeats.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// What RDRAM holds where nothing was written: a function of the
+/// address, so a byte the DMA should not have touched is checked too.
+fn ram_initial(addr: u32) -> u8 {
+    (addr.wrapping_mul(0x9E37_79B1) >> 24) as u8
+}
+
+/// The cartridge: every word a function of its address.
+fn rom_word(addr: u32) -> u16 {
+    let x = (addr >> 1).wrapping_mul(0x0101_0125).wrapping_add(0x1357);
+    u16::try_from((x ^ (x >> 13)) & 0xFFFF).expect("sixteen bits")
+}
+
+/// Whether the bus has a device at `addr`: the ROM's range does, the
+/// save memory's does not.
+fn present(addr: u32) -> bool {
+    addr >> 28 == 1
+}
+
+struct Nets {
+    rst_n: NetHandle,
+    reg_req: NetHandle,
+    reg_we: NetHandle,
+    reg_addr: NetHandle,
+    reg_wdata: NetHandle,
+    reg_ready: NetHandle,
+    reg_rdata: NetHandle,
+    irq: NetHandle,
+    io_req: NetHandle,
+    io_we: NetHandle,
+    io_addr: NetHandle,
+    io_wdata: NetHandle,
+    io_ready: NetHandle,
+    io_rdata: NetHandle,
+    cmd_valid: NetHandle,
+    cmd_ready: NetHandle,
+    cmd_we: NetHandle,
+    cmd_addr: NetHandle,
+    cmd_len: NetHandle,
+    wr_valid: NetHandle,
+    wr_ready: NetHandle,
+    wr_data: NetHandle,
+    wr_be: NetHandle,
+    rd_valid: NetHandle,
+    rd_data: NetHandle,
+    rd_last: NetHandle,
+    cart_req: NetHandle,
+    cart_we: NetHandle,
+    cart_addr: NetHandle,
+    cart_wdata: NetHandle,
+    cart_ready: NetHandle,
+    cart_none: NetHandle,
+    cart_rdata: NetHandle,
+}
+
+/// What the RDRAM model is in the middle of.
+enum Ram {
+    Idle,
+    /// A command seen; `cmd_ready` rises after this many cycles.
+    Granting(u64),
+    /// `cmd_ready` is up this cycle.
+    Granted,
+    /// Write beats owed: the next word address and how many.
+    Writing(u32, u32),
+    /// Read words owed: the next word address and how many.
+    Reading(u32, u32),
+}
+
+struct Pi<'d> {
+    sim: CompiledSim<'d>,
+    n: Nets,
+    rng: Rng,
+    /// RDRAM by byte address; absent is `ram_initial`.
+    ram: BTreeMap<u32, u8>,
+    ram_state: Ram,
+    /// What the slave drives this cycle.
+    s_cmd_ready: bool,
+    s_wr_ready: bool,
+    s_rd: Option<(u16, bool)>,
+    s_cart: Option<(u16, bool)>,
+    /// Cycles until the bus answers the request in progress.
+    cart_wait: Option<u64>,
+    /// Every bus transaction, in order: (write, address, data).
+    bus: Vec<(bool, u32, u16)>,
+    /// Bursts on the RDRAM port: (write, word address, words).
+    bursts: Vec<(bool, u32, u32)>,
+    errors: Vec<String>,
+    cycle: u64,
+    /// Requests the processor has outstanding.
+    reg: Option<(bool, u32, u32)>,
+    io: Option<(bool, u32, u32)>,
+    reg_result: Option<u32>,
+    io_result: Option<u32>,
+    io_log: VecDeque<u64>,
+}
+
+impl<'d> Pi<'d> {
+    fn new(seed: u64) -> Pi<'d> {
+        let options = CompileOptions {
+            zero_init: true,
+            ..CompileOptions::default()
+        };
+        let sim = CompiledSim::new(design(), options).unwrap_or_else(|problems| {
+            let why: Vec<String> = problems.iter().map(ToString::to_string).collect();
+            panic!("n64_pi does not qualify:\n  {}", why.join("\n  "))
+        });
+        let net = |name: &str| {
+            let path = format!("{}.{name}", sim.top_name());
+            sim.net(&path).unwrap_or_else(|| panic!("no net `{path}`"))
+        };
+        let n = Nets {
+            rst_n: net("rst_n"),
+            reg_req: net("reg_req"),
+            reg_we: net("reg_we"),
+            reg_addr: net("reg_addr"),
+            reg_wdata: net("reg_wdata"),
+            reg_ready: net("reg_ready"),
+            reg_rdata: net("reg_rdata"),
+            irq: net("irq"),
+            io_req: net("io_req"),
+            io_we: net("io_we"),
+            io_addr: net("io_addr"),
+            io_wdata: net("io_wdata"),
+            io_ready: net("io_ready"),
+            io_rdata: net("io_rdata"),
+            cmd_valid: net("cmd_valid"),
+            cmd_ready: net("cmd_ready"),
+            cmd_we: net("cmd_we"),
+            cmd_addr: net("cmd_addr"),
+            cmd_len: net("cmd_len"),
+            wr_valid: net("wr_valid"),
+            wr_ready: net("wr_ready"),
+            wr_data: net("wr_data"),
+            wr_be: net("wr_be"),
+            rd_valid: net("rd_valid"),
+            rd_data: net("rd_data"),
+            rd_last: net("rd_last"),
+            cart_req: net("cart_req"),
+            cart_we: net("cart_we"),
+            cart_addr: net("cart_addr"),
+            cart_wdata: net("cart_wdata"),
+            cart_ready: net("cart_ready"),
+            cart_none: net("cart_none"),
+            cart_rdata: net("cart_rdata"),
+        };
+        let mut pi = Pi {
+            sim,
+            n,
+            rng: Rng(seed | 1),
+            ram: BTreeMap::new(),
+            ram_state: Ram::Idle,
+            s_cmd_ready: false,
+            s_wr_ready: false,
+            s_rd: None,
+            s_cart: None,
+            cart_wait: None,
+            bus: Vec::new(),
+            bursts: Vec::new(),
+            errors: Vec::new(),
+            cycle: 0,
+            reg: None,
+            io: None,
+            reg_result: None,
+            io_result: None,
+            io_log: VecDeque::new(),
+        };
+        pi.drive();
+        pi.set(pi.n.rst_n, 1, 0);
+        pi.sim.step();
+        pi.sim.step();
+        pi.set(pi.n.rst_n, 1, 1);
+        pi
+    }
+
+    fn set(&mut self, net: NetHandle, width: u32, value: u64) {
+        self.sim.set(net, Logic::from_u64(value, width));
+    }
+
+    fn get(&mut self, net: NetHandle) -> u64 {
+        let value = self.sim.get(net);
+        value
+            .to_u64()
+            .unwrap_or_else(|| panic!("{} holds x: {value}", self.sim.net_name(net)))
+    }
+
+    fn ram_byte(&self, addr: u32) -> u8 {
+        *self.ram.get(&addr).unwrap_or(&ram_initial(addr))
+    }
+
+    /// Puts this cycle's slave outputs and processor requests on the
+    /// block's inputs.
+    fn drive(&mut self) {
+        let n = &self.n;
+        let (reg_req, reg_we, reg_addr, reg_wdata) = match self.reg {
+            Some((we, addr, data)) => (1, u64::from(we), u64::from(addr >> 2), u64::from(data)),
+            None => (0, 0, 0, 0),
+        };
+        let (io_req, io_we, io_addr, io_wdata) = match self.io {
+            Some((we, addr, data)) => (1, u64::from(we), u64::from(addr >> 2), u64::from(data)),
+            None => (0, 0, 0, 0),
+        };
+        let (rd_valid, rd_data, rd_last) = match self.s_rd {
+            Some((data, last)) => (1, u64::from(data), u64::from(last)),
+            None => (0, 0x2_5A5A, 0),
+        };
+        let (cart_ready, cart_rdata, cart_none) = match self.s_cart {
+            Some((data, none)) => (1, u64::from(data), u64::from(none)),
+            None => (0, 0xA5A5, 0),
+        };
+        let sets = [
+            (n.reg_req, 1, reg_req),
+            (n.reg_we, 1, reg_we),
+            (n.reg_addr, 18, reg_addr & 0x3_FFFF),
+            (n.reg_wdata, 32, reg_wdata),
+            (n.io_req, 1, io_req),
+            (n.io_we, 1, io_we),
+            (n.io_addr, 30, io_addr),
+            (n.io_wdata, 32, io_wdata),
+            (n.cmd_ready, 1, u64::from(self.s_cmd_ready)),
+            (n.wr_ready, 1, u64::from(self.s_wr_ready)),
+            (n.rd_valid, 1, rd_valid),
+            (n.rd_data, 18, rd_data),
+            (n.rd_last, 1, rd_last),
+            (n.cart_ready, 1, cart_ready),
+            (n.cart_rdata, 16, cart_rdata),
+            (n.cart_none, 1, cart_none),
+        ];
+        for (net, width, value) in sets {
+            self.sim.set(net, Logic::from_u64(value, width));
+        }
+    }
+
+    /// One clock: what this cycle's handshakes are, the edge, and what
+    /// the slaves drive in the next.
+    fn clock(&mut self) {
+        let m = self.cycle;
+        // The processor's two ports.
+        if self.reg.is_some() && self.get(self.n.reg_ready) == 1 {
+            self.reg_result = Some(cast(self.get(self.n.reg_rdata)));
+            self.reg = None;
+        }
+        if self.io.is_some() && self.get(self.n.io_ready) == 1 {
+            self.io_result = Some(cast(self.get(self.n.io_rdata)));
+            self.io = None;
+            self.io_log.push_back(m);
+        }
+
+        // The RDRAM port.
+        let cmd_valid = self.get(self.n.cmd_valid) == 1;
+        let wr_valid = self.get(self.n.wr_valid) == 1;
+        if wr_valid && !matches!(self.ram_state, Ram::Writing(..)) && !cmd_valid {
+            self.errors
+                .push(format!("cycle {m}: write data with no write command taken"));
+        }
+        let mut next_cmd_ready = false;
+        let mut next_wr_ready = false;
+        let mut next_rd = None;
+        match self.ram_state {
+            Ram::Idle => {
+                if cmd_valid {
+                    self.ram_state = Ram::Granting(self.rng.below(3));
+                }
+            }
+            Ram::Granting(left) => {
+                if !cmd_valid {
+                    self.errors.push(format!(
+                        "cycle {m}: a command was withdrawn before it was taken"
+                    ));
+                    self.ram_state = Ram::Idle;
+                } else if left == 0 {
+                    next_cmd_ready = true;
+                    self.ram_state = Ram::Granted;
+                } else {
+                    self.ram_state = Ram::Granting(left - 1);
+                }
+            }
+            Ram::Granted => {
+                // `cmd_ready` is up now, and the block is still asking.
+                if cmd_valid {
+                    let we = self.get(self.n.cmd_we) == 1;
+                    let addr: u32 = cast(self.get(self.n.cmd_addr));
+                    let words = cast::<u32>(self.get(self.n.cmd_len)) + 1;
+                    if addr % 512 + words > 512 {
+                        self.errors.push(format!(
+                            "cycle {m}: a burst of {words} at word {addr:#x} crosses a row"
+                        ));
+                    }
+                    self.bursts.push((we, addr, words));
+                    self.ram_state = if we {
+                        Ram::Writing(addr, words)
+                    } else {
+                        Ram::Reading(addr, words)
+                    };
+                } else {
+                    self.errors.push(format!(
+                        "cycle {m}: a command was withdrawn as it was taken"
+                    ));
+                    self.ram_state = Ram::Idle;
+                }
+            }
+            Ram::Writing(addr, left) => {
+                if wr_valid && self.s_wr_ready {
+                    let data = self.get(self.n.wr_data);
+                    let be = self.get(self.n.wr_be);
+                    if data >> 16 != 0 {
+                        self.errors
+                            .push(format!("cycle {m}: the PI drove a ninth bit"));
+                    }
+                    if be & 2 != 0 {
+                        self.ram.insert(addr * 2, cast(data >> 8 & 0xFF));
+                    }
+                    if be & 1 != 0 {
+                        self.ram.insert(addr * 2 + 1, cast(data & 0xFF));
+                    }
+                    self.ram_state = if left == 1 {
+                        Ram::Idle
+                    } else {
+                        Ram::Writing(addr + 1, left - 1)
+                    };
+                }
+                if let Ram::Writing(..) = self.ram_state {
+                    next_wr_ready = self.rng.below(4) != 0;
+                }
+            }
+            Ram::Reading(addr, left) => {
+                // No ready on read data: a word whenever the model
+                // likes, as the SDRAM's come.
+                if self.rng.below(4) != 0 {
+                    let hi = self.ram_byte(addr * 2);
+                    let lo = self.ram_byte(addr * 2 + 1);
+                    next_rd = Some(((u16::from(hi) << 8) | u16::from(lo), left == 1));
+                    self.ram_state = if left == 1 {
+                        Ram::Idle
+                    } else {
+                        Ram::Reading(addr + 1, left - 1)
+                    };
+                }
+            }
+        }
+
+        // The bus.
+        let mut next_cart = None;
+        if self.s_cart.is_none() && self.get(self.n.cart_req) == 1 {
+            let wait = match self.cart_wait {
+                Some(w) => w,
+                None => self.rng.below(3),
+            };
+            if wait == 0 {
+                let addr = cast::<u32>(self.get(self.n.cart_addr)) << 1;
+                let we = self.get(self.n.cart_we) == 1;
+                let wdata: u16 = cast(self.get(self.n.cart_wdata));
+                self.bus.push((we, addr, if we { wdata } else { 0 }));
+                next_cart = Some((rom_word(addr), !present(addr)));
+                self.cart_wait = None;
+            } else {
+                self.cart_wait = Some(wait - 1);
+            }
+        }
+
+        self.sim.step();
+        self.cycle += 1;
+        self.s_cmd_ready = next_cmd_ready;
+        self.s_wr_ready = next_wr_ready;
+        self.s_rd = next_rd;
+        self.s_cart = next_cart;
+        self.drive();
+    }
+
+    fn write_reg(&mut self, offset: u32, value: u32) {
+        self.reg = Some((true, offset, value));
+        self.reg_result = None;
+        self.drive();
+        for _ in 0..20 {
+            self.clock();
+            if self.reg.is_none() {
+                return;
+            }
+        }
+        panic!("the register write at {offset:#x} was never answered");
+    }
+
+    fn read_reg(&mut self, offset: u32) -> u32 {
+        self.reg = Some((false, offset, 0));
+        self.reg_result = None;
+        self.drive();
+        for _ in 0..20 {
+            self.clock();
+            if let Some(value) = self.reg_result.take() {
+                return value;
+            }
+        }
+        panic!("the register read at {offset:#x} was never answered");
+    }
+
+    /// A direct access; returns what it read and the clocks it took.
+    fn direct(&mut self, we: bool, addr: u32, value: u32) -> (u32, u64) {
+        self.io = Some((we, addr, value));
+        self.io_result = None;
+        self.drive();
+        let start = self.cycle;
+        for _ in 0..200 {
+            self.clock();
+            if let Some(value) = self.io_result.take() {
+                return (value, self.cycle - start);
+            }
+        }
+        panic!("the direct access at {addr:#x} was never answered");
+    }
+
+    /// Runs until PI_STATUS says no DMA is busy.
+    fn wait_dma(&mut self) {
+        for _ in 0..200_000 {
+            if self.read_reg(STATUS) & 1 == 0 {
+                return;
+            }
+        }
+        panic!("the DMA never ended");
+    }
+
+    fn check(&self) {
+        assert!(
+            self.errors.is_empty(),
+            "the port's rules were broken:\n  {}",
+            self.errors.join("\n  ")
+        );
+    }
+}
+
+const DRAM_ADDR: u32 = 0x00;
+const CART_ADDR: u32 = 0x04;
+const RD_LEN: u32 = 0x08;
+const WR_LEN: u32 = 0x0C;
+const STATUS: u32 = 0x10;
+
+// ---------------------------------------------------------------------------
+// The reference: the wiki's "DMA Transfers" section, as a program
+// ---------------------------------------------------------------------------
+
+/// What a DMA from the bus into RDRAM leaves, by the n64brew wiki's
+/// Parallel Interface page: the bytes written, and the two address
+/// registers and PI_WR_LEN's readback afterwards.
+struct Outcome {
+    written: BTreeMap<u32, u8>,
+    dram: u32,
+    cart: u32,
+    readback: u32,
+}
+
+fn reference(dram0: u32, cart0: u32, len_reg: u32) -> Outcome {
+    let mut dram = dram0 & 0x00FF_FFFE;
+    let mut cart = cart0 & !1;
+    let mut left = len_reg + 1;
+    let mut written = BTreeMap::new();
+    let mut first = true;
+    let first_mis = dram & 7;
+    while left > 0 {
+        // "the misalignment is the value of the last 3 bits"; only the
+        // first block has one.
+        let mis = if first { dram & 7 } else { 0 };
+        // "the smallest between the remaining length, the end of the
+        // current RDRAM page, and 128 bytes"; in the first block the
+        // buffer is filled from the misalignment, which leaves it less.
+        let block = left.min(0x800 - (dram & 0x7FF)).min(128 - mis);
+        // "All PI accesses are always 16-bit long, so if the block size
+        // was odd ... one extra byte will be fetched".
+        let fetched = block.div_ceil(2) * 2;
+        let mut buffer = [0u8; 136];
+        for i in 0..fetched / 2 {
+            let word = rom_word(cart + 2 * i);
+            buffer[(mis + 2 * i) as usize] = (word >> 8) as u8;
+            buffer[(mis + 2 * i + 1) as usize] = lo(word);
+        }
+        let base = dram & !7;
+        let (from, to) = if first {
+            // Written to the byte; the end counted from index 0 of the
+            // buffer and not from the misalignment; and "if the first
+            // block reaches the end of the 128 byte buffer, the last 2
+            // bytes of the buffer are always written back in full".
+            let end = if mis + block == 127 { block + 1 } else { block };
+            (mis, end)
+        } else {
+            // "If an extra byte was fetched ... that byte is also
+            // written to RDRAM."
+            (0, fetched)
+        };
+        for i in from..to.max(from) {
+            let at = base + i;
+            if at < 0x0080_0000 {
+                written.insert(at, buffer[i as usize]);
+            }
+        }
+        dram = if first {
+            // "RDRAM address register is always rounded up to the next
+            // 8 byte alignment at the end of the first block."
+            base + (mis + block).div_ceil(8) * 8
+        } else {
+            dram + fetched
+        } & 0x00FF_FFFE;
+        cart = cart.wrapping_add(fetched);
+        left -= block;
+        first = false;
+    }
+    Outcome {
+        written,
+        dram,
+        cart,
+        // "fixed at 0x7F ... when the transfer was smaller than 8
+        // bytes ... the value is 0x7F minus the initial RDRAM
+        // misalignment."
+        readback: if len_reg + 1 < 8 {
+            0x7F - first_mis
+        } else {
+            0x7F
+        },
+    }
+}
+
+/// Runs one DMA into RDRAM and returns what was written (every byte
+/// that differs from what was there, and every byte written at all).
+fn run_dma(pi: &mut Pi<'_>, dram: u32, cart: u32, len_reg: u32) -> BTreeMap<u32, u8> {
+    pi.ram.clear();
+    pi.write_reg(DRAM_ADDR, dram);
+    pi.write_reg(CART_ADDR, cart);
+    pi.write_reg(WR_LEN, len_reg);
+    pi.wait_dma();
+    std::mem::take(&mut pi.ram)
+}
+
+fn compare(pi: &mut Pi<'_>, dram: u32, cart: u32, len_reg: u32) {
+    let got = run_dma(pi, dram, cart, len_reg);
+    let want = reference(dram, cart, len_reg);
+    let what = format!("RDRAM {dram:#x}, bus {cart:#x}, {} bytes", len_reg + 1);
+    if got != want.written {
+        let first = got
+            .keys()
+            .chain(want.written.keys())
+            .find(|k| got.get(k) != want.written.get(k))
+            .expect("they differ");
+        panic!(
+            "{what}: at {first:#x} the block wrote {:?} and the reference {:?} \
+             ({} bytes against {})",
+            got.get(first),
+            want.written.get(first),
+            got.len(),
+            want.written.len()
+        );
+    }
+    assert_eq!(
+        pi.read_reg(DRAM_ADDR),
+        want.dram,
+        "{what}: PI_DRAM_ADDR after"
+    );
+    assert_eq!(
+        pi.read_reg(CART_ADDR),
+        want.cart,
+        "{what}: PI_CART_ADDR after"
+    );
+    assert_eq!(
+        pi.read_reg(WR_LEN),
+        want.readback,
+        "{what}: PI_WR_LEN after"
+    );
+    assert_eq!(pi.read_reg(STATUS), 8, "{what}: PI_STATUS after");
+    pi.write_reg(STATUS, 2);
+    assert_eq!(pi.read_reg(STATUS), 0, "{what}: the interrupt cleared");
+}
+
+// ---------------------------------------------------------------------------
+// The tests
+// ---------------------------------------------------------------------------
+
+const ROM: u32 = 0x1004_0000;
+
+/// The offsets from `base` that a DMA wrote.
+fn offsets(written: &BTreeMap<u32, u8>, base: u32) -> Vec<u32> {
+    written.keys().map(|a| a - base).collect()
+}
+
+#[test]
+fn dma_does_what_the_wiki_says_a_console_does() {
+    let mut pi = Pi::new(1);
+    let base = 0x0002_0000;
+    let range = |from: u32, to: u32| (from..to).collect::<Vec<u32>>();
+
+    // "PI DMA transfer with misalignment 0 ... Odd lengths up to 125
+    // (included) work correctly".
+    for len in [1u32, 3, 77, 125] {
+        let w = run_dma(&mut pi, base, ROM, len - 1);
+        assert_eq!(offsets(&w, base), range(0, len), "{len} bytes, aligned");
+    }
+    // "odd transfers of exactly 127 bytes are rounded up to 128".
+    let w = run_dma(&mut pi, base, ROM, 126);
+    assert_eq!(offsets(&w, base), range(0, 128), "127 bytes, aligned");
+    // "Also odd transfers of 129 or more ... one more byte is
+    // transferred."
+    for len in [129u32, 131, 255, 257] {
+        let w = run_dma(&mut pi, base, ROM, len - 1);
+        assert_eq!(offsets(&w, base), range(0, len + 1), "{len} bytes, aligned");
+    }
+    // The data is the bus's, in order, big end first.
+    let w = run_dma(&mut pi, base, ROM, 299);
+    for i in 0..300u32 {
+        let word = rom_word(ROM + (i & !1));
+        let want = if i & 1 == 0 {
+            (word >> 8) as u8
+        } else {
+            lo(word)
+        };
+        assert_eq!(w.get(&(base + i)), Some(&want), "byte {i} of 300");
+    }
+
+    // "if misalignment is 6 and the length of 8 ... 8 bytes are fetched
+    // from the PI bus and put at index 6..13 in the internal buffer.
+    // Then ... only bytes 6..8 are written back": two bytes, the first
+    // two fetched; and the RI page's "NumBytes - Address[2:0]".
+    let w = run_dma(&mut pi, base + 6, ROM, 7);
+    assert_eq!(offsets(&w, base), vec![6, 7], "8 bytes at misalignment 6");
+    let first = rom_word(ROM);
+    assert_eq!(w[&(base + 6)], (first >> 8) as u8);
+    assert_eq!(w[&(base + 7)], lo(first));
+    // "RDRAM address register is always rounded up to the next 8 byte
+    // alignment at the end of the first block": 6 + 8 is 14, so 16.
+    assert_eq!(pi.read_reg(DRAM_ADDR), base + 16);
+    assert_eq!(pi.read_reg(CART_ADDR), ROM + 8);
+
+    // "if misalignment is 6 and the length is 1024 ... Block size is
+    // computed as 122 bytes ... only bytes 6..121 are written back ...
+    // There will be a hole in RDRAM as bytes 122..127 in the first
+    // block are never written back", and the second block "will behave
+    // correctly": it starts at 128 with the bus's byte 122.
+    let w = run_dma(&mut pi, base + 6, ROM, 1023);
+    let mut want = range(6, 122);
+    want.extend(range(128, 128 + 1024 - 122));
+    assert_eq!(offsets(&w, base), want, "1024 bytes at misalignment 6");
+    let word = rom_word(ROM + 122);
+    assert_eq!(
+        w[&(base + 128)],
+        (word >> 8) as u8,
+        "the second block's first byte"
+    );
+    // The first block's bytes sit at the misalignment: buffer index 6
+    // is the bus's byte 0.
+    assert_eq!(w[&(base + 6)], (rom_word(ROM) >> 8) as u8);
+
+    // "Odd lengths up to 119 (included) work correctly; odd transfers of
+    // exactly 121 bytes are rounded up to 122" at misalignment 6: the
+    // end is 119 and 122, both still counted from the buffer's start.
+    let w = run_dma(&mut pi, base + 6, ROM, 118);
+    assert_eq!(
+        offsets(&w, base),
+        range(6, 119),
+        "119 bytes at misalignment 6"
+    );
+    let w = run_dma(&mut pi, base + 6, ROM, 120);
+    assert_eq!(
+        offsets(&w, base),
+        range(6, 122),
+        "121 bytes at misalignment 6"
+    );
+
+    // "if the current RDRAM address ... is 0x147e0, the block size will
+    // be 0x20 because the RDRAM page ends at 0x147ff": the bus address
+    // has moved 0x20 when RDRAM's first burst is asked for.
+    pi.ram.clear();
+    pi.bursts.clear();
+    pi.write_reg(DRAM_ADDR, 0x0001_47E0);
+    pi.write_reg(CART_ADDR, ROM);
+    pi.write_reg(WR_LEN, 0xFF);
+    for _ in 0..10_000 {
+        if !pi.bursts.is_empty() {
+            break;
+        }
+        pi.clock();
+    }
+    assert_eq!(pi.bursts.first(), Some(&(true, 0x0001_47E0 / 2, 16)));
+    assert_eq!(
+        pi.read_reg(CART_ADDR),
+        ROM + 0x20,
+        "the first block is 0x20 bytes"
+    );
+    pi.wait_dma();
+    pi.write_reg(STATUS, 2);
+
+    // "Reading back PI_WR_LEN after a transfer ... 0x7F. The only
+    // exception ... the transfer was smaller than 8 bytes: ... if the
+    // RDRAM misalignment was 4, the value ... will be 0x7B."
+    run_dma(&mut pi, base, ROM, 99);
+    assert_eq!(pi.read_reg(WR_LEN), 0x7F);
+    run_dma(&mut pi, base + 4, ROM, 5);
+    assert_eq!(pi.read_reg(WR_LEN), 0x7B);
+    run_dma(&mut pi, base + 4, ROM, 7);
+    assert_eq!(pi.read_reg(WR_LEN), 0x7F);
+    assert_eq!(pi.read_reg(RD_LEN), 0x7F);
+    pi.check();
+}
+
+#[test]
+fn dma_matches_the_reference_at_every_misalignment_and_length() {
+    let mut pi = Pi::new(0x1234_5678);
+    let mut lengths: Vec<u32> = (1..=140).collect();
+    lengths.extend([
+        200, 249, 250, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 300, 383, 384, 511, 640,
+    ]);
+    let mut runs = 0;
+    // Far from the end of an RDRAM page, 0x20 from it, and 0x7E from it.
+    for page_left in [0x800u32, 0x20, 0x7E] {
+        for mis in [0u32, 2, 4, 6] {
+            let dram = 0x0003_0800 - page_left + mis;
+            for &len in &lengths {
+                compare(&mut pi, dram, ROM + 2 * (len & 7), len - 1);
+                runs += 1;
+            }
+        }
+    }
+    pi.check();
+    println!(
+        "{runs} transfers agreed with the reference in {} clocks",
+        pi.cycle
+    );
+}
+
+#[test]
+fn a_dma_continues_where_the_last_one_ended() {
+    // "it is possible to trigger a followup transfer ... by simply
+    // writing a new length": the registers hold where the first ended.
+    let mut pi = Pi::new(7);
+    let base = 0x0004_0000;
+    pi.write_reg(DRAM_ADDR, base);
+    pi.write_reg(CART_ADDR, ROM);
+    pi.write_reg(WR_LEN, 63);
+    pi.wait_dma();
+    pi.write_reg(WR_LEN, 63);
+    pi.wait_dma();
+    for i in 0..128u32 {
+        let word = rom_word(ROM + (i & !1));
+        let want = if i & 1 == 0 {
+            (word >> 8) as u8
+        } else {
+            lo(word)
+        };
+        assert_eq!(pi.ram.get(&(base + i)), Some(&want), "byte {i}");
+    }
+    assert_eq!(pi.ram.len(), 128);
+    assert_eq!(pi.read_reg(DRAM_ADDR), base + 128);
+    assert_eq!(pi.read_reg(CART_ADDR), ROM + 128);
+    pi.check();
+}
+
+#[test]
+fn dma_out_of_rdram_puts_the_words_on_the_bus() {
+    let mut pi = Pi::new(11);
+    let base = 0x0005_0010;
+    let dest = 0x0800_0100;
+    for len in [300u32, 7, 128, 129] {
+        pi.bus.clear();
+        pi.write_reg(DRAM_ADDR, base);
+        pi.write_reg(CART_ADDR, dest);
+        pi.write_reg(RD_LEN, len - 1);
+        pi.wait_dma();
+        let words = len.div_ceil(2);
+        assert_eq!(
+            pi.bus.len(),
+            words as usize,
+            "{len} bytes are {words} bus words"
+        );
+        for (i, &(we, addr, data)) in pi.bus.iter().enumerate() {
+            let i = u32::try_from(i).expect("small");
+            let want = (u16::from(ram_initial(base + 2 * i)) << 8)
+                | u16::from(ram_initial(base + 2 * i + 1));
+            assert!(we, "word {i} is a write");
+            assert_eq!(addr, dest + 2 * i, "word {i}'s address");
+            assert_eq!(data, want, "word {i} of {len} bytes");
+        }
+        assert_eq!(pi.read_reg(DRAM_ADDR), base + 2 * words);
+        assert_eq!(pi.read_reg(CART_ADDR), dest + 2 * words);
+        assert_eq!(pi.read_reg(STATUS), 8);
+        pi.write_reg(STATUS, 2);
+    }
+    assert!(pi.ram.is_empty(), "a DMA out of RDRAM wrote RDRAM");
+    pi.check();
+}
+
+#[test]
+fn direct_access_reads_two_words_and_latches_a_write() {
+    let mut pi = Pi::new(3);
+    // A read: two bus reads, the upper half first, and PI_CART_ADDR
+    // left "the first address after the last transferred word".
+    let addr = 0x1000_1234;
+    let (value, _) = pi.direct(false, addr, 0);
+    let want = (u32::from(rom_word(addr)) << 16) | u32::from(rom_word(addr + 2));
+    assert_eq!(value, want);
+    assert_eq!(pi.bus, vec![(false, addr, 0), (false, addr + 2, 0)]);
+    assert_eq!(pi.read_reg(CART_ADDR), addr + 4);
+
+    // A write: "cause the PI to latch the value internally, and release
+    // the VR4300 immediately", I/O busy until the two bus writes are
+    // done.
+    pi.bus.clear();
+    pi.cart_wait = Some(30);
+    let (_, took) = pi.direct(true, 0x13FF_0020, 0xCAFE_F00D);
+    assert!(took <= 2, "the write held the processor for {took} clocks");
+    assert_eq!(
+        pi.read_reg(STATUS) & 2,
+        2,
+        "I/O busy while the write is on its way"
+    );
+    assert!(pi.bus.is_empty(), "the bus was written before it answered");
+    // "reads (from any address) return the 32-bit value that is being
+    // written", and "further writes are ignored".
+    let (value, _) = pi.direct(false, 0x1000_0000, 0);
+    assert_eq!(value, 0xCAFE_F00D);
+    pi.direct(true, 0x13FF_0024, 0x1111_2222);
+    for _ in 0..200 {
+        if pi.read_reg(STATUS) & 2 == 0 {
+            break;
+        }
+    }
+    assert_eq!(pi.read_reg(STATUS), 0);
+    assert_eq!(
+        pi.bus,
+        vec![(true, 0x13FF_0020, 0xCAFE), (true, 0x13FF_0022, 0xF00D)],
+        "the first write went out, in two halves, and the second did not"
+    );
+    assert_eq!(pi.read_reg(CART_ADDR), 0x13FF_0024);
+    pi.check();
+}
+
+#[test]
+fn an_open_bus_returns_the_address() {
+    let mut pi = Pi::new(5);
+    // "a direct I/O 32-bit read from PI address 0x6666_DCBA will return
+    // the value 0xDCBA_DCBA" — the model has nothing outside 1xxx_xxxx.
+    // (The processor's bus gives a word-aligned address: DCB8.)
+    let (value, _) = pi.direct(false, 0x6666_DCB8, 0);
+    assert_eq!(value, 0xDCB8_DCB8);
+    let (value, _) = pi.direct(false, 0x0800_5678, 0);
+    assert_eq!(value, 0x5678_5678);
+
+    // "When reading unmapped areas via DMA ... the address returned is
+    // the address of the page being accessed ... repeated for all words
+    // read until page change." Pages of 16 bytes (PGS 2) in domain 2,
+    // from six bytes before a page boundary: three words of the start
+    // address, then each page's own.
+    pi.write_reg(0x2C, 2); // PI_BSD_DOM2_PGS
+    let base = 0x0006_0000;
+    let from = 0x0800_100A;
+    let w = run_dma(&mut pi, base, from, 37);
+    let mut want = Vec::new();
+    for i in 0..19u32 {
+        let addr = from + 2 * i;
+        let page = if addr < 0x0800_1010 { from } else { addr & !15 };
+        want.push(cast(u64::from(page >> 8 & 0xFF)));
+        want.push(cast(u64::from(page & 0xFF)));
+    }
+    let got: Vec<u8> = (0..38).map(|i| w[&(base + i)]).collect();
+    assert_eq!(got, want);
+    pi.check();
+}
+
+#[test]
+fn the_registers_hold_what_the_wiki_says_they_hold() {
+    let mut pi = Pi::new(9);
+    // Reset values.
+    for offset in (0x00..0x34).step_by(4) {
+        let want = if offset == RD_LEN || offset == WR_LEN {
+            0x7F
+        } else {
+            0
+        };
+        assert_eq!(pi.read_reg(offset), want, "register {offset:#x} at reset");
+    }
+    // Widths: bit 0 of both addresses "cannot be written and is fixed
+    // to zero"; PI_DRAM_ADDR is 24 bits.
+    pi.write_reg(DRAM_ADDR, 0xFFFF_FFFF);
+    assert_eq!(pi.read_reg(DRAM_ADDR), 0x00FF_FFFE);
+    pi.write_reg(CART_ADDR, 0xFFFF_FFFF);
+    assert_eq!(pi.read_reg(CART_ADDR), 0xFFFF_FFFE);
+    // LAT and PWD eight bits, PGS four, RLS two, in each domain.
+    for (offset, mask) in [
+        (0x14, 0xFF),
+        (0x18, 0xFF),
+        (0x1C, 0x0F),
+        (0x20, 0x03),
+        (0x24, 0xFF),
+        (0x28, 0xFF),
+        (0x2C, 0x0F),
+        (0x30, 0x03),
+    ] {
+        pi.write_reg(offset, 0xFFFF_FFFF);
+        assert_eq!(pi.read_reg(offset), mask, "register {offset:#x}");
+        pi.write_reg(offset, 0x5A5A_5A5A & mask);
+        assert_eq!(
+            pi.read_reg(offset),
+            0x5A5A_5A5A & mask,
+            "register {offset:#x}"
+        );
+    }
+    // The block is mirrored every 0x40 bytes.
+    assert_eq!(pi.read_reg(0x40 + 0x14), 0x5A);
+    assert_eq!(pi.read_reg(0xF_FFC0 + DRAM_ADDR), 0x00FF_FFFE);
+
+    // The interrupt rises when a DMA ends and `irq` is that bit.
+    pi.write_reg(DRAM_ADDR, 0x1000);
+    pi.write_reg(CART_ADDR, ROM);
+    assert_eq!(pi.get(pi.n.irq), 0);
+    pi.write_reg(WR_LEN, 15);
+    assert_eq!(pi.read_reg(STATUS) & 1, 1, "DMA busy");
+    pi.wait_dma();
+    assert_eq!(pi.read_reg(STATUS), 8);
+    assert_eq!(pi.get(pi.n.irq), 1);
+    pi.write_reg(STATUS, 2);
+    assert_eq!(pi.get(pi.n.irq), 0);
+
+    // "Reset DMA controller and stop any transfer being done": a long
+    // DMA stopped part way ends without an interrupt, having written
+    // some whole blocks and not all of them.
+    pi.ram.clear();
+    pi.write_reg(DRAM_ADDR, 0x2000);
+    pi.write_reg(CART_ADDR, ROM);
+    pi.write_reg(WR_LEN, 0xFFFF);
+    for _ in 0..3000 {
+        pi.clock();
+    }
+    pi.write_reg(STATUS, 1);
+    pi.wait_dma();
+    assert_eq!(pi.read_reg(STATUS), 0, "stopped, and no interrupt");
+    let wrote = pi.ram.len();
+    assert!(wrote > 0 && wrote < 0x10000, "{wrote} bytes were written");
+    assert_eq!(wrote % 128, 0, "it stopped between blocks");
+    let size = pi.ram.len();
+    for _ in 0..2000 {
+        pi.clock();
+    }
+    assert_eq!(pi.ram.len(), size, "it went on after being stopped");
+    pi.check();
+}
