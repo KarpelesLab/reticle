@@ -507,8 +507,61 @@ fn a_design_too_big_for_its_pins_neighbourhood_is_given_the_room() {
             "asked {again} time(s) before"
         );
     }
-    // A kind the region has none of is not looked for: the placer says so.
-    assert_eq!(fit(&[("no such kind", 3)]), None);
+    // A kind the region has none of is looked for where the region has not
+    // looked: it grows to a sort of tile it has no example of. (This line
+    // asserted `None` until 2026-12-03: such a kind was not looked for, and
+    // the placer refused a design the die could hold.)
+    let nowhere = [("no such kind".to_owned(), 3)];
+    let first = fit(&[("no such kind", 3)]).expect("there are tiles it has not seen");
+    assert_eq!(
+        (first.kind.as_str(), first.wanted, first.had),
+        ("no such kind", 3, 0)
+    );
+    assert!(first.region.area() > around.area(), "{:?}", first.region);
+    // And that ends: a kind no tile holds is given up on once every sort of
+    // tile is in the region, or the region is the die. The graph is the
+    // first one throughout, which has none of the kind whatever is loaded.
+    let (mut at, mut asked) = (first.region, 1);
+    while let Some(next) = db
+        .region_to_fit(&DiskFiles, at, &graph, &nowhere, asked)
+        .unwrap()
+    {
+        assert!(
+            next.region.area() > at.area(),
+            "{:?} from {at:?}",
+            next.region
+        );
+        at = next.region;
+        asked += 1;
+        assert!(asked < 16, "still growing at {at:?}");
+    }
+    eprintln!("a kind nothing holds: given up at {at:?} after {asked} region(s)");
+
+    // The case that is for: a strip of the die with `SLICEL`s only, and a
+    // design with a distributed RAM, whose sites are in a `SLICEM`.
+    let strip = GridRegion::new(130, 100, 132, 140);
+    let narrow = db
+        .load(&DiskFiles, &XrayOptions::new().with_region(strip))
+        .unwrap()
+        .arch
+        .build_graph();
+    assert!(sites_of(&narrow, "lut") > 0);
+    assert_eq!(sites_of(&narrow, "lutram"), 0, "the strip has a `SLICEM`");
+    let wider = db
+        .region_to_fit(&DiskFiles, strip, &narrow, &[("lutram".to_owned(), 4)], 0)
+        .unwrap()
+        .expect("a distributed RAM is looked for outside the strip");
+    let found = db
+        .load(&DiskFiles, &XrayOptions::new().with_region(wider.region))
+        .unwrap()
+        .arch
+        .build_graph();
+    eprintln!(
+        "for a distributed RAM: {:?}, {} `lutram` site(s)",
+        wider.region,
+        sites_of(&found, "lutram")
+    );
+    assert!(sites_of(&found, "lutram") >= 4);
 
     // More than the part has is the whole die, and the whole die is not
     // asked for more: whether a design fits that is the placer's to say.

@@ -2527,6 +2527,41 @@ impl XrayDatabase {
         Ok(reckoned.max(loaded))
     }
 
+    /// How many rings of tiles out from `region` the nearest tile lies whose
+    /// site types no tile inside `region` has, or `None` when the region has
+    /// an example of every sort of tile with sites that the die has.
+    fn nearest_unknown_sort(
+        &self,
+        files: &dyn FileProvider,
+        region: GridRegion,
+    ) -> Result<Option<u32>, XrayError> {
+        let shared_tiles = self.tiles_shared(files)?;
+        let tiles: &[XrayTile] = &shared_tiles;
+        let sort = |tile: &XrayTile| {
+            let mut types: Vec<String> = tile.sites.iter().map(|(_, t)| t.clone()).collect();
+            types.sort_unstable();
+            types
+        };
+        let known: HashSet<Vec<String>> = tiles
+            .iter()
+            .filter(|t| !t.sites.is_empty() && region.contains(t.grid_x, t.grid_y))
+            .map(sort)
+            .collect();
+        Ok(tiles
+            .iter()
+            .filter(|t| !t.sites.is_empty() && !region.contains(t.grid_x, t.grid_y))
+            .filter(|t| !known.contains(&sort(t)))
+            .map(|t| {
+                region
+                    .x0
+                    .saturating_sub(t.grid_x)
+                    .max(t.grid_x.saturating_sub(region.x1))
+                    .max(region.y0.saturating_sub(t.grid_y))
+                    .max(t.grid_y.saturating_sub(region.y1))
+            })
+            .min())
+    }
+
     /// Whether the fabric loaded over `region` is too small for a design
     /// that needs `needed` sites of each kind, and if it is, the region to
     /// load instead and the first kind it was short of.
@@ -2539,10 +2574,12 @@ impl XrayDatabase {
     /// region that holds the die's only one, and loading the die to have
     /// the placer say so of the same one site would cost 5 GiB for nothing.
     /// So a kind is grown for only when a tile like one that holds it here
-    /// lies outside the region. That leaves one case as it was: a kind the
-    /// region has **none** of is not looked for further out, and the placer
-    /// refuses the design as it did ("needs 4 `lutram` site(s) and the part
-    /// has 0"), whether or not the rest of the die has them. Otherwise a
+    /// lies outside the region. A kind the region has **none** of was not
+    /// looked for further out at first, and the placer refused the design
+    /// ("needs 4 `lutram` site(s) and the part has 0") whether or not the
+    /// rest of the die had them; now the region is grown to the nearest sort
+    /// of tile it has no example of, and asked again, until it has the kind
+    /// or an example of every sort the die has. Otherwise a
     /// region strictly larger than `region`, so that asking again after each
     /// load ends at the whole die. `graph` is the fabric loaded over `region`
     /// and `needed` is the netlist's own count against it
@@ -2591,7 +2628,33 @@ impl XrayDatabase {
             .map(|(_, short)| short)
             .collect();
         let Some(first) = to_be_had.first() else {
-            return Ok(None);
+            // Nothing it is short of is known to lie outside. For a kind the
+            // region has some of that is an answer: there is no more. For a
+            // kind it has **none** of it is not, while there is a sort of
+            // tile outside that the region has no example of: what such a
+            // tile holds is not known until one is loaded. So the nearest is
+            // loaded, sixteen rings at the least, and the question asked
+            // again of a region that knows more. When every sort of tile the
+            // die has is in the region, none of them holds the kind, and the
+            // placer's refusal is the right one.
+            let Some(absent) = short.iter().find(|(_, _, had)| *had == 0) else {
+                return Ok(None);
+            };
+            let Some(rings) = self.nearest_unknown_sort(files, region)? else {
+                return Ok(None);
+            };
+            let rings = rings.max(16);
+            return Ok(Some(RegionFit {
+                region: GridRegion {
+                    x0: region.x0.saturating_sub(rings),
+                    y0: region.y0.saturating_sub(rings),
+                    x1: region.x1.saturating_add(rings).min(die.x1),
+                    y1: region.y1.saturating_add(rings).min(die.y1),
+                },
+                kind: absent.0.clone(),
+                wanted: absent.1,
+                had: 0,
+            }));
         };
         let (kind, wanted_of_it, had) = (*first).clone();
         let wanted: Vec<(String, usize)> = to_be_had
