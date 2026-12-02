@@ -6898,6 +6898,37 @@ unless it says otherwise:
 `segbits_dsp_*.db`, `ppips_dsp_*.db` and `mask_dsp_*.db` are already in
 `src/bin/reticle/prjxray-db.manifest`; nothing needed fetching.
 
+### A register on one operand, timed as a register (2026-12-03)
+
+The timing model gave a `DSP48E1` one figure for its input registers, its
+operand's with fewer. With `BREG` 1 and `AREG` 0 (and no `M` or `P`
+register) that made a block with no input register: `B` passed whatever
+reached it on through the multiplier. The part has no such path; it ends
+at the `B` register and another starts there. `h264_residual` was
+reported 22.24 ns for one, and worked around it by resetting the register
+so that it stayed in the fabric.
+
+Under the fitted model each operand is now timed at its own register
+(`timing.rs`, `dsp_operand_registers`): the registered one ends paths at
+its setup (0.254 ns for `A`, 0.324 for `B`, grade 2) and launches `P`
+2.93 ns after the clock, and the other still goes through. The legacy
+model is as it was, because builds measured on a board were placed by it.
+
+*Run:* `testdata/fpga/dsp_one_operand_register_fpga.v`, the reproducer
+behind four pins, on the XC7A100T-FGG484 with `--timing-driven`, one
+seed. Before: routed estimate 8.29 ns, latest endpoint `dut.y[34]`, and no
+`B` pin among the endpoints. After: 7.36 ns, and the block's `B` pins are
+endpoints at 2.7 to 3.3 ns. Both bitstreams decoded whole, arcs the
+router's. They differ, since the placement is timing-driven.
+
+*Quoted, not checked:* the figures. Project X-Ray's database has no arc
+of a `DSP48E1` (each site pin is 0.001 ns and nothing joins two pins), and
+there was no Vivado to ask. The setups and the clock-to-`P` are the ones
+already fitted to Vivado's reports of blocks with both operands
+registered; that they hold with one registered is the cell's structure
+and has not been measured. `h264_recon` before its workaround was not
+rebuilt, so the 22.24 ns figure is not shown gone, only its cause.
+
 ## Carry chains on this fabric
 
 `examples/basys3/blink_carry.v` is `count <= count + 1` on 32 bits with

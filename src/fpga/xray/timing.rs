@@ -934,6 +934,84 @@ fn dsp_pin_delays(
     }
 }
 
+/// What one pin of a block does when its two operands have different numbers
+/// of registers, `registers` being (`AREG`, `BREG`) and `later` (`MREG`,
+/// `PREG`): `None` where the block's one shape ([`dsp_timing`]) already says
+/// it, which is every pin when the two are both registered or both not.
+///
+/// The block's shape is its operand's with fewer registers, so with `BREG` 1
+/// and `AREG` 0 it was a block with no input register: `B` a `Through` pin,
+/// and whatever reached `B` timed on through the multiplier to `P`. In the
+/// part that path ends at the `B` register, and another starts there.
+/// `h264_residual` was reported 22.24 ns for it (2026-12-02), and a register
+/// on `A` alone with an `M` register behind had `A` wait for the multiplier,
+/// 1.41 ns where its own register's setup is 0.254.
+///
+/// - The registered operand's bits end paths at their own register:
+///   [`Figures::dsp_setup_reg`] for `A`, [`Figures::dsp_setup_b`] for `B`.
+/// - The other operand's are as the shape has them: through to `P` with no
+///   `M` or `P` register, or ending at the first of those.
+/// - With neither `M` nor `P`, a `P` or `PCOUT` bit both follows the
+///   unregistered operand and is launched from the registered one's
+///   register, [`Figures::dsp_launch_a`] after the clock; the analysis takes
+///   the later (`PinDelays::launch`). So does a block in a chain of sums,
+///   whose outputs follow its `PCIN`.
+///
+/// **Quoted, not checked.** Project X-Ray's database has no arc of a
+/// `DSP48E1` (its `tile_type_DSP_L.json` gives each site pin 0.001 ns and
+/// nothing between pins), and no Vivado was at hand. The three figures are
+/// the ones this file already had from Vivado's timer on blocks whose
+/// operands are registered alike: each operand's setup at its own register,
+/// and one clock-to-`P` through the multiplier that [`DSP_LAUNCH_A`] records
+/// as the same from `A`'s register and from `B`'s. That they hold for a block
+/// with only one operand registered follows from the cell's structure as
+/// Xilinx draws it (UG479: `AREG` and `BREG` are separate registers in front
+/// of one multiplier) and **has not been measured on such a block**.
+fn dsp_operand_registers(
+    f: &Figures,
+    role: &str,
+    output: bool,
+    was: PinTiming,
+    registers: (i64, i64),
+    later: (i64, i64),
+) -> Option<(PinTiming, DspPin)> {
+    let (a, b) = (registers.0 > 0, registers.1 > 0);
+    if a == b {
+        return None;
+    }
+    let bit_of = |prefix: &str| {
+        role.strip_prefix(prefix)
+            .is_some_and(|bit| !bit.is_empty() && bit.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if !output {
+        let setup = if a && bit_of("a") {
+            f.dsp_setup_reg
+        } else if b && bit_of("b") {
+            f.dsp_setup_b
+        } else {
+            return None;
+        };
+        return Some((
+            PinTiming::End,
+            DspPin {
+                capture: Some(setup),
+                launch: None,
+            },
+        ));
+    }
+    let pcout = role.starts_with("pcout");
+    if later != (0, 0) || was != PinTiming::Through || !(pcout || bit_of("p")) {
+        return None;
+    }
+    Some((
+        PinTiming::Through,
+        DspPin {
+            capture: None,
+            launch: Some(f.dsp_launch_a + if pcout { f.dsp_pcout.0 } else { 0.0 }),
+        },
+    ))
+}
+
 /// Which outputs of a distributed RAM each of its addresses reaches, as
 /// [`PlaceTiming::reaches`] wants it: a write address only the port that
 /// reads at it (`SPO`, a `RAM32M`'s `DOD`), a read address only its own port.
@@ -1604,6 +1682,26 @@ pub fn place_timing(
                     if model == DelayModel::Vivado {
                         dsp_own[*pin] =
                             dsp_pin_delays(f, role, pins[*pin], &shape, input, param("PREG"));
+                    }
+                }
+                // Each operand at its own register. The block's one `input`
+                // above is its operand's with fewer, which is right where
+                // they are the same and wrong where they are not: with a
+                // register on `B` and none on `A` the block was timed as
+                // having none, `B` passing what reached it on through the
+                // multiplier. See `dsp_operand_registers`.
+                if model == DelayModel::Vivado && operand('a') && operand('b') {
+                    let registers = (param("AREG"), param("BREG"));
+                    let later = (param("MREG"), param("PREG"));
+                    for pin in &inst.pins {
+                        let role = netlist.pins[*pin].role.as_str();
+                        let output = netlist.pins[*pin].output;
+                        if let Some((timing, own)) =
+                            dsp_operand_registers(f, role, output, pins[*pin], registers, later)
+                        {
+                            pins[*pin] = timing;
+                            dsp_own[*pin] = own;
+                        }
                     }
                 }
                 if let Some(c) = clock {
@@ -3695,25 +3793,27 @@ mod tests {
         assert!(legacy.pin_delays.launch.iter().all(Option::is_none));
     }
 
-    /// **A block with a register on one operand and none on the other is
-    /// timed as having none — which is wrong, and this pins it until it is
-    /// fixed.** A `DSP48E1` with `BREG` 1 and `AREG`, `MREG`, `PREG` 0, a
-    /// flip-flop on each operand and one behind `P`: what the flow makes of
-    /// `testdata/fpga/dsp_one_operand_register.v`. In the part `B` ends at
-    /// the block's own register and `P` is launched from it; here the block
-    /// takes the registers of its operand with fewer (`place_timing`'s
-    /// `param("AREG").min(param("BREG"))`), so `B` is a `Through` pin with
-    /// no setup of its own, and whatever reaches `B` is timed on through
-    /// the multiplier: a path that does not exist. `h264_residual` was
-    /// reported 22.24 ns for one (ip/video/h264_recon/README.md).
+    /// A block with a register on one operand and none on the other: the
+    /// registered operand ends paths at its own register and starts them at
+    /// `P`, and the other goes through. A `DSP48E1` with `BREG` 1 and `AREG`,
+    /// `MREG`, `PREG` 0, a flip-flop on each operand and one behind `P`: what
+    /// the flow makes of `testdata/fpga/dsp_one_operand_register.v`.
     ///
-    /// **When the model is fixed this test fails, and should then be
-    /// rewritten to assert the right thing**: `B` an `End` pin at
-    /// [`Figures::dsp_setup_b`], `A` still `Through`, and `P` both
-    /// following `A` and launched from the `B` register. Would catch
-    /// nothing else; it is here so that the fault has a name and a place.
+    /// This test was `..._is_timed_as_having_none` and pinned the fault: the
+    /// block took the registers of its operand with fewer, so `B` was a
+    /// `Through` pin and what reached it was timed on through the multiplier,
+    /// 22.24 ns on `h264_residual` for a path the part does not have.
+    ///
+    /// Would catch: `B` passing paths on again, `A` made an endpoint, `P`
+    /// losing either its launch from the `B` register or its path from `A`,
+    /// the wrong operand's setup, and the mirror case (`AREG` alone). The
+    /// legacy model is pinned as it was, fault and all, because the builds
+    /// measured on a board were placed by it. Would not catch the figures
+    /// being wrong for such a block: they are the ones measured on blocks
+    /// with both operands registered, and nothing here has a Vivado report of
+    /// one with one (`dsp_operand_registers`).
     #[test]
-    fn a_block_with_one_operand_register_is_timed_as_having_none() {
+    fn a_block_with_one_operand_register_ends_and_starts_paths_there() {
         use crate::ir::{Attrs, Cell, CellKind, Name};
         let pin = |instance: usize, role: &str, output: bool, signal: usize| NetPin {
             instance,
@@ -3731,10 +3831,10 @@ mod tests {
             "t",
             crate::source::Span::new(file, 0, 0),
         ));
-        let mut cell = |name: &str, breg: Option<i64>| {
+        let mut cell = |name: &str, registers: Option<(i64, i64)>| {
             let mut params = Attrs::new();
-            if let Some(b) = breg {
-                params.set("AREG", 0i64);
+            if let Some((a, b)) = registers {
+                params.set("AREG", a);
                 params.set("BREG", b);
                 params.set("MREG", 0i64);
                 params.set("PREG", 0i64);
@@ -3750,7 +3850,9 @@ mod tests {
             })
         };
         let pad = cell("pad", None);
-        let dsp = cell("mul", Some(1));
+        let dsp = cell("mul", Some((0, 1)));
+        let mirrored = cell("mirrored", Some((1, 0)));
+        let both = cell("both", Some((1, 1)));
         let instance = |cell: CellId, name: &str, kind: &str, pins: Vec<usize>| Instance {
             cell,
             name: name.to_owned(),
@@ -3806,14 +3908,50 @@ mod tests {
         let constraints =
             Constraints::parse("create_clock -name c -period 10 clk\n", file, &mut diags);
         assert!(!diags.has_errors());
-        for model in [DelayModel::Vivado, DelayModel::Legacy] {
-            let t = place_timing(&design, top, &netlist, &constraints, model, SpeedGrade::Two).0;
-            assert_eq!(t.pins[8], PinTiming::Through, "A, which has no register");
-            // The fault: `B` has a register in the block and is not an
-            // endpoint, and `P` is not a start.
-            assert_eq!(t.pins[9], PinTiming::Through, "B, behind BREG 1");
-            assert_eq!(t.pins[10], PinTiming::Through, "P");
-        }
+        let timed = |netlist: &Netlist, model| {
+            place_timing(&design, top, netlist, &constraints, model, SpeedGrade::Two).0
+        };
+        let f = figures(DelayModel::Vivado, SpeedGrade::Two);
+        let t = timed(&netlist, DelayModel::Vivado);
+        assert_eq!(t.pins[8], PinTiming::Through, "A, which has no register");
+        assert_eq!(t.pin_delays.capture[8], None);
+        assert_eq!(t.pins[9], PinTiming::End, "B, behind BREG 1");
+        assert_eq!(
+            t.pin_delays.capture[9],
+            Some(f.dsp_setup_b + f.clock_margin)
+        );
+        // `P` follows `A` and is launched from the `B` register as well.
+        assert_eq!(t.pins[10], PinTiming::Through, "P");
+        assert_eq!(t.pin_delays.launch[10], Some(f.dsp_launch_a));
+
+        // The other way about: `A` at its own setup, `B` through.
+        let mut other = netlist.clone();
+        other.instances[4].cell = mirrored;
+        let t = timed(&other, DelayModel::Vivado);
+        assert_eq!(t.pins[8], PinTiming::End, "A, behind AREG 1");
+        assert_eq!(
+            t.pin_delays.capture[8],
+            Some(f.dsp_setup_reg + f.clock_margin)
+        );
+        assert_eq!(t.pins[9], PinTiming::Through, "B, which has no register");
+        assert_eq!(t.pin_delays.launch[10], Some(f.dsp_launch_a));
+
+        // Both registered is the block it always was: ends, and a start.
+        let mut alike = netlist.clone();
+        alike.instances[4].cell = both;
+        let t = timed(&alike, DelayModel::Vivado);
+        assert_eq!(
+            (t.pins[8], t.pins[9], t.pins[10]),
+            (PinTiming::End, PinTiming::End, PinTiming::Start)
+        );
+        assert_eq!(t.launch[4], f.dsp_launch_a);
+
+        // The legacy model, as it was.
+        let t = timed(&netlist, DelayModel::Legacy);
+        assert_eq!(
+            (t.pins[8], t.pins[9], t.pins[10]),
+            (PinTiming::Through, PinTiming::Through, PinTiming::Through)
+        );
     }
 
     /// **A distributed RAM's write address ends paths at its own bit's setup
