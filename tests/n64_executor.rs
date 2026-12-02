@@ -305,7 +305,7 @@ fn run_all(cases: &[Case]) -> u64 {
 }
 
 /// The transcription is the model, over everything the committed corpus
-/// does: 46 programs, the directed ones reaching the TLB, the three modes,
+/// does: 47 programs, the directed ones reaching the TLB, the three modes,
 /// every exception and the interrupt pins.
 ///
 /// What it does not catch: anything both got wrong, which is what
@@ -483,7 +483,7 @@ fn committed_cache_corpus() -> String {
 }
 
 /// The executor's caches are the model's, over the committed cache
-/// corpus: six directed programs and fourteen random ones, all running
+/// corpus: seven directed programs and fourteen random ones, all running
 /// out of the caches. Memory at the end is compared as it is — without
 /// what the data cache still holds — so a store that reached memory when
 /// it should not have, or did not when it should, is a difference.
@@ -1042,7 +1042,7 @@ fn systemtest_rom() -> Option<(Vec<u8>, bool)> {
 /// Why a test of the ROM's may fail here: what its name starts with, and
 /// what the executor lacks. A failure that fits none of these is a
 /// failure of this test.
-const EXCUSED: [(&str, &str); 2] = [
+const EXCUSED: [(&str, &str); 1] = [
     (
         "MI Repeat: ",
         "MI's repeat mode is stored and has no effect",

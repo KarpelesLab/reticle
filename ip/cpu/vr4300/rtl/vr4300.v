@@ -24,6 +24,10 @@
 //     4 clocks   a load or store of a doubleword (two bus transfers)
 //     +1         for an access through the TLB (and so +2 on a load or
 //                store whose instruction is itself fetched through it)
+//     +1         for the instruction after an exception is taken, an
+//                ERET, a likely branch that nullifies its slot, or a
+//                write to Status or Config: its segment was judged for
+//                another address or in another mode, and is judged again
 //     8 and 11   MULT / MULTU and DMULT / DMULTU
 //     35 and 67  DIV / DIVU and DDIV / DDIVU
 //
@@ -38,10 +42,12 @@
 //     MEM     the address EXEC computed is checked and translated and
 //             the first (or only) word transferred.
 //     MEM2    the second word of a doubleword.
-//     TLB     one cycle in which the TLB is searched for the address
-//             FETCH or MEM needs, or for TLBP. The answer is
-//             registered, so the 32 comparisons are a path of their
-//             own and not part of the fetch.
+//     TLB     one cycle in which the entry the TLB matched is read
+//             for the address FETCH or MEM needs, or TLBP is answered.
+//             The 32 comparisons were made, and registered, in the
+//             state before — the FETCH or MEM that found it needed
+//             them, the EXEC that decoded TLBP — so comparing and
+//             reading are two paths, and no clock more.
 //     MD      waiting for vr4300_muldiv.
 //
 //   The bus is one port for instructions and data, since they never
@@ -107,7 +113,7 @@
 //   returns the old value) and its cycle counts are absent; Count and
 //   Random see instructions, not the part's cycles. No bus error, no
 //   watchpoint exception (WatchLo and WatchHi are only registers), no
-//   reverse-endian mode (Status.RE is only a bit), no soft reset pin
+//   soft reset pin
 //   apart from NMI, no cold-reset sequencing.
 //
 //   The general registers are not cleared by reset, exactly as on the
@@ -846,7 +852,12 @@ module vr4300 #(
     wire e_ri    = d_ri | (d_wide & ~wide_ok);
     wire e_tr    = d_trap & cond;
     wire e_ov    = (d_ovf & ov32) | (d_ovf64 & ov64);
-    wire e_any   = d_cpu | e_ri | d_sys | d_brk | e_tr | e_ov;
+    // The four the decode alone knows, and the two that wait for the
+    // adder. An instruction that leaves EXEC for another state — a load,
+    // a store, a multiply, TLBP, anything of CP1 — is none that can trap
+    // or overflow, so what starts it does not wait for the adder either.
+    wire e_early = d_cpu | e_ri | d_sys | d_brk;
+    wire e_any   = e_early | e_tr | e_ov;
     wire e_fault = in_exec & e_any;
     wire [4:0] e_code = d_cpu ? X_CPU : e_ri ? X_RI : d_sys ? X_SYS
                       : d_brk ? X_BP  : e_tr ? X_TR : X_OV;
@@ -1028,18 +1039,19 @@ module vr4300 #(
     wire [63:0] hi;
     wire [63:0] lo;
     wire        exec_ok = in_exec & ~e_any;
+    wire        exec_go = in_exec & ~e_early;
 
     vr4300_muldiv u_md (
         .clk   (clk),
         .rst_n (rst_n),
-        .start (exec_ok & d_md),
+        .start (exec_go & d_md),
         .op    (fn[2:0]),
         .a     (a),
         .b     (b),
         .busy  (md_busy),
         .done  (md_done),
-        .wr_hi (exec_ok & d_mthi),
-        .wr_lo (exec_ok & d_mtlo),
+        .wr_hi (exec_go & d_mthi),
+        .wr_lo (exec_go & d_mtlo),
         .hi    (hi),
         .lo    (lo)
     );
@@ -1425,7 +1437,7 @@ module vr4300 #(
                 .ir       (ir),
                 .gpr      (b),
                 .fr       (st_fr),
-                .start    (exec_ok & d_fp),
+                .start    (exec_go & d_fp),
                 .done     (fp_done),
                 .fault    (fp_fault),
                 .ld_we    (commit_mem & m_fpld),

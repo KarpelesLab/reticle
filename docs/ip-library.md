@@ -33,7 +33,7 @@ ip/
     armv4t/   reticle.ip  README.md  rtl/armv4t.v
     mos6502/  reticle.ip  rtl/mos6502.v
     rv32i/    reticle.ip  rtl/rv32i.v
-    vr4300/   reticle.ip  README.md  rtl/vr4300_tlb.v
+    vr4300/   reticle.ip  README.md  rtl/vr4300_seg.v  rtl/vr4300_tlb.v
               rtl/vr4300_muldiv.v  rtl/vr4300_fpu.v  rtl/vr4300.v
     rv32imac/ reticle.ip  README.md  rtl/rv32imac_expand.v
               rtl/rv32imac_muldiv.v  rtl/rv32imac.v
@@ -189,7 +189,7 @@ It is distributed as part of the repository instead.
 | `chacha20` | `chacha20`, `chacha20_core`, `chacha20_qr` | RFC 8439 ChaCha20: the quarter round, the block function at one round per cycle (22 cycles a block), and the stream cipher over a 32-bit port, with a stop when the block counter runs out | — |
 | `inflate` | `inflate`, `inflate_window`, `inflate_adler` | RFC 1951 DEFLATE **decompressing**, with RFC 1950's zlib framing: all three block types, a 32 KiB sliding window in block RAM, a copy engine that stalls mid-match, and every malformed stream reported on a code | — |
 
-| `vr4300` | `vr4300`, `vr4300_tlb`, `vr4300_muldiv`, `vr4300_fpu` | the Nintendo 64's processor: MIPS III in 64 bits, big-endian, multi-cycle on one request/ready bus, with CP0, the 32-entry TLB, three privilege modes in 32-bit and 64-bit addressing, precise exceptions, the timer and five interrupts. **CP1 and the two caches are parameters, both off by default** (`FPU`, `CACHE`): without the first every CP1 instruction is Coprocessor Unusable, without the second every access is a bus transfer. Held instruction for instruction to `tools/vr4300_model.py`, which is held to 762 values measured on consoles and, through an executor that runs a test ROM, to that ROM | — |
+| `vr4300` | `vr4300`, `vr4300_seg`, `vr4300_tlb`, `vr4300_muldiv`, `vr4300_fpu` | the Nintendo 64's processor: MIPS III in 64 bits, big-endian, multi-cycle on one request/ready bus, with CP0, the 32-entry TLB, three privilege modes in 32-bit and 64-bit addressing, precise exceptions, the timer and five interrupts. **CP1 and the two caches are parameters, both off by default** (`FPU`, `CACHE`): without the first every CP1 instruction is Coprocessor Unusable, without the second every access is a bus transfer. Held instruction for instruction to `tools/vr4300_model.py`, which is held to 762 values measured on consoles and, through an executor that runs a test ROM, to that ROM | — |
 | `n64_rdp` | `n64_rdp` | the Nintendo 64's rasteriser, **first stage only**: the DP registers, the command list fetched from RDRAM, fill mode, and flat primitives in 1-cycle mode — edge walker, scissor, coverage, the colour combiner over its register inputs — written to 16- and 32-bit images with their ninth bits, in bursts. **No textures, shade, blending or Z yet** — the executor's RDP has them all now, and this has not followed. Held to the executor's RDP, whose edge walker, coverage, combiner and shade are held to 4 679 framebuffers dumped from a console | — |
 
 `vr4300` is the first package of a console that does not exist yet,

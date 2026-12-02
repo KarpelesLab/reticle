@@ -77,6 +77,10 @@ module vr4300_muldiv (
     reg [63:0] hi_r;        // product's upper part, or the remainder
     reg [63:0] lo_r;        // multiplier then product, or the quotient
     reg [63:0] divisor;     // its magnitude
+    // The multiplicand, kept from the start: `a` comes out of the
+    // register file through the instruction's decode, and with the
+    // multiplier's three products and two sums behind it that was 14 ns.
+    reg [63:0] mcand_r;
 
     assign hi   = hi_r;
     assign lo   = lo_r;
@@ -113,9 +117,9 @@ module vr4300_muldiv (
     // multiply a DSP block holds (24 by 8 at most), where one 64 by 8
     // would be built out of lookup tables.
     wire [7:0]  mbyte = lo_r[7:0];
-    wire [31:0] pp0 = mcand[23:0]  * mbyte;
-    wire [31:0] pp1 = mcand[47:24] * mbyte;
-    wire [23:0] pp2 = mcand[63:48] * mbyte;
+    wire [31:0] pp0 = mcand_r[23:0]  * mbyte;
+    wire [31:0] pp1 = mcand_r[47:24] * mbyte;
+    wire [23:0] pp2 = mcand_r[63:48] * mbyte;
     wire [71:0] partial = {40'd0, pp0} + {16'd0, pp1, 24'd0} + {pp2, 48'd0};
     wire [71:0] mul_sum = {8'd0, hi_r} + partial;
 
@@ -170,6 +174,7 @@ module vr4300_muldiv (
             hi_r    <= 64'd0;
             lo_r    <= 64'd0;
             divisor <= 64'd0;
+            mcand_r <= 64'd0;
         end else begin
             case (mode)
                 M_IDLE: begin
@@ -183,9 +188,10 @@ module vr4300_muldiv (
                             lo_r    <= op_dword ? dvd_mag : {dvd_mag[31:0], 32'd0};
                             divisor <= dvs_mag;
                         end else begin
-                            mode  <= M_MUL;
-                            count <= op_dword ? 7'd8 : 7'd5;
-                            lo_r  <= mplier;
+                            mode    <= M_MUL;
+                            count   <= op_dword ? 7'd8 : 7'd5;
+                            lo_r    <= mplier;
+                            mcand_r <= mcand;
                         end
                     end else begin
                         if (wr_hi) hi_r <= a;
