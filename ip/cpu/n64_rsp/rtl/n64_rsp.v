@@ -739,7 +739,11 @@ module n64_rsp (
     wire in_vec2 = (state == S_VEC2);
     wire in_rcp1 = (state == S_RCP1);
     wire in_rcp2 = (state == S_RCP2);
-    wire v_ph1   = in_vec2 | in_rcp2;       // the second four
+    // The second four: said by a register, since it chooses every
+    // lane's operands and decoding it from the state was four
+    // nanoseconds in front of the lanes' adders.
+    reg  ph1_r;
+    wire v_ph1   = ph1_r;
     wire v_act   = in_vec | in_rcp1 | v_ph1;
     wire vec_fin = v_ph1;
     wire [5:0] vfn = ir_r[5:0];
@@ -802,6 +806,8 @@ module n64_rsp (
         endcase
     end
 
+    // Kept from EXEC, so that the lanes' adders do not wait for it.
+    reg  [14:0]  v_ctl_r;
     wire [127:0] bc_vt;
     wire [63:0]  u_res;         // four lanes' results
     wire [3:0]   u_res_we;
@@ -831,7 +837,7 @@ module n64_rsp (
         for (g = 0; g < 4; g = g + 1) begin : g_u
             n64_rsp_lane u_lane (
                 .func   (vfn),
-                .ctl    (v_ctl),
+                .ctl    (v_ctl_r),
                 .e      (vee),
                 .vs_odd (ir_r[11]),
                 .vs     (v_ph1 ? vs_r[63 - 16 * g -: 16] : vs_r[127 - 16 * g -: 16]),
@@ -1160,6 +1166,8 @@ module n64_rsp (
             rp_done  <= 1'b0;
             rp_out   <= 32'd0;
             spread_r <= 1'b0;
+            ph1_r    <= 1'b0;
+            v_ctl_r  <= 15'd0;
             rp_mem   <= 1'b0;
             rp_imem  <= 1'b0;
             wq_sel   <= 2'd0;
@@ -1170,6 +1178,7 @@ module n64_rsp (
             // A request is seen once: not again in the cycle it is being
             // answered, nor in the one after, when the processor has not
             // yet taken it away.
+            ph1_r    <= in_vec | in_rcp1;
             rq       <= reg_req & ~rp_busy & ~rp_done;
             rq_we    <= reg_we;
             rq_addr  <= reg_addr;
@@ -1241,6 +1250,7 @@ module n64_rsp (
                 end
                 S_EXEC: begin
                     spread_r <= x_mem & m_vec & (mk == 5'd11);
+                    v_ctl_r  <= v_ctl;
                     m_a  <= m_a_n;
                     vs_r <= qa;
                     vt_r <= bc_vt;
