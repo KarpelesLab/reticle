@@ -926,12 +926,18 @@ module vr4300 #(
         st_dw  = b;
         st_be8 = 8'hFF;
         case (op)
+            // A byte or a halfword goes out as the register shifted into
+            // its place, with what was above it gone and zeros below —
+            // not the byte in every lane. A memory, which takes only the
+            // lanes enabled, cannot tell; what is on the bus besides
+            // memory takes the whole word, and the part's is this one
+            // (README.md, "The bus").
             6'd40: begin                                   // SB
-                st_w1  = {4{b[7:0]}};
+                st_w1  = b[31:0] << {~bo, 3'b000};
                 st_be1 = 4'b1000 >> bo;
             end
             6'd41: begin                                   // SH
-                st_w1  = {2{b[15:0]}};
+                st_w1  = bo[1] ? b[31:0] : {b[15:0], 16'd0};
                 st_be1 = bo[1] ? 4'b0011 : 4'b1100;
             end
             6'd42: begin                                   // SWL

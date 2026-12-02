@@ -567,7 +567,7 @@ impl Console {
 
     /// The interrupt pins as the processor sees them: MI's one line is
     /// `Cause.IP2` `[W: MIPS Interface]`.
-    fn irq(&self) -> u8 {
+    pub fn irq(&self) -> u8 {
         u8::from(self.mi_intr & self.mi_mask != 0)
     }
 
@@ -605,7 +605,7 @@ impl Console {
     /// One step of time: the processor has taken one, and the RSP takes
     /// one beside it. The two rates are not the console's; nothing is
     /// timed `[chosen]`.
-    fn tick(&mut self) {
+    pub fn tick(&mut self) {
         self.steps += 1;
         self.rsp_step();
         if self.steps >= self.next_line {
@@ -903,9 +903,7 @@ impl Machine {
     ///   initialisation this model has no RDRAM registers for
     ///   `[T: README]`.
     pub fn boot_ipl3(&mut self) {
-        for i in 0..0x400 {
-            self.bus.spmem[i] = self.bus.rom_word(4 * i as u32).unwrap_or(0);
-        }
+        self.boot_devices();
         self.cpu.status = 0x3400_0000;
         self.cpu.gpr[19] = 0;
         self.cpu.gpr[20] = 1;
@@ -913,11 +911,20 @@ impl Machine {
         self.cpu.gpr[22] = 0x3F;
         self.cpu.gpr[23] = 0;
         self.cpu.gpr[29] = 0xFFFF_FFFF_A400_1FF0;
+        self.cpu.jump(0xFFFF_FFFF_A400_0040);
+    }
+
+    /// The part of `boot_ipl3` that is not the processor's: the devices
+    /// as the PIF ROM leaves them. For a processor that is somebody
+    /// else's — the RTL — and gets its own registers some other way.
+    pub fn boot_devices(&mut self) {
+        for i in 0..0x400 {
+            self.bus.spmem[i] = self.bus.rom_word(4 * i as u32).unwrap_or(0);
+        }
         self.bus.pif_ram[0x26] = 0x3F;
         self.bus.pif_ram[0x27] = 0x3F;
         self.bus.vi[3] = 0x3FF;
         self.bus.ri[3] = 0x14;
-        self.cpu.jump(0xFFFF_FFFF_A400_0040);
     }
 
     /// The whole boot's effect for a ROM laid out the historical way, with

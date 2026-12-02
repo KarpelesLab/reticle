@@ -36,6 +36,7 @@
 //! | `the_caches_make_a_loop_faster` | a loop that is in the caches makes no bus transfer at all, counted |
 //! | `a_broken_core_does_not_pass` | nine deliberate faults, each in a behaviour a named case exists for, are each caught by that case |
 //! | `instructions_take_the_clocks_the_header_says` | the clocks each kind of instruction takes, counted |
+//! | `a_small_store_drives_the_register_shifted_into_place` | the whole bus word of a byte or halfword store, which devices that are not memories take |
 //! | `the_bus_says_what_an_access_is` | `bus_size` and `bus_lo` for each kind of access, read off the bus |
 //! | `count_follows_count_tick_when_it_is_not_counting_steps` | with `COUNT_ON_STEP` clear, Count is the number of ticks and IP7 rises on the tick that reaches Compare |
 //! | `the_committed_corpus_is_what_the_model_writes` | the corpus is byte for byte what the model generates now |
@@ -345,6 +346,8 @@ struct Core<'d> {
     /// The last transfer completed: its address, whether it wrote, and
     /// what `bus_size` and `bus_lo` said of it.
     last: (u32, bool, u64, u64),
+    /// The whole word the last write drove, whatever it enabled.
+    wrote: u32,
 }
 
 impl<'d> Core<'d> {
@@ -450,6 +453,7 @@ impl<'d> Core<'d> {
             run: None,
             in_runs: 0,
             last: (0, false, 0, 0),
+            wrote: 0,
         };
         core.set(core.count_tick, 1, 0);
         core.set(core.bus_ready, 1, 0);
@@ -548,6 +552,7 @@ impl<'d> Core<'d> {
                 if self.get(self.bus_we) == 1 {
                     let be = self.get(self.bus_be);
                     let data = word32(self.get(self.bus_wdata));
+                    self.wrote = data;
                     let mut word = held;
                     for lane in 0..4 {
                         if be >> lane & 1 == 1 {
@@ -1446,6 +1451,44 @@ fn instructions_take_the_clocks_the_header_says() {
             "{name} took {} clocks",
             core.clocks - before
         );
+    }
+}
+
+/// What a byte or a halfword store drives on the lanes it does not
+/// enable. A memory never looks, so no corpus can see it — every corpus
+/// passed with the byte in all four lanes. The console's SP memory, PIF
+/// RAM and cartridge bus take the whole word, and what the part drives
+/// there is the register shifted into place, zeros below it
+/// (n64-systemtest's `spmem: SB`, `SH`; README.md, "The bus").
+///
+/// This was found by running that ROM on the RTL in step with the
+/// executor (`tests/n64_rtl_lockstep.rs`), at its step 1 075 742, where
+/// a halfword stored to the cartridge bus came back as `0FFE0FFE` and
+/// not `0FFE0000`.
+#[test]
+fn a_small_store_drives_the_register_shifted_into_place() {
+    // (the instruction, the word on the bus)
+    let program: [(u32, Option<u32>, &str); 9] = [
+        (0x3C14_A000, None, "LUI"),
+        (0x3694_4000, None, "ORI"),
+        (0x3C03_1234, None, "LUI"),
+        (0x3463_5678, None, "ORI: 12345678"),
+        (0xA283_0000, Some(0x7800_0000), "SB at 0"),
+        (0xA283_0001, Some(0x5678_0000), "SB at 1"),
+        (0xA283_0003, Some(0x1234_5678), "SB at 3"),
+        (0xA683_0000, Some(0x5678_0000), "SH at 0"),
+        (0xA683_0002, Some(0x1234_5678), "SH at 2"),
+    ];
+    let mut image = BTreeMap::new();
+    for (i, (word, ..)) in program.iter().enumerate() {
+        image.insert(0x1FC0_0000 + 4 * u32::try_from(i).expect("fits"), *word);
+    }
+    let mut core = Core::new(core_design(), &image, Bus::Prompt);
+    for &(_, want, name) in &program {
+        assert!(!core.step().trap, "{name} trapped");
+        if let Some(want) = want {
+            assert_eq!(core.wrote, want, "{name}: {:08x}", core.wrote);
+        }
     }
 }
 
