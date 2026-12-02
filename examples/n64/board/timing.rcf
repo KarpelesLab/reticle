@@ -1,0 +1,14 @@
+# Four pins for `n64_timing`, the console behind a shift register, and
+# its clock: board-neutral, and nothing a board would use.
+#
+# The balls are four of bank 34 of the XC7A100T-FGG484 — the ones
+# `ip/cpu/vr4300/README.md` timed the processor on — and mean nothing:
+# the harness exists so that the flow can place, route and time the
+# console with no pinout deciding the answer. 16 ns is the console's
+# 62.5 MHz.
+set_io -io_standard LVCMOS33 clk R4
+set_io -io_standard LVCMOS33 rst_n T1
+set_io -io_standard LVCMOS33 din U2
+set_io -io_standard LVCMOS33 dout U3
+create_clock -name sys -period 16.0 clk
+clock_domain sys clk

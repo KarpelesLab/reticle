@@ -1,0 +1,41 @@
+# A Nintendo 64 compatible console, as far as it is built: the processor,
+# RDRAM on SDRAM, the MI, PI and RI, a cartridge whose ROM image lives in
+# the same SDRAM, and a boot stub written for this example.
+#
+# The processor is `vr4300`; the memory is `n64_rdram` on `sdram_burst`;
+# `n64_mi` and `n64_pi` are the two RCP blocks that exist. All five come
+# from the Reticle IP library in this repository's ip/ directory. The HDL
+# written for the project is the map and the clocks (`n64_core`), the
+# cartridge with its IS-Viewer (`n64_cart`), the reset vector
+# (`n64_boot`), the top that adds the SDRAM controller (`n64_console`)
+# and a harness that exists to be timed (`n64_timing`).
+#
+# No part of any commercial cartridge is here, nor the console's own boot
+# ROM, nor any cartridge's boot code: the program at the reset vector is
+# sw/boot.s, written for this example. See README.md and docs/n64.md.
+#
+# `top` below is `n64_console`, which is board-neutral: it has no pins.
+# `device` is the part it is meant for and measured on; there are no
+# `constraints` because there is no board here — the board top with a
+# display lives in another repository. board/timing.rcf goes with
+# `n64_timing` and README.md has the command.
+name n64
+top n64_console
+
+# The XC7A100T in FGG484, with a W9825G6KH beside it. README.md has the
+# numbers, including what is left of the part.
+device xc7a100t-fgg484
+
+source rtl/n64_cart.v
+source rtl/n64_boot.v
+source rtl/n64_core.v
+source rtl/n64_console.v
+source rtl/n64_timing.v
+
+library ../../ip
+
+depends vr4300 ^0.1.0
+depends sdram_burst ^1.0.0
+depends n64_rdram ^0.1.0
+depends n64_mi ^0.1.0
+depends n64_pi ^0.1.0

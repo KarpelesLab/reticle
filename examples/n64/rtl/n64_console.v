@@ -1,0 +1,149 @@
+// n64_console — the Nintendo 64 compatible console of this example,
+// board-neutral: `n64_core` and the SDRAM controller it sits on.
+//
+// What it does
+//   Wires `n64_core`'s three SDRAM client ports to `sdram_burst` and
+//   passes everything else through. There is no logic here. What the
+//   console is, its map and its one clock are `n64_core`'s header and
+//   README.md.
+//
+//   The SDRAM side is the controller's, as it hands it to a PHY: one
+//   cycle's command, address, mask and data, the output enable, DQ as
+//   sampled on each clock edge, and the input delay's tap. A board
+//   wraps these in its own I/O — `sdram_phy_xc7` on a 7-series part —
+//   or instantiates `n64_core` beside `sdram_burst_xc7`, which is the
+//   controller with those pins already on it.
+//
+//   The controller's parameters are for `clk` at 62.5 MHz: CLK_PS
+//   16000 and CAS latency 2. SDRAM_PHY_RD_LAT is the PHY's (8 for
+//   `sdram_phy_xc7`), SDRAM_CAL_EN whether the read capture is
+//   calibrated after power-up, as it must be on a board.
+//
+// What it does not do
+//   Have pins. The board top with a display is not in this repository.
+module n64_console #(
+    parameter BOOT_FILE        = "sw/boot.hex",
+    // 1: 8 MiB of RDRAM. 0: 4 MiB.
+    parameter EXPANSION        = 1,
+    // `clk`'s period, for the SDRAM's timings.
+    parameter CLK_PS           = 16000,
+    // Count advances COUNT_NUM times in COUNT_DEN cycles of `clk`.
+    parameter COUNT_NUM        = 3,
+    parameter COUNT_DEN        = 4,
+    // The SDRAM controller's: see ip/memory/sdram_burst/README.md.
+    parameter SDRAM_CAS        = 2,
+    parameter SDRAM_INIT_US    = 200,
+    parameter SDRAM_CAL_EN     = 1,
+    parameter SDRAM_PHY_RD_LAT = 8
+) (
+    input  wire        clk,
+    input  wire        rst_n,
+    // Low: the processor and the RCP are held in reset.
+    input  wire        run,
+
+    // What a console's PIF knows: 0 PAL, 1 NTSC, 2 MPAL; and the seed
+    // of the cartridge's CIC (3F for a 6102).
+    input  wire [1:0]  tv_type,
+    input  wire [7:0]  cic_seed,
+
+    // The SDRAM, as `sdram_burst` hands it to a PHY.
+    output wire        sdram_cke,
+    output wire        sdram_cs_n,
+    output wire        sdram_ras_n,
+    output wire        sdram_cas_n,
+    output wire        sdram_we_n,
+    output wire [1:0]  sdram_ba,
+    output wire [12:0] sdram_a,
+    output wire [1:0]  sdram_dqm,
+    output wire [15:0] sdram_dq_o,
+    output wire        sdram_dq_oe,
+    input  wire [15:0] dq_rise,
+    input  wire [15:0] dq_fall,
+    output wire [4:0]  dly_tap,
+    output wire        dly_ld,
+    output wire        sdram_ready,
+    output wire        sdram_cal_ok,
+
+    // The loader: one SDRAM word per handshake, `ld_valid` held until
+    // `ld_ready`. The address is the SDRAM's own.
+    input  wire        ld_valid,
+    output wire        ld_ready,
+    input  wire [23:0] ld_addr,
+    input  wire [15:0] ld_data,
+
+    // IS-Viewer's text.
+    output wire        text_valid,
+    output wire [7:0]  text_data,
+    input  wire        text_ready,
+
+    // The picture: not built, zero.
+    output wire        vid_valid,
+    output wire        vid_hsync,
+    output wire        vid_vsync,
+    output wire [7:0]  vid_r,
+    output wire [7:0]  vid_g,
+    output wire [7:0]  vid_b,
+
+    // The sound: not built, zero.
+    output wire        aud_valid,
+    output wire [15:0] aud_l,
+    output wire [15:0] aud_r,
+
+    // One controller: not built, not read.
+    input  wire        pad_present,
+    input  wire [15:0] pad_buttons,
+    input  wire [7:0]  pad_x,
+    input  wire [7:0]  pad_y
+);
+    wire [2:0]  s_cmd_valid, s_cmd_ready, s_cmd_we;
+    wire [71:0] s_cmd_addr;
+    wire [11:0] s_cmd_len;
+    wire [2:0]  s_wr_valid, s_wr_ready;
+    wire [47:0] s_wr_data;
+    wire [5:0]  s_wr_be;
+    wire [2:0]  s_rd_valid, s_rd_last;
+    wire [47:0] s_rd_data;
+
+    n64_core #(
+        .BOOT_FILE(BOOT_FILE), .EXPANSION(EXPANSION),
+        .COUNT_NUM(COUNT_NUM), .COUNT_DEN(COUNT_DEN)
+    ) core (
+        .clk(clk), .rst_n(rst_n), .run(run),
+        .tv_type(tv_type), .cic_seed(cic_seed),
+        .s_cmd_valid(s_cmd_valid), .s_cmd_ready(s_cmd_ready),
+        .s_cmd_we(s_cmd_we), .s_cmd_addr(s_cmd_addr), .s_cmd_len(s_cmd_len),
+        .s_wr_valid(s_wr_valid), .s_wr_ready(s_wr_ready),
+        .s_wr_data(s_wr_data), .s_wr_be(s_wr_be),
+        .s_rd_valid(s_rd_valid), .s_rd_data(s_rd_data), .s_rd_last(s_rd_last),
+        .ld_valid(ld_valid), .ld_ready(ld_ready),
+        .ld_addr(ld_addr), .ld_data(ld_data),
+        .text_valid(text_valid), .text_data(text_data), .text_ready(text_ready),
+        .vid_valid(vid_valid), .vid_hsync(vid_hsync), .vid_vsync(vid_vsync),
+        .vid_r(vid_r), .vid_g(vid_g), .vid_b(vid_b),
+        .aud_valid(aud_valid), .aud_l(aud_l), .aud_r(aud_r),
+        .pad_present(pad_present), .pad_buttons(pad_buttons),
+        .pad_x(pad_x), .pad_y(pad_y)
+    );
+
+    sdram_burst #(
+        .NPORTS(3), .PRIO(32'd0), .CLK_PS(CLK_PS), .CAS_LATENCY(SDRAM_CAS),
+        .T_INIT_US(SDRAM_INIT_US), .CAL_EN(SDRAM_CAL_EN),
+        .PHY_RD_LAT(SDRAM_PHY_RD_LAT)
+    ) sdram (
+        .clk(clk), .rst_n(rst_n),
+        .cmd_valid(s_cmd_valid), .cmd_ready(s_cmd_ready), .cmd_we(s_cmd_we),
+        .cmd_addr(s_cmd_addr), .cmd_len(s_cmd_len),
+        .wr_valid(s_wr_valid), .wr_ready(s_wr_ready),
+        .wr_data(s_wr_data), .wr_be(s_wr_be),
+        .rd_valid(s_rd_valid), .rd_data(s_rd_data), .rd_last(s_rd_last),
+        .init_done(sdram_ready), .cal_req(1'b0), .cal_busy(),
+        .cal_ok(sdram_cal_ok), .cal_tap(), .cal_edge(), .cal_lat(),
+        .sdram_cke(sdram_cke), .sdram_cs_n(sdram_cs_n),
+        .sdram_ras_n(sdram_ras_n), .sdram_cas_n(sdram_cas_n),
+        .sdram_we_n(sdram_we_n), .sdram_ba(sdram_ba), .sdram_a(sdram_a),
+        .sdram_dqm(sdram_dqm), .sdram_dq_o(sdram_dq_o),
+        .sdram_dq_oe(sdram_dq_oe),
+        .dq_rise(dq_rise), .dq_fall(dq_fall),
+        .dly_tap(dly_tap), .dly_ld(dly_ld)
+    );
+endmodule
