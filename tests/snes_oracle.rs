@@ -891,3 +891,172 @@ fn leaving_out_idle_operations_changes_nothing_on_the_console() {
         "nothing much was left out: {ran} run, {skipped} skipped"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Peter Lemon's CPUTest ROMs
+// ---------------------------------------------------------------------------
+
+/// The commit of <https://github.com/PeterLemon/SNES> that
+/// `tools/snes_lemon_fetch.sh` fetches. **The repository has no licence**:
+/// by the owner's decision (`docs/snes.md` section 9.6) these are fetched
+/// and run and nothing of them is committed.
+const LEMON_COMMIT: &str = "350b394e86ec5d62f600b5cbf64cdce3721bb6ef";
+
+/// The directory holding `CPUTest`, or `None` having said what is missing.
+fn lemon() -> Option<PathBuf> {
+    let probe = "CPUTest/CPU/ADC/CPUADC.sfc";
+    let dir = match std::env::var("RETICLE_LEMON_SNES") {
+        Ok(root) => PathBuf::from(root),
+        Err(_) => {
+            let home = std::env::var("XDG_CACHE_HOME")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .or_else(|| std::env::var("HOME").ok().map(|h| format!("{h}/.cache")))?;
+            PathBuf::from(home)
+                .join("reticle/peterlemon-snes")
+                .join(LEMON_COMMIT)
+        }
+    };
+    if dir.join(probe).is_file() {
+        Some(dir)
+    } else {
+        eprintln!(
+            "skipped: needs Peter Lemon's CPUTest ROMs (no licence: fetch and run only); \
+             run tools/snes_lemon_fetch.sh or set RETICLE_LEMON_SNES"
+        );
+        None
+    }
+}
+
+/// What one of these ROMs came to.
+struct LemonRun {
+    /// Results the ROM marked PASS, counted as they appeared.
+    passes: usize,
+    failed: bool,
+    /// It reached its last instruction, a jump to itself.
+    ended: bool,
+    clocks: u64,
+}
+
+/// Where in a tile map of 1 024 characters `word` is written.
+fn find_text(map: &[u8], word: &[u8]) -> Vec<usize> {
+    map.windows(word.len())
+        .enumerate()
+        .filter(|(_, w)| *w == word)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Whether `pc` is in a `jmp` to itself in a 32 KiB LoROM image.
+fn at_self_jump(rom: &[u8], pc: u32) -> bool {
+    (0..4u32).any(|back| {
+        let at = usize::try_from(pc.wrapping_sub(back) & 0x7FFF).expect("fifteen bits");
+        at + 2 < rom.len()
+            && rom[at] == 0x4C
+            && (usize::from(rom[at + 1]) | (usize::from(rom[at + 2]) << 8)) & 0x7FFF == at
+    })
+}
+
+/// Runs one ROM. Each prints a table, a page at a time, with `PASS` or
+/// `FAIL` beside every result, in a tile map at word `$7C00` of video
+/// RAM; after a `FAIL` it stops where it is, and after the last `PASS`
+/// it sits on `Loop: jmp Loop`. So: no `FAIL` on the screen, and the
+/// processor on a jump to itself.
+fn run_lemon(design: &Design, dir: &Path, rom: &[u8], limit: u64) -> LemonRun {
+    let mut console = Console::boot(design, dir, rom);
+    let mut shown: Vec<usize> = Vec::new();
+    let mut run = LemonRun {
+        passes: 0,
+        failed: false,
+        ended: false,
+        clocks: 0,
+    };
+    let mut on_jump = 0;
+    while console.clocks < limit {
+        console.run(50_000);
+        let map: Vec<u8> = (0..0x400)
+            .map(|i| console.byte(console.vram_lo, 0x7C00 + i))
+            .collect();
+        let now = find_text(&map, b"PASS");
+        run.passes += now.iter().filter(|p| !shown.contains(p)).count();
+        shown = now;
+        if !find_text(&map, b"FAIL").is_empty() {
+            run.failed = true;
+            break;
+        }
+        on_jump = if at_self_jump(rom, console.pc()) {
+            on_jump + 1
+        } else {
+            0
+        };
+        if on_jump >= 4 {
+            run.ended = true;
+            break;
+        }
+    }
+    run.clocks = console.clocks;
+    run
+}
+
+/// Every ROM of `CPUTest/CPU` and `CPUTest/SPC700`, or those whose names
+/// `RETICLE_LEMON_ONLY` lists (`CPUADC,SPC700INC`). The SPC700 ones
+/// upload a program to the sound module with their own uploader — the
+/// second main processor not written here to drive the loader.
+///
+/// The count of `PASS` is taken by looking at the screen every 50 000
+/// clocks and is printed beside the number the ROM's source has; a page
+/// cleared between two looks would be undercounted, so the count is
+/// reported and the verdict is the other two things.
+#[test]
+#[ignore = "needs Peter Lemon's CPUTest ROMs; up to fifty frames of the whole console each"]
+fn lemon_cputest_roms_mark_every_result_pass() {
+    let Some(dir) = example() else { return };
+    let Some(root) = lemon() else { return };
+    let only: Option<Vec<String>> = std::env::var("RETICLE_LEMON_ONLY")
+        .ok()
+        .map(|v| v.split(',').map(|s| s.trim().to_owned()).collect());
+    let limit = budget("RETICLE_SNES_ORACLE_CLOCKS", 150_000_000);
+    let design = console_design(&dir, 32768);
+    let mut names = Vec::new();
+    for group in ["CPU", "SPC700"] {
+        let mut tests: Vec<String> = fs::read_dir(root.join("CPUTest").join(group))
+            .expect("the fetched directory")
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .collect();
+        tests.sort();
+        for t in tests {
+            let name = format!("{group}{t}");
+            if only.as_ref().is_none_or(|o| o.contains(&name)) {
+                names.push((format!("CPUTest/{group}/{t}/{name}"), name));
+            }
+        }
+    }
+    let mut bad = Vec::new();
+    for (path, name) in &names {
+        let Ok(rom) = fs::read(root.join(format!("{path}.sfc"))) else {
+            continue;
+        };
+        let source = fs::read_to_string(root.join(format!("{path}.asm"))).unwrap_or_default();
+        let expected = source.matches("PrintText(Pass").count();
+        let started = std::time::Instant::now();
+        let run = run_lemon(&design, &dir, &rom, limit);
+        println!(
+            "{name}: {}; {} PASS seen of {expected} in the source; {} clocks, {} s",
+            if run.failed {
+                "FAIL on the screen"
+            } else if run.ended {
+                "ran to its end with no FAIL"
+            } else {
+                "did not reach its end"
+            },
+            run.passes,
+            run.clocks,
+            started.elapsed().as_secs()
+        );
+        if run.failed || !run.ended || run.passes == 0 {
+            bad.push(name.clone());
+        }
+    }
+    assert!(!names.is_empty(), "no ROM was chosen");
+    assert!(bad.is_empty(), "these did not pass: {bad:?}");
+}
