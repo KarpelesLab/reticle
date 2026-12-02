@@ -50,7 +50,7 @@
 //! card is in, a wrong address for either capacity, a byte lost or
 //! repeated under back-pressure, a wait that never ends, and an error
 //! that is not reported or that leaves the host unable to read again.
-//! `a_deliberate_fault_is_caught` breaks the host five ways and asserts
+//! `a_deliberate_fault_is_caught` breaks the host seven ways and asserts
 //! each is noticed. They would not catch anything analogue -- the sample
 //! point is a cycle here and a setup and hold time on a board -- nor a
 //! misreading the model shares with the host, nor a card that departs

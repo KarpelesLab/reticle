@@ -49,6 +49,8 @@ ip/
     fifo_sync/      reticle.ip  rtl/fifo_sync.v
     hyperram_ctrl/  reticle.ip  rtl/hyperram_ctrl.v
     ram_wrapper/    reticle.ip  rtl/ram_sp.v  rtl/ram_sdp.v
+    sd_host/        reticle.ip  README.md  rtl/sd_host.v
+                    rtl/sd_extent_reader.v
     sdram_burst/    reticle.ip  README.md  rtl/sdram_burst.v  rtl/frame_addr.v
                     rtl/sdram_phy_xc7.v  rtl/sdram_burst_xc7.v
     sdram_ctrl/     reticle.ip  rtl/sdram_ctrl.v
@@ -152,6 +154,7 @@ It is distributed as part of the repository instead.
 | `spiflash_xip` | `spiflash_xip` | execute-in-place SPI flash reader, read only and cache-less | — |
 | `sdram_ctrl` | `sdram_ctrl` | SDR SDRAM controller for x16 parts: power-up sequence, refresh, open rows per bank, datasheet timings in nanoseconds | — |
 | `sdram_burst` | `sdram_burst`, `sdram_burst_xc7`, `sdram_phy_xc7`, `frame_addr` | burst SDR SDRAM controller for the W9825G6KH: full-page bursts of 1 to 16 words, rows prepared during transfers, arbitrated client ports, calibrated read capture on 7-series pins, and the decoder's tiled frame layout; `ip/memory/sdram_burst/README.md` | — |
+| `sd_host` | `sd_host`, `sd_extent_reader` | SD card host on the four-bit SD bus, **read only**: identification at 400 kHz (CMD0, CMD8, ACMD41 with HCS, CMD2, CMD3, CMD7, ACMD6, CMD16), standard and high capacity addressing, default speed and an optional CMD6 switch to high speed, CMD17 and CMD18 + CMD12 as a byte stream whose back-pressure stops the card clock, CRC7 and CRC16 on every line checked, every wait bounded and every failure a code; and a byte-addressed reader with a block cache that is `mp4_demux`'s read port for a file in one piece. Simulated against a card model by the same author; no card tried; `ip/memory/sd_host/README.md` | — |
 | `hyperram_ctrl` | `hyperram_ctrl` | HyperBus controller: command-address, fixed or variable latency, DDR data and RWDS, register access | — |
 | `dvi_tx` | `dvi_tx`, `tmds_encoder`, `video_timing` | DVI output: 640x480, 800x600 and 1280x720 timings, TMDS 8b/10b with DC balance, 10:1 serialisation through DDR outputs | — |
 | `dvi_tx_pll` | `dvi_tx_pll` | `dvi_tx` with its five-times clock from the device's PLL | `dvi_tx` |
@@ -3116,9 +3119,13 @@ exactly what this table is for.
 | `sdram_ctrl` | `sdram_ctrl` | CLK_MHZ=50, CAS_LATENCY=2 | LUT6 | 36 x dff, 341 x lut | 6 |
 | `sdram_ctrl` | `sdram_ctrl` | CLK_MHZ=50, CAS_LATENCY=2 | iCE40 HX1K | 24 x SB_CARRY, 180 x SB_DFFER, 3 x SB_DFFR, 36 x SB_DFFS, 1 x SB_GB, 121 x SB_IO, 413 x SB_LUT4 | 7 |
 | `sdram_ctrl` | `sdram_ctrl` | CLK_MHZ=50, CAS_LATENCY=2 | ECP5 45F | 16 x CCU2C, 1 x DCCA, 412 x LUT4, 1 x ODDRX1F, 219 x TRELLIS_FF, 121 x TRELLIS_IO | 7 |
+| `sd_host` | `sd_host`, `sd_extent_reader` | SD card host on the four-bit SD bus, **read only**: identification at 400 kHz (CMD0, CMD8, ACMD41 with HCS, CMD2, CMD3, CMD7, ACMD6, CMD16), standard and high capacity addressing, default speed and an optional CMD6 switch to high speed, CMD17 and CMD18 + CMD12 as a byte stream whose back-pressure stops the card clock, CRC7 and CRC16 on every line checked, every wait bounded and every failure a code; and a byte-addressed reader with a block cache that is `mp4_demux`'s read port for a file in one piece. Simulated against a card model by the same author; no card tried; `ip/memory/sd_host/README.md` | — |
 | `hyperram_ctrl` | `hyperram_ctrl` | ADDR_WIDTH=22, CK_DELAY=100 | LUT4 | 26 x dff, 213 x lut | 6 |
+| `sd_host` | `sd_host`, `sd_extent_reader` | SD card host on the four-bit SD bus, **read only**: identification at 400 kHz (CMD0, CMD8, ACMD41 with HCS, CMD2, CMD3, CMD7, ACMD6, CMD16), standard and high capacity addressing, default speed and an optional CMD6 switch to high speed, CMD17 and CMD18 + CMD12 as a byte stream whose back-pressure stops the card clock, CRC7 and CRC16 on every line checked, every wait bounded and every failure a code; and a byte-addressed reader with a block cache that is `mp4_demux`'s read port for a file in one piece. Simulated against a card model by the same author; no card tried; `ip/memory/sd_host/README.md` | — |
 | `hyperram_ctrl` | `hyperram_ctrl` | ADDR_WIDTH=22, CK_DELAY=100 | LUT6 | 26 x dff, 185 x lut | 5 |
+| `sd_host` | `sd_host`, `sd_extent_reader` | SD card host on the four-bit SD bus, **read only**: identification at 400 kHz (CMD0, CMD8, ACMD41 with HCS, CMD2, CMD3, CMD7, ACMD6, CMD16), standard and high capacity addressing, default speed and an optional CMD6 switch to high speed, CMD17 and CMD18 + CMD12 as a byte stream whose back-pressure stops the card clock, CRC7 and CRC16 on every line checked, every wait bounded and every failure a code; and a byte-addressed reader with a block cache that is `mp4_demux`'s read port for a file in one piece. Simulated against a card model by the same author; no card tried; `ip/memory/sd_host/README.md` | — |
 | `hyperram_ctrl` | `hyperram_ctrl` | ADDR_WIDTH=22, CK_DELAY=100 | iCE40 HX1K | 13 x SB_CARRY, 102 x SB_DFFER, 4 x SB_DFFES, 11 x SB_DFFR, 1 x SB_DFFS, 1 x SB_GB, 91 x SB_IO, 213 x SB_LUT4 | 7 |
+| `sd_host` | `sd_host`, `sd_extent_reader` | SD card host on the four-bit SD bus, **read only**: identification at 400 kHz (CMD0, CMD8, ACMD41 with HCS, CMD2, CMD3, CMD7, ACMD6, CMD16), standard and high capacity addressing, default speed and an optional CMD6 switch to high speed, CMD17 and CMD18 + CMD12 as a byte stream whose back-pressure stops the card clock, CRC7 and CRC16 on every line checked, every wait bounded and every failure a code; and a byte-addressed reader with a block cache that is `mp4_demux`'s read port for a file in one piece. Simulated against a card model by the same author; no card tried; `ip/memory/sd_host/README.md` | — |
 | `hyperram_ctrl` | `hyperram_ctrl` | ADDR_WIDTH=22, CK_DELAY=100 | ECP5 45F | 11 x CCU2C, 1 x DCCA, 1 x DELAYG, 9 x IDDRX1F, 208 x LUT4, 10 x ODDRX1F, 118 x TRELLIS_FF, 91 x TRELLIS_IO | 5 |
 | `dvi_tx` | `dvi_tx` | MODE=0 | LUT4 | 18 x dff, 473 x lut | 14 |
 | `dvi_tx` | `dvi_tx` | MODE=0 | LUT6 | 18 x dff, 377 x lut | 11 |
