@@ -69,8 +69,8 @@
 //   lookup-table memories of 32 bytes with the same contents, so that
 //   four samples can each read three lanes at once. Then **predict**, a
 //   word of four samples a cycle: the table's lanes are read on one
-//   cycle and added on the next, with the residual. The DC is summed as
-//   the lanes go by.
+//   cycle, added on the next, and the residual added on the one after.
+//   The DC is summed as the lanes go by.
 //
 //   **Intra_8x8 filters its neighbours first** (8.3.2.2.1), and the
 //   filter is the same expression along the line: p'[lane] takes the
@@ -82,9 +82,9 @@
 //   consecutive cycles of the same multiplexer, held in three registers.
 //
 //   This is slower than it was and far smaller: an Intra_4x4 block
-//   costs 20 cycles (13 lanes and one for the last to reach the line, 4
-//   words, 2 to let the last word land in the neighbour registers) and
-//   an Intra_8x8 block 44 (26, 16, 2),
+//   costs 21 cycles (13 lanes and one for the last to reach the line, 4
+//   words, 3 to let the last word land in the neighbour registers) and
+//   an Intra_8x8 block 45 (26, 16, 3),
 //   against 5 a block when every two- and three-tap average of the line
 //   was formed at once — which for a 25-lane line was 4 000 lookup
 //   tables, most of them multiplexers choosing among the averages.
@@ -93,14 +93,22 @@
 // Everything else, in raster order
 //   Intra_16x16, chroma, inter and I_PCM have no dependency inside the
 //   macroblock, so they run a word a cycle down the rows: the residual
-//   of word (x / 4, y) is fetched from its block on one cycle and added
-//   on the next. Plane prediction (8-122, 8-144) is set up once a
-//   macroblock — a, b, c and the constant part — and is a multiply and
-//   add a sample after that.
+//   of word (x / 4, y) is fetched from its block on one cycle, the
+//   word's prediction chosen on the next (S1) and the two added on the
+//   one after (S2). Plane prediction (8-122, 8-144) is set up once a
+//   macroblock — a, b, c and the constant part — and after that is one
+//   addition a word as the fetch walks the plane, and one a sample.
 //
-// Cost: eleven cycles to read the neighbours, two to set up, 320 for
-// Intra_4x4 luma, 176 for Intra_8x8 or 64 for any other, 32 for chroma,
-// two to drain.
+// Cost: eleven cycles to read the neighbours, three to set up, 336 for
+// Intra_4x4 luma, 180 for Intra_8x8 or 64 for any other, 32 for chroma,
+// three to drain.
+//
+// Until 3 December 2026 the prediction was chosen and the residual
+// added in one cycle, with plane prediction's two multiplications in
+// it: the block's longest path by the flow's estimate, 16 ns of 10
+// (`ip/video/h264_recon/README.md`, *Timing*). Splitting it cost an
+// Intra_4x4 block one cycle (20 to 21), an Intra_8x8 block one (44 to
+// 45) and every macroblock two more.
 module h264_intra #(
     parameter integer MAX_W_MBS = 80
 ) (
@@ -232,8 +240,8 @@ module h264_intra #(
 
     reg [2:0] state;
     reg [3:0] ld;              // load step
-    reg       su;              // setup step
-    reg [1:0] fl;              // flush step
+    reg [1:0] su;              // setup step, 0..2
+    reg [1:0] fl;              // flush step, 0..2
 
     // S0, the fetch: which word comes next.
     reg [3:0] s0_y;
@@ -259,6 +267,22 @@ module h264_intra #(
     reg [31:0] s1_pred;
     reg        s1_i4;
     reg [1:0]  s1_r;
+    // The plane prediction of the word in S1, less its samples' own
+    // multiples of b: see "Plane prediction, a word at a time".
+    reg signed [20:0] s1_pacc, s1_b, s1_b3;
+
+    // S2, the add: the word's prediction and its residual, and where it
+    // belongs. The prediction is chosen in S1 and added here, a cycle
+    // each, where they were one.
+    reg        s2_v;
+    reg [1:0]  s2_p;
+    reg        s2_i4;
+    reg [1:0]  s2_r;
+    reg [3:0]  s2_ya;
+    reg [1:0]  s2_wa;
+    reg [1:0]  s2_bx, s2_by;
+    reg [31:0] s2_pred;
+    reg [39:0] s2_res;
 
     assign busy = (state != ST_IDLE);
 
@@ -276,7 +300,7 @@ module h264_intra #(
     wire [5:0] n_g     = t8 ? 6'd25 : 6'd13;        // lanes to gather
     wire [5:0] n_w     = t8 ? 6'd26 : 6'd14;        // the first fetch: the last lane is being written
     wire [5:0] n_f     = t8 ? 6'd42 : 6'd18;        // the step after the last fetch
-    wire [5:0] n_last  = t8 ? 6'd43 : 6'd19;        // the block's last step
+    wire [5:0] n_last  = t8 ? 6'd44 : 6'd20;        // the block's last step
     wire       n_run   = (state == ST_LUMA) && is_n;
     wire       gather  = n_run && (s0_r < n_g);
     wire       n_fetch = n_run && (s0_r >= n_w) && (s0_r < n_f);
@@ -621,17 +645,35 @@ module h264_intra #(
     wire signed [19:0] cr_base_now = acr - ((cr_b_now <<< 1) + cr_b_now) -
                                      ((cr_c_now <<< 1) + cr_c_now) + 20'sd16;
 
-    // v * k for k = 0..15, by shifts and adds (see above).
-    function signed [20:0] mul4;
-        input signed [19:0] v;
-        input        [3:0]  k;
-        reg   signed [20:0] w;
-        begin
-            w = {v[19], v};
-            mul4 = (k[0] ? w : 21'sd0) + (k[1] ? (w <<< 1) : 21'sd0) +
-                   (k[2] ? (w <<< 2) : 21'sd0) + (k[3] ? (w <<< 3) : 21'sd0);
-        end
-    endfunction
+    // Plane prediction, a word at a time. 8-122 and 8-144 are
+    //   (base + b * x + c * y) >> 5
+    // with x and y walked in raster order, so nothing is multiplied:
+    // `prow` is base + c * y for the row being fetched and `pacc` is
+    // that plus b * x for the first sample of the word being fetched,
+    // each kept by one addition as the fetch moves. A word in S1 takes a
+    // copy, and its four samples add 0, b, 2b and 3b. It was two
+    // multiplications by a position and three additions for each of
+    // four samples, for each of three planes, in the cycle that also
+    // added the residual. The sums are modulo 2^21, as they were.
+    reg signed [20:0] q_b, q_b3, q_c;     // the plane being fetched: b, 3b, c
+    reg signed [20:0] pacc, prow;
+    // The fetch moves to another plane: luma after the setup, Cb after
+    // luma's last word or block, Cr after Cb's last word.
+    wire        ld_plane = (state == ST_SETUP && su == 2'd2) ||
+                           (state == ST_LUMA && (is_n ? (s0_r == n_last &&
+                                                         s0_k == (t8 ? 4'd3 : 4'd15))
+                                                      : (s0_go && s0_w == 2'd3 &&
+                                                         s0_y == 4'd15))) ||
+                           (state == ST_CHR && s0_go && s0_w[0] && s0_y == 4'd7 &&
+                            s0_p == 2'd1);
+    wire signed [19:0] ld_b    = (state == ST_SETUP) ? pl_b :
+                                 (state == ST_LUMA)  ? cb_b : cr_b;
+    wire signed [19:0] ld_c    = (state == ST_SETUP) ? pl_c :
+                                 (state == ST_LUMA)  ? cb_c : cr_c;
+    wire signed [19:0] ld_base = (state == ST_SETUP) ? pl_base :
+                                 (state == ST_LUMA)  ? cb_base : cr_base;
+    wire signed [20:0] ld_b21  = {ld_b[19], ld_b};
+    wire signed [20:0] row_nxt = prow + q_c;
 
     wire [12:0] dc16_both = {1'b0, s16t} + {1'b0, s16l} + 13'd16;
     wire [11:0] dc16_t    = s16t + 12'd8;
@@ -660,6 +702,12 @@ module h264_intra #(
         nsum   = 10'd0;
         for (ie = 0; ie < 4; ie = ie + 1) begin
             lx = {s1_w, ie[1:0]};
+            case (ie)
+                0:       pv = s1_pacc >>> 5;
+                1:       pv = (s1_pacc + s1_b) >>> 5;
+                2:       pv = (s1_pacc + (s1_b <<< 1)) >>> 5;
+                default: pv = (s1_pacc + s1_b3) >>> 5;
+            endcase
             if (s1_i4) begin
                 nsum = {2'd0, pk[24 * ie +: 8]} + {1'b0, pk[24 * ie + 8 +: 8], 1'b0} +
                        {2'd0, pk[24 * ie + 16 +: 8]} + 10'd2;
@@ -673,10 +721,7 @@ module h264_intra #(
                     2'd0: pred_w[8 * ie +: 8] = byte16(colb, lx);
                     2'd1: pred_w[8 * ie +: 8] = byte16(rowr, s1_y);
                     2'd2: pred_w[8 * ie +: 8] = dc16;
-                    default: begin
-                        pv = (pl_base + mul4(pl_b, lx) + mul4(pl_c, s1_y)) >>> 5;
-                        pred_w[8 * ie +: 8] = clip1(pv);
-                    end
+                    default: pred_w[8 * ie +: 8] = clip1(pv);
                 endcase
             end else begin
                 case (c_mode)
@@ -687,19 +732,13 @@ module h264_intra #(
                               byte8(rowr_cb, s1_y[2:0]) : byte8(rowr_cr, s1_y[2:0]);
                     2'd2: pred_w[8 * ie +: 8] = (s1_p == 2'd1) ?
                               byte8(colb_cb, lx[2:0]) : byte8(colb_cr, lx[2:0]);
-                    default: begin
-                        if (s1_p == 2'd1)
-                            pv = (cb_base + mul4(cb_b, lx) + mul4(cb_c, s1_y)) >>> 5;
-                        else
-                            pv = (cr_base + mul4(cr_b, lx) + mul4(cr_c, s1_y)) >>> 5;
-                        pred_w[8 * ie +: 8] = clip1(pv);
-                    end
+                    default: pred_w[8 * ie +: 8] = clip1(pv);
                 endcase
             end
         end
     end
 
-    // Prediction plus residual, clipped.
+    // S2: prediction plus residual, clipped.
     reg [31:0] rec_w;
     reg signed [20:0] sum;
     reg signed [9:0]  res;
@@ -708,8 +747,8 @@ module h264_intra #(
         sum   = 21'sd0;
         res   = 10'sd0;
         for (ig = 0; ig < 4; ig = ig + 1) begin
-            res = s1_zero ? 10'sd0 : $signed(rr_data[10 * ig +: 10]);
-            sum = $signed({13'd0, pred_w[8 * ig +: 8]}) + {{11{res[9]}}, res};
+            res = $signed(s2_res[10 * ig +: 10]);
+            sum = $signed({13'd0, s2_pred[8 * ig +: 8]}) + {{11{res[9]}}, res};
             rec_w[8 * ig +: 8] = clip1(sum);
         end
     end
@@ -717,9 +756,10 @@ module h264_intra #(
     // Where the word in S1 belongs.
     wire [3:0] s1_ya = s1_i4 ? {by_q, s1_r} : s1_y;     // row in its plane
     wire [1:0] s1_wa = s1_i4 ? bx_q : s1_w;             // word in its row
-    wire [6:0] s1_addr = (s1_p == 2'd0) ? {1'b0, s1_ya, s1_wa} :
-                         (s1_p == 2'd1) ? (7'd64 + {2'd0, s1_ya[2:0], s1_wa[0]}) :
-                                          (7'd80 + {2'd0, s1_ya[2:0], s1_wa[0]});
+    // ... and the word in S2.
+    wire [6:0] s2_addr = (s2_p == 2'd0) ? {1'b0, s2_ya, s2_wa} :
+                         (s2_p == 2'd1) ? (7'd64 + {2'd0, s2_ya[2:0], s2_wa[0]}) :
+                                          (7'd80 + {2'd0, s2_ya[2:0], s2_wa[0]});
 
     // -----------------------------------------------------------------
     // The sequence
@@ -729,7 +769,7 @@ module h264_intra #(
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state <= ST_IDLE;
-            ld <= 4'd0; su <= 1'b0; fl <= 2'd0;
+            ld <= 4'd0; su <= 2'd0; fl <= 2'd0;
             done <= 1'b0;
             s0_y <= 4'd0; s0_w <= 2'd0; s0_p <= 2'd0; s0_k <= 4'd0; s0_r <= 6'd0;
             sp_v <= 1'b0; sp_r <= 2'd0; sp_bx <= 2'd0; sp_by <= 2'd0;
@@ -738,6 +778,10 @@ module h264_intra #(
             acc_l <= 11'd0; acc_t <= 11'd0; pk <= 96'd0; pk_dc <= 4'd0;
             s1_v <= 1'b0; s1_y <= 4'd0; s1_w <= 2'd0; s1_p <= 2'd0; s1_zero <= 1'b0;
             s1_pred <= 32'd0; s1_i4 <= 1'b0; s1_r <= 2'd0;
+            s1_pacc <= 21'sd0; s1_b <= 21'sd0; s1_b3 <= 21'sd0;
+            q_b <= 21'sd0; q_b3 <= 21'sd0; q_c <= 21'sd0; pacc <= 21'sd0; prow <= 21'sd0;
+            s2_v <= 1'b0; s2_p <= 2'd0; s2_i4 <= 1'b0; s2_r <= 2'd0; s2_ya <= 4'd0;
+            s2_wa <= 2'd0; s2_bx <= 2'd0; s2_by <= 2'd0; s2_pred <= 32'd0; s2_res <= 40'd0;
             colb <= 128'd0; ar <= 64'd0; rowr <= 128'd0; rowr_n <= 128'd0; cg <= 128'd0;
             dl <= 8'd0; dcb <= 8'd0; dcr <= 8'd0; nd_l <= 8'd0; nd_cb <= 8'd0; nd_cr <= 8'd0;
             colb_cb <= 64'd0; colb_cr <= 64'd0;
@@ -757,40 +801,54 @@ module h264_intra #(
             lb_we <= 1'b0;
             ow_en <= 1'b0;
 
-            // ---- S1: add, write, remember ----
+            // ---- S1 -> S2: the prediction chosen, the residual beside it ----
+            s2_v <= s1_v;
             if (s1_v) begin
+                s2_p    <= s1_p;
+                s2_i4   <= s1_i4;
+                s2_r    <= s1_r;
+                s2_ya   <= s1_ya;
+                s2_wa   <= s1_wa;
+                s2_bx   <= bx_q;
+                s2_by   <= by_q;
+                s2_pred <= pred_w;
+                s2_res  <= s1_zero ? 40'd0 : rr_data;
+            end
+
+            // ---- S2: add, write, remember ----
+            if (s2_v) begin
                 ow_en   <= 1'b1;
-                ow_addr <= s1_addr;
+                ow_addr <= s2_addr;
                 ow_data <= rec_w;
-                if (s1_p == 2'd0) begin
-                    if (s1_ya == 4'd15) begin
+                if (s2_p == 2'd0) begin
+                    if (s2_ya == 4'd15) begin
                         lb_we <= 1'b1;
-                        lb_wa <= {mbx10[7:0], s1_wa};
+                        lb_wa <= {mbx10[7:0], s2_wa};
                         lb_wd <= rec_w;
                     end
                     // Every index constant: see byte16.
                     for (bk = 0; bk < 16; bk = bk + 1) begin
-                        if (s1_wa == 2'd3 && s1_ya == bk)
+                        if (s2_wa == 2'd3 && s2_ya == bk)
                             rowr_n[8 * bk +: 8] <= rec_w[31:24];
-                        if (s1_i4 && s1_ya == bk)
+                        if (s2_i4 && s2_ya == bk)
                             rowr[8 * bk +: 8] <= rec_w[31:24];
-                        if (s1_i4 && s1_r == 2'd3 && bx_q != 2'd3 && by_q != 2'd3 &&
-                            {by_q + 2'd1, bx_q + 2'd1} == bk)
+                        if (s2_i4 && s2_r == 2'd3 && s2_bx != 2'd3 && s2_by != 2'd3 &&
+                            {s2_by + 2'd1, s2_bx + 2'd1} == bk)
                             cg[8 * bk +: 8] <= rec_w[31:24];
                     end
                     for (bk = 0; bk < 4; bk = bk + 1)
-                        if (s1_i4 && s1_r == 2'd3 && bx_q == bk)
+                        if (s2_i4 && s2_r == 2'd3 && s2_bx == bk)
                             colb[32 * bk +: 32] <= rec_w;
                 end else begin
-                    if (s1_ya[2:0] == 3'd7) begin
+                    if (s2_ya[2:0] == 3'd7) begin
                         lb_we <= 1'b1;
-                        lb_wa <= ((s1_p == 2'd1) ? LB_CB10 : LB_CR10) +
-                                 {mbx10[8:0], s1_wa[0]};
+                        lb_wa <= ((s2_p == 2'd1) ? LB_CB10 : LB_CR10) +
+                                 {mbx10[8:0], s2_wa[0]};
                         lb_wd <= rec_w;
                     end
                     for (bk = 0; bk < 8; bk = bk + 1) begin
-                        if (s1_wa[0] && s1_ya[2:0] == bk) begin
-                            if (s1_p == 2'd1) rowr_cb_n[8 * bk +: 8] <= rec_w[31:24];
+                        if (s2_wa[0] && s2_ya[2:0] == bk) begin
+                            if (s2_p == 2'd1) rowr_cb_n[8 * bk +: 8] <= rec_w[31:24];
                             else              rowr_cr_n[8 * bk +: 8] <= rec_w[31:24];
                         end
                     end
@@ -833,6 +891,25 @@ module h264_intra #(
                 s1_zero <= zf[fetch_blk];
                 s1_pred <= pred_data;
                 s1_i4   <= 1'b0;
+                s1_pacc <= pacc;
+                s1_b    <= q_b;
+                s1_b3   <= q_b3;
+            end
+
+            // ---- the plane prediction's walk ----
+            if (ld_plane) begin
+                q_b   <= ld_b21;
+                q_b3  <= (ld_b21 <<< 1) + ld_b21;
+                q_c   <= {ld_c[19], ld_c};
+                pacc  <= {ld_base[19], ld_base};
+                prow  <= {ld_base[19], ld_base};
+            end else if (s0_go) begin
+                if ((s0_p == 2'd0) ? (s0_w == 2'd3) : s0_w[0]) begin
+                    prow <= row_nxt;
+                    pacc <= row_nxt;
+                end else begin
+                    pacc <= pacc + (q_b <<< 2);
+                end
             end
             if (sp_v) begin
                 s1_v    <= 1'b1;
@@ -903,14 +980,14 @@ module h264_intra #(
                             dcr   <= nd_cr;
                             nd_cr <= lb_q[31:24];
                             state <= ST_SETUP;
-                            su    <= 1'b0;
+                            su    <= 2'd0;
                         end
                     endcase
                 end
 
                 ST_SETUP: begin
-                    su <= 1'b1;
-                    if (!su) begin
+                    su <= su + 2'd1;
+                    if (su == 2'd0) begin
                         // The corners the macroblock's edge gives.
                         cg[7:0]     <= dl;
                         cg[15:8]    <= colb[31:24];
@@ -934,7 +1011,7 @@ module h264_intra #(
                                    cdc(colb_cr, rowr_cr, 2'd2, avail_a, avail_b),
                                    cdc(colb_cr, rowr_cr, 2'd1, avail_a, avail_b),
                                    cdc(colb_cr, rowr_cr, 2'd0, avail_a, avail_b)};
-                    end else begin
+                    end else if (su == 2'd1) begin
                         // 8-123 .. 8-125 and 8-145 .. 8-147, with the
                         // constant part of 8-122 / 8-144 folded in.
                         pl_b    <= pl_b_now;
@@ -946,6 +1023,8 @@ module h264_intra #(
                         pl_base <= pl_base_now;
                         cb_base <= cb_base_now;
                         cr_base <= cr_base_now;
+                    end else begin
+                        // The luma plane's walk is loaded (`ld_plane`).
                         state   <= ST_LUMA;
                         s0_y <= 4'd0; s0_w <= 2'd0; s0_p <= 2'd0;
                         s0_k <= 4'd0; s0_r <= 6'd0;
@@ -993,10 +1072,11 @@ module h264_intra #(
                 end
 
                 ST_FLUSH: begin
-                    // The last word is in S1 on the first cycle here and
-                    // its right sample in rowr*_n after it.
+                    // The last word is in S1 on the first cycle here, in
+                    // S2 on the second, and its right sample in rowr*_n
+                    // after that.
                     fl <= fl + 2'd1;
-                    if (fl == 2'd1) begin
+                    if (fl == 2'd2) begin
                         rowr    <= rowr_n;
                         rowr_cb <= rowr_cb_n;
                         rowr_cr <= rowr_cr_n;
