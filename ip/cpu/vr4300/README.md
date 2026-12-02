@@ -142,6 +142,20 @@ and that the executor's devices, told the same two things, pass those
 three tests. The devices in RTL are other packages' and do not look
 yet.
 
+**A byte or a halfword store drives the register shifted into place**:
+`SB` at an address ending in 1 puts the register's low 32 bits shifted
+left 16 on the bus, zeros below, and enables one lane. A memory takes
+that lane and cannot tell what is on the others; SP memory, PIF RAM,
+the cartridge bus and MI's repeat mode take the whole word, and this is
+the word the part drives (n64-systemtest's `spmem: SB` and `SH`, which
+expect `5678_0000` of `1234_5678`). **Until 2026-12-03 this core drove
+the byte in all four lanes**, and nothing held here could see it: the
+model's memory, the test's memory and every corpus apply the enables.
+It was found by running the ROM on this RTL in step with the executor,
+which `tests/n64_rtl_lockstep.rs` does and a later paragraph of this
+page describes;
+`a_small_store_drives_the_register_shifted_into_place` holds it now.
+
 ## What is implemented
 
 **Every MIPS III integer instruction**: ADD ADDU SUB SUBU AND OR XOR NOR
@@ -313,7 +327,8 @@ that a failure names the first one that differs, and
 every instruction the core has run was assembled by the model's own
 assembler, whose encodings QEMU accepts.
 
-**The model has since run a real program, and the RTL has not.** The
+**The RTL has since run part of one too** — see the end of this
+section. **The model has since run a real program, and the RTL has not.** The
 model's transcription to Rust (`tests/n64/`, held to the model by this
 corpus) runs n64-systemtest's own ROM, compiled by rustc and booted by
 libdragon's boot code, to its last line: of its 3 721 tests the 4 that
@@ -324,6 +339,41 @@ passes. That is the model held to
 consoles by a ROM rather than by the 762 values transcribed from its
 source, and it found one thing the transcription could not: the COP0
 row in the table above. `docs/n64.md` section 10 has the account.
+
+**The ROM on the RTL, in step with the executor**
+(`tests/n64_rtl_lockstep.rs`, `#[ignore]`d: it needs the ROM and takes
+as long as it is given). The core with its FPU and its caches on one
+side, the executor's processor on the other, each with the executor's
+console as its bus — the RTL's through its request/ready bus, with
+`bus_lo`, `bus_size` and the runs `bus_len` announces — both started at
+the reset vector on the same eleven instructions that leave what the
+PIF leaves, and every step's event compared. What it found and how far
+it has been:
+
+- **One fault, at step 1 075 742**: a halfword stored to the cartridge bus, read back as `0FFE_0FFE` on the RTL and `0FFE_0000` on the executor. The RTL was wrong — the paragraph on small stores under [The bus](#the-bus) — and the ROM's own SP-memory tests say which side the part is on.
+- **With that fixed, 5 000 000 steps agreed**, every one, on 2026-12-03: to the ROM's line `Running COP1: ADD.S...`, its 483rd test. The two consoles had printed the same 17 992 bytes.
+
+It is slow: 2 609 steps and 6 222 clocks a second on this machine under load, 2.39 clocks a step (printed by the test, never asserted), so 9.4 million steps an hour. The ROM is 320 million steps
+to its verdict, which at that rate is 34 hours; but its tests come in
+an order, and `where_the_roms_tests_begin` prints the map (steps, as the
+executor counts them from the stub):
+
+| From step | The tests |
+|---|---|
+| 8 500 | the first: exceptions, every integer instruction, TLB, CP0, the privilege modes, LL/SC, the cartridge and its DMA |
+| 4 620 000 | the two caches (to 4 700 000) |
+| 4 774 000 | CP1: 80 tests, most of them tables of operands |
+| 182 020 000 | Status.RE |
+| 186 670 000 | MI's repeat mode |
+| 212 730 000 | the RDP's registers and the RSP, to the end at 319 640 000 |
+
+So a run of **4.8 million steps** is every test of the integer core,
+its exceptions, the TLB, CP0, privilege and the caches, and
+that run took 32 minutes: it is the one that agreed. CP1 is the 177 million after
+that and is out of reach of a session; its first few tests are not.
+The verdict itself is the ROM's text and comes with the last step, so a
+cut run gives agreement with the executor up to the cut — on which the
+executor's own verdict then stands — and not a verdict of its own.
 
 ## Resources and timing
 
