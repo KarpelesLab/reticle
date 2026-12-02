@@ -1987,6 +1987,46 @@ sites: 63 400 `lut`, 126 800 `ff`, 15 850 `carry`, 135 `bram36`, 270
 `bram`, 240 `dsp`, 4 750 of each distributed RAM shape, 300 `io`, 32 `gb`,
 6 `pll`, 6 `mmcm`.
 
+**Two designs built with no `--region` and no `--max-pips`** (both *run*,
+2 and 3 December 2026, one seed, on a machine shared with a dozen other
+builds: the wall clock is three times the processor time and neither is a
+benchmark). In each, every set bit decoded with none unexplained and no
+tile without a segbits file, and the arcs the bits select were exactly
+the router's.
+
+| | `h264_dec` behind four pins | the SNES console, all its RAM |
+|---|---|---|
+| mapped | 49 426 lookup tables, 67 719 cells placed | 8 810 tables, 72 `RAMB36E1`, 11 231 cells |
+| region loaded | the whole die, 30 932 tiles | 43,26 to 147,187: 17 010 tiles, 77 `bram36` |
+| loads | 3 (2 since: see below) | 2 |
+| place | 2 152 s | 997 s |
+| route, then again after the bels were refined | 1 594 s and 985 s, 29 passes each | 164 s and 164 s |
+| whole build | 4 975 s elapsed, 1 768 s of processor | 1 352 s elapsed, 641 s of processor |
+| instructions retired | 8 142 G | 2 861 G |
+| peak resident | 6.98 GB | 3.14 GB |
+| signals routed | 80 693 of 80 693 | 12 389 of 12 389 |
+| bits set, all decoded | 3 305 936 over 18 324 tiles | 589 694 over 6 163 tiles |
+| routed estimate | 18.36 ns of 10 ns | 13.50 ns of 12 ns |
+
+Neither meets its clock, and nothing here tried to make it. The
+decoder's build was made before tables were counted unpaired, and loaded
+three regions; the code as committed was run as far as its netlist and
+loaded two, the pins' and the die. The console is
+`testdata/snes/timing_harness.v` of the branch `feat/snes-console` with
+`WRAM_BYTES` 131 072 and `SRAM_BYTES` 32 768, which is the design that
+was refused with "the part has 45"; that harness is not on this branch,
+so the build is not reproducible from it.
+
+**Where the time goes on the large one** (sampled for ten seconds in each
+stage, so a reading and not a profile): placement is the anneal's own
+moves, `draw_move` 27 %, `SiteRules::allows_lifted` 21 %, `apply` 10 %,
+`macro_sites` 9 %, and about 10 % in the allocator; routing is the maze
+expansion, 70 %, and its queue's pops, 21 %. Loading the die three times
+was 49 s of 4 818. The wall for a design of this size is therefore the
+placer and the router themselves, single-threaded, and not the fabric's
+size: 37 minutes to place and 43 to route twice, in about 30 minutes of
+processor time.
+
 **What was not done.** The graph is no leaner than it was: a `Wire` still
 owns its name as a `String`, eleven million of them now, and the graph is
 2.9 GB of a 5.2 GB peak. What interning the names would save was not

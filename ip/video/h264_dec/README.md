@@ -382,6 +382,11 @@ pins, which holds 3 000 carry sites, and refused: "the design needs 3462
 `carry` site(s) and the part has 3000". `--region 0,0,400,400
 --max-pips 90000000` loads the whole XC7A100T, which takes 5 GB.
 
+*Corrected 3 December 2026.* The flow now grows the region it loads to
+fit the design, here to the whole die, and neither option is needed
+(`docs/fpga-xray.md`, "The whole die, when the design needs it"). The
+refusal quoted said "the part has 3000" of a part with 15 850.
+
 ## Timing
 
 Target: 100 MHz. The figures are the flow's own model of Vivado's timer
@@ -418,6 +423,19 @@ reticle fpga testdata/ip/h264_dec_fpga.v ip/memory/sdram_burst/rtl/frame_addr.v 
     --constraints testdata/ip/h264_dec_fpga.xdc --region 0,0,400,400 \
     --max-pips 90000000 --bitstream /tmp/dec.bit
 ```
+
+**It routes now, at 18.36 ns of 10** (*run*, 2 December 2026, one seed,
+the same command without `--region` and `--max-pips`). The heading above
+and the account below were true when written and are left as they were.
+49 426 lookup tables after legalising, 67 719 cells placed on the whole
+die, 80 693 of 80 693 signals routed in 29 passes; the bitstream's
+3 305 936 set bits all decode back, none unexplained, and the
+interconnect they select is exactly what the router chose. Placement
+took 2 152 s and the two routes 1 594 s and 985 s on a shared machine
+(1 768 s of processor time for the whole build), at a peak of 7.0 GB.
+The placer's rounds estimated 24.8, 24.4 and 25.3 ns. So the expectation
+below was right: it **does not close at 100 MHz**, by a wide margin, and
+nothing was done here about that.
 
 It maps and it places. The placer's own timing estimates in its rounds 1
 to 3 were 26.1, 23.3 and 25.0 ns against 10, and after its last pass over

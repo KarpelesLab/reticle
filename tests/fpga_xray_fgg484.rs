@@ -567,7 +567,7 @@ fn the_whole_xc7a100t_loads_under_the_default_limit() {
 /// neighbourhood is too small, loads what the design wants, and the
 /// bitstream it writes decodes back whole.
 ///
-/// `#[ignore]`d for what it costs: hours, and about 12 GiB. It asserts
+/// `#[ignore]`d for what it costs: over an hour, and 7 GiB. It asserts
 /// nothing about how long.
 ///
 /// Would catch: the command line not growing the region (the build then
@@ -577,7 +577,7 @@ fn the_whole_xc7a100t_loads_under_the_default_limit() {
 /// routes and does not meet its clock: this one does not, and that is not
 /// asserted either way.
 #[test]
-#[ignore = "places and routes two thirds of an XC7A100T: hours, and about 12 GiB"]
+#[ignore = "places and routes two thirds of an XC7A100T: over an hour, and 7 GiB"]
 fn the_whole_decoder_routes_with_no_region_named() {
     let Some(root) = chipdb() else { return };
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
