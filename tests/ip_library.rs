@@ -429,6 +429,11 @@ const VARIANTS: &[Variant] = &[
         params: &[],
     },
     Variant {
+        package: "spc700",
+        top: "spc700",
+        params: &[],
+    },
+    Variant {
         package: "eth_mac_rmii",
         top: "eth_mac_rmii",
         params: &[("IFG_CYCLES", "48")],

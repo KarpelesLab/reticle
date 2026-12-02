@@ -1,0 +1,27 @@
+# spc700: the Sony SPC700 in a cycle-accurate core — all 256 opcodes, the
+# direct-page flag, the bit and word instructions, MUL and DIV — with one
+# cycle per enabled clock and each cycle a read, a write or a wait. It is
+# the processor inside the Super Nintendo's sound module; docs/snes.md is
+# the plan it is a piece of.
+name spc700
+version 0.1.0
+license MIT
+description "Sony SPC700 core: all 256 opcodes, cycle accurate against the SingleStepTests vectors, direct-page flag, bit and word instructions, MUL / DIV, DAA / DAS, BRK / TCALL / PCALL, SLEEP / STOP"
+
+top spc700
+target ice40
+target ecp5
+
+source rtl/spc700.v
+
+port clk in
+port rst_n in
+port ce in
+port addr out 16
+port dout out 8
+port din in 8
+port rd out
+port we out
+port sync out
+port sleeping out
+port stopped out

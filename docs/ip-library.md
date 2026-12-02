@@ -37,6 +37,7 @@ ip/
               rtl/vr4300_muldiv.v  rtl/vr4300.v
     rv32imac/ reticle.ip  README.md  rtl/rv32imac_expand.v
               rtl/rv32imac_muldiv.v  rtl/rv32imac.v
+    spc700/   reticle.ip  README.md  rtl/spc700.v
     w65c816/  reticle.ip  README.md  rtl/w65c816.v
   crypto/
     chacha20/  reticle.ip  README.md  rtl/chacha20_qr.v
@@ -142,6 +143,7 @@ It is distributed as part of the repository instead.
 | `mos6502` | `mos6502` | the documented MOS 6502: 56 mnemonics, 13 addressing modes, decimal mode, RES / NMI / IRQ / BRK, documented cycle counts, a `halt` that stops reads and not writes, and behind `UNOFFICIAL` the undocumented opcodes of the NMOS part | — |
 | `armv4t` | `armv4t` | ARMv4T-compatible core: the ARM and Thumb instruction sets, seven modes with banked registers, all seven exceptions, restartable aborts on the base-restored model; multi-cycle on `rv32i`'s bus and **not** cycle-exact. An independent implementation from public documentation, not an Arm product; `ip/cpu/armv4t/README.md` | — |
 | `w65c816` | `w65c816` | the WDC 65C816, bus-cycle accurate: all 256 opcodes in emulation and native mode, 24-bit addressing, VDA / VPA, decimal mode in both widths, MVN / MVP, WAI / STP; `ip/cpu/w65c816/README.md` | — |
+| `spc700` | `spc700` | the Sony SPC700, cycle accurate: all 256 opcodes, each cycle a read, a write or a wait, the direct-page flag, the bit and word instructions, MUL / DIV, SLEEP / STOP; `ip/cpu/spc700/README.md` | — |
 | `eth_mac_rmii` | `eth_mac_rmii`, `eth_mac_tx`, `eth_mac_rx` | Ethernet MAC over RMII: preamble, frame check sequence, inter-frame gap | — |
 | `spiflash_xip` | `spiflash_xip` | execute-in-place SPI flash reader, read only and cache-less | — |
 | `sdram_ctrl` | `sdram_ctrl` | SDR SDRAM controller for x16 parts: power-up sequence, refresh, open rows per bank, datasheet timings in nanoseconds | — |
@@ -378,6 +380,18 @@ deliberate faults that each has to fail one of them.
 [`ip/cpu/w65c816/README.md`](../ip/cpu/w65c816/README.md) has the
 result, including the two rules of the core that *no* vector reaches,
 and [`snes.md`](snes.md) is the console it is the first piece of.
+
+`spc700` is tested the way `w65c816` is, against the SingleStepTests
+`spc700` vectors: 256 000 single instructions, each with every cycle —
+a read or a write with its address and byte, or a wait — and all of
+them match (`tests/ip_spc700.rs`). It is the processor of the Super
+Nintendo's sound module. Its documentation gives each opcode a cycle
+count and says nothing of what the cycles are, so the order of every
+cycle is read off the vectors, and `tools/spc700_model.py` is that
+reading in a page of Python: the gate carries 1 724 cases the model
+generated, since the vectors are 97 MB and are not in the repository.
+[`ip/cpu/spc700/README.md`](../ip/cpu/spc700/README.md) says what the
+vectors cannot see — a wait cycle's address, and reset.
 
 What is general about packaging a processor and what is specific to each
 of those two — the manifest, the bus contract, testing a core so the test
@@ -3053,6 +3067,10 @@ exactly what this table is for.
 | `w65c816` | `w65c816` | (defaults) | LUT6 | 27 x dff, 3379 x lut | 22 |
 | `w65c816` | `w65c816` | (defaults) | iCE40 HX1K | 403 x SB_CARRY, 203 x SB_DFFER, 11 x SB_DFFES, 1 x SB_DFFR, 1 x SB_GB, 56 x SB_IO, 4283 x SB_LUT4 | 15 |
 | `w65c816` | `w65c816` | (defaults) | ECP5 45F | 280 x CCU2C, 1 x DCCA, 3847 x LUT4, 215 x TRELLIS_FF, 56 x TRELLIS_IO | 14 |
+| `spc700` | `spc700` | (defaults) | LUT4 | 21 x dff, 2080 x lut | 21 |
+| `spc700` | `spc700` | (defaults) | LUT6 | 21 x dff, 1639 x lut | 23 |
+| `spc700` | `spc700` | (defaults) | iCE40 HX1K | 173 x SB_CARRY, 96 x SB_DFFER, 1 x SB_DFFES, 1 x SB_GB, 40 x SB_IO, 1997 x SB_LUT4 | 18 |
+| `spc700` | `spc700` | (defaults) | ECP5 45F | 112 x CCU2C, 1 x DCCA, 1865 x LUT4, 97 x TRELLIS_FF, 40 x TRELLIS_IO | 15 |
 | `eth_mac_rmii` | `eth_mac_rmii` | IFG_CYCLES=48 | LUT4 | 26 x dff, 314 x lut | 3 |
 | `eth_mac_rmii` | `eth_mac_rmii` | IFG_CYCLES=48 | LUT6 | 26 x dff, 278 x lut | 3 |
 | `eth_mac_rmii` | `eth_mac_rmii` | IFG_CYCLES=48 | iCE40 HX1K | 10 x SB_CARRY, 127 x SB_DFFER, 64 x SB_DFFES, 3 x SB_DFFR, 1 x SB_GB, 34 x SB_IO, 313 x SB_LUT4 | 3 |

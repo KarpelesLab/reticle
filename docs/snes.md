@@ -6,7 +6,8 @@ is. This file is the **plan** and the **interface between the packages**:
 what the console divides into, what each piece promises the others, the
 order to build them in, and how each will be shown to be right.
 
-One piece exists: [`ip/cpu/w65c816`](../ip/cpu/w65c816), the processor.
+Two pieces exist: [`ip/cpu/w65c816`](../ip/cpu/w65c816), the processor,
+and [`ip/cpu/spc700`](../ip/cpu/spc700), the sound module's processor.
 Everything else on this page is a plan, and is written in the future
 tense on purpose.
 
@@ -47,8 +48,9 @@ machine from. Whoever implements a section re-reads its sources first
 and corrects this page, leaving the wrong reading visible with its
 reason.
 
-What *is* measured so far is in §6.1: the processor, against 5 080 400
-single-step vectors, bus cycle by bus cycle.
+What *is* measured so far is in §6.1 and §6.3: the processor, against
+5 080 400 single-step vectors, bus cycle by bus cycle, and the sound
+processor against 256 000.
 
 ## 1. The legal position
 
@@ -91,7 +93,7 @@ opcode table is not, and the plan has to say what stands in for each:
 | `w65c816` | `ip/cpu/` | the WDC 65C816 processor core | **built, measured** (§6.1) |
 | `cpu5a22` | `ip/cpu/` | the rest of the Ricoh 5A22: clock stretching, multiply and divide, the H/V timers and NMI, auto-joypad read, DMA and HDMA, the `$42xx` / `$43xx` registers. Instantiates `w65c816` | planned |
 | `ppu5c77` | `ip/video/` | the function of both picture chips (5C77 and 5C78): VRAM, OAM and CGRAM access, backgrounds in modes 0–7, sprites, windows, colour math, mode 7, hi-res and interlace | planned |
-| `spc700` | `ip/cpu/` | the Sony SPC700 processor core alone | planned |
+| `spc700` | `ip/cpu/` | the Sony SPC700 processor core alone | **built, measured** (§6.3) |
 | `sdsp` | `ip/audio/` | the S-DSP: eight voices, BRR decoding, envelopes, Gaussian interpolation, echo, noise, pitch modulation | planned |
 | `snes_apu` | `ip/audio/` | the audio module: `spc700`, `sdsp`, 64 KiB of RAM, three timers, the four ports, the boot ROM slot | planned |
 | the board | `examples/snes/` | work RAM, the address decoder, the cartridge (LoROM / HiROM, SRAM), controllers, the frame buffer and video output, audio output | planned |
@@ -269,11 +271,30 @@ domain to the audio one; on one FPGA clock that is a register, not a
 synchroniser.
 
 **`spc700`** is a processor package like `mos6502`: 16-bit address, 8-bit
-data, one bus cycle per enable — every SPC700 cycle is a bus cycle, the
-part has no cycle without one [ANO `spc700.txt`] — A, X, Y, SP, PC and a
-status byte with a direct-page flag that moves page zero to page one.
-256 opcodes, no undefined ones. It runs at **1.024 MHz**: one cycle per
-two `aclk_en`.
+data, one cycle per enable, A, X, Y, SP, PC and a status byte with a
+direct-page flag that moves page zero to page one. 256 opcodes, no
+undefined ones. It runs at **1.024 MHz**: one cycle per two `aclk_en`.
+Built; its port, which `snes_apu` is written against:
+
+```text
+clk, rst_n
+ce                  in    a cycle ends at an edge where it is high
+addr[15:0], dout[7:0], din[7:0]
+rd, we              out   this cycle reads; this cycle writes; neither: a wait
+sync                out   this cycle fetches an opcode
+sleeping, stopped   out   SLEEP or STOP has been executed
+```
+
+*This paragraph used to say "every SPC700 cycle is a bus cycle, the
+part has no cycle without one [ANO `spc700.txt`]". That was a quotation
+from memory and the vectors do not bear it out as written:* of the
+1 182 940 cycles the SingleStepTests suite records, 195 940 are of a
+kind it calls `wait`, with no address and no byte (*measured*, by
+counting them). Whether the part idles in those cycles or reads from an
+address the suite's authors did not record is **not known here**; the
+core transfers nothing in them, and `rd` and `we` are both low. It
+matters to `snes_apu` in one place: the timer outputs at `$FD–$FF`
+clear when read, and a wait does not read them.
 
 **The module around it** [FS "APU"]: 64 KiB of RAM; **three timers** —
 two counting at 8 kHz and one at 64 kHz, each an 8-bit divider feeding a
@@ -460,7 +481,7 @@ itself carries small sets written for this repository.
 | Piece | Suite | Licence | State |
 |-------|-------|---------|-------|
 | `w65c816` | [SingleStepTests/65816](https://github.com/SingleStepTests/65816): 10 000 cases per opcode per mode, each with every bus cycle | MIT (*checked*: the repository's `LICENCE`) | **run: 5 080 400 of 5 080 400 pass** |
-| `spc700` | [SingleStepTests/spc700](https://github.com/SingleStepTests/spc700): the same shape | MIT (*checked* through GitHub's licence field; the file itself not read) | planned |
+| `spc700` | [SingleStepTests/spc700](https://github.com/SingleStepTests/spc700): 1 000 cases per opcode, each with every cycle | MIT (*checked*: the repository's `LICENSE`, read on 2 December 2026) | **run: 256 000 of 256 000 pass** (§6.3) |
 | `cpu5a22`, `ppu5c77` | Peter Lemon's `PeterLemon/SNES` test ROMs: processor instruction tests, PPU feature demos per mode, with source | **no licence file** (*checked*: GitHub reports none). They may be fetched and run; nothing derived from them may be committed, and that includes expected-output images | planned |
 | `cpu5a22` timing | `gilyon/snes-tests` (processor and SPC instruction tests that report on screen) | MIT (*checked* through GitHub's licence field) | planned |
 | `cpu5a22`, `ppu5c77` timing | `undisbeliever/snes-test-roms`: HDMA, IRQ and auto-joypad timing, with source | zlib (*checked* through GitHub's licence field) | planned |
@@ -505,7 +526,8 @@ cycles do.
 ### 6.2 What the later pieces can and cannot be held to
 
 - **`spc700`** has the same quality of oracle as the processor and
-  should be built the same way: harness first, core second.
+  should be built the same way: harness first, core second. *(Built;
+  §6.3 says how the order actually went.)*
 - **`cpu5a22`'s arithmetic and registers** can be driven directly in
   simulation from documented behaviour; that is a reading. Its
   **timing** — when an IRQ fires relative to a dot, how long DMA stalls
@@ -525,6 +547,36 @@ cycles do.
   console's digital output. Plan to say so in its README rather than to
   imply more.
 
+### 6.3 `spc700`: what was measured
+
+[`tests/ip_spc700.rs`](../tests/ip_spc700.rs) runs the RTL in the
+compiled simulator against each case of the SingleStepTests `spc700`
+suite at commit `67d15f49`: the registers are loaded, the bus is
+answered from the case's memory, and **every cycle's kind — read, write
+or wait — address and byte** is compared, then the final registers and
+memory. The instruction must end exactly when the case's cycles do.
+
+- **256 of 256 files pass completely: 256 000 of 256 000 cases.** No
+  case is excused.
+- **The documentation does not say what the cycles are**, only how many.
+  So the order was built the other way round from §6.2's "harness
+  first, core second": [`tools/spc700_model.py`](../tools/spc700_model.py)
+  is a model of one instruction, written from the documented behaviour
+  and corrected against the vectors until all 256 000 agreed, and the
+  RTL was written from the model. The gate carries 1 724 cases the
+  model generates, since the suite is 97 MB.
+- **What the suite cannot see**: the address of a wait cycle (§3.5),
+  reset, and interrupts — the sound module has no interrupt source and
+  the core has no request input. Reset here clears the registers and
+  jumps through `$FFFE`; that is a reading.
+- Fifteen deliberate faults are each caught by the suite and by the
+  committed cases. The page-wrapping rules are caught by between one
+  and eleven cases in a thousand: measured, thinly.
+
+`ip/cpu/spc700/README.md` has the per-fault counts, the footprint (1541
+LUT6 on the XC7A100T) and the timing estimate (11.49 ns routed behind a
+harness, by the flow's own model).
+
 ## 7. The order to build in
 
 Each step ends in something a test asserts. Sizes are guesses and are
@@ -539,7 +591,7 @@ marked as such.
 | 5 | NMI, the H/V timers, auto-joypad, general DMA | the timing test ROMs' own pass screens, read from the frame by the test |
 | 6 | Sprites, main/sub screen, colour math, windows | model against RTL, per feature |
 | 7 | HDMA | the HDMA timing ROMs; a gradient written here |
-| 8 | `spc700` | the SingleStepTests vectors, as §6.1 |
+| 8 | `spc700` | **done**: the SingleStepTests vectors, §6.3 |
 | 9 | `snes_apu` without the DSP: RAM, timers, ports, the loader of §3.7 | the documented upload handshake, driven from the main processor's side, puts a program in sound RAM and starts it |
 | 10 | `sdsp`: BRR and one voice; then envelopes; then Gaussian; then echo, noise, pitch modulation | per stage, against a model; then the SPC/DSP test ROMs |
 | 11 | Modes 2–7, mosaic, hi-res, interlace | model against RTL; Peter Lemon's per-mode ROMs by eye and then by hash |
