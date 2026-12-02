@@ -418,6 +418,8 @@ is built, the defaults. How it got there, each measured when that block went in:
 | on `n64_rsp` after its timing pass, with its XBUS port tied off | 33 253 | 9 191 |
 | with RDRAM's ninth bits stored, and the processor answered in SP memory during a DMA, on the RDP's first two stages | 33 499 | 9 258 |
 | and MI's repeat mode (RDP's first two stages) | 33 517 | 9 278 |
+| and MI's repeat mode (RDP's first two stages) | 33 517 | 9 278 |
+| and the VI's row length worked out over three clocks (RDP's first two stages) | 33 517 | 9 311 |
 | and `n64_rdp`'s third stage: TMEM, the three loads and copy mode | 34 814 | 9 609 |
 | and its fourth, texture in 1-cycle mode (measured 2026-12-04) | 37 152 | 10 549 |
 | and its fifth, 2-cycle mode, image read and the blender (measured 2026-12-04) | 38 433 | 11 143 |

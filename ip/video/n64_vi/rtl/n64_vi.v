@@ -189,9 +189,19 @@ module n64_vi (
 
     wire [9:0]  npix     = h_end - h_start;
     // The last framebuffer pixel a line shows, and so how many to read.
+    // It is worked out over three clocks, in two registers that follow
+    // the VI's own: the two subtractions, then the multiply and its
+    // offset, then the count and its limit into `left`. In one clock
+    // that was the block's longest path by three nanoseconds and, in a
+    // console, the console's. So a row's length is from H_VIDEO,
+    // X_SCALE and X_OFFSET as they stood two clocks before F_SIZE,
+    // which is at the earliest the clock in which the line before it
+    // ended.
+    reg  [9:0]  npix_m1_q;
+    reg  [22:0] prod_q;
     wire [9:0]  npix_m1  = npix - 10'd1;
-    wire [22:0] prod     = npix_m1 * x_scale + {11'd0, x_off};
-    wire [13:0] n_want   = {1'b0, prod[22:10]} + 14'd1;
+    wire [22:0] prod     = npix_m1_q * x_scale + {11'd0, x_off};
+    wire [13:0] n_want   = {1'b0, prod_q[22:10]} + 14'd1;
     wire [10:0] n_src    = (n_want > 14'd1024) ? 11'd1024 : n_want[10:0];
     wire [23:0] row_step = type32 ? {10'd0, width, 2'b00} : {11'd0, width, 1'b0};
     wire [23:0] row_at   = origin + off;
@@ -257,7 +267,10 @@ module n64_vi (
             yacc <= 22'd0; yrow <= 12'd0; off <= 24'd0; wa <= 22'd0;
             left <= 12'd0; wi <= 10'd0; half <= 1'b0; hold <= 16'd0;
             late_q <= 1'b0; xacc <= 20'd0; show <= 1'b0;
+            npix_m1_q <= 10'd0; prod_q <= 23'd0;
         end else begin
+            npix_m1_q <= npix_m1;
+            prod_q    <= prod;
             ack     <= go;
             frame_q <= 1'b0;
             late_q  <= 1'b0;

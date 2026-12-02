@@ -123,13 +123,30 @@ port of [`n64_rdram`](../../memory/n64_rdram) in bursts that end at
 every sixteenth word. At the next line's start the buffers change
 places. A 320-pixel row of sixteen bits is twenty bursts.
 
-**Whether the console's RDRAM keeps up with the widest rows is not
-known.** A 640-pixel row of thirty-two bits is eighty bursts in the
-3 970 `clk` cycles an NTSC line has at 62.5 MHz, fifty cycles a burst,
-through an arbiter that serves one transaction at a time
-(`tests/ip_n64_rdram.rs` counts 91 cycles for three bursts of eight
-words there, with nothing else asking). It has not been tried; `late`
-is how a board or a test would see it fail.
+**That count is worked out over three clocks**, in two registers that
+follow the VI's own: the two subtractions, then the multiply and
+`X_OFFSET`, then the count's limit of 1 024 into the fetch. So a row's
+length is from `VI_H_VIDEO`, `VI_X_SCALE` and the offset as they stood
+two clocks before the fetch sizes itself, which is at the earliest the
+clock in which the line before ended: a write of one of them in those
+two clocks takes effect a line later than it would have. Nothing in
+the wiki's page says which clock a console takes them in.
+[Resources](#resources) has why.
+
+**Whether the console's RDRAM keeps up with the widest rows was not
+known, and has been tried since.** (This paragraph said: a 640-pixel
+row of thirty-two bits is eighty bursts in the 3 970 `clk` cycles an
+NTSC line has at 62.5 MHz, fifty cycles a burst, and it had not been
+tried.) In the console, with nothing else using RDRAM, a burst of
+sixteen words is 31 clocks, and the eighty of such a row are 2 406 of
+a line of 3 972; a 640-pixel row of sixteen bits, forty bursts each
+with its ninth bits behind it, is 2 294
+(`a_full_width_line_is_fetched_inside_its_line` in
+`tests/n64_console.rs`). **With another client taking a transaction
+between each two of the VI's it has not been tried**. By those
+figures an RDP writing sixteen words with their ninth bits each time
+would not leave room for the 16-bit row; that is arithmetic on two
+measurements, not a run.
 
 ## What is not done
 
@@ -193,5 +210,50 @@ that this project has found.
 
 On the XC7A100T at grade 2, alone: 995 LUT6 three levels deep, 483
 flip-flops, one DSP48E1, and the line buffers in one RAMB36E1 and one
-RAMB18E1. No timing was run on it alone; the console it is in is timed
-in [`examples/n64/README.md`](../../../examples/n64/README.md).
+RAMB18E1 — as first built; it is 33 flip-flops more since the row's
+length was registered.
+
+**Timing: 9.21 ns between registers, against the console's 16.** That
+is the flow's own model (`--timing-driven`, fitted to Vivado's timer at
+grade 2) for the VI behind a four-pin harness,
+`testdata/ip/n64_vi_timing.v`:
+
+```sh
+reticle fpga testdata/ip/n64_vi_timing.v ip/video/n64_vi/rtl/n64_vi.v \
+    --top n64_vi_timing --device xc7a100t-fgg484 --speed-grade 2 \
+    --constraints testdata/ip/n64_vi_timing.rcf \
+    --timing-driven --place-effort 1 \
+    --bitstream harness.bit --timing-endpoints endpoints.txt
+```
+
+`routed timing estimate: sys 9.21 ns of 16 ns`, all 2 212 signals
+routed, `decoded: 65086 bit(s) ... 0 bit(s) unexplained`, and `the
+interconnect arcs those bits select are exactly the ones the router
+chose and the block RAM ties added`. One seed, at a tenth of the
+default placement effort, the VI alone in an empty part. The latest
+endpoints are now the enables of `off` and `yrow`, the row stepping,
+all within a tenth of a nanosecond of each other.
+
+**It was 12.05 ns by the same command, and all twelve of the latest
+endpoints were one register**: `left`, the count of words to read,
+three nanoseconds behind which nothing else came (8.99). In the
+console that register was the whole design's latest group, at 15.32 ns
+of 16. The path, listed pin by pin by the same flow asked for a clock
+nothing meets, was every step of the row's length in one clock:
+
+| ns | |
+|---|---|
+| 0.39 | `h_start`, clock to Q |
+| 1.54 | `H_END - H_START`: a lookup table and a carry chain |
+| 2.87 | less one: another |
+| 3.53 | into the DSP48E1 |
+| 6.93 | out of it: the multiply by `X_SCALE`, 3.4 ns |
+| 8.46 | plus `X_OFFSET`: three CARRY4 |
+| 9.78 | plus one: two more |
+| 12.03 | three lookup tables: the limit of 1 024 and the pixel size |
+| 12.05 | `left` |
+
+None of it has to be done in one clock: the registers it starts from
+are written by software and the result is used once a line. It is
+three stages now, of 4.49, 6.33 and 5.67 ns here, at the cost the
+section on how a row is read gives.
