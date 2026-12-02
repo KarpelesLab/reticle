@@ -309,7 +309,8 @@ Left to later stages:
 
 - motion vector prediction, P_Skip and direct vectors (`h264_mvpred`);
 - weighted sample prediction: the parser surfaces the table (`PWT_DENOM`,
-  `PWT`) and `h264_inter` applies it to P slices;
+  `PWT`) and `h264_inter` applies it, to P slices and (3 December 2026)
+  to B slices, whose implicit weights it makes with `h264_dpb`;
 - picture order count, frame_num gaps, reference list construction and
   modification, and reference marking — the parser **surfaces** the syntax
   (`SLICE_POC`, `SLICE_REF`, `RPLM`, `DRPM`, `MMCO`) for the DPB manager,
@@ -359,10 +360,15 @@ carries one it never uses decodes cleanly.
   partition prediction bits of `MB_TYPE`, `SUB_MB_TYPE`'s four bits per
   sub-macroblock (B's go to 12), and `SLICE_DBLK[21]` were in the format
   from the start, and **`h264_parse` emits them for CAVLC B slices**
-  (3 December 2026) with no change to it. No stage behind the parser
-  decodes a B slice yet: `h264_dpb` raises `status[7]`, and the decoder
-  stops at the first B macroblock that needs a prediction nobody makes
-  (observed on `b_cavlc_64x48`: no frame out, `status` 0x80).
+  (3 December 2026) with no change to it. *As first written that day:
+  "No stage behind the parser decodes a B slice yet: `h264_dpb` raises
+  `status[7]`, and the decoder stops at the first B macroblock that
+  needs a prediction nobody makes (observed on `b_cavlc_64x48`: no
+  frame out, `status` 0x80)."* The stages behind decode them since
+  later the same day — `b_cavlc_64x48` and `b_cavlc_skip_64x48` match
+  ffmpeg frame for frame through `h264_dec` — with spatial direct
+  prediction only; the sections below say what each stage does with a
+  B slice and what is left.
 - **4:2:2 and 4:4:4**, high bit depth: `SPS_POC` carries chroma_format_idc
   and the bit depths, QP fields are signed for QpBdOffset, categories 8..15
   are spare.
@@ -428,6 +434,10 @@ has it.
   tokens up to its `MB_CBP` without waiting for that macroblock's
   prediction: the vectors are in front of `MB_CBP`, and the prediction is
   only needed to add the residual.
+- `map1_frames[63:0]`: list 1's table, beside `map_frames` and under the
+  same handshake. `iw_addr[7:0]`, `iw_data[12:0]`: `h264_dpb`'s scale
+  factor for `{refIdxL0, refIdxL1}`, read as a row of a two-list
+  rectangle leaves the filters, in a slice with weighted_bipred_idc 2.
 - `map_frames[63:0]`, `map_valid`, `map_ready`: refIdxL0 0..15 to a 4-bit
   frame index, refIdxL0 0 in bits 3:0. After taking each `SLICE_QP`,
   `h264_inter` raises `map_ready` and takes no token until `map_valid`;
@@ -477,8 +487,44 @@ must keep:
 of the corpus whose P slices carry weights (`tests/ip_h264_dec.rs`), and
 against 8-453 written out in `tests/ip_h264_inter.rs` for what libx264
 did not write there (negative weights; logWD drawn from 0 to 7).
-Weighted bi-prediction, explicit and implicit, is B slices' and is not
-done.
+*Until 3 December 2026 this ended: "Weighted bi-prediction, explicit
+and implicit, is B slices' and is not done."*
+
+### Two lists (`h264_inter`)
+
+A block of a B macroblock with a vector in each list is predicted from
+both, and the two predictions are combined (8.4.2.3):
+
+| weighted_bipred_idc | a sample is |
+|---|---|
+| 0 | (p0 + p1 + 1) >> 1 |
+| 2, implicit | (p0 × (64 − w1) + p1 × w1 + 32) >> 6, w1 = DistScaleFactor >> 2 from `h264_dpb`'s `iw_data`, or 32 when there is no factor (a long-term picture, equal order counts) or it is outside −64..128 |
+| 1, explicit | ((p0 × w0 + p1 × w1 + 2^logWD) >> (logWD + 1)) + ((o0 + o1 + 1) >> 1), from the two lists' `PWT` entries, one that was not sent being 2^logWD and 0 |
+
+each clipped to 0..255. A block with one vector is as in a P slice: the
+sample, or with weighted_bipred_idc 1 that list's `PWT` entry applied.
+
+What the tokens must keep for it:
+
+- **A slice's weights are its `SLICE_HDR[23:20]` and `[13:11]`**: a B
+  slice has explicit weights with weighted_bipred_idc 1, whatever
+  weighted_pred_flag says, and implicit ones with 2. `PWT[23]` is the
+  list.
+- **The wait at a `SLICE_HDR`** (above) is made for either kind of B
+  weights as for a weighted P slice, and it is also what keeps
+  `h264_dpb`'s scale factors a slice's own: that table changes at the
+  next slice's `SLICE_QP`, which `h264_dpb` cannot take while this
+  block, two tokens in front of it, holds the `SLICE_HDR`.
+
+**Checked** against ffmpeg through the whole decoder for the implicit
+weights libx264 writes by default (`b_cavlc_64x48`, `b_cavlc_skip_64x48`:
+w1 of 21, 32, 38, 42 and 53). The default mean and explicit weights in
+a B slice are **checked against the software model only**, `h264_inter`
+alone fed the model's vectors (`tests/ip_h264_inter.rs`,
+`inter_matches_the_model_on_b_slices`: `b_spatial_64x48` and
+`craft_b_syntax`): no stream that has either decodes end to end yet —
+the corpus's weighted_bipred_idc 0 streams are CABAC, and
+`craft_b_syntax` has temporal direct pictures.
 
 ## The decoded picture buffer: `h264_dpb`, and the decoder joined
 
@@ -510,7 +556,7 @@ token back, which is all the flow control a picture needs; and it sees
 | `rel_valid`, `rel_frame[3:0]` | the display gives a slot back |
 | `reorder_max[4:0]` | what the VUI's max_num_reorder_frames would say, which the parser does not read; 16 or more is "not known" |
 | `flush` | the stream has ended: output what waits |
-| `status[7:0]` | sticky: `[0]` an `ERROR` token passed, `[1]` a gap in frame_num, `[2]` an `RPLM` named a picture that is not a reference, `[3]` no slot can ever be freed, `[4]` more than 32 MMCOs, `[5]` pic_order_cnt_type 1, `[6]` a picture was output early to free a slot, `[7]` a B slice passed, which the stages behind do not decode (until 2 December 2026 also a P slice with weighted_pred_flag; `h264_inter` applies the weights now) |
+| `status[7:0]` | sticky: `[0]` an `ERROR` token passed, `[1]` a gap in frame_num, `[2]` an `RPLM` named a picture that is not a reference, `[3]` no slot can ever be freed, `[4]` more than 32 MMCOs, `[5]` pic_order_cnt_type 1, `[6]` a picture was output early to free a slot, `[7]` a B slice passed whose direct prediction is not built: direct_spatial_mv_pred_flag 0, or direct_8x8_inference_flag 0 (until 3 December 2026 any B slice; until 2 December 2026 also a P slice with weighted_pred_flag) |
 
 ### What it does at each token
 

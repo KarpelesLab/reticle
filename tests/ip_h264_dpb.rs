@@ -1567,9 +1567,26 @@ fn run_dump(design: &Design, name: &str, text: &str, rng: &mut Rng) -> Seen {
             seen.out_of_order += 1;
         }
     }
-    // The only thing `h264_dpb` has to say of these streams is that B
-    // slices passed.
-    assert_eq!(b.get("status"), 0x80, "{name}: status");
+    // The only thing `h264_dpb` has to say of these streams: a B slice
+    // with temporal direct prediction passed (SLICE_DBLK[21] clear),
+    // which the stages behind do not decode.
+    let temporal = {
+        let mut b_slice = false;
+        let mut found = false;
+        for (t, _) in &toks {
+            match t >> 24 {
+                0x02 => b_slice = t >> 20 & 15 == 1,
+                0x04 if b_slice && t >> 21 & 1 == 0 => found = true,
+                _ => {}
+            }
+        }
+        found
+    };
+    assert_eq!(
+        b.get("status"),
+        if temporal { 0x80 } else { 0 },
+        "{name}: status"
+    );
     seen
 }
 

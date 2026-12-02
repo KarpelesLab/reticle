@@ -101,8 +101,12 @@
 //   be taken here: `h264_inter` drains at the `SLICE_HDR` in front of it.
 //
 // What it does not do
-//   * B slices are not decoded by the stages behind until they say so:
-//     `status[7]` is raised by one.
+//   * Nothing here depends on how a B slice's direct vectors are made,
+//     but `h264_mvpred` makes the spatial ones only and keeps one
+//     colZeroFlag an 8x8: a B slice with direct_spatial_mv_pred_flag 0,
+//     or one of a sequence with direct_8x8_inference_flag 0, raises
+//     `status[7]` here, because nothing else says its direct macroblocks
+//     are wrong. (Until 3 December 2026 every B slice raised it.)
 //   * Explicit weighted prediction is `h264_inter`'s, and it does it now
 //     (8.4.2.3.2, P slices). Until it did, a P slice whose PPS sets
 //     weighted_pred_flag raised `status[7]` here, because nothing else
@@ -122,7 +126,8 @@
 //   [1] a gap in frame_num                 [5] pic_order_cnt_type 1
 //   [2] an RPLM or MMCO named a picture    [6] a picture was output early,
 //       that is not a reference                to free a slot
-//   [3] no slot can ever be freed          [7] a B slice passed: the
+//   [3] no slot can ever be freed          [7] a B slice whose direct
+//                                              prediction is not built: the
 //                                              picture is not decoded right
 module h264_dpb #(
     // Frame slots this decoder may use, 3 to 16.
@@ -180,6 +185,7 @@ module h264_dpb #(
     localparam [7:0] T_SPS_DIMS    = 8'h01;
     localparam [7:0] T_SLICE_HDR   = 8'h02;
     localparam [7:0] T_SLICE_QP    = 8'h03;
+    localparam [7:0] T_SLICE_DBLK  = 8'h04;
     localparam [7:0] T_SLICE_REF   = 8'h05;
     localparam [7:0] T_SLICE_FIRST = 8'h06;
     localparam [7:0] T_SPS_INFO    = 8'h07;
@@ -300,6 +306,7 @@ module h264_dpb #(
     reg [7:0]  w_mbs, h_mbs;        // PicWidthInMbs, FrameHeightInMbs
     reg [7:0]  level;               // level_idc
     reg [4:0]  max_refs;            // max_num_ref_frames, 0..16
+    reg        d8inf;               // direct_8x8_inference_flag
     reg [1:0]  poc_type;
     reg [4:0]  l2_fn;               // log2 MaxFrameNum, 4..16
     reg [4:0]  l2_poc;              // log2 MaxPicOrderCntLsb, 4..16
@@ -620,7 +627,7 @@ module h264_dpb #(
         if (!rst_n) begin
             st <= S_IDLE; bret <= S_IDLE; bmode <= B_FULL; bone <= 1'b0;
             w_mbs <= 8'd1; h_mbs <= 8'd1; level <= 8'd0; max_refs <= 5'd0;
-            poc_type <= 2'd0; l2_fn <= 5'd4; l2_poc <= 5'd4;
+            poc_type <= 2'd0; l2_fn <= 5'd4; l2_poc <= 5'd4; d8inf <= 1'b0;
             sl_p <= 1'b0; sl_b <= 1'b0; sl_imp <= 1'b0;
             idr <= 1'b0; is_ref <= 1'b0; first_slice <= 1'b0;
             cur_fn <= 16'd0; nact <= 5'd0; nact1 <= 5'd0; poc_lsb <= 16'd0; dbot <= 22'sd0;
@@ -665,6 +672,7 @@ module h264_dpb #(
                     T_SPS_INFO: begin
                         level    <= data[15:8];
                         max_refs <= data[7:3];
+                        d8inf    <= data[1];
                     end
                     T_SPS_POC: begin
                         poc_type <= data[23:22];
@@ -679,9 +687,9 @@ module h264_dpb #(
                         idr       <= data[19];
                         is_ref    <= (data[18:17] != 2'd0);
                         map_valid <= 1'b0;
-                        // What the stages behind this cannot decode, should
-                        // the parser let it through: a B slice.
-                        if (data[23:20] == 4'd1) status[7] <= 1'b1;
+                        // What the stages behind this cannot decode: a B
+                        // slice whose colZeroFlag is per 4x4 block...
+                        if (data[23:20] == 4'd1 && !d8inf) status[7] <= 1'b1;
                     end
                     T_SLICE_FIRST: begin
                         first_slice <= (data == 24'd0);
@@ -742,6 +750,8 @@ module h264_dpb #(
                             mm_n <= mm_n + 6'd1;
                         end
                     end
+                    // ...and one with temporal direct prediction.
+                    T_SLICE_DBLK: if (sl_b && !data[21]) status[7] <= 1'b1;
                     T_SLICE_QP: begin
                         if (sl_b) begin
                             di <= 4'd0;

@@ -145,7 +145,7 @@ module h264_dec #(
     wire [63:0] map_frames, map1_frames;
     wire [15:0] map_used, map1_used;
     wire        map_ready;
-    wire [7:0]  iw_addr = 8'd0;
+    wire [7:0]  iw_addr;
     wire [12:0] iw_data;
     wire        r_ready, i_ready;
 
@@ -189,7 +189,9 @@ module h264_dec #(
     h264_inter #(.TW(TW), .TH(TH)) inter (
         .clk(clk), .rst_n(rst_n),
         .tok(d_tok), .tok_valid(d_valid && r_ready), .tok_ready(i_ready),
-        .map_frames(map_frames), .map_valid(map_valid), .map_ready(map_ready),
+        .map_frames(map_frames), .map1_frames(map1_frames),
+        .map_valid(map_valid), .map_ready(map_ready),
+        .iw_addr(iw_addr), .iw_data(iw_data),
         .cmd_valid(cmd_valid[1]), .cmd_ready(cmd_ready[1]), .cmd_we(cmd_we[1]),
         .cmd_addr(cmd_addr[47:24]), .cmd_len(cmd_len[7:4]),
         .wr_valid(wr_valid[1]), .wr_ready(wr_ready[1]),
@@ -201,5 +203,5 @@ module h264_dec #(
     // `map_valid` is up from a slice's SLICE_QP on, which is where
     // h264_inter waits for it, so its `map_ready` has nothing to say here;
     // and a reference index that names no picture is the stream's error.
-    wire unused = &{1'b0, map_ready, map_used, map1_frames, map1_used, iw_data};
+    wire unused = &{1'b0, map_ready, map_used, map1_used};
 endmodule

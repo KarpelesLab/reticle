@@ -179,6 +179,52 @@ Two consequences of the table being a slice's:
   which it does (`tests/ip_h264_dec.rs`, three weighted slices a picture
   in `cabac_slices_64x48`).
 
+**Two lists** (3 December 2026). A B macroblock's `MV` tokens are list
+0's blocks and then list 1's; each list has its own vector bank and a
+bit a block saying it has a vector there. Two blocks are one rectangle
+when they agree in *both* lists, no vector being agreement with no
+vector, so the merge's equalities are gathered once a list — a block
+that arrives assumes its partner in the other half of the pair has no
+vector until the partner comes — and ANDed.
+
+A rectangle with one vector is three tasks, as before. One with two is
+six: Y, Cb, Cr from list 0, whose rows go **unweighted into a scratch
+buffer** (96 words, a byte lane each, like the prediction buffer) and
+not into the prediction, then Y, Cb, Cr from list 1, each row of which
+reads the scratch words it is about to replace and leaves combined. So
+bi-prediction costs no second filter and no second pass through
+`h264_recon`'s port: it is twice the tasks, twice the fetches, one
+distributed RAM and a second set of multipliers. The list-1 row is at
+least four rows behind the list-0 row that wrote its scratch words,
+with two tasks of other planes between them, so the read never sees a
+word still on its way.
+
+The weighting stages became one formula for every case,
+Clip1(((a × wa + b × wb + 2^(D−1)) >> D) + o), with b the row from the
+filters and a the scratch word:
+
+| | wa | wb | D | o |
+|---|---|---|---|---|
+| one list, no weight | 0 | 1 | 0 | 0 |
+| one list, explicit (P, or B with weighted_bipred_idc 1) | 0 | w | logWD | o |
+| two lists, default | 1 | 1 | 1 | 0 |
+| two lists, implicit | 64 − w1 | w1 | 6 | 0 |
+| two lists, explicit | w0 | w1 | logWD + 1 | (o0 + o1 + 1) >> 1 |
+
+Weights are nine bits now, for the one value eight do not hold: 128,
+which the implicit weights reach and an unsent explicit entry is at
+logWD 7. There are four stages where there were three — the two
+products, each as two partial sums, then their sum and the shift — so
+**every prediction is one more cycle later**, B or not.
+
+The implicit w1 is `h264_dpb`'s DistScaleFactor >> 2 for the row's
+{refIdxL0, refIdxL1}, read across the two blocks as the row leaves the
+filters, or 32 where there is no factor or it is outside −64..128. That
+table and the explicit ones are a slice's, so the wait at a `SLICE_HDR`
+(*Weights*) is made for a B slice with either, and a block's reference
+indices are part of what makes two blocks one rectangle there, as in a
+weighted P slice.
+
 **Stream.** The prediction buffer holds two macroblocks; one is sent while
 the next is computed.
 
@@ -325,6 +371,41 @@ activations, CAS latency, whether bursts to an open row chain), which is
 not written yet. Every burst here stays inside one tile row, so a
 partition's window opens at most four SDRAM rows.
 
+**`h264_inter` with two lists** (3 December 2026), mapped alone before
+and after and routed behind `testdata/ip/h264_inter_fpga.v` at the
+default seed:
+
+| `h264_inter` | LUT6 | flip-flops | `CARRY4` | distributed RAM cells | RAMB36 | DSP48 | mapped depth | routed |
+|---|---|---|---|---|---|---|---|---|
+| with P weights | 6 004 | 2 755 | 844 | 73 | 10 | 1 | 4 | 8.89 ns, as recorded above; not routed again |
+| with two lists | 7 515 | 3 358 | 949 | 110 | 10 | 1 | 5 | **8.86 ns**; 534 252 set bits all decoded back, none unexplained |
+
+**1 511 lookup tables and 603 flip-flops.** Mapped depth is 5 where it
+was 4: which path that is was not read.
+
+### What bi-prediction does to the fetch budget
+
+**Estimated from the figures above, not measured at 720p**: no 720p B
+stream was run through the fetch model. A rectangle with two vectors is
+fetched twice, once from each picture, and the two windows share
+nothing — they are in different frames — so a macroblock predicted
+wholly from two lists costs what two P macroblocks cost: 870 to 985
+bytes where the P streams above average 434 to 492, against the
+contract's 750 to 1 150 a macroblock; and 510 to 890 cycles with the
+SDRAM to itself where they take 255 to 443, against 925. So **a B
+picture in which every macroblock is bi-predicted is at the edge of
+both budgets**, where a P picture has half of each to spare, and with
+the SDRAM refusing half its cycles (417 to 709 for P) it is over the
+cycle budget. What is measured is small: in `b_cavlc_64x48` the B
+pictures' macroblocks are 68 % two-list blocks, and the whole stream
+reads 23 326 words for 84 inter macroblocks, 555 bytes each, on
+pictures of 64x48 where most windows are clamped at an edge. What
+mitigates it in real streams — B_Skip and direct macroblocks with
+equal or zero vectors merge into one 16x16 a list, and B pictures are
+at most two in three — is not counted here. Nothing bounds it: a B
+picture that is too slow makes `h264_recon` wait, as with the 4x4
+worst case below.
+
 ## Resources
 
 `reticle fpga ... --device xc7a100t-fgg484` (the board's part, speed grade
@@ -425,6 +506,7 @@ below means every output word equal, not a tolerance.
 | `inter_matches_the_model_on_random_vectors` | a model of 8.4.2.2 in the test file | bit-exact prediction over random pictures, every partition shape, every fraction, vectors far outside the picture, a reference map that changes per picture, and an SDRAM with random latency and stalls; and the hardware's bursts and words equal to the fetch model's |
 | `inter_matches_the_model_dump` | the model agent's dump | bit-exact prediction for a real stream's P_8x8 macroblocks |
 | `inter_weights_explicit_p_prediction` | 8-453 written out in the test file, over the sample model above | bit-exact weighted prediction over several slices a picture at random edges, each with its own random table or none, a list naming each picture twice, weights from −128 to 127, offsets from −128 to 127, logWD 0 to 7 separately for luma and chroma, entries not sent. Fifteen one-line faults were tried on it (listed in the test's comment); fourteen fail it, and the fifteenth — the wait at a slice header ending one filter stage early — is not a fault: that row reads the table in the cycle the wait ends |
+| `inter_matches_the_model_on_b_slices` | the software model's prediction, the model run by the test | bit-exact prediction of every inter macroblock of three streams with B pictures, 216 macroblocks, 1 392 blocks predicted from two lists and 476 from list 1 alone, one stream for each way of combining: `b_cavlc_64x48` implicit weights (w1 21 to 42, from a table standing in for `h264_dpb`'s), `b_spatial_64x48` the rounded mean, `craft_b_syntax` explicit weights of both lists with entries not sent and a negative weight. Seven one-line faults tried; six fail (the offset's rounding, logWD + 1, an unsent entry's weight, a list-1 block weighted with list 0's entry, a list-1 block fetched as list 0, list 1 through list 0's map). **The seventh passes**: the merge ignoring list 0's equality of a top pair once list 1 has vectors — no macroblock here has two blocks that agree in list 1 and differ in list 0 that way |
 | `inter_traffic_on_real_streams` (ignored) | the 720p dumps | bit-exact prediction of 12 600 inter macroblocks of five streams, with and without the cache, and the tables above |
 | `handshakes_are_functions_of_registers` | the timing graph | `in_ready`, `out_valid`, `tok_ready`, `map_ready`, `cmd_valid` and `pred_valid` depend on no input combinationally; checked by breaking `in_ready`, which fails it |
 
@@ -439,7 +521,11 @@ agree. A misreading the two share would pass them both, which is what the
 model agent's dumps are for: they come from a decoder written separately
 and checked against ffmpeg's decoded pictures.
 
-What none of this covers: B slices, which are not implemented; a
+What none of this covers (*until 3 December 2026 this began "B slices,
+which are not implemented"*): temporal direct prediction; random B
+macroblocks — the two random tests draw P pictures only, so two lists
+are checked on what three streams happen to hold and the merge over two
+lists has the hole named above; a B slice's or a
 weighted slice's *traffic*, since the fetch model merges by picture and
 vector and is held to the hardware only on unweighted slices; anything
 about a real SDRAM controller, since the memory here is a behavioural
@@ -449,10 +535,15 @@ model of the contract's port; and the board. Reading back what
 
 ## What is not done
 
-- **B slices.** List 1, bi-prediction's average and direct prediction
-  (8.4.1.2), which needs the co-located picture's vectors.
-- **Weighted bi-prediction**, explicit (8.4.2.3.2 with two lists) and
-  implicit (8.4.2.3.1): B slices'. *Until 2 December 2026 this item was
+- ~~**B slices.** List 1, bi-prediction's average and direct prediction
+  (8.4.1.2), which needs the co-located picture's vectors.~~ Built on 3
+  December 2026 but for **temporal direct prediction**, which is what
+  needs those vectors; spatial direct needs one bit of them an 8x8.
+- ~~**Weighted bi-prediction**, explicit (8.4.2.3.2 with two lists) and
+  implicit (8.4.2.3.1): B slices'.~~ Built the same day; *B slices* above
+  says which of the three ways of combining two predictions has met a
+  reference decoder (the implicit one) and which have not. *Until 2
+  December 2026 this item was
   "Weighted prediction: Baseline forbids it. Main allows it in P slices,
   and it is a multiply and a shift after this datapath" — which it was,
   plus the two consequences under* Weights *above; explicit weights in P

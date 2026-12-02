@@ -29,7 +29,12 @@
 //     when logWD is 0; one without a token is left as it is, which is what
 //     8.4.2.3.1's default and the inferred weight 2^logWD both come to.
 //     See "Weights".
-//   List 1 and bi-prediction are not here; the task loop has room for them.
+//   * 8.4.2.1 with two lists: a block of a B macroblock that has a vector
+//     in each list is predicted from both and the two predictions are
+//     combined -- 8.4.2.3.1's rounded mean, or with weighted_bipred_idc 2
+//     its implicit weights, made from `h264_dpb`'s scale factors, or with
+//     1 the explicit ones of both lists (8-453 with two terms). See
+//     "Two lists".
 //
 // How a macroblock goes
 //   Collector: the MV tokens are stored in one of two vector banks, by
@@ -88,6 +93,31 @@
 //     the task to pick the weight. In any other slice it is zero and the
 //     merge is by picture and vector alone, as it was.
 //
+// Two lists
+//   A macroblock's `MV` tokens are list 0's blocks and then list 1's, a
+//   block that does not use a list having none (`h264_mvpred`). Each
+//   list has its own vector bank and a bit a block; two blocks are one
+//   rectangle when they agree in both lists, the absence of a vector
+//   being agreement. A rectangle with one vector is three tasks, as it
+//   always was. One with two is six: Y, Cb and Cr from list 0, whose
+//   samples go unweighted into a scratch buffer and not into the
+//   prediction, then Y, Cb and Cr from list 1, each row of which reads
+//   the scratch words it will replace and leaves as
+//     Clip1(((p0 * w0 + p1 * w1 + 2^(D - 1)) >> D) + o)
+//   with w0 = w1 = 1, D = 1, o = 0 for the default; w0 = 64 - w1, D = 6
+//   for the implicit weights; and the two lists' table entries, D =
+//   logWD + 1 and o = (o0 + o1 + 1) >> 1 for the explicit ones, an entry
+//   that was not sent being 2^logWD and 0. One list alone is the same
+//   arithmetic with w0 = 0. The list-1 row of a rectangle is at least
+//   four rows behind the list-0 row that wrote its scratch words, two
+//   tasks of other planes being between them, so it never reads a word
+//   that is still on its way.
+//   The implicit weights and the explicit tables are a slice's, read as
+//   a row leaves the filters, so the wait at a `SLICE_HDR` (see
+//   "Weights") is made for a B slice with either, and `h264_dpb`'s table
+//   of scale factors, which changes at the next slice's `SLICE_QP`, is
+//   still the row's own when it is read.
+//
 // The reference map
 //   `map_frames` is sixteen 4-bit frame indices, refIdxL0 0 in bits 3:0.
 //   At every `SLICE_QP` this block stops taking tokens and raises
@@ -122,10 +152,16 @@ module h264_inter #(
     input  wire        tok_valid,
     output wire        tok_ready,
 
-    // refIdxL0 -> frame index, per slice.
+    // refIdxL0 -> frame index, per slice, and refIdxL1 the same.
     input  wire [16*FB-1:0] map_frames,
+    input  wire [16*FB-1:0] map1_frames,
     input  wire        map_valid,
     output wire        map_ready,
+
+    // h264_dpb's scale factor of {refIdxL0, refIdxL1} in the passing B
+    // slice: [10:0] DistScaleFactor, [12:11] no implicit weights from it.
+    output wire [7:0]  iw_addr,
+    input  wire [12:0] iw_data,
 
     // The sdram_burst client port.
     output reg         cmd_valid,
@@ -182,13 +218,18 @@ module h264_inter #(
     reg  [6:0]  pic_w;              // PicWidthInMbs
     reg  [6:0]  pic_h;              // FrameHeightInMbs
     // The map, copied whole at the slice header.
-    reg  [16*FB-1:0] rmapf;
+    reg  [16*FB-1:0] rmapf, rmapf1;
     always @(posedge clk) begin
-        if (!rst_n)                              rmapf <= {16*FB{1'b0}};
-        else if (c_state == C_MAP && map_valid)  rmapf <= map_frames;
+        if (!rst_n) begin
+            rmapf  <= {16*FB{1'b0}};
+            rmapf1 <= {16*FB{1'b0}};
+        end else if (c_state == C_MAP && map_valid) begin
+            rmapf  <= map_frames;
+            rmapf1 <= map1_frames;
+        end
     end
     // refIdx -> frame, a shift rather than an array of wires.
-    wire [16*FB-1:0] rmap_sh = rmapf >> (FB * tok[16:13]);
+    wire [16*FB-1:0] rmap_sh = (tok[23] ? rmapf1 : rmapf) >> (FB * tok[16:13]);
     reg  [6:0]  c_mbx, c_mby;
     reg         c_inter;
     reg         c_flush_pend;       // the next job starts a picture
@@ -196,43 +237,101 @@ module h264_inter #(
     reg  [15:0] c_mvx;              // the horizontal half of the next block
 
     // Explicit weights of the slice (8.4.2.3.2): {weight, offset} by
-    // {refIdxL0, component}, whether each was sent, and the two logWDs.
-    reg         c_wp;               // the slice is a weighted P slice
-    reg         c_wp_n;             // ...and so is the one whose header waits
-    reg  [15:0] wtab [0:63];
-    reg  [15:0] wf_y, wf_cb, wf_cr; // the entry was sent, by refIdxL0
+    // {refIdxLX, component} for each list, whether each was sent, and
+    // the two logWDs.
+    reg         c_ex;               // the slice has explicit weights: P or SP with
+                                    // weighted_pred_flag, B with weighted_bipred_idc 1
+    reg         c_imp;              // a B slice with weighted_bipred_idc 2
+    reg         c_ex_n, c_imp_n;    // ...of the slice whose header waits
+    wire        c_wp = c_ex || c_imp;   // a block's refIdx is part of what it is
+    reg  [15:0] wtab0 [0:63];
+    reg  [15:0] wtab1 [0:63];
+    reg  [31:0] wf_y, wf_cb, wf_cr; // the entry was sent, by {list, refIdx}
     reg  [2:0]  wd_y, wd_c;         // luma and chroma log2_weight_denom
     wire        pipe_idle;          // nothing between the banks and the weights
-    // P or SP, with weighted_pred_flag.
-    wire        hdr_wp = tok[13] && (tok[23:20] == 4'd0 || tok[23:20] == 4'd3);
-    // A weight of list 0 for refIdxL0 0..15, in a weighted slice. Frames
+    wire        hdr_ex  = (tok[13] && (tok[23:20] == 4'd0 || tok[23:20] == 4'd3)) ||
+                          (tok[23:20] == 4'd1 && tok[12:11] == 2'd1);
+    wire        hdr_imp = (tok[23:20] == 4'd1 && tok[12:11] == 2'd2);
+    // A weight for refIdx 0..15, in a slice with explicit weights. Frames
     // have no index above 15, and one that came would not be let onto
     // the entry of the index sixteen below it.
-    wire        pwt_take = c_take && c_tag == T_PWT && tok[23:22] == 2'b00 && c_wp;
+    wire        pwt_take = c_take && c_tag == T_PWT && !tok[22] && c_ex;
     always @(posedge clk) begin
-        if (pwt_take) wtab[{tok[21:18], tok[17:16]}] <= tok[15:0];
+        if (pwt_take && !tok[23]) wtab0[{tok[21:18], tok[17:16]}] <= tok[15:0];
+        if (pwt_take &&  tok[23]) wtab1[{tok[21:18], tok[17:16]}] <= tok[15:0];
     end
 
-    // Two banks of sixteen vectors, by raster block.
-    reg  [VW-1:0] mvb [0:31];
+    // Two banks of sixteen vectors for each list, by raster block, and
+    // which blocks of a bank have a vector in a list.
+    reg  [VW-1:0] mvb0 [0:31];
+    reg  [VW-1:0] mvb1 [0:31];
+    reg  [15:0]   mvu00, mvu01, mvu10, mvu11;   // list, then bank
     reg           mvb_we;
+    reg           mvb_wl;
     reg  [4:0]    mvb_wa;
     reg  [VW-1:0] mvb_wd;
     always @(posedge clk) begin
-        if (mvb_we) mvb[mvb_wa] <= mvb_wd;
+        if (mvb_we && !mvb_wl) mvb0[mvb_wa] <= mvb_wd;
+        if (mvb_we &&  mvb_wl) mvb1[mvb_wa] <= mvb_wd;
     end
 
-    // The equalities the merge needs, gathered as blocks arrive in
-    // luma4x4BlkIdx order. In each 8x8 (blocks 4q .. 4q+3): t = top pair,
-    // u = bottom pair, l = left pair, r = right pair. Between 8x8s, each
-    // compared by its first block.
-    reg  [VW-1:0] prev1, prev2, first0, first1, first2;
+    // The equalities the merge needs, gathered as a list's blocks arrive
+    // in luma4x4BlkIdx order. In each 8x8 (blocks 4q .. 4q+3): t = top
+    // pair, u = bottom pair, l = left pair, r = right pair. Between 8x8s,
+    // each compared by its first block. A block that has no vector in
+    // the list has no token: two such are equal, which is where every
+    // bit starts, and one beside a block that has a vector is not, which
+    // is what the first of a pair to arrive assumes of its partner until
+    // the partner comes. List 0's bits are put aside when list 1's first
+    // vector arrives, and a rectangle needs both lists' to agree.
+    reg  [VW-1:0] qv0, qv1, qv2;    // blocks 0, 1, 2 of the 8x8 arriving
+    reg  [2:0]    qu;               // ...have arrived
+    reg  [1:0]    c_q;              // the 8x8 they are of
+    reg  [VW-1:0] first0, first1, first2;
+    reg  [2:0]    fu;
+    reg           c_list;           // the list arriving
     reg  [3:0]    e_t, e_u, e_l, e_r;
     reg           e_q01, e_q02, e_q13, e_q23;
+    reg  [3:0]    s_t, s_u, s_l, s_r;           // list 0's, put aside
+    reg           s_q01, s_q02, s_q13, s_q23;
     wire [3:0]    m_blk = tok[22:19];
     wire [VW-1:0] m_cur = {c_wp ? tok[16:13] : 4'd0, rmap_sh[FB-1:0], tok[12:0], c_mvx};
-    wire          eq1 = (m_cur == prev1);
-    wire          eq2 = (m_cur == prev2);
+    wire          m_sw    = (tok[23] != c_list);
+    wire          m_fresh = m_sw || (m_blk[3:2] != c_q);
+    wire [2:0]    m_qu    = m_fresh ? 3'd0 : qu;
+    wire [2:0]    m_fu    = m_sw ? 3'd0 : fu;
+    wire          m_eq0   = m_qu[0] && (m_cur == qv0);
+    wire          m_eq1   = m_qu[1] && (m_cur == qv1);
+    wire          m_eq2   = m_qu[2] && (m_cur == qv2);
+    wire          m_ef0   = m_fu[0] && (m_cur == first0);
+    wire          m_ef1   = m_fu[1] && (m_cur == first1);
+    wire          m_ef2   = m_fu[2] && (m_cur == first2);
+    // The bits after this vector.
+    reg  [3:0]    n_t, n_u, n_l, n_r;
+    reg           n_q01, n_q02, n_q13, n_q23;
+    always @* begin
+        n_t = m_sw ? 4'hF : e_t;  n_u = m_sw ? 4'hF : e_u;
+        n_l = m_sw ? 4'hF : e_l;  n_r = m_sw ? 4'hF : e_r;
+        n_q01 = m_sw || e_q01;  n_q02 = m_sw || e_q02;
+        n_q13 = m_sw || e_q13;  n_q23 = m_sw || e_q23;
+        case (m_blk[1:0])
+            2'd0: begin n_t[m_blk[3:2]] = 1'b0;  n_l[m_blk[3:2]] = 1'b0;  end
+            2'd1: begin n_t[m_blk[3:2]] = m_eq0; n_r[m_blk[3:2]] = 1'b0;  end
+            2'd2: begin n_l[m_blk[3:2]] = m_eq0; n_u[m_blk[3:2]] = 1'b0;  end
+            default: begin n_u[m_blk[3:2]] = m_eq2; n_r[m_blk[3:2]] = m_eq1; end
+        endcase
+        case (m_blk)
+            4'd0:  begin n_q01 = 1'b0;  n_q02 = 1'b0;  end
+            4'd4:  begin n_q01 = m_ef0; n_q13 = 1'b0;  end
+            4'd8:  begin n_q02 = m_ef0; n_q23 = 1'b0;  end
+            4'd12: begin n_q13 = m_ef1; n_q23 = m_ef2; end
+            default: ;
+        endcase
+    end
+    // What a macroblock's rectangles are made from: both lists'.
+    wire [3:0]    f_t = s_t & e_t, f_u = s_u & e_u, f_l = s_l & e_l, f_r = s_r & e_r;
+    wire          f_q01 = s_q01 && e_q01, f_q02 = s_q02 && e_q02;
+    wire          f_q13 = s_q13 && e_q13, f_q23 = s_q23 && e_q23;
 
     // Per bank: the job.
     reg  [1:0]  busy;
@@ -244,11 +343,11 @@ module h264_inter #(
     reg         g_rbank;            // ...this one
     reg         g_bank;
 
-    wire [3:0] uni = e_t & e_u & e_l;
+    wire [3:0] uni = f_t & f_u & f_l;
     wire       all_uni = &uni;
-    wire [1:0] mode = (all_uni && e_q01 && e_q02 && e_q13) ? 2'd0 :
-                      (all_uni && e_q01 && e_q23)          ? 2'd1 :
-                      (all_uni && e_q02 && e_q13)          ? 2'd2 : 2'd3;
+    wire [1:0] mode = (all_uni && f_q01 && f_q02 && f_q13) ? 2'd0 :
+                      (all_uni && f_q01 && f_q23)          ? 2'd1 :
+                      (all_uni && f_q02 && f_q13)          ? 2'd2 : 2'd3;
     function [1:0] qshape;
         input u, t, b, l, r;
         begin
@@ -258,10 +357,10 @@ module h264_inter #(
             else             qshape = 2'd3;   // 4x4
         end
     endfunction
-    wire [1:0] qs0 = qshape(uni[0], e_t[0], e_u[0], e_l[0], e_r[0]);
-    wire [1:0] qs1 = qshape(uni[1], e_t[1], e_u[1], e_l[1], e_r[1]);
-    wire [1:0] qs2 = qshape(uni[2], e_t[2], e_u[2], e_l[2], e_r[2]);
-    wire [1:0] qs3 = qshape(uni[3], e_t[3], e_u[3], e_l[3], e_r[3]);
+    wire [1:0] qs0 = qshape(uni[0], f_t[0], f_u[0], f_l[0], f_r[0]);
+    wire [1:0] qs1 = qshape(uni[1], f_t[1], f_u[1], f_l[1], f_r[1]);
+    wire [1:0] qs2 = qshape(uni[2], f_t[2], f_u[2], f_l[2], f_r[2]);
+    wire [1:0] qs3 = qshape(uni[3], f_t[3], f_u[3], f_l[3], f_r[3]);
 
     integer k;
     always @(posedge clk) begin
@@ -275,23 +374,34 @@ module h264_inter #(
             c_flush_pend <= 1'b1;
             c_bank       <= 1'b0;
             c_mvx        <= 16'd0;
-            c_wp         <= 1'b0;
-            c_wp_n       <= 1'b0;
-            wf_y         <= 16'd0;
-            wf_cb        <= 16'd0;
-            wf_cr        <= 16'd0;
+            c_ex         <= 1'b0;
+            c_imp        <= 1'b0;
+            c_ex_n       <= 1'b0;
+            c_imp_n      <= 1'b0;
+            wf_y         <= 32'd0;
+            wf_cb        <= 32'd0;
+            wf_cr        <= 32'd0;
             wd_y         <= 3'd0;
             wd_c         <= 3'd0;
             mvb_we       <= 1'b0;
+            mvb_wl       <= 1'b0;
             mvb_wa       <= 5'd0;
             mvb_wd       <= {VW{1'b0}};
-            prev1        <= {VW{1'b0}};
-            prev2        <= {VW{1'b0}};
+            qv0          <= {VW{1'b0}};
+            qv1          <= {VW{1'b0}};
+            qv2          <= {VW{1'b0}};
+            qu           <= 3'd0;
+            c_q          <= 2'd0;
+            fu           <= 3'd0;
+            c_list       <= 1'b0;
             first0       <= {VW{1'b0}};
             first1       <= {VW{1'b0}};
             first2       <= {VW{1'b0}};
-            e_t <= 4'd0; e_u <= 4'd0; e_l <= 4'd0; e_r <= 4'd0;
-            e_q01 <= 1'b0; e_q02 <= 1'b0; e_q13 <= 1'b0; e_q23 <= 1'b0;
+            e_t <= 4'hF; e_u <= 4'hF; e_l <= 4'hF; e_r <= 4'hF;
+            e_q01 <= 1'b1; e_q02 <= 1'b1; e_q13 <= 1'b1; e_q23 <= 1'b1;
+            s_t <= 4'hF; s_u <= 4'hF; s_l <= 4'hF; s_r <= 4'hF;
+            s_q01 <= 1'b1; s_q02 <= 1'b1; s_q13 <= 1'b1; s_q23 <= 1'b1;
+            mvu00 <= 16'd0; mvu01 <= 16'd0; mvu10 <= 16'd0; mvu11 <= 16'd0;
             busy         <= 2'b00;
             for (k = 0; k < 2; k = k + 1) begin
                 j_x[k] <= 7'd0; j_y[k] <= 7'd0; j_shape[k] <= 12'd0; j_flush[k] <= 1'b0;
@@ -309,18 +419,19 @@ module h264_inter #(
                     // The table is the slice's, so it changes only once
                     // what was collected under the old one is through.
                     T_SLICE_HDR: begin
-                        c_wp_n <= hdr_wp;
-                        if (c_wp || hdr_wp) c_state <= C_DRAIN;
+                        c_ex_n  <= hdr_ex;
+                        c_imp_n <= hdr_imp;
+                        if (c_wp || hdr_ex || hdr_imp) c_state <= C_DRAIN;
                     end
-                    T_PWT_DENOM: if (c_wp) begin
+                    T_PWT_DENOM: if (c_ex) begin
                         wd_y <= tok[2:0];
                         wd_c <= tok[5:3];
                     end
                     T_PWT: if (pwt_take) begin
                         case (tok[17:16])
-                            2'd0:    wf_y[tok[21:18]]  <= 1'b1;
-                            2'd1:    wf_cb[tok[21:18]] <= 1'b1;
-                            2'd2:    wf_cr[tok[21:18]] <= 1'b1;
+                            2'd0:    wf_y[{tok[23], tok[21:18]}]  <= 1'b1;
+                            2'd1:    wf_cb[{tok[23], tok[21:18]}] <= 1'b1;
+                            2'd2:    wf_cr[{tok[23], tok[21:18]}] <= 1'b1;
                             default: ;
                         endcase
                     end
@@ -330,32 +441,62 @@ module h264_inter #(
                         c_mbx <= tok[18:12];
                         c_mby <= tok[6:0];
                     end
-                    T_MB_TYPE: c_inter <= 1'b0;
-                    T_MV: if (!tok[23]) begin
+                    // No block has a vector yet, in either list.
+                    T_MB_TYPE: begin
+                        c_inter <= 1'b0;
+                        c_list  <= 1'b0;
+                        qu      <= 3'd0;
+                        fu      <= 3'd0;
+                        e_t <= 4'hF; e_u <= 4'hF; e_l <= 4'hF; e_r <= 4'hF;
+                        e_q01 <= 1'b1; e_q02 <= 1'b1; e_q13 <= 1'b1; e_q23 <= 1'b1;
+                        s_t <= 4'hF; s_u <= 4'hF; s_l <= 4'hF; s_r <= 4'hF;
+                        s_q01 <= 1'b1; s_q02 <= 1'b1; s_q13 <= 1'b1; s_q23 <= 1'b1;
+                        if (c_bank) begin
+                            mvu01 <= 16'd0;
+                            mvu11 <= 16'd0;
+                        end else begin
+                            mvu00 <= 16'd0;
+                            mvu10 <= 16'd0;
+                        end
+                    end
+                    T_MV: begin
                         if (!tok[18]) begin
                             c_mvx <= tok[15:0];
                         end else begin
                             c_inter <= 1'b1;
                             mvb_we  <= 1'b1;
+                            mvb_wl  <= tok[23];
                             mvb_wa  <= {c_bank, m_blk[3], m_blk[1], m_blk[2], m_blk[0]};
                             mvb_wd  <= m_cur;
-                            prev2   <= prev1;
-                            prev1   <= m_cur;
-                            if (m_blk[0])        // second of a pair along a row
-                                if (m_blk[1]) e_u[m_blk[3:2]] <= eq1;
-                                else          e_t[m_blk[3:2]] <= eq1;
-                            if (m_blk[1])        // second row of the 8x8
-                                if (m_blk[0]) e_r[m_blk[3:2]] <= eq2;
-                                else          e_l[m_blk[3:2]] <= eq2;
+                            case ({tok[23], c_bank})
+                                2'b00:   mvu00[{m_blk[3], m_blk[1], m_blk[2], m_blk[0]}] <= 1'b1;
+                                2'b01:   mvu01[{m_blk[3], m_blk[1], m_blk[2], m_blk[0]}] <= 1'b1;
+                                2'b10:   mvu10[{m_blk[3], m_blk[1], m_blk[2], m_blk[0]}] <= 1'b1;
+                                default: mvu11[{m_blk[3], m_blk[1], m_blk[2], m_blk[0]}] <= 1'b1;
+                            endcase
+                            // The other list's first vector: this list's
+                            // bits are put aside and start again.
+                            if (m_sw) begin
+                                s_t <= s_t & e_t; s_u <= s_u & e_u;
+                                s_l <= s_l & e_l; s_r <= s_r & e_r;
+                                s_q01 <= s_q01 && e_q01; s_q02 <= s_q02 && e_q02;
+                                s_q13 <= s_q13 && e_q13; s_q23 <= s_q23 && e_q23;
+                            end
+                            c_list <= tok[23];
+                            e_t <= n_t; e_u <= n_u; e_l <= n_l; e_r <= n_r;
+                            e_q01 <= n_q01; e_q02 <= n_q02; e_q13 <= n_q13; e_q23 <= n_q23;
+                            c_q <= m_blk[3:2];
+                            case (m_blk[1:0])
+                                2'd0: begin qv0 <= m_cur; qu <= m_qu | 3'b001; end
+                                2'd1: begin qv1 <= m_cur; qu <= m_qu | 3'b010; end
+                                2'd2: begin qv2 <= m_cur; qu <= m_qu | 3'b100; end
+                                default: qu <= m_qu;
+                            endcase
                             case (m_blk)
-                                4'd0:  first0 <= m_cur;
-                                4'd4: begin first1 <= m_cur; e_q01 <= (m_cur == first0); end
-                                4'd8: begin first2 <= m_cur; e_q02 <= (m_cur == first0); end
-                                4'd12: begin
-                                    e_q13 <= (m_cur == first1);
-                                    e_q23 <= (m_cur == first2);
-                                end
-                                default: ;
+                                4'd0:  begin first0 <= m_cur; fu <= m_fu | 3'b001; end
+                                4'd4:  begin first1 <= m_cur; fu <= m_fu | 3'b010; end
+                                4'd8:  begin first2 <= m_cur; fu <= m_fu | 3'b100; end
+                                default: fu <= m_fu;
                             endcase
                         end
                     end
@@ -377,10 +518,11 @@ module h264_inter #(
             // The bank the next macroblock's vectors go into must be free.
             C_WAIT: if (!busy[c_bank] || (g_release && g_rbank == c_bank)) c_state <= C_RUN;
             C_DRAIN: if (busy == 2'b00 && pipe_idle) begin
-                c_wp    <= c_wp_n;
-                wf_y    <= 16'd0;
-                wf_cb   <= 16'd0;
-                wf_cr   <= 16'd0;
+                c_ex    <= c_ex_n;
+                c_imp   <= c_imp_n;
+                wf_y    <= 32'd0;
+                wf_cb   <= 32'd0;
+                wf_cr   <= 32'd0;
                 c_state <= C_RUN;
             end
             default: c_state <= C_RUN;
@@ -395,6 +537,7 @@ module h264_inter #(
     // quadrant's shape; otherwise one or two rectangles.
     reg  [1:0]  g_q, g_s;
     reg  [1:0]  g_plane;
+    reg         g_l;                // a two-list rectangle's second three tasks
     reg         g_run;              // a bank is being walked
     reg         g_flushed;          // this bank's flush is done
     reg         g_flushing;
@@ -446,9 +589,23 @@ module h264_inter #(
     // Is this the last sub-rectangle of its 8x8 (mode 3)?
     wire q_done = (g_qsh == 2'd0) || ((g_qsh != 2'd3) && g_s[0]) || (g_s == 2'd3);
 
-    wire [VW-1:0] g_mv = mvb[{g_bank, p_by, p_bx}];
+    // The rectangle's vector in each list, and which it has. With both it
+    // is predicted from list 0 into the scratch buffer (pass 1) and then
+    // from list 1, combined with that (pass 2); with one, as ever (0).
+    wire [VW-1:0] g_mv0 = mvb0[{g_bank, p_by, p_bx}];
+    wire [VW-1:0] g_mv1 = mvb1[{g_bank, p_by, p_bx}];
+    wire [15:0]   g_um0 = g_bank ? mvu01 : mvu00;
+    wire [15:0]   g_um1 = g_bank ? mvu11 : mvu10;
+    wire          g_u0  = g_um0[{p_by, p_bx}];
+    wire          g_u1  = g_um1[{p_by, p_bx}];
+    wire          g_two = g_u0 && g_u1;
+    wire          g_list = g_two ? g_l : g_u1;
+    wire [1:0]    g_pass = !g_two ? 2'd0 : g_l ? 2'd2 : 2'd1;
+    wire          g_fin  = !g_two || g_l;   // the rectangle's last three tasks
+    wire [VW-1:0] g_mv = g_list ? g_mv1 : g_mv0;
     wire [FB-1:0] g_frame = g_mv[FB+28:29];
-    wire [3:0]    g_ref   = g_mv[VW-1:FB+29];
+    wire [3:0]    g_ref   = g_mv0[VW-1:FB+29];
+    wire [3:0]    g_rb    = g_mv1[VW-1:FB+29];
     wire signed [15:0] g_mvy = {{3{g_mv[28]}}, g_mv[28:16]};
     wire signed [15:0] g_mvx = g_mv[15:0];
 
@@ -457,7 +614,9 @@ module h264_inter #(
     reg         u_valid;
     reg  [1:0]  u_plane;
     reg  [FB-1:0] u_frame;
-    reg  [3:0]  u_ref;
+    reg  [3:0]  u_ref, u_rb;        // refIdxL0, refIdxL1
+    reg         u_list;
+    reg  [1:0]  u_pass;
     reg  signed [15:0] u_mvx, u_mvy;
     reg  [1:0]  u_bx, u_by;
     reg  [2:0]  u_bw, u_bh;
@@ -512,7 +671,9 @@ module h264_inter #(
     // The task register between the generator and the check.
     reg  [1:0]  t_plane;
     reg  [FB-1:0] t_frame;
-    reg  [3:0]  t_ref;
+    reg  [3:0]  t_ref, t_rb;
+    reg         t_list;
+    reg  [1:0]  t_pass;
     reg         t_pbank;
     reg         t_last;             // the macroblock's last task
     reg  [1:0]  t_bx, t_by;
@@ -531,7 +692,9 @@ module h264_inter #(
 
     always @(posedge clk) begin
         if (!rst_n) begin
-            g_q <= 2'd0; g_s <= 2'd0; g_plane <= 2'd0;
+            g_q <= 2'd0; g_s <= 2'd0; g_plane <= 2'd0; g_l <= 1'b0;
+            u_rb <= 4'd0; u_list <= 1'b0; u_pass <= 2'd0;
+            t_rb <= 4'd0; t_list <= 1'b0; t_pass <= 2'd0;
             g_run <= 1'b0; g_bank <= 1'b0; g_release <= 1'b0;
             g_flushed <= 1'b0; g_flushing <= 1'b0; g_fl <= 12'd0; g_rbank <= 1'b0;
             pb_wbank <= 1'b0;
@@ -557,6 +720,9 @@ module h264_inter #(
                 t_plane <= u_plane;
                 t_frame <= u_frame;
                 t_ref   <= u_ref;
+                t_rb    <= u_rb;
+                t_list  <= u_list;
+                t_pass  <= u_pass;
                 t_pbank <= u_pbank;
                 t_last  <= u_last;
                 t_bx <= u_bx; t_by <= u_by; t_bw <= u_bw; t_bh <= u_bh;
@@ -584,7 +750,7 @@ module h264_inter #(
                     end else begin
                         g_run <= 1'b1;
                         pb_full[pb_wbank] <= 1'b1;
-                        g_q <= 2'd0; g_s <= 2'd0; g_plane <= 2'd0;
+                        g_q <= 2'd0; g_s <= 2'd0; g_plane <= 2'd0; g_l <= 1'b0;
                     end
                 end
             end else if (!u_valid || u_take) begin
@@ -592,17 +758,25 @@ module h264_inter #(
                 u_plane <= g_plane;
                 u_frame <= g_frame;
                 u_ref   <= g_ref;
+                u_rb    <= g_rb;
+                u_list  <= g_list;
+                u_pass  <= g_pass;
                 u_mvx   <= g_mvx;
                 u_mvy   <= g_mvy;
                 u_bx <= p_bx; u_by <= p_by; u_bw <= p_bw; u_bh <= p_bh;
                 u_mbx   <= j_x[g_bank];
                 u_mby   <= j_y[g_bank];
                 u_pbank <= pb_wbank;
-                u_last  <= p_last && (g_plane == 2'd2);
+                u_last  <= p_last && (g_plane == 2'd2) && g_fin;
                 if (g_plane != 2'd2) begin
                     g_plane <= g_plane + 2'd1;
+                end else if (!g_fin) begin
+                    // The same rectangle again, from list 1.
+                    g_plane <= 2'd0;
+                    g_l     <= 1'b1;
                 end else begin
                     g_plane <= 2'd0;
+                    g_l     <= 1'b0;
                     if (p_last) begin
                         g_run     <= 1'b0;
                         g_release <= 1'b1;
@@ -712,7 +886,9 @@ module h264_inter #(
     reg  [7:0]  k_vxl;
     // The rest of the task, for the interpolator.
     reg         kt_pbank, kt_last;
-    reg  [3:0]  kt_ref;
+    reg  [3:0]  kt_ref, kt_rb;
+    reg         kt_list;
+    reg  [1:0]  kt_pass;
     reg  [1:0]  kt_bx, kt_by;
     reg  [2:0]  kt_bw, kt_bh, kt_xf, kt_yf;
     reg  signed [14:0] kt_sx0, kt_ry0;
@@ -777,7 +953,7 @@ module h264_inter #(
             k_tag <= 12'd0; k_idx <= 12'd0; k_need <= 4'd0; k_vy <= 11'd0; k_vxl <= 8'd0;
             p_valid <= 1'b0; p_y <= 11'd0; p_xl <= 8'd0; p_word <= 2'd0; p_n <= 5'd0;
             kt_pbank <= 1'b0; kt_last <= 1'b0; kt_bx <= 2'd0; kt_by <= 2'd0;
-            kt_ref <= 4'd0;
+            kt_ref <= 4'd0; kt_rb <= 4'd0; kt_list <= 1'b0; kt_pass <= 2'd0;
             kt_bw <= 3'd0; kt_bh <= 3'd0; kt_xf <= 3'd0; kt_yf <= 3'd0;
             kt_sx0 <= 15'sd0; kt_ry0 <= 15'sd0; kt_rows <= 5'd0;
             kt_wmax <= 11'd0; kt_hmax <= 11'd0;
@@ -790,6 +966,7 @@ module h264_inter #(
                 k_xl <= t_c0[10:3]; k_l0 <= t_c0[10:3]; k_l1 <= t_c1[10:3];
                 k_w0 <= t_c0[10:1]; k_w1 <= t_c1[10:1];
                 kt_pbank <= t_pbank; kt_last <= t_last; kt_ref <= t_ref;
+                kt_rb <= t_rb; kt_list <= t_list; kt_pass <= t_pass;
                 kt_bx <= t_bx; kt_by <= t_by; kt_bw <= t_bw; kt_bh <= t_bh;
                 kt_xf <= t_xf; kt_yf <= t_yf;
                 kt_sx0 <= t_sx0; kt_ry0 <= t_ry0; kt_rows <= t_rows;
@@ -953,7 +1130,9 @@ module h264_inter #(
     reg  [1:0]  i_plane;
     reg  [FB-1:0] i_frame;
     reg         i_pbank, i_last;
-    reg  [3:0]  i_ref;
+    reg  [3:0]  i_ref, i_rb;
+    reg         i_list;
+    reg  [1:0]  i_pass;
     reg  [1:0]  i_bx, i_by;
     reg  [2:0]  i_bw, i_bh, i_xf, i_yf;
     reg  signed [14:0] i_sx0, i_ry0;
@@ -1016,24 +1195,25 @@ module h264_inter #(
         end
     end
 
-    // The control that travels with a segment: {weight entry (refIdx,
-    // component), valid, emit, luma, xf, yf, bank, word, lanes, shift,
-    // k odd, last}.
-    localparam integer CW = 6 + 1 + 1 + 1 + 3 + 3 + 1 + 7 + 4 + 2 + 1 + 1;
-    localparam integer F_WI = 25,
+    // The control that travels with a segment: {pass, list, refIdxL1,
+    // weight entry (refIdxL0, component), valid, emit, luma, xf, yf, bank,
+    // word, lanes, shift, k odd, last}.
+    localparam integer CW = 2 + 1 + 4 + 6 + 1 + 1 + 1 + 3 + 3 + 1 + 7 + 4 + 2 + 1 + 1;
+    localparam integer F_PASS = 36, F_LIST = 35, F_RB = 31, F_WI = 25,
                        F_V = 24, F_EMIT = 23, F_LUMA = 22, F_XF = 19, F_YF = 16,
                        F_BANK = 15, F_WORD = 8, F_LANES = 4, F_SHIFT = 2,
                        F_KODD = 1, F_LAST = 0;
-    wire [CW-1:0] c0 = {i_ref, i_plane,
+    wire [CW-1:0] c0 = {i_pass, i_list, i_rb, i_ref, i_plane,
                         i_step, s_emit, (i_plane == 2'd0), i_xf, i_yf, i_pbank,
                         s_word, s_lanes, s_shift, s_k[0], i_step && i_end && i_last};
     reg  [CW-1:0] c1, c2, c3, c4, c5, c6;
-    // Behind the filters, the three stages of the weighting: what is left
-    // of the control is {valid and emit, bank, word, lanes, shift, last}.
-    localparam integer DW = 1 + 1 + 7 + 4 + 2 + 1;
-    localparam integer E_GO = 15, E_BANK = 14, E_WORD = 7, E_LANES = 3, E_SHIFT = 1,
-                       E_LAST = 0;
-    reg  [DW-1:0] c7, c8, c9;
+    // Behind the filters, the four stages of the weighting: what is left
+    // of the control is {to the scratch buffer, valid and emit, bank,
+    // word, lanes, shift, last}.
+    localparam integer DW = 1 + 1 + 1 + 7 + 4 + 2 + 1;
+    localparam integer E_SCR = 16, E_GO = 15, E_BANK = 14, E_WORD = 7, E_LANES = 3,
+                       E_SHIFT = 1, E_LAST = 0;
+    reg  [DW-1:0] c7, c8, c9, c10;
     // Nothing is on its way to stage 6, where a row takes its weight with
     // it: what is at stage 6 or behind already has. (A row at stage 5
     // reads the table in the cycle the wait ends and would be right too;
@@ -1076,7 +1256,7 @@ module h264_inter #(
         if (!rst_n) begin
             i_busy <= 1'b0; i_wait <= 1'b0; i_need <= 6'd0;
             i_plane <= 2'd0; i_frame <= {FB{1'b0}}; i_pbank <= 1'b0; i_last <= 1'b0;
-            i_ref <= 4'd0;
+            i_ref <= 4'd0; i_rb <= 4'd0; i_list <= 1'b0; i_pass <= 2'd0;
             i_bx <= 2'd0; i_by <= 2'd0; i_bw <= 3'd0; i_bh <= 3'd0;
             i_xf <= 3'd0; i_yf <= 3'd0; i_sx0 <= 15'sd0; i_ry0 <= 15'sd0;
             i_rows <= 5'd0; i_wmax <= 11'd0; i_hmax <= 11'd0;
@@ -1088,6 +1268,7 @@ module h264_inter #(
                 i_need  <= req_seq;
                 i_plane <= k_plane; i_frame <= k_frame;
                 i_pbank <= kt_pbank; i_last <= kt_last; i_ref <= kt_ref;
+                i_rb <= kt_rb; i_list <= kt_list; i_pass <= kt_pass;
                 i_bx <= kt_bx; i_by <= kt_by; i_bw <= kt_bw; i_bh <= kt_bh;
                 i_xf <= kt_xf; i_yf <= kt_yf; i_sx0 <= kt_sx0; i_ry0 <= kt_ry0;
                 i_rows <= kt_rows; i_wmax <= kt_wmax; i_hmax <= kt_hmax;
@@ -1300,30 +1481,69 @@ module h264_inter #(
     end
 
     // ===============================================================
-    // Weighted sample prediction, 8.4.2.3.2 (one list)
+    // Weighted sample prediction, 8.4.2.3 (one list or two)
     // ===============================================================
-    // Stage 6 has the row's weight beside it: the entry of its reference
-    // index and component if the slice sent one, and otherwise weight 1,
-    // offset 0, logWD 0, which leaves a sample as it is.
-    wire [5:0]  c5_wi   = c5[F_WI +: 6];
-    wire [15:0] c5_wo   = wtab[c5_wi];
-    wire        c5_wf   = (c5_wi[1:0] == 2'd0) ? wf_y[c5_wi[5:2]] :
-                          (c5_wi[1:0] == 2'd1) ? wf_cb[c5_wi[5:2]] : wf_cr[c5_wi[5:2]];
-    reg  signed [7:0] w6_w, w6_o, w7_o, w8_o;
-    reg  [2:0]  w6_d, w7_d;
-    // p * w is two halves, each four shifted copies of p added: p times
-    // the weight's low four bits, and p times its high four, which carry
-    // the sign. A 9 x 8 multiply is too small for the flow to give a DSP
-    // block (as it is for Vivado), and written as one product it was
-    // fifteen lookup tables deep in a single stage.
-    // Stage 7: the two halves. Stage 8: their sum with 2^(logWD - 1),
-    // which is within 16 bits signed (255 * -128, and 255 * 127 + 64),
-    // and >> logWD. Stage 9: + o, and Clip1.
-    reg  [11:0] w7_l0, w7_l1, w7_l2, w7_l3;
-    reg  signed [11:0] w7_h0, w7_h1, w7_h2, w7_h3;
-    reg  signed [15:0] w8_s0, w8_s1, w8_s2, w8_s3;
-    reg  [31:0] w9_px;
-    wire signed [15:0] w7_rnd = (w7_d == 3'd0) ? 16'sd0 : (16'sd1 <<< (w7_d - 3'd1));
+    // Every row leaves as Clip1(((a * wa + b * wb + 2^(D - 1)) >> D) + o),
+    // with no rounding term when D is 0: b is the row from the filters
+    // and a the scratch buffer's word, list 0's prediction of the same
+    // samples, when this is the second pass of two lists.
+    //   one list, no weight sent   wa 0, wb 1, D 0, o 0: the sample itself
+    //   one list, explicit         wa 0, wb w, D logWD, o (8-453)
+    //   two lists, default         wa 1, wb 1, D 1, o 0 (8-452's mean)
+    //   two lists, implicit        wa 64 - w1, wb w1, D 6, o 0
+    //   two lists, explicit        wa w0, wb w1, D logWD + 1,
+    //                              o (o0 + o1 + 1) >> 1 (8-454)
+    // The first pass of two lists is "one list, no weight": it goes to
+    // the scratch buffer as it is. Stage 6 has the row's weights beside
+    // it; stage 7 the partial products; stage 8 each product, the
+    // rounding term with one; stage 9 their sum, shifted; stage 10 the
+    // offset and Clip1.
+    wire [3:0]  c5_ra   = c5[F_WI + 2 +: 4];
+    wire [1:0]  c5_pl   = c5[F_WI +: 2];
+    wire [3:0]  c5_rb   = c5[F_RB +: 4];
+    wire        c5_list = c5[F_LIST];
+    wire [1:0]  c5_pass = c5[F_PASS +: 2];
+    wire [15:0] c5_e0   = wtab0[{c5_ra, c5_pl}];
+    wire [15:0] c5_e1   = wtab1[{c5_rb, c5_pl}];
+    wire [31:0] c5_wfs  = (c5_pl == 2'd0) ? wf_y : (c5_pl == 2'd1) ? wf_cb : wf_cr;
+    wire        c5_f0   = c5_wfs[{1'b0, c5_ra}];
+    wire        c5_f1   = c5_wfs[{1'b1, c5_rb}];
+    wire [2:0]  c5_wd   = (c5_pl == 2'd0) ? wd_y : wd_c;
+    // One list: that list's entry.
+    wire        c5_fx   = c5_list ? c5_f1 : c5_f0;
+    wire [15:0] c5_ex   = c5_list ? c5_e1 : c5_e0;
+    // Two lists, explicit: an entry that was not sent is 2^logWD and 0.
+    wire signed [8:0] c5_dw  = 9'sd1 <<< c5_wd;
+    wire signed [8:0] c5_w0  = c5_f0 ? {c5_e0[15], c5_e0[15:8]} : c5_dw;
+    wire signed [8:0] c5_w1  = c5_f1 ? {c5_e1[15], c5_e1[15:8]} : c5_dw;
+    wire signed [8:0] c5_o0  = c5_f0 ? {c5_e0[7], c5_e0[7:0]} : 9'sd0;
+    wire signed [8:0] c5_o1  = c5_f1 ? {c5_e1[7], c5_e1[7:0]} : 9'sd0;
+    wire signed [8:0] c5_o01 = (c5_o0 + c5_o1 + 9'sd1) >>> 1;
+    // Two lists, implicit (8.4.2.3.1): w1 is DistScaleFactor >> 2, and
+    // both are 32 when there is no factor or it is outside -64..128.
+    assign      iw_addr = {c5_ra, c5_rb};
+    wire signed [8:0] iw_q  = iw_data[10:2];
+    wire        iw_flat = iw_data[12] || iw_data[11] || (iw_q < -9'sd64) || (iw_q > 9'sd128);
+    wire signed [8:0] iw_w1 = iw_flat ? 9'sd32 : iw_q;
+    wire signed [8:0] iw_w0 = 9'sd64 - iw_w1;
+
+    reg  signed [8:0] w6_wa, w6_wb;
+    reg  signed [7:0] w6_o, w7_o, w8_o, w9_o;
+    reg  [3:0]  w6_d, w7_d, w8_d;
+    // p * w is two halves, each shifted copies of p added: p times the
+    // weight's low four bits, and p times its high five, which carry the
+    // sign and the one weight of nine bits, 128. A 9 x 9 multiply is too
+    // small for the flow to give a DSP block (as it is for Vivado), and
+    // written as one product it was fifteen lookup tables deep in a
+    // single stage.
+    reg  [11:0] w7_la0, w7_la1, w7_la2, w7_la3, w7_lb0, w7_lb1, w7_lb2, w7_lb3;
+    reg  signed [11:0] w7_ha0, w7_ha1, w7_ha2, w7_ha3, w7_hb0, w7_hb1, w7_hb2, w7_hb3;
+    // Each product is within 17 bits signed (255 * 128, and with the
+    // rounding term 2^7 more); their sum within 18.
+    reg  signed [16:0] w8_a0, w8_a1, w8_a2, w8_a3, w8_b0, w8_b1, w8_b2, w8_b3;
+    reg  signed [17:0] w9_s0, w9_s1, w9_s2, w9_s3;
+    reg  [31:0] w10_px;
+    wire signed [16:0] w7_rnd = (w7_d == 4'd0) ? 17'sd0 : (17'sd1 <<< (w7_d - 4'd1));
     function [11:0] wmul_lo;         // p * w[3:0], 0 .. 3825
         input [7:0] p;
         input [3:0] w;
@@ -1332,65 +1552,133 @@ module h264_inter #(
                     + (w[2] ? {2'd0, p, 2'b00} : 12'd0) + (w[3] ? {1'd0, p, 3'b000} : 12'd0);
         end
     endfunction
-    function signed [11:0] wmul_hi;  // p * w[7:4] as signed, -2040 .. 1785
+    function signed [11:0] wmul_hi;  // p * w[8:4] as signed -8 .. 8: -2040 .. 2040
         input [7:0] p;
-        input [3:0] w;
+        input [4:0] w;
+        reg   [12:0] t;
         begin
-            wmul_hi = (w[0] ? {4'd0, p} : 12'd0) + (w[1] ? {3'd0, p, 1'b0} : 12'd0)
-                    + (w[2] ? {2'd0, p, 2'b00} : 12'd0) - (w[3] ? {1'd0, p, 3'b000} : 12'd0);
+            t = (w[0] ? {5'd0, p} : 13'd0) + (w[1] ? {4'd0, p, 1'b0} : 13'd0)
+              + (w[2] ? {3'd0, p, 2'b00} : 13'd0) + (w[3] ? {2'd0, p, 3'b000} : 13'd0)
+              - (w[4] ? {1'd0, p, 4'b0000} : 13'd0);
+            wmul_hi = t[11:0];
         end
     endfunction
-    function signed [15:0] wshift;
+    function signed [16:0] wprod;
         input [11:0] lo;
         input signed [11:0] hi;
-        input signed [15:0] rnd;
-        input [2:0] d;
-        reg   signed [15:0] t;
+        input signed [16:0] rnd;
         begin
-            t = $signed({4'd0, lo}) + $signed({hi, 4'd0}) + rnd;
-            wshift = t >>> d;
+            wprod = $signed({5'd0, lo}) + $signed({hi[11], hi, 4'd0}) + rnd;
+        end
+    endfunction
+    function signed [17:0] wsum;
+        input signed [16:0] a;
+        input signed [16:0] b;
+        input [3:0] d;
+        reg   signed [17:0] t;
+        begin
+            t = {a[16], a} + {b[16], b};
+            wsum = t >>> d;
         end
     endfunction
     function [7:0] wclip;
-        input signed [15:0] s;
+        input signed [17:0] s;
         input signed [7:0]  o;
-        reg   signed [16:0] t;
+        reg   signed [18:0] t;
         begin
-            t = {s[15], s} + {{9{o[7]}}, o};
-            if (t < 17'sd0)        wclip = 8'd0;
-            else if (t > 17'sd255) wclip = 8'd255;
+            t = {s[17], s} + {{11{o[7]}}, o};
+            if (t < 19'sd0)        wclip = 8'd0;
+            else if (t > 19'sd255) wclip = 8'd255;
             else                   wclip = t[7:0];
         end
     endfunction
+
+    // The scratch buffer: list 0's prediction of a two-list rectangle,
+    // one macroblock of 96 words, a byte lane each like the prediction
+    // buffer. A pass over two samples a row has them in the low lanes of
+    // the pipeline and in the lanes of their place in the buffer.
+    reg  [7:0]  sc0 [0:127];
+    reg  [7:0]  sc1 [0:127];
+    reg  [7:0]  sc2 [0:127];
+    reg  [7:0]  sc3 [0:127];
+    wire [6:0]  c6_word = c6[F_WORD +: 7];
+    wire [31:0] sc_rd   = {sc3[c6_word], sc2[c6_word], sc1[c6_word], sc0[c6_word]};
+    wire [31:0] sc_px   = c6[F_SHIFT + 1] ? {16'd0, sc_rd[31:16]} : sc_rd;
+
     always @(posedge clk) begin
         if (!rst_n) begin
-            c7 <= {DW{1'b0}}; c8 <= {DW{1'b0}}; c9 <= {DW{1'b0}};
+            c7 <= {DW{1'b0}}; c8 <= {DW{1'b0}}; c9 <= {DW{1'b0}}; c10 <= {DW{1'b0}};
         end else begin
-            c7 <= {c6[F_V] && c6[F_EMIT], c6[F_BANK], c6[F_WORD +: 7], c6[F_LANES +: 4],
-                   c6[F_SHIFT +: 2], c6[F_V] && c6[F_LAST]};
-            c8 <= c7;
-            c9 <= c8;
+            c7  <= {c6[F_PASS +: 2] == 2'd1, c6[F_V] && c6[F_EMIT], c6[F_BANK], c6[F_WORD +: 7],
+                    c6[F_LANES +: 4], c6[F_SHIFT +: 2], c6[F_V] && c6[F_LAST]};
+            c8  <= c7;
+            c9  <= c8;
+            c10 <= c9;
         end
-        w6_w  <= c5_wf ? $signed(c5_wo[15:8]) : 8'sd1;
-        w6_o  <= c5_wf ? $signed(c5_wo[7:0])  : 8'sd0;
-        w6_d  <= !c5_wf ? 3'd0 : (c5_wi[1:0] == 2'd0) ? wd_y : wd_c;
-        w7_l0 <= wmul_lo(o_px[7:0],   w6_w[3:0]);
-        w7_l1 <= wmul_lo(o_px[15:8],  w6_w[3:0]);
-        w7_l2 <= wmul_lo(o_px[23:16], w6_w[3:0]);
-        w7_l3 <= wmul_lo(o_px[31:24], w6_w[3:0]);
-        w7_h0 <= wmul_hi(o_px[7:0],   w6_w[7:4]);
-        w7_h1 <= wmul_hi(o_px[15:8],  w6_w[7:4]);
-        w7_h2 <= wmul_hi(o_px[23:16], w6_w[7:4]);
-        w7_h3 <= wmul_hi(o_px[31:24], w6_w[7:4]);
+        if (c5_pass == 2'd2) begin
+            if (c_ex) begin
+                w6_wa <= c5_w0;
+                w6_wb <= c5_w1;
+                w6_o  <= c5_o01[7:0];
+                w6_d  <= {1'b0, c5_wd} + 4'd1;
+            end else if (c_imp) begin
+                w6_wa <= iw_w0;
+                w6_wb <= iw_w1;
+                w6_o  <= 8'sd0;
+                w6_d  <= 4'd6;
+            end else begin
+                w6_wa <= 9'sd1;
+                w6_wb <= 9'sd1;
+                w6_o  <= 8'sd0;
+                w6_d  <= 4'd1;
+            end
+        end else begin
+            w6_wa <= 9'sd0;
+            if (c5_pass == 2'd0 && c_ex && c5_fx) begin
+                w6_wb <= {c5_ex[15], c5_ex[15:8]};
+                w6_o  <= c5_ex[7:0];
+                w6_d  <= {1'b0, c5_wd};
+            end else begin
+                w6_wb <= 9'sd1;
+                w6_o  <= 8'sd0;
+                w6_d  <= 4'd0;
+            end
+        end
+        w7_la0 <= wmul_lo(sc_px[7:0],   w6_wa[3:0]);
+        w7_la1 <= wmul_lo(sc_px[15:8],  w6_wa[3:0]);
+        w7_la2 <= wmul_lo(sc_px[23:16], w6_wa[3:0]);
+        w7_la3 <= wmul_lo(sc_px[31:24], w6_wa[3:0]);
+        w7_ha0 <= wmul_hi(sc_px[7:0],   w6_wa[8:4]);
+        w7_ha1 <= wmul_hi(sc_px[15:8],  w6_wa[8:4]);
+        w7_ha2 <= wmul_hi(sc_px[23:16], w6_wa[8:4]);
+        w7_ha3 <= wmul_hi(sc_px[31:24], w6_wa[8:4]);
+        w7_lb0 <= wmul_lo(o_px[7:0],   w6_wb[3:0]);
+        w7_lb1 <= wmul_lo(o_px[15:8],  w6_wb[3:0]);
+        w7_lb2 <= wmul_lo(o_px[23:16], w6_wb[3:0]);
+        w7_lb3 <= wmul_lo(o_px[31:24], w6_wb[3:0]);
+        w7_hb0 <= wmul_hi(o_px[7:0],   w6_wb[8:4]);
+        w7_hb1 <= wmul_hi(o_px[15:8],  w6_wb[8:4]);
+        w7_hb2 <= wmul_hi(o_px[23:16], w6_wb[8:4]);
+        w7_hb3 <= wmul_hi(o_px[31:24], w6_wb[8:4]);
         w7_o  <= w6_o;
         w7_d  <= w6_d;
-        w8_s0 <= wshift(w7_l0, w7_h0, w7_rnd, w7_d);
-        w8_s1 <= wshift(w7_l1, w7_h1, w7_rnd, w7_d);
-        w8_s2 <= wshift(w7_l2, w7_h2, w7_rnd, w7_d);
-        w8_s3 <= wshift(w7_l3, w7_h3, w7_rnd, w7_d);
+        w8_a0 <= wprod(w7_la0, w7_ha0, 17'sd0);
+        w8_a1 <= wprod(w7_la1, w7_ha1, 17'sd0);
+        w8_a2 <= wprod(w7_la2, w7_ha2, 17'sd0);
+        w8_a3 <= wprod(w7_la3, w7_ha3, 17'sd0);
+        w8_b0 <= wprod(w7_lb0, w7_hb0, w7_rnd);
+        w8_b1 <= wprod(w7_lb1, w7_hb1, w7_rnd);
+        w8_b2 <= wprod(w7_lb2, w7_hb2, w7_rnd);
+        w8_b3 <= wprod(w7_lb3, w7_hb3, w7_rnd);
         w8_o  <= w7_o;
-        w9_px <= {wclip(w8_s3, w8_o), wclip(w8_s2, w8_o), wclip(w8_s1, w8_o),
-                  wclip(w8_s0, w8_o)};
+        w8_d  <= w7_d;
+        w9_s0 <= wsum(w8_a0, w8_b0, w8_d);
+        w9_s1 <= wsum(w8_a1, w8_b1, w8_d);
+        w9_s2 <= wsum(w8_a2, w8_b2, w8_d);
+        w9_s3 <= wsum(w8_a3, w8_b3, w8_d);
+        w9_o  <= w8_o;
+        w10_px <= {wclip(w9_s3, w9_o), wclip(w9_s2, w9_o), wclip(w9_s1, w9_o),
+                   wclip(w9_s0, w9_o)};
     end
 
     // ===============================================================
@@ -1400,16 +1688,21 @@ module h264_inter #(
     reg  [7:0]  pb1 [0:255];
     reg  [7:0]  pb2 [0:255];
     reg  [7:0]  pb3 [0:255];
-    wire [7:0]  w_a = {c9[E_BANK], c9[E_WORD +: 7]};
-    wire [3:0]  w_l = c9[E_LANES +: 4];
-    wire        w_go = c9[E_GO];
+    wire [7:0]  w_a = {c10[E_BANK], c10[E_WORD +: 7]};
+    wire [3:0]  w_l = c10[E_LANES +: 4];
+    wire        w_go = c10[E_GO] && !c10[E_SCR];
+    wire        w_sc = c10[E_GO] && c10[E_SCR];
     // Two outputs at lanes 2 and 3 when the first lane is 2.
-    wire [31:0] w_d = c9[E_SHIFT + 1] ? {w9_px[15:0], w9_px[15:0]} : w9_px;
+    wire [31:0] w_d = c10[E_SHIFT + 1] ? {w10_px[15:0], w10_px[15:0]} : w10_px;
     always @(posedge clk) begin
         if (w_go && w_l[0]) pb0[w_a] <= w_d[7:0];
         if (w_go && w_l[1]) pb1[w_a] <= w_d[15:8];
         if (w_go && w_l[2]) pb2[w_a] <= w_d[23:16];
         if (w_go && w_l[3]) pb3[w_a] <= w_d[31:24];
+        if (w_sc && w_l[0]) sc0[w_a[6:0]] <= w_d[7:0];
+        if (w_sc && w_l[1]) sc1[w_a[6:0]] <= w_d[15:8];
+        if (w_sc && w_l[2]) sc2[w_a[6:0]] <= w_d[23:16];
+        if (w_sc && w_l[3]) sc3[w_a[6:0]] <= w_d[31:24];
     end
 
     // ===============================================================
@@ -1432,7 +1725,7 @@ module h264_inter #(
             pred_data  <= 32'd0;
         end else begin
             s_done <= 1'b0;
-            if (c9[E_LAST]) pb_ready[c9[E_BANK]] <= 1'b1;
+            if (c10[E_LAST]) pb_ready[c10[E_BANK]] <= 1'b1;
             if (pred_valid && pred_ready) pred_valid <= 1'b0;
             if (pb_ready[s_bank] && (!pred_valid || pred_ready)) begin
                 pred_valid <= 1'b1;

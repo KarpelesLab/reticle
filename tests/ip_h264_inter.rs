@@ -968,6 +968,13 @@ struct Inter<'d> {
     pred_data: NetHandle,
     pred_valid: NetHandle,
     pred_ready: NetHandle,
+    map1_frames: NetHandle,
+    iw_addr: NetHandle,
+    iw_data: NetHandle,
+    /// For B slices: list 1's map of each slice, and `h264_dpb`'s scale
+    /// factors of each by `{refIdxL0, refIdxL1}`.
+    list1: Vec<u64>,
+    scale: Vec<Vec<u64>>,
 }
 
 /// What a run measured.
@@ -1001,6 +1008,11 @@ impl<'d> Inter<'d> {
             pred_data: port(&sim, "pred_data"),
             pred_valid: port(&sim, "pred_valid"),
             pred_ready: port(&sim, "pred_ready"),
+            map1_frames: port(&sim, "map1_frames"),
+            iw_addr: port(&sim, "iw_addr"),
+            iw_data: port(&sim, "iw_data"),
+            list1: Vec::new(),
+            scale: Vec::new(),
             sim,
         };
         for n in [
@@ -1017,6 +1029,8 @@ impl<'d> Inter<'d> {
         set(&mut i.sim, i.tok, 32, 0);
         set(&mut i.sim, i.rd_data, 16, 0);
         set(&mut i.sim, i.map_frames, 64, 0);
+        set(&mut i.sim, i.map1_frames, 64, 0);
+        set(&mut i.sim, i.iw_data, 13, 0);
         reset(&mut i.sim);
         i
     }
@@ -1055,6 +1069,14 @@ impl<'d> Inter<'d> {
                 64,
                 maps[mi.min(maps.len().saturating_sub(1))],
             );
+            if let Some(&m1) = self.list1.get(mi) {
+                set(&mut self.sim, self.map1_frames, 64, m1);
+            }
+            // The slice whose map was taken last: its table answers.
+            if let Some(table) = mi.checked_sub(1).and_then(|k| self.scale.get(k)) {
+                let a = get(&mut self.sim, self.iw_addr) as usize;
+                set(&mut self.sim, self.iw_data, 13, table[a]);
+            }
             let cr = !rng.chance(mem.stall);
             set(&mut self.sim, self.cmd_ready, 1, u64::from(cr));
             let pr = !rng.chance(pressure);
@@ -2489,8 +2511,13 @@ fn python() -> Option<&'static str> {
 /// its inter dump.
 fn model_dump(py: &str, name: &str) -> (String, String) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let scratch =
-        std::env::temp_dir().join(format!("reticle-h264-inter-{}-{name}", std::process::id()));
+    // One directory a call: two tests dump the same stream at once.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let scratch = std::env::temp_dir().join(format!(
+        "reticle-h264-inter-{}-{call}-{name}",
+        std::process::id()
+    ));
     fs::create_dir_all(&scratch).expect("scratch directory");
     let out = std::process::Command::new(py)
         .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -2825,4 +2852,215 @@ fn mvpred_matches_the_model_on_b_slices() {
         all[1] > 150 && all[2] > 30,
         "B macroblocks compared: {all:?}"
     );
+}
+
+/// One picture of a model dump for `h264_inter`: its slice's header
+/// tokens, lists and implicit weights, its inter macroblocks with both
+/// lists' vectors and the prediction, and the decoded picture.
+#[derive(Default)]
+struct BPic {
+    hdr: u32,
+    weights: Vec<u32>,
+    lists: [Vec<usize>; 2],
+    implicit: Vec<Vec<i64>>,
+    mbs: Vec<(BMb, Vec<u32>)>,
+    frame: Option<Frame>,
+}
+
+fn read_b_pictures(tokens: &str, inter: &str) -> Vec<BPic> {
+    let mut pics: Vec<BPic> = Vec::new();
+    for line in tokens.lines() {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        match t.first() {
+            Some(&"pic") => pics.push(BPic::default()),
+            Some(&"reflist") => {
+                let lx = usize::from(t[1] == "l1");
+                pics.last_mut().expect("a pic").lists[lx] = t[2..]
+                    .iter()
+                    .map(|e| e.split(':').next().expect("index").parse().unwrap_or(0))
+                    .collect();
+            }
+            Some(&"implicit") => pics
+                .last_mut()
+                .expect("a pic")
+                .implicit
+                .push(t[2..].iter().map(|w| w.parse().unwrap_or(32)).collect()),
+            Some(&"tok") => {
+                let w = u32::from_str_radix(&t[1][..8], 16).expect("a hex token");
+                let pic = pics.last_mut().expect("a pic");
+                match tok::tag(w) {
+                    tok::SLICE_HDR => pic.hdr = w,
+                    tok::PWT_DENOM | tok::PWT => pic.weights.push(w),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let vectors = read_b_dump(inter);
+    let mut preds = Vec::new();
+    let mut planes: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    let mut index = 0;
+    for line in inter.lines() {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        match t.first() {
+            Some(&"pic") => {
+                index = t[1].parse().expect("index");
+                planes.clear();
+            }
+            Some(&"pred") => preds.push(
+                t[1..]
+                    .iter()
+                    .map(|w| u32::from_str_radix(w, 16).expect("hex word"))
+                    .collect::<Vec<u32>>(),
+            ),
+            Some(&"frame") => {
+                planes.push(hex_rows(&t[2..]));
+                if planes.len() == 3 {
+                    pics[index].frame = Some(Frame {
+                        w: planes[0].0,
+                        h: planes[0].1,
+                        y: planes[0].2.clone(),
+                        cb: planes[1].2.clone(),
+                        cr: planes[2].2.clone(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(vectors.len(), preds.len(), "a prediction a macroblock");
+    for (mb, pred) in vectors.into_iter().zip(preds) {
+        let k = mb.pic;
+        pics[k].mbs.push((mb, pred));
+    }
+    pics
+}
+
+/// `h264_inter` on B slices, alone, against the software model's
+/// prediction (`tools/h264_model.py dump`, run here; skips without
+/// python3): the vectors of both lists as the model has them, the
+/// references read from the model's decoded pictures, each slice's own
+/// maps, `PWT` tokens and — standing in for `h264_dpb` — a table whose
+/// DistScaleFactor is four times the implicit w1 the model prints.
+///
+/// The three ways two predictions are combined, one stream each:
+/// `b_cavlc_64x48` weighted_bipred_idc 2, `b_spatial_64x48` 0 (the
+/// rounded mean; a CABAC stream, which does not matter here: the
+/// tokens are made from the model's vectors), and `craft_b_syntax` 1,
+/// explicit weights for both lists with entries not sent, a negative
+/// weight, and one-list blocks of either list beside two-list ones.
+///
+/// Would catch: a block's lists merged or split wrongly, the scratch
+/// buffer read before or after the wrong row, any of the three
+/// formulas' weights, rounding, shift or offset, a list-1 block
+/// weighted with list 0's entry, list 1 fetched through list 0's map.
+/// Would not catch: `h264_dpb`'s factors (its own test), a factor
+/// outside -64..128 or flagged long-term (the table here is made from
+/// weights, so those bits are 0), logWD 7 with an unsent entry (weight
+/// 128; the stream's logWDs are 5 and 4), and what the model shares.
+#[test]
+fn inter_matches_the_model_on_b_slices() {
+    let Some(py) = python() else { return };
+    let design = inter_design();
+    for name in ["b_cavlc_64x48", "b_spatial_64x48", "craft_b_syntax"] {
+        let (ttext, itext) = model_dump(py, name);
+        let pics = read_b_pictures(&ttext, &itext);
+        assert!(
+            pics.len() <= 8,
+            "{name}: more pictures than the bench has slots"
+        );
+        let (w, h) = {
+            let f = pics[0].frame.as_ref().expect("the first picture");
+            (f.w / 16, f.h / 16)
+        };
+        let mut mem = Sdram::new(7, 6, 20);
+        for (k, p) in pics.iter().enumerate() {
+            mem.store(k, p.frame.as_ref().expect("a decoded picture"));
+        }
+        let mut dut = Inter::new(&design);
+        let mut tokens = vec![tok::make(tok::SPS_DIMS, ((w as u32) << 12) | h as u32)];
+        let (mut maps, mut want) = (Vec::new(), Vec::new());
+        let (mut two, mut one1) = (0, 0);
+        for p in pics.iter().filter(|p| !p.mbs.is_empty()) {
+            let word = |l: &Vec<usize>| {
+                l.iter()
+                    .enumerate()
+                    .fold(0u64, |a, (i, k)| a | (*k as u64) << (4 * i))
+            };
+            maps.push(word(&p.lists[0]));
+            dut.list1.push(word(&p.lists[1]));
+            let mut table = vec![0u64; 256];
+            for (r0, row) in p.implicit.iter().enumerate() {
+                for (r1, w1) in row.iter().enumerate() {
+                    table[r0 << 4 | r1] = (*w1 as u64 * 4) & 0x7FF;
+                }
+            }
+            dut.scale.push(table);
+            tokens.push(p.hdr);
+            tokens.push(tok::make(tok::SLICE_FIRST, 0));
+            tokens.extend_from_slice(&p.weights);
+            tokens.push(tok::make(tok::SLICE_QP, 0));
+            for (mb, pred) in &p.mbs {
+                tokens.push(tok::make(
+                    tok::MB_START,
+                    ((mb.x as u32) << 12) | mb.y as u32,
+                ));
+                tokens.push(tok::make(tok::MB_TYPE, 11 << 19));
+                for lx in 0..2u32 {
+                    for b in 0..16usize {
+                        let c = (b & 1) | ((b >> 1) & 2);
+                        let r = ((b >> 1) & 1) | ((b >> 2) & 2);
+                        let Some((rf, x, y)) = mb.mv[lx as usize][r * 4 + c] else {
+                            continue;
+                        };
+                        let bb = lx << 23 | (b as u32) << 19;
+                        tokens.push(tok::make(tok::MV, bb | (x as u32 & 0xFFFF)));
+                        tokens.push(tok::make(
+                            tok::MV,
+                            bb | (1 << 18) | (rf << 13) | (y as u32 & 0x1FFF),
+                        ));
+                    }
+                }
+                for i in 0..16 {
+                    match (mb.mv[0][i], mb.mv[1][i]) {
+                        (Some(_), Some(_)) => two += 1,
+                        (None, Some(_)) => one1 += 1,
+                        _ => {}
+                    }
+                }
+                tokens.push(tok::make(tok::MB_CBP, 0));
+                tokens.push(tok::make(tok::MB_QP, 26));
+                tokens.push(tok::make(tok::MB_END, 0));
+                want.extend_from_slice(pred);
+            }
+            tokens.push(tok::make(tok::SLICE_END, 0));
+            tokens.push(tok::make(tok::PIC_END, 0));
+        }
+        let run = dut.run(&tokens, &maps, &mut mem, want.len(), 10);
+        if let Some(diff) = first_difference(&run.pred, &want) {
+            let at = run
+                .pred
+                .iter()
+                .zip(&want)
+                .position(|(a, b)| a != b)
+                .unwrap_or(0);
+            panic!(
+                "{name}: inter macroblock {} word {}: {diff}",
+                at / 96,
+                at % 96
+            );
+        }
+        println!(
+            "{name}: {} macroblocks, {two} blocks predicted from two lists, {one1} from list 1 \
+             alone; {} words fetched in {} bursts",
+            want.len() / 96,
+            run.words,
+            run.bursts
+        );
+        assert!(
+            two > 100 && one1 > 0,
+            "{name}: {two} two-list blocks, {one1} list-1 blocks"
+        );
+    }
 }

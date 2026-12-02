@@ -549,7 +549,27 @@ dumps alone.
   (`h264_dpb`'s `out_tok_pic`), and since 2 December 2026 `h264_inter`
   applies the weights, so there `high_cavlc_64x48` and the other streams
   with weighted P slices match ffmpeg (`tests/ip_h264_dec.rs`).*
-- B slices (two motion vectors); SP and SI; MBAFF and fields.
+- ~~B slices (two motion vectors)~~: **boundary strengths over two
+  lists are built** (3 December 2026), which is all of a B slice this
+  package sees — the prediction arrives made. `h264_tokin` keeps each
+  block's vector and picture in each list, "no vector" as picture 16,
+  and two blocks without coefficients have strength 0 when they are
+  predicted from the same pictures with vectors less than four quarter
+  samples apart, list for list **or** list 0 against list 1 (8.7.2.1
+  speaks of pictures, not lists); the row above's line buffer is 76 bits
+  wide for it and the comparison is four of what it was: `h264_recon`
+  mapped alone went from 23 949 to 26 080 lookup tables (2 131, and 792
+  flip-flops), the largest share of what B slices cost the decoder and
+  the least considered — one comparator used over two cycles would do
+  (`ip/video/h264_dec/README.md`, *Resources*). Not routed. **Checked only
+  through `h264_dec`**, against ffmpeg on `b_cavlc_64x48` and
+  `b_cavlc_skip_64x48` (`tests/ip_h264_dec.rs`, where boundary strengths
+  from list 0 alone fail): this package's own tests feed it no B
+  macroblock, so nothing here holds a B picture's `bs` rows to the
+  software model's, and the cross comparison — a block on list 0 beside
+  one on list 1 of the same picture — has not been told apart from the
+  straight one by any fault tried.
+- SP and SI; MBAFF and fields.
 - **Errors**: an `ERROR` token ends the current macroblock as if it were
   complete, so the stages stay in step, but nothing is concealed and a
   picture that loses macroblocks never reaches `pic_done`.

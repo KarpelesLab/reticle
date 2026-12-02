@@ -1101,9 +1101,9 @@ fn fault_two_references_swapped() {
         "p_32x32_dump",
         (
             "h264_dec.v",
-            ".map_frames(map_frames), .map_valid(map_valid), .map_ready(map_ready),",
+            ".map_frames(map_frames), .map1_frames(map1_frames),",
             ".map_frames({map_frames[63:8], map_frames[3:0], map_frames[7:4]}), \
-             .map_valid(map_valid), .map_ready(map_ready),",
+             .map1_frames(map1_frames),",
         ),
     );
 }
@@ -1407,4 +1407,185 @@ fn dec_reports_a_stream_it_cannot_decode() {
         "frames from a stream whose scaling lists are not kept"
     );
     assert_eq!(d.status & 1, 1, "status {:#04x}", d.status);
+}
+
+/// B slices through the whole decoder (3 December 2026): the parser's
+/// CAVLC B tokens, `h264_mvpred`'s vectors of both lists with spatial
+/// direct prediction, `h264_dpb`'s two lists and scale factors,
+/// `h264_inter` predicting from both and combining with the implicit
+/// weights libx264 writes by default (weighted_bipred_idc 2),
+/// `h264_recon`'s boundary strengths over two lists — every frame
+/// against ffmpeg's, in ffmpeg's order, and `status` 0.
+///
+/// `b_cavlc_64x48` is eight pictures, IBBPBBP with one B picture of each
+/// pair kept as a reference: 16x16, 16x8 and 8x16 on either list and
+/// both, B_8x8. `b_cavlc_skip_64x48` adds B_Skip runs, B_Direct_16x16,
+/// direct sub-macroblocks, three references and list modification.
+///
+/// **Until this test, a B stream stopped the decoder**: `h264_dpb`
+/// raised `status[7]` at the first B slice and no picture came out
+/// (`b_cavlc_64x48`: no frame, `status` 0x80, by hand on the day
+/// `h264_parse` first tokenised one; before that the parser refused the
+/// slice and four of the eight frames came out with `status` 0x07).
+/// Nothing in this file asserted either: the refusal a test did assert,
+/// `dec_reports_a_stream_it_cannot_decode`, is of another stream and
+/// still holds. What is still not decoded is asserted below
+/// (`dec_flags_temporal_direct_it_does_not_decode`).
+///
+/// Would catch: what the six `fault_*` tests after it put in, each
+/// tried — list 1 built from the wrong side, the second list's
+/// prediction left out, the implicit weights replaced by the mean,
+/// colZeroFlag ignored, boundary strengths from list 0 alone, a
+/// two-list rectangle's first prediction kept out of place — and
+/// pictures leaving in decoding order. Would not catch: explicit
+/// weights in a B slice, a list 1 of two entries or modified, the
+/// sub-macroblock shapes below 8x8 — `craft_b_syntax` has those, with
+/// temporal direct pictures this does not decode; a long-term picture
+/// in a B slice's list, the exchange of list 1's first two entries, or
+/// a co-located block predicted from list 1 alone, which no stream of
+/// the corpus has; nor anything of CABAC B slices, which the parser
+/// still refuses.
+#[test]
+fn dec_decodes_b_slices() {
+    let design = design(&[], &[]);
+    for name in ["b_cavlc_64x48", "b_cavlc_skip_64x48"] {
+        match check_stream(&design, name, STEADY) {
+            Ok(d) => {
+                report(name, &d);
+                assert_eq!(d.status, 0, "{name}: status {:#04x}", d.status);
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// The same two streams with the input, both memory ports and the
+/// display stalling at random, a slower memory, and `REORDER` 2, which
+/// is what their B pyramids need: pictures leave as soon as two later
+/// ones wait, not when the buffer fills.
+///
+/// Would catch: a handshake between the stages that B slices added —
+/// `h264_mvpred` waiting for `h264_dpb`'s lists, `h264_inter` draining
+/// before a slice's weights change — that only works when nothing
+/// stalls; and a picture bumped before one that precedes it.
+#[test]
+fn dec_decodes_b_slices_under_back_pressure() {
+    let design = design(&[], &[("REORDER", "2")]);
+    for name in ["b_cavlc_64x48", "b_cavlc_skip_64x48"] {
+        match check_stream(&design, name, STALLING) {
+            Ok(d) => {
+                report(&format!("{name} (stalling, REORDER 2)"), &d);
+                assert_eq!(d.status, 0, "{name}: status {:#04x}", d.status);
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// What B slices still do wrong, said and not hidden: `craft_b_syntax`
+/// has two pictures with direct_spatial_mv_pred_flag 0, whose direct
+/// macroblocks need the co-located picture's vectors. `h264_mvpred`
+/// gives them the spatial vectors, `h264_dpb` raises `status[7]`, and
+/// the stream's frames are not all ffmpeg's.
+///
+/// When temporal direct prediction is built this test must be rewritten
+/// to assert that the stream decodes, not deleted.
+#[test]
+fn dec_flags_temporal_direct_it_does_not_decode() {
+    let design = design(&[], &[]);
+    let e = check_stream(&design, "craft_b_syntax", STEADY)
+        .err()
+        .expect("craft_b_syntax decodes: temporal direct is built, say so here");
+    println!("{e}");
+    assert!(
+        e.contains("differs") && e.contains("status 0x80"),
+        "craft_b_syntax: {e}"
+    );
+}
+
+/// List 1 started, like list 0, with the pictures before the current
+/// one: a B picture between two references then predicts from the
+/// earlier one twice.
+#[test]
+fn fault_list_1_built_as_list_0() {
+    fault(
+        "list 1 in list 0's order",
+        "b_cavlc_64x48",
+        ("h264_dpb.v", "lmode    <= M_ASC;", "lmode    <= M_DESC;"),
+    );
+}
+
+/// A block with a vector in each list predicted from one only.
+#[test]
+fn fault_second_list_not_predicted() {
+    fault(
+        "bi-prediction from one list",
+        "b_cavlc_64x48",
+        (
+            "h264_inter.v",
+            "wire          g_two = g_u0 && g_u1;",
+            "wire          g_two = 1'b0;",
+        ),
+    );
+}
+
+/// weighted_bipred_idc 2 taken as 0: the rounded mean in place of the
+/// implicit weights, which differ from it wherever a B picture is not
+/// midway between its references.
+#[test]
+fn fault_implicit_weights_as_the_mean() {
+    fault(
+        "implicit weights ignored",
+        "b_cavlc_64x48",
+        (
+            "h264_inter.v",
+            "end else if (c_imp) begin",
+            "end else if (1'b0) begin",
+        ),
+    );
+}
+
+/// Spatial direct prediction without colZeroFlag: a still background
+/// behind moving neighbours takes their vector.
+#[test]
+fn fault_col_zero_flag_ignored() {
+    fault(
+        "colZeroFlag ignored",
+        "b_cavlc_skip_64x48",
+        (
+            "h264_mvpred.v",
+            "wire        dw_colz = col_short && cz_q[dw_q];",
+            "wire        dw_colz = 1'b0;",
+        ),
+    );
+}
+
+/// Boundary strengths from list 0 alone, as they were before B slices.
+#[test]
+fn fault_boundary_strength_from_list_0_alone() {
+    fault(
+        "boundary strengths without list 1",
+        "b_cavlc_64x48",
+        (
+            "h264_tokin.v",
+            "wire        s_same = (near(p_m0, q_m0) && near(p_m1, q_m1)) ||",
+            "wire        s_same = near(p_m0, q_m0) || 1'b0 &&",
+        ),
+    );
+}
+
+/// The first prediction of a two-list rectangle kept a sample out of
+/// place in the scratch buffer, so that the second combines with the
+/// wrong sample of it.
+#[test]
+fn fault_first_prediction_kept_out_of_place() {
+    fault(
+        "list 0's prediction kept a sample out of place",
+        "b_cavlc_64x48",
+        (
+            "h264_inter.v",
+            "if (w_sc && w_l[0]) sc0[w_a[6:0]] <= w_d[7:0];",
+            "if (w_sc && w_l[0]) sc0[w_a[6:0]] <= w_d[15:8];",
+        ),
+    );
 }
