@@ -28,6 +28,7 @@ depends h264_inter ^0.1.0
 depends h264_recon ^0.1.0
 depends sdram_burst ^1.0.0
 
+source rtl/h264_tok_slice.v
 source rtl/h264_dpb.v
 source rtl/h264_dec.v
 

@@ -94,8 +94,8 @@ module h264_dec #(
     // -----------------------------------------------------------------
     // bytes -> tokens -> tokens with vectors
     // -----------------------------------------------------------------
-    wire [31:0] p_tok, m_tok, d_tok, d_tok_pic;
-    wire        p_valid, p_ready, m_valid, m_ready, d_valid, d_ready;
+    wire [31:0] p_tok, s_tok, m_tok, d_tok, d_tok_pic;
+    wire        p_valid, p_ready, s_valid, s_ready, m_valid, m_ready, d_valid, d_ready;
 
     h264_parse #(.MAX_W_MBS(MAX_W_MBS)) parse (
         .clk(clk), .rst_n(rst_n),
@@ -111,9 +111,18 @@ module h264_dec #(
     wire [3:0]  col_frame;
     wire        col_short;
 
-    h264_mvpred #(.MAX_WIDTH_MBS(MAX_W_MBS)) mvpred (
+    // Two tokens of queue behind the parser: what it consumes each cycle
+    // depends on whether its output slot is free, and that is a
+    // flip-flop of this queue and not `h264_mvpred`'s state.
+    h264_tok_slice parse_out (
         .clk(clk), .rst_n(rst_n),
         .in_tok(p_tok), .in_valid(p_valid), .in_ready(p_ready),
+        .out_tok(s_tok), .out_valid(s_valid), .out_ready(s_ready)
+    );
+
+    h264_mvpred #(.MAX_WIDTH_MBS(MAX_W_MBS)) mvpred (
+        .clk(clk), .rst_n(rst_n),
+        .in_tok(s_tok), .in_valid(s_valid), .in_ready(s_ready),
         .out_tok(m_tok), .out_valid(m_valid), .out_ready(m_ready),
         .frame_idx(frame_idx), .map_valid(map_valid),
         .col_frame(col_frame), .col_short(col_short)
@@ -133,7 +142,7 @@ module h264_dec #(
             quiet <= {EW{1'b0}};
         end else begin
             if (in_valid && in_ready) eos <= in_last;
-            if (!eos || p_valid || m_valid) quiet <= {EW{1'b0}};
+            if (!eos || p_valid || s_valid || m_valid) quiet <= {EW{1'b0}};
             else if (quiet != EOS_WAIT)     quiet <= quiet + 1'b1;
         end
     end
