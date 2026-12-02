@@ -309,6 +309,10 @@ Options:
                      quicker; docs/fpga-trellis.md has what the
                      wirelength does at each. For iterating on hardware,
                      not for the bitstream you keep.
+  --place-rounds <last|best>
+                     With --timing-driven: which of the placement's timing
+                     rounds it ends on, the last (the default) or the one
+                     whose estimate was the earliest.
   --vivado-placement <f.tcl>
                      With --bitstream on the 7 series, write this implementation
                      for Vivado to load with no synthesis: <f>.tcl places and
@@ -921,6 +925,7 @@ fn spec_for(usage: &str) -> Spec {
                 "borrow-clock",
                 "east",
                 "place-effort",
+                "place-rounds",
                 "place-seed",
                 "route-attempts",
                 "route-passes",
@@ -4732,6 +4737,17 @@ fn write_xc7_bitstream(
     // fitted model: see `PlaceOptions::median_moves`. The Husky's measured
     // builds pass `--delay-model legacy`, and are placed as they were.
     options.median_moves = delay_model == reticle::fpga::xray::DelayModel::Vivado;
+    // And the placement ends on its best round, not its last, when asked:
+    // see `PlaceOptions::best_round`.
+    options.best_round = match args.option("place-rounds") {
+        None | Some("last") => false,
+        Some("best") => true,
+        Some(other) => {
+            return Err(format!(
+                "`--place-rounds` takes `last` or `best`, not `{other}`"
+            ));
+        }
+    };
     let domains = if args.flag("timing-driven") {
         let (mut timing, names) = reticle::fpga::xray::place_timing(
             design,
@@ -4960,6 +4976,12 @@ fn write_xc7_bitstream(
                     },
                     estimate.critical,
                     estimate.hpwl
+                );
+            }
+            if let Some(round) = placement_report.kept_round {
+                eprintln!(
+                    "note: the placement of round {round}'s estimate is kept, the last's being \
+                     later (`--place-rounds best`)"
                 );
             }
             if let Some((most, over)) = placement_report.clock_regions {

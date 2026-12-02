@@ -1463,6 +1463,16 @@ pub struct PlaceOptions {
     /// model, and the Husky's measured builds, made without it, keep the
     /// legacy one.
     pub median_moves: bool,
+    /// Whether a timing-driven placement ends on the round whose estimate
+    /// was the earliest rather than on the last ([`TimingRound`],
+    /// [`PlacementReport::kept_round`]). Off by default.
+    ///
+    /// A round anneals from where the last left the cells, with weights
+    /// from the last's estimate, and nothing says it ends better than it
+    /// began: `h264_dpb`'s third round took its estimate from 9.43 ns to
+    /// 11.24, and the whole H.264 decoder's from 24.44 to 25.27 with its
+    /// wirelength up by three tenths (2026-12-02).
+    pub best_round: bool,
     /// What [`refine_bels`], the pass after a route that gives the cells on
     /// late paths other bels of their tiles, times a connection inside a tile
     /// by; `None` for no such pass, and then [`place_keeping_rules`] keeps no
@@ -1539,6 +1549,7 @@ impl Default for PlaceOptions {
             memory_packing: false,
             route_throughs: RouteThroughs::default(),
             median_moves: false,
+            best_round: false,
             bel_delays: None,
         }
     }
@@ -1674,6 +1685,10 @@ pub struct PlacementReport {
     /// wirelength placement's first: empty when [`PlaceOptions::timing`] is
     /// `None`.
     pub timing: Vec<TimingRound>,
+    /// With [`PlaceOptions::best_round`], which of
+    /// [`PlacementReport::timing`]'s estimates the placement kept is the one
+    /// of, when that is not the last.
+    pub kept_round: Option<usize>,
     /// The placement's clock regions, when [`PlaceOptions::clock_regions`]
     /// gives them: the most clocks one region is asked to carry, and how
     /// many regions are asked for more than they have lines.
@@ -4031,10 +4046,34 @@ pub fn place_keeping_rules(
                 place.allowed = Some(vec![site]);
             }
         }
+        // The earliest estimate so far, its round and its placement: see
+        // `PlaceOptions::best_round`. One estimate is earlier than another
+        // by the sum of the logarithms of their domains' longest paths, as
+        // one route is than another.
+        let mut best: Option<(Vec<u64>, usize, Placement)> = None;
+        let earlier = |a: &[u64], b: &[u64]| {
+            a.iter()
+                .zip(b)
+                .filter(|(a, b)| **a > 0 && **b > 0)
+                .map(|(a, b)| (*a as f64 / *b as f64).ln())
+                .sum::<f64>()
+                < 0.0
+        };
         for _ in 0..timing.rounds {
             timing.skew_from(&placement);
             timing.launch_from(netlist, &placement);
             let (critical, round) = estimate_timing(netlist, graph, &placement, timing, &order);
+            if options.best_round
+                && best
+                    .as_ref()
+                    .is_none_or(|(least, _, _)| earlier(&round.longest_ps, least))
+            {
+                best = Some((
+                    round.longest_ps.clone(),
+                    report.timing.len(),
+                    placement.clone(),
+                ));
+            }
             report.timing.push(TimingRound {
                 hpwl: hpwl(netlist, graph, &placement),
                 ..round
@@ -4075,10 +4114,21 @@ pub fn place_keeping_rules(
         timing.skew_from(&placement);
         timing.launch_from(netlist, &placement);
         let (_, round) = estimate_timing(netlist, graph, &placement, timing, &order);
+        let last = round.longest_ps.clone();
         report.timing.push(TimingRound {
             hpwl: hpwl(netlist, graph, &placement),
             ..round
         });
+        // The first estimate is the wirelength placement's, before any
+        // round weighed a path, and is never the one kept: a placement no
+        // round touched is what `timing: None` asks for.
+        if let Some((least, at, kept)) = best
+            && at > 0
+            && earlier(&least, &last)
+        {
+            placement = kept;
+            report.kept_round = Some(at);
+        }
         report.hpwl_after = hpwl(netlist, graph, &placement);
     }
     if !options.clock_regions.is_empty() {
@@ -12511,6 +12561,118 @@ mod tests {
     /// bug and not a particular number. What it would **not** catch: a
     /// bounding box that is updated cheaply and *wrongly* — that is
     /// `the_annealers_boxes_agree_with_a_full_recount`'s job.
+    /// **With [`PlaceOptions::best_round`] the placement is the one of its
+    /// earliest estimate, and without a better round than the last it is the
+    /// last's, cell for cell.** A chain of forty tables on a 7 by 7 grid,
+    /// every fifth a register, three rounds of a short anneal, 24 seeds, each
+    /// placed both ways.
+    /// Where a round is kept it is not the first estimate (the wirelength
+    /// placement's) nor the last, its estimate is the earlier of the two,
+    /// and the placement returned estimates to exactly that figure; where
+    /// none is, the two placements are the same and estimate to the last
+    /// figure.
+    ///
+    /// Would catch the wrong round's placement returned, a later estimate
+    /// kept over an earlier, the wirelength placement kept, and the option
+    /// changing a placement it had no better round for; and the option
+    /// doing nothing, since one seed of these has a last round later than
+    /// its second and the test fails if none does. Would not catch the
+    /// option being worth having: that was measured on `h264_dpb`
+    /// (`docs/fpga-xray.md`), not here.
+    #[test]
+    fn the_best_round_is_the_placement_kept() {
+        let (arch, graph) = grid(7, 7);
+        let netlist = chain(40);
+        let mut pins = vec![PinTiming::Through; netlist.pins.len()];
+        // Every fifth table is a register: five paths end to end, which a
+        // round can only shorten one of at another's cost.
+        let mut domain = vec![PathDomain::Untimed; 40];
+        for (index, pin) in netlist.pins.iter().enumerate() {
+            if pin.instance % 5 == 0 || pin.instance == 39 {
+                pins[index] = if pin.output {
+                    PinTiming::Start
+                } else {
+                    PinTiming::End
+                };
+                domain[pin.instance] = PathDomain::Clock(0);
+            }
+        }
+        let (_, _, _, small) = timed_chain();
+        let timing = PlaceTiming {
+            pins,
+            cell: vec![0.1; 40],
+            launch: vec![0.3; 40],
+            capture: vec![0.05; 40],
+            domain,
+            rounds: 3,
+            frozen: vec![false; 40],
+            ..small
+        };
+        let order = timing_order(&netlist, &timing);
+        let estimate = |placement: &Placement, report: &PlacementReport| {
+            let local = PlaceTiming {
+                local: report.local.clone(),
+                ..timing.clone()
+            };
+            estimate_timing(&netlist, &graph, placement, &local, &order)
+                .1
+                .longest_ps
+        };
+        let mut kept = 0;
+        for seed in 1..=24 {
+            let placed = |best_round: bool| {
+                let options = PlaceOptions {
+                    seed,
+                    moves_per_temperature: Some(60),
+                    max_temperatures: 5,
+                    timing: Some(timing.clone()),
+                    best_round,
+                    ..PlaceOptions::default()
+                };
+                place(&netlist, &arch, &graph, &Constraints::default(), &options).expect("it fits")
+            };
+            let (last, last_report) = placed(false);
+            let (best, report) = placed(true);
+            assert_eq!(last_report.kept_round, None);
+            assert_eq!(report.timing, last_report.timing, "seed {seed}");
+            let figures = &report.timing;
+            match report.kept_round {
+                None => {
+                    assert_eq!(best, last, "seed {seed}");
+                    assert_eq!(
+                        estimate(&best, &report),
+                        figures.last().unwrap().longest_ps,
+                        "seed {seed}"
+                    );
+                }
+                Some(round) => {
+                    kept += 1;
+                    assert!(
+                        round >= 1 && round + 1 < figures.len(),
+                        "seed {seed}: {round}"
+                    );
+                    assert!(
+                        figures[round].longest_ps[0] < figures.last().unwrap().longest_ps[0],
+                        "seed {seed}: {figures:?}"
+                    );
+                    assert!(
+                        figures[1..]
+                            .iter()
+                            .all(|f| f.longest_ps[0] >= figures[round].longest_ps[0]),
+                        "seed {seed}: {figures:?}"
+                    );
+                    assert_eq!(
+                        estimate(&best, &report),
+                        figures[round].longest_ps,
+                        "seed {seed}"
+                    );
+                }
+            }
+        }
+        eprintln!("{kept} of 24 seeds kept a round that was not the last");
+        assert!(kept > 0, "no seed had a round later than one before it");
+    }
+
     /// **A timing round that moves nothing ends the rounds.** The chain of
     /// [`timed_chain`] placed with three timing rounds and every cell
     /// frozen, so no round can move one: the first round's anneal leaves
