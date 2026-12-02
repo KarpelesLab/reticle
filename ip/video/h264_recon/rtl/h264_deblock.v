@@ -30,10 +30,14 @@
 //   columns 4..7, and the macroblock above gives rows 6 and 7 as P's
 //   rows 2 and 3 — the chroma filter reads only p1, p0, q0 and q1.
 //
-//   An edge's line goes to `h264_dbf_filter` from a register stage that
-//   picks its eight samples and looks up its thresholds, and its result
-//   is written back two cycles later. Consecutive lines are different
-//   rows (vertical edges) or columns (horizontal), so nothing waits.
+//   An edge's line goes to the filter from a register stage that picks
+//   its eight samples and looks up its thresholds, crosses the filter's
+//   two halves (`h264_dbf_filter_a`, `_b`) with a register between
+//   them, and its result is written back three cycles after the line
+//   was taken (two, until 3 December 2026, when the filter was one
+//   piece). Consecutive lines are different rows (vertical edges) or
+//   columns (horizontal), and a row comes round again four lines later,
+//   which is the cycle after its result lands; so nothing waits.
 //
 // What leaves, and when
 //   A sample is final once nothing after it can filter it. After this
@@ -370,29 +374,39 @@ module h264_deblock #(
 
     // Stage 1: the line and its thresholds.
     reg        s1_v, s1_vert, s1_chroma;
-    reg [1:0]  s1_e, s1_r;
-    reg [3:0]  s1_c;
-    reg [1:0]  s1_k;            // rotations since the line was taken
+    reg [1:0]  s1_e;
+    reg [2:0]  s1_k;            // rotations since the line was taken, 1 to 4
     reg [63:0] s1_win;
     reg [2:0]  s1_bs;
     reg [7:0]  s1_alpha;
     reg [4:0]  s1_beta, s1_tc0;
 
-    wire [7:0] f_p2, f_p1, f_p0, f_q0, f_q1, f_q2;
-    h264_dbf_filter filter (
+    wire [137:0] f_mid;
+    h264_dbf_filter_a filter_a (
         .p3(s1_win[7:0]),   .p2(s1_win[15:8]),  .p1(s1_win[23:16]), .p0(s1_win[31:24]),
         .q0(s1_win[39:32]), .q1(s1_win[47:40]), .q2(s1_win[55:48]), .q3(s1_win[63:56]),
         .bs(s1_bs), .chroma(s1_chroma),
         .alpha(s1_alpha), .beta(s1_beta), .tc0(s1_tc0),
+        .mid(f_mid)
+    );
+
+    // Stage 2: what the line decided.
+    reg         s2_v, s2_vert;
+    reg [1:0]   s2_e;
+    reg [2:0]   s2_k;
+    reg [137:0] s2_mid;
+
+    wire [7:0] f_p2, f_p1, f_p0, f_q0, f_q1, f_q2;
+    h264_dbf_filter_b filter_b (
+        .mid(s2_mid),
         .p2o(f_p2), .p1o(f_p1), .p0o(f_p0), .q0o(f_q0), .q1o(f_q1), .q2o(f_q2)
     );
 
-    // Stage 2: the six results, and where they go.
-    reg        s2_v, s2_vert;
-    reg [1:0]  s2_e, s2_r;
-    reg [3:0]  s2_c;
-    reg [1:0]  s2_k;
-    reg [47:0] s2_out;          // p2 lowest .. q2 highest
+    // Stage 3: the six results, and where they go.
+    reg        s3_v, s3_vert;
+    reg [1:0]  s3_e;
+    reg [2:0]  s3_k;
+    reg [47:0] s3_out;          // p2 lowest .. q2 highest
 
     // -----------------------------------------------------------------
     // Emission
@@ -464,12 +478,13 @@ module h264_deblock #(
     wire       x_lb    = x_land && (band == 2'd0) && has_top && (luma || (tm1 < 6'd4));
     wire [1:0] x_lbrow = luma ? tm1[3:2] : {1'b1, tm1[1]};
     wire [1:0] x_lbw   = luma ? tm1[1:0] : {1'b0, tm1[0]};
-    wire       v_wb    = s2_v && s2_vert;
-    wire       h_wb    = s2_v && !s2_vert;
+    wire       v_wb    = s3_v && s3_vert;
+    wire       h_wb    = s3_v && !s3_vert;
 
     // Where the line taken k rotations ago is now: row 4 - k, column
-    // 16 - k (8 - k for chroma).
-    wire [1:0] wb_k = s2_k + {1'b0, s2_vert ? rot_v : rot_h};
+    // 16 - k (8 - k for chroma). Four rotations bring a row back to
+    // row 0, where the next edge takes it the cycle after.
+    wire [2:0] wb_k = s3_k + {2'b00, s3_vert ? rot_v : rot_h};
     reg [511:0] qr, pr;
     reg [127:0] lrr;
 
@@ -497,24 +512,24 @@ module h264_deblock #(
         pn = pr;
         ln = lrr;
         // Put results back where their line has turned to.
-        for (r = 1; r < 4; r = r + 1) begin
+        for (r = 0; r < 4; r = r + 1) begin
             for (c = 0; c < 4; c = c + 1) begin
                 for (j = 0; j < 6; j = j + 1) begin
-                    if (v_wb && wb_k == 4 - r && s2_e == c) begin
+                    if (v_wb && wb_k == 4 - r && s3_e == c) begin
                         if (4 * c + 1 + j < 4)
-                            ln[32 * r + 8 * (4 * c + 1 + j) +: 8] = s2_out[8 * j +: 8];
+                            ln[32 * r + 8 * (4 * c + 1 + j) +: 8] = s3_out[8 * j +: 8];
                         else
-                            qn[128 * r + 8 * (4 * c + j - 3) +: 8] = s2_out[8 * j +: 8];
+                            qn[128 * r + 8 * (4 * c + j - 3) +: 8] = s3_out[8 * j +: 8];
                     end
                 end
             end
         end
-        for (c = 5; c < 16; c = c + 1) begin
-            if (h_wb && ((luma && c >= 13 && wb_k == 16 - c) ||
-                         (!luma && c >= 5 && c <= 7 && wb_k == 8 - c))) begin
+        for (c = 4; c < 16; c = c + 1) begin
+            if (h_wb && ((luma && c >= 12 && wb_k == 16 - c) ||
+                         (!luma && c >= 4 && c <= 7 && wb_k == 8 - c))) begin
                 for (r = 0; r < 4; r = r + 1) begin
-                    if (r >= 1) pn[128 * r + 8 * c +: 8] = s2_out[8 * (r - 1) +: 8];
-                    if (r <= 2) qn[128 * r + 8 * c +: 8] = s2_out[24 + 8 * r +: 8];
+                    if (r >= 1) pn[128 * r + 8 * c +: 8] = s3_out[8 * (r - 1) +: 8];
+                    if (r <= 2) qn[128 * r + 8 * c +: 8] = s3_out[24 + 8 * r +: 8];
                 end
             end
         end
@@ -538,11 +553,11 @@ module h264_deblock #(
             ph <= PH_IDLE; plane <= 2'd0; band <= 2'd0; t <= 6'd0; emit_cur <= 1'b0;
             done <= 1'b0;
             qb <= 512'd0; pb <= 512'd0; lr <= 128'd0;
-            s1_v <= 1'b0; s1_vert <= 1'b0; s1_chroma <= 1'b0; s1_e <= 2'd0; s1_r <= 2'd0;
-            s1_c <= 4'd0; s1_k <= 2'd0; s2_k <= 2'd0; s1_win <= 64'd0; s1_bs <= 3'd0; s1_alpha <= 8'd0;
+            s1_v <= 1'b0; s1_vert <= 1'b0; s1_chroma <= 1'b0; s1_e <= 2'd0;
+            s1_k <= 3'd0; s2_k <= 3'd0; s3_k <= 3'd0; s1_win <= 64'd0; s1_bs <= 3'd0; s1_alpha <= 8'd0;
             s1_beta <= 5'd0; s1_tc0 <= 5'd0;
-            s2_v <= 1'b0; s2_vert <= 1'b0; s2_e <= 2'd0; s2_r <= 2'd0; s2_c <= 4'd0;
-            s2_out <= 48'd0;
+            s2_v <= 1'b0; s2_vert <= 1'b0; s2_e <= 2'd0; s2_mid <= 138'd0;
+            s3_v <= 1'b0; s3_vert <= 1'b0; s3_e <= 2'd0; s3_out <= 48'd0;
             er <= 6'd0; ek <= 3'd0;
             cur_we <= 1'b0; cur_wa <= 7'd0; cur_wd <= 32'd0;
             left_we <= 1'b0; left_wa <= 7'd0; left_wd <= 32'd0;
@@ -562,9 +577,7 @@ module h264_deblock #(
                 s1_vert   <= op_vert;
                 s1_chroma <= !luma;
                 s1_e      <= op_e;
-                s1_r      <= op_r;
-                s1_c      <= op_c;
-                s1_k      <= 2'd1;
+                s1_k      <= 3'd1;
                 s1_win    <= win;
                 s1_bs     <= op_bs;
                 s1_alpha  <= tb_alpha;
@@ -575,10 +588,15 @@ module h264_deblock #(
             if (s1_v) begin
                 s2_vert <= s1_vert;
                 s2_e    <= s1_e;
-                s2_r    <= s1_r;
-                s2_c    <= s1_c;
-                s2_k    <= s1_k + {1'b0, s1_vert ? rot_v : rot_h};
-                s2_out  <= {f_q2, f_q1, f_q0, f_p0, f_p1, f_p2};
+                s2_k    <= s1_k + {2'b00, s1_vert ? rot_v : rot_h};
+                s2_mid  <= f_mid;
+            end
+            s3_v <= s2_v;
+            if (s2_v) begin
+                s3_vert <= s2_vert;
+                s3_e    <= s2_e;
+                s3_k    <= s2_k + {2'b00, s2_vert ? rot_v : rot_h};
+                s3_out  <= {f_q2, f_q1, f_q0, f_p0, f_p1, f_p2};
             end
             case (ph)
                 PH_IDLE: if (go) begin
@@ -611,7 +629,8 @@ module h264_deblock #(
 
                 PH_V: begin
                     t <= t + 6'd1;
-                    // Two cycles after the last line for its result to land.
+                    // The last line's result lands at the end of this
+                    // cycle, three after the line was taken.
                     if (t == {1'b0, nwords} + 6'd2) begin
                         ph <= PH_H;
                         t  <= 6'd0;
