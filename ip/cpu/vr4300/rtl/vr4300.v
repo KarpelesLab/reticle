@@ -708,64 +708,50 @@ module vr4300 #(
     wire [63:0] fpc    = peek ? npc : pc;
     wire [63:0] xva    = use_pc ? fpc : maddr;
 
-    wire [1:0]  x_top    = xva[63:62];
-    wire        x_low40  = (xva[61:40] == 22'd0);
-    wire        x_low31  = (xva[63:31] == 33'd0);
-    wire        x_sext   = (xva[63:32] == {32{xva[31]}});
-    wire        x_compat = (xva[63:31] == {33{1'b1}});
-    wire        x_csseg  = x_compat & (xva[30:29] == 2'b10);
-
     // A refill uses the XTLB vector when the current mode's own X bit
     // is set.
     wire       seg_xtlb = m_user ? st_ux : m_sup ? st_sx : st_kx;
 
-    reg        seg_bad;
-    reg        seg_direct;
-    reg        seg_c;       // an unmapped address that is cached
-    reg [31:0] seg_pa;
-    wire       k0_on = (cfg_k0[2:0] != 3'd2);
-    always @(*) begin
-        seg_bad    = 1'b0;
-        seg_direct = 1'b0;
-        seg_c      = 1'b0;
-        seg_pa     = xva[31:0];
-        if (m_user) begin
-            seg_bad = st_ux ? ~((x_top == 2'd0) & x_low40) : ~x_low31;
-        end else if (m_sup) begin
-            if (st_sx)
-                seg_bad = ~((~x_top[1] & x_low40) | x_csseg);
-            else
-                seg_bad = ~(x_low31 | x_csseg);
-        end else if (st_kx & ~x_compat) begin
-            case (x_top)
-                2'd0: begin
-                    if (~x_low40)              seg_bad    = 1'b1;
-                    else if (st_erl & x_low31) seg_direct = 1'b1;
-                end
-                2'd1: seg_bad = ~x_low40;
-                2'd2: begin
-                    if (xva[58:32] != 27'd0) seg_bad    = 1'b1;
-                    else begin
-                        seg_direct = 1'b1;
-                        seg_c      = (xva[61:59] != 3'd2);
-                    end
-                end
-                default: seg_bad = ~(x_low40 & (xva[39:31] != 9'h1FF));
-            endcase
-        end else if (~x_sext) begin
-            seg_bad = 1'b1;
-        end else if (~xva[31]) begin
-            seg_direct = st_erl;
-        end else if (~xva[30]) begin
-            seg_direct = 1'b1;
-            seg_c      = ~xva[29] & k0_on;         // kseg0, not kseg1
-            seg_pa     = {3'b000, xva[28:0]};
-        end
-    end
+    // Which segment an address is in is worked out a state before the
+    // address is used, and kept beside it: for a load or a store out of
+    // the adder in EXEC, as `maddr` is; for a fetch out of the program
+    // counter the instruction in flight will leave behind — `npc` — and,
+    // when that is not where it went or the mode it was judged in is not
+    // the mode any more, out of the program counter itself for the one
+    // clock FETCH then waits (`fs_good`). Worked out in the state that
+    // uses it, it was the first third of the latest paths in the core.
+    wire        k0_on = (cfg_k0[2:0] != 3'd2);
+    wire        ahead = ~use_pc;
+    wire [63:0] fs_va = ahead ? npc : fpc;
+    wire        fs_bad_d, fs_direct_d, fs_c_d, fs_k_d;
+    wire        ms_bad_d, ms_direct_d, ms_c_d, ms_k_d;
+    reg         fs_bad, fs_direct, fs_c, fs_k, fs_good;
+    reg         ms_bad, ms_direct, ms_c, ms_k;
+
+    vr4300_seg u_fseg (
+        .va(fs_va), .user(m_user), .sup(m_sup), .ux(st_ux), .sx(st_sx),
+        .kx(st_kx), .erl(st_erl), .k0_on(k0_on),
+        .bad(fs_bad_d), .direct(fs_direct_d), .cached(fs_c_d), .k(fs_k_d)
+    );
+    vr4300_seg u_mseg (
+        .va(sum), .user(m_user), .sup(m_sup), .ux(st_ux), .sx(st_sx),
+        .kx(st_kx), .erl(st_erl), .k0_on(k0_on),
+        .bad(ms_bad_d), .direct(ms_direct_d), .cached(ms_c_d), .k(ms_k_d)
+    );
+
+    wire        seg_bad    = use_pc ? fs_bad    : ms_bad;
+    wire        seg_direct = use_pc ? fs_direct : ms_direct;
+    // An unmapped address that is cached; and one in kseg0 or kseg1,
+    // whose top three bits go.
+    wire        seg_c      = use_pc ? fs_c      : ms_c;
+    wire        seg_k      = use_pc ? fs_k      : ms_k;
+    wire [31:0] seg_pa     = seg_k ? {3'b000, xva[28:0]} : xva[31:0];
     wire seg_mapped = ~seg_bad & ~seg_direct;
 
-    // The TLB is searched for the address in hand, or for EntryHi.
-    wire        probing  = (state == S_TLB) & (tlb_for == T_PROBE);
+    // The TLB is searched for the address in hand, or for EntryHi, in
+    // the state before TLB — FETCH or MEM finding it needs a
+    // translation, EXEC decoding TLBP — and answers in TLB.
+    wire        probing  = (state == S_EXEC) & d_tlbp;
     wire        tlb_we;
     wire [4:0]  tlb_widx;
     wire        tlb_hit;
@@ -840,10 +826,10 @@ module vr4300 #(
     wire f_adr    = (fpc[1:0] != 2'b00) | seg_bad;
     wire f_miss   = seg_mapped & xl_ok & ~xl_hit;
     wire f_inv    = seg_mapped & xl_ok & xl_hit & ~xl_v;
-    wire f_bad    = f_free & (f_adr | f_miss | f_inv);
+    wire f_bad    = f_free & fs_good & (f_adr | f_miss | f_inv);
     wire f_fault  = f_bad & ~peek;
-    wire f_need   = f_free & ~f_adr & seg_mapped & ~xl_ok;
-    wire f_go     = f_free & ~f_adr & (~seg_mapped | (xl_ok & xl_hit & xl_v));
+    wire f_need   = f_free & fs_good & ~f_adr & seg_mapped & ~xl_ok;
+    wire f_go     = f_free & fs_good & ~f_adr & (~seg_mapped | (xl_ok & xl_hit & xl_v));
 
     // The peek: a word that cannot be read counts as none, and Cause.CE
     // is the coprocessor number of a COPz instruction, else zero.
@@ -1140,7 +1126,7 @@ module vr4300 #(
     wire commit_exec  = exec_ok & ~d_mem & ~d_md & ~d_tlbp & ~d_fp;
     wire commit_fp    = in_fp & fp_done & ~fp_fault;
     wire commit_md    = (state == S_MD) & md_done;
-    wire commit_probe = probing;
+    wire commit_probe = (state == S_TLB) & (tlb_for == T_PROBE);
     wire mem1_done    = m_bus1 & a_ready;
     wire commit_mem   = (m_ready & ~m_cop & m_sc_fail)
                       | (mem1_done & (~m_dword | m_skip2))
@@ -1232,7 +1218,10 @@ module vr4300 #(
     // The lookups.
     wire [10:0] d_need = in_mem2 ? {maddr[12:3], 1'b1}
                        : m_dword ? {maddr[12:3], 1'b0} : maddr[12:2];
-    wire ic_ok  = ic_vld & (ic_ra_q == fpc[13:2]);
+    // The instruction's lookup was of the address `fs_good` vouches for
+    // — the two are chosen alike — so a fetch that goes ahead finds the
+    // right line out whenever the memory was not the sequencer's.
+    wire ic_ok  = ic_vld;
     wire ic_cok = ic_vld & (ic_ra_q[11:3] == maddr[13:5]);   // for CACHE
     wire dt_ok  = dc_vld & (dc_ra_q[10:2] == maddr[12:4]);
     wire dd_ok  = dc_vld & (dc_ra_q == d_need);
@@ -1323,7 +1312,6 @@ module vr4300 #(
     // and the routed estimate was 17.10 ns, ending at this address; as
     // it is now, 15.77.) For data it is the address EXEC is adding up,
     // else the word wanted.
-    wire        ahead   = ~use_pc;
     // Written back, a line's next word is asked for as this one is taken.
     wire [2:0]  c_nx    = (c_wbw & bus_ready) ? c_cnt + 3'd1 : c_cnt;
     wire [11:0] ic_ra   = seq               ? {c_idx, c_nx}
@@ -1471,6 +1459,16 @@ module vr4300 #(
             nmi_pend   <= 1'b0;
             llbit      <= 1'b0;
             peek       <= 1'b0;
+            // The reset vector is in kseg1.
+            fs_bad     <= 1'b0;
+            fs_direct  <= 1'b1;
+            fs_c       <= 1'b0;
+            fs_k       <= 1'b1;
+            fs_good    <= 1'b1;
+            ms_bad     <= 1'b0;
+            ms_direct  <= 1'b0;
+            ms_c       <= 1'b0;
+            ms_k       <= 1'b0;
             cs         <= C_IDLE;
             c_i        <= 1'b0;
             c_idx      <= 9'd0;
@@ -1615,6 +1613,23 @@ module vr4300 #(
                     // MEM2 and MD only wait for their commit.
                 end
             endcase
+
+            // ---- the segment, ahead of its address ----
+            fs_bad    <= fs_bad_d;
+            fs_direct <= fs_direct_d;
+            fs_c      <= fs_c_d;
+            fs_k      <= fs_k_d;
+            // Not what the fetch will want when the program counter does
+            // not go on to `npc`, or Status or Config.K0 is written.
+            fs_good   <= ~(take_exc | f_nmi
+                           | (commit_exec & (d_eret | nullify
+                                             | (d_c0wr & ((rd == 5'd12) | (rd == 5'd16))))));
+            if (in_exec) begin
+                ms_bad    <= ms_bad_d;
+                ms_direct <= ms_direct_d;
+                ms_c      <= ms_c_d;
+                ms_k      <= ms_k_d;
+            end
 
             // ---- the caches' sequencer ----
             ic_ra_q <= ic_ra;

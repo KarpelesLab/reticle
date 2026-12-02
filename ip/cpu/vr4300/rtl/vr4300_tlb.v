@@ -9,8 +9,13 @@
 //              an address space number. An entry matches when its region
 //              is the address's, its page number equals the address's in
 //              every bit its mask does not cover, and it is global or its
-//              address space number is the one asked for. `hit` and
-//              `hidx` are combinational; the lowest-numbered match wins.
+//              address space number is the one asked for. The
+//              lowest-numbered match wins. `hit` and `hidx` are
+//              registered: they answer what was asked on the edge
+//              before, so the 32 comparisons and the reading of the
+//              entry they pick are two paths and not one.
+//              (Combinational, with the read behind them in one cycle,
+//              they were the core's latest path from its first build.)
 //     read     the whole entry at `ridx`, combinationally.
 //     write    on a rising edge with `we`, entry `widx` takes the fields
 //              on the `w*` ports.
@@ -22,8 +27,9 @@
 //
 //   The match fields are flip-flops, because all 32 are compared at
 //   once; the whole entry is also in `ram`, read at one address, which
-//   is distributed RAM. `raddr_sel` picks that address: the matching
-//   entry while a translation is being made, `ridx` otherwise.
+//   is distributed RAM. `raddr_sel` picks that address: the entry the
+//   last lookup matched while a translation is being made, `ridx`
+//   otherwise.
 //
 // What it does not do
 //   It does not detect two entries matching one address. The part's
@@ -125,8 +131,20 @@ module vr4300_tlb (
         end
     end
 
-    assign hit  = |match;
-    assign hidx = first;
+    reg       hit_q;
+    reg [4:0] first_q;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            hit_q   <= 1'b0;
+            first_q <= 5'd0;
+        end else begin
+            hit_q   <= |match;
+            first_q <= first;
+        end
+    end
+
+    assign hit  = hit_q;
+    assign hidx = first_q;
 
     // -----------------------------------------------------------------
     // The whole entry, for the frames and for TLBR.
@@ -137,7 +155,7 @@ module vr4300_tlb (
         if (we) ram[widx] <= {wmask, wr, wvpn2_kept, wasid, wg, wlo0, wlo1};
     end
 
-    wire [4:0]  raddr = raddr_sel ? first : ridx;
+    wire [4:0]  raddr = raddr_sel ? first_q : ridx;
     wire [93:0] rd    = ram[raddr];
 
     assign rmask = rd[93:88];

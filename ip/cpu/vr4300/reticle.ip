@@ -12,6 +12,7 @@ description "NEC VR4300 integer core: MIPS III in 64 bits, big-endian, with CP0,
 top vr4300
 target xc7
 
+source rtl/vr4300_seg.v
 source rtl/vr4300_tlb.v
 source rtl/vr4300_muldiv.v
 source rtl/vr4300_fpu.v

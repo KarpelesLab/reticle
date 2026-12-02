@@ -904,8 +904,8 @@ fn a_broken_cache_does_not_pass() {
     let faults = [
         (
             "Config.K0 does not switch kseg0's cache off",
-            "seg_c      = ~xva[29] & k0_on;",
-            "seg_c      = ~xva[29];",
+            "cached = ~va[29] & k0_on;",
+            "cached = ~va[29];",
             "cache_config_k0",
         ),
         (
@@ -969,9 +969,9 @@ fn a_broken_cache_does_not_pass() {
             "cache_instructions",
         ),
         (
-            "an instruction is looked for where the last one was",
-            "wire ic_ok  = ic_vld & (ic_ra_q == fpc[13:2]);",
-            "wire ic_ok  = ic_vld;",
+            "a fetch does not wait when its segment and its line were another address's",
+            "fs_good   <= ~(take_exc | f_nmi",
+            "fs_good   <= 1'b1 | (take_exc | f_nmi",
             "cache_random_001",
         ),
         (
@@ -1144,7 +1144,7 @@ fn fpu_instructions_take_the_clocks_the_header_says() {
     let program: [(u32, u64, &str); 20] = [
         (0x3C01_2400, 2, "LUI"),
         (0x4081_6000, 2, "MTC0 Status: CU1 and FR"),
-        (0x3C02_3FF0, 2, "LUI"),
+        (0x3C02_3FF0, 3, "LUI, after a write to Status"),
         (0x0002_103C, 2, "DSLL32: 1.0"),
         (0x3C03_4008, 2, "LUI"),
         (0x0003_183C, 2, "DSLL32: 3.0"),
