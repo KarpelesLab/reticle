@@ -82,9 +82,10 @@
 //   consecutive cycles of the same multiplexer, held in three registers.
 //
 //   This is slower than it was and far smaller: an Intra_4x4 block
-//   costs 21 cycles (13 lanes and one for the last to reach the line, 4
-//   words, 3 to let the last word land in the neighbour registers) and
-//   an Intra_8x8 block 45 (26, 16, 3),
+//   costs 21 cycles (13 lanes and two for the last to reach the line, 4
+//   words, 2 before the next block, whose first lane is read as the
+//   last word lands in the neighbour registers) and an Intra_8x8 block
+//   45 (27, 16, 2),
 //   against 5 a block when every two- and three-tap average of the line
 //   was formed at once — which for a 25-lane line was 4 000 lookup
 //   tables, most of them multiplexers choosing among the averages.
@@ -300,8 +301,8 @@ module h264_intra #(
     // The block at a time fetch: a row of a 4x4 block, or a word of an
     // 8x8 one, which is a row of one of its 4x4 quarters.
     wire [5:0] n_g     = t8 ? 6'd25 : 6'd13;        // lanes to gather
-    wire [5:0] n_w     = t8 ? 6'd26 : 6'd14;        // the first fetch: the last lane is being written
-    wire [5:0] n_f     = t8 ? 6'd42 : 6'd18;        // the step after the last fetch
+    wire [5:0] n_w     = t8 ? 6'd27 : 6'd15;        // the first fetch: the last lane is being written
+    wire [5:0] n_f     = t8 ? 6'd43 : 6'd19;        // the step after the last fetch
     wire [5:0] n_last  = t8 ? 6'd44 : 6'd20;        // the block's last step
     wire       n_run   = (state == ST_LUMA) && is_n;
     wire       gather  = n_run && (s0_r < n_g);
@@ -390,13 +391,23 @@ module h264_intra #(
         end
     end
 
+    // Where the lane is, a cycle before its sample is read: working it
+    // out and the multiplexer behind it were one cycle. The block's
+    // steps are as many as they were, because the block before has its
+    // last word in the neighbour registers at this block's step 1,
+    // where the first lane is now read.
+    reg        gq_v;
+    reg [4:0]  gq_j;
+    reg [1:0]  gq_src;
+    reg [3:0]  gq_idx;
+
     reg [7:0] g_now;
     always @* begin
-        case (g_src)
-            2'd0:    g_now = byte16(rowr, g_idx);
-            2'd1:    g_now = byte16(cg, g_idx);
-            2'd2:    g_now = byte16(colb, g_idx);
-            default: g_now = byte8(ar, g_idx[2:0]);
+        case (gq_src)
+            2'd0:    g_now = byte16(rowr, gq_idx);
+            2'd1:    g_now = byte16(cg, gq_idx);
+            2'd2:    g_now = byte16(colb, gq_idx);
+            default: g_now = byte8(ar, gq_idx[2:0]);
         endcase
     end
 
@@ -764,6 +775,7 @@ module h264_intra #(
             done <= 1'b0;
             s0_y <= 4'd0; s0_w <= 2'd0; s0_p <= 2'd0; s0_k <= 4'd0; s0_r <= 6'd0;
             sp_v <= 1'b0; sp_r <= 2'd0; sp_bx <= 2'd0; sp_by <= 2'd0;
+            gq_v <= 1'b0; gq_j <= 5'd0; gq_src <= 2'd0; gq_idx <= 4'd0;
             g_v <= 1'b0; g_j <= 5'd0; w_v <= 1'b0; w_j <= 5'd0;
             w_lo <= 8'd0; w_mid <= 8'd0; w_hi <= 8'd0;
             acc_l <= 11'd0; acc_t <= 11'd0; pk <= 96'd0; pk_dc <= 4'd0;
@@ -851,8 +863,12 @@ module h264_intra #(
             end
 
             // ---- the gather: a lane a cycle into the line ----
-            g_v   <= gather;
-            g_j   <= gj;
+            gq_v   <= gather;
+            gq_j   <= gj;
+            gq_src <= g_src;
+            gq_idx <= g_idx;
+            g_v   <= gq_v;
+            g_j   <= gq_j;
             w_hi  <= g_now;
             w_v   <= g_v;
             w_j   <= g_j;
