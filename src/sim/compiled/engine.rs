@@ -104,6 +104,200 @@ pub(crate) struct State {
     pub(crate) effects: Vec<Effect>,
     pending: Vec<Pending>,
     scratch: Scratch,
+    /// The two operation lists cut into groups that can be skipped.
+    comb_groups: Vec<Group>,
+    seq_groups: Vec<Group>,
+    /// A count per memory that goes up whenever the memory is written.
+    mem_ver: Vec<u64>,
+    /// The words some skippable group writes.
+    driven: Vec<bool>,
+    /// Groups run and groups skipped, for [`State::activity`].
+    ran: u64,
+    skipped: u64,
+    /// False to run every group every time, as the engine did before it
+    /// had groups: the reference the skipping is tested against.
+    skip: bool,
+}
+
+/// How many operations a [`Group`] holds at most.
+const GROUP_OPS: usize = 48;
+
+/// After this many runs in a row a group is taken to be busy...
+const HOT_RUNS: u8 = 8;
+/// ...and is run this many cycles without being asked whether it must.
+const COAST_CYCLES: u8 = 24;
+
+/// A run of consecutive operations that is skipped when nothing it reads
+/// has changed since it last ran.
+///
+/// The program is in single assignment form, so the slots a group writes
+/// are written by nothing else and still hold what the group last put
+/// there. If every word the group reads from outside itself — and the
+/// contents of every memory it reads — is what it was then, running the
+/// group again would write the same values, and it is not run. That is
+/// the whole argument, and it is why three kinds of group are never
+/// skipped (`always`): one that queues a memory write or a side effect,
+/// which is an action and not a value; and one that writes into the
+/// state region, as the asynchronous-reset prologue does, because the
+/// commit writes there too.
+#[derive(Clone, Debug)]
+struct Group {
+    /// The operations, as a range of the list the group is of.
+    ops: std::ops::Range<usize>,
+    /// The words read from outside the group.
+    support: Box<[u32]>,
+    /// The memories read.
+    mems: Box<[u32]>,
+    /// What `support` held, then each memory's version, at the last run.
+    snap: Vec<u64>,
+    always: bool,
+    /// `snap` is what the group last ran from.
+    valid: bool,
+    hot: u8,
+    coast: u8,
+}
+
+/// The slots an operation reads, its destination, the memory it reads,
+/// and whether it is an action rather than a value.
+fn op_io(op: &Op, reads: &mut Vec<Slot>) -> (Option<Slot>, Option<u32>, bool) {
+    reads.clear();
+    match op {
+        Op::Resize { dst, a }
+        | Op::Unary { dst, a, .. }
+        | Op::Lut { dst, a, .. }
+        | Op::Replicate { dst, a, .. }
+        | Op::Extract { dst, a, .. } => {
+            reads.push(*a);
+            (Some(*dst), None, false)
+        }
+        Op::Binary { dst, a, b, .. } => {
+            reads.extend([*a, *b]);
+            (Some(*dst), None, false)
+        }
+        Op::Mux { dst, s, a, b } | Op::Pmux { dst, s, a, b } => {
+            reads.extend([*s, *a, *b]);
+            (Some(*dst), None, false)
+        }
+        Op::Concat { dst, parts } => {
+            reads.extend(parts.iter().copied());
+            (Some(*dst), None, false)
+        }
+        Op::DynExtract { dst, a, off, .. } => {
+            reads.extend([*a, *off]);
+            (Some(*dst), None, false)
+        }
+        Op::DynIndex { dst, a, index, .. } => {
+            reads.extend([*a, *index]);
+            (Some(*dst), None, false)
+        }
+        Op::Insert {
+            dst, base, part, ..
+        } => {
+            reads.extend([*base, *part]);
+            (Some(*dst), None, false)
+        }
+        Op::DynInsert {
+            dst,
+            base,
+            part,
+            index,
+            ..
+        } => {
+            reads.extend([*base, *part, *index]);
+            (Some(*dst), None, false)
+        }
+        Op::MemRead { dst, mem, addr } => {
+            reads.push(*addr);
+            (Some(*dst), Some(*mem), false)
+        }
+        Op::MemWrite { .. }
+        | Op::Display { .. }
+        | Op::Assert { .. }
+        | Op::Finish { .. }
+        | Op::Stop { .. } => (None, None, true),
+    }
+}
+
+/// How many operations of the whole program write each word. Single
+/// assignment says one; a word with more is written by something a group
+/// cannot answer for, and the groups that write it are never skipped.
+fn writers_of(prog: &Program) -> Vec<u8> {
+    let mut count = vec![0u8; prog.init.len()];
+    let mut reads = Vec::new();
+    for op in prog.comb.iter().chain(&prog.seq) {
+        if let (Some(dst), _, _) = op_io(op, &mut reads) {
+            for w in dst.range() {
+                count[w] = count[w].saturating_add(1);
+            }
+        }
+    }
+    count
+}
+
+/// Cuts an operation list into groups. `driven` is given every word a
+/// group that may be skipped writes.
+fn groups_of(prog: &Program, ops: &[Op], writers: &[u8], driven: &mut [bool]) -> Vec<Group> {
+    let state = prog.state_cur..prog.state_cur + prog.state_len;
+    let mut out = Vec::new();
+    let mut reads = Vec::new();
+    let mut written = std::collections::HashSet::new();
+    let mut start = 0;
+    while start < ops.len() {
+        let end = (start + GROUP_OPS).min(ops.len());
+        let mut support: Vec<u32> = Vec::new();
+        let mut mems: Vec<u32> = Vec::new();
+        let mut always = false;
+        written.clear();
+        for op in &ops[start..end] {
+            let (dst, mem, action) = op_io(op, &mut reads);
+            always |= action;
+            for slot in &reads {
+                for w in slot.range() {
+                    let w = u32::try_from(w).unwrap_or(u32::MAX);
+                    if !written.contains(&w) {
+                        support.push(w);
+                    }
+                }
+            }
+            mems.extend(mem);
+            if let Some(dst) = dst {
+                for w in dst.range() {
+                    always |= state.contains(&w) || writers[w] > 1;
+                    written.insert(u32::try_from(w).unwrap_or(u32::MAX));
+                }
+            }
+        }
+        support.sort_unstable();
+        support.dedup();
+        mems.sort_unstable();
+        mems.dedup();
+        if !always {
+            for w in &written {
+                driven[*w as usize] = true;
+            }
+        }
+        out.push(Group {
+            ops: start..end,
+            snap: Vec::with_capacity(support.len() + mems.len()),
+            support: support.into_boxed_slice(),
+            mems: mems.into_boxed_slice(),
+            always,
+            valid: false,
+            hot: 0,
+            coast: 0,
+        });
+        start = end;
+    }
+    out
+}
+
+/// Which of a program's two operation lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum List {
+    /// The combinational region.
+    Comb,
+    /// The clock edge.
+    Seq,
 }
 
 /// The mask of a value that fits one word.
@@ -159,12 +353,52 @@ fn as_logic(w: &[u64], s: Slot) -> Logic {
 impl State {
     /// The state a program starts in.
     pub(crate) fn new(prog: &Program) -> State {
+        let mut driven = vec![false; prog.init.len()];
+        let writers = writers_of(prog);
+        let comb_groups = groups_of(prog, &prog.comb, &writers, &mut driven);
+        let seq_groups = groups_of(prog, &prog.seq, &writers, &mut driven);
         State {
             regs: prog.init.clone(),
             mems: prog.mems.iter().map(|m| m.init.clone()).collect(),
             effects: Vec::new(),
             pending: Vec::new(),
             scratch: Scratch::with_capacity(prog.widest),
+            comb_groups,
+            seq_groups,
+            mem_ver: vec![0; prog.mems.len()],
+            driven,
+            ran: 0,
+            skipped: 0,
+            skip: true,
+        }
+    }
+
+    /// Turns the skipping of unchanged groups on or off.
+    pub(crate) fn set_skipping(&mut self, on: bool) {
+        self.skip = on;
+        self.invalidate();
+    }
+
+    /// A hash of the whole register file, and of every memory if asked.
+    pub(crate) fn digest(&self, with_mems: bool) -> u64 {
+        let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
+        let mut mix = |w: u64| hash = (hash ^ w).wrapping_mul(0x0000_0100_0000_01B3);
+        self.regs.iter().copied().for_each(&mut mix);
+        if with_mems {
+            self.mems.iter().flatten().copied().for_each(&mut mix);
+        }
+        hash
+    }
+
+    /// Groups run and groups skipped so far.
+    pub(crate) fn activity(&self) -> (u64, u64) {
+        (self.ran, self.skipped)
+    }
+
+    /// Makes every group run the next time its list does.
+    fn invalidate(&mut self) {
+        for g in self.comb_groups.iter_mut().chain(&mut self.seq_groups) {
+            g.valid = false;
         }
     }
 
@@ -190,6 +424,12 @@ impl State {
         blank(sd, s);
         words::resize_into(sd, s.width, sa, value.width(), value.is_signed());
         store(&mut self.regs, s, sd);
+        // A value put where the program itself writes is to be
+        // overwritten at the next settle, as it always was: nothing may
+        // be skipped on the strength of what was there before.
+        if s.range().any(|w| self.driven[w]) {
+            self.invalidate();
+        }
     }
 
     /// One element of a memory as a [`Logic`], or `None` out of range.
@@ -227,13 +467,66 @@ impl State {
         for i in 0..layout.elem_words {
             data[lo + i] = src.get(i).copied().unwrap_or(0);
         }
+        self.mem_ver[mem] += 1;
         true
     }
 
-    /// Runs one op list from start to end.
-    pub(crate) fn run(&mut self, prog: &Program, ops: &[Op]) {
-        for op in ops {
-            self.exec(prog, op);
+    /// Runs one of the program's two op lists from start to end, leaving
+    /// out each group whose inputs are what they were when it last ran.
+    pub(crate) fn run(&mut self, prog: &Program, list: List) {
+        let (ops, mut groups) = match list {
+            List::Comb => (&prog.comb, std::mem::take(&mut self.comb_groups)),
+            List::Seq => (&prog.seq, std::mem::take(&mut self.seq_groups)),
+        };
+        for g in &mut groups {
+            let run = if g.always || !self.skip {
+                true
+            } else if g.coast > 0 {
+                // Busy lately: run without asking, and so without a
+                // record of what it ran from.
+                g.coast -= 1;
+                g.valid = false;
+                true
+            } else {
+                let n = g.support.len();
+                let same = g.valid
+                    && g.support
+                        .iter()
+                        .zip(&g.snap)
+                        .all(|(w, was)| self.regs[*w as usize] == *was)
+                    && g.mems
+                        .iter()
+                        .zip(&g.snap[n..])
+                        .all(|(m, was)| self.mem_ver[*m as usize] == *was);
+                if same {
+                    g.hot = 0;
+                } else {
+                    g.snap.clear();
+                    g.snap
+                        .extend(g.support.iter().map(|w| self.regs[*w as usize]));
+                    g.snap
+                        .extend(g.mems.iter().map(|m| self.mem_ver[*m as usize]));
+                    g.valid = true;
+                    g.hot += 1;
+                    if g.hot >= HOT_RUNS {
+                        g.hot = 0;
+                        g.coast = COAST_CYCLES;
+                    }
+                }
+                !same
+            };
+            if run {
+                self.ran += 1;
+                for op in &ops[g.ops.clone()] {
+                    self.exec(prog, op);
+                }
+            } else {
+                self.skipped += 1;
+            }
+        }
+        match list {
+            List::Comb => self.comb_groups = groups,
+            List::Seq => self.seq_groups = groups,
         }
     }
 
@@ -248,6 +541,7 @@ impl State {
             if layout.elem_words == 0 {
                 continue;
             }
+            self.mem_ver[p.mem as usize] += 1;
             let lo = p.index * layout.elem_words;
             let src = p.data.range();
             match p.bits {

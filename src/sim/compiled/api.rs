@@ -219,7 +219,7 @@ impl<'d> CompiledSim<'d> {
     pub fn settle(&mut self) {
         if self.dirty {
             let CompiledSim { plan, state, .. } = self;
-            state.run(&plan.prog, &plan.prog.comb);
+            state.run(&plan.prog, super::engine::List::Comb);
             self.dirty = false;
         }
     }
@@ -274,6 +274,29 @@ impl<'d> CompiledSim<'d> {
         self.plan.prog.mems.get(mem.0.idx()).map_or(0, |m| m.len)
     }
 
+    /// How many groups of operations have been run and how many left out
+    /// because nothing they read had changed, since the start: what the
+    /// engine's activity skipping is worth on this design and stimulus.
+    pub fn activity(&self) -> (u64, u64) {
+        self.state.activity()
+    }
+
+    /// Turns the skipping of unchanged operations off, or on again. It is
+    /// on by default and changes no value; off, every operation runs on
+    /// every cycle, which is the reference a test compares it with.
+    pub fn set_skipping(&mut self, on: bool) {
+        self.state.set_skipping(on);
+    }
+
+    /// A hash of every value the engine holds — every net, temporary and
+    /// register, and every memory's contents if `with_mems` — after
+    /// settling. Two runs of one design are in the same state exactly
+    /// when (but for a collision) their digests are equal.
+    pub fn digest(&mut self, with_mems: bool) -> u64 {
+        self.settle();
+        self.state.digest(with_mems)
+    }
+
     /// Runs one clock cycle: settle, compute the next state, commit.
     ///
     /// Returns false when the run is over (`$finish` or `$stop`).
@@ -288,7 +311,7 @@ impl<'d> CompiledSim<'d> {
         {
             let CompiledSim { plan, state, .. } = self;
             state.effects.clear();
-            state.run(&plan.prog, &plan.prog.seq);
+            state.run(&plan.prog, super::engine::List::Seq);
         }
         self.drain_effects();
         {

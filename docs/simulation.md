@@ -386,6 +386,24 @@ changed.
    the memory writes. Committing all at once is what makes a cycle-based
    run agree with non-blocking semantics without modelling them.
 
+**Not every operation runs in every cycle.** Each of the two lists is
+cut into groups of 48 consecutive operations, and a group is left out
+when every word it reads from outside itself — and every memory it
+reads — is what it was when the group last ran. The program is in
+single assignment form, so what the group wrote then is still there and
+is what it would write now. A design that mostly waits on a clock
+enable is mostly left out. Three kinds of group always run: one that
+queues a memory write or a side effect, one that writes into the
+register region (the asynchronous-reset prologue, below), and one that
+writes a word something else also writes. A group that has run eight
+cycles in a row is run for the next twenty-four without being asked,
+so a design that is all activity pays little for the question.
+`set` on a net the program drives makes everything run once, so that
+the next settle overwrites it as it always did. `set_skipping(false)`
+runs every operation every cycle — the reference — and `digest` hashes
+everything the engine holds, which is how the two are compared;
+`activity()` says how many groups ran and how many did not.
+
 An asynchronous reset is the exception that is applied *before* the settle,
 since that is where it happens in the event simulator; its condition and
 value therefore have to come from an input or a register, not from
@@ -429,6 +447,29 @@ simulator uses — but
 they all run once per `step()`, where the event simulator runs the ones
 in a combinational process once per delta cycle the process is triggered
 in, which may be more than once or not at all.
+
+### Measured: leaving idle operations out, on a console
+
+`examples/snes`'s console is 7 408 combinational and 15 785 edge
+operations, 544 registers and 26 memories, and most of it moves once in
+4, 16 or 84 clocks. `cargo test --release --test snes_oracle
+the_console_s_simulation_rate -- --ignored --nocapture` prints, in one
+process, the clocks a second with groups left out and with every
+operation run: **27 053 against 7 369, 3.7 times**, with 87 % of the
+groups left out (one run, an Apple-silicon machine under heavy load from
+other work; read the ratio). A sample of the process before the change
+was all `exec` and `resize`: an interpreter, running operations whose
+inputs had not moved.
+
+`leaving_out_idle_operations_changes_nothing_on_the_console` is the
+proof it changes nothing: the console twice, with and without, the
+digests equal after each of the first 3 000 clocks, at intervals to
+30 000, and over every memory at the end. It would not catch a
+difference in a state those clocks do not reach.
+
+What is still on the table, unmeasured: groups cut at the boundaries of
+the processes they came from rather than every 48 operations; the cost
+of an `exec` itself, which the list below is about.
 
 ### Measured speed-up
 

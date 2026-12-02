@@ -829,3 +829,81 @@ fn gilyon_spctest_uploads_through_the_console() {
         println!("NOT A PASS: the budget ran out before the ROM gave a verdict");
     }
 }
+
+// ---------------------------------------------------------------------------
+// How fast the console simulates
+// ---------------------------------------------------------------------------
+
+/// Prints the size of the console's compiled program and how many clocks
+/// a second it runs, on the program of `sw/hello.hex` and then idling at
+/// its `STP`. A figure for `docs/simulation.md`; nothing is asserted of
+/// it. `RETICLE_SNES_RATE_CLOCKS` sets how many clocks are timed.
+#[test]
+#[ignore = "prints a throughput figure; asserts nothing about it"]
+fn the_console_s_simulation_rate() {
+    let Some(dir) = example() else { return };
+    let design = console_design(&dir, 32768);
+    let mut console = Console::boot(&design, &dir, &[]);
+    println!("snes_console: {}", console.sim.stats());
+    let clocks = budget("RETICLE_SNES_RATE_CLOCKS", 400_000);
+    let started = std::time::Instant::now();
+    console.run(clocks);
+    let took = started.elapsed().as_secs_f64();
+    let (ran, skipped) = console.sim.activity();
+    println!(
+        "{clocks} clocks in {took:.2} s: {:.0} clocks a second; {ran} groups of operations \
+         run and {skipped} left out",
+        clocks as f64 / took
+    );
+    assert_eq!(console.clocks, clocks);
+
+    // The same with nothing left out, for the ratio.
+    let mut console = Console::boot(&design, &dir, &[]);
+    console.sim.set_skipping(false);
+    let clocks = clocks / 8;
+    let started = std::time::Instant::now();
+    console.run(clocks);
+    let took = started.elapsed().as_secs_f64();
+    println!(
+        "every operation every clock: {clocks} clocks in {took:.2} s: {:.0} clocks a second",
+        clocks as f64 / took
+    );
+}
+
+/// The engine leaves out operations whose inputs have not changed. This
+/// runs the console twice, once with that and once with every operation
+/// run on every clock, and requires the two to be in the same state —
+/// every net, every temporary, every register — after each of the first
+/// clocks and then at intervals, and every memory at the end.
+///
+/// It would not catch a difference that shows only in a state the
+/// program of `sw/hello.hex` does not reach in these clocks.
+#[test]
+fn leaving_out_idle_operations_changes_nothing_on_the_console() {
+    let Some(dir) = example() else { return };
+    let design = console_design(&dir, 32768);
+    let mut fast = Console::boot(&design, &dir, &[]);
+    let mut slow = Console::boot(&design, &dir, &[]);
+    slow.sim.set_skipping(false);
+    for clock in 0..30_000u64 {
+        fast.run(1);
+        slow.run(1);
+        if clock < 3_000 || clock % 97 == 0 {
+            assert_eq!(
+                fast.sim.digest(false),
+                slow.sim.digest(false),
+                "the two runs differ after clock {clock}"
+            );
+        }
+    }
+    assert_eq!(
+        fast.sim.digest(true),
+        slow.sim.digest(true),
+        "a memory differs"
+    );
+    let (ran, skipped) = fast.sim.activity();
+    assert!(
+        skipped > ran,
+        "nothing much was left out: {ran} run, {skipped} skipped"
+    );
+}
