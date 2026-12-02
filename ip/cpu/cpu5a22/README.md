@@ -52,7 +52,10 @@ open_bus[7:0]       out   the last byte on the data bus
 dbg_cycle, dbg_sync, dbg_dma, dbg_refresh, dbg_waiting, dbg_stopped
 ```
 
-`REFRESH = 0` removes the refresh pause. `VERSION` is what `$4210`
+`REFRESH = 0` removes the refresh pause. `FASTROM = 0` makes `$420D`
+do nothing, so that every ROM cycle is eight master clocks: **not the
+part's behaviour**, and there for a board whose ROM cannot answer in
+six (`examples/snes/README.md`). `VERSION` is what `$4210`
 reports, 2 by default.
 
 The byte read is taken at the edge that ends the strobe, into a

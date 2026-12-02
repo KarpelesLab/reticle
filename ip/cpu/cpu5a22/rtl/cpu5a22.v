@@ -47,6 +47,8 @@
 //   multiples of eight to stay near 536; that drift is not modelled.
 //   Whether a DMA is paused too is not stated by any of the three
 //   documents and is an assumption here. REFRESH = 0 removes the pause.
+//   FASTROM = 0 makes $420D do nothing, which is not the part's
+//   behaviour: see the parameter.
 //
 //   **How a cycle is shaped on the buses.** The access is strobed —
 //   `a_rd` or `a_wr`, and `b_rd` or `b_wr` when the address is on bus B
@@ -182,6 +184,10 @@
 module cpu5a22 #(
     // 1: stop the processor clock for 40 master clocks in every line.
     parameter REFRESH = 1,
+    // 0: $420D is ignored and every ROM cycle is eight master clocks.
+    // Not the part's behaviour: for a board whose ROM cannot answer in
+    // six, where a slower console is better than a wrong byte.
+    parameter FASTROM = 1,
     // The chip version $4210 reports.
     parameter [3:0] VERSION = 4'd2
 ) (
@@ -737,7 +743,7 @@ module cpu5a22 #(
                     5'h08: htime[8]    <= c_dout[0];
                     5'h09: vtime[7:0]  <= c_dout;
                     5'h0A: vtime[8]    <= c_dout[0];
-                    5'h0D: memsel      <= c_dout[0];
+                    5'h0D: memsel      <= c_dout[0] & (FASTROM != 0);
                     default: ;
                 endcase
             end

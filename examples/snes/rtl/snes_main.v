@@ -27,8 +27,51 @@
 //   anything else                   reads as the last byte on the bus;
 //                                   writes are ignored
 //
-//   ROM is LoROM: offset = {bank[6:0], addr[14:0]}, repeated through
-//   whatever ROM_BYTES leaves of the 4 MiB. No battery RAM.
+// The cartridge
+//   `cart_hirom` chooses the map [SDW "Memory map"]; it is an input and
+//   not a parameter so that a board can set it per image, from the
+//   image's header or from the user. It must not change while the
+//   console runs.
+//
+//     LoROM   offset = {bank[6:0], addr[14:0]}: 32 KiB to a bank, the
+//             lower half of banks $40-$7D and $C0-$FF a copy of the upper
+//     HiROM   offset = {bank[5:0], addr[15:0]}: 64 KiB to a bank in
+//             $40-$7D and $C0-$FF, and the upper halves of those banks
+//             again at $00-$3F and $80-$BF : $8000-$FFFF
+//
+//   and the offset is ANDed with `cart_rom_mask` — the image's size less
+//   one, for a size that is a power of two — which is what repeats a
+//   small image through the space.
+//
+//   **Battery RAM** is 32 KiB of block RAM here, present when
+//   `cart_ram_en` is high, its address ANDed with `cart_ram_mask`:
+//
+//     LoROM   $70-$7D, $F0-$FF : $0000-$7FFF
+//     HiROM   $20-$3F, $A0-$BF : $6000-$7FFF
+//
+//   It has no battery: nothing here keeps or restores it.
+//
+//   **Where the ROM is.** ROM_INTERNAL = 1 holds ROM_BYTES of it in
+//   block RAM, loaded from ROM_FILE: for tests and small programs.
+//   ROM_INTERNAL = 0 brings out a port for a memory that takes its time:
+//
+//     rom_rd      one clock: read the byte at `rom_addr`, which holds
+//                 until the next `rom_rd`
+//     rom_ready   high once `rom_data` is that byte, and until the next
+//                 `rom_rd`; ignored in the clock of `rom_rd` itself
+//     rom_late    goes high, and stays high until reset, if the
+//                 processor ever took a byte before it had come
+//
+//   **The processor is not made to wait.** A bus cycle is as long as
+//   the part's, to the master clock, whatever the memory does; a memory
+//   that is late gives the processor the byte before and `rom_late` says
+//   so. `rom_rd` rises in the third clock of an access (the address is
+//   new in the second and is registered here) and the byte is taken in
+//   the last, so with four clocks to the master clock the memory has
+//   **twenty clocks from the clock of `rom_rd` to the last clock in
+//   which `rom_ready` may first be high** on a six-master-clock cycle,
+//   and twenty-eight on an eight. The byte is asked for once: a cycle
+//   that reads the address of the cycle before asks for nothing.
 //
 //   The two TEST registers are not part of a Super Nintendo. $3000 is in
 //   a range the machine leaves to the expansion port; a cartridge with a
@@ -59,12 +102,21 @@ module snes_main #(
     parameter ROM_FILE  = "sw/hello.hex",
     // A power of two. 32 KiB is one LoROM bank and all a test needs.
     parameter ROM_BYTES = 32768,
+    // 1: the ROM is ROM_BYTES of block RAM. 0: it is behind `rom_*`.
+    parameter ROM_INTERNAL = 1,
+    // Work RAM and battery RAM, powers of two. **A console has 131072
+    // and up to 32768.** Less repeats through the space, and is for a
+    // build that has to fit somewhere smaller than the machine.
+    parameter WRAM_BYTES = 131072,
+    parameter SRAM_BYTES = 32768,
     // 1: the two TEST registers and the serial transmitter.
     parameter UART      = 1,
     // System clocks per serial bit: 85.909 MHz / 115200 baud.
     parameter CLK_DIV   = 746,
     // Passed to cpu5a22: the 40-clock refresh pause.
-    parameter REFRESH   = 1
+    parameter REFRESH   = 1,
+    // Passed to cpu5a22: 0 makes every ROM cycle eight master clocks.
+    parameter FASTROM   = 1
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -101,6 +153,17 @@ module snes_main #(
     input  wire [11:0] joy1,
     input  wire [11:0] joy2,
 
+    // The cartridge: its map, its sizes, and the ROM when it is outside.
+    input  wire        cart_hirom,
+    input  wire [21:0] cart_rom_mask,
+    input  wire        cart_ram_en,
+    input  wire [14:0] cart_ram_mask,
+    output reg  [21:0] rom_addr,
+    output reg         rom_rd,
+    input  wire [7:0]  rom_data,
+    input  wire        rom_ready,
+    output reg         rom_late,
+
     // The TEST serial port, 8N1.
     output wire        uart_tx,
 
@@ -110,7 +173,10 @@ module snes_main #(
     output wire        dbg_refresh,
     output wire        dbg_stopped
 );
-    localparam ROM_BITS = $clog2(ROM_BYTES);
+    localparam WRAM_BITS = $clog2(WRAM_BYTES);
+    localparam SRAM_BITS = $clog2(SRAM_BYTES);
+    localparam ROM_WORDS = (ROM_INTERNAL != 0) ? ROM_BYTES : 2;
+    localparam ROM_BITS  = $clog2(ROM_WORDS);
 
     // -----------------------------------------------------------------
     // The processor chip
@@ -119,16 +185,17 @@ module snes_main #(
     wire [7:0]  a_dout;
     reg  [7:0]  a_din;
     wire        a_rd, a_wr, a_valid;
-    wire [7:0]  b_addr, b_dout;
-    reg  [7:0]  b_din;
-    wire        b_rd, b_wr, b_valid;
+    wire [7:0]  c_b_addr, b_dout;
+    reg  [7:0]  b_din_q;
+    wire        b_rd, b_wr, c_b_valid;
     wire        joy_latch, joy1_clk, joy2_clk;
     wire [1:0]  joy1_d, joy2_d;
     wire [7:0]  io_out;
     wire [7:0]  open_bus;
 
     cpu5a22 #(
-        .REFRESH (REFRESH)
+        .REFRESH (REFRESH),
+        .FASTROM (FASTROM)
     ) u_cpu (
         .clk         (clk),
         .rst_n       (rst_n),
@@ -139,12 +206,12 @@ module snes_main #(
         .a_rd        (a_rd),
         .a_wr        (a_wr),
         .a_valid     (a_valid),
-        .b_addr      (b_addr),
+        .b_addr      (c_b_addr),
         .b_dout      (b_dout),
-        .b_din       (b_din),
+        .b_din       (b_din_q),
         .b_rd        (b_rd),
         .b_wr        (b_wr),
-        .b_valid     (b_valid),
+        .b_valid     (c_b_valid),
         .hblank      (ppu_hblank),
         .vblank      (ppu_vblank),
         .h           (ppu_h),
@@ -190,8 +257,39 @@ module snes_main #(
     wire        wram_hi  = (bank[7:1] == 7'b0111_111);           // $7E-$7F
     wire        wram_lo  = sys & (a_addr[14:13] == 2'd0);        // 8 KiB
     wire        sel_wram = wram_hi | wram_lo;
-    wire        sel_rom  = ~wram_hi & (a_addr[15] | bank[6]);
+    wire        in_cart  = ~wram_hi & (a_addr[15] | bank[6]);
+    wire        sram_lo  = ~cart_hirom & (bank[6:4] == 3'b111) & ~a_addr[15] & ~wram_hi;
+    wire        sram_hi  =  cart_hirom & (bank[6:5] == 2'b01) & (a_addr[15:13] == 3'b011);
+    wire        sel_sram = cart_ram_en & (sram_lo | sram_hi);
+    wire        sel_rom  = in_cart & ~sel_sram;
     wire        sel_uart = (UART != 0) & sys & (a_addr[14:1] == 14'h1800);
+
+    // -----------------------------------------------------------------
+    // Bus B's address and its read data, through a register each.
+    //
+    // The processor chip's bus B address comes out of the core's address
+    // logic and the picture unit's read data out of a multiplexer over
+    // its sixty-four registers: end to end, from the core's state to the
+    // processor chip's data register, that was the longest path in the
+    // console. An access holds its address for the whole of a bus cycle
+    // and is strobed in the cycle's last clock, and a DMA holds a byte's
+    // B address for six master clocks before its first strobe, so a
+    // clock's delay out and another back cost nothing, even at one clock
+    // to the master clock. The strobes are not delayed, and neither is
+    // the data written: a DMA's byte is new one master clock before it
+    // is strobed, which at one clock to the master clock is no time.
+    // -----------------------------------------------------------------
+    reg [7:0] b_addr;
+    reg       b_valid;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            b_addr  <= 8'h00;
+            b_valid <= 1'b0;
+        end else begin
+            b_addr  <= c_b_addr;
+            b_valid <= c_b_valid;
+        end
+    end
 
     // -----------------------------------------------------------------
     // Bus B decode
@@ -215,7 +313,7 @@ module snes_main #(
     // Work RAM: one memory, reached by its address on bus A or through
     // $2180 on bus B, never both.
     // -----------------------------------------------------------------
-    reg  [7:0]  wram [0:131071];
+    reg  [7:0]  wram [0:WRAM_BYTES-1];
     reg  [16:0] wmadd;
     reg  [7:0]  wram_q;
 
@@ -228,8 +326,8 @@ module snes_main #(
     wire [7:0]  wram_wdata  = wm_port ? b_dout : a_dout;
 
     always @(posedge clk) begin
-        if (wram_we) wram[wram_addr] <= wram_wdata;
-        wram_q <= wram[wram_addr];
+        if (wram_we) wram[wram_addr[WRAM_BITS-1:0]] <= wram_wdata;
+        wram_q <= wram[wram_addr[WRAM_BITS-1:0]];
     end
 
     always @(posedge clk or negedge rst_n) begin
@@ -247,15 +345,62 @@ module snes_main #(
     end
 
     // -----------------------------------------------------------------
-    // The cartridge: LoROM, in block RAM
+    // The cartridge
     // -----------------------------------------------------------------
-    reg [7:0] rom [0:ROM_BYTES-1];
-    initial $readmemh(ROM_FILE, rom);
+    wire [21:0] rom_offset = (cart_hirom ? {bank[5:0], a_addr[15:0]}
+                                         : {bank[6:0], a_addr[14:0]})
+                             & cart_rom_mask;
+    wire        rom_want   = a_valid & sel_rom;
 
-    wire [21:0] rom_offset = {bank[6:0], a_addr[14:0]};
-    reg  [7:0]  rom_q;
+    // Inside: block RAM. With the ROM outside it is two bytes of nothing.
+    reg [7:0] rom [0:ROM_WORDS-1];
+    initial if (ROM_INTERNAL != 0) $readmemh(ROM_FILE, rom);
+
+    reg [7:0] rom_q;
     always @(posedge clk) begin
         rom_q <= rom[rom_offset[ROM_BITS-1:0]];
+    end
+
+    // Outside: ask once for each new address, keep what comes.
+    reg        rom_have;   // `rom_byte` is the byte at `rom_addr`
+    reg        rom_asked;  // ... or has been asked for
+    reg        rom_rd_q;   // `rom_rd` a clock ago: `rom_ready` is stale
+    reg [7:0]  rom_byte;
+    wire       rom_new = rom_want & ((rom_offset != rom_addr) | ~rom_asked);
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            rom_addr  <= 22'd0;
+            rom_rd    <= 1'b0;
+            rom_rd_q  <= 1'b0;
+            rom_have  <= 1'b0;
+            rom_asked <= 1'b0;
+            rom_byte  <= 8'h00;
+            rom_late  <= 1'b0;
+        end else if (ROM_INTERNAL == 0) begin
+            rom_rd   <= 1'b0;
+            rom_rd_q <= rom_rd;
+            if (rom_new) begin
+                rom_addr  <= rom_offset;
+                rom_rd    <= 1'b1;
+                rom_asked <= 1'b1;
+                rom_have  <= 1'b0;
+            end else if (rom_asked & ~rom_have & ~rom_rd & ~rom_rd_q & rom_ready) begin
+                rom_byte <= rom_data;
+                rom_have <= 1'b1;
+            end
+            // The byte is taken now: was it there, and for this address?
+            if (a_rd & sel_rom & (rom_new | ~rom_have)) rom_late <= 1'b1;
+        end
+    end
+
+    // Battery RAM, which has no battery.
+    reg  [7:0]  sram [0:SRAM_BYTES-1];
+    reg  [7:0]  sram_q;
+    wire [14:0] sram_addr = (cart_hirom ? {bank[1:0], a_addr[12:0]} : a_addr[14:0])
+                            & cart_ram_mask;
+    always @(posedge clk) begin
+        if (a_wr & sel_sram) sram[sram_addr[SRAM_BITS-1:0]] <= a_dout;
+        sram_q <= sram[sram_addr[SRAM_BITS-1:0]];
     end
 
     // -----------------------------------------------------------------
@@ -333,15 +478,21 @@ module snes_main #(
     // -----------------------------------------------------------------
     always @(*) begin
         if (sel_wram)                  a_din = wram_q;
-        else if (sel_rom)              a_din = rom_q;
+        else if (sel_sram)             a_din = sram_q;
+        else if (sel_rom)              a_din = (ROM_INTERNAL != 0) ? rom_q : rom_byte;
         else if (sel_uart & a_addr[0]) a_din = {7'd0, tx_free};
         else                           a_din = open_bus;
     end
 
+    reg [7:0] b_din;
     always @(*) begin
         if (b_ppu)      b_din = ppu_b_oe ? ppu_b_dout : open_bus;
         else if (b_apu) b_din = apu_port_dout;
         else if (b_wmd) b_din = wram_q;
         else            b_din = open_bus;
+    end
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) b_din_q <= 8'h00;
+        else        b_din_q <= b_din;
     end
 endmodule

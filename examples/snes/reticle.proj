@@ -21,8 +21,11 @@ device xc7a100t-fgg484
 
 source rtl/snes_main.v
 source rtl/snes_console.v
+source rtl/snes_rom_sdram.v
 testbench tb/snes_far_side.v
 testbench tb/snes_tb.v
+testbench tb/snes_ext_rom.v
+testbench tb/snes_rom_sdram_tb.v
 
 library ../../ip
 

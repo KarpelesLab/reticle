@@ -710,6 +710,25 @@ cart_addr[23:0], cart_din[7:0], cart_dout[7:0], cart_rd, cart_wr
 cart_rom_sel, cart_ram_sel      out, from the mapper
 ```
 
+> **Built otherwise** (`examples/snes/rtl/snes_main.v`, 3 December
+> 2026). The mapper is inside the console and what comes out is a ROM
+> port with the image's own offset on it, because the memory behind it
+> is an SDRAM that takes its time and is addressed by offset:
+>
+> ```text
+> cart_hirom, cart_rom_mask[21:0], cart_ram_en, cart_ram_mask[14:0]   in
+> rom_addr[21:0], rom_rd          out   read the byte at this offset
+> rom_data[7:0], rom_ready        in    it is here, and stays until the next rom_rd
+> rom_late                        out   sticky: a byte was taken before it came
+> ```
+>
+> The map is an input and not the parameter this section's third
+> bullet promises, so that a board can set it per image; it is still
+> not read from the header by the console. Battery RAM is 32 KiB of
+> block RAM inside the console. **The processor is not made to wait**
+> (the owner's decision): §5 has what that asks of the memory and what
+> an SDRAM gives.
+
 - **LoROM** [SDW "Memory map"]: 32 KiB pages at `$8000–$FFFF` of each
   bank; address line 15 is dropped, so ROM offset = `{bank[6:0],
   addr[14:0]}`. Battery RAM at `$70–$7D:$0000–$7FFF`.
@@ -793,6 +812,7 @@ vid_hsync, vid_vsync      out   this console's choice: dots 290-314; three lines
 vid_frame           out   one clock at dot 0 of line 0
 audio_valid, audio_l[15:0], audio_r[15:0]             32 kHz, signed
 uart_tx             out   the TEST register at $3000
+cart_*, rom_*             the cartridge: §3.6
 ```
 
 The pixel's place and colour are taken **together at `vid_valid`**,
@@ -899,7 +919,8 @@ the owner, §9). The split:
   read has the whole of a processor cycle — at least 24 system clocks,
   279 ns — against the part's 60 ns row cycle [DS], so even a read that
   has to open a row should fit, issued when the cycle begins and held
-  for `ce`. *That is arithmetic, not a measurement*: the controller was
+  for `ce`. ***Measured since, in simulation, and the arithmetic was
+  optimistic*** — see the paragraph after this list. *That is arithmetic, not a measurement*: the controller was
   written for 166 MHz and has not been built at this clock, a refresh
   can land in front of a read and that case has not been worked, and
   the controller itself has never run on a board (its README says so).
@@ -907,6 +928,21 @@ the owner, §9). The split:
   that is unproved on silicon**. The
   ROM is loaded into the SDRAM at power-up by something — a UART, an SD
   card, JTAG — that is also not designed.
+
+**What the SDRAM takes, measured** (3 December 2026,
+`the_snes_rom_port_meets_its_deadline` in `tests/ip_sdram_burst.rs`:
+the console's ROM adapter and `sdram_burst` at 166 MHz against the
+model of the part, the console at exactly half that clock). The console
+does not stretch a cycle, so the ROM has 28 console clocks on an
+eight-master-clock cycle and 20 on a six. A read in the open row takes
+8 console clocks, in another row 10 to 12, one that meets a refresh up
+to 22, and the first after the loader's writes 26. **The slow cycle is
+met with six clocks in hand; the fast cycle is missed by two**, once in
+3000 reads. The "279 ns against 60 ns" above counted the part's row
+cycle and not the controller's arbiter, queue and capture pipeline,
+which are most of the eight. Until the margin exists a board builds
+the console with `FASTROM = 0` (`cpu5a22` then ignores `$420D`), which
+is a departure from the part, chosen over a wrong byte.
 
 The fallback that needs no SDRAM: a ROM of up to about 128 KiB in block
 RAM beside everything else on the XC7A100T. The test ROMs of §6 are
@@ -1114,7 +1150,7 @@ marked as such.
 | 9 | `snes_apu` without the DSP: RAM, timers, ports, the loader of §3.7 | **done**, against a reading (§6.4): the documented upload handshake, driven from the main processor's side, puts a program in sound RAM and starts it |
 | 10 | `sdsp`: BRR and one voice; then envelopes; then Gaussian; then echo, noise, pitch modulation | per stage, against a model; then the SPC/DSP test ROMs |
 | 11 | Modes 2–7, mosaic, hi-res, interlace | model against RTL; Peter Lemon's per-mode ROMs by eye and then by hash. **Done against the model**; no ROM has been run, by eye or otherwise |
-| 12 | LoROM/HiROM with battery RAM; the ROM in SDRAM; a loader | a multi-megabyte image of generated data read back whole through the map |
+| 12 | LoROM/HiROM with battery RAM; the ROM in SDRAM; a loader | **the port, the two maps, battery RAM and the SDRAM adapter are built** (§3.6, §5), each tested against a description and the adapter against the controller and the part's model; no loader, which is the board's. The milestone — a multi-megabyte image of generated data read back whole through the map — is not run: the console's simulator and the controller's do not share a clock |
 | 13 | The console on the XC7A100T board | a picture and sound from a program written here |
 
 Steps 8–10 depend on nothing in 2–7 but the four ports and can be built

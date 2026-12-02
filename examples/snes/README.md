@@ -26,11 +26,14 @@ them together adds.
 examples/snes/
   reticle.proj          the project: four packages by name, the XC7A100T
   rtl/snes_console.v    the top: the three chips, the two enables, reset, the outputs
-  rtl/snes_main.v       the processor's side: decoder, work RAM, ROM, controllers
+  rtl/snes_main.v       the processor's side: decoder, work RAM, the cartridge, controllers
+  rtl/snes_rom_sdram.v  the ROM port on one client port of ip/memory/sdram_burst
   sw/hello.hex          a test program, as the ROM loads it with $readmemh
   sw/ipl.s              the sound processor's loader (see ip/audio/snes_apu)
   tb/snes_far_side.v    snes_main with a raster and two register files instead of the chips
   tb/snes_tb.v          a clock, a reset and a receiver that prints the line
+  tb/snes_ext_rom.v     the console with its ROM outside, for the tests that play the ROM
+  tb/snes_rom_sdram_tb.v  snes_rom_sdram on sdram_burst, with a second port for a loader
 ```
 
 There is no 65C816 assembler in this repository, so the main
@@ -46,6 +49,12 @@ hold                in    high: everything is held in reset
 mclk_en             out   high on the clocks that are master clocks
 joy1[11:0], joy2[11:0]    in    one wire a button, 1 = pressed:
                                 {B, Y, Select, Start, Up, Down, Left, Right, A, X, L, R}
+cart_hirom          in    the cartridge's map: 0 LoROM, 1 HiROM
+cart_rom_mask[21:0] in    the image's size less one
+cart_ram_en, cart_ram_mask[14:0]   in    battery RAM: present, and its size less one
+rom_addr[21:0], rom_rd    out   the ROM, when it is outside (ROM_INTERNAL = 0):
+rom_data[7:0], rom_ready  in      see "The cartridge in SDRAM"
+rom_late            out   high, and stays high, if a ROM byte ever came too late
 vid_valid           out   one clock for each pixel, with
 vid_x[8:0], vid_y[8:0]          its place: 0-255, and 0-223 (0-238 with overscan)
 vid_rgb[14:0]                   its colour: {blue, green, red}, five bits each
@@ -86,16 +95,90 @@ machine, and the console divides it by `MCLK_DIV` (4) itself.
   2.048 MHz ÷ clock keeps the sound's pitch, `CLK_DIV` the serial rate,
   `MCLK_DIV` may be raised to 5, 6 or 7.
 - What it does need: **at least four clocks to a master clock**, and a
-  period the logic meets. The packages' own estimates behind four-pin
-  harnesses are 10.85 ns (`cpu5a22`), 9.67 ns (`ppu5c77`) and 10.52 ns
-  (`snes_apu`, with the multicycle exception its README gives, which a
-  board top must carry over) against 11.64 ns. **The console as a whole
-  has not been placed and routed**, and its longest path is not in any
-  of those three: it is from the processor's address through the
-  picture unit's read multiplexer and back to the processor chip's data
-  register, 24 lookup tables deep as mapped.
-- 83.333 MHz, half of a 166.67 MHz clock a board may already make for
-  its SDRAM, is a console 3 % slow with `ACLK_INC` = 412317.
+  period the logic meets. "Timing" below has the estimate: 11.88 ns
+  routed, against the 12.0 ns of 83.333 MHz. `snes_apu`'s multicycle
+  exception is part of that, and a board top must carry it over.
+- **The first board runs it at 83.333 MHz**, exactly half of the
+  166.67 MHz its SDRAM controller runs at and from the same PLL, with
+  `ACLK_INC` = 412317. That is a console 3.0 % slow — 58.3 frames a
+  second — with its sound at the right pitch, and **it is the board's
+  choice, not the console's**: it is what lets the ROM port below go
+  to the SDRAM controller with no clock crossing. 85.909 MHz from an
+  MMCM of its own is the exact console, and then the ROM port needs a
+  crossing to the controller's clock that is not written.
+
+## The cartridge in SDRAM
+
+`ROM_INTERNAL = 0` takes the ROM out of block RAM and puts it behind
+`rom_*`. [`rtl/snes_rom_sdram.v`](rtl/snes_rom_sdram.v) connects that
+port to one client port of
+[`sdram_burst`](../../ip/memory/sdram_burst), and
+[`tb/snes_rom_sdram_tb.v`](tb/snes_rom_sdram_tb.v) is the wiring.
+
+**Where the image goes.** Byte `i` of the cartridge image is in the
+SDRAM's sixteen-bit word `BASE + i / 2` — bits 7:0 when `i` is even,
+bits 15:8 when it is odd — where a word's address is the controller's
+24-bit `{row, bank, column}` read as one number and `BASE` is the
+adapter's parameter, 0 by default. A 4 MiB image is words 0 to
+`1F_FFFF`: rows 0 to 1023 of all four banks. The image is the bare
+ROM, with no copier header in front of it. **Battery RAM is not in the
+SDRAM**: it is 32 KiB of block RAM inside the console.
+
+**How the board writes it.** The controller is built with two client
+ports. Port 0 is the console's adapter, which only reads, and has the
+priority. Port 1 is the board's: its loader — from an SD card, a UART,
+whatever it has — writes the image there with ordinary write commands
+while it holds the console's `hold` high. Nobody has to own the
+controller and there is no multiplexer: the console asks for nothing
+while it is held, and the loader asks for nothing once it lets go. The
+board then sets `cart_hirom` and `cart_rom_mask` (from the image's
+size; from its header if it trusts it) and drops `hold`.
+
+**The processor is not made to wait.** A bus cycle is as long as the
+part's whatever the memory does. The console asks for a byte in the
+third clock of the access that needs it, once per new address, and
+takes it in the access's last clock; if it has not come, the processor
+gets the byte before and `rom_late` goes high for good. From the clock
+of `rom_rd` to the last clock `rom_ready` may first be high in:
+
+| Bus cycle | Console clocks the ROM has |
+|-----------|----------------------------|
+| eight master clocks: every ROM cycle until a program sets `$420D` | 28 |
+| six master clocks: banks `$80`–`$FF` once it has | 20 |
+
+**What the SDRAM takes**, measured by
+`the_snes_rom_port_meets_its_deadline` in
+[`tests/ip_sdram_burst.rs`](../../tests/ip_sdram_burst.rs): the adapter
+and the controller at 166 MHz against the model of the W9825G6KH that
+holds every command to the datasheet, the console's clock exactly half
+the controller's, 3000 reads at the fastest pace the console can ask —
+runs of consecutive bytes broken by jumps anywhere in 4 MiB — after the
+loader's port has written an image:
+
+| Read | Console clocks | How many of 3000 |
+|------|----------------|------------------|
+| in the row the bank has open | 8 | 2063 |
+| in another row | 10 to 12 | 914 |
+| meeting a refresh (114 did) | up to 22 | 22 over 12 |
+| the first after the loader's writes | 26 | 1 |
+
+- **The slow cycle's 28 is met**, with six clocks in hand, and two at
+  the first read after loading — which is the reset vector's, a slow
+  cycle.
+- **The fast cycle's 20 is not met.** A read in a new row that meets a
+  refresh took 22, once in 3000 (another took exactly 20). On a board
+  that is a wrong byte about once in a few thousand FastROM reads, and
+  `rom_late` high.
+
+So **a board with the cartridge in SDRAM builds the console with
+`FASTROM = 0`** until that margin exists. The console then ignores
+`$420D` and every ROM cycle is eight master clocks: a program written
+for fast ROM runs its ROM accesses a third slower than on the machine,
+and never gets a wrong byte. That is a departure from the part, chosen
+over a rare corruption. What would close the two clocks, none of it
+done: a refresh the controller can be told to hold off for one read; a
+shorter path through its three-step arbiter for a port that reads one
+word; or a wait input on the processor chip, which was decided against.
 
 ## The map
 
@@ -107,7 +190,8 @@ machine, and the console divides it by `MCLK_DIV` (4) itself.
 | … `$2180–$2183` | work RAM through its serial port |
 | … `$3000`, `$3001` | **TEST**: serial data (write), and status, bit 0 = a byte would be taken |
 | … `$4016–$437F` | the processor chip's own registers |
-| … `$8000–$FFFF`, and `$40–$7D`, `$C0–$FF` | ROM, LoROM |
+| … `$8000–$FFFF`, and `$40–$7D`, `$C0–$FF` | the cartridge: LoROM or HiROM by `cart_hirom` |
+| `$70–$7D`, `$F0–$FF` : `$0000–$7FFF` (LoROM); `$20–$3F`, `$A0–$BF` : `$6000–$7FFF` (HiROM) | battery RAM, with `cart_ram_en` |
 | `$7E–$7F` | work RAM, all of it |
 
 `$3000` and `$3001` are not part of a Super Nintendo. They sit where
@@ -143,6 +227,10 @@ clocks to the master clock:
 | `a_mode_1_picture_set_up_by_a_program_hashes_as_the_model_says` | a program sets mode 1 by register writes and loads tiles, a tile map, the palette and two sprites by DMA; six lines of the picture, each pixel taken with its own coordinates at `vid_valid`, hash as `tools/ppu5c77_model.py` says for the same writes; `vid_hsync` once every 1364 master clocks | anything the model has wrong too; a write made while a line is drawn (everything is written under forced blank); the other 218 lines; `vid_vsync` and `vid_frame`, which a run this short does not reach |
 | `the_picture_script_and_trace_are_what_the_model_says` | the committed script is the program's writes and the committed trace is the model's, today | — |
 | `the_whole_console_tests_catch_each_deliberate_fault` (`#[ignore]`: four minutes) | five faults — every sound port wired as port 0, the ports never written, a long dot made short, a DMA pattern broken, a transfer's last byte dropped — each failing one of the two tests above. *Run*, 3 December 2026: all five caught | a fault not on the list |
+| `a_rom_outside_is_in_time_at_the_deadline_and_late_a_clock_past_it` | with the ROM on `rom_*` and a memory that answers in a set number of clocks: the same program in the same number of clocks whether it answers in 4 or in 20; `rom_late` low at 20 and high at 21; and with `FASTROM = 0`, low at 28 and high at 29 | what a real memory takes — that is the SDRAM test's, below |
+| `both_cartridge_maps_and_the_battery_ram_are_where_the_documents_put_them` | HiROM and LoROM offsets, the image's mask, battery RAM and its mirrors, by a program for each | an image over 4 MiB; ExHiROM; RAM over 32 KiB |
+| `hold_keeps_the_console_in_reset_and_lets_it_start_again` | while `hold` is high: no bus cycle, no pixel, no sample, the raster at 0, 0; after it, the program again from reset | the memories' contents across it, which are kept and not checked |
+| `a_whole_frame_comes_out_with_its_sync_and_its_frame_pulse` (`#[ignore]`: six minutes) | a frame of 224 lines of 256 pixels; every line from the sixteenth to the last hashing as the model says; 262 `vid_hsync`; one `vid_vsync`; `vid_frame` once, a frame after reset. *Run*, 3 December 2026 | a second frame; the short line |
 | `the_console_maps_onto_the_xc7a100t` | the Artix-7 flow leaves nothing generic and the memories are block RAM | timing |
 
 **This was the first time `cpu5a22` met the other two packages.** Each
@@ -162,10 +250,17 @@ timer, the controllers, DMA, and thirty-seven deliberate faults.
 [`ip/cpu/cpu5a22/README.md`](../../ip/cpu/cpu5a22/README.md) has that
 table and what it leaves open.
 
-**Not tested at all**: a whole frame from the console (the picture
-unit's own ignored test hashes whole frames; this one does not);
-`hold`; the controllers through the real console; PAL; any program
-that was not written here.
+**The ROM port against a real controller** is
+`the_snes_rom_port_meets_its_deadline` in
+[`tests/ip_sdram_burst.rs`](../../tests/ip_sdram_burst.rs), described
+above. It plays the console's side of the port from the port's
+description; the console's own side is held to the same description by
+the first test of the table. **The two have not run together**: the
+simulator that runs the console is single-clock and the controller is
+on a clock of twice the rate.
+
+**Not tested at all**: the controllers through the real console; PAL;
+a board; any program that was not written here.
 
 ## Footprint
 
@@ -175,10 +270,64 @@ Measured by `the_console_maps_onto_the_xc7a100t` — the Artix-7 flow on
 
 | Target | Cells | LUT depth |
 |--------|-------|-----------|
-| XC7A100T-FGG484 | **8633 LUT6**, 318 CARRY4, 1718 flip-flops, 2 DSP48E1, 101 distributed RAMs, **72 RAMB36E1 and 3 RAMB18E1** | 24 |
+| XC7A100T-FGG484 | **8709 LUT6**, 318 CARRY4, 1735 flip-flops, 2 DSP48E1, 101 distributed RAMs, **80 RAMB36E1 and 3 RAMB18E1** | 26 |
 
-The block RAM: work RAM 32 RAMB36E1, VRAM 16, sound RAM 16, the 32 KiB
-test ROM 8, and OAM, CGRAM and the sprite line buffer one RAMB18E1
-each. The part has 63 400 LUT6 and 135 RAMB36E1: 14 % of its logic and
-54 % of its block RAM, before a frame buffer and with the picture unit
-and the sound module both unfinished.
+That is the console with a 32 KiB ROM inside. The block RAM: work RAM
+32 RAMB36E1, VRAM 16, sound RAM 16, battery RAM 8, the test ROM 8, and
+OAM, CGRAM and the sprite line buffer one RAMB18E1 each; with the ROM
+in SDRAM it is 72. The part has 63 400 LUT6 and 135 RAMB36E1: 14 % of
+its logic and 59 % of its block RAM, before a frame buffer and with
+the picture unit and the sound module both unfinished.
+
+## Timing: 11.88 ns routed on the XC7A100T, by the flow's own model
+
+```sh
+reticle fpga testdata/snes/timing_harness.v \
+    examples/snes/rtl/snes_console.v examples/snes/rtl/snes_main.v \
+    ip/cpu/cpu5a22/rtl/cpu5a22.v ip/cpu/w65c816/rtl/w65c816.v \
+    ip/video/ppu5c77/rtl/ppu5c77.v ip/audio/snes_apu/rtl/snes_apu_ipl.v \
+    ip/audio/snes_apu/rtl/snes_apu.v ip/cpu/spc700/rtl/spc700.v \
+    ip/bus/uart/rtl/uart_tx.v ip/bus/uart/rtl/uart_rx.v ip/bus/uart/rtl/uart.v \
+    --top timing_harness --device xc7a100t-fgg484 --speed-grade 2 \
+    --constraints testdata/snes/timing_xc7a100t_fgg484.rcf \
+    --timing-driven --bitstream /tmp/harness.bit
+```
+
+`routed timing estimate: sys 11.88 ns of 12 ns` — the whole console,
+ROM outside, behind a four-pin harness
+([`testdata/snes/timing_harness.v`](../../testdata/snes/timing_harness.v)),
+asked for the 83.333 MHz the first board gives it. The build decoded
+cleanly: **550 266 configuration bits set, 0 unexplained**, and the
+interconnect arcs they select are exactly the ones the router chose and
+the block RAM ties added. *Run*, 3 December 2026.
+
+What that number is and is not:
+
+- **It is met by 0.12 ns.** That is no margin: one seed, and the
+  placement's own estimate before routing was 16 ns.
+- It is the flow's timing model, **an estimate, not a sign-off**, and
+  not a measurement on a part. Vivado was not run. No bitstream of it
+  has been loaded into anything.
+- **It is not 85.909 MHz**, which is 11.64 ns: by this estimate the
+  exact console does not meet its clock on this part as it stands.
+- It includes `set_multicycle_path 4 -setup -to
+  u_console.u_apu.u_cpu.*`, which `ip/audio/snes_apu/README.md`
+  explains and says relaxes one path it should not.
+- **The harness has a quarter of the work RAM and a sixteenth of the
+  battery RAM.** The console holds 80 RAMB36E1 with its ROM in block
+  RAM and 72 with it outside; this repository's place and route
+  refuses more than 45 on this part (`the design needs 72 bram36
+  site(s) and the part has 45`), though the part has 135. So the
+  harness is built with `WRAM_BYTES` = 32768 and `SRAM_BYTES` = 2048:
+  41 blocks. The logic is the console's; what the estimate does not
+  see is the multiplexer behind work RAM's four blocks to a bit, and
+  the wires to 31 more blocks. **The full console has not been placed
+  by this flow and cannot be until the flow offers the part's block
+  RAM.**
+- Before this was run the console's longest path, 24 lookup tables as
+  mapped, went from the processor's address through the picture unit's
+  read multiplexer and back into the processor chip's data register.
+  `snes_main` now registers bus B's address on its way out and its
+  read data on its way back; an access holds both for a whole bus
+  cycle, so the two clocks cost nothing a program can see, and every
+  test of the processor chip's timing passes unchanged.

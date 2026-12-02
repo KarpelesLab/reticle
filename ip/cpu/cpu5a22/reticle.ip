@@ -20,6 +20,7 @@ source rtl/cpu5a22.v
 depends w65c816 ^0.1.0
 
 param REFRESH int 1 0..1
+param FASTROM int 1 0..1
 param VERSION int 2 0..15
 
 port clk in

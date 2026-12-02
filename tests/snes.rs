@@ -1789,7 +1789,7 @@ const CYCLE_FAULTS: &[Fault] = &[
     },
     Fault {
         what: "$420D is ignored",
-        from: "5'h0D: memsel      <= c_dout[0];",
+        from: "5'h0D: memsel      <= c_dout[0] & (FASTROM != 0);",
         to: "5'h0D: memsel      <= 1'b0;",
     },
     Fault {
@@ -2184,6 +2184,38 @@ fn console_design(dir: &Path, fault: Option<&Fault>) -> Design {
         .expect("the project elaborates")
 }
 
+/// What a board says of the cartridge.
+struct CartPins {
+    hirom: bool,
+    rom_mask: u32,
+    ram: bool,
+}
+
+impl Default for CartPins {
+    fn default() -> CartPins {
+        CartPins {
+            hirom: false,
+            rom_mask: 0x3F_FFFF,
+            ram: false,
+        }
+    }
+}
+
+/// A ROM outside the console, on its `rom_*` port: a memory that takes
+/// `delay` clocks to answer.
+struct Cart {
+    image: Rom,
+    delay: u64,
+    rom_addr: NetHandle,
+    rom_rd: NetHandle,
+    rom_data: NetHandle,
+    rom_ready: NetHandle,
+    rom_late: NetHandle,
+    /// The clock at which the byte asked for is to appear, and the byte.
+    due: Option<(u64, u8)>,
+    reads: u64,
+}
+
 /// `snes_console` in the compiled simulator.
 struct Whole<'d> {
     sim: CompiledSim<'d>,
@@ -2200,6 +2232,12 @@ struct Whole<'d> {
     ppu_v: NetHandle,
     wram: MemHandle,
     aram: MemHandle,
+    hold: NetHandle,
+    uart_tx: NetHandle,
+    /// The serial pin's changes, by clock.
+    tx: Waveform,
+    /// The ROM, when it is outside the console.
+    cart: Option<Cart>,
     clocks: u64,
     /// The pixels so far, by line, in the order they came.
     lines: BTreeMap<u64, Vec<(u64, u16)>>,
@@ -2213,9 +2251,34 @@ struct Whole<'d> {
 }
 
 impl<'d> Whole<'d> {
+    /// The console with its ROM inside, holding `rom`.
     fn boot(design: &'d Design, dir: &Path, rom: &Rom) -> Whole<'d> {
+        let cart = CartPins::default();
+        Whole::boot_as(
+            design,
+            dir,
+            rom,
+            "snes_console",
+            "snes_console",
+            None,
+            &cart,
+        )
+    }
+
+    /// `top` in the simulator, with the console at `inner`. With `ext`
+    /// the ROM is outside and this plays it: `rom_ready` rises that many
+    /// clocks after the clock of `rom_rd`.
+    fn boot_as(
+        design: &'d Design,
+        dir: &Path,
+        rom: &Rom,
+        top: &str,
+        inner: &str,
+        ext: Option<u64>,
+        pins: &CartPins,
+    ) -> Whole<'d> {
         let options = CompileOptions {
-            top: Some("snes_console".to_owned()),
+            top: Some(top.to_owned()),
             zero_init: true,
             files: Some(Box::new(example_files(dir))),
             ..CompileOptions::default()
@@ -2231,25 +2294,41 @@ impl<'d> Whole<'d> {
             )
         });
         let net = |sim: &CompiledSim<'_>, name: &str| {
-            sim.net(&format!("snes_console.{name}"))
+            sim.net(&format!("{top}.{name}"))
                 .unwrap_or_else(|| panic!("no net `{name}`"))
         };
+        let within = |sim: &CompiledSim<'_>, name: &str| {
+            sim.net(&format!("{inner}.{name}"))
+                .unwrap_or_else(|| panic!("no net `{name}` in the console"))
+        };
         let mem = |sim: &CompiledSim<'_>, name: &str| {
-            sim.memory(&format!("snes_console.{name}"))
+            sim.memory(&format!("{inner}.{name}"))
                 .unwrap_or_else(|| panic!("no memory `{name}`"))
         };
-        let rom_mem = mem(&sim, "u_main.rom");
-        for offset in 0..ROM_BYTES {
-            let byte = rom.get(&offset).copied().unwrap_or(0);
-            assert!(sim.set_mem(
-                rom_mem,
-                u64::from(offset),
-                Logic::from_u64(u64::from(byte), 8)
-            ));
+        if ext.is_none() {
+            let rom_mem = mem(&sim, "u_main.rom");
+            for offset in 0..ROM_BYTES {
+                let byte = rom.get(&offset).copied().unwrap_or(0);
+                assert!(sim.set_mem(
+                    rom_mem,
+                    u64::from(offset),
+                    Logic::from_u64(u64::from(byte), 8)
+                ));
+            }
         }
         let (rst_n, hold) = (net(&sim, "rst_n"), net(&sim, "hold"));
-        sim.set(net(&sim, "joy1"), Logic::from_u64(0, 12));
-        sim.set(net(&sim, "joy2"), Logic::from_u64(0, 12));
+        for (name, value, width) in [
+            ("joy1", 0, 12),
+            ("joy2", 0, 12),
+            ("cart_hirom", u64::from(pins.hirom), 1),
+            ("cart_rom_mask", u64::from(pins.rom_mask), 22),
+            ("cart_ram_en", u64::from(pins.ram), 1),
+            ("cart_ram_mask", 0x7FFF, 15),
+            ("rom_data", 0, 8),
+            ("rom_ready", 0, 1),
+        ] {
+            sim.set(net(&sim, name), Logic::from_u64(value, width));
+        }
         sim.set(hold, Logic::from_bool(false));
         sim.set(rst_n, Logic::from_bool(false));
         sim.step();
@@ -2267,10 +2346,24 @@ impl<'d> Whole<'d> {
             vid_hsync: net(&sim, "vid_hsync"),
             vid_vsync: net(&sim, "vid_vsync"),
             audio_valid: net(&sim, "audio_valid"),
-            ppu_h: net(&sim, "ppu_h"),
-            ppu_v: net(&sim, "ppu_v"),
+            ppu_h: within(&sim, "ppu_h"),
+            ppu_v: within(&sim, "ppu_v"),
             wram: mem(&sim, "u_main.wram"),
             aram: mem(&sim, "u_apu.ram"),
+            hold,
+            uart_tx: net(&sim, "uart_tx"),
+            tx: Waveform::new(),
+            cart: ext.map(|delay| Cart {
+                image: rom.clone(),
+                delay,
+                rom_addr: net(&sim, "rom_addr"),
+                rom_rd: net(&sim, "rom_rd"),
+                rom_data: net(&sim, "rom_data"),
+                rom_ready: net(&sim, "rom_ready"),
+                rom_late: net(&sim, "rom_late"),
+                due: None,
+                reads: 0,
+            }),
             sim,
             clocks: 0,
             lines: BTreeMap::new(),
@@ -2288,6 +2381,28 @@ impl<'d> Whole<'d> {
 
     /// One system clock.
     fn step(&mut self) {
+        let level = self.get(self.uart_tx) != 0;
+        if self.tx.last().is_none_or(|(_, was)| *was != Some(level)) {
+            self.tx.push((self.clocks, Some(level)));
+        }
+        if let Some(mut cart) = self.cart.take() {
+            if self.get(cart.rom_rd) != 0 {
+                // Asked in this clock: not ready, and the byte in `delay`.
+                let offset = u32::try_from(self.get(cart.rom_addr)).expect("22 bits");
+                let byte = cart.image.get(&offset).copied().unwrap_or(0);
+                cart.due = Some((self.clocks + cart.delay, byte));
+                cart.reads += 1;
+                self.sim.set(cart.rom_ready, Logic::from_bool(false));
+            } else if let Some((at, byte)) = cart.due
+                && self.clocks >= at
+            {
+                self.sim
+                    .set(cart.rom_data, Logic::from_u64(u64::from(byte), 8));
+                self.sim.set(cart.rom_ready, Logic::from_bool(true));
+                cart.due = None;
+            }
+            self.cart = Some(cart);
+        }
         if self.get(self.vid_valid) != 0 {
             let (x, y) = (self.get(self.vid_x), self.get(self.vid_y));
             let rgb = u16::try_from(self.get(self.vid_rgb)).expect("fifteen bits");
@@ -2690,7 +2805,7 @@ fn picture_script(writes: &[Write]) -> String {
         }
         out.push('\n');
     }
-    out.push_str(&format!("to {} 0\n", PICTURE_LINES.end + 2));
+    out.push_str("to 230 0\n");
     out
 }
 
@@ -2926,4 +3041,335 @@ fn the_whole_console_tests_catch_each_deliberate_fault() {
             Ok(()) => panic!("the fault `{}` was not caught", fault.what),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The cartridge outside: the ROM port, the two maps, battery RAM
+// ---------------------------------------------------------------------------
+
+/// The console with its ROM outside (`tb/snes_ext_rom.v`), as `top`.
+fn ext_rom_design(dir: &Path, top: &str) -> Design {
+    const BENCH: &str = "tb/snes_ext_rom.v";
+    build(dir, None, |project| {
+        assert!(
+            project.testbenches.iter().any(|t| t == BENCH),
+            "reticle.proj does not list {BENCH}"
+        );
+        project.sources.push(SourceEntry {
+            path: BENCH.to_owned(),
+            language: None,
+            encrypted: false,
+            span: project.span,
+        });
+        project.top = Some(top.to_owned());
+    })
+    .design
+    .expect("the testbench elaborates")
+}
+
+/// What the console allows a ROM, in clocks from the clock of `rom_rd`
+/// to the last clock `rom_ready` may first be high in: on a bus cycle of
+/// six master clocks and of eight (`rtl/snes_main.v`). The same two
+/// numbers are in `tests/ip_sdram_burst.rs`, which measures what an
+/// SDRAM takes against them.
+const ROM_DEADLINE_FAST: u64 = 20;
+const ROM_DEADLINE_SLOW: u64 = 28;
+
+/// What a run of `sw/hello.hex`'s program on an outside ROM came to.
+struct ExtRun {
+    line: String,
+    late: bool,
+    stopped: bool,
+    clocks: u64,
+    reads: u64,
+}
+
+/// Runs the program of `hello()` with the ROM answering in `delay`
+/// clocks, until its `STP`, or until `rom_late` rises.
+fn hello_outside(design: &Design, dir: &Path, top: &str, inner: &str, delay: u64) -> ExtRun {
+    let cart = CartPins::default();
+    let mut console = Whole::boot_as(design, dir, &hello(), top, inner, Some(delay), &cart);
+    let late_net = console.cart.as_ref().expect("a cartridge").rom_late;
+    let mut late = false;
+    let mut stopped = false;
+    while console.clocks < 400_000 {
+        console.step();
+        late = console.get(late_net) != 0;
+        stopped = console.get(console.stopped) != 0;
+        if late || stopped {
+            break;
+        }
+    }
+    let bytes = decode_uart(&console.tx, CLK_DIV).unwrap_or_default();
+    ExtRun {
+        line: String::from_utf8_lossy(&bytes).into_owned(),
+        late,
+        stopped,
+        clocks: console.clocks,
+        reads: console.cart.as_ref().expect("a cartridge").reads,
+    }
+}
+
+#[test]
+fn a_rom_outside_is_in_time_at_the_deadline_and_late_a_clock_past_it() {
+    let Some(dir) = example() else { return };
+    let (top, inner) = ("snes_ext_rom", "snes_ext_rom.u_console");
+    let design = ext_rom_design(&dir, top);
+
+    // A memory that answers at once, and one that answers in the last
+    // clock allowed: the same program, the same line, **the same number
+    // of clocks** — the processor does not wait for the memory.
+    let quick = hello_outside(&design, &dir, top, inner, 4);
+    let slow = hello_outside(&design, &dir, top, inner, ROM_DEADLINE_FAST);
+    for run in [&quick, &slow] {
+        assert!(
+            run.stopped && !run.late,
+            "stopped {} late {}",
+            run.stopped,
+            run.late
+        );
+        assert_eq!(run.line, HELLO);
+    }
+    assert_eq!(quick.clocks, slow.clocks, "clocks from reset to STP");
+    // Every byte was asked for once: far fewer reads than bus cycles,
+    // because the polling loop's fetches are not all new addresses.
+    println!(
+        "{} clocks to STP with the ROM outside, {} ROM reads",
+        slow.clocks, slow.reads
+    );
+
+    // One clock later the program's fast section — after it sets $420D —
+    // takes a byte that has not come, and the console says so.
+    let late = hello_outside(&design, &dir, top, inner, ROM_DEADLINE_FAST + 1);
+    assert!(late.late, "rom_late did not rise with the ROM a clock late");
+    // It had printed its line by then: that part runs in slow cycles.
+    assert_eq!(late.line, HELLO);
+
+    // With FASTROM = 0 the console ignores $420D, and a memory that
+    // needs the whole of a slow cycle is in time throughout.
+    let (top, inner) = ("snes_ext_rom_slow", "snes_ext_rom_slow.u_ext.u_console");
+    let design = ext_rom_design(&dir, top);
+    let run = hello_outside(&design, &dir, top, inner, ROM_DEADLINE_SLOW);
+    assert!(
+        run.stopped && !run.late,
+        "FASTROM = 0, at the slow deadline"
+    );
+    assert_eq!(run.line, HELLO);
+    let run = hello_outside(&design, &dir, top, inner, ROM_DEADLINE_SLOW + 1);
+    assert!(run.late, "FASTROM = 0, a clock past the slow deadline");
+}
+
+/// `lda long : sta $02xx`, with an eight-bit accumulator.
+fn fetch_long(a: &mut Asm, from: u32, to: u8) {
+    let [lo, hi, bank, _] = from.to_le_bytes();
+    a.op(&[0xAF, lo, hi, bank]);
+    a.op(&[0x8D, to, 0x02]);
+}
+
+/// `lda #value : sta long`.
+fn store_long(a: &mut Asm, value: u8, to: u32) {
+    let [lo, hi, bank, _] = to.to_le_bytes();
+    a.op(&[0xA9, value]);
+    a.op(&[0x8F, lo, hi, bank]);
+}
+
+#[test]
+fn both_cartridge_maps_and_the_battery_ram_are_where_the_documents_put_them() {
+    let Some(dir) = example() else { return };
+    let (top, inner) = ("snes_ext_rom", "snes_ext_rom.u_console");
+    let design = ext_rom_design(&dir, top);
+
+    // HiROM: 64 KiB to a bank, and the reset vector at offset $FFFC.
+    let mut code = Rom::new();
+    let mut a = Asm::at(0x8000);
+    a.prologue();
+    fetch_long(&mut a, 0xC0_1234, 0x00); //   offset $001234
+    fetch_long(&mut a, 0x40_FFFF, 0x01); //   offset $00FFFF
+    fetch_long(&mut a, 0x3F_8005, 0x02); //   offset $3F8005
+    fetch_long(&mut a, 0xFF_0005, 0x03); //   offset $3F0005
+    store_long(&mut a, 0x5A, 0x30_6000); //   battery RAM, byte 0
+    store_long(&mut a, 0xA5, 0x31_6001); //   battery RAM, byte $2001
+    fetch_long(&mut a, 0xA0_6000, 0x04); //   the same byte 0, from $A0
+    fetch_long(&mut a, 0xB1_6001, 0x05); //   the same byte $2001, from $B1
+    fetch_long(&mut a, 0x20_6000, 0x06); //   and byte 0 again, from $20
+    a.op(&[0xDB]); // stp
+    a.finish(&mut code);
+    // `Asm` files code where a LoROM cartridge has it. Here the offset
+    // of $00:8000 is $8000.
+    let mut rom: Rom = code.iter().map(|(at, b)| (at | 0x8000, *b)).collect();
+    rom.insert(0x00_FFFC, 0x00);
+    rom.insert(0x00_FFFD, 0x80);
+    rom.insert(0x00_1234, 0x11);
+    rom.insert(0x00_FFFF, 0x22);
+    rom.insert(0x3F_8005, 0x33);
+    rom.insert(0x3F_0005, 0x44);
+    let cart = CartPins {
+        hirom: true,
+        ram: true,
+        ..CartPins::default()
+    };
+    let mut console = Whole::boot_as(&design, &dir, &rom, top, inner, Some(4), &cart);
+    console
+        .run_to_stp(200_000)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let got: Vec<u8> = (0x200..0x207).map(|a| console.ram(a)).collect();
+    assert_eq!(
+        got,
+        [0x11, 0x22, 0x33, 0x44, 0x5A, 0xA5, 0x5A],
+        "HiROM: four bytes of ROM and three of battery RAM"
+    );
+
+    // LoROM: 32 KiB to a bank, battery RAM in the lower half of $70, and
+    // an image of 32 KiB repeating through the space.
+    let mut rom = Rom::new();
+    let mut a = Asm::at(0x8000);
+    a.prologue();
+    fetch_long(&mut a, 0x81_8000, 0x00); //   offset $008000, masked to 0
+    fetch_long(&mut a, 0x40_0001, 0x01); //   the lower half is the upper: 1
+    store_long(&mut a, 0x77, 0x70_0010); //   battery RAM
+    fetch_long(&mut a, 0xF0_0010, 0x02); //   the same byte, from $F0
+    fetch_long(&mut a, 0x7D_0010, 0x03); //   and from $7D
+    fetch_long(&mut a, 0x70_8000, 0x04); //   the upper half of $70 is ROM
+    a.op(&[0xDB]); // stp
+    a.finish(&mut rom);
+    vector(&mut rom, VEC_RESET, 0x8000);
+    let cart = CartPins {
+        rom_mask: 0x7FFF,
+        ram: true,
+        ..CartPins::default()
+    };
+    let (first, second) = (rom[&0], rom[&1]);
+    let mut console = Whole::boot_as(&design, &dir, &rom, top, inner, Some(4), &cart);
+    console
+        .run_to_stp(200_000)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let got: Vec<u8> = (0x200..0x205).map(|a| console.ram(a)).collect();
+    assert_eq!(
+        got,
+        [first, second, 0x77, 0x77, first],
+        "LoROM: ROM through its mask, and battery RAM"
+    );
+    let late = console.cart.as_ref().expect("a cartridge").rom_late;
+    assert_eq!(console.get(late), 0, "rom_late");
+}
+
+// ---------------------------------------------------------------------------
+// `hold`, and a whole frame
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hold_keeps_the_console_in_reset_and_lets_it_start_again() {
+    let Some(dir) = example() else { return };
+    let design = console_design(&dir, None);
+    // A program that counts for ever.
+    let mut rom = Rom::new();
+    let mut a = Asm::at(0x8000);
+    a.prologue();
+    a.label("count");
+    a.op(&[0xE6, 0x10]); //             inc $10
+    a.branch(0x80, "count"); //         bra count
+    a.finish(&mut rom);
+    vector(&mut rom, VEC_RESET, 0x8000);
+    let mut console = Whole::boot(&design, &dir, &rom);
+    let cycle = console
+        .sim
+        .net("snes_console.dbg_cycle")
+        .expect("dbg_cycle");
+    let count = |console: &mut Whole<'_>, clocks: u64| {
+        let mut cycles = 0u64;
+        for _ in 0..clocks {
+            cycles += console.get(cycle);
+            console.step();
+        }
+        cycles
+    };
+    // Running: a bus cycle every six to twelve master clocks.
+    let running = count(&mut console, 4_000);
+    assert!(running > 80, "{running} bus cycles in 4000 clocks");
+    let reached = console.get(console.ppu_h) + console.get(console.ppu_v);
+    assert!(reached > 0, "the raster has not moved");
+
+    // Held: nothing. No bus cycle, no pixel, no sample, and the raster
+    // back where reset puts it.
+    console.sim.set(console.hold, Logic::from_bool(true));
+    console.step();
+    console.step();
+    let (pixels, samples) = (
+        console.lines.values().map(Vec::len).sum::<usize>(),
+        console.samples,
+    );
+    let held = count(&mut console, 4_000);
+    assert_eq!(held, 0, "bus cycles while held");
+    assert_eq!(
+        (console.get(console.ppu_h), console.get(console.ppu_v)),
+        (0, 0),
+        "the raster while held"
+    );
+    assert_eq!(
+        console.lines.values().map(Vec::len).sum::<usize>(),
+        pixels,
+        "pixels while held"
+    );
+    assert_eq!(console.samples, samples, "sample strobes while held");
+
+    // Released: it runs again, from reset.
+    console.sim.set(console.hold, Logic::from_bool(false));
+    let again = count(&mut console, 4_000);
+    assert!(
+        again.abs_diff(running) <= 2,
+        "{again} bus cycles in the 4000 clocks after hold fell; {running} after reset"
+    );
+}
+
+#[test]
+#[ignore = "a whole frame of the whole console: 1.4 million clocks, six minutes"]
+fn a_whole_frame_comes_out_with_its_sync_and_its_frame_pulse() {
+    let Some(dir) = example() else { return };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let trace = fs::read_to_string(root.join(PICTURE_TRACE)).expect("the picture's trace");
+    let design = console_design(&dir, None);
+    let writes = picture_writes(&scene());
+    let mut console = Whole::boot(&design, &dir, &picture_program(&writes));
+    // To the second frame's first clocks.
+    let frame = (262 * LINE - 4) * MCLK_DIV;
+    while console.frames.is_empty() {
+        assert!(console.clocks < frame + 100_000, "no frame pulse");
+        console.step();
+    }
+
+    // The frame pulse: once, a frame after reset. The first frame after
+    // reset is the one whose field flag reads 1, so it is the one with
+    // the short line: four master clocks less than 262 whole lines.
+    let at = console.frames[0];
+    assert!(
+        at.abs_diff(frame) <= 2,
+        "the frame pulse came at clock {at}, not about {frame}"
+    );
+
+    // 224 lines of 256 pixels, each with its own coordinates.
+    assert_eq!(console.lines.len(), 224, "lines of pixels");
+    // From the line after the program finished, the picture is the
+    // model's, to the bottom. Above the map's four rows it is backdrop.
+    let mut compared = 0;
+    for y in PICTURE_LINES.start..224 {
+        let got = console.line_hash(y).unwrap_or_else(|e| panic!("{e}"));
+        let prefix = format!("l {y} ");
+        let want = trace
+            .lines()
+            .find(|l| l.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("the model's trace has no line {y}"));
+        assert_eq!(got, want, "line {y} of the picture");
+        compared += 1;
+    }
+
+    // Sync: one hsync a line, on dot 290; one vsync, rising at the start
+    // of a line a few lines into the vertical blank.
+    assert_eq!(console.hsyncs.len(), 262, "hsyncs in a frame");
+    assert!(console.hsyncs.iter().all(|(_, h, _)| *h == 290));
+    assert_eq!(console.vsyncs.len(), 1, "vsyncs in a frame");
+    let (_, h, v) = console.vsyncs[0];
+    assert_eq!((h, v), (0, 228), "where vsync rose");
+    println!(
+        "frame pulse at clock {at}; {compared} lines agree with the model; vsync rose at line {v}"
+    );
 }

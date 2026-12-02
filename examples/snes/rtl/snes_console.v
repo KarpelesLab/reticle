@@ -71,12 +71,20 @@
 module snes_console #(
     parameter ROM_FILE  = "sw/hello.hex",
     parameter ROM_BYTES = 32768,
+    // 1: the ROM is ROM_BYTES of block RAM. 0: it is behind `rom_*`.
+    parameter ROM_INTERNAL = 1,
+    // Work RAM and battery RAM: a console's sizes. See snes_main.v.
+    parameter WRAM_BYTES = 131072,
+    parameter SRAM_BYTES = 32768,
     // 1: the two TEST registers at $3000 and the serial transmitter.
     parameter UART      = 1,
     // System clocks per serial bit: 85.909 MHz / 115200 baud.
     parameter CLK_DIV   = 746,
     // The 40-clock refresh pause of every line (cpu5a22).
     parameter REFRESH   = 1,
+    // 0: $420D is ignored and every ROM cycle is eight master clocks
+    // (cpu5a22). For a ROM that cannot answer in six.
+    parameter FASTROM   = 1,
     // 2^24 x 2.048 MHz / 85.909 MHz.
     parameter ACLK_INC  = 399955,
     // 1: a 50 Hz machine, 312 lines.
@@ -93,6 +101,18 @@ module snes_console #(
 
     input  wire [11:0] joy1,
     input  wire [11:0] joy2,
+
+    // The cartridge (snes_main.v has the rules): its map and sizes, and
+    // the port of a ROM that is outside.
+    input  wire        cart_hirom,
+    input  wire [21:0] cart_rom_mask,
+    input  wire        cart_ram_en,
+    input  wire [14:0] cart_ram_mask,
+    output wire [21:0] rom_addr,
+    output wire        rom_rd,
+    input  wire [7:0]  rom_data,
+    input  wire        rom_ready,
+    output wire        rom_late,
 
     output wire        vid_valid,
     output wire [8:0]  vid_x,
@@ -175,9 +195,13 @@ module snes_console #(
     snes_main #(
         .ROM_FILE  (ROM_FILE),
         .ROM_BYTES (ROM_BYTES),
+        .ROM_INTERNAL (ROM_INTERNAL),
+        .WRAM_BYTES (WRAM_BYTES),
+        .SRAM_BYTES (SRAM_BYTES),
         .UART      (UART),
         .CLK_DIV   (CLK_DIV),
-        .REFRESH   (REFRESH)
+        .REFRESH   (REFRESH),
+        .FASTROM   (FASTROM)
     ) u_main (
         .clk           (clk),
         .rst_n         (run),
@@ -202,6 +226,15 @@ module snes_console #(
         .apu_port_wr   (apu_port_wr),
         .joy1          (joy1),
         .joy2          (joy2),
+        .cart_hirom    (cart_hirom),
+        .cart_rom_mask (cart_rom_mask),
+        .cart_ram_en   (cart_ram_en),
+        .cart_ram_mask (cart_ram_mask),
+        .rom_addr      (rom_addr),
+        .rom_rd        (rom_rd),
+        .rom_data      (rom_data),
+        .rom_ready     (rom_ready),
+        .rom_late      (rom_late),
         .uart_tx       (uart_tx),
         .dbg_cycle     (dbg_cycle),
         .dbg_sync      (dbg_sync),
