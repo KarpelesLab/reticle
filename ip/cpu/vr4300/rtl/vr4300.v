@@ -272,11 +272,13 @@ module vr4300 #(
     wire        st_cu0 = st_hi[8];
     wire        st_cu1 = st_hi[9];
     wire        st_fr  = st_hi[6];
+    wire        st_re  = st_hi[5];
     wire        st_cu2 = st_hi[10];
 
     wire m_kernel = (st_ksu == 2'd0) | st_exl | st_erl;
     wire m_sup    = ~m_kernel & (st_ksu == 2'd1);
     wire m_user   = ~m_kernel & st_ksu[1];
+    wire m_re     = m_user & st_re;     // memory is reversed
     wire cp0_ok   = m_kernel | st_cu0;
     wire wide_ok  = m_kernel | (m_sup & st_sx) | (m_user & st_ux);
 
@@ -886,8 +888,18 @@ module vr4300 #(
                       : m_mod ? X_MOD
                       :         (m_store ? X_TLBS : X_TLBL);
 
-    wire [1:0] bo  = maddr[1:0];
-    wire [2:0] bo8 = maddr[2:0];
+    // Reverse endian: Status.RE in user mode makes memory little-endian,
+    // which on this bus is the byte at address A being the one at A ^ 7,
+    // the halfword the one at A ^ 6, the word the one at A ^ 4 and the
+    // doubleword where it was; and the unaligned loads and stores are
+    // their big-endian selves at A ^ 7 (README.md, "Reverse endian").
+    // Only where in its doubleword an access lands is changed — never
+    // what is checked, translated or reported, and never the line.
+    wire [2:0] re_x = ~m_re ? 3'd0 : m_full ? 3'd0 : m_word ? 3'd4
+                    : m_half ? 3'd6 : 3'd7;
+    wire [2:0] ea   = maddr[2:0] ^ re_x;
+    wire [1:0] bo  = ea[1:0];
+    wire [2:0] bo8 = ea[2:0];
 
     wire [31:0] fp_st_word;
     wire [63:0] fp_st_long;
@@ -1217,7 +1229,7 @@ module vr4300 #(
 
     // The lookups.
     wire [10:0] d_need = in_mem2 ? {maddr[12:3], 1'b1}
-                       : m_dword ? {maddr[12:3], 1'b0} : maddr[12:2];
+                       : m_dword ? {maddr[12:3], 1'b0} : {maddr[12:3], ea[2]};
     // The instruction's lookup was of the address `fs_good` vouches for
     // — the two are chosen alike — so a fetch that goes ahead finds the
     // right line out whenever the memory was not the sequencer's.
@@ -1306,7 +1318,10 @@ module vr4300 #(
     // being fetched while FETCH waits for it, and in every other state of
     // the one after this: a guess, made from nothing that arrives late,
     // and wrong when this instruction faults, returns or nullifies its
-    // slot — which `ic_ok` sees, and the fetch waits a clock. (Asking
+    // slot — which `fs_good` sees, and the fetch waits a clock. The
+    // guess is not reversed for Status.RE: user mode's instructions are
+    // all mapped, a mapped fetch goes by way of TLB, and from there the
+    // address asked is the program counter's own, reversed. (Asking
     // only once the instruction is known to complete was written first.
     // It hung these memories' address off the latest signal in the core,
     // and the routed estimate was 17.10 ns, ending at this address; as
@@ -1316,9 +1331,10 @@ module vr4300 #(
     wire [2:0]  c_nx    = (c_wbw & bus_ready) ? c_cnt + 3'd1 : c_cnt;
     wire [11:0] ic_ra   = seq               ? {c_idx, c_nx}
                         : (in_mem & m_cop)  ? {maddr[13:5], 3'd0}
-                        : ahead             ? npc[13:2] : fpc[13:2];
+                        : ahead             ? npc[13:2]
+                        :                     {fpc[13:3], fpc[2] ^ m_re};
     wire [10:0] dc_ra   = seq     ? {c_idx, c_nx[1:0]}
-                        : in_exec ? sum[12:2] : d_need;
+                        : in_exec ? {sum[12:3], sum[2] ^ re_x[2]} : d_need;
     wire        c_beat  = c_fst & bus_ready;
     wire        ic_we   = c_beat & c_i;
     wire        it_we   = seq & (cs == C_TAG) & c_tagw & c_i;
@@ -1379,10 +1395,10 @@ module vr4300 #(
     assign bus_fetch = in_fetch;
     assign bus_we    = seq ? c_wbw : ((in_mem | in_mem2) & m_store);
     assign bus_addr  = seq ? (c_wbw ? c_home : c_from)
-                     : in_fetch ? {x_pa[31:2], 2'b00}
+                     : in_fetch ? {x_pa[31:3], x_pa[2] ^ m_re, 2'b00}
                      : in_mem2  ? {x_pa[31:3], 3'b100}
                      : m_dword  ? {x_pa[31:3], 3'b000}
-                     :            {x_pa[31:2], 2'b00};
+                     :            {x_pa[31:3], ea[2], 2'b00};
     assign bus_be    = seq ? 4'b1111 : ~m_store ? 4'b1111 : in_mem2 ? st_be8[3:0] : be_first;
     assign bus_wdata = seq ? (c_i ? ic_q : dc_q) : in_mem2 ? st_dw[31:0] : wd_first;
     assign bus_len   = (c_wbw | c_fst) ? (c_last - c_cnt) : 3'd0;
@@ -1390,7 +1406,7 @@ module vr4300 #(
     wire   a_small   = ~seq & ~in_fetch & (m_byte | m_half);
     assign bus_size  = (seq | in_fetch) ? 2'd2
                      : m_dword ? 2'd3 : m_half ? 2'd1 : m_byte ? 2'd0 : 2'd2;
-    assign bus_lo    = a_small ? maddr[1:0] : 2'd0;
+    assign bus_lo    = a_small ? ea[1:0] : 2'd0;
 
     assign tlb_we   = commit_exec & (d_tlbwi | d_tlbwr);
     assign tlb_widx = d_tlbwr ? random[4:0] : index_i[4:0];

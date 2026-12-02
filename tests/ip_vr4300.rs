@@ -32,9 +32,9 @@
 //! | `the_cached_core_runs_the_cache_corpus_on_a_bus_that_makes_it_wait` | the same when every word of a fill or a write-back waits |
 //! | `the_cached_core_runs_the_cache_vectors_the_model_generates_now` | 52 more random programs out of the caches, step by step |
 //! | `the_fpu_and_the_caches_run_the_cp1_programs_together` | the core with both options against CP1 programs generated for a processor with both |
-//! | `a_broken_cache_does_not_pass` | thirteen deliberate faults in the caches, each caught by the directed case for its rule |
+//! | `a_broken_cache_does_not_pass` | fifteen deliberate faults in the caches, each caught by the directed case for its rule |
 //! | `the_caches_make_a_loop_faster` | a loop that is in the caches makes no bus transfer at all, counted |
-//! | `a_broken_core_does_not_pass` | five deliberate faults, each in a behaviour a named case exists for, are each caught by that case |
+//! | `a_broken_core_does_not_pass` | nine deliberate faults, each in a behaviour a named case exists for, are each caught by that case |
 //! | `instructions_take_the_clocks_the_header_says` | the clocks each kind of instruction takes, counted |
 //! | `the_bus_says_what_an_access_is` | `bus_size` and `bus_lo` for each kind of access, read off the bus |
 //! | `count_follows_count_tick_when_it_is_not_counting_steps` | with `COUNT_ON_STEP` clear, Count is the number of ticks and IP7 rises on the tick that reaches Compare |
@@ -975,6 +975,18 @@ fn a_broken_cache_does_not_pass() {
             "cache_random_001",
         ),
         (
+            "with Status.RE an instruction is taken from the cache where it lies",
+            ":                     {fpc[13:3], fpc[2] ^ m_re};",
+            ":                     fpc[13:2];",
+            "cache_reverse_endian",
+        ),
+        (
+            "with Status.RE a word is taken from the cache where it lies",
+            ": m_dword ? {maddr[12:3], 1'b0} : {maddr[12:3], ea[2]};",
+            ": m_dword ? {maddr[12:3], 1'b0} : maddr[12:2];",
+            "cache_reverse_endian",
+        ),
+        (
             "a doubleword's second half is the word its first half was",
             "wire dd_ok  = dc_vld & (dc_ra_q == d_need);",
             "wire dd_ok  = dc_vld;",
@@ -1347,6 +1359,30 @@ fn a_broken_core_does_not_pass() {
             "if (count_next == compare) cause_ip7 <= 1'b1;",
             "if (count == compare) cause_ip7 <= 1'b1;",
             "count_compare",
+        ),
+        (
+            "Status.RE reverses supervisor mode too",
+            "wire m_re     = m_user & st_re;",
+            "wire m_re     = ~m_kernel & st_re;",
+            "reverse_endian",
+        ),
+        (
+            "with Status.RE an instruction is still fetched where it lies",
+            ": in_fetch ? {x_pa[31:3], x_pa[2] ^ m_re, 2'b00}",
+            ": in_fetch ? {x_pa[31:2], 2'b00}",
+            "reverse_endian",
+        ),
+        (
+            "with Status.RE a byte is where a halfword would be",
+            ": m_half ? 3'd6 : 3'd7;",
+            ": 3'd6;",
+            "reverse_endian",
+        ),
+        (
+            "a fetch does not wait when its segment was judged for another address",
+            "fs_good   <= ~(take_exc | f_nmi",
+            "fs_good   <= 1'b1 | (take_exc | f_nmi",
+            "user_supervisor",
         ),
     ];
     for (what, find, replace, name) in faults {

@@ -753,6 +753,23 @@ class Cpu:
 
     # -- addresses ---------------------------------------------------------
 
+    def rev(self, size):
+        """Reverse endian: what to XOR the low bits of an access's address
+        with. Status.RE in user mode makes memory little-endian, which on
+        a big-endian bus is the byte at address A being the one at A ^ 7,
+        the halfword the one at A ^ 6, the word — an instruction too — the
+        one at A ^ 4, and the doubleword where it was. The unaligned loads
+        and stores are then their big-endian selves at A ^ 7. Measured:
+        n64-systemtest's `endian_re`, every size, cached and not; and the
+        address an exception reports is the one the program used.
+
+        A cache line holds memory as memory has it — the same tests, a
+        line filled with RE set and written back with it clear — which
+        follows here from only the address being changed."""
+        if self.status >> 25 & 1 and self.mode() == 2:
+            return 8 - size
+        return 0
+
     def mode(self):
         """0 kernel, 1 supervisor, 2 user."""
         if self.status & (ST_EXL | ST_ERL):
@@ -1227,7 +1244,7 @@ class Cpu:
         pc, npc = self.pc, self.npc
         if pc & 3:
             raise Exc(ADEL, badv=pc)
-        w = self.fetch32(self.translate(pc, False))
+        w = self.fetch32(self.translate(pc, False) ^ self.rev(4))
         op, rs, rt, rd = w >> 26, w >> 21 & 31, w >> 16 & 31, w >> 11 & 31
         sa, fn = w >> 6 & 31, w & 63
         imm = w & 0xFFFF
@@ -1452,7 +1469,8 @@ class Cpu:
             va = addr()
             if va & (size - 1):
                 raise Exc(ADEL, badv=va)
-            pa = self.translate(va, False)
+            pa = self.translate(va, False) ^ self.rev(size)
+            va ^= self.rev(size)
             v = self.rd32(pa) >> (8 * (4 - size - (va & 3))) \
                 & ((1 << 8 * size) - 1)
             if mn in ("lb", "lh", "lw", "ll"):
@@ -1473,15 +1491,19 @@ class Cpu:
             dest, val = rt, self.rd64(pa)
         elif mn == "lwl":
             va = addr()
+            pa = self.translate(va, False) ^ self.rev(1)
+            va ^= self.rev(1)
             n = 8 * (va & 3)
-            v = self.rd32(self.translate(va, False))
+            v = self.rd32(pa)
             dest, val = rt, sx32(v << n | b & ((1 << n) - 1))
         elif mn == "lwr":
             # Measured: only a load that reaches bit 31 sign-extends;
             # the others leave the upper word of the register alone.
             va = addr()
+            pa = self.translate(va, False) ^ self.rev(1)
+            va ^= self.rev(1)
             n = 8 * (3 - (va & 3))
-            v = self.rd32(self.translate(va, False))
+            v = self.rd32(pa)
             if n == 0:
                 val = sx32(v)
             else:
@@ -1491,14 +1513,18 @@ class Cpu:
         elif mn == "ldl":
             wide()
             va = addr()
+            pa = self.translate(va, False)
+            va ^= self.rev(1)
             n = 8 * (va & 7)
-            v = self.rd64(self.translate(va, False) & ~7)
+            v = self.rd64(pa & ~7)
             dest, val = rt, (v << n | b & ((1 << n) - 1)) & M64
         elif mn == "ldr":
             wide()
             va = addr()
+            pa = self.translate(va, False)
+            va ^= self.rev(1)
             n = 8 * (7 - (va & 7))
-            v = self.rd64(self.translate(va, False) & ~7)
+            v = self.rd64(pa & ~7)
             dest, val = rt, b & (M64 & ~(M64 >> n)) | v >> n
         # ---- stores ----
         elif mn in ("sb", "sh", "sw", "sc"):
@@ -1506,7 +1532,8 @@ class Cpu:
             va = addr()
             if va & (size - 1):
                 raise Exc(ADES, badv=va)
-            pa = self.translate(va, True)
+            pa = self.translate(va, True) ^ self.rev(size)
+            va ^= self.rev(size)
             if mn != "sc" or self.llbit:
                 shift = 8 * (4 - size - (va & 3))
                 be = ((1 << size) - 1) << (shift // 8)
@@ -1526,18 +1553,19 @@ class Cpu:
                 dest, val = rt, self.llbit
         elif mn == "swl":
             va = addr()
-            n = va & 3
-            self.wr32(self.translate(va, True), (b & M32) >> (8 * n),
-                      0xF >> n)
+            pa = self.translate(va, True) ^ self.rev(1)
+            n = (va ^ self.rev(1)) & 3
+            self.wr32(pa, (b & M32) >> (8 * n), 0xF >> n)
         elif mn == "swr":
             va = addr()
-            n = 3 - (va & 3)
-            self.wr32(self.translate(va, True), b << (8 * n),
-                      0xF << n & 0xF)
+            pa = self.translate(va, True) ^ self.rev(1)
+            n = 3 - ((va ^ self.rev(1)) & 3)
+            self.wr32(pa, b << (8 * n), 0xF << n & 0xF)
         elif mn in ("sdl", "sdr"):
             wide()
             va = addr()
             pa = self.translate(va, True) & ~7
+            va ^= self.rev(1)
             if mn == "sdl":
                 n = va & 7
                 v, be = b >> (8 * n), 0xFF >> n
@@ -1622,7 +1650,8 @@ class Cpu:
                     nxt = 0
                     if not npc & 3:
                         try:
-                            nxt = self.fetch32(self.translate(npc, False))
+                            nxt = self.fetch32(self.translate(npc, False)
+                                               ^ self.rev(4))
                         except Exc:
                             pass
                     ce = nxt >> 26 & 3 if nxt >> 28 == 4 else 0
@@ -1635,8 +1664,8 @@ class Cpu:
                 va = addr()
                 if va & 3:
                     raise Exc(ADEL, badv=va)
-                self.fp_set_word(rt, self.rd32(self.translate(va, False)),
-                                 fr)
+                pa = self.translate(va, False) ^ self.rev(4)
+                self.fp_set_word(rt, self.rd32(pa), fr)
             elif mn == "ldc1":
                 va = addr()
                 if va & 7:
@@ -1647,7 +1676,8 @@ class Cpu:
                 va = addr()
                 if va & 3:
                     raise Exc(ADES, badv=va)
-                self.wr32(self.translate(va, True), self.fp_word(rt, fr))
+                self.wr32(self.translate(va, True) ^ self.rev(4),
+                          self.fp_word(rt, fr))
             else:
                 va = addr()
                 if va & 7:
@@ -1874,6 +1904,132 @@ class Rng:
         if k < 7:
             return self.next() & 0xFF
         return self.next()
+
+
+def reverse_endian_case(name):
+    """Status.RE: one program of every size of load and store, the
+    unaligned ones at every offset and two faults, run in user mode with
+    RE in 32-bit and 64-bit addressing — from a page where its
+    instructions lie in pairs exchanged, as a reversed fetch wants them —
+    and in supervisor mode, from a page where they lie straight, because
+    there RE does nothing. That last is the manual's word alone (figure
+    6-5's RE; 12.9.2): n64-systemtest only tries user mode, and does not
+    notice the supervisor reversed too."""
+    c = Case(name, "Status.RE: user mode reversed at every size, the "
+             "address an exception reports, and supervisor mode not")
+    b = boot(c, handlers=False)
+    # SYSCALL is the lower mode asking to stop; anything else is stepped
+    # over with Cause, EPC and BadVAddr in the trace.
+    h = Asm(KSEG0 + 0x180)
+    h.mfc0(K0, "cause")
+    h.dmfc0(K1, "epc")
+    h.andi(K0, K0, 0x7C)
+    h.xori(K0, K0, SYS << 2)
+    h.bne(K0, 0, "skip")
+    h.dmfc0(K0, "badvaddr")
+    h.mfc0(K0, "status")
+    h.jr(23)
+    h.nop()
+    h.label("skip")
+    h.daddiu(K1, K1, 4)
+    h.dmtc0(K1, "epc")
+    h.eret()
+    for off in (0x000, 0x080, 0x180):
+        c.put(off, h.finish())
+
+    def entry(index, lo0, lo1, hi):
+        for r, v in (("pagemask", 0), ("entrylo0", lo0),
+                     ("entrylo1", lo1), ("index", index)):
+            b.li32(1, v)
+            b.mtc0(1, r)
+        b.li64(1, hi)
+        b.dmtc0(1, "entryhi")
+        b.word(TLBWI)
+    for i in range(32):
+        entry(i, 0, 0, KSEG0 + (i << 13))
+    # 0x00400000: the code reversed, and the data. 0x00402000: the code
+    # straight.
+    entry(3, (0x300 << 6) | 7, (0x301 << 6) | 7, 0x00400000)
+    entry(4, (0x302 << 6) | 7, (0x303 << 6) | 7, 0x00402000)
+    c.put(0x00301200, [0x08070605, 0x04030201, 0x100F0E0D, 0x0C0B0A09])
+    c.put(0x00301300, [0xAAAAAAAA] * 16)
+
+    def program(base):
+        u = Asm(base)
+        u.li32(20, 0x00401200)
+        u.li32(21, 0x00401300)
+        for off in range(4):
+            u.lb(3, off, 20)
+            u.lbu(3, off + 4, 20)
+        for off in (0, 2, 4, 6):
+            u.lh(3, off, 20)
+            u.lhu(3, off + 8, 20)
+        for off in (0, 4, 8):
+            u.lw(3, off, 20)
+        u.lwu(3, 4, 20)
+        u.ld(3, 0, 20)
+        for off in range(4):
+            u.li32(3, 0x55EF0102)
+            u.lwl(3, off, 20)
+            u.li32(3, 0x55EF0102)
+            u.lwr(3, off, 20)
+        for off in range(8):
+            u.li32(3, 0x11223344)
+            u.ldl(3, off, 20)
+            u.li32(3, 0x11223344)
+            u.ldr(3, off, 20)
+        u.li32(4, 0xB4C5D6E7)
+        u.sb(4, 1, 21)
+        u.sh(4, 2, 21)
+        u.sw(4, 4, 21)
+        u.sd(4, 8, 21)
+        for off in range(4):
+            u.swl(4, 16 + 8 * (off // 2) + off, 21)
+            u.swr(4, 32 + 8 * (off // 2) + off, 21)
+        for off in (0, 3, 5, 7):
+            u.sdl(4, 48 + off, 21)
+        u.sdr(4, 57, 21)
+        u.sdr(4, 62, 21)
+        for off in range(0, 64, 8):
+            u.lw(3, off, 21)
+            u.lw(3, off + 4, 21)
+        u.li32(22, 0x00800004)     # nothing maps it: BadVAddr as written
+        u.lb(3, 3, 22)
+        u.lw(3, 0, 22)
+        u.lh(3, 1, 20)             # misaligned as written
+        u.sw(3, 2, 21)
+        u.syscall()
+        words = u.finish()
+        if len(words) & 1:
+            words.append(0)
+        return words
+
+    straight = program(0x00402000)
+    reversed_ = program(0x00400000)
+    for i in range(0, len(reversed_), 2):
+        reversed_[i], reversed_[i + 1] = reversed_[i + 1], reversed_[i]
+    c.put(0x00300000, reversed_)
+    c.put(0x00302000, straight)
+    # User with RE, 32-bit then 64-bit; supervisor with RE; user without.
+    for st, entry_va in ((0x26000012, 0x00400000), (0x260000F2, 0x00400000),
+                         (0x260000EA, 0x00402000), (0x240000F2, 0x00402000)):
+        lab = "back%x" % st
+        b.li32(1, st)
+        b.mtc0(1, "status")
+        b.li32(1, entry_va)
+        b.dmtc0(1, "epc")
+        b.jal(lab)                 # the link is where the kernel resumes
+        b.nop()
+        b.beq(0, 0, lab + "x")
+        b.nop()
+        b.label(lab)
+        b.or_(23, 31, 0)
+        b.eret()
+        b.label(lab + "x")
+        b.mfc0(4, "status")
+    b.li32(1, 0x24000000)
+    b.mtc0(1, "status")
+    return finish(c, b)
 
 
 # ---- directed cases --------------------------------------------------------
@@ -2615,6 +2771,7 @@ def directed():
     b.lw(3, 0, 20)
     b.break_()
     done(c, b)
+    cases.append(reverse_endian_case("reverse_endian"))
     return cases
 
 
@@ -3412,6 +3569,9 @@ def cache_directed():
     patch(0x5555)
     call()
     cases.append(finish(c, b))
+    # Reversed fetches out of the instruction cache, reversed loads and
+    # stores through the data cache.
+    cases.append(reverse_endian_case("cache_reverse_endian"))
     return cases
 
 

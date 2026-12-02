@@ -295,6 +295,30 @@ impl Cpu {
     // -- addresses ---------------------------------------------------------
 
     /// 0 kernel, 1 supervisor, 2 user.
+    /// Reverse endian: what to XOR the low bits of an access's address
+    /// with. `Status.RE` in user mode makes memory little-endian, which on
+    /// a big-endian bus is the byte at address A being the one at `A ^ 7`,
+    /// the halfword the one at `A ^ 6`, the word — an instruction too —
+    /// the one at `A ^ 4`, and the doubleword where it was; the unaligned
+    /// loads and stores are their big-endian selves at `A ^ 7` `[T:
+    /// endian_re/mod.rs]`. An exception reports the address the program
+    /// used, and a cache line holds memory as memory has it, which both
+    /// follow from changing only the address after it is translated.
+    fn rev(&self, size: u32) -> u32 {
+        if (self.status >> 25) & 1 != 0 && self.mode() == 2 {
+            8 - size
+        } else {
+            0
+        }
+    }
+
+    /// Translates `va`, then applies `rev` to it and to what it became.
+    fn xlate(&mut self, va: u64, write: bool, size: u32) -> Result<(u64, u32), Exc> {
+        let pa = self.translate(va, write)?;
+        let x = self.rev(size);
+        Ok((va ^ u64::from(x), pa ^ x))
+    }
+
     fn mode(&self) -> u32 {
         if self.status & (ST_EXL | ST_ERL) != 0 {
             return 0;
@@ -878,7 +902,7 @@ impl Cpu {
         if pc & 3 != 0 {
             return Err(Exc::addr(ADEL, pc));
         }
-        let w = self.fetch(bus, self.translate(pc, false)? & !3);
+        let w = self.fetch(bus, (self.translate(pc, false)? & !3) ^ self.rev(4));
         let op = w >> 26;
         let rs = (w >> 21 & 31) as usize;
         let rt = (w >> 16 & 31) as usize;
@@ -1177,7 +1201,10 @@ impl Cpu {
                             // when that is a COPz one, and zero when it is
                             // not — the pipeline showing through.
                             let next = match self.translate(npc, false) {
-                                Ok(pa) if npc & 3 == 0 => self.fetch(bus, pa & !3),
+                                Ok(pa) if npc & 3 == 0 => {
+                                    let x = self.rev(4);
+                                    self.fetch(bus, (pa & !3) ^ x)
+                                }
                                 _ => 0,
                             };
                             let ce = if next >> 28 == 4 { next >> 26 & 3 } else { 0 };
@@ -1188,7 +1215,8 @@ impl Cpu {
                         if va & 3 != 0 {
                             return Err(Exc::addr(ADEL, va));
                         }
-                        let v = self.rd(bus, self.translate(va, false)?);
+                        let (_, pa) = self.xlate(va, false, 4)?;
+                        let v = self.rd(bus, pa);
                         self.cp1.set_word(rt, v, fr);
                     }
                     53 => {
@@ -1203,7 +1231,7 @@ impl Cpu {
                         if va & 3 != 0 {
                             return Err(Exc::addr(ADES, va));
                         }
-                        let pa = self.translate(va, true)?;
+                        let (_, pa) = self.xlate(va, true, 4)?;
                         self.wr(bus, pa, self.cp1.word(rt, fr), 0xF);
                     }
                     _ => {
@@ -1241,15 +1269,15 @@ impl Cpu {
             }
             26 => {
                 self.wide()?;
-                let n = 8 * (va & 7);
-                let pa = self.translate(va, false)? & !7;
+                let (va, pa) = self.xlate(va, false, 1)?;
+                let (n, pa) = (8 * (va & 7), pa & !7);
                 let v = u64::from(self.rd(bus, pa)) << 32 | u64::from(self.rd(bus, pa + 4));
                 (dest, val) = (rt, v << n | (b & ((1u64 << n) - 1)));
             }
             27 => {
                 self.wide()?;
-                let n = 8 * (7 - (va & 7));
-                let pa = self.translate(va, false)? & !7;
+                let (va, pa) = self.xlate(va, false, 1)?;
+                let (n, pa) = (8 * (7 - (va & 7)), pa & !7);
                 let v = u64::from(self.rd(bus, pa)) << 32 | u64::from(self.rd(bus, pa + 4));
                 (dest, val) = (rt, (b & !(u64::MAX >> n)) | v >> n);
             }
@@ -1262,7 +1290,7 @@ impl Cpu {
                 if va & (size - 1) != 0 {
                     return Err(Exc::addr(ADEL, va));
                 }
-                let pa = self.translate(va, false)?;
+                let (va, pa) = self.xlate(va, false, size as u32)?;
                 // A byte or a halfword goes out with its low address
                 // bits, which the cartridge bus looks at.
                 let word = u64::from(self.rd(bus, if size < 4 { pa } else { pa & !3 }));
@@ -1291,13 +1319,15 @@ impl Cpu {
                 (dest, val) = (rt, v);
             }
             34 => {
+                let (va, pa) = self.xlate(va, false, 1)?;
                 let n = 8 * (va & 3);
-                let v = u64::from(self.rd(bus, self.translate(va, false)? & !3));
+                let v = u64::from(self.rd(bus, pa & !3));
                 (dest, val) = (rt, sx32(v << n | (b & ((1u64 << n) - 1))));
             }
             38 => {
+                let (va, pa) = self.xlate(va, false, 1)?;
                 let n = 8 * (3 - (va & 3));
-                let v = u64::from(self.rd(bus, self.translate(va, false)? & !3));
+                let v = u64::from(self.rd(bus, pa & !3));
                 dest = rt;
                 val = if n == 0 {
                     sx32(v)
@@ -1314,7 +1344,7 @@ impl Cpu {
                 if va & (size - 1) != 0 {
                     return Err(Exc::addr(ADES, va));
                 }
-                let pa = self.translate(va, true)?;
+                let (va, pa) = self.xlate(va, true, size as u32)?;
                 if op != 56 || self.llbit {
                     let shift = 8 * (4 - size - (va & 3));
                     let be = ((1u64 << size) - 1) << (shift / 8);
@@ -1339,18 +1369,19 @@ impl Cpu {
                 }
             }
             42 => {
-                let n = va & 3;
-                let pa = self.translate(va, true)? & !3;
+                let (va, pa) = self.xlate(va, true, 1)?;
+                let (n, pa) = (va & 3, pa & !3);
                 self.wr(bus, pa, b as u32 >> (8 * n), 0xF >> n);
             }
             46 => {
-                let n = 3 - (va & 3);
-                let pa = self.translate(va, true)? & !3;
+                let (va, pa) = self.xlate(va, true, 1)?;
+                let (n, pa) = (3 - (va & 3), pa & !3);
                 self.wr(bus, pa, (b << (8 * n)) as u32, (0xF << n) & 0xF);
             }
             44 | 45 => {
                 self.wide()?;
-                let pa = self.translate(va, true)? & !7;
+                let (va, pa) = self.xlate(va, true, 1)?;
+                let pa = pa & !7;
                 let (v, be) = if op == 44 {
                     let n = va & 7;
                     (b >> (8 * n), 0xFFu32 >> n)
