@@ -10,6 +10,13 @@ primitives in 1-cycle mode whose colour comes from registers.
 trusting a pixel.** The RTL is held to a model, and the model is partly
 held to a console's framebuffers and partly a reading.
 
+**The model is now a long way ahead of this.** The executor's RDP has
+the whole pixel pipeline of 1-cycle and 2-cycle mode — shade, texture
+with perspective and the filter, both combiner cycles, both blender
+passes, depth, dither (`docs/n64.md` section 10). None of that is in
+the RTL; [the stages to come](#the-stages-to-come) is the order it is
+meant to arrive in and what the model's arithmetic asks of a part.
+
 ## What is here
 
 ```text
@@ -20,7 +27,8 @@ tests/n64/rdp.rs                 the same machine as a program: the specificatio
 tests/n64/rdp_corpus.rs          command lists for it, and what it says they draw
 testdata/ip/n64_rdp_corpus.txt   22 of them, written out
 tests/ip_n64_rdp.rs              the RTL held to the corpus
-tests/n64_rdp.rs                 the model's own tests
+tests/n64_rdp.rs                 the model's own tests: registers, commands, edges, flat pixels
+tests/n64_rdp_pixel.rs           and its pixel pipeline, which this stage has none of
 tests/n64_rdp_snapper.rs         the model against a console's framebuffers
 testdata/ip/n64_rdp_timing.v     the RDP behind four pins, to time it
 ```
@@ -103,6 +111,51 @@ drawn as plain ones.
   syncs: this draws what a synchronised list means. The three waiting
   syncs wait for nothing.
 
+## The stages to come
+
+In this order, each behind the corpus method below: the corpus gains
+the cases, the RTL is made to pass them, and faults are put in on
+purpose until each is caught. The model is the specification, and what
+follows is what its arithmetic costs — read off `tests/n64/rdp.rs`,
+nothing here built or measured.
+
+1. **The combiner in a DSP48E1, in a pixel pipeline.** (A − B) · C + D
+   with its rounding half is one DSP48E1 a channel as it stands: the
+   pre-adder for the nine-bit difference, the multiplier, and the C
+   port for D and the half. Four of them, or one used four times; and
+   2-cycle mode is the same pipeline taken twice a pixel. This is also
+   where the stage's latest path is.
+2. **Shade.** An attribute costs, a line, one multiply of the edge's
+   eight-bit fraction by DX's upper 24 bits and four additions; then one
+   addition a pixel. Eight attributes — four of shade, S, T, W, depth —
+   can share one multiplier in the clocks the edge walker already spends
+   on a line's four sublines.
+3. **TMEM in block RAM**, the three loads, copy mode. The filter wants
+   four texels of up to 32 bits a pixel, and a palette lookup after
+   them — the four copies of each palette entry that the wiki describes
+   look made for that.
+4. **Textured rectangles, then triangles.** The reciprocal is a
+   priority encoder over fifteen bits, a 64-entry table of 16 bits, one
+   8 × 8 multiply and two of 16 bits by 17. Level of detail asks for it three
+   times a pixel — the pixel, its neighbour, the one below — which is
+   the argument for one divider used in turn, and only when
+   `tex_lod_en` is set. The filter is two 5 × 9 multiplies a channel.
+5. **The blender.** Two 5 × 8 multiplies a channel a pass. The
+   division is by a multiple of four from 4 to 64, so by one of
+   sixteen: a small table of reciprocals.
+6. **Z and coverage**, read and written back through the RDRAM port.
+   Until then memory's coverage reads as full, which is the part's
+   behaviour only while `image_read_en` is clear.
+7. **XBUS**, through the port `docs/n64.md` section 10 proposes for
+   `n64_rsp`.
+
+One thing a console's pictures say about the part's own pipeline, for
+whoever wants its timing and not only its pixels: a change to a
+combiner input reaches the last 24 clocks of the primitive before it, a
+line costs its pixels and one clock more, and never fewer than eight
+(`tests/n64_rdp_snapper.rs`, `rectangles_without_their_syncs`). The
+model does not have that and this need not.
+
 ## How it is held
 
 `tests/ip_n64_rdp.rs`. The executor's RDP writes a corpus —
@@ -139,8 +192,9 @@ not store them yet. Nothing has run on a part.
 The RTL is the executor's RDP, so the question is what that was held
 to. `docs/n64.md` section 10 has the table rule by rule; in short:
 
-- **A console's framebuffers** (snapper64's dumps, MIT, 4 463 pictures
-  matching exactly): which pixels a triangle covers with and without
+- **A console's framebuffers** (snapper64's dumps, MIT, 4 679 pictures
+  matching exactly, of which the 216 of a shaded triangle are about
+  something this stage does not have): which pixels a triangle covers with and without
   anti-aliasing — the sample that decides, both sides' inclusion, the
   chequerboard, the sticky bit, the change of edge at YM, the walk's
   start, the slope's dropped bit, the 28-bit wrap; the coverage written
