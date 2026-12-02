@@ -6,9 +6,10 @@ is. This file is the **plan** and the **interface between the packages**:
 what the console divides into, what each piece promises the others, the
 order to build them in, and how each will be shown to be right.
 
-Two pieces exist: [`ip/cpu/w65c816`](../ip/cpu/w65c816), the processor,
-and [`ip/cpu/spc700`](../ip/cpu/spc700), the sound module's processor.
-Everything else on this page is a plan, and is written in the future
+Three pieces exist: [`ip/cpu/w65c816`](../ip/cpu/w65c816), the processor;
+[`ip/cpu/spc700`](../ip/cpu/spc700), the sound module's processor; and
+[`ip/audio/snes_apu`](../ip/audio/snes_apu), the sound module around it,
+without its DSP. Everything else on this page is a plan, and is written in the future
 tense on purpose.
 
 ```text
@@ -95,7 +96,7 @@ opcode table is not, and the plan has to say what stands in for each:
 | `ppu5c77` | `ip/video/` | the function of both picture chips (5C77 and 5C78): VRAM, OAM and CGRAM access, backgrounds in modes 0–7, sprites, windows, colour math, mode 7, hi-res and interlace | planned |
 | `spc700` | `ip/cpu/` | the Sony SPC700 processor core alone | **built, measured** (§6.3) |
 | `sdsp` | `ip/audio/` | the S-DSP: eight voices, BRR decoding, envelopes, Gaussian interpolation, echo, noise, pitch modulation | planned |
-| `snes_apu` | `ip/audio/` | the audio module: `spc700`, `sdsp`, 64 KiB of RAM, three timers, the four ports, the boot ROM slot | planned |
+| `snes_apu` | `ip/audio/` | the audio module: `spc700`, `sdsp`, 64 KiB of RAM, three timers, the four ports, the boot ROM slot | **built without the DSP**; held to this page's reading by `tests/ip_snes_apu.rs`, measured against nothing (§6.4) |
 | the board | `examples/snes/` | work RAM, the address decoder, the cartridge (LoROM / HiROM, SRAM), controllers, the frame buffer and video output, audio output | planned |
 
 The names follow the library's habit of naming a block after the part
@@ -270,6 +271,30 @@ bytes written by the main processor and read by the sound processor at
 domain to the audio one; on one FPGA clock that is a register, not a
 synchroniser.
 
+As built, and what `cpu5a22` may rely on:
+
+- **`port_wr` is a strobe one system clock wide** with `port_addr` and
+  `port_din` valid in that clock; the byte is in the module's register
+  at the next edge. `port_dout` is a combinational function of
+  `port_addr` and four registers, valid in the clock it is asked in.
+  `port_rd` is accepted and unused: a read changes nothing.
+- **What the main processor writes reaches the sound processor up to
+  one `aclk_en` interval later** (about 0.5 µs): the sound processor is
+  shown the four bytes as they stood at the audio clock between two of
+  its cycles. That register is what lets the sound processor's paths be
+  multicycle paths (below), and no program can see it — the two
+  oscillators of a console are not locked.
+- `audio_valid` pulses at 32 kHz with `audio_l` and `audio_r` zero
+  until `sdsp` exists.
+- **A timing constraint the board must give.** `spc700` routes at
+  11.49 ns against the 11.64 ns clock of §4, alone; inside this module,
+  behind the RAM's output multiplexer, it does not meet one period. It
+  does not have to: it takes a cycle once in about 84 clocks. The board
+  says so with `set_multicycle_path 4 -setup -to <the apu>.u_cpu.*`;
+  `ip/audio/snes_apu/README.md` has the arithmetic. The flow's own
+  estimate behind a harness is 15.76 ns without the constraint and
+  10.52 ns with it, of 11.64.
+
 **`spc700`** is a processor package like `mos6502`: 16-bit address, 8-bit
 data, one cycle per enable, A, X, Y, SP, PC and a status byte with a
 direct-page flag that moves page zero to page one. 256 opcodes, no
@@ -302,6 +327,29 @@ two counting at 8 kHz and one at 64 kHz, each an 8-bit divider feeding a
 enables, port clears, boot ROM enable); the DSP's address and data at
 `$F2`/`$F3`; and the boot ROM overlaid on `$FFC0–$FFFF` while its enable
 bit is set, with writes passing through to the RAM underneath.
+
+*Re-read against the SNESdev wiki's "S-SMP" page and the head of
+Fullsnes's I/O map on 2 December 2026, and built so:* `$F1` bit 7 maps
+the ROM, bit 5 clears what the main processor sent to ports 2 and 3 and
+bit 4 to ports 0 and 1, bits 2–0 enable the timers, and an enable going
+from 0 to 1 clears that timer's count and output. `$F1`, `$FA–$FC` and
+`$F0` are write-only and read zero; the outputs at `$FD–$FF` are four
+bits. Writes to every address, the registers included, also reach the
+RAM. **Two things the sources disagree on or do not say:**
+
+- The value of `$F1` at reset is `$B0` in the wiki and `$80` in
+  Fullsnes. They differ only in the two port-clear bits, which are
+  momentary, so the state is the same: ROM mapped, timers off, ports
+  clear. That is what is built.
+- **The timer's stages** — a divider that ticks at 8 or 64 kHz, a count
+  that returns to zero at the target with zero meaning 256, a four-bit
+  output — are as this paragraph's "8-bit divider feeding a 4-bit
+  counter" says, but the wiki page does not describe the stages or the
+  zero rule and the Fullsnes section that does was **not re-read**. It
+  is built from memory of it and is *quoted*, twice removed. What
+  happens when a tick and a read of the output land in one cycle is
+  nowhere: here the count is kept.
+- `$F0` (TEST) is not built, and `$F3` reads zero until there is a DSP.
 
 **`sdsp`** [ANO `apudsp.txt`, FS "DSP"]: 128 registers; **eight voices**,
 each decoding **BRR** — nine-byte blocks of a header (shift, filter 0–3,
@@ -365,6 +413,22 @@ an incrementing counter to port 0, waiting for the echo; a write to
 port 0 that jumps the counter by two or more with port 1 non-zero
 starts another block at the address in ports 2–3, and with port 1 zero
 jumps to that address.
+
+*Re-read against the SNESdev wiki's "Booting the SPC700" on 2 December
+2026, which adds two things this paragraph did not have:* the value
+that starts another block or the jump must be **at least two more than
+the last index written, and not zero**; and each block's index starts
+again at zero. Fullsnes adds that the original clears `$02–$EF` of page
+zero and leaves the entry address at `$00`–`$01`.
+
+**Built**: [`examples/snes/sw/ipl.s`](../examples/snes/sw/ipl.s), 62
+bytes, assembled by `tests/ip_snes_apu.rs` into
+`ip/audio/snes_apu/rtl/snes_apu_ipl.v`. It was written from the
+description above and from nothing else; the original's bytes and its
+listing were not looked at. It sets the stack pointer to `$EF`, clears
+`$01–$EF`, and jumps with A = 0, X = 0, Y = the last value echoed. The
+stack pointer value is **from memory of the documentation and was not
+re-read**; a program that relies on it is relying on that memory.
 
 A loader that does this — written from that description, sixty-four
 bytes or fewer so that it fits the same window — is functionally
@@ -485,6 +549,7 @@ itself carries small sets written for this repository.
 | `cpu5a22`, `ppu5c77` | Peter Lemon's `PeterLemon/SNES` test ROMs: processor instruction tests, PPU feature demos per mode, with source | **no licence file** (*checked*: GitHub reports none). They may be fetched and run; nothing derived from them may be committed, and that includes expected-output images | planned |
 | `cpu5a22` timing | `gilyon/snes-tests` (processor and SPC instruction tests that report on screen) | MIT (*checked* through GitHub's licence field) | planned |
 | `cpu5a22`, `ppu5c77` timing | `undisbeliever/snes-test-roms`: HDMA, IRQ and auto-joypad timing, with source | zlib (*checked* through GitHub's licence field) | planned |
+| `snes_apu` (loader, timers, ports) | none independent: a main-processor model and programs written here, `tests/ip_snes_apu.rs` | — | **run: 10 of 10 tests; a reading held to itself** (§6.4) |
 | `snes_apu` | blargg's SPC and DSP test ROMs (`spc_dsp6`, `spc_smp`, `spc_timer`, `spc_mem_access_times`) | **not checked.** Distributed by their author as archives; the terms have to be read before anything is fetched by a script | planned |
 | `sdsp` | none that is single-step. The DSP's check is a sample-exact comparison of its output against a reference rendering of a `.spc` state written for this repository | — | **no independent oracle identified**; see below |
 
@@ -577,6 +642,34 @@ memory. The instruction must end exactly when the case's cycles do.
 LUT6 on the XC7A100T) and the timing estimate (11.49 ns routed behind a
 harness, by the flow's own model).
 
+### 6.4 `snes_apu`: what was checked, and against what
+
+Nothing independent. [`tests/ip_snes_apu.rs`](../tests/ip_snes_apu.rs)
+plays the main processor: it performs the upload handshake of §3.7 on
+the four ports, sends two blocks — 300 bytes across a page boundary,
+and a program — and jumps; the program then reports through the ports
+the data's sum and exclusive-or, the stack pointer, that page zero was
+clear, and the address it was entered through. Other programs, loaded
+the same way, read back a byte uploaded *under* the boot ROM once it is
+unmapped, show which ports each clear bit of `$F1` clears, and enable
+the timers while the test counts processor cycles between their
+outputs' changes.
+
+- **Both sides of the handshake were written here from one
+  description.** A misreading shared by the loader and by the test's
+  main processor passes. What would measure it is a sound driver
+  somebody else wrote, or blargg's ROMs, and neither has been run.
+- Eight deliberate faults, three in the loader's source and five in the
+  RTL, each fail the check they should. One did not at first: a loader
+  that does not wait for a block's first index passed, because the
+  test's main processor wrote its next byte in the clock after it was
+  answered and the loader never saw the stale value. The test now also
+  runs with a main processor that takes its time. **A real 5A22 is
+  neither**, so `cpu5a22` driving this loader is a test this page still
+  owes.
+- The timers are held to rates and to the zero-means-256 rule as
+  §3.5 states them, which is a quotation; their phase is not asserted.
+
 ## 7. The order to build in
 
 Each step ends in something a test asserts. Sizes are guesses and are
@@ -592,7 +685,7 @@ marked as such.
 | 6 | Sprites, main/sub screen, colour math, windows | model against RTL, per feature |
 | 7 | HDMA | the HDMA timing ROMs; a gradient written here |
 | 8 | `spc700` | **done**: the SingleStepTests vectors, §6.3 |
-| 9 | `snes_apu` without the DSP: RAM, timers, ports, the loader of §3.7 | the documented upload handshake, driven from the main processor's side, puts a program in sound RAM and starts it |
+| 9 | `snes_apu` without the DSP: RAM, timers, ports, the loader of §3.7 | **done**, against a reading (§6.4): the documented upload handshake, driven from the main processor's side, puts a program in sound RAM and starts it |
 | 10 | `sdsp`: BRR and one voice; then envelopes; then Gaussian; then echo, noise, pitch modulation | per stage, against a model; then the SPC/DSP test ROMs |
 | 11 | Modes 2–7, mosaic, hi-res, interlace | model against RTL; Peter Lemon's per-mode ROMs by eye and then by hash |
 | 12 | LoROM/HiROM with battery RAM; the ROM in SDRAM; a loader | a multi-megabyte image of generated data read back whole through the map |

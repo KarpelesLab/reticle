@@ -1,0 +1,36 @@
+# snes_apu: the Super Nintendo's sound module without its DSP — the
+# `spc700` processor, 64 KiB of RAM, three timers, the four ports the
+# main processor talks through and the boot ROM slot. The built-in boot
+# ROM is the loader written for this repository
+# (examples/snes/sw/ipl.s): compatible with the documented upload
+# handshake, not the original's bytes. IPL_FROM_FILE = 1 loads IPL_FILE
+# instead, for a user who supplies their own. The DSP is `sdsp`, which
+# is not built: $F3 reads zero and the audio output is silence at
+# 32 kHz. docs/snes.md §3.5 is the contract.
+name snes_apu
+version 0.1.0
+license MIT
+description "Super Nintendo sound module without the DSP: spc700, 64 KiB RAM, three timers, the four ports at $2140-$2143, and a boot ROM slot holding a loader compatible with the documented upload handshake"
+
+top snes_apu
+target ecp5
+
+source rtl/snes_apu_ipl.v
+source rtl/snes_apu.v
+
+depends spc700 ^0.1.0
+
+param IPL_FROM_FILE int 0 0..1
+param IPL_FILE string ipl.hex
+
+port clk in
+port rst_n in
+port aclk_en in
+port port_addr in 2
+port port_din in 8
+port port_dout out 8
+port port_rd in
+port port_wr in
+port audio_valid out
+port audio_l out 16
+port audio_r out 16
