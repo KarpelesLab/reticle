@@ -29,6 +29,24 @@
 //   mapped RDRAM chips" and RI_ERROR). A line there is answered a word
 //   at a time, each the same way.
 //
+//   MI's repeat mode. With `rep` up — MI_MODE's repeat bit, armed —
+//   the next write that reaches the port is not one word but a run of
+//   bytes: the doubleword the store is in is taken as the start of
+//   `rep_count` + 1 bytes, and of those every byte from the store's own
+//   first byte on is written, each with what the bus carries for its
+//   place — `wdata` in both halves of every doubleword. The run wraps
+//   inside its 2 KiB. It goes down as sixteen-bit words, one
+//   transaction each, up to 64 of them, with a byte enable off only
+//   where the run begins or ends in the middle of a word; the store's
+//   own byte enables say where it begins and nothing more. `rep_used`
+//   then pulses, which disarms the mode. A doubleword store is two
+//   transfers: the second, which the processor marks with `dword` at an
+//   address with bit 2 set, writes its word over the second half of
+//   every doubleword of the same run. A write beyond the port does not
+//   use the mode up. That is docs/n64.md section 10's rule, which is
+//   the executor's (`Console::mi_repeat`) and n64-systemtest's five
+//   tests of it.
+//
 // What it does not do
 //   The ninth bits: it ties them off, as every client but the RDP and
 //   the VI must. The non-zero words the wiki's page shows a real
@@ -49,6 +67,14 @@ module n64_rdram_cpu (
     output wire [31:0] rdata,
     output wire        over,
 
+    // MI's repeat mode: armed, and its count of bytes less one; whether
+    // this transfer is one of a doubleword's two; and a pulse when a
+    // write has used the mode up.
+    input  wire        dword,
+    input  wire        rep,
+    input  wire [6:0]  rep_count,
+    output wire        rep_used,
+
     // One port of n64_rdram.
     output wire        cmd_valid,
     input  wire        cmd_ready,
@@ -63,34 +89,62 @@ module n64_rdram_cpu (
     input  wire [17:0] rd_data,
     input  wire        rd_last
 );
-    localparam [1:0] S_IDLE = 2'd0,   // waiting for a request
-                     S_CMD  = 2'd1,   // the command is offered
-                     S_DATA = 2'd2,   // the beats, either way
-                     S_DONE = 2'd3;   // `ready` is up for the last word
+    localparam [2:0] S_IDLE = 3'd0,   // waiting for a request
+                     S_CMD  = 3'd1,   // the command is offered
+                     S_DATA = 3'd2,   // the beats, either way
+                     S_DONE = 3'd3,   // `ready` is up for the last word
+                     S_REP  = 3'd4,   // a repeated write: a word's command
+                     S_REPW = 3'd5;   // ... and its one beat
 
-    reg [1:0]  state;
+    reg [2:0]  state;
     reg        second;     // the beat in progress is a word's second
     reg        mid;        // `ready` is up for a word that is not the last
     reg [2:0]  left;       // words of the run after the one in progress
     reg [31:0] word;
     reg        over_q;
 
+    // A repeated write. `rw` is the sixteen-bit word of the run in
+    // hand, counted from the doubleword the store is in; the run is
+    // bytes `rep_s` to `rep_c` from there.
+    reg [5:0]  rw;
+    reg [2:0]  rep_s;      // the store's first byte, in its doubleword
+    reg [6:0]  rep_c;      // the run's last byte
+    reg        rep_pair;   // a doubleword's first half was repeated
+    reg        rep_low;    // this is its second: odd words' pairs only
+    reg        used_q;
+
+    // Where the store begins: the first lane it enables.
+    wire [1:0] first    = be[3] ? 2'd0 : be[2] ? 2'd1 : be[1] ? 2'd2 : 2'd3;
+    wire [2:0] start    = {addr[2], first};
+    wire       second2  = we && dword && addr[2] && rep_pair;
+    wire       in_rep   = (state == S_REP) || (state == S_REPW);
+    // The second half of a doubleword writes only the words of each
+    // doubleword's second half.
+    wire       rep_skip = rep_low && !rw[1];
+    wire [9:0] rep_wa   = {addr[10:3], 2'b00} + {4'd0, rw};
+    wire       rep_end  = (rw == rep_c[6:1]);
+
     wire beyond = (addr[25:23] != 3'd0);
 
     // `addr` and `len` are the first word's while the command is
     // offered: the processor holds them until that word is answered.
-    assign cmd_valid = (state == S_CMD);
+    assign cmd_valid = (state == S_CMD) || ((state == S_REP) && !rep_skip);
     assign cmd_we    = we;
-    assign cmd_addr  = {addr[22:2], 1'b0};
-    assign cmd_len   = {len, 1'b1};
+    assign cmd_addr  = in_rep ? {addr[22:11], rep_wa} : {addr[22:2], 1'b0};
+    assign cmd_len   = in_rep ? 4'd0 : {len, 1'b1};
     // Not while `mid`: the processor is taking the answer and the next
     // word's data is not on the bus until the cycle after.
-    assign wr_valid  = (state == S_DATA) && we && !mid;
-    assign wr_data   = {2'b00, second ? wdata[15:0] : wdata[31:16]};
-    assign wr_be     = second ? be[1:0] : be[3:2];
+    assign wr_valid  = (state == S_REPW) || ((state == S_DATA) && we && !mid);
+    // A repeated word is the bus's half for its place in a doubleword,
+    // whole but where the run begins or ends inside it.
+    assign wr_data   = {2'b00, (in_rep ? rw[0] : second) ? wdata[15:0] : wdata[31:16]};
+    assign wr_be     = in_rep ? {!((rw == {4'd0, rep_s[2:1]}) && rep_s[0]),
+                                 !(rep_end && !rep_c[0])}
+                     : second ? be[1:0] : be[3:2];
     assign ready     = (state == S_DONE) || mid;
     assign rdata     = word;
     assign over      = over_q;
+    assign rep_used  = used_q;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -100,21 +154,62 @@ module n64_rdram_cpu (
             left   <= 3'd0;
             word   <= 32'd0;
             over_q <= 1'b0;
+            rw       <= 6'd0;
+            rep_s    <= 3'd0;
+            rep_c    <= 7'd0;
+            rep_pair <= 1'b0;
+            rep_low  <= 1'b0;
+            used_q   <= 1'b0;
         end else begin
             over_q <= 1'b0;
+            used_q <= 1'b0;
             mid    <= 1'b0;
             case (state)
                 S_IDLE: begin
                     second <= 1'b0;
                     if (req) begin
+                        // Whatever comes next, it is not the second
+                        // half of the doubleword before it, unless it
+                        // is (below).
+                        rep_pair <= 1'b0;
                         if (beyond) begin
                             word   <= 32'd0;
                             over_q <= 1'b1;
                             state  <= S_DONE;
+                        end else if (we && rep) begin
+                            // Armed: this write is the run, and the
+                            // mode is used up. A run that ends before
+                            // the store's first byte writes nothing.
+                            used_q   <= 1'b1;
+                            rep_s    <= start;
+                            rep_c    <= rep_count;
+                            rep_low  <= 1'b0;
+                            rep_pair <= dword && !addr[2] && (len == 3'd0);
+                            rw       <= {4'd0, start[2:1]};
+                            state    <= (rep_count < {4'd0, start}) ? S_DONE : S_REP;
+                        end else if (second2) begin
+                            rep_low  <= 1'b1;
+                            rw       <= {4'd0, rep_s[2:1]};
+                            state    <= (rep_c < {4'd0, rep_s}) ? S_DONE : S_REP;
                         end else begin
                             left   <= len;
                             state  <= S_CMD;
                         end
+                    end
+                end
+                S_REP: begin
+                    if (rep_skip) begin
+                        rw <= rw + 6'd1;
+                        if (rep_end)
+                            state <= S_DONE;
+                    end else if (cmd_ready) begin
+                        state <= S_REPW;
+                    end
+                end
+                S_REPW: begin
+                    if (wr_ready) begin
+                        rw    <= rw + 6'd1;
+                        state <= rep_end ? S_DONE : S_REP;
                     end
                 end
                 S_CMD: begin

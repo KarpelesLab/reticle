@@ -26,7 +26,7 @@
 //!
 //! | Test | What it proves |
 //! |------|----------------|
-//! | `a_small_program_runs_the_same_on_both`, and `…_without_caches` | a program of arithmetic, loads and stores of every size, a multiply and a divide, an exception and its return, halfwords and bytes off the cartridge from each half of a word, a doubleword stored to the RSP's memory, a PI DMA and text through IS-Viewer: every event equal but for patched reads of PI_STATUS; then every word of RDRAM and the text |
+//! | `a_small_program_runs_the_same_on_both`, and `…_without_caches` | a program of arithmetic, loads and stores of every size, a multiply and a divide, six stores made runs by MI's repeat mode through the uncached segment, an exception and its return, halfwords and bytes off the cartridge from each half of a word, a doubleword stored to the RSP's memory, a PI DMA and text through IS-Viewer: every event equal but for patched reads of PI_STATUS; then every word of RDRAM and the text |
 //! | `the_boot_stub_leaves_what_the_executor_starts_from` | both boot paths: the general registers the stub leaves against the executor's after `boot_direct` and `boot_ipl3`, and for the second the 4 KiB of DMEM and the PIF RAM's seed |
 //! | `n64_systemtest_boots_in_lockstep` (`#[ignore]`) | the fetched ROM's own boot code, from `A400_0040`, on both, for as many clocks as it is given; prints how far it got, every patch, and the first divergence if there is one |
 //!
@@ -255,6 +255,78 @@ main:
         ld    t6, 8(t0)
         lwu   t7, 12(t0)
 
+# MI's repeat mode, which makes of one store through the uncached
+# segment a run of bytes. A word, with the mode read back armed before
+# it and used up after; a byte at an odd address; a halfword; a
+# doubleword whose 128 bytes run off the end of their 2 KiB and on from
+# its start; a count that ends before the store begins; and a store to
+# SP memory and one above the 8 MiB in between, neither of which is
+# RDRAM and both of which leave the mode armed.
+# Each is looked at where it began, where it ended and one byte past,
+# so the 2 KiB and a little more are written first: memory nobody wrote
+# is zero on the executor and the part's power-up pattern on the RTL.
+        li    t0, 0xA0280000
+        li    t1, 0x204
+        li    t2, 0x13570000
+rfill:  sw    t2, 0(t0)
+        addiu t0, t0, 4
+        addiu t2, t2, 0x0101
+        addiu t1, t1, -1
+        bnez  t1, rfill
+        nop
+        li    t3, MI_BASE
+        li    t0, 0xA0280000
+        li    t1, 0x100 + 23
+        sw    t1, 0(t3)
+        lw    t4, 0(t3)
+        sw    s0, 4(t0)
+        lw    t5, 0(t3)
+        lw    t6, 0(t0)
+        lw    t7, 4(t0)
+        lw    t4, 20(t0)
+        lw    t5, 24(t0)
+        li    t1, 0x100 + 10
+        sw    t1, 0(t3)
+        sb    s1, 0x45(t0)
+        lw    t4, 0x40(t0)
+        lw    t5, 0x44(t0)
+        lw    t6, 0x48(t0)
+        li    t1, 0x100 + 6
+        sw    t1, 0(t3)
+        sh    s1, 0x102(t0)
+        lw    t4, 0x100(t0)
+        lw    t5, 0x104(t0)
+        li    t1, 0x100 + 127
+        sw    t1, 0(t3)
+        sd    v0, 0x7F8(t0)
+        lw    t4, 0x7F8(t0)
+        lw    t5, 0x7FC(t0)
+        lw    t6, 0x800(t0)
+        lw    t7, 0x000(t0)
+        lw    t4, 0x004(t0)
+        lw    t5, 0x074(t0)
+        lw    t6, 0x078(t0)
+        li    t1, 0x100 + 2
+        sw    t1, 0(t3)
+        sw    s1, 0x204(t0)
+        lw    t4, 0x204(t0)
+        lw    t5, 0(t3)
+        li    t1, 0x100 + 15
+        sw    t1, 0(t3)
+        li    t2, 0xA4000FD0
+        sw    s0, 0(t2)
+        li    t2, 0xA0800000
+        sw    s1, 0(t2)
+        lw    t4, 0(t3)
+        sw    s1, 0x300(t0)
+        lw    t5, 0(t3)
+        lw    t6, 0x300(t0)
+        lw    t7, 0x30C(t0)
+        lw    t4, 0x310(t0)
+        sw    s0, 0x400(t0)
+        lw    t5, 0x400(t0)
+        lw    t6, 0x404(t0)
+
 # An exception and its return.
         syscall
         addiu s2, zero, 77
@@ -363,7 +435,7 @@ fn small_program_in_lockstep(cached: bool) {
     let design = if cached { design() } else { design_uncached() };
     let mut console = Console::new(design, sdram(), &stub, &rom, Setup::default());
     console.trace = Some(Vec::new());
-    console.run_until(200_000, "the program's text", |c| {
+    console.run_until(400_000, "the program's text", |c| {
         c.text.len() >= TEXT.len()
     });
     for _ in 0..200 {

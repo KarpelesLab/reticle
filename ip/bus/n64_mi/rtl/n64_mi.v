@@ -26,13 +26,19 @@
 //   the processor's Int0. The RDP's flag is the one cleared from here:
 //   `dp_clear` pulses on a write of MI_MODE with bit 11 set.
 //
+//   Repeat mode (the "init mode" that makes one RDRAM write repeat) is
+//   armed and counted here and done on the path between the processor
+//   and RDRAM, which is `n64_rdram_cpu`: `rep` and `rep_count` go
+//   there, and its pulse on `rep_used`, when a write to RDRAM
+//   has been repeated, disarms the mode — "automatically cleared after
+//   a single write", as the wiki has it. A write to anything that is
+//   not RDRAM leaves it armed.
+//
 // What it does not do
-//   The mode bits are held and read back and change nothing. Repeat
-//   mode (the "init mode" that makes one RDRAM write repeat), EBus mode
-//   (the ninth bits on the processor's bus) and Upper mode ("RDRAM
-//   register mode") all act on the path between the processor and
-//   RDRAM, and that path here knows none of them. Repeat does not clear
-//   itself after an RDRAM write, as the wiki says the part's does.
+//   EBus mode (the ninth bits on the processor's bus) and Upper mode
+//   ("RDRAM register mode") are held and read back and change nothing:
+//   both act on the path between the processor and RDRAM, and that
+//   path here knows neither.
 module n64_mi (
     input  wire        clk,
     input  wire        rst_n,
@@ -49,7 +55,13 @@ module n64_mi (
     // To the processor's Int0.
     output wire        cpu_irq,
     // One cycle: clear the RDP's interrupt.
-    output wire        dp_clear
+    output wire        dp_clear,
+    // Repeat mode: armed, and its count of bytes less one, for whoever
+    // writes RDRAM for the processor; and that block's pulse when a
+    // write has used it up.
+    output wire        rep,
+    output wire [6:0]  rep_count,
+    input  wire        rep_used
 );
     localparam [31:0] VERSION = 32'h0202_0102;
 
@@ -69,6 +81,8 @@ module n64_mi (
     assign reg_rdata = rdata;
     assign cpu_irq   = |(irq_in & mask);
     assign dp_clear  = dp_clear_q;
+    assign rep       = repeat_mode;
+    assign rep_count = repeat_count;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -83,6 +97,7 @@ module n64_mi (
         end else begin
             ack        <= go;
             dp_clear_q <= 1'b0;
+            if (rep_used) repeat_mode <= 1'b0;
             if (go && !reg_we) begin
                 case (num)
                     2'd0: rdata <= {22'd0, upper_mode, ebus_mode, repeat_mode,

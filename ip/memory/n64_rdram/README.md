@@ -24,7 +24,7 @@ was read.**
 | module | what it is |
 |---|---|
 | `n64_rdram` | the arbiter, the address and byte order, the 4 MiB limit, the RI registers; the package's `top` |
-| `n64_rdram_cpu` | the processor's client: one 32-bit word of `vr4300`'s bus as one two-word transaction, and a cache line of four or eight of them (`len`, the processor's `bus_len`) as one transaction of eight or sixteen, the processor answered once for each pair of beats |
+| `n64_rdram_cpu` | the processor's client: one 32-bit word of `vr4300`'s bus as one two-word transaction, and a cache line of four or eight of them (`len`, the processor's `bus_len`) as one transaction of eight or sixteen, the processor answered once for each pair of beats; and, when MI's repeat mode is armed, [one write as a run of up to 128 bytes](#mis-repeat-mode) |
 
 `n64_rdram` does not instantiate `sdram_burst`. A console has other
 things in the same SDRAM — its cartridge image, for one — so the
@@ -128,6 +128,50 @@ non-zero words from unmapped memory, every 0x80 bytes in an 8 KiB window
 repeating every 512 KiB, and calls it probably an RI bug. Here unmapped
 memory reads zero everywhere.
 
+## MI's repeat mode
+
+`n64_mi` holds MI_MODE's repeat bit and its count; `n64_rdram_cpu`
+takes them on `rep` and `rep_count[6:0]`, is told on `dword` which
+transfers are one of a doubleword's two, and pulses `rep_used` when a
+write has used the mode up. Armed, **the next write that reaches RDRAM
+is not a word but a run**:
+
+* The doubleword the store's address is in is taken as the start of
+  `rep_count + 1` bytes, and of those every byte from the store's own
+  first byte on is written. So a store at an address ending in 5 with
+  a count of 15 writes eleven bytes, and one whose count ends before
+  it begins writes nothing — and uses the mode up all the same.
+* Each byte gets what the bus carries for its place in a doubleword:
+  the 32-bit word of the transfer, in both halves. A byte or halfword
+  store's word is the register shifted as the processor shifts it, and
+  its byte enables say where the run begins and nothing more.
+* A doubleword store is two transfers. The first is as above; the
+  second — `dword` at an address with bit 2 set, straight after — writes
+  its word over the second half of every doubleword of the same run.
+* The run wraps inside the 2 KiB it began in.
+* A write beyond the port's 8 MiB does not use the mode up, and
+  neither does anything that is not a write here.
+
+It goes down as sixteen-bit words, **one transaction each**, up to 64
+of them, with a byte enable off only where the run begins or ends in
+the middle of a word: about seven clocks a word in the bench, so some
+450 for the longest run, during which the processor waits. That is
+slow and simple; a run is something boot code does once.
+
+**The rule is `docs/n64.md` section 10's, which is the executor's**
+(`Console::mi_repeat`) **and through it n64-systemtest's**: its five
+tests — `MI Repeat: SB`, `SH`, `SW`, `SD` at sixteen starts and every
+length, and `Wrap2KiB` — pass on the executor, and this is held to the
+executor by `a_repeated_write_is_the_run_the_executor_writes` and by
+the console's lockstep program. The wiki's *MIPS Interface* page
+describes the mechanism; the rule is the tests'.
+
+**Not measured by anything, and so chosen:** a read while armed (the
+wiki says it can hang a console; here it is an ordinary read and the
+mode stays armed); a cache line written back while armed (its first
+word is the run and the rest are ordinary words, which is what the
+executor does and what nobody measured); SWL, SWR, SDL and SDR.
+
 ## The RI registers
 
 At `0470_0000`, on the register port of `docs/n64.md` §3.2. The block is
@@ -227,6 +271,7 @@ latency 2, against the datasheet model.
 | `above_eight_megabytes_nothing_answers` | the processor's unmapped range and `RI_ERROR`'s Over | the non-zero words a console returns there |
 | `without_the_expansion_pak_the_upper_half_is_not_there` | a 4 MiB build mirroring or storing its upper half; a read of it with the wrong number of words; `RI_ERROR`'s Ack | |
 | `the_ri_registers_hold_what_software_writes` | widths, reset values, the mirror, `RI_CURRENT_LOAD`'s read | whether those are a console's values where the wiki says TOVERIFY |
+| `a_repeated_write_is_the_run_the_executor_writes` | MI's repeat mode, with `n64_mi` beside the bridge: 660 stores — a byte, a halfword, a word and a doubleword at every offset of a doubleword pair, at eleven counts, in the middle of 2 KiB and across its end — each made on the executor too and the 6 KiB around it compared, every word; MI_MODE read armed before and used up after; a store beyond the port and a read leaving it armed | what the executor has wrong, which only the ROM's five tests stand against; the three things the section above lists as chosen |
 | `the_ninth_bits_are_stored_for_the_ports_that_have_them` | the ninth bits lost, or kept for the wrong word or byte; a port that should not see or write them doing so; a write by such a port or by the processor disturbing them; the pair of a word written one byte at a time; a burst from an odd word; where each pair is in the SDRAM, by value | whether a console keeps the bits when the processor writes a word; what the RDP puts in them |
 
 `clients_read_back_what_was_written` now sends all eighteen bits from
@@ -238,15 +283,26 @@ Broken on purpose, each of these was caught by the test named: the
 priority reversed; a 4 MiB build with no limit; byte enables ignored;
 `RI_ERROR` reading zero; in `n64_rdram_cpu`, the two halves of a word
 swapped on a read, and its byte enables swapped (the last by the
-console's tests, whose program stores bytes). **And ten faults in the
-ninth bits**, each caught by `the_ninth_bits_are_stored_…` and all but
-one by the random test as well: the even word's pair in the low byte;
+console's tests, whose program stores bytes). **And twelve faults in the
+ninth bits**, each caught by `the_ninth_bits_are_stored_…` and nine of
+them by the random test as well: the even word's pair in the low byte;
 the ninth write's two byte enables exchanged; a read, and a write, from
 an odd word starting at the even word's entry; every port writing them;
 every port reading them; a byte that is not enabled keeping its bit as
 given; a beat with no byte enabled writing its pair (the one the random
 test does not make); the ninth region's burst a word short; the two
-bits of a pair exchanged on the way up.
+bits of a pair exchanged on the way up; and a write, and a read, that
+has the ninth bits whatever `cmd_nine` says. **And twelve in the repeated write**, each
+caught by its test and each caught again by the console's lockstep
+program, which does not know the test exists: a run that does not wrap
+inside its 2 KiB; one begun at the doubleword and not at the store;
+the first word whole when the store begins at an odd byte, and the
+last when the count ends on an even one; every word the bus's upper
+half; a doubleword's second half an ordinary write, and one that
+writes every word of the run; a run that ends before the store begins
+writing a word; the mode not used up; a store beyond the port using it
+up; the start taken from the address whatever the store enables; the
+count taken as bytes and not bytes less one.
 
 **Not verified at all:** anything on a board; the timing of anything
 against a console's; `RI_MODE`, `RI_CONFIG` and `RI_REFRESH` having any

@@ -417,6 +417,7 @@ is built, the defaults. How it got there, each measured when that block went in:
 | and `n64_rdp`'s second stage, its pixel pipeline and shade | 33 496 | 9 006 |
 | on `n64_rsp` after its timing pass, with its XBUS port tied off | 33 253 | 9 191 |
 | with RDRAM's ninth bits stored, and the processor answered in SP memory during a DMA, on the RDP's first two stages | 33 499 | 9 258 |
+| and MI's repeat mode (RDP's first two stages) | 33 517 | 9 278 |
 | and `n64_rdp`'s third stage: TMEM, the three loads and copy mode | 34 814 | 9 609 |
 | and its fourth, texture in 1-cycle mode (measured 2026-12-04) | 37 152 | 10 549 |
 | and its fifth, 2-cycle mode, image read and the blender (measured 2026-12-04) | 38 433 | 11 143 |
@@ -748,7 +749,7 @@ against the executor of `tests/n64`:
 
 | Test | Catches | Does not catch |
 |---|---|---|
-| `a_small_program_runs_the_same_on_both` | any difference between the RTL console and the executor in what a program's 375 steps did (191 on the build without caches, which `…_without_caches` runs against the executor with its own switched off) — arithmetic, loads and stores of every size, a multiply and a divide, an exception and its return, halfwords and bytes off the cartridge from both halves of a word, a doubleword stored to the RSP's memory, a PI DMA, IS-Viewer — and in any word of RDRAM afterwards | what both get wrong; and a load returning wrong data *from PI_STATUS*, the one place a different value is let through, since the two take different times |
+| `a_small_program_runs_the_same_on_both` | any difference between the RTL console and the executor in what a program's 3 553 steps did (3 369 on the build without caches, which `…_without_caches` runs against the executor with its own switched off; it was 375 and 191 before the program filled 2 KiB for MI's repeat mode to write in) — arithmetic, loads and stores of every size, a multiply and a divide, six stores through the uncached segment that MI's repeat mode makes runs of — a word, a byte at an odd address, a halfword, a doubleword of 128 bytes wrapping in its 2 KiB, a count that ends before its store, and stores to SP memory and above 8 MiB that must leave the mode armed — an exception and its return, halfwords and bytes off the cartridge from both halves of a word, a doubleword stored to the RSP's memory, a PI DMA, IS-Viewer — and in any word of RDRAM afterwards | what both get wrong; and a load returning wrong data *from PI_STATUS*, the one place a different value is let through, since the two take different times |
 | `the_boot_stub_leaves_what_the_executor_starts_from` | the stub leaving another machine than the executor boots into, either way: all 32 general registers, and for the cartridge's way the 4 KiB in DMEM | the control registers the two set differently and no program has read (RI_MODE, PI's timing) |
 | `n64_systemtest_boots_in_lockstep` (`#[ignore]`) | a divergence in the fetched ROM's boot code, for the clocks it is given | everything after the first megabyte of clearing, which it does not reach |
 
@@ -797,7 +798,10 @@ interrupt line cut; the 4 MiB limit removed.
   five-second watchdog, no reset button.
 * **Save memory and the 64DD**: nothing answers there, which is the open
   bus.
-* **MI's repeat, EBus and upper modes**, which are held and do nothing.
+* **MI's EBus and upper modes**, which are held and do nothing. (Its
+  repeat mode was in this line too. It is built: armed in `n64_mi`,
+  carried out in `n64_rdram_cpu`, held to the executor by the lockstep
+  program.)
 * **Two things the processor's bus cannot express**: a 64-bit read of an
   RCP register, which freezes a console, and a 16-bit read of cartridge
   space at an address ending in 2, which returns the wrong half on one.

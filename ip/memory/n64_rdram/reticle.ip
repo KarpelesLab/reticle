@@ -3,7 +3,8 @@
 # priority, onto one client port of `sdram_burst`, which it does not
 # instantiate: the console does, and wires the `m_*` side to it.
 # `n64_rdram_cpu` is the processor's side: one 32-bit word of `vr4300`'s
-# bus as one two-word transaction on a port.
+# bus as one two-word transaction on a port, and one write as a run of
+# them when MI's repeat mode is armed.
 #
 # The port is docs/n64.md §3.3's. README.md says what is behind it, what
 # the eight RI registers hold, and where the ninth bit of each byte is

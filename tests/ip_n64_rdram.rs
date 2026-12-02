@@ -17,6 +17,7 @@
 //! | `a_cache_line_is_one_transaction` | `n64_rdram_cpu` with `len`: lines of four and of eight words written and read back as the processor runs them, each one command of the right length, every word in its place in the SDRAM, a line read back a word at a time the same, and a line beyond the port answered a word at a time |
 //! | `above_eight_megabytes_nothing_answers` | the processor's range beyond the port: zero, nothing written, RI_ERROR's Over bit |
 //! | `without_the_expansion_pak_the_upper_half_is_not_there` | 4 MiB: reads of the upper half are zeros of the right length, writes reach no SDRAM word, RI_ERROR's Ack bit, and its clearing |
+//! | `a_repeated_write_is_the_run_the_executor_writes` | MI's repeat mode, `n64_mi` beside `n64_rdram_cpu`: byte, halfword, word and doubleword stores at every offset in a doubleword pair, at eleven counts, in the middle of 2 KiB and across its end, each leaving the three 2 KiB around it exactly as the executor's `Console::mi_repeat` leaves them; the mode read back armed before and disarmed after; a store beyond the port not using it up |
 //! | `the_ri_registers_hold_what_software_writes` | reset values, widths, what RI_CURRENT_LOAD reads, the mirror |
 //! | `the_ninth_bits_are_stored_for_the_ports_that_have_them` | a port that writes the ninth bits reads them back, and a port that only reads them sees them; a port with neither reads zeros and its writes — the processor's too — leave them as they were; a write of one byte stores that byte's bit and a zero for the other; a burst of sixteen from an odd word; and where each pair is in the SDRAM. (It was `the_ninth_bits_are_not_stored`, and pinned that they read as zero) |
 //!
@@ -31,6 +32,7 @@
 
 #![cfg(all(feature = "verilog", feature = "sim"))]
 
+mod n64;
 mod n64_asm;
 mod n64_bench;
 mod sdram_model;
@@ -42,6 +44,8 @@ use reticle::ir::Design;
 use reticle::logic::Logic;
 use reticle::sim::{NetHandle, SimOptions, Simulator};
 
+use n64::cpu::Bus;
+use n64::machine::Machine;
 use n64_bench::{cast, n32};
 use sdram_model::{Pins, Sdram, Timing};
 
@@ -83,6 +87,12 @@ module n64_rdram_tb #(
     input  wire [31:0] wdata,
     output wire        ready,
     output wire [31:0] rdata,
+    input  wire        dword,
+    input  wire        mi_req,
+    input  wire        mi_we,
+    input  wire [31:0] mi_wdata,
+    output wire        mi_ready,
+    output wire [31:0] mi_rdata,
     input  wire        reg_req,
     input  wire        reg_we,
     input  wire [19:2] reg_addr,
@@ -143,10 +153,22 @@ module n64_rdram_tb #(
         .over_range(over)
     );
 
+    // MI_MODE, for its repeat mode, which the bridge carries out.
+    wire       rep, rep_used;
+    wire [6:0] rep_count;
+    n64_mi mi (
+        .clk(clk), .rst_n(rst_n),
+        .reg_req(mi_req), .reg_we(mi_we), .reg_addr(18'd0), .reg_wdata(mi_wdata),
+        .reg_ready(mi_ready), .reg_rdata(mi_rdata),
+        .irq_in(6'd0), .cpu_irq(), .dp_clear(),
+        .rep(rep), .rep_count(rep_count), .rep_used(rep_used)
+    );
+
     n64_rdram_cpu cpu (
         .clk(clk), .rst_n(rst_n),
         .req(req), .we(we), .addr(addr), .len(len), .be(be), .wdata(wdata),
         .ready(ready), .rdata(rdata), .over(over),
+        .dword(dword), .rep(rep), .rep_count(rep_count), .rep_used(rep_used),
         .cmd_valid(c_cmd_valid), .cmd_ready(a_cmd_ready[3]), .cmd_we(c_cmd_we),
         .cmd_addr(c_cmd_addr), .cmd_len(c_cmd_len),
         .wr_valid(c_wr_valid), .wr_ready(a_wr_ready[3]),
@@ -179,6 +201,7 @@ endmodule
 
 fn bench_design(expansion: bool) -> Design {
     let mut sources = n64_bench::package("ip/memory/n64_rdram");
+    sources.extend(n64_bench::package("ip/bus/n64_mi"));
     sources.push(n64_bench::file("ip/memory/sdram_burst/rtl/sdram_burst.v"));
     sources.push(("n64_rdram_tb.v".to_owned(), BENCH.to_owned()));
     n64_bench::elaborate_top(
@@ -257,6 +280,12 @@ struct Nets {
     a_cmd_ready: NetHandle,
     be: NetHandle,
     wdata: NetHandle,
+    dword: NetHandle,
+    mi_req: NetHandle,
+    mi_we: NetHandle,
+    mi_wdata: NetHandle,
+    mi_ready: NetHandle,
+    mi_rdata: NetHandle,
     ready: NetHandle,
     rdata: NetHandle,
     reg_req: NetHandle,
@@ -344,6 +373,12 @@ impl<'d> Bench<'d> {
             a_cmd_ready: h("a_cmd_ready"),
             be: h("be"),
             wdata: h("wdata"),
+            dword: h("dword"),
+            mi_req: h("mi_req"),
+            mi_we: h("mi_we"),
+            mi_wdata: h("mi_wdata"),
+            mi_ready: h("mi_ready"),
+            mi_rdata: h("mi_rdata"),
             ready: h("ready"),
             rdata: h("rdata"),
             reg_req: h("reg_req"),
@@ -402,6 +437,10 @@ impl<'d> Bench<'d> {
             (b.n.len, 3),
             (b.n.be, 4),
             (b.n.wdata, 32),
+            (b.n.dword, 1),
+            (b.n.mi_req, 1),
+            (b.n.mi_we, 1),
+            (b.n.mi_wdata, 32),
             (b.n.reg_req, 1),
             (b.n.reg_we, 1),
             (b.n.reg_addr, 18),
@@ -707,7 +746,8 @@ impl<'d> Bench<'d> {
         self.set(self.n.addr, 24, u64::from(addr >> 2));
         self.set(self.n.be, 4, be);
         self.set(self.n.wdata, 32, u64::from(wdata));
-        for _ in 0..400 {
+        // A write repeated by MI's mode is up to 64 transactions.
+        for _ in 0..2_000 {
             self.step();
             if self.get(self.n.ready) == 1 {
                 let value: u32 = cast(self.get(self.n.rdata));
@@ -718,6 +758,23 @@ impl<'d> Bench<'d> {
             }
         }
         panic!("the processor's access at {addr:#x} was never answered");
+    }
+
+    /// One access to MI_MODE.
+    fn mi_mode(&mut self, write: Option<u32>) -> u32 {
+        self.set(self.n.mi_req, 1, 1);
+        self.set(self.n.mi_we, 1, u64::from(write.is_some()));
+        self.set(self.n.mi_wdata, 32, u64::from(write.unwrap_or(0)));
+        for _ in 0..20 {
+            self.step();
+            if self.get(self.n.mi_ready) == 1 {
+                let value: u32 = cast(self.get(self.n.mi_rdata));
+                self.step();
+                self.set(self.n.mi_req, 1, 0);
+                return value;
+            }
+        }
+        panic!("MI_MODE was never answered");
     }
 
     /// One access to the RI's registers.
@@ -1068,6 +1125,154 @@ fn the_ri_registers_hold_what_software_writes() {
     b.reg(true, 0x1C, 0xFFFF_FFFF);
     assert_eq!(b.reg(false, 0x1C, 0), 0);
     b.check();
+}
+
+/// MI's repeat mode on the path it acts on: `n64_mi` holds the armed bit
+/// and the count, `n64_rdram_cpu` writes the run. The reference is the
+/// executor (`tests/n64/machine.rs`, `Console::mi_repeat`), on which
+/// n64-systemtest's five tests of the mode pass: each case is made on
+/// both and the three 2 KiB around the store compared, every word.
+///
+/// Catches: a run begun or ended at the wrong byte, a byte enable wrong
+/// at either end, the wrong half of the bus in a word, a run that does
+/// not wrap inside its 2 KiB or wraps somewhere else, the second half
+/// of a doubleword not written or written over the first, the mode not
+/// used up by the write or used up by one that is not to RDRAM, a count
+/// that ends before the store begins writing anything.
+///
+/// Does not catch: what the executor has wrong — it is held to the ROM,
+/// whose tests are SB, SH, SW and SD at sixteen starts and every length,
+/// and one wrap; a cache line written back while armed, which this
+/// drives only as the first word of a run and which nothing measured; a
+/// read while armed, which the wiki says can hang a console and which
+/// here is an ordinary read.
+#[test]
+fn a_repeated_write_is_the_run_the_executor_writes() {
+    const BLOCK: u32 = 0x0012_3000;
+    let mut b = Bench::new(design8(), true, 77);
+    let mut m = Machine::new(&[0; 0x1000]);
+    // Three 2 KiB, the one written in and its neighbours, filled alike
+    // on both: on the RTL through a port, sixteen words at a time.
+    for word in 0..3 * 0x400u32 {
+        let at = BLOCK - 0x800 + 2 * word;
+        let pattern = |w: u32| u32::from(w16(w.wrapping_mul(0x9E37) ^ 0x5A5A));
+        if word % 2 == 0 {
+            m.bus
+                .set_rdram_word(at, pattern(word) << 16 | pattern(word + 1));
+        }
+        if word % 16 == 0 {
+            let data = (word..word + 16).map(|w| (pattern(w), 3)).collect();
+            b.clients[2].pending.push_back(Req {
+                we: true,
+                addr: at / 2,
+                data,
+                words: 16,
+            });
+        }
+    }
+    b.drain(40_000);
+    let compare = |b: &Bench, m: &Machine, what: &str| {
+        for word in 0..3 * 0x400u32 {
+            let at = BLOCK - 0x800 + 2 * word;
+            let theirs = u16::from(m.bus.rdram_byte(at)) << 8 | u16::from(m.bus.rdram_byte(at + 1));
+            assert_eq!(
+                b.stored(at / 2),
+                Some(theirs),
+                "{what}: RDRAM at {at:#x} is not the executor's"
+            );
+        }
+    };
+    compare(&b, &m, "before anything");
+
+    let mut cases = 0;
+    let mut written = 0u32;
+    // (bytes stored, how many of them fit a doubleword pair)
+    for (size, starts) in [(1u32, 16u32), (2, 8), (4, 4), (8, 2)] {
+        for count in [0u32, 1, 2, 5, 7, 8, 15, 16, 63, 100, 127] {
+            for at_end in [false, true] {
+                for k in 0..starts {
+                    // In the middle of the 2 KiB, or with its end in
+                    // the second doubleword of the pair.
+                    let pa = BLOCK + if at_end { 0x7F0 } else { 0x230 } + k * size;
+                    let value = b.rng.next();
+                    let (hi, lo): (u32, u32) = (cast(value >> 32), cast(value & 0xFFFF_FFFF));
+                    let mode = 0x100 | count;
+                    m.bus.write(0x0430_0000, mode, 0xF);
+                    b.mi_mode(Some(mode));
+                    assert_eq!(b.mi_mode(None), 0x80 | count, "armed");
+                    let before: u32 = (0..0x800)
+                        .map(|i| u32::from(m.bus.rdram_byte(BLOCK + i)))
+                        .sum();
+                    // The enables of a store of `size` bytes at `pa`,
+                    // `be[3]` the lowest address.
+                    let be: u32 = match size {
+                        1 => 8 >> (pa & 3),
+                        2 => 0xC >> (pa & 2),
+                        _ => 0xF,
+                    };
+                    b.set(b.n.dword, 1, u64::from(size == 8));
+                    m.bus
+                        .write(pa & !3, hi, u8::try_from(be).expect("four bits"));
+                    b.cpu(true, pa & !3, u64::from(be), hi);
+                    if size == 8 {
+                        m.bus.write_second(pa + 4, lo, 0xF);
+                        b.cpu(true, pa + 4, 0xF, lo);
+                    }
+                    b.set(b.n.dword, 1, 0);
+                    for _ in 0..40 {
+                        b.step();
+                    }
+                    assert_eq!(b.mi_mode(None), count, "used up");
+                    assert_eq!(m.bus.read(0x0430_0000), count, "and on the executor");
+                    let what = format!("{size} byte(s) at {pa:#x}, count {count}");
+                    compare(&b, &m, &what);
+                    let after: u32 = (0..0x800)
+                        .map(|i| u32::from(m.bus.rdram_byte(BLOCK + i)))
+                        .sum();
+                    written += u32::from(before != after);
+                    cases += 1;
+                }
+            }
+        }
+    }
+    // A store that is not to RDRAM does not use the mode up: beyond the
+    // port it is dropped, and the next one to RDRAM is the run.
+    m.bus.write(0x0430_0000, 0x100 | 11, 0xF);
+    b.mi_mode(Some(0x100 | 11));
+    m.bus.write(0x0080_0000, 0x1111_2222, 0xF);
+    b.cpu(true, 0x0080_0000, 0xF, 0x1111_2222);
+    assert_eq!(b.mi_mode(None), 0x80 | 11, "still armed");
+    assert_eq!(m.bus.read(0x0430_0000), 0x80 | 11);
+    // Nor does a read, here: it is an ordinary read.
+    assert_eq!(
+        b.cpu(false, BLOCK + 0x100, 0, 0),
+        m.bus.read(BLOCK + 0x100),
+        "a read while armed"
+    );
+    assert_eq!(b.mi_mode(None), 0x80 | 11, "still armed after a read");
+    m.bus.write(BLOCK + 0x104, 0xCAFE_F00D, 0xF);
+    b.cpu(true, BLOCK + 0x104, 0xF, 0xCAFE_F00D);
+    for _ in 0..40 {
+        b.step();
+    }
+    assert_eq!(b.mi_mode(None), 11);
+    compare(&b, &m, "after a store beyond the port and a read");
+    // An ordinary store afterwards is one word again.
+    m.bus.write(BLOCK + 0x300, 0x0123_4567, 0xF);
+    b.cpu(true, BLOCK + 0x300, 0xF, 0x0123_4567);
+    for _ in 0..40 {
+        b.step();
+    }
+    compare(&b, &m, "an ordinary store afterwards");
+    b.check();
+    assert!(
+        written > cases / 2,
+        "only {written} of {cases} runs wrote anything"
+    );
+    println!(
+        "{cases} repeated stores, {written} of which changed memory, in {} clocks",
+        b.cycle
+    );
 }
 
 /// The ninth bits: stored for the ports the parameters name, in the

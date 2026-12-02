@@ -54,10 +54,9 @@ is one, drops its level on it.
 n64_mi"; this is the other end of those six wires, in the order of the
 register's bits.
 
-## What the mode bits do: nothing
+## What the mode bits do
 
-They are held and read back. On the console they change how the
-processor's accesses reach RDRAM:
+On the console they change how the processor's accesses reach RDRAM:
 
 * **Repeat** ("init mode") makes one write to RDRAM repeat its pattern
   over up to 128 bytes, and clears itself after that write. Nintendo's
@@ -67,13 +66,21 @@ processor's accesses reach RDRAM:
 * **Upper** ("RDRAM register mode") shifts a word into the upper half of
   the RDRAM bus, for the Rambus devices' own registers.
 
-None of those paths exists between this block and
-[`n64_rdram`](../../memory/n64_rdram): the processor's bridge there
-knows nothing of them, the ninth bits are not stored, and there are no
-Rambus devices. **Repeat does not clear itself**, because nothing tells
-this block that an RDRAM write happened. Software that sets a mode and
-reads it back sees what it wrote; software that relies on what the mode
-*does* — a memset by repeat mode — gets one ordinary write.
+**Repeat is built, in two halves.** This block holds the armed bit and
+the count and gives them out on `rep` and `rep_count[6:0]`; the write
+is repeated where the processor's writes reach RDRAM, which is
+[`n64_rdram`](../../memory/n64_rdram)'s `n64_rdram_cpu`, and its pulse
+on `rep_used` disarms the mode here. A write to anything that is not
+RDRAM leaves it armed. What a repeated write writes is in that
+package's README, with what holds it.
+
+**EBus and Upper are held, read back and do nothing**: the processor's
+bus has no ninth bits and there are no Rambus devices.
+
+*This section was called "What the mode bits do: nothing"*, and said
+that repeat did not clear itself because nothing told this block an
+RDRAM write had happened, so that software relying on a memset by
+repeat mode got one ordinary write. That was so until `rep_used`.
 
 ## What the tests would and would not catch
 
@@ -82,7 +89,8 @@ reads it back sees what it wrote; software that relies on what the mode
 | Test | Catches | Does not catch |
 |---|---|---|
 | `the_registers_read_what_the_wiki_says` | a wrong reset value or version, a version that can be written, a missing mirror | |
-| `mode_bits_are_set_and_cleared_in_pairs` | a set or clear bit on the wrong flag, both-at-once changing something, the RDP's clear on the wrong bit or lasting more than a cycle | anything about what the modes do |
+| `mode_bits_are_set_and_cleared_in_pairs` | a set or clear bit on the wrong flag, both-at-once changing something, the RDP's clear on the wrong bit or lasting more than a cycle | anything about what the modes do: the next row |
+| `repeat_mode_is_armed_here_and_used_up_from_outside` | the armed bit or the count not going out; `rep_used` not disarming, or disarming the next arming too; the count lost with the bit | what a repeated write writes: `tests/ip_n64_rdram.rs`, where this block sits beside the bridge and the two are held to the executor |
 | `masks_gate_the_six_interrupts` | a mask on the wrong flag, a flag hidden from `MI_INTERRUPT` by its mask, `cpu_irq` not following flag AND mask at once | |
 
 Broken on purpose, each caught: the mask ignored; the RDP's clear moved

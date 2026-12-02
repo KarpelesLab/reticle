@@ -82,7 +82,8 @@
 //
 //   RI_BANK_STATUS reads zero and RI_REFRESH's bank bit does not
 //   oscillate: there are no banks to track. MI's repeat ("init") mode
-//   does not reach here.
+//   does not reach here: it is done in `n64_rdram_cpu`, as so many
+//   ordinary commands on that client's port.
 module n64_rdram #(
     // Clients. Port 0 has the highest priority.
     parameter NPORTS      = 7,

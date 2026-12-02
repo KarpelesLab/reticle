@@ -8,14 +8,15 @@
 //! |------|----------------|
 //! | `the_registers_read_what_the_wiki_says` | reset values, the version, and that the block is mirrored every sixteen bytes |
 //! | `mode_bits_are_set_and_cleared_in_pairs` | each of MI_MODE's three flags by its own set and clear bit, both together changing nothing, the repeat count, and the pulse that clears the RDP's interrupt |
+//! | `repeat_mode_is_armed_here_and_used_up_from_outside` | the armed bit and the count on `rep` and `rep_count`, and `rep_used` disarming one arming and not the next |
 //! | `masks_gate_the_six_interrupts` | each mask by its pair; MI_INTERRUPT reading the flags whatever the masks are; the processor's line following flag AND mask, at once in both directions |
 //!
 //! **What these would and would not catch.** A set or clear bit wired
 //! to the wrong flag, a mask that leaks or blocks, a wrong reset value.
 //! They would not catch a misreading of the wiki's bit numbers that
 //! this file shares with the RTL — one reader wrote both — and they do
-//! not touch what the mode bits *do*, because in this block they do
-//! nothing (its README says so).
+//! not touch what repeat mode *does*, which is done in `n64_rdram_cpu`
+//! and tested there; EBus and Upper mode do nothing anywhere.
 
 #![cfg(all(feature = "verilog", feature = "sim"))]
 
@@ -50,6 +51,9 @@ struct Mi<'d> {
     irq_in: NetHandle,
     cpu_irq: NetHandle,
     dp_clear: NetHandle,
+    rep: NetHandle,
+    rep_count: NetHandle,
+    rep_used: NetHandle,
     /// Cycles in which `dp_clear` was high.
     dp_clears: u64,
 }
@@ -84,6 +88,9 @@ impl<'d> Mi<'d> {
             irq_in: net("irq_in"),
             cpu_irq: net("cpu_irq"),
             dp_clear: net("dp_clear"),
+            rep: net("rep"),
+            rep_count: net("rep_count"),
+            rep_used: net("rep_used"),
             sim,
             dp_clears: 0,
         };
@@ -92,6 +99,7 @@ impl<'d> Mi<'d> {
         mi.set(mi.reg_addr, 18, 0);
         mi.set(mi.reg_wdata, 32, 0);
         mi.set(mi.irq_in, 6, 0);
+        mi.set(mi.rep_used, 1, 0);
         mi.set(rst_n, 1, 0);
         mi.sim.step();
         mi.sim.step();
@@ -245,4 +253,46 @@ fn masks_gate_the_six_interrupts() {
     assert_eq!(mi.read(MASK), 0x3F);
     mi.write(MASK, 0x0555);
     assert_eq!(mi.read(MASK), 0);
+}
+
+/// Repeat mode is armed here and done elsewhere: the armed bit and the
+/// count go out on `rep` and `rep_count`, and a pulse on `rep_used` —
+/// from `n64_rdram_cpu`, when a write to RDRAM has been repeated —
+/// disarms it. "Init mode ... is automatically cleared after a single
+/// write" (the wiki's MIPS Interface page, MI_MODE).
+///
+/// Catches: the bit not going out, or with the wrong count; the pulse
+/// not disarming, or disarming for longer than this write — the mode
+/// armed again afterwards must stay armed; the count lost with the bit.
+///
+/// Does not catch: anything about what a repeated write writes, which
+/// is `tests/ip_n64_rdram.rs`'s and the lockstep program's.
+#[test]
+fn repeat_mode_is_armed_here_and_used_up_from_outside() {
+    let mut mi = Mi::new();
+    assert_eq!(mi.get(mi.rep), 0);
+    mi.access(true, MODE, 0x100 | 0x2A);
+    assert_eq!(mi.access(false, MODE, 0), 0x80 | 0x2A);
+    assert_eq!((mi.get(mi.rep), mi.get(mi.rep_count)), (1, 0x2A));
+    // It stays armed for as long as nothing uses it, whatever else is
+    // read or written here.
+    mi.access(true, MASK, 0xAAA);
+    mi.access(false, INTERRUPT, 0);
+    assert_eq!(mi.get(mi.rep), 1);
+    mi.set(mi.rep_used, 1, 1);
+    mi.clock();
+    mi.set(mi.rep_used, 1, 0);
+    assert_eq!(mi.get(mi.rep), 0);
+    // The count is still what was written.
+    assert_eq!(mi.access(false, MODE, 0), 0x2A);
+    assert_eq!(mi.get(mi.rep_count), 0x2A);
+    // Armed again, it is: the pulse was one write's.
+    mi.access(true, MODE, 0x100 | 0x7F);
+    for _ in 0..4 {
+        mi.clock();
+    }
+    assert_eq!((mi.get(mi.rep), mi.get(mi.rep_count)), (1, 0x7F));
+    // And software's own clear bit still disarms it.
+    mi.access(true, MODE, 0x80 | 0x7F);
+    assert_eq!(mi.get(mi.rep), 0);
 }

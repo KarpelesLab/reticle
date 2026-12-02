@@ -45,8 +45,10 @@
 //   `bus_len`, the words of a cache line still to come, goes to
 //   `n64_rdram_cpu`, which makes a line one burst. `bus_lo[1]` goes to
 //   the PI: the cartridge is read from the address as the access gave
-//   it. `bus_size` is looked at here, once: SP memory takes only the
-//   first half of a doubleword store. Nothing else looks at either.
+//   it. `bus_size` is looked at here, twice: SP memory takes only the
+//   first half of a doubleword store, and `n64_rdram_cpu` is told which
+//   transfers are a doubleword's, for the second half of a write that
+//   MI's repeat mode repeated. Nothing else looks at either.
 //
 //   The SDRAM side is three client ports of `sdram_burst`, packed as
 //   that controller packs them: port 0 is RDRAM (`n64_rdram`, which
@@ -399,6 +401,8 @@ module n64_core #(
                           d_wr_be,     4'd0};
 
     wire        over_range;
+    wire        mi_rep, mi_rep_used;
+    wire [6:0]  mi_rep_count;
     wire        m_cmd_valid, m_cmd_ready, m_cmd_we;
     wire [23:0] m_cmd_addr;
     wire [3:0]  m_cmd_len;
@@ -438,6 +442,9 @@ module n64_core #(
         .len(bus_len),
         .be(bus_be), .wdata(bus_wdata), .ready(ram_ready), .rdata(ram_rdata),
         .over(over_range),
+        // MI's repeat mode is armed in `n64_mi` and done here.
+        .dword(bus_size == 2'd3), .rep(mi_rep), .rep_count(mi_rep_count),
+        .rep_used(mi_rep_used),
         .cmd_valid(c_cmd_valid), .cmd_ready(r_cmd_ready[P_CPU]), .cmd_we(c_cmd_we),
         .cmd_addr(c_cmd_addr), .cmd_len(c_cmd_len),
         .wr_valid(c_wr_valid), .wr_ready(r_wr_ready[P_CPU]),
@@ -458,7 +465,8 @@ module n64_core #(
         .reg_wdata(bus_wdata), .reg_ready(mi_ready), .reg_rdata(mi_rdata),
         // SP, SI, AI, VI, PI, DP.
         .irq_in({dp_irq, pi_irq, vi_irq, ai_irq, si_irq, sp_irq}),
-        .cpu_irq(cpu_irq), .dp_clear(dp_clear)
+        .cpu_irq(cpu_irq), .dp_clear(dp_clear),
+        .rep(mi_rep), .rep_count(mi_rep_count), .rep_used(mi_rep_used)
     );
 
     // ------------------------------------------------------------------

@@ -7,7 +7,7 @@
 name n64_mi
 version 0.1.0
 license MIT
-description "Nintendo 64 MIPS Interface: MI_MODE, MI_VERSION, MI_INTERRUPT and MI_MASK with its set and clear pairs, six interrupt levels masked into the processor's Int0"
+description "Nintendo 64 MIPS Interface: MI_MODE, MI_VERSION, MI_INTERRUPT and MI_MASK with its set and clear pairs, six interrupt levels masked into the processor's Int0, repeat mode armed here for n64_rdram_cpu to carry out"
 
 top n64_mi
 target xc7
@@ -25,3 +25,6 @@ port reg_rdata out 32
 port irq_in in 6
 port cpu_irq out
 port dp_clear out
+port rep out
+port rep_count out 7
+port rep_used in
