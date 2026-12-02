@@ -881,14 +881,11 @@ fn systemtest_rom() -> Option<(Vec<u8>, bool)> {
 /// Why a test of the ROM's may fail here: what its name starts with, and
 /// what the executor lacks. A failure that fits none of these is a
 /// failure of this test.
-const EXCUSED: [(&str, &str); 7] = [
+const EXCUSED: [(&str, &str); 4] = [
     (
         "RDP ",
         "there is no RDP: its command list is taken and not drawn",
     ),
-    ("CACHE ", "there are no caches"),
-    ("DCACHE: ", "there are no caches"),
-    ("ICACHE: ", "there are no caches"),
     (
         "RE ",
         "Status.RE, reverse endian in user mode, is not built",
@@ -910,7 +907,7 @@ const EXCUSED_EXACT: [&str; 1] = ["spmem: SD"];
 /// What the pinned ROM says on this executor: tests run, tests failed.
 /// A change that makes more of them pass must lower the second number
 /// here, which is the point of pinning it.
-const PINNED_VERDICT: (u32, u32) = (3721, 27);
+const PINNED_VERDICT: (u32, u32) = (3721, 18);
 
 /// n64-systemtest, booted as a ROM through its own libdragon boot code
 /// (`Machine::boot_ipl3`), runs to its last line of text, and the verdict
@@ -921,8 +918,8 @@ const PINNED_VERDICT: (u32, u32) = (3721, 27);
 /// ends with a count. This asserts that the count line is reached, that
 /// **every failing test's name is one the table above excuses** — so
 /// every test of the processor's arithmetic, exceptions, TLB, CP0,
-/// privilege and CP1, of the RSP's scalar core, vector unit, registers
-/// and DMA, of PI DMA, of MI's interrupts and of the PIF's and SP's
+/// privilege and CP1, of the two caches, of the RSP's scalar core, vector
+/// unit, registers and DMA, of PI DMA, of MI's interrupts and of the PIF's and SP's
 /// memory passes — and, for the pinned commit, the two totals.
 ///
 /// What it does not catch:
@@ -968,7 +965,7 @@ fn n64_systemtest_runs_to_its_last_line() {
         &text[text.len().saturating_sub(2000)..]
     );
 
-    // "Finished in 6.15s. Base: Failed 27 of 3721 tests (99% success rate)"
+    // "Finished in 6.15s. Base: Failed 18 of 3721 tests (99% success rate)"
     let verdict = text
         .lines()
         .find(|l| l.starts_with("Finished in "))

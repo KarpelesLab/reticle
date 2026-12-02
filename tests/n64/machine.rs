@@ -799,6 +799,7 @@ impl Machine {
     pub fn with_rdram(rom: &[u8], rdram_bytes: usize) -> Machine {
         let mut cpu = Cpu::new();
         cpu.fpu = true;
+        cpu.cache = true;
         Machine {
             cpu,
             bus: Console::new(rom, rdram_bytes),

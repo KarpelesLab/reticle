@@ -12,6 +12,8 @@
 //! with it set they go to [`super::fpu`], as the model's do with its own
 //! `fpu` set.
 
+use std::cell::Cell;
+
 use super::fpu::{self, Fpu};
 
 /// What the processor reads and writes: the RTL's bus, without its
@@ -80,6 +82,14 @@ const PRID: u32 = 0x0000_0B22;
 const CONTEXT_PTE: u64 = 0xFFFF_FFFF_FF80_0000;
 const XCONTEXT_PTE: u64 = 0xFFFF_FFFE_0000_0000;
 const VPN_MASK: u64 = 0xC000_00FF_FFFF_E000;
+
+/// The instruction cache: 16 KiB in lines of eight words.
+const IC_LINES: usize = 512;
+/// The data cache: 8 KiB in lines of four words.
+const DC_LINES: usize = 512;
+const TAG_VALID: u32 = 1 << 31;
+const TAG_DIRTY: u32 = 1 << 30;
+const TAG_FRAME: u32 = 0xF_FFFF;
 
 /// The reset vector.
 pub const RESET_PC: u64 = 0xFFFF_FFFF_BFC0_0000;
@@ -163,6 +173,19 @@ pub struct Cpu {
     pub fpu: bool,
     /// CP1's registers.
     pub cp1: Fpu,
+    /// Whether the two caches exist. Clear, every access goes to the bus,
+    /// which is the Python model's corpus exactly.
+    pub cache: bool,
+    /// The address the last translation was of, and whether what it
+    /// reached is cached: the caches are indexed by the one and used
+    /// according to the other.
+    xl: Cell<(u64, bool)>,
+    ic_data: Vec<u32>,
+    /// Bit 31 valid, bits 19:0 the frame.
+    ic_tag: Vec<u32>,
+    dc_data: Vec<u32>,
+    /// Bit 31 valid, bit 30 dirty, bits 19:0 the frame.
+    dc_tag: Vec<u32>,
     index: u32,
     random: u32,
     entrylo: [u32; 2],
@@ -216,6 +239,12 @@ impl Cpu {
             nmi: false,
             fpu: false,
             cp1: Fpu::default(),
+            cache: false,
+            xl: Cell::new((0, false)),
+            ic_data: vec![0; IC_LINES * 8],
+            ic_tag: vec![0; IC_LINES],
+            dc_data: vec![0; DC_LINES * 4],
+            dc_tag: vec![0; DC_LINES],
             index: 0,
             random: 31,
             entrylo: [0; 2],
@@ -376,7 +405,20 @@ impl Cpu {
     fn translate(&self, va: u64, write: bool) -> Result<u32, Exc> {
         let xtlb = match self.segment(va) {
             Segment::Bad => return Err(Exc::addr(if write { ADES } else { ADEL }, va)),
-            Segment::Direct(pa) => return Ok(pa),
+            Segment::Direct(pa) => {
+                // Of the unmapped segments kseg0 is cached, unless Config.K0
+                // says not (manual, table 5-6); kseg1 and kuseg under ERL
+                // never. The 64-bit one by bits 61:59 of the address is
+                // `[R]`: recalled of the R4000, not found in this manual.
+                let low = va as u32;
+                let cached = if va != sx32(va) {
+                    va >> 62 == 2 && va >> 59 & 7 != 2
+                } else {
+                    (0x8000_0000..0xA000_0000).contains(&low) && self.config & 7 != 2
+                };
+                self.xl.set((va, cached));
+                return Ok(pa);
+            }
             Segment::Mapped(x) => x,
         };
         let code = if write { TLBS } else { TLBL };
@@ -400,7 +442,218 @@ impl Cpu {
             return Err(Exc::addr(MOD, va));
         }
         let off = (1u64 << (12 + 2 * k)) - 1;
+        // A page's own cache attribute: 2 is uncached (manual, table 5-6).
+        self.xl.set((va, lo >> 3 & 7 != 2));
         Ok((((lo >> 6 & 0xF_FFFF) << 12 & !off) | (va & off)) as u32)
+    }
+
+    // -- the caches -------------------------------------------------------
+    //
+    // From the manual, read for this (U10504EJ7V0UM00), and where a line
+    // says *measured* from n64-systemtest's `cop0/*cache*.rs`, all nine of
+    // which pass on this:
+    //
+    // * 16 KiB of instruction cache and 8 KiB of data cache, each direct
+    //   mapped, indexed by the virtual address and tagged with the
+    //   physical one (chapter 1, the internal blocks);
+    // * lines of eight words and of four (11.2), found by VA(13:5) and
+    //   VA(12:4) (11.2.3);
+    // * a store goes into the cache and reaches memory only when its line
+    //   is replaced or a CACHE instruction writes it back, and a store
+    //   that misses loads the line first (11.3.1, 11.3.2) — measured;
+    // * what each CACHE operation does (chapter 16, CACHE) — measured for
+    //   all of them but as said below;
+    // * TagLo's PState, 3 for a valid data line and 2 for a valid
+    //   instruction line, and a data line stored with 3 being dirty and
+    //   with 2 clean (figure 5-18 and its cautions) — the read values
+    //   measured;
+    // * kseg0 cached unless Config.K0 is 2, a page unless its EntryLo.C is
+    //   (table 5-6).
+    //
+    // Each of nine rules here was broken in turn and the ROM run. It
+    // caught six, three of them by not finishing at all. It did not
+    // notice **Config.K0 being ignored, Create_Dirty_Exclusive leaving
+    // the line clean, or Hit_Write_Back leaving it dirty**: those three
+    // are the manual's word alone.
+    //
+    // One place departs from the manual's words: it says
+    // Index_Write_Back_Invalidate writes a line back "if the state is not
+    // Invalid". Here only a dirty line is written, as on every other
+    // path, because a clean line that memory has since moved on from
+    // would otherwise undo a DMA. `[chosen]`; the ROM passes either way.
+
+    /// An instruction through the instruction cache.
+    fn fetch<B: Bus>(&mut self, bus: &mut B, pa: u32) -> u32 {
+        let (va, cached) = self.xl.get();
+        if !(self.cache && cached) {
+            return bus.read(pa);
+        }
+        let line = (va >> 5) as usize % IC_LINES;
+        if self.ic_tag[line] != TAG_VALID | pa >> 12 {
+            self.ic_fill(bus, line, pa);
+        }
+        self.ic_data[line * 8 + (pa as usize >> 2 & 7)]
+    }
+
+    fn ic_fill<B: Bus>(&mut self, bus: &mut B, line: usize, pa: u32) {
+        for i in 0..8 {
+            self.ic_data[line * 8 + i] = bus.read((pa & !31) + 4 * i as u32);
+        }
+        self.ic_tag[line] = TAG_VALID | pa >> 12;
+    }
+
+    /// Where a data line is in memory: its frame, and the line's own
+    /// place in the page.
+    fn dc_home(&self, line: usize) -> u32 {
+        (self.dc_tag[line] & TAG_FRAME) << 12 | (line as u32 & 0xFF) << 4
+    }
+
+    fn dc_write_back<B: Bus>(&mut self, bus: &mut B, line: usize) {
+        let home = self.dc_home(line);
+        for i in 0..4 {
+            bus.write(home + 4 * i as u32, self.dc_data[line * 4 + i], 0xF);
+        }
+        self.dc_tag[line] &= !TAG_DIRTY;
+    }
+
+    /// Makes the data line for `pa` the one in the cache: what was there,
+    /// if it was written to, goes to memory first.
+    fn dc_line<B: Bus>(&mut self, bus: &mut B, pa: u32) -> usize {
+        let line = (self.xl.get().0 >> 4) as usize % DC_LINES;
+        let tag = self.dc_tag[line];
+        if tag & TAG_VALID == 0 || tag & TAG_FRAME != pa >> 12 {
+            if tag & TAG_VALID != 0 && tag & TAG_DIRTY != 0 {
+                self.dc_write_back(bus, line);
+            }
+            for i in 0..4 {
+                self.dc_data[line * 4 + i] = bus.read((pa & !15) + 4 * i as u32);
+            }
+            self.dc_tag[line] = TAG_VALID | pa >> 12;
+        }
+        line
+    }
+
+    /// A word of data, through the data cache where the address is cached.
+    fn rd<B: Bus>(&mut self, bus: &mut B, pa: u32) -> u32 {
+        if !(self.cache && self.xl.get().1) {
+            return bus.read(pa);
+        }
+        let line = self.dc_line(bus, pa);
+        self.dc_data[line * 4 + (pa as usize >> 2 & 3)]
+    }
+
+    /// A store. Into the cache it only makes the line dirty: memory has it
+    /// when the line is written back.
+    fn wr<B: Bus>(&mut self, bus: &mut B, pa: u32, data: u32, be: u8) {
+        if !(self.cache && self.xl.get().1) {
+            return bus.write(pa, data, be);
+        }
+        let line = self.dc_line(bus, pa);
+        let mut mask = 0u32;
+        for lane in 0..4 {
+            if be >> lane & 1 != 0 {
+                mask |= 0xFF << (8 * lane);
+            }
+        }
+        let word = &mut self.dc_data[line * 4 + (pa as usize >> 2 & 3)];
+        *word = (*word & !mask) | (data & mask);
+        self.dc_tag[line] |= TAG_DIRTY;
+    }
+
+    /// The CACHE instruction: bits 17:16 say which cache, 20:18 what to do
+    /// (manual, chapter 16, CACHE).
+    fn cache_op<B: Bus>(&mut self, bus: &mut B, what: u32, va: u64) -> Result<(), Exc> {
+        let data = what & 3 == 1;
+        if what & 2 != 0 {
+            return Ok(()); // neither cache
+        }
+        let line = if data {
+            (va >> 4) as usize % DC_LINES
+        } else {
+            (va >> 5) as usize % IC_LINES
+        };
+        let oper = what >> 2;
+        // The operations that are about an address and not a line number
+        // translate it, and can fault as a load would.
+        let pa = if oper >= 3 {
+            self.translate(va, false)?
+        } else {
+            0
+        };
+        if data {
+            let tag = self.dc_tag[line];
+            let valid = tag & TAG_VALID != 0;
+            let hit = valid && tag & TAG_FRAME == pa >> 12;
+            match oper {
+                // Index Write Back Invalidate.
+                0 => {
+                    if valid && tag & TAG_DIRTY != 0 {
+                        self.dc_write_back(bus, line);
+                    }
+                    self.dc_tag[line] &= TAG_FRAME;
+                }
+                // Index Load Tag: a valid data line's state reads 3.
+                1 => self.taglo = (tag & TAG_FRAME) << 8 | if valid { 0xC0 } else { 0 },
+                // Index Store Tag: a state of 2 is a clean line and of 3 a
+                // dirty one (figure 5-18's cautions).
+                2 => {
+                    self.dc_tag[line] = (self.taglo >> 8 & TAG_FRAME)
+                        | match self.taglo >> 6 & 3 {
+                            2 => TAG_VALID,
+                            3 => TAG_VALID | TAG_DIRTY,
+                            _ => 0,
+                        };
+                }
+                // Create Dirty Exclusive: the line is this address's and
+                // is dirty, without being read from memory.
+                3 => {
+                    if !hit {
+                        if valid && tag & TAG_DIRTY != 0 {
+                            self.dc_write_back(bus, line);
+                        }
+                        self.dc_tag[line] = pa >> 12;
+                    }
+                    self.dc_tag[line] |= TAG_VALID | TAG_DIRTY;
+                }
+                // Hit Invalidate: what was written to it is lost.
+                4 if hit => self.dc_tag[line] &= TAG_FRAME,
+                // Hit Write Back Invalidate, Hit Write Back.
+                5 | 6 if hit => {
+                    if tag & TAG_DIRTY != 0 {
+                        self.dc_write_back(bus, line);
+                    }
+                    if oper == 5 {
+                        self.dc_tag[line] &= TAG_FRAME;
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            let tag = self.ic_tag[line];
+            let valid = tag & TAG_VALID != 0;
+            let hit = valid && tag & TAG_FRAME == pa >> 12;
+            match oper {
+                0 => self.ic_tag[line] &= TAG_FRAME,
+                // An instruction line's state reads 2.
+                1 => self.taglo = (tag & TAG_FRAME) << 8 | if valid { 0x80 } else { 0 },
+                2 => {
+                    self.ic_tag[line] = (self.taglo >> 8 & TAG_FRAME)
+                        | if self.taglo & 0x80 != 0 { TAG_VALID } else { 0 };
+                }
+                4 if hit => self.ic_tag[line] &= TAG_FRAME,
+                5 => self.ic_fill(bus, line, pa),
+                // Hit Write Back: an instruction line is never dirty, and
+                // is written all the same.
+                6 if hit => {
+                    let home = (tag & TAG_FRAME) << 12 | (line as u32 & 0x7F) << 5;
+                    for i in 0..8 {
+                        bus.write(home + 4 * i as u32, self.ic_data[line * 8 + i], 0xF);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     // -- CP0 ---------------------------------------------------------------
@@ -606,7 +859,7 @@ impl Cpu {
         if pc & 3 != 0 {
             return Err(Exc::addr(ADEL, pc));
         }
-        let w = bus.read(self.translate(pc, false)? & !3);
+        let w = self.fetch(bus, self.translate(pc, false)? & !3);
         let op = w >> 26;
         let rs = (w >> 21 & 31) as usize;
         let rt = (w >> 16 & 31) as usize;
@@ -905,7 +1158,7 @@ impl Cpu {
                             // when that is a COPz one, and zero when it is
                             // not — the pipeline showing through.
                             let next = match self.translate(npc, false) {
-                                Ok(pa) if npc & 3 == 0 => bus.read(pa & !3),
+                                Ok(pa) if npc & 3 == 0 => self.fetch(bus, pa & !3),
                                 _ => 0,
                             };
                             let ce = if next >> 28 == 4 { next >> 26 & 3 } else { 0 };
@@ -916,7 +1169,7 @@ impl Cpu {
                         if va & 3 != 0 {
                             return Err(Exc::addr(ADEL, va));
                         }
-                        let v = bus.read(self.translate(va, false)?);
+                        let v = self.rd(bus, self.translate(va, false)?);
                         self.cp1.set_word(rt, v, fr);
                     }
                     53 => {
@@ -924,7 +1177,7 @@ impl Cpu {
                             return Err(Exc::addr(ADEL, va));
                         }
                         let pa = self.translate(va, false)?;
-                        let v = u64::from(bus.read(pa)) << 32 | u64::from(bus.read(pa + 4));
+                        let v = u64::from(self.rd(bus, pa)) << 32 | u64::from(self.rd(bus, pa + 4));
                         self.cp1.set_long(rt, v, fr);
                     }
                     57 => {
@@ -932,7 +1185,7 @@ impl Cpu {
                             return Err(Exc::addr(ADES, va));
                         }
                         let pa = self.translate(va, true)?;
-                        bus.write(pa, self.cp1.word(rt, fr), 0xF);
+                        self.wr(bus, pa, self.cp1.word(rt, fr), 0xF);
                     }
                     _ => {
                         if va & 7 != 0 {
@@ -940,8 +1193,8 @@ impl Cpu {
                         }
                         let pa = self.translate(va, true)?;
                         let v = self.cp1.long(rt, fr);
-                        bus.write(pa, (v >> 32) as u32, 0xF);
-                        bus.write(pa + 4, v as u32, 0xF);
+                        self.wr(bus, pa, (v >> 32) as u32, 0xF);
+                        self.wr(bus, pa + 4, v as u32, 0xF);
                     }
                 }
             }
@@ -971,14 +1224,14 @@ impl Cpu {
                 self.wide()?;
                 let n = 8 * (va & 7);
                 let pa = self.translate(va, false)? & !7;
-                let v = u64::from(bus.read(pa)) << 32 | u64::from(bus.read(pa + 4));
+                let v = u64::from(self.rd(bus, pa)) << 32 | u64::from(self.rd(bus, pa + 4));
                 (dest, val) = (rt, v << n | (b & ((1u64 << n) - 1)));
             }
             27 => {
                 self.wide()?;
                 let n = 8 * (7 - (va & 7));
                 let pa = self.translate(va, false)? & !7;
-                let v = u64::from(bus.read(pa)) << 32 | u64::from(bus.read(pa + 4));
+                let v = u64::from(self.rd(bus, pa)) << 32 | u64::from(self.rd(bus, pa + 4));
                 (dest, val) = (rt, (b & !(u64::MAX >> n)) | v >> n);
             }
             32 | 33 | 35 | 36 | 37 | 39 | 48 => {
@@ -991,7 +1244,7 @@ impl Cpu {
                     return Err(Exc::addr(ADEL, va));
                 }
                 let pa = self.translate(va, false)?;
-                let word = u64::from(bus.read(pa & !3));
+                let word = u64::from(self.rd(bus, pa & !3));
                 let mut v = word >> (8 * (4 - size - (va & 3))) & ((1u64 << (8 * size)) - 1);
                 if matches!(op, 32 | 33 | 35 | 48) {
                     let s = 64 - 8 * size;
@@ -1013,17 +1266,17 @@ impl Cpu {
                     self.llbit = true;
                     self.lladdr = pa >> 4;
                 }
-                let v = u64::from(bus.read(pa)) << 32 | u64::from(bus.read(pa + 4));
+                let v = u64::from(self.rd(bus, pa)) << 32 | u64::from(self.rd(bus, pa + 4));
                 (dest, val) = (rt, v);
             }
             34 => {
                 let n = 8 * (va & 3);
-                let v = u64::from(bus.read(self.translate(va, false)? & !3));
+                let v = u64::from(self.rd(bus, self.translate(va, false)? & !3));
                 (dest, val) = (rt, sx32(v << n | (b & ((1u64 << n) - 1))));
             }
             38 => {
                 let n = 8 * (3 - (va & 3));
-                let v = u64::from(bus.read(self.translate(va, false)? & !3));
+                let v = u64::from(self.rd(bus, self.translate(va, false)? & !3));
                 dest = rt;
                 val = if n == 0 {
                     sx32(v)
@@ -1044,7 +1297,7 @@ impl Cpu {
                 if op != 56 || self.llbit {
                     let shift = 8 * (4 - size - (va & 3));
                     let be = ((1u64 << size) - 1) << (shift / 8);
-                    bus.write(pa & !3, (b << shift) as u32, be as u8);
+                    self.wr(bus, pa & !3, (b << shift) as u32, be as u8);
                 }
                 if op == 56 {
                     (dest, val) = (rt, u64::from(self.llbit));
@@ -1057,8 +1310,8 @@ impl Cpu {
                 }
                 let pa = self.translate(va, true)?;
                 if op != 60 || self.llbit {
-                    bus.write(pa, (b >> 32) as u32, 0xF);
-                    bus.write(pa + 4, b as u32, 0xF);
+                    self.wr(bus, pa, (b >> 32) as u32, 0xF);
+                    self.wr(bus, pa + 4, b as u32, 0xF);
                 }
                 if op == 60 {
                     (dest, val) = (rt, u64::from(self.llbit));
@@ -1067,12 +1320,12 @@ impl Cpu {
             42 => {
                 let n = va & 3;
                 let pa = self.translate(va, true)? & !3;
-                bus.write(pa, b as u32 >> (8 * n), 0xF >> n);
+                self.wr(bus, pa, b as u32 >> (8 * n), 0xF >> n);
             }
             46 => {
                 let n = 3 - (va & 3);
                 let pa = self.translate(va, true)? & !3;
-                bus.write(pa, (b << (8 * n)) as u32, (0xF << n) & 0xF);
+                self.wr(bus, pa, (b << (8 * n)) as u32, (0xF << n) & 0xF);
             }
             44 | 45 => {
                 self.wide()?;
@@ -1085,13 +1338,18 @@ impl Cpu {
                     (b << (8 * n), (0xFFu32 << n) & 0xFF)
                 };
                 if be >> 4 != 0 {
-                    bus.write(pa, (v >> 32) as u32, (be >> 4) as u8);
+                    self.wr(bus, pa, (v >> 32) as u32, (be >> 4) as u8);
                 }
                 if be & 0xF != 0 {
-                    bus.write(pa + 4, v as u32, (be & 0xF) as u8);
+                    self.wr(bus, pa + 4, v as u32, (be & 0xF) as u8);
                 }
             }
-            47 => self.need_cp0()?,
+            47 => {
+                self.need_cp0()?;
+                if self.cache {
+                    self.cache_op(bus, rt as u32, va)?;
+                }
+            }
             50 | 54 | 58 | 62 => {
                 if self.status >> 30 & 1 == 0 {
                     return Err(Exc::cop(CPU, 2));
