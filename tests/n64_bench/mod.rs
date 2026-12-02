@@ -128,6 +128,7 @@ pub fn elaborate_top(sources: &[(String, String)], top: &str, params: &[(&str, S
 pub fn core_sources() -> Vec<(String, String)> {
     let mut sources = package("ip/cpu/vr4300");
     sources.extend(package("ip/cpu/n64_rsp"));
+    sources.extend(package("ip/video/n64_rdp"));
     sources.extend(package("ip/memory/n64_rdram"));
     sources.extend(package("ip/bus/n64_mi"));
     sources.extend(package("ip/bus/n64_pi"));

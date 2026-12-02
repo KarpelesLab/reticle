@@ -20,10 +20,11 @@
 //! | `a_program_copies_a_block_by_pi_dma_and_checks_it` | a DMA the program starts lands in RDRAM byte for byte, the PI's interrupt reaches the processor through MI, and the open bus reads as the address |
 //! | `a_cic_6103_entry_point_is_adjusted` | the entry point of a ROM whose boot code would have subtracted 0x100000 |
 //! | `a_program_draws_a_framebuffer_and_it_is_scanned_out` | a program writes a 12 x 5 framebuffer and sets the VI up; every pixel out of `vid_*` is compared, by the cycle it comes in, with a frame computed here; the VI's interrupt reaches the processor |
+//! | `the_rdp_fills_a_rectangle_and_it_is_scanned_out` | a program hands `n64_rdp` a list in RDRAM — colour image, scissor, fill mode, fill colour, a rectangle, SYNC_FULL — and waits for the DP interrupt through MI; the framebuffer in RDRAM is then the one the executor's RDP draws from the same ROM, pixel for pixel, the rectangle where the list put it; every pixel out of `vid_*` is that frame; and MI_MODE's bit 11 clears the interrupt |
 //! | `a_program_reads_a_controller_and_finds_the_rsp_halted` | a joybus frame copied into PIF RAM and back by SI DMA returns the pad wires' state; the stub in the RSP's place answers; the PIF locks the boot ROM |
 //! | `a_program_plays_a_buffer_and_the_samples_come_out` | eight samples of the program's own come out of `aud_*`, in order and on time, with the AI's interrupt at the start |
 //! | `the_console_top_is_the_two_halves_wired` | `n64_console.v` connects the core and the SDRAM controller as these tests carry them between two simulators |
-//! | `the_project_resolves_and_elaborates` | `reticle.proj` builds through `ip::resolve`, the five packages by name |
+//! | `the_project_resolves_and_elaborates` | `reticle.proj` builds through `ip::resolve`, every package by name |
 //! | `the_console_synthesises_for_the_xc7a100t` | `reticle fpga`, with no constraints, maps the console onto the part, with the stub in its boot ROM; prints the size |
 //! | `the_stub_copies_a_megabyte` (`#[ignore]`) | the committed stub, unshortened: 8.8 million clocks, an hour of simulation; passed at `dc170b85` |
 //! | `simulated_clocks_per_second` (`#[ignore]`) | prints how fast the console simulates; never asserted |
@@ -49,6 +50,7 @@
 
 #![cfg(all(feature = "verilog", feature = "sim"))]
 
+mod n64;
 mod n64_asm;
 mod n64_bench;
 mod sdram_model;
@@ -57,6 +59,7 @@ use std::sync::OnceLock;
 
 use reticle::ir::Design;
 
+use n64::machine::Machine;
 use n64_asm::{Image, assemble};
 use n64_bench::{
     Console, ENTRY, PRELUDE, Setup, boot_source, boot_stub, core_design, core_design_with,
@@ -889,6 +892,7 @@ fn the_project_resolves_and_elaborates() {
         "n64_ai",
         "n64_si",
         "n64_rsp",
+        "n64_rdp",
         "n64",
     ] {
         assert!(owners.contains(&package), "nothing came from `{package}`");
@@ -919,7 +923,7 @@ fn the_project_resolves_and_elaborates() {
 /// The files `reticle fpga` is given to build the console, relative to
 /// `examples/n64`: `fpga` takes a list of files, not a project.
 #[cfg(feature = "cli")]
-const FPGA_SOURCES: [&str; 20] = [
+const FPGA_SOURCES: [&str; 21] = [
     "rtl/n64_console.v",
     "rtl/n64_core.v",
     "rtl/n64_cart.v",
@@ -932,6 +936,7 @@ const FPGA_SOURCES: [&str; 20] = [
     "../../ip/cpu/n64_rsp/rtl/n64_rsp_vreg.v",
     "../../ip/cpu/n64_rsp/rtl/n64_rsp_lane.v",
     "../../ip/cpu/n64_rsp/rtl/n64_rsp.v",
+    "../../ip/video/n64_rdp/rtl/n64_rdp.v",
     "../../ip/memory/n64_rdram/rtl/n64_rdram.v",
     "../../ip/memory/n64_rdram/rtl/n64_rdram_cpu.v",
     "../../ip/bus/n64_mi/rtl/n64_mi.v",
@@ -1014,17 +1019,18 @@ fn the_console_synthesises_for_the_xc7a100t() {
         cells(&report, "RAMB36E1"),
         cells(&report, "RAMB18E1")
     );
-    // Not a budget, a tripwire: the console as it stands is 46% of the
-    // part's tables, and the RDP is still to come.
+    // Not a budget, a tripwire: the console as it stands is half of the
+    // part's tables, with the RDP's first stage only.
     // README.md has the figure.
     assert!(
-        (25_000..31_000).contains(&luts),
+        (28_000..35_000).contains(&luts),
         "{luts} LUT6: the console is not the size README.md says"
     );
     assert_eq!(
         cells(&report, "DSP48E1"),
-        14,
-        "the processor's multiplier is three, its FPU's two, the VI's scale one, the RSP's eight"
+        16,
+        "the processor's multiplier is three, its FPU's two, the VI's scale one, the RSP's eight, \
+         the RDP's two"
     );
     // The processor's caches are there: four RAMB36 of instructions
     // beside the boot ROM, the VI's line and the RSP's IMEM.
@@ -1226,6 +1232,228 @@ msg:    .ascii \"VI     @\"
 }
 
 #[test]
+fn the_rdp_fills_a_rectangle_and_it_is_scanned_out() {
+    if !example() {
+        return;
+    }
+    // The framebuffer of the test above, twelve by five of 5/5/5/3 at
+    // 1 MiB, painted one colour by the program through the uncached
+    // segment; then a list for the RDP, copied to 0x101000: the colour
+    // image, a scissor of all of it, fill mode, a fill colour, a
+    // rectangle from (2, 1) to (9, 3), and SYNC_FULL. The program
+    // waits for the DP interrupt through MI, clears it through MI_MODE,
+    // and sets the VI up as the test above does.
+    const W: u32 = 12;
+    const H: u32 = 5;
+    const LINE: u64 = 400;
+    const GROUND: u32 = 0x294A;
+    const PAINT: u32 = 0xF83F;
+    let body = format!(
+        "
+        .equ  VI_BASE, 0xA4400000
+        .equ  DP_BASE, 0xA4100000
+        .equ  FB,      0x00100000
+        .equ  LIST,    0x00101000
+
+main:   move  s0, zero
+        li    t0, 0xA0000000 + FB
+        li    t1, 60
+        li    t5, {GROUND:#x}
+ground: sh    t5, 0(t0)
+        addiu t0, t0, 2
+        addiu t1, t1, -1
+        bnez  t1, ground
+        nop
+
+        la    t0, list
+        li    t1, 0xA0000000 + LIST
+        li    t2, 12
+copy:   lw    t3, 0(t0)
+        sw    t3, 0(t1)
+        addiu t0, t0, 4
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, copy
+        nop
+
+        li    t3, MI_BASE
+        li    t1, 0x0800                  # set the DP's mask
+        sw    t1, 0x0C(t3)
+        li    t0, DP_BASE
+        li    t1, LIST
+        sw    t1, 0x00(t0)                # DP_START
+        li    t1, LIST + 48
+        sw    t1, 0x04(t0)                # DP_END: go
+drawn:  mfc0  t1, 13
+        andi  t1, t1, 0x0400
+        beqz  t1, drawn
+        nop
+        lw    t1, 0x08(t3)                # MI_INTERRUPT: the DP's bit
+        li    t2, 0x20
+        beq   t1, t2, dp_ok
+        nop
+        ori   s0, s0, 1
+dp_ok:  li    t1, 0x0800                  # MI_MODE: clear the DP interrupt
+        sw    t1, 0x00(t3)
+        lw    t1, 0x08(t3)
+        beqz  t1, clr_ok
+        nop
+        ori   s0, s0, 2
+clr_ok: lw    t1, 0x08(t0)                # DP_CURRENT: the list's end
+        li    t2, LIST + 48
+        beq   t1, t2, cur_ok
+        nop
+        ori   s0, s0, 4
+cur_ok: li    t1, 0x0400                  # clear the DP's mask
+        sw    t1, 0x0C(t3)
+
+        li    t0, VI_BASE
+        li    t1, FB
+        sw    t1, 0x04(t0)                # VI_ORIGIN
+        li    t1, 12
+        sw    t1, 0x08(t0)                # VI_WIDTH
+        li    t1, 0x00010004
+        sw    t1, 0x14(t0)                # VI_BURST
+        li    t1, 19
+        sw    t1, 0x18(t0)                # VI_V_TOTAL: ten lines
+        li    t1, 399
+        sw    t1, 0x1C(t0)                # VI_H_TOTAL: a hundred pixels
+        li    t1, 0x000A0022
+        sw    t1, 0x24(t0)                # VI_H_VIDEO: pixels 10 to 34
+        li    t1, 0x00060010
+        sw    t1, 0x28(t0)                # VI_V_VIDEO: half-lines 6 to 16
+        li    t1, 0x200
+        sw    t1, 0x30(t0)                # VI_X_SCALE: a half
+        li    t1, 0x400
+        sw    t1, 0x34(t0)                # VI_Y_SCALE: one
+        li    t1, 2
+        sw    t1, 0x00(t0)                # VI_CTRL: sixteen bits, on
+
+        la    a0, msg
+        lw    t2, 4(a0)
+        addu  t2, t2, s0
+        sw    t2, 4(a0)
+        li    a1, 8
+        jal   print
+        nop
+done:   b     done
+        nop
+msg:    .ascii \"DP     @\"
+list:   .word 0x3F10000B, FB              # SET_COLOR_IMAGE: 16 bits, 12 wide
+        .word 0x2D000000, 0x00030014      # SET_SCISSOR: 0,0 to 12,5
+        .word 0x2F300000, 0x00000000      # SET_OTHER_MODES: fill
+        .word 0x37000000, {paint:#x}      # SET_FILL_COLOR
+        .word 0x3602400C, 0x00008004      # FILL_RECTANGLE: 2,1 to 9,3
+        .word 0x29000000, 0x00000000      # SYNC_FULL
+",
+        paint = PAINT << 16 | PAINT
+    );
+    let program = program(&body, &[]);
+    let mut ids = (0, 0, 0);
+    let mut console = boot_with(&program, "DP     @", 200_000, |c| {
+        ids = (
+            c.watch("vid_valid", &["vid_r", "vid_g", "vid_b"]),
+            c.watch("vid_frame", &[]),
+            c.watch("vi_late", &[]),
+        );
+    });
+    let (pixel, frame, late) = ids;
+    for _ in 0..3 * 10 * LINE {
+        console.clock();
+    }
+    console.check_sdram();
+    assert_eq!(console.traps, 0, "an exception was taken");
+
+    // The same cartridge on the executor, whose RDP is the RTL's
+    // specification: the framebuffer it leaves is the one to find.
+    let rom = rom_image(ENTRY, &program);
+    let mut m = Machine::new(&rom);
+    m.boot_direct();
+    for _ in 0..200_000 {
+        if m.text().len() >= 8 {
+            break;
+        }
+        m.step();
+    }
+    assert_eq!(m.text(), "DP     @", "the executor's own verdict");
+    let pixel_of = |word: u32, n: u32| (word >> (16 * (1 - (n & 1)))) & 0xFFFF;
+    let mut want_fb = Vec::new();
+    for n in 0..W * H {
+        want_fb.push(pixel_of(m.bus.rdram_word(0x0010_0000 + 2 * (n & !1)), n));
+    }
+    // And what the list says, for the executor not to be the only
+    // witness: the rectangle's corners painted, the pixels round them
+    // not. Fill mode paints the right-hand and the bottom edge too.
+    let at = |x: u32, y: u32| want_fb[(y * W + x) as usize];
+    for (x, y, colour) in [
+        (2, 1, PAINT),
+        (9, 1, PAINT),
+        (2, 3, PAINT),
+        (9, 3, PAINT),
+        (5, 2, PAINT),
+        (1, 1, GROUND),
+        (10, 3, GROUND),
+        (2, 0, GROUND),
+        (9, 4, GROUND),
+        (0, 0, GROUND),
+        (11, 4, GROUND),
+    ] {
+        assert_eq!(at(x, y), colour, "the executor's pixel at {x},{y}");
+    }
+    for n in 0..W * H {
+        let a = 0x0010_0000 + 2 * n;
+        let held = u32::from(console.rdram_byte(a)) << 8 | u32::from(console.rdram_byte(a + 1));
+        assert_eq!(
+            held,
+            want_fb[n as usize],
+            "pixel {},{} in RDRAM",
+            n % W,
+            n / W
+        );
+    }
+
+    // The field scanned out is that framebuffer.
+    let starts: Vec<u64> = console
+        .log
+        .iter()
+        .filter(|e| e.1 == frame)
+        .map(|e| e.0)
+        .collect();
+    let n = starts.len();
+    assert!(n >= 3, "{n} fields began");
+    let (from, to) = (starts[n - 2], starts[n - 1]);
+    assert!(
+        console.log.iter().all(|e| e.1 != late || e.0 < from),
+        "a row came late"
+    );
+    let wide = |five: u32| u64::from(five << 3 | five >> 2);
+    let mut want = std::collections::BTreeMap::new();
+    for row in 0..H {
+        let line = 3 + row;
+        for x in 10..34u32 {
+            let p = want_fb[(row * W + ((x - 10) >> 1)) as usize];
+            want.insert(
+                (line, x),
+                [wide(p >> 11 & 31), wide(p >> 6 & 31), wide(p >> 1 & 31)],
+            );
+        }
+    }
+    let mut got = std::collections::BTreeMap::new();
+    for (cycle, which, values) in &console.log {
+        if *which != pixel || *cycle <= from || *cycle > to {
+            continue;
+        }
+        let d = cycle - from - 1;
+        let key = (
+            u32::try_from(d / LINE).expect("a line"),
+            u32::try_from(d % LINE / 4).expect("a pixel"),
+        );
+        got.insert(key, [values[0], values[1], values[2]]);
+    }
+    assert_eq!(got, want, "the frame scanned out");
+}
+
+#[test]
 fn a_program_reads_a_controller_and_finds_the_rsp_halted() {
     if !example() {
         return;
@@ -1293,8 +1521,10 @@ b0_ok:  lw    t1, 4(t0)
         ori   s0, s0, 4
 b1_ok:
 
-# Where the RSP will be: SP_STATUS reads halted, the RDP's status zero,
-# and neither hangs.
+# SP_STATUS reads halted. The RDP's status is CBUF_READY and nothing
+# else, the one bit `n64_rdp` holds high (it read zero while a stub
+# stood there); and the span registers, where a stub still stands,
+# read zero and do not hang.
         li    t0, 0xA4040010
         lw    t1, 0(t0)
         li    t2, 1
@@ -1304,10 +1534,16 @@ b1_ok:
 sp_ok:  sw    zero, 0(t0)
         li    t0, 0xA410000C
         lw    t1, 0(t0)
-        beqz  t1, dp_ok
+        li    t2, 0x80
+        beq   t1, t2, dp_ok
         nop
         ori   s0, s0, 8
-dp_ok:
+dp_ok:  li    t0, 0xA4200000
+        lw    t1, 0(t0)
+        beqz  t1, ps_ok
+        nop
+        ori   s0, s0, 8
+ps_ok:
 
 # The boot ROM is there until the PIF is told to lock it.
         li    t5, 0xBFC00000

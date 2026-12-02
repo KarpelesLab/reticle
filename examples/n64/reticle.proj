@@ -43,3 +43,4 @@ depends n64_vi ^0.1.0
 depends n64_ai ^0.1.0
 depends n64_si ^0.1.0
 depends n64_rsp ^0.1.0
+depends n64_rdp ^0.1.0

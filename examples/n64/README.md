@@ -4,11 +4,12 @@ A console that boots a cartridge image out of SDRAM, runs it on a
 VR4300 from RDRAM, prints what the program writes to its debug port,
 scans a framebuffer the program drew out as a pixel stream, plays the
 samples it queues, and tells it what one controller's buttons are.
-The RSP is in it. **There is no RDP**, so nothing is drawn by the machine
-itself: a program draws by writing pixels. The picture is the
+The RSP is in it, and **the first stage of the RDP**: a display list
+that fills rectangles and flat triangles is drawn, and one that wants a
+texture, shading, blending or depth is not. The picture is the
 unfiltered one. These are steps 3 to 5 of the plan in
-[`docs/n64.md`](../../docs/n64.md) and the RSP of step 6; the RDP is
-step 7.
+[`docs/n64.md`](../../docs/n64.md), the RSP of step 6 and the beginning
+of step 7.
 
 **There is no game here and there will not be one.** Every commercial
 N64 cartridge is copyrighted. So is the boot ROM in the console's PIF
@@ -68,7 +69,8 @@ tests/n64_lockstep.rs   the same program on it and on the executor of tests/n64,
 | `0000_0000`–`03EF_FFFF` | RDRAM: 8 MiB, or 4 with `EXPANSION` 0; the rest reads zero |
 | `03F0_0000`–`03FF_FFFF` | RDRAM's own registers: answered, read zero, writes dropped |
 | `0400_0000`–`040F_FFFF` | [`n64_rsp`](../../ip/cpu/n64_rsp): its two memories, its registers, its program counter |
-| `0410_0000`, `0420_0000` | **a stub**, where the RDP will be: see below |
+| `0410_0000`–`041F_FFFF` | [`n64_rdp`](../../ip/video/n64_rdp): the DP registers |
+| `0420_0000`–`042F_FFFF` | **a stub**, where the RDP's span registers are: see below |
 | `0430_0000` | [`n64_mi`](../../ip/bus/n64_mi) |
 | `0440_0000` | [`n64_vi`](../../ip/video/n64_vi) |
 | `0450_0000` | [`n64_ai`](../../ip/audio/n64_ai) |
@@ -83,14 +85,23 @@ tests/n64_lockstep.rs   the same program on it and on the executor of tests/n64,
 **Anything else is never answered**, and the processor waits for ever,
 which is what a console does with an address its RCP does not decode.
 
-**The stub.** The RDP's two sets of registers are answered by a stub so
-that a program which touches them does not hang: every word reads zero
-and what is written is dropped. The RSP reaches the same registers as
-its COP0 8 to 15, and is answered the same way. **That is an answer
-with nothing behind it**: a display list is taken and nothing is drawn,
-and a program that waits for the RDP to finish waits for ever.
-`RSP_STUB` 0 takes the stub away. `RSP` 0 leaves the RSP out, and the
-stub then answers for it too, with `SP_STATUS` reading halted.
+**The RDP** is `n64_rdp` as far as that package is built, which its
+README says exactly. It is on both of its register ports — the
+processor's at `0410_0000` and the RSP's COP0 8 to 15 — fetches its
+list from RDRAM and writes its pixels there on `n64_rdram`'s third
+port, raises the DP interrupt into `n64_mi`, and has it cleared by
+MI_MODE's bit 11. **Its ninth bits go nowhere**: it writes them on bits
+17 and 16 of its port and `n64_rdram` stores sixteen, so coverage, which
+is what those bits carry in a 16-bit image, is lost, and a program that
+reads it back through the RDP or a VI that filtered by it would see
+zeros. `RDP` 0 leaves it out.
+
+**The stub.** The RDP's span registers at `0420_0000` are answered by a
+stub so that a program which touches them does not hang: every word
+reads zero and what is written is dropped. **That is an answer with
+nothing behind it.** `RSP_STUB` 0 takes the stub away. `RSP` 0 or `RDP`
+0 leaves that block out, and the stub then answers for it too, with
+`SP_STATUS` reading halted.
 
 RDRAM's own registers are the one place an answer is given with nothing
 behind it. There are no Rambus devices to have them; a console's boot
@@ -599,7 +610,8 @@ written there and assembled by `tests/n64_asm`.
 | `a_console_without_the_expansion_pak_says_four_megabytes` | the 4 MiB build's memory probe, and `RI_ERROR` as the probe leaves it | |
 | `a_program_copies_a_block_by_pi_dma_and_checks_it` | a DMA of 300 bytes landing wrong, by the program's own comparison with direct reads of the ROM *and* by reading RDRAM out of the SDRAM model; the PI's interrupt not reaching `Cause` through MI's mask; its clear; the open bus | the misaligned and odd cases, which are `tests/ip_n64_pi.rs`'s |
 | `a_program_draws_a_framebuffer_and_it_is_scanned_out` | a program's pixels not coming out of `vid_*` where and when the VI's registers say, each compared by cycle with a frame the test computes; the VI's interrupt not reaching `Cause`; the framebuffer not being in RDRAM | a raster of a real size: this one is 100 pixels by 10 lines so that it takes seconds. The filter, which is not built |
-| `a_program_reads_a_controller_and_finds_the_rsp_halted` | a joybus frame built by a program, copied both ways by SI DMA, not coming back with the pad wires' state; the RSP stub hanging or not reading halted; the PIF's ROM lockout | a second controller, an accessory, EEPROM |
+| `the_rdp_fills_a_rectangle_and_it_is_scanned_out` | the RDP not on the processor's register port, not fetching its list from RDRAM, not writing its pixels there, its interrupt not reaching `Cause` through MI or not cleared by MI_MODE; a framebuffer that differs in any of sixty pixels from the one the executor's RDP draws from the same ROM, or a rectangle that is not where the list put it; a pixel out of `vid_*` that is not that framebuffer's | anything but one fill rectangle in a 16-bit image; the RSP's port to the RDP, which no program here uses; the ninth bits, which are not stored |
+| `a_program_reads_a_controller_and_finds_the_rsp_halted` | a joybus frame built by a program, copied both ways by SI DMA, not coming back with the pad wires' state; SP_STATUS not reading halted; the RDP's status at reset; the span registers' stub hanging; the PIF's ROM lockout | a second controller, an accessory, EEPROM |
 | `a_program_plays_a_buffer_and_the_samples_come_out` | a program's eight samples not coming out of `aud_*`, in order, 200 video clocks apart; the AI's interrupt at the buffer's start | the rate on the real video clock: the tests run the enable every cycle |
 | `a_cic_6103_entry_point_is_adjusted` | the stub not subtracting what a 6103's boot code would | 6106, which is the same four instructions and is not run |
 | `the_console_top_is_the_two_halves_wired` | `n64_console.v` wiring the core and the controller differently from how the tests carry them | |
@@ -631,10 +643,11 @@ interrupt line cut; the 4 MiB limit removed.
 
 ## What is not built
 
-* **The RDP.** A stub answers its addresses, and the RSP's commands to
-  it. So nothing that draws with the RDP works — which is every game
-  and most homebrew; what works is a program that writes its own
-  pixels.
+* **Most of the RDP.** What is here is `n64_rdp`'s first stage: fill
+  mode and flat primitives. No texture, shade, blend or depth — which
+  is every game and most homebrew; what works is a program that fills
+  or writes its own pixels. And **RDRAM's ninth bits**, which the RDP
+  writes and nothing stores.
 * **Any test of the RSP *running* in the console.** It is in the map,
   its memory is written and read, its DMA runs for the boot code; no
   program here starts it. It is held to the executor in
