@@ -100,6 +100,7 @@ ip/
                  rtl/jpeg_quant.v  rtl/jpeg_entropy.v  rtl/mjpeg_enc.v
     pattern_gen/ reticle.ip  README.md  rtl/pattern_gen.v
     ppu2c02/     reticle.ip  README.md  rtl/ppu_palette.v  rtl/ppu2c02.v
+    ppu5c77/     reticle.ip  README.md  rtl/ppu5c77.v
     vga_out/     reticle.ip  README.md  rtl/vga_out.v
 ```
 
@@ -168,6 +169,7 @@ It is distributed as part of the repository instead.
 | `usb_cdc_acm` | `usb_cdc_acm`, `usb_cdc_req`, `usb_cdc_acm_fs`, `usb_cdc_acm_ulpi` | a USB serial port the operating system's own driver binds to: two interfaces with the union functional descriptor, the line-coding and control-line requests, a notification endpoint that sends SERIAL_STATE and a 64-byte bulk pair, behind either link layer | `usb_device_fs`, `usb_device_ulpi` |
 | `usb_hub` | `usb_hub`, `usb_hub_req`, `usb_hub_fs`, `usb_hub_ulpi` | a USB 2.0 full-speed **hub**, which is the other class every operating system already has a driver for: the hub and port class requests of USB 2.0 §11.24.2, the hub descriptor of §11.23.2.1, one interrupt IN status-change endpoint and **no bulk endpoint at all**, with a port whose state is read from a second USB controller on the other side of the die | `usb_device_fs`, `usb_device_ulpi` |
 | `ppu2c02` | `ppu2c02`, `ppu_palette` | NES-compatible picture unit: 256x240 raster, nametables and attributes, scrolling through `v`/`t`/`x`/`w`, 8x8 and 8x16 sprites with the part's own evaluation through OAMADDR (sprite overflow bug included), priority and sprite zero hit, the latch on the data pins, the odd frame a dot short | — |
+| `ppu5c77` | `ppu5c77` | Super Nintendo compatible picture unit, **in progress**: the H/V counters and blanking flags, the `$2100`–`$213F` register port with 64 KiB of VRAM, OAM and CGRAM behind their latches, increments and prefetch, the multiplier, the counter latches, open bus, and mode 0 and mode 1 backgrounds as a 15-bit pixel stream. **No sprites, colour math, windows or modes 2–7 yet.** Held script for script to `tools/ppu5c77_model.py`, which is the same author's reading of the same documents; see its README | — |
 | `apu2a03` | `apu2a03` | NES-compatible sound unit: two pulses, triangle, noise and the sample channel, the frame counter and both interrupt flags, `$4015`, and the sample channel's requests for a DMA unit to answer. **Nothing listens to its output**; see its README | — |
 | `sha256` | `sha256`, `sha256_core` | FIPS 180-4 SHA-256 over a byte stream, **padding included**: one round per cycle, 129 cycles a block, fixed latency for a given message length | — |
 | `chacha20` | `chacha20`, `chacha20_core`, `chacha20_qr` | RFC 8439 ChaCha20: the quarter round, the block function at one round per cycle (22 cycles a block), and the stream cipher over a 32-bit port, with a stop when the block counter runs out | — |
@@ -200,6 +202,19 @@ by [`examples/nes`](../examples/nes), which runs a demo written for that
 example and nothing else. It is not in the footprint table below, which
 measures the blocks `tests/ip_library.rs` takes through the flow; its
 numbers are on its own page and in `tests/nes.rs`.
+
+`ppu5c77` is the second piece of the console
+[`docs/snes.md`](snes.md) plans, after `w65c816`, and is **a third
+built**: [`ip/video/ppu5c77/README.md`](../ip/video/ppu5c77/README.md)
+has the table of what is and is not there, the questions the public
+documents leave open and what the block does about each, and what its
+tests cannot see — they compare it with a model its own author wrote,
+and nothing has been compared with a console. Like `ppu2c02` it is
+implemented from the published description of a machine and holds no
+game data. It is not in the footprint table below; on the
+XC7A100T-FGG484 it is 1 011 LUT6 seven levels deep, 502 flip-flops, 16
+RAMB36E1 and 2 RAMB18E1, with a routed estimate of 7.51 ns at speed
+grade 2 behind a four-pin harness.
 
 Three other blocks carry a page.
 [`ip/bus/spi_display_rx/README.md`](../ip/bus/spi_display_rx/README.md) is

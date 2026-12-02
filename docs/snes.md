@@ -93,7 +93,7 @@ opcode table is not, and the plan has to say what stands in for each:
 |---------|-------|-----------|-------|
 | `w65c816` | `ip/cpu/` | the WDC 65C816 processor core | **built, measured** (§6.1) |
 | `cpu5a22` | `ip/cpu/` | the rest of the Ricoh 5A22: clock stretching, multiply and divide, the H/V timers and NMI, auto-joypad read, DMA and HDMA, the `$42xx` / `$43xx` registers. Instantiates `w65c816` | planned |
-| `ppu5c77` | `ip/video/` | the function of both picture chips (5C77 and 5C78): VRAM, OAM and CGRAM access, backgrounds in modes 0–7, sprites, windows, colour math, mode 7, hi-res and interlace | planned |
+| `ppu5c77` | `ip/video/` | the function of both picture chips (5C77 and 5C78): VRAM, OAM and CGRAM access, backgrounds in modes 0–7, sprites, windows, colour math, mode 7, hi-res and interlace | **in progress**: the register port, the counters and modes 0 and 1 are built and held to a model (§6.2); sprites, the sub screen, windows and the other modes are not |
 | `spc700` | `ip/cpu/` | the Sony SPC700 processor core alone | **built, measured** (§6.3) |
 | `sdsp` | `ip/audio/` | the S-DSP: eight voices, BRR decoding, envelopes, Gaussian interpolation, echo, noise, pitch modulation | planned |
 | `snes_apu` | `ip/audio/` | the audio module: `spc700`, `sdsp`, 64 KiB of RAM, three timers, the four ports, the boot ROM slot | **built without the DSP**; held to this page's reading by `tests/ip_snes_apu.rs`, measured against nothing (§6.4) |
@@ -219,25 +219,87 @@ b_addr[7:0], b_dout[7:0], b_din[7:0], b_rd, b_wr
 
 ### 3.4 `ppu5c77`
 
+**State: the first slice is built** — [`ip/video/ppu5c77`](../ip/video/ppu5c77):
+the counters and blanking, the whole register port with its three
+memories, and the backgrounds of modes 0 and 1. Everything in this
+section was **re-read** against [FS] and [ANO] on 2 December 2026 while
+that was written. Re-read is not measured: it means the sentence now
+says what the documents say, and the corrections below are where it did
+not.
+
 ```text
 clk, rst_n
-dot_en              in    one pulse per dot: every fourth master clock
+dot_en              in    one pulse per dot, at least sixteen clocks apart
+dot_long            out   this dot is six master clocks long, not four
 b_addr[5:0], b_din[7:0], b_dout[7:0], b_rd, b_wr     registers $2100–$213F
+b_oe                out   the unit drives the bus when this address is read
+wrio7               in    bit 7 of $4201, from cpu5a22: gates the counter latch
 h[8:0], v[8:0], hblank, vblank, field                 out, to cpu5a22
 pix_valid, pix_x[8:0], pix_y[8:0], pix_rgb[14:0]      out, to the frame buffer
 hires                                                  out: 512 dots this line
 ```
 
-Memories the package holds [FS "PPU memory"]: **64 KiB of VRAM** (two
+Three ports were **added to the contract** when the unit was built, and
+each is something the plan had not seen it needed:
+
+- **`dot_long`.** The unit owns the H counter, and which dot is long
+  depends on it, so the unit cannot be handed finished dots by something
+  that does not know where the line is. Whoever divides the master clock
+  into `dot_en` — the board — counts four master clocks, or six while
+  `dot_long` is high. A board that ignores it gets lines of 1360 master
+  clocks, which is a console 0.3 % fast and nothing worse.
+- **`wrio7`.** The counter latch at `$2137` works only while bit 7 of
+  the processor chip's I/O port is high, and that bit falling is itself
+  a latch [FS "SNES PPU Timers and Status"]. The bit lives in `cpu5a22`
+  (`$4201`). Tie it high without one.
+- **`b_oe`.** Most of the unit's registers are write-only and a read of
+  one returns whatever was last on the *processor's* bus [FS "PPU Normal
+  Open Bus"], which the unit never sees. §8 says open bus is not
+  modelled until a test needs it; this wire is so that `cpu5a22` can
+  model it when one does, without a second decode of the register map.
+  The unit's own two open-bus latches are inside it.
+
+The bus port's timing, which §3.3 leaves open: `b_wr` and `b_rd` are
+strobes one clock long with `b_addr` (and `b_din`) valid; `b_dout` is a
+function of `b_addr` and registers at all times, so it is valid in the
+clock of `b_rd`, and a read's side effect happens at the edge that ends
+the strobe. Strobes at least four clocks apart; a 5A22 cycle is 24.
+
+`pix_x` is the dot minus 22 and `pix_y` the line minus 1, so the first
+pixel of a frame is 0, 0. `pix_valid` is high for one clock, fourteen
+clocks after the `dot_en` of its dot. With the display forced blank the
+pixels still come, black.
+
+Memories the package holds [FS "SNES Memory"]: **64 KiB of VRAM** (two
 32 KiB halves, addressed as 32 K words), **544 bytes of OAM** (128
 sprites × 4 bytes, plus 32 bytes of ninth X bits and size bits), **512
 bytes of CGRAM** (256 colours × 15 bits).
 
-The raster [ANO `timing.txt`]: 340 dots of four master clocks to a line,
-with two dots one master clock longer, so **1364 master clocks per
-line**; 262 lines to an NTSC frame and 312 to a PAL one, one line of
-every other non-interlaced NTSC frame being four master clocks short.
-224 visible lines, or 239 with overscan enabled.
+The raster [ANO `timing.txt` "S-PPU", FS "SNES Timing H/V Counters"]:
+**340 dots** to a line, numbered 0–339, of four master clocks each
+except dots **323 and 327, which are six**, so **1364 master clocks per
+line**. 262 lines to an NTSC frame and 312 to a PAL one. Without
+interlace, line 240 of every other NTSC frame (the one whose field flag
+reads 1) has no long dots and is 1360. With interlace the frame whose
+field flag reads 0 has one line more, and on a PAL machine line 311 of
+the other has 341 dots. Pixels on dots 22–277 of lines 1–224, or 1–239
+with overscan; line 0 is drawn by nobody. The horizontal blank runs from
+dot 274 to dot 1, the vertical from dot 0 of line 225 (240) to dot 0 of
+line 0, and the field flag turns over at dot 1 of line 0.
+
+> **Corrected.** This paragraph said "340 dots of four master clocks to
+> a line, with two dots one master clock longer, so 1364". That does not
+> add up — 340 × 4 + 2 is 1362 — and it was the arithmetic that gave it
+> away before the source did: [ANO] has "dots 323 and 327 are 6 master
+> cycles instead of 4". It was written from memory, where "two dots are
+> longer" had survived and by how much had not. [FS] words the same
+> thing a third way ("340 dots, four dots are 5-cycles long") in one
+> table and lists 323 and 327 as "seen as long" six times out of four in
+> another; the unit follows [ANO], and only the total is common to all
+> three.
+>
+> It also said `dot_en` is "every fourth master clock", which the two
+> long dots make untrue, and which is why `dot_long` exists.
 
 Function, in the order §7 builds it: the register file and the three
 memories' access ports with their latches and increment modes; **modes 0
@@ -255,6 +317,38 @@ an affine matrix with signed 16-bit coefficients, wrap or
 transparent-outside, EXTBG); **mosaic**; **interlace** and
 pseudo-hi-res; and the multiplier at `$2134–$2136`, which is mode 7's
 own and is exposed to programs.
+
+**Where the documents disagree or stop**, found while building the first
+slice. Each is a choice the unit makes, stated in its source, and none
+is measured:
+
+- **The scroll registers' latch.** [FS] and the wiki's "Backgrounds"
+  page: one previous-byte latch shared by all eight registers, and a
+  horizontal register's low three bits come from its own bits 10–8.
+  anomie's `regs.txt`: two latches, the second shared by the four
+  horizontal registers. They agree whenever a register is written twice
+  in a row, which is what programs do. The unit takes the first, and so
+  holds eleven bits of a ten-bit scroll value.
+- **The OAM address reload outside the vertical blank's first dot.**
+  [FS]: leaving forced blank during the first line of the blank reloads
+  it. [ANO]: any write to `$2100` on that line while blanked does; and,
+  as a report, any 1-to-0 of bit 7 anywhere. The unit takes [FS]'s.
+- **What drawing does to the OAM address.** Both say it is destroyed and
+  neither can say how. The unit leaves it alone.
+- **When the memories are shut.** [FS] says VRAM, OAM and CGRAM are
+  accessible only in the blank or forced blank, then describes programs
+  writing CGRAM in the horizontal blank. The unit drops VRAM writes on
+  any line from 0 to the blank with the display on, and takes OAM and
+  CGRAM writes at any time.
+- **The fetch pipeline.** [ANO `timing.txt`] has the part reading two to
+  three tiles ahead of the pixel it outputs, marked as conjecture. The
+  unit reads each dot's tiles in that dot — sixteen system clocks are
+  time for eight reads — so a register written mid-line takes effect at
+  the next dot and not some dots later. A write in the horizontal blank
+  is the same either way.
+- **Master brightness** is `(N + 1) / 16` with `N = 0` black [FS]. The
+  part applies it in its converter; the unit applies it to the five
+  bits and keeps five.
 
 ### 3.5 `snes_apu`: `spc700` + `sdsp`
 
@@ -607,6 +701,21 @@ cycles do.
   pixel for pixel. That proves the RTL matches *this repository's
   reading*, twice. What would make it a measurement is frames captured
   from a real console, and none is in hand.
+
+  **Built that way, for the first slice**: `tools/ppu5c77_model.py`
+  writes a trace for each script of register accesses and dots,
+  `tests/ip_ppu5c77.rs` requires the RTL's to be the same, and
+  twenty-four faults planted in the RTL are each caught. The limit
+  showed itself on the first run. Both the model and the RTL decided
+  whether a VRAM read steps the address by testing bit 0 of the register
+  number — right for `$2118`/`$2119`, where the high byte is the odd
+  address, and wrong for `$2139`/`$213A`, where it is the even one. Two
+  programs agreeing on that would have passed. It was caught only
+  because the RTL's read multiplexer was written by address and not by
+  bit, so one half of the RTL disagreed with the other half and with the
+  model. **A misreading made once and typed twice is exactly what this
+  method cannot see**, and that one was a slip of the hand, not even a
+  misreading.
 - **`sdsp`** is the weakest: no single-step data, an output that is a
   stream of samples, and a reference that would have to be a real
   console's digital output. Plan to say so in its README rather than to
@@ -680,7 +789,7 @@ marked as such.
 | 1 | `w65c816` | **done**: the vectors, §6.1 |
 | 2 | `cpu5a22` without DMA: clock stretching, multiply/divide, the map decoder; a board with work RAM and a ROM in block RAM, and a UART on a spare register | a program written here prints a line over the serial wire in simulation — `tests/mos6502_computer.rs` again — and the count of master clocks it took is the one the speed table predicts, cycle for cycle |
 | 3 | The same on a part: `w65c816` + monitor on the Cynthion or the Basys 3 | the first hardware milestone, and the only one the small boards can host. *Owner's decision whether it is wanted* |
-| 4 | `ppu5c77`: registers, VRAM/CGRAM ports, mode 0/1 backgrounds, the frame buffer | a frame hashed off the video port equals the frame a model in the test computes; then the processor test ROMs can report |
+| 4 | `ppu5c77`: registers, VRAM/CGRAM ports, mode 0/1 backgrounds, the frame buffer | a frame hashed off the video port equals the frame a model in the test computes; then the processor test ROMs can report. **The unit's half is done** (lines hashed off the pixel port equal the model's, `tests/ip_ppu5c77.rs`); the frame buffer is the board's and is not |
 | 5 | NMI, the H/V timers, auto-joypad, general DMA | the timing test ROMs' own pass screens, read from the frame by the test |
 | 6 | Sprites, main/sub screen, colour math, windows | model against RTL, per feature |
 | 7 | HDMA | the HDMA timing ROMs; a gradient written here |
