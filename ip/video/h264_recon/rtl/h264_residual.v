@@ -194,6 +194,25 @@ module h264_residual (
 
     wire [26:0] coded = half ? coded1 : coded0;
 
+    // Per half and block: its mask, as last written, has a bit set. This
+    // is what the walk asks of a block (`blk_coded`); it used to read
+    // the mask back out of its memory and compare all sixteen bits, in
+    // front of everything the walk decides.
+    reg [26:0] cnz0, cnz1;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            cnz0 <= 27'd0;
+            cnz1 <= 27'd0;
+        end else begin
+            if (clr_en && !clr_half) cnz0 <= 27'd0;
+            else if (mw_en && !mw_addr[5]) cnz0[mw_addr[4:0]] <= (mw_mask != 16'd0);
+            if (clr_en && clr_half) cnz1 <= 27'd0;
+            else if (mw_en && mw_addr[5]) cnz1[mw_addr[4:0]] <= (mw_mask != 16'd0);
+        end
+    end
+
+    wire [26:0] cnz = half ? cnz1 : cnz0;
+
     // Per half and luma quadrant: some block of it was given a level.
     // For an 8x8-transformed macroblock that is "the 8x8 block is not
     // all zero"; for any other it is not read.
@@ -482,6 +501,7 @@ module h264_residual (
     // dcC with Cb's four first.
     reg signed [15:0] dcy [0:15];
     reg signed [15:0] dcc [0:7];
+    integer k, kz;
 
     // Chroma DC levels as they are read.
     reg signed [15:0] cdc0, cdc1, cdc2, cdc3, cdc4, cdc5, cdc6, cdc7;
@@ -500,15 +520,23 @@ module h264_residual (
     // This block's DC, when it has one taken from elsewhere.
     wire        blk_is_chroma = (blk >= 5'd16);
     wire        blk_has_dc    = blk_is_chroma || (kind == K_I16);
-    wire signed [15:0] blk_dc = blk_is_chroma ? dcc[blk[2:0]]
-                                              : dcy[blk_raster(blk[3:0])];
-    wire [15:0] blk_mask = mmem[{half, blk}];
-    wire        blk_coded = coded[blk] && (blk_mask != 16'd0);
+    // Which DC values are not zero, a cycle behind the values: the
+    // last of them is written ten cycles or more before the block that
+    // asks.
+    reg  [15:0] dcy_nz;
+    reg  [7:0]  dcc_nz;
+    always @(posedge clk) begin
+        for (kz = 0; kz < 16; kz = kz + 1) dcy_nz[kz] <= (dcy[kz] != 16'sd0);
+        for (kz = 0; kz < 8; kz = kz + 1)  dcc_nz[kz] <= (dcc[kz] != 16'sd0);
+    end
+    wire        blk_dc_nz = blk_is_chroma ? dcc_nz[blk[2:0]]
+                                          : dcy_nz[blk_raster(blk[3:0])];
+    wire        blk_coded = cnz[blk];
     // A luma block of an 8x8-transformed macroblock is a quarter of an
     // 8x8 block, and the whole of it is worked or none.
     wire        blk8      = t8 && !blk[4];
     wire        blk_work  = blk8 ? any8[blk[3:2]]
-                                 : (blk_coded || (blk_has_dc && blk_dc != 16'sd0));
+                                 : (blk_coded || (blk_has_dc && blk_dc_nz));
 
     // Read stage: address now, data and context next cycle.
     reg         r_v;
@@ -687,8 +715,6 @@ module h264_residual (
         cp     <= fq * fls;
         cp_pos <= fq_pos;
     end
-
-    integer k;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
