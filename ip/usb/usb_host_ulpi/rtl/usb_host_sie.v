@@ -556,8 +556,20 @@ module usb_host_sie #(
                     if (tx_abort) begin
                         // The transceiver took the bus and the packet never
                         // went out (§3.8.4.1). Nothing was heard and
-                        // nothing was said, so it is a retry.
-                        state <= H_RETRY;
+                        // nothing was said, so it is a retry — **of a
+                        // transaction**. A frame's own token has none to
+                        // retry: `H_RETRY` would send the token of whatever
+                        // transaction ran last and report a `trn_done`
+                        // nobody asked for. This line was `H_RETRY` for
+                        // both, and with it
+                        // `a_frame_token_the_transceiver_refuses_is_not_`
+                        // `retried_as_a_transaction` shows a refused SOF
+                        // followed by `69 81 58` and `D2`: an IN to the
+                        // endpoint polled last, and an ACK for the report
+                        // the device answered with, which nothing was
+                        // waiting for. A SOF that could not go out is a
+                        // frame without one.
+                        state <= trn_act ? H_RETRY : H_IDLE;
                     end else if (wire_left == 0) begin
                         state <= after;
                     end else begin
