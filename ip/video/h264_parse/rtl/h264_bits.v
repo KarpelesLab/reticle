@@ -56,6 +56,15 @@ module h264_bits (
     // Bits to take this cycle, 0..32. Never more than `avail`; the
     // parser checks.
     input  wire [5:0]  consume,
+    // Take one byte instead, whatever `consume` says: `h264_cabac`'s
+    // request, which only comes while the read position is at a byte's
+    // first bit (the parser aligns before a CABAC slice's data and before
+    // I_PCM, and nothing but whole bytes is taken from there on). It has
+    // an input of its own so that the window after it can be chosen at
+    // the last moment and not worked out: through `consume`, the read
+    // pointer's sum and the rotator it was the parser's latest path once
+    // the rest was inside 9.5 ns (10.1 at one seed, 3 December 2026).
+    input  wire        take8,
     // Abandon the rest of this NAL unit and wait for the next one.
     input  wire        drop,
     // Sticky until `drop`: a consumption went past the NAL unit's last bit.
@@ -88,7 +97,8 @@ module h264_bits (
     // The byte slots a consumption of `consume` bits passes completely:
     // from the slot of `rd_q` up to, not including, the slot of the new
     // read pointer -- at most four of them.
-    wire [5:0] rd_sum = rd_q + consume;
+    wire [5:0] consume_a = take8 ? 6'd8 : consume;
+    wire [5:0] rd_sum = rd_q + consume_a;
     wire [2:0] s_from = rd_q[5:3];
     wire [2:0] s_span = rd_sum[5:3] - rd_q[5:3];
     reg  [7:0] gone;
@@ -125,7 +135,7 @@ module h264_bits (
                     trail_n = trail_in;
             end
         end else begin
-            rd_n    = rd_q + consume;
+            rd_n    = rd_q + consume_a;
             // Every byte the read pointer leaves behind is zeroed, so that
             // the ring past the last byte of a NAL unit reads as zeros.
             if (gone[0]) ring_n[63:56] = 8'd0;
@@ -136,8 +146,8 @@ module h264_bits (
             if (gone[5]) ring_n[23:16] = 8'd0;
             if (gone[6]) ring_n[15:8] = 8'd0;
             if (gone[7]) ring_n[7:0] = 8'd0;
-            avail_n = (end_q && {1'b0, consume} > avail_q) ? 7'd0 :
-                      avail_q - {1'b0, consume} + (keep ? 7'd8 : 7'd0);
+            avail_n = (end_q && {1'b0, consume_a} > avail_q) ? 7'd0 :
+                      avail_q - {1'b0, consume_a} + (keep ? 7'd8 : 7'd0);
             if (keep) begin
                 case (wr_q)
                     3'd0: ring_n[63:56] = in_byte;
@@ -182,7 +192,30 @@ module h264_bits (
             endcase
         end
     end
-    wire [63:0] rot  = (ring_w << rd_n) | ((rd_n == 6'd0) ? 64'd0 : (ring_w >> (7'd64 - {1'b0, rd_n})));
+    // The window by the parser's own `consume`...
+    wire [5:0]  rd_w = drop ? 6'd0 : (rd_q + consume);
+    wire [63:0] rot  = (ring_w << rd_w) | ((rd_w == 6'd0) ? 64'd0 : (ring_w >> (7'd64 - {1'b0, rd_w})));
+    // ... and the window one byte on, which is four bytes of the ring
+    // from the slot after the read pointer's.
+    function [7:0] slot;
+        input [63:0] r;
+        input [2:0]  i;
+        begin
+            case (i)
+                3'd0: slot = r[63:56];
+                3'd1: slot = r[55:48];
+                3'd2: slot = r[47:40];
+                3'd3: slot = r[39:32];
+                3'd4: slot = r[31:24];
+                3'd5: slot = r[23:16];
+                3'd6: slot = r[15:8];
+                default: slot = r[7:0];
+            endcase
+        end
+    endfunction
+    wire [2:0]  s8   = rd_q[5:3] + 3'd1;
+    wire [31:0] rot8 = {slot(ring_w, s8), slot(ring_w, s8 + 3'd1),
+                        slot(ring_w, s8 + 3'd2), slot(ring_w, s8 + 3'd3)};
     reg  [31:0] win_q;
     assign win = win_q;
     assign win_ok  = (avail_q >= 7'd32) || end_q;
@@ -231,8 +264,8 @@ module h264_bits (
             end_q   <= end_n;
             seek_q  <= seek_n;
             trail_q <= trail_n;
-            win_q   <= rot[63:32];
-            short_q <= drop ? 1'b0 : (short_q || (end_q && {1'b0, consume} > avail_q));
+            win_q   <= (take8 && !drop) ? rot8 : rot[63:32];
+            short_q <= drop ? 1'b0 : (short_q || (end_q && {1'b0, consume_a} > avail_q));
         end
     end
 endmodule

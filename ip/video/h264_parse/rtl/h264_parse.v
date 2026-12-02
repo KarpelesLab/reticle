@@ -98,13 +98,14 @@ module h264_parse #(
     wire        short;
     wire        drop;
 
+    wire        cab_take;       // `h264_cabac` takes a byte
     h264_bits u_bits (
         .clk(clk), .rst_n(rst_n),
         .in_byte(nb_byte), .in_first(nb_first), .in_last(nb_last),
         .in_valid(nb_valid), .in_ready(nb_ready),
         .win(win), .win_ok(win_ok), .avail(avail), .at_end(at_end),
         .more(more), .more_ok(more_ok), .aligned(aligned), .bitpos(bitpos),
-        .consume(consume), .drop(drop), .short(short)
+        .consume(consume), .take8(cab_take), .drop(drop), .short(short)
     );
 
     // ======================================================================
@@ -989,7 +990,7 @@ module h264_parse #(
         default:      cab_op = OP_ENG;
         endcase
     end
-    wire        cab_req, cab_take, cab_done, cab_err, cab_short, cab_tok_we;
+    wire        cab_req, cab_done, cab_err, cab_short, cab_tok_we;
     wire        cab_mb_begin, cab_mb_end;
     wire [23:0] cab_val;
     wire [31:0] cab_tok;
@@ -1256,8 +1257,8 @@ module h264_parse #(
     // In a CABAC slice's data the bytes go to `h264_cabac`, one at a time,
     // on a signal that is a function of its registers; nothing else
     // consumes then.
-    always @* consume = cab_take ? 6'd8 :
-                        (ph_q && ofree && !(cons_cav_q && cav_hold)) ?
+    // (`cab_take` goes to the bit reader beside this, as `take8`.)
+    always @* consume = (ph_q && ofree && !(cons_cav_q && cav_hold)) ?
                         (cons_cav_q ? cav_dlen : want_q) : 6'd0;
     // One cycle only: a second would throw away a header byte the first kept.
     assign drop = (st_q == S_DROP);
