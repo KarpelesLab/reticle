@@ -1,0 +1,10 @@
+# n64_rdp_timing on an XC7A100T-FGG484: four pins of bank 34, and a clock
+# asked for at 62.5 MHz, the RCP's rate, so that the timing-driven
+# flow works for that.
+set_io -io_standard LVCMOS33 clk R4
+set_io -io_standard LVCMOS33 sh  T1
+set_io -io_standard LVCMOS33 si  U2
+set_io -io_standard LVCMOS33 so  U3
+
+create_clock -name sys -period 16.0 clk
+clock_domain sys clk

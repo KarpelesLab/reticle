@@ -32,5 +32,6 @@ pub mod cpu;
 pub mod fpu;
 pub mod machine;
 pub mod rdp;
+pub mod rdp_corpus;
 pub mod rsp;
 pub mod rsp_corpus;

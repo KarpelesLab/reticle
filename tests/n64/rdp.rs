@@ -704,7 +704,8 @@ impl Rdp {
                 let over = x8 >= clip_r;
                 all_under &= under;
                 all_over &= over;
-                *out = x8.clamp(clip_l, clip_r);
+                // A scissor whose right is left of its left clips to its right.
+                *out = x8.max(clip_l).min(clip_r);
             }
             span.valid[sub] = k >= y_first && k < y_end && !crossed;
             if sub == 3 {

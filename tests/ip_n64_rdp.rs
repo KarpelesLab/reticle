@@ -1,0 +1,655 @@
+//! `ip/video/n64_rdp`, the Nintendo 64's rasteriser, in simulation: its
+//! first stage.
+//!
+//! The RTL is held to the executor's RDP (`tests/n64/rdp.rs`), which is
+//! the specification. What stands behind *that* is said in
+//! `docs/n64.md` section 10: a console's framebuffers for the edge
+//! walker, coverage, the combiner and the pixel as written
+//! (`tests/n64_rdp_snapper.rs`), n64-systemtest for the registers, and
+//! for fill mode only a reading. The chain here is the executor to
+//! `testdata/ip/n64_rdp_corpus.txt` by writing it, and that file to the
+//! RTL.
+//!
+//! | Test | What it proves |
+//! |------|----------------|
+//! | `the_committed_corpus_is_what_the_executor_writes` | the corpus is byte for byte what the executor generates now |
+//! | `the_rdp_runs_the_corpus_as_the_executor_does` | every case: each register read, the interrupt, and every word of the window round the image with its ninth bits; nothing written outside it; and that lines are written in bursts |
+//! | `the_rdp_runs_lists_the_executor_generates_now` | more cases from another seed |
+//! | `a_broken_rdp_does_not_pass` | deliberate faults in the RTL are each caught by the committed corpus |
+//! | `the_flag_is_cleared_by_mi_and_the_rsp_reaches_the_registers` | `dp_clear` lowers the interrupt; both register ports asking at once are both answered |
+//!
+//! What none of this catches: anything the executor has wrong; anything
+//! outside the first stage, which the corpus does not contain — textures,
+//! copy mode, blending, image read, depth, XBUS; and the real
+//! `n64_rdram`, whose port is modelled here from its description. Nothing
+//! has run on a part.
+
+#![cfg(all(feature = "verilog", feature = "sim"))]
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::cast_lossless
+)]
+
+mod n64;
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use n64::rdp_corpus::{self, Case};
+use reticle::diag::Diagnostics;
+use reticle::ir::Design;
+use reticle::logic::Logic;
+use reticle::sim::NetHandle;
+use reticle::sim::compiled::{CompileOptions, CompiledSim};
+use reticle::source::SourceMap;
+use reticle::verilog::{Dialect, ElabOptions, NoIncludes, elaborate, parse_source};
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// The committed corpus: this many generated cases of each kind, from
+/// this seed, of about this many commands.
+const CORPUS: (u32, u64, u64) = (4, 1, 40);
+
+const CORPUS_FILE: &str = "testdata/ip/n64_rdp_corpus.txt";
+
+#[test]
+fn the_committed_corpus_is_what_the_executor_writes() {
+    let fresh = rdp_corpus::render(&rdp_corpus::cases(CORPUS.0, CORPUS.1, CORPUS.2));
+    let path = root().join(CORPUS_FILE);
+    if std::env::var_os("UPDATE_EXPECT").is_some() {
+        fs::write(&path, &fresh).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        return;
+    }
+    let have = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .replace("\r\n", "\n");
+    assert!(
+        have == fresh,
+        "{CORPUS_FILE} is not what the executor writes now; \
+         UPDATE_EXPECT=1 cargo test --test ip_n64_rdp the_committed_corpus rewrites it"
+    );
+    assert_eq!(
+        rdp_corpus::parse(&have),
+        rdp_corpus::cases(CORPUS.0, CORPUS.1, CORPUS.2)
+    );
+}
+
+fn committed_cases() -> &'static [Case] {
+    static CASES: OnceLock<Vec<Case>> = OnceLock::new();
+    CASES.get_or_init(|| {
+        let text = fs::read_to_string(root().join(CORPUS_FILE)).expect("the corpus");
+        rdp_corpus::parse(&text)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The RTL
+// ---------------------------------------------------------------------------
+
+fn sources() -> Vec<(String, String)> {
+    let dir = root().join("ip/video/n64_rdp");
+    let manifest = fs::read_to_string(dir.join("reticle.ip")).expect("the manifest");
+    manifest
+        .lines()
+        .filter_map(|l| l.strip_prefix("source "))
+        .map(|rel| {
+            let path = dir.join(rel.trim());
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+                .replace("\r\n", "\n");
+            (format!("ip/video/n64_rdp/{}", rel.trim()), text)
+        })
+        .collect()
+}
+
+fn design_from(sources: &[(String, String)]) -> Design {
+    let mut map = SourceMap::new();
+    let mut diags = Diagnostics::new();
+    let mut files = Vec::new();
+    for (path, text) in sources {
+        let id = map.add(path.clone(), text).expect("the source fits");
+        files.push(parse_source(
+            &mut map,
+            id,
+            Dialect::Verilog2005,
+            &mut NoIncludes,
+            &mut diags,
+        ));
+    }
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    let refs: Vec<_> = files.iter().collect();
+    let options = ElabOptions::new(Dialect::Verilog2005).with_top("n64_rdp");
+    let design = elaborate(&refs, &options, &mut diags);
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    design.expect("a design")
+}
+
+fn rdp_design() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| design_from(&sources()))
+}
+
+#[derive(Clone, Copy)]
+enum RamState {
+    Idle,
+    Granted,
+    Write { addr: u32, left: u32 },
+    Read { addr: u32, left: u32, wait: u32 },
+}
+
+/// The RDP in simulation with RDRAM behind its port as `n64_rdram`
+/// builds it (`docs/n64.md` 3.3): `cmd_ready` rises for one cycle after
+/// the port has been seen asking; a write's beats are taken as they are
+/// offered; a read's come a few cycles on, with no ready. A word is
+/// eighteen bits here: the ninth bits are kept.
+struct Rdp<'d> {
+    sim: CompiledSim<'d>,
+    /// Eighteen-bit words by their address.
+    mem: HashMap<u32, u32>,
+    state: RamState,
+    clocks: u64,
+    /// How many write bursts there were of each length.
+    bursts: [u32; 17],
+}
+
+impl<'d> Rdp<'d> {
+    fn new(design: &'d Design) -> Rdp<'d> {
+        let options = CompileOptions {
+            zero_init: true,
+            ..CompileOptions::default()
+        };
+        let sim = CompiledSim::new(design, options).unwrap_or_else(|problems| {
+            let why: Vec<String> = problems.iter().map(ToString::to_string).collect();
+            panic!(
+                "the RDP does not qualify for compiled simulation:\n  {}",
+                why.join("\n  ")
+            )
+        });
+        let mut rdp = Rdp {
+            sim,
+            mem: HashMap::new(),
+            state: RamState::Idle,
+            clocks: 0,
+            bursts: [0; 17],
+        };
+        for (name, width) in [
+            ("reg_req", 1),
+            ("reg_we", 1),
+            ("reg_addr", 18),
+            ("reg_wdata", 32),
+            ("dp_clear", 1),
+            ("dp_req", 1),
+            ("dp_we", 1),
+            ("dp_addr", 3),
+            ("dp_wdata", 32),
+            ("cmd_ready", 1),
+            ("wr_ready", 1),
+            ("rd_valid", 1),
+            ("rd_data", 18),
+            ("rd_last", 1),
+            ("rst_n", 1),
+        ] {
+            rdp.set(name, 0, width);
+        }
+        rdp.sim.step();
+        rdp.sim.step();
+        rdp.set("rst_n", 1, 1);
+        rdp
+    }
+
+    fn net(&self, name: &str) -> NetHandle {
+        let path = format!("{}.{name}", self.sim.top_name());
+        self.sim
+            .net(&path)
+            .unwrap_or_else(|| panic!("no net `{path}` in the simulation"))
+    }
+
+    fn set(&mut self, name: &str, value: u64, width: u32) {
+        let net = self.net(name);
+        self.sim.set(net, Logic::from_u64(value, width));
+    }
+
+    fn get(&mut self, name: &str) -> u64 {
+        let net = self.net(name);
+        let value = self.sim.get(net);
+        value
+            .to_u64()
+            .unwrap_or_else(|| panic!("{name} holds x: {value}"))
+    }
+
+    /// RDRAM's side of one cycle, then the clock edge.
+    fn clock(&mut self) {
+        let mut drive = (false, false, None::<(u32, bool)>);
+        let next = match self.state {
+            RamState::Idle => {
+                if self.get("cmd_valid") == 1 {
+                    RamState::Granted
+                } else {
+                    RamState::Idle
+                }
+            }
+            RamState::Granted => {
+                assert_eq!(self.get("cmd_valid"), 1, "the command was withdrawn");
+                drive.0 = true;
+                let addr = self.get("cmd_addr") as u32;
+                let left = self.get("cmd_len") as u32 + 1;
+                assert!(
+                    (addr & 0x1FF) + left <= 0x200,
+                    "a burst from {addr:x} of {left} words crosses a row"
+                );
+                if self.get("cmd_we") == 1 {
+                    self.bursts[left as usize] += 1;
+                    RamState::Write { addr, left }
+                } else {
+                    RamState::Read {
+                        addr,
+                        left,
+                        wait: 2,
+                    }
+                }
+            }
+            RamState::Write { addr, left } => {
+                drive.1 = true;
+                if self.get("wr_valid") == 1 {
+                    let data = self.get("wr_data") as u32;
+                    let be = self.get("wr_be");
+                    let mut word = self.mem.get(&addr).copied().unwrap_or(0);
+                    // A byte and its ninth bit go together.
+                    if be & 2 != 0 {
+                        word = (word & 0x1_00FF) | (data & 0x2_FF00);
+                    }
+                    if be & 1 != 0 {
+                        word = (word & 0x2_FF00) | (data & 0x1_00FF);
+                    }
+                    if be != 0 {
+                        self.mem.insert(addr, word);
+                    }
+                    if left == 1 {
+                        RamState::Idle
+                    } else {
+                        RamState::Write {
+                            addr: addr + 1,
+                            left: left - 1,
+                        }
+                    }
+                } else {
+                    RamState::Write { addr, left }
+                }
+            }
+            RamState::Read { addr, left, wait } => {
+                if wait > 0 {
+                    RamState::Read {
+                        addr,
+                        left,
+                        wait: wait - 1,
+                    }
+                } else {
+                    let word = self.mem.get(&addr).copied().unwrap_or(0);
+                    drive.2 = Some((word, left == 1));
+                    if left == 1 {
+                        RamState::Idle
+                    } else {
+                        RamState::Read {
+                            addr: addr + 1,
+                            left: left - 1,
+                            wait: 0,
+                        }
+                    }
+                }
+            }
+        };
+        self.state = next;
+        self.set("cmd_ready", u64::from(drive.0), 1);
+        self.set("wr_ready", u64::from(drive.1), 1);
+        self.set("rd_valid", u64::from(drive.2.is_some()), 1);
+        let (word, last) = drive.2.unwrap_or((0, false));
+        self.set("rd_data", u64::from(word), 18);
+        self.set("rd_last", u64::from(last), 1);
+        self.sim.step();
+        self.clocks += 1;
+    }
+
+    /// One access through a register port — the processor's, or the
+    /// RSP's — the request held until it is answered.
+    fn port(&mut self, rsp: bool, reg: u32, write: Option<u32>) -> u32 {
+        let (req, we, addr, wdata, ready, rdata) = if rsp {
+            (
+                "dp_req", "dp_we", "dp_addr", "dp_wdata", "dp_ready", "dp_rdata",
+            )
+        } else {
+            (
+                "reg_req",
+                "reg_we",
+                "reg_addr",
+                "reg_wdata",
+                "reg_ready",
+                "reg_rdata",
+            )
+        };
+        self.set(req, 1, 1);
+        self.set(we, u64::from(write.is_some()), 1);
+        // The processor's port repeats every eight registers.
+        let index = if rsp {
+            u64::from(reg)
+        } else {
+            u64::from(reg) | 0x1_2340
+        };
+        self.set(addr, index, if rsp { 3 } else { 18 });
+        self.set(wdata, u64::from(write.unwrap_or(0)), 32);
+        for _ in 0..100 {
+            if self.get(ready) == 1 {
+                let data = self.get(rdata) as u32;
+                self.clock();
+                self.set(req, 0, 1);
+                return data;
+            }
+            self.clock();
+        }
+        panic!("the register port did not answer register {reg} in 100 clocks");
+    }
+
+    /// Clocks until the RDP has nothing to do. `false` if it never stops.
+    fn settle(&mut self, limit: u64) -> bool {
+        let from = self.clocks;
+        self.clock();
+        while self.get("busy") == 1 {
+            if self.clocks - from > limit {
+                return false;
+            }
+            self.clock();
+        }
+        true
+    }
+}
+
+/// Runs a case on the RTL as `rdp_corpus::run_on_executor` runs it on the
+/// executor, and says in words how what it did differs.
+fn differences(design: &Design, case: &Case) -> (Vec<String>, [u32; 17]) {
+    let mut r = Rdp::new(design);
+    for (i, w) in case.list.iter().enumerate() {
+        for half in 0..4u32 {
+            let word = (w >> (48 - 16 * half)) as u32 & 0xFFFF;
+            r.mem
+                .insert(rdp_corpus::LIST / 2 + 4 * i as u32 + half, word);
+        }
+    }
+    let list_words = rdp_corpus::LIST / 2..rdp_corpus::LIST / 2 + 4 * case.list.len() as u32;
+    let mut wrong = Vec::new();
+    for (n, a) in case.accesses.iter().enumerate() {
+        // The two ports turn about.
+        let got = r.port(n % 3 == 2, a.reg, a.write.then_some(a.value));
+        if !a.write && got != a.value {
+            wrong.push(format!(
+                "access {n}: register {} reads {got:x}, the executor's {:x}",
+                a.reg, a.value
+            ));
+        }
+        if !r.settle(2_000_000) {
+            wrong.push(format!("access {n}: the RDP never came to rest"));
+            break;
+        }
+    }
+    if (r.get("irq") == 1) != case.irq {
+        wrong.push(format!("the interrupt is {}", r.get("irq")));
+    }
+    let (from, to) = rdp_corpus::WINDOW;
+    let mut bad = 0;
+    for w in from..to {
+        let got = r.mem.get(&w).copied().unwrap_or(0);
+        let want = case.out.get(&w).copied().unwrap_or(0);
+        if got != want {
+            bad += 1;
+            if bad <= 4 {
+                wrong.push(format!(
+                    "word {w:x} is {got:05x}, the executor's {want:05x}"
+                ));
+            }
+        }
+    }
+    if bad > 4 {
+        wrong.push(format!("and {} more words", bad - 4));
+    }
+    for &w in r.mem.keys() {
+        if !(from..to).contains(&w) && !list_words.contains(&w) {
+            wrong.push(format!("word {w:x} was written, outside the window"));
+        }
+    }
+    (wrong, r.bursts)
+}
+
+fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
+    let mut bursts = [0; 17];
+    for case in cases {
+        let (wrong, b) = differences(design, case);
+        assert!(wrong.is_empty(), "{}:\n  {}", case.name, wrong.join("\n  "));
+        for (total, n) in bursts.iter_mut().zip(b) {
+            *total += n;
+        }
+    }
+    bursts
+}
+
+#[test]
+fn the_rdp_runs_the_corpus_as_the_executor_does() {
+    let cases = committed_cases();
+    assert_eq!(cases.len(), 2 + 5 * CORPUS.0 as usize);
+    let written: usize = cases.iter().map(|c| c.out.len()).sum();
+    assert!(written > 5000, "the corpus draws: {written} words");
+    let bursts = run_all(rdp_design(), cases);
+    let words: u32 = (1..17).map(|n| n as u32 * bursts[n]).sum();
+    let count: u32 = bursts.iter().sum();
+    println!(
+        "{count} write bursts of {words} words: {:.1} words a burst, {} of sixteen",
+        f64::from(words) / f64::from(count),
+        bursts[16]
+    );
+    // A line is one burst unless it is longer than sixteen words or
+    // crosses a row: far fewer bursts than words.
+    assert!(bursts[16] > 100 && words > 4 * count);
+}
+
+#[test]
+fn the_rdp_runs_lists_the_executor_generates_now() {
+    let cases = rdp_corpus::cases(2, 77, 40);
+    run_all(rdp_design(), &cases[2..]);
+}
+
+/// A harness that cannot fail proves nothing, so the RTL is broken on
+/// purpose, one rule at a time, and the committed corpus has to notice
+/// each.
+#[test]
+fn a_broken_rdp_does_not_pass() {
+    let faults = [
+        (
+            "a texture rectangle is one word",
+            "else if (op == 6'h24 || op == 6'h25)\n                need = 5'd2;",
+            "else if (op == 6'h24 && op == 6'h25)\n                need = 5'd2;",
+        ),
+        (
+            "a triangle's depth words are not counted",
+            "need = 5'd4 + {op[2], 3'd0} + {op[1], 3'd0} + {op[0], 1'b0};",
+            "need = 5'd4 + {op[2], 3'd0} + {op[1], 3'd0};",
+        ),
+        (
+            "a second START replaces the first",
+            "if (!start_pend) begin",
+            "if (1'b1) begin",
+        ),
+        (
+            "an empty transfer does not raise PIPE_BUSY",
+            "if (!freeze && !flush)\n                            pipe_busy <= 1'b1;",
+            "if (!freeze && !flush && r_cur != r_end)\n                            pipe_busy <= 1'b1;",
+        ),
+        (
+            "FREEZE does not stop the fetch",
+            "wire want = !freeze && (flush",
+            "wire want = (flush",
+        ),
+        (
+            "SYNC_FULL does not interrupt",
+            "pipe_busy <= 1'b0;\n                                irq       <= 1'b1;",
+            "pipe_busy <= 1'b0;",
+        ),
+        (
+            "the right edge is included",
+            "sp_v[0] && sp_l0 <= p_a0 && p_a0 < sp_r0};",
+            "sp_v[0] && sp_l0 <= p_a0 && p_a0 <= sp_r0};",
+        ),
+        (
+            "without anti-aliasing any coverage draws",
+            "wire        put  = om_aa ? cvg != 4'd0 : hit[0];",
+            "wire        put  = cvg != 4'd0;",
+        ),
+        (
+            "the sticky bit is dropped",
+            "wire [14:0] l8     = {x_l[27:14], |x_l[13:1]};",
+            "wire [14:0] l8     = {x_l[27:14], 1'b0};",
+        ),
+        (
+            "the minor edge never becomes XL",
+            "wire        at_ym    = k == e_ym;",
+            "wire        at_ym    = 1'b0;",
+        ),
+        (
+            "the walk starts at YH, not the top of its line",
+            "k        <= {e_yh[13:2], 2'b00};",
+            "k        <= e_yh;",
+        ),
+        (
+            "the slope keeps its low bit",
+            "dq_major <= {e_dxh[29:3], 1'b0};",
+            "dq_major <= e_dxh[29:2];",
+        ),
+        (
+            "crossed edges still draw",
+            "wire        v_now  = !lt14(k, y_first) && lt14(k, y_end) && !crossed;",
+            "wire        v_now  = !lt14(k, y_first) && lt14(k, y_end);",
+        ),
+        (
+            "a line wholly left of the scissor is kept",
+            "wire        line_ok  = (k[1:0] == 2'd3) && (v_now || v_prev != 3'd0) && !und_n && !ovr_n && field_ok;",
+            "wire        line_ok  = (k[1:0] == 2'd3) && (v_now || v_prev != 3'd0) && !ovr_n && field_ok;",
+        ),
+        (
+            "the scissor's field bit is ignored",
+            "wire        field_ok = !sc_field || (k[2] == sc_odd);",
+            "wire        field_ok = 1'b1;",
+        ),
+        (
+            "a fill rectangle's last line is left out",
+            "e_yl  <= {2'd0, c[43:34], fill_mode ? 2'b11 : c[33:32]};",
+            "e_yl  <= {2'd0, c[43:32]};",
+        ),
+        (
+            "the fill colour's bytes are taken by the word, not the row",
+            "wire [1:0]  d0    = {wa[0], 1'b0} - rb;",
+            "wire [1:0]  d0    = {wa[0], 1'b0};",
+        ),
+        (
+            "a line's first byte is written when it is not the line's",
+            "wire [1:0]  f_be  = {!(j == 12'd0 && s_odd), !(nleft == 12'd1 && e_even)};",
+            "wire [1:0]  f_be  = {1'b1, !(nleft == 12'd1 && e_even)};",
+        ),
+        ("the combiner does not round", "+ 21'd128;", "+ 21'd0;"),
+        (
+            "the combiner saturates where it should wrap to zero",
+            "!nine[8] ? nine[7:0] : !nine[7] ? 8'hFF : 8'h00;",
+            "!nine[8] ? nine[7:0] : 8'hFF;",
+        ),
+        (
+            "K4 is not sign extended",
+            "wire [9:0] k4_s = {k4[8], k4};",
+            "wire [9:0] k4_s = {1'b0, k4};",
+        ),
+        (
+            "alpha compare is ignored",
+            "wire draws = !(om_ac && !om_ad && comb_a < blend[7:0]);",
+            "wire draws = 1'b1;",
+        ),
+        (
+            "coverage is written whole, not less one",
+            "wire [2:0]  cvg_w = om_cvg[1] ? 3'd7 : cvg[2:0] - 3'd1;",
+            "wire [2:0]  cvg_w = om_cvg[1] ? 3'd7 : cvg[2:0];",
+        ),
+        (
+            "a 16-bit pixel's ninth bits are left clear",
+            ": {cvg_w[1:0], rgb[23:19], rgb[15:11], rgb[7:3], cvg_w[2]};",
+            ": {2'b00, rgb[23:19], rgb[15:11], rgb[7:3], cvg_w[2]};",
+        ),
+        (
+            "a burst runs on past the end of a row",
+            "wire [9:0]  to_row = 10'd512 - {1'b0, wa[8:0]};",
+            "wire [9:0]  to_row = 10'd512;",
+        ),
+    ];
+    let original = sources();
+    for (what, from, to) in faults {
+        let mut broken = original.clone();
+        let mut found = 0;
+        for (_, text) in &mut broken {
+            found += text.matches(from).count();
+            *text = text.replace(from, to);
+        }
+        assert_eq!(found, 1, "the fault `{what}` no longer fits the RTL");
+        let design = design_from(&broken);
+        let caught = committed_cases().iter().any(|case| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                !differences(&design, case).0.is_empty()
+            }))
+            .unwrap_or(true)
+        });
+        assert!(caught, "the corpus did not notice: {what}");
+    }
+}
+
+#[test]
+fn the_flag_is_cleared_by_mi_and_the_rsp_reaches_the_registers() {
+    let mut r = Rdp::new(rdp_design());
+    // A list of one SYNC_FULL.
+    for half in 0..4u32 {
+        r.mem
+            .insert(0x1000 + half, if half == 0 { 0x2900 } else { 0 });
+    }
+    r.port(true, 0, Some(0x2000));
+    r.port(false, 1, Some(0x2008));
+    assert!(r.settle(1000));
+    assert_eq!(r.get("irq"), 1);
+    assert_eq!(r.port(true, 2, None), 0x2008, "the RSP reads CURRENT");
+    r.set("dp_clear", 1, 1);
+    r.clock();
+    r.set("dp_clear", 0, 1);
+    r.clock();
+    assert_eq!(r.get("irq"), 0);
+
+    // Both ports asking in the same cycle: the processor's is answered
+    // first and the RSP's after, each with its own register.
+    r.set("reg_req", 1, 1);
+    r.set("reg_we", 0, 1);
+    r.set("reg_addr", 1, 18);
+    r.set("dp_req", 1, 1);
+    r.set("dp_we", 0, 1);
+    r.set("dp_addr", 0, 3);
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        if r.get("reg_ready") == 1 {
+            seen.push(("processor", r.get("reg_rdata")));
+            r.clock();
+            r.set("reg_req", 0, 1);
+            continue;
+        }
+        if r.get("dp_ready") == 1 {
+            seen.push(("rsp", r.get("dp_rdata")));
+            r.clock();
+            r.set("dp_req", 0, 1);
+            continue;
+        }
+        r.clock();
+    }
+    assert_eq!(seen, [("processor", 0x2008), ("rsp", 0x2000)]);
+}

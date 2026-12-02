@@ -1,0 +1,43 @@
+# n64_rdp: the Nintendo 64's rasteriser, first stage — the DP registers,
+# the command list, fill mode, and flat primitives in 1-cycle mode — behind
+# the console's register and RDRAM ports. README.md says what is done,
+# what is not, and what each rule was held to.
+name n64_rdp
+version 0.1.0
+license MIT
+description "Nintendo 64 RDP, first stage: DP registers, command fetch and decode, edge walker with scissor and coverage, fill mode, flat 1-cycle primitives with the colour combiner, 16- and 32-bit pixels in bursts"
+
+top n64_rdp
+target xc7
+
+source rtl/n64_rdp.v
+
+port clk in
+port rst_n in
+port reg_req in
+port reg_we in
+port reg_addr in 18
+port reg_wdata in 32
+port reg_ready out
+port reg_rdata out 32
+port irq out
+port dp_clear in
+port dp_req in
+port dp_we in
+port dp_addr in 3
+port dp_wdata in 32
+port dp_ready out
+port dp_rdata out 32
+port cmd_valid out
+port cmd_ready in
+port cmd_we out
+port cmd_addr out 22
+port cmd_len out 4
+port wr_valid out
+port wr_ready in
+port wr_data out 18
+port wr_be out 2
+port rd_valid in
+port rd_data in 18
+port rd_last in
+port busy out
