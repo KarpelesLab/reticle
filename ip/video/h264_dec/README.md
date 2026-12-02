@@ -308,6 +308,13 @@ measurement that means something.
   (`status[7]`, and the pictures are wrong)" and listed scaling matrices
   until 2 December 2026; explicit weights in P slices and scaling
   matrices are applied now.*
+- **A CAVLC B slice is no longer refused by the parser** (3 December
+  2026: `h264_parse` tokenises it, the first stage of B slices), and
+  nothing behind the parser decodes it: `status[7]`, and the decoder
+  stops at the first B picture. By hand, `b_cavlc_64x48` and
+  `b_cavlc_skip_64x48`: no frame out, `status` 0x80 — where the first
+  used to show four frames and stop with `status` 0x07. A CABAC B slice
+  is refused as before.
 - **Scaling lists past seq_parameter_set_id 3 or pic_parameter_set_id
   7**: refused, `status[0]` (`h264_parse`'s README, "Scaling matrices").
 - **Two slices of one picture with different PPSs**: `h264_recon` notes

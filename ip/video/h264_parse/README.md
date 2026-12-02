@@ -30,7 +30,9 @@ may change entropy coder from picture to picture. **Scaling matrices**
 are decoded too (since 2 December 2026): the lists of both parameter
 sets, and Table 7-2's fall-back rules applied at each picture, come out
 as `SCL` tokens — for sets with ids 0 to 3 (SPS) and 0 to 7 (PPS);
-*Scaling matrices* below says why only those.
+*Scaling matrices* below says why only those. **B slices with CAVLC**
+are tokenised too (since 3 December 2026; *B slices* below) — which is
+the parser's part and no more: nothing behind it decodes one yet.
 
 Under CABAC that is the whole of 9.3 for these slices: the context
 variables from SliceQPY and cabac_init_idc, mb_skip_flag, mb_type,
@@ -44,8 +46,8 @@ with one difference that the syntax makes: an 8x8 block is one category-7
 blocks of 16 (docs/h264-decoder.md §1.6).
 
 Reported with an `ERROR` token and the NAL unit dropped
-(docs/h264-decoder.md §1.8): B slices (with either coder: no stage after
-this one can use them yet), SP and SI slices, slice groups (FMO),
+(docs/h264-decoder.md §1.8): B slices with CABAC (with either coder,
+until 3 December 2026), SP and SI slices, slice groups (FMO),
 interlace, chroma other than 4:2:0, bit depth other than 8, lossless
 (`qpprime_y_zero_transform_bypass_flag`), a scaling matrix in a parameter
 set whose id is past those lists are kept for (every scaling matrix,
@@ -75,10 +77,11 @@ prediction, and everything after the residual.
 | scaling lists: every fall-back of Table 7-2 under both rules, the default-list flag, lists that end early, and a picture with none after pictures with some | `h264_parse_resolves_scaling_lists_as_the_model_does` | `craft_scl`, whole, against the model run there and then (needs `python3`): its 2 016 `SCL` tokens and everything else. Twelve one-line faults in the lists' storage and resolution were tried on it, and each fails it (*Scaling matrices*) |
 | a matrix in a parameter set with no room for lists is refused, `ERROR` 4 a slice and nothing else | `h264_parse_refuses_scaling_lists_it_has_no_room_for` | `craft_scl_far` (seq_parameter_set_id 5) |
 | the default lists in the RTL are the model's | `the_default_scaling_lists_are_what_the_generator_writes` | `rtl/h264_scl_rom.v` against `tools/gen_scl.py`; needs `python3` |
-| CABAC I and P slices are decoded and B slices refused, one `ERROR` code 4 each and nothing else | `h264_parse_decodes_cabac_and_refuses_b_slices` | `testdata/ip/h264/high_8x8_64x48.264` |
+| B slices with CAVLC: the header's list-1 fields, B_Skip, every B kind, ref_idx and mvd of both lists | `h264_parse_decodes_cavlc_b_slices_as_the_model_does` | `b_cavlc_64x48` and `b_cavlc_skip_64x48`, whole, against the model run there and then (needs `python3`); *B slices* says what no stream has |
+| CABAC I and P slices are decoded and CABAC B slices refused, one `ERROR` code 4 each and nothing else | `h264_parse_decodes_cabac_and_refuses_b_slices` | `testdata/ip/h264/high_8x8_64x48.264` |
 | three deliberate faults in `h264_cabac.v` each fail the model comparison | `a_wrong_cabac_context_or_sign_is_caught` | `h264_tokens_cabac_aq_64x48.txt` |
 | the generated tables are the generator's output, and the CABAC dumps the model's | `the_cabac_tables_are_what_the_generator_writes`, `the_cabac_token_dumps_are_what_the_model_writes` | need `python3`; skip, saying so, without it |
-| every stream of `testdata/ip/h264/` whole, against the model run there and then | `h264_parse_matches_the_model_on_whole_streams` (`#[ignore]`d: minutes) | run once on this RTL: 40 streams matched whole, 178 937 tokens, eleven of them CABAC (62 783 tokens); the six with B slices and the two with scaling matrices refused with code 4 and nothing else. And the 720p stream of *Throughput*, which is not committed: 178 770 tokens, matched |
+| every stream of `testdata/ip/h264/` whole, against the model run there and then | `h264_parse_matches_the_model_on_whole_streams` (`#[ignore]`d: minutes) | run on 3 December 2026 on this RTL: **58 streams matched whole, 249 584 tokens**, fifteen of them CABAC (80 788 tokens); the six with CABAC B slices and `craft_scl_far` refused with code 4 and nothing else. (*Before scaling matrices and CAVLC B slices: 40 streams matched, 178 937 tokens, the six with B slices and the two with scaling matrices refused.*) And the 720p stream of *Throughput*, which is not committed: 178 770 tokens, matched |
 
 **The truncation test found two faults** that every valid stream had
 missed, both in how a failure is left behind. A NAL unit that ended inside
@@ -226,6 +229,44 @@ macroblocks are a skip run. But it is the same reader of the same
 specification, so where both are wrong in the same way it agrees; it is not
 committed, and it is not the model. The model's dumps are the independent
 check, and until they land the claim is the ffmpeg one above.
+
+## B slices
+
+**CAVLC only, so far.** Written from 7.3.3 (the header), 7.3.5.1 and
+7.3.5.2 (mb_pred and sub_mb_pred) and Tables 7-14 and 7-18.
+
+- *The header*: direct_spatial_mv_pred_flag (`SLICE_DBLK[21]`),
+  num_ref_idx_l1_active_minus1 (`SLICE_REF[19:16]`), list 1's
+  modifications after list 0's (`RPLM[23]`), and a `pred_weight_table`
+  with weighted_bipred_idc 1, list 1's weights after list 0's
+  (`PWT[23]`).
+- *mb_type* to kinds 10 to 14 with each partition's lists in
+  `MB_TYPE[18:15]`, mb_skip_run to B_Skip macroblocks (kind 15), and
+  sub_mb_type raw in `SUB_MB_TYPE`.
+- *ref_idx and mvd*: one loop over (list, partition) for both, which
+  reads and emits only where the partition uses the list; a partition
+  that does not costs a cycle. A P macroblock is the same loop with
+  every partition on list 0 and no second pass, so its tokens and its
+  cycles are what they were.
+- *transform_size_8x8_flag* is asked for as 7.3.5 says for B: not with a
+  sub-macroblock smaller than 8x8, and with a direct one, or
+  B_Direct_16x16, only under direct_8x8_inference_flag.
+
+**Checked**: the tokens of `b_cavlc_64x48` and `b_cavlc_skip_64x48`,
+whole, against the model (14 500 tokens, 122 `REF_IDX` and 244 `MVD` of
+list 1, every kind from 10 to 15). **Not checked, because no stream has
+them** — libx264 writes none — and so written from the syntax alone:
+sub_mb_types 4 to 12, a `pred_weight_table` in a B slice,
+num_ref_idx_l1_active_minus1 above 0, and list-1 `RPLM`.
+
+**CABAC B slices are still refused** (`ERROR` 4): `h264_cabac` has
+neither their mb_type and sub_mb_type binarisations nor a second list
+in its neighbour line for mvd's ctxIdxInc. *CABAC*, "Where B slices
+go", says what is there.
+
+**Cost**, mapped as *Resources* is: 11 965 lookup tables for 11 732,
+2 686 flip-flops for 2 664, block RAM unchanged, depth 10. Routed:
+not measured when this was written.
 
 ## Scaling matrices
 
@@ -681,8 +722,8 @@ measures nothing else).
 
 ## Open
 
-- B slices, with either coder (the format has room, and *CABAC* above says
-  what its decoder lacks for them), interlace and MBAFF, 4:2:2 and 4:4:4,
+- B slices with CABAC (*CABAC* above says what its decoder lacks for
+  them; CAVLC ones are done, *B slices*), interlace and MBAFF, 4:2:2 and 4:4:4,
   high bit depth. (*This list ended "scaling matrices" until 2 December
   2026.*)
 - Scaling lists for a seq_parameter_set_id above 3 or a

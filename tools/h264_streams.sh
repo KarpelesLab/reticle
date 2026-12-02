@@ -188,6 +188,11 @@ enc b_spatial_64x48   "$(rot 64x48)"   8 "keyint=60:qp=26:bframes=2:b-adapt=0:b-
 enc b_temporal_64x48  "$(rot 64x48)"   8 "keyint=60:qp=26:bframes=2:b-adapt=0:b-pyramid=none:direct=temporal:weightb=0:partitions=all"
 enc b_pyramid_64x48   "$(rot4 64x48)" 10 "keyint=60:qp=26:bframes=3:b-adapt=0:b-pyramid=normal:direct=auto:weightb=1:partitions=all:ref=3"
 enc b_cavlc_64x48     "$(rot 64x48)"   8 "keyint=60:qp=26:bframes=2:b-adapt=0:cabac=0:direct=spatial:partitions=all"
+# B slices with CAVLC as h264_parse first took them: B_Skip runs,
+# B_Direct_16x16 and direct sub-macroblocks, which b_cavlc_64x48 has none
+# of, over three references, with list modification. Made with ffmpeg 9.0.1.
+enc b_cavlc_skip_64x48 "testsrc2=s=64x48:r=30,rotate=a=0.02*n:c=gray" 8 \
+    "keyint=60:qp=32:ref=3:direct=spatial:b-pyramid=none:bframes=2:b-adapt=0:cabac=0:partitions=all:weightb=1"
 enc weightp_64x48     "testsrc2=s=64x48:r=30,fade=t=in:st=0:d=0.3,rotate=a=0.03*n:c=gray" 8 \
     "keyint=60:qp=26:bframes=0:weightp=2"
 profile=high

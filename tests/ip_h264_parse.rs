@@ -1340,6 +1340,87 @@ fn h264_parse_refuses_scaling_lists_it_has_no_room_for() {
     }
 }
 
+/// What a token stream holds of B slices: macroblocks of kinds 10..15,
+/// the B sub_mb_types that occurred, and list-1 `REF_IDX` and `MVD`
+/// tokens.
+fn b_coverage(want: &[u32]) -> ([u32; 6], std::collections::BTreeSet<u32>, u32, u32) {
+    let mut kinds = [0u32; 6];
+    let mut subs = std::collections::BTreeSet::new();
+    let (mut l1_ref, mut l1_mvd) = (0, 0);
+    let mut b8 = false;
+    for t in want {
+        match t >> 24 {
+            0x11 => {
+                let k = (t >> 19 & 31) as usize;
+                b8 = k == 14;
+                if (10..16).contains(&k) {
+                    kinds[k - 10] += 1;
+                }
+            }
+            0x15 if b8 => {
+                for i in 0..4 {
+                    subs.insert(t >> (4 * i) & 15);
+                }
+            }
+            0x18 if t >> 23 & 1 == 1 => l1_ref += 1,
+            0x14 if t >> 23 & 1 == 1 => l1_mvd += 1,
+            _ => {}
+        }
+    }
+    (kinds, subs, l1_ref, l1_mvd)
+}
+
+/// B slices with CAVLC, whole, against the model run on each stream
+/// there and then (so this skips, saying so, where there is no python3):
+/// `b_cavlc_64x48`, eight pictures, five of them B, every 16x16, 16x8
+/// and 8x16 B type the encoder chose and B_8x8; and `b_cavlc_skip_64x48`,
+/// which adds B_Skip runs, B_Direct_16x16, direct sub-macroblocks, three
+/// references and list modification. The slice header's
+/// direct_spatial_mv_pred_flag and list-1 fields, ref_idx and mvd of
+/// both lists in the order of 7.3.5.1 and 7.3.5.2, and the residual
+/// behind them.
+///
+/// Would catch: a B mb_type or sub_mb_type mapped to the wrong kind or
+/// the wrong lists, a ref_idx or mvd read for a partition that does not
+/// use the list or in the wrong order, the list bit wrong in a token,
+/// and transform_size_8x8_flag asked for or not at the wrong times
+/// (which loses step with the bits, so everything after differs). Would
+/// not catch: a misreading of Tables 7-14 and 7-18 the model shares —
+/// its check is ffmpeg's pictures; anything of CABAC B slices, which the
+/// parser still refuses; **sub_mb_types 4 to 12** (B sub-macroblocks
+/// smaller than 8x8), which libx264 never writes and no stream here
+/// has; a `pred_weight_table` in a B slice (weighted_bipred_idc 1),
+/// which it never writes either; num_ref_idx_l1_active_minus1 above 0;
+/// and list-1 `RPLM`. Those four are written from the syntax and have
+/// never met a bit.
+#[test]
+fn h264_parse_decodes_cavlc_b_slices_as_the_model_does() {
+    let Some(py) = python() else { return };
+    let d = design("h264_parse");
+    let mut sim = compiled(&d);
+    let mut all = [0u32; 6];
+    for name in ["b_cavlc_64x48", "b_cavlc_skip_64x48"] {
+        let path = root().join(format!("testdata/ip/h264/{name}.264"));
+        let (stream, want) = parse_dump(&model_tokens(py, &path, None, None));
+        let r = run(&mut sim, &stream, 0, 1);
+        assert_tokens(name, &r.tokens, &want);
+        let (kinds, subs, l1_ref, l1_mvd) = b_coverage(&want);
+        println!(
+            "{name}: {} tokens; kinds 10..15 {kinds:?}; B sub_mb_types {subs:?}; \
+             {l1_ref} REF_IDX and {l1_mvd} MVD of list 1",
+            want.len()
+        );
+        assert!(l1_ref > 0 && l1_mvd > 0);
+        for (a, k) in all.iter_mut().zip(kinds) {
+            *a += k;
+        }
+    }
+    assert!(
+        all.iter().all(|&n| n > 0),
+        "a B kind never occurred: {all:?}"
+    );
+}
+
 /// The committed token-only dumps: (stream, frames). The same list as the
 /// `tokens` lines of `tools/h264_dumps.sh`, which regenerates them.
 const TOKENS: &[(&str, u32)] = &[
@@ -1359,8 +1440,13 @@ const TOKENS: &[(&str, u32)] = &[
 /// returns the token file's text.
 fn model_tokens(py: &str, stream: &Path, frames: Option<u32>, desc: Option<&str>) -> String {
     let name = stream.file_stem().expect("a name").to_string_lossy();
-    let scratch =
-        std::env::temp_dir().join(format!("reticle-h264-parse-{}-{name}", std::process::id()));
+    // One directory a call: two tests may dump the same stream at once.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let scratch = std::env::temp_dir().join(format!(
+        "reticle-h264-parse-{}-{call}-{name}",
+        std::process::id()
+    ));
     fs::create_dir_all(&scratch).expect("scratch directory");
     let mut cmd = Command::new(py);
     cmd.env("PYTHONDONTWRITEBYTECODE", "1")
@@ -1419,8 +1505,8 @@ fn the_cabac_token_dumps_are_what_the_model_writes() {
 }
 
 /// Every stream of `testdata/ip/h264/` (or of `RETICLE_H264_STREAMS`), in
-/// full, against the model run on it there and then. A stream with B
-/// slices, and `craft_scl_far`, must be refused with `ERROR` code 4 and
+/// full, against the model run on it there and then. A stream with
+/// CABAC B slices, and `craft_scl_far`, must be refused with `ERROR` code 4 and
 /// nothing worse; every other stream must match token for token.
 ///
 /// Ignored because it simulates every picture of fifty streams, which
@@ -1459,9 +1545,9 @@ fn h264_parse_matches_the_model_on_whole_streams() {
             .filter(|t| *t >> 24 == 0x7F)
             .copied()
             .collect();
-        if b || name == "craft_scl_far" {
-            // B slices, or scaling lists past the ids they are kept
-            // for: refused, and only refused.
+        if (b && is_cabac(&want)) || name == "craft_scl_far" {
+            // B slices with CABAC, or scaling lists past the ids they
+            // are kept for: refused, and only refused.
             assert!(!errors.is_empty(), "{name}: not refused");
             for e in &errors {
                 assert_eq!(e >> 16 & 0xFF, 4, "{name}: ERROR {e:08x}");

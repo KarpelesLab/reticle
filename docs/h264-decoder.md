@@ -329,7 +329,7 @@ Left to later stages:
 | 1 | unsupported SPS: chroma_format_idc ≠ 1, bit depth ≠ 8, frame_mbs_only_flag = 0, or a picture wider than the line buffer |
 | 2 | unsupported PPS: num_slice_groups_minus1 > 0 (FMO) |
 | 3 | a slice names a PPS or SPS that was never received |
-| 4 | unsupported slice: B, SP or SI; a scaling matrix in an SPS whose seq_parameter_set_id is above 3 or a PPS whose pic_parameter_set_id is above 7, which is as far as lists are kept; or a slice that names another PPS than its picture's first slice did when either has a matrix (the matrices are sent once a picture). *Until 2 December 2026: "B, SP or SI, or scaling matrices", every one* |
+| 4 | unsupported slice: a B slice with CABAC (a CAVLC one is tokenised since 3 December 2026), SP or SI; a scaling matrix in an SPS whose seq_parameter_set_id is above 3 or a PPS whose pic_parameter_set_id is above 7, which is as far as lists are kept; or a slice that names another PPS than its picture's first slice did when either has a matrix (the matrices are sent once a picture). *Until 2 December 2026: "B, SP or SI, or scaling matrices", every one* |
 | 5 | invalid syntax in slice data: no coeff_token matches, mb_type out of range, TotalCoeff + total_zeros too large, a run longer than the zeros left, a level out of range, a macroblock past the end of the picture; with CABAC, a ref_idx, mb_qp_delta, mvd or level whose binarisation runs past what the element can hold |
 | 6 | the slice NAL ended inside a macroblock; with CABAC, the arithmetic decoder needed a bit the NAL unit does not have |
 
@@ -357,7 +357,12 @@ carries one it never uses decodes cleanly.
 - **8x8 transform**: `I8_MODE`, `MB_CBP[8]` and category 7 exist now.
 - **B slices**: kinds 10..15, the list-1 bit of every list field, the
   partition prediction bits of `MB_TYPE`, `SUB_MB_TYPE`'s four bits per
-  sub-macroblock (B's go to 12), and `SLICE_DBLK[21]` are already in the format.
+  sub-macroblock (B's go to 12), and `SLICE_DBLK[21]` were in the format
+  from the start, and **`h264_parse` emits them for CAVLC B slices**
+  (3 December 2026) with no change to it. No stage behind the parser
+  decodes a B slice yet: `h264_dpb` raises `status[7]`, and the decoder
+  stops at the first B macroblock that needs a prediction nobody makes
+  (observed on `b_cavlc_64x48`: no frame out, `status` 0x80).
 - **4:2:2 and 4:4:4**, high bit depth: `SPS_POC` carries chroma_format_idc
   and the bit depths, QP fields are signed for QpBdOffset, categories 8..15
   are spare.
@@ -604,14 +609,15 @@ It is the golden reference of the hardware: the corpora in
 `testdata/ip/h264_*.txt` are its dumps. That is worth exactly as much as the
 model is right, so the model is held to ffmpeg, frame by frame:
 
-* **Checked:** every frame of every stream in `testdata/ip/h264/` (64
+* **Checked:** every frame of every stream in `testdata/ip/h264/` (65
   streams) decodes to the same bytes as ffmpeg's decoder: 6.1.1's for the
   first 42, 9.0.1's for the nine `i8_48x32_modes` and `high8_*` streams
   added for `h264_recon`'s High-profile tools and for the six added with
   the parser's CABAC, which that version also encoded, and for
   `craft_dup_list`, `craft_reorder`, `tall_32x1280` and `wide_720x32`, which were added
-  later, and for `cqm_p_64x48`, `craft_scl` and `craft_scl_far`, added
-  with the hardware's scaling matrices (9.0.1 reproduces the 6.1.1 digests of the two older crafted
+  later, for `cqm_p_64x48`, `craft_scl` and `craft_scl_far`, added
+  with the hardware's scaling matrices, and for `b_cavlc_skip_64x48`
+  (9.0.1 reproduces the 6.1.1 digests of the two older crafted
   streams it was tried on, `craft_mmco_poc0` and `craft_pcm`). The `.md5`
   beside each stream is the md5 of each cropped I420 frame ffmpeg wrote;
   `tests/h264_model.rs` runs the model on every stream and fails on any
@@ -700,6 +706,7 @@ would. What each covers (the full tally is
 | `b_spatial_64x48`, `b_temporal_64x48` | B slices, each direct mode, every B partition shape |
 | `b_pyramid_64x48` | B pyramid (reference B pictures), MMCO 1 written by x264, implicit weighted bi-prediction |
 | `b_cavlc_64x48` | B slices with CAVLC |
+| `b_cavlc_skip_64x48` | the same with what that one lacks: B_Skip runs, B_Direct_16x16, direct sub-macroblocks, three references, list modification |
 | `weightp_64x48` | explicit weighted P prediction (and the list modification x264 writes with it) |
 | `high_8x8_64x48`, `high_cavlc_64x48` | the 8x8 transform in inter macroblocks, CABAC and CAVLC |
 | `high_cqm_64x48`, `i8_cqm_128x96` | scaling matrices (the JVT defaults, sent in the PPS) |
