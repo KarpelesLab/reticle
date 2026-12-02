@@ -17,14 +17,24 @@ use std::cell::Cell;
 use super::fpu::{self, Fpu};
 
 /// What the processor reads and writes: the RTL's bus, without its
-/// handshake. An address is physical and a multiple of four.
+/// handshake. An address is physical.
 pub trait Bus {
-    /// A whole word.
+    /// A whole word: the one `pa` is in. The low two bits of `pa` are
+    /// the RTL's `bus_lo` — where in the word a byte or a halfword load
+    /// is, zero for everything else — and a memory ignores them; the
+    /// cartridge bus does not.
     fn read(&mut self, pa: u32) -> u32;
     /// A write of the lanes `be` enables; bit 3 enables bits 31:24, the
     /// byte at the lowest address. `data` is the whole word the processor
-    /// drives, which some devices take without looking at `be`.
+    /// drives, which some devices take without looking at `be`. `pa` is a
+    /// multiple of four.
     fn write(&mut self, pa: u32, data: u32, be: u8);
+    /// The same for the second half of a doubleword store, which the RTL
+    /// marks with `bus_size` 3 at an address with bit 2 set. To a memory
+    /// it is a write like any other; a device may take only the first.
+    fn write_second(&mut self, pa: u32, data: u32, be: u8) {
+        self.write(pa, data, be);
+    }
 }
 
 /// What one step did: the model's event, and what `dbg_*` shows on the
@@ -558,6 +568,15 @@ impl Cpu {
         let word = &mut self.dc_data[line * 4 + (pa as usize >> 2 & 3)];
         *word = (*word & !mask) | (data & mask);
         self.dc_tag[line] |= TAG_DIRTY;
+    }
+
+    /// The second half of a doubleword store.
+    fn wr2<B: Bus>(&mut self, bus: &mut B, pa: u32, data: u32, be: u8) {
+        if self.cache && self.xl.get().1 {
+            self.wr(bus, pa, data, be);
+        } else {
+            bus.write_second(pa, data, be);
+        }
     }
 
     /// The CACHE instruction: bits 17:16 say which cache, 20:18 what to do
@@ -1194,7 +1213,7 @@ impl Cpu {
                         let pa = self.translate(va, true)?;
                         let v = self.cp1.long(rt, fr);
                         self.wr(bus, pa, (v >> 32) as u32, 0xF);
-                        self.wr(bus, pa + 4, v as u32, 0xF);
+                        self.wr2(bus, pa + 4, v as u32, 0xF);
                     }
                 }
             }
@@ -1244,7 +1263,9 @@ impl Cpu {
                     return Err(Exc::addr(ADEL, va));
                 }
                 let pa = self.translate(va, false)?;
-                let word = u64::from(self.rd(bus, pa & !3));
+                // A byte or a halfword goes out with its low address
+                // bits, which the cartridge bus looks at.
+                let word = u64::from(self.rd(bus, if size < 4 { pa } else { pa & !3 }));
                 let mut v = word >> (8 * (4 - size - (va & 3))) & ((1u64 << (8 * size)) - 1);
                 if matches!(op, 32 | 33 | 35 | 48) {
                     let s = 64 - 8 * size;
@@ -1311,7 +1332,7 @@ impl Cpu {
                 let pa = self.translate(va, true)?;
                 if op != 60 || self.llbit {
                     self.wr(bus, pa, (b >> 32) as u32, 0xF);
-                    self.wr(bus, pa + 4, b as u32, 0xF);
+                    self.wr2(bus, pa + 4, b as u32, 0xF);
                 }
                 if op == 60 {
                     (dest, val) = (rt, u64::from(self.llbit));
@@ -1341,7 +1362,7 @@ impl Cpu {
                     self.wr(bus, pa, (v >> 32) as u32, (be >> 4) as u8);
                 }
                 if be & 0xF != 0 {
-                    self.wr(bus, pa + 4, v as u32, (be & 0xF) as u8);
+                    self.wr2(bus, pa + 4, v as u32, (be & 0xF) as u8);
                 }
             }
             47 => {

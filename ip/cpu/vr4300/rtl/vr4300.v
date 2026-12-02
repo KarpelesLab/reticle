@@ -117,6 +117,14 @@ module vr4300 #(
     // addresses after it: a hint, for a memory that can read or write a
     // run faster than word by word. Always zero without the caches.
     output wire [2:0]  bus_len,
+    // What the access is, for what is on the bus besides memory, which
+    // on the console looks at both: its size — 0 a byte, 1 a halfword,
+    // 2 a word, 3 a doubleword, which is two transfers, the second at
+    // an address with bit 2 set — and, of a byte or a halfword, the low
+    // two bits of its address, which `bus_addr` does not carry. A fetch,
+    // and a word of a cache line, is a word.
+    output wire [1:0]  bus_size,
+    output wire [1:0]  bus_lo,
     output wire [3:0]  bus_be,
     output wire [31:0] bus_wdata,
     input  wire        bus_ready,
@@ -1189,7 +1197,12 @@ module vr4300 #(
     wire [31:0] dc_q;
     wire [21:0] dt_q;       // valid, dirty, the frame
 
-    assign c_idle = (cs == C_IDLE);
+    // Without the caches the sequencer is said outright never to run, so
+    // that nothing of it is built.
+    assign c_idle = (CACHE == 0) | (cs == C_IDLE);
+    wire       seq    = ~c_idle;
+    wire       c_wbw  = seq & (cs == C_WBW);
+    wire       c_fst  = seq & (cs == C_FILL);
     wire [2:0] c_last = c_i ? 3'd7 : 3'd3;
     wire       c_end  = (c_cnt == c_last);
 
@@ -1277,29 +1290,28 @@ module vr4300 #(
             endcase
         end
     end
-    assign commit_cop = (cs == C_TAG) & c_cop;
+    assign commit_cop = ~c_idle & (cs == C_TAG) & c_cop;
 
     // The memories' addresses. A lookup: the instruction after this one
     // when this one is about to complete in the ordinary way, else the
     // one being fetched; and for data the address EXEC is adding up, else
     // the word wanted.
-    wire        seq     = ~c_idle;
     wire        plain   = retire & ~(commit_exec & (d_eret | nullify));
     // Written back, a line's next word is asked for as this one is taken.
-    wire [2:0]  c_nx    = ((cs == C_WBW) & bus_ready) ? c_cnt + 3'd1 : c_cnt;
+    wire [2:0]  c_nx    = (c_wbw & bus_ready) ? c_cnt + 3'd1 : c_cnt;
     wire [11:0] ic_ra   = seq               ? {c_idx, c_nx}
                         : (in_mem & m_cop)  ? {maddr[13:5], 3'd0}
                         : plain             ? npc[13:2] : fpc[13:2];
     wire [10:0] dc_ra   = seq     ? {c_idx, c_nx[1:0]}
                         : in_exec ? sum[12:2] : d_need;
-    wire        c_beat  = (cs == C_FILL) & bus_ready;
+    wire        c_beat  = c_fst & bus_ready;
     wire        ic_we   = c_beat & c_i;
-    wire        it_we   = (cs == C_TAG) & c_tagw & c_i;
+    wire        it_we   = seq & (cs == C_TAG) & c_tagw & c_i;
     wire [3:0]  s_be    = in_mem2 ? st_be8[3:0] : be_first;
     wire [3:0]  dc_we   = (c_beat & ~c_i) ? 4'b1111 : s_hit ? s_be : 4'b0000;
     wire [10:0] dc_wa   = seq ? {c_idx, c_cnt[1:0]} : d_need;
     wire [31:0] dc_wd   = seq ? bus_rdata : in_mem2 ? st_dw[31:0] : wd_first;
-    wire        dt_we   = ((cs == C_TAG) & c_tagw & ~c_i) | s_hit;
+    wire        dt_we   = (seq & (cs == C_TAG) & c_tagw & ~c_i) | s_hit;
     wire [8:0]  dt_wa   = seq ? c_idx : maddr[12:4];
     wire [21:0] dt_wd   = seq ? c_tag : {2'b11, x_pa[31:12]};
 
@@ -1344,12 +1356,11 @@ module vr4300 #(
     endgenerate
 
     // The bus: the core's own word, or a word of a line.
-    wire        c_wbw   = (cs == C_WBW);
     wire [31:0] c_home  = c_i ? {c_old, c_idx[6:0], c_cnt, 2'b00}
                               : {c_old, c_idx[7:0], c_cnt[1:0], 2'b00};
     wire [31:0] c_from  = c_i ? {c_pa[31:5], c_cnt, 2'b00}
                               : {c_pa[31:4], c_cnt[1:0], 2'b00};
-    assign bus_req   = seq ? (c_wbw | (cs == C_FILL)) : acc_bus;
+    assign bus_req   = seq ? (c_wbw | c_fst) : acc_bus;
     assign bus_fetch = in_fetch;
     assign bus_we    = seq ? c_wbw : ((in_mem | in_mem2) & m_store);
     assign bus_addr  = seq ? (c_wbw ? c_home : c_from)
@@ -1359,7 +1370,12 @@ module vr4300 #(
                      :            {x_pa[31:2], 2'b00};
     assign bus_be    = seq ? 4'b1111 : ~m_store ? 4'b1111 : in_mem2 ? st_be8[3:0] : be_first;
     assign bus_wdata = seq ? (c_i ? ic_q : dc_q) : in_mem2 ? st_dw[31:0] : wd_first;
-    assign bus_len   = (c_wbw | (cs == C_FILL)) ? (c_last - c_cnt) : 3'd0;
+    assign bus_len   = (c_wbw | c_fst) ? (c_last - c_cnt) : 3'd0;
+    wire   m_byte    = (op == 6'd32) | (op == 6'd36) | (op == 6'd40);
+    wire   a_small   = ~seq & ~in_fetch & (m_byte | m_half);
+    assign bus_size  = (seq | in_fetch) ? 2'd2
+                     : m_dword ? 2'd3 : m_half ? 2'd1 : m_byte ? 2'd0 : 2'd2;
+    assign bus_lo    = a_small ? maddr[1:0] : 2'd0;
 
     assign tlb_we   = commit_exec & (d_tlbwi | d_tlbwr);
     assign tlb_widx = d_tlbwr ? random[4:0] : index_i[4:0];

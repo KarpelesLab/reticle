@@ -29,6 +29,7 @@
 //! | `the_executor_runs_the_cache_corpus_as_the_model_does` | every case of `testdata/ip/vr4300_cache_corpus.txt`, on a processor with its caches, memory compared as the caches left it |
 //! | `the_committed_cache_corpus_is_what_the_model_writes` | that corpus is byte for byte what the model generates now |
 //! | `the_executor_runs_the_cache_vectors_the_model_generates_now` | 52 more random programs out of the caches, step by step |
+//! | `the_bus_carries_low_address_bits_and_which_half_of_a_doubleword` | a halfword load from the cartridge at an address ending in 2, and a doubleword store to SP memory, on a program built here |
 //! | `a_changed_program_does_not_match` | the comparison can fail: one bit of one instruction changed in each of five cases is noticed in all five |
 //! | `a_program_built_here_boots_prints_and_copies_by_dma` | with no ROM file at all: a cartridge image assembled in the test boots by the stub's path, prints through the IS-Viewer, copies by PI DMA, checks what it copied and prints its own verdict — and prints the other verdict when the data is wrong |
 //! | `the_rsp_runs_a_program_built_here` | with no ROM file: a vector add, a scalar loop and BREAK on the RSP, started and single-stepped through the SP registers |
@@ -167,7 +168,7 @@ struct Ram(HashMap<u32, u32>);
 
 impl Bus for Ram {
     fn read(&mut self, pa: u32) -> u32 {
-        self.0.get(&pa).copied().unwrap_or(0)
+        self.0.get(&(pa & !3)).copied().unwrap_or(0)
     }
 
     fn write(&mut self, pa: u32, data: u32, be: u8) {
@@ -780,6 +781,79 @@ fn a_program_built_here_boots_prints_and_copies_by_dma() {
     assert_eq!(m.text(), "boot\nFAIL\n");
 }
 
+/// The two things the bus says of an access that a memory has no use for
+/// and two devices have, with nothing fetched: the low bits of a small
+/// load's address, by which the cartridge bus answers a halfword load at
+/// an address ending in 2 with the halfword two bytes on, and which half
+/// of a doubleword store a transfer is, by which SP memory takes only the
+/// first. Both are n64-systemtest's (`cart: Read16`, `cart: Read8`,
+/// `spmem: SD`), which the pinned ROM holds when it is there; this is
+/// the same two rules on a program built here, so that they are held
+/// when it is not.
+///
+/// Catches: the processor not passing either to the bus, or the two
+/// devices not looking. Does not catch the rules being wrong — the
+/// values here are worked from the ROM's, not measured again — or what
+/// any other device does with half a doubleword, which nothing measures.
+#[test]
+fn the_bus_carries_low_address_bits_and_which_half_of_a_doubleword() {
+    let lhu = |rt, base, off| op_i(37, base, rt, off);
+    let lbu = |rt, base, off| op_i(36, base, rt, off);
+    let sd = |rt, base, off| op_i(63, base, rt, off);
+    let mut p = Program::default();
+    p.li(T0, 0xB000_0000 + BLOCK_AT);
+    p.put(&[
+        lhu(T1, T0, 0),
+        lhu(T2, T0, 2),
+        lhu(T3, T0, 4),
+        lbu(A0, T0, 3),
+        lw(A1, T0, 0),
+    ]);
+    // SP memory, then RDRAM, each with a word already where the second
+    // half would go.
+    p.li(V0, 0xABCD_EF98);
+    p.put(&[lui(16, 0xA400), lui(17, 0xA010)]);
+    p.li(18, 0x1122_3344);
+    p.put(&[sw(18, 16, 4), sw(18, 17, 4), sd(V0, 16, 0), sd(V0, 17, 0)]);
+    p.label("end");
+    p.branch(4, 0, 0, "end");
+    let code = p.finish();
+
+    let mut rom = vec![0u8; BLOCK_AT as usize + 12];
+    rom[8..12].copy_from_slice(&0x8000_1000u32.to_be_bytes());
+    for (i, w) in code.iter().enumerate() {
+        rom[0x1000 + 4 * i..0x1004 + 4 * i].copy_from_slice(&w.to_be_bytes());
+    }
+    let at = BLOCK_AT as usize;
+    rom[at..at + 12].copy_from_slice(&[
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x21, 0x43, 0x65, 0x87,
+    ]);
+
+    let mut m = Machine::new(&rom);
+    m.boot_direct();
+    for _ in 0..code.len() + 4 {
+        m.step();
+    }
+    let reg = |r: u32| m.cpu.gpr[r as usize];
+    assert_eq!(reg(T1), 0x0123, "a halfword at 0");
+    assert_eq!(reg(T2), 0x89AB, "a halfword at 2 is the one at 4");
+    assert_eq!(reg(T3), 0x89AB, "a halfword at 4");
+    assert_eq!(reg(A0), 0xAB, "a byte at 3 is the one at 5");
+    assert_eq!(reg(A1), 0x0123_4567, "a word is the word");
+    assert_eq!(
+        m.bus.spmem_word(0),
+        0xFFFF_FFFF,
+        "SP memory took the first half"
+    );
+    assert_eq!(m.bus.spmem_word(4), 0x1122_3344, "and not the second");
+    assert_eq!(m.bus.rdram_word(0x0010_0000), 0xFFFF_FFFF);
+    assert_eq!(
+        m.bus.rdram_word(0x0010_0004),
+        0xABCD_EF98,
+        "RDRAM takes both"
+    );
+}
+
 /// `Machine::frame_hash` is what an RTL scan-out will be compared with, so
 /// it must be of the frame the VI registers describe and of nothing else:
 /// 16-bit pixels, 320 wide, the height from `VI_V_START` and
@@ -955,7 +1029,7 @@ fn systemtest_rom() -> Option<(Vec<u8>, bool)> {
 /// Why a test of the ROM's may fail here: what its name starts with, and
 /// what the executor lacks. A failure that fits none of these is a
 /// failure of this test.
-const EXCUSED: [(&str, &str); 4] = [
+const EXCUSED: [(&str, &str); 3] = [
     (
         "RDP ",
         "there is no RDP: its command list is taken and not drawn",
@@ -968,20 +1042,12 @@ const EXCUSED: [(&str, &str); 4] = [
         "MI Repeat: ",
         "MI's repeat mode is stored and has no effect",
     ),
-    (
-        "cart: Read",
-        "a 16-bit cartridge read needs the address's low bits, which the bus does not carry",
-    ),
 ];
-
-/// One more, by its whole name: the bus cannot tell a doubleword store
-/// from two word stores, and SP memory takes only the first half of one.
-const EXCUSED_EXACT: [&str; 1] = ["spmem: SD"];
 
 /// What the pinned ROM says on this executor: tests run, tests failed.
 /// A change that makes more of them pass must lower the second number
 /// here, which is the point of pinning it.
-const PINNED_VERDICT: (u32, u32) = (3721, 18);
+const PINNED_VERDICT: (u32, u32) = (3721, 15);
 
 /// n64-systemtest, booted as a ROM through its own libdragon boot code
 /// (`Machine::boot_ipl3`), runs to its last line of text, and the verdict
@@ -1039,7 +1105,7 @@ fn n64_systemtest_runs_to_its_last_line() {
         &text[text.len().saturating_sub(2000)..]
     );
 
-    // "Finished in 6.15s. Base: Failed 18 of 3721 tests (99% success rate)"
+    // "Finished in 6.15s. Base: Failed 15 of 3721 tests (99% success rate)"
     let verdict = text
         .lines()
         .find(|l| l.starts_with("Finished in "))
@@ -1063,12 +1129,7 @@ fn n64_systemtest_runs_to_its_last_line() {
         let reason = EXCUSED
             .iter()
             .find(|(prefix, _)| name.starts_with(prefix))
-            .map(|&(_, why)| why)
-            .or_else(|| {
-                EXCUSED_EXACT
-                    .contains(&name)
-                    .then_some("a doubleword store is two word stores on the bus")
-            });
+            .map(|&(_, why)| why);
         match reason {
             Some(why) => *by_reason.entry(why).or_default() += 1,
             None => unexcused.push(line.to_owned()),

@@ -35,6 +35,7 @@
 //! | `the_caches_make_a_loop_faster` | a loop that is in the caches makes no bus transfer at all, counted |
 //! | `a_broken_core_does_not_pass` | five deliberate faults, each in a behaviour a named case exists for, are each caught by that case |
 //! | `instructions_take_the_clocks_the_header_says` | the clocks each kind of instruction takes, counted |
+//! | `the_bus_says_what_an_access_is` | `bus_size` and `bus_lo` for each kind of access, read off the bus |
 //! | `count_follows_count_tick_when_it_is_not_counting_steps` | with `COUNT_ON_STEP` clear, Count is the number of ticks and IP7 rises on the tick that reaches Compare |
 //! | `the_committed_corpus_is_what_the_model_writes` | the corpus is byte for byte what the model generates now |
 //! | `the_model_returns_what_consoles_returned` | the model's `selftest`: 762 values measured on hardware |
@@ -305,6 +306,8 @@ struct Core<'d> {
     bus_be: NetHandle,
     bus_wdata: NetHandle,
     bus_len: NetHandle,
+    bus_size: NetHandle,
+    bus_lo: NetHandle,
     bus_ready: NetHandle,
     bus_rdata: NetHandle,
     irq: NetHandle,
@@ -338,6 +341,9 @@ struct Core<'d> {
     run: Option<(u32, bool, u64)>,
     /// Transfers that were a word of such a run.
     in_runs: u64,
+    /// The last transfer completed: its address, whether it wrote, and
+    /// what `bus_size` and `bus_lo` said of it.
+    last: (u32, bool, u64, u64),
 }
 
 impl<'d> Core<'d> {
@@ -410,6 +416,8 @@ impl<'d> Core<'d> {
             bus_be: net("bus_be"),
             bus_wdata: net("bus_wdata"),
             bus_len: net("bus_len"),
+            bus_size: net("bus_size"),
+            bus_lo: net("bus_lo"),
             bus_ready: net("bus_ready"),
             bus_rdata: net("bus_rdata"),
             irq: net("irq"),
@@ -440,6 +448,7 @@ impl<'d> Core<'d> {
             transfers: 0,
             run: None,
             in_runs: 0,
+            last: (0, false, 0, 0),
         };
         core.set(core.count_tick, 1, 0);
         core.set(core.bus_ready, 1, 0);
@@ -528,6 +537,12 @@ impl<'d> Core<'d> {
                     self.in_runs += 1;
                 }
                 let writing = self.get(self.bus_we) == 1;
+                self.last = (
+                    addr,
+                    writing,
+                    self.get(self.bus_size),
+                    self.get(self.bus_lo),
+                );
                 self.run = (len != 0).then_some((addr + 4, writing, len.wrapping_sub(1)));
                 if self.get(self.bus_we) == 1 {
                     let be = self.get(self.bus_be);
@@ -1359,6 +1374,42 @@ fn instructions_take_the_clocks_the_header_says() {
             "{name} took {} clocks",
             core.clocks - before
         );
+    }
+}
+
+/// `bus_size` and `bus_lo`, which no memory needs and so no corpus sees:
+/// the size of each kind of access and the low address bits of the small
+/// ones, read off the bus as a program at the reset vector makes them.
+/// The console's RCP looks at both (`docs/n64.md` 3.1).
+///
+/// It would not catch either being wrong during a line fill or a
+/// write-back, where they are stated to be a word at 0 and nothing reads
+/// them.
+#[test]
+fn the_bus_says_what_an_access_is() {
+    // (the instruction, then of its last transfer: address, size, low bits)
+    let program: [(u32, u32, u64, u64, &str); 9] = [
+        (0x3C14_A000, 0x1FC0_0000, 2, 0, "LUI: the fetch"),
+        (0x3694_4000, 0x1FC0_0004, 2, 0, "ORI: the fetch"),
+        (0x8283_0007, 0x4004, 0, 3, "LB at 7"),
+        (0x9683_0006, 0x4004, 1, 2, "LHU at 6"),
+        (0x8E83_0004, 0x4004, 2, 0, "LW"),
+        (0xA283_0001, 0x4000, 0, 1, "SB at 1"),
+        (0xA683_0002, 0x4000, 1, 2, "SH at 2"),
+        (0x8A83_0002, 0x4000, 2, 0, "LWL at 2"),
+        (0xFE83_0008, 0x400C, 3, 0, "SD: its second half"),
+    ];
+    let mut image = BTreeMap::new();
+    for (i, (word, ..)) in program.iter().enumerate() {
+        image.insert(0x1FC0_0000 + 4 * u32::try_from(i).expect("fits"), *word);
+    }
+    for design in [core_design(), cache_design()] {
+        let mut core = Core::new(design, &image, Bus::Prompt);
+        for &(_, addr, size, lo, name) in &program {
+            assert!(!core.step().trap, "{name} trapped");
+            let (at, _, got_size, got_lo) = core.last;
+            assert_eq!((at, got_size, got_lo), (addr, size, lo), "{name}");
+        }
     }
 }
 

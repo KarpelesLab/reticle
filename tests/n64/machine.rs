@@ -360,7 +360,7 @@ impl Console {
         }
     }
 
-    fn cart_read(&mut self, pa: u32) -> u32 {
+    fn cart_read(&mut self, pa: u32, odd: bool) -> u32 {
         // The value last written to cartridge space is what the next read
         // returns, wherever it reads `[T: cart_memory/write.rs]`.
         if let Some((v, _)) = self.pi_latch.take() {
@@ -369,8 +369,13 @@ impl Console {
         if (0x13FF_0000..0x1400_0000).contains(&pa) {
             return self.isviewer[(pa >> 2 & 0x3FFF) as usize];
         }
+        // The cartridge is read from the address as the access gave it,
+        // down to bit 1, so a halfword load at an address ending in 2
+        // gets the 16 bits two bytes further on than it asked for, and a
+        // byte load there likewise `[T: cart_memory/mod.rs, "cart:
+        // Read16" and "cart: Read8"]`.
         if pa >= 0x1000_0000
-            && let Some(w) = self.rom_word(pa - 0x1000_0000)
+            && let Some(w) = self.rom_word(pa + if odd { 2 } else { 0 } - 0x1000_0000)
         {
             return w;
         }
@@ -656,7 +661,8 @@ impl rsp::Host for Console {
 }
 
 impl Bus for Console {
-    fn read(&mut self, pa: u32) -> u32 {
+    fn read(&mut self, given: u32) -> u32 {
+        let pa = given & !3;
         if let Some(&w) = self.rdram.get((pa >> 2) as usize) {
             return w;
         }
@@ -689,7 +695,7 @@ impl Bus for Console {
             0x046 => self.pi_read(pa),
             0x047 => self.ri[(pa >> 2 & 7) as usize],
             0x048 => self.si_read(pa),
-            0x050..=0x1FB => self.cart_read(pa),
+            0x050..=0x1FB => self.cart_read(pa, given & 2 != 0),
             0x1FC => {
                 let off = pa & 0xF_FFFF;
                 if (0x7C0..0x800).contains(&off) {
@@ -711,6 +717,17 @@ impl Bus for Console {
                 0
             }
         }
+    }
+
+    /// SP memory takes only the first half of a doubleword store `[T:
+    /// sp_memory/mod.rs, "spmem: SD"]`. That is all that test measures;
+    /// the other devices are left taking both halves, which nothing here
+    /// measures either way.
+    fn write_second(&mut self, pa: u32, data: u32, be: u8) {
+        if pa >> 20 == 0x040 && pa >> 16 & 0xF < 4 {
+            return;
+        }
+        self.write(pa, data, be);
     }
 
     fn write(&mut self, pa: u32, data: u32, be: u8) {
