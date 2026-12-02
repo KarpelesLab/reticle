@@ -1,12 +1,11 @@
-// snes_apu — the Super Nintendo's sound module, without its DSP.
+// snes_apu — the Super Nintendo's sound module.
 //
 // What it is
 //   The `spc700` processor, 64 KiB of RAM, three timers, the four ports
-//   the main processor talks through, and the 64-byte boot ROM slot. The
-//   DSP — the part that makes sound — is `sdsp`, which is not built yet:
-//   its two registers at $F2 and $F3 are here as an address latch and a
-//   data byte that reads zero, and the audio output is silence at the
-//   right rate. docs/snes.md §3.5 is the contract this is written to.
+//   the main processor talks through, the 64-byte boot ROM slot, and the
+//   DSP, `sdsp`, behind its two registers at $F2 and $F3 — **without its
+//   echo**, which `sdsp` does not have yet. docs/snes.md §3.5 is the
+//   contract this is written to.
 //
 // Where it comes from
 //   The SNESdev wiki's "S-SMP" page for the registers at $F0 to $FF,
@@ -27,12 +26,23 @@
 //   least one `aclk_en` interval by then. `README.md` has the constraint
 //   a board gives its timer and the arithmetic behind it.
 //
-//   `aclk_en` is one pulse per 2.048 MHz and the processor
-//   takes a cycle on every second one, 1.024 MHz. The RAM is read on
-//   every clock at the processor's address, which changes only at the
-//   end of a processor cycle, so the byte is ready whenever the next
-//   cycle ends — including with `aclk_en` held high, where a processor
-//   cycle is two clocks, which is how the tests run it.
+//   `aclk_en` is one pulse per 2.048 MHz and the processor takes a
+//   cycle on every second one, 1.024 MHz. **It must not be high in two
+//   clocks running**, and for the DSP it has to be a good deal slower
+//   than that: see below.
+//
+//   The one RAM is shared. The processor writes it in the clock that
+//   ends its cycle, and reads it in the clock of the `aclk_en` in the
+//   middle of its cycle, the byte being kept for it from the clock
+//   after. In every other clock the RAM is the DSP's: `sdsp` is held
+//   (`stall`) in the two clocks of each processor cycle that are not.
+//
+//   **The DSP needs clocks.** It works a sample out in a few hundred
+//   clocks — `ip/audio/sdsp/README.md` has the measured figure — and a
+//   sample is 64 `aclk_en`. At the console's rate, some 2 700 clocks a
+//   sample, that is nothing; with `aclk_en` every second clock, as most
+//   of this module's tests run it, the DSP cannot keep up, `dsp_overrun`
+//   goes high and the audio is wrong while everything else works.
 //
 // The memory map, as the processor sees it
 //   $0000-$00EF  RAM
@@ -43,7 +53,8 @@
 //                bit goes from 0 to 1 has its count and its output
 //                cleared. Reads zero. Reset: ROM mapped, timers off.
 //   $00F2        the DSP's register address, read and write
-//   $00F3        the DSP's register data: reads zero until there is one
+//   $00F3        the DSP's register at that address. Addresses $80 to
+//                $FF read the same registers and are not written
 //   $00F4-$00F7  the ports: a write is what the main processor reads at
 //                $2140-$2143; a read is what the main processor wrote
 //   $00F8-$00F9  RAM
@@ -75,7 +86,7 @@
 //   supplies its ROM; none is in this repository.
 //
 // What it does not do
-//   No DSP. No TEST register: its wait states, its RAM write protect and
+//   No echo. No TEST register: its wait states, its RAM write protect and
 //   its timer halt are not built. A port written by both sides in the
 //   same clock is simply two registers, each written by one side; the
 //   part's behaviour when a read and a write of a port coincide (the
@@ -86,7 +97,11 @@ module snes_apu #(
     // 0: the loader built in. 1: the file below.
     parameter IPL_FROM_FILE = 0,
     // 64 bytes for $readmemh, used only when IPL_FROM_FILE is 1.
-    parameter IPL_FILE      = "ipl.hex"
+    parameter IPL_FILE      = "ipl.hex",
+    // 1: with the DSP. 0: without it — $F3 reads zero and the audio
+    // output is silence at 32 kHz, the processor, the RAM, the timers
+    // and the ports being exactly what they are with it.
+    parameter DSP           = 1
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -100,16 +115,22 @@ module snes_apu #(
     input  wire        port_rd,   // unused: a read changes nothing
     input  wire        port_wr,
 
-    // Signed samples at 32 kHz. Silence until there is a DSP.
+    // Signed samples, one for every 32 processor cycles: 32 kHz.
     output wire        audio_valid,
     output wire [15:0] audio_l,
-    output wire [15:0] audio_r
+    output wire [15:0] audio_r,
+    // High, and it stays high, once the DSP has been asked for a sample
+    // before it finished the one before: `aclk_en` is too fast for it.
+    output wire        dsp_overrun
 );
     // -----------------------------------------------------------------
     // The processor, on every second audio clock.
     // -----------------------------------------------------------------
     reg  phase;
     wire cpu_ce = aclk_en & phase;
+    // The audio clock in the middle of a processor cycle: when the
+    // processor's read of the RAM and of the DSP is made.
+    wire cpu_mid = aclk_en & ~phase;
 
     wire [15:0] cpu_addr;
     wire [7:0]  cpu_dout;
@@ -137,11 +158,24 @@ module snes_apu #(
     // -----------------------------------------------------------------
     // 64 KiB of RAM. Every write lands here whatever else it does.
     // -----------------------------------------------------------------
+    wire [15:0] dsp_mem_addr;
+    wire        dsp_mem_rd;
+    wire [15:0] ram_addr = dsp_mem_rd ? dsp_mem_addr : cpu_addr;
+
     reg [7:0] ram [0:65535];
     reg [7:0] ram_q;
     always @(posedge clk) begin
         if (wr_now) ram[cpu_addr] <= cpu_dout;
-        ram_q <= ram[cpu_addr];
+        ram_q <= ram[ram_addr];
+    end
+
+    // The processor's byte: read at `cpu_mid`, out of the RAM the clock
+    // after, and kept here while the DSP uses the RAM.
+    reg       mid_q;
+    reg [7:0] cpu_ram_q;
+    always @(posedge clk) begin
+        mid_q <= cpu_mid;
+        if (mid_q) cpu_ram_q <= ram_q;
     end
 
     // -----------------------------------------------------------------
@@ -164,6 +198,7 @@ module snes_apu #(
     reg        rom_en;
     reg [2:0]  timer_en;
     reg [7:0]  dsp_addr;
+    wire [7:0] dsp_rdata;
     reg [31:0] from_cpu;   // what the main processor wrote, port 0 lowest
     reg [31:0] from_cpu_q; // and what the sound processor sees of it
     reg [31:0] to_cpu;     // what the sound processor wrote
@@ -258,12 +293,12 @@ module snes_apu #(
     // What the processor reads.
     // -----------------------------------------------------------------
     always @* begin
-        cpu_din = ram_q;
+        cpu_din = cpu_ram_q;
         if (io_page) begin
             case (io_reg)
                 4'h0, 4'h1: cpu_din = 8'h00;
                 4'h2: cpu_din = dsp_addr;
-                4'h3: cpu_din = 8'h00;
+                4'h3: cpu_din = dsp_rdata;
                 4'h4, 4'h5, 4'h6, 4'h7: cpu_din = from_cpu_q[{io_reg[1:0], 3'b000} +: 8];
                 4'hA, 4'hB, 4'hC: cpu_din = 8'h00;
                 4'hD: cpu_din = {4'h0, t0_out};
@@ -277,16 +312,41 @@ module snes_apu #(
     end
 
     // -----------------------------------------------------------------
-    // Audio: silence, one sample every 32 processor cycles.
+    // The DSP: one sample every 32 processor cycles.
     // -----------------------------------------------------------------
     reg [4:0] sample_div;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) sample_div <= 5'd0;
         else if (cpu_ce) sample_div <= sample_div + 5'd1;
     end
-    assign audio_valid = cpu_ce & (sample_div == 5'd31);
-    assign audio_l = 16'h0000;
-    assign audio_r = 16'h0000;
+    wire dsp_tick = cpu_ce & (sample_div == 5'd31);
+
+    wire dsp_sel = io_page & (io_reg == 4'h3);
+
+    generate
+        if (DSP != 0) begin : g_dsp
+            wire dsp_busy;
+            sdsp u_dsp (
+                .clk(clk), .rst_n(rst_n),
+                .tick(dsp_tick), .stall(aclk_en),
+                .mem_addr(dsp_mem_addr), .mem_rd(dsp_mem_rd), .mem_rdata(ram_q),
+                .reg_addr(dsp_addr[6:0]), .reg_wdata(cpu_dout),
+                .reg_wr(wr_now & dsp_sel & ~dsp_addr[7]),
+                .reg_rd(cpu_mid & cpu_rd & dsp_sel),
+                .reg_rdata(dsp_rdata),
+                .audio_valid(audio_valid), .audio_l(audio_l), .audio_r(audio_r),
+                .busy(dsp_busy), .overrun(dsp_overrun)
+            );
+        end else begin : g_no_dsp
+            assign dsp_mem_addr = 16'h0000;
+            assign dsp_mem_rd   = 1'b0;
+            assign dsp_rdata    = 8'h00;
+            assign audio_valid  = dsp_tick;
+            assign audio_l      = 16'h0000;
+            assign audio_r      = 16'h0000;
+            assign dsp_overrun  = 1'b0;
+        end
+    endgenerate
 endmodule
 
 // One timer: an eight-bit count that returns to zero at the target, and a

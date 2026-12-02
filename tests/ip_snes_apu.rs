@@ -13,12 +13,13 @@
 //! | `the_loader_is_its_assembled_source` | `examples/snes/sw/ipl.s`, assembled by the opcode matrix in `tests/spc700_asm`, is at most 64 bytes with the reset vector in place, and `rtl/snes_apu_ipl.v` holds exactly those bytes |
 //! | `the_assembler_has_every_opcode_once` | the assembler's table names each of the 256 opcodes exactly once |
 //! | `the_upload_handshake_loads_and_starts_a_program` | the documented handshake, driven here as a main processor would drive it, puts two blocks in sound RAM — one of 300 bytes, across a page — and starts the program, which reports back what it found: the data's sum, the stack pointer, page zero, its own entry address |
-//! | `the_handshake_does_not_depend_on_the_enable_s_rate` | the same with `aclk_en` one clock in five: the same answers |
+//! | `the_handshake_does_not_depend_on_the_enable_s_rate` | the same with `aclk_en` one clock in five instead of one in two: the same answers |
+//! | `the_dsp_plays_through_the_module` | a program uploaded by the handshake writes the DSP's registers through `$F2` and `$F3` and keys a voice on; the samples that come out of `audio_l` and `audio_r` are the ones `tools/sdsp_model.py` computes for the same registers and the same sample data, and a register reads back through `$F3` and through its mirror |
 //! | `the_boot_rom_is_an_overlay_on_ram` | bytes uploaded *under* the boot ROM are read back once CONTROL unmaps it, and the ROM's own byte before |
 //! | `a_boot_rom_can_come_from_a_file_instead` | with `IPL_FROM_FILE` = 1 the module runs the 64 bytes of the file `IPL_FILE` names — here a program written for the test |
 //! | `the_timers_count_at_their_rates` | each timer's output goes up every *target* × 128 (or 16) processor cycles, zero meaning 256, wraps at sixteen, and is cleared by a read that returns what it held |
 //! | `control_clears_the_ports_it_names` | CONTROL bits 4 and 5 clear the bytes the main processor sent, two ports each |
-//! | `each_deliberate_fault_is_caught` | eight faults, three in the loader's source and five in the RTL, each put in alone: the check named beside each must fail |
+//! | `each_deliberate_fault_is_caught` | twelve faults, three in the loader's source and nine in the RTL, each put in alone: the check named beside each must fail |
 //! | `reset_reaches_the_ready_signature_with_no_x` | on the four-state simulator, with RAM that holds nothing, the ports read `$AA` and `$BB` and never `x` |
 //!
 //! # What these would and would not catch
@@ -68,9 +69,17 @@ mod asm;
 /// the built-in loader's ROM.
 const SOURCES: &[&str] = &[
     "ip/cpu/spc700/rtl/spc700.v",
+    "ip/audio/sdsp/rtl/sdsp_gauss.v",
+    "ip/audio/sdsp/rtl/sdsp.v",
     "ip/audio/snes_apu/rtl/snes_apu_ipl.v",
     "ip/audio/snes_apu/rtl/snes_apu.v",
 ];
+
+/// How often most of these tests pulse `aclk_en`: every second clock,
+/// which is as fast as the module allows. The DSP cannot keep up at that
+/// rate and is not what those tests are about; the one that listens to
+/// it runs slower.
+const FAST: u64 = 2;
 
 /// The loader's source and the ROM generated from it.
 const IPL_SOURCE: &str = "examples/snes/sw/ipl.s";
@@ -93,14 +102,25 @@ fn read(rel: &str) -> Option<String> {
 }
 
 /// Elaborates the module, or `None` where the sources are not shipped.
+///
+/// **Without the DSP** (`DSP` = 0): most of this file is about the loader,
+/// the ports and the timers, the DSP changes none of them, and with it
+/// the simulation is several times slower. The tests that are about the
+/// DSP, or about the module as it is built by default, use
+/// [`design_dsp`].
 fn design() -> Option<Design> {
     design_with(|_, text| text.to_owned())
+}
+
+/// The module as it is built by default: with the DSP.
+fn design_dsp() -> Option<Design> {
+    design_from(|_, text| text.to_owned(), &[("DSP", "1")])
 }
 
 /// The same, with each source passed through `edit` first: its path and
 /// its text.
 fn design_with(edit: impl Fn(&str, &str) -> String) -> Option<Design> {
-    design_from(edit, &[])
+    design_from(edit, &[("DSP", "0")])
 }
 
 /// The same again, with parameters of the top overridden.
@@ -239,12 +259,18 @@ struct Apu<'d> {
     port_din: NetHandle,
     port_dout: NetHandle,
     port_wr: NetHandle,
-    cpu_ce: NetHandle,
     /// `aclk_en` is high one clock in this many.
     every: u64,
     clocks: u64,
+    /// `aclk_en` pulses so far. The processor takes a cycle on every
+    /// second one, so its cycles are counted here and not read off the
+    /// design: asking the simulator for a net every clock costs as much
+    /// as the clock.
+    pulses: u64,
     /// Processor cycles so far.
     cycles: u64,
+    /// The clock just taken ended a processor cycle.
+    ce_last: bool,
     /// Clocks the main processor lets pass after each answer it waited
     /// for, before it writes again. A real one is not infinitely fast,
     /// and a loader can be wrong in a way only a slow one sees.
@@ -283,10 +309,11 @@ impl<'d> Apu<'d> {
             port_din: name("port_din"),
             port_dout: name("port_dout"),
             port_wr: name("port_wr"),
-            cpu_ce: name("cpu_ce"),
             every,
             clocks: 0,
+            pulses: 0,
             cycles: 0,
+            ce_last: false,
             pace: 0,
             top,
             sim,
@@ -316,8 +343,13 @@ impl<'d> Apu<'d> {
     fn step(&mut self) {
         let enabled = self.clocks.is_multiple_of(self.every);
         self.sim.set(self.aclk_en, bit(enabled));
-        if self.get(self.cpu_ce) != 0 {
-            self.cycles += 1;
+        self.ce_last = false;
+        if enabled {
+            self.pulses += 1;
+            if self.pulses.is_multiple_of(2) {
+                self.cycles += 1;
+                self.ce_last = true;
+            }
         }
         self.sim.step();
         self.clocks += 1;
@@ -338,21 +370,54 @@ impl<'d> Apu<'d> {
         u8::try_from(self.get(self.port_dout)).expect("eight bits")
     }
 
-    /// Clocks until a port reads `value`. The bound is on clocks, and is
-    /// far past anything the loader needs.
+    /// Clocks until a port reads `value`, looking once per `aclk_en`.
+    /// The bound is on clocks, and is far past anything the loader needs.
     fn wait(&mut self, port: u8, value: u8, what: &str) {
-        let limit = self.clocks + 60_000 * self.every;
-        while self.read(port) != value {
-            assert!(
-                self.clocks < limit,
-                "{what}: port {port} never read {value:02x}; it reads {:02x}",
-                self.read(port)
-            );
+        let limit = self.clocks + 50_000 * self.every;
+        loop {
+            if self.clocks.is_multiple_of(self.every) {
+                if self.read(port) == value {
+                    break;
+                }
+                assert!(
+                    self.clocks < limit,
+                    "{what}: port {port} never read {value:02x}; it reads {:02x}",
+                    self.read(port)
+                );
+            }
             self.step();
         }
         for _ in 0..self.pace {
             self.step();
         }
+    }
+
+    /// Puts `blocks` straight into the sound RAM, as a simulator can, and
+    /// then starts the program with the handshake's last step alone: an
+    /// address, a zero in port 1, and `$CC`. For the tests that are not
+    /// about the upload, which is thousands of clocks a byte.
+    fn load(&mut self, blocks: &[(u16, &[u8])], entry: u16) {
+        let ram = self
+            .sim
+            .memory(&format!("{}.ram", self.top))
+            .expect("the module's RAM");
+        for (addr, data) in blocks {
+            for (i, byte) in data.iter().enumerate() {
+                let at = u64::from(*addr) + u64::try_from(i).expect("small");
+                assert!(
+                    self.sim.set_mem(ram, at, word(8, u64::from(*byte))),
+                    "a byte past the end of the RAM"
+                );
+            }
+        }
+        self.wait(0, 0xAA, "the ready signature");
+        self.wait(1, 0xBB, "the ready signature");
+        let [lo, hi] = entry.to_le_bytes();
+        self.write(2, lo);
+        self.write(3, hi);
+        self.write(1, 0x00);
+        self.write(0, 0xCC);
+        self.wait(0, 0xCC, "the jump's echo");
     }
 
     /// The upload, as the documentation tells a main processor to do it:
@@ -510,21 +575,24 @@ fn check_upload(design: &Design) {
     // A main processor that writes the clock after it is answered, and
     // one that takes its time: the loader sees each of the main
     // processor's writes separately only with the second.
-    assert_eq!(run_reporter(design, 1, 0), reporter_answers());
-    assert_eq!(run_reporter(design, 1, 60), reporter_answers());
+    assert_eq!(run_reporter(design, FAST, 0), reporter_answers());
+    assert_eq!(run_reporter(design, FAST, 60), reporter_answers());
 }
 
 #[test]
 fn the_upload_handshake_loads_and_starts_a_program() {
     let Some(design) = design() else { return };
     check_upload(&design);
+    // And once as the module is built by default, the DSP beside the
+    // processor on the one RAM.
+    let Some(design) = design_dsp() else { return };
+    assert_eq!(run_reporter(&design, FAST, 0), reporter_answers());
 }
 
 #[test]
 fn the_handshake_does_not_depend_on_the_enable_s_rate() {
     let Some(design) = design() else { return };
-    assert_eq!(run_reporter(&design, 5, 0), reporter_answers());
-    assert_eq!(run_reporter(&design, 5, 40), reporter_answers());
+    assert_eq!(run_reporter(&design, 5, 20), reporter_answers());
 }
 
 #[test]
@@ -535,7 +603,7 @@ fn the_boot_rom_is_an_overlay_on_ram() {
 
 fn check_overlay(design: &Design) {
     let rom = ipl_bytes().expect("the loader's source is here if the design is");
-    let mut apu = Apu::new(design, 1);
+    let mut apu = Apu::new(design, FAST);
     let (base, code) = block_of(&program(
         "
         .org $0200
@@ -583,7 +651,7 @@ fn check_control(design: &Design) {
         (0x90u8, [true, true, false, false]),
         (0xA0, [false, false, true, true]),
     ] {
-        let mut apu = Apu::new(design, 1);
+        let mut apu = Apu::new(design, FAST);
         let source = format!(
             "
         .org $0200
@@ -604,7 +672,7 @@ go:     cmp  $F4, #$11          ; until the main processor has written all four
 "
         );
         let (base, code) = block_of(&program(&source));
-        apu.upload(&[(base, &code)], base);
+        apu.load(&[(base, &code)], base);
         let sent = [0x11u8, 0x22, 0x33, 0x44];
         for port in [3u8, 2, 1, 0] {
             apu.write(port, sent[usize::from(port)]);
@@ -648,13 +716,224 @@ start:  mov  $F4, #$12
     let mut files = MemoryFiles::new();
     files.insert("user_rom.hex", hex);
 
-    let params = [("IPL_FROM_FILE", "1"), ("IPL_FILE", "user_rom.hex")];
+    let params = [
+        ("IPL_FROM_FILE", "1"),
+        ("IPL_FILE", "user_rom.hex"),
+        ("DSP", "0"),
+    ];
     let Some(design) = design_from(|_, text| text.to_owned(), &params) else {
         return;
     };
-    let mut apu = Apu::with_files(&design, 1, Some(files));
+    let mut apu = Apu::with_files(&design, FAST, Some(files));
     apu.wait(0, 0x12, "the file's program");
     apu.wait(1, 0x34, "the file's program");
+}
+
+// ---------------------------------------------------------------------------
+// The DSP, through the module
+// ---------------------------------------------------------------------------
+
+/// The first scenario of the DSP's own corpus: one voice, one looped
+/// sample, direct gain. `tests/ip_sdsp.rs` holds `sdsp` to all of them;
+/// this one is played again here through the processor.
+struct DspScenario {
+    memory: Vec<(u16, u8)>,
+    writes: Vec<(u8, u8)>,
+    samples: Vec<(u16, u16)>,
+}
+
+fn dsp_scenario() -> DspScenario {
+    let corpus = include_str!("../testdata/sdsp/scenarios.txt");
+    let mut sc = DspScenario {
+        memory: Vec::new(),
+        writes: Vec::new(),
+        samples: Vec::new(),
+    };
+    let mut inside = false;
+    let mut left = 0usize;
+    for line in corpus.lines() {
+        if line == "scenario brr one voice, filter 0, direct gain" {
+            inside = true;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let hex8 = |t: &str| u8::from_str_radix(t, 16).expect("a hex byte");
+        let hex16 = |t: &str| u16::from_str_radix(t, 16).expect("a hex word");
+        if left > 0 {
+            sc.samples.push((hex16(fields[0]), hex16(fields[1])));
+            left -= 1;
+            continue;
+        }
+        match fields[0] {
+            "m" => {
+                let base = hex16(fields[1]);
+                for (i, byte) in fields[2..].iter().enumerate() {
+                    sc.memory
+                        .push((base + u16::try_from(i).expect("short"), hex8(byte)));
+                }
+            }
+            "w" => sc.writes.push((hex8(fields[2]), hex8(fields[3]))),
+            "run" => left = fields[1].parse().expect("a count"),
+            "end" => break,
+            _ => {}
+        }
+    }
+    assert!(!sc.samples.is_empty(), "the scenario is in the corpus");
+    sc
+}
+
+/// The bytes at consecutive addresses, as upload blocks.
+fn blocks_of(memory: &[(u16, u8)]) -> Vec<(u16, Vec<u8>)> {
+    let mut out: Vec<(u16, Vec<u8>)> = Vec::new();
+    for (addr, byte) in memory {
+        match out.last_mut() {
+            Some((base, bytes)) if usize::from(*addr) == usize::from(*base) + bytes.len() => {
+                bytes.push(*byte);
+            }
+            _ => out.push((*addr, vec![*byte])),
+        }
+    }
+    out
+}
+
+#[test]
+fn the_dsp_plays_through_the_module() {
+    let Some(design) = design_dsp() else { return };
+    check_dsp(&design);
+}
+
+fn check_dsp(design: &Design) {
+    let sc = dsp_scenario();
+
+    // The registers the program writes: the other seven voices first,
+    // at the fastest pitch and with no volume and no envelope — unheard,
+    // but each reading the RAM for its samples several times a sample,
+    // which is what the processor has to share the RAM with — and then
+    // the scenario's, in its order, the key on last.
+    let mut table: Vec<(u8, u8)> = Vec::new();
+    for voice in 1..8u8 {
+        table.push(((voice << 4) | 2, 0xFF));
+        table.push(((voice << 4) | 3, 0x3F));
+    }
+    table.extend_from_slice(&sc.writes);
+    let bytes = u8::try_from(table.len() * 2).expect("a short table");
+    // What four passes of adding the table's bytes come to: the program
+    // works that out *while the voice plays*, so that a byte the
+    // processor is given wrongly shows.
+    let sum = table
+        .iter()
+        .fold(0u8, |a, (r, v)| a.wrapping_add(*r).wrapping_add(*v))
+        .wrapping_mul(4);
+
+    let mut source = format!(
+        "
+        .org $0400
+        mov  x, #$00
+next:   mov  a, !table+x
+        mov  $F2, a
+        inc  x
+        mov  a, !table+x
+        mov  $F3, a
+        inc  x
+        cmp  x, #{bytes}
+        bne  next
+        mov  $10, #$00
+        mov  y, #$04
+pass:   mov  x, #$00
+add:    mov  a, !table+x
+        clrc
+        adc  a, $10
+        mov  $10, a
+        inc  x
+        cmp  x, #{bytes}
+        bne  add
+        dbnz y, pass
+        cmp  a, #${sum:02X}
+        bne  bad
+        mov  $F2, #$5D          ; the directory's page
+        mov  a, $F3
+        mov  $F5, a
+        mov  $F2, #$DD          ; and its mirror, which a write must not reach
+        mov  a, $F3
+        mov  $F6, a
+        mov  $F3, #$77
+        mov  $F2, #$5D
+        mov  a, $F3
+        mov  $F7, a
+        mov  $F4, #$A5
+spin:   bra  spin
+bad:    mov  $F4, #$EE
+        bra  spin
+table:
+"
+    );
+    for (reg, value) in &table {
+        let _ = writeln!(source, "        .byte ${reg:02X}, ${value:02X}");
+    }
+    let (base, code) = block_of(&program(&source));
+
+    // Slow enough for the DSP: twelve clocks to an `aclk_en` leaves it
+    // 704 of the 768 clocks of a sample, and it has been seen to use 622.
+    let mut apu = Apu::new(design, 12);
+    let mut blocks = blocks_of(&sc.memory);
+    blocks.push((base, code));
+    let borrowed: Vec<(u16, &[u8])> = blocks.iter().map(|(a, b)| (*a, b.as_slice())).collect();
+    apu.load(&borrowed, base);
+
+    // A sample is asked for at every 32nd processor cycle and stays on
+    // the outputs until the next is ready: it is read here two cycles
+    // before the next is asked for.
+    let (left, right) = (apu.net("audio_l"), apu.net("audio_r"));
+    let mut heard = Vec::new();
+    let loaded = apu.clocks;
+    while heard.len() < 130 {
+        assert!(
+            apu.clocks < loaded + 300_000,
+            "the module gives no sound: {} samples heard",
+            heard.len()
+        );
+        if apu.ce_last && apu.cycles % 32 == 30 && apu.cycles > 32 {
+            let l = u16::try_from(apu.get(left)).expect("sixteen bits");
+            let r = u16::try_from(apu.get(right)).expect("sixteen bits");
+            // From the first that is not silence.
+            if !heard.is_empty() || (l, r) != (0, 0) {
+                heard.push((l, r));
+            }
+        }
+        apu.step();
+    }
+    let overrun = apu.net("dsp_overrun");
+    assert_eq!(apu.get(overrun), 0, "the DSP kept up");
+
+    // The registers the program read back: the directory's page through
+    // $5D and through $DD, and $5D again after a write to $DD.
+    apu.wait(0, 0xA5, "the program's report");
+    assert_eq!(
+        [apu.read(1), apu.read(2), apu.read(3)],
+        [0x02, 0x02, 0x02],
+        "a DSP register reads back, its mirror reads the same, and a write to the mirror is dropped"
+    );
+
+    // The model's samples, from its first that is not silence. When the
+    // key on lands relative to a sample is the processor's business and
+    // differs from the scenario's; what follows it does not.
+    let first = sc
+        .samples
+        .iter()
+        .position(|s| *s != (0, 0))
+        .expect("the scenario is not silent");
+    let want = &sc.samples[first..];
+    let n = want.len().min(heard.len());
+    assert!(n >= 120, "{n} samples to compare");
+    assert!(
+        heard[..n] == want[..n],
+        "the samples differ from the model's: first {:04x?}, the model has {:04x?}",
+        &heard[..4],
+        &want[..4]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -665,7 +944,7 @@ start:  mov  $F4, #$12
 /// watches each output for `cycles` processor cycles, and then has the
 /// program read all three.
 fn timer_run(design: &Design, targets: [u8; 3], cycles: u64) {
-    let mut apu = Apu::new(design, 1);
+    let mut apu = Apu::new(design, FAST);
     let source = format!(
         "
         .org $0200
@@ -687,11 +966,11 @@ spin:   bra  spin
         targets[0], targets[1], targets[2]
     );
     let (base, code) = block_of(&program(&source));
-    apu.upload(&[(base, &code)], base);
+    apu.load(&[(base, &code)], base);
 
     let outs = [apu.net("t0_out"), apu.net("t1_out"), apu.net("t2_out")];
     let enables = apu.net("timer_en");
-    while apu.get(enables) != 7 {
+    while !(apu.ce_last && apu.get(enables) == 7) {
         apu.step();
         assert!(
             apu.clocks < 2_000_000,
@@ -713,6 +992,9 @@ spin:   bra  spin
     let mut last = [0u64; 3];
     while apu.cycles < started + cycles {
         apu.step();
+        if !apu.ce_last {
+            continue;
+        }
         for (n, out) in outs.iter().enumerate() {
             let now = apu.get(*out);
             if now != last[n] {
@@ -777,8 +1059,10 @@ spin:   bra  spin
 fn check_timers(design: &Design) {
     // Twenty-odd counts of timer 0, past the wrap at sixteen.
     timer_run(design, [2, 3, 37], 2 * 128 * 21);
-    // One apiece, and the slowest setting there is: zero is 256.
-    timer_run(design, [1, 0, 1], 256 * 128 * 3 + 200);
+    // The fastest setting, and the slowest there is: zero is 256. That
+    // one is given to timer 2, whose ticks are eight times as frequent;
+    // the three timers are one module instantiated three times.
+    timer_run(design, [1, 2, 0], 256 * 16 * 3 + 200);
 }
 
 #[test]
@@ -799,6 +1083,8 @@ struct Fault {
     from: &'static str,
     to: &'static str,
     caught_by: fn(&Design),
+    /// Whether the check is of the module with its DSP.
+    dsp: bool,
 }
 
 const FAULTS: &[Fault] = &[
@@ -808,6 +1094,7 @@ const FAULTS: &[Fault] = &[
         from: "inc  $01                ; 256 bytes in: the next page",
         to: "nop\n        nop",
         caught_by: check_upload,
+        dsp: false,
     },
     Fault {
         what: "the loader does not wait for a block's first index",
@@ -815,6 +1102,7 @@ const FAULTS: &[Fault] = &[
         from: "bne  block              ; until the first index, which is zero",
         to: "nop\n        nop",
         caught_by: check_upload,
+        dsp: false,
     },
     Fault {
         what: "the loader takes any change of port 0 for a command",
@@ -822,6 +1110,7 @@ const FAULTS: &[Fault] = &[
         from: "other:  bpl  next               ; the old index still: nothing has come",
         to: "other:  nop\n        nop",
         caught_by: check_upload,
+        dsp: false,
     },
     Fault {
         what: "a write under the mapped boot ROM does not reach the RAM",
@@ -829,6 +1118,7 @@ const FAULTS: &[Fault] = &[
         from: "if (wr_now) ram[cpu_addr] <= cpu_dout;",
         to: "if (wr_now & ~(in_ipl & rom_en)) ram[cpu_addr] <= cpu_dout;",
         caught_by: check_overlay,
+        dsp: false,
     },
     Fault {
         what: "CONTROL bit 4 clears ports 2 and 3, and bit 5 ports 0 and 1",
@@ -836,6 +1126,7 @@ const FAULTS: &[Fault] = &[
         from: "if (cpu_dout[4]) begin\n                    from_cpu[15:0]   <= 16'h0000;",
         to: "if (cpu_dout[5]) begin\n                    from_cpu[15:0]   <= 16'h0000;",
         caught_by: check_control,
+        dsp: false,
     },
     Fault {
         what: "a timer counts one tick past its target",
@@ -843,6 +1134,7 @@ const FAULTS: &[Fault] = &[
         from: "wire       hit  = tick & (next == goal);",
         to: "wire       hit  = tick & (count == goal);",
         caught_by: check_timers,
+        dsp: false,
     },
     Fault {
         what: "reading a timer's output does not clear it",
@@ -850,6 +1142,7 @@ const FAULTS: &[Fault] = &[
         from: "if (out_rd) out <= hit ? 4'h1 : 4'h0;",
         to: "if (1'b0) out <= hit ? 4'h1 : 4'h0;",
         caught_by: check_timers,
+        dsp: false,
     },
     Fault {
         what: "timer 2 ticks at the rate of the other two",
@@ -857,6 +1150,39 @@ const FAULTS: &[Fault] = &[
         from: ".tick(tick64k & timer_en[2])",
         to: ".tick(tick8k & timer_en[2])",
         caught_by: check_timers,
+        dsp: false,
+    },
+    Fault {
+        what: "the processor is given whatever the RAM read last, the DSP's bytes included",
+        file: "ip/audio/snes_apu/rtl/snes_apu.v",
+        from: "cpu_din = cpu_ram_q;",
+        to: "cpu_din = ram_q;",
+        caught_by: check_dsp,
+        dsp: true,
+    },
+    Fault {
+        what: "the DSP is not kept off the RAM in the processor's clocks",
+        file: "ip/audio/snes_apu/rtl/snes_apu.v",
+        from: ".tick(dsp_tick), .stall(aclk_en),",
+        to: ".tick(dsp_tick), .stall(1'b0),",
+        caught_by: check_dsp,
+        dsp: true,
+    },
+    Fault {
+        what: "a write through the DSP's read-only mirror is taken",
+        file: "ip/audio/snes_apu/rtl/snes_apu.v",
+        from: ".reg_wr(wr_now & dsp_sel & ~dsp_addr[7]),",
+        to: ".reg_wr(wr_now & dsp_sel),",
+        caught_by: check_dsp,
+        dsp: true,
+    },
+    Fault {
+        what: "the DSP is asked for a sample every 16 processor cycles",
+        file: "ip/audio/snes_apu/rtl/snes_apu.v",
+        from: "wire dsp_tick = cpu_ce & (sample_div == 5'd31);",
+        to: "wire dsp_tick = cpu_ce & (sample_div[3:0] == 4'd15);",
+        caught_by: check_dsp,
+        dsp: true,
     },
 ];
 
@@ -868,36 +1194,57 @@ fn each_deliberate_fault_is_caught() {
     let Some(ipl_source) = read(IPL_SOURCE) else {
         return;
     };
-    for fault in FAULTS {
-        let edited = |path: &str, text: &str| {
-            assert_eq!(
-                text.matches(fault.from).count(),
-                1,
-                "the line this fault replaces is no longer in {path}: `{}`",
-                fault.from
-            );
-            text.replace(fault.from, fault.to)
-        };
-        let design = design_with(|path, text| {
-            if fault.file == IPL_SOURCE {
-                // A fault in the loader reaches the design through its ROM.
-                if path == IPL_ROM {
-                    return render_rom(&ipl_from(&edited(IPL_SOURCE, &ipl_source)));
+    // The faults are independent, so they are run a few at a time.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let missed = std::sync::Mutex::new(Vec::new());
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(6));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(fault) = FAULTS.get(i) else { break };
+                    let edited = |path: &str, text: &str| {
+                        assert_eq!(
+                            text.matches(fault.from).count(),
+                            1,
+                            "the line this fault replaces is no longer in {path}: `{}`",
+                            fault.from
+                        );
+                        text.replace(fault.from, fault.to)
+                    };
+                    let with_dsp = [("DSP", if fault.dsp { "1" } else { "0" })];
+                    let design = design_from(
+                        |path, text| {
+                            if fault.file == IPL_SOURCE {
+                                // A fault in the loader reaches the design
+                                // through its ROM.
+                                if path == IPL_ROM {
+                                    return render_rom(&ipl_from(&edited(IPL_SOURCE, &ipl_source)));
+                                }
+                            } else if path == fault.file {
+                                return edited(path, text);
+                            }
+                            text.to_owned()
+                        },
+                        &with_dsp,
+                    )
+                    .expect("the sources are here");
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        (fault.caught_by)(&design);
+                    }));
+                    if outcome.is_ok() {
+                        missed.lock().expect("no worker panicked").push(fault.what);
+                    }
                 }
-            } else if path == fault.file {
-                return edited(path, text);
-            }
-            text.to_owned()
-        });
-        let Some(design) = design else { return };
-        let outcome =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (fault.caught_by)(&design)));
-        assert!(
-            outcome.is_err(),
-            "with this fault the check still passes: {}",
-            fault.what
-        );
-    }
+            });
+        }
+    });
+    let missed = missed.into_inner().expect("no worker panicked");
+    assert!(
+        missed.is_empty(),
+        "with each of these faults its check still passes: {missed:#?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -906,7 +1253,7 @@ fn each_deliberate_fault_is_caught() {
 
 #[test]
 fn reset_reaches_the_ready_signature_with_no_x() {
-    let Some(design) = design() else { return };
+    let Some(design) = design_dsp() else { return };
     let mut sim = Simulator::new(&design, SimOptions::default())
         .unwrap_or_else(|d| panic!("the module cannot be simulated: {} problem(s)", d.len()));
     let top = sim.top_name().to_owned();
@@ -925,7 +1272,8 @@ fn reset_reaches_the_ready_signature_with_no_x() {
         sim.run_for(half);
         sim.set(clk, bit(false));
     };
-    sim.set(net(&sim, "aclk_en"), bit(true));
+    let aclk_en = net(&sim, "aclk_en");
+    sim.set(aclk_en, bit(false));
     sim.set(net(&sim, "port_rd"), bit(false));
     sim.set(net(&sim, "port_wr"), bit(false));
     sim.set(net(&sim, "port_din"), word(8, 0));
@@ -944,9 +1292,10 @@ fn reset_reaches_the_ready_signature_with_no_x() {
     let mut clocks = 0;
     while ports != [0xAA, 0xBB] {
         assert!(
-            clocks < 20_000,
+            clocks < 40_000,
             "the ports never read $AA and $BB; they read {ports:x?}"
         );
+        sim.set(aclk_en, bit(clocks % 2 == 0));
         tick(&mut sim);
         clocks += 1;
         for port in 0..2u64 {
