@@ -1987,6 +1987,57 @@ grown.
   135". The part's figure is the same estimate, exact when the region
   has one of every sort of tile that holds the kind.
 
+**A region's edge can cut a site from its wires, and did (2026-12-03).**
+The N64 console's harness (28 000 lookup tables) was given a region grown
+to 33,26 to 147,197. It placed for twenty minutes and then routed 0 of
+41 760 signals: "no path exists from the driver of ... to
+`$lut45432.I1[0]`". Grid column 33 is a logic column whose interconnect
+is column 32. The region loaded the column's 1 320 lookup-table sites,
+2 640 flip-flops and 330 carry chains with not one wire to any of them,
+and the placer used them. A region is a rectangle and the fabric is not
+made of rectangles: a logic column's interconnect is beside it on one
+side, and a block RAM or DSP tile is five rows tall with an interface
+column between it and its interconnect. The box drawn round a design's
+pins could always fall the same way, and by luck had not been caught at
+it; growing the box evenly found the luck's end.
+
+A tile whose interconnect is not all inside the region now has its logic
+sites taken out of use before anything is counted or placed
+(`XrayDatabase::cut_tiles`, `xray::close_cut_sites`). What a tile's
+interconnect is comes from `tileconn.json`: the `INT_L` and `INT_R` tiles
+its wires join, directly or through an `*INT_INTERFACE*` tile. The sites
+stay in the graph under a kind no cell has, so nothing numbered by them
+moves, and the count the region is grown by is of sites that can be
+used. It applies to a `--region` on the command line as well. Pads, clock
+buffers and PLLs are left alone: the region reaches their columns on
+purpose and in part.
+
+*Checked:* on a region cut three ways (a logic column, two rows into a
+block RAM and a DSP tile, and a DSP column short of its interconnect) a
+walk of the graph from every pin, which knows nothing of tile types,
+finds lookup tables with all eight pins wired to nothing as loaded, and
+after the closing every lookup table and flip-flop left with every pin
+wired and every block RAM and DSP block with as few unwired pins as the
+best of its kind; the whole die has no cut tile. That is in the gate.
+
+*Run:* the N64 harness of `feat/n64-board` (`004eaef8`, built from a copy
+of that branch, `--place-effort 1`, one seed), with no `--region`. The
+same region is chosen, 33,26 to 147,197, and now 41 760 of 41 760 signals
+route, at 15.53 ns of 16; 1 840 355 set bits decode with none unexplained
+and no tile without a segbits file, and the arcs are exactly the
+router's. 7 743 G instructions, 4.46 GB peak footprint. That build was
+made before the clock-row change below and before `tileconn.json` was
+cached; it was not made again after them.
+
+The three small designs' bitstreams are unchanged (blink, the
+counter, `h264_dpb`): none of them had a cell on a cut site.
+
+*And an explicit `--region` that covers part of a clock region without
+its clock row* placed everything and routed nothing, the same class. For
+a clocked design the rows are now added to it, and the build says so.
+Nothing was run that shows this one, beyond the tests that pass a
+`--region` still passing.
+
 **The whole 100T as a graph**, printed by
 `tests/fpga_xray_fgg484.rs::the_whole_xc7a100t_loads_under_the_default_limit`
 (`#[ignore]`d): 11 356 049 nodes, 54 568 878 pips kept of the 77.0 million

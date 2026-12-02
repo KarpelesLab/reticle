@@ -682,3 +682,123 @@ fn the_whole_decoder_routes_with_no_region_named() {
     let (done, of) = routed.split_once(" of ").unwrap();
     assert_eq!(done, of, "{routed}");
 }
+
+/// How many nodes a few pips from `start` reach, forwards or backwards, up
+/// to a few dozen: an independent reading of whether a pin is wired to
+/// anything, which knows nothing of tile types or of `tileconn.json`.
+fn reach(graph: &reticle::fpga::arch::RoutingGraph, start: u32, forward: bool) -> usize {
+    let mut seen = std::collections::HashSet::from([start]);
+    let mut frontier = vec![start];
+    for _ in 0..6 {
+        let mut next = Vec::new();
+        for node in frontier {
+            let pips = if forward {
+                graph.outgoing(node)
+            } else {
+                graph.incoming(node)
+            };
+            for pip in pips {
+                let pip = graph.pip(*pip);
+                let to = if forward { pip.to } else { pip.from };
+                if seen.insert(to) {
+                    next.push(to);
+                }
+            }
+        }
+        frontier = next;
+        if seen.len() > 64 {
+            break;
+        }
+    }
+    seen.len()
+}
+
+/// Per site kind, how many pins of each site reach next to nothing either
+/// way, as (the least of any site, the most, how many sites).
+fn stranded_pins(
+    graph: &reticle::fpga::arch::RoutingGraph,
+) -> BTreeMap<String, (usize, usize, usize)> {
+    let mut out: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+    for site in &graph.sites {
+        if !matches!(site.kind.as_str(), "lut" | "ff" | "bram36" | "dsp") {
+            continue;
+        }
+        let stranded = site
+            .pins
+            .iter()
+            .filter(|(_, n)| reach(graph, *n, true) < 8 && reach(graph, *n, false) < 8)
+            .count();
+        let entry = out.entry(site.kind.clone()).or_insert((usize::MAX, 0, 0));
+        *entry = (entry.0.min(stranded), entry.1.max(stranded), entry.2 + 1);
+    }
+    out
+}
+
+/// **A site whose interconnect the region's edge leaves outside is taken out
+/// of use, and what is left is all wired.** A region that begins at grid
+/// column 33, a logic column whose interconnect is column 32, at row 29,
+/// two rows into a block RAM and a DSP tile, and ends at column 120, one
+/// past a DSP column whose interconnect is two further on.
+///
+/// The N64 console's build (2026-12-03) was given a region that began at
+/// column 33: it placed for twenty minutes and then routed 0 of 41 760
+/// signals, "no path exists from the driver of ... to `$lut45432.I1[0]`".
+///
+/// As loaded, the region has lookup tables every pin of which reaches
+/// nothing, which is the defect, shown without the fix. With the cut tiles
+/// closed, every lookup table and flip-flop left has every pin wired, and
+/// every block RAM and DSP block left has as few unwired pins as the best of
+/// its kind (a DSP block's cascade pins reach nothing in any region). The
+/// whole die has no cut tile at all, so a design that loads it loses nothing.
+///
+/// Would catch: the closing gone or not reaching a kind; a rule that misses
+/// a column's interconnect on either side, or a tall tile's rows; a rule so
+/// wide that it closes sites of the whole die. The reading of what is wired
+/// is a walk of the graph and shares nothing with the rule it checks. Would
+/// not catch a site wired to interconnect that is itself cut off further
+/// out (a region one tile wide), nor a clock that cannot reach a register,
+/// which is another check's.
+#[test]
+fn a_site_cut_off_from_its_interconnect_is_closed() {
+    let Some(root) = chipdb() else { return };
+    let db = XrayDatabase::open(&DiskFiles, &root, DEVICE, &XrayOptions::new()).unwrap();
+    let region = GridRegion::new(33, 29, 120, 99);
+    let mut graph = db
+        .load(&DiskFiles, &XrayOptions::new().with_region(region))
+        .unwrap()
+        .arch
+        .build_graph();
+    let before = stranded_pins(&graph);
+    eprintln!("as loaded: {before:?}");
+    assert!(
+        before["lut"].1 >= 6,
+        "no lookup table is cut off: {before:?}"
+    );
+    assert!(before["bram36"].1 > before["bram36"].0, "{before:?}");
+    assert!(before["dsp"].1 > before["dsp"].0, "{before:?}");
+
+    let cut = db.cut_tiles(&DiskFiles, region).unwrap();
+    let closed = reticle::fpga::xray::close_cut_sites(&mut graph, &cut);
+    let after = stranded_pins(&graph);
+    eprintln!(
+        "{} tile(s) cut, {closed} site(s) closed: {after:?}",
+        cut.len()
+    );
+    assert!(closed > 0);
+    assert_eq!((after["lut"].0, after["lut"].1), (0, 0), "{after:?}");
+    assert_eq!((after["ff"].0, after["ff"].1), (0, 0), "{after:?}");
+    for kind in ["bram36", "dsp"] {
+        assert_eq!(after[kind].0, before[kind].0, "{kind}: {after:?}");
+        assert_eq!(after[kind].1, after[kind].0, "{kind}: {after:?}");
+        assert!(
+            after[kind].2 > 0 && after[kind].2 < before[kind].2,
+            "{kind}"
+        );
+    }
+    // Most of the region is untouched: one column of logic, one of DSP
+    // blocks and a row of tall tiles.
+    assert!(after["lut"].2 * 10 > before["lut"].2 * 9, "{after:?}");
+
+    let die = db.whole_die(&DiskFiles).unwrap();
+    assert!(db.cut_tiles(&DiskFiles, die).unwrap().is_empty());
+}

@@ -393,6 +393,39 @@ pub const DEFAULT_MAX_PIPS: usize = 200_000_000;
 /// see [`sites_wanted`].
 pub const ROOMY_KINDS: [&str; 3] = ["carry", "ff", "lut"];
 
+/// What a site's kind is made when its tile's interconnect is outside the
+/// loaded region ([`XrayDatabase::cut_tiles`], [`close_cut_sites`]): a kind no
+/// cell has, so that nothing is placed there.
+pub const CUT_SITE: &str = "cut";
+
+/// Takes every logic site of the tiles `cut` out of use, by making its kind
+/// [`CUT_SITE`], and returns how many: the slices' sites, the block RAMs' and
+/// the DSP blocks', whose every signal comes and goes by the interconnect
+/// beside them. Their place in [`RoutingGraph::sites`](super::arch::RoutingGraph)
+/// is kept, so that nothing numbered by it moves.
+///
+/// A pad, a clock buffer or a PLL in such a tile is left as it is: their
+/// wires are the clock network's and the IO column's, which the region is
+/// grown to on purpose and only in part.
+pub fn close_cut_sites(graph: &mut super::arch::RoutingGraph, cut: &HashSet<(u32, u32)>) -> usize {
+    let logic = |kind: &str| {
+        matches!(
+            kind,
+            "lut" | "ff" | "latch" | "carry" | "mux7" | "mux8" | "site" | "dsp" | "bram" | "bram36"
+        ) || kind.starts_with("lutram")
+            || kind.starts_with("fifo")
+            || kind.starts_with("srl")
+    };
+    let mut closed = 0;
+    for site in &mut graph.sites {
+        if cut.contains(&site.tile) && logic(&site.kind) {
+            CUT_SITE.clone_into(&mut site.kind);
+            closed += 1;
+        }
+    }
+    closed
+}
+
 /// The most of a loaded region's slice sites a design is let fill before the
 /// region is grown, as a fraction: three quarters.
 pub const REGION_FILL: (usize, usize) = (3, 4);
@@ -978,6 +1011,9 @@ pub struct XrayDatabase {
     device: String,
     /// The tile grid last parsed: see [`XrayDatabase::tiles_shared`].
     tile_cache: TileCache,
+    /// `tileconn.json` parsed, likewise: the loader reads it for every load
+    /// and [`XrayDatabase::cut_tiles`] for every region, and it is 12 MB.
+    conn_cache: ConnCache,
 }
 
 /// The last `tilegrid.json` an [`XrayDatabase`] parsed, with its text.
@@ -1003,6 +1039,41 @@ impl TileCache {
         }
     }
 }
+
+/// [`TileCache`], for `tileconn.json`.
+#[derive(Debug, Default)]
+struct ConnCache(Mutex<Option<(String, Arc<Vec<parse::TileConn>>)>>);
+
+impl ConnCache {
+    /// The joins parsed from `text`, if `text` is what was parsed last.
+    fn get(&self, text: &str) -> Option<Arc<Vec<parse::TileConn>>> {
+        let held = self.0.lock().ok()?;
+        held.as_ref()
+            .filter(|(parsed, _)| parsed == text)
+            .map(|(_, conn)| Arc::clone(conn))
+    }
+
+    /// Files `conn` as what `text` parses to.
+    fn put(&self, text: String, conn: Arc<Vec<parse::TileConn>>) {
+        if let Ok(mut held) = self.0.lock() {
+            *held = Some((text, conn));
+        }
+    }
+}
+
+impl Clone for ConnCache {
+    fn clone(&self) -> Self {
+        ConnCache::default()
+    }
+}
+
+impl PartialEq for ConnCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ConnCache {}
 
 impl Clone for TileCache {
     fn clone(&self) -> Self {
@@ -1097,6 +1168,7 @@ impl XrayDatabase {
             fabric,
             device: device.to_owned(),
             tile_cache: TileCache::default(),
+            conn_cache: ConnCache::default(),
         })
     }
 
@@ -1435,7 +1507,7 @@ impl XrayDatabase {
             .map(|t| t.tile_type.as_str())
             .collect();
         let mut join_edges: HashMap<&str, usize> = HashMap::new();
-        for c in &conn {
+        for c in conn.iter() {
             if in_region_types.contains(c.types.1.as_str()) {
                 *join_edges.entry(c.types.0.as_str()).or_default() += c.pairs.len() * 2;
             }
@@ -2358,6 +2430,95 @@ impl XrayDatabase {
         Ok(out)
     }
 
+    /// The tiles of `region` whose way to the interconnect is not all inside
+    /// it: a tile is given every interconnect tile (`INT_L`, `INT_R`) its
+    /// wires join, directly or through an interface tile
+    /// (`*INT_INTERFACE*`), by `tileconn.json`, and is cut when one of those
+    /// that the die has lies outside.
+    ///
+    /// A region is a rectangle and the fabric is not made of rectangles: a
+    /// logic column's interconnect is the column beside it, on one side, and
+    /// a block RAM's or a DSP block's is five rows of an interface column and
+    /// the interconnect past that. A region whose edge falls between the two
+    /// loads the sites and not the wires, and a cell placed on one has no
+    /// route at all. The N64 console did that (2026-12-03): the region grown
+    /// for it began at column 33, a logic column whose interconnect is
+    /// column 32, 1 320 lookup-table sites with no wire to anywhere, and the
+    /// build placed for twenty minutes and then routed 0 of 41 760 signals.
+    /// The box drawn round a design's pins could always do the same, and by
+    /// luck had not.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`XrayDatabase::tiles`], and of reading `tileconn.json`.
+    pub fn cut_tiles(
+        &self,
+        files: &dyn FileProvider,
+        region: GridRegion,
+    ) -> Result<HashSet<(u32, u32)>, XrayError> {
+        let shared_tiles = self.tiles_shared(files)?;
+        let tiles: &[XrayTile] = &shared_tiles;
+        let conn = self.tileconn(files)?;
+        let at: HashMap<(u32, u32), &XrayTile> =
+            tiles.iter().map(|t| ((t.grid_x, t.grid_y), t)).collect();
+        // Each tile type's joins, both ways: where the other tile is, and
+        // what it is.
+        let mut joins: HashMap<&str, Vec<(i32, i32, &str)>> = HashMap::new();
+        for c in conn.iter() {
+            let (a, b) = (c.types.0.as_str(), c.types.1.as_str());
+            joins.entry(a).or_default().push((c.delta.0, c.delta.1, b));
+            joins
+                .entry(b)
+                .or_default()
+                .push((-c.delta.0, -c.delta.1, a));
+        }
+        for list in joins.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        let interconnect = |kind: &str| matches!(kind, "INT_L" | "INT_R");
+        let interface = |kind: &str| kind.contains("INT_INTERFACE");
+        let mut cut = HashSet::new();
+        for tile in tiles {
+            if tile.sites.is_empty()
+                || !region.contains(tile.grid_x, tile.grid_y)
+                || interconnect(&tile.tile_type)
+                || interface(&tile.tile_type)
+            {
+                continue;
+            }
+            let mut seen: HashSet<(u32, u32)> = HashSet::from([(tile.grid_x, tile.grid_y)]);
+            let mut walk = vec![*at.get(&(tile.grid_x, tile.grid_y)).unwrap_or(&tile)];
+            'tile: while let Some(from) = walk.pop() {
+                for (dx, dy, kind) in joins.get(from.tile_type.as_str()).map_or(&[][..], |j| j) {
+                    if !interconnect(kind) && !interface(kind) {
+                        continue;
+                    }
+                    let (Some(x), Some(y)) = (
+                        from.grid_x.checked_add_signed(*dx),
+                        from.grid_y.checked_add_signed(*dy),
+                    ) else {
+                        continue;
+                    };
+                    let Some(other) = at.get(&(x, y)).filter(|t| t.tile_type == *kind) else {
+                        continue;
+                    };
+                    if !seen.insert((x, y)) {
+                        continue;
+                    }
+                    if !region.contains(x, y) {
+                        cut.insert((tile.grid_x, tile.grid_y));
+                        break 'tile;
+                    }
+                    if interface(kind) {
+                        walk.push(other);
+                    }
+                }
+            }
+        }
+        Ok(cut)
+    }
+
     /// The whole die as a region: every position `tilegrid.json` names.
     ///
     /// # Errors
@@ -2712,14 +2873,19 @@ impl XrayDatabase {
     }
 
     /// `tileconn.json`, as (tile type, tile type, delta, wire pairs).
-    fn tileconn(&self, files: &dyn FileProvider) -> Result<Vec<parse::TileConn>, XrayError> {
+    fn tileconn(&self, files: &dyn FileProvider) -> Result<Arc<Vec<parse::TileConn>>, XrayError> {
         let path = format!("{}/{}/tileconn.json", self.root, self.fabric_dir());
         let text = self.read(files, &path, "the tile-to-tile wire joins")?;
+        if let Some(conn) = self.conn_cache.get(&text) {
+            return Ok(conn);
+        }
         let json = Json::parse(&text).map_err(|e| XrayError::Malformed {
             path: path.clone(),
             message: e.to_string(),
         })?;
-        parse::tileconn(&json, &path)
+        let conn = Arc::new(parse::tileconn(&json, &path)?);
+        self.conn_cache.put(text, Arc::clone(&conn));
+        Ok(conn)
     }
 
     /// The package pin to site map, in the architecture's own site

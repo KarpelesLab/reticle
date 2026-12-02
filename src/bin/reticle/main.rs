@@ -4525,6 +4525,25 @@ fn write_xc7_bitstream(
                 rows.y1 + 3,
             ));
         }
+    } else if let Some(region) = options.region
+        && needs_global_buffer(design, top, device)
+    {
+        // A region given on the command line is taken as it is but for
+        // this: a clock region it covers a part of is no use without its
+        // clock row, since nothing placed in those rows can be clocked from
+        // the network, and a build so cut placed everything and then routed
+        // nothing. The rows are added, and said.
+        let rows = db
+            .region_with_clock_rows(&files, region)
+            .map_err(|e| e.to_string())?;
+        if rows != region {
+            eprintln!(
+                "note: `--region` {},{} to {},{} covers part of a clock region without its \
+                 clock row; loading {},{} to {},{}, which has it",
+                region.x0, region.y0, region.x1, region.y1, rows.x0, rows.y0, rows.x1, rows.y1
+            );
+            options.region = Some(rows);
+        }
     }
 
     // The region is where the loader looks, and a design may be larger than
@@ -4561,7 +4580,14 @@ fn write_xc7_bitstream(
         let packing =
             reticle::fpga::xray::legalise_carries_with(&mut design, top, device, &carry_options)?;
         laps.lap("legalise the carries");
-        let graph = fabric.arch.build_graph();
+        let mut graph = fabric.arch.build_graph();
+        // A site whose interconnect the region's edge left outside is one no
+        // signal can reach or leave: it is taken out of use before anything
+        // is counted or placed. See `XrayDatabase::cut_tiles`.
+        if let Some(region) = options.region {
+            let cut = db.cut_tiles(&files, region).map_err(|e| e.to_string())?;
+            reticle::fpga::xray::close_cut_sites(&mut graph, &cut);
+        }
         laps.lap("build the graph");
         // Two functions of five inputs or fewer between them share a lookup
         // table, as `--pair-tables` says: by default only two that share two
