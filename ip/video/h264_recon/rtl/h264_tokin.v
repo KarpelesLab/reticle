@@ -527,18 +527,26 @@ module h264_tokin #(
                             : a_m1;
     wire [32:0] q_m0 = b_m0;
     wire [32:0] q_m1 = b_m1;
+    // A difference of -3 to 3: 0 to 3 has every bit above the low two
+    // clear, -3 to -1 has them all set and the low two not both clear.
+    // Read off the difference, with no absolute value in between.
+    function within3;
+        input [14:0] d;
+        begin
+            within3 = (d[14:2] == 13'd0) || (d[14:2] == 13'h1FFF && d[1:0] != 2'd0);
+        end
+    endfunction
+
     // The same picture (or neither a vector), and the vectors less than
     // four quarter samples apart both ways.
     function near;
         input [32:0] a;
         input [32:0] b;
-        reg [14:0] dx, dy, ax, ay;
+        reg [14:0] dx, dy;
         begin
             dx = {a[13], a[13:0]} - {b[13], b[13:0]};
             dy = {a[27], a[27:14]} - {b[27], b[27:14]};
-            ax = dx[14] ? (~dx + 15'd1) : dx;
-            ay = dy[14] ? (~dy + 15'd1) : dy;
-            near = (a[32:28] == b[32:28]) && (ax < 15'd4) && (ay < 15'd4);
+            near = (a[32:28] == b[32:28]) && within3(dx) && within3(dy);
         end
     endfunction
     wire        s_same = (near(p_m0, q_m0) && near(p_m1, q_m1)) ||
