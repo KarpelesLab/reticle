@@ -106,7 +106,7 @@ the interpolation in front of it is reading.
 
 **Weights** (8.4.2.3.2, added 2 December 2026). A slice's `PWT_DENOM` and
 `PWT` tokens fill a table of {weight, offset} by {refIdxL0, component} —
-48 entries of 16 bits in distributed RAM, a sent-bit each, and the two
+48 entries of 16 bits in a 64-word distributed RAM, a sent-bit each, and the two
 logWDs. Three stages behind the filters do the arithmetic on the four
 samples of a row at once: p × w as two halves (p times the weight's low
 four bits and p times its high four, each four shifted copies of p

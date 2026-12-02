@@ -373,7 +373,8 @@ write port each so that they map to RAM and not to 832 flip-flops.
 
 Of the whole, `h264_recon` is some 24 000 LUTs, `h264_parse` 7 800,
 `h264_inter` 5 100, `h264_mvpred` 2 400 (their own READMEs), and
-`h264_dpb` 2 800.
+`h264_dpb` 2 800. (Figures of the first table's date; `h264_inter` alone
+is 6 000 with the weights.)
 
 **The whole decoder needs more of the die than the flow loads by
 default.** Placed with four pins, the flow loads the fabric around those
