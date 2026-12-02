@@ -162,8 +162,9 @@ length it cannot be far wrong. For anything else nothing says.
   `PGS` only decides when the open-bus address is renewed. A transfer
   takes as long as the device behind the port and the SDRAM take. A
   megabyte through `examples/n64`'s cartridge, which reads its SDRAM a
-  word at a time, is some millions of clocks; a console's megabyte is a
-  different number for different reasons.
+  word at a time, is 8.8 million clocks (that example's
+  `the_stub_copies_a_megabyte`), 0.14 s at 62.5 MHz; a console's
+  megabyte is a different number for different reasons.
 * **RDRAM above 8 MiB.** `PI_DRAM_ADDR` is 24 bits and the console's
   memory port is 8 MiB: a DMA to an address with bit 23 set writes
   nothing and reads zeros.

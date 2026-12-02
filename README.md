@@ -259,6 +259,15 @@ typed at:
   a frame buffer computed from the documentation, and a second one reads a
   whole 640 x 480 frame back off the VGA pins with the palette truncated to
   the board's four bits a channel.
+- [`examples/n64`](examples/n64) — the first part of a Nintendo 64
+  compatible console: [`ip/cpu/vr4300`](ip/cpu/vr4300) running from
+  RDRAM that is [`ip/memory/n64_rdram`](ip/memory/n64_rdram) on an SDRAM,
+  with [`ip/bus/n64_mi`](ip/bus/n64_mi) and
+  [`ip/bus/n64_pi`](ip/bus/n64_pi). It boots a cartridge image through a
+  boot stub written for the example and prints what the program writes
+  to its debug port; **there is no picture, sound or controller yet**,
+  and no game, boot ROM or cartridge boot code of anybody else's.
+  [`docs/n64.md`](docs/n64.md) is the plan it is step 3 of.
 
 ### Somebody else's VHDL
 
