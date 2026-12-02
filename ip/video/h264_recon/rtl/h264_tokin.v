@@ -213,13 +213,25 @@ module h264_tokin #(
     reg [5:0]  qp;
     reg        t8x8;
     reg [15:0] nz;                  // luma4x4BlkIdx with TotalCoeff > 0
-    reg [13:0] mvx [0:15];          // list 0
-    reg [13:0] mvy [0:15];
-    reg [4:0]  mref [0:15];         // the picture, or 16 for no vector
-    reg [13:0] mvx1 [0:15];         // list 1
-    reg [13:0] mvy1 [0:15];
-    reg [4:0]  mref1 [0:15];
-    localparam [4:0] NOREF = 5'd16;
+    // The macroblock's vectors, {picture, mvy, mvx} by luma4x4BlkIdx for
+    // each list: two distributed RAMs written as the vertical `MV` of a
+    // block arrives (the horizontal one waits in `mvx_h`), and a bit a
+    // block saying the list has a vector there. They were flip-flops,
+    // 528 a list behind sixteen-way multiplexers, until 3 December 2026;
+    // nothing reads two blocks of a list but the two sides of an edge,
+    // which are the two read ports.
+    reg [32:0] m0 [0:15];
+    reg [32:0] m1 [0:15];
+    reg [15:0] has0, has1;
+    reg [13:0] mvx_h;
+    localparam [4:0]  NOREF = 5'd16;
+    localparam [32:0] NOVEC = {NOREF, 28'd0};
+    wire        mv_we = tok_valid && tok_ready && (tag == T_MV) && data[18];
+    wire [32:0] mv_wd = {data[17:13], data[12], data[12:0], mvx_h};
+    always @(posedge clk) begin
+        if (mv_we && !data[23]) m0[data[22:19]] <= mv_wd;
+        if (mv_we &&  data[23]) m1[data[22:19]] <= mv_wd;
+    end
 
     // The block whose levels are arriving.
     reg        blk_open;
@@ -498,15 +510,23 @@ module h264_tokin #(
     wire        cur_intra = (kind != K_INT);
     wire        p_intra = s_mb ? (sv ? l_intra : row_intra[mb_x]) : cur_intra;
     wire        p_nz    = s_mb ? (sv ? l_nz[sk] : t_info_q[sk]) : nz[p_blk];
+    // The two read ports: the edge's two sides, or when the macroblock
+    // is handed on its bottom row (a) and its right column (b).
+    wire [3:0]  rd_a = (st == S_DESC) ? blk_at(step[1:0], 2'd3) : p_blk;
+    wire [3:0]  rd_b = (st == S_DESC) ? blk_at(2'd3, step[1:0]) : q_blk;
+    wire [32:0] a_m0 = has0[rd_a] ? m0[rd_a] : NOVEC;
+    wire [32:0] a_m1 = has1[rd_a] ? m1[rd_a] : NOVEC;
+    wire [32:0] b_m0 = has0[rd_b] ? m0[rd_b] : NOVEC;
+    wire [32:0] b_m1 = has1[rd_b] ? m1[rd_b] : NOVEC;
     // Each side's {ref, mvy, mvx} in list 0 and in list 1.
     wire [32:0] p_m0 = s_mb ? (sv ? {l_ref[sk], l_mvy[sk], l_mvx[sk]}
                                   : {t_ref[sk], t_mvy[sk], t_mvx[sk]})
-                            : {mref[p_blk], mvy[p_blk], mvx[p_blk]};
+                            : a_m0;
     wire [32:0] p_m1 = s_mb ? (sv ? {l_ref1[sk], l_mvy1[sk], l_mvx1[sk]}
                                   : {t_ref1[sk], t_mvy1[sk], t_mvx1[sk]})
-                            : {mref1[p_blk], mvy1[p_blk], mvx1[p_blk]};
-    wire [32:0] q_m0 = {mref[q_blk], mvy[q_blk], mvx[q_blk]};
-    wire [32:0] q_m1 = {mref1[q_blk], mvy1[q_blk], mvx1[q_blk]};
+                            : a_m1;
+    wire [32:0] q_m0 = b_m0;
+    wire [32:0] q_m1 = b_m1;
     // The same picture (or neither a vector), and the vectors less than
     // four quarter samples apart both ways.
     function near;
@@ -570,10 +590,7 @@ module h264_tokin #(
             d_i4_modes <= 64'd0; d_avail <= 4'd0; d_mb_y <= 7'd0; d_last_col <= 1'b0;
             d_last_row <= 1'b0; d_frame <= 4'd0; d_filt <= 3'd0; d_t8x8 <= 1'b0;
             d_bs <= 96'd0; d_qps <= 54'd0; d_off_a <= 5'd0; d_off_b <= 5'd0;
-            for (i = 0; i < 16; i = i + 1) begin
-                mvx[i] <= 14'd0; mvy[i] <= 14'd0; mref[i] <= 5'd0;
-                mvx1[i] <= 14'd0; mvy1[i] <= 14'd0; mref1[i] <= 5'd0;
-            end
+            has0 <= 16'd0; has1 <= 16'd0; mvx_h <= 14'd0;
             for (i = 0; i < 4; i = i + 1) begin
                 l_mvx[i] <= 14'd0; l_mvy[i] <= 14'd0; l_ref[i] <= 5'd0;
                 t_mvx[i] <= 14'd0; t_mvy[i] <= 14'd0; t_ref[i] <= 5'd0;
@@ -641,20 +658,12 @@ module h264_tokin #(
                             for (i = 0; i < 4; i = i + 1)
                                 if (data[5:4] == i) i4_modes[16 * i +: 4] <= data[3:0];
                         end
-                        T_MV: if (!data[23]) begin
-                            if (data[18]) begin
-                                mvy[data[22:19]]  <= {data[12], data[12:0]};
-                                mref[data[22:19]] <= data[17:13];
-                            end else begin
-                                mvx[data[22:19]] <= data[13:0];
-                            end
-                        end else begin
-                            if (data[18]) begin
-                                mvy1[data[22:19]]  <= {data[12], data[12:0]};
-                                mref1[data[22:19]] <= data[17:13];
-                            end else begin
-                                mvx1[data[22:19]] <= data[13:0];
-                            end
+                        // The horizontal half waits for the vertical one,
+                        // which follows it (`h264_mvpred`).
+                        T_MV: begin
+                            if (!data[18])     mvx_h <= data[13:0];
+                            else if (data[23]) has1[data[22:19]] <= 1'b1;
+                            else               has0[data[22:19]] <= 1'b1;
                         end
                         T_MB_CBP: begin
                             t8x8   <= data[8];
@@ -756,10 +765,8 @@ module h264_tokin #(
                     i16_mode <= 2'd0;
                     addr     <= {6'd0, mb_y} * w13 + {6'd0, mb_x};
                     // No block has a vector until its `MV` comes.
-                    for (i = 0; i < 16; i = i + 1) begin
-                        mvx[i] <= 14'd0; mvy[i] <= 14'd0; mref[i] <= NOREF;
-                        mvx1[i] <= 14'd0; mvy1[i] <= 14'd0; mref1[i] <= NOREF;
-                    end
+                    has0 <= 16'd0;
+                    has1 <= 16'd0;
                     st <= S_TOK;
                 end
 
@@ -856,17 +863,13 @@ module h264_tokin #(
                     if (step < 6'd4) begin
                         tmv_we <= 1'b1;
                         tmv_wa <= {mb_x, step[1:0]};
-                        tmv_wd <= {qp_dbf, nz[15], nz[14], nz[11], nz[10],
-                                   mref1[blk_at(step[1:0], 2'd3)], mvy1[blk_at(step[1:0], 2'd3)],
-                                   mvx1[blk_at(step[1:0], 2'd3)],
-                                   mref[blk_at(step[1:0], 2'd3)], mvy[blk_at(step[1:0], 2'd3)],
-                                   mvx[blk_at(step[1:0], 2'd3)]};
-                        l_mvx[step[1:0]] <= mvx[blk_at(2'd3, step[1:0])];
-                        l_mvy[step[1:0]] <= mvy[blk_at(2'd3, step[1:0])];
-                        l_ref[step[1:0]] <= mref[blk_at(2'd3, step[1:0])];
-                        l_mvx1[step[1:0]] <= mvx1[blk_at(2'd3, step[1:0])];
-                        l_mvy1[step[1:0]] <= mvy1[blk_at(2'd3, step[1:0])];
-                        l_ref1[step[1:0]] <= mref1[blk_at(2'd3, step[1:0])];
+                        tmv_wd <= {qp_dbf, nz[15], nz[14], nz[11], nz[10], a_m1, a_m0};
+                        l_mvx[step[1:0]]  <= b_m0[13:0];
+                        l_mvy[step[1:0]]  <= b_m0[27:14];
+                        l_ref[step[1:0]]  <= b_m0[32:28];
+                        l_mvx1[step[1:0]] <= b_m1[13:0];
+                        l_mvy1[step[1:0]] <= b_m1[27:14];
+                        l_ref1[step[1:0]] <= b_m1[32:28];
                     end
                     if (step == 6'd3) begin
                         a_cnt <= a_cnt + 3'd1;

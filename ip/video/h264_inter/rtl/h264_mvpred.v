@@ -542,10 +542,16 @@ module h264_mvpred #(
     // 8.4.1.2.2's colZeroFlag, as far as the block itself decides it:
     // refIdx 0 and a vector within one quarter sample of zero, from list
     // 0 if the block uses it, else from list 1.
+    function unit;                  // -1, 0 or 1
+        input [15:0] c;
+        begin
+            unit = (c[15:1] == 15'd0) || (c == 16'hFFFF);
+        end
+    endfunction
     function still;
         input [MW-1:0] v;
         begin
-            still = (v[37:32] == 6'd0) && (v[15:0] + 16'd1 < 16'd3) && (v[31:16] + 16'd1 < 16'd3);
+            still = (v[37:32] == 6'd0) && unit(v[15:0]) && unit(v[31:16]);
         end
     endfunction
     wire       cm_cz = cur0_rd[37] ? still(cur1_rd) : still(cur0_rd);

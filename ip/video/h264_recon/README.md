@@ -561,7 +561,11 @@ dumps alone.
   mapped alone went from 23 949 to 26 080 lookup tables (2 131, and 792
   flip-flops), the largest share of what B slices cost the decoder and
   the least considered — one comparator used over two cycles would do
-  (`ip/video/h264_dec/README.md`, *Resources*). Not routed. **Checked only
+  (`ip/video/h264_dec/README.md`, *Resources*). *That was the first
+  version. Later the same day both lists' vectors became two
+  distributed RAMs with two read ports in place of flip-flops, and
+  `h264_recon` maps at 23 527, under what it was before B slices.* Not
+  routed. **Checked only
   through `h264_dec`**, against ffmpeg on `b_cavlc_64x48` and
   `b_cavlc_skip_64x48` (`tests/ip_h264_dec.rs`, where boundary strengths
   from list 0 alone fail): this package's own tests feed it no B

@@ -445,6 +445,30 @@ was not done. Not placed or routed: the whole decoder has no routed
 figure (*Timing*), and at 84 % it has less room than when that section
 doubted it would close.
 
+**That share was taken back the same day.** `h264_tokin`'s vectors of
+both lists are two distributed RAMs with two read ports, the two sides
+of an edge, and a bit a block for "has a vector", where they were 1 056
+flip-flops behind sixteen-way multiplexers (528 of them from before B
+slices). Mapped again:
+
+| | LUT6 before B | first B version | now | B slices cost |
+|---|---|---|---|---|
+| `h264_recon` alone | 23 949 | 26 080 | 23 527 | −422 |
+| `h264_dec` | 46 853 | 53 563 | **50 947 (80 %)** | **4 094** |
+
+with 16 373 flip-flops and the same block RAMs. The comparison itself
+was not shared over two cycles: the storage was the cost, not the four
+comparators. Two more things were tried and gave nothing, so they are
+not in: `h264_dpb`'s order-count comparisons written once and shared
+(4 218 against 4 204: the flow had already shared them), and
+`h264_mvpred`'s colZero test without adders (3 880 against 3 882, kept
+because it reads better). `h264_dpb`'s DistScaleFactor is already one
+serial divider and one serial multiplier, used once a pair a slice.
+What is left of B's cost is `h264_inter` 1 511, `h264_mvpred` 1 444 and
+`h264_dpb` 1 327; the next candidate is `h264_dpb`'s second list of
+seventeen registers with three sources each, which one working list
+and a plain copy would replace, and it was not done.
+
 Scaling matrices are **662 lookup tables, 223 flip-flops and two block
 RAMs** (the lists' store, and the SPS store grown past a `RAMB18E1`),
 and no DSP block; the two stages mapped alone grow by 274 and 325 (their
