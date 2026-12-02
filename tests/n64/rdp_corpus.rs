@@ -5,10 +5,16 @@
 //! registers, and what must be true afterwards — every register read,
 //! the interrupt, and every sixteen-bit word of a window round the image
 //! with its two ninth bits. The lists are generated: a fixed seed, so the
-//! file is the same every time, and only what the RTL's first stage
-//! builds — fill mode on 8-, 16- and 32-bit images, 1-cycle mode on 16-
-//! and 32-bit ones without image read, blending or depth — with every
-//! other command present and to be skipped at its right length.
+//! file is the same every time, and only what the RTL builds — fill mode
+//! on 8-, 16- and 32-bit images, 1-cycle mode on 16- and 32-bit ones,
+//! flat or shaded, without texture, image read, blending or depth — with
+//! every other command present and to be skipped at its right length.
+//!
+//! **Nothing in a case may be something the model itself does not have**:
+//! [`run_on_executor`] fails when [`Rdp::unimplemented`] names anything,
+//! so that the RTL is never held to a pixel the model drew while saying
+//! it could not. The generator therefore keeps to combiner inputs that
+//! exist, and gives SHADE only to triangles that carry it.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -83,6 +89,17 @@ pub fn run_on_executor(case: &mut Case) {
             a.value = rdp.read(a.reg);
         }
     }
+    assert!(
+        rdp.unimplemented.is_empty(),
+        "{}: the model drew what it says it does not have: {:?}",
+        case.name,
+        rdp.unimplemented
+    );
+    assert!(
+        LIST + 8 * case.list.len() as u32 <= 2 * WINDOW.0,
+        "{}: the list runs into the window",
+        case.name
+    );
     case.out.clear();
     for w in WINDOW.0..WINDOW.1 {
         let word = u32::from(mem.0[2 * w as usize]) << 8 | u32::from(mem.0[2 * w as usize + 1]);
@@ -123,41 +140,66 @@ fn op(n: u64) -> u64 {
     n << 56
 }
 
-/// SET_OTHER_MODES for a cycle type, with the bits this stage reads
-/// drawn at random and those it does not build left clear.
-fn other_modes(rng: &mut Rng, cycle: u64) -> u64 {
+/// SET_OTHER_MODES for a cycle type, with the bits the RTL reads drawn
+/// at random and those it does not build left clear. Alpha compare is
+/// set for one list in `compare` of a hundred.
+fn other_modes(rng: &mut Rng, cycle: u64, compare: u64) -> u64 {
     let mut m = cycle << 52 | 3 << 38 | 3 << 36;
     // The blender's first input: memory, which reads as black here, less
     // often than the three that draw something.
     m |= [0, 0, 0, 2, 2, 3, 3, 1][rng.below(8) as usize] << 30;
     m |= rng.below(4) << 8; // coverage destination
     m |= rng.below(2) << 3; // anti-aliasing
-    if rng.chance(10) {
+    if rng.chance(compare) {
         m |= 1; // alpha compare against the blend colour
     }
     op(0x2F) | m
 }
 
-/// SET_COMBINE_MODE: any 56 bits, or — as often — selects among the
-/// inputs this stage has, so that a product is formed and matters.
-fn combine(rng: &mut Rng) -> u64 {
-    if rng.chance(50) {
-        return op(0x3C) | rng.next() >> 8;
-    }
-    let pick = |rng: &mut Rng, from: &[u64]| from[rng.below(from.len() as u64) as usize];
-    let a = pick(rng, &[3, 5, 6, 8]);
-    let b = pick(rng, &[3, 5, 6, 7, 8]);
-    let c = pick(rng, &[3, 5, 6, 10, 12, 14, 15]);
-    let d = pick(rng, &[3, 5, 6, 7]);
-    let (aa, ab, ad) = (
-        pick(rng, &[3, 5, 6, 7]),
-        pick(rng, &[3, 5, 6, 7]),
-        pick(rng, &[3, 5, 6, 7]),
+/// SET_COMBINE_MODE, and whether it reads SHADE: selects among the
+/// inputs the RTL has, the ones that read as nothing among them. Never
+/// TEX0, TEX1, noise or LOD_FRACTION, which the model would have to
+/// report, and SHADE only when `shade` allows it.
+fn combine(rng: &mut Rng, shade: bool) -> (u64, bool) {
+    let pick = |rng: &mut Rng, from: &[u64], more: &[u64]| {
+        let n = from.len() + if shade { more.len() } else { 0 };
+        let i = rng.below(n as u64) as usize;
+        if i < from.len() {
+            from[i]
+        } else {
+            more[i - from.len()]
+        }
+    };
+    let a = pick(rng, &[0, 3, 5, 6, 8, 15], &[4, 4, 4]);
+    let b = pick(rng, &[0, 3, 5, 6, 7, 8, 12], &[4, 4, 4]);
+    let c = pick(
+        rng,
+        &[0, 3, 5, 6, 7, 10, 12, 14, 15, 16, 31],
+        &[4, 4, 4, 11, 11],
     );
-    let ac = pick(rng, &[3, 5, 6, 7]);
+    let d = pick(rng, &[0, 3, 5, 6, 7], &[4, 4]);
+    let (aa, ab, ad) = (
+        pick(rng, &[0, 3, 5, 6, 7], &[4, 4]),
+        pick(rng, &[0, 3, 5, 6, 7], &[4, 4]),
+        pick(rng, &[0, 3, 5, 6, 7], &[4, 4]),
+    );
+    let ac = pick(rng, &[3, 5, 6, 7], &[4, 4]);
+    let reads = [a, b, c, d, aa, ab, ac, ad].contains(&4) || c == 11;
     // The second cycle's fields, which 1-cycle mode uses; the first's at random.
-    let first = rng.next() & 0x00FF_FFE0_F003_FE00;
-    op(0x3C) | first | a << 37 | c << 32 | b << 24 | aa << 21 | ac << 18 | d << 6 | ab << 3 | ad
+    let first = rng.next() & 0x00FF_FE00_F003_FE00;
+    (
+        op(0x3C)
+            | first
+            | a << 37
+            | c << 32
+            | b << 24
+            | aa << 21
+            | ac << 18
+            | d << 6
+            | ab << 3
+            | ad,
+        reads,
+    )
 }
 
 fn scissor(rng: &mut Rng, width: u64, height: u64) -> u64 {
@@ -188,10 +230,32 @@ fn rectangle(rng: &mut Rng, width: u64, height: u64) -> Vec<u64> {
     }
 }
 
+/// Eight words of shade coefficients for a picture that varies: each
+/// channel starts in or a little outside its range and changes by up to
+/// eight a pixel, a line and down the edge, all with fractions.
+fn shade_words(rng: &mut Rng) -> [u64; 8] {
+    let mut words = [0u64; 8];
+    for lane in 0..4 {
+        let start = rng.below(320 << 16) as i64 - (32 << 16);
+        let mut put = |value: i64, int: usize, frac: usize| {
+            let v = value as u64;
+            words[int] |= (v >> 16 & 0xFFFF) << (48 - 16 * lane);
+            words[frac] |= (v & 0xFFFF) << (48 - 16 * lane);
+        };
+        put(start, 0, 2);
+        for (int, frac) in [(1, 3), (4, 6), (5, 7)] {
+            put(rng.below(16 << 16) as i64 - (8 << 16), int, frac);
+        }
+    }
+    words
+}
+
 /// A triangle command: mostly a real triangle's coefficients, sometimes
-/// arbitrary ones, with any of the three attribute blocks after it.
-fn triangle(rng: &mut Rng, width: u64, height: u64) -> Vec<u64> {
-    let attrs = if rng.chance(30) { rng.below(8) } else { 0 };
+/// arbitrary ones, with any of the three attribute blocks after it —
+/// and always shade's when `shaded`, which is then as often a picture
+/// that varies as it is any 512 bits.
+fn triangle(rng: &mut Rng, width: u64, height: u64, shaded: bool) -> Vec<u64> {
+    let attrs = if rng.chance(30) { rng.below(8) } else { 0 } | if shaded { 4 } else { 0 };
     let mut words = Vec::new();
     let q = |v: i64| (v as u64) & 0x3FFF;
     let x = |v: i64, d: i64| (v as u64 & 0x0FFF_FFFF) << 32 | (d as u64 & 0x3FFF_FFFF);
@@ -237,6 +301,9 @@ fn triangle(rng: &mut Rng, width: u64, height: u64) -> Vec<u64> {
         words.push(x(xh, dh));
         words.push(x(xm, dm));
     }
+    if shaded && rng.chance(50) {
+        words.extend(shade_words(rng));
+    }
     while words.len() < command_words(words[0]) {
         words.push(rng.next());
     }
@@ -244,8 +311,11 @@ fn triangle(rng: &mut Rng, width: u64, height: u64) -> Vec<u64> {
 }
 
 /// One generated case: an image of `size` (1, 2 or 3 for 8, 16 and 32
-/// bits) drawn to in fill mode or 1-cycle mode.
-fn generated(name: String, seed: u64, fill: bool, size: u64, prims: u64) -> Case {
+/// bits) drawn to in fill mode or 1-cycle mode, in the latter with SHADE
+/// in the combiner or without. While the combiner reads SHADE every
+/// primitive is a shaded triangle: on anything else the part reads what
+/// the last one left, and the model reports that and gives zero.
+fn generated(name: String, seed: u64, fill: bool, size: u64, shade: bool, prims: u64) -> Case {
     let mut rng = Rng(seed | 1);
     for _ in 0..8 {
         rng.next();
@@ -254,11 +324,13 @@ fn generated(name: String, seed: u64, fill: bool, size: u64, prims: u64) -> Case
     let width = 8 + rng.below(25);
     let height = 16;
     let cycle = if fill { 3 } else { 0 };
+    let compare = if shade { 30 } else { 10 };
+    let (first, mut reads) = combine(&mut rng, shade);
     let mut list = vec![
         op(0x3F) | size << 51 | (width - 1) << 32 | u64::from(IMAGE),
         scissor(&mut rng, width, height),
-        other_modes(&mut rng, cycle),
-        combine(&mut rng),
+        other_modes(&mut rng, cycle, compare),
+        first,
         op(0x37) | rng.next() >> 32,
         op(0x38) | rng.next() >> 32,
         op(0x39) | rng.next() >> 32,
@@ -270,11 +342,15 @@ fn generated(name: String, seed: u64, fill: bool, size: u64, prims: u64) -> Case
     ];
     for _ in 0..prims {
         match rng.below(20) {
-            0..=6 => list.extend(rectangle(&mut rng, width, height)),
-            7..=13 => list.extend(triangle(&mut rng, width, height)),
+            0..=6 if !reads => list.extend(rectangle(&mut rng, width, height)),
+            0..=13 => list.extend(triangle(&mut rng, width, height, reads)),
             14 => list.push(scissor(&mut rng, width, height)),
-            15 => list.push(other_modes(&mut rng, cycle)),
-            16 => list.push(combine(&mut rng)),
+            15 => list.push(other_modes(&mut rng, cycle, compare)),
+            16 => {
+                let (word, r) = combine(&mut rng, shade);
+                list.push(word);
+                reads = r;
+            }
             17 => {
                 // A colour, or the conversion and key constants.
                 let which = [0x37, 0x38, 0x39, 0x3A, 0x3B, 0x2A, 0x2B, 0x2C][rng.below(8) as usize];
@@ -445,6 +521,13 @@ fn small_print() -> Case {
         0x5_4000 << 32,
         0x5_8000 << 32,
         0x5_4000 << 32,
+        // A K4 below zero as the combiner's B: (0 - -128) * 128 is a
+        // quarter in red, and nothing if K4 were read as 384.
+        op(0x2F) | 3 << 38 | 3 << 36 | 2 << 8,
+        op(0x2C) | 0x180 << 9 | 0x1C0,
+        op(0x3A) | 0x8040_20FF,
+        op(0x3C) | 3 << 32 | 7 << 24 | 6 << 21 | 3 << 18,
+        op(0x36) | 28 << 44 | 48 << 32 | 16 << 12 | 40,
         op(0x29),
     ];
     let end = LIST + 8 * list.len() as u32;
@@ -469,22 +552,31 @@ fn small_print() -> Case {
     case
 }
 
-/// The corpus: the registers, the small print, then `count` generated cases of each of the
-/// five kinds from `seed`.
+/// The corpus: the registers, the small print, then `count` generated
+/// cases of each of the seven kinds from `seed`.
 pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
     let mut all = vec![registers(), small_print()];
     for n in 0..count {
-        for (kind, fill, size) in [
-            ("fill8", true, 1),
-            ("fill16", true, 2),
-            ("fill32", true, 3),
-            ("cycle16", false, 2),
-            ("cycle32", false, 3),
+        for (kind, fill, size, shade) in [
+            ("fill8", true, 1, false),
+            ("fill16", true, 2, false),
+            ("fill32", true, 3, false),
+            ("cycle16", false, 2, false),
+            ("cycle32", false, 3, false),
+            ("shade16", false, 2, true),
+            ("shade32", false, 3, true),
         ] {
-            let s = seed
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add(u64::from(n) * 131 + size * 7 + u64::from(fill));
-            all.push(generated(format!("{kind}_{n}"), s, fill, size, prims));
+            let s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(
+                u64::from(n) * 131 + size * 7 + u64::from(fill) + 3 * u64::from(shade),
+            );
+            all.push(generated(
+                format!("{kind}_{n}"),
+                s,
+                fill,
+                size,
+                shade,
+                prims,
+            ));
         }
     }
     all

@@ -1,5 +1,6 @@
-//! `ip/video/n64_rdp`, the Nintendo 64's rasteriser, in simulation: its
-//! first stage.
+//! `ip/video/n64_rdp`, the Nintendo 64's rasteriser, in simulation: as
+//! far as it is built, which is flat and shaded primitives in 1-cycle
+//! mode.
 //!
 //! The RTL is held to the executor's RDP (`tests/n64/rdp.rs`), which is
 //! the specification. What stands behind *that* is said in
@@ -17,10 +18,14 @@
 //! | `the_rdp_runs_lists_the_executor_generates_now` | more cases from another seed |
 //! | `a_broken_rdp_does_not_pass` | deliberate faults in the RTL are each caught by the committed corpus |
 //! | `the_flag_is_cleared_by_mi_and_the_rsp_reaches_the_registers` | `dp_clear` lowers the interrupt; both register ports asking at once are both answered |
+//! | `clocks_a_pixel` (ignored) | nothing: it prints what a pixel costs in clocks |
 //!
-//! What none of this catches: anything the executor has wrong; anything
-//! outside the first stage, which the corpus does not contain — textures,
-//! copy mode, blending, image read, depth, XBUS; and the real
+//! What none of this catches: anything the executor has wrong — of
+//! shade, a console's pictures hold an edge on the left leaning in and
+//! no anti-aliasing, and the rest is the model's reading and the RTL's
+//! alike; anything outside what is built, which the corpus does not
+//! contain — textures, copy mode, blending, image read, depth, XBUS,
+//! SHADE on a primitive that carries none; and the real
 //! `n64_rdram`, whose port is modelled here from its description. Nothing
 //! has run on a part.
 
@@ -438,7 +443,7 @@ fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
 #[test]
 fn the_rdp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 2 + 5 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 2 + 7 * CORPUS.0 as usize);
     let written: usize = cases.iter().map(|c| c.out.len()).sum();
     assert!(written > 5000, "the corpus draws: {written} words");
     let bursts = run_all(rdp_design(), cases);
@@ -503,7 +508,7 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "without anti-aliasing any coverage draws",
-            "wire        put  = om_aa ? cvg != 4'd0 : hit[0];",
+            "wire        put  = om_aa ? cvg != 4'd0 : h1[0];",
             "wire        put  = cvg != 4'd0;",
         ),
         (
@@ -556,11 +561,15 @@ fn a_broken_rdp_does_not_pass() {
             "wire [1:0]  f_be  = {!(j == 12'd0 && s_odd), !(nleft == 12'd1 && e_even)};",
             "wire [1:0]  f_be  = {1'b1, !(nleft == 12'd1 && e_even)};",
         ),
-        ("the combiner does not round", "+ 21'd128;", "+ 21'd0;"),
+        (
+            "the combiner does not round",
+            "$signed({dd, 8'd128});",
+            "$signed({dd, 8'd0});",
+        ),
         (
             "the combiner saturates where it should wrap to zero",
-            "!nine[8] ? nine[7:0] : !nine[7] ? 8'hFF : 8'h00;",
-            "!nine[8] ? nine[7:0] : 8'hFF;",
+            "clamp9 = !nine[8] ? nine[7:0] : !nine[7] ? 8'hFF : 8'h00;",
+            "clamp9 = !nine[8] ? nine[7:0] : 8'hFF;",
         ),
         (
             "K4 is not sign extended",
@@ -579,16 +588,107 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "a 16-bit pixel's ninth bits are left clear",
-            ": {cvg_w[1:0], rgb[23:19], rgb[15:11], rgb[7:3], cvg_w[2]};",
-            ": {2'b00, rgb[23:19], rgb[15:11], rgb[7:3], cvg_w[2]};",
+            ": {b_cw[1:0], b_rgb[23:19], b_rgb[15:11], b_rgb[7:3], b_cw[2]};",
+            ": {2'b00, b_rgb[23:19], b_rgb[15:11], b_rgb[7:3], b_cw[2]};",
         ),
         (
             "a burst runs on past the end of a row",
             "wire [9:0]  to_row = 10'd512 - {1'b0, wa[8:0]};",
             "wire [9:0]  to_row = 10'd512;",
         ),
+        (
+            "a piece is written before its last pixels are through the pipeline",
+            "end else if (idle_pipe) begin",
+            "end else begin",
+        ),
+        (
+            "a triangle's shade words are taken in the order of their number",
+            ".ld_i  ({~have[2], have[1:0]}),",
+            ".ld_i  (have[2:0]),",
+        ),
+        (
+            "shade is taken on the line's last subline whichever way the edge leans",
+            "if (k[1:0] == (lean_out ? 2'd0 : 2'd3))",
+            "if (k[1:0] == 2'd3)",
+        ),
+        (
+            "shade taken on the last subline is not brought back up the edge",
+            "m_d <= lean_out ? 18'd0 : a_t3;",
+            "m_d <= 18'd0;",
+        ),
+        (
+            "shade taken on the first subline is brought back all the same",
+            "m_d <= lean_out ? 18'd0 : a_t3;",
+            "m_d <= a_t3;",
+        ),
+        (
+            "shade's lines are counted from the image's top, not from YH",
+            "sp_ln     <= k[13:2] - e_yh[13:2];",
+            "sp_ln     <= k[13:2];",
+        ),
+        (
+            "the edge's fraction of a pixel is not taken off shade",
+            "{m_d, 7'd0} - m_f;",
+            "{m_d, 7'd0};",
+        ),
+        (
+            "shade at the edge keeps its low nine bits",
+            "{a_edge[24:9], 9'd0}",
+            "a_edge",
+        ),
+        (
+            "shade at the edge's pixel keeps its low ten bits",
+            "{a_base[24:10], 5'd0}",
+            "a_base[24:5]",
+        ),
+        (
+            "shade starts at the line's first pixel as if the edge were there",
+            "{3'b000, lx} - {mx[27], mx[27:16]};",
+            "13'd0;",
+        ),
+        (
+            "shade does not step along the line",
+            ".step  (v1_step),",
+            ".step  (1'b0),",
+        ),
+        (
+            "shade is not corrected across to the first covered sample",
+            "assign off_x   = {first[0], first[1]};",
+            "assign off_x   = 2'd0;",
+        ),
+        (
+            "shade is not corrected down to the first covered sample",
+            "assign off_y   = first[2:1];",
+            "assign off_y   = 2'd0;",
+        ),
+        (
+            "shade's correction keeps the sum's two low bits",
+            "{v, 5'd0} + corr[26:2];",
+            "{v, 5'd0} + corr[24:0];",
+        ),
+        (
+            "shade is not clamped",
+            "assign shade = !nine[8] ? nine[7:0] : !nine[7] ? 8'hFF : 8'h00;",
+            "assign shade = nine[7:0];",
+        ),
+        (
+            "shade below zero is full, not nothing",
+            "assign shade = !nine[8] ? nine[7:0] : !nine[7] ? 8'hFF : 8'h00;",
+            "assign shade = !nine[8] ? nine[7:0] : 8'hFF;",
+        ),
+        (
+            "shade's alpha is not an input of the colour's C",
+            "5'd11: in_c = {2'd0, shade_a};",
+            "5'd11: in_c = 10'd0;",
+        ),
+        (
+            "alpha compare is decided by a line's first pixel",
+            "pbuf[i4] <= {put4 && draws, cw4, rgb};",
+            "pbuf[i4] <= {put4 && (i4 == 4'd0 ? draws : pbuf[0][27]), cw4, rgb};",
+        ),
     ];
     let original = sources();
+    let mut missed = Vec::new();
     for (what, from, to) in faults {
         let mut broken = original.clone();
         let mut found = 0;
@@ -604,7 +704,65 @@ fn a_broken_rdp_does_not_pass() {
             }))
             .unwrap_or(true)
         });
-        assert!(caught, "the corpus did not notice: {what}");
+        if !caught {
+            missed.push(what);
+        }
+    }
+    assert!(missed.is_empty(), "the corpus did not notice: {missed:#?}");
+}
+
+/// How many clocks a pixel costs, counted and printed, never asserted:
+/// half a 320 by 240 image as one triangle, flat and then shaded, to a
+/// 16-bit image, with RDRAM answering as the test's model of it does —
+/// granted the clock after it is asked, a word a clock.
+#[test]
+#[ignore = "prints a figure; run with --ignored --nocapture"]
+fn clocks_a_pixel() {
+    let op = |n: u64| n << 56;
+    for (what, shaded) in [("flat", false), ("shaded", true)] {
+        let mut list = vec![
+            op(0x3F) | 2 << 51 | 319 << 32 | 0x10_0000,
+            op(0x2D) | (320 << 2) << 12 | (240 << 2),
+            op(0x2F) | 3 << 38 | 3 << 36,
+            op(0x3A) | 0x8040_20FF,
+            // PRIMITIVE, or SHADE, as D.
+            op(0x3C) | if shaded { 4 << 6 | 4 } else { 3 << 6 | 3 },
+            // Left major: upright at 0, the other edge 4/3 of a pixel a line.
+            op(if shaded { 0x0C } else { 0x08 }) | 1 << 55 | 960 << 32 | 960 << 16,
+            0,
+            0,
+            0x1_5555,
+        ];
+        if shaded {
+            list.extend([
+                0x0010_0020_0030_00FF,
+                0,
+                0,
+                0x8000_4000_2000_0000,
+                0,
+                0,
+                0,
+                0,
+            ]);
+        }
+        list.push(op(0x29));
+        let mut r = Rdp::new(rdp_design());
+        for (i, w) in list.iter().enumerate() {
+            for half in 0..4u32 {
+                let word = (w >> (48 - 16 * half)) as u32 & 0xFFFF;
+                r.mem.insert(0x1000 + 4 * i as u32 + half, word);
+            }
+        }
+        r.port(false, 0, Some(0x2000));
+        r.port(false, 1, Some(0x2000 + 8 * list.len() as u32));
+        assert!(r.settle(10_000_000));
+        let pixels = r.mem.keys().filter(|&&w| w >= 0x8_0000).count();
+        println!(
+            "{what}: {pixels} pixels in {} clocks, {:.2} clocks a pixel; at 62.5 MHz {:.1} million pixels a second",
+            r.clocks,
+            r.clocks as f64 / pixels as f64,
+            62.5 * pixels as f64 / r.clocks as f64
+        );
     }
 }
 
