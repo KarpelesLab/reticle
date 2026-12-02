@@ -710,7 +710,11 @@ module n64_rsp (
 
     wire m_wr   = in_mem & m_store;
     wire m_done = (in_mem & m_store) | in_memw;
-    assign v_spread = m_vec & (mk == 5'd11) & (in_mem | in_memw);
+    // LTV and STV give each lane's memory a register of its own, and say
+    // so from a register: decoded from the state, this was the first two
+    // nanoseconds of every read of a vector register.
+    reg  spread_r;
+    assign v_spread = spread_r;
 
     // -----------------------------------------------------------------
     // The vector unit.
@@ -1001,20 +1005,33 @@ module n64_rsp (
     // makes the core stop after the instruction in flight, the access is
     // made in that idle cycle and answered in the next, and the core
     // fetches again.
+    // The port is registered both ways: what the processor asks is taken
+    // into registers before anything here looks at it, and what it is
+    // answered comes out of one. In a console the request arrives late in
+    // the cycle, behind the processor's own address decode, and the
+    // answer goes on into the processor; unregistered, each was a path
+    // through this design that a stand-alone timing run never saw. It is
+    // two clocks on an access by the processor and none on an instruction.
+    reg        rq;
+    reg        rq_we;
+    reg [19:2] rq_addr;
+    reg [31:0] rq_wdata;
+    reg        rp_done;
+    reg [31:0] rp_out;
     reg        rp_busy;
     reg        rp_mem;
     reg        rp_imem;
     reg [1:0]  wq_sel;
     reg [31:0] rp_data;
-    wire [3:0] rp_page  = reg_addr[19:16];
+    wire [3:0] rp_page  = rq_addr[19:16];
     wire       rp_ismem = (rp_page[3:2] == 2'b00);
-    wire       rp_isim  = reg_addr[12];
+    wire       rp_isim  = rq_addr[12];
     wire       rp_isreg = (rp_page == 4'd4);
     wire       rp_ispc  = (rp_page == 4'd8);
     wire       in_idle  = (state == S_IDLE);
-    wire       rp_ask   = reg_req & ~rp_busy;
+    wire       rp_ask   = rq & ~rp_busy;
     wire       go       = ~halted & ~dma_busy & ~rp_ask;
-    wire       rp_dmareg = rp_isreg & reg_we & ~reg_addr[4];
+    wire       rp_dmareg = rp_isreg & rq_we & ~rq_addr[4];
     // While a transfer runs the processor is answered at once, except
     // that the memories wait for it, and so does a write of a DMA
     // register once a second transfer is already waiting (or in the one
@@ -1022,14 +1039,14 @@ module n64_rsp (
     wire       dma_fin  = dma_act & (dma_st == D_ADV) & dma_last & (dma_cnt == 8'd0);
     wire       rp_grant = rp_ask & in_idle
                         & ~(dma_busy & (rp_ismem | (rp_dmareg & (q_full | dma_fin))));
-    wire       rp_sp_rd = rp_grant & rp_isreg & ~reg_we;
-    wire       rp_sp_wr = rp_grant & rp_isreg & reg_we;
+    wire       rp_sp_rd = rp_grant & rp_isreg & ~rq_we;
+    wire       rp_sp_wr = rp_grant & rp_isreg & rq_we;
     // A word of DMEM, for the processor and for DMA: four of the lanes.
     wire [31:0] dm_q = (wq_sel == 2'd0) ? dl_q[127:96] : (wq_sel == 2'd1) ? dl_q[95:64]
                      : (wq_sel == 2'd2) ? dl_q[63:32]  :                    dl_q[31:0];
     assign dm_q_w    = dm_q;
-    assign reg_ready = rp_busy;
-    assign reg_rdata = rp_mem ? (rp_imem ? im_q : dm_q) : rp_data;
+    assign reg_ready = rp_done;
+    assign reg_rdata = rp_out;
     assign irq       = intr;
 
     // IMEM: while an instruction runs the one after it is IMEM's output,
@@ -1038,14 +1055,14 @@ module n64_rsp (
     wire [11:2] npc_n = (x_done & x_taken) ? x_target : npc4;
     assign im_addr = dma_mem_use ? dma_word
                    : ~in_idle    ? (commit ? npc_n : npc)
-                   : rp_ask      ? reg_addr[11:2] : pc;
-    assign im_we   = (dma_put & dma_mem[12]) | (rp_grant & rp_ismem & rp_isim & reg_we);
-    assign im_wd   = dma_put ? dma_pd : reg_wdata;
+                   : rp_ask      ? rq_addr[11:2] : pc;
+    assign im_we   = (dma_put & dma_mem[12]) | (rp_grant & rp_ismem & rp_isim & rq_we);
+    assign im_wd   = dma_put ? dma_pd : rq_wdata;
 
     // DMEM: the core's window, or one word.
-    wire [9:0]  wd_addr = dma_mem_use ? dma_word : reg_addr[11:2];
-    wire        wd_we   = (dma_put & ~dma_mem[12]) | (rp_grant & rp_ismem & ~rp_isim & reg_we);
-    wire [31:0] wd_data = dma_put ? dma_pd : reg_wdata;
+    wire [9:0]  wd_addr = dma_mem_use ? dma_word : rq_addr[11:2];
+    wire        wd_we   = (dma_put & ~dma_mem[12]) | (rp_grant & rp_ismem & ~rp_isim & rq_we);
+    wire [31:0] wd_data = dma_put ? dma_pd : rq_wdata;
     assign wd_wide = {4{wd_data}};
     wire [7:0]  w_l1    = w_l + 8'd1;
     generate
@@ -1062,8 +1079,8 @@ module n64_rsp (
     // One write of a register a cycle: the RSP's MTC0, or the processor's.
     wire        c0_wr  = x_done & x_c0wr;
     wire        sw_en  = c0_wr | rp_sp_wr;
-    wire [2:0]  sw_reg = c0_wr ? rd[2:0] : reg_addr[4:2];
-    wire [31:0] sw_v   = c0_wr ? b : reg_wdata;
+    wire [2:0]  sw_reg = c0_wr ? rd[2:0] : rq_addr[4:2];
+    wire [31:0] sw_v   = c0_wr ? b : rq_wdata;
     wire        st_wr  = sw_en & (sw_reg == 3'd4);
     // A pair of bits that are both set changes nothing.
     function pair;
@@ -1082,7 +1099,7 @@ module n64_rsp (
     wire run_on   = ~(x_done & x_break) & ~sstep_n & ~c0_halt & ~c0_dma & ~rp_ask;
 
     wire sema_rd = (x_done & x_c0rd & (rd[2:0] == 3'd7))
-                 | (rp_sp_rd & (reg_addr[4:2] == 3'd7));
+                 | (rp_sp_rd & (rq_addr[4:2] == 3'd7));
 
     integer k;
     always @(posedge clk or negedge rst_n) begin
@@ -1136,6 +1153,13 @@ module n64_rsp (
             rc_zero  <= 1'b0;
             rc_amt   <= 5'd0;
             rp_busy  <= 1'b0;
+            rq       <= 1'b0;
+            rq_we    <= 1'b0;
+            rq_addr  <= 18'd0;
+            rq_wdata <= 32'd0;
+            rp_done  <= 1'b0;
+            rp_out   <= 32'd0;
+            spread_r <= 1'b0;
             rp_mem   <= 1'b0;
             rp_imem  <= 1'b0;
             wq_sel   <= 2'd0;
@@ -1143,17 +1167,26 @@ module n64_rsp (
             acc      <= 384'd0;
         end else begin
             // ---- the processor's port ----
-            rp_busy <= rp_grant;
+            // A request is seen once: not again in the cycle it is being
+            // answered, nor in the one after, when the processor has not
+            // yet taken it away.
+            rq       <= reg_req & ~rp_busy & ~rp_done;
+            rq_we    <= reg_we;
+            rq_addr  <= reg_addr;
+            rq_wdata <= reg_wdata;
+            rp_busy  <= rp_grant;
+            rp_done  <= rp_busy;
+            rp_out   <= rp_mem ? (rp_imem ? im_q : dm_q) : rp_data;
             wq_sel  <= wd_addr[1:0];
             if (rp_grant) begin
                 rp_mem  <= rp_ismem;
                 rp_imem <= rp_isim;
-                rp_data <= rp_isreg ? sp_read(reg_addr[4:2], status, dma_mem, dma_ram, sema, dma_seen)
+                rp_data <= rp_isreg ? sp_read(rq_addr[4:2], status, dma_mem, dma_ram, sema, dma_seen)
                          : rp_ispc  ? {20'd0, pc, 2'b00}
                          :            32'd0;
-                if (rp_ispc & reg_we) begin
-                    pc  <= reg_wdata[11:2];
-                    npc <= reg_wdata[11:2] + 10'd1;
+                if (rp_ispc & rq_we) begin
+                    pc  <= rq_wdata[11:2];
+                    npc <= rq_wdata[11:2] + 10'd1;
                 end
             end
 
@@ -1207,6 +1240,7 @@ module n64_rsp (
                     state <= S_EXEC;
                 end
                 S_EXEC: begin
+                    spread_r <= x_mem & m_vec & (mk == 5'd11);
                     m_a  <= m_a_n;
                     vs_r <= qa;
                     vt_r <= bc_vt;
@@ -1342,6 +1376,7 @@ module n64_rsp (
             // ---- an instruction completes ----
             if (commit) begin
                 state <= run_on ? S_EXEC : S_IDLE;
+                spread_r <= 1'b0;
                 ir_r  <= im_q;
                 pc    <= npc;
                 npc   <= npc_n;

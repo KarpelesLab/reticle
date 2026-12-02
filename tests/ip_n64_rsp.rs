@@ -176,6 +176,8 @@ struct Rsp<'d> {
     /// asked during transfers: (answers with DMA_BUSY, with DMA_FULL).
     bound: Option<u64>,
     seen: (u64, u64),
+    /// Clocks in which the core was not halted.
+    unhalted: u64,
 }
 
 /// RDRAM behind the console's RDRAM port, as `n64_rdram` builds it
@@ -256,6 +258,7 @@ impl<'d> Rsp<'d> {
             },
             sim,
             clocks: 0,
+            unhalted: 0,
             bound: None,
             seen: (0, 0),
             end: Outcome {
@@ -406,6 +409,11 @@ impl<'d> Rsp<'d> {
             self.end.hash = rsp_corpus::fnv(self.end.hash, &event);
             self.end.steps += 1;
         }
+        // The clocks the core is not halted for, whoever is counting:
+        // how long the register port takes to say so is not in them.
+        if self.get(self.halted) == 0 {
+            self.unhalted += 1;
+        }
         self.sim.step();
         self.clocks += 1;
     }
@@ -526,6 +534,7 @@ fn run_on_rtl(design: &Design, case: &Case) -> (Outcome, u64) {
     // and what it has done so far is what is compared.
     let budget = 40 * case.end.steps + 200_000;
     let dma_busy = r.net_named("dma_busy");
+    let before = r.unhalted;
     let mut running = 0;
     'run: loop {
         r.port(R_STATUS, Some(1));
@@ -604,7 +613,8 @@ fn run_on_rtl(design: &Design, case: &Case) -> (Outcome, u64) {
             case.name
         );
     }
-    (end, running)
+    let _ = running;
+    (end, r.unhalted - before)
 }
 
 /// How a run on the RTL differs from the executor's, in words.
