@@ -287,6 +287,22 @@ main:
         lw    t1, 0(t0)
         lw    t2, 4(t0)
 
+# A byte and a halfword stored where the whole word is taken and the
+# enables are not looked at: SP memory and PIF RAM get the register
+# shifted into place, with zeros beside it.
+        sw    s0, 8(t0)
+        sb    s1, 9(t0)
+        lw    t3, 8(t0)
+        sw    s0, 12(t0)
+        sh    s1, 14(t0)
+        lw    t4, 12(t0)
+        li    t0, 0xBFC007C8
+        sw    s0, 0(t0)
+        sb    s1, 2(t0)
+        lw    t5, 0(t0)
+        li    t0, 0xA4800000
+        sw    zero, 0x18(t0)          # the SI interrupt those writes raise
+
 # A PI DMA of the program's own first 64 bytes, and a look at them.
         li    t0, PI_BASE
         li    t1, 0x00300000
