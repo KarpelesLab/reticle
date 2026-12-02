@@ -4,7 +4,7 @@
 # for a test program to say something through.
 #
 # `cpu5a22` (which brings `w65c816`), `ppu5c77`, `snes_apu` (which brings
-# `spc700`) and `uart` come from the Reticle IP library in this
+# `spc700` and `sdsp`) and `uart` come from the Reticle IP library in this
 # repository's ip/ directory. The HDL written for the project is
 # rtl/snes_main.v, the processor's side, and rtl/snes_console.v, which
 # puts the picture and the sound on it.
@@ -30,6 +30,6 @@ testbench tb/snes_rom_sdram_tb.v
 library ../../ip
 
 depends cpu5a22 ^0.1.0
-depends ppu5c77 ^0.2.0
-depends snes_apu ^0.1.0
+depends ppu5c77 ^0.4.0
+depends snes_apu ^0.2.0
 depends uart ^1.0.0

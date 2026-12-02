@@ -287,7 +287,14 @@ Measured by `the_console_maps_onto_the_xc7a100t` — the Artix-7 flow on
 
 | Target | Cells | LUT depth |
 |--------|-------|-----------|
-| XC7A100T-FGG484 | **8709 LUT6**, 318 CARRY4, 1735 flip-flops, 2 DSP48E1, 101 distributed RAMs, **80 RAMB36E1 and 3 RAMB18E1** | 26 |
+| XC7A100T-FGG484 | **12 274 LUT6**, 471 CARRY4, 2882 flip-flops, 5 DSP48E1, 101 distributed RAMs, **84 RAMB36E1 and 4 RAMB18E1** | 25 |
+
+That is the console as the library stands with every picture mode and
+the sound DSP in it. Before them the same test measured 8709 LUT6, 80
+RAMB36E1 and 3 RAMB18E1 at depth 26, and that is the console the routed
+estimate below was made on: the picture unit's later modes and the DSP
+added about 3 600 LUT6, and the DSP's voice state four RAMB36E1 it does
+not need. The paragraph below still counts the earlier 80.
 
 That is the console with a 32 KiB ROM inside. The block RAM: work RAM
 32 RAMB36E1, VRAM 16, sound RAM 16, battery RAM 8, the test ROM 8, and

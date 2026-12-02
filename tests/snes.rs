@@ -24,7 +24,7 @@
 //! | `a_mode_1_picture_set_up_by_a_program_hashes_as_the_model_says`, `the_picture_script_and_trace_are_what_the_model_says` | six lines of a mode 1 picture a program set up by register writes and DMA hash as `tools/ppu5c77_model.py` says for the same writes |
 //! | `the_whole_console_tests_catch_each_deliberate_fault` (`#[ignore]`) | five faults in the wiring and the DMA, each failing one of those two |
 //! | `the_console_maps_onto_the_xc7a100t` | the Artix-7 flow leaves nothing generic: every cell a primitive of the part, work RAM and the ROM in block RAM |
-//! | `the_project_resolves_and_synthesises` | the manifest builds from six library packages and two sources, and generic synthesis reports nothing |
+//! | `the_project_resolves_and_synthesises` | the manifest builds from seven library packages and two sources, and generic synthesis reports nothing |
 //!
 //! # What these would and would not catch
 //!
@@ -2048,7 +2048,7 @@ fn some_faults_are_caught_by_nothing_here() {
 fn the_project_resolves_and_synthesises() {
     let Some(dir) = example() else { return };
     let built = build(&dir, None, |_| {});
-    // Who each elaborated source belongs to: six library packages and
+    // Who each elaborated source belongs to: seven library packages and
     // the project itself.
     let mut owners: Vec<&str> = built.sources.iter().map(|(o, _, _)| o.as_str()).collect();
     owners.sort_unstable();
@@ -2056,7 +2056,7 @@ fn the_project_resolves_and_synthesises() {
     assert_eq!(
         owners,
         [
-            "cpu5a22", "ppu5c77", "snes", "snes_apu", "spc700", "uart", "w65c816"
+            "cpu5a22", "ppu5c77", "sdsp", "snes", "snes_apu", "spc700", "uart", "w65c816"
         ]
     );
     assert!(built.blackboxes.is_empty(), "a package became a black box");
@@ -2162,7 +2162,7 @@ fn the_console_maps_onto_the_xc7a100t() {
     }
     // The part has 63 400 LUT6. This is a bound to notice a blow-up by,
     // not a budget; README.md has the measured figure.
-    assert!(flow.luts < 12_000, "{} LUTs", flow.luts);
+    assert!(flow.luts < 16_000, "{} LUTs", flow.luts);
 }
 
 // ---------------------------------------------------------------------------
