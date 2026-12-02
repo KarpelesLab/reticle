@@ -50,28 +50,39 @@ RSP's access; here nothing is lost and the order is a matter of clocks.
 
 ## A multi-cycle machine
 
-One instruction is in flight at a time, and every memory access is made
-a byte at a time, because nothing the RSP does to memory is aligned and
-the twelve kinds of vector load and store each walk memory and a
-register in a pattern of their own. That is the simple way to have them
-right, and it is slow. Counted by
+One instruction is in flight at a time, and the next is read out of
+IMEM while it runs. Counted by
 `instructions_take_the_clocks_the_header_says`:
 
 | Instruction | Clocks |
 |---|---|
-| scalar arithmetic, branches, the moves, BREAK, COP0 to the SP's registers | 2 |
+| scalar arithmetic, branches, the moves, BREAK, COP0 to the SP's registers | 1 |
+| a store, scalar or vector, of any kind | 2 |
+| a load, scalar or vector, of any kind | 3 |
 | a vector computation or select | 3 |
-| VRCP, VRCPL, VRSQ, VRSQL | 5 |
-| a store of n bytes | 3 + n: SW 7, a 16-byte SQV 19 |
-| a load of n bytes | 3 + 2n: LW 11, a 16-byte LQV 35 |
+| VRCP, VRCPL, VRSQ, VRSQL | 4 |
 
-Over the corpus that is 6.4 clocks an instruction. The part runs one a
-cycle at 62.5 MHz. **This is therefore several times slower than an RSP
-before its clock is even considered**, and audio or graphics microcode
-that fills a frame on a console will not on this. The first things to
-do about it, none done: DMEM as two byte-pairs read a word at a time so
-that an aligned 16-byte access is four cycles; fetch during execute.
+**Over the corpus's cases without DMA that is 1.93 clocks an
+instruction.** It was 6.4 when every memory access went a byte at a time
+and nothing was fetched ahead (a 16-byte LQV took 35 clocks; it takes 3).
+The part runs one a cycle, so at the same clock this is about half an
+RSP on that mix — which is heavy with vector work, much of it sweeps
+of every load, store and function.
 
+**How a load or store became one access.** DMEM is sixteen memories of
+bytes, one for each address modulo sixteen, each with its own address,
+so any sixteen bytes are read or written together wherever they begin.
+Every kind — the plain ones, the packed, the fourth and the transposed —
+is then that window, one turn of a single sixteen-byte rotator shared by
+both directions, and a pattern of which bytes count; LTV and STV, which
+move a lane of each of eight registers, address the eight lane memories
+of the vector registers separately. It costs sixteen small block RAMs.
+
+**Speed was given up for area in one place.** The eight lanes are
+computed four at a time, in two cycles, by four copies of the lane's
+logic. Eight copies made a vector computation 2 clocks and cost about
+2 100 lookup tables more; the corpus took 2 139 fewer clocks with them,
+which is about 1.7 an instruction.
 ## What is implemented
 
 **The scalar core**: SLL SRL SRA SLLV SRLV SRAV, JR JALR, ADD ADDU SUB
@@ -224,37 +235,63 @@ run the ROM (`docs/n64.md` 8.1).
 ## Resources and timing
 
 `reticle fpga ip/cpu/n64_rsp/rtl/*.v --top n64_rsp --device
-xc7a100t-fgg484 --speed-grade 2 --report`, measured on 2026-12-02:
+xc7a100t-fgg484 --speed-grade 2 --report`, measured on 2026-12-03:
 
 | | used | of the XC7A100T |
 |---|---|---|
-| LUT6 | 16 785, 12 levels deep at most — **before SP DMA, which adds 525: 17 310 now**. The other rows and the timing below are the build without it and have not been repeated | 63 400 (26%) |
-| flip-flops | 1 002 | 126 800 |
+| LUT6 | 8 589, 11 levels deep at most | 63 400 (14%) |
+| flip-flops | 1 036 | 126 800 |
 | RAM32M, RAM32X1D (distributed RAM) | 58, 4: 48 for the vector registers, the rest the scalar ones | |
 | DSP48E1 | 8, a 17 x 17 multiply a lane | 240 |
-| block RAM | 1 RAMB36E1 (IMEM), 4 RAMB18E1 (DMEM, a byte each) | 135 RAMB36 |
-| CARRY4 | 800 | |
+| block RAM | 1 RAMB36E1 (IMEM), 17 RAMB18E1 (DMEM, a byte lane each, and the reciprocal tables) | 135 RAMB36 |
+| CARRY4 | 167 | |
 
-**That is well over the 8 000 to 12 000 `docs/n64.md` guessed, and the
-lanes are why.** One lane of the vector unit by itself synthesises to
-1 274 lookup tables, and there are eight: ten thousand of the sixteen.
-Each lane has, side by side and all computed every time, a 48-bit adder
-for the multiplies, another for VRNDP and VRNDN, a 32-bit one for VMACQ,
-a 34-bit one for VMULQ, six 16- to 19-bit adders and subtractors for
-the adds, compares and clips, and a multiplexer of some twenty results
-into the accumulator's low sixteen bits. **Nothing here has been
-reduced.** The three wide adders are never needed in the same
-instruction and could be one; so could the six narrow ones be two. The
-reciprocal tables are 1 024 words in lookup tables where a block RAM
-would hold them. A unit that had to be small could be perhaps two
-thirds of this; this one was written to be checked against the
-executor a rule at a time.
+**It was 17 310, and this is how it came down.** Each row is the whole
+design synthesised after that step, all of them holding the same
+corpus:
 
-**Timing: 15.73 ns between registers, 63.6 MHz — which is the part's
-62.5 MHz, just.** That is the flow's own timing model (`--timing-driven`,
-fitted to Vivado's timer at grade 2) for the RSP behind a four-pin
-harness, `testdata/ip/n64_rsp_timing.v`, with the clock asked for at
-16 ns:
+| Step | LUT6 | Clocks an instruction |
+|---|---|---|
+| as first built, with SP DMA | 17 310 | 6.4 |
+| DMEM sixteen bytes wide, every load and store one access, the next instruction fetched during the last | 17 143 | about 1.7 |
+| the reciprocal tables as a memory with contents, not a `case` | 14 202 | |
+| each lane on two adders, its controls decoded once and not per lane | 11 167 | |
+| one rotator for loads and stores | 10 706 | |
+| four lanes in two cycles, not eight in one | 8 589 | 1.93 |
+
+What each was:
+
+- **The tables were the largest single thing and nobody had looked.**
+  1 024 words written as a `case` synthesised to 2 627 lookup tables by
+  themselves. The same words as a memory with an `initial` block are one
+  block RAM.
+- **A lane was 1 274 lookup tables and is about 585.** It had a 48-bit
+  adder for the multiplies, another for VRNDP and VRNDN, a 34-bit one
+  for VMULQ, a 32-bit one for VMACQ and six 16-bit ones. All four wide
+  ones are a base plus a term and are one adder now; the six narrow
+  ones are one add-or-subtract with a carry in, since everything the
+  clips and compares need — equal, less, the sum's sign, whether it is
+  zero or all ones — can be read off that one result. Decoding the
+  function number in the top and passing fifteen control bits took
+  another 300 a lane off what the mapper made of it.
+- **Four lanes for eight** is the step that traded speed: 2 100 lookup
+  tables for a clock on every vector computation.
+- **The wide memory was nearly free**, 170 lookup tables fewer than the
+  byte-at-a-time sequencer it replaced, for sixteen small block RAMs.
+- **The element broadcast**, which the question was about: eight lanes
+  of an eight-way 16-bit multiplexer, 370 lookup tables, measured by
+  taking it out. Every lane can be asked for any lane, so it is an
+  eight-way choice whatever is done, and it was left.
+
+What is left, by taking pieces out of the design without its lanes
+(6 000): the two scalar shifters 280, the broadcast 370, the load's
+byte masks 150, SP DMA about 500, and no one thing after those. The
+lanes, with the choosing of their operands, are 2 550.
+
+**Timing: 14.60 ns between registers, 68.5 MHz, against the part's
+62.5.** That is the flow's own timing model (`--timing-driven`, fitted
+to Vivado's timer at grade 2) for the RSP behind a four-pin harness,
+`testdata/ip/n64_rsp_timing.v`, with the clock asked for at 16 ns:
 
 ```sh
 reticle fpga testdata/ip/n64_rsp_timing.v ip/cpu/n64_rsp/rtl/*.v \
@@ -264,32 +301,33 @@ reticle fpga testdata/ip/n64_rsp_timing.v ip/cpu/n64_rsp/rtl/*.v \
     --bitstream harness.bit --timing-endpoints endpoints.txt
 ```
 
-`routed timing estimate: sys 15.73 ns of 16 ns`, no endpoint later than
-the 16 ns asked for. The latest paths, by where they end:
+`routed timing estimate: sys 14.60 ns of 16 ns`, no endpoint later than
+the 16 ns asked for. It was 15.73 ns at 16 785 lookup tables, in the
+same region at the same effort: the smaller design routes shorter. The
+latest paths, by where they end:
 
 | Ends at | ns | What the path is |
 |---|---|---|
-| a multiplier's `b` input | 15.73 | EXEC: the instruction out of IMEM's block RAM, which register it names, that register out of distributed RAM, the broadcast's choice of lane, and into the DSP block |
-| DMEM's write data | 13.59 | a store: the step's register and byte chosen, the register read, the byte picked out of it |
+| the vector registers' write | 14.60 | a load in MEMW: the window out of DMEM's block RAMs, the rotator, the packed formats, the merge with the bytes that stay |
+| the scalar registers' write | 13.52 | the same window as a scalar load |
+| `npc` | 12.98 | EXEC: the instruction out of IMEM, its operands, the branch decision |
+| a multiplier's input | 12.90 | EXEC: the register an instruction names, the broadcast, into the DSP block |
+| DMEM's write | 12.76 | a store: the register, its packing, the rotator |
 
-What qualifies the figure:
+What qualifies the figures:
 
-- **Reaching the clock is not reaching the speed.** At 62.5 MHz this
-  runs an instruction every 6.4 clocks where the part runs one every
-  clock. Both numbers have to be said together.
-- **It is at `--place-effort 1`**, a tenth of the default, and took 44
-  minutes on a machine at a load average near 40. A full-effort
-  placement is normally better and has not been run.
-- **The loaded region matters, twice.** The flow loads a box of the
-  fabric and the default box around four pins does not hold this
-  design; `--region` names a larger one. The first one tried,
-  `40,60,147,180`, placed and then did not route a single signal: it
-  included part of a clock region without the row its clocks arrive on,
-  and an explicit region is taken as given where the default one is
-  grown to whole clock regions. `40,52,147,155` is two whole clock
-  regions.
+- **At 62.5 MHz and 1.93 clocks an instruction this is about half an
+  RSP** on the corpus's mix. Both numbers have to be said together.
+- **It is at `--place-effort 1`**, a tenth of the default; the build
+  took 13 minutes. A full-effort placement has not been run.
+- **The region is given by hand.** The flow loads a box of the fabric,
+  and an explicit `--region` is taken as given where the default is
+  grown to whole clock regions: the first box tried for the larger
+  design, `40,60,147,180`, cut a clock region off from the row its
+  clocks arrive on and routed nothing. `40,52,147,155` is two whole
+  clock regions.
 - **Nothing has been run on a part.** The bitstream that build wrote
-  was never loaded anywhere. Its own check passed: 1 113 476
+  was never loaded anywhere. Its own check passed: 576 624
   configuration bits set, all of them decoded back through the database
   with none unexplained, and the interconnect arcs they select are
   exactly the ones the router chose.

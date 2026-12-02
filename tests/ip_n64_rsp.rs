@@ -633,9 +633,12 @@ fn committed_cases() -> &'static [Case] {
     })
 }
 
-fn run_all(design: &Design, cases: &[Case]) -> (u64, u64) {
+/// Runs the cases and returns (instructions, clocks) over all of them and
+/// over those that do no DMA — a DMA's clocks are RDRAM's and the
+/// transfer's length, not the instructions'.
+fn run_all(design: &Design, cases: &[Case]) -> [(u64, u64); 2] {
     let mut failures = Vec::new();
-    let (mut steps, mut clocks) = (0, 0);
+    let mut total = [(0, 0); 2];
     for case in cases {
         let (got, running) = run_on_rtl(design, case);
         let wrong = differences(case, &got);
@@ -643,8 +646,12 @@ fn run_all(design: &Design, cases: &[Case]) -> (u64, u64) {
             let shown: Vec<&str> = wrong.iter().take(6).map(String::as_str).collect();
             failures.push(format!("{}: {}", case.name, shown.join("; ")));
         }
-        steps += got.steps;
-        clocks += running;
+        total[0].0 += got.steps;
+        total[0].1 += running;
+        if case.rdram.is_empty() {
+            total[1].0 += got.steps;
+            total[1].1 += running;
+        }
     }
     assert!(
         failures.is_empty(),
@@ -653,7 +660,7 @@ fn run_all(design: &Design, cases: &[Case]) -> (u64, u64) {
         cases.len(),
         failures.join("\n  ")
     );
-    (steps, clocks)
+    total
 }
 
 /// The RTL against the executor over the committed corpus: every step's
@@ -669,12 +676,15 @@ fn run_all(design: &Design, cases: &[Case]) -> (u64, u64) {
 fn the_rsp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
     assert_eq!(cases.len(), 8 + 4 * CORPUS.0 as usize);
-    let (steps, clocks) = run_all(rsp_design(), cases);
-    #[allow(clippy::cast_precision_loss, reason = "a ratio to print")]
-    let each = clocks as f64 / steps as f64;
+    let [(steps, clocks), (plain_steps, plain_clocks)] = run_all(rsp_design(), cases);
+    #[allow(clippy::cast_precision_loss, reason = "ratios to print")]
+    let (each, plain) = (
+        clocks as f64 / steps as f64,
+        plain_clocks as f64 / plain_steps as f64,
+    );
     println!(
-        "{} cases, {steps} instructions in {clocks} clocks ({each:.1} each): the RTL and the \
-         executor agree on every one",
+        "{} cases, {steps} instructions in {clocks} clocks ({each:.2} each; {plain:.2} each over \
+         the {plain_steps} of the cases with no DMA): the RTL and the executor agree on every one",
         cases.len()
     );
 }
@@ -685,7 +695,7 @@ fn the_rsp_runs_the_corpus_as_the_executor_does() {
 #[test]
 fn the_rsp_runs_vectors_the_executor_generates_now() {
     let cases = rsp_corpus::cases(2, 7, 220);
-    let (steps, clocks) = run_all(rsp_design(), &cases);
+    let [(steps, clocks), _] = run_all(rsp_design(), &cases);
     println!(
         "{} fresh cases, {steps} instructions, {clocks} clocks",
         cases.len()
@@ -702,43 +712,39 @@ fn a_broken_rsp_does_not_pass() {
     let faults = [
         (
             "VMULU clamps as a signed number",
-            "3'd1:       res = mul_unsigned;",
-            "3'd1:       res = k_mul_mid;",
+            "v_ctl = {R_BIG, N_ADD, K_UNS, b_mlf, T_P, 2'd0};",
+            "v_ctl = {R_BIG, N_ADD, K_MID, b_mlf, T_P, 2'd0};",
         ),
         (
             "the low third of the accumulator saturates like the middle",
-            "else if (~v[47] & (|v[46:31]))  clamp_low = 16'hFFFF;",
-            "else if (~v[47] & (|v[46:31]))  clamp_low = 16'h7FFF;",
+            "big_neg ? 16'h0000 : big_pos ? 16'hFFFF : big[15:0];",
+            "big_neg ? 16'h0000 : big_pos ? 16'h7FFF : big[15:0];",
         ),
         (
             "a reciprocal reads the lane VMOV would, as the wiki says",
             "wire [15:0] rc_pick = vlane(qb, ve[2:0]);",
             "wire [15:0] rc_pick = vlane(bc_vt, ir[13:11]);",
         ),
-        (
-            "VCH leaves VCE clear",
-            "ce_n = (sum_x == 17'h1FFFF);",
-            "ce_n = 1'b0;",
-        ),
+        ("VCH leaves VCE clear", "ce_n = rf;", "ce_n = 1'b0;"),
         (
             "SPV and SUV are each other",
-            "(spu_i[3] == (mk == 5'd7))",
-            "(spu_i[3] == (mk == 5'd6))",
+            "((g < 8) == (mk == 5'd6)) ? ln[15:8] : ln[14:7];",
+            "((g < 8) == (mk == 5'd7)) ? ln[15:8] : ln[14:7];",
         ),
         (
-            "LLV past the register's end loads all four bytes",
-            "5'd2: m_n = (room < 5'd4) ? room : 5'd4;",
-            "5'd2: m_n = 5'd4;",
+            "LLV past the register's end wraps to its beginning",
+            "5'd0, 5'd1, 5'd2, 5'd3: mk_b = past & (de < m_len);",
+            "5'd0, 5'd1, 5'd2, 5'd3: mk_b = (de < m_len);",
         ),
         (
             "SFV's lanes for element 11 are element 4's",
-            "4'd11: sf_lane = {1'b0, mi[1:0] + 2'd3};",
-            "4'd11: sf_lane = {1'b0, mi[1:0] + 2'd1};",
+            "4'd11:       sf_sel = {3'd3, 3'd0, 3'd1, 3'd2};",
+            "4'd11:       sf_sel = {3'd1, 3'd2, 3'd3, 3'd0};",
         ),
         (
             "LFV takes its second half four bytes on, not eight",
-            "wire [3:0] fv_o  = {fv_b[2:1], 2'b00} + {fv_b[3], 3'b000};",
-            "wire [3:0] fv_o  = {fv_b[2:1], 2'b00} + {1'b0, fv_b[3], 2'b00};",
+            "wire [3:0] fv = (g < 4) ? 4 * g : (4 * g + 8) % 16;",
+            "wire [3:0] fv = (g < 4) ? 4 * g : (4 * g + 4) % 16;",
         ),
         (
             "a DMA past the end of DMEM goes on into IMEM",
@@ -806,15 +812,15 @@ fn instructions_take_the_clocks_the_header_says() {
     let program: [(u32, u64, &str); 10] = [
         // The first is only there to be counted from.
         (0x0000_0000, 0, "NOP"),
-        (0x2401_0001, 2, "ADDIU"),
+        (0x2401_0001, 1, "ADDIU"),
         (0x4A02_08D0, 3, "VADD"),
-        (0x4A01_00F0, 5, "VRCP"),
-        (0xC801_2000, 35, "LQV of sixteen bytes"),
-        (0xE803_2002, 19, "SQV of sixteen bytes"),
-        (0x8C02_0000, 11, "LW"),
-        (0xAC02_0040, 7, "SW"),
-        (0x4803_0800, 2, "MFC2"),
-        (0x0000_000D, 2, "BREAK"),
+        (0x4A01_00F0, 4, "VRCP"),
+        (0xC801_2000, 3, "LQV of sixteen bytes"),
+        (0xE803_2002, 2, "SQV of sixteen bytes"),
+        (0x8C02_0000, 3, "LW"),
+        (0xAC02_0040, 2, "SW"),
+        (0x4803_0800, 1, "MFC2"),
+        (0x0000_000D, 1, "BREAK"),
     ];
     let mut r = Rsp::new(rsp_design());
     for (i, (word, _, _)) in program.iter().enumerate() {

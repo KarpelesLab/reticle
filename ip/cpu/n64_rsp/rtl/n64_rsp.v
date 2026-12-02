@@ -19,35 +19,48 @@
 //   testdata/ip/n64_rsp_corpus.txt. README.md says what that program was
 //   held to, and how much of the vector unit rests on recollection.
 //
-//   One instruction is in flight at a time:
+//   One instruction is in flight at a time, and while it runs the one
+//   after it is being read out of IMEM, so that an instruction which
+//   ends in its first cycle takes one clock:
 //
-//     IDLE    halted, or the cycle in which IMEM is read.
+//     IDLE    halted, waiting for a DMA, serving the processor, or the
+//             cycle in which IMEM is read after any of those.
 //     EXEC    decode. Everything scalar that is not a load or store ends
 //             here, and so do the moves, BREAK and the COP0 moves to and
 //             from the SP's registers.
-//     MEM     a load or store, a byte a cycle for a store and two cycles
-//     MEMW    a byte for a load. Every access is made of bytes: nothing
-//             here is aligned, and the vector ones follow twelve
-//             different patterns through memory and through a register.
-//     VEC     the cycle after EXEC in which the eight lanes are computed
-//             from operands and products EXEC registered.
+//     MEM     a load or store. DMEM is sixteen memories of bytes, one for
+//     MEMW    each address modulo sixteen, so any sixteen bytes are one
+//             access wherever they begin: a store is written in MEM, and
+//             a load's bytes arrive in MEMW. Every kind of vector load
+//             and store is that one access and one turn of a sixteen-byte
+//             rotator, with a pattern of which bytes count.
+//     VEC     the eight lanes, four at a time: lanes 0 to 3 in VEC and 4
+//     VEC2    to 7 in VEC2, through four copies of n64_rsp_lane, from
+//             operands and products EXEC registered.
 //     RCP0-2  a reciprocal or a reciprocal square root: the magnitude,
 //             the normalising shift and the table, the result.
 //     DP      waiting for the RDP's register port.
 //
-//   So an instruction takes 2 clocks; 3 for a vector computation; 6 for
-//   a reciprocal; and a load or store 3 plus one clock a byte stored or
-//   two a byte loaded, which is 35 for a 16-byte LQV. The part does each
-//   in one. tests/ip_n64_rsp.rs counts them.
+//   So an instruction takes 1 clock; a store 2; a load 3; a vector
+//   computation 3; a reciprocal 4. tests/ip_n64_rsp.rs counts them, and
+//   over its corpus's cases without DMA they average 1.93. The part does
+//   each in one.
+//
+//   The lanes are four and not eight to be small: eight copies were
+//   half of a design that was too large for its share of the part, and
+//   the second cycle is what that cost. The four always work on the low
+//   half of the accumulator and of the flags, which are turned round
+//   after each of the two cycles so that no multiplexer chooses a half.
 //
 //   The register port is the console's (docs/n64.md 3.2), for the whole
 //   megabyte at 0400_0000: DMEM and IMEM, repeating up to 0403_FFFF; the
 //   eight SP registers at 0404_0000; SP_PC at 0408_0000. `reg_req` is
-//   held until `reg_ready`. An access to a memory waits for a cycle in
-//   which the RSP is not using that memory, and one to a register for a
-//   cycle in which it is not decoding, so nothing is lost when both
-//   reach for the same thing; which of them goes first is then a matter
-//   of clocks and is not the part's.
+//   held until `reg_ready`. The processor is served between
+//   instructions: its request stops the core after the instruction in
+//   flight, the access is made in that idle cycle and answered in the
+//   next, and the core goes on. Nothing is lost when both reach for the
+//   same thing; which of them goes first is then a matter of clocks and
+//   is not the part's.
 //
 //   `irq` is the SP's interrupt as MI sees it: set by BREAK when
 //   SP_STATUS asks for that, set and cleared through SP_STATUS.
@@ -133,6 +146,7 @@ module n64_rsp (
     localparam [3:0] S_RCP1 = 4'd6;
     localparam [3:0] S_RCP2 = 4'd7;
     localparam [3:0] S_DP   = 4'd8;
+    localparam [3:0] S_VEC2 = 4'd9;
 
     // -----------------------------------------------------------------
     // State.
@@ -142,8 +156,6 @@ module n64_rsp (
     reg [11:2] npc;         // the one after it
     reg [31:0] ir_r;
     reg [11:0] m_a;         // a load or store's address
-    reg [4:0]  m_i;         // the byte it has reached
-    reg [31:0] ld_acc;      // a scalar load, a byte at a time
 
     // The SP's registers.
     reg        halted;
@@ -185,34 +197,61 @@ module n64_rsp (
     reg [4:0]   rc_amt;
 
     // -----------------------------------------------------------------
-    // The memories. IMEM is words; DMEM is four memories of bytes, since
-    // the RSP reaches it a byte at a time and the processor a word.
+    // The memories. IMEM is words. DMEM is sixteen memories of bytes, one
+    // for each address modulo sixteen, each with an address of its own: a
+    // vector is sixteen bytes that begin anywhere, so sixteen bytes that
+    // lie in two neighbouring lines are read or written in one cycle, the
+    // lanes below the first byte's taking the next line.
     // -----------------------------------------------------------------
     reg  [31:0] imem [0:1023];
-    reg  [7:0]  dmem0 [0:1023];     // the byte at the lowest address
-    reg  [7:0]  dmem1 [0:1023];
-    reg  [7:0]  dmem2 [0:1023];
-    reg  [7:0]  dmem3 [0:1023];
     reg  [31:0] im_q;
-    reg  [31:0] dm_q;
     wire [9:0]  im_addr;
     wire        im_we;
     wire [31:0] im_wd;
-    wire [9:0]  dm_addr;
-    wire [3:0]  dm_we;              // bit 3 is the lowest address
-    wire [31:0] dm_wd;
-
     always @(posedge clk) begin
         if (im_we) imem[im_addr] <= im_wd;
         im_q <= imem[im_addr];
     end
-    always @(posedge clk) begin
-        if (dm_we[3]) dmem0[dm_addr] <= dm_wd[31:24];
-        if (dm_we[2]) dmem1[dm_addr] <= dm_wd[23:16];
-        if (dm_we[1]) dmem2[dm_addr] <= dm_wd[15:8];
-        if (dm_we[0]) dmem3[dm_addr] <= dm_wd[7:0];
-        dm_q <= {dmem0[dm_addr], dmem1[dm_addr], dmem2[dm_addr], dmem3[dm_addr]};
-    end
+
+    wire [127:0] dl_addr;           // eight bits a lane, lane 0 at the top
+    wire [15:0]  dl_we;             // bit i is lane i
+    wire [127:0] dl_wd;
+    wire [127:0] dl_q;
+    genvar g;
+    generate
+        for (g = 0; g < 16; g = g + 1) begin : g_dm
+            reg  [7:0] mem [0:255];
+            reg  [7:0] q;
+            wire [7:0] ad = dl_addr[127 - 8 * g -: 8];
+            always @(posedge clk) begin
+                if (dl_we[g]) mem[ad] <= dl_wd[127 - 8 * g -: 8];
+                q <= mem[ad];
+            end
+            assign dl_q[127 - 8 * g -: 8] = q;
+        end
+    endgenerate
+
+    // Sixteen bytes rotated: byte i of the result is byte i + n of the
+    // argument. Two stages of four ways each.
+    function [127:0] rot16;
+        input [127:0] v;
+        input [3:0]   n;
+        reg   [127:0] t;
+        begin
+            case (n[3:2])
+                2'd0:    t = v;
+                2'd1:    t = {v[95:0],  v[127:96]};
+                2'd2:    t = {v[63:0],  v[127:64]};
+                default: t = {v[31:0],  v[127:32]};
+            endcase
+            case (n[1:0])
+                2'd0:    rot16 = t;
+                2'd1:    rot16 = {t[119:0], t[127:120]};
+                2'd2:    rot16 = {t[111:0], t[127:112]};
+                default: rot16 = {t[103:0], t[127:104]};
+            endcase
+        end
+    endfunction
 
     // -----------------------------------------------------------------
     // Decode.
@@ -241,23 +280,25 @@ module n64_rsp (
     wire [31:0] b = (rt == 5'd0) ? 32'd0 : regs[rt];
 
     // The vector registers: port A is always the register bits 15:11
-    // name, port B the one bits 20:16 name or the one a load or store has
-    // reached.
+    // name, port B the one bits 20:16 name. For the two transposed
+    // instructions each lane's memory is given a register of its own.
     wire [127:0] qa;
     wire [127:0] qb;
-    wire [4:0]   sq_reg;
+    wire         v_spread;
     wire [4:0]   vw_addr;
     wire [7:0]   vw_we;
     wire [127:0] vw_data;
     n64_rsp_vreg u_vreg (
-        .clk (clk),
-        .ra  (rd),
-        .qa  (qa),
-        .rb  (in_exec ? rt : sq_reg),
-        .qb  (qb),
-        .wa  (vw_addr),
-        .we  (vw_we),
-        .wd  (vw_data)
+        .clk    (clk),
+        .ra     (rd),
+        .qa     (qa),
+        .rb     (rt),
+        .qb     (qb),
+        .spread (v_spread),
+        .turn   (ir[10:8]),
+        .wa     (vw_addr),
+        .we     (vw_we),
+        .wd     (vw_data)
     );
 
     // Byte `j` of a register, byte 0 the highest: a multiplexer, sixteen
@@ -449,198 +490,211 @@ module n64_rsp (
     end
 
     // -----------------------------------------------------------------
-    // Loads and stores: which byte of memory and which byte of which
-    // register step `m_i` is, for each of the kinds.
+    // Loads and stores, each in one access of DMEM.
+    //
+    // Every kind is sixteen bytes of memory, a window, against sixteen
+    // bytes of register, turned against each other by some number of
+    // bytes. Three numbers place it: the line `w_l` and the lane `w_s`
+    // the window begins at — lanes from `w_s` up are in that line, those
+    // below it in the next — and the turn `w_r`: memory lane k stands
+    // against register byte k - w_r.
     // -----------------------------------------------------------------
     wire        m_vec   = (op == 6'd50) | (op == 6'd58);
     wire        m_store = (op == 6'd40) | (op == 6'd41) | (op == 6'd43) | (op == 6'd58);
     wire [4:0]  mk      = ir[15:11];
-    wire [3:0]  mi      = m_i[3:0];
     wire [3:0]  a15     = m_a[3:0];
-    wire [3:0]  a7      = {1'b0, m_a[2:0]};
-    wire [11:0] base8   = {m_a[11:3], 3'b000};
-    wire [11:0] base16  = {m_a[11:4], 4'b0000};
-    wire [4:0]  room    = 5'd16 - {1'b0, me};        // bytes left in the register
+    wire [11:0] ae      = m_a - {8'd0, me};     // the address less the element
+    wire        in_mem  = (state == S_MEM);
+    wire        in_memw = (state == S_MEMW);
 
-    reg  [4:0]  m_n;
+    reg  [7:0]  w_l;
+    reg  [3:0]  w_s;
+    reg  [3:0]  w_r;
     always @(*) begin
-        m_n = 5'd0;
-        if (~m_vec) begin
-            case (op)
-                6'd32, 6'd36, 6'd40: m_n = 5'd1;
-                6'd33, 6'd37, 6'd41: m_n = 5'd2;
-                default:             m_n = 5'd4;
-            endcase
-        end else if (~m_store) begin
-            case (mk)
-                5'd0: m_n = 5'd1;
-                5'd1: m_n = (room < 5'd2) ? room : 5'd2;
-                5'd2: m_n = (room < 5'd4) ? room : 5'd4;
-                5'd3: m_n = (room < 5'd8) ? room : 5'd8;
-                5'd4: m_n = (5'd16 - {1'b0, a15} < room) ? 5'd16 - {1'b0, a15} : room;
-                5'd5: m_n = (a15 > me) ? {1'b0, a15 - me} : 5'd0;
-                5'd6, 5'd7, 5'd8: m_n = 5'd8;
-                5'd9: m_n = (room < 5'd8) ? room : 5'd8;
-                5'd11: m_n = 5'd16;
-                default: m_n = 5'd0;
-            endcase
-        end else begin
-            case (mk)
-                5'd0: m_n = 5'd1;
-                5'd1: m_n = 5'd2;
-                5'd2: m_n = 5'd4;
-                5'd3: m_n = 5'd8;
-                5'd4: m_n = 5'd16 - {1'b0, a15};
-                5'd5: m_n = {1'b0, a15};
-                5'd6, 5'd7, 5'd8: m_n = 5'd8;
-                5'd9: m_n = 5'd4;
-                5'd10, 5'd11: m_n = 5'd16;
-                default: m_n = 5'd0;
-            endcase
-        end
-    end
-
-    // LFV's lane for byte `me + mi`, and SFV's four lanes by element.
-    wire [3:0] fv_b  = me + mi;
-    wire [3:0] fv_o  = {fv_b[2:1], 2'b00} + {fv_b[3], 3'b000};
-    reg  [2:0] sf_lane;
-    reg        sf_ok;
-    always @(*) begin
-        sf_ok = 1'b1;
-        case (me)
-            4'd0, 4'd15: sf_lane = {1'b0, mi[1:0]};
-            4'd1:  sf_lane = {1'b1, ~mi[1], mi[0]};                 // 6 7 4 5
-            4'd4:  sf_lane = {1'b0, mi[1:0] + 2'd1};                // 1 2 3 0
-            4'd5:  sf_lane = {1'b1, mi[1:0] + 2'd3};                // 7 4 5 6
-            4'd8:  sf_lane = {1'b1, mi[1:0]};                       // 4 5 6 7
-            4'd11: sf_lane = {1'b0, mi[1:0] + 2'd3};                // 3 0 1 2
-            4'd12: sf_lane = {1'b1, mi[1:0] + 2'd1};                // 5 6 7 4
-            default: begin sf_lane = 3'd0; sf_ok = 1'b0; end
-        endcase
-    end
-
-    localparam [1:0] W_BYTE = 2'd0;     // one byte of a lane
-    localparam [1:0] W_HI8  = 2'd1;     // the lane is the byte, shifted by 8
-    localparam [1:0] W_HI7  = 2'd2;     // ... by 7
-    localparam [1:0] W_FV   = 2'd3;     // a byte of the byte shifted by 7
-
-    // Where the step is: this half does not look at any register's
-    // contents, since it chooses which register is read.
-    reg [11:0] sq_addr;
-    reg [4:0]  sq_reg_r;
-    reg [3:0]  sq_rb;       // the register byte
-    reg [2:0]  sq_lane;
-    reg [1:0]  sq_mode;
-    wire [3:0] e_even  = {me[3:1], 1'b0};
-    always @(*) begin
-        sq_addr  = m_a + {7'd0, m_i};
-        sq_reg_r = rt;
-        sq_rb    = me + mi;
-        sq_mode  = W_BYTE;
+        w_l = m_a[11:4];
+        w_s = a15;
+        w_r = a15;
         if (m_vec & ~m_store) begin
             case (mk)
-                5'd5: begin                                     // LRV
-                    sq_addr = base16 + {8'd0, mi};
-                    sq_rb   = me + mi - a15;
+                // Register byte j is the byte at the address less the
+                // element, plus j.
+                5'd0, 5'd1, 5'd2, 5'd3, 5'd4: begin
+                    w_l = ae[11:4]; w_s = ae[3:0]; w_r = ae[3:0];
                 end
-                5'd6, 5'd7: begin                               // LPV, LUV
-                    sq_addr = base8 + {8'd0, a7 - me + mi};
-                    sq_mode = (mk == 5'd6) ? W_HI8 : W_HI7;
+                5'd5: begin                                     // LRV: a line down
+                    w_l = ae[11:4] - 8'd1; w_s = ae[3:0]; w_r = ae[3:0];
                 end
-                5'd8: begin                                     // LHV
-                    sq_addr = base8 + {8'd0, a7 - me + {mi[2:0], 1'b0}};
-                    sq_mode = W_HI7;
-                end
-                5'd9: begin                                     // LFV
-                    sq_addr = base8 + {8'd0, a7 - me + fv_o};
-                    sq_mode = W_FV;
+                // The packed loads read a window that begins at the
+                // address rounded down to eight.
+                5'd6, 5'd7, 5'd8, 5'd9: begin
+                    w_s = {m_a[3], 3'b000}; w_r = ae[3:0];
                 end
                 5'd11: begin                                    // LTV
-                    sq_addr  = base8 + {8'd0, me + {m_a[3], 3'b000} + mi};
-                    sq_reg_r = {rt[4:3], me[3:1] + mi[3:1]};
-                    sq_rb    = mi;
+                    w_s = {m_a[3], 3'b000}; w_r = me;
                 end
                 default: ;
             endcase
         end else if (m_vec) begin
             case (mk)
-                5'd5: begin                                     // SRV
-                    sq_addr = base16 + {8'd0, mi};
-                    sq_rb   = me + mi - a15;
+                5'd0, 5'd1, 5'd2, 5'd3, 5'd4, 5'd6, 5'd7: w_r = ae[3:0];
+                5'd5: begin w_s = 4'd0; w_r = ae[3:0]; end       // SRV
+                5'd8, 5'd10: begin                              // SHV, SWV
+                    w_s = {m_a[3], 3'b000}; w_r = ae[3:0];
                 end
-                5'd8:  sq_addr = base8 + {8'd0, a7 + {mi[2:0], 1'b0}};      // SHV
-                5'd9:  sq_addr = base8 + {8'd0, a7 + {mi[1:0], 2'b00}};     // SFV
-                5'd10: sq_addr = base8 + {8'd0, a7 + mi};                   // SWV
-                5'd11: begin                                    // STV
-                    sq_addr  = base8 + {8'd0, a7 - e_even + mi};
-                    sq_reg_r = {rt[4:3], mi[3:1]};
-                    sq_rb    = mi - e_even;
-                end
+                5'd9, 5'd11: w_s = {m_a[3], 3'b000};            // SFV, STV
                 default: ;
             endcase
         end
-        // A packed load writes whole lanes, one a step.
-        sq_lane = (sq_mode == W_HI8 || sq_mode == W_HI7) ? mi[2:0] : sq_rb[3:1];
     end
 
-    // What a store writes at this step, out of the register just chosen.
-    reg  [7:0]  sq_sval;
-    wire [3:0]  spu_i  = me + mi;
-    wire [15:0] spu_l  = vlane(qb, spu_i[2:0]);
-    wire [3:0]  shv_b  = me + {mi[2:0], 1'b0};
-    wire [7:0]  shv_b0 = vbyte(qb, shv_b);
-    wire [7:0]  shv_b1 = vbyte(qb, shv_b + 4'd1);
-    wire [15:0] sf_l   = vlane(qb, sf_lane);
-    wire [7:0]  st_b   = vbyte(qb, sq_rb);
-    always @(*) begin
-        if (~m_vec) begin
-            case (op)
-                6'd40:   sq_sval = b[7:0];
-                6'd41:   sq_sval = mi[0] ? b[7:0] : b[15:8];
-                default: sq_sval = (mi[1:0] == 2'd0) ? b[31:24] : (mi[1:0] == 2'd1) ? b[23:16]
-                                 : (mi[1:0] == 2'd2) ? b[15:8]  : b[7:0];
-            endcase
-        end else begin
-            case (mk)
-                // SPV, SUV: by 8 bits in one half of the register and by
-                // 7 in the other.
-                5'd6, 5'd7: sq_sval = (spu_i[3] == (mk == 5'd7)) ? spu_l[15:8] : spu_l[14:7];
-                5'd8:    sq_sval = {shv_b0[6:0], shv_b1[7]};                // SHV
-                5'd9:    sq_sval = sf_ok ? sf_l[14:7] : 8'd0;               // SFV
-                default: sq_sval = st_b;
-            endcase
+    // What a store puts against the window, before it is turned.
+    wire [127:0] st_pack;       // SPV, SUV: a lane to a byte
+    wire [127:0] st_half;       // SHV: seven bits and one of the next byte
+    generate
+        for (g = 0; g < 16; g = g + 1) begin : g_st
+            wire [15:0] ln = qb[127 - 16 * (g % 8) -: 16];
+            assign st_pack[127 - 8 * g -: 8] =
+                ((g < 8) == (mk == 5'd6)) ? ln[15:8] : ln[14:7];
+            wire [7:0] b0 = qb[127 - 8 * g -: 8];
+            wire [7:0] b1 = qb[127 - 8 * ((g + 1) % 16) -: 8];
+            assign st_half[127 - 8 * g -: 8] = {b0[6:0], b1[7]};
         end
-    end
-    assign sq_reg = sq_reg_r;
-
-    // The byte a load read, and the lane it makes of the lane that was.
-    reg  [1:0]  m_lo;
-    wire [7:0]  ld_b = (m_lo == 2'd0) ? dm_q[31:24] : (m_lo == 2'd1) ? dm_q[23:16]
-                     : (m_lo == 2'd2) ? dm_q[15:8]  : dm_q[7:0];
-    wire [15:0] ld_old = vlane(qb, sq_lane);
-    reg  [15:0] ld_new;
+    endgenerate
+    // SFV: four lanes that depend on the element, and for most elements
+    // nothing.
+    reg  [11:0] sf_sel;         // three bits a lane
+    reg         sf_ok;
     always @(*) begin
-        case (sq_mode)
-            W_HI8:   ld_new = {ld_b, 8'd0};
-            W_HI7:   ld_new = {1'b0, ld_b, 7'd0};
-            W_FV:    ld_new = sq_rb[0] ? {ld_old[15:8], ld_b[0], 7'd0}
-                                       : {1'b0, ld_b[7:1], ld_old[7:0]};
-            default: ld_new = sq_rb[0] ? {ld_old[15:8], ld_b} : {ld_b, ld_old[7:0]};
+        sf_ok = 1'b1;
+        case (me)
+            4'd0, 4'd15: sf_sel = {3'd0, 3'd1, 3'd2, 3'd3};
+            4'd1:        sf_sel = {3'd6, 3'd7, 3'd4, 3'd5};
+            4'd4:        sf_sel = {3'd1, 3'd2, 3'd3, 3'd0};
+            4'd5:        sf_sel = {3'd7, 3'd4, 3'd5, 3'd6};
+            4'd8:        sf_sel = {3'd4, 3'd5, 3'd6, 3'd7};
+            4'd11:       sf_sel = {3'd3, 3'd0, 3'd1, 3'd2};
+            4'd12:       sf_sel = {3'd5, 3'd6, 3'd7, 3'd4};
+            default: begin sf_sel = 12'd0; sf_ok = 1'b0; end
         endcase
     end
+    wire [15:0] sf_l0 = vlane(qb, sf_sel[11:9]);
+    wire [15:0] sf_l1 = vlane(qb, sf_sel[8:6]);
+    wire [15:0] sf_l2 = vlane(qb, sf_sel[5:3]);
+    wire [15:0] sf_l3 = vlane(qb, sf_sel[2:0]);
+    wire [127:0] st_four = sf_ok ? {sf_l0[14:7], 24'd0, sf_l1[14:7], 24'd0,
+                                    sf_l2[14:7], 24'd0, sf_l3[14:7], 24'd0} : 128'd0;
+    wire [127:0] st_gpr  = (op == 6'd40) ? {b[7:0], 120'd0}
+                         : (op == 6'd41) ? {b[15:0], 112'd0} : {b, 96'd0};
+    wire [127:0] st_in   = ~m_vec       ? st_gpr
+                         : (mk == 5'd6 || mk == 5'd7) ? st_pack
+                         : (mk == 5'd8) ? st_half
+                         : (mk == 5'd9) ? st_four
+                         :                qb;
+    // One rotator serves both ways. For a store, memory lane k takes byte
+    // k - w_r of that; for a load, in the cycle the window arrives, byte
+    // i is the byte that stands against register byte i; and a word for
+    // the processor or a DMA passes through it unturned.
+    wire [127:0] wd_wide;
+    wire         dm_rsp  = in_mem | in_memw;
+    wire [127:0] rot_in  = in_memw ? dl_q : dm_rsp ? st_in : wd_wide;
+    wire [3:0]   rot_n   = in_memw ? w_r  : dm_rsp ? (4'd0 - w_r) : 4'd0;
+    wire [127:0] rot_out = rot16(rot_in, rot_n);
 
-    wire in_mem   = (state == S_MEM);
-    wire in_memw  = (state == S_MEMW);
-    wire m_done   = in_mem & (m_i == m_n);
-    wire m_rd     = in_mem & ~m_done & ~m_store;
-    wire m_wr     = in_mem & ~m_done & m_store;
+    // Which lanes a store writes: by how far each is past the address.
+    wire [15:0] st_en;
+    wire [4:0]  q_room = 5'd16 - {1'b0, a15};
+    generate
+        for (g = 0; g < 16; g = g + 1) begin : g_en
+            wire [3:0] k = g;
+            wire [3:0] d = k - a15;
+            reg        en;
+            always @(*) begin
+                if (~m_vec) begin
+                    case (op)
+                        6'd40:   en = (d == 4'd0);
+                        6'd41:   en = (d[3:1] == 3'd0);
+                        default: en = (d[3:2] == 2'd0);
+                    endcase
+                end else begin
+                    case (mk)
+                        5'd0:    en = (d == 4'd0);
+                        5'd1:    en = (d[3:1] == 3'd0);
+                        5'd2:    en = (d[3:2] == 2'd0);
+                        5'd3, 5'd6, 5'd7: en = ~d[3];
+                        5'd4:    en = ({1'b0, d} < q_room);
+                        5'd5:    en = (k < a15);
+                        5'd8:    en = ~d[0];
+                        5'd9:    en = (d[1:0] == 2'd0);
+                        5'd10, 5'd11: en = 1'b1;
+                        default: en = 1'b0;
+                    endcase
+                end
+            end
+            assign st_en[g] = en;
+        end
+    endgenerate
 
-    // A scalar load's value, once all of it is in.
-    wire [31:0] ld_val = (op == 6'd32) ? {{24{ld_acc[7]}}, ld_acc[7:0]}
-                       : (op == 6'd36) ? {24'd0, ld_acc[7:0]}
-                       : (op == 6'd33) ? {{16{ld_acc[15]}}, ld_acc[15:0]}
-                       : (op == 6'd37) ? {16'd0, ld_acc[15:0]}
-                       :                 ld_acc;
+    // A load: the window as it came, turned so that byte i is the byte
+    // that stands against register byte i.
+    wire [127:0] ld_rot = rot_out;
+    wire [31:0]  ld_w   = ld_rot[127:96];
+    wire [31:0]  ld_val = (op == 6'd32) ? {{24{ld_w[31]}}, ld_w[31:24]}
+                        : (op == 6'd36) ? {24'd0, ld_w[31:24]}
+                        : (op == 6'd33) ? {{16{ld_w[31]}}, ld_w[31:16]}
+                        : (op == 6'd37) ? {16'd0, ld_w[31:16]}
+                        :                 ld_w;
+
+    // What each register byte becomes, and whether it is written.
+    wire [127:0] ld_new;
+    wire [15:0]  ld_mask;
+    wire [4:0]   r_from = 5'd16 - {1'b0, a15} + {1'b0, me};  // LRV's first byte
+    wire [3:0]   m_len  = (mk == 5'd0) ? 4'd1 : (mk == 5'd1) ? 4'd2
+                        : (mk == 5'd2) ? 4'd4 : 4'd8;
+    generate
+        for (g = 0; g < 8; g = g + 1) begin : g_ld
+            // The byte a packed load gives lane g: LPV and LUV the g-th,
+            // LHV every other one, LFV every fourth and then from eight on.
+            wire [3:0] fv = (g < 4) ? 4 * g : (4 * g + 8) % 16;
+            wire [3:0] px = (mk == 5'd8) ? 2 * g : (mk == 5'd9) ? fv : g;
+            wire [7:0] pb = vbyte(ld_rot, px);
+            wire [15:0] pl = (mk == 5'd6) ? {pb, 8'd0} : {1'b0, pb, 7'd0};
+            wire        is_pk = (mk == 5'd6) | (mk == 5'd7) | (mk == 5'd8) | (mk == 5'd9);
+            assign ld_new[127 - 16 * g -: 16] =
+                is_pk ? pl : ld_rot[127 - 16 * g -: 16];
+        end
+        for (g = 0; g < 16; g = g + 1) begin : g_lm
+            wire [3:0] j  = g;
+            wire [3:0] de = j - me;
+            wire       past = (j >= me);
+            reg        mk_b;
+            always @(*) begin
+                case (mk)
+                    5'd0, 5'd1, 5'd2, 5'd3: mk_b = past & (de < m_len);
+                    5'd4:    mk_b = past & ({1'b0, de} < q_room);
+                    5'd5:    mk_b = ({1'b0, j} >= r_from);
+                    5'd6, 5'd7, 5'd8, 5'd11: mk_b = 1'b1;
+                    5'd9:    mk_b = past & ~de[3];
+                    default: mk_b = 1'b0;
+                endcase
+            end
+            assign ld_mask[g] = mk_b;
+        end
+    endgenerate
+    wire [127:0] ld_merge;
+    wire [7:0]   ld_lanes;
+    generate
+        for (g = 0; g < 8; g = g + 1) begin : g_mg
+            assign ld_merge[127 - 16 * g -: 8] =
+                ld_mask[2 * g] ? ld_new[127 - 16 * g -: 8] : qb[127 - 16 * g -: 8];
+            assign ld_merge[119 - 16 * g -: 8] =
+                ld_mask[2 * g + 1] ? ld_new[119 - 16 * g -: 8] : qb[119 - 16 * g -: 8];
+            assign ld_lanes[g] = ld_mask[2 * g] | ld_mask[2 * g + 1];
+        end
+    endgenerate
+
+    wire m_wr   = in_mem & m_store;
+    wire m_done = (in_mem & m_store) | in_memw;
+    assign v_spread = m_vec & (mk == 5'd11) & (in_mem | in_memw);
 
     // -----------------------------------------------------------------
     // The vector unit.
@@ -658,9 +712,16 @@ module n64_rsp (
     endfunction
 
     wire [15:0] rc_pick = vlane(qb, ve[2:0]);
+    // The eight lanes are computed four at a time, in two cycles, by four
+    // copies of the lane's logic: lanes 0 to 3 and then lanes 4 to 7. A
+    // reciprocal's last two cycles are its two.
     wire in_vec  = (state == S_VEC);
+    wire in_vec2 = (state == S_VEC2);
+    wire in_rcp1 = (state == S_RCP1);
     wire in_rcp2 = (state == S_RCP2);
-    wire vec_fin = in_vec | in_rcp2;
+    wire v_ph1   = in_vec2 | in_rcp2;       // the second four
+    wire v_act   = in_vec | in_rcp1 | v_ph1;
+    wire vec_fin = v_ph1;
     wire [5:0] vfn = ir_r[5:0];
     wire [3:0] vee = ir_r[24:21];
     wire [2:0] vde = ir_r[13:11];
@@ -668,13 +729,66 @@ module n64_rsp (
     wire mul_sa = (fn[2:0] != 3'd4) & (fn[2:0] != 3'd6);
     wire mul_sb = (fn[2:0] != 3'd4) & (fn[2:0] != 3'd5);
 
-    wire [127:0] bc_vt;
-    wire [127:0] v_res;
-    wire [7:0]   v_res_we;
-    wire [7:0]   v_c, v_ne, v_cl, v_ch, v_ce;
-    wire [383:0] v_acc;
+    // What kind of instruction it is, for the lanes: decoded once here
+    // and not eight times there. n64_rsp_lane says what the fields are.
+    localparam [3:0] R_BIG = 4'd0, R_SAT = 4'd1, R_SUM = 4'd2, R_ZERO = 4'd3,
+                     R_LOG = 4'd4, R_SAR = 4'd5, R_CMP = 4'd6, R_CL = 4'd7,
+                     R_CH = 4'd8, R_CR = 4'd9, R_MRG = 4'd10, R_ABS = 4'd11,
+                     R_ONE = 4'd12, R_NONE = 4'd13;
+    localparam [2:0] N_ADD = 3'd0, N_ADC = 3'd1, N_SBB = 3'd2, N_SUB = 3'd3,
+                     N_CL = 3'd4, N_CH = 3'd5;
+    localparam [1:0] K_MID = 2'd0, K_LOW = 2'd1, K_UNS = 2'd2, K_Q = 2'd3;
+    localparam [1:0] B_ACC = 2'd0, B_ZERO = 2'd1, B_HALF = 2'd2, B_Q = 2'd3;
+    localparam [1:0] T_P = 2'd0, T_RND = 2'd1, T_AQ = 2'd2, T_NONE = 2'd3;
+    // A multiply that begins the accumulator again, or adds to it.
+    wire [1:0] b_mul = vfn[3] ? B_ACC : B_ZERO;
+    wire [1:0] b_mlf = vfn[3] ? B_ACC : B_HALF;
+    reg  [14:0] v_ctl;
+    always @(*) begin
+        v_ctl = {R_NONE, N_ADD, K_MID, B_ACC, T_NONE, 2'd0};
+        case (vfn)
+            6'd0, 6'd8:   v_ctl = {R_BIG, N_ADD, K_MID, b_mlf, T_P, 2'd0};  // VMULF, VMACF
+            6'd1, 6'd9:   v_ctl = {R_BIG, N_ADD, K_UNS, b_mlf, T_P, 2'd0};  // VMULU, VMACU
+            6'd4, 6'd12:  v_ctl = {R_BIG, N_ADD, K_LOW, b_mul, T_P, 2'd1};  // VMUDL, VMADL
+            6'd5, 6'd13:  v_ctl = {R_BIG, N_ADD, K_MID, b_mul, T_P, 2'd2};  // VMUDM, VMADM
+            6'd6, 6'd14:  v_ctl = {R_BIG, N_ADD, K_LOW, b_mul, T_P, 2'd2};  // VMUDN, VMADN
+            6'd7, 6'd15:  v_ctl = {R_BIG, N_ADD, K_MID, b_mul, T_P, 2'd3};  // VMUDH, VMADH
+            6'd2, 6'd10:  v_ctl = {R_BIG, N_ADD, K_MID, B_ACC, T_RND, 2'd0}; // VRNDP, VRNDN
+            6'd3:         v_ctl = {R_BIG, N_ADD, K_Q, B_Q, T_P, 2'd3};      // VMULQ
+            6'd11:        v_ctl = {R_BIG, N_ADD, K_Q, B_ACC, T_AQ, 2'd0};   // VMACQ
+            6'd16:        v_ctl = {R_SAT, N_ADC, K_MID, B_ACC, T_NONE, 2'd0};
+            6'd17:        v_ctl = {R_SAT, N_SBB, K_MID, B_ACC, T_NONE, 2'd0};
+            6'd19:        v_ctl = {R_ABS, N_ADD, K_MID, B_ACC, T_NONE, 2'd0};
+            6'd20:        v_ctl = {R_SUM, N_ADD, K_MID, B_ACC, T_NONE, 2'd0};
+            6'd21:        v_ctl = {R_SUM, N_SUB, K_MID, B_ACC, T_NONE, 2'd0};
+            // Numbers that are no instruction: the sum to the accumulator
+            // and zero to the register.
+            6'd18, 6'd22, 6'd23, 6'd24, 6'd25, 6'd26, 6'd27, 6'd28,
+            6'd30, 6'd31, 6'd46, 6'd47,
+            6'd56, 6'd57, 6'd58, 6'd59, 6'd60, 6'd61, 6'd62:
+                          v_ctl = {R_ZERO, N_ADD, K_MID, B_ACC, T_NONE, 2'd0};
+            6'd29:        v_ctl = {R_SAR, N_ADD, K_MID, B_ACC, T_NONE, 2'd0};
+            6'd32, 6'd33, 6'd34, 6'd35:
+                          v_ctl = {R_CMP, N_SUB, K_MID, B_ACC, T_NONE, 2'd0};
+            6'd36:        v_ctl = {R_CL, N_CL, K_MID, B_ACC, T_NONE, 2'd0};
+            6'd37:        v_ctl = {R_CH, N_CH, K_MID, B_ACC, T_NONE, 2'd0};
+            6'd38:        v_ctl = {R_CR, N_CH, K_MID, B_ACC, T_NONE, 2'd0};
+            6'd39:        v_ctl = {R_MRG, N_ADD, K_MID, B_ACC, T_NONE, 2'd0};
+            6'd40, 6'd41, 6'd42, 6'd43, 6'd44, 6'd45:
+                          v_ctl = {R_LOG, N_ADD, K_MID, B_ACC, T_NONE, 2'd0};
+            6'd48, 6'd49, 6'd50, 6'd51, 6'd52, 6'd53, 6'd54:
+                          v_ctl = {R_ONE, N_ADD, K_MID, B_ACC, T_NONE, 2'd0};
+            default: ;                                      // VNOP, VNULL
+        endcase
+    end
 
-    genvar g;
+    wire [127:0] bc_vt;
+    wire [63:0]  u_res;         // four lanes' results
+    wire [3:0]   u_res_we;
+    wire [3:0]   u_c, u_ne, u_cl, u_ch, u_ce;
+    wire [191:0] u_acc;
+    wire [271:0] p_all;         // the eight products, as registered
+
     generate
         for (g = 0; g < 8; g = g + 1) begin : g_v
             wire [15:0] x_vs = qa[127 - 16 * g -: 16];
@@ -687,27 +801,36 @@ module n64_rsp (
             always @(posedge clk) begin
                 if (in_exec) p_r <= pp;
             end
+            assign p_all[34 * g +: 34] = p_r;
+        end
+        // The accumulator and the flags are kept so that the four lanes
+        // about to be computed are always the low half: each cycle of the
+        // two puts the new values in the high half and brings the other
+        // four down, and after both everything is where it was. The
+        // operands and products are picked by which cycle it is.
+        for (g = 0; g < 4; g = g + 1) begin : g_u
             n64_rsp_lane u_lane (
                 .func   (vfn),
+                .ctl    (v_ctl),
                 .e      (vee),
                 .vs_odd (ir_r[11]),
-                .vs     (vs_r[127 - 16 * g -: 16]),
-                .vt     (vt_r[127 - 16 * g -: 16]),
-                .p      (p_r),
+                .vs     (v_ph1 ? vs_r[63 - 16 * g -: 16] : vs_r[127 - 16 * g -: 16]),
+                .vt     (v_ph1 ? vt_r[63 - 16 * g -: 16] : vt_r[127 - 16 * g -: 16]),
+                .p      (v_ph1 ? p_all[34 * (g + 4) +: 34] : p_all[34 * g +: 34]),
                 .acc    (acc[48 * g +: 48]),
                 .c      (vco[g]),
                 .ne     (vco[8 + g]),
                 .cl     (vcc[g]),
                 .ch     (vcc[8 + g]),
                 .ce     (vce[g]),
-                .res    (v_res[127 - 16 * g -: 16]),
-                .res_we (v_res_we[g]),
-                .acc_n  (v_acc[48 * g +: 48]),
-                .c_n    (v_c[g]),
-                .ne_n   (v_ne[g]),
-                .cl_n   (v_cl[g]),
-                .ch_n   (v_ch[g]),
-                .ce_n   (v_ce[g])
+                .res    (u_res[63 - 16 * g -: 16]),
+                .res_we (u_res_we[g]),
+                .acc_n  (u_acc[48 * g +: 48]),
+                .c_n    (u_c[g]),
+                .ne_n   (u_ne[g]),
+                .cl_n   (u_cl[g]),
+                .ch_n   (u_ch[g]),
+                .ce_n   (u_ce[g])
             );
         end
     endgenerate
@@ -785,16 +908,17 @@ module n64_rsp (
     // The vector registers' one write port.
     wire ld_vec  = in_memw & m_vec;
     wire mtc2    = x_done & x_mtc2;
-    assign vw_addr = ld_vec ? sq_reg : mtc2 ? rd : ir_r[10:6];
-    assign vw_we   = ld_vec   ? (8'h01 << sq_lane)
+    assign vw_addr = ld_vec ? rt : mtc2 ? rd : ir_r[10:6];
+    assign vw_we   = ld_vec   ? ld_lanes
                    : mtc2     ? (mt_we0 | mt_we1)
-                   : ~vec_fin ? 8'h00
-                   : v_single ? (8'h01 << vde)
-                   :            v_res_we;
-    assign vw_data = ld_vec   ? {8{ld_new}}
+                   : v_single ? (vec_fin ? (8'h01 << vde) : 8'h00)
+                   : in_vec   ? {4'b0000, u_res_we}
+                   : in_vec2  ? {u_res_we, 4'b0000}
+                   :            8'h00;
+    assign vw_data = ld_vec   ? ld_merge
                    : mtc2     ? (({8{mt_new0}} & mt_mask) | ({8{mt_new1}} & ~mt_mask))
                    : v_single ? {8{sl_res}}
-                   :            v_res;
+                   :            {u_res, u_res};
 
     // -----------------------------------------------------------------
     // The SP's registers, as the RSP and the processor both reach them.
@@ -843,7 +967,8 @@ module n64_rsp (
     wire dma_put  = dma_act & (dma_st == D_PUT);
     wire dma_mem_use = dma_act;
     wire [9:0]  dma_word = {dma_mem[11:3], dma_half};
-    wire [31:0] dma_q    = dma_mem[12] ? im_q : dm_q;
+    wire [31:0] dm_q_w;
+    wire [31:0] dma_q    = dma_mem[12] ? im_q : dm_q_w;
     wire [31:0] dma_pd   = dma_half ? dma_buf[31:0] : dma_buf[63:32];
     wire        dma_last = (dma_left == 10'd1);
 
@@ -855,39 +980,58 @@ module n64_rsp (
     assign wr_data   = {2'b00, dma_buf[63:48]};
     assign wr_be     = 2'b11;
 
-    // The processor's side. A memory is granted in a cycle the RSP leaves
-    // it alone, a register in one in which the RSP is not decoding, and
-    // the answer is the cycle after.
+    // The processor's side. It is served between instructions: a request
+    // makes the core stop after the instruction in flight, the access is
+    // made in that idle cycle and answered in the next, and the core
+    // fetches again.
     reg        rp_busy;
     reg        rp_mem;
     reg        rp_imem;
+    reg [1:0]  wq_sel;
     reg [31:0] rp_data;
     wire [3:0] rp_page  = reg_addr[19:16];
     wire       rp_ismem = (rp_page[3:2] == 2'b00);
     wire       rp_isim  = reg_addr[12];
     wire       rp_isreg = (rp_page == 4'd4);
     wire       rp_ispc  = (rp_page == 4'd8);
-    wire       go       = ~halted & ~dma_busy;
-    wire       im_rsp   = (state == S_IDLE) & go;
-    wire       dm_rsp   = in_mem | in_memw;
+    wire       in_idle  = (state == S_IDLE);
     wire       rp_ask   = reg_req & ~rp_busy;
+    wire       go       = ~halted & ~dma_busy & ~rp_ask;
     wire       rp_dmareg = rp_isreg & reg_we & ~reg_addr[4];
-    wire       rp_grant = rp_ask & (rp_ismem ? (~dma_busy & (rp_isim ? ~im_rsp : ~dm_rsp))
-                                             : (~in_exec & ~(dma_busy & rp_dmareg)));
+    wire       rp_grant = rp_ask & in_idle & ~(dma_busy & (rp_ismem | rp_dmareg));
     wire       rp_sp_rd = rp_grant & rp_isreg & ~reg_we;
     wire       rp_sp_wr = rp_grant & rp_isreg & reg_we;
+    // A word of DMEM, for the processor and for DMA: four of the lanes.
+    wire [31:0] dm_q = (wq_sel == 2'd0) ? dl_q[127:96] : (wq_sel == 2'd1) ? dl_q[95:64]
+                     : (wq_sel == 2'd2) ? dl_q[63:32]  :                    dl_q[31:0];
+    assign dm_q_w    = dm_q;
     assign reg_ready = rp_busy;
     assign reg_rdata = rp_mem ? (rp_imem ? im_q : dm_q) : rp_data;
     assign irq       = intr;
 
-    assign im_addr = dma_mem_use ? dma_word : im_rsp ? pc : reg_addr[11:2];
+    // IMEM: while an instruction runs, the one after it is being read.
+    assign im_addr = dma_mem_use ? dma_word
+                   : ~in_idle    ? npc
+                   : rp_ask      ? reg_addr[11:2] : pc;
     assign im_we   = (dma_put & dma_mem[12]) | (rp_grant & rp_ismem & rp_isim & reg_we);
     assign im_wd   = dma_put ? dma_pd : reg_wdata;
-    assign dm_addr = dma_mem_use ? dma_word : dm_rsp ? sq_addr[11:2] : reg_addr[11:2];
-    assign dm_we   = m_wr ? (4'b1000 >> sq_addr[1:0])
-                   : ((dma_put & ~dma_mem[12])
-                      | (rp_grant & rp_ismem & ~rp_isim & reg_we)) ? 4'b1111 : 4'b0000;
-    assign dm_wd   = m_wr ? {4{sq_sval}} : dma_put ? dma_pd : reg_wdata;
+
+    // DMEM: the core's window, or one word.
+    wire [9:0]  wd_addr = dma_mem_use ? dma_word : reg_addr[11:2];
+    wire        wd_we   = (dma_put & ~dma_mem[12]) | (rp_grant & rp_ismem & ~rp_isim & reg_we);
+    wire [31:0] wd_data = dma_put ? dma_pd : reg_wdata;
+    assign wd_wide = {4{wd_data}};
+    wire [7:0]  w_l1    = w_l + 8'd1;
+    generate
+        for (g = 0; g < 16; g = g + 1) begin : g_da
+            wire [3:0] k = g;
+            assign dl_addr[127 - 8 * g -: 8] =
+                dm_rsp ? ((k < w_s) ? w_l1 : w_l) : wd_addr[9:2];
+            assign dl_we[g] = dm_rsp ? (m_wr & st_en[g])
+                                     : (wd_we & (wd_addr[1:0] == k[3:2]));
+            assign dl_wd[127 - 8 * g -: 8] = rot_out[127 - 8 * g -: 8];
+        end
+    endgenerate
 
     // One write of a register a cycle: the RSP's MTC0, or the processor's.
     wire        c0_wr  = x_done & x_c0wr;
@@ -905,6 +1049,11 @@ module n64_rsp (
         end
     endfunction
     wire sstep_n = st_wr ? pair(sstep, sw_v[5], sw_v[6]) : sstep;
+    // Whether the next instruction follows at once: not if this one
+    // halted the core or began a DMA, and not if the processor is asking.
+    wire c0_halt  = c0_wr & (rd[2:0] == 3'd4) & b[1] & ~b[0];
+    wire c0_dma   = c0_wr & (rd[2:1] == 2'b01);
+    wire run_on   = ~(x_done & x_break) & ~sstep_n & ~c0_halt & ~c0_dma & ~rp_ask;
 
     wire sema_rd = (x_done & x_c0rd & (rd[2:0] == 3'd7))
                  | (rp_sp_rd & (reg_addr[4:2] == 3'd7));
@@ -917,9 +1066,6 @@ module n64_rsp (
             npc      <= 10'd1;
             ir_r     <= 32'd0;
             m_a      <= 12'd0;
-            m_i      <= 5'd0;
-            m_lo     <= 2'd0;
-            ld_acc   <= 32'd0;
             halted   <= 1'b1;
             broke    <= 1'b0;
             sstep    <= 1'b0;
@@ -957,11 +1103,13 @@ module n64_rsp (
             rp_busy  <= 1'b0;
             rp_mem   <= 1'b0;
             rp_imem  <= 1'b0;
+            wq_sel   <= 2'd0;
             rp_data  <= 32'd0;
             acc      <= 384'd0;
         end else begin
             // ---- the processor's port ----
             rp_busy <= rp_grant;
+            wq_sel  <= wd_addr[1:0];
             if (rp_grant) begin
                 rp_mem  <= rp_ismem;
                 rp_imem <= rp_isim;
@@ -1010,7 +1158,6 @@ module n64_rsp (
                 S_EXEC: begin
                     ir_r <= im_q;
                     m_a  <= m_a_n;
-                    m_i  <= 5'd0;
                     vs_r <= qa;
                     vt_r <= bc_vt;
                     rc_lane <= rc_pick;
@@ -1019,19 +1166,10 @@ module n64_rsp (
                     else if (x_vec) state <= S_VEC;
                     else if (x_dp)  state <= S_DP;
                 end
-                S_MEM: begin
-                    if (m_rd) begin
-                        m_lo  <= sq_addr[1:0];
-                        state <= S_MEMW;
-                    end else if (m_wr) begin
-                        m_i <= m_i + 5'd1;
-                    end
-                end
-                S_MEMW: begin
-                    ld_acc <= {ld_acc[23:0], ld_b};
-                    m_i    <= m_i + 5'd1;
-                    state  <= S_MEM;
-                end
+                // A store is written here; a load's window arrives in the
+                // next cycle.
+                S_MEM: if (~m_store) state <= S_MEMW;
+                S_VEC: state <= S_VEC2;
                 S_RCP0: begin
                     rc_data <= rc_abs;
                     rc_mask <= rc_in[31];
@@ -1112,11 +1250,13 @@ module n64_rsp (
             end
 
             // ---- the vector unit's results ----
+            if (v_act) begin
+                acc <= {u_acc, acc[383:192]};
+                vco <= {u_ne, vco[15:12], u_c, vco[7:4]};
+                vcc <= {u_ch, vcc[15:12], u_cl, vcc[7:4]};
+                vce <= {u_ce, vce[7:4]};
+            end
             if (vec_fin) begin
-                acc <= v_acc;
-                vco <= {v_ne, v_c};
-                vcc <= {v_ch, v_cl};
-                vce <= v_ce;
                 if (v_single & v_high) begin
                     div_in <= rc_lane;
                     div_dp <= 1'b1;
@@ -1135,7 +1275,7 @@ module n64_rsp (
 
             // ---- an instruction completes ----
             if (commit) begin
-                state <= S_IDLE;
+                state <= run_on ? S_EXEC : S_IDLE;
                 pc    <= npc;
                 npc   <= (x_done & x_taken) ? x_target : npc4;
                 if (x_done & x_break) begin

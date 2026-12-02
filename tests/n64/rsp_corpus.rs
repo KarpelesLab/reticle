@@ -898,11 +898,13 @@ pub fn tables_verilog() -> String {
          // What it does not do\n\
          //   Compute anything: the normalising and the shifts are n64_rsp's.\n\
          module n64_rsp_rom (\n    input  wire        clk,\n    input  wire [9:0]  addr,\n    \
-         output reg  [15:0] q\n);\n    always @(posedge clk) begin\n        case (addr)\n",
+         output reg  [15:0] q\n);\n    // A memory with its contents, so that it is a block RAM and not 2 600\n    \
+         // lookup tables, which is what the same words cost as a `case`.\n    \
+         reg [15:0] rom [0:1023];\n    initial begin\n",
     );
     for (i, v) in rcp.iter().chain(rsq.iter()).enumerate() {
-        let _ = writeln!(out, "            10'd{i}: q <= 16'h{v:04X};");
+        let _ = writeln!(out, "        rom[{i}] = 16'h{v:04X};");
     }
-    out.push_str("            default: q <= 16'h0000;\n        endcase\n    end\nendmodule\n");
+    out.push_str("    end\n    always @(posedge clk) q <= rom[addr];\nendmodule\n");
     out
 }
