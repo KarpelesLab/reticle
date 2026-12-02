@@ -19,12 +19,13 @@
 //! What none of this catches: anything the executor has wrong, which only
 //! n64-systemtest stands against, and for the vector unit's arithmetic
 //! nothing else does — `ip/cpu/n64_rsp/README.md` says so at length.
-//! SP DMA is not built and so not tested. Nothing has run on a part.
+//! Nothing has run on a part, or against the real `n64_rdram`.
 
 #![cfg(all(feature = "verilog", feature = "sim"))]
 
 mod n64;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -163,8 +164,39 @@ struct Rsp<'d> {
     dbg_reg: NetHandle,
     dbg_data: NetHandle,
     halted: NetHandle,
+    ram: Rdram,
     clocks: u64,
     end: Outcome,
+}
+
+/// RDRAM behind the console's RDRAM port, as `n64_rdram` builds it
+/// (`docs/n64.md` 3.3): `cmd_ready` is a register that rises for one
+/// cycle after the port has been seen asking; a write's beats are taken
+/// as they are offered; a read's come a few cycles on, with no ready.
+struct Rdram {
+    cmd_valid: NetHandle,
+    cmd_ready: NetHandle,
+    cmd_we: NetHandle,
+    cmd_addr: NetHandle,
+    cmd_len: NetHandle,
+    wr_valid: NetHandle,
+    wr_ready: NetHandle,
+    wr_data: NetHandle,
+    wr_be: NetHandle,
+    rd_valid: NetHandle,
+    rd_data: NetHandle,
+    rd_last: NetHandle,
+    /// Sixteen-bit words by their address.
+    mem: HashMap<u32, u16>,
+    state: RamState,
+}
+
+#[derive(Clone, Copy)]
+enum RamState {
+    Idle,
+    Granted,
+    Write { addr: u32, left: u32 },
+    Read { addr: u32, left: u32, wait: u32 },
 }
 
 impl<'d> Rsp<'d> {
@@ -197,6 +229,22 @@ impl<'d> Rsp<'d> {
             dbg_reg: net("dbg_reg"),
             dbg_data: net("dbg_data"),
             halted: net("halted"),
+            ram: Rdram {
+                cmd_valid: net("cmd_valid"),
+                cmd_ready: net("cmd_ready"),
+                cmd_we: net("cmd_we"),
+                cmd_addr: net("cmd_addr"),
+                cmd_len: net("cmd_len"),
+                wr_valid: net("wr_valid"),
+                wr_ready: net("wr_ready"),
+                wr_data: net("wr_data"),
+                wr_be: net("wr_be"),
+                rd_valid: net("rd_valid"),
+                rd_data: net("rd_data"),
+                rd_last: net("rd_last"),
+                mem: HashMap::new(),
+                state: RamState::Idle,
+            },
             sim,
             clocks: 0,
             end: Outcome {
@@ -210,6 +258,11 @@ impl<'d> Rsp<'d> {
             ("dp_ready", 1, 1),
             ("dp_rdata", 32, 0),
             ("reg_req", 1, 0),
+            ("cmd_ready", 1, 0),
+            ("wr_ready", 1, 0),
+            ("rd_valid", 1, 0),
+            ("rd_data", 18, 0),
+            ("rd_last", 1, 0),
             ("rst_n", 1, 0),
         ] {
             let net = rsp.net_named(name);
@@ -229,9 +282,110 @@ impl<'d> Rsp<'d> {
             .unwrap_or_else(|| panic!("{} holds x: {value}", self.sim.net_name(net)))
     }
 
+    /// RDRAM's side of one cycle: what it drives, from what it sees.
+    fn rdram(&mut self) {
+        let bit = |v: bool| Logic::from_u64(u64::from(v), 1);
+        let ram = &self.ram;
+        let (cmd_ready, wr_ready, rd_valid, rd_data, rd_last) = (
+            ram.cmd_ready,
+            ram.wr_ready,
+            ram.rd_valid,
+            ram.rd_data,
+            ram.rd_last,
+        );
+        let mut drive = (false, false, None::<(u16, bool)>);
+        let next = match self.ram.state {
+            RamState::Idle => {
+                if self.get(self.ram.cmd_valid) == 1 {
+                    RamState::Granted
+                } else {
+                    RamState::Idle
+                }
+            }
+            RamState::Granted => {
+                assert_eq!(
+                    self.get(self.ram.cmd_valid),
+                    1,
+                    "the command was withdrawn before it was taken"
+                );
+                drive.0 = true;
+                let addr = u32::try_from(self.get(self.ram.cmd_addr)).expect("22 bits");
+                let left = u32::try_from(self.get(self.ram.cmd_len)).expect("4 bits") + 1;
+                assert!(
+                    (addr & 0x1FF) + left <= 0x200,
+                    "a burst from {addr:x} of {left} words crosses a row"
+                );
+                if self.get(self.ram.cmd_we) == 1 {
+                    RamState::Write { addr, left }
+                } else {
+                    RamState::Read {
+                        addr,
+                        left,
+                        wait: 2,
+                    }
+                }
+            }
+            RamState::Write { addr, left } => {
+                drive.1 = true;
+                if self.get(self.ram.wr_valid) == 1 {
+                    let data = u16::try_from(self.get(self.ram.wr_data) & 0xFFFF).expect("16");
+                    let be = self.get(self.ram.wr_be);
+                    let old = self.ram.mem.get(&addr).copied().unwrap_or(0);
+                    let mut word = old;
+                    if be & 2 != 0 {
+                        word = (word & 0x00FF) | (data & 0xFF00);
+                    }
+                    if be & 1 != 0 {
+                        word = (word & 0xFF00) | (data & 0x00FF);
+                    }
+                    self.ram.mem.insert(addr, word);
+                    if left == 1 {
+                        RamState::Idle
+                    } else {
+                        RamState::Write {
+                            addr: addr + 1,
+                            left: left - 1,
+                        }
+                    }
+                } else {
+                    RamState::Write { addr, left }
+                }
+            }
+            RamState::Read { addr, left, wait } => {
+                if wait > 0 {
+                    RamState::Read {
+                        addr,
+                        left,
+                        wait: wait - 1,
+                    }
+                } else {
+                    let word = self.ram.mem.get(&addr).copied().unwrap_or(0);
+                    drive.2 = Some((word, left == 1));
+                    if left == 1 {
+                        RamState::Idle
+                    } else {
+                        RamState::Read {
+                            addr: addr + 1,
+                            left: left - 1,
+                            wait: 0,
+                        }
+                    }
+                }
+            }
+        };
+        self.ram.state = next;
+        self.sim.set(cmd_ready, bit(drive.0));
+        self.sim.set(wr_ready, bit(drive.1));
+        self.sim.set(rd_valid, bit(drive.2.is_some()));
+        let (word, last) = drive.2.unwrap_or((0, false));
+        self.sim.set(rd_data, Logic::from_u64(u64::from(word), 18));
+        self.sim.set(rd_last, bit(last));
+    }
+
     /// One clock edge. An instruction completing on it is folded into the
     /// run's hash, as the executor folds its own.
     fn clock(&mut self) {
+        self.rdram();
         if self.get(self.dbg_step) == 1 {
             let event = [
                 self.get(self.dbg_pc),
@@ -308,16 +462,22 @@ fn run_on_rtl(design: &Design, case: &Case) -> (Outcome, u64) {
     for (&i, &w) in &case.dmem {
         r.port(R_DMEM + u64::from(i), Some(w));
     }
+    for (&i, &w) in &case.rdram {
+        let half = |v: u32| u16::try_from(v & 0xFFFF).expect("sixteen bits");
+        r.ram.mem.insert(2 * i, half(w >> 16));
+        r.ram.mem.insert(2 * i + 1, half(w));
+    }
     r.port(R_PC, Some(0));
     // An RTL that is wrong may never reach BREAK. No instruction takes 40
     // clocks, so past that many for each one the executor ran it is lost,
     // and what it has done so far is what is compared.
-    let budget = 40 * case.end.steps + 1000;
+    let budget = 40 * case.end.steps + 200_000;
+    let dma_busy = r.net_named("dma_busy");
     let mut running = 0;
     'run: loop {
         r.port(R_STATUS, Some(1));
         let from = r.clocks;
-        while r.get(r.halted) == 0 {
+        while r.get(r.halted) == 0 || r.get(dma_busy) == 1 {
             r.clock();
             if running + r.clocks - from > budget {
                 break 'run;
@@ -365,6 +525,31 @@ fn run_on_rtl(design: &Design, case: &Case) -> (Outcome, u64) {
         if now != case.dmem.get(&i).copied().unwrap_or(0) {
             end.out.insert(i, now);
         }
+        let now = r.port(R_IMEM + u64::from(i), None);
+        if now != case.imem.get(&i).copied().unwrap_or(0) {
+            end.iout.insert(i, now);
+        }
+    }
+    for (from, to) in rsp_corpus::RDRAM_WINDOWS {
+        for i in from..to {
+            let half = |a: u32| u32::from(r.ram.mem.get(&a).copied().unwrap_or(0));
+            let now = half(2 * i) << 16 | half(2 * i + 1);
+            if now != case.rdram.get(&i).copied().unwrap_or(0) {
+                end.rout.insert(i, now);
+            }
+        }
+    }
+    // Nothing may have been written outside the windows: the model keeps
+    // only what was written or given.
+    for &addr in r.ram.mem.keys() {
+        let word = addr / 2;
+        assert!(
+            rsp_corpus::RDRAM_WINDOWS
+                .iter()
+                .any(|&(from, to)| (from..to).contains(&word)),
+            "{}: RDRAM was written at word {word:x}, outside every window",
+            case.name
+        );
     }
     (end, running)
 }
@@ -408,6 +593,23 @@ fn differences(case: &Case, got: &Outcome) -> Vec<String> {
             (got.pc, got.status, got.irq),
             (want.pc, want.status, want.irq)
         ));
+    }
+    for (what, g, w) in [
+        ("IMEM", &got.iout, &want.iout),
+        ("RDRAM", &got.rout, &want.rout),
+    ] {
+        if g != w {
+            let at = g
+                .keys()
+                .chain(w.keys())
+                .find(|i| g.get(i) != w.get(i))
+                .expect("they differ somewhere");
+            wrong.push(format!(
+                "{what} differs, first at word {at:x}: {:x?}, not {:x?}",
+                g.get(at),
+                w.get(at)
+            ));
+        }
     }
     if got.out != want.out {
         let at = (0..1024)
@@ -466,7 +668,7 @@ fn run_all(design: &Design, cases: &[Case]) -> (u64, u64) {
 #[test]
 fn the_rsp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 6 + 4 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 8 + 4 * CORPUS.0 as usize);
     let (steps, clocks) = run_all(rsp_design(), cases);
     #[allow(clippy::cast_precision_loss, reason = "a ratio to print")]
     let each = clocks as f64 / steps as f64;
@@ -537,6 +739,21 @@ fn a_broken_rsp_does_not_pass() {
             "LFV takes its second half four bytes on, not eight",
             "wire [3:0] fv_o  = {fv_b[2:1], 2'b00} + {fv_b[3], 3'b000};",
             "wire [3:0] fv_o  = {fv_b[2:1], 2'b00} + {1'b0, fv_b[3], 2'b00};",
+        ),
+        (
+            "a DMA past the end of DMEM goes on into IMEM",
+            "dma_mem[11:3] <= dma_mem[11:3] + 9'd1;\n                            dma_st <= D_ADV;",
+            "dma_mem <= dma_mem + 10'd1;\n                            dma_st <= D_ADV;",
+        ),
+        (
+            "a DMA from beyond RDRAM reads what is 8 MiB below",
+            "else if (dma_far) begin",
+            "else if (1'b0) begin",
+        ),
+        (
+            "the skip between a DMA's rows is forgotten",
+            "dma_ram  <= dma_ram + 21'd1 + {12'd0, dma_skip};",
+            "dma_ram  <= dma_ram + 21'd1;",
         ),
         (
             "set and clear written together clear",

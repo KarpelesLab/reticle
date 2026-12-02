@@ -56,12 +56,25 @@
 //   `dbg_pc` is its address and `dbg_reg`, `dbg_data` the scalar register
 //   it writes, zero for none. For a testbench.
 //
+//   SP DMA is here: a write of SP_DMA_RDLEN copies from RDRAM into DMEM
+//   or IMEM and one of SP_DMA_WRLEN the other way, in rows of a length,
+//   with a count of rows and a skip between them in RDRAM, the SP
+//   address wrapping inside whichever memory it began in. RDRAM is
+//   reached through the console's RDRAM port (docs/n64.md 3.3, as
+//   n64_rdram builds it: `cmd_valid` raised and held until the one cycle
+//   of `cmd_ready`), eight bytes a command. An address past 8 MiB reads
+//   as zeros and a write there goes nowhere, which the RSP sees to
+//   itself since the port cannot name such an address.
+//
 // What it does not do
-//   **SP DMA.** SP_DMA_RDLEN and SP_DMA_WRLEN are accepted and start
-//   nothing, so this has no port to RDRAM yet and software that loads the
-//   RSP by DMA does not run on it; the processor can fill the memories
-//   through the register port, which is how the tests do. The DMA
-//   registers read zero, and DMA_BUSY and DMA_FULL never rise.
+//   **Run while a DMA is in progress.** On the part the RSP goes on
+//   executing beside its DMA and software watches DMA_BUSY. Here the
+//   core stops between instructions until the transfer is done, so that
+//   what a program sees does not depend on how long RDRAM takes — which
+//   is what the executor it is held to does, where a DMA is instant.
+//   DMA_BUSY is real, for the processor to wait on. There is no second,
+//   queued transfer: DMA_FULL never rises, and a write of a DMA register
+//   by the processor while one is running waits for it to end.
 //
 //   Any of the part's timing: the pipeline, the three-cycle latency a
 //   test ROM notes between a multiply and the accumulator, the one
@@ -90,6 +103,20 @@ module n64_rsp (
     output wire [31:0] dp_wdata,
     input  wire        dp_ready,
     input  wire [31:0] dp_rdata,
+
+    // RDRAM, for SP DMA: the console's RDRAM port.
+    output wire        cmd_valid,
+    input  wire        cmd_ready,
+    output wire        cmd_we,
+    output wire [21:0] cmd_addr,
+    output wire [3:0]  cmd_len,
+    output wire        wr_valid,
+    input  wire        wr_ready,
+    output wire [17:0] wr_data,
+    output wire [1:0]  wr_be,
+    input  wire        rd_valid,
+    input  wire [17:0] rd_data,
+    input  wire        rd_last,
 
     // The instruction completing on the next edge.
     output wire        dbg_step,
@@ -128,6 +155,17 @@ module n64_rsp (
     reg        sema;
     reg [12:3] dma_mem;     // SP_DMA_SPADDR 12:3
     reg [23:3] dma_ram;     // SP_DMA_RAMADDR 23:3
+    reg        dma_busy;    // a transfer is asked for or under way
+    reg        dma_seen;    // one has finished: the lengths read FF8
+    reg        dma_out;     // it is towards RDRAM
+    reg [3:0]  dma_st;
+    reg        dma_half;    // which word of the eight bytes
+    reg [1:0]  dma_beat;
+    reg [9:0]  dma_row;     // eight-byte units in a row
+    reg [9:0]  dma_left;    // ... left in this one
+    reg [7:0]  dma_cnt;     // rows after this one
+    reg [8:0]  dma_skip;    // units between rows
+    reg [63:0] dma_buf;
 
     // The vector unit.
     reg [383:0] acc;        // 48 bits a lane, lane 0 lowest
@@ -159,12 +197,13 @@ module n64_rsp (
     reg  [31:0] dm_q;
     wire [9:0]  im_addr;
     wire        im_we;
+    wire [31:0] im_wd;
     wire [9:0]  dm_addr;
     wire [3:0]  dm_we;              // bit 3 is the lowest address
     wire [31:0] dm_wd;
 
     always @(posedge clk) begin
-        if (im_we) imem[im_addr] <= reg_wdata;
+        if (im_we) imem[im_addr] <= im_wd;
         im_q <= imem[im_addr];
     end
     always @(posedge clk) begin
@@ -760,24 +799,61 @@ module n64_rsp (
     // -----------------------------------------------------------------
     // The SP's registers, as the RSP and the processor both reach them.
     // -----------------------------------------------------------------
-    wire [31:0] status = {17'd0, sig, intbreak, sstep, 3'b000, broke, halted};
+    wire [31:0] status = {17'd0, sig, intbreak, sstep, 2'b00, dma_busy, broke, halted};
     function [31:0] sp_read;
         input [2:0]  r;
         input [31:0] st;
         input [12:3] m;
         input [23:3] d;
         input        s;
+        input        seen;
         begin
             case (r)
                 3'd0:    sp_read = {19'd0, m, 3'b000};
                 3'd1:    sp_read = {8'd0, d, 3'b000};
+                // What the lengths read once a transfer has run.
+                3'd2, 3'd3: sp_read = seen ? 32'h0000_0FF8 : 32'd0;
                 3'd4:    sp_read = st;
+                3'd6:    sp_read = {31'd0, st[2]};
                 3'd7:    sp_read = {31'd0, s};
                 default: sp_read = 32'd0;
             endcase
         end
     endfunction
-    assign sp_rd = sp_read(rd[2:0], status, dma_mem, dma_ram, sema);
+    assign sp_rd = sp_read(rd[2:0], status, dma_mem, dma_ram, sema, dma_seen);
+
+    // -----------------------------------------------------------------
+    // SP DMA. Eight bytes at a time: fetched from RDRAM and put in the
+    // memory as two words, or got from the memory and sent.
+    // -----------------------------------------------------------------
+    localparam [3:0] D_NEXT  = 4'd0;
+    localparam [3:0] D_CMD   = 4'd1;
+    localparam [3:0] D_RDATA = 4'd2;
+    localparam [3:0] D_PUT   = 4'd3;
+    localparam [3:0] D_GET0  = 4'd4;
+    localparam [3:0] D_GET1  = 4'd5;
+    localparam [3:0] D_GET2  = 4'd6;
+    localparam [3:0] D_WDATA = 4'd7;
+    localparam [3:0] D_ADV   = 4'd8;
+
+    // It runs only while the core is between instructions, and the core
+    // does not leave that while it is asked for.
+    wire dma_act  = dma_busy & (state == S_IDLE);
+    wire dma_far  = dma_ram[23];            // past 8 MiB
+    wire dma_put  = dma_act & (dma_st == D_PUT);
+    wire dma_mem_use = dma_act;
+    wire [9:0]  dma_word = {dma_mem[11:3], dma_half};
+    wire [31:0] dma_q    = dma_mem[12] ? im_q : dm_q;
+    wire [31:0] dma_pd   = dma_half ? dma_buf[31:0] : dma_buf[63:32];
+    wire        dma_last = (dma_left == 10'd1);
+
+    assign cmd_valid = dma_act & (dma_st == D_CMD);
+    assign cmd_we    = dma_out;
+    assign cmd_addr  = {dma_ram[22:3], 2'b00};
+    assign cmd_len   = 4'd3;
+    assign wr_valid  = dma_act & (dma_st == D_WDATA);
+    assign wr_data   = {2'b00, dma_buf[63:48]};
+    assign wr_be     = 2'b11;
 
     // The processor's side. A memory is granted in a cycle the RSP leaves
     // it alone, a register in one in which the RSP is not decoding, and
@@ -791,22 +867,27 @@ module n64_rsp (
     wire       rp_isim  = reg_addr[12];
     wire       rp_isreg = (rp_page == 4'd4);
     wire       rp_ispc  = (rp_page == 4'd8);
-    wire       im_rsp   = (state == S_IDLE) & ~halted;
+    wire       go       = ~halted & ~dma_busy;
+    wire       im_rsp   = (state == S_IDLE) & go;
     wire       dm_rsp   = in_mem | in_memw;
     wire       rp_ask   = reg_req & ~rp_busy;
-    wire       rp_grant = rp_ask & (rp_ismem ? (rp_isim ? ~im_rsp : ~dm_rsp) : ~in_exec);
+    wire       rp_dmareg = rp_isreg & reg_we & ~reg_addr[4];
+    wire       rp_grant = rp_ask & (rp_ismem ? (~dma_busy & (rp_isim ? ~im_rsp : ~dm_rsp))
+                                             : (~in_exec & ~(dma_busy & rp_dmareg)));
     wire       rp_sp_rd = rp_grant & rp_isreg & ~reg_we;
     wire       rp_sp_wr = rp_grant & rp_isreg & reg_we;
     assign reg_ready = rp_busy;
     assign reg_rdata = rp_mem ? (rp_imem ? im_q : dm_q) : rp_data;
     assign irq       = intr;
 
-    assign im_addr = im_rsp ? pc : reg_addr[11:2];
-    assign im_we   = rp_grant & rp_ismem & rp_isim & reg_we;
-    assign dm_addr = dm_rsp ? sq_addr[11:2] : reg_addr[11:2];
+    assign im_addr = dma_mem_use ? dma_word : im_rsp ? pc : reg_addr[11:2];
+    assign im_we   = (dma_put & dma_mem[12]) | (rp_grant & rp_ismem & rp_isim & reg_we);
+    assign im_wd   = dma_put ? dma_pd : reg_wdata;
+    assign dm_addr = dma_mem_use ? dma_word : dm_rsp ? sq_addr[11:2] : reg_addr[11:2];
     assign dm_we   = m_wr ? (4'b1000 >> sq_addr[1:0])
-                   : (rp_grant & rp_ismem & ~rp_isim & reg_we) ? 4'b1111 : 4'b0000;
-    assign dm_wd   = m_wr ? {4{sq_sval}} : reg_wdata;
+                   : ((dma_put & ~dma_mem[12])
+                      | (rp_grant & rp_ismem & ~rp_isim & reg_we)) ? 4'b1111 : 4'b0000;
+    assign dm_wd   = m_wr ? {4{sq_sval}} : dma_put ? dma_pd : reg_wdata;
 
     // One write of a register a cycle: the RSP's MTC0, or the processor's.
     wire        c0_wr  = x_done & x_c0wr;
@@ -848,6 +929,17 @@ module n64_rsp (
             sema     <= 1'b0;
             dma_mem  <= 10'd0;
             dma_ram  <= 21'd0;
+            dma_busy <= 1'b0;
+            dma_seen <= 1'b0;
+            dma_out  <= 1'b0;
+            dma_st   <= D_NEXT;
+            dma_half <= 1'b0;
+            dma_beat <= 2'd0;
+            dma_row  <= 10'd0;
+            dma_left <= 10'd0;
+            dma_cnt  <= 8'd0;
+            dma_skip <= 9'd0;
+            dma_buf  <= 64'd0;
             vco      <= 16'd0;
             vcc      <= 16'd0;
             vce      <= 8'd0;
@@ -873,7 +965,7 @@ module n64_rsp (
             if (rp_grant) begin
                 rp_mem  <= rp_ismem;
                 rp_imem <= rp_isim;
-                rp_data <= rp_isreg ? sp_read(reg_addr[4:2], status, dma_mem, dma_ram, sema)
+                rp_data <= rp_isreg ? sp_read(reg_addr[4:2], status, dma_mem, dma_ram, sema, dma_seen)
                          : rp_ispc  ? {20'd0, pc, 2'b00}
                          :            32'd0;
                 if (rp_ispc & reg_we) begin
@@ -888,6 +980,16 @@ module n64_rsp (
                 case (sw_reg)
                     3'd0: dma_mem <= sw_v[12:3];
                     3'd1: dma_ram <= sw_v[23:3];
+                    3'd2, 3'd3: begin
+                        dma_busy <= 1'b1;
+                        dma_out  <= sw_reg[0];
+                        dma_st   <= D_NEXT;
+                        dma_half <= 1'b0;
+                        dma_row  <= {1'b0, sw_v[11:3]} + 10'd1;
+                        dma_left <= {1'b0, sw_v[11:3]} + 10'd1;
+                        dma_cnt  <= sw_v[19:12];
+                        dma_skip <= sw_v[31:23];
+                    end
                     3'd4: begin
                         halted   <= pair(halted, sw_v[0], sw_v[1]);
                         if (sw_v[2]) broke <= 1'b0;
@@ -904,7 +1006,7 @@ module n64_rsp (
 
             // ---- the states ----
             case (state)
-                S_IDLE: if (~halted) state <= S_EXEC;
+                S_IDLE: if (go) state <= S_EXEC;
                 S_EXEC: begin
                     ir_r <= im_q;
                     m_a  <= m_a_n;
@@ -943,6 +1045,71 @@ module n64_rsp (
                 end
                 default: ;
             endcase
+
+            // ---- SP DMA ----
+            if (dma_act) begin
+                case (dma_st)
+                    D_NEXT: begin
+                        dma_half <= 1'b0;
+                        dma_beat <= 2'd0;
+                        if (dma_out)       dma_st <= D_GET0;
+                        else if (dma_far) begin
+                            dma_buf <= 64'd0;
+                            dma_st  <= D_PUT;
+                        end else           dma_st <= D_CMD;
+                    end
+                    D_CMD: if (cmd_ready) dma_st <= dma_out ? D_WDATA : D_RDATA;
+                    D_RDATA: if (rd_valid) begin
+                        dma_buf  <= {dma_buf[47:0], rd_data[15:0]};
+                        dma_beat <= dma_beat + 2'd1;
+                        if (dma_beat == 2'd3) dma_st <= D_PUT;
+                    end
+                    // Two words into the memory, the address wrapping
+                    // inside it.
+                    D_PUT: begin
+                        dma_half <= 1'b1;
+                        if (dma_half) begin
+                            dma_mem[11:3] <= dma_mem[11:3] + 9'd1;
+                            dma_st <= D_ADV;
+                        end
+                    end
+                    // Two words out of it: asked for, and each kept the
+                    // cycle after.
+                    D_GET0: begin
+                        dma_half <= 1'b1;
+                        dma_st   <= D_GET1;
+                    end
+                    D_GET1: begin
+                        dma_buf[63:32] <= dma_q;
+                        dma_st <= D_GET2;
+                    end
+                    D_GET2: begin
+                        dma_buf[31:0] <= dma_q;
+                        dma_mem[11:3] <= dma_mem[11:3] + 9'd1;
+                        dma_st <= dma_far ? D_ADV : D_CMD;
+                    end
+                    D_WDATA: if (wr_ready) begin
+                        dma_buf  <= {dma_buf[47:0], 16'd0};
+                        dma_beat <= dma_beat + 2'd1;
+                        if (dma_beat == 2'd3) dma_st <= D_ADV;
+                    end
+                    default: begin                          // D_ADV
+                        dma_st <= D_NEXT;
+                        if (~dma_last) begin
+                            dma_ram  <= dma_ram + 21'd1;
+                            dma_left <= dma_left - 10'd1;
+                        end else begin
+                            dma_ram  <= dma_ram + 21'd1 + {12'd0, dma_skip};
+                            dma_left <= dma_row;
+                            dma_cnt  <= dma_cnt - 8'd1;
+                            if (dma_cnt == 8'd0) begin
+                                dma_busy <= 1'b0;
+                                dma_seen <= 1'b1;
+                            end
+                        end
+                    end
+                endcase
+            end
 
             // ---- the vector unit's results ----
             if (vec_fin) begin

@@ -6,10 +6,11 @@ eight-lane 16-bit fixed-point vector unit that is its COP2, its two
 processor loads and starts it. It is the second processor of the
 console [`docs/n64.md`](../../../docs/n64.md) plans.
 
-**SP DMA is not built.** The processor can fill DMEM and IMEM through
-the register port, which is how every test here does it; software that
-loads the RSP by DMA — which is all real software — does not run on this
-yet, and the package has no port to RDRAM until it does.
+**The core stops while an SP DMA runs.** On the part it goes on
+executing beside its DMA; here it waits between instructions until the
+transfer is done, so that what a program sees cannot depend on how long
+RDRAM takes. Software that polls DMA_BUSY is unaffected; software that
+counts on work done during a transfer is slower by it.
 
 **Read [where the rules came from](#where-the-rules-came-from) before
 trusting the vector unit.** Most of its arithmetic is in no document
@@ -39,6 +40,7 @@ testdata/ip/n64_rsp_timing.v     the RSP behind four pins, to time it
 | `reg_req`, `reg_we`, `reg_addr[19:2]`, `reg_wdata`, `reg_ready`, `reg_rdata` | the console's register port (`docs/n64.md` 3.2) for the megabyte at `0400_0000`: DMEM and IMEM, repeating to `0403_FFFF`; the eight SP registers at `0404_0000`; `SP_PC` at `0408_0000`. `reg_req` is held until `reg_ready`. Anything else in the megabyte answers zero |
 | `irq` | the SP's interrupt, level, to `n64_mi` |
 | `dp_req`, `dp_we`, `dp_addr[2:0]`, `dp_wdata`, `dp_ready`, `dp_rdata` | COP0 registers 8 to 15, which are the RDP's command registers and belong to `n64_rdp`: a register port of the same kind, mastered from here |
+| `cmd_*`, `wr_*`, `rd_*` | the console's RDRAM port (`docs/n64.md` 3.3) as `n64_rdram` builds it, for SP DMA: `cmd_addr[21:0]` a sixteen-bit word's address, `cmd_valid` raised and held until the one cycle of `cmd_ready`, then four beats. Always four words a command — eight bytes, which is the unit a DMA moves in and can never cross a row. The ninth bits are sent as zero and ignored |
 | `dbg_step`, `dbg_pc`, `dbg_reg`, `dbg_data` | the instruction completing on the next edge, for a testbench |
 
 An access to a memory waits for a cycle in which the RSP is not using
@@ -89,13 +91,26 @@ SHV SFV SWV STV.
 
 **The SP registers**: SP_STATUS with HALT, BROKE, single step, interrupt
 on break, the eight signals and the interrupt, each through its set and
-clear bits; the semaphore; SP_PC; the two DMA address registers as
-registers.
+clear bits; the semaphore; SP_PC.
+
+**SP DMA**: a write of SP_DMA_RDLEN or SP_DMA_WRLEN, by the processor
+or by the RSP, moves rows of ((length | 7) + 1) bytes, count + 1 of
+them, with a skip between rows in RDRAM. Both addresses are taken
+rounded down to eight. The SP address wraps inside DMEM or inside IMEM
+and never passes from one to the other; the RDRAM address is 24 bits
+and wraps there; RDRAM past 8 MiB reads as zeros and is not written.
+Afterwards the two addresses read where the transfer stopped and the
+two lengths read `FF8`. All of it as the executor has it, which is the
+wiki's *DMA transfers* and what n64-systemtest's `sp_memory/dma.rs`
+measures, and libdragon's boot code does both of the odd cases — a read
+from beyond RDRAM to clear IMEM, and a transfer longer than a memory —
+on the executor every time the ROM boots.
 
 ## What is not done
 
-- **SP DMA**, as above. The two length registers accept a write and
-  start nothing; they, DMA_BUSY and DMA_FULL read zero.
+- **Running during a DMA**, as above, and **a queued second DMA**:
+  DMA_FULL never rises, and the processor's write of a DMA register
+  while a transfer runs waits for its end.
 - **Any of the part's timing**: the pipeline; the latency n64-systemtest
   notes between a multiply and the accumulator being readable; one
   instruction a cycle.
@@ -177,14 +192,20 @@ VRSQH read the lane that the low three bits of the element field name.
 
 | Test | Catches | Does not catch |
 |---|---|---|
-| `the_rsp_runs_the_corpus_as_the_executor_does` | any difference between the RTL and the executor over 22 programs: every instruction's address and the scalar register it wrote, then all 32 scalar and 32 vector registers, the accumulator, VCO, VCC, VCE, SP_PC, SP_STATUS, the interrupt and every word of DMEM | anything the executor has wrong; anything no program does; DMA; the DP registers |
-| `the_rsp_runs_vectors_the_executor_generates_now` | the same over 14 more programs from another seed, so that the RTL cannot have been fitted to the committed ones | |
-| `a_broken_rsp_does_not_pass` | a corpus that cannot fail: twelve faults, each a rule somebody would write who had not been told — the wiki's lane for a reciprocal, a clamp of the wrong kind, a load that wraps like a store — each caught | faults outside those twelve |
+| `the_rsp_runs_the_corpus_as_the_executor_does` | any difference between the RTL and the executor over 24 programs: every instruction's address and the scalar register it wrote, then all 32 scalar and 32 vector registers, the accumulator, VCO, VCC, VCE, SP_PC, SP_STATUS, the interrupt and every word of DMEM, of IMEM and of the RDRAM the cases use | anything the executor has wrong; anything no program does; the DP registers; a DMA the *processor* starts while the RSP runs |
+| `the_rsp_runs_vectors_the_executor_generates_now` | the same over 16 more programs from another seed, so that the RTL cannot have been fitted to the committed ones | |
+| `a_broken_rsp_does_not_pass` | a corpus that cannot fail: fifteen faults, three of them in the DMA (a transfer running from DMEM on into IMEM, one reading from beyond RDRAM, the skip forgotten), each a rule somebody would write who had not been told — the wiki's lane for a reciprocal, a clamp of the wrong kind, a load that wraps like a store — each caught | faults outside those twelve |
 | `the_committed_corpus_is_what_the_executor_writes` | a fix to the executor leaving stale vectors behind | |
 | `the_committed_tables_are_the_executors` | `n64_rsp_rom.v` drifting from the executor's tables | the tables being wrong: the ROM's exhaustive tests stand against that, with the caveat above |
 | `instructions_take_the_clocks_the_header_says` | the table above drifting from the RTL | |
 
-**The corpus is six sweeps and sixteen random programs.** The sweeps
+**The corpus is six sweeps, sixteen random programs and two of SP
+DMA** — 24 transfers each, both ways, into and out of both memories, in
+rows counted and skipped, wrapping inside DMEM and inside IMEM, across
+the end of RDRAM and beyond it; the test's RDRAM is a model of
+`n64_rdram`'s port with its handshake, and fails the test if a burst
+crosses a row or anything is written outside the windows the cases
+use. The sweeps
 exist because the random ones were not enough, and it was the
 deliberate faults that showed it: a fault in SFV at one element, and
 one in VCH's VCE, both passed the first corpus, which was random
@@ -195,7 +216,8 @@ lanes almost never are, and which is what the compares and clips turn
 on.
 
 **Not verified at all:** anything on a part; the RSP inside a console;
-real microcode, which needs DMA to arrive; n64-systemtest's RSP tests
+real microcode; the RSP against the real `n64_rdram` rather than a model of
+its port; n64-systemtest's RSP tests
 *on the RTL* — they pass on the executor, and simulation is too slow to
 run the ROM (`docs/n64.md` 8.1).
 
@@ -206,7 +228,7 @@ xc7a100t-fgg484 --speed-grade 2 --report`, measured on 2026-12-02:
 
 | | used | of the XC7A100T |
 |---|---|---|
-| LUT6 | 16 785, 12 levels deep at most | 63 400 (26%) |
+| LUT6 | 16 785, 12 levels deep at most — **before SP DMA, which adds 525: 17 310 now**. The other rows and the timing below are the build without it and have not been repeated | 63 400 (26%) |
 | flip-flops | 1 002 | 126 800 |
 | RAM32M, RAM32X1D (distributed RAM) | 58, 4: 48 for the vector registers, the rest the scalar ones | |
 | DSP48E1 | 8, a 17 x 17 multiply a lane | 240 |

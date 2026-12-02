@@ -30,6 +30,9 @@ pub struct Case {
     pub imem: BTreeMap<u32, u32>,
     /// DMEM by word index, where it is not zero.
     pub dmem: BTreeMap<u32, u32>,
+    /// RDRAM by word index (the byte address over four), where it is not
+    /// zero. Only the cases that do SP DMA have any.
+    pub rdram: BTreeMap<u32, u32>,
     /// What the run did.
     pub end: Outcome,
 }
@@ -59,6 +62,10 @@ pub struct Outcome {
     pub irq: bool,
     /// Every word of DMEM that is not what it was, by word index.
     pub out: BTreeMap<u32, u32>,
+    /// And of IMEM, which only a DMA can change.
+    pub iout: BTreeMap<u32, u32>,
+    /// And of RDRAM, inside [`RDRAM_WINDOWS`].
+    pub rout: BTreeMap<u32, u32>,
 }
 
 /// xorshift64*, so the corpus is the same on every machine.
@@ -136,6 +143,7 @@ fn lane(rng: &mut Rng) -> u32 {
 struct Builder {
     rng: Rng,
     words: Vec<u32>,
+    rdram: BTreeMap<u32, u32>,
 }
 
 impl Builder {
@@ -403,6 +411,7 @@ impl Builder {
             name,
             imem,
             dmem,
+            rdram: std::mem::take(&mut self.rdram),
             end: Outcome::default(),
         };
         case.end = run_on_executor(&case);
@@ -419,6 +428,7 @@ pub fn random_case(index: u32, flavour: u32, seed: u64, length: u32) -> Case {
     let mut b = Builder {
         rng,
         words: Vec::new(),
+        rdram: BTreeMap::new(),
     };
     b.prologue(flavour);
     while (b.words.len() as u32) < length {
@@ -441,6 +451,7 @@ pub fn sweep_case(sweep: u32, seed: u64) -> Case {
     let mut b = Builder {
         rng,
         words: Vec::new(),
+        rdram: BTreeMap::new(),
     };
     b.prologue(0);
     // r16 is where loads read and r17 where results go, 16 bytes each.
@@ -520,10 +531,101 @@ pub fn sweep_case(sweep: u32, seed: u64) -> Case {
     b.finish(format!("sweep_{}", names[sweep as usize]), dmem)
 }
 
-/// A corpus's cases: the six sweeps, and `per_flavour` random ones of
-/// each of the four kinds.
+impl Builder {
+    fn li(&mut self, r: u32, v: u32) {
+        self.words.push(i_type(15, 0, r, v >> 16));
+        self.words.push(i_type(13, r, r, v));
+    }
+
+    /// One SP DMA, started by the RSP itself, and then the registers read
+    /// back and a word of what it moved loaded, so that it is in the
+    /// trace. `out` is towards RDRAM.
+    fn dma(&mut self, out: bool, mem: u32, ram: u32, len: u32) {
+        self.li(1, mem);
+        self.words.push(cop(0, 4, 1, 0, 0));
+        self.li(2, ram);
+        self.words.push(cop(0, 4, 2, 1, 0));
+        self.li(3, len);
+        self.words.push(cop(0, 4, 3, if out { 3 } else { 2 }, 0));
+        for reg in [0, 1, 2, 3, 4, 6] {
+            self.words.push(cop(0, 0, 4 + reg, reg, 0));
+        }
+        self.words.push(i_type(35, 0, 12, mem & 0xFF8));
+    }
+
+    fn ram_address(&mut self) -> u32 {
+        let noise = self.rng.below(8) | self.rng.below(2) << 24 | self.rng.below(4) << 28;
+        noise
+            | match self.rng.below(8) {
+                // Across the end of the 8 MiB that are there.
+                0 => 0x7F_FFE0 + 8 * self.rng.below(4),
+                // Past it, where there is nothing: zeros in, nothing out.
+                1 => 0x80_0000 + 8 * self.rng.below(0x1000),
+                // Across the end of the 24 bits, round to the bottom.
+                2 => 0xFF_FFE0 + 8 * self.rng.below(4),
+                3 => 0x7F_F000 + 8 * self.rng.below(0x1F0),
+                _ => 8 * self.rng.below(0x3E0),
+            }
+    }
+}
+
+/// A case of SP DMA: transfers both ways, into and out of both memories,
+/// of every length up to a few rows, with rows counted and skipped, at
+/// addresses that wrap inside DMEM and inside IMEM, cross the end of
+/// RDRAM and lie beyond it. Between them, ordinary instructions, which
+/// load what arrived.
+///
+/// A transfer *into* IMEM only goes above the program or wraps onto its
+/// first words, which have run by then and are never run again.
+pub fn dma_case(index: u32, seed: u64) -> Case {
+    let mut rng = Rng::new(seed ^ 0xD3A);
+    let dmem = data(&mut rng);
+    let mut rdram = BTreeMap::new();
+    for (from, to) in RDRAM_WINDOWS {
+        for i in from..to {
+            rdram.insert(i, rng.next());
+        }
+    }
+    let mut b = Builder {
+        rng,
+        words: Vec::new(),
+        rdram,
+    };
+    b.prologue(2);
+    for n in 0..24 {
+        let out = b.rng.below(2) == 0;
+        let rows = b.rng.below(4);
+        let len = match n {
+            // The longest there is in one row: all of a memory, and more.
+            0 => 0xFFF,
+            _ => b.rng.below(48) | rows << 12 | (b.rng.below(4) << 23) | (b.rng.below(8) << 20),
+        };
+        let mem = match (n, b.rng.below(6)) {
+            (0, _) => 0x0010,
+            // The end of DMEM, to wrap inside it.
+            (_, 0) => 0x0FC0 + b.rng.below(0x40),
+            // The end of IMEM, likewise.
+            (_, 1) => 0x1FC0 + b.rng.below(0x40),
+            (_, 2) if out => 0x1000 + b.rng.below(0x1000),
+            (_, 2) => 0x1C00 + b.rng.below(0x300),
+            _ => b.rng.below(0x1000),
+        };
+        // The first is out of DMEM, so that nothing of IMEM is replaced.
+        let ram = if n == 0 { 0x200 } else { b.ram_address() };
+        b.dma(out || n == 0, mem, ram, len);
+        for _ in 0..b.rng.below(4) {
+            let w = b.plain(2);
+            b.words.push(w);
+        }
+    }
+    b.finish(format!("dma_{index:03}"), dmem)
+}
+
+/// A corpus's cases: the six sweeps, `per_flavour` random ones of each of
+/// the four kinds, and two of SP DMA.
 pub fn cases(per_flavour: u32, seed: u64, length: u32) -> Vec<Case> {
     let mut out: Vec<Case> = (0..6).map(|sweep| sweep_case(sweep, seed)).collect();
+    out.extend((0..2).map(|i| dma_case(i, seed * 10 + u64::from(i))));
     for flavour in 0..4 {
         for i in 0..per_flavour {
             let s = seed * 1000 + u64::from(flavour) * 100 + u64::from(i);
@@ -532,6 +634,12 @@ pub fn cases(per_flavour: u32, seed: u64, length: u32) -> Vec<Case> {
     }
     out
 }
+
+/// The parts of RDRAM a case may have data in and a run is looked at
+/// afterwards, as ranges of word indices: the bottom, which a DMA
+/// address wrapping past 16 MiB reaches, and the top, at the end of the
+/// 8 MiB fitted.
+pub const RDRAM_WINDOWS: [(u32, u32); 2] = [(0, 0x800), (0x1F_FC00, 0x20_0000)];
 
 const DMEM: u32 = 0x0400_0000;
 const IMEM: u32 = 0x0400_1000;
@@ -564,6 +672,9 @@ pub fn run_on_executor(case: &Case) -> Outcome {
     for (&i, &w) in &case.dmem {
         m.bus.write(DMEM + 4 * i, w, 0xF);
     }
+    for (&i, &w) in &case.rdram {
+        m.bus.write(4 * i, w, 0xF);
+    }
     m.bus.write(SP_PC, 0, 0xF);
     let mut end = Outcome {
         hash: FNV_START,
@@ -593,6 +704,18 @@ pub fn run_on_executor(case: &Case) -> Outcome {
         let now = m.bus.read(DMEM + 4 * i);
         if now != case.dmem.get(&i).copied().unwrap_or(0) {
             end.out.insert(i, now);
+        }
+        let now = m.bus.read(IMEM + 4 * i);
+        if now != case.imem.get(&i).copied().unwrap_or(0) {
+            end.iout.insert(i, now);
+        }
+    }
+    for (from, to) in RDRAM_WINDOWS {
+        for i in from..to {
+            let now = m.bus.read(4 * i);
+            if now != case.rdram.get(&i).copied().unwrap_or(0) {
+                end.rout.insert(i, now);
+            }
         }
     }
     end
@@ -639,12 +762,19 @@ pub fn render(cases: &[Case]) -> String {
          #   acc LANE...          the accumulator, 48 bits a lane\n\
          #   flags VCO VCC VCE\n\
          #   sp PC STATUS IRQ     SP_PC, SP_STATUS and the interrupt\n\
-         #   out INDEX WORD...    every word of DMEM the run changed\n\n",
+         #   out INDEX WORD...    every word of DMEM the run changed\n\
+         #\n\
+         # and, in the cases that do SP DMA:\n\
+         #\n\
+         #   rdram INDEX WORD...  words of RDRAM before the run, by word index\n\
+         #   iout INDEX WORD...   every word of IMEM the run changed\n\
+         #   rout INDEX WORD...   and of RDRAM, in the windows the cases use\n\n",
     );
     for c in cases {
         let _ = writeln!(out, "case {}", c.name);
         words(&mut out, "imem", &c.imem);
         words(&mut out, "dmem", &c.dmem);
+        words(&mut out, "rdram", &c.rdram);
         let e = &c.end;
         let _ = writeln!(out, "steps {} {}", e.steps, e.restarts);
         let _ = writeln!(out, "hash {:016x}", e.hash);
@@ -671,6 +801,8 @@ pub fn render(cases: &[Case]) -> String {
         let _ = writeln!(out, "flags {:x} {:x} {:x}", e.flags.0, e.flags.1, e.flags.2);
         let _ = writeln!(out, "sp {:x} {:x} {}", e.pc, e.status, u8::from(e.irq));
         words(&mut out, "out", &e.out);
+        words(&mut out, "iout", &e.iout);
+        words(&mut out, "rout", &e.rout);
         out.push_str("end\n\n");
     }
     out
@@ -699,11 +831,14 @@ pub fn parse(text: &str) -> Vec<Case> {
         }
         let c = cur.as_mut().expect("a line outside a case");
         match w[0] {
-            "imem" | "dmem" | "out" => {
+            "imem" | "dmem" | "rdram" | "out" | "iout" | "rout" => {
                 let base = hex(w[1]) as u32;
                 let map = match w[0] {
                     "imem" => &mut c.imem,
                     "dmem" => &mut c.dmem,
+                    "rdram" => &mut c.rdram,
+                    "iout" => &mut c.end.iout,
+                    "rout" => &mut c.end.rout,
                     _ => &mut c.end.out,
                 };
                 for (i, word) in w[2..].iter().enumerate() {
