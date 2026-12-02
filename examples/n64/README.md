@@ -493,6 +493,13 @@ seconds of a board's time. It is 16.8 clocks for each of the megabyte's
 command a word, and that word's share of a burst into RDRAM. Reading
 the ROM in bursts is the obvious saving and is not done.
 
+**It has not been run since `5102ff72`**, which put the RSP in the
+console and edited the stub's historical path (four stores removed, the
+unnamed registers zeroed before the jump). The short tests and the
+lockstep test run that path with a small copy and pass; the megabyte
+itself, now about an hour and a half of simulation, is unverified on
+the present sources.
+
 **Its history, since an earlier state of this page said it had last
 failed.** It first passed at 8 786 042 clocks on an older console. The
 test's program was then given byte stores into its own message, and the
