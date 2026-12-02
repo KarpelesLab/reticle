@@ -3695,6 +3695,127 @@ mod tests {
         assert!(legacy.pin_delays.launch.iter().all(Option::is_none));
     }
 
+    /// **A block with a register on one operand and none on the other is
+    /// timed as having none — which is wrong, and this pins it until it is
+    /// fixed.** A `DSP48E1` with `BREG` 1 and `AREG`, `MREG`, `PREG` 0, a
+    /// flip-flop on each operand and one behind `P`: what the flow makes of
+    /// `testdata/fpga/dsp_one_operand_register.v`. In the part `B` ends at
+    /// the block's own register and `P` is launched from it; here the block
+    /// takes the registers of its operand with fewer (`place_timing`'s
+    /// `param("AREG").min(param("BREG"))`), so `B` is a `Through` pin with
+    /// no setup of its own, and whatever reaches `B` is timed on through
+    /// the multiplier: a path that does not exist. `h264_residual` was
+    /// reported 22.24 ns for one (ip/video/h264_recon/README.md).
+    ///
+    /// **When the model is fixed this test fails, and should then be
+    /// rewritten to assert the right thing**: `B` an `End` pin at
+    /// [`Figures::dsp_setup_b`], `A` still `Through`, and `P` both
+    /// following `A` and launched from the `B` register. Would catch
+    /// nothing else; it is here so that the fault has a name and a place.
+    #[test]
+    fn a_block_with_one_operand_register_is_timed_as_having_none() {
+        use crate::ir::{Attrs, Cell, CellKind, Name};
+        let pin = |instance: usize, role: &str, output: bool, signal: usize| NetPin {
+            instance,
+            port: role.to_uppercase(),
+            bit: 0,
+            role: role.to_owned(),
+            output,
+            signal: Some(signal),
+            constant: None,
+        };
+        let mut map = crate::source::SourceMap::new();
+        let file = map.add("t.rcf", "").unwrap();
+        let mut design = Design::new();
+        let top = design.add_module(crate::ir::Module::new(
+            "t",
+            crate::source::Span::new(file, 0, 0),
+        ));
+        let mut cell = |name: &str, breg: Option<i64>| {
+            let mut params = Attrs::new();
+            if let Some(b) = breg {
+                params.set("AREG", 0i64);
+                params.set("BREG", b);
+                params.set("MREG", 0i64);
+                params.set("PREG", 0i64);
+            }
+            design.modules[top].cells.push(Cell {
+                name: Name::new(name),
+                kind: CellKind::Blackbox(Name::new("DSP48E1")),
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                params,
+                attrs: Attrs::new(),
+                span: crate::source::Span::new(file, 0, 0),
+            })
+        };
+        let pad = cell("pad", None);
+        let dsp = cell("mul", Some(1));
+        let instance = |cell: CellId, name: &str, kind: &str, pins: Vec<usize>| Instance {
+            cell,
+            name: name.to_owned(),
+            primitive: String::new(),
+            kind: kind.to_owned(),
+            pins,
+            pin: None,
+        };
+        // Signals: 0 the clock pad, 1 the buffered clock, 2 the `A`
+        // flip-flop's `Q`, 3 the `B` flip-flop's, 4 the block's `P`.
+        let pins = vec![
+            pin(0, "din", true, 0),
+            pin(1, "i", false, 0),
+            pin(1, "o", true, 1),
+            pin(2, "clk", false, 1),
+            pin(2, "q", true, 2),
+            pin(3, "clk", false, 1),
+            pin(3, "q", true, 3),
+            pin(4, "clk", false, 1),
+            pin(4, "a0", false, 2),
+            pin(4, "b0", false, 3),
+            pin(4, "p0", true, 4),
+            pin(5, "clk", false, 1),
+            pin(5, "d", false, 4),
+        ];
+        let signal = |name: &str, driver: usize, sinks: Vec<usize>| Signal {
+            name: name.to_owned(),
+            driver: Some(driver),
+            sinks,
+        };
+        let netlist = Netlist {
+            instances: vec![
+                instance(pad, "clk$io0", "io", vec![0]),
+                instance(pad, "clk$gbuf", "gb", vec![1, 2]),
+                instance(pad, "aq", "ff", vec![3, 4]),
+                instance(pad, "bsrc", "ff", vec![5, 6]),
+                instance(dsp, "mul", "dsp", vec![7, 8, 9, 10]),
+                instance(pad, "y", "ff", vec![11, 12]),
+            ],
+            signals: vec![
+                signal("clk", 0, vec![1]),
+                signal("clk$gb", 2, vec![3, 5, 7, 11]),
+                signal("aq", 4, vec![8]),
+                signal("bsrc", 6, vec![9]),
+                signal("p", 10, vec![12]),
+            ],
+            pins,
+            off_fabric: Vec::new(),
+            sterilises: Vec::new(),
+            gate_inverted: Vec::new(),
+        };
+        let mut diags = crate::diag::Diagnostics::new();
+        let constraints =
+            Constraints::parse("create_clock -name c -period 10 clk\n", file, &mut diags);
+        assert!(!diags.has_errors());
+        for model in [DelayModel::Vivado, DelayModel::Legacy] {
+            let t = place_timing(&design, top, &netlist, &constraints, model, SpeedGrade::Two).0;
+            assert_eq!(t.pins[8], PinTiming::Through, "A, which has no register");
+            // The fault: `B` has a register in the block and is not an
+            // endpoint, and `P` is not a start.
+            assert_eq!(t.pins[9], PinTiming::Through, "B, behind BREG 1");
+            assert_eq!(t.pins[10], PinTiming::Through, "P");
+        }
+    }
+
     /// **A distributed RAM's write address ends paths at its own bit's setup
     /// and is still a read address.** A flip-flop driving a `RAM32X1D`'s
     /// (`lutram_d32`) write address bits 0 and 4 and its read address, a
