@@ -386,11 +386,11 @@ pin — from this directory (the files are the twenty-two
 
 | | used | of the XC7A100T |
 |---|---|---|
-| LUT6 | 33 253 | 63 400 (52%) |
-| flip-flops | 9 191 | 126 800 |
-| CARRY4 | 1 341 | |
-| DSP48E1 | 22 | 240 |
-| block RAM | 7 RAMB36E1 and 25 RAMB18E1 | 135 RAMB36 |
+| LUT6 | 34 814 | 63 400 (55%) |
+| flip-flops | 9 609 | 126 800 |
+| CARRY4 | 1 471 | |
+| DSP48E1 | 26 | 240 |
+| block RAM | 7 RAMB36E1 and 31 RAMB18E1 | 135 RAMB36 |
 
 That is with the processor's caches and the RDP as far as `n64_rdp`
 is built, the defaults. How it got there, each measured when that block went in:
@@ -403,6 +403,7 @@ is built, the defaults. How it got there, each measured when that block went in:
 | on the processor after its timing pass | 31 896 | 8 361 |
 | and `n64_rdp`'s second stage, its pixel pipeline and shade | 33 496 | 9 006 |
 | on `n64_rsp` after its timing pass, with its XBUS port tied off | 33 253 | 9 191 |
+| and `n64_rdp`'s third stage: TMEM, the three loads and copy mode | 34 814 | 9 609 |
 
 So the caches are 900 lookup tables here, four RAMB36 and six RAMB18;
 the first stage of the RDP 2 635 and two DSP48E1; and its second 1 600
