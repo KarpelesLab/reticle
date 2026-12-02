@@ -97,7 +97,7 @@ opcode table is not, and the plan has to say what stands in for each:
 |---------|-------|-----------|-------|
 | `w65c816` | `ip/cpu/` | the WDC 65C816 processor core | **built, measured** (§6.1) |
 | `cpu5a22` | `ip/cpu/` | the rest of the Ricoh 5A22: clock stretching, multiply and divide, the H/V timers and NMI, auto-joypad read, DMA and HDMA, the `$42xx` / `$43xx` registers. Instantiates `w65c816` | **built except HDMA; held to a reading, not measured** (§3.2, §6.5) |
-| `ppu5c77` | `ip/video/` | the function of both picture chips (5C77 and 5C78): VRAM, OAM and CGRAM access, backgrounds in modes 0–7, sprites, windows, colour math, mode 7, hi-res and interlace | **in progress**: the register port, the counters, modes 0 and 1, sprites, windows and colour math are built and held to a model (§6.2); modes 2 to 7, mosaic, hi-res and interlace are not |
+| `ppu5c77` | `ip/video/` | the function of both picture chips (5C77 and 5C78): VRAM, OAM and CGRAM access, backgrounds in modes 0–7, sprites, windows, colour math, mode 7, hi-res and interlace | **in progress**: the register port, the counters, modes 0 to 4 and 7, mosaic, sprites, windows and colour math are built and held to a model (§6.2); modes 5 and 6, pseudo-hi-res and interlace are not |
 | `spc700` | `ip/cpu/` | the Sony SPC700 processor core alone | **built, measured** (§6.3) |
 | `sdsp` | `ip/audio/` | the S-DSP: eight voices, BRR decoding, envelopes, Gaussian interpolation, echo, noise, pitch modulation | planned |
 | `snes_apu` | `ip/audio/` | the audio module: `spc700`, `sdsp`, 64 KiB of RAM, three timers, the four ports, the boot ROM slot | **built without the DSP**; held to this page's reading by `tests/ip_snes_apu.rs`, measured against nothing (§6.4) |
@@ -351,11 +351,14 @@ The part has one data bus and no register; no program can tell.
 
 ### 3.4 `ppu5c77`
 
-**State: steps 4 and 6 of §7 are built** — [`ip/video/ppu5c77`](../ip/video/ppu5c77):
-the counters and blanking, the whole register port with its three
-memories, the backgrounds of modes 0 and 1, sprites with their two
-limits and flags, the two windows, the main and sub screens and colour
-math. Modes 2 to 7, mosaic, hi-res and interlaced drawing are not.
+**State: steps 4 and 6 of §7 are built, and step 11 but for hi-res** —
+[`ip/video/ppu5c77`](../ip/video/ppu5c77): the counters and blanking,
+the whole register port with its three memories, the backgrounds of
+modes 0 to 4 and 7 with offset-per-tile, direct colour, the mode 7
+matrix and EXTBG, mosaic, sprites with their two limits and flags, the
+two windows, the main and sub screens and colour math. **Modes 5 and 6,
+pseudo-hi-res and interlaced drawing are not**, and `hires` is never
+high.
 Everything in this section was **re-read** against [FS] and [ANO] on 2 December 2026 while
 that was written. Re-read is not measured: it means the sentence now
 says what the documents say, and the corrections below are where it did
@@ -400,8 +403,14 @@ clock of `b_rd`, and a read's side effect happens at the edge that ends
 the strobe. Strobes at least four clocks apart; a 5A22 cycle is 24.
 
 `pix_x` is the dot minus 22 and `pix_y` the line minus 1, so the first
-pixel of a frame is 0, 0. `pix_valid` is high for one clock, fifteen
-clocks after the `dot_en` of its dot. With the display forced blank the
+pixel of a frame is 0, 0. `pix_valid` is high for one clock, **twenty
+clocks after the `dot_en` of its dot** — so with dots of sixteen clocks
+it arrives four clocks into the next dot, and `pix_x` and `pix_y` are
+that pixel's own and not the counters'. (It was fourteen clocks with
+modes 0 and 1 alone and fifteen with sprites. Offset-per-tile needs
+three reads in a chain — BG3's entry, then the map, then the character —
+and a dot's reads now take thirteen clocks of its sixteen; the colour
+look-up moved out behind them. The sixteen-clock minimum did not move.) With the display forced blank the
 pixels still come, black.
 
 Memories the package holds [FS "SNES Memory"]: **64 KiB of VRAM** (two
@@ -507,6 +516,19 @@ is measured:
   front-most sub screen pixel has same or higher (XXX or is it same or
   lower -- or is it ANY priority?) priority than the main screen pixel".
   [ANO] has no such condition. The unit has none.
+- **Offset per tile.** [ANO] gives it twice, as prose — number the
+  layer's visible tiles from 0, tile *n* takes BG3's entry *n* − 1 — and
+  as a formula that rounds the screen position, with "hopefully these
+  calculations are right" beside it. They differ whenever the layer's
+  fine scroll is not zero. The unit takes the prose. [FS] says only
+  "under construction, see anomie".
+- **Mode 7's arithmetic.** [ANO]'s formula; [FS] has the same thing
+  with one visible difference, whether `A*x` loses its low six bits,
+  which cannot change the pixel. How wide the part's sums are neither
+  says; the unit keeps them whole.
+- **Mosaic's lines.** Counted from line 1 at dot 0 of each line, and a
+  block is finished at the size it began with [FS]. [ANO] restarts the
+  count when `$2106` is written and marks that doubtful.
 - **Halving.** Both documents: not when the main pixel was clipped to
   black, and not when the fixed colour is standing in for a sub screen
   that had nothing on it; but the fixed colour *is* halved when `$2130`
@@ -865,10 +887,10 @@ cycles do.
   reading*, twice. What would make it a measurement is frames captured
   from a real console, and none is in hand.
 
-  **Built that way, for steps 4 and 6**: `tools/ppu5c77_model.py`
+  **Built that way, for steps 4, 6 and most of 11**: `tools/ppu5c77_model.py`
   writes a trace for each script of register accesses and dots,
   `tests/ip_ppu5c77.rs` requires the RTL's to be the same, and
-  sixty-two faults planted in the RTL are each caught. The limit
+  ninety-seven faults planted in the RTL are each caught. The limit
   showed itself on the first run. Both the model and the RTL decided
   whether a VRAM read steps the address by testing bit 0 of the register
   number — right for `$2118`/`$2119`, where the high byte is the odd
@@ -986,7 +1008,7 @@ marked as such.
 | 8 | `spc700` | **done**: the SingleStepTests vectors, §6.3 |
 | 9 | `snes_apu` without the DSP: RAM, timers, ports, the loader of §3.7 | **done**, against a reading (§6.4): the documented upload handshake, driven from the main processor's side, puts a program in sound RAM and starts it |
 | 10 | `sdsp`: BRR and one voice; then envelopes; then Gaussian; then echo, noise, pitch modulation | per stage, against a model; then the SPC/DSP test ROMs |
-| 11 | Modes 2–7, mosaic, hi-res, interlace | model against RTL; Peter Lemon's per-mode ROMs by eye and then by hash |
+| 11 | Modes 2–7, mosaic, hi-res, interlace | model against RTL; Peter Lemon's per-mode ROMs by eye and then by hash. **Modes 2, 3, 4 and 7 and mosaic are done against the model**; modes 5 and 6, pseudo-hi-res and interlace are not, and no ROM has been run |
 | 12 | LoROM/HiROM with battery RAM; the ROM in SDRAM; a loader | a multi-megabyte image of generated data read back whole through the map |
 | 13 | The console on the XC7A100T board | a picture and sound from a program written here |
 
