@@ -33,6 +33,11 @@ pub struct Case {
     /// RDRAM by word index (the byte address over four), where it is not
     /// zero. Only the cases that do SP DMA have any.
     pub rdram: BTreeMap<u32, u32>,
+    /// What the processor writes to the SP's registers before it starts
+    /// the RSP, in order: (the register's number, the value). On the RTL
+    /// a transfer these start is still running when the next is written,
+    /// and the processor asks SP_STATUS and SP_DMA_FULL meanwhile.
+    pub cpu: Vec<(u32, u32)>,
     /// What the run did.
     pub end: Outcome,
 }
@@ -412,11 +417,85 @@ impl Builder {
             imem,
             dmem,
             rdram: std::mem::take(&mut self.rdram),
+            cpu: Vec::new(),
             end: Outcome::default(),
         };
         case.end = run_on_executor(&case);
         case
     }
+}
+
+/// A case of SP DMA **started by the processor**: a dozen transfers, each
+/// three writes of the registers, one after another without waiting for
+/// more than DMA_FULL — which on the part and on the RTL means each is
+/// asked for while the one before runs — and then a short program that
+/// reads the registers and loads some of what arrived.
+///
+/// On the executor a transfer is done as it is asked for, so this file
+/// only says where everything ends up. That the processor is *answered*
+/// while a transfer runs, with DMA_BUSY and DMA_FULL set, is what
+/// `tests/ip_n64_rsp.rs` asks of the RTL as it plays these writes.
+pub fn cpu_dma_case(index: u32, seed: u64) -> Case {
+    let mut rng = Rng::new(seed ^ 0xC9D);
+    let dmem = data(&mut rng);
+    let mut rdram = BTreeMap::new();
+    for (from, to) in RDRAM_WINDOWS {
+        for i in from..to {
+            rdram.insert(i, rng.next());
+        }
+    }
+    let mut b = Builder {
+        rng,
+        words: Vec::new(),
+        rdram,
+    };
+    let mut cpu = Vec::new();
+    for n in 0..12 {
+        let out = b.rng.below(3) == 0;
+        let len = b.rng.below(96) | b.rng.below(3) << 12 | b.rng.below(4) << 23;
+        // Into IMEM only above the program.
+        let mem = match b.rng.below(4) {
+            0 => 0x0FC0 + b.rng.below(0x40),
+            1 if out => 0x1000 + b.rng.below(0x1000),
+            1 => 0x1800 + b.rng.below(0x600),
+            _ => b.rng.below(0x1000),
+        };
+        // Now and then an address is left where the last transfer ended,
+        // which is where the next then goes on from — but never the SP's
+        // when that could carry a transfer into the program.
+        if n == 0 || !out || b.rng.below(4) != 0 {
+            cpu.push((0, mem));
+        }
+        if n == 0 || b.rng.below(4) != 0 {
+            let ram = b.ram_address();
+            cpu.push((1, ram));
+        }
+        cpu.push((if out { 3 } else { 2 }, len));
+    }
+    for reg in [0, 1, 2, 3, 4, 5, 6] {
+        b.words.push(cop(0, 0, 4 + reg, reg, 0));
+    }
+    for i in 0..12 {
+        let at = b.rng.below(0x3FF) * 4;
+        b.words.push(i_type(35, 0, 12 + i, at));
+    }
+    b.words.push(BREAK);
+    let imem = b
+        .words
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| (i as u32, w))
+        .collect();
+    let mut case = Case {
+        name: format!("cpu_dma_{index:03}"),
+        imem,
+        dmem,
+        rdram: std::mem::take(&mut b.rdram),
+        cpu,
+        end: Outcome::default(),
+    };
+    case.end = run_on_executor(&case);
+    case
 }
 
 /// A random case of the given flavour: 0 vector arithmetic, 1 vector loads
@@ -622,10 +701,11 @@ pub fn dma_case(index: u32, seed: u64) -> Case {
 }
 
 /// A corpus's cases: the six sweeps, `per_flavour` random ones of each of
-/// the four kinds, and two of SP DMA.
+/// the four kinds, two of SP DMA by the RSP and two by the processor.
 pub fn cases(per_flavour: u32, seed: u64, length: u32) -> Vec<Case> {
     let mut out: Vec<Case> = (0..6).map(|sweep| sweep_case(sweep, seed)).collect();
     out.extend((0..2).map(|i| dma_case(i, seed * 10 + u64::from(i))));
+    out.extend((0..2).map(|i| cpu_dma_case(i, seed * 10 + u64::from(i))));
     for flavour in 0..4 {
         for i in 0..per_flavour {
             let s = seed * 1000 + u64::from(flavour) * 100 + u64::from(i);
@@ -643,6 +723,7 @@ pub const RDRAM_WINDOWS: [(u32, u32); 2] = [(0, 0x800), (0x1F_FC00, 0x20_0000)];
 
 const DMEM: u32 = 0x0400_0000;
 const IMEM: u32 = 0x0400_1000;
+const SP_REGS: u32 = 0x0404_0000;
 const SP_STATUS: u32 = 0x0404_0010;
 const SP_PC: u32 = 0x0408_0000;
 /// No case runs longer than this; one that would is a generator's fault.
@@ -676,6 +757,9 @@ pub fn run_on_executor(case: &Case) -> Outcome {
         m.bus.write(4 * i, w, 0xF);
     }
     m.bus.write(SP_PC, 0, 0xF);
+    for &(reg, value) in &case.cpu {
+        m.bus.write(SP_REGS + 4 * reg, value, 0xF);
+    }
     let mut end = Outcome {
         hash: FNV_START,
         ..Outcome::default()
@@ -768,13 +852,18 @@ pub fn render(cases: &[Case]) -> String {
          #\n\
          #   rdram INDEX WORD...  words of RDRAM before the run, by word index\n\
          #   iout INDEX WORD...   every word of IMEM the run changed\n\
-         #   rout INDEX WORD...   and of RDRAM, in the windows the cases use\n\n",
+         #   rout INDEX WORD...   and of RDRAM, in the windows the cases use\n\
+         #   cpu REG VALUE        a write of an SP register by the processor,\n\
+         #                        made in this order before the RSP is started\n\n",
     );
     for c in cases {
         let _ = writeln!(out, "case {}", c.name);
         words(&mut out, "imem", &c.imem);
         words(&mut out, "dmem", &c.dmem);
         words(&mut out, "rdram", &c.rdram);
+        for (reg, value) in &c.cpu {
+            let _ = writeln!(out, "cpu {reg} {value:x}");
+        }
         let e = &c.end;
         let _ = writeln!(out, "steps {} {}", e.steps, e.restarts);
         let _ = writeln!(out, "hash {:016x}", e.hash);
@@ -849,6 +938,9 @@ pub fn parse(text: &str) -> Vec<Case> {
                 c.end.steps = w[1].parse().expect("a count");
                 c.end.restarts = w[2].parse().expect("a count");
             }
+            "cpu" => c
+                .cpu
+                .push((w[1].parse().expect("a register"), hex(w[2]) as u32)),
             "hash" => c.end.hash = hex(w[1]),
             "gpr" => c.end.gpr[w[1].parse::<usize>().expect("a register")] = hex(w[2]) as u32,
             "vpr" => {

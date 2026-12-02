@@ -147,6 +147,7 @@ module n64_rsp (
     localparam [3:0] S_RCP2 = 4'd7;
     localparam [3:0] S_DP   = 4'd8;
     localparam [3:0] S_VEC2 = 4'd9;
+    localparam [3:0] S_FETCH = 4'd10;
 
     // -----------------------------------------------------------------
     // State.
@@ -178,6 +179,17 @@ module n64_rsp (
     reg [7:0]  dma_cnt;     // rows after this one
     reg [8:0]  dma_skip;    // units between rows
     reg [63:0] dma_buf;
+    // What the processor wrote to the DMA registers while a transfer was
+    // running: the addresses, and a second transfer waiting for the first.
+    reg [12:3] p_mem;
+    reg [23:3] p_ram;
+    reg        p_mem_v;
+    reg        p_ram_v;
+    reg        q_full;      // SP_STATUS's DMA_FULL
+    reg        q_out;
+    reg [8:0]  q_row;
+    reg [7:0]  q_cnt;
+    reg [8:0]  q_skip;
 
     // The vector unit.
     reg [383:0] acc;        // 48 bits a lane, lane 0 lowest
@@ -257,7 +269,11 @@ module n64_rsp (
     // Decode.
     // -----------------------------------------------------------------
     wire        in_exec = (state == S_EXEC);
-    wire [31:0] ir   = in_exec ? im_q : ir_r;
+    // The instruction in flight is always in a register. (It used to be
+    // IMEM's own output during EXEC, and every late path in the design
+    // began there: a block RAM's output is two nanoseconds after the
+    // clock, and there was a multiplexer behind it.)
+    wire [31:0] ir   = ir_r;
     wire [5:0]  op   = ir[31:26];
     wire [4:0]  rs   = ir[25:21];
     wire [4:0]  rt   = ir[20:16];
@@ -923,7 +939,7 @@ module n64_rsp (
     // -----------------------------------------------------------------
     // The SP's registers, as the RSP and the processor both reach them.
     // -----------------------------------------------------------------
-    wire [31:0] status = {17'd0, sig, intbreak, sstep, 2'b00, dma_busy, broke, halted};
+    wire [31:0] status = {17'd0, sig, intbreak, sstep, 1'b0, q_full, dma_busy, broke, halted};
     function [31:0] sp_read;
         input [2:0]  r;
         input [31:0] st;
@@ -938,6 +954,7 @@ module n64_rsp (
                 // What the lengths read once a transfer has run.
                 3'd2, 3'd3: sp_read = seen ? 32'h0000_0FF8 : 32'd0;
                 3'd4:    sp_read = st;
+                3'd5:    sp_read = {31'd0, st[3]};
                 3'd6:    sp_read = {31'd0, st[2]};
                 3'd7:    sp_read = {31'd0, s};
                 default: sp_read = 32'd0;
@@ -998,7 +1015,13 @@ module n64_rsp (
     wire       rp_ask   = reg_req & ~rp_busy;
     wire       go       = ~halted & ~dma_busy & ~rp_ask;
     wire       rp_dmareg = rp_isreg & reg_we & ~reg_addr[4];
-    wire       rp_grant = rp_ask & in_idle & ~(dma_busy & (rp_ismem | rp_dmareg));
+    // While a transfer runs the processor is answered at once, except
+    // that the memories wait for it, and so does a write of a DMA
+    // register once a second transfer is already waiting (or in the one
+    // cycle in which the first ends).
+    wire       dma_fin  = dma_act & (dma_st == D_ADV) & dma_last & (dma_cnt == 8'd0);
+    wire       rp_grant = rp_ask & in_idle
+                        & ~(dma_busy & (rp_ismem | (rp_dmareg & (q_full | dma_fin))));
     wire       rp_sp_rd = rp_grant & rp_isreg & ~reg_we;
     wire       rp_sp_wr = rp_grant & rp_isreg & reg_we;
     // A word of DMEM, for the processor and for DMA: four of the lanes.
@@ -1009,9 +1032,12 @@ module n64_rsp (
     assign reg_rdata = rp_mem ? (rp_imem ? im_q : dm_q) : rp_data;
     assign irq       = intr;
 
-    // IMEM: while an instruction runs, the one after it is being read.
+    // IMEM: while an instruction runs the one after it is IMEM's output,
+    // and as it ends the one after that is asked for — which is where
+    // this one branches to, if it does.
+    wire [11:2] npc_n = (x_done & x_taken) ? x_target : npc4;
     assign im_addr = dma_mem_use ? dma_word
-                   : ~in_idle    ? npc
+                   : ~in_idle    ? (commit ? npc_n : npc)
                    : rp_ask      ? reg_addr[11:2] : pc;
     assign im_we   = (dma_put & dma_mem[12]) | (rp_grant & rp_ismem & rp_isim & reg_we);
     assign im_wd   = dma_put ? dma_pd : reg_wdata;
@@ -1086,6 +1112,15 @@ module n64_rsp (
             dma_cnt  <= 8'd0;
             dma_skip <= 9'd0;
             dma_buf  <= 64'd0;
+            p_mem    <= 10'd0;
+            p_ram    <= 21'd0;
+            p_mem_v  <= 1'b0;
+            p_ram_v  <= 1'b0;
+            q_full   <= 1'b0;
+            q_out    <= 1'b0;
+            q_row    <= 9'd0;
+            q_cnt    <= 8'd0;
+            q_skip   <= 9'd0;
             vco      <= 16'd0;
             vcc      <= 16'd0;
             vce      <= 8'd0;
@@ -1126,9 +1161,21 @@ module n64_rsp (
             if (sema_rd) sema <= 1'b1;
             if (sw_en) begin
                 case (sw_reg)
-                    3'd0: dma_mem <= sw_v[12:3];
-                    3'd1: dma_ram <= sw_v[23:3];
-                    3'd2, 3'd3: begin
+                    3'd0: begin
+                        if (dma_busy) begin p_mem <= sw_v[12:3]; p_mem_v <= 1'b1; end
+                        else dma_mem <= sw_v[12:3];
+                    end
+                    3'd1: begin
+                        if (dma_busy) begin p_ram <= sw_v[23:3]; p_ram_v <= 1'b1; end
+                        else dma_ram <= sw_v[23:3];
+                    end
+                    3'd2, 3'd3: if (dma_busy) begin
+                        q_full <= 1'b1;
+                        q_out  <= sw_reg[0];
+                        q_row  <= sw_v[11:3];
+                        q_cnt  <= sw_v[19:12];
+                        q_skip <= sw_v[31:23];
+                    end else begin
                         dma_busy <= 1'b1;
                         dma_out  <= sw_reg[0];
                         dma_st   <= D_NEXT;
@@ -1154,9 +1201,12 @@ module n64_rsp (
 
             // ---- the states ----
             case (state)
-                S_IDLE: if (go) state <= S_EXEC;
+                S_IDLE: if (go) state <= S_FETCH;
+                S_FETCH: begin
+                    ir_r  <= im_q;
+                    state <= S_EXEC;
+                end
                 S_EXEC: begin
-                    ir_r <= im_q;
                     m_a  <= m_a_n;
                     vs_r <= qa;
                     vt_r <= bc_vt;
@@ -1241,8 +1291,24 @@ module n64_rsp (
                             dma_left <= dma_row;
                             dma_cnt  <= dma_cnt - 8'd1;
                             if (dma_cnt == 8'd0) begin
-                                dma_busy <= 1'b0;
+                                // The addresses written meanwhile are the
+                                // registers now, and the transfer that
+                                // was waiting begins.
                                 dma_seen <= 1'b1;
+                                p_mem_v  <= 1'b0;
+                                p_ram_v  <= 1'b0;
+                                if (p_mem_v) dma_mem <= p_mem;
+                                if (p_ram_v) dma_ram <= p_ram;
+                                q_full   <= 1'b0;
+                                if (q_full) begin
+                                    dma_out  <= q_out;
+                                    dma_row  <= {1'b0, q_row} + 10'd1;
+                                    dma_left <= {1'b0, q_row} + 10'd1;
+                                    dma_cnt  <= q_cnt;
+                                    dma_skip <= q_skip;
+                                end else begin
+                                    dma_busy <= 1'b0;
+                                end
                             end
                         end
                     end
@@ -1276,8 +1342,9 @@ module n64_rsp (
             // ---- an instruction completes ----
             if (commit) begin
                 state <= run_on ? S_EXEC : S_IDLE;
+                ir_r  <= im_q;
                 pc    <= npc;
-                npc   <= (x_done & x_taken) ? x_target : npc4;
+                npc   <= npc_n;
                 if (x_done & x_break) begin
                     halted <= 1'b1;
                     broke  <= 1'b1;

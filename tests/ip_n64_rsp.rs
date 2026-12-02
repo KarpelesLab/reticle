@@ -27,6 +27,7 @@ mod n64;
 
 use std::collections::HashMap;
 use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -148,7 +149,10 @@ fn rsp_design() -> &'static Design {
 // megabyte at 0400_0000.
 const R_DMEM: u64 = 0;
 const R_IMEM: u64 = 0x1000 >> 2;
+const R_REGS: u64 = 0x4_0000 >> 2;
 const R_STATUS: u64 = 0x4_0010 >> 2;
+const R_DMA_FULL: u64 = 0x4_0014 >> 2;
+const R_DMA_BUSY: u64 = 0x4_0018 >> 2;
 const R_PC: u64 = 0x8_0000 >> 2;
 
 struct Rsp<'d> {
@@ -167,6 +171,11 @@ struct Rsp<'d> {
     ram: Rdram,
     clocks: u64,
     end: Outcome,
+    /// The most clocks an access through the register port may wait,
+    /// when it is being held to that; and what the processor saw as it
+    /// asked during transfers: (answers with DMA_BUSY, with DMA_FULL).
+    bound: Option<u64>,
+    seen: (u64, u64),
 }
 
 /// RDRAM behind the console's RDRAM port, as `n64_rdram` builds it
@@ -247,6 +256,8 @@ impl<'d> Rsp<'d> {
             },
             sim,
             clocks: 0,
+            bound: None,
+            seen: (0, 0),
             end: Outcome {
                 hash: rsp_corpus::FNV_START,
                 ..Outcome::default()
@@ -410,7 +421,14 @@ impl<'d> Rsp<'d> {
             self.reg_wdata,
             Logic::from_u64(u64::from(write.unwrap_or(0)), 32),
         );
-        for _ in 0..200 {
+        for waited in 0..200 {
+            if let Some(most) = self.bound {
+                assert!(
+                    waited <= most,
+                    "the register port kept the processor waiting more than {most} clocks at \
+                     word {index:#x}"
+                );
+            }
             if self.get(self.reg_ready) == 1 {
                 let data = u32::try_from(self.get(self.reg_rdata)).expect("32 bits");
                 self.clock();
@@ -468,6 +486,41 @@ fn run_on_rtl(design: &Design, case: &Case) -> (Outcome, u64) {
         r.ram.mem.insert(2 * i + 1, half(w));
     }
     r.port(R_PC, Some(0));
+    // The processor's own transfers, as software makes them: it asks
+    // whether another may be queued, queues it, and at the end asks until
+    // nothing is busy. On a console the processor runs meanwhile, so
+    // every one of these accesses has to be answered at once — in four
+    // clocks, here — whatever the transfer is doing.
+    if !case.cpu.is_empty() {
+        r.bound = Some(4);
+        for &(reg, value) in &case.cpu {
+            {
+                while r.port(R_DMA_FULL, None) != 0 {
+                    r.seen.1 += 1;
+                    let status = r.port(R_STATUS, None);
+                    assert_eq!(status & 4, 4, "DMA_FULL without DMA_BUSY in SP_STATUS");
+                }
+            }
+            r.port(R_REGS + u64::from(reg), Some(value));
+        }
+        while r.port(R_DMA_BUSY, None) != 0 {
+            r.seen.0 += 1;
+            assert!(
+                r.clocks < 4_000_000,
+                "{}: a transfer does not end",
+                case.name
+            );
+        }
+        r.bound = None;
+        assert!(
+            r.seen.0 > 10 && r.seen.1 > 10,
+            "{}: the processor saw DMA_BUSY {} times and DMA_FULL {} times; it was not \
+             answered while a transfer ran",
+            case.name,
+            r.seen.0,
+            r.seen.1
+        );
+    }
     // An RTL that is wrong may never reach BREAK. No instruction takes 40
     // clocks, so past that many for each one the executor ran it is lost,
     // and what it has done so far is what is compared.
@@ -675,7 +728,7 @@ fn run_all(design: &Design, cases: &[Case]) -> [(u64, u64); 2] {
 #[test]
 fn the_rsp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 8 + 4 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 10 + 4 * CORPUS.0 as usize);
     let [(steps, clocks), (plain_steps, plain_clocks)] = run_all(rsp_design(), cases);
     #[allow(clippy::cast_precision_loss, reason = "ratios to print")]
     let (each, plain) = (
@@ -762,6 +815,16 @@ fn a_broken_rsp_does_not_pass() {
             "dma_ram  <= dma_ram + 21'd1;",
         ),
         (
+            "the processor's write of a DMA register waits for the transfer to end",
+            "& ~(dma_busy & (rp_ismem | (rp_dmareg & (q_full | dma_fin))));",
+            "& ~(dma_busy & (rp_ismem | rp_dmareg));",
+        ),
+        (
+            "a transfer that waited begins where the one before it ended",
+            "if (p_mem_v) dma_mem <= p_mem;",
+            "if (1'b0) dma_mem <= p_mem;",
+        ),
+        (
             "set and clear written together clear",
             "pair = (clr & ~set) ? 1'b0 : (set & ~clr) ? 1'b1 : cur;",
             "pair = clr ? 1'b0 : set ? 1'b1 : cur;",
@@ -795,9 +858,14 @@ fn a_broken_rsp_does_not_pass() {
         );
         let design = design_from(&sources);
         // The first case that notices is enough, and is named.
-        let caught = committed_cases()
-            .iter()
-            .find(|case| !differences(case, &run_on_rtl(&design, case).0).is_empty());
+        // A run that the harness itself refuses — the processor kept
+        // waiting, a memory holding x — is noticed as well.
+        let caught = committed_cases().iter().find(|case| {
+            catch_unwind(AssertUnwindSafe(|| {
+                !differences(case, &run_on_rtl(&design, case).0).is_empty()
+            }))
+            .unwrap_or(true)
+        });
         let Some(case) = caught else {
             panic!("an RSP in which {what} passes the corpus");
         };
