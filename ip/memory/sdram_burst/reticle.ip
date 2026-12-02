@@ -41,6 +41,7 @@ param T_WR int 2 1..15
 param T_RRD int 2 1..15
 param T_MRD int 2 1..15
 param RD2WR_GAP int 3 1..8
+param REF_HOLD_MAX int 0 0..1000
 param PHY_RD_LAT int 4 1..12
 param CAL_EN int 1 0..1
 param CAL_BANK int 3 0..3
@@ -95,3 +96,4 @@ port dq_rise in 16
 port dq_fall in 16
 port dly_tap out 5
 port dly_ld out
+port ref_hold in

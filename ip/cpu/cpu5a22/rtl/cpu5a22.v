@@ -237,6 +237,11 @@ module cpu5a22 #(
     // address nothing answers to read as the part's does.
     output wire [7:0]  open_bus,
 
+    // One clock, in the first master clock of a bus cycle and of a DMA's
+    // steps: `a_addr` is what it will be for at least five master clocks
+    // more. For a memory that has housekeeping to fit between accesses.
+    output wire        quiet,
+
     // For a testbench or a debugger; nothing in a console needs these.
     output wire        dbg_cycle,    // a processor cycle ends in this clock
     output wire        dbg_sync,     // ... and it was an opcode fetch
@@ -910,6 +915,9 @@ module cpu5a22 #(
     end
 
     assign open_bus    = mdr;
+    assign quiet       = tick & (dma_run ? ((slot == 3'd0) & ((dst == D_INIT) |
+                                             (dst == D_CHAN) | (dst == D_BYTE)))
+                                         : (cc == 4'd0));
     assign dbg_cycle   = acc_end;
     assign dbg_sync    = acc_end & c_vda & c_vpa;
     assign dbg_dma     = dma_run;

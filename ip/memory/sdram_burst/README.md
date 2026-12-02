@@ -180,6 +180,30 @@ boundary, every bank is closed with one PRECHARGE ALL once tRAS and tWR
 allow, and AUTO REFRESH follows tRP later. About 20 cycles in 1300.
 Refresh also keeps every row's open time under tRAS(max), 100 µs.
 
+**A client with a deadline can say when.** A read that arrives as a
+refresh begins waits for all of it — twenty-odd cycles — and a client
+that must have its word by a fixed cycle cannot always afford that.
+`ref_hold` is for it: while the input is high a refresh that has come
+due is not started. The interval stays the controller's to keep:
+
+- `REF_HOLD_MAX` is how many cycles a refresh may be held. The
+  controller wants each refresh **that many cycles sooner**, and starts
+  it at the first cycle `ref_hold` is low — one cycle is enough — or,
+  held throughout, when the hold runs out, which is exactly when it
+  would have started with no hold-off at all. A refresh under way is
+  never stopped.
+- **`REF_HOLD_MAX` = 0, the default, is the controller as it was**:
+  `ref_hold` is not looked at and may be left unconnected, and every
+  timing above is unchanged.
+- The cost is refreshes: wanted sooner, they come more often — every
+  660 cycles and not every 1260 with `REF_HOLD_MAX` = 600 and a client
+  that never holds.
+
+The one user is `examples/snes`, whose ROM port has twenty console
+clocks for a byte and holds refresh off except where the console
+promises no read; `the_snes_rom_port_meets_its_deadline` is that, and
+`a_refresh_held_off_still_comes_in_time` is the three cases of the list.
+
 ## Timings
 
 The datasheet's figures are parameters as §9.5 states them: nanoseconds
@@ -408,7 +432,10 @@ expect the model to say so:
 * the frame layout, at every tile of 23 frames, against this text;
 * calibration on an emulated window (`calibration_*`) and on the 7-series
   primitives' own models with a board in picoseconds;
-* 166 MHz at CAS latency 3, 133 MHz at 3 and 2, 100 MHz at 2.
+* 166 MHz at CAS latency 3, 133 MHz at 3 and 2, 100 MHz at 2;
+* the refresh hold-off: the interval kept with a refresh held for ever,
+  and no refresh inside any of some 3700 reads of a client that holds
+  it off round each.
 
 Mutated, the bench fails: tRCD a cycle short gives "Write to bank 3 before
 tRCD" from the model, and read data taken from the wrong candidate gives

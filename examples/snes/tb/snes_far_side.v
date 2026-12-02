@@ -135,6 +135,7 @@ module snes_far_side #(
         .rom_data      (8'h00),
         .rom_ready     (1'b0),
         .rom_late      (),
+        .rom_quiet     (),
         .uart_tx       (uart_tx),
         .dbg_cycle     (dbg_cycle),
         .dbg_sync      (dbg_sync),

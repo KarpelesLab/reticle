@@ -49,6 +49,7 @@ joy1_d[1:0], joy2_d[1:0]            in, 1 = pressed
 io_out[7:0], io_in[7:0]             $4201 and $4213
 irq_ext             in    the cartridge's interrupt line
 open_bus[7:0]       out   the last byte on the data bus
+quiet               out   one clock: a_addr holds for five master clocks more
 dbg_cycle, dbg_sync, dbg_dma, dbg_refresh, dbg_waiting, dbg_stopped
 ```
 

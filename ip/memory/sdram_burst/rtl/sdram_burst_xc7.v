@@ -28,6 +28,7 @@ module sdram_burst_xc7 #(
     parameter T_RRD          = 2,
     parameter T_MRD          = 2,
     parameter RD2WR_GAP      = 3,
+    parameter REF_HOLD_MAX   = 0,
     // Seven cycles of this PHY and its pins before the latency-0
     // candidate, and the nominal latency 1: README §"Read capture".
     parameter PHY_RD_LAT     = 8,
@@ -75,7 +76,11 @@ module sdram_burst_xc7 #(
     output wire [1:0]              sdram_ba,
     output wire [12:0]             sdram_a,
     output wire [1:0]              sdram_dqm,
-    inout  wire [15:0]             sdram_dq
+    inout  wire [15:0]             sdram_dq,
+
+    // The controller's refresh hold-off: see sdram_burst. Unused, and
+    // free to be left unconnected, while REF_HOLD_MAX is 0.
+    input  wire                    ref_hold
 );
     wire        cke, cs_n, ras_n, cas_n, we_n, dq_oe, dly_ld;
     wire [1:0]  ba, dqm;
@@ -89,7 +94,8 @@ module sdram_burst_xc7 #(
         .INIT_REFRESHES(INIT_REFRESHES), .T_RCD_NS(T_RCD_NS), .T_RP_NS(T_RP_NS),
         .T_RAS_NS(T_RAS_NS), .T_RC_NS(T_RC_NS), .T_RFC_NS(T_RFC_NS),
         .T_REFI_NS(T_REFI_NS), .T_WR(T_WR), .T_RRD(T_RRD), .T_MRD(T_MRD),
-        .RD2WR_GAP(RD2WR_GAP), .PHY_RD_LAT(PHY_RD_LAT), .CAL_EN(CAL_EN),
+        .RD2WR_GAP(RD2WR_GAP), .REF_HOLD_MAX(REF_HOLD_MAX),
+        .PHY_RD_LAT(PHY_RD_LAT), .CAL_EN(CAL_EN),
         .CAL_BANK(CAL_BANK), .CAL_ROW(CAL_ROW), .DEF_TAP(DEF_TAP),
         .DEF_EDGE(DEF_EDGE), .DEF_LAT(DEF_LAT)
     ) ctl (
@@ -103,7 +109,8 @@ module sdram_burst_xc7 #(
         .sdram_cke(cke), .sdram_cs_n(cs_n), .sdram_ras_n(ras_n),
         .sdram_cas_n(cas_n), .sdram_we_n(we_n), .sdram_ba(ba), .sdram_a(a),
         .sdram_dqm(dqm), .sdram_dq_o(dq_o), .sdram_dq_oe(dq_oe),
-        .dq_rise(dq_rise), .dq_fall(dq_fall), .dly_tap(dly_tap), .dly_ld(dly_ld)
+        .dq_rise(dq_rise), .dq_fall(dq_fall), .dly_tap(dly_tap), .dly_ld(dly_ld),
+        .ref_hold(ref_hold)
     );
 
     sdram_phy_xc7 #(.REFCLK_MHZ(REFCLK_MHZ)) phy (

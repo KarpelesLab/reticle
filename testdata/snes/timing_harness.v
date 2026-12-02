@@ -28,7 +28,7 @@ module timing_harness (
     wire        mclk_en, vid_valid, vid_hsync, vid_vsync, vid_hblank,
                 vid_vblank, vid_frame, audio_valid, rom_rd, rom_late,
                 uart_tx, dbg_cycle, dbg_sync, dbg_dma, dbg_refresh,
-                dbg_stopped;
+                dbg_stopped, rom_quiet;
     wire [8:0]  vid_x, vid_y;
     wire [14:0] vid_rgb;
     wire [15:0] audio_l, audio_r;
@@ -45,7 +45,7 @@ module timing_harness (
         .cart_hirom(in_r[26]), .cart_rom_mask(in_r[48:27]),
         .cart_ram_en(in_r[49]), .cart_ram_mask(in_r[64:50]),
         .rom_addr(rom_addr), .rom_rd(rom_rd), .rom_data(in_r[72:65]),
-        .rom_ready(in_r[73]), .rom_late(rom_late),
+        .rom_ready(in_r[73]), .rom_late(rom_late), .rom_quiet(rom_quiet),
         .vid_valid(vid_valid), .vid_x(vid_x), .vid_y(vid_y), .vid_rgb(vid_rgb),
         .vid_hsync(vid_hsync), .vid_vsync(vid_vsync),
         .vid_hblank(vid_hblank), .vid_vblank(vid_vblank), .vid_frame(vid_frame),
@@ -61,7 +61,7 @@ module timing_harness (
                   mclk_en, vid_valid, vid_hsync, vid_vsync, vid_hblank,
                   vid_vblank, vid_frame, audio_valid, rom_rd, rom_late,
                   uart_tx, dbg_cycle, dbg_sync, dbg_dma, dbg_refresh,
-                  dbg_stopped, 16'd0};
+                  dbg_stopped, rom_quiet, 15'd0};
         so    <= ^out_r;
     end
 endmodule

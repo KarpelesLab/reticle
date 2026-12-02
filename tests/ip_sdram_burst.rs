@@ -2504,23 +2504,30 @@ const ROM_PACE: u64 = 24;
 /// of it — every second clock of this bench is a console clock.
 ///
 /// **What it holds.** The board's port first writes an image, as a board
-/// does while the console is held. Then the console's port reads bytes
-/// at the fastest pace the console can, for long enough to meet more
-/// than a hundred refreshes: runs of consecutive bytes, as a program is
-/// fetched, broken by jumps to anywhere in 4 MiB, as data is. Every byte
-/// must be the one the layout says (`snes_rom_sdram.v`), and how long
-/// each took is held to the console's two deadlines — being inside the
-/// deadline is what `rom_late` staying low means on a board. **The slow
-/// cycle's is met and the fast cycle's is not**, by two console clocks,
-/// in the one case of a read in a new row meeting a refresh; the end of
-/// the test asserts both. The model holds every command to the
-/// datasheet throughout.
+/// does while the console is held. Then the test plays the console, bus
+/// cycle by bus cycle at the fastest pace it has — 24 console clocks —
+/// for long enough to need some three hundred refreshes: three cycles in
+/// four read a byte of ROM, in runs of consecutive bytes broken by jumps
+/// to anywhere in 4 MiB; the rest read none; and now and then a cycle is
+/// 160 clocks longer, as one that crosses the console's own refresh
+/// pause is. Every byte must be the one the layout says
+/// (`snes_rom_sdram.v`), and **every one must be there within the
+/// deadline of a six-master-clock bus cycle**, which is what `rom_late`
+/// staying low means on a board. The model holds every command to the
+/// datasheet throughout, the refresh interval included.
+///
+/// **How that is met.** A read that met a refresh used to take 22
+/// console clocks of the 20 there are. The console now says where no
+/// read can come (`rom_quiet`), the adapter holds the controller's
+/// refresh off everywhere else (`ref_hold`), and the test requires that
+/// no refresh falls between a read's asking and its answer.
 ///
 /// **What it would not catch.** The console itself is not here: its side
-/// of the port is played by this test from the port's description, and
-/// `tests/snes.rs` holds the console to the same description with a
-/// memory that answers at the deadline. A console that asked faster than
-/// `ROM_PACE`, or a board whose two clocks are not edge-aligned, is
+/// of the port — when `rom_rd` and `rom_quiet` come — is played by this
+/// test from the port's description, and `tests/snes.rs` holds the
+/// console to the same description, with a memory that answers at the
+/// deadline and with a check that no read follows a `rom_quiet` sooner
+/// than promised. A board whose two clocks are not edge-aligned is
 /// outside both. The loader's port is idle while the console reads; a
 /// board that kept writing would lengthen the waits measured here.
 #[test]
@@ -2538,8 +2545,11 @@ fn the_snes_rom_port_meets_its_deadline() {
     };
     let (rom_addr, rom_rd) = (net(&b, "rom_addr"), net(&b, "rom_rd"));
     let (rom_data, rom_ready) = (net(&b, "rom_data"), net(&b, "rom_ready"));
+    let rom_quiet = net(&b, "rom_quiet");
     b.sim.set(rom_addr, wide(22, &[0]));
     b.sim.set(rom_rd, bit(false));
+    // The console is held: it says so by leaving `rom_quiet` high.
+    b.sim.set(rom_quiet, bit(true));
     b.init(5_000);
 
     // The board loads: two stretches of an image, 16 words a burst.
@@ -2555,6 +2565,8 @@ fn the_snes_rom_port_meets_its_deadline() {
     if b.cycle % 2 == 1 {
         b.step();
     }
+    // The console is let go, and its first bus cycles follow at once.
+    b.sim.set(rom_quiet, bit(false));
 
     // The byte the layout puts at an offset of the image.
     let byte_at = |b: &Bench<'_>, offset: u32| -> u8 {
@@ -2562,135 +2574,194 @@ fn the_snes_rom_port_meets_its_deadline() {
         let value = *b.shadow.get(&word).unwrap_or(&initial(word));
         value.to_le_bytes()[usize::from(offset & 1 == 1)]
     };
+    // One console clock, with `rom_quiet` high in it or not.
+    let clock = |b: &mut Bench<'_>, quiet: bool| {
+        b.sim.set(rom_quiet, bit(quiet));
+        b.step();
+        b.step();
+    };
 
-    let reads = 3_000u32;
+    let cycles = 5_000u32;
     let mut offset = 0u32;
-    let mut worst = 0u64;
-    let mut worst_at = 0u32;
-    let (mut first, mut over_fast) = (0u64, 0u32);
-    let mut total = 0u64;
+    let (mut reads, mut total) = (0u32, 0u64);
+    let (mut first, mut worst, mut worst_at) = (0u64, 0u64, 0u32);
     let mut histogram = BTreeMap::new();
     let mut in_loaded = 0u32;
-    // The reads that had a refresh between the asking and the answer,
-    // and of those the ones in a row other than the bank's last.
-    let (mut met_refresh, mut worst_refresh) = (0u32, 0u64);
-    let (mut refresh_and_miss, mut worst_both) = (0u32, 0u64);
-    let mut open_row = [u32::MAX; 4];
-    let mut refreshes_seen = b.model.ref_times.len();
-    for n in 0..reads {
-        // Mostly the next byte; sometimes anywhere, and sometimes back
-        // into what the board wrote.
-        offset = match rng.below(100) {
-            0..=69 => (offset + 1) & 0x3F_FFFF,
-            70..=79 => rng.below32(0x1000),
-            _ => rng.below32(0x40_0000),
-        };
-        let word = offset >> 1;
-        if b.shadow.contains_key(&word) {
-            in_loaded += 1;
-        }
-        let (row, bank) = (
-            word >> 11,
-            usize::try_from((word >> 9) & 3).expect("a bank"),
-        );
-        let missed = open_row[bank] != row;
-        open_row[bank] = row;
-
-        // `rom_rd` for one console clock, the address from then on.
-        b.sim.set(rom_addr, wide(22, &[u64::from(offset)]));
-        b.sim.set(rom_rd, bit(true));
-        b.step();
-        b.step();
-        b.sim.set(rom_rd, bit(false));
-        // The console looks from its second clock after that one. What
-        // it samples at an edge is what stood before it.
-        let mut answer = None;
-        for clock in 1..4 * ROM_PACE {
-            if clock >= 2 && answer.is_none() && get(&b.sim, rom_ready) == 1 {
-                answer = Some((clock, get(&b.sim, rom_data)));
+    let mut stretched = 0u32;
+    // The bench cycles a read was waited for in, to hold the refreshes
+    // against afterwards.
+    let mut waits: Vec<(u64, u64)> = Vec::new();
+    for n in 0..cycles {
+        // A bus cycle of the console: 24 clocks, numbered from 0. It
+        // asks for a byte in clock 2, or it does not ask.
+        clock(&mut b, false);
+        clock(&mut b, false);
+        let reading = n == 0 || rng.chance(75);
+        let mut spent = 2u64;
+        if reading {
+            // Mostly the next byte; sometimes anywhere, and sometimes
+            // back into what the board wrote.
+            offset = match rng.below(100) {
+                0..=69 => (offset + 1) & 0x3F_FFFF,
+                70..=79 => rng.below32(0x1000),
+                _ => rng.below32(0x40_0000),
+            };
+            if b.shadow.contains_key(&(offset >> 1)) {
+                in_loaded += 1;
             }
-            if clock >= ROM_PACE && answer.is_some() {
-                break;
+            let asked = b.cycle;
+            b.sim.set(rom_addr, wide(22, &[u64::from(offset)]));
+            b.sim.set(rom_rd, bit(true));
+            clock(&mut b, false);
+            b.sim.set(rom_rd, bit(false));
+            spent += 1;
+            // The console looks from its second clock after that one,
+            // and what it samples at an edge is what stood before it.
+            // A byte that arrives by clock 11 of the cycle is followed
+            // by `rom_quiet`, a clock later.
+            let mut answer = None;
+            let mut quiet_next = false;
+            for waited in 1..4 * ROM_PACE {
+                let quiet = quiet_next;
+                quiet_next = false;
+                if waited >= 2 && answer.is_none() && get(&b.sim, rom_ready) == 1 {
+                    answer = Some((waited, get(&b.sim, rom_data)));
+                    waits.push((asked, b.cycle));
+                    quiet_next = 2 + waited <= 11;
+                }
+                if spent >= ROM_PACE && answer.is_some() {
+                    break;
+                }
+                clock(&mut b, quiet);
+                spent += 1;
             }
-            b.step();
-            b.step();
+            let Some((waited, got)) = answer else {
+                panic!("cycle {n}: byte {offset:#08x} was never answered");
+            };
+            assert_eq!(
+                got,
+                u64::from(byte_at(&b, offset)),
+                "cycle {n}: the byte at {offset:#08x}"
+            );
+            *histogram.entry(waited).or_insert(0u32) += 1;
+            reads += 1;
+            total += waited;
+            if n == 0 {
+                first = waited;
+            } else if waited > worst {
+                worst = waited;
+                worst_at = n;
+            }
+        } else {
+            // No byte: `rom_quiet` in the fourth clock.
+            clock(&mut b, false);
+            clock(&mut b, true);
+            spent += 2;
+            while spent < ROM_PACE {
+                clock(&mut b, false);
+                spent += 1;
+            }
         }
-        let Some((waited, got)) = answer else {
-            panic!("read {n} of byte {offset:#08x} was never answered");
-        };
-        assert_eq!(
-            got,
-            u64::from(byte_at(&b, offset)),
-            "read {n}: the byte at {offset:#08x}"
-        );
-        *histogram.entry(waited).or_insert(0u32) += 1;
-        total += waited;
-        if n == 0 {
-            first = waited;
-        } else if waited > worst {
-            worst = waited;
-            worst_at = n;
-        }
-        if waited > ROM_DEADLINE {
-            over_fast += 1;
-        }
-        if b.model.ref_times.len() != refreshes_seen {
-            // A refresh closes every row.
-            refreshes_seen = b.model.ref_times.len();
-            open_row = [u32::MAX; 4];
-            open_row[bank] = row;
-            met_refresh += 1;
-            worst_refresh = worst_refresh.max(waited);
-            if missed {
-                refresh_and_miss += 1;
-                worst_both = worst_both.max(waited);
+        // One cycle in forty crosses the console's own refresh pause and
+        // is forty master clocks longer, with nothing said in them.
+        if rng.chance(2) {
+            stretched += 1;
+            for _ in 0..160 {
+                clock(&mut b, false);
             }
         }
     }
     b.check();
 
+    // Where the refreshes fell.
+    let refreshes = &b.model.ref_times;
+    let inside = refreshes
+        .iter()
+        .filter(|t| waits.iter().any(|(from, to)| (*from..=*to).contains(*t)))
+        .count();
+    let longest = refreshes.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
     println!(
-        "{reads} ROM reads at one every {ROM_PACE} console clocks: the first after the board's \
-         writes {first} console clocks; of the rest the worst {worst} (read {worst_at}), mean \
-         {:.2}; {over_fast} over the fast deadline of {ROM_DEADLINE}; the slow one is \
+        "{cycles} bus cycles of {ROM_PACE} console clocks, {reads} of them ROM reads, {stretched} \
+         stretched: the first read after the board's writes {first} console clocks; of the rest \
+         the worst {worst} (cycle {worst_at}), mean {:.2}; the deadlines are {ROM_DEADLINE} and \
          {ROM_DEADLINE_SLOW}",
         total as f64 / f64::from(reads)
     );
     println!(
-        "{met_refresh} met a refresh (worst {worst_refresh}); {refresh_and_miss} of those were \
-         also in a new row (worst {worst_both}); {in_loaded} read what the board wrote"
+        "{} refreshes, the longest gap {longest} controller cycles; {inside} fell between a \
+         read's asking and its answer; {in_loaded} reads of what the board wrote",
+        refreshes.len()
     );
     println!("console clocks waited -> reads: {histogram:?}");
     assert!(
         in_loaded > 100,
         "only {in_loaded} reads of the loaded image"
     );
-    assert!(met_refresh > 50, "only {met_refresh} reads met a refresh");
+    assert!(reads > 3_500, "only {reads} reads");
+    assert!(refreshes.len() > 300, "only {} refreshes", refreshes.len());
+    // The first read after the console is let go may find a refresh
+    // under way: the controller was free to refresh until then. It is
+    // the reset vector's, and that is a slow cycle.
     assert!(
-        refresh_and_miss > 5,
-        "only {refresh_and_miss} reads met a refresh in a new row"
+        first <= ROM_DEADLINE_SLOW,
+        "the first read took {first} console clocks and a slow cycle allows {ROM_DEADLINE_SLOW}"
     );
-    // An eight-master-clock cycle, which is every ROM cycle until a
-    // program sets $420D: met, the first read after the board's writes
-    // included (the reset vector's cycle is one of these).
+    // Every other read: inside the fast cycle's deadline, and no refresh
+    // in the way of any of them.
     assert!(
-        worst.max(first) <= ROM_DEADLINE_SLOW,
-        "a ROM read took {} console clocks and a slow cycle allows {ROM_DEADLINE_SLOW}",
-        worst.max(first)
+        worst <= ROM_DEADLINE,
+        "a ROM read took {worst} console clocks and a fast cycle allows {ROM_DEADLINE}"
     );
-    // **A six-master-clock cycle: not met.** A read in a new row that
-    // meets a refresh takes a clock or two more than such a cycle has.
-    // This is asserted so that the day the controller, the adapter or
-    // the console gains the margin, this test says so and
-    // examples/snes/README.md is put right; until then a board builds
-    // the console with FASTROM = 0, or accepts `rom_late`.
+    assert_eq!(
+        inside, 0,
+        "refreshes between a read's asking and its answer"
+    );
+}
+
+/// The refresh hold-off does nothing unless it is asked for: with
+/// `REF_HOLD_MAX` at its default of 0 the controller refreshes on its
+/// own schedule whatever `ref_hold` says, and with it set a refresh held
+/// for ever still comes inside the part's interval.
+///
+/// The model fails any run in which two refreshes are further apart
+/// than the datasheet allows, so what this needs to show is only that
+/// the three runs refresh, and how often.
+#[test]
+fn a_refresh_held_off_still_comes_in_time() {
+    let mut gaps = Vec::new();
+    for (hold_max, hold) in [(0u32, true), (600, true), (600, false)] {
+        let cfg = Config::new(1);
+        let mut params = cfg.params();
+        params.push(("REF_HOLD_MAX", hold_max.to_string()));
+        let d = design("sdram_burst", &params, &[]);
+        let mut b = Bench::new(&d, cfg);
+        let ref_hold = b.sim.net("sdram_burst.ref_hold").expect("ref_hold");
+        b.sim.set(ref_hold, bit(hold));
+        b.init(5_000);
+        random_load(&mut b, 21, 40);
+        b.drain(100_000);
+        for _ in 0..12_000 {
+            b.step();
+        }
+        b.check();
+        let times = &b.model.ref_times;
+        let gap = times.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+        assert!(times.len() > 8, "{} refreshes", times.len());
+        gaps.push(gap);
+    }
+    println!(
+        "longest gap between refreshes, in cycles: {} with no hold-off built; {} held for ever; \
+         {} never held",
+        gaps[0], gaps[1], gaps[2]
+    );
+    // Held for ever, it comes when the hold runs out: where it would
+    // have come with no hold-off at all. Never held, it comes sooner by
+    // the hold it could have had.
     assert!(
-        worst > ROM_DEADLINE,
-        "every read met the fast deadline ({worst} of {ROM_DEADLINE} console clocks): good \
-         news — see the comment above this assertion"
+        gaps[1].abs_diff(gaps[0]) <= 40,
+        "{} against {}",
+        gaps[1],
+        gaps[0]
     );
-    assert!(
-        over_fast <= 5,
-        "{over_fast} of {reads} reads were over the fast deadline; it was 2"
-    );
+    assert!(gaps[2] + 500 <= gaps[0], "{} against {}", gaps[2], gaps[0]);
 }

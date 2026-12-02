@@ -187,6 +187,7 @@ joy1_d[1:0], joy2_d[1:0]  in
 io_out[7:0], io_in[7:0]   the programmable I/O port, $4201 and $4213
 irq_ext             in    the cartridge's interrupt line, active high
 open_bus[7:0]       out   the last byte on the data bus
+quiet               out   one clock: a_addr holds for five master clocks more
 b_addr … b_valid          bus B, §3.3
 dbg_cycle, dbg_sync, dbg_dma, dbg_refresh, dbg_waiting, dbg_stopped   out
 ```
@@ -720,6 +721,7 @@ cart_rom_sel, cart_ram_sel      out, from the mapper
 > rom_addr[21:0], rom_rd          out   read the byte at this offset
 > rom_data[7:0], rom_ready        in    it is here, and stays until the next rom_rd
 > rom_late                        out   sticky: a byte was taken before it came
+> rom_quiet                       out   no rom_rd for twelve clocks: refresh now
 > ```
 >
 > The map is an input and not the parameter this section's third
@@ -935,14 +937,19 @@ the console's ROM adapter and `sdram_burst` at 166 MHz against the
 model of the part, the console at exactly half that clock). The console
 does not stretch a cycle, so the ROM has 28 console clocks on an
 eight-master-clock cycle and 20 on a six. A read in the open row takes
-8 console clocks, in another row 10 to 12, one that meets a refresh up
-to 22, and the first after the loader's writes 26. **The slow cycle is
-met with six clocks in hand; the fast cycle is missed by two**, once in
-3000 reads. The "279 ns against 60 ns" above counted the part's row
-cycle and not the controller's arbiter, queue and capture pipeline,
-which are most of the eight. Until the margin exists a board builds
-the console with `FASTROM = 0` (`cpu5a22` then ignores `$420D`), which
-is a departure from the part, chosen over a wrong byte.
+8 console clocks and in another row 10 to 12. The "279 ns against
+60 ns" above counted the part's row cycle and not the controller's
+arbiter, queue and capture pipeline, which are most of the eight.
+
+> **A read that met a refresh took 22, and the fast cycle was missed
+> by two clocks, once in 3000 reads.** That was the first measurement,
+> and it is why three things exist: `rom_quiet`, by which the console
+> says no ROM read can come for twelve clocks; `ref_hold` and
+> `REF_HOLD_MAX` on `sdram_burst`, by which a client holds a refresh
+> off for a bounded time; and the adapter between them. With those,
+> over 3713 reads and 390 refreshes, the worst read is 12 console
+> clocks and no refresh falls inside one. `cpu5a22`'s `FASTROM = 0`,
+> which ignores `$420D`, was the stopgap and is kept as an option.
 
 The fallback that needs no SDRAM: a ROM of up to about 128 KiB in block
 RAM beside everything else on the XC7A100T. The test ROMs of §6 are

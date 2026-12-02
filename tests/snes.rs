@@ -2211,9 +2211,15 @@ struct Cart {
     rom_data: NetHandle,
     rom_ready: NetHandle,
     rom_late: NetHandle,
+    rom_quiet: NetHandle,
     /// The clock at which the byte asked for is to appear, and the byte.
     due: Option<(u64, u8)>,
     reads: u64,
+    /// The last clock `rom_quiet` was high in, how often it was, and the
+    /// fewest clocks from one of those to the next `rom_rd`.
+    last_quiet: Option<u64>,
+    quiets: u64,
+    least_after_quiet: u64,
 }
 
 /// `snes_console` in the compiled simulator.
@@ -2361,8 +2367,12 @@ impl<'d> Whole<'d> {
                 rom_data: net(&sim, "rom_data"),
                 rom_ready: net(&sim, "rom_ready"),
                 rom_late: net(&sim, "rom_late"),
+                rom_quiet: net(&sim, "rom_quiet"),
                 due: None,
                 reads: 0,
+                last_quiet: None,
+                quiets: 0,
+                least_after_quiet: u64::MAX,
             }),
             sim,
             clocks: 0,
@@ -2386,7 +2396,14 @@ impl<'d> Whole<'d> {
             self.tx.push((self.clocks, Some(level)));
         }
         if let Some(mut cart) = self.cart.take() {
+            if self.get(cart.rom_quiet) != 0 {
+                cart.last_quiet = Some(self.clocks);
+                cart.quiets += 1;
+            }
             if self.get(cart.rom_rd) != 0 {
+                if let Some(at) = cart.last_quiet {
+                    cart.least_after_quiet = cart.least_after_quiet.min(self.clocks - at);
+                }
                 // Asked in this clock: not ready, and the byte in `delay`.
                 let offset = u32::try_from(self.get(cart.rom_addr)).expect("22 bits");
                 let byte = cart.image.get(&offset).copied().unwrap_or(0);
@@ -3075,6 +3092,14 @@ fn ext_rom_design(dir: &Path, top: &str) -> Design {
 const ROM_DEADLINE_FAST: u64 = 20;
 const ROM_DEADLINE_SLOW: u64 = 28;
 
+/// What `tests/ip_sdram_burst.rs` measures an SDRAM to take for a byte
+/// in the row it has open.
+const ROM_HIT: u64 = 8;
+
+/// What `rom_quiet` promises: the clocks from one to the soonest
+/// `rom_rd` that may follow — twelve clear clocks between them.
+const ROM_QUIET_PROMISE: u64 = 13;
+
 /// What a run of `sw/hello.hex`'s program on an outside ROM came to.
 struct ExtRun {
     line: String,
@@ -3082,6 +3107,8 @@ struct ExtRun {
     stopped: bool,
     clocks: u64,
     reads: u64,
+    quiets: u64,
+    least_after_quiet: u64,
 }
 
 /// Runs the program of `hello()` with the ROM answering in `delay`
@@ -3107,6 +3134,12 @@ fn hello_outside(design: &Design, dir: &Path, top: &str, inner: &str, delay: u64
         stopped,
         clocks: console.clocks,
         reads: console.cart.as_ref().expect("a cartridge").reads,
+        quiets: console.cart.as_ref().expect("a cartridge").quiets,
+        least_after_quiet: console
+            .cart
+            .as_ref()
+            .expect("a cartridge")
+            .least_after_quiet,
     }
 }
 
@@ -3136,6 +3169,29 @@ fn a_rom_outside_is_in_time_at_the_deadline_and_late_a_clock_past_it() {
     println!(
         "{} clocks to STP with the ROM outside, {} ROM reads",
         slow.clocks, slow.reads
+    );
+
+    // `rom_quiet`: the console's promise that no read is coming, which
+    // is where a memory's refresh goes. It is made often — here, at
+    // least four times as often as an SDRAM needs, which is once in 651
+    // of these clocks — and kept: no `rom_rd` within the twelve clocks after one, whether
+    // the memory is quick or as slow as it may be.
+    for run in [&quick, &slow] {
+        assert!(
+            run.quiets * 651 > 4 * run.clocks,
+            "{} rom_quiet clocks in {}",
+            run.quiets,
+            run.clocks
+        );
+        assert!(
+            run.least_after_quiet >= ROM_QUIET_PROMISE,
+            "a rom_rd came {} clocks after a rom_quiet",
+            run.least_after_quiet
+        );
+    }
+    println!(
+        "rom_quiet {} and {} times; the soonest rom_rd after one, {} and {} clocks",
+        quick.quiets, slow.quiets, quick.least_after_quiet, slow.least_after_quiet
     );
 
     // One clock later the program's fast section — after it sets $420D —
@@ -3251,6 +3307,55 @@ fn both_cartridge_maps_and_the_battery_ram_are_where_the_documents_put_them() {
     );
     let late = console.cart.as_ref().expect("a cartridge").rom_late;
     assert_eq!(console.get(late), 0, "rom_late");
+}
+
+#[test]
+fn the_console_keeps_its_promise_of_quiet_through_a_dma_from_rom() {
+    let Some(dir) = example() else { return };
+    let (top, inner) = ("snes_ext_rom", "snes_ext_rom.u_console");
+    let design = ext_rom_design(&dir, top);
+    // The picture program: nine transfers out of the ROM, the processor
+    // stopped and started round each, 1500 bytes in all.
+    let writes = picture_writes(&scene());
+    let cart = CartPins::default();
+    let mut console = Whole::boot_as(
+        &design,
+        &dir,
+        &picture_program(&writes),
+        top,
+        inner,
+        Some(ROM_HIT),
+        &cart,
+    );
+    console
+        .run_to_stp(300_000)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let cart = console.cart.as_ref().expect("a cartridge");
+    let (late, quiets, least, reads) = (
+        cart.rom_late,
+        cart.quiets,
+        cart.least_after_quiet,
+        cart.reads,
+    );
+    assert_eq!(console.get(late), 0, "rom_late");
+    assert!(reads > 1500, "{reads} ROM reads");
+    assert!(
+        least >= ROM_QUIET_PROMISE,
+        "a rom_rd came {least} clocks after a rom_quiet"
+    );
+    // Often enough for a refresh every 651 clocks, four times over. (A
+    // memory that took all twenty clocks would be told far less often:
+    // a byte that arrives late in its cycle is followed by no promise.)
+    assert!(
+        quiets * 651 > 4 * console.clocks,
+        "{quiets} rom_quiet clocks in {}",
+        console.clocks
+    );
+    println!(
+        "{reads} ROM reads in {} clocks; rom_quiet {quiets} times; the soonest rom_rd after \
+         one, {least} clocks",
+        console.clocks
+    );
 }
 
 // ---------------------------------------------------------------------------

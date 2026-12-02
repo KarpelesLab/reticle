@@ -61,6 +61,14 @@
 //                 `rom_rd`; ignored in the clock of `rom_rd` itself
 //     rom_late    goes high, and stays high until reset, if the
 //                 processor ever took a byte before it had come
+//     rom_quiet   high for a clock when **no `rom_rd` can come for at
+//                 least twelve clocks more**, and high throughout reset.
+//                 It is for a memory with housekeeping to do — an
+//                 SDRAM's refresh — that would otherwise meet a read.
+//                 It comes in the fourth clock of a bus cycle that asked
+//                 for no byte, and when a byte arrives early in its
+//                 cycle; a bus cycle is 24 clocks at the least and asks
+//                 in its third.
 //
 //   **The processor is not made to wait.** A bus cycle is as long as
 //   the part's, to the master clock, whatever the memory does; a memory
@@ -163,6 +171,7 @@ module snes_main #(
     input  wire [7:0]  rom_data,
     input  wire        rom_ready,
     output reg         rom_late,
+    output reg         rom_quiet,
 
     // The TEST serial port, 8N1.
     output wire        uart_tx,
@@ -192,6 +201,7 @@ module snes_main #(
     wire [1:0]  joy1_d, joy2_d;
     wire [7:0]  io_out;
     wire [7:0]  open_bus;
+    wire        cpu_quiet;
 
     cpu5a22 #(
         .REFRESH (REFRESH),
@@ -227,6 +237,7 @@ module snes_main #(
         // No cartridge here has an interrupt line.
         .irq_ext     (1'b0),
         .open_bus    (open_bus),
+        .quiet       (cpu_quiet),
         .dbg_cycle   (dbg_cycle),
         .dbg_sync    (dbg_sync),
         .dbg_dma     (dbg_dma),
@@ -390,6 +401,27 @@ module snes_main #(
             end
             // The byte is taken now: was it there, and for this address?
             if (a_rd & sel_rom & (rom_new | ~rom_have)) rom_late <= 1'b1;
+        end
+    end
+
+    // When the ROM can be left alone. `cpu_quiet` comes in the fourth
+    // clock of a bus cycle, a clock after any `rom_rd` of that cycle,
+    // and says the address holds for five master clocks more: the next
+    // `rom_rd` is at least 23 clocks off. A byte that arrives within
+    // eight clocks of it leaves 14.
+    reg  [3:0] q_age;
+    wire       rom_busy = rom_new | rom_rd | (rom_asked & ~rom_have);
+    wire       rom_got  = rom_asked & ~rom_have & ~rom_rd & ~rom_rd_q & rom_ready;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            q_age     <= 4'd15;
+            rom_quiet <= 1'b1;
+        end else begin
+            if (cpu_quiet)           q_age <= 4'd0;
+            else if (q_age != 4'd15) q_age <= q_age + 4'd1;
+            rom_quiet <= (ROM_INTERNAL != 0)
+                       | (cpu_quiet & ~rom_busy)
+                       | (rom_got & ~rom_new & (q_age <= 4'd7));
         end
     end
 

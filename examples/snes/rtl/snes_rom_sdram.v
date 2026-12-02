@@ -23,9 +23,18 @@
 //
 // One word is read for each byte asked for (`cmd_len` = 0). The
 // controller keeps a row open in each bank, so a read in the row of the
-// one before pays no ACTIVE; a read anywhere else does, and one that
-// meets a refresh waits for it. `tests/ip_sdram_burst.rs` measures what
-// that comes to against a model of the part.
+// one before pays no ACTIVE and a read anywhere else does.
+//
+// Refresh. A read that met a refresh waited for it, and that was more
+// than a six-master-clock bus cycle has. So the controller is told when
+// it may refresh: `ref_hold` is low only while the console's `rom_quiet`
+// is high, which is where the console promises no read for twelve of its
+// clocks — a refresh, from PRECHARGE ALL to the end of tRC, is under
+// eleven. The controller is built with REF_HOLD_MAX set (600 cycles
+// here), wants each refresh that much sooner, and starts it anyway if
+// it is held that long: the part's refresh interval is the
+// controller's to keep. `tests/ip_sdram_burst.rs` measures all of it
+// against a model of the part.
 module snes_rom_sdram #(
     // The word the image starts at.
     parameter [23:0] BASE = 24'd0
@@ -38,6 +47,7 @@ module snes_rom_sdram #(
     input  wire        rom_rd,
     output reg  [7:0]  rom_data,
     output reg         rom_ready,
+    input  wire        rom_quiet,
 
     // One client port of sdram_burst. It never writes: tie the port's
     // wr_valid low.
@@ -47,7 +57,10 @@ module snes_rom_sdram #(
     output reg  [23:0] cmd_addr,
     output wire [3:0]  cmd_len,
     input  wire        rd_valid,
-    input  wire [15:0] rd_data
+    input  wire [15:0] rd_data,
+
+    // The controller's refresh hold-off (its REF_HOLD_MAX must not be 0).
+    output reg         ref_hold
 );
     assign cmd_we  = 1'b0;
     assign cmd_len = 4'd0;
@@ -61,6 +74,7 @@ module snes_rom_sdram #(
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             rd_q      <= 1'b0;
+            ref_hold  <= 1'b0;
             odd       <= 1'b0;
             owed      <= 2'd0;
             cmd_valid <= 1'b0;
@@ -69,6 +83,9 @@ module snes_rom_sdram #(
             rom_ready <= 1'b0;
         end else begin
             rd_q <= rom_rd;
+            // A refresh may start only where the console says no read
+            // can come for long enough to finish one.
+            ref_hold <= ~rom_quiet;
             if (start) begin
                 // A command not yet taken is simply replaced.
                 cmd_valid <= 1'b1;

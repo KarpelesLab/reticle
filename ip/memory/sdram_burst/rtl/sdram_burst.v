@@ -52,6 +52,11 @@
 //   next burst boundary, every bank is closed with PRECHARGE ALL once
 //   tRAS and tWR allow, and AUTO REFRESH follows. The interval between
 //   two never exceeds T_REFI_NS: it is asked for REF_SLACK cycles early.
+//   A client that cannot afford to meet one may hold it off with
+//   `ref_hold`, for REF_HOLD_MAX cycles and no longer: the refresh is
+//   then wanted that much sooner, and comes at the first cycle the
+//   client lets it or when the hold runs out, so the interval is the
+//   controller's to keep and not the client's.
 //
 //   The bus. A read ends at least RD2WR_GAP empty data cycles before a
 //   write begins, and `dq_oe` is raised one cycle before a write's first
@@ -106,6 +111,10 @@ module sdram_burst #(
     parameter T_MRD          = 2,
     // Empty data cycles between a read's last word and a write's first.
     parameter RD2WR_GAP      = 3,
+    // Cycles a refresh may be held off by `ref_hold`. A refresh is then
+    // wanted that many cycles sooner, so that one held for all of them
+    // is still inside the part's interval. 0: `ref_hold` does nothing.
+    parameter REF_HOLD_MAX   = 0,
     // Cycles of the PHY's read path: from the SDRAM's data cycle to the
     // core's latency-0 candidate, plus the nominal candidate latency.
     parameter PHY_RD_LAT     = 4,
@@ -173,7 +182,15 @@ module sdram_burst #(
     input  wire [15:0]             dq_fall,
     // The input delay's tap, loaded when `dly_ld` is high.
     output wire [4:0]              dly_tap,
-    output wire                    dly_ld
+    output wire                    dly_ld,
+
+    // Refresh hold-off, for a client with a deadline. While this is high
+    // a refresh that has come due is not started, for REF_HOLD_MAX
+    // cycles at the most; after that it starts whatever this says. One
+    // cycle of low is enough to let a due refresh start, and one that
+    // has started is not stopped. With REF_HOLD_MAX = 0, the default,
+    // the input is never looked at and may be left unconnected.
+    input  wire                    ref_hold
 );
     // ------------------------------------------------------------------
     // Constants
@@ -221,7 +238,10 @@ module sdram_burst #(
     // Refresh: asked for early enough to end a burst of sixteen, wait
     // out tWR and tRAS, close every bank and wait tRP.
     localparam REF_SLACK = 16 + T_WR + TRAS + TRP + 8;
-    localparam REF_DUE   = TREFI - REF_SLACK;
+    // When it must start, and when it would like to: the two are one
+    // number unless a client may hold it off.
+    localparam REF_FORCE = TREFI - REF_SLACK;
+    localparam REF_DUE   = REF_FORCE - REF_HOLD_MAX;
     localparam RW        = $clog2(TREFI + 1);
     localparam IW        = $clog2(TINIT + 2);
 
@@ -986,7 +1006,8 @@ module sdram_burst #(
             w_gap <= rslot ? W_GAP : dec(w_gap);
             if (wslot) w_pre[slot_bank] <= atleast(w_pre[slot_bank], W_WR);
             if (ref_cnt != {RW{1'b1}}) ref_cnt <= ref_cnt + 1'b1;
-            if (run && ref_cnt >= REF_DUE) ref_pend <= 1'b1;
+            if (run && (ref_cnt >= REF_FORCE
+                        || (ref_cnt >= REF_DUE && !ref_hold))) ref_pend <= 1'b1;
 
             // ----------------------------------------------------------
             // The command

@@ -20,7 +20,9 @@ module snes_rom_sdram_tb #(
     parameter T_INIT_US   = 200,
     parameter CAL_EN      = 0,
     // Unused: the console's port has the priority here.
-    parameter PRIO        = 0
+    parameter PRIO        = 0,
+    // How long the console may hold a refresh off, in controller cycles.
+    parameter REF_HOLD_MAX = 600
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -30,6 +32,7 @@ module snes_rom_sdram_tb #(
     input  wire        rom_rd,
     output wire [7:0]  rom_data,
     output wire        rom_ready,
+    input  wire        rom_quiet,
 
     // The board's port: controller port 1.
     input  wire        cmd_valid,
@@ -73,6 +76,7 @@ module snes_rom_sdram_tb #(
     wire [3:0]  r_cmd_len;
     wire [1:0]  c_cmd_ready, c_wr_ready, c_rd_valid, c_rd_last;
     wire [31:0] c_rd_data;
+    wire        ref_hold;
 
     snes_rom_sdram u_rom (
         .clk       (clk),
@@ -81,6 +85,8 @@ module snes_rom_sdram_tb #(
         .rom_rd    (rom_rd),
         .rom_data  (rom_data),
         .rom_ready (rom_ready),
+        .rom_quiet (rom_quiet),
+        .ref_hold  (ref_hold),
         .cmd_valid (r_cmd_valid),
         .cmd_ready (c_cmd_ready[0]),
         .cmd_we    (r_cmd_we),
@@ -96,7 +102,8 @@ module snes_rom_sdram_tb #(
         .CLK_MHZ     (CLK_MHZ),
         .CAS_LATENCY (CAS_LATENCY),
         .T_INIT_US   (T_INIT_US),
-        .CAL_EN      (CAL_EN)
+        .CAL_EN      (CAL_EN),
+        .REF_HOLD_MAX (REF_HOLD_MAX)
     ) u_sdram (
         .clk         (clk),
         .rst_n       (rst_n),
@@ -132,7 +139,8 @@ module snes_rom_sdram_tb #(
         .dq_rise     (dq_rise),
         .dq_fall     (dq_fall),
         .dly_tap     (dly_tap),
-        .dly_ld      (dly_ld)
+        .dly_ld      (dly_ld),
+        .ref_hold    (ref_hold)
     );
 
     assign cmd_ready = c_cmd_ready[1];

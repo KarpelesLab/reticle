@@ -55,6 +55,7 @@ cart_ram_en, cart_ram_mask[14:0]   in    battery RAM: present, and its size less
 rom_addr[21:0], rom_rd    out   the ROM, when it is outside (ROM_INTERNAL = 0):
 rom_data[7:0], rom_ready  in      see "The cartridge in SDRAM"
 rom_late            out   high, and stays high, if a ROM byte ever came too late
+rom_quiet           out   one clock: no rom_rd for twelve clocks more
 vid_valid           out   one clock for each pixel, with
 vid_x[8:0], vid_y[8:0]          its place: 0-255, and 0-223 (0-238 with overscan)
 vid_rgb[14:0]                   its colour: {blue, green, red}, five bits each
@@ -146,39 +147,54 @@ of `rom_rd` to the last clock `rom_ready` may first be high in:
 | eight master clocks: every ROM cycle until a program sets `$420D` | 28 |
 | six master clocks: banks `$80`–`$FF` once it has | 20 |
 
-**What the SDRAM takes**, measured by
+**Refresh is kept out of the way.** An SDRAM has to be refreshed
+every 7.8 µs, a read that arrives as a refresh begins waits for it,
+and that wait was more than a fast cycle has: measured without what
+follows, such a read took 22 console clocks of the 20. So:
+
+- the console raises **`rom_quiet`** for a clock when no `rom_rd` can
+  come for twelve clocks more: in the fourth clock of every bus cycle
+  that asked for no byte, and when a byte arrives within eleven clocks
+  of its cycle's start. It is high throughout reset and `hold`;
+- the adapter holds the controller's refresh off everywhere else
+  (`ref_hold`), and the controller, built with `REF_HOLD_MAX` = 600,
+  wants each refresh 600 of its cycles sooner than it must have it and
+  takes it at the first `rom_quiet` — or, if none came in all that
+  time, takes it anyway. A refresh, from closing the rows to the end of
+  its cycle time, is under eleven console clocks.
+
+**What the SDRAM then takes**, measured by
 `the_snes_rom_port_meets_its_deadline` in
 [`tests/ip_sdram_burst.rs`](../../tests/ip_sdram_burst.rs): the adapter
 and the controller at 166 MHz against the model of the W9825G6KH that
 holds every command to the datasheet, the console's clock exactly half
-the controller's, 3000 reads at the fastest pace the console can ask —
-runs of consecutive bytes broken by jumps anywhere in 4 MiB — after the
-loader's port has written an image:
+the controller's. The test plays the console for 5000 bus cycles at the
+fastest pace it has; 3713 of them read a byte — runs of consecutive
+bytes broken by jumps anywhere in 4 MiB — and 99 are 160 clocks longer,
+as a cycle across the console's own refresh pause is:
 
-| Read | Console clocks | How many of 3000 |
+| Read | Console clocks | How many of 3713 |
 |------|----------------|------------------|
-| in the row the bank has open | 8 | 2063 |
-| in another row | 10 to 12 | 914 |
-| meeting a refresh (114 did) | up to 22 | 22 over 12 |
-| the first after the loader's writes | 26 | 1 |
+| in the row the bank has open | 8 | 2328 |
+| in another row, or the first after a refresh | 10 to 12 | 1384 |
+| the first after the loader's writes | 24 | 1 |
 
-- **The slow cycle's 28 is met**, with six clocks in hand, and two at
-  the first read after loading — which is the reset vector's, a slow
-  cycle.
-- **The fast cycle's 20 is not met.** A read in a new row that meets a
-  refresh took 22, once in 3000 (another took exactly 20). On a board
-  that is a wrong byte about once in a few thousand FastROM reads, and
-  `rom_late` high.
+- **The fast cycle's 20 is met, with eight clocks in hand**, and so is
+  the slow cycle's 28. Of 390 refreshes **none fell between a read's
+  asking and its answer**, and the longest gap between two was 1072
+  controller cycles of the 1302 the part allows.
+- The first read after the board's last write took 24: the controller
+  was still finishing the writes. It is the reset vector's, which is a
+  slow cycle, so it is in time by four clocks; a board that waits a
+  moment between its last write and dropping `hold` does not see it.
+- `FASTROM = 0` is still there — it makes the console ignore `$420D`,
+  so that every ROM cycle is a slow one — for a memory this is not true
+  of. **It is no longer what a board with this SDRAM needs.**
 
-So **a board with the cartridge in SDRAM builds the console with
-`FASTROM = 0`** until that margin exists. The console then ignores
-`$420D` and every ROM cycle is eight master clocks: a program written
-for fast ROM runs its ROM accesses a third slower than on the machine,
-and never gets a wrong byte. That is a departure from the part, chosen
-over a rare corruption. What would close the two clocks, none of it
-done: a refresh the controller can be told to hold off for one read; a
-shorter path through its three-step arbiter for a port that reads one
-word; or a wait input on the processor chip, which was decided against.
+What this does not show is in the test's own header: the console's side
+of the port is played by the test, from the port's description, and the
+console is held to that description separately (`rom_quiet` kept, by
+the tests below). The two have not run together.
 
 ## The map
 
@@ -228,6 +244,7 @@ clocks to the master clock:
 | `the_picture_script_and_trace_are_what_the_model_says` | the committed script is the program's writes and the committed trace is the model's, today | — |
 | `the_whole_console_tests_catch_each_deliberate_fault` (`#[ignore]`: four minutes) | five faults — every sound port wired as port 0, the ports never written, a long dot made short, a DMA pattern broken, a transfer's last byte dropped — each failing one of the two tests above. *Run*, 3 December 2026: all five caught | a fault not on the list |
 | `a_rom_outside_is_in_time_at_the_deadline_and_late_a_clock_past_it` | with the ROM on `rom_*` and a memory that answers in a set number of clocks: the same program in the same number of clocks whether it answers in 4 or in 20; `rom_late` low at 20 and high at 21; and with `FASTROM = 0`, low at 28 and high at 29 | what a real memory takes — that is the SDRAM test's, below |
+| `the_console_keeps_its_promise_of_quiet_through_a_dma_from_rom`, and the test above | `rom_quiet` comes at least four times as often as an SDRAM needs a refresh, and no `rom_rd` ever follows one by fewer than thirteen clocks (the soonest seen: 19) — through a program's fast and slow sections and through nine DMA transfers out of the ROM | a memory slow enough that few bytes arrive early: it would be told less often, and the controller's own bound would then decide |
 | `both_cartridge_maps_and_the_battery_ram_are_where_the_documents_put_them` | HiROM and LoROM offsets, the image's mask, battery RAM and its mirrors, by a program for each | an image over 4 MiB; ExHiROM; RAM over 32 KiB |
 | `hold_keeps_the_console_in_reset_and_lets_it_start_again` | while `hold` is high: no bus cycle, no pixel, no sample, the raster at 0, 0; after it, the program again from reset | the memories' contents across it, which are kept and not checked |
 | `a_whole_frame_comes_out_with_its_sync_and_its_frame_pulse` (`#[ignore]`: six minutes) | a frame of 224 lines of 256 pixels; every line from the sixteenth to the last hashing as the model says; 262 `vid_hsync`; one `vid_vsync`; `vid_frame` once, a frame after reset. *Run*, 3 December 2026 | a second frame; the short line |
@@ -317,13 +334,16 @@ What that number is and is not:
   battery RAM.** The console holds 80 RAMB36E1 with its ROM in block
   RAM and 72 with it outside; this repository's place and route
   refuses more than 45 on this part (`the design needs 72 bram36
-  site(s) and the part has 45`), though the part has 135. So the
+  site(s) and the part has 45`), though the part has 135: that is the
+  region of the part the flow loads, **the flow's limit as of
+  3 December 2026**, and it is being lifted. So the
   harness is built with `WRAM_BYTES` = 32768 and `SRAM_BYTES` = 2048:
   41 blocks. The logic is the console's; what the estimate does not
   see is the multiplexer behind work RAM's four blocks to a bit, and
   the wires to 31 more blocks. **The full console has not been placed
-  by this flow and cannot be until the flow offers the part's block
-  RAM.**
+  by this flow**, and this estimate should be run again when it can
+  be. It was also run before `rom_quiet` existed, which is a counter of
+  four bits and a flip-flop.
 - Before this was run the console's longest path, 24 lookup tables as
   mapped, went from the processor's address through the picture unit's
   read multiplexer and back into the processor chip's data register.

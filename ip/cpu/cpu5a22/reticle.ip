@@ -51,6 +51,7 @@ port io_out out 8
 port io_in in 8
 port irq_ext in
 port open_bus out 8
+port quiet out
 port dbg_cycle out
 port dbg_sync out
 port dbg_dma out

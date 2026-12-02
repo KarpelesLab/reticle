@@ -113,6 +113,7 @@ module snes_console #(
     input  wire [7:0]  rom_data,
     input  wire        rom_ready,
     output wire        rom_late,
+    output wire        rom_quiet,
 
     output wire        vid_valid,
     output wire [8:0]  vid_x,
@@ -235,6 +236,7 @@ module snes_console #(
         .rom_data      (rom_data),
         .rom_ready     (rom_ready),
         .rom_late      (rom_late),
+        .rom_quiet     (rom_quiet),
         .uart_tx       (uart_tx),
         .dbg_cycle     (dbg_cycle),
         .dbg_sync      (dbg_sync),
