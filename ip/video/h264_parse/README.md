@@ -594,38 +594,58 @@ smaller: the lists themselves (4 096 x 8, a `RAMB36E1`), and the SPS
 store, which the sixteen bits of list flags take from 95 bits to 111 and
 so from a `RAMB18E1` to a `RAMB36E1`.
 
-**Routed, the parser with the lists is 14.27 ns where the parser
-before them is 10.68: by this measurement the scaling lists made its
-worst path 3.6 ns worse, and why is not established.** Both built the
-same way, one placement seed each, measured 2 to 3 December 2026:
-`testdata/ip/h264_parse_fpga.v` (the parser behind four pins),
-`testdata/ip/h264_dec_fpga.xdc`, `--region 0,0,147,208 --max-pips
-90000000 --timing-driven --place-seed 1`, grade 2. Neither is comparable
-with *Timing* above, which is the parser with its 47 ports on two banks
-in the box the flow draws round them; the whole die was needed here
-because the box round four pins holds 10 640 lookup-table sites and the
-parser with the lists wants 11 175.
+**Routed, no path of the lists is late and the parser with them makes
+the 10.67 ns it made without them — at one seed of three. At the other
+two it is 12.35 and 14.27 ns, on paths that are route and not logic.** `testdata/ip/h264_parse_fpga.v` (the parser behind four
+pins), `testdata/ip/h264_dec_fpga.xdc`, `--region 0,0,147,208 --max-pips
+90000000 --timing-driven`, grade 2, measured 2 to 3 December 2026.
+Neither column is comparable with *Timing* above, which is the parser
+with its 47 ports on two banks in the box the flow draws round them; the
+whole die was needed here because the box round four pins holds 10 640
+lookup-table sites and the parser with the lists wants 11 175.
 
-| | before the lists | with them |
-|---|---|---|
-| routed estimate | 10.68 ns | **14.27 ns** |
-| endpoints later than 10 ns | 38 | 2 001 |
-| latest endpoints | the bit window (`win_q`), then `uval`, `uev`, `sev`: the path *Timing* has always ended on | the CAVLC neighbour registers (`ltcy_v`, `lmd_v`), then `tcy_v` and the line buffer's write enables |
-| latest endpoint of the lists' own | — | `pic_pps_q`'s enable, 11.78 ns |
-| bitstream | 716 587 set bits | 739 473 set bits |
+| `--place-seed` | before the lists | with them | latest endpoints with them |
+|---|---|---|---|
+| 1 | 10.68 ns, 38 late | **14.27 ns**, 2 001 late | CAVLC neighbour registers (`ltcy_v`, `lmd_v`): one path with three crossings of the die |
+| 2 | 10.96 ns, 294 late | **12.35 ns**, 137 late | `u_cav.d_signs`: one connection of 5.1 ns over 148 rows |
+| 3 | not run | **10.67 ns**, 16 late | `uval`, `st_q`, `uev`: the bit window's path, which *Timing* has always ended on |
 
-Both bitstreams decode whole, none unexplained, the arcs exactly the
-router's. What was read of the 14.27 ns path: it starts at the state
-register, passes eight lookup tables, and crosses the die three times at
-some 3 ns a crossing; its endpoints are registers this change does not
-write. What that says and does not: the logic depth mapped is 10 in both
-and the lists' states read no bin and no CAVLC code, so this looks like a
-placement that spread a design 274 lookup tables larger — but **one seed
-each cannot tell a placement from a real cost**, such as the state
-decode grown by four states. No second seed was run: each build took
-over an hour on a machine at a load above 100. It is the first thing for
-the timing work to read in this block, and it is recorded here as a
-regression until a measurement says otherwise.
+Before the lists, seed 2 ends on `ph_q` and the sub-macroblock counters.  Every bitstream decodes whole, none unexplained, the arcs exactly the
+router's (with the lists 739 473, 741 097 and 740 149 set bits; before
+716 587 and 714 499).
+
+**This section first said, from seed 1 alone, that the lists had made
+the worst path 3.6 ns worse and recorded it as a regression.** Five
+builds say something narrower:
+
+- With the lists the parser is 10.67 ns at seed 3, which is what it was
+  without them at seed 1, and on the same path.
+- The three seeds' worst paths are three different paths, and in the two
+  slow ones the time is route, not logic: seed 1's has eight lookup
+  tables at 0.1 ns each in 14.27 ns, a table placed 79 rows from both the
+  register that drives it and the table it drives; seed 2's has one
+  connection of 5.1 ns.
+- No endpoint of the lists' own logic is late at seed 2 or 3. At seed 1
+  the latest is `pic_pps_q`'s enable, 11.78 ns, among 2 000 others of
+  every part of the parser in a placement that late everywhere.
+- Read from the source: the lists' registers and the CAVLC neighbour
+  registers are written in the same clocked block, so they share the
+  state register `st_q` and `go`, and nothing else. `go` is made of
+  `rt`, a decode of the state that the four new states do not enter
+  (they read no bits and take the default); `ltcy_v`'s enable is `go`
+  with the state being `S_MB_END`, as it was.
+
+So the logic is not slower, and nothing was changed in the RTL: there
+is no path to shorten, and moving the lists to a machine of their own
+would be a change aimed at nothing measured. **What is not settled is
+whether the larger netlist places worse on average.** Before the lists
+both seeds tried were tight (10.68, 10.96); with them two of three were
+not, and 3.6 ns lie between seeds of one netlist. Two seeds against
+three cannot tell a harder placement from luck. What the timing work
+should take from this: on the whole die this flow's placer can leave a
+lookup table 80 rows from everything it talks to, one seed is not a
+figure for this block, and a fixed region or a floorplan is the first
+thing to try.
 
 The lookup tables are the machine that picks the next bin and its context
 — some twenty ctxIdx sums, one for each place a bin is asked for — the two
