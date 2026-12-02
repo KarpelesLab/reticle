@@ -49,7 +49,7 @@ param TX_OVERHEAD int 128 0..65535
 param GAP_CYCLES int 12 1..255
 param TURNAROUND int 9 1..255
 param DEBOUNCE_CYCLES int 6000000 1..268435455
-param RESET_HOLD int 900000 1..268435455
+param RESET_HOLD int 3600000 1..268435455
 param RESET_RECOVERY int 1200000 1..268435455
 param ADDR_SETTLE int 300000 1..268435455
 param NAK_CYCLES int 3000000 1..268435455
@@ -57,6 +57,9 @@ param DEV_ADDR bits 7'd1
 param MAXPKT0_MIN bits 7'd8
 param DESC_MAX bits 7'd64
 param FS_LINE bits 2'b01
+param LOW_SPEED int 0 0..1
+param REARM int 0 0..1
+param DETACH_CYCLES int 15000 1..268435455
 
 port clk60 in
 port rst_n in

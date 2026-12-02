@@ -381,6 +381,9 @@ module usb_hub_proxy_ulpi #(
         .tx_byte    (dn_tx_byte),
         .tx_busy    (dn_tx_busy),
         .tx_abort   (dn_tx_abort),
+        // A full-speed engine, as this file's header says: `LOW_SPEED` is
+        // left at zero and the input it would enable is tied off.
+        .ls         (1'b0),
         .sof_en     (sof_en),
         .frame      (dn_frame),
         .sof_sent   (),

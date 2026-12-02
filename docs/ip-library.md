@@ -3199,10 +3199,10 @@ exactly what this table is for.
 | `usb_device_ulpi` | `usb_device_ulpi` | VID=16'h1209, PID=16'h0001 | LUT6 | 83 x dff, 807 x lut, 2 x memory 64x8, 2 x memrd, 2 x memwr | 9 |
 | `usb_device_ulpi` | `usb_device_ulpi` | VID=16'h1209, PID=16'h0001 | iCE40 HX1K | 97 x SB_CARRY, 1024 x SB_DFFE, 325 x SB_DFFER, 37 x SB_DFFES, 8 x SB_DFFR, 1 x SB_GB, 55 x SB_IO, 2967 x SB_LUT4 | 9 |
 | `usb_device_ulpi` | `usb_device_ulpi` | VID=16'h1209, PID=16'h0001 | ECP5 45F | 66 x CCU2C, 1 x DCCA, 859 x LUT4, 16 x TRELLIS_DPR16X4, 370 x TRELLIS_FF, 55 x TRELLIS_IO | 9 |
-| `usb_host_ulpi` | `usb_host_ulpi` | (defaults) | LUT4 | 96 x dff, 1305 x lut | 10 |
-| `usb_host_ulpi` | `usb_host_ulpi` | (defaults) | LUT6 | 96 x dff, 1188 x lut | 9 |
-| `usb_host_ulpi` | `usb_host_ulpi` | (defaults) | iCE40 HX1K | 132 x SB_CARRY, 482 x SB_DFFER, 35 x SB_DFFES, 25 x SB_DFFR, 1 x SB_GB, 159 x SB_IO, 1241 x SB_LUT4 | 10 |
-| `usb_host_ulpi` | `usb_host_ulpi` | (defaults) | ECP5 45F | 81 x CCU2C, 1 x DCCA, 1192 x LUT4, 542 x TRELLIS_FF, 159 x TRELLIS_IO | 9 |
+| `usb_host_ulpi` | `usb_host_ulpi` | (defaults) | LUT4 | 100 x dff, 1441 x lut | 10 |
+| `usb_host_ulpi` | `usb_host_ulpi` | (defaults) | LUT6 | 100 x dff, 1259 x lut | 9 |
+| `usb_host_ulpi` | `usb_host_ulpi` | (defaults) | iCE40 HX1K | 132 x SB_CARRY, 486 x SB_DFFER, 35 x SB_DFFES, 25 x SB_DFFR, 1 x SB_GB, 159 x SB_IO, 1399 x SB_LUT4 | 10 |
+| `usb_host_ulpi` | `usb_host_ulpi` | (defaults) | ECP5 45F | 81 x CCU2C, 1 x DCCA, 1322 x LUT4, 546 x TRELLIS_FF, 159 x TRELLIS_IO | 9 |
 | `usb_cdc_acm` | `usb_cdc_acm_fs` | VID=16'h1209, PID=16'h0001 | LUT4 | 114 x dff, 1107 x lut, 1 x memory 16x8, 2 x memory 64x8, 3 x memrd, 3 x memwr | 12 |
 | `usb_cdc_acm` | `usb_cdc_acm_fs` | VID=16'h1209, PID=16'h0001 | LUT6 | 114 x dff, 919 x lut, 1 x memory 16x8, 2 x memory 64x8, 3 x memrd, 3 x memwr | 11 |
 | `usb_cdc_acm` | `usb_cdc_acm_fs` | VID=16'h1209, PID=16'h0001 | iCE40 HX1K | 84 x SB_CARRY, 1152 x SB_DFFE, 414 x SB_DFFER, 44 x SB_DFFES, 14 x SB_DFFR, 3 x SB_DFFS, 1 x SB_GB, 104 x SB_IO, 3433 x SB_LUT4 | 12 |

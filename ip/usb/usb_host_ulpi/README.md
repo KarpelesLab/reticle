@@ -8,6 +8,15 @@ frame every millisecond, SETUP, IN and OUT tokens with their CRC5, data
 packets with their CRC16, handshakes, a timeout with retries, the bus
 reset, and the enumeration of whatever is plugged into the port.
 
+**The package has a second top since this was written**, `usb_host_port`,
+which is the same three blocks with a **pipe** brought out for a class
+driver and three things switched on by parameter that this page's §8 used
+to list as not done: a low-speed device, going round again after a detach,
+and one hub. §11 is that, and
+[`ip/usb/usb_hid_host`](../usb_hid_host/README.md) is the first thing built
+on it. `usb_host_ulpi` itself is `usb_host_port` with nothing on the pipe
+and all three off, and behaves as the rest of this page says.
+
 It is written on top of the same bus this repository already has running
 on silicon. [`ip/usb/usb_device_ulpi/README.md`](../usb_device_ulpi/README.md)
 states ULPI fact by fact with the provenance and confidence of each, and
@@ -197,18 +206,29 @@ rows and §5.2.2 says a combination that is not one of them is not
 supported. MEDIUM that it makes no difference to the resistors; HIGH
 that the row is the row.
 
-**Ten milliseconds, and this block holds fifteen.** USB 2.0 §7.1.7.5
-asks a host to drive SE0 for at least 10 ms, and `RESET_HOLD` is
-`900_000` clocks — 15 ms at 60 MHz — because a device that measures the
-reset meanly should not be the thing that decides whether this works.
-§7.1.7.3 then allows the device 10 ms to recover and `RESET_RECOVERY` is
-20 ms.
+**Fifty milliseconds, and this block holds sixty.** `RESET_HOLD` is
+`3_600_000` clocks, 60 ms at 60 MHz. USB 2.0 §7.1.7.5 allows the device
+10 ms to recover afterwards (TRSTRCY) and `RESET_RECOVERY` is 20 ms.
 
-> HIGH for the two numbers from USB 2.0; the margins are this block's
-> choice. **Neither duration is checked by any test**, and that is said
-> again in §9: a simulation runs them at hundreds of clocks instead of
-> hundreds of thousands, which keeps the *order* and throws away the
-> *time*.
+> **This paragraph used to say "ten milliseconds, and this block holds
+> fifteen", and `RESET_HOLD` was `900_000`.** That was a reading of
+> §7.1.7.5 that stopped at its first number. The section goes on: "The
+> reset signaling must be driven for a minimum of 10ms (TDRST)" is what a
+> hub's port owes, and then "it is required that resets from root ports
+> have a duration of at least 50 ms (TDRSTR)", so that a root port's reset
+> will "overwhelm any concurrent resume attempts by downstream devices".
+> This block is a root port. Table 7-13 has both rows. The old value is
+> the one `ip/usb/usb_proxy`'s downstream port still uses, and a device
+> has enumerated behind that on a board, so 15 ms is known to be enough
+> for one device and 60 ms has not been on a part at all.
+>
+> HIGH for the numbers from USB 2.0, read from the text this time and
+> quoted; the margins are this block's choice. **Neither duration is
+> checked by any test**, and that is said again in §9: a simulation runs
+> them at hundreds of clocks instead of millions, which keeps the *order*
+> and throws away the *time*. `ip/usb/usb_proxy`'s own downstream reset
+> has its own `RESET_HOLD`, still 15 ms, and is not changed here: it is
+> what a host was measured enumerating through.
 
 ---
 
@@ -464,16 +484,24 @@ Deliberately not implemented, with reasons:
   answering with alternating K and J of 40 to 60 us each — and a Link
   that turns a received packet round in 1 to 14 interface clocks instead
   of 7 to 18 (Table 10), so under 250 ns.
-- **Low speed.** It needs `XcvrSelect = 11b` and the transceiver
-  prepending a full-speed preamble to every packet (DS00002646A
-  §6.4.1.3). A low-speed device is **detected and reported** rather than
+- **Low speed, unless `LOW_SPEED` is set** (§11). This entry used to say
+  that low speed "needs `XcvrSelect = 11b` and the transceiver prepending
+  a full-speed preamble to every packet", and that was wrong about which
+  case it described: `11b` and the preamble are for a low-speed device
+  **behind a full-speed hub** (ULPI 1.1 §3.8.5.2). One plugged straight
+  into the port wants `XcvrSelect = 10b`, the "Host low Speed" row of
+  Table 5-1, and nothing in front of its packets. With `LOW_SPEED` zero a
+  low-speed device is still **detected and reported** rather than
   ignored, because telling the difference between "nothing is attached"
   and "something this host cannot talk to" is the useful part.
-- **Hubs, split transactions and the PRE token**, which follow from the
-  above. This host talks to the one device on its port.
-- **Isochronous and interrupt transfers**, and bulk: the transaction
-  engine can do a bulk transfer and nothing drives it to. What is missing
-  is a schedule, which is §8's next entry.
+- **Split transactions and the PRE token.** So nothing high-speed, and no
+  low-speed device behind a hub. **One hub** with a full-speed device
+  behind it is §11's `HUB`.
+- **Isochronous transfers**, and bulk: the transaction engine can do a
+  bulk transfer and nothing drives it to. An **interrupt IN** is one IN
+  transaction on another endpoint, and `usb_host_port`'s pipe asks for
+  one (§11). What is still missing is a schedule, which is the next
+  entry.
 - **A schedule.** A host controller proper keeps a list of endpoints and
   a budget per frame. This keeps one transaction and a frame counter, and
   whatever drives `trn_start` decides what to ask for; `usb_host_enum` is
@@ -518,11 +546,13 @@ Deliberately not implemented, with reasons:
   be read.
 - **String descriptors**, which need a language ID read first and are the
   one part of enumeration whose length nothing bounds.
-- **Re-arming after a detach.** `LineState` going back to SE0 after a
-  device was configured is a detach, and `usb_host_enum` does not go
-  round again: `up` stays high and the report stays true of a device that
-  may have gone. This is the first thing to add, and it needs a decision
-  about what the report then says.
+- **Re-arming after a detach, unless `REARM` is set** (§11). With it
+  zero, `LineState` going back to SE0 after a device was configured
+  changes nothing: `up` stays high and the report stays true of a device
+  that may have gone, which is what an instrument wants. The decision this
+  entry said was needed — what the report then says — was taken as: it
+  says nothing is attached, and `failed`, `fail_stage` and `fail_status`
+  keep the last failure until a device comes up.
 - **Interrupting a transaction to keep a SOF on time.** It needs the
   retry logic to be able to resume rather than restart.
 
@@ -851,7 +881,95 @@ in.
 
 ---
 
-## 11. Reading list
+## 11. `usb_host_port`: the pipe, and three things behind parameters
+
+Everything above describes `usb_host_ulpi`. `usb_host_port` is the same
+wiring with these added, each described at length in the header of the
+module it is in and summarised here with what it rests on.
+
+**The pipe** (`c_*`, in `usb_host_enum`). With `up` high, one request runs
+one thing on the device the enumeration found: a control transfer with no
+data stage, a control read, or one IN transaction on a named endpoint —
+which is what an interrupt IN transfer is on the wire (USB 2.0 §8.5.4).
+The control transfers go through the engine the enumeration itself uses.
+The toggle of the IN endpoint is the caller's.
+
+**`REARM`.** A detach is SE0 on `line_state` for `DETACH_CYCLES`, from any
+stage in which a device is there and this host is not itself driving a
+reset — "When in FS or LS modes, the Link is expected to handle all
+disconnect detection" (DS00001792E §6.2.5.1; the USB334x says the same in
+its §6.3.2.1). A failure waits `RESET_RECOVERY` and goes round again.
+
+> **`DETACH_CYCLES` has a ceiling and the first default was above it.** It
+> was a frame, 1 ms, on the argument that longer is safer. This host's own
+> SOF takes the pair out of SE0 once a frame whether or not anything is
+> attached, and the transceiver reports every transition of it
+> (DS00001792E §6.2.4), so a count as long as a frame never finishes on an
+> empty port that is still being framed. The transceiver model of
+> `tests/ip_usb_hid_host.rs` did not report a host's own packets at first
+> and so did not see it; with that added and `DETACH_CYCLES` set to a
+> frame, `an_xinput_pad_is_reported_and_left_alone` fails at the unplug —
+> a device nothing is asked of is the one case where frames are the only
+> traffic. The default is a quarter of a frame. MEDIUM: the model was
+> written from the datasheet's sentence and no part has been watched doing
+> it.
+
+**`LOW_SPEED`.** Function Control `46h` after the reset — `XcvrSelect =
+10b`, DS00001792E Table 5-1's "Host low Speed" row and the "ULPI LS Host"
+of ULPI 1.1 §3.8.5.3.1's figure — every count that was in full-speed bit
+times eight times longer, and the frame's token replaced by the transmit
+command for the SOF PID with nothing after it, which the transceiver turns
+into a keep-alive: "When in Low speed (XcvrSelect = 10b in the Function
+Control register), the USB3320 will send out two Low speed bit times of
+SE0 when a SOF PID is received" (DS00001792E §6.2.4.2).
+
+> HIGH for the register value and the quoted sentence. **LOW that sending
+> the PID alone is what the sentence wants**: it does not say whether the
+> two bytes of frame number may follow, and no low-speed device has been
+> attached to this on a part. LOW also that `50h` resets a low-speed
+> device: ULPI 1.1 §3.8.5.1 describes that write for a full-speed one and
+> says of a low-speed one only that the host "does not follow the
+> remainder of this protocol". Both 45 Ohm terminations to ground are SE0
+> whichever line is pulled up, which is the argument.
+
+**`HUB`.** A device of class `09h` is configured and then driven with the
+class requests of USB 2.0 §11.24.2 — the hub descriptor for `bNbrPorts`,
+port power, port status one port at a time until one has a device, the
+debounce, a port reset, and `C_PORT_RESET` cleared — and the first
+full-speed device found is enumerated at `DEV_ADDR + 1` and is what `up`
+then means. The feature selectors are Table 11-17's and the status bits
+Table 11-21's, read from the text. A low-speed device behind the hub is
+reported and not addressed; that is the PRE token again.
+
+**What any of this has been run against.** Not the line-level transceiver
+model of `tests/ip_library.rs` and not `ip/usb/usb_device_ulpi`: that
+device has one speed, no interrupt endpoint and no hub behind it.
+`tests/ip_usb_hid_host.rs` has a second, simpler transceiver model at the
+ULPI bus and devices written for it, and
+[`ip/usb/usb_hid_host/README.md`](../usb_hid_host/README.md) §9 says what
+that does and does not establish. The twelve tests of §9 above still run
+`usb_host_ulpi` against the line-level model with all three parameters
+off, and all twelve pass unchanged.
+
+**One defect in the transaction engine came out of it**, and it was
+reachable before any of this was added. `usb_host_sie` treated a transmit
+the transceiver aborted (ULPI 1.1 §3.8.4.1) as a transaction to retry
+whichever packet it was. When the packet was a frame's own token there was
+no transaction, and the retry sent the token of whichever one had run last:
+`a_frame_token_the_transceiver_refuses_is_not_retried_as_a_transaction`
+shows a refused SOF followed by `69 81 58` and `D2`, an IN to the endpoint
+polled last and an ACK for a report nothing was waiting for. With only the
+enumeration above it the stale token was a SETUP to a device already
+configured, which is worse.
+
+**What it costs a design that wants none of it**: `usb_host_ulpi` at its
+defaults went from 1189 to 1259 generic LUT6 and from 96 to 100 flip-flops
+in the footprint table of [`docs/ip-library.md`](../../../docs/ip-library.md),
+with the pipe tied off and all three parameters zero.
+
+---
+
+## 12. Reading list
 
 - *UTMI+ Low Pin Interface (ULPI) Specification*, Revision 1.1,
   20 October 2004 — the bus, the host's register values (§3.8.5.3.2), the
@@ -863,6 +981,10 @@ in.
   only place the resistors behind a register combination are written down,
   and §6.3.1, §6.3.2.1, §6.4.1 and §7.1.3.5 for what the part does that
   ULPI does not describe.
+- *USB3320 Data Sheet*, Microchip DS00001792E — the same Table 5-1 for the
+  part §11 was written beside, §6.2.4 for the receive commands that follow
+  a transmit, §6.2.4.2 for the keep-alive and §6.2.5.1 for whose job a
+  full-speed disconnect is. Its section numbers are not the USB334x's.
 - [`ip/usb/usb_device_ulpi/README.md`](../usb_device_ulpi/README.md) — ULPI
   fact by fact, and the account of getting a device through this same bus
   on this same board.

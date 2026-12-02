@@ -110,11 +110,45 @@
 //   Interrupting a transaction to keep the SOF on time is the change to
 //   make, and it needs the retry to be able to resume rather than restart.
 //
-//   **No isochronous or interrupt transfers, no split transactions, no low
-//   speed, no high speed and no hub.** There is no PRE token, so nothing
-//   downstream of a hub at low speed can be reached, and no chirp, so
-//   nothing negotiates high speed. This host talks to the one device on
-//   its port.
+//   **No isochronous transfers, no split transactions and no high speed.**
+//   There is no chirp, so nothing negotiates high speed. An interrupt IN is
+//   an IN token on another endpoint and this engine has always been able to
+//   send one; what it lacked was something to ask, and `usb_host_enum`'s
+//   pipe port is that now.
+//
+// LOW SPEED, WHICH IS A TRANSCEIVER SETTING AND FOUR LONGER COUNTS
+//   `LOW_SPEED = 1` adds the `ls` input, and with it high this engine talks
+//   to a low-speed device **attached directly to the port**. Nothing about
+//   the bytes changes: a low-speed token is the same three bytes and the
+//   transceiver does the 1.5 Mbit/s signalling once Function Control says
+//   `XcvrSelect = 10b`, which is `usb_host_enum`'s write and not this
+//   module's. What changes here is every count that was a number of
+//   full-speed bit times — the wait for this host's own packet to leave the
+//   wire, the reply timeout, the two gaps — and the frame:
+//
+//     * the counts are eight times longer, a low-speed bit being eight
+//       full-speed ones (USB 2.0 §7.1.11), except the two inter-packet gaps,
+//       which have parameters of their own because ULPI 1.1 Table 10 gives a
+//       low-speed Link 77 to 247 clocks where eight times the full-speed
+//       default would be 72;
+//     * **there is no SOF.** A low-speed device is kept from suspending by a
+//       keep-alive, an end of packet with no packet in front of it, once a
+//       frame (USB 2.0 §11.8.4.1), and the transceiver makes one out of the
+//       SOF PID: "When in Low speed (XcvrSelect = 10b in the Function Control
+//       register), the USB3320 will send out two Low speed bit times of SE0
+//       when a SOF PID is received" (USB3320 DS00001792E §6.2.4.2). So with
+//       `ls` high the frame's packet is the transmit command with the SOF PID
+//       and **nothing after it** — the shape of a handshake.
+//
+//   That last choice is a reading. The datasheet says "when a SOF PID is
+//   received" and does not say whether the two bytes of frame number may
+//   follow it; sending none is the reading under which nothing that is not
+//   a keep-alive can reach the wire. **No low-speed device has been attached
+//   to this engine on a part.**
+//
+//   There is still no PRE token, so a low-speed device **behind a hub** is
+//   out of reach: that needs `XcvrSelect = 11b` for its packets and `01b`
+//   for the hub's own, switched per transaction (ULPI 1.1 §3.8.5.2).
 //
 //   **No data toggle of its own.** `trn_toggle` says which of DATA0 and
 //   DATA1 the packet this transaction sends carries, and `trn_rx_pid`
@@ -173,7 +207,17 @@ module usb_host_sie #(
     // what `ip/usb/usb_device_ulpi` answers in and for the same reason: it
     // lands in the middle of the 2 to 6.5 bit times USB 2.0 §7.1.18
     // allows.
-    parameter integer TURNAROUND = 9
+    parameter integer TURNAROUND = 9,
+    // Whether the `ls` input does anything. Zero is a full-speed engine
+    // whose counters are exactly as wide as they were before low speed
+    // existed here.
+    parameter integer LOW_SPEED = 0,
+    // `GAP_CYCLES` and `TURNAROUND` for a low-speed device. ULPI 1.1
+    // Table 10 allows a low-speed Link 77 to 247 clocks from the receive
+    // command that reports the end of the packet before it; 100 is inside
+    // that and leaves the transceiver's own latency on both sides of it.
+    parameter integer LS_GAP_CYCLES = 100,
+    parameter integer LS_TURNAROUND = 100
 ) (
     input  wire       clk,
     input  wire       rst_n,
@@ -192,6 +236,12 @@ module usb_host_sie #(
     output wire [7:0] tx_byte,
     input  wire       tx_busy,
     input  wire       tx_abort,
+
+    // The device on the port is a low-speed one. Sampled where each count
+    // starts, so it may only change while nothing is in flight — which is
+    // what `usb_host_enum` does, since it settles the speed before it lets
+    // a frame out. Ignored when `LOW_SPEED` is zero.
+    input  wire       ls,
 
     // Frames. `sof_en` low stops them, which is what a host wants while it
     // is driving a bus reset: the transceiver is in high-speed mode then
@@ -272,12 +322,23 @@ module usb_host_sie #(
     localparam integer WIRE_TOKEN = 3 * TX_PER_BYTE + TX_OVERHEAD;
     localparam integer WIRE_HS    = 1 * TX_PER_BYTE + TX_OVERHEAD;
 
-    localparam integer GAP_MAX = (GAP_CYCLES > TURNAROUND) ? GAP_CYCLES
+    localparam integer GAP_FS  = (GAP_CYCLES > TURNAROUND) ? GAP_CYCLES
                                                            : TURNAROUND;
+    localparam integer GAP_LS  = (LS_GAP_CYCLES > LS_TURNAROUND)
+                                     ? LS_GAP_CYCLES : LS_TURNAROUND;
+    localparam integer GAP_MAX = (LOW_SPEED != 0 && GAP_LS > GAP_FS)
+                                     ? GAP_LS : GAP_FS;
+
+    // A low-speed bit is eight full-speed ones, and so is everything that
+    // was counted in them.
+    localparam integer LS_MUL        = (LOW_SPEED != 0) ? 8 : 1;
+    localparam integer WIRE_TOKEN_LS = WIRE_TOKEN * 8;
+    localparam integer WIRE_HS_LS    = WIRE_HS * 8;
+    localparam integer TIMEOUT_LS    = TIMEOUT_CYCLES * 8;
 
     localparam integer FRAME_W = $clog2(FRAME_CYCLES);
-    localparam integer TO_W    = $clog2(TIMEOUT_CYCLES + 1);
-    localparam integer WIRE_W  = $clog2(WIRE_TOKEN + 1);
+    localparam integer TO_W    = $clog2(TIMEOUT_CYCLES * LS_MUL + 1);
+    localparam integer WIRE_W  = $clog2(WIRE_TOKEN * LS_MUL + 1);
     localparam integer GAP_W   = $clog2(GAP_MAX + 1);
     localparam integer TRY_W   = $clog2(RETRIES + 1);
 
@@ -361,6 +422,20 @@ module usb_host_sie #(
 
     wire is_handshake = (pkt_pid == PID_ACK) | (pkt_pid == PID_NAK)
                       | (pkt_pid == PID_STALL);
+
+    // The counts, at whichever speed the device is. With `LOW_SPEED` zero
+    // every one of these is the constant it used to be.
+    wire              use_ls  = (LOW_SPEED != 0) & ls;
+    wire [WIRE_W-1:0] c_token = use_ls ? WIRE_TOKEN_LS[WIRE_W-1:0]
+                                       : WIRE_TOKEN[WIRE_W-1:0];
+    wire [WIRE_W-1:0] c_hs    = use_ls ? WIRE_HS_LS[WIRE_W-1:0]
+                                       : WIRE_HS[WIRE_W-1:0];
+    wire [TO_W-1:0]   c_tmo   = use_ls ? TIMEOUT_LS[TO_W-1:0]
+                                       : TIMEOUT_CYCLES[TO_W-1:0];
+    wire [GAP_W-1:0]  c_gap   = use_ls ? LS_GAP_CYCLES[GAP_W-1:0]
+                                       : GAP_CYCLES[GAP_W-1:0];
+    wire [GAP_W-1:0]  c_turn  = use_ls ? LS_TURNAROUND[GAP_W-1:0]
+                                       : TURNAROUND[GAP_W-1:0];
 
     assign frame      = frame_q;
     assign sof_sent   = sof_sent_q;
@@ -489,11 +564,16 @@ module usb_host_sie #(
                         tok0       <= sof_field[7:0];
                         tok1       <= {sof_crc, sof_field[10:8]};
                         tx_pid_q   <= PID_SOF;
-                        tx_mode_q  <= TX_RAW;
-                        tx_len_q   <= 7'd2;
+                        // At low speed the frame's packet is the SOF PID
+                        // and nothing else, which the transceiver turns
+                        // into a keep-alive (DS00001792E §6.2.4.2). The
+                        // frame number still counts: it is the host's, and
+                        // `sof_sent` is still one pulse a frame.
+                        tx_mode_q  <= use_ls ? TX_HANDSHAKE : TX_RAW;
+                        tx_len_q   <= use_ls ? 7'd0 : 7'd2;
                         tx_start_q <= 1'b1;
                         sof_sent_q <= 1'b1;
-                        wire_left  <= WIRE_TOKEN[WIRE_W-1:0];
+                        wire_left  <= use_ls ? c_hs : c_token;
                         after      <= H_IDLE;
                         state      <= H_WIRE;
                     end
@@ -518,8 +598,8 @@ module usb_host_sie #(
                         if (kind_q == K_IN) begin
                             state <= H_RXWAIT;
                         end else begin
-                            wire_left <= WIRE_TOKEN[WIRE_W-1:0];
-                            gap_left  <= GAP_CYCLES[GAP_W-1:0];
+                            wire_left <= c_token;
+                            gap_left  <= c_gap;
                             after     <= H_GAP;
                             after_gap <= H_DATA;
                             state     <= H_WIRE;
@@ -543,7 +623,7 @@ module usb_host_sie #(
                         tx_mode_q  <= TX_HANDSHAKE;
                         tx_len_q   <= 7'd0;
                         tx_start_q <= 1'b1;
-                        wire_left  <= WIRE_HS[WIRE_W-1:0];
+                        wire_left  <= c_hs;
                         after      <= H_END;
                         state      <= H_WIRE;
                     end
@@ -602,7 +682,7 @@ module usb_host_sie #(
                         rx_pid_q  <= pkt_pid;
                         rx_len_q  <= dat_len;
                         status_q  <= ST_DATA;
-                        gap_left  <= TURNAROUND[GAP_W-1:0];
+                        gap_left  <= c_turn;
                         after_gap <= H_ACK;
                         state     <= H_GAP;
                     end else if (pkt) begin
@@ -613,7 +693,7 @@ module usb_host_sie #(
                         // device sends it again.
                         saw_reply <= 1'b1;
                         state     <= H_RETRY;
-                    end else if (to_cnt == TIMEOUT_CYCLES[TO_W-1:0]) begin
+                    end else if (to_cnt == c_tmo) begin
                         state <= H_RETRY;
                     end else begin
                         to_cnt <= to_cnt + 1'b1;
@@ -629,7 +709,7 @@ module usb_host_sie #(
                         state    <= H_END;
                     end else begin
                         tries     <= tries + 1'b1;
-                        gap_left  <= GAP_CYCLES[GAP_W-1:0];
+                        gap_left  <= c_gap;
                         after_gap <= H_TOKEN;
                         state     <= H_GAP;
                     end

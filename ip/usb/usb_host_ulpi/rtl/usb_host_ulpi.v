@@ -39,9 +39,9 @@
 //   it in the middle of a transaction would abandon one.
 //
 // What it does not do
-//   Everything the three blocks do not, and each says so: full speed only,
-//   one device, one transaction at a time, no hub, no suspend, no VBUS
-//   switching and nothing after `SET_CONFIGURATION`.
+//   Everything the three blocks do not, and each says so: no high speed,
+//   one transaction at a time, no suspend, no VBUS switching, and — as
+//   `usb_host_ulpi` — nothing after `SET_CONFIGURATION`.
 //
 //   **It does not switch VBUS and it does not read a switch.** Whether a
 //   port has power is a board's wiring — on the board this was written for
@@ -56,7 +56,22 @@
 //   `dir` turns them around. The three-state buffers belong to the top of
 //   the design, as does forwarding the 60 MHz clock to the transceiver's
 //   clock pin when the board asks the FPGA for it.
-module usb_host_ulpi #(
+//
+// TWO MODULES, AND WHY
+//   `usb_host_port` is the wiring, with everything the three blocks offer
+//   brought out: the pipe a class driver runs its own transfers on, and the
+//   three things a port that is to be *used* rather than looked at needs —
+//   `LOW_SPEED`, `REARM` and `HUB`, each of which `usb_host_enum`'s header
+//   describes. `ip/usb/usb_hid_host` stands on that module.
+//
+//   `usb_host_ulpi` is that module with the pipe tied off and its port
+//   list exactly what it was before there was a pipe, because a design
+//   that instantiates it by name must go on meaning what it meant —
+//   Verilog-2005 has no default for a port. Its three new parameters
+//   default to the instrument this block has always been: a low-speed
+//   device is reported and not spoken to, and `E_UP` and `E_FAIL` are
+//   where it stops.
+module usb_host_port #(
     // `usb_ulpi_host_link`'s.
     parameter integer RESET_CYCLES = 300,
     parameter [5:0]   VENDOR_ADDR  = 6'h00,
@@ -70,16 +85,26 @@ module usb_host_ulpi #(
     parameter integer TX_OVERHEAD    = 128,
     parameter integer GAP_CYCLES     = 12,
     parameter integer TURNAROUND     = 9,
+    parameter integer LS_GAP_CYCLES  = 100,
+    parameter integer LS_TURNAROUND  = 100,
     // `usb_host_enum`'s.
     parameter integer DEBOUNCE_CYCLES = 6_000_000,
-    parameter integer RESET_HOLD      = 900_000,
+    parameter integer RESET_HOLD      = 3_600_000,
     parameter integer RESET_RECOVERY  = 1_200_000,
     parameter integer ADDR_SETTLE     = 300_000,
     parameter integer NAK_CYCLES      = 3_000_000,
     parameter [6:0]   DEV_ADDR        = 7'd1,
     parameter [6:0]   MAXPKT0_MIN     = 7'd8,
     parameter [6:0]   DESC_MAX        = 7'd64,
-    parameter [1:0]   FS_LINE         = 2'b01
+    parameter [1:0]   FS_LINE         = 2'b01,
+    parameter integer LOW_SPEED       = 0,
+    parameter integer REARM           = 0,
+    parameter integer DETACH_CYCLES   = 15_000,
+    parameter integer HUB             = 0,
+    parameter integer HUB_POWER_WAIT  = 6_000_000,
+    parameter integer HUB_RESET_WAIT  = 1_800_000,
+    parameter integer HUB_SCAN_WAIT   = 600_000,
+    parameter integer LEN_W           = 7
 ) (
     input  wire       clk60,
     input  wire       rst_n,
@@ -128,6 +153,8 @@ module usb_host_ulpi #(
     output wire [6:0]  maxpkt0,
     output wire [15:0] cfg_total,
     output wire [7:0]  cfg_value,
+    output wire        hub,
+    output wire [3:0]  hub_port,
 
     // The descriptor bytes, as they arrive: `desc_data` belongs at
     // `desc_index` of descriptor `desc_tag`, and `desc_done` says that one
@@ -137,7 +164,23 @@ module usb_host_ulpi #(
     output wire [6:0]  desc_index,
     output wire [1:0]  desc_tag,
     output wire        desc_done,
-    output wire [6:0]  desc_len
+    output wire [6:0]  desc_len,
+
+    // The pipe: `usb_host_enum`'s ports of the same names, and its header
+    // is where they are described.
+    input  wire        c_start,
+    input  wire [1:0]  c_kind,
+    input  wire [63:0] c_setup,
+    input  wire [3:0]  c_endp,
+    input  wire        c_lost,
+    output wire        c_busy,
+    output wire        c_done,
+    output wire [2:0]  c_status,
+    output wire [6:0]  c_rx_len,
+    output wire        c_rx_toggle,
+    output wire [7:0]  c_data,
+    output wire        c_valid,
+    output wire [LEN_W-1:0] c_index
 );
     wire [7:0] rx_data;
     wire       rx_valid, rx_eop, rx_active, rx_error;
@@ -154,7 +197,7 @@ module usb_host_ulpi #(
     wire [5:0] e_reg_addr;
     wire [7:0] e_reg_wdata;
 
-    wire       sof_en;
+    wire       sof_en, ls;
     wire       trn_start, trn_busy, trn_done, trn_toggle;
     wire [1:0] trn_kind;
     wire [6:0] trn_addr, trn_len, trn_index;
@@ -222,7 +265,10 @@ module usb_host_ulpi #(
         .TX_PER_BYTE    (TX_PER_BYTE),
         .TX_OVERHEAD    (TX_OVERHEAD),
         .GAP_CYCLES     (GAP_CYCLES),
-        .TURNAROUND     (TURNAROUND)
+        .TURNAROUND     (TURNAROUND),
+        .LOW_SPEED      (LOW_SPEED),
+        .LS_GAP_CYCLES  (LS_GAP_CYCLES),
+        .LS_TURNAROUND  (LS_TURNAROUND)
     ) u_sie (
         .clk        (clk60),
         .rst_n      (rst_n),
@@ -238,6 +284,7 @@ module usb_host_ulpi #(
         .tx_byte    (tx_byte),
         .tx_busy    (tx_busy),
         .tx_abort   (tx_abort),
+        .ls         (ls),
         .sof_en     (sof_en),
         .frame      (frame),
         .sof_sent   (sof_sent),
@@ -268,7 +315,15 @@ module usb_host_ulpi #(
         .DEV_ADDR        (DEV_ADDR),
         .MAXPKT0_MIN     (MAXPKT0_MIN),
         .DESC_MAX        (DESC_MAX),
-        .FS_LINE         (FS_LINE)
+        .FS_LINE         (FS_LINE),
+        .LOW_SPEED       (LOW_SPEED),
+        .REARM           (REARM),
+        .DETACH_CYCLES   (DETACH_CYCLES),
+        .HUB             (HUB),
+        .HUB_POWER_WAIT  (HUB_POWER_WAIT),
+        .HUB_RESET_WAIT  (HUB_RESET_WAIT),
+        .HUB_SCAN_WAIT   (HUB_SCAN_WAIT),
+        .LEN_W           (LEN_W)
     ) u_enum (
         .clk         (clk60),
         .rst_n       (rst_n),
@@ -284,6 +339,7 @@ module usb_host_ulpi #(
         .reg_ok      (l_reg_ok),
         .reg_busy    (l_reg_busy),
         .sof_en      (sof_en),
+        .ls          (ls),
         .trn_start   (trn_start),
         .trn_kind    (trn_kind),
         .trn_addr    (trn_addr),
@@ -311,12 +367,27 @@ module usb_host_ulpi #(
         .maxpkt0     (maxpkt0),
         .cfg_total   (cfg_total),
         .cfg_value   (cfg_value),
+        .hub         (hub),
+        .hub_port    (hub_port),
         .desc_data   (desc_data),
         .desc_valid  (desc_valid),
         .desc_index  (desc_index),
         .desc_tag    (desc_tag),
         .desc_done   (desc_done),
-        .desc_len    (desc_len)
+        .desc_len    (desc_len),
+        .c_start     (c_start),
+        .c_kind      (c_kind),
+        .c_setup     (c_setup),
+        .c_endp      (c_endp),
+        .c_lost      (c_lost),
+        .c_busy      (c_busy),
+        .c_done      (c_done),
+        .c_status    (c_status),
+        .c_rx_len    (c_rx_len),
+        .c_rx_toggle (c_rx_toggle),
+        .c_data      (c_data),
+        .c_valid     (c_valid),
+        .c_index     (c_index)
     );
 
     // What the design sees of the register port. `reg_done` is gated the
@@ -326,4 +397,182 @@ module usb_host_ulpi #(
     assign reg_done  = l_reg_done & ~enum_en;
     assign reg_ok    = l_reg_ok;
     assign reg_busy  = l_reg_busy;
+endmodule
+
+// usb_host_ulpi — `usb_host_port` with nothing on its pipe, and the port
+// list this package has always had. The header at the top of this file is
+// about both.
+module usb_host_ulpi #(
+    // `usb_ulpi_host_link`'s.
+    parameter integer RESET_CYCLES = 300,
+    parameter [5:0]   VENDOR_ADDR  = 6'h00,
+    parameter [7:0]   VENDOR_DATA  = 8'h00,
+    parameter integer REG_TRIES    = 16,
+    // `usb_host_sie`'s.
+    parameter integer FRAME_CYCLES   = 60000,
+    parameter integer TIMEOUT_CYCLES = 4096,
+    parameter integer RETRIES        = 3,
+    parameter integer TX_PER_BYTE    = 48,
+    parameter integer TX_OVERHEAD    = 128,
+    parameter integer GAP_CYCLES     = 12,
+    parameter integer TURNAROUND     = 9,
+    // `usb_host_enum`'s.
+    parameter integer DEBOUNCE_CYCLES = 6_000_000,
+    parameter integer RESET_HOLD      = 3_600_000,
+    parameter integer RESET_RECOVERY  = 1_200_000,
+    parameter integer ADDR_SETTLE     = 300_000,
+    parameter integer NAK_CYCLES      = 3_000_000,
+    parameter [6:0]   DEV_ADDR        = 7'd1,
+    parameter [6:0]   MAXPKT0_MIN     = 7'd8,
+    parameter [6:0]   DESC_MAX        = 7'd64,
+    parameter [1:0]   FS_LINE         = 2'b01,
+    // The three things `usb_host_port` can do that this block did not, all
+    // off: see `usb_host_enum`'s header for what each is.
+    parameter integer LOW_SPEED       = 0,
+    parameter integer REARM           = 0,
+    parameter integer DETACH_CYCLES   = 15_000
+) (
+    input  wire       clk60,
+    input  wire       rst_n,
+
+    // The ULPI bus to the transceiver.
+    input  wire [7:0] ulpi_data_i,
+    output wire [7:0] ulpi_data_o,
+    output wire       ulpi_data_oe,
+    input  wire       ulpi_dir,
+    input  wire       ulpi_nxt,
+    output wire       ulpi_stp,
+    output wire       ulpi_rst_n,
+
+    // The transceiver, as it was found.
+    output wire       phy_ready,
+    output wire [7:0] rx_cmd,
+    output wire       rx_cmd_seen,
+    output wire [1:0] line_state,
+    output wire [1:0] vbus_state,
+    output wire       id_pin,
+
+    // The register port, which is this design's while `enum_en` is low.
+    input  wire       enum_en,
+    input  wire       reg_start,
+    input  wire       reg_write,
+    input  wire [5:0] reg_addr,
+    input  wire [7:0] reg_wdata,
+    output wire [7:0] reg_rdata,
+    output wire       reg_done,
+    output wire       reg_ok,
+    output wire       reg_busy,
+
+    // The bus, while it is running.
+    output wire [10:0] frame,
+    output wire        sof_sent,
+
+    // What was found on the other end.
+    output wire [4:0]  stage,
+    output wire        attached,
+    output wire        low_speed,
+    output wire        up,
+    output wire        failed,
+    output wire [4:0]  fail_stage,
+    output wire [2:0]  fail_status,
+    output wire [6:0]  dev_addr,
+    output wire [6:0]  maxpkt0,
+    output wire [15:0] cfg_total,
+    output wire [7:0]  cfg_value,
+
+    // The descriptor bytes, as they arrive: `desc_data` belongs at
+    // `desc_index` of descriptor `desc_tag`, and `desc_done` says that one
+    // is whole and `desc_len` long.
+    output wire [7:0]  desc_data,
+    output wire        desc_valid,
+    output wire [6:0]  desc_index,
+    output wire [1:0]  desc_tag,
+    output wire        desc_done,
+    output wire [6:0]  desc_len
+);
+    usb_host_port #(
+        .RESET_CYCLES    (RESET_CYCLES),
+        .VENDOR_ADDR     (VENDOR_ADDR),
+        .VENDOR_DATA     (VENDOR_DATA),
+        .REG_TRIES       (REG_TRIES),
+        .FRAME_CYCLES    (FRAME_CYCLES),
+        .TIMEOUT_CYCLES  (TIMEOUT_CYCLES),
+        .RETRIES         (RETRIES),
+        .TX_PER_BYTE     (TX_PER_BYTE),
+        .TX_OVERHEAD     (TX_OVERHEAD),
+        .GAP_CYCLES      (GAP_CYCLES),
+        .TURNAROUND      (TURNAROUND),
+        .DEBOUNCE_CYCLES (DEBOUNCE_CYCLES),
+        .RESET_HOLD      (RESET_HOLD),
+        .RESET_RECOVERY  (RESET_RECOVERY),
+        .ADDR_SETTLE     (ADDR_SETTLE),
+        .NAK_CYCLES      (NAK_CYCLES),
+        .DEV_ADDR        (DEV_ADDR),
+        .MAXPKT0_MIN     (MAXPKT0_MIN),
+        .DESC_MAX        (DESC_MAX),
+        .FS_LINE         (FS_LINE),
+        .LOW_SPEED       (LOW_SPEED),
+        .REARM           (REARM),
+        .DETACH_CYCLES   (DETACH_CYCLES)
+    ) u_port (
+        .clk60        (clk60),
+        .rst_n        (rst_n),
+        .ulpi_data_i  (ulpi_data_i),
+        .ulpi_data_o  (ulpi_data_o),
+        .ulpi_data_oe (ulpi_data_oe),
+        .ulpi_dir     (ulpi_dir),
+        .ulpi_nxt     (ulpi_nxt),
+        .ulpi_stp     (ulpi_stp),
+        .ulpi_rst_n   (ulpi_rst_n),
+        .phy_ready    (phy_ready),
+        .rx_cmd       (rx_cmd),
+        .rx_cmd_seen  (rx_cmd_seen),
+        .line_state   (line_state),
+        .vbus_state   (vbus_state),
+        .id_pin       (id_pin),
+        .enum_en      (enum_en),
+        .reg_start    (reg_start),
+        .reg_write    (reg_write),
+        .reg_addr     (reg_addr),
+        .reg_wdata    (reg_wdata),
+        .reg_rdata    (reg_rdata),
+        .reg_done     (reg_done),
+        .reg_ok       (reg_ok),
+        .reg_busy     (reg_busy),
+        .frame        (frame),
+        .sof_sent     (sof_sent),
+        .stage        (stage),
+        .attached     (attached),
+        .low_speed    (low_speed),
+        .up           (up),
+        .failed       (failed),
+        .fail_stage   (fail_stage),
+        .fail_status  (fail_status),
+        .dev_addr     (dev_addr),
+        .maxpkt0      (maxpkt0),
+        .cfg_total    (cfg_total),
+        .cfg_value    (cfg_value),
+        .hub          (),
+        .hub_port     (),
+        .desc_data    (desc_data),
+        .desc_valid   (desc_valid),
+        .desc_index   (desc_index),
+        .desc_tag     (desc_tag),
+        .desc_done    (desc_done),
+        .desc_len     (desc_len),
+        // Nothing is on the pipe.
+        .c_start      (1'b0),
+        .c_kind       (2'd0),
+        .c_setup      (64'd0),
+        .c_endp       (4'd0),
+        .c_lost       (1'b0),
+        .c_busy       (),
+        .c_done       (),
+        .c_status     (),
+        .c_rx_len     (),
+        .c_rx_toggle  (),
+        .c_data       (),
+        .c_valid      (),
+        .c_index      ()
+    );
 endmodule
