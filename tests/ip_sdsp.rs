@@ -7,16 +7,17 @@
 //! the model are one reading written twice — in Verilog as a state machine
 //! over a shared multiplier, in Python as arithmetic on integers — and
 //! that neither has a slip the other lacks. A misreading of the
-//! documentation is in both and passes. `ip/audio/sdsp/README.md` says
-//! which rules are the documentation's formula and which are a choice.
+//! documentation is in both and passes. `docs/snes.md` §3.5 lists where
+//! the three documents it was read from disagree, and which was built.
 //!
 //! | Test | Scenarios of `testdata/sdsp/scenarios.txt` |
 //! |------|--------------------------------------------|
 //! | `brr_and_one_voice_match_the_model` | the four filters, every shift including 13 to 15, the clamp and the wrap to fifteen bits, a loop into the middle of a sample, an end without a loop |
-//! | `envelopes_match_the_model` | ADSR through attack, decay, sustain and release; direct gain and the four custom modes, and a change of mode in flight — at the fast rates |
+//! | `envelopes_match_the_model` | ADSR through attack, decay, sustain and release; direct gain and the four custom modes, and a change of mode in flight; a decay entered below its sustain level — at the fast rates |
 //! | `interpolation_matches_the_model` | pitches that put the fraction everywhere, the fastest, zero, changes in flight; the table's overflow on a run of the most negative sample |
 //! | `mixing_and_keying_match_the_model` | eight voices into the clamp with volumes of both signs, master volume, mute; key on and off against the every-other-sample poll, a key on in flight, soft reset, ENDX |
-//! | `noise_and_pitch_modulation_match_the_model` | noise at seven rates through an envelope; a voice modulating the next two, one of them into the limit |
+//! | `noise_and_pitch_modulation_match_the_model` | noise at six rates through an envelope; a voice modulating the next two; a position pushed past its limit; a noise voice that is not modulated |
+//! | `the_echo_matches_the_model` | a 512-entry buffer with feedback through two filters, moved, lengthened and frozen; a one-entry buffer with a filter that overflows, then the longest buffer wrapping past `$FFFF` |
 //! | `holding_the_block_changes_no_sample` | a scenario again with `stall` held in a pattern and the registers read while it runs: the same samples |
 //! | `the_long_scenarios_match_the_model` (`#[ignore]`) | the envelopes, the noise and the pitch modulation again over 20 000 samples, at the slow rates: twenty-four of the thirty-one, the slowest included |
 //! | `each_deliberate_fault_is_caught` | faults put into the RTL text one at a time; each must fail the scenario group named beside it |
@@ -27,14 +28,14 @@
 //!
 //! # What these would and would not catch
 //!
-//! A wrong sample anywhere in the gate's 4 900, from any cause, is caught,
+//! A wrong sample anywhere in the gate's 7 000, from any cause, is caught,
 //! and so is a register that reads back wrong at the end of a scenario.
 //! Not caught: anything the scenarios do not do — they were chosen by the
 //! person who wrote both sides — and **anything the model has wrong**.
 //! **The gate does not reach the slow rates**: an envelope or noise rate
 //! below about 24 steps less often than its scenarios are long, so a
-//! fault in one of those is caught only by the ignored test. The echo is
-//! not built and no scenario uses it.
+//! fault in one of those is caught only by the ignored test. What the
+//! echo leaves *in the memory* is not compared, only what it makes heard.
 //!
 //! No test here asserts a time. The ignored test prints the most clocks
 //! any sample took and asserts nothing about it.
@@ -195,6 +196,8 @@ struct Dsp<'d> {
     stall: NetHandle,
     mem_addr: NetHandle,
     mem_rd: NetHandle,
+    mem_wr: NetHandle,
+    mem_wdata: NetHandle,
     mem_rdata: NetHandle,
     reg_addr: NetHandle,
     reg_wdata: NetHandle,
@@ -242,6 +245,8 @@ impl<'d> Dsp<'d> {
             stall: name("stall"),
             mem_addr: name("mem_addr"),
             mem_rd: name("mem_rd"),
+            mem_wr: name("mem_wr"),
+            mem_wdata: name("mem_wdata"),
             mem_rdata: name("mem_rdata"),
             reg_addr: name("reg_addr"),
             reg_wdata: name("reg_wdata"),
@@ -281,6 +286,11 @@ impl<'d> Dsp<'d> {
         self.sim
             .set(self.stall, bit(self.stall_pattern[index] && !accessing));
         let reading = self.get(self.mem_rd) != 0;
+        if self.get(self.mem_wr) != 0 {
+            assert!(!reading, "the block reads and writes the memory at once");
+            let at = usize::try_from(self.get(self.mem_addr)).expect("sixteen bits");
+            self.ram[at] = u8::try_from(self.get(self.mem_wdata)).expect("eight bits");
+        }
         let addr = usize::try_from(self.get(self.mem_addr)).expect("sixteen bits");
         self.sim.step();
         self.clocks += 1;
@@ -400,6 +410,8 @@ const ENVELOPES: &[&str] = &["adsr", "gain:"];
 const INTERPOLATION: &[&str] = &["pitch:", "gauss "];
 const MIXING: &[&str] = &["eight voices", "key on and off"];
 const NOISE: &[&str] = &["noise ", "pitch modulation"];
+const ECHO: &[&str] = &["echo:"];
+const GROUPS: &[&[&str]] = &[BRR, ENVELOPES, INTERPOLATION, MIXING, NOISE, ECHO];
 
 /// The first difference in a group, or `None`.
 fn first_difference(design: &Design, prefixes: &[&str]) -> Option<String> {
@@ -411,11 +423,18 @@ fn first_difference(design: &Design, prefixes: &[&str]) -> Option<String> {
     })
 }
 
+/// Holds the block to every scenario of a group, and prints the most
+/// clocks any of their samples took — a figure a board needs, of which
+/// nothing is asserted.
 fn check(prefixes: &[&str]) {
     let Some(design) = design() else { return };
-    if let Some(why) = first_difference(&design, prefixes) {
-        panic!("{why}");
+    let all = scenarios();
+    let mut worst = 0;
+    for sc in group(&all, prefixes) {
+        let took = run_scenario(&design, sc, false).unwrap_or_else(|e| panic!("{}: {e}", sc.name));
+        worst = worst.max(took);
     }
+    println!("{prefixes:?}: the longest sample took {worst} clocks");
 }
 
 #[test]
@@ -427,13 +446,10 @@ fn the_corpus_is_the_one_this_file_was_written_against() {
             .map(|s| s.samples.len())
             .sum()
     };
-    assert_eq!(all.len(), 17);
-    assert_eq!(samples(false), 4_900, "the gate's scenarios");
+    assert_eq!(all.len(), 21);
+    assert_eq!(samples(false), 7_260, "the gate's scenarios");
     assert_eq!(samples(true), 20_000, "the long ones");
-    let grouped: usize = [BRR, ENVELOPES, INTERPOLATION, MIXING, NOISE]
-        .iter()
-        .map(|p| group(&all, p).len())
-        .sum();
+    let grouped: usize = GROUPS.iter().map(|p| group(&all, p).len()).sum();
     let long = all.iter().filter(|s| s.name.starts_with(LONG)).count();
     assert_eq!(
         grouped + long,
@@ -485,10 +501,15 @@ fn noise_and_pitch_modulation_match_the_model() {
 }
 
 #[test]
+fn the_echo_matches_the_model() {
+    check(ECHO);
+}
+
+#[test]
 fn holding_the_block_changes_no_sample() {
     let Some(design) = design() else { return };
     let all = scenarios();
-    for prefix in ["eight voices", "noise "] {
+    for prefix in ["eight voices", "echo: a one-entry"] {
         let sc = group(&all, &[prefix])[0];
         let free = run_scenario(&design, sc, false).unwrap_or_else(|e| panic!("{}: {e}", sc.name));
         let held = run_scenario(&design, sc, true).unwrap_or_else(|e| panic!("{}: {e}", sc.name));
@@ -534,14 +555,20 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         what: "after an end block comes the next block, not the loop address",
-        from: "if (w_hdr[0]) begin\n                                doff <= 1'b1;",
-        to: "if (1'b0) begin\n                                doff <= 1'b1;",
+        from: "if (w_hdr[0]) begin\n                                dstart <= 1'b0;",
+        to: "if (1'b0) begin\n                                dstart <= 1'b0;",
         caught_by: BRR,
     },
     Fault {
-        what: "attack turns to decay only at the top of the range",
-        from: "if (w_est == E_ATTACK && e_lim >= 11'h7E0) w_est <= E_DECAY;",
-        to: "if (w_est == E_ATTACK && e_lim >= 11'h7FF) w_est <= E_DECAY;",
+        what: "attack turns to decay only when the envelope itself is at the top",
+        from: "else if (w_est == E_ATTACK && e_over)",
+        to: "else if (w_est == E_ATTACK && e_next == 11'h7FF)",
+        caught_by: ENVELOPES,
+    },
+    Fault {
+        what: "decay turns to sustain at or below the level, not on the level's three bits",
+        from: "if (w_est == E_DECAY && e_next[10:8] == e_level)",
+        to: "if (w_est == E_DECAY && e_next[10:8] <= e_level)",
         caught_by: ENVELOPES,
     },
     Fault {
@@ -551,9 +578,9 @@ const FAULTS: &[Fault] = &[
         caught_by: ENVELOPES,
     },
     Fault {
-        what: "bent increase does not slow down at $600",
-        from: "default: e_new = env_s + ((w_env < 11'h600) ? 13'sd32 : 13'sd8);",
-        to: "default: e_new = env_s + 13'sd32;",
+        what: "bent increase bends by the envelope, not by the value computed the sample before",
+        from: "default: e_new = env_s + ((w_hid < 12'h600) ? 13'sd32 : 13'sd8);",
+        to: "default: e_new = env_s + ((w_env < 11'h600) ? 13'sd32 : 13'sd8);",
         caught_by: ENVELOPES,
     },
     Fault {
@@ -576,8 +603,8 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         what: "the mix wraps instead of saturating",
-        from: "if (lr) main_r <= mix_sat;",
-        to: "if (lr) main_r <= mix_sum[15:0];",
+        from: "main_r <= mix_sat;",
+        to: "main_r <= mix_sum[15:0];",
         caught_by: MIXING,
     },
     Fault {
@@ -593,15 +620,33 @@ const FAULTS: &[Fault] = &[
         caught_by: MIXING,
     },
     Fault {
+        what: "a key off at the same poll beats the key on",
+        from: "w_est   <= E_ATTACK;",
+        to: "w_est   <= koff_now[v] ? E_RELEASE : E_ATTACK;",
+        caught_by: MIXING,
+    },
+    Fault {
+        what: "a key off holds between polls",
+        from: "kon_now  <= 8'h00;\n                            koff_now <= 8'h00;",
+        to: "kon_now  <= 8'h00;",
+        caught_by: MIXING,
+    },
+    Fault {
+        what: "the sample a key on is seen in is silent",
+        from: "st      <= S_MS;\n                        end else if (~playing) begin",
+        to: "st      <= S_SAVE;\n                        end else if (~playing) begin",
+        caught_by: MIXING,
+    },
+    Fault {
         what: "the noise generator taps bits 0 and 2",
         from: "lfsr <= {lfsr[0] ^ lfsr[1], lfsr[14:1]};",
         to: "lfsr <= {lfsr[0] ^ lfsr[2], lfsr[14:1]};",
         caught_by: NOISE,
     },
     Fault {
-        what: "a modulated pitch is not limited",
-        from: "step <= (pm_step > 20'h03FFF) ? 14'h3FFF : pm_step[13:0];",
-        to: "step <= pm_step[13:0];",
+        what: "a position past seven samples is not limited",
+        from: "wire [14:0] pos_lim = (pos_raw > 16'h7FFF) ? 15'h7FFF : pos_raw[14:0];",
+        to: "wire [14:0] pos_lim = pos_raw[14:0];",
         caught_by: NOISE,
     },
     Fault {
@@ -609,6 +654,66 @@ const FAULTS: &[Fault] = &[
         from: "wire signed [14:0] pm_sh = prev_out >>> 4;",
         to: "wire signed [14:0] pm_sh = prev_out >>> 3;",
         caught_by: NOISE,
+    },
+    Fault {
+        what: "a noise voice's position is modulated too",
+        from: "st    <= (pmon[v] && !non[v] && v != 3'd0) ? S_PM : S_PF;",
+        to: "st    <= (pmon[v] && v != 3'd0) ? S_PM : S_PF;",
+        caught_by: NOISE,
+    },
+    Fault {
+        what: "the echo filter's output keeps its low bit",
+        from: "else firo_l <= {f_sat[15:1], 1'b0};",
+        to: "else firo_l <= f_sat;",
+        caught_by: ECHO,
+    },
+    Fault {
+        what: "the echo filter saturates at every tap",
+        from: "acc <= f_acc[15:0];",
+        to: "acc <= f_sat;",
+        caught_by: ECHO,
+    },
+    Fault {
+        what: "the echo filter's history is read newest first",
+        from: "wire [2:0]  fir_ra = fptr + 3'd1 + fk;",
+        to: "wire [2:0]  fir_ra = fptr - fk;",
+        caught_by: ECHO,
+    },
+    Fault {
+        what: "a new ESA is used in the sample it is written",
+        from: "wire [15:0] e_addr = {esa_l, 8'h00} + {1'b0, e_idx, 2'b00};",
+        to: "wire [15:0] e_addr = {esa, 8'h00} + {1'b0, e_idx, 2'b00};",
+        caught_by: ECHO,
+    },
+    Fault {
+        what: "a new EDL is taken at once and not at the ring's start",
+        from: "wire [12:0] e_len  = (e_idx == 13'd0) ? {edl, 9'd0} : e_max;",
+        to: "wire [12:0] e_len  = {edl, 9'd0};",
+        caught_by: ECHO,
+    },
+    Fault {
+        what: "the echo buffer is written with FLG bit 5 set",
+        from: "mem_wdata = wback[15:8];\n                mem_wr    = go & ~flg[5];",
+        to: "mem_wdata = wback[15:8];\n                mem_wr    = go;",
+        caught_by: ECHO,
+    },
+    Fault {
+        what: "every voice goes into the echo, EON or not",
+        from: "if (eon[v]) echo_l <= emx_sat;",
+        to: "echo_l <= emx_sat;",
+        caught_by: ECHO,
+    },
+    Fault {
+        what: "the feedback is taken from the echo volume's product",
+        from: "mul_b <= {{5{efb[7]}}, efb};",
+        to: "mul_b <= mul_b;",
+        caught_by: ECHO,
+    },
+    Fault {
+        what: "the master volume's product saturates instead of wrapping",
+        from: "mainv <= vol_w;",
+        to: "mainv <= (prod > 30'sd4194175) ? 16'sh7FFF : vol_w;",
+        caught_by: MIXING,
     },
 ];
 

@@ -4,9 +4,9 @@
 # ROM slot. The built-in boot ROM is the loader written for this
 # repository (examples/snes/sw/ipl.s): compatible with the documented
 # upload handshake, not the original's bytes. IPL_FROM_FILE = 1 loads
-# IPL_FILE instead, for a user who supplies their own. `sdsp` has no
-# echo yet. DSP = 0 leaves it out: $F3 reads zero and the audio output
-# is silence at 32 kHz. docs/snes.md §3.5 is the contract.
+# IPL_FILE instead, for a user who supplies their own. DSP = 0 leaves
+# the DSP out: $F3 reads zero and the audio output is silence at
+# 32 kHz. docs/snes.md §3.5 is the contract.
 name snes_apu
 version 0.2.0
 license MIT
@@ -19,7 +19,7 @@ source rtl/snes_apu_ipl.v
 source rtl/snes_apu.v
 
 depends spc700 ^0.1.0
-depends sdsp ^0.1.0
+depends sdsp ^0.2.0
 
 param IPL_FROM_FILE int 0 0..1
 param IPL_FILE string ipl.hex

@@ -1,112 +1,124 @@
 // sdsp — the Super Nintendo's S-DSP: eight voices of BRR samples through
-// Gaussian interpolation and an envelope, mixed to sixteen-bit stereo.
+// Gaussian interpolation and an envelope, mixed to sixteen-bit stereo,
+// with the echo.
 //
 // Where it comes from
-//   Fullsnes ("SNES APU DSP BRR Samples", "... BRR Pitch", "... ADSR/Gain
-//   Envelope", "... Volume Registers", "... Control Registers") for the
-//   formulas, and the SNESdev wiki's "DSP envelopes" for the shared rate
-//   counter, both read while this was written. No emulator's source and
-//   no other core's was read. **There is no independent data to hold it
-//   to**: what `tests/ip_sdsp.rs` compares it with, sample for sample, is
+//   Three public documents, all read while this was written: Fullsnes
+//   ("SNES APU DSP ..." and "SNES APU Low Level Timings"), the SNESdev
+//   wiki's "DSP envelopes", and anomie's S-DSP document in the revision
+//   with jwdonal's notes. No emulator's source and no other core's was
+//   read. **There is no independent data to hold it to**: what
+//   `tests/ip_sdsp.rs` compares it with, sample for sample, is
 //   `tools/sdsp_model.py`, the same reading written a second time in
-//   Python. `README.md` says what that does and does not prove.
-//
-// What is built, and what is not
-//   Built: BRR decoding with its four filters, the pitch counter, the
-//   four-point Gaussian interpolation, the envelope in ADSR and in all
-//   five GAIN forms, noise, pitch modulation, key on and key off, the
-//   end flags, per-voice and master volume, mute and soft reset.
-//   **Not built: the echo.** Its registers ($0D, $2C, $3C, $4D, $6D, $7D
-//   and the eight at $xF) can be written and read back and do nothing;
-//   the echo buffer in sound RAM is neither read nor written.
+//   Python. `README.md` says what that does and does not prove, and
+//   lists every place the three documents disagree and which was built.
 //
 // One sample
 //   `tick` asks for one stereo sample; `audio_valid` pulses when it is
 //   on `audio_l` and `audio_r`. In between the block works through the
-//   eight voices in order on a small state machine, one memory or
-//   register access a clock, a few hundred clocks in all. **The part's
-//   own schedule — which of its 32 steps reads which register — is not
-//   reproduced**: every register is read when its voice is reached, and a
-//   write that lands while a sample is being worked out is seen by the
-//   voices not yet reached. A program can observe that difference only
-//   by writing a register within one sample of when the part reads it.
+//   eight voices in order and then the echo on a small state machine,
+//   one memory or register access a clock, several hundred clocks in
+//   all. **The part's own schedule — which of its 32 steps reads which
+//   register — is not reproduced**: every register is read when its
+//   voice is reached, and a write that lands while a sample is being
+//   worked out is seen by the voices not yet reached.
 //
-// The rules, each as the model has it. *Quoted* means it is the
-// documentation's formula; *chosen* means the documentation does not
-// decide it and this is a reading.
+// The rules, each as the model has it. Where the documents differ the
+// README says so; this is what is built.
 //
-//   The rate counter (quoted, the wiki). A counter goes 0, $77FF, $77FE
-//   ... 1, 0, one step a sample. A five-bit rate R has a period
-//   (2048, 1536, 1280, 1024 ... 5, 4, 3, 2, 1; rate 0 never) and an
-//   offset by R modulo 3 (536, 0, 1040); a step is due when counter plus
-//   offset is a multiple of the period. Here the periods are taken apart
-//   — a power of two times one, three or five — so that no division is
-//   built: the counter's low bits and its residues modulo three and
-//   five. `sdsp_model.py selftest` compares the two forms over every
-//   rate and count.
+//   The rate counter. A counter goes 0, $77FF, $77FE ... 1, 0, one step
+//   a sample. A five-bit rate R has a period (2048, 1536, 1280, 1024 ...
+//   5, 4, 3, 2, 1; rate 0 never) and an offset by R modulo 3 (536, 0,
+//   1040); a step is due when counter plus offset is a multiple of the
+//   period. Here the periods are taken apart — a power of two times one,
+//   three or five — so that no division is built: the counter's low
+//   bits and its residues modulo three and five. `sdsp_model.py
+//   selftest` compares the two forms over every rate and count.
 //
-//   Key on and key off (quoted) are looked at on every second sample. A
-//   write to KON replaces what was pending. A voice keyed on is silent
-//   for five samples, during which nothing is decoded and its envelope
-//   stays at zero; then it plays from the start address of its
-//   directory entry. Key off, and bit 7 of FLG on every sample, put the
-//   voice into release; bit 7 also zeroes the envelope.
+//   Key on and key off are looked at on every second sample, key off
+//   first: it puts the voice into release. A write to KON replaces what
+//   was pending. Bit 7 of FLG, on every sample, puts the voice into
+//   release and zeroes its envelope.
 //
-//   BRR (quoted). Nine-byte blocks: a header of shift, filter, and the
-//   loop and end bits, then sixteen nibbles. A nibble is shifted left by
-//   the shift and right by one; shifts 13 to 15 give -2048 for a
-//   negative nibble and 0 otherwise. Filters 1 to 3 add the documented
+//   A key on. The sample in which it is seen is still the voice's old
+//   one. Then the envelope is zero and in attack, the position is zero,
+//   and five samples are silent: the start address is read from the
+//   directory in the first, and the envelope begins to move in the
+//   fifth. The sixth is the first heard, at position zero.
+//
+//   BRR. Nine-byte blocks: a header of shift, filter, and the loop and
+//   end bits, then sixteen nibbles. A nibble is shifted left by the
+//   shift and right by one; shifts 13 to 15 give -2048 for a negative
+//   nibble and 0 otherwise. Filters 1 to 3 add the documented
 //   combinations of the two samples before, the sum is clamped to
 //   sixteen bits and then *wraps* to fifteen. A block whose header has
-//   the end bit sets the voice's bit of ENDX **when it is started**; if
-//   the loop bit is clear it also puts the voice into release with a
-//   zero envelope. After an end block comes the directory's loop
-//   address. Decoding goes on whatever the envelope is doing.
+//   the end bit sets the voice's bit of ENDX when it is started; if the
+//   loop bit is clear it also puts the voice into release with a zero
+//   envelope. After an end block comes the directory's loop address.
+//   Decoding goes on whatever the envelope is doing. **A sample is
+//   decoded when the interpolation first needs it**, three ahead of the
+//   position; the part decodes four at a time into a ring of twelve and
+//   so meets a block's header some samples sooner.
 //
-//   When the directory is read (chosen): at the moment a block is
-//   fetched, not at the key on.
+//   Position. Twelve fraction bits, and two that say where in its group
+//   of four samples the position is. Each sample adds the pitch,
+//   fourteen bits; the sum is limited to $7FFF, which is seven samples
+//   and a fraction past the start of the group; its whole part is how
+//   many more samples are decoded before the next output.
 //
-//   Position (quoted). Twelve fraction bits. Each sample adds the pitch,
-//   fourteen bits; the whole part of the sum is how many more samples
-//   are decoded before the next output — at most four.
+//   Pitch modulation. The pitch plus (pitch times the previous voice's
+//   output this sample >> 4) >> 10. Not for voice 0, and not for a voice
+//   playing noise.
 //
-//   Pitch modulation (quoted, with one choice). The step is the pitch
-//   times (the previous voice's output this sample >> 4, plus $400),
-//   >> 10. Fullsnes notes that it is cropped "somewhere" to the fastest
-//   pitch and does not say where: here the step is limited to $3FFF.
+//   Interpolation. The four newest samples, weighted by table entries
+//   255-i, 511-i, 256+i and i, where i is the top eight bits of the
+//   fraction. Each product is shifted right ten; the second and third
+//   additions wrap at sixteen bits and the fourth saturates; the result
+//   is halved. The table is `sdsp_gauss`.
 //
-//   Interpolation (quoted). The four newest samples, weighted by table
-//   entries 255-i, 511-i, 256+i and i, where i is the top eight bits of
-//   the fraction. Each product is shifted right ten; the second and
-//   third additions wrap at sixteen bits and the fourth saturates; the
-//   result is halved. The table is `sdsp_gauss`.
+//   Noise. Fifteen bits, starting at $4000, stepped at the rate in FLG:
+//   shifted right with bit 0 exclusive-or bit 1 entering at the top. A
+//   voice with its NON bit set outputs it in place of its sample.
 //
-//   Noise (quoted). Fifteen bits, starting at $4000, stepped at the rate
-//   in FLG: shifted right with bit 0 exclusive-or bit 1 entering at the
-//   top. A voice with its NON bit set outputs it in place of its sample.
-//
-//   Envelope (quoted). Eleven bits. The voice's output is sample times
-//   envelope >> 11, and ENVX and OUTX are written each sample. Release
-//   takes 8 off every sample. Otherwise, at the rate of the phase:
+//   Envelope. Eleven bits. The voice's output is sample times envelope
+//   >> 11, and ENVX and OUTX are written each sample. Release takes 8
+//   off every sample. Otherwise a new value is computed every sample:
 //   attack adds 32, or 1024 at rate 31; decay and sustain take off
-//   ((envelope - 1) >> 8) + 1. Attack becomes decay at $7E0 and above;
-//   decay becomes sustain at or below (sustain level + 1) * $100. With
-//   ADSR off, GAIN below $80 sets the envelope to sixteen times itself
-//   at once, and above it steps at its low five bits: down 32, down
-//   exponentially, up 32, or up 32 below $600 and 8 from there. Always
-//   limited to 0 and $7FF. The phase is tracked in GAIN mode too, with
-//   the boundary taken from GAIN's top three bits, as Fullsnes says the
-//   part does.
+//   ((envelope - 1) >> 8) + 1; with ADSR off, GAIN below $80 is sixteen
+//   times itself, and above it down 32, down exponentially, up 32, or
+//   "bent": up 32 while *the value computed the sample before* is below
+//   $600 and up 8 from there. Then, in this order: if the phase's rate
+//   is due (always, for direct gain) the envelope becomes the new value
+//   limited to 0 and $7FF; decay becomes sustain when the envelope's top
+//   three bits equal the sustain level; attack becomes decay when the
+//   new value, before limiting, is past $7FF or below zero; and the new
+//   value is kept for the bent rule. The phase is tracked in GAIN mode
+//   too, with the level taken from GAIN's top three bits.
 //
-//   Mixing (quoted). Each voice's output times its volume >> 6 into a
-//   left and a right sum that saturate at sixteen bits after every
-//   voice; each sum times the master volume >> 7, saturated; zero when
-//   FLG bit 6 mutes. **The last inversion Fullsnes lists is the
-//   console's amplifier, not this part, and is not applied.**
+//   Mixing. Each voice's output times its volume >> 6 into a left and a
+//   right sum that saturate at sixteen bits after every voice, and
+//   likewise into the echo's sums for the voices in EON. Each main sum
+//   times the master volume >> 7, wrapped to sixteen bits, plus the
+//   echo filter's output times the echo volume >> 7, wrapped, the sum
+//   saturated; zero when FLG bit 6 mutes. **The last inversion Fullsnes
+//   lists is the console's amplifier, not this part, and is not
+//   applied.**
+//
+//   Echo. A ring of four-byte entries in the sound RAM at ESA * $100,
+//   EDL * 512 of them (one when EDL is zero). Each sample the entry at
+//   the ring's index is read — left then right, sixteen bits each,
+//   halved — into a history of eight; the eight times the coefficients
+//   at $xF, each >> 6, are summed oldest first, wrapping at sixteen
+//   bits, the newest added last and saturated, and the low bit cleared.
+//   Unless FLG bit 5 forbids it, the echo sum plus that output times EFB
+//   >> 7 (wrapped), saturated and its low bit cleared, is written back
+//   to the same entry. ESA is used a sample after it is read, and EDL is
+//   taken only when the index is zero. The address wraps at $FFFF.
 //
 // The ports
 //   `mem_*` is a byte-wide master on the sound RAM: `mem_rd` with
-//   `mem_addr` in one clock, the byte on `mem_rdata` in the next.
+//   `mem_addr` in one clock, the byte on `mem_rdata` in the next;
+//   `mem_wr` with `mem_addr` and `mem_wdata` for one clock writes.
 //   `reg_*` is the processor's side of the 128 registers: `reg_wr` with
 //   `reg_addr` and `reg_wdata` for one clock writes; `reg_rd` for one
 //   clock reads, and `reg_rdata` holds the byte from two clocks later
@@ -127,6 +139,8 @@ module sdsp (
 
     output reg  [15:0] mem_addr,
     output reg         mem_rd,
+    output reg         mem_wr,
+    output reg  [7:0]  mem_wdata,
     input  wire [7:0]  mem_rdata,
 
     input  wire [6:0]  reg_addr,
@@ -151,41 +165,56 @@ module sdsp (
     localparam [5:0] S_VLOAD = 6'd3;   // the voice's state out of its memory
     localparam [5:0] S_RI    = 6'd4;   // ask for one of the voice's registers
     localparam [5:0] S_RC    = 6'd5;   // and take it
-    localparam [5:0] S_KON   = 6'd6;
-    localparam [5:0] S_KOFF  = 6'd7;
-    localparam [5:0] S_KD    = 6'd8;   // the silence after a key on
-    localparam [5:0] S_DCHK  = 6'd9;   // another sample to decode?
-    localparam [5:0] S_DIR0  = 6'd10;  // the directory entry, low byte
-    localparam [5:0] S_DIR1  = 6'd11;
-    localparam [5:0] S_DIR2  = 6'd12;
-    localparam [5:0] S_HI    = 6'd13;  // the block's header
-    localparam [5:0] S_HC    = 6'd14;
-    localparam [5:0] S_NIB   = 6'd15;  // a byte of two nibbles
-    localparam [5:0] S_NC    = 6'd16;
-    localparam [5:0] S_F0    = 6'd17;  // the filter's terms
-    localparam [5:0] S_F1    = 6'd18;  // their sum, into the taps
-    localparam [5:0] S_GA    = 6'd19;  // a table entry
-    localparam [5:0] S_GB    = 6'd20;  // times a tap
-    localparam [5:0] S_GC    = 6'd21;
-    localparam [5:0] S_GD    = 6'd22;  // added
-    localparam [5:0] S_GE    = 6'd23;  // the sample, or noise, times the envelope
-    localparam [5:0] S_GF    = 6'd24;
-    localparam [5:0] S_GG    = 6'd25;
-    localparam [5:0] S_WENV  = 6'd26;  // ENVX
-    localparam [5:0] S_WOUT  = 6'd27;  // OUTX
+    localparam [5:0] S_PLAY  = 6'd6;   // playing, or in the silence after a key on
+    localparam [5:0] S_DCHK  = 6'd7;   // another sample to decode?
+    localparam [5:0] S_DIR0  = 6'd8;   // the directory entry, low byte
+    localparam [5:0] S_DIR1  = 6'd9;
+    localparam [5:0] S_DIR2  = 6'd10;
+    localparam [5:0] S_HI    = 6'd11;  // the block's header
+    localparam [5:0] S_HC    = 6'd12;
+    localparam [5:0] S_NIB   = 6'd13;  // a byte of two nibbles
+    localparam [5:0] S_NC    = 6'd14;
+    localparam [5:0] S_F0    = 6'd15;  // the filter's terms
+    localparam [5:0] S_F1    = 6'd16;  // their sum, into the taps
+    localparam [5:0] S_GA    = 6'd17;  // a table entry
+    localparam [5:0] S_GB    = 6'd18;  // times a tap
+    localparam [5:0] S_GC    = 6'd19;
+    localparam [5:0] S_GD    = 6'd20;  // added
+    localparam [5:0] S_GE    = 6'd21;  // the sample, or noise, times the envelope
+    localparam [5:0] S_GF    = 6'd22;
+    localparam [5:0] S_GG    = 6'd23;
+    localparam [5:0] S_WENV  = 6'd24;  // ENVX
+    localparam [5:0] S_WOUT  = 6'd25;  // OUTX
+    localparam [5:0] S_CTL   = 6'd26;  // soft reset, key off, key on
+    localparam [5:0] S_KDN   = 6'd27;  // one of the five silent samples
     localparam [5:0] S_ENV   = 6'd28;  // the envelope's step
-    localparam [5:0] S_ENV2  = 6'd29;  // decay to sustain
-    localparam [5:0] S_MS    = 6'd30;  // times a volume
-    localparam [5:0] S_MM    = 6'd31;
-    localparam [5:0] S_MA    = 6'd32;  // into the mix
-    localparam [5:0] S_PS    = 6'd33;  // the pitch, modulated or not
-    localparam [5:0] S_PM    = 6'd34;
-    localparam [5:0] S_PA    = 6'd35;
-    localparam [5:0] S_PF    = 6'd36;  // the position moves on
-    localparam [5:0] S_SAVE  = 6'd37;
-    localparam [5:0] S_FS    = 6'd38;  // a channel times the master volume
-    localparam [5:0] S_FM    = 6'd39;
-    localparam [5:0] S_FA    = 6'd40;
+    localparam [5:0] S_MS    = 6'd29;  // times a volume
+    localparam [5:0] S_MM    = 6'd30;
+    localparam [5:0] S_MA    = 6'd31;  // into the mix
+    localparam [5:0] S_PS    = 6'd32;  // the pitch, modulated or not
+    localparam [5:0] S_PM    = 6'd33;
+    localparam [5:0] S_PA    = 6'd34;
+    localparam [5:0] S_PF    = 6'd35;  // the position moves on
+    localparam [5:0] S_SAVE  = 6'd36;
+    localparam [5:0] S_E0    = 6'd37;  // the echo entry: four bytes
+    localparam [5:0] S_E1    = 6'd38;
+    localparam [5:0] S_E2    = 6'd39;
+    localparam [5:0] S_E3    = 6'd40;
+    localparam [5:0] S_E4    = 6'd41;
+    localparam [5:0] S_E5    = 6'd42;  // into the history
+    localparam [5:0] S_FT    = 6'd43;  // a tap times its coefficient
+    localparam [5:0] S_FTM   = 6'd44;
+    localparam [5:0] S_FTA   = 6'd45;
+    localparam [5:0] S_FS    = 6'd46;  // a channel times the master volume
+    localparam [5:0] S_FM    = 6'd47;
+    localparam [5:0] S_FA    = 6'd48;  // the filter's output times the echo volume
+    localparam [5:0] S_FB    = 6'd49;
+    localparam [5:0] S_FC    = 6'd50;  // the sample; and times the feedback
+    localparam [5:0] S_FD    = 6'd51;
+    localparam [5:0] S_FE    = 6'd52;  // what goes back into the buffer
+    localparam [5:0] S_W0    = 6'd53;  // its low byte
+    localparam [5:0] S_W1    = 6'd54;  // its high byte
+    localparam [5:0] S_EEND  = 6'd55;  // the ring moves on
 
     localparam [1:0] E_ATTACK  = 2'd0;
     localparam [1:0] E_DECAY   = 2'd1;
@@ -202,6 +231,9 @@ module sdsp (
     // -----------------------------------------------------------------
     reg [7:0] mvoll;
     reg [7:0] mvolr;
+    reg [7:0] evoll;
+    reg [7:0] evolr;
+    reg [7:0] efb;
     reg [7:0] flg;
     reg [7:0] koff;
     reg [7:0] kon_pend;   // written and not yet looked at
@@ -209,6 +241,9 @@ module sdsp (
     reg [7:0] non;
     reg [7:0] eon;
     reg [7:0] dir;
+    reg [7:0] esa;
+    reg [3:0] edl;
+    reg [63:0] firc;      // the eight coefficients, FIR0 lowest
     reg [7:0] endx;
 
     // The 128 registers. One read a clock, the processor's first.
@@ -244,28 +279,33 @@ module sdsp (
     // -----------------------------------------------------------------
     reg [2:0]  v;
     reg [7:0]  v_init;    // the voice has state in the memory
+
     reg [15:0] w_addr;    // the block being decoded
     reg [4:0]  w_cnt;     // nibbles of it decoded: 16 is all
     reg [7:0]  w_hdr;
     reg [7:0]  w_byte;
     reg [11:0] w_frac;
+    reg [1:0]  w_gpos;    // the position's place in its group of four
     reg [2:0]  w_need;    // samples to decode before the next output
     reg signed [14:0] t0; // the four newest samples, oldest first
     reg signed [14:0] t1;
     reg signed [14:0] t2;
     reg signed [14:0] t3;
     reg [10:0] w_env;
+    reg [11:0] w_hid;     // the envelope's last computed value, unlimited
     reg [1:0]  w_est;
-    reg [2:0]  w_kd;
-    reg        w_first;   // the next block is the directory's start
+    reg [2:0]  w_kd;      // the silent samples after a key on, counted down
+    reg        w_first;   // `w_addr` is a start address: do not step past it
 
-    reg [128:0] vst [0:7];
-    reg [128:0] vst_q;
-    reg        vst_we;
+    // 143 bits a voice, eight voices: read as it is addressed, so that
+    // it is lookup-table memory and not a block RAM a hundred times too
+    // large.
+    reg  [142:0] vst [0:7];
+    reg          vst_we;
+    wire [142:0] vst_r = vst[v];
     always @(posedge clk) begin
-        if (vst_we) vst[v] <= {w_addr, w_cnt, w_hdr, w_byte, w_frac, w_need,
-                               t0, t1, t2, t3, w_env, w_est, w_kd, w_first};
-        vst_q <= vst[v];
+        if (vst_we) vst[v] <= {w_addr, w_cnt, w_hdr, w_byte, w_frac, w_gpos, w_need,
+                               t0, t1, t2, t3, w_env, w_hid, w_est, w_kd, w_first};
     end
 
     // The voice's eight registers.
@@ -284,7 +324,7 @@ module sdsp (
     reg        tick_pend;
     reg        poll;
     reg [7:0]  kon_now;
-    reg [7:0]  koff_l;
+    reg [7:0]  koff_now;
     reg [14:0] cnt;       // the rate counter
     reg [1:0]  cnt3;      // and its residues modulo three
     reg [2:0]  cnt5;      // and five
@@ -292,15 +332,38 @@ module sdsp (
 
     reg signed [15:0] main_l;
     reg signed [15:0] main_r;
+    reg signed [15:0] echo_l;    // the voices in EON
+    reg signed [15:0] echo_r;
     reg signed [14:0] out_e;     // the voice's output, envelope applied
     reg signed [14:0] prev_out;  // and the voice before's
     reg signed [15:0] acc;
-    reg [13:0] step;
+    reg [14:0] step;
     reg [7:0]  tmp;
     reg [1:0]  k;
     reg        lr;
-    reg        doff;      // the directory's loop entry, not its start
-    reg        skip;
+    reg        dstart;    // the directory's start entry, not its loop
+    reg        playing;
+
+    // The echo.
+    reg [12:0] e_idx;     // the ring's index, in entries
+    reg [12:0] e_max;     // and its length
+    reg [7:0]  esa_l;     // ESA as it was read the sample before
+    reg [2:0]  fptr;      // where the newest of the history is
+    reg [2:0]  fk;
+    reg signed [14:0] ein_l;
+    reg signed [14:0] ein_r;
+    reg signed [15:0] firo_l;    // the filter's output
+    reg signed [15:0] firo_r;
+    reg signed [15:0] mainv;     // a main sum times the master volume
+    reg [15:0] wback;            // what is written back
+
+    reg  [29:0] fir [0:7];
+    reg         fir_we;
+    wire [2:0]  fir_ra = fptr + 3'd1 + fk;
+    wire [29:0] fir_r = fir[fir_ra];
+    always @(posedge clk) begin
+        if (fir_we) fir[fptr] <= {ein_l, ein_r};
+    end
 
     // -----------------------------------------------------------------
     // When a step at a five-bit rate is due.
@@ -447,20 +510,37 @@ module sdsp (
 
     wire signed [14:0] smp = non[v] ? lfsr : acc[15:1];
 
+    // A voice into the main mix and into the echo's.
     wire signed [29:0] mix_term = prod >>> 6;
     wire signed [29:0] mix_cur  = lr ? {{14{main_r[15]}}, main_r} : {{14{main_l[15]}}, main_l};
     wire signed [29:0] mix_sum  = mix_cur + mix_term;
     wire signed [15:0] mix_sat  = (mix_sum > 30'sd32767) ? 16'sh7FFF
                                 : (mix_sum < -30'sd32768) ? 16'sh8000 : mix_sum[15:0];
+    wire signed [29:0] emx_cur  = lr ? {{14{echo_r[15]}}, echo_r} : {{14{echo_l[15]}}, echo_l};
+    wire signed [29:0] emx_sum  = emx_cur + mix_term;
+    wire signed [15:0] emx_sat  = (emx_sum > 30'sd32767) ? 16'sh7FFF
+                                : (emx_sum < -30'sd32768) ? 16'sh8000 : emx_sum[15:0];
 
-    wire signed [29:0] fin_term = prod >>> 7;
-    wire signed [15:0] fin_sat  = (fin_term > 30'sd32767) ? 16'sh7FFF
-                                : (fin_term < -30'sd32768) ? 16'sh8000 : fin_term[15:0];
+    // A sixteen-bit value times a volume, >> 7, wrapped to sixteen bits;
+    // and that added to another sixteen-bit value and saturated.
+    wire signed [15:0] vol_w = prod[22:7];
+    wire signed [15:0] sum_a = (st == S_FC) ? mainv : (lr ? echo_r : echo_l);
+    wire signed [16:0] sum_s = {sum_a[15], sum_a} + {vol_w[15], vol_w};
+    wire signed [15:0] sum_sat = (sum_s > 17'sd32767) ? 16'sh7FFF
+                               : (sum_s < -17'sd32768) ? 16'sh8000 : sum_s[15:0];
 
-    // Pitch modulation: the voice before, as a factor of 0 to 2047.
+    // The echo filter: a tap times a coefficient, >> 6.
+    wire signed [14:0] fir_tap = lr ? fir_r[14:0] : fir_r[29:15];
+    wire [7:0]         fir_c   = firc[{fk, 3'b000} +: 8];
+    wire signed [19:0] f_term  = prod >>> 6;
+    wire signed [19:0] f_acc   = {{4{acc[15]}}, acc} + f_term;
+    wire signed [15:0] f_sat   = (f_acc > 20'sd32767) ? 16'sh7FFF
+                               : (f_acc < -20'sd32768) ? 16'sh8000 : f_acc[15:0];
+
+    // Pitch modulation: the pitch plus the pitch times the voice before.
     wire signed [14:0] pm_sh = prev_out >>> 4;
-    wire [11:0] pm_factor = pm_sh[11:0] + 12'h400;
-    wire [19:0] pm_step = prod[29:10];
+    wire signed [29:0] pm_term = prod >>> 10;
+    wire signed [29:0] pm_sum = {16'd0, r_pitch} + pm_term;
 
     // -----------------------------------------------------------------
     // The envelope's step.
@@ -500,42 +580,56 @@ module sdsp (
                 2'd0: e_new = env_s - 13'sd32;
                 2'd1: e_new = env_exp;
                 2'd2: e_new = env_s + 13'sd32;
-                default: e_new = env_s + ((w_env < 11'h600) ? 13'sd32 : 13'sd8);
+                // Bent: by the value computed the sample before.
+                default: e_new = env_s + ((w_hid < 12'h600) ? 13'sd32 : 13'sd8);
             endcase
         end
     end
+    wire        e_over = (e_new > 13'sd2047) | (e_new < 13'sd0);
     wire [10:0] e_lim = (e_new < 13'sd0) ? 11'h000
                       : (e_new > 13'sd2047) ? 11'h7FF : e_new[10:0];
     wire        e_due = e_always | fires;
-    wire [2:0]  e_bound = adsr_on ? r_adsr2[7:5] : r_gain[7:5];
-    wire [3:0]  e_bound1 = {1'b0, e_bound} + 4'd1;
+    wire [10:0] e_next = e_due ? e_lim : w_env;
+    wire [2:0]  e_level = adsr_on ? r_adsr2[7:5] : r_gain[7:5];
+    wire [10:0] e_rel = (w_env < 11'd8) ? 11'd0 : (w_env - 11'd8);
 
     // The directory entry of the voice's source.
     wire [15:0] dir_entry = {dir, 8'h00} + {6'd0, r_srcn, 2'b00};
 
-    wire [14:0] pos_sum = {3'b000, w_frac} + {1'b0, step};
+    // The position: its place in the group and its fraction, plus the
+    // step, limited to seven samples and a fraction.
+    wire [15:0] pos_raw = {2'b00, w_gpos, w_frac} + {1'b0, step};
+    wire [14:0] pos_lim = (pos_raw > 16'h7FFF) ? 15'h7FFF : pos_raw[14:0];
+
+    // The echo entry's address, and the ring's next index.
+    wire [15:0] e_addr = {esa_l, 8'h00} + {1'b0, e_idx, 2'b00};
+    wire [12:0] e_len  = (e_idx == 13'd0) ? {edl, 9'd0} : e_max;
+    wire [12:0] e_inc  = e_idx + 13'd1;
 
     // -----------------------------------------------------------------
     // What the state machine asks of the memory and of the registers in
-    // this clock. Functions of state only.
+    // this clock. Functions of state only, and of `go`.
     // -----------------------------------------------------------------
     always @* begin
-        mem_addr = w_addr;
-        mem_rd   = 1'b0;
-        e_raddr  = {v, 1'b0, ridx};
-        e_rreq   = 1'b0;
-        e_waddr  = {v, 4'h8};
-        e_wdata  = {1'b0, w_env[10:4]};
-        e_wreq   = 1'b0;
-        vst_we   = 1'b0;
+        mem_addr  = w_addr;
+        mem_rd    = 1'b0;
+        mem_wr    = 1'b0;
+        mem_wdata = wback[7:0];
+        e_raddr   = {v, 1'b0, ridx};
+        e_rreq    = 1'b0;
+        e_waddr   = {v, 4'h8};
+        e_wdata   = {1'b0, w_env[10:4]};
+        e_wreq    = 1'b0;
+        vst_we    = 1'b0;
+        fir_we    = 1'b0;
         case (st)
             S_RI: e_rreq = 1'b1;
             S_DIR0: begin
-                mem_addr = dir_entry + {14'd0, doff, 1'b0};
+                mem_addr = dir_entry + {14'd0, ~dstart, 1'b0};
                 mem_rd   = go;
             end
             S_DIR1: begin
-                mem_addr = dir_entry + {14'd0, doff, 1'b1};
+                mem_addr = dir_entry + {14'd0, ~dstart, 1'b1};
                 mem_rd   = go;
             end
             S_HI: mem_rd = go;
@@ -550,6 +644,20 @@ module sdsp (
                 e_wreq  = 1'b1;
             end
             S_SAVE: vst_we = go;
+            S_E0: begin mem_addr = e_addr; mem_rd = go; end
+            S_E1: begin mem_addr = e_addr + 16'd1; mem_rd = go; end
+            S_E2: begin mem_addr = e_addr + 16'd2; mem_rd = go; end
+            S_E3: begin mem_addr = e_addr + 16'd3; mem_rd = go; end
+            S_E5: fir_we = go;
+            S_W0: begin
+                mem_addr = e_addr + {14'd0, lr, 1'b0};
+                mem_wr   = go & ~flg[5];
+            end
+            S_W1: begin
+                mem_addr  = e_addr + {14'd0, lr, 1'b1};
+                mem_wdata = wback[15:8];
+                mem_wr    = go & ~flg[5];
+            end
             default: ;
         endcase
     end
@@ -562,6 +670,9 @@ module sdsp (
             st        <= S_IDLE;
             mvoll     <= 8'h00;
             mvolr     <= 8'h00;
+            evoll     <= 8'h00;
+            evolr     <= 8'h00;
+            efb       <= 8'h00;
             flg       <= 8'hE0;
             koff      <= 8'h00;
             kon_pend  <= 8'h00;
@@ -569,6 +680,9 @@ module sdsp (
             non       <= 8'h00;
             eon       <= 8'h00;
             dir       <= 8'h00;
+            esa       <= 8'h00;
+            edl       <= 4'h0;
+            firc      <= 64'd0;
             endx      <= 8'h00;
             e_rpend   <= 1'b0;
             e_rhold   <= 8'h00;
@@ -584,12 +698,14 @@ module sdsp (
             w_hdr     <= 8'h00;
             w_byte    <= 8'h00;
             w_frac    <= 12'h000;
+            w_gpos    <= 2'd0;
             w_need    <= 3'd0;
             t0        <= 15'sd0;
             t1        <= 15'sd0;
             t2        <= 15'sd0;
             t3        <= 15'sd0;
             w_env     <= 11'h000;
+            w_hid     <= 12'h000;
             w_est     <= E_RELEASE;
             w_kd      <= 3'd0;
             w_first   <= 1'b0;
@@ -604,22 +720,35 @@ module sdsp (
             tick_pend <= 1'b0;
             poll      <= 1'b0;
             kon_now   <= 8'h00;
-            koff_l    <= 8'h00;
+            koff_now  <= 8'h00;
             cnt       <= 15'd0;
             cnt3      <= 2'd0;
             cnt5      <= 3'd0;
             lfsr      <= 15'h4000;
             main_l    <= 16'sd0;
             main_r    <= 16'sd0;
+            echo_l    <= 16'sd0;
+            echo_r    <= 16'sd0;
             out_e     <= 15'sd0;
             prev_out  <= 15'sd0;
             acc       <= 16'sd0;
-            step      <= 14'h0000;
+            step      <= 15'h0000;
             tmp       <= 8'h00;
             k         <= 2'd0;
             lr        <= 1'b0;
-            doff      <= 1'b0;
-            skip      <= 1'b0;
+            dstart    <= 1'b0;
+            playing   <= 1'b0;
+            e_idx     <= 13'd0;
+            e_max     <= 13'd0;
+            esa_l     <= 8'h00;
+            fptr      <= 3'd0;
+            fk        <= 3'd0;
+            ein_l     <= 15'sd0;
+            ein_r     <= 15'sd0;
+            firo_l    <= 16'sd0;
+            firo_r    <= 16'sd0;
+            mainv     <= 16'sd0;
+            wback     <= 16'h0000;
             fs        <= 21'sd0;
             fp1       <= 21'sd0;
             fp2       <= 21'sd0;
@@ -653,16 +782,23 @@ module sdsp (
                 case (reg_addr)
                     7'h0C: mvoll <= reg_wdata;
                     7'h1C: mvolr <= reg_wdata;
+                    7'h2C: evoll <= reg_wdata;
+                    7'h3C: evolr <= reg_wdata;
                     7'h4C: kon_pend <= reg_wdata;
                     7'h5C: koff <= reg_wdata;
                     7'h6C: flg <= reg_wdata;
                     7'h7C: endx <= 8'h00;
+                    7'h0D: efb <= reg_wdata;
                     7'h2D: pmon <= reg_wdata;
                     7'h3D: non <= reg_wdata;
                     7'h4D: eon <= reg_wdata;
                     7'h5D: dir <= reg_wdata;
+                    7'h6D: esa <= reg_wdata;
+                    7'h7D: edl <= reg_wdata[3:0];
                     default: ;
                 endcase
+                if (reg_addr[3:0] == 4'hF)
+                    firc[{reg_addr[6:4], 3'b000} +: 8] <= reg_wdata;
             end
 
             if (go) begin
@@ -687,12 +823,15 @@ module sdsp (
                         if (~poll) begin
                             kon_now  <= kon_pend;
                             kon_pend <= 8'h00;
-                            koff_l   <= koff;
+                            koff_now <= koff;
                         end else begin
-                            kon_now <= 8'h00;
+                            kon_now  <= 8'h00;
+                            koff_now <= 8'h00;
                         end
                         main_l   <= 16'sd0;
                         main_r   <= 16'sd0;
+                        echo_l   <= 16'sd0;
+                        echo_r   <= 16'sd0;
                         prev_out <= 15'sd0;
                         v        <= 3'd0;
                         st       <= S_NOISE;
@@ -702,6 +841,29 @@ module sdsp (
                         st <= S_VLOAD;
                     end
                     S_VLOAD: begin
+                        if (v_init[v]) begin
+                            {w_addr, w_cnt, w_hdr, w_byte, w_frac, w_gpos, w_need,
+                             t0, t1, t2, t3, w_env, w_hid, w_est, w_kd, w_first} <= vst_r;
+                        end else begin
+                            // A voice nothing has keyed on yet.
+                            w_addr  <= 16'h0000;
+                            w_cnt   <= 5'd16;
+                            w_hdr   <= 8'h00;
+                            w_byte  <= 8'h00;
+                            w_frac  <= 12'h000;
+                            w_gpos  <= 2'd0;
+                            w_need  <= 3'd4;
+                            t0      <= 15'sd0;
+                            t1      <= 15'sd0;
+                            t2      <= 15'sd0;
+                            t3      <= 15'sd0;
+                            w_env   <= 11'h000;
+                            w_hid   <= 12'h000;
+                            w_est   <= E_RELEASE;
+                            w_kd    <= 3'd0;
+                            w_first <= 1'b1;
+                        end
+                        v_init[v] <= 1'b1;
                         ridx <= 3'd0;
                         st   <= S_RI;
                     end
@@ -717,73 +879,22 @@ module sdsp (
                             3'd6: r_adsr2 <= e_rdata;
                             default: r_gain <= e_rdata;
                         endcase
-                        if (ridx == 3'd0) begin
-                            if (v_init[v]) begin
-                                {w_addr, w_cnt, w_hdr, w_byte, w_frac, w_need,
-                                 t0, t1, t2, t3, w_env, w_est, w_kd, w_first} <= vst_q;
-                            end else begin
-                                // A voice nothing has keyed on yet.
-                                w_addr  <= 16'h0000;
-                                w_cnt   <= 5'd16;
-                                w_hdr   <= 8'h00;
-                                w_byte  <= 8'h00;
-                                w_frac  <= 12'h000;
-                                w_need  <= 3'd4;
-                                t0      <= 15'sd0;
-                                t1      <= 15'sd0;
-                                t2      <= 15'sd0;
-                                t3      <= 15'sd0;
-                                w_env   <= 11'h000;
-                                w_est   <= E_RELEASE;
-                                w_kd    <= 3'd0;
-                                w_first <= 1'b1;
-                            end
-                            v_init[v] <= 1'b1;
-                        end
                         ridx <= ridx + 3'd1;
-                        st   <= (ridx == 3'd7) ? S_KON : S_RI;
+                        st   <= (ridx == 3'd7) ? S_PLAY : S_RI;
                     end
-                    S_KON: begin
-                        if (kon_now[v]) begin
-                            w_kd    <= 3'd5;
-                            w_env   <= 11'h000;
-                            w_est   <= E_ATTACK;
-                            w_first <= 1'b1;
-                            w_cnt   <= 5'd16;
-                            w_frac  <= 12'h000;
-                            w_need  <= 3'd4;
-                            endx[v] <= 1'b0;
-                        end
-                        st <= S_KOFF;
-                    end
-                    S_KOFF: begin
-                        if (flg[7] | koff_l[v]) begin
-                            w_est <= E_RELEASE;
-                            if (flg[7]) w_env <= 11'h000;
-                        end
-                        st <= S_KD;
-                    end
-                    S_KD: begin
-                        if (w_kd != 3'd0) begin
-                            w_kd  <= w_kd - 3'd1;
-                            out_e <= 15'sd0;
-                            skip  <= 1'b1;
-                            st    <= S_WENV;
-                        end else begin
-                            skip <= 1'b0;
-                            st   <= S_DCHK;
-                        end
+                    S_PLAY: begin
+                        playing <= (w_kd == 3'd0);
+                        out_e   <= 15'sd0;
+                        st      <= (w_kd == 3'd0) ? S_DCHK : S_WENV;
                     end
                     S_DCHK: begin
                         k <= 2'd0;
                         if (w_need == 3'd0) st <= S_GA;
-                        else if (w_first) begin
-                            doff <= 1'b0;
-                            st   <= S_DIR0;
-                        end else if (w_cnt == 5'd16) begin
+                        else if (w_first) st <= S_HI;
+                        else if (w_cnt == 5'd16) begin
                             if (w_hdr[0]) begin
-                                doff <= 1'b1;
-                                st   <= S_DIR0;
+                                dstart <= 1'b0;
+                                st     <= S_DIR0;
                             end else begin
                                 w_addr <= w_addr + 16'd9;
                                 st     <= S_HI;
@@ -797,7 +908,7 @@ module sdsp (
                     end
                     S_DIR2: begin
                         w_addr <= {m_data, tmp};
-                        st     <= S_HI;
+                        st     <= dstart ? S_KDN : S_HI;
                     end
                     S_HI: st <= S_HC;
                     S_HC: begin
@@ -866,21 +977,53 @@ module sdsp (
                         st    <= S_WENV;
                     end
                     S_WENV: st <= S_WOUT;
-                    S_WOUT: st <= skip ? S_SAVE : S_ENV;
+                    S_WOUT: st <= S_CTL;
+                    S_CTL: begin
+                        // Soft reset on every sample; at a poll, key off
+                        // and then key on.
+                        if (flg[7]) begin
+                            w_est <= E_RELEASE;
+                            w_env <= 11'h000;
+                        end
+                        if (koff_now[v]) w_est <= E_RELEASE;
+                        if (kon_now[v]) begin
+                            w_kd    <= 3'd5;
+                            w_env   <= 11'h000;
+                            w_hid   <= 12'h000;
+                            w_est   <= E_ATTACK;
+                            w_first <= 1'b1;
+                            w_cnt   <= 5'd16;
+                            w_frac  <= 12'h000;
+                            w_gpos  <= 2'd0;
+                            w_need  <= 3'd4;
+                            endx[v] <= 1'b0;
+                            st      <= S_MS;
+                        end else if (~playing) begin
+                            // The start address, in the first of the
+                            // five silent samples.
+                            dstart <= 1'b1;
+                            st     <= (w_kd == 3'd5) ? S_DIR0 : S_KDN;
+                        end else st <= S_ENV;
+                        lr <= 1'b0;
+                    end
+                    S_KDN: begin
+                        w_kd <= w_kd - 3'd1;
+                        st   <= (w_kd == 3'd1) ? S_ENV : S_SAVE;
+                    end
                     S_ENV: begin
                         if (w_est == E_RELEASE) begin
-                            w_env <= (w_env < 11'd8) ? 11'd0 : (w_env - 11'd8);
-                        end else if (e_due) begin
-                            w_env <= e_lim;
-                            if (w_est == E_ATTACK && e_lim >= 11'h7E0) w_est <= E_DECAY;
+                            w_env <= e_rel;
+                            w_hid <= {1'b0, e_rel};
+                        end else begin
+                            w_env <= e_next;
+                            w_hid <= e_new[11:0];
+                            if (w_est == E_DECAY && e_next[10:8] == e_level)
+                                w_est <= E_SUSTAIN;
+                            else if (w_est == E_ATTACK && e_over)
+                                w_est <= E_DECAY;
                         end
-                        st <= S_ENV2;
-                    end
-                    S_ENV2: begin
-                        if (w_est == E_DECAY && {1'b0, w_env} <= {e_bound1, 8'h00})
-                            w_est <= E_SUSTAIN;
                         lr <= 1'b0;
-                        st <= S_MS;
+                        st <= playing ? S_MS : S_SAVE;
                     end
                     S_MS: begin
                         mul_a <= {{2{out_e[14]}}, out_e};
@@ -892,36 +1035,93 @@ module sdsp (
                         st   <= S_MA;
                     end
                     S_MA: begin
-                        if (lr) main_r <= mix_sat;
-                        else main_l <= mix_sat;
+                        if (lr) begin
+                            main_r <= mix_sat;
+                            if (eon[v]) echo_r <= emx_sat;
+                        end else begin
+                            main_l <= mix_sat;
+                            if (eon[v]) echo_l <= emx_sat;
+                        end
                         lr <= 1'b1;
-                        st <= lr ? S_PS : S_MS;
+                        // A voice just keyed on, or in its silence, moves
+                        // its position no further.
+                        st <= ~lr ? S_MS : ((w_kd == 3'd0) ? S_PS : S_SAVE);
                     end
                     S_PS: begin
-                        step  <= r_pitch;
+                        step  <= {1'b0, r_pitch};
                         mul_a <= {3'b000, r_pitch};
-                        mul_b <= {1'b0, pm_factor};
-                        st    <= (pmon[v] && v != 3'd0) ? S_PM : S_PF;
+                        mul_b <= pm_sh[12:0];
+                        st    <= (pmon[v] && !non[v] && v != 3'd0) ? S_PM : S_PF;
                     end
                     S_PM: begin
                         prod <= mul_a * mul_b;
                         st   <= S_PA;
                     end
                     S_PA: begin
-                        step <= (pm_step > 20'h03FFF) ? 14'h3FFF : pm_step[13:0];
+                        step <= pm_sum[14:0];
                         st   <= S_PF;
                     end
                     S_PF: begin
-                        w_frac <= pos_sum[11:0];
-                        w_need <= pos_sum[14:12];
+                        w_frac <= pos_lim[11:0];
+                        w_gpos <= pos_lim[13:12];
+                        w_need <= pos_lim[14:12] - {1'b0, w_gpos};
                         st     <= S_SAVE;
                     end
                     S_SAVE: begin
                         prev_out <= out_e;
                         v        <= v + 3'd1;
-                        lr       <= 1'b0;
-                        st       <= (v == 3'd7) ? S_FS : S_VLOAD;
+                        st       <= (v == 3'd7) ? S_E0 : S_VLOAD;
                     end
+
+                    // The echo: the entry at the ring's index.
+                    S_E0: st <= S_E1;
+                    S_E1: begin
+                        tmp <= m_data;
+                        st  <= S_E2;
+                    end
+                    S_E2: begin
+                        ein_l <= {m_data, tmp[7:1]};
+                        st    <= S_E3;
+                    end
+                    S_E3: begin
+                        tmp <= m_data;
+                        st  <= S_E4;
+                    end
+                    S_E4: begin
+                        ein_r <= {m_data, tmp[7:1]};
+                        st    <= S_E5;
+                    end
+                    S_E5: begin
+                        lr  <= 1'b0;
+                        fk  <= 3'd0;
+                        acc <= 16'sd0;
+                        st  <= S_FT;
+                    end
+                    // Eight taps, oldest first, for the left and then
+                    // for the right.
+                    S_FT: begin
+                        mul_a <= {{2{fir_tap[14]}}, fir_tap};
+                        mul_b <= {{5{fir_c[7]}}, fir_c};
+                        st    <= S_FTM;
+                    end
+                    S_FTM: begin
+                        prod <= mul_a * mul_b;
+                        st   <= S_FTA;
+                    end
+                    S_FTA: begin
+                        acc <= f_acc[15:0];
+                        fk  <= fk + 3'd1;
+                        if (fk == 3'd7) begin
+                            acc <= 16'sd0;
+                            if (lr) firo_r <= {f_sat[15:1], 1'b0};
+                            else firo_l <= {f_sat[15:1], 1'b0};
+                            lr <= ~lr;
+                            st <= lr ? S_FS : S_FT;
+                        end else st <= S_FT;
+                    end
+
+                    // A channel: main times the master volume, plus the
+                    // filter's output times the echo volume.
                     S_FS: begin
                         mul_a <= lr ? {main_r[15], main_r} : {main_l[15], main_l};
                         mul_b <= lr ? {{5{mvolr[7]}}, mvolr} : {{5{mvoll[7]}}, mvoll};
@@ -932,15 +1132,42 @@ module sdsp (
                         st   <= S_FA;
                     end
                     S_FA: begin
-                        if (lr) begin
-                            audio_r     <= flg[6] ? 16'h0000 : fin_sat;
-                            audio_valid <= 1'b1;
-                            st          <= S_IDLE;
-                        end else begin
-                            audio_l <= flg[6] ? 16'h0000 : fin_sat;
-                            lr      <= 1'b1;
-                            st      <= S_FS;
-                        end
+                        mainv <= vol_w;
+                        mul_a <= lr ? {firo_r[15], firo_r} : {firo_l[15], firo_l};
+                        mul_b <= lr ? {{5{evolr[7]}}, evolr} : {{5{evoll[7]}}, evoll};
+                        st    <= S_FB;
+                    end
+                    S_FB: begin
+                        prod <= mul_a * mul_b;
+                        st   <= S_FC;
+                    end
+                    S_FC: begin
+                        if (lr) audio_r <= flg[6] ? 16'h0000 : sum_sat;
+                        else audio_l <= flg[6] ? 16'h0000 : sum_sat;
+                        // The same output times the feedback.
+                        mul_b <= {{5{efb[7]}}, efb};
+                        st    <= S_FD;
+                    end
+                    S_FD: begin
+                        prod <= mul_a * mul_b;
+                        st   <= S_FE;
+                    end
+                    S_FE: begin
+                        wback <= {sum_sat[15:1], 1'b0};
+                        st    <= S_W0;
+                    end
+                    S_W0: st <= S_W1;
+                    S_W1: begin
+                        lr <= 1'b1;
+                        st <= lr ? S_EEND : S_FS;
+                    end
+                    S_EEND: begin
+                        esa_l <= esa;
+                        if (e_idx == 13'd0) e_max <= e_len;
+                        e_idx <= (e_inc >= e_len) ? 13'd0 : e_inc;
+                        fptr  <= fptr + 3'd1;
+                        audio_valid <= 1'b1;
+                        st    <= S_IDLE;
                     end
                     default: st <= S_IDLE;
                 endcase

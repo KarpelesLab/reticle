@@ -7,8 +7,8 @@ talks through, and the 64-byte boot ROM slot. It is steps 9 and 10 of
 the console planned in [`docs/snes.md`](../../../docs/snes.md), and §3.5
 there is the contract it is written to.
 
-**The DSP has no echo yet**, and it is held to a model written here and
-to nothing independent: [`ip/audio/sdsp/README.md`](../sdsp/README.md)
+**The DSP is held to a model written here and to nothing
+independent**: [`ip/audio/sdsp/README.md`](../sdsp/README.md)
 is the account of that and should be read before the audio output is
 trusted. `DSP = 0` builds the module without it — `$F3` reads zero and
 the output is silence at 32 kHz.
@@ -59,13 +59,13 @@ dsp_overrun         out   the DSP was asked for a sample too soon (sticky)
   the clock of the `aclk_en` in the middle of its cycle and the byte is
   kept for it from the clock after; the cycle then ends at the next
   `aclk_en`.
-- **Slow enough for the DSP.** `sdsp` works a sample out in up to 622
-  clocks (measured over its scenarios; `ip/audio/sdsp/README.md`) and is
-  kept off the RAM in two clocks of each processor cycle, 64 of every
-  sample. A sample is 64 `aclk_en`, so the DSP has `64 × (spacing − 1)`
-  clocks: **a spacing of twelve leaves it 704**, which is how the test
-  that listens to it runs; the console's spacing of about 42 leaves it
-  some 2 600. If it does not have enough, `dsp_overrun` rises and stays
+- **Slow enough for the DSP.** `sdsp` works a sample out in up to
+  649 clocks (measured over its scenarios, and not a bound;
+  `ip/audio/sdsp/README.md`) and is kept off the RAM in two clocks of
+  each processor cycle, 64 of every sample. A sample is 64 `aclk_en`,
+  so the DSP has `64 × (spacing − 1)` clocks: **a spacing of sixteen
+  leaves it 960**, which is how the test that listens to it runs; the
+  console's spacing of about 42 leaves it some 2 600. If it does not have enough, `dsp_overrun` rises and stays
   and the samples are wrong — the processor, the timers and the ports
   are not affected. Most of this module's tests run at a spacing of two
   with `DSP = 0`.
@@ -188,7 +188,8 @@ timing model, one seed, XC7A100T-FGG484 at speed grade 2:
 
 | Build | Constraints | Routed estimate |
 |-------|-------------|-----------------|
-| **with the DSP**, as built by default | the clock and `set_multicycle_path 4 -setup -to u_apu.u_cpu.*` (`testdata/snes_apu/timing_xc7a100t_fgg484.rcf`) | **10.90 ns of 11.64 ns** |
+| **with the DSP**, as built by default | the clock and `set_multicycle_path 4 -setup -to u_apu.u_cpu.*` (`testdata/snes_apu/timing_xc7a100t_fgg484.rcf`) | **11.03 ns of 11.64 ns** |
+| with the DSP as it was before its echo | the same | 10.90 ns of 11.64 ns |
 | without the DSP, before it was wired in | the same | 10.52 ns of 11.64 ns |
 | without the DSP, before it was wired in | the clock alone | 15.76 ns of 11.64 ns: **late** |
 
@@ -201,31 +202,29 @@ reticle fpga testdata/snes_apu/timing_harness.v ip/cpu/spc700/rtl/spc700.v \
     --timing-driven --bitstream /tmp/harness.bit
 ```
 
-The build with the DSP decoded cleanly: 301 908 configuration bits set,
+The build in the first row decoded cleanly: 349 346 configuration bits set,
 **0 unexplained**, and the interconnect arcs they select are exactly the
 ones the router chose and the block RAM ties added. **The clock alone
 was not run again with the DSP in**; the last row is the measurement
-that showed the constraint is needed, from the module as it was one
-commit earlier.
+that showed the constraint is needed, from the module as it was then.
 
 It is **an estimate, not a sign-off**: not Vivado's timer and not a
 part, one seed, and with the enable path relaxed as the paragraph above
-says. The placement's own estimate before routing was 12.96 ns, so the
-0.74 ns of margin is the router's and a different seed could spend it.
-The flow prints the longest path only when it is late, so which path
-the 10.90 ns is was not looked at; `sdsp` alone routes at 7.81 ns, so
-it is more likely the shared RAM's address and data than the DSP's
-arithmetic, and that is a guess.
+says. The placement's own estimate before routing was 13.99 ns; what is
+left after routing is the router's, and a different seed could spend
+it. The flow prints the longest path only when it is late, so which
+path the figure is was not looked at; `sdsp` alone routes at 8.35 ns.
 
 ## Footprint
 
 The module on the XC7A100T (`--device xc7a100t-fgg484 --speed-grade 2
---report`), with the DSP: **4474 LUT6, 228 CARRY4, 929 flip-flops, 1
-DSP48E1, 20 RAMB36E1 and 1 RAMB18E1**. Sixteen of the block RAMs are
-the 64 KiB; the other four and the small one are `sdsp`'s, four of them
-for 1 032 bits of voice state (`ip/audio/sdsp/README.md` says why and
-that it is wasteful). Of the lookup tables 1541 are `spc700` alone and
-2399 `sdsp` alone.
+--report`), with the DSP: **5128 LUT6, 280 CARRY4, 1218 flip-flops, 1
+DSP48E1, 16 RAMB36E1 and 1 RAMB18E1**, and as lookup-table memory 143
+RAM32X1S and 5 RAM32M. The sixteen RAMB36E1 are the 64 KiB and nothing
+else; the RAMB18E1 is the DSP's 128 registers. *The DSP's eight voices'
+state used to take four more RAMB36E1*; it is in the lookup-table
+memory now. Of the lookup tables 1541 are `spc700` alone and 3066
+`sdsp` alone.
 
 Without the DSP (`DSP = 0`), as measured before it was wired in: 1936
 LUT6, 72 CARRY4, 283 flip-flops, 16 RAMB36E1.
@@ -245,15 +244,16 @@ with the test playing the main processor on the four ports.
 | `the_assembler_has_every_opcode_once` | an opcode named twice or not at all | an opcode under the wrong name: the table was typed from the documentation and checked against nothing but the programs here running |
 | `the_upload_handshake_loads_and_starts_a_program` | a byte lost or misplaced among 300 across a page boundary; a second block; the jump; the stack pointer, the cleared page and the entry address the loader leaves — with a main processor that writes at once and with one that waits, and once more with the DSP in the module | **a misreading of the protocol shared by the loader and by this test**, which were written from one description by one hand; anything about the original's timing |
 | `the_handshake_does_not_depend_on_the_enable_s_rate` | a dependence on `aclk_en` coming every second clock: it is run at every fifth | |
-| `the_dsp_plays_through_the_module` | the DSP's registers not reached through `$F2`/`$F3`, or reached through the read-only mirror; a sample rate that is not one in 32 processor cycles; **the processor given a byte the DSP read**, or the DSP reading in the processor's clocks — the program adds up a table while eight voices read the RAM, seven of them unheard; samples that are not `tools/sdsp_model.py`'s for the same registers and data | anything `sdsp`'s own tests do not: this plays one scenario of theirs. It compares from the first sample that is not silence, so *when* the key on lands is not checked |
+| `the_dsp_plays_through_the_module` | the DSP's registers not reached through `$F2`/`$F3`, or reached through the read-only mirror; a sample rate that is not one in 32 processor cycles; **the processor given a byte the DSP read**, the DSP reading in the processor's clocks, or **the echo's write landing at the processor's address** — the program adds up a table while eight voices read the RAM, seven of them unheard, and a one-entry echo buffer is read and written every sample; samples that are not `tools/sdsp_model.py`'s for the same registers and data | anything `sdsp`'s own tests do not: this plays one scenario of theirs. It compares from the first sample that is not silence, so *when* the key on lands is not checked |
 | `the_boot_rom_is_an_overlay_on_ram` | a write under the ROM that is lost; a ROM that stays mapped, or does not come back | |
 | `a_boot_rom_can_come_from_a_file_instead` | `IPL_FROM_FILE` = 1 not running the file's 64 bytes. It was seen to fail: with the file's name misspelt the ports read zero | that a missing file is *reported*: the compiled simulator loads nothing and says nothing, and the module then runs whatever zeros are |
 | `control_clears_the_ports_it_names` | the wrong pair of ports cleared, or none | what happens when the main processor writes in the same clock: a choice here, measured nowhere |
 | `the_timers_count_at_their_rates` | a wrong rate, target zero not meaning 256, an output that does not wrap at sixteen, that does not clear when read or that reads other than what it held | a wrong **phase** — the first count after an enable is only required within one period — and the part's behaviour when a tick and a read coincide |
-| `each_deliberate_fault_is_caught` | a check that stopped being able to fail on one of twelve faults: three in the loader, nine in the RTL, four of those in how the DSP is wired in | a fault not on the list; and nothing here puts a fault in the **timing** argument above |
+| `each_deliberate_fault_is_caught` | a check that stopped being able to fail on one of thirteen faults: three in the loader, ten in the RTL, five of those in how the DSP is wired in | a fault not on the list; and nothing here puts a fault in the **timing** argument above |
 | `reset_reaches_the_ready_signature_with_no_x` | an `x` from uninitialised RAM reaching a port on the four-state simulator | |
 
-Two of the twelve faults are worth a paragraph each. A loader that **does not
+Two of the thirteen faults are worth a paragraph each, and so is one
+thing the test heard that was not a fault. A loader that **does not
 wait for a block's first index** — it goes straight to comparing — was
 put in and every test passed. The test's main processor wrote its next
 byte in the very clock after it was answered, so the loader never saw
@@ -273,13 +273,23 @@ times *while* the voice plays and seven more voices, at the fastest
 pitch and no volume, read the RAM several times a sample each; both
 faults then corrupt the sum or stop the program.
 
+And **the echo reads page zero until a program says where its buffer
+is.** ESA is zero at reset, so until it is written the echo's entry is
+the four bytes at `$0000` — where the loader leaves the entry address —
+and they go into the filter's history sample after sample. Nothing is
+heard, because the coefficients and the echo volume are zero. The
+play-through test first set the coefficients six register writes after
+ESA, which is under eight samples, and heard the tail of it. That is
+what this module does. Whether a console's echo hears what its own
+boot ROM leaves there is not known here. The test now places the buffer first; a sound
+driver that sets ESA last would hear the same from this module.
+
 ## Not verified at all
 
 - **Anything against a console**, a sound driver somebody else wrote, or
-  blargg's SPC test ROMs (`docs/snes.md` §6: their terms have not been
-  read, so they have not been fetched).
-- The echo, which `sdsp` does not have; and everything about the DSP
-  that its own README lists as a reading.
+  blargg's SPC test ROMs (`docs/snes.md` §6.7: no terms for them could
+  be found, so they have not been fetched).
+- Everything about the DSP that its own README lists as a reading.
 - `$F0`, the TEST register: not built. Its wait states, RAM write
   protect and timer halt do not exist here.
 - The wiki's remark that a port read in the same cycle as a write of it

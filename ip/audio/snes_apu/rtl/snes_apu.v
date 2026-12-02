@@ -3,8 +3,8 @@
 // What it is
 //   The `spc700` processor, 64 KiB of RAM, three timers, the four ports
 //   the main processor talks through, the 64-byte boot ROM slot, and the
-//   DSP, `sdsp`, behind its two registers at $F2 and $F3 — **without its
-//   echo**, which `sdsp` does not have yet. docs/snes.md §3.5 is the
+//   DSP, `sdsp`, behind its two registers at $F2 and $F3, whose echo
+//   buffer is in the same RAM. docs/snes.md §3.5 is the
 //   contract this is written to.
 //
 // Where it comes from
@@ -86,7 +86,7 @@
 //   supplies its ROM; none is in this repository.
 //
 // What it does not do
-//   No echo. No TEST register: its wait states, its RAM write protect and
+//   No TEST register: its wait states, its RAM write protect and
 //   its timer halt are not built. A port written by both sides in the
 //   same clock is simply two registers, each written by one side; the
 //   part's behaviour when a read and a write of a port coincide (the
@@ -160,12 +160,17 @@ module snes_apu #(
     // -----------------------------------------------------------------
     wire [15:0] dsp_mem_addr;
     wire        dsp_mem_rd;
-    wire [15:0] ram_addr = dsp_mem_rd ? dsp_mem_addr : cpu_addr;
+    wire        dsp_mem_wr;    // the echo; never in the processor's clocks
+    wire [7:0]  dsp_mem_wdata;
+    wire        dsp_mem = dsp_mem_rd | dsp_mem_wr;
+    wire [15:0] ram_addr  = dsp_mem ? dsp_mem_addr : cpu_addr;
+    wire        ram_we    = wr_now | dsp_mem_wr;
+    wire [7:0]  ram_wdata = dsp_mem_wr ? dsp_mem_wdata : cpu_dout;
 
     reg [7:0] ram [0:65535];
     reg [7:0] ram_q;
     always @(posedge clk) begin
-        if (wr_now) ram[cpu_addr] <= cpu_dout;
+        if (ram_we) ram[ram_addr] <= ram_wdata;
         ram_q <= ram[ram_addr];
     end
 
@@ -329,7 +334,8 @@ module snes_apu #(
             sdsp u_dsp (
                 .clk(clk), .rst_n(rst_n),
                 .tick(dsp_tick), .stall(aclk_en),
-                .mem_addr(dsp_mem_addr), .mem_rd(dsp_mem_rd), .mem_rdata(ram_q),
+                .mem_addr(dsp_mem_addr), .mem_rd(dsp_mem_rd),
+                .mem_wr(dsp_mem_wr), .mem_wdata(dsp_mem_wdata), .mem_rdata(ram_q),
                 .reg_addr(dsp_addr[6:0]), .reg_wdata(cpu_dout),
                 .reg_wr(wr_now & dsp_sel & ~dsp_addr[7]),
                 .reg_rd(cpu_mid & cpu_rd & dsp_sel),
@@ -340,6 +346,8 @@ module snes_apu #(
         end else begin : g_no_dsp
             assign dsp_mem_addr = 16'h0000;
             assign dsp_mem_rd   = 1'b0;
+            assign dsp_mem_wr   = 1'b0;
+            assign dsp_mem_wdata = 8'h00;
             assign dsp_rdata    = 8'h00;
             assign audio_valid  = dsp_tick;
             assign audio_l      = 16'h0000;

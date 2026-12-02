@@ -19,7 +19,7 @@
 //! | `a_boot_rom_can_come_from_a_file_instead` | with `IPL_FROM_FILE` = 1 the module runs the 64 bytes of the file `IPL_FILE` names — here a program written for the test |
 //! | `the_timers_count_at_their_rates` | each timer's output goes up every *target* × 128 (or 16) processor cycles, zero meaning 256, wraps at sixteen, and is cleared by a read that returns what it held |
 //! | `control_clears_the_ports_it_names` | CONTROL bits 4 and 5 clear the bytes the main processor sent, two ports each |
-//! | `each_deliberate_fault_is_caught` | twelve faults, three in the loader's source and nine in the RTL, each put in alone: the check named beside each must fail |
+//! | `each_deliberate_fault_is_caught` | thirteen faults, three in the loader's source and ten in the RTL, each put in alone: the check named beside each must fail |
 //! | `reset_reaches_the_ready_signature_with_no_x` | on the four-state simulator, with RAM that holds nothing, the ports read `$AA` and `$BB` and never `x` |
 //!
 //! # What these would and would not catch
@@ -733,9 +733,13 @@ start:  mov  $F4, #$12
 // The DSP, through the module
 // ---------------------------------------------------------------------------
 
-/// The first scenario of the DSP's own corpus: one voice, one looped
-/// sample, direct gain. `tests/ip_sdsp.rs` holds `sdsp` to all of them;
-/// this one is played again here through the processor.
+/// A scenario of the DSP's own corpus: one voice at direct gain into a
+/// one-entry echo buffer with a filter that overflows — so the DSP both
+/// reads and *writes* the RAM it shares with the processor.
+/// `tests/ip_sdsp.rs` holds `sdsp` to all the scenarios; this one is
+/// played again here through the processor, as far as its first 190
+/// samples: only the registers it writes before its first two samples
+/// are written, since the program writes them all at once.
 struct DspScenario {
     memory: Vec<(u16, u8)>,
     writes: Vec<(u8, u8)>,
@@ -752,7 +756,7 @@ fn dsp_scenario() -> DspScenario {
     let mut inside = false;
     let mut left = 0usize;
     for line in corpus.lines() {
-        if line == "scenario brr one voice, filter 0, direct gain" {
+        if line == "scenario echo: a one-entry buffer and a filter that overflows" {
             inside = true;
             continue;
         }
@@ -775,7 +779,11 @@ fn dsp_scenario() -> DspScenario {
                         .push((base + u16::try_from(i).expect("short"), hex8(byte)));
                 }
             }
-            "w" => sc.writes.push((hex8(fields[2]), hex8(fields[3]))),
+            "w" => {
+                if fields[1].parse::<usize>().expect("a sample number") <= 1 {
+                    sc.writes.push((hex8(fields[2]), hex8(fields[3])));
+                }
+            }
             "run" => left = fields[1].parse().expect("a count"),
             "end" => break,
             _ => {}
@@ -808,12 +816,24 @@ fn the_dsp_plays_through_the_module() {
 fn check_dsp(design: &Design) {
     let sc = dsp_scenario();
 
-    // The registers the program writes: the other seven voices first,
-    // at the fastest pitch and with no volume and no envelope — unheard,
-    // but each reading the RAM for its samples several times a sample,
-    // which is what the processor has to share the RAM with — and then
-    // the scenario's, in its order, the key on last.
+    // The registers the program writes. First where the echo buffer is:
+    // until then the echo reads page zero, where the loader left the
+    // entry address, and that must be out of the filter's history —
+    // eight samples of it — before the filter's coefficients are set.
+    // The model's scenario has no such thing in it, being all written
+    // before its first sample; the first version of this test did, and
+    // heard it. Then the other seven voices, at the fastest pitch and
+    // with no volume and no envelope — unheard, but each reading the RAM
+    // for its samples several times a sample, which is what the
+    // processor has to share the RAM with — and then the scenario's, in
+    // its order, the key on last.
     let mut table: Vec<(u8, u8)> = Vec::new();
+    let esa = sc
+        .writes
+        .iter()
+        .find(|(reg, _)| *reg == 0x6D)
+        .expect("the scenario places its echo buffer");
+    table.push(*esa);
     for voice in 1..8u8 {
         table.push(((voice << 4) | 2, 0xFF));
         table.push(((voice << 4) | 3, 0x3F));
@@ -875,9 +895,9 @@ table:
     }
     let (base, code) = block_of(&program(&source));
 
-    // Slow enough for the DSP: twelve clocks to an `aclk_en` leaves it
-    // 704 of the 768 clocks of a sample, and it has been seen to use 622.
-    let mut apu = Apu::new(design, 12);
+    // Slow enough for the DSP: sixteen clocks to an `aclk_en` leaves it
+    // 960 of the 1 024 clocks of a sample.
+    let mut apu = Apu::new(design, 16);
     let mut blocks = blocks_of(&sc.memory);
     blocks.push((base, code));
     let borrowed: Vec<(u16, &[u8])> = blocks.iter().map(|(a, b)| (*a, b.as_slice())).collect();
@@ -891,7 +911,7 @@ table:
     let loaded = apu.clocks;
     while heard.len() < 130 {
         assert!(
-            apu.clocks < loaded + 300_000,
+            apu.clocks < loaded + 400_000,
             "the module gives no sound: {} samples heard",
             heard.len()
         );
@@ -925,7 +945,9 @@ table:
         .iter()
         .position(|s| *s != (0, 0))
         .expect("the scenario is not silent");
-    let want = &sc.samples[first..];
+    // The scenario writes more registers at its sample 200; up to there
+    // it is what the program set up.
+    let want = &sc.samples[first..190];
     let n = want.len().min(heard.len());
     assert!(n >= 120, "{n} samples to compare");
     assert!(
@@ -1115,8 +1137,8 @@ const FAULTS: &[Fault] = &[
     Fault {
         what: "a write under the mapped boot ROM does not reach the RAM",
         file: "ip/audio/snes_apu/rtl/snes_apu.v",
-        from: "if (wr_now) ram[cpu_addr] <= cpu_dout;",
-        to: "if (wr_now & ~(in_ipl & rom_en)) ram[cpu_addr] <= cpu_dout;",
+        from: "wire        ram_we    = wr_now | dsp_mem_wr;",
+        to: "wire        ram_we    = (wr_now & ~(in_ipl & rom_en)) | dsp_mem_wr;",
         caught_by: check_overlay,
         dsp: false,
     },
@@ -1157,6 +1179,14 @@ const FAULTS: &[Fault] = &[
         file: "ip/audio/snes_apu/rtl/snes_apu.v",
         from: "cpu_din = cpu_ram_q;",
         to: "cpu_din = ram_q;",
+        caught_by: check_dsp,
+        dsp: true,
+    },
+    Fault {
+        what: "the echo's write lands at the processor's address",
+        file: "ip/audio/snes_apu/rtl/snes_apu.v",
+        from: "wire [15:0] ram_addr  = dsp_mem ? dsp_mem_addr : cpu_addr;",
+        to: "wire [15:0] ram_addr  = dsp_mem_rd ? dsp_mem_addr : cpu_addr;",
         caught_by: check_dsp,
         dsp: true,
     },

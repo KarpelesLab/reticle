@@ -2,9 +2,11 @@
 """A model of the Super Nintendo's S-DSP, one output sample at a time.
 
 Written from public documentation -- Fullsnes ("SNES APU DSP ..." and "SNES
-APU Low Level Timings") for the formulas, and the SNESdev wiki's "DSP
-envelopes" for the rate counter -- and from nothing else: no emulator's
-source and no other core's was read. It is a *reading*, and there is no
+APU Low Level Timings") for the formulas, the SNESdev wiki's "DSP
+envelopes" for the rate counter, and anomie's S-DSP document (the
+revision with jwdonal's notes) -- and from nothing else: no emulator's
+source and no other core's was read. Where those three differ,
+docs/snes.md section 3.5 says which is followed here and why. It is a *reading*, and there is no
 independent data to hold it to: nobody publishes single-step vectors for
 this part. `ip/audio/sdsp/README.md` says what that leaves unproved.
 
@@ -131,16 +133,18 @@ def fires_hw(counter, rate):
 class Voice:
     def __init__(self):
         self.addr = 0  # the block being decoded
-        self.first = True  # the next block is the directory's start entry
+        self.first = True  # `addr` is a start address: do not step past it
         self.cnt = 16  # nibbles decoded of the block; 16 is "none left"
         self.hdr = 0
         self.byte = 0
         self.frac = 0  # twelve fraction bits of the position
+        self.gpos = 0  # the position's place in its group of four samples
         self.need = 4  # samples to decode before the next output
         self.taps = [0, 0, 0, 0]  # oldest first
         self.env = 0
+        self.hidden = 0  # the envelope's last computed value, before limiting
         self.state = RELEASE
-        self.kd = 0  # samples of silence left after a key on
+        self.kd = 0  # the five silent samples after a key on, counted down
 
 
 class Dsp:
@@ -152,7 +156,7 @@ class Dsp:
         self.flg = 0xE0
         self.kon_pend = 0
         self.kon_now = 0
-        self.koff = 0
+        self.koff_now = 0
         self.endx = 0
         self.poll = False
         self.counter = 0
@@ -160,6 +164,7 @@ class Dsp:
         self.voices = [Voice() for _ in range(8)]
         self.echo_idx = 0
         self.echo_max = 0
+        self.esa = 0  # ESA as it was read in the sample before
         self.fir = [(0, 0)] * 8  # oldest first
 
     # -- the register port ------------------------------------------------
@@ -194,9 +199,10 @@ class Dsp:
         if self.poll:
             self.kon_now = self.kon_pend
             self.kon_pend = 0
-            self.koff = r[0x5C]
+            self.koff_now = r[0x5C]
         else:
             self.kon_now = 0
+            self.koff_now = 0
         if fires(self.counter, self.flg & 0x1F):
             bit = (self.lfsr ^ (self.lfsr >> 1)) & 1
             self.lfsr = (self.lfsr >> 1) | (bit << 14)
@@ -217,8 +223,8 @@ class Dsp:
         fir = self.echo(echo)
         result = []
         for ch in range(2):
-            a = (main[ch] * sext(r[0x0C + (ch << 4)], 8)) >> 7
-            b = (fir[ch] * sext(r[0x2C + (ch << 4)], 8)) >> 7
+            a = wrap16((main[ch] * sext(r[0x0C + (ch << 4)], 8)) >> 7)
+            b = wrap16((fir[ch] * sext(r[0x2C + (ch << 4)], 8)) >> 7)
             result.append(0 if self.flg & 0x40 else clamp16(a + b))
         return result[0], result[1]
 
@@ -228,65 +234,70 @@ class Dsp:
         base = v << 4
         pitch = (r[base | 2] | (r[base | 3] << 8)) & 0x3FFF
         bit = 1 << v
+        playing = vc.kd == 0
 
+        out = 0
+        if playing:
+            for _ in range(vc.need):
+                self.decode(v)
+            i = (vc.frac >> 4) & 0xFF
+            t = vc.taps
+            out = (GAUSS[255 - i] * t[0]) >> 10
+            out = wrap16(out + ((GAUSS[511 - i] * t[1]) >> 10))
+            out = wrap16(out + ((GAUSS[256 + i] * t[2]) >> 10))
+            out = clamp16(out + ((GAUSS[i] * t[3]) >> 10))
+            out >>= 1
+            if r[0x3D] & bit:
+                out = noise
+            out = (out * vc.env) >> 11
+        r[base | 8] = vc.env >> 4
+        r[base | 9] = (out >> 7) & 0xFF
+
+        # Soft reset on every sample; key off and then key on at a poll.
+        if self.flg & 0x80:
+            vc.state = RELEASE
+            vc.env = 0
+        if self.koff_now & bit:
+            vc.state = RELEASE
         if self.kon_now & bit:
             vc.kd = 5
             vc.env = 0
+            vc.hidden = 0
             vc.state = ATTACK
             vc.first = True
             vc.cnt = 16
             vc.frac = 0
+            vc.gpos = 0
             vc.need = 4
             self.endx &= ~bit
-        if self.flg & 0x80 or self.koff & bit:
-            vc.state = RELEASE
-            if self.flg & 0x80:
-                vc.env = 0
-        if vc.kd:
-            # The silence after a key on: nothing is decoded, the
-            # envelope does not move.
+        elif not playing:
+            # One of the five silent samples. The start address is read
+            # in the first, and the envelope begins to move in the last.
+            if vc.kd == 5:
+                vc.addr = self.ram16((r[0x5D] << 8) + (r[base | 4] << 2))
             vc.kd -= 1
-            r[base | 8] = vc.env >> 4
-            r[base | 9] = 0
-            return 0
-
-        for _ in range(vc.need):
-            self.decode(v)
-
-        i = (vc.frac >> 4) & 0xFF
-        t = vc.taps
-        out = (GAUSS[255 - i] * t[0]) >> 10
-        out = wrap16(out + ((GAUSS[511 - i] * t[1]) >> 10))
-        out = wrap16(out + ((GAUSS[256 + i] * t[2]) >> 10))
-        out = clamp16(out + ((GAUSS[i] * t[3]) >> 10))
-        out >>= 1
-        if r[0x3D] & bit:
-            out = noise
-        out = (out * vc.env) >> 11
-        r[base | 8] = vc.env >> 4
-        r[base | 9] = (out >> 7) & 0xFF
-
-        self.envelope(v)
-
-        step = pitch
-        if r[0x2D] & bit and v > 0:
-            step = (pitch * ((prev_out >> 4) + 0x400)) >> 10
-            step = min(step, 0x3FFF)
-        pos = vc.frac + step
-        vc.need = pos >> 12
-        vc.frac = pos & 0xFFF
+            if vc.kd == 0:
+                self.envelope(v)
+        else:
+            self.envelope(v)
+            step = pitch
+            if r[0x2D] & bit and not r[0x3D] & bit and v > 0:
+                step = pitch + (((prev_out >> 4) * pitch) >> 10)
+            idx = min(((vc.gpos << 12) | vc.frac) + step, 0x7FFF)
+            vc.need = (idx >> 12) - vc.gpos
+            vc.gpos = (idx >> 12) & 3
+            vc.frac = idx & 0xFFF
         return out
 
     def decode(self, v):
         """One more sample of the voice's BRR stream into its taps."""
         r = self.regs
         vc = self.voices[v]
-        if vc.cnt == 16:
-            entry = (r[0x5D] << 8) + (r[(v << 4) | 4] << 2)
+        if vc.first or vc.cnt == 16:
             if vc.first:
-                vc.addr = self.ram16(entry)
+                pass
             elif vc.hdr & 1:
-                vc.addr = self.ram16(entry + 2)
+                vc.addr = self.ram16((r[0x5D] << 8) + (r[(v << 4) | 4] << 2) + 2)
             else:
                 vc.addr = (vc.addr + 9) & 0xFFFF
             vc.first = False
@@ -328,11 +339,12 @@ class Dsp:
         env = vc.env
         if vc.state == RELEASE:
             vc.env = max(env - 8, 0)
+            vc.hidden = vc.env
             return
         exp = env - (((env - 1) >> 8) + 1)
         always = False
         if adsr1 & 0x80:
-            boundary = adsr2 >> 5
+            level = adsr2 >> 5
             if vc.state == ATTACK:
                 rate = (adsr1 & 15) * 2 + 1
                 new = env + (1024 if rate == 31 else 32)
@@ -343,7 +355,7 @@ class Dsp:
                 rate = adsr2 & 31
                 new = exp
         else:
-            boundary = gain >> 5
+            level = gain >> 5
             rate = gain & 31
             mode = (gain >> 5) & 3
             if not gain & 0x80:
@@ -356,18 +368,23 @@ class Dsp:
             elif mode == 2:
                 new = env + 32
             else:
-                new = env + (32 if env < 0x600 else 8)
+                # Bent: by the value computed the sample before, not by
+                # the envelope itself.
+                new = env + (32 if vc.hidden < 0x600 else 8)
+        # The four uses of the computed value, in the order given; only
+        # the first waits for the rate counter.
         if always or fires(self.counter, rate):
             env = min(max(new, 0), 0x7FF)
-            if vc.state == ATTACK and env >= 0x7E0:
-                vc.state = DECAY
-        if vc.state == DECAY and env <= (boundary + 1) << 8:
+        if vc.state == DECAY and env >> 8 == level:
             vc.state = SUSTAIN
+        if vc.state == ATTACK and (new > 0x7FF or new < 0):
+            vc.state = DECAY
+        vc.hidden = new & 0xFFF
         vc.env = env
 
     def echo(self, echo_in):
         r = self.regs
-        addr = ((r[0x6D] << 8) + (self.echo_idx << 2)) & 0xFFFF
+        addr = ((self.esa << 8) + (self.echo_idx << 2)) & 0xFFFF
         left = sext(self.ram16(addr), 16) >> 1
         right = sext(self.ram16(addr + 2), 16) >> 1
         self.fir = self.fir[1:] + [(left, right)]
@@ -377,14 +394,15 @@ class Dsp:
             for k in range(8):
                 p = (self.fir[k][ch] * sext(r[(k << 4) | 0x0F], 8)) >> 6
                 acc = wrap16(acc + p) if k < 7 else clamp16(acc + p)
-            out.append(acc)
+            out.append(acc & ~1)
         if not self.flg & 0x20:
             for ch in range(2):
-                fb = (out[ch] * sext(r[0x0D], 8)) >> 7
+                fb = wrap16((out[ch] * sext(r[0x0D], 8)) >> 7)
                 w = clamp16(echo_in[ch] + fb) & 0xFFFE
                 a = (addr + 2 * ch) & 0xFFFF
                 self.ram[a] = w & 0xFF
                 self.ram[(a + 1) & 0xFFFF] = w >> 8
+        self.esa = r[0x6D]
         if self.echo_idx == 0:
             self.echo_max = (r[0x7D] & 15) << 9
         self.echo_idx += 1
@@ -598,7 +616,10 @@ def scenarios():
         for n in range(5):
             loop = looped_sample(sc, rng, 0x1000 + 0x100 * n, 2, [0], [10, 11])
             sc.sample_dir(n, 0x1000 + 0x100 * n, loop)
-        up = (0x1E, 0x1F) if fast else (0x1A, 0x1B)
+        # The bent rise at a rate that steps every second sample: near
+        # $600 the value it is judged by alternates between the two
+        # sides, and which increment is taken turns on the sample.
+        up = (0x1D, 0x1E) if fast else (0x1A, 0x1B)
         down = (0x1F, 0x1E, 0x1D) if fast else (0x1C, 0x1D, 0x16)
         sc.voice(0, 0, 0, 0x1000, 0x30, 0x30, gain=0x55)
         sc.voice(0, 1, 1, 0x1000, 0x30, 0x30, gain=0x80 | (2 << 5) | up[0])  # linear up
@@ -614,6 +635,23 @@ def scenarios():
         return sc
 
     out.append(gain("gain: direct, and the four custom modes", 700, True, 200, 350, 500))
+
+    # A voice in decay whose envelope is put *below* its sustain level's
+    # band: decay ends when the top three bits equal the level, so it
+    # never ends here, and the voice falls at the decay rate to nothing.
+    sc = Scenario("adsr: decay with the envelope already below the sustain level", 260)
+    sc.common(mvol=0x40)
+    loop = looped_sample(sc, rng, 0x1000, 2, [0], [11])
+    sc.sample_dir(0, 0x1000, loop)
+    # Level 0 and the slowest decay: the voice is still in decay, near
+    # the top, when its envelope is taken away from under it.
+    sc.voice(0, 0, 0, 0x1000, 0x40, 0x40, adsr1=0x8F | (0 << 4), adsr2=(0 << 5) | 0x00)
+    sc.w(2, 0x4C, 0x01)
+    sc.w(40, 0x07, 0x10)  # direct gain: the envelope is $100
+    sc.w(40, 0x05, 0x0F | (7 << 4))
+    sc.w(60, 0x06, (3 << 5) | 0x12)  # level 3, a slow sustain
+    sc.w(60, 0x05, 0x8F | (5 << 4))  # ADSR again, a faster decay
+    out.append(sc)
     out.append(gain("long gain: the same at slower rates", 3000, False, 900, 1500, 2000))
 
     sc = Scenario("long rates: eight attacks, eight decays and eight sustains, the slowest included", 9000)
@@ -684,6 +722,9 @@ def scenarios():
     sc.w(231, 0x4C, 0x01)
     sc.w(290, 0x5C, 0x00)
     sc.w(291, 0x4C, 0x07)
+    sc.w(330, 0x5C, 0x04)  # key off and key on at one poll, the key off
+    sc.w(330, 0x4C, 0x04)  # lifted before the next: the voice plays
+    sc.w(331, 0x5C, 0x00)
     sc.w(400, 0x6C, 0xA0)  # soft reset
     sc.w(440, 0x6C, 0x20)
     sc.w(441, 0x4C, 0x04)
@@ -727,7 +768,70 @@ def scenarios():
         return sc
 
     out.append(pmod("pitch modulation by the voice before", 450, 250, 350))
+
+    sc = Scenario("pitch modulation leaves a noise voice alone, and a step past the limit", 300)
+    sc.common(mvol=0x40)
+    for n in range(3):
+        loop = looped_sample(sc, rng, 0x1000 + 0x100 * n, 4, [0, 1], [12])
+        sc.sample_dir(n, 0x1000 + 0x100 * n, loop)
+    sc.voice(0, 0, 0, 0x0300, 0x00, 0x00)
+    sc.voice(0, 1, 1, 0x3FFF, 0x40, 0x40)  # twice the fastest when the modulator is high
+    sc.voice(0, 2, 2, 0x2000, 0x40, -0x40, adsr1=0x8F, adsr2=0xE0)
+    sc.w(0, 0x2D, 0x06)
+    sc.w(0, 0x3D, 0x04)  # voice 2 is noise: its BRR position must not be modulated
+    sc.w(0, 0x6C, 0x20 | 0x1D)
+    sc.w(1, 0x4C, 0x07)
+    sc.w(150, 0x3D, 0x00)  # and now it is not, and where it is shows
+    out.append(sc)
     out.append(pmod("long pitch modulation by a slow voice", 1500, 800, 1100))
+
+    # -- stage 5: the echo -------------------------------------------------
+    sc = Scenario("echo: a 512-sample buffer, feedback, two filters, then moved and frozen", 1400)
+    sc.common()
+    loop = looped_sample(sc, rng, 0x1000, 5, [0, 1, 2], [10, 11])
+    sc.sample_dir(0, 0x1000, loop)
+    loop = looped_sample(sc, rng, 0x1100, 3, [0, 1], [11])
+    sc.sample_dir(1, 0x1100, loop)
+    sc.voice(0, 0, 0, 0x0C00, 0x50, 0x30, adsr1=0x8F, adsr2=0xF2)
+    sc.voice(0, 1, 1, 0x1400, 0x30, -0x50)  # heard, and not sent to the echo
+    sc.w(0, 0x6D, 0x40)  # the buffer at $4000
+    sc.w(0, 0x7D, 0x01)  # 512 entries
+    sc.w(0, 0x4D, 0x01)
+    sc.w(0, 0x0D, 0x50)
+    sc.w(0, 0x2C, 0x60)
+    sc.w(0, 0x3C, -0x60)
+    sc.w(0, 0x0F, 0x7F)  # the oldest tap alone
+    sc.w(2, 0x6C, 0x00)  # echo writes on
+    sc.w(3, 0x4C, 0x03)
+    for k, c in enumerate((0xFF, 0x08, 0x17, 0x24, 0x24, 0x17, 0x08, 0xFF)):
+        sc.w(600, (k << 4) | 0x0F, c)  # the low-pass Fullsnes quotes from the manual
+    sc.w(800, 0x6D, 0x60)  # the buffer moved: one sample late
+    sc.w(900, 0x7D, 0x02)  # a longer buffer, taken only at the next lap
+    sc.w(1100, 0x6C, 0x20)  # writes off: the buffer repeats
+    sc.w(1250, 0x5C, 0x03)  # the voices stop; the echo goes on
+    out.append(sc)
+
+    sc = Scenario("echo: a one-entry buffer and a filter that overflows", 400)
+    sc.common()
+    loop = looped_sample(sc, rng, 0x1000, 4, [0, 1, 2, 3], [11, 12])
+    sc.sample_dir(0, 0x1000, loop)
+    sc.voice(0, 0, 0, 0x1000, 0x7F, -0x80)
+    sc.w(0, 0x6D, 0x50)
+    sc.w(0, 0x7D, 0x00)  # four bytes
+    sc.w(0, 0x4D, 0x01)
+    sc.w(0, 0x0D, 0x7F)
+    sc.w(0, 0x2C, 0x7F)
+    sc.w(0, 0x3C, 0x80)
+    for k in range(8):
+        sc.w(0, (k << 4) | 0x0F, 0x7F if k != 3 else 0x80)
+    sc.w(0, 0x6C, 0x00)
+    sc.w(1, 0x4C, 0x01)
+    sc.w(200, 0x0D, 0x80)
+    sc.w(250, 0x6C, 0x20)  # writes off: the one entry stays as it is
+    sc.w(280, 0x6C, 0x00)
+    sc.w(300, 0x7D, 0x0F)  # the longest, from $FF00: it wraps past $FFFF
+    sc.w(300, 0x6D, 0xFF)
+    out.append(sc)
 
     return out
 
