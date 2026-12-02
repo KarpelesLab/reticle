@@ -477,6 +477,10 @@ module n64_core #(
                 .wr_data(s_wr_data_sp), .wr_be(s_wr_be_sp),
                 .rd_valid(r_rd_valid[P_SP]), .rd_data(r_rd_data[P_SP * 18 +: 18]),
                 .rd_last(r_rd_last[P_SP]),
+                // DMEM for the RDP's XBUS: tied off until `n64_rdp` has
+                // the other end, which fetches from RDRAM whatever
+                // XBUS says.
+                .xbus_req(1'b0), .xbus_addr(9'd0), .xbus_ready(), .xbus_data(),
                 .dbg_step(), .dbg_pc(), .dbg_reg(), .dbg_data()
             );
         end else begin : g_no_rsp

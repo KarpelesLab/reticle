@@ -343,6 +343,15 @@ to disagree with, and `cic_seed` is only ever compared with `78` and
   still about two million clocks, and the caches change nothing here:
   the boot code runs from DMEM through the uncached segment, and what
   it waits for is the DMA.
+* **With `n64_rsp` as it is after its timing pass** — its register port
+  registered both ways, a second DMA queued — the same 2 400 000 clocks
+  after a stub of 72 693 give the same answer: 141 instructions, all
+  agreeing, the processor waiting at `0400_0358`. The queue is not what
+  the boot code was waiting on. It runs *from DMEM*, and that package
+  still makes the processor's access to either memory wait for a
+  transfer to end (its README, "the processor reaching a memory during
+  a DMA"), so the fetch of the next instruction stands behind each
+  megabyte. The boot code is written as if a console does not do that.
 * **What skipping idle clocks in the simulator would change: little, as
   far as can be told without it.** The console is not idle while it
   clears memory. The RSP's DMA, `n64_rdram`'s arbiter and `sdram_burst`
@@ -377,9 +386,9 @@ pin — from this directory (the files are the twenty-two
 
 | | used | of the XC7A100T |
 |---|---|---|
-| LUT6 | 33 496 | 63 400 (53%) |
-| flip-flops | 9 006 | 126 800 |
-| CARRY4 | 1 338 | |
+| LUT6 | 33 253 | 63 400 (52%) |
+| flip-flops | 9 191 | 126 800 |
+| CARRY4 | 1 341 | |
 | DSP48E1 | 22 | 240 |
 | block RAM | 7 RAMB36E1 and 25 RAMB18E1 | 135 RAMB36 |
 
@@ -393,6 +402,7 @@ is built, the defaults. How it got there, each measured when that block went in:
 | and `n64_rdp`'s first stage | 31 592 | 8 291 |
 | on the processor after its timing pass | 31 896 | 8 361 |
 | and `n64_rdp`'s second stage, its pixel pipeline and shade | 33 496 | 9 006 |
+| on `n64_rsp` after its timing pass, with its XBUS port tied off | 33 253 | 9 191 |
 
 So the caches are 900 lookup tables here, four RAMB36 and six RAMB18;
 the first stage of the RDP 2 635 and two DSP48E1; and its second 1 600
@@ -421,7 +431,7 @@ Each block mapped alone, on the same part:
 The rest is `n64_core`'s map, the cartridge, the processor's bridge and
 the two clock-enable accumulators. (`sdram_burst` was measured before
 it gained an optional input that this console ties off.) **So the
-console with the first two stages of its RDP is 53% of the part's
+console with the first two stages of its RDP is 52% of the part's
 lookup tables**. `docs/n64.md` §5 put the whole RDP at 20 000 to
 30 000, of which 4 235 are here: 49 000 to 59 000 of 63 400 for the whole if that
 estimate holds, which is a fit on paper at one end of it and not one a
