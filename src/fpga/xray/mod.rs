@@ -149,6 +149,13 @@
 //! whole part, so the bitstream is a whole-part bitstream whatever the
 //! region.
 //!
+//! That default, 48 million edges, was a guard on memory sized to this one
+//! die, and it refused the whole `xc7a100t` (77 017 453 declared), which a
+//! design filling that part has to load. It is [`DEFAULT_MAX_PIPS`] now.
+//! What keeps a small design from paying for a die is the region, and the
+//! command line's flow grows that to fit the design
+//! ([`XrayDatabase::region_to_fit`]) instead of leaving it at the pins.
+//!
 //! What is left is the nodes: a [`Wire`](super::arch::Wire) owns its
 //! name as a `String`, and six million of those are most of what
 //! remains. Interning those too is the next thing worth doing, and it
@@ -369,6 +376,96 @@ impl GridRegion {
     }
 }
 
+/// The default of [`XrayOptions::max_pips`]: 200 million declared edges.
+///
+/// The limit is a guard on memory and never was an index's width: a pip and a
+/// node are numbered in 32 bits, which is four billion of each. It was
+/// 48 million, set from the whole `xc7a50t` (44.3 million declared), and
+/// that refused the whole `xc7a100t`, which declares 77 million and is what a
+/// design filling that part has to load. 200 million is that with room for
+/// a die of twice the size, the `xc7a200t`, which **nothing here has
+/// loaded**: this database copy has no such part, so the figure for it is
+/// twice the 100T's and not a measurement. `docs/fpga-xray.md`, "The whole
+/// die, by default when the design needs it", has what the 100T costs.
+pub const DEFAULT_MAX_PIPS: usize = 200_000_000;
+
+/// The site kinds of a slice, which are the ones a design is given room in:
+/// see [`sites_wanted`].
+pub const ROOMY_KINDS: [&str; 3] = ["carry", "ff", "lut"];
+
+/// The most of a loaded region's slice sites a design is let fill before the
+/// region is grown, as a fraction: three quarters.
+pub const REGION_FILL: (usize, usize) = (3, 4);
+
+/// How many sites of each kind the loaded region should have for a design
+/// that needs `needed` of them, which is what decides whether the region
+/// around the pins is enough ([`XrayDatabase::region_with_room`]).
+///
+/// The design's own count, and for a slice's kinds ([`ROOMY_KINDS`]) that
+/// count over [`REGION_FILL`], rounded up: a region whose lookup tables are
+/// all taken has no slack for the anneal to move a cell into and every wire
+/// near it is wanted, so a design that only just fits places and then does
+/// not route. The other kinds are wanted exactly. A pad, a block RAM or a
+/// clock buffer is a site the design names or needs one of, and asking for a
+/// third more pads than the design has would load the die for a design that
+/// uses every pin of two banks.
+///
+/// Three quarters is a **policy**, and nothing measured picked it over
+/// two thirds or four fifths. It is the figure `xray::pack_lut_pairs`
+/// already takes as "the tables are filling up". A design that needs more
+/// than three quarters of the whole die gets the whole die, and no more can
+/// be had.
+///
+/// `again` is how many loads have already come up short of what this asked
+/// for, and each adds a quarter to every count: the region is sized by an
+/// estimate, and asking for the same number of an estimate that was wrong
+/// need never end.
+pub fn sites_wanted(needed: &[(String, usize)], again: usize) -> Vec<(String, usize)> {
+    needed
+        .iter()
+        .map(|(kind, count)| {
+            let roomy = if ROOMY_KINDS.contains(&kind.as_str()) {
+                (count * REGION_FILL.1).div_ceil(REGION_FILL.0)
+            } else {
+                *count
+            };
+            (kind.clone(), roomy + roomy * again / 4)
+        })
+        .collect()
+}
+
+/// The kinds of `wanted` that `have` has too few of, as (kind, wanted, had),
+/// in `wanted`'s order. `have` is [`RoutingGraph::site_counts`](super::arch::RoutingGraph::site_counts).
+pub fn short_of(
+    wanted: &[(String, usize)],
+    have: &[(String, usize)],
+) -> Vec<(String, usize, usize)> {
+    wanted
+        .iter()
+        .filter_map(|(kind, want)| {
+            let has = have
+                .iter()
+                .find(|(k, _)| k == kind)
+                .map_or(0, |(_, count)| *count);
+            (has < *want).then(|| (kind.clone(), *want, has))
+        })
+        .collect()
+}
+
+/// What [`XrayDatabase::region_to_fit`] says of a region too small for a
+/// design: what to load instead, and the first kind of site it was short of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegionFit {
+    /// The region to load instead, strictly larger.
+    pub region: GridRegion,
+    /// The kind of site there were too few of.
+    pub kind: String,
+    /// How many of them the design is to have: see [`sites_wanted`].
+    pub wanted: usize,
+    /// How many the loaded region had.
+    pub had: usize,
+}
+
 /// How much of the fabric to load.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XrayOptions {
@@ -376,8 +473,9 @@ pub struct XrayOptions {
     /// `None` derives it from the device name and the speed grades the
     /// database is likely to carry.
     pub part: Option<String>,
-    /// Which tiles get wires, pips and bels. `None` is the whole die,
-    /// which for `xc7a50t` will hit [`XrayOptions::max_pips`].
+    /// Which tiles get wires, pips and bels. `None` is the whole die, which
+    /// the default [`XrayOptions::max_pips`] allows for the `xc7a50t` and
+    /// the `xc7a100t`: about 2 and 5 GiB.
     pub region: Option<GridRegion>,
     /// The largest number of graph edges the loader will build before
     /// refusing with [`XrayError::TooLarge`]. It counts first and
@@ -390,9 +488,10 @@ pub struct XrayOptions {
     /// For the whole `xc7a50t` that is 44 304 488 declared and
     /// 30 918 986 kept.
     ///
-    /// The default is set from a measurement and not from a guess: that
-    /// graph is 1386 MiB resident, 2.0 GiB at peak, built in about
-    /// eight seconds. See the module docs.
+    /// That graph is 1386 MiB resident, 2.0 GiB at peak, built in about
+    /// eight seconds (see the module docs), and the default was set just
+    /// past it, which refused the next die up. It is [`DEFAULT_MAX_PIPS`]
+    /// now, which says why.
     pub max_pips: usize,
     /// The IO standard of a buffer whose constraint names none.
     ///
@@ -470,7 +569,12 @@ impl Default for XrayOptions {
             // now that a pip is twenty bytes and its bits are shared. A
             // part that wants more than that is refused with the
             // numbers rather than with a dead machine.
-            max_pips: 48_000_000,
+            //
+            // That was 48 million, set from the `xc7a50t`, and it refused
+            // the whole `xc7a100t` (77 million declared) for no reason an
+            // index has: `PipId` and `NodeId` are 32 bits. See
+            // `DEFAULT_MAX_PIPS`.
+            max_pips: DEFAULT_MAX_PIPS,
             io_standard: "LVCMOS33".to_owned(),
             shift_registers: false,
             regional_clocks: false,
@@ -2251,6 +2355,261 @@ impl XrayDatabase {
             }
         }
         Ok(out)
+    }
+
+    /// The whole die as a region: every position `tilegrid.json` names.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`XrayDatabase::tiles`].
+    pub fn whole_die(&self, files: &dyn FileProvider) -> Result<GridRegion, XrayError> {
+        let tiles = self.tiles_shared(files)?;
+        let x1 = tiles.iter().map(|t| t.grid_x).max().unwrap_or(0);
+        let y1 = tiles.iter().map(|t| t.grid_y).max().unwrap_or(0);
+        Ok(GridRegion::new(0, 0, x1, y1))
+    }
+
+    /// The same region, grown evenly on every side until it holds `wanted`
+    /// sites of each kind, or to the whole die when nothing smaller does.
+    ///
+    /// This is what lets a design larger than its pins' neighbourhood be
+    /// built without a hand-chosen `--region`. The region
+    /// [`XrayDatabase::region_for_pins`] gives is where the loader *looks*,
+    /// and a design that did not fit in it used to stop in placement: "the
+    /// design needs 3462 `carry` site(s) and the part has 3000", of a part
+    /// with 15 850.
+    ///
+    /// `graph` is the fabric loaded over `region`, and is how this knows what
+    /// a tile holds without loading it: tiles with the same site types
+    /// (`tilegrid.json`'s: two `SLICEL`s, or a `SLICEM` and a `SLICEL`)
+    /// declare the same sites, so the most sites of a kind any loaded tile
+    /// has is what each tile like it outside the region is counted as. That
+    /// is an **estimate**, and it errs in both directions: a kind of tile the
+    /// region has none of counts for nothing (so the answer is larger than
+    /// it need be), and a tile at the die's edge whose sites lost their wires
+    /// counts as a whole one (so the answer can be too small). The caller
+    /// loads the answer and counts again, with [`short_of`], and asks again
+    /// for more if it is short; the whole die ends that.
+    ///
+    /// Grown evenly because the pins the region was drawn around are where
+    /// the design's wires have to arrive, and a rectangle around them is the
+    /// shape with the least wire to them. Clamped at the die's edges, so
+    /// pins on one edge grow the region inward.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`XrayDatabase::tiles`].
+    pub fn region_with_room(
+        &self,
+        files: &dyn FileProvider,
+        region: GridRegion,
+        graph: &super::arch::RoutingGraph,
+        wanted: &[(String, usize)],
+    ) -> Result<GridRegion, XrayError> {
+        let die = self.whole_die(files)?;
+        let kinds: Vec<&str> = wanted.iter().map(|(kind, _)| kind.as_str()).collect();
+        let rings = self.site_rings(files, region, graph, &kinds)?;
+        let mut have = vec![0usize; kinds.len()];
+        for (grow, ring) in rings.iter().enumerate() {
+            for (have, ring) in have.iter_mut().zip(ring) {
+                *have += ring;
+            }
+            if have
+                .iter()
+                .zip(wanted)
+                .all(|(have, (_, want))| have >= want)
+            {
+                let grow = u32::try_from(grow).unwrap_or(u32::MAX);
+                return Ok(GridRegion {
+                    x0: region.x0.saturating_sub(grow),
+                    y0: region.y0.saturating_sub(grow),
+                    x1: region.x1.saturating_add(grow).min(die.x1),
+                    y1: region.y1.saturating_add(grow).min(die.y1),
+                });
+            }
+        }
+        Ok(die)
+    }
+
+    /// How many sites of each of `kinds` the die is reckoned to have by how
+    /// far outside `region` their tile is: the first entry is the region's
+    /// own, the next the ring of tiles around it, and so on to the die's
+    /// furthest corner. The estimate [`XrayDatabase::region_with_room`]
+    /// describes, from `graph`, the fabric loaded over `region`.
+    fn site_rings(
+        &self,
+        files: &dyn FileProvider,
+        region: GridRegion,
+        graph: &super::arch::RoutingGraph,
+        kinds: &[&str],
+    ) -> Result<Vec<Vec<usize>>, XrayError> {
+        let shared_tiles = self.tiles_shared(files)?;
+        let tiles: &[XrayTile] = &shared_tiles;
+        // What each loaded tile holds of each kind wanted, then the most any
+        // tile of a type does.
+        let mut per_tile: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        for site in &graph.sites {
+            if let Some(kind) = kinds.iter().position(|k| *k == site.kind) {
+                per_tile
+                    .entry(site.tile)
+                    .or_insert_with(|| vec![0; kinds.len()])[kind] += 1;
+            }
+        }
+        // A tile is told by the site types it holds and not by its own type's
+        // name: a `CLBLL_L` and a `CLBLL_R` are each two `SLICEL`s, and a
+        // region with only one of them still knows what the other holds. By
+        // name, the region around four pins of bank 34 knew some of the CLB
+        // types and was grown to twice the tables it was asked for.
+        fn holds(tile: &XrayTile) -> Vec<&str> {
+            let mut types: Vec<&str> = tile.sites.iter().map(|(_, t)| t.as_str()).collect();
+            types.sort_unstable();
+            types
+        }
+        let mut per_type: HashMap<Vec<&str>, Vec<usize>> = HashMap::new();
+        for tile in tiles {
+            let Some(here) = per_tile.get(&(tile.grid_x, tile.grid_y)) else {
+                continue;
+            };
+            let most = per_type
+                .entry(holds(tile))
+                .or_insert_with(|| vec![0; kinds.len()]);
+            for (most, here) in most.iter_mut().zip(here) {
+                *most = (*most).max(*here);
+            }
+        }
+        // Sites by how far outside the region their tile is, so that the
+        // region grown by `n` holds the first `n + 1` of these summed.
+        let far = |tile: &XrayTile| {
+            let tiles = region
+                .x0
+                .saturating_sub(tile.grid_x)
+                .max(tile.grid_x.saturating_sub(region.x1))
+                .max(region.y0.saturating_sub(tile.grid_y))
+                .max(tile.grid_y.saturating_sub(region.y1));
+            usize::try_from(tiles).unwrap_or(usize::MAX)
+        };
+        let reach = tiles.iter().map(far).max().unwrap_or(0);
+        let mut rings: Vec<Vec<usize>> = vec![vec![0; kinds.len()]; reach + 1];
+        for tile in tiles {
+            if tile.sites.is_empty() {
+                continue;
+            }
+            if let Some(holds) = per_type.get(&holds(tile)) {
+                for (ring, holds) in rings[far(tile)].iter_mut().zip(holds) {
+                    *ring += holds;
+                }
+            }
+        }
+        Ok(rings)
+    }
+
+    /// How many sites of `kind` the whole die is reckoned to have, from the
+    /// fabric loaded over `region`: the estimate of
+    /// [`XrayDatabase::region_with_room`], which is exact for a kind whose
+    /// every sort of tile the region has one of, and never less than what
+    /// `graph` itself has. It is what a refusal for want of sites is read
+    /// beside: 45 `bram36` sites in the region loaded is not the part's 135.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`XrayDatabase::tiles`].
+    pub fn sites_reckoned(
+        &self,
+        files: &dyn FileProvider,
+        region: GridRegion,
+        graph: &super::arch::RoutingGraph,
+        kind: &str,
+    ) -> Result<usize, XrayError> {
+        let rings = self.site_rings(files, region, graph, &[kind])?;
+        let reckoned: usize = rings.iter().map(|ring| ring[0]).sum();
+        let loaded = graph.sites.iter().filter(|s| s.kind == kind).count();
+        Ok(reckoned.max(loaded))
+    }
+
+    /// Whether the fabric loaded over `region` is too small for a design
+    /// that needs `needed` sites of each kind, and if it is, the region to
+    /// load instead and the first kind it was short of.
+    ///
+    /// `None` when the design fits with the room [`sites_wanted`] gives it,
+    /// and when `region` is already the whole die, which is all there is:
+    /// whether the design fits that is the placer's to say. `None` too when
+    /// what it is short of is nowhere else either, as far as the loaded
+    /// fabric tells: a design with two `STARTUPE2`s is short of one in the
+    /// region that holds the die's only one, and loading the die to have
+    /// the placer say so of the same one site would cost 5 GiB for nothing.
+    /// So a kind is grown for only when a tile like one that holds it here
+    /// lies outside the region. That leaves one case as it was: a kind the
+    /// region has **none** of is not looked for further out, and the placer
+    /// refuses the design as it did ("needs 4 `lutram` site(s) and the part
+    /// has 0"), whether or not the rest of the die has them. Otherwise a
+    /// region strictly larger than `region`, so that asking again after each
+    /// load ends at the whole die. `graph` is the fabric loaded over `region`
+    /// and `needed` is the netlist's own count against it
+    /// (`Netlist::kind_counts`); `again` is how many times this has already
+    /// said to load more for this design.
+    ///
+    /// This is the whole decision the command line's flow makes, so that it
+    /// can be tested without placing anything.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`XrayDatabase::tiles`].
+    pub fn region_to_fit(
+        &self,
+        files: &dyn FileProvider,
+        region: GridRegion,
+        graph: &super::arch::RoutingGraph,
+        needed: &[(String, usize)],
+        again: usize,
+    ) -> Result<Option<RegionFit>, XrayError> {
+        let die = self.whole_die(files)?;
+        let region = GridRegion {
+            x0: region.x0.min(die.x1),
+            y0: region.y0.min(die.y1),
+            x1: region.x1.min(die.x1),
+            y1: region.y1.min(die.y1),
+        };
+        if region == die {
+            return Ok(None);
+        }
+        let short = short_of(&sites_wanted(needed, again), &graph.site_counts());
+        if short.is_empty() {
+            return Ok(None);
+        }
+        // Of the kinds it is short of, the ones more of which are to be had.
+        let kinds: Vec<&str> = short.iter().map(|(kind, _, _)| kind.as_str()).collect();
+        let rings = self.site_rings(files, region, graph, &kinds)?;
+        let to_be_had: Vec<&(String, usize, usize)> = short
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| rings.iter().skip(1).any(|ring| ring[*index] > 0))
+            .map(|(_, short)| short)
+            .collect();
+        let Some(first) = to_be_had.first() else {
+            return Ok(None);
+        };
+        let (kind, wanted_of_it, had) = (*first).clone();
+        let wanted: Vec<(String, usize)> = to_be_had
+            .iter()
+            .map(|(kind, want, _)| (kind.clone(), *want))
+            .collect();
+        let mut grown = self.region_with_room(files, region, graph, &wanted)?;
+        // The estimate said what is loaded is enough, and the count says it
+        // is not: an estimate is not trusted to make progress on its own.
+        if grown == region {
+            grown = GridRegion {
+                x0: region.x0.saturating_sub(8),
+                y0: region.y0.saturating_sub(8),
+                x1: region.x1.saturating_add(8).min(die.x1),
+                y1: region.y1.saturating_add(8).min(die.y1),
+            };
+        }
+        Ok(Some(RegionFit {
+            region: grown,
+            kind,
+            wanted: wanted_of_it,
+            had,
+        }))
     }
 
     /// Every tile of `tilegrid.json`, in name order.

@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use reticle::fpga::device::PinKind;
-use reticle::fpga::xray::{SpeedGrade, XrayDatabase, XrayOptions};
+use reticle::fpga::xray::{GridRegion, SpeedGrade, XrayDatabase, XrayOptions};
 use reticle::ir::memfile::FileProvider;
 
 const DEVICE: &str = "xc7a100t-fgg484";
@@ -326,4 +326,293 @@ fn the_pads_fgg484_shares_with_ftg256_are_on_the_same_sites() {
             row.function
         );
     }
+}
+
+/// How many sites of `kind` a graph has.
+fn sites_of(graph: &reticle::fpga::arch::RoutingGraph, kind: &str) -> usize {
+    graph
+        .site_counts()
+        .into_iter()
+        .find(|(k, _)| k == kind)
+        .map_or(0, |(_, n)| n)
+}
+
+/// A design larger than its pins' neighbourhood is given a region that
+/// holds it, and one that fits is left where it was.
+///
+/// The fabric is loaded around the four pins of `testdata/ip/h264_dec_fpga.xdc`
+/// as `reticle fpga` loads it, and asked ([`XrayDatabase::region_to_fit`],
+/// which is the whole of that decision) about designs counted against what it
+/// came with. The answer for the one that does not fit is then loaded, and
+/// its sites counted: the estimate that sized it is not taken on trust.
+///
+/// Before this the flow loaded the pins' neighbourhood and nothing else, and
+/// a design it did not hold stopped in placement ("the design needs 3462
+/// `carry` site(s) and the part has 3000") on a part with five times that.
+///
+/// Would catch: a region not grown for a design it cannot hold, or grown for
+/// one it can; one grown and still too small (a tile type's sites counted
+/// wrong, or the rings summed wrong); one grown to the whole die when a
+/// fraction of it would do; a region that does not keep the pins' own tiles;
+/// the whole die asked to grow, which never ends. Would not catch: the
+/// command line not asking at all, or asking and loading something else —
+/// that is ten lines of `main.rs` that only a build exercises, and the build
+/// that does is `the_whole_decoder_routes_with_no_region_named`, which is
+/// `#[ignore]`d for its hours. Nor a region that holds the sites and cannot
+/// route them: this counts sites, as the placer's own refusal does.
+#[test]
+fn a_design_too_big_for_its_pins_neighbourhood_is_given_the_room() {
+    let Some(root) = chipdb() else { return };
+    let db = XrayDatabase::open(&DiskFiles, &root, DEVICE, &XrayOptions::new()).unwrap();
+    let pins: Vec<String> = ["R4", "T1", "U2", "U3"].map(str::to_owned).to_vec();
+    // Twenty tiles around the pins and not the command line's twelve, which
+    // on this edge of the die hold one kind of CLB only (`CLBLM_R`, 48 of
+    // them): what a tile outside holds is known from one like it inside,
+    // and a region that knows one kind of CLB is grown further than it need
+    // be -- to 2048 tables for 1024 wanted, when this was first run. A
+    // clocked design's region reaches the clock column and has every kind;
+    // this one has them at a twentieth of the tiles.
+    let around = db.region_for_pins(&DiskFiles, &pins, 20).unwrap().unwrap();
+    let die = db.whole_die(&DiskFiles).unwrap();
+    let fabric = db
+        .load(&DiskFiles, &XrayOptions::new().with_region(around))
+        .unwrap();
+    let graph = fabric.arch.build_graph();
+    let (luts, carries) = (sites_of(&graph, "lut"), sites_of(&graph, "carry"));
+    eprintln!(
+        "around the pins: {around:?} of {die:?}, {} tile(s), {luts} lut and {carries} carry site(s)",
+        fabric.stats.tiles_loaded
+    );
+    eprintln!("its sites: {:?}", graph.site_counts());
+    assert!(luts > 100 && carries > 25, "{luts} {carries}");
+    let fit = |needed: &[(&str, usize)]| {
+        let needed: Vec<(String, usize)> =
+            needed.iter().map(|(k, n)| ((*k).to_owned(), *n)).collect();
+        db.region_to_fit(&DiskFiles, around, &graph, &needed, 0)
+            .unwrap()
+    };
+
+    // Three quarters of the tables is a design that fits, and one more is not.
+    assert_eq!(fit(&[("lut", luts * 3 / 4)]), None);
+    assert!(fit(&[("lut", luts * 3 / 4 + 1)]).is_some());
+    // A kind that is not a slice's is wanted as counted, and no more.
+    let pads = sites_of(&graph, "pad").max(sites_of(&graph, "io"));
+    for kind in ["pad", "io"] {
+        if sites_of(&graph, kind) > 0 {
+            assert_eq!(fit(&[(kind, pads)]), None, "{kind}");
+        }
+    }
+
+    // The design that stopped in placement: one carry site more than there
+    // is, and twice the tables.
+    let needed = [("carry", carries + 1), ("lut", luts * 2)];
+    let fitted = fit(&needed).expect("the region is too small");
+    let (grown, kind, want, had) = (fitted.region, fitted.kind, fitted.wanted, fitted.had);
+    assert_eq!(
+        (kind.as_str(), want, had),
+        ("carry", ((carries + 1) * 4).div_ceil(3), carries)
+    );
+    // It keeps what it had, and is not the whole die.
+    assert!(
+        grown.x0 <= around.x0 && grown.y0 <= around.y0,
+        "{grown:?} from {around:?}"
+    );
+    assert!(
+        grown.x1 >= around.x1.min(die.x1) && grown.y1 >= around.y1.min(die.y1),
+        "{grown:?} from {around:?}"
+    );
+    assert!(grown.area() < die.area() / 2, "{grown:?} of {die:?}");
+
+    // Loaded, it holds what was wanted, counted and not estimated; and not
+    // so much more that it was sized by something else.
+    let larger = db
+        .load(&DiskFiles, &XrayOptions::new().with_region(grown))
+        .unwrap();
+    let larger_graph = larger.arch.build_graph();
+    let (more_luts, more_carries) = (
+        sites_of(&larger_graph, "lut"),
+        sites_of(&larger_graph, "carry"),
+    );
+    eprintln!(
+        "grown: {grown:?}, {} tile(s), {more_luts} lut and {more_carries} carry site(s)",
+        larger.stats.tiles_loaded
+    );
+    let wanted_luts = (luts * 2 * 4).div_ceil(3);
+    assert!(more_luts >= wanted_luts, "{more_luts} of {wanted_luts}");
+    assert!(more_carries >= want, "{more_carries} of {want}");
+    // And it is the least growth that does: one ring of tiles fewer, loaded
+    // and counted, is short of something.
+    let rings = around.x0 - grown.x0;
+    assert!(rings > 1 && around.y0 - grown.y0 == rings, "{grown:?}");
+    let less = GridRegion::new(
+        around.x0 - (rings - 1),
+        around.y0 - (rings - 1),
+        (around.x1 + rings - 1).min(die.x1),
+        (around.y1 + rings - 1).min(die.y1),
+    );
+    let smaller = db
+        .load(&DiskFiles, &XrayOptions::new().with_region(less))
+        .unwrap()
+        .arch
+        .build_graph();
+    let (fewer_luts, fewer_carries) = (sites_of(&smaller, "lut"), sites_of(&smaller, "carry"));
+    eprintln!("one ring fewer: {less:?}, {fewer_luts} lut and {fewer_carries} carry site(s)");
+    assert!(
+        fewer_luts < wanted_luts || fewer_carries < want,
+        "{less:?} would have done: {fewer_luts} of {wanted_luts}, {fewer_carries} of {want}"
+    );
+    // So the same design asked of the region it was given fits.
+    let needed: Vec<(String, usize)> = needed.iter().map(|(k, n)| ((*k).to_owned(), *n)).collect();
+    assert_eq!(
+        db.region_to_fit(&DiskFiles, grown, &larger_graph, &needed, 0)
+            .unwrap(),
+        None
+    );
+
+    // Block RAM is counted as the tables are, and wanted as counted: the
+    // build this case is ("the design needs 72 bram36 site(s) and the part
+    // has 45", of a part with 135) was refused by a region and not by a part.
+    let rams = sites_of(&graph, "bram36");
+    assert!(rams > 0 && rams < 72, "{rams}");
+    let fitted = fit(&[("bram36", 72)]).expect("too few block RAMs");
+    let (roomy, kind, want, had) = (fitted.region, fitted.kind, fitted.wanted, fitted.had);
+    assert_eq!((kind.as_str(), want, had), ("bram36", 72, rams));
+    assert!(roomy.area() < die.area(), "{roomy:?}");
+    let with_rams = db
+        .load(&DiskFiles, &XrayOptions::new().with_region(roomy))
+        .unwrap()
+        .arch
+        .build_graph();
+    eprintln!(
+        "for 72 block RAMs: {roomy:?}, {} `bram36` site(s)",
+        sites_of(&with_rams, "bram36")
+    );
+    assert!(sites_of(&with_rams, "bram36") >= 72);
+    // And what the part has of them is known from the region: 135.
+    assert_eq!(
+        db.sites_reckoned(&DiskFiles, around, &graph, "bram36")
+            .unwrap(),
+        135
+    );
+    // A kind the region has none of is not looked for: the placer says so.
+    assert_eq!(fit(&[("no such kind", 3)]), None);
+
+    // More than the part has is the whole die, and the whole die is not
+    // asked for more: whether a design fits that is the placer's to say.
+    let all = fit(&[("lut", 10_000_000)]).expect("the region is too small");
+    assert_eq!(all.region, die);
+    assert_eq!(
+        db.region_to_fit(
+            &DiskFiles,
+            die,
+            &graph,
+            &[("lut".to_owned(), 10_000_000)],
+            0
+        )
+        .unwrap(),
+        None
+    );
+}
+
+/// The whole XC7A100T loads with the options nobody changed, and what its
+/// graph costs is printed: the figures `docs/fpga-xray.md` quotes.
+///
+/// `#[ignore]`d for the 5 GiB it allocates.
+///
+/// Would catch the default limit refusing the die again (it was 48 million
+/// edges, and this is 77 million), and a graph whose pips or nodes no longer
+/// number what the die has. Would not catch a graph that is wrong and the
+/// same size.
+#[test]
+#[ignore = "allocates about 5 GiB; run it with --ignored"]
+fn the_whole_xc7a100t_loads_under_the_default_limit() {
+    let Some(root) = chipdb() else { return };
+    let db = XrayDatabase::open(&DiskFiles, &root, DEVICE, &XrayOptions::new()).unwrap();
+    let fabric = db.load(&DiskFiles, &XrayOptions::new()).unwrap();
+    assert_eq!(fabric.stats.tiles_loaded, 30_932);
+    let graph = fabric.arch.build_graph();
+    eprintln!(
+        "whole XC7A100T: {} node(s), {} pip(s) ({} declared edge(s) dropped at the grid's edge), \
+         {} site(s), {} distinct bit pattern(s), {} MiB in the graph",
+        graph.nodes.len(),
+        graph.pips.len(),
+        graph.dangling,
+        graph.sites.len(),
+        graph.bit_patterns(),
+        graph.heap_bytes() / (1024 * 1024),
+    );
+    for (kind, count) in graph.site_counts() {
+        eprintln!("  {count:>7} `{kind}`");
+    }
+    assert!(graph.pips.len() > 50_000_000, "{}", graph.pips.len());
+    assert!(graph.nodes.len() > 8_000_000, "{}", graph.nodes.len());
+    assert_eq!(sites_of(&graph, "lut"), 63_400);
+}
+
+/// `h264_dec`, 42 000 lookup tables of the part's 63 400, built with no
+/// `--region` and no `--max-pips`: the flow finds that the pins'
+/// neighbourhood is too small, loads what the design wants, and the
+/// bitstream it writes decodes back whole.
+///
+/// `#[ignore]`d for what it costs: hours, and about 12 GiB. It asserts
+/// nothing about how long.
+///
+/// Would catch: the command line not growing the region (the build then
+/// stops in placement, as it did), the loader refusing the size it grew to,
+/// a signal left unrouted, a set bit the database cannot name, and an arc
+/// lit that the router did not choose. Would not catch a design that
+/// routes and does not meet its clock: this one does not, and that is not
+/// asserted either way.
+#[test]
+#[ignore = "places and routes two thirds of an XC7A100T: hours, and about 12 GiB"]
+fn the_whole_decoder_routes_with_no_region_named() {
+    let Some(root) = chipdb() else { return };
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("whole_decoder");
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    let mut sources = vec![
+        here.join("testdata/ip/h264_dec_fpga.v"),
+        here.join("ip/memory/sdram_burst/rtl/frame_addr.v"),
+    ];
+    for dir in ["h264_parse", "h264_inter", "h264_recon", "h264_dec"] {
+        let mut files: Vec<_> = std::fs::read_dir(here.join("ip/video").join(dir).join("rtl"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "v"))
+            .collect();
+        files.sort();
+        sources.extend(files);
+    }
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_reticle"))
+        .args(["fpga", "--device", DEVICE, "--chipdb", &root])
+        .args(["--top", "h264_dec_fpga", "--speed-grade", "2"])
+        .args(["--timing-driven", "--timing"])
+        .arg("--constraints")
+        .arg(here.join("testdata/ip/h264_dec_fpga.xdc"))
+        .arg("--output-dir")
+        .arg(&out)
+        .arg("--bitstream")
+        .arg(out.join("dec.bit"))
+        .args(&sources)
+        .output()
+        .expect("the reticle binary runs");
+    let log = format!("{}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    eprintln!("{log}");
+    assert!(run.status.success(), "{log}");
+    for said in [
+        "site(s) and the design wants",
+        " 0 bit(s) unexplained, 0 tile(s) with no segbits file",
+        "the interconnect arcs those bits select are exactly the ones the router chose",
+    ] {
+        assert!(log.contains(said), "nothing said `{said}`");
+    }
+    // Every signal with a reader, routed: `N of N`.
+    let routed = log
+        .lines()
+        .find_map(|line| line.strip_suffix(" signal(s) with a reader routed"))
+        .and_then(|line| line.strip_prefix("note: "))
+        .expect("the count of routed signals");
+    let (done, of) = routed.split_once(" of ").unwrap();
+    assert_eq!(done, of, "{routed}");
 }

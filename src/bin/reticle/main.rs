@@ -426,9 +426,12 @@ GW2A, Lattice ECP5 and iCE40):
                      each slice flip-flop and RAMB18E1 bit reads back.
   --region <box>     7 series: which tiles of the fabric to load, as
                      x0,y0,x1,y1 in the database's grid coordinates. The
-                     default is a box around the constrained pins.
+                     default is a box around the constrained pins, grown
+                     until the design fills at most three quarters of its
+                     slices, up to the whole die. A box given here is
+                     taken as it is and never grown.
   --max-pips <n>     7 series: the most interconnect pips the loader will
-                     build before refusing (default 48000000). The whole
+                     build before refusing (default 200000000). The whole
                      XC7A50T die is 44 million, about 2 GiB at peak; the
                      whole XC7A100T is 77 million.
 
@@ -4519,78 +4522,173 @@ fn write_xc7_bitstream(
         }
     }
 
-    let fabric = db.load(&files, &options).map_err(|e| e.to_string())?;
-    laps.lap("load the fabric");
+    // The region is where the loader looks, and a design may be larger than
+    // its pins' neighbourhood: so the fabric is loaded, the design is counted
+    // against the sites that came with it, and a region too small for it is
+    // grown and loaded again, up to the whole die. A `--region` on the command
+    // line is taken as given. See `xray::sites_wanted`.
+    let region_given = args.option("region").is_some();
+    let mapped = design;
+    let mut loads = 0usize;
+    let (fabric, graph, design, netlist, packing, delays) = loop {
+        loads += 1;
+        let fabric = db.load(&files, &options).map_err(|e| e.to_string())?;
+        laps.lap("load the fabric");
 
-    // Refuse before writing anything if the database is for another die.
-    if let Some(idcode) = device.idcode {
-        fabric.check_idcode(idcode).map_err(|e| e.to_string())?;
-    }
+        // Refuse before writing anything if the database is for another die.
+        if let Some(idcode) = device.idcode {
+            fabric.check_idcode(idcode).map_err(|e| e.to_string())?;
+        }
 
-    // A `CARRY4`'s propagate inputs are the outputs of the lookup tables
-    // beside it, so the mapped netlist is first given a lookup table for
-    // every propagate bit that has none. See `xray::legalise_carries`.
-    let mut design = design.clone();
-    // With Vivado's synthesis, a constant generate is tied on the lane's
-    // bypass input as Vivado ties it, and where that input is the carry in's,
-    // goes on its propagate's own table where that table has room.
-    let vivado_synthesis = !synthesis_legacy(args).map_err(|e| e.to_string())?;
-    let carry_options = reticle::fpga::xray::CarryOptions {
-        generates_on_their_tables: vivado_synthesis,
-        generates_on_the_bypass: vivado_synthesis,
-        buffers_on_a6: vivado_synthesis,
+        // A `CARRY4`'s propagate inputs are the outputs of the lookup tables
+        // beside it, so the mapped netlist is first given a lookup table for
+        // every propagate bit that has none. See `xray::legalise_carries`.
+        let mut design = mapped.clone();
+        // With Vivado's synthesis, a constant generate is tied on the lane's
+        // bypass input as Vivado ties it, and where that input is the carry in's,
+        // goes on its propagate's own table where that table has room.
+        let vivado_synthesis = !synthesis_legacy(args).map_err(|e| e.to_string())?;
+        let carry_options = reticle::fpga::xray::CarryOptions {
+            generates_on_their_tables: vivado_synthesis,
+            generates_on_the_bypass: vivado_synthesis,
+            buffers_on_a6: vivado_synthesis,
+        };
+        let packing =
+            reticle::fpga::xray::legalise_carries_with(&mut design, top, device, &carry_options)?;
+        laps.lap("legalise the carries");
+        let graph = fabric.arch.build_graph();
+        laps.lap("build the graph");
+        // Two functions of five inputs or fewer between them share a lookup
+        // table, as `--pair-tables` says: by default only two that share two
+        // inputs or more, and under the fitted model only while the tables would
+        // fill more than three quarters of the sites. See `xray::pack_lut_pairs`.
+        let lut_sites = graph
+            .site_counts()
+            .into_iter()
+            .find(|(kind, _)| kind == "lut")
+            .map_or(0, |(_, n)| n);
+        let pairing = reticle::fpga::xray::pack_lut_pairs(
+            &mut design,
+            top,
+            device,
+            &pair_options(
+                args,
+                lut_sites,
+                delay_model(args).map_err(|e| e.to_string())?,
+            )?,
+        )?;
+        laps.lap("pair the lookup tables");
+        // An input delay's controller in every clock region its delays are in, as
+        // Vivado replicates it, and none where there are none. See `xray::idelay`.
+        let delays =
+            reticle::fpga::xray::io_delay_controllers(&mut design, top, device, &fabric, &graph)?;
+        // And a `DCIRESET` nothing reads, which Vivado takes away.
+        let dci_resets = reticle::fpga::xray::unread_dci_resets(&mut design.modules[top])?;
+
+        let mut netlist =
+            Netlist::build(&design, top, device, &graph).map_err(|e| e.to_string())?;
+        // A block RAM's write enables and register clocks reach the site's pins
+        // as Vivado wires them: see `XrayFabric::spread_block_ram_pins`.
+        fabric.spread_block_ram_pins(&design, top, &mut netlist);
+        laps.lap("build the netlist");
+
+        // Does the design fit what was loaded, with room to route in?
+        if !region_given && let Some(loaded) = options.region {
+            // The tables are counted as if no two shared a site. How many
+            // pair depends on how full the loaded region is (`pair_options`),
+            // so a count taken after pairing moves with each load: the whole
+            // H.264 decoder's 49 426 tables were 44 848 sites in the second
+            // region loaded for it and 47 550 in the whole die, and it took
+            // three loads to reach the die that this count asks for at once.
+            let mut needed = netlist.kind_counts();
+            for (kind, count) in &mut needed {
+                if kind == "lut" {
+                    *count += pairing.pairs;
+                }
+            }
+            let fit = db
+                .region_to_fit(&files, loaded, &graph, &needed, loads - 1)
+                .map_err(|e| e.to_string())?;
+            if let Some(fit) = fit {
+                let (mut grown, kind, want, has) = (fit.region, fit.kind, fit.wanted, fit.had);
+                // And the clock row of every clock region it now reaches.
+                if needs_global_buffer(mapped, top, device) {
+                    grown = db
+                        .region_with_clock_rows(&files, grown)
+                        .map_err(|e| e.to_string())?;
+                }
+                let whole = db.whole_die(&files).map_err(|e| e.to_string())?;
+                eprintln!(
+                    "note: the fabric loaded around the pins ({},{} to {},{}) has {has} `{kind}` \
+                     site(s) and the design wants {want}, which is its own and room to route; \
+                     loading {},{} to {},{}{}",
+                    loaded.x0,
+                    loaded.y0,
+                    loaded.x1,
+                    loaded.y1,
+                    grown.x0,
+                    grown.y0,
+                    grown.x1,
+                    grown.y1,
+                    if grown == whole {
+                        ", the whole die"
+                    } else {
+                        ""
+                    }
+                );
+                options.region = Some(grown);
+                continue;
+            }
+        }
+
+        // Said now rather than with the rest: a design that then does not fit
+        // stops in placement, and how many sites the pairing saved is what
+        // that refusal should be read beside.
+        eprint!("{}", pairing.to_text());
+        if dci_resets > 0 {
+            eprintln!("note: a `DCIRESET` whose `LOCKED` nothing reads was taken away");
+        }
+        if delays.replicated + delays.removed + delays.unread > 0 {
+            eprintln!(
+                "note: input delays: {} controller(s) replicated, {} taken away for want of a \
+                 delay, {} delay(s) nothing reads taken away",
+                delays.replicated, delays.removed, delays.unread
+            );
+        }
+        break (fabric, graph, design, netlist, packing, delays);
     };
-    let packing =
-        reticle::fpga::xray::legalise_carries_with(&mut design, top, device, &carry_options)?;
-    laps.lap("legalise the carries");
-    let graph = fabric.arch.build_graph();
-    laps.lap("build the graph");
-    // Two functions of five inputs or fewer between them share a lookup
-    // table, as `--pair-tables` says: by default only two that share two
-    // inputs or more, and under the fitted model only while the tables would
-    // fill more than three quarters of the sites. See `xray::pack_lut_pairs`.
-    let lut_sites = graph
-        .site_counts()
-        .into_iter()
-        .find(|(kind, _)| kind == "lut")
-        .map_or(0, |(_, n)| n);
-    let pairing = reticle::fpga::xray::pack_lut_pairs(
-        &mut design,
-        top,
-        device,
-        &pair_options(
-            args,
-            lut_sites,
-            delay_model(args).map_err(|e| e.to_string())?,
-        )?,
-    )?;
-    laps.lap("pair the lookup tables");
-    // Said now rather than with the rest: a design that then does not fit
-    // stops in placement, and how many sites the pairing saved is what
-    // that refusal should be read beside.
-    eprint!("{}", pairing.to_text());
-    // An input delay's controller in every clock region its delays are in, as
-    // Vivado replicates it, and none where there are none. See `xray::idelay`.
-    let delays =
-        reticle::fpga::xray::io_delay_controllers(&mut design, top, device, &fabric, &graph)?;
-    // And a `DCIRESET` nothing reads, which Vivado takes away.
-    if reticle::fpga::xray::unread_dci_resets(&mut design.modules[top])? > 0 {
-        eprintln!("note: a `DCIRESET` whose `LOCKED` nothing reads was taken away");
-    }
-    if delays.replicated + delays.removed + delays.unread > 0 {
-        eprintln!(
-            "note: input delays: {} controller(s) replicated, {} taken away for want of a delay, \
-             {} delay(s) nothing reads taken away",
-            delays.replicated, delays.removed, delays.unread
-        );
-    }
+    // A refusal for want of sites says what was loaded and what the part has:
+    // "the part has 45" was said of a region holding 45 of the part's 135
+    // block RAMs, and read as the part's.
+    let loaded_region = options.region;
+    let no_sites = |error: &reticle::fpga::place::PlaceError| -> String {
+        if let reticle::fpga::place::PlaceError::NoSites {
+            kind,
+            needed,
+            available,
+        } = error
+            && let Some(region) = loaded_region
+            && let Ok(reckoned) = db.sites_reckoned(&files, region, &graph, kind)
+            && reckoned > *available
+        {
+            return format!(
+                "the design needs {needed} `{kind}` site(s) and the loaded region ({},{} to \
+                 {},{}) has {available} of the part's {reckoned}{}",
+                region.x0,
+                region.y0,
+                region.x1,
+                region.y1,
+                if region_given {
+                    "; a `--region` is taken as it is given, so widen it or leave it out"
+                } else {
+                    ""
+                }
+            );
+        }
+        error.to_string()
+    };
     let design = &design;
-
-    let mut netlist = Netlist::build(design, top, device, &graph).map_err(|e| e.to_string())?;
-    // A block RAM's write enables and register clocks reach the site's pins
-    // as Vivado wires them: see `XrayFabric::spread_block_ram_pins`.
-    fabric.spread_block_ram_pins(design, top, &mut netlist);
-    laps.lap("build the netlist");
+    let mut netlist = netlist;
     check_driverless(&netlist)?;
     reticle::fpga::xray::check_regional_wiring(&netlist)?;
     reticle::fpga::xray::check_serdes_wiring(&netlist)?;
@@ -4798,7 +4896,7 @@ fn write_xc7_bitstream(
             None => {
                 let (placement, report, kept) =
                     place_keeping_rules(&netlist, &fabric.arch, &graph, constraints, &options)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| no_sites(&e))?;
                 rules = kept;
                 (placement, report)
             }

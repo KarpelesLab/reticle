@@ -756,3 +756,61 @@ fn a_pips_delay_is_its_slow_corners_maximum() {
     );
     assert!(parse::pip_delays(&Json::parse("{}").unwrap(), "x.json").is_err());
 }
+
+/// What the loaded region is asked to hold: a slice's kinds over three
+/// quarters, everything else as counted. The first figures are the build
+/// this exists for, a core of 12 560 table sites against a region of 11 200.
+///
+/// Would catch the room given to a kind that should have none (a pad, a
+/// block RAM), a count rounded down, and the default limit going back under
+/// the whole XC7A100T's 77 million edges. Would not catch three quarters
+/// being the wrong fraction, which is a policy nothing measured.
+#[test]
+fn a_slices_kinds_are_wanted_with_room_and_the_rest_as_counted() {
+    let needed = vec![
+        ("bram".to_owned(), 27),
+        ("carry".to_owned(), 3462),
+        ("lut".to_owned(), 12_560),
+        ("pad".to_owned(), 4),
+    ];
+    let wanted = sites_wanted(&needed, 0);
+    assert_eq!(
+        wanted,
+        vec![
+            ("bram".to_owned(), 27),
+            ("carry".to_owned(), 4616),
+            ("lut".to_owned(), 16_747),
+            ("pad".to_owned(), 4),
+        ]
+    );
+    // Rounded up: a hundred tables want 134 sites and not 133.
+    assert_eq!(sites_wanted(&[("lut".to_owned(), 100)], 0)[0].1, 134);
+    // Each load that came up short asks for a quarter more of everything.
+    assert_eq!(sites_wanted(&needed, 2)[0].1, 40);
+    assert_eq!(sites_wanted(&needed, 2)[2].1, 25_120);
+
+    // The region that build loaded: enough carry sites for the design and
+    // not for the room, too few tables for either, and no block RAM at all.
+    let have = vec![
+        ("carry".to_owned(), 3000),
+        ("lut".to_owned(), 11_200),
+        ("pad".to_owned(), 50),
+    ];
+    assert_eq!(
+        short_of(&wanted, &have),
+        vec![
+            ("bram".to_owned(), 27, 0),
+            ("carry".to_owned(), 4616, 3000),
+            ("lut".to_owned(), 16_747, 11_200),
+        ]
+    );
+    assert!(short_of(&sites_wanted(&[("lut".to_owned(), 8400)], 0), &have).is_empty());
+    assert_eq!(
+        short_of(&sites_wanted(&[("lut".to_owned(), 8401)], 0), &have).len(),
+        1
+    );
+
+    // And the limit that refused the whole XC7A100T is past it now.
+    assert!(XrayOptions::new().max_pips > 77_000_000);
+    assert_eq!(XrayOptions::new().max_pips, DEFAULT_MAX_PIPS);
+}

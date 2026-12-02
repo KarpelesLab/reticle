@@ -15,7 +15,10 @@
 # internal nets and not in husky.rcf. `husky_plus.rcf` adds what only the
 # Plus's build needs, in this part's grid coordinates. The region is the
 # XC7A100T's whole grid, 147 by 208 tiles, which declares 77 million pips,
-# past the loader's default limit of 48 million; hence `--max-pips`.
+# past what the loader's default limit was when this was written, 48
+# million; hence `--max-pips`. The default is 200 million since 2026-12-02
+# and the option changes nothing now; it stays because the builds measured
+# on the board were made by this line.
 #
 # `--timing` prints how long each stage took and every routing pass as it
 # finishes: the build takes most of an hour, and without it the log says

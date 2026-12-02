@@ -1762,6 +1762,12 @@ needs `--max-pips 70000000`: pins on both sides of the die make the loaded
 region the whole die, 61.6 million pips, past the default limit, which is
 the die's property and not the package's.
 
+*Corrected 2 December 2026.* That was so while the default limit was
+48 million; it is 200 million now and the option is not needed. See "The
+whole die, when the design needs it". The six-bank build has not been made
+again without the option: what was run is the whole die loaded under the
+new default by another design.
+
 **Speed grade.** The device declares grade 2, the grade on the board, as
 the FTG256 XC7A100T declares the Husky Plus's 3. `--speed-grade 1`, `2`,
 `2L` and `3` were each given to the same build, and each was taken: the
@@ -1892,6 +1898,100 @@ whole-part bitstream however small the region.
 six million of those are most of the 1386 MiB that remains. Interning
 those the same way is the obvious next step and was not needed to route
 the milestone.
+
+### The whole die, when the design needs it (2026-12-02)
+
+Two statements above stopped being true of this flow, and are left as they
+were written. "The default limit is now set from the measurement above"
+set it at 48 million edges, just past the whole `xc7a50t`. And "`reticle
+fpga` picks the region from the pins the constraints name ... because
+that is where the design has to be" was right about the pins and wrong
+about the design, which may be far larger than its pins' neighbourhood.
+
+**What that cost.** A core of 12 560 table sites met a region of 11 200
+and stopped in placement. The H.264 decoder behind four pins stopped at
+"the design needs 3462 `carry` site(s) and the part has 3000", on a part
+with 15 850. Another design was told "needs 72 `bram36` site(s) and the
+part has 45" of a part with 135: the sentence said *part* and meant
+*region*. Each was then built with a hand-chosen `--region` and a
+`--max-pips` to go with it.
+
+**What the limit was.** Not an index's width: `PipId` and `NodeId` are 32
+bits. `XrayOptions::max_pips` is a guard on memory, checked by counting
+before anything is allocated, and its default was sized to one die.
+Measured on the XC7A100T (FGG484) with a 24-bit counter on four pins, on
+a machine whose load average was near 100, so the seconds are processor
+time and the instruction counts are the steadier figure:
+
+| | the region around the pins | the whole die (`--region 0,0,400,400`) |
+|---|---|---|
+| tiles loaded, of 30 932 | 4 824 | 30 932 |
+| edges declared (what the limit counts) | | 77 017 453, refused at 48 000 000 |
+| wires / pips / bels | 1.93 M / 10.6 M / 61 514 | 11.48 M / 78.4 M / 391 726 |
+| peak resident | 1.01 GB | 5.17 GB |
+| processor time, whole build | 3.1 s | 11.1 s |
+| instructions retired | 40.8 G | 149.5 G |
+
+So the whole XC7A100T costs about 4 GB and 8 s over a small region,
+before a design is placed in it. That is nothing to a design that fills
+the part and too much for a blinker, which is what the region is for.
+The limit is now 200 million (`xray::DEFAULT_MAX_PIPS`), which is the
+100T with room for a die twice its size. **No XC7A200T has been loaded**:
+this copy of the database has none and `xc7.dev` declares none, so that
+the limit admits one is arithmetic and not a measurement.
+
+**The region grows to fit the design** (`XrayDatabase::region_to_fit`).
+The flow loads the fabric around the pins as before, builds the netlist,
+and counts the design against the sites that came with it, kind by kind:
+lookup tables, flip-flops, carry chains, block RAM, DSP blocks,
+distributed RAM, buffers. Where it is short, the region is grown evenly
+on every side until it is not, and loaded again. The kinds of a slice
+(`lut`, `ff`, `carry`) are wanted at four thirds of the design's count,
+so that the design fills at most three quarters of what is loaded; every
+other kind is wanted as counted. A design that wants more than three
+quarters of the die gets the die. `--region` is taken as given and never
+grown.
+
+- *Three quarters is a policy.* Nothing measured chose it over two
+  thirds; it is the figure `pack_lut_pairs` already treats as "filling
+  up".
+- *Tables are counted before pairing.* How many pair depends on how full
+  the region is, so the count after pairing moved with each load: the
+  decoder's 49 426 tables were 44 848 sites in the second region loaded
+  for it and 47 550 in the whole die, and it took three loads to get
+  there. Counted unpaired, it is one.
+- *How much to grow is an estimate; whether it was enough is counted.*
+  What a tile outside the region holds is taken from a loaded tile with
+  the same site types. A sort of tile the region has none of counts for
+  nothing, so a small region can be grown too far: twelve tiles around
+  four pins of bank 34 hold one kind of CLB, and were grown to 2 048
+  tables for 1 024 wanted. After the second load the sites are counted
+  again, and a region still short is grown again.
+- *A kind is grown for only if more of it lies outside.* A design with
+  two `STARTUPE2`s is short in the region that holds the die's only one,
+  and loading the die to say so would cost 5 GB. And a kind the region
+  has **none** of is not looked for further out; the placer refuses, as
+  before. That is a gap: a region with no `SLICEM` in it would still
+  refuse a distributed RAM.
+- *The refusal says which.* When the sites loaded are fewer than the
+  part's, it reads "the loaded region (x,y to x,y) has 45 of the part's
+  135". The part's figure is the same estimate, exact when the region
+  has one of every sort of tile that holds the kind.
+
+**The whole 100T as a graph**, printed by
+`tests/fpga_xray_fgg484.rs::the_whole_xc7a100t_loads_under_the_default_limit`
+(`#[ignore]`d): 11 356 049 nodes, 54 568 878 pips kept of the 77.0 million
+declared (23 341 212 fall off the grid's edge), 391 726 sites, 10 183
+distinct bit patterns, and `RoutingGraph::heap_bytes` of 2 890 MiB. Its
+sites: 63 400 `lut`, 126 800 `ff`, 15 850 `carry`, 135 `bram36`, 270
+`bram`, 240 `dsp`, 4 750 of each distributed RAM shape, 300 `io`, 32 `gb`,
+6 `pll`, 6 `mmcm`.
+
+**What was not done.** The graph is no leaner than it was: a `Wire` still
+owns its name as a `String`, eleven million of them now, and the graph is
+2.9 GB of a 5.2 GB peak. What interning the names would save was not
+measured. Nothing here needed it on a machine with 128 GB, and the cost is
+paid only by a design large enough to ask for the die.
 
 ## Where Reticle's model fitted, and where it did not
 
