@@ -404,7 +404,8 @@ def fp_exact(bits):
 def fp_round(f, sign, exp, sig, sticky, rm):
     """Rounds sig * 2**exp, plus something below its last bit when
     `sticky`, to the format. `tiny` is "smaller than the smallest normal
-    number, before rounding"."""
+    number, before rounding" — measured: judged after rounding, two of
+    n64-systemtest's `COP1: DIV.S` cases fail on the executor."""
     emin = 1 - f.bias
     top = exp + sig.bit_length() - 1
     tiny = top < emin
@@ -2780,6 +2781,40 @@ def fp_values(rng, f):
     return rng.below(2) << (f.e + f.m) | e << f.m | low
 
 
+def fp_tie(rng, f):
+    """An operation and operands whose exact result is halfway between
+    two neighbours — where the four rounding modes part, and where
+    random operands almost never land. Returns (function, a, b)."""
+    top = f.e + f.m
+    frac = rng.next() & ((1 << f.m) - 1)
+    e = f.bias + rng.below(9) - 4
+    sign = rng.below(2) << top
+    k = rng.below(4)
+    if k == 0:
+        # A sum or difference with exactly half a unit in the last place,
+        # or three quarters of one for comparison.
+        vb = (rng.below(2) << top | (e - f.m - 1) << f.m
+              | rng.pick([0, 0, 1 << (f.m - 1)]))
+        return rng.pick([0, 1]), sign | e << f.m | frac, vb
+    if k == 1:
+        # An integer and a half, to be made an integer.
+        n = rng.below(20)
+        frac = frac >> (f.m - n) << (f.m - n) | 1 << (f.m - n - 1)
+        fn = rng.pick([8, 9, 10, 11, 12, 13, 14, 15, 36, 37])
+        return fn, sign | (f.bias + n) << f.m | frac, 0
+    if k == 2 and f is DOUBLE:
+        # A double halfway between two singles.
+        return 32, sign | e << f.m | frac >> 29 << 29 | 1 << 28, 0
+
+    # A product of two odd integers that is one bit too long.
+    def odd(bits):
+        sig = 1 << (bits - 1) | rng.next() & ((1 << (bits - 1)) - 1) | 1
+        return ((f.bias + bits - 1) << f.m
+                | (sig - (1 << (bits - 1))) << (f.m - (bits - 1)))
+    la, lb = (13, 12) if f is SINGLE else (27, 27)
+    return 2, sign | odd(la), odd(lb)
+
+
 def cp1_ops_case(index, seed, status, ops=96):
     """Random CP1 operations, each with operands and an FCSR of its own.
     After each, FCSR and the destination are moved to general registers,
@@ -2803,6 +2838,16 @@ def cp1_ops_case(index, seed, status, ops=96):
                            rng.next(), rng.next() >> 20,
                            sx32(rng.next())])
             vb = rng.next()
+            if rng.below(3) == 0:
+                # An integer one bit too long for a single, or for a
+                # double: halfway.
+                bits = 25 if fmt == 20 or rng.below(2) else 54
+                va = 1 << (bits - 1) | rng.next() & ((1 << bits) - 1) | 1
+                va = (va << rng.below(32 - bits) if fmt == 20 and bits == 25
+                      else va)
+                if rng.below(2):
+                    va = -va & (M32 if fmt == 20 else M64)
+                fn = 32 if bits == 25 else rng.pick([32, 33])
         else:
             f = SINGLE if fmt == 16 else DOUBLE
             fn = rng.pick([0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7,
@@ -2813,6 +2858,8 @@ def cp1_ops_case(index, seed, status, ops=96):
             vb = fp_values(rng, f)
             if rng.below(4) == 0:
                 vb = va ^ rng.pick([0, f.sign_bit, 1, f.sign_bit | 1])
+            if rng.below(4) == 0:
+                fn, va, vb = fp_tie(rng, f)
             # Above a single, what was there before: it must not matter.
             if fmt == 16 and rng.below(2):
                 va |= (rng.next() << 32) & M64

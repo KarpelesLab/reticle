@@ -187,6 +187,10 @@ fn round_up(rm: u32, sign: bool, odd: bool, half: bool, sticky: bool) -> bool {
 /// Rounds `sig` × 2^`exp` (plus something below its last bit when
 /// `sticky`) to the format. A caller that sets `sticky` must supply at
 /// least `m + 3` significant bits.
+///
+/// `tiny` is judged before rounding. Measured: judged after, two of
+/// n64-systemtest's `COP1: DIV.S` cases fail — the smallest normal number
+/// divided by 1.0000001, rounded back up to it, is still an underflow.
 fn round_pack(f: Format, sign: bool, exp: i32, sig: u128, sticky: bool, rm: u32) -> Outcome {
     let m = f.m as i32;
     let emin = 1 - f.bias();

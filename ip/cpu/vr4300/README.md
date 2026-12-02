@@ -409,8 +409,12 @@ there is not the order this section asked for, and that should be said:
    programs and 768 random operations, each with its own operands,
    rounding mode, enables and flags) and by 4 608 more operations the
    model writes whenever the test runs
-   (`tests/n64_executor.rs`). Breaking round-to-even in the executor
-   failed 2 of the 13 committed cases and 16 of the 53 generated ones.
+   (`tests/n64_executor.rs`). A quarter of the random operations are
+   built to land exactly halfway between two results, where the
+   rounding modes part and random operands never do: breaking
+   round-to-even in the executor fails 6 of the 13 committed cases and
+   42 of the 53 generated ones. (Before those were added it was 2 and
+   16.)
 
 **What that does and does not establish.** A slip in transcription is
 caught. A misreading is not, where the ROM does not test it: the model
@@ -422,9 +426,10 @@ comments, so
 each was removed from the executor to see whether the ROM notices: that
 a long outside 55 bits is not converted to floating point (17 of its
 tests then fail — measured), the 2^53 limit on conversion *to* a long
-(7 fail — measured), and tininess being judged before rounding, which
-was **not** tried and rests on that memory. The ROM's `cop1_stress_test`
-build has not been run.
+(7 fail — measured), and tininess being judged before rounding (judged
+after, 2 fail — measured: the smallest normal number divided by
+1.0000001 and rounded back up to it is still an underflow). The ROM's
+`cop1_stress_test` build has not been run.
 
 **The RTL** is to be a parameter of this package, held to the model on
 that corpus as the integer core is on the other. The corpus's events
