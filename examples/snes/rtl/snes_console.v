@@ -36,7 +36,9 @@
 //   inside — the processor, the picture unit and the sound module are
 //   all kept in reset until the clock after it falls — and is what a
 //   board raises while it is still filling the cartridge's memory.
-//   Work RAM, VRAM and the sound RAM are not cleared by either.
+//   Work RAM, VRAM and the sound RAM are not cleared by either, and
+//   while the console is held its battery RAM is the board's to read
+//   and write, through `save_*`.
 //
 // Video
 //   `vid_valid` is high for one clock for each pixel, with its place
@@ -114,6 +116,16 @@ module snes_console #(
     input  wire        rom_ready,
     output wire        rom_late,
     output wire        rom_quiet,
+
+    // Battery RAM, for the board to keep: usable while `hold` is high
+    // and ignored otherwise. `save_dout` is the byte at `save_addr` one
+    // clock after the address; `save_dirty` is a clock for every byte
+    // the program writes. snes_main.v has the rest.
+    input  wire [14:0] save_addr,
+    input  wire        save_we,
+    input  wire [7:0]  save_din,
+    output wire [7:0]  save_dout,
+    output wire        save_dirty,
 
     output wire        vid_valid,
     output wire [8:0]  vid_x,
@@ -237,6 +249,12 @@ module snes_console #(
         .rom_ready     (rom_ready),
         .rom_late      (rom_late),
         .rom_quiet     (rom_quiet),
+        .save_en       (~run),
+        .save_addr     (save_addr),
+        .save_we       (save_we),
+        .save_din      (save_din),
+        .save_dout     (save_dout),
+        .save_dirty    (save_dirty),
         .uart_tx       (uart_tx),
         .dbg_cycle     (dbg_cycle),
         .dbg_sync      (dbg_sync),

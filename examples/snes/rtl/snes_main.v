@@ -49,7 +49,18 @@
 //     LoROM   $70-$7D, $F0-$FF : $0000-$7FFF
 //     HiROM   $20-$3F, $A0-$BF : $6000-$7FFF
 //
-//   It has no battery: nothing here keeps or restores it.
+//   It has no battery. **The board keeps it**, through a side port:
+//
+//     save_en     high: the memory is the board's and not the cartridge's
+//     save_addr   the byte, 0 to SRAM_BYTES - 1, with no mask applied
+//     save_we, save_din   write it
+//     save_dout   the byte at `save_addr`, one clock after the address
+//     save_dirty  one clock whenever the program writes battery RAM
+//
+//   `snes_console` lets `save_en` through only while the console is
+//   held, so a board restores a file before it drops `hold` and reads
+//   the memory out after raising it; `save_dirty` is how it knows there
+//   is something new to read out.
 //
 //   **Where the ROM is.** ROM_INTERNAL = 1 holds ROM_BYTES of it in
 //   block RAM, loaded from ROM_FILE: for tests and small programs.
@@ -172,6 +183,14 @@ module snes_main #(
     input  wire        rom_ready,
     output reg         rom_late,
     output reg         rom_quiet,
+
+    // Battery RAM's side port, for whoever keeps it.
+    input  wire        save_en,
+    input  wire [14:0] save_addr,
+    input  wire        save_we,
+    input  wire [7:0]  save_din,
+    output wire [7:0]  save_dout,
+    output wire        save_dirty,
 
     // The TEST serial port, 8N1.
     output wire        uart_tx,
@@ -431,10 +450,16 @@ module snes_main #(
     reg  [7:0]  sram_q;
     wire [14:0] sram_addr = (cart_hirom ? {bank[1:0], a_addr[12:0]} : a_addr[14:0])
                             & cart_ram_mask;
+    wire             sram_cpu_we = a_wr & sel_sram;
+    wire [14:0]      sram_at  = save_en ? save_addr : sram_addr;
+    wire             sram_we  = save_en ? save_we : sram_cpu_we;
+    wire [7:0]       sram_d   = save_en ? save_din : a_dout;
     always @(posedge clk) begin
-        if (a_wr & sel_sram) sram[sram_addr[SRAM_BITS-1:0]] <= a_dout;
-        sram_q <= sram[sram_addr[SRAM_BITS-1:0]];
+        if (sram_we) sram[sram_at[SRAM_BITS-1:0]] <= sram_d;
+        sram_q <= sram[sram_at[SRAM_BITS-1:0]];
     end
+    assign save_dout  = sram_q;
+    assign save_dirty = sram_cpu_we & ~save_en;
 
     // -----------------------------------------------------------------
     // The TEST serial port

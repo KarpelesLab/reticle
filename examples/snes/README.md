@@ -56,6 +56,9 @@ rom_addr[21:0], rom_rd    out   the ROM, when it is outside (ROM_INTERNAL = 0):
 rom_data[7:0], rom_ready  in      see "The cartridge in SDRAM"
 rom_late            out   high, and stays high, if a ROM byte ever came too late
 rom_quiet           out   one clock: no rom_rd for twelve clocks more
+save_addr[14:0], save_we, save_din[7:0]   in    battery RAM, while `hold` is high
+save_dout[7:0]      out   the byte at save_addr, a clock after the address
+save_dirty          out   one clock for each byte the program writes there
 vid_valid           out   one clock for each pixel, with
 vid_x[8:0], vid_y[8:0]          its place: 0-255, and 0-223 (0-238 with overscan)
 vid_rgb[14:0]                   its colour: {blue, green, red}, five bits each
@@ -195,6 +198,32 @@ What this does not show is in the test's own header: the console's side
 of the port is played by the test, from the port's description, and the
 console is held to that description separately (`rom_quiet` kept, by
 the tests below). The two have not run together.
+
+## Battery RAM, and keeping it
+
+Battery RAM is 32 KiB of block RAM inside the console and has no
+battery: **the board keeps it**, through `save_*`, and only while it
+holds the console with `hold`. With `hold` low the port is ignored.
+
+- **To restore:** with `hold` high, for each byte of the file put its
+  offset on `save_addr` and the byte on `save_din` with `save_we` high
+  for a clock. Then drop `hold`.
+- **To save:** raise `hold`; a clock or two later, for each offset, put
+  it on `save_addr` and take `save_dout` in the next clock. Then drop
+  `hold` — which starts the program again from reset, since `hold` is a
+  reset. A board that wants to save without stopping the game cannot,
+  with this port.
+- **When to save:** `save_dirty` is high for a clock each time the
+  program writes a byte of battery RAM. A board latches it.
+- `save_addr` is the offset in the memory, 0 to 32767, with no mask
+  applied; a cartridge with less RAM uses the low part
+  (`cart_ram_mask`).
+
+`the_board_reads_and_writes_battery_ram_while_the_console_is_held`
+does all of that: a program writes four bytes, the board reads them
+out while holding, puts another in, lets go, and the program finds it;
+a write through the port while the console runs is seen to do nothing.
+It does not try a size other than 32 KiB, or HiROM.
 
 ## The map
 

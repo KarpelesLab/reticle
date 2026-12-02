@@ -2668,6 +2668,12 @@ impl<'d> Whole<'d> {
         ] {
             sim.set(net(&sim, name), Logic::from_u64(value, width));
         }
+        // The battery RAM's side port, where the top has one.
+        for (name, width) in [("save_addr", 15), ("save_we", 1), ("save_din", 8)] {
+            if let Some(handle) = sim.net(&format!("{top}.{name}")) {
+                sim.set(handle, Logic::from_u64(0, width));
+            }
+        }
         sim.set(hold, Logic::from_bool(false));
         sim.set(rst_n, Logic::from_bool(false));
         sim.step();
@@ -3809,5 +3815,114 @@ fn a_whole_frame_comes_out_with_its_sync_and_its_frame_pulse() {
     assert_eq!((h, v), (0, 228), "where vsync rose");
     println!(
         "frame pulse at clock {at}; {compared} lines agree with the model; vsync rose at line {v}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Battery RAM, kept by the board
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_board_reads_and_writes_battery_ram_while_the_console_is_held() {
+    let Some(dir) = example() else { return };
+    let design = console_design(&dir, None);
+
+    // The program: what was at $70:0010 goes to work RAM, and four
+    // bytes go into battery RAM.
+    let mut rom = Rom::new();
+    let mut a = Asm::at(0x8000);
+    a.prologue();
+    fetch_long(&mut a, 0x70_0010, 0x00);
+    for (i, byte) in [0xC1u8, 0xC2, 0xC3, 0xC4].iter().enumerate() {
+        store_long(&mut a, *byte, 0x70_0000 + u32::try_from(i).expect("small"));
+    }
+    a.op(&[0xDB]); // stp
+    a.finish(&mut rom);
+    vector(&mut rom, VEC_RESET, 0x8000);
+
+    let cart = CartPins {
+        ram: true,
+        ..CartPins::default()
+    };
+    let top = "snes_console";
+    let mut console = Whole::boot_as(&design, &dir, &rom, top, top, None, &cart);
+    let net = |console: &Whole<'_>, name: &str| {
+        console
+            .sim
+            .net(&format!("snes_console.{name}"))
+            .unwrap_or_else(|| panic!("no net `{name}`"))
+    };
+    let (addr, we, din) = (
+        net(&console, "save_addr"),
+        net(&console, "save_we"),
+        net(&console, "save_din"),
+    );
+    let (dout, dirty) = (net(&console, "save_dout"), net(&console, "save_dirty"));
+
+    // While the console runs the port does nothing: a write through it
+    // at the address the program is about to read is not made.
+    console.sim.set(addr, Logic::from_u64(0x10, 15));
+    console.sim.set(din, Logic::from_u64(0xEE, 8));
+    console.sim.set(we, Logic::from_bool(true));
+    let mut dirtied = 0u64;
+    while console.get(console.stopped) == 0 {
+        assert!(
+            console.clocks < 200_000,
+            "the program did not reach its STP"
+        );
+        dirtied += console.get(dirty);
+        console.step();
+    }
+    console.sim.set(we, Logic::from_bool(false));
+    assert_eq!(
+        console.ram(0x200),
+        0x00,
+        "what the program read at $70:0010"
+    );
+    assert_eq!(dirtied, 4, "save_dirty clocks for four bytes written");
+
+    // Held: the board reads the four bytes out...
+    console.sim.set(console.hold, Logic::from_bool(true));
+    console.step();
+    console.step();
+    let mut got = Vec::new();
+    for i in 0..4u64 {
+        console.sim.set(addr, Logic::from_u64(i, 15));
+        console.step();
+        got.push(console.get(dout));
+    }
+    assert_eq!(
+        got,
+        [0xC1, 0xC2, 0xC3, 0xC4],
+        "battery RAM, read by the board"
+    );
+    // ...and puts a byte in.
+    console.sim.set(addr, Logic::from_u64(0x10, 15));
+    console.sim.set(din, Logic::from_u64(0x99, 8));
+    console.sim.set(we, Logic::from_bool(true));
+    console.step();
+    console.sim.set(we, Logic::from_bool(false));
+    assert_eq!(
+        console.get(dirty),
+        0,
+        "save_dirty for the board's own write"
+    );
+
+    // Let go: the program runs again from reset and finds the byte.
+    console.sim.set(console.hold, Logic::from_bool(false));
+    console.step();
+    console.step();
+    let start = console.clocks;
+    while console.get(console.stopped) == 0 {
+        assert!(
+            console.clocks < start + 200_000,
+            "the program did not reach its STP again"
+        );
+        console.step();
+    }
+    assert_eq!(
+        console.ram(0x200),
+        0x99,
+        "what the program read the second time"
     );
 }

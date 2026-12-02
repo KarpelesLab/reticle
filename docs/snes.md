@@ -969,6 +969,8 @@ vid_frame           out   one clock at dot 0 of line 0
 audio_valid, audio_l[15:0], audio_r[15:0]             32 kHz, signed
 uart_tx             out   the TEST register at $3000
 cart_*, rom_*             the cartridge: §3.6
+save_addr[14:0], save_we, save_din[7:0], save_dout[7:0], save_dirty
+                          battery RAM for the board to keep, while hold is high
 ```
 
 The pixel's place and colour are taken **together at `vid_valid`**,
