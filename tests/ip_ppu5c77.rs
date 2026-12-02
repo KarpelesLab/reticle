@@ -12,7 +12,9 @@
 //! | `the_register_port_reads_back_what_the_model_says` | `vram_port`, `oam_cgram`, `status`: the three memories' access rules, the multiplier, the counter latches and their flip-flops, `wrio7`, both open-bus latches, and which of the sixty-four addresses drive the bus |
 //! | `the_counters_and_flags_turn_on_the_dots_the_model_says` | `raster`: `h`, `v`, `hblank`, `vblank`, `field` and `dot_long` sampled around every edge of the first lines, and where pixels start, stop, dim and go black within a line |
 //! | `mode_0_and_mode_1_lines_hash_as_the_model_says` | `mode0_*`, `mode1_*`, `scroll_latch`: ten lines each, every line under new scroll values, tile sizes, map sizes, enables and brightness |
-//! | `dots_of_any_length_from_sixteen_clocks_draw_the_same` | two of those scripts again with every dot a different number of clocks long |
+//! | `sprites_and_their_two_limits_follow_the_model` | `sprite_limits`: 32 sprites and then 33, 34 tiles and then 35, and `$213E` read on the dot before and the dot each flag goes up; `sprites_*`: random sprites over mode 0, mode 1 and a mode with no backgrounds, every line under a new `$2101` and sometimes a new first sprite |
+//! | `windows_and_colour_math_follow_the_model` | `windows_*`, `math_*`: the same scenes with every line under new window edges, enables, inversions and logic, a new sub screen, fixed colour and `$2130`/`$2131` |
+//! | `dots_of_any_length_from_sixteen_clocks_draw_the_same` | four of those scripts again with every dot a different number of clocks long |
 //! | `the_committed_corpus_is_what_the_model_writes` | the scripts and traces in `testdata/` are byte for byte what the model writes today |
 //! | `planted_faults_are_caught` | the comparison is not vacuous: each of a list of one-line faults planted in the RTL makes a script fail |
 //! | `whole_frames_follow_the_model` (`#[ignore]`) | `frame_*`: two frames each at 60 Hz, with overscan, with interlace, and at 50 Hz with interlace — the vertical blank, the OAM address reload, the short line, the extra line and the long one |
@@ -26,14 +28,18 @@
 //! and written twice is not, and neither is anything the documents have
 //! wrong. Nothing here has been compared with a console. And a script
 //! only reaches what its generator emits: no script writes a register
-//! while a pixel is being made, none reads CGRAM or OAM on a drawn line,
-//! and the line hashes cover ten lines of each mode, not a frame.
+//! while a pixel is being made or while the next line's sprite tiles are
+//! being read (the model does that read in one instant, at dot 278; the
+//! scripts write at dot 325), none reads CGRAM or OAM on a drawn line,
+//! and the line hashes cover about ten lines of each scene, not a frame.
 
 #![cfg(all(feature = "verilog", feature = "sim"))]
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use reticle::diag::Diagnostics;
 use reticle::ir::Design;
@@ -126,6 +132,11 @@ struct Bench<'d> {
     line_y: u64,
     /// Clocks stepped, for the report.
     clocks: u64,
+    /// The model's trace, and how much of the bench's has been held to
+    /// it: a run stops at the first line that differs.
+    expected: Vec<String>,
+    held: usize,
+    parted: bool,
 }
 
 fn bits(value: u64, width: u32) -> Logic {
@@ -181,6 +192,9 @@ impl<'d> Bench<'d> {
             line: Vec::new(),
             line_y: 0,
             clocks: 0,
+            expected: Vec::new(),
+            held: 0,
+            parted: false,
         };
         for (net, width, value) in [
             (bench.dot_en, 1, 0),
@@ -289,10 +303,25 @@ impl<'d> Bench<'d> {
         value
     }
 
+    /// Whether the trace has parted from the model's; looks only at the
+    /// lines added since it last looked.
+    fn parted(&mut self) -> bool {
+        while self.held < self.trace.len() {
+            if self.expected.get(self.held) != Some(&self.trace[self.held]) {
+                self.parted = true;
+            }
+            self.held += 1;
+        }
+        self.parted
+    }
+
     fn run(&mut self, script: &str) {
         let hex = |word: &str| u64::from_str_radix(word, 16).expect("hex");
         let dec = |word: &str| word.parse::<u64>().expect("a number");
         for raw in script.lines() {
+            if self.parted() {
+                return;
+            }
             let text = raw.split('#').next().expect("a line");
             let words: Vec<&str> = text.split_whitespace().collect();
             let Some((&op, args)) = words.split_first() else {
@@ -330,6 +359,9 @@ impl<'d> Bench<'d> {
                 "dots" => {
                     for _ in 0..dec(args[0]) {
                         self.dot();
+                        if self.parted() {
+                            return;
+                        }
                     }
                 }
                 "to" => {
@@ -338,7 +370,13 @@ impl<'d> Bench<'d> {
                     while (self.get(self.v), self.get(self.h)) != (v, h) {
                         self.dot();
                         limit -= 1;
-                        assert!(limit > 0, "the counters never read {v}, {h}");
+                        if limit == 0 {
+                            self.trace
+                                .push(format!("! the counters never read {v}, {h}"));
+                        }
+                        if self.parted() {
+                            return;
+                        }
                     }
                 }
                 "s" => {
@@ -371,6 +409,7 @@ fn mismatch(text: &str, name: &str, dots: Dots) -> Option<String> {
     let pal = script.lines().any(|line| line.trim() == "config pal");
     let design = design(text, pal);
     let mut bench = Bench::boot(&design, dots);
+    bench.expected = trace.lines().map(str::to_owned).collect();
     bench.run(&script);
     let expected: Vec<&str> = trace.lines().collect();
     let n = expected.len().max(bench.trace.len());
@@ -405,6 +444,8 @@ fn agree(names: &[&str], dots: Dots) {
 
 const REGISTERS: [&str; 3] = ["vram_port", "oam_cgram", "status"];
 const PICTURES: [&str; 5] = ["scroll_latch", "mode0_a", "mode0_b", "mode1_a", "mode1_b"];
+const SPRITES: [&str; 4] = ["sprite_limits", "sprites_a", "sprites_b", "sprites_c"];
+const MATH: [&str; 4] = ["windows_a", "windows_b", "math_a", "math_b"];
 const FRAMES: [&str; 4] = [
     "frame_ntsc",
     "frame_overscan",
@@ -428,8 +469,21 @@ fn mode_0_and_mode_1_lines_hash_as_the_model_says() {
 }
 
 #[test]
+fn sprites_and_their_two_limits_follow_the_model() {
+    agree(&SPRITES, Dots::Sixteen);
+}
+
+#[test]
+fn windows_and_colour_math_follow_the_model() {
+    agree(&MATH, Dots::Sixteen);
+}
+
+#[test]
 fn dots_of_any_length_from_sixteen_clocks_draw_the_same() {
-    agree(&["raster", "mode0_a", "mode1_b"], Dots::Ragged(0x5C77));
+    agree(
+        &["raster", "mode0_a", "sprites_a", "math_b"],
+        Dots::Ragged(0x5C77),
+    );
 }
 
 /// Whole frames: 1.4 million clocks each.
@@ -505,6 +559,8 @@ fn the_committed_corpus_is_what_the_model_writes() {
         assert!(
             REGISTERS.contains(&stem)
                 || PICTURES.contains(&stem)
+                || SPRITES.contains(&stem)
+                || MATH.contains(&stem)
                 || FRAMES.contains(&stem)
                 || stem == "raster",
             "{name} is in the corpus and no test runs it"
@@ -626,20 +682,20 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "mode 0's BG2 uses BG1's palettes",
-        find: "3'd2:    colour = four ? {3'b001, map_q[28:26], c2[1:0]}",
-        replace: "3'd2:    colour = four ? {3'b000, map_q[28:26], c2[1:0]}",
+        find: "wire [7:0] n2 = four ? {3'b001, map_q[28:26], c2[1:0]}",
+        replace: "wire [7:0] n2 = four ? {3'b000, map_q[28:26], c2[1:0]}",
         scripts: &["mode0_a"],
     },
     Fault {
         name: "BG2 in front of BG1 at equal priority",
-        find: "                     : (on1 && p1) ? 3'd1\n                     : (on2 && p2) ? 3'd2",
-        replace: "                     : (on2 && p2) ? 3'd2\n                     : (on1 && p1) ? 3'd1",
+        find: "            else if (on[0] && hi[0])           front_of = 3'd0;\n            else if (on[1] && hi[1])           front_of = 3'd1;",
+        replace: "            else if (on[1] && hi[1])           front_of = 3'd1;\n            else if (on[0] && hi[0])           front_of = 3'd0;",
         scripts: &["mode0_a", "mode1_a"],
     },
     Fault {
         name: "mode 1 ignores BG3's priority bit of $2105",
-        find: "(one && bgmode_q[3] && on3 && p3) ? 3'd3",
-        replace: "(1'b0 && bgmode_q[3] && on3 && p3) ? 3'd3",
+        find: "wire       bg3_top  = one && bgmode_q[3];",
+        replace: "wire       bg3_top  = 1'b0;",
         scripts: &["mode1_a", "mode1_b"],
     },
     Fault {
@@ -716,38 +772,221 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "a layer is drawn whatever $212C says",
-        find: "wire on2 = (four || one) && tm_q[1] && (c2 != 4'd0);",
-        replace: "wire on2 = (four || one) && (c2 != 4'd0);",
+        find: "wire [4:0] main_on = opaque & tm_q & ~(tmw_q & inside[4:0]);",
+        replace: "wire [4:0] main_on = opaque & (tm_q | 5'b00010) & ~(tmw_q & inside[4:0]);",
         scripts: &["mode0_a", "mode1_a"],
+    },
+    Fault {
+        name: "31 sprites to a line",
+        find: "                    if (obj_count_q != 6'd32)\n                        obj_count_q <= obj_count_q + 6'd1;",
+        replace: "                    if (obj_count_q != 6'd31)\n                        obj_count_q <= obj_count_q + 6'd1;",
+        scripts: &["sprite_limits"],
+    },
+    Fault {
+        name: "35 tiles to a line",
+        find: "end else if (f_tiles_q == 6'd34) begin",
+        replace: "end else if (f_tiles_q == 6'd35) begin",
+        scripts: &["sprite_limits"],
+    },
+    Fault {
+        name: "the time flag goes up when the tile is met, not with its line",
+        find: "                        time_pend_q <= 1'b1;\n                        fs_q        <= F_IDLE;",
+        replace: "                        time_over_q <= 1'b1;\n                        fs_q        <= F_IDLE;",
+        scripts: &["sprite_limits"],
+    },
+    Fault {
+        name: "a sprite's top row is on line Y",
+        find: "wire [7:0] l_row   = v_q[7:0] - oam_lo_q[15:8];",
+        replace: "wire [7:0] l_row   = v_q[7:0] + 8'd1 - oam_lo_q[15:8];",
+        scripts: &["sprite_limits"],
+    },
+    Fault {
+        name: "the first sprite is always sprite 0",
+        find: "wire [6:0]  obj_first_n = oamrot_q ? oamaddr_q[8:2] : 7'd0;",
+        replace: "wire [6:0]  obj_first_n = 7'd0;",
+        scripts: &["sprites_a", "sprites_b", "sprites_c"],
+    },
+    Fault {
+        name: "a sprite at x = -256 is off the line",
+        find: "wire       l_gone  = l_x8 && (oam_lo_q[7:0] != 8'd0) && (l_right <= 9'd256);",
+        replace: "wire       l_gone  = l_x8 && (l_right <= 9'd256);",
+        scripts: &["sprites_a", "sprites_b", "sprites_c"],
+    },
+    Fault {
+        name: "a sprite's horizontal flip leaves its tiles in place",
+        find: "f_t_q[2:0] ^ (f_attr_q[6] ? (f_ntiles[2:0] - 3'd1) : 3'd0);",
+        replace: "f_t_q[2:0];",
+        scripts: &["sprites_b", "sprites_a"],
+    },
+    Fault {
+        name: "a sprite's vertical flip turns each tile alone",
+        find: "f_row[5:0] ^ (f_attr_q[7] ? f_turn : 6'd0);",
+        replace: "f_row[5:0] ^ (f_attr_q[7] ? 6'd7 : 6'd0);",
+        scripts: &["sprites_b", "sprites_a"],
+    },
+    Fault {
+        name: "the second sprite table always follows the first",
+        find: "wire [2:0] f_table  = {1'b0, obsel_q[4:3]} + 3'd1;",
+        replace: "wire [2:0] f_table  = 3'd1;",
+        scripts: &["sprites_b", "sprites_a"],
+    },
+    Fault {
+        name: "a sprite's tile number carries from column into row",
+        find: "wire [3:0] f_crow   = f_tile_q[7:4] + {1'b0, f_rr[5:3]};",
+        replace: "wire [3:0] f_crow   = f_tile_q[7:4] + {1'b0, f_rr[5:3]} + {3'd0, f_ccol < f_tile_q[3:0]};",
+        scripts: &["sprites_b", "sprites_a", "sprites_c"],
+    },
+    Fault {
+        name: "size pair 6's small sprite is 16 x 16",
+        find: "4'b110_0: obj_dims = {2'd1, 2'd2};",
+        replace: "4'b110_0: obj_dims = {2'd1, 2'd1};",
+        scripts: &["sprites_a", "sprites_b", "sprites_c"],
+    },
+    Fault {
+        name: "sprite palettes start at colour 0",
+        find: "wire [7:0] n5 = {1'b1, obj_q[6:0]};",
+        replace: "wire [7:0] n5 = {1'b0, obj_q[6:0]};",
+        scripts: &["sprites_b"],
+    },
+    Fault {
+        name: "a sprite of priority 2 is behind BG1's low tiles",
+        find: "            else if (on[4] && (spr == 2'd2))   front_of = L_OBJ;\n            else if (on[0])                    front_of = 3'd0;",
+        replace: "            else if (on[0])                    front_of = 3'd0;\n            else if (on[4] && (spr == 2'd2))   front_of = L_OBJ;",
+        scripts: &["sprites_b", "sprites_a"],
+    },
+    Fault {
+        name: "the line buffer is never cleared",
+        find: "wire       ob_clear = (st_q == 4'd12);",
+        replace: "wire       ob_clear = 1'b0;",
+        scripts: &["sprites_b"],
+    },
+    Fault {
+        name: "a window's right edge is outside it",
+        find: "wire in_w1 = (x_q >= wh_q[7:0])   && (x_q <= wh_q[15:8]);",
+        replace: "wire in_w1 = (x_q >= wh_q[7:0])   && (x_q < wh_q[15:8]);",
+        scripts: &["windows_a", "windows_b"],
+    },
+    Fault {
+        name: "XNOR is XOR",
+        find: "default: area = !(a ^ b);",
+        replace: "default: area = (a ^ b);",
+        scripts: &["windows_a", "windows_b"],
+    },
+    Fault {
+        name: "window 2 is inverted by window 1's bit",
+        find: "b = two ^ sel[2];",
+        replace: "b = two ^ sel[0];",
+        scripts: &["windows_a", "windows_b"],
+    },
+    Fault {
+        name: "one window used alone is ignored",
+        find: "            else if (sel[3])\n                area = b;",
+        replace: "            else if (sel[3])\n                area = 1'b0;",
+        scripts: &["windows_a", "windows_b"],
+    },
+    Fault {
+        name: "the sub screen is masked by $212E",
+        find: "wire [4:0] sub_on  = opaque & ts_q & ~(tsw_q & inside[4:0]);",
+        replace: "wire [4:0] sub_on  = opaque & ts_q & ~(tmw_q & inside[4:0]);",
+        scripts: &["math_a", "math_b"],
+    },
+    Fault {
+        name: "the fixed colour behind an empty sub screen is halved",
+        find: "wire m_halve   = cgadsub_q[6] && !m_black && !m_empty;",
+        replace: "wire m_halve   = cgadsub_q[6] && !m_black;",
+        scripts: &["math_a", "math_b"],
+    },
+    Fault {
+        name: "a pixel clipped to black is still halved",
+        find: "wire m_halve   = cgadsub_q[6] && !m_black && !m_empty;",
+        replace: "wire m_halve   = cgadsub_q[6] && !m_empty;",
+        scripts: &["math_a", "math_b"],
+    },
+    Fault {
+        name: "sprites of palettes 0-3 take part in colour math",
+        find: "(cgadsub_q[4] && obj_q[6])",
+        replace: "(cgadsub_q[4])",
+        scripts: &["math_a", "math_b"],
+    },
+    Fault {
+        name: "subtraction wraps below zero",
+        find: "blend = diff[5] ? 5'd0 : half",
+        replace: "blend = 1'b0 ? 5'd0 : half",
+        scripts: &["math_a", "math_b"],
+    },
+    Fault {
+        name: "addition wraps above 31",
+        find: "sum[5] ? 5'd31 : sum[4:0];",
+        replace: "sum[4:0];",
+        scripts: &["math_a", "math_b"],
+    },
+    Fault {
+        name: "$2132 sets green whatever its bit 6",
+        find: "if (b_din[6]) fixed_q[9:5]   <= b_din[4:0];",
+        replace: "fixed_q[9:5]   <= b_din[4:0];",
+        scripts: &["math_a", "math_b"],
+    },
+    Fault {
+        name: "math is prevented where the clip field says",
+        find: "wire m_prevent = region(cgw_q[2:1], inside[5]);",
+        replace: "wire m_prevent = region(cgw_q[4:3], inside[5]);",
+        scripts: &["math_a", "math_b"],
+    },
+    Fault {
+        name: "inside and outside the colour window are exchanged",
+        find: "2'd1:    region = !within;\n                2'd2:    region = within;",
+        replace: "2'd1:    region = within;\n                2'd2:    region = !within;",
+        scripts: &["math_a", "math_b"],
+    },
+    Fault {
+        name: "the sub screen is added whatever $2130 bit 1 says",
+        find: "wire m_fixed   = !cgw_q[0] || (front_sub == L_BACK);",
+        replace: "wire m_fixed   = (front_sub == L_BACK);",
+        scripts: &["math_a", "math_b"],
+    },
+    Fault {
+        name: "the backdrop takes math by BG1's bit",
+        find: "                                           : cgadsub_q[front_main];",
+        replace: "                                           : cgadsub_q[front_main == L_BACK ? 3'd0 : front_main];",
+        scripts: &["math_a", "math_b"],
     },
 ];
 
 #[test]
 fn planted_faults_are_caught() {
     let Some(text) = source() else { return };
-    let mut missed = Vec::new();
-    for fault in FAULTS {
-        let count = text.matches(fault.find).count();
-        if count != 1 {
-            missed.push(format!(
-                "{}: the text to replace occurs {count} times",
-                fault.name
-            ));
-            continue;
+    // Four at a time: a fault is a design of its own and a run of its own.
+    let next = AtomicUsize::new(0);
+    let missed = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some(fault) = FAULTS.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let count = text.matches(fault.find).count();
+                    if count != 1 {
+                        missed.lock().expect("the list").push(format!(
+                            "{}: the text to replace occurs {count} times",
+                            fault.name
+                        ));
+                        continue;
+                    }
+                    let planted = text.replace(fault.find, fault.replace);
+                    let caught = fault
+                        .scripts
+                        .iter()
+                        .find(|name| mismatch(&planted, name, Dots::Sixteen).is_some());
+                    match caught {
+                        Some(by) => println!("{}: caught by {by}", fault.name),
+                        None => missed.lock().expect("the list").push(format!(
+                            "{}: {:?} did not notice",
+                            fault.name, fault.scripts
+                        )),
+                    }
+                }
+            });
         }
-        let planted = text.replace(fault.find, fault.replace);
-        let caught = fault
-            .scripts
-            .iter()
-            .find(|name| mismatch(&planted, name, Dots::Sixteen).is_some());
-        match caught {
-            Some(by) => println!("{}: caught by {by}", fault.name),
-            None => missed.push(format!(
-                "{}: {:?} did not notice",
-                fault.name, fault.scripts
-            )),
-        }
-    }
+    });
+    let missed = missed.into_inner().expect("the list");
     assert!(
         missed.is_empty(),
         "faults the corpus does not catch:\n{}",

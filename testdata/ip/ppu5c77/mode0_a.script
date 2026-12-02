@@ -659,7 +659,7 @@ wb 13 2c 01
 wb 14 22 01
 w 2c 06
 w 00 00
-to 1 290
+to 0 325
 w 05 f0
 wb 0d e9 01
 wb 0e bf 00
@@ -672,7 +672,7 @@ wb 14 7a 03
 w 0a 6c
 w 2c 06
 w 00 0f
-to 2 290
+to 1 325
 w 05 30
 wb 0d 6a 02
 wb 0e f8 02
@@ -685,7 +685,7 @@ wb 13 48 01
 wb 14 2f 01
 w 2c 01
 w 00 0f
-to 3 290
+to 2 325
 w 05 e0
 wb 0d ce 02
 wb 0e a0 03
@@ -698,7 +698,7 @@ wb 13 fe 00
 wb 14 2b 02
 w 2c 02
 w 00 08
-to 4 290
+to 3 325
 w 05 30
 wb 0d 7b 00
 wb 0e 1a 00
@@ -710,7 +710,7 @@ wb 13 55 02
 wb 14 ad 01
 w 2c 01
 w 00 01
-to 5 290
+to 4 325
 w 05 18
 wb 0d 8c 03
 wb 0e 5b 02
@@ -722,7 +722,7 @@ wb 13 a3 02
 wb 14 f2 01
 w 2c 1f
 w 00 0f
-to 6 290
+to 5 325
 w 05 f0
 wb 0d af 00
 wb 0e c4 01
@@ -737,7 +737,7 @@ wb 14 17 02
 w 0a 6d
 w 2c 09
 w 00 0f
-to 7 290
+to 6 325
 w 05 40
 wb 0d 5d 02
 wb 0e d8 00
@@ -751,7 +751,7 @@ wb 14 c9 03
 w 0a 6d
 w 2c 08
 w 00 0f
-to 8 290
+to 7 325
 w 05 48
 wb 0d 0d 02
 wb 0e f0 01
@@ -764,7 +764,7 @@ wb 14 da 03
 w 0a 6e
 w 2c 1a
 w 00 08
-to 9 290
+to 8 325
 w 05 a8
 wb 0d 87 00
 wb 0e dd 01
@@ -778,4 +778,5 @@ wb 14 39 02
 w 0a 6e
 w 2c 1f
 w 00 00
-to 10 290
+to 9 325
+to 10 325

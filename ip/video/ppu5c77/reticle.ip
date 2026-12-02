@@ -4,17 +4,18 @@
 #
 # NOT ALL OF IT IS BUILT. Here so far: the raster counters and blanking
 # flags, the register port with VRAM, OAM and CGRAM behind their latches
-# and increment rules, the multiplier, the counter latches, open bus, and
-# the tiled backgrounds of modes 0 and 1. Not here: sprites, the sub
-# screen and colour math, windows, mosaic, modes 2-7, hi-res, interlaced
-# drawing. README.md says what each part was checked against.
+# and increment rules, the multiplier, the counter latches, open bus, the
+# tiled backgrounds of modes 0 and 1, sprites with the 32-sprite and
+# 34-tile limits and their flags, the two windows, the main and sub
+# screens and colour math. Not here: mosaic, modes 2-7, hi-res,
+# interlaced drawing. README.md says what each part was checked against.
 #
 # Everything here is implemented from the published description of the
 # part's behaviour. The package contains no game data and needs none.
 name ppu5c77
-version 0.1.0
+version 0.2.0
 license MIT
-description "SNES-compatible picture unit, in progress: H/V counters and blanking, the $2100-$213F register port with VRAM, OAM and CGRAM access, the multiplier, counter latches, open bus, mode 0 and mode 1 backgrounds; no sprites, colour math, windows or modes 2-7 yet"
+description "SNES-compatible picture unit, in progress: H/V counters and blanking, the $2100-$213F register port with VRAM, OAM and CGRAM access, mode 0 and mode 1 backgrounds, sprites with range and time limits, windows, main and sub screens, colour math; no mosaic, modes 2-7 or hi-res yet"
 
 top ppu5c77
 target xc7

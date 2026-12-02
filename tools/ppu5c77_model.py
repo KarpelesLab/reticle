@@ -25,9 +25,10 @@ and a reading of the documents, and nothing else.
 What is modelled so far (the RTL's header has the same list, and
 `ip/video/ppu5c77/README.md` the reasons): the raster counters and
 blanking flags; the register port with the VRAM, OAM and CGRAM access
-rules; the multiplier; the counter latches; the two open-bus latches; and
-the backgrounds of modes 0 and 1 on the main screen. In every other mode a
-frame is the backdrop colour.
+rules; the multiplier; the counter latches; the two open-bus latches; the
+backgrounds of modes 0 and 1; sprites with their two limits and flags;
+the two windows; the main and sub screens and colour math. In every other
+mode a frame is sprites over the backdrop colour.
 
 A script is text, one operation a line:
 
@@ -59,6 +60,7 @@ H_FIRST_PIXEL = 22    # pixels at dots 22..277
 H_BLANK_ON = 274
 H_BLANK_OFF = 1
 H_OAM_RELOAD = 10
+H_OBJ_FETCH = 278     # the next line's sprite tiles are read from here
 LONG_DOTS = (323, 327)
 
 # Bits per pixel of BG1..BG4 by mode; 0 is "no such layer". Modes 2-7 are
@@ -76,6 +78,26 @@ ORDER = {
     (1, 0): "S3 1H 2H S2 1L 2L S1 3H S0 3L",
     (1, 1): "3H S3 1H 2H S2 1L 2L S1 S0 3L",
 }
+
+
+# Sprite sizes by $2101 bits 7-5: (small, large), each (width, height)
+# [FS "SNES PPU Sprites"]. The last two rows are the undocumented ones.
+OBJ_SIZES = (
+    ((8, 8), (16, 16)),
+    ((8, 8), (32, 32)),
+    ((8, 8), (64, 64)),
+    ((16, 16), (32, 32)),
+    ((16, 16), (64, 64)),
+    ((32, 32), (64, 64)),
+    ((16, 32), (32, 64)),
+    ((16, 32), (32, 32)),
+)
+
+# Where no background mode is modelled, sprites are still drawn.
+ORDER_OBJ_ONLY = "S3 S2 S1 S0"
+
+BACKDROP = 5          # the "layer" of CGRAM entry 0, as $2131 numbers it
+OBJ = 4
 
 
 def s16(x):
@@ -120,7 +142,24 @@ class Ppu:
         self.oam_lsb = 0
         self.cg_addr = 0                # 9 bits: colour and byte
         self.cg_lsb = 0
+        self.obsel = 0
+        self.oam_rot = 0                # $2103 bit 7
+        self.wsel = [0] * 6             # BG1-4, OBJ, colour: w2 en/inv, w1 en/inv
+        self.wlog = [0] * 6
+        self.wh = [0] * 4
         self.tm = 0
+        self.ts = 0
+        self.tmw = 0
+        self.tsw = 0
+        self.cgwsel = 0
+        self.cgadsub = 0
+        self.fixed = 0                  # the fixed colour, 15 bits
+        self.range_over = 0
+        self.time_over = 0
+        self.time_pending = 0
+        self.spr_first = 0
+        self.spr_range = []             # the sprites found on the next line
+        self.objbuf = [None] * 256      # this line's sprite pixels
         self.overscan = 0
         self.interlace = 0
         self.ophct = 0x1FF
@@ -169,6 +208,23 @@ class Ppu:
         h, v = self.h, self.v
         if h == 0:
             self.vblank = 1 if v >= self.vblank_line() else 0
+            if self.time_pending:
+                self.time_over = 1
+                self.time_pending = 0
+            if v == 0 and not self.fblank:
+                self.range_over = self.time_over = 0
+            self.spr_range = []
+            self.spr_first = (self.oam_addr >> 2) & 0x7F if self.oam_rot else 0
+        # Sprites of the next line: one looked at every two dots from dot
+        # 0 [FS "STAT77": "H=OAM.INDEX*2"], their tiles read after the
+        # last pixel of this one.
+        obj_line = not self.vblank and v < self.vblank_line() - 1
+        if obj_line and not self.fblank and h < 256 and h % 2 == 0:
+            self.obj_in_range((self.spr_first + h // 2) & 0x7F)
+        if h == H_OBJ_FETCH:
+            self.objbuf = [None] * 256
+            if obj_line and not self.fblank:
+                self.obj_fetch()
         if h == H_BLANK_OFF:
             self.hblank = 0
             if v == 0:
@@ -215,27 +271,141 @@ class Ppu:
             col |= ((word >> (8 + bit)) & 1) << (2 * pair + 1)
         return col, (entry >> 10) & 7, (entry >> 13) & 1
 
+    # -- sprites -----------------------------------------------------------
+
+    def obj(self, n):
+        """Sprite n: x (nine bits), y, tile, attributes, width, height."""
+        high = self.oam[512 + n // 4] >> (2 * (n % 4))
+        width, height = OBJ_SIZES[self.obsel >> 5][(high >> 1) & 1]
+        x = self.oam[4 * n] | ((high & 1) << 8)
+        return x, self.oam[4 * n + 1], self.oam[4 * n + 2], self.oam[4 * n + 3], width, height
+
+    def obj_in_range(self, n):
+        """Is sprite n on the line after this one? At most 32 are."""
+        x, y, _, _, width, height = self.obj(n)
+        if (self.v - y) & 0xFF >= height:
+            return
+        # Wholly off the left edge -- except at exactly -256, which counts
+        # as on the line and then shows nothing [ANO "Sprites"].
+        if x > 256 and x - 512 <= -width:
+            return
+        if len(self.spr_range) < 32:
+            self.spr_range.append(n)
+        else:
+            self.range_over = 1
+
+    def obj_fetch(self):
+        """Draw the next line's sprites: last found first, 34 tiles at most."""
+        tiles = 0
+        for n in reversed(self.spr_range):
+            x, y, tile, attr, width, _ = self.obj(n)
+            left = x - 512 if x >= 256 else x
+            row = (self.v - y) & 0xFF
+            if attr & 0x80:
+                # A flip turns a 16 x 32 or 32 x 64 sprite as two squares.
+                row ^= width - 1
+            for t in range(width // 8):
+                at = left + 8 * t
+                if at <= -8:
+                    continue
+                if at >= 256:
+                    break
+                if tiles == 34:
+                    self.time_pending = 1
+                    return
+                tiles += 1
+                across = width // 8 - 1 - t if attr & 0x40 else t
+                # The tile number is a row and a column of a 16 x 16 table,
+                # and neither carries into the other.
+                column = ((tile & 15) + across) & 15
+                line = ((tile >> 4) + ((row >> 3) & 7)) & 15
+                addr = ((self.obsel & 7) << 13) + ((16 * line + column) << 4) + (row & 7)
+                if attr & 1:
+                    addr += (((self.obsel >> 3) & 3) + 1) << 12
+                low = self.vram[addr & 0x7FFF]
+                high = self.vram[(addr + 8) & 0x7FFF]
+                for p in range(8):
+                    bit = p if attr & 0x40 else 7 - p
+                    col = (((low >> bit) & 1) | (((low >> (8 + bit)) & 1) << 1)
+                           | (((high >> bit) & 1) << 2) | (((high >> (8 + bit)) & 1) << 3))
+                    if col and 0 <= at + p < 256:
+                        self.objbuf[at + p] = (col, (attr >> 1) & 7, (attr >> 4) & 3)
+
+    # -- windows, screens, colour math -------------------------------------
+
+    def window(self, k, x):
+        """Is x inside layer k's window area? k: 0-3 BG, 4 OBJ, 5 colour."""
+        sel = self.wsel[k]
+        one = (self.wh[0] <= x <= self.wh[1]) != bool(sel & 1)
+        two = (self.wh[2] <= x <= self.wh[3]) != bool(sel & 4)
+        if sel & 2 and sel & 8:
+            return (one or two, one and two, one != two, one == two)[self.wlog[k]]
+        if sel & 2:
+            return one
+        if sel & 8:
+            return two
+        return False
+
+    def front(self, x, y, enabled):
+        """The front-most opaque layer among `enabled`: layer, colour
+        number, and a sprite's palette."""
+        mode = self.bgmode & 7
+        depths = DEPTH.get(mode)
+        order = ORDER[(mode, (self.bgmode >> 3) & 1)] if depths else ORDER_OBJ_ONLY
+        for item in order.split():
+            if item[0] == "S":
+                dot = self.objbuf[x]
+                if (enabled >> OBJ) & 1 and dot and dot[2] == int(item[1]):
+                    return OBJ, 128 + 16 * dot[1] + dot[0], dot[1]
+                continue
+            k = int(item[0]) - 1
+            if not (enabled >> k) & 1:
+                continue
+            col, pal, prio = self.bg_sample(k, depths[k], x, y)
+            if col and prio == (item[1] == "H"):
+                if mode == 0:
+                    return k, 32 * k + 4 * pal + col, 0
+                return k, (pal << depths[k]) + col, 0
+        return BACKDROP, 0, 0
+
     def pixel(self, x, y):
         if self.fblank:
             return 0
-        mode = self.bgmode & 7
-        index = 0
-        depths = DEPTH.get(mode)
-        if depths is not None:
-            for item in ORDER[(mode, (self.bgmode >> 3) & 1)].split():
-                if item[0] == "S":
-                    continue
-                k = int(item[0]) - 1
-                if not (self.tm >> k) & 1:
-                    continue
-                col, pal, prio = self.bg_sample(k, depths[k], x, y)
-                if col and prio == (item[1] == "H"):
-                    if mode == 0:
-                        index = 32 * k + 4 * pal + col
-                    else:
-                        index = (pal << depths[k]) + col
-                    break
-        colour = self.cgram[index]
+        inside = [self.window(k, x) for k in range(6)]
+
+        def screen(designated, masked):
+            bits = 0
+            for k in range(5):
+                if (designated >> k) & 1 and not ((masked >> k) & 1 and inside[k]):
+                    bits |= 1 << k
+            return bits
+
+        def region(code):
+            return (False, not inside[5], inside[5], True)[code]
+
+        layer, index, pal = self.front(x, y, screen(self.tm, self.tmw))
+        black = region(self.cgwsel >> 6)
+        colour = 0 if black else self.cgram[index]
+        math = (self.cgadsub >> layer) & 1
+        if layer == OBJ and pal < 4:
+            math = 0
+        if math and not region((self.cgwsel >> 4) & 3):
+            halve = bool(self.cgadsub & 0x40) and not black
+            other = self.fixed
+            if self.cgwsel & 2:
+                sub, sub_index, _ = self.front(x, y, screen(self.ts, self.tsw))
+                if sub == BACKDROP:
+                    halve = False           # the fixed colour, never halved here
+                else:
+                    other = self.cgram[sub_index]
+            out = 0
+            for shift in (0, 5, 10):
+                a, b = (colour >> shift) & 31, (other >> shift) & 31
+                c = a - b if self.cgadsub & 0x80 else a + b
+                if halve:
+                    c >>= 1
+                out |= max(0, min(31, c)) << shift
+            colour = out
         if self.bright == 0:
             return 0
         out = 0
@@ -274,11 +444,14 @@ class Ppu:
             self.bright = d & 15
             if was and not self.fblank and self.v == self.vblank_line():
                 self.oam_addr = self.oam_reload << 1
+        elif a == 0x01:
+            self.obsel = d
         elif a == 0x02:
             self.oam_reload = (self.oam_reload & 0x100) | d
             self.oam_addr = self.oam_reload << 1
         elif a == 0x03:
             self.oam_reload = (self.oam_reload & 0xFF) | ((d & 1) << 8)
+            self.oam_rot = d >> 7
             self.oam_addr = self.oam_reload << 1
         elif a == 0x04:
             at = self.oam_addr
@@ -344,8 +517,33 @@ class Ppu:
             else:
                 self.cg_lsb = d
             self.cg_addr = (self.cg_addr + 1) & 0x1FF
+        elif 0x23 <= a <= 0x25:
+            self.wsel[2 * (a - 0x23)] = d & 15
+            self.wsel[2 * (a - 0x23) + 1] = d >> 4
+        elif 0x26 <= a <= 0x29:
+            self.wh[a - 0x26] = d
+        elif a == 0x2A:
+            for k in range(4):
+                self.wlog[k] = (d >> (2 * k)) & 3
+        elif a == 0x2B:
+            self.wlog[4] = d & 3
+            self.wlog[5] = (d >> 2) & 3
         elif a == 0x2C:
             self.tm = d & 0x1F
+        elif a == 0x2D:
+            self.ts = d & 0x1F
+        elif a == 0x2E:
+            self.tmw = d & 0x1F
+        elif a == 0x2F:
+            self.tsw = d & 0x1F
+        elif a == 0x30:
+            self.cgwsel = d & 0xF2          # bit 0, direct colour: not yet
+        elif a == 0x31:
+            self.cgadsub = d
+        elif a == 0x32:
+            for bit, shift in ((0x20, 0), (0x40, 5), (0x80, 10)):
+                if d & bit:
+                    self.fixed = (self.fixed & ~(31 << shift)) | ((d & 31) << shift)
         elif a == 0x33:
             self.overscan = (d >> 2) & 1
             self.interlace = d & 1
@@ -391,7 +589,7 @@ class Ppu:
             value = (self.ob2 & 0xFE) | (self.opvct >> 8) if self.opv_ff else self.opvct & 0xFF
             self.opv_ff ^= 1
         elif a == 0x3E:
-            value = (self.ob1 & 0x10) | 0x01        # no sprite flags yet
+            value = (self.time_over << 7) | (self.range_over << 6) | (self.ob1 & 0x10) | 0x01
         else:
             value = ((self.field << 7) | (self.latch_flag << 6) | (self.ob2 & 0x20)
                      | ((1 if self.pal else 0) << 4) | 0x03)
@@ -754,16 +952,28 @@ blank (black) and with it on.
     return s
 
 
-def scene(s, rng, mode, lines):
+# Where a script writes the registers of the next line: after this line's
+# last pixel (dot 277) and after the unit has finished reading the next
+# line's sprite tiles, which it starts at dot 278 and which a script must
+# not disturb -- the model does that read all at once.
+H_WRITE = 325
+
+
+def scene(s, rng, mode, lines, sprites=0, windows=False, math=False):
     """Random tiles, maps, palette and registers for a few lines of a mode.
 
     Maps are filled for the rows the lines can reach and character data for
     the first characters only, so that most of what is drawn was written;
     what was not reads as zero on both sides.
     """
-    depths = DEPTH[mode]
+    depths = DEPTH.get(mode)
     s.w(0x00, 0x80)
     s.palette(rng)
+    if depths is None:
+        # No backgrounds in this mode yet: something for sprites to show.
+        depths = (0, 0, 0, 0)
+        for base in (0x0000, 0x2000, 0x5000):
+            s.vram(base, [rng.randrange(0x10000) for _ in range(0x300)])
     # Character data: 0x60 characters a layer (a 16 x 16 tile of character
     # 0x4F reaches 0x60), layers that share a base overlapping.
     bases = [rng.randrange(4), rng.randrange(4), 4 + rng.randrange(2), 7]
@@ -786,12 +996,36 @@ def scene(s, rng, mode, lines):
                     char = rng.choice((0x3FF, 0x3F0, 0x00F, 0x1FF))
                 words.append(char | (rng.randrange(64) << 10))
             s.vram(base << 10, words)
+    if sprites:
+        oam(s, rng, sprites)
     for at in range(lines):
-        configure(s, rng, mode)
-        s.add("to %d 290" % (at + 1))
+        configure(s, rng, mode, sprites, windows, math)
+        s.add("to %d %d" % (at, H_WRITE))
+        if sprites:
+            s.r(0x3E)
+    s.add("to %d %d" % (lines, H_WRITE))
 
 
-def configure(s, rng, mode):
+def oam(s, rng, count, top=-24, bottom=14):
+    """`count` sprites around the first lines, the rest parked at line 129.
+
+    Their characters are whatever the backgrounds' are: the tables overlap.
+    """
+    live = set(rng.sample(range(128), count))
+    low, high = [], [0] * 32
+    for n in range(128):
+        x = rng.choice((rng.randrange(512), rng.randrange(512), rng.randrange(256),
+                        256, 249 + rng.randrange(16), 505 + rng.randrange(7)))
+        y = rng.randrange(top, bottom) & 0xFF if n in live else 0x80
+        tile = rng.choice((rng.randrange(0x60), rng.randrange(0x60), 0x0F, 0xF0, 0xFF, 0xEF))
+        low += [x & 0xFF, y, tile, rng.randrange(0x100)]
+        high[n // 4] |= ((x >> 8) | (rng.randrange(2) << 1)) << (2 * (n % 4))
+    s.wb(0x02, [0x00])
+    s.w(0x03, 0x00)
+    s.wb(0x04, low + high)
+
+
+def configure(s, rng, mode, sprites=0, windows=False, math=False):
     """New scroll, tile sizes, enables and brightness: an HDMA's worth."""
     s.w(0x05, mode | (rng.randrange(2) << 3) | (rng.randrange(16) << 4))
     for k in range(4):
@@ -803,14 +1037,86 @@ def configure(s, rng, mode):
     tm = rng.randrange(0x20)
     s.w(0x2C, tm if rng.randrange(4) else 0x1F)
     s.w(0x00, rng.choice((0x0F, 0x0F, 0x0F, 0x0F, 0x08, 0x01, 0x00, 0x8F)))
+    if sprites:
+        s.w(0x01, rng.randrange(0x100))
+        # Which sprite is in front: sprite 0, or the one $2102/3 points at.
+        if rng.randrange(3) == 0:
+            s.wb(0x02, [rng.randrange(0x100)])
+            s.w(0x03, 0x80 if rng.randrange(3) else 0x00)
+    if windows:
+        for a in (0x23, 0x24, 0x25, 0x2A, 0x2B, 0x2E, 0x2F):
+            s.w(a, rng.randrange(0x100))
+        for a in (0x26, 0x28):
+            left = rng.randrange(0x100)
+            right = rng.randrange(0x100) if rng.randrange(4) else left
+            s.wb(a, [left])
+            s.wb(a + 1, [right])
+    if math:
+        s.w(0x2D, rng.randrange(0x20))
+        # Not uniform: with every field random, a rule that needs four of
+        # them to line up (halving under a clip to black, say) goes a
+        # whole script without being drawn once.
+        clip = rng.choice((0, 0, 1, 2, 3, 3))
+        prevent = rng.choice((0, 0, 0, 0, 1, 2, 3))
+        s.w(0x30, (clip << 6) | (prevent << 4) | (rng.choice((2, 2, 0))) | rng.randrange(2)
+            | (rng.randrange(4) << 2))
+        s.w(0x31, (rng.choice((0x00, 0x00, 0x80)) | rng.choice((0x00, 0x40))
+                   | (0x3F if rng.randrange(2) else rng.randrange(0x40))))
+        for bit in (0x20, 0x40, 0x80):
+            s.w(0x32, bit | rng.randrange(32))
 
 
-def script_mode(mode, seed, lines, about):
+def script_mode(mode, seed, lines, about, **features):
     def build():
         s = Script(about)
-        scene(s, random.Random(seed), mode, lines)
+        scene(s, random.Random(seed), mode, lines, **features)
         return s
     return build
+
+
+def script_sprite_limits():
+    s = Script("""
+The two limits and their flags, on the dots [FS] gives. Thirty-two sprites
+on a line and then thirty-three: bit 6 of $213E goes up on the dot the
+thirty-third is looked at, two dots a sprite from dot 0 of the line
+before. Thirty-four tiles and then thirty-five: bit 7 goes up at dot 0 of
+the line they are on, and the tiles that go missing are the front
+sprites'. Sprites are 8 x 8 and 16 x 16 here.
+""")
+    rng = random.Random(0x213E)
+    s.w(0x00, 0x80)
+    s.palette(rng)
+    s.vram(0x0000, [rng.randrange(0x10000) for _ in range(0x100 * 16)])
+    low = [0, 0x80, 0, 0] * 128
+    high = [0] * 32
+
+    def put(n, x, y, large):
+        low[4 * n:4 * n + 4] = [x & 0xFF, y, rng.randrange(0x100), rng.randrange(0x100) & 0xFE]
+        high[n // 4] |= ((x >> 8) | (large << 1)) << (2 * (n % 4))
+
+    for i in range(32):                      # 32 sprites, 32 tiles: line 3 on
+        put(i, 8 * i, 2, 0)
+    for i in range(16):                      # 18 sprites, 34 tiles: line 13 on
+        put(40 + i, 16 * i, 12, 1)
+    put(56, 3, 12, 0)
+    put(57, 250, 12, 0)
+    for i in range(33):                      # 33 sprites: line 31 on
+        put(64 + i, (7 * i) & 0xFF, 30, 0)
+    for i in range(17):                      # 18 sprites, 35 tiles: line 41 on
+        put(100 + i, 15 * i, 40, 1)
+    put(117, 100, 40, 0)
+    s.wb(0x02, [0x00])
+    s.w(0x03, 0x00)
+    s.wb(0x04, low + high)
+    s.w(0x01, 0x00)
+    s.w(0x05, 0x09)
+    s.w(0x2C, 0x10)
+    s.w(0x00, 0x0F)
+    for v, h in ((2, 300), (9, 300), (12, 300), (13, 1), (27, 300), (30, 191), (30, 192),
+                 (30, 300), (31, 0), (40, 339), (41, 0), (42, 0)):
+        s.add("to %d %d" % (v, h))
+        s.r(0x3E)
+    return s
 
 
 def script_scroll_latch():
@@ -835,7 +1141,7 @@ their own high byte.
     for _ in range(10):
         for _ in range(rng.randrange(1, 5)):
             s.w(rng.choice((0x0D, 0x0D, 0x0E, 0x0E, 0x0F, 0x10, 0x11, 0x14)), rng.randrange(0x100))
-        s.add("to %d 290" % line)
+        s.add("to %d %d" % (line, H_WRITE))
         line += 1
     return s
 
@@ -852,11 +1158,10 @@ def script_frame(pal, overscan, interlace, about):
         s.vram(0x4000, [rng.randrange(0x40) | (rng.randrange(64) << 10) for _ in range(0x400)])
         s.w(0x05, 0x10)
         s.w(0x07, 0x41)
-        s.w(0x2C, 0x01)
+        s.w(0x2C, 0x11)
         s.w(0x33, (overscan << 2) | interlace)
-        s.wb(0x02, [0x00])
-        s.w(0x03, 0x00)
-        s.wb(0x04, [rng.randrange(0x100) for _ in range(0x60)])
+        oam(s, rng, 128, 0, 256)
+        s.w(0x01, 0x60)
         s.wb(0x02, [0x23])
         s.w(0x00, 0x0F)
         last = (312 if pal else 262) - 1
@@ -867,6 +1172,7 @@ def script_frame(pal, overscan, interlace, about):
                          (last, 339)):
                 s.add("to %d %d" % (v, h))
                 s.add("s")
+                s.r(0x3E)
                 if (v, h) == (vbl, 9):
                     s.r(0x38)            # moves the OAM address; dot 10 puts it back
                 if (v, h) == (vbl, 10):
@@ -897,6 +1203,32 @@ Mode 1: two layers of sixteen colours and one of four, with BG3's
 priority bit of $2105 both ways.
 """)),
     ("mode1_b", script_mode(1, 0xB1, 10, "Mode 1 again, other numbers.")),
+    ("sprite_limits", script_sprite_limits),
+    ("sprites_a", script_mode(1, 0x0B1, 10, """
+Sprites over mode 1: all 128 of them around the first lines, so that most
+lines have more than 32 and more than 34 tiles; every line under a new
+$2101 (all eight size pairs, both tables) and sometimes a new first sprite.
+""", sprites=128)),
+    ("sprites_b", script_mode(0, 0x0B2, 10, """
+Sprites over mode 0: 24 of them, so that the limits are mostly not reached.
+""", sprites=24)),
+    ("sprites_c", script_mode(7, 0x0B3, 6, """
+Sprites alone, in a mode whose backgrounds are not built.
+""", sprites=40)),
+    ("windows_a", script_mode(1, 0x2123, 10, """
+The two windows over mode 1 and sprites: every line new edges (sometimes
+crossed, sometimes one dot wide), new enables and inversions per layer,
+new combining logic and new main-screen masking.
+""", sprites=40, windows=True)),
+    ("windows_b", script_mode(0, 0x2124, 10, "Windows over mode 0.",
+                              sprites=16, windows=True)),
+    ("math_a", script_mode(1, 0x2130, 12, """
+Colour math over mode 1, sprites and windows: every line a new sub screen,
+a new fixed colour, add or subtract, halved or not, per-layer enables, and
+the colour window clipping the main screen or preventing the math.
+""", sprites=40, windows=True, math=True)),
+    ("math_b", script_mode(0, 0x2131, 12, "Colour math over mode 0.",
+                           sprites=16, windows=True, math=True)),
     ("frame_ntsc", script_frame(False, False, False, """
 Two whole frames at 60 Hz: 262 lines, vertical blank from line 225, the
 OAM address reloaded at dot 10 of that line, the field flag, and the short
