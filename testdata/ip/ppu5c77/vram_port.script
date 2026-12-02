@@ -1,0 +1,701 @@
+# The VRAM port with the display blanked: the three steps, stepping on the
+# low or the high byte, the three address translations, the prefetch that
+# reads one access behind, bit 15 of the address going nowhere; then the
+# same accesses on a drawn line, which must change nothing.
+w 00 80
+w 15 80
+wp 16 0000
+wp 18 1234 1335 1436 1537 1638 1739 183a 193b 1a3c 1b3d 1c3e 1d3f
+wp 18 1e40 1f41 2042 2143 2244 2345 2446 2547 2648 2749 284a 294b
+wp 18 2a4c 2b4d 2c4e 2d4f 2e50 2f51 3052 3153 3254 3355 3456 3557
+wp 18 3658 3759 385a 395b 3a5c 3b5d 3c5e 3d5f 3e60 3f61 4062 4163
+wp 18 4264 4365 4466 4567 4668 4769 486a 496b 4a6c 4b6d 4c6e 4d6f
+wp 18 4e70 4f71 5072 5173 5274 5375 5476 5577 5678 5779 587a 597b
+wp 18 5a7c 5b7d 5c7e 5d7f 5e80 5f81 6082 6183 6284 6385 6486 6587
+wp 18 6688 6789 688a 698b 6a8c 6b8d 6c8e 6d8f 6e90 6f91 7092 7193
+wp 18 7294 7395 7496 7597 7698 7799 789a 799b 7a9c 7b9d 7c9e 7d9f
+wp 18 7ea0 7fa1 80a2 81a3 82a4 83a5 84a6 85a7 86a8 87a9 88aa 89ab
+wp 18 8aac 8bad 8cae 8daf 8eb0 8fb1 90b2 91b3 92b4 93b5 94b6 95b7
+wp 18 96b8 97b9 98ba 99bb 9abc 9bbd 9cbe 9dbf 9ec0 9fc1 a0c2 a1c3
+wp 18 a2c4 a3c5 a4c6 a5c7 a6c8 a7c9 a8ca a9cb aacc abcd acce adcf
+wp 18 aed0 afd1 b0d2 b1d3 b2d4 b3d5 b4d6 b5d7 b6d8 b7d9 b8da b9db
+wp 18 badc bbdd bcde bddf bee0 bfe1 c0e2 c1e3 c2e4 c3e5 c4e6 c5e7
+wp 18 c6e8 c7e9 c8ea c9eb caec cbed ccee cdef cef0 cff1 d0f2 d1f3
+wp 18 d2f4 d3f5 d4f6 d5f7 d6f8 d7f9 d8fa d9fb dafc dbfd dcfe ddff
+wp 18 df00 e001 e102 e203 e304 e405 e506 e607 e708 e809 e90a ea0b
+wp 18 eb0c ec0d ed0e ee0f ef10 f011 f112 f213 f314 f415 f516 f617
+wp 18 f718 f819 f91a fa1b fb1c fc1d fd1e fe1f ff20 0021 0122 0223
+wp 18 0324 0425 0526 0627 0728 0829 092a 0a2b 0b2c 0c2d 0d2e 0e2f
+wp 18 0f30 1031 1132 1233 1334 1435 1536 1637 1738 1839 193a 1a3b
+wp 18 1b3c 1c3d 1d3e 1e3f 1f40 2041 2142 2243 2344 2445 2546 2647
+wp 18 2748 2849 294a 2a4b 2b4c 2c4d 2d4e 2e4f 2f50 3051 3152 3253
+wp 18 3354 3455 3556 3657 3758 3859 395a 3a5b 3b5c 3c5d 3d5e 3e5f
+wp 18 3f60 4061 4162 4263 4364 4465 4566 4667 4768 4869 496a 4a6b
+wp 18 4b6c 4c6d 4d6e 4e6f 4f70 5071 5172 5273 5374 5475 5576 5677
+wp 18 5778 5879 597a 5a7b 5b7c 5c7d 5d7e 5e7f 5f80 6081 6182 6283
+wp 18 6384 6485 6586 6687 6788 6889 698a 6a8b 6b8c 6c8d 6d8e 6e8f
+wp 18 6f90 7091 7192 7293 7394 7495 7596 7697 7798 7899 799a 7a9b
+wp 18 7b9c 7c9d 7d9e 7e9f 7fa0 80a1 81a2 82a3 83a4 84a5 85a6 86a7
+wp 18 87a8 88a9 89aa 8aab 8bac 8cad 8dae 8eaf 8fb0 90b1 91b2 92b3
+w 15 80
+wp 16 7ff8
+wp 18 a000 a001 a002 a003 a004 a005 a006 a007 a008 a009 a00a a00b
+wp 18 a00c a00d a00e a00f
+w 15 80
+wp 16 0032
+r 39
+r 3a
+r 39
+r 3a
+r 3a
+r 39
+r 39
+r 3a
+r 3a
+w 15 00
+wp 16 0079
+r 39
+r 3a
+r 39
+r 3a
+r 3a
+r 39
+r 39
+r 3a
+r 3a
+w 15 81
+wp 16 00f9
+r 39
+r 3a
+r 39
+r 3a
+r 3a
+r 39
+r 39
+r 3a
+r 3a
+w 15 01
+wp 16 002a
+r 39
+r 3a
+r 39
+r 3a
+r 3a
+r 39
+r 39
+r 3a
+r 3a
+w 15 82
+wp 16 0082
+r 39
+r 3a
+r 39
+r 3a
+r 3a
+r 39
+r 39
+r 3a
+r 3a
+w 15 03
+wp 16 0088
+r 39
+r 3a
+r 39
+r 3a
+r 3a
+r 39
+r 39
+r 3a
+r 3a
+w 15 83
+wp 16 0046
+r 39
+r 3a
+r 39
+r 3a
+r 3a
+r 39
+r 39
+r 3a
+r 3a
+w 15 80
+w 16 05
+r 39
+r 3a
+w 17 01
+r 39
+r 3a
+r 39
+r 3a
+wp 16 fffe
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+w 15 84
+wp 16 1807
+wp 18 eacd ac7f 0155 ccaa 2c59
+w 15 80
+wp 16 1838
+r 39
+r 3a
+wp 16 1840
+r 39
+r 3a
+wp 16 1848
+r 39
+r 3a
+wp 16 1850
+r 39
+r 3a
+wp 16 1858
+r 39
+r 3a
+w 15 84
+wp 16 1807
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+w 15 84
+wp 16 1047
+wp 18 8e5e 1227 2467 8d90 6e57
+w 15 80
+wp 16 103a
+r 39
+r 3a
+wp 16 1042
+r 39
+r 3a
+wp 16 104a
+r 39
+r 3a
+wp 16 1052
+r 39
+r 3a
+wp 16 105a
+r 39
+r 3a
+w 15 84
+wp 16 1047
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+w 15 88
+wp 16 1c02
+wp 18 1729 5d86 d7dc 434f 8671
+w 15 80
+wp 16 1c10
+r 39
+r 3a
+wp 16 1c18
+r 39
+r 3a
+wp 16 1c20
+r 39
+r 3a
+wp 16 1c28
+r 39
+r 3a
+wp 16 1c30
+r 39
+r 3a
+w 15 88
+wp 16 1c02
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+w 15 88
+wp 16 1943
+wp 18 b8d4 7d3d a91b f489 216d
+w 15 80
+wp 16 181d
+r 39
+r 3a
+wp 16 1825
+r 39
+r 3a
+wp 16 182d
+r 39
+r 3a
+wp 16 1835
+r 39
+r 3a
+wp 16 183d
+r 39
+r 3a
+w 15 88
+wp 16 1943
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+w 15 8c
+wp 16 1403
+wp 18 86e4 b45e b4f7 1f90 d4eb
+w 15 80
+wp 16 1418
+r 39
+r 3a
+wp 16 1420
+r 39
+r 3a
+wp 16 1428
+r 39
+r 3a
+wp 16 1430
+r 39
+r 3a
+wp 16 1438
+r 39
+r 3a
+w 15 8c
+wp 16 1403
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+w 15 8c
+wp 16 1283
+wp 18 66c9 f456 6ab4 ba4d b8a4
+w 15 80
+wp 16 101d
+r 39
+r 3a
+wp 16 1025
+r 39
+r 3a
+wp 16 102d
+r 39
+r 3a
+wp 16 1035
+r 39
+r 3a
+wp 16 103d
+r 39
+r 3a
+w 15 8c
+wp 16 1283
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+w 15 04
+wp 16 1805
+wp 18 13cc 6753 608c 0b88 785d
+w 15 80
+wp 16 1828
+r 39
+r 3a
+wp 16 1830
+r 39
+r 3a
+wp 16 1838
+r 39
+r 3a
+wp 16 1840
+r 39
+r 3a
+wp 16 1848
+r 39
+r 3a
+w 15 04
+wp 16 1805
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+w 15 04
+wp 16 14c1
+wp 18 0c8c b9fb 15e9 4233 a437
+w 15 80
+wp 16 140e
+r 39
+r 3a
+wp 16 1416
+r 39
+r 3a
+wp 16 141e
+r 39
+r 3a
+wp 16 1426
+r 39
+r 3a
+wp 16 142e
+r 39
+r 3a
+w 15 04
+wp 16 14c1
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+w 15 89
+wp 16 1005
+wp 18 c476 d80e 0525 fec9 82a3
+w 15 80
+wp 16 1028
+r 39
+r 3a
+wp 16 1128
+r 39
+r 3a
+wp 16 1029
+r 39
+r 3a
+wp 16 1129
+r 39
+r 3a
+wp 16 102a
+r 39
+r 3a
+w 15 89
+wp 16 1005
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+w 15 89
+wp 16 1041
+wp 18 254b 4a2c 2942 fea0 8930
+w 15 80
+wp 16 1009
+r 39
+r 3a
+wp 16 1109
+r 39
+r 3a
+wp 16 100a
+r 39
+r 3a
+wp 16 110a
+r 39
+r 3a
+wp 16 100b
+r 39
+r 3a
+w 15 89
+wp 16 1041
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+w 15 8e
+wp 16 1404
+wp 18 0b84 8973 e29a fd98 fe9f
+w 15 80
+wp 16 1420
+r 39
+r 3a
+wp 16 1421
+r 39
+r 3a
+wp 16 1422
+r 39
+r 3a
+wp 16 1423
+r 39
+r 3a
+wp 16 1424
+r 39
+r 3a
+w 15 8e
+wp 16 1404
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+w 15 8e
+wp 16 1e85
+wp 18 ad5b 8e32 8241 d061 68a1
+w 15 80
+wp 16 1c2d
+r 39
+r 3a
+wp 16 1c2e
+r 39
+r 3a
+wp 16 1c2f
+r 39
+r 3a
+wp 16 2028
+r 39
+r 3a
+wp 16 2029
+r 39
+r 3a
+w 15 8e
+wp 16 1e85
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+w 15 85
+wp 16 1001
+wp 18 b543 2b9e 77bb ff2c af9a
+w 15 80
+wp 16 1008
+r 39
+r 3a
+wp 16 1009
+r 39
+r 3a
+wp 16 100a
+r 39
+r 3a
+wp 16 100b
+r 39
+r 3a
+wp 16 100c
+r 39
+r 3a
+w 15 85
+wp 16 1001
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+w 15 85
+wp 16 1c61
+wp 18 d2ca b60b fc39 048a 182c
+w 15 80
+wp 16 1c0b
+r 39
+r 3a
+wp 16 1c0c
+r 39
+r 3a
+wp 16 1c0d
+r 39
+r 3a
+wp 16 1c0e
+r 39
+r 3a
+wp 16 1c0f
+r 39
+r 3a
+w 15 85
+wp 16 1c61
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+w 15 8b
+wp 16 1c03
+wp 18 1e0f 3ded cc54 5f79 3756
+w 15 80
+wp 16 1c18
+r 39
+r 3a
+wp 16 1c1a
+r 39
+r 3a
+wp 16 1c1c
+r 39
+r 3a
+wp 16 1c1e
+r 39
+r 3a
+wp 16 1e18
+r 39
+r 3a
+w 15 8b
+wp 16 1c03
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+w 15 8b
+wp 16 1d04
+wp 18 cfc5 65bf af55 5fd5 0ae8
+w 15 80
+wp 16 1c24
+r 39
+r 3a
+wp 16 1c26
+r 39
+r 3a
+wp 16 1e20
+r 39
+r 3a
+wp 16 1e22
+r 39
+r 3a
+wp 16 1e24
+r 39
+r 3a
+w 15 8b
+wp 16 1d04
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+w 15 80
+wp 16 0010
+wp 18 beef cafe
+r 39
+r 3a
+r 39
+r 3a
+wp 16 0020
+w 00 0f
+to 1 30
+wp 18 5555 6666
+wp 16 0021
+r 39
+r 3a
+r 39
+r 3a
+to 1 300
+w 00 8f
+wp 16 001f
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a
+r 39
+r 3a

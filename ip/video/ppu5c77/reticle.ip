@@ -1,0 +1,46 @@
+# ppu5c77: the picture unit of a Super Nintendo compatible console — the
+# function of both picture chips (5C77 and 5C78) behind the one register
+# map at $2100-$213F, as `docs/snes.md` §3.4 contracts it.
+#
+# NOT ALL OF IT IS BUILT. Here so far: the raster counters and blanking
+# flags, the register port with VRAM, OAM and CGRAM behind their latches
+# and increment rules, the multiplier, the counter latches, open bus, and
+# the tiled backgrounds of modes 0 and 1. Not here: sprites, the sub
+# screen and colour math, windows, mosaic, modes 2-7, hi-res, interlaced
+# drawing. README.md says what each part was checked against.
+#
+# Everything here is implemented from the published description of the
+# part's behaviour. The package contains no game data and needs none.
+name ppu5c77
+version 0.1.0
+license MIT
+description "SNES-compatible picture unit, in progress: H/V counters and blanking, the $2100-$213F register port with VRAM, OAM and CGRAM access, the multiplier, counter latches, open bus, mode 0 and mode 1 backgrounds; no sprites, colour math, windows or modes 2-7 yet"
+
+top ppu5c77
+target xc7
+
+source rtl/ppu5c77.v
+
+param PAL int 0 0..1
+
+port clk in
+port rst_n in
+port dot_en in
+port b_addr in 6
+port b_din in 8
+port b_dout out 8
+port b_oe out
+port b_rd in
+port b_wr in
+port wrio7 in
+port h out 9
+port v out 9
+port hblank out
+port vblank out
+port field out
+port dot_long out
+port pix_valid out
+port pix_x out 9
+port pix_y out 9
+port pix_rgb out 15
+port hires out

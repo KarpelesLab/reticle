@@ -1,0 +1,85 @@
+# The counters and the blanking flags around every edge of the first lines:
+# the horizontal blank ending at dot 1 and beginning at dot 274, the field
+# flag turning over at dot 1 of line 0, the two long dots, the wrap from dot
+# 339, and where pixels begin and end on a line with the display forced
+# blank (black) and with it on.
+s
+dots 1
+s
+dots 1
+s
+dots 1
+s
+dots 1
+s
+to 0 21
+s
+dots 1
+s
+dots 1
+s
+dots 1
+s
+dots 1
+s
+dots 1
+to 0 272
+s
+dots 1
+s
+dots 1
+s
+dots 1
+s
+dots 1
+s
+dots 1
+to 0 321
+s
+dots 1
+s
+dots 1
+s
+dots 1
+s
+dots 1
+s
+dots 1
+to 0 326
+s
+dots 1
+s
+dots 1
+s
+dots 1
+s
+dots 1
+s
+dots 1
+to 0 337
+s
+dots 1
+s
+dots 1
+s
+dots 1
+s
+dots 1
+s
+dots 1
+to 1 20
+s
+to 1 280
+w 00 0f
+w 21 00
+ww 22 7c1f
+to 2 21
+s
+dots 3
+w 00 07
+to 2 150
+w 00 80
+to 2 200
+w 00 0a
+to 3 0
+s

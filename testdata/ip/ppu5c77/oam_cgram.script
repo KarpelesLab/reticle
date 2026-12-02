@@ -1,0 +1,218 @@
+# OAM and CGRAM through their ports: the low byte held until the high one
+# is written, the 32 bytes of the high table written at once and mirrored to
+# the top of the ten-bit address, the address reloaded by either address
+# register, CGRAM's fifteenth bit and the open-bus bit that reads in its
+# place, the read ports stepping the same addresses the write ports do.
+w 00 80
+wb 02 00
+w 03 00
+wb 04 b9 ea 07 66 28 35 b0 19 66 54 1e 2e cb 82 cd 97 a8 e7 78 dd 4f 9e a1 97
+wb 04 36 11 fb c0 18 94 d8 65 3d 0f 25 ab 09 ac 44 1c f1 89 74 91 69 33 87 4f
+wb 04 eb eb aa 6f a1 9b 89 03 71 4d 84 65 4c b4 46 14
+wb 02 00
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+wb 02 08
+wb 04 11 22 33
+wb 02 08
+r 38
+r 38
+r 38
+r 38
+wb 02 10
+wb 04 01 02
+r 38
+wb 04 03
+wb 02 10
+r 38
+r 38
+r 38
+r 38
+w 03 01
+wb 04 cf 00 d3 e1 08 b8 94 a1 ad 83 07 c8 6d 1b 46 be db dd 81 b6 5e fa e3 4d
+wb 04 7a 1b 86 ee f6 2a 98 48 97 72 bd 7a b6 82 83 53
+w 03 01
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+wb 02 f8
+w 03 01
+wb 04 a1 b2 c3
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+r 38
+wb 02 04
+w 03 00
+wb 04 77 88 99 aa
+w 03 00
+r 38
+r 38
+r 38
+r 38
+w 21 00
+ww 22 7221 4720 ba3f 3445 225c 08c2 95d0 bd6d 4ef3 f890 6a6d 8586
+ww 22 5a7c b6da 4775 d6fb ad88 e0c3 3aba 8aa2 5e4f 6fec 9a35 657f
+ww 22 7980 7959 847d f511 4d07 1006 5510 1208 0617 1c07 17ec 31c0
+ww 22 3db1 a460 8ab9 45db 40bf b6f6 dfcc 5d28 b0e1 5409 024d c261
+ww 22 6ac6 6004 f9c0 a435 d43c 8da2 4d88 ab27 a4e2 fae3 8c3c 7275
+ww 22 38fa 6511 3b5c c88c faff 3458 db91 9c68 7563 ac3f 4d38 fa13
+ww 22 f886 0493 90c1 6ac8 97ae 885c a66c 7b41 f86b 6193 708a fb27
+ww 22 2422 9a22 fdf9 303c 6f9d c0ed 60b0 fe8b 6a96 cc49 7d2f aeda
+ww 22 21d8 c522 33b1 2ab0 be20 d40f 844e fee9 0bea 2e67 d5f3 4306
+ww 22 dde9 725c e1d3 b1c1 1fb5 f66d 7ff0 17a4 22f6 a219 f2ff dd89
+ww 22 63f2 56f2 8476 13ad a317 5674 e650 9b6c 139f 9b2e 2285 bbe1
+ww 22 79fa 8751 b6b0 710e aafa 38fc d2a8 7de0 da4d 4e8c 6a73 1311
+ww 22 0ddf 6c9b 0b94 cc82 7b9c fdc5 3285 247e 7218 7546 8c73 bfbc
+ww 22 eebe ef02 ac51 4fe4 4fd8 bbe5 5d6c ccd0 7beb 02d9 39b1 8c48
+ww 22 3333 1fd7 b584 e3b2 f05a d70d 4866 5c12 a0fe d83e 9d73 2c27
+ww 22 ba7c 4e6d c5dd 1570 33fb 65c3 ebbc 2a0d 5280 da9c 2596 cfa0
+ww 22 6849 4c77 33b0 de26 6652 0bdb b999 3b75 595f 4a02 deaa c971
+ww 22 1299 8e1d 2daf 5c02 441b e201 cf3a aebf 3e60 d097 b37c 1011
+ww 22 898d 69c8 b5fb 6393 7cd6 ea5a 84cb b194 44ad bfc1 e3d3 c629
+ww 22 6b21 e79c 9d69 ad92 d53d 4df2 06e1 98cf 9ade 12b7 4a97 4307
+ww 22 7327 4481 9eb2 7637 534e 95ec 2165 1e37 7ef6 a0fd ea17 f82d
+ww 22 4e03 3086 bdf8 2009
+wb 22 5a
+w 21 00
+r 3b
+r 3b
+r 3b
+r 3b
+r 3b
+r 3b
+r 3b
+r 3b
+r 3b
+r 3b
+r 3b
+r 3b
+w 21 fe
+r 3b
+r 3b
+r 3b
+r 3b
+r 3b
+r 3b
+w 21 40
+wb 22 12
+r 3b
+wb 22 34 ff ff
+w 21 40
+r 3b
+r 3b
+r 3b
+r 3b
+r 3b
+r 3b
+r 3f
+w 21 41
+r 3b
+r 3b
+r 3b
+r 3b

@@ -1,0 +1,231 @@
+# The read-only registers that are not memory: the multiplier and the latch
+# its two operands share with the mode 7 registers, the counter latches with
+# their two read flip-flops, `wrio7` gating and causing a latch, the two
+# open-bus latches and every address that reads one, and the addresses the
+# unit leaves undriven.
+r 34
+r 35
+r 36
+wb 1b 02 00
+w 1c 03
+r 34
+r 35
+r 36
+wb 1b ff 7f
+w 1c 7f
+r 34
+r 35
+r 36
+wb 1b 00 80
+w 1c 80
+r 34
+r 35
+r 36
+wb 1b ff ff
+w 1c 01
+r 34
+r 35
+r 36
+wb 1b 34 12
+w 1c fe
+r 34
+r 35
+r 36
+wb 1b dc fe
+w 1c 56
+r 34
+r 35
+r 36
+w 1b 92
+w 1b 5c
+w 20 dd
+w 1b 37
+w 1c 28
+r 34
+r 35
+r 36
+w 1b db
+w 1b 7c
+w 0e 81
+w 1b 8e
+w 1c 6b
+r 34
+r 35
+r 36
+w 1b f1
+w 1b 09
+w 1e 83
+w 1b dc
+w 1c 1f
+r 34
+r 35
+r 36
+w 1b ad
+w 1b 6a
+w 0e ec
+w 1b 06
+w 1c fc
+r 34
+r 35
+r 36
+w 1b d5
+w 1b 37
+w 0d 78
+w 1b 6c
+w 1c f7
+r 34
+r 35
+r 36
+w 1b c3
+w 1b f2
+w 1f 5e
+w 1b 20
+w 1c 03
+r 34
+r 35
+r 36
+r 3c
+r 3c
+r 3d
+r 3d
+r 3f
+to 0 300
+r 37
+r 3f
+r 3f
+r 3c
+r 3c
+r 3d
+r 3d
+to 1 7
+r 37
+r 3c
+r 3d
+r 3f
+r 3c
+r 3d
+r 3c
+r 3d
+io 0
+dots 3
+r 3f
+r 3c
+r 3c
+r 3d
+r 3d
+r 37
+r 3f
+r 3c
+r 3c
+io 1
+dots 5
+r 37
+r 3f
+r 3c
+r 3c
+r 3f
+w 1b 00
+w 1b 12
+w 1c 34
+r 35
+r 3e
+r 04
+r 05
+r 06
+r 08
+r 09
+r 0a
+r 14
+r 15
+r 16
+r 36
+r 18
+r 19
+r 1a
+r 24
+r 25
+r 26
+r 28
+r 29
+r 2a
+r 3e
+w 1c 10
+r 34
+r 35
+r 3e
+r 3e
+w 21 00
+ww 22 7fff
+w 21 00
+r 3b
+r 3f
+r 3c
+r 3c
+r 3d
+r 3d
+r 3b
+r 3f
+r 00
+r 01
+r 02
+r 03
+r 04
+r 05
+r 06
+r 07
+r 08
+r 09
+r 0a
+r 0b
+r 0c
+r 0d
+r 0e
+r 0f
+r 10
+r 11
+r 12
+r 13
+r 14
+r 15
+r 16
+r 17
+r 18
+r 19
+r 1a
+r 1b
+r 1c
+r 1d
+r 1e
+r 1f
+r 20
+r 21
+r 22
+r 23
+r 24
+r 25
+r 26
+r 27
+r 28
+r 29
+r 2a
+r 2b
+r 2c
+r 2d
+r 2e
+r 2f
+r 30
+r 31
+r 32
+r 33
+r 34
+r 35
+r 36
+r 37
+r 38
+r 39
+r 3a
+r 3b
+r 3c
+r 3d
+r 3e
+r 3f
