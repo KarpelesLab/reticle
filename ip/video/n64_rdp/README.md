@@ -136,10 +136,14 @@ nothing here built or measured.
    look made for that.
 4. **Textured rectangles, then triangles.** The reciprocal is a
    priority encoder over fifteen bits, a 64-entry table of 16 bits, one
-   8 × 8 multiply and two of 16 bits by 17. Level of detail asks for it three
-   times a pixel — the pixel, its neighbour, the one below — which is
-   the argument for one divider used in turn, and only when
-   `tex_lod_en` is set. The filter is two 5 × 9 multiplies a channel.
+   8 × 8 multiply and two of 16 bits by 17. The filter is two 5 × 9
+   multiplies a channel. **Level of detail is not to be built here for
+   now** (decided 2026-12-03): in the model it is recalled from end to
+   end, held by nothing, and asks for the reciprocal three times a
+   pixel — the pixel, its neighbour, the one below. The RTL is to draw
+   level 0 whatever `tex_lod_en` says, and this page is to say so under
+   "What is not done" when textures arrive; the corpus must then leave
+   `tex_lod_en` clear, or the RTL and the model part.
 5. **The blender.** Two 5 × 8 multiplies a channel a pass. The
    division is by a multiple of four from 4 to 64, so by one of
    sixteen: a small table of reciprocals.
@@ -147,7 +151,7 @@ nothing here built or measured.
    Until then memory's coverage reads as full, which is the part's
    behaviour only while `image_read_en` is clear.
 7. **XBUS**, through the port `docs/n64.md` section 10 proposes for
-   `n64_rsp`.
+   `n64_rsp`, which that package's owner is building.
 
 One thing a console's pictures say about the part's own pipeline, for
 whoever wants its timing and not only its pixels: a change to a
