@@ -1042,15 +1042,12 @@ fn systemtest_rom() -> Option<(Vec<u8>, bool)> {
 /// Why a test of the ROM's may fail here: what its name starts with, and
 /// what the executor lacks. A failure that fits none of these is a
 /// failure of this test.
-const EXCUSED: [(&str, &str); 1] = [(
-    "MI Repeat: ",
-    "MI's repeat mode is stored and has no effect",
-)];
+const EXCUSED: [(&str, &str); 0] = [];
 
 /// What the pinned ROM says on this executor: tests run, tests failed.
 /// A change that makes more of them pass must lower the second number
 /// here, which is the point of pinning it.
-const PINNED_VERDICT: (u32, u32) = (3721, 5);
+const PINNED_VERDICT: (u32, u32) = (3721, 0);
 
 /// n64-systemtest, booted as a ROM through its own libdragon boot code
 /// (`Machine::boot_ipl3`), runs to its last line of text, and the verdict
@@ -1116,7 +1113,7 @@ fn n64_systemtest_runs_to_its_last_line() {
         &text[text.len().saturating_sub(2000)..]
     );
 
-    // "Finished in 6.15s. Base: Failed 5 of 3721 tests (99% success rate)"
+    // "Finished in 6.15s. Base: Failed 0 of 3721 tests (99% success rate)"
     let verdict = text
         .lines()
         .find(|l| l.starts_with("Finished in "))

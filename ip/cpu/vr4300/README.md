@@ -316,9 +316,9 @@ assembler, whose encodings QEMU accepts.
 **The model has since run a real program, and the RTL has not.** The
 model's transcription to Rust (`tests/n64/`, held to the model by this
 corpus) runs n64-systemtest's own ROM, compiled by rustc and booted by
-libdragon's boot code, to its last line: of its 3 721 tests the 9 that
-fail are all tests of something that executor does not have — an RDP,
-MI's repeat mode — and every test of the integer core, the exceptions,
+libdragon's boot code, to its last line: of its 3 721 tests the 4 that
+fail are all tests of something that executor does not have — an
+RDP — and every test of the integer core, the exceptions,
 the TLB, CP0, the privilege modes, CP1, the caches and reverse endian
 passes. That is the model held to
 consoles by a ROM rather than by the 762 values transcribed from its

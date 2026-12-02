@@ -66,6 +66,10 @@ pub struct Console {
     /// The RDP, with the DP registers in it.
     pub rdp: Rdp,
     mi_mode: u32,
+    /// The repeat write just made, while the second half of the
+    /// doubleword store it may have been is still to come: where it
+    /// began.
+    mi_repeated: Option<u32>,
     mi_intr: u32,
     mi_mask: u32,
     vi: [u32; 14],
@@ -104,6 +108,7 @@ impl Console {
             rsp_event: None,
             rdp: Rdp::new(),
             mi_mode: 0,
+            mi_repeated: None,
             mi_intr: 0,
             mi_mask: 0,
             vi: [0; 14],
@@ -485,11 +490,40 @@ impl Console {
 
     // -- MI, VI, DP ----------------------------------------------------------------
 
+    /// MI's repeat mode: armed, the next write to RDRAM — and only that
+    /// one — is written over and over. The doubleword the write is in is
+    /// taken as the start of `count + 1` bytes; of those, the ones from
+    /// the write's own address on are written, each with the byte the bus
+    /// carries for its place in a doubleword: the 32-bit word in both
+    /// halves, or the two halves of a doubleword store. Byte enables are
+    /// not looked at beyond that, so a byte store writes the register
+    /// shifted as the processor shifts it, zeros and all. The address
+    /// wraps inside 2 KiB `[T: mi/repeat.rs — "MI Repeat: SB", "SH",
+    /// "SW", "SD" at every length and sixteen starts, and "Wrap2KiB"]`.
+    /// The wiki describes the mechanism, RI's transfer count overridden
+    /// and the carry out of the low three bits lost `[W: MIPS Interface,
+    /// "Repeat Mode"]`; the rule here is the tests'.
+    ///
+    /// `low_only` is the second half of a doubleword store, whose first
+    /// half has already written its word into both.
+    fn mi_repeat(&mut self, start: u32, word: u32, low_only: bool) {
+        let count = (self.mi_mode & 0x7F) + 1;
+        let (block, base) = (start & !0x7FF, start & 0x7F8);
+        for j in (start & 7)..count {
+            let at = block | ((base + j) & 0x7FF);
+            if low_only && at & 4 == 0 {
+                continue;
+            }
+            self.set_rdram_byte(at, (word >> (24 - 8 * (at & 3))) as u8);
+        }
+    }
+
     fn mi_write(&mut self, pa: u32, v: u32) {
         match pa & 0xC {
             0x0 => {
-                // `[W: MIPS Interface, MI_MODE]`. The repeat ("init") mode
-                // this arms is stored and has no effect here.
+                // `[W: MIPS Interface, MI_MODE]`. Bit 8 arms the repeat
+                // ("init") mode, with a count of bytes less one in bits
+                // 6:0; `mi_repeat` is what it then does.
                 self.mi_mode = (self.mi_mode & !0x7F) | (v & 0x7F);
                 for (clear, bit) in [(7, 7), (9, 8), (12, 9)] {
                     if v >> clear & 1 != 0 {
@@ -672,6 +706,7 @@ impl rsp::Host for Console {
 
 impl Bus for Console {
     fn read(&mut self, given: u32) -> u32 {
+        self.mi_repeated = None;
         let pa = given & !3;
         if let Some(&w) = self.rdram.get((pa >> 2) as usize) {
             return w;
@@ -734,10 +769,26 @@ impl Bus for Console {
         if pa >> 20 == 0x040 && pa >> 16 & 0xF < 4 {
             return;
         }
+        // The low half of a doubleword whose high half was a repeat
+        // write: the pattern is all 64 bits of it.
+        if let Some(start) = self.mi_repeated.take() {
+            self.mi_repeat(start, data, true);
+            return;
+        }
         self.write(pa, data, be);
     }
 
     fn write(&mut self, pa: u32, data: u32, be: u8) {
+        self.mi_repeated = None;
+        if self.mi_mode & 0x80 != 0 && self.rdram.get((pa >> 2) as usize).is_some() {
+            // Where the store began: the first lane it enables.
+            let first = (be << 4).leading_zeros().min(3);
+            let start = (pa & !3) + first;
+            self.mi_repeat(start, data, false);
+            self.mi_mode &= !0x80;
+            self.mi_repeated = Some(start);
+            return;
+        }
         if let Some(w) = self.rdram.get_mut((pa >> 2) as usize) {
             if be == 0xF {
                 *w = data;
