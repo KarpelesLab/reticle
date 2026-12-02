@@ -1128,7 +1128,7 @@ fn fault_list_modification_left_out() {
         "craft_mmco_poc0",
         (
             "h264_dpb.v",
-            "st    <= (ridx < nact) ? S_RP_SCAN : S_IDLE;",
+            "st    <= (ridx < nact_r) ? S_RP_SCAN : S_IDLE;",
             "st    <= S_IDLE;",
         ),
     );
@@ -1167,8 +1167,8 @@ fn fault_long_term_pictures_sorted_first() {
         "craft_mmco_poc0",
         (
             "h264_dpb.v",
-            "li <= 5'd0; lphase <= 1'b0; lfirst <= 1'b1;",
-            "li <= 5'd0; lphase <= 1'b1; lfirst <= 1'b1;",
+            "li <= 5'd0; lmode <= M_WRAP; lsecond <= 1'b0; l_list <= 1'b0; lfirst <= 1'b1;",
+            "li <= 5'd0; lmode <= M_LONG; lsecond <= 1'b0; l_list <= 1'b0; lfirst <= 1'b1;",
         ),
     );
 }

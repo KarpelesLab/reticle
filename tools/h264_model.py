@@ -1814,9 +1814,12 @@ def direct_mb(sd, mb, done):
 
 def implicit_weights(sd, mb, r0, r1):
     """8.4.2.3.1, implicit mode: (w0, w1) for a bi-predicted block."""
-    pic0 = sd.ref_list[0][r0]
-    pic1 = sd.ref_list[1][r1]
-    cur = sd.pic
+    return implicit_pair(sd.pic, sd.ref_list[0][r0], sd.ref_list[1][r1])
+
+
+def implicit_pair(cur, pic0, pic1):
+    """The implicit weights of the picture `cur` predicted from `pic0`
+    (of list 0) and `pic1` (of list 1)."""
     tb = clip3(-128, 127, cur.poc - pic0.poc)
     td = clip3(-128, 127, pic1.poc - pic0.poc)
     if pic1.poc - pic0.poc == 0 or pic0.ref == "L" or pic1.ref == "L":

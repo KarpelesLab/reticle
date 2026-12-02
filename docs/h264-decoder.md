@@ -486,7 +486,10 @@ token back, which is all the flow control a picture needs; and it sees
 | `out_tok_pic` | the same again with one change, for `h264_recon`: in a vertical `MV` of list 0, `[17:13]` is `{0, frame slot}` of the picture refIdxL0 names, not refIdxL0. One handshake serves both views |
 | `frame_idx[3:0]` | the slot the picture being decoded is written to; settled before its `SLICE_FIRST` 0 is let through, which is where `h264_recon` samples it |
 | `pic_done` | from `h264_recon`: the picture's last burst has had its last beat accepted |
-| `map_frames[63:0]`, `map_used[15:0]`, `map_valid` | list 0 of the passing slice: refIdxL0 *i*'s slot in bits 4*i* + 3 : 4*i*, and whether that entry names a picture at all; valid from the slice's `SLICE_QP` until the next `SLICE_HDR` |
+| `map_frames[63:0]`, `map_used[15:0]`, `map_valid` | list 0 of the passing slice: refIdxL0 *i*'s slot in bits 4*i* + 3 : 4*i*, and whether that entry names a picture at all; valid from the slice's `SLICE_QP` (in a B slice, some cycles after it: the scale factors are made first) until the next `SLICE_HDR` |
+| `map1_frames[63:0]`, `map1_used[15:0]` | list 1 of a B slice, the same way, under the same `map_valid` |
+| `col_frame[3:0]`, `col_short` | RefPicList1[0], the co-located picture of direct prediction: its slot, and whether it is a short-term reference. For `h264_mvpred`, which is in front of this block in the stream; its header says why that is sound |
+| `iw_addr[7:0]`, `iw_data[12:0]` | the passing B slice's scale factor for `{refIdxL0, refIdxL1}`: `[10:0]` DistScaleFactor (8-197, 8-201, 8-202), signed; `[11]` list 1's picture is long-term; `[12]` list 0's is, or the two have the same order count, and there is no factor. Every pair with weighted_bipred_idc 2, refIdxL1 0 alone otherwise. A reader must be done with a slice before it lets the next one's `SLICE_QP` through |
 | `disp_valid`, `disp_ready`, `disp_frame[3:0]`, `disp_poc[31:0]` | the next picture in output order |
 | `rel_valid`, `rel_frame[3:0]` | the display gives a slot back |
 | `reorder_max[4:0]` | what the VUI's max_num_reorder_frames would say, which the parser does not read; 16 or more is "not known" |
@@ -501,11 +504,11 @@ token back, which is all the flow control a picture needs; and it sees
 | `SLICE_HDR` | slice type, IdrPicFlag, nal_ref_idc; `map_valid` falls |
 | `SLICE_FIRST` 0 | **held** until the picture has a slot: one that is not a reference, not waiting for output and not with the display. An IDR picture's references are unmarked first. If none is free, the picture with the smallest order count is output early (`status[6]`) |
 | `SLICE_POC` | pic_order_cnt_lsb and delta_pic_order_cnt_bottom |
-| `SLICE_REF` | on the picture's first slice, PicOrderCnt (8.2.1); for a P slice the initial list 0 (8.2.4.2.1), found by scanning the slots once per entry. Nothing more is taken until it is done |
-| `RPLM` (list 0) | one modification (8.2.4.3), before the next token is taken |
+| `SLICE_REF` | on the picture's first slice, PicOrderCnt (8.2.1); for a P slice the initial list 0 (8.2.4.2.1), found by scanning the slots once per entry; for a B slice both initial lists (8.2.4.2.3), by order count either side of the picture's, and the exchange of list 1's first two entries when the full lists are equal. Nothing more is taken until it is done |
+| `RPLM` | one modification (8.2.4.3) of the list its bit names, before the next token is taken |
 | `DRPM`, `MMCO` | kept, from the picture's first slice |
-| `SLICE_QP` | the list is final: `map_valid` |
-| `MV` | passes, with its slot looked up for `out_tok_pic` |
+| `SLICE_QP` | the lists are final: `map_valid` — in a B slice after a scale factor for each pair of entries, some thirty cycles a pair |
+| `MV` | passes, with its slot looked up in its list for `out_tok_pic` |
 | `PIC_END` | passes; then nothing is taken until `pic_done`. Then marking (8.2.5), the picture's own entry, and bumping (C.4.5.3) |
 
 **So picture *n* + 1 does not start until picture *n* is whole in memory.**
@@ -548,6 +551,13 @@ the picture being decoded and the one on screen.
 | pic_order_cnt_type 1 | not computed: see below. `craft_mmco_poc1` decodes bit for bit, because P slices' lists do not use the order count, and comes out in the right order only because its output order is its decoding order |
 
 ### What B slices will need
+
+*Written before any of it was built. Since 3 December 2026 `h264_dpb`
+has the first three items and the fifth — list 1, the initial lists, the
+co-located picture's slot, the order counts as scale factors (`iw_*`
+above, in place of the read port on `s_poc` this list proposed), and
+list 1's slot in `out_tok_pic` — checked against the software model's
+lists (`tests/ip_h264_dpb.rs`). The list is left as it was written.*
 
 The interface was laid out so that these are additions:
 
@@ -789,6 +799,14 @@ Lines common to all three files:
     nal HEX        one NAL unit, header byte included, emulation prevention
                    bytes still in: the parser's input, in stream order
     slice FIRST_MB type T qp SLICEQP dbk IDC A B nref N0 N1
+    reflist l0|l1 E ...     the slice's final list (8.2.4), a P slice's l0
+                            and a B slice's two: each entry INDEX:POC:S|L,
+                            the picture as its `pic` line numbers it, its
+                            order count, short- or long-term; - for an
+                            entry that names no picture
+    implicit R0 W1 ...      a B slice with weighted_bipred_idc 2: for
+                            refIdxL0 R0, the implicit w1 of 8.4.2.3.1 with
+                            each refIdxL1 in turn (w0 is 64 - w1)
     tok WORD [comment]
 
 `nal` lines come first (every NAL unit of the dumped pictures), then the
@@ -797,7 +815,9 @@ digits, exactly as section 1 lays it out and in section 1's order; the
 comment after it is for people, and COEF and PCM tokens have none, nor
 an SCL token after its list's first. The
 `pic`, `slice` and `mb` lines are markers for people and tests and carry
-nothing the tokens do not.
+nothing the tokens do not. `reflist` and `implicit` (3 December 2026)
+carry what the tokens *lead to*: the lists and weights a decoder must
+make of them, which is what `h264_dpb` is held to.
 
 Where section 1 leaves a choice, the dumps make this one (a parser that
 differs should say so here, and the model will follow). `h264_parse`

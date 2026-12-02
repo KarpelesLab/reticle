@@ -105,6 +105,26 @@ class Trace:
         lines.append("slice %d type %d qp %d dbk %d %d %d nref %d %d" % (
             h.first_mb, h.slice_type, h.qp, h.disable_deblocking, h.alpha_off,
             h.beta_off, h.num_ref_idx[0], h.num_ref_idx[1]))
+        # The lists the slice's reference indices name (8.2.4), final:
+        # each entry the picture's index in this dump, its picture order
+        # count, and S or L for short- or long-term; - for an entry that
+        # names no picture. A marker, as `slice` is: the tokens they are
+        # made from follow.
+        import h264_model as M
+        for lx in (0, 1):
+            if h.ref_list[lx]:
+                lines.append("reflist l%d %s" % (lx, " ".join(
+                    "-" if p is None else "%d:%d:%s" % (p.dump_index, p.poc, p.ref)
+                    for p in h.ref_list[lx])))
+        # The implicit weights of 8.4.2.3.1, a line per refIdxL0: w1 for
+        # each refIdxL1 in turn (w0 is 64 - w1).
+        if h.slice_type == M.SLICE_B and pps.weighted_bipred_idc == 2:
+            for r0, p0 in enumerate(h.ref_list[0]):
+                if p0 is None:
+                    continue
+                lines.append("implicit %d %s" % (r0, " ".join(
+                    "-" if p1 is None else "%d" % M.implicit_pair(dec.cur, p0, p1)[1]
+                    for p1 in h.ref_list[1])))
         e = self.emit_tok
         if h.first_mb == 0:
             e(lines, tok(SPS_DIMS, (sps.width_mbs << 12) | sps.height_mbs),

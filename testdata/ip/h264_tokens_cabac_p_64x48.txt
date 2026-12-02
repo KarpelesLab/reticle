@@ -1783,6 +1783,7 @@ tok 41000000 PIC_END
 
 pic 1 P poc 2 frame_num 1 ref 1 idr 0
 slice 0 type 0 qp 26 dbk 0 0 0 nref 1 0
+reflist l0 0:0:S
 tok 01004003 SPS_DIMS 4x3 MBs
 tok 074d0a1e SPS_INFO profile 77 level 10 refs 3
 tok 08880400 SPS_POC type 2 log2_max_frame_num 4 log2_max_poc_lsb 0
@@ -2897,6 +2898,7 @@ tok 41000000 PIC_END
 
 pic 2 P poc 4 frame_num 2 ref 1 idr 0
 slice 0 type 0 qp 26 dbk 0 0 0 nref 4 0
+reflist l0 1:2:S 1:2:S 1:2:S 0:0:S
 tok 01004003 SPS_DIMS 4x3 MBs
 tok 074d0a1e SPS_INFO profile 77 level 10 refs 3
 tok 08880400 SPS_POC type 2 log2_max_frame_num 4 log2_max_poc_lsb 0

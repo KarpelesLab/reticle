@@ -7,7 +7,7 @@ in.
 | module | what it is |
 |---|---|
 | `h264_dec` | the package's `top`: `h264_parse`, `h264_mvpred`, `h264_dpb`, `h264_recon` and `h264_inter` wired as [`docs/h264-decoder.md`](../../../docs/h264-decoder.md) lays the contract out |
-| `h264_dpb` | the decoded picture buffer manager: picture order count (8.2.1), reference list construction and modification for P slices (8.2.4), reference marking (8.2.5), which frame slot each picture is written to and each ref_idx names, and output order (C.4.5.3) |
+| `h264_dpb` | the decoded picture buffer manager: picture order count (8.2.1), reference list construction and modification for P and B slices (8.2.4), the scale factors B slices' implicit weights are made of (8.4.2.3.1), reference marking (8.2.5), which frame slot each picture is written to and each ref_idx names, and output order (C.4.5.3) |
 
 Written from ITU-T Recommendation H.264, edition V16 (06/2026); clause
 numbers are that edition's. No other decoder's source was read. ffmpeg is
@@ -38,6 +38,10 @@ and `h264_inter`, passes every token unchanged, and
   display;
 - builds each P slice's list 0 from the `SLICE_REF`, `RPLM` tokens as
   they pass, and has it on `map_frames` by the slice's `SLICE_QP`;
+- builds a B slice's two lists the same way (3 December 2026) — list 1
+  on `map1_frames`, RefPicList1[0] on `col_frame` for direct prediction
+  — and a table of DistScaleFactor for the pairs of entries the slice
+  may name, which `map_valid` waits for;
 - gives `h264_recon` each motion vector with the *frame slot* its
   reference index names, so that boundary strengths compare pictures;
 - after `PIC_END`, takes nothing more until `h264_recon` says the picture
@@ -60,7 +64,12 @@ a P slice's initial list is 17 cycles an entry (at most 16 entries), a
 list modification about 20 plus one per entry behind it, marking 17 a
 memory_management_control_operation, a picture output 18. At 720p that
 is a few hundred cycles a picture against 3 600 macroblocks of some 900
-each.
+each. A B slice adds a 16-cycle count of the references either side of
+it, its second list at 17 cycles an entry, and about 30 cycles for each
+scale factor: one for each entry of list 0 (against refIdxL1 0), or with
+weighted_bipred_idc 2 one for each pair — 7 700 cycles for sixteen
+entries in each list, which is eight macroblocks' worth and no stream of
+the corpus comes near (the most is six pairs).
 
 **The frame slots.** `NSLOT` of them, at most 16 (the frame index is four
 bits in `h264_recon` and `h264_inter`), and no more than the memory holds:
@@ -158,6 +167,8 @@ md5 of the frame ffmpeg's decoder wrote (`testdata/ip/h264/*.md5`, which
 | the comparison fails when the design is wrong | fourteen `fault_*` tests, below | **checked** |
 | lists, slots, order counts, output order, token pass-through, against a model in the Recommendation's shape | `dpb_matches_the_model_on_random_sequences`: 1 600 pictures, 2 939 list modifications (548 naming a long-term picture), 159 pictures output ahead of one decoded earlier | **checked**, against a model by the same hand |
 | no_output_of_prior_pics_flag | `dpb_drops_what_an_idr_says_not_to_output`: 53 pictures dropped | **checked** against that model only: no stream sets the flag, so ffmpeg has not been asked |
+| a B slice's two lists, RefPicList1[0], the scale factors and the implicit weights they stand for | `dpb_builds_b_lists_as_the_model_does`: the seven streams of the corpus with B slices (30 B slices, lists of up to two entries in list 1 and three in list 0, four `RPLM`s of list 1, implicit w1 of 16, 21, 32, 38, 42, 48, 53), tokens and lists both from `tools/h264_model.py dump` run by the test | **checked** against the software model, which is held to ffmpeg's pictures. **Not** the exchange of list 1's first two entries: no stream has a B slice with every reference on one side of it (the test asserts that none does, so that it fails when one is added) |
+| DistScaleFactor over distances the corpus lacks, and that exchange | `dpb_scale_factors_and_the_exchange_match_the_formulas`: 300 B pictures at random order counts before, between and after two references up to 800 apart; 245 exchanges, 107 distinct implicit weights from −64 to 128 | **checked** against 8-197, 8-201, 8-202 and 8.2.4.2.3 written out in the test, by the same hand. Eight one-line faults were tried on the two tests (list 1 started from the wrong side, list 1's `RPLM`s continuing list 0's, RefPicList1[0] taken from list 0, the exchange left out, tx without \|td / 2\|, a division step short, the clip one off): each fails one of them, and "tx without \|td / 2\|" passes the corpus's streams, whose pictures are at most six apart |
 | handshakes are functions of registers | `dpb_handshakes_are_functions_of_registers` | **checked** on the timing graph |
 | CABAC and the 8x8 transform through the whole decoder | `dec_decodes_cabac_and_the_8x8_transform`: `cabac_i_qp1`, `high8_cabac_64x48`, `i8_cavlc_128x96`, `high8_cip_48x32`, in the gate | **checked**, every frame against ffmpeg's, `status` 0. By hand once, on 2 December 2026 (`dec_tries_the_streams_named`): all thirteen streams tried with CABAC or the 8x8 transform and no weighted prediction matched — those four, `craft_cabac_pcm`, `i8_48x32_modes`, `i8_cabac_128x96`, `high8_cip_64x48`, `high8_p_64x48`, `high8_qp1_48x32`, `high8_qp51_48x32`, `high8_slices_64x48`, `high8_aq_64x48` — and `cabac_wide_272x32`, which raises `status[7]` and matches all the same |
 | explicit weighted prediction in P slices | `dec_applies_explicit_weighted_prediction`: `weightp_64x48` and `cabac_p_64x48`, in the gate. `dec_decodes_every_weighted_stream` (ignored: minutes), run on 2 December 2026: **all eight streams of the corpus whose P slices carry weights, 40 pictures, every frame matches ffmpeg, `status` 0** — those two, `cabac_aq_64x48`, `cabac_idc1_64x48`, `cabac_idc2_64x48`, `cabac_slices_64x48`, `high_cavlc_64x48`, `high_p8x8_64x48`. `fault_weights_not_applied` and `fault_weight_by_picture_not_by_ref_idx` | **checked**, for the weights libx264 wrote, 73 of them: luma logWD 0 and 3 to 6, chroma logWD 0 and 5 to 7, weights 1 to 117, offsets −128 to 13, a picture named twice in list 0. Not a negative weight, nor logWD 1 or 2: those are only in `tests/ip_h264_inter.rs`, against a model by the same hand. *Until then this row was "weighted prediction is flagged": `dec_flags_weighted_prediction_it_does_not_apply` asserted that `cabac_p_64x48` gave `status[7]`, and the same eight streams all raised it and all differed from ffmpeg from their first or second P picture on* |
@@ -283,9 +294,16 @@ measurement that means something.
 
 ## Not done
 
-- **B slices**: list 1, the POC-ordered initial lists, the co-located
-  picture. `docs/h264-decoder.md`, "What B slices will need", lists what
-  each takes; the stages before and after need theirs too.
+- **B slices**, as a decoder: `h264_dpb`'s part is built (3 December
+  2026: both lists, the co-located picture's slot, the scale factors),
+  and `status[7]` still says a B slice passed, because the stages behind
+  do not decode one yet. *Until then this item read "list 1, the
+  POC-ordered initial lists, the co-located picture".* Of that part,
+  **the exchange of list 1's first two entries** (8.2.4.2.3) has met no
+  stream, here or in the software model: nothing in the corpus has a B
+  slice whose references are all before it or all after it. And a B
+  slice's lists are by order count, so **pic_order_cnt_type 1**, below,
+  now makes pictures wrong and not only their order.
 - **pic_order_cnt_type 1.** Its expected deltas are SPS syntax the parser
   skips, so `h264_dpb` cannot compute the order count: `status[5]`, and
   the pictures are output in decoding order. A P slice's lists do not use
@@ -383,6 +401,27 @@ not this change's: CABAC and the 8x8 tools landed, and the flow moved,
 without this table being measured again, and which of them accounts for
 how much was not measured either. Neither row was placed or routed: the
 whole decoder still has no routed figure (*Timing*).
+
+**`h264_dpb` with B slices' lists** (3 December 2026), behind
+`testdata/ip/h264_dpb_fpga.v` both times, the harness's own flip-flops
+included, mapped and routed the same day with the same flow:
+
+| `h264_dpb` | LUT6 | flip-flops | `CARRY4` | `MUXF7` / `MUXF8` | block RAM | routed, default seed |
+|---|---|---|---|---|---|---|
+| before | 2 877 | 1 047 | 173 | 49 / 10 | none | 8.36 ns |
+| with list 1 and the scale factors | 4 204 | 1 457 | 249 | 90 / 32 | 1 `RAMB18E1` | 7.77 ns |
+
+**1 327 lookup tables and 410 flip-flops**: the second list's seventeen
+registers with their three sources, sixteen-way selections of both lists
+for `out_tok_pic` and for the scale factors, two 33-bit subtractions of
+order counts, and the divider and multiplier, which are a subtractor and
+an adder used fifteen and eight times. The table of 256 factors is the
+block RAM; it is read without a clock, and the flow made a block RAM of
+it here because the harness registers what it reads — behind
+`h264_inter`, which puts logic between the read and its register, it
+may be distributed RAM instead. The two routed figures are one seed
+each: both close, and the difference between them is not a measurement.
+The second build's 247 474 set bits all decode back, none unexplained.
 
 `h264_dpb`'s logic is mostly comparators: the FrameNumWrap subtractor and
 its uses, the 32-bit order counts, the list's seventeen entries each

@@ -103,6 +103,12 @@ module h264_dec #(
         .tok(p_tok), .tok_valid(p_valid), .tok_ready(p_ready)
     );
 
+    // h264_dpb's, for direct prediction, which nothing reads yet.
+    wire [3:0]  frame_idx;
+    wire        map_valid;
+    wire [3:0]  col_frame;
+    wire        col_short;
+
     h264_mvpred #(.MAX_WIDTH_MBS(MAX_W_MBS)) mvpred (
         .clk(clk), .rst_n(rst_n),
         .in_tok(p_tok), .in_valid(p_valid), .in_ready(p_ready),
@@ -131,11 +137,12 @@ module h264_dec #(
     // -----------------------------------------------------------------
     // The decoded picture buffer, and the fork behind it
     // -----------------------------------------------------------------
-    wire [3:0]  frame_idx;
     wire        pic_done;
-    wire [63:0] map_frames;
-    wire [15:0] map_used;
-    wire        map_valid, map_ready;
+    wire [63:0] map_frames, map1_frames;
+    wire [15:0] map_used, map1_used;
+    wire        map_ready;
+    wire [7:0]  iw_addr = 8'd0;
+    wire [12:0] iw_data;
     wire        r_ready, i_ready;
 
     h264_dpb #(.NSLOT(NSLOT)) dpb (
@@ -143,7 +150,10 @@ module h264_dec #(
         .in_tok(m_tok), .in_valid(m_valid), .in_ready(m_ready),
         .out_tok(d_tok), .out_tok_pic(d_tok_pic), .out_valid(d_valid), .out_ready(d_ready),
         .frame_idx(frame_idx), .pic_done(pic_done),
-        .map_frames(map_frames), .map_used(map_used), .map_valid(map_valid),
+        .map_frames(map_frames), .map_used(map_used),
+        .map1_frames(map1_frames), .map1_used(map1_used), .map_valid(map_valid),
+        .col_frame(col_frame), .col_short(col_short),
+        .iw_addr(iw_addr), .iw_data(iw_data),
         .reorder_max(REORDER), .flush(flush),
         .disp_valid(disp_valid), .disp_ready(disp_ready),
         .disp_frame(disp_frame), .disp_poc(disp_poc),
@@ -187,5 +197,6 @@ module h264_dec #(
     // `map_valid` is up from a slice's SLICE_QP on, which is where
     // h264_inter waits for it, so its `map_ready` has nothing to say here;
     // and a reference index that names no picture is the stream's error.
-    wire unused = &{1'b0, map_ready, map_used};
+    wire unused = &{1'b0, map_ready, map_used, map1_frames, map1_used, iw_data, col_frame,
+                    col_short};
 endmodule

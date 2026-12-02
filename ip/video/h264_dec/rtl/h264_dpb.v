@@ -17,9 +17,19 @@
 //     short-term references by descending PicNum (FrameNumWrap, for
 //     frames), then the long-term ones by ascending LongTermPicNum, cut
 //     to num_ref_idx_l0_active.
-//   * 8.2.4.3, list modification: each `RPLM` operation of list 0, with
-//     the picNumL0Pred arithmetic modulo MaxPicNum, the insertion and the
-//     removal of the later duplicate.
+//   * 8.2.4.2.3, the two initial lists of a B slice: the short-term
+//     references by PicOrderCnt, those before the current picture going
+//     down and those after it going up, list 0 starting with the first
+//     kind and list 1 with the second; then the long-term ones; and list
+//     1's first two entries exchanged when the two lists, before they are
+//     cut to their active lengths, are the same and longer than one.
+//   * 8.2.4.3, list modification: each `RPLM` operation of either list,
+//     with the picNumLXPred arithmetic modulo MaxPicNum, the insertion and
+//     the removal of the later duplicate.
+//   * 8.4.1.2.3 and 8.4.2.3.1, DistScaleFactor: for a B slice, by
+//     refIdxL0 and refIdxL1, from the order counts of the two pictures
+//     and the current one -- what implicit weights and temporal direct
+//     vectors are made of. See "The scale factors".
 //   * 8.2.5, marking, once the picture is decoded: the sliding window
 //     (8.2.5.3), every memory_management_control_operation 1..6
 //     (8.2.5.4), an IDR picture's long_term_reference_flag (8.2.5.1).
@@ -39,13 +49,15 @@
 //                   initial list, a scan of the sixteen slots per entry.
 //   RPLM            one modification each, before the next token is taken.
 //   DRPM, MMCO      kept, from the first slice, until the picture is done.
-//   SLICE_QP        the list is final: `map_valid` rises with it on
-//                   `map_frames`, which is what `h264_inter` waits for at
-//                   this token.
-//   MV              the vertical half carries refIdxL0; `out_tok_pic` is
-//                   the same token with the slot the index names in place
-//                   of it, so that `h264_recon` compares pictures and not
-//                   indices when it derives boundary strengths (8.7.2.1).
+//   SLICE_QP        the lists are final: `map_valid` rises with them on
+//                   `map_frames` and `map1_frames`, which is what
+//                   `h264_inter` waits for at this token. In a B slice
+//                   the scale factors are worked out first.
+//   MV              the vertical half carries refIdxLX; `out_tok_pic` is
+//                   the same token with the slot the index names in its
+//                   list in place of it, so that `h264_recon` compares
+//                   pictures and not indices when it derives boundary
+//                   strengths (8.7.2.1).
 //   PIC_END         passes, and nothing more is taken until `pic_done`
 //                   says the picture's last burst is in SDRAM. Then the
 //                   marking, the picture's own entry, and the bumping.
@@ -72,10 +84,25 @@
 //   is its decoding order (8.2.1.3), and every picture is output as soon
 //   as it is decoded.
 //
+// The scale factors
+//   `iw_data` is the entry `iw_addr` = {refIdxL0, refIdxL1} of a table
+//   made at each B slice's `SLICE_QP`, before `map_valid`:
+//     [10:0] DistScaleFactor (8-197 and 8-201 with 8-202), signed;
+//     [11]   RefPicList1[refIdxL1] is a long-term picture;
+//     [12]   RefPicList0[refIdxL0] is one, or the two pictures have the
+//            same order count -- no factor exists, and [10:0] is zero.
+//   With weighted_bipred_idc 2 every pair of entries the slice may name
+//   has its entry; otherwise only refIdxL1 0 does, which is all temporal
+//   direct prediction asks for. A pair is some thirty cycles: two reads
+//   of the slots' order counts, a fifteen-step division for tx and an
+//   eight-step multiplication by tb.
+//   The table is the passing slice's. A reader behind this block must
+//   have finished with a slice before it lets the next one's `SLICE_QP`
+//   be taken here: `h264_inter` drains at the `SLICE_HDR` in front of it.
+//
 // What it does not do
-//   * B slices: list 1, the POC-ordered initial lists of 8.2.4.2.3, and
-//     the co-located picture. `RPLM` operations of list 1 are passed and
-//     ignored and `status[7]` is raised.
+//   * B slices are not decoded by the stages behind until they say so:
+//     `status[7]` is raised by one.
 //   * Explicit weighted prediction is `h264_inter`'s, and it does it now
 //     (8.4.2.3.2, P slices). Until it did, a P slice whose PPS sets
 //     weighted_pred_flag raised `status[7]` here, because nothing else
@@ -122,10 +149,21 @@ module h264_dpb #(
     input  wire        pic_done,
 
     // h264_inter: refIdxL0 -> frame slot, refIdxL0 0 in bits 3:0, and
-    // which entries name a picture at all.
+    // which entries name a picture at all; the same for list 1.
     output wire [63:0] map_frames,
     output wire [15:0] map_used,
+    output wire [63:0] map1_frames,
+    output wire [15:0] map1_used,
     output reg         map_valid,
+
+    // RefPicList1[0], the co-located picture of direct prediction: its
+    // slot, and whether it is a short-term reference (8.4.1.2.2).
+    output wire [3:0]  col_frame,
+    output wire        col_short,
+
+    // The scale factors of the passing B slice, by {refIdxL0, refIdxL1}.
+    input  wire [7:0]  iw_addr,
+    output wire [12:0] iw_data,
 
     // Output order.
     input  wire [4:0]  reorder_max,
@@ -162,40 +200,51 @@ module h264_dpb #(
     // -----------------------------------------------------------------
     // States
     // -----------------------------------------------------------------
-    localparam [4:0]
-        S_IDLE    = 5'd0,   // taking tokens
-        S_PUSH    = 5'd1,   // the held token goes on
-        S_AL_DIV  = 5'd2,   // MaxDpbFrames: MaxDpbMbs / PicSizeInMbs
-        S_AL_FIND = 5'd3,   // a free slot
-        S_POC1    = 5'd4,   // PicOrderCntMsb or FrameNumOffset
-        S_POC2    = 5'd5,   // TopFieldOrderCnt, or FrameNumOffset + frame_num
-        S_POC3    = 5'd23,  // PicOrderCnt
-        S_LI_SCAN = 5'd6,   // initial list: the next entry, over the slots
-        S_LI_NEXT = 5'd7,
-        S_RP_PRE1 = 5'd8,   // modification: picNumL0Pred -/+ the difference
-        S_RP_PRE2 = 5'd9,   //   picNumL0NoWrap, modulo MaxPicNum
-        S_RP_PRE3 = 5'd24,  //   picNumL0
-        S_RP_SCAN = 5'd10,  //   the picture it names
-        S_RP_INS  = 5'd11,  //   insert
-        S_RP_COMP = 5'd12,  //   remove the later duplicate
-        S_PE_WAIT = 5'd13,  // PIC_END: until the picture is in memory
-        S_PE_IDR  = 5'd14,
-        S_MM_NEXT = 5'd15,  // marking: the next operation
-        S_MM_SCAN = 5'd16,  //   over the slots
-        S_SW_SCAN = 5'd17,  // sliding window: the smallest FrameNumWrap
-        S_SW_DO   = 5'd18,
-        S_STORE   = 5'd19,  // the picture's own entry
-        S_BP_CHK  = 5'd20,  // bumping: is one due
-        S_BP_SCAN = 5'd21,  //   the smallest picture order count waiting
-        S_BP_OUT  = 5'd22;  //   to the display
+    localparam [5:0]
+        S_IDLE    = 6'd0,   // taking tokens
+        S_PUSH    = 6'd1,   // the held token goes on
+        S_AL_DIV  = 6'd2,   // MaxDpbFrames: MaxDpbMbs / PicSizeInMbs
+        S_AL_FIND = 6'd3,   // a free slot
+        S_POC1    = 6'd4,   // PicOrderCntMsb or FrameNumOffset
+        S_POC2    = 6'd5,   // TopFieldOrderCnt, or FrameNumOffset + frame_num
+        S_POC3    = 6'd23,  // PicOrderCnt
+        S_LI_SCAN = 6'd6,   // initial list: the next entry, over the slots
+        S_LI_NEXT = 6'd7,
+        S_RP_PRE1 = 6'd8,   // modification: picNumLXPred -/+ the difference
+        S_RP_PRE2 = 6'd9,   //   picNumLXNoWrap, modulo MaxPicNum
+        S_RP_PRE3 = 6'd24,  //   picNumLX
+        S_RP_SCAN = 6'd10,  //   the picture it names
+        S_RP_INS  = 6'd11,  //   insert
+        S_RP_COMP = 6'd12,  //   remove the later duplicate
+        S_PE_WAIT = 6'd13,  // PIC_END: until the picture is in memory
+        S_PE_IDR  = 6'd14,
+        S_MM_NEXT = 6'd15,  // marking: the next operation
+        S_MM_SCAN = 6'd16,  //   over the slots
+        S_SW_SCAN = 6'd17,  // sliding window: the smallest FrameNumWrap
+        S_SW_DO   = 6'd18,
+        S_STORE   = 6'd19,  // the picture's own entry
+        S_BP_CHK  = 6'd20,  // bumping: is one due
+        S_BP_SCAN = 6'd21,  //   the smallest picture order count waiting
+        S_BP_OUT  = 6'd22,  //   to the display
+        S_LB_INIT = 6'd25,  // a B slice's lists: from the picture's order count
+        S_LB_CNT  = 6'd26,  //   the short-term references before and after it
+        S_LI_DONE = 6'd27,  // a list is built: the next, or the exchange
+        S_DS_NEXT = 6'd28,  // scale factors: the next pair of entries
+        S_DS_P0   = 6'd29,  //   the order count of list 0's
+        S_DS_P1   = 6'd30,  //   and of list 1's: tb and td
+        S_DS_DIV0 = 6'd31,
+        S_DS_DIV  = 6'd32,  //   tx = (16384 + |td / 2|) / td
+        S_DS_MUL  = 6'd33,  //   tb * tx
+        S_DS_FIN  = 6'd34,  //   (.. + 32) >> 6, clipped
+        S_DS_WR   = 6'd35;
 
     // How the bumping was entered.
     localparam [1:0] B_FULL = 2'd0,   // while the buffer is over-full
                      B_ALL  = 2'd1,   // until nothing waits
                      B_ONE  = 2'd2;   // one picture, to free a slot
 
-    reg [4:0]  st;
-    reg [4:0]  bret;            // where the bumping returns to
+    reg [5:0]  st;
+    reg [5:0]  bret;            // where the bumping returns to
     reg [1:0]  bmode;
     reg        bone;            // B_ONE has output its picture
 
@@ -256,11 +305,14 @@ module h264_dpb #(
     reg [4:0]  l2_poc;              // log2 MaxPicOrderCntLsb, 4..16
 
     reg        sl_p;                // a P slice
+    reg        sl_b;                // a B slice
+    reg        sl_imp;              // ...with weighted_bipred_idc 2
     reg        idr;
     reg        is_ref;              // nal_ref_idc != 0
     reg        first_slice;         // of its picture
     reg [15:0] cur_fn;              // frame_num
     reg [4:0]  nact;                // num_ref_idx_l0_active, 0..16
+    reg [4:0]  nact1;               // num_ref_idx_l1_active, 0..16
     reg [15:0] poc_lsb;
     reg signed [21:0] dbot;         // delta_pic_order_cnt_bottom
 
@@ -419,14 +471,31 @@ module h264_dpb #(
     // seventeenth is the one 8.2.4.3 makes the list longer by.
     // -----------------------------------------------------------------
     reg [4:0]  lst [0:16];
+    reg [4:0]  lst1 [0:16];         // list 1, the same
     reg [4:0]  li;                  // entries of the initial list so far
-    reg        lphase;              // 0 short-term, 1 long-term
+    // What the scan is choosing among: a P slice's short-term pictures by
+    // descending FrameNumWrap, a B slice's by descending PicOrderCnt
+    // below the current picture's or by ascending above it, or the
+    // long-term ones by ascending LongTermFrameIdx.
+    localparam [1:0] M_WRAP = 2'd0, M_DESC = 2'd1, M_ASC = 2'd2, M_LONG = 2'd3;
+    reg [1:0]  lmode;
+    reg        lsecond;             // a B list's second short-term run
+    reg        l_list;              // the list being built
     reg        lfirst;              // nothing chosen in this phase yet
     reg signed [16:0] last_wrap;
     reg [3:0]  last_lt;
+    reg signed [31:0] last_poc;     // the order count chosen last, or the picture's
+    reg [4:0]  nb, na;              // short-term references before and after it
+    reg        swap1;               // the two full lists are equal and longer than one
+    // List 1 is built two long when its first two entries will change
+    // places, however short it is cut.
+    wire [4:0] l1_len   = (swap1 && nact1 == 5'd1) ? 5'd2 : nact1;
+    wire [4:0] l_target = l_list ? l1_len : nact;
 
-    reg [4:0]  ridx;                // refIdxL0 of 8.2.4.3
-    reg [15:0] pred;                // picNumL0Pred
+    reg        r_list;              // the list an RPLM is for
+    reg        r_l1;                // list 1's operations have started
+    reg [4:0]  ridx;                // refIdxLX of 8.2.4.3
+    reg [15:0] pred;                // picNumLXPred
     reg [1:0]  r_idc;
     reg [16:0] r_val;
     reg signed [18:0] nowrap;       // picNumL0NoWrap
@@ -440,16 +509,70 @@ module h264_dpb #(
     generate
         for (g = 0; g < 16; g = g + 1) begin : map
             wire [4:0] e = lst[g];
-            assign map_frames[4 * g +: 4] = e[3:0];
-            assign map_used[g]            = e[4] && (g < nact);
+            wire [4:0] f = lst1[g];
+            assign map_frames[4 * g +: 4]  = e[3:0];
+            assign map_used[g]             = e[4] && (g < nact);
+            assign map1_frames[4 * g +: 4] = f[3:0];
+            assign map1_used[g]            = f[4] && (g < nact1);
         end
     endgenerate
+    wire [4:0] col_e  = lst1[0];
+    assign col_frame  = col_e[3:0];
+    assign col_short  = col_e[4] && is_short[col_e[3:0]];
 
-    // The frame slot refIdxL0 of the token on the input names, and the
+    // The frame slot refIdxLX of the token on the input names, and the
     // entry the closing-up of 8.2.4.3 is looking at.
-    wire [4:0] mv_entry = lst[{1'b0, data[16:13]}];
-    wire [4:0] lst_ci   = lst[ci];
-    wire       mv_vert  = (tag == T_MV) && !data[23] && data[18];
+    wire [4:0] mv_entry = data[23] ? lst1[{1'b0, data[16:13]}] : lst[{1'b0, data[16:13]}];
+    wire [4:0] lst_ci   = r_list ? lst1[ci] : lst[ci];
+    wire [4:0] nact_r   = r_list ? nact1 : nact;
+    wire       mv_vert  = (tag == T_MV) && data[18];
+
+    // -----------------------------------------------------------------
+    // The scale factors (8.4.1.2.3, 8.4.2.3.1)
+    // -----------------------------------------------------------------
+    reg [12:0] dsf_tab [0:255];
+    assign iw_data = dsf_tab[iw_addr];
+    reg [3:0]  di, dj;              // refIdxL0, refIdxL1
+    reg signed [31:0] d_p0;         // PicOrderCnt of list 0's picture
+    reg        d_l0, d_l1;          // each is long-term
+    reg signed [7:0] d_tb, d_td;
+    reg        d_same;              // the two order counts are equal
+    reg [14:0] d_num;               // 16384 + |td / 2|, shifted out from the top
+    reg [7:0]  d_den;               // |td|, 1..128
+    reg [8:0]  d_rem;
+    reg [14:0] d_q;                 // |tx|
+    reg [3:0]  d_cnt;
+    reg [7:0]  d_a;                 // |tb|, shifted out from the bottom
+    reg [21:0] d_qs;                // |tx| << step
+    reg [21:0] d_m;                 // |tb * tx|
+    reg [10:0] d_dsf;
+    wire [4:0] d_e0 = lst[{1'b0, di}];
+    wire [4:0] d_e1 = lst1[{1'b0, dj}];
+    // With implicit weights every pair; else refIdxL1 0 alone.
+    wire [4:0] d_n1 = sl_imp ? nact1 : 5'd1;
+    function signed [7:0] clip8;    // Clip3(-128, 127, x)
+        input signed [32:0] x;
+        begin
+            if (x < -33'sd128)     clip8 = -8'sd128;
+            else if (x > 33'sd127) clip8 = 8'sd127;
+            else                   clip8 = x[7:0];
+        end
+    endfunction
+    wire signed [32:0] d_tb_w = {poc[31], poc} - {d_p0[31], d_p0};
+    wire [7:0]  d_td_abs = d_td[7] ? (~d_td + 8'd1) : d_td;
+    wire [7:0]  d_tb_abs = d_tb[7] ? (~d_tb + 8'd1) : d_tb;
+    wire [8:0]  d_rem_n  = {d_rem[7:0], d_num[14]};
+    wire        d_sub    = (d_rem_n >= {1'b0, d_den});
+    // tb * tx, signed, then (.. + 32) >> 6 and Clip3(-1024, 1023, ..).
+    wire signed [22:0] d_prod = (d_tb[7] ^ d_td[7]) ? -$signed({1'b0, d_m}) : $signed({1'b0, d_m});
+    wire signed [22:0] d_rnd  = (d_prod + 23'sd32) >>> 6;
+    wire [10:0] d_clip = (d_rnd < -23'sd1024) ? 11'h400 :
+                         (d_rnd > 23'sd1023)  ? 11'h3FF : d_rnd[10:0];
+    wire        d_plain = d_l0 || d_same;
+    wire        d_wr = (st == S_DS_WR);
+    always @(posedge clk) begin
+        if (d_wr) dsf_tab[{di, dj}] <= {d_plain, d_l1, d_plain ? 11'd0 : d_dsf};
+    end
 
     // Every token goes straight on, except SLICE_FIRST 0, which is held
     // in S_PUSH's name until the picture has its slot.
@@ -498,8 +621,9 @@ module h264_dpb #(
             st <= S_IDLE; bret <= S_IDLE; bmode <= B_FULL; bone <= 1'b0;
             w_mbs <= 8'd1; h_mbs <= 8'd1; level <= 8'd0; max_refs <= 5'd0;
             poc_type <= 2'd0; l2_fn <= 5'd4; l2_poc <= 5'd4;
-            sl_p <= 1'b0; idr <= 1'b0; is_ref <= 1'b0; first_slice <= 1'b0;
-            cur_fn <= 16'd0; nact <= 5'd0; poc_lsb <= 16'd0; dbot <= 22'sd0;
+            sl_p <= 1'b0; sl_b <= 1'b0; sl_imp <= 1'b0;
+            idr <= 1'b0; is_ref <= 1'b0; first_slice <= 1'b0;
+            cur_fn <= 16'd0; nact <= 5'd0; nact1 <= 5'd0; poc_lsb <= 16'd0; dbot <= 22'sd0;
             no_out <= 1'b0; ltr <= 1'b0; adaptive <= 1'b0;
             mm_n <= 6'd0; mi <= 6'd0; mop <= 24'd0;
             is_short <= 16'd0; is_long <= 16'd0; waits <= 16'd0; held <= 16'd0;
@@ -508,9 +632,18 @@ module h264_dpb #(
             prev_msb <= 32'sd0; prev_lsb <= 22'd0; prev_fn <= 16'd0; prev_ref_fn <= 16'd0;
             dpb_n <= 5'd1; acc <= 20'd0; quo <= 5'd0;
             si <= 4'd0; bv <= 1'b0; best <= 4'd0; bwrap <= 17'sd0; blt <= 4'd0; bpoc <= 32'sd0;
-            li <= 5'd0; lphase <= 1'b0; lfirst <= 1'b0;
-            for (c = 0; c < 17; c = c + 1) lst[c] <= 5'd0;
-            last_wrap <= 17'sd0; last_lt <= 4'd0;
+            li <= 5'd0; lmode <= M_WRAP; lsecond <= 1'b0; l_list <= 1'b0; lfirst <= 1'b0;
+            for (c = 0; c < 17; c = c + 1) begin
+                lst[c]  <= 5'd0;
+                lst1[c] <= 5'd0;
+            end
+            last_wrap <= 17'sd0; last_lt <= 4'd0; last_poc <= 32'sd0;
+            nb <= 5'd0; na <= 5'd0; swap1 <= 1'b0;
+            r_list <= 1'b0; r_l1 <= 1'b0;
+            di <= 4'd0; dj <= 4'd0; d_p0 <= 32'sd0; d_l0 <= 1'b0; d_l1 <= 1'b0;
+            d_tb <= 8'sd0; d_td <= 8'sd0; d_same <= 1'b0;
+            d_num <= 15'd0; d_den <= 8'd0; d_rem <= 9'd0; d_q <= 15'd0; d_cnt <= 4'd0;
+            d_a <= 8'd0; d_qs <= 22'd0; d_m <= 22'd0; d_dsf <= 11'd0;
             ridx <= 5'd0; pred <= 16'd0; r_idc <= 2'd0; r_val <= 17'd0;
             nowrap <= 19'sd0; key <= 17'sd0; found <= 1'b0; tgt <= 4'd0;
             ci <= 5'd0; ni <= 5'd0;
@@ -541,6 +674,8 @@ module h264_dpb #(
                     end
                     T_SLICE_HDR: begin
                         sl_p      <= (data[23:20] == 4'd0);
+                        sl_b      <= (data[23:20] == 4'd1);
+                        sl_imp    <= (data[23:20] == 4'd1) && (data[12:11] == 2'd2);
                         idr       <= data[19];
                         is_ref    <= (data[18:17] != 2'd0);
                         map_valid <= 1'b0;
@@ -578,13 +713,22 @@ module h264_dpb #(
                     end
                     T_SLICE_REF: begin
                         cur_fn <= data[15:0];
-                        nact   <= sl_p ? {1'b0, data[23:20]} + 5'd1 : 5'd0;
+                        nact   <= (sl_p || sl_b) ? {1'b0, data[23:20]} + 5'd1 : 5'd0;
+                        nact1  <= sl_b ? {1'b0, data[19:16]} + 5'd1 : 5'd0;
                         st     <= S_POC1;
                     end
-                    T_RPLM: if (sl_p && !data[23]) begin
-                        r_idc <= data[22:21];
-                        r_val <= data[16:0];
-                        st    <= S_RP_PRE1;
+                    T_RPLM: if ((sl_p && !data[23]) || sl_b) begin
+                        r_idc  <= data[22:21];
+                        r_val  <= data[16:0];
+                        r_list <= data[23];
+                        // List 1's operations start from the picture's
+                        // own number again, at its first entry.
+                        if (data[23] && !r_l1) begin
+                            r_l1 <= 1'b1;
+                            ridx <= 5'd0;
+                            pred <= cur_fn;
+                        end
+                        st     <= S_RP_PRE1;
                     end
                     T_DRPM: if (first_slice) begin
                         no_out   <= data[2];
@@ -598,7 +742,15 @@ module h264_dpb #(
                             mm_n <= mm_n + 6'd1;
                         end
                     end
-                    T_SLICE_QP: map_valid <= 1'b1;
+                    T_SLICE_QP: begin
+                        if (sl_b) begin
+                            di <= 4'd0;
+                            dj <= 4'd0;
+                            st <= S_DS_NEXT;
+                        end else begin
+                            map_valid <= 1'b1;
+                        end
+                    end
                     T_PIC_END:  st <= S_PE_WAIT;
                     T_ERROR:    status[0] <= 1'b1;
                     default: ;
@@ -649,12 +801,16 @@ module h264_dpb #(
             S_POC1: begin
                 if (!idr && (cur_fn != prev_ref_fn) && (cur_fn != fn_next)) status[1] <= 1'b1;
                 msb <= (idr ? 32'sd0 : prev_msb) + (((poc_type != 2'd0) && idr) ? 32'sd0 : msb_step);
-                st <= first_slice ? S_POC2 : (sl_p ? S_LI_SCAN : S_IDLE);
-                // The initial list starts here for every slice.
-                li <= 5'd0; lphase <= 1'b0; lfirst <= 1'b1;
-                for (c = 0; c < 17; c = c + 1) lst[c] <= 5'd0;
+                st <= first_slice ? S_POC2 : (sl_p ? S_LI_SCAN : sl_b ? S_LB_INIT : S_IDLE);
+                // The initial lists start here for every slice.
+                li <= 5'd0; lmode <= M_WRAP; lsecond <= 1'b0; l_list <= 1'b0; lfirst <= 1'b1;
+                swap1 <= 1'b0;
+                for (c = 0; c < 17; c = c + 1) begin
+                    lst[c]  <= 5'd0;
+                    lst1[c] <= 5'd0;
+                end
                 si <= 4'd0; bv <= 1'b0;
-                ridx <= 5'd0; pred <= cur_fn;
+                ridx <= 5'd0; pred <= cur_fn; r_l1 <= 1'b0;
             end
 
             S_POC2: begin
@@ -664,23 +820,54 @@ module h264_dpb #(
 
             S_POC3: begin
                 poc <= ((poc_type != 2'd0) && idr) ? 32'sd0 : poc_last;
-                st  <= sl_p ? S_LI_SCAN : S_IDLE;
+                st  <= sl_p ? S_LI_SCAN : sl_b ? S_LB_INIT : S_IDLE;
             end
 
             // ---------------------------------------------------------
-            // The initial list 0 of a P slice (8.2.4.2.1)
+            // A B slice (8.2.4.2.3): how many short-term references are
+            // before the picture in output order and how many after,
+            // which says whether the two full lists will be equal.
+            // ---------------------------------------------------------
+            S_LB_INIT: begin
+                last_poc <= poc;
+                nb <= 5'd0;
+                na <= 5'd0;
+                si <= 4'd0;
+                st <= S_LB_CNT;
+            end
+
+            S_LB_CNT: begin
+                if (is_short[si] && (poc_si < last_poc)) nb <= nb + 5'd1;
+                if (is_short[si] && (poc_si > last_poc)) na <= na + 5'd1;
+                si <= si + 4'd1;
+                if (si == 4'd15) begin
+                    lmode <= M_DESC;
+                    st    <= S_LI_SCAN;
+                end
+            end
+
+            // ---------------------------------------------------------
+            // The initial lists (8.2.4.2.1, 8.2.4.2.3): one entry a scan
             // ---------------------------------------------------------
             S_LI_SCAN: begin
-                if (!lphase) begin
-                    if (is_short[si] && (lfirst || (wrap17 < last_wrap)) &&
-                        (!bv || (wrap17 > bwrap))) begin
+                case (lmode)
+                    M_WRAP: if (is_short[si] && (lfirst || (wrap17 < last_wrap)) &&
+                                (!bv || (wrap17 > bwrap))) begin
                         bv <= 1'b1; best <= si; bwrap <= wrap17;
                     end
-                end else begin
-                    if (is_long[si] && (lfirst || (lt_si > last_lt)) && (!bv || (lt_si < blt))) begin
+                    M_DESC: if (is_short[si] && (poc_si < last_poc) &&
+                                (!bv || (poc_si > bpoc))) begin
+                        bv <= 1'b1; best <= si; bpoc <= poc_si;
+                    end
+                    M_ASC: if (is_short[si] && (poc_si > last_poc) &&
+                               (!bv || (poc_si < bpoc))) begin
+                        bv <= 1'b1; best <= si; bpoc <= poc_si;
+                    end
+                    default: if (is_long[si] && (lfirst || (lt_si > last_lt)) &&
+                                 (!bv || (lt_si < blt))) begin
                         bv <= 1'b1; best <= si; blt <= lt_si;
                     end
-                end
+                endcase
                 si <= si + 4'd1;
                 if (si == 4'd15) st <= S_LI_NEXT;
             end
@@ -688,22 +875,145 @@ module h264_dpb #(
             S_LI_NEXT: begin
                 bv <= 1'b0;
                 si <= 4'd0;
-                if (li == nact) begin
-                    st <= S_IDLE;
+                if (li == l_target) begin
+                    st <= S_LI_DONE;
                 end else if (bv) begin
                     for (c = 0; c < 16; c = c + 1)
-                        if (c == li) lst[c] <= {1'b1, best};
+                        if (c == li) begin
+                            if (l_list) lst1[c] <= {1'b1, best};
+                            else        lst[c]  <= {1'b1, best};
+                        end
                     li        <= li + 5'd1;
                     lfirst    <= 1'b0;
                     last_wrap <= bwrap;
                     last_lt   <= blt;
-                    st        <= (li + 5'd1 == nact) ? S_IDLE : S_LI_SCAN;
-                end else if (!lphase) begin
-                    lphase <= 1'b1;
-                    lfirst <= 1'b1;
-                    st     <= S_LI_SCAN;
+                    last_poc  <= bpoc;
+                    st        <= (li + 5'd1 == l_target) ? S_LI_DONE : S_LI_SCAN;
+                end else if (lmode != M_LONG) begin
+                    // This run is exhausted: a B list's other short-term
+                    // run, from the picture's own order count again, or
+                    // the long-term pictures.
+                    if (lmode == M_WRAP || lsecond) lmode <= M_LONG;
+                    else                            lmode <= (lmode == M_DESC) ? M_ASC : M_DESC;
+                    lsecond  <= 1'b1;
+                    lfirst   <= 1'b1;
+                    last_poc <= poc;
+                    st       <= S_LI_SCAN;
                 end else begin
+                    st <= S_LI_DONE;
+                end
+            end
+
+            S_LI_DONE: begin
+                si <= 4'd0;
+                bv <= 1'b0;
+                if (!sl_b) begin
                     st <= S_IDLE;
+                end else if (!l_list) begin
+                    // List 1: the pictures after this one first. Equal
+                    // full lists are one run only, or none, and more
+                    // than one picture.
+                    swap1    <= (n_refs > 5'd1) && (nb == 5'd0 || na == 5'd0);
+                    l_list   <= 1'b1;
+                    li       <= 5'd0;
+                    lmode    <= M_ASC;
+                    lsecond  <= 1'b0;
+                    lfirst   <= 1'b1;
+                    last_poc <= poc;
+                    st       <= S_LI_SCAN;
+                end else begin
+                    if (swap1) begin
+                        lst1[0] <= lst1[1];
+                        lst1[1] <= lst1[0];
+                    end
+                    st <= S_IDLE;
+                end
+            end
+
+            // ---------------------------------------------------------
+            // DistScaleFactor for each pair of entries (8-197 .. 8-202)
+            // ---------------------------------------------------------
+            S_DS_NEXT: begin
+                si <= d_e0[3:0];
+                if ({1'b0, di} >= nact) begin
+                    map_valid <= 1'b1;
+                    st <= S_IDLE;
+                end else if (!d_e0[4] || !d_e1[4]) begin
+                    // An entry names no picture: nothing to work out.
+                    d_l0   <= 1'b1;
+                    d_l1   <= 1'b0;
+                    d_same <= 1'b0;
+                    st     <= S_DS_FIN;
+                end else begin
+                    st <= S_DS_P0;
+                end
+            end
+
+            S_DS_P0: begin
+                d_p0 <= poc_si;
+                d_l0 <= is_long[si];
+                si   <= d_e1[3:0];
+                st   <= S_DS_P1;
+            end
+
+            S_DS_P1: begin
+                d_tb   <= clip8(d_tb_w);
+                d_td   <= clip8({poc_si[31], poc_si} - {d_p0[31], d_p0});
+                d_same <= (poc_si == d_p0);
+                d_l1   <= is_long[si];
+                st     <= S_DS_DIV0;
+            end
+
+            S_DS_DIV0: begin
+                d_num <= 15'd16384 + {8'd0, d_td_abs[7:1]};
+                d_den <= d_td_abs;
+                d_rem <= 9'd0;
+                d_q   <= 15'd0;
+                d_cnt <= 4'd15;
+                st    <= d_same ? S_DS_FIN : S_DS_DIV;
+            end
+
+            S_DS_DIV: begin
+                d_rem <= d_sub ? d_rem_n - {1'b0, d_den} : d_rem_n;
+                d_q   <= {d_q[13:0], d_sub};
+                d_num <= {d_num[13:0], 1'b0};
+                d_cnt <= d_cnt - 4'd1;
+                if (d_cnt == 4'd1) begin
+                    d_a   <= d_tb_abs;
+                    d_qs  <= {7'd0, d_q[13:0], d_sub};
+                    d_m   <= 22'd0;
+                    d_cnt <= 4'd8;
+                    st    <= S_DS_MUL;
+                end
+            end
+
+            S_DS_MUL: begin
+                if (d_a[0]) d_m <= d_m + d_qs;
+                d_qs  <= {d_qs[20:0], 1'b0};
+                d_a   <= {1'b0, d_a[7:1]};
+                d_cnt <= d_cnt - 4'd1;
+                if (d_cnt == 4'd1) st <= S_DS_FIN;
+            end
+
+            S_DS_FIN: begin
+                d_dsf <= d_clip;
+                st    <= S_DS_WR;
+            end
+
+            S_DS_WR: begin
+                if ({1'b0, dj} + 5'd1 >= d_n1) begin
+                    dj <= 4'd0;
+                    di <= di + 4'd1;
+                    // Sixteen entries: the count would wrap to the first.
+                    if (di == 4'd15) begin
+                        map_valid <= 1'b1;
+                        st <= S_IDLE;
+                    end else begin
+                        st <= S_DS_NEXT;
+                    end
+                end else begin
+                    dj <= dj + 4'd1;
+                    st <= S_DS_NEXT;
                 end
             end
 
@@ -735,7 +1045,7 @@ module h264_dpb #(
                 end
                 si    <= 4'd0;
                 found <= 1'b0;
-                st    <= (ridx < nact) ? S_RP_SCAN : S_IDLE;
+                st    <= (ridx < nact_r) ? S_RP_SCAN : S_IDLE;
             end
 
             S_RP_SCAN: begin
@@ -761,8 +1071,13 @@ module h264_dpb #(
                     // the picture goes in, and what follows is closed up
                     // over its other occurrence.
                     for (c = 0; c < 17; c = c + 1) begin
-                        if (c == ridx)                lst[c] <= {1'b1, tgt};
-                        else if ((c > ridx) && (c != 0)) lst[c] <= lst[(c == 0) ? 0 : c - 1];
+                        if (c == ridx) begin
+                            if (r_list) lst1[c] <= {1'b1, tgt};
+                            else        lst[c]  <= {1'b1, tgt};
+                        end else if ((c > ridx) && (c != 0)) begin
+                            if (r_list) lst1[c] <= lst1[(c == 0) ? 0 : c - 1];
+                            else        lst[c]  <= lst[(c == 0) ? 0 : c - 1];
+                        end
                     end
                     ridx <= ridx + 5'd1;
                     ci   <= ridx + 5'd1;
@@ -774,11 +1089,14 @@ module h264_dpb #(
             S_RP_COMP: begin
                 if (lst_ci != {1'b1, tgt}) begin
                     for (c = 0; c < 17; c = c + 1)
-                        if (c == ni) lst[c] <= lst_ci;
+                        if (c == ni) begin
+                            if (r_list) lst1[c] <= lst_ci;
+                            else        lst[c]  <= lst_ci;
+                        end
                     ni <= ni + 5'd1;
                 end
                 ci <= ci + 5'd1;
-                if (ci == nact) st <= S_IDLE;
+                if (ci == nact_r) st <= S_IDLE;
             end
 
             // ---------------------------------------------------------

@@ -894,6 +894,7 @@ tok 41000000 PIC_END
 
 pic 2 P poc 4 frame_num 2 ref 1 idr 0
 slice 0 type 0 qp 40 dbk 0 0 0 nref 1 0
+reflist l0 1:2:S
 tok 01002002 SPS_DIMS 2x2 MBs
 tok 074d1e1e SPS_INFO profile 77 level 30 refs 3
 tok 08880400 SPS_POC type 2 log2_max_frame_num 4 log2_max_poc_lsb 0
@@ -1067,6 +1068,7 @@ tok 41000000 PIC_END
 
 pic 3 P poc 6 frame_num 3 ref 1 idr 0
 slice 0 type 0 qp 51 dbk 0 0 0 nref 3 0
+reflist l0 2:4:S 1:2:S 0:0:S
 tok 01002002 SPS_DIMS 2x2 MBs
 tok 074d1e1e SPS_INFO profile 77 level 30 refs 3
 tok 08880400 SPS_POC type 2 log2_max_frame_num 4 log2_max_poc_lsb 0
@@ -1365,6 +1367,7 @@ tok 41000000 PIC_END
 
 pic 4 P poc 8 frame_num 4 ref 1 idr 0
 slice 0 type 0 qp 35 dbk 0 0 0 nref 3 0
+reflist l0 3:6:S 2:4:S 1:2:S
 tok 01002002 SPS_DIMS 2x2 MBs
 tok 074d1e1e SPS_INFO profile 77 level 30 refs 3
 tok 08880400 SPS_POC type 2 log2_max_frame_num 4 log2_max_poc_lsb 0
@@ -1429,6 +1432,7 @@ tok 41000000 PIC_END
 
 pic 5 P poc 10 frame_num 5 ref 1 idr 0
 slice 0 type 0 qp 28 dbk 0 0 0 nref 1 0
+reflist l0 4:8:S
 tok 01002002 SPS_DIMS 2x2 MBs
 tok 074d1e1e SPS_INFO profile 77 level 30 refs 3
 tok 08880400 SPS_POC type 2 log2_max_frame_num 4 log2_max_poc_lsb 0

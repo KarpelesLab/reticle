@@ -1634,6 +1634,7 @@ tok 41000000 PIC_END
 
 pic 1 P poc 2 frame_num 1 ref 1 idr 0
 slice 0 type 0 qp 28 dbk 0 0 0 nref 1 0
+reflist l0 0:0:S
 tok 01004003 SPS_DIMS 4x3 MBs
 tok 074d0a16 SPS_INFO profile 77 level 10 refs 2
 tok 08880400 SPS_POC type 2 log2_max_frame_num 4 log2_max_poc_lsb 0
@@ -1921,6 +1922,7 @@ tok 20270000 COEF_BLK Luma4x4 7 total 0
 tok 3f000000 MB_END
 tok 40000000 SLICE_END
 slice 4 type 0 qp 28 dbk 0 0 0 nref 1 0
+reflist l0 0:0:S
 tok 02052000 SLICE_HDR type 0 idr 0 nal_ref_idc 2 cabac 1
 tok 06000004 SLICE_FIRST 4
 tok 05000001 SLICE_REF l0 0 l1 0 frame_num 1
@@ -2084,6 +2086,7 @@ tok 2108ffff
 tok 3f000000 MB_END
 tok 40000000 SLICE_END
 slice 8 type 0 qp 28 dbk 0 0 0 nref 1 0
+reflist l0 0:0:S
 tok 02052000 SLICE_HDR type 0 idr 0 nal_ref_idc 2 cabac 1
 tok 06000008 SLICE_FIRST 8
 tok 05000001 SLICE_REF l0 0 l1 0 frame_num 1

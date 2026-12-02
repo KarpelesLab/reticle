@@ -30,6 +30,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 use reticle::diag::Diagnostics;
 use reticle::ir::Design;
@@ -783,6 +784,7 @@ impl<'d> Bench<'d> {
             ("disp_ready", 1, 0),
             ("rel_valid", 1, 0),
             ("rel_frame", 4, 0),
+            ("iw_addr", 8, 0),
         ] {
             b.set(n, w, v);
         }
@@ -1206,4 +1208,563 @@ fn dpb_handshakes_are_functions_of_registers() {
             "h264_dpb: `{port}` depends combinationally on {inputs:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// B slices: against the software model's dumps
+// ---------------------------------------------------------------------------
+
+fn python() -> Option<&'static str> {
+    match Command::new("python3").arg("--version").output() {
+        Ok(o) if o.status.success() => Some("python3"),
+        _ => {
+            println!("skipping: python3 is not installed");
+            None
+        }
+    }
+}
+
+/// `tools/h264_model.py dump` of a committed stream: its token dump.
+fn model_tokens(py: &str, name: &str) -> String {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let scratch =
+        std::env::temp_dir().join(format!("reticle-h264-dpb-{}-{name}", std::process::id()));
+    fs::create_dir_all(&scratch).expect("scratch directory");
+    let out = Command::new(py)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .arg(root.join("tools/h264_model.py"))
+        .arg("dump")
+        .arg(root.join(format!("testdata/ip/h264/{name}.264")))
+        .arg(&scratch)
+        .output()
+        .expect("run the model");
+    assert!(
+        out.status.success(),
+        "dump of {name} failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = fs::read_to_string(scratch.join(format!("h264_tokens_{name}.txt")))
+        .expect("the token dump")
+        .replace("\r\n", "\n");
+    let _ = fs::remove_dir_all(&scratch);
+    text
+}
+
+/// A list entry of the model: the picture's index in the dump, its
+/// order count, and whether it is a long-term reference.
+type Entry = Option<(usize, i64, bool)>;
+
+/// What the model says of one slice.
+#[derive(Default, Clone)]
+struct ModelSlice {
+    pic: usize,
+    b: bool,
+    lists: [Vec<Entry>; 2],
+    /// By refIdxL0 then refIdxL1: w1 of the implicit weights.
+    implicit: Vec<Vec<Option<i64>>>,
+}
+
+/// What a token of a dumped stream is checked for as it leaves.
+enum Mark {
+    Nothing,
+    Start(usize),
+    Lists(Box<ModelSlice>),
+    End(usize),
+}
+
+/// The token dump as (token, what to check), and each picture's order
+/// count and whether it starts a period (an IDR picture).
+type Dumped = (Vec<(u32, Mark)>, Vec<(i64, bool)>);
+
+fn parse_model(text: &str) -> Dumped {
+    let mut toks: Vec<(u32, Mark)> = Vec::new();
+    let mut pics: Vec<(i64, bool)> = Vec::new();
+    let mut cur = ModelSlice::default();
+    let entry = |e: &str| -> Entry {
+        if e == "-" {
+            return None;
+        }
+        let f: Vec<&str> = e.split(':').collect();
+        Some((
+            f[0].parse().expect("a picture"),
+            f[1].parse().expect("an order count"),
+            f[2] == "L",
+        ))
+    };
+    for line in text.lines() {
+        let p: Vec<&str> = line.split_whitespace().collect();
+        match p.first() {
+            Some(&"pic") => pics.push((p[4].parse().expect("poc"), p[10] == "1")),
+            Some(&"slice") => {
+                cur = ModelSlice {
+                    pic: pics.len() - 1,
+                    b: p[3] == "1",
+                    ..ModelSlice::default()
+                };
+            }
+            Some(&"reflist") => {
+                let lx = usize::from(p[1] == "l1");
+                cur.lists[lx] = p[2..].iter().map(|e| entry(e)).collect();
+            }
+            Some(&"implicit") => {
+                let r0: usize = p[1].parse().expect("refIdxL0");
+                cur.implicit.resize(r0 + 1, Vec::new());
+                cur.implicit[r0] = p[2..].iter().map(|w| w.parse().ok()).collect();
+            }
+            Some(&"tok") => {
+                let t = u32::from_str_radix(p[1], 16).expect("hex");
+                let mark = match t >> 24 {
+                    // Residual and samples: nothing h264_dpb reads, and
+                    // most of the stream.
+                    0x20 | 0x21 | 0x30 => continue,
+                    0x06 if t & 0xFF_FFFF == 0 => Mark::Start(pics.len() - 1),
+                    0x03 => Mark::Lists(Box::new(cur.clone())),
+                    0x41 => Mark::End(pics.len() - 1),
+                    _ => Mark::Nothing,
+                };
+                toks.push((t, mark));
+            }
+            _ => {}
+        }
+    }
+    (toks, pics)
+}
+
+/// 8-197, 8-201 and 8-202 as the Recommendation writes them: the entry
+/// `h264_dpb` should hold for a picture at `cur` predicted from `p0` and
+/// `p1`, as {no factor, list 1's is long-term, DistScaleFactor}.
+fn scale_entry(cur: i64, p0: (i64, bool), p1: (i64, bool)) -> u64 {
+    let tb = (cur - p0.0).clamp(-128, 127);
+    let td = (p1.0 - p0.0).clamp(-128, 127);
+    if p0.1 || td == 0 {
+        return 1 << 12 | u64::from(p1.1) << 11;
+    }
+    // The Recommendation's "/" rounds towards zero, as Rust's does.
+    let tx = (16384 + (td / 2).abs()) / td;
+    let dsf = ((tb * tx + 32) >> 6).clamp(-1024, 1023);
+    u64::from(p1.1) << 11 | (dsf as u64 & 0x7FF)
+}
+
+/// The implicit w1 an entry of the table stands for (8.4.2.3.1).
+fn implicit_w1(entry: u64) -> i64 {
+    if entry >> 11 != 0 {
+        return 32;
+    }
+    let dsf = ((entry & 0x7FF) as i64) << 53 >> 53;
+    let w = dsf >> 2;
+    if (-64..=128).contains(&w) { w } else { 32 }
+}
+
+/// What one stream showed, for the test's own asserts.
+#[derive(Default)]
+struct Seen {
+    b_slices: usize,
+    l1_entries: usize,
+    modified_l1: usize,
+    exchanged: usize,
+    weights: BTreeSet<i64>,
+    out_of_order: usize,
+}
+
+fn run_dump(design: &Design, name: &str, text: &str, rng: &mut Rng) -> Seen {
+    let (toks, pics) = parse_model(text);
+    let mut seen = Seen::default();
+    let mut b = Bench::new(design, 16);
+    let mut slot: Vec<Option<u64>> = vec![None; pics.len()];
+    let mut decoded = vec![false; pics.len()];
+    let mut shown: Vec<usize> = Vec::new();
+    let mut on_screen: Vec<u64> = Vec::new();
+    let mut give_back: Option<u64> = None;
+    let mut done_at: Option<(u64, usize)> = None;
+    let mut waiting: Option<Box<ModelSlice>> = None;
+    let (mut fed, mut passed) = (0usize, 0usize);
+    let mut now = 0u64;
+    let mut flushed_at: Option<u64> = None;
+    loop {
+        // The next slice's tokens are held back until this one's lists
+        // have been read: a consumer would not have let them pass either.
+        let iv = fed < toks.len() && !rng.chance(10);
+        b.set("in_valid", 1, u64::from(iv));
+        b.set("in_tok", 32, u64::from(toks[fed.min(toks.len() - 1)].0));
+        let or = waiting.is_none() && !rng.chance(20);
+        b.set("out_ready", 1, u64::from(or));
+        b.set("disp_ready", 1, 1);
+        b.set("rel_valid", 1, u64::from(give_back.is_some()));
+        b.set("rel_frame", 4, give_back.unwrap_or(0));
+        give_back = None;
+        let pulse = done_at.is_some_and(|(at, _)| at == now);
+        b.set("pic_done", 1, u64::from(pulse));
+        let all_in = passed == toks.len() && done_at.is_none();
+        b.set("flush", 1, u64::from(all_in));
+        b.settle();
+
+        let took = iv && b.get("in_ready") == 1;
+        if waiting.is_some() && b.get("map_valid") == 1 {
+            let m = waiting.take().expect("a slice");
+            let what = format!("{name}: picture {}", m.pic);
+            for (lx, (frames, used)) in [("map_frames", "map_used"), ("map1_frames", "map1_used")]
+                .into_iter()
+                .enumerate()
+            {
+                let frames = b.get(frames);
+                let used = b.get(used);
+                let list = &m.lists[lx];
+                for i in 0..16 {
+                    let e = list.get(i).copied().flatten();
+                    assert_eq!(
+                        used >> i & 1 == 1,
+                        e.is_some(),
+                        "{what}: list {lx} entry {i} of {list:?}, map {frames:016x} used {used:04x}"
+                    );
+                    if let Some((j, _, _)) = e {
+                        assert_eq!(
+                            Some(frames >> (4 * i) & 15),
+                            slot[j],
+                            "{what}: list {lx} entry {i} should be picture {j} of {list:?}; \
+                             map {frames:016x}, slots {slot:?}"
+                        );
+                    }
+                }
+            }
+            if m.b {
+                seen.b_slices += 1;
+                seen.l1_entries = seen.l1_entries.max(m.lists[1].len());
+                let (j, _, long) = m.lists[1][0].expect("RefPicList1[0]");
+                assert_eq!(
+                    Some(b.get("col_frame")),
+                    slot[j],
+                    "{what}: the co-located picture"
+                );
+                assert_eq!(b.get("col_short"), u64::from(!long), "{what}: col_short");
+                // Every pair with weighted_bipred_idc 2, else refIdxL1 0.
+                let n1 = if m.implicit.is_empty() {
+                    1
+                } else {
+                    m.lists[1].len()
+                };
+                for (r0, e0) in m.lists[0].iter().enumerate() {
+                    for (r1, e1) in m.lists[1].iter().enumerate().take(n1) {
+                        let (Some(p0), Some(p1)) = (e0, e1) else {
+                            continue;
+                        };
+                        b.set("iw_addr", 8, (r0 << 4 | r1) as u64);
+                        b.settle();
+                        let got = b.get("iw_data");
+                        let want = scale_entry(pics[m.pic].0, (p0.1, p0.2), (p1.1, p1.2));
+                        assert_eq!(
+                            got, want,
+                            "{what}: the scale factor of refIdxL0 {r0} (order count {}) and \
+                             refIdxL1 {r1} ({}), the picture's {}",
+                            p0.1, p1.1, pics[m.pic].0
+                        );
+                        if let Some(w) = m.implicit.get(r0).and_then(|row| row[r1]) {
+                            assert_eq!(implicit_w1(got), w, "{what}: implicit w1 of {r0}, {r1}");
+                            seen.weights.insert(w);
+                        }
+                    }
+                }
+                // 8.2.4.2.3's exchange: every short-term reference on
+                // one side of the picture, and more than one.
+                let poc = pics[m.pic].0;
+                let refs: BTreeSet<usize> =
+                    m.lists.iter().flatten().flatten().map(|e| e.0).collect();
+                let before = m
+                    .lists
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|e| e.1 < poc)
+                    .count();
+                let after = m
+                    .lists
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|e| e.1 > poc)
+                    .count();
+                if refs.len() > 1 && (before == 0 || after == 0) {
+                    seen.exchanged += 1;
+                }
+            }
+        }
+        if or && b.get("out_valid") == 1 {
+            let (want, mark) = &toks[passed];
+            assert_eq!(b.get("out_tok"), u64::from(*want), "{name}: token {passed}");
+            match mark {
+                Mark::Nothing => {
+                    if want >> 24 == 0x0B && want >> 23 & 1 == 1 {
+                        seen.modified_l1 += 1;
+                    }
+                }
+                Mark::Start(k) => {
+                    let f = b.get("frame_idx");
+                    assert!(
+                        !on_screen.contains(&f),
+                        "{name}: picture {k} given the display's slot"
+                    );
+                    for e in &mut slot {
+                        if *e == Some(f) {
+                            *e = None;
+                        }
+                    }
+                    slot[*k] = Some(f);
+                }
+                Mark::Lists(m) => waiting = Some(m.clone()),
+                Mark::End(k) => done_at = Some((now + 3 + rng.below(20) as u64, *k)),
+            }
+            passed += 1;
+        }
+        if b.get("disp_valid") == 1 {
+            let f = b.get("disp_frame");
+            let k = (0..pics.len())
+                .find(|&k| slot[k] == Some(f) && decoded[k] && !shown.contains(&k))
+                .unwrap_or_else(|| panic!("{name}: slot {f} displayed, which holds nothing new"));
+            assert_eq!(
+                i64::from(b.get("disp_poc") as u32 as i32),
+                pics[k].0,
+                "{name}: picture {k}'s order count"
+            );
+            shown.push(k);
+            on_screen.push(f);
+        }
+        if on_screen.len() > 1 {
+            give_back = Some(on_screen.remove(0));
+        }
+        b.step();
+        now += 1;
+        if took {
+            fed += 1;
+        }
+        if pulse {
+            let (_, k) = done_at.take().expect("a picture ending");
+            decoded[k] = true;
+        }
+        if all_in {
+            let at = *flushed_at.get_or_insert(now);
+            if now - at > 2_000 {
+                break;
+            }
+        }
+        assert!(
+            now < 200 * toks.len() as u64 + 400_000,
+            "{name}: stalled, {passed} of {} tokens out, status {:#04x}",
+            toks.len(),
+            b.get("status")
+        );
+    }
+    assert_eq!(shown.len(), pics.len(), "{name}: pictures displayed");
+    // Output order: by order count within each period an IDR picture
+    // starts.
+    let period = |k: usize| pics[..=k].iter().filter(|p| p.1).count();
+    for w in shown.windows(2) {
+        assert!(
+            (period(w[0]), pics[w[0]].0) < (period(w[1]), pics[w[1]].0),
+            "{name}: picture {} displayed before picture {}",
+            w[0],
+            w[1]
+        );
+        if w[0] > w[1] {
+            seen.out_of_order += 1;
+        }
+    }
+    // The only thing `h264_dpb` has to say of these streams is that B
+    // slices passed.
+    assert_eq!(b.get("status"), 0x80, "{name}: status");
+    seen
+}
+
+/// Every stream of the corpus with B slices, through `h264_dpb` alone:
+/// the tokens are the software model's (`tools/h264_model.py dump`, run
+/// here, so this skips where there is no python3), and so are the lists
+/// they are held to — the model's `reflist` lines, which name pictures,
+/// and its `implicit` lines.
+///
+/// Asserted: both lists of every slice, P and B, entry for entry by the
+/// slot the picture was given; RefPicList1[0] on `col_frame` and
+/// `col_short`; every scale factor the table should hold, against 8-197
+/// and 8-201 written out in this file from the order counts the model
+/// prints, and the implicit weight it stands for against the model's
+/// own; every picture displayed once, with its order count, in output
+/// order.
+///
+/// Would catch: an initial list in the wrong order or started from the
+/// wrong side, list 1's exchange done when it should not be, list 1's
+/// modification applied to list 0 or started from list 0's prediction,
+/// a scale factor from the wrong pictures or rounded another way.
+/// Would not catch: **the exchange of list 1's first two entries left
+/// out or done wrongly** — no stream of the corpus has a B slice with
+/// every reference on one side of it, which the last assert states, so
+/// that rule has met nothing here or in the model; a long-term picture
+/// in a B slice's list, for the same reason, so the long-term bits of
+/// the table are only ever 0; nor an order count wrong in the model
+/// too, whose check is ffmpeg's pictures (`tests/h264_model.rs`).
+#[test]
+fn dpb_builds_b_lists_as_the_model_does() {
+    let Some(py) = python() else { return };
+    let design = design();
+    let mut rng = Rng(0x00D9_B5EE_D5EE_D00B);
+    let mut all = Seen::default();
+    for name in [
+        "b_cavlc_64x48",
+        "b_cavlc_skip_64x48",
+        "craft_b_syntax",
+        "b_pyramid_64x48",
+        "b_spatial_64x48",
+        "b_temporal_64x48",
+        "high_mix_128x96",
+    ] {
+        let s = run_dump(&design, name, &model_tokens(py, name), &mut rng);
+        println!(
+            "{name}: {} B slices, list 1 up to {} entries, {} RPLM of list 1, {} exchanges, \
+             implicit w1 {:?}, {} pictures out before one decoded earlier",
+            s.b_slices, s.l1_entries, s.modified_l1, s.exchanged, s.weights, s.out_of_order
+        );
+        all.b_slices += s.b_slices;
+        all.l1_entries = all.l1_entries.max(s.l1_entries);
+        all.modified_l1 += s.modified_l1;
+        all.exchanged += s.exchanged;
+        all.weights.extend(s.weights);
+        all.out_of_order += s.out_of_order;
+    }
+    assert!(all.b_slices > 20, "B slices: {}", all.b_slices);
+    assert!(all.l1_entries > 1, "no list 1 of two entries");
+    assert!(all.modified_l1 > 0, "no modification of list 1");
+    // No stream of the corpus has a B slice whose references are all on
+    // one side of it: 8.2.4.2.3's exchange is built and has met no stream.
+    assert_eq!(all.exchanged, 0, "a stream has the exchange now: assert it");
+    assert!(all.weights.len() > 2, "implicit weights: {:?}", all.weights);
+    assert!(all.out_of_order > 0, "no reordering");
+}
+
+/// A dump in the model's format, made here: periods of an IDR picture at
+/// order count 0, a P picture at `x` and a non-reference B picture at
+/// `y` with two entries in each list and implicit weights, for random
+/// `x` and `y` — before both references, between them, after both.
+fn synthetic(rng: &mut Rng, periods: usize) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let tok = |out: &mut String, tag: u32, data: u32| {
+        let _ = writeln!(out, "tok {:08x}", tag << 24 | (data & 0xFF_FFFF));
+    };
+    let mut index = 0;
+    for _ in 0..periods {
+        let x = 1 + rng.below(400) as i64;
+        let y = loop {
+            let y = rng.below(1200) as i64 - 400;
+            if y != 0 && y != x {
+                break y;
+            }
+        };
+        // (type, order count, frame_num, reference)
+        for (kind, poc, fn_, is_ref) in [
+            ("I", 0i64, 0u32, true),
+            ("P", x, 1, true),
+            ("B", y, 2, false),
+        ] {
+            let idr = kind == "I";
+            let _ = writeln!(
+                out,
+                "pic {index} {kind} poc {poc} frame_num {fn_} ref {} idr {}",
+                u8::from(is_ref),
+                u8::from(idr)
+            );
+            let ty: u32 = match kind {
+                "I" => 2,
+                "P" => 0,
+                _ => 1,
+            };
+            let _ = writeln!(out, "slice 0 type {ty}");
+            // 8.2.4.2.1 and 8.2.4.2.3, as they read.
+            let refs = [(index - index % 3, 0i64), (index - index % 3 + 1, x)];
+            let e = |r: &(usize, i64)| format!("{}:{}:S", r.0, r.1);
+            let (n0, n1) = match kind {
+                "P" => {
+                    let _ = writeln!(out, "reflist l0 {}", e(&refs[0]));
+                    (1, 1)
+                }
+                "B" => {
+                    let mut before: Vec<(usize, i64)> =
+                        refs.iter().copied().filter(|r| r.1 < y).collect();
+                    before.sort_by_key(|r| -r.1);
+                    let mut after: Vec<(usize, i64)> =
+                        refs.iter().copied().filter(|r| r.1 > y).collect();
+                    after.sort_by_key(|r| r.1);
+                    let l0: Vec<(usize, i64)> = before.iter().chain(&after).copied().collect();
+                    let mut l1: Vec<(usize, i64)> = after.iter().chain(&before).copied().collect();
+                    if l1 == l0 {
+                        l1.swap(0, 1);
+                    }
+                    for (lx, l) in [l0.clone(), l1.clone()].iter().enumerate() {
+                        let names: Vec<String> = l.iter().map(&e).collect();
+                        let _ = writeln!(out, "reflist l{lx} {}", names.join(" "));
+                    }
+                    for (r0, p0) in l0.iter().enumerate() {
+                        let ws: Vec<String> = l1
+                            .iter()
+                            .map(|p1| {
+                                implicit_w1(scale_entry(y, (p0.1, false), (p1.1, false)))
+                                    .to_string()
+                            })
+                            .collect();
+                        let _ = writeln!(out, "implicit {r0} {}", ws.join(" "));
+                    }
+                    (2, 2)
+                }
+                _ => (1, 1),
+            };
+            tok(&mut out, 0x01, 1 << 12 | 1);
+            tok(&mut out, 0x07, 77 << 16 | 30 << 8 | 2 << 3 | 0b110);
+            tok(&mut out, 0x08, 4 << 17 | 16 << 12 | 1 << 10);
+            tok(
+                &mut out,
+                0x02,
+                ty << 20 | u32::from(idr) << 19 | u32::from(is_ref) << 17 | 2 << 11,
+            );
+            tok(&mut out, 0x06, 0);
+            tok(&mut out, 0x0A, poc as u32 & 0xFFFF);
+            tok(&mut out, 0x05, (n0 - 1) << 20 | (n1 - 1) << 16 | fn_);
+            if is_ref {
+                tok(&mut out, 0x0E, 0);
+            }
+            tok(&mut out, 0x03, 26 << 16);
+            tok(&mut out, 0x04, 1 << 21);
+            tok(&mut out, 0x40, 0);
+            tok(&mut out, 0x41, 0);
+            index += 1;
+        }
+    }
+    out
+}
+
+/// DistScaleFactor and the exchange of 8.2.4.2.3 over distances and
+/// orders the corpus does not have: 300 B pictures at random order
+/// counts before, between and after their two references, up to 800
+/// apart, so that tb and td are clipped, negative, and the factor is
+/// clipped and out of the implicit weights' range.
+///
+/// Against 8-197, 8-201, 8-202 and 8.2.4.2.3 written out in this file,
+/// by the same hand as the hardware. Would catch: a step of the division
+/// or of the multiplication wrong, a sign, a clip, the rounding — "tx
+/// without |td / 2|" passes the corpus's streams, whose pictures are six
+/// apart at most, and fails this — and the exchange left out, for the
+/// reading of it written here. Would not catch a misreading both share:
+/// the streams above, and the whole decoder against ffmpeg, are that
+/// check, and no stream has the exchange.
+#[test]
+fn dpb_scale_factors_and_the_exchange_match_the_formulas() {
+    let design = design();
+    let mut rng = Rng(0x00D9_B5EE_D5CA_1E00);
+    let text = synthetic(&mut rng, 300);
+    let s = run_dump(&design, "synthetic", &text, &mut rng);
+    println!(
+        "{} B slices, {} with the exchange, implicit w1 from {:?} to {:?}, {} values",
+        s.b_slices,
+        s.exchanged,
+        s.weights.first(),
+        s.weights.last(),
+        s.weights.len()
+    );
+    assert_eq!(s.b_slices, 300);
+    assert!(s.exchanged > 100, "exchanges: {}", s.exchanged);
+    assert!(s.weights.len() > 60, "implicit weights: {:?}", s.weights);
 }
