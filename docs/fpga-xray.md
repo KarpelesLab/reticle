@@ -1973,6 +1973,15 @@ grown.
   has **none** of is not looked for further out; the placer refuses, as
   before. That is a gap: a region with no `SLICEM` in it would still
   refuse a distributed RAM.
+
+  *Closed 3 December 2026.* Such a kind is now looked for where the
+  region has not looked: the region grows to the nearest sort of tile, by
+  the site types it holds, that it has no example of (sixteen rings at
+  the least), and is asked again. It ends when the kind is found, when
+  the region has an example of every sort of tile the die has, or at the
+  die. A strip of `SLICEL`s asked for a distributed RAM is given a region
+  with 420 `lutram` sites; a kind nothing holds is given up on after four
+  regions, short of the die. Both are in the gate's test.
 - *The refusal says which.* When the sites loaded are fewer than the
   part's, it reads "the loaded region (x,y to x,y) has 45 of the part's
   135". The part's figure is the same estimate, exact when the region
@@ -6583,6 +6592,58 @@ The placement's own time is random reads of a move's cells and sites. Both
 are the same work done in fewer misses or not at all; neither has an index
 to add. The refinement spends its time in visits, 12 million a round on
 `widemux`, and only fewer of them would change that.
+
+### The same bitstream, sooner again (2026-12-03)
+
+The whole H.264 decoder takes 83 minutes on a busy machine, half of it
+placement. Four changes that write every bitstream byte for byte as it
+was. Sampled first (`sample`, resolved to lines with `atos`):
+
+- **A proposal allocated up to four times**: the move, and for a macro the
+  members lifted, each member's site and the sites taken. The allocator
+  was an eighth of the decoder's anneal. The storage is kept from one
+  proposal to the next (`MoveScratch`).
+- **Putting a move back priced it.** `undo` ran the same `retile` as
+  `apply` and threw the answer away, so a refused move asked what each
+  critical connection it touches costs four times, two of them for
+  nothing. Most moves are refused.
+- **`SiteRules::signal_driven` searched a list** for a role, for every pin
+  of every pool a move touches: an eighth of `h264_dpb`'s anneal. It is
+  one table now, four bytes a role an instance (a 7-series part has about
+  150 roles, so 40 MB for the decoder's 67 719 cells).
+- **The route's refinement built an ordered map of a signal's whole tree
+  for every search**: a quarter of the decoder's second route. It is a
+  list in the route's own order; nothing read the map's order, since the
+  search's queue gives nodes back by estimate and then by number.
+
+Counted in instructions retired, the whole build, same seed; the
+bitstream's hash is the same before and after for each:
+
+| | before | after | |
+|---|---|---|---|
+| `blink` (Basys 3) | 45.12 G | 45.08 G | |
+| a counter on the FGG484's four pins | 40.78 G | 40.01 G | −1.9 % |
+| `h264_dpb`, 2 826 tables | 850.19 G | 715.37 G | −15.9 % |
+| the SNES console, 8 810 tables and 72 block RAMs | 2 860.58 G | 2 532.52 G | −11.5 % |
+
+Peak memory footprint is a little down in each (`h264_dpb` 1 055 MB to
+1 041, the console 3 438 MB to 3 319). The console's peak *resident* size
+read 3.17 GB before and 3.62 after, against a footprint that fell. Why
+the two disagree was not found; the machine was under memory pressure
+from other builds for the second run, and that is a guess.
+
+The console is `feat/snes-console`'s harness with all its RAM, built from
+a copy of that branch: it is not on this one.
+
+**Not measured on the decoder itself**: its build at this commit, before
+and after, is three hours on this machine as it is loaded, and the four
+above are what was asked for. Its profile says where it would gain.
+
+**What the samples say is left**, on the console's route in passes 5 and
+6: 30 % of the router is the small heap that holds what the radix queue
+cannot (an estimate weighted past the true cost makes later entries less
+than earlier ones, and those go to the heap), and the rest the
+expansion's own reads. Neither moved here.
 
 ## What remains before an LED could light
 

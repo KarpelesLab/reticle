@@ -2003,6 +2003,23 @@ struct SiteRules {
     /// whether the instance drives it)`, for the pins that carry one. A
     /// role that is absent carries none.
     per_instance: Vec<Vec<(u32, usize, bool)>>,
+    /// [`SiteRules::per_instance`] again as one table, an instance's entry
+    /// for role `r` at `instance * role_count + r`: what the legality checks
+    /// read. They ask it of every pin of every pool a move touches, and a
+    /// search of the instance's list for the role was an eighth of
+    /// `h264_dpb`'s anneal (2026-12-03). Where a list names a role twice the
+    /// first is kept, as the search found it.
+    ///
+    /// An entry is four bytes, since there is one for every role of every
+    /// instance, a hundred and fifty roles on a 7-series part: nought for no
+    /// signal, one for the constant every tied-high enable shares
+    /// (`usize::MAX` in the list), and otherwise the signal's number and one,
+    /// doubled, with whether the instance drives it in the last bit. Empty
+    /// when a design has too many signals for that, and the lists are
+    /// searched as they were.
+    by_role: Vec<u32>,
+    /// How many roles [`SiteRules::by_role`] has for each instance.
+    role_count: usize,
     /// Every role name that takes part, so the checks compare integers.
     roles: BTreeMap<String, u32>,
     /// Per site, one entry per pin that draws on a contended pool of the
@@ -2491,6 +2508,8 @@ impl SiteRules {
             pairs: Vec::new(),
             excludes: vec![Vec::new(); graph.sites.len()],
             per_instance: vec![Vec::new(); netlist.instances.len()],
+            by_role: Vec::new(),
+            role_count: 0,
             mode: netlist
                 .instances
                 .iter()
@@ -2904,6 +2923,21 @@ impl SiteRules {
                 out.per_instance[pin.instance].push((*role, usize::MAX, false));
             }
         }
+        out.role_count = out.roles.len();
+        if netlist.signals.len() < (1 << 30) {
+            out.by_role = vec![0; out.per_instance.len() * out.role_count];
+            for (instance, pins) in out.per_instance.iter().enumerate() {
+                for (role, signal, drives) in pins {
+                    let entry = &mut out.by_role[instance * out.role_count + *role as usize];
+                    if *entry == 0 {
+                        *entry = match u32::try_from(*signal) {
+                            Ok(signal) => ((signal + 1) << 1) | u32::from(*drives),
+                            Err(_) => 1,
+                        };
+                    }
+                }
+            }
+        }
         out
     }
 
@@ -2946,10 +2980,7 @@ impl SiteRules {
 
     /// The signal an instance wants on the wire its `role` pin reaches.
     fn signal(&self, instance: usize, role: u32) -> Option<usize> {
-        self.per_instance[instance]
-            .iter()
-            .find(|(r, _, _)| *r == role)
-            .map(|(_, s, _)| *s)
+        self.signal_driven(instance, role).map(|(s, _)| s)
     }
 
     /// Whether two outputs whose one way out of the tile is the same wire
@@ -3000,10 +3031,22 @@ impl SiteRules {
 
     /// [`SiteRules::signal`], and whether the instance drives it.
     fn signal_driven(&self, instance: usize, role: u32) -> Option<(usize, bool)> {
-        self.per_instance[instance]
-            .iter()
-            .find(|(r, _, _)| *r == role)
-            .map(|(_, s, out)| (*s, *out))
+        // A role past the table's is one no pin has; without the test it
+        // would read the next instance's entry.
+        if self.by_role.is_empty() {
+            return self.per_instance[instance]
+                .iter()
+                .find(|(r, _, _)| *r == role)
+                .map(|(_, s, out)| (*s, *out));
+        }
+        if role as usize >= self.role_count {
+            return None;
+        }
+        match self.by_role[instance * self.role_count + role as usize] {
+            0 => None,
+            1 => Some((usize::MAX, false)),
+            entry => Some(((entry >> 1) as usize - 1, entry & 1 == 1)),
+        }
     }
 
     /// Whether `moving` can be applied: every shared pin of every site it
@@ -5781,11 +5824,15 @@ fn exact_sites(
     placement: &mut Placement,
     ax: u32,
     ay: u32,
+    scratch: &mut MoveScratch,
 ) -> Option<Vec<(usize, usize)>> {
     let candidates = exact.anchor_sites.at(ax, ay)?;
     // Each member's site, by its place in `m.members`, which is ascending:
     // what was an ordered map from member to site, in the same order.
-    let mut at: Vec<Option<usize>> = vec![None; m.members.len()];
+    let mut out = scratch.fresh();
+    let MoveScratch { at, taken, .. } = scratch;
+    at.clear();
+    at.resize(m.members.len(), None);
     'anchor: for start in candidates {
         at.fill(None);
         at[exact.anchor_at] = Some(*start);
@@ -5809,8 +5856,8 @@ fn exact_sites(
                 continue 'anchor;
             }
         }
-        let mut out: Vec<(usize, usize)> = Vec::with_capacity(at.len());
-        let mut taken: Vec<usize> = Vec::with_capacity(at.len());
+        out.clear();
+        taken.clear();
         let placed = at
             .iter()
             .enumerate()
@@ -5839,6 +5886,7 @@ fn exact_sites(
             return Some(out);
         }
     }
+    scratch.recycle(out);
     None
 }
 
@@ -7755,6 +7803,7 @@ fn legalise_macro(
             placement,
             ax,
             ay,
+            &mut MoveScratch::default(),
         ) {
             let opens = sites
                 .iter()
@@ -7819,9 +7868,10 @@ fn macro_sites(
     placement: &mut Placement,
     ax: u32,
     ay: u32,
+    scratch: &mut MoveScratch,
 ) -> Option<Vec<(usize, usize)>> {
     if let Some(exact) = &m.exact {
-        return exact_sites(info, m, exact, shared, placement, ax, ay);
+        return exact_sites(info, m, exact, shared, placement, ax, ay, scratch);
     }
     let mut taken: Vec<usize> = Vec::new();
     let mut out = Vec::new();
@@ -8542,6 +8592,40 @@ pub fn hpwl(netlist: &Netlist, graph: &RoutingGraph, placement: &Placement) -> u
 /// One candidate move: which instances go where.
 type Move = Vec<(usize, usize)>;
 
+/// Storage the move generator uses again from one proposal to the next.
+///
+/// A proposal was up to four allocations: the move itself, and for a macro
+/// the members lifted off the placement, each member's site and the sites
+/// taken. On the whole H.264 decoder the allocator was an eighth of the
+/// anneal's samples (2026-12-03), all of it from here. None of it decides
+/// anything: which moves are drawn and made is as it was, and so is every
+/// placement.
+#[derive(Default)]
+struct MoveScratch {
+    /// Moves handed back by [`MoveScratch::recycle`], empty, with their
+    /// storage.
+    spare: Vec<Move>,
+    /// A macro's members and the sites they were lifted from.
+    lifted: Vec<(usize, usize)>,
+    /// [`exact_sites`]'s site for each member.
+    at: Vec<Option<usize>>,
+    /// [`exact_sites`]'s and [`macro_sites`]'s sites taken so far.
+    taken: Vec<usize>,
+}
+
+impl MoveScratch {
+    /// An empty move, with a spare one's storage when there is one.
+    fn fresh(&mut self) -> Move {
+        self.spare.pop().unwrap_or_default()
+    }
+
+    /// Takes a move nobody needs any more, for its storage.
+    fn recycle(&mut self, mut used: Move) {
+        used.clear();
+        self.spare.push(used);
+    }
+}
+
 /// Every kind's [`KindSites`], and which one each instance draws from:
 /// looked up by index on every move, where it was an ordered map keyed by
 /// the kind's name.
@@ -8850,6 +8934,7 @@ fn anneal(
         &options.clock_regions,
         options.clock_region_lines,
     );
+    let mut scratch = MoveScratch::default();
     for _ in 0..movable.len().clamp(20, 100_000) {
         if let Some(candidate) = propose(
             netlist,
@@ -8863,6 +8948,7 @@ fn anneal(
             &mut rng,
             placement,
             probe_reach,
+            &mut scratch,
         ) {
             samples.push(apply(&mut churn, placement, &candidate));
             if placement.clash().is_some() {
@@ -8911,68 +8997,80 @@ fn anneal(
                 options
                     .median_moves
                     .then_some((&churn.spans, churn.carried.as_slice())),
+                &mut scratch,
             ) else {
                 continue;
             };
-            // A global buffer moved within its tile changes no wirelength
-            // and nothing the router weighs — which of a 7-series tile's
-            // 32 `BUFGCTRL`s it is only picks the clock track — so the
-            // move is a random walk among equal sites, and which one
-            // blink's clock buffer ended on changed with a flip-flop
-            // legalisation rule that had nothing to do with it. Such a
-            // move is not made; the site is the legaliser's. Every other
-            // cell keeps its moves within a tile: an iCE40 logic cell's
-            // position in its tile is invisible to the wirelength and not
-            // to the router, and refusing them all cost `blinky_ice40` a
-            // tenth of its pips.
-            if candidate.iter().all(|(instance, site)| {
-                netlist.instances[*instance].kind == BelRole::GlobalBuffer.keyword()
-                    && placement
-                        .site_of(*instance)
-                        .is_some_and(|was| shared.tiles[was] == shared.tiles[*site])
-            }) {
-                continue;
-            }
-            step.tried += 1;
-            let delta = apply(&mut churn, placement, &candidate);
-            // A move that put a cell on a site another held is a fault of
-            // the placer's own: stop here, the clash kept for `place` to
-            // report, rather than anneal on from a placement that has lost
-            // a cell. See `Clash`.
-            if placement.clash().is_some() {
-                return;
-            }
-            if !passes(delta, temperature, &mut rng) {
-                undo(&mut churn, placement);
-                continue;
-            }
-            step.passed += 1;
-            // Legality is asked only now, because `SiteRules::allows` was
-            // the largest single cost of the Husky Plus's anneal and most
-            // moves never get this far. It is asked of the placement the
-            // move has made, which answers as `allows` does of the one it
-            // starts from: undoing the move to ask and making it again to
-            // keep it was a fifth of a 64-bit counter's placement.
-            // `draw_move` already found a macro's sites legal.
-            if info[candidate[0].0].macro_index.is_none() {
-                let left = churn.previous.iter().filter_map(|(_, was)| *was);
-                if !shared.allows_made(placement, &candidate, left) {
+            // Whatever becomes of the move, its storage is the next one's.
+            let mut candidate = candidate;
+            'made: {
+                // A global buffer moved within its tile changes no wirelength
+                // and nothing the router weighs — which of a 7-series tile's
+                // 32 `BUFGCTRL`s it is only picks the clock track — so the
+                // move is a random walk among equal sites, and which one
+                // blink's clock buffer ended on changed with a flip-flop
+                // legalisation rule that had nothing to do with it. Such a
+                // move is not made; the site is the legaliser's. Every other
+                // cell keeps its moves within a tile: an iCE40 logic cell's
+                // position in its tile is invisible to the wirelength and not
+                // to the router, and refusing them all cost `blinky_ice40` a
+                // tenth of its pips.
+                if candidate.iter().all(|(instance, site)| {
+                    netlist.instances[*instance].kind == BelRole::GlobalBuffer.keyword()
+                        && placement
+                            .site_of(*instance)
+                            .is_some_and(|was| shared.tiles[was] == shared.tiles[*site])
+                }) {
+                    break 'made;
+                }
+                step.tried += 1;
+                let delta = apply(&mut churn, placement, &candidate);
+                // A move that put a cell on a site another held is a fault of
+                // the placer's own: stop here, the clash kept for `place` to
+                // report, rather than anneal on from a placement that has lost
+                // a cell. See `Clash`.
+                if placement.clash().is_some() {
+                    return;
+                }
+                if !passes(delta, temperature, &mut rng) {
                     undo(&mut churn, placement);
-                    let Some(evicted) = evict_blockers(graph, info, shared, placement, candidate)
-                    else {
-                        continue;
-                    };
-                    let delta = apply(&mut churn, placement, &evicted);
-                    if placement.clash().is_some() {
-                        return;
-                    }
-                    if !passes(delta, temperature, &mut rng) {
+                    break 'made;
+                }
+                step.passed += 1;
+                // Legality is asked only now, because `SiteRules::allows` was
+                // the largest single cost of the Husky Plus's anneal and most
+                // moves never get this far. It is asked of the placement the
+                // move has made, which answers as `allows` does of the one it
+                // starts from: undoing the move to ask and making it again to
+                // keep it was a fifth of a 64-bit counter's placement.
+                // `draw_move` already found a macro's sites legal.
+                if info[candidate[0].0].macro_index.is_none() {
+                    let left = churn.previous.iter().filter_map(|(_, was)| *was);
+                    if !shared.allows_made(placement, &candidate, left) {
                         undo(&mut churn, placement);
-                        continue;
+                        let Some(evicted) = evict_blockers(
+                            graph,
+                            info,
+                            shared,
+                            placement,
+                            std::mem::take(&mut candidate),
+                        ) else {
+                            break 'made;
+                        };
+                        candidate = evicted;
+                        let delta = apply(&mut churn, placement, &candidate);
+                        if placement.clash().is_some() {
+                            return;
+                        }
+                        if !passes(delta, temperature, &mut rng) {
+                            undo(&mut churn, placement);
+                            break 'made;
+                        }
                     }
                 }
+                step.accepted += 1;
             }
-            step.accepted += 1;
+            scratch.recycle(candidate);
         }
         // Recounted, not accumulated: a few million `+= delta` on an f64
         // drift, and both the exit criterion and the best-so-far compare
@@ -9270,6 +9368,7 @@ fn draw_move(
     placement: &mut Placement,
     reach: u32,
     aim: Option<Aim<'_>>,
+    scratch: &mut MoveScratch,
 ) -> Option<Move> {
     let instance = movable[rng.below(movable.len())];
     let here = placement.site_of(instance)?;
@@ -9302,7 +9401,8 @@ fn draw_move(
         // This used to be a clone of the whole placement per proposal —
         // two vectors the size of the design for a macro of four — and was
         // most of what the Husky's anneal spent.
-        let mut lifted: Vec<(usize, usize)> = Vec::with_capacity(m.members.len());
+        let mut lifted = std::mem::take(&mut scratch.lifted);
+        lifted.clear();
         for (member, _, _) in &m.members {
             if let Some(site) = placement.site_of(*member) {
                 lifted.push((*member, site));
@@ -9319,10 +9419,12 @@ fn draw_move(
             placement,
             ax,
             ay,
+            scratch,
         );
-        for (member, site) in lifted {
-            placement.place(member, site);
+        for (member, site) in &lifted {
+            placement.place(*member, *site);
         }
+        scratch.lifted = lifted;
         return found;
     }
     let region = info[instance].region.as_ref().map(|(rect, _)| rect);
@@ -9360,23 +9462,23 @@ fn draw_move(
     if !info[instance].may_take(target) {
         return None;
     }
-    Some(match placement.instance_at(target) {
-        None => vec![(instance, target)],
-        Some(other) => {
-            if info[other].fixed.is_some() || info[other].macro_index.is_some() {
-                return None;
-            }
-            if let Some((rect, _)) = &info[other].region
-                && !rect.holds(hx, hy)
-            {
-                return None;
-            }
-            if !info[other].may_take(here) {
-                return None;
-            }
-            vec![(instance, target), (other, here)]
+    let mut made = scratch.fresh();
+    made.push((instance, target));
+    if let Some(other) = placement.instance_at(target) {
+        let allowed = info[other].fixed.is_none()
+            && info[other].macro_index.is_none()
+            && info[other]
+                .region
+                .as_ref()
+                .is_none_or(|(rect, _)| rect.holds(hx, hy))
+            && info[other].may_take(here);
+        if !allowed {
+            scratch.recycle(made);
+            return None;
         }
-    })
+        made.push((other, here));
+    }
+    Some(made)
 }
 
 /// A move from [`draw_move`] that is legal, for the start-temperature probe,
@@ -9395,6 +9497,7 @@ fn propose(
     rng: &mut Rng,
     placement: &mut Placement,
     reach: u32,
+    scratch: &mut MoveScratch,
 ) -> Option<Move> {
     let candidate = draw_move(
         netlist,
@@ -9409,6 +9512,7 @@ fn propose(
         placement,
         reach,
         None,
+        scratch,
     )?;
     if info[candidate[0].0].macro_index.is_some() || shared.allows(placement, &candidate) {
         return Some(candidate);
@@ -9489,7 +9593,12 @@ fn apply(churn: &mut Churn, placement: &mut Placement, m: &Move) -> f64 {
         let was = placement.site_of(*instance);
         churn.previous.push((*instance, was));
     }
-    retile(churn, placement, m.iter().map(|(i, s)| (*i, Some(*s))))
+    retile(
+        churn,
+        placement,
+        m.iter().map(|(i, s)| (*i, Some(*s))),
+        true,
+    )
 }
 
 /// Puts back what [`apply`] moved.
@@ -9497,7 +9606,10 @@ fn undo(churn: &mut Churn, placement: &mut Placement) {
     // `previous` is borrowed from the same value `retile` writes into, so
     // the plan is taken out and put back rather than aliased.
     let back = std::mem::take(&mut churn.previous);
-    let _ = retile(churn, placement, back.iter().copied());
+    // Unpriced: nobody reads what putting a move back changes the cost by,
+    // and most moves are put back. Pricing it was two of the four times a
+    // refused move asked what each critical connection it touches costs.
+    let _ = retile(churn, placement, back.iter().copied(), false);
     churn.previous = back;
 }
 
@@ -9509,14 +9621,18 @@ fn undo(churn: &mut Churn, placement: &mut Placement) {
 /// before any of them arrives at a new one, because two cells of one move
 /// may be swapping places and a box told of the arrival first would
 /// believe a column still holds a pin it has lost.
+///
+/// Without `priced` the cells are moved and the boxes kept exact just the
+/// same, and what is returned is nothing: for [`undo`], which does not ask.
 fn retile(
     churn: &mut Churn,
     placement: &mut Placement,
     plan: impl Iterator<Item = (usize, Option<usize>)> + Clone,
+    priced: bool,
 ) -> f64 {
     // The critical connections the move changes, priced before it.
     churn.pull.touched.clear();
-    if !churn.pull.weight.is_empty() {
+    if priced && !churn.pull.weight.is_empty() {
         churn.pull.seen.start();
         for (instance, _) in plan.clone() {
             for index in 0..churn.pull.touches[instance].len() {
@@ -9542,7 +9658,11 @@ fn retile(
             }
         }
     }
-    let before: u64 = churn.touched.iter().map(|s| churn.spans.cost_of(*s)).sum();
+    let before: u64 = if priced {
+        churn.touched.iter().map(|s| churn.spans.cost_of(*s)).sum()
+    } else {
+        0
+    };
     let clocks_before = churn.clocks.cost();
     let mut pins = 0u64;
     for (instance, _) in plan.clone() {
@@ -9572,8 +9692,11 @@ fn retile(
         let signal = churn.touched[index];
         churn.spans.settle(signal);
     }
-    let after: u64 = churn.touched.iter().map(|s| churn.spans.cost_of(*s)).sum();
     count(|work| &mut work.cost_pins, pins);
+    if !priced {
+        return 0.0;
+    }
+    let after: u64 = churn.touched.iter().map(|s| churn.spans.cost_of(*s)).sum();
     let pulled_after: u64 = churn
         .pull
         .touched

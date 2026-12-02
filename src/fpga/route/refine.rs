@@ -314,12 +314,24 @@ fn strip(
 }
 
 /// Each node of `route`'s tree with its delay from the source in
-/// picoseconds, the source's own and any branch's load left out.
-fn tree_delays(cx: &Context<'_>, route: &Route) -> BTreeMap<NodeId, u64> {
-    let mut out = BTreeMap::from([(route.source, 0u64)]);
+/// picoseconds, the source's own and any branch's load left out: each node
+/// once, in the order the route first reaches it.
+///
+/// This was an ordered map, built for every search of every group, and for
+/// a signal of a few thousand sinks that was most of what a group cost: a
+/// quarter of the whole H.264 decoder's second route was here (2026-12-03).
+/// Nothing reads the order. A search files every node of the tree in its
+/// queue, which gives them back by estimate and then by node whatever order
+/// they went in; so the answer is the one the map gave.
+fn tree_delays(cx: &Context<'_>, route: &Route) -> Vec<(NodeId, u64)> {
+    let mut out: Vec<(NodeId, u64)> = Vec::with_capacity(route.pips.len() + 1);
+    let mut at_index: FastMap<NodeId, usize> = FastMap::default();
+    at_index.reserve(route.pips.len() + 1);
+    out.push((route.source, 0));
+    at_index.insert(route.source, 0);
     for pip in &route.pips {
         let at = cx.graph.pip(*pip);
-        let d = out.get(&at.from).copied().unwrap_or(0)
+        let d = at_index.get(&at.from).map_or(0, |index| out[*index].1)
             + u64::from(
                 cx.timing
                     .node_delay
@@ -327,7 +339,15 @@ fn tree_delays(cx: &Context<'_>, route: &Route) -> BTreeMap<NodeId, u64> {
                     .copied()
                     .unwrap_or(0),
             );
-        out.insert(at.to, d);
+        // A node a route reaches twice keeps its last delay, as the map's
+        // entry did, and is filed once.
+        match at_index.get(&at.to) {
+            Some(index) => out[*index].1 = d,
+            None => {
+                at_index.insert(at.to, out.len());
+                out.push((at.to, d));
+            }
+        }
     }
     out
 }
@@ -346,7 +366,7 @@ fn search(
     cx: &Context<'_>,
     state: &State,
     scratch: &mut Scratch,
-    tree: &BTreeMap<NodeId, u64>,
+    tree: &[(NodeId, u64)],
     targets: &[NodeId],
     bound: u64,
 ) -> Vec<Way> {
