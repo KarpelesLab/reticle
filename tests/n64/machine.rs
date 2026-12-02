@@ -6,10 +6,10 @@
 //! touches: RDRAM, the cartridge with PI DMA and the IS-Viewer debug
 //! device, the SP's memories and DMA (libdragon's boot code clears RDRAM
 //! with them), MI, SI and the PIF's RAM with its command byte, and
-//! registers that hold what was written for VI, AI, RI and DP. **There is
-//! no RSP and no RDP**: the RSP never leaves HALT and the RDP consumes its
-//! command list without drawing. Nothing is timed: a DMA completes inside
-//! the write that starts it.
+//! registers that hold what was written for VI, AI, RI and DP. The RSP
+//! (`rsp.rs`) runs an instruction for each one the processor runs.
+//! **There is no RDP**: it consumes its command list without drawing.
+//! Nothing is timed: a DMA completes inside the write that starts it.
 //!
 //! Each fact's source is on the line that uses it, with the tags of
 //! `docs/n64.md` section 0: `[W: page]` the n64brew wiki, `[T: file]`
@@ -17,6 +17,7 @@
 //! libdragon's `boot/README.md`, `[chosen]` where nothing said.
 
 use super::cpu::{Bus, Cpu, Event};
+use super::rsp::{self, Rsp};
 
 /// Bits of MI_INTERRUPT `[W: MIPS Interface]`.
 const MI_SP: u32 = 1;
@@ -55,7 +56,11 @@ pub struct Console {
     sp_wr_len: u32,
     sp_status: u32,
     sp_semaphore: bool,
-    sp_pc: u32,
+    /// The RSP itself. It is taken out of here while it runs a step, so
+    /// that it can reach the rest of the console as its host.
+    rsp: Option<Box<Rsp>>,
+    /// What the RSP did on the console's last step, if it ran.
+    pub rsp_event: Option<rsp::Event>,
     dp: [u32; 8],
     mi_mode: u32,
     mi_intr: u32,
@@ -92,7 +97,8 @@ impl Console {
             sp_wr_len: 0,
             sp_status: 1, // HALT [T: startup/mod.rs]
             sp_semaphore: false,
-            sp_pc: 0,
+            rsp: Some(Box::new(Rsp::new())),
+            rsp_event: None,
             dp: [0; 8],
             mi_mode: 0,
             mi_intr: 0,
@@ -225,8 +231,8 @@ impl Console {
             0x08 => self.sp_dma(v, false),
             0x0C => self.sp_dma(v, true),
             0x10 => {
-                // Set and clear pairs `[W: …/Interface, SP_STATUS]`. Bit 0
-                // would start the RSP; there is none, so HALT stays.
+                // Set and clear pairs `[W: …/Interface, SP_STATUS]`; both
+                // of a pair at once change nothing `[T: rsp/registers.rs]`.
                 let mut pair = |clear: u32, bit: u32| {
                     if v >> clear & 1 != 0 && v >> (clear + 1) & 1 == 0 {
                         self.sp_status &= !(1 << bit);
@@ -235,6 +241,7 @@ impl Console {
                         self.sp_status |= 1 << bit;
                     }
                 };
+                pair(0, 0); // halt
                 pair(5, 5); // single step
                 pair(7, 6); // interrupt on break
                 for signal in 0..8 {
@@ -505,12 +512,20 @@ impl Console {
 
     fn dp_write(&mut self, pa: u32, v: u32) {
         match pa & 0x1C {
-            0x00 => self.dp[0] = v & 0x00FF_FFF8,
+            // START is taken once and then held, START_VALID saying so,
+            // until END is written `[T: rdp/mod.rs]`.
+            0x00 => {
+                if self.dp[3] & 0x400 == 0 {
+                    self.dp[0] = v & 0x00FF_FFF8;
+                    self.dp[3] |= 0x400;
+                }
+            }
             0x04 => {
                 // The list is taken and not drawn: CURRENT catches up with
                 // END at once.
                 self.dp[1] = v & 0x00FF_FFF8;
                 self.dp[2] = self.dp[1];
+                self.dp[3] &= !0x400;
             }
             0x0C => {
                 // XBUS, FREEZE and FLUSH as pairs `[W: Reality Display
@@ -534,9 +549,43 @@ impl Console {
         u8::from(self.mi_intr & self.mi_mask != 0)
     }
 
-    /// One step of time.
+    /// The RSP, to look at.
+    pub fn rsp(&self) -> &Rsp {
+        self.rsp
+            .as_deref()
+            .expect("the RSP is only away during its own step")
+    }
+
+    /// The RSP, to set up.
+    pub fn rsp_mut(&mut self) -> &mut Rsp {
+        self.rsp
+            .as_deref_mut()
+            .expect("the RSP is only away during its own step")
+    }
+
+    /// One instruction of the RSP, if it is not halted. With single step
+    /// set it halts again after it `[W: …/Interface, SSTEP]`.
+    fn rsp_step(&mut self) {
+        self.rsp_event = None;
+        if self.sp_status & 1 != 0 {
+            return;
+        }
+        let Some(mut rsp) = self.rsp.take() else {
+            return;
+        };
+        self.rsp_event = Some(rsp.step(self));
+        self.rsp = Some(rsp);
+        if self.sp_status & 0x20 != 0 {
+            self.sp_status |= 1;
+        }
+    }
+
+    /// One step of time: the processor has taken one, and the RSP takes
+    /// one beside it. The two rates are not the console's; nothing is
+    /// timed `[chosen]`.
     fn tick(&mut self) {
         self.steps += 1;
+        self.rsp_step();
         if self.steps >= self.next_line {
             self.next_line += STEPS_PER_LINE;
             // V_CURRENT counts half-lines to V_SYNC, and the interrupt is
@@ -563,6 +612,49 @@ impl Console {
     }
 }
 
+impl rsp::Host for Console {
+    fn imem(&mut self, pc: u32) -> u32 {
+        self.spmem[0x400 + (pc >> 2 & 0x3FF) as usize]
+    }
+
+    fn dmem(&mut self, addr: u32) -> u8 {
+        let w = self.spmem[(addr >> 2 & 0x3FF) as usize];
+        (w >> (24 - 8 * (addr & 3))) as u8
+    }
+
+    fn set_dmem(&mut self, addr: u32, value: u8) {
+        let w = &mut self.spmem[(addr >> 2 & 0x3FF) as usize];
+        let sh = 24 - 8 * (addr & 3);
+        *w = (*w & !(0xFF << sh)) | u32::from(value) << sh;
+    }
+
+    // The SP's registers and then the DP's, the very ones the processor
+    // reaches at `0404_0000` and `0410_0000` `[W: …/Interface]`.
+    fn cop0(&mut self, reg: u32) -> u32 {
+        if reg < 8 {
+            self.sp_read(4 * reg)
+        } else {
+            self.read(0x0410_0000 + 4 * (reg - 8))
+        }
+    }
+
+    fn set_cop0(&mut self, reg: u32, value: u32) {
+        if reg < 8 {
+            self.sp_write(4 * reg, value);
+        } else {
+            self.dp_write(4 * (reg - 8), value);
+        }
+    }
+
+    // BREAK halts, sets BROKE, and interrupts if asked to.
+    fn broke(&mut self) {
+        self.sp_status |= 3;
+        if self.sp_status & 0x40 != 0 {
+            self.mi_intr |= MI_SP;
+        }
+    }
+}
+
 impl Bus for Console {
     fn read(&mut self, pa: u32) -> u32 {
         if let Some(&w) = self.rdram.get((pa >> 2) as usize) {
@@ -576,7 +668,7 @@ impl Bus for Console {
                 // sp_memory/mod.rs]`.
                 0..=3 => self.spmem[(pa >> 2 & 0x7FF) as usize],
                 4 => self.sp_read(pa),
-                8 => self.sp_pc,
+                8 => self.rsp().pc,
                 _ => 0,
             },
             0x041 => match pa & 0x1C {
@@ -645,7 +737,7 @@ impl Bus for Console {
             0x040 => match pa >> 16 & 0xF {
                 0..=3 => self.spmem[(pa >> 2 & 0x7FF) as usize] = data,
                 4 => self.sp_write(pa, data),
-                8 => self.sp_pc = data & 0xFFC,
+                8 => self.rsp_mut().set_pc(data),
                 _ => {}
             },
             0x041 => self.dp_write(pa, data),
@@ -781,6 +873,13 @@ impl Machine {
         let event = self.cpu.step(&mut self.bus);
         self.bus.tick();
         event
+    }
+
+    /// One instruction of the RSP alone, the processor standing still;
+    /// `None` when the RSP is halted. For holding an RSP to this one.
+    pub fn step_rsp(&mut self) -> Option<rsp::Event> {
+        self.bus.rsp_step();
+        self.bus.rsp_event
     }
 
     /// Runs until `done` says so or `limit` steps have gone, and returns

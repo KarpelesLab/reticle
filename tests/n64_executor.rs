@@ -28,6 +28,7 @@
 //! | `the_executor_runs_the_cp1_vectors_the_model_generates_now` | 4 608 more random CP1 operations from another seed, step by step, and that they reach every cause bit and flag |
 //! | `a_changed_program_does_not_match` | the comparison can fail: one bit of one instruction changed in each of five cases is noticed in all five |
 //! | `a_program_built_here_boots_prints_and_copies_by_dma` | with no ROM file at all: a cartridge image assembled in the test boots by the stub's path, prints through the IS-Viewer, copies by PI DMA, checks what it copied and prints its own verdict — and prints the other verdict when the data is wrong |
+//! | `the_rsp_runs_a_program_built_here` | with no ROM file: a vector add, a scalar loop and BREAK on the RSP, started and single-stepped through the SP registers |
 //! | `the_frame_hash_is_of_the_frame_the_vi_describes` | `Machine::frame_hash` reads the geometry out of the VI registers and hashes exactly those bytes |
 //! | `n64_systemtest_runs_to_its_last_line` | the ROM's verdict (skips, saying why, when the ROM is not in the cache) |
 //! | `instructions_per_second` (`#[ignore]`) | prints how fast the executor is; never asserted |
@@ -749,6 +750,96 @@ fn the_frame_hash_is_of_the_frame_the_vi_describes() {
     assert_ne!(m.frame_hash(), Some(hash), "the frame's last pixels");
 }
 
+/// The RSP with nothing fetched: a program written here, as words, into
+/// IMEM through the bus — two vector loads, a saturating add, a store, a
+/// scalar loop, BREAK — is started the way software starts it and must
+/// leave the right sums in DMEM, the status register saying halted and
+/// broke, and the interrupt it was asked for in MI. Then the same RSP is
+/// single-stepped and must run one instruction for each time it is let
+/// go.
+///
+/// Catches: the RSP not running beside the processor's bus at all; IMEM
+/// and DMEM not being the memory the bus sees; BREAK's three effects;
+/// single step. It is one program: what holds the RSP's operations is
+/// n64-systemtest, and this is here so that a machine without the ROM
+/// still runs something on it.
+#[test]
+fn the_rsp_runs_a_program_built_here() {
+    let mut m = Machine::new(&[]);
+    let (dmem, imem, sp) = (0x0400_0000, 0x0400_1000, 0x0404_0000);
+    let a: [u16; 8] = [1, 0x7FFF, 0x8000, 0xFFFF, 100, 0x4000, 0, 0x8001];
+    let b: [u16; 8] = [2, 1, 0xFFFF, 1, 0xFF9C, 0x4000, 0, 0x8001];
+    for i in 0..4 {
+        let pair = |v: &[u16; 8]| u32::from(v[2 * i]) << 16 | u32::from(v[2 * i + 1]);
+        let at = 4 * u32::try_from(i).expect("four");
+        m.bus.write(dmem + at, pair(&a), 0xF);
+        m.bus.write(dmem + 16 + at, pair(&b), 0xF);
+    }
+    let program = [
+        0xC801_2000, // LQV  v1, 0(r0)
+        0xC802_2001, // LQV  v2, 16(r0)
+        0x4A02_08D0, // VADD v3, v1, v2
+        0xE803_2002, // SQV  v3, 32(r0)
+        0x2401_0003, // ADDIU r1, r0, 3
+        0x2021_FFFF, // ADDI  r1, r1, -1        <- loop
+        0x1C20_FFFE, // BGTZ  r1, loop
+        0x2042_0005, // ADDI  r2, r2, 5         (the delay slot)
+        0xAC02_0030, // SW    r2, 48(r0)
+        0x0000_000D, // BREAK
+        0x2403_0001, // ADDIU r3, r0, 1         (for the single steps)
+        0x2403_0002,
+        0x2403_0003,
+    ];
+    for (i, word) in program.iter().enumerate() {
+        m.bus
+            .write(imem + 4 * u32::try_from(i).expect("few"), *word, 0xF);
+    }
+    assert_eq!(m.bus.read(sp + 0x10), 1, "halted at power-on");
+    m.bus.write(0x0408_0000, 0, 0xF);
+    // Clear HALT, set interrupt-on-break.
+    m.bus.write(sp + 0x10, 0x101, 0xF);
+    let mut ran = 0;
+    while m.step_rsp().is_some() {
+        ran += 1;
+        assert!(ran < 100, "the RSP does not stop");
+    }
+    // Four, one, three turns of a three-instruction loop, two more.
+    assert_eq!(ran, 4 + 1 + 9 + 2);
+    assert_eq!(
+        m.bus.read(sp + 0x10),
+        0x43,
+        "halted, broke, interrupt on break"
+    );
+    assert_eq!(m.bus.read(0x0430_0008) & 1, 1, "MI has the SP's interrupt");
+    assert_eq!(m.bus.read(0x0408_0000), 0x28, "the address after BREAK");
+    // The sums, clamped as signed numbers.
+    let want: [u16; 8] = [3, 0x7FFF, 0x8000, 0, 0, 0x7FFF, 0, 0x8000];
+    for i in 0..4 {
+        let got = m.bus.read(dmem + 32 + 4 * u32::try_from(i).expect("four"));
+        let pair = u32::from(want[2 * i]) << 16 | u32::from(want[2 * i + 1]);
+        assert_eq!(got, pair, "lanes {} and {}", 2 * i, 2 * i + 1);
+    }
+    assert_eq!(
+        m.bus.read(dmem + 48),
+        15,
+        "the loop ran its slot three times"
+    );
+
+    // Single step: each time HALT is cleared, one instruction.
+    m.bus.write(sp + 0x10, 0x44, 0xF); // clear BROKE, set single step
+    for n in 1..=3u32 {
+        m.bus.write(sp + 0x10, 1, 0xF);
+        assert!(m.step_rsp().is_some(), "step {n} ran");
+        assert!(m.step_rsp().is_none(), "and stopped after one");
+        assert_eq!(m.bus.rsp().gpr[3], n);
+        assert_eq!(
+            m.bus.read(sp + 0x10),
+            0x61,
+            "halted, single step, int on break"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // n64-systemtest
 // ---------------------------------------------------------------------------
@@ -790,9 +881,7 @@ fn systemtest_rom() -> Option<(Vec<u8>, bool)> {
 /// Why a test of the ROM's may fail here: what its name starts with, and
 /// what the executor lacks. A failure that fits none of these is a
 /// failure of this test.
-const EXCUSED: [(&str, &str); 9] = [
-    ("RSP ", "there is no RSP"),
-    ("SP ", "there is no RSP: it never leaves HALT"),
+const EXCUSED: [(&str, &str); 7] = [
     (
         "RDP ",
         "there is no RDP: its command list is taken and not drawn",
@@ -821,7 +910,7 @@ const EXCUSED_EXACT: [&str; 1] = ["spmem: SD"];
 /// What the pinned ROM says on this executor: tests run, tests failed.
 /// A change that makes more of them pass must lower the second number
 /// here, which is the point of pinning it.
-const PINNED_VERDICT: (u32, u32) = (3721, 321);
+const PINNED_VERDICT: (u32, u32) = (3721, 27);
 
 /// n64-systemtest, booted as a ROM through its own libdragon boot code
 /// (`Machine::boot_ipl3`), runs to its last line of text, and the verdict
@@ -832,13 +921,16 @@ const PINNED_VERDICT: (u32, u32) = (3721, 321);
 /// ends with a count. This asserts that the count line is reached, that
 /// **every failing test's name is one the table above excuses** — so
 /// every test of the processor's arithmetic, exceptions, TLB, CP0,
-/// privilege and CP1, of PI DMA, of MI's interrupts and of the PIF's and
-/// SP's memory passes — and, for the pinned commit, the two totals.
+/// privilege and CP1, of the RSP's scalar core, vector unit, registers
+/// and DMA, of PI DMA, of MI's interrupts and of the PIF's and SP's
+/// memory passes — and, for the pinned commit, the two totals.
 ///
 /// What it does not catch:
 /// * a fault in something the ROM does not test, or tests only inside an
-///   excused group (an `RSP …` test that would fail for a processor
-///   reason is hidden behind there being no RSP);
+///   excused group. For the RSP that is known to include single-stepping
+///   and a link taken inside another branch's delay slot: sixteen of its
+///   rules were broken one at a time, and the second of those is the one
+///   the ROM did not notice (`docs/n64.md` section 10);
 /// * the ROM's own mistakes: it is held to consoles by its authors, not
 ///   by this;
 /// * anything of the ROM's `timing`, `cycle` and `cop0hazard` sets, which
@@ -864,6 +956,11 @@ fn n64_systemtest_runs_to_its_last_line() {
     let finished = m.run_until_text("Slowest tests: ", 2_000_000_000);
     let took = start.elapsed().as_secs_f64();
     let text = m.text();
+    // For reading a failure in full: the ROM prints far more than a test's
+    // output should carry.
+    if let Ok(path) = std::env::var("RETICLE_N64_SYSTEMTEST_TEXT") {
+        fs::write(&path, &text).unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
     assert!(
         finished,
         "the ROM did not reach its last line in {} steps; it ends:\n{}",
@@ -871,7 +968,7 @@ fn n64_systemtest_runs_to_its_last_line() {
         &text[text.len().saturating_sub(2000)..]
     );
 
-    // "Finished in 4.00s. Base: Failed 321 of 3721 tests (91% success rate)"
+    // "Finished in 6.15s. Base: Failed 27 of 3721 tests (99% success rate)"
     let verdict = text
         .lines()
         .find(|l| l.starts_with("Finished in "))
