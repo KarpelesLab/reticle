@@ -1,12 +1,13 @@
-//! `examples/snes` and `ip/cpu/cpu5a22`: the processor chip of a Super
-//! Nintendo compatible console, running programs written here.
+//! `examples/snes` and `ip/cpu/cpu5a22`: a Super Nintendo compatible
+//! console and its processor chip, running programs written here.
 //!
-//! `docs/snes.md` is the plan; this file holds steps 2 and 5 of its
-//! section 7 to what they promise. The console has no picture unit and no
-//! sound module yet, so every test drives `tb/snes_far_side.v` — the
-//! console, a raster counted from the master clock, and two small
-//! register files where the missing packages will go — in the compiled
-//! simulator, one master clock per step.
+//! `docs/snes.md` is the plan. The tests are of two kinds. Most drive
+//! `tb/snes_far_side.v` — the processor's side of the console with a
+//! raster counted from the master clock and two small register files
+//! where the picture unit and the sound module go — one master clock per
+//! step: they time the processor chip and need neither. The ones under
+//! "The whole console" drive `snes_console` itself, with the real
+//! `ppu5c77` and `snes_apu`, four clocks to the master clock.
 //!
 //! | Test | What it holds the RTL to |
 //! |------|--------------------------|
@@ -19,8 +20,11 @@
 //! | `dma_copies_in_the_documented_pattern_and_takes_the_documented_time` | five transfers: every byte's bus B address and value in order, both directions, two channels in one write, a fixed and a falling A address, the registers afterwards, and the master clocks each one stopped the processor for |
 //! | six `the_..._test_catches_each_deliberate_fault` | thirty-seven faults, each one line of `cpu5a22.v` made wrong, each failing the test above that should notice |
 //! | `some_faults_are_caught_by_nothing_here` | one fault every test passes with, kept so that it is known |
+//! | `the_main_processor_uploads_a_sound_program_and_talks_to_it` | the documented upload handshake, by a 65C816 program on the real `cpu5a22` against the real `snes_apu` loader: the bytes in sound RAM, the program started and answering |
+//! | `a_mode_1_picture_set_up_by_a_program_hashes_as_the_model_says`, `the_picture_script_and_trace_are_what_the_model_says` | six lines of a mode 1 picture a program set up by register writes and DMA hash as `tools/ppu5c77_model.py` says for the same writes |
+//! | `the_whole_console_tests_catch_each_deliberate_fault` (`#[ignore]`) | five faults in the wiring and the DMA, each failing one of those two |
 //! | `the_console_maps_onto_the_xc7a100t` | the Artix-7 flow leaves nothing generic: every cell a primitive of the part, work RAM and the ROM in block RAM |
-//! | `the_project_resolves_and_synthesises` | the manifest builds from three library packages and one source, and generic synthesis reports nothing |
+//! | `the_project_resolves_and_synthesises` | the manifest builds from six library packages and two sources, and generic synthesis reports nothing |
 //!
 //! # What these would and would not catch
 //!
@@ -361,8 +365,9 @@ struct Fault {
     to: &'static str,
 }
 
-/// The file a [`Fault`] is put into.
-const FAULTY: &str = "cpu5a22.v";
+/// The files a [`Fault`] may be in: it names its place by text that is
+/// in exactly one of them, once.
+const FAULTY: [&str; 3] = ["cpu5a22.v", "snes_main.v", "snes_console.v"];
 
 /// Loads `reticle.proj`, lets `adjust` change it, then resolves and
 /// elaborates it, requiring no diagnostics at error level. With a
@@ -378,16 +383,14 @@ fn build(dir: &Path, fault: Option<&Fault>, adjust: impl FnOnce(&mut Project)) -
 
     let index = library_walk::index(dir, &project);
     let root = dir.to_path_buf();
-    let change = fault.map(|f| (f.what, f.from, f.to));
+    let change = fault.map(|f| (f.from, f.to));
+    let placed = Rc::new(std::cell::Cell::new(0usize));
+    let count = Rc::clone(&placed);
     let mut provider = PathProvider::new(".", move |path: &str| {
         let text = fs::read_to_string(root.join(path)).ok()?;
         match change {
-            Some((what, from, to)) if path.ends_with(FAULTY) => {
-                assert_eq!(
-                    text.matches(from).count(),
-                    1,
-                    "the fault `{what}` does not name exactly one place in {FAULTY}"
-                );
+            Some((from, to)) if FAULTY.iter().any(|f| path.ends_with(f)) => {
+                count.set(count.get() + text.matches(from).count());
                 Some(text.replace(from, to))
             }
             _ => Some(text),
@@ -406,6 +409,14 @@ fn build(dir: &Path, fault: Option<&Fault>, adjust: impl FnOnce(&mut Project)) -
         "the project does not build:\n{}",
         diags.render(resolved.source_map())
     );
+    if let Some(fault) = fault {
+        assert_eq!(
+            placed.get(),
+            1,
+            "the fault `{}` does not name exactly one place in {FAULTY:?}",
+            fault.what
+        );
+    }
     elaboration
 }
 
@@ -560,7 +571,7 @@ impl<'d> Console<'d> {
                 .unwrap_or_else(|| panic!("no net `{name}`"))
         };
         let cpu = |sim: &CompiledSim<'_>, name: &str| {
-            sim.net(&format!("snes_far_side.u_console.u_cpu.{name}"))
+            sim.net(&format!("snes_far_side.u_main.u_cpu.{name}"))
                 .unwrap_or_else(|| panic!("no net `{name}` in cpu5a22"))
         };
         let n = Nets {
@@ -589,10 +600,10 @@ impl<'d> Console<'d> {
             ppu_dout: net(&sim, "ppu_b_dout"),
         };
         let rom_mem = sim
-            .memory("snes_far_side.u_console.rom")
+            .memory("snes_far_side.u_main.rom")
             .expect("the console has a ROM");
         let wram = sim
-            .memory("snes_far_side.u_console.wram")
+            .memory("snes_far_side.u_main.wram")
             .expect("the console has work RAM");
         for offset in 0..ROM_BYTES {
             let byte = rom.get(&offset).copied().unwrap_or(0);
@@ -2037,12 +2048,17 @@ fn some_faults_are_caught_by_nothing_here() {
 fn the_project_resolves_and_synthesises() {
     let Some(dir) = example() else { return };
     let built = build(&dir, None, |_| {});
-    // Who each elaborated source belongs to: three library packages and
+    // Who each elaborated source belongs to: six library packages and
     // the project itself.
     let mut owners: Vec<&str> = built.sources.iter().map(|(o, _, _)| o.as_str()).collect();
     owners.sort_unstable();
     owners.dedup();
-    assert_eq!(owners, ["cpu5a22", "snes", "uart", "w65c816"]);
+    assert_eq!(
+        owners,
+        [
+            "cpu5a22", "ppu5c77", "snes", "snes_apu", "spc700", "uart", "w65c816"
+        ]
+    );
     assert!(built.blackboxes.is_empty(), "a package became a black box");
     assert!(built.skipped.is_empty(), "a source was skipped");
 
@@ -2129,7 +2145,7 @@ fn the_console_maps_onto_the_xc7a100t() {
     let mut in_block_ram: Vec<&str> = Vec::new();
     for bram in &flow.primitives.block_rams {
         println!(
-            "  {} -> {} x RAMB18E1 in {}x{} mode, initialised {}",
+            "  {} -> {} block(s) in {}x{} mode, initialised {}",
             bram.memory,
             bram.blocks(),
             bram.mode.0,
@@ -2147,4 +2163,767 @@ fn the_console_maps_onto_the_xc7a100t() {
     // The part has 63 400 LUT6. This is a bound to notice a blow-up by,
     // not a budget; README.md has the measured figure.
     assert!(flow.luts < 12_000, "{} LUTs", flow.luts);
+}
+
+// ---------------------------------------------------------------------------
+// The whole console: the real picture unit and the real sound module
+//
+// Everything above runs `snes_main` with a raster and two register files
+// on its far side, one master clock a clock. From here on it is
+// `snes_console` itself, as a board would build it: four clocks to the
+// master clock, which is the least the picture unit works with.
+// ---------------------------------------------------------------------------
+
+/// System clocks to a master clock, as the console is planned.
+const MCLK_DIV: u64 = 4;
+
+/// The console's design: the project as `reticle build` builds it.
+fn console_design(dir: &Path, fault: Option<&Fault>) -> Design {
+    build(dir, fault, |_| {})
+        .design
+        .expect("the project elaborates")
+}
+
+/// `snes_console` in the compiled simulator.
+struct Whole<'d> {
+    sim: CompiledSim<'d>,
+    stopped: NetHandle,
+    vid_valid: NetHandle,
+    vid_x: NetHandle,
+    vid_y: NetHandle,
+    vid_rgb: NetHandle,
+    vid_frame: NetHandle,
+    vid_hsync: NetHandle,
+    vid_vsync: NetHandle,
+    audio_valid: NetHandle,
+    ppu_h: NetHandle,
+    ppu_v: NetHandle,
+    wram: MemHandle,
+    aram: MemHandle,
+    clocks: u64,
+    /// The pixels so far, by line, in the order they came.
+    lines: BTreeMap<u64, Vec<(u64, u16)>>,
+    /// Clocks at which `vid_frame`, `audio_valid` were high; rising
+    /// edges of the two sync lines as `(clock, h, v)`.
+    frames: Vec<u64>,
+    samples: u64,
+    hsyncs: Vec<(u64, u64, u64)>,
+    vsyncs: Vec<(u64, u64, u64)>,
+    sync_was: (bool, bool),
+}
+
+impl<'d> Whole<'d> {
+    fn boot(design: &'d Design, dir: &Path, rom: &Rom) -> Whole<'d> {
+        let options = CompileOptions {
+            top: Some("snes_console".to_owned()),
+            zero_init: true,
+            files: Some(Box::new(example_files(dir))),
+            ..CompileOptions::default()
+        };
+        let mut sim = CompiledSim::new(design, options).unwrap_or_else(|problems| {
+            let why: Vec<String> = problems
+                .iter()
+                .map(|i| format!("{}: {}", i.object, i.reason))
+                .collect();
+            panic!(
+                "the console is not eligible for the compiled simulator:\n  {}",
+                why.join("\n  ")
+            )
+        });
+        let net = |sim: &CompiledSim<'_>, name: &str| {
+            sim.net(&format!("snes_console.{name}"))
+                .unwrap_or_else(|| panic!("no net `{name}`"))
+        };
+        let mem = |sim: &CompiledSim<'_>, name: &str| {
+            sim.memory(&format!("snes_console.{name}"))
+                .unwrap_or_else(|| panic!("no memory `{name}`"))
+        };
+        let rom_mem = mem(&sim, "u_main.rom");
+        for offset in 0..ROM_BYTES {
+            let byte = rom.get(&offset).copied().unwrap_or(0);
+            assert!(sim.set_mem(
+                rom_mem,
+                u64::from(offset),
+                Logic::from_u64(u64::from(byte), 8)
+            ));
+        }
+        let (rst_n, hold) = (net(&sim, "rst_n"), net(&sim, "hold"));
+        sim.set(net(&sim, "joy1"), Logic::from_u64(0, 12));
+        sim.set(net(&sim, "joy2"), Logic::from_u64(0, 12));
+        sim.set(hold, Logic::from_bool(false));
+        sim.set(rst_n, Logic::from_bool(false));
+        sim.step();
+        sim.step();
+        sim.set(rst_n, Logic::from_bool(true));
+        // `hold` is taken on a clock; one more and the console runs.
+        sim.step();
+        Whole {
+            stopped: net(&sim, "dbg_stopped"),
+            vid_valid: net(&sim, "vid_valid"),
+            vid_x: net(&sim, "vid_x"),
+            vid_y: net(&sim, "vid_y"),
+            vid_rgb: net(&sim, "vid_rgb"),
+            vid_frame: net(&sim, "vid_frame"),
+            vid_hsync: net(&sim, "vid_hsync"),
+            vid_vsync: net(&sim, "vid_vsync"),
+            audio_valid: net(&sim, "audio_valid"),
+            ppu_h: net(&sim, "ppu_h"),
+            ppu_v: net(&sim, "ppu_v"),
+            wram: mem(&sim, "u_main.wram"),
+            aram: mem(&sim, "u_apu.ram"),
+            sim,
+            clocks: 0,
+            lines: BTreeMap::new(),
+            frames: Vec::new(),
+            samples: 0,
+            hsyncs: Vec::new(),
+            vsyncs: Vec::new(),
+            sync_was: (false, false),
+        }
+    }
+
+    fn get(&mut self, net: NetHandle) -> u64 {
+        self.sim.get(net).to_u64().expect("two-state")
+    }
+
+    /// One system clock.
+    fn step(&mut self) {
+        if self.get(self.vid_valid) != 0 {
+            let (x, y) = (self.get(self.vid_x), self.get(self.vid_y));
+            let rgb = u16::try_from(self.get(self.vid_rgb)).expect("fifteen bits");
+            self.lines.entry(y).or_default().push((x, rgb));
+        }
+        if self.get(self.vid_frame) != 0 {
+            self.frames.push(self.clocks);
+        }
+        if self.get(self.audio_valid) != 0 {
+            self.samples += 1;
+        }
+        let sync = (self.get(self.vid_hsync) != 0, self.get(self.vid_vsync) != 0);
+        if sync.0 && !self.sync_was.0 {
+            let at = (self.clocks, self.get(self.ppu_h), self.get(self.ppu_v));
+            self.hsyncs.push(at);
+        }
+        if sync.1 && !self.sync_was.1 {
+            let at = (self.clocks, self.get(self.ppu_h), self.get(self.ppu_v));
+            self.vsyncs.push(at);
+        }
+        self.sync_was = sync;
+        self.sim.step();
+        self.clocks += 1;
+    }
+
+    /// Runs until the main processor's `STP`.
+    fn run_to_stp(&mut self, limit: u64) -> Result<(), String> {
+        while self.get(self.stopped) == 0 {
+            check!(
+                self.clocks < limit,
+                "the program did not reach its STP in {limit} clocks"
+            );
+            self.step();
+        }
+        Ok(())
+    }
+
+    /// Runs until every pixel of line `y` has come out.
+    fn run_to_line(&mut self, y: u64, limit: u64) -> Result<(), String> {
+        while self.lines.get(&y).is_none_or(|l| l.len() < 256) {
+            check!(
+                self.clocks < limit,
+                "line {y} did not come out in {limit} clocks"
+            );
+            self.step();
+        }
+        Ok(())
+    }
+
+    fn ram(&self, address: u32) -> u8 {
+        let value = self
+            .sim
+            .get_mem(self.wram, u64::from(address))
+            .and_then(|v| v.to_u64())
+            .expect("work RAM is two-state");
+        u8::try_from(value).expect("a byte")
+    }
+
+    /// A byte of the sound module's RAM.
+    fn sound_ram(&self, address: u16) -> u8 {
+        let value = self
+            .sim
+            .get_mem(self.aram, u64::from(address))
+            .and_then(|v| v.to_u64())
+            .expect("sound RAM is two-state");
+        u8::try_from(value).expect("a byte")
+    }
+
+    /// A line's hash as `tools/ppu5c77_model.py` writes it: FNV-1a 64 of
+    /// its colours, two bytes each, low first. The pixels must be 256
+    /// and in order.
+    fn line_hash(&self, y: u64) -> Result<String, String> {
+        let Some(line) = self.lines.get(&y) else {
+            return Err(format!("no pixel of line {y} came out"));
+        };
+        let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
+        for (want_x, (x, colour)) in (0u64..).zip(line) {
+            check_eq!(*x, want_x, "line {y}: the pixels' own x");
+            for byte in colour.to_le_bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        }
+        Ok(format!("l {y} {} {hash:016x}", line.len()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The upload handshake: cpu5a22 against snes_apu's loader
+// ---------------------------------------------------------------------------
+
+/// The SPC700 assembler, built on the documented opcode matrix.
+#[path = "spc700_asm/mod.rs"]
+mod spc_asm;
+
+/// The sound program the main processor uploads. It says where the
+/// loader left the stack, shows a byte of its own image back, signs, and
+/// then answers for ever: whatever is in port 1, plus one.
+const SOUND: &str = "
+        .org $0200
+main:   mov  x, sp
+        mov  $F6, x             ; the stack pointer the loader left
+        mov  a, !mark
+        mov  $F7, a             ; a byte of this program, read from RAM
+        mov  $F4, #$5A          ; running
+live:   mov  a, $F5
+        inc  a
+        mov  $F5, a
+        bra  live
+mark:   .byte $C3
+";
+
+/// The main processor's side of the handshake, as `docs/snes.md` 3.7 has
+/// it, uploading `image` to `base` and starting it there.
+fn uploader(image: &[u8], base: u16) -> Rom {
+    let [base_lo, base_hi] = base.to_le_bytes();
+    let len = u8::try_from(image.len()).expect("one short block");
+    let mut rom = Rom::new();
+    let mut a = Asm::at(0x8000);
+    a.prologue();
+    a.label("ready0");
+    a.op(&[0xAD, 0x40, 0x21]); //       lda $2140
+    a.op(&[0xC9, 0xAA]); //             cmp #$AA
+    a.branch(0xD0, "ready0"); //        bne ready0
+    a.label("ready1");
+    a.op(&[0xAD, 0x41, 0x21]); //       lda $2141
+    a.op(&[0xC9, 0xBB]); //             cmp #$BB
+    a.branch(0xD0, "ready1"); //        bne ready1
+    // A block at `base`.
+    a.poke(0x2142, base_lo);
+    a.poke(0x2143, base_hi);
+    a.poke(0x2141, 0x01);
+    a.poke(0x2140, 0xCC);
+    a.label("kicked");
+    a.op(&[0xCD, 0x40, 0x21]); //       cmp $2140
+    a.branch(0xD0, "kicked"); //        bne kicked
+    a.op(&[0xA2, 0x00, 0x00]); //       ldx #0
+    a.label("byte");
+    a.abs(0xBD, "image"); //            lda image,x
+    a.op(&[0x8D, 0x41, 0x21]); //       sta $2141      ; the byte
+    a.op(&[0x8A]); //                   txa
+    a.op(&[0x8D, 0x40, 0x21]); //       sta $2140      ; its index
+    a.label("echo");
+    a.op(&[0xCD, 0x40, 0x21]); //       cmp $2140
+    a.branch(0xD0, "echo"); //          bne echo
+    a.op(&[0xE8]); //                   inx
+    a.op(&[0xE0, len, 0x00]); //        cpx #len
+    a.branch(0xD0, "byte"); //          bne byte
+    // Start it: the address, zero in port 1, and two past the last index.
+    a.poke(0x2142, base_lo);
+    a.poke(0x2143, base_hi);
+    a.op(&[0x9C, 0x41, 0x21]); //       stz $2141
+    a.op(&[0x8A]); //                   txa
+    a.op(&[0x1A]); //                   inc a
+    a.op(&[0x8D, 0x40, 0x21]); //       sta $2140
+    a.label("started");
+    a.op(&[0xCD, 0x40, 0x21]); //       cmp $2140
+    a.branch(0xD0, "started"); //       bne started
+    a.op(&[0x8D, 0x00, 0x02]); //       sta $0200      ; the jump's echo
+    // The sound program's own word.
+    a.label("signed");
+    a.op(&[0xAD, 0x40, 0x21]); //       lda $2140
+    a.op(&[0xC9, 0x5A]); //             cmp #$5A
+    a.branch(0xD0, "signed"); //        bne signed
+    a.copy(0x2142, 0x0201);
+    a.copy(0x2143, 0x0202);
+    // And a conversation with it.
+    a.poke(0x2141, 0x77);
+    a.label("answer");
+    a.op(&[0xAD, 0x41, 0x21]); //       lda $2141
+    a.op(&[0xC9, 0x78]); //             cmp #$78
+    a.branch(0xD0, "answer"); //        bne answer
+    a.op(&[0x8D, 0x03, 0x02]); //       sta $0203
+    a.op(&[0xDB]); //                   stp
+    a.label("image");
+    a.op(image);
+    a.finish(&mut rom);
+    vector(&mut rom, VEC_RESET, 0x8000);
+    rom
+}
+
+fn upload_body(design: &Design, dir: &Path) -> Result<(), String> {
+    let image = spc_asm::assemble(SOUND).unwrap_or_else(|e| panic!("the sound program: {e}"));
+    let base = *image.bytes.keys().next().expect("a program");
+    let bytes: Vec<u8> = image.bytes.values().copied().collect();
+    assert_eq!(base, 0x0200);
+
+    let mut console = Whole::boot(design, dir, &uploader(&bytes, base));
+    console.run_to_stp(500_000)?;
+
+    // The program is in the sound module's RAM, byte for byte.
+    let got: Vec<u8> = (0u16..)
+        .zip(&bytes)
+        .map(|(i, _)| console.sound_ram(base + i))
+        .collect();
+    check_eq!(got, bytes, "the sound RAM at ${base:04x}");
+    // The jump's echo was two past the last index.
+    let kick = u8::try_from(bytes.len()).expect("short") + 1;
+    check_eq!(console.ram(0x200), kick, "the jump's echo");
+    // It ran: the stack pointer the loader leaves, and its own byte.
+    check_eq!(
+        console.ram(0x201),
+        0xEF,
+        "the stack pointer, through port 2"
+    );
+    check_eq!(
+        console.ram(0x202),
+        0xC3,
+        "the program's own byte, through port 3"
+    );
+    // And it answers.
+    check_eq!(console.ram(0x203), 0x78, "the answer to $77");
+    println!(
+        "{} bytes uploaded and started in {} clocks ({} master clocks); {} sample strobes",
+        bytes.len(),
+        console.clocks,
+        console.clocks / MCLK_DIV,
+        console.samples
+    );
+    // 32 kHz from 85.909 MHz is a strobe every 2684.66 clocks.
+    let want = console.clocks * 32_000 / 85_909_091;
+    check!(
+        console.samples.abs_diff(want) <= 1,
+        "{} sample strobes in {} clocks, not {want}",
+        console.samples,
+        console.clocks
+    );
+    Ok(())
+}
+
+#[test]
+fn the_main_processor_uploads_a_sound_program_and_talks_to_it() {
+    let Some(dir) = example() else { return };
+    let design = console_design(&dir, None);
+    upload_body(&design, &dir).unwrap_or_else(|e| panic!("{e}"));
+}
+
+// ---------------------------------------------------------------------------
+// A picture: mode 1, a tile map and two sprites, by register writes and DMA
+// ---------------------------------------------------------------------------
+
+/// A small generator of numbers that are the same every run.
+struct Dice(u64);
+
+impl Dice {
+    fn byte(&mut self) -> u8 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0.to_le_bytes()[3]
+    }
+
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| self.byte()).collect()
+    }
+}
+
+/// What the picture program loads, and where.
+struct Scene {
+    /// Four 4-bit tiles for BG1, at VRAM word $0000.
+    bg_chars: Vec<u8>,
+    /// The first four rows of BG1's 32 x 32 map, at VRAM word $0400.
+    map: Vec<u8>,
+    /// Eighteen 4-bit tiles for the sprites, at VRAM word $4000.
+    obj_chars: Vec<u8>,
+    /// All of CGRAM.
+    palette: Vec<u8>,
+    /// The first two sprites of OAM. The other 126 are left as reset
+    /// leaves the memory — at 0, 0, where they are on the first eight
+    /// lines and nowhere near the ones compared.
+    oam: Vec<u8>,
+}
+
+/// The lines of the picture that are compared, as `pix_y`.
+const PICTURE_LINES: std::ops::Range<u64> = 16..22;
+
+fn scene() -> Scene {
+    let mut dice = Dice(0x5A22_5C77_0000_0001);
+    let bg_chars = dice.bytes(4 * 32);
+    // Map entries: a tile of the four, any palette, either priority,
+    // either flip.
+    let mut map = Vec::new();
+    for _ in 0..4 * 32 {
+        map.push(dice.byte() & 0x03);
+        map.push(dice.byte() & 0xFC);
+    }
+    let obj_chars = dice.bytes(18 * 32);
+    let mut palette = Vec::new();
+    for _ in 0..256 {
+        palette.push(dice.byte());
+        palette.push(dice.byte() & 0x7F);
+    }
+    // A 16 x 16 sprite across the compared lines, and an 8 x 8 one in
+    // front of part of it.
+    let oam = vec![
+        100, 10, 0x00, 0x26, // palette 3, priority 2
+        108, 15, 0x01, 0x7A, // palette 5, priority 3, flipped across
+    ];
+    Scene {
+        bg_chars,
+        map,
+        obj_chars,
+        palette,
+        oam,
+    }
+}
+
+/// The register writes of the picture, in order, as `(register, bytes)`:
+/// the bytes go to the register in turn, or alternately to it and the
+/// next one when `pair` is set — which is what a DMA to `$2118` does.
+struct Write {
+    reg: u8,
+    pair: bool,
+    bytes: Vec<u8>,
+}
+
+fn picture_writes(scene: &Scene) -> Vec<Write> {
+    let one = |reg: u8, value: u8| Write {
+        reg,
+        pair: false,
+        bytes: vec![value],
+    };
+    let vram = |words: u16, bytes: &[u8]| {
+        let [lo, hi] = words.to_le_bytes();
+        vec![
+            one(0x16, lo),
+            one(0x17, hi),
+            Write {
+                reg: 0x18,
+                pair: true,
+                bytes: bytes.to_vec(),
+            },
+        ]
+    };
+    let mut out = vec![
+        one(0x00, 0x8F), // forced blank
+        one(0x05, 0x01), // mode 1, 8 x 8 tiles
+        one(0x07, 0x04), // BG1's map at word $0400, 32 x 32
+        one(0x0B, 0x00), // BG1's tiles at word $0000
+        one(0x01, 0x02), // sprites 8 x 8 and 16 x 16, tiles at word $4000
+        one(0x2C, 0x11), // BG1 and sprites on the main screen
+        one(0x15, 0x80), // VRAM steps after the high byte
+    ];
+    out.extend(vram(0x0000, &scene.bg_chars));
+    out.extend(vram(0x0400, &scene.map));
+    out.extend(vram(0x4000, &scene.obj_chars));
+    out.push(one(0x21, 0x00));
+    out.push(Write {
+        reg: 0x22,
+        pair: false,
+        bytes: scene.palette.clone(),
+    });
+    out.push(one(0x02, 0x00));
+    out.push(one(0x03, 0x00));
+    out.push(Write {
+        reg: 0x04,
+        pair: false,
+        bytes: scene.oam.clone(),
+    });
+    // The high table: sprite 0 is the large size.
+    out.push(one(0x02, 0x00));
+    out.push(one(0x03, 0x01));
+    out.push(one(0x04, 0x02));
+    // BG1 scrolled by 5 across and 3 down.
+    out.push(Write {
+        reg: 0x0D,
+        pair: false,
+        bytes: vec![0x05, 0x00],
+    });
+    out.push(Write {
+        reg: 0x0E,
+        pair: false,
+        bytes: vec![0x03, 0x00],
+    });
+    out.push(one(0x00, 0x0F)); // the display on, full brightness
+    out
+}
+
+/// The same writes as a script for `tools/ppu5c77_model.py`.
+///
+/// The model makes them all at once, on line 0, and the console takes a
+/// dozen lines over them; both have the display forced blank until the
+/// last one, and the lines compared are well after it in both.
+fn picture_script(writes: &[Write]) -> String {
+    let mut out = String::from(
+        "# The register writes of the picture program in tests/snes.rs, for the\n\
+         # model. Generated by that test; run it with UPDATE_EXPECT=1 to write\n\
+         # this file and its trace again.\n",
+    );
+    for write in writes {
+        if write.pair {
+            out.push_str(&format!("wp {:02X}", write.reg));
+            for word in write.bytes.chunks(2) {
+                out.push_str(&format!(" {:02X}{:02X}", word[1], word[0]));
+            }
+        } else {
+            out.push_str(&format!("wb {:02X}", write.reg));
+            for byte in &write.bytes {
+                out.push_str(&format!(" {byte:02X}"));
+            }
+        }
+        out.push('\n');
+    }
+    out.push_str(&format!("to {} 0\n", PICTURE_LINES.end + 2));
+    out
+}
+
+/// The program: the same writes, single ones by `sta` and the long ones
+/// by DMA from tables in the cartridge.
+fn picture_program(writes: &[Write]) -> Rom {
+    let mut rom = Rom::new();
+    let mut a = Asm::at(0x8000);
+    a.prologue();
+    let mut table = 0x9000u16;
+    for write in writes {
+        let reg = 0x2100 + u16::from(write.reg);
+        if write.bytes.len() <= 2 {
+            for byte in &write.bytes {
+                a.poke(reg, *byte);
+            }
+            continue;
+        }
+        for (i, byte) in write.bytes.iter().enumerate() {
+            let at = u32::from(table) + u32::try_from(i).expect("small");
+            rom.insert(at & 0x7FFF, *byte);
+        }
+        let [t_lo, t_hi] = table.to_le_bytes();
+        let [n_lo, n_hi] = u16::try_from(write.bytes.len())
+            .expect("a table fits a bank")
+            .to_le_bytes();
+        a.poke(0x4300, u8::from(write.pair)); // pattern 1 or pattern 0
+        a.poke(0x4301, write.reg);
+        a.op(&[0xA2, t_lo, t_hi]); //   ldx #table
+        a.op(&[0x8E, 0x02, 0x43]); //   stx $4302
+        a.op(&[0x9C, 0x04, 0x43]); //   stz $4304
+        a.op(&[0xA2, n_lo, n_hi]); //   ldx #length
+        a.op(&[0x8E, 0x05, 0x43]); //   stx $4305
+        a.poke(0x420B, 0x01);
+        table += u16::try_from(write.bytes.len()).expect("small");
+    }
+    a.op(&[0xDB]); // stp
+    a.finish(&mut rom);
+    vector(&mut rom, VEC_RESET, 0x8000);
+    rom
+}
+
+/// Where the script and the model's trace of it are committed.
+const PICTURE_SCRIPT: &str = "testdata/snes/picture.script";
+const PICTURE_TRACE: &str = "testdata/snes/picture.trace";
+const PPU_MODEL: &str = "tools/ppu5c77_model.py";
+
+/// The model's trace of a script file, when Python is here to run it.
+fn model_trace(script: &Path) -> Option<String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("python3")
+        .arg("-I")
+        .arg(root.join(PPU_MODEL))
+        .arg("run")
+        .arg(script)
+        .output();
+    match out {
+        Ok(out) if out.status.success() => {
+            Some(String::from_utf8(out.stdout).expect("the model writes text"))
+        }
+        Ok(out) => panic!(
+            "{PPU_MODEL} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Err(_) => {
+            println!("skipping the model's run: python3 is not installed");
+            None
+        }
+    }
+}
+
+#[test]
+fn the_picture_script_and_trace_are_what_the_model_says() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if !root.join(PPU_MODEL).is_file() {
+        println!("skipping: {PPU_MODEL} is not in this copy of the crate");
+        return;
+    }
+    let script = picture_script(&picture_writes(&scene()));
+    let (script_path, trace_path) = (root.join(PICTURE_SCRIPT), root.join(PICTURE_TRACE));
+    let update = std::env::var_os("UPDATE_EXPECT").is_some();
+    if update {
+        fs::write(&script_path, &script).expect("write the script");
+    }
+    let found = fs::read_to_string(&script_path)
+        .unwrap_or_else(|e| panic!("{PICTURE_SCRIPT}: {e}"))
+        .replace("\r\n", "\n");
+    assert_eq!(
+        found, script,
+        "{PICTURE_SCRIPT} is not the picture program's writes; run with UPDATE_EXPECT=1"
+    );
+    let Some(trace) = model_trace(&script_path) else {
+        return;
+    };
+    if update {
+        fs::write(&trace_path, &trace).expect("write the trace");
+    }
+    let found = fs::read_to_string(&trace_path)
+        .unwrap_or_else(|e| panic!("{PICTURE_TRACE}: {e}"))
+        .replace("\r\n", "\n");
+    assert_eq!(
+        found, trace,
+        "{PICTURE_TRACE} is not what {PPU_MODEL} writes for the script; run with UPDATE_EXPECT=1"
+    );
+}
+
+fn picture_body(design: &Design, dir: &Path) -> Result<(), String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let trace = fs::read_to_string(root.join(PICTURE_TRACE))
+        .map_err(|e| format!("{PICTURE_TRACE}: {e}"))?;
+    let writes = picture_writes(&scene());
+    let mut console = Whole::boot(design, dir, &picture_program(&writes));
+    console.run_to_stp(300_000)?;
+    let set_up_by = console.get(console.ppu_v);
+    check!(
+        set_up_by + 2 < PICTURE_LINES.start,
+        "the program was still writing on line {set_up_by}"
+    );
+    console.run_to_line(PICTURE_LINES.end - 1, 300_000)?;
+
+    let mut distinct = std::collections::BTreeSet::new();
+    for y in PICTURE_LINES {
+        let got = console.line_hash(y)?;
+        let prefix = format!("l {y} ");
+        let Some(want) = trace.lines().find(|l| l.starts_with(&prefix)) else {
+            return Err(format!("the model's trace has no line {y}"));
+        };
+        check_eq!(got, want, "line {y} of the picture");
+        distinct.insert(got.rsplit(' ').next().map(str::to_owned));
+    }
+    // A picture that was all one colour would hash the same on every
+    // line, and so would a model and a console that both drew nothing.
+    check_eq!(distinct.len(), 6, "the six lines are not all different");
+    let colours: std::collections::BTreeSet<u16> = console.lines[&PICTURE_LINES.start]
+        .iter()
+        .map(|(_, c)| *c)
+        .collect();
+    check!(
+        colours.len() > 16,
+        "only {} colours on a line",
+        colours.len()
+    );
+    println!(
+        "set up by line {set_up_by}; lines {PICTURE_LINES:?} agree with the model; {} clocks",
+        console.clocks
+    );
+
+    // The sync outputs, which are this console's own: once a line, on
+    // dot 290, and nothing of the vertical one this early in the frame.
+    check!(console.hsyncs.len() > 12, "hsyncs");
+    for (_, h, _) in &console.hsyncs {
+        check_eq!(*h, 290, "where hsync rose");
+    }
+    for pair in console.hsyncs.windows(2) {
+        check_eq!(
+            pair[1].0 - pair[0].0,
+            LINE * MCLK_DIV,
+            "clocks from one hsync to the next"
+        );
+    }
+    check!(console.vsyncs.is_empty(), "vsync on a drawn line");
+    check!(
+        console.frames.is_empty(),
+        "the frame pulse is for the start of a frame, and reset is not one"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_mode_1_picture_set_up_by_a_program_hashes_as_the_model_says() {
+    let Some(dir) = example() else { return };
+    let design = console_design(&dir, None);
+    picture_body(&design, &dir).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Faults in how the console is put together, and in what the picture
+/// leans on, each against the whole-console test that should notice.
+const WHOLE_FAULTS: &[(Fault, Body)] = &[
+    (
+        Fault {
+            what: "every sound port is port 0",
+            from: ".port_addr   (apu_port_addr),",
+            to: ".port_addr   (2'd0),",
+        },
+        upload_body,
+    ),
+    (
+        Fault {
+            what: "the sound module's ports are not written",
+            from: "assign apu_port_wr   = b_wr & b_apu;",
+            to: "assign apu_port_wr   = 1'b0;",
+        },
+        upload_body,
+    ),
+    (
+        Fault {
+            what: "a long dot is as short as the others",
+            from: "(ppu_dot_long ? 3'd5 : 3'd3)",
+            to: "(3'd3)",
+        },
+        picture_body,
+    ),
+    (
+        Fault {
+            what: "pattern 1 writes one address",
+            from: "3'd1:       b_off = {1'b0, dstep[0]};",
+            to: "3'd1:       b_off = 2'd0;",
+        },
+        picture_body,
+    ),
+    (
+        Fault {
+            what: "a transfer's last byte is not written",
+            from: "assign b_wr    = dma_run ? (d_dst & ~d_to_a) : (c_wr & c_b_sel);",
+            to: "assign b_wr    = dma_run ? (d_dst & ~d_to_a & ~d_last) : (c_wr & c_b_sel);",
+        },
+        picture_body,
+    ),
+];
+
+#[test]
+#[ignore = "five builds of the whole console, a quarter of a minute of simulation each"]
+fn the_whole_console_tests_catch_each_deliberate_fault() {
+    let Some(dir) = example() else { return };
+    for (fault, body) in WHOLE_FAULTS {
+        let design = console_design(&dir, Some(fault));
+        match body(&design, &dir) {
+            Err(why) => println!(
+                "{}: caught — {}",
+                fault.what,
+                why.lines().next().unwrap_or_default()
+            ),
+            Ok(()) => panic!("the fault `{}` was not caught", fault.what),
+        }
+    }
 }

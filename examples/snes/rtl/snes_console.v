@@ -1,109 +1,112 @@
-// snes_console — the board of a Super Nintendo compatible console, as
-// far as it goes without a picture unit or a sound module.
+// snes_console — a Super Nintendo compatible console, without a board.
 //
-// `docs/snes.md` is the plan. This is its step 2 and the bus half of its
-// step 5: the processor chip (`cpu5a22`, which holds `w65c816`), the
-// 128 KiB of work RAM with its serial port at $2180, a LoROM cartridge
-// held in block RAM, two controllers, and the two places the packages
-// still being written plug into — the picture unit's registers and
-// raster, and the sound module's four ports — brought out as ports with
-// the names `docs/snes.md` sections 3.4 and 3.5 give them, so that
-// putting `ppu5c77` and `snes_apu` in is two instances and no new logic.
+// `docs/snes.md` is the plan. This puts its packages together:
+// `snes_main` (the processor chip `cpu5a22`, work RAM, the cartridge,
+// the controllers, the bus B decoder), the picture unit `ppu5c77` and
+// the sound module `snes_apu`. What each of those does and does not do
+// yet is in its own README; this file adds the two enables they run on,
+// the reset, and the outputs a board wants.
 //
-// It is **board-neutral**: no pin, no PLL, no video timing. A board top
-// gives it a clock, says which clocks are master clocks, and hands it
-// controller state as plain wires.
+// It is **board-neutral**. No pin, no PLL, no frame buffer, no scaling,
+// no audio converter: a board top gives it a clock, takes
+// pixels and samples, and hands it controller state as wires. The board
+// this is written for (an XC7A100T-FGG484 with a W9825G6KH) has its top
+// in another repository.
 //
-// The map, bus A:
+// The clock
+//   One clock, of **four times the master clock**: 85.909 MHz for an
+//   NTSC machine (21.477 MHz x 4). The console divides it by MCLK_DIV
+//   itself and `mclk_en`, an output, is high on the clocks that are
+//   master clocks. Four is the *least* MCLK_DIV can be and the frequency
+//   is not otherwise special:
 //
-//   $00-$3F, $80-$BF : $0000-$1FFF  work RAM, the first 8 KiB
-//                      $2100-$21FF  bus B (below)
-//                      $3000        TEST: write a byte to the serial port
-//                      $3001        TEST: bit 0 = a byte would be taken
-//                      $4016-$437F  the processor chip's own registers
-//                      $8000-$FFFF  ROM
-//   $40-$7D, $C0-$FF                ROM, both halves of the bank
-//   $7E-$7F                         work RAM, all of it
-//   anything else                   reads as the last byte on the bus;
-//                                   writes are ignored
+//     * the picture unit needs sixteen clocks to a dot, and a dot is
+//       four master clocks;
+//     * everything in the console counts master clocks, not clocks, so
+//       a clock that is not 85.909 MHz gives a console that much faster
+//       or slower and nothing else;
+//     * the sound module runs on `aclk_en`, 2.048 MHz made from the
+//       clock by a phase accumulator. ACLK_INC = 2^24 x 2.048 MHz /
+//       (the clock's frequency), so a different clock keeps the sound's
+//       pitch right by changing that one number;
+//     * CLK_DIV is the TEST serial port's bit time in clocks.
 //
-//   ROM is LoROM: offset = {bank[6:0], addr[14:0]}, repeated through
-//   whatever ROM_BYTES leaves of the 4 MiB. No battery RAM.
+// Reset, and `hold`
+//   `rst_n` low resets everything. `hold` high does the same from
+//   inside — the processor, the picture unit and the sound module are
+//   all kept in reset until the clock after it falls — and is what a
+//   board raises while it is still filling the cartridge's memory.
+//   Work RAM, VRAM and the sound RAM are not cleared by either.
 //
-//   The two TEST registers are not part of a Super Nintendo. $3000 is in
-//   a range the machine leaves to the expansion port; a cartridge with a
-//   coprocessor there would collide with them, and UART = 0 removes them.
-//   They exist so that a program can say something before there is a
-//   picture to say it on.
+// Video
+//   `vid_valid` is high for one clock for each pixel, with its place
+//   `vid_x` (0-255), `vid_y` (0-223, or 0-238 with overscan) and its
+//   colour `vid_rgb` — fifteen bits as the machine has them, {blue,
+//   green, red}, five each. **Take all three at `vid_valid`**: a pixel
+//   comes out some clocks after the dot it belongs to (fifteen today,
+//   twenty in the picture unit's next version), which is into the next
+//   dot. 256 a line on dots 22-277, one every sixteen clocks.
 //
-// Bus B:
+//   `vid_hblank` and `vid_vblank` are the machine's own blanking flags
+//   ($4212), and `vid_frame` is one clock at the start of dot 0 of line
+//   0. `vid_hsync` and `vid_vsync` are **this console's choice, not the
+//   part's**: nothing public says where the part's composite sync falls
+//   in dots. `vid_hsync` is high for dots 290 to 314 of every line and
+//   `vid_vsync` for the fourth, fifth and sixth lines of the vertical
+//   blank. All four follow the raster, so they lead the pixels by the
+//   picture unit's fifteen clocks.
 //
-//   $2100-$213F  the picture unit            -> ppu_b_*
-//   $2140-$217F  the sound module's ports    -> apu_port_*, mirrored
-//   $2180        work RAM data: read or write the byte at WMADD, then
-//                add one to WMADD
-//   $2181-$2183  WMADD, 17 bits
-//   the rest     reads as the last byte on the bus, and so does a
-//                picture unit register that `ppu_b_oe` says is not driven
+//   A frame is 262 lines of 1364 master clocks, less four on every
+//   other frame: 60.0988 Hz at the nominal clock, which a monitor will
+//   not take as it comes. A board puts a frame buffer or two line
+//   buffers behind this.
 //
-//   A DMA between work RAM on bus A and $2180 on bus B asks one memory
-//   for two addresses at once. The part cannot do it either [SDW]: here
-//   nothing is written and WMADD does not move.
+// Sound
+//   `audio_valid` is one clock at 32 kHz with `audio_l` and `audio_r`,
+//   sixteen bits signed. **Silence today**: `snes_apu` has no DSP yet.
 //
-// Work RAM and ROM are read on a clock edge so that they become block
-// RAM. An access holds its address for at least six master clocks before
-// the processor chip takes the byte, so the clock that costs is free.
+// Controllers
+//   `joy1` and `joy2`, one wire a button, 1 = pressed:
+//   {B, Y, Select, Start, Up, Down, Left, Right, A, X, L, R}.
 module snes_console #(
-    // The cartridge. The path is relative to wherever the tool that
-    // reads it runs; README.md's commands run from this directory.
     parameter ROM_FILE  = "sw/hello.hex",
-    // A power of two. 32 KiB is one LoROM bank and all a test needs.
     parameter ROM_BYTES = 32768,
-    // 1: the two TEST registers and the serial transmitter.
+    // 1: the two TEST registers at $3000 and the serial transmitter.
     parameter UART      = 1,
     // System clocks per serial bit: 85.909 MHz / 115200 baud.
     parameter CLK_DIV   = 746,
-    // Passed to cpu5a22: the 40-clock refresh pause.
+    // The 40-clock refresh pause of every line (cpu5a22).
     parameter REFRESH   = 1,
-    // What is added to a 24-bit accumulator every system clock to make
-    // `aclk_en`; a carry out is a pulse. 2.048 MHz from 85.909 MHz.
-    parameter ACLK_INC  = 399961
+    // 2^24 x 2.048 MHz / 85.909 MHz.
+    parameter ACLK_INC  = 399955,
+    // 1: a 50 Hz machine, 312 lines.
+    parameter PAL       = 0,
+    // Clocks to a master clock: 4 to 7.
+    parameter MCLK_DIV  = 4
 ) (
     input  wire        clk,
     input  wire        rst_n,
-    // One pulse per master clock (21.477 MHz).
-    input  wire        mclk_en,
+    input  wire        hold,
+    // High on the clocks that are master clocks, for a board that wants
+    // to line something up with them.
+    output wire        mclk_en,
 
-    // The picture unit, `ppu5c77`: its register port, and its raster.
-    // Each name after `ppu_` is the port of that package it connects to.
-    // `ppu_dot_en` comes every four master clocks, or six while the unit
-    // says the dot it is on is a long one. `ppu_wrio7` is $4201 bit 7.
-    output wire        ppu_dot_en,
-    input  wire        ppu_dot_long,
-    output wire        ppu_wrio7,
-    input  wire        ppu_b_oe,
-    output wire [5:0]  ppu_b_addr,
-    output wire [7:0]  ppu_b_din,
-    input  wire [7:0]  ppu_b_dout,
-    output wire        ppu_b_rd,
-    output wire        ppu_b_wr,
-    input  wire [8:0]  ppu_h,
-    input  wire [8:0]  ppu_v,
-    input  wire        ppu_hblank,
-    input  wire        ppu_vblank,
-
-    // The sound module, `snes_apu`: its four ports.
-    output wire        apu_aclk_en,
-    output wire [1:0]  apu_port_addr,
-    output wire [7:0]  apu_port_din,
-    input  wire [7:0]  apu_port_dout,
-    output wire        apu_port_rd,
-    output wire        apu_port_wr,
-
-    // Two standard controllers, 1 = pressed:
-    // {B, Y, Select, Start, Up, Down, Left, Right, A, X, L, R}.
     input  wire [11:0] joy1,
     input  wire [11:0] joy2,
+
+    output wire        vid_valid,
+    output wire [8:0]  vid_x,
+    output wire [8:0]  vid_y,
+    output wire [14:0] vid_rgb,
+    output reg         vid_hsync,
+    output reg         vid_vsync,
+    output reg         vid_hblank,
+    output reg         vid_vblank,
+    output reg         vid_frame,
+
+    output wire        audio_valid,
+    output wire [15:0] audio_l,
+    output wire [15:0] audio_r,
 
     // The TEST serial port, 8N1.
     output wire        uart_tx,
@@ -114,254 +117,171 @@ module snes_console #(
     output wire        dbg_refresh,
     output wire        dbg_stopped
 );
-    localparam ROM_BITS = $clog2(ROM_BYTES);
+    // -----------------------------------------------------------------
+    // Reset: a register, so that `hold` is a clean edge for everything.
+    // -----------------------------------------------------------------
+    reg run;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) run <= 1'b0;
+        else        run <= ~hold;
+    end
 
     // -----------------------------------------------------------------
-    // The processor chip
+    // The master clock.
     // -----------------------------------------------------------------
-    wire [23:0] a_addr;
-    wire [7:0]  a_dout;
-    reg  [7:0]  a_din;
-    wire        a_rd, a_wr, a_valid;
-    wire [7:0]  b_addr, b_dout;
-    reg  [7:0]  b_din;
-    wire        b_rd, b_wr, b_valid;
-    wire        joy_latch, joy1_clk, joy2_clk;
-    wire [1:0]  joy1_d, joy2_d;
-    wire [7:0]  io_out;
-    wire [7:0]  open_bus;
+    reg [2:0] mclk_cnt;
+    reg       mclk_q;
+    always @(posedge clk or negedge run) begin
+        if (!run) begin
+            mclk_cnt <= 3'd0;
+            mclk_q   <= 1'b0;
+        end else begin
+            mclk_cnt <= (mclk_cnt == MCLK_DIV - 1) ? 3'd0 : mclk_cnt + 3'd1;
+            mclk_q   <= (mclk_cnt == MCLK_DIV - 2);
+        end
+    end
+    assign mclk_en = mclk_q;
 
-    cpu5a22 #(
-        .REFRESH (REFRESH)
-    ) u_cpu (
+    // -----------------------------------------------------------------
+    // The sound module's enable. Its oscillator is its own on the part,
+    // so this is not a division of the master clock: docs/snes.md 4.
+    // -----------------------------------------------------------------
+    reg  [23:0] aclk_acc;
+    wire [24:0] aclk_sum = {1'b0, aclk_acc} + ACLK_INC;
+    reg         aclk_en;
+    always @(posedge clk or negedge run) begin
+        if (!run) begin
+            aclk_acc <= 24'd0;
+            aclk_en  <= 1'b0;
+        end else begin
+            aclk_acc <= aclk_sum[23:0];
+            aclk_en  <= aclk_sum[24];
+        end
+    end
+
+    // -----------------------------------------------------------------
+    // The three pieces
+    // -----------------------------------------------------------------
+    wire        ppu_dot_en, ppu_dot_long, ppu_wrio7, ppu_b_oe;
+    wire [5:0]  ppu_b_addr;
+    wire [7:0]  ppu_b_din, ppu_b_dout;
+    wire        ppu_b_rd, ppu_b_wr;
+    wire [8:0]  ppu_h, ppu_v;
+    wire        ppu_hblank, ppu_vblank;
+    wire [1:0]  apu_port_addr;
+    wire [7:0]  apu_port_din, apu_port_dout;
+    wire        apu_port_rd, apu_port_wr;
+
+    snes_main #(
+        .ROM_FILE  (ROM_FILE),
+        .ROM_BYTES (ROM_BYTES),
+        .UART      (UART),
+        .CLK_DIV   (CLK_DIV),
+        .REFRESH   (REFRESH)
+    ) u_main (
+        .clk           (clk),
+        .rst_n         (run),
+        .mclk_en       (mclk_en),
+        .ppu_dot_en    (ppu_dot_en),
+        .ppu_dot_long  (ppu_dot_long),
+        .ppu_wrio7     (ppu_wrio7),
+        .ppu_b_oe      (ppu_b_oe),
+        .ppu_b_addr    (ppu_b_addr),
+        .ppu_b_din     (ppu_b_din),
+        .ppu_b_dout    (ppu_b_dout),
+        .ppu_b_rd      (ppu_b_rd),
+        .ppu_b_wr      (ppu_b_wr),
+        .ppu_h         (ppu_h),
+        .ppu_v         (ppu_v),
+        .ppu_hblank    (ppu_hblank),
+        .ppu_vblank    (ppu_vblank),
+        .apu_port_addr (apu_port_addr),
+        .apu_port_din  (apu_port_din),
+        .apu_port_dout (apu_port_dout),
+        .apu_port_rd   (apu_port_rd),
+        .apu_port_wr   (apu_port_wr),
+        .joy1          (joy1),
+        .joy2          (joy2),
+        .uart_tx       (uart_tx),
+        .dbg_cycle     (dbg_cycle),
+        .dbg_sync      (dbg_sync),
+        .dbg_dma       (dbg_dma),
+        .dbg_refresh   (dbg_refresh),
+        .dbg_stopped   (dbg_stopped)
+    );
+
+    ppu5c77 #(
+        .PAL (PAL)
+    ) u_ppu (
+        .clk       (clk),
+        .rst_n     (run),
+        .dot_en    (ppu_dot_en),
+        .b_addr    (ppu_b_addr),
+        .b_din     (ppu_b_din),
+        .b_dout    (ppu_b_dout),
+        .b_oe      (ppu_b_oe),
+        .b_rd      (ppu_b_rd),
+        .b_wr      (ppu_b_wr),
+        .wrio7     (ppu_wrio7),
+        .h         (ppu_h),
+        .v         (ppu_v),
+        .hblank    (ppu_hblank),
+        .vblank    (ppu_vblank),
+        .field     (),
+        .dot_long  (ppu_dot_long),
+        .pix_valid (vid_valid),
+        .pix_x     (vid_x),
+        .pix_y     (vid_y),
+        .pix_rgb   (vid_rgb),
+        .hires     ()
+    );
+
+    snes_apu u_apu (
         .clk         (clk),
-        .rst_n       (rst_n),
-        .mclk_en     (mclk_en),
-        .a_addr      (a_addr),
-        .a_dout      (a_dout),
-        .a_din       (a_din),
-        .a_rd        (a_rd),
-        .a_wr        (a_wr),
-        .a_valid     (a_valid),
-        .b_addr      (b_addr),
-        .b_dout      (b_dout),
-        .b_din       (b_din),
-        .b_rd        (b_rd),
-        .b_wr        (b_wr),
-        .b_valid     (b_valid),
-        .hblank      (ppu_hblank),
-        .vblank      (ppu_vblank),
-        .h           (ppu_h),
-        .v           (ppu_v),
-        .joy_latch   (joy_latch),
-        .joy1_clk    (joy1_clk),
-        .joy2_clk    (joy2_clk),
-        .joy1_d      (joy1_d),
-        .joy2_d      (joy2_d),
-        // Nothing pulls the I/O port's lines down.
-        .io_out      (io_out),
-        .io_in       (io_out),
-        // No cartridge here has an interrupt line.
-        .irq_ext     (1'b0),
-        .open_bus    (open_bus),
-        .dbg_cycle   (dbg_cycle),
-        .dbg_sync    (dbg_sync),
-        .dbg_dma     (dbg_dma),
-        .dbg_refresh (dbg_refresh),
-        .dbg_waiting (),
-        .dbg_stopped (dbg_stopped)
+        .rst_n       (run),
+        .aclk_en     (aclk_en),
+        .port_addr   (apu_port_addr),
+        .port_din    (apu_port_din),
+        .port_dout   (apu_port_dout),
+        .port_rd     (apu_port_rd),
+        .port_wr     (apu_port_wr),
+        .audio_valid (audio_valid),
+        .audio_l     (audio_l),
+        .audio_r     (audio_r)
     );
 
     // -----------------------------------------------------------------
-    // The enables the two missing packages run on
+    // Sync, from the picture unit's counters
     // -----------------------------------------------------------------
-    // A dot is four master clocks, or six when the picture unit, which
-    // owns the H counter, says this one is long (docs/snes.md 3.4).
-    reg  [2:0] dot_phase;
-    wire       dot_last = (dot_phase == (ppu_dot_long ? 3'd5 : 3'd3));
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n)       dot_phase <= 3'd0;
-        else if (mclk_en) dot_phase <= dot_last ? 3'd0 : dot_phase + 3'd1;
-    end
-    assign ppu_dot_en = mclk_en & dot_last;
-    assign ppu_wrio7  = io_out[7];
+    reg       at_origin;   // the counters read 0, 0
+    reg       h_zero_q;    // `h` was zero a clock ago
+    reg [2:0] blank_line;  // lines into the vertical blank, up to seven
+    wire      h_zero = (ppu_h == 9'd0);
+    wire      origin = h_zero & (ppu_v == 9'd0);
 
-    // The sound module's oscillator is its own on the part, so its
-    // enable is not a division of the master clock: section 4 of the plan.
-    reg  [23:0] aclk_acc;
-    wire [24:0] aclk_sum = {1'b0, aclk_acc} + ACLK_INC;
-    reg         aclk_q;
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            aclk_acc <= 24'd0;
-            aclk_q   <= 1'b0;
+    always @(posedge clk or negedge run) begin
+        if (!run) begin
+            vid_hsync  <= 1'b0;
+            vid_vsync  <= 1'b0;
+            vid_hblank <= 1'b1;
+            vid_vblank <= 1'b0;
+            vid_frame  <= 1'b0;
+            at_origin  <= 1'b1;
+            h_zero_q   <= 1'b1;
+            blank_line <= 3'd0;
         end else begin
-            aclk_acc <= aclk_sum[23:0];
-            aclk_q   <= aclk_sum[24];
+            at_origin  <= origin;
+            vid_frame  <= origin & ~at_origin;
+            h_zero_q   <= h_zero;
+            // A line begins: count it if it is in the vertical blank.
+            if (h_zero & ~h_zero_q) begin
+                if (!ppu_vblank)             blank_line <= 3'd0;
+                else if (blank_line != 3'd7) blank_line <= blank_line + 3'd1;
+            end
+            vid_hblank <= ppu_hblank;
+            vid_vblank <= ppu_vblank;
+            vid_hsync  <= (ppu_h >= 9'd290) & (ppu_h < 9'd315);
+            vid_vsync  <= ppu_vblank & (blank_line >= 3'd4) & (blank_line <= 3'd6);
         end
-    end
-    assign apu_aclk_en = aclk_q;
-
-    // -----------------------------------------------------------------
-    // Bus A decode
-    // -----------------------------------------------------------------
-    wire [7:0]  bank     = a_addr[23:16];
-    wire        sys      = ~bank[6] & ~a_addr[15];
-    wire        wram_hi  = (bank[7:1] == 7'b0111_111);           // $7E-$7F
-    wire        wram_lo  = sys & (a_addr[14:13] == 2'd0);        // 8 KiB
-    wire        sel_wram = wram_hi | wram_lo;
-    wire        sel_rom  = ~wram_hi & (a_addr[15] | bank[6]);
-    wire        sel_uart = (UART != 0) & sys & (a_addr[14:1] == 14'h1800);
-
-    // -----------------------------------------------------------------
-    // Bus B decode
-    // -----------------------------------------------------------------
-    wire b_ppu = (b_addr[7:6] == 2'b00);
-    wire b_apu = (b_addr[7:6] == 2'b01);
-    wire b_wmd = (b_addr == 8'h80);
-    wire b_wma = (b_addr[7:2] == 6'b1000_00) & (b_addr[1:0] != 2'd0);
-
-    assign ppu_b_addr = b_addr[5:0];
-    assign ppu_b_din  = b_dout;
-    assign ppu_b_rd   = b_rd & b_ppu;
-    assign ppu_b_wr   = b_wr & b_ppu;
-
-    assign apu_port_addr = b_addr[1:0];
-    assign apu_port_din  = b_dout;
-    assign apu_port_rd   = b_rd & b_apu;
-    assign apu_port_wr   = b_wr & b_apu;
-
-    // -----------------------------------------------------------------
-    // Work RAM: one memory, reached by its address on bus A or through
-    // $2180 on bus B, never both.
-    // -----------------------------------------------------------------
-    reg  [7:0]  wram [0:131071];
-    reg  [16:0] wmadd;
-    reg  [7:0]  wram_q;
-
-    wire        wm_port     = b_valid & b_wmd;
-    wire        wm_a        = a_valid & sel_wram;
-    wire        wm_clash    = wm_port & wm_a;
-    wire [16:0] wram_a_addr = wram_hi ? a_addr[16:0] : {4'd0, a_addr[12:0]};
-    wire [16:0] wram_addr   = wm_port ? wmadd : wram_a_addr;
-    wire        wram_we     = wm_port ? (b_wr & ~wm_clash) : (a_wr & sel_wram);
-    wire [7:0]  wram_wdata  = wm_port ? b_dout : a_dout;
-
-    always @(posedge clk) begin
-        if (wram_we) wram[wram_addr] <= wram_wdata;
-        wram_q <= wram[wram_addr];
-    end
-
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            wmadd <= 17'd0;
-        end else if (b_wr & b_wma) begin
-            case (b_addr[1:0])
-                2'd1:    wmadd[7:0]  <= b_dout;
-                2'd2:    wmadd[15:8] <= b_dout;
-                default: wmadd[16]   <= b_dout[0];
-            endcase
-        end else if ((b_rd | b_wr) & b_wmd & ~wm_clash) begin
-            wmadd <= wmadd + 17'd1;
-        end
-    end
-
-    // -----------------------------------------------------------------
-    // The cartridge: LoROM, in block RAM
-    // -----------------------------------------------------------------
-    reg [7:0] rom [0:ROM_BYTES-1];
-    initial $readmemh(ROM_FILE, rom);
-
-    wire [21:0] rom_offset = {bank[6:0], a_addr[14:0]};
-    reg  [7:0]  rom_q;
-    always @(posedge clk) begin
-        rom_q <= rom[rom_offset[ROM_BITS-1:0]];
-    end
-
-    // -----------------------------------------------------------------
-    // The TEST serial port
-    // -----------------------------------------------------------------
-    reg  [7:0] tx_byte;
-    reg        tx_pending;
-    wire       tx_ready;
-    wire       tx_free = tx_ready & ~tx_pending;
-
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            tx_byte    <= 8'd0;
-            tx_pending <= 1'b0;
-        end else if (a_wr & sel_uart & ~a_addr[0]) begin
-            tx_byte    <= a_dout;
-            tx_pending <= 1'b1;
-        end else if (tx_pending & tx_ready) begin
-            tx_pending <= 1'b0;
-        end
-    end
-
-    generate
-        if (UART != 0) begin : g_uart
-            uart #(
-                .CLK_DIV (CLK_DIV)
-            ) u_uart (
-                .clk             (clk),
-                .rst_n           (rst_n),
-                .div             (16'd0),
-                .tx_data         (tx_byte),
-                .tx_valid        (tx_pending),
-                .tx_ready        (tx_ready),
-                .tx              (uart_tx),
-                .rx              (1'b1),
-                .rx_data         (),
-                .rx_valid        (),
-                .rx_error        (),
-                .rx_frame_error  (),
-                .rx_parity_error (),
-                .rx_break        ()
-            );
-        end else begin : g_no_uart
-            assign tx_ready = 1'b1;
-            assign uart_tx  = 1'b1;
-        end
-    endgenerate
-
-    // -----------------------------------------------------------------
-    // Two controllers: sixteen bits each, B first, then ones for ever
-    // -----------------------------------------------------------------
-    reg [15:0] pad1, pad2;
-    reg        joy1_clk_q, joy2_clk_q;
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            pad1       <= 16'h0000;
-            pad2       <= 16'h0000;
-            joy1_clk_q <= 1'b1;
-            joy2_clk_q <= 1'b1;
-        end else begin
-            joy1_clk_q <= joy1_clk;
-            joy2_clk_q <= joy2_clk;
-            if (joy_latch)                   pad1 <= {joy1, 4'b0000};
-            else if (joy1_clk & ~joy1_clk_q) pad1 <= {pad1[14:0], 1'b1};
-            if (joy_latch)                   pad2 <= {joy2, 4'b0000};
-            else if (joy2_clk & ~joy2_clk_q) pad2 <= {pad2[14:0], 1'b1};
-        end
-    end
-    // The second data line of each port is a multitap's; none is here.
-    assign joy1_d = {1'b0, pad1[15]};
-    assign joy2_d = {1'b0, pad2[15]};
-
-    // -----------------------------------------------------------------
-    // Read data
-    // -----------------------------------------------------------------
-    always @(*) begin
-        if (sel_wram)                  a_din = wram_q;
-        else if (sel_rom)              a_din = rom_q;
-        else if (sel_uart & a_addr[0]) a_din = {7'd0, tx_free};
-        else                           a_din = open_bus;
-    end
-
-    always @(*) begin
-        if (b_ppu)      b_din = ppu_b_oe ? ppu_b_dout : open_bus;
-        else if (b_apu) b_din = apu_port_dout;
-        else if (b_wmd) b_din = wram_q;
-        else            b_din = open_bus;
     end
 endmodule

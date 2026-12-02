@@ -1,16 +1,16 @@
-# A Super Nintendo compatible console, as far as it goes without a
-# picture unit or a sound module: the processor chip, work RAM, a LoROM
-# cartridge in block RAM, two controllers and a serial port on a spare
-# register for a program to say something through.
+# A Super Nintendo compatible console, board-neutral: the processor
+# chip, the picture unit, the sound module, work RAM, a LoROM cartridge
+# in block RAM, two controllers, and a serial port on a spare register
+# for a test program to say something through.
 #
-# The processor chip is `cpu5a22`, which brings `w65c816` with it; the
-# serial port is `uart`. All three come from the Reticle IP library in
-# this repository's ip/ directory. rtl/snes_console.v is the only HDL
-# written for the project.
+# `cpu5a22` (which brings `w65c816`), `ppu5c77`, `snes_apu` (which brings
+# `spc700`) and `uart` come from the Reticle IP library in this
+# repository's ip/ directory. The HDL written for the project is
+# rtl/snes_main.v, the processor's side, and rtl/snes_console.v, which
+# puts the picture and the sound on it.
 #
 # No part of any commercial cartridge is here and none is needed: the
-# program in sw/ was written for this example. See README.md and
-# docs/snes.md.
+# programs are written for this example. See README.md and docs/snes.md.
 name snes
 top snes_console
 
@@ -19,6 +19,7 @@ top snes_console
 # option (`--speed-grade 2`), not a manifest line.
 device xc7a100t-fgg484
 
+source rtl/snes_main.v
 source rtl/snes_console.v
 testbench tb/snes_far_side.v
 testbench tb/snes_tb.v
@@ -26,4 +27,6 @@ testbench tb/snes_tb.v
 library ../../ip
 
 depends cpu5a22 ^0.1.0
+depends ppu5c77 ^0.2.0
+depends snes_apu ^0.1.0
 depends uart ^1.0.0

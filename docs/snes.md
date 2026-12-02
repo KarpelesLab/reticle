@@ -101,7 +101,7 @@ opcode table is not, and the plan has to say what stands in for each:
 | `spc700` | `ip/cpu/` | the Sony SPC700 processor core alone | **built, measured** (§6.3) |
 | `sdsp` | `ip/audio/` | the S-DSP: eight voices, BRR decoding, envelopes, Gaussian interpolation, echo, noise, pitch modulation | planned |
 | `snes_apu` | `ip/audio/` | the audio module: `spc700`, `sdsp`, 64 KiB of RAM, three timers, the four ports, the boot ROM slot | **built without the DSP**; held to this page's reading by `tests/ip_snes_apu.rs`, measured against nothing (§6.4) |
-| the board | `examples/snes/` | work RAM, the address decoder, the cartridge (LoROM / HiROM, SRAM), controllers, the frame buffer and video output, audio output | **a skeleton**: `cpu5a22`, work RAM, a LoROM image in block RAM, two controllers, a test serial port; the picture unit's and the sound module's ports brought out and not yet filled |
+| the board | `examples/snes/` | work RAM, the address decoder, the cartridge (LoROM / HiROM, SRAM), controllers, the frame buffer and video output, audio output | **the console is put together** (§3.8): `cpu5a22`, `ppu5c77` and `snes_apu` on one clock with work RAM, a LoROM image in block RAM and two controllers; pixels, sync and samples out. No frame buffer and no board: those are another repository's |
 
 The names follow the library's habit of naming a block after the part
 (`mos6502`, `ppu2c02`, `z80`). `ppu5c77` is one package for two chips
@@ -763,6 +763,42 @@ jumps into the middle of it, or depends on the registers it leaves
 behind, will differ. Those dependencies are reported to exist [SDW];
 how many programs have them is not known here.
 
+**Driven by `cpu5a22`, 3 December 2026.** Until then the loader had
+only met a main processor played by a test. In
+`the_main_processor_uploads_a_sound_program_and_talks_to_it`
+(`tests/snes.rs`) a 65C816 program written from the paragraph at the
+head of this section runs on the real `cpu5a22` in `snes_console`,
+uploads nineteen bytes to the real `snes_apu`, starts them, and
+converses with the program it started — at the planned ratio of the two
+clocks. **Nothing disagreed**: the program and the loader were written
+by different hands from this one description and met without a change
+to either. That makes the description self-consistent; it is still not
+a console.
+
+### 3.8 `snes_console`: what a board gets
+
+[`examples/snes/rtl/snes_console.v`](../examples/snes/rtl/snes_console.v)
+is the three packages and `snes_main` (work RAM, cartridge, controllers,
+the bus B decoder) on one clock. Its ports are the contract with a
+board top, which is in another repository:
+
+```text
+clk, rst_n
+hold                in    high: everything is held in reset (a ROM is loading)
+mclk_en             out   the clocks that are master clocks
+joy1[11:0], joy2[11:0]    in    {B, Y, Select, Start, Up, Down, Left, Right, A, X, L, R}
+vid_valid, vid_x[8:0], vid_y[8:0], vid_rgb[14:0]      one clock a pixel; {b, g, r}
+vid_hblank, vid_vblank    out   the machine's own flags
+vid_hsync, vid_vsync      out   this console's choice: dots 290-314; three lines of the blank
+vid_frame           out   one clock at dot 0 of line 0
+audio_valid, audio_l[15:0], audio_r[15:0]             32 kHz, signed
+uart_tx             out   the TEST register at $3000
+```
+
+The pixel's place and colour are taken **together at `vid_valid`**,
+which comes some clocks after its dot. `clk` is four times the master
+clock and the console divides it; §4 has what frequency that is.
+
 ## 4. Clocking: one FPGA clock, and enables
 
 As in the NES example ("Clocking: one clock for the whole design"),
@@ -785,6 +821,28 @@ makes an SDRAM read inside one access possible. The period is 11.64 ns;
 one seed, not by Vivado and not on a part —
 `ip/cpu/w65c816/README.md`). That is a nanosecond of margin for the
 only piece that exists, so the clock is a plan and not a promise.
+
+**For the XC7A100T board** (50 MHz in), as `snes_console` is built:
+
+- The console wants **85.909 MHz** — 945/11 — and divides by four
+  itself. From 50 MHz that is exact in one MMCM: multiply by 23.625,
+  divide by 13.75 (a VCO of 1181.25 MHz; the arithmetic is DS181's
+  ranges for a -2 part, *quoted, not built*).
+- **Nothing in the console needs that number.** Every piece counts
+  master clocks, so another clock gives a console that much faster or
+  slower: the sound's pitch is kept right by `ACLK_INC`, the serial
+  port's rate by `CLK_DIV`, and the picture goes through the board's
+  frame buffer whatever its rate. What it needs is **at least four
+  clocks to a master clock** (the picture unit's sixteen to a dot) and
+  a period the logic meets: the three packages' estimates behind
+  harnesses are 10.85, 9.67 and 10.52 ns, the last with the sound
+  processor's multicycle exception. The console as a whole has not been
+  placed and routed.
+- So **83.333 MHz — half of a 166.67 MHz the board already makes for
+  its SDRAM — is a console 3.0 % slow** (58.3 frames a second) with its
+  sound at the right pitch (`ACLK_INC` = 412317), and has the SDRAM
+  controller's clock at exactly twice the console's. Whether 3 % matters
+  is the owner's call; nothing here measures a program that minds.
 
 `aclk_en` (2.048 MHz) comes from a **phase accumulator** on the same
 clock: add a constant each system clock, pulse on carry. The two

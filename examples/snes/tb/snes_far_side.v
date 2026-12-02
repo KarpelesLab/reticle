@@ -1,4 +1,4 @@
-// snes_far_side — what stands on the other side of `snes_console`'s two
+// snes_far_side — what stands on the other side of `snes_main`'s two
 // open ports until `ppu5c77` and `snes_apu` exist.
 //
 // Nothing in here is a model of either package. It is the least that
@@ -97,12 +97,12 @@ module snes_far_side #(
     end
     wire [7:0] apu_port_dout = ~apu_regs[apu_port_addr];
 
-    snes_console #(
+    snes_main #(
         .ROM_FILE  (ROM_FILE),
         .ROM_BYTES (ROM_BYTES),
         .CLK_DIV   (CLK_DIV),
         .REFRESH   (REFRESH)
-    ) u_console (
+    ) u_main (
         .clk           (clk),
         .rst_n         (rst_n),
         .mclk_en       (mclk_en),
@@ -119,7 +119,6 @@ module snes_far_side #(
         .ppu_v         (v),
         .ppu_hblank    (hblank),
         .ppu_vblank    (vblank),
-        .apu_aclk_en   (),
         .apu_port_addr (apu_port_addr),
         .apu_port_din  (apu_port_din),
         .apu_port_dout (apu_port_dout),
