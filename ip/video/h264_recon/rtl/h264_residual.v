@@ -88,7 +88,7 @@
 // Timing
 //   One coefficient a cycle: a coded 4x4 block costs sixteen cycles, an
 //   uncoded one one; a coded 8x8 block sixty-five, an uncoded one two,
-//   and a macroblock with a coded 8x8 block waits once, up to 25
+//   and a macroblock with a coded 8x8 block waits once, up to 26
 //   cycles, for the last of them to leave the transform before chroma.
 //   An I_PCM macroblock costs 384. The stages between a level and the
 //   transform add their depth once a macroblock, not once a block: 441

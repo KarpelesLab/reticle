@@ -44,8 +44,11 @@
 //   coefficient and the next block's first**: the eighth column shares
 //   the butterfly with nothing only then. `busy` is high from a block's
 //   first coefficient until its last word has left; the words of a
-//   block come out on the sixteen cycles that follow its column pass,
-//   which is 9 to 24 cycles after its last coefficient.
+//   block come out on the sixteen cycles that follow its column pass
+//   and the register behind it, which is 10 to 25 cycles after its last
+//   coefficient. (9 to 24 until 3 December 2026: a column's butterfly
+//   and its rounding were one cycle, and with the rest of `h264_recon`
+//   inside 9 ns that was its latest path, 9.9.)
 module h264_itrans8 (
     input  wire               clk,
     input  wire               rst_n,
@@ -126,8 +129,12 @@ module h264_itrans8 (
     reg [3:0]  outn;
     reg [1:0]  col_tag;
     reg [79:0] o0, o1, o2, o3, o4, o5, o6, o7;
+    // A column's eight results, between the butterfly and their rounding.
+    reg         colq;
+    reg [159:0] yq;
 
-    assign busy = in_valid || (in_col != 3'd0) || (in_row != 3'd0) || colp || outp || out_valid;
+    assign busy = in_valid || (in_col != 3'd0) || (in_row != 3'd0) || colp || colq || outp ||
+                  out_valid;
 
     wire row_end = in_valid && (in_col == 3'd7);
 
@@ -169,6 +176,7 @@ module h264_itrans8 (
             g4 <= 16'sd0; g5 <= 16'sd0; g6 <= 16'sd0;
             in_col <= 3'd0; in_row <= 3'd0; blk_tag <= 2'd0;
             colp <= 1'b0; col <= 3'd0; outp <= 1'b0; outn <= 4'd0; col_tag <= 2'd0;
+            colq <= 1'b0; yq <= 160'd0;
             o0 <= 80'd0; o1 <= 80'd0; o2 <= 80'd0; o3 <= 80'd0;
             o4 <= 80'd0; o5 <= 80'd0; o6 <= 80'd0; o7 <= 80'd0;
             out_valid <= 1'b0; out_idx <= 4'd0; out_tag <= 2'd0; out_data <= 40'd0;
@@ -203,18 +211,23 @@ module h264_itrans8 (
             if (row_end) s[1023:896] <= yrow;
 
             // ---- columns ----
+            colq <= colp;
             if (colp) begin
-                o0 <= {fin(y[19:0]),    o0[79:10]};
-                o1 <= {fin(y[39:20]),   o1[79:10]};
-                o2 <= {fin(y[59:40]),   o2[79:10]};
-                o3 <= {fin(y[79:60]),   o3[79:10]};
-                o4 <= {fin(y[99:80]),   o4[79:10]};
-                o5 <= {fin(y[119:100]), o5[79:10]};
-                o6 <= {fin(y[139:120]), o6[79:10]};
-                o7 <= {fin(y[159:140]), o7[79:10]};
+                yq  <= y;
                 col <= col + 3'd1;
-                if (col == 3'd7) begin
-                    colp <= 1'b0;
+                if (col == 3'd7) colp <= 1'b0;
+            end
+            if (colq) begin
+                o0 <= {fin(yq[19:0]),    o0[79:10]};
+                o1 <= {fin(yq[39:20]),   o1[79:10]};
+                o2 <= {fin(yq[59:40]),   o2[79:10]};
+                o3 <= {fin(yq[79:60]),   o3[79:10]};
+                o4 <= {fin(yq[99:80]),   o4[79:10]};
+                o5 <= {fin(yq[119:100]), o5[79:10]};
+                o6 <= {fin(yq[139:120]), o6[79:10]};
+                o7 <= {fin(yq[159:140]), o7[79:10]};
+                // The last column: the words go out from the next cycle.
+                if (!colp) begin
                     outp <= 1'b1;
                     outn <= 4'd0;
                 end
