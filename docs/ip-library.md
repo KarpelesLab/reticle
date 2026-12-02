@@ -211,13 +211,14 @@ It is distributed as part of the repository instead.
 it: it boots a cartridge image out of SDRAM through a boot stub written
 for it, runs it from RDRAM, prints what the program writes to
 IS-Viewer, scans out a framebuffer the program draws, plays the samples
-it queues and reads it one controller. The RDP is not in it yet, there is
+it queues and reads it one controller, and fills a rectangle through
+the first stage of the RDP. There is
 no filter on the picture, and no game, ever. On the XC7A100T-FGG484
-that console, with the RSP of [`ip/cpu/n64_rsp`](../ip/cpu/n64_rsp) in
-it and the processor's caches, is 28 957 LUT6 and 7 115 flip-flops, 46%
-of the part's tables with no RDP; without the caches it routes at
-15.99 ns of the 16 its clock allows, and with them it has not been
-routed. What qualifies that is in its README,
+that console, with the RSP of [`ip/cpu/n64_rsp`](../ip/cpu/n64_rsp),
+the processor's caches and `n64_rdp` in it, is 31 896 LUT6 and 8 361
+flip-flops, half of the part's tables; without the caches and the RDP
+it routed at 15.99 ns of the 16 its clock allows, and with the caches
+at 16.35, which is late. What qualifies that is in its README,
 and none of the six new packages is in the footprint table below;
 their numbers are in `examples/n64/README.md`. Each has a README that
 says, behaviour by behaviour, which sentence of the n64brew wiki it is

@@ -26,7 +26,7 @@
 //! | `the_console_top_is_the_two_halves_wired` | `n64_console.v` connects the core and the SDRAM controller as these tests carry them between two simulators |
 //! | `the_project_resolves_and_elaborates` | `reticle.proj` builds through `ip::resolve`, every package by name |
 //! | `the_console_synthesises_for_the_xc7a100t` | `reticle fpga`, with no constraints, maps the console onto the part, with the stub in its boot ROM; prints the size |
-//! | `the_stub_copies_a_megabyte` (`#[ignore]`) | the committed stub, unshortened: 8.8 million clocks, an hour of simulation; passed at `dc170b85` |
+//! | `the_stub_copies_a_megabyte` (`#[ignore]`) | the committed stub, unshortened: 8.8 million clocks, an hour or more of simulation; examples/n64/README.md says on which sources it last passed |
 //! | `simulated_clocks_per_second` (`#[ignore]`) | prints how fast the console simulates; never asserted |
 //!
 //! **How the console is simulated** is `tests/n64_bench`'s header: the
@@ -923,11 +923,12 @@ fn the_project_resolves_and_elaborates() {
 /// The files `reticle fpga` is given to build the console, relative to
 /// `examples/n64`: `fpga` takes a list of files, not a project.
 #[cfg(feature = "cli")]
-const FPGA_SOURCES: [&str; 21] = [
+const FPGA_SOURCES: [&str; 22] = [
     "rtl/n64_console.v",
     "rtl/n64_core.v",
     "rtl/n64_cart.v",
     "rtl/n64_boot.v",
+    "../../ip/cpu/vr4300/rtl/vr4300_seg.v",
     "../../ip/cpu/vr4300/rtl/vr4300_tlb.v",
     "../../ip/cpu/vr4300/rtl/vr4300_muldiv.v",
     "../../ip/cpu/vr4300/rtl/vr4300_fpu.v",

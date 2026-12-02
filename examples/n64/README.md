@@ -309,7 +309,7 @@ to disagree with, and `cic_seed` is only ever compared with `78` and
 `n64_systemtest_boots_in_lockstep`:
 
 * The stub takes **57 115 clocks** to put the 4 KiB in DMEM and reach
-  `A400_0040` (70 422 since it also stores an invalid tag to each line
+  `A400_0040` (70 423 since it also stores an invalid tag to each line
   of the processor's two caches).
 * The boot code then runs **129 instructions** and starts an SP DMA of
   a megabyte into RDRAM, which is how it clears memory. After 2 600 000
@@ -333,12 +333,27 @@ to disagree with, and `cic_seed` is only ever compared with `78` and
   processor also waits there was not found documented, and the boot
   code is written as if it does not have to. It is reported to that
   package's author as a question of speed.
-* **Those figures are from `n64_rsp` as it was first built; on the one
-  after its area and speed pass the run was repeated for 600 000 clocks
-  only.** The same 129 instructions agree, with the same one value
-  given, and the processor then stood still to the end of the run, its
-  bus asking for `0400_0358`: the megabyte takes more than 600 000
-  clocks and how many was not measured again.
+* **Those figures are from `n64_rsp` as it was first built, and the
+  console as it now is gives the same ones.** With the RSP after its
+  area and speed pass, the processor's caches on both sides and the
+  RDP's first stage in, the run was repeated for 2 400 000 clocks after
+  the stub's 70 423 (21 minutes): **141 instructions, all agreeing**,
+  the same one read of `Count` given, the processor again waiting at
+  `0400_0358` behind the second megabyte. So a megabyte of SP DMA is
+  still about two million clocks, and the caches change nothing here:
+  the boot code runs from DMEM through the uncached segment, and what
+  it waits for is the DMA.
+* **What skipping idle clocks in the simulator would change: little, as
+  far as can be told without it.** The console is not idle while it
+  clears memory. The RSP's DMA, `n64_rdram`'s arbiter and `sdram_burst`
+  move a word every few clocks, and the half of the bench that costs
+  most — `sdram_burst` on the event simulator, and the SDRAM's model —
+  is the half doing it. What stands still is the processor, which is on
+  the compiled simulator and cheap. The 16 million clocks of the clear
+  would still be 16 million clocks of work; what would shorten them is
+  the DMA taking fewer clocks a word, or a bench that preloads cleared
+  memory and starts after the clear, which would no longer be the ROM's
+  own boot. This is a reading of where the clocks go, not a measurement.
 
 ## Text
 
@@ -357,21 +372,29 @@ ROM does, because the PI drops a write made while another is on its way.
 
 `reticle fpga <files> --top n64_console --device xc7a100t-fgg484
 --speed-grade 2 --report`, with no constraints — every port an unplaced
-pin — from this directory (the files are the twenty
+pin — from this directory (the files are the twenty-two
 `the_console_synthesises_for_the_xc7a100t` lists):
 
 | | used | of the XC7A100T |
 |---|---|---|
-| LUT6 | 28 957 | 63 400 (46%) |
-| flip-flops | 7 115 | 126 800 |
-| CARRY4 | 999 | |
-| DSP48E1 | 14 | 240 |
+| LUT6 | 31 896 | 63 400 (50%) |
+| flip-flops | 8 361 | 126 800 |
+| CARRY4 | 1 207 | |
+| DSP48E1 | 16 | 240 |
 | block RAM | 7 RAMB36E1 and 25 RAMB18E1 | 135 RAMB36 |
 
-That is with the processor's caches, the default. With `--param CACHE=0`
-it is 28 057 LUT6, 6 986 flip-flops, 983 CARRY4, 3 RAMB36E1 and 19
-RAMB18E1: the caches are 900 lookup tables here, four RAMB36 and six
-RAMB18.
+That is with the processor's caches and the RDP's first stage, the
+defaults. How it got there, each measured when that block went in:
+
+| | LUT6 | flip-flops |
+|---|---|---|
+| with the RSP, `CACHE` 0, no RDP | 28 057 | 6 986 |
+| and the caches | 28 957 | 7 115 |
+| and `n64_rdp`'s first stage | 31 592 | 8 291 |
+| on the processor after its timing pass | 31 896 | 8 361 |
+
+So the caches are 900 lookup tables here, four RAMB36 and six RAMB18,
+and the first stage of the RDP 2 635 and two DSP48E1.
 
 Before the RSP went in it was 19 042 LUT6 and 5 956 flip-flops, and
 without the processor's FPU (`--param FPU=0`) 14 435 and 5 498. With the
@@ -396,21 +419,63 @@ Each block mapped alone, on the same part:
 The rest is `n64_core`'s map, the cartridge, the processor's bridge and
 the two clock-enable accumulators. (`sdram_burst` was measured before
 it gained an optional input that this console ties off.) **So the
-console without an RDP is 46% of the part's lookup tables**, and
-`docs/n64.md` §5 puts the RDP alone at 20 000 to 30 000: 49 000 to
-59 000 of 63 400 for the whole, which is a fit on paper at one end of
-that estimate and not one a router would thank anybody for at the
-other. (At 36 453 this paragraph said the console did not fit.)
+console with the first stage of its RDP is half of the part's lookup
+tables**. `docs/n64.md` §5 put the whole RDP at 20 000 to 30 000, of
+which 2 635 are here: 49 000 to 59 000 of 63 400 for the whole if that
+estimate holds, which is a fit on paper at one end of it and not one a
+router would thank anybody for at the other. (At 36 453, with the RSP
+as first built, this paragraph said the console did not fit.)
 
 ## Timing
 
-**The console as it is by default, with the processor's caches, has not
-been placed and routed.** The figure below is the console built with
-`--param CACHE=0`, which is what it was when the run was made. Alone,
-by its own README, the processor is 13.96 ns without its caches and
-15.77 ns with them, so the caches make the processor's paths the
-console's longest again, beside the RSP's; what the whole comes to is
-not known.
+**With the processor's caches the console does not meet its clock:
+16.35 ns of 16.** Twelve endpoints are late, all of them the write data
+of one lane of the RSP's vector registers. That is the console of
+commit `6f78818c` — the caches in, no RDP yet, the processor before
+its timing pass — by the command below without `--param CACHE=0`, one
+seed, 31 minutes: all 44 227 signals routed, `decoded: 1928599 bit(s)
+over 14272 tile(s) into 1218134 feature(s) ... 0 bit(s) unexplained`,
+and `the interconnect arcs those bits select are exactly the ones the
+router chose and the block RAM ties added`. **The console as it now is,
+with the RDP's first stage and the processor's timing pass, has not
+been placed and routed.**
+
+**The latest path is not inside any one block.** It was listed pin by
+pin for the cached console (a scratch build of the flow that prints
+every path within 2.5 ns of the period, not only the late ones). It
+begins in the processor and ends in the RSP's vector registers:
+
+| ns | | where |
+|---|---|---|
+| 0.46 | `cpu.ir` bit 29, the instruction register, clock to Q | X68Y79 |
+| 3.00 | two lookup tables: the instruction's `ft` field | to X56Y48 |
+| 4.04 | `cpu.g_fpu.u_fpu.fgr`, the FPU's register file, read: the value SWC1 or SDC1 stores | X52Y48 |
+| 7.45 | three lookup tables: the store data chosen onto `bus_wdata` (the last with `cpu.c_idle`) | to X83Y97 |
+| 9.84 | **one wire, 2.39 ns**: `bus_wdata` across the die into `n64_rsp`'s `reg_wdata` | X83Y97 to X72Y160 |
+| 10.47 | two lookup tables, the second with `rsp.state` and a byte of DMEM's read data | X68Y162 |
+| 15.77 | six lookup tables and three F7 multiplexers | X68Y162 to X56Y173 |
+| 16.35 | `u_vreg.g_lane[6].mem`, a RAM32M's data input | X56Y171 |
+
+In `n64_rsp.v` that is `reg_wdata` → `wd_data` → `wd_wide` → `rot_in`
+(`in_memw ? dl_q : dm_rsp ? st_in : wd_wide`) → the sixteen-byte
+rotator → `ld_rot` → `ld_new` → `ld_merge` → `vw_data`. The rotator is
+shared: it turns the processor's word toward DMEM's byte lanes when the
+processor writes SP memory, and turns DMEM's bytes toward a vector
+register when the RSP loads one. **No instruction sends the processor's
+write data to a vector register** — `vw_data` takes `ld_merge` only in
+`in_memw`, when `rot_in` is `dl_q` — so as far as that source reads the
+path is one the timer sees and the machine never uses; that was read,
+not proved. It is the limit all the same, and it is why the RSP alone
+(14.60 ns, its port driven from registers beside it) is not the RSP in
+a console. Of the paths within 2.5 ns of the period, 160 run from
+`cpu.ir` to the vector registers (the latest 16.35 ns), 68 from
+`cpu.ir` and 64 from `cpu.tlb_for` to DMEM's write enables and data
+(15.65), and 62 from the RSP's own IMEM to its vector registers
+(15.87), which is the RSP's own worst path. The processor's own latest
+is 15.06 ns, into the FPU's register file. A register on `reg_wdata`
+and `reg_addr` where they enter `n64_rsp`, or the processor's word
+kept out of the shared rotator's vector side, would take the first
+three groups away; that is that package's author's to choose.
 
 **15.99 ns between registers, against the 16 ns of 62.5 MHz: the
 console without the caches, with the FPU and the RSP in it, routes and
@@ -580,12 +645,15 @@ seconds of a board's time. It is 16.8 clocks for each of the megabyte's
 command a word, and that word's share of a burst into RDRAM. Reading
 the ROM in bursts is the obvious saving and is not done.
 
-**It has not been run since `5102ff72`**, which put the RSP in the
-console and edited the stub's historical path (four stores removed, the
-unnamed registers zeroed before the jump). The short tests and the
-lockstep test run that path with a small copy and pass; the megabyte
-itself, now about an hour and a half of simulation, is unverified on
-the present sources.
+**It passes on the present console**: 8 797 640 clocks, on the sources
+of the commit that wrote this sentence — the RSP, the processor's
+caches and its timing pass, the RDP's first stage, and the stub with
+its cache invalidation — in 91 minutes of a loaded machine; and before
+that at `6f78818c`, without the RDP, 8 797 643 clocks in 47 minutes.
+The 11 000 clocks more than at `dc170b85` are the stub's 1 024 cache
+tags. Between `5102ff72`, which put the RSP in and edited the stub's
+historical path, and those two runs it had not been run, and this page
+said so.
 
 **Its history, since an earlier state of this page said it had last
 failed.** It first passed at 8 786 042 clocks on an older console. The
