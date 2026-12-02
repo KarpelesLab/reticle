@@ -2,21 +2,22 @@
 # function of both picture chips (5C77 and 5C78) behind the one register
 # map at $2100-$213F, as `docs/snes.md` §3.4 contracts it.
 #
-# NOT ALL OF IT IS BUILT. Here so far: the raster counters and blanking
-# flags, the register port with VRAM, OAM and CGRAM behind their latches
-# and increment rules, the multiplier, the counter latches, open bus, the
-# backgrounds of modes 0 to 4 and 7 (offset-per-tile, direct colour, the
-# mode 7 matrix, EXTBG), mosaic, sprites with the 32-sprite and 34-tile
-# limits and their flags, the two windows, the main and sub screens and
-# colour math. Not here: modes 5 and 6, pseudo-hi-res, interlaced
-# drawing. README.md says what each part was checked against.
+# Here: the raster counters and blanking flags, the register port with
+# VRAM, OAM and CGRAM behind their latches and increment rules, the
+# multiplier, the counter latches, open bus, the backgrounds of all
+# eight modes (offset-per-tile, direct colour, the mode 7 matrix, EXTBG,
+# the 512-dot modes), pseudo-hi-res, interlace, mosaic, sprites with the
+# 32-sprite and 34-tile limits and their flags, the two windows, the
+# main and sub screens and colour math. README.md says what is not
+# reproduced and what each part was checked against: a model by the
+# same author, and no console.
 #
 # Everything here is implemented from the published description of the
 # part's behaviour. The package contains no game data and needs none.
 name ppu5c77
-version 0.3.0
+version 0.4.0
 license MIT
-description "SNES-compatible picture unit, in progress: H/V counters and blanking, the $2100-$213F register port with VRAM, OAM and CGRAM access, backgrounds of modes 0-4 and 7 with offset-per-tile, direct colour and EXTBG, mosaic, sprites with range and time limits, windows, main and sub screens, colour math; no modes 5-6, hi-res or interlace yet"
+description "SNES-compatible picture unit: H/V counters and blanking, the $2100-$213F register port with VRAM, OAM and CGRAM access, backgrounds of modes 0-7 with offset-per-tile, direct colour, mode 7 and EXTBG, 512-dot lines and interlace, mosaic, sprites with range and time limits, windows, main and sub screens, colour math"
 
 top ppu5c77
 target xc7
@@ -41,6 +42,7 @@ port hblank out
 port vblank out
 port field out
 port dot_long out
+port interlace out
 port pix_valid out
 port pix_x out 9
 port pix_y out 9

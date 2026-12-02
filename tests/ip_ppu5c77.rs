@@ -16,7 +16,8 @@
 //! | `windows_and_colour_math_follow_the_model` | `windows_*`, `math_*`: the same scenes with every line under new window edges, enables, inversions and logic, a new sub screen, fixed colour and `$2130`/`$2131` |
 //! | `modes_2_3_and_4_follow_the_model` | `mode2_*`, `mode3_*`, `mode4_*`: offset-per-tile from BG3 maps of random offsets, 256-colour tiles, direct colour by the line; half of them under sprites, windows, colour math or mosaic |
 //! | `mode_7_and_mosaic_follow_the_model` | `mode7_*`: every line a new matrix, centre, scroll, flips, outside rule and EXTBG; `mosaic_*`: sizes kept for a few lines and then changed |
-//! | `dots_of_any_length_from_sixteen_clocks_draw_the_same` | six of those scripts again with every dot a different number of clocks long |
+//! | `lines_of_512_dots_follow_the_model` | `mode5_*`, `mode6_*`: two pixels a dot, the sub screen's layers on the even ones, with interlace's half-lines, mosaic, offset-per-tile and math; `pseudo_*`: `$2133` bit 3 over modes 1 and 3 |
+//! | `dots_of_any_length_from_sixteen_clocks_draw_the_same` | eight of those scripts again with every dot a different number of clocks long |
 //! | `the_committed_corpus_is_what_the_model_writes` | the scripts and traces in `testdata/` are byte for byte what the model writes today |
 //! | `planted_faults_are_caught` | the comparison is not vacuous: each of a list of one-line faults planted in the RTL makes a script fail |
 //! | `whole_frames_follow_the_model` (`#[ignore]`) | `frame_*`: two frames each at 60 Hz, with overscan, with interlace, and at 50 Hz with interlace — the vertical blank, the OAM address reload, the short line, the extra line and the long one |
@@ -124,6 +125,8 @@ struct Bench<'d> {
     dot_long: NetHandle,
     pix_valid: NetHandle,
     pix_x: NetHandle,
+    hires: NetHandle,
+    interlace: NetHandle,
     pix_y: NetHandle,
     pix_rgb: NetHandle,
     dots: Dots,
@@ -186,6 +189,8 @@ impl<'d> Bench<'d> {
             dot_long: net("dot_long"),
             pix_valid: net("pix_valid"),
             pix_x: net("pix_x"),
+            hires: net("hires"),
+            interlace: net("interlace"),
             pix_y: net("pix_y"),
             pix_rgb: net("pix_rgb"),
             sim,
@@ -238,7 +243,9 @@ impl<'d> Bench<'d> {
             }
             self.line_y = y;
             self.line.push(rgb);
-            if x == 255 {
+            // A line of 512 dots has two pixels a dot.
+            let last = if self.get(self.hires) == 1 { 511 } else { 255 };
+            if x == last {
                 self.flush();
             }
         }
@@ -382,7 +389,8 @@ impl<'d> Bench<'d> {
                     }
                 }
                 "s" => {
-                    let flags = (self.get(self.hblank) << 3)
+                    let flags = (self.get(self.interlace) << 4)
+                        | (self.get(self.hblank) << 3)
                         | (self.get(self.vblank) << 2)
                         | (self.get(self.field) << 1)
                         | self.get(self.dot_long);
@@ -452,6 +460,9 @@ const OFFSET: [&str; 6] = [
     "mode2_a", "mode2_b", "mode3_a", "mode3_b", "mode4_a", "mode4_b",
 ];
 const SEVEN: [&str; 4] = ["mode7_a", "mode7_b", "mosaic_a", "mosaic_b"];
+const WIDE: [&str; 6] = [
+    "mode5_a", "mode5_b", "mode6_a", "mode6_b", "pseudo_a", "pseudo_b",
+];
 const FRAMES: [&str; 4] = [
     "frame_ntsc",
     "frame_overscan",
@@ -495,6 +506,11 @@ fn mode_7_and_mosaic_follow_the_model() {
 }
 
 #[test]
+fn lines_of_512_dots_follow_the_model() {
+    agree(&WIDE, Dots::Sixteen);
+}
+
+#[test]
 fn dots_of_any_length_from_sixteen_clocks_draw_the_same() {
     agree(
         &[
@@ -504,6 +520,8 @@ fn dots_of_any_length_from_sixteen_clocks_draw_the_same() {
             "math_b",
             "mode2_b",
             "mode7_b",
+            "mode5_b",
+            "pseudo_a",
         ],
         Dots::Ragged(0x5C77),
     );
@@ -586,6 +604,7 @@ fn the_committed_corpus_is_what_the_model_writes() {
                 || MATH.contains(&stem)
                 || OFFSET.contains(&stem)
                 || SEVEN.contains(&stem)
+                || WIDE.contains(&stem)
                 || FRAMES.contains(&stem)
                 || stem == "raster",
             "{name} is in the corpus and no test runs it"
@@ -695,8 +714,8 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "a 16 x 16 tile flips its halves separately",
-        find: "wire       o_right = o_big && (o_px[3] ^ o_map[14]);",
-        replace: "wire       o_right = o_big && o_px[3];",
+        find: ": (o_big && (o_bit3 ^ o_map[14]));",
+        replace: ": (o_big && o_bit3);",
         scripts: &["mode0_a"],
     },
     Fault {
@@ -845,8 +864,8 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "a sprite's vertical flip turns each tile alone",
-        find: "f_row[5:0] ^ (f_attr_q[7] ? f_turn : 6'd0);",
-        replace: "f_row[5:0] ^ (f_attr_q[7] ? 6'd7 : 6'd0);",
+        find: "f_line ^ (f_attr_q[7] ? f_turn : 6'd0);",
+        replace: "f_line ^ (f_attr_q[7] ? 6'd7 : 6'd0);",
         scripts: &["sprites_b", "sprites_a"],
     },
     Fault {
@@ -911,8 +930,8 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "the sub screen is masked by $212E",
-        find: "wire [4:0] sub_on  = opaque & ts_q & ~(tsw_q & inside_q[4:0]);",
-        replace: "wire [4:0] sub_on  = opaque & ts_q & ~(tmw_q & inside_q[4:0]);",
+        find: "wire [4:0] sub_on  = opaque_s & ts_q & ~(tsw_q & inside_q[4:0]);",
+        replace: "wire [4:0] sub_on  = opaque_s & ts_q & ~(tmw_q & inside_q[4:0]);",
         scripts: &["math_a", "math_b"],
     },
     Fault {
@@ -1037,8 +1056,8 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "mode 4's BG2 has sixteen-colour palettes",
-        find: ": (mode == 3'd4) ? {3'b000, lp2_q[9:7], lp2_q[1:0]}",
-        replace: ": (mode == 3'd4) ? {1'b0, lp2_q[9:7], 2'b00, lp2_q[1:0]}",
+        find: ": few2  ? {3'b000, lp2_q[9:7], lp2_q[1:0]}",
+        replace: ": few2  ? {1'b0, lp2_q[9:7], 2'b00, lp2_q[1:0]}",
         scripts: &["mode4_a", "mode4_b"],
     },
     Fault {
@@ -1127,8 +1146,8 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "mode 7's BG2 is there without EXTBG",
-        find: "wire has2  = has1 && (!seven || extbg_q);",
-        replace: "wire has2  = has1;",
+        find: "wire has2  = (mode != 3'd6) && (!seven || extbg_q);",
+        replace: "wire has2  = (mode != 3'd6);",
         scripts: &["mode7_a", "mode7_b"],
     },
     Fault {
@@ -1184,6 +1203,150 @@ const FAULTS: &[Fault] = &[
         find: "                lpo_q    <= obj_q;",
         replace: "                lpo_q    <= (mosaic_q[0] && mos_keep) ? lpo_q : obj_q;",
         scripts: &["mosaic_b", "mode4_b"],
+    },
+    Fault {
+        name: "modes 5 and 6 count a 16 x 16 tile as sixteen dots across",
+        find: "wire [5:0] o_tx = (o_big && !hi56) ? o_px[9:4] : o_px[8:3];",
+        replace: "wire [5:0] o_tx = o_big ? o_px[9:4] : o_px[8:3];",
+        scripts: &["mode5_a", "mode6_a"],
+    },
+    Fault {
+        name: "the main screen shows a dot's left half",
+        find: "wire [2:0]  i_main  = hi56 ? i_right : i_bit;",
+        replace: "wire [2:0]  i_main  = hi56 ? i_left : i_bit;",
+        scripts: &["mode5_a", "mode6_a"],
+    },
+    Fault {
+        name: "the sub screen shows a dot's right half",
+        find: "col1s_q[{in_pair[0], 1'b0} +: 2] <= i_two_s;",
+        replace: "col1s_q[{in_pair[0], 1'b0} +: 2] <= i_two;",
+        scripts: &["mode5_a", "mode6_a"],
+    },
+    Fault {
+        name: "a flipped tile's half-dots stay in their order",
+        find: "wire [2:0]  i_left  = {i_pair, !i_map[14]};",
+        replace: "wire [2:0]  i_left  = {i_pair, 1'b1};",
+        scripts: &["mode5_a", "mode6_a"],
+    },
+    Fault {
+        name: "a flipped wide tile keeps its two characters in place",
+        find: "wire       o_right = hi56 ? (o_sum[2] ^ o_map[14])",
+        replace: "wire       o_right = hi56 ? o_sum[2]",
+        scripts: &["mode5_a", "mode6_a"],
+    },
+    Fault {
+        name: "interlace shows the same half-lines in both fields",
+        find: "{o_line, field_q && !mosaic_q[out_layer]}",
+        replace: "{o_line, 1'b0}",
+        scripts: &["mode5_b", "mode6_b"],
+    },
+    Fault {
+        name: "interlace doubles the lines of every mode",
+        find: "wire [9:0]  o_line2 = (hi56 && interlace_q) ?",
+        replace: "wire [9:0]  o_line2 = interlace_q ?",
+        scripts: &["sprites_c"],
+    },
+    Fault {
+        name: "a mosaic block under interlace begins on the field's half-line",
+        find: "{o_line, field_q && !mosaic_q[out_layer]}",
+        replace: "{o_line, field_q}",
+        scripts: &["mode5_b"],
+    },
+    Fault {
+        name: "mosaic at 512 dots leaves the main screen its own half-dot",
+        find: "wire [7:0]  m1 = (hi56 && mosaic_q[0]) ? {4'd0, col1s_q} : c1;",
+        replace: "wire [7:0]  m1 = c1;",
+        scripts: &["mode5_b"],
+    },
+    Fault {
+        name: "the sub screen of mode 5 is drawn from the main screen's half-dots",
+        find: "wire [39:0] numbers_s = !hi56 ? numbers",
+        replace: "wire [39:0] numbers_s = 1'b1 ? numbers",
+        scripts: &["mode5_a", "mode6_a"],
+    },
+    Fault {
+        name: "the sub screen of mode 5 is opaque where the main screen is",
+        find: "wire [4:0] opaque_s = !hi56 ? opaque",
+        replace: "wire [4:0] opaque_s = 1'b1 ? opaque",
+        scripts: &["mode5_a", "mode5_b", "mode6_a"],
+    },
+    Fault {
+        name: "$2133 bit 3 does nothing",
+        find: "thires_q   <= hi56 || pseudo_q;",
+        replace: "thires_q   <= hi56;",
+        scripts: &["pseudo_a"],
+    },
+    Fault {
+        name: "the main screen's pixel comes out before the sub screen's",
+        find: "pix_x     <= !thires_q ? {1'b0, tx_q} : {tx_q, tl_q[0]};",
+        replace: "pix_x     <= !thires_q ? {1'b0, tx_q} : {tx_q, !tl_q[0]};",
+        scripts: &["mode5_a"],
+    },
+    Fault {
+        name: "a sub screen dot is not clipped with the main dot on its left",
+        find: "wire [14:0] s_base  = (pclip_q && !s_first) ? 15'd0 : s_raw;",
+        replace: "wire [14:0] s_base  = s_raw;",
+        scripts: &["pseudo_a", "mode5_b", "pseudo_b"],
+    },
+    Fault {
+        name: "a sub screen dot takes no colour math",
+        find: "wire [14:0] s_mixed = (!pmath_q || s_first) ? s_base",
+        replace: "wire [14:0] s_mixed = 1'b1 ? s_base",
+        scripts: &["pseudo_a", "mode5_b"],
+    },
+    Fault {
+        name: "a line's first sub screen dot takes the math of the line before's last",
+        find: "wire        s_first = (tx_q == 8'd0);",
+        replace: "wire        s_first = 1'b0;",
+        scripts: &["pseudo_a", "mode5_b", "pseudo_b", "mode6_b"],
+    },
+    Fault {
+        name: "a sub screen dot always takes the fixed colour",
+        find: "wire [14:0] s_other = pfixed_q ? tfixed_q : pmainc_q;",
+        replace: "wire [14:0] s_other = tfixed_q;",
+        scripts: &["pseudo_a", "mode5_b", "pseudo_b"],
+    },
+    Fault {
+        name: "a sub screen dot is halved by its own dot's rule",
+        find: "blend(s_base[14:10], s_other[14:10], tsub_q, phalve_q)",
+        replace: "blend(s_base[14:10], s_other[14:10], tsub_q, halve_q)",
+        scripts: &["pseudo_a", "mode5_b", "pseudo_b", "mode6_b"],
+    },
+    Fault {
+        name: "a sub screen dot goes by the main dot over it, not the one on its left",
+        find: "            if (tl_q == 3'd4) begin\n                pmath_q  <= math_q;",
+        replace: "            if (tl_q == 3'd2) begin\n                pmath_q  <= math_q;",
+        scripts: &["pseudo_a", "mode5_b", "pseudo_b"],
+    },
+    Fault {
+        name: "$2133 bit 1 leaves sprites their full height",
+        find: "{1'b0, l_dims[1:0]} + (objil_q ? 3'd2 : 3'd3);",
+        replace: "{1'b0, l_dims[1:0]} + 3'd3;",
+        scripts: &["sprites_c"],
+    },
+    Fault {
+        name: "half-height sprites show the same rows in both fields",
+        find: "wire [5:0] f_line   = objil_q ? {f_row[4:0], field_q} : f_row[5:0];",
+        replace: "wire [5:0] f_line   = objil_q ? {f_row[4:0], 1'b0} : f_row[5:0];",
+        scripts: &["sprites_c", "mode5_b"],
+    },
+    Fault {
+        name: "mode 6 has no offset per tile",
+        find: "|| (mode == 3'd4) || (mode == 3'd6)) && !out_layer[1];",
+        replace: "|| (mode == 3'd4)) && !out_layer[1];",
+        scripts: &["mode6_a"],
+    },
+    Fault {
+        name: "mode 5's BG2 is read as sixteen colours",
+        find: "|| (mode == 3'd4) || (mode == 3'd5)) ? 2'd0 : 2'd1;",
+        replace: "|| (mode == 3'd4)) ? 2'd0 : 2'd1;",
+        scripts: &["mode5_a"],
+    },
+    Fault {
+        name: "the interlace pin is stuck low",
+        find: "assign interlace = interlace_q;",
+        replace: "assign interlace = 1'b0;",
+        scripts: &["raster"],
     },
 ];
 

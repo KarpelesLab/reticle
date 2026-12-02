@@ -11,17 +11,15 @@
 //   contract and `README.md` beside this file says what was checked
 //   against what.
 //
-//   NOT ALL OF IT IS HERE YET. What is: the raster counters and blanking
-//   flags, the whole register port with its three memories, the
-//   multiplier, the counter latches, the two open-bus latches, the
-//   backgrounds of modes 0 to 4 and 7 (offset-per-tile, 256 colours,
-//   direct colour, the mode 7 matrix and EXTBG), mosaic, sprites with
-//   their two limits and flags, the two windows, the main and sub
-//   screens and colour math. What is not: modes 5 and 6, which are the
-//   512-dot ones, pseudo-hi-res, and interlaced drawing (sprites
-//   included). In mode 5 or 6 the frame is sprites over the backdrop
-//   colour, `hires` stays low, and the registers of a function that is
-//   not here are not stored.
+//   What is here: the raster counters and blanking flags, the whole
+//   register port with its three memories, the multiplier, the counter
+//   latches, the two open-bus latches, the backgrounds of all eight
+//   modes (offset-per-tile, 256 colours, direct colour, the mode 7
+//   matrix and EXTBG, the 512-dot modes), mosaic, sprites with their two
+//   limits and flags, the two windows, the main and sub screens and
+//   colour math, pseudo-hi-res, and interlace as far as it changes what
+//   is drawn. What is not is listed at the end of this header; the
+//   largest is that $2134-6 do not show mode 7's products.
 //
 //   The raster. One dot per `dot_en`; `h` counts 0-339 and `v` 0-261
 //   (0-311 with PAL set). The counters start at 0, 0.
@@ -83,7 +81,8 @@
 //     clock 15       the front-most opaque layer of the main screen and
 //                    of the sub screen each name a colour
 //     clocks 16-19   CGRAM answers twice; colour math; master brightness
-//     clock 20       `pix_valid`
+//     clock 20       `pix_valid`; on a line of 512 dots this is the sub
+//                    screen's pixel and the main screen's follows at 21
 //
 //   Front to back [ANO], with H a tile whose priority bit is set and Sn
 //   a sprite pixel of priority n:
@@ -93,9 +92,10 @@
 //     mode 1     S3 1H 2H S2 1L 2L S1 3H S0 3L
 //                colour 16*pal + c (BG3: 4*pal + c)
 //                with $2105 bit 3, 3H goes to the front
-//     modes 2-4  S3 1H S2 2H S1 1L S0 2L
-//                BG1 of 16 colours in mode 2 and 256 in modes 3 and 4,
-//                where the colour is c alone; BG2 of 16, 16 and 4
+//     modes 2-6  S3 1H S2 2H S1 1L S0 2L
+//                BG1 of 16 colours, or 256 in modes 3 and 4, where the
+//                colour is c alone; BG2 of 16 colours in modes 2 and 3
+//                and 4 in modes 4 and 5; mode 6 has no BG2
 //     mode 7     S3 S2 2H S1 1 S0 2L
 //                BG1's colour is the byte; BG2 is there with EXTBG
 //                ($2133 bit 6) and is the same byte: its low seven bits
@@ -154,6 +154,44 @@
 //   block's first; a block that has begun is finished at the size it
 //   began with [FS]. In mode 7 BG2 goes down by BG1's bit and across by
 //   its own [ANO]. Sprites have none.
+//
+//   Lines of 512 dots [ANO "Backgrounds", "Rendering the Screen"; FS
+//   "SNES PPU Resolution"]. In modes 5 and 6, and in any other mode with
+//   pseudo-hi-res ($2133 bit 3), a dot is two pixels: **the sub
+//   screen's on the left and the main screen's on the right**. Then
+//   `hires` is high with `pix_valid`, `pix_valid` is high for two clocks
+//   running, and `pix_x` is 2x and then 2x + 1. A consumer that wants
+//   256 pixels takes those with `pix_x[0]` set and reads `pix_x[8:1]`;
+//   with `hires` low nothing is different from before.
+//
+//     - Modes 5 and 6. A tile is sixteen half-dots across — eight dots,
+//       two characters side by side — whatever its size bit says; the
+//       bit still makes it sixteen lines tall. Of each dot's two
+//       half-dots the left is the layer's pixel on the sub screen and
+//       the right its pixel on the main screen, so a plain picture wants
+//       the same layers on both. Scrolling is in whole dots. Under
+//       mosaic a layer shows its block's first *left* half-dot on both
+//       screens. Mode 6 is one layer with offset-per-tile as mode 2 has
+//       it, BG3's entries being eight dots across too.
+//     - The sub screen's pixel. Where the sub screen is empty it is
+//       CGRAM entry 0, not the fixed colour [FS]. What was done to the
+//       main screen's pixel *on its left* — the dot before's — is done
+//       to it [ANO]: made black if that was clipped; the fixed colour
+//       added or subtracted if it was there; that main pixel itself, as
+//       it was before its own math, added or subtracted where the sub
+//       screen was; halved if that was. The first of a line has nothing
+//       on its left and nothing done to it, which is this block's
+//       choice: [ANO] says it is unknown.
+//     - The main screen's pixel is what it would be on a line of 256.
+//
+//   Interlace ($2133 bit 0) adds a line to every other frame, puts
+//   `interlace` high, and changes what is drawn in two places only. In
+//   modes 5 and 6 a line is two half-lines and the frame shows one of
+//   each pair, the second when `field` is high: the layer is read at
+//   2 * line + field (at 2 * line under mosaic). With $2133 bit 1 a
+//   sprite is half as many lines tall and shows every other row of
+//   itself, likewise by `field`. `pix_y` is the line in every case; a
+//   consumer that wants 448 lines puts `field` under it.
 //
 //   Sprites [FS "SNES PPU Sprites", ANO "Sprites"]. 128 of them in OAM:
 //   x (nine bits, signed), y, a tile number that is a row and a column
@@ -234,7 +272,8 @@
 //                     direct colour
 //     $2131       w   subtract, halve, math per layer
 //     $2132       w   the fixed colour, a channel or more at a time
-//     $2133       w   EXTBG, overscan, interlace
+//     $2133       w   EXTBG, pseudo-hi-res, overscan, sprite
+//                     interlace, interlace
 //     $2134-6     r   signed product of $211B (16 bits) and the last
 //                     byte written to $211C
 //     $2137       r   strobe: latch the counters, if `wrio7` is high
@@ -262,7 +301,7 @@
 //   CGRAM are written at any time; a *read* of OAM on those lines may
 //   return a byte of the sprite being looked at instead.
 //
-// What it does not do, beyond what is not built yet
+// What it does not do
 //   - The fetch pipeline's delay, as above: a register written in the
 //     middle of a line takes effect at the next dot.
 //   - Offset per tile is read as [ANO]'s prose has it, by tiles. The
@@ -270,7 +309,17 @@
 //     right") rounds the screen position instead and differs from it
 //     when the layer's fine scroll is not zero.
 //   - $2134-6 are always A times the high byte of B. On the part they
-//     show the matrix products while mode 7 is drawn [FS].
+//     show the matrix products while mode 7 is drawn, and [FS] lists
+//     which product at which half-dot; but a read here is not placed
+//     within a dot, let alone a half-dot, so there is nothing to hang
+//     the list on.
+//   - Which field shows which half-lines, and which rows of a
+//     half-height sprite, is a reading: [ANO] says only that $213F bit 7
+//     "indicates" it.
+//   - [FS] says colour math does not work in modes 5 and 6; [ANO]
+//     describes it working on both halves of a dot, and that is what is
+//     here. [FS] also reports a glitch in the windows at 512 dots and
+//     does not say what it is.
 //   - The mosaic's lines are counted at dot 0 of each line and from
 //     line 1. [ANO] has the count restart when $2106 is written, and is
 //     not sure of it; [FS] does not know the dot.
@@ -331,13 +380,14 @@ module ppu5c77 #(
     output wire        vblank,
     output wire        field,
     output wire        dot_long,        // this dot lasts six master clocks
+    output wire        interlace,       // $2133 bit 0: `field` says which half-lines
 
     // To the frame buffer.
     output reg         pix_valid,
-    output wire [8:0]  pix_x,
+    output reg  [8:0]  pix_x,           // 0-255, or 0-511 with `hires`
     output wire [8:0]  pix_y,
     output reg  [14:0] pix_rgb,         // {blue, green, red}
-    output wire        hires            // 512 dots this line: never, yet
+    output wire        hires            // this pixel is one of 512: two to a dot
 );
     // ------------------------------------------------------------------
     // Registers a program writes.
@@ -357,6 +407,8 @@ module ppu5c77 #(
     reg [12:0] m7hofs_q;
     reg [12:0] m7vofs_q;
     reg        extbg_q;                 // $2133 bit 6
+    reg        pseudo_q;                // $2133 bit 3
+    reg        objil_q;                 // $2133 bit 1
     reg        direct_q;                // $2130 bit 0
     reg [27:0] bgsc_q;                  // per layer: base[4:0], size[1:0]
     reg [11:0] nba_q;                   // per layer: character base, 3 bits
@@ -414,7 +466,7 @@ module ppu5c77 #(
     assign vblank   = vblank_q;
     assign field    = field_q;
     assign dot_long = ((h_q == 9'd323) || (h_q == 9'd327)) && !short_line;
-    assign hires    = 1'b0;
+    assign interlace = interlace_q;
 
     // The dot that begins at this `dot_en` draws a pixel.
     wire pixel_dot = dot_en && (h_n >= 9'd22) && (h_n <= 9'd277)
@@ -538,6 +590,18 @@ module ppu5c77 #(
                 {3'd4, 4'd10}: slot_of = {1'b1, K_CHR, 2'd0, 2'd3};
                 {3'd4, 4'd11}: slot_of = {1'b1, K_CHR, 2'd1, 2'd0};
 
+                {3'd5, 4'd1}:  slot_of = {1'b1, K_MAP, 2'd0, 2'd0};
+                {3'd5, 4'd2}:  slot_of = {1'b1, K_MAP, 2'd1, 2'd0};
+                {3'd5, 4'd4}:  slot_of = {1'b1, K_CHR, 2'd0, 2'd0};
+                {3'd5, 4'd5}:  slot_of = {1'b1, K_CHR, 2'd0, 2'd1};
+                {3'd5, 4'd6}:  slot_of = {1'b1, K_CHR, 2'd1, 2'd0};
+
+                {3'd6, 4'd1}:  slot_of = {1'b1, K_OPTH, 2'd0, 2'd0};
+                {3'd6, 4'd2}:  slot_of = {1'b1, K_OPTV, 2'd0, 2'd0};
+                {3'd6, 4'd5}:  slot_of = {1'b1, K_MAP, 2'd0, 2'd0};
+                {3'd6, 4'd8}:  slot_of = {1'b1, K_CHR, 2'd0, 2'd0};
+                {3'd6, 4'd9}:  slot_of = {1'b1, K_CHR, 2'd0, 2'd1};
+
                 {3'd7, 4'd6}:  slot_of = {1'b1, K_M7MAP, 2'd0, 2'd0};
                 {3'd7, 4'd9}:  slot_of = {1'b1, K_M7CHR, 2'd0, 2'd0};
                 default: ;
@@ -555,7 +619,7 @@ module ppu5c77 #(
                 depth_of = (mode == 3'd0) ? 2'd0
                          : ((mode == 3'd3) || (mode == 3'd4)) ? 2'd3 : 2'd1;
             else if (layer == 2'd1)
-                depth_of = ((mode == 3'd0) || (mode == 3'd4)) ? 2'd0 : 2'd1;
+                depth_of = ((mode == 3'd0) || (mode == 3'd4) || (mode == 3'd5)) ? 2'd0 : 2'd1;
         end
     endfunction
 
@@ -578,6 +642,8 @@ module ppu5c77 #(
 
     reg [63:0] map_q;                   // per layer: the map entry
     reg [7:0]  col1_q;
+    reg [3:0]  col1s_q;                 // modes 5 and 6: the left half-dot's
+    reg [1:0]  col2s_q;
     reg [3:0]  col2_q;
     reg [1:0]  col3_q;
     reg [1:0]  col4_q;
@@ -594,7 +660,11 @@ module ppu5c77 #(
     wire [9:0]  o_hofs  = hofs_q[11 * out_layer +: 10];
     wire [9:0]  o_vofs  = vofs_q[10 * out_layer +: 10];
     wire [8:0]  o_sum   = {1'b0, x_q} + {6'd0, o_hofs[2:0]};  // [8:3]: the tile across
-    wire        o_uses  = ((mode == 3'd2) || (mode == 3'd4)) && !out_layer[1];
+    // Modes 5 and 6: a tile is sixteen half-dots across, which is eight
+    // dots and two characters, whatever its size bit says; the bit still
+    // makes it sixteen lines tall.
+    wire        hi56    = (mode == 3'd5) || (mode == 3'd6);
+    wire        o_uses  = ((mode == 3'd2) || (mode == 3'd4) || (mode == 3'd6)) && !out_layer[1];
     wire [7:0]  o_oh    = opth_q[8 * out_layer[0] +: 8];
     wire [10:0] o_ov    = optv_q[11 * out_layer[0] +: 11];
     wire [6:0]  o_coarse = (o_uses && o_oh[7]) ? o_oh[6:0] : o_hofs[9:3];
@@ -602,7 +672,11 @@ module ppu5c77 #(
     // Vertical mosaic: every line of a block is its first line.
     wire [8:0]  o_line  = v_q - {5'd0, mosaic_q[out_layer] ? mosv_q : 4'd0};
     wire [9:0]  bg_px   = {1'b0, o_sum} + {o_coarse, 3'b000};
-    wire [9:0]  bg_py   = {1'b0, o_line} + o_down;
+    // With interlace those two modes count half-lines, the field saying
+    // which of a pair -- the first of the pair under mosaic.
+    wire [9:0]  o_line2 = (hi56 && interlace_q) ? {o_line, field_q && !mosaic_q[out_layer]}
+                                                : {1'b0, o_line};
+    wire [9:0]  bg_py   = o_line2 + o_down;
 
     wire [5:0]  o_before = o_sum[8:3] - 6'd1;
     wire [9:0]  opt_px   = {1'b0, o_before, 3'b000} + {hofs_q[31:25], 3'b000};
@@ -616,7 +690,7 @@ module ppu5c77 #(
 
     wire [9:0] o_px = o_opt ? opt_px : bg_px;
     wire [9:0] o_py = o_opt ? opt_py : bg_py;
-    wire [5:0] o_tx = o_big ? o_px[9:4] : o_px[8:3];
+    wire [5:0] o_tx = (o_big && !hi56) ? o_px[9:4] : o_px[8:3];
     wire [5:0] o_ty = o_big ? o_py[9:4] : o_py[8:3];
     // Which of the map's screens: one, two side by side, two stacked, four.
     wire [1:0] o_screen = (o_sc[0] && o_sc[1]) ? {o_ty[5], o_tx[5]}
@@ -628,7 +702,11 @@ module ppu5c77 #(
 
     // A 16 x 16 tile is characters N, N+1, N+16, N+17; a flip turns the
     // whole of it.
-    wire       o_right = o_big && (o_px[3] ^ o_map[14]);
+    // Which character across. Bit 3 of the layer's position is spelled
+    // out and not taken from `o_px`: it need not wait for the adders
+    // that only a map fetch needs.
+    wire       o_bit3  = o_sum[3] ^ o_coarse[0];
+    wire       o_right = hi56 ? (o_sum[2] ^ o_map[14]) : (o_big && (o_bit3 ^ o_map[14]));
     wire       o_lower = o_big && (o_py[3] ^ o_map[15]);
     wire [9:0] o_char  = o_map[9:0] + {5'd0, o_lower, 3'd0, o_right};
     wire [2:0] o_row   = o_py[2:0] ^ {3{o_map[15]}};
@@ -643,7 +721,14 @@ module ppu5c77 #(
     wire [15:0] i_map  = map_q[16 * in_layer +: 16];
     wire [2:0]  i_px   = x_q[2:0] + i_hofs[2:0];
     wire [2:0]  i_bit  = i_px ^ {3{!i_map[14]}};
-    wire [1:0]  i_two  = {vq_hi[i_bit], vq_lo[i_bit]};
+    // Modes 5 and 6: the dot's two half-dots are two bits of the row,
+    // the left one the sub screen's and the right one the main screen's.
+    wire [1:0]  i_pair  = i_px[1:0] ^ {2{!i_map[14]}};
+    wire [2:0]  i_left  = {i_pair, !i_map[14]};
+    wire [2:0]  i_right = {i_pair, i_map[14]};
+    wire [2:0]  i_main  = hi56 ? i_right : i_bit;
+    wire [1:0]  i_two   = {vq_hi[i_main], vq_lo[i_main]};
+    wire [1:0]  i_two_s = {vq_hi[i_left], vq_lo[i_left]};
     // A BG3 entry applies to this layer's tile unless the tile is the
     // first across, and if its bit for the layer is set.
     wire [8:0]  i_sum  = {1'b0, x_q} + {6'd0, i_hofs[2:0]};
@@ -846,10 +931,10 @@ module ppu5c77 #(
     wire [3:0] l_dims  = obj_dims(obsel_q[7:5], oam_hi_q[{look_idx_q[1:0], 1'b1}]);
     wire       l_x8    = oam_hi_q[{look_idx_q[1:0], 1'b0}];
     wire [7:0] l_row   = v_q[7:0] - oam_lo_q[15:8];
-    wire       l_rows  = (l_dims[1:0] == 2'd0) ? (l_row[7:3] == 5'd0)
-                       : (l_dims[1:0] == 2'd1) ? (l_row[7:4] == 4'd0)
-                       : (l_dims[1:0] == 2'd2) ? (l_row[7:5] == 3'd0)
-                       :                         (l_row[7:6] == 2'd0);
+    // With $2133 bit 1 a sprite is half as many lines tall.
+    wire [2:0] l_tall  = {1'b0, l_dims[1:0]} + (objil_q ? 3'd2 : 3'd3);
+    wire [7:0] l_past  = l_row >> l_tall;
+    wire       l_rows  = (l_past == 8'd0);
     wire [8:0] l_right = {1'b0, oam_lo_q[7:0]} + (9'd8 << l_dims[3:2]);
     wire       l_gone  = l_x8 && (oam_lo_q[7:0] != 8'd0) && (l_right <= 9'd256);
     wire       l_keep  = (look_q == 2'd2) && l_rows && !l_gone;
@@ -872,7 +957,9 @@ module ppu5c77 #(
 
     wire [7:0] f_row    = v_q[7:0] - f_y_q;
     wire [5:0] f_turn   = {f_wl_q == 2'd3, f_wl_q[1], f_wl_q != 2'd0, 3'b111};
-    wire [5:0] f_rr     = f_row[5:0] ^ (f_attr_q[7] ? f_turn : 6'd0);
+    // ... and shows every other row of itself, by the field.
+    wire [5:0] f_line   = objil_q ? {f_row[4:0], field_q} : f_row[5:0];
+    wire [5:0] f_rr     = f_line ^ (f_attr_q[7] ? f_turn : 6'd0);
     wire [2:0] f_across = f_t_q[2:0] ^ (f_attr_q[6] ? (f_ntiles[2:0] - 3'd1) : 3'd0);
     wire [3:0] f_ccol   = f_tile_q[3:0] + {1'b0, f_across};
     wire [3:0] f_crow   = f_tile_q[7:4] + {1'b0, f_rr[5:3]};
@@ -1034,23 +1121,29 @@ module ppu5c77 #(
     wire one   = (mode == 3'd1);
     wire seven = (mode == 3'd7);
     wire wide1 = (mode == 3'd3) || (mode == 3'd4) || seven;     // BG1 of 256 colours
-    wire has1  = (mode != 3'd5) && (mode != 3'd6);
-    wire has2  = has1 && (!seven || extbg_q);
+    wire has2  = (mode != 3'd6) && (!seven || extbg_q);
     wire has3  = four || one;
     wire has4  = four;
 
     wire [7:0] c1 = four ? {6'd0, col1_q[1:0]} : wide1 ? col1_q : {4'd0, col1_q[3:0]};
-    wire [3:0] c2 = (four || (mode == 3'd4)) ? {2'b00, col2_q[1:0]} : col2_q;
+    wire       few2 = four || (mode == 3'd4) || (mode == 3'd5);     // BG2 of four colours
+    wire [3:0] c2 = few2 ? {2'b00, col2_q[1:0]} : col2_q;
 
     // In mode 7 there is no map entry: BG1 is the byte, and BG2 the same
     // byte with its top bit for a priority.
-    wire [11:0] fresh1 = seven ? {4'd0, col1_q} : {map_q[13:10], c1};
-    wire [10:0] fresh2 = seven ? {col1_q[7], 3'd0, col1_q[6:0]} : {map_q[29:26], 3'd0, c2};
+    // In modes 5 and 6 a layer under mosaic shows its left half-dot on
+    // the main screen too [ANO $2106].
+    wire [7:0]  m1 = (hi56 && mosaic_q[0]) ? {4'd0, col1s_q} : c1;
+    wire [3:0]  m2 = (hi56 && mosaic_q[1]) ? {2'b00, col2s_q} : c2;
+    wire [11:0] fresh1 = seven ? {4'd0, col1_q} : {map_q[13:10], m1};
+    wire [10:0] fresh2 = seven ? {col1_q[7], 3'd0, col1_q[6:0]} : {map_q[29:26], 3'd0, m2};
     wire [5:0]  fresh3 = {map_q[45:42], col3_q};
     wire [5:0]  fresh4 = {map_q[61:58], col4_q};
 
     reg [11:0] lp1_q;
     reg [10:0] lp2_q;
+    reg [3:0]  lp1s_q;                  // modes 5 and 6: the sub screen's colours
+    reg [1:0]  lp2s_q;
     reg [5:0]  lp3_q;
     reg [5:0]  lp4_q;
     reg [8:0]  lpo_q;                   // the sprite pixel
@@ -1064,9 +1157,11 @@ module ppu5c77 #(
                          has4 && (lp4_q[1:0] != 2'd0),
                          has3 && (lp3_q[1:0] != 2'd0),
                          has2 && (lp2_q[6:0] != 7'd0),
-                         has1 && (lp1_q[7:0] != 8'd0)};
+                         lp1_q[7:0] != 8'd0};
+    wire [4:0] opaque_s = !hi56 ? opaque
+                        : {opaque[4:2], has2 && (lp2s_q != 2'd0), lp1s_q != 4'd0};
     wire [4:0] main_on = opaque & tm_q & ~(tmw_q & inside_q[4:0]);
-    wire [4:0] sub_on  = opaque & ts_q & ~(tsw_q & inside_q[4:0]);
+    wire [4:0] sub_on  = opaque_s & ts_q & ~(tsw_q & inside_q[4:0]);
 
     wire [3:0] tile_pri = {lp4_q[5], lp3_q[5], lp2_q[10], lp1_q[11]};
     wire [1:0] obj_pri  = lpo_q[8:7];
@@ -1126,7 +1221,7 @@ module ppu5c77 #(
                   :         {1'b0, lp1_q[10:8], lp1_q[3:0]};
     wire [7:0] n2 = four ? {3'b001, lp2_q[9:7], lp2_q[1:0]}
                   : seven ? {1'b0, lp2_q[6:0]}
-                  : (mode == 3'd4) ? {3'b000, lp2_q[9:7], lp2_q[1:0]}
+                  : few2  ? {3'b000, lp2_q[9:7], lp2_q[1:0]}
                   :         {1'b0, lp2_q[9:7], lp2_q[3:0]};
     wire [7:0] n3 = four ? {3'b010, lp3_q[4:2], lp3_q[1:0]}
                   : {3'b000, lp3_q[4:2], lp3_q[1:0]};
@@ -1149,6 +1244,8 @@ module ppu5c77 #(
     endfunction
 
     wire [39:0] numbers = {n5, n4, n3, n2, n1};
+    wire [39:0] numbers_s = !hi56 ? numbers
+                          : {n5, n4, n3, {3'b000, lp2_q[9:7], lp2s_q}, {1'b0, lp1_q[10:8], lp1s_q}};
 
     // Direct colour: a 256-colour BG1 pixel is BBGGGRRR and its tile's
     // palette bits are one more bit of each, to BBb00 GGGg0 RRRr0.
@@ -1197,9 +1294,18 @@ module ppu5c77 #(
     reg [7:0]  ty_q;
     reg [14:0] mainc_q;
     reg [14:0] mix_q;
+    reg        thires_q;                // the dot is two pixels
+    reg [14:0] smix_q;                  // the sub screen's
+    // What was done to the main pixel of the dot before, for the sub
+    // screen's half of this one.
+    reg        pmath_q;
+    reg        pclip_q;
+    reg        pfixed_q;
+    reg        phalve_q;
+    reg [14:0] pmainc_q;
 
-    assign pix_x = {1'b0, tx_q};
     assign pix_y = {1'b0, ty_q};
+    assign hires = thires_q;
 
     function [4:0] blend;
         input [4:0] a;
@@ -1223,6 +1329,24 @@ module ppu5c77 #(
                       : {blend(mainc_q[14:10], other[14:10], tsub_q, halve_q),
                          blend(mainc_q[9:5],   other[9:5],   tsub_q, halve_q),
                          blend(mainc_q[4:0],   other[4:0],   tsub_q, halve_q)};
+
+    // The sub screen's half-dot on a line of 512 [ANO "Rendering the
+    // Screen"]: what was done to the main pixel on its left is done to
+    // it — clipped if that was; the fixed colour added if it was added
+    // there; that main pixel itself added where the sub screen was. The
+    // first of a line has nothing on its left and nothing done to it.
+    // An empty sub screen shows CGRAM 0 here [FS], which is what its
+    // colour number already reads.
+    wire        s_first = (tx_q == 8'd0);
+    wire [14:0] s_raw   = dsub_q ? direct : cg_q;
+    wire [14:0] s_base  = (pclip_q && !s_first) ? 15'd0 : s_raw;
+    wire [14:0] s_other = pfixed_q ? tfixed_q : pmainc_q;
+    wire [14:0] s_mixed = (!pmath_q || s_first) ? s_base
+                        : {blend(s_base[14:10], s_other[14:10], tsub_q, phalve_q),
+                           blend(s_base[9:5],   s_other[9:5],   tsub_q, phalve_q),
+                           blend(s_base[4:0],   s_other[4:0],   tsub_q, phalve_q)};
+    wire        t_sub   = thires_q && (tl_q == 3'd4);       // emitting the sub pixel
+    wire [14:0] t_show  = t_sub ? smix_q : mix_q;
 
     // Master brightness: (N + 1) / 16 of each channel, and nothing at 0.
     function [4:0] dim;
@@ -1261,6 +1385,20 @@ module ppu5c77 #(
             m7hofs_q     <= 13'd0;
             m7vofs_q     <= 13'd0;
             extbg_q      <= 1'b0;
+            pseudo_q     <= 1'b0;
+            objil_q      <= 1'b0;
+            col1s_q      <= 4'd0;
+            col2s_q      <= 2'd0;
+            lp1s_q       <= 4'd0;
+            lp2s_q       <= 2'd0;
+            thires_q     <= 1'b0;
+            smix_q       <= 15'd0;
+            pmath_q      <= 1'b0;
+            pclip_q      <= 1'b0;
+            pfixed_q     <= 1'b0;
+            phalve_q     <= 1'b0;
+            pmainc_q     <= 15'd0;
+            pix_x        <= 9'd0;
             direct_q     <= 1'b0;
             out_slot     <= 8'd0;
             in_slot      <= 8'd0;
@@ -1551,8 +1689,14 @@ module ppu5c77 #(
                     K_MAP: map_q[16 * in_layer +: 16] <= vq_word;
                     K_CHR: begin
                         case (in_layer)
-                            2'd0:    col1_q[{in_pair, 1'b0} +: 2] <= i_two;
-                            2'd1:    col2_q[{in_pair[0], 1'b0} +: 2] <= i_two;
+                            2'd0: begin
+                                col1_q[{in_pair, 1'b0} +: 2]     <= i_two;
+                                col1s_q[{in_pair[0], 1'b0} +: 2] <= i_two_s;
+                            end
+                            2'd1: begin
+                                col2_q[{in_pair[0], 1'b0} +: 2] <= i_two;
+                                col2s_q                         <= i_two_s;
+                            end
                             2'd2:    col3_q <= i_two;
                             default: col4_q <= i_two;
                         endcase
@@ -1572,6 +1716,8 @@ module ppu5c77 #(
             if (st_q == 4'd14) begin
                 lp1_q    <= (mosaic_q[0] && mos_keep) ? lp1_q : fresh1;
                 lp2_q    <= (mosaic_q[1] && mos_keep) ? lp2_q : fresh2;
+                lp1s_q   <= (mosaic_q[0] && mos_keep) ? lp1s_q : col1s_q;
+                lp2s_q   <= (mosaic_q[1] && mos_keep) ? lp2s_q : col2s_q;
                 lp3_q    <= (mosaic_q[2] && mos_keep) ? lp3_q : fresh3;
                 lp4_q    <= (mosaic_q[3] && mos_keep) ? lp4_q : fresh4;
                 lpo_q    <= obj_q;
@@ -1580,7 +1726,7 @@ module ppu5c77 #(
 
             if (st_q == 4'd15) begin
                 cgidx_q    <= number_of(front_main, numbers);
-                subidx_q   <= number_of(front_sub, numbers);
+                subidx_q   <= number_of(front_sub, numbers_s);
                 math_q     <= m_math;
                 halve_q    <= m_halve;
                 clip_q     <= m_black;
@@ -1593,8 +1739,9 @@ module ppu5c77 #(
                 tblack_q   <= black_q;
                 tx_q       <= x_q;
                 ty_q       <= y_q;
+                thires_q   <= hi56 || pseudo_q;
                 tl_q       <= 3'd1;
-            end else if (tl_q == 3'd4) begin
+            end else if ((tl_q == 3'd5) || ((tl_q == 3'd4) && !thires_q)) begin
                 tl_q <= 3'd0;
             end else if (tl_q != 3'd0) begin
                 tl_q <= tl_q + 3'd1;
@@ -1602,13 +1749,25 @@ module ppu5c77 #(
 
             if (tl_q == 3'd2)
                 mainc_q <= clip_q ? 15'd0 : dmain_q ? direct : cg_q;
-            if (tl_q == 3'd3)
-                mix_q <= mixed;
-            if (tl_q == 3'd4) begin
+            if (tl_q == 3'd3) begin
+                mix_q  <= mixed;
+                smix_q <= s_mixed;
+            end
+            // One pixel a dot; or on a line of 512 two, the sub screen's
+            // and then the main screen's.
+            if ((tl_q == 3'd4) || (tl_q == 3'd5)) begin
                 pix_valid <= 1'b1;
+                pix_x     <= !thires_q ? {1'b0, tx_q} : {tx_q, tl_q[0]};
                 pix_rgb   <= tblack_q ? 15'd0
-                           : {dim(mix_q[14:10], tbright_q), dim(mix_q[9:5], tbright_q),
-                              dim(mix_q[4:0], tbright_q)};
+                           : {dim(t_show[14:10], tbright_q), dim(t_show[9:5], tbright_q),
+                              dim(t_show[4:0], tbright_q)};
+            end
+            if (tl_q == 3'd4) begin
+                pmath_q  <= math_q;
+                pclip_q  <= clip_q;
+                pfixed_q <= usefixed_q;
+                phalve_q <= halve_q;
+                pmainc_q <= mainc_q;
             end
 
             // -- writes ------------------------------------------------
@@ -1743,6 +1902,8 @@ module ppu5c77 #(
                     end
                     6'h33: begin
                         extbg_q     <= b_din[6];
+                        pseudo_q    <= b_din[3];
+                        objil_q     <= b_din[1];
                         overscan_q  <= b_din[2];
                         interlace_q <= b_din[0];
                     end
