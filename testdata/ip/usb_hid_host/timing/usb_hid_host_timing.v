@@ -29,6 +29,8 @@ module usb_hid_host_timing (
     wire        btn_a, btn_b, btn_x, btn_y, btn_l, btn_r;
     wire        btn_start, btn_select;
     wire [15:0] btn;
+    wire [7:0]  stick_lx, stick_ly, stick_rx, stick_ry;
+    wire        stick_l_valid, stick_r_valid;
     wire [63:0] report;
     wire [6:0]  report_len;
     wire        report_strobe;
@@ -63,6 +65,12 @@ module usb_hid_host_timing (
         .btn_start     (btn_start),
         .btn_select    (btn_select),
         .btn           (btn),
+        .stick_lx      (stick_lx),
+        .stick_ly      (stick_ly),
+        .stick_l_valid (stick_l_valid),
+        .stick_rx      (stick_rx),
+        .stick_ry      (stick_ry),
+        .stick_r_valid (stick_r_valid),
         .report        (report),
         .report_len    (report_len),
         .report_strobe (report_strobe),
@@ -81,9 +89,11 @@ module usb_hid_host_timing (
         .fail_status   (fail_status)
     );
 
-    reg [136:0] out_q;
+    reg [170:0] out_q;
     always @(posedge clk) begin
-        out_q <= {ulpi_data_o, ulpi_data_oe, ulpi_stp, ulpi_rst_n,
+        out_q <= {stick_lx, stick_ly, stick_rx, stick_ry,
+                  stick_l_valid, stick_r_valid,
+                  ulpi_data_o, ulpi_data_oe, ulpi_stp, ulpi_rst_n,
                   connected, btn_up, btn_down, btn_left, btn_right,
                   btn_a, btn_b, btn_x, btn_y, btn_l, btn_r,
                   btn_start, btn_select, btn, report, report_len,

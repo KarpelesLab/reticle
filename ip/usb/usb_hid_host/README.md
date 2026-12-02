@@ -120,9 +120,9 @@ and this is a few hundred lookup tables' worth of counting.
 **What (a) needs to be, and no more.** A report is its Input fields in the
 order they were declared, packed with no gaps (§8.4), so the position of a
 field is the sum of the sizes of the fields before it. A console wants
-three kinds of field: buttons, X and Y, and a hat switch. Finding them is
-keeping a running bit position and looking at each Input item as it goes
-past, and that is `usb_hid_report`.
+four kinds of field: buttons, the axes of its sticks, a hat switch, and
+the D-pad usages. Finding them is keeping a running bit position and
+looking at each Input item as it goes past, and that is `usb_hid_report`.
 
 **The two parts of (b) that are here anyway.** `report` is the last report
 whole, with `report_len` and `report_strobe`, for a board that wants
@@ -146,12 +146,13 @@ is, and `btn` is all sixteen for a board that would rather decide.
 
 `usb_hid_report`'s header is the full statement. In short, it reads:
 
-- **Global items**: Usage Page, Report Size, Report Count, Report ID, and
-  as much of Logical Minimum and Maximum as tells a signed axis from an
-  unsigned one and a four-way hat from an eight-way one. **Push and Pop**,
-  one level deep (§6.2.2.7).
-- **Local items**: Usage, by order — the n-th Usage before an Input item
-  names the n-th field of it (§6.2.2.8).
+- **Global items**: Usage Page, Report Size, Report Count, Report ID, the
+  sign of Logical Minimum and the number of bits Logical Maximum needs.
+  **Push and Pop**, one level deep (§6.2.2.7).
+- **Local items**: Usage, by order — the n-th usage before an Input item
+  names the n-th field of it (§6.2.2.8) — and **Usage Minimum with Usage
+  Maximum**, which names one usage for every code of the range and takes
+  as many places in that order.
 - **Main items**: Input, including its Constant bit, which is how padding
   is told from buttons (§6.2.2.5). Output, Feature and the collections are
   stepped over, which is right for an Input report.
@@ -159,21 +160,65 @@ is, and `btn` is all sixteen for a board that would rather decide.
 
 And it keeps the first of each of: a run of one-bit Button-page fields, up
 to sixteen, with a second run that begins where the first ended joined to
-it; X (`30h`) and Y (`31h`) of the Generic Desktop page (HUT §4.2); the hat
-switch (`39h`, HUT §4.3).
+it; the six axes X, Y, Z, Rx, Ry and Rz (`30h` to `35h`) of the Generic
+Desktop page (HUT §4.2); the hat switch (`39h`, HUT §4.3); and the four
+D-pad usages, up, down, right and left (`90h` to `93h`, HUT §4.7).
 
-**Directions come from both places a controller puts them**, ORed. An axis
-is a direction when it is in the outer quarter of its range, which a D-pad
-reported as an axis always is. "Report values should increase as controls
-are moved from left to right (X), from far to near (Y)" (HID 1.11 §5.9,
-quoted), so the low end of Y is up. A hat counts clockwise from north and a
-value outside its range is the null state (§5.10).
+**Directions come from all three places a controller puts them**, ORed.
+The left stick is a direction when it is in the outer quarter of its
+range, which a D-pad reported as an axis always is. "Report values should
+increase as controls are moved from left to right (X), from far to near
+(Y)" (HID 1.11 §5.9, quoted), so the low end of Y is up. A hat counts
+clockwise from north and a value outside its range is the null state
+(§5.10). A D-pad usage is a bit.
+
+### The sticks
+
+`stick_lx`, `stick_ly`, `stick_rx` and `stick_ry` are eight signed bits
+each, zero in the middle, -128 at the low end of the axis's range and 127
+at the high, with `stick_l_valid` and `stick_r_valid` saying the
+descriptor had both axes of that stick. They are what an N64's stick
+wants. Three things about them are choices and not readings:
+
+- **Normalising does not divide.** The exact value is the field less
+  Logical Minimum over the width of the range. What comes out here is the
+  **top eight bits of the range**, where the range is as many bits as
+  Logical Maximum needs, one more if Logical Minimum is negative, and never
+  more than the field has. That is exact when the range is a whole number
+  of bits — 0 to 255, -127 to 127, 0 to 1023 whether the field is ten bits
+  or sixteen, 0 to 65535, -32768 to 32767 — and for a range that is not,
+  0 to 100 say, the value is scaled as if the range ran to 127 and never
+  reaches the top. A divider would be exact for those and was not built:
+  LOW that no pad needs it, since no pad's descriptor has been read here.
+- **The right stick is Z and Rz when the descriptor has both, and Rx and Ry
+  otherwise.** The usage tables call these six a translation or a rotation
+  about an axis and say nothing about sticks (HUT §4.2). The rule is from
+  what pads are said to send: one with all six uses Z and Rz for the stick
+  and the other pair for its triggers. MEDIUM, and a pad that does it the
+  other way round has its triggers read as a stick.
+- **Y is the report's sign**: pushed away is negative. A console that
+  counts the other way negates it.
+
+A Logical Maximum of 255 written in one byte, `25 FF`, is by the letter of
+§6.2.2.7 the signed value -1. Descriptors say it and mean 255, and it is
+read as eight bits.
+
+> CHECKED: `two_sticks_come_out_as_signed_numbers` has all six axes with
+> the one-byte 255, and holds each of the four stick outputs to eight
+> values with the triggers moving beside them.
+> `usage_ranges_wide_axes_and_the_dpad_usages_are_read` has 0 to 1023 in
+> sixteen-bit fields, signed sixteen-bit axes, every axis named by a usage
+> range, a right stick on Rx and Ry, and the D-pad usages. The expected
+> numbers in both are arithmetic on the descriptor, written by the author
+> of the block.
 
 **Not read**, and each is a controller that will not work, or not fully:
 
-- X and Y declared by **Usage Minimum and Maximum** rather than by two
-  Usage items;
-- a D-pad on the four **D-pad usages** `90h` to `93h` (HUT §4.7);
+- an axis whose range is **not a whole number of bits**, which is read but
+  scaled short, as above;
+- a D-pad usage in a field **wider than one bit**;
+- a usage written in **four bytes** with its page inside it, and a field
+  past the **eighth** of one Input item;
 - buttons declared as an **array**, or wider than one bit, or one Usage at
   a time across several items that are not adjacent;
 - a **second level of Push**;
@@ -181,8 +226,9 @@ value outside its range is the null state (§5.10).
   another;
 - anything past the first `REPORT_BYTES` bytes of the report, which is 8
   by default and may be 16 or 32;
-- a second stick, triggers, a second hat, anything on a vendor page. The
-  raw report has them.
+- triggers, a second hat, anything on a vendor page or on the simulation
+  controls page, where some pads put their triggers. The raw report has
+  them.
 
 > CHECKED, for what is read:
 > `the_specifications_own_joystick_is_read_where_its_table_says` is HID
@@ -553,9 +599,10 @@ usb_hid_host #(
 
 For a NES: `btn_a`, `btn_b`, `btn_select`, `btn_start` and the four
 directions are the eight bits its shift register loads. For a SNES, all
-twelve. An N64's stick wants the axis itself, which is in `report` at the
-position the descriptor gave — and that position is inside this block and
-not on a port, which is the first thing a design for one would need added.
+twelve. For an N64, `stick_lx` and `stick_ly` are its stick, with Y
+negated — the N64 counts up as positive — and scaled to the smaller range
+its own stick reaches; the four C buttons are a design's choice between
+the right stick's quarters and four of `btn`.
 
 ---
 

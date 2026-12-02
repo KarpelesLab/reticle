@@ -52,6 +52,8 @@
 //! | `a_gamepad_is_found_and_its_buttons_arrive_on_the_wires` | enumeration, SET_IDLE and no SET_PROTOCOL, the report descriptor read, one IN per `bInterval` frames with the right token bytes, each of twelve buttons and four directions on its own wire, the raw report, release | a pad whose descriptor uses anything `usb_hid_report` leaves out; whether the default `MAP_*` matches any real pad |
 //! | `the_specifications_own_joystick_is_read_where_its_table_says` | Push and Pop, signed axes, a four-way hat, two runs of buttons joined: HID 1.11 Appendix D.1's table | a wrong encoding of the words into bytes, if the parser is wrong the same way |
 //! | `a_report_id_moves_every_field_and_other_reports_are_ignored` | fields counted from bit 8, a report with another ID changing nothing | a descriptor that returns to an earlier ID |
+//! | `two_sticks_come_out_as_signed_numbers` | X, Y, Z and Rz as -128 to 127 at eight values each, a one-byte Logical Maximum of 255 read as 255, Rx and Ry left alone as triggers, the sticks at rest and not valid after an unplug | whether real pads put the right stick where this rule says; a range that is not a whole number of bits |
+//! | `usage_ranges_wide_axes_and_the_dpad_usages_are_read` | axes named by Usage Minimum and Maximum, 0 to 1023 in a sixteen-bit field, signed sixteen-bit axes, the right stick on Rx and Ry, the D-pad usages 90h to 93h, `REPORT_BYTES = 16` | a D-pad usage wider than a bit; a usage index past seven |
 //! | `a_low_speed_boot_keyboard_is_read_as_a_controller` | `46h` written, keep-alives and no SOF token, SET_PROTOCOL(0), key codes to wires, the modifier byte, ErrorRollOver ignored | anything about a real transceiver's keep-alive; a keyboard that ignores SET_PROTOCOL |
 //! | `naks_are_waited_out` | NAKs in a data stage and on the endpoint leave the device connected, and a held button stays held | a device that NAKs for longer than `NAK_CYCLES` |
 //! | `a_stalled_endpoint_is_cleared_and_polling_goes_on` | CLEAR_FEATURE(ENDPOINT_HALT) with the endpoint's address, the toggle back at DATA0, a STALLed SET_IDLE taken as an answer | an endpoint that halts again at once (it is cleared for ever) |
@@ -1073,6 +1075,108 @@ fn gamepad() -> Dev {
     hid_device(pad_report_descriptor(None), 8, 2)
 }
 
+/// A pad with two sticks and two triggers, in the arrangement pads with
+/// all six axes are said to use: X and Y, then Z and Rz for the right
+/// stick, a hat and twelve buttons, and Rx and Ry for the triggers. Eight
+/// bytes:
+///
+/// ```text
+/// byte 0, 1   X, Y            0 to 255
+/// byte 2, 3   Z, Rz           0 to 255
+/// byte 4      the hat in the low four bits, buttons 1 to 4 above it
+/// byte 5      buttons 5 to 12
+/// byte 6, 7   Rx, Ry          0 to 255, the triggers
+/// ```
+///
+/// The four stick axes are named one Usage at a time. Their Logical
+/// Maximum is written `25 FF`, one byte, which by the letter of HID 1.11
+/// §6.2.2.7 is -1 and is what a descriptor that means 255 often says.
+fn two_stick_report_descriptor() -> Vec<u8> {
+    vec![
+        0x05, 0x01, // Usage Page (Generic Desktop)
+        0x09, 0x05, // Usage (Game Pad)
+        0xA1, 0x01, // Collection (Application)
+        0x15, 0x00, //   Logical Minimum (0)
+        0x25, 0xFF, //   Logical Maximum (255, written in one byte)
+        0x75, 0x08, //   Report Size (8)
+        0x95, 0x04, //   Report Count (4)
+        0x09, 0x30, //   Usage (X)
+        0x09, 0x31, //   Usage (Y)
+        0x09, 0x32, //   Usage (Z)
+        0x09, 0x35, //   Usage (Rz)
+        0x81, 0x02, //   Input (Data, Variable, Absolute)
+        0x09, 0x39, //   Usage (Hat Switch)
+        0x15, 0x00, //   Logical Minimum (0)
+        0x25, 0x07, //   Logical Maximum (7)
+        0x75, 0x04, //   Report Size (4)
+        0x95, 0x01, //   Report Count (1)
+        0x81, 0x42, //   Input (Data, Variable, Absolute, Null State)
+        0x05, 0x09, //   Usage Page (Button)
+        0x19, 0x01, //   Usage Minimum (Button 1)
+        0x29, 0x0C, //   Usage Maximum (Button 12)
+        0x25, 0x01, //   Logical Maximum (1)
+        0x75, 0x01, //   Report Size (1)
+        0x95, 0x0C, //   Report Count (12)
+        0x81, 0x02, //   Input (Data, Variable, Absolute)
+        0x05, 0x01, //   Usage Page (Generic Desktop)
+        0x09, 0x33, //   Usage (Rx)
+        0x09, 0x34, //   Usage (Ry)
+        0x26, 0xFF, 0x00, // Logical Maximum (255)
+        0x75, 0x08, //   Report Size (8)
+        0x95, 0x02, //   Report Count (2)
+        0x81, 0x02, //   Input (Data, Variable, Absolute)
+        0xC0, //       End Collection
+    ]
+}
+
+/// A pad whose descriptor uses the forms the first version of the reader
+/// left out, all of them by **usage range**: sticks in sixteen-bit fields,
+/// one pair with a range that does not fill the field and one pair signed,
+/// a second stick on Rx and Ry with no Z or Rz anywhere, and a D-pad on
+/// the four D-pad usages. Ten bytes, so it needs `REPORT_BYTES = 16`:
+///
+/// ```text
+/// byte 0, 1   X    0 to 1023, in sixteen bits
+/// byte 2, 3   Y    the same
+/// byte 4, 5   Rx   -32768 to 32767
+/// byte 6, 7   Ry   the same
+/// byte 8      D-pad up, down, right, left in bits 0 to 3; four of padding
+/// byte 9      buttons 1 to 8
+/// ```
+fn ranged_report_descriptor() -> Vec<u8> {
+    vec![
+        0x05, 0x01, // Usage Page (Generic Desktop)
+        0x09, 0x05, // Usage (Game Pad)
+        0xA1, 0x01, // Collection (Application)
+        0x15, 0x00, //   Logical Minimum (0)
+        0x26, 0xFF, 0x03, // Logical Maximum (1023)
+        0x75, 0x10, //   Report Size (16)
+        0x95, 0x02, //   Report Count (2)
+        0x19, 0x30, //   Usage Minimum (X)
+        0x29, 0x31, //   Usage Maximum (Y)
+        0x81, 0x02, //   Input (Data, Variable, Absolute)
+        0x16, 0x00, 0x80, // Logical Minimum (-32768)
+        0x26, 0xFF, 0x7F, // Logical Maximum (32767)
+        0x19, 0x33, //   Usage Minimum (Rx)
+        0x29, 0x34, //   Usage Maximum (Ry)
+        0x81, 0x02, //   Input (Data, Variable, Absolute)
+        0x15, 0x00, //   Logical Minimum (0)
+        0x25, 0x01, //   Logical Maximum (1)
+        0x75, 0x01, //   Report Size (1)
+        0x95, 0x04, //   Report Count (4)
+        0x19, 0x90, //   Usage Minimum (D-pad Up)
+        0x29, 0x93, //   Usage Maximum (D-pad Left)
+        0x81, 0x02, //   Input (Data, Variable, Absolute)
+        0x81, 0x03, //   Input (Constant): four bits of padding
+        0x05, 0x09, //   Usage Page (Button)
+        0x19, 0x01, //   Usage Minimum (Button 1)
+        0x29, 0x08, //   Usage Maximum (Button 8)
+        0x95, 0x08, //   Report Count (8)
+        0x81, 0x02, //   Input (Data, Variable, Absolute)
+        0xC0, //       End Collection
+    ]
+}
+
 /// A low-speed keyboard of the boot subclass: interface class 3, subclass
 /// 1, protocol 1 (HID 1.11 §4.2, §4.3), endpoint 0 of eight bytes, which is
 /// all a low-speed device may have (USB 2.0 §5.5.3).
@@ -1667,7 +1771,7 @@ struct Rig<'d> {
     sof: NetHandle,
     pad: Vec<NetHandle>,
     phy: Phy,
-    /// Every report the block said it had, in order.
+    /// Every report the block said it had, in order: its low eight bytes.
     reports: Vec<u64>,
     frames: u64,
 }
@@ -1744,6 +1848,11 @@ impl<'d> Rig<'d> {
         self.value(name) != 0
     }
 
+    /// One of the four stick outputs, as the signed number it is.
+    fn stick(&self, name: &str) -> i64 {
+        i64::from(i8::from_le_bytes([(self.value(name) & 0xFF) as u8]))
+    }
+
     fn get(&self, net: NetHandle) -> u64 {
         self.sim
             .get(net)
@@ -1782,7 +1891,11 @@ impl<'d> Rig<'d> {
             ));
         }
         if self.get(self.strobe) != 0 {
-            self.reports.push(self.get(self.report));
+            // The low eight bytes, which is all of it at the default
+            // `REPORT_BYTES` and enough to count by otherwise.
+            let report = self.sim.get(self.report);
+            assert!(report.is_fully_known(), "`report` holds x or z");
+            self.reports.push(report.value_words()[0]);
         }
         if self.get(self.sof) != 0 {
             self.frames += 1;
@@ -2133,7 +2246,15 @@ fn the_specifications_own_joystick_is_read_where_its_table_says() {
     ] {
         rig.send(&report(x, y, 0xF, 0, 0x55), 40_000);
         assert_eq!(rig.pad(), want, "X {x} Y {y}");
+        // -127 to 127 in eight bits is the stick's own range already.
+        assert_eq!(rig.stick("stick_lx"), i64::from(x), "X {x}");
+        assert_eq!(rig.stick("stick_ly"), i64::from(y), "Y {y}");
     }
+    assert!(rig.flag("stick_l_valid"));
+    // The throttle is on the simulation page's neighbour, Usage BBh of
+    // Generic Desktop, and is no stick.
+    assert!(!rig.flag("stick_r_valid"));
+    assert_eq!(rig.stick("stick_rx"), 0);
     rig.assert_clean();
 }
 
@@ -2644,6 +2765,161 @@ fn a_low_speed_device_behind_a_hub_is_reported_and_not_addressed() {
             .all(|(speed, _)| *speed == Speed::Full)
     );
     assert_eq!(rig.phy.keep_alives, 0);
+    rig.assert_clean();
+}
+
+/// Two sticks, as numbers: the left on X and Y, the right on Z and Rz, and
+/// the triggers on Rx and Ry left alone.
+///
+/// The values asserted are the ends and the middle of an unsigned byte and
+/// one each side of the quarter that makes a direction. That the right
+/// stick is Z and Rz when all six axes are there is this block's rule, not
+/// a document's; what the test pins is that the rule is the one stated.
+#[test]
+fn two_sticks_come_out_as_signed_numbers() {
+    let design = design(FRAME_FS, &[]);
+    let mut rig = Rig::new(&design);
+    rig.plug(hid_device(two_stick_report_descriptor(), 8, 1));
+    rig.connect(400_000);
+    assert!(rig.flag("mapped"));
+
+    let report = |lx: u8, ly: u8, rx: u8, ry: u8, hat: u8, buttons: u16, trig: (u8, u8)| {
+        vec![
+            lx,
+            ly,
+            rx,
+            ry,
+            (hat & 0xF) | ((buttons as u8 & 0xF) << 4),
+            (buttons >> 4) as u8,
+            trig.0,
+            trig.1,
+        ]
+    };
+    for (raw, want) in [
+        (0x00u8, -128i64),
+        (0x01, -127),
+        (0x40, -64),
+        (0x7F, -1),
+        (0x80, 0),
+        (0xBF, 63),
+        (0xC0, 64),
+        (0xFF, 127),
+    ] {
+        // Each value on one axis at a time, the others at rest, with the
+        // triggers at something that would show if they were read.
+        rig.send(&report(raw, 0x80, 0x80, 0x80, 8, 0, (0xFF, 0x00)), 40_000);
+        assert_eq!(rig.stick("stick_lx"), want, "X {raw:#04x}");
+        assert_eq!(rig.stick("stick_ly"), 0);
+        assert_eq!(rig.stick("stick_rx"), 0);
+        assert_eq!(rig.stick("stick_ry"), 0);
+        rig.send(&report(0x80, raw, 0x80, 0x80, 8, 0, (0x00, 0xFF)), 40_000);
+        assert_eq!(rig.stick("stick_ly"), want, "Y {raw:#04x}");
+        assert_eq!(rig.stick("stick_lx"), 0);
+        rig.send(&report(0x80, 0x80, raw, 0x80, 8, 0, (0xFF, 0xFF)), 40_000);
+        assert_eq!(rig.stick("stick_rx"), want, "Z {raw:#04x}");
+        assert_eq!(rig.stick("stick_ry"), 0);
+        rig.send(&report(0x80, 0x80, 0x80, raw, 8, 0, (0x00, 0x00)), 40_000);
+        assert_eq!(rig.stick("stick_ry"), want, "Rz {raw:#04x}");
+        // The right stick is not a direction, and the triggers are
+        // nothing.
+        assert_eq!(rig.pad(), 0, "the right stick moved a direction");
+    }
+    assert!(rig.flag("stick_l_valid"));
+    assert!(rig.flag("stick_r_valid"));
+
+    // The left stick is still a direction past half way, with the hat and
+    // the buttons where this descriptor put them.
+    rig.send(&report(0x00, 0xFF, 0x80, 0x80, 8, 0, (0, 0)), 40_000);
+    assert_eq!(rig.pad(), LEFT | DOWN);
+    rig.send(&report(0x80, 0x80, 0x80, 0x80, 2, 1 << 1, (0, 0)), 40_000);
+    assert_eq!(rig.pad(), RIGHT | A);
+    assert_eq!(rig.value("btn"), 1 << 1);
+
+    // Unplugged, the sticks are at rest and not valid.
+    rig.send(&report(0x00, 0x00, 0xFF, 0xFF, 8, 0, (0, 0)), 40_000);
+    assert_eq!(rig.stick("stick_lx"), -128);
+    rig.unplug();
+    assert!(rig.until(100_000, |r| !r.flag("connected")));
+    rig.run(4);
+    assert!(!rig.flag("stick_l_valid"));
+    assert!(!rig.flag("stick_r_valid"));
+    for name in ["stick_lx", "stick_ly", "stick_rx", "stick_ry"] {
+        assert_eq!(rig.stick(name), 0, "{name} after the unplug");
+    }
+    rig.assert_clean();
+}
+
+/// The usage forms the first version of the reader left out: axes named by
+/// a **usage range**, in fields wider than their range and signed ones, a
+/// right stick on Rx and Ry, and a D-pad on the D-pad usages.
+#[test]
+fn usage_ranges_wide_axes_and_the_dpad_usages_are_read() {
+    let design = design(FRAME_FS, &[("REPORT_BYTES", "16")]);
+    let mut rig = Rig::new(&design);
+    rig.plug(hid_device(ranged_report_descriptor(), 16, 1));
+    rig.connect(400_000);
+    assert!(rig.flag("mapped"));
+
+    let report = |lx: u16, ly: u16, rx: i16, ry: i16, dpad: u8, buttons: u8| {
+        let mut r = Vec::new();
+        r.extend(lx.to_le_bytes());
+        r.extend(ly.to_le_bytes());
+        r.extend(rx.to_le_bytes());
+        r.extend(ry.to_le_bytes());
+        r.push(dpad & 0xF);
+        r.push(buttons);
+        r
+    };
+    // 0 to 1023 in sixteen bits: the range is ten bits wide, and its top
+    // eight are bits 9 to 2 of the field.
+    for (raw, want) in [
+        (0u16, -128i64),
+        (4, -127),
+        (256, -64),
+        (511, -1),
+        (512, 0),
+        (768, 64),
+        (1023, 127),
+    ] {
+        rig.send(&report(raw, 512, 0, 0, 0, 0), 40_000);
+        assert_eq!(rig.stick("stick_lx"), want, "X {raw} of 1023");
+        assert_eq!(rig.stick("stick_ly"), 0);
+        rig.send(&report(512, raw, 0, 0, 0, 0), 40_000);
+        assert_eq!(rig.stick("stick_ly"), want, "Y {raw} of 1023");
+    }
+    // -32768 to 32767: the top byte, as it is.
+    for (raw, want) in [
+        (i16::MIN, -128i64),
+        (-16384, -64),
+        (-1, -1),
+        (0, 0),
+        (255, 0),
+        (256, 1),
+        (16384, 64),
+        (i16::MAX, 127),
+    ] {
+        rig.send(&report(512, 512, raw, 0, 0, 0), 40_000);
+        assert_eq!(rig.stick("stick_rx"), want, "Rx {raw}");
+        assert_eq!(rig.stick("stick_ry"), 0);
+        rig.send(&report(512, 512, 0, raw, 0, 0), 40_000);
+        assert_eq!(rig.stick("stick_ry"), want, "Ry {raw}");
+    }
+    assert!(rig.flag("stick_l_valid"));
+    assert!(rig.flag("stick_r_valid"), "Rx and Ry with no Z or Rz");
+
+    // The D-pad usages, in the order the usage tables number them: up,
+    // down, right, left (HUT §4.7).
+    for (bit, want) in [(0, UP), (1, DOWN), (2, RIGHT), (3, LEFT)] {
+        rig.send(&report(512, 512, 0, 0, 1 << bit, 0), 40_000);
+        assert_eq!(rig.pad(), want, "D-pad usage {:#04x}", 0x90 + bit);
+    }
+    rig.send(&report(512, 512, 0, 0, 0b1001, 0), 40_000);
+    assert_eq!(rig.pad(), UP | LEFT);
+    // The four bits of padding beside them are nothing, and the buttons
+    // are the byte after.
+    rig.send(&report(512, 512, 0, 0, 0, 0b0000_0110), 40_000);
+    assert_eq!(rig.pad(), A | B);
+    assert_eq!(rig.value("btn"), 0b0110);
     rig.assert_clean();
 }
 

@@ -119,6 +119,12 @@ port btn_r out
 port btn_start out
 port btn_select out
 port btn out 16
+port stick_lx out 8
+port stick_ly out 8
+port stick_l_valid out
+port stick_rx out 8
+port stick_ry out 8
+port stick_r_valid out
 port report out 64
 port report_len out 7
 port report_strobe out

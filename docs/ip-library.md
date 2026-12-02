@@ -3295,10 +3295,10 @@ exactly what this table is for.
 | `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | LUT6 | 212 x dff, 2606 x lut, 1 x memory 2x8, 1 x memory 64x8, 2 x memrd, 2 x memwr | 9 |
 | `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | iCE40 HX1K | 190 x SB_CARRY, 528 x SB_DFFE, 870 x SB_DFFER, 91 x SB_DFFES, 38 x SB_DFFR, 1 x SB_GB, 87 x SB_IO, 4012 x SB_LUT4 | 10 |
 | `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | ECP5 45F | 122 x CCU2C, 1 x DCCA, 2866 x LUT4, 10 x TRELLIS_DPR16X4, 999 x TRELLIS_FF, 87 x TRELLIS_IO | 10 |
-| `usb_hid_host` | `usb_hid_host` | (defaults) | LUT4 | 213 x dff, 3443 x lut | 20 |
-| `usb_hid_host` | `usb_hid_host` | (defaults) | LUT6 | 213 x dff, 2885 x lut | 16 |
-| `usb_hid_host` | `usb_hid_host` | (defaults) | iCE40 HX1K | 244 x SB_CARRY, 1010 x SB_DFFER, 37 x SB_DFFES, 27 x SB_DFFR, 1 x SB_GB, 150 x SB_IO, 3305 x SB_LUT4 | 20 |
-| `usb_hid_host` | `usb_hid_host` | (defaults) | ECP5 45F | 157 x CCU2C, 1 x DCCA, 2951 x LUT4, 1 x MULT18X18D, 1074 x TRELLIS_FF, 150 x TRELLIS_IO | 11 |
+| `usb_hid_host` | `usb_hid_host` | (defaults) | LUT4 | 252 x dff, 4397 x lut | 22 |
+| `usb_hid_host` | `usb_hid_host` | (defaults) | LUT6 | 252 x dff, 3606 x lut | 20 |
+| `usb_hid_host` | `usb_hid_host` | (defaults) | iCE40 HX1K | 401 x SB_CARRY, 1238 x SB_DFFER, 37 x SB_DFFES, 27 x SB_DFFR, 1 x SB_GB, 184 x SB_IO, 4517 x SB_LUT4 | 23 |
+| `usb_hid_host` | `usb_hid_host` | (defaults) | ECP5 45F | 262 x CCU2C, 1 x DCCA, 4005 x LUT4, 1 x MULT18X18D, 1302 x TRELLIS_FF, 184 x TRELLIS_IO | 11 |
 | `sha256` | `sha256_core` | (defaults) | LUT4 | 7 x dff, 3043 x lut | 39 |
 | `sha256` | `sha256_core` | (defaults) | LUT6 | 7 x dff, 2013 x lut | 33 |
 | `sha256` | `sha256_core` | (defaults) | iCE40 HX1K | 568 x SB_CARRY, 902 x SB_DFFER, 136 x SB_DFFES, 1 x SB_DFFR, 1 x SB_GB, 270 x SB_IO, 2393 x SB_LUT4 | 9 |

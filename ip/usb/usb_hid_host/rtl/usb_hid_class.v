@@ -150,7 +150,10 @@ module usb_hid_class #(
     output wire        report_strobe,
 
     output wire [15:0] btn,
-    output wire [11:0] pad
+    output wire [11:0] pad,
+    output wire [31:0] sticks,
+    output wire        stick_l_valid,
+    output wire        stick_r_valid
 );
     localparam integer NBITS = REPORT_BYTES * 8;
     localparam integer PW    = $clog2(NBITS);
@@ -234,10 +237,15 @@ module usb_hid_class #(
 
     wire          map_any, map_has_id;
     wire [7:0]    map_id;
-    wire          btn_valid, x_valid, x_signed, y_valid, y_signed;
+    wire          btn_valid;
     wire          hat_valid, hat_one, hat_four, hat_wide;
-    wire [PW-1:0] btn_off, x_hi, y_hi, hat_off;
+    wire [PW-1:0] btn_off, hat_off;
     wire [4:0]    btn_cnt;
+    wire [5:0]      ax_valid, ax_sgn;
+    wire [6*PW-1:0] ax_hi;
+    wire [23:0]     ax_nb;
+    wire [3:0]      dp_valid;
+    wire [4*PW-1:0] dp_pos;
 
     usb_hid_report #(
         .REPORT_BYTES (REPORT_BYTES)
@@ -255,12 +263,12 @@ module usb_hid_class #(
         .btn_valid  (btn_valid),
         .btn_off    (btn_off),
         .btn_cnt    (btn_cnt),
-        .x_valid    (x_valid),
-        .x_hi       (x_hi),
-        .x_signed   (x_signed),
-        .y_valid    (y_valid),
-        .y_hi       (y_hi),
-        .y_signed   (y_signed),
+        .ax_valid   (ax_valid),
+        .ax_hi      (ax_hi),
+        .ax_nb      (ax_nb),
+        .ax_sgn     (ax_sgn),
+        .dp_valid   (dp_valid),
+        .dp_pos     (dp_pos),
         .hat_valid  (hat_valid),
         .hat_off    (hat_off),
         .hat_one    (hat_one),
@@ -299,19 +307,22 @@ module usb_hid_class #(
         .btn_valid  (btn_valid),
         .btn_off    (btn_off),
         .btn_cnt    (btn_cnt),
-        .x_valid    (x_valid),
-        .x_hi       (x_hi),
-        .x_signed   (x_signed),
-        .y_valid    (y_valid),
-        .y_hi       (y_hi),
-        .y_signed   (y_signed),
+        .ax_valid   (ax_valid),
+        .ax_hi      (ax_hi),
+        .ax_nb      (ax_nb),
+        .ax_sgn     (ax_sgn),
+        .dp_valid   (dp_valid),
+        .dp_pos     (dp_pos),
         .hat_valid  (hat_valid),
         .hat_off    (hat_off),
         .hat_one    (hat_one),
         .hat_four   (hat_four),
         .hat_wide   (hat_wide),
         .btn        (btn),
-        .pad        (pad)
+        .pad        (pad),
+        .sticks        (sticks),
+        .stick_l_valid (stick_l_valid),
+        .stick_r_valid (stick_r_valid)
     );
 
     // ------------------------------------------------------------------

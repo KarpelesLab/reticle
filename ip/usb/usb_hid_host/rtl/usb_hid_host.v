@@ -18,17 +18,19 @@
 //   Unplug it and they all fall with `connected`. Nothing has to be
 //   strobed, acknowledged or reset in between.
 //
-//   The buttons a console wants are named. `btn` is all sixteen HID
-//   buttons for a board that numbers them its own way, and `report` is the
-//   last report whole, for a board that wants something this did not
-//   decode — a second stick, a trigger, a keyboard's other keys.
+//   The buttons a console wants are named, and the two sticks are four
+//   signed bytes. `btn` is all sixteen HID buttons for a board that
+//   numbers them its own way, and `report` is the last report whole, for
+//   a board that wants something this did not decode — a trigger, a
+//   keyboard's other keys.
 //
 // What it does not do
 //   Everything `usb_hid_class`, `usb_hid_report` and `usb_host_enum` say
 //   they do not, and the short list is: not XInput; no output reports; one
 //   device; a low-speed device only when it is plugged straight into the
-//   port and not behind a hub; and a report descriptor read for X, Y, one
-//   hat and the Button page, not parsed in general.
+//   port and not behind a hub; and a report descriptor read for six
+//   axes, one hat, the D-pad usages and the Button page, not parsed in
+//   general.
 //
 //   **It does not switch VBUS and it does not read a switch.** A port that
 //   has to supply power needs a board that does it. On a board whose port
@@ -139,6 +141,18 @@ module usb_hid_host #(
     // modifier byte in the low eight.
     output wire [15:0] btn,
 
+    // The sticks, each axis eight signed bits with zero in the middle,
+    // -128 at the low end of the descriptor's range and 127 at the high.
+    // Y is as the report has it: pushed away is negative. A stick is
+    // valid when the controller's descriptor had both of its axes; the
+    // right one is Z and Rz, or Rx and Ry on a pad without those.
+    output wire [7:0]  stick_lx,
+    output wire [7:0]  stick_ly,
+    output wire        stick_l_valid,
+    output wire [7:0]  stick_rx,
+    output wire [7:0]  stick_ry,
+    output wire        stick_r_valid,
+
     // The last report, whole, zero beyond `report_len`; `report_strobe`
     // is the cycle it changed.
     output wire [REPORT_BYTES*8-1:0] report,
@@ -175,6 +189,7 @@ module usb_hid_host #(
     wire [7:0]  c_data;
     wire [LEN_W-1:0] c_index;
     wire [11:0] pad;
+    wire [31:0] sticks;
 
     usb_host_port #(
         .RESET_CYCLES    (RESET_CYCLES),
@@ -309,8 +324,16 @@ module usb_hid_host #(
         .report_len    (report_len),
         .report_strobe (report_strobe),
         .btn           (btn),
-        .pad           (pad)
+        .pad           (pad),
+        .sticks        (sticks),
+        .stick_l_valid (stick_l_valid),
+        .stick_r_valid (stick_r_valid)
     );
+
+    assign stick_lx = sticks[7:0];
+    assign stick_ly = sticks[15:8];
+    assign stick_rx = sticks[23:16];
+    assign stick_ry = sticks[31:24];
 
     assign btn_up     = pad[0];
     assign btn_down   = pad[1];

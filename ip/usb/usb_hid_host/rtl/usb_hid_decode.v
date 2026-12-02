@@ -1,5 +1,6 @@
-// usb_hid_decode — one HID input report turned into buttons: a wire a
-// button, held until the next report says otherwise.
+// usb_hid_decode — one HID input report turned into buttons and sticks: a
+// wire a button and eight signed bits an axis, held until the next report
+// says otherwise.
 //
 // What it does
 //   Two kinds of report, and `keyboard` says which.
@@ -7,22 +8,38 @@
 //   **A game controller's**, laid out however its report descriptor said,
 //   which `usb_hid_report` has reduced to a few positions. The report is
 //   walked a bit a cycle, and each bit is put where the map says it
-//   belongs: into one of sixteen buttons, into the top two bits of X or of
-//   Y, or into the hat switch. One bit a cycle and one multiplexer, rather
-//   than a multiplexer for every output, because a report is at most a few
-//   hundred bits, arrives no more often than once a millisecond, and
-//   nothing waits for it.
+//   belongs: into one of sixteen buttons, into the top eight bits of one
+//   of six axes, into the hat switch, or into one of the four D-pad
+//   usages. One bit a cycle and one multiplexer, rather than a multiplexer
+//   for every output, because a report is at most a few hundred bits,
+//   arrives no more often than once a millisecond, and nothing waits for
+//   it.
 //
-//   Directions come from both places a controller puts them, and the two
-//   are ORed. An **axis** is a direction when it is in the outer quarter
-//   of its range — its top two bits `00` or `11`, after the sign bit of a
-//   signed axis is turned over — which a D-pad reported as an axis always
-//   is and a stick is when it is pushed more than half way. Y grows
-//   towards the user, so its low end is up (HID 1.11 §5.9). A **hat
+//   **The sticks.** Each axis comes out of the walk as the top eight bits
+//   of its range, and is made signed by turning its top bit over if the
+//   descriptor's range was unsigned, so that the middle of every axis is
+//   zero: -128 at the low end, 127 at the high. `usb_hid_report`'s header
+//   says what "the range" is and where that is exact. The left stick is X
+//   and Y. The right stick is **Z and Rz when the descriptor has both, and
+//   Rx and Ry otherwise**: a pad that has all four uses Z and Rz for the
+//   stick and the other pair for its triggers, and a pad with only Rx and
+//   Ry has nowhere else to put a second stick. That rule is from what such
+//   pads are said to send and not from any document — the usage tables
+//   call all six "a linear translation" or "a rotation" and say nothing
+//   about sticks (HUT §4.2) — and **no pad has been read to check it**.
+//
+//   **The sign of Y is the report's**: values increase "from far to near"
+//   (HID 1.11 §5.9), so pushing a stick away is negative. A console whose
+//   stick counts the other way negates it.
+//
+//   Directions come from all three places a controller puts them, ORed.
+//   An **axis** is a direction when it is in the outer quarter of its
+//   range — below -64 or from 64 up — which a D-pad reported as an axis
+//   always is and a stick is when it is pushed more than half way. A **hat
 //   switch** counts clockwise from north in steps of 45 degrees, or of 90
 //   when it has four positions, and any value outside its range is the
 //   null state, nothing pressed (HUT §4.3; HID 1.11 §5.10 and Appendix
-//   D.1).
+//   D.1). And the four **D-pad usages** are a bit each (HUT §4.7).
 //
 //   **A boot keyboard's**, which is always eight bytes: modifiers, a
 //   reserved byte and six key codes (HID 1.11 Appendix B.1). Each of the
@@ -43,8 +60,8 @@
 //   cheap pad and **no controller has been plugged into this to check
 //   them**.
 //
-//   Nothing here knows about a second stick, a trigger or a key pressed
-//   with a modifier; the raw report is the escape for all three.
+//   Nothing here knows about a trigger or a key pressed with a modifier;
+//   the raw report is the escape for both. A keyboard has no sticks.
 module usb_hid_decode #(
     // 8, 16 or 32: see `usb_hid_report`.
     parameter integer REPORT_BYTES = 8,
@@ -89,12 +106,12 @@ module usb_hid_decode #(
     input  wire                              btn_valid,
     input  wire [$clog2(REPORT_BYTES*8)-1:0] btn_off,
     input  wire [4:0]                        btn_cnt,
-    input  wire                              x_valid,
-    input  wire [$clog2(REPORT_BYTES*8)-1:0] x_hi,
-    input  wire                              x_signed,
-    input  wire                              y_valid,
-    input  wire [$clog2(REPORT_BYTES*8)-1:0] y_hi,
-    input  wire                              y_signed,
+    input  wire [5:0]                          ax_valid,
+    input  wire [6*$clog2(REPORT_BYTES*8)-1:0] ax_hi,
+    input  wire [23:0]                         ax_nb,
+    input  wire [5:0]                          ax_sgn,
+    input  wire [3:0]                          dp_valid,
+    input  wire [4*$clog2(REPORT_BYTES*8)-1:0] dp_pos,
     input  wire                              hat_valid,
     input  wire [$clog2(REPORT_BYTES*8)-1:0] hat_off,
     input  wire                              hat_one,
@@ -106,7 +123,13 @@ module usb_hid_decode #(
     output wire [15:0] btn,
     // The named ones: up, down, left, right, A, B, X, Y, L, R, start and
     // select, from bit 0.
-    output wire [11:0] pad
+    output wire [11:0] pad,
+    // The sticks, signed, zero in the middle: left X and Y in the low
+    // sixteen bits, right X and Y above them. A stick is valid when the
+    // descriptor had both of its axes.
+    output wire [31:0] sticks,
+    output wire        stick_l_valid,
+    output wire        stick_r_valid
 );
     localparam integer NBITS = REPORT_BYTES * 8;
     localparam integer PW    = $clog2(NBITS);
@@ -125,14 +148,20 @@ module usb_hid_decode #(
     // What the walk has gathered so far.
     reg [15:0] btn_t;
     reg [11:0] key_t;
-    reg [1:0]  x_t, y_t;
     reg [3:0]  hat_t;
+    wire [47:0] ax_t;
+    wire [3:0]  dp_t;
 
     reg [15:0] btn_q;
     reg [11:0] pad_q;
+    reg [31:0] sticks_q;
+    reg        l_valid_q, r_valid_q;
 
-    assign btn = btn_q;
-    assign pad = pad_q;
+    assign btn           = btn_q;
+    assign pad           = pad_q;
+    assign sticks        = sticks_q;
+    assign stick_l_valid = l_valid_q;
+    assign stick_r_valid = r_valid_q;
 
     // The bit the walk is at, and how far that is into each field.
     wire          cur    = report[p];
@@ -164,10 +193,51 @@ module usb_hid_decode #(
         endcase
     end
 
-    // An axis as a quarter of its range, 0 the low end: a signed one has
-    // its top bit turned over, which is adding half the range.
-    wire [1:0] xq = {x_t[1] ^ x_signed, x_t[0]};
-    wire [1:0] yq = {y_t[1] ^ y_signed, y_t[0]};
+    // What the walk gathers of each axis and of each D-pad usage, a
+    // register set a slot. A bit `d` below the top of an axis's range is
+    // bit `7 - d` of its eight.
+    wire walk_begin = (w == W_IDLE) & go;
+    genvar g;
+    generate
+        for (g = 0; g < 6; g = g + 1) begin : g_axis
+            reg  [7:0]    t;
+            wire [PW-1:0] hi = ax_hi[g*PW +: PW];
+            wire [PW-1:0] d  = hi - p;
+            wire          in = ax_valid[g] & (p <= hi)
+                             & (d < {{(PW-4){1'b0}}, ax_nb[g*4 +: 4]});
+            // Signed, whichever way the descriptor had it, and zero for
+            // an axis the controller has not got.
+            assign ax_t[g*8 +: 8] = ax_valid[g] ? {t[7] ^ ~ax_sgn[g], t[6:0]}
+                                                : 8'd0;
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n)            t <= 8'd0;
+                else if (walk_begin)   t <= 8'd0;
+                else if (w == W_PAD && in) t[3'd7 - d[2:0]] <= cur;
+            end
+        end
+        for (g = 0; g < 4; g = g + 1) begin : g_dpad
+            reg t;
+            assign dp_t[g] = t;
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n)          t <= 1'b0;
+                else if (walk_begin) t <= 1'b0;
+                else if (w == W_PAD && dp_valid[g]
+                         && p == dp_pos[g*PW +: PW]) t <= cur;
+            end
+        end
+    endgenerate
+
+    // The sticks. Z and Rz are slots 2 and 5, Rx and Ry 3 and 4.
+    wire        right_z = ax_valid[2] & ax_valid[5];
+    wire [7:0]  lx = ax_t[0 +: 8];
+    wire [7:0]  ly = ax_t[8 +: 8];
+    wire [7:0]  rx = right_z ? ax_t[16 +: 8] : ax_t[24 +: 8];
+    wire [7:0]  ry = right_z ? ax_t[40 +: 8] : ax_t[32 +: 8];
+    // The outer quarters of the left stick, as directions.
+    wire x_low  = ax_valid[0] & (lx[7:6] == 2'b10);
+    wire x_high = ax_valid[0] & (lx[7:6] == 2'b01);
+    wire y_low  = ax_valid[1] & (ly[7:6] == 2'b10);
+    wire y_high = ax_valid[1] & (ly[7:6] == 2'b01);
 
     // The hat as eighths of a turn clockwise from north. Out of range is
     // the null state.
@@ -189,15 +259,19 @@ module usb_hid_decode #(
             was_keys <= 1'b0;
             btn_t    <= 16'd0;
             key_t    <= 12'd0;
-            x_t      <= 2'd0;
-            y_t      <= 2'd0;
             hat_t    <= 4'd0;
             btn_q    <= 16'd0;
             pad_q    <= 12'd0;
+            sticks_q <= 32'd0;
+            l_valid_q <= 1'b0;
+            r_valid_q <= 1'b0;
         end else if (clear) begin
-            w     <= W_IDLE;
-            btn_q <= 16'd0;
-            pad_q <= 12'd0;
+            w         <= W_IDLE;
+            btn_q     <= 16'd0;
+            pad_q     <= 12'd0;
+            sticks_q  <= 32'd0;
+            l_valid_q <= 1'b0;
+            r_valid_q <= 1'b0;
         end else begin
             case (w)
                 W_IDLE: begin
@@ -207,8 +281,6 @@ module usb_hid_decode #(
                         key   <= 4'd0;
                         btn_t <= 16'd0;
                         key_t <= 12'd0;
-                        x_t   <= 2'd0;
-                        y_t   <= 2'd0;
                         hat_t <= 4'd0;
                         if (keyboard) begin
                             // ErrorRollOver in the first slot: the
@@ -224,10 +296,6 @@ module usb_hid_decode #(
                 W_PAD: begin
                     if (in_btn) btn_t[d_btn[3:0]] <= cur;
                     if (in_hat) hat_t[d_hat[1:0]] <= cur;
-                    if (x_valid && p == x_hi - 1'b1) x_t[0] <= cur;
-                    if (x_valid && p == x_hi)        x_t[1] <= cur;
-                    if (y_valid && p == y_hi - 1'b1) y_t[0] <= cur;
-                    if (y_valid && p == y_hi)        y_t[1] <= cur;
                     if (p == NBITS[PW-1:0] - 1'b1) begin
                         was_keys <= 1'b0;
                         w        <= W_END;
@@ -259,10 +327,13 @@ module usb_hid_decode #(
                                   btn_t[MAP_R], btn_t[MAP_L],
                                   btn_t[MAP_Y], btn_t[MAP_X],
                                   btn_t[MAP_B], btn_t[MAP_A],
-                                  hat_right | (x_valid & (xq == 2'b11)),
-                                  hat_left  | (x_valid & (xq == 2'b00)),
-                                  hat_down  | (y_valid & (yq == 2'b11)),
-                                  hat_up    | (y_valid & (yq == 2'b00))};
+                                  hat_right | x_high | dp_t[2],
+                                  hat_left  | x_low  | dp_t[3],
+                                  hat_down  | y_high | dp_t[1],
+                                  hat_up    | y_low  | dp_t[0]};
+                        sticks_q  <= {ry, rx, ly, lx};
+                        l_valid_q <= ax_valid[0] & ax_valid[1];
+                        r_valid_q <= right_z | (ax_valid[3] & ax_valid[4]);
                     end
                     w <= W_IDLE;
                 end
