@@ -1,0 +1,35 @@
+# n64_ai: the Nintendo 64's Audio Interface. Six registers, one buffer
+# playing and one waiting, the interrupt when a buffer starts, and
+# 16-bit stereo samples read out of RDRAM every AI_DACRATE + 1 periods
+# of the video clock, each given with a strobe. README.md says what the
+# status register reads and what of the serial DAC is not here.
+name n64_ai
+version 0.1.0
+license MIT
+description "Nintendo 64 Audio Interface: the DMA with its one queued buffer, FULL and BUSY, the interrupt at a buffer's start, and 16-bit stereo samples out of RDRAM at the rate AI_DACRATE sets, with a valid strobe"
+
+top n64_ai
+target xc7
+
+source rtl/n64_ai.v
+
+port clk in
+port rst_n in
+port vclk_en in
+port reg_req in
+port reg_we in
+port reg_addr in 18
+port reg_wdata in 32
+port reg_ready out
+port reg_rdata out 32
+port irq out
+port cmd_valid out
+port cmd_ready in
+port cmd_addr out 22
+port cmd_len out 4
+port rd_valid in
+port rd_data in 18
+port rd_last in
+port aud_valid out
+port aud_l out 16
+port aud_r out 16
