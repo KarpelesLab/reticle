@@ -24,7 +24,7 @@
 //! | `the_console_top_is_the_two_halves_wired` | `n64_console.v` connects the core and the SDRAM controller as these tests carry them between two simulators |
 //! | `the_project_resolves_and_elaborates` | `reticle.proj` builds through `ip::resolve`, the five packages by name |
 //! | `the_console_synthesises_for_the_xc7a100t` | `reticle fpga`, with no constraints, maps the console onto the part, with the stub in its boot ROM; prints the size |
-//! | `the_stub_copies_a_megabyte` (`#[ignore]`) | the committed stub, unshortened: 8.8 million clocks, most of an hour of simulation |
+//! | `the_stub_copies_a_megabyte` (`#[ignore]`) | the committed stub, unshortened: 8.8 million clocks, an hour of simulation; passed at `dc170b85` |
 //! | `simulated_clocks_per_second` (`#[ignore]`) | prints how fast the console simulates; never asserted |
 //!
 //! **How the console is simulated** is `tests/n64_bench`'s header: the
@@ -666,9 +666,9 @@ fn the_console_top_is_the_two_halves_wired() {
 
 /// The committed stub, with its megabyte: half a million words read off
 /// the cartridge a word at a time and written to RDRAM. 8.8 million
-/// clocks, which is most of an hour here.
+/// clocks, which is an hour here.
 #[test]
-#[ignore = "most of an hour of simulation: the stub's full megabyte"]
+#[ignore = "an hour of simulation: the stub's full megabyte"]
 fn the_stub_copies_a_megabyte() {
     if !example() {
         return;

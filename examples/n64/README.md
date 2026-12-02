@@ -446,31 +446,26 @@ running from RDRAM, so the tests' programs are a few hundred
 instructions and the stub is run with a copy of a few hundred bytes
 instead of its megabyte.
 
-**The megabyte, once.** `the_stub_copies_a_megabyte` runs the committed
-stub unshortened: 8 786 042 clocks from reset to the program's text,
-with every byte of the megabyte then compared in RDRAM. At 62.5 MHz that
-is 0.14 seconds of a board's time, and it was 38 minutes of this
-machine's. It is 16.8 clocks for each of the megabyte's 524 288 words: a
-bus read through `n64_cart`, which costs one SDRAM command a word, and
-that word's share of a burst into RDRAM. Reading the ROM in bursts is
-the obvious saving and is not done.
+**The megabyte.** `the_stub_copies_a_megabyte` (`#[ignore]`) runs the
+committed stub unshortened: **8 786 409 clocks** from reset to the
+program's text, with every byte of the megabyte then compared in RDRAM
+(but for the five bytes of its own message the program rewrites, which
+must be what it wrote). It passed on the sources of commit `dc170b85` —
+this console with the VI, the AI, the SI and the processor's FPU — run
+alone, in 68 minutes of a loaded machine. At 62.5 MHz that is 0.14
+seconds of a board's time. It is 16.8 clocks for each of the megabyte's
+524 288 words: a bus read through `n64_cart`, which costs one SDRAM
+command a word, and that word's share of a burst into RDRAM. Reading
+the ROM in bursts is the obvious saving and is not done.
 
-**What that run was, and what has not been run since.** It was made on
-the RTL as it stood before four later changes: the PI's buffer made
-distributed RAM, three registers narrowed, the bus's answer chosen by
-who answers, and the test's program given byte stores into its own
-message. A second run, on the final sources, went its whole length and
-failed. Its message was lost to a `tail` on the command line, so what
-it failed on is an inference and not a reading: the test compared RDRAM
-with the megabyte byte for byte, the program by then rewrote five bytes
-of its own text, and the short test shows those five bytes in RDRAM
-differing from the ROM — so that comparison could not have passed. It
-allows for those five now.
-**The corrected test has not been run to its end**: a third run was
-stopped after forty minutes on a machine at a load average over a
-hundred. So the megabyte is checked for a console four small changes
-older than this one, and the short tests, which pass on both, are what
-cover the difference.
+**Its history, since an earlier state of this page said it had last
+failed.** It first passed at 8 786 042 clocks on an older console. The
+test's program was then given byte stores into its own message, and the
+next full run failed; its message was lost to a `tail` on the command
+line, so the cause is an inference: the comparison was byte for byte
+with the ROM and could not pass once the program rewrote five of those
+bytes. The comparison was corrected to allow for them, and the run
+above is the corrected test's.
 
 ## What the tests prove
 
