@@ -1599,7 +1599,8 @@ def main(argv):
         write_corpus(argv[2])
     elif len(argv) == 3 and argv[1] == "run":
         with open(argv[2]) as f:
-            print("\n".join(run(f.read())))
+            # Bytes, so that a line ends in LF on every platform.
+            sys.stdout.buffer.write(("\n".join(run(f.read())) + "\n").encode())
     elif len(argv) == 4 and argv[1] == "ppm":
         keep = []
         with open(argv[2]) as f:

@@ -3220,7 +3220,14 @@ fn model_trace(script: &Path) -> Option<String> {
         .output();
     match out {
         Ok(out) if out.status.success() => {
-            Some(String::from_utf8(out.stdout).expect("the model writes text"))
+            // Python's text mode writes each line's end as the platform's,
+            // so on Windows the model's lines end in CR LF. The trace is
+            // compared with a file kept in LF.
+            Some(
+                String::from_utf8(out.stdout)
+                    .expect("the model writes text")
+                    .replace("\r\n", "\n"),
+            )
         }
         Ok(out) => panic!(
             "{PPU_MODEL} failed: {}",
