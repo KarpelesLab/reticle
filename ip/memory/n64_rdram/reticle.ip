@@ -1,0 +1,62 @@
+# n64_rdram: the Nintendo 64's RDRAM as its clients see it, and the RI's
+# registers. `n64_rdram` arbitrates the console's clients, by fixed
+# priority, onto one client port of `sdram_burst`, which it does not
+# instantiate: the console does, and wires the `m_*` side to it.
+# `n64_rdram_cpu` is the processor's side: one 32-bit word of `vr4300`'s
+# bus as one two-word transaction on a port.
+#
+# The port is docs/n64.md §3.3's. README.md says what is behind it, what
+# the eight RI registers hold, and that the ninth bit of each byte is not
+# stored yet.
+name n64_rdram
+version 0.1.0
+license MIT
+description "Nintendo 64 RDRAM on SDRAM: the console's clients arbitrated by fixed priority onto one sdram_burst port, big-endian sixteen-bit words, 4 or 8 MiB, with the RI registers; the ninth bits are not stored yet"
+
+top n64_rdram
+target xc7
+
+source rtl/n64_rdram.v
+source rtl/n64_rdram_cpu.v
+
+param NPORTS int 7 1..8
+param EXPANSION int 1 0..1
+param SDRAM_BASE int 0 0..16777215
+param ADDR_BITS int 154 22..176
+param LEN_BITS int 28 4..32
+param DATA_BITS int 126 18..144
+param BE_BITS int 14 2..16
+
+port clk in
+port rst_n in
+port cmd_valid in NPORTS
+port cmd_ready out NPORTS
+port cmd_we in NPORTS
+port cmd_addr in ADDR_BITS
+port cmd_len in LEN_BITS
+port wr_valid in NPORTS
+port wr_ready out NPORTS
+port wr_data in DATA_BITS
+port wr_be in BE_BITS
+port rd_valid out NPORTS
+port rd_data out DATA_BITS
+port rd_last out NPORTS
+port m_cmd_valid out
+port m_cmd_ready in
+port m_cmd_we out
+port m_cmd_addr out 24
+port m_cmd_len out 4
+port m_wr_valid out
+port m_wr_ready in
+port m_wr_data out 16
+port m_wr_be out 2
+port m_rd_valid in
+port m_rd_data in 16
+port m_rd_last in
+port reg_req in
+port reg_we in
+port reg_addr in 18
+port reg_wdata in 32
+port reg_ready out
+port reg_rdata out 32
+port over_range in

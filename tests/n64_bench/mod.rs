@@ -1,0 +1,602 @@
+//! The Nintendo 64 console of `examples/n64` in simulation, with a model
+//! of its SDRAM on its pins: what `tests/n64_console.rs` runs its
+//! programs on.
+//!
+//! [`Console`] is the whole of `n64_console` — the processor, RDRAM on
+//! `sdram_burst`, the MI, PI and RI, the cartridge and the boot stub —
+//! clocked a cycle at a time against [`Sdram`], the datasheet model of
+//! the W9825G6KH that `tests/ip_sdram_burst.rs` holds to hand-made
+//! sequences. Nothing is short-circuited: a word the program stores
+//! goes through `n64_rdram`'s arbiter, the controller's queue and the
+//! part's command pins, and the model checks each of those commands
+//! against the datasheet's timings at the console's 62.5 MHz.
+//!
+//! **It is simulated in two halves**, and that is the one liberty taken.
+//! `n64_console` is `n64_core` and `sdram_burst` and nothing but wires
+//! between them. The core runs on the compiled simulator, which is the
+//! only one fast enough for a processor; `sdram_burst` does not qualify
+//! for that simulator, so it runs on the event simulator, and this file
+//! carries the three client ports across by hand every cycle, which is
+//! exactly what `n64_console.v` does with wires. That is cycle-exact
+//! because every output either half gives the other is a function of
+//! its registers alone. What it leaves unproved is that
+//! `n64_console.v`'s own wiring is the wiring done here;
+//! `the_console_top_is_the_two_halves_wired` in `tests/n64_console.rs`
+//! is what holds that file to the list of ports below.
+//!
+//! A ROM image is put where a board's loader would put it: in the
+//! model's memory at the SDRAM word the cartridge reads from. The boot
+//! stub is the one test-supplied file, so that a test can run it with
+//! a shorter copy than the megabyte the committed image copies.
+
+// Each test binary uses a different part of it.
+#![allow(dead_code)]
+#![allow(unreachable_pub)]
+
+use std::fs;
+use std::path::PathBuf;
+
+use reticle::diag::Diagnostics;
+use reticle::ir::Design;
+use reticle::ir::memfile::MemoryFiles;
+use reticle::logic::Logic;
+use reticle::sim::compiled::{CompileOptions, CompiledSim};
+use reticle::sim::{NetHandle, SimOptions, Simulator};
+use reticle::source::SourceMap;
+use reticle::verilog::{Dialect, ElabOptions, NoIncludes, elaborate, parse_source};
+
+use crate::n64_asm::{self, Image};
+use crate::sdram_model::{Pins, Sdram, Timing, initial};
+
+/// Where the cartridge's image starts in the SDRAM, in words:
+/// `n64_cart`'s ROM_BASE.
+pub const ROM_BASE: u32 = 0x60_0000;
+
+/// The address every test ROM here is linked at and entered at.
+pub const ENTRY: u32 = 0x8000_0400;
+
+/// Half a clock of the event simulator, in its ticks.
+const HALF: u64 = 500;
+
+/// A value narrowed to the type it is known to fit.
+pub fn cast<T: TryFrom<u64>>(v: u64) -> T
+where
+    T::Error: std::fmt::Debug,
+{
+    T::try_from(v).expect("the value fits")
+}
+
+/// An index narrowed to thirty-two bits.
+pub fn n32(v: usize) -> u32 {
+    u32::try_from(v).expect("the index fits")
+}
+
+pub fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// The sources of a package, in the order its manifest lists them.
+pub fn package(dir: &str) -> Vec<(String, String)> {
+    let base = root().join(dir);
+    let manifest = fs::read_to_string(base.join("reticle.ip"))
+        .unwrap_or_else(|e| panic!("{dir}/reticle.ip: {e}"));
+    manifest
+        .lines()
+        .filter_map(|l| l.strip_prefix("source "))
+        .map(|rel| file(&format!("{dir}/{}", rel.trim())))
+        .collect()
+}
+
+/// One file of the repository, with its path.
+pub fn file(rel: &str) -> (String, String) {
+    let path = root().join(rel);
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .replace("\r\n", "\n");
+    (rel.to_owned(), text)
+}
+
+/// Elaborates `top` out of `sources`.
+pub fn elaborate_top(sources: &[(String, String)], top: &str, params: &[(&str, String)]) -> Design {
+    let mut map = SourceMap::new();
+    let mut diags = Diagnostics::new();
+    let mut files = Vec::new();
+    for (path, text) in sources {
+        let id = map.add(path.clone(), text).expect("the source fits");
+        files.push(parse_source(
+            &mut map,
+            id,
+            Dialect::Verilog2005,
+            &mut NoIncludes,
+            &mut diags,
+        ));
+    }
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    let refs: Vec<_> = files.iter().collect();
+    let mut options = ElabOptions::new(Dialect::Verilog2005).with_top(top);
+    for (name, value) in params {
+        options = options.with_param(*name, value.as_str());
+    }
+    let design = elaborate(&refs, &options, &mut diags);
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    design.expect("a design")
+}
+
+/// Every source of `n64_core`, library blocks first.
+pub fn core_sources() -> Vec<(String, String)> {
+    let mut sources = package("ip/cpu/vr4300");
+    sources.extend(package("ip/memory/n64_rdram"));
+    sources.extend(package("ip/bus/n64_mi"));
+    sources.extend(package("ip/bus/n64_pi"));
+    for name in ["n64_cart", "n64_boot", "n64_core"] {
+        sources.push(file(&format!("examples/n64/rtl/{name}.v")));
+    }
+    sources
+}
+
+/// The console without its SDRAM controller.
+pub fn core_design(expansion: bool) -> Design {
+    elaborate_top(
+        &core_sources(),
+        "n64_core",
+        &[("EXPANSION", u32::from(expansion).to_string())],
+    )
+}
+
+/// The parameters `n64_console.v` gives its controller that the tests
+/// keep: the console's clock and CAS latency.
+pub const SDRAM_KEPT: [(&str, &str); 4] = [
+    ("NPORTS", "3"),
+    ("PRIO", "0"),
+    ("CLK_PS", "16000"),
+    ("CAS_LATENCY", "2"),
+];
+
+/// The SDRAM controller as `n64_console` instantiates it, but for the
+/// tests: a short power-up pause, no read calibration and a PHY that
+/// hands DQ over in the cycle the part drives it, as the controller's
+/// own core-only tests have it.
+pub fn sdram_design() -> Design {
+    let mut params: Vec<(&str, String)> = SDRAM_KEPT
+        .iter()
+        .map(|(n, v)| (*n, (*v).to_owned()))
+        .collect();
+    params.push(("T_INIT_US", "2".to_owned()));
+    params.push(("CAL_EN", "0".to_owned()));
+    params.push(("PHY_RD_LAT", "4".to_owned()));
+    elaborate_top(
+        &[file("ip/memory/sdram_burst/rtl/sdram_burst.v")],
+        "sdram_burst",
+        &params,
+    )
+}
+
+/// The client-port signals `n64_console.v` wires from the core to the
+/// controller, as (the core's name, the controller's name), and the
+/// ones it wires back.
+pub const TO_SDRAM: [(&str, &str); 7] = [
+    ("s_cmd_valid", "cmd_valid"),
+    ("s_cmd_we", "cmd_we"),
+    ("s_cmd_addr", "cmd_addr"),
+    ("s_cmd_len", "cmd_len"),
+    ("s_wr_valid", "wr_valid"),
+    ("s_wr_data", "wr_data"),
+    ("s_wr_be", "wr_be"),
+];
+pub const FROM_SDRAM: [(&str, &str); 5] = [
+    ("s_cmd_ready", "cmd_ready"),
+    ("s_wr_ready", "wr_ready"),
+    ("s_rd_valid", "rd_valid"),
+    ("s_rd_data", "rd_data"),
+    ("s_rd_last", "rd_last"),
+];
+
+/// The boot stub's source.
+pub fn boot_source() -> String {
+    file("examples/n64/sw/boot.s").1
+}
+
+/// The boot stub, assembled to copy `copy_len` bytes of the cartridge
+/// instead of the megabyte the committed image copies.
+pub fn boot_stub(copy_len: u32) -> Image {
+    n64_asm::assemble(
+        &boot_source(),
+        0xBFC0_0000,
+        &[("COPY_LEN", u64::from(copy_len))],
+    )
+    .unwrap_or_else(|e| panic!("examples/n64/sw/boot.s: {e}"))
+}
+
+/// A cartridge image: the 64-byte header with the words the stub reads,
+/// zeros up to offset 0x1000, then `program`, which is entered at
+/// `entry_word` as the header states it.
+pub fn rom_image(entry_word: u32, program: &Image) -> Vec<u8> {
+    let mut rom = vec![0u8; 0x1000];
+    // The reserved byte and domain 1's timing, as every known ROM has
+    // them (the wiki's ROM Header page).
+    rom[0..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+    rom[8..12].copy_from_slice(&entry_word.to_be_bytes());
+    rom.extend(program.bytes());
+    rom
+}
+
+/// What the console is given besides a ROM.
+#[derive(Clone, Copy)]
+pub struct Setup {
+    pub tv_type: u64,
+    pub cic_seed: u64,
+}
+
+impl Default for Setup {
+    fn default() -> Setup {
+        Setup {
+            tv_type: 1,
+            cic_seed: 0x3F,
+        }
+    }
+}
+
+struct Nets {
+    rst_n: NetHandle,
+    /// The controller's clock and reset, and the client ports' two
+    /// directions as (from, to).
+    s_clk: NetHandle,
+    s_rst_n: NetHandle,
+    to_sdram: Vec<(NetHandle, NetHandle)>,
+    from_sdram: Vec<(NetHandle, NetHandle)>,
+    dq_rise: NetHandle,
+    cke: NetHandle,
+    cs_n: NetHandle,
+    ras_n: NetHandle,
+    cas_n: NetHandle,
+    we_n: NetHandle,
+    ba: NetHandle,
+    a: NetHandle,
+    dqm: NetHandle,
+    dq_o: NetHandle,
+    dq_oe: NetHandle,
+    text_valid: NetHandle,
+    text_data: NetHandle,
+    dbg_step: NetHandle,
+    dbg_trap: NetHandle,
+    dbg_pc: NetHandle,
+    bus_req: NetHandle,
+    bus_addr: NetHandle,
+}
+
+/// One retired instruction or exception, as the core's debug port
+/// reports it.
+#[derive(Clone, Copy, Debug)]
+pub struct Step {
+    pub trap: bool,
+    pub pc: u64,
+}
+
+pub struct Console<'d> {
+    /// `n64_core`.
+    pub sim: CompiledSim<'d>,
+    /// `sdram_burst`.
+    pub ctl: Simulator<'d>,
+    n: Nets,
+    pub sdram: Sdram,
+    /// The cycle about to be simulated.
+    pub cycle: u64,
+    /// What came out of the text port.
+    pub text: Vec<u8>,
+    /// Instructions retired and exceptions taken.
+    pub steps: u64,
+    pub traps: u64,
+    /// The last step.
+    pub last: Option<Step>,
+    /// Every step, when asked for.
+    pub trace: Option<Vec<Step>>,
+}
+
+impl<'d> Console<'d> {
+    /// The console in reset with `rom` in its SDRAM and `stub` at its
+    /// reset vector. `design` is [`core_design`]'s and `sdram`
+    /// [`sdram_design`]'s.
+    pub fn new(
+        design: &'d Design,
+        sdram: &'d Design,
+        stub: &Image,
+        rom: &[u8],
+        setup: Setup,
+    ) -> Console<'d> {
+        let mut files = MemoryFiles::new();
+        files.insert("sw/boot.hex", stub.hex());
+        let options = CompileOptions {
+            zero_init: true,
+            files: Some(Box::new(files)),
+            ..CompileOptions::default()
+        };
+        let sim = CompiledSim::new(design, options).unwrap_or_else(|problems| {
+            let why: Vec<String> = problems.iter().map(ToString::to_string).collect();
+            panic!(
+                "the console does not qualify for compiled simulation:\n  {}",
+                why.join("\n  ")
+            )
+        });
+        let top = sim.top_name().to_owned();
+        let net = |name: &str| {
+            let path = format!("{top}.{name}");
+            sim.net(&path)
+                .unwrap_or_else(|| panic!("the core has no net `{path}`"))
+        };
+        let ctl = Simulator::new(sdram, SimOptions::default())
+            .unwrap_or_else(|d| panic!("cannot simulate sdram_burst: {} problem(s)", d.len()));
+        let ctl_top = ctl.top_name().to_owned();
+        let pin = |name: &str| {
+            ctl.net(&format!("{ctl_top}.{name}"))
+                .unwrap_or_else(|| panic!("sdram_burst has no `{name}`"))
+        };
+        let n = Nets {
+            rst_n: net("rst_n"),
+            s_clk: pin("clk"),
+            s_rst_n: pin("rst_n"),
+            to_sdram: TO_SDRAM.iter().map(|(c, s)| (net(c), pin(s))).collect(),
+            from_sdram: FROM_SDRAM.iter().map(|(c, s)| (pin(s), net(c))).collect(),
+            dq_rise: pin("dq_rise"),
+            cke: pin("sdram_cke"),
+            cs_n: pin("sdram_cs_n"),
+            ras_n: pin("sdram_ras_n"),
+            cas_n: pin("sdram_cas_n"),
+            we_n: pin("sdram_we_n"),
+            ba: pin("sdram_ba"),
+            a: pin("sdram_a"),
+            dqm: pin("sdram_dqm"),
+            dq_o: pin("sdram_dq_o"),
+            dq_oe: pin("sdram_dq_oe"),
+            text_valid: net("text_valid"),
+            text_data: net("text_data"),
+            dbg_step: net("dbg_step"),
+            dbg_trap: net("dbg_trap"),
+            dbg_pc: net("dbg_pc"),
+            bus_req: net("bus_req"),
+            bus_addr: net("bus_addr"),
+        };
+        let dq_fall = pin("dq_fall");
+        let cal_req = pin("cal_req");
+        // The part at the console's clock: 62.5 MHz is 16 ns, CAS
+        // latency 2, and the short pause the controller was built with.
+        let mut timing = Timing::w9825g6kh6(62, 2);
+        timing.tck_ps = 16_000;
+        timing.init_ps = 2_000_000;
+        let mut console = Console {
+            sim,
+            ctl,
+            n,
+            sdram: Sdram::new(timing),
+            cycle: 0,
+            text: Vec::new(),
+            steps: 0,
+            traps: 0,
+            last: None,
+            trace: None,
+        };
+        console.load(ROM_BASE, rom);
+        let top = console.sim.top_name().to_owned();
+        for (name, width, value) in [
+            ("tv_type", 2, setup.tv_type),
+            ("cic_seed", 8, setup.cic_seed),
+            ("s_cmd_ready", 3, 0),
+            ("s_wr_ready", 3, 0),
+            ("s_rd_valid", 3, 0),
+            ("s_rd_data", 48, 0),
+            ("s_rd_last", 3, 0),
+            ("ld_valid", 1, 0),
+            ("ld_addr", 24, 0),
+            ("ld_data", 16, 0),
+            ("text_ready", 1, 1),
+            ("pad_present", 1, 0),
+            ("pad_buttons", 16, 0),
+            ("pad_x", 8, 0),
+            ("pad_y", 8, 0),
+            ("run", 1, 1),
+            ("rst_n", 1, 0),
+        ] {
+            let net = console
+                .sim
+                .net(&format!("{top}.{name}"))
+                .unwrap_or_else(|| panic!("no input `{name}`"));
+            console.sim.set(net, Logic::from_u64(value, width));
+        }
+        console.sim.step();
+        console.sim.step();
+        console.sim.set(console.n.rst_n, Logic::from_u64(1, 1));
+
+        // The controller, through the same two clocks of reset.
+        let bit = |v: u64| Logic::from_u64(v, 1);
+        let c = &mut console.ctl;
+        c.set(console.n.s_clk, bit(0));
+        c.set(console.n.s_rst_n, bit(0));
+        c.set(dq_fall, Logic::from_u64(0, 16));
+        c.set(console.n.dq_rise, Logic::from_u64(0, 16));
+        c.set(cal_req, bit(0));
+        for (from, to) in &console.n.to_sdram {
+            let value = console.sim.get(*from);
+            c.set(*to, value);
+        }
+        c.run_for(HALF);
+        for _ in 0..2 {
+            c.run_for(HALF);
+            c.set(console.n.s_clk, bit(1));
+            c.run_for(HALF);
+            c.set(console.n.s_clk, bit(0));
+        }
+        c.set(console.n.s_rst_n, bit(1));
+        console
+    }
+
+    /// Puts bytes into the SDRAM from word `at`, big-endian in each
+    /// word, as a loader would.
+    pub fn load(&mut self, at: u32, bytes: &[u8]) {
+        for (i, pair) in bytes.chunks(2).enumerate() {
+            let hi = u16::from(pair[0]);
+            let lo = u16::from(pair.get(1).copied().unwrap_or(0));
+            let word = at + u32::try_from(i).expect("the image fits");
+            self.sdram.mem.insert(word, (hi << 8) | lo);
+        }
+    }
+
+    /// A byte of RDRAM, read out of the SDRAM model. A word nothing has
+    /// written holds the model's hash of its address, not zero.
+    pub fn rdram_byte(&self, addr: u32) -> u8 {
+        let word = addr >> 1;
+        let held = *self.sdram.mem.get(&word).unwrap_or(&initial(word));
+        if addr & 1 == 0 {
+            (held >> 8) as u8
+        } else {
+            (held & 0xFF) as u8
+        }
+    }
+
+    /// A big-endian word of RDRAM.
+    pub fn rdram_word(&self, addr: u32) -> u32 {
+        u32::from_be_bytes([
+            self.rdram_byte(addr),
+            self.rdram_byte(addr + 1),
+            self.rdram_byte(addr + 2),
+            self.rdram_byte(addr + 3),
+        ])
+    }
+
+    /// A net of the core, by its path below the top.
+    pub fn core_net(&self, name: &str) -> NetHandle {
+        let path = format!("{}.{name}", self.sim.top_name());
+        self.sim
+            .net(&path)
+            .unwrap_or_else(|| panic!("the core has no net `{path}`"))
+    }
+
+    /// The value of a net of the core.
+    pub fn get(&mut self, net: NetHandle) -> u64 {
+        let value = self.sim.get(net);
+        value
+            .to_u64()
+            .unwrap_or_else(|| panic!("{} holds x: {value}", self.sim.net_name(net)))
+    }
+
+    fn pin(&self, net: NetHandle) -> u64 {
+        let value = self.ctl.get(net);
+        value
+            .to_u64()
+            .unwrap_or_else(|| panic!("{} holds x: {value}", self.ctl.net_name(net)))
+    }
+
+    /// One clock of both halves.
+    pub fn clock(&mut self) {
+        let m = self.cycle;
+        // The wires of `n64_console.v`: the controller's registered
+        // answers into the core, then what the core shows for them
+        // into the controller.
+        for i in 0..self.n.from_sdram.len() {
+            let (from, to) = self.n.from_sdram[i];
+            let value = self.ctl.get(from);
+            self.sim.set(to, value);
+        }
+        for i in 0..self.n.to_sdram.len() {
+            let (from, to) = self.n.to_sdram[i];
+            let value = self.sim.get(from);
+            self.ctl.set(to, value);
+        }
+        // What the part drives this cycle, if it drives anything.
+        let dq = match self.sdram.output(m) {
+            Some(o) if o.masked == 0 => u64::from(o.value),
+            _ => 0xDEAD,
+        };
+        self.ctl.set(self.n.dq_rise, Logic::from_u64(dq, 16));
+
+        // What this cycle shows, before its edge.
+        if self.get(self.n.text_valid) == 1 {
+            let byte = self.get(self.n.text_data);
+            self.text.push(cast(byte));
+        }
+        if self.get(self.n.dbg_step) == 1 {
+            let step = Step {
+                trap: self.get(self.n.dbg_trap) == 1,
+                pc: self.get(self.n.dbg_pc),
+            };
+            self.steps += 1;
+            self.traps += u64::from(step.trap);
+            self.last = Some(step);
+            if let Some(trace) = &mut self.trace {
+                trace.push(step);
+            }
+        }
+
+        self.sim.step();
+        self.ctl.run_for(HALF);
+        self.ctl.set(self.n.s_clk, Logic::from_u64(1, 1));
+        self.ctl.run_for(HALF);
+        self.ctl.set(self.n.s_clk, Logic::from_u64(0, 1));
+
+        // The pins that edge produced are the part's next cycle.
+        let pins = Pins {
+            cke: self.pin(self.n.cke) == 1,
+            cs_n: self.pin(self.n.cs_n) == 1,
+            ras_n: self.pin(self.n.ras_n) == 1,
+            cas_n: self.pin(self.n.cas_n) == 1,
+            we_n: self.pin(self.n.we_n) == 1,
+            ba: cast(self.pin(self.n.ba)),
+            a: cast(self.pin(self.n.a)),
+            dqm: cast(self.pin(self.n.dqm)),
+            dq: cast(self.pin(self.n.dq_o)),
+            oe: self.pin(self.n.dq_oe) == 1,
+        };
+        self.sdram.step(m + 1, pins);
+        self.sdram.settle_output(m + 1);
+        self.cycle += 1;
+    }
+
+    /// Clocks until `done` says so, or panics with `what` after `limit`
+    /// clocks.
+    pub fn run_until(
+        &mut self,
+        limit: u64,
+        what: &str,
+        mut done: impl FnMut(&mut Console<'d>) -> bool,
+    ) {
+        let start = self.cycle;
+        while !done(self) {
+            assert!(
+                self.cycle - start < limit,
+                "{what}: not in {limit} clocks. {}",
+                self.status()
+            );
+            self.clock();
+        }
+    }
+
+    /// Where the console is, for a failure message.
+    pub fn status(&mut self) -> String {
+        let req = self.get(self.n.bus_req);
+        let addr = self.get(self.n.bus_addr);
+        format!(
+            "{} steps ({} traps), last {}; the bus {} {addr:#010x}; text so far {:?}; \
+             SDRAM model: {:?}",
+            self.steps,
+            self.traps,
+            self.last
+                .map_or_else(|| "none".to_owned(), |s| format!("{:#018x}", s.pc)),
+            if req == 1 { "asks for" } else { "is idle at" },
+            String::from_utf8_lossy(&self.text),
+            self.sdram.errors.first()
+        )
+    }
+
+    /// The text port's output so far.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.text).into_owned()
+    }
+
+    /// Fails if the SDRAM model saw the controller break a rule.
+    pub fn check_sdram(&self) {
+        assert!(
+            self.sdram.errors.is_empty(),
+            "the SDRAM model saw {} violation(s):\n  {}",
+            self.sdram.errors.len(),
+            self.sdram.errors.join("\n  ")
+        );
+    }
+}

@@ -1,0 +1,690 @@
+//! A small MIPS assembler for the programs the Nintendo 64 tests run:
+//! the console's boot stub (`examples/n64/sw/boot.s`) and the test
+//! programs written in `tests/n64_console.rs`.
+//!
+//! It is the subset those programs use and no more. A line is a label,
+//! a directive or an instruction; `#` starts a comment.
+//!
+//! ```text
+//!         .equ  PI_BASE, 0xA4600000     # a name for a number
+//! start:  li    t1, PI_BASE             # always two words: lui, ori
+//!         lw    t0, 0x10(t1)
+//!         andi  t0, t0, 1
+//!         bne   t0, zero, start
+//!         nop
+//!         .word 0x12345678, start
+//!         .ascii "text, padded with zeros to a word"
+//! ```
+//!
+//! Every instruction is one word except `li` and `la`, which are always
+//! `lui` and `ori`, so a label's address does not depend on a value.
+//! Expressions are numbers, names, `+ - * & | << >>` and parentheses,
+//! in 64-bit arithmetic. Registers are `$0`..`$31` or their usual
+//! names, with or without the `$`. A branch is followed by its delay
+//! slot, which the source writes out: nothing is reordered or padded.
+//!
+//! [`assemble`] takes names to define before the source is read, and a
+//! `.equ` of a name already defined that way is ignored. That is how a
+//! test assembles the boot stub with a shorter copy than the megabyte
+//! the committed image copies.
+//!
+//! The encodings are MIPS III's, from the instruction formats of the
+//! VR4300 manual's chapter 16. `the_assembler_encodes_what_the_manual_says`
+//! in `tests/n64_console.rs` holds a line of each form to a word worked
+//! out by hand from those formats; beyond that, what holds the
+//! assembler is that the programs it assembles do what they were
+//! written to do on a core that is itself held to a model.
+
+// Each test binary uses a different part of it.
+#![allow(dead_code)]
+#![allow(unreachable_pub)]
+
+use std::collections::BTreeMap;
+
+/// An assembled program.
+#[derive(Debug, Clone)]
+pub struct Image {
+    /// The address of the first word.
+    pub base: u32,
+    /// The words, in order.
+    pub words: Vec<u32>,
+    /// Every label and `.equ`.
+    pub symbols: BTreeMap<String, u64>,
+}
+
+impl Image {
+    /// The value of a label or a `.equ`.
+    pub fn symbol(&self, name: &str) -> u32 {
+        let value = *self
+            .symbols
+            .get(name)
+            .unwrap_or_else(|| panic!("no symbol `{name}`"));
+        (value & 0xFFFF_FFFF) as u32
+    }
+
+    /// The image as bytes, big-endian.
+    pub fn bytes(&self) -> Vec<u8> {
+        self.words.iter().flat_map(|w| w.to_be_bytes()).collect()
+    }
+
+    /// The image as `$readmemh` reads it: one word to a line.
+    pub fn hex(&self) -> String {
+        let mut out = String::new();
+        for word in &self.words {
+            out.push_str(&format!("{word:08x}\n"));
+        }
+        out
+    }
+}
+
+/// A small number narrowed to thirty-two bits: a shift amount or a
+/// register number, already checked or harmless when it is not.
+fn shift_amount(v: u64) -> u32 {
+    u32::try_from(v).unwrap_or(u32::MAX)
+}
+
+/// A count of words.
+fn words(n: usize) -> u32 {
+    u32::try_from(n).expect("a program this assembler can hold")
+}
+
+const REGISTERS: [&str; 32] = [
+    "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6",
+    "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp",
+    "ra",
+];
+
+fn register(text: &str) -> Result<u32, String> {
+    let name = text.trim().trim_start_matches('$');
+    if let Ok(n) = name.parse::<u32>()
+        && n < 32
+    {
+        return Ok(n);
+    }
+    if name == "s8" {
+        return Ok(30);
+    }
+    REGISTERS
+        .iter()
+        .position(|r| *r == name)
+        .map(words)
+        .ok_or_else(|| format!("`{text}` is not a register"))
+}
+
+/// A recursive-descent evaluator over one expression.
+struct Expr<'a> {
+    text: &'a [u8],
+    at: usize,
+    symbols: &'a BTreeMap<String, u64>,
+}
+
+impl Expr<'_> {
+    fn skip(&mut self) {
+        while self.at < self.text.len() && self.text[self.at].is_ascii_whitespace() {
+            self.at += 1;
+        }
+    }
+
+    fn eat(&mut self, token: &str) -> bool {
+        self.skip();
+        if self.text[self.at..].starts_with(token.as_bytes()) {
+            self.at += token.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn primary(&mut self) -> Result<u64, String> {
+        self.skip();
+        if self.eat("(") {
+            let v = self.or()?;
+            if !self.eat(")") {
+                return Err("a `)` is missing".into());
+            }
+            return Ok(v);
+        }
+        if self.eat("-") {
+            return Ok(self.primary()?.wrapping_neg());
+        }
+        if self.eat("~") {
+            return Ok(!self.primary()?);
+        }
+        let start = self.at;
+        while self.at < self.text.len()
+            && (self.text[self.at].is_ascii_alphanumeric()
+                || self.text[self.at] == b'_'
+                || self.text[self.at] == b'.')
+        {
+            self.at += 1;
+        }
+        let word = std::str::from_utf8(&self.text[start..self.at]).expect("ASCII");
+        if word.is_empty() {
+            return Err("a value is missing".into());
+        }
+        if let Some(hex) = word.strip_prefix("0x").or_else(|| word.strip_prefix("0X")) {
+            return u64::from_str_radix(&hex.replace('_', ""), 16)
+                .map_err(|_| format!("`{word}` is not a number"));
+        }
+        if word.as_bytes()[0].is_ascii_digit() {
+            return word
+                .replace('_', "")
+                .parse::<u64>()
+                .map_err(|_| format!("`{word}` is not a number"));
+        }
+        self.symbols
+            .get(word)
+            .copied()
+            .ok_or_else(|| format!("`{word}` is not defined"))
+    }
+
+    fn product(&mut self) -> Result<u64, String> {
+        let mut v = self.primary()?;
+        while self.eat("*") {
+            v = v.wrapping_mul(self.primary()?);
+        }
+        Ok(v)
+    }
+
+    fn sum(&mut self) -> Result<u64, String> {
+        let mut v = self.product()?;
+        loop {
+            if self.eat("+") {
+                v = v.wrapping_add(self.product()?);
+            } else if self.eat("-") {
+                v = v.wrapping_sub(self.product()?);
+            } else {
+                return Ok(v);
+            }
+        }
+    }
+
+    fn shift(&mut self) -> Result<u64, String> {
+        let mut v = self.sum()?;
+        loop {
+            if self.eat("<<") {
+                v = v.wrapping_shl(shift_amount(self.sum()?));
+            } else if self.eat(">>") {
+                v = v.wrapping_shr(shift_amount(self.sum()?));
+            } else {
+                return Ok(v);
+            }
+        }
+    }
+
+    fn and(&mut self) -> Result<u64, String> {
+        let mut v = self.shift()?;
+        while self.eat("&") {
+            v &= self.shift()?;
+        }
+        Ok(v)
+    }
+
+    fn or(&mut self) -> Result<u64, String> {
+        let mut v = self.and()?;
+        while self.eat("|") {
+            v |= self.and()?;
+        }
+        Ok(v)
+    }
+}
+
+fn eval(text: &str, symbols: &BTreeMap<String, u64>) -> Result<u64, String> {
+    let mut e = Expr {
+        text: text.as_bytes(),
+        at: 0,
+        symbols,
+    };
+    let v = e.or()?;
+    e.skip();
+    if e.at != e.text.len() {
+        return Err(format!("`{text}` has something after its value"));
+    }
+    Ok(v)
+}
+
+/// Splits operands at the commas that are outside quotes and brackets.
+fn operands(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0;
+    let mut quoted = false;
+    let mut current = String::new();
+    for c in text.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                current.push(c);
+            }
+            '(' if !quoted => {
+                depth += 1;
+                current.push(c);
+            }
+            ')' if !quoted => {
+                depth -= 1;
+                current.push(c);
+            }
+            ',' if !quoted && depth == 0 => {
+                out.push(current.trim().to_owned());
+                current.clear();
+            }
+            _ => current.push(c),
+        }
+    }
+    if !current.trim().is_empty() {
+        out.push(current.trim().to_owned());
+    }
+    out
+}
+
+/// The bytes of a quoted string, with `\n`, `\0`, `\\` and `\"`.
+fn string(text: &str) -> Result<Vec<u8>, String> {
+    let inner = text
+        .trim()
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .ok_or_else(|| format!("`{text}` is not a quoted string"))?;
+    let mut out = Vec::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push(b'\n'),
+                Some('0') => out.push(0),
+                Some('\\') => out.push(b'\\'),
+                Some('"') => out.push(b'"'),
+                other => return Err(format!("unknown escape `\\{}`", other.unwrap_or(' '))),
+            }
+        } else if c.is_ascii() {
+            out.push(c as u8);
+        } else {
+            return Err(format!("`{c}` is not ASCII"));
+        }
+    }
+    Ok(out)
+}
+
+/// One line, stripped of its comment and its label.
+struct Line {
+    number: usize,
+    mnemonic: String,
+    args: Vec<String>,
+    address: u32,
+}
+
+/// How many words a line assembles to.
+fn size(mnemonic: &str, args: &[String]) -> Result<u32, String> {
+    Ok(match mnemonic {
+        ".equ" => 0,
+        ".word" => words(args.len()),
+        ".ascii" => {
+            let bytes = string(args.first().map_or("", String::as_str))?;
+            words(bytes.len().div_ceil(4))
+        }
+        "li" | "la" => 2,
+        _ => 1,
+    })
+}
+
+fn r_type(rs: u32, rt: u32, rd: u32, shamt: u32, funct: u32) -> u32 {
+    (rs << 21) | (rt << 16) | (rd << 11) | (shamt << 6) | funct
+}
+
+fn i_type(op: u32, rs: u32, rt: u32, imm: u64) -> u32 {
+    (op << 26) | (rs << 21) | (rt << 16) | (imm & 0xFFFF) as u32
+}
+
+/// A sixteen-bit immediate that must fit signed.
+fn simm(v: u64) -> Result<u64, String> {
+    let s = v as i64;
+    if (-0x8000..=0x7FFF).contains(&s) {
+        Ok(v & 0xFFFF)
+    } else {
+        Err(format!("{s} does not fit sixteen signed bits"))
+    }
+}
+
+/// A sixteen-bit immediate that must fit unsigned.
+fn uimm(v: u64) -> Result<u64, String> {
+    if v <= 0xFFFF {
+        Ok(v)
+    } else {
+        Err(format!("{v:#x} does not fit sixteen bits"))
+    }
+}
+
+/// `offset(base)`.
+fn memory(text: &str, symbols: &BTreeMap<String, u64>) -> Result<(u64, u32), String> {
+    let open = text
+        .rfind('(')
+        .ok_or_else(|| format!("`{text}` is not offset(base)"))?;
+    let base = text[open + 1..]
+        .strip_suffix(')')
+        .ok_or_else(|| format!("`{text}` is not offset(base)"))?;
+    let offset = text[..open].trim();
+    let offset = if offset.is_empty() {
+        0
+    } else {
+        eval(offset, symbols)?
+    };
+    Ok((simm(offset)?, register(base)?))
+}
+
+fn encode(line: &Line, symbols: &BTreeMap<String, u64>) -> Result<Vec<u32>, String> {
+    let a = &line.args;
+    let need = |n: usize| -> Result<(), String> {
+        if a.len() == n {
+            Ok(())
+        } else {
+            Err(format!(
+                "`{}` takes {n} operand(s), not {}",
+                line.mnemonic,
+                a.len()
+            ))
+        }
+    };
+    let reg = |i: usize| register(&a[i]);
+    let val = |i: usize| eval(&a[i], symbols);
+    let branch = |i: usize| -> Result<u64, String> {
+        let target = eval(&a[i], symbols)? as i64;
+        let delta = target - (i64::from(line.address) + 4);
+        if delta % 4 != 0 {
+            return Err("a branch target is not word aligned".into());
+        }
+        simm((delta >> 2).cast_unsigned())
+    };
+    let m = line.mnemonic.as_str();
+    let word = match m {
+        ".word" => {
+            let mut words = Vec::new();
+            for i in 0..a.len() {
+                words.push((val(i)? & 0xFFFF_FFFF) as u32);
+            }
+            return Ok(words);
+        }
+        ".ascii" => {
+            need(1)?;
+            let mut bytes = string(&a[0])?;
+            while bytes.len() % 4 != 0 {
+                bytes.push(0);
+            }
+            return Ok(bytes
+                .chunks(4)
+                .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+                .collect());
+        }
+        "li" | "la" => {
+            need(2)?;
+            let rt = reg(0)?;
+            let v = val(1)?;
+            let v32 = v & 0xFFFF_FFFF;
+            // The value must be a 32-bit one, or a sign-extended one.
+            if v != v32 && (v as i64) != i64::from(v32 as u32 as i32) {
+                return Err(format!("{v:#x} is not a 32-bit value"));
+            }
+            return Ok(vec![
+                i_type(0x0F, 0, rt, v32 >> 16),
+                i_type(0x0D, rt, rt, v32 & 0xFFFF),
+            ]);
+        }
+        "nop" => {
+            need(0)?;
+            0
+        }
+        "move" => {
+            need(2)?;
+            r_type(reg(1)?, 0, reg(0)?, 0, 0x25)
+        }
+        "addu" | "subu" | "and" | "or" | "xor" | "nor" | "slt" | "sltu" | "daddu" | "dsubu" => {
+            need(3)?;
+            let funct = match m {
+                "addu" => 0x21,
+                "subu" => 0x23,
+                "and" => 0x24,
+                "or" => 0x25,
+                "xor" => 0x26,
+                "nor" => 0x27,
+                "slt" => 0x2A,
+                "sltu" => 0x2B,
+                "daddu" => 0x2D,
+                _ => 0x2F,
+            };
+            r_type(reg(1)?, reg(2)?, reg(0)?, 0, funct)
+        }
+        "sll" | "srl" | "sra" => {
+            need(3)?;
+            let funct = match m {
+                "sll" => 0x00,
+                "srl" => 0x02,
+                _ => 0x03,
+            };
+            let shamt = val(2)?;
+            if shamt > 31 {
+                return Err(format!("a shift of {shamt} does not fit five bits"));
+            }
+            r_type(0, reg(1)?, reg(0)?, shift_amount(shamt), funct)
+        }
+        "sllv" | "srlv" | "srav" => {
+            need(3)?;
+            let funct = match m {
+                "sllv" => 0x04,
+                "srlv" => 0x06,
+                _ => 0x07,
+            };
+            r_type(reg(2)?, reg(1)?, reg(0)?, 0, funct)
+        }
+        "mult" | "multu" | "div" | "divu" => {
+            need(2)?;
+            let funct = match m {
+                "mult" => 0x18,
+                "multu" => 0x19,
+                "div" => 0x1A,
+                _ => 0x1B,
+            };
+            r_type(reg(0)?, reg(1)?, 0, 0, funct)
+        }
+        "mfhi" | "mflo" => {
+            need(1)?;
+            r_type(0, 0, reg(0)?, 0, if m == "mfhi" { 0x10 } else { 0x12 })
+        }
+        "addiu" | "slti" | "sltiu" | "daddiu" => {
+            need(3)?;
+            let op = match m {
+                "addiu" => 0x09,
+                "slti" => 0x0A,
+                "sltiu" => 0x0B,
+                _ => 0x19,
+            };
+            i_type(op, reg(1)?, reg(0)?, simm(val(2)?)?)
+        }
+        "andi" | "ori" | "xori" => {
+            need(3)?;
+            let op = match m {
+                "andi" => 0x0C,
+                "ori" => 0x0D,
+                _ => 0x0E,
+            };
+            i_type(op, reg(1)?, reg(0)?, uimm(val(2)?)?)
+        }
+        "lui" => {
+            need(2)?;
+            i_type(0x0F, 0, reg(0)?, uimm(val(1)?)?)
+        }
+        "lb" | "lh" | "lw" | "lbu" | "lhu" | "lwu" | "ld" | "sb" | "sh" | "sw" | "sd" => {
+            need(2)?;
+            let op = match m {
+                "lb" => 0x20,
+                "lh" => 0x21,
+                "lw" => 0x23,
+                "lbu" => 0x24,
+                "lhu" => 0x25,
+                "lwu" => 0x27,
+                "ld" => 0x37,
+                "sb" => 0x28,
+                "sh" => 0x29,
+                "sw" => 0x2B,
+                _ => 0x3F,
+            };
+            let (offset, base) = memory(&a[1], symbols)?;
+            i_type(op, base, reg(0)?, offset)
+        }
+        "beq" | "bne" => {
+            need(3)?;
+            let op = if m == "beq" { 0x04 } else { 0x05 };
+            i_type(op, reg(0)?, reg(1)?, branch(2)?)
+        }
+        "beqz" | "bnez" => {
+            need(2)?;
+            let op = if m == "beqz" { 0x04 } else { 0x05 };
+            i_type(op, reg(0)?, 0, branch(1)?)
+        }
+        "b" => {
+            need(1)?;
+            i_type(0x04, 0, 0, branch(0)?)
+        }
+        "blez" | "bgtz" => {
+            need(2)?;
+            let op = if m == "blez" { 0x06 } else { 0x07 };
+            i_type(op, reg(0)?, 0, branch(1)?)
+        }
+        "bltz" | "bgez" => {
+            need(2)?;
+            let rt = u32::from(m == "bgez");
+            i_type(0x01, reg(0)?, rt, branch(1)?)
+        }
+        "j" | "jal" => {
+            need(1)?;
+            let target = val(0)?;
+            if target & 3 != 0 {
+                return Err("a jump target is not word aligned".into());
+            }
+            let here = u64::from(line.address) + 4;
+            if (target ^ here) & 0xF000_0000 != 0 {
+                return Err("a jump target is outside the 256 MiB region".into());
+            }
+            let op: u32 = if m == "j" { 0x02 } else { 0x03 };
+            (op << 26) | ((target >> 2) & 0x03FF_FFFF) as u32
+        }
+        "jr" => {
+            need(1)?;
+            r_type(reg(0)?, 0, 0, 0, 0x08)
+        }
+        "jalr" => {
+            need(1)?;
+            r_type(reg(0)?, 0, 31, 0, 0x09)
+        }
+        "mfc0" | "mtc0" => {
+            need(2)?;
+            let rs = if m == "mfc0" { 0x00 } else { 0x04 };
+            let rd = val(1).or_else(|_| register(&a[1]).map(u64::from))?;
+            if rd > 31 {
+                return Err(format!("CP0 has no register {rd}"));
+            }
+            (0x10 << 26) | (rs << 21) | (reg(0)? << 16) | (shift_amount(rd) << 11)
+        }
+        "eret" => {
+            need(0)?;
+            0x4200_0018
+        }
+        "break" => {
+            need(0)?;
+            0x0000_000D
+        }
+        "syscall" => {
+            need(0)?;
+            0x0000_000C
+        }
+        other => {
+            return Err(format!(
+                "`{other}` is not an instruction this assembler has"
+            ));
+        }
+    };
+    Ok(vec![word])
+}
+
+/// Assembles `source` to start at `base`, with `defines` in place of any
+/// `.equ` of the same name. An error names its line.
+pub fn assemble(source: &str, base: u32, defines: &[(&str, u64)]) -> Result<Image, String> {
+    let mut symbols: BTreeMap<String, u64> = BTreeMap::new();
+    for (name, value) in defines {
+        symbols.insert((*name).to_owned(), *value);
+    }
+    let fixed: Vec<&str> = defines.iter().map(|d| d.0).collect();
+
+    // First pass: addresses and labels. `.equ` is evaluated here, so it
+    // may use only what is defined above it.
+    let mut lines = Vec::new();
+    let mut address = base;
+    for (index, raw) in source.lines().enumerate() {
+        let number = index + 1;
+        let fail = |why: String| format!("line {number}: {why}");
+        let mut text = raw;
+        // A `#` inside a string is not a comment.
+        let mut quoted = false;
+        for (i, c) in raw.char_indices() {
+            if c == '"' {
+                quoted = !quoted;
+            } else if c == '#' && !quoted {
+                text = &raw[..i];
+                break;
+            }
+        }
+        let mut text = text.trim();
+        if let Some(colon) = text.find(':')
+            && !text[..colon].contains('"')
+            && text[..colon]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !text[..colon].is_empty()
+        {
+            let label = &text[..colon];
+            if symbols
+                .insert(label.to_owned(), u64::from(address))
+                .is_some()
+            {
+                return Err(fail(format!("`{label}` is defined twice")));
+            }
+            text = text[colon + 1..].trim();
+        }
+        if text.is_empty() {
+            continue;
+        }
+        let (mnemonic, rest) = match text.find(char::is_whitespace) {
+            Some(space) => (&text[..space], text[space..].trim()),
+            None => (text, ""),
+        };
+        let args = operands(rest);
+        if mnemonic == ".equ" {
+            if args.len() != 2 {
+                return Err(fail("`.equ` takes a name and a value".into()));
+            }
+            if !fixed.contains(&args[0].as_str()) {
+                let value = eval(&args[1], &symbols).map_err(&fail)?;
+                if symbols.insert(args[0].clone(), value).is_some() {
+                    return Err(fail(format!("`{}` is defined twice", args[0])));
+                }
+            }
+            continue;
+        }
+        let words = size(mnemonic, &args).map_err(&fail)?;
+        lines.push(Line {
+            number,
+            mnemonic: mnemonic.to_owned(),
+            args,
+            address,
+        });
+        address += 4 * words;
+    }
+
+    let mut words = Vec::new();
+    for line in &lines {
+        let encoded =
+            encode(line, &symbols).map_err(|why| format!("line {}: {why}", line.number))?;
+        words.extend(encoded);
+    }
+    Ok(Image {
+        base,
+        words,
+        symbols,
+    })
+}

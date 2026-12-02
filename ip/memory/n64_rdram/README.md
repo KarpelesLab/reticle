@@ -1,0 +1,194 @@
+# n64_rdram — the Nintendo 64's RDRAM, on SDRAM, and the RI registers
+
+The console's memory as everything in the console sees it: one port per
+client, arbitrated by fixed priority onto one client port of
+[`sdram_burst`](../sdram_burst), with the RDRAM Interface's eight
+registers beside it. It is step 3 of [`docs/n64.md`](../../../docs/n64.md),
+and the port is that page's §3.3.
+
+**The ninth bit of each byte is not stored.** A word on the port is 18
+bits and only 16 of them go anywhere; [the section below](#the-ninth-bits-which-are-not-here)
+says what is reserved for the rest. Nothing built so far uses them.
+
+**Nothing here has run on a board.** What is checked is what
+`tests/ip_n64_rdram.rs` and `tests/n64_console.rs` check in simulation,
+against the model of the SDRAM that `tests/ip_sdram_burst.rs` holds to
+the part's datasheet.
+
+It was written from the n64brew wiki's *RDRAM Interface*, *RDRAM* and
+*Memory map* pages. **No emulator's source and no other core's source
+was read.**
+
+| module | what it is |
+|---|---|
+| `n64_rdram` | the arbiter, the address and byte order, the 4 MiB limit, the RI registers; the package's `top` |
+| `n64_rdram_cpu` | the processor's client: one 32-bit word of `vr4300`'s bus as one two-word transaction |
+
+`n64_rdram` does not instantiate `sdram_burst`. A console has other
+things in the same SDRAM — its cartridge image, for one — so the
+controller belongs to whoever owns the part, and this block takes one of
+its client ports on the `m_*` side.
+
+## The port
+
+Each client has one; port `p` is bits `[p*W +: W]` of each packed
+vector.
+
+```text
+cmd_valid, cmd_ready        handshake; cmd_ready is a register, up for one cycle
+cmd_we                      1 = write
+cmd_addr[21:0]              sixteen-bit word address in RDRAM: 4M words, 8 MiB
+cmd_len[3:0]                words minus one: 1 to 16 words
+wr_valid, wr_ready,         the write's data, cmd_len + 1 beats, after the
+wr_data[17:0], wr_be[1:0]   command is taken; wr_be[1] is the byte at the
+                            lower address
+rd_valid, rd_data[17:0],    the read's data, in order, rd_last on the
+rd_last                     last; there is no ready
+```
+
+The rules a client keeps are `sdram_burst`'s, because its port is what
+this one becomes:
+
+* **A burst never crosses a 512-word row** of the console's memory:
+  `cmd_addr[8:0] + cmd_len` is at most 511. Nothing here checks it; the
+  model in the tests does.
+* **`cmd_valid` is held until the command is taken**, with its address,
+  direction and length. The arbiter looks, decides, and raises
+  `cmd_ready` in a later cycle.
+* **Write data only after its command**, at any pace.
+* **Read data is not flow-controlled.**
+
+And two things are the console's and not the SDRAM's:
+
+* **Big-endian.** `wr_be[1]` and bits 15:8 are the byte at the lower
+  address. A word is stored in the SDRAM as it stands, so anything else
+  that writes the SDRAM — a board's loader putting a ROM image there —
+  must put the byte at the lower address in bits 15:8 too.
+* **The address is RDRAM's.** Word `a` of RDRAM is SDRAM word
+  `SDRAM_BASE + a`, and `SDRAM_BASE` must be a multiple of 512 so that a
+  row of one is a row of the other.
+
+| parameter | default | |
+|---|---|---|
+| `NPORTS` | 7 | clients; port 0 has the highest priority |
+| `EXPANSION` | 1 | 1 is 8 MiB, the console with an Expansion Pak; 0 is 4 MiB |
+| `SDRAM_BASE` | 0 | where RDRAM's word 0 is in the SDRAM |
+
+## One transaction at a time
+
+The arbiter grants the lowest-numbered port that is asking, passes its
+command to the controller, passes its write beats down or its read words
+up, and only then looks again. `docs/n64.md` gives the order the console
+uses — VI, AI, RDP, RSP, PI, SI, the processor — and why: the VI has a
+deadline, and the processor is the one client that can simply wait.
+
+Serving one at a time is what gives the clients **one order**. The
+controller promises that a port's own commands happen in the order it
+gave them and nothing about two ports; here everything is one port, so a
+read that is granted after a write sees the write, whoever made each.
+
+It is also slow, and plainly so: every transaction pays the arbiter's
+two cycles and the controller's own three-step arbiter and CAS latency
+before the next may start. In `the_lowest_numbered_port_is_served_first`
+a word of the processor's waits 91 clocks behind three eight-word reads.
+A console that needs more will let commands overlap; this one was
+written to be checked first.
+
+**Priority is not preemption.** A VI command arriving in the middle of
+somebody's sixteen-word burst waits for the end of it.
+
+## What is not there
+
+**Above the console's memory.** With `EXPANSION` 0 the upper 4 MiB of
+the port answer as the wiki's *RDRAM Interface* page says memory with no
+module behind it does — "reads will return zero, and writes will be
+ignored" — and `RI_ERROR`'s Ack bit is set, which that page says is what
+a real console's boot code leaves set after probing for the Expansion
+Pak. The read still has its `cmd_len + 1` words and its `rd_last`, and
+the write still takes its beats.
+
+The processor's range goes on to `03EF_FFFF`, beyond what the port can
+address. `n64_rdram_cpu` answers that itself — zero, nothing written —
+and pulses `over`, which sets `RI_ERROR`'s Over bit ("Set when
+reading/writing any addresses in the range `0x0080 0000` to
+`0x03EF FFFF`").
+
+**Not imitated:** the same page shows a real console returning a few
+non-zero words from unmapped memory, every 0x80 bytes in an 8 KiB window
+repeating every 512 KiB, and calls it probably an RI bug. Here unmapped
+memory reads zero everywhere.
+
+## The RI registers
+
+At `0470_0000`, on the register port of `docs/n64.md` §3.2. The block is
+mirrored every 0x20 bytes (the wiki's *Memory map* gives the mask
+`0x001FFFE0`), so only the register number is decoded.
+
+| Offset | Register | Held | Reads |
+|---|---|---|---|
+| 00 | `RI_MODE` | 4 bits | what was written |
+| 04 | `RI_CONFIG` | 7 bits | what was written |
+| 08 | `RI_CURRENT_LOAD` | nothing | bit 0 `RI_ERROR`'s Ack, bits 1 and 2 one, bit 3 `RI_MODE`'s STOP_R, bit 4 `RI_SELECT`'s TSEL[0] — the wiki's "collection of bits from other registers", of which it marks the two ones and the zeros above them TOVERIFY |
+| 0C | `RI_SELECT` | 8 bits | what was written |
+| 10 | `RI_REFRESH` | 23 bits | what was written; the Bank bit does not oscillate |
+| 14 | `RI_LATENCY` | 4 bits | what was written; `0xF` at reset |
+| 18 | `RI_ERROR` | Ack, Over | bit 0 Ack, bit 2 Over; any write clears both. NAck is never set |
+| 1C | `RI_BANK_STATUS` | nothing | zero: no banks are tracked |
+
+They are registers and nothing else. There is no Rambus channel, no
+current calibration and no refresh for them to control; the SDRAM is
+refreshed by its own controller. They exist because software reads them:
+libdragon's boot code skips RDRAM initialisation when `RI_SELECT` is not
+zero, and the console's boot stub leaves it at `0x14`, which is what the
+wiki says IPL3 configures ("TSEL to `0b0001` and RSEL to `0b0100`").
+
+The reset values are zero except `RI_LATENCY`. The wiki's register
+tables give reset values for some fields and not others; where it gave
+none this is zero, and that is a choice.
+
+## The ninth bits, which are not here
+
+Each byte of RDRAM has a ninth bit, visible only to the RDP and the VI,
+which keep coverage in it (the wiki's *RDRAM* page). The port carries
+them as bits 17:16 of a word, one for each byte.
+
+**As built they read as zero and a write of them is dropped.** Every
+client that exists ties them off, as the contract says every client but
+the RDP and the VI must, so nothing is lost yet;
+`the_ninth_bits_are_not_stored` pins that behaviour so that whoever
+builds them has a test to rewrite.
+
+What is reserved for them: the SDRAM is 32 MiB and the console's memory
+is 8, and `examples/n64` keeps SDRAM words `40_0000` to `5F_FFFF` — the
+4 MiB after RDRAM — for nothing else. At one *byte* per RDRAM word that
+region holds the two ninth bits of every word with no read-modify-write,
+because the SDRAM's byte enables then address one word's bits exactly;
+at two bits per word it would need a megabyte and a read before every
+write. Which of those is right depends on how the RDP wants to use them,
+which is why they are not built before it.
+
+## What the tests would and would not catch
+
+`tests/ip_n64_rdram.rs`: `n64_rdram` with three raw clients and
+`n64_rdram_cpu` on a fourth port, on `sdram_burst` at 62.5 MHz and CAS
+latency 2, against the datasheet model.
+
+| Test | Catches | Does not catch |
+|---|---|---|
+| `clients_read_back_what_was_written` | a word stored in the wrong place, a byte enable on the wrong byte, a port given another's data or a wrong `rd_last`, over 360 random bursts with stalls from three clients at once; a word's bytes in the wrong order in the SDRAM; any command that breaks the datasheet at this clock | what the traffic does not provoke; a misreading of the datasheet the model shares with the controller |
+| `the_lowest_numbered_port_is_served_first` | the arbiter's order, including the processor's port being last | starvation over a long run, which fixed priority allows by design |
+| `the_processors_word_goes_in_big_end_first` | `n64_rdram_cpu`'s byte order and each byte enable alone | |
+| `above_eight_megabytes_nothing_answers` | the processor's unmapped range and `RI_ERROR`'s Over | the non-zero words a console returns there |
+| `without_the_expansion_pak_the_upper_half_is_not_there` | a 4 MiB build mirroring or storing its upper half; a read of it with the wrong number of words; `RI_ERROR`'s Ack | |
+| `the_ri_registers_hold_what_software_writes` | widths, reset values, the mirror, `RI_CURRENT_LOAD`'s read | whether those are a console's values where the wiki says TOVERIFY |
+| `the_ninth_bits_are_not_stored` | this page's claim about what is missing | |
+
+Broken on purpose, each of these was caught by the test named: the
+priority reversed; a 4 MiB build with no limit; byte enables ignored;
+`RI_ERROR` reading zero; in `n64_rdram_cpu`, the two halves of a word
+swapped on a read, and its byte enables swapped (the last by the
+console's tests, whose program stores bytes).
+
+**Not verified at all:** anything on a board; the timing of anything
+against a console's; `RI_MODE`, `RI_CONFIG` and `RI_REFRESH` having any
+effect, because they have none.
