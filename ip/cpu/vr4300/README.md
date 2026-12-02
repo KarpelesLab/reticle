@@ -73,7 +73,7 @@ exception handlers and TLB traffic, so that is a number about the corpus.)
 
 The part runs at 93.75 MHz and at best retires an instruction a cycle.
 To keep up with that best case this core would need about 215 MHz, which
-no Artix-7 gives. At the 68 MHz its routed estimate allows (the end of
+no Artix-7 gives. At the 71 MHz its routed estimate allows (the end of
 this page) it delivers about 30 million instructions a second, against
 the part's ceiling of 93.75 million. **How far the real console falls
 short of its own best case is not known here** — its caches miss into
@@ -342,49 +342,71 @@ register file is read through two ports where a clocked read would let
 it be block RAM. A core that had to be small could be made noticeably
 smaller; this one was written to be checked.
 
-**Timing: 14.56 ns between registers, 68 MHz.** That is the flow's own
-timing model (`--timing-driven`, fitted to Vivado's timer at grade 2)
-for the core behind a four-pin harness — its inputs out of a shift
-register, its registered outputs XORed to one pin, on pins R4, T1, U2
-and U3 of bank 34, as the H.264 blocks were timed:
+**Timing: 13.6 ns between registers without the FPU and 14.2 ns with
+it — 73 and 71 MHz.** That is the flow's own timing model
+(`--timing-driven`, fitted to Vivado's timer at grade 2) for the core
+behind a four-pin harness, `testdata/ip/vr4300_timing.v` — its inputs
+out of a shift register, its registered outputs XORed to one pin, on
+pins R4, T1, U2 and U3 of bank 34:
 
 ```sh
-reticle fpga harness.v ip/cpu/vr4300/rtl/*.v --top vr4300_harness \
-    --device xc7a100t-fgg484 --speed-grade 2 --constraints harness.rcf \
-    --timing-driven --place-effort 1 --bitstream harness.bit \
-    --timing-endpoints endpoints.txt
+reticle fpga testdata/ip/vr4300_timing.v ip/cpu/vr4300/rtl/*.v \
+    --top vr4300_timing --param FPU=1 \
+    --device xc7a100t-fgg484 --speed-grade 2 \
+    --constraints testdata/ip/vr4300_timing.rcf \
+    --timing-driven --place-effort 1 --region 60,78,147,162 \
+    --bitstream harness.bit --timing-endpoints endpoints.txt
 ```
 
-`routed timing estimate: sys 14.56 ns of 10 ns`, with 3 568 of the
-core's endpoints later than 10 ns. The latest paths, by the register
-they end at:
+Measured on 2026-12-02, each build alone, on a machine at a load
+average near 40:
+
+| | region | routed estimate | endpoints later than 10 ns | the build took |
+|---|---|---|---|---|
+| without the FPU | the default, a box around the pins | 14.86 ns | | 12 min |
+| without the FPU | `60,78,147,162` | **13.64 ns** | 3 226 | 13 min |
+| with the FPU | the default | does not place: 12 560 table sites wanted, 11 200 loaded | | |
+| with the FPU | `60,78,147,162` | **14.15 ns** | 4 182 | 16 min |
+
+**The FPU does not set the limit.** The latest paths with it, by the
+register they end at:
 
 | Ends at | ns | What the path is |
 |---|---|---|
-| `xl_pfn`, `xl_v`, `xl_d` | 14.56 | the TLB search: 27 masked bits compared in 32 entries, a priority encode, a read of the matching entry out of distributed RAM, the frame select. Fifteen lookup tables and a RAM read, and 12.5 ns of the 14.56 is wire |
-| `u_md.hi_r` | 13.73 | the multiplier's partial sum or the divider's subtract, with its operand selection |
-| `ehi_vpn2`, `pagemask`, `ehi_asid` | 13.35 | TLBR, through the same RAM read |
-| the register file's write enable | 13.10 | EXEC: operands, the adder, overflow and trap, and so whether anything is written |
+| `xl_v`, `xl_pfn`, `xl_d` | 14.15 | the TLB search: 27 masked bits compared in 32 entries, a priority encode, a read of the matching entry out of distributed RAM, the frame select |
+| `ehi_vpn2`, `ehi_r`, `ehi_asid`, `pagemask` | 13.63 | TLBR, through the same RAM read |
+| `u_md.hi_r` | 13.25 | the multiplier's partial sum or the divider's subtract, with its operand selection |
+| `st_lo`, `entrylo0` | 12.7 | CP0 writes out of EXEC |
+| `u_fpu.mag`, `u_fpu.k_res`, the floating-point registers' write data | **12.1** | the unit's own worst: the shifter and the adder into the magnitude register, and rounding into the result |
 
-Three things qualify the figure:
+Without it the same search is 13.45 ns and the register file's write
+enable — EXEC's operands, the adder, overflow and trap — is the latest at
+13.64. The core's paths are half a nanosecond later with the unit beside
+them, which is a fuller region and another placement and not a path
+through the unit.
 
-- **It is at `--place-effort 1`**, a tenth of the default, because the
-  machine was running seven other builds at a load average over 150 and
-  this run took 74 minutes as it was; a run at the default effort was
-  stopped before it had placed. A full-effort placement is normally
-  better, and most of the worst path is routing.
+What qualifies these figures:
+
+- **The loaded region moves the estimate by more than the FPU does.**
+  `reticle fpga` loads the fabric around the constrained pins, 11 200
+  table sites here, and places inside that; the core alone is 14.86 ns
+  there and 13.64 in a box with half as much again. An earlier version
+  of this page gave 14.56 ns for the default box and 74 minutes for the
+  build, at a load average over 150. All of these are one core.
+- **It is at `--place-effort 1`**, a tenth of the default. A
+  full-effort placement is normally better, and most of the worst path
+  is routing. It has not been run.
 - **The search is the worst path, and it already has a state to
   itself.** Registering the 32 match bits and encoding them in a second
   cycle would take it off the top of the list, at one more clock for
-  every access through the TLB, and leave the multiplier's 13.7 ns as
-  the limit. Not done.
-- **Nothing has been run on a part.** The bitstream that build wrote was
-  never loaded anywhere. Its own check passed: 601 542 configuration
-  bits set, all of them decoded back through the database with none
-  unexplained, and the interconnect arcs they select are exactly the
-  ones the router chose.
+  every access through the TLB. Not done.
+- **Nothing has been run on a part.** The bitstreams these builds wrote
+  were never loaded anywhere. Their own check passed, for each: with the
+  FPU 848 814 configuration bits set, without it 615 722, all of them
+  decoded back through the database with none unexplained, and the
+  interconnect arcs they select are exactly the ones the router chose.
 
-So: 68 MHz as built, perhaps 73 with the search split, and not 93.75.
+So: about 71 MHz as built with the FPU, and not 93.75.
 
 ## The FPU
 
