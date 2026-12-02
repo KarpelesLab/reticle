@@ -353,18 +353,46 @@ commit before and on this one:
 | | before | with scaling matrices |
 |---|---|---|
 | LUT6 | 23 622, 10 levels | 23 947, 10 levels |
-| flip-flops | 7 568 | 7 661 |
+| flip-flops | 7 568 | 7 688 |
 | distributed RAM cells | 61 RAM32M, 24 RAM32X1D, 21 RAM64M, 3 RAM64X1D | the same and 12 RAM64M more (the weights) |
 | block RAM, DSP48E1, SRL16E | 8 + 5, 20, 112 | the same |
 | CARRY4 | 1 793 | 1 839 |
 
-**325 lookup tables and 93 flip-flops**, no multiplier block: the
+**325 lookup tables and 120 flip-flops**, no multiplier block: the
 table, three small products for the DC paths and one for the blocks.
 (The "before" column is two lookup tables under the table above for the
 same RTL: the flow moved in between.) `h264_residual` alone is 5 653 for
 5 376, `h264_tokin` 3 927 for 3 893.
 
-**Routed with scaling matrices: not measured when this was written.** The routed figures below are the design before them.
+**Routed with scaling matrices, as first written: 22.24 ns of 10 by the
+flow's estimate — and that path does not exist.** Built as the figures
+below were (`testdata/ip/h264_recon_fpga.v`, the four pins of
+`testdata/ip/h264_dec_fpga.xdc`, `--region 0,0,147,208 --max-pips
+90000000 --timing-driven --place-seed 1`, grade 2): 1 817 975 set bits,
+all decoded, none unexplained, the arcs exactly the router's. Its latest
+endpoint was `h264_residual`'s `t_d`, by a path from the macroblock
+counter through the descriptor ring, the weights' table and the three
+adders of weight x normAdjust (10.6 ns to there) *and on through the
+multiplier* to `t_d`. The register between them, `lsq`, had gone into
+the DSP block as its `B` register (`BREG` 1 in the mapped netlist, on
+this block and on the four of the Intra_16x16 DC), and the flow's timing
+model gives a `DSP48E1` the registers of its operand with fewer
+(`src/fpga/xray/timing.rs`, `dsp_timing`): the level's operand has none,
+so the block was timed as combinational from `B` too. In the part the
+first half ends at that register.
+
+So the LevelScale registers are reset with the rest of the stage's
+state, and the flow then leaves them flip-flops of
+the fabric: `BREG` 0 on every block again, 27 flip-flops more than the
+first build had (7 688: the table above is this design), the lookup
+tables unchanged. **What that design routes at was not
+measured when this was written**: the build was still placing after an
+hour, on a machine at a load above 100. What is known of it is the first
+build's other endpoints, which the change does not touch: the raster
+path of `h264_intra` (`colb`) at 18.10 ns and the first half of the path
+above at 10.6. The same build of the design *before* scaling matrices,
+for a like-for-like figure against the 16.39 ns below (an earlier build
+of the flow, and a harness that was not kept), was not finished either.
 
 Each module on its own, the same way: `h264_intra` 7 179, `h264_residual`
 5 376 (4 054 before; `h264_itrans8` is 1 196 of it), `h264_tokin` 3 893

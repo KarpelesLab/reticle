@@ -411,10 +411,22 @@ module h264_residual (
                                  {1'b0, norm_adjust(dm_cb[2:0], 2'd0)});
     wire [13:0] ls_dccr_n = wmul(mb_inter ? w00[47:40] : w00[23:16],
                                  {1'b0, norm_adjust(dm_cr[2:0], 2'd0)});
-    always @(posedge clk) begin
-        ls_dcy  <= ls_dcy_n[12:0];
-        ls_dccb <= ls_dccb_n[12:0];
-        ls_dccr <= ls_dccr_n[12:0];
+    // Reset like the rest of this stage's state, which also keeps them
+    // flip-flops of the fabric: without it the flow takes a register in
+    // front of a multiplier into the DSP block as its `B` register, and
+    // then times the block as if it had none, because its other operand
+    // has none -- a path from the QP through the block that does not
+    // exist (22.2 ns reported, measured on 2 December 2026).
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            ls_dcy  <= 13'd0;
+            ls_dccb <= 13'd0;
+            ls_dccr <= 13'd0;
+        end else begin
+            ls_dcy  <= ls_dcy_n[12:0];
+            ls_dccb <= ls_dccb_n[12:0];
+            ls_dccr <= ls_dccr_n[12:0];
+        end
     end
 
     // -----------------------------------------------------------------
@@ -529,8 +541,10 @@ module h264_residual (
     wire [5:0]  rd_norm = rd_is8 ? norm_adjust8(rd_dm[2:0], pos_class8({blk[1:0], pos}))
                                  : {1'b0, norm_adjust(rd_dm[2:0], pos_class(pos))};
     reg  [13:0] lsq;
-    always @(posedge clk) begin
-        lsq <= wmul(rd_w, rd_norm);
+    // Reset for the reason `ls_dcy` is, above.
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) lsq <= 14'd0;
+        else        lsq <= wmul(rd_w, rd_norm);
     end
 
     // Scale stage: the transform's input.

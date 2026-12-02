@@ -592,7 +592,12 @@ commit before and this one:
 resolution and the default lists' table. Two block RAMs more and one
 smaller: the lists themselves (4 096 x 8, a `RAMB36E1`), and the SPS
 store, which the sixteen bits of list flags take from 95 bits to 111 and
-so from a `RAMB18E1` to a `RAMB36E1`. Routed: not measured when this was written; *Timing* above is the parser before them.
+so from a `RAMB18E1` to a `RAMB36E1`. **Routed: not measured when this
+was written**; *Timing* above is the parser before them. A build behind
+`testdata/ip/h264_parse_fpga.v` on the whole die was still placing after
+an hour on a machine at a load above 100. The lists are parsed and sent
+in states of their own that read no bin and no CAVLC code, and the
+mapped depth is unchanged; neither is a measurement.
 
 The lookup tables are the machine that picks the next bin and its context
 — some twenty ctxIdx sums, one for each place a bin is asked for — the two

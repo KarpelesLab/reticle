@@ -361,9 +361,9 @@ weighted prediction and with it:
 |---|---|---|---|---|---|---|---|
 | before weighted prediction | 45 849 (72 %) | 14 363 | 3 250 | 1 601 / 360 | 24 `RAMB36E1`, 7 `RAMB18E1` | 21 | 10 |
 | with it | 46 191 (73 %) | 14 749 | 3 341 | 1 621 / 363 | 24 `RAMB36E1`, 7 `RAMB18E1` | 21 | 10 |
-| and with scaling matrices | 46 853 (74 %) | 14 945 | 3 380 | 1 591 / 347 | 26 `RAMB36E1`, 6 `RAMB18E1` | 21 | 10 |
+| and with scaling matrices | 46 853 (74 %) | 14 972 | 3 380 | 1 591 / 347 | 26 `RAMB36E1`, 6 `RAMB18E1` | 21 | 10 |
 
-Scaling matrices are **662 lookup tables, 196 flip-flops and two block
+Scaling matrices are **662 lookup tables, 223 flip-flops and two block
 RAMs** (the lists' store, and the SPS store grown past a `RAMB18E1`),
 and no DSP block; the two stages mapped alone grow by 274 and 325 (their
 READMEs).
