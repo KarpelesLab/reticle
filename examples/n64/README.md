@@ -440,19 +440,43 @@ as first built, this paragraph said the console did not fit.)
 
 ## Timing
 
-**With the processor's caches the console does not meet its clock:
-16.35 ns of 16.** Twelve endpoints are late, all of them the write data
+**The console as it now is meets its clock, on two seeds of two:
+15.32 ns and 14.83 ns of 16.** That is the console with the processor's
+FPU, caches and timing pass, `n64_rsp` after its own timing pass (its
+register port registered both ways), and the first two stages of
+`n64_rdp`: 33 253 LUT6. By a build of the flow that grows and legalises
+its own region — the command below with the RDP's sources added,
+without `--param CACHE=0` and without `--region` or `--max-pips`, and
+`--place-seed 1` or `2`; it loaded 24,26 to 147,206 — at
+`--place-effort 1`, 20 and 17 minutes:
+
+| seed | routed estimate | signals routed | bits set, unexplained | arcs |
+|---|---|---|---|---|
+| 1 | **15.32 ns** | 51 766 of 51 766 | 2 190 467, 0 | exactly the router's and the block RAM ties |
+| 2 | **14.83 ns** | 51 766 of 51 766 | 2 173 611, 0 | the same |
+
+No endpoint is late on either. **The latest group is now the VI's**:
+the twelve bits of `vi.left`, its count of words still to read, at
+15.32 and 14.83 ns; then two endpoints of the processor's FPU at 14.55
+and 14.73; and on seed 1 four of the RSP's vector registers at 13.76.
+63 endpoints are over 13 ns on seed 1 and 28 on seed 2. The path into
+`vi.left` was not traced; it is this branch's block and the next thing
+to shorten. The path from the processor through the RSP's rotator, in
+the table below, is gone from the list: the RSP's port is registered.
+This is before RDRAM's ninth bits are stored and before MI's repeat
+mode, both of which add logic on the processor's way into RDRAM.
+
+**What it was with the caches and before those timing passes: 16.35 ns
+of 16, late.** Twelve endpoints were late, all of them the write data
 of one lane of the RSP's vector registers. That is the console of
 commit `6f78818c` — the caches in, no RDP yet, the processor before
 its timing pass — by the command below without `--param CACHE=0`, one
 seed, 31 minutes: all 44 227 signals routed, `decoded: 1928599 bit(s)
 over 14272 tile(s) into 1218134 feature(s) ... 0 bit(s) unexplained`,
 and `the interconnect arcs those bits select are exactly the ones the
-router chose and the block RAM ties added`. **The console as it now is,
-with the RDP's first two stages and the processor's timing pass, has
-not been placed and routed.**
+router chose and the block RAM ties added`.
 
-**The latest path is not inside any one block.** It was listed pin by
+**The latest path then was not inside any one block.** It was listed pin by
 pin for the cached console (a scratch build of the flow that prints
 every path within 2.5 ns of the period, not only the late ones). It
 begins in the processor and ends in the RSP's vector registers:
