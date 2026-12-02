@@ -1016,6 +1016,11 @@ only piece that exists, so the clock is a plan and not a promise.
   harnesses are 10.85, 9.67 and 10.52 ns, the last with the sound
   processor's multicycle exception. The console as a whole has not been
   placed and routed.
+- **The whole console routes at 10.80 and 10.57 ns on two seeds**
+  (3 December 2026, the flow's own model; `examples/snes/README.md` has
+  the table), against 12.0 ns at 83.333 MHz and 11.64 ns at 85.909 MHz,
+  with two multicycle exceptions a board top carries over. It was
+  15.45 ns before the processor chip's bus went through a register.
 - So **83.333 MHz — half of a 166.67 MHz the board already makes for
   its SDRAM — is a console 3.0 % slow** (58.3 frames a second) with its
   sound at the right pitch (`ACLK_INC` = 412317), and has the SDRAM

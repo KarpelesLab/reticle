@@ -58,9 +58,26 @@ six (`examples/snes/README.md`). `VERSION` is what `$4210`
 reports, 2 by default.
 
 The byte read is taken at the edge that ends the strobe, into a
-register, and the core is advanced one system clock later — so the
-path from a memory to the core's arithmetic starts at a flip-flop, and
-`a_addr` changes one system clock *after* each strobe.
+register, and the core is advanced **two** system clocks later; the
+core's address, data and strobes come out through a register in their
+turn. So `a_addr` changes three system clocks *after* each strobe, and
+every cycle is still its exact length from strobe to strobe.
+
+That shape is for timing, and it gives a board one thing to carry over:
+**the core's registers may take two clock periods.** They change only
+when the core is advanced, which is once in six master clocks at the
+least, and the byte they read has by then stood in `din_q` for a clock:
+
+```text
+set_multicycle_path 2 -setup -to <this instance>.u_core.*
+```
+
+`examples/snes/README.md` has the whole console's routed estimate with
+it, the test that holds the console to the spacing it rests on, what
+the exception relaxes that it should not (the core's clock-enable pin),
+and the form Vivado wants. Without it the core's own longest path —
+its opcode register through the arithmetic to the Z flag — is what
+limits a console.
 
 ## What is checked and what is quoted
 
@@ -217,6 +234,11 @@ reticle fpga testdata/cpu5a22/timing_harness.v ip/cpu/cpu5a22/rtl/cpu5a22.v \
     --constraints testdata/cpu5a22/timing_xc7a100t_fgg484.rcf \
     --timing-driven --bitstream /tmp/harness.bit
 ```
+
+*This estimate is of the package as it was on 2 December 2026, before
+HDMA and before the registers of the paragraph above; it has not been
+run again alone. The console's estimate in `examples/snes/README.md` is
+the current one.*
 
 `routed timing estimate: sys 10.85 ns of 11.64 ns` — **92 MHz**, asked
 for the 85.909 MHz that `docs/snes.md` plans, so it meets the plan with

@@ -99,9 +99,9 @@ machine, and the console divides it by `MCLK_DIV` (4) itself.
   2.048 MHz ÷ clock keeps the sound's pitch, `CLK_DIV` the serial rate,
   `MCLK_DIV` may be raised to 5, 6 or 7.
 - What it does need: **at least four clocks to a master clock**, and a
-  period the logic meets. "Timing" below has the estimate: 11.88 ns
-  routed, against the 12.0 ns of 83.333 MHz. `snes_apu`'s multicycle
-  exception is part of that, and a board top must carry it over.
+  period the logic meets. "Timing" below has the estimate: 10.80 and
+  10.57 ns routed on two seeds, against the 12.0 ns of 83.333 MHz, with
+  two multicycle exceptions that a board top must carry over.
 - **The first board runs it at 83.333 MHz**, exactly half of the
   166.67 MHz its SDRAM controller runs at and from the same PLL, with
   `ACLK_INC` = 412317. That is a console 3.0 % slow — 58.3 frames a
@@ -140,15 +140,15 @@ size; from its header if it trusts it) and drops `hold`.
 
 **The processor is not made to wait.** A bus cycle is as long as the
 part's whatever the memory does. The console asks for a byte in the
-third clock of the access that needs it, once per new address, and
+fifth clock of the access that needs it, once per new address, and
 takes it in the access's last clock; if it has not come, the processor
 gets the byte before and `rom_late` goes high for good. From the clock
 of `rom_rd` to the last clock `rom_ready` may first be high in:
 
 | Bus cycle | Console clocks the ROM has |
 |-----------|----------------------------|
-| eight master clocks: every ROM cycle until a program sets `$420D` | 28 |
-| six master clocks: banks `$80`–`$FF` once it has | 20 |
+| eight master clocks: every ROM cycle until a program sets `$420D` | 26 |
+| six master clocks: banks `$80`–`$FF` once it has | 18 |
 
 **Refresh is kept out of the way.** An SDRAM has to be refreshed
 every 7.8 µs, a read that arrives as a refresh begins waits for it,
@@ -182,13 +182,13 @@ as a cycle across the console's own refresh pause is:
 | in another row, or the first after a refresh | 10 to 12 | 1384 |
 | the first after the loader's writes | 24 | 1 |
 
-- **The fast cycle's 20 is met, with eight clocks in hand**, and so is
-  the slow cycle's 28. Of 390 refreshes **none fell between a read's
+- **The fast cycle's 18 is met, with six clocks in hand**, and so is
+  the slow cycle's 26. Of 390 refreshes **none fell between a read's
   asking and its answer**, and the longest gap between two was 1072
   controller cycles of the 1302 the part allows.
 - The first read after the board's last write took 24: the controller
   was still finishing the writes. It is the reset vector's, which is a
-  slow cycle, so it is in time by four clocks; a board that waits a
+  slow cycle, so it is in time by two clocks; a board that waits a
   moment between its last write and dropping `hold` does not see it.
 - `FASTROM = 0` is still there — it makes the console ignore `$420D`,
   so that every ROM cycle is a slow one — for a memory this is not true
@@ -272,7 +272,7 @@ clocks to the master clock:
 | `a_mode_1_picture_set_up_by_a_program_hashes_as_the_model_says` | a program sets mode 1 by register writes and loads tiles, a tile map, the palette and two sprites by DMA; six lines of the picture, each pixel taken with its own coordinates at `vid_valid`, hash as `tools/ppu5c77_model.py` says for the same writes; `vid_hsync` once every 1364 master clocks | anything the model has wrong too; a write made while a line is drawn (everything is written under forced blank); the other 218 lines; `vid_vsync` and `vid_frame`, which a run this short does not reach |
 | `the_picture_script_and_trace_are_what_the_model_says` | the committed script is the program's writes and the committed trace is the model's, today | — |
 | `the_whole_console_tests_catch_each_deliberate_fault` (`#[ignore]`: four minutes) | five faults — every sound port wired as port 0, the ports never written, a long dot made short, a DMA pattern broken, a transfer's last byte dropped — each failing one of the two tests above. *Run*, 3 December 2026: all five caught | a fault not on the list |
-| `a_rom_outside_is_in_time_at_the_deadline_and_late_a_clock_past_it` | with the ROM on `rom_*` and a memory that answers in a set number of clocks: the same program in the same number of clocks whether it answers in 4 or in 20; `rom_late` low at 20 and high at 21; and with `FASTROM = 0`, low at 28 and high at 29 | what a real memory takes — that is the SDRAM test's, below |
+| `a_rom_outside_is_in_time_at_the_deadline_and_late_a_clock_past_it` | with the ROM on `rom_*` and a memory that answers in a set number of clocks: the same program in the same number of clocks whether it answers in 4 or in 18; `rom_late` low at 18 and high at 19; and with `FASTROM = 0`, low at 26 and high at 27 | what a real memory takes — that is the SDRAM test's, below |
 | `the_console_keeps_its_promise_of_quiet_through_a_dma_from_rom`, and the test above | `rom_quiet` comes at least four times as often as an SDRAM needs a refresh, and no `rom_rd` ever follows one by fewer than thirteen clocks (the soonest seen: 19) — through a program's fast and slow sections and through nine DMA transfers out of the ROM | a memory slow enough that few bytes arrive early: it would be told less often, and the controller's own bound would then decide |
 | `both_cartridge_maps_and_the_battery_ram_are_where_the_documents_put_them` | HiROM and LoROM offsets, the image's mask, battery RAM and its mirrors, by a program for each | an image over 4 MiB; ExHiROM; RAM over 32 KiB |
 | `hold_keeps_the_console_in_reset_and_lets_it_start_again` | while `hold` is high: no bus cycle, no pixel, no sample, the raster at 0, 0; after it, the program again from reset | the memories' contents across it, which are kept and not checked |
@@ -332,58 +332,109 @@ in SDRAM it is 72. The part has 63 400 LUT6 and 135 RAMB36E1: 14 % of
 its logic and 59 % of its block RAM, before a frame buffer and with
 the picture unit and the sound module both unfinished.
 
-## Timing: 11.88 ns routed on the XC7A100T, by the flow's own model
+## Timing: 10.80 and 10.57 ns routed on the XC7A100T, by the flow's own model
+
+The whole console — all of its work RAM and battery RAM, the DSP, every
+picture mode, the ROM outside — behind a four-pin harness
+([`testdata/snes/timing_harness.v`](../../testdata/snes/timing_harness.v)),
+on an XC7A100T-FGG484 at speed grade 2. *Run*, 3 December 2026, with
+the flow of branch `feat/xc7-whole-device` (commit `d03677e2`), which
+is the first that can place this many block RAMs.
+
+| Tree | Constraints | Seed | Routed estimate | Bits set | Unexplained | Arcs |
+|------|-------------|------|-----------------|----------|-------------|------|
+| before any of this | 12.0 ns, the sound processor's exception | 2 | **15.45 ns**: 931 endpoints late | 872 882 | 0 | the router's |
+| the core's bus registered | the same | 2 | 11.98 ns | 939 286 | 0 | the router's |
+| the same | 11.0 ns asked | 2 | 11.55 ns | 864 082 | 0 | the router's |
+| as it stands | 11.0 ns asked, both exceptions | 2 | **10.80 ns** | 870 064 | 0 | the router's |
+| as it stands | 11.0 ns asked, both exceptions | 3 | **10.57 ns** | 871 864 | 0 | the router's |
+
+"The router's" is the flow's own sentence: *the interconnect arcs those
+bits select are exactly the ones the router chose and the block RAM
+ties added*.
 
 ```sh
 reticle fpga testdata/snes/timing_harness.v \
     examples/snes/rtl/snes_console.v examples/snes/rtl/snes_main.v \
     ip/cpu/cpu5a22/rtl/cpu5a22.v ip/cpu/w65c816/rtl/w65c816.v \
-    ip/video/ppu5c77/rtl/ppu5c77.v ip/audio/snes_apu/rtl/snes_apu_ipl.v \
-    ip/audio/snes_apu/rtl/snes_apu.v ip/cpu/spc700/rtl/spc700.v \
+    ip/video/ppu5c77/rtl/ppu5c77.v \
+    ip/audio/sdsp/rtl/sdsp_gauss.v ip/audio/sdsp/rtl/sdsp.v \
+    ip/audio/snes_apu/rtl/snes_apu_ipl.v ip/audio/snes_apu/rtl/snes_apu.v \
+    ip/cpu/spc700/rtl/spc700.v \
     ip/bus/uart/rtl/uart_tx.v ip/bus/uart/rtl/uart_rx.v ip/bus/uart/rtl/uart.v \
     --top timing_harness --device xc7a100t-fgg484 --speed-grade 2 \
-    --constraints testdata/snes/timing_xc7a100t_fgg484.rcf \
-    --timing-driven --bitstream /tmp/harness.bit
+    --constraints testdata/snes/timing_xc7a100t_fgg484_tight.rcf \
+    --timing-driven --place-seed 2 --bitstream /tmp/harness.bit
 ```
 
-`routed timing estimate: sys 11.88 ns of 12 ns` — the whole console,
-ROM outside, behind a four-pin harness
-([`testdata/snes/timing_harness.v`](../../testdata/snes/timing_harness.v)),
-asked for the 83.333 MHz the first board gives it. The build decoded
-cleanly: **550 266 configuration bits set, 0 unexplained**, and the
-interconnect arcs they select are exactly the ones the router chose and
-the block RAM ties added. *Run*, 3 December 2026.
+**Why the constraints file asks for 11.0 ns.** The console runs at
+83.333 MHz, 12.0 ns. The flow works for the period it is given and
+stops when it has it — asked for 12.0 it returned 11.98 — so
+`timing_xc7a100t_fgg484_tight.rcf` asks for more than is needed, to
+find out what there is, and the answer is read against 12.0: **1.2 ns
+and 1.4 ns in hand** on the two seeds. `timing_xc7a100t_fgg484.rcf` is
+the honest 12.0. By the same estimate the exact console at 85.909 MHz
+(11.64 ns) is met too.
 
-What that number is and is not:
+**What was late, and what was done.** Each fix is where a bus cycle
+already had the clock to spare, and every test of the console passes
+with them — cycle lengths, strobes and flags on the master clocks they
+were on:
 
-- **It is met by 0.12 ns.** That is no margin: one seed, and the
-  placement's own estimate before routing was 16 ns.
-- It is the flow's timing model, **an estimate, not a sign-off**, and
-  not a measurement on a part. Vivado was not run. No bitstream of it
-  has been loaded into anything.
-- **It is not 85.909 MHz**, which is 11.64 ns: by this estimate the
-  exact console does not meet its clock on this part as it stands.
-- It includes `set_multicycle_path 4 -setup -to
-  u_console.u_apu.u_cpu.*`, which `ip/audio/snes_apu/README.md`
-  explains and says relaxes one path it should not.
-- **The harness has a quarter of the work RAM and a sixteenth of the
-  battery RAM.** The console holds 80 RAMB36E1 with its ROM in block
-  RAM and 72 with it outside; this repository's place and route
-  refuses more than 45 on this part (`the design needs 72 bram36
-  site(s) and the part has 45`), though the part has 135: that is the
-  region of the part the flow loads, **the flow's limit as of
-  3 December 2026**, and it is being lifted. So the
-  harness is built with `WRAM_BYTES` = 32768 and `SRAM_BYTES` = 2048:
-  41 blocks. The logic is the console's; what the estimate does not
-  see is the multiplexer behind work RAM's four blocks to a bit, and
-  the wires to 31 more blocks. **The full console has not been placed
-  by this flow**, and this estimate should be run again when it can
-  be. It was also run before `rom_quiet` existed, which is a counter of
-  four bits and a flip-flop.
-- Before this was run the console's longest path, 24 lookup tables as
-  mapped, went from the processor's address through the picture unit's
-  read multiplexer and back into the processor chip's data register.
-  `snes_main` now registers bus B's address on its way out and its
-  read data on its way back; an access holds both for a whole bus
-  cycle, so the two clocks cost nothing a program can see, and every
-  test of the processor chip's timing passes unchanged.
+| Late (of 931 at first) | Where it started and went | What was done |
+|------------------------|---------------------------|---------------|
+| work RAM 708, battery RAM 64, the sound ports 64, the ROM port 33, the serial register 9, and the processor chip's own data registers | a register of the core, through its address adder, then a decoder, to a memory's pins | `cpu5a22` takes the core's address, data and strobes through a register |
+| work RAM's write enables, 170 at 11.58 | the registered address, through the cycle-length table, to "the cycle ends", to 32 blocks | the count a cycle ends at is a register |
+| the core's flags, 11.55 | the core's opcode register through its arithmetic | **an exception, not a change**: below |
+| the DSP's registers 22, a timer 4, the sound ports 2 | the sound processor's instruction register, through its address, to a decoder | `snes_apu` decodes through a copy of the processor's bus loaded every clock, and reads the DSP register `$F2` names in every cycle |
+
+**The two exceptions a board top must carry over**, with the instance
+paths its own hierarchy gives:
+
+```text
+set_multicycle_path 2 -setup -to u_console.u_main.u_cpu.u_core.*
+set_multicycle_path 4 -setup -to u_console.u_apu.u_cpu.*
+```
+
+The first is new. The core takes a cycle once in 24 clocks at the
+least, and `cpu5a22` now advances it two clocks after the byte it reads
+went into a register, so every path into a register of the core has
+two periods. `the_processors_are_enabled_as_rarely_as_their_timing_exceptions_assume`
+holds the console to both halves of that — never fewer than 24 clocks
+between two cycles, the byte unchanged in the clock before the core
+takes it — and to the nine clocks the sound processor's exception asks
+for (it has 83). **What that test cannot do is see a late path.** And
+both exceptions, in the form this repository's flow takes them, name
+registers and so also relax each register's clock-enable pin, which is
+a single-clock path: `ip/audio/snes_apu/README.md` says so of the
+second, and the same is true of the first — `ce_core`, one register
+fanning out to the core's two hundred. A board should look at that net
+in its own tool's report. For Vivado the exception belongs on the data
+pins:
+
+```tcl
+set_multicycle_path 2 -setup -to [get_pins -hier -filter {NAME =~ */u_core/*/D}]
+set_multicycle_path 1 -hold  -to [get_pins -hier -filter {NAME =~ */u_core/*/D}]
+```
+
+(written from the command's documentation; Vivado was not run).
+
+What these numbers are and are not:
+
+- The flow's timing model, **an estimate, not a sign-off**, and not a
+  measurement on a part. Vivado was not run. No bitstream of the
+  console has been loaded into anything.
+- Two seeds, and each route is some twenty minutes of one core.
+- The harness's own registers stand where a board's frame buffer, ROM
+  adapter and pads will: a board's paths into and out of the console
+  are the board's.
+
+> **As it was, 3 December 2026, earlier the same day: 11.88 ns.** The
+> first account under this heading was of a console with a quarter of
+> its work RAM and a sixteenth of its battery RAM, without the DSP and
+> with the picture unit's first two modes, because the flow then placed
+> 45 of the part's 135 block RAMs: `routed timing estimate: sys 11.88 ns
+> of 12 ns`, 550 266 bits, 0 unexplained. It was met by 0.12 ns on one
+> seed and said so. The full console, when the flow could place it,
+> routed at 13.50 ns and then, with the DSP and the rest of the picture
+> unit, at the 15.45 ns of the table's first row.

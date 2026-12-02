@@ -174,6 +174,16 @@ timing-driven flow applies a multicycle exception by its end point
 only, those end points are also reached by single-clock paths, and they
 meet the period as they stand.
 
+**Two things were changed for the console's timing** (3 December
+2026, by the console's side; `examples/snes/README.md` has the routes).
+The registers and timers decode the processor's address, data and
+strobes through a copy loaded every clock, which is the processor's own
+by the next `cpu_ce` even at two clocks to a cycle; and the DSP
+register `$F2` names is read in the middle of *every* processor cycle
+and not only of one that reads `$F3`, so that the processor's address
+has no part in the DSP's register address. Every test here passes
+unchanged but for one fault's text.
+
 **None of this is tested.** The tests run with an `aclk_en` every
 second, fifth and twelfth clock, where the argument does not hold or
 barely holds, and no simulation of this kind can see a late path at
