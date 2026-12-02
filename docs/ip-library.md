@@ -24,6 +24,7 @@ ip/
     i2c_master/  reticle.ip  rtl/i2c_master.v
     n64_mi/      reticle.ip  README.md  rtl/n64_mi.v
     n64_pi/      reticle.ip  README.md  rtl/n64_pi.v
+    n64_si/      reticle.ip  README.md  rtl/n64_si.v
     spi_display_rx/  reticle.ip  README.md  rtl/spi_display_rx.v
     spi_master/  reticle.ip  rtl/spi_master.v
     uart/        reticle.ip  README.md  rtl/uart_tx.v  rtl/uart_rx.v
@@ -101,6 +102,7 @@ ip/
                  rtl/adpcm_ima_enc.v  rtl/adpcm_ima_dec.v
     sdsp/        reticle.ip  README.md  rtl/sdsp_gauss.v  rtl/sdsp.v
     snes_apu/    reticle.ip  README.md  rtl/snes_apu_ipl.v  rtl/snes_apu.v
+    n64_ai/      reticle.ip  README.md  rtl/n64_ai.v
     audio_out/   reticle.ip  README.md  rtl/audio_rate.v
                  rtl/audio_sdm.v  rtl/audio_out.v
     apu2a03/     reticle.ip  README.md  rtl/apu2a03.v
@@ -110,6 +112,7 @@ ip/
     dvi_tx_pll/  reticle.ip  rtl/dvi_tx_pll.v
     frame_scanout/  reticle.ip  README.md  rtl/ycbcr_rgb.v
                     rtl/yuv420_rgb.v  rtl/frame_scanout.v
+    n64_vi/      reticle.ip  README.md  rtl/n64_vi.v
     mjpeg_enc/   reticle.ip  README.md  rtl/jpeg_fdct.v
                  rtl/jpeg_quant.v  rtl/jpeg_entropy.v  rtl/mjpeg_enc.v
     pattern_gen/ reticle.ip  README.md  rtl/pattern_gen.v
@@ -196,15 +199,17 @@ It is distributed as part of the repository instead.
 | `vr4300` | `vr4300`, `vr4300_seg`, `vr4300_tlb`, `vr4300_muldiv`, `vr4300_fpu` | the Nintendo 64's processor: MIPS III in 64 bits, big-endian, multi-cycle on one request/ready bus, with CP0, the 32-entry TLB, three privilege modes in 32-bit and 64-bit addressing, precise exceptions, the timer and five interrupts. **CP1 and the two caches are parameters, both off by default** (`FPU`, `CACHE`): without the first every CP1 instruction is Coprocessor Unusable, without the second every access is a bus transfer. Held instruction for instruction to `tools/vr4300_model.py`, which is held to 762 values measured on consoles and, through an executor that runs a test ROM, to that ROM | — |
 | `n64_rdp` | `n64_rdp` | the Nintendo 64's rasteriser, **as far as it is built**: the DP registers, the command list fetched from RDRAM, fill mode, and flat or shaded primitives in 1-cycle mode — edge walker, scissor, coverage, shade interpolated over a triangle, the colour combiner in four DSP48E1s behind a pixel pipeline — written to 16- and 32-bit images with their ninth bits, in bursts. **No textures, blending or Z yet** — the executor's RDP has them all, and this is following a stage at a time. Held to the executor's RDP, whose edge walker, coverage, combiner and shade are held to 4 679 framebuffers dumped from a console | — |
 
-`vr4300` was the first package of a console, `n64_rdram`, `n64_mi` and
-`n64_pi` are the next three, and [`examples/n64`](../examples/n64) is
-the console as far as they take it: it boots a cartridge image out of
-SDRAM through a boot stub written for it, runs it from RDRAM, and
-prints what the program writes to IS-Viewer. There is no picture, no
-sound and no controller yet, and no game, ever. On the XC7A100T-FGG484
-that console is 12 733 LUT6 and 4 627 flip-flops, a fifth of the part,
-with a routed estimate of 14.87 ns against its 16 ns clock,
-and none of the three new packages is in the footprint table below;
+`vr4300` was the first package of a console, `n64_rdram`, `n64_mi`,
+`n64_pi`, `n64_vi`, `n64_ai` and `n64_si` are the next six, and
+[`examples/n64`](../examples/n64) is the console as far as they take
+it: it boots a cartridge image out of SDRAM through a boot stub written
+for it, runs it from RDRAM, prints what the program writes to
+IS-Viewer, scans out a framebuffer the program draws, plays the samples
+it queues and reads it one controller. There is no RSP and no RDP yet,
+no filter on the picture, and no game, ever. On the XC7A100T-FGG484
+that console is 14 582 LUT6 and 5 496 flip-flops, under a quarter of
+the part; its routed timing estimate is in its README,
+and none of the six new packages is in the footprint table below;
 their numbers are in `examples/n64/README.md`. Each has a README that
 says, behaviour by behaviour, which sentence of the n64brew wiki it is
 and what was chosen where the wiki says nothing — and for `n64_pi`,
