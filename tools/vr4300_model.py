@@ -23,6 +23,7 @@ is what the RTL does when its `count_tick` is tied to its own `dbg_step`.
 Usage:
   vr4300_model.py gen [--out FILE] [--random N] [--seed S] [--trace]
   vr4300_model.py gen --fpu ...      the same programs on a processor with CP1
+  vr4300_model.py gen --cache [--out FILE] [--random N] [--tlb N] [--seed S]
   vr4300_model.py gen --cp1 [--out FILE] [--random N] [--ops N] [--seed S]
   vr4300_model.py selftest
   vr4300_model.py systemtest <n64-systemtest checkout>
@@ -548,9 +549,20 @@ def fp_to_int(a, bits, rm):
 
 
 
+IC_LINES = 512            # 16 KiB of instruction cache, eight words a line
+DC_LINES = 512            # 8 KiB of data cache, four words a line
+TAG_VALID, TAG_DIRTY, TAG_FRAME = 1 << 31, 1 << 30, 0xFFFFF
+
+
 class Cpu:
-    def __init__(self, fpu=False):
+    def __init__(self, fpu=False, cache=False):
         self.fpu = fpu       # whether CP1 exists
+        self.cache = cache   # whether the two caches exist
+        self.xl = (0, False)  # the last translation: its address, cached?
+        self.ic_data = [0] * (IC_LINES * 8)
+        self.ic_tag = [0] * IC_LINES    # valid in bit 31, the frame below
+        self.dc_data = [0] * (DC_LINES * 4)
+        self.dc_tag = [0] * DC_LINES    # valid 31, dirty 30, the frame
         self.fgr = [0] * 32  # CP1's registers, 64 bits each
         self.fcsr = 0
         self.mem = {}        # physical word address -> 32-bit word
@@ -598,10 +610,131 @@ class Cpu:
 
     # -- memory ------------------------------------------------------------
 
+    # The caches (manual: chapter 1 for their sizes and that they are
+    # direct mapped, indexed by the virtual address and tagged with the
+    # physical; 11.2 and 11.2.3 for the lines, eight words found by
+    # VA(13:5) and four found by VA(12:4); 11.3 for write-back and for a
+    # store that misses loading its line; figure 5-18 for TagLo; chapter
+    # 16, CACHE, for the operations). `tests/n64/cpu.rs` is this
+    # transcribed, runs n64-systemtest, and says which of these rules that
+    # ROM measures and which three it does not notice.
+
+    def fetch32(self, pa):
+        """An instruction, through the instruction cache."""
+        va, cached = self.xl
+        if not (self.cache and cached):
+            return self.bus_rd(pa)
+        line = (va >> 5) % IC_LINES
+        if self.ic_tag[line] != TAG_VALID | pa >> 12:
+            self.ic_fill(line, pa)
+        return self.ic_data[line * 8 + (pa >> 2 & 7)]
+
+    def ic_fill(self, line, pa):
+        for i in range(8):
+            self.ic_data[line * 8 + i] = self.bus_rd((pa & ~31) + 4 * i)
+        self.ic_tag[line] = TAG_VALID | pa >> 12
+
+    def dc_write_back(self, line):
+        home = (self.dc_tag[line] & TAG_FRAME) << 12 | (line & 0xFF) << 4
+        for i in range(4):
+            self.bus_wr(home + 4 * i, self.dc_data[line * 4 + i])
+        self.dc_tag[line] &= ~TAG_DIRTY
+
+    def dc_line(self, pa):
+        """Makes the data line for `pa` the one in the cache: what was
+        there, if it was written to, goes to memory first."""
+        line = (self.xl[0] >> 4) % DC_LINES
+        tag = self.dc_tag[line]
+        if not tag & TAG_VALID or tag & TAG_FRAME != pa >> 12:
+            if tag & TAG_VALID and tag & TAG_DIRTY:
+                self.dc_write_back(line)
+            for i in range(4):
+                self.dc_data[line * 4 + i] = self.bus_rd((pa & ~15) + 4 * i)
+            self.dc_tag[line] = TAG_VALID | pa >> 12
+        return line
+
     def rd32(self, pa):
-        return self.mem.get(pa & 0xFFFFFFFC, 0)
+        if not (self.cache and self.xl[1]):
+            return self.bus_rd(pa)
+        line = self.dc_line(pa)
+        return self.dc_data[line * 4 + (pa >> 2 & 3)]
 
     def wr32(self, pa, value, be=0xF):
+        if not (self.cache and self.xl[1]):
+            return self.bus_wr(pa, value, be)
+        line = self.dc_line(pa)
+        mask = 0
+        for lane in range(4):
+            if be >> lane & 1:
+                mask |= 0xFF << (8 * lane)
+        at = line * 4 + (pa >> 2 & 3)
+        self.dc_data[at] = (self.dc_data[at] & ~mask | value & mask) & M32
+        self.dc_tag[line] |= TAG_DIRTY
+
+    def cache_op(self, what, va):
+        """The CACHE instruction: bits 17:16 which cache, 20:18 what."""
+        data = what & 3 == 1
+        if what & 2:
+            return
+        line = (va >> 4) % DC_LINES if data else (va >> 5) % IC_LINES
+        oper = what >> 2
+        # The operations about an address translate it, and can fault as
+        # a load would; the ones about a line number do not.
+        pa = self.translate(va, False) if oper >= 3 else 0
+        if data:
+            tag = self.dc_tag[line]
+            valid = bool(tag & TAG_VALID)
+            hit = valid and tag & TAG_FRAME == pa >> 12
+            if oper == 0:               # Index_Write_Back_Invalidate
+                # The manual says "if the state is not Invalid"; only a
+                # dirty line is written here (chosen: a clean line that
+                # memory has moved on from would undo a DMA).
+                if valid and tag & TAG_DIRTY:
+                    self.dc_write_back(line)
+                self.dc_tag[line] &= TAG_FRAME
+            elif oper == 1:             # Index_Load_Tag: valid reads 3
+                self.taglo = (tag & TAG_FRAME) << 8 | (0xC0 if valid else 0)
+            elif oper == 2:             # Index_Store_Tag: 2 clean, 3 dirty
+                state = {2: TAG_VALID, 3: TAG_VALID | TAG_DIRTY}
+                self.dc_tag[line] = (self.taglo >> 8 & TAG_FRAME
+                                     | state.get(self.taglo >> 6 & 3, 0))
+            elif oper == 3:             # Create_Dirty_Exclusive
+                if not hit:
+                    if valid and tag & TAG_DIRTY:
+                        self.dc_write_back(line)
+                    self.dc_tag[line] = pa >> 12
+                self.dc_tag[line] |= TAG_VALID | TAG_DIRTY
+            elif oper == 4 and hit:     # Hit_Invalidate: writes are lost
+                self.dc_tag[line] &= TAG_FRAME
+            elif oper in (5, 6) and hit:
+                if tag & TAG_DIRTY:
+                    self.dc_write_back(line)
+                if oper == 5:
+                    self.dc_tag[line] &= TAG_FRAME
+        else:
+            tag = self.ic_tag[line]
+            valid = bool(tag & TAG_VALID)
+            hit = valid and tag & TAG_FRAME == pa >> 12
+            if oper == 0:
+                self.ic_tag[line] &= TAG_FRAME
+            elif oper == 1:             # a valid instruction line reads 2
+                self.taglo = (tag & TAG_FRAME) << 8 | (0x80 if valid else 0)
+            elif oper == 2:
+                self.ic_tag[line] = (self.taglo >> 8 & TAG_FRAME
+                                     | (TAG_VALID if self.taglo & 0x80 else 0))
+            elif oper == 4 and hit:
+                self.ic_tag[line] &= TAG_FRAME
+            elif oper == 5:             # Fill
+                self.ic_fill(line, pa)
+            elif oper == 6 and hit:     # Hit_Write_Back, dirty or not
+                home = (tag & TAG_FRAME) << 12 | (line & 0x7F) << 5
+                for i in range(8):
+                    self.bus_wr(home + 4 * i, self.ic_data[line * 8 + i])
+
+    def bus_rd(self, pa):
+        return self.mem.get(pa & 0xFFFFFFFC, 0)
+
+    def bus_wr(self, pa, value, be=0xF):
         pa &= 0xFFFFFFFC
         old = self.mem.get(pa, 0)
         mask = 0
@@ -709,6 +842,17 @@ class Cpu:
         if seg[0] == "bad":
             raise Exc(code, badv=va)
         if seg[0] == "direct":
+            # kseg0 is cached unless Config.K0 says not, a page of the
+            # 64-bit unmapped segment by bits 61:59 of its address (that
+            # one recalled of the R4000, not found in this manual), kseg1
+            # and kuseg under ERL never (manual, table 5-6).
+            low = va & M32
+            if va != sx32(va):
+                cached = va >> 62 == 2 and va >> 59 & 7 != 2
+            else:
+                cached = (0x80000000 <= low < 0xA0000000
+                          and self.config & 7 != 2)
+            self.xl = (va, cached)
             return seg[1] & M32
         code = TLBS if write else TLBL
         i = self.tlb_match(va)
@@ -728,6 +872,7 @@ class Cpu:
         if write and not lo & 4:
             raise Exc(MOD, badv=va)
         off = (1 << (12 + 2 * k)) - 1
+        self.xl = (va, lo >> 3 & 7 != 2)    # the page's own attribute
         return ((lo >> 6 & 0xFFFFF) << 12 & ~off | va & off) & M32
 
     # -- CP0 ---------------------------------------------------------------
@@ -1082,7 +1227,7 @@ class Cpu:
         pc, npc = self.pc, self.npc
         if pc & 3:
             raise Exc(ADEL, badv=pc)
-        w = self.rd32(self.translate(pc, False))
+        w = self.fetch32(self.translate(pc, False))
         op, rs, rt, rd = w >> 26, w >> 21 & 31, w >> 16 & 31, w >> 11 & 31
         sa, fn = w >> 6 & 31, w & 63
         imm = w & 0xFFFF
@@ -1405,9 +1550,11 @@ class Cpu:
                 self.wr32(pa + 4, v, be & 0xF)
         # ---- coprocessors ----
         elif mn == "cache":
-            # No cache is modelled: the instruction is privileged and
+            # Without the caches the instruction is privileged and
             # otherwise does nothing, not even translate its address.
             self.need_cp0()
+            if self.cache:
+                self.cache_op(rt, addr())
         elif mn == "cop0":
             self.need_cp0()
             if rs == 0:
@@ -1475,7 +1622,7 @@ class Cpu:
                     nxt = 0
                     if not npc & 3:
                         try:
-                            nxt = self.rd32(self.translate(npc, False))
+                            nxt = self.fetch32(self.translate(npc, False))
                         except Exc:
                             pass
                     ce = nxt >> 26 & 3 if nxt >> 28 == 4 else 0
@@ -1583,6 +1730,12 @@ def fnv(h, *values):
     return h
 
 
+# Whether the cases being built are for a processor with caches: set
+# around the building of the cache corpus, so that every case of it,
+# the random ones included, counts its steps on that processor.
+CASES_CACHED = False
+
+
 class Case:
     """One test: a memory image, pin events, and a number of steps."""
 
@@ -1593,13 +1746,14 @@ class Case:
         self.pins = {}        # step -> (irq, nmi)
         self.steps = 0
         self.fpu = False      # the processor it runs on has CP1
+        self.cache = CASES_CACHED   # ... and the caches
 
     def put(self, base, words):
         for i, w in enumerate(words):
             self.image[(base + 4 * i) & 0xFFFFFFFC] = w & M32
 
     def run(self, steps=None, trace=None):
-        cpu = Cpu(self.fpu)
+        cpu = Cpu(self.fpu, self.cache)
         cpu.mem = dict(self.image)
         h = 0xCBF29CE484222325
         for i in range(self.steps if steps is None else steps):
@@ -1667,7 +1821,7 @@ def finish(case, body, steps=None, tail=4):
     end = body.labels["_end"]
     case.put(CODE, body.finish())
     if steps is None:
-        cpu = Cpu(case.fpu)
+        cpu = Cpu(case.fpu, case.cache)
         cpu.mem = dict(case.image)
         steps = 0
         while cpu.pc != end or cpu.bd:
@@ -3061,6 +3215,227 @@ def cp1_cases(n_random=8, seed=1, ops=96):
     return cases
 
 
+# ---- cache cases ---------------------------------------------------------------
+
+CACHE_CORPUS = os.path.join(HERE, "..", "testdata", "ip",
+                            "vr4300_cache_corpus.txt")
+# The CACHE instruction's operations: the data cache's, then the
+# instruction cache's.
+D_IWBI, D_LOAD, D_STORE, D_CDE, D_HINV, D_HWBI, D_HWB = (
+    0x01, 0x05, 0x09, 0x0D, 0x11, 0x15, 0x19)
+I_IINV, I_LOAD, I_STORE, I_HINV, I_FILL, I_HWB = (
+    0x00, 0x04, 0x08, 0x10, 0x14, 0x18)
+
+
+def cache_directed():
+    """What random programs do not reach, and above all the three rules
+    that no test of n64-systemtest notices when they are broken, which
+    therefore rest on the manual and on these cases: Create_Dirty_Exclusive
+    making its line dirty, Hit_Write_Back making it clean, and Config.K0
+    switching kseg0's cache off.
+
+    Two lines of data that share an index, A and B, each reached cached
+    through r20 and r22 and uncached through r21 and r23."""
+    cases = []
+    A = DATA + 0x100
+    B = A + 0x2000
+
+    def case(name, what):
+        c = Case(name, what)
+        b = boot(c)
+        b.li32(20, KSEG0 + A)
+        b.li32(21, KSEG1 + A)
+        b.li32(22, KSEG0 + B)
+        b.li32(23, KSEG1 + B)
+        c.put(A, [0xA0A00000 + i for i in range(8)])
+        c.put(B, [0xB0B00000 + i for i in range(8)])
+        return c, b
+
+    def put(b, value, off, base):
+        b.li32(1, value)
+        b.sw(1, off, base)
+
+    c, b = case("cache_data", "a stale line, a store held in the cache, "
+                "write-back by instruction and by eviction, a store that "
+                "misses, and the two invalidates")
+    put(b, 0x11111111, 0, 21)
+    b.lw(2, 0, 20)                 # fills the line
+    put(b, 0x22222222, 0, 21)
+    b.lw(2, 0, 20)                 # stale
+    b.cache(D_HINV, 0, 20)
+    b.lw(2, 0, 20)                 # refilled
+    put(b, 0x33333333, 0, 20)      # held
+    b.lw(2, 0, 21)                 # memory has the old word
+    b.cache(D_HWB, 0, 20)
+    b.lw(2, 0, 21)                 # and now the new
+    put(b, 0x44444444, 4, 20)      # dirty again
+    b.lw(3, 0, 22)                 # the other line takes its place
+    b.lw(2, 4, 21)                 # and it went to memory on the way out
+    put(b, 0x55555555, 12, 21)
+    put(b, 0x66666666, 8, 20)      # a store that misses loads the line
+    b.lw(2, 12, 20)
+    b.cache(D_HINV, 0, 20)         # the store is lost
+    b.lw(2, 8, 20)
+    b.lw(2, 8, 21)
+    put(b, 0x77777777, 0, 20)
+    b.cache(D_HWBI, 0, 20)
+    b.lw(2, 0, 21)
+    b.cache(D_LOAD, 0, 20)
+    b.mfc0(2, "taglo")             # invalid, the frame kept
+    b.sb(1, 5, 20)                 # the narrow stores and loads
+    b.sh(1, 10, 20)
+    b.lbu(2, 5, 20)
+    b.lh(2, 10, 20)
+    b.sd(1, 8, 20)
+    b.ld(2, 8, 20)
+    b.cache(D_IWBI, 0, 20)
+    b.lw(2, 4, 21)
+    b.ld(2, 8, 21)
+    b.cache(D_HWB, 0, 22)          # a line that is not there: nothing
+    b.cache(D_HWBI, 0x40, 20)
+    b.cache(0x02, 0, 20)           # neither cache
+    b.cache(0x1F, 0, 20)
+    cases.append(finish(c, b))
+
+    c, b = case("cache_dirty_exclusive", "Create_Dirty_Exclusive makes the "
+                "line its address's and dirty without reading memory: "
+                "written back, memory gets what the line held")
+    b.lw(2, 0, 20)                 # A's line, clean
+    b.cache(D_CDE, 0, 22)          # now B's, and dirty, holding A's words
+    b.cache(D_LOAD, 0, 22)
+    b.mfc0(2, "taglo")
+    b.cache(D_HWB, 0, 22)
+    b.lw(2, 0, 23)                 # A's word, at B
+    b.lw(2, 12, 23)
+    b.lw(2, 0, 20)                 # A's line again, clean
+    b.cache(D_CDE, 4, 20)          # a hit: only made dirty
+    put(b, 0xCDE0CDE0, 4, 21)
+    b.cache(D_HWB, 0, 20)
+    b.lw(2, 4, 21)                 # the cache's word is back in memory
+    put(b, 0x0D170D17, 0, 22)      # B dirty
+    b.cache(D_CDE, 0, 20)          # A takes the line: B is written first
+    b.lw(2, 0, 23)
+    cases.append(finish(c, b))
+
+    c, b = case("cache_write_back_cleans", "Hit_Write_Back leaves the line "
+                "clean: replaced afterwards, it is not written again")
+    put(b, 0x0C1EA000, 0, 20)      # dirty
+    b.cache(D_HWB, 0, 20)          # written, and clean
+    b.lw(2, 0, 21)
+    put(b, 0x99999999, 0, 21)      # memory moves on by itself
+    b.lw(3, 0, 22)                 # the line is replaced
+    b.lw(2, 0, 21)                 # and memory keeps what it had
+    put(b, 0x0C1EA001, 0, 22)      # the same through the invalidate
+    b.cache(D_HWBI, 0, 22)
+    put(b, 0x88888888, 0, 23)
+    b.lw(3, 0, 20)
+    b.lw(2, 0, 23)
+    cases.append(finish(c, b))
+
+    c, b = case("cache_config_k0", "Config.K0 = 2 switches kseg0's cache "
+                "off: a store reaches memory at once, and a line that was "
+                "there is not looked at")
+    b.lw(2, 0, 20)                 # A's line, cached
+    put(b, 0x12121212, 0, 21)      # memory moves on
+    b.li32(5, 0x7006E462)
+    b.mtc0(5, "config")
+    b.lw(2, 0, 20)                 # memory's word, not the line's
+    put(b, 0xAAAAAAAA, 4, 20)
+    b.lw(2, 4, 21)                 # there at once
+    b.li32(5, 0x7006E463)
+    b.mtc0(5, "config")
+    b.lw(2, 0, 20)                 # the old line, stale as it was left
+    b.lw(2, 4, 20)
+    put(b, 0xBBBBBBBB, 8, 20)
+    b.lw(2, 8, 21)                 # held in the cache again
+    cases.append(finish(c, b))
+
+    c, b = case("cache_tags", "Index_Store_Tag and Index_Load_Tag on both "
+                "caches with every state, and the invalidates as TagLo "
+                "shows them")
+    b.li32(24, KSEG0 + 0x3000)     # an instruction line nothing runs from
+    for data in (True, False):
+        base = 20 if data else 24
+        for state in (2, 3, 0, 1, 3):
+            b.li32(1, 0x00000900 | state << 6 | 0xF000003F)
+            b.mtc0(1, "taglo")
+            b.cache(D_STORE if data else I_STORE, 0, base)
+            b.mtc0(0, "taglo")
+            b.cache(D_LOAD if data else I_LOAD, 0, base)
+            b.mfc0(2, "taglo")
+        b.cache(D_HINV if data else I_HINV, 0, base)   # another frame: no hit
+        b.cache(D_LOAD if data else I_LOAD, 0, base)
+        b.mfc0(2, "taglo")
+        b.cache(D_IWBI if data else I_IINV, 0, base)
+        b.cache(D_LOAD if data else I_LOAD, 0, base)
+        b.mfc0(2, "taglo")
+    b.lw(2, 0x100, 21)             # where the dirty tag's line went: 0x9100
+    b.li32(3, KSEG1 + 0x9100)
+    b.lw(2, 0, 3)
+    cases.append(finish(c, b))
+
+    c, b = case("cache_instructions", "instructions run out of their cache: "
+                "a patch in memory is not seen until the line is "
+                "invalidated or filled, and Hit_Write_Back writes it")
+    stub = 0x3000
+    b.li32(24, KSEG1 + stub)
+    b.li32(25, KSEG0 + stub)
+
+    def patch(imm):
+        put(b, enc("ori", 0, 2, imm=imm), 0, 24)
+
+    def call():
+        b.jalr(31, 25)
+        b.nop()
+
+    patch(0x1111)
+    put(b, enc("jr", 31), 4, 24)
+    put(b, 0, 8, 24)
+    call()
+    patch(0x2222)
+    call()                         # stale
+    b.cache(I_HINV, 0, 25)
+    call()
+    patch(0x3333)
+    b.cache(I_FILL, 0, 25)
+    call()
+    patch(0x4444)
+    b.cache(I_HWB, 0, 25)          # memory gets the line back
+    b.lw(3, 0, 24)
+    call()
+    b.cache(I_LOAD, 0, 25)
+    b.mfc0(3, "taglo")
+    b.cache(I_IINV, 0, 25)
+    b.cache(I_LOAD, 0, 25)
+    b.mfc0(3, "taglo")
+    patch(0x5555)
+    call()
+    cases.append(finish(c, b))
+    return cases
+
+
+def cache_cases(n_random=10, seed=1, n_tlb=4):
+    """The cache corpus: the directed cases, and the random programs of
+    the integer corpus again from another seed, running out of the caches
+    — where what is left in memory at the end is memory as it is, with
+    whatever the data cache still holds not in it."""
+    global CASES_CACHED
+    CASES_CACHED = True
+    try:
+        cases = cache_directed()
+        for i in range(n_random):
+            c = random_case(i, seed * 7000 + i)
+            c.name = "cache_" + c.name
+            cases.append(c)
+        for i in range(n_tlb):
+            c = tlb_random_case(i, seed * 7000 + i)
+            c.name = "cache_" + c.name
+            cases.append(c)
+    finally:
+        CASES_CACHED = False
+    return cases
+
+
 def corpus_cases(n_random=24, seed=1, n_tlb=4):
     cases = directed()
     for i in range(n_random):
@@ -3086,6 +3461,17 @@ def write_corpus(cases, path, trace=False):
            "#   hilo HI LO PC       HI, LO and the program counter",
            "#   out ADDR WORD...    every word the run wrote, as it ends",
            ""]
+    if cases and cases[0].cache:
+        out[0:3] = [
+            "# The vr4300 cache corpus: what tools/vr4300_model.py says each",
+            "# of these programs does on a processor with its two caches.",
+            "# Generated; `vr4300_model.py gen --cache` rewrites it, and the",
+            "# executor and the RTL are both held to it."]
+        out[-1:] = [
+            "#   cache               the case runs on a processor with caches;",
+            "#                       `out` is then memory as it is, without",
+            "#                       what the data cache still holds",
+            ""]
     if cases and cases[0].fpu:
         out[0:3] = [
             "# The vr4300 CP1 corpus: what tools/vr4300_model.py says each",
@@ -3104,6 +3490,8 @@ def write_corpus(cases, path, trace=False):
         out.append("# %s" % c.what)
         if c.fpu:
             out.append("fpu")
+        if c.cache:
+            out.append("cache")
         addrs = sorted(c.image)
         i = 0
         while i < len(addrs):
@@ -3840,6 +4228,15 @@ def main(argv):
             return argv[argv.index(name) + 1]
         return default
 
+    if cmd == "gen" and "--cache" in argv:
+        cases = cache_cases(int(opt("--random", "10")),
+                            int(opt("--seed", "1")),
+                            int(opt("--tlb", "4")))
+        path = opt("--out", CACHE_CORPUS)
+        write_corpus(cases, path, trace="--trace" in argv)
+        steps = sum(c.steps for c in cases)
+        print("%d cases, %d steps -> %s" % (len(cases), steps, path))
+        return 0
     if cmd == "gen" and "--cp1" in argv:
         cases = cp1_cases(int(opt("--random", "8")),
                           int(opt("--seed", "1")),

@@ -26,6 +26,9 @@
 //! | `the_executor_runs_the_cp1_corpus_as_the_model_does` | every case of `testdata/ip/vr4300_cp1_corpus.txt`, on a processor with CP1: the same, and the CP1 registers and FCSR |
 //! | `the_committed_cp1_corpus_is_what_the_model_writes` | that corpus is byte for byte what the model generates now |
 //! | `the_executor_runs_the_cp1_vectors_the_model_generates_now` | 4 608 more random CP1 operations from another seed, step by step, and that they reach every cause bit and flag |
+//! | `the_executor_runs_the_cache_corpus_as_the_model_does` | every case of `testdata/ip/vr4300_cache_corpus.txt`, on a processor with its caches, memory compared as the caches left it |
+//! | `the_committed_cache_corpus_is_what_the_model_writes` | that corpus is byte for byte what the model generates now |
+//! | `the_executor_runs_the_cache_vectors_the_model_generates_now` | 52 more random programs out of the caches, step by step |
 //! | `a_changed_program_does_not_match` | the comparison can fail: one bit of one instruction changed in each of five cases is noticed in all five |
 //! | `a_program_built_here_boots_prints_and_copies_by_dma` | with no ROM file at all: a cartridge image assembled in the test boots by the stub's path, prints through the IS-Viewer, copies by PI DMA, checks what it copied and prints its own verdict — and prints the other verdict when the data is wrong |
 //! | `the_rsp_runs_a_program_built_here` | with no ROM file: a vector add, a scalar loop and BREAK on the RSP, started and single-stepped through the SP registers |
@@ -76,6 +79,8 @@ struct Case {
     fpu: bool,
     fgr: [u64; 32],
     fcsr: u32,
+    /// The case runs on a processor with its caches.
+    cache: bool,
 }
 
 fn hex(word: &str) -> u64 {
@@ -140,6 +145,7 @@ fn parse_corpus(text: &str) -> Vec<Case> {
                 case.pc = hex(words[3]);
             }
             "fpu" => case.fpu = true,
+            "cache" => case.cache = true,
             "fgr" => case.fgr[usize::try_from(dec(words[1])).expect("a register")] = hex(words[2]),
             "fcsr" => case.fcsr = word32(hex(words[1])),
             "end" => cases.push(cur.take().expect("a case to end")),
@@ -193,6 +199,7 @@ fn fnv(mut h: u64, values: &[u64]) -> u64 {
 fn run_case(case: &Case) -> Result<(), String> {
     let mut cpu = Cpu::new();
     cpu.fpu = case.fpu;
+    cpu.cache = case.cache;
     let mut ram = Ram(case.image.iter().map(|(&a, &w)| (a, w)).collect());
     let mut hash = 0xCBF2_9CE4_8422_2325;
     for step in 0..case.steps {
@@ -458,6 +465,73 @@ fn the_executor_runs_the_cp1_vectors_the_model_generates_now() {
     let steps = run_all(&cases);
     println!(
         "{} CP1 cases, {steps} steps compared one by one, {traps} traps among them",
+        cases.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The caches
+// ---------------------------------------------------------------------------
+
+fn committed_cache_corpus() -> String {
+    let path = root().join("testdata/ip/vr4300_cache_corpus.txt");
+    fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .replace("\r\n", "\n")
+}
+
+/// The executor's caches are the model's, over the committed cache
+/// corpus: six directed programs and fourteen random ones, all running
+/// out of the caches. Memory at the end is compared as it is — without
+/// what the data cache still holds — so a store that reached memory when
+/// it should not have, or did not when it should, is a difference.
+///
+/// Three of the directed cases are the only thing that holds a rule,
+/// because n64-systemtest does not notice it broken: that
+/// Create_Dirty_Exclusive makes its line dirty, that Hit_Write_Back makes
+/// it clean, and that Config.K0 switches kseg0's cache off. Each was
+/// broken in the model and changes its case.
+///
+/// What it does not catch: what the model and the executor share, where
+/// the ROM does not test it — those three rules above all, which are the
+/// manual's word as one reader took it.
+#[test]
+fn the_executor_runs_the_cache_corpus_as_the_model_does() {
+    let cases = parse_corpus(&committed_cache_corpus());
+    assert!(cases.len() >= 20, "only {} cases", cases.len());
+    assert!(cases.iter().all(|c| c.cache), "a cache case without caches");
+    let steps = run_all(&cases);
+    println!(
+        "{} cache cases, {steps} steps: the executor and the model agree on every one",
+        cases.len()
+    );
+}
+
+/// A cache corpus the model no longer writes would hold the executor and
+/// the RTL to stale vectors.
+#[test]
+fn the_committed_cache_corpus_is_what_the_model_writes() {
+    let Some(py) = python() else { return };
+    let written = generate(py, &["--cache"], "n64_cache_corpus.txt");
+    assert!(
+        committed_cache_corpus() == written,
+        "testdata/ip/vr4300_cache_corpus.txt is not what `tools/vr4300_model.py gen --cache` \
+         writes; run it and commit the result"
+    );
+}
+
+/// Forty more random programs and twelve that work the TLB, from another
+/// seed, out of the caches, with every step listed.
+#[test]
+fn the_executor_runs_the_cache_vectors_the_model_generates_now() {
+    let Some(py) = python() else { return };
+    let args = [
+        "--cache", "--random", "40", "--tlb", "12", "--seed", "3", "--trace",
+    ];
+    let cases = parse_corpus(&generate(py, &args, "n64_cache_vectors.txt"));
+    let steps = run_all(&cases);
+    println!(
+        "{} cache cases, {steps} steps compared one by one",
         cases.len()
     );
 }
