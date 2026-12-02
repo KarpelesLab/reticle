@@ -265,8 +265,19 @@ in its neighbour line for mvd's ctxIdxInc. *CABAC*, "Where B slices
 go", says what is there.
 
 **Cost**, mapped as *Resources* is: 11 965 lookup tables for 11 732,
-2 686 flip-flops for 2 664, block RAM unchanged, depth 10. Routed:
-not measured when this was written.
+2 686 flip-flops for 2 664, block RAM unchanged, depth 10. Routed,
+in the harness and at the seed where the parser before this made 10.67
+ns (*Resources*, the seed table; seed 3): **14.88 ns, 2 286 endpoints
+late — one build, and its worst path is the old one scattered.** It
+runs from `want_q` through `consume` and the bit reader's rotation to
+`win_q`, as the parser's longest path always has, with two connections
+of 4.3 and 5.2 ns that cross 130 and 150 rows of the die; no register or
+table of this change is on it. That is the placement scatter the seed
+table shows for one netlist, and it is all one build can say. **What it
+cannot rule out**: `rt` in the ref_idx and mvd states now depends on
+whether the partition uses the list, and `rt` feeds `go`, so that path
+is some three lookup tables longer than it was. Whether it is behind
+any of the late endpoints was not traced, and no second seed was run.
 
 ## Scaling matrices
 
