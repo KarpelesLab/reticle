@@ -743,6 +743,53 @@ fn the_fpu_runs_the_cp1_corpus_on_a_bus_that_makes_it_wait() {
     );
 }
 
+/// The clocks a CP1 instruction takes against a bus that answers at
+/// once, counted: the figures in `vr4300_fpu.v`'s header and the README.
+#[test]
+fn fpu_instructions_take_the_clocks_the_header_says() {
+    let op = |fmt: u32, func: u32, fd: u32, fs: u32, ft: u32| {
+        17 << 26 | fmt << 21 | ft << 16 | fs << 11 | fd << 6 | func
+    };
+    let program: [(u32, u64, &str); 20] = [
+        (0x3C01_2400, 2, "LUI"),
+        (0x4081_6000, 2, "MTC0 Status: CU1 and FR"),
+        (0x3C02_3FF0, 2, "LUI"),
+        (0x0002_103C, 2, "DSLL32: 1.0"),
+        (0x3C03_4008, 2, "LUI"),
+        (0x0003_183C, 2, "DSLL32: 3.0"),
+        (0x44A2_1000, 3, "DMTC1"),
+        (0x44A3_2000, 3, "DMTC1"),
+        (0x4425_1000, 2, "DMFC1"),
+        (op(17, 6, 6, 2, 0), 3, "MOV.D"),
+        (op(17, 50, 0, 2, 4), 3, "C.EQ.D"),
+        (0x4500_0001, 2, "BC1T, not taken"),
+        (op(17, 5, 6, 2, 0), 3, "ABS.D, in the delay slot"),
+        (op(17, 0, 6, 2, 4), 7, "ADD.D"),
+        (op(17, 2, 6, 2, 4), 12, "MUL.D"),
+        (op(17, 3, 6, 2, 4), 61, "DIV.D"),
+        (op(17, 4, 6, 4, 0), 60, "SQRT.D"),
+        (op(17, 36, 6, 4, 0), 5, "CVT.W.D"),
+        (op(17, 32, 6, 4, 0), 4, "CVT.S.D"),
+        (op(20, 33, 6, 6, 0), 5, "CVT.D.W"),
+    ];
+    let mut image = BTreeMap::new();
+    for (i, (word, _, _)) in program.iter().enumerate() {
+        image.insert(0x1FC0_0000 + 4 * u32::try_from(i).expect("fits"), *word);
+    }
+    let mut core = Core::new(fpu_design(), &image, Bus::Prompt);
+    let mut wrong = Vec::new();
+    for (_, clocks, name) in &program {
+        let before = core.clocks;
+        let event = core.step();
+        assert!(!event.trap, "{name} trapped");
+        let took = core.clocks - before;
+        if took != *clocks {
+            wrong.push(format!("{name} took {took} clocks, not {clocks}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("; "));
+}
+
 /// The committed CP1 corpus is small. Here the model writes 24 more
 /// programs of random operations from another seed — 2 304 operations —
 /// with every step listed, and the core has to match step for step, so a

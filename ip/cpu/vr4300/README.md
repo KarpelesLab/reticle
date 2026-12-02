@@ -6,12 +6,12 @@ and 64-bit address spaces, the 32-entry TLB, precise exceptions, the
 timer and five interrupt pins, NMI. It is the first package of the
 console [`docs/n64.md`](../../../docs/n64.md) plans.
 
-**There is no floating-point unit in the RTL yet.** Every CP1
-instruction raises Coprocessor Unusable whatever `Status.CU1` says. That
-is how a machine with no FPU behaves and it is not how an N64 behaves:
-nothing that uses `float` runs on this. The *model* has one now
-(`Cpu(fpu=True)`), and [the last section](#the-fpu-which-is-not-here)
-says what it is held to and what the RTL will have to be.
+**The floating-point unit is a parameter.** With `FPU = 1` the core has
+CP1 (`rtl/vr4300_fpu.v`); without it, which is the default, every CP1
+instruction raises Coprocessor Unusable whatever `Status.CU1` says —
+how a machine with no FPU behaves, and not how an N64 behaves. [The last
+section](#the-fpu) says what the unit is held to, what it costs, and
+what nothing has checked.
 
 It was written from the *VR4300 User's Manual* (NEC, U10504EJ7V0UM00,
 7th edition), from the n64brew wiki's VR4300 page, and from what public
@@ -27,10 +27,11 @@ ip/cpu/vr4300/
   rtl/vr4300.v           the core: decode, datapath, CP0, the state machine
   rtl/vr4300_tlb.v       32 entries, compared at once, read at one address
   rtl/vr4300_muldiv.v    HI, LO and the eight multiplies and divides
+  rtl/vr4300_fpu.v       CP1, when the parameter FPU is 1
 tools/vr4300_model.py    the same machine as a program: the specification
 testdata/ip/vr4300_corpus.txt   what the model says 46 programs do
-testdata/ip/vr4300_cp1_corpus.txt   and 13 more on a processor with CP1,
-                                    which only the executor runs so far
+testdata/ip/vr4300_cp1_corpus.txt   and 14 more on a processor with CP1
+testdata/ip/vr4300_timing.v     the core behind four pins, to time it
 tests/ip_vr4300.rs       the core held to the model, the model to hardware
 ```
 
@@ -172,7 +173,7 @@ supervisor and user mode without that mode's X bit.
 
 ## What is not done
 
-- **The FPU**, as above.
+- **The FPU's speed**: it is there (`FPU = 1`) and it is slow.
 - **Caches**, and so anything that depends on a stale one. CACHE is a
   privileged no-op.
 - **Anything the pipeline shows**: the CP0 hazards (a read one
@@ -303,18 +304,34 @@ row in the table above. `docs/n64.md` section 10 has the account.
 
 ## Resources and timing
 
-`reticle fpga ip/cpu/vr4300/rtl/*.v --top vr4300 --device
-xc7a100t-fgg484 --speed-grade 2 --report`, measured:
+`reticle fpga ip/cpu/vr4300/rtl/*.v --top vr4300 --param FPU=<0|1>
+--device xc7a100t-fgg484 --speed-grade 2 --report`, measured on
+2026-12-02:
 
-| | used | of the XC7A100T |
-|---|---|---|
-| LUT6 | 8 955, 12 levels deep at most | 63 400 (14%) |
-| flip-flops | 2 760 | 126 800 |
-| RAM32M (distributed RAM) | 38: 22 for the 32 x 64 register file, 16 for the TLB's entries | |
-| DSP48E1 | 3 | 240 |
-| CARRY4 | 247 | |
-| MUXF7, MUXF8 | 490, 38 | |
-| block RAM | none | 135 RAMB36 |
+| | without the FPU | with it | the FPU | of the XC7A100T |
+|---|---|---|---|---|
+| LUT6 | 8 960, 12 levels deep at most | 13 255, 12 deep | **4 295** | 63 400 (14%, 21%) |
+| flip-flops | 2 760 | 3 215 | 455 | 126 800 |
+| RAM32M (distributed RAM) | 38: 22 for the 32 x 64 register file, 16 for the TLB's entries | 60 | 22, its 32 x 64 registers | |
+| DSP48E1 | 3 | 5 | 2 | 240 |
+| CARRY4 | 247 | 473 | 226 | |
+| block RAM | none | none | | 135 RAMB36 |
+
+(An earlier measurement of the core alone gave 8 955 lookup tables and
+listed 490 MUXF7 and 38 MUXF8; the five more are the fetch that a
+floating-point exception makes, which is in the core whether or not the
+unit is, and today's flow reports no wide multiplexers for either
+build.)
+
+**The FPU is 4 300 lookup tables, where `docs/n64.md` guessed 6 000 to
+10 000.** It is under the guess because it is slow, not because it is
+clever: one shifter serves alignment and the conversions, the divider
+and the square root make a bit a cycle on one subtractor each, and the
+multiplier takes eight bits of the 53 a cycle, which is why it needs two
+DSP blocks and not the nine a 53 x 53 product would. The first version
+of it measured 8 250: the 32 registers had two write ports and became
+2 048 flip-flops behind multiplexers, which one write port cured, and
+the product was written at its full width.
 
 Half the flip-flops are the TLB's match fields — 32 entries of 44 bits,
 all compared at once — and the three DSP blocks are the multiplier's
@@ -369,7 +386,7 @@ Three things qualify the figure:
 
 So: 68 MHz as built, perhaps 73 with the search split, and not 93.75.
 
-## The FPU, which is not here
+## The FPU
 
 CP1 is 32 registers of 64 bits with `Status.FR` choosing whether the odd
 ones exist on their own, FCR0 and FCR31 with its rounding mode, cause,
@@ -412,8 +429,8 @@ there is not the order this section asked for, and that should be said:
    (`tests/n64_executor.rs`). A quarter of the random operations are
    built to land exactly halfway between two results, where the
    rounding modes part and random operands never do: breaking
-   round-to-even in the executor fails 6 of the 13 committed cases and
-   42 of the 53 generated ones. (Before those were added it was 2 and
+   round-to-even in the executor fails 7 of the 14 committed cases and
+   43 of the 54 generated ones. (Before those were added it was 2 and
    16.)
 
 **What that does and does not establish.** A slip in transcription is
@@ -438,12 +455,56 @@ well and all of the ROM still passes. Between those two the model picks
 three implementations cannot drift apart on it. The ROM's
 `cop1_stress_test` build has not been run.
 
-**The RTL** is to be a parameter of this package, held to the model on
-that corpus as the integer core is on the other. The corpus's events
-are the integer core's — a CP1 operation writes no general register —
-so each operation in it is followed by moves of FCSR and of the result
-into general registers, which is how the RTL's `dbg_*` ports will see
-them.
+**The RTL** is `rtl/vr4300_fpu.v`, behind the parameter `FPU`, and is
+held to the model as the integer core is. A CP1 operation writes no
+general register, so the corpus follows each one with moves of FCSR and
+of the result into general registers, which is where the `dbg_*` ports
+see them; the 32 floating-point registers and FCSR are read out of the
+simulation at the end as well.
+
+| Test | Catches | Does not catch |
+|---|---|---|
+| `the_fpu_runs_the_cp1_corpus_as_the_model_does` | any difference from the model over the 14 committed CP1 programs: 14 637 steps | what the model and the RTL share; operands the corpus does not have |
+| `…_on_a_bus_that_makes_it_wait` | the fetch a floating-point exception makes — see below — depending on the bus's timing | |
+| `the_fpu_runs_the_cp1_vectors_the_model_generates_now` | the same over 2 400 more random operations from another seed, step by step (needs `python3`) | |
+| `the_core_with_an_fpu_runs_the_integer_programs_too` | the unit disturbing the integer core, and random words that happen to be CP1 instructions with garbage in every field | |
+| `a_broken_fpu_does_not_pass` | a corpus that cannot fail: eight faults in the unit — a tie rounded up, tininess after rounding, quiet NaNs in quiet compares, Cause.CE fixed at 1, `Status.FR` ignored, a lost sticky bit, a denormal operand accepted, MOV clearing the causes — each caught | faults outside those eight |
+| `fpu_instructions_take_the_clocks_the_header_says` | the table below drifting from the RTL | |
+
+The second of those faults was *not* caught when the test was first
+written, which is how `cp1_tiny` came to be in the corpus and how the
+claim about tininess above came to be corrected.
+
+**Cause.CE costs a fetch.** On the part, when a floating-point exception
+fires, `Cause.CE` is the coprocessor number of the *next* instruction.
+The model reads that word; so does the RTL, in FETCH, before it takes
+the exception, and a word that cannot be read (an address error, a TLB
+miss) counts as none and raises nothing of its own.
+
+**Clocks**, against a memory that answers at once, in either precision:
+
+| Instruction | Clocks |
+|---|---|
+| MFC1, DMFC1, CFC1, BC1F, BC1T and their likely forms | 2 |
+| MTC1, DMTC1, CTC1, MOV, ABS, NEG, the compares | 3 |
+| LWC1, SWC1; LDC1, SDC1 | 3; 4 |
+| a conversion between single and double | 4 |
+| a conversion to or from a word or a long | 5 |
+| ADD, SUB | 7 |
+| MUL | 12 |
+| DIV, SQRT | 61, 60 |
+
+The part's own figures are not imitated, and DIV and SQRT make a bit a
+cycle because that was the simple thing: nothing here was made fast.
+
+**Not verified:** anything on a part; the FPU inside a console; a real
+program on the RTL — n64-systemtest's CP1 tests pass on the executor,
+which is a different implementation of the same reading, and have never
+run on this RTL, which simulation is too slow for (`docs/n64.md` section
+8.1). So the chain is: consoles to the ROM by its authors, the ROM to
+the executor by running it, the executor to the model and the model to
+the RTL by vectors. A fault the vectors do not reach is in none of
+those links.
 
 Those conditions are the whole difficulty and they are measured, not
 specified: that ROM has 5 800 lines of CP1 tests saying what hardware

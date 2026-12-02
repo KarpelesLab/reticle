@@ -29,10 +29,19 @@
 //   sticky bit, and one path normalises, rounds in the mode FCSR selects
 //   and packs. A cycle each for: unpacking and classifying; aligning and
 //   adding (two); normalising; rounding; writing. Multiply takes the
-//   multiplier eight bits a cycle (7 cycles), divide and square root
-//   produce a bit a cycle (56 and 55). So an add is 6 clocks from
-//   `start` to `done`, a multiply 11, a divide 60, a square root 59,
-//   a conversion 4 or 5, and a compare or a move 2.
+//   multiplier eight bits a cycle, divide and square root produce a bit
+//   a cycle. With the core's fetch and decode, against a memory that
+//   answers at once, an instruction takes
+//
+//     3 clocks    MTC1, DMTC1, CTC1, MOV, ABS, NEG, a compare
+//     4 or 5      a conversion (5 when it rounds to an integer or
+//                 starts from one)
+//     7           ADD, SUB
+//     12          MUL
+//     61 and 60   DIV and SQRT
+//
+//   in either precision, and MFC1, DMFC1, CFC1 and the branches 2, since
+//   they never come here. tests/ip_vr4300.rs counts them.
 //
 //   What is the part's and not IEEE 754's — all of it measured on
 //   consoles by n64-systemtest, and README.md says how that reaches
@@ -278,7 +287,13 @@ module vr4300_fpu (
                                        : (add_big - mag - {63'd0, sticky});
 
     // A step of the multiply: eight bits of the multiplier.
-    wire [61:0] mul_sum = {8'd0, mag[53:0]} + ({9'd0, x_m} * {54'd0, sh[7:0]});
+    // The 53 by 8 product in three pieces a DSP block holds.
+    wire [7:0]  mul_b   = sh[7:0];
+    wire [31:0] mul_p0  = x_m[23:0]  * mul_b;
+    wire [31:0] mul_p1  = x_m[47:24] * mul_b;
+    wire [12:0] mul_p2  = x_m[52:48] * mul_b;
+    wire [61:0] mul_sum = {8'd0, mag[53:0]} + {30'd0, mul_p0}
+                        + {6'd0, mul_p1, 24'd0} + {1'b0, mul_p2, 48'd0};
 
     // A step of the divide.
     wire        div_ge  = (rem[53:0] >= {1'b0, y_m});
@@ -355,9 +370,13 @@ module vr4300_fpu (
 
     wire        res_we  = in_done & k_wr & ~f_fault;
 
+    // One write port, so that the registers are a memory and not 2 048
+    // flip-flops behind two 32-way multiplexers.
+    wire        fgr_we = mv_we | res_we;
+    wire [4:0]  fgr_wa = mv_we ? a_idx : fd;
+    wire [63:0] fgr_wd = mv_we ? mv_data : k_res;
     always @(posedge clk) begin
-        if (mv_we)       fgr[a_idx] <= mv_data;
-        else if (res_we) fgr[fd]    <= k_res;
+        if (fgr_we) fgr[fgr_wa] <= fgr_wd;
     end
 
     // An operation that is finished the moment it is classified.
