@@ -2027,7 +2027,9 @@ route, at 15.53 ns of 16; 1 840 355 set bits decode with none unexplained
 and no tile without a segbits file, and the arcs are exactly the
 router's. 7 743 G instructions, 4.46 GB peak footprint. That build was
 made before the clock-row change below and before `tileconn.json` was
-cached; it was not made again after them.
+cached. Made again with the code as committed (`86bfd9ef`), it wrote the
+same bitstream, byte for byte (`ccec60d2…`), in 7 739 G instructions,
+with the same counts and both checks holding.
 
 The three small designs' bitstreams are unchanged (blink, the
 counter, `h264_dpb`): none of them had a cell on a cut site.
