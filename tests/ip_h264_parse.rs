@@ -1176,8 +1176,8 @@ fn a_wrong_cabac_context_or_sign_is_caught() {
         ),
         (
             "mb_skip_flag ctxIdxInc inverted",
-            "{1'b0, avail_a && !l_skip_q} + {1'b0, avail_b && !t_skip}",
-            "{1'b0, avail_a && l_skip_q} + {1'b0, avail_b && t_skip}",
+            "{1'b0, ava_q && !l_skip_q} + {1'b0, avb_q && !t_skip}",
+            "{1'b0, ava_q && l_skip_q} + {1'b0, avb_q && t_skip}",
             true,
         ),
         (

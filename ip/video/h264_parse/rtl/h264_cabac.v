@@ -220,8 +220,9 @@ module h264_cabac #(
     end
 
     reg  [8:0] ii_q, ii_n;       // the context being initialised
-    reg        iv1_q, iv2_q, iv3_q;
-    reg  [8:0] ia1_q, ia2_q, ia3_q;
+    reg        iv1_q, iv2_q, iv3_q, iv4_q;
+    reg  [8:0] ia1_q, ia2_q, ia3_q, ia4_q;
+    reg  [6:0] is4_q;           // the context's first state, a register
     reg  [7:0] im_q, in2_q, in3_q;
     reg  [13:0] ip_q;
     wire [7:0] rom_m, rom_n;
@@ -243,7 +244,7 @@ module h264_cabac #(
     wire [6:0]  iclip = ipre[10] ? 7'd1 : (ipre[9:0] == 10'd0) ? 7'd1 :
                         (ipre[9:0] > 10'd126) ? 7'd126 : ipre[6:0];
     wire [6:0]  istate = iclip[6] ? {iclip[5:0], 1'b1} : {6'd63 - iclip[5:0], 1'b0};
-    wire        init_busy = iv1_q || iv2_q || iv3_q;
+    wire        init_busy = iv1_q || iv2_q || iv3_q || iv4_q;
 
     // ======================================================================
     // 9.3.3.2: one bin
@@ -317,14 +318,22 @@ module h264_cabac #(
     wire [23:0] bin8 = {byte_in, 16'd0};
     wire [23:0] b2   = take ? (b1 | (bin8 >> c1)) : b1;
 
-    assign ctx_we = iv3_q || (d_exec && dmode_q == 2'd0);
-    assign ctx_wa = iv3_q ? ia3_q : ctx_q;
-    assign ctx_wd = iv3_q ? istate :
+    // The initialisation's value comes from a register of its own: as a
+    // sum and a clip in front of this choice it drew the choice's lookup
+    // table away from the memory, at the end of the bin's own path.
+    assign ctx_we = iv4_q || (d_exec && dmode_q == 2'd0);
+    assign ctx_wa = iv4_q ? ia4_q : ctx_q;
+    assign ctx_wd = iv4_q ? is4_q :
                     is_lps ? {nx_lps, (ps == 6'd0) ? !pm : pm} : {nx_mps, pm};
 
     // ======================================================================
     // The macroblock's context, and the neighbours'
     // ======================================================================
+    // mbAddrA and mbAddrB available, as the parser had them when the
+    // macroblock began: they do not change inside it, and as the
+    // parser's comparisons of its position they stood in front of every
+    // context increment that asks a neighbour.
+    reg        ava_q, avb_q;
     reg [15:0] cbfy_q, cbfy_n;       // coded_block_flag per luma 4x4, raster
     reg [3:0]  cbfcb_q, cbfcb_n;     // per chroma AC block
     reg [3:0]  cbfcr_q, cbfcr_n;
@@ -448,10 +457,10 @@ module h264_cabac #(
         end
     endfunction
     // ctxIdxInc of the flags that look at the two neighbours whole.
-    wire [1:0] skip_inc = {1'b0, avail_a && !l_skip_q} + {1'b0, avail_b && !t_skip};
-    wire [1:0] mbt_inc  = {1'b0, avail_a && l_nn_q} + {1'b0, avail_b && t_nn};
-    wire [1:0] t8_inc   = {1'b0, avail_a && l_t8_q} + {1'b0, avail_b && t_t8};
-    wire [1:0] cpm_inc  = {1'b0, avail_a && l_cpm_q} + {1'b0, avail_b && t_cpm};
+    wire [1:0] skip_inc = {1'b0, ava_q && !l_skip_q} + {1'b0, avb_q && !t_skip};
+    wire [1:0] mbt_inc  = {1'b0, ava_q && l_nn_q} + {1'b0, avb_q && t_nn};
+    wire [1:0] t8_inc   = {1'b0, ava_q && l_t8_q} + {1'b0, avb_q && t_t8};
+    wire [1:0] cpm_inc  = {1'b0, ava_q && l_cpm_q} + {1'b0, avb_q && t_cpm};
 
     // ref_idx, 9.3.3.1.1.6: the 8x8 the partition starts in, and whether
     // the partitions to its left and above have ref_idx > 0.
@@ -459,8 +468,8 @@ module h264_cabac #(
     wire [1:0] rq      = (kind == K_P168) ? {part[0], 1'b0} :
                          (kind == K_P816) ? {1'b0, part[0]} :
                          is_p8 ? part : 2'd0;
-    wire       ref_a   = rq[0] ? refgt_q[{rq[1], 1'b0}] : (avail_a && l_ref_q[rq[1]]);
-    wire       ref_b   = rq[1] ? refgt_q[{1'b0, rq[0]}] : (avail_b && t_ref[rq[0]]);
+    wire       ref_a   = rq[0] ? refgt_q[{rq[1], 1'b0}] : (ava_q && l_ref_q[rq[1]]);
+    wire       ref_b   = rq[1] ? refgt_q[{1'b0, rq[0]}] : (avb_q && t_ref[rq[0]]);
     wire [3:0] ref_mask = (kind == K_P168) ? (part[0] ? 4'b1100 : 4'b0011) :
                           (kind == K_P816) ? (part[0] ? 4'b1010 : 4'b0101) :
                           is_p8 ? (4'b0001 << part) : 4'b1111;
@@ -489,10 +498,10 @@ module h264_cabac #(
     end
     wire [3:0] mv_ia  = {by, bx - 2'd1};
     wire [3:0] mv_ib  = {by - 2'd1, bx};
-    wire [5:0] mva_x  = (bx != 2'd0) ? pick6x16(mvdx_q, mv_ia) : avail_a ? pick6x4(l_mvdx_q, by) : 6'd0;
-    wire [5:0] mva_y  = (bx != 2'd0) ? pick6x16(mvdy_q, mv_ia) : avail_a ? pick6x4(l_mvdy_q, by) : 6'd0;
-    wire [5:0] mvb_x  = (by != 2'd0) ? pick6x16(mvdx_q, mv_ib) : avail_b ? pick6x4(t_mvdx, bx) : 6'd0;
-    wire [5:0] mvb_y  = (by != 2'd0) ? pick6x16(mvdy_q, mv_ib) : avail_b ? pick6x4(t_mvdy, bx) : 6'd0;
+    wire [5:0] mva_x  = (bx != 2'd0) ? pick6x16(mvdx_q, mv_ia) : ava_q ? pick6x4(l_mvdx_q, by) : 6'd0;
+    wire [5:0] mva_y  = (bx != 2'd0) ? pick6x16(mvdy_q, mv_ia) : ava_q ? pick6x4(l_mvdy_q, by) : 6'd0;
+    wire [5:0] mvb_x  = (by != 2'd0) ? pick6x16(mvdx_q, mv_ib) : avb_q ? pick6x4(t_mvdx, bx) : 6'd0;
+    wire [5:0] mvb_y  = (by != 2'd0) ? pick6x16(mvdy_q, mv_ib) : avb_q ? pick6x4(t_mvdy, bx) : 6'd0;
     wire [6:0] mv_sum = comp ? ({1'b0, mva_y} + {1'b0, mvb_y}) : ({1'b0, mva_x} + {1'b0, mvb_x});
     reg  [6:0] sum_q, sum_n;
     wire [1:0] mv_inc = (sum_q < 7'd3) ? 2'd0 : (sum_q <= 7'd32) ? 2'd1 : 2'd2;
@@ -521,8 +530,8 @@ module h264_cabac #(
             cbpl_inc = {!bb, !ba};
         end
     endfunction
-    wire [1:0] cbpc0_inc = {avail_b && (t_cbp[5:4] != 2'd0), avail_a && (l_cbp_q[5:4] != 2'd0)};
-    wire [1:0] cbpc1_inc = {avail_b && t_cbp[5], avail_a && l_cbp_q[5]};
+    wire [1:0] cbpc0_inc = {avb_q && (t_cbp[5:4] != 2'd0), ava_q && (l_cbp_q[5:4] != 2'd0)};
+    wire [1:0] cbpc1_inc = {avb_q && t_cbp[5], ava_q && l_cbp_q[5]};
 
     // coded_block_flag, 9.3.3.1.1.9, for the block `rcat`, `rblk` names. An
     // unavailable neighbour counts as coded for an intra macroblock.
@@ -533,28 +542,28 @@ module h264_cabac #(
     always @* begin
         case (rcat)
         4'd0: begin
-            cbf_a = avail_a ? l_dc_q : 1'b1;
-            cbf_b = avail_b ? t_dc : 1'b1;
+            cbf_a = ava_q ? l_dc_q : 1'b1;
+            cbf_b = avb_q ? t_dc : 1'b1;
         end
         4'd1, 4'd2: begin
-            cbf_a = (kx != 2'd0) ? cbfy_q[kr - 4'd1] : avail_a ? l_cbfy_q[ky] : m_intra;
-            cbf_b = (ky != 2'd0) ? cbfy_q[kr - 4'd4] : avail_b ? t_cbfy[kx] : m_intra;
+            cbf_a = (kx != 2'd0) ? cbfy_q[kr - 4'd1] : ava_q ? l_cbfy_q[ky] : m_intra;
+            cbf_b = (ky != 2'd0) ? cbfy_q[kr - 4'd4] : avb_q ? t_cbfy[kx] : m_intra;
         end
         4'd3: begin
-            cbf_a = avail_a ? l_cdc_q[0] : m_intra;
-            cbf_b = avail_b ? t_cdc[0] : m_intra;
+            cbf_a = ava_q ? l_cdc_q[0] : m_intra;
+            cbf_b = avb_q ? t_cdc[0] : m_intra;
         end
         4'd4: begin
-            cbf_a = avail_a ? l_cdc_q[1] : m_intra;
-            cbf_b = avail_b ? t_cdc[1] : m_intra;
+            cbf_a = ava_q ? l_cdc_q[1] : m_intra;
+            cbf_b = avb_q ? t_cdc[1] : m_intra;
         end
         4'd5: begin
-            cbf_a = rblk[0] ? cbfcb_q[{rblk[1], 1'b0}] : avail_a ? l_cbfcb_q[rblk[1]] : m_intra;
-            cbf_b = rblk[1] ? cbfcb_q[{1'b0, rblk[0]}] : avail_b ? t_cbfcb[rblk[0]] : m_intra;
+            cbf_a = rblk[0] ? cbfcb_q[{rblk[1], 1'b0}] : ava_q ? l_cbfcb_q[rblk[1]] : m_intra;
+            cbf_b = rblk[1] ? cbfcb_q[{1'b0, rblk[0]}] : avb_q ? t_cbfcb[rblk[0]] : m_intra;
         end
         default: begin
-            cbf_a = rblk[0] ? cbfcr_q[{rblk[1], 1'b0}] : avail_a ? l_cbfcr_q[rblk[1]] : m_intra;
-            cbf_b = rblk[1] ? cbfcr_q[{1'b0, rblk[0]}] : avail_b ? t_cbfcr[rblk[0]] : m_intra;
+            cbf_a = rblk[0] ? cbfcr_q[{rblk[1], 1'b0}] : ava_q ? l_cbfcr_q[rblk[1]] : m_intra;
+            cbf_b = rblk[1] ? cbfcr_q[{1'b0, rblk[0]}] : avb_q ? t_cbfcr[rblk[0]] : m_intra;
         end
         endcase
     end
@@ -626,6 +635,7 @@ module h264_cabac #(
     reg [3:0]  k_q, k_n;             // the Exp-Golomb order of an escape
     reg        f0_q, f0_n;
     reg [1:0]  c2_q, c2_n;
+    reg [4:0]  ms_q, ms_n;           // an Intra_16x16 mb_type, all but its last bin
     reg [3:0]  a4_q, a4_n;           // coded_block_pattern's luma bins
     reg [1:0]  inc_q, inc_n;
 
@@ -653,8 +663,8 @@ module h264_cabac #(
     // coded_block_pattern's bins with the one just decoded, and the
     // ctxIdxInc of the first and of the next.
     wire [3:0]  a4_w    = a4_q | ({3'd0, bin_q} << n_q[1:0]);
-    wire [1:0]  cbpl_0  = cbpl_inc(2'd0, 4'd0, avail_a, avail_b, l_cbp_q, t_cbp);
-    wire [1:0]  cbpl_nx = cbpl_inc(n_q[1:0] + 2'd1, a4_w, avail_a, avail_b, l_cbp_q, t_cbp);
+    wire [1:0]  cbpl_0  = cbpl_inc(2'd0, 4'd0, ava_q, avb_q, l_cbp_q, t_cbp);
+    wire [1:0]  cbpl_nx = cbpl_inc(n_q[1:0] + 2'd1, a4_w, ava_q, avb_q, l_cbp_q, t_cbp);
     // The level counts after the level just decoded, and the next level's
     // first ctxIdxInc.
     wire [1:0]  eq1_w   = (v_q == 16'd0 && eq1_q != 2'd3) ? (eq1_q + 2'd1) : eq1_q;
@@ -683,6 +693,7 @@ module h264_cabac #(
         k_n     = k_q;
         f0_n    = f0_q;
         c2_n    = c2_q;
+        ms_n    = ms_q;
         a4_n    = a4_q;
         inc_n   = inc_q;
         sum_n   = sum_q;
@@ -850,13 +861,18 @@ module h264_cabac #(
         end
         C_MBT_M0: begin
             n_n   = {2'd0, bin_q};
+            // 1 + Intra16x16PredMode + 4 * chroma + 12 * luma, less the
+            // mode's low bit, which is the bin still to come: summed
+            // here, a state before it is wanted, where it was four
+            // additions between the slice type and the parser's
+            // register of the value.
+            ms_n  = mbt_off + 5'd1 + {3'd0, bin_q, 1'b0} + {1'b0, c2_q, 2'b00} +
+                    (f0_q ? 5'd12 : 5'd0);
             d_req = 1'b1; d_ctx = mbt_m1; st_n = C_MBT_M1;
         end
         C_MBT_M1: begin
-            // 1 + Intra16x16PredMode + 4 * chroma + 12 * luma.
             done_c = 1'b1;
-            val  = {19'd0, mbt_off + 5'd1 + {3'd0, n_q[0], bin_q} + {1'b0, c2_q, 2'b00} +
-                           (f0_q ? 5'd12 : 5'd0)};
+            val  = {19'd0, ms_q + {4'd0, bin_q}};
             st_n = C_IDLE;
         end
 
@@ -1176,10 +1192,10 @@ module h264_cabac #(
             pend_q <= 1'b0; psh_q <= 3'd0; pof_q <= 1'b0;
             rng_q <= 9'd510; off_q <= 9'd0; buf_q <= 24'd0; cnt_q <= 5'd0;
             short_q <= 1'b0; run_q <= 1'b0;
-            ii_q <= 9'd0; iv1_q <= 1'b0; iv2_q <= 1'b0; iv3_q <= 1'b0;
-            ia1_q <= 9'd0; ia2_q <= 9'd0; ia3_q <= 9'd0;
+            ii_q <= 9'd0; iv1_q <= 1'b0; iv2_q <= 1'b0; iv3_q <= 1'b0; iv4_q <= 1'b0;
+            ia1_q <= 9'd0; ia2_q <= 9'd0; ia3_q <= 9'd0; ia4_q <= 9'd0; is4_q <= 7'd0;
             im_q <= 8'd0; in2_q <= 8'd0; in3_q <= 8'd0; ip_q <= 14'd0;
-            n_q <= 3'd0; v_q <= 16'd0; k_q <= 4'd0; f0_q <= 1'b0; c2_q <= 2'd0;
+            n_q <= 3'd0; v_q <= 16'd0; k_q <= 4'd0; f0_q <= 1'b0; c2_q <= 2'd0; ms_q <= 5'd0;
             a4_q <= 4'd0; inc_q <= 2'd0; sum_q <= 7'd0;
             i_q <= 6'd0; sig_q <= 64'd0; tc_q <= 7'd0; eq1_q <= 2'd0; gt1_q <= 3'd0;
             top_q <= 6'd0;
@@ -1187,12 +1203,13 @@ module h264_cabac #(
             cbfcdc_q <= 2'd0; refgt_q <= 4'd0; mvdx_q <= 96'd0; mvdy_q <= 96'd0;
             prev_nz_q <= 1'b0; cur_nz_q <= 1'b0;
             l_skip_q <= 1'b0; l_nn_q <= 1'b0; l_cpm_q <= 1'b0; l_t8_q <= 1'b0;
+            ava_q <= 1'b0; avb_q <= 1'b0;
             l_dc_q <= 1'b0; l_cbp_q <= 6'd0; l_ref_q <= 2'd0; l_cbfcb_q <= 2'd0;
             l_cbfcr_q <= 2'd0; l_cdc_q <= 2'd0; l_cbfy_q <= 4'd0;
             l_mvdx_q <= 24'd0; l_mvdy_q <= 24'd0;
         end else begin
             // The initialisation pipeline: the ROM's read, m and n, the
-            // product, and the write (`ctx_we`).
+            // product, the state, and the write (`ctx_we`).
             iv1_q <= (st_q == C_INIT) && !abort;
             ia1_q <= ii_q;
             iv2_q <= iv1_q && !abort;
@@ -1203,6 +1220,9 @@ module h264_cabac #(
             ia3_q <= ia2_q;
             ip_q  <= iprod;
             in3_q <= in2_q;
+            iv4_q <= iv3_q && !abort;
+            ia4_q <= ia3_q;
+            is4_q <= istate;
 
             top_q <= msb64(sig_q);
 
@@ -1238,6 +1258,7 @@ module h264_cabac #(
                 k_q     <= k_n;
                 f0_q    <= f0_n;
                 c2_q    <= c2_n;
+                ms_q    <= ms_n;
                 a4_q    <= a4_n;
                 inc_q   <= inc_n;
                 sum_q   <= sum_n;
@@ -1267,6 +1288,8 @@ module h264_cabac #(
             end
 
             if (mb_begin) begin
+                ava_q    <= avail_a;
+                avb_q    <= avail_b;
                 cbfy_q   <= 16'd0;
                 cbfcb_q  <= 4'd0;
                 cbfcr_q  <= 4'd0;
