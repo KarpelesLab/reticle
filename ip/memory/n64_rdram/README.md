@@ -47,14 +47,17 @@ rd_last                     last; there is no ready
 ```
 
 The rules a client keeps are `sdram_burst`'s, because its port is what
-this one becomes:
+this one becomes, with one difference:
 
 * **A burst never crosses a 512-word row** of the console's memory:
   `cmd_addr[8:0] + cmd_len` is at most 511. Nothing here checks it; the
   model in the tests does.
-* **`cmd_valid` is held until the command is taken**, with its address,
-  direction and length. The arbiter looks, decides, and raises
-  `cmd_ready` in a later cycle.
+* **`cmd_ready` follows `cmd_valid`**, and this is the one rule that is
+  not `sdram_burst`'s, whose `cmd_ready` is up whenever it has room. Here
+  it rises, for one cycle, only after the arbiter has seen the port
+  asking and chosen it, and the command taken is the one on the port in
+  that cycle. A client raises `cmd_valid` and holds it; one that waits
+  for `cmd_ready` before asking waits for ever.
 * **Write data only after its command**, at any pace.
 * **Read data is not flow-controlled.**
 

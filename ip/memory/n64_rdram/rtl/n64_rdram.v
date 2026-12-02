@@ -20,9 +20,11 @@
 //   in one order, which `sdram_burst` promises within a port and not
 //   between ports.
 //
-//   A grant is registered: `cmd_ready` is a register, high for one
-//   cycle, and the client must still be asking in that cycle (a client
-//   holds `cmd_valid` until it is taken, so it is).
+//   A grant is registered: `cmd_ready` rises for one cycle, only after
+//   the port has been seen asking, and the command taken is the one on
+//   the port in that cycle. A client raises `cmd_valid` and holds it; a
+//   client that waits for `cmd_ready` before asking waits for ever. (A
+//   port that stops asking before its grant simply loses it.)
 //
 //   The byte order is the console's. The machine is big-endian:
 //   `wr_be[1]` and bits 15:8 of a word are the byte at the lower
