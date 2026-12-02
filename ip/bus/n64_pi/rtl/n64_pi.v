@@ -162,7 +162,7 @@ module n64_pi (
     reg [7:0]  hi;            // write-back ends before this buffer byte
     reg [23:3] base;          // the eight bytes the buffer's index 0 is
     reg [6:0]  idx;           // a word of the buffer
-    reg [6:0]  last;          // the last word wanted
+    reg [5:0]  last;          // the last word wanted, 0 to 63
     reg [4:0]  cnt;           // beats left in a burst
     reg [15:0] open_lo;       // the address last put on the bus
 
@@ -212,7 +212,7 @@ module n64_pi (
     wire [21:0] r_addr    = dram[22:1] + {15'd0, idx};
     wire [21:0] b_addr    = dma_dir ? w_addr : r_addr;
     wire [4:0]  to_edge   = 5'd16 - {1'b0, b_addr[3:0]};
-    wire [6:0]  to_last   = last - idx;                  // words minus one
+    wire [6:0]  to_last   = {1'b0, last} - idx;          // words minus one
     wire [4:0]  burst     = (to_last >= {2'd0, to_edge}) ? to_edge
                                                          : to_last[4:0] + 5'd1;
     wire [4:0]  burst_m1  = burst - 5'd1;
@@ -295,7 +295,7 @@ module n64_pi (
             hi        <= 8'd0;
             base      <= 21'd0;
             idx       <= 7'd0;
-            last      <= 7'd0;
+            last      <= 6'd0;
             cnt       <= 5'd0;
             open_lo   <= 16'd0;
             io_ack    <= 1'b0;
@@ -452,7 +452,7 @@ module n64_pi (
                 end
                 S_WRANGE: begin
                     hi   <= hi_now;
-                    last <= hi_m1[7:1];
+                    last <= hi_m1[6:1];
                     idx  <= {5'd0, mis};
                     // Nothing to write: the misalignment ate the block,
                     // or the address is above the console's memory.
@@ -472,7 +472,7 @@ module n64_pi (
                         idx <= idx + 7'd1;
                         cnt <= cnt - 5'd1;
                         if (cnt == 5'd1)
-                            state <= (idx == last) ? S_NEXT : S_WCMD;
+                            state <= (idx == {1'b0, last}) ? S_NEXT : S_WCMD;
                     end
                 end
 
@@ -483,7 +483,7 @@ module n64_pi (
                     mis     <= 2'd0;
                     blk     <= blk_now;
                     idx     <= 7'd0;
-                    last    <= blk_m1[7:1];
+                    last    <= blk_m1[6:1];
                     open_lo <= {cart[15:1], 1'b0};
                     if (stop) begin
                         stop    <= 1'b0;
@@ -501,7 +501,7 @@ module n64_pi (
                     if (rd_valid) begin
                         idx <= idx + 7'd1;
                         if (rd_last) begin
-                            if (idx == last) begin
+                            if (idx == {1'b0, last}) begin
                                 idx   <= 7'd0;
                                 state <= S_RPUT;
                             end else begin
@@ -514,7 +514,7 @@ module n64_pi (
                     if (cart_ready) begin
                         cart <= cart_next;
                         idx  <= idx + 7'd1;
-                        if (idx == last)
+                        if (idx == {1'b0, last})
                             state <= S_NEXT;
                     end
                 end
