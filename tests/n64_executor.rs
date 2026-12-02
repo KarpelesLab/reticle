@@ -30,6 +30,7 @@
 //! | `the_committed_cache_corpus_is_what_the_model_writes` | that corpus is byte for byte what the model generates now |
 //! | `the_executor_runs_the_cache_vectors_the_model_generates_now` | 52 more random programs out of the caches, step by step |
 //! | `the_bus_carries_low_address_bits_and_which_half_of_a_doubleword` | a halfword load from the cartridge at an address ending in 2, and a doubleword store to SP memory, on a program built here |
+//! | `the_executor_runs_the_cp1_programs_out_of_the_caches` | CP1 and the caches together, on programs generated for both |
 //! | `a_changed_program_does_not_match` | the comparison can fail: one bit of one instruction changed in each of five cases is noticed in all five |
 //! | `a_program_built_here_boots_prints_and_copies_by_dma` | with no ROM file at all: a cartridge image assembled in the test boots by the stub's path, prints through the IS-Viewer, copies by PI DMA, checks what it copied and prints its own verdict — and prints the other verdict when the data is wrong |
 //! | `the_rsp_runs_a_program_built_here` | with no ROM file: a vector add, a scalar loop and BREAK on the RSP, started and single-stepped through the SP registers |
@@ -535,6 +536,18 @@ fn the_executor_runs_the_cache_vectors_the_model_generates_now() {
         "{} cache cases, {steps} steps compared one by one",
         cases.len()
     );
+}
+
+/// CP1 and the caches together, as the RTL is run with both: the CP1
+/// programs generated for a processor that has its caches too.
+#[test]
+fn the_executor_runs_the_cp1_programs_out_of_the_caches() {
+    let Some(py) = python() else { return };
+    let args = ["--cp1", "--cached", "--seed", "5", "--trace"];
+    let cases = parse_corpus(&generate(py, &args, "n64_cp1_cached.txt"));
+    assert!(cases.iter().all(|c| c.fpu && c.cache));
+    let steps = run_all(&cases);
+    println!("{} CP1 cases out of the caches, {steps} steps", cases.len());
 }
 
 /// A comparison that cannot fail proves nothing. One bit of one

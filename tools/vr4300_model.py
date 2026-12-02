@@ -24,7 +24,7 @@ Usage:
   vr4300_model.py gen [--out FILE] [--random N] [--seed S] [--trace]
   vr4300_model.py gen --fpu ...      the same programs on a processor with CP1
   vr4300_model.py gen --cache [--out FILE] [--random N] [--tlb N] [--seed S]
-  vr4300_model.py gen --cp1 [--out FILE] [--random N] [--ops N] [--seed S]
+  vr4300_model.py gen --cp1 [--cached] [--out FILE] [--random N] [--ops N] [--seed S]
   vr4300_model.py selftest
   vr4300_model.py systemtest <n64-systemtest checkout>
   vr4300_model.py qemu [--cases N] [--seed S] [--qemu PATH]
@@ -4239,9 +4239,17 @@ def main(argv):
         print("%d cases, %d steps -> %s" % (len(cases), steps, path))
         return 0
     if cmd == "gen" and "--cp1" in argv:
-        cases = cp1_cases(int(opt("--random", "8")),
-                          int(opt("--seed", "1")),
-                          int(opt("--ops", "96")))
+        # `--cached`: the same programs for a processor that has its
+        # caches as well, where the fetch a floating-point exception
+        # makes goes through the instruction cache.
+        global CASES_CACHED
+        CASES_CACHED = "--cached" in argv
+        try:
+            cases = cp1_cases(int(opt("--random", "8")),
+                              int(opt("--seed", "1")),
+                              int(opt("--ops", "96")))
+        finally:
+            CASES_CACHED = False
         path = opt("--out", CP1_CORPUS)
         write_corpus(cases, path, trace="--trace" in argv)
         steps = sum(c.steps for c in cases)

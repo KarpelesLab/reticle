@@ -31,6 +31,7 @@
 //! | `the_cached_core_runs_the_cache_corpus_as_the_model_does` | the core with `CACHE = 1` against `testdata/ip/vr4300_cache_corpus.txt`, memory compared as the caches left it, and every run `bus_len` announces carried through |
 //! | `the_cached_core_runs_the_cache_corpus_on_a_bus_that_makes_it_wait` | the same when every word of a fill or a write-back waits |
 //! | `the_cached_core_runs_the_cache_vectors_the_model_generates_now` | 52 more random programs out of the caches, step by step |
+//! | `the_fpu_and_the_caches_run_the_cp1_programs_together` | the core with both options against CP1 programs generated for a processor with both |
 //! | `a_broken_cache_does_not_pass` | thirteen deliberate faults in the caches, each caught by the directed case for its rule |
 //! | `the_caches_make_a_loop_faster` | a loop that is in the caches makes no bus transfer at all, counted |
 //! | `a_broken_core_does_not_pass` | five deliberate faults, each in a behaviour a named case exists for, are each caught by that case |
@@ -853,6 +854,41 @@ fn the_cached_core_runs_the_cache_vectors_the_model_generates_now() {
     let (steps, clocks) = run_all_on(cache_design(), &cases, Bus::Prompt);
     println!(
         "{} cache cases, {steps} steps, {clocks} clocks",
+        cases.len()
+    );
+}
+
+/// The two options together: the CP1 programs, generated again for a
+/// processor that has its caches too, on the core built with both. What
+/// this is for is the one place the two meet — the word after a
+/// floating-point exception's instruction, read for Cause.CE, comes
+/// through the instruction cache — and the unit's loads and stores going
+/// through the data cache.
+///
+/// It would not catch that fetch *filling* a line wrongly unless a later
+/// instruction ran from the line, which in these programs it does.
+#[test]
+fn the_fpu_and_the_caches_run_the_cp1_programs_together() {
+    let Some(py) = python() else { return };
+    let fresh = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vr4300_cp1_cached.txt");
+    let args = ["gen", "--cp1", "--cached", "--seed", "5", "--trace"];
+    let (ok, text) = model(
+        py,
+        &[&args[..], &["--out", fresh.to_str().expect("a path")]].concat(),
+    );
+    assert!(ok, "the model does not generate:\n{text}");
+    let cases = parse_corpus(&fs::read_to_string(&fresh).expect("what the model wrote"));
+    assert!(cases.len() >= 14 && cases.iter().all(|c| c.fpu && c.cache));
+    let traps = cases
+        .iter()
+        .flat_map(|c| &c.events)
+        .filter(|e| e.trap)
+        .count();
+    assert!(traps > 100, "only {traps} operations trapped");
+    let design = design_with(&sources(), true, true, true);
+    let (steps, clocks) = run_all_on(&design, &cases, Bus::Prompt);
+    println!(
+        "{} CP1 cases out of the caches, {steps} steps, {clocks} clocks, {traps} traps",
         cases.len()
     );
 }

@@ -13,6 +13,11 @@ how a machine with no FPU behaves, and not how an N64 behaves. [The last
 section](#the-fpu) says what the unit is held to, what it costs, and
 what nothing has checked.
 
+**So are the caches.** With `CACHE = 1` it has the part's 16 KiB
+instruction cache and 8 KiB data cache and the CACHE instruction's
+operations; without, every access goes to the bus. [The caches](#the-caches)
+has what they are held to and what the bus gains for them.
+
 It was written from the *VR4300 User's Manual* (NEC, U10504EJ7V0UM00,
 7th edition), from the n64brew wiki's VR4300 page, and from what public
 test ROMs record of real consoles. **No emulator's source and no other
@@ -31,6 +36,7 @@ ip/cpu/vr4300/
 tools/vr4300_model.py    the same machine as a program: the specification
 testdata/ip/vr4300_corpus.txt   what the model says 46 programs do
 testdata/ip/vr4300_cp1_corpus.txt   and 14 more on a processor with CP1
+testdata/ip/vr4300_cache_corpus.txt and 20 on one with its caches
 testdata/ip/vr4300_timing.v     the core behind four pins, to time it
 tests/ip_vr4300.rs       the core held to the model, the model to hardware
 ```
@@ -110,6 +116,9 @@ wants both at once.
 | `bus_we`, `bus_be[3:0]`, `bus_wdata[31:0]` | a write; `bus_be[3]` enables bits 31:24, the byte at the lowest address |
 | `bus_rdata[31:0]` | a read is always a whole word |
 | `bus_fetch` | this transfer is an instruction fetch |
+| `bus_len[2:0]` | how many more words of the same cache line follow this one, at the addresses after it; always 0 without the caches ([The caches](#the-caches)) |
+| `bus_size[1:0]` | the access: 0 a byte, 1 a halfword, 2 a word, 3 a doubleword — whose second transfer is the one at an address with bit 2 set. A fetch, LWL/LWR/SWL/SWR and a word of a cache line are words |
+| `bus_lo[1:0]` | the low two bits of a byte's or a halfword's address, which `bus_addr` does not carry; 0 otherwise |
 | `irq[4:0]` | `Cause.IP6..IP2`, level sensitive, synchronous |
 | `nmi` | taken once per rising edge |
 | `count_tick` | one pulse per increment of Count |
@@ -119,6 +128,17 @@ A doubleword is two transfers, upper word first. A partial doubleword
 store (SDL, SDR) skips a transfer that would enable no byte. There is no
 bus error: a memory that cannot answer does not raise `bus_ready` and
 the core waits, as the console does on an access nothing decodes.
+
+**`bus_size` and `bus_lo` are for the console's RCP**, which a memory
+is not. It reads cartridge space from the address as given, so that a
+halfword load at an address ending in 2 gets the halfword two bytes on,
+and its SP memory takes only the first half of a doubleword store.
+Both are measured — n64-systemtest's `cart: Read16`, `cart: Read8` and
+`spmem: SD` — and both needed the bus to say what it did not. **What is
+checked here is that the core says it** (`the_bus_says_what_an_access_is`)
+and that the executor's devices, told the same two things, pass those
+three tests. The devices in RTL are other packages' and do not look
+yet.
 
 ## What is implemented
 
@@ -174,8 +194,8 @@ supervisor and user mode without that mode's X bit.
 ## What is not done
 
 - **The FPU's speed**: it is there (`FPU = 1`) and it is slow.
-- **Caches**, and so anything that depends on a stale one. CACHE is a
-  privileged no-op.
+- **The caches' own timing.** They are there (`CACHE = 1`); how long
+  a miss takes is this core's and not the part's.
 - **Anything the pipeline shows**: the CP0 hazards (a read one
   instruction after a write returns the old value on the part, the new
   one here — one of them is measured, see Random below), the load
@@ -294,10 +314,10 @@ assembler, whose encodings QEMU accepts.
 **The model has since run a real program, and the RTL has not.** The
 model's transcription to Rust (`tests/n64/`, held to the model by this
 corpus) runs n64-systemtest's own ROM, compiled by rustc and booted by
-libdragon's boot code, to its last line: of its 3 721 tests the 18 that
+libdragon's boot code, to its last line: of its 3 721 tests the 15 that
 fail are all tests of something that executor does not have — an RDP,
 reverse endian, MI's repeat mode — and every test of the integer core, the
-exceptions, the TLB, CP0, the privilege modes and CP1 passes. That is the model held to
+exceptions, the TLB, CP0, the privilege modes, CP1 and the caches passes. That is the model held to
 consoles by a ROM rather than by the 762 values transcribed from its
 source, and it found one thing the transcription could not: the COP0
 row in the table above. `docs/n64.md` section 10 has the account.
@@ -407,6 +427,206 @@ What qualifies these figures:
   interconnect arcs they select are exactly the ones the router chose.
 
 So: about 71 MHz as built with the FPU, and not 93.75.
+
+## The caches
+
+With `CACHE = 1` the core has the part's two caches, and with the
+default, 0, it has neither: every access is a bus transfer and CACHE is
+a privileged no-op, as before. On a console the difference is not a
+refinement. An instruction out of RDRAM costs about 19 clocks through
+`n64_rdram_cpu` (`docs/n64.md`), and software written for the part
+depends on what a cache *does* — a store that is not in memory until
+its line is written back, code that is not seen changed until its line
+is invalidated — and tests it.
+
+**What is built, and where the manual says it** (NEC U10504EJ7V0UM00;
+read for this, each a reading until the tests below measured it):
+
+| | | |
+|---|---|---|
+| instructions | 16 KiB, direct mapped, 512 lines of eight words, found by VA(13:5), tagged with the physical frame | chapter 1; 11.2, 11.2.3 |
+| data | 8 KiB, direct mapped, 512 lines of four words, found by VA(12:4), tagged with the frame; write-back | chapter 1; 11.2, 11.2.3, 11.3.1 |
+| a store that misses | loads its line, then writes into it | 11.3.2 |
+| what is cached | kseg0 unless Config.K0 is 2; a mapped page unless its entry's C field is 2; kseg1 never | table 5-6; figure 5-10 |
+| `xkphys` | by bits 61:59 of the address, 2 being uncached. **Recalled of the R4000 and not found in this manual; nothing tests it** | — |
+| TagLo | the frame in 27:8, the state in 7:6: a valid line reads 2 from the instruction cache and 3 from the data cache; Index_Store_Tag takes 2 as valid and clean and, for data, 3 as valid and dirty | figure 5-18 and its cautions |
+| CACHE | Index_Invalidate, Index_Load_Tag, Index_Store_Tag, Hit_Invalidate, Fill and Hit_Write_Back on instructions; Index_Write_Back_Invalidate, Index_Load_Tag, Index_Store_Tag, Create_Dirty_Exclusive, Hit_Invalidate, Hit_Write_Back_Invalidate and Hit_Write_Back on data. The operations about an address translate it and can fault as a load would; the ones about a line number cannot | chapter 16, CACHE |
+
+A line's home in memory, when it is written back, is its frame and the
+bits of its index *below* the page — eight of a data line's nine, seven
+of an instruction line's nine — which is what "virtually indexed,
+physically tagged" comes to when 512 lines of 16 bytes are 8 KiB and a
+page is 4.
+
+**Two things are chosen**, and say so in the model:
+
+- Index_Write_Back_Invalidate writes its line back only if it is dirty.
+  The manual's words are "if the state is not Invalid". A clean line
+  that memory has moved on from would undo a DMA, and n64-systemtest
+  passes with this reading; it was not tried the other way.
+- The memories are not reset. They power up as zeros, so every line is
+  invalid then; after a reset that is not a power-up the tags are what
+  they were, as the part's are, and the boot code invalidates them, as
+  on the part.
+
+**How it is held.** Not to consoles directly: simulation is far too
+slow for the ROM. The chain is the one the FPU has —
+
+1. `tests/n64/cpu.rs`, the executor, has the caches and runs
+   n64-systemtest: its nine cache tests pass there and failed before.
+   Nine of the rules were then broken in the executor one at a time.
+   The ROM notices six. It does **not** notice Config.K0 being ignored,
+   Create_Dirty_Exclusive leaving its line clean, or Hit_Write_Back
+   leaving it dirty: those three are the manual's word and nothing
+   else's.
+2. `tools/vr4300_model.py` with `Cpu(cache=True)` is the same caches,
+   and `testdata/ip/vr4300_cache_corpus.txt` is what it says 20
+   programs do: six directed — one each for those three rules, which is
+   all that holds them anywhere — ten random and four that work the
+   TLB. With the caches, "memory at the end" is memory *as it is*,
+   without what the data cache still holds, so a store that reached the
+   bus when it should not have, or did not when it should, is a word
+   that differs. The executor is held to this file too.
+3. The RTL is held to the same file.
+
+| Test | Catches | Does not catch |
+|---|---|---|
+| `the_cached_core_runs_the_cache_corpus_as_the_model_does` | any difference from the model over the 20 programs, 8 422 steps: each step's event, the registers, and memory as the caches left it. And the bus's promise: a word `bus_len` announces others after is followed by them, at the next addresses, the request never dropped | what the model and the RTL share; *when* anything happens — a cache that never hit would pass |
+| `…_on_a_bus_that_makes_it_wait` | a fill or a write-back that depends on the bus's timing | |
+| `the_cached_core_runs_the_cache_vectors_the_model_generates_now` | the same over 52 more random programs, step by step (needs `python3`) | |
+| `a_broken_cache_does_not_pass` | a corpus that cannot fail: thirteen faults — the three rules above; a store that does not make its line dirty; a dirty line replaced without being written back; Hit_Invalidate writing back; a line written back to the wrong home; TagLo's states read and stored wrongly; Fill reading nothing; an instruction line four words long; an instruction or a doubleword's second half taken from where the last lookup was — each caught by a named case | faults outside those |
+| `the_caches_make_a_loop_faster` | a cache that does not hit: a loop that is in the caches makes **no bus transfer at all**, counted, and takes the clocks of the table at the top of this page whatever the memory | how long a miss takes |
+| `the_fpu_and_the_caches_run_the_cp1_programs_together` | the two options meeting: the CP1 programs generated for a processor with both (`gen --cp1 --cached`), where the fetch a floating-point exception makes comes through the instruction cache and the unit's loads and stores through the data cache — 14 programs, 312 exceptions (needs `python3`) | |
+| `the_bus_says_what_an_access_is` | `bus_size` and `bus_lo` on each kind of access, with and without the caches | either during a fill, where nothing reads them |
+
+The seventh fault was *not* caught when the test was first written: the
+case that stores a dirty tag and writes its line back did so with a
+line of zeros, to a home that held zeros. The case now loads the line
+first, and the corpus changed with it.
+
+**Clocks.** A hit costs nothing: the cache's memories are read on the
+edge before the state that wants them — the next instruction's address
+while this one completes, a load's while EXEC adds it up — so the table
+at the top of this page holds unchanged for code and data that are in.
+Where the address could not be given early (after an exception, ERET or
+a nullified likely branch; the second half of a doubleword; an
+unaligned doubleword) the lookup takes one clock more. A miss is the
+line's words on the bus, four or eight, and three clocks around them; a
+dirty line being replaced is four more words first.
+
+The loop of `the_caches_make_a_loop_faster` — a load, an add, a store, a
+count, a branch and its slot, in kseg0 — measured, in clocks an
+instruction:
+
+| The memory | without the caches | with them |
+|---|---|---|
+| answers at once | 2.33 | 2.33 |
+| takes eight more cycles a word | 13.00 | 2.33 |
+
+The second row is the shape of a console: without the caches every
+instruction waits for RDRAM. The first is why a test that only counted
+clocks against a prompt memory would see nothing.
+
+**The bus, and what `n64_rdram_cpu` must follow.** Three outputs are
+new, and a client that connects none of them works as it did — the
+transfers are the same word-at-a-time handshake, a line is just several
+of them in a row:
+
+- `bus_len[2:0]`: how many more words of the same line follow this one.
+  It is 7 down to 0 across an instruction line and 3 down to 0 across a
+  data line, in both directions, and 0 on every access that is not part
+  of a line. While it is not 0, `bus_req` stays up across the edge that
+  takes the word, and the next cycle shows the next word: `bus_addr`
+  four higher, `bus_len` one less, the same `bus_we`, and for a
+  write-back the next `bus_wdata` (it comes out of the cache's memory on
+  that edge, so a client may take a word a cycle).
+- A line never leaves its 16 or 32 bytes, which begin at a multiple of
+  that, so a run is at most sixteen of RDRAM's 16-bit words inside one
+  row. `n64_rdram_cpu` can therefore open **one** transaction with
+  `cmd_len = 2 * bus_len + 1` on the first word of a run, and answer
+  the core's words with `bus_ready` as each pair of beats arrives,
+  where today it opens one of `cmd_len = 1` for every word. Nothing
+  else about it changes, and until it does the caches still work, a
+  word at a time.
+- `bus_size[1:0]` and `bus_lo[1:0]` are for what is on the bus besides
+  memory (the table under [The bus](#the-bus)); RDRAM has no use for
+  them.
+
+What a console must *not* assume any longer: that a store is in RDRAM
+when the instruction retires. A DMA out of RDRAM reads what was written
+back, as on the part, and software written for the part flushes first.
+
+**Resources**, `--param CACHE=<0|1>`, measured on 2026-12-03:
+
+| | without | with the caches | the caches |
+|---|---|---|---|
+| LUT6 | 8 936 | 9 759 | **823** |
+| flip-flops | 2 762 | 2 877 | 115 |
+| RAMB36E1 | none | 4 | the 16 KiB of instructions |
+| RAMB18E1 | none | 6 | the data cache's four byte lanes, and the two tags |
+
+The build without them was 8 960 lookup tables and 2 760 flip-flops
+before they were written, so it is 24 tables smaller and two flip-flops
+larger for a description that changed only by the seven new output bits
+and by logic the parameter turns off. Those differences were not traced
+further; what was checked is that it still runs every corpus and takes
+the same clocks.
+
+With the FPU as well it is 13 318 lookup tables without the caches and
+14 158 with them.
+
+**Timing: 15.8 ns with the caches, against 14.0 without, and the
+console's clock is 16.** By the harness and the command of the section
+above with `--param CACHE=<0|1>`, no FPU, region `60,78,147,162`, each
+once, on 2026-12-03:
+
+| | routed estimate | endpoints later than 10 ns |
+|---|---|---|
+| without the caches | 13.96 ns | 3 477 |
+| with them | **15.77 ns**, 63.4 MHz | 3 869 |
+
+(The build without them is the 13.64 ns of the section above, measured
+again: the harness has seven more outputs and the placement is another.
+So a third of a nanosecond is what two runs of one core differ by, and
+the 0.2 ns by which the cached build fits 62.5 MHz is less than that.
+**It is not established that the core with its caches closes the
+console's clock.**)
+
+With the caches the latest endpoints are the enables of `npc`, `pc`,
+`random`, `lladdr` and `bd`, 15.5 to 15.8 ns, and the register file at
+15.0: one path, from the state register through the address's segment
+decode, the comparison of its frame with the tag out of block RAM, the
+hit, the access completing, and `retire`. Without the caches that chain
+ends in `bus_ready`, which comes from a register, and the register file
+is at 12.8.
+
+Two things were tried on it:
+
+- The instruction cache's read address first waited for `retire`, to
+  ask for the next instruction only once this one was known to
+  complete. That measured **17.10 ns**, ending at that address. It now
+  asks from the state alone and is told when it guessed wrong, for the
+  one clock described above.
+- Comparing the tag with each of the three frames an address can have
+  at once, so that the decode only picks the answer: 15.77 ns again,
+  with other endpoints first. Taken out.
+
+What would shorten it is registering the hit — one more clock on every
+fetch and every load, 3.3 clocks an instruction on the loop above
+where it is 2.3 — or decoding the segment a state early. Neither is
+done.
+
+Both builds wrote bitstreams that were never loaded anywhere. Their own
+check passed: 691 646 configuration bits with the caches and 638 512
+without, all decoded back through the database with none unexplained,
+and the arcs they select are the router's and the block RAMs' ties.
+The build with the FPU *and* the caches has not been timed.
+
+**Not verified:** anything on a part; the caches in a console, which
+`examples/n64` does not yet build; a real program on this RTL —
+n64-systemtest's cache tests pass on the executor and have never run
+here. `Status.RE` is still not built, and six of that ROM's tests are
+about what it does to a cache line.
 
 ## The FPU
 

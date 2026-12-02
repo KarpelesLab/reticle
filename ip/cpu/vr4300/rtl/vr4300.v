@@ -79,13 +79,30 @@
 //   instruction — the pipeline showing — and software has been measured
 //   to see that. An exception therefore costs a fetch.
 //
+//   With CACHE set there are the part's two caches in front of the bus,
+//   16 KiB of instructions and 8 KiB of data, and CACHE's operations on
+//   them. What is in a cache costs no clock and no transfer: the table
+//   above holds for it whatever the memory. What is not is its line
+//   read from the bus first — eight words or four, as ordinary
+//   transfers one after another with `bus_len` counting down those
+//   still to come, for a memory that can do better with a run than
+//   with its words one by one — and a line that was stored into is
+//   written out the same way before it is replaced, and not before:
+//   with the caches a store is not in memory when it retires.
+//
+//   `bus_size` and `bus_lo` say what `bus_addr` and `bus_be` do not,
+//   for whatever is on the bus that is not a memory.
+//
 // What it does not do
 //   Without FPU there is no floating-point unit: every CP1 instruction
 //   raises Coprocessor Unusable whatever Status.CU1 says, which is how
 //   a machine without one behaves, and is not how an N64 behaves.
 //
-//   No caches, so CACHE does nothing but check privilege, and nothing
-//   is ever stale. No pipeline, so the part's load-delay interlock, its
+//   Without CACHE there are no caches: CACHE does nothing but check
+//   privilege, and nothing is ever stale. With it, the caches' memories
+//   are not reset, as the part's are not; they power up as zeros, so
+//   every line starts invalid. No pipeline, so the part's load-delay
+//   interlock, its
 //   CP0 hazards (a read one instruction after a write, where the part
 //   returns the old value) and its cycle counts are absent; Count and
 //   Random see instructions, not the part's cycles. No bus error, no
@@ -1219,6 +1236,10 @@ module vr4300 #(
     wire ic_cok = ic_vld & (ic_ra_q[11:3] == maddr[13:5]);   // for CACHE
     wire dt_ok  = dc_vld & (dc_ra_q[10:2] == maddr[12:4]);
     wire dd_ok  = dc_vld & (dc_ra_q == d_need);
+    // (Comparing a tag with each of the three frames `x_pa` can be, at
+    // once, with the segment's decode only picking the answer, was tried
+    // to shorten the path from a hit to the program counter. The routed
+    // estimate was 15.77 ns with it and 15.77 without, so it is not here.)
     wire i_hit  = ic_tq[20] & (ic_tq[19:0] == x_pa[31:12]);
     wire d_hit  = dt_q[21] & (dt_q[19:0] == x_pa[31:12]);
 
@@ -1292,16 +1313,22 @@ module vr4300 #(
     end
     assign commit_cop = ~c_idle & (cs == C_TAG) & c_cop;
 
-    // The memories' addresses. A lookup: the instruction after this one
-    // when this one is about to complete in the ordinary way, else the
-    // one being fetched; and for data the address EXEC is adding up, else
-    // the word wanted.
-    wire        plain   = retire & ~(commit_exec & (d_eret | nullify));
+    // The memories' addresses. A lookup of an instruction is of the one
+    // being fetched while FETCH waits for it, and in every other state of
+    // the one after this: a guess, made from nothing that arrives late,
+    // and wrong when this instruction faults, returns or nullifies its
+    // slot — which `ic_ok` sees, and the fetch waits a clock. (Asking
+    // only once the instruction is known to complete was written first.
+    // It hung these memories' address off the latest signal in the core,
+    // and the routed estimate was 17.10 ns, ending at this address; as
+    // it is now, 15.77.) For data it is the address EXEC is adding up,
+    // else the word wanted.
+    wire        ahead   = ~use_pc;
     // Written back, a line's next word is asked for as this one is taken.
     wire [2:0]  c_nx    = (c_wbw & bus_ready) ? c_cnt + 3'd1 : c_cnt;
     wire [11:0] ic_ra   = seq               ? {c_idx, c_nx}
                         : (in_mem & m_cop)  ? {maddr[13:5], 3'd0}
-                        : plain             ? npc[13:2] : fpc[13:2];
+                        : ahead             ? npc[13:2] : fpc[13:2];
     wire [10:0] dc_ra   = seq     ? {c_idx, c_nx[1:0]}
                         : in_exec ? sum[12:2] : d_need;
     wire        c_beat  = c_fst & bus_ready;
