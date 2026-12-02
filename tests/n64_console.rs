@@ -1021,7 +1021,7 @@ fn the_console_synthesises_for_the_xc7a100t() {
         cells(&report, "RAMB18E1")
     );
     // Not a budget, a tripwire: the console as it stands is half of the
-    // part's tables, with the RDP's first stage only.
+    // part's tables, with the RDP's first two stages only.
     // README.md has the figure.
     assert!(
         (28_000..35_000).contains(&luts),
@@ -1029,9 +1029,9 @@ fn the_console_synthesises_for_the_xc7a100t() {
     );
     assert_eq!(
         cells(&report, "DSP48E1"),
-        16,
+        22,
         "the processor's multiplier is three, its FPU's two, the VI's scale one, the RSP's eight, \
-         the RDP's two"
+         the RDP's eight"
     );
     // The processor's caches are there: four RAMB36 of instructions
     // beside the boot ROM, the VI's line and the RSP's IMEM.

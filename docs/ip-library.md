@@ -215,8 +215,8 @@ it queues and reads it one controller, and fills a rectangle through
 the first stage of the RDP. There is
 no filter on the picture, and no game, ever. On the XC7A100T-FGG484
 that console, with the RSP of [`ip/cpu/n64_rsp`](../ip/cpu/n64_rsp),
-the processor's caches and `n64_rdp` in it, is 31 896 LUT6 and 8 361
-flip-flops, half of the part's tables; without the caches and the RDP
+the processor's caches and `n64_rdp` in it, is 33 496 LUT6 and 9 006
+flip-flops, 53% of the part's tables; without the caches and the RDP
 it routed at 15.99 ns of the 16 its clock allows, and with the caches
 at 16.35, which is late. What qualifies that is in its README,
 and none of the six new packages is in the footprint table below;

@@ -377,14 +377,14 @@ pin — from this directory (the files are the twenty-two
 
 | | used | of the XC7A100T |
 |---|---|---|
-| LUT6 | 31 896 | 63 400 (50%) |
-| flip-flops | 8 361 | 126 800 |
-| CARRY4 | 1 207 | |
-| DSP48E1 | 16 | 240 |
+| LUT6 | 33 496 | 63 400 (53%) |
+| flip-flops | 9 006 | 126 800 |
+| CARRY4 | 1 338 | |
+| DSP48E1 | 22 | 240 |
 | block RAM | 7 RAMB36E1 and 25 RAMB18E1 | 135 RAMB36 |
 
-That is with the processor's caches and the RDP's first stage, the
-defaults. How it got there, each measured when that block went in:
+That is with the processor's caches and the RDP as far as `n64_rdp`
+is built, the defaults. How it got there, each measured when that block went in:
 
 | | LUT6 | flip-flops |
 |---|---|---|
@@ -392,9 +392,11 @@ defaults. How it got there, each measured when that block went in:
 | and the caches | 28 957 | 7 115 |
 | and `n64_rdp`'s first stage | 31 592 | 8 291 |
 | on the processor after its timing pass | 31 896 | 8 361 |
+| and `n64_rdp`'s second stage, its pixel pipeline and shade | 33 496 | 9 006 |
 
-So the caches are 900 lookup tables here, four RAMB36 and six RAMB18,
-and the first stage of the RDP 2 635 and two DSP48E1.
+So the caches are 900 lookup tables here, four RAMB36 and six RAMB18;
+the first stage of the RDP 2 635 and two DSP48E1; and its second 1 600
+more and six more DSP48E1.
 
 Before the RSP went in it was 19 042 LUT6 and 5 956 flip-flops, and
 without the processor's FPU (`--param FPU=0`) 14 435 and 5 498. With the
@@ -419,9 +421,9 @@ Each block mapped alone, on the same part:
 The rest is `n64_core`'s map, the cartridge, the processor's bridge and
 the two clock-enable accumulators. (`sdram_burst` was measured before
 it gained an optional input that this console ties off.) **So the
-console with the first stage of its RDP is half of the part's lookup
-tables**. `docs/n64.md` §5 put the whole RDP at 20 000 to 30 000, of
-which 2 635 are here: 49 000 to 59 000 of 63 400 for the whole if that
+console with the first two stages of its RDP is 53% of the part's
+lookup tables**. `docs/n64.md` §5 put the whole RDP at 20 000 to
+30 000, of which 4 235 are here: 49 000 to 59 000 of 63 400 for the whole if that
 estimate holds, which is a fit on paper at one end of it and not one a
 router would thank anybody for at the other. (At 36 453, with the RSP
 as first built, this paragraph said the console did not fit.)
@@ -437,8 +439,8 @@ seed, 31 minutes: all 44 227 signals routed, `decoded: 1928599 bit(s)
 over 14272 tile(s) into 1218134 feature(s) ... 0 bit(s) unexplained`,
 and `the interconnect arcs those bits select are exactly the ones the
 router chose and the block RAM ties added`. **The console as it now is,
-with the RDP's first stage and the processor's timing pass, has not
-been placed and routed.**
+with the RDP's first two stages and the processor's timing pass, has
+not been placed and routed.**
 
 **The latest path is not inside any one block.** It was listed pin by
 pin for the cached console (a scratch build of the flow that prints
@@ -648,7 +650,9 @@ the ROM in bursts is the obvious saving and is not done.
 **It passes on the present console**: 8 797 640 clocks, on the sources
 of the commit that wrote this sentence — the RSP, the processor's
 caches and its timing pass, the RDP's first stage, and the stub with
-its cache invalidation — in 91 minutes of a loaded machine; and before
+its cache invalidation — in 91 minutes of a loaded machine (the RDP's
+second stage arrived under that commit in a rebase afterwards; the
+program does not touch the RDP); and before
 that at `6f78818c`, without the RDP, 8 797 643 clocks in 47 minutes.
 The 11 000 clocks more than at `dc170b85` are the stub's 1 024 cache
 tags. Between `5102ff72`, which put the RSP in and edited the stub's
