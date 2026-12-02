@@ -176,6 +176,12 @@ impl Rsp {
         }
     }
 
+    /// The reciprocal table and the reciprocal square root table, 512
+    /// entries each, for whoever has to hold the same ones.
+    pub fn tables(&self) -> (&[u16], &[u16]) {
+        (&self.rcp, &self.rsq)
+    }
+
     /// A write to SP_PC: the address, and nothing of a branch pending
     /// `[W: Interface, SP_PC]`.
     pub fn set_pc(&mut self, pc: u32) {

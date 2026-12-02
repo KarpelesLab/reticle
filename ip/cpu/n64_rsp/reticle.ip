@@ -1,0 +1,37 @@
+# n64_rsp: the Nintendo 64's signal processor — the scalar core, the
+# vector unit, DMEM, IMEM and the SP registers — multi-cycle, behind the
+# console's register port. README.md says what is done, what it was held
+# to, how much of the vector unit rests on recollection, and that SP DMA
+# is not built.
+name n64_rsp
+version 0.1.0
+license MIT
+description "Nintendo 64 RSP: a 32-bit MIPS core with the eight-lane fixed-point vector unit, its two 4 KiB memories and the SP registers; no SP DMA yet"
+
+top n64_rsp
+target xc7
+
+source rtl/n64_rsp_rom.v
+source rtl/n64_rsp_vreg.v
+source rtl/n64_rsp_lane.v
+source rtl/n64_rsp.v
+
+port clk in
+port rst_n in
+port reg_req in
+port reg_we in
+port reg_addr in 18
+port reg_wdata in 32
+port reg_ready out
+port reg_rdata out 32
+port irq out
+port dp_req out
+port dp_we out
+port dp_addr out 3
+port dp_wdata out 32
+port dp_ready in
+port dp_rdata in 32
+port dbg_step out
+port dbg_pc out 12
+port dbg_reg out 5
+port dbg_data out 32

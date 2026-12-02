@@ -1,0 +1,623 @@
+//! `ip/cpu/n64_rsp`, the Nintendo 64's signal processor, in simulation.
+//!
+//! The RTL is held to the executor's RSP (`tests/n64/rsp.rs`), which is
+//! the specification: n64-systemtest's RSP tests pass on it
+//! (`tests/n64_executor.rs`), and there is no other model. The chain is
+//! consoles to the ROM by its authors, the ROM to the executor by running
+//! it, the executor to `testdata/ip/n64_rsp_corpus.txt` by writing it,
+//! and that file to the RTL here.
+//!
+//! | Test | What it proves |
+//! |------|----------------|
+//! | `the_committed_corpus_is_what_the_executor_writes` | the corpus is byte for byte what the executor generates now, so a fix to the executor cannot leave stale vectors behind |
+//! | `the_committed_tables_are_the_executors` | `rtl/n64_rsp_rom.v`, the reciprocal tables, likewise |
+//! | `the_rsp_runs_the_corpus_as_the_executor_does` | every case: the events, the scalar and vector registers, the accumulator, the flags, the SP registers and all of DMEM |
+//! | `the_rsp_runs_vectors_the_executor_generates_now` | fourteen more programs from another seed |
+//! | `a_broken_rsp_does_not_pass` | twelve deliberate faults in the RTL are each caught by the committed corpus |
+//! | `instructions_take_the_clocks_the_header_says` | the clocks each kind of instruction takes, counted |
+//!
+//! What none of this catches: anything the executor has wrong, which only
+//! n64-systemtest stands against, and for the vector unit's arithmetic
+//! nothing else does — `ip/cpu/n64_rsp/README.md` says so at length.
+//! SP DMA is not built and so not tested. Nothing has run on a part.
+
+#![cfg(all(feature = "verilog", feature = "sim"))]
+
+mod n64;
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use n64::rsp_corpus::{self, Case, Outcome};
+use reticle::diag::Diagnostics;
+use reticle::ir::Design;
+use reticle::logic::Logic;
+use reticle::sim::compiled::{CompileOptions, CompiledSim};
+use reticle::sim::{MemHandle, NetHandle};
+use reticle::source::SourceMap;
+use reticle::verilog::{Dialect, ElabOptions, NoIncludes, elaborate, parse_source};
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// The committed corpus: the six sweeps, and this many random cases of
+/// each of the four flavours, from this seed, of about this many
+/// instructions.
+const CORPUS: (u32, u64, u32) = (4, 1, 300);
+
+/// Compares a committed file with what is generated now; with
+/// `UPDATE_EXPECT=1` it writes the file instead.
+fn committed(rel: &str, fresh: &str, how: &str) {
+    let path = root().join(rel);
+    if std::env::var_os("UPDATE_EXPECT").is_some() {
+        fs::write(&path, fresh).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        return;
+    }
+    let have = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .replace("\r\n", "\n");
+    assert!(
+        have == fresh,
+        "{rel} is not what {how} writes; run this test with UPDATE_EXPECT=1 and commit the result"
+    );
+}
+
+/// A corpus the executor no longer writes would hold the RTL to stale
+/// vectors. It also reads the file back, so the format round-trips.
+#[test]
+fn the_committed_corpus_is_what_the_executor_writes() {
+    let cases = rsp_corpus::cases(CORPUS.0, CORPUS.1, CORPUS.2);
+    let text = rsp_corpus::render(&cases);
+    assert_eq!(
+        rsp_corpus::parse(&text),
+        cases,
+        "the corpus does not read back"
+    );
+    committed("testdata/ip/n64_rsp_corpus.txt", &text, "the executor");
+    let steps: u64 = cases.iter().map(|c| c.end.steps).sum();
+    let restarts: u64 = cases.iter().map(|c| c.end.restarts).sum();
+    println!(
+        "{} cases, {steps} steps, {restarts} restarts after a halt",
+        cases.len()
+    );
+}
+
+/// The RTL's reciprocal tables are a generated file, and must be the
+/// executor's tables.
+#[test]
+fn the_committed_tables_are_the_executors() {
+    committed(
+        "ip/cpu/n64_rsp/rtl/n64_rsp_rom.v",
+        &rsp_corpus::tables_verilog(),
+        "tests/n64/rsp_corpus.rs",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The RTL
+// ---------------------------------------------------------------------------
+
+/// The package's sources, in the order its manifest lists them.
+fn sources() -> Vec<(String, String)> {
+    let dir = root().join("ip/cpu/n64_rsp");
+    let manifest = fs::read_to_string(dir.join("reticle.ip")).expect("the manifest");
+    manifest
+        .lines()
+        .filter_map(|l| l.strip_prefix("source "))
+        .map(|rel| {
+            let path = dir.join(rel.trim());
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+                .replace("\r\n", "\n");
+            (format!("ip/cpu/n64_rsp/{}", rel.trim()), text)
+        })
+        .collect()
+}
+
+fn design_from(sources: &[(String, String)]) -> Design {
+    let mut map = SourceMap::new();
+    let mut diags = Diagnostics::new();
+    let mut files = Vec::new();
+    for (path, text) in sources {
+        let id = map.add(path.clone(), text).expect("the source fits");
+        files.push(parse_source(
+            &mut map,
+            id,
+            Dialect::Verilog2005,
+            &mut NoIncludes,
+            &mut diags,
+        ));
+    }
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    let refs: Vec<_> = files.iter().collect();
+    let options = ElabOptions::new(Dialect::Verilog2005).with_top("n64_rsp");
+    let design = elaborate(&refs, &options, &mut diags);
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    design.expect("a design")
+}
+
+fn rsp_design() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| design_from(&sources()))
+}
+
+// Where things are behind the register port, as word indices in the
+// megabyte at 0400_0000.
+const R_DMEM: u64 = 0;
+const R_IMEM: u64 = 0x1000 >> 2;
+const R_STATUS: u64 = 0x4_0010 >> 2;
+const R_PC: u64 = 0x8_0000 >> 2;
+
+struct Rsp<'d> {
+    sim: CompiledSim<'d>,
+    reg_req: NetHandle,
+    reg_we: NetHandle,
+    reg_addr: NetHandle,
+    reg_wdata: NetHandle,
+    reg_ready: NetHandle,
+    reg_rdata: NetHandle,
+    dbg_step: NetHandle,
+    dbg_pc: NetHandle,
+    dbg_reg: NetHandle,
+    dbg_data: NetHandle,
+    halted: NetHandle,
+    clocks: u64,
+    end: Outcome,
+}
+
+impl<'d> Rsp<'d> {
+    fn new(design: &'d Design) -> Rsp<'d> {
+        let options = CompileOptions {
+            zero_init: true,
+            ..CompileOptions::default()
+        };
+        let sim = CompiledSim::new(design, options).unwrap_or_else(|problems| {
+            let why: Vec<String> = problems.iter().map(ToString::to_string).collect();
+            panic!(
+                "the RSP does not qualify for compiled simulation:\n  {}",
+                why.join("\n  ")
+            )
+        });
+        let net = |name: &str| {
+            let path = format!("{}.{name}", sim.top_name());
+            sim.net(&path)
+                .unwrap_or_else(|| panic!("no net `{path}` in the simulation"))
+        };
+        let mut rsp = Rsp {
+            reg_req: net("reg_req"),
+            reg_we: net("reg_we"),
+            reg_addr: net("reg_addr"),
+            reg_wdata: net("reg_wdata"),
+            reg_ready: net("reg_ready"),
+            reg_rdata: net("reg_rdata"),
+            dbg_step: net("dbg_step"),
+            dbg_pc: net("dbg_pc"),
+            dbg_reg: net("dbg_reg"),
+            dbg_data: net("dbg_data"),
+            halted: net("halted"),
+            sim,
+            clocks: 0,
+            end: Outcome {
+                hash: rsp_corpus::FNV_START,
+                ..Outcome::default()
+            },
+        };
+        // The RDP's registers are another block's: here they answer at once
+        // and read zero. No case of the corpus touches them.
+        for (name, width, value) in [
+            ("dp_ready", 1, 1),
+            ("dp_rdata", 32, 0),
+            ("reg_req", 1, 0),
+            ("rst_n", 1, 0),
+        ] {
+            let net = rsp.net_named(name);
+            rsp.sim.set(net, Logic::from_u64(value, width));
+        }
+        rsp.sim.step();
+        rsp.sim.step();
+        let rst_n = rsp.net_named("rst_n");
+        rsp.sim.set(rst_n, Logic::from_u64(1, 1));
+        rsp
+    }
+
+    fn get(&mut self, net: NetHandle) -> u64 {
+        let value = self.sim.get(net);
+        value
+            .to_u64()
+            .unwrap_or_else(|| panic!("{} holds x: {value}", self.sim.net_name(net)))
+    }
+
+    /// One clock edge. An instruction completing on it is folded into the
+    /// run's hash, as the executor folds its own.
+    fn clock(&mut self) {
+        if self.get(self.dbg_step) == 1 {
+            let event = [
+                self.get(self.dbg_pc),
+                self.get(self.dbg_reg),
+                self.get(self.dbg_data),
+            ];
+            self.end.hash = rsp_corpus::fnv(self.end.hash, &event);
+            self.end.steps += 1;
+        }
+        self.sim.step();
+        self.clocks += 1;
+    }
+
+    /// One access through the register port, as the processor makes it:
+    /// the request held until it is answered.
+    fn port(&mut self, index: u64, write: Option<u32>) -> u32 {
+        self.sim.set(self.reg_req, Logic::from_u64(1, 1));
+        self.sim
+            .set(self.reg_we, Logic::from_u64(u64::from(write.is_some()), 1));
+        self.sim.set(self.reg_addr, Logic::from_u64(index, 18));
+        self.sim.set(
+            self.reg_wdata,
+            Logic::from_u64(u64::from(write.unwrap_or(0)), 32),
+        );
+        for _ in 0..200 {
+            if self.get(self.reg_ready) == 1 {
+                let data = u32::try_from(self.get(self.reg_rdata)).expect("32 bits");
+                self.clock();
+                self.sim.set(self.reg_req, Logic::from_u64(0, 1));
+                return data;
+            }
+            self.clock();
+        }
+        panic!("the register port did not answer word {index:#x} in 200 clocks");
+    }
+
+    fn net_named(&self, suffix: &str) -> NetHandle {
+        let path = format!("{}.{suffix}", self.sim.top_name());
+        self.sim
+            .net(&path)
+            .unwrap_or_else(|| panic!("no net `{path}` in the simulation"))
+    }
+
+    fn memory_ending(&self, suffix: &str) -> MemHandle {
+        self.sim
+            .memories()
+            .into_iter()
+            .find(|(name, _)| name.ends_with(suffix))
+            .unwrap_or_else(|| {
+                let names: Vec<String> = self.sim.memories().into_iter().map(|m| m.0).collect();
+                panic!("no memory ending `{suffix}` among {names:?}")
+            })
+            .1
+    }
+
+    fn word(&self, mem: MemHandle, index: u64) -> u64 {
+        self.sim
+            .get_mem(mem, index)
+            .and_then(|v| v.to_u64())
+            .unwrap_or_else(|| panic!("a memory word holds x"))
+    }
+}
+
+/// Runs a case on the RTL exactly as `rsp_corpus::run_on_executor` runs it
+/// on the executor — the memories written through the register port, the
+/// program counter set, HALT cleared, and cleared again each time the RSP
+/// halts without BREAK — and returns what it did and how many clocks the
+/// instructions took.
+fn run_on_rtl(design: &Design, case: &Case) -> (Outcome, u64) {
+    let mut r = Rsp::new(design);
+    for (&i, &w) in &case.imem {
+        r.port(R_IMEM + u64::from(i), Some(w));
+    }
+    for (&i, &w) in &case.dmem {
+        r.port(R_DMEM + u64::from(i), Some(w));
+    }
+    r.port(R_PC, Some(0));
+    // An RTL that is wrong may never reach BREAK. No instruction takes 40
+    // clocks, so past that many for each one the executor ran it is lost,
+    // and what it has done so far is what is compared.
+    let budget = 40 * case.end.steps + 1000;
+    let mut running = 0;
+    'run: loop {
+        r.port(R_STATUS, Some(1));
+        let from = r.clocks;
+        while r.get(r.halted) == 0 {
+            r.clock();
+            if running + r.clocks - from > budget {
+                break 'run;
+            }
+        }
+        running += r.clocks - from;
+        if r.port(R_STATUS, None) & 2 != 0 || r.end.restarts > case.end.steps {
+            break;
+        }
+        r.end.restarts += 1;
+    }
+    let mut end = std::mem::take(&mut r.end);
+    let regs = r.memory_ending(".regs");
+    for (i, gpr) in end.gpr.iter_mut().enumerate().skip(1) {
+        *gpr = u32::try_from(r.word(regs, i as u64)).expect("32 bits");
+    }
+    for lane in 0..8 {
+        let mem = r.memory_ending(&format!("g_lane[{lane}].mem"));
+        for (reg, lanes) in end.vpr.iter_mut().enumerate() {
+            lanes[lane] = u16::try_from(r.word(mem, reg as u64)).expect("16 bits");
+        }
+    }
+    let acc = r.sim.get(r.net_named("acc"));
+    for (lane, a) in end.acc.iter_mut().enumerate() {
+        let lo = 48 * u32::try_from(lane).expect("eight");
+        *a = acc
+            .slice(lo + 47, lo)
+            .to_u64()
+            .expect("the accumulator holds x");
+    }
+    let flag = |r: &mut Rsp, name: &str| {
+        let net = r.net_named(name);
+        r.get(net)
+    };
+    end.flags = (
+        u16::try_from(flag(&mut r, "vco")).expect("16 bits"),
+        u16::try_from(flag(&mut r, "vcc")).expect("16 bits"),
+        u8::try_from(flag(&mut r, "vce")).expect("8 bits"),
+    );
+    end.irq = flag(&mut r, "irq") == 1;
+    end.pc = r.port(R_PC, None);
+    end.status = r.port(R_STATUS, None);
+    for i in 0..1024 {
+        let now = r.port(R_DMEM + u64::from(i), None);
+        if now != case.dmem.get(&i).copied().unwrap_or(0) {
+            end.out.insert(i, now);
+        }
+    }
+    (end, running)
+}
+
+/// How a run on the RTL differs from the executor's, in words.
+fn differences(case: &Case, got: &Outcome) -> Vec<String> {
+    let want = &case.end;
+    let mut wrong = Vec::new();
+    if got.steps != want.steps {
+        wrong.push(format!("{} steps, not {}", got.steps, want.steps));
+    }
+    if got.restarts != want.restarts {
+        wrong.push(format!("{} restarts, not {}", got.restarts, want.restarts));
+    }
+    if got.hash != want.hash {
+        wrong.push("the events hash differently".to_owned());
+    }
+    for r in 0..32 {
+        if got.gpr[r] != want.gpr[r] {
+            wrong.push(format!("r{r} is {:x}, not {:x}", got.gpr[r], want.gpr[r]));
+        }
+        if got.vpr[r] != want.vpr[r] {
+            wrong.push(format!("v{r} is {:x?}, not {:x?}", got.vpr[r], want.vpr[r]));
+        }
+    }
+    if got.acc != want.acc {
+        wrong.push(format!(
+            "the accumulator is {:x?}, not {:x?}",
+            got.acc, want.acc
+        ));
+    }
+    if got.flags != want.flags {
+        wrong.push(format!(
+            "VCO, VCC, VCE are {:x?}, not {:x?}",
+            got.flags, want.flags
+        ));
+    }
+    if (got.pc, got.status, got.irq) != (want.pc, want.status, want.irq) {
+        wrong.push(format!(
+            "SP_PC, SP_STATUS and the interrupt are {:x?}, not {:x?}",
+            (got.pc, got.status, got.irq),
+            (want.pc, want.status, want.irq)
+        ));
+    }
+    if got.out != want.out {
+        let at = (0..1024)
+            .find(|i| got.out.get(i) != want.out.get(i))
+            .expect("they differ somewhere");
+        wrong.push(format!(
+            "DMEM differs, first at word {at:x}: {:x?}, not {:x?}",
+            got.out.get(&at),
+            want.out.get(&at)
+        ));
+    }
+    wrong
+}
+
+fn committed_cases() -> &'static [Case] {
+    static CASES: OnceLock<Vec<Case>> = OnceLock::new();
+    CASES.get_or_init(|| {
+        let path = root().join("testdata/ip/n64_rsp_corpus.txt");
+        let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        rsp_corpus::parse(&text)
+    })
+}
+
+fn run_all(design: &Design, cases: &[Case]) -> (u64, u64) {
+    let mut failures = Vec::new();
+    let (mut steps, mut clocks) = (0, 0);
+    for case in cases {
+        let (got, running) = run_on_rtl(design, case);
+        let wrong = differences(case, &got);
+        if !wrong.is_empty() {
+            let shown: Vec<&str> = wrong.iter().take(6).map(String::as_str).collect();
+            failures.push(format!("{}: {}", case.name, shown.join("; ")));
+        }
+        steps += got.steps;
+        clocks += running;
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases differ from the executor:\n  {}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n  ")
+    );
+    (steps, clocks)
+}
+
+/// The RTL against the executor over the committed corpus: every step's
+/// event, and at the end the 32 scalar registers, the 32 vector registers,
+/// the accumulator, the three flag registers, SP_PC, SP_STATUS, the
+/// interrupt and all of DMEM.
+///
+/// What it does not catch: what the executor has wrong — it is the
+/// specification here, and README.md says what stands behind it and what
+/// does not; anything the corpus's random programs do not do; SP DMA and
+/// the RDP's registers, which no case touches; and anything about time.
+#[test]
+fn the_rsp_runs_the_corpus_as_the_executor_does() {
+    let cases = committed_cases();
+    assert_eq!(cases.len(), 6 + 4 * CORPUS.0 as usize);
+    let (steps, clocks) = run_all(rsp_design(), cases);
+    #[allow(clippy::cast_precision_loss, reason = "a ratio to print")]
+    let each = clocks as f64 / steps as f64;
+    println!(
+        "{} cases, {steps} instructions in {clocks} clocks ({each:.1} each): the RTL and the \
+         executor agree on every one",
+        cases.len()
+    );
+}
+
+/// Here the executor writes the sweeps again and eight more random
+/// programs, all from another seed, and the RTL has to match those too,
+/// so the RTL cannot have been fitted to the committed ones.
+#[test]
+fn the_rsp_runs_vectors_the_executor_generates_now() {
+    let cases = rsp_corpus::cases(2, 7, 220);
+    let (steps, clocks) = run_all(rsp_design(), &cases);
+    println!(
+        "{} fresh cases, {steps} instructions, {clocks} clocks",
+        cases.len()
+    );
+}
+
+/// A harness that cannot fail proves nothing, so the RTL is broken on
+/// purpose, one rule at a time, and the committed corpus has to notice
+/// each. Most of these are the rule somebody would write who had not been
+/// told: the wiki's rule for a reciprocal's source lane, a clamp of the
+/// wrong kind, a load that wraps like a store.
+#[test]
+fn a_broken_rsp_does_not_pass() {
+    let faults = [
+        (
+            "VMULU clamps as a signed number",
+            "3'd1:       res = mul_unsigned;",
+            "3'd1:       res = k_mul_mid;",
+        ),
+        (
+            "the low third of the accumulator saturates like the middle",
+            "else if (~v[47] & (|v[46:31]))  clamp_low = 16'hFFFF;",
+            "else if (~v[47] & (|v[46:31]))  clamp_low = 16'h7FFF;",
+        ),
+        (
+            "a reciprocal reads the lane VMOV would, as the wiki says",
+            "wire [15:0] rc_pick = vlane(qb, ve[2:0]);",
+            "wire [15:0] rc_pick = vlane(bc_vt, ir[13:11]);",
+        ),
+        (
+            "VCH leaves VCE clear",
+            "ce_n = (sum_x == 17'h1FFFF);",
+            "ce_n = 1'b0;",
+        ),
+        (
+            "SPV and SUV are each other",
+            "(spu_i[3] == (mk == 5'd7))",
+            "(spu_i[3] == (mk == 5'd6))",
+        ),
+        (
+            "LLV past the register's end loads all four bytes",
+            "5'd2: m_n = (room < 5'd4) ? room : 5'd4;",
+            "5'd2: m_n = 5'd4;",
+        ),
+        (
+            "SFV's lanes for element 11 are element 4's",
+            "4'd11: sf_lane = {1'b0, mi[1:0] + 2'd3};",
+            "4'd11: sf_lane = {1'b0, mi[1:0] + 2'd1};",
+        ),
+        (
+            "LFV takes its second half four bytes on, not eight",
+            "wire [3:0] fv_o  = {fv_b[2:1], 2'b00} + {fv_b[3], 3'b000};",
+            "wire [3:0] fv_o  = {fv_b[2:1], 2'b00} + {1'b0, fv_b[3], 2'b00};",
+        ),
+        (
+            "set and clear written together clear",
+            "pair = (clr & ~set) ? 1'b0 : (set & ~clr) ? 1'b1 : cur;",
+            "pair = clr ? 1'b0 : set ? 1'b1 : cur;",
+        ),
+        (
+            "the instruction that sets single step is not itself stepped",
+            "if (sstep_n) halted <= 1'b1;",
+            "if (sstep) halted <= 1'b1;",
+        ),
+        (
+            "a jump through a register keeps bits above the 12-bit counter out of step",
+            "6'd8: begin x_taken = 1'b1; x_target = a[11:2]; end",
+            "6'd8: begin x_taken = 1'b1; x_target = a[9:0]; end",
+        ),
+        (
+            "BLTZAL links only when it branches",
+            "if (rt[4:1] == 4'b1000) begin x_dest = 5'd31; x_val = link; end",
+            "if (rt[4:1] == 4'b1000 && x_taken) begin x_dest = 5'd31; x_val = link; end",
+        ),
+    ];
+    for (what, find, replace) in faults {
+        let mut sources = sources();
+        let mut found = 0;
+        for (_, text) in &mut sources {
+            found += text.matches(find).count();
+            *text = text.replace(find, replace);
+        }
+        assert_eq!(
+            found, 1,
+            "the text for `{what}` is in the RTL {found} times"
+        );
+        let design = design_from(&sources);
+        // The first case that notices is enough, and is named.
+        let caught = committed_cases()
+            .iter()
+            .find(|case| !differences(case, &run_on_rtl(&design, case).0).is_empty());
+        let Some(case) = caught else {
+            panic!("an RSP in which {what} passes the corpus");
+        };
+        println!("caught by {}: {what}", case.name);
+    }
+}
+
+/// The clocks an instruction takes, counted: the figures in the RTL's
+/// header and the README.
+#[test]
+fn instructions_take_the_clocks_the_header_says() {
+    let program: [(u32, u64, &str); 10] = [
+        // The first is only there to be counted from.
+        (0x0000_0000, 0, "NOP"),
+        (0x2401_0001, 2, "ADDIU"),
+        (0x4A02_08D0, 3, "VADD"),
+        (0x4A01_00F0, 5, "VRCP"),
+        (0xC801_2000, 35, "LQV of sixteen bytes"),
+        (0xE803_2002, 19, "SQV of sixteen bytes"),
+        (0x8C02_0000, 11, "LW"),
+        (0xAC02_0040, 7, "SW"),
+        (0x4803_0800, 2, "MFC2"),
+        (0x0000_000D, 2, "BREAK"),
+    ];
+    let mut r = Rsp::new(rsp_design());
+    for (i, (word, _, _)) in program.iter().enumerate() {
+        r.port(R_IMEM + i as u64, Some(*word));
+    }
+    r.port(R_PC, Some(0));
+    r.port(R_STATUS, Some(1));
+    // The clock after the write is answered is the first fetch.
+    let mut wrong = Vec::new();
+    for (_, clocks, name) in &program {
+        let before = r.clocks;
+        let steps = r.end.steps;
+        while r.end.steps == steps {
+            r.clock();
+            assert!(r.clocks - before < 100, "{name} does not complete");
+        }
+        let took = r.clocks - before;
+        if *clocks != 0 && took != *clocks {
+            wrong.push(format!("{name} took {took} clocks, not {clocks}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("; "));
+}

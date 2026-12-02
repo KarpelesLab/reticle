@@ -30,3 +30,4 @@ pub mod cpu;
 pub mod fpu;
 pub mod machine;
 pub mod rsp;
+pub mod rsp_corpus;
