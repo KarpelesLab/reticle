@@ -383,7 +383,23 @@ checked against what, and the measured SDRAM traffic.
 included) gets its final vectors instead: for each 4x4 block in
 luma4x4BlkIdx order, two `MV` tokens, horizontal then vertical, inserted
 **immediately before the macroblock's `MB_CBP`**. Intra macroblocks get
-none, and a B macroblock gets none until list 1 is written.
+none. **A B macroblock** (kinds 10..15, since 3 December 2026) gets, at
+the same place, the pair of each block **that uses list 0**, in
+luma4x4BlkIdx order, and then the pair of each block that uses list 1:
+32 to 64 tokens, and **a block that does not use a list has no token of
+it**, so a consumer starts each macroblock with no vector anywhere and
+takes what comes. B_Skip, B_Direct_16x16 and direct sub-macroblocks have
+theirs like any other. *This paragraph ended "and a B macroblock gets
+none until list 1 is written."*
+
+It needs four wires of `h264_dpb`, which is behind it: `frame_idx`,
+`map_valid`, `col_frame` and `col_short` — where direct prediction's
+one bit an 8x8 of each reference picture is kept, and which picture's a
+slice reads. `ip/video/h264_inter/rtl/h264_mvpred.v`'s header says why
+values from a block further down the stream are the right ones when
+they are used. Spatial direct prediction only (8.4.1.2.2), and
+direct_8x8_inference_flag 1: `h264_dpb` raises `status[7]` at a slice
+that needs the other.
 
 | tag | name | data |
 |---|---|---|

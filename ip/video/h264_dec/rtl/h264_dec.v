@@ -103,7 +103,9 @@ module h264_dec #(
         .tok(p_tok), .tok_valid(p_valid), .tok_ready(p_ready)
     );
 
-    // h264_dpb's, for direct prediction, which nothing reads yet.
+    // h264_dpb, behind h264_mvpred in the stream, tells it where direct
+    // prediction's memory of each picture is: the slot of the picture
+    // being decoded and of the slice's RefPicList1[0].
     wire [3:0]  frame_idx;
     wire        map_valid;
     wire [3:0]  col_frame;
@@ -112,7 +114,9 @@ module h264_dec #(
     h264_mvpred #(.MAX_WIDTH_MBS(MAX_W_MBS)) mvpred (
         .clk(clk), .rst_n(rst_n),
         .in_tok(p_tok), .in_valid(p_valid), .in_ready(p_ready),
-        .out_tok(m_tok), .out_valid(m_valid), .out_ready(m_ready)
+        .out_tok(m_tok), .out_valid(m_valid), .out_ready(m_ready),
+        .frame_idx(frame_idx), .map_valid(map_valid),
+        .col_frame(col_frame), .col_short(col_short)
     );
 
     // -----------------------------------------------------------------
@@ -197,6 +201,5 @@ module h264_dec #(
     // `map_valid` is up from a slice's SLICE_QP on, which is where
     // h264_inter waits for it, so its `map_ready` has nothing to say here;
     // and a reference index that names no picture is the stream's error.
-    wire unused = &{1'b0, map_ready, map_used, map1_frames, map1_used, iw_data, col_frame,
-                    col_short};
+    wire unused = &{1'b0, map_ready, map_used, map1_frames, map1_used, iw_data};
 endmodule

@@ -2467,3 +2467,362 @@ fn handshakes_are_functions_of_registers() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// B slices: against the software model, run here
+// ---------------------------------------------------------------------------
+
+fn python() -> Option<&'static str> {
+    match std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+    {
+        Ok(o) if o.status.success() => Some("python3"),
+        _ => {
+            println!("skipping: python3 is not installed");
+            None
+        }
+    }
+}
+
+/// `tools/h264_model.py dump` of a committed stream: its token dump and
+/// its inter dump.
+fn model_dump(py: &str, name: &str) -> (String, String) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let scratch =
+        std::env::temp_dir().join(format!("reticle-h264-inter-{}-{name}", std::process::id()));
+    fs::create_dir_all(&scratch).expect("scratch directory");
+    let out = std::process::Command::new(py)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .arg(root.join("tools/h264_model.py"))
+        .arg("dump")
+        .arg(root.join(format!("testdata/ip/h264/{name}.264")))
+        .arg(&scratch)
+        .output()
+        .expect("run the model");
+    assert!(
+        out.status.success(),
+        "dump of {name} failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let read = |kind: &str| {
+        fs::read_to_string(scratch.join(format!("h264_{kind}_{name}.txt")))
+            .unwrap_or_else(|e| panic!("the {kind} dump of {name}: {e}"))
+            .replace("\r\n", "\n")
+    };
+    let both = (read("tokens"), read("inter"));
+    let _ = fs::remove_dir_all(&scratch);
+    both
+}
+
+/// A block's vector in one list, as the model's `mv` lines give it:
+/// (refIdx, mvx, mvy), or nothing when the block does not use the list.
+type ListMv = [Option<(u32, i64, i64)>; 16];
+
+/// One inter macroblock of a model dump with both lists.
+struct BMb {
+    pic: usize,
+    x: usize,
+    y: usize,
+    mv: [ListMv; 2],
+}
+
+fn read_b_dump(text: &str) -> Vec<BMb> {
+    let mut mbs: Vec<BMb> = Vec::new();
+    let mut pic = 0;
+    for line in text.lines() {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        match t.first() {
+            Some(&"pic") => pic = t[1].parse().expect("index"),
+            Some(&"mb") => mbs.push(BMb {
+                pic,
+                x: t[2].parse().expect("x"),
+                y: t[3].parse().expect("y"),
+                mv: [[None; 16]; 2],
+            }),
+            Some(&"mv") => {
+                let lx = usize::from(t[1] == "l1");
+                let mb = mbs.last_mut().expect("an mb");
+                for (i, e) in t[2..].iter().enumerate() {
+                    if *e != "-" {
+                        let f: Vec<&str> = e.split(':').collect();
+                        mb.mv[lx][i] = Some((
+                            f[0].parse().expect("ref"),
+                            f[1].parse().expect("mvx"),
+                            f[2].parse().expect("mvy"),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    mbs
+}
+
+/// What `h264_dpb` tells `h264_mvpred` while a token is on its input:
+/// the picture's slot, and the slot of RefPicList1[0] of the slice.
+#[derive(Clone, Copy, Default)]
+struct Side {
+    pic: usize,
+    col: usize,
+    b: bool,
+    temporal: bool,
+    first_mb: bool,
+}
+
+/// The token dump's `tok` words, each with what holds while it passes.
+fn read_b_tokens(text: &str) -> Vec<(u32, Side)> {
+    let mut out: Vec<(u32, Side)> = Vec::new();
+    let mut side = Side::default();
+    let mut pics = 0;
+    let mut slice_start = 0;
+    let mut first = false;
+    for line in text.lines() {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        match t.first() {
+            Some(&"pic") => {
+                pics += 1;
+                side.pic = pics - 1;
+            }
+            Some(&"slice") => {
+                side.b = t[3] == "1";
+                side.col = 0;
+                side.temporal = false;
+                slice_start = out.len();
+                first = true;
+            }
+            Some(&"reflist") if t[1] == "l1" => {
+                side.col = t[2]
+                    .split(':')
+                    .next()
+                    .expect("a picture")
+                    .parse()
+                    .expect("index");
+            }
+            Some(&"tok") => {
+                let w = u32::from_str_radix(&t[1][..8], 16).expect("a hex token");
+                // direct_spatial_mv_pred_flag is the slice's, and is in
+                // its last header token.
+                if tok::tag(w) == 0x04 && side.b && tok::data(w) >> 21 & 1 == 0 {
+                    side.temporal = true;
+                    for e in &mut out[slice_start..] {
+                        e.1.temporal = true;
+                    }
+                }
+                let mut s = side;
+                s.first_mb = first && tok::tag(w) == tok::MB_START;
+                if s.first_mb {
+                    first = false;
+                }
+                out.push((w, s));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A stream's tokens through `h264_mvpred` with what `h264_dpb` would
+/// supply beside them, held to the model's vectors of both lists.
+/// Returns (macroblocks compared, of them B, direct or skipped B ones,
+/// macroblocks of temporal-direct pictures left out).
+fn check_mvpred_b(sim: &mut CompiledSim<'_>, name: &str, rng: &mut Rng) -> [usize; 4] {
+    let Some(py) = python() else { return [0; 4] };
+    let (ttext, itext) = model_dump(py, name);
+    let input = read_b_tokens(&ttext);
+    let want = read_b_dump(&itext);
+    reset(sim);
+    let in_tok = port(sim, "in_tok");
+    let in_valid = port(sim, "in_valid");
+    let in_ready = port(sim, "in_ready");
+    let out_tok = port(sim, "out_tok");
+    let out_valid = port(sim, "out_valid");
+    let out_ready = port(sim, "out_ready");
+    let frame_idx = port(sim, "frame_idx");
+    let map_valid = port(sim, "map_valid");
+    let col_frame = port(sim, "col_frame");
+    let col_short = port(sim, "col_short");
+    let mut got = Vec::new();
+    let (mut i, mut cycles, mut idle) = (0usize, 0u64, 0);
+    // Cycles the lists of the slice in front are still being made.
+    let mut late = 0u64;
+    let mut late_for = usize::MAX;
+    while i < input.len() || idle < 64 {
+        let (w, s) = input[i.min(input.len() - 1)];
+        if s.first_mb && late_for != i {
+            late_for = i;
+            late = rng.below(40);
+        }
+        let v = i < input.len() && rng.chance(85);
+        set(sim, in_valid, 1, u64::from(v));
+        set(sim, in_tok, 32, u64::from(w));
+        set(sim, frame_idx, 4, (s.pic % 16) as u64);
+        set(sim, col_frame, 4, (s.col % 16) as u64);
+        set(sim, col_short, 1, 1);
+        set(sim, map_valid, 1, u64::from(late == 0));
+        late = late.saturating_sub(1);
+        let r = rng.chance(75);
+        set(sim, out_ready, 1, u64::from(r));
+        let took = v && get(sim, in_ready) != 0;
+        let gave = r && get(sim, out_valid) != 0;
+        if gave {
+            got.push(u32::try_from(get(sim, out_tok)).expect("32 bits"));
+        }
+        sim.step();
+        cycles += 1;
+        if took {
+            i += 1;
+        }
+        if i >= input.len() {
+            idle = if gave { 0 } else { idle + 1 };
+        }
+        assert!(
+            cycles < 80 * input.len() as u64 + 1000,
+            "{name}: h264_mvpred stalled at token {i}"
+        );
+    }
+    let rest: Vec<u32> = got
+        .iter()
+        .copied()
+        .filter(|t| tok::tag(*t) != tok::MV)
+        .collect();
+    let pass: Vec<u32> = input
+        .iter()
+        .map(|e| e.0)
+        .filter(|t| tok::tag(*t) != tok::MVD)
+        .collect();
+    if let Some(diff) = first_difference(&rest, &pass) {
+        panic!("{name}: h264_mvpred changed the stream: {diff}");
+    }
+    // Which pictures are temporal-direct, by index.
+    let temporal: std::collections::BTreeSet<usize> = input
+        .iter()
+        .filter(|e| e.1.temporal)
+        .map(|e| e.1.pic)
+        .collect();
+    let mut mbs = want.iter();
+    let mut pos = (0usize, 0usize);
+    let mut cur: Option<[ListMv; 2]> = None;
+    let mut half = [[0i64; 16]; 2];
+    let mut kind = 0;
+    let mut pic = usize::MAX;
+    let mut n = [0usize; 4];
+    for &t in &got {
+        let d = tok::data(t);
+        match tok::tag(t) {
+            tok::SLICE_FIRST if d == 0 => pic = pic.wrapping_add(1),
+            tok::MB_START => pos = ((d >> 12) as usize, (d & 0xFFF) as usize),
+            tok::MB_TYPE => kind = d >> 19,
+            tok::MV => {
+                let lx = (d >> 23) as usize;
+                let blk = ((d >> 19) & 15) as usize;
+                let raster = (((blk >> 3) & 1) * 2 + ((blk >> 1) & 1)) * 4
+                    + ((blk >> 2) & 1) * 2
+                    + (blk & 1);
+                let e = cur.get_or_insert([[None; 16]; 2]);
+                if (d >> 18) & 1 == 0 {
+                    half[lx][raster] = i64::from((d & 0xFFFF) as u16 as i16);
+                } else {
+                    assert!(e[lx][raster].is_none(), "{name}: a block's vector twice");
+                    e[lx][raster] = Some((
+                        (d >> 13) & 31,
+                        half[lx][raster],
+                        i64::from((((d & 0x1FFF) << 3) as u16 as i16) >> 3),
+                    ));
+                }
+            }
+            tok::MB_CBP => {
+                if let Some(e) = cur.take() {
+                    let mb = mbs.next().expect("the dump has this inter macroblock");
+                    assert_eq!(
+                        (mb.pic, mb.x, mb.y),
+                        (pic, pos.0, pos.1),
+                        "{name}: macroblock order"
+                    );
+                    if temporal.contains(&pic) {
+                        n[3] += 1;
+                        continue;
+                    }
+                    for lx in 0..2 {
+                        assert_eq!(
+                            e[lx], mb.mv[lx],
+                            "{name}: list {lx} of macroblock ({}, {}) of picture {pic}, kind {kind}",
+                            pos.0, pos.1
+                        );
+                    }
+                    n[0] += 1;
+                    if kind >= 10 {
+                        n[1] += 1;
+                    }
+                    if kind == 10 || kind == 15 {
+                        n[2] += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        mbs.next().is_none(),
+        "{name}: the dump has inter macroblocks without vectors"
+    );
+    n
+}
+
+/// `h264_mvpred` on B slices, against the software model's vectors of
+/// both lists (`tools/h264_model.py dump`, run here: this skips, saying
+/// so, without python3). The bench stands in for `h264_dpb`: the
+/// picture's slot, the slot of RefPicList1[0] the model's `reflist l1`
+/// names, and `map_valid` some cycles late at each slice's first
+/// macroblock.
+///
+/// Would catch: a list predicted from the other list's neighbours, a
+/// neighbour that does not use the list counted as unavailable (or the
+/// reverse, which changes the C-to-D replacement), the direct refIdx or
+/// its vector, the rule for neither list having one, colZeroFlag
+/// ignored or read from the wrong picture or 8x8, B_8x8's direct
+/// sub-macroblocks not being there for the partitions after them, a
+/// wrong block set in the tokens of a list. Seven one-line faults were
+/// tried on it, 3 December 2026; six fail it.
+/// Would not catch: **colZeroFlag taken from list 0 alone** — the
+/// seventh fault, which passes: where these streams predict in spatial
+/// direct mode the co-located picture is a P picture, whose blocks all
+/// use list 0, so the fall-back to the co-located block's list 1 has
+/// met nothing; temporal direct, which is not built — the pictures that
+/// use it are counted and left out, `b_pyramid_64x48`'s reference B
+/// pictures among them; col_short 0 (no stream has a long-term
+/// RefPicList1[0]); a misreading the model shares, whose check is
+/// ffmpeg's pictures.
+#[test]
+fn mvpred_matches_the_model_on_b_slices() {
+    if python().is_none() {
+        return;
+    }
+    let d = design(&["h264_mvpred.v"], "h264_mvpred", &[]);
+    let mut sim = compiled(&d);
+    let mut rng = Rng(0xB0B0_D1EC);
+    let mut all = [0usize; 4];
+    for name in [
+        "b_cavlc_64x48",
+        "b_cavlc_skip_64x48",
+        "craft_b_syntax",
+        "b_spatial_64x48",
+        "b_pyramid_64x48",
+        "high_mix_128x96",
+    ] {
+        let n = check_mvpred_b(&mut sim, name, &mut rng);
+        println!(
+            "{name}: {} inter macroblocks compared, {} of them B, {} direct or skipped; {} of \
+             temporal-direct pictures left out",
+            n[0], n[1], n[2], n[3]
+        );
+        for (a, b) in all.iter_mut().zip(n) {
+            *a += b;
+        }
+    }
+    assert!(
+        all[1] > 150 && all[2] > 30,
+        "B macroblocks compared: {all:?}"
+    );
+}
