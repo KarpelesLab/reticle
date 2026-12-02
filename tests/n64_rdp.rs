@@ -30,8 +30,18 @@
 //! | `slanted_edges_are_where_the_two_rules_part` | 200 triangles with slanted edges: every pixel the model draws has coverage under the ROM's rule, and every pixel wholly inside the triangle is drawn | which rule is the console's on the pixels an edge passes through; counted and printed |
 //! | `two_triangles_sharing_an_edge_tile_without_overlap` | 1-cycle, no anti-aliasing: the two halves of a rectangle cut along several diagonals draw every pixel of it once | a fill rule that is consistent and wrong |
 //! | `coverage_is_counted_on_the_chequerboard` | a rectangle at quarter-pixel positions with anti-aliasing: the coverage written for edge and corner pixels | the sample pattern being the part's; it is `[R]` |
+//! | `the_small_print_of_the_edge_walker` | six rules that no other test noticed when broken: the sticky bit below a quarter pixel, the slope's dropped bit, edges crossed inside a pixel, a line wholly left or right of the scissor, and clamp mode's coverage less one | that any of the six is the part's: all are `[R]`, the last also the ROM's placeholder table |
 //! | `the_combiner_computes_and_clamps` | (A − B) · C + D over the register inputs, both cycles' selects, and the wiki's clamp of 256–383 and 384–511 | the rounding, which is `[R]` |
 //! | `what_is_not_built_says_so` | a primitive needing shade, texture, Z, blending or dither is reported in `unimplemented`, and the plain ones report nothing | — |
+
+// A test of a pixel model is indices, coordinates and fields of words.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::cast_lossless,
+    clippy::needless_range_loop
+)]
 
 mod n64;
 
@@ -1307,4 +1317,143 @@ fn what_is_not_built_says_so() {
         lacks(plain | CYCLE_COPY, PRIM_ONLY, 0x08),
         ["a triangle in copy mode"]
     );
+}
+
+/// Six rules of the model that the tests above did not notice when each
+/// was broken on purpose. All six are `[R]`; this pins them so that an
+/// RTL can be held to them, and shows nothing about the part.
+#[test]
+fn the_small_print_of_the_edge_walker() {
+    let full = [0, 0, 8 << 2, 8 << 2];
+    // **The sticky bit.** Upright edges at 1 1/8 and 3 1/16, which no
+    // rectangle can have. The left one is past pixel 1's corner sample,
+    // so pixel 1 is not drawn; the right one is past pixel 3's, so pixel
+    // 3 is. Rounded down to a quarter both would be the other way.
+    let e = Edges {
+        left_major: true,
+        yh: 0,
+        ym: 16,
+        yl: 16,
+        xh: (1 << 16) + 0x2000,
+        xm: (3 << 16) + 0x1000,
+        xl: (3 << 16) + 0x1000,
+        ..Edges::default()
+    };
+    let got = drawn(&draw_triangle(&e, full, 0).1);
+    assert_eq!(
+        got[1][..5],
+        [false, false, true, true, false],
+        "the sticky bit"
+    );
+
+    // **The slope's lowest bit.** A left edge at exactly 1.0 leaning
+    // right by four 65536ths a line: a quarter of that a subline is one,
+    // which is dropped, so the edge stays at 1.0 and pixel 1 is drawn on
+    // every line. Kept, the edge would be past the corner from line 1.
+    let e = Edges {
+        left_major: true,
+        yh: 0,
+        ym: 16,
+        yl: 16,
+        xh: 1 << 16,
+        dxhdy: 4,
+        xm: 3 << 16,
+        xl: 3 << 16,
+        ..Edges::default()
+    };
+    let got = drawn(&draw_triangle(&e, full, 0).1);
+    assert!((0..4).all(|y| got[y][1]), "the slope's dropped bit");
+
+    // Fill mode draws from the leftmost to the rightmost bound of a
+    // line with no coverage to say otherwise, so three rules show there.
+    let fill = |scissor: [u64; 4], e: &Edges| {
+        let (mut rdp, mut mem) = (Rdp::new(), Mem::new());
+        run(
+            &mut rdp,
+            &mut mem,
+            &[
+                set_color_image(0, 2, 8, FB),
+                set_scissor(scissor[0], scissor[1], scissor[2], scissor[3]),
+                other_modes(CYCLE_FILL),
+                op(0x37) | 0xFFFF_FFFF,
+            ],
+        );
+        run(&mut rdp, &mut mem, &triangle(0x08, e));
+        written(&mem, 128).len() / 2
+    };
+    // **Crossed edges.** The left edge at 2.5 and the right at 2.25 are
+    // in one pixel, and crossed by a quarter: nothing, where the bounds
+    // alone would say pixel 2.
+    let crossed = Edges {
+        left_major: true,
+        yh: 0,
+        ym: 8,
+        yl: 8,
+        xh: (2 << 16) + 0x8000,
+        xm: (2 << 16) + 0x4000,
+        xl: (2 << 16) + 0x4000,
+        ..Edges::default()
+    };
+    assert_eq!(fill(full, &crossed), 0, "crossed edges");
+    let uncrossed = Edges {
+        xh: crossed.xm,
+        xm: crossed.xh,
+        xl: crossed.xh,
+        ..crossed
+    };
+    assert_eq!(
+        fill(full, &uncrossed),
+        2,
+        "the same edges the right way round"
+    );
+    // **Wholly outside the scissor.** A primitive from 5 to 6 under a
+    // scissor from 1 to 3, and one from 0 to 0.75 under one from 1: each
+    // would be clipped to the scissor's edge and draw the pixel there.
+    let e = Edges {
+        left_major: true,
+        yh: 0,
+        ym: 8,
+        yl: 8,
+        xh: 5 << 16,
+        xm: 6 << 16,
+        xl: 6 << 16,
+        ..Edges::default()
+    };
+    assert_eq!(fill([1 << 2, 0, 3 << 2, 32], &e), 0, "right of the scissor");
+    assert_eq!(fill(full, &e), 4, "and inside one");
+    let e = Edges {
+        xh: 0,
+        xm: 0xC000,
+        xl: 0xC000,
+        ..e
+    };
+    assert_eq!(fill([1 << 2, 0, 3 << 2, 32], &e), 0, "left of the scissor");
+
+    // **Clamp mode without blending writes the coverage less one.** The
+    // rectangle of `coverage_is_counted_on_the_chequerboard`, with
+    // anti-aliasing and no image read: memory's coverage is full, every
+    // sum overflows, so nothing blends. The ROM's disabled triangle
+    // tests carry a table for this mode that agrees — 4, 8, 12 and 16
+    // sixteenths give 0x20, 0x60, 0xA0 and 0xE0 `[T:
+    // tests/rdp/filled_triangle.rs]` — and call it a placeholder.
+    let (mut rdp, mut mem) = (Rdp::new(), Mem::new());
+    run(
+        &mut rdp,
+        &mut mem,
+        &[
+            set_color_image(0, 3, 8, FB),
+            set_scissor(0, 0, 8 << 2, 8 << 2),
+            other_modes(NO_DITHER | 2 << 30 | 1 << 3),
+            op(0x39) | 0x0000_FF00,
+            fill_rect(5, 6, 15, 13),
+        ],
+    );
+    let want = [[3, 4, 3], [6, 8, 6], [1, 2, 2]];
+    for (row, counts) in want.iter().enumerate() {
+        for (col, &cvg) in counts.iter().enumerate() {
+            let v = mem.word32(FB + 4 * (8 * (row as u32 + 1) + col as u32 + 1));
+            assert_eq!(v, 0x0000_FF00 | (cvg - 1) << 5, "clamp at ({col}, {row})");
+        }
+    }
+    assert!(rdp.unimplemented.is_empty(), "{:?}", rdp.unimplemented);
 }

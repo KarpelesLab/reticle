@@ -487,8 +487,8 @@ impl Rdp {
                 self.key_scale[0] = f(7, 0) as u8;
             }
             0x2C => {
-                for k in 0..6 {
-                    self.convert[k] = (c >> (45 - 9 * k) & 0x1FF) as u16;
+                for (k, out) in self.convert.iter_mut().enumerate() {
+                    *out = (c >> (45 - 9 * k) & 0x1FF) as u16;
                 }
             }
             0x2D => {
@@ -1037,7 +1037,7 @@ impl Rdp {
         }
         let bits = 4u32 << img.size;
         let words = (texels * bits).div_ceil(64);
-        let from = img.addr + ((tl * img.width + sl) * bits >> 3);
+        let from = img.addr + (((tl * img.width + sl) * bits) >> 3);
         let mut counter = 0u32;
         for w in 0..words {
             let line = counter >> 11;
@@ -1067,7 +1067,7 @@ impl Rdp {
         let bits = 4u32 << img.size;
         let words = ((sh - sl + 1) * bits).div_ceil(64);
         for row in 0..=th - tl {
-            let from = img.addr + (((tl + row) * img.width + sl) * bits >> 3);
+            let from = img.addr + ((((tl + row) * img.width + sl) * bits) >> 3);
             let to = u32::from(t.tmem) + u32::from(t.line) * row;
             if t.size == 3 {
                 self.load_words32(host, from, to, words, row & 1 != 0);
