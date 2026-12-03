@@ -1304,6 +1304,104 @@ fn next_texel() -> Case {
     case
 }
 
+/// The blender's and the second cycle's small print: what the generated
+/// lists reached only by chance, or not at all, when they were first run
+/// against the RTL's deliberate faults. On a 16-bit image:
+///
+/// * a textured background in wrap mode over memory read as nothing, so
+///   that every pixel's colour differs and its coverage is nothing;
+/// * an anti-aliased triangle over it whose edge pixels blend, dividing,
+///   with B memory's coverage and an A whose low two bits are not zero —
+///   which loses them only when the blend is not divided;
+/// * another, with B nothing and A between eight and eleven, so that the
+///   divisor is the third of the blender's reciprocals, read over a
+///   background of many colours;
+/// * in 2-cycle mode, two textured rectangles whose first cycle reads
+///   TEX1's alpha, which is the second texture's, and COMBINED's alpha,
+///   which is nothing in a first cycle (the part's is the pixel
+///   before's, `[W: Hazards, RH#003]`; the model's is nothing, and so
+///   is the RTL's);
+/// * and in 2-cycle mode a rectangle that reads no texture, whose pixels
+///   come three clocks apart as well.
+fn blend_print() -> Case {
+    let aa_blend = |b: u64| op(0x2F) | 1 << 43 | 1 << 42 | 3 << 38 | 3 << 36 | b | 1 << 6 | 1 << 3;
+    let mut list = vec![
+        op(0x3F) | 2 << 51 | 15 << 32 | u64::from(IMAGE),
+        op(0x2D) | (16 << 2) << 12 | (16 << 2),
+        op(0x3D) | 2 << 51 | 63 << 32 | u64::from(TEXTURE),
+        op(0x35) | 2 << 51 | 7 << 24,
+        op(0x33) | 7 << 24 | 2047 << 12,
+        // Two tiles of sixteen texels by sixteen, apart in TMEM.
+        op(0x35) | 2 << 51 | 4 << 41 | 4 << 14 | 4 << 4,
+        op(0x35) | 2 << 51 | 4 << 41 | 64 << 32 | 1 << 24 | 4 << 14 | 4 << 4,
+        op(0x3A) | 0xC070_304C,
+        op(0x3B) | 0x2090_E0B7,
+        // The background: TEX0, image read, coverage wrapped to nothing.
+        op(0x2F) | 1 << 43 | 1 << 42 | 3 << 38 | 3 << 36 | 1 << 8 | 1 << 6,
+        op(0x3C) | 1 << 6 | 1,
+        op(0x24) | (16 << 2) << 44 | (16 << 2) << 32,
+        0x400 << 16 | 0x400,
+        // PRIMITIVE, whose alpha is 0x4C: A is 9.
+        op(0x3C) | 3 << 6 | 3,
+        // P the combiner's, A its alpha, M memory, B memory's coverage.
+        aa_blend(1 << 22 | 1 << 20 | 1 << 18 | 1 << 16),
+        op(0x08) | 1 << 55 | 24 << 32 | 24 << 16,
+        0x6_8000 << 32,
+        0x1_4000 << 32 | 0xC000,
+        0x6_8000 << 32 | 0x1_8000,
+        // B nothing: the divisor is (2 + 0 + 1) * 4.
+        aa_blend(1 << 22 | 1 << 20 | 3 << 18 | 3 << 16),
+        op(0x08) | 1 << 55 | 48 << 32 | 48 << 16 | 24,
+        0x8_4000 << 32,
+        0x2_8000 << 32 | 0x6000,
+        0x8_4000 << 32 | 0xFFFF_8000,
+    ];
+    // 2-cycle, textured, the blender passing the colour through.
+    let two_tex = op(0x2F) | 1 << 52 | 1 << 43 | 1 << 42 | 3 << 38 | 3 << 36;
+    // A first cycle of (PRIMITIVE - ENVIRONMENT) * C and an alpha of
+    // PRIMITIVE's; a second cycle that is COMBINED.
+    let first = |c: u64| {
+        op(0x3C) | 3 << 52 | c << 47 | 7 << 44 | 7 << 41 | 5 << 28 | 7 << 15 | 7 << 12 | 3 << 9
+    };
+    let second = 3 << 37 | 3 << 32 | 3 << 24 | 7 << 21 | 7 << 18 | 7 << 3;
+    list.extend([
+        two_tex,
+        // C is TEX1's alpha.
+        first(9) | second,
+        op(0x24) | (16 << 2) << 44 | (13 << 2) << 32 | (12 << 2),
+        0x400 << 16 | 0x400,
+        // C is COMBINED's alpha.
+        first(7) | second,
+        op(0x24) | (16 << 2) << 44 | (14 << 2) << 32 | (13 << 2),
+        0x400 << 16 | 0x400,
+        // No texture: C is the primitive's alpha.
+        first(10) | second,
+        op(0x36) | (16 << 2) << 44 | (16 << 2) << 32 | (14 << 2),
+        op(0x29),
+    ]);
+    let end = LIST + 8 * list.len() as u32;
+    let mut case = Case {
+        name: "blend_print".to_owned(),
+        list,
+        accesses: vec![
+            Access {
+                write: true,
+                reg: 0,
+                value: LIST,
+            },
+            Access {
+                write: true,
+                reg: 1,
+                value: end,
+            },
+        ],
+        texture: Some(0xB1E7),
+        ..Case::default()
+    };
+    run_on_executor(&mut case);
+    case
+}
+
 /// The registers on their own: masking, START held while pending, an
 /// empty transfer, FREEZE pausing and resuming, FLUSH, and a command
 /// split over two writes of END.
@@ -1580,7 +1678,8 @@ fn texture_print() -> Case {
 }
 
 /// The corpus: the registers, the small print, the reciprocal, the
-/// texture's small print, the next pixel's texel, then `count` generated
+/// texture's small print, the next pixel's texel, the blender's small
+/// print, then `count` generated
 /// cases of each of the seven kinds from `seed`, and as many of copy
 /// mode.
 pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
@@ -1590,6 +1689,7 @@ pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
         reciprocal(),
         texture_print(),
         next_texel(),
+        blend_print(),
     ];
     for n in 0..count {
         for (kind, fill, size, shade) in [

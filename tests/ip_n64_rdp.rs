@@ -543,7 +543,7 @@ fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
 #[test]
 fn the_rdp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 5 + 14 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 6 + 14 * CORPUS.0 as usize);
     let written: usize = cases.iter().map(|c| c.out.len()).sum();
     assert!(written > 5000, "the corpus draws: {written} words");
     let bursts = run_all(rdp_design(), cases);
@@ -562,7 +562,7 @@ fn the_rdp_runs_the_corpus_as_the_executor_does() {
 #[test]
 fn the_rdp_runs_lists_the_executor_generates_now() {
     let cases = rdp_corpus::cases(2, 77, 40);
-    run_all(rdp_design(), &cases[5..]);
+    run_all(rdp_design(), &cases[6..]);
 }
 
 /// A harness that cannot fail proves nothing, so the RTL is broken on
@@ -1208,6 +1208,11 @@ fn a_broken_rdp_does_not_pass() {
             "5'd7:  in_c = 10'd0;",
         ),
         (
+            "COMBINED's alpha in a first cycle is the pixel before's",
+            ".comb_al  (v2b ? {nines[8], nines[8:0]} : 10'd0),",
+            ".comb_al  ({nines[8], nines[8:0]}),",
+        ),
+        (
             "in the second cycle TEX0 is still the first texture",
             "wire [31:0] tx0   = v2b ? c_t1 : c_t0;",
             "wire [31:0] tx0   = c_t0;",
@@ -1258,8 +1263,18 @@ fn a_broken_rdp_does_not_pass() {
             "wire        need_1   = !copy_mode && two && s0_t1;",
         ),
         (
+            "TEX1's alpha is not an input of the colour's C",
+            "5'd9:  in_c = {2'd0, tex1_a};",
+            "5'd9:  in_c = 10'd0;",
+        ),
+        (
             "in 2-cycle mode a pixel with one texture follows the last a clock on",
             "hold <= (two && !filt) ? 2'd2 : 2'd0;",
+            "hold <= 2'd0;",
+        ),
+        (
+            "in 2-cycle mode an untextured pixel follows the last a clock on",
+            "hold <= two ? 2'd2 : 2'd0;",
             "hold <= 2'd0;",
         ),
         (
@@ -1408,6 +1423,11 @@ fn a_broken_rdp_does_not_pass() {
             "b_adj ? {1'b0, b_b} + 6'd1",
         ),
         (
+            "A loses its low bits against memory's coverage when dividing too",
+            "wire        b_adj = !b_dv && bs_b == 2'd1;",
+            "wire        b_adj = bs_b == 2'd1;",
+        ),
+        (
             "memory's coverage as B is not in quarters",
             "bs_b == 2'd1 ? {m_cvg, 2'b00}",
             "bs_b == 2'd1 ? {2'b00, m_cvg}",
@@ -1436,6 +1456,11 @@ fn a_broken_rdp_does_not_pass() {
             "the divisor lacks its four",
             "{1'b0, b_a[4:2]} + {1'b0, b_b[4:2]} + 4'd1;",
             "{1'b0, b_a[4:2]} + {1'b0, b_b[4:2]};",
+        ),
+        (
+            "one of the blender's reciprocals is one less",
+            "4'd3:  rcp15 = 18'd43691;",
+            "4'd3:  rcp15 = 18'd43690;",
         ),
         (
             "the blender's quotient is not held to 255",
