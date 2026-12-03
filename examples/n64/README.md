@@ -400,8 +400,8 @@ to disagree with, and `cic_seed` is only ever compared with `78` and
     what the next read returns, for a while. `n64_pi` kept it only
     while its two bus writes went out, a few clocks here, so the
     processor read the cartridge's own word back. Fixed: the PI holds
-    it for `IO_HOLD` clocks, 128, chosen between the ROM's two
-    measurements, until a read (`ip/bus/n64_pi/README.md`).
+    it for `IO_HOLD` clocks, until a read (`ip/bus/n64_pi/README.md`);
+    128 at first, 256 after the run below.
   * **Twenty-six in the DMA tests**: `PI_DRAM_ADDR` after a transfer, and in
     two the bytes at a page's end. `n64_pi` followed the wiki's reading;
     the ROM's measurements, which the executor is fitted to, differ. An
@@ -415,8 +415,32 @@ to disagree with, and `cic_seed` is only ever compared with `78` and
   applied; a value of the machine's then shows as one, but nothing
   stops the run on it, and the ROM's own text is the better witness of
   a failure. 556 values were given at `B000_1110` and `B000_1128`, in
-  code run from the cartridge whose instruction the check cannot read,
-  and were not examined.
+  code run from the cartridge whose instruction the check cannot read
+  — the executor had 0, the RTL `0x1000` once and then 1 — and were
+  not examined further; a busy bit polled is the likely reading.
+* **With both PI fixes, 60 000 000 clocks** (the same day, on the
+  console after the rebase onto the RDP's fifth stage) retire
+  **15 073 777 events, all agreeing**, in 11 047 s, and start **482**
+  of the ROM's tests, the last `COP1: ADD.S`. The ROM reported **two
+  failures where it had reported 41**: none in the DMA tests, and of
+  the cart-writing tests only "Temp value decay", for the word store's
+  loop of 0 and the byte store's loop of 10 — the word gone. The run's
+  list of values given now shows each one's two sides, and those two
+  are the only ones that are not time: the executor read the stored
+  word, the RTL `0x01234567`. Everything else given is Count, a DMA's
+  busy bit, or PI_STATUS's I/O busy while the ROM's print waits on
+  it, which the executor never sets for IS-Viewer.
+* **And with the hold at 256 clocks, 40 000 000** retire 10 763 895
+  events, all agreeing, in 7 054 s, and start 414 tests, past the decay
+  test: **no failure reported**, and no read of the cartridge given to
+  the executor. A console test now measures what the choice rests on
+  (`a_word_written_to_the_cartridge_is_read_back_until_it_decays`): the
+  ROM's loop of 10 puts the load about 104 clocks after the store with
+  the code cold and 66 with it cached, its loop of 110 about 700.
+* **Not run: the rest of the ROM.** At about 480 tests in 60 million
+  clocks, and the later ones longer, its 3 721 are some hundreds of
+  millions of clocks — days of this simulation. Nothing past
+  `COP1: ADD.S` has run on the RTL.
 
 ## Text
 
@@ -441,9 +465,9 @@ pin — from this directory (the files are the twenty-two
 
 | | used | of the XC7A100T |
 |---|---|---|
-| LUT6 | 38 793 | 63 400 (61%) |
-| flip-flops | 11 275 | 126 800 |
-| CARRY4 | 1 670 | |
+| LUT6 | 38 811 | 63 400 (61%) |
+| flip-flops | 11 276 | 126 800 |
+| CARRY4 | 1 671 | |
 | DSP48E1 | 39 | 240 |
 | block RAM | 7 RAMB36E1 and 31 RAMB18E1 | 135 RAMB36 |
 
@@ -461,7 +485,7 @@ is built, the defaults. How it got there, each measured when that block went in:
 | and `n64_rdp`'s third stage: TMEM, the three loads and copy mode | 34 814 | 9 609 |
 | and its fourth, texture in 1-cycle mode (measured 2026-12-04) | 37 152 | 10 549 |
 | and its fifth, 2-cycle mode, image read and the blender (measured 2026-12-04) | 38 433 | 11 143 |
-| with RDRAM's ninth bits stored, the processor answered in SP memory during a DMA, MI's repeat mode, the VI's row length over three clocks, and the PI's held write and measured DMA rules (2026-12-04) | 38 793 | 11 275 |
+| with RDRAM's ninth bits stored, the processor answered in SP memory during a DMA, MI's repeat mode, the VI's row length over three clocks, and the PI's held write and measured DMA rules (2026-12-04; 38 793 and 11 275 with the hold at 128 clocks) | 38 811 | 11 276 |
 
 The last row's changes were first measured on the RDP's first two
 stages, on top of the 33 253 row: the ninth bits and the answer in SP
@@ -851,7 +875,7 @@ against the executor of `tests/n64`:
 |---|---|---|
 | `a_small_program_runs_the_same_on_both` | any difference between the RTL console and the executor in what a program's 3 553 steps did (3 369 on the build without caches, which `…_without_caches` runs against the executor with its own switched off; it was 375 and 191 before the program filled 2 KiB for MI's repeat mode to write in) — arithmetic, loads and stores of every size, a multiply and a divide, six stores through the uncached segment that MI's repeat mode makes runs of — a word, a byte at an odd address, a halfword, a doubleword of 128 bytes wrapping in its 2 KiB, a count that ends before its store, and stores to SP memory and above 8 MiB that must leave the mode armed — an exception and its return, halfwords and bytes off the cartridge from both halves of a word, a doubleword stored to the RSP's memory, a PI DMA, IS-Viewer — and in any word of RDRAM afterwards | what both get wrong; and a load returning wrong data *from PI_STATUS*, the one place a different value is let through, since the two take different times |
 | `the_boot_stub_leaves_what_the_executor_starts_from` | the stub leaving another machine than the executor boots into, either way: all 32 general registers, and for the cartridge's way the 4 KiB in DMEM | the control registers the two set differently and no program has read (RI_MODE, PI's timing) |
-| `n64_systemtest_boots_in_lockstep` (`#[ignore]`) | a divergence in the fetched ROM's boot code and then its tests, for the clocks it is given — 45 million reach 417 of them | a wrong value where the check allows time to differ, which it gives the executor instead: it prints each, and the ROM's text says what failed |
+| `n64_systemtest_boots_in_lockstep` (`#[ignore]`) | a divergence in the fetched ROM's boot code and then its tests, for the clocks it is given — 60 million reach 482 of them | a wrong value where the check allows time to differ, which it gives the executor instead: it prints each, and the ROM's text says what failed |
 
 **The liberty the tests take.** `sdram_burst` does not qualify for the
 compiled simulator, and the processor is far too slow on the event
@@ -908,8 +932,9 @@ interrupt line cut; the 4 MiB limit removed.
   Both need the access size and the low address bits, which
   `vr4300`'s bus does not carry.
 * **A test ROM through its tests.** n64-systemtest's ROM boots
-  through its own boot code and reaches its tests: 45 million clocks
-  start 417 of its 3 721, every event agreeing with the executor
-  ("Booting"). Its last tests are some hundreds of millions of clocks
+  through its own boot code and reaches its tests: 60 million clocks
+  start 482 of its 3 721, every event agreeing with the executor, and
+  it reports no failure in them but the decay test that 256 clocks of
+  hold then passed ("Booting"). Its last tests are some hundreds of millions of clocks
   further, and have not been run.
 * **A board.**
