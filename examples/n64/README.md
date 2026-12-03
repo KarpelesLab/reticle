@@ -386,10 +386,10 @@ pin — from this directory (the files are the twenty-two
 
 | | used | of the XC7A100T |
 |---|---|---|
-| LUT6 | 37 152 | 63 400 (59%) |
-| flip-flops | 10 549 | 126 800 |
-| CARRY4 | 1 595 | |
-| DSP48E1 | 32 | 240 |
+| LUT6 | 38 433 | 63 400 (61%) |
+| flip-flops | 11 143 | 126 800 |
+| CARRY4 | 1 632 | |
+| DSP48E1 | 39 | 240 |
 | block RAM | 7 RAMB36E1 and 31 RAMB18E1 | 135 RAMB36 |
 
 That is with the processor's caches and the RDP as far as `n64_rdp`
@@ -405,6 +405,7 @@ is built, the defaults. How it got there, each measured when that block went in:
 | on `n64_rsp` after its timing pass, with its XBUS port tied off | 33 253 | 9 191 |
 | and `n64_rdp`'s third stage: TMEM, the three loads and copy mode | 34 814 | 9 609 |
 | and its fourth, texture in 1-cycle mode (measured 2026-12-04) | 37 152 | 10 549 |
+| and its fifth, 2-cycle mode, image read and the blender (measured 2026-12-04) | 38 433 | 11 143 |
 
 So the caches are 900 lookup tables here, four RAMB36 and six RAMB18;
 the first stage of the RDP 2 635 and two DSP48E1; and its second 1 600
@@ -751,10 +752,11 @@ interrupt line cut; the 4 MiB limit removed.
 
 ## What is not built
 
-* **Most of the RDP.** What is here is `n64_rdp`'s first stage: fill
-  mode and flat primitives. No texture, shade, blend or depth — which
-  is every game and most homebrew; what works is a program that fills
-  or writes its own pixels. And **RDRAM's ninth bits**, which the RDP
+* **The RDP's depth and dither.** What is here is `n64_rdp` as far as
+  its fifth stage: fill and copy modes, shade, textures and both
+  combiner cycles, image read and the blender, but no Z-buffer and no
+  dither — which is nearly every game. (This said the first stage
+  only: fill mode and flat primitives.) And **RDRAM's ninth bits**, which the RDP
   writes and nothing stores.
 * **Any test of the RSP *running* in the console.** It is in the map,
   its memory is written and read, its DMA runs for the boot code; no
