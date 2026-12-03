@@ -454,9 +454,13 @@ fn run_cputest(rel: &str, tests: u32) {
             if out_of_order || failures.len() >= 40 {
                 break "Failed";
             }
-            // "Press A for next tests": held until the ROM has cleared
-            // the screen, then let go.
+            // "Press A for next tests": the ROM waits for the button
+            // down and then for it up again, each as the automatic read
+            // sees it, once a frame. Three frames down, then up, and the
+            // ROM clears the screen and goes on.
             console.press_a(true);
+            console.run(4_500_000);
+            console.press_a(false);
             let from = console.clocks;
             while console.screen(VERDICT_AT, 6).starts_with("Failed") {
                 assert!(
@@ -465,7 +469,6 @@ fn run_cputest(rel: &str, tests: u32) {
                 );
                 console.run(chunk);
             }
-            console.press_a(false);
         }
         if console.stopped() {
             break "the processor reached STP";
