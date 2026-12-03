@@ -32,9 +32,13 @@
 //   Direct access (`io_*`, one 32-bit word of the processor's bus). A
 //   read is two bus reads, at the address and two bytes on. A write is
 //   latched and the processor released at once; the two bus writes
-//   happen behind it with I/O busy set, and until they are done a read
-//   of any address returns the latched word and another write is
-//   dropped. PI_CART_ADDR ends up four past the address either way.
+//   happen behind it with I/O busy set, and another write is dropped
+//   until I/O busy clears. I/O busy stays set for IO_HOLD clocks after
+//   the bus writes are done, standing for a console's slower bus: a
+//   read of any address in that time returns the latched word and
+//   clears it, and a read while the bus writes are still going waits
+//   for them and does the same. PI_CART_ADDR ends up four past the
+//   address either way.
 //
 //   `io_odd` is bit 1 of the address the processor's access was made
 //   at, which a word's address does not carry (`vr4300`'s `bus_lo[1]`,
@@ -86,7 +90,12 @@
 //   A DMA to an RDRAM address above 8 MiB writes nothing and reads
 //   zeros. A register write to an address or a length while a DMA runs
 //   is dropped; what the part does then was not found documented.
-module n64_pi (
+module n64_pi #(
+    // Clocks a written word stays readable after its bus writes are
+    // done, chosen: n64-systemtest finds it there after a loop of 10
+    // and gone after one of 110 (`cart_memory/write.rs`).
+    parameter IO_HOLD = 128
+) (
     input  wire        clk,
     input  wire        rst_n,
 
@@ -181,6 +190,8 @@ module n64_pi (
     // Direct access.
     reg        io_ack;
     reg [31:0] io_latch;      // the word being written
+    reg        io_wdone;      // its bus writes are done
+    reg [7:0]  io_hold;       // clocks it stays readable after that
     reg [31:0] io_word;       // the word read
     reg [31:2] io_a;
     reg        io_o;          // the read in progress was asked for two bytes on
@@ -313,6 +324,8 @@ module n64_pi (
             open_lo   <= 16'd0;
             io_ack    <= 1'b0;
             io_latch  <= 32'd0;
+            io_wdone  <= 1'b0;
+            io_hold   <= 8'd0;
             io_word   <= 32'd0;
             io_a      <= 30'd0;
             io_o      <= 1'b0;
@@ -378,12 +391,24 @@ module n64_pi (
             end
 
             // ----------------------------------------------------------
-            // Direct access while a write is still on its way out: a
-            // read returns the word being written, a write is dropped.
+            // Direct access while a write is latched: a write is
+            // dropped; a read waits for the bus writes to be done, then
+            // returns the word written and ends I/O busy.
             // ----------------------------------------------------------
+            if (io_busy && io_wdone) begin
+                if (io_hold <= 8'd1)
+                    io_busy <= 1'b0;
+                else
+                    io_hold <= io_hold - 8'd1;
+            end
             if (io_go && io_busy) begin
-                io_ack  <= 1'b1;
-                io_word <= io_latch;
+                if (io_we) begin
+                    io_ack  <= 1'b1;
+                end else if (io_wdone) begin
+                    io_ack  <= 1'b1;
+                    io_word <= io_latch;
+                    io_busy <= 1'b0;
+                end
             end
 
             case (state)
@@ -395,6 +420,7 @@ module n64_pi (
                         if (io_we) begin
                             io_latch <= io_wdata;
                             io_busy  <= 1'b1;
+                            io_wdone <= 1'b0;
                             io_ack   <= 1'b1;
                             state    <= S_IOW0;
                         end else begin
@@ -430,7 +456,10 @@ module n64_pi (
                 end
                 S_IOW1: begin
                     if (cart_ready) begin
-                        io_busy <= 1'b0;
+                        io_wdone <= 1'b1;
+                        io_hold  <= IO_HOLD[7:0];
+                        if (IO_HOLD == 0)
+                            io_busy <= 1'b0;
                         cart    <= {io_a, 1'b0} + 31'd2;
                         state   <= S_IDLE;
                     end

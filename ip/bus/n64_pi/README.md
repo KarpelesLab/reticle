@@ -95,6 +95,22 @@ of [`vr4300`](../../cpu/vr4300)'s bus at a time.
   happen in background ... reflected by the PI 'I/O busy' status bit."
 * **Until that write is done**, "further writes are ignored, and reads
   (from any address) return the 32-bit value that is being written".
+* **And for a while after it, here.** The bus behind this port is as
+  fast as whatever answers it, and an SDRAM-backed cartridge answers a
+  write in a few clocks: the word was gone before the processor could
+  read it. A console's bus is slower, and n64-systemtest measures what
+  that leaves: the word read back after a loop of 10, gone after one of
+  110, gone after one read, and I/O busy clear after that read
+  (`cart_memory/write.rs`: "Temp value decay", "Write32, Read32",
+  "Write32, check PI.STATUS IOBUSY") **[T]**. So I/O busy stays set for
+  `IO_HOLD` clocks after the bus writes are done, 128 by default —
+  **chosen**, to fall between those two loops; a console's figure comes
+  from the bus timing in `LAT`, `PWD` and `RLS`, which this block does
+  not model. A read in that time returns the word and ends it; a read
+  while the bus writes are still going waits for them and does the
+  same. Before it, the ROM's reads of the word were among the values
+  `n64_systemtest_boots_in_lockstep` gave the executor: the RTL had
+  read the cartridge's own word (`examples/n64/README.md`).
 * `PI_CART_ADDR` is left four past the address either way.
 * **Open bus**: a word nothing answers is the address's low sixteen bits
   in both halves — "a direct I/O 32-bit read from PI address
@@ -198,7 +214,8 @@ varying number of cycles.
 | `a_dma_continues_where_the_last_one_ended` | the registers not being left where the transfer ended | |
 | `dma_out_of_rdram_puts_the_words_on_the_bus` | the words, their order, their addresses, the registers after | whether a console does the same for odd or misaligned ones |
 | `a_read_asked_for_in_a_words_second_half_is_two_bytes_on` | `io_odd` ignored, applied to a write, or left set for the next read | whether two bytes on is what a console does: that is the lockstep test's, through the executor |
-| `direct_access_reads_two_words_and_latches_a_write` | a read that is not two bus reads; a write that holds the processor; a read during it that is not the latch; a second write getting through | |
+| `direct_access_reads_two_words_and_latches_a_write` | a read that is not two bus reads; a write that holds the processor; a read during it that is not the latch; a second write getting through; a read that leaves I/O busy set, or the word readable after it | |
+| `a_written_word_stays_readable_for_a_while_and_then_goes` | I/O busy ending with the bus writes, or lasting much longer than `IO_HOLD`; the word not readable inside that time, or still readable after it | whether 128 clocks is a console's figure: it is not one |
 | `an_open_bus_returns_the_address` | the open bus's value on a direct read, and on a DMA across page boundaries | when a console really renews the address |
 | `the_registers_hold_what_the_wiki_says_they_hold` | widths, reset values, the mirror, the interrupt and its clear, a stopped DMA going on | where a console stops one |
 

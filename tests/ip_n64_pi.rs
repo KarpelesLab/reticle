@@ -890,23 +890,62 @@ fn direct_access_reads_two_words_and_latches_a_write() {
         "I/O busy while the write is on its way"
     );
     assert!(pi.bus.is_empty(), "the bus was written before it answered");
-    // "reads (from any address) return the 32-bit value that is being
-    // written", and "further writes are ignored".
+    // "further writes are ignored", and "reads (from any address)
+    // return the 32-bit value that is being written". The read waits
+    // for the bus writes and ends I/O busy: n64-systemtest's "Write32,
+    // check PI.STATUS IOBUSY" finds it clear after a read, and "Write32,
+    // Read32" the cartridge's own word on the read after that.
+    pi.direct(true, 0x13FF_0024, 0x1111_2222);
     let (value, _) = pi.direct(false, 0x1000_0000, 0);
     assert_eq!(value, 0xCAFE_F00D);
-    pi.direct(true, 0x13FF_0024, 0x1111_2222);
-    for _ in 0..200 {
-        if pi.read_reg(STATUS) & 2 == 0 {
-            break;
-        }
-    }
-    assert_eq!(pi.read_reg(STATUS), 0);
+    assert_eq!(pi.read_reg(STATUS), 0, "I/O busy after the read");
     assert_eq!(
         pi.bus,
         vec![(true, 0x13FF_0020, 0xCAFE), (true, 0x13FF_0022, 0xF00D)],
         "the first write went out, in two halves, and the second did not"
     );
     assert_eq!(pi.read_reg(CART_ADDR), 0x13FF_0024);
+    let (value, _) = pi.direct(false, 0x1000_0000, 0);
+    assert_eq!(value, rom_pair(0x1000_0000), "the latch outlived a read");
+    pi.check();
+}
+
+fn rom_pair(addr: u32) -> u32 {
+    (u32::from(rom_word(addr)) << 16) | u32::from(rom_word(addr + 2))
+}
+
+/// The written word stays readable after its bus writes are done, for
+/// `IO_HOLD` clocks and no longer: n64-systemtest's "cart-writing: Temp
+/// value decay" finds it after a loop of 10 and gone after one of 110.
+#[test]
+fn a_written_word_stays_readable_for_a_while_and_then_goes() {
+    let mut pi = Pi::new(5);
+    let start = pi.cycle;
+    pi.direct(true, 0x1000_0100, 0xBADC_0FFE);
+    // Until the bus writes are done, and then IO_HOLD clocks more.
+    let mut busy = 0;
+    while pi.read_reg(STATUS) & 2 != 0 {
+        busy += 1;
+        assert!(busy < 1000, "I/O busy never cleared");
+    }
+    let held = pi.cycle - start;
+    assert!(
+        held >= 128,
+        "I/O busy cleared {held} clocks after the write, before IO_HOLD"
+    );
+    assert!(held < 200, "I/O busy lasted {held} clocks");
+    let (value, _) = pi.direct(false, 0x1000_0000, 0);
+    assert_eq!(value, rom_pair(0x1000_0000), "the latch outlived its time");
+
+    // Read inside that time, the word is the one written.
+    pi.direct(true, 0x1000_0100, 0x0DEC_AF00);
+    for _ in 0..20 {
+        pi.clock();
+    }
+    assert_eq!(pi.read_reg(STATUS) & 2, 2, "the hold ended at once");
+    let (value, _) = pi.direct(false, 0x1000_0040, 0);
+    assert_eq!(value, 0x0DEC_AF00);
+    assert_eq!(pi.read_reg(STATUS), 0);
     pi.check();
 }
 

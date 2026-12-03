@@ -16,6 +16,8 @@ target xc7
 
 source rtl/n64_pi.v
 
+param IO_HOLD int 128 0..255
+
 port clk in
 port rst_n in
 port reg_req in
