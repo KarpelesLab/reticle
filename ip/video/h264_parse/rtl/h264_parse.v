@@ -2302,7 +2302,11 @@ module h264_parse #(
                     end
                 end
                 S_SUB: begin
-                    if (uev > (k_b8 ? 32'd12 : 32'd3)) fail(E_SYNTAX, addr_q);
+                    // Two orderings against constants and a choice between
+                    // them: one ordering against a chosen constant put the
+                    // macroblock kind's decode in front of a carry chain,
+                    // at the head of the state's longest path.
+                    if (k_b8 ? (uev > 32'd12) : (uev > 32'd3)) fail(E_SYNTAX, addr_q);
                     else begin
                         sub4_q[4 * part_q +: 4] <= uev[3:0];
                         part_q <= part_q + 2'd1;
