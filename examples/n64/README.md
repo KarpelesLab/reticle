@@ -749,6 +749,13 @@ tags. Between `5102ff72`, which put the RSP in and edited the stub's
 historical path, and those two runs it had not been run, and this page
 said so.
 
+**And on the console with RDRAM's ninth bits, MI's repeat mode and the
+VI's registered row length** (commit `78f2c8fb`): 8 797 640 clocks
+again, to the clock, in 32 minutes — 4 610 clocks a second on a machine
+doing little else, with the compiled simulator as it is on `master`.
+None of the three changes is on this program's path, and the count
+says so.
+
 **Its history, since an earlier state of this page said it had last
 failed.** It first passed at 8 786 042 clocks on an older console. The
 test's program was then given byte stores into its own message, and the
