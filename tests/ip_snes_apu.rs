@@ -18,6 +18,7 @@
 //! | `the_boot_rom_is_an_overlay_on_ram` | bytes uploaded *under* the boot ROM are read back once CONTROL unmaps it, and the ROM's own byte before |
 //! | `a_boot_rom_can_come_from_a_file_instead` | with `IPL_FROM_FILE` = 1 the module runs the 64 bytes of the file `IPL_FILE` names — here a program written for the test |
 //! | `the_timers_count_at_their_rates` | each timer's output goes up every *target* × 128 (or 16) processor cycles, zero meaning 256, wraps at sixteen, and is cleared by a read that returns what it held |
+//! | `a_test_rom_s_millisecond_wait_takes_its_ticks`, `the_test_roms_millisecond_wait_takes_a_second` (ignored) | the wait loop Peter Lemon's SPC700 test ROMs run between tests, byte for byte, takes 32 × 128 processor cycles a pass: four passes in the gate, the ROM's 256 — a million cycles — in the ignored run |
 //! | `control_clears_the_ports_it_names` | CONTROL bits 4 and 5 clear the bytes the main processor sent, two ports each |
 //! | `each_deliberate_fault_is_caught` | thirteen faults, three in the loader's source and ten in the RTL, each put in alone: the check named beside each must fail |
 //! | `reset_reaches_the_ready_signature_with_no_x` | on the four-state simulator, with RAM that holds nothing, the ports read `$AA` and `$BB` and never `x` |
@@ -1091,6 +1092,98 @@ fn check_timers(design: &Design) {
 fn the_timers_count_at_their_rates() {
     let Some(design) = design() else { return };
     check_timers(&design);
+}
+
+/// Peter Lemon's SPC700 test ROMs wait between tests with a macro of
+/// theirs, `SPCWaitSHIFTMS(256, 2)`. Its bytes, as assembled into each
+/// ROM (`8D 00 8F 20 FA 8F 01 F1 13 FD FD FE FB`), are the loop below:
+/// timer 0's target set to 32, the timer enabled, and bit 0 of its
+/// output polled with `bbc` — which reads, and so clears, the output —
+/// 256 times. By `docs/snes.md` §3.5 a pass is 32 ticks of 128 cycles,
+/// 4 096 cycles (4 ms), and the wait 256 of them: 1 048 576 processor
+/// cycles, a second of the part's time, less up to one tick for the
+/// free-running divider's phase at the enable.
+///
+/// This runs that loop with `passes` passes (256 is the ROM's, written
+/// as zero) and counts the processor cycles from the write that enables
+/// the timer to the program's report after the loop. It would catch a
+/// wrong 8 kHz divider, a target read wrongly, a poll that loses or
+/// doubles counts — an output cleared by the read without the tick in
+/// it, or not cleared. It would not catch a wrong *phase* of the divider
+/// by less than a tick, nor whether writing `CONTROL` with a timer's bit
+/// already set restarts it (the ROM does that once a wait, and either
+/// answer is within a tick), and it is the same reading of the rules as
+/// the other timer test.
+fn millisecond_wait(design: &Design, passes: u8) {
+    let mut apu = Apu::new(design, FAST);
+    let source = "
+        .org $0200
+        mov  $F4, #$00
+        mov  y, #$PASSES        ; zero is 256
+        mov  $FA, #$20          ; 8 << 2: timer 0's target, 4 ms
+        mov  $F1, #$01          ; timer 0 on
+wait:   bbc  $FD.0, wait
+        dbnz y, wait
+        mov  $F4, #$A5
+spin:   bra  spin
+"
+    .replace("PASSES", &format!("{passes:02X}"));
+    let (base, code) = block_of(&program(&source));
+    // The ROM's own bytes, from `mov y` to the `dbnz`, but for the count.
+    assert_eq!(
+        &code[3..16],
+        &[
+            0x8D, passes, 0x8F, 0x20, 0xFA, 0x8F, 0x01, 0xF1, 0x13, 0xFD, 0xFD, 0xFE, 0xFB
+        ],
+        "the loop is not the ROM's"
+    );
+    apu.load(&[(base, &code)], base);
+    let enables = apu.net("timer_en");
+    while !(apu.ce_last && apu.get(enables) == 1) {
+        apu.step();
+        assert!(apu.clocks < 2_000_000, "the program never enables timer 0");
+    }
+    let started = apu.cycles;
+    let pass = 32 * 128;
+    let expected = if passes == 0 { 256 } else { u64::from(passes) } * pass;
+    loop {
+        apu.step();
+        if apu.ce_last && apu.read(0) == 0xA5 {
+            break;
+        }
+        assert!(
+            apu.cycles - started < expected + 10_000,
+            "the wait has not ended {} cycles after the timer was enabled",
+            apu.cycles - started
+        );
+    }
+    let took = apu.cycles - started;
+    println!("the wait took {took} processor cycles; the rules say {expected}, less up to 127");
+    // The last pass ends at its 32nd tick; the first is short by the
+    // divider's phase, up to 127 cycles. Then `bbc` sees it and the loop
+    // and the report take a few dozen cycles more.
+    assert!(
+        took >= expected - 127 && took <= expected + 40,
+        "the wait took {took} processor cycles, not about {expected}"
+    );
+}
+
+/// The ROM's loop with four passes instead of 256: the same rules, in
+/// 16 384 processor cycles.
+#[test]
+fn a_test_rom_s_millisecond_wait_takes_its_ticks() {
+    let Some(design) = design() else { return };
+    millisecond_wait(&design, 4);
+}
+
+/// The ROM's loop exactly, 256 passes: about a million processor cycles,
+/// which is why the gate runs four. Measured on 3 December 2026:
+/// 1 048 563 cycles, thirteen short of 1 048 576 by the divider's phase.
+#[test]
+#[ignore = "four million clocks; the gate runs the same loop with four passes"]
+fn the_test_roms_millisecond_wait_takes_a_second() {
+    let Some(design) = design() else { return };
+    millisecond_wait(&design, 0);
 }
 
 // ---------------------------------------------------------------------------
