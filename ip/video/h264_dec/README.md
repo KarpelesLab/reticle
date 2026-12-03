@@ -538,6 +538,151 @@ refusal quoted said "the part has 3000" of a part with 15 850.
 Target: 100 MHz. The figures are the flow's own model of Vivado's timer
 at speed grade 2 (`--timing-driven`), not Vivado's and not a part's.
 
+**The whole decoder routes at 12.60 ns, where it was 18.36: it does not
+make 100 MHz, by 2.6 ns, and what is left is one path of the parser's and
+the size of the design** (3 December 2026; one seed of one netlist when
+this was written — *The seed table*, below, is what was built since).
+
+`testdata/ip/h264_dec_fpga.v` behind the four pins of
+`testdata/ip/h264_dec_fpga_9ns.xdc` — **asked for 9.0 ns**, because the
+flow stops improving once it meets its period — with `--timing-driven
+--place-rounds best` and no `--region`, on the flow of
+`feat/xc7-flow-speed` at `c73c8546`. The flow loads the whole die of its
+own accord (the box round the pins has 3 000 carry sites and the design
+wants 4 350 with room to route):
+
+```sh
+reticle fpga testdata/ip/h264_dec_fpga.v ip/memory/sdram_burst/rtl/frame_addr.v \
+    ip/video/h264_parse/rtl/*.v ip/video/h264_inter/rtl/*.v \
+    ip/video/h264_recon/rtl/*.v ip/video/h264_dec/rtl/*.v \
+    --top h264_dec_fpga --device xc7a100t-fgg484 --speed-grade 2 --timing-driven \
+    --constraints testdata/ip/h264_dec_fpga_9ns.xdc --place-seed 1 \
+    --place-rounds best --bitstream dec.bit --timing-endpoints dec.endpoints
+```
+
+| | before (2 December; `docs/fpga-xray.md`) | 3 December, seed 1 |
+|---|---|---|
+| the design | before B slices, 49 426 lookup tables with the harness | with B slices and this branch's changes as of `70460615`, 49 574 |
+| asked | 10 ns | 9.0 ns |
+| signals routed | 80 693 of 80 693 | 88 598 of 88 598 |
+| **routed estimate** | **18.36 ns** | **12.60 ns** |
+| endpoints over 10 ns | not counted | 114 |
+| bits set | 3 305 936 | 3 323 618 |
+| the build | 4 975 s elapsed, 6.98 GB | 1 521 s elapsed, 7.57 GB |
+
+For the 3 December build **every one of its 3 323 618 set bits decoded
+back, over 17 580 tiles, with none unexplained and no tile without a
+segbits file, and the interconnect arcs those bits select are exactly
+the ones the router chose** and the block RAM ties added.
+
+*That build's netlist is one commit off what is committed*: it has the
+bit reader's byte path, which was taken out again afterwards for its 418
+lookup tables (`ip/video/h264_parse/README.md`, *Timing*). The decoder
+as committed maps at **49 114 lookup tables without the harness, 77 % of
+the part, where this branch started at 50 947, 80 %**, both mapped by
+this build of the flow: `h264_recon` gave back 1 842 alone (its README,
+*Resources*) and the parser's three registers cost 10 alone; what the
+token queue is of the difference was not measured apart. Twelve `DSP48E1` fewer (9 for 21) and
+three block RAMs more (37 `RAMB36E1` and 9 `RAMB18E1` for 34 and 8).
+
+**The late endpoints, by block and by interface between blocks.** Every
+endpoint over the 9.0 asked, 1 768 of them, by the block its path starts
+in and the block it ends in:
+
+| from | to | endpoints over 9.0 | over 10.0 | latest |
+|---|---|---|---|---|
+| `h264_parse`'s bit reader | `h264_parse` (`uev`, `sev`) | 50 | 49 | **12.60 ns** |
+| the bit reader | `h264_cavlc` | 30 | 5 | 10.79 ns |
+| `h264_recon`'s `h264_residual` | itself (`h264_itrans8`'s chain and column) | 199 | 21 | 10.57 ns |
+| `h264_deblock` | itself (`ix_left`, `ix_top`) | 45 | 8 | 10.48 ns |
+| `h264_inter` | itself | 82 | 11 | 10.47 ns |
+| `h264_mvpred` | itself | 156 | 3 | 10.41 ns |
+| `h264_parse` | `h264_cabac` | 98 | 9 | 10.39 ns |
+| `h264_parse` | itself (enables off the state's decode) | 906 | 5 | 10.22 ns |
+| `h264_dpb` | itself (`poc_lsb` to `msb`) | 34 | 3 | 10.09 ns |
+| **the token queue** | **`h264_parse`** | 141 | **none** | 9.94 ns |
+| **`h264_mvpred`** | **the token queue** | 2 | **none** | 9.34 ns |
+| the harness's reset | `h264_deblock`, `h264_parse` | 16 | none | 9.25 ns |
+| nine more, inside `h264_cabac` and `h264_tokin` | | 9 | none | 9.98 ns |
+
+**No path between two blocks is over 10 ns.** The only interface on the
+list at all is the one the token queue (`h264_tok_slice`) was put on —
+the parser's "may I send" — and it now ends at a flip-flop of the queue:
+9.94 ns into the parser, 9.34 from `h264_mvpred`. Nothing from
+`h264_mvpred` to `h264_dpb`, from `h264_dpb` to the fork, between
+`h264_recon` and `h264_inter`, or from `h264_dpb`'s lists to either, is
+within a nanosecond of the period asked. So **the register stages this
+section expected to need at the block boundaries are not what is
+missing**, and none but that one was added.
+
+**What is over 10 ns is of two kinds.**
+
+- *One path of the parser's, alone above 10.8.* The window register to
+  the leading-zero count to the selected Exp-Golomb field into `uev` and
+  `sev`: nine lookup tables, 1.0 ns of logic, and **four connections of
+  2.3, 2.1, 1.2 and 2.2 ns** — the tables of one path placed at rows 93,
+  138, 129, 180, 148 and 88. Alone, in under a third of the die, the
+  same path is 9.1 to 9.8 ns (the parser's README). It is the path that
+  block's *Timing* has ended on since its eighth round, and here the
+  placer has the whole die to spread it over.
+- *Everything else, 65 endpoints between 10.0 and 10.8*, in every block
+  at once, each block's own latest path a few tenths to a nanosecond and
+  a half longer than it routes alone (`h264_recon` 8.6 to 9.0 alone,
+  10.6 here; `h264_inter` 8.7, 10.5; `h264_mvpred` 8.2 to 8.5, 10.4;
+  `h264_dpb` 8.1, 10.1 — each alone at 9.0 asked, one seed or two, every
+  bit decoded and the arcs the router's). That is what 77 % of the
+  part costs: the mean routed connection of 20 to 40 tiles is 1.8 ns.
+
+**What would bring it under 10 ns, in the order it would be tried.**
+None of it done; the first two are the brief's own next steps.
+
+1. **The parser's Exp-Golomb read in three phases instead of two** —
+   leading zeros registered, then the field selected — which halves the
+   12.6 ns path's logic and costs a cycle for each ue(v) and se(v):
+   header fields, mb_type, mvd, the intra modes, coded_block_pattern,
+   mb_qp_delta in a CAVLC stream. The parser is 150 cycles a macroblock
+   at 720p against 925 (its README), so the cycles are there. This is
+   the one RTL change that the table says is needed.
+2. **Area.** The other 65 endpoints are spread, not deep. `h264_dpb`'s
+   second list — seventeen registers of three sources each, which one
+   working list and a plain copy would replace (*Resources*) — is still
+   the named candidate and **was not done on this branch**; nor was
+   anything taken out of `h264_parse` (11 976 tables) or `h264_inter`.
+3. **A region constraint for each block** in the placer, which this flow
+   does not have: the measurement above — every block a nanosecond
+   slower joined than alone — is the case for it.
+
+**If it is not reached: a lower logic clock, and the numbers.** The
+board's picture is 720x1280 at 30 a second, 3 600 macroblocks a picture,
+108 000 a second; the two full-dimension streams of
+`tests/ip_h264_dec.rs` take **629 and 638 cycles a macroblock** through
+the whole decoder (*Full-size pictures*: a model of the memory port that
+answers in 12 cycles and never refuses, so a floor).
+
+| logic clock | period | cycles a macroblock at 720x1280@30 | over the 638 measured |
+|---|---|---|---|
+| 100 MHz | 10.00 ns | 925 | 45 % |
+| 90 MHz | 11.11 ns | 833 | 31 % |
+| 83.33 MHz, half the SDRAM controller's 166.67 | 12.00 ns | 771 | 21 % |
+| 80 MHz | 12.50 ns | 740 | 16 % |
+| 75 MHz | 13.33 ns | 694 | 9 % |
+| the least that 638 allows, 68.9 MHz | 14.51 ns | 638 | none |
+
+So **the decoder as it routes today (12.60 ns, one seed) would carry
+720x1280@30 at 75 MHz with 9 % to spare over a floor, and misses 80 MHz
+by a tenth of a nanosecond**; with the parser's one path shortened and
+nothing else, 10.8 ns is 92 MHz and 857 cycles, 34 %. What the margin has to cover
+and this table does not: the real controller's refresh and arbitration
+with a display beside it; a CABAC picture at the bit rate's worst
+(the parser's README, *Throughput*); and bi-predicted pictures, which
+are at the edge of the SDRAM budget at 100 MHz already
+(`ip/video/h264_inter/README.md`, "What bi-prediction does to the fetch
+budget") and are worse at any lower clock. **The pin-compatible
+XC7A200T is not in the fabric database**, so nothing here says what
+twice the room would do.
+
+*What follows is the section as it stood before 3 December 2026.*
+
 **`h264_dpb` alone: 8.36 ns routed**, one seed (the default), behind the
 four-pin harness `testdata/ip/h264_dpb_fpga.v` (its inputs shifted in,
 its outputs registered and XORed out, as the other H.264 blocks were
