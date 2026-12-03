@@ -757,7 +757,12 @@ VI's registered row length** (commit `78f2c8fb`): 8 797 640 clocks
 again, to the clock, in 32 minutes — 4 610 clocks a second on a machine
 doing little else, with the compiled simulator as it is on `master`.
 None of the three changes is on this program's path, and the count
-says so.
+says so. (`78f2c8fb` is that commit's hash before the branch was rebased
+onto `master`; it is `5b5eb5cb` after.)
+
+**And with the RDP's third stage as well**, after that rebase (commit
+`c7c3aafd`): 8 797 640 clocks again, in 33 minutes, beside a long
+simulation on a loaded machine.
 
 **Its history, since an earlier state of this page said it had last
 failed.** It first passed at 8 786 042 clocks on an older console. The
