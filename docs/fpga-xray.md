@@ -6741,6 +6741,75 @@ the RDP harness routes at 8.62 ns of its 16.
 Why synthesis leaves a signal on an input a table does not read was not
 looked into; it is wire and a pin spent for nothing, wherever it happens.
 
+### A flip-flop beside a carry lane nothing reads (2026-12-04)
+
+`h264_recon` behind its harness (`wip/h264-timing`'s
+`ip/video/h264_recon/README.md`, *Timing*: 9.0 ns asked, speed grade 2,
+`--place-seed 2`) placed 34 633 cells and routed **0 of 40 339 signals**:
+"no path exists from the driver of `dut.deblock.filter_a.mid[21]` to
+`dut.deblock.s2_mid$ff$ff21.D[0]`: the architecture has no wire joining
+them". Seeds 1 and 3 routed. The third of this family in two days, after
+the cut site and the way with no input left above, and like them a
+placement the router could not finish whatever it did; unlike them the
+placer was not at fault.
+
+**What the router saw**, from a walk of the graph at the failure (a
+temporary print, not kept): the driver is the carry's sum of lane `B`
+(`CLBLM_L_CARRY_XOR_B`, `s1`), the reader the flip-flop on `DFF` of the
+same slice. `DFFMUX` selects the lane's own table, sum and carry, the
+bypass `DX`, and the two ways through the table. Both ways were closed,
+which is right: the placement did not need them. And `DX` was closed, with
+`CLBLM_BYP7`, `BYP_L7` and `BYP_ALT7` behind it, **the chain
+`XrayFabric::unread_lane_ties` shuts for a ground**. With closed nodes
+ignored the walk found a path; with them honoured it found none. The
+lane-`B` sum has a way out, `BMUX`, and then no way into lane `D` but `DX`.
+
+**Why it was shut.** Under the fitted model the router keeps clear of the
+wires Vivado's ground to an unread carry lane will hold (*"A ground on the
+bypass input"* in `docs/fpga-vivado-parity.md`), unless a cell of the slice
+may need that bypass input. A flip-flop of the lane was taken not to need
+it when its data came "from the carry or the lane's table". **That was
+asked of the cell and not of the wires.** `<L>FFMUX` selects the carry's
+sum and carry out *of its own lane*; a sum of another lane comes back in
+on `<L>X` like anything from outside. Lane `D` read nothing (`DI` is `x`)
+and its flip-flop held a bit of the adder two lanes down, so its only way
+in was closed. The placer counted `DX` as free, which it is until this
+pass runs: it is decided after placement, from the placement, and the
+placer has no reason to know of it.
+
+The rule is now asked of the wires (`reaches_inside` in `xray::bram`):
+the flip-flop is fed inside when its data's driving pin reaches its `D`
+through the slice's own wires without the bypass chain. That covers the
+carry's other lanes and, by the same walk, a table's output the lane's
+flip-flop mux does not offer (`<L>FFMUX.O5` is not, nor `O6` to the
+`<L>5FF`), which the old rule called inside as well.
+`tests/fpga_xray.rs::an_unread_carry_lanes_bypass_is_closed_as_vivados_ground_will_hold_it`
+has a fourth case, `CFF` reading the sum of lane `D`: `CX` stays open.
+**It fails without the change** (checked: the old rule closes `CX`). It
+would not catch the table's case, which no case of it builds, nor a closer
+other than this one; the class (a wire closed after placement that a
+placed cell needs) has no check of its own.
+
+*Run:* that build, the README's command with `--place-seed 2`, on the
+sources of `wip/h264-timing` at `c38846d1` and a binary of this branch
+before and after the change (both with the temporary print, which acts
+only on a failure). The placement is the same in both, to the estimate
+of every round (14.42 ns, wirelength 334 662, kept from round 2); the
+change acts after it. Before: 0 of 40 339 signals routed, the failure
+above word for word. After: **40 339 of 40 339**, routed estimate
+8.76 ns of 9.0; 1 526 163 set bits decoded with none unexplained, no
+tile without a segbits file and no frame with a wrong ECC, and the arcs
+they select exactly the router's and the block RAM ties'. Seeds 1 and 3
+were not built again, nor anything given to Vivado.
+
+**This can change a bitstream**, and only under the fitted model: where a
+flip-flop of an unread lane reads another lane's sum or such a table
+output, its bypass is now left open, as the router needs. Where the old
+rule closed it, the build routed only if a way through the lane's table
+was open for that flip-flop, so a build that routed can change only
+there; none of the small designs below was checked for one. The Vivado export already wrote such a lane's generate as
+the signal on the bypass (`unread_bypasses`).
+
 ### A second route only where it can matter (2026-12-03)
 
 **This changes which builds are routed twice, and so can change a

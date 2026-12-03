@@ -7914,7 +7914,11 @@ of three kinds:
   data does not come from the carry or the lane's table, anything but tables,
   flip-flops and the carry. *The first version* counted a flip-flop fed from
   another flip-flop of the same slice as needing nothing, and `analyser_fifo`'s Gray
-  code register, beside the pointer it reads, found no way in.
+  code register, beside the pointer it reads, found no way in. *And "from the carry"
+  was wrong too (2026-12-04)*: `<L>FFMUX` selects only its own lane's sum, and
+  `h264_recon` at seed 2 put a flip-flop on an unread lane reading the sum of a lane
+  below, closed its only way in and routed nothing. The question is now asked of the
+  slice's wires (`docs/fpga-xray.md`, "A flip-flop beside a carry lane nothing reads").
 - **A lane whose generate is a constant on its table's `O5`** (`analyser_fifo`'s
   `stored` comparison): the netlist said the constant, and Vivado tied it to the
   bypass input where Reticle's bitstream reads `O5` (`<L>CY0` set). **Changed**: the
