@@ -666,11 +666,12 @@ coeff_token table and the shift to the trailing ones' signs (`d_signs`,
 parser's own enables (`part_q` and `sub4_q` into `rq_*`, `ap_qp` into
 `err_code_q`) within a tenth of 10. Those are the same paths
 `ip/video/h264_parse/README.md` has the parser alone ending on, a few
-tenths later here. These two builds were made with the flow fix
-`ba2e42e0` of `fix/xc7-unroutable-placement` (a flip-flop beside an unread carry lane, `docs/fpga-xray.md`)
-picked onto the branch, which changes nothing but a placement it would
-otherwise have failed to route; 88 015 of 88 015 signals routed, 53 291
-lookup tables placed, and every set bit decoded back with none
+tenths later here. These two builds, and the two reverted ones below,
+were made with the flow fix now on `master` as `ce4bb5df` picked onto
+the branch (as `ba2e42e0`, before it landed): a flip-flop beside an
+unread carry lane, `docs/fpga-xray.md`, which by its account acts only
+where such a flip-flop reads another lane's sum. 88 015 of 88 015
+signals routed, 53 291 lookup tables placed, and every set bit decoded back with none
 unexplained — 3 302 950 over 17 443 tiles at seed 1, 3 256 996 over
 17 269 at seed 2 — the arcs exactly the router's and the block RAM
 ties'. 3 812 and 2 642 s, 6.70 GB at the most.

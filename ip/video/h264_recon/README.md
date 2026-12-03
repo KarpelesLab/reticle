@@ -566,10 +566,11 @@ one above with `--place-seed 2`, and seeds 1 and 3 of it route. (The first build
 round 1, not in the table, failed another way at seed 1: two nodes still
 oversubscribed after 100 routing passes, one of them a constant's.)
 
-**The fault was `XrayFabric::unread_lane_ties`**, fixed by `ba2e42e0`
-on `fix/xc7-unroutable-placement` (*fix(xray): an unread carry lane
-keeps the bypass a flip-flop of it needs*; `docs/fpga-xray.md`, "A
-flip-flop beside a carry lane nothing reads", has the account). The
+**The fault was `XrayFabric::unread_lane_ties`**, fixed by `ce4bb5df`
+on `master` (`ba2e42e0` on `fix/xc7-unroutable-placement` before it
+landed; *fix(xray): an unread carry lane keeps the bypass a flip-flop of
+it needs*; `docs/fpga-xray.md`, "A flip-flop beside a carry lane nothing
+reads", has the account). The
 flip-flop on `DFF` read the carry's lane-`B` sum, which reaches lane `D`
 only through the bypass `DX`, and the pass that keeps the router off
 the wires Vivado's ground to an unread carry lane will hold had closed
