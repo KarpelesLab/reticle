@@ -259,6 +259,7 @@ with the test playing the main processor on the four ports.
 | `a_boot_rom_can_come_from_a_file_instead` | `IPL_FROM_FILE` = 1 not running the file's 64 bytes. It was seen to fail: with the file's name misspelt the ports read zero | that a missing file is *reported*: the compiled simulator loads nothing and says nothing, and the module then runs whatever zeros are |
 | `control_clears_the_ports_it_names` | the wrong pair of ports cleared, or none | what happens when the main processor writes in the same clock: a choice here, measured nowhere |
 | `the_timers_count_at_their_rates` | a wrong rate, target zero not meaning 256, an output that does not wrap at sixteen, that does not clear when read or that reads other than what it held | a wrong **phase** — the first count after an enable is only required within one period — and the part's behaviour when a tick and a read coincide |
+| `a_test_rom_s_millisecond_wait_takes_its_ticks` (and, ignored, `the_test_roms_millisecond_wait_takes_a_second`) | Peter Lemon's SPC700 ROMs' wait loop, byte for byte, taking other than 32 × 128 cycles a pass: a wrong 8 kHz divider or target, or a `bbc` poll that loses or doubles counts | the divider's phase within a tick; whether writing `CONTROL` with a timer's bit already set restarts it |
 | `each_deliberate_fault_is_caught` | a check that stopped being able to fail on one of thirteen faults: three in the loader, ten in the RTL, five of those in how the DSP is wired in | a fault not on the list; and nothing here puts a fault in the **timing** argument above |
 | `reset_reaches_the_ready_signature_with_no_x` | an `x` from uninitialised RAM reaching a port on the four-state simulator | |
 
@@ -310,6 +311,33 @@ That is the first main processor not written here to drive the
 handshake, and it is evidence the loader is compatible with *that*
 uploader. The ROM tests no timer, no DSP and no timing, and says so.
 `docs/snes.md` §6.8 has the whole account.
+
+## Somebody else's program, on the timer
+
+Peter Lemon's `CPUTest/SPC700` ROMs (no licence: fetched and run only)
+wait between tests with `SPCWaitSHIFTMS(256, 2)`: timer 0 at a target
+of 32, bit 0 of its output polled with `bbc` 256 times. By the rules
+above that is 256 × 32 × 128 = **1 048 576 processor cycles**, a second
+of the part's time. On the console with a budget of 150 million clocks
+each ROM showed its first `PASS` and no second, and the question was
+whether the timer was at fault. **It is not:**
+
+- the ROM's loop, byte for byte, takes **1 048 563 cycles** on this
+  module — thirteen short by the divider's phase
+  (`the_test_roms_millisecond_wait_takes_a_second`, ignored; the gate
+  runs the same loop with four passes,
+  `a_test_rom_s_millisecond_wait_takes_its_ticks`);
+- each of the seven `CPUTest/SPC700` sound programs, taken out of its
+  ROM as its own uploader reads it and run on this module, reports
+  every one of its tests passed on port 0 — 162 in all — each report
+  1 048 560 to 1 048 600 cycles after the last
+  (`lemon_spc700_programs_count_every_test_on_the_sound_module` in
+  `tests/snes_oracle.rs`).
+
+A wait is 88 million of the console's clocks, so the 150 million was
+the budget. This is a program that works with this reading of the
+timer, not a measurement of the part's: the ROM would pass a timer a
+few percent off, and reads one bit of one timer.
 
 ## Not verified at all
 

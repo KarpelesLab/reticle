@@ -163,10 +163,59 @@ tests of the instructions by their results in registers and memory —
 runs on `examples/snes`'s console with this core inside `cpu5a22`, and
 **the ROM says `Success`** (`tests/snes_oracle.rs`, `#[ignore]`d;
 `docs/snes.md` §6.8). One byte of the ROM is changed, a wait for the
-vertical blank made rarer; the untouched ROM and `cputest-full` have
-not been run. It tests no cycle, no pin and no interrupt, so it adds
+vertical blank made rarer. *This paragraph said until 3 December 2026
+that the untouched ROM and `cputest-full` had not been run. Both have
+been since:* the untouched `cputest-basic` says `Success` too, all
+1 107 tests in 162.8 million clocks, and `cputest-full` is the next
+section. It tests no cycle, no pin and no interrupt, so it adds
 nothing to the five million vectors above but this: the core runs a
-program somebody else wrote, from reset.
+program somebody else wrote, from reset. Peter Lemon's `CPUTest/CPU`
+ROMs (no licence: fetched and run only) are a third opinion of the
+same kind: all 23 run to their end with no `FAIL`, `CPUMSC` included,
+whose `WAI` is woken by an NMI and whose `STP` is followed by the reset
+it asks for (§6.8 of `docs/snes.md` has the count).
+
+### An open disagreement: `($F7,x)` in emulation mode with DL ≠ 0
+
+`cputest-full`, 1 610 tests with the same one byte changed, runs to its
+last test and prints `Success` — and on the way marks **12 tests
+`Failed`**: `$0027`, `$0074`, `$015F`, `$0194`, `$0216`, `$02CC`,
+`$0397`, `$046F`, `$04E0`, `$0518`, `$05D2`, `$0621`. Every one is an
+instruction through `($F7,x)` in emulation mode with D = `$011A` and
+X = `$EE`, so that the pointer's low byte is at `$02FF`. The ROM's
+README says, under "What undocumented behavior is tested?":
+
+> In emulation mode when the low byte of D is nonzero, the (direct,X)
+> addressing mode behaves strangely: The low byte of the indirect
+> address is read from `direct_addr+X+D` without page wrapping (as
+> expected). The high byte is read from `direct_addr+X+D+1`, but the +1
+> is done *with* wrapping within the page. For example: Emulation=1,
+> D=$11A, X=$EE, and the instruction is `lda ($F7,X)`. Here
+> $F7 + $11A + $EE = $2FF. The low byte of the address is read from
+> $2FF and the high byte from $200.
+
+The core reads the high byte from `$0300`. **The SingleStepTests
+vectors say the same as the core**, and not once: counted on
+3 December 2026 over the eight emulation-mode files of `(d,x)` at
+commit `307c63f5`, **264 cases** have DL ≠ 0 and the pointer's low
+byte on the last byte of a page — `01.e` 30, `21.e` 35, `41.e` 32,
+`61.e` 46, `81.e` 32, `a1.e` 28, `c1.e` 30, `e1.e` 31 — and in every
+one the high byte is read from the next address, across the page (263
+into the next page of bank 0, and one, in `e1.e`, from `$FFFF` to
+`$0000`). None wraps in the page. The core passes all 264, as it passes
+every case; the one emulation-mode `(d,x)` case with DL = 0 on a page's
+last byte, `e1 e 8669`, *does* wrap, and the core does that too.
+
+So two independent witnesses disagree, and **neither says it measured
+a console**: the ROM's README gives the rule without saying how it was
+found, and the vectors' README says how to read them and not how they
+were made. The core is left as the vectors have it, because they are
+the witness this core is built against and there are 264 of their
+cases to one rule of the ROM's; that is a choice of which witness to
+believe, not a measurement. **A real 65C816 or 5A22 running that one
+instruction would settle it**, and nothing here can. If the ROM is
+right, the change is in the pointer's `+1` in emulation mode with
+DL ≠ 0, for `(d,x)` alone, and those 264 vectors would then fail.
 
 ### Not verified at all
 

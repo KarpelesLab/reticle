@@ -139,7 +139,15 @@ three programs put straight into sound RAM and with the ROM whole on
 the console, uploading them itself (`tests/snes_oracle.rs`,
 `#[ignore]`d; `docs/snes.md` §6.8). It tests no cycle and no dummy
 read, so it adds nothing to the vectors above but that the core runs
-programs somebody else wrote.
+programs somebody else wrote. Peter Lemon's `SPC700INC` (no licence:
+fetched and run only) is a third of the same kind: its sound program,
+fourteen tests of the increment instructions by result and flags,
+reports every one passed on `snes_apu` — once it was given the second
+of the part's time it waits between tests, which an earlier budget did
+not (`docs/snes.md` §6.8). So do the other six `CPUTest/SPC700`
+programs (`ADC`, `AND`, `DEC`, `EOR`, `ORA`, `SBC`): 162 tests in all,
+every one reported passed (run 4 December 2026). Like `spctest`, they
+check results and flags, not cycles.
 
 ### Not verified at all
 

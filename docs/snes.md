@@ -1134,10 +1134,10 @@ itself carries small sets written for this repository.
 | `w65c816` | [SingleStepTests/65816](https://github.com/SingleStepTests/65816): 10 000 cases per opcode per mode, each with every bus cycle | MIT (*checked*: the repository's `LICENCE`) | **run: 5 080 400 of 5 080 400 pass** |
 | `spc700` | [SingleStepTests/spc700](https://github.com/SingleStepTests/spc700): 1 000 cases per opcode, each with every cycle | MIT (*checked*: the repository's `LICENSE`, read on 2 December 2026) | **run: 256 000 of 256 000 pass** (§6.3) |
 | `cpu5a22` | programs written here, against a model of the documents in [`tests/snes.rs`](../tests/snes.rs) | — | **run** (§6.5): a reading held, not a measurement |
-| `cpu5a22`, `ppu5c77` | Peter Lemon's `PeterLemon/SNES` test ROMs: processor instruction tests, PPU feature demos per mode, with source | **no licence file** (*checked*: GitHub reports none). They may be fetched and run; nothing derived from them may be committed, and that includes expected-output images | planned |
+| `cpu5a22`, `ppu5c77` | Peter Lemon's `PeterLemon/SNES` test ROMs: processor instruction tests, PPU feature demos per mode, with source | **no licence file** (*checked*: GitHub reports none). They may be fetched and run; nothing derived from them may be committed, and that includes expected-output images | `CPUTest` **run** (§6.8): all 23 `CPU` ROMs to their end with no `FAIL`; `SPC700/INC`'s sound program on the module, all 14 tests. *This cell read "planned"*; the PPU demos are not run |
 | the console, `w65c816`, `spc700`, the loader | `gilyon/snes-tests` (processor and SPC instruction tests that report on screen). *This row used to read "`cpu5a22` timing": the ROMs' READMEs say they test no timing* | MIT (*checked*: the `LICENSE` file) | **run: `cputest-basic` and `spctest` both say `Success` on the console** (§6.8) |
 | `cpu5a22`, `ppu5c77` timing | `undisbeliever/snes-test-roms`: HDMA, IRQ and auto-joypad timing, with source | zlib (*checked* through GitHub's licence field) | planned |
-| `snes_apu` (loader, timers, ports) | none independent: a main-processor model and programs written here, `tests/ip_snes_apu.rs` | — | **run: 11 of 11 tests; a reading held to itself** (§6.4) |
+| `snes_apu` (loader, timers, ports) | none independent: a main-processor model and programs written here, `tests/ip_snes_apu.rs` | — | **run: 12 of 12 tests, and a thirteenth `#[ignore]`d that was run too; a reading held to itself** (§6.4). *This cell read "11 of 11"; tests have been added since* |
 | `snes_apu` | blargg's SPC and DSP test ROMs (`spc_dsp6`, `spc_smp`, `spc_timer`, `spc_mem_access_times`) | **looked for and not found** (§6.7): no licence is stated where they are discussed or linked. *This row used to say "not checked"* | **not fetched** |
 | `sdsp` | none that is single-step, and **none independent**: `tools/sdsp_model.py`, a model written here from the same documentation, compared sample for sample (`tests/ip_sdsp.rs`) | — | **run: 7 260 of 7 260 samples in the gate, 20 000 of 20 000 in the ignored run; one reading written twice** (§6.6) |
 
@@ -1273,6 +1273,12 @@ outputs' changes.
   owes.
 - The timers are held to rates and to the zero-means-256 rule as
   §3.5 states them, which is a quotation; their phase is not asserted.
+  *Added 3 December 2026:* a program somebody else wrote now depends on
+  timer 0 — Peter Lemon's SPC700 ROMs wait a second between tests on it
+  — and all seven of those ROMs' sound programs run to their end on the
+  module, 162 tests, each wait within 24 cycles of the 1 048 576 the
+  rules say (§6.8). That is a program that works with these rules,
+  not a measurement of the part's.
 
 ### 6.5 `cpu5a22`: what was checked, and it is not a measurement
 
@@ -1345,10 +1351,12 @@ they passed. What was read, and what it said:
 |---------|---------------|----------------|-------------|
 | blargg's SPC and DSP tests (`spc_dsp6`, `spc_smp`, `spc_timer`, `spc_mem_access_times`, and the `test_timer_*` / `test_ram_*` set) | the DSP, the timers, memory access timing: exactly what is unproved here | **None found.** Two NESdev forum threads that discuss them (t=16138 and t=16870, read through an archive of the forum) state no licence; the thread they point to as where the tests were posted (t=10697) was not opened; the SNESdev wiki's page on blargg's SPC upload gives none for his programs; `spc_dsp6` is spoken of in one thread as something its readers were still trying to find. His *emulation library* is LGPL, which is a different work and — being an emulator's source — was not opened | **No: terms unclear, not fetched.** The archives' own readme files would be the place to look, and reading them means fetching them |
 | `gilyon/snes-tests`, `spctest` | every SPC700 opcode but SLEEP and STOP, by register and memory results. Its README lists as **not** covered: cycle counts and timing, dummy reads, the memory-mapped registers such as the timers, and the DSP | MIT (*checked*: the `LICENSE` file, "MIT License", "Copyright (c) 2023 gilyon") | **Allowed, and of no use for what lacks an oracle.** It is a second opinion on `spc700`, which 256 000 vectors already measure. It would also be the first *main processor* written by somebody else to drive the loader of §3.7 — but it is a `.sfc` that runs on the 65C816 and reports on the picture unit's screen, so it needs `cpu5a22` and at least a text layer. **Not fetched and not run in this round**; it belongs with step 4 of §7 |
-| `PeterLemon/SNES`, SPC700 tests | instruction tests, on screen | no licence file (§6) | fetch-and-run only if the owner says so (§9.6); needs the screen too |
+| `PeterLemon/SNES`, SPC700 tests | instruction tests, on screen | no licence file (§6) | fetch-and-run only, as the owner has said (§9.6). *This cell read "needs the screen too": the sound program reports each test on port 0 before the main processor reads it, so it was run on the module alone* (§6.8). **A user of timer 0, not an oracle for it** |
 
 **Plainly: no independent oracle for the timers, the ports or the DSP
-could be used.** The one set that would be one, blargg's, has no terms
+could be used.** *(Still so of an oracle. Since 3 December 2026 the
+timers have one user written by somebody else: §6.8, the SPC700 ROMs'
+wait.)* The one set that would be one, blargg's, has no terms
 that could be found without fetching it. If the owner knows its terms,
 or holds a copy, `#[ignore]`d tests that load it and read its result
 are an afternoon's work — the module can be loaded through its real
@@ -1379,7 +1387,8 @@ picture unit's video RAM through the simulator, not from pixels.
   the number move: 160 million clocks of nothing. The immediate of
   `lda #vblank_every_n_tests` in its `init_test` is made zero, which
   its own counter takes as 256. `RETICLE_SNES_ORACLE_AS_IS=1` runs it
-  untouched; **that run has not been made.**
+  untouched. *This item said that run had not been made; it has since
+  (below): `Success`, all 1 107.*
 - **What this is evidence of.** That a program written by somebody
   else runs on this console: reset, the memory map, a 64 KiB DMA into
   video RAM, the blanking flag — and, in the second row, **the loader
@@ -1391,16 +1400,141 @@ picture unit's video RAM through the simulator, not from pixels.
   counts or any timing, interrupts, memory-mapped registers, the
   timers, the DSP. The loader passing says it is *compatible with this
   uploader*, not that it is the original.
-- **Not run**: `cputest-full.sfc` (1 610 tests); the untouched
-  `cputest`; Peter Lemon's `CPUTest` ROMs, which
-  `tools/snes_lemon_fetch.sh` fetches (no licence: fetch and run only,
-  §9.6) and which print PASS or FAIL beside each result in video RAM,
-  so can be read the same way.
-- Nothing failed, so nothing was changed in any package on account of
-  these runs.
+- *This item read, until later on 3 December 2026: "**Not run**:
+  `cputest-full.sfc` (1 610 tests); the untouched `cputest`; Peter
+  Lemon's `CPUTest` ROMs".* All three have been run since; the next
+  subsection is what they said.
+- *This item read: "Nothing failed, so nothing was changed in any
+  package on account of these runs."* Nothing has been changed in a
+  package still, but no longer because nothing failed: `cputest-full`
+  marks twelve tests `Failed`, and the core was left as it is on
+  purpose (below).
 
 Every test there is `#[ignore]`d and skips, saying why, without the
 ROMs: **a green gate has not run them.**
+
+#### The rest of the runs, 3 December 2026
+
+| ROM | What changed in it | Its verdict | Clocks |
+|-----|--------------------|-------------|--------|
+| `cputest-basic.sfc`, untouched | nothing (`RETICLE_SNES_ORACLE_AS_IS=1`) | **`Success`**, all 1 107 | 162.8 million |
+| `cputest-full.sfc`, 1 610 tests | the same one byte as `cputest-basic`: the blank-wait every 10 tests made every 256 | ran to its last test, `$0649`, and printed `Success` — **but marked 12 tests `Failed` on the way** (below), so `gilyon_cputest_full_passes_on_the_console` **fails when run**, naming the twelve; it is left red on purpose, the question being open | — |
+| `spctest.sfc`, whole | nothing | **`Success`**, all 1 368 (the table above) | 183 million |
+| Peter Lemon `CPUTest/CPU`, 23 ROMs | nothing | **all 23 run to their end with no `FAIL`**: 22 to their jump to itself, and `CPUMSC` as below | up to 150 million each |
+| Peter Lemon `CPUTest/SPC700`, all seven sound programs on `snes_apu` alone | nothing; each program taken out of its ROM as its own uploader reads it | port 0 counts 1 up to each program's number of tests, bit 7 never set: **`ADC` 26, `AND` 28, `DEC` 14, `EOR` 26, `INC` 14, `ORA` 28, `SBC` 26 — 162 of 162 reported passed** (4 December 2026; `INC` alone on 3 December) | 56.0 to 114.7 million each, at four clocks a processor cycle |
+| the same ROM on the console | nothing | the first `PASS`; see below for why not the rest | 150 million |
+
+**What each tests, by its own README or source.** gilyon's `cputest`:
+every 65C816 opcode but `STP` and `WAI` in every addressing mode, with
+edge cases and flags, and — in `-full` only — "wrapping behavior in
+emulation mode"; **not** cycle counts or timing, hardware interrupts or
+memory-mapped registers. `spctest`: every SPC700 opcode but `SLEEP` and
+`STOP`; not timing, dummy reads, the timers or the DSP (§6.7). Peter
+Lemon's `CPUTest` has no README; its sources print a table per
+instruction group of results and flags, each marked `PASS` or `FAIL`
+against a value the source holds. They test results, not timing —
+except that the SPC700 ones *depend* on a timer, which is how the
+question below arose.
+
+**`cputest-full`: twelve `Failed`, one rule, and an open
+disagreement.** The twelve are `$0027`, `$0074`, `$015F`, `$0194`,
+`$0216`, `$02CC`, `$0397`, `$046F`, `$04E0`, `$0518`, `$05D2` and
+`$0621`, and every one is an instruction through `($F7,x)` in
+emulation mode with D = `$011A`, X = `$EE`: the pointer's low byte at
+`$02FF`. The ROM's README, under "What undocumented behavior is
+tested?":
+
+> In emulation mode when the low byte of D is nonzero, the (direct,X)
+> addressing mode behaves strangely: The low byte of the indirect
+> address is read from `direct_addr+X+D` without page wrapping (as
+> expected). The high byte is read from `direct_addr+X+D+1`, but the +1
+> is done *with* wrapping within the page. For example: Emulation=1,
+> D=$11A, X=$EE, and the instruction is `lda ($F7,X)`. Here
+> $F7 + $11A + $EE = $2FF. The low byte of the address is read from
+> $2FF and the high byte from $200.
+
+`w65c816` reads the high byte from `$0300`, and so do **the
+SingleStepTests vectors, 264 times**. Counted over the eight
+emulation-mode `(d,x)` files at commit `307c63f5` (`01.e`, `21.e`,
+`41.e`, `61.e`, `81.e`, `a1.e`, `c1.e`, `e1.e`: 30, 35, 32, 46, 32, 28,
+30 and 31 cases): every case with DL ≠ 0 and the pointer's low byte on
+the last byte of a page reads the high byte from the next address,
+across the page — 263 into the next page, one from `$FFFF` to `$0000`.
+None wraps in the page. (The one case with DL = 0 on a page's last
+byte, `e1 e 8669`, wraps, as both witnesses agree it should.)
+
+**This is left open, and the core unchanged.** Two independent
+witnesses disagree; neither's README says it was measured on a console
+— the ROM's states the rule, the vectors' say how to read them and not
+how they were made. The core follows the vectors because they are what
+it is built against and outnumber the ROM's one rule 264 cases to one;
+that is a choice of witness, not a measurement. **A real 65C816 or 5A22
+running that one instruction would settle it.** `ip/cpu/w65c816/README.md`
+has the same account. Every other test of `-full`, its other wrapping
+rules and its other undocumented one (`PLB` in emulation mode with
+S = `$1FF` reading `$200`) included, passed.
+
+**`CPUMSC` ends in `STP`, and asks for a reset.** The previous run
+counted "6 `PASS` of 6" and did not reach an end. *Both halves were
+wrong, and in a way worth saying:* the sixth `PASS` it counted was in
+the ROM's own line "** Please Reset To PASS STP **", and the end it did
+not reach is `STP` — the ROM tests `STP` by executing it, having saved
+its flags in work RAM, and a person is to press reset, after which the
+ROM finds the flags, prints the test's `PASS` and sits on its jump to
+itself. The harness now counts only a `PASS` in column 25, where every
+one of the 1 139 `PrintText(Pass, …)` of the fetched sources writes; it
+takes the processor stopped (`dbg_stopped`, which the console exposes)
+or waiting in `WAI` for four frames (the core's `waiting`, read inside
+it: `cpu5a22`'s `dbg_waiting` is not wired out of `snes_main`) as an
+end; and when the processor stops with "Please Reset" on the screen it
+presses reset once, keeping the memories as a console's are kept.
+**Run: five `PASS` — the fifth is `WAI`, woken by the vertical blank's
+NMI — then `STP` at 8.4 million clocks, the reset, the sixth `PASS` at
+9.65 million and the jump to itself at 9.8 million.** No `FAIL`.
+
+**The SPC700 ROMs: their wait is a second, and the timer gives a
+second.** Each ROM's sound program runs a test, writes the test's
+number to port 0 (bit 7 set if it failed), and then waits with
+`SPCWaitSHIFTMS(256, 2)` before the next. That macro (in the
+repository's `LIB/SNES_SPC700.INC`, read at the same commit; it is not
+fetched with the ROMs) is `ldy #256` — assembled `8D 00` — then
+`mov $FA, #$20`, `mov $F1, #$01`, and `bbc $FD.0` / `dbnz y` round it:
+timer 0, target 8 << 2 = 32, bit 0 of its output polled 256 times, each
+`bbc` read clearing the output. By §3.5's rules that is 32 ticks of
+128 processor cycles a pass, **1 048 576 cycles a wait — a second of
+the part's time** — and on the console, at two `aclk_en` a cycle and
+one `aclk_en` in 2²⁴ / 399 955 clocks, **88.0 million clocks**. The
+previous run gave each ROM 150 million, which holds the upload, the
+first test and one wait: the one `PASS` it saw each time was all the
+budget allowed, not a fault.
+
+Measured: the ROM's loop, byte for byte, on `snes_apu` takes
+**1 048 563 cycles** — thirteen short of 1 048 576 by the free-running
+divider's phase (`the_test_roms_millisecond_wait_takes_a_second` in
+`tests/ip_snes_apu.rs`, ignored; the gate runs the same loop with four
+passes). And `SPC700INC`'s whole sound program on the module reports
+its fourteen tests one after another, port 0 going `$01` to `$0E` with
+bit 7 never set, **1 048 568 to 1 048 600 processor cycles apart** —
+the wait, and the next test's few dozen cycles — in 56.0 million
+clocks at four a cycle (`lemon_spc700_programs_count_every_test_on_the_sound_module`;
+1 303 s on a machine at a load of several hundred). *Run again on
+4 December 2026 for all seven ROMs*, after a rebase onto `master`: all
+162 tests of the seven programs reported passed, in order, each report
+**1 048 560 to 1 048 600 processor cycles** after the last (4 488 s for
+the seven, at a load of about 45); and the ignored wait test measured
+1 048 563 cycles again. So **the timer is not at fault**: it gives what the rules say, and the
+ROM's program, written by somebody else for a console, runs to its end
+on it. What that does not show: that the *rules* are a console's —
+this ROM would pass a timer up to a few percent fast or slow, and it
+reads only bit 0 of one timer's output — so the timers still have no
+measurement of their own (§6.7).
+
+On the console the whole ROM needs about 150 + 13 × 88 = 1 300 million
+clocks, which at the simulator's 22 000 clocks a second here (`CPUMSC`
+took 442 s for 9.8 million) is sixteen hours; it has not been run that
+far. `lemon_cputest_roms_mark_every_result_pass` now gives an SPC700
+ROM 150 million clocks and 88 million more for each wait in its sound
+program's source, so a run made is a run that fits.
 
 ## 7. The order to build in
 
