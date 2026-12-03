@@ -805,7 +805,11 @@ says so.
 
 **And with the RDP's third stage as well** (2026-12-04): 8 797 640
 clocks again, in 33 minutes, beside a long simulation on a loaded
-machine.
+machine. **And with its fourth and fifth, and the PI's held write**
+(the same day): 8 798 440 clocks, in 29 minutes. The 800 more are, by
+inference and not by trace, the program's print waiting on I/O busy,
+which now lasts `n64_pi`'s 128 clocks after each word written to
+IS-Viewer.
 
 **Its history, since an earlier state of this page said it had last
 failed.** It first passed at 8 786 042 clocks on an older console. The
