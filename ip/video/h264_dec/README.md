@@ -609,6 +609,7 @@ rebased since, so the same sources have other hashes on `master`.
 | `1aa01b34` | an Exp-Golomb read in three phases | 10.96 ns (*quoted*, the message of `8522d4ca`) | not run | the macroblock kind into `sub_mb_type`'s range check |
 | **`8522d4ca`**, 4 December | `sub_mb_type`'s range as two orderings | **9.94 ns**, 279 endpoints over 9.0, **none over 10** | **10.14 ns**, 613 over 9.0, **4 over 10** | `h264_mvpred`: `p_direct` (seed 1) or `p_part` (seed 2) into `na` to `nd` and `cz_acc` |
 | the commit after it, 4 December | `h264_mvpred`'s partition geometry a register | **10.08 ns**, 437 over 9.0, 1 over 10 | **10.16 ns**, 957 over 9.0, 4 over 10 | the parser's bit window into `h264_cavlc`'s latched decode (`d_tz`, `d_signs`, `d_ctv`); one `h264_residual` path into a multiplier |
+| that and one more, 4 December, **reverted** | `h264_cavlc`'s trailing-ones signs from the latched token length | 11.02 ns, 774 over 9.0, 61 over 10 | 10.79 ns, 666 over 9.0, 55 over 10 | the token queue's valid into the bit reader's window; `h264_tokin`'s state into its mask; the harness's reset |
 
 The two builds of `8522d4ca` were made on 4 December 2026 with a binary
 of `origin/master` at `5e2e9972` (the branch rebased onto it, nothing of
@@ -621,6 +622,17 @@ over 17 286 tiles at seed 1, 3 298 194 over 17 565 at seed 2 — with none
 unexplained, no tile without a segbits file and no frame with a wrong
 ECC, and the interconnect arcs those bits select are exactly the ones
 the router chose** and the block RAM ties added.
+
+**The ignored multi-stream tests, run on the same sources** (they were
+running when the work stopped on 3 December, with no result):
+`dec_decodes_every_baseline_stream`, 29 streams, 183 frames, every one
+matching ffmpeg's; `dec_decodes_every_weighted_stream`, 8 streams, 40
+frames, every one matching. Both again on 4 December with
+`h264_mvpred`'s change and the reverted `h264_cavlc` one in: the same.
+`tests/ip_h264_parse.rs`'s `h264_parse_matches_the_model_on_whole_streams`
+(the streams of `testdata/ip/h264/` against the model run there and
+then; it reported on 61 of the 67 files) passed with the `h264_cavlc` change
+in and again without it.
 
 Their endpoints over 9.0 ns, by the block a path starts in and the block
 it ends in (the latest, and how many):
@@ -667,6 +679,26 @@ So **the decoder routes at about 10.1 ns on both seeds, whichever of
 these two netlists**: 99 MHz, not 100, with the last tenth spread over
 the parser's table lookups and one transform path rather than in one
 place.
+
+**The next change was tried and is not in.** `h264_cavlc` took the three
+signs after coeff_token from the token's length and the window as
+latched, instead of shifting the window by the table's length in the
+cycle it decodes it (no cycle added; `tests/ip_h264_parse.rs`, the whole
+`tests/ip_h264_dec.rs` and both of its ignored multi-stream tests
+passed with it). It did what it was for — `h264_cavlc`'s latest endpoint
+at seed 2 was 9.48 ns — and **the whole routed later at both seeds,
+11.02 and 10.79 ns**, on paths it does not touch: the token queue's
+valid (`parse_out.v1`) into the bit reader's window, 14 endpoints over
+10 at seed 1; `h264_tokin`'s state into its mask, 46; the harness's
+reset into `h264_intra`, 37 at seed 2. The placement each build kept
+was estimated later too (22.16 and 20.46 ns, where the build before kept
+20.48 and 18.23), so the placer did worse, not only the router. Two seeds of each
+netlist cannot say whether 23 flip-flops more and a shift moved made the
+placement harder or the placer was unlucky twice; it was reverted
+rather than kept on the strength of the one path it removed. Both
+builds routed every signal (87 946) and decoded back whole, 3 299 788
+and 3 259 450 set bits with none unexplained, the arcs the router's;
+3 972 and 5 255 s.
 
 **The late endpoints of the 12.60 ns build, by block and by interface between blocks.** Every
 endpoint over the 9.0 asked, 1 768 of them, by the block its path starts
@@ -768,20 +800,25 @@ budget") and are worse at any lower clock. **The pin-compatible
 XC7A200T is not in the fabric database**, so nothing here says what
 twice the room would do.
 
-**75 against 83.33 MHz, on 4 December's builds** (the seed table): the
-latest of the four is 10.16 ns, the earliest 9.94. The clock is the
-owner's to choose; these are the numbers for it.
+**75 against 83.33 MHz, on 4 December's builds** (the seed table): of
+the four builds of the two netlists kept, the latest is 10.16 ns and the
+earliest 9.94; the reverted netlist's two were 10.79 and 11.02, which is
+how far one seed can move it. The clock is the owner's to choose; these
+are the numbers for it, taking the worst of all six builds as well.
 
 | | 83.33 MHz (12.00 ns) | 75 MHz (13.33 ns) |
 |---|---|---|
-| room over the latest routed path, 10.16 ns | 1.84 ns, 15 % of the period | 3.17 ns, 24 % |
+| room over the latest routed path kept, 10.16 ns | 1.84 ns, 15 % of the period | 3.17 ns, 24 % |
+| room over the latest of all six, 11.02 ns | 0.98 ns, 8 % | 2.31 ns, 17 % |
 | cycles a macroblock at 720x1280@30 | 771 | 694 |
 | over the 638 measured | 133 cycles, 21 % | 56 cycles, 9 % |
 
-The 629 and 638 were measured again on 4 December 2026 on the sources
-with the last two RTL changes in (`dec_decodes_the_full_height_and_the_full_width`:
-`tall_32x1280` 201 571 cycles for 320 macroblocks, `wide_720x32` 172 368
-for 270, both matching ffmpeg): neither change added a cycle. What both
+The 629 and 638 were measured again on 4 December 2026 with
+`h264_mvpred`'s change and the reverted `h264_cavlc` one in
+(`dec_decodes_the_full_height_and_the_full_width`: `tall_32x1280`
+201 571 cycles for 320 macroblocks, `wide_720x32` 172 368 for 270, both
+matching ffmpeg): neither added a cycle; both are the figures measured
+before them. What both
 columns share and neither covers is what the paragraph above lists —
 refresh and the display's share of the memory, CABAC at its worst
 bit rate, bi-prediction's fetches. The timing column is the flow's
