@@ -520,16 +520,18 @@ part's.
 |---|---|---|---|
 | the commit this started from (`aa2be0aa`) | **9.70 ns**, 22 endpoints over 9.0 | not run | `uev` from `stype_q` through `h264_cabac`'s `val`; the context memory's write data; its address from `mbx_q` |
 | three registers in `h264_cabac` (below) | **9.48 ns**, 22 over | **10.08 ns**, 172 over | `win_q` from `h264_cabac`'s `cnt_q` (the byte it takes); `sev` and `d_signs` from `win_q` |
-| and the bit reader's byte path | **9.92 ns**, 156 over | **9.51 ns**, 20 over | `d_signs`, `sev`, `uev` from `win_q`; `tok_q` from `h264_cabac`'s `v_q`; `st_q`'s enable from `kind_q` |
+| and the bit reader's byte path, **tried and not kept** | **9.92 ns**, 156 over | **9.51 ns**, 20 over | `d_signs`, `sev`, `uev` from `win_q`; `tok_q` from `h264_cabac`'s `v_q`; `st_q`'s enable from `kind_q` |
 
-In all five builds every signal with a reader routed (18 386 to 18 854),
+In all five builds every signal with a reader routed (18 386, 18 403 and
+18 854 by row),
 **every set bit decoded back with none unexplained and no tile without a
 segbits file** (760 967; 757 721 and 760 769; 832 655 and 783 293),
 **and the interconnect arcs those bits select were exactly the ones the
 router chose** and the block RAM ties added.
 
-What was changed, each a path that crossed between the parser and
-`h264_cabac`, and none of it a cycle a symbol:
+What was changed and kept (the second row), each a path that crossed
+between the parser and `h264_cabac`, none of it a cycle a symbol, and
+ten lookup tables in all (11 976 for 11 966, the parser mapped alone):
 
 - **An Intra_16x16 mb_type** was four additions from the slice type to
   the parser's register of the value; all but its last bin is summed a
@@ -542,17 +544,26 @@ What was changed, each a path that crossed between the parser and
 - **mbAddrA and mbAddrB available** were the parser's comparisons of its
   position in front of every context increment that asks a neighbour;
   they are registered as the macroblock begins.
-- **The byte `h264_cabac` takes** went through `consume`, the read
-  pointer's sum and the 64-bit rotator. It has an input of its own on
-  the bit reader, which chooses the window one byte on — four bytes of
-  the ring, no rotator, because the reader is at a byte's first bit
-  whenever CABAC takes one — at the last table.
+
+**Tried and taken out again** (the third row; commit `11a963d3` and its
+revert): the byte `h264_cabac` takes goes through `consume`, the read
+pointer's sum and the 64-bit rotator, and was given an input of its own
+on the bit reader, which chose the window one byte on — four bytes of
+the ring, no rotator, because the reader is at a byte's first bit
+whenever CABAC takes one — at the last table. It did what it was for:
+`win_q` from `cnt_q`, 10.08 ns and latest at seed 2, is not among the
+late paths of either build with it. **It also cost 418 lookup tables**
+(12 394 for 11 976), on a part where the decoder's size is itself what
+hurts routing, and the totals with it, 9.92 and 9.51, are not better
+than those without, 9.48 and 10.08. So it is not in. The tokens were
+the same with it, on the gate's dumps and on the 60 streams of
+`h264_parse_matches_the_model_on_whole_streams` that are in scope.
 
 **What that table does and does not show.** Each change removed the path
 it was aimed at from the late list: the first row's three are gone from
 the second, the second's `win_q` from `cnt_q` is gone from the third.
 **The total did not follow**: 9.70, then 9.48 and 10.08, then 9.92 and
-9.51. What is left is the wall this section has described since round
+9.51. As committed the parser is the second row. What is left is the wall this section has described since round
 8: a dozen paths of nine to eleven lookup tables from the window
 register (`win_q` to the leading-zero count to the selected field to
 `sev`; `win_q` through the CAVLC decode to `d_signs`) and from the state
