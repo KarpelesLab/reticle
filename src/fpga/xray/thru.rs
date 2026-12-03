@@ -267,7 +267,7 @@ fn leaves_room(init: u64, o5: bool, connected: [bool; 6]) -> bool {
 }
 
 /// Per instance, whether a lookup table leaves its lower half to a way
-/// through it ([`RouteThroughs::room`]): see [`leaves_room`]. Its `O6` then
+/// through it ([`RouteThroughs::room`]): see `leaves_room`. Its `O6` then
 /// reads the upper half with `A6` unrouted, the lower is free for one input
 /// that carries nothing, and Vivado puts a way there (`lut4x4`, `lut2x4`).
 #[must_use]
