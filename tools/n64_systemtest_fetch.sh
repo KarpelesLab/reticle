@@ -83,14 +83,17 @@ fi
 echo "building the ROM. The first run installs the toolchain"
 echo "nightly-2022-07-10 into your rustup; interrupt now if that is not wanted."
 # `cargo run` in that checkout builds the ELF and hands it to nust64, which
-# writes the .z64 next to it. Reticle's own build settings must not leak in.
+# writes the .z64 next to it. Reticle's own build settings must not leak in,
+# and neither may a user's `build.target-dir` in ~/.cargo/config.toml: with
+# one set, cargo writes the ROM there and the copy below finds nothing. The
+# target directory is therefore named, not merely unset.
 (
     cd "$dest"
     # That toolchain's cargo reads the crates.io index with its built-in
     # git, which obeys a user's `url.….insteadOf` rewrites and then cannot
     # authenticate; the git program with no global configuration fetches it
     # over plain https.
-    env -u RUSTFLAGS -u CARGO_TARGET_DIR -u RUSTUP_TOOLCHAIN \
+    env -u RUSTFLAGS -u RUSTUP_TOOLCHAIN CARGO_TARGET_DIR="$dest/target" \
         CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_GLOBAL=/dev/null \
         PATH="$root/tools/bin:$PATH" cargo run --release
 )
