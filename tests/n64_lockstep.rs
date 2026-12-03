@@ -118,6 +118,10 @@ struct Outcome {
     agreed: usize,
     /// Each distinct patch and how often it was applied.
     patches: BTreeMap<Patch, u64>,
+    /// Each distinct patch's first values: the executor's, and the RTL's
+    /// it was given. A patch that is not time shows here as a value of
+    /// the machine's, not of the clock's.
+    first: BTreeMap<Patch, (u64, u64)>,
     /// The first event that could not be reconciled, as text.
     divergence: Option<String>,
 }
@@ -127,6 +131,7 @@ fn lockstep(m: &mut Machine, rtl: &[Step]) -> Outcome {
     let mut out = Outcome {
         agreed: 0,
         patches: BTreeMap::new(),
+        first: BTreeMap::new(),
         divergence: None,
     };
     for (i, want) in rtl.iter().enumerate() {
@@ -164,7 +169,9 @@ fn lockstep(m: &mut Machine, rtl: &[Step]) -> Outcome {
             } else {
                 0
             };
-            *out.patches.entry(Patch { pc, insn, addr }).or_insert(0) += 1;
+            let patch = Patch { pc, insn, addr };
+            *out.patches.entry(patch).or_insert(0) += 1;
+            out.first.entry(patch).or_insert((got.value, want.value));
             out.agreed += 1;
             continue;
         }
@@ -697,6 +704,7 @@ fn n64_systemtest_boots_in_lockstep() {
     let mut out = Outcome {
         agreed: 0,
         patches: BTreeMap::new(),
+        first: BTreeMap::new(),
         divergence: None,
     };
     let mut retired = 0;
@@ -720,6 +728,9 @@ fn n64_systemtest_boots_in_lockstep() {
         out.agreed += part.agreed;
         for (patch, times) in part.patches {
             *out.patches.entry(patch).or_insert(0) += times;
+        }
+        for (patch, values) in part.first {
+            out.first.entry(patch).or_insert(values);
         }
         eprintln!(
             "{done} clocks after the stub, {:.0} s: {} of {} events agree, {} value(s) given; {}",
@@ -769,9 +780,10 @@ fn n64_systemtest_boots_in_lockstep() {
     );
     println!("the RTL's text: {:?}", console.text());
     for (patch, times) in &out.patches {
+        let (ours, theirs) = out.first[patch];
         println!(
             "  given the RTL's value {times} time(s): pc {:#x}, instruction {:#010x}, \
-             reading {:#010x}",
+             reading {:#010x}; the first time the executor had {ours:#x} and the RTL {theirs:#x}",
             patch.pc, patch.insn, patch.addr
         );
     }
