@@ -215,9 +215,9 @@ it queues and reads it one controller, and fills a rectangle through
 the first stage of the RDP. There is
 no filter on the picture, and no game, ever. On the XC7A100T-FGG484
 that console, with the RSP of [`ip/cpu/n64_rsp`](../ip/cpu/n64_rsp),
-the processor's caches and `n64_rdp` in it, is 33 253 LUT6 and 9 191
-flip-flops, 52% of the part's tables; and routes at 15.32 and
-14.83 ns of the 16 its clock allows on two seeds. What qualifies that is in its README,
+the processor's caches and `n64_rdp` in it, is 33 517 LUT6 and 9 311
+flip-flops, 53% of the part's tables; and routes at 14.57 and
+14.74 ns of the 16 its clock allows on two seeds. What qualifies that is in its README,
 and none of the six new packages is in the footprint table below;
 their numbers are in `examples/n64/README.md`. Each has a README that
 says, behaviour by behaviour, which sentence of the n64brew wiki it is

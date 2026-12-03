@@ -664,6 +664,11 @@ fn systemtest_rom() -> Option<Vec<u8>> {
 /// The ROM's own boot code on both machines. `RETICLE_N64_LOCKSTEP_CLOCKS`
 /// is how many clocks of RTL to give it after the stub; the default,
 /// 300 000, is a minute or two.
+///
+/// The two are compared as the run goes, a million clocks at a time, and
+/// each million says on standard error where it got to: a run of hours
+/// that is stopped has still compared everything up to its last line,
+/// and one that diverges stops there instead of simulating on.
 #[test]
 #[ignore = "needs the fetched ROM, and minutes of simulation"]
 fn n64_systemtest_boots_in_lockstep() {
@@ -687,23 +692,56 @@ fn n64_systemtest_boots_in_lockstep() {
         c.last.is_some_and(|s| s.pc == start)
     });
     let stub_clocks = console.cycle;
+    let mut m = Machine::new(&rom);
+    m.boot_ipl3();
+    let mut out = Outcome {
+        agreed: 0,
+        patches: BTreeMap::new(),
+        divergence: None,
+    };
+    let mut retired = 0;
+    let mut ran = 0;
     let began = std::time::Instant::now();
-    for _ in 0..clocks {
+    for done in 1..=clocks {
         console.clock();
+        ran = done;
+        if done % 1_000_000 != 0 && done != clocks {
+            continue;
+        }
+        // The events since the last look; the first time, from the
+        // stub's jump on.
+        let trace = console.trace.replace(Vec::new()).expect("a trace");
+        let rtl = if retired == 0 {
+            after_stub(&trace, start)
+        } else {
+            &trace[..]
+        };
+        let part = lockstep(&mut m, rtl);
+        out.agreed += part.agreed;
+        for (patch, times) in part.patches {
+            *out.patches.entry(patch).or_insert(0) += times;
+        }
+        eprintln!(
+            "{done} clocks after the stub, {:.0} s: {} of {} events agree, {} value(s) given; {}",
+            began.elapsed().as_secs_f64(),
+            out.agreed,
+            retired + rtl.len(),
+            out.patches.values().sum::<u64>(),
+            console.status()
+        );
+        if let Some(d) = part.divergence {
+            out.divergence = Some(format!("{retired} events before this: {d}"));
+            retired += rtl.len();
+            break;
+        }
+        retired += rtl.len();
     }
     let took = began.elapsed().as_secs_f64();
     console.check_sdram();
-    let trace = console.trace.take().expect("a trace");
-    let rtl = after_stub(&trace, start);
-
-    let mut m = Machine::new(&rom);
-    m.boot_ipl3();
-    let out = lockstep(&mut m, rtl);
     println!(
-        "{stub_clocks} clocks of stub, then {clocks} clocks in {took:.0} s: the RTL retired {} \
-         events of the ROM's boot code, of which {} agreed with the executor; the executor \
-         has taken {} steps",
-        rtl.len(),
+        "{stub_clocks} clocks of stub, then {ran} clocks in {took:.0} s: the RTL retired \
+         {retired} events of the ROM's boot code, of which {} agreed with the executor; the \
+         executor has taken {} steps",
         out.agreed,
         m.steps()
     );
@@ -729,6 +767,7 @@ fn n64_systemtest_boots_in_lockstep() {
         m.text(),
         m.cpu.pc
     );
+    println!("the RTL's text: {:?}", console.text());
     for (patch, times) in &out.patches {
         println!(
             "  given the RTL's value {times} time(s): pc {:#x}, instruction {:#010x}, \

@@ -461,7 +461,38 @@ as first built, this paragraph said the console did not fit.)
 ## Timing
 
 **The console as it now is meets its clock, on two seeds of two:
-15.32 ns and 14.83 ns of 16.** That is the console with the processor's
+14.57 ns and 14.74 ns of 16.** That is the console of 33 517 LUT6: with
+RDRAM's ninth bits stored, MI's repeat mode, the processor answered in
+SP memory during a DMA, and the VI's row length worked out over three
+clocks. By the flow as it is on `master`, which grows and legalises its
+own region (it loaded 24,26 to 147,206 by itself); the command further
+down with the RDP's sources added, without `--param CACHE=0`,
+`--region` or `--max-pips`, at `--place-effort 1`, 17 and 25 minutes,
+5.7 GB at most:
+
+| seed | routed estimate | signals routed | bits set, unexplained | arcs |
+|---|---|---|---|---|
+| 1 | **14.57 ns** | 52 387 of 52 387 | 2 197 287, 0 | exactly the router's and the block RAM ties |
+| 2 | **14.74 ns** | 52 387 of 52 387 | 2 256 239, 0 | the same |
+
+No endpoint is late on either, and none is over 15 ns. **The latest
+group is the processor's FPU**, two bits of its `mag` register (52 and
+53) at 14.57 and 14.74 ns, and nothing else is over 14: the next is the
+processor's `pc` at 13.22 on seed 1 and the RSP's vector registers at
+13.00 on seed 2. 23 endpoints are over 13 ns on seed 1 and 2 on seed 2.
+By block, latest first on seed 1 and seed 2: the processor 14.57 and
+14.74, the RDP 12.99 and 11.27, the RSP 12.82 and 13.00, the VI 12.05
+and 11.72, the AI 11.81 and 11.88, the PI 11.61 and 10.67, the SI 11.48
+and 11.58, the MI 11.16 and 11.40, `n64_rdram` with its ninth bits
+10.07 and 10.06. **`vi.left`, which was the console's latest group, is
+9.80 and 10.19 ns**; the VI's latest is now its row stepping's enables.
+The path into the FPU's `mag` was not traced here. Two seeds at a tenth
+of the default effort are two samples: the 0.75 ns between this and the
+table below is the VI's path gone from the top, and the rest of the
+difference between any two rows of either table is placement.
+
+**What it was before those four changes: 15.32 ns and 14.83 ns.** That
+is the console with the processor's
 FPU, caches and timing pass, `n64_rsp` after its own timing pass (its
 register port registered both ways), and the first two stages of
 `n64_rdp`: 33 253 LUT6. By a build of the flow that grows and legalises
@@ -475,16 +506,21 @@ without `--param CACHE=0` and without `--region` or `--max-pips`, and
 | 1 | **15.32 ns** | 51 766 of 51 766 | 2 190 467, 0 | exactly the router's and the block RAM ties |
 | 2 | **14.83 ns** | 51 766 of 51 766 | 2 173 611, 0 | the same |
 
-No endpoint is late on either. **The latest group is now the VI's**:
+No endpoint was late on either. **The latest group then was the VI's**:
 the twelve bits of `vi.left`, its count of words still to read, at
 15.32 and 14.83 ns; then two endpoints of the processor's FPU at 14.55
 and 14.73; and on seed 1 four of the RSP's vector registers at 13.76.
-63 endpoints are over 13 ns on seed 1 and 28 on seed 2. The path into
-`vi.left` was not traced; it is this branch's block and the next thing
-to shorten. The path from the processor through the RSP's rotator, in
-the table below, is gone from the list: the RSP's port is registered.
-This is before RDRAM's ninth bits are stored and before MI's repeat
-mode, both of which add logic on the processor's way into RDRAM.
+63 endpoints were over 13 ns on seed 1 and 28 on seed 2. The path into
+`vi.left` had not been traced when this was written. **It has been
+since**, with the VI alone behind a harness of its own: the whole of a
+row's length — two subtractions, a multiply in a DSP48E1, two
+additions and a limit — in one clock; `ip/video/n64_vi/README.md`,
+"Resources", has it pin by pin and what registering it cost. The path
+from the processor through the RSP's rotator, in the table below, is
+gone from the list: the RSP's port is registered. This paragraph ended
+by saying the ninth bits and MI's repeat mode were still to come and
+would add logic on the processor's way into RDRAM; they have, and the
+table above is with them.
 
 **What it was with the caches and before those timing passes: 16.35 ns
 of 16, late.** Twelve endpoints were late, all of them the write data
