@@ -460,11 +460,14 @@ as first built, this paragraph said the console did not fit.)
 
 ## Timing
 
-**The console as it now is meets its clock, on two seeds of two:
-14.57 ns and 14.74 ns of 16.** That is the console of 33 517 LUT6: with
-RDRAM's ninth bits stored, MI's repeat mode, the processor answered in
-SP memory during a DMA, and the VI's row length worked out over three
-clocks. By the flow as it is on `master`, which grows and legalises its
+**The console with the RDP's first two stages meets its clock, on two
+seeds of two: 14.57 ns and 14.74 ns of 16.** That is the console of
+33 517 LUT6: with RDRAM's ninth bits stored, MI's repeat mode, the
+processor answered in SP memory during a DMA, and the VI's row length
+worked out over three clocks, and without the RDP's third, fourth and
+fifth stages: the console as the table above has it has not been
+placed and routed. By the flow as it is on `master`, which grows and
+legalises its
 own region (it loaded 24,26 to 147,206 by itself); the command further
 down with the RDP's sources added, without `--param CACHE=0`,
 `--region` or `--max-pips`, at `--place-effort 1`, 17 and 25 minutes,
