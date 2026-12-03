@@ -555,7 +555,13 @@ routed none of 40 339 signals: "the router gave up: no path exists from
 the driver of `dut.deblock.filter_a.mid[21]` to
 `dut.deblock.s2_mid$ff$ff21.D[0]`: the architecture has no wire joining
 them". A cell on a site with no wire to its reader is a placement the
-flow should not make; seed 3 was built in its place. (The first build of
+flow should not make; seed 3 was built in its place. **Made again the
+same day with the flow of branch `stack` at `e0516adb`, the same
+sources and seed: the same failure, word for word** — 34 633 cells
+placed, 0 of 40 339 signals routed, the same driver and the same
+flip-flop's `D`, after 560 s. The sources are this package's as
+committed (they have not changed since `51fb82da`), the command is the
+one above with `--place-seed 2`, and seeds 1 and 3 of it route. (The first build of
 round 1, not in the table, failed another way at seed 1: two nodes still
 oversubscribed after 100 routing passes, one of them a constant's.)
 
