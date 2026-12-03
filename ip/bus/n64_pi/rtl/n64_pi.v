@@ -103,8 +103,9 @@
 module n64_pi #(
     // Clocks a written word stays readable after its bus writes are
     // done, chosen: n64-systemtest finds it there after a loop of 10
-    // and gone after one of 110 (`cart_memory/write.rs`).
-    parameter IO_HOLD = 128
+    // and gone after one of 110 (`cart_memory/write.rs`), which on
+    // examples/n64 are some 100 and 700 clocks.
+    parameter IO_HOLD = 256
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -204,7 +205,7 @@ module n64_pi #(
     reg        io_ack;
     reg [31:0] io_latch;      // the word being written
     reg        io_wdone;      // its bus writes are done
-    reg [7:0]  io_hold;       // clocks it stays readable after that
+    reg [8:0]  io_hold;       // clocks it stays readable after that
     reg [31:0] io_word;       // the word read
     reg [31:2] io_a;
     reg        io_o;          // the read in progress was asked for two bytes on
@@ -345,7 +346,7 @@ module n64_pi #(
             io_ack    <= 1'b0;
             io_latch  <= 32'd0;
             io_wdone  <= 1'b0;
-            io_hold   <= 8'd0;
+            io_hold   <= 9'd0;
             io_word   <= 32'd0;
             io_a      <= 30'd0;
             io_o      <= 1'b0;
@@ -416,10 +417,10 @@ module n64_pi #(
             // returns the word written and ends I/O busy.
             // ----------------------------------------------------------
             if (io_busy && io_wdone) begin
-                if (io_hold <= 8'd1)
+                if (io_hold <= 9'd1)
                     io_busy <= 1'b0;
                 else
-                    io_hold <= io_hold - 8'd1;
+                    io_hold <= io_hold - 9'd1;
             end
             if (io_go && io_busy) begin
                 if (io_we) begin
@@ -477,7 +478,7 @@ module n64_pi #(
                 S_IOW1: begin
                     if (cart_ready) begin
                         io_wdone <= 1'b1;
-                        io_hold  <= IO_HOLD[7:0];
+                        io_hold  <= IO_HOLD[8:0];
                         if (IO_HOLD == 0)
                             io_busy <= 1'b0;
                         cart    <= {io_a, 1'b0} + 31'd2;

@@ -643,6 +643,124 @@ data:
     assert_eq!(console.get(irq), 0, "Int0 is still raised");
 }
 
+/// n64-systemtest's "cart-writing: Temp value decay" as a program: a
+/// store of each size to the cartridge, a loop of 0, 10 or 110, and a
+/// load of the same word — the ROM's own instructions, run twice, the
+/// first time out of RDRAM and the second out of the caches. The ROM
+/// expects the stored value back after 0 and 10 and the cartridge's
+/// own word after 110, every time (`cart_memory/write.rs`). The clocks
+/// from the store to the load are printed: they are what `n64_pi`'s
+/// `IO_HOLD` has to fall between.
+#[test]
+fn a_word_written_to_the_cartridge_is_read_back_until_it_decays() {
+    if !example() {
+        return;
+    }
+    const STORES: [&str; 3] = ["sw", "sh", "sb"];
+    const LOOPS: [u32; 3] = [0, 10, 110];
+    let mut blocks = String::new();
+    for store in STORES {
+        for n in LOOPS {
+            blocks.push_str(&format!(
+                "
+        li    a2, 0xBADC0FFE
+s_{store}_{n}: {store}    a2, 0(t0)
+        ori   a3, zero, {n}
+l_{store}_{n}: addiu a3, a3, -1
+        bgtz  a3, l_{store}_{n}
+        nop
+r_{store}_{n}: lw    v1, 0(t0)
+"
+            ));
+        }
+    }
+    let body = format!(
+        "
+        .equ  ROM_K1, 0xB0001000 - {ENTRY:#x}
+main:   la    t0, data
+        li    t1, ROM_K1
+        addu  t0, t0, t1
+        li    s1, 2
+again:
+{blocks}
+        addiu s1, s1, -1
+        bgtz  s1, again
+        nop
+        la    a0, msg
+        li    a1, 4
+        jal   print
+        nop
+done:   b     done
+        nop
+msg:    .ascii \"done\"
+data:   .word 0x01234567
+"
+    );
+    let program = program(&body, &[]);
+    let rom = rom_image(ENTRY, &program);
+    let stub = boot_stub(u32::try_from(program.words.len() * 4).expect("small"));
+    let mut console = Console::new(design8(), sdram(), &stub, &rom, Setup::default());
+    let pc = |label: String| u64::from(program.symbol(&label)) | 0xFFFF_FFFF_0000_0000;
+    // Each store and load retired, by its label: the clock and the value.
+    let mut seen: std::collections::BTreeMap<u64, Vec<(u64, u64)>> =
+        std::collections::BTreeMap::new();
+    let mut wanted = Vec::new();
+    for store in STORES {
+        for n in LOOPS {
+            wanted.push(pc(format!("s_{store}_{n}")));
+            wanted.push(pc(format!("r_{store}_{n}")));
+        }
+    }
+    let mut steps = console.steps;
+    for _ in 0..400_000 {
+        console.clock();
+        if console.steps != steps {
+            steps = console.steps;
+            let last = console.last.expect("a step");
+            if wanted.contains(&last.pc) {
+                seen.entry(last.pc)
+                    .or_default()
+                    .push((console.cycle, last.value));
+            }
+        }
+        if console.text.len() >= 4 {
+            break;
+        }
+    }
+    assert_eq!(console.text(), "done");
+    assert_eq!(console.traps, 0, "an exception was taken");
+    let mut wrong = Vec::new();
+    for store in STORES {
+        for n in LOOPS {
+            let stores = &seen[&pc(format!("s_{store}_{n}"))];
+            let loads = &seen[&pc(format!("r_{store}_{n}"))];
+            assert_eq!(
+                (stores.len(), loads.len()),
+                (2, 2),
+                "{store}, {n}: run twice"
+            );
+            for (time, (s, l)) in stores.iter().zip(loads).enumerate() {
+                let clocks = l.0 - s.0;
+                let value = l.1 & 0xFFFF_FFFF;
+                let gone = value == 0x0123_4567;
+                println!(
+                    "{store} then {n:3} loops, {}: the load {clocks:4} clocks after the store \
+                     read {value:#010x}",
+                    if time == 0 {
+                        "from RDRAM "
+                    } else {
+                        "from cache"
+                    }
+                );
+                if gone != (n == 110) {
+                    wrong.push(format!("{store} then {n} loops, run {time}: {value:#010x}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "not what the ROM expects: {wrong:?}");
+}
+
 #[test]
 fn a_cic_6103_entry_point_is_adjusted() {
     if !example() {

@@ -1080,10 +1080,10 @@ fn a_written_word_stays_readable_for_a_while_and_then_goes() {
     }
     let held = pi.cycle - start;
     assert!(
-        held >= 128,
+        held >= 256,
         "I/O busy cleared {held} clocks after the write, before IO_HOLD"
     );
-    assert!(held < 200, "I/O busy lasted {held} clocks");
+    assert!(held < 330, "I/O busy lasted {held} clocks");
     let (value, _) = pi.direct(false, 0x1000_0000, 0);
     assert_eq!(value, rom_pair(0x1000_0000), "the latch outlived its time");
 
