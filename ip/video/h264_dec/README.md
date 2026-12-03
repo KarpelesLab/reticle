@@ -735,6 +735,10 @@ None of it done; the first two are the brief's own next steps.
    does not have: the measurement above — every block a nanosecond
    slower joined than alone — is the case for it.
 
+*4 December 2026:* the first was done the same night (`1aa01b34`) and is
+in the seed table; the second and third were not, and the builds since
+did not need them to come within 0.16 ns of 10.
+
 **If it is not reached: a lower logic clock, and the numbers.** The
 board's picture is 720x1280 at 30 a second, 3 600 macroblocks a picture,
 108 000 a second; the two full-dimension streams of
@@ -763,6 +767,28 @@ are at the edge of the SDRAM budget at 100 MHz already
 budget") and are worse at any lower clock. **The pin-compatible
 XC7A200T is not in the fabric database**, so nothing here says what
 twice the room would do.
+
+**75 against 83.33 MHz, on 4 December's builds** (the seed table): the
+latest of the four is 10.16 ns, the earliest 9.94. The clock is the
+owner's to choose; these are the numbers for it.
+
+| | 83.33 MHz (12.00 ns) | 75 MHz (13.33 ns) |
+|---|---|---|
+| room over the latest routed path, 10.16 ns | 1.84 ns, 15 % of the period | 3.17 ns, 24 % |
+| cycles a macroblock at 720x1280@30 | 771 | 694 |
+| over the 638 measured | 133 cycles, 21 % | 56 cycles, 9 % |
+
+The 629 and 638 were measured again on 4 December 2026 on the sources
+with the last two RTL changes in (`dec_decodes_the_full_height_and_the_full_width`:
+`tall_32x1280` 201 571 cycles for 320 macroblocks, `wide_720x32` 172 368
+for 270, both matching ffmpeg): neither change added a cycle. What both
+columns share and neither covers is what the paragraph above lists —
+refresh and the display's share of the memory, CABAC at its worst
+bit rate, bi-prediction's fetches. The timing column is the flow's
+estimate asked for 9.0 ns; a build asked for 12 or 13.33 would stop
+improving sooner (the flow stops once it meets its period) and would be
+another build, and none was made. None of this has run on a part or
+through Vivado.
 
 *What follows is the section as it stood before 3 December 2026.*
 
