@@ -441,9 +441,9 @@ pin — from this directory (the files are the twenty-two
 
 | | used | of the XC7A100T |
 |---|---|---|
-| LUT6 | 38 433 | 63 400 (61%) |
-| flip-flops | 11 143 | 126 800 |
-| CARRY4 | 1 632 | |
+| LUT6 | 38 793 | 63 400 (61%) |
+| flip-flops | 11 275 | 126 800 |
+| CARRY4 | 1 670 | |
 | DSP48E1 | 39 | 240 |
 | block RAM | 7 RAMB36E1 and 31 RAMB18E1 | 135 RAMB36 |
 
@@ -458,13 +458,15 @@ is built, the defaults. How it got there, each measured when that block went in:
 | on the processor after its timing pass | 31 896 | 8 361 |
 | and `n64_rdp`'s second stage, its pixel pipeline and shade | 33 496 | 9 006 |
 | on `n64_rsp` after its timing pass, with its XBUS port tied off | 33 253 | 9 191 |
-| with RDRAM's ninth bits stored, and the processor answered in SP memory during a DMA, on the RDP's first two stages | 33 499 | 9 258 |
-| and MI's repeat mode (RDP's first two stages) | 33 517 | 9 278 |
-| and MI's repeat mode (RDP's first two stages) | 33 517 | 9 278 |
-| and the VI's row length worked out over three clocks (RDP's first two stages) | 33 517 | 9 311 |
 | and `n64_rdp`'s third stage: TMEM, the three loads and copy mode | 34 814 | 9 609 |
 | and its fourth, texture in 1-cycle mode (measured 2026-12-04) | 37 152 | 10 549 |
 | and its fifth, 2-cycle mode, image read and the blender (measured 2026-12-04) | 38 433 | 11 143 |
+| with RDRAM's ninth bits stored, the processor answered in SP memory during a DMA, MI's repeat mode, the VI's row length over three clocks, and the PI's held write and measured DMA rules (2026-12-04) | 38 793 | 11 275 |
+
+The last row's changes were first measured on the RDP's first two
+stages, on top of the 33 253 row: the ninth bits and the answer in SP
+memory 33 499 and 9 258, MI's repeat mode 33 517 and 9 278, the VI's
+row length 33 517 and 9 311. The two lines of work met in a rebase.
 
 So the caches are 900 lookup tables here, four RAMB36 and six RAMB18;
 the first stage of the RDP 2 635 and two DSP48E1; and its second 1 600
