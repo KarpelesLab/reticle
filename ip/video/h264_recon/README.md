@@ -523,9 +523,9 @@ Target: 100 MHz. The figures are the flow's own model of Vivado's timer
 at speed grade 2, not Vivado's and not a part's: **quoted from the
 flow, measured on nothing.**
 
-**8.64 and 8.97 ns routed on seeds 1 and 3, asked for 9.0** (3 December
-2026; seed 2 of the final netlist is a placement the flow cannot route,
-below). `h264_recon` behind `testdata/ip/h264_recon_fpga.v` and the four
+**8.64, 8.76 and 8.97 ns routed on seeds 1, 2 and 3, asked for 9.0**
+(3 and 4 December 2026; seed 2 of the final netlist did not route until
+the flow was fixed, below). `h264_recon` behind `testdata/ip/h264_recon_fpga.v` and the four
 pins of `testdata/ip/h264_dec_fpga.xdc` with its clock at 9.000 ns
 instead of 10 (`testdata/ip/h264_dec_fpga_9ns.xdc`) — the flow stops improving a placement once it meets its
 period, so 9.0 was asked to see where it stops — on the flow of
@@ -547,10 +547,11 @@ a design that wants 31 600 lookup-table sites with room to route.
 | the commit this started from (`aa2be0aa`) | — | **16.04 ns**, 1 756 endpoints over 9.0 | not run | not run | `h264_intra`'s `colb`, from `s1_y` |
 | round 2 | everything in the list below down to the gather | **9.15 ns**, 6 over | **9.63 ns**, 25 over | not run | `h264_deblock`'s `ix_top`, from the descriptor ring's block RAM |
 | round 3 | a register behind that block RAM and the weights' | not run | **9.90 ns**, 72 over | not run | `h264_itrans8`'s `o*`, the column pass |
-| round 4, as committed | the column registered before it is rounded | **8.64 ns**, none over | **not routed: the flow** | **8.97 ns**, none over | nothing over 9.0, where the flow stops |
+| round 4, as committed | the column registered before it is rounded | **8.64 ns**, none over | **not routed: the flow**; **8.76 ns**, none over, with the flow fixed (4 December) | **8.97 ns**, none over | nothing over 9.0, where the flow stops |
 
-**Seed 2 of the final netlist did not build, and that is the flow's
-fault to find, not this design's.** It placed 34 633 cells and then
+**Seed 2 of the final netlist did not build, and that was the flow's
+fault, not this design's** — found and fixed on 4 December 2026, below
+this paragraph, which is left as it was written. It placed 34 633 cells and then
 routed none of 40 339 signals: "the router gave up: no path exists from
 the driver of `dut.deblock.filter_a.mid[21]` to
 `dut.deblock.s2_mid$ff$ff21.D[0]`: the architecture has no wire joining
@@ -564,6 +565,25 @@ committed (they have not changed since `51fb82da`), the command is the
 one above with `--place-seed 2`, and seeds 1 and 3 of it route. (The first build of
 round 1, not in the table, failed another way at seed 1: two nodes still
 oversubscribed after 100 routing passes, one of them a constant's.)
+
+**The fault was `XrayFabric::unread_lane_ties`**, fixed by `ba2e42e0`
+on `fix/xc7-unroutable-placement` (*fix(xray): an unread carry lane
+keeps the bypass a flip-flop of it needs*; `docs/fpga-xray.md`, "A
+flip-flop beside a carry lane nothing reads", has the account). The
+flip-flop on `DFF` read the carry's lane-`B` sum, which reaches lane `D`
+only through the bypass `DX`, and the pass that keeps the router off
+the wires Vivado's ground to an unread carry lane will hold had closed
+`DX`. *Measured here* on 4 December 2026: the command above with
+`--place-seed 2`, these sources, a binary of this branch with that
+commit picked onto it. The placement is the one that failed (kept from
+round 2, estimate 14.42 ns, wirelength 334 662); **40 339 of 40 339
+signals routed, routed estimate 8.76 ns of 9.0, no endpoint over it**,
+1 526 163 set bits decoded back over 9 219 tiles with none unexplained,
+no tile without a segbits file and no frame with a wrong ECC, and the
+arcs they select exactly the router's and the block RAM ties'. 2 862 s
+elapsed on a shared machine, 3.72 GB. The fix's own account reports the
+same build on its branch with the same figures; this is a second build,
+not a quotation of it.
 
 In every build of the table that routed, every signal with a reader
 routed (43 154 at the start, 40 339 at the end), **every set bit decoded back with none
