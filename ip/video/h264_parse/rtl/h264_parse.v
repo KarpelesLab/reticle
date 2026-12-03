@@ -300,9 +300,16 @@ module h264_parse #(
     wire [16:0] uf15 = {1'd0, win[16:1]};
     wire [16:0] uk15 = uf15 - 17'd1;
     wire [16:0] sk15 = uf15[0] ? (17'd0 - {1'b0, uf15[16:1]}) : {1'b0, uf15[16:1]};
+    // The selection is by the leading-zero count **as latched** (`lz`), a
+    // cycle after the count: an Exp-Golomb read is three phases (count,
+    // select, act), where it was two until 3 December 2026. The window
+    // has not moved in between, since only the last phase consumes.
+    // Count and selection in one cycle, from the window register through
+    // the tree of `clz32` and this multiplexer into `uev` and `sev`, was
+    // the whole decoder's longest path, 12.6 ns of 10.
     reg  [16:0] ue_sel, se_sel;
     always @* begin
-        case (lz_c[3:0])
+        case (lz[3:0])
         4'd0: begin ue_sel = uk0; se_sel = sk0; end
         4'd1: begin ue_sel = uk1; se_sel = sk1; end
         4'd2: begin ue_sel = uk2; se_sel = sk2; end
@@ -337,6 +344,7 @@ module h264_parse #(
     reg        w31_q;
     reg [2:0]  wrem_q;
     reg        ph_q;
+    reg        phb_q;       // an Exp-Golomb read's middle phase
     // A signed value fits n bits.
     function fits;
         input [31:0] v;
@@ -1217,7 +1225,8 @@ module h264_parse #(
               (ofree && (ph_q ? !(cons_cav_q && cav_hold) : (!reads && (!need_more || more_ok))));
     // The first phase of a reading state: the window is there to decode.
     wire is_cab = !resw_q && (rt == RT_CAB);
-    wire latch = reads && !ph_q && win_ok && !is_cab;
+    wire latch = reads && !ph_q && !phb_q && win_ok && !is_cab;
+    wire latch_ue = latch && !resw_q && (rt == RT_UE);
     assign cab_req      = is_cab && !ph_q;
     assign cab_mb_begin = go && (st_q == S_CB_LOOP);
     assign cab_mb_end   = lb_we && ap_cabac;
@@ -1301,6 +1310,7 @@ module h264_parse #(
             // A failure can land between a state's two phases; the next
             // state must start at its first.
             ph_q         <= 1'b0;
+            phb_q        <= 1'b0;
             resw_q       <= 1'b0;
         end
     endtask
@@ -1404,7 +1414,7 @@ module h264_parse #(
             long_n_q <= 5'd0;
             long_n1_q <= 6'd0;
             lz <= 6'd0; ue_long <= 1'b0; uev <= 32'd0;
-            sev <= 32'd0; uval <= 32'd0; w31_q <= 1'b0; wrem_q <= 3'd0; ph_q <= 1'b0;
+            sev <= 32'd0; uval <= 32'd0; w31_q <= 1'b0; wrem_q <= 3'd0; ph_q <= 1'b0; phb_q <= 1'b0;
             want_q <= 6'd0; cons_cav_q <= 1'b0; resw_q <= 1'b0; mpred_q <= 4'd2;
             long_p1_q <= 32'd0;
             rq_nc <= 5'd0; rq_dc <= 1'b0; rq_kind <= 2'd0; rq_cat <= 4'd0; rq_blk <= 4'd0;
@@ -1469,11 +1479,18 @@ module h264_parse #(
             scl_we <= 1'b0;
             if (go && rt == RT_UE && !ue_long)
                 long_ok_q <= 1'b0;
+            // The middle phase of an Exp-Golomb read: the value, selected
+            // by the count latched a cycle ago. (Before the latch below,
+            // and before `fail`, so that either has the last word.)
+            if (phb_q) begin
+                uev   <= uev_c;
+                sev   <= sev_c;
+                phb_q <= 1'b0;
+                ph_q  <= 1'b1;
+            end
             if (latch) begin
                 lz      <= lz_c;
                 ue_long <= ue_long_c;
-                uev     <= uev_c;
-                sev     <= sev_c;
                 uval    <= uval_c;
                 w31_q   <= win[31];
                 // The neighbours' modes are settled by the first phase: the
@@ -1482,7 +1499,8 @@ module h264_parse #(
                 want_q  <= want_c;
                 cons_cav_q <= (st_q == S_RESW);
                 wrem_q  <= win[30:28];
-                ph_q    <= 1'b1;
+                if (latch_ue) phb_q <= 1'b1;
+                else          ph_q  <= 1'b1;
             end
             // A CABAC element arrives the way a latch of the window does.
             if (cab_done) begin
