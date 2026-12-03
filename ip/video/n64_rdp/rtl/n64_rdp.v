@@ -116,6 +116,12 @@ module n64_rdp_comb #(
     input  wire [7:0] shade,
     input  wire [7:0] tex,
     input  wire [7:0] tex_a,
+    input  wire [7:0] tex1,
+    input  wire [7:0] tex1_a,
+    // The cycle before's result, this channel's and alpha's: nine bits
+    // signed, or nothing in a first cycle.
+    input  wire [9:0] comb,
+    input  wire [9:0] comb_al,
     input  wire [7:0] key_c,
     input  wire [7:0] key_s,
     input  wire [7:0] prim_a,
@@ -137,7 +143,9 @@ module n64_rdp_comb #(
         in_d = 10'd0;
         if (ALPHA != 0) begin
             case (sel_a[2:0])
+                3'd0: in_a = comb;
                 3'd1: in_a = {2'd0, tex_a};
+                3'd2: in_a = {2'd0, tex1_a};
                 3'd3: in_a = {2'd0, prim};
                 3'd4: in_a = {2'd0, shade};
                 3'd5: in_a = {2'd0, env};
@@ -145,7 +153,9 @@ module n64_rdp_comb #(
                 default: in_a = 10'd0;
             endcase
             case (sel_b[2:0])
+                3'd0: in_b = comb;
                 3'd1: in_b = {2'd0, tex_a};
+                3'd2: in_b = {2'd0, tex1_a};
                 3'd3: in_b = {2'd0, prim};
                 3'd4: in_b = {2'd0, shade};
                 3'd5: in_b = {2'd0, env};
@@ -154,6 +164,7 @@ module n64_rdp_comb #(
             endcase
             case (sel_c[2:0])
                 3'd1: in_c = {2'd0, tex_a};
+                3'd2: in_c = {2'd0, tex1_a};
                 3'd3: in_c = {2'd0, prim};
                 3'd4: in_c = {2'd0, shade};
                 3'd5: in_c = {2'd0, env};
@@ -161,7 +172,9 @@ module n64_rdp_comb #(
                 default: in_c = 10'd0;
             endcase
             case (sel_d)
+                3'd0: in_d = comb;
                 3'd1: in_d = {2'd0, tex_a};
+                3'd2: in_d = {2'd0, tex1_a};
                 3'd3: in_d = {2'd0, prim};
                 3'd4: in_d = {2'd0, shade};
                 3'd5: in_d = {2'd0, env};
@@ -170,7 +183,9 @@ module n64_rdp_comb #(
             endcase
         end else begin
             case (sel_a)
+                4'd0: in_a = comb;
                 4'd1: in_a = {2'd0, tex};
+                4'd2: in_a = {2'd0, tex1};
                 4'd3: in_a = {2'd0, prim};
                 4'd4: in_a = {2'd0, shade};
                 4'd5: in_a = {2'd0, env};
@@ -178,7 +193,9 @@ module n64_rdp_comb #(
                 default: in_a = 10'd0;
             endcase
             case (sel_b)
+                4'd0: in_b = comb;
                 4'd1: in_b = {2'd0, tex};
+                4'd2: in_b = {2'd0, tex1};
                 4'd3: in_b = {2'd0, prim};
                 4'd4: in_b = {2'd0, shade};
                 4'd5: in_b = {2'd0, env};
@@ -187,7 +204,11 @@ module n64_rdp_comb #(
                 default: in_b = 10'd0;
             endcase
             case (sel_c)
+                5'd0:  in_c = comb;
                 5'd1:  in_c = {2'd0, tex};
+                5'd2:  in_c = {2'd0, tex1};
+                5'd7:  in_c = comb_al;
+                5'd9:  in_c = {2'd0, tex1_a};
                 5'd3:  in_c = {2'd0, prim};
                 5'd4:  in_c = {2'd0, shade};
                 5'd5:  in_c = {2'd0, env};
@@ -201,7 +222,9 @@ module n64_rdp_comb #(
                 default: in_c = 10'd0;
             endcase
             case (sel_d)
+                3'd0: in_d = comb;
                 3'd1: in_d = {2'd0, tex};
+                3'd2: in_d = {2'd0, tex1};
                 3'd3: in_d = {2'd0, prim};
                 3'd4: in_d = {2'd0, shade};
                 3'd5: in_d = {2'd0, env};
@@ -329,7 +352,7 @@ module n64_rdp_filt1 (
     input  wire [7:0]  t,
     output wire [9:0]  d,
     input  wire [13:0] prod,
-    output reg  [7:0]  out
+    output wire [7:0]  res
 );
     reg  [7:0]  base;
     reg  [13:0] acc;
@@ -338,23 +361,22 @@ module n64_rdp_filt1 (
     wire [13:0] acc_n = (slot == 2'd1 ? {1'b0, base, 5'd16} : acc) + prod - {wt, 8'd0};
     wire [9:0]  sum_n = sum + {2'd0, t};
     wire [9:0]  mean  = sum_n + 10'd2;
+    // Valid with a point-sampled texel, and with a filtered pixel's
+    // fourth.
+    assign res = !filt ? t : mid ? mean[9:2] : acc[12:5];
     always @(posedge clk) begin
-        if (v) begin
-            if (!filt) begin
-                out <= t;
-            end else begin
-                case (slot)
-                    2'd0: begin
-                        base <= t;
-                        sum  <= {2'd0, t};
-                    end
-                    2'd3: out <= mid ? mean[9:2] : acc[12:5];
-                    default: begin
-                        acc <= acc_n;
-                        sum <= sum_n;
-                    end
-                endcase
-            end
+        if (v && filt) begin
+            case (slot)
+                2'd0: begin
+                    base <= t;
+                    sum  <= {2'd0, t};
+                end
+                2'd3: ;
+                default: begin
+                    acc <= acc_n;
+                    sum <= sum_n;
+                end
+            endcase
         end
     end
 endmodule
@@ -370,7 +392,7 @@ module n64_rdp_filt (
     input  wire [5:0]  wt,
     input  wire        mid,
     input  wire [31:0] t,
-    output wire [31:0] out
+    output wire [31:0] res
 );
     wire [39:0] d;
     wire [23:0] pair0 = {d[9:0], 4'd0, d[19:10]};
@@ -391,7 +413,7 @@ module n64_rdp_filt (
                 .t    (t[8 * c +: 8]),
                 .d    (d[10 * c +: 10]),
                 .prod (prod[14 * c +: 14]),
-                .out  (out[8 * c +: 8])
+                .res  (res[8 * c +: 8])
             );
         end
     endgenerate
@@ -458,6 +480,8 @@ module n64_rdp (
     localparam [4:0] S_LWR   = 5'd18;
     localparam [4:0] S_LADV  = 5'd19;
     localparam [4:0] S_LTL   = 5'd20;
+    localparam [4:0] S_RREQ  = 5'd21;
+    localparam [4:0] S_RDAT  = 5'd22;
 
     reg [4:0] state;
 
@@ -510,8 +534,16 @@ module n64_rdp (
     wire [5:0]  op     = w0[61:56];
 
     // ---- attributes ------------------------------------------------------------
-    reg [1:0]  om_cyc, om_p, om_cvg;
+    reg [1:0]  om_cyc, om_cvg;
     reg        om_aa, om_ac, om_ad, om_tlut, om_ia, om_persp, om_filt, om_mid;
+    reg        om_force, om_cvgxa, om_acs, om_coc, om_imrd;
+    // The blender's selects, P, A, M and B, a pass after a pass.
+    reg [15:0] om_bl;
+    // The combiner's first cycle, which 2-cycle mode has.
+    reg [3:0]  cc0_a, cc0_b;
+    reg [4:0]  cc0_c;
+    reg [2:0]  cc0_d, ca0_a, ca0_b, ca0_c, ca0_d;
+    reg [7:0]  fog_a;
     reg [3:0]  cc_a, cc_b;
     reg [4:0]  cc_c;
     reg [2:0]  cc_d, ca_a, ca_b, ca_c, ca_d;
@@ -534,7 +566,9 @@ module n64_rdp (
     // starts.
     reg [46:0] tile_a [0:7];
     reg [47:0] tile_b [0:7];
-    wire [2:0]  tix    = op == 6'h36 ? 3'd0 : op[5:3] == 3'b001 ? c[50:48] : c[26:24];
+    reg  [2:0]  p_tile;
+    wire [2:0]  tix    = state == S_INIT ? p_tile + 3'd1
+                       : op == 6'h36 ? 3'd0 : op[5:3] == 3'b001 ? c[50:48] : c[26:24];
     wire [46:0] ta_now = tile_a[tix];
     wire [47:0] tb_now = tile_b[tix];
     always @(posedge clk) begin
@@ -545,25 +579,12 @@ module n64_rdp (
         if (state == S_EXEC && (op == 6'h30 || op == 6'h32 || op == 6'h33 || op == 6'h34))
             tile_b[c[26:24]] <= {c[55:44], c[43:32], c[23:12], c[11:0]};
     end
-    reg [46:0] ta;
-    reg [47:0] tb;
-    wire [2:0]  t_fmt     = ta[46:44];
-    wire [1:0]  t_size    = ta[43:42];
+    // The primitive's tile, which a load's is too, and the next one,
+    // which is 2-cycle mode's second texture.
+    reg [46:0] ta, ta2;
+    reg [47:0] tb, tb2;
     wire [8:0]  t_line    = ta[41:33];
     wire [8:0]  t_tmem    = ta[32:24];
-    wire [3:0]  t_pal     = ta[23:20];
-    wire        t_clamp_t = ta[19];
-    wire        t_mir_t   = ta[18];
-    wire [3:0]  t_mask_t  = ta[17:14];
-    wire [3:0]  t_shift_t = ta[13:10];
-    wire        t_clamp_s = ta[9];
-    wire        t_mir_s   = ta[8];
-    wire [3:0]  t_mask_s  = ta[7:4];
-    wire [3:0]  t_shift_s = ta[3:0];
-    wire [11:0] t_sl      = tb[47:36];
-    wire [11:0] t_tl      = tb[35:24];
-    wire [11:0] t_sh      = tb[23:12];
-    wire [11:0] t_th      = tb[11:0];
 
     // A rectangle's texture coordinates: S, T, DsDx, DtDy; whether it is
     // flipped; its upper-left pixel.
@@ -655,6 +676,8 @@ module n64_rdp (
     reg [11:0] nleft, j;
     reg [10:0] pleft;
     reg [4:0]  bcnt;
+    reg [22:0] wsave;
+    reg [5:0]  pwords;
     reg        s_odd, e_even;
     reg [1:0]  rb;
 
@@ -885,6 +908,7 @@ module n64_rdp (
     wire [1:0]  off_x, off_y;
     wire        v1_step;
     wire        t_step;
+    wire        lb;
     wire [99:0]  sh_start;
     wire [127:0] sh_dx;
     wire [107:0] sh_de, sh_dy;
@@ -998,7 +1022,10 @@ module n64_rdp (
     wire signed [32:0] p_frac = f_dx8 * f_frac;
     wire signed [17:0] f_dxl  = {1'b0, a_dx[21:5]};
     wire signed [9:0]  f_dxh  = a_dx[31:22];
-    wire signed [12:0] f_nx   = {3'b000, lx} - {mx[27], mx[27:16]};
+    // TEX1 is the first texture of the pixel before when the major edge
+    // is on the right: the texture's attributes then start a pixel back.
+    wire signed [12:0] f_nx0  = {3'b000, lx} - {mx[27], mx[27:16]};
+    wire signed [12:0] f_nx   = f_nx0 - {12'd0, lb && an[2]};
     wire signed [30:0] p_xl   = f_dxl * f_nx;
     wire signed [22:0] p_xh   = f_dxh * f_nx;
     wire [24:0] a_t  = {{2{a_de[31]}}, a_de[31:9]} - {{2{a_dy[31]}}, a_dy[31:9]};
@@ -1023,25 +1050,63 @@ module n64_rdp (
     assign a_v = {a_base[31:10], 5'd0} + m_xl + {m_xh, 17'd0};
 
     // ---- the pixel pipeline ------------------------------------------------------
-    // A pixel is offered to the texture's pipeline when the combiner
-    // reads the texture, or the mode is copy, and comes to this one when
-    // its texel is two clocks from the combiner; otherwise it is offered
-    // here. A filtered pixel is offered four times, a texel each.
+    // A pixel whose combiner reads no texture is offered here. One that
+    // does is offered to the texture's pipeline, once for each texel of
+    // each texture it needs, and comes here when the last is made.
+    //
+    // The textures a pixel may need are three: its first, TEX0; its
+    // second, the next tile's, which 2-cycle mode has; and TEX1 where
+    // that is the first texture of the line's next pixel — the one after
+    // when the major edge is on the left, the one before when it is on
+    // the right. So with the edge on the left the texture's pipeline
+    // runs a pixel ahead: a piece begins with its first pixel's first
+    // texture, and each pixel is then its second texture and the next
+    // pixel's first. On the right a line begins with the texture of the
+    // pixel before its first.
+    //
+    // In 2-cycle mode a pixel uses the combiner twice and the blender
+    // twice, two clocks apart, so pixels come three clocks apart.
     reg  [4:0]  gcnt;
     reg  [3:0]  gi;
-    reg  [1:0]  fs;
-    wire        cc_tex   = cc_a == 4'd1 || cc_b == 4'd1 || cc_c == 5'd1 || cc_c == 5'd8
-                        || cc_d == 3'd1 || ca_a == 3'd1 || ca_b == 3'd1 || ca_c == 3'd1
-                        || ca_d == 3'd1;
-    wire        tex_path = copy_mode || cc_tex;
+    reg  [1:0]  fs, hold;
+    reg         grp, pro, piece0;
+    wire        two   = om_cyc == 2'd1;
+    wire        s1_t0 = cc_a == 4'd1 || cc_b == 4'd1 || cc_c == 5'd1 || cc_c == 5'd8
+                     || cc_d == 3'd1 || ca_a == 3'd1 || ca_b == 3'd1 || ca_c == 3'd1
+                     || ca_d == 3'd1;
+    wire        s1_t1 = cc_a == 4'd2 || cc_b == 4'd2 || cc_c == 5'd2 || cc_c == 5'd9
+                     || cc_d == 3'd2 || ca_a == 3'd2 || ca_b == 3'd2 || ca_c == 3'd2
+                     || ca_d == 3'd2;
+    wire        s0_t0 = cc0_a == 4'd1 || cc0_b == 4'd1 || cc0_c == 5'd1 || cc0_c == 5'd8
+                     || cc0_d == 3'd1 || ca0_a == 3'd1 || ca0_b == 3'd1 || ca0_c == 3'd1
+                     || ca0_d == 3'd1;
+    wire        s0_t1 = cc0_a == 4'd2 || cc0_b == 4'd2 || cc0_c == 5'd2 || cc0_c == 5'd9
+                     || cc0_d == 3'd2 || ca0_a == 3'd2 || ca0_b == 3'd2 || ca0_c == 3'd2
+                     || ca0_d == 3'd2;
+    // The last cycle's TEX1 is the next pixel's first texture; the first
+    // cycle's, and the last's TEX0 after it, are the second texture.
+    wire        need_n   = !copy_mode && s1_t1;
+    wire        need_0   = copy_mode || (two ? s0_t0 : s1_t0) || need_n;
+    wire        need_1   = !copy_mode && two && (s0_t1 || s1_t0);
+    wire        tex_path = need_0 || need_1;
+    wire        la       = need_n && e_lm;
+    assign      lb       = need_n && !e_lm;
+    wire        has2     = need_0 && need_1;
     wire        filt     = om_filt && !copy_mode;
     wire        fs_last  = !filt || fs == 2'd3;
-    wire        offer    = state == S_PIX && gcnt != 5'd0;
-    wire        t_v      = offer && tex_path;
-    assign      t_step   = t_v && fs_last;
-    wire        tex_done;
-    wire        g_v      = copy_mode ? 1'b0 : tex_path ? tex_done : offer;
-    wire [31:0] tex0;
+    wire        go       = state == S_PIX && gcnt != 5'd0 && hold == 2'd0;
+    wire        offer    = go && !tex_path;
+    wire        t_v      = go && tex_path;
+    // The texture being fetched: the second, or the first; whether the
+    // pixel comes here when it is made; and whether S, T and W move on a
+    // pixel after it.
+    wire        g_t1     = !pro && (has2 ? (la ? !grp : grp) : !need_0);
+    wire        g_last   = pro || !has2 || grp;
+    wire        g_lau    = !pro && g_last;
+    wire        g_step   = pro ? (lb || !need_1) : !la ? g_last : has2 ? !grp : gcnt != 5'd1;
+    assign      t_step   = t_v && fs_last && g_step;
+    wire        res_v, res_lau;
+    wire        g_v      = copy_mode ? 1'b0 : tex_path ? (res_v && res_lau) : offer;
 
     // Stage 1: coverage, and where SHADE is taken.
     reg         v1;
@@ -1050,9 +1115,6 @@ module n64_rdp (
     wire [3:0]  cvg  = {3'd0, h1[0]} + {3'd0, h1[1]} + {3'd0, h1[2]} + {3'd0, h1[3]}
                      + {3'd0, h1[4]} + {3'd0, h1[5]} + {3'd0, h1[6]} + {3'd0, h1[7]};
     wire        put  = om_aa ? cvg != 4'd0 : h1[0];
-    // Nothing blends and memory's coverage is full: clamp and wrap both
-    // write the coverage less one, zap and save write full.
-    wire [2:0]  cvg_w = om_cvg[1] ? 3'd7 : cvg[2:0] - 3'd1;
     // The first sample inside, in the order they are counted: two a
     // subline, at quarters 0 and 2 on even sublines and 1 and 3 on odd.
     wire [2:0]  first = h1[0] ? 3'd0 : h1[1] ? 3'd1 : h1[2] ? 3'd2 : h1[3] ? 3'd3
@@ -1061,25 +1123,46 @@ module n64_rdp (
     assign off_x   = {first[0], first[1]};
     assign v1_step = v1;
 
-    // Stage 2: the combiner's inputs; 3: its sum.
-    reg         v2, v3, v4, put2, put3, put4;
-    reg  [3:0]  i2, i3, i4;
-    reg  [2:0]  cw2, cw3, cw4;
-    reg  [31:0] sh2;
+    // Stage 2: the combiner's inputs; 3: its sum; and in 2-cycle mode
+    // both again, with the first sum as COMBINED. What goes with a pixel
+    // down the stages: SHADE's alpha, the coverage counted, whether it
+    // is drawn, its place in the piece.
+    reg         v2, v3, v2b, v3b, v4;
+    reg  [16:0] s2, s3, s2b, s3b, s4;
+    reg  [31:0] sh2, c_t0, c_t1, c_tn;
+    reg  [31:0] t0_cur, t0_prev, t1_cur;
     wire [35:0] nines;
+    // The first cycle's selects in the first cycle of two.
+    wire        set0  = two && !v2b;
+    wire [3:0]  u_a   = set0 ? cc0_a : cc_a;
+    wire [3:0]  u_b   = set0 ? cc0_b : cc_b;
+    wire [4:0]  u_c   = set0 ? cc0_c : cc_c;
+    wire [2:0]  u_d   = set0 ? cc0_d : cc_d;
+    wire [2:0]  u_aa  = set0 ? ca0_a : ca_a;
+    wire [2:0]  u_ab  = set0 ? ca0_b : ca_b;
+    wire [2:0]  u_ac  = set0 ? ca0_c : ca_c;
+    wire [2:0]  u_ad  = set0 ? ca0_d : ca_d;
+    // In the second cycle TEX0 is the second texture and TEX1 the next
+    // pixel's first, which TEX1 is in 1-cycle mode too.
+    wire [31:0] tx0   = v2b ? c_t1 : c_t0;
+    wire [31:0] tx1   = set0 ? c_t1 : c_tn;
     generate
         for (g = 0; g < 4; g = g + 1) begin : g_cc
             n64_rdp_comb #(.ALPHA(g == 3)) u_comb (
                 .clk      (clk),
-                .sel_a    (g == 3 ? {1'b0, ca_a} : cc_a),
-                .sel_b    (g == 3 ? {1'b0, ca_b} : cc_b),
-                .sel_c    (g == 3 ? {2'b00, ca_c} : cc_c),
-                .sel_d    (g == 3 ? ca_d : cc_d),
+                .sel_a    (g == 3 ? {1'b0, u_aa} : u_a),
+                .sel_b    (g == 3 ? {1'b0, u_ab} : u_b),
+                .sel_c    (g == 3 ? {2'b00, u_ac} : u_c),
+                .sel_d    (g == 3 ? u_ad : u_d),
                 .prim     (prim[31 - 8 * g -: 8]),
                 .env      (env[31 - 8 * g -: 8]),
                 .shade    (sh2[31 - 8 * g -: 8]),
-                .tex      (tex0[31 - 8 * g -: 8]),
-                .tex_a    (tex0[7:0]),
+                .tex      (tx0[31 - 8 * g -: 8]),
+                .tex_a    (tx0[7:0]),
+                .tex1     (tx1[31 - 8 * g -: 8]),
+                .tex1_a   (tx1[7:0]),
+                .comb     (v2b ? {nines[35 - 9 * g], nines[35 - 9 * g -: 9]} : 10'd0),
+                .comb_al  (v2b ? {nines[8], nines[8:0]} : 10'd0),
                 .key_c    (pick({key_center, 8'd0}, g)),
                 .key_s    (pick({key_scale, 8'd0}, g)),
                 .prim_a   (prim[7:0]),
@@ -1093,7 +1176,10 @@ module n64_rdp (
         end
     endgenerate
 
-    // Stage 4: the clamp, alpha compare, and the blender's first input.
+    // Stage 4: the clamp, and the alpha fixup: with cvg_x_alpha the
+    // coverage is the top of alpha — 255 counting as 256 — times the
+    // coverage, rounded, less three bits; with alpha_cvg_select the
+    // alpha is that product, or thirty-two times the coverage.
     function [7:0] clamp9;
         input [8:0] nine;
         begin
@@ -1104,17 +1190,142 @@ module n64_rdp (
     wire [7:0] comb_g = clamp9(nines[26:18]);
     wire [7:0] comb_b = clamp9(nines[17:9]);
     wire [7:0] comb_a = clamp9(nines[8:0]);
-    wire draws = !(om_ac && !om_ad && comb_a < blend[7:0]);
+    wire [3:0]  cv4   = s4[8:5];
+    wire [8:0]  fx_a  = comb_a == 8'hFF ? 9'd256 : {1'b0, comb_a};
+    wire [12:0] fx_m  = (cv4[0] ? {4'd0, fx_a} : 13'd0) + (cv4[1] ? {3'd0, fx_a, 1'b0} : 13'd0)
+                      + (cv4[2] ? {2'd0, fx_a, 2'b00} : 13'd0) + (cv4[3] ? {1'b0, fx_a, 3'b000} : 13'd0);
+    wire [12:0] fx_r  = fx_m + 13'd4;
+    wire [8:0]  fx_p  = fx_r[11:3];
+    wire [3:0]  cv_n  = om_cvgxa ? fx_p[8:5] : cv4;
+    wire [7:0]  al_n  = !om_acs ? comb_a
+                      : om_cvgxa ? (fx_p[8] ? 8'hFF : fx_p[7:0])
+                      : cv4[3] ? 8'hFF : {cv4[2:0], 5'd0};
+    reg  [23:0] rgb5;
+    reg  [7:0]  al5, sha5;
+    reg  [3:0]  cv5, i5;
+    reg         put5;
+    reg         vb0, vb1, vn;
 
-    reg [23:0] rgb;
-    always @(*) begin
-        case (om_p)
-            2'd0: rgb = {comb_r, comb_g, comb_b};
-            2'd1: rgb = 24'd0;
-            2'd2: rgb = blend[31:8];
-            default: rgb = fog;
-        endcase
-    end
+    // ---- the blender ---------------------------------------------------------------
+    // Memory's colour and coverage, as a piece's read left them; black
+    // and full when the image is not read.
+    reg  [17:0] ma [0:15];
+    reg  [17:0] mb [0:7];
+    wire [17:0] m_w0  = ma[img_size == 2'd3 ? {1'b0, i5[2:0]} : i5];
+    wire [17:0] m_w1  = mb[i5[2:0]];
+    wire [23:0] m_rgb = !om_imrd ? 24'd0
+                      : img_size == 2'd3 ? {m_w0[15:0], m_w1[15:8]}
+                      : {m_w0[15:11], 3'd0, m_w0[10:6], 3'd0, m_w0[5:1], 3'd0};
+    wire [2:0]  m_cvg = !om_imrd ? 3'd7 : img_size == 2'd3 ? m_w1[7:5] : {m_w0[0], m_w0[17:16]};
+
+    // A pass is P * A + M * B on five-bit factors. In 2-cycle mode the
+    // first pass is always made, by the first selects, and what it gives
+    // is the second's input; the last pass is made when the pixel
+    // blends, and divides when it blends without being forced.
+    reg  [13:0] pp_r, pp_g, pp_b, mm_r, mm_g, mm_b;
+    wire [14:0] num_r = {1'b0, pp_r} + {1'b0, mm_r};
+    wire [14:0] num_g = {1'b0, pp_g} + {1'b0, mm_g};
+    wire [14:0] num_b = {1'b0, pp_b} + {1'b0, mm_b};
+    wire        fin   = !two || vb1;
+    wire [1:0]  bs_p  = vb1 ? om_bl[13:12] : om_bl[15:14];
+    wire [1:0]  bs_a  = vb1 ? om_bl[9:8] : om_bl[11:10];
+    wire [1:0]  bs_m  = vb1 ? om_bl[5:4] : om_bl[7:6];
+    wire [1:0]  bs_b  = vb1 ? om_bl[1:0] : om_bl[3:2];
+    wire [23:0] b_in  = vb1 ? {num_r[12:5], num_g[12:5], num_b[12:5]} : rgb5;
+    function [23:0] b_colour;
+        input [1:0]  sel;
+        input [23:0] in;
+        input [23:0] mem;
+        input [23:0] bl;
+        input [23:0] fg;
+        begin
+            case (sel)
+                2'd0: b_colour = in;
+                2'd1: b_colour = mem;
+                2'd2: b_colour = bl;
+                default: b_colour = fg;
+            endcase
+        end
+    endfunction
+    wire [23:0] b_p   = b_colour(bs_p, b_in, m_rgb, blend[31:8], fog);
+    wire [23:0] b_m   = b_colour(bs_m, b_in, m_rgb, blend[31:8], fog);
+    wire [7:0]  b_a8  = bs_a == 2'd0 ? al5 : bs_a == 2'd1 ? fog_a : bs_a == 2'd2 ? sha5 : 8'd0;
+    wire [4:0]  b_a   = b_a8[7:3];
+    wire [4:0]  b_b   = bs_b == 2'd0 ? ~b_a : bs_b == 2'd1 ? {m_cvg, 2'b00}
+                      : bs_b == 2'd2 ? 5'd31 : 5'd0;
+    wire        b_dv  = fin && !om_force;
+    // Against memory's coverage, A loses its low two bits and B has them.
+    wire        b_adj = !b_dv && bs_b == 2'd1;
+    wire [5:0]  f_a   = b_adj ? {1'b0, b_a[4:2], 2'b00} : {1'b0, b_a};
+    wire [5:0]  f_b   = b_dv ? {1'b0, b_b} + 6'd4 : b_adj ? {1'b0, b_b | 5'd3} + 6'd1 : {1'b0, b_b} + 6'd1;
+    // Two channels to a multiplier, fourteen bits apart.
+    wire [21:0] k_p   = {b_p[23:16], 6'd0, b_p[15:8]};
+    wire [21:0] k_m   = {b_m[23:16], 6'd0, b_m[15:8]};
+    wire [27:0] x_p   = k_p * f_a;
+    wire [27:0] x_m   = k_m * f_b;
+    // Blue alone, as high in its operand as red is: so placed it is a
+    // multiply the flow gives a block.
+    wire [21:0] k_pb  = {b_p[7:0], 14'd0};
+    wire [21:0] k_mb  = {b_m[7:0], 14'd0};
+    wire [27:0] w_pb  = k_pb * f_a;
+    wire [27:0] w_mb  = k_mb * f_b;
+    wire [13:0] x_pb  = w_pb[27:14];
+    wire [13:0] x_mb  = w_mb[27:14];
+    // What the pixel is, decided in its last pass.
+    wire [4:0]  cv_sum   = {1'b0, cv5} + {2'd0, m_cvg};
+    wire        overflow = cv_sum >= 5'd8;
+    wire        blend_en = om_force || (om_aa && !overflow);
+    wire        keep_mem = om_coc && !overflow;
+    wire        b_full   = bs_a == 2'd0 && bs_b == 2'd0 && al5 == 8'hFF;
+    wire        draws    = !(om_ac && !om_ad && al5 < blend[7:0]);
+    wire [2:0]  cvg_clamp = !blend_en ? cv5[2:0] - 3'd1 : overflow ? 3'd7 : cv_sum[2:0];
+    wire [2:0]  cvg_w    = om_cvg == 2'd0 ? cvg_clamp : om_cvg == 2'd1 ? cv_sum[2:0]
+                         : om_cvg == 2'd2 ? 3'd7 : m_cvg;
+    // The divisor is A and B without their low two bits, and four: a
+    // multiple of four, so one of fifteen, and the quotient is a product
+    // with its reciprocal — 2^17 over it, rounded up, which is exact for
+    // every sum there can be.
+    wire [3:0]  b_k   = {1'b0, b_a[4:2]} + {1'b0, b_b[4:2]} + 4'd1;
+    function [17:0] rcp15;
+        input [3:0] k;
+        begin
+            case (k)
+                4'd1:  rcp15 = 18'd131072;
+                4'd2:  rcp15 = 18'd65536;
+                4'd3:  rcp15 = 18'd43691;
+                4'd4:  rcp15 = 18'd32768;
+                4'd5:  rcp15 = 18'd26215;
+                4'd6:  rcp15 = 18'd21846;
+                4'd7:  rcp15 = 18'd18725;
+                4'd8:  rcp15 = 18'd16384;
+                4'd9:  rcp15 = 18'd14564;
+                4'd10: rcp15 = 18'd13108;
+                4'd11: rcp15 = 18'd11916;
+                4'd12: rcp15 = 18'd10923;
+                4'd13: rcp15 = 18'd10083;
+                4'd14: rcp15 = 18'd9363;
+                default: rcp15 = 18'd8739;
+            endcase
+        end
+    endfunction
+    wire [17:0] b_rcp = rcp15(b_k);
+    reg  [23:0] alt_f;
+    reg  [17:0] rcp_f;
+    reg  [3:0]  i_f;
+    reg  [2:0]  cw_f;
+    reg         use_f, dv_f, put_f;
+    wire [30:0] q_r   = num_r[14:2] * rcp_f;
+    wire [30:0] q_g   = num_g[14:2] * rcp_f;
+    wire [30:0] q_b   = num_b[14:2] * rcp_f;
+    function [7:0] quot;
+        input [30:0] q;
+        begin
+            quot = q[30:25] != 6'd0 ? 8'hFF : q[24:17];
+        end
+    endfunction
+    wire [23:0] pass  = dv_f ? {quot(q_r), quot(q_g), quot(q_b)}
+                             : {num_r[12:5], num_g[12:5], num_b[12:5]};
+    wire [23:0] rgb   = use_f ? pass : alt_f;
 
     // ---- the texture: a pixel to its texel ---------------------------------------
     // A pipeline of its own, which copy mode goes down too:
@@ -1145,6 +1356,9 @@ module n64_rdp (
     reg  signed [26:0] ps1, pt1;
     reg  [15:0] as1, at1, aw1;
     reg         va;
+    // What goes with a texel: whether it is the second texture's, and
+    // whether its pixel is launched when it is made.
+    reg  [1:0]  tg_a, tg_q1, tg_q2, tg_q3, tg_q4, tg_b, tg_c, tg_d, tg_e, tg_f, tg_g;
     // In copy mode S moves a quarter of DsDx a pixel: the part moves
     // four pixels a step. Flipped, it is T that follows X.
     wire signed [26:0] step_s = (copy_mode && !r_flip) ? ps1 >>> 2 : ps1;
@@ -1277,6 +1491,20 @@ module n64_rdp (
     wire signed [22:0] ax_s = persp ? {{7{q4_s[15]}}, q4_s} : co_s;
     wire signed [22:0] ax_t = persp ? {{7{q4_t[15]}}, q4_t} : co_t;
     wire        ax_v = persp ? vq4 : va;
+    wire [1:0]  ax_tg = persp ? tg_q4 : tg_a;
+    // The tile each stage reads, the primitive's or the next.
+    wire [46:0] x_ta = ax_tg[1] ? ta2 : ta;
+    wire [47:0] x_tb = ax_tg[1] ? tb2 : tb;
+    wire        t_clamp_t = x_ta[19];
+    wire [3:0]  x_mask_t  = x_ta[17:14];
+    wire [3:0]  t_shift_t = x_ta[13:10];
+    wire        t_clamp_s = x_ta[9];
+    wire [3:0]  x_mask_s  = x_ta[7:4];
+    wire [3:0]  t_shift_s = x_ta[3:0];
+    wire [11:0] t_sl      = x_tb[47:36];
+    wire [11:0] t_tl      = x_tb[35:24];
+    wire [11:0] t_sh      = x_tb[23:12];
+    wire [11:0] t_th      = x_tb[11:0];
     wire [15:0] si_w, ti_w;
     wire [4:0]  sf_w, tf_w;
     // A tile clamps when it asks to, and when it has no mask.
@@ -1285,7 +1513,7 @@ module n64_rdp (
         .shift  (t_shift_s),
         .low    (t_sl),
         .high   (t_sh),
-        .clamp  (!copy_mode && (t_clamp_s || t_mask_s == 4'd0)),
+        .clamp  (!copy_mode && (t_clamp_s || x_mask_s == 4'd0)),
         .texel  (si_w),
         .frac   (sf_w)
     );
@@ -1294,7 +1522,7 @@ module n64_rdp (
         .shift  (t_shift_t),
         .low    (t_tl),
         .high   (t_th),
-        .clamp  (!copy_mode && (t_clamp_t || t_mask_t == 4'd0)),
+        .clamp  (!copy_mode && (t_clamp_t || x_mask_t == 4'd0)),
         .texel  (ti_w),
         .frac   (tf_w)
     );
@@ -1312,6 +1540,11 @@ module n64_rdp (
     wire [1:0]  corner = !filt ? 2'd0 : f_near ? slot : ~slot;
     wire [5:0]  wt_s   = f_near ? {1'b0, sf_b} : 6'd32 - {1'b0, sf_b};
     wire [5:0]  wt_t   = f_near ? {1'b0, tf_b} : 6'd32 - {1'b0, tf_b};
+    wire [46:0] w_ta = tg_b[1] ? ta2 : ta;
+    wire        t_mir_t   = w_ta[18];
+    wire [3:0]  t_mask_t  = w_ta[17:14];
+    wire        t_mir_s   = w_ta[8];
+    wire [3:0]  t_mask_s  = w_ta[7:4];
     wire [9:0]  ss_w, ts_w;
     n64_rdp_wrap u_wrap_s (
         .whole  (si_b + {15'd0, corner[0]}),
@@ -1330,29 +1563,36 @@ module n64_rdp (
     reg  [5:0]  wt_c, wt_d, wt_e, wt_f, wt_g;
     reg         mid_c, mid_d, mid_e, mid_f, mid_g;
     reg         vc, vd, ve, vf, vg;
-    wire [18:0] pr_row = t_line * ts_c;
+    wire [8:0]  c_line = tg_c[1] ? ta2[41:33] : ta[41:33];
+    wire [18:0] pr_row = c_line * ts_c;
     reg  [8:0]  row_d;
     reg         todd_d;
     // A texel's byte address: the row's, plus S in the tile's size, with
     // bit 2 turned on an odd row. A 32-bit texel is at half that address
     // in both halves.
-    wire [8:0]  tx_row = t_tmem + row_d;
-    wire [11:0] tx_off = t_size == 2'd0 ? {3'd0, ss_d[9:1]} : t_size == 2'd1 ? {2'd0, ss_d}
+    wire [8:0]  d_tmem = tg_d[1] ? ta2[32:24] : ta[32:24];
+    wire [1:0]  d_size = tg_d[1] ? ta2[43:42] : ta[43:42];
+    wire [1:0]  e_size = tg_e[1] ? ta2[43:42] : ta[43:42];
+    wire [3:0]  t_pal  = tg_e[1] ? ta2[23:20] : ta[23:20];
+    wire [1:0]  f_size = tg_f[1] ? ta2[43:42] : ta[43:42];
+    wire [2:0]  t_fmt  = tg_f[1] ? ta2[46:44] : ta[46:44];
+    wire [8:0]  tx_row = d_tmem + row_d;
+    wire [11:0] tx_off = d_size == 2'd0 ? {3'd0, ss_d[9:1]} : d_size == 2'd1 ? {2'd0, ss_d}
                                                             : {1'b0, ss_d, 1'b0};
     wire [11:0] tx_a   = ({tx_row, 3'd0} + tx_off) ^ {9'd0, todd_d, 2'b00};
     wire [10:0] tx_a32 = ({tx_row, 2'd0} + {ss_d, 1'b0}) ^ {8'd0, todd_d, 2'b00};
-    assign tr_word = t_size == 2'd3 ? tx_a32[10:1] : tx_a[10:1];
+    assign tr_word = d_size == 2'd3 ? tx_a32[10:1] : tx_a[10:1];
     reg         half_e, odd_e, nib_e;
     wire [7:0]  tx_even = half_e ? q_he : q_le;
     wire [7:0]  tx_odd  = half_e ? q_ho : q_lo;
     wire [7:0]  tx_byte = odd_e ? tx_odd : tx_even;
     wire [3:0]  tx_nib  = nib_e ? tx_byte[3:0] : tx_byte[7:4];
-    wire [31:0] raw_w   = t_size == 2'd3 ? {q_le, q_lo, q_he, q_ho}
-                        : t_size == 2'd2 ? {16'd0, tx_even, tx_odd}
-                        : t_size == 2'd1 ? {24'd0, tx_byte} : {28'd0, tx_nib};
+    wire [31:0] raw_w   = e_size == 2'd3 ? {q_le, q_lo, q_he, q_ho}
+                        : e_size == 2'd2 ? {16'd0, tx_even, tx_odd}
+                        : e_size == 2'd1 ? {24'd0, tx_byte} : {28'd0, tx_nib};
     // A CI4's index has the tile's palette above it; a wider texel's is
     // its low byte.
-    assign pal_ix = t_size == 2'd0 ? {t_pal, tx_nib} : raw_w[7:0];
+    assign pal_ix = e_size == 2'd0 ? {t_pal, tx_nib} : raw_w[7:0];
     reg  [31:0] raw_f;
     wire [15:0] pal_w   = {q_pe, q_po};
     wire [15:0] c_value = om_tlut ? pal_w : raw_f[15:0];
@@ -1379,16 +1619,16 @@ module n64_rdp (
         if (om_tlut)
             tex_w = tex_pal;
         else begin
-            case ({t_fmt, t_size})
+            case ({t_fmt, f_size})
                 5'b000_10: tex_w = tex_rgba;
                 5'b000_11: tex_w = raw_f;
                 5'b011_10: tex_w = tex_ia;
                 5'b011_01: tex_w = {{6{raw_f[7:4]}}, {2{raw_f[3:0]}}};
                 5'b011_00: tex_w = {{3{raw_f[3:1], raw_f[3:1], raw_f[3:2]}}, {8{raw_f[0]}}};
                 default: begin
-                    if (t_size == 2'd1 && t_fmt != 3'd1)
+                    if (f_size == 2'd1 && t_fmt != 3'd1)
                         tex_w = {4{raw_f[7:0]}};
-                    else if (t_size == 2'd0)
+                    else if (f_size == 2'd0)
                         tex_w = {8{raw_f[3:0]}};
                     else
                         tex_w = 32'd0;
@@ -1397,7 +1637,9 @@ module n64_rdp (
         end
     end
     reg  [31:0] tx_g;
-    assign tex_done = vf && (!filt || slot_f == 2'd3) && !copy_mode;
+    wire [31:0] tex_res;
+    assign res_v   = vg && (!filt || slot_g == 2'd3);
+    assign res_lau = tg_g[0];
     n64_rdp_filt u_filt (
         .clk  (clk),
         .v    (vg),
@@ -1406,7 +1648,7 @@ module n64_rdp (
         .wt   (wt_g),
         .mid  (mid_g),
         .t    (tx_g),
-        .out  (tex0)
+        .res  (tex_res)
     );
     always @(posedge clk) begin
         ps1    <= pr_s;
@@ -1415,6 +1657,17 @@ module n64_rdp (
         at1    <= tx_now[31:16];
         aw1    <= tx_now[47:32];
         va     <= t_v;
+        tg_a   <= {g_t1, g_lau};
+        tg_q1  <= tg_a;
+        tg_q2  <= tg_q1;
+        tg_q3  <= tg_q2;
+        tg_q4  <= tg_q3;
+        tg_b   <= ax_tg;
+        tg_c   <= tg_b;
+        tg_d   <= tg_c;
+        tg_e   <= tg_d;
+        tg_f   <= tg_e;
+        tg_g   <= tg_f;
         q1_s   <= co_s[15:0];
         q1_t   <= co_t[15:0];
         q1_sat <= w16[15] || w16[14:0] == 15'd0;
@@ -1474,6 +1727,16 @@ module n64_rdp (
         wt_g   <= wt_f;
         mid_g  <= mid_f;
         vg     <= vf && !copy_mode;
+        // A texture made: the first, with the one before it kept, or the
+        // second.
+        if (res_v) begin
+            if (tg_g[1]) begin
+                t1_cur <= tex_res;
+            end else begin
+                t0_prev <= t0_cur;
+                t0_cur  <= tex_res;
+            end
+        end
     end
 
     // A piece's pixels, as they will be written: whether, the coverage,
@@ -1484,26 +1747,67 @@ module n64_rdp (
         i1   <= gi;
         h1   <= hit;
         v2   <= v1;
-        i2   <= i1;
-        put2 <= put;
-        cw2  <= cvg_w;
-        sh2  <= sh_now;
+        s2   <= {sh_now[7:0], cvg, put, i1};
+        if (v1) begin
+            sh2  <= sh_now;
+            // With the texture a pixel ahead, the last made is the next
+            // pixel's.
+            c_t0 <= la ? t0_prev : t0_cur;
+            c_tn <= la ? t0_cur : t0_prev;
+            c_t1 <= t1_cur;
+        end
         v3   <= v2;
-        i3   <= i2;
-        put3 <= put2;
-        cw3  <= cw2;
-        v4   <= v3;
-        i4   <= i3;
-        put4 <= put3;
-        cw4  <= cw3;
+        s3   <= s2;
+        v2b  <= two && v3;
+        s2b  <= s3;
+        v3b  <= v2b;
+        s3b  <= s2b;
+        v4   <= two ? v3b : v3;
+        s4   <= two ? s3b : s3;
+        if (v4) begin
+            rgb5 <= {comb_r, comb_g, comb_b};
+            al5  <= al_n;
+            sha5 <= s4[16:9];
+            cv5  <= cv_n;
+            // A pixel anti-aliased to no coverage is not drawn.
+            put5 <= s4[4] && !(om_cvgxa && om_aa && cv_n == 4'd0);
+            i5   <= s4[3:0];
+        end
+        vb0  <= v4;
+        vb1  <= two && vb0;
+        vn   <= two ? vb1 : vb0;
+        pp_r <= x_p[27:14];
+        pp_g <= x_p[13:0];
+        pp_b <= x_pb;
+        mm_r <= x_m[27:14];
+        mm_g <= x_m[13:0];
+        mm_b <= x_mb;
+        // With color_on_cvg a pixel that does not overflow is the pass's
+        // M; one that does not blend, or whose alpha is all of it, its P.
+        alt_f <= keep_mem ? b_m : b_p;
+        use_f <= !keep_mem && blend_en && !b_full;
+        dv_f  <= b_dv;
+        rcp_f <= b_rcp;
+        cw_f  <= cvg_w;
+        put_f <= put5 && draws;
+        i_f   <= i5;
+    end
+    always @(posedge clk) begin
+        if (state == S_RDAT && rd_valid && !(img_size == 2'd3 && j[0]))
+            ma[img_size == 2'd3 ? {1'b0, j[3:1]} : j[3:0]] <= wa[22] ? 18'd0 : rd_data;
+    end
+    always @(posedge clk) begin
+        if (state == S_RDAT && rd_valid && img_size == 2'd3 && j[0])
+            mb[j[3:1]] <= wa[22] ? 18'd0 : rd_data;
     end
     wire        c_we = copy_mode && vf;
     always @(posedge clk) begin
-        if (c_we || v4)
-            pbuf[c_we ? gi : i4] <= c_we ? {c_put, 11'd0, c_value}
-                                         : {put4 && draws, cw4, rgb};
+        if (c_we || vn)
+            pbuf[c_we ? gi : i_f] <= c_we ? {c_put, 11'd0, c_value}
+                                          : {put_f, cw_f, rgb};
     end
-    wire        idle_pipe = !(v1 || v2 || v3 || v4 || va || vq1 || vq2 || vq3 || vq4
+    wire        idle_pipe = !(v1 || v2 || v3 || v2b || v3b || v4 || vb0 || vb1 || vn
+                              || va || vq1 || vq2 || vq3 || vq4
                               || vb || vc || vd || ve || vf || vg);
     wire [27:0] b_q   = pbuf[img_size == 2'd3 ? {1'b0, j[3:1]} : j[3:0]];
     wire        b_put = b_q[27];
@@ -1522,11 +1826,12 @@ module n64_rdp (
     // Nothing is written beyond the eight megabytes the port addresses.
     assign wr_be    = wa[22] ? 2'b00 : fill_mode ? f_be : {2{b_put}};
     assign wr_valid = state == S_BDAT;
-    assign cmd_valid = state == S_FREQ || state == S_BREQ || state == S_LRQ;
+    assign cmd_valid = state == S_FREQ || state == S_BREQ || state == S_LRQ || state == S_RREQ;
     assign cmd_we   = state == S_BREQ;
-    assign cmd_addr = state == S_BREQ ? wa[21:0] : state == S_LRQ ? sw[21:0]
+    wire        img_rw   = state == S_BREQ || state == S_RREQ;
+    assign cmd_addr = img_rw ? wa[21:0] : state == S_LRQ ? sw[21:0]
                     : {r_cur[22:3], 2'b00};
-    assign cmd_len  = state == S_BREQ ? blen_m[3:0] : state == S_LRQ ? l_len_m[3:0] : 4'd3;
+    assign cmd_len  = img_rw ? blen_m[3:0] : state == S_LRQ ? l_len_m[3:0] : 4'd3;
 
     wire want = !freeze && (flush ? (r_cur != r_end || have != 5'd0) : r_cur < r_end);
     assign busy = state != S_IDLE || want;
@@ -1555,6 +1860,8 @@ module n64_rdp (
                 xq <= xq + 10'd1;
             if (g_v || c_we)
                 gi <= gi + 4'd1;
+            if (t_step)
+                xt <= xt + 10'd1;
             if (vb)
                 slot <= filt ? slot + 2'd1 : 2'd0;
 
@@ -1611,6 +1918,7 @@ module n64_rdp (
                     state <= S_IDLE;
                     ta    <= ta_now;
                     tb    <= tb_now;
+                    p_tile <= tix;
                     if (op[5:3] == 3'b001) begin
                         e_lm <= c[55];
                         e_yl <= c[45:32];
@@ -1687,7 +1995,6 @@ module n64_rdp (
                             end
                             6'h2F: begin
                                 om_cyc <= c[53:52];
-                                om_p   <= c[31:30];
                                 om_cvg <= c[9:8];
                                 om_aa  <= c[3];
                                 om_ad  <= c[1];
@@ -1697,9 +2004,18 @@ module n64_rdp (
                                 om_persp <= c[51];
                                 om_filt <= c[45];
                                 om_mid  <= c[44];
+                                om_bl   <= c[31:16];
+                                om_force <= c[14];
+                                om_acs  <= c[13];
+                                om_cvgxa <= c[12];
+                                om_coc  <= c[7];
+                                om_imrd <= c[6];
                             end
                             6'h37: fill <= c[31:0];
-                            6'h38: fog <= c[31:8];
+                            6'h38: begin
+                                fog   <= c[31:8];
+                                fog_a <= c[7:0];
+                            end
                             6'h39: blend <= c[31:0];
                             6'h3A: begin
                                 prim_lod <= c[39:32];
@@ -1707,6 +2023,14 @@ module n64_rdp (
                             end
                             6'h3B: env <= c[31:0];
                             6'h3C: begin
+                                cc0_a <= c[55:52];
+                                cc0_c <= c[51:47];
+                                ca0_a <= c[46:44];
+                                ca0_c <= c[43:41];
+                                cc0_b <= c[31:28];
+                                cc0_d <= c[17:15];
+                                ca0_b <= c[14:12];
+                                ca0_d <= c[11:9];
                                 cc_a <= c[40:37];
                                 cc_c <= c[36:32];
                                 cc_b <= c[27:24];
@@ -1731,6 +2055,8 @@ module n64_rdp (
                     end
                 end
                 S_INIT: begin
+                    ta2      <= ta_now;
+                    tb2      <= tb_now;
                     major    <= {e_xh[27:1], 1'b0};
                     minor    <= {e_xm[27:1], 1'b0};
                     dq_major <= {e_dxh[29:3], 1'b0};
@@ -1795,7 +2121,8 @@ module n64_rdp (
                     j      <= 12'd0;
                     pleft  <= pixels;
                     xq     <= lx;
-                    xt     <= lx;
+                    xt     <= lb ? lx - 10'd1 : lx;
+                    piece0 <= 1'b1;
                     an     <= p_shade ? 4'd0 : 4'd4;
                     state  <= !drawable ? S_WALK : fill_mode ? S_BREQ
                             : ((p_shade || p_tex) && !copy_mode) ? S_ATTR : S_CHUNK;
@@ -1810,20 +2137,65 @@ module n64_rdp (
                     gi    <= 4'd0;
                     fs    <= 2'd0;
                     slot  <= 2'd0;
+                    hold  <= 2'd0;
+                    grp   <= 1'b0;
+                    // The texture's pipeline begins a piece, or a line,
+                    // with a first texture that launches nothing.
+                    pro    <= la || (lb && piece0);
+                    piece0 <= 1'b0;
                     pleft <= pleft - {6'd0, c_n};
                     nleft <= img_size == 2'd3 ? {6'd0, c_n, 1'b0} : {7'd0, c_n};
+                    pwords <= img_size == 2'd3 ? {c_n, 1'b0} : {1'b0, c_n};
+                    wsave <= wa;
                     j     <= 12'd0;
-                    state <= S_PIX;
+                    // With image read the piece's words are read first.
+                    state <= (om_imrd && !copy_mode) ? S_RREQ : S_PIX;
+                end
+                S_RREQ: begin
+                    bcnt <= blen;
+                    if (cmd_ready)
+                        state <= S_RDAT;
+                end
+                S_RDAT: begin
+                    if (rd_valid) begin
+                        wa    <= wa + 23'd1;
+                        j     <= j + 12'd1;
+                        nleft <= nleft - 12'd1;
+                        bcnt  <= bcnt - 5'd1;
+                        if (bcnt == 5'd1) begin
+                            if (nleft != 12'd1) begin
+                                state <= S_RREQ;
+                            end else begin
+                                wa    <= wsave;
+                                j     <= 12'd0;
+                                nleft <= {6'd0, pwords};
+                                state <= S_PIX;
+                            end
+                        end
+                    end
                 end
                 S_PIX: begin
-                    if (gcnt != 5'd0) begin
-                        if (!tex_path || fs_last) begin
-                            xt   <= xt + 10'd1;
-                            gcnt <= gcnt - 5'd1;
+                    if (hold != 2'd0)
+                        hold <= hold - 2'd1;
+                    if (offer) begin
+                        gcnt <= gcnt - 5'd1;
+                        hold <= two ? 2'd2 : 2'd0;
+                    end
+                    if (t_v) begin
+                        fs <= fs_last ? 2'd0 : fs + 2'd1;
+                        if (fs_last) begin
+                            if (pro) begin
+                                pro <= 1'b0;
+                            end else if (!g_last) begin
+                                grp <= 1'b1;
+                            end else begin
+                                grp  <= 1'b0;
+                                gcnt <= gcnt - 5'd1;
+                                hold <= (two && !filt) ? 2'd2 : 2'd0;
+                            end
                         end
-                        if (tex_path)
-                            fs <= fs_last ? 2'd0 : fs + 2'd1;
-                    end else if (idle_pipe) begin
+                    end
+                    if (gcnt == 5'd0 && idle_pipe) begin
                         state <= S_BREQ;
                     end
                 end

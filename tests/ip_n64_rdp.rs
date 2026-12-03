@@ -1,6 +1,7 @@
 //! `ip/video/n64_rdp`, the Nintendo 64's rasteriser, in simulation: as
 //! far as it is built, which is flat, shaded and textured primitives in
-//! 1-cycle mode, TMEM with its three loads, and copy mode.
+//! 1-cycle and 2-cycle mode with image read and the blender, TMEM with
+//! its three loads, and copy mode.
 //!
 //! The RTL is held to the executor's RDP (`tests/n64/rdp.rs`), which is
 //! the specification. What stands behind *that* is said in
@@ -24,10 +25,10 @@
 //! What none of this catches: anything the executor has wrong — of
 //! shade, a console's pictures hold an edge on the left leaning in and
 //! no anti-aliasing, and the rest is the model's reading and the RTL's
-//! alike, and of TMEM, the loads, copy mode and a texture nothing is a
-//! console's; anything outside what is built, which the corpus does not
-//! contain — level of detail, TEX1, 2-cycle mode, copy mode to an 8-bit
-//! image, blending, image read, depth, XBUS,
+//! alike, and of TMEM, the loads, copy mode, a texture and the blender
+//! nearly nothing is a console's; anything outside what is built, which
+//! the corpus does not contain — level of detail, TEX1 on a line's last
+//! pixel, copy mode to an 8-bit image, depth, dither, XBUS,
 //! SHADE on a primitive that carries none; and the real
 //! `n64_rdram`, whose port is modelled here from its description. Nothing
 //! has run on a part.
@@ -542,7 +543,7 @@ fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
 #[test]
 fn the_rdp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 4 + 10 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 5 + 14 * CORPUS.0 as usize);
     let written: usize = cases.iter().map(|c| c.out.len()).sum();
     assert!(written > 5000, "the corpus draws: {written} words");
     let bursts = run_all(rdp_design(), cases);
@@ -561,7 +562,7 @@ fn the_rdp_runs_the_corpus_as_the_executor_does() {
 #[test]
 fn the_rdp_runs_lists_the_executor_generates_now() {
     let cases = rdp_corpus::cases(2, 77, 40);
-    run_all(rdp_design(), &cases[4..]);
+    run_all(rdp_design(), &cases[5..]);
 }
 
 /// A harness that cannot fail proves nothing, so the RTL is broken on
@@ -677,13 +678,13 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "alpha compare is ignored",
-            "wire draws = !(om_ac && !om_ad && comb_a < blend[7:0]);",
-            "wire draws = 1'b1;",
+            "wire        draws    = !(om_ac && !om_ad && al5 < blend[7:0]);",
+            "wire        draws    = 1'b1;",
         ),
         (
             "coverage is written whole, not less one",
-            "wire [2:0]  cvg_w = om_cvg[1] ? 3'd7 : cvg[2:0] - 3'd1;",
-            "wire [2:0]  cvg_w = om_cvg[1] ? 3'd7 : cvg[2:0];",
+            "!blend_en ? cv5[2:0] - 3'd1 :",
+            "!blend_en ? cv5[2:0] :",
         ),
         (
             "a 16-bit pixel's ninth bits are left clear",
@@ -717,8 +718,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "FILL_RECTANGLE in copy mode takes a tile from its own bits",
-            "wire [2:0]  tix    = op == 6'h36 ? 3'd0 : op[5:3]",
-            "wire [2:0]  tix    = op[5:3]",
+            "op == 6'h36 ? 3'd0 : op[5:3]",
+            "op[5:3]",
         ),
         (
             "a tile's low S is not taken off",
@@ -752,8 +753,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "a texel's row does not count the tile's line",
-            "wire [8:0]  tx_row = t_tmem + row_d;",
-            "wire [8:0]  tx_row = t_tmem;",
+            "wire [8:0]  tx_row = d_tmem + row_d;",
+            "wire [8:0]  tx_row = d_tmem;",
         ),
         (
             "an odd row is read without its halves exchanged",
@@ -762,8 +763,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "an 8-bit texel is addressed as a 4-bit one",
-            "t_size == 2'd1 ? {2'd0, ss_d}",
-            "t_size == 2'd1 ? {3'd0, ss_d[9:1]}",
+            "d_size == 2'd1 ? {2'd0, ss_d}",
+            "d_size == 2'd1 ? {3'd0, ss_d[9:1]}",
         ),
         (
             "a 4-bit texel's two halves of a byte are exchanged",
@@ -847,8 +848,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "a piece is written before its last pixels are through the pipeline",
-            "end else if (idle_pipe) begin",
-            "end else begin",
+            "if (gcnt == 5'd0 && idle_pipe) begin",
+            "if (gcnt == 5'd0) begin",
         ),
         (
             "a triangle's shade words are taken in the order of their number",
@@ -932,8 +933,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "alpha compare is decided by a line's first pixel",
-            ": {put4 && draws, cw4, rgb};",
-            ": {put4 && (i4 == 4'd0 ? draws : pbuf[0][27]), cw4, rgb};",
+            "put_f <= put5 && draws;",
+            "put_f <= put5 && (i5 == 4'd0 ? draws : pbuf[0][27]);",
         ),
         (
             "TEX0 is not an input of the colour's A",
@@ -982,8 +983,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "S, T and W step a texel of the filter and not a pixel",
-            "assign      t_step   = t_v && fs_last;",
-            "assign      t_step   = t_v;",
+            "assign      t_step   = t_v && fs_last && g_step;",
+            "assign      t_step   = t_v && g_step;",
         ),
         (
             "a rectangle's S does not wrap at sixteen bits",
@@ -1038,18 +1039,18 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "a tile never clamps S",
-            ".clamp  (!copy_mode && (t_clamp_s || t_mask_s == 4'd0)),",
+            ".clamp  (!copy_mode && (t_clamp_s || x_mask_s == 4'd0)),",
             ".clamp  (1'b0),",
         ),
         (
             "a tile without a mask does not clamp unless asked",
-            ".clamp  (!copy_mode && (t_clamp_t || t_mask_t == 4'd0)),",
+            ".clamp  (!copy_mode && (t_clamp_t || x_mask_t == 4'd0)),",
             ".clamp  (!copy_mode && t_clamp_t),",
         ),
         (
             "copy mode clamps",
-            ".clamp  (!copy_mode && (t_clamp_s || t_mask_s == 4'd0)),",
-            ".clamp  (t_clamp_s || t_mask_s == 4'd0),",
+            ".clamp  (!copy_mode && (t_clamp_s || x_mask_s == 4'd0)),",
+            ".clamp  (t_clamp_s || x_mask_s == 4'd0),",
         ),
         (
             "a clamped coordinate keeps its fraction",
@@ -1153,23 +1154,23 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "a wide texel's palette index is its first byte",
-            "assign pal_ix = t_size == 2'd0 ? {t_pal, tx_nib} : raw_w[7:0];",
-            "assign pal_ix = t_size == 2'd0 ? {t_pal, tx_nib} : tx_byte;",
+            "assign pal_ix = e_size == 2'd0 ? {t_pal, tx_nib} : raw_w[7:0];",
+            "assign pal_ix = e_size == 2'd0 ? {t_pal, tx_nib} : tx_byte;",
         ),
         (
             "a 32-bit texel is addressed as a 16-bit one",
-            "assign tr_word = t_size == 2'd3 ? tx_a32[10:1] : tx_a[10:1];",
+            "assign tr_word = d_size == 2'd3 ? tx_a32[10:1] : tx_a[10:1];",
             "assign tr_word = tx_a[10:1];",
         ),
         (
             "a 32-bit texel's halves are exchanged",
-            "t_size == 2'd3 ? {q_le, q_lo, q_he, q_ho}",
-            "t_size == 2'd3 ? {q_he, q_ho, q_le, q_lo}",
+            "e_size == 2'd3 ? {q_le, q_lo, q_he, q_ho}",
+            "e_size == 2'd3 ? {q_he, q_ho, q_le, q_lo}",
         ),
         (
             "a pixel meets the texel of the one before",
-            "assign tex_done = vf && (!filt || slot_f == 2'd3) && !copy_mode;",
-            "assign tex_done = ve && (!filt || slot_e == 2'd3) && !copy_mode;",
+            "c_t0 <= la ? t0_prev : t0_cur;",
+            "c_t0 <= t0_prev;",
         ),
         (
             "W is not brought to the line",
@@ -1186,9 +1187,310 @@ fn a_broken_rdp_does_not_pass() {
             "{prod1[13:0], prod1[27:14], prod0[13:0], prod0[27:14]};",
             "{prod1[27:14], prod1[13:0], prod0[13:0], prod0[27:14]};",
         ),
+        (
+            "the first cycle of two uses the second's selects",
+            "wire        set0  = two && !v2b;",
+            "wire        set0  = 1'b0;",
+        ),
+        (
+            "COMBINED is nothing in the second cycle",
+            ".comb     (v2b ? {nines[35 - 9 * g], nines[35 - 9 * g -: 9]} : 10'd0),",
+            ".comb     (10'd0),",
+        ),
+        (
+            "COMBINED is not sign extended",
+            ".comb     (v2b ? {nines[35 - 9 * g], nines[35 - 9 * g -: 9]} : 10'd0),",
+            ".comb     (v2b ? {1'b0, nines[35 - 9 * g -: 9]} : 10'd0),",
+        ),
+        (
+            "COMBINED's alpha is not an input of the colour's C",
+            "5'd7:  in_c = comb_al;",
+            "5'd7:  in_c = 10'd0;",
+        ),
+        (
+            "in the second cycle TEX0 is still the first texture",
+            "wire [31:0] tx0   = v2b ? c_t1 : c_t0;",
+            "wire [31:0] tx0   = c_t0;",
+        ),
+        (
+            "in the first cycle TEX1 is the next pixel's texture",
+            "wire [31:0] tx1   = set0 ? c_t1 : c_tn;",
+            "wire [31:0] tx1   = c_tn;",
+        ),
+        (
+            "TEX1 is the pixel's own texture, not the next pixel's",
+            "c_tn <= la ? t0_cur : t0_prev;",
+            "c_tn <= la ? t0_prev : t0_cur;",
+        ),
+        (
+            "TEX1 is the pixel to the left's whichever side the major edge is",
+            "wire        la       = need_n && e_lm;",
+            "wire        la       = 1'b0;",
+        ),
+        (
+            "the texture does not start a pixel back when the major edge is on the right",
+            "wire signed [12:0] f_nx   = f_nx0 - {12'd0, lb && an[2]};",
+            "wire signed [12:0] f_nx   = f_nx0;",
+        ),
+        (
+            "the second texture is the first's tile",
+            "wire [2:0]  tix    = state == S_INIT ? p_tile + 3'd1",
+            "wire [2:0]  tix    = state == S_INIT ? p_tile",
+        ),
+        (
+            "the second texture is clamped to the first tile's extent",
+            "wire [47:0] x_tb = ax_tg[1] ? tb2 : tb;",
+            "wire [47:0] x_tb = tb;",
+        ),
+        (
+            "the second texture is decoded in the first tile's format",
+            "wire [2:0]  t_fmt  = tg_f[1] ? ta2[46:44] : ta[46:44];",
+            "wire [2:0]  t_fmt  = ta[46:44];",
+        ),
+        (
+            "the second texture's rows are the first tile's line apart",
+            "wire [8:0]  c_line = tg_c[1] ? ta2[41:33] : ta[41:33];",
+            "wire [8:0]  c_line = ta[41:33];",
+        ),
+        (
+            "the second texture is not fetched when only the second cycle reads it",
+            "wire        need_1   = !copy_mode && two && (s0_t1 || s1_t0);",
+            "wire        need_1   = !copy_mode && two && s0_t1;",
+        ),
+        (
+            "in 2-cycle mode a pixel with one texture follows the last a clock on",
+            "hold <= (two && !filt) ? 2'd2 : 2'd0;",
+            "hold <= 2'd0;",
+        ),
+        (
+            "cvg_x_alpha is ignored",
+            "wire [3:0]  cv_n  = om_cvgxa ? fx_p[8:5] : cv4;",
+            "wire [3:0]  cv_n  = cv4;",
+        ),
+        (
+            "an alpha of 255 counts as 255 in the fixup",
+            "wire [8:0]  fx_a  = comb_a == 8'hFF ? 9'd256 : {1'b0, comb_a};",
+            "wire [8:0]  fx_a  = {1'b0, comb_a};",
+        ),
+        (
+            "the fixup does not round",
+            "wire [12:0] fx_r  = fx_m + 13'd4;",
+            "wire [12:0] fx_r  = fx_m;",
+        ),
+        (
+            "alpha_cvg_select is ignored",
+            "wire [7:0]  al_n  = !om_acs ? comb_a",
+            "wire [7:0]  al_n  = 1'b1 ? comb_a",
+        ),
+        (
+            "coverage as alpha is not held to 255",
+            ": cv4[3] ? 8'hFF : {cv4[2:0], 5'd0};",
+            ": {cv4[2:0], 5'd0};",
+        ),
+        (
+            "coverage times alpha as alpha is not held to 255",
+            ": om_cvgxa ? (fx_p[8] ? 8'hFF : fx_p[7:0])",
+            ": om_cvgxa ? fx_p[7:0]",
+        ),
+        (
+            "a pixel anti-aliased to no coverage is drawn",
+            "put5 <= s4[4] && !(om_cvgxa && om_aa && cv_n == 4'd0);",
+            "put5 <= s4[4];",
+        ),
+        (
+            "memory's colour is not read",
+            "wire [23:0] m_rgb = !om_imrd ? 24'd0",
+            "wire [23:0] m_rgb = 1'b1 ? 24'd0",
+        ),
+        (
+            "memory's coverage is full whatever was read",
+            "wire [2:0]  m_cvg = !om_imrd ? 3'd7 :",
+            "wire [2:0]  m_cvg = 1'b1 ? 3'd7 :",
+        ),
+        (
+            "a 16-bit pixel's coverage is read without its ninth bits",
+            "{m_w0[0], m_w0[17:16]};",
+            "{m_w0[0], 2'b00};",
+        ),
+        (
+            "memory's five bits are widened as a texel's are",
+            "{m_w0[15:11], 3'd0, m_w0[10:6], 3'd0, m_w0[5:1], 3'd0};",
+            "{m_w0[15:11], m_w0[15:13], m_w0[10:6], m_w0[10:8], m_w0[5:1], m_w0[5:3]};",
+        ),
+        (
+            "a 32-bit pixel's blue and coverage are read from its first word",
+            "wire [17:0] m_w1  = mb[i5[2:0]];",
+            "wire [17:0] m_w1  = ma[{1'b0, i5[2:0]}];",
+        ),
+        (
+            "a piece is written where its read ended",
+            "                                wa    <= wsave;\n",
+            "",
+        ),
+        (
+            "force_blend is ignored",
+            "wire        blend_en = om_force || (om_aa && !overflow);",
+            "wire        blend_en = om_aa && !overflow;",
+        ),
+        (
+            "an edge blends without anti-aliasing",
+            "wire        blend_en = om_force || (om_aa && !overflow);",
+            "wire        blend_en = om_force || !overflow;",
+        ),
+        (
+            "a pixel whose coverage overflows blends",
+            "wire        blend_en = om_force || (om_aa && !overflow);",
+            "wire        blend_en = om_force || om_aa;",
+        ),
+        (
+            "coverage overflows at nine",
+            "wire        overflow = cv_sum >= 5'd8;",
+            "wire        overflow = cv_sum > 5'd8;",
+        ),
+        (
+            "the second pass takes P by the first's select",
+            "wire [1:0]  bs_p  = vb1 ? om_bl[13:12] : om_bl[15:14];",
+            "wire [1:0]  bs_p  = om_bl[15:14];",
+        ),
+        (
+            "the second pass takes A by the first's select",
+            "wire [1:0]  bs_a  = vb1 ? om_bl[9:8] : om_bl[11:10];",
+            "wire [1:0]  bs_a  = om_bl[11:10];",
+        ),
+        (
+            "the second pass takes M by the first's select",
+            "wire [1:0]  bs_m  = vb1 ? om_bl[5:4] : om_bl[7:6];",
+            "wire [1:0]  bs_m  = om_bl[7:6];",
+        ),
+        (
+            "the second pass takes B by the first's select",
+            "wire [1:0]  bs_b  = vb1 ? om_bl[1:0] : om_bl[3:2];",
+            "wire [1:0]  bs_b  = om_bl[3:2];",
+        ),
+        (
+            "the second pass's input is the combiner's, not the first pass's",
+            "wire [23:0] b_in  = vb1 ? {num_r[12:5], num_g[12:5], num_b[12:5]} : rgb5;",
+            "wire [23:0] b_in  = rgb5;",
+        ),
+        (
+            "a forced blend divides",
+            "wire        b_dv  = fin && !om_force;",
+            "wire        b_dv  = fin;",
+        ),
+        (
+            "the first pass of two divides",
+            "wire        b_dv  = fin && !om_force;",
+            "wire        b_dv  = !om_force;",
+        ),
+        (
+            "a blend that is not forced does not divide",
+            "wire        b_dv  = fin && !om_force;",
+            "wire        b_dv  = 1'b0;",
+        ),
+        (
+            "B counts no more than its five bits",
+            ": {1'b0, b_b} + 6'd1;",
+            ": {1'b0, b_b};",
+        ),
+        (
+            "dividing, M counts one more and not four",
+            "b_dv ? {1'b0, b_b} + 6'd4",
+            "b_dv ? {1'b0, b_b} + 6'd1",
+        ),
+        (
+            "against memory's coverage A keeps its low two bits",
+            "wire [5:0]  f_a   = b_adj ? {1'b0, b_a[4:2], 2'b00} : {1'b0, b_a};",
+            "wire [5:0]  f_a   = {1'b0, b_a};",
+        ),
+        (
+            "against memory's coverage B's low two bits are not set",
+            "b_adj ? {1'b0, b_b | 5'd3} + 6'd1",
+            "b_adj ? {1'b0, b_b} + 6'd1",
+        ),
+        (
+            "memory's coverage as B is not in quarters",
+            "bs_b == 2'd1 ? {m_cvg, 2'b00}",
+            "bs_b == 2'd1 ? {2'b00, m_cvg}",
+        ),
+        (
+            "B as one less A is A",
+            "wire [4:0]  b_b   = bs_b == 2'd0 ? ~b_a :",
+            "wire [4:0]  b_b   = bs_b == 2'd0 ? b_a :",
+        ),
+        (
+            "the fog colour's alpha as A is the blend colour's",
+            "bs_a == 2'd1 ? fog_a",
+            "bs_a == 2'd1 ? blend[7:0]",
+        ),
+        (
+            "SHADE's alpha as A is the combiner's",
+            "bs_a == 2'd2 ? sha5",
+            "bs_a == 2'd2 ? al5",
+        ),
+        (
+            "A is alpha's low five bits",
+            "wire [4:0]  b_a   = b_a8[7:3];",
+            "wire [4:0]  b_a   = b_a8[4:0];",
+        ),
+        (
+            "the divisor lacks its four",
+            "{1'b0, b_a[4:2]} + {1'b0, b_b[4:2]} + 4'd1;",
+            "{1'b0, b_a[4:2]} + {1'b0, b_b[4:2]};",
+        ),
+        (
+            "the blender's quotient is not held to 255",
+            "quot = q[30:25] != 6'd0 ? 8'hFF : q[24:17];",
+            "quot = q[24:17];",
+        ),
+        (
+            "a pixel of full alpha blends all the same",
+            "wire        b_full   = bs_a == 2'd0 && bs_b == 2'd0 && al5 == 8'hFF;",
+            "wire        b_full   = 1'b0;",
+        ),
+        (
+            "full alpha passes through whatever A and B are",
+            "wire        b_full   = bs_a == 2'd0 && bs_b == 2'd0 && al5 == 8'hFF;",
+            "wire        b_full   = al5 == 8'hFF;",
+        ),
+        (
+            "color_on_cvg is ignored",
+            "wire        keep_mem = om_coc && !overflow;",
+            "wire        keep_mem = 1'b0;",
+        ),
+        (
+            "color_on_cvg writes M where coverage overflows too",
+            "wire        keep_mem = om_coc && !overflow;",
+            "wire        keep_mem = om_coc;",
+        ),
+        (
+            "color_on_cvg writes P",
+            "alt_f <= keep_mem ? b_m : b_p;",
+            "alt_f <= b_p;",
+        ),
+        (
+            "a blended pixel's clamped coverage wraps",
+            "overflow ? 3'd7 : cv_sum[2:0];",
+            "cv_sum[2:0];",
+        ),
+        (
+            "wrapped coverage is clamped",
+            ": om_cvg == 2'd1 ? cv_sum[2:0]",
+            ": om_cvg == 2'd1 ? cvg_clamp",
+        ),
+        (
+            "memory's coverage is not saved",
+            ": om_cvg == 2'd2 ? 3'd7 : m_cvg;",
+            ": 3'd7;",
+        ),
+        (
+            "two channels of the blender take each other's product",
+            "pp_r <= x_p[27:14];",
+            "pp_r <= x_p[13:0];",
+        ),
     ];
     let original = sources();
     let mut missed = Vec::new();
+    let mut tried = 0;
     // RETICLE_RDP_FAULTS names the faults to try, by a part of what they
     // are called, with commas between: all of them is a quarter of an hour.
     let only = std::env::var("RETICLE_RDP_FAULTS").ok();
@@ -1206,6 +1508,7 @@ fn a_broken_rdp_does_not_pass() {
             *text = text.replace(from, to);
         }
         assert_eq!(found, 1, "the fault `{what}` no longer fits the RTL");
+        tried += 1;
         let design = design_from(&broken);
         let caught = committed_cases().iter().any(|case| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1217,6 +1520,7 @@ fn a_broken_rdp_does_not_pass() {
             missed.push(what);
         }
     }
+    println!("{} faults tried", tried);
     assert!(missed.is_empty(), "the corpus did not notice: {missed:#?}");
 }
 
@@ -1365,21 +1669,55 @@ fn clocks_a_pixel() {
     let op = |n: u64| n << 56;
     // (what, the triangle's attribute bits, mode bits, what the combiner's D is)
     for (what, attrs, modes, d) in [
-        ("flat", 0u64, 0u64, 3u64),
-        ("shaded", 4, 0, 4),
-        ("textured, point sampled", 2, 1 << 43, 1),
-        ("textured, filtered", 2, 1 << 43 | 1 << 45, 1),
+        ("flat", 0u64, 0u64, 3 << 6 | 3u64),
+        ("shaded", 4, 0, 4 << 6 | 4),
+        ("textured, point sampled", 2, 1 << 43, 1 << 6 | 1),
+        ("textured, filtered", 2, 1 << 43 | 1 << 45, 1 << 6 | 1),
         (
             "textured, filtered, perspective",
             2,
             1 << 43 | 1 << 45 | 1 << 51,
-            1,
+            1 << 6 | 1,
         ),
         (
             "shaded and textured, filtered, perspective",
             6,
             1 << 43 | 1 << 45 | 1 << 51,
-            1,
+            1 << 6 | 1,
+        ),
+        // Image read and a forced blend with memory by the combiner's alpha.
+        (
+            "flat, blended with memory",
+            0,
+            1 << 14 | 1 << 6 | 1 << 22,
+            3 << 6 | 3,
+        ),
+        (
+            "textured, filtered, perspective, blended with memory",
+            2,
+            1 << 43 | 1 << 45 | 1 << 51 | 1 << 14 | 1 << 6 | 1 << 22,
+            1 << 6 | 1,
+        ),
+        // 2-cycle: the two textures mixed by the primitive's alpha, then
+        // times SHADE; fog by SHADE's alpha in the first pass and a
+        // forced blend with memory in the second.
+        (
+            "2-cycle, flat",
+            0,
+            1 << 52 | 1 << 14 | 1 << 6 | 1 << 20,
+            3 << 15 | 3 << 9 | 5,
+        ),
+        (
+            "2-cycle, two textures point sampled, shaded, blended",
+            6,
+            1 << 52 | 1 << 43 | 1 << 42 | 1 << 51 | 1 << 14 | 1 << 6 | 1 << 20,
+            1 << 52 | 2 << 28 | 10 << 47 | 2 << 15 | 1 << 9 | 4 << 32 | 4,
+        ),
+        (
+            "2-cycle, two textures filtered, perspective, shaded, blended",
+            6,
+            1 << 52 | 1 << 43 | 1 << 42 | 1 << 45 | 1 << 51 | 1 << 14 | 1 << 6 | 1 << 20,
+            1 << 52 | 2 << 28 | 10 << 47 | 2 << 15 | 1 << 9 | 4 << 32 | 4,
         ),
     ] {
         let mut list = vec![
@@ -1389,8 +1727,10 @@ fn clocks_a_pixel() {
             op(0x3A) | 0x8040_20FF,
             op(0x35) | 2 << 51 | 8 << 41 | 5 << 14 | 5 << 4,
             op(0x32) | (31 << 2) << 12 | (31 << 2),
+            op(0x35) | 2 << 51 | 8 << 41 | 1 << 24 | 5 << 14 | 5 << 4,
+            op(0x32) | 1 << 24 | (31 << 2) << 12 | (31 << 2),
             // PRIMITIVE, SHADE or TEX0 as D.
-            op(0x3C) | d << 6 | d,
+            op(0x3C) | d,
             // Left major: upright at 0, the other edge 4/3 of a pixel a line.
             op(0x08 | attrs) | 1 << 55 | 960 << 32 | 960 << 16,
             0,

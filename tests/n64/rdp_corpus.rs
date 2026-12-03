@@ -992,6 +992,318 @@ fn textured(name: String, seed: u64, size: u64, prims: u64) -> Case {
     handed_over(name, list, &mut rng, Some(seed))
 }
 
+/// SET_OTHER_MODES for a list that blends, in 1-cycle or 2-cycle mode;
+/// whether it reads texels through the palette; and whether the blender
+/// reads SHADE's alpha. The texture's bits as [`texture_modes`] has
+/// them, both `bi_lerp`s set; all sixteen bits of the blender's
+/// selects at random; and `force_blend`, image read, `cvg_x_alpha`,
+/// `alpha_cvg_select` and `color_on_cvg` each at random. Never depth,
+/// alpha dither or `tex_lod_en`. `shade` is whether SHADE's alpha may be
+/// a blender input: where it may not, that select is the combiner's.
+fn blend_modes(rng: &mut Rng, two: bool, shade: bool) -> (u64, bool, bool) {
+    let mut m = u64::from(two) << 52 | 3 << 38 | 3 << 36 | 1 << 43 | 1 << 42;
+    let mut selects = rng.below(1 << 16);
+    for at in [8, 10] {
+        if !shade && selects >> at & 3 == 2 {
+            selects &= !(3 << at);
+        }
+    }
+    let reads = selects >> 10 & 3 == 2 || (two && selects >> 8 & 3 == 2);
+    m |= selects << 16;
+    m |= rng.below(4) << 8;
+    m |= rng.below(2) << 3;
+    if rng.chance(25) {
+        m |= 1;
+    }
+    m |= u64::from(rng.chance(50)) << 14;
+    m |= u64::from(rng.chance(30)) << 13;
+    m |= u64::from(rng.chance(30)) << 12;
+    m |= u64::from(rng.chance(20)) << 7;
+    m |= u64::from(rng.chance(65)) << 6;
+    let tlut = rng.chance(30);
+    m |= u64::from(tlut) << 47 | rng.below(2) << 46;
+    m |= rng.below(2) << 51;
+    m |= u64::from(rng.chance(50)) << 45;
+    m |= rng.below(2) << 44;
+    (op(0x2F) | m, tlut, reads)
+}
+
+/// SET_COMBINE_MODE with both cycles meant, and whether it reads SHADE.
+/// The first cycle reads TEX0, TEX1 — the second texture — and the
+/// rest; the second reads COMBINED and its alpha, TEX0 and the rest.
+/// **Never TEX1 in the second cycle**, which is the next pixel's and
+/// which the model reports on a line's last pixel: the directed case
+/// `next_texel` has that. Nor noise, nor LOD_FRACTION, which alpha's C
+/// reads at select 0.
+fn blend_combine(rng: &mut Rng) -> (u64, bool) {
+    let shade = rng.chance(33);
+    let mut reads = false;
+    let mut word = op(0x3C);
+    // (A, B, C, D, alpha A, alpha B, alpha C, alpha D) and where each goes.
+    let places = [
+        [52, 28, 47, 15, 44, 12, 41, 9],
+        [37, 24, 32, 6, 21, 3, 18, 0],
+    ];
+    for (cycle, at) in places.iter().enumerate() {
+        let tex: &[u64] = if cycle == 0 {
+            &[1, 1, 2, 2]
+        } else {
+            &[0, 0, 1, 1]
+        };
+        let mut choose = |rng: &mut Rng, from: &[u64]| {
+            let n = rng.below((from.len() + tex.len()) as u64) as usize;
+            let v = if n < tex.len() {
+                tex[n]
+            } else {
+                from[n - tex.len()]
+            };
+            if !shade && (v == 4 || v == 11) {
+                return 3;
+            }
+            reads |= v == 4 || v == 11;
+            v
+        };
+        let a = choose(rng, &[3, 4, 5, 6, 8]);
+        let b = choose(rng, &[3, 4, 5, 6, 7, 8]);
+        let c = choose(rng, &[3, 4, 5, 6, 8, 10, 11, 12, 14, 15, 16]);
+        let c = match (cycle, c, rng.below(6)) {
+            // TEX0's alpha, the second texture's, COMBINED's.
+            (0, _, 0) => 8,
+            (0, _, 1) => 9,
+            (1, _, 0) => 7,
+            (1, _, 1) => 8,
+            _ => c,
+        };
+        let d = choose(rng, &[3, 4, 5, 6, 7]);
+        let aa = choose(rng, &[3, 4, 5, 6, 7]);
+        let ab = choose(rng, &[3, 4, 5, 6, 7]);
+        // Alpha's C at 0 is LOD_FRACTION.
+        let ac = match choose(rng, &[3, 4, 5, 6, 7]) {
+            0 => 1,
+            v => v,
+        };
+        let ad = choose(rng, &[3, 4, 5, 6, 7]);
+        for (v, shift) in [a, b, c, d, aa, ab, ac, ad].into_iter().zip(at) {
+            word |= v << shift;
+        }
+    }
+    (word, reads)
+}
+
+/// One generated case of the whole pixel pipeline as far as the RTL has
+/// it — textures, one or both cycles of the combiner, the alpha fixup,
+/// image read and the blender — on an image of `size`: a textured
+/// list as [`textured`] makes one, with [`blend_modes`] and
+/// [`blend_combine`] for its modes. In 2-cycle mode the tile after a
+/// primitive's is its second texture, and is made one whose texels the
+/// model has, too.
+fn blended(name: String, seed: u64, size: u64, two: bool, prims: u64) -> Case {
+    let mut rng = Rng(seed | 1);
+    for _ in 0..8 {
+        rng.next();
+    }
+    let width = 8 + rng.below(25);
+    let height = 16;
+    let (first, mut reads_c) = blend_combine(&mut rng);
+    let shade = rng.chance(25);
+    let (modes, mut tlut, mut reads_m) = blend_modes(&mut rng, two, shade);
+    let mut list = vec![
+        op(0x3F) | size << 51 | (width - 1) << 32 | u64::from(IMAGE),
+        scissor(&mut rng, width, height),
+        modes,
+        first,
+        op(0x38) | rng.next() >> 32,
+        op(0x39) | rng.next() >> 32,
+        op(0x3A) | rng.next() >> 24,
+        op(0x3B) | rng.next() >> 32,
+        op(0x2A) | rng.next() >> 8,
+        op(0x2B) | rng.next() >> 8,
+        op(0x2C) | rng.next() >> 8,
+    ];
+    list.push(op(0x3D) | 2 << 51 | 63 << 32 | u64::from(TEXTURE));
+    list.push(op(0x35) | 2 << 51 | 7 << 24);
+    list.push(op(0x33) | 7 << 24 | 2047 << 12);
+    list.push(texture_image(&mut rng));
+    let mut kinds = [(0u64, 0u64); 8];
+    for tile in 0..8 {
+        kinds[tile as usize] = (rng.below(5), rng.below(4));
+        let (format, size) = kinds[tile as usize];
+        list.push(sampled_tile(&mut rng, tile, format, size));
+        list.push(tile_size(&mut rng, tile));
+    }
+    for _ in 0..prims {
+        let tile = rng.below(8);
+        let reads = reads_c || reads_m;
+        match rng.below(20) {
+            0..=11 => {
+                let which = rng.below(12);
+                let plain = !reads && which < 2;
+                let tile = if plain { 0 } else { tile };
+                for t in [tile, (tile + 1) & 7] {
+                    if t != tile && !two {
+                        continue;
+                    }
+                    let kind = &mut kinds[t as usize];
+                    if !texel_fits(kind.0, kind.1, tlut) {
+                        kind.0 = if kind.1 == 1 {
+                            4
+                        } else {
+                            pick(&mut rng, &[0, 0, 3])
+                        };
+                        if !texel_fits(kind.0, kind.1, tlut) {
+                            kind.0 = 0;
+                        }
+                        let (format, size) = *kind;
+                        list.push(sampled_tile(&mut rng, t, format, size));
+                    }
+                }
+                if plain {
+                    list.push(rectangle_at(&mut rng, width, height));
+                } else if !reads && which < 7 {
+                    list.extend(sampled_rectangle(&mut rng, width, height, tile));
+                } else {
+                    list.extend(textured_triangle(&mut rng, width, height, reads, tile));
+                }
+            }
+            12 | 13 => {
+                kinds[tile as usize] = (rng.below(5), rng.below(4));
+                let (format, size) = kinds[tile as usize];
+                list.push(sampled_tile(&mut rng, tile, format, size));
+            }
+            14 => list.push(tile_size(&mut rng, tile)),
+            15 => match rng.below(4) {
+                0 => list.push(load_block(&mut rng, tile)),
+                1 => list.push(load_tile(&mut rng, tile)),
+                2 => list.push(load_tlut(&mut rng, tile)),
+                _ => list.push(texture_image(&mut rng)),
+            },
+            16 => {
+                let shade = rng.chance(25);
+                let (word, t, r) = blend_modes(&mut rng, two, shade);
+                list.push(word);
+                tlut = t;
+                reads_m = r;
+            }
+            17 => {
+                let (word, r) = blend_combine(&mut rng);
+                list.push(word);
+                reads_c = r;
+            }
+            18 => {
+                let which = [0x38, 0x39, 0x3A, 0x3B, 0x2A, 0x2B, 0x2C][rng.below(7) as usize];
+                let bits = if which == 0x3A { 24 } else { 32 };
+                list.push(op(which) | rng.next() >> bits);
+            }
+            _ => match rng.below(3) {
+                0 => list.push(scissor(&mut rng, width, height)),
+                1 => list.push(op(0x29)),
+                _ => {
+                    list.push(op(pick(&mut rng, &[0x00, 0x26, 0x27, 0x28, 0x31])) | rng.next() >> 8)
+                }
+            },
+        }
+    }
+    handed_over(name, list, &mut rng, Some(seed))
+}
+
+/// TEX1 where it is the first texture of the line's next pixel: in
+/// 1-cycle mode, and in the second cycle of two. The model reports the
+/// pixel whose next has no coverage, which is where the part reads
+/// garbage, so a generated list cannot have this: every line ends. But
+/// the next pixel may be covered and not drawn. Without anti-aliasing a
+/// pixel is drawn when its own corner is covered, and:
+///
+/// * with the major edge on the left the next pixel is the one to the
+///   right, and a right edge that leans two pixels a line leaves the
+///   pixel after the last drawn one with a sample inside it on a lower
+///   subline;
+/// * with the major edge on the right the next pixel is the one to the
+///   left, and a left edge a quarter of a pixel past a corner leaves
+///   that pixel covered but for its corner.
+///
+/// Four triangles of four lines, those two shapes in each mode. In
+/// 1-cycle mode the colour is TEX1. In 2-cycle mode the first cycle is
+/// TEX0 and TEX1 mixed by the primitive colour's alpha — the pixel's
+/// two textures — and the second is that, the second texture again as
+/// TEX0, and the next pixel's first as TEX1; it is filtered. Lines are
+/// longer than a piece of the buffer, so that a piece ends inside one.
+fn next_texel() -> Case {
+    // S a texel a pixel, T a texel a line; W nothing that is read.
+    let texture = [0, 0x0020 << 48, 0, 0, 0x0020 << 32, 0x0020 << 32, 0, 0];
+    let left = |tile: u64, line: u64| {
+        let mut w = vec![
+            op(0x0A)
+                | 1 << 55
+                | tile << 48
+                | (4 * line + 16) << 32
+                | (4 * line + 16) << 16
+                | (4 * line),
+            13 << 48,
+            2 << 48,
+            (4 << 16 | 0x8000) << 32 | 0x2_0000,
+        ];
+        w.extend(texture);
+        w
+    };
+    let right = |tile: u64, line: u64| {
+        let mut w = vec![
+            op(0x0A) | tile << 48 | (4 * line + 16) << 32 | (4 * line + 16) << 16 | (4 * line),
+            (4 << 16 | 0x4000) << 32,
+            13 << 48,
+            (4 << 16 | 0x4000) << 32,
+        ];
+        w.extend(texture);
+        w
+    };
+    let mut list = vec![
+        op(0x3F) | 3 << 51 | 15 << 32 | u64::from(IMAGE),
+        op(0x2D) | (16 << 2) << 12 | (16 << 2),
+        op(0x3D) | 2 << 51 | 63 << 32 | u64::from(TEXTURE),
+        op(0x35) | 2 << 51 | 7 << 24,
+        op(0x33) | 7 << 24 | 2047 << 12,
+        // Two tiles of sixteen texels by sixteen, apart in TMEM.
+        op(0x35) | 2 << 51 | 4 << 41 | 4 << 14 | 4 << 4,
+        op(0x35) | 2 << 51 | 4 << 41 | 64 << 32 | 1 << 24 | 4 << 14 | 4 << 4,
+        op(0x3A) | 0x1234_5660,
+        op(0x3B) | 0x80C0_40FF,
+        // 1-cycle: TEX1, colour and alpha.
+        op(0x2F) | 1 << 43 | 3 << 38 | 3 << 36 | 2 << 8,
+        op(0x3C) | 2 << 6 | 2,
+    ];
+    list.extend(left(0, 0));
+    list.extend(right(0, 4));
+    // 2-cycle, filtered: (TEX0 - TEX1) * PRIMITIVE's alpha + TEX1, then
+    // (TEX1 - COMBINED) * ENVIRONMENT + TEX0.
+    list.push(op(0x2F) | 1 << 52 | 1 << 45 | 1 << 43 | 1 << 42 | 3 << 38 | 3 << 36 | 2 << 8);
+    list.push(
+        op(0x3C) | 1 << 52 | 10 << 47 | 2 << 28 | 2 << 15 | 2 << 9 | 2 << 37 | 5 << 32 | 1 << 6 | 2,
+    );
+    list.extend(left(0, 8));
+    list.extend(right(0, 12));
+    list.push(op(0x29));
+    let end = LIST + 8 * list.len() as u32;
+    let mut case = Case {
+        name: "next_texel".to_owned(),
+        list,
+        accesses: vec![
+            Access {
+                write: true,
+                reg: 0,
+                value: LIST,
+            },
+            Access {
+                write: true,
+                reg: 1,
+                value: end,
+            },
+        ],
+        texture: Some(0x7E81),
+        ..Case::default()
+    };
+    run_on_executor(&mut case);
+    case
+}
+
 /// The registers on their own: masking, START held while pending, an
 /// empty transfer, FREEZE pausing and resuming, FLUSH, and a command
 /// split over two writes of END.
@@ -1268,11 +1580,17 @@ fn texture_print() -> Case {
 }
 
 /// The corpus: the registers, the small print, the reciprocal, the
-/// texture's small print, then `count` generated
+/// texture's small print, the next pixel's texel, then `count` generated
 /// cases of each of the seven kinds from `seed`, and as many of copy
 /// mode.
 pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
-    let mut all = vec![registers(), small_print(), reciprocal(), texture_print()];
+    let mut all = vec![
+        registers(),
+        small_print(),
+        reciprocal(),
+        texture_print(),
+        next_texel(),
+    ];
     for n in 0..count {
         for (kind, fill, size, shade) in [
             ("fill8", true, 1, false),
@@ -1304,6 +1622,17 @@ pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 .wrapping_add(u64::from(n) * 131 + 2000 + 16 * size);
             all.push(textured(format!("{kind}_{n}"), s, size, 2 * prims));
+        }
+        for (kind, size, two) in [
+            ("blend16", 2, false),
+            ("blend32", 3, false),
+            ("two16", 2, true),
+            ("two32", 3, true),
+        ] {
+            let s = seed
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(u64::from(n) * 131 + 3000 + 16 * size + 128 * u64::from(two));
+            all.push(blended(format!("{kind}_{n}"), s, size, two, prims * 3 / 2));
         }
     }
     all
