@@ -518,12 +518,24 @@ const WR_LEN: u32 = 0x0C;
 const STATUS: u32 = 0x10;
 
 // ---------------------------------------------------------------------------
-// The reference: the wiki's "DMA Transfers" section, as a program
+// The reference: the wiki's "DMA Transfers" section, as a program, with
+// two rules of n64-systemtest's in place of the wiki's reading
 // ---------------------------------------------------------------------------
 
 /// What a DMA from the bus into RDRAM leaves, by the n64brew wiki's
-/// Parallel Interface page: the bytes written, and the two address
-/// registers and PI_WR_LEN's readback afterwards.
+/// Parallel Interface page and n64-systemtest's `cart_memory/dma.rs`:
+/// the bytes written, and the two address registers and PI_WR_LEN's
+/// readback afterwards.
+///
+/// The ROM's measurements decide two things the wiki reads otherwise
+/// or not at all, as `tests/n64/machine.rs`'s `pi_dma_to_rdram` fits
+/// them (and that executor passes every test of that file): where
+/// PI_DRAM_ADDR goes after a block, and the block after a first one
+/// the page's end cut short. This reference once followed the wiki for
+/// the first — "rounded up to the next 8 byte alignment at the end of
+/// the first block", and `dram + fetched` after any other — and the
+/// RTL with it; the ROM's tests then failed on the console, seen as
+/// reads of PI_DRAM_ADDR the lockstep run had to give the executor.
 struct Outcome {
     written: BTreeMap<u32, u8>,
     dram: u32,
@@ -537,6 +549,7 @@ fn reference(dram0: u32, cart0: u32, len_reg: u32) -> Outcome {
     let mut left = len_reg + 1;
     let mut written = BTreeMap::new();
     let mut first = true;
+    let mut cut = 0;
     let first_mis = dram & 7;
     while left > 0 {
         // "the misalignment is the value of the last 3 bits"; only the
@@ -544,8 +557,11 @@ fn reference(dram0: u32, cart0: u32, len_reg: u32) -> Outcome {
         let mis = if first { dram & 7 } else { 0 };
         // "the smallest between the remaining length, the end of the
         // current RDRAM page, and 128 bytes"; in the first block the
-        // buffer is filled from the misalignment, which leaves it less.
-        let block = left.min(0x800 - (dram & 0x7FF)).min(128 - mis);
+        // buffer is filled from the misalignment, which leaves it less;
+        // and [T] the block after a first one that ended inside its
+        // eight bytes is short by that misalignment too.
+        let room = (128 - if first { mis } else { cut }).min(0x800 - (dram & 0x7FF));
+        let block = left.min(room);
         // "All PI accesses are always 16-bit long, so if the block size
         // was odd ... one extra byte will be fetched".
         let fetched = block.div_ceil(2) * 2;
@@ -556,31 +572,29 @@ fn reference(dram0: u32, cart0: u32, len_reg: u32) -> Outcome {
             buffer[(mis + 2 * i + 1) as usize] = lo(word);
         }
         let base = dram & !7;
-        let (from, to) = if first {
+        let end = if first {
             // Written to the byte; the end counted from index 0 of the
-            // buffer and not from the misalignment; and "if the first
-            // block reaches the end of the 128 byte buffer, the last 2
-            // bytes of the buffer are always written back in full".
-            let end = if mis + block == 127 { block + 1 } else { block };
-            (mis, end)
+            // buffer and not from the misalignment; and the byte after
+            // the block when it ends one short of its room — "if the
+            // first block reaches the end of the 128 byte buffer, the
+            // last 2 bytes of the buffer are always written back in
+            // full", and [T] the page's end likewise.
+            if block + 1 == room { block + 1 } else { block }
         } else {
             // "If an extra byte was fetched ... that byte is also
             // written to RDRAM."
-            (0, fetched)
+            fetched
         };
-        for i in from..to.max(from) {
+        for i in mis..end.max(mis) {
             let at = base + i;
             if at < 0x0080_0000 {
                 written.insert(at, buffer[i as usize]);
             }
         }
-        dram = if first {
-            // "RDRAM address register is always rounded up to the next
-            // 8 byte alignment at the end of the first block."
-            base + (mis + block).div_ceil(8) * 8
-        } else {
-            dram + fetched
-        } & 0x00FF_FFFE;
+        // [T] The block's eight-byte boundary and the bytes it counts as
+        // written, rounded up to eight.
+        cut = if first && mis + end <= 8 { mis } else { 0 };
+        dram = (base + end.div_ceil(8) * 8) & 0x00FF_FFFE;
         cart = cart.wrapping_add(fetched);
         left -= block;
         first = false;
@@ -703,9 +717,12 @@ fn dma_does_what_the_wiki_says_a_console_does() {
     let first = rom_word(ROM);
     assert_eq!(w[&(base + 6)], (first >> 8) as u8);
     assert_eq!(w[&(base + 7)], lo(first));
-    // "RDRAM address register is always rounded up to the next 8 byte
-    // alignment at the end of the first block": 6 + 8 is 14, so 16.
-    assert_eq!(pi.read_reg(DRAM_ADDR), base + 16);
+    // The wiki: "RDRAM address register is always rounded up to the next
+    // 8 byte alignment at the end of the first block", which this test
+    // read as 6 + 8 is 14, so 16. n64-systemtest's "DMA CART -> RDRAM
+    // (misaligned)" measures 2 on, the next boundary: the two bytes
+    // written, rounded up to eight from the block's boundary.
+    assert_eq!(pi.read_reg(DRAM_ADDR), base + 8);
     assert_eq!(pi.read_reg(CART_ADDR), ROM + 8);
 
     // "if misalignment is 6 and the length is 1024 ... Block size is
@@ -787,8 +804,9 @@ fn dma_matches_the_reference_at_every_misalignment_and_length() {
         200, 249, 250, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 300, 383, 384, 511, 640,
     ]);
     let mut runs = 0;
-    // Far from the end of an RDRAM page, 0x20 from it, and 0x7E from it.
-    for page_left in [0x800u32, 0x20, 0x7E] {
+    // Far from the end of an RDRAM page, 0x20 from it, 0x7E from it, and
+    // 8 from it, where n64-systemtest puts its "end of page" cases.
+    for page_left in [0x800u32, 0x20, 0x7E, 0x8] {
         for mis in [0u32, 2, 4, 6] {
             let dram = 0x0003_0800 - page_left + mis;
             for &len in &lengths {
@@ -802,6 +820,138 @@ fn dma_matches_the_reference_at_every_misalignment_and_length() {
         "{runs} transfers agreed with the reference in {} clocks",
         pi.cycle
     );
+}
+
+/// One of n64-systemtest's transfers (`cart_memory/dma.rs`,
+/// `test_pidma_transfer`): `want[x]` is which byte of the bus lands at
+/// `x` past the RDRAM address, or `None` for one left alone.
+fn systemtest_case(
+    pi: &mut Pi<'_>,
+    dram: u32,
+    len: u32,
+    want: &[Option<u32>],
+    cart_inc: u32,
+    dram_inc: u32,
+) {
+    let what = format!("{len} bytes at RDRAM {dram:#x}");
+    let got = run_dma(pi, dram, ROM, len - 1);
+    let mut expect = BTreeMap::new();
+    for (x, from) in want.iter().enumerate() {
+        if let Some(i) = from {
+            let word = rom_word(ROM + (i & !1));
+            let b = if i & 1 == 0 {
+                (word >> 8) as u8
+            } else {
+                lo(word)
+            };
+            expect.insert(dram + u32::try_from(x).expect("small"), b);
+        }
+    }
+    // The ROM looks at 16 bytes either side and no further.
+    let got: BTreeMap<u32, u8> = got
+        .into_iter()
+        .filter(|(a, _)| {
+            *a + 16 >= dram && *a < dram + u32::try_from(want.len()).expect("small") + 16
+        })
+        .collect();
+    assert_eq!(got, expect, "{what}: the bytes");
+    assert_eq!(
+        pi.read_reg(CART_ADDR) - ROM,
+        cart_inc,
+        "{what}: PI_CART_ADDR"
+    );
+    assert_eq!(
+        pi.read_reg(DRAM_ADDR) - dram,
+        dram_inc,
+        "{what}: PI_DRAM_ADDR"
+    );
+    pi.write_reg(STATUS, 2);
+}
+
+/// n64-systemtest's own expectations of a console for "DMA CART -> RDRAM
+/// (small sizes)", "(misaligned)" and "(misaligned, end of page)",
+/// transcribed from `cart_memory/dma.rs` **[T]** and not from the
+/// reference above, so the reference's fit to them is checked here too.
+#[test]
+fn dma_does_what_n64_systemtest_measures() {
+    let mut pi = Pi::new(13);
+    let page = 0x0006_0000;
+    let round8 = |n: u32| (n + 7) & !7;
+    // Small sizes, aligned, 16 into a page.
+    for len in [1u32, 2, 3, 4, 5, 7, 124, 125, 126, 127, 128, 129, 131, 133] {
+        let actual = if len >= 126 { (len + 1) & !1 } else { len };
+        let want: Vec<Option<u32>> = (0..actual).map(Some).collect();
+        systemtest_case(
+            &mut pi,
+            page + 16,
+            len,
+            &want,
+            (actual + 1) & !1,
+            round8(actual),
+        );
+    }
+    // Misaligned by 6, 16 into a page: the first block's last six bytes
+    // are a hole.
+    let mis = 6u32;
+    for len in [1u32, 2, 6, 7, 8, 16, 119, 120, 121, 122, 128, 284] {
+        let rom = if len >= 126 - mis {
+            (len + 1) & !1
+        } else {
+            len
+        };
+        let actual = if rom < 128 - mis {
+            rom.saturating_sub(mis)
+        } else {
+            rom
+        };
+        let want: Vec<Option<u32>> = (0..actual)
+            .map(|x| (!(128 - 2 * mis..128 - mis).contains(&x)).then_some(x))
+            .collect();
+        let dram_inc = round8(actual + mis) - mis;
+        systemtest_case(
+            &mut pi,
+            page + 16 + mis,
+            len,
+            &want,
+            (rom + 1) & !1,
+            dram_inc,
+        );
+    }
+    // Misaligned by 2 and by 6, eight bytes before a page's end.
+    for (mis, lens) in [
+        (2u32, &[1u32, 2, 4, 6, 7, 8, 16, 131, 132, 133, 224][..]),
+        (6, &[1, 2, 4, 6, 7, 8, 16, 123, 124, 125, 126, 224][..]),
+    ] {
+        for &len in lens {
+            let rom = if len >= 8 - mis { (len + 1) & !1 } else { len };
+            let mut actual = if rom < 8 - mis {
+                rom.saturating_sub(mis)
+            } else {
+                rom
+            };
+            if (mis == 2 && actual >= 134) || (mis == 6 && actual >= 124) {
+                actual += mis;
+            }
+            let want: Vec<Option<u32>> = (0..actual)
+                .map(|x| match (mis, x) {
+                    (2, 4..=5 | 132..=133) | (6, 0..=1 | 124..=129) => None,
+                    (2, 134..) => Some(x - 2),
+                    (6, 130..) => Some(x - 6),
+                    _ => Some(x),
+                })
+                .collect();
+            let dram_inc = round8(actual + mis) - mis;
+            systemtest_case(
+                &mut pi,
+                page + 0x800 - 8 + mis,
+                len,
+                &want,
+                (rom + 1) & !1,
+                dram_inc,
+            );
+        }
+    }
+    pi.check();
 }
 
 #[test]

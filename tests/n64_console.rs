@@ -567,8 +567,9 @@ mi_ok:  li    t1, 2
         beqz  t1, clr_ok
         nop
         ori   s0, s0, 2
-clr_ok: lw    t1, 0x00(t0)                # PI_DRAM_ADDR after: DEST + 300
-        li    t2, DEST + 300
+clr_ok: lw    t1, 0x00(t0)                # PI_DRAM_ADDR after: DEST + 304, the last
+                                          # block of 44 rounded up to eight
+        li    t2, DEST + 304
         beq   t1, t2, adr_ok
         nop
         ori   s0, s0, 4

@@ -144,9 +144,9 @@ the wiki's "DMA Transfers" section, and the name of the place in
 | "if the block size was odd ... one extra byte will be fetched", and in a block after the first "that byte is also written to RDRAM" | 129, 131, 255, 257 bytes write one more |
 | the first block "is filled starting from the index matching the misalignment", so it holds 128 less the misalignment | 1024 bytes at misalignment 6: a first block of 122 |
 | the first block is written "at the byte granularity", so "odd length transfers in the first block appear to work correctly" | 1, 3, 77, 125 bytes write exactly that |
-| "if the first block reaches the end of the 128 byte buffer, the last 2 bytes of the buffer are always written back in full" | 127 bytes write 128; at misalignment 6, 121 are counted as 122 |
+| "if the first block reaches the end of the 128 byte buffer, the last 2 bytes of the buffer are always written back in full" | 127 bytes write 128; at misalignment 6, 121 are counted as 122. **And at a page's end likewise [T]**: a first block one byte short of the page's end writes that byte too |
 | "the hardware is counting the block length starting from index 0 of the buffer, even though the first byte was actually placed at the index matching the misalignment" | 8 bytes at misalignment 6 write 2; of 122 the last 6 are not written, leaving a hole |
-| "RDRAM address register is always rounded up to the next 8 byte alignment at the end of the first block" | `PI_DRAM_ADDR` after 8 bytes at misalignment 6 is 16 on |
+| ~~"RDRAM address register is always rounded up to the next 8 byte alignment at the end of the first block"~~, read here as the misalignment and the block together rounded up — **the ROM measures otherwise [T]**, below | `PI_DRAM_ADDR` after 8 bytes at misalignment 6 is 2 on, not 16 |
 | a second length written continues from where the registers were left | `a_dma_continues_where_the_last_one_ended` |
 | `PI_WR_LEN` reads `0x7F`, or after fewer than 8 bytes `0x7F` less the misalignment | `0x7B` after 6 bytes at misalignment 4 |
 
@@ -155,6 +155,35 @@ Words go into RDRAM through one port of
 sixteenth word of the console's memory, so that none crosses a 512-word
 row. The last byte of an odd first block is a word written with one byte
 enable.
+
+**Two rules are n64-systemtest's and not the wiki's** (2026-12-04).
+The ROM's "DMA CART -> RDRAM" tests (`cart_memory/dma.rs`) give, for
+transfers its authors ran on a console, the bytes written and how far
+each address register moved **[T]**; the executor of `tests/n64` was
+fitted to them and passes all of them (`tests/n64/machine.rs`,
+`pi_dma_to_rdram`). This block followed the wiki's reading instead, and
+on the console those tests failed — seen in the lockstep run of the ROM
+on the RTL as reads of `PI_DRAM_ADDR` and of the bytes the executor had
+to be given (`examples/n64/README.md`, "How far a libdragon ROM gets").
+Now:
+
+* **After every block, `PI_DRAM_ADDR` is the block's eight-byte boundary
+  plus the bytes it counts as written, rounded up to eight** — the extra
+  byte of an odd block included, the misalignment not. An aligned
+  transfer of 129 bytes leaves it 136 on, where the wiki's reading left
+  130; 8 bytes at misalignment 6 leave it 2 on, at the next boundary,
+  where the reading above left 16 on. The wiki's sentence is about the
+  first block and says "rounded up"; which bytes are rounded it does not
+  say, and the reading taken here was wrong.
+* **When a first block was cut by the page's end inside its first eight
+  bytes, the next block is short by the misalignment too** — the ROM's
+  "end of page" cases at misalignments 2 and 6. Nothing in the wiki
+  describes it, and nothing here explains it: it is fitted.
+
+`dma_does_what_n64_systemtest_measures` transcribes the ROM's own
+expected values for its "small sizes", "misaligned" and "misaligned,
+end of page" cases, so the reference the RTL is compared with is held
+to them too.
 
 **Where the wiki's two statements meet, this is the reading taken.** It
 says odd lengths up to 119 at misalignment 6 "work correctly" and also
@@ -210,7 +239,8 @@ varying number of cycles.
 | Test | Catches | Does not catch |
 |---|---|---|
 | `dma_does_what_the_wiki_says_a_console_does` | the block departing from the wiki's own worked examples, each asserted as the number the wiki gives | the wiki being wrong, or right and misread where it gives no example |
-| `dma_matches_the_reference_at_every_misalignment_and_length` | any difference from a reference written from the same page, over 1 896 transfers: four misalignments, every length to 140 and eighteen beyond to 640, at three distances from an RDRAM page's end — which bytes are written, their values, both addresses, the length's readback, the status | **the reading itself**: the reference and the RTL are one reader's. A wrong carry or block boundary shows; a wrong rule does not |
+| `dma_matches_the_reference_at_every_misalignment_and_length` | any difference from a reference written from the same page and the ROM's two rules, over 2 528 transfers: four misalignments, every length to 140 and eighteen beyond to 640, at four distances from an RDRAM page's end — which bytes are written, their values, both addresses, the length's readback, the status | **the reading itself**: the reference and the RTL are one reader's. A wrong carry or block boundary shows; a wrong rule does not, except where the next test's cases reach |
+| `dma_does_what_n64_systemtest_measures` | the bytes and both addresses departing from the ROM's expected values for 49 of its transfers (it looks 16 bytes either side, and so does this) | transfers the ROM does not make |
 | `a_dma_continues_where_the_last_one_ended` | the registers not being left where the transfer ended | |
 | `dma_out_of_rdram_puts_the_words_on_the_bus` | the words, their order, their addresses, the registers after | whether a console does the same for odd or misaligned ones |
 | `a_read_asked_for_in_a_words_second_half_is_two_bytes_on` | `io_odd` ignored, applied to a write, or left set for the next read | whether two bytes on is what a console does: that is the lockstep test's, through the executor |
@@ -222,7 +252,11 @@ varying number of cycles.
 Broken on purpose, all eight caught: no rule for 127; `PI_DRAM_ADDR` not
 rounded; whole words always written; the open bus not renewed at a
 page; no misalignment; a read during a write not the latch; later blocks
-written to the byte; no RDRAM page.
+written to the byte; no RDRAM page. (That was against the wiki's
+reading.) Since: the PI as it was before the ROM's two rules fails
+both DMA comparisons and the wiki test; the block after a short first
+one not shortened fails both comparisons; I/O busy ending with the bus
+writes fails both direct-access tests.
 
 ## Not verified
 
@@ -233,6 +267,8 @@ written to the byte; no RDRAM page.
   from 0 to 128 bytes". That is the check this package wants and does
   not have: its licence has not been looked at and nothing of it is
   read here. Until a test reads those dumps, every claim above about a
-  misaligned or odd transfer is the wiki's prose as one reader took it.
+  misaligned or odd transfer is the wiki's prose as one reader took it,
+  but for the transfers n64-systemtest makes, which are that ROM's
+  authors' measurements as its expected values record them.
 * **RDRAM → bus** beyond an aligned, even transfer.
 * **Anything on a board**, and anything about time.

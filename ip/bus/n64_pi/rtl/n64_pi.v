@@ -67,11 +67,21 @@
 //       counts its end from index 0 of the buffer and not from the
 //       misalignment, so the last `misalignment` bytes of it are not
 //       written at all (a transfer of 8 at misalignment 6 writes 2
-//       bytes), and when the block ends one byte short of the buffer's
-//       end, that byte is written too;
-//     * after the first block PI_DRAM_ADDR is rounded up to the next
-//       multiple of eight; after any other it advances by the block,
-//       rounded up to even. PI_CART_ADDR advances by the bytes fetched.
+//       bytes), and when the block ends one byte short of its room —
+//       the buffer's end, or the RDRAM page's — that byte is written
+//       too;
+//     * after every block PI_DRAM_ADDR is the block's eight-byte
+//       boundary plus the bytes it counts as written (the extra byte
+//       included, the misalignment not), rounded up to eight: an
+//       aligned transfer of 129 bytes leaves it 136 on, and one of 8 at
+//       misalignment 6 leaves it at the next boundary, 2 on. This and
+//       the next rule are n64-systemtest's measurements
+//       (`cart_memory/dma.rs`), as the executor of tests/n64 fits them;
+//       the wiki reads differently for the first and says nothing of
+//       the second. See README.md;
+//     * when the first block was cut by the page's end within its first
+//       eight bytes, the next block is short by the misalignment too.
+//       PI_CART_ADDR advances by the bytes fetched.
 //
 //   The interrupt is raised when the last block is done, and both
 //   address registers are left where the transfer ended, so writing a
@@ -176,9 +186,12 @@ module n64_pi #(
     reg [24:0] rem;           // bytes still to transfer
     reg        first;         // the block in hand is the first
     reg        short;         // the transfer is shorter than 8 bytes
+    reg [1:0]  cut;           // the block after a short first one is this
+                              // many words short of the buffer
 
     // The block in hand.
     reg [1:0]  mis;           // its misalignment, in words
+    reg        ext;           // a first block written one byte long
     reg [7:0]  blk;           // its size in bytes, 1 to 128
     reg [7:0]  hi;            // write-back ends before this buffer byte
     reg [23:3] base;          // the eight bytes the buffer's index 0 is
@@ -206,20 +219,25 @@ module n64_pi #(
     // ------------------------------------------------------------------
     wire [1:0]  mis_now   = (first && dma_dir) ? dram[2:1] : 2'd0;
     wire [11:0] page_left = 12'h800 - {1'b0, dram[10:1], 1'b0};
-    wire [7:0]  cap       = 8'd128 - {5'd0, mis_now, 1'b0};
+    wire [1:0]  skew_now  = first ? mis_now : cut;
+    wire [7:0]  cap       = 8'd128 - {5'd0, skew_now, 1'b0};
     wire [7:0]  blk_a     = (rem > {17'd0, cap}) ? cap : rem[7:0];
     wire [7:0]  blk_now   = ({4'd0, blk_a} > page_left) ? page_left[7:0] : blk_a;
+    // The room the block had: the buffer's, or the page's if less.
+    wire [8:0]  room_now  = ({4'd0, cap} > page_left) ? page_left[8:0] : {1'b0, cap};
     // Words of a block, an odd one rounded up.
     wire [6:0]  blk_words = blk[7:1] + {6'd0, blk[0]};
-    // Where the first block's bytes end in the buffer.
-    wire [7:0]  blk_end   = {5'd0, mis, 1'b0} + blk;
     // Which buffer bytes go back to RDRAM: from the misalignment to
     // before `hi_now`. The first block is counted from index 0 of the
     // buffer, though it was put at the misalignment; and it takes the
-    // byte after it when that is the buffer's last. Any other block
-    // goes back whole, an odd one with its extra byte.
+    // byte after it when it ended one byte short of its room, the
+    // buffer's or the page's. Any other block goes back whole, an odd
+    // one with its extra byte.
     wire [7:0]  hi_now    = !first ? {blk_words, 1'b0}
-                          : (blk_end == 8'd127) ? blk + 8'd1 : blk;
+                          : ext ? blk + 8'd1 : blk;
+    // The bytes the block counts as written, from the misalignment's
+    // eight: RDRAM's address goes on by them, rounded up to eight.
+    wire [8:0]  hi_up     = {1'b0, hi} + 9'd7;
     wire [7:0]  hi_m1     = hi_now - 8'd1;
     wire [7:0]  blk_m1    = blk_now - 8'd1;
 
@@ -314,7 +332,9 @@ module n64_pi #(
             rem       <= 25'd0;
             first     <= 1'b0;
             short     <= 1'b0;
+            cut       <= 2'd0;
             mis       <= 2'd0;
+            ext       <= 1'b0;
             blk       <= 8'd0;
             hi        <= 8'd0;
             base      <= 21'd0;
@@ -471,6 +491,7 @@ module n64_pi #(
                 S_WPLAN: begin
                     mis     <= mis_now;
                     blk     <= blk_now;
+                    ext     <= first && ({1'b0, blk_now} + 9'd1 == room_now);
                     base    <= dram[23:3];
                     idx     <= {5'd0, mis_now};
                     open_lo <= {cart[15:1], 1'b0};
@@ -567,11 +588,11 @@ module n64_pi #(
                 // A block is done
                 // ------------------------------------------------------
                 S_NEXT: begin
-                    if (first && dma_dir)
-                        dram <= {base + {16'd0, blk_end[7:3]}
-                                      + {20'd0, (blk_end[2:0] != 3'd0)}, 2'b00};
+                    if (dma_dir)
+                        dram <= {base + {15'd0, hi_up[8:3]}, 2'b00};
                     else
                         dram <= dram + {16'd0, blk_words};
+                    cut   <= (first && dma_dir && {5'd0, mis, 1'b0} + hi <= 8'd8) ? mis : 2'd0;
                     rem   <= rem - {17'd0, blk};
                     first <= 1'b0;
                     if (rem == {17'd0, blk}) begin
