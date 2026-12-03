@@ -91,8 +91,7 @@ module h264_cavlc (
     reg        d_ctv;
     reg [4:0]  d_tc;
     reg [1:0]  d_t1;
-    reg [4:0]  d_ctl;       // coeff_token's length
-    reg [17:0] d_sw;        // win[30:13], where the signs are after it
+    reg [2:0]  d_signs;
     reg        d_bad;
     reg        d_tzv;
     reg [3:0]  d_tz;
@@ -188,15 +187,8 @@ module h264_cavlc (
     );
 
     // ---- coeff_token and the trailing ones' signs ---------------------------
-    // The three bits after the token, taken from the window and the
-    // token's length as latched, not from the window through the table:
-    // the window through the coeff_token table into the shift that finds
-    // them was the whole decoder's latest path at one seed, 10.16 ns of
-    // 10 (4 December 2026). The signs are read only in C_TOK, after the
-    // latch, as they were. A token is 1 to 16 bits, so the signs lie in
-    // win[30:13].
-    wire [31:0] after_ct = {1'b0, d_sw, 13'd0} << d_ctl;
-    wire [2:0]  d_signs  = after_ct[31:29];
+    wire [31:0] after_ct = win << ct_len;
+    wire [2:0]  signs    = after_ct[31:29];
 
     // ---- one level -------------------------------------------------------
     // level_prefix: the leading zeros of the window.
@@ -267,7 +259,7 @@ module h264_cavlc (
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            d_ctv <= 1'b0; d_tc <= 5'd0; d_t1 <= 2'd0; d_ctl <= 5'd0; d_sw <= 18'd0;
+            d_ctv <= 1'b0; d_tc <= 5'd0; d_t1 <= 2'd0; d_signs <= 3'd0;
             d_bad <= 1'b0; d_lcode <= 15'd0;
             lvl_b <= 1'b0; d_pre <= 6'd0; d_after <= 13'd0;
             d_tzv <= 1'b0; d_tz <= 4'd0; d_rbv <= 1'b0; d_rb <= 4'd0;
@@ -283,8 +275,7 @@ module h264_cavlc (
             d_ctv   <= ct_valid && ct_tc <= maxn;
             d_tc    <= ct_tc;
             d_t1    <= ct_t1;
-            d_ctl   <= ct_len;
-            d_sw    <= win[30:13];
+            d_signs <= signs;
             d_pre   <= lz;
             d_after <= after_lz[30:18];
             lvl_b   <= (st_q == C_LVL);
