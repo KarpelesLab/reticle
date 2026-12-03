@@ -538,10 +538,20 @@ refusal quoted said "the part has 3000" of a part with 15 850.
 Target: 100 MHz. The figures are the flow's own model of Vivado's timer
 at speed grade 2 (`--timing-driven`), not Vivado's and not a part's.
 
-**The whole decoder routes at 12.60 ns, where it was 18.36: it does not
+**The whole decoder routes at 9.94 and 10.14 ns on seeds 1 and 2, where
+it was 18.36** (4 December 2026, the sources as at `8522d4ca`, 9.0 ns
+asked; *The seed table*, below). One seed is under 10 ns and the other
+has four endpoints over it, all one path of `h264_mvpred`'s.
+
+*What this paragraph said on 3 December, from one seed of one netlist:*
+"The whole decoder routes at 12.60 ns, where it was 18.36: it does not
 make 100 MHz, by 2.6 ns, and what is left is one path of the parser's and
-the size of the design** (3 December 2026; one seed of one netlist when
-this was written — *The seed table*, below, is what was built since).
+the size of the design." The parser's path was shortened the same night
+(the Exp-Golomb read in three phases, `1aa01b34`), and the 65 endpoints
+of every other block that were a few tenths over 10 ns are under it at
+both seeds now. How much of that is the RTL, how much the flow (master's
+at `5e2e9972`, not `feat/xc7-flow-speed`'s) and how much the seed was not
+separated: see the table.
 
 `testdata/ip/h264_dec_fpga.v` behind the four pins of
 `testdata/ip/h264_dec_fpga_9ns.xdc` — **asked for 9.0 ns**, because the
@@ -585,7 +595,80 @@ this build of the flow: `h264_recon` gave back 1 842 alone (its README,
 token queue is of the difference was not measured apart. Twelve `DSP48E1` fewer (9 for 21) and
 three block RAMs more (37 `RAMB36E1` and 9 `RAMB18E1` for 34 and 8).
 
-**The late endpoints, by block and by interface between blocks.** Every
+### The seed table
+
+The command above at each seed, 9.0 ns asked. Rows marked *quoted* are
+from a commit message of this branch and were not kept as a log; every
+other figure is from the build's own report. Commits are named by their
+hashes on `wip/h264-timing` as it was pushed on 3 December; the work was
+rebased since, so the same sources have other hashes on `master`.
+
+| sources | what changed | seed 1 | seed 2 | latest endpoints |
+|---|---|---|---|---|
+| `70460615` and the bit reader's byte path, 3 December | (the build above) | **12.60 ns**, 114 endpoints over 10 | 12.05 ns (*quoted*, the message of `1aa01b34`) | the bit reader into `uev`, `sev` |
+| `1aa01b34` | an Exp-Golomb read in three phases | 10.96 ns (*quoted*, the message of `8522d4ca`) | not run | the macroblock kind into `sub_mb_type`'s range check |
+| **`8522d4ca`**, 4 December | `sub_mb_type`'s range as two orderings | **9.94 ns**, 279 endpoints over 9.0, **none over 10** | **10.14 ns**, 613 over 9.0, **4 over 10** | `h264_mvpred`: `p_direct` (seed 1) or `p_part` (seed 2) into `na` to `nd` and `cz_acc` |
+| the commit after it, 4 December | `h264_mvpred`'s partition geometry a register | **10.08 ns**, 437 over 9.0, 1 over 10 | **10.16 ns**, 957 over 9.0, 4 over 10 | the parser's bit window into `h264_cavlc`'s latched decode (`d_tz`, `d_signs`, `d_ctv`); one `h264_residual` path into a multiplier |
+
+The two builds of `8522d4ca` were made on 4 December 2026 with a binary
+of `origin/master` at `5e2e9972` (the branch rebased onto it, nothing of
+the flow changed), on a machine shared with other work at a load of 35
+to 160, so their elapsed times say nothing about the flow: 3 101 and
+2 871 s, 6.70 GB at the most, both. Both routed every signal (87 938 of
+87 938), placed 53 330 lookup tables (with the harness and the 4 267 the
+flow adds for carry chains), and **every set bit decoded back — 3 280 032
+over 17 286 tiles at seed 1, 3 298 194 over 17 565 at seed 2 — with none
+unexplained, no tile without a segbits file and no frame with a wrong
+ECC, and the interconnect arcs those bits select are exactly the ones
+the router chose** and the block RAM ties added.
+
+Their endpoints over 9.0 ns, by the block a path starts in and the block
+it ends in (the latest, and how many):
+
+| from → to | seed 1 | seed 2 |
+|---|---|---|
+| `h264_mvpred` → itself | **9.94 ns**, 116 | **10.14 ns**, 157 (4 over 10) |
+| `h264_inter` → itself (`u_plane` to `t_r1`, `lr2` to `q_h`, the tag RAM to `rq_n`) | 9.71, 43 | 9.84, 52 |
+| `h264_recon` → itself (`h264_itrans8`'s `s` to `yq`, the 4x4 transform into a multiplier) | 9.67, 104 | 9.72, 102 |
+| `h264_parse` → itself (seed 1: the bit window into `h264_cavlc`'s `d_signs`; seed 2: `ap_qp` into `err_code_q`'s enable) | 9.71, 13 | 9.49, 31 |
+| the token queue → `h264_parse` (`parse_out.v1` into `rq_cat`'s enable) | none | 9.71, 156 |
+| the harness's reset → `h264_recon` | none | 9.64, 95 |
+| `h264_dpb` → itself | 9.12, 3 | 9.38, 20 |
+
+`h264_mvpred`'s path at seed 2, the latest: `p_part` through six lookup
+tables and three wide multiplexers into `nd`. 1.5 ns of it is logic and
+0.4 the register's clock to output; the rest is seven connections of
+0.8 to 1.9 ns, between rows 131 and 179. Read from the source (not
+traced cell by cell), it is the partition's geometry — the
+sub-macroblock shape `p_part` picks, the macroblock kind's decode, the
+corner — then the neighbour's place, then the choice among the row
+above, the left column and the current macroblock.
+
+**With the geometry a register (*perf(ip): h264_mvpred's partition geometry is a register written with the partition*) that path is gone, and the
+whole is no faster.** `h264_mvpred` has no endpoint over 9.0 ns at seed
+1 and seven at seed 2, the latest 9.29. What is latest now is the
+parser's bit window into the decode `h264_cavlc` latches from it — the
+coeff_token table and the shift to the trailing ones' signs (`d_signs`,
+`d_ctv`), total_zeros (`d_tz`) — at 10.08 and 10.16 ns, with
+`h264_residual`'s 4x4 transform into a multiplier at 10.03 and the
+parser's own enables (`part_q` and `sub4_q` into `rq_*`, `ap_qp` into
+`err_code_q`) within a tenth of 10. Those are the same paths
+`ip/video/h264_parse/README.md` has the parser alone ending on, a few
+tenths later here. These two builds were made with the flow fix
+`ba2e42e0` of `fix/xc7-unroutable-placement` (a flip-flop beside an unread carry lane, `docs/fpga-xray.md`)
+picked onto the branch, which changes nothing but a placement it would
+otherwise have failed to route; 88 015 of 88 015 signals routed, 53 291
+lookup tables placed, and every set bit decoded back with none
+unexplained — 3 302 950 over 17 443 tiles at seed 1, 3 256 996 over
+17 269 at seed 2 — the arcs exactly the router's and the block RAM
+ties'. 3 812 and 2 642 s, 6.70 GB at the most.
+
+So **the decoder routes at about 10.1 ns on both seeds, whichever of
+these two netlists**: 99 MHz, not 100, with the last tenth spread over
+the parser's table lookups and one transform path rather than in one
+place.
+
+**The late endpoints of the 12.60 ns build, by block and by interface between blocks.** Every
 endpoint over the 9.0 asked, 1 768 of them, by the block its path starts
 in and the block it ends in:
 
