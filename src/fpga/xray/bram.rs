@@ -1566,6 +1566,42 @@ fn tile_type_of<'a>(arch: &'a Arch, graph: &RoutingGraph, node: NodeId) -> &'a s
         .map_or("", |index| arch.tile_types[index].name.as_str())
 }
 
+/// Whether a signal on `from` reaches `to` by the wires of `tile` alone,
+/// keeping off every wire of `avoid`: for a slice, whether a flip-flop reads
+/// a cell of its own slice through the slice's muxes, without the bypass
+/// input `avoid` holds. The walk is bounded, as a slice's own wires are a
+/// handful from any output to any flip-flop; a walk that runs out answers
+/// no, which keeps a wire open that might have been closed.
+fn reaches_inside(
+    graph: &RoutingGraph,
+    tile: (u32, u32),
+    from: NodeId,
+    to: NodeId,
+    avoid: &[NodeId],
+) -> bool {
+    const BOUND: usize = 64;
+    let mut seen: Vec<NodeId> = vec![from];
+    let mut work: Vec<NodeId> = vec![from];
+    while let Some(node) = work.pop() {
+        if node == to {
+            return true;
+        }
+        for pip in graph.outgoing(node) {
+            let next = graph.pip(*pip).to;
+            let wire = graph.wire(next);
+            if wire.global || wire.tile != tile || avoid.contains(&next) || seen.contains(&next) {
+                continue;
+            }
+            if seen.len() >= BOUND {
+                return false;
+            }
+            seen.push(next);
+            work.push(next);
+        }
+    }
+    false
+}
+
 /// The nodes a pin's node is fed from through connections that cost no
 /// bits — its own wire, the fixed site-pin hop, the tile joins — nearest
 /// first.
@@ -2801,41 +2837,6 @@ impl XrayFabric {
                 if !unread || (lane == 0 && signal_on("cyinit")) {
                     continue;
                 }
-                // Whether a flip-flop's data comes from this carry or its
-                // lane's table, which reach it inside the slice. Anything
-                // else, another flip-flop of the slice included, comes in on
-                // the bypass input: `analyser_fifo`'s Gray code register,
-                // beside the pointer it is read from, found no way in when a
-                // flip-flop of the slice counted as inside.
-                let fed_inside = |ff: usize| {
-                    netlist.instances[ff].pins.iter().any(|p| {
-                        let pin = &netlist.pins[*p];
-                        pin.role == "d"
-                            && pin
-                                .signal
-                                .and_then(|s| netlist.signals[s].driver)
-                                .is_some_and(|d| {
-                                    let from = netlist.pins[d].instance;
-                                    from == index
-                                        || others.iter().any(|(o, sub)| {
-                                            *o == from
-                                                && netlist.instances[from].kind == "lut"
-                                                && sub.starts_with(letter)
-                                        })
-                                })
-                    })
-                };
-                let needed = others.iter().any(|(other, sub)| {
-                    *other != index
-                        && match netlist.instances[*other].kind.as_str() {
-                            "lut" => false,
-                            "ff" => sub.starts_with(letter) && !fed_inside(*other),
-                            _ => true,
-                        }
-                });
-                if needed {
-                    continue;
-                }
                 let Some(generate) = graph.sites[site].pin(&role) else {
                     continue;
                 };
@@ -2849,7 +2850,57 @@ impl XrayFabric {
                 else {
                     continue;
                 };
-                for behind in fixed_chain(graph, bypass) {
+                let chain = fixed_chain(graph, bypass);
+                // Whether a flip-flop's data reaches it inside the slice
+                // without the bypass input, asked of the wires from the pin
+                // that drives it to its `D` and not of which cell drives it.
+                // Anything else comes in on the bypass input. Another
+                // flip-flop of the slice does: `analyser_fifo`'s Gray code
+                // register, beside the pointer it is read from, found no way
+                // in when a flip-flop of the slice counted as inside. And so
+                // does this carry's sum or carry out of another lane, which
+                // `<L>FFMUX` cannot select, and a table's output its lane's
+                // flip-flop mux does not offer: counted as inside because the
+                // cell was this carry, `h264_recon`'s sum of one lane read on
+                // the lane below lost its only way in (`docs/fpga-xray.md`,
+                // "A flip-flop beside a carry lane nothing reads").
+                let fed_inside = |ff: usize, at: usize| {
+                    let Some(d) = graph.sites[at].pin("d") else {
+                        return false;
+                    };
+                    netlist.instances[ff].pins.iter().any(|p| {
+                        let pin = &netlist.pins[*p];
+                        let Some(driver) = pin
+                            .signal
+                            .filter(|_| pin.role == "d")
+                            .and_then(|s| netlist.signals[s].driver)
+                        else {
+                            return false;
+                        };
+                        let driver = &netlist.pins[driver];
+                        placement
+                            .site_of(driver.instance)
+                            .and_then(|from| graph.sites[from].pin(&driver.role))
+                            .is_some_and(|from| reaches_inside(graph, tile, from, d, &chain))
+                    })
+                };
+                let needed = others.iter().any(|(other, sub)| {
+                    *other != index
+                        && match netlist.instances[*other].kind.as_str() {
+                            "lut" => false,
+                            "ff" => {
+                                sub.starts_with(letter)
+                                    && !placement
+                                        .site_of(*other)
+                                        .is_some_and(|at| fed_inside(*other, at))
+                            }
+                            _ => true,
+                        }
+                });
+                if needed {
+                    continue;
+                }
+                for behind in chain {
                     if seen.insert(behind) {
                         held.push(behind);
                     }

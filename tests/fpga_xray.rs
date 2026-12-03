@@ -2153,16 +2153,20 @@ fn every_global_clock_a_bitstream_distributes_has_a_buffer_driving_it() {
 /// carry in from the fabric, which takes `AX`, and `C` with a flip-flop on
 /// `CFF`; lane `D`'s generate a zero, which comes from its table's `O5` and is
 /// written so for Vivado. Only `BX` may be closed while the flip-flop's data
-/// comes from outside the slice, or from another flip-flop of it (`AFF`),
-/// which both come in on `CX`; with the data the carry's own sum, `CX` too.
+/// comes from outside the slice, from another flip-flop of it (`AFF`), or
+/// from the carry's sum of the lane above (`s3`), which all come in on `CX`;
+/// with the data the carry's own sum of lane `C`, `CX` too.
 ///
 /// Would catch a lane's chain missed or taken from the wrong lane, a tied
 /// lane closed, the carry in's `AX` closed, the flip-flop's bypass closed
 /// under it (the second case is how a first version of this broke
-/// `analyser_fifo`, a register beside the one it reads) or left open when it
-/// does not need it, and the fans left open; would not catch Vivado choosing
-/// another way to ground the lane, which the builds given to Vivado are what
-/// showed.
+/// `analyser_fifo`, a register beside the one it reads; the fourth is how
+/// `h264_recon` at `--place-seed 2` routed none of its signals, its flip-flop
+/// on a lane reading the sum of the lane above, judged inside because the
+/// cell was the carry) or left open when it does not need it, and the fans
+/// left open; would not catch Vivado choosing another way to ground the lane,
+/// which the builds given to Vivado are what showed, nor a table's output
+/// that its lane's flip-flop mux does not offer, which no case here has.
 #[test]
 fn an_unread_carry_lanes_bypass_is_closed_as_vivados_ground_will_hold_it() {
     use reticle::fpga::place::{Instance, NetPin, Netlist, Placement, Signal};
@@ -2212,7 +2216,8 @@ fn an_unread_carry_lanes_bypass_is_closed_as_vivados_ground_will_hold_it() {
         pin: None,
     };
     // The netlist, with the flip-flop on `CFF` reading signal `feed`: 1 the
-    // carry's sum `s2`, 2 nothing in the slice, 3 the flip-flop on `AFF`.
+    // carry's sum `s2`, 2 nothing in the slice, 3 the flip-flop on `AFF`, 4
+    // the carry's sum `s3`, of the lane above, which `CFFMUX` cannot select.
     let netlist = |feed: usize| Netlist {
         instances: vec![
             Instance {
@@ -2220,7 +2225,7 @@ fn an_unread_carry_lanes_bypass_is_closed_as_vivados_ground_will_hold_it() {
                 name: "chain".to_owned(),
                 primitive: "CARRY4".to_owned(),
                 kind: "carry".to_owned(),
-                pins: vec![0, 1, 2, 3, 4, 5],
+                pins: vec![0, 1, 2, 3, 4, 5, 8],
                 pin: None,
             },
             ff(1, "c", vec![6]),
@@ -2235,12 +2240,14 @@ fn an_unread_carry_lanes_bypass_is_closed_as_vivados_ground_will_hold_it() {
             pin(0, "s2", true, Some(1), None),
             pin(1, "d", false, Some(feed), None),
             pin(2, "q", true, Some(3), None),
+            pin(0, "s3", true, Some(4), None),
         ],
         signals: [
             ("carry_in", None),
             ("sum", Some(5)),
             ("outside", None),
             ("a", Some(7)),
+            ("above", Some(8)),
         ]
         .into_iter()
         .enumerate()
@@ -2267,7 +2274,7 @@ fn an_unread_carry_lanes_bypass_is_closed_as_vivados_ground_will_hold_it() {
         out.sort();
         out
     };
-    for (feed, cx_closed) in [(1, true), (2, false), (3, false)] {
+    for (feed, cx_closed) in [(1, true), (2, false), (3, false), (4, false)] {
         let ties = fabric.unread_lane_ties(&graph, &netlist(feed), &placement);
         let held = names(&ties.held);
         eprintln!(
