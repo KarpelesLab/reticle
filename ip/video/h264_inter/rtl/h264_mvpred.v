@@ -275,41 +275,62 @@ module h264_mvpred #(
     reg [3:0]  p_step;
 
     // Geometry of (p_part, p_sub) in 4x4 units: corner, width, height.
-    reg [1:0]  gx, gy;
-    reg [2:0]  gw, gh;
-    reg  [1:0] p_subtype;
-    always @* begin
-        case (p_part)
-            2'd0: p_subtype = sub_types[7:6];
-            2'd1: p_subtype = sub_types[5:4];
-            2'd2: p_subtype = sub_types[3:2];
-            default: p_subtype = sub_types[1:0];
-        endcase
-    end
+    //
+    // A register, `geo`, written with the partition from the values the
+    // partition is being given, not worked out from them afterwards. It
+    // was worked out, and the macroblock kind's decode and the choice of
+    // the sub-macroblock's shape stood in front of the neighbour lookup:
+    // `p_part` and `p_direct` through the lookup into `na` to `nd` was
+    // the whole decoder's latest path on both seeds routed on 4 December
+    // 2026, 9.94 and 10.14 ns. Nothing `geom` reads changes while a
+    // partition is predicted: `kind` and `sub_types` are written in
+    // S_PASS by tokens that come before the partition's, and `p_list`,
+    // which direct prediction turns over in S_PRED, is not an input.
+    function [9:0] geom;            // {gx, gy, gw, gh}
+        input [1:0] part;
+        input [1:0] sub;
+        input [4:0] knd;
+        input [7:0] subs;
+        reg   [1:0] st, x, y;
+        reg   [2:0] w, h;
+        begin
+            case (part)
+                2'd0: st = subs[7:6];
+                2'd1: st = subs[5:4];
+                2'd2: st = subs[3:2];
+                default: st = subs[1:0];
+            endcase
+            x = 2'd0; y = 2'd0; w = 3'd4; h = 3'd4;
+            if (knd == 5'd5 || knd == 5'd12) begin                      // 16x8
+                y = {part[0], 1'b0}; h = 3'd2;
+            end else if (knd == 5'd6 || knd == 5'd13) begin             // 8x16
+                x = {part[0], 1'b0}; w = 3'd2;
+            end else if (knd == 5'd7 || knd == 5'd8 || knd == 5'd14) begin  // 8x8
+                x = {part[0], 1'b0};
+                y = {part[1], 1'b0};
+                case (st)
+                    2'd0: begin w = 3'd2; h = 3'd2; end
+                    2'd1: begin w = 3'd2; h = 3'd1; y = {part[1], sub[0]}; end
+                    2'd2: begin w = 3'd1; h = 3'd2; x = {part[0], sub[0]}; end
+                    default: begin
+                        w = 3'd1; h = 3'd1;
+                        x = {part[0], sub[0]};
+                        y = {part[1], sub[1]};
+                    end
+                endcase
+            end
+            geom = {x, y, w, h};
+        end
+    endfunction
+    // The whole macroblock: P_Skip and every direct prediction.
+    localparam [9:0] GEO_MB = {2'd0, 2'd0, 3'd4, 3'd4};
+    reg  [9:0] geo;
+    wire [1:0] gx = geo[9:8];
+    wire [1:0] gy = geo[7:6];
+    wire [2:0] gw = geo[5:3];
+    wire [2:0] gh = geo[2:0];
     wire is_16x8 = !p_direct && (kind == 5'd5 || kind == 5'd12);
     wire is_8x16 = !p_direct && (kind == 5'd6 || kind == 5'd13);
-    wire is_8x8  = !p_direct && (kind == 5'd7 || kind == 5'd8 || kind == 5'd14);
-    always @* begin
-        gx = 2'd0; gy = 2'd0; gw = 3'd4; gh = 3'd4;
-        if (is_16x8) begin
-            gy = {p_part[0], 1'b0}; gh = 3'd2;
-        end else if (is_8x16) begin
-            gx = {p_part[0], 1'b0}; gw = 3'd2;
-        end else if (is_8x8) begin
-            gx = {p_part[0], 1'b0};
-            gy = {p_part[1], 1'b0};
-            case (p_subtype)
-                2'd0: begin gw = 3'd2; gh = 3'd2; end
-                2'd1: begin gw = 3'd2; gh = 3'd1; gy = {p_part[1], p_sub[0]}; end
-                2'd2: begin gw = 3'd1; gh = 3'd2; gx = {p_part[0], p_sub[0]}; end
-                default: begin
-                    gw = 3'd1; gh = 3'd1;
-                    gx = {p_part[0], p_sub[0]};
-                    gy = {p_part[1], p_sub[1]};
-                end
-            endcase
-        end
-    end
 
     // Steps 0..3: the neighbours A, B, C, D, one lookup a cycle through
     // one multiplexer, registered. Step 4 replaces C by D when C is not
@@ -584,6 +605,7 @@ module h264_mvpred #(
             p_skip      <= 1'b0;
             p_list      <= 1'b0;
             p_direct    <= 1'b0;
+            geo         <= GEO_MB;
             p_step      <= 4'd0;
             w_r         <= 2'd0;
             w_c         <= 2'd0;
@@ -643,6 +665,7 @@ module h264_mvpred #(
                     p_list   <= in_tok[23];
                     p_skip   <= 1'b0;
                     p_direct <= 1'b0;
+                    geo      <= geom(in_tok[22:21], in_tok[20:19], kind, sub_types);
                     if (!in_tok[18]) begin
                         mvd_x <= in_tok[15:0];
                     end else begin
@@ -689,6 +712,7 @@ module h264_mvpred #(
                             p_skip   <= 1'b1;
                             p_list   <= 1'b0;
                             p_direct <= 1'b0;
+                            geo      <= GEO_MB;
                             mvd_x    <= 16'sd0;
                             mvd_y    <= 16'sd0;
                             p_step   <= 4'd0;
@@ -700,6 +724,7 @@ module h264_mvpred #(
                             p_skip     <= 1'b0;
                             p_list     <= 1'b0;
                             p_direct   <= 1'b1;
+                            geo        <= GEO_MB;
                             p_step     <= 4'd0;
                             state      <= S_PRED;
                         end
@@ -717,6 +742,7 @@ module h264_mvpred #(
                                 p_skip   <= 1'b0;
                                 p_list   <= 1'b0;
                                 p_direct <= 1'b1;
+                                geo      <= GEO_MB;
                                 p_step   <= 4'd0;
                                 state    <= S_PRED;
                             end
