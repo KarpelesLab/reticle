@@ -19,6 +19,8 @@
 //! | `gilyon_cputest_basic_passes_on_the_console`, `gilyon_cputest_full_passes_on_the_console` | the ROM on `snes_console` — `cpu5a22`, `ppu5c77`, `snes_apu`, work RAM — in the compiled simulator | the ROM's: the word it writes to the screen, read out of the picture unit's video RAM, and the number of the test it stopped at |
 //! | `gilyon_spctest_passes_on_the_sound_module` | the ROM's three SPC700 programs on `snes_apu`, put straight into sound RAM and started through the loader's jump; this file plays the main processor's side of the *result* protocol the ROM's source documents | the SPC700 programs': port 0 becomes 1 when every test of a program passed, 2 with the test's number and registers when one failed |
 //! | `gilyon_spctest_uploads_through_the_console` | the same ROM whole, on the console: its 65C816 program uploading through the boot ROM slot's loader | as far as it gets within its budget of clocks: see below |
+//! | `lemon_cputest_roms_mark_every_result_pass` | Peter Lemon's `CPUTest` ROMs (no licence: fetched and run only) on the console | the ROM's: no `FAIL` on the screen, and an end — a jump to itself, `STP`, or `WAI` with nothing to wake it — after the reset `CPUMSC` asks for |
+//! | `lemon_spc700_programs_count_every_test_on_the_sound_module` | the sound program of an SPC700 ROM of that set on `snes_apu` alone, for the second it waits between tests | the program's: the test's number on port 0, bit 7 set on a failure |
 //!
 //! # How a verdict is read, and why not from the picture
 //!
@@ -229,7 +231,12 @@ fn console_design(dir: &Path, bytes: usize) -> Design {
 struct Console<'d> {
     sim: CompiledSim<'d>,
     joy1: NetHandle,
+    rst_n: NetHandle,
     stopped: NetHandle,
+    /// The core's `waiting`: WAI is waiting for an interrupt.
+    /// `cpu5a22` has it as `dbg_waiting`, which the console leaves
+    /// unconnected, so it is read inside the core.
+    waiting: NetHandle,
     pc: NetHandle,
     pbr: NetHandle,
     wram: MemHandle,
@@ -281,7 +288,11 @@ impl<'d> Console<'d> {
         sim.set(rst_n, Logic::from_bool(true));
         Console {
             joy1,
+            rst_n,
             stopped: net(&sim, "stopped"),
+            waiting: sim
+                .net(&format!("snes_oracle.u_console.{CORE}.waiting"))
+                .expect("the core's waiting"),
             pc: sim
                 .net(&format!("snes_oracle.u_console.{CORE}.pc"))
                 .expect("the core's program counter"),
@@ -344,6 +355,18 @@ impl<'d> Console<'d> {
 
     fn stopped(&mut self) -> bool {
         self.sim.get(self.stopped).to_u64() == Some(1)
+    }
+
+    fn waiting(&mut self) -> bool {
+        self.sim.get(self.waiting).to_u64() == Some(1)
+    }
+
+    /// The reset button: two clocks of `rst_n` low. The memories keep
+    /// what they hold, as a console's do.
+    fn reset(&mut self) {
+        self.sim.set(self.rst_n, Logic::from_bool(false));
+        self.run(2);
+        self.sim.set(self.rst_n, Logic::from_bool(true));
     }
 
     /// Controller 1's A button: bit 3 of {B, Y, Select, Start, Up, Down,
@@ -936,8 +959,13 @@ struct LemonRun {
     /// Results the ROM marked PASS, counted as they appeared.
     passes: usize,
     failed: bool,
-    /// It reached its last instruction, a jump to itself.
+    /// It came to an end: a jump to itself, or the processor stopped by
+    /// `STP` or waiting in `WAI` with nothing to wake it (see `how`).
     ended: bool,
+    /// How it ended, or why it did not.
+    how: &'static str,
+    /// Resets this harness gave because the ROM asked for one.
+    resets: usize,
     clocks: u64,
 }
 
@@ -949,6 +977,26 @@ fn find_text(map: &[u8], word: &[u8]) -> Vec<usize> {
         .map(|(i, _)| i)
         .collect()
 }
+
+/// The column every one of these ROMs prints a result's `PASS` in: all
+/// 1 139 `PrintText(Pass, ...)` of the fetched sources write to column
+/// 25 of their row. A `PASS` anywhere else is other text — `CPUMSC`'s
+/// "** Please Reset To PASS STP **" was counted as a result before this
+/// was looked at.
+const RESULT_COLUMN: usize = 25;
+
+/// The console's clocks in one `SPCWaitSHIFTMS(256, 2)` of the SPC700
+/// ROMs' programs: 256 passes of timer 0 at a target of 32, 32 x 128
+/// processor cycles each, 1 048 576 cycles
+/// (`tests/ip_snes_apu.rs`, `the_test_roms_millisecond_wait_takes_a_second`,
+/// measures that), at two `aclk_en` a cycle and one `aclk_en` in
+/// 2^24 / 399 955 clocks: 87.97 million. Rounded up.
+const SPC_WAIT_CLOCKS: u64 = 88_000_000;
+
+/// How long the processor must be seen waiting in `WAI`, at every look,
+/// before that is taken as the end: four frames of the console's clocks,
+/// in which an enabled NMI would have woken it four times.
+const WAI_END: u64 = 4 * 1_364 * 262 * 4;
 
 /// Whether `pc` is in a `jmp` to itself in a 32 KiB LoROM image.
 fn at_self_jump(rom: &[u8], pc: u32) -> bool {
@@ -965,27 +1013,80 @@ fn at_self_jump(rom: &[u8], pc: u32) -> bool {
 /// RAM; after a `FAIL` it stops where it is, and after the last `PASS`
 /// it sits on `Loop: jmp Loop`. So: no `FAIL` on the screen, and the
 /// processor on a jump to itself.
+///
+/// Two other ends are taken as ends, because a ROM can come to rest in
+/// them: the processor stopped by `STP` (`dbg_stopped`), and waiting in
+/// `WAI` at every look for [`WAI_END`] clocks. `CPUMSC` tests `STP` by
+/// executing it, having printed "** Please Reset To PASS STP **": the
+/// person is to press reset, and the ROM, finding the flags it saved in
+/// work RAM before the `STP`, prints the test's `PASS`. So when the
+/// processor stops and the screen asks for a reset, this presses it,
+/// once — the memories keep what they hold, as a console's do — and runs
+/// on. A second stop, or a stop nobody asked to be reset from, is the
+/// end.
 fn run_lemon(design: &Design, dir: &Path, rom: &[u8], limit: u64) -> LemonRun {
     let mut console = Console::boot(design, dir, rom);
+    let started = std::time::Instant::now();
     let mut shown: Vec<usize> = Vec::new();
     let mut run = LemonRun {
         passes: 0,
         failed: false,
         ended: false,
+        how: "out of clocks",
+        resets: 0,
         clocks: 0,
     };
     let mut on_jump = 0;
+    let mut waiting_since: Option<u64> = None;
     while console.clocks < limit {
         console.run(50_000);
         let map: Vec<u8> = (0..0x400)
             .map(|i| console.byte(console.vram_lo, 0x7C00 + i))
             .collect();
-        let now = find_text(&map, b"PASS");
-        run.passes += now.iter().filter(|p| !shown.contains(p)).count();
+        let now: Vec<usize> = find_text(&map, b"PASS")
+            .into_iter()
+            .filter(|at| at % 32 == RESULT_COLUMN)
+            .collect();
+        let new = now.iter().filter(|p| !shown.contains(p)).count();
+        if new > 0 {
+            run.passes += new;
+            println!(
+                "  PASS {} at {} clocks, {} s",
+                run.passes,
+                console.clocks,
+                started.elapsed().as_secs()
+            );
+        }
         shown = now;
         if !find_text(&map, b"FAIL").is_empty() {
             run.failed = true;
+            run.how = "FAIL on the screen";
             break;
+        }
+        if console.stopped() {
+            if run.resets == 0 && !find_text(&map, b"Please Reset").is_empty() {
+                println!(
+                    "  the processor reached STP after {} clocks and the screen asks for a \
+                     reset: pressing it",
+                    console.clocks
+                );
+                console.reset();
+                run.resets += 1;
+                continue;
+            }
+            run.ended = true;
+            run.how = "the processor reached STP";
+            break;
+        }
+        if console.waiting() {
+            let since = *waiting_since.get_or_insert(console.clocks);
+            if console.clocks - since >= WAI_END {
+                run.ended = true;
+                run.how = "the processor waits in WAI and nothing wakes it";
+                break;
+            }
+        } else {
+            waiting_since = None;
         }
         on_jump = if at_self_jump(rom, console.pc()) {
             on_jump + 1
@@ -994,6 +1095,7 @@ fn run_lemon(design: &Design, dir: &Path, rom: &[u8], limit: u64) -> LemonRun {
         };
         if on_jump >= 4 {
             run.ended = true;
+            run.how = "a jump to itself";
             break;
         }
     }
@@ -1010,15 +1112,22 @@ fn run_lemon(design: &Design, dir: &Path, rom: &[u8], limit: u64) -> LemonRun {
 /// clocks and is printed beside the number the ROM's source has; a page
 /// cleared between two looks would be undercounted, so the count is
 /// reported and the verdict is the other two things.
+///
+/// The budget is 150 million clocks a ROM, and for an SPC700 ROM 88
+/// million more for each wait between tests in its sound program: 1.4
+/// to 2.6 billion. `RETICLE_SNES_ORACLE_CLOCKS` sets one budget for all.
 #[test]
-#[ignore = "needs Peter Lemon's CPUTest ROMs; up to fifty frames of the whole console each"]
+#[ignore = "needs Peter Lemon's CPUTest ROMs; up to fifty frames of the whole console each, \
+            and the SPC700 ones a second of the console for each test"]
 fn lemon_cputest_roms_mark_every_result_pass() {
     let Some(dir) = example() else { return };
     let Some(root) = lemon() else { return };
     let only: Option<Vec<String>> = std::env::var("RETICLE_LEMON_ONLY")
         .ok()
         .map(|v| v.split(',').map(|s| s.trim().to_owned()).collect());
-    let limit = budget("RETICLE_SNES_ORACLE_CLOCKS", 150_000_000);
+    let limit = std::env::var("RETICLE_SNES_ORACLE_CLOCKS")
+        .ok()
+        .and_then(|v| v.replace('_', "").parse::<u64>().ok());
     let design = console_design(&dir, 32768);
     let mut names = Vec::new();
     for group in ["CPU", "SPC700"] {
@@ -1041,16 +1150,30 @@ fn lemon_cputest_roms_mark_every_result_pass() {
         };
         let source = fs::read_to_string(root.join(format!("{path}.asm"))).unwrap_or_default();
         let expected = source.matches("PrintText(Pass").count();
+        // The sound processor's program waits about a second between
+        // tests (see `SPC_WAIT_CLOCKS`), so its ROM is given that much
+        // more for each wait its source has.
+        let waits = fs::read_to_string(root.join(format!("{path}_spc.asm")))
+            .map(|s| s.matches("SPCWaitSHIFTMS(256, 2)").count())
+            .unwrap_or(0);
+        let limit =
+            limit.unwrap_or(150_000_000 + SPC_WAIT_CLOCKS * u64::try_from(waits).expect("a count"));
         let started = std::time::Instant::now();
         let run = run_lemon(&design, &dir, &rom, limit);
         println!(
-            "{name}: {}; {} PASS seen of {expected} in the source; {} clocks, {} s",
+            "{name}: {}; ended by {}{}; {} PASS seen of {expected} in the source; {} clocks, {} s",
             if run.failed {
                 "FAIL on the screen"
             } else if run.ended {
                 "ran to its end with no FAIL"
             } else {
                 "did not reach its end"
+            },
+            run.how,
+            if run.resets > 0 {
+                ", after the reset it asked for"
+            } else {
+                ""
             },
             run.passes,
             run.clocks,
@@ -1062,4 +1185,129 @@ fn lemon_cputest_roms_mark_every_result_pass() {
     }
     assert!(!names.is_empty(), "no ROM was chosen");
     assert!(bad.is_empty(), "these did not pass: {bad:?}");
+}
+
+/// The sound program inside one of Peter Lemon's SPC700 ROMs: the bytes
+/// its 65C816 program uploads to `$0200`, and nothing else.
+///
+/// It is found the way the ROM's own uploader reads it: the program
+/// begins with the ROM's `SPC_INIT` (`mov $F2, #$6C; mov $F3, #$20;
+/// mov $F2, #$4C; mov $F3, #$00`), which must be in the ROM once; the
+/// uploader's loop reads it with `lda.l` at that address and ends at
+/// the size in the `cpx` that follows.
+fn lemon_spc_program(rom: &[u8]) -> Vec<u8> {
+    const INIT: [u8; 12] = [
+        0x8F, 0x6C, 0xF2, 0x8F, 0x20, 0xF3, 0x8F, 0x4C, 0xF2, 0x8F, 0x00, 0xF3,
+    ];
+    let starts: Vec<usize> = (0..rom.len().saturating_sub(INIT.len()))
+        .filter(|i| rom[*i..].starts_with(&INIT))
+        .collect();
+    assert_eq!(starts.len(), 1, "the sound program's start");
+    let start = starts[0];
+    let [lo, hi] = u16::try_from(0x8000 + start)
+        .expect("in bank 0")
+        .to_le_bytes();
+    let read = rom
+        .windows(4)
+        .position(|w| w == [0xBF, lo, hi, 0x00])
+        .expect("the uploader's lda.l of the program");
+    let cpx = (read + 4..read + 40)
+        .find(|i| rom[*i] == 0xE0)
+        .expect("the uploader's cpx of the size");
+    let size = usize::from(rom[cpx + 1]) | (usize::from(rom[cpx + 2]) << 8);
+    rom[start..start + size].to_vec()
+}
+
+/// One of Peter Lemon's SPC700 ROMs' sound programs on `snes_apu` alone,
+/// for long enough to finish. `RETICLE_LEMON_ONLY` names the ROMs, as
+/// above; by default `SPC700INC`.
+///
+/// On the console these ROMs need a second of the part's time for each
+/// test — the sound program waits so between tests
+/// (`tests/ip_snes_apu.rs`, `the_test_roms_millisecond_wait_takes_a_second`)
+/// — which at the console's simulated rate is most of a day. The sound
+/// program does not wait for the main processor at all: it runs a test,
+/// writes the test's number to port 0 if it passed and the number with
+/// bit 7 set if it failed, and waits a second. So the verdict it gives
+/// the main processor can be read straight off port 0 on the module
+/// alone, put in sound RAM through the simulator and started with the
+/// loader's jump, as `gilyon_spctest_passes_on_the_sound_module` does.
+///
+/// It asserts that port 0 counts 1, 2, … up to the number of tests the
+/// program's source has, with nothing between and bit 7 never set. That
+/// is the ROM's own verdict, read before the main processor reads it;
+/// **it is not the ROM's screen**, and the upload through the console is
+/// not part of it. It would catch an SPC700 instruction these programs
+/// test giving the wrong result or flags, and a timer that never ends a
+/// wait. It would not catch a timer that ends a wait too soon; the gaps
+/// it prints would show one.
+#[test]
+#[ignore = "needs Peter Lemon's CPUTest ROMs; a million processor cycles for each test"]
+fn lemon_spc700_programs_count_every_test_on_the_sound_module() {
+    let Some(root) = lemon() else { return };
+    let Some(design) = apu_design() else { return };
+    let only: Vec<String> = std::env::var("RETICLE_LEMON_ONLY")
+        .map(|v| v.split(',').map(|s| s.trim().to_owned()).collect())
+        .unwrap_or_else(|_| vec!["SPC700INC".to_owned()]);
+    let mut bad = Vec::new();
+    for name in only.iter().filter(|n| n.starts_with("SPC700")) {
+        let t = &name["SPC700".len()..];
+        let dir = root.join(format!("CPUTest/SPC700/{t}"));
+        let rom = fs::read(dir.join(format!("{name}.sfc"))).expect("the ROM");
+        let source = fs::read_to_string(dir.join(format!("{name}_spc.asm")))
+            .expect("the sound program's source");
+        let tests = u8::try_from(source.matches("SPCWaitSHIFTMS(256, 2)").count()).expect("few");
+        let program = lemon_spc_program(&rom);
+
+        let mut apu = Apu::new(&design);
+        assert!(
+            apu.until(400_000, |p| p[0] == 0xAA && p[1] == 0xBB)
+                .is_some(),
+            "{name}: the loader is not ready"
+        );
+        for (i, byte) in (0u64..).zip(&program) {
+            assert!(
+                apu.sim
+                    .set_mem(apu.ram, 0x200 + i, Logic::from_u64(u64::from(*byte), 8))
+            );
+        }
+        apu.write(2, 0x00);
+        apu.write(3, 0x02);
+        apu.write(1, 0x00);
+        apu.write(0, 0xCC);
+        let from = apu.clocks;
+        // A second of the part is 1 048 576 processor cycles, four clocks
+        // each here; one more than there are tests, and some.
+        let limit = (u64::from(tests) + 1) * 4_300_000;
+        let mut seen: Vec<(u8, u64)> = Vec::new();
+        let mut last = apu.read(0);
+        while apu.clocks - from < limit {
+            let left = limit - (apu.clocks - from);
+            let Some(ports) = apu.until(left, |p| p[0] != last) else {
+                break;
+            };
+            last = ports[0];
+            seen.push((last, apu.clocks - from));
+            println!(
+                "  {name}: port 0 = {last:02x} after {} clocks",
+                apu.clocks - from
+            );
+            if last != 0xCC && (last & 0x80 != 0 || last == tests) {
+                break;
+            }
+        }
+        // The loader's echo of the jump may come first.
+        let counted: Vec<(u8, u64)> = seen.into_iter().filter(|(v, _)| *v != 0xCC).collect();
+        let values: Vec<u8> = counted.iter().map(|(v, _)| *v).collect();
+        let gaps: Vec<u64> = counted.windows(2).map(|w| (w[1].1 - w[0].1) / 4).collect();
+        println!(
+            "{name}: port 0 went {values:02x?}; {} of {tests} tests reported passed; processor \
+             cycles from each report to the next: {gaps:?}",
+            values.iter().filter(|v| **v & 0x80 == 0).count(),
+        );
+        if values != (1..=tests).collect::<Vec<u8>>() {
+            bad.push(format!("{name}: port 0 went {values:02x?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
