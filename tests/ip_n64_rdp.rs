@@ -1,6 +1,6 @@
 //! `ip/video/n64_rdp`, the Nintendo 64's rasteriser, in simulation: as
-//! far as it is built, which is flat and shaded primitives in 1-cycle
-//! mode, TMEM with its three loads, and copy mode.
+//! far as it is built, which is flat, shaded and textured primitives in
+//! 1-cycle mode, TMEM with its three loads, and copy mode.
 //!
 //! The RTL is held to the executor's RDP (`tests/n64/rdp.rs`), which is
 //! the specification. What stands behind *that* is said in
@@ -24,9 +24,9 @@
 //! What none of this catches: anything the executor has wrong — of
 //! shade, a console's pictures hold an edge on the left leaning in and
 //! no anti-aliasing, and the rest is the model's reading and the RTL's
-//! alike, and of TMEM, the loads and copy mode nothing is a console's;
-//! anything outside what is built, which the corpus does not
-//! contain — textured pixels outside copy mode, copy mode to an 8-bit
+//! alike, and of TMEM, the loads, copy mode and a texture nothing is a
+//! console's; anything outside what is built, which the corpus does not
+//! contain — level of detail, TEX1, 2-cycle mode, copy mode to an 8-bit
 //! image, blending, image read, depth, XBUS,
 //! SHADE on a primitive that carries none; and the real
 //! `n64_rdram`, whose port is modelled here from its description. Nothing
@@ -542,7 +542,7 @@ fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
 #[test]
 fn the_rdp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 2 + 8 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 4 + 10 * CORPUS.0 as usize);
     let written: usize = cases.iter().map(|c| c.out.len()).sum();
     assert!(written > 5000, "the corpus draws: {written} words");
     let bursts = run_all(rdp_design(), cases);
@@ -561,7 +561,7 @@ fn the_rdp_runs_the_corpus_as_the_executor_does() {
 #[test]
 fn the_rdp_runs_lists_the_executor_generates_now() {
     let cases = rdp_corpus::cases(2, 77, 40);
-    run_all(rdp_design(), &cases[2..]);
+    run_all(rdp_design(), &cases[4..]);
 }
 
 /// A harness that cannot fail proves nothing, so the RTL is broken on
@@ -697,7 +697,7 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "in copy mode S moves a whole DsDx a pixel",
-            "wire signed [26:0] step_s = r_flip ? ps1 : ps1 >>> 2;",
+            "wire signed [26:0] step_s = (copy_mode && !r_flip) ? ps1 >>> 2 : ps1;",
             "wire signed [26:0] step_s = ps1;",
         ),
         (
@@ -717,8 +717,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "FILL_RECTANGLE in copy mode takes a tile from its own bits",
-            "wire [2:0]  tix    = op == 6'h36 ? 3'd0 : c[26:24];",
-            "wire [2:0]  tix    = c[26:24];",
+            "wire [2:0]  tix    = op == 6'h36 ? 3'd0 : op[5:3]",
+            "wire [2:0]  tix    = op[5:3]",
         ),
         (
             "a tile's low S is not taken off",
@@ -737,8 +737,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "a tile's shift above ten is a shift right",
-            "shift <= 4'd10 ? coord >>> shift : coord << left;",
-            "coord >>> shift;",
+            "shift <= 4'd10 ? wide >>> shift : wide << left[2:0];",
+            "wide >>> shift;",
         ),
         (
             "SET_TILE_SIZE writes nothing",
@@ -752,23 +752,23 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "a texel's row does not count the tile's line",
-            "wire [8:0]  tx_row = t_tmem + row3;",
+            "wire [8:0]  tx_row = t_tmem + row_d;",
             "wire [8:0]  tx_row = t_tmem;",
         ),
         (
             "an odd row is read without its halves exchanged",
-            "+ tx_off) ^ {9'd0, todd3, 2'b00};",
+            "+ tx_off) ^ {9'd0, todd_d, 2'b00};",
             "+ tx_off);",
         ),
         (
             "an 8-bit texel is addressed as a 4-bit one",
-            "t_size == 2'd1 ? {2'd0, ss3}",
-            "t_size == 2'd1 ? {3'd0, ss3[9:1]}",
+            "t_size == 2'd1 ? {2'd0, ss_d}",
+            "t_size == 2'd1 ? {3'd0, ss_d[9:1]}",
         ),
         (
             "a 4-bit texel's two halves of a byte are exchanged",
-            "nib4 ? tx_byte[3:0] : tx_byte[7:4];",
-            "nib4 ? tx_byte[7:4] : tx_byte[3:0];",
+            "nib_e ? tx_byte[3:0] : tx_byte[7:4];",
+            "nib_e ? tx_byte[7:4] : tx_byte[3:0];",
         ),
         (
             "a CI4 texel's index does not have the tile's palette above it",
@@ -777,8 +777,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "the palette is not looked up",
-            "wire [15:0] c_value = om_tlut ? {q_pe, q_po} : raw5;",
-            "wire [15:0] c_value = raw5;",
+            "wire [15:0] c_value = om_tlut ? pal_w : raw_f[15:0];",
+            "wire [15:0] c_value = raw_f[15:0];",
         ),
         (
             "alpha compare is ignored in copy mode",
@@ -862,13 +862,13 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "shade taken on the last subline is not brought back up the edge",
-            "m_d <= lean_out ? 18'd0 : a_t3;",
-            "m_d <= 18'd0;",
+            "m_d  <= lean_out ? 25'd0 : a_t3;",
+            "m_d  <= 25'd0;",
         ),
         (
             "shade taken on the first subline is brought back all the same",
-            "m_d <= lean_out ? 18'd0 : a_t3;",
-            "m_d <= a_t3;",
+            "m_d  <= lean_out ? 25'd0 : a_t3;",
+            "m_d  <= a_t3;",
         ),
         (
             "shade's lines are counted from the image's top, not from YH",
@@ -882,13 +882,13 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "shade at the edge keeps its low nine bits",
-            "{a_edge[24:9], 9'd0}",
+            "{a_edge[31:9], 9'd0}",
             "a_edge",
         ),
         (
             "shade at the edge's pixel keeps its low ten bits",
-            "{a_base[24:10], 5'd0}",
-            "a_base[24:5]",
+            "{a_base[31:10], 5'd0}",
+            "a_base[31:5]",
         ),
         (
             "shade starts at the line's first pixel as if the edge were there",
@@ -935,10 +935,270 @@ fn a_broken_rdp_does_not_pass() {
             ": {put4 && draws, cw4, rgb};",
             ": {put4 && (i4 == 4'd0 ? draws : pbuf[0][27]), cw4, rgb};",
         ),
+        (
+            "TEX0 is not an input of the colour's A",
+            "4'd1: in_a = {2'd0, tex};",
+            "4'd1: in_a = 10'd0;",
+        ),
+        (
+            "TEX0's alpha is not an input of the colour's C",
+            "5'd8:  in_c = {2'd0, tex_a};",
+            "5'd8:  in_c = 10'd0;",
+        ),
+        (
+            "TEX0's alpha is not an input of the alpha's D",
+            "3'd1: in_d = {2'd0, tex_a};",
+            "3'd1: in_d = 10'd0;",
+        ),
+        (
+            "a triangle's tile is taken from where a rectangle has it",
+            "op[5:3] == 3'b001 ? c[50:48] : c[26:24];",
+            "c[26:24];",
+        ),
+        (
+            "a triangle's texture words are taken where shade's would be",
+            "(w0[58] ? have >= 5'd12 && have < 5'd20 : have >= 5'd4 && have < 5'd12);",
+            "(have >= 5'd4 && have < 5'd12);",
+        ),
+        (
+            "a triangle's texture words are taken in the order of their number",
+            ".ld_i  ({!have[2], have[1:0]}),",
+            ".ld_i  (have[2:0]),",
+        ),
+        (
+            "DE's upper fifteen bits are not multiplied",
+            "m_s + {3'd0, m_el} + {m_eh, 17'd0};",
+            "m_s + {3'd0, m_el};",
+        ),
+        (
+            "DX's upper ten bits are not multiplied along the line",
+            "+ m_xl + {m_xh, 17'd0};",
+            "+ m_xl;",
+        ),
+        (
+            "S, T and W do not step along the line",
+            ".step  (t_step),",
+            ".step  (1'b0),",
+        ),
+        (
+            "S, T and W step a texel of the filter and not a pixel",
+            "assign      t_step   = t_v && fs_last;",
+            "assign      t_step   = t_v;",
+        ),
+        (
+            "a rectangle's S does not wrap at sixteen bits",
+            ": p_rect ? {{7{sum_s[20]}}, sum_s[20:5]} : {{7{as1[15]}}, as1};",
+            ": p_rect ? sum_s[27:5] : {{7{as1[15]}}, as1};",
+        ),
+        (
+            "outside copy mode S moves a quarter of DsDx a pixel too",
+            "wire signed [26:0] step_s = (copy_mode && !r_flip) ? ps1 >>> 2 : ps1;",
+            "wire signed [26:0] step_s = !r_flip ? ps1 >>> 2 : ps1;",
+        ),
+        (
+            "perspective is ignored",
+            "wire        persp = om_persp && !copy_mode;",
+            "wire        persp = 1'b0;",
+        ),
+        (
+            "a rectangle is divided by the last triangle's W",
+            "wire [15:0] w16   = p_rect ? 16'd0 : aw1;",
+            "wire [15:0] w16   = aw1;",
+        ),
+        (
+            "a W below nothing divides",
+            "q1_sat <= w16[15] || w16[14:0] == 15'd0;",
+            "q1_sat <= w16[14:0] == 15'd0;",
+        ),
+        (
+            "a coordinate saturates upward whatever its sign",
+            "wire [15:0] qd_s = q3_sat ? {q3_sn, {15{!q3_sn}}}",
+            "wire [15:0] qd_s = q3_sat ? 16'h7FFF",
+        ),
+        (
+            "the reciprocal is not interpolated",
+            "wire [15:0] r_rcp  = q1_point - {6'd0, r_up[17:8]};",
+            "wire [15:0] r_rcp  = q1_point;",
+        ),
+        (
+            "the reciprocal is rounded up",
+            "wire [17:0] r_up   = {1'b0, r_prod} + 18'd255;",
+            "wire [17:0] r_up   = {1'b0, r_prod};",
+        ),
+        (
+            "a quotient beyond sixteen bits wraps",
+            ": qo_t ? {qw_t[46], {15{!qw_t[46]}}} : qw_t[29:14];",
+            ": qw_t[29:14];",
+        ),
+        ("W is not normalised", "q1_sh  <= w_lz;", "q1_sh  <= 4'd0;"),
+        (
+            "an entry of the reciprocal's table is a bit out",
+            "6'd32: rcp_rom = {9'd225, 16'd21845};",
+            "6'd32: rcp_rom = {9'd225, 16'd21846};",
+        ),
+        (
+            "a tile never clamps S",
+            ".clamp  (!copy_mode && (t_clamp_s || t_mask_s == 4'd0)),",
+            ".clamp  (1'b0),",
+        ),
+        (
+            "a tile without a mask does not clamp unless asked",
+            ".clamp  (!copy_mode && (t_clamp_t || t_mask_t == 4'd0)),",
+            ".clamp  (!copy_mode && t_clamp_t),",
+        ),
+        (
+            "copy mode clamps",
+            ".clamp  (!copy_mode && (t_clamp_s || t_mask_s == 4'd0)),",
+            ".clamp  (t_clamp_s || t_mask_s == 4'd0),",
+        ),
+        (
+            "a clamped coordinate keeps its fraction",
+            "assign frac  = clamp && (under || over) ? 5'd0 : rel[4:0];",
+            "assign frac  = rel[4:0];",
+        ),
+        (
+            "the clamp lets the far corner's own texel past",
+            "rel[21:3] >= {7'd0, max[11:0]});",
+            "rel[21:3] > {7'd0, max[11:0]});",
+        ),
+        (
+            "a tile whose far corner is before its near one clamps to it all the same",
+            "wire [9:0]         top     = max[12] ? 10'd0 : max[11:2];",
+            "wire [9:0]         top     = max[11:2];",
+        ),
+        (
+            "S is clamped to T's far corner",
+            ".high   (t_sh),",
+            ".high   (t_th),",
+        ),
+        (
+            "the filter is ignored",
+            "wire        filt     = om_filt && !copy_mode;",
+            "wire        filt     = 1'b0;",
+        ),
+        (
+            "the filter starts from the near corner always",
+            "wire [1:0]  corner = !filt ? 2'd0 : f_near ? slot : ~slot;",
+            "wire [1:0]  corner = !filt ? 2'd0 : slot;",
+        ),
+        (
+            "the far corner's neighbours are weighted as the near one's",
+            "wire [5:0]  wt_s   = f_near ? {1'b0, sf_b} : 6'd32 - {1'b0, sf_b};",
+            "wire [5:0]  wt_s   = {1'b0, sf_b};",
+        ),
+        (
+            "the filter's two fractions are exchanged",
+            "wt_c   <= slot[0] ? wt_s : wt_t;",
+            "wt_c   <= slot[0] ? wt_t : wt_s;",
+        ),
+        (
+            "the filter does not round",
+            "{1'b0, base, 5'd16}",
+            "{1'b0, base, 5'd0}",
+        ),
+        (
+            "mid_texel is ignored",
+            "mid_c  <= om_mid && sf_b == 5'd16 && tf_b == 5'd16;",
+            "mid_c  <= 1'b0;",
+        ),
+        (
+            "the middle is averaged without mid_texel",
+            "mid_c  <= om_mid && sf_b == 5'd16 && tf_b == 5'd16;",
+            "mid_c  <= sf_b == 5'd16 && tf_b == 5'd16;",
+        ),
+        (
+            "the mean of four does not round",
+            "wire [9:0]  mean  = sum_n + 10'd2;",
+            "wire [9:0]  mean  = sum_n;",
+        ),
+        (
+            "five bits are widened with nothing",
+            ": {w[15:11], w[15:13], w[10:6], w[10:8], w[5:1], w[5:3], {8{w[0]}}};",
+            ": {w[15:11], 3'd0, w[10:6], 3'd0, w[5:1], 3'd0, {8{w[0]}}};",
+        ),
+        (
+            "an IA16 texel is read as RGBA16",
+            "5'b011_10: tex_w = tex_ia;",
+            "5'b011_10: tex_w = tex_rgba;",
+        ),
+        (
+            "an IA8 texel is read as intensity",
+            "5'b011_01: tex_w = {{6{raw_f[7:4]}}, {2{raw_f[3:0]}}};",
+            "5'b011_01: tex_w = {4{raw_f[7:0]}};",
+        ),
+        (
+            "an IA4 texel is read as intensity",
+            "5'b011_00: tex_w = {{3{raw_f[3:1], raw_f[3:1], raw_f[3:2]}}, {8{raw_f[0]}}};",
+            "5'b011_00: tex_w = {8{raw_f[3:0]}};",
+        ),
+        (
+            "an I4 texel is not widened",
+            "tex_w = {8{raw_f[3:0]}};",
+            "tex_w = {4{4'd0, raw_f[3:0]}};",
+        ),
+        (
+            "an RGBA32 texel is read as its low sixteen bits",
+            "5'b000_11: tex_w = raw_f;",
+            "5'b000_11: tex_w = tex_rgba;",
+        ),
+        (
+            "an IA16 palette is read as RGBA16",
+            "wire [31:0] tex_pal  = sixteen(pal_w, om_ia);",
+            "wire [31:0] tex_pal  = sixteen(pal_w, 1'b0);",
+        ),
+        (
+            "outside copy mode the palette is not looked up",
+            "if (om_tlut)\n            tex_w = tex_pal;",
+            "if (1'b0)\n            tex_w = tex_pal;",
+        ),
+        (
+            "a wide texel's palette index is its first byte",
+            "assign pal_ix = t_size == 2'd0 ? {t_pal, tx_nib} : raw_w[7:0];",
+            "assign pal_ix = t_size == 2'd0 ? {t_pal, tx_nib} : tx_byte;",
+        ),
+        (
+            "a 32-bit texel is addressed as a 16-bit one",
+            "assign tr_word = t_size == 2'd3 ? tx_a32[10:1] : tx_a[10:1];",
+            "assign tr_word = tx_a[10:1];",
+        ),
+        (
+            "a 32-bit texel's halves are exchanged",
+            "t_size == 2'd3 ? {q_le, q_lo, q_he, q_ho}",
+            "t_size == 2'd3 ? {q_he, q_ho, q_le, q_lo}",
+        ),
+        (
+            "a pixel meets the texel of the one before",
+            "assign tex_done = vf && (!filt || slot_f == 2'd3) && !copy_mode;",
+            "assign tex_done = ve && (!filt || slot_e == 2'd3) && !copy_mode;",
+        ),
+        (
+            "W is not brought to the line",
+            "if (an == (p_tex ? 4'd7 : 4'd4))",
+            "if (an == (p_tex ? 4'd6 : 4'd4))",
+        ),
+        (
+            "the filter's differences keep the 256 they are multiplied with",
+            "+ prod - {wt, 8'd0};",
+            "+ prod;",
+        ),
+        (
+            "two channels of the filter take each other's product",
+            "{prod1[13:0], prod1[27:14], prod0[13:0], prod0[27:14]};",
+            "{prod1[27:14], prod1[13:0], prod0[13:0], prod0[27:14]};",
+        ),
     ];
     let original = sources();
     let mut missed = Vec::new();
+    // RETICLE_RDP_FAULTS names the faults to try, by a part of what they
+    // are called, with commas between: all of them is a quarter of an hour.
+    let only = std::env::var("RETICLE_RDP_FAULTS").ok();
     for (what, from, to) in faults {
+        if only
+            .as_ref()
+            .is_some_and(|o| !o.split(',').any(|part| what.contains(part)))
+        {
+            continue;
+        }
         let mut broken = original.clone();
         let mut found = 0;
         for (_, text) in &mut broken {
@@ -1066,14 +1326,14 @@ fn the_mapped_netlist_runs_the_corpus() {
     );
     // The event simulator makes some twenty clocks a second of this
     // netlist, so RETICLE_RDP_CASES may name the cases to run, by a part
-    // of their names; and a case gets no longer to come to rest than the
-    // RTL took for all of it.
+    // of their names, with commas between; and a case gets no longer to
+    // come to rest than the RTL took for all of it.
     let only = std::env::var("RETICLE_RDP_CASES").ok();
     let mut ran = 0;
     for case in committed_cases() {
         if only
             .as_ref()
-            .is_some_and(|o| !case.name.contains(o.as_str()))
+            .is_some_and(|o| !o.split(',').any(|part| case.name.contains(part)))
         {
             continue;
         }
@@ -1095,28 +1355,49 @@ fn the_mapped_netlist_runs_the_corpus() {
 }
 
 /// How many clocks a pixel costs, counted and printed, never asserted:
-/// half a 320 by 240 image as one triangle, flat and then shaded, to a
-/// 16-bit image, with RDRAM answering as the test's model of it does —
+/// half a 320 by 240 image as one triangle to a 16-bit image — flat,
+/// shaded, and textured: point sampled, filtered, and filtered with
+/// perspective — with RDRAM answering as the test's model of it does:
 /// granted the clock after it is asked, a word a clock.
 #[test]
 #[ignore = "prints a figure; run with --ignored --nocapture"]
 fn clocks_a_pixel() {
     let op = |n: u64| n << 56;
-    for (what, shaded) in [("flat", false), ("shaded", true)] {
+    // (what, the triangle's attribute bits, mode bits, what the combiner's D is)
+    for (what, attrs, modes, d) in [
+        ("flat", 0u64, 0u64, 3u64),
+        ("shaded", 4, 0, 4),
+        ("textured, point sampled", 2, 1 << 43, 1),
+        ("textured, filtered", 2, 1 << 43 | 1 << 45, 1),
+        (
+            "textured, filtered, perspective",
+            2,
+            1 << 43 | 1 << 45 | 1 << 51,
+            1,
+        ),
+        (
+            "shaded and textured, filtered, perspective",
+            6,
+            1 << 43 | 1 << 45 | 1 << 51,
+            1,
+        ),
+    ] {
         let mut list = vec![
             op(0x3F) | 2 << 51 | 319 << 32 | 0x10_0000,
             op(0x2D) | (320 << 2) << 12 | (240 << 2),
-            op(0x2F) | 3 << 38 | 3 << 36,
+            op(0x2F) | 3 << 38 | 3 << 36 | modes,
             op(0x3A) | 0x8040_20FF,
-            // PRIMITIVE, or SHADE, as D.
-            op(0x3C) | if shaded { 4 << 6 | 4 } else { 3 << 6 | 3 },
+            op(0x35) | 2 << 51 | 8 << 41 | 5 << 14 | 5 << 4,
+            op(0x32) | (31 << 2) << 12 | (31 << 2),
+            // PRIMITIVE, SHADE or TEX0 as D.
+            op(0x3C) | d << 6 | d,
             // Left major: upright at 0, the other edge 4/3 of a pixel a line.
-            op(if shaded { 0x0C } else { 0x08 }) | 1 << 55 | 960 << 32 | 960 << 16,
+            op(0x08 | attrs) | 1 << 55 | 960 << 32 | 960 << 16,
             0,
             0,
             0x1_5555,
         ];
-        if shaded {
+        if attrs & 4 != 0 {
             list.extend([
                 0x0010_0020_0030_00FF,
                 0,
@@ -1124,6 +1405,19 @@ fn clocks_a_pixel() {
                 0x8000_4000_2000_0000,
                 0,
                 0,
+                0,
+                0,
+            ]);
+        }
+        if attrs & 2 != 0 {
+            // S and T half a texel a pixel and a line; W a half.
+            list.extend([
+                0x0000_0000_4000_0000,
+                0x0010_0000_0000_0000,
+                0,
+                0,
+                0,
+                0x0000_0010_0000_0000,
                 0,
                 0,
             ]);
@@ -1139,12 +1433,12 @@ fn clocks_a_pixel() {
         r.port(false, 0, Some(0x2000));
         r.port(false, 1, Some(0x2000 + 8 * list.len() as u32));
         assert!(r.settle(10_000_000));
-        let pixels = r.mem.keys().filter(|&&w| w >= 0x8_0000).count();
+        let pixels = r.mem.keys().filter(|&&w| w >= 0x8_0000).count() as u32;
         println!(
             "{what}: {pixels} pixels in {} clocks, {:.2} clocks a pixel; at 62.5 MHz {:.1} million pixels a second",
             r.clocks,
-            r.clocks as f64 / pixels as f64,
-            62.5 * pixels as f64 / r.clocks as f64
+            r.clocks as f64 / f64::from(pixels),
+            62.5 * f64::from(pixels) / r.clocks as f64
         );
     }
 }

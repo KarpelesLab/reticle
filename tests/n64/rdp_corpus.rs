@@ -6,9 +6,10 @@
 //! the interrupt, and every sixteen-bit word of a window round the image
 //! with its two ninth bits. The lists are generated: a fixed seed, so the
 //! file is the same every time, and only what the RTL builds — fill mode
-//! on 8-, 16- and 32-bit images, 1-cycle mode on 16- and 32-bit ones,
-//! flat or shaded, without texture, image read, blending or depth — with
-//! every other command present and to be skipped at its right length.
+//! on 8-, 16- and 32-bit images, copy mode on a 16-bit one, 1-cycle mode
+//! on 16- and 32-bit ones, flat, shaded or textured at level 0, without
+//! image read, blending or depth — with every other command present and
+//! to be skipped at its right length.
 //!
 //! **Nothing in a case may be something the model itself does not have**:
 //! [`run_on_executor`] fails when [`Rdp::unimplemented`] names anything,
@@ -285,6 +286,19 @@ fn shade_words(rng: &mut Rng) -> [u64; 8] {
 /// that varies as it is any 512 bits.
 fn triangle(rng: &mut Rng, width: u64, height: u64, shaded: bool) -> Vec<u64> {
     let attrs = if rng.chance(30) { rng.below(8) } else { 0 } | if shaded { 4 } else { 0 };
+    let mut words = edges(rng, width, height, attrs);
+    if shaded && rng.chance(50) {
+        words.extend(shade_words(rng));
+    }
+    while words.len() < command_words(words[0]) {
+        words.push(rng.next());
+    }
+    words
+}
+
+/// A triangle command's first four words: mostly a real triangle's
+/// edges, sometimes arbitrary ones.
+fn edges(rng: &mut Rng, width: u64, height: u64, attrs: u64) -> Vec<u64> {
     let mut words = Vec::new();
     let q = |v: i64| (v as u64) & 0x3FFF;
     let x = |v: i64, d: i64| (v as u64 & 0x0FFF_FFFF) << 32 | (d as u64 & 0x3FFF_FFFF);
@@ -329,12 +343,6 @@ fn triangle(rng: &mut Rng, width: u64, height: u64, shaded: bool) -> Vec<u64> {
         words.push(x(v[1].0, dl));
         words.push(x(xh, dh));
         words.push(x(xm, dm));
-    }
-    if shaded && rng.chance(50) {
-        words.extend(shade_words(rng));
-    }
-    while words.len() < command_words(words[0]) {
-        words.push(rng.next());
     }
     words
 }
@@ -666,6 +674,324 @@ fn copied(name: String, seed: u64, prims: u64) -> Case {
     handed_over(name, list, &mut rng, Some(seed))
 }
 
+/// Whether the model has a texel of this format and size: every one
+/// through a palette; without, RGBA at 16 and 32 bits, IA at 4, 8 and 16,
+/// and at 4 and 8 bits everything else but an 8-bit YUV, as intensity.
+fn texel_fits(format: u64, size: u64, tlut: bool) -> bool {
+    tlut || match size {
+        0 => true,
+        1 => format != 1,
+        2 => format == 0 || format == 3,
+        _ => format == 0,
+    }
+}
+
+/// SET_TILE for a tile that is sampled: as [`set_tile`], of a format
+/// given, its address among the first words of TMEM.
+fn sampled_tile(rng: &mut Rng, tile: u64, format: u64, size: u64) -> u64 {
+    let line = pick(rng, &[0, 1, 1, 2, 2, 3, 4, 8, 9]);
+    let tmem = if rng.chance(85) {
+        rng.below(48)
+    } else {
+        rng.below(512)
+    };
+    // Clamp and mirror, a mask, a shift.
+    let axis = |rng: &mut Rng| {
+        let shift = if rng.chance(70) { 0 } else { rng.below(16) };
+        rng.below(4) << 8 | pick(rng, &[0, 0, 2, 3, 4, 5, 6, 10]) << 4 | shift
+    };
+    let (t, s_axis) = (axis(rng), axis(rng));
+    op(0x35)
+        | format << 53
+        | size << 51
+        | line << 41
+        | tmem << 32
+        | tile << 24
+        | rng.below(16) << 20
+        | t << 10
+        | s_axis
+}
+
+/// SET_TILE_SIZE: a corner within eight texels of nothing and an extent
+/// of up to forty by twenty from it, in quarters of a texel; one in five
+/// is any 48 bits, its far corner before its near one as readily as not.
+fn tile_size(rng: &mut Rng, tile: u64) -> u64 {
+    if rng.chance(20) {
+        return op(0x32) | (rng.next() >> 8 & !(7 << 24)) | tile << 24;
+    }
+    let (sl, tl) = (rng.below(8 << 2), rng.below(8 << 2));
+    let (sh, th) = (sl + rng.below(40 << 2), tl + rng.below(20 << 2));
+    op(0x32) | sl << 44 | tl << 32 | tile << 24 | sh << 12 | th
+}
+
+/// SET_OTHER_MODES for a textured list in 1-cycle mode, and whether it
+/// reads texels through the palette: the bits of [`other_modes`], and
+/// perspective, the filter, `mid_texel`, the palette and its kind at
+/// random. `bi_lerp` is always set — clear, the filter is a YUV
+/// converter, which the model does not have — and `tex_lod_en` never,
+/// because the RTL draws level 0 whatever it says.
+fn texture_modes(rng: &mut Rng) -> (u64, bool) {
+    let mut m = 3 << 38 | 3 << 36 | 1 << 43;
+    // The blender's first input: the combiner's colour, mostly.
+    m |= [0, 0, 0, 0, 0, 2, 3, 1][rng.below(8) as usize] << 30;
+    m |= rng.below(4) << 8;
+    m |= rng.below(2) << 3;
+    if rng.chance(35) {
+        m |= 1;
+    }
+    let tlut = rng.chance(30);
+    m |= u64::from(tlut) << 47 | rng.below(2) << 46;
+    m |= rng.below(2) << 51;
+    m |= u64::from(rng.chance(60)) << 45;
+    m |= rng.below(2) << 44;
+    (op(0x2F) | m, tlut)
+}
+
+/// SET_COMBINE_MODE for a textured list, and whether it reads SHADE:
+/// TEX0 and its alpha among the inputs, as often as all the others
+/// together, and SHADE among them in one setting of three. Never TEX1,
+/// which the model reports on a line's last pixel, nor noise, nor
+/// LOD_FRACTION.
+fn texture_combine(rng: &mut Rng) -> (u64, bool) {
+    let shade = rng.chance(33);
+    let pick = |rng: &mut Rng, from: &[u64]| {
+        let v = pick(rng, from);
+        if shade || (v != 4 && v != 11) { v } else { 1 }
+    };
+    let a = pick(rng, &[0, 1, 1, 1, 1, 3, 4, 5, 6, 8]);
+    let b = pick(rng, &[0, 1, 1, 1, 3, 4, 5, 6, 7, 8]);
+    let c = pick(
+        rng,
+        &[0, 1, 1, 1, 3, 4, 5, 6, 7, 8, 8, 8, 10, 11, 12, 14, 15, 16],
+    );
+    let d = pick(rng, &[0, 1, 1, 1, 3, 4, 5, 6, 7]);
+    let (aa, ab, ad) = (
+        pick(rng, &[0, 1, 1, 1, 3, 4, 5, 6, 7]),
+        pick(rng, &[0, 1, 1, 1, 3, 4, 5, 6, 7]),
+        pick(rng, &[0, 1, 1, 1, 3, 4, 5, 6, 7]),
+    );
+    let ac = pick(rng, &[1, 1, 1, 3, 4, 5, 6, 7]);
+    let reads = [a, b, c, d, aa, ab, ac, ad].contains(&4) || c == 11;
+    let first = rng.next() & 0x00FF_FE00_F003_FE00;
+    (
+        op(0x3C)
+            | first
+            | a << 37
+            | c << 32
+            | b << 24
+            | aa << 21
+            | ac << 18
+            | d << 6
+            | ab << 3
+            | ad,
+        reads,
+    )
+}
+
+/// Eight words of texture coefficients for a picture: S and T start from
+/// sixteen texels before a texture to eighty into it and move up to two
+/// texels a pixel, a line and down the edge; W starts between an eighth
+/// and one and moves slowly. The fourth lane is anything.
+fn texture_words(rng: &mut Rng) -> [u64; 8] {
+    let mut words = [0u64; 8];
+    for lane in 0..3 {
+        let (start, step) = if lane == 2 {
+            (0x1000_0000 + rng.below(0x6FFF_0000) as i64, 0x0040_0000)
+        } else {
+            (rng.below(96 << 21) as i64 - (16 << 21), 4 << 21)
+        };
+        let mut put = |value: i64, int: usize, frac: usize| {
+            let v = value as u64;
+            words[int] |= (v >> 16 & 0xFFFF) << (48 - 16 * lane);
+            words[frac] |= (v & 0xFFFF) << (48 - 16 * lane);
+        };
+        put(start, 0, 2);
+        for (int, frac) in [(1, 3), (4, 6), (5, 7)] {
+            put(rng.below(step as u64) as i64 - step / 2, int, frac);
+        }
+    }
+    for w in &mut words {
+        *w |= rng.next() & 0xFFFF;
+    }
+    words
+}
+
+/// A triangle that carries texture coefficients, and shade's when
+/// `shaded`: each block as often a picture as any 512 bits. Its tile and
+/// its level, which is not used, are in the first word.
+fn textured_triangle(rng: &mut Rng, width: u64, height: u64, shaded: bool, tile: u64) -> Vec<u64> {
+    let attrs = 2 | if shaded { 4 } else { 0 } | u64::from(rng.chance(20));
+    let mut words = edges(rng, width, height, attrs);
+    words[0] |= rng.below(8) << 51 | tile << 48;
+    if shaded {
+        if rng.chance(50) {
+            words.extend(shade_words(rng));
+        } else {
+            words.extend((0..8).map(|_| rng.next()));
+        }
+    }
+    if rng.chance(65) {
+        words.extend(texture_words(rng));
+    }
+    while words.len() < command_words(words[0]) {
+        words.push(rng.next());
+    }
+    words
+}
+
+/// A texture rectangle for 1-cycle mode: S and T a little way into a
+/// texture or before it — at a whole texel, anywhere, or, three times in
+/// ten, both at the middle of one, where `mid_texel` averages — or, now
+/// and then, S within twenty texels of the most it can be, which it then
+/// passes and comes back below nothing; and steps of a texel a pixel
+/// most often, of a half, of two, or of anything.
+fn sampled_rectangle(rng: &mut Rng, width: u64, height: u64, tile: u64) -> Vec<u64> {
+    let x0 = rng.below((width + 2) << 2);
+    let y0 = rng.below((height + 2) << 2);
+    let x1 = (x0 + rng.below(width << 2)).min(0xFFF);
+    let y1 = (y0 + rng.below(height << 2)).min(0xFFF);
+    let middle = rng.chance(30);
+    let coord = |rng: &mut Rng, texels: u64| {
+        let v = rng.below(texels << 5) as i64 - if rng.chance(15) { 16 << 5 } else { 0 };
+        let v = if middle {
+            (v & !31) | 16
+        } else if rng.chance(33) {
+            v & !31
+        } else {
+            v
+        };
+        v as u64 & 0xFFFF
+    };
+    let (mut s, t) = (coord(rng, 48), coord(rng, 24));
+    if rng.chance(8) {
+        s = 0x7FFF - rng.below(20 << 5);
+    }
+    let step = |rng: &mut Rng| match rng.below(8) {
+        0 => rng.next() & 0xFFFF,
+        1 => 0x200,
+        2 => 0x800,
+        3 => rng.below(0x800),
+        _ => 0x400,
+    };
+    let (dsdx, dtdy) = (step(rng), step(rng));
+    vec![
+        op(0x24 + u64::from(rng.chance(25))) | x1 << 44 | y1 << 32 | tile << 24 | x0 << 12 | y0,
+        s << 48 | t << 32 | dsdx << 16 | dtdy,
+    ]
+}
+
+/// One generated case of textured primitives in 1-cycle mode, on an
+/// image of `size`, of `prims` commands: TMEM loaded whole and then again in pieces, tiles
+/// of every format the model has and every clamp, mirror, mask and
+/// shift, and rectangles and triangles sampled out of them — point
+/// sampled and filtered, with perspective and without, through a
+/// palette and not.
+///
+/// A primitive's tile is made one whose texels the model has, just
+/// before, if it is not. While the combiner reads SHADE every primitive
+/// is a triangle with shade and texture both.
+fn textured(name: String, seed: u64, size: u64, prims: u64) -> Case {
+    let mut rng = Rng(seed | 1);
+    for _ in 0..8 {
+        rng.next();
+    }
+    let width = 8 + rng.below(25);
+    let height = 16;
+    let (modes, mut tlut) = texture_modes(&mut rng);
+    let (first, mut reads) = texture_combine(&mut rng);
+    let mut list = vec![
+        op(0x3F) | size << 51 | (width - 1) << 32 | u64::from(IMAGE),
+        scissor(&mut rng, width, height),
+        modes,
+        first,
+        op(0x38) | rng.next() >> 32,
+        op(0x39) | rng.next() >> 32,
+        op(0x3A) | rng.next() >> 24,
+        op(0x3B) | rng.next() >> 32,
+        op(0x2A) | rng.next() >> 8,
+        op(0x2B) | rng.next() >> 8,
+        op(0x2C) | rng.next() >> 8,
+    ];
+    // All of TMEM, as a copy list has it, through tile 7.
+    list.push(op(0x3D) | 2 << 51 | 63 << 32 | u64::from(TEXTURE));
+    list.push(op(0x35) | 2 << 51 | 7 << 24);
+    list.push(op(0x33) | 7 << 24 | 2047 << 12);
+    list.push(texture_image(&mut rng));
+    let mut kinds = [(0u64, 0u64); 8];
+    for tile in 0..8 {
+        kinds[tile as usize] = (rng.below(5), rng.below(4));
+        let (format, size) = kinds[tile as usize];
+        list.push(sampled_tile(&mut rng, tile, format, size));
+        list.push(tile_size(&mut rng, tile));
+    }
+    for _ in 0..prims {
+        let tile = rng.below(8);
+        match rng.below(20) {
+            0..=11 => {
+                let which = rng.below(12);
+                let plain = !reads && which < 2;
+                let tile = if plain { 0 } else { tile };
+                let kind = &mut kinds[tile as usize];
+                if !texel_fits(kind.0, kind.1, tlut) {
+                    // Of the tile's size if a format of it will do.
+                    kind.0 = if kind.1 == 1 {
+                        4
+                    } else {
+                        pick(&mut rng, &[0, 0, 3])
+                    };
+                    if !texel_fits(kind.0, kind.1, tlut) {
+                        kind.0 = 0;
+                    }
+                    let (format, size) = *kind;
+                    list.push(sampled_tile(&mut rng, tile, format, size));
+                }
+                if plain {
+                    list.push(rectangle_at(&mut rng, width, height));
+                } else if !reads && which < 7 {
+                    list.extend(sampled_rectangle(&mut rng, width, height, tile));
+                } else {
+                    list.extend(textured_triangle(&mut rng, width, height, reads, tile));
+                }
+            }
+            12 | 13 => {
+                kinds[tile as usize] = (rng.below(5), rng.below(4));
+                let (format, size) = kinds[tile as usize];
+                list.push(sampled_tile(&mut rng, tile, format, size));
+            }
+            14 => list.push(tile_size(&mut rng, tile)),
+            15 => match rng.below(4) {
+                0 => list.push(load_block(&mut rng, tile)),
+                1 => list.push(load_tile(&mut rng, tile)),
+                2 => list.push(load_tlut(&mut rng, tile)),
+                _ => list.push(texture_image(&mut rng)),
+            },
+            16 => {
+                let (word, t) = texture_modes(&mut rng);
+                list.push(word);
+                tlut = t;
+            }
+            17 => {
+                let (word, r) = texture_combine(&mut rng);
+                list.push(word);
+                reads = r;
+            }
+            18 => {
+                let which = [0x38, 0x39, 0x3A, 0x3B, 0x2A, 0x2B, 0x2C][rng.below(7) as usize];
+                let bits = if which == 0x3A { 24 } else { 32 };
+                list.push(op(which) | rng.next() >> bits);
+            }
+            _ => match rng.below(3) {
+                0 => list.push(scissor(&mut rng, width, height)),
+                1 => list.push(op(0x29)),
+                _ => {
+                    list.push(op(pick(&mut rng, &[0x00, 0x26, 0x27, 0x28, 0x31])) | rng.next() >> 8)
+                }
+            },
+        }
+    }
+    handed_over(name, list, &mut rng, Some(seed))
+}
+
 /// The registers on their own: masking, START held while pending, an
 /// empty transfer, FREEZE pausing and resuming, FLUSH, and a command
 /// split over two writes of END.
@@ -803,11 +1129,150 @@ fn small_print() -> Case {
     case
 }
 
-/// The corpus: the registers, the small print, then `count` generated
+/// The perspective divider's table, entry by entry: a strip sixty-four
+/// pixels wide across which W goes from a half to one by a 128th a
+/// pixel — an entry a pixel — and down which it gains a quarter of that
+/// a line, so that four lines interpolate each entry at four places. S
+/// and T are a half throughout, which makes the quotient the reciprocal
+/// itself, sixteen bits; and three strips show all of them: S through a
+/// tile that shifts it left five places and keeps six bits, so that the
+/// texel across is the reciprocal's low six bits, and T as it is, or
+/// shifted right five places, through a mask of five — bits 5 to 9, or
+/// 10 to 14 — as the row. The texels are 2 048 of sixteen bits, as any,
+/// point sampled to a 32-bit image.
+fn reciprocal() -> Case {
+    let mut list = vec![
+        op(0x3F) | 3 << 51 | 63 << 32 | u64::from(IMAGE),
+        op(0x2D) | (64 << 2) << 12 | (12 << 2),
+        // 1-cycle, perspective, point sampled; TEX0 as it is.
+        op(0x2F) | 1 << 51 | 1 << 43 | 3 << 38 | 3 << 36 | 2 << 8,
+        op(0x3C) | 1 << 6 | 1,
+        op(0x3D) | 2 << 51 | 63 << 32 | u64::from(TEXTURE),
+        op(0x35) | 2 << 51 | 7 << 24,
+        op(0x33) | 7 << 24 | 2047 << 12,
+        // Sixty-four texels by thirty-two.
+        op(0x35) | 2 << 51 | 16 << 41 | 5 << 14 | 6 << 4 | 11,
+        op(0x35) | 2 << 51 | 16 << 41 | 1 << 24 | 5 << 14 | 5 << 10 | 6 << 4 | 11,
+    ];
+    for strip in 0..2u64 {
+        // Left major, upright at 0 and at 64, four lines from line 4 * strip.
+        let (top, bottom) = (16 * strip, 16 * strip + 16);
+        list.extend([
+            op(0x0A) | 1 << 55 | strip << 48 | bottom << 32 | bottom << 16 | top,
+            64 << 48,
+            0,
+            64 << 48,
+            // S, T and W at the corner; their steps along the line: W's a 128th.
+            0x4000_4000_4000_0000,
+            0x0000_0000_0100_0000,
+            0,
+            0,
+            // Their steps down the edge, which is upright: W's a quarter of that.
+            0x0000_0000_0040_0000,
+            0x0000_0000_0040_0000,
+            0,
+            0,
+        ]);
+    }
+    list.push(op(0x29));
+    let end = LIST + 8 * list.len() as u32;
+    let mut case = Case {
+        name: "reciprocal".to_owned(),
+        list,
+        accesses: vec![
+            Access {
+                write: true,
+                reg: 0,
+                value: LIST,
+            },
+            Access {
+                write: true,
+                reg: 1,
+                value: end,
+            },
+        ],
+        texture: Some(0x5EED),
+        ..Case::default()
+    };
+    run_on_executor(&mut case);
+    case
+}
+
+/// Texture rules a generated list seldom meets, a rectangle each, eight
+/// pixels wide, from 2 048 sixteen-bit texels:
+///
+/// * lines 0 to 3: filtered with `mid_texel`, every pixel at the exact
+///   middle of four texels, whose mean it is — rounded;
+/// * lines 4 to 7: the same without `mid_texel`, which is the far
+///   corner and half of each neighbour;
+/// * lines 8 and 9: S half a texel from the most sixteen bits hold, so
+///   that the second pixel is below nothing, through a tile that clamps
+///   because it has no mask: its far corner, then its near one;
+/// * lines 10 and 11: a tile whose far corner is before its near one,
+///   which clamps everything past the near one to texel nothing;
+/// * lines 12 and 13: S an eighth of a texel into the clamping tile's
+///   far corner's own texel, which is clamped already and so has no
+///   fraction for the filter.
+fn texture_print() -> Case {
+    let filtered = op(0x2F) | 1 << 45 | 1 << 43 | 3 << 38 | 3 << 36 | 2 << 8;
+    let step = 0x400 << 16 | 0x400;
+    let list = vec![
+        op(0x3F) | 3 << 51 | 15 << 32 | u64::from(IMAGE),
+        op(0x2D) | (16 << 2) << 12 | (16 << 2),
+        op(0x3D) | 2 << 51 | 63 << 32 | u64::from(TEXTURE),
+        op(0x35) | 2 << 51 | 7 << 24,
+        op(0x33) | 7 << 24 | 2047 << 12,
+        // Sixteen texels by sixteen, masked; the same with no mask across;
+        // and one that clamps across, from texel 21 back to texel 4.
+        op(0x35) | 2 << 51 | 4 << 41 | 4 << 14 | 4 << 4,
+        op(0x35) | 2 << 51 | 4 << 41 | 1 << 24 | 4 << 14,
+        op(0x32) | 1 << 24 | (15 << 2) << 12 | (15 << 2),
+        op(0x35) | 2 << 51 | 4 << 41 | 2 << 24 | 4 << 14 | 1 << 9 | 4 << 4,
+        op(0x32) | (21 << 2) << 44 | 2 << 24 | (4 << 2) << 12 | (15 << 2),
+        op(0x3C) | 1 << 6 | 1,
+        filtered | 1 << 44,
+        op(0x24) | (8 << 2) << 44 | (4 << 2) << 32,
+        16 << 48 | 16 << 32 | step,
+        filtered,
+        op(0x24) | (8 << 2) << 44 | (8 << 2) << 32 | (4 << 2),
+        16 << 48 | 16 << 32 | step,
+        op(0x24) | (8 << 2) << 44 | (10 << 2) << 32 | 1 << 24 | (8 << 2),
+        0x7FF0 << 48 | 16 << 32 | step,
+        op(0x24) | (8 << 2) << 44 | (12 << 2) << 32 | 2 << 24 | (10 << 2),
+        (30 << 5) << 48 | 16 << 32 | step,
+        op(0x24) | (8 << 2) << 44 | (14 << 2) << 32 | 1 << 24 | (12 << 2),
+        (15 << 5 | 4) << 48 | 16 << 32 | 0x400,
+        op(0x29),
+    ];
+    let end = LIST + 8 * list.len() as u32;
+    let mut case = Case {
+        name: "texture_print".to_owned(),
+        list,
+        accesses: vec![
+            Access {
+                write: true,
+                reg: 0,
+                value: LIST,
+            },
+            Access {
+                write: true,
+                reg: 1,
+                value: end,
+            },
+        ],
+        texture: Some(0xF11E),
+        ..Case::default()
+    };
+    run_on_executor(&mut case);
+    case
+}
+
+/// The corpus: the registers, the small print, the reciprocal, the
+/// texture's small print, then `count` generated
 /// cases of each of the seven kinds from `seed`, and as many of copy
 /// mode.
 pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
-    let mut all = vec![registers(), small_print()];
+    let mut all = vec![registers(), small_print(), reciprocal(), texture_print()];
     for n in 0..count {
         for (kind, fill, size, shade) in [
             ("fill8", true, 1, false),
@@ -834,6 +1299,12 @@ pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             .wrapping_add(u64::from(n) * 131 + 1000);
         all.push(copied(format!("copy16_{n}"), s, prims));
+        for (kind, size) in [("tex16", 2), ("tex32", 3)] {
+            let s = seed
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(u64::from(n) * 131 + 2000 + 16 * size);
+            all.push(textured(format!("{kind}_{n}"), s, size, 2 * prims));
+        }
     }
     all
 }

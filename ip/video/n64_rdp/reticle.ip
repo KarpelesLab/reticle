@@ -1,12 +1,12 @@
 # n64_rdp: the Nintendo 64's rasteriser as far as it is built — the DP
 # registers, the command list, fill mode, TMEM with its loads, copy mode,
-# and flat or shaded primitives in 1-cycle mode — behind
+# and flat, shaded or textured primitives in 1-cycle mode — behind
 # the console's register and RDRAM ports. README.md says what is done,
 # what is not, and what each rule was held to.
 name n64_rdp
 version 0.1.0
 license MIT
-description "Nintendo 64 RDP, as far as built: DP registers, command fetch and decode, edge walker with scissor and coverage, fill mode, TMEM in block RAM with LOAD_BLOCK, LOAD_TILE and LOAD_TLUT, copy mode, flat and shaded 1-cycle primitives through a pixel pipeline with the colour combiner in DSP48E1, 16- and 32-bit pixels in bursts"
+description "Nintendo 64 RDP, as far as built: DP registers, command fetch and decode, edge walker with scissor and coverage, fill mode, TMEM in block RAM with LOAD_BLOCK, LOAD_TILE and LOAD_TLUT, copy mode, flat, shaded and textured 1-cycle primitives through a pixel pipeline with the colour combiner in DSP48E1, texture with perspective and the three-texel filter at level 0, 16- and 32-bit pixels in bursts"
 
 top n64_rdp
 target xc7
