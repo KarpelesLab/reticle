@@ -663,6 +663,12 @@ given to both of its users so that what one writes the other reads (40 and
 `EOS_WAIT`, the quiet cycles after the byte marked `in_last` before what
 still waits is output.
 
+Between `h264_parse` and `h264_mvpred` there are two tokens of queue
+(`h264_tok_slice`, 3 December 2026), for timing and nothing else: the
+parser's "may I send" is then a flip-flop beside it. A token is a cycle
+later through it and the stream no slower; the end-of-stream wait
+counts a token held there as activity.
+
 ## The software model
 
 `tools/h264_model.py` is a decoder written in Python (standard library
