@@ -525,19 +525,55 @@ const B_PINS: OperandPins = OperandPins {
 };
 
 /// The reset as a block's active-high pin wants it.
+///
+/// **An active-low reset is inverted on a net of its own, never on the pin.**
+/// A black box's pin must be a netlist connection — a net, a constant or a
+/// slice of one — because LUT mapping reads a cell pin as a boundary and
+/// leaves an operator on it where it is: the exported Verilog prints
+/// `.RSTA(~rst_n)` happily, but Reticle's own place and route stops before
+/// placing on "`not` is not a netlist connection". So the inversion goes in
+/// an assignment, which LUT mapping turns into a table, as
+/// `primitives` does for a tri-state's enable. One net per reset, however
+/// many pins and blocks read it.
 fn reset_value(module: &mut Module, rst: (ExprId, bool), span: Span) -> ExprId {
     if rst.1 {
-        rst.0
+        return rst.0;
+    }
+    let made = module.assigns.iter().find_map(|assign| {
+        let Lvalue::Net(target) = assign.target else {
+            return None;
+        };
+        let ExprKind::Unary {
+            op: UnaryOp::Not,
+            expr: inner,
+        } = module.exprs.get(assign.value)?.kind
+        else {
+            return None;
+        };
+        let ours = module.nets.get(target)?.name.as_str().contains("$dsp_rst");
+        (ours && same(module, inner, rst.0)).then_some(target)
+    });
+    let net = if let Some(net) = made {
+        net
     } else {
-        expr(
+        let ty = module.expr(rst.0).ty.clone();
+        let base = match module.expr(rst.0).as_net() {
+            Some(n) => format!("{}$dsp_rst", module.nets[n].name),
+            None => "rst$dsp_rst".to_owned(),
+        };
+        let inverted = expr(
             module,
             ExprKind::Unary {
                 op: UnaryOp::Not,
                 expr: rst.0,
             },
             span,
-        )
-    }
+        );
+        let net = super::primitives::add_net(module, &base, ty, span);
+        super::primitives::add_assign(module, net, inverted, span);
+        net
+    };
+    super::primitives::net_expr(module, net, span)
 }
 
 /// A constant one on a pin.

@@ -1110,6 +1110,15 @@ fn chipdb() -> Option<String> {
 ///
 /// `asker` keeps two tests' builds of one design apart.
 fn build(dir: &Path, top: &str, asker: &str) -> Result<(String, PathBuf, PathBuf), String> {
+    build_source(&dir.join("designs").join(format!("{top}.v")), top, asker)
+}
+
+/// [`build`] of a source anywhere.
+fn build_source(
+    source: &Path,
+    top: &str,
+    asker: &str,
+) -> Result<(String, PathBuf, PathBuf), String> {
     let out = scratch(&format!("bit-{asker}-{top}"));
     let rcf = out.join(format!("{top}.rcf"));
     std::fs::write(
@@ -1120,7 +1129,6 @@ fn build(dir: &Path, top: &str, asker: &str) -> Result<(String, PathBuf, PathBuf
     .unwrap();
     let bit = out.join(format!("{top}.bit"));
     let routed = out.join(format!("{top}.routed.v"));
-    let source = dir.join("designs").join(format!("{top}.v"));
     let run = reticle()
         .args([
             "fpga",
@@ -1139,7 +1147,7 @@ fn build(dir: &Path, top: &str, asker: &str) -> Result<(String, PathBuf, PathBuf
         .arg(&bit)
         .arg("--routed-netlist")
         .arg(&routed)
-        .arg(&source)
+        .arg(source)
         .output()
         .expect("failed to run the reticle binary");
     if !run.status.success() {
@@ -1361,6 +1369,83 @@ fn the_routed_netlist_computes_the_source() {
     for top in ["mul18", "u_18x18"] {
         routed_computes_the_source(&dir, top);
     }
+}
+
+/// `c_rst` with its reset active low: every register around the multiply cleared
+/// while `rr` is zero.
+const C_RSTN: &str = r"module c_rstn (input wire clk, input wire si, output reg so);
+  reg [39:0] in;
+  wire signed [17:0] a0 = in[17:0];
+  wire signed [17:0] b0 = in[35:18];
+  wire rr = in[38];
+  reg signed [17:0] a1;
+  reg signed [17:0] b1;
+  wire signed [35:0] m0 = a1 * b1;
+  reg signed [35:0] m1;
+  reg signed [35:0] m2;
+  always @(posedge clk) begin in <= {in[38:0], si}; so <= ^m2; end
+  always @(posedge clk) begin
+    if (!rr) a1 <= 0; else  a1 <= a0;
+    if (!rr) b1 <= 0; else  b1 <= b0;
+    if (!rr) m1 <= 0; else  m1 <= m0;
+    if (!rr) m2 <= 0; else  m2 <= m1;
+  end
+endmodule
+";
+
+/// **A block's registers with an active-low reset place and route, and compute the
+/// source.** The block's `RST` pins are active high, so the reset reaches them
+/// inverted, and that inversion used to be written on the pin itself, as
+/// `.RSTA(~rr)`: the exported netlist was right, but a black box's pin is a
+/// boundary LUT mapping does not look through, and Reticle's own place and route
+/// stopped before placing with "`not` is not a netlist connection".
+/// `h264_mvpred`'s temporal direct multiplies, whose operand registers clear on
+/// `!rst_n`, found it.
+///
+/// The first half needs no fabric: no reset pin of the mapped netlist's block
+/// carries an operator, and the reset reaches it on a net of its own. That half
+/// fails on the old code. The second places, routes and decodes the design, every
+/// bit, and simulates the routed netlist against the source. Would catch the
+/// inversion going back on the pin, or being lost (a reset of the wrong sense, which
+/// the simulation sees). Would not catch an operator left on a pin of another
+/// primitive, which only that primitive's own build would.
+#[test]
+fn an_active_low_reset_on_a_block_places_and_routes() {
+    let Some(dir) = fixtures() else { return };
+    let here = scratch("c_rstn-source");
+    let source = here.join("c_rstn.v");
+    std::fs::write(&source, C_RSTN).unwrap();
+    let mapped_dir = scratch("c_rstn-mapped");
+    let mapped = std::fs::read_to_string(map(&source, "c_rstn", &mapped_dir)).unwrap();
+    let block = mapped
+        .find("DSP48E1")
+        .map(|at| &mapped[at..])
+        .expect("the multiply went on a block");
+    let block = &block[..block.find(");").expect("the instance ends")];
+    let pin = |name: &str| -> &str {
+        let at = block
+            .find(&format!(".{name}("))
+            .unwrap_or_else(|| panic!("no `{name}`: {block}"));
+        let end = block[at..].find(')').map_or(block.len(), |e| at + e + 1);
+        &block[at..end]
+    };
+    let mut reset = 0;
+    for name in ["RSTA", "RSTB", "RSTM", "RSTP"] {
+        let value = pin(name);
+        assert!(
+            !value.contains('~'),
+            "`{name}` carries an operator: {value}"
+        );
+        reset += usize::from(value.contains("$dsp_rst"));
+    }
+    assert!(
+        reset > 0,
+        "the reset does not reach the block on its own net: {block}"
+    );
+    let Some(_) = chipdb() else { return };
+    let (_, routed, out) =
+        build_source(&source, "c_rstn", "routed").unwrap_or_else(|e| panic!("c_rstn: {e}"));
+    netlist_computes_the_source(&dir, &source, "c_rstn", &out, &routed);
 }
 
 /// As above for everything Reticle infers, which takes a while.
