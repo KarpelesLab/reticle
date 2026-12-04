@@ -2301,3 +2301,153 @@ fn an_unread_carry_lanes_bypass_is_closed_as_vivados_ground_will_hold_it() {
         );
     }
 }
+
+/// **A flip-flop of an unread carry lane fed by its lane's table, through an
+/// output its flip-flop mux does not offer, keeps the bypass input**
+/// (`XrayFabric::unread_lane_ties`). The same `CARRY4` as
+/// [`an_unread_carry_lanes_bypass_is_closed_as_vivados_ground_will_hold_it`],
+/// lane `C` read by nothing, now with a `LUT6_2` on `CLUT` and one flip-flop
+/// in lane `C` reading one of its two outputs. This graph offers `CFF` the
+/// table's `O6` (`CFFMUX.O6`) and not its `O5`: `CFFMUX.O5` exists in the
+/// database and is left out on purpose (`xray::sites`,
+/// `slice_pass_throughs_in`). It offers `C5FF` the `O5` (`C5FFMUX.IN_A`) and
+/// never the `O6`. So of the four pairings two reach the flip-flop inside the
+/// slice and may lose `CX` to the ground, and two come in only on `CX`
+/// (from `CMUX` out to the interconnect and back) and must keep it.
+///
+/// The rule before `ce4bb5df` asked of the cell, not of the wires: a table
+/// whose bel's letter was the lane's counted as inside whichever output it
+/// was read on, and closed `CX` in all four. Checked: with `bram.rs` of
+/// `ce4bb5df^` this test fails on `CFF` reading `O5`.
+///
+/// Would catch the table's outputs judged by the cell again, either of the
+/// two pairings this graph cannot select closed under its flip-flop, or the
+/// two it can left open (which costs Vivado's ground its way in). Would not
+/// catch the graph growing `CFFMUX.O5`: the second case would then be
+/// expected closed and fail here, which is the right answer for the wrong
+/// reason; nor any other pass that closes a wire after placement.
+#[test]
+fn an_unread_carry_lanes_bypass_stays_open_for_a_table_output_its_flip_flop_mux_cannot_select() {
+    use reticle::fpga::place::{Instance, NetPin, Netlist, Placement, Signal};
+    use reticle::ir::{CellId, Id};
+    use reticle::logic::Bit;
+    let Some(root) = chipdb() else { return };
+    let db = XrayDatabase::open(&DiskFiles, &root, DEVICE, &XrayOptions::new()).unwrap();
+    let fabric = db
+        .load(&DiskFiles, &XrayOptions::new().with_region(small_region()))
+        .unwrap();
+    let graph = fabric.arch.build_graph();
+    let carry = (0..graph.sites.len())
+        .find(|s| graph.sites[*s].kind == "carry")
+        .expect("the region holds a slice");
+    let prefix = graph.sites[carry]
+        .bel
+        .strip_suffix("_CARRY4")
+        .expect("a carry's bel is `<slice>_CARRY4`")
+        .to_owned();
+    let tile = graph.sites[carry].tile;
+    let bel = |name: &str| {
+        (0..graph.sites.len())
+            .find(|s| {
+                graph.sites[*s].tile == tile && graph.sites[*s].bel == format!("{prefix}_{name}")
+            })
+            .unwrap_or_else(|| panic!("the slice has a {name}"))
+    };
+    let pin = |instance: usize,
+               role: &str,
+               output: bool,
+               signal: Option<usize>,
+               constant: Option<Bit>| NetPin {
+        instance,
+        port: role.to_owned(),
+        bit: 0,
+        role: role.to_owned(),
+        output,
+        signal,
+        constant,
+    };
+    // The flip-flop reads signal `feed`: 1 the table's `O6`, 2 its `O5`.
+    let netlist = |feed: usize| Netlist {
+        instances: vec![
+            Instance {
+                cell: CellId::from_index(0),
+                name: "chain".to_owned(),
+                primitive: "CARRY4".to_owned(),
+                kind: "carry".to_owned(),
+                pins: vec![0, 1, 2, 3, 4],
+                pin: None,
+            },
+            Instance {
+                cell: CellId::from_index(1),
+                name: "c".to_owned(),
+                primitive: "FDRE".to_owned(),
+                kind: "ff".to_owned(),
+                pins: vec![5],
+                pin: None,
+            },
+            Instance {
+                cell: CellId::from_index(2),
+                name: "table".to_owned(),
+                primitive: "LUT6_2".to_owned(),
+                kind: "lut".to_owned(),
+                pins: vec![6, 7],
+                pin: None,
+            },
+        ],
+        pins: vec![
+            pin(0, "cyinit", false, Some(0), None),
+            pin(0, "di0", false, None, Some(Bit::X)),
+            pin(0, "di1", false, None, Some(Bit::X)),
+            pin(0, "di2", false, None, Some(Bit::X)),
+            pin(0, "di3", false, None, Some(Bit::Zero)),
+            pin(1, "d", false, Some(feed), None),
+            pin(2, "o", true, Some(1), None),
+            pin(2, "o5", true, Some(2), None),
+        ],
+        signals: [("carry_in", None), ("o6", Some(6)), ("o5", Some(7))]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, driver))| Signal {
+                name: name.to_owned(),
+                driver,
+                sinks: match i {
+                    0 => vec![0],
+                    _ if i == feed => vec![5],
+                    _ => Vec::new(),
+                },
+            })
+            .collect(),
+        off_fabric: Vec::new(),
+        sterilises: Vec::new(),
+        gate_inverted: Vec::new(),
+    };
+    let names = |nodes: &[u32]| -> Vec<String> {
+        let mut out: Vec<String> = nodes.iter().map(|n| graph.wire(*n).name.clone()).collect();
+        out.sort();
+        out
+    };
+    for (ff_bel, feed, cx_closed) in [
+        ("CFF", 1, true),
+        ("CFF", 2, false),
+        ("C5FF", 2, true),
+        ("C5FF", 1, false),
+    ] {
+        let mut placement = Placement::new(3, graph.sites.len());
+        placement.place(0, carry);
+        placement.place(1, bel(ff_bel));
+        placement.place(2, bel("CLUT"));
+        let ties = fabric.unread_lane_ties(&graph, &netlist(feed), &placement);
+        let held = names(&ties.held);
+        let output = if feed == 1 { "O6" } else { "O5" };
+        eprintln!("{ff_bel} reading the table's {output}: held {held:?}");
+        let closed = |pin: &str| held.iter().any(|w| w.ends_with(pin));
+        assert!(!closed("_AX"), "the carry in's `AX` closed: {held:?}");
+        assert!(closed("_BX"), "a lane nothing reads left open: {held:?}");
+        assert!(!closed("_DX"), "a lane tied to zero closed: {held:?}");
+        assert_eq!(
+            closed("_CX"),
+            cx_closed,
+            "{ff_bel} reading the table's {output}: {held:?}"
+        );
+    }
+}

@@ -2775,9 +2775,11 @@ impl XrayFabric {
     /// on its table's `O5` is written so for Vivado instead (`xray::vivado`),
     /// and needs nothing here. A lane whose bypass input a cell of the slice
     /// may need is left alone: lane `A` when the carry in is a signal (on
-    /// `AX`), a flip-flop of the lane whose data does not come from the carry
-    /// or the lane's table, and anything in the slice but its tables, its
-    /// flip-flops and the carry.
+    /// `AX`), a flip-flop of the lane whose data does not reach it by the
+    /// slice's own wires without that input (its lane's sum or carry out, or
+    /// a table output its flip-flop mux selects: not another lane's sum, nor
+    /// `O5` to `<L>FF`, nor `O6` to `<L>5FF`), and anything in the slice but
+    /// its tables, its flip-flops and the carry.
     #[must_use]
     pub fn unread_lane_ties(
         &self,
