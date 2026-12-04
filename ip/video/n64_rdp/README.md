@@ -2,28 +2,30 @@
 
 The RDP of the console [`docs/n64.md`](../../../docs/n64.md) plans: the
 block that takes a list of drawing commands and writes pixels into
-RDRAM. **It draws a textured triangle in 1-cycle or 2-cycle mode and
-blends it with what the image holds, and does not compare its depth or
-dither it yet.** It has the DP registers, the command list, fill mode,
+RDRAM. **It draws a textured triangle in 1-cycle or 2-cycle mode,
+blends it with what the image holds, compares its depth with a
+Z-buffer's and writes it back, and dithers it.** It has the DP
+registers, the command list, fill mode,
 TMEM with its three loads and the tile descriptors, copy mode, and
 primitives in 1-cycle and 2-cycle mode whose colour comes from
 registers, from a triangle's shade and from one or two textures — point
 sampled or filtered, with perspective or without — through a pixel
 pipeline with the colour combiner in DSP48E1s, the alpha fixup, the
-colour image read a piece at a time, and both passes of the blender.
+colour image read a piece at a time, both passes of the blender, the
+depth compare and update in all four modes from a triangle's depth or
+the primitive's, and colour dither by either matrix.
 
 **Read [what each rule is held to](#what-each-rule-is-held-to) before
 trusting a pixel.** The RTL is held to a model, and the model is partly
 held to a console's framebuffers and partly a reading.
 
-**The model is still ahead of this.** The executor's RDP has the
-whole pixel pipeline of 1-cycle and 2-cycle mode — shade, texture with
-perspective and the filter, both combiner cycles, both blender passes,
-depth, dither (`docs/n64.md` section 10). Of that the RTL has shade,
-texture at level 0, both combiner cycles and both blender passes, and
-not depth or dither; [the stages to come](#the-stages-to-come) is the
-order the rest is meant to arrive in and what the model's arithmetic
-asks of a part.
+**The model is still ahead of this only in level of detail.** The
+executor's RDP has the whole pixel pipeline of 1-cycle and 2-cycle
+mode — shade, texture with perspective and the filter, both combiner
+cycles, both blender passes, depth, dither (`docs/n64.md` section 10).
+Of that the RTL has all but level of detail: texture is drawn at level
+0. (This said the RTL had neither depth nor dither, before stage E.)
+[The stages to come](#the-stages-to-come) is what is left: XBUS.
 
 ## What is here
 
@@ -33,10 +35,10 @@ ip/video/n64_rdp/
   rtl/n64_rdp.v                  all of it: n64_rdp, a channel each of shade and of the combiner, a texture attribute, a coordinate's shift and clamp and its wrap, the filter; the blender is inside n64_rdp
 tests/n64/rdp.rs                 the same machine as a program: the specification
 tests/n64/rdp_corpus.rs          command lists for it, and what it says they draw
-testdata/ip/n64_rdp_corpus.txt   62 of them, written out
+testdata/ip/n64_rdp_corpus.txt   80 of them, written out
 tests/ip_n64_rdp.rs              the RTL held to the corpus
 tests/n64_rdp.rs                 the model's own tests: registers, commands, edges, flat pixels
-tests/n64_rdp_pixel.rs           and its pixel pipeline, half of which is not here yet
+tests/n64_rdp_pixel.rs           and its pixel pipeline, all of which but level of detail is here
 tests/n64_rdp_snapper.rs         the model against a console's framebuffers
 testdata/ip/n64_rdp_timing.v     the RDP behind four pins, to time it
 ```
@@ -78,8 +80,8 @@ texture image, and the eight tiles — SET_TILE's fields, and the extent
 that SET_TILE_SIZE and every load leave. Every other attribute command
 is taken and dropped.
 
-**Primitives**: triangles `0x08` to `0x0F` (their shade and texture
-words kept, their depth words skipped), FILL_RECTANGLE, which is a
+**Primitives**: triangles `0x08` to `0x0F` (their shade, texture and
+depth words kept), FILL_RECTANGLE, which is a
 texture rectangle with nothing in its second word, and the two texture
 rectangles.
 
@@ -144,6 +146,36 @@ rectangles.
   alpha with A and B the combiner's passes its colour through; and
   `color_on_cvg` keeps memory's colour where coverage does not
   overflow.
+- **Depth** (`Rdp::depth`, `z_decode`, `z_encode` and the compare in
+  `cycle_pixel`), with `z_compare_en` or `z_update_en`, in 1-cycle and
+  2-cycle mode:
+  - the pixel's depth: with `z_source_sel` SET_PRIM_DEPTH's, the whole
+    part of its s15.3, and dz the place of its delta's highest bit;
+    else the triangle's, by shade's arithmetic in all 32 bits —
+    brought to the line by the attribute datapath, stepped a pixel,
+    corrected to the first covered sample — less its low thirteen
+    bits and nothing where it is below nothing; and dz the sizes of
+    DzDx's and DzDy's upper halves, summed, held to between one and
+    0x8000 and rounded up to a power of two;
+  - memory's depth out of a Z-buffer word: three bits of exponent,
+    eleven of mantissa, and dz in its lowest two and its two ninth
+    bits; the address is SET_Z_IMAGE's and the pixel's place in the
+    colour image, sixteen bits a pixel whatever the colour's size;
+  - the compare with the larger of the two dz, times eight, as slack:
+    "farther", "nearer", "in front" and the farthest depth in memory;
+    opaque and interpenetrating surfaces pass where in front when
+    coverage overflows and where nearer when not, transparent ones
+    where in front, decals where within the slack both ways; over the
+    farthest depth in memory every pixel passes but a decal, which
+    never does; an edge blends only where it is not in front by more
+    than the slack;
+  - the word written for a pixel that is drawn: the depth compressed,
+    dz's upper two bits beside it and its lower two in the ninth bits.
+- **Dither** of the colour (`cycle_pixel`): by the magic square or the
+  Bayer matrix, at the pixel's X and Y — Y's bits 2:1 under a scissor
+  that keeps one field — a channel whose low three bits exceed the
+  entry goes up to the next multiple of eight, held to 255; before a
+  16-bit image's five bits are taken.
 - **Texture in 1-cycle mode**, as TEX0 and its alpha in the combiner,
   by the model's arithmetic (`Rdp::coords`, `divide`, `tile_axis`,
   `wrap_axis`, `texel`, `decode`, `sample`):
@@ -208,6 +240,23 @@ pixel.
   dividing, the sum times one of fifteen reciprocals of 2^17, rounded
   up, three more blocks: the divisor is a multiple of four from 4 to
   60, and each reciprocal is exact for every sum there can be.
+- **Depth** is a piece's too. With `z_compare_en` its sixteen words
+  of depth, one a pixel, are read in a burst before anything else —
+  before its colour, with image read — into a buffer of their own; with
+  `z_update_en` the words made for its pixels go out in a burst after
+  its colour, each written where its pixel is drawn. So a 16-bit pixel
+  with both, and image read, is four words on the port, as was
+  expected. A triangle's depth is one more attribute through the
+  datapath, after S, T and W: a clock a line. Its value at the pixel
+  is an accumulator stepped as S's is; its correction to the first
+  covered sample is four 34-bit terms in stage 1 and the sum in stage
+  2; in stage 4 memory's word is taken apart, the slack made, and the
+  four comparisons registered, and the mode decides in stage 5 with
+  the coverage's overflow. No block is added.
+- **Dither** is made as the buffer goes out, after the blender and its
+  reciprocal, not in front of them: the entry from the pixel's X —
+  a piece begins a multiple of four pixels into its line — and the
+  line's Y, three compares and three five-bit increments.
 - **Image read** puts a burst of reads in front of each piece's
   computation: the piece's words are read into a buffer of their own
   (sixteen of eighteen bits, and eight more for a 32-bit image's second
@@ -286,18 +335,25 @@ computed and written in a burst after, and a piece is that unit.
   what the part draws is not described.
 - **LOAD_TLUT's last byte at the very end of the 16 MiB the registers
   address** wraps here and reads zero in the model.
-- **Depth**: a triangle's depth coefficients are skipped.
+- **A Z-buffer at an odd address**: its words are taken from the even
+  one below. The wiki asks for 64-byte alignment. And a Z-buffer that
+  overlaps the colour image may draw otherwise than the model: a
+  piece's colour is written whole before its depth, where the model
+  writes a pixel's colour and then its depth; the corpus keeps them
+  apart.
+- **What an interpenetrating surface does to coverage**: the model
+  reports it and draws the pixel as an opaque surface would; this
+  draws it as an opaque surface, and the corpus has no case where the
+  two would differ. **Nor the part's widening of memory's dz where the
+  format is coarse**, which the model does not have either.
 - **Combiner inputs**: NOISE reads as zero, and COMBINED, which is the
   first cycle's. **SHADE on a primitive that carries none** reads what
   the last shaded triangle's interpolators hold, stepped on — which is
   what the wiki and a console's pictures say of the part, though not
   the part's values; the model gives zero and reports it, and the corpus
   has no such case.
-- **The Z-buffer**: depth is neither read, compared nor written, and
-  `z_compare`, `z_update` and the depth source are ignored; the corpus
-  leaves them clear.
-- **Dither**, of colour and of alpha: none. The corpus sets both
-  dither selects to none.
+- **Dither by noise, and alpha dither**: none; the model reports both,
+  and the corpus leaves them out.
 - **COMBINED in a first cycle** is nothing, as in the model; the part's
   is the pixel before's `[W: Hazards]`.
 - **An 8-bit image outside fill mode**, and **a 16- or 32-bit image at
@@ -357,8 +413,8 @@ nothing here built or measured.
    block, and the divisor is one of fifteen, 4 to 60, since A and B
    without their low bits are at most 7 each.)
 6. **Z**, read and written back through the RDRAM port a piece at a
-   time as the colour is now, and **dither**. The coverage half of this
-   item arrived with image read.
+   time as the colour is now, and **dither**. **Done**, as above. The
+   coverage half of this item arrived with image read.
 7. **XBUS**, through the port `docs/n64.md` section 10 proposes for
    `n64_rsp`, which that package's owner is building.
 
@@ -374,13 +430,13 @@ model does not have that and this need not.
 `tests/ip_n64_rdp.rs`. The executor's RDP writes a corpus —
 `testdata/ip/n64_rdp_corpus.txt`: the registers on their own, a case of
 rules too fine for a random list, two more of them for textures, two
-for the second cycle and the blender, and
+for the second cycle and the blender, two for depth and dither, and
 four generated lists of about forty commands for each of fill mode at
 8, 16 and 32 bits, 1-cycle mode at 16 and 32 with a flat combiner,
 1-cycle mode at 16 and 32 with SHADE in it, and copy mode at 16, and of
 about eighty for each of 1-cycle mode at 16 and 32 with a texture,
 and of about sixty for each of 1-cycle and 2-cycle mode at 16 and 32
-blended —
+blended, without depth and with it —
 and the RTL has to end each case with every register
 read, the interrupt, and every word of a window round the image with its
 ninth bits as the executor has them, and nothing written outside the
@@ -422,6 +478,37 @@ again. A primitive's tile is made one whose texels the model has, just
 before, if it is not; while the combiner reads SHADE every primitive
 is a triangle with shade and texture both.
 
+**A list with depth** is a blended list drawn over a Z-buffer, after
+the largest image in the window, that it first clears in fill mode as
+a game does — to the farthest depth or to any two words, then up to
+three rectangles of it to any, so that memory's depths and dz are of
+every kind. Each SET_OTHER_MODES then has the primitive's depth in
+three of ten, the compare and the update each in three of four, the
+four modes, and dither by either matrix or none; SET_PRIM_DEPTH comes
+among the colours, any depth with a delta of nothing, a bit, under 64
+or anything. While a pixel's depth is its triangle's every primitive
+is a triangle that carries depth — three times in four a picture: a
+depth anywhere in the range, one time in eight any 32 bits, below
+nothing as often as not, and changes from a sixteenth of a unit to
+thousands a pixel. **The model cannot draw** an interpenetrating
+surface whose coverage overflows in front of memory, and says so; a
+list in which that happens is made again from the next of a run of
+seeds, so that the interpenetrating mode is in the corpus only where
+it does not.
+
+**`depth_print`** is what a list with depth cannot have: TEX1 as the
+next pixel's texture, with the major edge on the right, on a triangle
+whose depth is written — the texture's attributes start a pixel
+before the line, depth's must not — and dither by each matrix under a
+scissor that keeps one field. **`zbuffer_print`** is the compare's
+small print: decals at the primitive's depth exactly the slack in
+front of memory and exactly the slack behind; an anti-aliased
+interpenetrating triangle at memory's own depth over coverage of
+nothing, whose edges pass as nearer and blend; an anti-aliased opaque
+triangle far in front, whose edges pass and must not blend; and an
+opaque and a transparent triangle at the farthest depth there is,
+over the farthest.
+
 **A blended list** is a textured list with the blender's sixteen bits
 of selects at random, and `force_blend`, image read, `cvg_x_alpha`,
 `alpha_cvg_select` and `color_on_cvg` each at random; never depth,
@@ -457,12 +544,12 @@ near one.
 | Test | What it proves |
 |---|---|
 | `the_committed_corpus_is_what_the_executor_writes` | the file is byte for byte what the executor generates now |
-| `the_rdp_runs_the_corpus_as_the_executor_does` | all 62 cases; and that lines go out in bursts: 8 345 bursts for 61 450 words, 1 202 of them of sixteen |
+| `the_rdp_runs_the_corpus_as_the_executor_does` | all 80 cases; and that lines go out in bursts: 14 201 bursts for 101 894 words, 1 961 of them of sixteen (8 345, 61 450 and 1 202 before the Z-buffer) |
 | `the_rdp_runs_lists_the_executor_generates_now` | ten more lists from another seed |
-| `a_broken_rdp_does_not_pass` | 189 deliberate faults in the RTL, each caught by the committed corpus (`RETICLE_RDP_FAULTS` names the ones to try; all of them was eight minutes on 2026-12-04, on a machine shared with other work). (This said 126 before 2-cycle mode; the list had 124, and the textures' share below, given as 51, was 49 — counted from the test again.) The first stage's 25: a command's length, the second START, the empty transfer, FREEZE, the interrupt, each coverage rule, the sticky bit, the change to XL, where the walk starts, the slope's dropped bit, crossed edges, the scissor's rejection and its field bit, a rectangle's last line, the fill colour's bytes, a line's first byte, the combiner's rounding, clamp and sign, alpha compare, the coverage written, the ninth bits, a burst at a row's end. And 20 for the pipeline and shade: a piece written before the pipeline is empty; the order of the coefficient words; the subline shade is taken on; the way back up the edge, missing and unasked; the line count's origin; the edge's fraction; each of the three sets of dropped bits; the run from the edge's pixel; the step along the line; the correction across, down and its two dropped bits; the clamp, both ways; shade's alpha as the colour's C; alpha compare decided once and not a pixel. And 30 for TMEM and copy mode: copy mode's quarter step, the flip, S at the corner, the last line, FILL_RECTANGLE's tile; the tile's corner, mirror, mask and left shift; SET_TILE_SIZE, and a load's extent left behind; the tile's line, the odd row, a texel's address by its size, a byte's two halves, the palette's upper index, the palette itself, alpha compare, the ninth bits; the texture image's width; a load from an odd address; LOAD_BLOCK's counter and its limit; LOAD_TILE's rows, in TMEM and in the image; the odd line and the 32-bit tile as loaded; LOAD_TLUT's sixteen bits and its four copies; a read burst at a row's end. And 51 for textures: TEX0 and its alpha as combiner inputs; a triangle's tile, where its texture words are and their order; the upper bits of DE and of DX, which a second multiplier has; the step along the line, and that it is a pixel's and not a texel's; a rectangle's sixteen bits and its whole step; perspective at all, a rectangle's W, a W below nothing, the sign a coordinate saturates by, the reciprocal's interpolation and its rounding, the quotient's clamp, W's normalising, one entry of the table a bit out; the clamp, when it applies, in copy mode, the fraction it leaves, its far texel, a far corner before the near one, T's corner for S; the filter at all, which corner it starts from, the far corner's weights, the two fractions exchanged, the half, the 256 a difference is multiplied with, two channels' products exchanged; `mid_texel` ignored and unasked, the mean's rounding; five bits widened, IA16, IA8, IA4, I4 and RGBA32 each read as another; the palette's kind, the palette ignored, a wide texel's index, a 32-bit texel's address and its halves; a pixel meeting the texel before its own; W left where the last line had it. And 65 for 2-cycle mode, the second texture, image read and the blender: the first cycle's selects, COMBINED as nothing, unextended and its alpha, COMBINED's alpha in a first cycle; which texture TEX0 and TEX1 are in each cycle, and TEX1 the next pixel's on either side, the texture starting a pixel back; the second texture's tile, extent, format and line, and fetched when only the second cycle reads it, TEX1's alpha as C; the three clocks between 2-cycle pixels, textured and not; the fixup at all, 255 as 256, its rounding, `alpha_cvg_select`, both of its alphas held to 255, a pixel anti-aliased to nothing; memory's colour and coverage, the ninth bits, five bits widened, a 32-bit pixel's second word, where a piece is written after its read; `force_blend`, blending without anti-aliasing and over an overflow, overflow at nine; each of the second pass's four selects, its input; which blends divide, B's count, M's four, A's and B's low bits against memory's coverage, coverage in quarters, one less A, fog's alpha, SHADE's alpha, A's five bits, the divisor's four, one reciprocal a bit out, the quotient's clamp; full alpha passing through, and only for the combiner's A and B; `color_on_cvg`, over an overflow, writing P; coverage clamped, wrapped and saved; two channels' products exchanged |
+| `a_broken_rdp_does_not_pass` | 253 deliberate faults in the RTL, each caught by the committed corpus (`RETICLE_RDP_FAULTS` names the ones to try; all of them was fourteen minutes on 2026-12-04, on a machine shared with other work). (This said 189 before the Z-buffer, and 126 before 2-cycle mode; the list had 124, and the textures' share below, given as 51, was 49 — counted from the test again.) The first stage's 25: a command's length, the second START, the empty transfer, FREEZE, the interrupt, each coverage rule, the sticky bit, the change to XL, where the walk starts, the slope's dropped bit, crossed edges, the scissor's rejection and its field bit, a rectangle's last line, the fill colour's bytes, a line's first byte, the combiner's rounding, clamp and sign, alpha compare, the coverage written, the ninth bits, a burst at a row's end. And 20 for the pipeline and shade: a piece written before the pipeline is empty; the order of the coefficient words; the subline shade is taken on; the way back up the edge, missing and unasked; the line count's origin; the edge's fraction; each of the three sets of dropped bits; the run from the edge's pixel; the step along the line; the correction across, down and its two dropped bits; the clamp, both ways; shade's alpha as the colour's C; alpha compare decided once and not a pixel. And 30 for TMEM and copy mode: copy mode's quarter step, the flip, S at the corner, the last line, FILL_RECTANGLE's tile; the tile's corner, mirror, mask and left shift; SET_TILE_SIZE, and a load's extent left behind; the tile's line, the odd row, a texel's address by its size, a byte's two halves, the palette's upper index, the palette itself, alpha compare, the ninth bits; the texture image's width; a load from an odd address; LOAD_BLOCK's counter and its limit; LOAD_TILE's rows, in TMEM and in the image; the odd line and the 32-bit tile as loaded; LOAD_TLUT's sixteen bits and its four copies; a read burst at a row's end. And 51 for textures: TEX0 and its alpha as combiner inputs; a triangle's tile, where its texture words are and their order; the upper bits of DE and of DX, which a second multiplier has; the step along the line, and that it is a pixel's and not a texel's; a rectangle's sixteen bits and its whole step; perspective at all, a rectangle's W, a W below nothing, the sign a coordinate saturates by, the reciprocal's interpolation and its rounding, the quotient's clamp, W's normalising, one entry of the table a bit out; the clamp, when it applies, in copy mode, the fraction it leaves, its far texel, a far corner before the near one, T's corner for S; the filter at all, which corner it starts from, the far corner's weights, the two fractions exchanged, the half, the 256 a difference is multiplied with, two channels' products exchanged; `mid_texel` ignored and unasked, the mean's rounding; five bits widened, IA16, IA8, IA4, I4 and RGBA32 each read as another; the palette's kind, the palette ignored, a wide texel's index, a 32-bit texel's address and its halves; a pixel meeting the texel before its own; W left where the last line had it. And 65 for 2-cycle mode, the second texture, image read and the blender: the first cycle's selects, COMBINED as nothing, unextended and its alpha, COMBINED's alpha in a first cycle; which texture TEX0 and TEX1 are in each cycle, and TEX1 the next pixel's on either side, the texture starting a pixel back; the second texture's tile, extent, format and line, and fetched when only the second cycle reads it, TEX1's alpha as C; the three clocks between 2-cycle pixels, textured and not; the fixup at all, 255 as 256, its rounding, `alpha_cvg_select`, both of its alphas held to 255, a pixel anti-aliased to nothing; memory's colour and coverage, the ninth bits, five bits widened, a 32-bit pixel's second word, where a piece is written after its read; `force_blend`, blending without anti-aliasing and over an overflow, overflow at nine; each of the second pass's four selects, its input; which blends divide, B's count, M's four, A's and B's low bits against memory's coverage, coverage in quarters, one less A, fog's alpha, SHADE's alpha, A's five bits, the divisor's four, one reciprocal a bit out, the quotient's clamp; full alpha passing through, and only for the combiner's A and B; `color_on_cvg`, over an overflow, writing P; coverage clamped, wrapped and saved; two channels' products exchanged. And 64 for the Z-buffer and dither: where depth's words are, their order; SET_Z_IMAGE, SET_PRIM_DEPTH's depth and its dz, `z_update_en`, `z_source_sel`, the primitive's depth as u15.3 and its dz; depth brought to the line, started a pixel back with TEX1, stepped along it, corrected at all, across and down, with DX's sign, by the right bits, and held to nothing below it; dz from DzDx alone, a negative one's size, rounded down, not held to 0x8000, nothing not held to one; a 2-cycle pixel's depth; three exponents decoded and two encoded; memory's dz's ninth bits, the written dz's halves; the slack from the pixel's dz alone and not times eight; farther, nearer and in front at their edges, the farthest depth; the compare at all, the decal and the farthest, the transparent and the farthest, interpenetrating as transparent, opaque against overflow both ways and the farthest; an edge in front blending; a failed pixel drawn; depth not read, not written, at the line's start, read from the colour, written at the next piece, the next piece's start after it, image read skipped after it, colour read into it, written as a 32-bit colour; dither at all, the Bayer matrix as the magic square, X and Y exchanged, X from the piece, Y without the field, at the entry, past 255, one entry of each matrix, a 32-bit pixel's ninth bit before it. (Two first written were the same RTL as the right one and were replaced: depth's correction with its quarter across and its quarter down exchanged, which are the same bit of the sample's place, and depth read into memory's colour too, which the colour read always overwrites) |
 | `the_flag_is_cleared_by_mi_and_the_rsp_reaches_the_registers` | `dp_clear`, and both register ports asking at once |
-| `the_mapped_netlist_runs_the_corpus` | the corpus again on **what the flow maps the RDP to** — lookup tables, carry cells, flip-flops, and DSP48E1s with the registers moved into them — each primitive simulated by the flow's own model of it. It needs the netlist the command line writes (`reticle fpga … --output-dir DIR`, then `RETICLE_RDP_NETLIST=DIR/n64_rdp.v`), says so and passes without it. **It is slow**: the netlist does not qualify for the compiled simulator, and the event simulator makes about two clocks a second of it, so a generated case is half an hour to an hour and `RETICLE_RDP_CASES` names the ones to run. A case must also take exactly the clocks the RTL takes. **Run so far, each passing**: `registers` and `small_print` on the netlist before TMEM; `fill8_0`, `shade16_0` and `copy16_2` on the one with it; and on the one with textures `small_print`, `reciprocal` (10 594 clocks) and `texture_print` (8 803), which between them use the perspective divider's two DSP48E1s, the filter's two, the attribute datapath's five and TMEM — seven of the 44. **Not run on the netlist with textures**: `fill8_0`, `shade16_0`, `copy16_2` again, though the attribute datapath and copy mode's pipeline changed under them, and any generated textured list, so a palette and a 32-bit texel have not been read on it. The other 37 have not been run on any netlist. **On the netlist with 2-cycle mode and the blender**, 2026-12-04: `blend_print` passes, in the RTL's 10 147 clocks and twenty minutes, through the blender's seven DSP48E1s, image read and both combiner cycles; nothing else has been run on it, `next_texel` and the sixteen blended lists included |
-| `clocks_a_pixel` (ignored) | prints, and asserts nothing: what half a 320 by 240 image as one triangle costs in clocks a pixel, in eleven modes; the figures are under [Size and speed](#size-and-speed) |
+| `the_mapped_netlist_runs_the_corpus` | the corpus again on **what the flow maps the RDP to** — lookup tables, carry cells, flip-flops, and DSP48E1s with the registers moved into them — each primitive simulated by the flow's own model of it. It needs the netlist the command line writes (`reticle fpga … --output-dir DIR`, then `RETICLE_RDP_NETLIST=DIR/n64_rdp.v`), says so and passes without it. **It is slow**: the netlist does not qualify for the compiled simulator, and the event simulator makes about two clocks a second of it, so a generated case is half an hour to an hour and `RETICLE_RDP_CASES` names the ones to run. A case must also take exactly the clocks the RTL takes. **Run so far, each passing**: `registers` and `small_print` on the netlist before TMEM; `fill8_0`, `shade16_0` and `copy16_2` on the one with it; and on the one with textures `small_print`, `reciprocal` (10 594 clocks) and `texture_print` (8 803), which between them use the perspective divider's two DSP48E1s, the filter's two, the attribute datapath's five and TMEM — seven of the 44. **Not run on the netlist with textures**: `fill8_0`, `shade16_0`, `copy16_2` again, though the attribute datapath and copy mode's pipeline changed under them, and any generated textured list, so a palette and a 32-bit texel have not been read on it. The other 37 have not been run on any netlist. **On the netlist with 2-cycle mode and the blender**, 2026-12-04: `blend_print` passes, in the RTL's 10 147 clocks and twenty minutes, through the blender's seven DSP48E1s, image read and both combiner cycles; nothing else has been run on it, `next_texel` and the sixteen blended lists included. **On the netlist with the Z-buffer and dither**, 2026-12-04: `depth_print` passes in the RTL's 9 255 clocks and twenty minutes, and `zbuffer_print` in its 3 663 and eight, between them through depth's attribute in the datapath's five blocks, its correction, the compare in all four modes, both of depth's bursts and buffers, and dither by both matrices; no list with depth has been run on it, nor anything else since the blender |
+| `clocks_a_pixel` (ignored) | prints, and asserts nothing: what half a 320 by 240 image as one triangle costs in clocks a pixel, in fifteen modes; the figures are under [Size and speed](#size-and-speed) |
 
 Five of those faults were not caught by the corpus as first generated;
 it was changed until they were — a step of the registers case, a
@@ -490,6 +577,25 @@ texture nearly always; and the last two need an anti-aliased edge
 that divides with particular factors over a coverage below full, which
 image read at random seldom leaves. `blend_print` was written for the
 five, and with it all 189 are caught.
+
+**Of the 64 for the Z-buffer and dither nine were not caught by the
+lists with depth**, run for the first time on 2026-12-04. Two were the
+fault's own doing, the same RTL as the right one: depth's correction
+with its quarter across and its quarter down exchanged — the sample's
+place across and down share that bit — and depth's read written into
+memory's colour too, which the colour's read then always overwrites.
+Each was replaced by a fault that is not (the halves across and down
+exchanged; the colour's read written into depth's). The other seven
+are what a random list does not reach: TEX1 as the next pixel's
+texture, which only `next_texel` had; depth exactly the slack in
+front or behind, where "farther" and "nearer" are decided by their
+equality; a triangle whose own depth is the farthest there is, over
+the farthest, where only memory's being the farthest lets an opaque
+or a transparent one pass; the interpenetrating mode over coverage
+that does not overflow, which the lists keep only where the model can
+draw it; and an anti-aliased edge far in front of memory, which passes
+and must not blend. `depth_print` and `zbuffer_print` were written for
+them, and with them all 253 are caught.
 
 **Of the forty-nine first written for textures eleven were not caught by the
 textured lists as first generated**, and that was mostly the lists.
@@ -571,7 +677,16 @@ to. `docs/n64.md` section 10 has the table rule by rule; in short:
   W, by analogy with shade; when a tile clamps and what a clamped
   coordinate's fraction is; the filter's three texels and its
   rounding; memory's coverage counting in quarters as B; the nine bits
-  carried between two combiner cycles.
+  carried between two combiner cycles. **All of depth but the
+  primitive depth's fields and the modes' names**: the Z-buffer word's
+  format is the console maker's manual's, recalled and not read; a
+  triangle's depth by analogy with shade, dz from DzDx and DzDy, the
+  slack and every comparison, which is simpler than the part's where
+  memory's dz is coarse; and what a dither entry does — the matrices
+  and their indexing are the wiki's `[W: Commands, Set Other Modes]`.
+  No console's picture of depth or dither has been compared: snapper64
+  has no depth group, and of libdragon's tests that were read none
+  draws through a Z-buffer (`docs/n64.md` section 8).
 - **Chosen, where nothing was recalled either**: the perspective
   divider's table and its rounding, and what a W of nothing does. The
   quotient's low bits are the model's and not the console's.
@@ -580,21 +695,34 @@ to. `docs/n64.md` section 10 has the table rule by rule; in short:
 
 `reticle fpga ip/video/n64_rdp/rtl/n64_rdp.v --top n64_rdp --device
 xc7a100t-fgg484 --speed-grade 2 --report`, as built on 2026-12-03 and,
-for the last column, 2026-12-04:
+for the last two columns, 2026-12-04:
 
-| | first stage | with the pipeline and shade | with TMEM, the loads and copy mode | with textures in 1-cycle mode | with 2-cycle mode, image read and the blender |
-|---|---|---|---|---|---|
-| LUT6 | 2 955 | 4 311 | 5 841, eight levels deep at most | 8 147, eleven deep at most | **9 489**, eleven deep at most |
-| flip-flops | | 1 820 | 2 237 | 3 177 | 3 772 |
-| CARRY4 | 196 | 328 | 464 | 588 | 625 |
-| DSP48E1 | 0 | 8 | 12 | 18 | **25** |
-| RAM32M | 0 | 5 | 24: the tiles 16, the piece's buffer 5, a load's sixteen words 3 | 24 | 30 |
-| SRL16E | | | 8 | 24 | 23 |
-| RAMB18E1 | 0 | 0 | 6: TMEM | 6 | **6** |
+| | first stage | with the pipeline and shade | with TMEM, the loads and copy mode | with textures in 1-cycle mode | with 2-cycle mode, image read and the blender | with the Z-buffer and dither |
+|---|---|---|---|---|---|---|
+| LUT6 | 2 955 | 4 311 | 5 841, eight levels deep at most | 8 147, eleven deep at most | 9 489, eleven deep at most | **10 318**, ten deep at most |
+| flip-flops | | 1 820 | 2 237 | 3 177 | 3 772 | 4 215 |
+| CARRY4 | 196 | 328 | 464 | 588 | 625 | 718 |
+| DSP48E1 | 0 | 8 | 12 | 18 | 25 | **25** |
+| RAM32M | 0 | 5 | 24: the tiles 16, the piece's buffer 5, a load's sixteen words 3 | 24 | 30 | 36 |
+| SRL16E | | | 8 | 24 | 23 | 23 |
+| RAMB18E1 | 0 | 0 | 6: TMEM | 6 | 6 | **6** |
 
 (The third column was measured again with the flow the fourth was
 measured with, `origin/master` at `fd8ceef4`, and is the same 5 841.
-The fifth is the flow of `origin/master` at `5e2e9972`.)
+The fifth is the flow of `origin/master` at `5e2e9972`; the sixth is
+the flow of `f2aaab8d`, which measures the fifth's RTL at the same
+9 489.)
+
+**The Z-buffer and dither are 829 lookup tables and no block**, not
+measured piece by piece. By what was written: depth's own attribute
+— 128 bits of coefficients, a 27-bit accumulator, the correction's
+four 34-bit terms and its sum, dz from DzDx and DzDy — and the
+attribute datapath's eighth operand; the word taken apart and made,
+the slack, four comparisons of nineteen and twenty bits and the
+mode; the two sixteen-word buffers of depth, which are the six
+RAM32M more; the piece's second address and its bursts; and dither's
+table and three channels on the way out. Nothing new is on the
+latest paths: depth's are 8.0 ns at most, dither's 8.0.
 
 **The seven blocks of the last stage are the blender's**: P × A and M ×
 B, each as red and green in one block and blue in another, and the
@@ -656,9 +784,9 @@ only an anti-aliased edge pixel needs. **That is the first thing to
 cut if this has to shrink**: one such adder shared, at the cost of a
 few clocks on each pixel whose corner is not covered.
 
-**Timing: 11.38 ns between registers, 87.9 MHz, against the part's
+**Timing: 11.63 ns between registers, 86.0 MHz, against the part's
 62.5** (8.72 ns before TMEM and copy mode, 10.02 before textures, 11.04
-before 2-cycle mode and the blender). That is the flow's own timing model for the RDP behind a
+before 2-cycle mode and the blender, 11.38 before the Z-buffer). That is the flow's own timing model for the RDP behind a
 four-pin harness, with the clock asked for at 16 ns:
 
 ```sh
@@ -669,18 +797,25 @@ reticle fpga testdata/ip/n64_rdp_timing.v ip/video/n64_rdp/rtl/n64_rdp.v \
     --bitstream harness.bit --timing-endpoints endpoints.txt
 ```
 
-`routed timing estimate: sys 11.38 ns of 16 ns`, with the flow of
-`origin/master` at `5e2e9972`, measured 2026-12-04, at one seed. Every
-one of the bitstream's 591 374 set bits decodes — into 370 196 features
-over 4 377 tiles and 15 467 bits of frame ECC, none unexplained — and
-the interconnect arcs they select are exactly the ones the router chose
-and the block RAMs' ties added: 16 996 of 16 996 signals routed. (Before
-the blender: 11.04 ns, with the flow at `fd8ceef4`, 500 826 bits into
-316 106 features over 3 392 tiles, 14 744 signals.) **It routes without `--region` now.** (This said the flow did not route this design unless the whole die was loaded: its router gave up with two nodes oversubscribed. That was the flow as it was on this branch's base; the region and routing fixes since are why the command above has lost `--region 0,0,147,208 --max-pips 90000000`, and the 10.02 ns before textures was measured the old way, so the two figures are not one flow's.) The latest paths are still the reciprocal's: its table's two halves through the nine-by-eight and the subtraction into the operand register of S's and T's multipliers, at 10.8 to 11.4. The blender's are next: its blue product's register, `mm_b`, at 10.5 to 10.7, through the selects of M and of B and memory's coverage from the read buffer; then SHADE into the combiner's input register, at 10.5. (Before the blender the next were a coordinate's shift, corner and clamp, at 9.5, and shade's correction to a covered sample, at 9.2.)
+`routed timing estimate: sys 11.63 ns of 16 ns`, with the flow of
+`f2aaab8d`, measured 2026-12-04, at one seed, in nine minutes on a
+shared machine. Every one of the bitstream's 656 216 set bits decodes —
+into 412 236 features over 4 420 tiles and 15 476 bits of frame ECC,
+none unexplained — and the interconnect arcs they select are exactly
+the ones the router chose and the block RAMs' ties added: 19 043 of
+19 043 signals routed. The latest paths are the reciprocal's still,
+into the operand registers of S's and T's multipliers, at 11.4 to
+11.6; then a coordinate's clamp into `ti_b` and `tf_b` at 11.2.
+Depth's latest, the accumulator and "farther", are at 8.0. (With the
+blender and before the Z-buffer: 11.38 ns, with the flow at
+`5e2e9972`, 591 374 bits into 370 196 features over 4 377 tiles,
+16 996 signals. Before the blender: 11.04 ns, with the flow at
+`fd8ceef4`, 500 826 bits into 316 106 features over 3 392 tiles,
+14 744 signals.) **It routes without `--region` now.** (This said the flow did not route this design unless the whole die was loaded: its router gave up with two nodes oversubscribed. That was the flow as it was on this branch's base; the region and routing fixes since are why the command above has lost `--region 0,0,147,208 --max-pips 90000000`, and the 10.02 ns before textures was measured the old way, so the two figures are not one flow's.) The latest paths are still the reciprocal's: its table's two halves through the nine-by-eight and the subtraction into the operand register of S's and T's multipliers, at 10.8 to 11.4. The blender's are next: its blue product's register, `mm_b`, at 10.5 to 10.7, through the selects of M and of B and memory's coverage from the read buffer; then SHADE into the combiner's input register, at 10.5. (Before the blender the next were a coordinate's shift, corner and clamp, at 9.5, and shade's correction to a covered sample, at 9.2.)
 
 **How fast it draws: from 23 million pixels a second at 62.5 MHz, flat,
 to 5.2 million in 2-cycle mode with two filtered textures, shaded and
-blended.** Counted in simulation (`clocks_a_pixel`, 2026-12-04), with
+blended, and 4.3 million with depth compared and written as well.** Counted in simulation (`clocks_a_pixel`, 2026-12-04), with
 RDRAM granting a burst the clock after it is asked and taking or giving
 a word a clock, on a triangle whose lines average 160 pixels:
 
@@ -697,6 +832,21 @@ a word a clock, on a triangle whose lines average 160 pixels:
 | 2-cycle, flat, blended with memory | 6.06 | 10.3 | 134 |
 | 2-cycle, two textures point sampled, shaded, blended with memory | 7.84 | 8.0 | 104 |
 | 2-cycle, two textures filtered, with perspective, shaded, blended with memory | 12.00 | 5.2 | 68 |
+| flat, depth compared and written | 5.13 | 12.2 | 159 |
+| flat, blended with memory, depth compared and written | 6.40 | 9.8 | 127 |
+| textured, filtered, with perspective, blended with memory, depth compared and written | 10.16 | 6.1 | 80 |
+| 2-cycle, two textures filtered, with perspective, shaded, blended with memory, depth compared and written | 14.41 | 4.3 | 56 |
+
+The last four rows are a triangle that carries depth, compared and
+written over a Z-buffer that holds the farthest depth, so that every
+pixel passes. Each of the first eleven rows is what it was before the
+Z-buffer, to the clock. **Depth costs 2.4 clocks a pixel** at 16 bits:
+its word read and its word written in a piece's bursts, two
+handshakes more a piece, and a clock a line for its attribute. **At
+thirty frames a second the last row is each pixel of a 320 by 240
+image drawn 1.9 times**, which was 2.3 before depth; the port is
+four words a blended pixel with depth, as was expected, and the
+pipeline's own clocks are the rest.
 
 The first six rows were 2.58, 2.61, 3.00, 6.02, 6.28 and 6.31 before
 the blender: the pixel pipeline is three stages longer, and a piece
@@ -707,9 +857,11 @@ mode a pixel is offered three clocks after the last, so a flat one is
 three clocks and its word read and written; by count, not measured
 piece by piece, of the last row's twelve clocks eight are its two
 filtered textures' texels through TMEM's one address, two its words in
-the bursts, and the rest the piece's wait and the port's handshake. **At thirty frames a second the last row is each pixel of a 320
-by 240 image drawn 2.3 times, before Z**, which will add a depth read
-and a depth write to every pixel that has it.
+the bursts, and the rest the piece's wait and the port's handshake.
+(This said that at thirty frames a second that row was each pixel of
+a 320 by 240 image drawn 2.3 times, before Z, which would add a depth
+read and a depth write to every pixel that has it: it did, and the
+figure with them is above.)
 
 (Before the blender, flat and shaded were 2.64 and 2.68 with copy mode's own pipeline,
 which every piece waited for whatever its mode; that clock a piece has
@@ -744,11 +896,12 @@ asked, and the figure to watch is the port's, not the pipeline's.
 
 **What the size is worth.** The plan's guess for the whole RDP was
 20 000 to 30 000 lookup tables, and the console's other blocks leave it
-about 20 000 of the part's 63 400. This is 9 489 with the Z-buffer and
-dither to come: the edge walker, the span writer, seven interpolated
-attributes of the eight, both combiner cycles, two textures sampled at
-level 0, TMEM with its loads, image read and the blender's two passes.
-(It was 8 147 before the blender, 2-cycle mode and image read.)
+about 20 000 of the part's 63 400. This is 10 318 with all of the
+pixel pipeline but level of detail: the edge walker, the span writer,
+all eight interpolated attributes, both combiner cycles, two textures
+sampled at level 0, TMEM with its loads, image read, the blender's two
+passes, the Z-buffer and dither. (It was 9 489 before the Z-buffer and
+dither, 8 147 before the blender, 2-cycle mode and image read.)
 **What to cut first if it has to shrink**, in the order of what was
 measured: perspective's two fourteen-place shifts could be one, used
 twice, on a pixel that is four clocks anyway; and shade's correction
