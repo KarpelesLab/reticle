@@ -574,42 +574,65 @@ PI's held write and measured DMA rules. By the command further down
 with the RDP's sources added, without `--param CACHE=0`, `--region` or
 `--max-pips`, at `--place-effort 1` and `--place-seed 2`, on `master`'s
 flow as of commit `f2aaab8d`; it loaded 23,5 to 147,208 by itself, 43
-minutes on a machine running other builds, 5.6 GB at most:
+minutes on a machine running other builds, 5.6 GB at most. The last
+row is the same netlist and seed with the whole die given by hand,
+`--region 0,0,147,208`, 24 minutes:
 
-| seed | routed estimate | signals routed | bits set, unexplained | arcs |
-|---|---|---|---|---|
-| 1 | not measured: killed twice, by the machine's memory limit while routing and by a signal from outside | | | |
-| 2 | **14.96 ns** | 61 785 of 61 785 | 2 583 327, 0 | exactly the router's and the block RAM ties |
+| seed | region | routed estimate | signals routed | bits set, unexplained | arcs |
+|---|---|---|---|---|---|
+| 1 | | not measured: killed twice, by the machine's memory limit while routing and by a signal from outside | | | |
+| 2 | 23,5 to 147,208, grown by the flow | **14.96 ns** | 61 785 of 61 785 | 2 583 327, 0 | exactly the router's and the block RAM ties |
+| 2 | 0,0 to 147,208, given | **14.25 ns** | 61 785 of 61 785 | 2 558 849, 0 | the same |
 
-Placed: 39 798 of the region's 54 248 lookup-table sites (73%), 11 513
+Placed: 39 798 of the grown region's 54 248 lookup-table sites (73%;
+of the whole die's 63 400, 63%), 11 513
 flip-flops, 1 677 CARRY4 sites, 39 DSP48E1, 7 RAMB36 and 31 RAMB18.
 Every lookup table and flip-flop route-through decodes to exactly what
 was placed and routed, and every global clock pin arrived on the clock
 network.
 
-No endpoint is late, and none is over 15 ns. **The latest group is the
-processor's own, and it is no longer the FPU's `mag`: it is the enables
-of its architectural registers** — `wired_late` at 14.96 ns, then `pc`,
+No endpoint was late on either, and none over 15 ns. In the grown
+region, **the latest group was the processor's own, and not the FPU's
+`mag`: it was the enables of its architectural registers** —
+`wired_late` at 14.96 ns, then `pc`,
 `npc`, `state`, `random` and TLB entry 31's `vpn2`, `mask` and `asid`
 between 14.68 and 14.82. Every one of those is an enable driven by
 `step` (`retire | take_exc | f_nmi` in `vr4300.v`), which reaches 136
 flip-flops' `CE` directly. The path into `step` was not traced: the
-flow lists paths only for late endpoints, and none is. **The margin is
-thinner than the latest figure says**: 214 endpoints are over 14.5 ns,
+flow lists paths only for late endpoints, and none was. **The margin
+was thinner than the latest figure said**: 214 endpoints over 14.5 ns,
 1 458 over 14 and 2 770 over 13 — on the console with the RDP's first
 two stages 23 were over 13 on seed 1 and 2 on seed 2, and nothing but
-the FPU's two over 14. All but 170 of the 2 770 are the processor's.
+the FPU's two over 14. All but 170 of the 2 770 were the processor's.
 By block, latest first: the processor 14.96, the AI 14.17 (`busy`'s
 enable), the SI 14.12 (its RAM's write data), `sdram_burst` 13.80, the
 PI 13.58, the RDP 13.55 (`pipe_busy`'s enable), the MI 13.36, the RSP
 13.17, the VI 12.52, `n64_rdram` 12.51, the cartridge 10.13; of the
 170 endpoints over 13 ns that are not the processor's, 116 are the
-AI's. **The RDP is not the limit**: its three new stages, about 5 000
-lookup tables, put none of its endpoints in the latest 2 179. What grew
-is the die the rest is spread over: against seed 2 of the console with
-the RDP's first two stages, the processor's latest is 0.22 ns later,
-the RSP's 0.17, and the small blocks' 0.8 (the VI) to 2.9 (the PI).
-One seed is one sample of that.
+AI's. **The RDP was not the limit**: its three new stages, about 5 000
+lookup tables, put none of its endpoints in the latest 2 179. Against
+seed 2 of the console with the RDP's first two stages, the processor's
+latest was 0.22 ns later, the RSP's 0.17, and the small blocks' 0.8
+(the VI) to 2.9 (the PI).
+
+**Much of that was the region, not the design.** With the whole die
+given, the same netlist on the same seed is 14.25 ns: 0.71 ns earlier,
+47 endpoints over 14 ns where there were 1 458, and 1 574 over 13. The
+latest are still the processor's `step` enables (`pc` at 14.25,
+`wired_late` 14.18), then the AI 13.90, the SI 13.68, the RDP 13.67,
+`sdram_burst` 13.34, the RSP 13.15. So the console with the Z-buffer
+and dither, above, is not 1.4 ns earlier than this one because the
+Z-buffer made anything faster: about half of the difference is the
+flow giving that design the whole die, because it no longer fitted
+three quarters of the box, and the rest is two different netlists'
+placements, which these samples do not separate. **The flow's region
+rule — grow the box until the design fills at most three quarters of
+its slices — cost this console 0.71 ns on this seed**: one sample, and
+the reproduction is this section's command at `f2aaab8d`, `--place-seed
+2`, with and without `--region 0,0,147,208`. It is reported here, not
+changed: what the rule should be is the flow's question, and loading
+the whole die costs memory and time on every design that does not need
+it.
 
 **With the RDP's first two stages: 14.57 ns and 14.74 ns of 16, on two
 seeds of two** (measured before the RDP's third stage, and before the

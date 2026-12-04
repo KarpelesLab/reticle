@@ -1140,8 +1140,8 @@ fn the_console_synthesises_for_the_xc7a100t() {
         cells(&report, "RAMB36E1"),
         cells(&report, "RAMB18E1")
     );
-    // Not a budget, a tripwire: the console as it stands is half of the
-    // part's tables, with the RDP's first five stages only.
+    // Not a budget, a tripwire: the console as it stands is under two
+    // thirds of the part's tables, with the RDP's Z-buffer and dither.
     // README.md has the figure.
     assert!(
         (30_000..42_000).contains(&luts),
