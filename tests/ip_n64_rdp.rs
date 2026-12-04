@@ -543,7 +543,7 @@ fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
 #[test]
 fn the_rdp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 6 + 18 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 8 + 18 * CORPUS.0 as usize);
     let written: usize = cases.iter().map(|c| c.out.len()).sum();
     assert!(written > 5000, "the corpus draws: {written} words");
     let bursts = run_all(rdp_design(), cases);
@@ -562,7 +562,7 @@ fn the_rdp_runs_the_corpus_as_the_executor_does() {
 #[test]
 fn the_rdp_runs_lists_the_executor_generates_now() {
     let cases = rdp_corpus::cases(2, 77, 40);
-    run_all(rdp_design(), &cases[6..]);
+    run_all(rdp_design(), &cases[8..]);
 }
 
 /// A harness that cannot fail proves nothing, so the RTL is broken on
@@ -1564,6 +1564,11 @@ fn a_broken_rdp_does_not_pass() {
             "if (an == (p_tex ? 4'd7 : 4'd4))",
         ),
         (
+            "depth starts a pixel back with TEX1 on the right",
+            "f_nx0 - {12'd0, lb && an[2] && an[1:0] != 2'd3};",
+            "f_nx0 - {12'd0, lb && an[2]};",
+        ),
+        (
             "depth is not stepped along the line",
             "v <= dx[31:5] + v;",
             "v <= v;",
@@ -1572,6 +1577,11 @@ fn a_broken_rdp_does_not_pass() {
             "depth is not corrected to the first covered sample",
             "wire [26:0] sum = v2 + d2;",
             "wire [26:0] sum = v2;",
+        ),
+        (
+            "depth's correction across and down are exchanged",
+            "+ (off_x[1] ? {sx[32:0], 1'b0} : 34'd0)",
+            "+ (off_y[1] ? {sx[32:0], 1'b0} : 34'd0)",
         ),
         (
             "depth's correction loses DX's sign",
@@ -1664,6 +1674,16 @@ fn a_broken_rdp_does_not_pass() {
             "wire [18:0] slack  = 19'd1 << dz_max;",
         ),
         (
+            "farther is strict",
+            "zf5  <= z_lo >= {2'd0, z_old};",
+            "zf5  <= z_lo > {2'd0, z_old};",
+        ),
+        (
+            "nearer is strict",
+            "zn5  <= {2'd0, z_px} <= old_hi;",
+            "zn5  <= {2'd0, z_px} < old_hi;",
+        ),
+        (
             "in front includes the same depth",
             "zi5  <= z_px < z_old;",
             "zi5  <= z_px <= z_old;",
@@ -1684,6 +1704,16 @@ fn a_broken_rdp_does_not_pass() {
             "om_zmode == 2'd3 ? zf5 && zn5",
         ),
         (
+            "a transparent surface does not pass over the farthest",
+            ": om_zmode == 2'd2 ? zi5 || zx5",
+            ": om_zmode == 2'd2 ? zi5",
+        ),
+        (
+            "an interpenetrating surface is a transparent one",
+            ": om_zmode == 2'd2 ? zi5 || zx5",
+            ": om_zmode[0] || om_zmode == 2'd2 ? zi5 || zx5",
+        ),
+        (
             "an opaque surface over coverage that overflows passes when nearer",
             ": zx5 || (overflow ? zi5 : zn5));",
             ": zx5 || zn5);",
@@ -1692,6 +1722,16 @@ fn a_broken_rdp_does_not_pass() {
             "an opaque surface over coverage that does not overflow must be in front",
             ": zx5 || (overflow ? zi5 : zn5));",
             ": zx5 || zi5);",
+        ),
+        (
+            "an opaque surface does not pass over the farthest",
+            ": zx5 || (overflow ? zi5 : zn5));",
+            ": (overflow ? zi5 : zn5));",
+        ),
+        (
+            "an edge in front by more than the slack blends",
+            "wire        z_far    = !om_zcmp || zf5;",
+            "wire        z_far    = 1'b1;",
         ),
         (
             "a pixel that fails the compare is drawn",
@@ -1732,6 +1772,11 @@ fn a_broken_rdp_does_not_pass() {
             "with depth read the colour is not",
             "state <= (zph && om_imrd) ? S_RREQ : S_PIX;",
             "state <= S_PIX;",
+        ),
+        (
+            "colour read is memory's depth too",
+            "if (state == S_RDAT && rd_valid && zph)",
+            "if (state == S_RDAT && rd_valid)",
         ),
         (
             "depth's words go out as a 32-bit colour's",

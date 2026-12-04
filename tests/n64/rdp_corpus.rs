@@ -1596,6 +1596,180 @@ fn blend_print() -> Case {
     case
 }
 
+/// Depth's and dither's small print, on a 16-bit image over a Z-buffer
+/// cleared to the farthest depth:
+///
+/// * TEX1 where it is the next pixel's first texture, with the major
+///   edge on the right, on a triangle whose depth is written: the
+///   texture's attributes then start a pixel before the line's first,
+///   and depth's must not;
+/// * dither by each matrix under a scissor that keeps one field, where
+///   the matrix's row is Y's bits 2:1, over a texture of many colours.
+fn depth_print() -> Case {
+    let texture = [0, 0x0020 << 48, 0, 0, 0x0020 << 32, 0x0020 << 32, 0, 0];
+    let mut list = vec![
+        op(0x3F) | 2 << 51 | 15 << 32 | u64::from(ZBUF),
+        op(0x2D) | (16 << 2) << 12 | (16 << 2),
+        op(0x2F) | 3 << 52,
+        op(0x37) | 0xFFFC_FFFC,
+        op(0x36) | (15 << 2) << 44 | (15 << 2) << 32,
+        op(0x3F) | 2 << 51 | 15 << 32 | u64::from(IMAGE),
+        op(0x3E) | u64::from(ZBUF),
+        op(0x3D) | 2 << 51 | 63 << 32 | u64::from(TEXTURE),
+        op(0x35) | 2 << 51 | 7 << 24,
+        op(0x33) | 7 << 24 | 2047 << 12,
+        op(0x35) | 2 << 51 | 4 << 41 | 4 << 14 | 4 << 4,
+        // 1-cycle, TEX1, depth from the triangle compared and written.
+        op(0x2F) | 1 << 43 | 3 << 38 | 3 << 36 | 2 << 8 | 1 << 5 | 1 << 4,
+        op(0x3C) | 2 << 6 | 2,
+        // Right major, four lines, as `next_texel`'s.
+        op(0x0B) | 16 << 32 | 16 << 16,
+        (4 << 16 | 0x4000) << 32,
+        13 << 48,
+        (4 << 16 | 0x4000) << 32,
+    ];
+    list.extend(texture);
+    // A depth an eighth of the way, 2 048 units deeper a pixel.
+    list.extend([0x1000_0000_0100_0000, 0]);
+    // Dither under a scissor that keeps odd lines, then even ones.
+    for (field, dither) in [(3u64, 0u64), (2, 1)] {
+        list.extend([
+            op(0x2D) | field << 24 | (16 << 2) << 12 | (16 << 2),
+            op(0x2F) | 1 << 43 | dither << 38 | 3 << 36,
+            op(0x3C) | 1 << 6 | 1,
+            op(0x24) | (16 << 2) << 44 | (16 << 2) << 32 | (5 << 2),
+            0x0123 << 48 | 0x0456 << 32 | 0x0400 << 16 | 0x0400,
+        ]);
+    }
+    list.push(op(0x29));
+    let end = LIST + 8 * list.len() as u32;
+    let mut case = Case {
+        name: "depth_print".to_owned(),
+        list,
+        accesses: vec![
+            Access {
+                write: true,
+                reg: 0,
+                value: LIST,
+            },
+            Access {
+                write: true,
+                reg: 1,
+                value: end,
+            },
+        ],
+        texture: Some(0xD17E),
+        ..Case::default()
+    };
+    run_on_executor(&mut case);
+    case
+}
+
+/// The depth compare's small print, on a 16-bit image: what the lists
+/// with depth did not reach when their faults were first run. A
+/// Z-buffer whose upper half holds depth 0x8040 with dz nothing, and
+/// whose lower half holds the farthest; a background of the primitive
+/// colour with no coverage, in wrap mode over memory read as nothing;
+/// then, comparing and never writing depth:
+///
+/// * two decal rectangles at the primitive's depth with a slack of 64,
+///   one exactly the slack in front of memory, which is still
+///   "farther", and one exactly the slack behind, still "nearer";
+/// * an anti-aliased interpenetrating triangle at memory's own depth,
+///   over that coverage of nothing, blending: its edges do not overflow
+///   and pass as nearer, which a transparent surface would not, and its
+///   inside overflows and is not in front, so the model draws it;
+/// * an anti-aliased opaque triangle far in front of the farthest depth,
+///   whose edges pass but must not blend;
+/// * an opaque and a transparent triangle whose own depth is the
+///   farthest there is, over the farthest: neither is in front, and
+///   both pass because memory is the farthest.
+fn zbuffer_print() -> Case {
+    // Four lines from `y`, the left edge leaning in by three quarters of
+    // a pixel a line, the right by half of one.
+    let tri = |op_n: u64, y: u64| {
+        [
+            op(op_n) | 1 << 55 | (4 * y + 16) << 32 | (4 * y + 16) << 16 | (4 * y),
+            0xE_8000 << 32 | 0x3FFF_8000,
+            0x1_4000 << 32 | 0xC000,
+            0xE_8000 << 32 | 0x3FFF_8000,
+        ]
+    };
+    // Compare, never update; anti-aliased; the combiner's colour by its
+    // alpha against memory, which is read; coverage wrapped.
+    let aa = |mode: u64, source: u64| {
+        op(0x2F)
+            | 3 << 38
+            | 3 << 36
+            | 1 << 22
+            | 1 << 20
+            | mode << 10
+            | 1 << 8
+            | 1 << 6
+            | 1 << 4
+            | source << 2
+            | 1 << 3
+    };
+    let mut list = vec![
+        op(0x3F) | 2 << 51 | 15 << 32 | u64::from(ZBUF),
+        op(0x2D) | (16 << 2) << 12 | (16 << 2),
+        op(0x2F) | 3 << 52,
+        op(0x37) | 0x0804_0804,
+        op(0x36) | (15 << 2) << 44 | (7 << 2) << 32,
+        op(0x37) | 0xFFFC_FFFC,
+        op(0x36) | (15 << 2) << 44 | (15 << 2) << 32 | (8 << 2),
+        op(0x3F) | 2 << 51 | 15 << 32 | u64::from(IMAGE),
+        op(0x3E) | u64::from(ZBUF),
+        // The background: PRIMITIVE, image read, coverage wrapped.
+        op(0x2F) | 3 << 38 | 3 << 36 | 1 << 8 | 1 << 6,
+        op(0x3C) | 3 << 6 | 3,
+        op(0x3A) | 0x8040_C0FF,
+        op(0x36) | (16 << 2) << 44 | (16 << 2) << 32,
+        // Decals at the primitive's depth, a slack of 64: 0x8000 and 0x8080.
+        op(0x3A) | 0x10F0_2080,
+        op(0x2F) | 3 << 38 | 3 << 36 | 3 << 10 | 1 << 4 | 1 << 2,
+        op(0x2E) | 0x1000 << 16 | 8,
+        op(0x36) | (16 << 2) << 44 | (2 << 2) << 32,
+        op(0x2E) | 0x1010 << 16 | 8,
+        op(0x36) | (16 << 2) << 44 | (4 << 2) << 32 | (2 << 2),
+        // Interpenetrating, at memory's depth, blended by alpha 0x80.
+        op(0x3A) | 0xF020_1080,
+        op(0x2E) | 0x1008 << 16 | 8,
+        aa(1, 1),
+    ];
+    list.extend(tri(0x08, 4));
+    // Opaque, far in front of the farthest.
+    list.extend([op(0x2E) | 0x0100 << 16, aa(0, 1)]);
+    list.extend(tri(0x08, 8));
+    // A triangle's own depth, the farthest: opaque, then transparent.
+    for (mode, y) in [(0u64, 12u64), (2, 14)] {
+        list.push(aa(mode, 0));
+        list.extend(tri(0x09, y));
+        list.extend([0x7FFF_F000_0000_0000, 0]);
+    }
+    list.push(op(0x29));
+    let end = LIST + 8 * list.len() as u32;
+    let mut case = Case {
+        name: "zbuffer_print".to_owned(),
+        list,
+        accesses: vec![
+            Access {
+                write: true,
+                reg: 0,
+                value: LIST,
+            },
+            Access {
+                write: true,
+                reg: 1,
+                value: end,
+            },
+        ],
+        ..Case::default()
+    };
+    run_on_executor(&mut case);
+    case
+}
+
 /// The registers on their own: masking, START held while pending, an
 /// empty transfer, FREEZE pausing and resuming, FLUSH, and a command
 /// split over two writes of END.
@@ -1884,6 +2058,8 @@ pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
         texture_print(),
         next_texel(),
         blend_print(),
+        depth_print(),
+        zbuffer_print(),
     ];
     for n in 0..count {
         for (kind, fill, size, shade) in [
