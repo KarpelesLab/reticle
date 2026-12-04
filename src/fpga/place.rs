@@ -641,6 +641,64 @@ pub struct Netlist {
     pub gate_inverted: Vec<bool>,
 }
 
+/// Every pin of a primitive that carries logic rather than a wire, as an error
+/// naming the cell, its primitive, the pin and the operator, at the source the
+/// operator came from; empty when there is none, or no such module.
+///
+/// Place and route wires a pin to a net, a constant or a slice of one, and
+/// nothing else: an operator on a pin is logic nobody mapped to a table. The
+/// steps after mapping that read the netlist each refuse one in their own words,
+/// with no location, and the first to meet it ends the run; this says it once, at
+/// the source, before any of them. It is a flow defect when it fires, not the
+/// design's: a design reaches here through synthesis and mapping, which give
+/// every pin a wire. An active-low reset on a `DSP48E1`'s registers, written
+/// `~rst_n` on `RSTA`, was one (`fpga::dsp_absorb`).
+#[must_use]
+pub fn unwired_pins(design: &Design, module: ModuleId) -> crate::diag::Diagnostics {
+    let mut out = crate::diag::Diagnostics::new();
+    let Some(m) = design.modules.get(module) else {
+        return out;
+    };
+    let view = match BitView::new(m) {
+        Ok(view) => view,
+        Err(err) => {
+            out.push(
+                crate::diag::Diagnostic::error(format!(
+                    "the mapped netlist cannot be wired: {}",
+                    err.message
+                ))
+                .with_span(err.span),
+            );
+            return out;
+        }
+    };
+    for (_, cell) in m.cells.iter() {
+        let CellKind::Blackbox(primitive) = &cell.kind else {
+            continue;
+        };
+        for (pin, expr) in &cell.inputs {
+            if let Err(err) = view.expr_bits(*expr) {
+                out.push(
+                    crate::diag::Diagnostic::error(format!(
+                        "pin `{pin}` of `{}` (`{primitive}`) is not wired to a net: {}",
+                        cell.name,
+                        err.message
+                            .split(';')
+                            .next()
+                            .unwrap_or(err.message.as_str())
+                    ))
+                    .with_span(err.span)
+                    .with_note(
+                        "the flow left logic on a primitive's pin that place and route has \
+                         no table for; this is a defect of the flow, not of the design",
+                    ),
+                );
+            }
+        }
+    }
+    out
+}
+
 impl Netlist {
     /// Reads `module` into the form the placer works on.
     ///
@@ -11130,6 +11188,50 @@ mod tests {
     use super::*;
     use crate::fpga::arch::{Arch, BelDecl, PipDecl, TileType, WireDecl, WireRef};
     use crate::ir::Id;
+
+    /// **Logic on a primitive's pin is an error at its source, naming the cell, the
+    /// primitive, the pin and the operator.** Before it was, an active-low reset
+    /// written `~rst_n` on a `DSP48E1`'s `RSTA` stopped Reticle's own place and
+    /// route with "`not` is not a netlist connection; synthesise the design to
+    /// cells first": no location, no cell, and advice that was wrong, since the
+    /// design had been synthesised. Would catch the check going quiet on an
+    /// operator, or losing the operator's span or the cell's name. Would not catch
+    /// a pass putting an operator on a pin, which `tests/fpga_dsp_vivado.rs`'s
+    /// `an_active_low_reset_on_a_block_places_and_routes` does for the one found.
+    #[test]
+    fn logic_on_a_primitive_pin_is_said_at_its_source() {
+        use crate::ir::builder::ModuleBuilder;
+        use crate::ir::{Name, Type};
+        let mut sources = crate::source::SourceMap::new();
+        let file = sources.add("top.v", "module top; endmodule\n").unwrap();
+        let span = crate::source::Span::new(file, 7, 10);
+        let build = |invert: bool| {
+            let mut b = ModuleBuilder::new("top", span);
+            let rst_n = b.input("rst_n", Type::bit());
+            let p = b.output("p", Type::bit());
+            let wire = b.net(rst_n);
+            let rst = if invert { b.not(wire) } else { wire };
+            b.cell(
+                "mul$dsp",
+                CellKind::Blackbox(Name::new("DSP48E1")),
+                vec![(Name::new("RSTA"), rst)],
+                vec![(Name::new("P"), p)],
+            );
+            let mut design = Design::new();
+            let top = design.add_module(b.finish());
+            (design, top)
+        };
+        let (design, top) = build(true);
+        let diags = unwired_pins(&design, top);
+        assert_eq!(diags.error_count(), 1);
+        let text = diags.render(&sources);
+        for word in ["`RSTA`", "`mul$dsp`", "`DSP48E1`", "`not`", "top.v:1:8"] {
+            assert!(text.contains(word), "no {word} in: {text}");
+        }
+        assert!(!text.contains("synthesise"), "{text}");
+        let (design, top) = build(false);
+        assert_eq!(unwired_pins(&design, top).error_count(), 0);
+    }
 
     /// A grid of one-LUT tiles, small enough to reason about.
     fn grid(width: u32, height: u32) -> (Arch, RoutingGraph) {

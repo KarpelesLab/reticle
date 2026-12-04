@@ -221,7 +221,7 @@ pub use flow::{
 pub use flow::{FpgaOptions, Implementation, implement, synthesize_for};
 pub use place::{
     Instance, NetPin, Netlist, PlaceError, PlaceOptions, Placement, PlacementReport, Signal, hpwl,
-    place,
+    place, unwired_pins,
 };
 pub use pll::PllSolution;
 pub use primitives::{

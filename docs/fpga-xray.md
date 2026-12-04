@@ -7374,6 +7374,46 @@ registered; that they hold with one registered is the cell's structure
 and has not been measured. `h264_recon` before its workaround was not
 rebuilt, so the 22.24 ns figure is not shown gone, only its cause.
 
+## An active-low reset on a block's registers (2026-12-04)
+
+`h264_mvpred` with temporal direct prediction multiplies two operands it
+registers with `if (!rst_n) ... <= 0`, and its routed build stopped before
+placing with one line, ``error: `not` is not a netlist connection; synthesise
+the design to cells first``: no location, no cell, and advice that did not
+apply, since the design had been synthesised. The mapped build (`--report`)
+and the exported Verilog were fine, which is why the README's mapped figures
+had been taken with no complaint.
+
+**Cause.** `fpga::dsp_absorb` moves a register with a synchronous reset into
+the block, whose `RSTA`, `RSTB`, `RSTM` and `RSTP` are active high, and wrote
+an active-low reset onto the pin as the expression `~rst_n`. A black box's pin
+is a boundary for LUT mapping, which maps what drives the nets a pin reads
+and not an operator on the pin itself, so the inverter stayed there. Vivado
+reads `.RSTA(~rst_n)` and makes the table; every step of this backend after
+mapping wants a net, a constant or a slice of one, and the first to meet the
+operator ended the run with `BitView`'s message, span dropped. Every block
+with an active-low reset had this; nothing had had one through `--bitstream`
+before. `tests/fpga_dsp_vivado.rs`'s `reset_active_low` maps one and
+simulates the exported netlist, which is right, and is why it passed.
+
+**Fix.** The inverted reset goes on a net of its own, `<reset>$dsp_rst`,
+assigned `~rst_n` and read by every pin and block that wants it, as
+`fpga::primitives` already did for a tri-state's enable. LUT mapping makes
+that assignment one table. And `fpga::unwired_pins`, run before any
+`--bitstream` place and route, says any operator still left on a
+primitive's pin at its source, naming the cell, the primitive and the pin,
+as a defect of the flow: the next pass that does this gets a located error
+rather than the bare line.
+
+*Checked:* the reduction (`c_rstn` in `tests/fpga_dsp_vivado.rs`, `c_rst`
+with `!rr`) failed on the old code with `.RSTA(~rr)` in the mapped netlist, and
+places, routes, decodes every bit and simulates routed to the source with the
+fix. `testdata/ip/h264_mvpred_fpga.v` on the branch that found it, built with
+`--device xc7a100t-fgg484 --speed-grade 2 --timing-driven --constraints
+testdata/ip/h264_dec_fpga_9ns.xdc --place-seed 1 --place-rounds best
+--bitstream`: routed estimate 8.17 ns of 9, 8 218 of 8 218
+signals routed, 334 372 bits set and none unexplained, the arcs the router's.
+
 ## Carry chains on this fabric
 
 `examples/basys3/blink_carry.v` is `count <= count + 1` on 32 bits with

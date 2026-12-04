@@ -2908,6 +2908,12 @@ fn fpga(args: &Args) -> Result<Outcome, ArgError> {
     // outside route, which is why this is behind `--bitstream` rather
     // than a family check the way Gowin's is.
     if let Some(path) = args.option("bitstream") {
+        // Logic left on a primitive's pin, said at its source rather than by
+        // whichever step of place and route meets it first, without one.
+        let mut unwired = reticle::fpga::unwired_pins(&design, top);
+        if report(&mut unwired, &map) {
+            return Ok(Outcome::Failed);
+        }
         if reticle::fpga::icestorm::part(&device.name).is_some() {
             match write_ice40_bitstream(args, &design, top, device, &constraints, path) {
                 Ok(note) => {
