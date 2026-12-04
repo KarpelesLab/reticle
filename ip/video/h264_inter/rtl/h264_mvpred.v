@@ -54,6 +54,17 @@
 //     the vector is the 16x16 prediction for that refIdx -- except that
 //     it is zero, in an 8x8 whose co-located block did not move
 //     (colZeroFlag), for a list whose refIdx is 0.
+//   * 8.4.1.2.3, temporal direct prediction, for the same macroblocks of
+//     a slice with direct_spatial_mv_pred_flag 0, an 8x8 at a time: the
+//     co-located block's vector mvCol and the picture it refers to
+//     (below); refIdxL0 the lowest index of list 0 naming that picture
+//     (MapColToList0), or 0 when the block is intra; refIdxL1 0; then
+//     mvL0 = (DistScaleFactor * mvCol + 128) >> 8 and mvL1 = mvL0 -
+//     mvCol, or mvCol and 0 when RefPicList0[refIdxL0] is long-term or
+//     has RefPicList1[0]'s order count. DistScaleFactor is `h264_dpb`'s,
+//     its entry {refIdxL0, 0} of the slice's table, read on `dsf_addr`
+//     (bit 12 of the word is "no factor"); the products are two
+//     multiplications by a registered factor, a step of their own.
 //
 // colZeroFlag
 //   Needs one bit of every reference picture per 8x8 block, with
@@ -78,6 +89,42 @@
 //   The memory is 2^FB slots of MAX_MBS macroblocks; a larger picture's
 //   addresses wrap, and its direct vectors are then wrong.
 //
+// The co-located vectors (temporal direct)
+//   Per 8x8 of a picture, the corner block's motion as colZeroFlag picks
+//   it -- list 0's if the block uses list 0, else list 1's -- in 32 bits:
+//   whether it has any (an intra block has none), the frame slot of the
+//   picture its refIdx names in the slice's list (`map_frames` or
+//   `map1_frames`), and the vector, 14 bits across and 13 down as `MV`
+//   carries them. A frame slot, not a refIdx, because the B slice that
+//   reads it has lists of its own; a slot still names the same picture
+//   then, since a picture a conforming B slice can name is one that was
+//   kept. 128 bits a macroblock, written at each commit of a reference
+//   picture (nal_ref_idc != 0; nothing else can be RefPicList1[0]).
+//
+//   It is kept for the 2^MCB reference pictures decoded last, not for
+//   every slot: at 1280x720 a picture is 3 600 x 128 bits, some sixteen
+//   RAMB36E1, and sixteen slots of them would be four times the part's
+//   block RAM. Each reference picture takes the place of the oldest at
+//   its `SLICE_FIRST` 0; `ms_of` and `ms_ok` say, per frame slot, which
+//   place a picture's vectors are in and whether they still are. A
+//   macroblock whose co-located picture is not among them (`col_hit`
+//   low) is predicted as if the co-located block were intra and raises
+//   `col_miss`, sticky, which `h264_dec` reports as `status[7]`. A
+//   reference picture takes its place as it starts, so its own direct
+//   macroblocks have 2^MCB - 1 earlier ones to find theirs in. With
+//   MCB 1 that is enough for B pictures between two references and for
+//   a pyramid of three, whose reference B picture is the co-located
+//   picture of the B pictures beside it (the corpus's temporal streams
+//   in `tests/ip_h264_dec.rs` say so with `status` 0). A deeper pyramid
+//   needs more: with seven B pictures between references, the third
+//   reference B picture's co-located picture is the P picture three
+//   reference pictures back, which needs MCB 2 (worked out, not run).
+//
+//   Every macroblock now waits for `map_valid`, P and I slices too: the
+//   vectors it commits are written with the slots of its slice's lists.
+//   The argument above for a B slice's `map_valid` is the same for any
+//   slice.
+//
 // Storage
 //   The current macroblock's sixteen blocks per list, the left
 //   macroblock's right column and six blocks of the row above
@@ -91,12 +138,14 @@
 //   above, saved before that write.
 //
 // What it does not do (yet)
-//   Temporal direct prediction (8.4.1.2.3), which needs the co-located
-//   picture's vectors and not one bit of them: a B slice with
-//   direct_spatial_mv_pred_flag 0 gets the spatial vectors, which are
-//   wrong for it. Direct prediction with direct_8x8_inference_flag 0,
-//   whose colZeroFlag is per 4x4 block. MBAFF and field pictures
-//   (frame_mbs_only_flag = 1 is what the parser accepts).
+//   Direct prediction with direct_8x8_inference_flag 0, whose co-located
+//   block is every 4x4 block and not the 8x8's corner (`h264_dpb` raises
+//   `status[7]`). A co-located picture older than the 2^MCB reference
+//   pictures decoded last (`col_miss`). MBAFF and field pictures
+//   (frame_mbs_only_flag = 1 is what the parser accepts), and with them
+//   the field cases of 8.4.1.2.3. *Until 4 December 2026 this began
+//   with temporal direct prediction: a B slice with
+//   direct_spatial_mv_pred_flag 0 got the spatial vectors.*
 module h264_mvpred #(
     // The widest picture, in macroblocks: 80 is 1280 samples.
     parameter integer MAX_WIDTH_MBS = 80,
@@ -104,7 +153,10 @@ module h264_mvpred #(
     // 4096 holds 1280x720's 3600.
     parameter integer MAX_MBS = 4096,
     // Frame index bits.
-    parameter integer FB = 4
+    parameter integer FB = 4,
+    // Pictures whose vectors temporal direct prediction can read, as a
+    // power of two: the 2^MCB reference pictures decoded last.
+    parameter integer MCB = 1
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -123,7 +175,18 @@ module h264_mvpred #(
     input  wire [FB-1:0] frame_idx,
     input  wire        map_valid,
     input  wire [FB-1:0] col_frame,
-    input  wire        col_short
+    input  wire        col_short,
+    // The passing slice's lists, refIdx to frame slot, and which entries
+    // of list 0 name a picture; and its scale factor for {refIdxL0, 0},
+    // read a cycle after the address: h264_dpb's, under `map_valid`.
+    input  wire [63:0] map_frames,
+    input  wire [63:0] map1_frames,
+    input  wire [15:0] map_used,
+    output wire [7:0]  dsf_addr,
+    input  wire [12:0] dsf_data,
+    // Sticky: a temporal direct macroblock's co-located picture was not
+    // one of those whose vectors are kept, and its vectors are wrong.
+    output reg         col_miss
 );
     localparam integer LB_DEPTH = 4 * MAX_WIDTH_MBS;
     localparam integer LB_AW    = $clog2(LB_DEPTH);
@@ -132,6 +195,7 @@ module h264_mvpred #(
 
     localparam [7:0] T_SPS_DIMS    = 8'h01;
     localparam [7:0] T_SLICE_HDR   = 8'h02;
+    localparam [7:0] T_SLICE_DBLK  = 8'h04;
     localparam [7:0] T_SLICE_FIRST = 8'h06;
     localparam [7:0] T_MB_START    = 8'h10;
     localparam [7:0] T_MB_TYPE     = 8'h11;
@@ -148,6 +212,7 @@ module h264_mvpred #(
     localparam [2:0] S_EMIT   = 3'd3;  // the MV tokens, then the held MB_CBP
     localparam [2:0] S_COMMIT = 3'd4;  // the bottom row into the line buffer
     localparam [2:0] S_DWRITE = 3'd5;  // the direct 8x8s' vectors
+    localparam [2:0] S_TDIR   = 3'd6;  // temporal direct, an 8x8 at a time
 
     reg [2:0] state;
 
@@ -164,6 +229,8 @@ module h264_mvpred #(
     reg [11:0]      first_y;
     reg             need_first;
     reg             sl_b;           // a B slice
+    reg             sl_ref;         // of a reference picture (nal_ref_idc != 0)
+    reg             sl_tmp;         // a B slice with temporal direct prediction
     reg [CAW-1:0]   mb_addr;        // this macroblock's address
     reg [CAW-1:0]   next_addr;      // the next one's
 
@@ -261,6 +328,30 @@ module h264_mvpred #(
         if (cz_we) cz[cz_wa] <= cz_wd;
         cz_q <= cz[cz_ra];
     end
+
+    // The co-located vectors of the 2^MCB reference pictures decoded
+    // last, for temporal direct prediction: per macroblock, per 8x8, the
+    // corner block's motion of 8.4.1.2.1 -- list 0's if the block uses
+    // it, else list 1's -- as {used, the frame slot its reference names,
+    // mvCol x (14 bits), mvCol y (13 bits)}; "used" 0 is intra. 8x8 0 is
+    // in bits 31:0. `ms_of` says which of them a frame slot's picture
+    // is in, and `ms_ok` whether it is still there.
+    localparam integer CW = 32;
+    reg [4*CW-1:0] cmv [0:(1 << (MCB + CAW)) - 1];
+    reg [4*CW-1:0] cmv_q;
+    reg [MCB+CAW-1:0] cmv_ra, cmv_wa;
+    reg [4*CW-1:0] cmv_wd;
+    reg          cmv_we;
+    always @(posedge clk) begin
+        if (cmv_we) cmv[cmv_wa] <= cmv_wd;
+        cmv_q <= cmv[cmv_ra];
+    end
+    reg [MCB-1:0] ms_of [0:15];
+    reg [15:0]   ms_ok;
+    reg [MCB-1:0] ms_cur;           // the picture being decoded's
+    reg [MCB-1:0] ms_nxt;           // the next reference picture's
+    reg          pic_ref;           // the picture being decoded is a reference
+    reg          col_hit;           // RefPicList1[0]'s vectors are kept
 
     // ---------------------------------------------------------------
     // The partition being predicted
@@ -463,8 +554,83 @@ module h264_mvpred #(
     wire        dw_on   = sub_direct[dw_q];
     wire [3:0]  dw_a    = {dw_q[1], dw_b[1], dw_q[0], dw_b[0]};
 
+    // ---------------------------------------------------------------
+    // Temporal direct prediction, 8.4.1.2.3
+    // ---------------------------------------------------------------
+    // Per direct 8x8 tq, in steps: 0 the co-located block's entry, its
+    // reference found in list 0 (MapColToList0: the lowest index naming
+    // that frame slot) and the scale factor's address; 1 the factor;
+    // 2 the products; 3 mvL0; 4 mvL1; 5 to 12 the four blocks of list 0
+    // and then of list 1.
+    reg  [1:0]  tq;
+    reg  [3:0]  t_step;
+    reg  [3:0]  t_ref0;             // refIdxL0
+    reg  signed [13:0] t_mx;        // mvCol, as the memory holds it
+    reg  signed [12:0] t_my;
+    reg  signed [10:0] t_dsf;
+    reg         t_plain;            // no factor: mvL0 = mvCol, mvL1 = 0
+    reg  signed [24:0] t_px;        // DistScaleFactor * mvCol
+    reg  signed [23:0] t_py;
+    reg  [3:0]  dsf_ref;            // refIdxL0 of the factor read; refIdxL1 is 0
+    assign      dsf_addr = {dsf_ref, 4'd0};
+    wire [15:0] t_mx16 = {{2{t_mx[13]}}, t_mx};
+    wire [15:0] t_my16 = {{3{t_my[12]}}, t_my};
+    wire [CW-1:0] t_e = cmv_q[tq * CW +: CW];
+    wire        t_used = col_hit && t_e[31];
+    // MapColToList0: the lowest index of list 0 naming the frame slot.
+    wire [15:0] t_hit;
+    genvar      gi;
+    generate
+        for (gi = 0; gi < 16; gi = gi + 1) begin : col_map
+            assign t_hit[gi] = map_used[gi] && (map_frames[4 * gi +: 4] == t_e[30:27]);
+        end
+    endgenerate
+    function [3:0] lowest16;
+        input [15:0] h;
+        reg   [3:0]  k;
+        integer      m;
+        begin
+            lowest16 = 4'd0;
+            k = 4'd15;
+            for (m = 0; m < 16; m = m + 1) begin
+                if (h[k]) lowest16 = k;
+                k = k - 4'd1;
+            end
+        end
+    endfunction
+    wire [3:0]  t_find = lowest16(t_hit);
+    // The products, every cycle, with no reset and no enable: step 2 is
+    // the cycle their operands have been still for, and step 3 reads
+    // them. The flow maps each to a DSP48E1.
+    always @(posedge clk) begin
+        t_px <= t_dsf * t_mx;
+        t_py <= t_dsf * t_my;
+    end
+    // (DistScaleFactor * mvCol + 128) >> 8, to the 16 bits a vector has.
+    wire signed [24:0] t_px_r = t_px + 25'sd128;
+    wire signed [23:0] t_py_r = t_py + 24'sd128;
+    wire [2:0]  t_w   = t_step[2:0] - 3'd5;     // steps 5..12: {list, block}
+    wire        t_wl  = (t_step >= 4'd9);
+    wire [1:0]  t_wb  = t_w[1:0];
+    wire        t_wr  = (state == S_TDIR) && (t_step >= 4'd5);
+
+    // The co-located entry of a corner block being committed: list 0's
+    // motion if it uses list 0, else list 1's, with its reference as the
+    // frame slot the slice's list names.
+    wire        ce_l1   = cur0_rd[37];
+    wire [MW-1:0] ce_v  = ce_l1 ? cur1_rd : cur0_rd;
+    wire [3:0]  ce_slot = ce_l1 ? map1_frames[4 * ce_v[35:32] +: 4]
+                                : map_frames[4 * ce_v[35:32] +: 4];
+    wire [CW-1:0] ce    = {~ce_v[37], ce_slot, ce_v[13:0], ce_v[28:16]};
+    reg  [3*CW-1:0] ce_acc;         // 8x8s 1, 2 and 3
+
     always @* begin
-        if (state == S_DWRITE) begin
+        if (state == S_TDIR) begin
+            cur_we = t_wr && sub_direct[tq];
+            cur_wl = t_wl;
+            cur_wa = {tq[1], t_wb[1], tq[0], t_wb[0]};
+            cur_wd = t_wl ? {6'd0, d_mv1} : {2'b00, t_ref0, d_mv0};
+        end else if (state == S_DWRITE) begin
             cur_we = dw_on && dw_use;
             cur_wl = dw_l;
             cur_wa = dw_a;
@@ -589,6 +755,27 @@ module h264_mvpred #(
             first_y     <= 12'd0;
             need_first  <= 1'b0;
             sl_b        <= 1'b0;
+            sl_ref      <= 1'b0;
+            sl_tmp      <= 1'b0;
+            ms_ok       <= 16'd0;
+            ms_cur      <= {MCB{1'b0}};
+            ms_nxt      <= {MCB{1'b0}};
+            pic_ref     <= 1'b0;
+            col_hit     <= 1'b0;
+            col_miss    <= 1'b0;
+            cmv_we      <= 1'b0;
+            cmv_ra      <= {(MCB+CAW){1'b0}};
+            cmv_wa      <= {(MCB+CAW){1'b0}};
+            cmv_wd      <= {(4*CW){1'b0}};
+            ce_acc      <= {(3*CW){1'b0}};
+            dsf_ref     <= 4'd0;
+            tq          <= 2'd0;
+            t_step      <= 4'd0;
+            t_ref0      <= 4'd0;
+            t_mx        <= 14'sd0;
+            t_my        <= 13'sd0;
+            t_dsf       <= 11'sd0;
+            t_plain     <= 1'b0;
             mb_addr     <= {CAW{1'b0}};
             next_addr   <= {CAW{1'b0}};
             kind        <= 5'd0;
@@ -647,13 +834,15 @@ module h264_mvpred #(
                 ref0[k]  <= 6'd0;
                 ref1[k]  <= 6'd0;
             end
+            for (k = 0; k < 16; k = k + 1) ms_of[k] <= {MCB{1'b0}};
             for (k = 0; k < 6; k = k + 1) begin
                 above0[k] <= NONE;
                 above1[k] <= NONE;
             end
         end else begin
-            lb_we <= 1'b0;
-            cz_we <= 1'b0;
+            lb_we  <= 1'b0;
+            cz_we  <= 1'b0;
+            cmv_we <= 1'b0;
 
             case (state)
             S_PASS: if (take) begin
@@ -682,10 +871,26 @@ module h264_mvpred #(
 
                 case (tag)
                     T_SPS_DIMS:    width_mbs <= in_tok[12+MBX_W-1:12];
-                    T_SLICE_HDR:   sl_b <= (in_tok[23:20] == 4'd1);
+                    T_SLICE_HDR: begin
+                        sl_b   <= (in_tok[23:20] == 4'd1);
+                        sl_ref <= (in_tok[18:17] != 2'd0);
+                        sl_tmp <= 1'b0;
+                    end
+                    T_SLICE_DBLK:  sl_tmp <= sl_b && !in_tok[21];
                     T_SLICE_FIRST: begin
                         need_first <= 1'b1;
                         next_addr  <= in_tok[CAW-1:0];
+                        // A picture starts. A reference picture's vectors
+                        // go where the oldest kept ones were.
+                        if (in_tok[23:0] == 24'd0) begin
+                            pic_ref <= sl_ref;
+                            if (sl_ref) begin
+                                ms_cur <= ms_nxt;
+                                ms_nxt <= ms_nxt + 1'b1;
+                                for (k = 0; k < 16; k = k + 1)
+                                    if (ms_of[k] == ms_nxt) ms_ok[k] <= 1'b0;
+                            end
+                        end
                     end
                     T_MB_START: begin
                         mb_x <= in_tok[23:12];
@@ -726,7 +931,9 @@ module h264_mvpred #(
                             p_direct   <= 1'b1;
                             geo        <= GEO_MB;
                             p_step     <= 4'd0;
-                            state      <= S_PRED;
+                            tq         <= 2'd0;
+                            t_step     <= 4'd0;
+                            state      <= sl_tmp ? S_TDIR : S_PRED;
                         end
                     end
                     T_SUB_MB_TYPE: begin
@@ -744,7 +951,9 @@ module h264_mvpred #(
                                 p_direct <= 1'b1;
                                 geo      <= GEO_MB;
                                 p_step   <= 4'd0;
-                                state    <= S_PRED;
+                                tq       <= 2'd0;
+                                t_step   <= 4'd0;
+                                state    <= sl_tmp ? S_TDIR : S_PRED;
                             end
                         end else begin
                             sub_types <= {in_tok[13:12], in_tok[9:8],
@@ -765,16 +974,19 @@ module h264_mvpred #(
 
             // Six reads: above-left comes from the previous macroblock,
             // then entries 4x .. 4x+4 of the line buffer, each landing a
-            // cycle after its address. In a B slice, not before the
-            // slice's lists are known: the co-located picture's bits are
-            // read beside them.
-            S_LOAD: if (!(ld_ix == 3'd0 && sl_b && !map_valid)) begin
+            // cycle after its address. Not before the slice's lists are
+            // known: the co-located picture's bits and vectors are read
+            // beside them, and this macroblock's are written with the
+            // frame slots the lists name.
+            S_LOAD: if (!(ld_ix == 3'd0 && !map_valid)) begin
                 ld_ix    <= ld_ix + 3'd1;
                 if (ld_ix <= 3'd4) lb_raddr <= mb_x[LB_AW-3:0] * 4 + ld_ix;
                 if (ld_ix == 3'd0) begin
                     above0[0] <= prev_above3_0;
                     above1[0] <= prev_above3_1;
                     cz_ra     <= {col_frame, mb_addr};
+                    cmv_ra    <= {ms_of[col_frame], mb_addr};
+                    col_hit   <= ms_ok[col_frame];
                 end
                 if (ld_ix >= 3'd2) begin
                     above0[ld_ix - 3'd1] <= lb_q[MW-1:0];
@@ -859,6 +1071,41 @@ module h264_mvpred #(
                 end
             end
 
+            // Temporal direct: each direct 8x8 in turn.
+            S_TDIR: begin
+                t_step <= t_step + 4'd1;
+                case (t_step)
+                    4'd0: begin
+                        if (!sub_direct[tq]) t_step <= 4'd12;
+                        // refIdxCol < 0 (intra): refIdxL0 0, mvCol 0.
+                        t_ref0   <= t_used ? t_find : 4'd0;
+                        t_mx     <= t_used ? t_e[26:13] : 14'sd0;
+                        t_my     <= t_used ? t_e[12:0] : 13'sd0;
+                        dsf_ref  <= t_used ? t_find : 4'd0;
+                        if (sub_direct[tq] && !col_hit) col_miss <= 1'b1;
+                    end
+                    4'd1: begin
+                        t_dsf   <= dsf_data[10:0];
+                        t_plain <= dsf_data[12];
+                    end
+                    4'd3: d_mv0 <= t_plain ? {t_my16, t_mx16} : {t_py_r[23:8], t_px_r[23:8]};
+                    4'd4: d_mv1 <= t_plain ? 32'd0 : {d_mv0[31:16] - t_my16, d_mv0[15:0] - t_mx16};
+                    4'd12: begin
+                        t_step <= 4'd0;
+                        tq     <= tq + 2'd1;
+                        if (tq == 2'd3) begin
+                            p_direct <= 1'b0;
+                            state    <= S_PASS;
+                        end
+                    end
+                    default: ;
+                endcase
+                if (t_wr && sub_direct[tq]) begin
+                    if (t_wl) dec1[{tq[1], t_wb[1], tq[0], t_wb[0]}] <= 1'b1;
+                    else      dec0[{tq[1], t_wb[1], tq[0], t_wb[0]}] <= 1'b1;
+                end
+            end
+
             // The vectors of each list in turn, then the MB_CBP they were
             // held for.
             S_EMIT: begin
@@ -888,15 +1135,31 @@ module h264_mvpred #(
                     left1[cm_ix[1:0]] <= cur1_rd;
                 end
                 case (cm_ix)
-                    4'd0: cz_acc[1] <= cm_cz;       // block 12: 8x8 2
-                    4'd3: cz_acc[2] <= cm_cz;       // block 15: 8x8 3
-                    4'd4: cz_acc[0] <= cm_cz;       // block 3:  8x8 1
+                    4'd0: begin                     // block 12: 8x8 2
+                        cz_acc[1] <= cm_cz;
+                        ce_acc[CW +: CW] <= ce;
+                    end
+                    4'd3: begin                     // block 15: 8x8 3
+                        cz_acc[2] <= cm_cz;
+                        ce_acc[2 * CW +: CW] <= ce;
+                    end
+                    4'd4: begin                     // block 3:  8x8 1
+                        cz_acc[0] <= cm_cz;
+                        ce_acc[0 +: CW] <= ce;
+                    end
                     default: ;
                 endcase
                 if (cm_ix == 4'd8) begin
                     cz_we <= 1'b1;
                     cz_wa <= {frame_idx, mb_addr};
                     cz_wd <= {cz_acc, cm_cz};       // block 0:  8x8 0
+                    if (pic_ref) begin
+                        cmv_we <= 1'b1;
+                        cmv_wa <= {ms_cur, mb_addr};
+                        cmv_wd <= {ce_acc, ce};
+                        ms_of[frame_idx] <= ms_cur;
+                        ms_ok[frame_idx] <= 1'b1;
+                    end
                     prev_above3_0 <= above0[4];
                     prev_above3_1 <= above1[4];
                     state <= S_PASS;

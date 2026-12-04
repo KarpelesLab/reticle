@@ -39,7 +39,8 @@
 //   token, which stops the count; EOS_WAIT is that with room. A byte
 //   after `in_last` starts a new stream and ends the flush.
 //
-// `status` is `h264_dpb`'s, sticky.
+// `status` is `h264_dpb`'s, sticky, with `h264_mvpred`'s `col_miss` in
+// bit 7.
 module h264_dec #(
     // The widest picture, in macroblocks: 80 is 1280 samples.
     parameter integer MAX_W_MBS = 80,
@@ -105,11 +106,19 @@ module h264_dec #(
 
     // h264_dpb, behind h264_mvpred in the stream, tells it where direct
     // prediction's memory of each picture is: the slot of the picture
-    // being decoded and of the slice's RefPicList1[0].
+    // being decoded and of the slice's RefPicList1[0]; and for temporal
+    // direct prediction the slice's lists, by slot, and its
+    // DistScaleFactor on a read port of its own. h264_mvpred's
+    // `col_miss` comes back into `status[7]`.
     wire [3:0]  frame_idx;
     wire        map_valid;
     wire [3:0]  col_frame;
     wire        col_short;
+    wire [63:0] map_frames, map1_frames;
+    wire [15:0] map_used, map1_used;
+    wire [7:0]  dsf_addr;
+    wire [12:0] dsf_data;
+    wire        col_miss;
 
     // Two tokens of queue behind the parser: what it consumes each cycle
     // depends on whether its output slot is free, and that is a
@@ -125,7 +134,9 @@ module h264_dec #(
         .in_tok(s_tok), .in_valid(s_valid), .in_ready(s_ready),
         .out_tok(m_tok), .out_valid(m_valid), .out_ready(m_ready),
         .frame_idx(frame_idx), .map_valid(map_valid),
-        .col_frame(col_frame), .col_short(col_short)
+        .col_frame(col_frame), .col_short(col_short),
+        .map_frames(map_frames), .map_used(map_used), .map1_frames(map1_frames),
+        .dsf_addr(dsf_addr), .dsf_data(dsf_data), .col_miss(col_miss)
     );
 
     // -----------------------------------------------------------------
@@ -151,8 +162,6 @@ module h264_dec #(
     // The decoded picture buffer, and the fork behind it
     // -----------------------------------------------------------------
     wire        pic_done;
-    wire [63:0] map_frames, map1_frames;
-    wire [15:0] map_used, map1_used;
     wire        map_ready;
     wire [7:0]  iw_addr;
     wire [12:0] iw_data;
@@ -167,6 +176,7 @@ module h264_dec #(
         .map1_frames(map1_frames), .map1_used(map1_used), .map_valid(map_valid),
         .col_frame(col_frame), .col_short(col_short),
         .iw_addr(iw_addr), .iw_data(iw_data),
+        .dsf_addr(dsf_addr), .dsf_data(dsf_data), .col_miss(col_miss),
         .reorder_max(REORDER), .flush(flush),
         .disp_valid(disp_valid), .disp_ready(disp_ready),
         .disp_frame(disp_frame), .disp_poc(disp_poc),
@@ -212,5 +222,5 @@ module h264_dec #(
     // `map_valid` is up from a slice's SLICE_QP on, which is where
     // h264_inter waits for it, so its `map_ready` has nothing to say here;
     // and a reference index that names no picture is the stream's error.
-    wire unused = &{1'b0, map_ready, map_used, map1_used};
+    wire unused = &{1'b0, map_ready, map1_used};
 endmodule

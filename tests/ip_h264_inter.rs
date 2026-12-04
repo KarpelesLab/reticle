@@ -568,6 +568,11 @@ fn run_mvpred(
     let out_tok = port(sim, "out_tok");
     let out_valid = port(sim, "out_valid");
     let out_ready = port(sim, "out_ready");
+    // h264_mvpred waits for the slice's lists at each macroblock; these
+    // streams are P and I pictures, which read nothing of them back, so
+    // the lists are always there.
+    let map_valid = port(sim, "map_valid");
+    set(sim, map_valid, 1, 1);
     let mut out = Vec::new();
     let mut i = 0;
     let mut cycles = 0u64;
@@ -2588,7 +2593,8 @@ fn read_b_dump(text: &str) -> Vec<BMb> {
 }
 
 /// What `h264_dpb` tells `h264_mvpred` while a token is on its input:
-/// the picture's slot, and the slot of RefPicList1[0] of the slice.
+/// the picture's slot, and the slot of RefPicList1[0] of the slice, and
+/// which slice's lists are on its `map_*` wires.
 #[derive(Clone, Copy, Default)]
 struct Side {
     pic: usize,
@@ -2596,13 +2602,85 @@ struct Side {
     b: bool,
     temporal: bool,
     first_mb: bool,
+    slice: usize,
 }
 
-/// The token dump's `tok` words, each with what holds while it passes.
-fn read_b_tokens(text: &str) -> Vec<(u32, Side)> {
+/// A list entry of a model dump's `reflist` line: (picture, its order
+/// count, long-term).
+type ListEntry = Option<(usize, i64, bool)>;
+
+/// A slice's two lists, and the order count of its picture.
+#[derive(Clone, Default)]
+struct SliceLists {
+    poc: i64,
+    l: [Vec<ListEntry>; 2],
+}
+
+impl SliceLists {
+    /// The `map_frames` word of list `lx`: picture index modulo 16 as
+    /// the slot, as the bench's `frame_idx` gives it.
+    fn frames(&self, lx: usize) -> u64 {
+        let mut w = 0u64;
+        for (i, e) in self.l[lx].iter().enumerate().take(16) {
+            if let Some((pic, _, _)) = e {
+                w |= ((*pic % 16) as u64) << (4 * i);
+            }
+        }
+        w
+    }
+
+    fn used(&self) -> u64 {
+        let mut w = 0u64;
+        for (i, e) in self.l[0].iter().enumerate().take(16) {
+            if e.is_some() {
+                w |= 1 << i;
+            }
+        }
+        w
+    }
+
+    /// `h264_dpb`'s scale factor word for {refIdxL0, refIdxL1}, from
+    /// 8-197, 8-201 and 8-202 written out here.
+    fn dsf(&self, r0: usize, r1: usize) -> u64 {
+        let (Some(Some(p0)), Some(Some(p1))) = (self.l[0].get(r0), self.l[1].get(r1)) else {
+            return 1 << 12;
+        };
+        let long1 = u64::from(p1.2) << 11;
+        if p0.2 || p0.1 == p1.1 {
+            return 1 << 12 | long1;
+        }
+        let tb = (self.poc - p0.1).clamp(-128, 127);
+        let td = (p1.1 - p0.1).clamp(-128, 127);
+        let tx = (16384 + (td / 2).abs()) / td;
+        let dsf = ((tb * tx + 32) >> 6).clamp(-1024, 1023);
+        long1 | (dsf as u64 & 0x7FF)
+    }
+}
+
+fn list_entries(t: &[&str]) -> Vec<ListEntry> {
+    t.iter()
+        .map(|e| {
+            if *e == "-" {
+                return None;
+            }
+            let f: Vec<&str> = e.split(':').collect();
+            Some((
+                f[0].parse().expect("index"),
+                f[1].parse().expect("poc"),
+                f[2] == "L",
+            ))
+        })
+        .collect()
+}
+
+/// The token dump's `tok` words, each with what holds while it passes,
+/// and every slice's lists.
+fn read_b_tokens(text: &str) -> (Vec<(u32, Side)>, Vec<SliceLists>) {
     let mut out: Vec<(u32, Side)> = Vec::new();
+    let mut lists: Vec<SliceLists> = Vec::new();
     let mut side = Side::default();
     let mut pics = 0;
+    let mut poc = 0;
     let mut slice_start = 0;
     let mut first = false;
     for line in text.lines() {
@@ -2611,21 +2689,31 @@ fn read_b_tokens(text: &str) -> Vec<(u32, Side)> {
             Some(&"pic") => {
                 pics += 1;
                 side.pic = pics - 1;
+                poc = t[4].parse().expect("poc");
             }
             Some(&"slice") => {
                 side.b = t[3] == "1";
                 side.col = 0;
                 side.temporal = false;
+                side.slice = lists.len();
+                lists.push(SliceLists {
+                    poc,
+                    ..SliceLists::default()
+                });
                 slice_start = out.len();
                 first = true;
             }
-            Some(&"reflist") if t[1] == "l1" => {
-                side.col = t[2]
-                    .split(':')
-                    .next()
-                    .expect("a picture")
-                    .parse()
-                    .expect("index");
+            Some(&"reflist") => {
+                let lx = usize::from(t[1] == "l1");
+                lists.last_mut().expect("a slice").l[lx] = list_entries(&t[2..]);
+                if lx == 1 {
+                    side.col = t[2]
+                        .split(':')
+                        .next()
+                        .expect("a picture")
+                        .parse()
+                        .expect("index");
+                }
             }
             Some(&"tok") => {
                 let w = u32::from_str_radix(&t[1][..8], 16).expect("a hex token");
@@ -2647,17 +2735,18 @@ fn read_b_tokens(text: &str) -> Vec<(u32, Side)> {
             _ => {}
         }
     }
-    out
+    (out, lists)
 }
 
 /// A stream's tokens through `h264_mvpred` with what `h264_dpb` would
 /// supply beside them, held to the model's vectors of both lists.
 /// Returns (macroblocks compared, of them B, direct or skipped B ones,
-/// macroblocks of temporal-direct pictures left out).
-fn check_mvpred_b(sim: &mut CompiledSim<'_>, name: &str, rng: &mut Rng) -> [usize; 4] {
-    let Some(py) = python() else { return [0; 4] };
+/// of those in temporal-direct pictures, and of those one whose list 0
+/// reference is not RefPicList0[0]).
+fn check_mvpred_b(sim: &mut CompiledSim<'_>, name: &str, rng: &mut Rng) -> [usize; 5] {
+    let Some(py) = python() else { return [0; 5] };
     let (ttext, itext) = model_dump(py, name);
-    let input = read_b_tokens(&ttext);
+    let (input, lists) = read_b_tokens(&ttext);
     let want = read_b_dump(&itext);
     reset(sim);
     let in_tok = port(sim, "in_tok");
@@ -2670,6 +2759,12 @@ fn check_mvpred_b(sim: &mut CompiledSim<'_>, name: &str, rng: &mut Rng) -> [usiz
     let map_valid = port(sim, "map_valid");
     let col_frame = port(sim, "col_frame");
     let col_short = port(sim, "col_short");
+    let map_frames = port(sim, "map_frames");
+    let map1_frames = port(sim, "map1_frames");
+    let map_used = port(sim, "map_used");
+    let dsf_addr = port(sim, "dsf_addr");
+    let dsf_data = port(sim, "dsf_data");
+    let col_miss = port(sim, "col_miss");
     let mut got = Vec::new();
     let (mut i, mut cycles, mut idle) = (0usize, 0u64, 0);
     // Cycles the lists of the slice in front are still being made.
@@ -2688,6 +2783,12 @@ fn check_mvpred_b(sim: &mut CompiledSim<'_>, name: &str, rng: &mut Rng) -> [usiz
         set(sim, col_frame, 4, (s.col % 16) as u64);
         set(sim, col_short, 1, 1);
         set(sim, map_valid, 1, u64::from(late == 0));
+        let sl = &lists[s.slice];
+        set(sim, map_frames, 64, sl.frames(0));
+        set(sim, map1_frames, 64, sl.frames(1));
+        set(sim, map_used, 16, sl.used());
+        let a = get(sim, dsf_addr) as usize;
+        set(sim, dsf_data, 13, sl.dsf(a >> 4, a & 15));
         late = late.saturating_sub(1);
         let r = rng.chance(75);
         set(sim, out_ready, 1, u64::from(r));
@@ -2722,6 +2823,11 @@ fn check_mvpred_b(sim: &mut CompiledSim<'_>, name: &str, rng: &mut Rng) -> [usiz
     if let Some(diff) = first_difference(&rest, &pass) {
         panic!("{name}: h264_mvpred changed the stream: {diff}");
     }
+    assert_eq!(
+        get(sim, col_miss),
+        0,
+        "{name}: a co-located picture's vectors were not kept"
+    );
     // Which pictures are temporal-direct, by index.
     let temporal: std::collections::BTreeSet<usize> = input
         .iter()
@@ -2734,7 +2840,7 @@ fn check_mvpred_b(sim: &mut CompiledSim<'_>, name: &str, rng: &mut Rng) -> [usiz
     let mut half = [[0i64; 16]; 2];
     let mut kind = 0;
     let mut pic = usize::MAX;
-    let mut n = [0usize; 4];
+    let mut n = [0usize; 5];
     for &t in &got {
         let d = tok::data(t);
         match tok::tag(t) {
@@ -2767,9 +2873,11 @@ fn check_mvpred_b(sim: &mut CompiledSim<'_>, name: &str, rng: &mut Rng) -> [usiz
                         (pic, pos.0, pos.1),
                         "{name}: macroblock order"
                     );
-                    if temporal.contains(&pic) {
+                    if temporal.contains(&pic) && (kind == 10 || kind == 15) {
                         n[3] += 1;
-                        continue;
+                        if e[0].iter().any(|b| b.is_some_and(|v| v.0 != 0)) {
+                            n[4] += 1;
+                        }
                     }
                     for lx in 0..2 {
                         assert_eq!(
@@ -2828,7 +2936,7 @@ fn mvpred_matches_the_model_on_b_slices() {
     let d = design(&["h264_mvpred.v"], "h264_mvpred", &[]);
     let mut sim = compiled(&d);
     let mut rng = Rng(0xB0B0_D1EC);
-    let mut all = [0usize; 4];
+    let mut all = [0usize; 5];
     for name in [
         "b_cavlc_64x48",
         "b_cavlc_skip_64x48",
@@ -2837,19 +2945,23 @@ fn mvpred_matches_the_model_on_b_slices() {
         "b_spatial_64x48",
         "b_pyramid_64x48",
         "high_mix_128x96",
+        "b_temporal_64x48",
+        "b_temporal_cavlc_64x48",
+        "b_temporal_pyr_64x48",
+        "craft_b_temporal",
     ] {
         let n = check_mvpred_b(&mut sim, name, &mut rng);
         println!(
-            "{name}: {} inter macroblocks compared, {} of them B, {} direct or skipped; {} of \
-             temporal-direct pictures left out",
-            n[0], n[1], n[2], n[3]
+            "{name}: {} inter macroblocks compared, {} of them B, {} direct or skipped, {} of \
+             those temporal, {} of them with refIdxL0 above 0",
+            n[0], n[1], n[2], n[3], n[4]
         );
         for (a, b) in all.iter_mut().zip(n) {
             *a += b;
         }
     }
     assert!(
-        all[1] > 150 && all[2] > 30,
+        all[1] > 150 && all[2] > 30 && all[3] > 40 && all[4] > 0,
         "B macroblocks compared: {all:?}"
     );
 }

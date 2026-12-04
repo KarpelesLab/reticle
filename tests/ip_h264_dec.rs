@@ -1549,24 +1549,125 @@ fn fault_boundary_strength_not_across_lists() {
     );
 }
 
-/// What B slices still do wrong, said and not hidden: `craft_b_syntax`
-/// has two pictures with direct_spatial_mv_pred_flag 0, whose direct
-/// macroblocks need the co-located picture's vectors. `h264_mvpred`
-/// gives them the spatial vectors, `h264_dpb` raises `status[7]`, and
-/// the stream's frames are not all ffmpeg's.
+/// Temporal direct prediction (8.4.1.2.3) through the whole decoder, 4
+/// December 2026: `h264_mvpred` keeps the co-located vectors of the
+/// reference pictures decoded last and scales them by `h264_dpb`'s
+/// DistScaleFactor. Every frame against ffmpeg's, `status` 0.
 ///
-/// When temporal direct prediction is built this test must be rewritten
-/// to assert that the stream decodes, not deleted.
+/// `craft_b_syntax` has two pictures with direct_spatial_mv_pred_flag 0
+/// (its other B-slice syntax is the reason it was written; this test
+/// was `dec_flags_temporal_direct_it_does_not_decode` until temporal
+/// direct was built, and asserted that its frames differed with
+/// `status` 0x80). `b_temporal_cavlc_64x48` is libx264's temporal
+/// direct over three references, with direct blocks whose co-located
+/// reference is not RefPicList0[0], so that MapColToList0 is not the
+/// identity, and implicit weights; `b_temporal_pyr_64x48` a B pyramid
+/// whose reference B pictures are the co-located pictures of the B
+/// pictures beside them, with B_Skip runs; `craft_b_temporal`
+/// (`tools/h264_craft.py`) a co-located picture whose blocks are
+/// predicted from list 1 alone, so that mvCol is list 1's — which no
+/// libx264 stream here has: with that fault in, `b_temporal_pyr_64x48`
+/// and `b_pyramid_64x48` both still matched ffmpeg (tried).
+///
+/// Would catch, each tried by the `fault_temporal_*` tests after it:
+/// MapColToList0 taken as 0, mvL1 left zero, the rounding of the
+/// scaled vector, the co-located block's list 1 never used, and the
+/// vectors of one picture only kept. Would not catch: a long-term
+/// reference in either list (no stream here has one in a temporal B
+/// slice), direct_8x8_inference_flag 0 (refused with `status[7]`), or
+/// a co-located picture older than the two reference pictures decoded
+/// last, which `h264_mvpred` does not keep and flags.
 #[test]
-fn dec_flags_temporal_direct_it_does_not_decode() {
+fn dec_decodes_temporal_direct() {
     let design = design(&[], &[]);
-    let e = check_stream(&design, "craft_b_syntax", STEADY)
-        .err()
-        .expect("craft_b_syntax decodes: temporal direct is built, say so here");
-    println!("{e}");
-    assert!(
-        e.contains("differs") && e.contains("status 0x80"),
-        "craft_b_syntax: {e}"
+    for name in [
+        "craft_b_syntax",
+        "craft_b_temporal",
+        "b_temporal_cavlc_64x48",
+        "b_temporal_pyr_64x48",
+    ] {
+        match check_stream(&design, name, STEADY) {
+            Ok(d) => {
+                report(name, &d);
+                assert_eq!(d.status, 0, "{name}: status {:#04x}", d.status);
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// MapColToList0 as the identity's first entry: a direct block whose
+/// co-located block referred to another picture predicts from
+/// RefPicList0[0].
+#[test]
+fn fault_temporal_col_reference_as_index_0() {
+    fault(
+        "MapColToList0 taken as 0",
+        "b_temporal_cavlc_64x48",
+        (
+            "h264_mvpred.v",
+            "wire [3:0]  t_find = lowest16(t_hit);",
+            "wire [3:0]  t_find = 4'd0;",
+        ),
+    );
+}
+
+/// mvL1 = mvL0 - mvCol (8-196) left out: list 1's vector zero.
+#[test]
+fn fault_temporal_list_1_vector_zero() {
+    fault(
+        "mvL1 left zero",
+        "b_temporal_cavlc_64x48",
+        (
+            "h264_mvpred.v",
+            "4'd4: d_mv1 <= t_plain ? 32'd0 :",
+            "4'd4: d_mv1 <= 1'b1 ? 32'd0 :",
+        ),
+    );
+}
+
+/// (DistScaleFactor * mvCol + 128) >> 8 without its rounding term.
+#[test]
+fn fault_temporal_scaled_vector_unrounded() {
+    fault(
+        "the scaled vector unrounded",
+        "b_temporal_cavlc_64x48",
+        (
+            "h264_mvpred.v",
+            "wire signed [24:0] t_px_r = t_px + 25'sd128;",
+            "wire signed [24:0] t_px_r = t_px;",
+        ),
+    );
+}
+
+/// The co-located block's motion always from list 0, so that a block
+/// predicted from list 1 alone counts as intra.
+#[test]
+fn fault_temporal_col_block_list_0_alone() {
+    fault(
+        "the co-located block's list 1 ignored",
+        "craft_b_temporal",
+        (
+            "h264_mvpred.v",
+            "wire        ce_l1   = cur0_rd[37];",
+            "wire        ce_l1   = 1'b0;",
+        ),
+    );
+}
+
+/// One picture's vectors kept: every reference picture overwrites the
+/// last one's, and a B picture whose co-located picture is not the
+/// reference decoded last reads another picture's vectors.
+#[test]
+fn fault_temporal_one_picture_kept() {
+    fault(
+        "one picture's vectors kept",
+        "b_temporal_pyr_64x48",
+        (
+            "h264_mvpred.v",
+            "ms_nxt <= ms_nxt + 1'b1;",
+            "ms_nxt <= ms_nxt;",
+        ),
     );
 }
 

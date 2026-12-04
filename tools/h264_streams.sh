@@ -173,6 +173,11 @@ craft craft_b_syntax
 # first two entries exchanged; and one picture named by both lists in
 # neighbouring macroblocks. weighted_bipred_idc 0. Made with ffmpeg 9.0.1.
 craft craft_b_direct
+# The same with temporal direct prediction in its picture of order count
+# 4, whose co-located picture is the reference B picture predicted from
+# list 1 alone: mvCol from the co-located block's list 1. Made with
+# ffmpeg 8.1.2.
+craft craft_b_temporal
 craft craft_reorder
 
 # Main and High: CABAC, B slices, the 8x8 transform, scaling matrices and
@@ -203,6 +208,16 @@ enc b_cavlc_64x48     "$(rot 64x48)"   8 "keyint=60:qp=26:bframes=2:b-adapt=0:ca
 # of, over three references, with list modification. Made with ffmpeg 9.0.1.
 enc b_cavlc_skip_64x48 "testsrc2=s=64x48:r=30,rotate=a=0.02*n:c=gray" 8 \
     "keyint=60:qp=32:ref=3:direct=spatial:b-pyramid=none:bframes=2:b-adapt=0:cabac=0:partitions=all:weightb=1"
+# Temporal direct prediction with CAVLC, which h264_mvpred builds from the
+# co-located picture's vectors: three references, so that the co-located
+# block's reference is not always list 0's first entry (MapColToList0),
+# with libx264's implicit weights; and a B pyramid at a coarser QP, where
+# B_Skip runs are common and a reference B picture is the co-located
+# picture of the B pictures beside it. Made with ffmpeg 8.1.2.
+enc b_temporal_cavlc_64x48 "$(rot 64x48)" 8 \
+    "keyint=60:qp=26:bframes=2:b-adapt=0:b-pyramid=none:cabac=0:direct=temporal:partitions=all:ref=3"
+enc b_temporal_pyr_64x48 "testsrc2=s=64x48:r=30,rotate=a=0.02*n:c=gray" 10 \
+    "keyint=60:qp=32:bframes=3:b-adapt=0:b-pyramid=normal:cabac=0:direct=temporal:partitions=all:ref=3"
 enc weightp_64x48     "testsrc2=s=64x48:r=30,fade=t=in:st=0:d=0.3,rotate=a=0.03*n:c=gray" 8 \
     "keyint=60:qp=26:bframes=0:weightp=2"
 profile=high

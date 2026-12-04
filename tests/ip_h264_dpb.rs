@@ -1567,26 +1567,12 @@ fn run_dump(design: &Design, name: &str, text: &str, rng: &mut Rng) -> Seen {
             seen.out_of_order += 1;
         }
     }
-    // The only thing `h264_dpb` has to say of these streams: a B slice
-    // with temporal direct prediction passed (SLICE_DBLK[21] clear),
-    // which the stages behind do not decode.
-    let temporal = {
-        let mut b_slice = false;
-        let mut found = false;
-        for (t, _) in &toks {
-            match t >> 24 {
-                0x02 => b_slice = t >> 20 & 15 == 1,
-                0x04 if b_slice && t >> 21 & 1 == 0 => found = true,
-                _ => {}
-            }
-        }
-        found
-    };
-    assert_eq!(
-        b.get("status"),
-        if temporal { 0x80 } else { 0 },
-        "{name}: status"
-    );
+    // `h264_dpb` has nothing to say of these streams. It raised
+    // `status[7]` at a B slice with temporal direct prediction
+    // (SLICE_DBLK[21] clear) until `h264_mvpred` built that, 4 December
+    // 2026; what is left of `status[7]` is `h264_mvpred`'s `col_miss`,
+    // held low here, and direct_8x8_inference_flag 0, which no stream has.
+    assert_eq!(b.get("status"), 0, "{name}: status");
     seen
 }
 
@@ -1602,7 +1588,8 @@ fn run_dump(design: &Design, name: &str, text: &str, rng: &mut Rng) -> Seen {
 /// and 8-201 written out in this file from the order counts the model
 /// prints, and the implicit weight it stands for against the model's
 /// own; every picture displayed once, with its order count, in output
-/// order.
+/// order; and `status` 0 (until 4 December 2026, 0x80 for a stream with
+/// temporal direct prediction, which `h264_dpb` flagged then).
 ///
 /// Would catch: an initial list in the wrong order or started from the
 /// wrong side, list 1's exchange done when it should not be, list 1's

@@ -3,9 +3,9 @@
 Inter prediction for the H.264 decoder: the motion vectors of clause
 8.4.1 and the prediction samples of clause 8.4.2, for P slices, with
 explicit weighted prediction (8.4.2.3.2) — and, since 3 December 2026,
-for B slices: both lists' vectors with spatial direct prediction, and
-prediction from two pictures with the default, implicit or explicit
-weights. *B slices* below says what of that is checked against what.
+for B slices: both lists' vectors with spatial direct prediction (and
+temporal, since 4 December), and prediction from two pictures with the
+default, implicit or explicit weights. *B slices* below says what of that is checked against what.
 
 | module | what it is |
 |---|---|
@@ -96,12 +96,39 @@ from SDRAM*). A B macroblock's `MV` tokens are list 0's blocks, then list
   of `rtl/h264_mvpred.v` has the argument for why they are the right
   ones when used, and a macroblock of a B slice waits for the slice's
   lists.
-- **Not built**: temporal direct prediction (8.4.1.2.3), which needs the
-  co-located vectors themselves — a slice with
-  direct_spatial_mv_pred_flag 0 gets spatial vectors, which are wrong
-  for it, and `h264_dpb` raises `status[7]`; colZeroFlag per 4x4 block
-  (direct_8x8_inference_flag 0), flagged the same way; pictures of more
-  than 4 096 macroblocks, whose addresses wrap in that memory.
+- **Temporal direct prediction** (8.4.1.2.3; 4 December 2026), for the
+  same macroblocks of a slice with direct_spatial_mv_pred_flag 0, an
+  8x8 at a time, some twelve cycles each: refIdxL0 the lowest index of
+  list 0 naming the picture the co-located block refers to
+  (MapColToList0), 0 when that block is intra; refIdxL1 0; mvL0 =
+  (DistScaleFactor × mvCol + 128) >> 8 and mvL1 = mvL0 − mvCol, or
+  mvCol and 0 when RefPicList0[refIdxL0] is long-term or has
+  RefPicList1[0]'s order count. The factor is `h264_dpb`'s, its entry
+  {refIdxL0, 0} of the table it makes for implicit weights, on a second
+  read port (`dsf_addr`, `dsf_data`).
+- **The co-located vectors are kept for two pictures, not sixteen.**
+  Per 8x8, the corner block's vector and the *frame slot* of the
+  picture it refers to — a slot because the B slice reading it has
+  lists of its own — 32 bits, 128 a macroblock, written as a reference
+  picture's macroblocks are committed with the slots `map_frames` and
+  `map1_frames` give (so every macroblock, P and I too, now waits for
+  `map_valid`). At 1280x720 a picture of that is some sixteen RAMB36E1,
+  and sixteen slots of it would be four times the part's block RAM; so
+  it is kept for the 2^`MCB` reference pictures decoded last, `MCB` 1:
+  32 RAMB36E1 at `MAX_MBS` 4096 by the memory's size, *not measured by
+  synthesis* (see *Resources*). A temporal direct macroblock whose
+  co-located picture is older raises `col_miss`, which `h264_dec`
+  makes `status[7]`, and is predicted as if the co-located block were
+  intra. Two is enough for one or two B pictures between references and
+  for libx264's pyramid of three; a deeper pyramid needs `MCB` 2
+  (worked out in `rtl/h264_mvpred.v`'s header, not run).
+- **Not built**: colZeroFlag and the co-located block per 4x4 block
+  (direct_8x8_inference_flag 0), for which `h264_dpb` raises
+  `status[7]`; pictures of more than 4 096 macroblocks, whose addresses
+  wrap in both memories. *Until 4 December 2026 this list began with
+  temporal direct prediction: a slice with direct_spatial_mv_pred_flag
+  0 got spatial vectors, which are wrong for it, and `h264_dpb` raised
+  `status[7]`.*
 
 ## `h264_inter`
 
@@ -467,6 +494,32 @@ that build's region and placement: nothing in `h264_mvpred` was changed
 to move it, and the depth-9 path that paragraph names was not read
 because no endpoint is late.
 
+**`h264_mvpred` with temporal direct prediction** (4 December 2026),
+mapped (`--report`) behind `testdata/ip/h264_mvpred_fpga.v` before and
+after, both with this flow; the harness grew by the new ports, 166
+flip-flops of the difference:
+
+| `h264_mvpred` + harness | LUT6 | flip-flops | `CARRY4` | block RAM | `DSP48E1` | mapped depth |
+|---|---|---|---|---|---|---|
+| before | 3 926 | 1 786 | 58 | 9 `RAMB36E1`, 1 `RAMB18E1` | 0 | 9 |
+| with temporal direct | 4 969 | 2 268 | 67 | 41 `RAMB36E1`, 1 `RAMB18E1` | 2 | 9 |
+
+**1 043 lookup tables, some 316 flip-flops of the block's own, 32
+`RAMB36E1` and two `DSP48E1`.** The block RAM is the co-located vectors
+of two pictures at `MAX_MBS` 4 096 (2 x 4 096 x 128 bits), as worked out
+in *B slices*; the two DSP blocks are DistScaleFactor x mvCol, a
+register on each side. In the whole decoder that takes the block RAM
+from 37 to some 69 of the part's 135. Mapped depth is unchanged.
+**Not routed**: the routed build of this harness (`--timing-driven
+--bitstream`, seed 1, 9.0 ns asked) stops before placement with "`not`
+is not a netlist connection; synthesise the design to cells first",
+where the same command on the block as it was goes on to place. That is
+a fault of the flow (a `not` left uncellified on the way to the router's
+netlist), found here and not chased: neither the multiplications (made
+free-running, with no enable or reset) nor the one logical negation of
+the new code (written bitwise) was it. So whether temporal direct adds a
+late path is **not measured**; the mapped depth is the only figure.
+
 **With weighted prediction** (2 December 2026). The table above is the
 block before it, as it was measured when written. Measured again that
 day, with the flow as it then was, `h264_inter` alone before and after,
@@ -513,7 +566,7 @@ below means every output word equal, not a tolerance.
 |---|---|---|
 | `mvpred_matches_the_model_on_random_streams` | a model of 8.4.1 in the test file | the whole output token stream, token for token, over random P and I pictures 1..8 by 1..5 macroblocks, random slices, every partition and sub-partition shape, P_Skip, intra among inter, 1..4 references, vectors up to ±3000, under random gaps on both sides |
 | `mvpred_matches_the_model_dump` | the model agent's dump of a real stream | bit-exact: every vector and refIdx of a P_8x8 stream over two references, and every other token passed unchanged |
-| `mvpred_matches_the_model_on_b_slices` | the software model's vectors of both lists, the model run by the test | bit-exact over 700 inter macroblocks of seven streams with B slices, 420 of them B, 110 direct or skipped, under random gaps and with the lists arriving late: both lists' prediction, spatial direct with colZeroFlag, B_8x8 with direct sub-macroblocks, sub_mb_types 4 to 12. Seven one-line faults tried; six failed it as first written, and the seventh — colZeroFlag taken from the co-located block's list 0 alone — passed until `craft_b_direct` was added (3 December 2026), whose co-located picture is a B picture predicted from list 1; all seven fail now. The 72 macroblocks of temporal-direct pictures are counted and left out |
+| `mvpred_matches_the_model_on_b_slices` | the software model's vectors of both lists, the model run by the test | bit-exact over 1 084 inter macroblocks of eleven streams with B slices, 636 of them B, 189 direct or skipped, 56 of those temporal (9 with a refIdxL0 above 0, MapColToList0 not the identity), under random gaps and with the lists arriving late: both lists' prediction, spatial direct with colZeroFlag, temporal direct with the bench standing in for `h264_dpb`'s lists by slot and its scale factors (8-197, 8-201, 8-202 written out in the test), B_8x8 with direct sub-macroblocks, sub_mb_types 4 to 12. Seven one-line faults tried on the spatial side; six failed it as first written, and the seventh — colZeroFlag taken from the co-located block's list 0 alone — passed until `craft_b_direct` was added (3 December 2026), whose co-located picture is a B picture predicted from list 1; all seven fail now. *Until 4 December 2026 the macroblocks of temporal-direct pictures were counted and left out*; the faults tried on temporal direct are `tests/ip_h264_dec.rs`'s |
 | `mvpred_matches_large_dumps` (ignored) | the same, for 720p | bit-exact over 17 738 inter macroblocks of `pan720` and 5 797 of `zoom720hq` (5 P pictures each) |
 | `inter_matches_the_model_on_random_vectors` | a model of 8.4.2.2 in the test file | bit-exact prediction over random pictures, every partition shape, every fraction, vectors far outside the picture, a reference map that changes per picture, and an SDRAM with random latency and stalls; and the hardware's bursts and words equal to the fetch model's |
 | `inter_matches_the_model_dump` | the model agent's dump | bit-exact prediction for a real stream's P_8x8 macroblocks |
@@ -535,8 +588,9 @@ model agent's dumps are for: they come from a decoder written separately
 and checked against ffmpeg's decoded pictures.
 
 What none of this covers (*until 3 December 2026 this began "B slices,
-which are not implemented"*): temporal direct prediction; random B
-macroblocks — the two random tests draw P pictures only, so two lists
+which are not implemented"*, and until 4 December it went on with
+"temporal direct prediction"): a long-term picture in a temporal direct
+slice's lists, which no stream has; random B macroblocks — the two random tests draw P pictures only, so two lists
 are checked on what three streams happen to hold, and the merge over
 two lists by a random test of its own with the plain mean only; a B slice's or a
 weighted slice's *traffic*, since the fetch model merges by picture and
@@ -552,6 +606,8 @@ model of the contract's port; and the board. Reading back what
   (8.4.1.2), which needs the co-located picture's vectors.~~ Built on 3
   December 2026 but for **temporal direct prediction**, which is what
   needs those vectors; spatial direct needs one bit of them an 8x8.
+  Temporal direct was built on 4 December, for the two reference
+  pictures decoded last (*B slices*, above).
 - ~~**Weighted bi-prediction**, explicit (8.4.2.3.2 with two lists) and
   implicit (8.4.2.3.1): B slices'.~~ Built the same day; *B slices* above
   says which of the three ways of combining two predictions has met a

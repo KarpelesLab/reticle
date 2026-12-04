@@ -99,14 +99,20 @@
 //   The table is the passing slice's. A reader behind this block must
 //   have finished with a slice before it lets the next one's `SLICE_QP`
 //   be taken here: `h264_inter` drains at the `SLICE_HDR` in front of it.
+//   It has two read ports: `iw_*` for h264_inter's implicit weights and
+//   `dsf_*` for h264_mvpred's temporal direct vectors, which in front of
+//   this block reads only {refIdxL0, 0} while its macroblock waits, and
+//   is done with a slice before that slice's last token reaches here.
 //
 // What it does not do
 //   * Nothing here depends on how a B slice's direct vectors are made,
-//     but `h264_mvpred` makes the spatial ones only and keeps one
-//     colZeroFlag an 8x8: a B slice with direct_spatial_mv_pred_flag 0,
-//     or one of a sequence with direct_8x8_inference_flag 0, raises
+//     but `h264_mvpred` keeps the co-located motion an 8x8 only: a B
+//     slice of a sequence with direct_8x8_inference_flag 0 raises
 //     `status[7]` here, because nothing else says its direct macroblocks
-//     are wrong. (Until 3 December 2026 every B slice raised it.)
+//     are wrong; so does `col_miss`, h264_mvpred's word that a temporal
+//     direct macroblock's co-located vectors were not kept. (Until 3
+//     December 2026 every B slice raised it; until 4 December every one
+//     with direct_spatial_mv_pred_flag 0.)
 //   * Explicit weighted prediction is `h264_inter`'s, and it does it now
 //     (8.4.2.3.2, P slices). Until it did, a P slice whose PPS sets
 //     weighted_pred_flag raised `status[7]` here, because nothing else
@@ -127,8 +133,9 @@
 //   [2] an RPLM or MMCO named a picture    [6] a picture was output early,
 //       that is not a reference                to free a slot
 //   [3] no slot can ever be freed          [7] a B slice whose direct
-//                                              prediction is not built: the
-//                                              picture is not decoded right
+//                                              prediction is not built, or
+//                                              `col_miss`: the picture is
+//                                              not decoded right
 module h264_dpb #(
     // Frame slots this decoder may use, 3 to 16.
     parameter integer NSLOT = 16
@@ -166,9 +173,17 @@ module h264_dpb #(
     output wire [3:0]  col_frame,
     output wire        col_short,
 
-    // The scale factors of the passing B slice, by {refIdxL0, refIdxL1}.
+    // The scale factors of the passing B slice, by {refIdxL0, refIdxL1}:
+    // a read port for h264_inter's implicit weights and one for
+    // h264_mvpred's temporal direct vectors.
     input  wire [7:0]  iw_addr,
     output wire [12:0] iw_data,
+    input  wire [7:0]  dsf_addr,
+    output wire [12:0] dsf_data,
+
+    // From h264_mvpred: a temporal direct macroblock whose co-located
+    // vectors were not kept (status[7]).
+    input  wire        col_miss,
 
     // Output order.
     input  wire [4:0]  reorder_max,
@@ -538,7 +553,8 @@ module h264_dpb #(
     // The scale factors (8.4.1.2.3, 8.4.2.3.1)
     // -----------------------------------------------------------------
     reg [12:0] dsf_tab [0:255];
-    assign iw_data = dsf_tab[iw_addr];
+    assign iw_data  = dsf_tab[iw_addr];
+    assign dsf_data = dsf_tab[dsf_addr];
     reg [3:0]  di, dj;              // refIdxL0, refIdxL1
     reg signed [31:0] d_p0;         // PicOrderCnt of list 0's picture
     reg        d_l0, d_l1;          // each is long-term
@@ -660,6 +676,7 @@ module h264_dpb #(
         end else begin
             if (pic_done) done_seen <= 1'b1;
             if (rel_valid) held[rel_frame] <= 1'b0;
+            if (col_miss) status[7] <= 1'b1;
 
             case (st)
             // ---------------------------------------------------------
@@ -750,8 +767,9 @@ module h264_dpb #(
                             mm_n <= mm_n + 6'd1;
                         end
                     end
-                    // ...and one with temporal direct prediction.
-                    T_SLICE_DBLK: if (sl_b && !data[21]) status[7] <= 1'b1;
+                    // (A B slice with temporal direct prediction raised
+                    // it here too until h264_mvpred built that, 4
+                    // December 2026; h264_mvpred says when it cannot.)
                     T_SLICE_QP: begin
                         if (sl_b) begin
                             di <= 4'd0;

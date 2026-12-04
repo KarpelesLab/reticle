@@ -1110,7 +1110,7 @@ def b_syntax_stream():
     return bytes(out)
 
 
-def b_direct_stream():
+def b_direct_stream(temporal=False):
     """What the B streams of the corpus leave unseparated, over I_PCM
     references, with weighted_bipred_idc 0 (the plain mean):
 
@@ -1130,7 +1130,14 @@ def b_direct_stream():
         would move samples.
 
     Decoding order, by picture order count: 0 (IDR), 16 (P), 8 (B, a
-    reference), 4 (B), 20 (B). No macroblock has a residual."""
+    reference), 4 (B), 20 (B). No macroblock has a residual.
+
+    With `temporal` (`craft_b_temporal`) the picture of order count 4 has
+    temporal direct prediction instead, over three entries of list 0, so
+    that its direct blocks take their vectors from the reference B
+    picture's: where that one's block is from list 1 alone, mvCol and the
+    picture it refers to are list 1's (8.4.1.2.1). The stream is
+    otherwise the same, and `craft_b_direct`'s bytes do not change."""
     w, h = 4, 3
     log2_fn, log2_poc = 4, 6
     out = bytearray()
@@ -1215,7 +1222,7 @@ def b_direct_stream():
         b.trailing()
         return nal(3, 5 if idx == 0 else 1, b)
 
-    def b_picture(poc, frame_num, ref_idc, n_l0, qp_delta, mbs):
+    def b_picture(poc, frame_num, ref_idc, n_l0, qp_delta, mbs, spatial=True):
         """mbs: per macroblock "skip", "direct", or (mb_type, ref_idx_l0,
         [mvd of each list the type uses])."""
         b = BitWriter()
@@ -1224,7 +1231,7 @@ def b_direct_stream():
         b.ue(0)                         # pic_parameter_set_id
         b.u(log2_fn, frame_num)
         b.u(log2_poc, poc)              # pic_order_cnt_lsb
-        b.u(1, 1)                       # direct_spatial_mv_pred_flag
+        b.u(1, 1 if spatial else 0)     # direct_spatial_mv_pred_flag
         if n_l0 == 1:
             b.u(1, 0)                   # num_ref_idx_active_override_flag
         else:
@@ -1284,7 +1291,10 @@ def b_direct_stream():
             mbs.append((3, 0, [large(), large()]))
         else:
             mbs.append("direct" if i % 2 else "skip")
-    out += b_picture(4, 3, 0, 1, 0, mbs)
+    if temporal:
+        out += b_picture(4, 3, 0, 3, 0, mbs, spatial=False)
+    else:
+        out += b_picture(4, 3, 0, 1, 0, mbs)
     # Order count 20, after every reference: list 0 is 16, 8 and list 1,
     # exchanged, 8. Macroblocks from order count 8 through list 0 and
     # through list 1 in a checkerboard, all with the vector the first one
@@ -1302,6 +1312,7 @@ def b_direct_stream():
 
 STREAMS = {
     "craft_b_direct": b_direct_stream,
+    "craft_b_temporal": lambda: b_direct_stream(temporal=True),
     "craft_b_syntax": b_syntax_stream,
     "craft_scl": scl_stream,
     "craft_scl_far": scl_far_stream,
