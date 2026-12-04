@@ -1262,9 +1262,13 @@ outputs' changes.
   description.** A misreading shared by the loader and by the test's
   main processor passes. What would measure it is a sound driver
   somebody else wrote, or blargg's ROMs, and neither has been run.
-- Twelve deliberate faults, three in the loader's source and nine in
+- Thirteen deliberate faults, three in the loader's source and ten in
   the RTL — four of those in how the DSP shares the RAM and the
-  registers — each fail the check they should. One did not at first: a loader
+  registers, and a fifth, added with the echo on 2 December, in where
+  the echo's write lands — each fail the check they should. (This
+  sentence said twelve and nine until 4 December; it was written before
+  the echo's fault and not updated with it. `tests/ip_snes_apu.rs`
+  counts thirteen.) One did not at first: a loader
   that does not wait for a block's first index passed, because the
   test's main processor wrote its next byte in the clock after it was
   answered and the loader never saw the stale value. The test now also
