@@ -528,13 +528,61 @@ as first built, this paragraph said the console did not fit.)
 
 ## Timing
 
-**The console with the RDP's first two stages meets its clock, on two
-seeds of two: 14.57 ns and 14.74 ns of 16.** That is the console of
+**The console with the RDP's stages up to D — its first five: texture,
+2-cycle mode, image read and the blender, before the Z-buffer and
+dither — meets its clock on the one seed that finished: 14.96 ns of
+16** (measured 2026-12-04). That is the console of the size table's
+last row, 38 811 LUT6 alone and 38 820 behind the harness, with the
+PI's held write and measured DMA rules. By the command further down
+with the RDP's sources added, without `--param CACHE=0`, `--region` or
+`--max-pips`, at `--place-effort 1` and `--place-seed 2`, on `master`'s
+flow as of commit `f2aaab8d`; it loaded 23,5 to 147,208 by itself, 43
+minutes on a machine running other builds, 5.6 GB at most:
+
+| seed | routed estimate | signals routed | bits set, unexplained | arcs |
+|---|---|---|---|---|
+| 1 | not measured: killed twice, by the machine's memory limit while routing and by a signal from outside | | | |
+| 2 | **14.96 ns** | 61 785 of 61 785 | 2 583 327, 0 | exactly the router's and the block RAM ties |
+
+Placed: 39 798 of the region's 54 248 lookup-table sites (73%), 11 513
+flip-flops, 1 677 CARRY4 sites, 39 DSP48E1, 7 RAMB36 and 31 RAMB18.
+Every lookup table and flip-flop route-through decodes to exactly what
+was placed and routed, and every global clock pin arrived on the clock
+network.
+
+No endpoint is late, and none is over 15 ns. **The latest group is the
+processor's own, and it is no longer the FPU's `mag`: it is the enables
+of its architectural registers** — `wired_late` at 14.96 ns, then `pc`,
+`npc`, `state`, `random` and TLB entry 31's `vpn2`, `mask` and `asid`
+between 14.68 and 14.82. Every one of those is an enable driven by
+`step` (`retire | take_exc | f_nmi` in `vr4300.v`), which reaches 136
+flip-flops' `CE` directly. The path into `step` was not traced: the
+flow lists paths only for late endpoints, and none is. **The margin is
+thinner than the latest figure says**: 214 endpoints are over 14.5 ns,
+1 458 over 14 and 2 770 over 13 — on the console with the RDP's first
+two stages 23 were over 13 on seed 1 and 2 on seed 2, and nothing but
+the FPU's two over 14. All but 170 of the 2 770 are the processor's.
+By block, latest first: the processor 14.96, the AI 14.17 (`busy`'s
+enable), the SI 14.12 (its RAM's write data), `sdram_burst` 13.80, the
+PI 13.58, the RDP 13.55 (`pipe_busy`'s enable), the MI 13.36, the RSP
+13.17, the VI 12.52, `n64_rdram` 12.51, the cartridge 10.13; of the
+170 endpoints over 13 ns that are not the processor's, 116 are the
+AI's. **The RDP is not the limit**: its three new stages, about 5 000
+lookup tables, put none of its endpoints in the latest 2 179. What grew
+is the die the rest is spread over: against seed 2 of the console with
+the RDP's first two stages, the processor's latest is 0.22 ns later,
+the RSP's 0.17, and the small blocks' 0.8 (the VI) to 2.9 (the PI).
+One seed is one sample of that.
+
+**With the RDP's first two stages: 14.57 ns and 14.74 ns of 16, on two
+seeds of two** (measured before the RDP's third stage, and before the
+PI's held write). That is the console of
 33 517 LUT6: with RDRAM's ninth bits stored, MI's repeat mode, the
 processor answered in SP memory during a DMA, and the VI's row length
 worked out over three clocks, and without the RDP's third, fourth and
-fifth stages: the console as the table above has it has not been
-placed and routed. By the flow as it is on `master`, which grows and
+fifth stages. (This said the console as the table above has it had
+not been placed and routed; the paragraph before this one is it.) By
+the flow as it was on `master`, which grows and
 legalises its
 own region (it loaded 24,26 to 147,206 by itself); the command further
 down with the RDP's sources added, without `--param CACHE=0`,
