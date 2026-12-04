@@ -465,9 +465,9 @@ pin — from this directory (the files are the twenty-two
 
 | | used | of the XC7A100T |
 |---|---|---|
-| LUT6 | 38 811 | 63 400 (61%) |
-| flip-flops | 11 276 | 126 800 |
-| CARRY4 | 1 671 | |
+| LUT6 | 39 589 | 63 400 (62%) |
+| flip-flops | 11 718 | 126 800 |
+| CARRY4 | 1 771 | |
 | DSP48E1 | 39 | 240 |
 | block RAM | 7 RAMB36E1 and 31 RAMB18E1 | 135 RAMB36 |
 
@@ -486,6 +486,7 @@ is built, the defaults. How it got there, each measured when that block went in:
 | and its fourth, texture in 1-cycle mode (measured 2026-12-04) | 37 152 | 10 549 |
 | and its fifth, 2-cycle mode, image read and the blender (measured 2026-12-04) | 38 433 | 11 143 |
 | with RDRAM's ninth bits stored, the processor answered in SP memory during a DMA, MI's repeat mode, the VI's row length over three clocks, and the PI's held write and measured DMA rules (2026-12-04; 38 793 and 11 275 with the hold at 128 clocks) | 38 811 | 11 276 |
+| and `n64_rdp`'s sixth stage, the Z-buffer and dither (measured 2026-12-04, 1 771 CARRY4, the DSP48E1 and block RAM unchanged) | 39 589 | 11 718 |
 
 The last row's changes were first measured on the RDP's first two
 stages, on top of the 33 253 row: the ninth bits and the answer in SP
@@ -528,11 +529,47 @@ as first built, this paragraph said the console did not fit.)
 
 ## Timing
 
+**The console as it is — the RDP with its Z-buffer and dither — meets
+its clock on two seeds of two: 13.64 ns and 13.57 ns of 16**
+(measured 2026-12-04). That is the console of the size table's last
+row, 39 589 LUT6 alone and 39 605 behind the harness. By the command
+further down with the RDP's sources added, without `--param CACHE=0`,
+`--region` or `--max-pips`, at `--place-effort 1`, on `master`'s flow
+as of commit `387b1cab`, 47 and 30 minutes on a machine running other
+builds (the peak memory was not measured; the runs before it were
+5.6 GB at most). **The flow loaded the whole die by itself**: the
+design wants 55 224 lookup-table sites with room to route, the box it
+grew first, 23,5 to 147,208, has 54 248, and so it went on to 0,0 to
+147,208:
+
+| seed | routed estimate | signals routed | bits set, unexplained | arcs |
+|---|---|---|---|---|
+| 1 | **13.64 ns** | 63 604 of 63 604 | 2 614 395, 0 | exactly the router's and the block RAM ties |
+| 2 | **13.57 ns** | 63 604 of 63 604 | 2 630 631, 0 | the same |
+
+Placed: 40 618 of the die's 63 400 lookup-table sites (64%), 11 959
+flip-flops, 1 777 CARRY4 sites, 39 DSP48E1, 7 RAMB36 and 31 RAMB18;
+every lookup table and route-through decodes to what was placed and
+routed, and every clock pin arrived on the clock network.
+
+No endpoint is late, and only one on each seed is over 13.5 ns. **The
+latest is the FPU's `mag` again** (bit 52 at 13.64, bit 53 at 13.57),
+as with the RDP's first two stages; **then the AI's**, the enables of
+its `rem`, `cur` and `busy` at 13.35 to 13.49. 68 endpoints are over
+13 ns on seed 1 and 107 on seed 2. By block, latest first on seed 1
+and seed 2: the processor 13.64 and 13.57, the AI 13.49 and 13.47, the
+RSP 13.25 and 13.19, the RDP 13.15 and 13.19 (an S or T multiplier's
+input and the pixel pipeline's red), `sdram_burst` 13.05 and 13.08,
+the SI 12.90 and 13.44, the PI 12.63 and 12.53, the MI 12.57 and
+12.83, the VI 11.65 and 11.77, `n64_rdram` 11.59 and 11.73. The RDP
+alone is 11.63 ns by its own README; here it is 1.5 ns later, and still
+not the limit.
+
 **The console with the RDP's stages up to D — its first five: texture,
 2-cycle mode, image read and the blender, before the Z-buffer and
-dither — meets its clock on the one seed that finished: 14.96 ns of
+dither — met its clock on the one seed that finished: 14.96 ns of
 16** (measured 2026-12-04). That is the console of the size table's
-last row, 38 811 LUT6 alone and 38 820 behind the harness, with the
+row before last, 38 811 LUT6 alone and 38 820 behind the harness, with the
 PI's held write and measured DMA rules. By the command further down
 with the RDP's sources added, without `--param CACHE=0`, `--region` or
 `--max-pips`, at `--place-effort 1` and `--place-seed 2`, on `master`'s
