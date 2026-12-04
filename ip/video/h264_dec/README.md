@@ -832,7 +832,31 @@ matching ffmpeg): neither added a cycle; both are the figures measured
 before them. What both
 columns share and neither covers is what the paragraph above lists —
 refresh and the display's share of the memory, CABAC at its worst
-bit rate, bi-prediction's fetches. The timing column is the flow's
+bit rate, bi-prediction's fetches.
+
+**Measured again with temporal direct and CABAC B slices in** (4
+December 2026, `4525b908` and after), because `h264_mvpred` now makes
+every macroblock wait for `map_valid`, P and I slices too, where only a
+B slice's did: the same test, the same memory model — `tall_32x1280`
+**201 571 cycles for 320 macroblocks (629)**, `wide_720x32` **172 368
+for 270 (638)**, the same cycle for cycle as before. And one B stream
+each way, `dec_decodes_b_slices` with the sources of `f2aaab8d` and of
+this branch: `b_cavlc_64x48` 104 233 cycles for 96 macroblocks (1 085,
+a picture of 12 macroblocks pays its overheads twelve times over) both
+times, `b_cavlc_skip_64x48` 96 991 both times. **The wait costs no
+cycle**, and why: `h264_dpb` raises `map_valid` for an I or P slice as
+it takes the slice's `SLICE_QP`, with nothing to compute; `SLICE_DBLK`
+and the first `MB_START` are behind that token, so by the cycle
+`h264_mvpred` looks (the one after it takes `MB_START`) the flag is
+already up, and it stays up until the next slice's `SLICE_HDR`. A B
+slice waited before and waits the same. Temporal direct itself adds
+some twelve cycles an 8x8 to a direct macroblock of a temporal slice
+(`ip/video/h264_inter/README.md`, *B slices*); no full-size temporal
+stream was run, and the libx264 temporal streams of the corpus are
+64x48 (`b_temporal_cavlc_64x48`: 108 082 cycles for 96 macroblocks,
+1 125, with no figure before it to compare, since it did not decode).
+
+The timing column is the flow's
 estimate asked for 9.0 ns; a build asked for 12 or 13.33 would stop
 improving sooner (the flow stops once it meets its period) and would be
 another build, and none was made. None of this has run on a part or

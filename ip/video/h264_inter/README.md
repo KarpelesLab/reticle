@@ -515,7 +515,18 @@ from 37 to some 69 of the part's 135. Mapped depth is unchanged.
 is not a netlist connection; synthesise the design to cells first",
 where the same command on the block as it was goes on to place. That is
 a fault of the flow (a `not` left uncellified on the way to the router's
-netlist), found here and not chased: neither the multiplications (made
+netlist), found here and not chased. It reproduces with
+
+```sh
+reticle fpga testdata/ip/h264_mvpred_fpga.v ip/video/h264_inter/rtl/h264_mvpred.v \
+    --top h264_mvpred_fpga --device xc7a100t-fgg484 --speed-grade 2 --timing-driven \
+    --constraints testdata/ip/h264_dec_fpga_9ns.xdc --place-seed 1 --place-rounds best \
+    --output-dir /tmp/mv --bitstream /tmp/mv/mv.bit
+```
+
+on `4525b908` (it fails within a few minutes, before placement); with
+`h264_mvpred.v` and the harness of `f2aaab8d` the same command goes on
+to place. neither the multiplications (made
 free-running, with no enable or reset) nor the one logical negation of
 the new code (written bitwise) was it. So whether temporal direct adds a
 late path is **not measured**; the mapped depth is the only figure.
