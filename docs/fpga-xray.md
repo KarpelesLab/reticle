@@ -6790,6 +6790,19 @@ would not catch the table's case, which no case of it builds, nor a closer
 other than this one; the class (a wire closed after placement that a
 placed cell needs) has no check of its own.
 
+*The table's case has a test since* (4 December 2026):
+`an_unread_carry_lanes_bypass_stays_open_for_a_table_output_its_flip_flop_mux_cannot_select`,
+the same `CARRY4` with a `LUT6_2` on `CLUT` and one flip-flop of lane `C`
+reading one of its outputs. `CFF` from `O6` and `C5FF` from `O5` may lose
+`CX`; `CFF` from `O5` and `C5FF` from `O6` keep it. **Checked against the
+old rule** (the test run on a copy of `ce4bb5df^`, not committed): it
+closes `CX` in all four and the test fails, on `CFF` from `O5` and, with
+the cases reordered, on `C5FF` from `O6`. "`<L>FFMUX.O5` is not" offered
+is this flow's graph and not the database: prjxray has `CFFMUX.O5`, and
+`xray::sites` leaves it out on purpose. Were it added, the test's second
+case would fail, rightly, and need changing. The class still has no check
+of its own.
+
 *Run:* that build, the README's command with `--place-seed 2`, on the
 sources of `wip/h264-timing` at `c38846d1` and a binary of this branch
 before and after the change (both with the temporary print, which acts
@@ -6800,7 +6813,8 @@ above word for word. After: **40 339 of 40 339**, routed estimate
 8.76 ns of 9.0; 1 526 163 set bits decoded with none unexplained, no
 tile without a segbits file and no frame with a wrong ECC, and the arcs
 they select exactly the router's and the block RAM ties'. Seeds 1 and 3
-were not built again, nor anything given to Vivado.
+were not built again, nor anything given to Vivado. *Seeds 1 and 3 were
+built since; see below. Nothing has been given to Vivado.*
 
 **This can change a bitstream**, and only under the fitted model: where a
 flip-flop of an unread lane reads another lane's sum or such a table
@@ -6809,6 +6823,34 @@ rule closed it, the build routed only if a way through the lane's table
 was open for that flip-flop, so a build that routed can change only
 there; none of the small designs below was checked for one. The Vivado export already wrote such a lane's generate as
 the signal on the bypass (`unread_bypasses`).
+
+*Checked since* (4 December 2026): no bitstream of these five changed. Each
+was built twice from the same sources and options: once with a binary of
+`ce4bb5df^` and once with one of `master` at `f2aaab8d`. No `src/` file
+differs between the two but `bram.rs`. Every pair is byte for byte the same.
+In each build every signal with a reader routed, every set bit decoded with
+none unexplained, no tile lacked a segbits file, no frame had a wrong ECC,
+and the arcs were exactly the router's and the block RAM ties':
+
+| design | lanes nothing reads | routed | set bits | bitstream, both |
+|---|---|---|---|---|
+| `blink` (Basys 3, the command under "Getting the database") | no `CARRY4` | 86 of 86 | 3 616 | `99b8af11…` |
+| a 24-bit counter on `h264_dec_fpga.xdc`'s four pins, grade 2, `--timing-driven` | 0 of 6 `CARRY4` | 83 of 83 | 1 684 | `a4c2d4f3…` |
+| `h264_dpb`, `ip/video/h264_dec/README.md`'s command | 105 (253 `CARRY4`) | 7 000 of 7 000, 7.93 ns of 10 | 248 556 | `5a1dffa3…` |
+| `h264_recon`, `--place-seed 1`, the command under *Timing* in its README | 546 (1 499 `CARRY4`) | 40 339 of 40 339, 8.64 ns of 9 | 1 534 415 | `5c80c942…` |
+| the same, `--place-seed 3` | 546 | 40 339 of 40 339, 8.97 ns of 9 | 1 547 949 | `c86e766c…` |
+
+The two seeds' figures are those `ip/video/h264_recon/README.md` gives,
+and so are their bit counts. Blink and the counter could not have changed:
+the pass has no lane to act on in either. The counter is not the one the
+tables above measured, which is not committed. It is a reconstruction:
+`count <= count + 1` on 24 bits with an enable and a reset, `count[23]`
+registered out, on the same pins. `h264_dpb` and `h264_recon` each have
+hundreds of unread lanes and write the same bits. So none had a flip-flop
+whose way in the old rule closed, or none whose route the router then
+changed. Which of the two was not looked at: the closed sets were not
+printed. The builds of `h264_recon` took 34 to 39 minutes each, two at a
+time, on a machine at a load average of 20 to 48.
 
 ### A second route only where it can matter (2026-12-03)
 
