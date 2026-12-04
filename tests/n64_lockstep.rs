@@ -19,16 +19,21 @@
 //! is recorded as a *patch***, with the instruction and, for a load,
 //! the address it read. Nothing else is forgiven: a different address,
 //! a different register, a trap on one side only, ends the run as a
-//! divergence. A patch could hide a load that returned wrong data, so
-//! the test with a program of its own asserts that every patch is a
-//! read of a status register it names, and the ROM's run prints them
-//! all.
+//! divergence. A patch could hide a load that returned wrong data —
+//! and did: a run of n64-systemtest whose every event agreed hid 41 of
+//! the ROM's own failures this way, two faults of `n64_pi` (`docs/n64.md`,
+//! section 7). So **a patch is time only if it reads time**: `mfc0` of
+//! Count or Random, or a load through an unmapped segment from one of
+//! the status registers [`TIMED`] lists. Every test fails on any other
+//! patch, an instruction the check could not read included, and the
+//! ROM's run also fails on any test the ROM reports failed in the RTL's
+//! text, which is a witness no patch can hide.
 //!
 //! | Test | What it proves |
 //! |------|----------------|
-//! | `a_small_program_runs_the_same_on_both`, and `…_without_caches` | a program of arithmetic, loads and stores of every size, a multiply and a divide, six stores made runs by MI's repeat mode through the uncached segment, an exception and its return, halfwords and bytes off the cartridge from each half of a word, a doubleword stored to the RSP's memory, a PI DMA and text through IS-Viewer: every event equal but for patched reads of PI_STATUS; then every word of RDRAM and the text |
+//! | `a_small_program_runs_the_same_on_both`, and `…_without_caches` | that the check can fail: the same trace with one load made wrong by a bit is a patch that is not time, at that load. And a program of arithmetic, loads and stores of every size, a multiply and a divide, six stores made runs by MI's repeat mode through the uncached segment, an exception and its return, halfwords and bytes off the cartridge from each half of a word, a doubleword stored to the RSP's memory, a PI DMA and text through IS-Viewer: every event equal but for patched reads of PI_STATUS; then every word of RDRAM and the text |
 //! | `the_boot_stub_leaves_what_the_executor_starts_from` | both boot paths: the general registers the stub leaves against the executor's after `boot_direct` and `boot_ipl3`, and for the second the 4 KiB of DMEM and the PIF RAM's seed |
-//! | `n64_systemtest_boots_in_lockstep` (`#[ignore]`) | the fetched ROM's own boot code, from `A400_0040`, on both, for as many clocks as it is given; prints how far it got, every patch, and the first divergence if there is one |
+//! | `n64_systemtest_boots_in_lockstep` (`#[ignore]`) | the fetched ROM's own boot code and then its tests, from `A400_0040`, on both, for as many clocks as it is given: no divergence, no patch that is not time (the run stops at the first), and no test the ROM reports failed on the RTL; prints how far it got and every patch with its two values |
 //!
 //! **What these would not catch.** Anything the programs do not do;
 //! anything both machines get wrong, and for the processor that is a
@@ -126,23 +131,88 @@ struct Outcome {
     divergence: Option<String>,
 }
 
-/// Steps the executor once for each RTL event and compares.
-fn lockstep(m: &mut Machine, rtl: &[Step]) -> Outcome {
-    let mut out = Outcome {
-        agreed: 0,
-        patches: BTreeMap::new(),
-        first: BTreeMap::new(),
-        divergence: None,
-    };
+impl Outcome {
+    fn new() -> Outcome {
+        Outcome {
+            agreed: 0,
+            patches: BTreeMap::new(),
+            first: BTreeMap::new(),
+            divergence: None,
+        }
+    }
+
+    /// The patches that are not time, with their first two values.
+    fn untimely(&self) -> Vec<(Patch, u64, (u64, u64))> {
+        self.patches
+            .iter()
+            .filter(|(p, _)| !p.is_time())
+            .map(|(p, n)| (*p, *n, self.first[p]))
+            .collect()
+    }
+}
+
+/// Registers whose value is how long something took, by physical
+/// address: a status bit polled while a transfer or a command runs, a
+/// counter of lines or of words left. Two machines that agree on every
+/// value of the program read different ones here only because their
+/// clocks differ. Nothing else on the bus is such a register.
+const TIMED: &[(u32, &str)] = &[
+    (0x0404_0010, "SP_STATUS"),
+    (0x0404_0014, "SP_DMA_FULL"),
+    (0x0404_0018, "SP_DMA_BUSY"),
+    (0x0410_0008, "DPC_CURRENT"),
+    (0x0410_000C, "DPC_STATUS"),
+    (0x0410_0010, "DPC_CLOCK"),
+    (0x0410_0014, "DPC_BUFBUSY"),
+    (0x0410_0018, "DPC_PIPEBUSY"),
+    (0x0430_0008, "MI_INTR"),
+    (0x0440_0010, "VI_V_CURRENT"),
+    (0x0450_0004, "AI_LENGTH"),
+    (0x0450_000C, "AI_STATUS"),
+    (0x0460_0010, "PI_STATUS"),
+    (0x0480_0018, "SI_STATUS"),
+];
+
+impl Patch {
+    /// Whether this patch is a reading of time: `mfc0` of Count or
+    /// Random, which count steps on the executor and clocks on the RTL,
+    /// or a load from one of [`TIMED`] through an unmapped segment.
+    /// Anything else given the RTL's value hides a difference of the
+    /// machine's, and an instruction the check could not read is
+    /// anything else.
+    fn is_time(&self) -> bool {
+        let op = self.insn >> 26;
+        if op == 0x10 && self.insn >> 21 & 31 == 0 {
+            return matches!(self.insn >> 11 & 31, 1 | 9);
+        }
+        let load = matches!(op, 0x20..=0x27 | 0x37);
+        let unmapped = (0x8000_0000..0xC000_0000).contains(&self.addr);
+        load && unmapped && TIMED.iter().any(|&(a, _)| a == self.addr & 0x1FFF_FFFF)
+    }
+}
+
+/// Steps the executor once for each RTL event and compares. `rom` is
+/// the cartridge both were given, which is where the instruction of a
+/// patch is read when the program runs from it: reading it through the
+/// executor's bus would disturb the PI's latch of a written word.
+fn lockstep(m: &mut Machine, rom: &[u8], rtl: &[Step]) -> Outcome {
+    let mut out = Outcome::new();
     for (i, want) in rtl.iter().enumerate() {
         let pc = m.cpu.pc;
         // The instruction about to run, for the record of a patch. Only
-        // the unmapped segments are looked into, and only RDRAM and the
-        // RSP's memory, where a read changes nothing.
+        // the unmapped segments are looked into: RDRAM and the RSP's
+        // memory through the bus, where a read changes nothing, and the
+        // cartridge in the image. Anywhere else it stays zero, which no
+        // patch counts as time.
         let pa = (pc & 0x1FFF_FFFF) as u32;
         let direct = pc >> 30 & 3 == 2;
-        let insn = if direct && (pa < 0x0080_0000 || (0x0400_0000..0x0400_2000).contains(&pa)) {
+        let cart = pa.checked_sub(0x1000_0000).map(|o| o as usize);
+        let insn = if !direct {
+            0
+        } else if pa < 0x0080_0000 || (0x0400_0000..0x0400_2000).contains(&pa) {
             m.bus.read(pa)
+        } else if let Some(word) = cart.and_then(|o| rom.get(o..o + 4)) {
+            u32::from_be_bytes(word.try_into().expect("4 bytes"))
         } else {
             0
         };
@@ -254,7 +324,7 @@ main:
         sh    a1, 4(t0)
         sb    a2, 6(t0)
         sb    a3, 7(t0)
-        lw    t1, 4(t0)
+memld:  lw    t1, 4(t0)
         lh    t2, 0(t0)
         lhu   t3, 2(t0)
         lb    t4, 1(t0)
@@ -462,7 +532,7 @@ fn small_program_in_lockstep(cached: bool) {
     let mut m = Machine::new(&rom);
     m.cpu.cache = cached;
     m.boot_direct();
-    let out = lockstep(&mut m, rtl);
+    let out = lockstep(&mut m, &rom, rtl);
     assert!(
         out.divergence.is_none(),
         "after {} of {} events: {}",
@@ -492,6 +562,29 @@ fn small_program_in_lockstep(cached: bool) {
     }
     let patched: u64 = out.patches.values().sum();
     assert!(patched > 0, "the DMA took no time on the RTL");
+    assert!(out.untimely().is_empty(), "{:?}", out.untimely());
+
+    // The check can fail: the same trace with one load from RDRAM made
+    // wrong by one bit is not taken for time. It is still patched — the
+    // two machines run on — but as a patch that is not time, at that
+    // load and nowhere else, with the two values it saw.
+    let memld = sext(program.symbol("memld"));
+    let mut wrong = rtl.to_vec();
+    let at = wrong
+        .iter()
+        .position(|s| s.pc == memld)
+        .expect("the load ran");
+    wrong[at].value ^= 1;
+    let mut fresh = Machine::new(&rom);
+    fresh.cpu.cache = cached;
+    fresh.boot_direct();
+    let caught = lockstep(&mut fresh, &rom, &wrong);
+    assert!(caught.divergence.is_none(), "{:?}", caught.divergence);
+    let untimely = caught.untimely();
+    assert_eq!(untimely.len(), 1, "{untimely:?}");
+    let (patch, times, (ours, theirs)) = untimely[0];
+    assert_eq!((patch.pc, patch.addr, times), (memld, 0x8020_0004, 1));
+    assert_eq!(ours ^ theirs, 1);
 
     // RDRAM: every word the RTL's SDRAM was written is the executor's,
     // and every word the executor holds that is not zero is the RTL's.
@@ -701,12 +794,7 @@ fn n64_systemtest_boots_in_lockstep() {
     let stub_clocks = console.cycle;
     let mut m = Machine::new(&rom);
     m.boot_ipl3();
-    let mut out = Outcome {
-        agreed: 0,
-        patches: BTreeMap::new(),
-        first: BTreeMap::new(),
-        divergence: None,
-    };
+    let mut out = Outcome::new();
     let mut retired = 0;
     let mut ran = 0;
     let began = std::time::Instant::now();
@@ -724,7 +812,7 @@ fn n64_systemtest_boots_in_lockstep() {
         } else {
             &trace[..]
         };
-        let part = lockstep(&mut m, rtl);
+        let part = lockstep(&mut m, &rom, rtl);
         out.agreed += part.agreed;
         for (patch, times) in part.patches {
             *out.patches.entry(patch).or_insert(0) += times;
@@ -746,6 +834,12 @@ fn n64_systemtest_boots_in_lockstep() {
             break;
         }
         retired += rtl.len();
+        // A value given that is not time is a difference of the
+        // machine's, and everything after it computes the RTL's answer
+        // on both: there is no point simulating on.
+        if !out.untimely().is_empty() {
+            break;
+        }
     }
     let took = began.elapsed().as_secs_f64();
     console.check_sdram();
@@ -791,4 +885,31 @@ fn n64_systemtest_boots_in_lockstep() {
         println!("DIVERGENCE: {d}");
     }
     assert!(out.divergence.is_none(), "the two diverged");
+    // Every value given is time ...
+    let untimely = out.untimely();
+    for (patch, times, (ours, theirs)) in &untimely {
+        println!(
+            "NOT TIME: given the RTL's value {times} time(s) at pc {:#x}, instruction \
+             {:#010x}, reading {:#010x}: the executor had {ours:#x} and the RTL {theirs:#x}",
+            patch.pc, patch.insn, patch.addr
+        );
+    }
+    assert!(
+        untimely.is_empty(),
+        "{} value(s) given to the executor are not time",
+        untimely.len()
+    );
+    // ... and the ROM, which decides each of its tests itself against a
+    // console, failed none on the RTL. Its failures print as "Test 'NAME'
+    // failed…"; the executor alone fails none of them
+    // (`tests/n64_executor.rs`). This is the witness the patches could
+    // hide, and it holds whatever they were.
+    let text = console.text();
+    let failed: Vec<&str> = text.lines().filter(|l| l.starts_with("Test '")).collect();
+    assert!(
+        failed.is_empty(),
+        "the ROM reported {} failure(s) on the RTL:\n  {}",
+        failed.len(),
+        failed.join("\n  ")
+    );
 }
