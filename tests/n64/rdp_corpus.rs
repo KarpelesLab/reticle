@@ -7,9 +7,9 @@
 //! with its two ninth bits. The lists are generated: a fixed seed, so the
 //! file is the same every time, and only what the RTL builds — fill mode
 //! on 8-, 16- and 32-bit images, copy mode on a 16-bit one, 1-cycle mode
-//! on 16- and 32-bit ones, flat, shaded or textured at level 0, without
-//! image read, blending or depth — with every other command present and
-//! to be skipped at its right length.
+//! on 16- and 32-bit ones, flat, shaded or textured at level 0, with
+//! image read, the blender, depth and dither or without — with every
+//! other command present and to be skipped at its right length.
 //!
 //! **Nothing in a case may be something the model itself does not have**:
 //! [`run_on_executor`] fails when [`Rdp::unimplemented`] names anything,
@@ -87,6 +87,18 @@ impl Host for Mem {
 /// Runs a case's list and accesses on the executor and fills in what it
 /// expects: the value of every read, the interrupt, the window.
 pub fn run_on_executor(case: &mut Case) {
+    let lacks = try_on_executor(case);
+    assert!(
+        lacks.is_empty(),
+        "{}: the model drew what it says it does not have: {lacks:?}",
+        case.name
+    );
+}
+
+/// [`run_on_executor`], but what the model says it does not have is
+/// returned and not a failure, and nothing is filled in when it says
+/// anything.
+fn try_on_executor(case: &mut Case) -> Vec<&'static str> {
     let mut mem = Mem(vec![0; 0x1_0000]);
     for (i, w) in case.list.iter().enumerate() {
         let at = LIST as usize + 8 * i;
@@ -105,12 +117,9 @@ pub fn run_on_executor(case: &mut Case) {
             a.value = rdp.read(a.reg);
         }
     }
-    assert!(
-        rdp.unimplemented.is_empty(),
-        "{}: the model drew what it says it does not have: {:?}",
-        case.name,
-        rdp.unimplemented
-    );
+    if !rdp.unimplemented.is_empty() {
+        return rdp.unimplemented;
+    }
     assert!(
         LIST + 8 * case.list.len() as u32 <= 2 * WINDOW.0,
         "{}: the list runs into the window",
@@ -137,6 +146,7 @@ pub fn run_on_executor(case: &mut Case) {
             case.name
         );
     }
+    Vec::new()
 }
 
 struct Rng(u64);
@@ -415,7 +425,19 @@ fn generated(name: String, seed: u64, fill: bool, size: u64, shade: bool, prims:
 
 /// A generated list as a case: a SYNC_FULL at its end, handed over in one
 /// piece or with END moved along it, every register read afterwards.
-fn handed_over(name: String, mut list: Vec<u64>, rng: &mut Rng, texture: Option<u64>) -> Case {
+fn handed_over(name: String, list: Vec<u64>, rng: &mut Rng, texture: Option<u64>) -> Case {
+    let mut case = handed_over_unrun(name, list, rng, texture);
+    run_on_executor(&mut case);
+    case
+}
+
+/// [`handed_over`] without the executor's run.
+fn handed_over_unrun(
+    name: String,
+    mut list: Vec<u64>,
+    rng: &mut Rng,
+    texture: Option<u64>,
+) -> Case {
     list.push(op(0x29));
     let end = LIST + 8 * list.len() as u32;
     let mut accesses = vec![Access {
@@ -447,15 +469,13 @@ fn handed_over(name: String, mut list: Vec<u64>, rng: &mut Rng, texture: Option<
             value: 0,
         });
     }
-    let mut case = Case {
+    Case {
         name,
         list,
         accesses,
         texture,
         ..Case::default()
-    };
-    run_on_executor(&mut case);
-    case
+    }
 }
 
 fn pick(rng: &mut Rng, from: &[u64]) -> u64 {
@@ -1098,6 +1118,18 @@ fn blend_combine(rng: &mut Rng) -> (u64, bool) {
 /// primitive's is its second texture, and is made one whose texels the
 /// model has, too.
 fn blended(name: String, seed: u64, size: u64, two: bool, prims: u64) -> Case {
+    let mut case = blended_unrun(name, seed, size, two, prims, false);
+    run_on_executor(&mut case);
+    case
+}
+
+/// [`blended`], not yet run on the executor, and with depth when `z`
+/// says: a Z-buffer at [`ZBUF`] cleared in fill mode to a value or four
+/// before anything is drawn; each SET_OTHER_MODES with
+/// [`depth_modes`]'s bits; SET_PRIM_DEPTH among the colours; and, while
+/// a pixel's depth is its triangle's, every primitive a triangle that
+/// carries depth.
+fn blended_unrun(name: String, seed: u64, size: u64, two: bool, prims: u64, z: bool) -> Case {
     let mut rng = Rng(seed | 1);
     for _ in 0..8 {
         rng.next();
@@ -1106,8 +1138,14 @@ fn blended(name: String, seed: u64, size: u64, two: bool, prims: u64) -> Case {
     let height = 16;
     let (first, mut reads_c) = blend_combine(&mut rng);
     let shade = rng.chance(25);
-    let (modes, mut tlut, mut reads_m) = blend_modes(&mut rng, two, shade);
-    let mut list = vec![
+    let (mut modes, mut tlut, mut reads_m) = blend_modes(&mut rng, two, shade);
+    let mut zpix = false;
+    let mut list = Vec::new();
+    if z {
+        list.extend(depth_clear(&mut rng, width, height));
+        (modes, zpix) = depth_modes(&mut rng, modes);
+    }
+    list.extend([
         op(0x3F) | size << 51 | (width - 1) << 32 | u64::from(IMAGE),
         scissor(&mut rng, width, height),
         modes,
@@ -1119,7 +1157,11 @@ fn blended(name: String, seed: u64, size: u64, two: bool, prims: u64) -> Case {
         op(0x2A) | rng.next() >> 8,
         op(0x2B) | rng.next() >> 8,
         op(0x2C) | rng.next() >> 8,
-    ];
+    ]);
+    if z {
+        list.push(op(0x3E) | u64::from(ZBUF));
+        list.push(prim_depth(&mut rng));
+    }
     list.push(op(0x3D) | 2 << 51 | 63 << 32 | u64::from(TEXTURE));
     list.push(op(0x35) | 2 << 51 | 7 << 24);
     list.push(op(0x33) | 7 << 24 | 2047 << 12);
@@ -1133,7 +1175,8 @@ fn blended(name: String, seed: u64, size: u64, two: bool, prims: u64) -> Case {
     }
     for _ in 0..prims {
         let tile = rng.below(8);
-        let reads = reads_c || reads_m;
+        // A pixel's depth from its triangle wants a triangle that has it.
+        let reads = reads_c || reads_m || zpix;
         match rng.below(20) {
             0..=11 => {
                 let which = rng.below(12);
@@ -1161,6 +1204,9 @@ fn blended(name: String, seed: u64, size: u64, two: bool, prims: u64) -> Case {
                     list.push(rectangle_at(&mut rng, width, height));
                 } else if !reads && which < 7 {
                     list.extend(sampled_rectangle(&mut rng, width, height, tile));
+                } else if z {
+                    let shaded = reads_c || reads_m;
+                    list.extend(depth_triangle(&mut rng, width, height, shaded, tile));
                 } else {
                     list.extend(textured_triangle(&mut rng, width, height, reads, tile));
                 }
@@ -1179,7 +1225,10 @@ fn blended(name: String, seed: u64, size: u64, two: bool, prims: u64) -> Case {
             },
             16 => {
                 let shade = rng.chance(25);
-                let (word, t, r) = blend_modes(&mut rng, two, shade);
+                let (mut word, t, r) = blend_modes(&mut rng, two, shade);
+                if z {
+                    (word, zpix) = depth_modes(&mut rng, word);
+                }
                 list.push(word);
                 tlut = t;
                 reads_m = r;
@@ -1189,6 +1238,7 @@ fn blended(name: String, seed: u64, size: u64, two: bool, prims: u64) -> Case {
                 list.push(word);
                 reads_c = r;
             }
+            18 if z && rng.chance(40) => list.push(prim_depth(&mut rng)),
             18 => {
                 let which = [0x38, 0x39, 0x3A, 0x3B, 0x2A, 0x2B, 0x2C][rng.below(7) as usize];
                 let bits = if which == 0x3A { 24 } else { 32 };
@@ -1203,7 +1253,151 @@ fn blended(name: String, seed: u64, size: u64, two: bool, prims: u64) -> Case {
             },
         }
     }
-    handed_over(name, list, &mut rng, Some(seed))
+    handed_over_unrun(name, list, &mut rng, Some(seed))
+}
+
+/// Where a list with depth has its Z-buffer: after the largest image,
+/// inside the window.
+pub const ZBUF: u32 = 0x4800;
+
+/// The Z-buffer cleared before a list with depth draws: in fill mode, as
+/// a game clears it, the whole of it to the farthest depth or to any two
+/// words, then up to three rectangles of it to any — so that memory's
+/// depth, and its dz, whose low two bits fill mode's ninth bits make
+/// the word's lowest, are of every kind. The colour image is left at
+/// the Z-buffer; the list sets its own next.
+fn depth_clear(rng: &mut Rng, width: u64, height: u64) -> Vec<u64> {
+    let fill_value = |rng: &mut Rng| {
+        if rng.chance(50) {
+            0xFFFC_FFFC
+        } else {
+            rng.next() >> 32
+        }
+    };
+    let mut list = vec![
+        op(0x3F) | 2 << 51 | (width - 1) << 32 | u64::from(ZBUF),
+        op(0x2D) | (width << 2) << 12 | height << 2,
+        op(0x2F) | 3 << 52,
+        op(0x37) | fill_value(rng),
+        op(0x36) | ((width - 1) << 2) << 44 | ((height - 1) << 2) << 32,
+    ];
+    for _ in 0..rng.below(4) {
+        list.push(op(0x37) | fill_value(rng));
+        let (x0, y0) = (rng.below(width), rng.below(height));
+        let (x1, y1) = (x0 + rng.below(width - x0), y0 + rng.below(height - y0));
+        list.push(op(0x36) | (x1 << 2) << 44 | (y1 << 2) << 32 | (x0 << 2) << 12 | y0 << 2);
+    }
+    list
+}
+
+/// Depth's bits of SET_OTHER_MODES over `modes`, and whether a pixel's
+/// depth is then its triangle's: the primitive's depth three times in
+/// ten, compare and update each three times in four, the four modes —
+/// interpenetrating least, since a list in which it meets a pixel whose
+/// coverage overflows in front of memory is one the model cannot draw —
+/// and the colour's dither by the magic square, by the Bayer matrix or
+/// not at all. Never noise, nor alpha dither.
+fn depth_modes(rng: &mut Rng, modes: u64) -> (u64, bool) {
+    let source = rng.chance(30);
+    let compare = rng.chance(75);
+    let update = rng.chance(75);
+    let mode = pick(rng, &[0, 0, 0, 1, 2, 2, 3, 3, 3]);
+    let dither = pick(rng, &[0, 1, 3]);
+    let m = modes & !(3 << 38)
+        | dither << 38
+        | mode << 10
+        | u64::from(update) << 5
+        | u64::from(compare) << 4
+        | u64::from(source) << 2;
+    (m, (compare || update) && !source)
+}
+
+/// SET_PRIM_DEPTH: any sixteen bits of depth, and a delta of nothing, of
+/// one bit, under 64, or any.
+fn prim_depth(rng: &mut Rng) -> u64 {
+    let z = rng.below(1 << 16);
+    let dz = match rng.below(4) {
+        0 => 0,
+        1 => 1 << rng.below(16),
+        2 => rng.below(1 << 16),
+        _ => rng.below(64),
+    };
+    op(0x2E) | z << 16 | dz
+}
+
+/// Two words of depth coefficients for a picture: a depth from nothing
+/// to the farthest, and changes along X, down the edge and along Y from
+/// a sixteenth of a unit to thousands a pixel; one time in eight the
+/// start is any 32 bits, below nothing as often as not, where the depth
+/// is nothing.
+fn depth_words(rng: &mut Rng) -> [u64; 2] {
+    let start = if rng.chance(12) {
+        rng.next() as u32
+    } else {
+        rng.below(1 << 31) as u32
+    };
+    let step = |rng: &mut Rng| {
+        let size = 1u64 << pick(rng, &[12, 16, 20, 20, 24, 24, 27]);
+        (rng.below(2 * size) as i64 - size as i64) as u32
+    };
+    let (dx, de, dy) = (step(rng), step(rng), step(rng));
+    [
+        u64::from(start) << 32 | u64::from(dx),
+        u64::from(de) << 32 | u64::from(dy),
+    ]
+}
+
+/// A triangle that carries texture and depth coefficients, and shade's
+/// when `shaded`: each block as often a picture as any bits, depth
+/// three times in four.
+fn depth_triangle(rng: &mut Rng, width: u64, height: u64, shaded: bool, tile: u64) -> Vec<u64> {
+    let attrs = 3 | if shaded { 4 } else { 0 };
+    let mut words = edges(rng, width, height, attrs);
+    words[0] |= rng.below(8) << 51 | tile << 48;
+    if shaded {
+        if rng.chance(50) {
+            words.extend(shade_words(rng));
+        } else {
+            words.extend((0..8).map(|_| rng.next()));
+        }
+    }
+    if rng.chance(65) {
+        words.extend(texture_words(rng));
+    } else {
+        words.extend((0..8).map(|_| rng.next()));
+    }
+    if rng.chance(75) {
+        words.extend(depth_words(rng));
+    } else {
+        words.extend((0..2).map(|_| rng.next()));
+    }
+    words
+}
+
+/// [`blended_unrun`] with depth, run on the executor. A list the model
+/// cannot draw — one where an interpenetrating surface whose coverage
+/// overflows is in front of memory — is made again from the next of a
+/// run of seeds.
+fn zbuffered(name: String, seed: u64, size: u64, two: bool, prims: u64) -> Case {
+    for attempt in 0..64u64 {
+        let mut case = blended_unrun(
+            name.clone(),
+            seed.wrapping_add(attempt << 20),
+            size,
+            two,
+            prims,
+            true,
+        );
+        let lacks = try_on_executor(&mut case);
+        if lacks.is_empty() {
+            return case;
+        }
+        assert!(
+            lacks == ["what an interpenetrating surface does to coverage"],
+            "{name}: the model drew what it says it does not have: {lacks:?}"
+        );
+    }
+    panic!("{name}: no list in 64 that the model can draw")
 }
 
 /// TEX1 where it is the first texture of the line's next pixel: in
@@ -1733,6 +1927,23 @@ pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 .wrapping_add(u64::from(n) * 131 + 3000 + 16 * size + 128 * u64::from(two));
             all.push(blended(format!("{kind}_{n}"), s, size, two, prims * 3 / 2));
+        }
+        for (kind, size, two) in [
+            ("depth16", 2, false),
+            ("depth32", 3, false),
+            ("ztwo16", 2, true),
+            ("ztwo32", 3, true),
+        ] {
+            let s = seed
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(u64::from(n) * 131 + 4000 + 16 * size + 128 * u64::from(two));
+            all.push(zbuffered(
+                format!("{kind}_{n}"),
+                s,
+                size,
+                two,
+                prims * 3 / 2,
+            ));
         }
     }
     all

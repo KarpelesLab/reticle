@@ -1,7 +1,7 @@
 //! `ip/video/n64_rdp`, the Nintendo 64's rasteriser, in simulation: as
 //! far as it is built, which is flat, shaded and textured primitives in
-//! 1-cycle and 2-cycle mode with image read and the blender, TMEM with
-//! its three loads, and copy mode.
+//! 1-cycle and 2-cycle mode with image read, the blender, the Z-buffer
+//! and dither, TMEM with its three loads, and copy mode.
 //!
 //! The RTL is held to the executor's RDP (`tests/n64/rdp.rs`), which is
 //! the specification. What stands behind *that* is said in
@@ -28,7 +28,7 @@
 //! alike, and of TMEM, the loads, copy mode, a texture and the blender
 //! nearly nothing is a console's; anything outside what is built, which
 //! the corpus does not contain — level of detail, TEX1 on a line's last
-//! pixel, copy mode to an 8-bit image, depth, dither, XBUS,
+//! pixel, copy mode to an 8-bit image, noise, alpha dither, XBUS,
 //! SHADE on a primitive that carries none; and the real
 //! `n64_rdram`, whose port is modelled here from its description. Nothing
 //! has run on a part.
@@ -543,7 +543,7 @@ fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
 #[test]
 fn the_rdp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 6 + 14 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 6 + 18 * CORPUS.0 as usize);
     let written: usize = cases.iter().map(|c| c.out.len()).sum();
     assert!(written > 5000, "the corpus draws: {written} words");
     let bursts = run_all(rdp_design(), cases);
@@ -688,8 +688,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "a 16-bit pixel's ninth bits are left clear",
-            ": {b_cw[1:0], b_rgb[23:19], b_rgb[15:11], b_rgb[7:3], b_cw[2]};",
-            ": {2'b00, b_rgb[23:19], b_rgb[15:11], b_rgb[7:3], b_cw[2]};",
+            ": {b_cw[1:0], d_rgb[23:19], d_rgb[15:11], d_rgb[7:3], b_cw[2]};",
+            ": {2'b00, d_rgb[23:19], d_rgb[15:11], d_rgb[7:3], b_cw[2]};",
         ),
         (
             "a burst runs on past the end of a row",
@@ -933,8 +933,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "alpha compare is decided by a line's first pixel",
-            "put_f <= put5 && draws;",
-            "put_f <= put5 && (i5 == 4'd0 ? draws : pbuf[0][27]);",
+            "put_f <= put5 && draws && z_pass;",
+            "put_f <= put5 && (i5 == 4'd0 ? draws : pbuf[0][27]) && z_pass;",
         ),
         (
             "TEX0 is not an input of the colour's A",
@@ -1174,8 +1174,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "W is not brought to the line",
-            "if (an == (p_tex ? 4'd7 : 4'd4))",
-            "if (an == (p_tex ? 4'd6 : 4'd4))",
+            "if (an == (z_attr ? 4'd8 : p_tex ? 4'd7 : 4'd4))",
+            "if (an == (z_attr ? 4'd8 : p_tex ? 4'd6 : 4'd4))",
         ),
         (
             "the filter's differences keep the 256 they are multiplied with",
@@ -1234,7 +1234,7 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "the texture does not start a pixel back when the major edge is on the right",
-            "wire signed [12:0] f_nx   = f_nx0 - {12'd0, lb && an[2]};",
+            "wire signed [12:0] f_nx   = f_nx0 - {12'd0, lb && an[2] && an[1:0] != 2'd3};",
             "wire signed [12:0] f_nx   = f_nx0;",
         ),
         (
@@ -1344,18 +1344,18 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "force_blend is ignored",
-            "wire        blend_en = om_force || (om_aa && !overflow);",
-            "wire        blend_en = om_aa && !overflow;",
+            "wire        blend_en = om_force || (om_aa && !overflow && z_far);",
+            "wire        blend_en = om_aa && !overflow && z_far;",
         ),
         (
             "an edge blends without anti-aliasing",
-            "wire        blend_en = om_force || (om_aa && !overflow);",
-            "wire        blend_en = om_force || !overflow;",
+            "wire        blend_en = om_force || (om_aa && !overflow && z_far);",
+            "wire        blend_en = om_force || (!overflow && z_far);",
         ),
         (
             "a pixel whose coverage overflows blends",
-            "wire        blend_en = om_force || (om_aa && !overflow);",
-            "wire        blend_en = om_force || om_aa;",
+            "wire        blend_en = om_force || (om_aa && !overflow && z_far);",
+            "wire        blend_en = om_force || (om_aa && z_far);",
         ),
         (
             "coverage overflows at nine",
@@ -1511,6 +1511,282 @@ fn a_broken_rdp_does_not_pass() {
             "two channels of the blender take each other's product",
             "pp_r <= x_p[27:14];",
             "pp_r <= x_p[13:0];",
+        ),
+        // Stage E: depth and dither.
+        (
+            "depth's words are looked for after shade's alone",
+            "wire [4:0]  z_at  = 5'd4 + {1'b0, w0[58], 3'd0} + {1'b0, w0[57], 3'd0};",
+            "wire [4:0]  z_at  = 5'd4 + {1'b0, w0[58], 3'd0};",
+        ),
+        (
+            "depth's two words are exchanged",
+            ".ld_hi (have != z_at),",
+            ".ld_hi (have == z_at),",
+        ),
+        (
+            "SET_Z_IMAGE's address is taken as words",
+            "6'h3E: zimg <= c[23:1];",
+            "6'h3E: zimg <= c[22:0];",
+        ),
+        (
+            "SET_PRIM_DEPTH's depth is a bit out",
+            "pz_z  <= c[30:16];",
+            "pz_z  <= c[31:17];",
+        ),
+        (
+            "primitive dz is a bit out",
+            "pz_dz <= top16(c[15:0]);",
+            "pz_dz <= top16({c[14:0], 1'b0});",
+        ),
+        (
+            "z_update_en is z_compare_en",
+            "om_zupd <= c[5];",
+            "om_zupd <= c[4];",
+        ),
+        (
+            "z_source_sel is ignored",
+            "wire [17:0] z_px   = om_zsrc ? {pz_z, 3'd0} : z4;",
+            "wire [17:0] z_px   = z4;",
+        ),
+        (
+            "primitive depth is not u15.3",
+            "om_zsrc ? {pz_z, 3'd0} : z4;",
+            "om_zsrc ? {pz_z[13:0], 4'd0} : z4;",
+        ),
+        (
+            "primitive dz is the triangle's",
+            "wire [3:0]  dz_px  = om_zsrc ? pz_dz : z_dzp;",
+            "wire [3:0]  dz_px  = z_dzp;",
+        ),
+        (
+            "depth is not brought to the line",
+            "if (an == (z_attr ? 4'd8 : p_tex ? 4'd7 : 4'd4))",
+            "if (an == (p_tex ? 4'd7 : 4'd4))",
+        ),
+        (
+            "depth is not stepped along the line",
+            "v <= dx[31:5] + v;",
+            "v <= v;",
+        ),
+        (
+            "depth is not corrected to the first covered sample",
+            "wire [26:0] sum = v2 + d2;",
+            "wire [26:0] sum = v2;",
+        ),
+        (
+            "depth's correction loses DX's sign",
+            "wire [33:0] sx  = {{2{dx[31]}}, dx};",
+            "wire [33:0] sx  = {2'b00, dx};",
+        ),
+        (
+            "depth's correction keeps a bit too many",
+            "d2   <= cor[33:7];",
+            "d2   <= cor[32:6];",
+        ),
+        (
+            "a depth below nothing is not held to nothing",
+            "z    <= sum[26] ? 18'd0 : sum[25:8];",
+            "z    <= sum[25:8];",
+        ),
+        (
+            "dz is DzDx's alone",
+            "dsum <= {1'b0, ax} + {1'b0, ay};",
+            "dsum <= {1'b0, ax};",
+        ),
+        (
+            "a negative DzDx's size is a unit short",
+            "wire [16:0] ax  = dx[31] ? 17'd0 - {1'b1, dx[31:16]} : {1'b0, dx[31:16]};",
+            "wire [16:0] ax  = dx[31] ? {1'b0, ~dx[31:16]} : {1'b0, dx[31:16]};",
+        ),
+        (
+            "dz is rounded down",
+            ": bitlen15(dm1);",
+            ": bitlen15(dsum[14:0]) - 4'd1;",
+        ),
+        (
+            "dz is not held to 0x8000",
+            "dz   <= dsum[17:15] != 3'd0 ? 4'd15",
+            "dz   <= dsum[17:16] != 2'd0 ? 4'd15",
+        ),
+        (
+            "dz of nothing is not held to one",
+            ": dsum == 18'd0 ? 4'd0 :",
+            ":",
+        ),
+        (
+            "a 2-cycle pixel's depth is the next one's",
+            "z4   <= two ? z3b : z_now;",
+            "z4   <= z_now;",
+        ),
+        (
+            "exponent 0 is decoded a place out",
+            "3'd0: z_dec = {1'b0, w[10:0], 6'd0};",
+            "3'd0: z_dec = {w[10:0], 7'd0};",
+        ),
+        (
+            "exponent 3 is decoded without its ones",
+            "3'd3: z_dec = {4'b1110, w[10:0], 3'd0};",
+            "3'd3: z_dec = {4'b0110, w[10:0], 3'd0};",
+        ),
+        (
+            "exponent 7 is decoded as 6",
+            "default: z_dec = {7'b1111111, w[10:0]};",
+            "default: z_dec = {7'b1111110, w[10:0]};",
+        ),
+        (
+            "exponent 2 is encoded a place out",
+            "!z[15] ? {3'd2, z[14:4]}",
+            "!z[15] ? {3'd2, z[13:3]}",
+        ),
+        (
+            "the farthest depths are encoded with exponent 6",
+            ": !z[11] ? {3'd6, z[10:0]} : {3'd7, z[10:0]};",
+            ": {3'd6, z[10:0]};",
+        ),
+        (
+            "memory's dz takes its ninth bits exchanged",
+            "wire [3:0]  dz_old = {zm_w[1:0], zm_w[17:16]};",
+            "wire [3:0]  dz_old = {zm_w[1:0], zm_w[16], zm_w[17]};",
+        ),
+        (
+            "dz is written with its halves exchanged",
+            "zw5  <= {dz_px[1:0], z_enc(z_px), dz_px[3:2]};",
+            "zw5  <= {dz_px[3:2], z_enc(z_px), dz_px[1:0]};",
+        ),
+        (
+            "the slack is the pixel's dz alone",
+            "wire [3:0]  dz_max = dz_px > dz_old ? dz_px : dz_old;",
+            "wire [3:0]  dz_max = dz_px;",
+        ),
+        (
+            "the slack is not eight times the power",
+            "wire [18:0] slack  = 19'd8 << dz_max;",
+            "wire [18:0] slack  = 19'd1 << dz_max;",
+        ),
+        (
+            "in front includes the same depth",
+            "zi5  <= z_px < z_old;",
+            "zi5  <= z_px <= z_old;",
+        ),
+        (
+            "the farthest depth does not always lose",
+            "zx5  <= z_old == 18'h3FFFF;",
+            "zx5  <= 1'b0;",
+        ),
+        (
+            "the compare is not made",
+            "wire        z_pass   = !om_zcmp ||",
+            "wire        z_pass   = 1'b1 ||",
+        ),
+        (
+            "a decal passes over the farthest depth",
+            "om_zmode == 2'd3 ? zf5 && zn5 && !zx5",
+            "om_zmode == 2'd3 ? zf5 && zn5",
+        ),
+        (
+            "an opaque surface over coverage that overflows passes when nearer",
+            ": zx5 || (overflow ? zi5 : zn5));",
+            ": zx5 || zn5);",
+        ),
+        (
+            "an opaque surface over coverage that does not overflow must be in front",
+            ": zx5 || (overflow ? zi5 : zn5));",
+            ": zx5 || zi5);",
+        ),
+        (
+            "a pixel that fails the compare is drawn",
+            "put_f <= put5 && draws && z_pass;",
+            "put_f <= put5 && draws;",
+        ),
+        (
+            "depth is not read",
+            "wire        z_rd     = om_zcmp && !om_cyc[1];",
+            "wire        z_rd     = 1'b0;",
+        ),
+        (
+            "depth is not written",
+            "wire        z_wr     = om_zupd && !om_cyc[1];",
+            "wire        z_wr     = 1'b0;",
+        ),
+        (
+            "a line's depth is at the line's start, not its first pixel",
+            "zw     <= zimg + {2'd0, yw} + {13'd0, lx};",
+            "zw     <= zimg + {2'd0, yw};",
+        ),
+        (
+            "a piece's depth is read from the colour",
+            "                        wa    <= zw;\n",
+            "                        wa    <= wa;\n",
+        ),
+        (
+            "a piece's depth is written at the next piece's",
+            "wa    <= zs;",
+            "wa    <= zw;",
+        ),
+        (
+            "after depth the next piece starts where this one did",
+            "wa <= wsave + {17'd0, pwords};",
+            "wa <= wsave;",
+        ),
+        (
+            "with depth read the colour is not",
+            "state <= (zph && om_imrd) ? S_RREQ : S_PIX;",
+            "state <= S_PIX;",
+        ),
+        (
+            "depth's words go out as a 32-bit colour's",
+            "wire [3:0]  b_i   = (img_size == 2'd3 && !zph) ? {1'b0, j[3:1]} : j[3:0];",
+            "wire [3:0]  b_i   = (img_size == 2'd3) ? {1'b0, j[3:1]} : j[3:0];",
+        ),
+        (
+            "dither is not made",
+            "wire [23:0] d_rgb = om_dith[1] ? b_rgb",
+            "wire [23:0] d_rgb = 1'b1 ? b_rgb",
+        ),
+        (
+            "the Bayer matrix is the magic square",
+            "wire [2:0]  d_t   = d_th(om_dith[0], {d_y, d_x});",
+            "wire [2:0]  d_t   = d_th(1'b0, {d_y, d_x});",
+        ),
+        (
+            "dither's X and Y are exchanged",
+            "wire [2:0]  d_t   = d_th(om_dith[0], {d_y, d_x});",
+            "wire [2:0]  d_t   = d_th(om_dith[0], {d_x, d_y});",
+        ),
+        (
+            "dither's X counts from the piece",
+            "wire [1:0]  d_x   = lx[1:0] + b_i[1:0];",
+            "wire [1:0]  d_x   = b_i[1:0];",
+        ),
+        (
+            "dither's Y ignores the field",
+            "wire [1:0]  d_y   = sc_field ? sp_y[2:1] : sp_y[1:0];",
+            "wire [1:0]  d_y   = sp_y[1:0];",
+        ),
+        (
+            "dither goes up at the entry too",
+            "dith = c[2:0] <= t ? c",
+            "dith = c[2:0] < t ? c",
+        ),
+        (
+            "dither past 255 wraps",
+            ": c[7:3] == 5'd31 ? 8'hFF : {c[7:3] + 5'd1, 3'd0};",
+            ": {c[7:3] + 5'd1, 3'd0};",
+        ),
+        (
+            "an entry of the magic square is a bit out",
+            "5'h09: d_th = 3'd5;",
+            "5'h09: d_th = 3'd4;",
+        ),
+        (
+            "an entry of the Bayer matrix is a bit out",
+            "5'h1B: d_th = 3'd6;",
+            "5'h1B: d_th = 3'd7;",
+        ),
+        (
+            "a 32-bit pixel's ninth bit is green's before dither",
+            "{1'b0, d_rgb[8], d_rgb[23:8]}",
+            "{1'b0, b_rgb[8], d_rgb[23:8]}",
         ),
     ];
     let original = sources();
@@ -1744,9 +2020,40 @@ fn clocks_a_pixel() {
             1 << 52 | 1 << 43 | 1 << 42 | 1 << 45 | 1 << 51 | 1 << 14 | 1 << 6 | 1 << 20,
             1 << 52 | 2 << 28 | 10 << 47 | 2 << 15 | 1 << 9 | 4 << 32 | 4,
         ),
+        // Depth from the triangle, compared and written over a Z-buffer
+        // that holds the farthest depth, so that every pixel passes.
+        ("flat, depth", 1, 1 << 4 | 1 << 5, 3 << 6 | 3),
+        (
+            "flat, blended with memory, depth",
+            1,
+            1 << 14 | 1 << 6 | 1 << 22 | 1 << 4 | 1 << 5,
+            3 << 6 | 3,
+        ),
+        (
+            "textured, filtered, perspective, blended with memory, depth",
+            3,
+            1 << 43 | 1 << 45 | 1 << 51 | 1 << 14 | 1 << 6 | 1 << 22 | 1 << 4 | 1 << 5,
+            1 << 6 | 1,
+        ),
+        (
+            "2-cycle, two textures filtered, perspective, shaded, blended, depth",
+            7,
+            1 << 52
+                | 1 << 43
+                | 1 << 42
+                | 1 << 45
+                | 1 << 51
+                | 1 << 14
+                | 1 << 6
+                | 1 << 20
+                | 1 << 4
+                | 1 << 5,
+            1 << 52 | 2 << 28 | 10 << 47 | 2 << 15 | 1 << 9 | 4 << 32 | 4,
+        ),
     ] {
         let mut list = vec![
             op(0x3F) | 2 << 51 | 319 << 32 | 0x10_0000,
+            op(0x3E) | 0x8_0000,
             op(0x2D) | (320 << 2) << 12 | (240 << 2),
             op(0x2F) | 3 << 38 | 3 << 36 | modes,
             op(0x3A) | 0x8040_20FF,
@@ -1787,8 +2094,15 @@ fn clocks_a_pixel() {
                 0,
             ]);
         }
+        if attrs & 1 != 0 {
+            // A depth of a quarter of the range, deeper by a unit a pixel.
+            list.extend([0x2000_0000_0000_2000, 0x0000_2000_0000_0000]);
+        }
         list.push(op(0x29));
         let mut r = Rdp::new(rdp_design());
+        for w in 0..320 * 240 {
+            r.mem.insert(0x4_0000 + w, 0xFFFC);
+        }
         for (i, w) in list.iter().enumerate() {
             for half in 0..4u32 {
                 let word = (w >> (48 - 16 * half)) as u32 & 0xFFFF;

@@ -5,17 +5,17 @@
 // the attribute commands this stage uses; the edge walker with scissor
 // and coverage; fill mode; TMEM, its three loads and the tile
 // descriptors; copy mode from a 16-bit texel to a 16-bit image; and
-// 1-cycle mode for a flat, a shaded or a textured primitive — shade
-// and the texture's coordinates interpolated over a triangle, the
-// perspective division, a tile's shift, clamp, mirror and mask, a texel
-// of any format the model has, point sampled or filtered, the colour
-// combiner over SHADE, TEX0 and its register inputs, the blender's
-// first input passed through — written to 16- and 32-bit images with
-// the ninth bits, in bursts.
+// 1-cycle and 2-cycle mode for a flat, a shaded or a textured primitive
+// — shade, the texture's coordinates and depth interpolated over a
+// triangle, the perspective division, a tile's shift, clamp, mirror and
+// mask, a texel of any format the model has, point sampled or
+// filtered, a second texture, both cycles of the colour combiner, the
+// alpha fixup, image read, both passes of the blender, the depth
+// compare and update against a Z-buffer, and dither — written to 16-
+// and 32-bit images with the ninth bits, in bursts.
 //
-// What is not, and README.md lists it: level of detail, TEX1, depth,
-// blending, the Z-buffer, image read, 2-cycle mode's first cycle, XBUS,
-// an 8-bit image outside fill mode.
+// What is not, and README.md lists it: level of detail, noise, alpha
+// dither, XBUS, an 8-bit image outside fill mode.
 //
 // The specification is the executor's RDP, tests/n64/rdp.rs, rule for
 // rule; where each rule was read, and which of them a console's
@@ -25,20 +25,25 @@
 // walked a subline a clock. A triangle's attributes are then brought to
 // the line's first pixel by one datapath stepped over them, a clock an
 // attribute and one more, its three products in DSP48E1s. The
-// line is drawn in pieces of up to sixteen pixels: a piece's pixels go
+// line is drawn in pieces of up to sixteen pixels: a piece's depth and
+// then its colour are read in bursts when the modes ask, its pixels go
 // down the pixel pipeline one a clock into a small buffer, and the
 // buffer goes out as bursts that never cross a 512-word row
-// (docs/n64.md 3.3). Fill mode goes round the pipeline, straight to the
-// bursts.
+// (docs/n64.md 3.3), the colour and then the depth. Fill mode goes
+// round the pipeline, straight to the bursts.
 //
 // The pixel pipeline, a stage a clock:
 //   0  the pixel offered: its X, and its eight samples against the
 //      line's four sublines
-//   1  coverage counted; SHADE corrected to the first covered sample and
-//      clamped
+//   1  coverage counted; SHADE and depth corrected to the first covered
+//      sample, SHADE clamped
 //   2  the combiner's four inputs chosen, A - B formed
 //   3  (A - B) * C + D with its half: a DSP48E1 a channel
-//   4  clamp, alpha compare, the blender's first input; into the buffer
+//   4  clamp, alpha compare, the alpha fixup; memory's depth taken apart
+//      and compared with the pixel's
+//   5  the blender, a pass in two stages; into the buffer
+// and in 2-cycle mode 2 and 3, and the blender, twice. Dither is made
+// as the buffer goes out.
 //
 // A pixel whose combiner reads the texture goes down the texture's
 // pipeline first, which is described where it is, and enters this one
@@ -289,6 +294,85 @@ module n64_rdp_tattr (
     assign at = v[26:11];
 endmodule
 
+// A triangle's depth: its four coefficients as the command's two words
+// give them, its value at the pixel in hand, corrected as shade is to
+// the first covered sample, and the pixel's depth from that, u15.3 —
+// the value's bits 30:13, or nothing where it is below nothing
+// (`Rdp::depth`). And dz, which is the triangle's and not a pixel's:
+// the sizes of DzDx's and DzDy's upper halves, summed, held to between
+// one and 0x8000 and rounded up to a power of two, whose exponent it is.
+//
+// The value is stepped in its bits 31:5, as S, T and W are. The
+// correction is a quarter of DX for each quarter across and of DY for
+// each down, in 34 bits, of which bits 33:7 are added; the value's low
+// five bits are nothing, so that is all the sum's bits 31:5 see.
+//
+// The depth is registered twice: the correction in the stage after the
+// pixel's coverage, the sum in the one after that.
+module n64_rdp_zattr (
+    input  wire        clk,
+    input  wire        ld,
+    input  wire        ld_hi,
+    input  wire [63:0] ld_d,
+    output reg  [31:0] start,
+    output reg  [31:0] dx,
+    output reg  [31:0] de,
+    output reg  [31:0] dy,
+    input  wire        v_we,
+    input  wire [26:0] v_d,
+    input  wire        step,
+    input  wire [1:0]  off_x,
+    input  wire [1:0]  off_y,
+    output reg  [17:0] z,
+    output reg  [3:0]  dz
+);
+    reg [26:0] v, v2;
+    reg [26:0] d2;
+    always @(posedge clk) begin
+        if (ld) begin
+            if (ld_hi) begin
+                de <= ld_d[63:32];
+                dy <= ld_d[31:0];
+            end else begin
+                start <= ld_d[63:32];
+                dx    <= ld_d[31:0];
+            end
+        end
+        if (v_we)
+            v <= v_d;
+        else if (step)
+            v <= dx[31:5] + v;
+    end
+    wire [33:0] sx  = {{2{dx[31]}}, dx};
+    wire [33:0] sy  = {{2{dy[31]}}, dy};
+    wire [33:0] cor = (off_x[0] ? sx : 34'd0) + (off_x[1] ? {sx[32:0], 1'b0} : 34'd0)
+                    + (off_y[0] ? sy : 34'd0) + (off_y[1] ? {sy[32:0], 1'b0} : 34'd0);
+    wire [26:0] sum = v2 + d2;
+    // |DzDx| + |DzDy| of their upper halves, and its exponent rounded up.
+    wire [16:0] ax  = dx[31] ? 17'd0 - {1'b1, dx[31:16]} : {1'b0, dx[31:16]};
+    wire [16:0] ay  = dy[31] ? 17'd0 - {1'b1, dy[31:16]} : {1'b0, dy[31:16]};
+    reg  [17:0] dsum;
+    wire [14:0] dm1 = dsum[14:0] - 15'd1;
+    function [3:0] bitlen15;
+        input [14:0] x;
+        begin
+            bitlen15 = x[14] ? 4'd15 : x[13] ? 4'd14 : x[12] ? 4'd13 : x[11] ? 4'd12
+                     : x[10] ? 4'd11 : x[9] ? 4'd10 : x[8] ? 4'd9 : x[7] ? 4'd8
+                     : x[6] ? 4'd7 : x[5] ? 4'd6 : x[4] ? 4'd5 : x[3] ? 4'd4
+                     : x[2] ? 4'd3 : x[1] ? 4'd2 : x[0] ? 4'd1 : 4'd0;
+        end
+    endfunction
+    always @(posedge clk) begin
+        v2   <= v;
+        d2   <= cor[33:7];
+        z    <= sum[26] ? 18'd0 : sum[25:8];
+        // The coefficients are still while a primitive is drawn, and are
+        // loaded clocks before its first pixel: these two follow them.
+        dsum <= {1'b0, ax} + {1'b0, ay};
+        dz   <= dsum[17:15] != 3'd0 ? 4'd15 : dsum == 18'd0 ? 4'd0 : bitlen15(dm1);
+    end
+endmodule
+
 // One texture coordinate as a tile sees it: shifted as the tile says and
 // made relative to the tile's corner; then, when the tile clamps, held
 // between its two corners, where it has no fraction. The texel is the
@@ -537,6 +621,10 @@ module n64_rdp (
     reg [1:0]  om_cyc, om_cvg;
     reg        om_aa, om_ac, om_ad, om_tlut, om_ia, om_persp, om_filt, om_mid;
     reg        om_force, om_cvgxa, om_acs, om_coc, om_imrd;
+    // Depth: its source, compare, update and mode; and the colour's
+    // dither, of which noise (2) is not built and none is 3.
+    reg        om_zsrc, om_zcmp, om_zupd;
+    reg [1:0]  om_zmode, om_dith;
     // The blender's selects, P, A, M and B, a pass after a pass.
     reg [15:0] om_bl;
     // The combiner's first cycle, which 2-cycle mode has.
@@ -559,6 +647,11 @@ module n64_rdp (
     reg [1:0]  tex_size;
     reg [10:0] tex_width;
     reg [23:0] tex_addr;
+    // The Z-buffer's address in sixteen-bit words, and the primitive
+    // depth: its whole part as u15.3 has it, and its delta's exponent.
+    reg [22:0] zimg;
+    reg [14:0] pz_z;
+    reg [3:0]  pz_dz;
 
     // The eight tile descriptors, in two memories because two commands
     // write them: SET_TILE's fields, and the extent that SET_TILE_SIZE
@@ -593,7 +686,7 @@ module n64_rdp (
     reg [9:0]  r_x0, r_y0;
 
     // ---- the primitive ---------------------------------------------------------
-    reg        e_lm, p_shade, p_tex, p_rect;
+    reg        e_lm, p_shade, p_tex, p_rect, p_z;
     reg [13:0] e_yh, e_ym, e_yl;
     reg [27:0] e_xh, e_xm, e_xl;
     reg [29:0] e_dxh, e_dxm, e_dxl;
@@ -678,9 +771,25 @@ module n64_rdp (
     reg [4:0]  bcnt;
     reg [22:0] wsave;
     reg [5:0]  pwords;
+    // Depth's words: the next piece's first, this piece's, its pixels,
+    // and whether the burst in hand is of depth.
+    reg [22:0] zw, zs;
+    reg [4:0]  pn;
+    reg        zph;
     reg        s_odd, e_even;
     reg [1:0]  rb;
 
+    // The position of a sixteen-bit value's highest one, nothing for
+    // nothing: primitive dz's "cheap integer log2".
+    function [3:0] top16;
+        input [15:0] x;
+        begin
+            top16 = x[15] ? 4'd15 : x[14] ? 4'd14 : x[13] ? 4'd13 : x[12] ? 4'd12
+                  : x[11] ? 4'd11 : x[10] ? 4'd10 : x[9] ? 4'd9 : x[8] ? 4'd8
+                  : x[7] ? 4'd7 : x[6] ? 4'd6 : x[5] ? 4'd5 : x[4] ? 4'd4
+                  : x[3] ? 4'd3 : x[2] ? 4'd2 : x[1] ? 4'd1 : 4'd0;
+        end
+    endfunction
     function [9:0] min10;
         input [9:0] a;
         input [9:0] b;
@@ -903,6 +1012,9 @@ module n64_rdp (
     wire        sh_ld = tri_w && w0[58] && have >= 5'd4 && have < 5'd12;
     wire        tx_ld = tri_w && w0[57]
                       && (w0[58] ? have >= 5'd12 && have < 5'd20 : have >= 5'd4 && have < 5'd12);
+    // Depth's two words come after both.
+    wire [4:0]  z_at  = 5'd4 + {1'b0, w0[58], 3'd0} + {1'b0, w0[57], 3'd0};
+    wire        zx_ld = tri_w && w0[56] && (have == z_at || have == z_at + 5'd1);
     reg  [3:0]  an;
     wire [26:0] a_v;
     wire [1:0]  off_x, off_y;
@@ -915,6 +1027,9 @@ module n64_rdp (
     wire [31:0]  sh_now;
     wire [95:0]  tx_start, tx_dx, tx_de, tx_dy;
     wire [47:0]  tx_now;
+    wire [31:0]  z_start, z_dx, z_de, z_dy;
+    wire [17:0]  z_now;
+    wire [3:0]   z_dzp;
     genvar g;
     generate
         for (g = 0; g < 4; g = g + 1) begin : g_sh
@@ -946,17 +1061,35 @@ module n64_rdp (
                 .dx    (tx_dx[32 * g +: 32]),
                 .de    (tx_de[32 * g +: 32]),
                 .dy    (tx_dy[32 * g +: 32]),
-                .v_we  (state == S_ATTR && an == g + 5),
+                .v_we  (state == S_ATTR && an == g + 5 && p_tex),
                 .v_d   (a_v),
                 .step  (t_step),
                 .at    (tx_now[16 * g +: 16])
             );
         end
     endgenerate
+    n64_rdp_zattr u_zattr (
+        .clk   (clk),
+        .ld    (zx_ld),
+        .ld_hi (have != z_at),
+        .ld_d  (word),
+        .start (z_start),
+        .dx    (z_dx),
+        .de    (z_de),
+        .dy    (z_dy),
+        .v_we  (state == S_ATTR && an == 4'd8),
+        .v_d   (a_v),
+        .step  (v1),
+        .off_x (off_x),
+        .off_y (off_y),
+        .z     (z_now),
+        .dz    (z_dzp)
+    );
 
     // One datapath brings an attribute to a line's first pixel, an
     // attribute a clock and its sum the clock after, in 32 bits of which
-    // shade uses the low 25:
+    // shade uses the low 25 — shade's four, then S, T and W, then depth,
+    // as many as the triangle has and the modes want:
     //   the edge's value   START + DE * lines, less its low nine bits
     //   back up the edge   + 3/4 (DE - DY), each less its low nine bits,
     //                      when the value was taken on the last subline
@@ -1004,11 +1137,17 @@ module n64_rdp (
                 a_de    = tx_de[63:32];
                 a_dy    = tx_dy[63:32];
             end
-            default: begin
+            3'd6: begin
                 a_start = tx_start[95:64];
                 a_dx    = tx_dx[95:64];
                 a_de    = tx_de[95:64];
                 a_dy    = tx_dy[95:64];
+            end
+            default: begin
+                a_start = z_start;
+                a_dx    = z_dx;
+                a_de    = z_de;
+                a_dy    = z_dy;
             end
         endcase
     end
@@ -1025,7 +1164,7 @@ module n64_rdp (
     // TEX1 is the first texture of the pixel before when the major edge
     // is on the right: the texture's attributes then start a pixel back.
     wire signed [12:0] f_nx0  = {3'b000, lx} - {mx[27], mx[27:16]};
-    wire signed [12:0] f_nx   = f_nx0 - {12'd0, lb && an[2]};
+    wire signed [12:0] f_nx   = f_nx0 - {12'd0, lb && an[2] && an[1:0] != 2'd3};
     wire signed [30:0] p_xl   = f_dxl * f_nx;
     wire signed [22:0] p_xh   = f_dxh * f_nx;
     wire [24:0] a_t  = {{2{a_de[31]}}, a_de[31:9]} - {{2{a_dy[31]}}, a_dy[31:9]};
@@ -1093,6 +1232,11 @@ module n64_rdp (
     assign      lb       = need_n && !e_lm;
     wire        has2     = need_0 && need_1;
     wire        filt     = om_filt && !copy_mode;
+    // Depth in this primitive: read before a piece, written after it;
+    // and a triangle's, brought to the line's first pixel with the rest.
+    wire        z_rd     = om_zcmp && !om_cyc[1];
+    wire        z_wr     = om_zupd && !om_cyc[1];
+    wire        z_attr   = p_z && (om_zcmp || om_zupd) && !om_zsrc;
     wire        fs_last  = !filt || fs == 2'd3;
     wire        go       = state == S_PIX && gcnt != 5'd0 && hold == 2'd0;
     wire        offer    = go && !tex_path;
@@ -1206,6 +1350,56 @@ module n64_rdp (
     reg         put5;
     reg         vb0, vb1, vn;
 
+    // ---- depth -----------------------------------------------------------------------
+    // The pixel's depth goes down the stages with it; in stage 4 the
+    // word a piece's read left for it is taken apart and the two are
+    // compared, and the word to write is made (`Rdp::depth`,
+    // `z_decode`, `z_encode`, and the compare in `cycle_pixel`).
+    reg  [17:0] z2b, z3b, z4;
+    reg  [17:0] zr [0:15];
+    reg  [17:0] zo [0:15];
+    // A word's fourteen upper bits: three of exponent, how many ones the
+    // depth begins with, and eleven of mantissa, the bits after the zero
+    // that follows them.
+    function [17:0] z_dec;
+        input [13:0] w;
+        begin
+            case (w[13:11])
+                3'd0: z_dec = {1'b0, w[10:0], 6'd0};
+                3'd1: z_dec = {2'b10, w[10:0], 5'd0};
+                3'd2: z_dec = {3'b110, w[10:0], 4'd0};
+                3'd3: z_dec = {4'b1110, w[10:0], 3'd0};
+                3'd4: z_dec = {5'b11110, w[10:0], 2'd0};
+                3'd5: z_dec = {6'b111110, w[10:0], 1'b0};
+                3'd6: z_dec = {7'b1111110, w[10:0]};
+                default: z_dec = {7'b1111111, w[10:0]};
+            endcase
+        end
+    endfunction
+    function [13:0] z_enc;
+        input [17:0] z;
+        begin
+            z_enc = !z[17] ? {3'd0, z[16:6]} : !z[16] ? {3'd1, z[15:5]}
+                  : !z[15] ? {3'd2, z[14:4]} : !z[14] ? {3'd3, z[13:3]}
+                  : !z[13] ? {3'd4, z[12:2]} : !z[12] ? {3'd5, z[11:1]}
+                  : !z[11] ? {3'd6, z[10:0]} : {3'd7, z[10:0]};
+        end
+    endfunction
+    // With z_source_sel the primitive's depth and its dz; else the
+    // pixel's and the triangle's.
+    wire [17:0] z_px   = om_zsrc ? {pz_z, 3'd0} : z4;
+    wire [3:0]  dz_px  = om_zsrc ? pz_dz : z_dzp;
+    wire [17:0] zm_w   = zr[s4[3:0]];
+    wire [17:0] z_old  = z_dec(zm_w[15:2]);
+    wire [3:0]  dz_old = {zm_w[1:0], zm_w[17:16]};
+    wire [3:0]  dz_max = dz_px > dz_old ? dz_px : dz_old;
+    // The slack is the larger dz's power of two, eight times over: u15.3.
+    wire [18:0] slack  = 19'd8 << dz_max;
+    wire [19:0] z_lo   = {2'd0, z_px} + {1'd0, slack};
+    wire [19:0] old_hi = {2'd0, z_old} + {1'd0, slack};
+    reg         zf5, zn5, zi5, zx5;
+    reg  [17:0] zw5;
+
     // ---- the blender ---------------------------------------------------------------
     // Memory's colour and coverage, as a piece's read left them; black
     // and full when the image is not read.
@@ -1274,7 +1468,13 @@ module n64_rdp (
     // What the pixel is, decided in its last pass.
     wire [4:0]  cv_sum   = {1'b0, cv5} + {2'd0, m_cvg};
     wire        overflow = cv_sum >= 5'd8;
-    wire        blend_en = om_force || (om_aa && !overflow);
+    // The depth compare, by the mode; and an edge blends only where the
+    // pixel is not in front of memory by more than the slack.
+    wire        z_pass   = !om_zcmp || (om_zmode == 2'd3 ? zf5 && zn5 && !zx5
+                                       : om_zmode == 2'd2 ? zi5 || zx5
+                                       : zx5 || (overflow ? zi5 : zn5));
+    wire        z_far    = !om_zcmp || zf5;
+    wire        blend_en = om_force || (om_aa && !overflow && z_far);
     wire        keep_mem = om_coc && !overflow;
     wire        b_full   = bs_a == 2'd0 && bs_b == 2'd0 && al5 == 8'hFF;
     wire        draws    = !(om_ac && !om_ad && al5 < blend[7:0]);
@@ -1313,6 +1513,7 @@ module n64_rdp (
     reg  [17:0] rcp_f;
     reg  [3:0]  i_f;
     reg  [2:0]  cw_f;
+    reg  [17:0] zw_f;
     reg         use_f, dv_f, put_f;
     wire [30:0] q_r   = num_r[14:2] * rcp_f;
     wire [30:0] q_g   = num_g[14:2] * rcp_f;
@@ -1772,7 +1973,19 @@ module n64_rdp (
             // A pixel anti-aliased to no coverage is not drawn.
             put5 <= s4[4] && !(om_cvgxa && om_aa && cv_n == 4'd0);
             i5   <= s4[3:0];
+            // Farther (not in front by more than the slack), nearer
+            // (not behind by more), in front, and memory the farthest.
+            zf5  <= z_lo >= {2'd0, z_old};
+            zn5  <= {2'd0, z_px} <= old_hi;
+            zi5  <= z_px < z_old;
+            zx5  <= z_old == 18'h3FFFF;
+            // dz's lower two bits are the ninth bits, its upper two the
+            // word's lowest.
+            zw5  <= {dz_px[1:0], z_enc(z_px), dz_px[3:2]};
         end
+        z2b  <= z_now;
+        z3b  <= z2b;
+        z4   <= two ? z3b : z_now;
         vb0  <= v4;
         vb1  <= two && vb0;
         vn   <= two ? vb1 : vb0;
@@ -1789,16 +2002,25 @@ module n64_rdp (
         dv_f  <= b_dv;
         rcp_f <= b_rcp;
         cw_f  <= cvg_w;
-        put_f <= put5 && draws;
+        put_f <= put5 && draws && z_pass;
+        zw_f  <= zw5;
         i_f   <= i5;
     end
     always @(posedge clk) begin
-        if (state == S_RDAT && rd_valid && !(img_size == 2'd3 && j[0]))
+        if (state == S_RDAT && rd_valid && !zph && !(img_size == 2'd3 && j[0]))
             ma[img_size == 2'd3 ? {1'b0, j[3:1]} : j[3:0]] <= wa[22] ? 18'd0 : rd_data;
     end
     always @(posedge clk) begin
-        if (state == S_RDAT && rd_valid && img_size == 2'd3 && j[0])
+        if (state == S_RDAT && rd_valid && !zph && img_size == 2'd3 && j[0])
             mb[j[3:1]] <= wa[22] ? 18'd0 : rd_data;
+    end
+    always @(posedge clk) begin
+        if (state == S_RDAT && rd_valid && zph)
+            zr[j[3:0]] <= wa[22] ? 18'd0 : rd_data;
+    end
+    always @(posedge clk) begin
+        if (vn)
+            zo[i_f] <= zw_f;
     end
     wire        c_we = copy_mode && vf;
     always @(posedge clk) begin
@@ -1809,14 +2031,52 @@ module n64_rdp (
     wire        idle_pipe = !(v1 || v2 || v3 || v2b || v3b || v4 || vb0 || vb1 || vn
                               || va || vq1 || vq2 || vq3 || vq4
                               || vb || vc || vd || ve || vf || vg);
-    wire [27:0] b_q   = pbuf[img_size == 2'd3 ? {1'b0, j[3:1]} : j[3:0]];
+    // A pixel's place in the piece as its words go out: a word a pixel
+    // for depth, and two for a 32-bit colour.
+    wire [3:0]  b_i   = (img_size == 2'd3 && !zph) ? {1'b0, j[3:1]} : j[3:0];
+    wire [27:0] b_q   = pbuf[b_i];
     wire        b_put = b_q[27];
     wire [2:0]  b_cw  = b_q[26:24];
     wire [23:0] b_rgb = b_q[23:0];
 
-    wire [17:0] one_data = copy_mode ? {b_rgb[0], b_rgb[0], b_rgb[15:0]} : img_size == 2'd3
-        ? (j[0] ? {2'b00, b_rgb[7:0], b_cw, 5'd0} : {1'b0, b_rgb[8], b_rgb[23:8]})
-        : {b_cw[1:0], b_rgb[23:19], b_rgb[15:11], b_rgb[7:3], b_cw[2]};
+    // Dither, as the colour goes out: by the pixel's X — a piece begins
+    // a multiple of four pixels into its line — and its Y, or Y's bits
+    // 2:1 when the scissor keeps one field, an entry of the magic square
+    // or of the Bayer matrix; a channel whose low three bits exceed it
+    // goes up to the next multiple of eight, held to 255.
+    wire [1:0]  d_x   = lx[1:0] + b_i[1:0];
+    wire [1:0]  d_y   = sc_field ? sp_y[2:1] : sp_y[1:0];
+    function [2:0] d_th;
+        input       bayer;
+        input [3:0] at;
+        begin
+            case ({bayer, at})
+                5'h00: d_th = 3'd0; 5'h01: d_th = 3'd6; 5'h02: d_th = 3'd1; 5'h03: d_th = 3'd7;
+                5'h04: d_th = 3'd4; 5'h05: d_th = 3'd2; 5'h06: d_th = 3'd5; 5'h07: d_th = 3'd3;
+                5'h08: d_th = 3'd3; 5'h09: d_th = 3'd5; 5'h0A: d_th = 3'd2; 5'h0B: d_th = 3'd4;
+                5'h0C: d_th = 3'd7; 5'h0D: d_th = 3'd1; 5'h0E: d_th = 3'd6; 5'h0F: d_th = 3'd0;
+                5'h10: d_th = 3'd0; 5'h11: d_th = 3'd4; 5'h12: d_th = 3'd1; 5'h13: d_th = 3'd5;
+                5'h14: d_th = 3'd4; 5'h15: d_th = 3'd0; 5'h16: d_th = 3'd5; 5'h17: d_th = 3'd1;
+                5'h18: d_th = 3'd3; 5'h19: d_th = 3'd7; 5'h1A: d_th = 3'd2; 5'h1B: d_th = 3'd6;
+                5'h1C: d_th = 3'd7; 5'h1D: d_th = 3'd3; 5'h1E: d_th = 3'd6; default: d_th = 3'd2;
+            endcase
+        end
+    endfunction
+    wire [2:0]  d_t   = d_th(om_dith[0], {d_y, d_x});
+    function [7:0] dith;
+        input [7:0] c;
+        input [2:0] t;
+        begin
+            dith = c[2:0] <= t ? c : c[7:3] == 5'd31 ? 8'hFF : {c[7:3] + 5'd1, 3'd0};
+        end
+    endfunction
+    wire [23:0] d_rgb = om_dith[1] ? b_rgb
+                      : {dith(b_rgb[23:16], d_t), dith(b_rgb[15:8], d_t), dith(b_rgb[7:0], d_t)};
+
+    wire [17:0] one_data = copy_mode ? {b_rgb[0], b_rgb[0], b_rgb[15:0]} : zph ? zo[j[3:0]]
+        : img_size == 2'd3
+        ? (j[0] ? {2'b00, d_rgb[7:0], b_cw, 5'd0} : {1'b0, d_rgb[8], d_rgb[23:8]})
+        : {b_cw[1:0], d_rgb[23:19], d_rgb[15:11], d_rgb[7:3], b_cw[2]};
 
     // A piece: sixteen pixels at most, eight of 32 bits.
     wire [4:0]  c_max = img_size == 2'd3 ? 5'd8 : 5'd16;
@@ -1852,6 +2112,7 @@ module n64_rdp (
             dp_ready   <= 1'b0;
             have       <= 5'd0;
             rcnt       <= 2'd0;
+            zph        <= 1'b0;
         end else begin
             if (dp_clear)
                 irq <= 1'b0;
@@ -1926,6 +2187,7 @@ module n64_rdp (
                         e_yh <= c[13:0];
                         p_shade <= op[2];
                         p_tex   <= op[1];
+                        p_z     <= op[0];
                         p_rect  <= 1'b0;
                         // What a triangle draws in copy mode is not
                         // described: nothing, here.
@@ -1947,6 +2209,7 @@ module n64_rdp (
                         e_dxl <= 30'd0;
                         p_shade <= 1'b0;
                         p_tex   <= 1'b0;
+                        p_z     <= 1'b0;
                         p_rect  <= 1'b1;
                         // A plain rectangle is a textured one with every
                         // texture attribute zero.
@@ -1985,6 +2248,11 @@ module n64_rdp (
                                 k4 <= c[17:9];
                                 k5 <= c[8:0];
                             end
+                            6'h2E: begin
+                                pz_z  <= c[30:16];
+                                pz_dz <= top16(c[15:0]);
+                            end
+                            6'h3E: zimg <= c[23:1];
                             6'h2D: begin
                                 sc_xh    <= c[55:44];
                                 sc_yh    <= c[43:32];
@@ -2010,6 +2278,11 @@ module n64_rdp (
                                 om_cvgxa <= c[12];
                                 om_coc  <= c[7];
                                 om_imrd <= c[6];
+                                om_zsrc <= c[2];
+                                om_zcmp <= c[4];
+                                om_zupd <= c[5];
+                                om_zmode <= c[11:10];
+                                om_dith <= c[39:38];
                             end
                             6'h37: fill <= c[31:0];
                             6'h38: begin
@@ -2123,13 +2396,15 @@ module n64_rdp (
                     xq     <= lx;
                     xt     <= lb ? lx - 10'd1 : lx;
                     piece0 <= 1'b1;
-                    an     <= p_shade ? 4'd0 : 4'd4;
+                    zw     <= zimg + {2'd0, yw} + {13'd0, lx};
+                    an     <= p_shade ? 4'd0 : p_tex ? 4'd4 : 4'd7;
                     state  <= !drawable ? S_WALK : fill_mode ? S_BREQ
-                            : ((p_shade || p_tex) && !copy_mode) ? S_ATTR : S_CHUNK;
+                            : ((p_shade || p_tex || z_attr) && !copy_mode) ? S_ATTR : S_CHUNK;
                 end
                 S_ATTR: begin
-                    an <= an + 4'd1;
-                    if (an == (p_tex ? 4'd7 : 4'd4))
+                    // Shade's four, S, T and W, depth: what the triangle has.
+                    an <= (an == 4'd4 && !p_tex) ? 4'd7 : an + 4'd1;
+                    if (an == (z_attr ? 4'd8 : p_tex ? 4'd7 : 4'd4))
                         state <= S_CHUNK;
                 end
                 S_CHUNK: begin
@@ -2148,8 +2423,19 @@ module n64_rdp (
                     pwords <= img_size == 2'd3 ? {c_n, 1'b0} : {1'b0, c_n};
                     wsave <= wa;
                     j     <= 12'd0;
-                    // With image read the piece's words are read first.
-                    state <= (om_imrd && !copy_mode) ? S_RREQ : S_PIX;
+                    zs    <= zw;
+                    zw    <= zw + {18'd0, c_n};
+                    pn    <= c_n;
+                    // With a depth compare the piece's depth is read
+                    // first, and with image read its colour.
+                    if (z_rd && !copy_mode) begin
+                        wa    <= zw;
+                        nleft <= {7'd0, c_n};
+                        zph   <= 1'b1;
+                        state <= S_RREQ;
+                    end else begin
+                        state <= (om_imrd && !copy_mode) ? S_RREQ : S_PIX;
+                    end
                 end
                 S_RREQ: begin
                     bcnt <= blen;
@@ -2169,7 +2455,8 @@ module n64_rdp (
                                 wa    <= wsave;
                                 j     <= 12'd0;
                                 nleft <= {6'd0, pwords};
-                                state <= S_PIX;
+                                zph   <= 1'b0;
+                                state <= (zph && om_imrd) ? S_RREQ : S_PIX;
                             end
                         end
                     end
@@ -2210,9 +2497,24 @@ module n64_rdp (
                         j     <= j + 12'd1;
                         nleft <= nleft - 12'd1;
                         bcnt  <= bcnt - 5'd1;
-                        if (bcnt == 5'd1)
-                            state <= nleft != 12'd1 ? S_BREQ
-                                   : (fill_mode || pleft == 11'd0) ? S_WALK : S_CHUNK;
+                        // After a piece's colour, its depth; then the colour's
+                        // end, where the next piece begins.
+                        if (bcnt == 5'd1) begin
+                            if (nleft != 12'd1) begin
+                                state <= S_BREQ;
+                            end else if (!zph && z_wr && !fill_mode && !copy_mode) begin
+                                zph   <= 1'b1;
+                                wa    <= zs;
+                                j     <= 12'd0;
+                                nleft <= {7'd0, pn};
+                                state <= S_BREQ;
+                            end else begin
+                                if (zph)
+                                    wa <= wsave + {17'd0, pwords};
+                                zph   <= 1'b0;
+                                state <= (fill_mode || pleft == 11'd0) ? S_WALK : S_CHUNK;
+                            end
+                        end
                     end
                 end
                 S_LD0: begin
