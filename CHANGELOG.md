@@ -7,6 +7,184 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.10](https://github.com/KarpelesLab/reticle/compare/v0.0.9...v0.0.10) - 2026-12-04
+
+### Added
+
+- *(ip)* n64_rdp has the Z-buffer and dither
+- *(ip)* MI's repeat mode in RTL, armed in n64_mi and written by n64_rdram_cpu
+- *(ip)* n64_rdram stores the ninth bits, for the ports that have them
+- *(ip)* n64_rdp has 2-cycle mode, image read and the blender
+- *(ip)* n64_rdp samples a texture in 1-cycle mode
+- *(ip)* n64_rdp has TMEM, the three loads and copy mode
+- *(examples)* the n64 console on n64_rsp after its timing pass
+- *(ip)* n64_rsp has the XBUS port, DMEM for the RDP beside a running core
+- *(ip)* n64_rsp keeps its instruction in a register, and queues a second SP DMA
+- *(examples)* the n64 console has the RDP's first stage, and fills a rectangle
+- *(examples)* the n64 console's processor has its caches, and a line is one burst
+- *(examples)* the n64 console has the RSP, boots a libdragon ROM's way, and runs in lockstep with the executor
+- *(examples)* the n64 console takes the processor's FPU and the new sdram_burst
+- *(examples)* the n64 console has a picture, sound and a controller
+- *(ip)* n64_si, the Serial Interface with the PIF's RAM and a controller
+- *(ip)* n64_ai, the Nintendo 64's Audio Interface
+- *(ip)* n64_vi, the Nintendo 64's Video Interface without its filter
+- *(examples)* n64, a console that boots a program out of SDRAM and prints
+- *(ip)* n64_pi, the Nintendo 64's Parallel Interface
+- *(ip)* n64_mi, the Nintendo 64's MIPS Interface
+- *(ip)* n64_rdram, the Nintendo 64's RDRAM on SDRAM, and the RI registers
+- *(ip)* n64_rdp has a pixel pipeline, the combiner in DSP48E1 and shade
+- *(ip)* the H.264 decoder decodes CAVLC B slices with spatial direct prediction
+- *(ip)* h264_mvpred predicts both lists and spatial direct vectors
+- *(ip)* h264_dpb builds a B slice's two lists and its scale factors
+- *(place)* --place-rounds best, a timing-driven placement that ends on its best round
+- *(ip)* vr4300 has Status.RE, reverse endian in user mode
+- *(ip)* h264_parse tokenises B slices coded with CAVLC
+- *(ip)* n64_rdp, the RDP's first stage, held to the executor
+- *(ip)* vr4300's bus says an access's size and low address bits
+- *(ip)* vr4300 has the caches behind a parameter, held to the cache corpus
+- *(ip)* the vr4300 model has the caches, and a corpus of them
+- *(ip)* the H.264 decoder applies scaling matrices
+- *(ip)* n64_rsp has SP DMA, through the console's RDRAM port
+- *(ip)* n64_rsp, the RSP's core and vector unit, held to the executor
+- *(snes)* the board can read and write battery RAM while it holds the console
+- *(ip)* cpu5a22 has HDMA
+- *(ip)* sdsp gets its echo, anomie's reading, and a voice memory in lookup tables
+- *(xray)* the loaded region grows to fit the design, up to the whole die
+- *(ip)* vr4300 has CP1, behind a parameter, held to the model
+- *(ip)* a low-speed device behind the hub is reached through the transceiver's preamble mode
+- *(ip)* usb_hid_host brings the sticks out, and reads usage ranges and the D-pad usages
+- *(ip)* snes_apu holds sdsp behind $F2/$F3 and shares its RAM with it
+- *(ip)* sdsp, the S-DSP's eight voices without its echo
+- *(ip)* sdram_burst can have a refresh held off, and the console's ROM port uses it
+- *(snes)* the cartridge on a ROM port, an SDRAM adapter for it, and the console routed
+- *(snes)* the console is put together: cpu5a22, ppu5c77 and snes_apu on one clock
+- *(ip)* ppu5c77 draws 512 dots a line: modes 5 and 6, pseudo-hi-res, interlace
+- *(ip)* ppu5c77 draws modes 2, 3, 4 and 7, direct colour and mosaic
+- *(ip)* the vr4300 model has CP1, and the executor's is held to it
+- *(ip)* h264_inter applies explicit weighted prediction in P slices
+- *(ip)* usb_hid_host, a game controller read over USB as wires
+- *(ip)* usb_host_ulpi gains a pipe, low speed, a detach seen and one hub
+- *(ip)* sd_host, an SD card host on the four-bit bus, read only
+- *(ip)* cpu5a22, the rest of the Ricoh 5A22, and the skeleton of a console round it
+- *(ip)* ppu5c77 draws sprites, windows, the sub screen and colour math
+- *(ip)* ppu5c77, the SNES picture unit's register port and mode 0/1 backgrounds
+- *(ip)* snes_apu without the DSP, and a loader written to the handshake
+- *(ip)* spc700, the Sony SPC700 held to every cycle of 256 000 vectors
+
+### Fixed
+
+- *(ip)* n64_pi holds a written word for 256 clocks, and a console test measures why
+- *(ip)* n64_pi moves PI_DRAM_ADDR and sizes blocks as n64-systemtest measures
+- *(ip)* n64_pi keeps a written word readable for IO_HOLD clocks after its bus writes
+- *(ip)* n64_rsp answers the processor in DMEM and IMEM while an SP DMA runs
+- *(xray)* an unread carry lane keeps the bypass a flip-flop of it needs
+- *(tools)* n64_systemtest_fetch.sh names its target directory
+- *(xray)* a table leaves room for a flip-flop's way only with an input carrying nothing
+- *(ip)* vr4300 drives a byte or halfword store as the register shifted into place
+- *(examples)* the n64 console on the RSP as it now is
+- *(xray)* a site the region's edge cuts from its interconnect is not placed on
+- *(snes)* the picture trace is compared in LF on every platform
+- *(xray)* a site kind the loaded region has none of is looked for further out
+- *(xray)* a DSP48E1's operand with a register is timed at that register
+- *(xray)* a region that holds the design is enough however often it was asked for
+- *(snes)* the console asks for the picture unit and sound module the library now has
+- *(ip)* vr4300 does nothing for a COP0 function that is no instruction
+- *(ip)* usb_host_sie does not retry a refused SOF as a transaction
+
+### Other
+
+- *(ip)* n64_rdp with the Z-buffer and dither: what it draws, what it costs, what holds it
+- *(ip)* depth's small print, for seven faults the lists missed
+- *(snes)* the APU's deliberate faults are thirteen, ten in the RTL
+- *(n64)* the lockstep check counts as time only what reads time, and the ROM passes it for 45 million clocks
+- *(n64)* a value given to the executor in lockstep must be a reading of time
+- *(n64)* 60 million clocks of n64-systemtest on the RTL console, and the hold that passes its decay test
+- *(n64)* the console with the RDP's five stages and this branch's blocks is 38 793 LUT6
+- *(n64)* n64-systemtest reaches its tests on the RTL console
+- *(n64)* the lockstep run says what each patched value was on both machines
+- *(n64)* the console routes at 14.57 and 14.74 ns on two seeds
+- *(ip)* n64_vi works out a row's length over three clocks
+- *(n64)* the RSP's XBUS port stays tied in the console, and why
+- *(h264)* the token queue behind the parser
+- *(ip)* h264_recon routes at 8.6 and 9.0 ns alone; the parser and h264_mvpred measured again
+- *(ip)* three registers in h264_cabac where the parser's late paths crossed into it
+- *(ip)* h264_tokin reads a segment's two sides a cycle before it compares them
+- *(snes)* what the third-party ROMs said, and why the SPC700 ones stopped after one test
+- *(snes)* Peter Lemon's ROMs may end in STP or WAI, and the SPC700 ones run on the sound module
+- *(snes_apu)* the wait Peter Lemon's SPC700 ROMs run between tests
+- *(snes)* the oracle lets go of the button, so cputest goes on after a failure
+- *(snes)* Peter Lemon's CPUTest ROMs, their PASS and FAIL read from video RAM
+- *(xray)* a flip-flop beside a carry lane nothing reads, and h264_recon's seed 2
+- *(ip)* n64_rdp with the blender: what it draws, what it costs, what holds it
+- *(ip)* the blender's small print, for five faults the lists missed
+- *(ip)* n64_rdp with textures: what it draws, what it costs, what holds it
+- where the console, decoder and flow work stood on 3 December 2026
+- *(xray)* route_through_room names leaves_room without linking a private item
+- *(n64)* the console with the RDP's third stage is 34 814 LUT6 and 26 DSP48E1
+- *(ip)* the RDP's mapped netlist a case at a time, in the RTL's clocks
+- *(ip)* the RDP's corpus on the netlist the flow maps it to
+- *(xray)* h264_parse on three seeds, the whole die against the region the flow chooses
+- *(n64)* the console meets 62.5 MHz on two seeds, 15.32 and 14.83 ns
+- *(n64)* a byte and a halfword stored to SP memory and PIF RAM, in lockstep
+- *(n64)* the ROM on the RTL agrees with the executor for five million steps
+- *(n64)* the executor has MI's repeat mode, and the ROM's five tests of it pass
+- *(ip)* n64_rsp's register port is registered both ways, and LTV's transposition is a flag
+- *(n64)* the console's size with the RDP's second stage under it
+- *(n64)* the megabyte passes, the cached console is late, and where the path runs
+- *(n64)* the plan and the library list with both branches' facts
+- *(n64)* the console with the RSP routes at 15.99 ns of 16
+- *(n64)* the ROM's boot in lockstep, repeated on the RSP as it now is
+- *(n64)* the megabyte test has a verdict: it passes
+- *(n64)* the cache software can observe belongs inside the processor
+- *(n64)* steps 4 and 5 as built, and what a board is given
+- *(n64)* what building step 3 showed of the plan and its contracts
+- *(sdram_burst)* the SDRAM model is a module other tests can use
+- *(ip)* the footprint table after cpu5a22 registered the core's bus
+- *(ip)* a crafted B stream and a random merge test for three faults that passed
+- *(snes)* the whole console routes at 10.80 and 10.57 ns, and what it took
+- *(snes)* the core two clocks behind its byte, the cycle's length and the sound decode registered
+- *(ip)* cpu5a22 registers the core's address, data and strobes on their way out
+- *(xray)* the N64 harness built again with the code as committed
+- *(xray)* a --region without its clock row is given it, shown on blink
+- *(xray)* no second route for a design half a period late
+- *(snes)* what somebody else's test ROMs said, and the loader's owed verdict
+- *(sim)* the compiled engine leaves out operations whose inputs did not change
+- *(n64)* the executor test's excuse list, as rustfmt wants one entry
+- *(ip)* vr4300 with its FPU and caches routes at 12 to 13 ns, and the account of Status.RE
+- *(ip)* vr4300's units start from the decode, and the multiplicand is registered
+- *(ip)* vr4300 judges an address's segment a state early, and registers the TLB match
+- *(ip)* a crafted stream for the B-slice syntax libx264 never writes
+- *(n64)* the RDP's pipeline rule by rule, and what a console holds of it
+- *(n64)* the RDP model has its pixel pipeline, and a console's shade
+- *(n64)* the RDP model has shade, and texture on a rectangle; the blender meets libdragon's constants
+- *(n64)* 4 463 console pictures are the RDP model's: every triangle shape, and the ninth bits
+- *(n64)* the executor's RDP against a console's framebuffers, 511 pictures of them
+- *(n64)* the RDP's model as begun, what holds it, and the witnesses found
+- *(n64)* the executor has an RDP: registers, every command, fill, copy and flat primitives
+- *(ip)* vr4300's caches route at 15.8 ns, and the account of them
+- *(fpga)* the same placement and route in fewer instructions
+- *(fpga)* a DSP48E1 with one operand register is timed as having none
+- *(ip)* the footprint table after cpu5a22 gained HDMA
+- *(n64)* the executor has the processor's caches, and the ROM's nine pass
+- *(ip)* n64_rsp is 8 600 lookup tables and 1.9 clocks an instruction
+- *(ip)* n64_rsp is 16 800 lookup tables and routes at 15.7 ns
+- *(snes)* somebody else's test ROMs run on the console, and say Success
+- *(xray)* the whole decoder and a 72-block-RAM console, built with no region named
+- *(ip)* the footprint table after cpu5a22 gained its quiet output
+- *(n64)* the executor has the RSP, and the ROM's RSP tests pass on it
+- *(ip)* vr4300 routed at 13.6 ns without its FPU and 14.2 ns with it
+- *(ip)* the vr4300 FPU is 4 300 lookup tables, not 8 250
+- *(ip)* the CP1 corpus lands on ties, and tininess is measured
+- *(snes)* how a consumer gets 512 pixels a line from the picture unit
+- *(snes)* pix_valid is twenty clocks behind its dot, and why
+- *(ip)* cpu5a22 and sd_host join the footprint table and the mapped-equivalence proof
+- *(n64)* the ROM fetch script says first that it changes the machine
+- *(n64)* an executor that runs n64-systemtest as a ROM, in seconds
+- *(ip)* sd_host's README, its place in the library, and its timing
+- *(snes)* what the picture unit does about sprites and colour math, and who says so
+- *(snes)* the picture unit's contract as built, and a line length that did not add up
+- *(ip)* ppu5c77 is held to nine more planted faults, and one found a hole
+
 ## [0.0.9](https://github.com/KarpelesLab/reticle/compare/v0.0.8...v0.0.9) - 2026-12-01
 
 ### Added
