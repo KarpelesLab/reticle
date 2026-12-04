@@ -19,9 +19,10 @@ what the FPGA flow reports; *What is checked* says which is which.
 
 It decodes what its stages decode: CAVLC or CABAC I and P slices of 8-bit
 4:2:0 frame pictures, with the 4x4 or the 8x8 transform, explicit
-weighted prediction and scaling matrices; and, since 3 December 2026,
-**CAVLC B slices with spatial direct prediction**, bi-predicted with
-the default, implicit or explicit weights. *Not done* is at the end. (This
+weighted prediction and scaling matrices; and **B slices**, bi-predicted
+with the default, implicit or explicit weights: CAVLC ones with spatial
+direct prediction since 3 December 2026, and since 4 December CABAC ones
+and temporal direct prediction. *Not done* is at the end. (This
 package was written when the stages decoded CAVLC and the 4x4 transform
 only; CABAC in `h264_parse` and the 8x8 tools in `h264_recon` landed
 beside it, then weighted prediction in `h264_inter` and scaling matrices
@@ -177,7 +178,8 @@ md5 of the frame ffmpeg's decoder wrote (`testdata/ip/h264/*.md5`, which
 | scaling matrices | `dec_applies_scaling_matrices`: `cqm_p_64x48` (x264's `cqm=jvt`, the default lists in the PPS, with weighted prediction) and `craft_scl` (lists in the SPS, in the PPS and in both, every fall-back of Table 7-2, lists that end early, then a period with none), 16 pictures, in the gate; three `fault_*` tests. By hand the same day (`dec_tries_the_streams_named`): `i8_cqm_128x96`, both frames | **checked**, every frame against ffmpeg's, `status` 0, for weights from 6 to 48 under parameter set ids 0 |
 | B slices: both lists, spatial direct prediction, implicit weighted bi-prediction, two-list boundary strengths, output order | `dec_decodes_b_slices`: `b_cavlc_64x48` and `b_cavlc_skip_64x48`, 16 pictures, 8 of them B, in the gate; `dec_decodes_b_slices_under_back_pressure`: the same with every port stalling three cycles in ten and `REORDER` 2; six `fault_*` tests | **checked**, every frame against ffmpeg's in ffmpeg's order, `status` 0, for what libx264 wrote: weighted_bipred_idc 2 with w1 of 21 to 53, lists of one to three entries, B_Skip, B_Direct_16x16, direct sub-macroblocks, list modification. Not explicit B weights, the plain mean, two entries in list 1 or sub-macroblocks below 8x8: those are checked against the software model stage by stage (`tests/ip_h264_inter.rs`, `tests/ip_h264_dpb.rs`) and not end to end |
 | a reference B picture as the co-located picture, the list exchange, one picture through both lists across an edge | `dec_decodes_b_direct_from_a_b_picture_and_crossed_lists`: `craft_b_direct`, 5 pictures, with the plain mean of two predictions; three `fault_*` tests | **checked**, every frame against ffmpeg's, `status` 0 |
-| temporal direct prediction is flagged, not hidden | `dec_flags_temporal_direct_it_does_not_decode`: `craft_b_syntax` differs from ffmpeg at frame 2 with `status` 0x80 | **checked**; to be rewritten when temporal direct is built |
+| temporal direct prediction | `dec_decodes_temporal_direct`: `craft_b_syntax` (7 pictures: two temporal-direct B pictures beside two spatial ones, sub_mb_types 4 to 12, explicit B weights, two entries in list 1), `craft_b_temporal` (5: a co-located picture predicted from list 1 alone), `b_temporal_cavlc_64x48` (8) and `b_temporal_pyr_64x48` (10), in the gate; five `fault_temporal_*` tests | **checked**, every frame against ffmpeg's, `status` 0. *Until 4 December 2026 this row was "temporal direct prediction is flagged, not hidden": `dec_flags_temporal_direct_it_does_not_decode` asserted that `craft_b_syntax` differed from ffmpeg at frame 2 with `status` 0x80; the test was rewritten to assert that it decodes* |
+| B slices with CABAC | `dec_decodes_cabac_b_slices`: `craft_cabac_b` and `b_pyramid_64x48` in the gate; `dec_decodes_every_cabac_b_stream` (ignored: ten minutes here), run on 4 December 2026: **all seven streams of the corpus with CABAC B slices, 53 pictures, every frame matches ffmpeg, `status` 0** — those two, `b_spatial_64x48` (the plain mean), `b_temporal_64x48`, `high_8x8_64x48`, `high_cqm_64x48` (scaling matrices), `high_mix_128x96`. `high_cqm_64x48` is the stream `dec_reports_a_stream_it_cannot_decode` stopped at its first B slice until 2 December, and the parser refused until 4 December | **checked**, every frame against ffmpeg's, `status` 0 |
 | a stream outside the scope is refused | `dec_reports_a_stream_it_cannot_decode`: scaling lists in an SPS of id 5 (`craft_scl_far`), which is past the ids lists are kept for, give `status[0]` and no frame | **checked** for that stream. The test asserted this of `high_cqm_64x48` until scaling matrices were decoded (2 December 2026), and of a CABAC stream before that. `high_cqm_64x48` itself now shows its I and two P pictures and stops at its first B slice with `status` 0x07, three of six frames out (by hand) |
 | 80 macroblock rows, and 45 macroblock columns, in the 720x1280 frame layout | `dec_decodes_the_full_height_and_the_full_width`: `tall_32x1280` (2 x 80 macroblocks, I and P) and `wide_720x32` (45 x 2, I and two P) with `TW` 23 and `TH` 40, in the gate; `fault_tall_picture_in_the_landscape_layout`: the tall one fails in the default layout | **checked**, every frame against ffmpeg's |
 | 720x1280 whole | `dec_decodes_720x1280` (ignored; the stream is made by `tools/h264_streams.sh --hd`) | see *Full-size pictures* |
@@ -214,6 +216,11 @@ elaborates, and each must make a stream fail:
 | colZeroFlag from the co-located block's list 0 alone | `craft_b_direct` | frame 1 differs |
 | list 1's first two entries not exchanged | `craft_b_direct` | frame 4 differs |
 | boundary strengths list for list only, not across lists | `craft_b_direct` | frame 4 differs |
+| MapColToList0 taken as 0 | `b_temporal_cavlc_64x48` | frame 4 differs |
+| temporal direct's mvL1 left zero | `b_temporal_cavlc_64x48` | frame 1 differs |
+| the scaled vector without its rounding term | `b_temporal_cavlc_64x48` | frame 1 differs |
+| the co-located block's motion from list 0 alone | `craft_b_temporal` | frame 1 differs (`b_temporal_pyr_64x48` and `b_pyramid_64x48` both still matched with it in) |
+| one picture's co-located vectors kept, not two | `b_temporal_pyr_64x48` | frame 1 differs, `status` 0x80 |
 
 Eleven more were tried on `tests/ip_h264_dpb.rs` once, by hand, and each
 failed it: operation 4's bound off by one, picNumL0NoWrap not wrapped,
@@ -349,15 +356,18 @@ measurement that means something.
   — where the first used to show four frames and stop with `status`
   0x07. *Since later that day both decode and match ffmpeg
   (`dec_decodes_b_slices`).*
-- **Temporal direct prediction** (direct_spatial_mv_pred_flag 0): the
-  co-located picture's vectors are not kept, the direct macroblocks get
-  spatial vectors, and `status[7]` says so. `craft_b_syntax` is the
-  stream of the corpus that shows it. Likewise
-  direct_8x8_inference_flag 0.
-- **CABAC B slices**: refused by the parser as before (`ERROR` 4,
-  `status[0]`), which is most of the corpus's streams with B pictures:
-  every one but `b_cavlc_64x48`, `b_cavlc_skip_64x48` and
-  `craft_b_syntax`.
+- ~~**Temporal direct prediction**~~ — built on 4 December 2026
+  (`dec_decodes_temporal_direct`), for co-located pictures among the two
+  reference pictures decoded last: an older one raises `status[7]`
+  (`col_miss`), and a pyramid deeper than three B pictures would need
+  `h264_mvpred`'s `MCB` raised (its header works out why).
+  direct_8x8_inference_flag 0 still raises `status[7]`. *This item read:
+  "the co-located picture's vectors are not kept, the direct macroblocks
+  get spatial vectors, and `status[7]` says so".*
+- ~~**CABAC B slices**~~ — decoded since 4 December 2026
+  (`dec_decodes_cabac_b_slices`). *This item read: "refused by the
+  parser as before (`ERROR` 4, `status[0]`), which is most of the
+  corpus's streams with B pictures".*
 - **A real reorder depth**: `REORDER` is still a parameter. B streams
   come out in the right order at any value that is large enough —
   left at 16, when the buffer fills — and `b_cavlc_64x48` needs 2.

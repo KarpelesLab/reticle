@@ -294,12 +294,15 @@ Resolved by the parser:
   (I_PCM neighbours count 16, skipped ones 0);
 - the whole of CAVLC: coeff_token, trailing ones, levels with suffixLength
   adaptation, total_zeros, run_before, to (position, level) pairs;
-- **the whole of CABAC** (9.3) for I and P slices: the context variables
+- **the whole of CABAC** (9.3) for I, P and (since 4 December 2026) B
+  slices: the context variables
   from SliceQPY and cabac_init_idc, the arithmetic decoding engine, every
   binarisation, and every ctxIdxInc that looks at a neighbour (mb_skip_flag,
   mb_type, coded_block_pattern, mb_qp_delta, ref_idx, mvd,
   intra_chroma_pred_mode, coded_block_flag, transform_size_8x8_flag), kept
-  across the picture in a second line buffer. A CABAC slice's tokens are a
+  across the picture in a second line buffer — for a B slice with
+  ref_idx and mvd per list, and B_Skip and B_Direct_16x16 as 9.3.3.1.1
+  counts them. A CABAC slice's tokens are a
   CAVLC slice's but for the 8x8 block above: mb_skip_flag is a P_Skip
   macroblock like one of an mb_skip_run, mb_type and coded_block_pattern
   are the same numbers, and no token says which coder a macroblock came
@@ -330,7 +333,7 @@ Left to later stages:
 | 1 | unsupported SPS: chroma_format_idc ≠ 1, bit depth ≠ 8, frame_mbs_only_flag = 0, or a picture wider than the line buffer |
 | 2 | unsupported PPS: num_slice_groups_minus1 > 0 (FMO) |
 | 3 | a slice names a PPS or SPS that was never received |
-| 4 | unsupported slice: a B slice with CABAC (a CAVLC one is tokenised since 3 December 2026), SP or SI; a scaling matrix in an SPS whose seq_parameter_set_id is above 3 or a PPS whose pic_parameter_set_id is above 7, which is as far as lists are kept; or a slice that names another PPS than its picture's first slice did when either has a matrix (the matrices are sent once a picture). *Until 2 December 2026: "B, SP or SI, or scaling matrices", every one* |
+| 4 | unsupported slice: SP or SI; a scaling matrix in an SPS whose seq_parameter_set_id is above 3 or a PPS whose pic_parameter_set_id is above 7, which is as far as lists are kept; or a slice that names another PPS than its picture's first slice did when either has a matrix (the matrices are sent once a picture). *Until 2 December 2026: "B, SP or SI, or scaling matrices", every one; until 4 December "a B slice with CABAC (a CAVLC one is tokenised since 3 December 2026), SP or SI"* |
 | 5 | invalid syntax in slice data: no coeff_token matches, mb_type out of range, TotalCoeff + total_zeros too large, a run longer than the zeros left, a level out of range, a macroblock past the end of the picture; with CABAC, a ref_idx, mb_qp_delta, mvd or level whose binarisation runs past what the element can hold |
 | 6 | the slice NAL ended inside a macroblock; with CABAC, the arithmetic decoder needed a bit the NAL unit does not have |
 
@@ -352,7 +355,8 @@ carries one it never uses decodes cleanly.
 
 ### 1.9 Room left
 
-- **CABAC** is written, for I and P slices; it added no token. Category 7
+- **CABAC** is written, for I and P slices and (4 December 2026) B
+  slices; it added no token. Category 7
   (LumaLevel8x8) and positions up to 63, which were in the format for it,
   are now emitted.
 - **8x8 transform**: `I8_MODE`, `MB_CBP[8]` and category 7 exist now.
@@ -398,14 +402,22 @@ takes what comes. B_Skip, B_Direct_16x16 and direct sub-macroblocks have
 theirs like any other. *This paragraph ended "and a B macroblock gets
 none until list 1 is written."*
 
-It needs four wires of `h264_dpb`, which is behind it: `frame_idx`,
+It needs wires of `h264_dpb`, which is behind it: `frame_idx`,
 `map_valid`, `col_frame` and `col_short` — where direct prediction's
-one bit an 8x8 of each reference picture is kept, and which picture's a
-slice reads. `ip/video/h264_inter/rtl/h264_mvpred.v`'s header says why
+memory of each reference picture is kept, and which picture's a slice
+reads — and, for temporal direct prediction, the slice's lists by slot
+(`map_frames`, `map1_frames`, `map_used`) and its scale factors on a
+read port of their own (`dsf_addr`, `dsf_data`, the table `iw_*`
+reads). `ip/video/h264_inter/rtl/h264_mvpred.v`'s header says why
 values from a block further down the stream are the right ones when
-they are used. Spatial direct prediction only (8.4.1.2.2), and
-direct_8x8_inference_flag 1: `h264_dpb` raises `status[7]` at a slice
-that needs the other.
+they are used. Spatial (8.4.1.2.2) and, since 4 December 2026,
+temporal (8.4.1.2.3) direct prediction, with direct_8x8_inference_flag
+1: `h264_dpb` raises `status[7]` at a slice that needs the other. The
+co-located vectors temporal direct needs are kept for the two
+reference pictures decoded last; a macroblock whose co-located picture
+is older raises `col_miss`, which `h264_dec` makes `status[7]` too
+(`ip/video/h264_inter/README.md`, *B slices*, says why two). *Until 4
+December this said "Spatial direct prediction only".*
 
 | tag | name | data |
 |---|---|---|
@@ -518,13 +530,16 @@ What the tokens must keep for it:
 
 **Checked** against ffmpeg through the whole decoder for the implicit
 weights libx264 writes by default (`b_cavlc_64x48`, `b_cavlc_skip_64x48`:
-w1 of 21, 32, 38, 42 and 53). The default mean and explicit weights in
-a B slice are **checked against the software model only**, `h264_inter`
-alone fed the model's vectors (`tests/ip_h264_inter.rs`,
-`inter_matches_the_model_on_b_slices`: `b_spatial_64x48` and
-`craft_b_syntax`): no stream that has either decodes end to end yet —
-the corpus's weighted_bipred_idc 0 streams are CABAC, and
-`craft_b_syntax` has temporal direct pictures.
+w1 of 21, 32, 38, 42 and 53), and since 4 December 2026 for the other
+two as well: explicit weights in a B slice in `craft_b_syntax`, whose
+temporal direct pictures held it back until then, and the plain mean
+in `craft_b_direct`, `b_spatial_64x48` and `craft_cabac_b`
+(`tests/ip_h264_dec.rs`). *Until 4 December this said that the default
+mean and explicit weights were checked against the software model only,
+`h264_inter` alone fed the model's vectors
+(`inter_matches_the_model_on_b_slices`), because no stream with either
+decoded end to end — the corpus's weighted_bipred_idc 0 streams were
+CABAC, and `craft_b_syntax` had temporal direct pictures.*
 
 ## The decoded picture buffer: `h264_dpb`, and the decoder joined
 
@@ -552,11 +567,13 @@ token back, which is all the flow control a picture needs; and it sees
 | `map1_frames[63:0]`, `map1_used[15:0]` | list 1 of a B slice, the same way, under the same `map_valid` |
 | `col_frame[3:0]`, `col_short` | RefPicList1[0], the co-located picture of direct prediction: its slot, and whether it is a short-term reference. For `h264_mvpred`, which is in front of this block in the stream; its header says why that is sound |
 | `iw_addr[7:0]`, `iw_data[12:0]` | the passing B slice's scale factor for `{refIdxL0, refIdxL1}`: `[10:0]` DistScaleFactor (8-197, 8-201, 8-202), signed; `[11]` list 1's picture is long-term; `[12]` list 0's is, or the two have the same order count, and there is no factor. Every pair with weighted_bipred_idc 2, refIdxL1 0 alone otherwise. A reader must be done with a slice before it lets the next one's `SLICE_QP` through |
+| `dsf_addr[7:0]`, `dsf_data[12:0]` | a second read port on the same table, for `h264_mvpred`'s temporal direct vectors, which read `{refIdxL0, 0}` (4 December 2026) |
+| `col_miss` | from `h264_mvpred`: a temporal direct macroblock's co-located vectors were not kept; it sets `status[7]` |
 | `disp_valid`, `disp_ready`, `disp_frame[3:0]`, `disp_poc[31:0]` | the next picture in output order |
 | `rel_valid`, `rel_frame[3:0]` | the display gives a slot back |
 | `reorder_max[4:0]` | what the VUI's max_num_reorder_frames would say, which the parser does not read; 16 or more is "not known" |
 | `flush` | the stream has ended: output what waits |
-| `status[7:0]` | sticky: `[0]` an `ERROR` token passed, `[1]` a gap in frame_num, `[2]` an `RPLM` named a picture that is not a reference, `[3]` no slot can ever be freed, `[4]` more than 32 MMCOs, `[5]` pic_order_cnt_type 1, `[6]` a picture was output early to free a slot, `[7]` a B slice passed whose direct prediction is not built: direct_spatial_mv_pred_flag 0, or direct_8x8_inference_flag 0 (until 3 December 2026 any B slice; until 2 December 2026 also a P slice with weighted_pred_flag) |
+| `status[7:0]` | sticky: `[0]` an `ERROR` token passed, `[1]` a gap in frame_num, `[2]` an `RPLM` named a picture that is not a reference, `[3]` no slot can ever be freed, `[4]` more than 32 MMCOs, `[5]` pic_order_cnt_type 1, `[6]` a picture was output early to free a slot, `[7]` a B slice passed whose direct prediction is not built: direct_8x8_inference_flag 0; or `col_miss` (until 3 December 2026 any B slice; until 2 December 2026 also a P slice with weighted_pred_flag; until 4 December 2026 also direct_spatial_mv_pred_flag 0) |
 
 ### What it does at each token
 
@@ -687,7 +704,7 @@ It is the golden reference of the hardware: the corpora in
 `testdata/ip/h264_*.txt` are its dumps. That is worth exactly as much as the
 model is right, so the model is held to ffmpeg, frame by frame:
 
-* **Checked:** every frame of every stream in `testdata/ip/h264/` (67
+* **Checked:** every frame of every stream in `testdata/ip/h264/` (71
   streams) decodes to the same bytes as ffmpeg's decoder: 6.1.1's for the
   first 42, 9.0.1's for the nine `i8_48x32_modes` and `high8_*` streams
   added for `h264_recon`'s High-profile tools and for the six added with
@@ -695,7 +712,10 @@ model is right, so the model is held to ffmpeg, frame by frame:
   `craft_dup_list`, `craft_reorder`, `tall_32x1280` and `wide_720x32`, which were added
   later, for `cqm_p_64x48`, `craft_scl` and `craft_scl_far`, added
   with the hardware's scaling matrices, and for `b_cavlc_skip_64x48`
-  and `craft_b_syntax`, and for `craft_b_direct`
+  and `craft_b_syntax`, and for `craft_b_direct`; 8.1.2's (the build on
+  the machine they were made on, 4 December 2026) for
+  `b_temporal_cavlc_64x48`, `b_temporal_pyr_64x48`, `craft_cabac_b` and
+  `craft_b_temporal`
   (9.0.1 reproduces the 6.1.1 digests of the two older crafted
   streams it was tried on, `craft_mmco_poc0` and `craft_pcm`). The `.md5`
   beside each stream is the md5 of each cropped I420 frame ffmpeg wrote;
@@ -788,6 +808,10 @@ would. What each covers (the full tally is
 | `craft_b_syntax` | B-slice syntax libx264 never writes, over three I_PCM references: sub_mb_type 4 to 12 (B sub-macroblocks of 8x4, 4x8 and 4x4, on either list and both); `pred_weight_table` in a B slice, for both lists, with entries left to the default and a negative weight; two entries in list 1 and three in list 0, ref_idx_l1 1; list 1 modified, alone and with list 0; both direct modes in B_Direct_16x16, B_Skip and direct sub-macroblocks. No residual |
 | `craft_b_direct` | what the B streams leave unseparated, over two I_PCM references, weighted_bipred_idc 0: a **reference B picture predicted from list 1 alone as RefPicList1[0]** of a B picture with spatial direct macroblocks (colZeroFlag from the co-located block's list 1); a B picture after all its references, whose two initial lists are equal so that **list 1's first two entries are exchanged** (8.2.4.2.3) — the first stream to have that, and the model matched ffmpeg on it at once; and in that picture one reference named through list 0 in one macroblock and list 1 in the next, where boundary strengths must compare pictures across lists. No residual |
 | `b_cavlc_skip_64x48` | the same with what that one lacks: B_Skip runs, B_Direct_16x16, direct sub-macroblocks, three references, list modification |
+| `b_temporal_cavlc_64x48` | temporal direct prediction with CAVLC, over three references, so that the co-located block's reference is not always RefPicList0[0] (MapColToList0); implicit weights |
+| `b_temporal_pyr_64x48` | temporal direct prediction in a B pyramid of three: a reference B picture as the co-located picture of the B pictures beside it, B_Skip runs |
+| `craft_b_temporal` | `craft_b_direct` with temporal direct prediction in its picture of order count 4, over three entries of list 0: the co-located picture is the reference B picture predicted from list 1 alone, so mvCol and its picture are list 1's |
+| `craft_cabac_b` | B slices with CABAC, over what libx264 leaves out of them, by `tools/h264_craft.py`'s arithmetic encoder: sub_mb_type 4 to 12, ref_idx_l1 1, every B mb_type from 0 to 22, Intra_4x4 and I_PCM inside B slices, cabac_init_idc 0 to 2, both direct modes; three references, one of them a P picture of P_L0_16x16 macroblocks that moved. No residual |
 | `weightp_64x48` | explicit weighted P prediction (and the list modification x264 writes with it) |
 | `high_8x8_64x48`, `high_cavlc_64x48` | the 8x8 transform in inter macroblocks, CABAC and CAVLC |
 | `high_cqm_64x48`, `i8_cqm_128x96` | scaling matrices (the JVT defaults, sent in the PPS) |
