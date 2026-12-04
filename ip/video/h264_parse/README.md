@@ -19,9 +19,9 @@ them.
 
 ## What it decodes, and what it reports instead
 
-Decoded: I and P slices of 4:2:0 8-bit frame pictures, **with CAVLC or
-CABAC**, which is Baseline and the parts of Main and High that do not need
-B slices — the 8x8 transform (`transform_size_8x8_flag`, Intra_8x8 modes,
+Decoded: I, P and B slices of 4:2:0 8-bit frame pictures, **with CAVLC or
+CABAC**, which is Baseline and the frame-coded parts of Main and High —
+the 8x8 transform (`transform_size_8x8_flag`, Intra_8x8 modes,
 and with CABAC the 8x8 residual block), explicit weighted prediction
 tables, multiple reference frames with list modification, and adaptive
 reference marking. Every sequence and picture parameter set is stored by
@@ -30,9 +30,11 @@ may change entropy coder from picture to picture. **Scaling matrices**
 are decoded too (since 2 December 2026): the lists of both parameter
 sets, and Table 7-2's fall-back rules applied at each picture, come out
 as `SCL` tokens — for sets with ids 0 to 3 (SPS) and 0 to 7 (PPS);
-*Scaling matrices* below says why only those. **B slices with CAVLC**
-are tokenised too (since 3 December 2026; *B slices* below) — which is
-the parser's part and no more: nothing behind it decodes one yet.
+*Scaling matrices* below says why only those. **B slices** are
+tokenised too, with CAVLC since 3 December 2026 and with CABAC since 4
+December (*B slices* below). *Until 4 December this said "B slices with
+CAVLC ... — which is the parser's part and no more: nothing behind it
+decodes one yet"; the stages behind decode them now.*
 
 Under CABAC that is the whole of 9.3 for these slices: the context
 variables from SliceQPY and cabac_init_idc, mb_skip_flag, mb_type,
@@ -46,8 +48,8 @@ with one difference that the syntax makes: an 8x8 block is one category-7
 blocks of 16 (docs/h264-decoder.md §1.6).
 
 Reported with an `ERROR` token and the NAL unit dropped
-(docs/h264-decoder.md §1.8): B slices with CABAC (with either coder,
-until 3 December 2026), SP and SI slices, slice groups (FMO),
+(docs/h264-decoder.md §1.8): SP and SI slices (and B slices with CABAC
+until 4 December 2026, with either coder until 3 December), slice groups (FMO),
 interlace, chroma other than 4:2:0, bit depth other than 8, lossless
 (`qpprime_y_zero_transform_bypass_flag`), a scaling matrix in a parameter
 set whose id is past those lists are kept for (every scaling matrix,
@@ -78,10 +80,10 @@ prediction, and everything after the residual.
 | a matrix in a parameter set with no room for lists is refused, `ERROR` 4 a slice and nothing else | `h264_parse_refuses_scaling_lists_it_has_no_room_for` | `craft_scl_far` (seq_parameter_set_id 5) |
 | the default lists in the RTL are the model's | `the_default_scaling_lists_are_what_the_generator_writes` | `rtl/h264_scl_rom.v` against `tools/gen_scl.py`; needs `python3` |
 | B slices with CAVLC: the header's list-1 fields, B_Skip, every B kind, ref_idx and mvd of both lists | `h264_parse_decodes_cavlc_b_slices_as_the_model_does` | `b_cavlc_64x48`, `b_cavlc_skip_64x48` and the crafted `craft_b_syntax`, whole, against the model run there and then (needs `python3`); *B slices* says what is still unchecked |
-| CABAC I and P slices are decoded and CABAC B slices refused, one `ERROR` code 4 each and nothing else | `h264_parse_decodes_cabac_and_refuses_b_slices` | `testdata/ip/h264/high_8x8_64x48.264` |
+| B slices with CABAC: Table 9-37 (b) and 9-38, both lists' ref_idx and mvd contexts, B_Skip and B_Direct_16x16 as neighbours, intra macroblocks in B slices | `h264_parse_decodes_cabac_b_slices_as_the_model_does` | the six libx264 streams of the corpus with CABAC B slices and `craft_cabac_b`, whole, against the model run there and then (needs `python3`); *B slices* says what the crafted one adds. *Until 4 December 2026 this row was `h264_parse_decodes_cabac_and_refuses_b_slices`: `high_8x8_64x48`'s I and P slices decoded and its B slices refused, one `ERROR` code 4 each* |
 | three deliberate faults in `h264_cabac.v` each fail the model comparison | `a_wrong_cabac_context_or_sign_is_caught` | `h264_tokens_cabac_aq_64x48.txt` |
 | the generated tables are the generator's output, and the CABAC dumps the model's | `the_cabac_tables_are_what_the_generator_writes`, `the_cabac_token_dumps_are_what_the_model_writes` | need `python3`; skip, saying so, without it |
-| every stream of `testdata/ip/h264/` whole, against the model run there and then | `h264_parse_matches_the_model_on_whole_streams` (`#[ignore]`d: minutes) | run on 3 December 2026 on this RTL: **58 streams matched whole, 249 584 tokens**, fifteen of them CABAC (80 788 tokens); the six with CABAC B slices and `craft_scl_far` refused with code 4 and nothing else. (*Before scaling matrices and CAVLC B slices: 40 streams matched, 178 937 tokens, the six with B slices and the two with scaling matrices refused.*) And the 720p stream of *Throughput*, which is not committed: 178 770 tokens, matched |
+| every stream of `testdata/ip/h264/` whole, against the model run there and then | `h264_parse_matches_the_model_on_whole_streams` (`#[ignore]`d: minutes) | run on 3 December 2026 on that day's RTL: **58 streams matched whole, 249 584 tokens**, fifteen of them CABAC (80 788 tokens); the six with CABAC B slices and `craft_scl_far` refused with code 4 and nothing else. *Not run again since CABAC B slices (4 December): the seven streams with them are matched whole by the row above, and the other streams by the tests they always had.* (*Before scaling matrices and CAVLC B slices: 40 streams matched, 178 937 tokens, the six with B slices and the two with scaling matrices refused.*) And the 720p stream of *Throughput*, which is not committed: 178 770 tokens, matched |
 
 **The truncation test found two faults** that every valid stream had
 missed, both in how a failure is left behind. A NAL unit that ended inside
@@ -264,12 +266,72 @@ wrong in the parser or in the model, which matches ffmpeg on it.*
 **Still not checked**: num_ref_idx_l1_active_minus1 above 1 (ref_idx_l1
 as ue(v)), and a B macroblock with a residual beside those types.
 
-**CABAC B slices are still refused** (`ERROR` 4): `h264_cabac` has
-neither their mb_type and sub_mb_type binarisations nor a second list
-in its neighbour line for mvd's ctxIdxInc. *CABAC*, "Where B slices
-go", says what is there.
+**CABAC B slices** (4 December 2026; *until then refused with `ERROR`
+4, because `h264_cabac` had neither their mb_type and sub_mb_type
+binarisations nor a second list in its neighbour line*). The parser's
+states were already B's; what was added is in `h264_cabac`:
 
-**Cost**, mapped as *Resources* is: 11 965 lookup tables for 11 732,
+- mb_skip_flag at ctxIdx 24..26 with the same neighbour rule;
+- mb_type, Table 9-37 (b): the prefix at 27..35 — the first bin's
+  ctxIdxInc counting neighbours that are not B_Skip or B_Direct_16x16
+  (the bit the line buffer kept as "not I_NxN" for I slices is that in
+  a B slice: a neighbour is always of the same slice), the second at 27
+  + 3, the third at 27 + 5 after a 0 and 27 + 4 after a 1, every later
+  one at 27 + 5 — and an intra type's suffix at 32..35, which is the I
+  slice's binarisation as in a P slice, numbered from 23;
+- sub_mb_type, Table 9-38, at 36..39: the third bin at 38 after a 1 and
+  39 after a 0, the later ones at 39;
+- ref_idx and mvd of list 1: a second set of the ref_idx > 0 flags and
+  of the absolute mvd components, in the macroblock, for the macroblock
+  to the left and in the line buffer above (71 bits a column became
+  121). A partition that does not use a list, or a direct one, writes
+  nothing of it; so the mvd components are cleared at each macroblock,
+  which P macroblocks never needed, since every partition of theirs
+  writes;
+- the partition shapes of B kinds 12 to 14 and B sub-macroblocks
+  (Table 7-18) for those contexts' neighbours inside the macroblock;
+- the contexts of a B slice initialised from its cabac_init_idc column.
+
+**Where the bins and their contexts were read.** The binarisations and
+the context increments were written from 9.3.2.5 and 9.3.3.1, with
+Tables 9-37 to 9-39. Where the reading was unsure — which of 27 + 4 and
+27 + 5 the third bin of a B mb_type takes, which the reading this was
+first planned from had the other way round — the software model's
+`cabac_mb_type_b` was read (this project's code, held to ffmpeg's
+pictures on every CABAC B stream of the corpus), and the tests below
+measured it.
+
+**Checked**, token for token against the model, whole
+(`h264_parse_decodes_cabac_b_slices_as_the_model_does`): the six
+libx264 streams of the corpus with CABAC B slices (`high_8x8_64x48`,
+`b_spatial_64x48`, `b_temporal_64x48`, `b_pyramid_64x48`,
+`high_cqm_64x48`, `high_mix_128x96`: 61 065 tokens, every B kind, sub
+types 0 to 3), and `craft_cabac_b` (4 415 tokens), written by
+`tools/h264_craft.py`'s own arithmetic encoder for what libx264 never
+writes: sub_mb_types 4 to 12, ref_idx_l1 1 (28 of them), every B
+mb_type from 0 to 22, Intra_4x4 and I_PCM in B slices (the intra
+prefix), cabac_init_idc 0 to 2 in B slices. **Ten one-line faults** in `h264_cabac.v` were tried on that test, 4
+December 2026, by hand, and each fails it: the third bin of a B mb_type
+after a 0 read at 27 + 4; mb_type's first bin counting neighbours as an
+I slice does; ref_idx_l1 with list 0's flags; mvd_l1 with list 0's
+neighbours; list 1's horizontal mvd left from the macroblock before;
+mb_skip_flag of a B slice at P's contexts; sub_mb_type 1 1 1 1 b4 as 11
+whatever b4; a B slice's contexts from the I column; B 8x4 and 4x8
+sub-partitions swapped; and the intra suffix of a B slice at P's
+contexts.
+
+**Cost of CABAC B slices**, mapped (`--report`) behind
+`testdata/ip/h264_parse_fpga.v`, the commit before and this one, both
+with this flow: **13 675 lookup tables for 11 814** (1 861 more),
+3 033 flip-flops for 2 767, 539 `CARRY4` for 491, 8 `RAMB36E1` for 7
+(the line buffer of 121 bits a column), mapped depth 10 for 10. Most of
+the tables are list 1's mvd state: 192 more bits a macroblock, with a
+choice of list in front of every neighbour lookup and every write.
+**Not routed**: the parser's routed figures are seed-sensitive by
+several nanoseconds (*Timing*), and one more build would not separate
+this change from the seed. Whether it adds a late path is not measured.
+
+**Cost of CAVLC B slices** (3 December 2026), mapped as *Resources* is: 11 965 lookup tables for 11 732,
 2 686 flip-flops for 2 664, block RAM unchanged, depth 10. Routed,
 in the harness and at the seed where the parser before this made 10.67
 ns (*Resources*, the seed table; seed 3): **14.88 ns, 2 286 endpoints
@@ -397,14 +459,12 @@ rangeTabLPS with the renormalisation shift each entry implies, the two
 state transition tables, and the residual context offsets and 8x8 maps of
 Tables 9-34, 9-40 and 9-43. A test regenerates it and compares.
 
-**Where B slices go.** The ROM already holds every cabac_init_idc column
-for ctxIdx 0 to 276, B's contexts among them (mb_skip_flag at 24, mb_type
-at 27, sub_mb_type at 36), the context offsets are named constants with
-B's beside P's, and the mb_type and sub_mb_type states say where B's
-binarisations start. What is missing is those binarisations (Table 9-37),
-a second copy of the ref_idx and mvd neighbour state for list 1, the
-B_Skip and B_Direct rules of the ctxIdxInc — and behind the parser,
-everything that would use the result.
+**B slices** are decoded since 4 December 2026 (*B slices*, above).
+*This paragraph was "Where B slices go": the ROM already held every
+cabac_init_idc column for ctxIdx 0 to 276, B's contexts among them, and
+what was missing was the binarisations of Table 9-37, a second copy of
+the ref_idx and mvd neighbour state for list 1, and the B_Skip and
+B_Direct rules of the ctxIdxInc. That was all it took.*
 
 ## Throughput
 
@@ -815,10 +875,9 @@ measures nothing else).
 
 ## Open
 
-- B slices with CABAC (*CABAC* above says what its decoder lacks for
-  them; CAVLC ones are done, *B slices*), interlace and MBAFF, 4:2:2 and 4:4:4,
-  high bit depth. (*This list ended "scaling matrices" until 2 December
-  2026.*)
+- Interlace and MBAFF, 4:2:2 and 4:4:4, high bit depth. (*This list
+  ended "scaling matrices" until 2 December 2026, and began "B slices
+  with CABAC" until 4 December.*)
 - Scaling lists for a seq_parameter_set_id above 3 or a
   pic_parameter_set_id above 7, and matrices that change inside a
   picture.

@@ -19,6 +19,10 @@ arithmetic encoder is clause 9.3.4's, and each bin's ctxIdx is derived here
 from 9.3.3.1 for just these macroblock types. That is what makes I_PCM
 under CABAC -- the terminating bin, the alignment, the samples and the
 encoder starting again (9.3.1.2) -- which libx264 does not write either.
+`craft_cabac_b` takes it to B slices (`Stream.slice_b_cabac`): every B
+mb_type and sub_mb_type with both lists' ref_idx and mvd, their
+contexts worked out per 4x4 block of each list, and intra macroblocks
+inside B slices.
 
 The `craft_scl*` streams are made another way, because scaling lists
 are only worth anything over real residuals, which this writer does not
@@ -375,6 +379,229 @@ class Stream:
             b.ue(skip)
         b.trailing()
         self.out += nal(ref_idc, 5 if idr else 1, b)
+
+
+    def slice_b_cabac(self, mbs, frame_num, poc_lsb, spatial, idc, rng, qp=28):
+        """A non-reference B slice of the whole picture with CABAC, over the
+        three references of `cabac_b_stream`: three entries in list 0 and
+        two in list 1, the PPS's weighted_bipred_idc (0, the mean).
+
+        mbs: ("skip",), ("direct",), ("i4",), ("pcm", rng), (mb_type,) for
+        Table 7-14's 1..21, or ("b8", (four sub_mb_types)). Reference
+        indices and mvds are drawn from `rng`."""
+        nref = (3, 2)
+        b = BitWriter()
+        b.ue(0)                          # first_mb_in_slice
+        b.ue(6)                          # slice_type: B, all slices alike
+        b.ue(0)                          # pic_parameter_set_id
+        b.u(self.log2_fn, frame_num)
+        b.u(self.log2_poc, poc_lsb)
+        b.u(1, 1 if spatial else 0)      # direct_spatial_mv_pred_flag
+        b.u(1, 1)                        # num_ref_idx_active_override_flag
+        b.ue(nref[0] - 1)
+        b.ue(nref[1] - 1)
+        b.u(1, 0)                        # ref_pic_list_modification_flag_l0
+        b.u(1, 0)                        # ref_pic_list_modification_flag_l1
+        b.ue(idc)                        # cabac_init_idc
+        b.se(qp - 26)                    # slice_qp_delta
+        b.ue(0)                          # disable_deblocking_filter_idc
+        b.se(0)
+        b.se(0)
+        while len(b.bits) % 8:
+            b.bits.append(1)             # cabac_alignment_one_bit
+        enc = CabacEncoder(b, qp, idc)
+        w = self.w
+        done = {}
+
+        # What a neighbour's ctxIdxInc needs, per macroblock: its kind
+        # ("skip", "direct", "inter", "i4", "pcm"), and per list per 4x4
+        # block in raster order its ref_idx (-1: the list unused, or a
+        # direct block, or not decoded yet) and its absolute mvd.
+        def info(kind):
+            return {"kind": kind, "ref": [[-1] * 16, [-1] * 16],
+                    "mvd": [[(0, 0)] * 16, [(0, 0)] * 16]}
+
+        def block(cur, addr, x4, y4):
+            """The macroblock and block index of 4x4 block (x4, y4) of the
+            macroblock at addr, x4 and y4 from -1 to 3: (info, index) or
+            None when it is not available."""
+            if x4 < 0:
+                if addr % w == 0:
+                    return None
+                return done[addr - 1], y4 * 4 + 3
+            if y4 < 0:
+                if addr < w:
+                    return None
+                return done[addr - w], 12 + x4
+            return cur, y4 * 4 + x4
+
+        def ref_inc(cur, addr, x4, y4, lx):
+            inc = 0
+            for k, (dx, dy) in enumerate(((-1, 0), (0, -1))):
+                n = block(cur, addr, x4 + dx, y4 + dy)
+                if n and n[0]["kind"] == "inter" and n[0]["ref"][lx][n[1]] > 0:
+                    inc += 1 << k
+            return inc
+
+        def mvd_sum(cur, addr, x4, y4, lx, c):
+            total = 0
+            for dx, dy in ((-1, 0), (0, -1)):
+                n = block(cur, addr, x4 + dx, y4 + dy)
+                if n and n[0]["kind"] == "inter":
+                    total += abs(n[0]["mvd"][lx][n[1]][c])
+            return total
+
+        def put_ref(cur, x4, y4, w4, h4, lx, v):
+            for yy in range(y4, y4 + h4):
+                for xx in range(x4, x4 + w4):
+                    cur["ref"][lx][yy * 4 + xx] = v
+
+        def put_mvd(cur, x4, y4, w4, h4, lx, d):
+            for yy in range(y4, y4 + h4):
+                for xx in range(x4, x4 + w4):
+                    cur["mvd"][lx][yy * 4 + xx] = d
+
+        def ref_idx(cur, addr, x4, y4, lx):
+            v = rng.next(nref[lx])
+            inc = ref_inc(cur, addr, x4, y4, lx)
+            for j in range(v):
+                enc.decision(54 + (inc if j == 0 else (4 if j == 1 else 5)), 1)
+            enc.decision(54 + (inc if v == 0 else (4 if v == 1 else 5)), 0)
+            return v
+
+        def mvd_value():
+            k = rng.next(10)
+            if k == 0:
+                return rng.next(121) - 60       # the Exp-Golomb suffix
+            if k == 1:
+                return 0
+            return rng.next(17) - 8
+
+        def mvd(cur, addr, x4, y4, lx):
+            d = []
+            for c, base in ((0, 40), (1, 47)):
+                v = mvd_value()
+                total = mvd_sum(cur, addr, x4, y4, lx, c)
+                inc = 0 if total < 3 else (1 if total <= 32 else 2)
+                n = min(abs(v), 9)
+                for j in range(n):
+                    enc.decision(base + (inc if j == 0 else min(j + 2, 6)), 1)
+                if n < 9:
+                    enc.decision(base + (inc if n == 0 else min(n + 2, 6)), 0)
+                else:
+                    rest, k = abs(v) - 9, 3
+                    while rest >= (1 << k):
+                        enc.bypass(1)
+                        rest -= 1 << k
+                        k += 1
+                    enc.bypass(0)
+                    while k:
+                        k -= 1
+                        enc.bypass((rest >> k) & 1)
+                if v:
+                    enc.bypass(1 if v < 0 else 0)
+                d.append(abs(v))
+            return tuple(d)
+
+        def cbp_zero(addr):
+            # Four luma bins and one chroma bin, all 0: a neighbour inside
+            # this macroblock has its bit clear (condTermFlag 1); one
+            # outside is 0 when absent or I_PCM, else 1 (every pattern
+            # here is 0, B_Skip's included).
+            a = done.get(addr - 1) if addr % w else None
+            bb = done.get(addr - w) if addr >= w else None
+
+            def cond(n):
+                return 0 if n is None or n["kind"] == "pcm" else 1
+            for b8 in range(4):
+                ca = 1 if b8 & 1 else cond(a)
+                cb = 1 if b8 & 2 else cond(bb)
+                enc.decision(73 + ca + 2 * cb, 0)
+            enc.decision(77 + sum(wt for n, wt in ((a, 1), (bb, 2))
+                                  if n is not None and n["kind"] == "pcm"), 0)
+
+        def bins(ctxs, values):
+            for c, v in zip(ctxs, values):
+                enc.decision(c, v)
+
+        for addr, m in enumerate(mbs):
+            a = done.get(addr - 1) if addr % w else None
+            bb = done.get(addr - w) if addr >= w else None
+            skip_inc = sum(1 for n in (a, bb) if n is not None and n["kind"] != "skip")
+            enc.decision(24 + skip_inc, 1 if m[0] == "skip" else 0)
+            if m[0] == "skip":
+                done[addr] = info("skip")
+                enc.terminate(1 if addr == len(mbs) - 1 else 0)
+                continue
+            mt_inc = sum(1 for n in (a, bb)
+                         if n is not None and n["kind"] not in ("skip", "direct"))
+            v = {"direct": 0, "b8": 22, "i4": "intra", "pcm": "intra"}.get(m[0], m[0])
+            mb_bins = b_mb_type_bins(v)
+            ctxs = [27 + mt_inc, 27 + 3, 27 + (5 if len(mb_bins) > 1 and mb_bins[1] == 0 else 4)]
+            ctxs += [27 + 5] * (len(mb_bins) - 3)
+            bins(ctxs, mb_bins)
+            if m[0] in ("i4", "pcm"):
+                cur = info(m[0])
+                enc.decision(32, 0 if m[0] == "i4" else 1)
+                if m[0] == "pcm":
+                    enc.terminate(1)
+                    b.align_zero()       # pcm_alignment_zero_bit
+                    for _ in range(384):
+                        b.u(8, m[1].next(256))
+                    enc.start()
+                else:
+                    for _ in range(16):
+                        enc.decision(68, 1)  # prev_intra4x4_pred_mode_flag
+                    enc.decision(64, 0)      # intra_chroma_pred_mode: DC
+                    cbp_zero(addr)
+                done[addr] = cur
+                enc.terminate(1 if addr == len(mbs) - 1 else 0)
+                continue
+            if m[0] == "direct":
+                done[addr] = info("direct")
+                cbp_zero(addr)
+                enc.terminate(1 if addr == len(mbs) - 1 else 0)
+                continue
+            cur = info("inter")
+            # The partitions, each (x4, y4, w4, h4, lists, sub-partitions),
+            # a sub-partition (x4, y4, w4, h4). A direct 8x8 has no lists.
+            parts = []
+            if m[0] == "b8":
+                sub = m[1]
+                for t in sub:
+                    sb = b_sub_bins(t)
+                    ctxs = [36, 37, 38 if len(sb) > 1 and sb[1] == 1 else 39] + [39] * 3
+                    bins(ctxs, sb)
+                for i, t in enumerate(sub):
+                    n, u0, u1 = B_SUB_SHAPE[t]
+                    x8, y8 = (i & 1) * 2, (i >> 1) * 2
+                    sw, sh = (2, 2) if n == 1 else (2, 1) if t in (4, 6, 8) else \
+                             (1, 2) if n == 2 else (1, 1)
+                    sp = [(x8 + (j % (2 // sw)) * sw, y8 + (j // (2 // sw)) * sh, sw, sh)
+                          for j in range(n)] if n else []
+                    lists = [lx for lx, u in ((0, u0), (1, u1)) if u]
+                    parts.append((x8, y8, 2, 2, lists, sp))
+            else:
+                shape, p0, p1 = B_MB_PARTS[m[0]]
+                geo = {"16x16": [(0, 0, 4, 4)], "16x8": [(0, 0, 4, 2), (0, 2, 4, 2)],
+                       "8x16": [(0, 0, 2, 4), (2, 0, 2, 4)]}[shape]
+                for (x4, y4, w4, h4), p in zip(geo, (p0, p1)):
+                    lists = {"L0": [0], "L1": [1], "Bi": [0, 1]}[p]
+                    parts.append((x4, y4, w4, h4, lists, [(x4, y4, w4, h4)]))
+            for lx in (0, 1):
+                for (x4, y4, w4, h4, lists, _) in parts:
+                    if lx in lists:
+                        put_ref(cur, x4, y4, w4, h4, lx, ref_idx(cur, addr, x4, y4, lx))
+            for lx in (0, 1):
+                for (_, _, _, _, lists, sp) in parts:
+                    if lx in lists:
+                        for (x4, y4, w4, h4) in sp:
+                            put_mvd(cur, x4, y4, w4, h4, lx, mvd(cur, addr, x4, y4, lx))
+            done[addr] = cur
+            cbp_zero(addr)
+            enc.terminate(1 if addr == len(mbs) - 1 else 0)
+        b.align_zero()                   # the flush wrote rbsp_stop_one_bit
+        self.out += nal(0, 1, b)
 
 
     def slice_data_cabac(self, b, kind, mbs, first_mb, nref, qp, idc):
@@ -1110,6 +1337,95 @@ def b_syntax_stream():
     return bytes(out)
 
 
+# Table 9-37 (b): the bins of a B slice's mb_type 0..22, and of the
+# prefix of an intra one ("intra").
+def b_mb_type_bins(v):
+    if v == "intra":
+        return [1, 1, 1, 1, 0, 1]
+    if v == 0:
+        return [0]
+    if v <= 2:
+        return [1, 0, v - 1]
+    if v <= 10:
+        return [1, 1, 0] + [(v - 3) >> 2 & 1, (v - 3) >> 1 & 1, (v - 3) & 1]
+    if v == 11:
+        return [1, 1, 1, 1, 1, 0]
+    if v == 22:
+        return [1, 1, 1, 1, 1, 1]
+    if v <= 19:
+        return [1, 1, 1, 0] + [(v - 12) >> 2 & 1, (v - 12) >> 1 & 1, (v - 12) & 1]
+    return [1, 1, 1, 1, 0, 0, v - 20]
+
+
+# Table 9-38: the bins of a B sub_mb_type 0..12.
+def b_sub_bins(v):
+    if v == 0:
+        return [0]
+    if v <= 2:
+        return [1, 0, v - 1]
+    if v <= 6:
+        return [1, 1, 0, (v - 3) >> 1 & 1, (v - 3) & 1]
+    if v <= 10:
+        return [1, 1, 1, 0, (v - 7) >> 1 & 1, (v - 7) & 1]
+    return [1, 1, 1, 1, v - 11]
+
+
+# Table 7-14's mb_type 1..21 as (shape, partition 0's lists, partition 1's),
+# shape "16x16", "16x8" or "8x16"; lists "L0", "L1", "Bi".
+B_MB_PARTS = {1: ("16x16", "L0", None), 2: ("16x16", "L1", None), 3: ("16x16", "Bi", None)}
+for _k, (_a, _b) in enumerate([("L0", "L0"), ("L1", "L1"), ("L0", "L1"), ("L1", "L0"),
+                               ("L0", "Bi"), ("L1", "Bi"), ("Bi", "L0"), ("Bi", "L1"),
+                               ("Bi", "Bi")]):
+    B_MB_PARTS[4 + 2 * _k] = ("16x8", _a, _b)
+    B_MB_PARTS[5 + 2 * _k] = ("8x16", _a, _b)
+
+
+def cabac_b_stream():
+    """B slices with CABAC, over what libx264 leaves out of them: every
+    sub_mb_type 0 to 12 (B sub-macroblocks of 8x4, 4x8 and 4x4 on either
+    list and both, whose mvd contexts look at neighbours inside the
+    macroblock), num_ref_idx_l1_active_minus1 1 with ref_idx_l1 1 beside
+    three entries in list 0 (the ref_idx contexts of both lists), every
+    B mb_type from 0 to 22 among them the 16x8 and 8x16 mixes, Intra_4x4
+    and I_PCM macroblocks inside B slices (the intra prefix of Table 9-37
+    (b), its suffix at ctxIdx 32), B_Skip runs, mvds long enough for the
+    Exp-Golomb suffix, cabac_init_idc 0, 1 and 2, and both direct modes.
+
+    The references are an IDR picture of I_PCM noise and two P pictures,
+    one of I_PCM and one of P_L0_16x16 macroblocks with vectors, so that
+    temporal direct prediction has a co-located picture that moved. The
+    ctxIdxInc of each bin is 9.3.3.1.1's, worked out here per 4x4 block
+    of each list, as h264_cabac.v and tools/h264_model.py work it out
+    separately; no macroblock has a residual."""
+    w, h = 4, 3
+    s = Stream(w, h, poc_type=0, max_refs=3, cabac=True, reorder=2)
+    r = Rng(0xCAB0B)
+    s.slice("I", all_mbs(s, lambda i: ("pcm", r)), 0, idr=True, poc_lsb=0, qp=30)
+    s.slice("P", all_mbs(s, lambda i: ("pcm", r)), 1, poc_lsb=16, qp=30)
+    s.slice("P", all_mbs(s, lambda i: ("p", r.next(2), r.next(41) - 20, r.next(21) - 10)),
+            2, poc_lsb=32, qp=30, nref=2)
+    # Each picture's macroblocks: ("skip",), ("direct",), ("i4",),
+    # ("pcm", rng), (mb_type 1..21,), or ("b8", (sub types)).
+    subs = [(4, 5, 6, 7), (8, 9, 10, 11), (12, 0, 1, 2), (3, 12, 11, 10),
+            (9, 8, 7, 6), (5, 4, 0, 12), (10, 4, 8, 3), (11, 6, 9, 0)]
+    pics = [
+        (4, True, 0, [("b8", subs[0]), (3,), ("skip",), ("b8", subs[1]),
+                      ("direct",), (12,), ("b8", subs[2]), ("i4",),
+                      (1,), ("skip",), ("skip",), ("b8", subs[3])]),
+        (8, False, 1, [(5,), ("b8", subs[4]), (21,), ("pcm", r),
+                       ("b8", subs[5]), ("direct",), (2,), ("b8", subs[6]),
+                       ("skip",), (13,), ("b8", subs[7]), (16,)]),
+        (20, True, 2, [(4,), (6,), (7,), (8,), (9,), (10,), (11,),
+                       (14,), (15,), (17,), (18,), (19,)]),
+        (24, False, 0, [(20,), ("skip",), ("b8", subs[3]), ("i4",),
+                        ("direct",), ("b8", subs[0]), ("skip",), (18,),
+                        ("b8", subs[1]), ("pcm", r), ("direct",), ("skip",)]),
+    ]
+    for poc, spatial, idc, mbs in pics:
+        s.slice_b_cabac(mbs, 3, poc, spatial, idc, r)
+    return bytes(s.out)
+
+
 def b_direct_stream(temporal=False):
     """What the B streams of the corpus leave unseparated, over I_PCM
     references, with weighted_bipred_idc 0 (the plain mean):
@@ -1318,6 +1634,7 @@ STREAMS = {
     "craft_scl_far": scl_far_stream,
     "craft_pcm": pcm_stream,
     "craft_cabac_pcm": cabac_pcm_stream,
+    "craft_cabac_b": cabac_b_stream,
     "craft_dup_list": dup_list_stream,
     "craft_reorder": reorder_stream,
     "craft_mmco_poc0": lambda: mmco_stream(0),

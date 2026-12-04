@@ -178,6 +178,11 @@ craft craft_b_direct
 # list 1 alone: mvCol from the co-located block's list 1. Made with
 # ffmpeg 8.1.2.
 craft craft_b_temporal
+# B slices with CABAC, over what libx264 leaves out of them: sub_mb_type
+# 4 to 12, ref_idx_l1 1, every B mb_type, Intra_4x4 and I_PCM inside B
+# slices, cabac_init_idc 0 to 2 and both direct modes. Made with ffmpeg
+# 8.1.2.
+craft craft_cabac_b
 craft craft_reorder
 
 # Main and High: CABAC, B slices, the 8x8 transform, scaling matrices and

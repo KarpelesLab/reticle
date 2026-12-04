@@ -27,9 +27,10 @@
 //   macroblock to the left is in registers.
 //
 // What it reports instead
-//   An `ERROR` token (docs/h264-decoder.md §1.8) for anything outside I
-//   and P slices, and B slices with CAVLC, of 4:2:0 8-bit frame
-//   pictures: B slices with CABAC, SP and SI slices, FMO,
+//   An `ERROR` token (docs/h264-decoder.md §1.8) for anything outside I,
+//   P and B slices of 4:2:0 8-bit frame pictures (B slices with CABAC
+//   since 4 December 2026, with CAVLC since 3 December): SP and SI
+//   slices, FMO,
 //   interlace, chroma other than 4:2:0, bit depth other than 8, scaling
 //   matrices in a parameter set whose id is past the ones lists are kept
 //   for (see "Scaling matrices"), pictures wider than `MAX_W_MBS`. And
@@ -1007,9 +1008,9 @@ module h264_parse #(
         .nomore(at_end && (avail == 7'd0)), .take(cab_take),
         .req(cab_req), .op(cab_op), .abort(st_q == S_ERR),
         .mb_begin(cab_mb_begin), .mb_end(cab_mb_end),
-        .is_p(is_p), .slice_qp(sqp_q), .init_idc(cii_q),
+        .is_p(is_p), .is_b(is_b), .slice_qp(sqp_q), .init_idc(cii_q),
         .mbx(mbx_q), .avail_a(avail_a), .avail_b(avail_b),
-        .kind(kind_q), .part(part_q), .subp(subp_q), .comp(comp_q), .sub(sub_q),
+        .kind(kind_q), .part(part_q), .subp(subp_q), .comp(comp_q), .lst(lst_q), .sub4(sub4_q),
         .t8(t8_q), .cbp(cbp_q), .cpm(cpm_q), .rcat(rq_cat), .rblk(rq_blk),
         .ofree(ofree), .done(cab_done), .val(cab_val), .err(cab_err),
         .short(cab_short), .tok_we(cab_tok_we), .tok(cab_tok)
@@ -1870,8 +1871,7 @@ module h264_parse #(
                              (sps_rd_q[SPSW-2] && ap_sps[4:2] != 3'd0) ||
                              (first_q != 16'd0 && pps_id_q != pic_pps_q &&
                               (ap_scal || pic_pscal_q)) ||
-                             // B slices with CABAC, SP and SI.
-                             (stype_q == 3'd1 && ap_cabac) ||
+                             // SP and SI.
                              (stype_q != 3'd0 && stype_q != 3'd1 && stype_q != 3'd2))
                         fail(E_UNSUP, 16'd0);
                     else

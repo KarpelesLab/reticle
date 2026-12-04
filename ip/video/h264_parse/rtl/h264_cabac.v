@@ -1,5 +1,5 @@
-// h264_cabac -- the CABAC entropy decoder of ITU-T H.264 9.3 for I and P
-// slices of frame pictures: the arithmetic decoding engine, the context
+// h264_cabac -- the CABAC entropy decoder of ITU-T H.264 9.3 for I, P and
+// B slices of frame pictures: the arithmetic decoding engine, the context
 // memory and its initialisation, the binarisation of every syntax element
 // of the macroblock layer, the neighbour-dependent context increments, and
 // residual_block_cabac() into `COEF_BLK` and `COEF` tokens.
@@ -56,17 +56,23 @@
 // Neighbours
 //   What a ctxIdxInc needs of the macroblock to the left is in registers,
 //   and of the one above in a second line buffer, one 71-bit word per
-//   macroblock column: mb_skip_flag, whether it is I_NxN, whether its
-//   intra_chroma_pred_mode is nonzero, its coded_block_pattern, its
-//   transform_size_8x8_flag, per 8x8 whether ref_idx > 0, per 4x4 the two
-//   absolute mvd components (saturated at 63: the sum is only compared with
-//   3 and 32), and the coded_block_flags of its edge blocks. Each is stored
+//   macroblock column: mb_skip_flag, whether it counts for mb_type's first
+//   bin (not I_NxN in an I slice, not B_Skip or B_Direct_16x16 in a B
+//   one), whether its intra_chroma_pred_mode is nonzero, its
+//   coded_block_pattern, its transform_size_8x8_flag, per 8x8 and per list
+//   whether ref_idx > 0, per 4x4 and per list the two absolute mvd
+//   components (saturated at 63: the sum is only compared with 3 and 32),
+//   and the coded_block_flags of its edge blocks: 121 bits. Each is stored
 //   already in the form 9.3.3.1.1 wants for a neighbour that is skipped,
-//   I_PCM or inter, so availability is the only thing decided at use.
+//   I_PCM, inter or direct, so availability is the only thing decided at
+//   use.
 //
-// B slices are not decoded: `h264_parse` refuses them before asking. The
-// tables hold their contexts and cabac_init_idc columns, and the mb_type
-// and sub_mb_type states say where their binarisations go.
+// B slices (4 December 2026; until then `h264_parse` refused them): the
+// mb_type of Table 9-37 (b) and the sub_mb_type of Table 9-38, at ctxIdx
+// 27..39 and the intra suffix at 32..35; ref_idx and mvd of each list
+// with their own neighbour state, which a partition that does not use the
+// list, or a direct one, leaves at zero -- so the mvd state is cleared at
+// each macroblock; and the contexts from the slice's cabac_init_idc.
 module h264_cabac #(
     parameter MAX_W_MBS = 128
 ) (
@@ -88,6 +94,7 @@ module h264_cabac #(
     input  wire        mb_end,
 
     input  wire        is_p,
+    input  wire        is_b,
     input  wire [5:0]  slice_qp,
     input  wire [1:0]  init_idc,
 
@@ -98,7 +105,11 @@ module h264_cabac #(
     input  wire [1:0]  part,
     input  wire [1:0]  subp,
     input  wire        comp,
-    input  wire [7:0]  sub,
+    // The list of a ref_idx or mvd asked for.
+    input  wire        lst,
+    // sub_mb_type of each 8x8, four bits each, 8x8 0 in bits 3:0: Table
+    // 7-17's 0..3 in a P macroblock, Table 7-18's 0..12 in a B one.
+    input  wire [15:0] sub4,
     input  wire        t8,
     input  wire [5:0]  cbp,
     input  wire [1:0]  cpm,
@@ -130,14 +141,20 @@ module h264_cabac #(
     // MB_TYPE kinds, as h264_parse has them.
     localparam [4:0] K_INXN = 5'd0, K_I16 = 5'd1, K_PCM = 5'd2,
                      K_P16  = 5'd4, K_P168 = 5'd5, K_P816 = 5'd6,
-                     K_P8   = 5'd7, K_P8R0 = 5'd8, K_PSKIP = 5'd9;
+                     K_P8   = 5'd7, K_P8R0 = 5'd8, K_PSKIP = 5'd9,
+                     K_BDIR = 5'd10, K_B16 = 5'd11, K_B168 = 5'd12,
+                     K_B816 = 5'd13, K_B8 = 5'd14, K_BSKIP = 5'd15;
 
     // ctxIdxOffset of each syntax element, Table 9-34.
     localparam [8:0] X_MBT_I   = 9'd3,    // mb_type, I slices
-                     X_SKIP_P  = 9'd11,   // mb_skip_flag, P slices (B: 24)
-                     X_MBT_P   = 9'd14,   // mb_type prefix, P slices (B: 27)
-                     X_MBT_PI  = 9'd17,   // mb_type suffix, P slices (B: 32)
-                     X_SUB_P   = 9'd21,   // sub_mb_type, P slices (B: 36)
+                     X_SKIP_P  = 9'd11,   // mb_skip_flag, P slices
+                     X_MBT_P   = 9'd14,   // mb_type prefix, P slices
+                     X_MBT_PI  = 9'd17,   // mb_type suffix, P slices
+                     X_SUB_P   = 9'd21,   // sub_mb_type, P slices
+                     X_SKIP_B  = 9'd24,   // mb_skip_flag, B slices
+                     X_MBT_B   = 9'd27,   // mb_type prefix, B slices
+                     X_MBT_BI  = 9'd32,   // mb_type suffix, B slices
+                     X_SUB_B   = 9'd36,   // sub_mb_type, B slices
                      X_MVDX    = 9'd40,
                      X_MVDY    = 9'd47,
                      X_REF     = 9'd54,
@@ -165,7 +182,12 @@ module h264_cabac #(
         C_RES   = 6'd41, C_CBF   = 6'd43, C_SIG   = 6'd44,
         C_LAST  = 6'd45, C_BLK   = 6'd46, C_LV0   = 6'd47,
         C_UPFX  = 6'd48, C_ESC   = 6'd49, C_SUF   = 6'd50, C_SIGN  = 6'd51,
-        C_PCMA  = 6'd52, C_PCM   = 6'd53;
+        C_PCMA  = 6'd52, C_PCM   = 6'd53,
+        // B slices' mb_type and sub_mb_type (Table 9-37 (b)); C_ONE is
+        // "1 + the bin", which both have.
+        C_MBT_B0 = 6'd54, C_MBT_B1 = 6'd55, C_MBT_BN = 6'd56, C_MBT_B6 = 6'd57,
+        C_ONE   = 6'd58, C_SUBB0 = 6'd59, C_SUBB1 = 6'd60, C_SUBB2 = 6'd61,
+        C_SUBB3 = 6'd62, C_SUBB4 = 6'd63, C_SUBB5 = 6'd33;
 
     reg [5:0]  st_q, st_n;
     reg [3:0]  op_q, op_n;
@@ -227,7 +249,7 @@ module h264_cabac #(
     reg  [13:0] ip_q;
     wire [7:0] rom_m, rom_n;
     h264_cabac_init_rom u_rom (
-        .clk(clk), .addr({is_p ? init_idc : 2'd3, ii_q}), .m(rom_m), .n(rom_n)
+        .clk(clk), .addr({(is_p || is_b) ? init_idc : 2'd3, ii_q}), .m(rom_m), .n(rom_n)
     );
     // m * SliceQPY by shifts and adds: m is -128..127 and SliceQPY 0..51,
     // so the product is two's complement in 14 bits.
@@ -340,23 +362,28 @@ module h264_cabac #(
     reg        cbfdc_q, cbfdc_n;     // Intra16x16DCLevel
     reg [1:0]  cbfcdc_q, cbfcdc_n;   // chroma DC: Cb, Cr
     reg [3:0]  refgt_q, refgt_n;     // ref_idx_l0 > 0 per 8x8
+    reg [3:0]  refgt1_q, refgt1_n;   // ref_idx_l1 > 0 per 8x8
     reg [95:0] mvdx_q, mvdx_n;       // |mvd_l0| per 4x4, raster, saturated
     reg [95:0] mvdy_q, mvdy_n;
+    reg [95:0] mvdx1_q, mvdx1_n;     // |mvd_l1|
+    reg [95:0] mvdy1_q, mvdy1_n;
     reg        prev_nz_q, cur_nz_q, cur_nz_n;   // mb_qp_delta != 0: the macroblock before, and this one
 
     // The macroblock to the left.
     reg        l_skip_q, l_nn_q, l_cpm_q, l_t8_q, l_dc_q;
     reg [5:0]  l_cbp_q;
-    reg [1:0]  l_ref_q, l_cbfcb_q, l_cbfcr_q, l_cdc_q;
+    reg [1:0]  l_cbfcb_q, l_cbfcr_q, l_cdc_q;
+    reg [3:0]  l_ref_q;              // {list 1's, list 0's}, each its 8x8s 1 and 3
     reg [3:0]  l_cbfy_q;
-    reg [23:0] l_mvdx_q, l_mvdy_q;
+    reg [23:0] l_mvdx_q, l_mvdy_q, l_mvdx1_q, l_mvdy1_q;
 
     // The line buffer: the macroblock above, its bottom row.
-    localparam LBW = 71;
+    localparam LBW = 121;
     reg  [LBW-1:0] lb_mem [0:MAX_W_MBS-1];
     reg  [LBW-1:0] lb_q;
-    wire           m_inter = (kind >= K_P16) && (kind <= K_P8R0);
-    wire           m_skip  = (kind == K_PSKIP);
+    wire           m_inter = ((kind >= K_P16) && (kind <= K_P8R0)) ||
+                             ((kind >= K_BDIR) && (kind <= K_B8));
+    wire           m_skip  = (kind == K_PSKIP) || (kind == K_BSKIP);
     wire           m_pcm   = (kind == K_PCM);
     wire           m_intra = (kind == K_INXN) || (kind == K_I16);
     // What this macroblock is to a later one, 9.3.3.1.1: an I_PCM
@@ -368,10 +395,18 @@ module h264_cabac #(
     wire           m_dc    = m_pcm || cbfdc_q;
     wire [1:0]     m_cdc   = m_pcm ? 2'd3 : cbfcdc_q;
     wire [3:0]     m_ref   = m_inter ? refgt_q : 4'd0;
+    wire [3:0]     m_ref1  = m_inter ? refgt1_q : 4'd0;
     wire [95:0]    m_mvdx  = m_inter ? mvdx_q : 96'd0;
     wire [95:0]    m_mvdy  = m_inter ? mvdy_q : 96'd0;
+    wire [95:0]    m_mvdx1 = m_inter ? mvdx1_q : 96'd0;
+    wire [95:0]    m_mvdy1 = m_inter ? mvdy1_q : 96'd0;
     wire           m_cpm   = m_intra && (cpm != 2'd0);
-    wire [LBW-1:0] lb_wd = {m_skip, kind != K_INXN, m_cpm, t8, m_dc, m_cbp, m_cdc,
+    // mb_type's first bin looks at whether a neighbour is I_NxN in an I
+    // slice, and whether it is B_Skip or B_Direct_16x16 in a B slice
+    // (9.3.3.1.1.3); a neighbour is only ever one of its own slice's.
+    wire           m_nn    = is_b ? !((kind == K_BSKIP) || (kind == K_BDIR)) : (kind != K_INXN);
+    wire [LBW-1:0] lb_wd = {m_ref1[3:2], m_mvdy1[95:72], m_mvdx1[95:72],
+                            m_skip, m_nn, m_cpm, t8, m_dc, m_cbp, m_cdc,
                             m_ref[3:2], m_cbfcr[3:2], m_cbfcb[3:2], m_cbfy[15:12],
                             m_mvdy[95:72], m_mvdx[95:72]};
     always @(posedge clk) begin
@@ -393,6 +428,9 @@ module h264_cabac #(
     wire        t_cpm   = lb_q[68];
     wire        t_nn    = lb_q[69];
     wire        t_skip  = lb_q[70];
+    wire [23:0] t_mvdx1 = lb_q[94:71];
+    wire [23:0] t_mvdy1 = lb_q[118:95];
+    wire [1:0]  t_ref1  = lb_q[120:119];
 
     function [5:0] pick6x16;
         input [95:0] v;
@@ -464,27 +502,48 @@ module h264_cabac #(
 
     // ref_idx, 9.3.3.1.1.6: the 8x8 the partition starts in, and whether
     // the partitions to its left and above have ref_idx > 0.
-    wire       is_p8   = (kind == K_P8) || (kind == K_P8R0);
-    wire [1:0] rq      = (kind == K_P168) ? {part[0], 1'b0} :
-                         (kind == K_P816) ? {1'b0, part[0]} :
+    // A B macroblock's partitions are a P one's, and each list has its
+    // own flags. A partition that does not use the list, or is direct,
+    // never sets its flag, and so counts as refIdx 0 to the later ones.
+    wire       k168    = (kind == K_P168) || (kind == K_B168);
+    wire       k816    = (kind == K_P816) || (kind == K_B816);
+    wire       is_p8   = (kind == K_P8) || (kind == K_P8R0) || (kind == K_B8);
+    wire [1:0] rq      = k168 ? {part[0], 1'b0} :
+                         k816 ? {1'b0, part[0]} :
                          is_p8 ? part : 2'd0;
-    wire       ref_a   = rq[0] ? refgt_q[{rq[1], 1'b0}] : (ava_q && l_ref_q[rq[1]]);
-    wire       ref_b   = rq[1] ? refgt_q[{1'b0, rq[0]}] : (avb_q && t_ref[rq[0]]);
-    wire [3:0] ref_mask = (kind == K_P168) ? (part[0] ? 4'b1100 : 4'b0011) :
-                          (kind == K_P816) ? (part[0] ? 4'b1010 : 4'b0101) :
+    wire [3:0] refgt_l = lst ? refgt1_q : refgt_q;
+    wire [1:0] l_ref_l = lst ? l_ref_q[3:2] : l_ref_q[1:0];
+    wire [1:0] t_ref_l = lst ? t_ref1 : t_ref;
+    wire       ref_a   = rq[0] ? refgt_l[{rq[1], 1'b0}] : (ava_q && l_ref_l[rq[1]]);
+    wire       ref_b   = rq[1] ? refgt_l[{1'b0, rq[0]}] : (avb_q && t_ref_l[rq[0]]);
+    wire [3:0] ref_mask = k168 ? (part[0] ? 4'b1100 : 4'b0011) :
+                          k816 ? (part[0] ? 4'b1010 : 4'b0101) :
                           is_p8 ? (4'b0001 << part) : 4'b1111;
 
     // mvd, 9.3.3.1.1.7: the partition's rectangle in 4x4 blocks, and the
     // sum of the absolute mvd components to its left and above.
-    wire [1:0] sub_cur = (part == 2'd0) ? sub[1:0] : (part == 2'd1) ? sub[3:2] :
-                         (part == 2'd2) ? sub[5:4] : sub[7:6];
+    // The sub-macroblock's shape: 0 8x8, 1 8x4, 2 4x8, 3 4x4. Table 7-17
+    // numbers a P one's so; Table 7-18 has a B one's 8x8s first, then
+    // 8x4 and 4x8 alternating, then the 4x4s.
+    wire [3:0] sub_t   = sub4[4 * part +: 4];
+    reg  [1:0] sub_cur;
+    always @* begin
+        if (kind != K_B8)
+            sub_cur = sub_t[1:0];
+        else case (sub_t)
+            4'd4, 4'd6, 4'd8:    sub_cur = 2'd1;
+            4'd5, 4'd7, 4'd9:    sub_cur = 2'd2;
+            4'd10, 4'd11, 4'd12: sub_cur = 2'd3;
+            default:             sub_cur = 2'd0;
+        endcase
+    end
     reg  [1:0] bx, by;
     reg  [2:0] bw, bh;
     always @* begin
         bx = 2'd0; by = 2'd0; bw = 3'd4; bh = 3'd4;
-        if (kind == K_P168) begin
+        if (k168) begin
             by = {part[0], 1'b0}; bh = 3'd2;
-        end else if (kind == K_P816) begin
+        end else if (k816) begin
             bx = {part[0], 1'b0}; bw = 3'd2;
         end else if (is_p8) begin
             bx = {part[0], 1'b0}; by = {part[1], 1'b0}; bw = 3'd2; bh = 3'd2;
@@ -498,10 +557,17 @@ module h264_cabac #(
     end
     wire [3:0] mv_ia  = {by, bx - 2'd1};
     wire [3:0] mv_ib  = {by - 2'd1, bx};
-    wire [5:0] mva_x  = (bx != 2'd0) ? pick6x16(mvdx_q, mv_ia) : ava_q ? pick6x4(l_mvdx_q, by) : 6'd0;
-    wire [5:0] mva_y  = (bx != 2'd0) ? pick6x16(mvdy_q, mv_ia) : ava_q ? pick6x4(l_mvdy_q, by) : 6'd0;
-    wire [5:0] mvb_x  = (by != 2'd0) ? pick6x16(mvdx_q, mv_ib) : avb_q ? pick6x4(t_mvdx, bx) : 6'd0;
-    wire [5:0] mvb_y  = (by != 2'd0) ? pick6x16(mvdy_q, mv_ib) : avb_q ? pick6x4(t_mvdy, bx) : 6'd0;
+    // The list's: a block that does not use it, or is direct, has 0.
+    wire [95:0] cmx   = lst ? mvdx1_q : mvdx_q;
+    wire [95:0] cmy   = lst ? mvdy1_q : mvdy_q;
+    wire [23:0] lmx   = lst ? l_mvdx1_q : l_mvdx_q;
+    wire [23:0] lmy   = lst ? l_mvdy1_q : l_mvdy_q;
+    wire [23:0] tmx   = lst ? t_mvdx1 : t_mvdx;
+    wire [23:0] tmy   = lst ? t_mvdy1 : t_mvdy;
+    wire [5:0] mva_x  = (bx != 2'd0) ? pick6x16(cmx, mv_ia) : ava_q ? pick6x4(lmx, by) : 6'd0;
+    wire [5:0] mva_y  = (bx != 2'd0) ? pick6x16(cmy, mv_ia) : ava_q ? pick6x4(lmy, by) : 6'd0;
+    wire [5:0] mvb_x  = (by != 2'd0) ? pick6x16(cmx, mv_ib) : avb_q ? pick6x4(tmx, bx) : 6'd0;
+    wire [5:0] mvb_y  = (by != 2'd0) ? pick6x16(cmy, mv_ib) : avb_q ? pick6x4(tmy, bx) : 6'd0;
     wire [6:0] mv_sum = comp ? ({1'b0, mva_y} + {1'b0, mvb_y}) : ({1'b0, mva_x} + {1'b0, mvb_x});
     reg  [6:0] sum_q, sum_n;
     wire [1:0] mv_inc = (sum_q < 7'd3) ? 2'd0 : (sum_q <= 7'd32) ? 2'd1 : 2'd2;
@@ -635,19 +701,25 @@ module h264_cabac #(
     reg [3:0]  k_q, k_n;             // the Exp-Golomb order of an escape
     reg        f0_q, f0_n;
     reg [1:0]  c2_q, c2_n;
-    reg [4:0]  ms_q, ms_n;           // an Intra_16x16 mb_type, all but its last bin
+    reg [5:0]  ms_q, ms_n;           // an Intra_16x16 mb_type, all but its last bin
     reg [3:0]  a4_q, a4_n;           // coded_block_pattern's luma bins
     reg [1:0]  inc_q, inc_n;
 
-    wire [8:0] mbt_pre  = is_p ? X_MBT_PI : (X_MBT_I + {7'd0, mbt_inc});
+    // An intra mb_type's suffix in a P or B slice starts at ctxIdx 17 or
+    // 32 with no increment; in an I slice it is the whole mb_type.
+    wire [8:0] mbt_sfx  = is_b ? X_MBT_BI : X_MBT_PI;
+    wire [8:0] mbt_pre  = (is_p || is_b) ? mbt_sfx : (X_MBT_I + {7'd0, mbt_inc});
     // The mb_type bins after the first, Table 9-39: I slices use ctxIdx
-    // 3 + 3..7, the suffix of a P slice 17 + 1..3. (B: 32 + 1..3.)
-    wire [8:0] mbt_luma = is_p ? (X_MBT_PI + 9'd1) : (X_MBT_I + 9'd3);
-    wire [8:0] mbt_ch0  = is_p ? (X_MBT_PI + 9'd2) : (X_MBT_I + 9'd4);
-    wire [8:0] mbt_ch1  = is_p ? (X_MBT_PI + 9'd2) : (X_MBT_I + 9'd5);
-    wire [8:0] mbt_m0   = is_p ? (X_MBT_PI + 9'd3) : (X_MBT_I + 9'd6);
-    wire [8:0] mbt_m1   = is_p ? (X_MBT_PI + 9'd3) : (X_MBT_I + 9'd7);
-    wire [4:0] mbt_off  = is_p ? 5'd5 : 5'd0;
+    // 3 + 3..7, the suffix of a P slice 17 + 1..3 and of a B slice 32 + 1..3.
+    wire       mbt_s    = is_p || is_b;
+    wire [8:0] mbt_luma = mbt_s ? (mbt_sfx + 9'd1) : (X_MBT_I + 9'd3);
+    wire [8:0] mbt_ch0  = mbt_s ? (mbt_sfx + 9'd2) : (X_MBT_I + 9'd4);
+    wire [8:0] mbt_ch1  = mbt_s ? (mbt_sfx + 9'd2) : (X_MBT_I + 9'd5);
+    wire [8:0] mbt_m0   = mbt_s ? (mbt_sfx + 9'd3) : (X_MBT_I + 9'd6);
+    wire [8:0] mbt_m1   = mbt_s ? (mbt_sfx + 9'd3) : (X_MBT_I + 9'd7);
+    // Table 7-13 numbers the intra types from 5 in a P slice, Table 7-14
+    // from 23 in a B slice.
+    wire [5:0] mbt_off  = is_b ? 6'd23 : is_p ? 6'd5 : 6'd0;
 
     wire [16:0] lvl     = {1'b0, v_q} + 17'd1;
     wire [5:0]  pos     = ac_blk ? (top_q + 6'd1) : top_q;
@@ -658,8 +730,8 @@ module h264_cabac #(
     wire [6:0]  qp_val  = v_q[0] ? qp_half : (7'd0 - qp_half);
 
     wire [5:0]  mv_abs  = (st_q == C_MV0) ? 6'd0 : sat6;
-    wire [95:0] mvdx_w  = put6x16(mvdx_q, mv_mask, mv_abs);
-    wire [95:0] mvdy_w  = put6x16(mvdy_q, mv_mask, mv_abs);
+    wire [95:0] mvd_w   = put6x16(comp ? cmy : cmx, mv_mask, mv_abs);
+
     // coded_block_pattern's bins with the one just decoded, and the
     // ctxIdxInc of the first and of the next.
     wire [3:0]  a4_w    = a4_q | ({3'd0, bin_q} << n_q[1:0]);
@@ -708,8 +780,11 @@ module h264_cabac #(
         cbfdc_n = cbfdc_q;
         cbfcdc_n = cbfcdc_q;
         refgt_n = refgt_q;
+        refgt1_n = refgt1_q;
         mvdx_n  = mvdx_q;
         mvdy_n  = mvdy_q;
+        mvdx1_n = mvdx1_q;
+        mvdy1_n = mvdy1_q;
         cur_nz_n = cur_nz_q;
         case (st_q)
         C_IDLE: begin
@@ -778,7 +853,7 @@ module h264_cabac #(
         // -----------------------------------------------------------------
         // One-bin elements
         C_SKIP: begin
-            d_req = 1'b1; d_ctx = X_SKIP_P + {7'd0, skip_inc}; st_n = C_FLAG;
+            d_req = 1'b1; d_ctx = (is_b ? X_SKIP_B : X_SKIP_P) + {7'd0, skip_inc}; st_n = C_FLAG;
         end
         C_T8: begin
             d_req = 1'b1; d_ctx = X_T8 + {7'd0, t8_inc}; st_n = C_FLAG;
@@ -796,17 +871,67 @@ module h264_cabac #(
         end
 
         // -----------------------------------------------------------------
-        // mb_type, 9.3.2.5. `val` is mb_type as Table 7-11 (I slices) or
-        // 7-13 (P slices, intra types from 5) numbers it. A B slice's
-        // prefix (Table 9-37 (b), ctxIdx 27..35) would start here, with
-        // its intra suffix through C_MBT_I0 at offset 32.
+        // mb_type, 9.3.2.5. `val` is mb_type as Table 7-11 (I slices),
+        // 7-13 (P slices, intra types from 5) or 7-14 (B slices, intra
+        // types from 23) numbers it.
         C_MBT: begin
             d_req = 1'b1;
             if (is_p) begin
                 d_ctx = X_MBT_P; st_n = C_MBT_P0;
+            end else if (is_b) begin
+                d_ctx = X_MBT_B + {7'd0, mbt_inc}; st_n = C_MBT_B0;
             end else begin
                 d_ctx = mbt_pre; st_n = C_MBT_I0;
             end
+        end
+        // A B slice's prefix, Table 9-37 (b): 0 is B_Direct_16x16; 1 0 b
+        // is 1 + b; 1 1 and four more bins b2..b5 are 3..10 when b2 is 0,
+        // 11, 22 or the intra prefix for 1 1 1 0, 1 1 1 1 and 1 1 0 1,
+        // and otherwise one more bin b6 makes 12..19 or 20..21. ctxIdx
+        // 27 + 3 for the second bin; for the third 27 + 5 after a 0 and
+        // 27 + 4 after a 1; 27 + 5 for every bin after.
+        C_MBT_B0: begin
+            if (!bin_q) begin
+                done_c = 1'b1; val = 24'd0; st_n = C_IDLE;
+            end else begin
+                d_req = 1'b1; d_ctx = X_MBT_B + 9'd3; st_n = C_MBT_B1;
+            end
+        end
+        C_MBT_B1: begin
+            d_req = 1'b1;
+            n_n   = 3'd0;
+            v_n   = 16'd0;
+            if (!bin_q) begin
+                d_ctx = X_MBT_B + 9'd5; st_n = C_ONE;
+            end else begin
+                d_ctx = X_MBT_B + 9'd4; st_n = C_MBT_BN;
+            end
+        end
+        C_MBT_BN: begin
+            // b2 .. b5 into v, b2 the most significant.
+            v_n = {12'd0, v_q[2:0], bin_q};
+            n_n = n_q + 3'd1;
+            if (n_q != 3'd3) begin
+                d_req = 1'b1; d_ctx = X_MBT_B + 9'd5;
+            end else if (!v_q[2]) begin
+                done_c = 1'b1; val = {21'd0, v_q[1:0], bin_q} + 24'd3; st_n = C_IDLE;
+            end else if (v_q[1:0] == 2'b10 && bin_q) begin
+                // 1 1 0 1: the intra prefix; the suffix is an I mb_type.
+                d_req = 1'b1; d_ctx = mbt_pre; st_n = C_MBT_I0;
+            end else if (v_q[1:0] == 2'b11) begin
+                done_c = 1'b1; val = bin_q ? 24'd22 : 24'd11; st_n = C_IDLE;
+            end else begin
+                d_req = 1'b1; d_ctx = X_MBT_B + 9'd5; st_n = C_MBT_B6;
+            end
+        end
+        C_MBT_B6: begin
+            // v is b2..b5: 1 0 b4 b5 is 12 + {b4, b5, b6}, 1 1 0 0 is 20 + b6.
+            done_c = 1'b1;
+            val    = v_q[2] ? (24'd20 + {23'd0, bin_q}) : (24'd12 + {21'd0, v_q[1:0], bin_q});
+            st_n   = C_IDLE;
+        end
+        C_ONE: begin
+            done_c = 1'b1; val = 24'd1 + {23'd0, bin_q}; st_n = C_IDLE;
         end
         C_MBT_P0: begin
             d_req = 1'b1;
@@ -830,14 +955,14 @@ module h264_cabac #(
         end
         C_MBT_I0: begin
             if (!bin_q) begin
-                done_c = 1'b1; val = {19'd0, mbt_off}; st_n = C_IDLE;
+                done_c = 1'b1; val = {18'd0, mbt_off}; st_n = C_IDLE;
             end else begin
                 d_req = 1'b1; d_mode = 2'd2; st_n = C_MBT_T;
             end
         end
         C_MBT_T: begin
             if (bin_q) begin
-                done_c = 1'b1; val = {19'd0, mbt_off + 5'd25}; st_n = C_IDLE;
+                done_c = 1'b1; val = {18'd0, mbt_off + 6'd25}; st_n = C_IDLE;
             end else begin
                 d_req = 1'b1; d_ctx = mbt_luma; st_n = C_MBT_L;
             end
@@ -866,20 +991,64 @@ module h264_cabac #(
             // here, a state before it is wanted, where it was four
             // additions between the slice type and the parser's
             // register of the value.
-            ms_n  = mbt_off + 5'd1 + {3'd0, bin_q, 1'b0} + {1'b0, c2_q, 2'b00} +
-                    (f0_q ? 5'd12 : 5'd0);
+            ms_n  = mbt_off + 6'd1 + {4'd0, bin_q, 1'b0} + {2'b0, c2_q, 2'b00} +
+                    (f0_q ? 6'd12 : 6'd0);
             d_req = 1'b1; d_ctx = mbt_m1; st_n = C_MBT_M1;
         end
         C_MBT_M1: begin
             done_c = 1'b1;
-            val  = {19'd0, ms_q + {4'd0, bin_q}};
+            val  = {18'd0, ms_q + {5'd0, bin_q}};
             st_n = C_IDLE;
         end
 
         // -----------------------------------------------------------------
-        // sub_mb_type, P slices (Table 9-37 (a)). B's are at ctxIdx 36..39.
+        // sub_mb_type, Table 9-38: P slices at ctxIdx 21..23, B at 36..39.
         C_SUB: begin
-            d_req = 1'b1; d_ctx = X_SUB_P; st_n = C_SUB0;
+            d_req = 1'b1;
+            if (is_b) begin
+                d_ctx = X_SUB_B; st_n = C_SUBB0;
+            end else begin
+                d_ctx = X_SUB_P; st_n = C_SUB0;
+            end
+        end
+        // B: 0 is direct; 1 0 b is 1 + b (ctxIdx 37, then 39); 1 1 0 b3 b4
+        // is 3 + {b3, b4}; 1 1 1 1 b4 is 11 + b4; 1 1 1 0 b4 b5 is 7 +
+        // {b4, b5} -- the third bin at 38, every later one at 39.
+        C_SUBB0: begin
+            if (!bin_q) begin
+                done_c = 1'b1; val = 24'd0; st_n = C_IDLE;
+            end else begin
+                d_req = 1'b1; d_ctx = X_SUB_B + 9'd1; st_n = C_SUBB1;
+            end
+        end
+        C_SUBB1: begin
+            d_req = 1'b1;
+            if (!bin_q) begin
+                d_ctx = X_SUB_B + 9'd3; st_n = C_ONE;
+            end else begin
+                d_ctx = X_SUB_B + 9'd2; st_n = C_SUBB2;
+            end
+        end
+        C_SUBB2: begin
+            f0_n  = bin_q;
+            d_req = 1'b1; d_ctx = X_SUB_B + 9'd3; st_n = C_SUBB3;
+        end
+        C_SUBB3: begin
+            c2_n  = {1'b0, bin_q};
+            d_req = 1'b1; d_ctx = X_SUB_B + 9'd3; st_n = C_SUBB4;
+        end
+        C_SUBB4: begin
+            if (!f0_q) begin
+                done_c = 1'b1; val = 24'd3 + {22'd0, c2_q[0], bin_q}; st_n = C_IDLE;
+            end else if (c2_q[0]) begin
+                done_c = 1'b1; val = 24'd11 + {23'd0, bin_q}; st_n = C_IDLE;
+            end else begin
+                c2_n  = {bin_q, 1'b0};
+                d_req = 1'b1; d_ctx = X_SUB_B + 9'd3; st_n = C_SUBB5;
+            end
+        end
+        C_SUBB5: begin
+            done_c = 1'b1; val = 24'd7 + {22'd0, c2_q[1], bin_q}; st_n = C_IDLE;
         end
         C_SUB0: begin
             if (bin_q) begin
@@ -946,7 +1115,7 @@ module h264_cabac #(
         end
 
         // -----------------------------------------------------------------
-        // ref_idx_l0: unary.
+        // ref_idx_l0 and ref_idx_l1: unary.
         C_REF: begin
             d_req = 1'b1; d_ctx = X_REF + {7'd0, ref_b, ref_a}; st_n = C_REF1;
         end
@@ -958,21 +1127,29 @@ module h264_cabac #(
                 d_req = 1'b1;
                 d_ctx = (v_q == 16'd0) ? (X_REF + 9'd4) : (X_REF + 9'd5);
             end else begin
-                refgt_n = (refgt_q & ~ref_mask) | ((v_q != 16'd0) ? ref_mask : 4'd0);
+                if (lst)
+                    refgt1_n = (refgt1_q & ~ref_mask) | ((v_q != 16'd0) ? ref_mask : 4'd0);
+                else
+                    refgt_n = (refgt_q & ~ref_mask) | ((v_q != 16'd0) ? ref_mask : 4'd0);
                 done_c = 1'b1; val = {8'd0, v_q}; st_n = C_IDLE;
             end
         end
 
         // -----------------------------------------------------------------
-        // mvd_l0: UEG3, signedValFlag 1, uCoff 9. The prefix and the
-        // escape are the states coeff_abs_level_minus1 uses.
+        // mvd_l0 and mvd_l1: UEG3, signedValFlag 1, uCoff 9. The prefix
+        // and the escape are the states coeff_abs_level_minus1 uses.
         C_MVD: begin
             d_req = 1'b1; d_ctx = mv_base + {7'd0, mv_inc}; st_n = C_MV0;
         end
         C_MV0: begin
             if (!bin_q) begin
-                if (comp) mvdy_n = mvdy_w;
-                else      mvdx_n = mvdx_w;
+                // The component just decoded into its list's blocks.
+                case ({lst, comp})
+                2'b00:   mvdx_n  = mvd_w;
+                2'b01:   mvdy_n  = mvd_w;
+                2'b10:   mvdx1_n = mvd_w;
+                default: mvdy1_n = mvd_w;
+                endcase
                 done_c = 1'b1; val = 24'd0; st_n = C_IDLE;
             end else begin
                 v_n   = 16'd1;
@@ -1140,8 +1317,13 @@ module h264_cabac #(
         end
         C_SIGN: begin
             if (op_q == OP_MVD) begin
-                if (comp) mvdy_n = mvdy_w;
-                else      mvdx_n = mvdx_w;
+                // The component just decoded into its list's blocks.
+                case ({lst, comp})
+                2'b00:   mvdx_n  = mvd_w;
+                2'b01:   mvdy_n  = mvd_w;
+                2'b10:   mvdx1_n = mvd_w;
+                default: mvdy1_n = mvd_w;
+                endcase
                 done_c = 1'b1;
                 val  = bin_q ? {{7{v_neg[16]}}, v_neg} : {8'd0, v_q};
                 st_n = C_IDLE;
@@ -1195,18 +1377,19 @@ module h264_cabac #(
             ii_q <= 9'd0; iv1_q <= 1'b0; iv2_q <= 1'b0; iv3_q <= 1'b0; iv4_q <= 1'b0;
             ia1_q <= 9'd0; ia2_q <= 9'd0; ia3_q <= 9'd0; ia4_q <= 9'd0; is4_q <= 7'd0;
             im_q <= 8'd0; in2_q <= 8'd0; in3_q <= 8'd0; ip_q <= 14'd0;
-            n_q <= 3'd0; v_q <= 16'd0; k_q <= 4'd0; f0_q <= 1'b0; c2_q <= 2'd0; ms_q <= 5'd0;
+            n_q <= 3'd0; v_q <= 16'd0; k_q <= 4'd0; f0_q <= 1'b0; c2_q <= 2'd0; ms_q <= 6'd0;
             a4_q <= 4'd0; inc_q <= 2'd0; sum_q <= 7'd0;
             i_q <= 6'd0; sig_q <= 64'd0; tc_q <= 7'd0; eq1_q <= 2'd0; gt1_q <= 3'd0;
             top_q <= 6'd0;
             cbfy_q <= 16'd0; cbfcb_q <= 4'd0; cbfcr_q <= 4'd0; cbfdc_q <= 1'b0;
             cbfcdc_q <= 2'd0; refgt_q <= 4'd0; mvdx_q <= 96'd0; mvdy_q <= 96'd0;
+            refgt1_q <= 4'd0; mvdx1_q <= 96'd0; mvdy1_q <= 96'd0;
             prev_nz_q <= 1'b0; cur_nz_q <= 1'b0;
             l_skip_q <= 1'b0; l_nn_q <= 1'b0; l_cpm_q <= 1'b0; l_t8_q <= 1'b0;
             ava_q <= 1'b0; avb_q <= 1'b0;
-            l_dc_q <= 1'b0; l_cbp_q <= 6'd0; l_ref_q <= 2'd0; l_cbfcb_q <= 2'd0;
+            l_dc_q <= 1'b0; l_cbp_q <= 6'd0; l_ref_q <= 4'd0; l_cbfcb_q <= 2'd0;
             l_cbfcr_q <= 2'd0; l_cdc_q <= 2'd0; l_cbfy_q <= 4'd0;
-            l_mvdx_q <= 24'd0; l_mvdy_q <= 24'd0;
+            l_mvdx_q <= 24'd0; l_mvdy_q <= 24'd0; l_mvdx1_q <= 24'd0; l_mvdy1_q <= 24'd0;
         end else begin
             // The initialisation pipeline: the ROM's read, m and n, the
             // product, the state, and the write (`ctx_we`).
@@ -1273,8 +1456,11 @@ module h264_cabac #(
                 cbfdc_q <= cbfdc_n;
                 cbfcdc_q <= cbfcdc_n;
                 refgt_q <= refgt_n;
+                refgt1_q <= refgt1_n;
                 mvdx_q  <= mvdx_n;
                 mvdy_q  <= mvdy_n;
+                mvdx1_q <= mvdx1_n;
+                mvdy1_q <= mvdy1_n;
                 cur_nz_q <= cur_nz_n;
                 if (f_load) begin
                     off_q <= buf_q[23:15];
@@ -1296,21 +1482,30 @@ module h264_cabac #(
                 cbfdc_q  <= 1'b0;
                 cbfcdc_q <= 2'd0;
                 refgt_q  <= 4'd0;
+                refgt1_q <= 4'd0;
+                // A B macroblock's partition that does not use a list,
+                // and a direct one, write no mvd of it.
+                mvdx_q   <= 96'd0;
+                mvdy_q   <= 96'd0;
+                mvdx1_q  <= 96'd0;
+                mvdy1_q  <= 96'd0;
             end
             if (mb_end) begin
                 l_skip_q  <= m_skip;
-                l_nn_q    <= (kind != K_INXN);
+                l_nn_q    <= m_nn;
                 l_cpm_q   <= m_cpm;
                 l_t8_q    <= t8;
                 l_dc_q    <= m_dc;
                 l_cbp_q   <= m_cbp;
                 l_cdc_q   <= m_cdc;
-                l_ref_q   <= {m_ref[3], m_ref[1]};
+                l_ref_q   <= {m_ref1[3], m_ref1[1], m_ref[3], m_ref[1]};
                 l_cbfcb_q <= {m_cbfcb[3], m_cbfcb[1]};
                 l_cbfcr_q <= {m_cbfcr[3], m_cbfcr[1]};
                 l_cbfy_q  <= {m_cbfy[15], m_cbfy[11], m_cbfy[7], m_cbfy[3]};
                 l_mvdx_q  <= {m_mvdx[90 +: 6], m_mvdx[66 +: 6], m_mvdx[42 +: 6], m_mvdx[18 +: 6]};
                 l_mvdy_q  <= {m_mvdy[90 +: 6], m_mvdy[66 +: 6], m_mvdy[42 +: 6], m_mvdy[18 +: 6]};
+                l_mvdx1_q <= {m_mvdx1[90 +: 6], m_mvdx1[66 +: 6], m_mvdx1[42 +: 6], m_mvdx1[18 +: 6]};
+                l_mvdy1_q <= {m_mvdy1[90 +: 6], m_mvdy1[66 +: 6], m_mvdy1[42 +: 6], m_mvdy1[18 +: 6]};
                 prev_nz_q <= cur_nz_q;
                 cur_nz_q  <= 1'b0;
             end

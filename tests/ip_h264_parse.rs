@@ -10,7 +10,7 @@
 //! | `h264_parse_matches_the_models_token_dumps` | token for token against `tools/h264_model.py`'s dumps, `testdata/ip/h264_tokens_*.txt`: six CAVLC and eleven CABAC |
 //! | `h264_parse_resolves_scaling_lists_as_the_model_does`, `h264_parse_refuses_scaling_lists_it_has_no_room_for` | scaling lists: every fall-back of Table 7-2 against the model's tokens of `craft_scl` (needs python3), and the refusal of a parameter set id lists are not kept for |
 //! | `the_default_scaling_lists_are_what_the_generator_writes` | `rtl/h264_scl_rom.v` is `tools/gen_scl.py`'s output from the model's lists (needs python3) |
-//! | `h264_parse_decodes_cabac_and_refuses_b_slices` | a Main profile stream with B pictures: every I and P slice is decoded with CABAC, every B slice is one `ERROR` code 4 and nothing else |
+//! | `h264_parse_decodes_cabac_b_slices_as_the_model_does` | the six committed CABAC streams with B slices, whole, token for token against the model (until 4 December 2026 `h264_parse_decodes_cabac_and_refuses_b_slices`: every B slice one `ERROR` code 4) |
 //! | `a_wrong_cabac_context_or_sign_is_caught` | three deliberate faults in `h264_cabac.v` each make the model comparison fail, and says which of them the ffmpeg comparison would also have seen |
 //! | `the_cabac_tables_are_what_the_generator_writes` | `rtl/h264_cabac_tables.v` is `tools/gen_cabac.py`'s output from the model's tables (needs python3) |
 //! | `the_cabac_token_dumps_are_what_the_model_writes` | each committed CABAC token dump is the model's, regenerated (needs python3) |
@@ -1050,20 +1050,36 @@ fn slice_type(stream: &[u8], at: usize) -> Option<u32> {
     Some(ue())
 }
 
-/// CABAC is decoded, and B slices are still refused.
+/// CABAC B slices are decoded (4 December 2026), as the model decodes
+/// them, token for token.
 ///
-/// This parser used to report every CABAC slice with `ERROR` code 4. It
-/// decodes the I and P ones now; a B slice, CABAC or not, is still code 4,
-/// because nothing after the parser can use one yet. The stream is
-/// `high_8x8_64x48`: High profile, CABAC, the 8x8 transform, an IDR, P
-/// pictures and B pictures between them.
+/// This test was `h264_parse_decodes_cabac_and_refuses_b_slices`, which
+/// held the parser to refusing every B slice of `high_8x8_64x48` with
+/// one `ERROR` code 4 and decoding its I and P slices: what was right
+/// while `h264_cabac` had no B binarisations. It holds that stream and
+/// the other committed CABAC streams with B slices to the model now,
+/// whole, and asserts the coverage the change needs: every B kind, every
+/// B sub_mb_type libx264 wrote, the intra prefix of a B mb_type, and
+/// ref_idx and mvd of list 1.
 ///
-/// What it would catch: a CABAC slice refused, a B slice let through as
-/// if it were P, a refusal that takes the slice after it along, and a
-/// decoded picture with a macroblock missing. What it would not: a wrong
-/// token inside a decoded slice, which is the dump comparison's to find.
+/// Would catch: a bin of Table 9-37 (b) or 9-38 read with the wrong
+/// context or in the wrong order, mb_skip_flag or mb_type's first bin
+/// looking at the wrong neighbours (B_Skip and B_Direct_16x16 count as
+/// 0), list 1's ref_idx and mvd taking list 0's neighbours, an mvd of a
+/// list a partition does not use left from the macroblock before, and
+/// the contexts initialised from the I column — each loses step with
+/// the arithmetic decoder and everything after differs. Would not
+/// catch: a misreading the model shares, whose check is ffmpeg's
+/// pictures (`tests/h264_model.rs`).
+///
+/// The six encoded streams have only sub_mb_types 0 to 3, one entry in
+/// list 1 and no intra macroblock in a B slice; `craft_cabac_b`
+/// (`tools/h264_craft.py`, its own arithmetic encoder) has the rest:
+/// sub_mb_types 4 to 12, ref_idx_l1 1, every B mb_type, Intra_4x4 and
+/// I_PCM in B slices.
 #[test]
-fn h264_parse_decodes_cabac_and_refuses_b_slices() {
+fn h264_parse_decodes_cabac_b_slices_as_the_model_does() {
+    let Some(py) = python() else { return };
     let stream = fs::read(root().join("testdata/ip/h264/high_8x8_64x48.264")).expect("the stream");
     let types: Vec<u32> = nal_starts(&stream)
         .into_iter()
@@ -1071,59 +1087,66 @@ fn h264_parse_decodes_cabac_and_refuses_b_slices() {
         .map(|t| t % 5)
         .collect();
     let b = types.iter().filter(|&&t| t == 1).count();
-    let ip = types.iter().filter(|&&t| t == 0 || t == 2).count();
-    assert!(b >= 2 && ip >= 2, "{b} B slices and {ip} I or P slices");
-    assert_eq!(b + ip, types.len(), "only I, P and B slices");
-
+    assert!(b >= 2, "{b} B slices in high_8x8_64x48");
     let d = design("h264_parse");
     let mut sim = compiled(&d);
-    let r = run(&mut sim, &stream, 0, 1);
-    let errors: Vec<u32> = r
-        .tokens
-        .iter()
-        .filter(|t| *t >> 24 == 0x7F)
-        .copied()
-        .collect();
-    assert_eq!(errors.len(), b, "one ERROR a B slice: {errors:08x?}");
-    for e in &errors {
-        assert_eq!(
-            e >> 16 & 0xFF,
-            4,
-            "ERROR {e:08x}: the code for an unsupported slice"
+    let mut all = [0u32; 6];
+    let mut all_subs = std::collections::BTreeSet::new();
+    let (mut b_intra, mut b_slices, mut l1_ref1) = (0, 0, 0);
+    for name in [
+        "high_8x8_64x48",
+        "b_spatial_64x48",
+        "b_temporal_64x48",
+        "b_pyramid_64x48",
+        "high_cqm_64x48",
+        "high_mix_128x96",
+        "craft_cabac_b",
+    ] {
+        let path = root().join(format!("testdata/ip/h264/{name}.264"));
+        let (stream, want) = parse_dump(&model_tokens(py, &path, None, None));
+        assert!(is_cabac(&want), "{name} is a CABAC stream");
+        let r = run(&mut sim, &stream, 0, 1);
+        assert_tokens(name, &r.tokens, &want);
+        let (kinds, subs, l1_ref, l1_mvd) = b_coverage(&want);
+        println!(
+            "{name}: {} tokens, {} cycles; kinds 10..15 {kinds:?}; B sub_mb_types {subs:?}; \
+             {l1_ref} REF_IDX and {l1_mvd} MVD of list 1",
+            want.len(),
+            r.total_cycles
         );
+        assert!(l1_ref > 0 && l1_mvd > 0, "{name}: list 1");
+        for (a, k) in all.iter_mut().zip(kinds) {
+            *a += k;
+        }
+        all_subs.extend(subs);
+        let mut in_b = false;
+        for t in &want {
+            match t >> 24 {
+                0x02 => {
+                    in_b = t >> 20 & 0xF == 1;
+                    b_slices += u32::from(in_b);
+                }
+                // An intra macroblock of a B slice: the intra prefix.
+                0x11 if in_b && t >> 19 & 0x1F <= 2 => b_intra += 1,
+                0x18 if t >> 23 & 1 == 1 && t & 31 != 0 => l1_ref1 += 1,
+                _ => {}
+            }
+        }
     }
-    let headers: Vec<u32> = r
-        .tokens
-        .iter()
-        .filter(|t| *t >> 24 == 0x02)
-        .copied()
-        .collect();
-    assert_eq!(
-        headers.len(),
-        ip,
-        "a SLICE_HDR for each I and P slice, none for a B slice"
-    );
-    for h in &headers {
-        assert_eq!(
-            h >> 16 & 1,
-            1,
-            "SLICE_HDR {h:08x}: entropy_coding_mode_flag"
-        );
-        assert!(matches!(h >> 20 & 0xF, 0 | 2), "SLICE_HDR {h:08x}: I or P");
-    }
-    // One slice a picture here, so each decoded slice is a whole picture:
-    // 4x3 macroblocks, and its end.
-    let count = |tag: u32| r.tokens.iter().filter(|t| *t >> 24 == tag).count();
-    assert_eq!(count(0x41), ip, "PIC_END for each decoded picture");
-    assert_eq!(
-        count(0x10),
-        ip * 12,
-        "every macroblock of each decoded picture"
-    );
-    assert_eq!(count(0x3F), ip * 12, "and its MB_END");
     println!(
-        "{ip} I and P slices decoded with CABAC, {b} B slices refused, {} tokens",
-        r.tokens.len()
+        "{b_slices} CABAC B slices, {b_intra} intra macroblocks in them, {l1_ref1} ref_idx_l1 above 0, \
+         B sub_mb_types {all_subs:?}"
+    );
+    assert!(
+        all.iter().all(|&n| n > 0),
+        "a B kind never occurred: {all:?}"
+    );
+    assert!(b_intra > 0, "no intra macroblock in a B slice");
+    assert!(l1_ref1 > 0, "no ref_idx_l1 above 0");
+    assert_eq!(
+        all_subs.into_iter().collect::<Vec<u32>>(),
+        (0..=12).collect::<Vec<u32>>(),
+        "the B sub_mb_types that occurred"
     );
 }
 
@@ -1529,9 +1552,10 @@ fn the_cabac_token_dumps_are_what_the_model_writes() {
 }
 
 /// Every stream of `testdata/ip/h264/` (or of `RETICLE_H264_STREAMS`), in
-/// full, against the model run on it there and then. A stream with
-/// CABAC B slices, and `craft_scl_far`, must be refused with `ERROR` code 4 and
-/// nothing worse; every other stream must match token for token.
+/// full, against the model run on it there and then. `craft_scl_far`
+/// must be refused with `ERROR` code 4 and nothing worse; every other
+/// stream must match token for token. (Until 4 December 2026 the streams
+/// with CABAC B slices were refused too.)
 ///
 /// Ignored because it simulates every picture of fifty streams, which
 /// takes minutes; the committed dumps are a few pictures of the same
@@ -1562,16 +1586,15 @@ fn h264_parse_matches_the_model_on_whole_streams() {
             .into_owned();
         let (stream, want) = parse_dump(&model_tokens(py, path, None, None));
         let r = run(&mut sim, &stream, 0, 1);
-        let b = want.iter().any(|t| t >> 24 == 0x02 && t >> 20 & 0xF == 1);
         let errors: Vec<u32> = r
             .tokens
             .iter()
             .filter(|t| *t >> 24 == 0x7F)
             .copied()
             .collect();
-        if (b && is_cabac(&want)) || name == "craft_scl_far" {
-            // B slices with CABAC, or scaling lists past the ids they
-            // are kept for: refused, and only refused.
+        if name == "craft_scl_far" {
+            // Scaling lists past the ids they are kept for: refused, and
+            // only refused.
             assert!(!errors.is_empty(), "{name}: not refused");
             for e in &errors {
                 assert_eq!(e >> 16 & 0xFF, 4, "{name}: ERROR {e:08x}");

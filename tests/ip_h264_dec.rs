@@ -1596,6 +1596,68 @@ fn dec_decodes_temporal_direct() {
     }
 }
 
+/// B slices with CABAC through the whole decoder (4 December 2026):
+/// `h264_parse`'s CABAC B binarisations and context increments, then
+/// everything behind it as for CAVLC. Every frame against ffmpeg's,
+/// `status` 0.
+///
+/// The six libx264 streams with CABAC B slices in the corpus — spatial
+/// and temporal direct, a B pyramid with implicit weights, the High
+/// profile's 8x8 transform with and without scaling matrices, and
+/// `high_mix_128x96`, everything at once — and `craft_cabac_b`, what
+/// libx264 leaves out: sub_mb_types 4 to 12, ref_idx_l1 1, Intra_4x4
+/// and I_PCM in B slices. Two of them here, in the gate:
+/// `craft_cabac_b`, and `b_pyramid_64x48` (direct prediction chosen a
+/// slice at a time, a reference B picture, implicit weights); all seven
+/// in `dec_decodes_every_cabac_b_stream` (ignored: ten minutes here).
+///
+/// Would catch: anything of the parser's CABAC B decoding that changes
+/// a token, which loses step with the arithmetic decoder and changes
+/// every macroblock after it (`tests/ip_h264_parse.rs` holds the same
+/// streams to the model token for token, and says which faults were
+/// tried there). Would not catch: what the streams lack — the summary
+/// of each is printed.
+#[test]
+fn dec_decodes_cabac_b_slices() {
+    cabac_b(&["craft_cabac_b", "b_pyramid_64x48"]);
+}
+
+/// Every stream of the corpus with CABAC B slices, seven. Ignored
+/// because it is minutes of simulation, not because it fails.
+#[test]
+#[ignore = "minutes of simulation"]
+fn dec_decodes_every_cabac_b_stream() {
+    cabac_b(&CABAC_B);
+}
+
+fn cabac_b(names: &[&str]) {
+    let design = design(&[], &[]);
+    let mut failed = Vec::new();
+    for &name in names {
+        match check_stream(&design, name, STEADY) {
+            Ok(d) => {
+                report(name, &d);
+                if d.status != 0 {
+                    failed.push(format!("{name}: status {:#04x}", d.status));
+                }
+            }
+            Err(e) => failed.push(e),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// The streams of the corpus with CABAC B slices.
+const CABAC_B: [&str; 7] = [
+    "craft_cabac_b",
+    "b_spatial_64x48",
+    "b_temporal_64x48",
+    "b_pyramid_64x48",
+    "high_8x8_64x48",
+    "high_cqm_64x48",
+    "high_mix_128x96",
+];
+
 /// MapColToList0 as the identity's first entry: a direct block whose
 /// co-located block referred to another picture predicts from
 /// RefPicList0[0].
