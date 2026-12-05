@@ -567,20 +567,20 @@ not the limit.
 
 **The console with the RDP's stages up to D — its first five: texture,
 2-cycle mode, image read and the blender, before the Z-buffer and
-dither — met its clock on the one seed that finished: 14.96 ns of
-16** (measured 2026-12-04). That is the console of the size table's
-row before last, 38 811 LUT6 alone and 38 820 behind the harness, with the
+dither — met its clock on two seeds of two: 13.52 ns and 14.96 ns of
+16** (measured 2026-12-04; seed 1 on 2026-12-06). That is the console
+of the size table's row before last, 38 811 LUT6 alone and 38 820 behind the harness, with the
 PI's held write and measured DMA rules. By the command further down
 with the RDP's sources added, without `--param CACHE=0`, `--region` or
-`--max-pips`, at `--place-effort 1` and `--place-seed 2`, on `master`'s
-flow as of commit `f2aaab8d`; it loaded 23,5 to 147,208 by itself, 43
-minutes on a machine running other builds, 5.6 GB at most. The last
+`--max-pips`, at `--place-effort 1` and `--place-seed 1` or `2`, on
+`master`'s flow as of commit `f2aaab8d`; it loaded 23,5 to 147,208 by
+itself on both, 40 and 43 minutes, 5.6 GB at most. The last
 row is the same netlist and seed with the whole die given by hand,
 `--region 0,0,147,208`, 24 minutes:
 
 | seed | region | routed estimate | signals routed | bits set, unexplained | arcs |
 |---|---|---|---|---|---|
-| 1 | | not measured: killed twice, by the machine's memory limit while routing and by a signal from outside | | | |
+| 1 | 23,5 to 147,208, grown by the flow | **13.52 ns** | 61 785 of 61 785 | 2 559 667, 0 | exactly the router's and the block RAM ties |
 | 2 | 23,5 to 147,208, grown by the flow | **14.96 ns** | 61 785 of 61 785 | 2 583 327, 0 | exactly the router's and the block RAM ties |
 | 2 | 0,0 to 147,208, given | **14.25 ns** | 61 785 of 61 785 | 2 558 849, 0 | the same |
 
@@ -591,7 +591,17 @@ Every lookup table and flip-flop route-through decodes to exactly what
 was placed and routed, and every global clock pin arrived on the clock
 network.
 
-No endpoint was late on either, and none over 15 ns. In the grown
+No endpoint was late on any of the three, and none over 15 ns. **Seed
+1 is the better placement by far: nothing over 14 ns, 1 120 endpoints
+over 13**, all but 43 of them the processor's, and its latest group the
+same kind as seed 2's — the `step` enables of TLB entry 30, `pc` and
+`wired_late`, 13.49 to 13.52 ns. By block on seed 1: the processor
+13.52, the AI 13.33, the SI 13.25, the RDP 12.84, the RSP 12.80,
+`sdram_burst` 12.74, the MI 12.71, the PI 12.28, the VI 11.56,
+`n64_rdram` 11.44, the cartridge 9.12. (Seed 1 was killed twice on
+2026-12-04, by the machine's memory limit while routing and by a signal
+from outside, and this table said it was not measured; it was run
+alone on 2026-12-06.) On seed 2 in the grown
 region, **the latest group was the processor's own, and not the FPU's
 `mag`: it was the enables of its architectural registers** —
 `wired_late` at 14.96 ns, then `pc`,
@@ -615,7 +625,9 @@ seed 2 of the console with the RDP's first two stages, the processor's
 latest was 0.22 ns later, the RSP's 0.17, and the small blocks' 0.8
 (the VI) to 2.9 (the PI).
 
-**Much of that was the region, not the design.** With the whole die
+**This said much of that was the region, not the design** — it was
+written before seed 1 finished, and seed 1 does not bear it out; the
+reading is kept below with why. With the whole die
 given, the same netlist on the same seed is 14.25 ns: 0.71 ns earlier,
 47 endpoints over 14 ns where there were 1 458, and 1 574 over 13. The
 latest are still the processor's `step` enables (`pc` at 14.25,
@@ -632,7 +644,14 @@ the reproduction is this section's command at `f2aaab8d`, `--place-seed
 2`, with and without `--region 0,0,147,208`. It is reported here, not
 changed: what the rule should be is the flow's question, and loading
 the whole die costs memory and time on every design that does not need
-it.
+it. **Seed 1 then showed the samples cannot carry that conclusion**: in
+the same grown box it is 13.52 ns, earlier than seed 2 with the whole
+die (14.25) and 1.44 ns earlier than seed 2 in the box. The spread
+between two seeds of one netlist in one region is twice the 0.71 ns
+attributed to the region, so neither the 0.71 ns nor "about half of the
+difference" is measured: telling the region's effect apart needs
+several seeds on each side, and only the three runs in the table were
+made.
 
 **With the RDP's first two stages: 14.57 ns and 14.74 ns of 16, on two
 seeds of two** (measured before the RDP's third stage, and before the
