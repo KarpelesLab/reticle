@@ -60,6 +60,12 @@ to matter: `reticle fpga` times no path between two clocks in any case, so a
 missing `set_clock_groups` costs nothing here and an `-asynchronous` one is a note,
 and exceptions apply to whole cells, by one end.
 
+How far the flow is from "nothing the vendor can do, Reticle can't" — and which
+of the three kinds each remaining gap is (a missing capability, a quality delta,
+or an on-part confirmation) — is triaged in
+[`fpga-coverage.md`](fpga-coverage.md), a thin index over the per-backend
+write-ups.
+
 Given several files, an earlier one wins where two disagree, whichever language
 they are in. That is the opposite of Vivado, where a later `read_xdc` wins; within
 one XDC the later statement wins, as it does there.
