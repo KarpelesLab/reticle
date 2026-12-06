@@ -2068,8 +2068,11 @@ fn fpga_refuses_to_write_over_its_own_input() {
     for name in ["top.v", "./top.v", absolute.to_str().unwrap()] {
         let (code, stderr) = run_in(&["fpga", name, "--top", "top", "--device", "xc7a35t-ftg256"]);
         assert_ne!(code, Some(0), "{name}: {stderr}");
+        // The output is `.` joined to the export's name, so Windows
+        // spells it `.\top.v`.
+        let written = std::path::Path::new(".").join("top.v");
         assert!(
-            stderr.contains("will not write `./top.v`"),
+            stderr.contains(&format!("will not write `{}`", written.display())),
             "{name}: {stderr}"
         );
         assert!(stderr.contains("which this run read"), "{name}: {stderr}");
@@ -2107,7 +2110,11 @@ fn fpga_refuses_to_write_over_its_own_input() {
         ".",
     ]);
     assert_ne!(code, Some(0), "{stderr}");
-    assert!(stderr.contains("will not write `./top.pcf`"), "{stderr}");
+    let written = std::path::Path::new(".").join("top.pcf");
+    assert!(
+        stderr.contains(&format!("will not write `{}`", written.display())),
+        "{stderr}"
+    );
     assert_eq!(std::fs::read_to_string(dir.join("top.pcf")).unwrap(), pcf);
     assert!(!dir.join("top.json").exists(), "wrote the netlist anyway");
 
