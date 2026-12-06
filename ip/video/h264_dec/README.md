@@ -816,6 +816,11 @@ the four builds of the two netlists kept, the latest is 10.16 ns and the
 earliest 9.94; the reverted netlist's two were 10.79 and 11.02, which is
 how far one seed can move it. The clock is the owner's to choose; these
 are the numbers for it, taking the worst of all six builds as well.
+**Decided (6 December 2026): 83.33 MHz**, half the SDRAM controller's
+166.67 MHz, for the 21 % of cycles it leaves over the 638 measured:
+bi-predicted pictures, now decoded, are the case 75 MHz's 9 % would not
+cover. 75 MHz stays the fallback if the decoder as it now is (with B
+slices) does not route within 12 ns; that build has not been made.
 
 | | 83.33 MHz (12.00 ns) | 75 MHz (13.33 ns) |
 |---|---|---|
