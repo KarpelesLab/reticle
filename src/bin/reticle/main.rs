@@ -2584,7 +2584,6 @@ fn utc_now() -> (u32, u32, u32, (u32, u32, u32)) {
     )
 }
 
-/// `--bin-file` and `--raw-bitfile`: the same stream as `bytes`, beside it.
 /// A 7-series bitstream's side file: `--bin-file`'s `.bin`,
 /// `--raw-bitfile`'s `.rbt` or `--logic-location-file`'s `.ll`, beside it.
 fn xc7_side_file(bitstream: &str, extension: &str) -> String {
@@ -2643,6 +2642,7 @@ fn fpga_named_outputs(args: &Args, family: &str) -> Vec<std::path::PathBuf> {
     outputs
 }
 
+/// `--bin-file` and `--raw-bitfile`: the same stream as `bytes`, beside it.
 fn write_xc7_side_files(
     args: &Args,
     header: &reticle::fpga::xc7::BitHeader,
