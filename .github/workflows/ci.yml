@@ -8,6 +8,15 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch (or pull request) cancels the run still
+# going for the older one: a run is about two hours on three operating
+# systems, and the runners are few. Only the latest commit's result is
+# ever acted on. release-plz.yml keeps its own group and never cancels,
+# because stopping a publish half way is worse than waiting for it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   # Line tables only, not full debug information: the tests are about a
