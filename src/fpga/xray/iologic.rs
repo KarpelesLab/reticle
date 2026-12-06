@@ -198,19 +198,31 @@ pub(super) fn measured_features(tile_type: &str) -> Vec<super::Feature> {
     out
 }
 
-/// A **serialiser** (`ISERDESE2`, `OSERDESE2`) on the pad of a `_SING` IO
+/// A **wide** serialiser (`ISERDESE2`, `OSERDESE2`) on the pad of a `_SING` IO
 /// tile, refused before anything is placed, with the ball.
 ///
-/// An `IDDR`, `IDDR_2CLK` or `ODDR` there is built: its clock is bridged to
-/// the bit-bearing pips the `super::TileAlias` carries
-/// (`sites::single_clock_bridges`), and Vivado's own bitstreams of the same
-/// placements hold every bit of it (`testdata/fpga/vivado/iologic/sing_*`,
-/// `tests/fpga_xray_ioreg.rs`). A serialiser is not: its `CLKDIV` and `OCLK`
-/// run through more of the tile's clocking, whose index-`1` wires a `_SING`
-/// tile's `ppips` leave on index `0` and no Vivado bitstream here has measured,
-/// so this refuses one rather than guess (`docs/fpga-xray.md`, "An `ODDR` on a
-/// `_SING` pad"). The tile's `OLOGIC` and `ILOGIC` are placed beside the pad
-/// since 2026-11-27 (`parse::bels_of`).
+/// A single-site register — `IDDR`, `IDDR_2CLK`, `ODDR`, or an `ISERDESE2`/
+/// `OSERDESE2` no wider than one block (width `≤ 8`) — is built: its clock is
+/// bridged to the bit-bearing pips the `super::TileAlias` carries
+/// (`sites::single_clock_bridges`, which gained a serialiser's `CLKDIV` and
+/// `OCLK` hops), and Vivado's own bitstreams of the same placements hold every
+/// bit of it (`testdata/fpga/vivado/iologic/sing_*`, `tests/fpga_xray_ioreg.rs`).
+/// The tile's `OLOGIC` and `ILOGIC` are placed beside the pad since 2026-11-27
+/// (`parse::bels_of`).
+///
+/// A width-`10`/`14` serialiser is refused: it needs a master and a slave in a
+/// tile's two sites joined by the tile's cascade (`ISIN11 ← ISOUT10`), and a
+/// `_SING` tile has one site. Vivado will not keep the pad there for such a pair
+/// either — asked to place a width-`10` master on `E6`, Vivado 2026.1 moved it
+/// to a two-pad tile and left the pad unconstrained (`NSTD-1`, `UCIO-1`), so no
+/// bitstream of a wide serialiser on a `_SING` pad exists to measure
+/// (`docs/fpga-xray.md`, "An `ODDR` on a `_SING` pad"). This flow refuses it
+/// before placing, where the placer would otherwise fail to seat the slave
+/// (`tests/fpga_xray_io_gaps.rs`).
+///
+/// A serialiser is wide iff it drives or is driven across a `SHIFTOUT`/
+/// `SHIFTIN` cascade — the one on the pad is the master, with a signal on a
+/// `shift*` pin.
 ///
 /// # Errors
 ///
@@ -247,12 +259,21 @@ pub fn check_single_pad_registers(
                 matches!(i.kind.as_str(), "ddr_in" | "ddr_out")
                     && matches!(i.primitive.as_str(), "ISERDESE2" | "OSERDESE2")
             });
-        if let Some(register) = register {
+        // Wide iff a `SHIFTOUT`/`SHIFTIN` pin carries a signal: a lone,
+        // single-site serialiser cascades to nothing.
+        let wide = register.is_some_and(|register| {
+            register
+                .pins
+                .iter()
+                .map(|p| &netlist.pins[*p])
+                .any(|p| p.role.starts_with("shift") && p.signal.is_some())
+        });
+        if let (Some(register), true) = (register, wide) {
             return Err(format!(
-                "`{}` ({}) is the serialiser of ball {ball}, which is on a single-pad IO tile \
-                 (`{tile_type}`): this flow has no Vivado-measured reading of a serialiser's \
-                 clocking on a `_SING` tile. Put the signal on another ball, or its serialiser \
-                 in the fabric (docs/fpga-xray.md, \"An `ODDR` on a `_SING` pad\")",
+                "`{}` ({}) is a serialiser wider than one block on ball {ball}, which is on a \
+                 single-pad IO tile (`{tile_type}`): a width-10/14 serialiser needs a master and \
+                 a slave in a tile's two sites, and a `_SING` tile has one. Put it on a two-pad \
+                 ball, or narrow it (docs/fpga-xray.md, \"An `ODDR` on a `_SING` pad\")",
                 register.name, register.primitive
             ));
         }

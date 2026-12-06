@@ -442,6 +442,27 @@ ALONE = {
 PAIRS = [("F4", "F3"), ("G5", "G4"), ("G2", "G1"), ("H2", "H1"), ("H5", "H4"), ("F2", "E1"),
          ("E3", "D3"), ("E2", "D1"), ("C1", "B1"), ("B2", "A2"), ("C3", "C2"), ("C7", "C6")]
 
+# Single-site serialisers on the two `_SING` pads (`SING_PADS`). They exercise
+# the clocks a serialiser adds over an `IDDR`/`ODDR`: `CLKDIV` (both), `OCLK`
+# (an `ISERDESE2` in `MEMORY` mode, an `OSERDESE2` always), and a spread of
+# control ties, across SDR and DDR, on both halves so a swapped half is caught.
+#
+# A wide (width > 8) serialiser is NOT here: it needs a master and a slave in a
+# tile's two sites joined by the tile's cascade, and a `_SING` tile has one
+# site. Asked to place a width-10 master on `E6`, Vivado 2026.1 moved it to a
+# two-pad tile and left the pad unconstrained (`NSTD-1`, `UCIO-1`), so there is
+# no bitstream of a wide serialiser on a `_SING` pad to measure; this flow
+# refuses one before placing (`xray::check_single_pad_registers`, pinned by
+# `tests/fpga_xray_io_gaps.rs`).
+SING_ISERDES = [
+    [net(4, "SDR"), net(4)],
+    [{}, {"pin:CE1": "1'b0"}],
+]
+SING_OSERDES = [
+    [{}, {"DATA_RATE_OQ": '"SDR"', "DATA_RATE_TQ": '"SDR"', "DATA_WIDTH": "4", "TRISTATE_WIDTH": "1"}],
+    [{"pin:OCE": "1'b0"}, {"tq": True}],
+]
+
 
 def serdes_design(name, primitive, settings, pads=None):
     """One design, a serialiser a pad; `pads` is the ball of each, and of each
@@ -449,7 +470,7 @@ def serdes_design(name, primitive, settings, pads=None):
     ports, body, reads, xdc, index = [], [], [], [], []
     second = any(v == "gclk2" for s in settings for v in s.values())
     for k, setting in enumerate(settings):
-        ball, slave_ball = (PAIRS[k] if pads == "pairs" else (PADS[k], None))
+        ball, slave_ball = (PAIRS[k] if pads == "pairs" else ((pads or PADS)[k], None))
         params = {a: v for a, v in setting.items()
                   if not a.startswith("pin:") and a not in ("read", "slave", "tq", "ofb", "pipe")}
         p = f"p{k}"
@@ -568,6 +589,10 @@ def main():
         index += design(f"sing_iddr_2clk_{k}", "IDDR_2CLK", s, SING_PADS)
     for k, s in enumerate(SING_ODDR):
         index += design(f"sing_oddr_{k}", "ODDR", s, SING_PADS)
+    for k, s in enumerate(SING_ISERDES):
+        index += serdes_design(f"sing_iserdes_{k}", "ISERDESE2", s, SING_PADS)
+    for k, s in enumerate(SING_OSERDES):
+        index += serdes_design(f"sing_oserdes_{k}", "OSERDESE2", s, SING_PADS)
     index += serdes_design("iserdes_sweep", "ISERDESE2", ISERDES)
     index += serdes_design("iserdes_pins", "ISERDESE2", ISERDES_PINS_SWEEP)
     index += serdes_design("iserdes_wide", "ISERDESE2", ISERDES_WIDE, "pairs")

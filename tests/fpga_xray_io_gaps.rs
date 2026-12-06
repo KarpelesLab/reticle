@@ -193,43 +193,64 @@ fn bitstream(name: &str, source: &str, xdc: &str, root: &str) -> (Output, Vec<St
     (out, lines)
 }
 
-/// **An `ODDR` on the pad of a single-pad IO tile builds and decodes to
-/// exactly what it routed; a serialiser there is still refused; a plain output
-/// builds.** Both of bank 35's `_SING` pads (`F4`, `IO_0`; `L6`, `IO_25`),
-/// clocked from a global buffer as Vivado's measured designs are.
+/// **An `ODDR` and a single-site serialiser on the pad of a single-pad IO tile
+/// build and decode to exactly what they routed; a serialiser too wide for one
+/// site is refused; a plain output builds.** Both of bank 35's `_SING` pads
+/// (`F4`, `IO_0`; `L6`, `IO_25`), clocked from a global buffer as Vivado's
+/// measured designs are.
 ///
-/// It used to be refused: the clock pips such a register needs have no bits
-/// under the tile's own `IOI_SING_LEAF_GCLK<n>` wire names, so taking them for
-/// free would clock nothing. Vivado 2026.1 builds an `IDDR`, `IDDR_2CLK` and
-/// `ODDR` on both pads from a `BUFG`, and `xray::sites::single_clock_bridges`
-/// now joins the fed leaf clock to the bit-bearing pips the alias carries, so
-/// the register clocks with every bit decoding; `tests/fpga_xray_ioreg.rs`
-/// holds each to Vivado's bitstream. A serialiser's `CLKDIV`/`OCLK` clocking,
-/// and a register clocked straight off the fabric rather than a global buffer
-/// (which a two-pad tile routes through `IOI_IMUX31` but no Vivado bitstream
-/// here has measured on a `_SING` one), are not built: the serialiser is
-/// refused before placing by `xray::check_single_pad_registers`, the fabric
-/// clock left to fail in the router.
+/// The register used to be refused: the clock pips such a register needs have
+/// no bits under the tile's own `IOI_SING_LEAF_GCLK<n>` wire names, so taking
+/// them for free would clock nothing. Vivado 2026.1 builds an `IDDR`,
+/// `IDDR_2CLK`, `ODDR` and a single-site `ISERDESE2`/`OSERDESE2` on both pads
+/// from a `BUFG`, and `xray::sites::single_clock_bridges` now joins the fed
+/// leaf clock to the bit-bearing pips the alias carries — including a
+/// serialiser's `CLKDIV` and `OCLK` hops — so the register clocks with every
+/// bit decoding; `tests/fpga_xray_ioreg.rs` holds each to Vivado's bitstream
+/// (`testdata/fpga/vivado/iologic/sing_{iserdes,oserdes}_*`).
 ///
-/// Would catch the register build lost or a bit left unexplained, the
-/// serialiser refusal lost or moved after placing, and a plain output refused
-/// with the serialiser. Would not catch which `IOI_LEAF_GCLK` track the clock
-/// takes, which `fpga_xray_ioreg.rs` compares as a leaf clock, not by track.
+/// A width-10/14 serialiser is refused before placing: it needs a master and a
+/// slave in a tile's two sites, and a `_SING` tile has one. Vivado will not
+/// keep the pad there for such a pair either — asked to place a width-10 master
+/// on `E6` (FTG256), Vivado 2026.1 moved it to a two-pad tile and left the pad
+/// unconstrained (`NSTD-1`, `UCIO-1`), so there is no bitstream of one to
+/// measure. A register clocked straight off the fabric rather than a global
+/// buffer (which a two-pad tile routes through `IOI_IMUX31` but no Vivado
+/// bitstream here has measured on a `_SING` one) is still not built.
+///
+/// Would catch the register or single-site serialiser build lost or a bit left
+/// unexplained, the wide-serialiser refusal lost or moved after placing, and a
+/// plain output refused with it. Would not catch which `IOI_LEAF_GCLK` track
+/// the clock takes, which `fpga_xray_ioreg.rs` compares as a leaf clock, not by
+/// track.
 #[test]
-fn an_io_register_on_a_single_pad_tile_builds_but_a_serialiser_is_refused() {
+fn an_io_register_or_single_site_serialiser_builds_on_a_single_pad_tile_but_a_wide_one_is_refused()
+{
     let Some(root) = chipdb() else { return };
     let global = "module top (input wire clk, input wire d, output wire q);\n\
                   wire g;\n  BUFG bg (.I(clk), .O(g));\n\
                   ODDR #(.DDR_CLK_EDGE(\"SAME_EDGE\"), .INIT(1'b0)) od (\n\
                   .Q(q), .C(g), .CE(1'b1), .D1(d), .D2(d), .R(1'b0), .S(1'b0));\nendmodule\n";
-    // A serialiser on the same pad: still refused, since nothing here has
-    // measured its `CLKDIV`/`OCLK` clocking on a `_SING` tile.
+    // A single-site serialiser on the same pad: now built, its `CLKDIV`/`OCLK`
+    // bridged to the pips the alias carries.
     let serdes = "module top (input wire clk, input wire d, output wire q);\n\
                   wire g;\n  BUFG bg (.I(clk), .O(g));\n\
                   OSERDESE2 #(.DATA_RATE_OQ(\"DDR\"), .DATA_RATE_TQ(\"BUF\"), .DATA_WIDTH(4),\n\
                   .TRISTATE_WIDTH(1), .SERDES_MODE(\"MASTER\")) os (.OQ(q), .CLK(g), .CLKDIV(g),\n\
                   .D1(d), .D2(d), .D3(d), .D4(d), .OCE(1'b1), .RST(1'b0), .T1(1'b0), .TCE(1'b1));\n\
                   endmodule\n";
+    // A width-10 serialiser needs a master and a slave in the tile's two sites;
+    // a `_SING` tile has one, so this is refused before placing.
+    let wide = "module top (input wire clk, input wire d, output wire q);\n\
+                wire g;\n  BUFG bg (.I(clk), .O(g));\n  wire so1, so2;\n\
+                OSERDESE2 #(.DATA_RATE_OQ(\"DDR\"), .DATA_RATE_TQ(\"BUF\"), .DATA_WIDTH(10),\n\
+                .TRISTATE_WIDTH(1), .SERDES_MODE(\"SLAVE\")) oss (.SHIFTOUT1(so1), .SHIFTOUT2(so2),\n\
+                .CLK(g), .CLKDIV(g), .D3(d), .D4(d), .OCE(1'b1), .RST(1'b0));\n\
+                OSERDESE2 #(.DATA_RATE_OQ(\"DDR\"), .DATA_RATE_TQ(\"BUF\"), .DATA_WIDTH(10),\n\
+                .TRISTATE_WIDTH(1), .SERDES_MODE(\"MASTER\")) os (.OQ(q), .CLK(g), .CLKDIV(g),\n\
+                .D1(d), .D2(d), .D3(d), .D4(d), .D5(d), .D6(d), .D7(d), .D8(d),\n\
+                .SHIFTIN1(so1), .SHIFTIN2(so2), .OCE(1'b1), .RST(1'b0), .T1(1'b0), .TCE(1'b1));\n\
+                endmodule\n";
     let plain = "module top (input wire clk, input wire d, output reg q);\n\
                  always @(posedge clk) q <= d;\nendmodule\n";
     let mut wrong = Vec::new();
@@ -250,10 +271,20 @@ fn an_io_register_on_a_single_pad_tile_builds_but_a_serialiser_is_refused() {
         let name = format!("single-{ball}-serdes");
         let (out, _) = bitstream(&name, serdes, &xdc, &root);
         let log = text(&out);
-        let said =
-            format!("`os` (OSERDESE2) is the serialiser of ball {ball}, which is on a single-pad");
+        if !out.status.success() || !log.contains(" 0 bit(s) unexplained") {
+            wrong.push(format!(
+                "{name}: a single-site serialiser did not build and decode:\n{log}"
+            ));
+        }
+        let name = format!("single-{ball}-wide");
+        let (out, _) = bitstream(&name, wide, &xdc, &root);
+        let log = text(&out);
+        let said = format!(
+            "`os` (OSERDESE2) is a serialiser wider than one block on ball {ball}, which is on a \
+             single-pad"
+        );
         if out.status.success() || !log.contains(&said) {
-            wrong.push(format!("{name}: a serialiser was not refused:\n{log}"));
+            wrong.push(format!("{name}: a wide serialiser was not refused:\n{log}"));
         }
         if log.contains("placed on real sites") || log.contains("router") {
             wrong.push(format!("{name}: refused after placing:\n{log}"));

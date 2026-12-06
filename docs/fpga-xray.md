@@ -1221,7 +1221,7 @@ mapping, before placing, naming the port, the ball and the `ODDR`
 The SDRAM controller found that an `ODDR` on `F4` or `L6` (bank 35's
 `IO_0` and `IO_25` on the FGG484, `E6` on the FTG256) did not route, as a
 plain output as much as a three-state one. Two causes, one after the other;
-the first is fixed and the second is refused:
+the first is fixed and the second, once refused, is now measured (below):
 
 - **The register was placed in another tile.** `xray::iologic` declares a
   tile type's two `OLOGIC` halves, and a `_SING` tile's both on its one set
@@ -1255,13 +1255,33 @@ the ones chosen. And **the extra pips moved five of the probes**
 placement (`fifo18e1`, `fifo36e1`, `mmcme2_adv`, `ram128x1d`, `ramb18e1`, on
 the FTG256), none of which touches a `_SING` tile: a graph with more pips
 places and routes differently, and that fixture can only be made again with
-Vivado. So an IO register on such a ball is refused instead, before placing,
-naming the register, the ball and the tile
-(`xray::check_single_pad_registers`,
-`an_io_register_on_a_single_pad_tile_is_refused_with_its_ball`); a plain
-input or output there builds as before. **A board should not put a
-registered or clocked IO signal on an `IO_0` or `IO_25` ball** until one
-bitstream of Vivado's, or a board, has said what those pips are.
+Vivado. So an IO register on such a ball was refused instead, before placing
+— until there was a Vivado to make the bitstream.
+
+*Now measured (2026-12-01, 2026-12-07).* A Vivado 2026.1 install on this
+machine built an `IDDR`, `IDDR_2CLK`, `ODDR` and a single-site
+`ISERDESE2`/`OSERDESE2` on each of bank 35's two `_SING` pads
+(`testdata/fpga/vivado/iologic/sing_*`), clocked from a `BUFG`. **The renaming
+above was not resurrected.** Instead `xray::sites::single_clock_bridges` adds
+the metal as *zero-bit* hops, so nothing new decodes and the `placed` fixture
+does not move: the bit-bearing pip the alias carries stays on its two-pad name
+(`IOI_LEAF_GCLK<m>`, `IOI_ILOGIC1_CLK`, …) and a free hop joins it to the wire
+the `_SING` site is reached on (`IOI_SING_LEAF_GCLK<m>`, the index-`0` site
+pin). Every bit of each design decodes with nothing unexplained and matches
+Vivado's bitstream feature for feature (`tests/fpga_xray_ioreg.rs`); the clock
+is compared as a leaf clock, not by track. A serialiser adds three such hops
+over an `IDDR`/`ODDR` — its `CLKDIV` and `OCLK` (`single_clock_bridges`,
+measured on `sing_{iserdes,oserdes}_*`). The refusal
+`xray::check_single_pad_registers` kept is now narrowed to a serialiser **too
+wide for one site**: a width-10/14 `ISERDESE2`/`OSERDESE2` needs a master and a
+slave in a tile's two sites, and a `_SING` tile has one. Vivado will not keep
+the pad there for such a pair either — asked to place a width-10 master on
+`E6`, it moved the master to a two-pad tile and left the pad unconstrained
+(`NSTD-1`, `UCIO-1`) — so no bitstream of one exists to measure, and this flow
+refuses it before placing (`tests/fpga_xray_io_gaps.rs`). A plain input or
+output builds as before. **A register clocked straight off the fabric rather
+than a global buffer** (the `IOI_IMUX31` path a two-pad tile uses) is still not
+built on a `_SING` pad: no Vivado bitstream here has measured it.
 
 #### What was measured, and what was not
 

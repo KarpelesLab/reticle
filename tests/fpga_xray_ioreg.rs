@@ -11,13 +11,22 @@
 //! when `RETICLE_IOLOGIC_BITS` names `run_all.sh`'s output and `UPDATE_EXPECT`
 //! is set.
 //!
-//! The `sing_*` designs put an `IDDR`, `IDDR_2CLK` or `ODDR` on each of bank
-//! 35's two single-pad `_SING` pads — `E6` (`RIOI3_SING_X57Y149`, the bank's
-//! top, kept as `_Y1`) and `K5` (`RIOI3_SING_X57Y100`, the bottom, `_Y0`) —
-//! which until Vivado built them had no bitstream behind their register path
-//! and were refused before placing. [`registers`] reads the kept half of a
-//! `_SING` tile from its `Y`, and the controls there from the tile's own
-//! interconnect row rather than the row above.
+//! The `sing_*` designs put an `IDDR`, `IDDR_2CLK`, `ODDR` or a single-site
+//! serialiser (`sing_iserdes_*`, `sing_oserdes_*`) on each of bank 35's two
+//! single-pad `_SING` pads — `E6` (`RIOI3_SING_X57Y149`, the bank's top, kept
+//! as `_Y1`) and `K5` (`RIOI3_SING_X57Y100`, the bottom, `_Y0`) — which until
+//! Vivado built them had no bitstream behind their register path and were
+//! refused before placing. [`registers`] reads the kept half of a `_SING` tile
+//! from its `Y`, and the controls there from the tile's own interconnect row
+//! rather than the row above. The serialiser designs exercise the clocks a
+//! serialiser adds over an `IDDR`/`ODDR` — `CLKDIV` (an `ISERDESE2`'s from the
+//! interconnect's `CLK0`, an `OSERDESE2`'s from a leaf clock), `OCLK` (an
+//! `ISERDESE2` in `MEMORY` mode, an `OSERDESE2` always) — which
+//! `xray::sites::single_clock_bridges` carries onto the kept half.
+//! A serialiser too wide for one site cannot live on a `_SING` tile and is
+//! refused before placing (`tests/fpga_xray_io_gaps.rs`); Vivado refuses it too
+//! but by moving the pad off the tile (`NSTD-1`, `UCIO-1`), so no bitstream of
+//! one exists to hold here.
 //!
 //! # What these would and would not catch
 //!

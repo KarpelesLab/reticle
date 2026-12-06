@@ -757,11 +757,22 @@ pub(super) fn pass_throughs_in(tile_type: &str, model: LutRamModel) -> Vec<PassT
 ///   `IOI_ILOGIC0_CLK ← IOI_ILOGIC1_CLK` and so on; on the bottom tile the
 ///   index-`1` wire is unfed and the hop is never taken.
 ///
+/// A **serialiser** adds three clock pins an `IDDR`/`ODDR` has not, and
+/// `testdata/fpga/vivado/iologic/sing_{iserdes,oserdes}_*` measure all three on
+/// both pads: an `ISERDESE2`'s `OCLK` (`IOI_ILOGIC<n>_OCLK`, the leaf clock
+/// arriving on `IOI_OCLK_<n>` as the `ODDR` clock does — already bridged above)
+/// and `CLKDIV` (`IOI_ILOGIC<n>_CLKDIV`, from the interconnect's `IOI_CLK0_<n>`),
+/// and an `OSERDESE2`'s `CLKDIV` (the bit-bearing `IOI_OLOGIC<n>_CLKDIV.
+/// IOI_LEAF_GCLK<m>`, a leaf clock of its own). So the index-`1`-to-`0` hops
+/// gain `IOI_ILOGIC0_CLKDIV ← IOI_ILOGIC1_CLKDIV`, `IOI_ILOGIC0_OCLK ←
+/// IOI_ILOGIC1_OCLK` and `IOI_OLOGIC0_CLKDIV ← IOI_OLOGIC1_CLKDIV`.
+///
 /// This replaces the refusal `iologic::check_single_pad_registers` kept until a
 /// bitstream confirmed the bits (`docs/fpga-xray.md`, "An `ODDR` on a `_SING`
-/// pad"). `IOI_OCLKM_<half>` is left to `XrayFabric::drive_output_clock_mirrors`,
-/// which finds `IOI_OCLK_<half>` in the routes and sets it, exactly as for a
-/// two-pad `ODDR`.
+/// pad"); what it still refuses is a serialiser too wide for one site (below).
+/// `IOI_OCLKM_<half>` is left to `XrayFabric::drive_output_clock_mirrors`, which
+/// finds `IOI_OCLK_<half>` in the routes and sets it, exactly as for a two-pad
+/// `ODDR` — on an `ISERDESE2`'s `OCLK` too (`sing_iserdes_1`).
 fn single_clock_bridges() -> Vec<PassThrough> {
     let free = |to: String, from: String| PassThrough {
         to,
@@ -778,10 +789,22 @@ fn single_clock_bridges() -> Vec<PassThrough> {
     // The top (`_Y1`) tile's bit-bearing clock pips land on the index-`1`
     // wires; its site pins are the index-`0` ones. The bottom tile keeps the
     // `_Y0` bits, so its index-`1` wires are unfed and these are never taken.
+    //
+    // The first three are a plain `IDDR`/`ODDR`'s clock pins; the last three a
+    // serialiser's, over `testdata/fpga/vivado/iologic/sing_{iserdes,oserdes}_*`
+    // (`tests/fpga_xray_ioreg.rs`). An `ISERDESE2`'s `OCLK` reaches the site on
+    // `IOI_ILOGIC<n>_OCLK` where the leaf clock arrived on `IOI_OCLK_<n>` (the
+    // same wire the `ODDR` clock takes, already bridged); its `CLKDIV` on
+    // `IOI_ILOGIC<n>_CLKDIV` fed from the interconnect's `IOI_CLK0_<n>`. An
+    // `OSERDESE2`'s `CLKDIV` is the bit-bearing `IOI_OLOGIC<n>_CLKDIV.
+    // IOI_LEAF_GCLK<m>`, a leaf clock of its own, not the interconnect's.
     for (to, from) in [
         ("IOI_ILOGIC0_CLK", "IOI_ILOGIC1_CLK"),
         ("IOI_ILOGIC0_CLKB", "IOI_ILOGIC1_CLKB"),
         ("IOI_OCLK_0", "IOI_OCLK_1"),
+        ("IOI_ILOGIC0_CLKDIV", "IOI_ILOGIC1_CLKDIV"),
+        ("IOI_ILOGIC0_OCLK", "IOI_ILOGIC1_OCLK"),
+        ("IOI_OLOGIC0_CLKDIV", "IOI_OLOGIC1_CLKDIV"),
     ] {
         out.push(free(to.to_owned(), from.to_owned()));
     }
@@ -2113,8 +2136,9 @@ mod tests {
 
     /// A `_SING` IO logic tile offers both halves' features on the one
     /// wire pair it has, and the half the tile is keeps its hop. After
-    /// those six it offers the nine bit-less clock bridges
-    /// [`single_clock_bridges`] adds.
+    /// those six it offers the twelve bit-less clock bridges
+    /// [`single_clock_bridges`] adds — six leaf-clock renames and six
+    /// index-`1`-to-`0` hops, the last three of them a serialiser's.
     ///
     /// Which half the tile is, this function does not know and must not
     /// guess: `build_arch` drops the hop whose features the tile type's
@@ -2126,7 +2150,7 @@ mod tests {
     fn a_single_io_logic_tile_offers_both_halves_on_the_one_wire_set() {
         for (tile_type, side) in [("LIOI3_SING", "LIOI"), ("RIOI3_SING", "RIOI")] {
             let p = pass_throughs(tile_type);
-            assert_eq!(p.len(), 15, "{tile_type}");
+            assert_eq!(p.len(), 18, "{tile_type}");
             for (i, half) in [(0usize, 0u32), (3, 1)] {
                 assert_eq!(p[i].to, "IOI_ILOGIC0_O");
                 assert_eq!(p[i].from, format!("{side}_ILOGIC0_D"));
@@ -2155,6 +2179,10 @@ mod tests {
             assert!(bridges.contains(&("IOI_ILOGIC0_CLK", "IOI_ILOGIC1_CLK")));
             assert!(bridges.contains(&("IOI_ILOGIC0_CLKB", "IOI_ILOGIC1_CLKB")));
             assert!(bridges.contains(&("IOI_OCLK_0", "IOI_OCLK_1")));
+            // A serialiser's, beyond an `IDDR`/`ODDR`'s.
+            assert!(bridges.contains(&("IOI_ILOGIC0_CLKDIV", "IOI_ILOGIC1_CLKDIV")));
+            assert!(bridges.contains(&("IOI_ILOGIC0_OCLK", "IOI_ILOGIC1_OCLK")));
+            assert!(bridges.contains(&("IOI_OLOGIC0_CLKDIV", "IOI_OLOGIC1_CLKDIV")));
         }
     }
 
