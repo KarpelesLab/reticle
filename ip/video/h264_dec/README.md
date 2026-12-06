@@ -620,6 +620,56 @@ rebased since, so the same sources have other hashes on `master`.
 | **`8522d4ca`**, 4 December | `sub_mb_type`'s range as two orderings | **9.94 ns**, 279 endpoints over 9.0, **none over 10** | **10.14 ns**, 613 over 9.0, **4 over 10** | `h264_mvpred`: `p_direct` (seed 1) or `p_part` (seed 2) into `na` to `nd` and `cz_acc` |
 | the commit after it, 4 December | `h264_mvpred`'s partition geometry a register | **10.08 ns**, 437 over 9.0, 1 over 10 | **10.16 ns**, 957 over 9.0, 4 over 10 | the parser's bit window into `h264_cavlc`'s latched decode (`d_tz`, `d_signs`, `d_ctv`); one `h264_residual` path into a multiplier |
 | that and one more, 4 December, **reverted** | `h264_cavlc`'s trailing-ones signs from the latched token length | 11.02 ns, 774 over 9.0, 61 over 10 | 10.79 ns, 666 over 9.0, 55 over 10 | the token queue's valid into the bit reader's window; `h264_tokin`'s state into its mask; the harness's reset |
+| **`master` at `ab1ca62e`**, 6 December | temporal direct (`cee950e0`), CABAC B slices (`ec9451c6`), and the flow's DSP active-low reset fix (`85efd3d1`, `e89849b4`) | **11.46 ns**, 1 174 over 9.0, 243 over 10, **none over 12** | not run | the parser's macroblock kind (`kind_q`) and sub_mb_types (`sub4_q`) into the enables of its own registers (`err_code_q`, `resw_q`, `scl_code_q`, `scl_i_q`) |
+
+**The decoder with B slices: 11.46 ns, which meets 12.00 ns (83.33
+MHz) by 0.54 ns on one seed** (*run*, 6 December 2026: the command
+above at seed 1, 9.0 ns asked, with `--output-dir` to a scratch
+directory, on a release binary of the same commit, `master` at
+`ab1ca62e`). The file list still covers every source: the globs take
+every file of the four `rtl/` directories, a superset of what the four
+`reticle.ip` manifests list, and the build elaborated with no `I0034`.
+From the build's own report: **92 401 of 92 401 signals routed**;
+56 456 lookup tables before the `LUT6_2` pairing (harness included, and
+the 4 464 the carry pass adds, 3 363 buffers and 1 101 constants — that
+pass runs first), 75 686 instances placed; the placement kept round 2's
+(22.21 ns estimated, against 23.39, 30.41 and 29.50 for rounds 0, 1 and
+3). **Every one of the 3 478 796 set bits decoded back, over 18 032
+tiles, with 0 unexplained, no tile without a segbits file and no frame
+with a wrong ECC, and the interconnect arcs those bits select are
+exactly the ones the router chose** and the block RAM ties added. 1 997
+s elapsed, 6.76 GB at the most (VmHWM, polled from `/proc` every 5 s),
+started at a load of 44 on a shared machine, so the time says little
+about the flow.
+
+Counted from its `--timing-endpoints` file (54 901 endpoints; the
+counts over 9.0 agree with the report's own "1174 late"): **1 174 over
+9.0 ns, 243 over 10, 27 over 11, none over 12.** By the block a path
+starts in and the one it ends in, the 243 over 10:
+
+| from → to | over 10 | latest |
+|---|---|---|
+| `h264_parse` → itself | 208 (26 over 11) | **11.46 ns**, `sub4_q` into `err_code_q`'s enable; 11.40 `kind_q` into `resw_q`'s; 11.12 into `scl_code_q`'s |
+| `h264_parse` → `h264_cabac` | 17 | 10.79, `sub4_q` into the line buffer's write enable |
+| `h264_inter` → itself | 10 | 10.38, the tag RAM into `rq_n` |
+| `h264_mvpred` → itself | 3 | 10.39, `state` into `ce_acc` |
+| `h264_parse` → `h264_cavlc` | 3 | 10.37, `kind_q` into `st_q`'s enable |
+| `h264_deblock` → itself | 1 | 10.06 |
+| `h264_mvpred` → `h264_dpb` | 1 | 10.06, `oq0` into `q0` |
+
+Every other pair is under 10: `h264_residual` 9.82 (130 over 9.0),
+`h264_dpb` 9.98 (62), `h264_tokin` 9.62 (51), the harness's reset into
+`h264_cabac` 9.32 (13), the token queue into the parser 9.41 (3). The
+latest path is eight lookup tables from `sub4_q` (at 83,54) to
+`err_code_q`'s enable, under a nanosecond of it logic; two of its nine
+connections cross 72 and 75 tiles at 2.24 and 2.21 ns. That much was
+read from the endpoint file; what the eight tables compute was not
+traced into the source. **So the 1.38 ns this build is later than the last
+kept netlist's seed 1 (10.08) is nearly all the parser's** — 228 of the
+243 endpoints over 10 start in it, from the macroblock kind and the
+sub_mb_types into its own enables — not spread over the blocks. What made it later was not separated: the
+netlist is two features larger and the flow is newer, and this is one
+seed of one netlist.
 
 The two builds of `8522d4ca` were made on 4 December 2026 with a binary
 of `origin/master` at `5e2e9972` (the branch rebased onto it, nothing of
@@ -821,6 +871,11 @@ are the numbers for it, taking the worst of all six builds as well.
 bi-predicted pictures, now decoded, are the case 75 MHz's 9 % would not
 cover. 75 MHz stays the fallback if the decoder as it now is (with B
 slices) does not route within 12 ns; that build has not been made.
+*It was made the same day (the seed table): 11.46 ns at seed 1, 9.0 ns
+asked, none of its endpoints over 12. So 83.33 MHz holds on that one
+seed, with 0.54 ns, 4.5 % of the period, to spare — less than the 0.98
+the table below takes from the worst of the six builds before it. The
+fallback is not needed on this evidence; a second seed was not run.*
 
 | | 83.33 MHz (12.00 ns) | 75 MHz (13.33 ns) |
 |---|---|---|
