@@ -554,7 +554,8 @@ recommends the first:
    run it on a board and say it works, the recommendation stands.
 
 So `xc7` takes the `export_vendor` route. `reticle fpga --device
-xc7a35t-cpg236 --constraints board.rcf top.v` writes three files:
+xc7a35t-cpg236 --constraints board.rcf --output-dir build top.v` writes
+three files into `build`:
 
 ```
 top.v      structural Verilog: LUT6, FDRE, RAMB18E1, IBUF, OBUF, BUFG, …
@@ -568,6 +569,16 @@ and prints the command that runs them:
 ```
 vivado -mode batch -source top.tcl
 ```
+
+**Without `--output-dir` they go in the working directory, and there
+`top.v` is very often the design's own source.** Until 2026-12-06 the
+run replaced it with the exported netlist, silently. `reticle fpga` now
+refuses to write any file it read — an HDL source, an included file, a
+constraints file such as an iCE40 run's own `<top>.pcf`, or an input
+named by `--netlist`, `--bitstream`, `--timing-endpoints`,
+`--routed-netlist` or `--vivado-placement` — names the file, and writes
+nothing. Names are compared after resolving them, so `top.v`, `./top.v`
+and its absolute path are one file; a hard link to it is not caught.
 
 The part string comes from the device name, the package and the speed
 grade run together — `xc7a35t` + `cpg236` + `-1` gives

@@ -880,7 +880,7 @@ fn a_vhdl_range_is_kept() {
          architecture a of t is begin y <= be(0) and hi(4); end;\n",
     )
     .unwrap();
-    let xdc = dir.join("t.xdc");
+    let xdc = dir.join("pins.xdc");
     std::fs::write(
         &xdc,
         "set_property PACKAGE_PIN H4 [get_ports {be[0]}]\n\
@@ -1058,7 +1058,7 @@ fn a_generated_clock_on_a_register_is_a_domain() {
     let Some(_) = chipdb() else { return };
     let dir = scratch("generated");
     std::fs::write(
-        dir.join("g.v"),
+        dir.join("g_source.v"),
         "module g(input clk, input d, output q);\n\
          reg clk_div;\n\
          reg [3:0] on_div;\n\
@@ -1069,7 +1069,7 @@ fn a_generated_clock_on_a_register_is_a_domain() {
     )
     .unwrap();
     std::fs::write(
-        dir.join("g.xdc"),
+        dir.join("g_pins.xdc"),
         "set_property -dict {PACKAGE_PIN N11 IOSTANDARD LVCMOS33} [get_ports clk]\n\
          set_property -dict {PACKAGE_PIN L4 IOSTANDARD LVCMOS33} [get_ports d]\n\
          set_property -dict {PACKAGE_PIN L5 IOSTANDARD LVCMOS33} [get_ports q]\n\
@@ -1088,12 +1088,12 @@ fn a_generated_clock_on_a_register_is_a_domain() {
             "--timing-driven",
             "--constraints",
         ])
-        .arg(dir.join("g.xdc"))
+        .arg(dir.join("g_pins.xdc"))
         .arg("--output-dir")
         .arg(&dir)
         .arg("--bitstream")
         .arg(dir.join("g.bit"))
-        .arg(dir.join("g.v"))
+        .arg(dir.join("g_source.v"))
         .output()
         .expect("failed to run the reticle binary");
     let err = String::from_utf8_lossy(&run.stderr);

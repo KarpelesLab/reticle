@@ -276,7 +276,7 @@ fn a_pad_in_the_top_tile_of_an_io_column_is_configured() {
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(&out).unwrap();
     std::fs::write(
-        out.join("pad.v"),
+        out.join("pad_source.v"),
         "module pad (input wire a, output wire y);\n  assign y = ~a;\nendmodule\n",
     )
     .unwrap();
@@ -293,7 +293,7 @@ fn a_pad_in_the_top_tile_of_an_io_column_is_configured() {
         .arg(&out)
         .arg("--bitstream")
         .arg(out.join("pad.bit"))
-        .arg(out.join("pad.v"))
+        .arg(out.join("pad_source.v"))
         .output()
         .expect("failed to run the reticle binary");
     let err = String::from_utf8_lossy(&run.stderr);

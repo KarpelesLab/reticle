@@ -218,7 +218,9 @@ Options:
   --define <N[=V]>   Define a Verilog macro in every file; repeatable
   --sv               Read .v files as SystemVerilog, as `iverilog -g2005-sv` does
   --include-dir <d>  Search here for `include files; repeatable
-  --output-dir <d>   Write <top>.json and the constraints here (default: .)
+  --output-dir <d>   Write <top>.json and the constraints here (default: .);
+                     on the 7 series, <top>.v, .xdc and .tcl. A run refuses
+                     to write over any file it read, a source <top>.v included
   --netlist <file>   Also write the mapped design in the .rtl text format
   --verify           Prove the LUT mapping equivalent to the logic it was
                      mapped from (slow). This is the step `synth --verify`
@@ -1077,6 +1079,77 @@ fn write_out(path: Option<&str>, text: &str) -> Result<(), String> {
         Some(path) => {
             std::fs::write(path, text).map_err(|err| format!("cannot write `{path}`: {err}"))
         }
+    }
+}
+
+/// Every file a run read, each as it was named and as the file system
+/// resolves it, so that nothing the run writes lands on one of them.
+///
+/// `reticle fpga` with no `--output-dir` writes `<top>.v` beside a design
+/// whose source is `<top>.v`: before this check it replaced the user's
+/// source with its own netlist. Names are compared after
+/// [`std::fs::canonicalize`], so `top.v`, `./top.v` and an absolute path
+/// to it are one file; a name that does not resolve (a source the flow
+/// made itself, such as a family's cell library) is no file on disk and
+/// cannot be written over.
+struct ReadFiles(Vec<(std::path::PathBuf, String)>);
+
+impl ReadFiles {
+    /// What `map` holds, but the cell library `family` adds by name only,
+    /// and the files named by `--constraints` and on the command line.
+    fn of_run(args: &Args, map: &SourceMap, family: &str) -> Self {
+        let library = format!("{family}_cells.v");
+        let named = args
+            .positionals()
+            .iter()
+            .chain(args.repeated("constraints"))
+            .map(String::as_str);
+        let mapped = map
+            .files()
+            .map(|(_, file)| file.name())
+            .filter(|name| *name != library);
+        let mut files = Vec::new();
+        for name in named.chain(mapped) {
+            if let Ok(canonical) = std::fs::canonicalize(name)
+                && !files.iter().any(|(c, _)| *c == canonical)
+            {
+                files.push((canonical, name.to_owned()));
+            }
+        }
+        Self(files)
+    }
+
+    /// The file read that writing `output` would replace, if any.
+    fn clobbered_by(&self, output: &Path) -> Option<&str> {
+        let canonical = std::fs::canonicalize(output).ok()?;
+        self.0
+            .iter()
+            .find(|(read, _)| *read == canonical)
+            .map(|(_, name)| name.as_str())
+    }
+
+    /// Pushes an error for each of `outputs` that is a file the run read,
+    /// and says whether there was one. Called before anything is written,
+    /// so a refused run leaves every file as it was.
+    fn refuse_overwriting<P: AsRef<Path>>(&self, outputs: &[P], diags: &mut Diagnostics) -> bool {
+        let mut refused = false;
+        for output in outputs {
+            let output = output.as_ref();
+            if let Some(input) = self.clobbered_by(output) {
+                diags.push(
+                    Diagnostic::error(format!(
+                        "will not write `{}`: it is `{input}`, which this run read",
+                        output.display()
+                    ))
+                    .with_note(
+                        "pass `--output-dir` to put the flow's files elsewhere, or name a \
+                         different output file",
+                    ),
+                );
+                refused = true;
+            }
+        }
+        refused
     }
 }
 
@@ -2512,6 +2585,64 @@ fn utc_now() -> (u32, u32, u32, (u32, u32, u32)) {
 }
 
 /// `--bin-file` and `--raw-bitfile`: the same stream as `bytes`, beside it.
+/// A 7-series bitstream's side file: `--bin-file`'s `.bin`,
+/// `--raw-bitfile`'s `.rbt` or `--logic-location-file`'s `.ll`, beside it.
+fn xc7_side_file(bitstream: &str, extension: &str) -> String {
+    format!(
+        "{}.{extension}",
+        bitstream.strip_suffix(".bit").unwrap_or(bitstream)
+    )
+}
+
+/// The `.bin` an UltraScale+ bitstream is written with, for the kernel's
+/// FPGA manager.
+fn uray_bin_file(bitstream: &str) -> std::path::PathBuf {
+    Path::new(bitstream).with_extension("bin")
+}
+
+/// What `--vivado-placement <f>` writes: the placement itself, then its
+/// netlist, its constraints and its routes beside it.
+fn vivado_placement_files(path: &str) -> [std::path::PathBuf; 4] {
+    let stem = Path::new(path);
+    [
+        stem.to_path_buf(),
+        stem.with_extension("v"),
+        stem.with_extension("xdc"),
+        stem.with_extension("routes.tcl"),
+    ]
+}
+
+/// Every file `reticle fpga` writes under a name its options give, as
+/// opposed to the ones the export names in `--output-dir`: what
+/// [`ReadFiles::refuse_overwriting`] checks before synthesis starts.
+fn fpga_named_outputs(args: &Args, family: &str) -> Vec<std::path::PathBuf> {
+    let mut outputs: Vec<std::path::PathBuf> = ["netlist", "timing-endpoints", "routed-netlist"]
+        .iter()
+        .filter_map(|option| args.option(option))
+        .map(std::path::PathBuf::from)
+        .collect();
+    if let Some(path) = args.option("bitstream") {
+        outputs.push(path.into());
+        if family == "xc7" {
+            for (flag, extension) in [
+                ("bin-file", "bin"),
+                ("raw-bitfile", "rbt"),
+                ("logic-location-file", "ll"),
+            ] {
+                if args.flag(flag) {
+                    outputs.push(xc7_side_file(path, extension).into());
+                }
+            }
+        } else if family == "uray" {
+            outputs.push(uray_bin_file(path));
+        }
+    }
+    if let Some(path) = args.option("vivado-placement") {
+        outputs.extend(vivado_placement_files(path));
+    }
+    outputs
+}
+
 fn write_xc7_side_files(
     args: &Args,
     header: &reticle::fpga::xc7::BitHeader,
@@ -2520,13 +2651,12 @@ fn write_xc7_side_files(
 ) -> Result<(), String> {
     use reticle::fpga::xc7;
     let payload = xc7::bit_payload(bytes).map_err(|e| e.to_string())?;
-    let stem = path.strip_suffix(".bit").unwrap_or(path);
     if args.flag("bin-file") {
-        let bin = format!("{stem}.bin");
+        let bin = xc7_side_file(path, "bin");
         std::fs::write(&bin, payload).map_err(|e| format!("cannot write `{bin}`: {e}"))?;
     }
     if args.flag("raw-bitfile") {
-        let rbt = format!("{stem}.rbt");
+        let rbt = xc7_side_file(path, "rbt");
         let text = xc7::options::raw_bitfile(header, "artix7", payload);
         std::fs::write(&rbt, text).map_err(|e| format!("cannot write `{rbt}`: {e}"))?;
     }
@@ -2726,6 +2856,10 @@ fn fpga(args: &Args) -> Result<Outcome, ArgError> {
     }
     constraints.merge_attrs(&design, top, &mut diags);
     constraints.check(&design, device, &mut diags);
+    // Nothing this run writes may be a file it read; the files the export
+    // names are checked again below, once their names are known.
+    let read = ReadFiles::of_run(args, &map, &device.family);
+    read.refuse_overwriting(&fpga_named_outputs(args, &device.family), &mut diags);
     // A pblock's slices become tiles from the fabric database, which only the
     // 7-series' does here; no other family has its slices named this way.
     if device.family != "xc7"
@@ -2888,6 +3022,12 @@ fn fpga(args: &Args) -> Result<Outcome, ArgError> {
             ];
             command = inputs.args;
         }
+    }
+    let mut diags = Diagnostics::new();
+    let export_paths: Vec<&std::path::PathBuf> = files.iter().map(|(path, _)| path).collect();
+    if read.refuse_overwriting(&export_paths, &mut diags) {
+        report(&mut diags, &map);
+        return Ok(Outcome::Failed);
     }
     for (path, text) in &files {
         if let Err(err) = std::fs::write(path, text) {
@@ -4252,7 +4392,7 @@ fn write_uray_bitstream(
             .map_err(|e| format!("cannot write `{file}`: {e}"))?;
     }
     std::fs::write(path, &written.bit).map_err(|e| format!("cannot write `{path}`: {e}"))?;
-    let bin = std::path::Path::new(path).with_extension("bin");
+    let bin = uray_bin_file(path);
     std::fs::write(&bin, &written.bin)
         .map_err(|e| format!("cannot write `{}`: {e}", bin.display()))?;
     let mut note = String::new();
@@ -5896,13 +6036,13 @@ fn write_xc7_bitstream(
             &routing,
         )
         .map_err(|e| e.to_string())?;
-        let stem = std::path::Path::new(path);
+        let [placement_file, verilog_file, xdc_file, routes_file] = vivado_placement_files(path);
         let write = |file: std::path::PathBuf, text: &str| {
             std::fs::write(&file, text)
                 .map_err(|e| format!("cannot write `{}`: {e}", file.display()))
         };
-        write(stem.to_path_buf(), &written.placement)?;
-        write(stem.with_extension("v"), &written.verilog)?;
+        write(placement_file, &written.placement)?;
+        write(verilog_file, &written.verilog)?;
         // A bank whose referenced input this flow gives the internal reference
         // says so, or Vivado takes it from the bank's `VREF` balls. See
         // `xray::internal_references`.
@@ -5918,8 +6058,8 @@ fn write_xc7_bitstream(
                 ));
             }
         }
-        write(stem.with_extension("xdc"), &xdc)?;
-        write(stem.with_extension("routes.tcl"), &written.routes)?;
+        write(xdc_file, &xdc)?;
+        write(routes_file, &written.routes)?;
         eprintln!(
             "note: wrote {path}, its netlist, its constraints and its routes: {} cell(s), {} \
              route(s)",
@@ -6128,7 +6268,7 @@ fn write_xc7_bitstream(
         let text = db
             .logic_location_text(&files, &fabric.part, &graph, &netlist, &placement)
             .map_err(|e| e.to_string())?;
-        let ll = format!("{}.ll", path.strip_suffix(".bit").unwrap_or(path));
+        let ll = xc7_side_file(path, "ll");
         std::fs::write(&ll, text).map_err(|e| format!("cannot write `{ll}`: {e}"))?;
     }
     laps.lap("configure and write");

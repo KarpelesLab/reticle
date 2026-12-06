@@ -2026,6 +2026,106 @@ fn a_vector_only_partly_second_balls_is_refused() {
     );
 }
 
+/// **`reticle fpga` writes nothing over a file it read.** With no
+/// `--output-dir` the 7-series export is `<top>.v`, `.xdc` and `.tcl` in
+/// the working directory, and a design whose source is `<top>.v` there
+/// used to have it replaced by the flow's netlist. The run is refused,
+/// naming the file, and the source is byte for byte what it was — named
+/// as `top.v`, as `./top.v` and by its absolute path, since all three are
+/// one file. A constraints file the nextpnr export would write over
+/// (`<top>.pcf` on an iCE40) is refused the same way, and so is an option's
+/// output naming an input (`--netlist top.v`), which is checked before
+/// synthesis. The same design with `--output-dir` elsewhere still builds.
+///
+/// Would catch the check lost, or comparing names as written rather than
+/// the files they resolve to (the absolute path would slip through). Would
+/// not catch a hard link or a second mount of one file, which
+/// canonicalising does not see, nor an output written by a code path that
+/// bypasses the check: the export files and the option-named outputs are
+/// what it covers, and a new writer has to be listed in
+/// `fpga_named_outputs` to be.
+#[cfg(feature = "fpga")]
+#[test]
+fn fpga_refuses_to_write_over_its_own_input() {
+    let dir = scratch("fpga_clobber");
+    let source = "module top(input wire a, input wire b, output wire y);\n\
+                  \x20 assign y = a & b;\n\
+                  endmodule\n";
+    let v = dir.join("top.v");
+    std::fs::write(&v, source).unwrap();
+    let absolute = std::fs::canonicalize(&v).unwrap();
+    let run_in = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_reticle"))
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("failed to run the reticle binary");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    for name in ["top.v", "./top.v", absolute.to_str().unwrap()] {
+        let (code, stderr) = run_in(&["fpga", name, "--top", "top", "--device", "xc7a35t-ftg256"]);
+        assert_ne!(code, Some(0), "{name}: {stderr}");
+        assert!(
+            stderr.contains("will not write `./top.v`"),
+            "{name}: {stderr}"
+        );
+        assert!(stderr.contains("which this run read"), "{name}: {stderr}");
+        assert!(stderr.contains("--output-dir"), "{name}: {stderr}");
+        assert_eq!(std::fs::read_to_string(&v).unwrap(), source, "{name}");
+        assert!(!dir.join("top.xdc").exists(), "{name}: wrote the rest");
+    }
+
+    // An option's own output, refused before synthesis.
+    let (code, stderr) = run_in(&[
+        "fpga",
+        "top.v",
+        "--device",
+        "xc7a35t-ftg256",
+        "--output-dir",
+        "out",
+        "--netlist",
+        absolute.to_str().unwrap(),
+    ]);
+    assert_ne!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("which this run read"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&v).unwrap(), source);
+
+    // The nextpnr export's constraints file, given as an input.
+    let pcf = "set_io a 1\nset_io b 2\nset_io y 3\n";
+    std::fs::write(dir.join("top.pcf"), pcf).unwrap();
+    let (code, stderr) = run_in(&[
+        "fpga",
+        "top.v",
+        "--device",
+        "ice40-hx1k-tq144",
+        "--constraints",
+        "top.pcf",
+        "--output-dir",
+        ".",
+    ]);
+    assert_ne!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("will not write `./top.pcf`"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(dir.join("top.pcf")).unwrap(), pcf);
+    assert!(!dir.join("top.json").exists(), "wrote the netlist anyway");
+
+    // And with somewhere else to write, the run goes ahead.
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    let (code, stderr) = run_in(&[
+        "fpga",
+        "top.v",
+        "--device",
+        "xc7a35t-ftg256",
+        "--output-dir",
+        "out",
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(dir.join("out/top.v").exists(), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&v).unwrap(), source);
+}
+
 /// The ChipWhisperer-Husky's FIFO Generator stand-ins do what their
 /// header promises: order, `empty` and `full`, standard and fall-through
 /// reads, the programmable thresholds, `overflow` and `underflow`, and a
@@ -2168,7 +2268,7 @@ fn the_husky_fifo_stand_in_fills_block_ram_through_the_parity_bits() {
 #[test]
 fn a_carry_in_added_to_a_difference_places_and_routes() {
     let dir = scratch("carry_after_difference");
-    let v = dir.join("v.v");
+    let v = dir.join("v_source.v");
     std::fs::write(
         &v,
         "module v(input wire clk, input wire d, input wire c, output wire q);\n\
@@ -2398,7 +2498,7 @@ fn a_block_ram_fifo_ties_its_resets_with_the_router_kept_off_the_ground_fans() {
 #[test]
 fn small_functions_share_lookup_tables_and_still_route() {
     let dir = scratch("lut_pairs");
-    let v = dir.join("p.v");
+    let v = dir.join("p_source.v");
     std::fs::write(
         &v,
         "module p(input wire clk, input wire d, output wire q);\n\
@@ -2464,7 +2564,10 @@ fn small_functions_share_lookup_tables_and_still_route() {
 #[test]
 fn the_fitted_model_pairs_tables_only_when_the_design_needs_it() {
     let dir = scratch("lut_pairs_needed");
-    let v = dir.join("p.v");
+    // Not `p.v`: the export writes that into `dir`, and until the flow
+    // refused to write over its input, the second model's run here read
+    // the netlist the first one had left in place of this source.
+    let v = dir.join("p_source.v");
     let deep = (1..31).fold("s[0]".to_owned(), |acc, i| {
         let op = ["&", "^", "|"][i % 3];
         format!("({acc} {op} s[{i}])")

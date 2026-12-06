@@ -351,7 +351,7 @@ fn a_clock_the_flow_buffers_reaches_the_register_ports_too() {
     let source = std::fs::read_to_string(dir.join("clock_managers.v")).unwrap();
     let own_buffer = "BUFG u_bufg (.I(clk_usb), .O(clk));";
     assert!(source.contains(own_buffer), "the design's own buffer moved");
-    let design = out.join("clock_managers.v");
+    let design = out.join("clock_managers_unbuffered.v");
     std::fs::write(&design, source.replace(own_buffer, "assign clk = clk_usb;")).unwrap();
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args([
