@@ -50,7 +50,6 @@ ledger](fpga-vivado-parity.md#the-last-classes-of-the-ledger).
 | item | state | owner / next step |
 |---|---|---|
 | `ODELAYE2` output delay | **open** | No `ODELAYE2` primitive exists in the backend. Artix-7 banks are all High-Range and `ODELAYE2` needs an HP bank, so Vivado refuses it on every test part here; confirming it needs backend support **and** an HP-bank oracle part (Kintex/Zynq-class). Not started. |
-| ISERDESE2 / OSERDESE2 on a `_SING` single-pad tile | **in progress** | DDR registers and input delays on `_SING` tiles are done and Vivado-confirmed (`e3458936`, `77660479`); the serialiser case is still refused by `check_single_pad_registers` because its `_SING` CLKDIV/OCLK/cascade clocking was unmeasured. Measurement agent running. |
 | Read-only memory realised as lookup tables | **won't-do (by choice)** | Vivado turns a ROM up to 4096×8 into LUTs; Reticle keeps it in block RAM. Measured as not worth the area ([fpga-vivado-parity.md § Memories as Vivado arranges them](fpga-vivado-parity.md#memories-as-vivado-arranges-them)). Revisit only if a design needs it. |
 
 ### Recently closed (was CAN'T-DO or unmeasured, now Vivado-confirmed)
@@ -63,6 +62,13 @@ ledger](fpga-vivado-parity.md#the-last-classes-of-the-ledger).
   set iff `T1` routed and not inverted. Silicon meaning still awaits a board.
 - **Input delays (IDELAYE2) on `_SING` tiles** — `77660479`. Both halves swept;
   backend already matched Vivado.
+- **Serialisers (ISERDESE2/OSERDESE2) on `_SING` tiles** — `31a4c891`. Vivado
+  places a single-site (width ≤ 8) serialiser on both single pads; the backend
+  now matches it feature-for-feature (`sites::single_clock_bridges` carries the
+  `_SING` CLKDIV/OCLK). A *wide* (width 10/14) serialiser needs a master+slave in
+  a tile's two sites, which a `_SING` tile does not have — **Vivado itself refuses
+  it**, so the backend's refusal (`check_single_pad_registers`, narrowed to the
+  too-wide case) is a fabric limitation, not a Reticle gap.
 
 ### QUALITY and HARDWARE
 
