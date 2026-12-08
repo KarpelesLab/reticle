@@ -40,6 +40,7 @@
 
 #![cfg(all(feature = "fpga", feature = "cli", feature = "sim"))]
 
+mod jobs;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -266,14 +267,8 @@ fn build_all() -> Option<BTreeMap<String, Built>> {
     let root = chipdb()?;
     answers()?;
     let names = designs();
-    let results: Vec<(String, Built)> = std::thread::scope(|scope| {
-        let root = &root;
-        let handles: Vec<_> = names
-            .iter()
-            .map(|name| scope.spawn(move || (name.clone(), build_one(root, name))))
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+    let results: Vec<(String, Built)> =
+        jobs::map(&names, |name| (name.clone(), build_one(&root, name)));
     Some(results.into_iter().collect())
 }
 
@@ -712,49 +707,44 @@ fn a_routed_netlist_answers_as_its_rtl_does() {
     // models for the buffers, which it has no reason to hold.
     let cells = manifest().join("src/fpga/devices/xc7_cells.v");
     let sim = manifest().join("examples/husky/sim");
-    let results: Vec<(String, bool, String)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = built
-            .iter()
-            .map(|(name, one)| {
-                let (cells, sim) = (&cells, &sim);
-                scope.spawn(move || {
-                    let dir = one.routed.parent().unwrap();
-                    let text = std::fs::read_to_string(&one.routed).unwrap();
-                    // Its top alone: what flattening inlined is written too,
-                    // and a library cell's copy would be declared twice.
-                    let at = text
-                        .find(&format!("module {name} "))
-                        .expect("the routed netlist's top is named for the design");
-                    let end = text[at..].find("endmodule").expect("it ends") + at;
-                    let top = text[at..end].replacen(
-                        &format!("module {name} "),
-                        &format!("module {name}_routed "),
-                        1,
-                    );
-                    let netlist = dir.join("routed_top.v");
-                    std::fs::write(&netlist, format!("{top}endmodule\n")).unwrap();
-                    let tb = dir.join("tb.v");
-                    std::fs::write(&tb, testbench(name)).unwrap();
-                    let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
-                        .args(["sim", "--quiet", "--top", "tb"])
-                        .arg(&tb)
-                        .arg(fixtures().join(format!("{name}.v")))
-                        .arg(&netlist)
-                        .arg(cells)
-                        .arg(sim.join("xilinx_primitives.v"))
-                        .output()
-                        .expect("the reticle binary runs");
-                    let out = String::from_utf8_lossy(&run.stdout).into_owned();
-                    let err = String::from_utf8_lossy(&run.stderr).into_owned();
-                    (
-                        name.clone(),
-                        run.status.success() && out.contains("PASS:"),
-                        format!("{out}\n{err}"),
-                    )
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    let items: Vec<_> = built.iter().collect();
+    let results: Vec<(String, bool, String)> = jobs::map(&items, |&(name, one)| {
+        let (cells, sim) = (&cells, &sim);
+        {
+            let dir = one.routed.parent().unwrap();
+            let text = std::fs::read_to_string(&one.routed).unwrap();
+            // Its top alone: what flattening inlined is written too,
+            // and a library cell's copy would be declared twice.
+            let at = text
+                .find(&format!("module {name} "))
+                .expect("the routed netlist's top is named for the design");
+            let end = text[at..].find("endmodule").expect("it ends") + at;
+            let top = text[at..end].replacen(
+                &format!("module {name} "),
+                &format!("module {name}_routed "),
+                1,
+            );
+            let netlist = dir.join("routed_top.v");
+            std::fs::write(&netlist, format!("{top}endmodule\n")).unwrap();
+            let tb = dir.join("tb.v");
+            std::fs::write(&tb, testbench(name)).unwrap();
+            let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
+                .args(["sim", "--quiet", "--top", "tb"])
+                .arg(&tb)
+                .arg(fixtures().join(format!("{name}.v")))
+                .arg(&netlist)
+                .arg(cells)
+                .arg(sim.join("xilinx_primitives.v"))
+                .output()
+                .expect("the reticle binary runs");
+            let out = String::from_utf8_lossy(&run.stdout).into_owned();
+            let err = String::from_utf8_lossy(&run.stderr).into_owned();
+            (
+                name.clone(),
+                run.status.success() && out.contains("PASS:"),
+                format!("{out}\n{err}"),
+            )
+        }
     });
     let wrong: Vec<String> = results
         .iter()

@@ -43,6 +43,7 @@
 
 #![cfg(all(feature = "fpga", feature = "cli"))]
 
+mod jobs;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -327,14 +328,8 @@ fn build_all() -> Option<BTreeMap<String, Built>> {
     let root = chipdb()?;
     answers()?;
     let names = designs();
-    let results: Vec<(String, Built)> = std::thread::scope(|scope| {
-        let root = &root;
-        let handles: Vec<_> = names
-            .iter()
-            .map(|name| scope.spawn(move || (name.clone(), build_one(root, name))))
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+    let results: Vec<(String, Built)> =
+        jobs::map(&names, |name| (name.clone(), build_one(&root, name)));
     Some(results.into_iter().collect())
 }
 

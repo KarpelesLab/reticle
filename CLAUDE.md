@@ -86,6 +86,11 @@ precisely because the path to the answer is the useful part.
 - **No wall-clock assertions.** CI runs on slower and Windows machines. Compare
   two runs in one process, or count work; never assert a number of seconds. A
   throughput figure is printed by an `#[ignore]`d test, never asserted.
+- **A test's own parallelism goes through `tests/jobs/mod.rs`**: `jobs::map`
+  runs at most `RETICLE_TEST_JOBS` (default 4) builds or simulations at
+  once. The machine is shared, and tests that started one `reticle fpga`
+  per design — each holding a ~2 GB fabric database — or one thread per
+  core multiplied under `cargo test`'s own threads into hundreds.
 - **Everything skips cleanly** when a fabric database or a board is absent, and
   prints why. Hardware tests are `#[ignore]`d.
 

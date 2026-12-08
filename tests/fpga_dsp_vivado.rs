@@ -26,6 +26,7 @@
 
 #![cfg(all(feature = "fpga", feature = "cli"))]
 
+mod jobs;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1326,25 +1327,14 @@ fn the_blocks_of_every_design_are_vivados() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// `check` of every name on a few threads, giving what each said was wrong. A whole
-/// place and route of each is why this is here, and each is its own process.
+/// `check` of every name, [`jobs::limit`] at a time, giving what each said
+/// was wrong. A whole place and route of each is why this is here, and each
+/// is its own process.
 fn in_parallel(names: &[String], check: impl Fn(&str) -> Option<String> + Sync) -> Vec<String> {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let wrong = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        for _ in 0..8 {
-            scope.spawn(|| {
-                loop {
-                    let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(name) = names.get(at) else { break };
-                    if let Some(message) = check(name) {
-                        wrong.lock().unwrap().push(message);
-                    }
-                }
-            });
-        }
-    });
-    let mut out = wrong.into_inner().unwrap();
+    let mut out: Vec<String> = jobs::map(names, |name| check(name))
+        .into_iter()
+        .flatten()
+        .collect();
     out.sort();
     out
 }

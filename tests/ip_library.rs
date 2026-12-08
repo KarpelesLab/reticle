@@ -172,6 +172,7 @@
     feature = "timing"
 ))]
 
+mod jobs;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1258,9 +1259,7 @@ fn measure_device(variant: &Variant, label: &str, device: &str) -> Measurement {
 fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let next = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .clamp(1, items.len().max(1));
+    let threads = jobs::limit().clamp(1, items.len().max(1));
     let done: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {

@@ -41,6 +41,7 @@
 
 #![cfg(all(feature = "fpga", feature = "cli"))]
 
+mod jobs;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -717,7 +718,9 @@ fn what_reticle_writes_is_what_vivado_wrote() {
         "buf_ibufds_diff_out_tmds_33",
         "buf_iobufds_diff_out_diff_sstl15",
     ];
-    let wrong = in_parallel(&names, 8, |name| compare(name, &answers[*name], &root));
+    let wrong = in_parallel(&names, jobs::limit(), |name| {
+        compare(name, &answers[*name], &root)
+    });
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -765,11 +768,9 @@ fn every_design_builds_to_vivados_bits() {
         // `LVCMOS33` as it has always done, which the document says.
         .filter(|(name, _)| *name != "no_standard")
         .collect();
-    let jobs = std::env::var("RETICLE_IO_JOBS")
-        .ok()
-        .and_then(|j| j.parse().ok())
-        .unwrap_or(8usize);
-    let wrong = in_parallel(&queue, jobs, |(name, answer)| compare(name, answer, &root));
+    let wrong = in_parallel(&queue, jobs::limit(), |(name, answer)| {
+        compare(name, answer, &root)
+    });
     assert!(
         wrong.is_empty(),
         "{} wrong:\n{}",

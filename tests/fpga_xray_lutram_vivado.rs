@@ -53,6 +53,7 @@
 
 #![cfg(all(feature = "fpga", feature = "cli", feature = "sim"))]
 
+mod jobs;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -249,14 +250,8 @@ fn build_all() -> Option<BTreeMap<String, Built>> {
     let root = chipdb()?;
     answers()?;
     let names = designs();
-    let results: Vec<(String, Built)> = std::thread::scope(|scope| {
-        let root = &root;
-        let handles: Vec<_> = names
-            .iter()
-            .map(|name| scope.spawn(move || (name.clone(), build_one(root, name, &[]))))
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+    let results: Vec<(String, Built)> =
+        jobs::map(&names, |name| (name.clone(), build_one(&root, name, &[])));
     Some(results.into_iter().collect())
 }
 
@@ -768,51 +763,48 @@ fn a_routed_netlist_answers_as_vivados_build_does() {
         eprintln!("not simulated here: `{name}` is a block RAM the model here does not have");
     }
     assert!(whole.len() <= 2, "{whole:?}");
-    let results: Vec<(String, Option<String>, String)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = built
-            .iter()
-            .filter(|(name, _)| !whole.contains(name))
-            .map(|(name, one)| {
-                let (cells, sim) = (&cells, &sim);
-                scope.spawn(move || {
-                    let dir = one.routed.parent().unwrap();
-                    let text = std::fs::read_to_string(&one.routed).unwrap();
-                    let at = text
-                        .find(&format!("module {name} "))
-                        .expect("the routed netlist's top is named for the design");
-                    let end = text[at..].find("endmodule").expect("it ends") + at;
-                    let netlist = dir.join("routed_top.v");
-                    std::fs::write(&netlist, format!("{}endmodule\n", &text[at..end])).unwrap();
-                    let tb = dir.join("tb.v");
-                    std::fs::write(&tb, testbench(name)).unwrap();
-                    // A block RAM, which `xc7_cells.v` has no model of: the
-                    // Husky's simulation models have one, in the one mode the
-                    // mapper writes, beside cells that are `xc7_cells.v`'s too.
-                    let models = std::fs::read_to_string(sim.join("xilinx_cells.v")).unwrap();
-                    let at = models.find("module RAMB18E1").expect("a RAMB18E1 model");
-                    let end = models[at..].find("endmodule").expect("it ends") + at;
-                    let bram = dir.join("ramb18e1.v");
-                    std::fs::write(&bram, format!("{}endmodule\n", &models[at..end])).unwrap();
-                    let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
-                        .args(["sim", "--quiet", "--top", "tb"])
-                        .arg(&tb)
-                        .arg(&netlist)
-                        .arg(cells)
-                        .arg(sim.join("xilinx_primitives.v"))
-                        .arg(&bram)
-                        .output()
-                        .expect("the reticle binary runs");
-                    let out = String::from_utf8_lossy(&run.stdout).into_owned();
-                    let err = String::from_utf8_lossy(&run.stderr).into_owned();
-                    let bits = out
-                        .lines()
-                        .find_map(|l| l.strip_prefix("R "))
-                        .map(|b| b.trim().to_owned());
-                    (name.clone(), bits, format!("{out}\n{err}"))
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    let items: Vec<_> = built
+        .iter()
+        .filter(|(name, _)| !whole.contains(name))
+        .collect();
+    let results: Vec<(String, Option<String>, String)> = jobs::map(&items, |&(name, one)| {
+        let (cells, sim) = (&cells, &sim);
+        {
+            let dir = one.routed.parent().unwrap();
+            let text = std::fs::read_to_string(&one.routed).unwrap();
+            let at = text
+                .find(&format!("module {name} "))
+                .expect("the routed netlist's top is named for the design");
+            let end = text[at..].find("endmodule").expect("it ends") + at;
+            let netlist = dir.join("routed_top.v");
+            std::fs::write(&netlist, format!("{}endmodule\n", &text[at..end])).unwrap();
+            let tb = dir.join("tb.v");
+            std::fs::write(&tb, testbench(name)).unwrap();
+            // A block RAM, which `xc7_cells.v` has no model of: the
+            // Husky's simulation models have one, in the one mode the
+            // mapper writes, beside cells that are `xc7_cells.v`'s too.
+            let models = std::fs::read_to_string(sim.join("xilinx_cells.v")).unwrap();
+            let at = models.find("module RAMB18E1").expect("a RAMB18E1 model");
+            let end = models[at..].find("endmodule").expect("it ends") + at;
+            let bram = dir.join("ramb18e1.v");
+            std::fs::write(&bram, format!("{}endmodule\n", &models[at..end])).unwrap();
+            let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
+                .args(["sim", "--quiet", "--top", "tb"])
+                .arg(&tb)
+                .arg(&netlist)
+                .arg(cells)
+                .arg(sim.join("xilinx_primitives.v"))
+                .arg(&bram)
+                .output()
+                .expect("the reticle binary runs");
+            let out = String::from_utf8_lossy(&run.stdout).into_owned();
+            let err = String::from_utf8_lossy(&run.stderr).into_owned();
+            let bits = out
+                .lines()
+                .find_map(|l| l.strip_prefix("R "))
+                .map(|b| b.trim().to_owned());
+            (name.clone(), bits, format!("{out}\n{err}"))
+        }
     });
     let mut wrong = Vec::new();
     for (name, bits, log) in &results {

@@ -54,6 +54,7 @@
 
 #![cfg(all(feature = "verilog", feature = "sim"))]
 
+mod jobs;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -607,7 +608,7 @@ fn every_singlestep_vector_matches_cycle_for_cycle() {
         .filter(|name| only.as_ref().is_none_or(|list| list.contains(name)))
         .collect();
 
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    let workers = jobs::limit();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {

@@ -62,6 +62,7 @@
 #![cfg(all(feature = "fpga", feature = "synth"))]
 
 mod common;
+mod jobs;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1227,10 +1228,7 @@ fn check_full_carry(
     // through an interpreter. A run that fails panics with its own
     // message, and the scope then fails the test.
     let total = 1u64 << bits;
-    let runs = std::thread::available_parallelism()
-        .map_or(1, |n| n.get() as u64)
-        .clamp(1, 16)
-        .min(total);
+    let runs = (jobs::limit() as u64).min(total);
     let checked = std::sync::atomic::AtomicU64::new(0);
     let check_range = |range: std::ops::Range<u64>| {
         for pattern in range {

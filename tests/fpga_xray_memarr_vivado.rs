@@ -68,6 +68,7 @@
 
 #![cfg(all(feature = "fpga", feature = "cli"))]
 
+mod jobs;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -334,22 +335,11 @@ fn build_all() -> Option<BTreeMap<String, Built>> {
     let root = chipdb()?;
     answers()?;
     let names = designs();
-    // Forty builds at a time: each holds the part's database, nearly two
-    // gigabytes, and two hundred at once is more than a machine may have.
-    let mut results: Vec<(String, Built)> = Vec::new();
-    for chunk in names.chunks(40) {
-        results.extend(std::thread::scope(|scope| {
-            let root = &root;
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|name| scope.spawn(move || (name.clone(), build_one(root, name))))
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap())
-                .collect::<Vec<_>>()
-        }));
-    }
+    // [`jobs::limit`] builds at a time: each holds the part's database,
+    // nearly two gigabytes. (This was forty at a time, eighty gigabytes,
+    // on a machine other work shares.)
+    let results: Vec<(String, Built)> =
+        jobs::map(&names, |name| (name.clone(), build_one(&root, name)));
     Some(results.into_iter().collect())
 }
 
@@ -776,15 +766,12 @@ fn a_routed_netlist_answers_as_vivados_build_does() {
         .map(|(n, b)| (n.to_owned(), b.to_owned()))
         .collect();
     let glbl = vivado.join("data/verilog/src/glbl.v");
-    let jobs: Vec<(&String, &Built)> = built
+    let chosen: Vec<(&String, &Built)> = built
         .iter()
         .filter(|(name, one)| expected.contains_key(*name) && one.decoded.is_some())
         .collect();
-    // Sixteen simulators at a time: each takes a gigabyte or so.
-    let mut runs: Vec<(String, Option<String>)> = Vec::new();
-    for chunk in jobs.chunks(16) {
-        runs.extend(simulate(&vivado, &glbl, chunk));
-    }
+    // [`jobs::limit`] simulators at a time: each takes a gigabyte or so.
+    let runs = simulate(&vivado, &glbl, &chosen);
     let mut wrong = Vec::new();
     for (name, answer) in &runs {
         let want = &expected[name];
@@ -805,43 +792,35 @@ fn a_routed_netlist_answers_as_vivados_build_does() {
     assert!(runs.len() >= 203, "only {} simulated", runs.len());
 }
 
-/// Each of `jobs`' routed netlists under Vivado's simulator at once, and
-/// what each printed.
+/// Each of `chosen`'s routed netlists under Vivado's simulator,
+/// [`jobs::limit`] at a time, and what each printed.
 fn simulate(
     vivado: &Path,
     glbl: &Path,
-    jobs: &[(&String, &Built)],
+    chosen: &[(&String, &Built)],
 ) -> Vec<(String, Option<String>)> {
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = jobs
-            .iter()
-            .map(|(name, one)| {
-                scope.spawn(move || {
-                    let dir = one.routed.parent().unwrap().join("xsim");
-                    let _ = std::fs::remove_dir_all(&dir);
-                    std::fs::create_dir_all(&dir).unwrap();
-                    let text = std::fs::read_to_string(&one.routed).unwrap();
-                    std::fs::write(dir.join("netlist.v"), plain_header(&text).unwrap()).unwrap();
-                    std::fs::write(dir.join("tb.v"), testbench(name)).unwrap();
-                    let script = format!(
-                        ". '{}/settings64.sh' >/dev/null 2>&1; cd '{}' && \
+    jobs::map(chosen, |&(name, one)| {
+        let dir = one.routed.parent().unwrap().join("xsim");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = std::fs::read_to_string(&one.routed).unwrap();
+        std::fs::write(dir.join("netlist.v"), plain_header(&text).unwrap()).unwrap();
+        std::fs::write(dir.join("tb.v"), testbench(name)).unwrap();
+        let script = format!(
+            ". '{}/settings64.sh' >/dev/null 2>&1; cd '{}' && \
                          xvlog netlist.v tb.v '{}' >x.log 2>&1 && \
                          xelab -L unisims_ver -debug off tb glbl -s s >>x.log 2>&1 && \
                          xsim s -R",
-                        vivado.display(),
-                        dir.display(),
-                        glbl.display()
-                    );
-                    let run = Command::new("sh")
-                        .args(["-c", &script])
-                        .output()
-                        .expect("a shell runs");
-                    let out = String::from_utf8_lossy(&run.stdout);
-                    ((*name).clone(), answer_of(&out))
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+            vivado.display(),
+            dir.display(),
+            glbl.display()
+        );
+        let run = Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .expect("a shell runs");
+        let out = String::from_utf8_lossy(&run.stdout);
+        ((*name).clone(), answer_of(&out))
     })
 }
 

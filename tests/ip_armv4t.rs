@@ -38,6 +38,7 @@
 
 #![cfg(all(feature = "verilog", feature = "sim"))]
 
+mod jobs;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1377,7 +1378,7 @@ fn run_vectors(limit: usize) {
 
     let next = AtomicUsize::new(0);
     let done: Mutex<Vec<ClassResult>> = Mutex::new(Vec::new());
-    let workers = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let workers = jobs::limit();
     std::thread::scope(|scope| {
         for _ in 0..workers.min(files.len()) {
             scope.spawn(|| {

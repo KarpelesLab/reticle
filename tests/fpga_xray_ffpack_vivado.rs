@@ -47,6 +47,7 @@
 
 #![cfg(all(feature = "fpga", feature = "cli", feature = "sim"))]
 
+mod jobs;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -408,14 +409,7 @@ fn as_compared(slices: &[Slice]) -> (BTreeSet<String>, Vec<String>) {
 fn the_tiles_both_tools_fill_are_vivados() {
     let Some(root) = chipdb() else { return };
     let Some(answers) = answers() else { return };
-    let built: Vec<(&str, Vec<Slice>)> = std::thread::scope(|scope| {
-        let root = &root;
-        let handles: Vec<_> = BOTH
-            .iter()
-            .map(|name| scope.spawn(move || (*name, build(root, name))))
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+    let built: Vec<(&str, Vec<Slice>)> = jobs::map(&BOTH, |name| (*name, build(&root, name)));
     let mut wrong = Vec::new();
     for (name, ours) in &built {
         let theirs = &answers[*name];

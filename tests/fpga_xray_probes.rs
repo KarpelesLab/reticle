@@ -58,6 +58,7 @@
 
 #![cfg(all(feature = "fpga", feature = "cli"))]
 
+mod jobs;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -440,9 +441,7 @@ fn differences(groups: Option<&[&str]>) -> Vec<String> {
             work.push((root.clone(), device, part, top));
         }
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(8);
+    let threads = jobs::limit();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let found = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {

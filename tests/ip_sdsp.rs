@@ -42,6 +42,7 @@
 
 #![cfg(all(feature = "verilog", feature = "sim"))]
 
+mod jobs;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
@@ -726,7 +727,7 @@ fn each_deliberate_fault_is_caught() {
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let missed = std::sync::Mutex::new(Vec::new());
-    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(6));
+    let workers = jobs::limit();
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {

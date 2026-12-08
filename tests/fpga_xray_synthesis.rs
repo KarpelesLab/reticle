@@ -12,6 +12,7 @@
 
 #![cfg(all(feature = "fpga", feature = "synth", feature = "verilog"))]
 
+mod jobs;
 use std::path::{Path, PathBuf};
 
 use reticle::diag::Diagnostics;
@@ -162,19 +163,10 @@ const PINNED: [(&str, Figures, Figures); 15] = [
     ("widemux", (276, 3, 0), (276, 2, 0)),
 ];
 
-/// Runs `f` over every design at once, one thread a design; the results in
+/// Runs `f` over every design, [`jobs::limit`] at a time; the results in
 /// [`DESIGNS`]' order.
 fn every_design<R: Send>(f: impl Fn(&str) -> R + Sync) -> Vec<R> {
-    std::thread::scope(|scope| {
-        let f = &f;
-        let runs: Vec<_> = DESIGNS
-            .iter()
-            .map(|name| scope.spawn(move || f(name)))
-            .collect();
-        runs.into_iter()
-            .map(|r| r.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect()
-    })
+    jobs::map(&DESIGNS, |name| f(name))
 }
 
 /// **Every design's mapping under the default synthesis is proved, and is
