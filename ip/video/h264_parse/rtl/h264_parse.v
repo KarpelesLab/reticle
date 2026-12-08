@@ -566,7 +566,6 @@ module h264_parse #(
     reg [3:0]  l1_q;                 // num_ref_idx_l1_active_minus1
     reg        dsp_q;                // direct_spatial_mv_pred_flag
     reg        lst_q;                // the list a ref_idx, mvd, RPLM or weight is of
-    reg [1:0]  pp0_q, pp1_q;         // a B macroblock's partitions' lists: bit 0 L0, bit 1 L1
 
     // ======================================================================
     // Macroblock state
@@ -1116,9 +1115,20 @@ module h264_parse #(
     endfunction
     // Does partition `part_q` use list `lst_q`? A P macroblock's use
     // list 0 and nothing else.
-    wire [1:0] part_pred = k_b8 ? bsub_pred(sub4_cur) :
-                           (kind_q >= K_BDIR) ? (part_q[0] ? pp1_q : pp0_q) : 2'd1;
-    wire       part_uses = part_pred[lst_q];
+    //
+    // `use_q` holds the answer for every partition and list, two bits a
+    // partition (bit 0 L0, bit 1 L1), written where what it is made of is:
+    // by mb_type, from the kind and the partitions' lists (Table 7-14,
+    // which were registers `pp0_q` and `pp1_q`), and by each sub_mb_type.
+    // It was the decode of `kind_q` and `sub4_q` here, and it sits in
+    // front of `rt`, so of `reads`, `go` and every state's enable: that
+    // decode, eight lookup tables deep, was the head of the decoder's latest
+    // paths (`sub4_q` and `kind_q` into the enables of `err_code_q` and
+    // `resw_q`, ip/video/h264_dec/README.md, *The seed table*). Only
+    // S_REF and S_MVD read it, and a skipped macroblock reaches neither,
+    // so S_SK_START, which sets `kind_q` too, need not write it.
+    reg  [7:0] use_q;
+    wire       part_uses = use_q[{part_q, lst_q}];
     wire [3:0] lcur_q    = lst_q ? l1_q : l0_q;
     // No sub-macroblock partition smaller than 8x8, for
     // transform_size_8x8_flag (7.3.5): a direct one counts as 8x8 only
@@ -1451,7 +1461,7 @@ module h264_parse #(
             ap_cip <= 1'b0; ap_rpc <= 1'b0; ap_t8 <= 1'b0; ap_scal <= 1'b0;
             nri_q <= 2'd0; idr_q <= 1'b0; first_q <= 16'd0; stype_q <= 3'd0;
             pps_id_q <= 8'd0; fn_q <= 16'd0; npoc_q <= 2'd0; poc0_q <= 24'd0;
-            l1_q <= 4'd0; dsp_q <= 1'b0; lst_q <= 1'b0; pp0_q <= 2'd0; pp1_q <= 2'd0;
+            l1_q <= 4'd0; dsp_q <= 1'b0; lst_q <= 1'b0;
             poc1_q <= 24'd0; l0_q <= 4'd0; rplm_cnt_unused <= 5'd0;
             pwt_i_q <= 5'd0; pwt_j_q <= 1'b0; pwt_w_q <= 8'd0;
             mmco_op_q <= 3'd0; mmco_x_q <= 16'd0;
@@ -1460,7 +1470,7 @@ module h264_parse #(
             mbx_q <= 7'd0; mby_q <= 12'd0; addr_q <= 16'd0; rem_q <= 16'd0;
             cnt_q <= 8'd0; pic_done_q <= 1'b0; in_skip_q <= 1'b0; skip_q <= 16'd0;
             qp_q <= 6'd26; kind_q <= K_INXN; i16m_q <= 2'd0; cbp_q <= 6'd0;
-            cpm_q <= 2'd0; t8_q <= 1'b0; sub4_q <= 16'd0; part_q <= 2'd0;
+            cpm_q <= 2'd0; t8_q <= 1'b0; sub4_q <= 16'd0; use_q <= 8'h55; part_q <= 2'd0;
             subp_q <= 2'd0; comp_q <= 1'b0; ip_q <= 5'd0; pcm_q <= 7'd0;
             res_q <= 5'd0;
             linter_q <= 1'b0;
@@ -2268,10 +2278,12 @@ module h264_parse #(
                         subp_q <= 2'd0;
                         comp_q <= 1'b0;
                         ip_q   <= 5'd0;
-                        pp0_q  <= mt_p0;
-                        pp1_q  <= mt_p1;
                         lst_q  <= 1'b0;
                         sub4_q <= 16'd0;
+                        // B_8x8's are bsub_pred(0), none, until S_SUB.
+                        use_q  <= (mt_kind == K_B8) ? 8'h00 :
+                                  (mt_kind >= K_BDIR) ? {mt_p1, mt_p0, mt_p1, mt_p0} :
+                                  8'h55;
                         emit(8'h11, {mt_kind, mt_p0, mt_p1, mt_i16m, 13'd0});
                         case (mt_kind)
                             K_PCM:       st_q <= S_PCM_CBP;
@@ -2309,6 +2321,7 @@ module h264_parse #(
                     if (k_b8 ? (uev > 32'd12) : (uev > 32'd3)) fail(E_SYNTAX, addr_q);
                     else begin
                         sub4_q[4 * part_q +: 4] <= uev[3:0];
+                        if (k_b8) use_q[2 * part_q +: 2] <= bsub_pred(uev[3:0]);
                         part_q <= part_q + 2'd1;
                         if (part_q == 2'd3) st_q <= S_SUB_TOK;
                     end
