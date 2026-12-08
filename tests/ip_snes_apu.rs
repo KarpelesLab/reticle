@@ -19,8 +19,9 @@
 //! | `a_boot_rom_can_come_from_a_file_instead` | with `IPL_FROM_FILE` = 1 the module runs the 64 bytes of the file `IPL_FILE` names — here a program written for the test |
 //! | `the_timers_count_at_their_rates` | each timer's output goes up every *target* × 128 (or 16) processor cycles, zero meaning 256, wraps at sixteen, and is cleared by a read that returns what it held |
 //! | `a_test_rom_s_millisecond_wait_takes_its_ticks`, `the_test_roms_millisecond_wait_takes_a_second` (ignored) | the wait loop Peter Lemon's SPC700 test ROMs run between tests, byte for byte, takes 32 × 128 processor cycles a pass: four passes in the gate, the ROM's 256 — a million cycles — in the ignored run |
+//! | `enabling_a_timer_restarts_it_and_rewriting_its_bit_does_not` | CONTROL's timer bit going from 0 to 1 clears the output and restarts the count, so the next count is a whole period away; writing the bit as 1 while it is already 1 changes neither |
 //! | `control_clears_the_ports_it_names` | CONTROL bits 4 and 5 clear the bytes the main processor sent, two ports each |
-//! | `each_deliberate_fault_is_caught` | thirteen faults, three in the loader's source and ten in the RTL, each put in alone: the check named beside each must fail |
+//! | `each_deliberate_fault_is_caught` | fifteen faults, three in the loader's source and twelve in the RTL, each put in alone: the check named beside each must fail |
 //! | `reset_reaches_the_ready_signature_with_no_x` | on the four-state simulator, with RAM that holds nothing, the ports read `$AA` and `$BB` and never `x` |
 //!
 //! # What these would and would not catch
@@ -1095,6 +1096,93 @@ fn the_timers_count_at_their_rates() {
     check_timers(&design);
 }
 
+/// Timer 0 at a target of 4 (512 processor cycles a count) is enabled
+/// and left to count; then the program writes CONTROL with its bit set
+/// again, and later clears and sets it. The SNESdev wiki's S-SMP page:
+/// "A transition from clear to set (0 -> 1) will reset the timer's
+/// internal counter and TxOUT to 0" — a quotation, and the page does not
+/// say what writing a 1 over a 1 does; this module takes it as nothing.
+/// Peter Lemon's SPC700 ROMs write a 1 over a 1 at every wait.
+///
+/// It would catch an enable that does not restart the timer, one that
+/// restarts it on every write of the bit, and a restart that leaves the
+/// output standing. It would not catch a restart that keeps the stage
+/// count but clears the output (the first count after it would come
+/// early by up to a period less a tick, inside what is allowed for the
+/// divider's phase), and it holds the module to a reading, not a part.
+fn check_enable(design: &Design) {
+    let mut apu = Apu::new(design, FAST);
+    let source = "
+        .org $0200
+        mov  $FA, #$04          ; timer 0: four ticks, 512 cycles
+        mov  $F1, #$01          ; on
+one:    cmp  $F4, #$01
+        bne  one
+        mov  $F1, #$01          ; a 1 over a 1
+        mov  $F5, #$11
+two:    cmp  $F4, #$02
+        bne  two
+        mov  $F1, #$00          ; off
+        mov  $F1, #$01          ; and on: 0 to 1
+        mov  $F5, #$22
+spin:   bra  spin
+";
+    let (base, code) = block_of(&program(source));
+    apu.load(&[(base, &code)], base);
+    let out = apu.net("t0_out");
+    let enables = apu.net("timer_en");
+    while !(apu.ce_last && apu.get(enables) == 1) {
+        apu.step();
+        assert!(apu.clocks < 2_000_000, "the program never enables timer 0");
+    }
+    // Three counts and half a period.
+    let period = 4 * 128;
+    let started = apu.cycles;
+    while apu.cycles < started + 3 * period + period / 2 {
+        apu.step();
+    }
+    let held = apu.get(out);
+    assert_eq!(
+        held, 3,
+        "timer 0 counted {held} times in three and a half periods"
+    );
+
+    // A 1 written over the 1: a few cycles later, nothing has moved.
+    apu.write(0, 0x01);
+    apu.wait(1, 0x11, "the program's second write of CONTROL");
+    let now = apu.get(out);
+    assert_eq!(
+        now, held,
+        "writing a timer's bit while it is set changed its output from {held} to {now}"
+    );
+
+    // Cleared and set: the output is zero, and the next count is a whole
+    // period away, less no more than the divider's phase.
+    apu.write(0, 0x02);
+    apu.wait(1, 0x22, "the program's restart of timer 0");
+    let restarted = apu.cycles;
+    let now = apu.get(out);
+    assert_eq!(now, 0, "enabling timer 0 left its output at {now}");
+    while apu.get(out) == 0 {
+        apu.step();
+        assert!(
+            apu.cycles < restarted + period + 128,
+            "timer 0 did not count again within a period of being enabled"
+        );
+    }
+    let first = apu.cycles - restarted;
+    assert!(
+        first + 128 + 16 > period,
+        "timer 0 counted {first} cycles after being enabled, so its count was not restarted"
+    );
+}
+
+#[test]
+fn enabling_a_timer_restarts_it_and_rewriting_its_bit_does_not() {
+    let Some(design) = design() else { return };
+    check_enable(&design);
+}
+
 /// Peter Lemon's SPC700 test ROMs wait between tests with a macro of
 /// theirs, `SPCWaitSHIFTMS(256, 2)`. Its bytes, as assembled into each
 /// ROM (`8D 00 8F 20 FA 8F 01 F1 13 FD FD FE FB`), are the loop below:
@@ -1258,6 +1346,22 @@ const FAULTS: &[Fault] = &[
         from: "if (out_rd) out <= hit ? 4'h1 : 4'h0;",
         to: "if (1'b0) out <= hit ? 4'h1 : 4'h0;",
         caught_by: check_timers,
+        dsp: false,
+    },
+    Fault {
+        what: "enabling a timer does not restart it",
+        file: "ip/audio/snes_apu/rtl/snes_apu.v",
+        from: "wire [2:0] timer_start = {3{ctl_wr}} & q_dout[2:0] & ~timer_en;",
+        to: "wire [2:0] timer_start = 3'b000;",
+        caught_by: check_enable,
+        dsp: false,
+    },
+    Fault {
+        what: "writing a timer's bit restarts it even when it is already set",
+        file: "ip/audio/snes_apu/rtl/snes_apu.v",
+        from: "wire [2:0] timer_start = {3{ctl_wr}} & q_dout[2:0] & ~timer_en;",
+        to: "wire [2:0] timer_start = {3{ctl_wr}} & q_dout[2:0];",
+        caught_by: check_enable,
         dsp: false,
     },
     Fault {
