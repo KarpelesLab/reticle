@@ -77,6 +77,7 @@ ip/
     usb_hid_host/       reticle.ip  README.md  rtl/usb_hid_cfg.v
                         rtl/usb_hid_report.v  rtl/usb_hid_decode.v
                         rtl/usb_hid_class.v  rtl/usb_hid_host.v
+                        rtl/usb_hid_pads.v
     usb_host_ulpi/      reticle.ip  README.md  rtl/usb_ulpi_host_link.v
                         rtl/usb_host_sie.v  rtl/usb_host_enum.v
                         rtl/usb_host_ulpi.v
@@ -186,7 +187,7 @@ It is distributed as part of the repository instead.
 | `usb_device_fs_pll` | `usb_device_fs_pll` | `usb_device_fs` with its 48 MHz from the device's PLL and a 12 MHz board clock | `usb_device_fs` |
 | `usb_device_ulpi` | `usb_device_ulpi`, `usb_ulpi_link` | the same device behind a ULPI transceiver, which does the line work in silicon: the bus turnaround, transmit and receive commands, register access, one 60 MHz clock and no PLL | `usb_device_fs` |
 | `usb_host_ulpi` | `usb_host_ulpi`, `usb_host_port`, `usb_ulpi_host_link`, `usb_host_sie`, `usb_host_enum` | the **other end of the wire**: a USB full-speed host behind a ULPI transceiver — a frame every millisecond, tokens with CRC5, data packets with CRC16, handshakes, a timeout with retries, a bus reset driven from the transceiver's own terminations, and an enumeration that reads the device and configuration descriptors and sets an address and a configuration | `usb_device_fs` |
-| `usb_hid_host` | `usb_hid_host`, `usb_hid_class`, `usb_hid_cfg`, `usb_hid_report`, `usb_hid_decode` | a **game controller read over USB**, as wires, and the first class *driver* here: on `usb_host_ulpi`'s port it finds a HID interface's interrupt IN endpoint, reads the report descriptor for the Button page, X, Y and the hat switch, polls at the device's interval and drives one wire a button — with a boot-protocol keyboard read the same way, a low-speed device plugged straight in, one hub, the last report whole for a board that wants its own mapping, and unplugging survived. Not XInput. **No controller has been plugged into it** | `usb_host_ulpi` |
+| `usb_hid_host` | `usb_hid_host`, `usb_hid_class`, `usb_hid_cfg`, `usb_hid_report`, `usb_hid_decode` | a **game controller read over USB**, as wires, and the first class *driver* here: on `usb_host_ulpi`'s port it finds a HID interface's interrupt IN endpoint, reads the report descriptor for the Button page, X, Y and the hat switch, polls at the device's interval and drives one wire a button — with a boot-protocol keyboard read the same way, a low-speed device plugged straight in, one hub, the last report whole for a board that wants its own mapping, and unplugging survived; and `usb_hid_pads`, **two players on two ports**, each crossed whole into a console's clock. Not XInput. **No controller has been plugged into it** | `usb_host_ulpi` |
 | `usb_cdc_acm` | `usb_cdc_acm`, `usb_cdc_req`, `usb_cdc_acm_fs`, `usb_cdc_acm_ulpi` | a USB serial port the operating system's own driver binds to: two interfaces with the union functional descriptor, the line-coding and control-line requests, a notification endpoint that sends SERIAL_STATE and a 64-byte bulk pair, behind either link layer | `usb_device_fs`, `usb_device_ulpi` |
 | `usb_hub` | `usb_hub`, `usb_hub_req`, `usb_hub_fs`, `usb_hub_ulpi` | a USB 2.0 full-speed **hub**, which is the other class every operating system already has a driver for: the hub and port class requests of USB 2.0 §11.24.2, the hub descriptor of §11.23.2.1, one interrupt IN status-change endpoint and **no bulk endpoint at all**, with a port whose state is read from a second USB controller on the other side of the die | `usb_device_fs`, `usb_device_ulpi` |
 | `ppu2c02` | `ppu2c02`, `ppu_palette` | NES-compatible picture unit: 256x240 raster, nametables and attributes, scrolling through `v`/`t`/`x`/`w`, 8x8 and 8x16 sprites with the part's own evaluation through OAMADDR (sprite overflow bug included), priority and sprite zero hit, the latch on the data pins, the odd frame a dot short | — |
@@ -2545,7 +2546,7 @@ is the part that matters:
   bad CRC — and its CRC5 and CRC16 are the shift register of USB 2.0
   §8.3.5 bit by bit, where the HDL's are reflected and a byte at a time.
 
-  Eighteen tests and one `#[ignore]`d. The model's own packet arithmetic
+  Twenty-two tests and one `#[ignore]`d. The model's own packet arithmetic
   against the residuals USB 2.0 states; a twelve-button pad whose every
   button, hat position and axis extreme is asserted on its own wire, with
   the IN tokens counted against the frames; **HID 1.11 Appendix D.1's
@@ -2563,8 +2564,12 @@ is the part that matters:
   transceiver's preamble mode, with the model refusing a frame sent in
   that mode or a preamble in front of anything for the hub; two sticks as
   signed numbers; axes named by usage range in fields wider than their
-  range, with the D-pad usages; and a vendor-class pad left alone. The ignored one runs every wait at the
-  value a board gets, some twelve million clocks of it.
+  range, with the D-pad usages; a vendor-class pad left alone; and two
+  players, `usb_hid_pads` with each port's model on its own clock and the
+  console on a third, one port unplugged while the other keeps reporting,
+  held to failing with the players exchanged, and its crossing alone held
+  to failing without its acknowledge. The ignored one runs every wait at
+  the value a board gets, some twelve million clocks of it.
 
   **What none of it establishes is anything about a real controller**, and
   [`ip/usb/usb_hid_host/README.md`](../ip/usb/usb_hid_host/README.md) §9 is

@@ -86,6 +86,28 @@ uart_tx             out   the TEST register, 8N1
   memory: while it is high the processor, the picture unit and the
   sound module are all in reset, and they start a clock after it falls.
   The memories are not cleared.
+- **Two USB pads are `joy1` and `joy2`** through
+  [`usb_hid_pads`](../../ip/usb/usb_hid_host/README.md) (§7, "Two
+  players"), on two ULPI ports, which brings each player into the
+  console's `clk` whole. It is not in this example because the ports'
+  pins are the board top's, and the board top is in another repository.
+  The board top wires it so — its button order is `usb_hid_host`'s,
+  `{select, start, R, L, Y, X, B, A, right, left, down, up}` from bit
+  11, and this console's is the one above:
+
+  ```verilog
+  wire [11:0] b1, b2;   // usb_hid_pads' p1_buttons and p2_buttons
+  assign joy1 = {b1[5], b1[7], b1[11], b1[10], b1[0], b1[1],
+                 b1[2], b1[3], b1[4], b1[6], b1[8], b1[9]};
+  assign joy2 = {b2[5], b2[7], b2[11], b2[10], b2[0], b2[1],
+                 b2[2], b2[3], b2[4], b2[6], b2[8], b2[9]};
+  ```
+
+  Neither that assignment nor the pair has been built with the console
+  or run on a part; the pair alone is simulated against a model of two
+  transceivers. On a board whose ports only sink VBUS each port needs a
+  powered hub (or another five volts) between it and the pad, which is a
+  board's to supply and not a design's.
 
 ### The clock
 

@@ -380,7 +380,8 @@ that was looked at and left: it wants a second address, a second copy of
 the class driver's state and of the report reader's map, the hub scan
 carrying on after a device is up, and the pipe shared between the two —
 which is most of a second `usb_hid_class` and a scheduler this host has
-never had, not a parameter. A second player today is a second port. A hub with something that is not a HID device on a
+never had, not a parameter. A second player is a second port, and
+`usb_hid_pads` is that, below. A hub with something that is not a HID device on a
 lower-numbered port than the controller gives `unsupported` and stays
 there until that thing is unplugged; and with two controllers on it, the
 lower port's is the one read. A device that stays connected and never
@@ -388,6 +389,96 @@ enumerates keeps the ports after it from being looked at. A hub behind
 the hub is a device with no HID interface.
 
 `HUB = 0` leaves all of it out, for 164 lookup tables.
+
+### Two players: a second port, not a scheduler
+
+**`usb_hid_pads` reads two pads, one on each of two ports**, and hands a
+console two players in its own clock. It is two `usb_hid_host`s, unchanged
+and at their defaults, and a crossing; the one-pad block is exactly what it
+was. There were three ways to a second pad, and this is the cheapest that
+is correct:
+
+| | (a) two ports — **built** | (b) one port, two pads behind one hub | (c) one SIE shared by two ports |
+|---|---|---|---|
+| new logic | a 30-bit crossing a port | a second address, a second copy of the class driver's state, report map and decoder, the hub scan carrying on after a device is up, a scheduler for one pipe between two devices | a scheduler between two transceivers, each on its own clock |
+| LUT6 on the XC7A100T | **6 743** (checked) | about 5 400 to 5 700 (an estimate, LOW) | about 6 450 at best (an estimate, LOW) |
+| board pins | 26, thirteen a port | 13 | 26 |
+| on a board whose ports only sink VBUS | **two** powered hubs, or two other sources of five volts | one powered hub | two |
+| risk | none new in the USB logic | `usb_host_enum`, 1 543 lines written for one device, becomes a two-device host | a crossing in the middle of the ULPI timing |
+
+Where the numbers come from:
+
+- **(a)**, checked: `reticle fpga <the ten files and usb_hid_pads.v>
+  --top usb_hid_pads --device xc7a100t-fgg484 --speed-grade 2`, the
+  mapping only (no place and route), gives `6743 LUTs, depth 12`, 459
+  `CARRY4`, 2 660 flip-flops and three `BUFG`s — one a clock. The same
+  command with `--top usb_hid_host` gives the 3 431 of §10, so the pair is
+  119 fewer than two of those: the right stick, the numbered buttons and the
+  raw report are not brought out, and their logic goes.
+- **(b)**, estimated: the second device's state is what `reticle synth
+  --lut 6 --report` counts in the four class modules, unflattened —
+  `usb_hid_report` 972, `usb_hid_decode` 511, `usb_hid_class` 382 and
+  `usb_hid_cfg` 125, 1 990 together — added to one port's 3 431, plus a
+  scheduler and a two-device enumeration that do not exist and so were not
+  measured. It saves about 1 000 to 1 300 lookup tables, 2 % of the part,
+  and one hub.
+- **(c)**, estimated: a USB3320 drives its own 60 MHz clock, so two ports
+  are two clock domains whichever way the board wires them, and what could
+  be shared is at most `usb_host_sie`, 297 cells by the same count. The
+  ULPI link and the enumeration are per port under any scheduler. It saves
+  least and costs most, and was not pursued.
+
+So the choice is (a) unless lookup tables or a second hub are what a board
+is short of. The board this library's consoles are built for, the
+"rui30", has two USB3320 ports (quoted from `docs/handoff-2026-12-03.md`;
+its board files are in another repository and were not read here). The SNES is 12 274 LUT6 of
+the part's 63 400 and has room for 6 743; the N64 has one controller port
+and needs one `usb_hid_host`. **(b) is the route if a board has one port,
+or if the owner would rather buy one hub than two**, and it is the size of
+work the paragraph above this section describes.
+
+**What `usb_hid_pads` brings out**, in the console's `clk`: `pN_present`,
+the twelve named buttons on `pN_buttons` in `usb_hid_host`'s order (up,
+down, left, right, A, B, X, Y, L, R, start, select from bit 0), the left
+stick as `pN_stick_x` and `pN_stick_y`, and `pN_stick_valid`. And in each
+port's own clock, for lights: `attached`, `hub`, `unsupported`, `failed`,
+`stage`. **Port 1 is player one and port 2 player two**, always; a pad
+moved to the other socket changes player.
+
+**The crossing.** Each port's thirty bits must arrive whole — a stick's
+byte torn between two reports is a value the pad never sent — so they
+cross by a request and acknowledge: the port holds a copy, toggles a
+request, and does not change the copy until the console's side has taken
+it and said so. A change that comes while one is crossing waits, so the
+last state always arrives. Some four clocks of each side, against a report
+a millisecond.
+
+> CHECKED, in `tests/ip_usb_hid_host.rs`, with each port's model on its
+> own clock and the console on a third, none related (periods of 1 000,
+> 1 062 and 706):
+>
+> - `two_pads_on_two_ports_are_two_players`: a pad straight into port 1
+>   and a pad behind a four-port hub in port 2, both enumerated (at
+>   addresses 1, and 1 for the hub and 2 for the pad) and both polled,
+>   each at its own device's address; reports that differ in every field
+>   arrive each at its own player; one player changes while the other
+>   holds; port 1 unplugged, its player goes to nothing while player two is
+>   present on every console clock and its next report still arrives; port
+>   1 plugged in again and read.
+> - `two_players_exchanged_are_caught`: the same story with the two
+>   players' outputs exchanged fails, at the first reports.
+> - `the_crossing_delivers_every_value_in_order_and_the_last_one`: the
+>   crossing alone, sixty pairs of changes a cycle apart; the far side
+>   shows only values the near side had, in order, and the last after
+>   each quiet. `a_crossing_that_does_not_wait_for_its_acknowledge_is_caught`
+>   takes the wait out and the last value is lost.
+>
+> **What these would not catch.** A torn bundle: a simulation has no
+> metastability and no skew, so that the copy never changes while it is
+> read is argued from the RTL and not tested. Anything about the two ports
+> **sharing** something — a supply, a hub's power budget, a board's reset —
+> since in the model they share nothing. And all of §9: two of the same
+> model are no more evidence about a real pad than one.
 
 ---
 
@@ -519,9 +610,12 @@ stops.
 |---|---|---|---|---|---|
 | `usb_hid_host` | **3 431** | 1 305 | 227 | 38 / 12 | 12 |
 | `usb_host_ulpi`, for comparison | 1 122 | 546 | 47 | 3 / 0 | 5 |
+| `usb_hid_pads`, two players (§7) | 6 743 | 2 660 | 459 | 77 / 24 | 12 |
 
 The LUT figure is the flow's own `3431 LUTs, depth 12` line; the netlist
-it writes has two more `LUT6` cells than that, 3 433.
+it writes has two more `LUT6` cells than that, 3 433. The `usb_hid_host`
+row was measured again on 9 December 2026, with `usb_hid_pads.v` on the
+same command line, and is unchanged.
 
 | setting | LUTs |
 |---|---|
@@ -636,7 +730,8 @@ usb_hid_host #(
   bidirectional pin in this library is. The three-state buffers belong to
   the top of the design.
 - **`reticle fpga` takes a file list**, and the ten files of the command in
-  §10 without the harness are it. `reticle build` finds them by name:
+  §10 without the harness are it; `rtl/usb_hid_pads.v` is the eleventh for
+  two players (§7). `reticle build` finds them by name:
   `depends usb_hid_host ^1.0.0`.
 - **Every wait is a parameter**, and a simulation makes them small. The
   nine in `tests/ip_usb_hid_host.rs`'s `FAST` are the set; `DETACH_CYCLES`

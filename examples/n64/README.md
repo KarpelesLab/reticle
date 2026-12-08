@@ -234,6 +234,13 @@ on the way in (−128 has no negation in a byte: clamp it).
 [`ip/bus/n64_si/README.md`](../../ip/bus/n64_si/README.md) says where
 that sign comes from, which is recall and not a document.
 
+**A USB pad** is one [`usb_hid_host`](../../ip/usb/usb_hid_host/README.md)
+on one ULPI port, its outputs brought into `clk` by the board top. A
+second player has no place here yet: the console has one controller
+port, and a second is `n64_si`'s to add before
+`usb_hid_pads` (that README's §7, "Two players") has anything to plug
+into.
+
 **What a board must get right, that simulation does not test:** the
 SDRAM PHY and its calibration (`SDRAM_CAL_EN` 1 and `SDRAM_PHY_RD_LAT`
 8 are the defaults, for `sdram_phy_xc7`; the tests run with an ideal
