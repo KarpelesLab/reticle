@@ -543,7 +543,7 @@ fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
 #[test]
 fn the_rdp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 11 + 18 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 12 + 18 * CORPUS.0 as usize);
     let written: usize = cases.iter().map(|c| c.out.len()).sum();
     assert!(written > 5000, "the corpus draws: {written} words");
     let bursts = run_all(rdp_design(), cases);
@@ -1616,13 +1616,19 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "depth is not stepped along the line",
-            "v <= dx[31:5] + v;",
+            "v <= dx + v;",
             "v <= v;",
         ),
         (
+            // The rule before 2026-12-09, shade's (docs/n64.md section 10).
+            "depth is stepped by DX without its low five bits",
+            "v <= dx + v;",
+            "v <= {dx[31:5], 5'd0} + v;",
+        ),
+        (
             "depth is not corrected to the first covered sample",
-            "wire [26:0] sum = v2 + d2;",
-            "wire [26:0] sum = v2;",
+            "wire [31:0] sum = v2 + d2;",
+            "wire [31:0] sum = v2;",
         ),
         (
             "depth's correction across and down are exchanged",
@@ -1636,13 +1642,13 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "depth's correction keeps a bit too many",
-            "d2   <= cor[33:7];",
-            "d2   <= cor[32:6];",
+            "d2   <= cor[33:2];",
+            "d2   <= {cor[32:2], 1'b0};",
         ),
         (
             "a depth below nothing is not held to nothing",
-            "z    <= sum[26] ? 18'd0 : sum[25:8];",
-            "z    <= sum[25:8];",
+            "z    <= sum[31] ? 18'd0 : sum[30:13];",
+            "z    <= sum[30:13];",
         ),
         (
             "dz is DzDx's alone",

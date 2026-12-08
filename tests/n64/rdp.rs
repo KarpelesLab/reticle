@@ -978,6 +978,13 @@ impl Rdp {
     /// span walked right to left are `[R]` still; and texture and depth,
     /// which are given the same arithmetic here by analogy alone.
     fn attr_at(a: &Attr, yh: i32, span: &Span, x: i32) -> i32 {
+        Rdp::attr_stepped(a, yh, span, x, !0x1F)
+    }
+
+    /// [`Rdp::attr_at`] with the step along X kept to `dx_mask`'s bits:
+    /// depth keeps all of DX, where shade drops its low five
+    /// (angrylion-rdp-plus, measured; `docs/n64.md` section 10).
+    fn attr_stepped(a: &Attr, yh: i32, span: &Span, x: i32, dx_mask: i32) -> i32 {
         let lines = span.y - (yh >> 2);
         let edge = a.start.wrapping_add(a.de.wrapping_mul(lines));
         let diff = if span.offset {
@@ -991,7 +998,7 @@ impl Rdp {
             .wrapping_add(diff)
             .wrapping_sub(frac.wrapping_mul(a.dx >> 8))
             & !0x3FF;
-        start.wrapping_add((a.dx & !0x1F).wrapping_mul(x - (span.major_x >> 16)))
+        start.wrapping_add((a.dx & dx_mask).wrapping_mul(x - (span.major_x >> 16)))
     }
 
     /// "RGBA and Depth Correction": shade and depth are "subpixel-
@@ -1937,10 +1944,15 @@ impl Rdp {
     /// With `z_source_sel` both are the primitive depth register's: the
     /// depth is "the integer part of the s15.3 value" and dz goes through
     /// "a cheap integer log2" `[W: Commands, Set Primitive Depth]` — here
-    /// the position of its highest bit. Otherwise `[R]`, unwitnessed: the
-    /// triangle's interpolated depth, corrected as shade is, less its low
-    /// thirteen bits and not below zero; and for dz the sum of the sizes
-    /// of DzDx and DzDy's upper halves, rounded up to a power of two.
+    /// the position of its highest bit. Otherwise `[R]`: the triangle's
+    /// interpolated depth, corrected as shade is, less its low thirteen
+    /// bits and not below zero; and for dz the sum of the sizes of DzDx
+    /// and DzDy's upper halves, rounded up to a power of two. One part of
+    /// it is the second reading's (`docs/n64.md` section 10): the step
+    /// along the line keeps all of DzDx, where shade's drops its low five
+    /// bits (this took shade's: over sixty triangles on an upright edge,
+    /// at depths the format keeps exactly, 73 of 4 077 pixels were a unit
+    /// off the witness; with all of DzDx, 10).
     fn depth(&mut self) -> (u32, u32) {
         if self.mode(2) {
             return ((u32::from(self.prim_z) << 3) & 0x3_FFFF, self.pixel_dz());
@@ -1950,7 +1962,8 @@ impl Rdp {
             self.lacks("per-pixel depth on a primitive without depth coefficients");
             return (0, 0);
         };
-        let v = Rdp::corrected(&a, Rdp::attr_at(&a, px.prim.yh, &px.span, px.x), px.off);
+        let at = Rdp::attr_stepped(&a, px.prim.yh, &px.span, px.x, !0);
+        let v = Rdp::corrected(&a, at, px.off);
         let z = (v >> 13).max(0) as u32 & 0x3_FFFF;
         (z, self.pixel_dz())
     }

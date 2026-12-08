@@ -1823,6 +1823,55 @@ fn two_cycle_prev_print() -> Case {
     case
 }
 
+/// Depth's step along a line, which keeps all of DzDx where shade's drops
+/// its low five bits (angrylion-rdp-plus, `docs/n64.md` section 10): a
+/// triangle two lines high across a 16-bit image of 32, its depth where
+/// the format keeps every value, 0x7F80 and 7 168 of 8 192 towards the
+/// next, rising by DzDx 0x3F a pixel — so that the depth written moves
+/// on by one some way along the line only if its low five bits count.
+fn depth_step_print() -> Case {
+    let list = vec![
+        op(0x3F) | 2 << 51 | 31 << 32 | u64::from(ZBUF),
+        op(0x2D) | (32 << 2) << 12 | (4 << 2),
+        op(0x2F) | 3 << 52,
+        op(0x37) | 0xFFFC_FFFC,
+        op(0x36) | (31 << 2) << 44 | (3 << 2) << 32,
+        op(0x27),
+        op(0x3F) | 2 << 51 | 31 << 32 | u64::from(IMAGE),
+        op(0x3E) | u64::from(ZBUF),
+        op(0x3C) | 3 << 6 | 3,
+        op(0x3A) | 0x8040_C0FF,
+        op(0x2F) | 3 << 38 | 3 << 36 | 1 << 5,
+        op(0x09) | 1 << 55 | 8 << 32 | 8 << 16,
+        0x20_0000 << 32,
+        0,
+        0x20_0000 << 32,
+        (0x7F80_0000u64 + 0x1C00) << 32 | 0x3F,
+        0,
+        op(0x29),
+    ];
+    let end = LIST + 8 * list.len() as u32;
+    let mut case = Case {
+        name: "depth_step_print".to_owned(),
+        list,
+        accesses: vec![
+            Access {
+                write: true,
+                reg: 0,
+                value: LIST,
+            },
+            Access {
+                write: true,
+                reg: 1,
+                value: end,
+            },
+        ],
+        ..Case::default()
+    };
+    run_on_executor(&mut case);
+    case
+}
+
 /// Depth's and dither's small print, on a 16-bit image over a Z-buffer
 /// cleared to the farthest depth:
 ///
@@ -2399,6 +2448,7 @@ pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
         blend_print(),
         blend_dz_print(),
         two_cycle_prev_print(),
+        depth_step_print(),
         depth_print(),
         zbuffer_print(),
         slack_print(),

@@ -302,10 +302,11 @@ endmodule
 // the sizes of DzDx's and DzDy's upper halves, summed, held to between
 // one and 0x8000 and rounded up to a power of two, whose exponent it is.
 //
-// The value is stepped in its bits 31:5, as S, T and W are. The
-// correction is a quarter of DX for each quarter across and of DY for
-// each down, in 34 bits, of which bits 33:7 are added; the value's low
-// five bits are nothing, so that is all the sum's bits 31:5 see.
+// The value is stepped by all of DX, where shade drops its low five
+// bits (angrylion-rdp-plus; this stepped bits 31:5, as S, T and W are,
+// docs/n64.md section 10). The correction is a quarter of DX for each
+// quarter across and of DY for each down, in 34 bits, of which bits 33:2
+// are added.
 //
 // The depth is registered twice: the correction in the stage after the
 // pixel's coverage, the sum in the one after that.
@@ -326,8 +327,8 @@ module n64_rdp_zattr (
     output reg  [17:0] z,
     output reg  [3:0]  dz
 );
-    reg [26:0] v, v2;
-    reg [26:0] d2;
+    reg [31:0] v, v2;
+    reg [31:0] d2;
     always @(posedge clk) begin
         if (ld) begin
             if (ld_hi) begin
@@ -339,15 +340,15 @@ module n64_rdp_zattr (
             end
         end
         if (v_we)
-            v <= v_d;
+            v <= {v_d, 5'd0};
         else if (step)
-            v <= dx[31:5] + v;
+            v <= dx + v;
     end
     wire [33:0] sx  = {{2{dx[31]}}, dx};
     wire [33:0] sy  = {{2{dy[31]}}, dy};
     wire [33:0] cor = (off_x[0] ? sx : 34'd0) + (off_x[1] ? {sx[32:0], 1'b0} : 34'd0)
                     + (off_y[0] ? sy : 34'd0) + (off_y[1] ? {sy[32:0], 1'b0} : 34'd0);
-    wire [26:0] sum = v2 + d2;
+    wire [31:0] sum = v2 + d2;
     // |DzDx| + |DzDy| of their upper halves, and its exponent rounded up.
     wire [16:0] ax  = dx[31] ? 17'd0 - {1'b1, dx[31:16]} : {1'b0, dx[31:16]};
     wire [16:0] ay  = dy[31] ? 17'd0 - {1'b1, dy[31:16]} : {1'b0, dy[31:16]};
@@ -364,8 +365,8 @@ module n64_rdp_zattr (
     endfunction
     always @(posedge clk) begin
         v2   <= v;
-        d2   <= cor[33:7];
-        z    <= sum[26] ? 18'd0 : sum[25:8];
+        d2   <= cor[33:2];
+        z    <= sum[31] ? 18'd0 : sum[30:13];
         // The coefficients are still while a primitive is drawn, and are
         // loaded clocks before its first pixel: these two follow them.
         dsum <= {1'b0, ax} + {1'b0, ay};
