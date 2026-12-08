@@ -1412,7 +1412,8 @@ picture unit's video RAM through the simulator, not from pixels.
   package on account of these runs."* Nothing has been changed in a
   package still, but no longer because nothing failed: `cputest-full`
   marks twelve tests `Failed`, and the core was left as it is on
-  purpose (below).
+  purpose (below). *And that sentence too is out of date: on
+  9 December 2026 `w65c816` was changed for those twelve (below).*
 
 Every test there is `#[ignore]`d and skips, saying why, without the
 ROMs: **a green gate has not run them.**
@@ -1422,7 +1423,7 @@ ROMs: **a green gate has not run them.**
 | ROM | What changed in it | Its verdict | Clocks |
 |-----|--------------------|-------------|--------|
 | `cputest-basic.sfc`, untouched | nothing (`RETICLE_SNES_ORACLE_AS_IS=1`) | **`Success`**, all 1 107 | 162.8 million |
-| `cputest-full.sfc`, 1 610 tests | the same one byte as `cputest-basic`: the blank-wait every 10 tests made every 256 | ran to its last test, `$0649`, and printed `Success` — **but marked 12 tests `Failed` on the way** (below), so `gilyon_cputest_full_passes_on_the_console` **fails when run**, naming the twelve; it is left red on purpose, the question being open | — |
+| `cputest-full.sfc`, 1 610 tests | the same one byte as `cputest-basic`: the blank-wait every 10 tests made every 256 | ran to its last test, `$0649`, and printed `Success` — **but marked 12 tests `Failed` on the way** (below), so `gilyon_cputest_full_passes_on_the_console` **failed when run**, naming the twelve. *This cell said it was "left red on purpose, the question being open"; it was settled on 9 December 2026 (below)* | — |
 | `spctest.sfc`, whole | nothing | **`Success`**, all 1 368 (the table above) | 183 million |
 | Peter Lemon `CPUTest/CPU`, 23 ROMs | nothing | **all 23 run to their end with no `FAIL`**: 22 to their jump to itself, and `CPUMSC` as below | up to 150 million each |
 | Peter Lemon `CPUTest/SPC700`, all seven sound programs on `snes_apu` alone | nothing; each program taken out of its ROM as its own uploader reads it | port 0 counts 1 up to each program's number of tests, bit 7 never set: **`ADC` 26, `AND` 28, `DEC` 14, `EOR` 26, `INC` 14, `ORA` 28, `SBC` 26 — 162 of 162 reported passed** (4 December 2026; `INC` alone on 3 December) | 56.0 to 114.7 million each, at four clocks a processor cycle |
@@ -1440,8 +1441,9 @@ against a value the source holds. They test results, not timing —
 except that the SPC700 ones *depend* on a timer, which is how the
 question below arose.
 
-**`cputest-full`: twelve `Failed`, one rule, and an open
-disagreement.** The twelve are `$0027`, `$0074`, `$015F`, `$0194`,
+**`cputest-full`: twelve `Failed`, one rule, and a disagreement
+settled for the ROM.** *(The heading said "an open disagreement" until
+9 December 2026.)* The twelve are `$0027`, `$0074`, `$015F`, `$0194`,
 `$0216`, `$02CC`, `$0397`, `$046F`, `$04E0`, `$0518`, `$05D2` and
 `$0621`, and every one is an instruction through `($F7,x)` in
 emulation mode with D = `$011A`, X = `$EE`: the pointer's low byte at
@@ -1467,16 +1469,44 @@ across the page — 263 into the next page, one from `$FFFF` to `$0000`.
 None wraps in the page. (The one case with DL = 0 on a page's last
 byte, `e1 e 8669`, wraps, as both witnesses agree it should.)
 
-**This is left open, and the core unchanged.** Two independent
-witnesses disagree; neither's README says it was measured on a console
-— the ROM's states the rule, the vectors' say how to read them and not
-how they were made. The core follows the vectors because they are what
-it is built against and outnumber the ROM's one rule 264 cases to one;
-that is a choice of witness, not a measurement. **A real 65C816 or 5A22
-running that one instruction would settle it.** `ip/cpu/w65c816/README.md`
-has the same account. Every other test of `-full`, its other wrapping
-rules and its other undocumented one (`PLB` in emulation mode with
-S = `$1FF` reading `$200`) included, passed.
+*Until 9 December 2026 this paragraph read:* "**This is left open, and
+the core unchanged.** Two independent witnesses disagree; neither's
+README says it was measured on a console … The core follows the
+vectors because they are what it is built against and outnumber the
+ROM's one rule 264 cases to one." *That was a reading of two READMEs,
+and both repositories' histories say more:*
+
+- the ROM's author records the rule as **found on a console**: commit
+  `bf38f8c0` of gilyon/snes-tests (26 October 2023), "Disable (dp,X)
+  E=1 test that fails on real SNES - requires research", and
+  `6079eefa` three days later, which replaces the documented
+  expectation with this rule (*quoted from the commit log*);
+- the vectors are **an emulator's output**: SingleStepTests/65816
+  issue #3 and pull request #11 trace a `(d,x)` defect to "the
+  generator, CLK's 65816 core". So the 264 cases are one emulator's
+  reading sampled 264 times, not 264 witnesses;
+- Mesen2 (`c0ea1245`, October 2023), ares (#1410, February 2024) and
+  bsnes (`ccbe394e`, March 2024) all adopted the ROM's rule, the last
+  two citing `cputest-full`; none disputes it;
+- WDC's datasheet (§8.2, quoted through NESdev thread t=14281) says
+  nothing of DL ≠ 0 or of a pointer's second byte.
+
+**Decided: the ROM.** `w65c816` now keeps the step to a `(d,x)`
+pointer's high byte inside the page in emulation mode whatever DL is;
+nothing else changed. The 264 vectors are an explicit, named exception
+list in `tests/w65c816.rs`, each still run — as the vector has it, where
+it must fail at exactly that read, and with that read moved, where
+everything else must match: 160 000 of 160 000 of the sixteen `(d,x)`
+files, 264 held to the rule. **Run on the console the same day:**
+`cputest-full`, with the one byte changed as before, prints `Success`
+at its last test, `$0649`, with **no test marked `Failed`** — all
+1 610, the twelve included — in 32.8 million clocks
+(`gilyon_cputest_full_passes_on_the_console`, 1 000 s). **Still
+unverified**: no part has run it here; the rule is one person's recorded observation and
+three emulators' belief. `ip/cpu/w65c816/README.md` has the whole
+account. Every other test of `-full`, its other wrapping rules and its
+other undocumented one (`PLB` in emulation mode with S = `$1FF` reading
+`$200`) included, passed, then and now.
 
 **`CPUMSC` ends in `STP`, and asks for a reset.** The previous run
 counted "6 `PASS` of 6" and did not reach an end. *Both halves were

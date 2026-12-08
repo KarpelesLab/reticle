@@ -25,8 +25,12 @@ sequences, and what the core does not do. This page is about evidence.
 WDC's W65C816S datasheet — the register model, the opcode matrix, and
 its table of every addressing mode drawn cycle by cycle — and public
 documentation of the part. **No emulator's source and no other core's
-was read.** The test vectors are used as data: a state, a result, a
-list of bus cycles.
+was read** to write it. The test vectors are used as data: a state, a
+result, a list of bus cycles. *One exception, made on 9 December 2026:*
+for the single rule where the vectors and a console-tested ROM disagree
+(below, the `(d,x)` pointer in emulation mode), what bsnes, ares and
+Mesen2 do was read, as a description of behaviour, to learn which
+witness they had followed. No code was taken from them.
 
 ## The port
 
@@ -78,9 +82,13 @@ encodings, 9 branches and BRL, 8 jumps and calls and 3 returns, 13
 pushes and pulls and PEA / PEI / PER, BRK and COP, the 2 block moves,
 REP / SEP / XCE / XBA, WAI, STP, WDM, and the 29 other implied ones.
 
-**No case is excused and no vector was found to be wrong.** The first
-full run had 27 710 failures in eleven files, and every one was the
-core:
+**No case is excused and no vector was found to be wrong** — *so this
+read until 9 December 2026. Since then 264 cases are held to a
+different rule from the vector's, by name, and the section on
+`($F7,x)` below says why: they are the vectors' reading of the `(d,x)`
+pointer in emulation mode with DL ≠ 0, and a ROM whose author tested it
+on a console says otherwise.* The first full run had 27 710 failures in
+eleven files, and every one was the core:
 
 | Files | What the core had wrong |
 |-------|------------------------|
@@ -102,7 +110,8 @@ does not load what the file says.
 ### Measured: the harness against deliberate faults
 
 A harness that passes everything proves nothing until it has been seen
-to fail. Thirteen faults, each one line of the RTL replaced in the test,
+to fail. Fourteen faults (thirteen until 9 December 2026), each one line
+of the RTL replaced in the test,
 each run against the committed cases (which must catch it — that is in
 the gate) and against the files of the suite where it would show:
 
@@ -110,7 +119,8 @@ the gate) and against the files of the suite where it would show:
 |--------------|------------------------------|---------------------------|
 | the pointer of `(d),y` does not wrap in its page (E = 1, DL = 0) | **0 of 80 000** (`11.e` … `f1.e`) | `lda ($FF),y, emulation, DL = 0` |
 | the pointer of `(d)` does not wrap in its page | **0 of 80 000** (`12.e` … `f2.e`) | `lda ($FF), emulation, DL = 0` |
-| the pointer of `(d,x)` does not wrap in its page | 1 of 80 000 (`e1.e`) | `lda ($F0,x), emulation, DL = 0, X = $0F` |
+| the pointer of `(d,x)` does not wrap in its page, whatever DL is | 265 of 80 000: the 264 listed below, held to the rule, and `e1 e 8669` (DL = 0). *This row read "1 of 80 000 (`e1.e`)" while the rule was DL = 0's alone* | `lda ($F0,x), emulation, DL = 0, X = $0F` |
+| the pointer of `(d,x)` wraps in its page only when DL = 0 — the vectors' rule, and the core's until 9 December 2026 | 264 of 80 000 (`01.e` … `e1.e`: 30, 35, 32, 46, 32, 28, 30, 31): each listed exception then passes as the vector has it, which fails it | `lda ($F7,x), emulation, DL != 0` |
 | `d,x` does not wrap in the direct page | 21, 19, 18 of 10 000 (`b5.e`, `96.e`, `a1.e`) | `lda $F0,x, emulation, DL = 0` |
 | the pointer of `[d]` and PEI wraps in its page, like `(d)` | 0, 0, 1 of 10 000 (`a7.e`, `b7.e`, `d4.e`) | `lda [$FF], emulation, DL = 0` |
 | a read-modify-write's modify cycle is internal in emulation mode | 10 000 of 10 000 (`fe.e`, `06.e`) | `inc $C373,x, emulation` |
@@ -175,14 +185,18 @@ same kind: all 23 run to their end with no `FAIL`, `CPUMSC` included,
 whose `WAI` is woken by an NMI and whose `STP` is followed by the reset
 it asks for (§6.8 of `docs/snes.md` has the count).
 
-### An open disagreement: `($F7,x)` in emulation mode with DL ≠ 0
+### `($F7,x)` in emulation mode with DL ≠ 0: decided for the ROM, against the vectors
+
+*This section was headed "An open disagreement" until 9 December 2026.*
 
 `cputest-full`, 1 610 tests with the same one byte changed, runs to its
-last test and prints `Success` — and on the way marks **12 tests
+last test and prints `Success` — and on the way marked **12 tests
 `Failed`**: `$0027`, `$0074`, `$015F`, `$0194`, `$0216`, `$02CC`,
 `$0397`, `$046F`, `$04E0`, `$0518`, `$05D2`, `$0621`. Every one is an
-instruction through `($F7,x)` in emulation mode with D = `$011A` and
-X = `$EE`, so that the pointer's low byte is at `$02FF`. The ROM's
+instruction through `($F7,x)` with E = 1, D = `$011A` and X = `$EE`, so
+that the pointer's low byte is at `$02FF` (*checked* on 9 December 2026
+in the twelve entries of the ROM's own `tests-full.txt`, each of which
+also carries the note "This tests undocumented behavior"). The ROM's
 README says, under "What undocumented behavior is tested?":
 
 > In emulation mode when the low byte of D is nonzero, the (direct,X)
@@ -194,28 +208,96 @@ README says, under "What undocumented behavior is tested?":
 > $F7 + $11A + $EE = $2FF. The low byte of the address is read from
 > $2FF and the high byte from $200.
 
-The core reads the high byte from `$0300`. **The SingleStepTests
-vectors say the same as the core**, and not once: counted on
-3 December 2026 over the eight emulation-mode files of `(d,x)` at
-commit `307c63f5`, **264 cases** have DL ≠ 0 and the pointer's low
-byte on the last byte of a page — `01.e` 30, `21.e` 35, `41.e` 32,
-`61.e` 46, `81.e` 32, `a1.e` 28, `c1.e` 30, `e1.e` 31 — and in every
-one the high byte is read from the next address, across the page (263
-into the next page of bank 0, and one, in `e1.e`, from `$FFFF` to
-`$0000`). None wraps in the page. The core passes all 264, as it passes
-every case; the one emulation-mode `(d,x)` case with DL = 0 on a page's
-last byte, `e1 e 8669`, *does* wrap, and the core does that too.
+and "This behavior only applies to this addressing mode, and not to
+other indirect modes." The core read the high byte from `$0300`, and so
+do **264 SingleStepTests vectors** — every emulation-mode `(d,x)` case
+at `307c63f5` with DL ≠ 0 and the pointer's low byte on the last byte
+of a page: `01.e` 30, `21.e` 35, `41.e` 32, `61.e` 46, `81.e` 32,
+`a1.e` 28, `c1.e` 30, `e1.e` 31 (counted again on 9 December 2026, the
+same; 263 into the next page of bank 0, and `e1 e 4055` from `$FFFF` to
+`$0000`).
 
-So two independent witnesses disagree, and **neither says it measured
-a console**: the ROM's README gives the rule without saying how it was
-found, and the vectors' README says how to read them and not how they
-were made. The core is left as the vectors have it, because they are
-the witness this core is built against and there are 264 of their
-cases to one rule of the ROM's; that is a choice of which witness to
-believe, not a measurement. **A real 65C816 or 5A22 running that one
-instruction would settle it**, and nothing here can. If the ROM is
-right, the change is in the pointer's `+1` in emulation mode with
-DL ≠ 0, for `(d,x)` alone, and those 264 vectors would then fail.
+**What was found on 9 December 2026, and how much of it is a reading.**
+This section said two independent witnesses disagreed and "**neither
+says it measured a console**". Of the ROM, that was a reading of its
+README alone; its history says more.
+
+- **The ROM's author found the rule on a console** — *quoted from the
+  ROM repository's commit log, not measured here*. Commit `bf38f8c0`
+  (26 October 2023), "Disable (dp,X) E=1 test that fails on real SNES -
+  requires research", comments out the test that expected the
+  documented behaviour — D = `$0101`, X = `$10`, `($EE,x)`, the pointer
+  from `$01FF` and `$0200` — with the note "This fails on SNES despite
+  matching the documentation". Commit `6079eefa`, three days later, puts
+  the `($F6,x)` and `($F7,x)` tests in its place and writes the README
+  paragraph above. The ROM's README never says it ran on a console; its
+  commit log does.
+- **The vectors are an emulator's output.** SingleStepTests/65816 issue
+  #3 and pull request #11 (October 2026) trace a `(d,x)` defect in the
+  vectors to "the generator, CLK's 65816 core", and its maintainer
+  regenerated the `(d,x)` files from it. Nothing in that repository
+  says the cases were compared with a part, and none of its issues
+  raises DL ≠ 0. (The defect was the DL = 0 case `e1 e 8669`, which
+  `307c63f5` has right, and with which the core agrees.) So 264 cases
+  to one rule was never 264 witnesses: it is one emulator's reading,
+  sampled 264 times.
+- **The emulators held closest to consoles follow the ROM.** Mesen2
+  commit `c0ea1245` (29 October 2023, the day of the ROM's commit),
+  "Fixed CPU 6502 emulation mode edge case regarding wrapping behavior
+  for (direct, x) addressing mode": in emulation mode with DL ≠ 0, when
+  the high byte's address would cross into the next page it is taken
+  from the start of the low byte's page instead. ares pull request
+  #1410 (February 2024) and bsnes commit `ccbe394e` (March 2024),
+  "emulate (direct,X) wraparound bug in emulation mode", do the same,
+  both citing `cputest-full`. None is independent of the ROM — each
+  adopted it — but none disputes it.
+- **WDC's datasheet does not cover it.** Its §8.2, *quoted through a
+  NESdev forum post* (thread t=14281; the datasheet itself was not
+  reopened), keeps emulation-mode direct addressing in the direct page
+  except for `[d]`, `[d],y` and PEI, and says nothing of DL ≠ 0 or of a
+  pointer's second byte. It neither supports nor contradicts the rule.
+
+**Decided: the ROM.** Between an emulator's reading and a recorded
+observation of a console, taken up by every emulator measured against
+consoles, the observation wins. In emulation mode the step from a
+`(d,x)` pointer's low byte to its high byte now stays in the page
+**whatever DL is**. With DL = 0 that is what it did already; the low
+byte's own address is unchanged (with DL ≠ 0, `D + d + X`, no wrap).
+Nothing else moved: `(d)`, `(d),y`, `[d]`, `d,x` and native mode are as
+they were, and the ROM says the rule is this mode's alone.
+
+**How the vectors are used now.** The 264 are named, file by file, in
+`DX_PAGE_WRAP_EXCEPTIONS` in `tests/w65c816.rs`, and none is skipped.
+Each runs twice: **as the vector has it**, where it must fail at exactly
+the pointer's high-byte cycle with exactly the address the rule gives;
+and **with that one read moved there**, where every other cycle, the
+registers and all of memory must still match the vector. A case the
+rule reaches that is not on the list fails the run, and so does a name
+on the list that the rule does not reach. Run on 9 December 2026 on the
+sixteen `(d,x)` files at `307c63f5`: **160 000 of 160 000, 264 of them
+held to the rule.** The rest of the suite was not run again: the change
+is one term that only the `(d,x)` mode reaches. A committed case,
+`cputest-full`'s own `lda ($F7,x)`, pins the rule in the gate, and the
+fourteenth fault above — the old rule put back — must fail it.
+
+**Run on the console the same day.** `cputest-full`, the same one byte
+changed, now prints `Success` at its last test, `$0649`, with **no test
+marked `Failed`** — all 1 610, the twelve included — in 32.8 million
+clocks (`gilyon_cputest_full_passes_on_the_console`, `#[ignore]`d,
+1 000 s). That is the ROM agreeing with a core built to its rule, which
+is what it can say; it is not a second witness.
+
+**What remains unverified.** No 65C816 or 5A22 has run this here. The
+rule rests on one person's observation of a console, recorded in a
+commit message and believed by three emulators; this repository has not
+seen a part do it. It is not known for a WDC W65C816S outside a SNES —
+the 5A22 contains the core, but a difference between dies is not ruled
+out. *This section ended, until 9 December 2026: "A real 65C816 or 5A22
+running that one instruction would settle it, and nothing here can. If
+the ROM is right, the change is in the pointer's `+1` in emulation mode
+with DL ≠ 0, for `(d,x)` alone, and those 264 vectors would then
+fail." The change made is the one it predicted; a console is still
+what would settle it.*
 
 ### Not verified at all
 
@@ -236,11 +318,11 @@ DL ≠ 0, for `(d,x)` alone, and those 264 vectors would then fail.
 
 | Test | Catches | Does not catch |
 |------|---------|----------------|
-| `the_committed_vectors_match_cycle_for_cycle` (gate) | a wrong address, byte, pin, register or cycle count in the 66 cases written here — at least one per addressing mode and per instruction with a shape of its own | anything in an instruction it has no case for: no ORA, AND, EOR or CMP, no eight-bit SBC, no sixteen-bit decimal ADC. The cases were written from the RTL's own rules, so they are a regression set and **not independent evidence** |
+| `the_committed_vectors_match_cycle_for_cycle` (gate) | a wrong address, byte, pin, register or cycle count in the 67 cases written here — at least one per addressing mode and per instruction with a shape of its own | anything in an instruction it has no case for: no ORA, AND, EOR or CMP, no eight-bit SBC, no sixteen-bit decimal ADC. The cases were written from the RTL's own rules, so they are a regression set and **not independent evidence** |
 | `the_committed_vectors_catch_each_deliberate_fault` (gate) | a committed case that stopped being able to fail | a fault not on the list |
 | `a_program_runs_from_reset_to_stp` (gate) | reset, interrupts, WAI, mode switches and a block move working together; an `x` reaching the bus | cycle-exact interrupt timing; anything the program does not do |
 | `stalling_the_bus_changes_no_cycle` (gate) | a cycle lost, repeated or changed by `rdy` or `ce` | a stall pattern that matters and is not one of the three |
-| the two `#[ignore]`d tests | everything in the first row, over five million independent cases | the two unreached rules above; interrupts |
+| the two `#[ignore]`d tests | everything in the first row, over five million independent cases; for the 264 listed `(d,x)` cases, a core that differs from the vector anywhere but the one read the rule moves, and a list gone stale | the two unreached rules above; interrupts; whether the `(d,x)` rule is the part's (above) |
 
 The exhaustive run is `#[ignore]`d because it needs 2.6 GB of vectors
 and minutes of simulation. To run it:
