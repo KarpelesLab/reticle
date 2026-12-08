@@ -1410,6 +1410,14 @@ module n64_rdp (
     wire [19:0] old_hi = {2'd0, z_old} + {1'd0, slack};
     reg         zf5, zn5, zi5, zx5;
     reg  [17:0] zw5;
+    // For the blender, the pixel's dz and memory's as exponents: the
+    // pixel's is the primitive's, or a triangle's from its depth
+    // coefficients, or 0 for one without; memory's the Z-buffer's when
+    // depth is compared and 15 when it is not. How far each is above the
+    // other moves A or B right when B is memory's coverage.
+    wire [3:0]  dz_bp  = om_zsrc ? pz_dz : p_z ? z_dzp : 4'd0;
+    wire [3:0]  dz_bm  = om_zcmp ? dz_old : 4'd15;
+    reg  [3:0]  sa5, sb5;
 
     // ---- the blender ---------------------------------------------------------------
     // Memory's colour and coverage, as a piece's read left them; black
@@ -1459,10 +1467,18 @@ module n64_rdp (
     wire [4:0]  b_b   = bs_b == 2'd0 ? ~b_a : bs_b == 2'd1 ? {m_cvg, 2'b00}
                       : bs_b == 2'd2 ? 5'd31 : 5'd0;
     wire        b_dv  = fin && !om_force;
-    // Against memory's coverage, A loses its low two bits and B has them.
-    wire        b_adj = !b_dv && bs_b == 2'd1;
-    wire [5:0]  f_a   = b_adj ? {1'b0, b_a[4:2], 2'b00} : {1'b0, b_a};
-    wire [5:0]  f_b   = b_dv ? {1'b0, b_b} + 6'd4 : b_adj ? {1'b0, b_b | 5'd3} + 6'd1 : {1'b0, b_b} + 6'd1;
+    // Against memory's coverage, A and B are first moved right by how far
+    // the pixel's dz and memory's are apart, then A loses its low two
+    // bits and B has them (angrylion-rdp-plus; this was the masking
+    // alone, and only when not dividing, docs/n64.md section 10). B
+    // counts one more, dividing or not.
+    wire        b_adj = bs_b == 2'd1;
+    wire [4:0]  a_sh  = b_a >> sa5;
+    wire [4:0]  b_sh  = b_b >> sb5;
+    wire [4:0]  a_u   = b_adj ? {a_sh[4:2], 2'b00} : b_a;
+    wire [4:0]  b_u   = b_adj ? b_sh | 5'd3 : b_b;
+    wire [5:0]  f_a   = {1'b0, a_u};
+    wire [5:0]  f_b   = {1'b0, b_u} + 6'd1;
     // Two channels to a multiplier, fourteen bits apart.
     wire [21:0] k_p   = {b_p[23:16], 6'd0, b_p[15:8]};
     wire [21:0] k_m   = {b_m[23:16], 6'd0, b_m[15:8]};
@@ -1496,7 +1512,7 @@ module n64_rdp (
     // multiple of four, so one of fifteen, and the quotient is a product
     // with its reciprocal — 2^17 over it, rounded up, which is exact for
     // every sum there can be.
-    wire [3:0]  b_k   = {1'b0, b_a[4:2]} + {1'b0, b_b[4:2]} + 4'd1;
+    wire [3:0]  b_k   = {1'b0, a_u[4:2]} + {1'b0, b_u[4:2]} + 4'd1;
     function [17:0] rcp15;
         input [3:0] k;
         begin
@@ -2008,6 +2024,8 @@ module n64_rdp (
             // dz's lower two bits are the ninth bits, its upper two the
             // word's lowest.
             zw5  <= {dz_px[1:0], z_enc(z_px), dz_px[3:2]};
+            sa5  <= dz_bp > dz_bm ? dz_bp - dz_bm : 4'd0;
+            sb5  <= dz_bm > dz_bp ? dz_bm - dz_bp : 4'd0;
         end
         z2b  <= z_now;
         z3b  <= z2b;

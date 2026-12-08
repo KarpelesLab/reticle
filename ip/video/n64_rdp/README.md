@@ -139,10 +139,14 @@ rectangles.
   colour or fog, A the combiner's alpha, fog's, SHADE's or nothing, B
   one less A, memory's coverage, all or nothing; the last pass blends
   when `force_blend` is set or an anti-aliased pixel's coverage does not
-  overflow memory's, and divides when it is not forced — by A and B
-  without their low two bits, and four, through an exact table of
-  fifteen reciprocals; against memory's coverage when it does not
-  divide, A loses its low two bits and B gains them; a pixel of full
+  overflow memory's, and divides when it is not forced — P × A + M ×
+  (B + 1), as forced, by A and B without their low two bits, and four,
+  through an exact table of fifteen reciprocals; against memory's
+  coverage, dividing or not, A and B are first moved right by how far
+  the pixel's dz exponent and memory's are apart (memory's 15 when
+  depth is not compared), then A loses its low two bits and B gains
+  them (both taken from angrylion-rdp-plus, `docs/n64.md` section 10;
+  this was M × (B + 4) dividing, and the masking alone); a pixel of full
   alpha with A and B the combiner's passes its colour through; and
   `color_on_cvg` keeps memory's colour where coverage does not
   overflow.

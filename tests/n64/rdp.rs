@@ -1930,11 +1930,7 @@ impl Rdp {
     /// of DzDx and DzDy's upper halves, rounded up to a power of two.
     fn depth(&mut self) -> (u32, u32) {
         if self.mode(2) {
-            let dz = u32::from(self.prim_dz);
-            return (
-                (u32::from(self.prim_z) << 3) & 0x3_FFFF,
-                31u32.saturating_sub(dz.leading_zeros()).min(15),
-            );
+            return ((u32::from(self.prim_z) << 3) & 0x3_FFFF, self.pixel_dz());
         }
         let px = self.px.expect("a pixel is in hand");
         let Some(a) = px.prim.z else {
@@ -1943,8 +1939,24 @@ impl Rdp {
         };
         let v = Rdp::corrected(&a, Rdp::attr_at(&a, px.prim.yh, &px.span, px.x), px.off);
         let z = (v >> 13).max(0) as u32 & 0x3_FFFF;
+        (z, self.pixel_dz())
+    }
+
+    /// The pixel's dz exponent as [`Rdp::depth`] gives it, for a pixel
+    /// whether or not depth is enabled: a primitive without depth
+    /// coefficients has a dz of one, exponent 0. The blender wants it
+    /// even without depth (see [`Rdp::blend_pass`]).
+    fn pixel_dz(&self) -> u32 {
+        if self.mode(2) {
+            return 31u32
+                .saturating_sub(u32::from(self.prim_dz).leading_zeros())
+                .min(15);
+        }
+        let Some(a) = self.px.and_then(|px| px.prim.z) else {
+            return 0;
+        };
         let dz = ((a.dx >> 16).unsigned_abs() + (a.dy >> 16).unsigned_abs()).clamp(1, 0x8000);
-        (z, dz.next_power_of_two().trailing_zeros())
+        dz.next_power_of_two().trailing_zeros()
     }
 
     // -- the blender ----------------------------------------------------------
@@ -1961,17 +1973,31 @@ impl Rdp {
     /// `test_rdpq_blender_memory` and `test_rdpq_fog` for two more
     /// settings.
     ///
-    /// **`[R]`, unwitnessed**: when B is memory's coverage, A loses its
-    /// low two bits and B gains them set, so that coverage counts in
-    /// quarters of the five bits.
+    /// **When B is memory's coverage** A loses its low two bits and B
+    /// gains them set, so that coverage counts in quarters of the five
+    /// bits; and both are first moved right by how far apart the pixel's
+    /// dz and memory's are, as exponents (`dz_shift`): A by how much the
+    /// pixel's is the larger, B by how much memory's is. Memory's dz is
+    /// the Z-buffer's when depth is compared and 15 when it is not; the
+    /// pixel's is [`Rdp::pixel_dz`]'s. So a surface meeting memory of a
+    /// very different slope weighs less against it. **Taken from the
+    /// second reading** (angrylion-rdp-plus, `docs/n64.md` section 10),
+    /// measured one pixel at a time: in no document read and on no
+    /// console's picture. The masking alone was this model's `[R]` and is
+    /// the second reading's rule at equal dz.
     ///
     /// **Dividing** — an edge blended without `force_blend` — is "(p·a +
-    /// m·b) / (a + b)" `[W: ibid.]`. As built `[R]`: M counts four more
-    /// in the sum and the divisor is A and B without their low two bits,
-    /// plus four, so that a coverage of c over a memory coverage of m
-    /// weighs 4c against 4(m + 1). **The quotient is `[chosen]`**: the
-    /// true one, truncated and held to 255. The part's divider is in no
-    /// document read and may round otherwise.
+    /// m·b) / (a + b)" `[W: ibid.]`. As built, from the second reading:
+    /// the sum is the forced one, P · A + M · (B + 1), and the divisor is
+    /// A and B without their low two bits, plus four — so that with B as
+    /// 1 − A the divide changes nothing, and with B as memory's coverage
+    /// it divides by exactly A + B + 1. (This model had M counting four
+    /// more, `[R]`, which overshot P · 1 − A blends by up to a seventh.)
+    /// **The quotient is `[chosen]`** where the divisor is above 32: the
+    /// true one, truncated and held to 255. Up to 32 it is the second
+    /// reading's, exactly; above it the second reading gives values that
+    /// are no quotient of these sums, which no divide reached with A as
+    /// coverage can be (coverage that does not overflow keeps it to 32).
     #[allow(clippy::too_many_arguments)]
     fn blend_pass(
         &mut self,
@@ -1981,6 +2007,7 @@ impl Rdp {
         alpha: u32,
         mem_cvg: u32,
         divide: bool,
+        dz_shift: (u32, u32),
     ) -> [u8; 3] {
         let om = self.other_modes;
         let sel = |shift: u32| (om >> (shift - 2 * cycle) & 3) as u32;
@@ -2004,21 +2031,19 @@ impl Rdp {
             2 => 31,
             _ => 0,
         };
+        if sel(18) == 1 {
+            a = (a >> dz_shift.0.min(31)) & !3;
+            b = (b >> dz_shift.1.min(31)) | 3;
+        }
         let mut out = [0u8; 3];
-        if divide {
-            let den = (a & !3) + (b & !3) + 4;
-            for ch in 0..3 {
-                let num = u32::from(p[ch]) * a + u32::from(m[ch]) * (b + 4);
-                out[ch] = (num / den).min(255) as u8;
-            }
-        } else {
-            if sel(18) == 1 {
-                a &= !3;
-                b |= 3;
-            }
-            for ch in 0..3 {
-                out[ch] = ((u32::from(p[ch]) * a + u32::from(m[ch]) * (b + 1)) >> 5) as u8;
-            }
+        let den = (a & !3) + (b & !3) + 4;
+        for ch in 0..3 {
+            let num = u32::from(p[ch]) * a + u32::from(m[ch]) * (b + 1);
+            out[ch] = if divide {
+                (num / den).min(255) as u8
+            } else {
+                (num >> 5) as u8
+            };
         }
         out
     }
@@ -2099,26 +2124,6 @@ impl Rdp {
         let y = span.y;
         let two = self.cycle_type() == 1;
         let aa = self.mode(3);
-        let (mut cvg, first, off) = Rdp::coverage(span, x);
-        if if aa { cvg == 0 } else { !first } {
-            return;
-        }
-        self.px = Some(Px {
-            prim: *prim,
-            span: *span,
-            x,
-            off: if first { (0, 0) } else { off },
-            tex: None,
-            next: None,
-        });
-        if self.mode(40) {
-            self.lacks("chroma key");
-        }
-        let om = self.other_modes;
-        let sel = |shift: u32| (om >> shift & 3) as u32;
-        let force = self.mode(14);
-        let last = u32::from(two);
-
         let addr = self.pixel_addr(x, y);
         let size = self.color_image.size;
         let (mem, mem_cvg) = if !self.mode(6) {
@@ -2142,6 +2147,26 @@ impl Rdp {
                 _ => ([host.rdram(addr); 3], 7),
             }
         };
+        let (mut cvg, first, off) = Rdp::coverage(span, x);
+        if if aa { cvg == 0 } else { !first } {
+            return;
+        }
+        self.px = Some(Px {
+            prim: *prim,
+            span: *span,
+            x,
+            off: if first { (0, 0) } else { off },
+            tex: None,
+            next: None,
+        });
+        if self.mode(40) {
+            self.lacks("chroma key");
+        }
+        let om = self.other_modes;
+        let sel = |shift: u32| (om >> shift & 3) as u32;
+        let force = self.mode(14);
+        let last = u32::from(two);
+
         // The combiner is not asked when nothing takes its output, so
         // that what it lacks is reported only when it mattered. Alpha
         // compare, coverage times alpha and 2-cycle mode's first pass
@@ -2166,6 +2191,7 @@ impl Rdp {
 
         let mut farther = true;
         let mut z_out = None;
+        let mut mem_dz = 15;
         if self.mode(4) || self.mode(5) {
             let (z, dz) = self.depth();
             let index = (y as u32)
@@ -2178,6 +2204,7 @@ impl Rdp {
                 let old_dz = u32::from(word & 3) << 2
                     | u32::from(self.ninth(z_addr)) << 1
                     | u32::from(self.ninth(z_addr + 1));
+                mem_dz = old_dz;
                 let slack = (1u32 << dz.max(old_dz)) << 3;
                 farther = z + slack >= old;
                 let nearer = z.saturating_sub(slack) <= old;
@@ -2237,9 +2264,11 @@ impl Rdp {
             self.lacks("alpha dither");
         }
 
+        let pix_dz = self.pixel_dz();
+        let dz_shift = (pix_dz.saturating_sub(mem_dz), mem_dz.saturating_sub(pix_dz));
         let mut input = [combined[0], combined[1], combined[2]];
         if two {
-            input = self.blend_pass(0, input, mem, alpha, mem_cvg, false);
+            input = self.blend_pass(0, input, mem, alpha, mem_cvg, false, dz_shift);
         }
         let colour = |s: u32, rdp: &Rdp| match s {
             0 => input,
@@ -2251,7 +2280,7 @@ impl Rdp {
         let mut rgb = if keep_memory {
             colour(m_sel, self)
         } else if blend && !full {
-            self.blend_pass(last, input, mem, alpha, mem_cvg, !force)
+            self.blend_pass(last, input, mem, alpha, mem_cvg, !force, dz_shift)
         } else {
             colour(p_sel, self)
         };

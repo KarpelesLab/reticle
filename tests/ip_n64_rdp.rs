@@ -543,7 +543,7 @@ fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
 #[test]
 fn the_rdp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 9 + 18 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 10 + 18 * CORPUS.0 as usize);
     let written: usize = cases.iter().map(|c| c.out.len()).sum();
     assert!(written > 5000, "the corpus draws: {written} words");
     let bursts = run_all(rdp_design(), cases);
@@ -1408,9 +1408,13 @@ fn a_broken_rdp_does_not_pass() {
             "wire        b_dv  = fin;",
         ),
         (
+            // This was `b_dv` without `fin`; since M counts one more
+            // dividing or not (docs/n64.md section 10) that changes only
+            // whether the quotient is taken, which the first pass's
+            // output never was, so the fault is now made there.
             "the first pass of two divides",
-            "wire        b_dv  = fin && !om_force;",
-            "wire        b_dv  = !om_force;",
+            "wire [23:0] b_in  = vb1 ? {num_r[12:5], num_g[12:5], num_b[12:5]} : rgb5;",
+            "wire [23:0] b_in  = vb1 ? (om_force ? {num_r[12:5], num_g[12:5], num_b[12:5]} : {quot(q_r), quot(q_g), quot(q_b)}) : rgb5;",
         ),
         (
             "a blend that is not forced does not divide",
@@ -1419,28 +1423,53 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "B counts no more than its five bits",
-            ": {1'b0, b_b} + 6'd1;",
-            ": {1'b0, b_b};",
+            "wire [5:0]  f_b   = {1'b0, b_u} + 6'd1;",
+            "wire [5:0]  f_b   = {1'b0, b_u};",
         ),
         (
-            "dividing, M counts one more and not four",
-            "b_dv ? {1'b0, b_b} + 6'd4",
-            "b_dv ? {1'b0, b_b} + 6'd1",
+            // Until 2026-12-09 the rule was the other way round, held by
+            // "dividing, M counts one more and not four"; angrylion-rdp-plus
+            // counts one (docs/n64.md section 10).
+            "dividing, M counts four more and not one",
+            "wire [5:0]  f_b   = {1'b0, b_u} + 6'd1;",
+            "wire [5:0]  f_b   = {1'b0, b_u} + (b_dv ? 6'd4 : 6'd1);",
         ),
         (
             "against memory's coverage A keeps its low two bits",
-            "wire [5:0]  f_a   = b_adj ? {1'b0, b_a[4:2], 2'b00} : {1'b0, b_a};",
-            "wire [5:0]  f_a   = {1'b0, b_a};",
+            "wire [4:0]  a_u   = b_adj ? {a_sh[4:2], 2'b00} : b_a;",
+            "wire [4:0]  a_u   = b_adj ? a_sh : b_a;",
         ),
         (
             "against memory's coverage B's low two bits are not set",
-            "b_adj ? {1'b0, b_b | 5'd3} + 6'd1",
-            "b_adj ? {1'b0, b_b} + 6'd1",
+            "wire [4:0]  b_u   = b_adj ? b_sh | 5'd3 : b_b;",
+            "wire [4:0]  b_u   = b_adj ? b_sh : b_b;",
         ),
         (
-            "A loses its low bits against memory's coverage when dividing too",
-            "wire        b_adj = !b_dv && bs_b == 2'd1;",
+            // The old rule, which "A loses its low bits against memory's
+            // coverage when dividing too" broke the other way.
+            "dividing, A and B against memory's coverage are as they are",
             "wire        b_adj = bs_b == 2'd1;",
+            "wire        b_adj = !b_dv && bs_b == 2'd1;",
+        ),
+        (
+            "A is not moved right by how far the pixel's dz is above memory's",
+            "wire [4:0]  a_sh  = b_a >> sa5;",
+            "wire [4:0]  a_sh  = b_a;",
+        ),
+        (
+            "B is not moved right by how far memory's dz is above the pixel's",
+            "wire [4:0]  b_sh  = b_b >> sb5;",
+            "wire [4:0]  b_sh  = b_b;",
+        ),
+        (
+            "memory's dz without a depth compare is nothing",
+            "wire [3:0]  dz_bm  = om_zcmp ? dz_old : 4'd15;",
+            "wire [3:0]  dz_bm  = om_zcmp ? dz_old : 4'd0;",
+        ),
+        (
+            "the divisor takes A and B before they are moved and masked",
+            "wire [3:0]  b_k   = {1'b0, a_u[4:2]} + {1'b0, b_u[4:2]} + 4'd1;",
+            "wire [3:0]  b_k   = {1'b0, b_a[4:2]} + {1'b0, b_b[4:2]} + 4'd1;",
         ),
         (
             "memory's coverage as B is not in quarters",
@@ -1469,8 +1498,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "the divisor lacks its four",
-            "{1'b0, b_a[4:2]} + {1'b0, b_b[4:2]} + 4'd1;",
-            "{1'b0, b_a[4:2]} + {1'b0, b_b[4:2]};",
+            "{1'b0, a_u[4:2]} + {1'b0, b_u[4:2]} + 4'd1;",
+            "{1'b0, a_u[4:2]} + {1'b0, b_u[4:2]};",
         ),
         (
             "one of the blender's reciprocals is one less",

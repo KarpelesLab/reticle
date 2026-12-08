@@ -745,9 +745,14 @@ fn an_edge_without_force_blend_divides() {
         (pixel(&mem, 2, 1), pixel(&mem, 3, 1))
     };
     // A is the coverage's 4 of 8 as five bits, 16; B is memory's 3, as
-    // 12, and M counts four more: (P · 16 + M · 16) / 32.
+    // 12 — but no depth is compared, so memory's dz is 15 and the
+    // rectangle's 0, and B is moved right by fifteen to its low two bits
+    // alone, 3; M counts one more: (P · 16 + M · 4) / 20. (This was
+    // (P · 16 + M · 16) / 32, 0x606020, with M counting four more and
+    // nothing moved; both rules are angrylion-rdp-plus's, docs/n64.md
+    // section 10.)
     let (half, whole) = edge(0x40_8000, 0x80_4040, 3);
-    assert_eq!(half >> 8, 0x60_6020);
+    assert_eq!(half >> 8, 0x4C_730C);
     // The coverages add: 4 and 3 are 7.
     assert_eq!(half & 0xFF, 7 << 5);
     // The pixel beside it is wholly covered: it overflows, and does not
@@ -780,8 +785,11 @@ fn an_edge_without_force_blend_divides() {
     assert_eq!(pixel(&mem, 3, 1), 0x4080_00E0);
 
     // Forced, with memory's coverage as B: an alpha of 0x88 is 17 of 32,
-    // which loses its low two bits, and a coverage of 3 counts as
-    // 4 · 3 + 3 and one more: sixteen of each.
+    // which loses its low two bits, 16; a coverage of 3 is 12, moved right
+    // by fifteen — no depth compared, memory's dz 15 and the rectangle's
+    // 0 — to nothing, which gains its low two bits and one more: 4. (This
+    // was sixteen of each, 0x606060, with nothing moved, which is still
+    // the rule where the two dz are equal; docs/n64.md section 10.)
     let (mut rdp, mut mem) = start(
         NO_DITHER | FULL_CVG | 1 << 6 | 1 << 14 | 1 << 22 | 1 << 18,
         ZERO,
@@ -793,7 +801,7 @@ fn an_edge_without_force_blend_divides() {
         &mut mem,
         &[op(0x3A) | 0x4040_4088, fill_rect(0, 0, 1, 1)],
     );
-    assert_eq!(pixel(&mem, 0, 0), 0x6060_60E0);
+    assert_eq!(pixel(&mem, 0, 0), 0x3030_30E0);
     assert!(rdp.unimplemented.is_empty(), "{:?}", rdp.unimplemented);
 }
 

@@ -18,6 +18,7 @@
 //! |------|---------------|
 //! | `the_fetch_script_names_the_commit_this_file_does` | the pin |
 //! | `a_rectangle_s_coordinate_starts_where_its_edge_is`, `a_clamp_s_top_is_the_corners_whole_texels`, `a_32_bit_tile_counts_its_line_in_each_half`, `each_tap_reads_its_own_copy_of_a_palette_entry` | the four rules the model took from this reading, each on a texture whose texels say where they are, model and witness equal |
+//! | `the_blender_moves_a_and_b_by_how_far_the_dz_are_apart` | the blender's rule taken from this reading: against memory's coverage, A and B moved by the dz apart, and dividing, M counting one more; a pixel a setting, model and witness equal |
 //! | `an_edge_that_leans_out_carries_texture_differently` | a disagreement left standing, pinned: a texture coordinate on a triangle whose major edge leans out |
 //! | `textures`, `blender`, `depth` | random scenes of each feature, both renderers, every pixel: the counts are printed per kind and their totals pinned (at the default four scenes a kind) |
 //! | `corpus` | the committed RTL corpus, each case cut at its first primitive that differs |
@@ -617,9 +618,11 @@ fn blend_scene(rng: &mut Rng, two: bool, kind: u64) -> Scene {
     for _ in 0..2 + rng.below(3) {
         let selects = rng.next() >> 20 & 0xFFFF;
         // Memory as an input wants image read: without it what the part
-        // reads is not described, and the model reads nothing.
-        let reads_memory = (0..4).any(|k| selects >> (14 - 2 * k) & 3 == 1)
-            || (0..2).any(|k| selects >> (2 - 2 * k) & 3 == 1);
+        // reads is not described, and the model reads nothing. Memory's
+        // colour is select 1 of P and M (the selects' bits 15-12 and
+        // 7-4), its coverage select 1 of B (3-0). (This looked at P and
+        // A until 2026-12-09, so M as memory sometimes went without.)
+        let reads_memory = [14, 12, 6, 4, 2, 0].iter().any(|&k| selects >> k & 3 == 1);
         let modes = op(0x2F)
             | u64::from(two) << 52
             | 3 << 38
@@ -900,7 +903,7 @@ fn blender() {
     }
     report(&tallies);
     if count() == 4 {
-        assert_eq!(totals(&tallies), (68, 106), "the pinned agreement moved");
+        assert_eq!(totals(&tallies), (85, 102), "the pinned agreement moved");
     }
 }
 
@@ -930,7 +933,7 @@ fn depth() {
     }
     report(&tallies);
     if count() == 4 {
-        assert_eq!(totals(&tallies), (150, 231), "the pinned agreement moved");
+        assert_eq!(totals(&tallies), (160, 231), "the pinned agreement moved");
     }
 }
 
@@ -1018,7 +1021,7 @@ fn corpus() {
             found.unwrap_or_else(|| "agree".into())
         );
     }
-    assert_eq!((agree, cases.len()), (19, 81), "the pinned agreement moved");
+    assert_eq!((agree, cases.len()), (20, 82), "the pinned agreement moved");
 }
 
 /// TMEM where every sixteen-bit texel says where it is: texel k is
@@ -1324,4 +1327,114 @@ fn a_clamp_s_top_is_the_corners_whole_texels() {
         println!("sl {sl} sh {sh}\n m {m:?}\n a {a:?}");
         assert_eq!(m, a, "corners {sl} and {sh}");
     }
+}
+
+/// The blender against memory's coverage, one pixel a setting: on a
+/// 32-bit image of sixteen by sixteen at [`TEXTURE`], whose memory starts
+/// green with a coverage of three (one in the right half), each line is
+/// first given a depth whose dz is two to the line's number; then each
+/// pixel of the left half is blended forced, under a full rectangle,
+/// and each of the right half dividing, under a triangle that covers
+/// part of it — at a primitive depth whose dz is two to the column's
+/// number, depth compared, with B memory's coverage.
+///
+/// The two readings agree on every pixel since 2026-12-09, when the
+/// model took the second reading's rule (`docs/n64.md` section 10): A
+/// and B are moved right by how far the pixel's dz is above memory's and
+/// memory's above the pixel's; and dividing, M counts one more and not
+/// four. On the model's rule before that, 255 of the 256 pixels differ
+/// (measured when this was written).
+///
+/// What it does not hold: which of the two is the console's, which no
+/// document read and no capture says.
+#[test]
+fn the_blender_moves_a_and_b_by_how_far_the_dz_are_apart() {
+    let Some(h) = harness() else { return };
+    let mut image = vec![0u8; 0x1000];
+    for p in 0..256 {
+        let cvg = if p % 16 < 8 { 3 } else { 1 };
+        image[4 * p..4 * p + 4].copy_from_slice(&[0, 0xFF, 0, cvg << 5]);
+    }
+    let selects: u64 = 1 << 6 | 1 << 4 | 1 << 2 | 1;
+    let mut list = vec![
+        op(0x3F) | 3 << 51 | 15 << 32 | u64::from(TEXTURE),
+        op(0x2D) | (16 << 2) << 12 | (16 << 2),
+        op(0x3E) | u64::from(ZBUF),
+        // PRIMITIVE's colour and alpha, both cycles.
+        op(0x3C)
+            | 15 << 52
+            | 31 << 47
+            | 7 << 44
+            | 7 << 41
+            | 15 << 37
+            | 31 << 32
+            | 15 << 28
+            | 15 << 24
+            | 7 << 21
+            | 7 << 18
+            | 3 << 15
+            | 7 << 12
+            | 3 << 9
+            | 3 << 6
+            | 7 << 3
+            | 3,
+    ];
+    for y in 0..16u64 {
+        // The line's depth and dz, memory's colour and coverage kept.
+        list.extend([
+            op(0x27),
+            op(0x2F) | 3 << 38 | 3 << 36 | 3 << 8 | 1 << 6 | 1 << 5 | 1 << 2,
+            op(0x3A) | 0x00FF_00FF,
+            op(0x2E) | 0x4000 << 16 | 1 << y,
+            op(0x36) | (16 << 2) << 44 | ((y + 1) << 2) << 32 | y << 2,
+            op(0x27),
+            op(0x2F)
+                | 3 << 38
+                | 3 << 36
+                | selects << 16
+                | 1 << 14
+                | 1 << 6
+                | 1 << 4
+                | 1 << 3
+                | 1 << 2,
+            op(0x3A) | 0xFF00_00BC,
+        ]);
+        // Forced, in front by a little.
+        for x in 0..8u64 {
+            list.push(op(0x2E) | 0x3FF0 << 16 | 1 << (2 * x));
+            list.push(op(0x36) | ((x + 1) << 2) << 44 | ((y + 1) << 2) << 32 | x << 12 | y << 2);
+        }
+        list.extend([
+            op(0x27),
+            op(0x2F) | 3 << 38 | 3 << 36 | selects << 16 | 1 << 6 | 1 << 4 | 1 << 3 | 1 << 2,
+        ]);
+        // Dividing, at memory's depth: part of the pixel covered.
+        for x in 8..16u64 {
+            list.push(op(0x2E) | 0x4000 << 16 | 1 << (2 * (x - 8) + 1));
+            let (fx, fy) = (x as f64, (y * 4) as i64);
+            let mut v = [(fx + 0.01, fy), (fx + 0.99, fy + 1), (fx + 0.01, fy + 2)];
+            list.extend(edges(&mut v, 0, 0).0);
+        }
+    }
+    list.push(op(0x29));
+    assert!(LIST + 8 * list.len() as u32 <= ZBUF, "the list fits");
+    let m = on_model(&list, Some(&image)).expect("the model has it all");
+    let a = on_witness(&h, &list, Some(&image), "dz");
+    let mut values = std::collections::BTreeSet::new();
+    for y in 0..16u32 {
+        let row = |img: &[u8]| -> Vec<String> {
+            (0..16u32)
+                .map(|x| {
+                    let at = (TEXTURE + 4 * (16 * y + x)) as usize;
+                    format!("{:02x}{:02x}", img[at], img[at + 1])
+                })
+                .collect()
+        };
+        let (mr, ar) = (row(&m), row(&a));
+        println!("dz 2^{y:2}: {}", ar.join(" "));
+        values.extend(ar.iter().cloned());
+        assert_eq!(mr, ar, "line {y}");
+    }
+    // Not one value throughout: the shifts were reached.
+    assert!(values.len() > 12, "{values:?}");
 }

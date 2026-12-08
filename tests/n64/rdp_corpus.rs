@@ -1596,6 +1596,138 @@ fn blend_print() -> Case {
     case
 }
 
+/// The blender against memory's coverage where memory's dz and the
+/// pixel's differ, which the generated lists reach only by chance: on a
+/// 32-bit image of sixteen by sixteen, an anti-aliased triangle written
+/// with its coverage wrapped, so that its slanted right edge leaves
+/// memory with coverage from one to seven; then a second whose left
+/// edge runs a quarter of a pixel to the right of that one, blending
+/// without `force_blend` — dividing — with B memory's coverage. No depth
+/// is compared, so memory's dz is 15 and the triangle's 0: B is moved
+/// right by fifteen, to its low two bits alone, and the divisor must be
+/// taken from it after that (angrylion-rdp-plus, `docs/n64.md` section
+/// 10). Below them, over a background of no coverage: a 2-cycle
+/// rectangle whose first pass, with B nothing, must not divide — since
+/// M counts one more dividing or not, B as one less A no longer shows
+/// it — and an anti-aliased triangle dividing white by white with B all
+/// of it and A one, whose quotient, 255 · 33 / 32, is held to 255.
+fn blend_dz_print() -> Case {
+    let modes = |b: u64| op(0x2F) | 3 << 38 | 3 << 36 | 1 << 6 | 1 << 3 | b;
+    let list = vec![
+        op(0x3F) | 3 << 51 | 15 << 32 | u64::from(IMAGE),
+        op(0x2D) | (16 << 2) << 12 | (16 << 2),
+        // PRIMITIVE's colour and alpha, both cycles.
+        op(0x3C)
+            | 15 << 52
+            | 31 << 47
+            | 7 << 44
+            | 7 << 41
+            | 15 << 37
+            | 31 << 32
+            | 15 << 28
+            | 15 << 24
+            | 7 << 21
+            | 7 << 18
+            | 3 << 15
+            | 7 << 12
+            | 3 << 9
+            | 3 << 6
+            | 7 << 3
+            | 3,
+        op(0x3A) | 0x30C0_60FF,
+        // Coverage wrapped, nothing blended: memory's coverage is the
+        // samples the edge covers.
+        modes(1 << 8),
+        op(0x08) | 1 << 55 | 32 << 32 | 32 << 16,
+        0x2_4CCC << 32,
+        0,
+        0x2_4CCC << 32 | 0xE666,
+        // P the combiner's, A its alpha (0x9C: 19), M memory, B memory's
+        // coverage; the right edge on the scissor's.
+        op(0x3A) | 0xE020_909C,
+        modes(1 << 22 | 1 << 20 | 1 << 18 | 1 << 16),
+        op(0x08) | 32 << 32 | 32 << 16,
+        0x2_8CCC << 32 | 0xE666,
+        0x10_0000 << 32,
+        0x2_8CCC << 32 | 0xE666,
+        // The lower half: a background of no coverage, wrapped.
+        op(0x27),
+        op(0x3A) | 0x8040_C0FF,
+        modes(1 << 8),
+        op(0x36) | (16 << 2) << 44 | (16 << 2) << 32 | (8 << 2),
+        // 2-cycle, not forced: the first pass, P the combiner's, A its
+        // alpha, M memory, B nothing, never divides; the second, which
+        // overflows and does not blend, passes it on.
+        op(0x27),
+        op(0x3C)
+            | 15 << 52
+            | 31 << 47
+            | 7 << 44
+            | 7 << 41
+            | 15 << 37
+            | 31 << 32
+            | 15 << 28
+            | 15 << 24
+            | 7 << 21
+            | 7 << 18
+            | 3 << 15
+            | 7 << 12
+            | 3 << 9,
+        op(0x3A) | 0xE020_909C,
+        modes(1 << 52 | 3 << 24 | 1 << 22 | 3 << 18),
+        op(0x36) | (16 << 2) << 44 | (12 << 2) << 32 | (8 << 2),
+        // Dividing with B all of it and A one: P and M white, so that
+        // the quotient, 255 · 33 / 32, is held to 255.
+        op(0x27),
+        op(0x3C)
+            | 15 << 52
+            | 31 << 47
+            | 7 << 44
+            | 7 << 41
+            | 15 << 37
+            | 31 << 32
+            | 15 << 28
+            | 15 << 24
+            | 7 << 21
+            | 7 << 18
+            | 3 << 15
+            | 7 << 12
+            | 3 << 9
+            | 3 << 6
+            | 7 << 3
+            | 3,
+        op(0x38) | 0xFFFF_FFFF,
+        op(0x39) | 0xFFFF_FFFF,
+        op(0x3A) | 0x0000_000F,
+        modes(2 << 30 | 2 << 28 | 3 << 22 | 3 << 20 | 2 << 18 | 2 << 16),
+        op(0x08) | 1 << 55 | 64 << 32 | 64 << 16 | 48,
+        0x3_4CCC << 32,
+        0,
+        0x3_4CCC << 32 | 0xE666,
+        op(0x29),
+    ];
+    let end = LIST + 8 * list.len() as u32;
+    let mut case = Case {
+        name: "blend_dz_print".to_owned(),
+        list,
+        accesses: vec![
+            Access {
+                write: true,
+                reg: 0,
+                value: LIST,
+            },
+            Access {
+                write: true,
+                reg: 1,
+                value: end,
+            },
+        ],
+        ..Case::default()
+    };
+    run_on_executor(&mut case);
+    case
+}
+
 /// Depth's and dither's small print, on a 16-bit image over a Z-buffer
 /// cleared to the farthest depth:
 ///
@@ -2149,6 +2281,7 @@ pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
         texture_print(),
         next_texel(),
         blend_print(),
+        blend_dz_print(),
         depth_print(),
         zbuffer_print(),
         slack_print(),
