@@ -95,7 +95,9 @@ enum Source {
 /// 7-series flow loads and what `tests/fpga_xray.rs` reads, including
 /// the Vivado reference bitstreams in `artix7/harness/` and, since
 /// 2026-10-23, every `artix7/tile_type_*.json` (40 MB), whose pip delays a
-/// timing-driven route weighs (`XrayDatabase::node_delays`).
+/// timing-driven route weighs (`XrayDatabase::node_delays`), and since
+/// 2026-12-09 the XC7A200T's fabric and FBG484 package (six files, 40 MB),
+/// which were at this commit all along and had only never been listed.
 pub(crate) const PRJXRAY: Database = Database {
     name: "prjxray-db",
     version: "0a0addedd73e7e4139d52a6d8db4258763e0f1f3",
@@ -1004,7 +1006,7 @@ mod tests {
             panic!("prjxray-db is fetched file by file")
         };
         let files = parse_manifest(manifest).expect("every line parses");
-        assert_eq!(files.len(), 415);
+        assert_eq!(files.len(), 421);
         let has = |p: &str| files.iter().any(|f| f.path == p);
         assert!(has("LICENSE"));
         assert!(has(PRJXRAY.probe));
@@ -1019,6 +1021,12 @@ mod tests {
         assert!(has("artix7/xc7a100tfgg484-1/package_pins.csv"));
         assert!(has("artix7/xc7a100tfgg484-1/part.json"));
         assert!(has("artix7/xc7a100t/tilegrid.json"));
+        // The XC7A200T in its FBG484 package, the larger die the FGG484
+        // XC7A100T's board takes: its fabric and its part.
+        assert!(has("artix7/xc7a200t/tilegrid.json"));
+        assert!(has("artix7/xc7a200t/tileconn.json"));
+        assert!(has("artix7/xc7a200tfbg484-1/package_pins.csv"));
+        assert!(has("artix7/xc7a200tfbg484-1/part.json"));
         // Every tile type's pips and their delays, for a timing-driven
         // route: 128 files.
         assert!(has("artix7/tile_type_INT_L.json"));

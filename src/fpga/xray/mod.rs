@@ -383,10 +383,11 @@ impl GridRegion {
 /// 48 million, set from the whole `xc7a50t` (44.3 million declared), and
 /// that refused the whole `xc7a100t`, which declares 77 million and is what a
 /// design filling that part has to load. 200 million is that with room for
-/// a die of twice the size, the `xc7a200t`, which **nothing here has
-/// loaded**: this database copy has no such part, so the figure for it is
-/// twice the 100T's and not a measurement. `docs/fpga-xray.md`, "The whole
-/// die, by default when the design needs it", has what the 100T costs.
+/// a die of twice the size, the `xc7a200t`. That was arithmetic when it was
+/// set, the database copy then fetched having no such part; on 9 December
+/// 2026 the whole `xc7a200t` was loaded under it: 171 million pips, 9.8 GiB
+/// at peak. `docs/fpga-xray.md`, "The whole die, by default when the design
+/// needs it", has what the 100T costs, and "The XC7A200T" the 200T.
 pub const DEFAULT_MAX_PIPS: usize = 200_000_000;
 
 /// The site kinds of a slice, which are the ones a design is given room in:

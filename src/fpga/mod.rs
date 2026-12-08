@@ -454,6 +454,7 @@ mod tests {
                 "xc7a35t-ftg256",
                 "xc7a100t-ftg256",
                 "xc7a100t-fgg484",
+                "xc7a200t-fbg484",
                 "xczu7ev-ffvc1156",
                 "gw2a-18-pg256",
                 "generic",

@@ -1,0 +1,11 @@
+# counter.v on an XC7A200T-FBG484, every pin in bank 16, which on this die
+# sits in the fifth clock-region row (IOB rows 200 to 249): a row the
+# XC7A100T does not have, so the frames and tiles this build writes are ones
+# no build for the smaller die ever wrote. The clock is on B17, an SRCC
+# ball. No board is implied.
+set_io -io_standard LVCMOS33 clk B17
+set_io -io_standard LVCMOS33 led[0] A13
+set_io -io_standard LVCMOS33 led[1] A14
+set_io -io_standard LVCMOS33 led[2] A18
+set_io -io_standard LVCMOS33 led[3] B21
+create_clock -name sys -period 10.0 clk
