@@ -2009,7 +2009,13 @@ fn zbuffer_print() -> Case {
 ///   0b0010, the ninth bits differing), one with a dz of 64 (0b0110),
 ///   then each compared, as a decal, with pixels a step deeper apiece —
 ///   one and eight — so that the slack memory's dz gives decides where
-///   along the row they stop being drawn;
+///   along the row they stop being drawn. At that depth, 0x1000, the
+///   format is coarse and memory's dz is widened (since 2026-12-09,
+///   `docs/n64.md` section 10), so the rows hold the widening; the same
+///   again at 0x7800, where the format is fine and nothing is widened,
+///   with a row a step nearer apiece too, holds the slack's edges, and a
+///   row at 0x7000, whose exponent is the fourth, where nothing is
+///   widened there either;
 /// * COMBINED's alpha as the colour's C in the second cycle: the
 ///   primitive's colour times its alpha, 0x80.
 fn slack_print() -> Case {
@@ -2021,7 +2027,7 @@ fn slack_print() -> Case {
         op(0x2D) | (16 << 2) << 12 | (16 << 2),
         op(0x2F) | 3 << 52,
         op(0x37) | 0xFFFC_FFFC,
-        op(0x36) | (15 << 2) << 44 | (3 << 2) << 32,
+        op(0x36) | (15 << 2) << 44 | (8 << 2) << 32,
         op(0x3F) | 2 << 51 | 15 << 32 | u64::from(IMAGE),
         op(0x3E) | u64::from(ZBUF),
         op(0x3C) | 3 << 6 | 3,
@@ -2032,15 +2038,30 @@ fn slack_print() -> Case {
         rect(0, 0, 16, 1),
         op(0x2E) | 0x1000 << 16 | 64,
         rect(0, 1, 16, 2),
+        op(0x2E) | 0x7800 << 16 | 4,
+        rect(0, 4, 16, 5),
+        rect(0, 6, 16, 7),
+        op(0x2E) | 0x7800 << 16 | 64,
+        rect(0, 5, 16, 6),
+        op(0x2E) | 0x7000 << 16 | 4,
+        rect(0, 7, 16, 8),
         // Compared as decals, not written, a pixel a step deeper each:
         // a decal is drawn while within the slack of memory's depth.
         op(0x27),
         op(0x3A) | 0x20F0_40FF,
         op(0x2F) | 3 << 38 | 3 << 36 | 3 << 10 | 1 << 4 | 1 << 2,
     ];
-    for (row, step) in [(0u64, 1u64), (1, 8)] {
+    for (row, at, step) in [
+        (0u64, 0x1000u64, 1i64),
+        (1, 0x1000, 8),
+        (4, 0x7800, 1),
+        (5, 0x7800, 8),
+        (6, 0x7800, -1),
+        (7, 0x7000, 1),
+    ] {
         for k in 0..16u64 {
-            list.push(op(0x2E) | (0x1000 + k * step) << 16);
+            let z = at.wrapping_add_signed(k as i64 * step);
+            list.push(op(0x2E) | z << 16);
             list.push(rect(k, row, k + 1, row + 1));
         }
     }

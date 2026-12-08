@@ -934,7 +934,7 @@ fn depth() {
     }
     report(&tallies);
     if count() == 4 {
-        assert_eq!(totals(&tallies), (160, 231), "the pinned agreement moved");
+        assert_eq!(totals(&tallies), (166, 231), "the pinned agreement moved");
     }
 }
 
@@ -1022,7 +1022,7 @@ fn corpus() {
             found.unwrap_or_else(|| "agree".into())
         );
     }
-    assert_eq!((agree, cases.len()), (22, 83), "the pinned agreement moved");
+    assert_eq!((agree, cases.len()), (23, 83), "the pinned agreement moved");
 }
 
 /// TMEM where every sixteen-bit texel says where it is: texel k is
@@ -1527,4 +1527,80 @@ fn alpha_compare_in_two_cycles_takes_the_next_pixel() {
     // Pinned: the two readings part in 2-cycle mode and agree in 1-cycle.
     // Building the rule moves the first three to nothing.
     assert_eq!(differ, [32, 2, 32, 0]);
+}
+
+/// The depth compare's slack where the stored depth is coarse, as a
+/// decal that is drawn only within it: each line is memory at one depth
+/// with a dz of two to the line's number (or, the other way round, the
+/// pixel's dz so), and each pixel along it is a power of two of steps in
+/// front of it or behind it. Model and witness draw the same pixels at
+/// every depth since 2026-12-09, when the model took the witness's rule:
+/// where the stored depth's exponent is one of the three lowest, memory's
+/// dz counts twice over and at least twice the format's step there
+/// (`docs/n64.md` section 10). Before it, at 0x2000, 0x4000 and 0x6000
+/// they differed; at 0x7000 and above they agreed.
+#[test]
+fn memory_s_dz_widens_where_the_depth_is_coarse() {
+    let Some(h) = harness() else { return };
+    for (memory_rows, at, behind) in [
+        (true, 0x2000u64, false),
+        (true, 0x4000, false),
+        (true, 0x6000, true),
+        (true, 0x7000, false),
+        (true, 0x7F00, true),
+        (false, 0x4000, false),
+    ] {
+        let mut list = preamble(3, None);
+        list.push(op(0x3E) | u64::from(ZBUF));
+        list.push(op(0x3C) | 3 << 6 | 3);
+        for y in 0..16u64 {
+            let (dm, dp) = if memory_rows { (y, 0) } else { (0, y) };
+            list.extend([
+                op(0x27),
+                op(0x2F) | 3 << 38 | 3 << 36 | 2 << 8 | 1 << 5 | 1 << 2,
+                op(0x3A) | 0x0000_FFFF,
+                op(0x2E) | at << 16 | 1 << dm,
+                op(0x36) | (16 << 2) << 44 | ((y + 1) << 2) << 32 | y << 2,
+                op(0x27),
+                op(0x2F) | 3 << 38 | 3 << 36 | 2 << 8 | 3 << 10 | 1 << 4 | 1 << 2,
+                op(0x3A) | 0xFF00_00FF,
+            ]);
+            for x in 0..16u64 {
+                let d = 1u64 << x;
+                let z = if behind {
+                    (at + d).min(0x7FFF)
+                } else {
+                    at.saturating_sub(d)
+                };
+                list.push(op(0x2E) | z << 16 | 1 << dp);
+                list.push(
+                    op(0x36) | ((x + 1) << 2) << 44 | ((y + 1) << 2) << 32 | x << 14 | y << 2,
+                );
+            }
+        }
+        list.push(op(0x29));
+        let m = on_model(&list, None).expect("the model has it");
+        let a = on_witness(&h, &list, None, "slack");
+        let drawn = |img: &[u8]| -> Vec<String> {
+            (0..16u32)
+                .map(|y| {
+                    (0..16u32)
+                        .map(|x| {
+                            if img[(IMAGE + 4 * (y * WIDTH + x)) as usize] == 0xFF {
+                                '#'
+                            } else {
+                                '.'
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let (dm, da) = (drawn(&m), drawn(&a));
+        println!("memory's dz {memory_rows} at {at:#x} behind {behind}: {da:?}");
+        assert_eq!(
+            dm, da,
+            "memory's dz {memory_rows} at {at:#x} behind {behind}"
+        );
+    }
 }

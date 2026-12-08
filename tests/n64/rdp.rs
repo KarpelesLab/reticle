@@ -2090,8 +2090,12 @@ impl Rdp {
     ///   interpenetrating surfaces pass in front where coverage
     ///   overflows and when nearer where it does not; transparent ones
     ///   pass in front; decals pass when within dz both ways. The
-    ///   farthest depth always loses. **Not built**: the part's widening
-    ///   of memory's dz where the format is coarse, and what an
+    ///   farthest depth always loses. Where the stored depth is coarse —
+    ///   its exponent one of the three lowest — memory's dz counts twice
+    ///   over and at least twice the format's step there: taken from the
+    ///   second reading, measured (`docs/n64.md` section 10); that the
+    ///   part widens a coarse stored dz was this model's `[R]`, how it
+    ///   does was in nothing read. **Not built**: what an
     ///   interpenetrating surface does to coverage.
     /// * **Blend enable** `[W]`: forced, or with anti-aliasing on an
     ///   edge — a pixel whose coverage added to memory's does not
@@ -2236,7 +2240,16 @@ impl Rdp {
                     | u32::from(self.ninth(z_addr)) << 1
                     | u32::from(self.ninth(z_addr + 1));
                 mem_dz = old_dz;
-                let slack = (1u32 << dz.max(old_dz)) << 3;
+                // Where the stored depth is coarse — its exponent one of
+                // the three lowest, a step of 16, 32 or 64 — memory's dz
+                // counts twice over, and at least twice that step.
+                let e = u32::from(word >> 13);
+                let wide = if e < 3 {
+                    (old_dz + 1).max(4 - e)
+                } else {
+                    old_dz
+                };
+                let slack = (1u32 << dz.max(wide)) << 3;
                 farther = z + slack >= old;
                 let nearer = z.saturating_sub(slack) <= old;
                 let (in_front, farthest) = (z < old, old == 0x3_FFFF);

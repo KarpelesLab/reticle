@@ -1711,23 +1711,43 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "the slack is the pixel's dz alone",
-            "wire [3:0]  dz_max = dz_px > dz_old ? dz_px : dz_old;",
-            "wire [3:0]  dz_max = dz_px;",
+            "wire [4:0]  dz_max = {1'b0, dz_px} > dz_wd ? {1'b0, dz_px} : dz_wd;",
+            "wire [4:0]  dz_max = {1'b0, dz_px};",
         ),
         (
             "the slack is not eight times the power",
-            "wire [18:0] slack  = 19'd8 << dz_max;",
-            "wire [18:0] slack  = 19'd1 << dz_max;",
+            "wire [19:0] slack  = 20'd8 << dz_max;",
+            "wire [19:0] slack  = 20'd1 << dz_max;",
+        ),
+        (
+            "memory's dz is as stored where the depth is coarse",
+            "wire [4:0]  dz_wd  = zm_e < 3'd3 ?",
+            "wire [4:0]  dz_wd  = 1'b0 ?",
+        ),
+        (
+            "coarse, memory's dz is not counted twice",
+            "wire [4:0]  dz_w1  = {1'b0, dz_old} + 5'd1;",
+            "wire [4:0]  dz_w1  = {1'b0, dz_old};",
+        ),
+        (
+            "coarse, memory's dz has no floor",
+            "wire [4:0]  dz_fl  = 5'd4 - {2'd0, zm_e};",
+            "wire [4:0]  dz_fl  = 5'd0;",
+        ),
+        (
+            "the fourth exponent is coarse too",
+            "wire [4:0]  dz_wd  = zm_e < 3'd3 ?",
+            "wire [4:0]  dz_wd  = zm_e < 3'd4 ?",
         ),
         (
             "farther is strict",
-            "zf5  <= z_lo >= {2'd0, z_old};",
-            "zf5  <= z_lo > {2'd0, z_old};",
+            "zf5  <= z_lo >= {3'd0, z_old};",
+            "zf5  <= z_lo > {3'd0, z_old};",
         ),
         (
             "nearer is strict",
-            "zn5  <= {2'd0, z_px} <= old_hi;",
-            "zn5  <= {2'd0, z_px} < old_hi;",
+            "zn5  <= {3'd0, z_px} <= old_hi;",
+            "zn5  <= {3'd0, z_px} < old_hi;",
         ),
         (
             "in front includes the same depth",

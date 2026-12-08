@@ -927,22 +927,27 @@ fn depth_is_compressed_compared_and_written() {
     // Without z_update the pixel is drawn and the depth is not.
     assert_eq!(scene(&[(0, 0x1000, 1, false)]), [(1, 0xFFFC)]);
     // A decal is drawn on what is at its own depth to within dz, and
-    // not on the empty buffer or on something 0x80 away; with a dz of
-    // 0x20, which is 0x100 of depth, it is.
+    // not on the empty buffer. 0x1000 is stored where the format is
+    // coarse, so memory's dz is widened to at least twice its step, 0x80
+    // of depth (docs/n64.md section 10): 0x80 away is drawn — this said
+    // it was not, before the widening — and 0x100 away is not; with a
+    // dz of 0x20, which is 0x100 of depth, it is.
     assert_eq!(
         scene(&[
             (3, 0x1000, 1, true),
             (0, 0x1000, 1, true),
             (3, 0x1000, 1, false),
             (3, 0x1010, 1, false),
-            (3, 0x1010, 0x20, false),
+            (3, 0x1020, 1, false),
+            (3, 0x1020, 0x20, false),
         ]),
         [
             (0, 0xFFFC),
             (2, 0x0800),
             (3, 0x0800),
-            (3, 0x0800),
-            (5, 0x0800)
+            (4, 0x0800),
+            (4, 0x0800),
+            (6, 0x0800)
         ]
     );
     // Transparent: in front only, equal is not.

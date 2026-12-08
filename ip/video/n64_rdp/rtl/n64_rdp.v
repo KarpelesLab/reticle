@@ -1405,11 +1405,18 @@ module n64_rdp (
     wire [17:0] zm_w   = zr[s4[3:0]];
     wire [17:0] z_old  = z_dec(zm_w[15:2]);
     wire [3:0]  dz_old = {zm_w[1:0], zm_w[17:16]};
-    wire [3:0]  dz_max = dz_px > dz_old ? dz_px : dz_old;
+    // Where the stored depth is coarse, its exponent one of the three
+    // lowest, memory's dz counts twice over and at least twice the
+    // format's step there (angrylion-rdp-plus; docs/n64.md section 10).
+    wire [2:0]  zm_e   = zm_w[15:13];
+    wire [4:0]  dz_w1  = {1'b0, dz_old} + 5'd1;
+    wire [4:0]  dz_fl  = 5'd4 - {2'd0, zm_e};
+    wire [4:0]  dz_wd  = zm_e < 3'd3 ? (dz_w1 > dz_fl ? dz_w1 : dz_fl) : {1'b0, dz_old};
+    wire [4:0]  dz_max = {1'b0, dz_px} > dz_wd ? {1'b0, dz_px} : dz_wd;
     // The slack is the larger dz's power of two, eight times over: u15.3.
-    wire [18:0] slack  = 19'd8 << dz_max;
-    wire [19:0] z_lo   = {2'd0, z_px} + {1'd0, slack};
-    wire [19:0] old_hi = {2'd0, z_old} + {1'd0, slack};
+    wire [19:0] slack  = 20'd8 << dz_max;
+    wire [20:0] z_lo   = {3'd0, z_px} + {1'd0, slack};
+    wire [20:0] old_hi = {3'd0, z_old} + {1'd0, slack};
     reg         zf5, zn5, zi5, zx5;
     reg  [17:0] zw5;
     // For the blender, the pixel's dz and memory's as exponents: the
@@ -2050,8 +2057,8 @@ module n64_rdp (
             i5   <= s4[3:0];
             // Farther (not in front by more than the slack), nearer
             // (not behind by more), in front, and memory the farthest.
-            zf5  <= z_lo >= {2'd0, z_old};
-            zn5  <= {2'd0, z_px} <= old_hi;
+            zf5  <= z_lo >= {3'd0, z_old};
+            zn5  <= {3'd0, z_px} <= old_hi;
             zi5  <= z_px < z_old;
             zx5  <= z_old == 18'h3FFFF;
             // dz's lower two bits are the ninth bits, its upper two the
