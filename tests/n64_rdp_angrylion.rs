@@ -19,7 +19,7 @@
 //! | `the_fetch_script_names_the_commit_this_file_does` | the pin |
 //! | `a_rectangle_s_coordinate_starts_where_its_edge_is`, `a_clamp_s_top_is_the_corners_whole_texels`, `a_32_bit_tile_counts_its_line_in_each_half`, `each_tap_reads_its_own_copy_of_a_palette_entry` | the four rules the model took from this reading, each on a texture whose texels say where they are, model and witness equal |
 //! | `the_blender_moves_a_and_b_by_how_far_the_dz_are_apart` | the blender's rule taken from this reading: against memory's coverage, A and B moved by the dz apart, and dividing, M counting one more; a pixel a setting, model and witness equal |
-//! | `alpha_compare_in_two_cycles_takes_the_next_pixel` | a disagreement decided and not built, pinned: 2-cycle alpha compare takes the next pixel's first-cycle alpha, as the wiki says and the witness does |
+//! | `alpha_compare_in_two_cycles_takes_the_next_pixel` | the rule taken from the wiki and this reading: 2-cycle alpha compare takes the next pixel's first-cycle alpha after the fixup with its coverage, one past the span at a line's end; eleven settings, model and witness equal |
 //! | `an_edge_that_leans_out_carries_texture_differently` | a disagreement left standing, pinned: a texture coordinate on a triangle whose major edge leans out |
 //! | `textures`, `blender`, `depth` | random scenes of each feature, both renderers, every pixel: the counts are printed per kind and their totals pinned (at the default four scenes a kind) |
 //! | `corpus` | the committed RTL corpus, each case cut at its first primitive that differs |
@@ -904,7 +904,7 @@ fn blender() {
     }
     report(&tallies);
     if count() == 4 {
-        assert_eq!(totals(&tallies), (95, 102), "the pinned agreement moved");
+        assert_eq!(totals(&tallies), (101, 102), "the pinned agreement moved");
     }
 }
 
@@ -1022,7 +1022,7 @@ fn corpus() {
             found.unwrap_or_else(|| "agree".into())
         );
     }
-    assert_eq!((agree, cases.len()), (24, 84), "the pinned agreement moved");
+    assert_eq!((agree, cases.len()), (26, 86), "the pinned agreement moved");
 }
 
 /// TMEM where every sixteen-bit texel says where it is: texel k is
@@ -1440,93 +1440,185 @@ fn the_blender_moves_a_and_b_by_how_far_the_dz_are_apart() {
     assert!(values.len() > 12, "{values:?}");
 }
 
-/// Alpha compare in 2-cycle mode, a disagreement left standing, pinned:
-/// "Alpha compare uses the output of the first combiner cycle of the next
-/// pixel as the value to compare to the threshold" `[W: Commands, Set
-/// Other Modes, Hazards]`, and the witness does just that — the next in
-/// the walker's order, to the right with the major edge on the left and
-/// to the left with it on the right, after the alpha fixup with that
-/// pixel's coverage. The model compares the pixel's own last cycle, and
-/// so does the RTL; this is decided and not built (`docs/n64.md` section
-/// 10).
+/// A setting of `alpha_compare_in_two_cycles_takes_the_next_pixel`: its
+/// name, 2-cycle mode, the fixup's bits, each cycle's alpha selects, the
+/// primitives, the scissor's right and whether a texture is loaded.
+type CompareSetting = (
+    &'static str,
+    u64,
+    u64,
+    [u64; 4],
+    [u64; 4],
+    Vec<u64>,
+    u64,
+    bool,
+);
+
+/// Alpha compare in 2-cycle mode: "Alpha compare uses the output of the
+/// first combiner cycle of the next pixel as the value to compare to the
+/// threshold" `[W: Commands, Set Other Modes, Hazards]`, and the witness
+/// does just that — the next in the walker's order, to the right with
+/// the major edge on the left and to the left with it on the right,
+/// after the alpha fixup with that pixel's own coverage; at a line's
+/// last pixel in that order, the pixel one past the span, which has
+/// none. Model and witness draw the same pixels in every setting since
+/// 2026-12-09, when the model took the rule (`docs/n64.md` section 10).
+/// **Before it**, when the model compared the pixel's own last cycle,
+/// the first three settings differed in 32, 2 and 32 pixels and the
+/// fourth, 1-cycle mode, in none: this test pinned that.
 ///
-/// Two triangles a setting, the first cycle's alpha SHADE's, rising 16 a
-/// pixel to the right, the second cycle's ENVIRONMENT's, 0xC0; the
-/// threshold 0x80. Per setting (plain, `alpha_cvg_select`,
-/// `cvg_x_alpha`, then 1-cycle mode with SHADE's alpha in both cycles):
-/// how many pixels one reading draws and the other does not. 1-cycle
-/// mode, which has no next pixel to take, agrees.
+/// Each setting is a list of its own over four lines of a 32-bit image:
+/// two triangles, the major edge on the left and then on the right,
+/// the first cycle's alpha SHADE's rising 16 a pixel to the right, the
+/// second cycle's ENVIRONMENT's, 0xC0; the threshold 0x80. Settings:
+/// plain, `alpha_cvg_select`, `cvg_x_alpha`, both, 1-cycle mode with
+/// SHADE's alpha in both cycles; the first cycle SHADE's alpha plus
+/// ENVIRONMENT's, which runs past 255 into the nine bits' clamp to 255
+/// and then to 0; the same triangles under a scissor that ends their
+/// lines early, so that the pixel one past is past the scissor; and the
+/// first cycle TEX0's alpha, random IA16 texels, on a rectangle and on
+/// two triangles, so that it is the next pixel's texel that is read.
+/// What it would not catch: a rule for pixels the walker does not reach
+/// at all, or one that only a depth or memory's coverage would show.
 #[test]
 fn alpha_compare_in_two_cycles_takes_the_next_pixel() {
     let Some(h) = harness() else { return };
-    let combine = |ad1: u64| {
+    // Alpha's (A, B, C, D) in each cycle; the colour is PRIMITIVE's.
+    let combine = |a0: [u64; 4], a1: [u64; 4]| {
         op(0x3C)
             | 15 << 52
             | 31 << 47
-            | 7 << 44
-            | 7 << 41
+            | a0[0] << 44
+            | a0[2] << 41
             | 15 << 37
             | 31 << 32
             | 15 << 28
             | 15 << 24
-            | 7 << 21
-            | 7 << 18
+            | a1[0] << 21
+            | a1[2] << 18
             | 3 << 15
-            | 7 << 12
-            | 4 << 9
-            | if ad1 == 4 { 3 << 6 } else { 0 }
-            | 7 << 3
-            | ad1
+            | a0[1] << 12
+            | a0[3] << 9
+            | 3 << 6
+            | a1[1] << 3
+            | a1[3]
     };
-    let shaded = |v: [(f64, i64); 3]| {
+    const SHADE: [u64; 4] = [7, 7, 7, 4];
+    const ENV: [u64; 4] = [7, 7, 7, 5];
+    const SHADE_ENV: [u64; 4] = [4, 7, 6, 5];
+    const TEX0: [u64; 4] = [7, 7, 7, 1];
+    // attrs: 4 shade, 2 texture; S one texel a pixel, T one a line.
+    let triangle = |v: [(f64, i64); 3], attrs: u64| {
         let mut v = v;
-        let (mut words, at) = edges(&mut v, 4, 0);
-        words.extend(plane_words(
-            &[
-                (200.0, 0.0, 0.0),
-                (100.0, 0.0, 0.0),
-                (50.0, 0.0, 0.0),
-                (4.0, 16.0, 0.0),
-            ],
-            at,
-        ));
+        let (mut words, at) = edges(&mut v, attrs, 0);
+        if attrs & 4 != 0 {
+            words.extend(plane_words(
+                &[
+                    (200.0, 0.0, 0.0),
+                    (100.0, 0.0, 0.0),
+                    (50.0, 0.0, 0.0),
+                    (4.0, 16.0, 0.0),
+                ],
+                at,
+            ));
+        }
+        if attrs & 2 != 0 {
+            words.extend(plane_words(
+                &[(0.0, 32.0, 0.0), (0.0, 0.0, 32.0), (0.0, 0.0, 0.0)],
+                at,
+            ));
+        }
         words
     };
-    let mut list = preamble(3, None);
-    list.extend([
-        op(0x3A) | 0xAABB_CC40,
-        op(0x3B) | 0x1122_33C0,
-        op(0x39) | 0x0000_0080,
-    ]);
-    let settings: [(u64, u64, u64); 4] = [(1, 0, 0), (1, 1, 0), (1, 0, 1), (0, 0, 0)];
-    for (k, &(two, acs, cxa)) in settings.iter().enumerate() {
-        list.extend([
-            op(0x27),
-            combine(if two == 1 { 5 } else { 4 }),
-            op(0x2F) | two << 52 | 3 << 38 | 3 << 36 | 2 << 8 | acs << 13 | cxa << 12 | 1,
-        ]);
-        let y0 = (k as i64) * 16;
-        list.extend(shaded([(0.0, y0), (31.9, y0 + 4), (0.0, y0 + 8)]));
-        list.extend(shaded([(31.9, y0 + 8), (0.0, y0 + 12), (31.9, y0 + 16)]));
-    }
-    list.push(op(0x29));
-    let m = on_model(&list, None).expect("the model has it");
-    let a = on_witness(&h, &list, None, "alpha compare");
+    let pair = |attrs: u64| {
+        let mut w = triangle([(0.0, 0), (31.9, 4), (0.0, 8)], attrs);
+        w.extend(triangle([(31.9, 8), (0.0, 12), (31.9, 16)], attrs));
+        w
+    };
+    // (name, 2-cycle, other modes' fixup bits, first cycle, last cycle,
+    // the primitives, a scissor's right in pixels, textured).
+    let (acs, cxa) = (1u64 << 13, 1u64 << 12);
+    let settings: Vec<CompareSetting> = vec![
+        ("plain", 1, 0, SHADE, ENV, pair(4), 32, false),
+        ("alpha_cvg_select", 1, acs, SHADE, ENV, pair(4), 32, false),
+        ("cvg_x_alpha", 1, cxa, SHADE, ENV, pair(4), 32, false),
+        ("both", 1, acs | cxa, SHADE, ENV, pair(4), 32, false),
+        ("1-cycle", 0, 0, SHADE, SHADE, pair(4), 32, false),
+        ("past 255", 1, 0, SHADE_ENV, ENV, pair(4), 32, false),
+        ("scissored", 1, 0, SHADE, ENV, pair(4), 20, false),
+        (
+            "scissored, cvg_x_alpha",
+            1,
+            cxa,
+            SHADE,
+            ENV,
+            pair(4),
+            20,
+            false,
+        ),
+        (
+            "TEX0 on a rectangle",
+            1,
+            0,
+            TEX0,
+            ENV,
+            vec![
+                op(0x24) | (32 << 2) << 44 | (4 << 2) << 32,
+                0x400 << 16 | 0x400,
+            ],
+            32,
+            true,
+        ),
+        ("TEX0 on triangles", 1, 0, TEX0, ENV, pair(2), 32, true),
+        (
+            "TEX0 on triangles, cvg_x_alpha",
+            1,
+            cxa,
+            TEX0,
+            ENV,
+            pair(2),
+            32,
+            true,
+        ),
+    ];
+    let mut rng = Rng(0x00A1_FAC0);
+    let texture = texture_bytes(&mut rng);
     let mut differ = Vec::new();
-    for k in 0..4 {
-        let mut n = 0;
-        for y in 4 * k..4 * k + 4 {
+    for (name, two, fixup, a0, a1, prims, right, textured) in settings {
+        let mut list = preamble(3, None);
+        list.push(op(0x2D) | (right << 2) << 12 | u64::from(HEIGHT << 2));
+        if textured {
+            list.extend(load_all());
+            // IA16, a line of 32 texels, masked to 32 both ways.
+            list.push(op(0x35) | 3 << 53 | 2 << 51 | 8 << 41 | 5 << 14 | 5 << 4);
+        }
+        list.extend([
+            op(0x3A) | 0xAABB_CC40,
+            op(0x3B) | 0x1122_33C0,
+            op(0x39) | 0x0000_0080,
+            combine(a0, a1),
+            op(0x2F) | two << 52 | 1 << 43 | 1 << 42 | 3 << 38 | 3 << 36 | 2 << 8 | fixup | 1,
+        ]);
+        list.extend(prims);
+        list.push(op(0x29));
+        let m = on_model(&list, Some(&texture)).expect("the model has it");
+        let a = on_witness(&h, &list, Some(&texture), "alpha compare");
+        let (mut n, mut drawn) = (0, 0);
+        for y in 0..4 {
             for x in 0..WIDTH {
                 let at = (IMAGE + 4 * (y * WIDTH + x)) as usize;
                 n += u32::from((m[at + 3] != 0) != (a[at + 3] != 0));
+                drawn += u32::from(a[at + 3] != 0);
             }
         }
-        differ.push(n);
+        println!("{name:32} drawn by the witness {drawn:3}, by one reading and not the other {n}");
+        let image =
+            |img: &[u8]| img[IMAGE as usize..(IMAGE + 4 * WIDTH * HEIGHT) as usize].to_vec();
+        differ.push(n + u32::from(image(&m) != image(&a)));
+        // The compare took something away and left something.
+        assert!(drawn > 0 && drawn < 4 * right as u32 - 4, "{name}: {drawn}");
     }
-    println!("pixels drawn by one reading and not the other: {differ:?}");
-    // Pinned: the two readings part in 2-cycle mode and agree in 1-cycle.
-    // Building the rule moves the first three to nothing.
-    assert_eq!(differ, [32, 2, 32, 0]);
+    assert!(differ.iter().all(|&n| n == 0), "{differ:?}");
 }
 
 /// The depth compare's slack where the stored depth is coarse, as a

@@ -543,7 +543,7 @@ fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
 #[test]
 fn the_rdp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 12 + 18 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 14 + 18 * CORPUS.0 as usize);
     let written: usize = cases.iter().map(|c| c.out.len()).sum();
     assert!(written > 5000, "the corpus draws: {written} words");
     let bursts = run_all(rdp_design(), cases);
@@ -678,7 +678,7 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "alpha compare is ignored",
-            "wire        draws    = !(om_ac && !om_ad && al5 < blend[7:0]);",
+            "wire        draws    = !(om_ac && !om_ad && !two && al5 < blend[7:0]);",
             "wire        draws    = 1'b1;",
         ),
         (
@@ -893,13 +893,13 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "shade starts at the line's first pixel as if the edge were there",
-            "{3'b000, lx} - {mx[27], mx[27:16]};",
+            "{3'b000, lx} - {12'd0, fgl} - {mx[27], mx[27:16]};",
             "13'd0;",
         ),
         (
             "shade does not step along the line",
-            ".step  (v1_step),",
-            ".step  (1'b0),",
+            "                .step  (v1_step),",
+            "                .step  (1'b0),",
         ),
         (
             "shade is not corrected across to the first covered sample",
@@ -1934,6 +1934,91 @@ fn a_broken_rdp_does_not_pass() {
             "a line on the right starts from what its own first pixel read",
             "pm5 <= !px_ln ? mem_q : carry;",
             "pm5 <= !px_ln ? mem_q : lxm;",
+        ),
+        (
+            "2-cycle alpha compare is not made",
+            "wire        b_put = b_q[27] && (!acn || acok[b_i]);",
+            "wire        b_put = b_q[27];",
+        ),
+        (
+            "2-cycle alpha compare is the pixel's own",
+            "wire        draws    = !(om_ac && !om_ad && !two && al5 < blend[7:0]);",
+            "wire        draws    = !(om_ac && !om_ad && al5 < blend[7:0]);",
+        ),
+        (
+            "the next pixel's alpha is not fixed up",
+            "wire [7:0]  a1_n  = !om_acs ? a1_c",
+            "wire [7:0]  a1_n  = 1'b1 ? a1_c",
+        ),
+        (
+            "the next pixel's alpha is fixed up with full coverage",
+            "wire [3:0]  a1_v  = s2b[8:5];",
+            "wire [3:0]  a1_v  = 4'd8;",
+        ),
+        (
+            "on the left the verdict is the pixel's own",
+            "wire [3:0]  ac_i  = bg_p ? s2b[3:0] - 4'd1 : s2b[3:0];",
+            "wire [3:0]  ac_i  = s2b[3:0];",
+        ),
+        (
+            "on the right the verdict is the pixel's own",
+            "acok[ac_i] <= bg_p ? a1_ok : a1_prev;",
+            "acok[ac_i] <= a1_ok;",
+        ),
+        (
+            "on the left a piece has no ghost after it",
+            "gcnt  <= c_n + {4'd0, acn && (e_lm || piece0)};",
+            "gcnt  <= c_n + {4'd0, acn && !e_lm && piece0};",
+        ),
+        (
+            "on the right a line has no ghost before it",
+            "wire       fgl = acn && !e_lm;",
+            "wire       fgl = 1'b0;",
+        ),
+        (
+            "the ghost before a line takes the line's first attributes",
+            "{3'b000, lx} - {12'd0, fgl} - {mx[27], mx[27:16]};",
+            "{3'b000, lx} - {mx[27], mx[27:16]};",
+        ),
+        (
+            "a ghost after a piece moves shade and depth on",
+            "assign v1_step = v1 && !(gh1 && bg_p);",
+            "assign v1_step = v1;",
+        ),
+        (
+            "a ghost after a piece moves the texture on",
+            ": (bg_p && gcnt == 5'd1) ? 1'b0",
+            ": 1'b0 ? 1'b0",
+        ),
+        (
+            "with TEX1 the next pixel's, the last before a ghost moves the texture on",
+            "gcnt != (bg_p ? 5'd2 : 5'd1);",
+            "gcnt != 5'd1;",
+        ),
+        (
+            "a ghost moves X on",
+            "if (g_v && !(g_gh && bg_p))\n                xq <= xq + 10'd1;",
+            "if (g_v)\n                xq <= xq + 10'd1;",
+        ),
+        (
+            "a ghost is written",
+            "if (c_we || (vn && !gh_f))",
+            "if (c_we || vn)",
+        ),
+        (
+            "a ghost's depth is written",
+            "if (vn && !gh_f)\n            zo[i_f] <= zw_f;",
+            "if (vn)\n            zo[i_f] <= zw_f;",
+        ),
+        (
+            "a ghost's memory is carried",
+            "if (s4[17]) begin\n            end else if (e_lm) begin",
+            "if (1'b0) begin\n            end else if (e_lm) begin",
+        ),
+        (
+            "a pixel with no sample inside is taken at its last",
+            "h1[6] ? 3'd6 : h1[7] ? 3'd7 : 3'd0;",
+            "h1[6] ? 3'd6 : 3'd7;",
         ),
         (
             "an entry of the Bayer matrix is a bit out",

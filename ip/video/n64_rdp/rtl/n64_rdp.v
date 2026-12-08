@@ -770,6 +770,17 @@ module n64_rdp (
 
     // ---- a line: its bounds, its address, its words ----------------------------
     reg [9:0]  lx, rx;
+    // 2-cycle mode's alpha compare takes the first cycle's alpha of the
+    // next pixel in the walker's order `[W: Commands, Set Other Modes,
+    // Hazards]`, after the alpha fixup with that pixel's coverage, and at
+    // a line's end the pixel one past the span (angrylion-rdp-plus,
+    // docs/n64.md section 10). So a pixel that is not drawn goes down the
+    // pipeline as a ghost: with the major edge on the left after each
+    // piece, the next piece's first pixel or the one past the line; on
+    // the right before the line, the one past its walker's end — `fgl`.
+    // A ghost writes nothing, and one after a piece moves nothing on.
+    wire       acn = om_cyc == 2'd1 && om_ac && !om_ad;
+    wire       fgl = acn && !e_lm;
     reg [20:0] yw;
     reg [22:0] wa;
     reg [11:0] nleft, j;
@@ -1090,7 +1101,7 @@ module n64_rdp (
         .dy    (z_dy),
         .v_we  (state == S_ATTR && an == 4'd8),
         .v_d   (a_v),
-        .step  (v1),
+        .step  (v1_step),
         .off_x (off_x),
         .off_y (off_y),
         .z     (z_now),
@@ -1174,7 +1185,7 @@ module n64_rdp (
     wire signed [9:0]  f_dxh  = a_dx[31:22];
     // TEX1 is the first texture of the pixel before when the major edge
     // is on the right: the texture's attributes then start a pixel back.
-    wire signed [12:0] f_nx0  = {3'b000, lx} - {mx[27], mx[27:16]};
+    wire signed [12:0] f_nx0  = {3'b000, lx} - {12'd0, fgl} - {mx[27], mx[27:16]};
     wire signed [12:0] f_nx   = f_nx0 - {12'd0, lb && an[2] && an[1:0] != 2'd3};
     wire signed [30:0] p_xl   = f_dxl * f_nx;
     wire signed [22:0] p_xh   = f_dxh * f_nx;
@@ -1218,6 +1229,11 @@ module n64_rdp (
     // twice, two clocks apart, so pixels come three clocks apart.
     reg  [4:0]  gcnt;
     reg  [3:0]  gi;
+    // The piece's ghost: after its end (`bg_p`) or before its start
+    // (`fg_p`); the pixels launched into the pipeline so far; whether the
+    // one launching is the ghost; and the ghost at stage 1.
+    reg         bg_p, fg_p, gh1;
+    reg  [4:0]  gk;
     reg  [1:0]  fs, hold;
     reg         grp, pro, piece0;
     wire        two   = om_cyc == 2'd1;
@@ -1261,10 +1277,16 @@ module n64_rdp (
     wire        g_t1     = !pro && (has2 ? (la ? !grp : grp) : !need_0);
     wire        g_last   = pro || !has2 || grp;
     wire        g_lau    = !pro && g_last;
-    wire        g_step   = pro ? (lb || !need_1) : !la ? g_last : has2 ? !grp : gcnt != 5'd1;
+    // A piece's ghost after its end moves nothing on, nor does the last
+    // pixel before it where that would fetch past it: the next piece
+    // begins where this one's pixels end.
+    wire        g_step   = pro ? (lb || !need_1)
+                         : (bg_p && gcnt == 5'd1) ? 1'b0
+                         : !la ? g_last : has2 ? !grp : gcnt != (bg_p ? 5'd2 : 5'd1);
     assign      t_step   = t_v && fs_last && g_step;
     wire        res_v, res_lau;
     wire        g_v      = copy_mode ? 1'b0 : tex_path ? (res_v && res_lau) : offer;
+    wire        g_gh     = bg_p ? gk == pn : fg_p && gk == 5'd0;
 
     // Stage 1: coverage, and where SHADE is taken.
     reg         v1;
@@ -1275,18 +1297,20 @@ module n64_rdp (
     wire        put  = om_aa ? cvg != 4'd0 : h1[0];
     // The first sample inside, in the order they are counted: two a
     // subline, at quarters 0 and 2 on even sublines and 1 and 3 on odd.
+    // A pixel with none is taken at its corner: one is drawn by no rule,
+    // but 2-cycle mode's alpha compare reads the first cycle of one.
     wire [2:0]  first = h1[0] ? 3'd0 : h1[1] ? 3'd1 : h1[2] ? 3'd2 : h1[3] ? 3'd3
-                      : h1[4] ? 3'd4 : h1[5] ? 3'd5 : h1[6] ? 3'd6 : 3'd7;
+                      : h1[4] ? 3'd4 : h1[5] ? 3'd5 : h1[6] ? 3'd6 : h1[7] ? 3'd7 : 3'd0;
     assign off_y   = first[2:1];
     assign off_x   = {first[0], first[1]};
-    assign v1_step = v1;
+    assign v1_step = v1 && !(gh1 && bg_p);
 
     // Stage 2: the combiner's inputs; 3: its sum; and in 2-cycle mode
     // both again, with the first sum as COMBINED. What goes with a pixel
     // down the stages: SHADE's alpha, the coverage counted, whether it
     // is drawn, its place in the piece.
     reg         v2, v3, v2b, v3b, v4;
-    reg  [16:0] s2, s3, s2b, s3b, s4;
+    reg  [17:0] s2, s3, s2b, s3b, s4;
     reg  [31:0] sh2, c_t0, c_t1, c_tn;
     reg  [31:0] t0_cur, t0_prev, t1_cur;
     wire [35:0] nines;
@@ -1358,10 +1382,37 @@ module n64_rdp (
     wire [7:0]  al_n  = !om_acs ? comb_a
                       : om_cvgxa ? (fx_p[8] ? 8'hFF : fx_p[7:0])
                       : cv4[3] ? 8'hFF : {cv4[2:0], 5'd0};
+    // The same fixup on the first cycle's alpha of 2-cycle mode, with the
+    // coverage of its own pixel, as it leaves stage 3 the first time: what
+    // alpha compare sees for the pixel before it in the walker's order.
+    wire [7:0]  a1_c  = clamp9(nines[8:0]);
+    wire [3:0]  a1_v  = s2b[8:5];
+    wire [8:0]  a1_x  = a1_c == 8'hFF ? 9'd256 : {1'b0, a1_c};
+    wire [12:0] a1_m  = (a1_v[0] ? {4'd0, a1_x} : 13'd0) + (a1_v[1] ? {3'd0, a1_x, 1'b0} : 13'd0)
+                      + (a1_v[2] ? {2'd0, a1_x, 2'b00} : 13'd0) + (a1_v[3] ? {1'b0, a1_x, 3'b000} : 13'd0);
+    wire [12:0] a1_r  = a1_m + 13'd4;
+    wire [8:0]  a1_p  = a1_r[11:3];
+    wire [7:0]  a1_n  = !om_acs ? a1_c
+                      : om_cvgxa ? (a1_p[8] ? 8'hFF : a1_p[7:0])
+                      : a1_v[3] ? 8'hFF : {a1_v[2:0], 5'd0};
+    wire        a1_ok = a1_n >= blend[7:0];
+    // Each pixel's verdict, by its place in the piece: on the left the
+    // pixel after it gives it, on the right the one before, whose verdict
+    // is held from the piece before or the line's ghost.
+    reg         acok [0:15];
+    reg         a1_prev;
+    wire        ac_we = v2b && (bg_p ? (s2b[17] || s2b[3:0] != 4'd0) : !s2b[17]);
+    wire [3:0]  ac_i  = bg_p ? s2b[3:0] - 4'd1 : s2b[3:0];
+    always @(posedge clk) begin
+        if (ac_we)
+            acok[ac_i] <= bg_p ? a1_ok : a1_prev;
+        if (v2b)
+            a1_prev <= a1_ok;
+    end
     reg  [23:0] rgb5;
     reg  [7:0]  al5, sha5;
     reg  [3:0]  cv5, i5;
-    reg         put5;
+    reg         put5, gh5;
     reg         vb0, vb1, vn;
 
     // ---- depth -----------------------------------------------------------------------
@@ -1543,7 +1594,8 @@ module n64_rdp (
     wire        blend_en = om_force || (om_aa && !overflow && z_far);
     wire        keep_mem = om_coc && !overflow;
     wire        b_full   = bs_a == 2'd0 && bs_b == 2'd0 && al5 == 8'hFF;
-    wire        draws    = !(om_ac && !om_ad && al5 < blend[7:0]);
+    // In 2-cycle mode alpha compare is the next pixel's, `acok`.
+    wire        draws    = !(om_ac && !om_ad && !two && al5 < blend[7:0]);
     wire [2:0]  cvg_clamp = !blend_en ? cv5[2:0] - 3'd1 : overflow ? 3'd7 : cv_sum[2:0];
     wire [2:0]  cvg_w    = om_cvg == 2'd0 ? cvg_clamp : om_cvg == 2'd1 ? cv_sum[2:0]
                          : om_cvg == 2'd2 ? 3'd7 : m_cvg;
@@ -1580,7 +1632,7 @@ module n64_rdp (
     reg  [3:0]  i_f;
     reg  [2:0]  cw_f;
     reg  [17:0] zw_f;
-    reg         use_f, dv_f, put_f;
+    reg         use_f, dv_f, put_f, gh_f;
     wire [30:0] q_r   = num_r[14:2] * rcp_f;
     wire [30:0] q_g   = num_g[14:2] * rcp_f;
     wire [30:0] q_b   = num_b[14:2] * rcp_f;
@@ -2031,7 +2083,8 @@ module n64_rdp (
         i1   <= gi;
         h1   <= hit;
         v2   <= v1;
-        s2   <= {sh_now[7:0], cvg, put, i1};
+        gh1  <= g_gh;
+        s2   <= {gh1, sh_now[7:0], cvg, put, i1};
         if (v1) begin
             sh2  <= sh_now;
             // With the texture a pixel ahead, the last made is the next
@@ -2056,6 +2109,7 @@ module n64_rdp (
             // A pixel anti-aliased to no coverage is not drawn.
             put5 <= s4[4] && !(om_cvgxa && om_aa && cv_n == 4'd0);
             i5   <= s4[3:0];
+            gh5  <= s4[17];
             // Farther (not in front by more than the slack), nearer
             // (not behind by more), in front, and memory the farthest.
             zf5  <= z_lo >= {3'd0, z_old};
@@ -2066,7 +2120,10 @@ module n64_rdp (
             // word's lowest.
             zw5  <= {dz_px[1:0], z_enc(z_px), dz_px[3:2]};
             sa5  <= dz_bp > dz_bm ? dz_bp - dz_bm : 4'd0;
-            if (e_lm) begin
+            // A ghost reads no memory: it is past the walker's span or
+            // will be read again in its own piece.
+            if (s4[17]) begin
+            end else if (e_lm) begin
                 pm5   <= c_i == 4'd0 ? carry : mem_q;
                 carry <= mem_c;
             end else begin
@@ -2102,6 +2159,7 @@ module n64_rdp (
         put_f <= put5 && draws && z_pass;
         zw_f  <= zw5;
         i_f   <= i5;
+        gh_f  <= gh5;
     end
     always @(posedge clk) begin
         if (state == S_RDAT && rd_valid && !zph && !(img_size == 2'd3 && j[0]))
@@ -2116,12 +2174,12 @@ module n64_rdp (
             zr[j[3:0]] <= wa[22] ? 18'd0 : rd_data;
     end
     always @(posedge clk) begin
-        if (vn)
+        if (vn && !gh_f)
             zo[i_f] <= zw_f;
     end
     wire        c_we = copy_mode && vf;
     always @(posedge clk) begin
-        if (c_we || vn)
+        if (c_we || (vn && !gh_f))
             pbuf[c_we ? gi : i_f] <= c_we ? {c_put, 11'd0, c_value}
                                           : {put_f, cw_f, rgb};
     end
@@ -2132,7 +2190,7 @@ module n64_rdp (
     // for depth, and two for a 32-bit colour.
     wire [3:0]  b_i   = (img_size == 2'd3 && !zph) ? {1'b0, j[3:1]} : j[3:0];
     wire [27:0] b_q   = pbuf[b_i];
-    wire        b_put = b_q[27];
+    wire        b_put = b_q[27] && (!acn || acok[b_i]);
     wire [2:0]  b_cw  = b_q[26:24];
     wire [23:0] b_rgb = b_q[23:0];
 
@@ -2220,8 +2278,10 @@ module n64_rdp (
             if (dp_clear)
                 irq <= 1'b0;
             // A pixel into this pipeline, or a copied one into the buffer.
-            if (g_v)
+            if (g_v && !(g_gh && bg_p))
                 xq <= xq + 10'd1;
+            if (g_v)
+                gk <= gk + 5'd1;
             if (g_v || c_we)
                 gi <= gi + 4'd1;
             if (t_step)
@@ -2497,8 +2557,8 @@ module n64_rdp (
                     nleft  <= n_fill;
                     j      <= 12'd0;
                     pleft  <= pixels;
-                    xq     <= lx;
-                    xt     <= lb ? lx - 10'd1 : lx;
+                    xq     <= lx - {9'd0, fgl};
+                    xt     <= (lb ? lx - 10'd1 : lx) - {9'd0, fgl};
                     piece0 <= 1'b1;
                     zw     <= zimg + {2'd0, yw} + {13'd0, lx};
                     an     <= p_shade ? 4'd0 : p_tex ? 4'd4 : 4'd7;
@@ -2512,8 +2572,12 @@ module n64_rdp (
                         state <= S_CHUNK;
                 end
                 S_CHUNK: begin
-                    gcnt  <= c_n;
-                    gi    <= 4'd0;
+                    // And the ghost, which is launched first or last.
+                    gcnt  <= c_n + {4'd0, acn && (e_lm || piece0)};
+                    gi    <= (fgl && piece0) ? 4'hF : 4'd0;
+                    gk    <= 5'd0;
+                    bg_p  <= acn && e_lm;
+                    fg_p  <= fgl && piece0;
                     fs    <= 2'd0;
                     slot  <= 2'd0;
                     hold  <= 2'd0;

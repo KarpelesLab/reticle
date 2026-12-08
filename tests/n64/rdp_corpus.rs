@@ -1823,6 +1823,192 @@ fn two_cycle_prev_print() -> Case {
     case
 }
 
+/// SET_COMBINE_MODE from each cycle's selects: RGB's A, B, C and D, then
+/// alpha's.
+fn combine_word(c0: [u64; 8], c1: [u64; 8]) -> u64 {
+    op(0x3C)
+        | c0[0] << 52
+        | c0[2] << 47
+        | c0[4] << 44
+        | c0[6] << 41
+        | c1[0] << 37
+        | c1[2] << 32
+        | c0[1] << 28
+        | c1[1] << 24
+        | c1[4] << 21
+        | c1[6] << 18
+        | c0[3] << 15
+        | c0[5] << 12
+        | c0[7] << 9
+        | c1[3] << 6
+        | c1[5] << 3
+        | c1[7]
+}
+
+/// 2-cycle mode's alpha compare, which takes the first cycle's alpha of
+/// the next pixel in the walker's order after the fixup with that
+/// pixel's coverage, and at a line's end the pixel one past the span
+/// (the wiki, angrylion-rdp-plus; `docs/n64.md` section 10). On an
+/// image of `size` (2 or 3), 32 pixels by 16, threshold 0x80:
+///
+/// * over a background of IA16 texels, a shaded triangle three lines
+///   high and nearly the image's width, its major edge on the left, the
+///   first cycle's alpha SHADE's in steps of 44 a pixel, so that the
+///   verdict changes along the line and across the end of each piece —
+///   where the pixel after the piece is the next piece's first — its
+///   blender's first pass the pixel before's memory, which a pixel that
+///   is not drawn must not change;
+/// * the same with the major edge on the right, `cvg_x_alpha` and
+///   `alpha_cvg_select`, whose line's last pixel in the walker's order
+///   is its leftmost, and the one past it the pixel before the line;
+///   its colour SHADE's, which shows a step too many or too few;
+/// * a textured triangle with both textures in the first cycle, its
+///   alpha TEX0's, and its depth written, which the verdict gates too;
+/// * `next_texel`'s two triangles in 2-cycle mode with TEX1 the next
+///   pixel's first texture, with the edge on the left and on the right;
+///   and the one on the left again, further right, without a second
+///   texture, where the texture's pipeline runs a pixel ahead and the
+///   last pixel before a piece's end fetches the next piece's first.
+fn alpha_next_print(size: u64) -> Case {
+    let lanes = |values: [(i64, i64); 4]| {
+        let mut w = [0u64; 8];
+        for (lane, &(start, dx)) in values.iter().enumerate() {
+            let mut put = |v: i64, int: usize, frac: usize| {
+                w[int] |= (v as u64 >> 16 & 0xFFFF) << (48 - 16 * lane);
+                w[frac] |= (v as u64 & 0xFFFF) << (48 - 16 * lane);
+            };
+            put(start << 16, 0, 2);
+            put(dx, 1, 3);
+            put(1 << 16, 4, 6);
+            put(1 << 16, 5, 7);
+        }
+        w
+    };
+    // Three lines from `line`, 0.5 to 31.5, the major edge on the left
+    // or the right.
+    let wide = |attrs: u64, left: bool, line: u64| {
+        let (xh, xm) = if left {
+            (0x8000, 0x1F_8000)
+        } else {
+            (0x1F_8000, 0x8000)
+        };
+        vec![
+            op(8 + attrs)
+                | u64::from(left) << 55
+                | (4 * line + 12) << 32
+                | (4 * line + 12) << 16
+                | (4 * line),
+            xm << 32,
+            xh << 32,
+            xm << 32,
+        ]
+    };
+    let texture = [0, 0x0020 << 48, 0, 0, 0x0020 << 32, 0x0020 << 32, 0, 0];
+    let next = |left: bool, line: u64, dx: u64| {
+        let mut w = if left {
+            vec![
+                op(0x0A) | 1 << 55 | (4 * line + 16) << 32 | (4 * line + 16) << 16 | (4 * line),
+                (13 + dx) << 48,
+                (2 + dx) << 48,
+                ((4 + dx) << 16 | 0x8000) << 32 | 0x2_0000,
+            ]
+        } else {
+            vec![
+                op(0x0A) | (4 * line + 16) << 32 | (4 * line + 16) << 16 | (4 * line),
+                (4 << 16 | 0x4000) << 32,
+                13 << 48,
+                (4 << 16 | 0x4000) << 32,
+            ]
+        };
+        w.extend(texture);
+        w
+    };
+    let two =
+        |more: u64| op(0x2F) | 1 << 52 | 1 << 43 | 1 << 42 | 3 << 38 | 3 << 36 | 2 << 8 | 1 | more;
+    let mut list = vec![
+        op(0x3F) | size << 51 | 31 << 32 | u64::from(IMAGE),
+        op(0x2D) | (32 << 2) << 12 | (16 << 2),
+        op(0x3E) | u64::from(ZBUF),
+        op(0x3D) | 2 << 51 | 63 << 32 | u64::from(TEXTURE),
+        op(0x35) | 2 << 51 | 7 << 24,
+        op(0x33) | 7 << 24 | 2047 << 12,
+        // IA16 and RGBA16, sixteen texels by sixteen, apart in TMEM.
+        op(0x35) | 3 << 53 | 2 << 51 | 4 << 41 | 4 << 14 | 4 << 4,
+        op(0x35) | 2 << 51 | 4 << 41 | 64 << 32 | 1 << 24 | 4 << 14 | 4 << 4,
+        // A background of IA16 texels, its alpha times the coverage.
+        op(0x35) | 3 << 53 | 2 << 51 | 8 << 41 | 128 << 32 | 2 << 24 | 5 << 14 | 5 << 4,
+        op(0x2F) | 1 << 43 | 1 << 42 | 3 << 38 | 3 << 36 | 1 << 12,
+        op(0x3C) | 1 << 15 | 1 << 9 | 1 << 6 | 1,
+        op(0x24) | (32 << 2) << 44 | (16 << 2) << 32 | 2 << 24,
+        0x400 << 16 | 0x400,
+        op(0x27),
+        op(0x3A) | 0x1234_5660,
+        op(0x3B) | 0x80C0_40C0,
+        op(0x39) | 0x0000_0080,
+        // SHADE, then COMBINED with ENVIRONMENT's alpha; the blender's
+        // first pass memory's colour, the pixel before's.
+        combine_word([15, 15, 31, 4, 7, 7, 7, 4], [15, 15, 31, 0, 7, 7, 7, 5]),
+        two(1 << 6 | (3 << 10 | 1 << 6 | 2 << 2) << 16),
+    ];
+    let shade = |a: (i64, i64)| lanes([(0x20, 7 << 16), (200, -0x5_8000), (0x80, 0x3_4000), a]);
+    list.extend(wide(4, true, 0));
+    list.extend(shade((0, 44 << 16)));
+    list.extend([op(0x27), two(1 << 13 | 1 << 12)]);
+    list.extend(wide(4, false, 3));
+    list.extend(shade((100, 37 << 16)));
+    // TEX0 and the second texture mixed, alpha TEX0's; depth written.
+    list.extend([
+        op(0x27),
+        combine_word([2, 1, 10, 1, 7, 7, 7, 1], [15, 15, 31, 0, 7, 7, 7, 5]),
+        two(1 << 5),
+    ]);
+    list.extend(wide(3, true, 6));
+    list.extend(texture);
+    list.extend([
+        0x1234_0000u64 << 32 | 0x0013_4567,
+        0x0100_0000u64 << 32 | 0x0100_0000,
+    ]);
+    // next_texel's: (TEX0 - TEX1) * PRIMITIVE's alpha + TEX1, then
+    // (TEX1 - COMBINED) * ENVIRONMENT + TEX0, filtered.
+    list.extend([
+        op(0x27),
+        two(1 << 45),
+        op(0x3C) | 1 << 52 | 10 << 47 | 2 << 28 | 2 << 15 | 2 << 9 | 2 << 37 | 5 << 32 | 1 << 6 | 2,
+    ]);
+    list.extend(next(true, 8, 0));
+    list.extend(next(false, 12, 0));
+    // TEX1 the next pixel's in the second cycle and no second texture:
+    // TEX0, then (TEX1 - COMBINED) * ENVIRONMENT + COMBINED.
+    list.extend([
+        op(0x27),
+        two(0),
+        combine_word([15, 15, 31, 1, 7, 7, 7, 1], [2, 0, 5, 0, 7, 7, 7, 5]),
+    ]);
+    list.extend(next(true, 8, 16));
+    list.push(op(0x29));
+    let end = LIST + 8 * list.len() as u32;
+    let mut case = Case {
+        name: format!("alpha_next_print{}", 8 << size >> 1),
+        list,
+        accesses: vec![
+            Access {
+                write: true,
+                reg: 0,
+                value: LIST,
+            },
+            Access {
+                write: true,
+                reg: 1,
+                value: end,
+            },
+        ],
+        texture: Some(0x5A17),
+        ..Case::default()
+    };
+    run_on_executor(&mut case);
+    case
+}
+
 /// Depth's step along a line, which keeps all of DzDx where shade's drops
 /// its low five bits (angrylion-rdp-plus, `docs/n64.md` section 10): a
 /// triangle two lines high across a 16-bit image of 32, its depth where
@@ -2448,6 +2634,8 @@ pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
         blend_print(),
         blend_dz_print(),
         two_cycle_prev_print(),
+        alpha_next_print(2),
+        alpha_next_print(3),
         depth_step_print(),
         depth_print(),
         zbuffer_print(),

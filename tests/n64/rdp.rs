@@ -1853,6 +1853,12 @@ impl Rdp {
     /// nothing to carry. COMBINED in a first cycle is the previous
     /// pixel's `[W: Hazards, RH#003]` and zero here.
     fn combiner(&mut self) -> Rgba {
+        self.combine_cycles(false).map(|v| Rdp::clamp9(v) as u8)
+    }
+
+    /// The combiner's cycles, as nine bits signed: both of 2-cycle mode,
+    /// or only its first when `first_only`.
+    fn combine_cycles(&mut self, first_only: bool) -> [i32; 4] {
         let m = self.combine;
         let f = |hi: u32, lo: u32| (m >> lo & ((1 << (hi - lo + 1)) - 1)) as u32;
         // (RGB A, B, C, D; alpha A, B, C, D), first cycle then second.
@@ -1881,7 +1887,8 @@ impl Rdp {
         let mut combined = [0i32; 4];
         let two = self.cycle_type() == 1;
         let first = if two { 0 } else { 1 };
-        for (n, sel) in cycles.iter().enumerate().skip(first) {
+        let end = if two && first_only { 1 } else { 2 };
+        for (n, sel) in cycles.iter().enumerate().take(end).skip(first) {
             let second = two && n == 1;
             let mut out = [0i32; 4];
             // A and B alike are a difference of nothing, and C is then
@@ -1909,7 +1916,47 @@ impl Rdp {
             // Nine bits, signed, into the next cycle.
             combined = out.map(|v| sext(v as u64 & 0x1FF, 9));
         }
-        combined.map(|v| Rdp::clamp9(v) as u8)
+        combined
+    }
+
+    /// What 2-cycle mode's alpha compare sees for the pixel before `x` in
+    /// the walker's order: the first cycle's alpha at the pixel after it
+    /// in that order — "the output of the first combiner cycle of the
+    /// next pixel" `[W: Commands, Set Other Modes, Hazards]` — after the
+    /// alpha fixup with that pixel's own coverage. The next pixel may be
+    /// one past the span's end, where it has none. Which pixel, and the
+    /// fixup, were measured against angrylion-rdp-plus (`docs/n64.md`
+    /// section 10).
+    fn next_first_alpha(&mut self, prim: &Prim, span: &Span, x: i32) -> u32 {
+        let here = self.px;
+        let (cvg, first, off) = Rdp::coverage(span, x);
+        self.px = Some(Px {
+            prim: *prim,
+            span: *span,
+            x,
+            off: if first { (0, 0) } else { off },
+            tex: None,
+            next: None,
+        });
+        let alpha = Rdp::clamp9(self.combine_cycles(true)[3]) as u32;
+        self.px = here;
+        Rdp::alpha_fixup(self.other_modes, alpha, cvg).1
+    }
+
+    /// The alpha fixup on an alpha and a coverage: with `cvg_x_alpha` the
+    /// coverage is alpha (255 as 256) times it, rounded, less three bits,
+    /// and with `alpha_cvg_select` alpha is that product, or the coverage
+    /// times 32. Gives the coverage and the alpha.
+    fn alpha_fixup(om: u64, alpha: u32, cvg: u32) -> (u32, u32) {
+        let (cxa, acs) = (om >> 12 & 1 != 0, om >> 13 & 1 != 0);
+        if cxa {
+            let product = ((if alpha == 255 { 256 } else { alpha }) * cvg + 4) >> 3;
+            (product >> 5, if acs { product.min(255) } else { alpha })
+        } else if acs {
+            (cvg, (cvg << 5).min(255))
+        } else {
+            (cvg, alpha)
+        }
     }
 
     // -- depth ----------------------------------------------------------------
@@ -2115,7 +2162,8 @@ impl Rdp {
     ///   overflow (`[R]`: a sum of eight or more) and that is not in
     ///   front by more than dz.
     /// * **Alpha compare** against the blend colour's alpha `[W]`, of
-    ///   the alpha after the fixup `[R]`.
+    ///   the alpha after the fixup `[R]` — in 2-cycle mode the next
+    ///   pixel's, below.
     /// * **Blender** ([`Rdp::blend_pass`]). In 2-cycle mode the first
     ///   pass is always made, never divides, and feeds the second;
     ///   `force_blend` and anti-aliasing gate the second only `[R]`,
@@ -2158,11 +2206,16 @@ impl Rdp {
     ///   overflow, the second pass and what is written take the pixel's
     ///   own.
     ///
+    /// * **2-cycle mode's alpha compare** takes the first cycle's alpha
+    ///   at the pixel after in the walker's order, after the alpha fixup
+    ///   with that pixel's coverage `[W: Commands, Set Other Modes,
+    ///   Hazards]` ([`Rdp::next_first_alpha`]; this compared the pixel's
+    ///   own last cycle until 2026-12-09, `docs/n64.md` section 10).
+    ///
     /// **Not modelled, of what the wiki lists:** chroma key; the 2-cycle
     /// pipeline's borrowings from the neighbouring pixel other than
-    /// TEX1's and memory's — shade alpha in the second cycle, the alpha
-    /// that alpha compare sees `[W: Commands, Set Other Modes,
-    /// Hazards]`.
+    /// TEX1's, memory's and alpha compare's — shade alpha in the second
+    /// cycle `[W: Commands, Set Other Modes, Hazards]`.
     fn cycle_pixel(&mut self, host: &mut dyn Host, prim: &Prim, span: &Span, x: i32) {
         const MAGIC: [[u8; 4]; 4] = [[0, 6, 1, 7], [4, 2, 5, 3], [3, 5, 2, 4], [7, 1, 6, 0]];
         const BAYER: [[u8; 4]; 4] = [[0, 4, 1, 5], [4, 0, 5, 1], [3, 7, 2, 6], [7, 3, 6, 2]];
@@ -2221,18 +2274,10 @@ impl Rdp {
         // take it whatever happens after.
         let early = self.mode(0) || self.mode(12) || two;
         let mut combined = if early { self.combiner() } else { [0; 4] };
-        let mut alpha = u32::from(combined[3]);
-        if self.mode(12) {
-            let product = ((if alpha == 255 { 256 } else { alpha }) * cvg + 4) >> 3;
-            cvg = product >> 5;
-            if self.mode(13) {
-                alpha = product.min(255);
-            }
-            if aa && cvg == 0 {
-                return;
-            }
-        } else if self.mode(13) {
-            alpha = (cvg << 5).min(255);
+        let mut alpha;
+        (cvg, alpha) = Rdp::alpha_fixup(om, u32::from(combined[3]), cvg);
+        if self.mode(12) && aa && cvg == 0 {
+            return;
         }
 
         let overflow = cvg + mem_cvg >= 8;
@@ -2311,8 +2356,17 @@ impl Rdp {
         if self.mode(0) {
             if self.mode(1) {
                 self.lacks("alpha compare against a random threshold");
-            } else if alpha < u32::from(self.blend[3]) {
-                return;
+            } else {
+                // In 2-cycle mode, the next pixel's first cycle.
+                let compared = if two {
+                    let along = if prim.left_major { 1 } else { -1 };
+                    self.next_first_alpha(prim, span, x + along)
+                } else {
+                    alpha
+                };
+                if compared < u32::from(self.blend[3]) {
+                    return;
+                }
             }
         }
         if sel(36) != 3
