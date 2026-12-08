@@ -3204,18 +3204,18 @@ exactly what this table is for.
 | `armv4t` | `armv4t` | TRACE=1 | LUT6 | 48 x dff, 4319 x lut, 1 x memory 32x32, 3 x memrd, 1 x memwr | 40 |
 | `armv4t` | `armv4t` | TRACE=1 | iCE40 HX1K | 486 x SB_CARRY, 1303 x SB_DFFE, 231 x SB_DFFER, 2 x SB_DFFES, 115 x SB_DFFR, 2 x SB_DFFS, 1 x SB_GB, 416 x SB_IO, 8622 x SB_LUT4 | 24 |
 | `armv4t` | `armv4t` | TRACE=1 | ECP5 45F | 265 x CCU2C, 1 x DCCA, 4644 x LUT4, 48 x TRELLIS_DPR16X4, 629 x TRELLIS_FF, 416 x TRELLIS_IO | 24 |
-| `w65c816` | `w65c816` | (defaults) | LUT4 | 27 x dff, 4223 x lut | 24 |
-| `w65c816` | `w65c816` | (defaults) | LUT6 | 27 x dff, 3379 x lut | 22 |
-| `w65c816` | `w65c816` | (defaults) | iCE40 HX1K | 403 x SB_CARRY, 203 x SB_DFFER, 11 x SB_DFFES, 1 x SB_DFFR, 1 x SB_GB, 56 x SB_IO, 4283 x SB_LUT4 | 15 |
-| `w65c816` | `w65c816` | (defaults) | ECP5 45F | 280 x CCU2C, 1 x DCCA, 3847 x LUT4, 215 x TRELLIS_FF, 56 x TRELLIS_IO | 14 |
+| `w65c816` | `w65c816` | (defaults) | LUT4 | 27 x dff, 4224 x lut | 24 |
+| `w65c816` | `w65c816` | (defaults) | LUT6 | 27 x dff, 3381 x lut | 22 |
+| `w65c816` | `w65c816` | (defaults) | iCE40 HX1K | 403 x SB_CARRY, 203 x SB_DFFER, 11 x SB_DFFES, 1 x SB_DFFR, 1 x SB_GB, 56 x SB_IO, 4282 x SB_LUT4 | 15 |
+| `w65c816` | `w65c816` | (defaults) | ECP5 45F | 280 x CCU2C, 1 x DCCA, 3837 x LUT4, 215 x TRELLIS_FF, 56 x TRELLIS_IO | 14 |
 | `spc700` | `spc700` | (defaults) | LUT4 | 21 x dff, 2080 x lut | 21 |
 | `spc700` | `spc700` | (defaults) | LUT6 | 21 x dff, 1639 x lut | 23 |
 | `spc700` | `spc700` | (defaults) | iCE40 HX1K | 173 x SB_CARRY, 96 x SB_DFFER, 1 x SB_DFFES, 1 x SB_GB, 40 x SB_IO, 1997 x SB_LUT4 | 18 |
 | `spc700` | `spc700` | (defaults) | ECP5 45F | 112 x CCU2C, 1 x DCCA, 1865 x LUT4, 97 x TRELLIS_FF, 40 x TRELLIS_IO | 15 |
-| `cpu5a22` | `cpu5a22` | (defaults) | LUT4 | 100 x dff, 5877 x lut, 12 x memory 8x8, 12 x memrd, 12 x memwr | 24 |
-| `cpu5a22` | `cpu5a22` | (defaults) | LUT6 | 100 x dff, 4959 x lut, 12 x memory 8x8, 12 x memrd, 12 x memwr | 22 |
-| `cpu5a22` | `cpu5a22` | (defaults) | iCE40 HX1K | 502 x SB_CARRY, 488 x SB_DFFER, 71 x SB_DFFES, 42 x SB_DFFR, 4 x SB_DFFS, 1 x SB_GB, 133 x SB_IO, 5916 x SB_LUT4, 12 x memory 8x8, 12 x memrd, 12 x memwr | 15 |
-| `cpu5a22` | `cpu5a22` | (defaults) | ECP5 45F | 345 x CCU2C, 1 x DCCA, 5388 x LUT4, 605 x TRELLIS_FF, 133 x TRELLIS_IO, 12 x memory 8x8, 12 x memrd, 12 x memwr | 14 |
+| `cpu5a22` | `cpu5a22` | (defaults) | LUT4 | 100 x dff, 5878 x lut, 12 x memory 8x8, 12 x memrd, 12 x memwr | 24 |
+| `cpu5a22` | `cpu5a22` | (defaults) | LUT6 | 100 x dff, 4961 x lut, 12 x memory 8x8, 12 x memrd, 12 x memwr | 22 |
+| `cpu5a22` | `cpu5a22` | (defaults) | iCE40 HX1K | 502 x SB_CARRY, 488 x SB_DFFER, 71 x SB_DFFES, 42 x SB_DFFR, 4 x SB_DFFS, 1 x SB_GB, 133 x SB_IO, 5959 x SB_LUT4, 12 x memory 8x8, 12 x memrd, 12 x memwr | 15 |
+| `cpu5a22` | `cpu5a22` | (defaults) | ECP5 45F | 345 x CCU2C, 1 x DCCA, 5403 x LUT4, 605 x TRELLIS_FF, 133 x TRELLIS_IO, 12 x memory 8x8, 12 x memrd, 12 x memwr | 14 |
 | `sd_host` | `sd_host` | (defaults) | LUT4 | 44 x dff, 980 x lut | 8 |
 | `sd_host` | `sd_host` | (defaults) | LUT6 | 44 x dff, 894 x lut | 9 |
 | `sd_host` | `sd_host` | (defaults) | iCE40 HX1K | 306 x SB_DFFER, 6 x SB_DFFES, 4 x SB_DFFR, 5 x SB_DFFS, 1 x SB_GB, 119 x SB_IO, 949 x SB_LUT4 | 8 |

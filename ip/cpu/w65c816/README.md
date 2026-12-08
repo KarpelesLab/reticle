@@ -261,7 +261,7 @@ Measured by `reticle fpga`, the core alone, no constraints:
 
 | Target | Command | Cells | LUT depth |
 |--------|---------|-------|-----------|
-| ECP5 45F | `--device ecp5-45f-CABGA381` | 3847 LUT4, 280 CCU2C, 215 TRELLIS_FF | 14 |
+| ECP5 45F | `--device ecp5-45f-CABGA381` | 3837 LUT4, 280 CCU2C, 215 TRELLIS_FF (3847 LUT4 before the `(d,x)` change of 9 December 2026, which the generated table measured too; the XC7A100T row and the timing below were measured before it and not again) | 14 |
 | XC7A100T | `--device xc7a100t-fgg484 --speed-grade 2` | 2970 LUT6, 130 CARRY4, 215 flip-flops (204 FDCE, 11 FDPE) | 9 |
 
 ```sh

@@ -9,7 +9,11 @@
 //   SingleStepTests 65816 vectors, used as a black box. Where this
 //   header says *measured*, a vector compares it; where it says
 //   *quoted*, it is a reading of the datasheet that nothing here has
-//   measured. `README.md` beside this file has the numbers.
+//   measured. `README.md` beside this file has the numbers. **One rule
+//   goes against the vectors**: the pointer of (d,x) in emulation mode
+//   with DL != 0, below. For that rule alone two emulators' handling
+//   was read, as a description of behaviour, to learn what they had
+//   been told by a console; no code was taken from them.
 //
 // What it does
 //   All 256 opcodes, in emulation mode (E = 1) and native mode, with
@@ -84,7 +88,19 @@
 //       cases has DL = 0 with an operand of $FF in those two modes.
 //       [d], [d],y and PEI do **not** wrap there (measured: seven
 //       cases).
-//     * in emulation mode with DL != 0 nothing wraps in a page.
+//     * in emulation mode with DL != 0, d,x, d,y and the pointers of
+//       (d) and (d),y do not wrap in a page — but **the pointer of
+//       (d,x) still does**: its low byte is read from D + d + X with
+//       no wrap, and its high byte from the address one past that
+//       *within the same page*. So D = $011A, X = $EE and ($F7,x)
+//       read $02FF and then $0200, not $0300. This is **against the
+//       vectors**, which read $0300 in 264 cases and were made by an
+//       emulator, and with gilyon/snes-tests' `cputest-full`, whose
+//       author records it as found on a console. Nothing here has
+//       measured it. `README.md` has the evidence and the 264 cases'
+//       names are the test's exception list. *Until 9 December 2026
+//       this line read "with DL != 0 nothing wraps in a page", which
+//       was the vectors' reading.*
 //     * in emulation mode the stack is page one for every instruction
 //       the 6502 had. The ones the 65C816 added — PEA, PEI, PER, PHD,
 //       PLD, PLB, JSL, RTL, JSR (a,x) — use all sixteen bits of S while
@@ -655,13 +671,16 @@ module w65c816 (
 
     // One past, or one before, the previous cycle's address. A pointer
     // or an operand in bank zero wraps there; in emulation mode with
-    // DL = 0 the pointer of (d), (d,x) and (d),y wraps inside its page,
-    // as it does on a 6502. The pointers the 65C816 added — [d], [d],y
-    // and PEI's — do not.
+    // DL = 0 the pointer of (d) and (d),y wraps inside its page, as it
+    // does on a 6502. The pointers the 65C816 added — [d], [d],y and
+    // PEI's — do not. The pointer of (d,x) wraps inside its page in
+    // emulation mode **whatever DL is**: with DL != 0 its low byte's
+    // address was not wrapped, but the step to the high byte is
+    // (see the header; the vectors disagree).
     wire ptr_st = (st == S_PTR1) | (st == S_PTR2);
-    wire old_ptr = ((am == AM_IND) & (op != OP_PEI)) | (am == AM_INDX)
-                 | (am == AM_INDY);
-    wire wrap8  = ptr_st & p_e & ~dl_nz & old_ptr;
+    wire old_ptr = ((am == AM_IND) & (op != OP_PEI)) | (am == AM_INDY);
+    wire indx_ptr = (am == AM_INDX);
+    wire wrap8  = ptr_st & p_e & ((~dl_nz & old_ptr) | indx_ptr);
     wire wrap16 = ptr_st | (st == S_JI1) | (st == S_JI2) | (st == S_JX1)
                 | zp_data;
     wire        step_dn = (st == S_RW0);
