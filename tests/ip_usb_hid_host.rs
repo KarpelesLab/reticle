@@ -66,6 +66,10 @@
 //! | `a_low_speed_keyboard_behind_a_hub_is_read_through_a_preamble` | `47h` before and `45h` after every transaction to the keyboard, no frame in preamble mode, no preamble for the hub, frames and polls at their rates, keys on the wires, then a full-speed pad in the same hub with no preamble | what a real hub does with a preamble; a real transceiver's timing in that mode |
 //! | `a_low_speed_device_behind_a_hub_is_reported_and_not_addressed` | with `LOW_SPEED = 0`: `low_speed`, and not one low-speed packet | |
 //! | `an_xinput_pad_is_reported_and_left_alone` | a vendor-class interface gives `unsupported` and no polling; and its unplug, where the host's own frames are the only traffic — the test that fails if `DETACH_CYCLES` is as long as a frame | a real pad's descriptors, which nobody here has read off one |
+//! | `two_pads_on_two_ports_are_two_players` | `usb_hid_pads`, each port's model on its own clock and the console on a third: a pad on port 1 and a pad behind a hub on port 2 both enumerated and polled at their own addresses, reports differing in every field each at its own player in the console's clock, one player changing while the other holds, port 1 unplugged with player two present on every console clock and still reporting, port 1 plugged in again | a torn bundle (no metastability in a simulation); anything two real ports share, a supply above all |
+//! | `two_players_exchanged_are_caught` | the story above fails, at the first reports, with the two players' outputs exchanged | |
+//! | `the_crossing_delivers_every_value_in_order_and_the_last_one` | `usb_hid_pad_xfer` alone, sixty pairs of changes a cycle apart into an unrelated clock: only values the near side had, in order, and the last after every quiet | a torn bundle, as above |
+//! | `a_crossing_that_does_not_wait_for_its_acknowledge_is_caught` | the same with the handshake's wait taken out loses a last value | |
 //! | `at_the_timings_a_board_gets` (ignored) | the same enumeration with every wait at its default, so 100 ms of debounce is six million clocks | that a real device finds those waits long enough |
 //!
 //! ```console
@@ -139,15 +143,41 @@ const FRAME_FS: &str = "4000";
 const FRAME_LS: &str = "24000";
 
 fn design_with(params: &[(&str, &str)]) -> Design {
+    elaborate_top(SOURCES, "usb_hid_host", params, &[])
+}
+
+/// `sources` elaborated with `top` as the top, after each of `faults` —
+/// a text and what it becomes — has been applied to them. A fault must
+/// match exactly once, so that one that no longer applies fails loudly
+/// instead of testing nothing.
+fn elaborate_top(
+    sources: &[&str],
+    top: &str,
+    params: &[(&str, &str)],
+    faults: &[(&str, &str)],
+) -> Design {
+    let mut texts: Vec<(&str, String)> = sources
+        .iter()
+        .map(|source| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(source);
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+                .replace("\r\n", "\n");
+            (*source, text)
+        })
+        .collect();
+    for (from, to) in faults {
+        let hits: usize = texts.iter().map(|(_, t)| t.matches(from).count()).sum();
+        assert_eq!(hits, 1, "the fault `{from}` applies {hits} times");
+        for (_, text) in &mut texts {
+            *text = text.replace(from, to);
+        }
+    }
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();
     let mut files = Vec::new();
-    for source in SOURCES {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(source);
-        let text = fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-            .replace("\r\n", "\n");
-        let id = map.add((*source).to_owned(), &text).expect("fits");
+    for (source, text) in &texts {
+        let id = map.add((*source).to_owned(), text).expect("fits");
         files.push(parse_source(
             &mut map,
             id,
@@ -157,14 +187,14 @@ fn design_with(params: &[(&str, &str)]) -> Design {
         ));
     }
     assert!(!diags.has_errors(), "{}", diags.render(&map));
-    let mut options = ElabOptions::new(Dialect::Verilog2005).with_top("usb_hid_host");
+    let mut options = ElabOptions::new(Dialect::Verilog2005).with_top(top);
     for (name, value) in params {
         options = options.with_param(*name, *value);
     }
     let refs: Vec<_> = files.iter().collect();
     let design = elaborate(&refs, &options, &mut diags);
     assert!(!diags.has_errors(), "{}", diags.render(&map));
-    design.expect("usb_hid_host produced no design")
+    design.unwrap_or_else(|| panic!("{top} produced no design"))
 }
 
 fn design(frame: &str, extra: &[(&str, &str)]) -> Design {
@@ -3167,4 +3197,610 @@ fn at_the_timings_a_board_gets() {
         clocks / 60_000
     );
     rig.assert_clean();
+}
+
+// ---------------------------------------------------------------------------
+// Two players: `usb_hid_pads`, two ports in two clocks
+// ---------------------------------------------------------------------------
+
+/// `usb_hid_pads` with the simulation's waits, after `faults`.
+fn pads_design(faults: &[(&str, &str)]) -> Design {
+    let mut sources = SOURCES.to_vec();
+    sources.push("ip/usb/usb_hid_host/rtl/usb_hid_pads.v");
+    let mut params = FAST.to_vec();
+    params.push(("FRAME_CYCLES", FRAME_FS));
+    elaborate_top(&sources, "usb_hid_pads", &params, faults)
+}
+
+/// One port of the pair: a transceiver model on its own clock.
+struct PortSide {
+    clk: NetHandle,
+    dir: NetHandle,
+    nxt: NetHandle,
+    data_in: NetHandle,
+    data_out: NetHandle,
+    data_oe: NetHandle,
+    stp: NetHandle,
+    half: u64,
+    next: u64,
+    high: bool,
+    phy: Phy,
+}
+
+/// What a console reads of one player, in its own clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Player {
+    present: bool,
+    buttons: u16,
+    x: i64,
+    y: i64,
+    stick_valid: bool,
+}
+
+/// A player with nothing plugged in.
+const NOBODY: Player = Player {
+    present: false,
+    buttons: 0,
+    x: 0,
+    y: 0,
+    stick_valid: false,
+};
+
+/// A gamepad of `gamepad()`'s kind showing `buttons`, its stick at `x`,
+/// `y`.
+fn pad_player(buttons: u16, x: i64, y: i64) -> Player {
+    Player {
+        present: true,
+        buttons,
+        x,
+        y,
+        stick_valid: true,
+    }
+}
+
+/// `usb_hid_pads` and two transceivers, each port clocked on its own and
+/// the console on a third clock, none of them related: one port's clock
+/// is 1000 time units, the other's 1062 and the console's 706. Every edge
+/// is an event, taken in time order; a port's model is stepped at its own
+/// rising edge, as `Rig` steps it, and drives the port's inputs from its
+/// falling edge.
+struct Pair<'d> {
+    sim: Simulator<'d>,
+    ports: [PortSide; 2],
+    clk: NetHandle,
+    clk_next: u64,
+    clk_high: bool,
+    now: u64,
+    p2_present: NetHandle,
+    /// Counting console clocks in which player two was absent.
+    watch_p2: bool,
+    p2_gaps: u64,
+}
+
+const CONSOLE_HALF: u64 = 353;
+
+impl<'d> Pair<'d> {
+    fn new(design: &'d Design) -> Pair<'d> {
+        let mut sim = Simulator::new(design, SimOptions::default())
+            .unwrap_or_else(|d| panic!("usb_hid_pads cannot be simulated: {} problem(s)", d.len()));
+        let top = sim.top_name().to_owned();
+        let pin = |sim: &Simulator<'_>, name: &str| {
+            let path = format!("{top}.{name}");
+            sim.net(&path)
+                .unwrap_or_else(|| panic!("no net `{path}` in the simulation"))
+        };
+        let side = |sim: &Simulator<'_>, n: u32, half: u64| PortSide {
+            clk: pin(sim, &format!("p{n}_clk60")),
+            dir: pin(sim, &format!("p{n}_ulpi_dir")),
+            nxt: pin(sim, &format!("p{n}_ulpi_nxt")),
+            data_in: pin(sim, &format!("p{n}_ulpi_data_i")),
+            data_out: pin(sim, &format!("p{n}_ulpi_data_o")),
+            data_oe: pin(sim, &format!("p{n}_ulpi_data_oe")),
+            stp: pin(sim, &format!("p{n}_ulpi_stp")),
+            half,
+            next: half,
+            high: false,
+            phy: Phy::new(),
+        };
+        let ports = [side(&sim, 1, 500), side(&sim, 2, 531)];
+        let clk = pin(&sim, "clk");
+        let rst_n = pin(&sim, "rst_n");
+        let en = pin(&sim, "en");
+        let p2_present = pin(&sim, "p2_present");
+        sim.set(clk, bit(false));
+        sim.set(en, bit(true));
+        sim.set(rst_n, bit(false));
+        for port in &ports {
+            sim.set(port.clk, bit(false));
+            sim.set(port.dir, bit(false));
+            sim.set(port.nxt, bit(false));
+            sim.set(port.data_in, Logic::from_u64(0, 8));
+        }
+        let mut pair = Pair {
+            sim,
+            ports,
+            clk,
+            clk_next: CONSOLE_HALF,
+            clk_high: false,
+            now: 0,
+            p2_present,
+            watch_p2: false,
+            p2_gaps: 0,
+        };
+        pair.run_to(3000);
+        pair.sim.set(rst_n, bit(true));
+        assert!(
+            pair.until(8000 * 1062, |p| p.flag("u_p1.u_host.phy_ready")
+                && p.flag("u_p2.u_host.phy_ready")),
+            "the transceivers were never both configured"
+        );
+        pair
+    }
+
+    fn value(&self, name: &str) -> u64 {
+        let path = format!("{}.{name}", self.sim.top_name());
+        let net = self
+            .sim
+            .net(&path)
+            .unwrap_or_else(|| panic!("no net `{path}` in the simulation"));
+        self.sim
+            .get(net)
+            .to_u64()
+            .unwrap_or_else(|| panic!("`{path}` holds x or z"))
+    }
+
+    fn flag(&self, name: &str) -> bool {
+        self.value(name) != 0
+    }
+
+    fn get(&self, net: NetHandle) -> u64 {
+        self.sim
+            .get(net)
+            .to_u64()
+            .unwrap_or_else(|| panic!("`{}` holds x or z", self.sim.net_name(net)))
+    }
+
+    /// Player `n`, 1 or 2, as the console sees it.
+    fn player(&self, n: u32) -> Player {
+        let signed = |v: u64| i64::from(i8::from_le_bytes([(v & 0xFF) as u8]));
+        Player {
+            present: self.flag(&format!("p{n}_present")),
+            buttons: self.value(&format!("p{n}_buttons")) as u16,
+            x: signed(self.value(&format!("p{n}_stick_x"))),
+            y: signed(self.value(&format!("p{n}_stick_y"))),
+            stick_valid: self.flag(&format!("p{n}_stick_valid")),
+        }
+    }
+
+    /// The next edge of any of the three clocks, and every edge at that
+    /// time.
+    fn step(&mut self) {
+        let t = self.ports[0]
+            .next
+            .min(self.ports[1].next)
+            .min(self.clk_next);
+        self.sim.run_for(t - self.now);
+        self.now = t;
+        for i in 0..2 {
+            if self.ports[i].next != t {
+                continue;
+            }
+            if self.ports[i].high {
+                let port = &mut self.ports[i];
+                self.sim.set(port.clk, bit(false));
+                port.high = false;
+                self.sim.set(port.dir, bit(port.phy.dir));
+                self.sim.set(port.nxt, bit(port.phy.nxt));
+                self.sim
+                    .set(port.data_in, Logic::from_u64(u64::from(port.phy.data), 8));
+            } else {
+                let oe = self.get(self.ports[i].data_oe) != 0;
+                let link = LinkOut {
+                    data: if oe {
+                        (self.get(self.ports[i].data_out) & 0xFF) as u8
+                    } else {
+                        0
+                    },
+                    stp: self.get(self.ports[i].stp) != 0,
+                };
+                let port = &mut self.ports[i];
+                if oe == port.phy.dir {
+                    port.phy.problems.push(format!(
+                        "port {} at clock {}: the Link's output enable was {oe} with dir {}",
+                        i + 1,
+                        port.phy.now,
+                        port.phy.dir
+                    ));
+                }
+                self.sim.set(port.clk, bit(true));
+                port.high = true;
+                port.phy.step(&link);
+            }
+            self.ports[i].next += self.ports[i].half;
+        }
+        if self.clk_next == t {
+            self.clk_high = !self.clk_high;
+            self.sim.set(self.clk, bit(self.clk_high));
+            if self.clk_high && self.watch_p2 && self.get(self.p2_present) == 0 {
+                self.p2_gaps += 1;
+            }
+            self.clk_next += CONSOLE_HALF;
+        }
+    }
+
+    fn run_to(&mut self, time: u64) {
+        while self.now < time {
+            self.step();
+        }
+    }
+
+    /// Steps until `done` says so, or `limit` time units have gone by.
+    fn until(&mut self, limit: u64, done: impl Fn(&Pair<'d>) -> bool) -> bool {
+        let end = self.now + limit;
+        while self.now < end {
+            if done(self) {
+                return true;
+            }
+            self.step();
+        }
+        done(self)
+    }
+
+    /// Steps until the two players are `want`, or `limit` time units; what
+    /// they were if not.
+    fn expect(&mut self, want: [Player; 2], limit: u64, what: &str) -> Result<(), String> {
+        if self.until(limit, |p| p.player(1) == want[0] && p.player(2) == want[1]) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{what}: wanted player one {:?} and two {:?}, the console has {:?} and {:?}",
+                want[0],
+                want[1],
+                self.player(1),
+                self.player(2)
+            ))
+        }
+    }
+
+    /// Port `i`'s root device, from 0.
+    fn root(&mut self, i: usize) -> &mut Dev {
+        self.ports[i]
+            .phy
+            .root
+            .as_mut()
+            .expect("something is plugged in")
+    }
+
+    fn unplug(&mut self, i: usize) -> Dev {
+        let phy = &mut self.ports[i].phy;
+        phy.flight = None;
+        phy.reply = None;
+        phy.owed = None;
+        phy.root.take().expect("something was plugged in")
+    }
+
+    fn complaints(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for port in &self.ports {
+            out.extend(port.phy.problems.iter().cloned());
+            if let Some(root) = &port.phy.root {
+                out.extend(root.complaints());
+            }
+        }
+        out
+    }
+}
+
+/// How many tokens of `pid` a port's host has sent to `addr`, `endp`.
+fn tokens_on(phy: &Phy, pid: u8, addr: u8, endp: u8) -> usize {
+    let want = token(pid, addr, endp);
+    phy.packets.iter().filter(|(_, p)| *p == want).count()
+}
+
+/// The two-player story, as a result so that a deliberate fault can be
+/// held to failing it: a pad plugged straight into port 1, a pad behind a
+/// four-port hub in port 2 (a board whose ports only sink VBUS has one),
+/// both enumerated and both polled; reports that differ in every field
+/// delivered each to its own player; one player changing while the other
+/// holds; port 1 unplugged while player two is never absent and keeps
+/// reporting; and port 1 plugged in again.
+fn two_players(pair: &mut Pair<'_>) -> Result<(), String> {
+    // A time unit is a thousandth of port 1's clock.
+    const CLOCKS: u64 = 1000;
+    pair.ports[0].phy.root = Some(gamepad());
+    let mut four = hub(4);
+    four.plug(2, gamepad());
+    pair.ports[1].phy.root = Some(four);
+
+    // Found and not yet heard from: present, and no stick until a report
+    // has said where it is.
+    let idle = Player {
+        present: true,
+        ..NOBODY
+    };
+    pair.expect([idle, idle], 1_500_000 * CLOCKS, "both pads found")?;
+    let p1 = pair.root(0);
+    if !(p1.addr == 1 && p1.configured) {
+        return Err(format!("port 1's pad is at address {}", p1.addr));
+    }
+    let hub_dev = pair.root(1);
+    let (hub_addr, pad_addr) = (hub_dev.addr, hub_dev.behind(2).addr);
+    if (hub_addr, pad_addr) != (1, 2) {
+        return Err(format!(
+            "port 2's hub is at {hub_addr} and its pad at {pad_addr}"
+        ));
+    }
+    pair.watch_p2 = true;
+
+    // Each player's own report, differing in buttons, both axes and the
+    // hat: A and right, the stick right; B, up and left (from the hat),
+    // the stick up.
+    pair.root(0)
+        .set_report(&pad_report(0xFF, 0x80, 1 << 1, HAT_NONE));
+    pair.root(1)
+        .behind(2)
+        .set_report(&pad_report(0x80, 0x00, 1 << 2, 6));
+    let one = pad_player(A | RIGHT, 127, 0);
+    let two = pad_player(B | UP | LEFT, 0, -128);
+    pair.expect([one, two], 200_000 * CLOCKS, "the first reports")?;
+
+    // Both polled, each at its own device's address and nowhere else.
+    let polls = [
+        tokens_on(&pair.ports[0].phy, PID_IN, 1, 1),
+        tokens_on(&pair.ports[1].phy, PID_IN, 2, 1),
+    ];
+    if polls[0] == 0 || polls[1] == 0 {
+        return Err(format!("polls: port 1 {}, port 2 {}", polls[0], polls[1]));
+    }
+    if tokens_on(&pair.ports[1].phy, PID_IN, 1, 1) != 0 {
+        return Err("port 2's hub endpoint was polled".to_owned());
+    }
+
+    // Player one alone changes; player two holds.
+    pair.root(0)
+        .set_report(&pad_report(0x80, 0x80, 1 << 9, HAT_NONE));
+    let one = pad_player(START, 0, 0);
+    pair.expect([one, two], 200_000 * CLOCKS, "player one changing alone")?;
+
+    // Port 1 unplugged: player one goes, every wire with it; player two
+    // stays and keeps reporting.
+    let _gone = pair.unplug(0);
+    pair.expect([NOBODY, two], 200_000 * CLOCKS, "port 1 unplugged")?;
+    let polls_after = tokens_on(&pair.ports[1].phy, PID_IN, 2, 1);
+    pair.root(1)
+        .behind(2)
+        .set_report(&pad_report(0x80, 0x80, 1 << 0, HAT_NONE));
+    let two = pad_player(X, 0, 0);
+    pair.expect(
+        [NOBODY, two],
+        200_000 * CLOCKS,
+        "player two with port 1 empty",
+    )?;
+    if tokens_on(&pair.ports[1].phy, PID_IN, 2, 1) <= polls_after {
+        return Err("port 2 stopped polling when port 1 was unplugged".to_owned());
+    }
+
+    // Port 1 again, with a new pad.
+    pair.ports[0].phy.root = Some(gamepad());
+    pair.expect([idle, two], 1_500_000 * CLOCKS, "port 1 plugged in again")?;
+    pair.root(0)
+        .set_report(&pad_report(0x00, 0xFF, 1 << 3, HAT_NONE));
+    let one = pad_player(Y | LEFT | DOWN, -128, 127);
+    pair.expect([one, two], 200_000 * CLOCKS, "port 1's new pad")?;
+
+    if pair.p2_gaps != 0 {
+        return Err(format!(
+            "player two was absent for {} console clocks while port 1 came and went",
+            pair.p2_gaps
+        ));
+    }
+    let complaints = pair.complaints();
+    if !complaints.is_empty() {
+        return Err(format!(
+            "the bus was misused:\n  {}",
+            complaints.join("\n  ")
+        ));
+    }
+    Ok(())
+}
+
+/// Two pads on two ports, each its own player, through the console's
+/// clock: `two_players` above, on the block as it is.
+#[test]
+fn two_pads_on_two_ports_are_two_players() {
+    let design = pads_design(&[]);
+    let mut pair = Pair::new(&design);
+    if let Err(e) = two_players(&mut pair) {
+        panic!("{e}");
+    }
+}
+
+/// The same story against `usb_hid_pads` with its two players' outputs
+/// exchanged — the wiring mistake a two-port top is likeliest to have.
+/// Both pads still enumerate and every report still arrives, on the other
+/// player; the story must fail.
+#[test]
+fn two_players_exchanged_are_caught() {
+    let design = pads_design(&[
+        (".q     (p1_out)", ".q     (p2_tmp)"),
+        (".q     (p2_out)", ".q     (p1_out)"),
+        (".q     (p2_tmp)", ".q     (p2_out)"),
+    ]);
+    let mut pair = Pair::new(&design);
+    let e = two_players(&mut pair).expect_err("the players were exchanged and the story passed");
+    assert!(
+        e.starts_with("the first reports"),
+        "failed, but not where the players differ: {e}"
+    );
+}
+
+/// `usb_hid_pad_xfer` alone, which is the one part of `usb_hid_pads`
+/// that is not `usb_hid_host`: a bundle changed in one clock and read in
+/// another, unrelated to it. Sixty pairs of changes a cycle apart —
+/// closer together than a crossing takes — each pair after a quiet of
+/// twenty-five cycles, which moves it against the far clock. Every value the
+/// far side shows must be one the near side had, in the order it had
+/// them, and at the end of every quiet the far side must show the near
+/// side's last value.
+///
+/// What this cannot catch: a torn bundle. A simulation has no
+/// metastability and no skew, so the far side reading a value while it
+/// changes is a clean read of the old or the new value here, whatever the
+/// handshake does. That is argued from the RTL — `hold` changes only
+/// while the toggles agree — and not tested.
+fn crossing_story(design: &Design) -> Result<(), String> {
+    enum Act {
+        Change(u64),
+        Wait(u64),
+        Check,
+    }
+    let mut seed = 0x2545_F491_u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        seed >> 33
+    };
+    let mut acts = VecDeque::new();
+    let mut value = 0_u64;
+    for _ in 0..60 {
+        for _ in 0..2 {
+            value = (value + 1 + next() % 0xFFFE) & 0xFFFF;
+            acts.push_back(Act::Change(value));
+            acts.push_back(Act::Wait(0));
+        }
+        acts.push_back(Act::Wait(25));
+        acts.push_back(Act::Check);
+    }
+
+    let mut sim = Simulator::new(design, SimOptions::default()).unwrap_or_else(|d| {
+        panic!(
+            "usb_hid_pad_xfer cannot be simulated: {} problem(s)",
+            d.len()
+        )
+    });
+    let top = sim.top_name().to_owned();
+    let pin = |sim: &Simulator<'_>, name: &str| {
+        sim.net(&format!("{top}.{name}"))
+            .unwrap_or_else(|| panic!("no net `{name}`"))
+    };
+    let (rst_n, sclk, d, dclk, q) = (
+        pin(&sim, "rst_n"),
+        pin(&sim, "sclk"),
+        pin(&sim, "d"),
+        pin(&sim, "dclk"),
+        pin(&sim, "q"),
+    );
+    let (s_half, d_half) = (500_u64, 777_u64);
+    sim.set(sclk, bit(false));
+    sim.set(dclk, bit(false));
+    sim.set(d, Logic::from_u64(0, 16));
+    sim.set(rst_n, bit(false));
+    sim.run_for(2000);
+    sim.set(rst_n, bit(true));
+    let (mut now, mut s_next, mut d_next) = (2000_u64, 2000 + s_half, 2000 + d_half);
+    let (mut s_high, mut d_high) = (false, false);
+
+    // The near side's values, in order, and how far into them the far
+    // side has come.
+    let mut history: Vec<u64> = vec![0];
+    let mut seen_at = 0_usize;
+    let mut seen = 0_u64;
+    let mut checks = 0;
+    let mut waiting = 0_u64;
+    while !acts.is_empty() {
+        let t = s_next.min(d_next);
+        sim.run_for(t - now);
+        now = t;
+        if s_next == t {
+            s_high = !s_high;
+            sim.set(sclk, bit(s_high));
+            s_next += s_half;
+            // The near side's input moves on its clock's falling edge.
+            if !s_high {
+                if waiting > 0 {
+                    waiting -= 1;
+                } else {
+                    while let Some(act) = acts.pop_front() {
+                        match act {
+                            Act::Change(v) => {
+                                history.push(v);
+                                sim.set(d, Logic::from_u64(v, 16));
+                            }
+                            Act::Wait(n) => {
+                                waiting = n;
+                                break;
+                            }
+                            Act::Check => {
+                                let last = *history.last().expect("one at least");
+                                if seen != last {
+                                    return Err(format!(
+                                        "after a quiet the near side has {last:#06x} and \
+                                         the far side shows {seen:#06x}"
+                                    ));
+                                }
+                                checks += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if d_next == t {
+            d_high = !d_high;
+            sim.set(dclk, bit(d_high));
+            d_next += d_half;
+            if !d_high {
+                let shown = sim
+                    .get(q)
+                    .to_u64()
+                    .ok_or_else(|| "q holds x or z".to_owned())?;
+                if shown != seen {
+                    match history[seen_at..].iter().position(|v| *v == shown) {
+                        Some(k) => seen_at += k,
+                        None => {
+                            return Err(format!(
+                                "the far side showed {shown:#06x}, which the near side \
+                                 did not have after {seen:#06x}"
+                            ));
+                        }
+                    }
+                    seen = shown;
+                }
+            }
+        }
+    }
+    assert_eq!(checks, 60, "the story ran to its end");
+    Ok(())
+}
+
+fn xfer_design(faults: &[(&str, &str)]) -> Design {
+    let mut sources = SOURCES.to_vec();
+    sources.push("ip/usb/usb_hid_host/rtl/usb_hid_pads.v");
+    elaborate_top(&sources, "usb_hid_pad_xfer", &[("W", "16")], faults)
+}
+
+#[test]
+fn the_crossing_delivers_every_value_in_order_and_the_last_one() {
+    if let Err(e) = crossing_story(&xfer_design(&[])) {
+        panic!("{e}");
+    }
+}
+
+/// The handshake with its wait taken out: the near side changes `hold`
+/// and toggles whenever its input changes, acknowledged or not. Two
+/// changes close together are two toggles the far side can see as none,
+/// and the last value is lost.
+#[test]
+fn a_crossing_that_does_not_wait_for_its_acknowledge_is_caught() {
+    let design = xfer_design(&[(
+        "if (req == ack_sync[1] && d != hold) begin",
+        "if (d != hold) begin",
+    )]);
+    let e = crossing_story(&design).expect_err("the handshake without its acknowledge passed");
+    assert!(
+        e.contains("after a quiet"),
+        "failed, but not by losing a value: {e}"
+    );
 }
