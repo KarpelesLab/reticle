@@ -621,6 +621,7 @@ rebased since, so the same sources have other hashes on `master`.
 | the commit after it, 4 December | `h264_mvpred`'s partition geometry a register | **10.08 ns**, 437 over 9.0, 1 over 10 | **10.16 ns**, 957 over 9.0, 4 over 10 | the parser's bit window into `h264_cavlc`'s latched decode (`d_tz`, `d_signs`, `d_ctv`); one `h264_residual` path into a multiplier |
 | that and one more, 4 December, **reverted** | `h264_cavlc`'s trailing-ones signs from the latched token length | 11.02 ns, 774 over 9.0, 61 over 10 | 10.79 ns, 666 over 9.0, 55 over 10 | the token queue's valid into the bit reader's window; `h264_tokin`'s state into its mask; the harness's reset |
 | **`master` at `ab1ca62e`**, 6 December | temporal direct (`cee950e0`), CABAC B slices (`ec9451c6`), and the flow's DSP active-low reset fix (`85efd3d1`, `e89849b4`) | **11.46 ns**, 1 174 over 9.0, 243 over 10, **none over 12** | **11.49 ns**, 1 053 over 9.0, 192 over 10, 2 over 11, **none over 12** (run 8 December, `master` at `db0ccfb3`: the flow's own code differs from `ab1ca62e` only in the command line's output check and the single-pad IO tiles' serialisers) | the parser's macroblock kind (`kind_q`) and sub_mb_types (`sub4_q`) into the enables of its own registers (`err_code_q`, `resw_q`, `scl_code_q`, `scl_i_q`) |
+| **`68af2f1b`**, 9 December | `h264_parse`'s which-lists-a-partition-uses a register (`use_q`), not a decode of `kind_q` and `sub4_q` | **11.46 ns**, 1 860 over 9.0, 135 over 10, 5 over 11, **none over 12**; the parser's latest 11.05 | **11.10 ns**, 1 759 over 9.0, 213 over 10, 3 over 11, **none over 12** | seed 1: `h264_deblock`'s `s3_k` (99 sinks) into `pb`, one connection of 9.63 ns over 40 tiles; then the parser's partition and list (`lst_q`, `part_q`) into the enables of `tok_q` and `err_code_q`. Seed 2: those parser paths |
 
 **The decoder with B slices: 11.46 ns, which meets 12.00 ns (83.33
 MHz) by 0.54 ns on one seed** (*run*, 6 December 2026: the command
@@ -688,6 +689,55 @@ are the same two as seed 1's: `err_code_q`'s enable at 11.49 and
 parser's enables are the decoder's limit on both seeds**, and 83.33 MHz
 holds on both with about half a nanosecond; shortening those two paths
 is where any more margin would come from.
+
+**With which lists each partition uses kept in a register, the parser's
+latest is 11.05 and 11.10 ns, and the decoder 11.46 and 11.10** (*run*,
+9 December 2026, the command above at `--place-seed 1` and `2`, on a
+release binary of this branch at `68af2f1b`, the flow's code that of
+`84220ad3`; started at loads of 14 and 21 with other work running, 4 390
+and 2 919 s, 6.96 and 6.85 GB at the most). Whether partition `part_q`
+uses list `lst_q` was decoded every cycle from `kind_q`, `sub4_q` and the
+partitions' lists, in front of `rt` and so of `reads`, `go` and every
+state's enable; `use_q`, eight bits written by mb_type and by each
+sub_mb_type, now holds it, and the decode is a choice among its bits
+(`perf(ip): h264_parse keeps which lists each partition uses in a
+register`; four flip-flop bits more in `reticle synth`'s count, 2 942
+for 2 938, and 56 377 lookup tables before the `LUT6_2` pairing for
+56 456). `tests/ip_h264_parse.rs` and `tests/ip_h264_dec.rs` pass
+unchanged, and the parser's two B-slice tests fail if a B_8x8's lists
+are written wrong into `use_q`.
+
+| | seed 1, before → after | seed 2, before → after |
+|---|---|---|
+| the decoder's latest | 11.46 → **11.46** ns | 11.49 → **11.10** ns |
+| the parser's latest, into itself | 11.46 → 11.05 | 11.49 → 11.10 |
+| `err_code_q`'s enable | 11.46 → 10.67 | 11.49 → 10.14 (from `ap_qp`) |
+| `resw_q`'s enable | 11.40 → 9.72 | 11.48 → 9.87 |
+| endpoints over 10 starting in the parser (itself and `h264_cabac`) | 228 → 78 | 168 → 171 |
+| endpoints over 9.0 / 10 / 11 / 12 | 1 174 / 243 / 27 / 0 → 1 860 / 135 / 5 / 0 | 1 053 / 192 / 2 / 0 → 1 759 / 213 / 3 / 0 |
+
+Both builds routed every signal, 92 331 of 92 331, and every one of the
+19 125 clock pins on the global clock network; **every set bit decoded
+back — 3 594 352 over 18 001 tiles at seed 1, 3 549 754 over 17 954 at
+seed 2 — with 0 unexplained, no tile without a segbits file and no
+frame with a wrong ECC, and the arcs exactly the router's** and the
+block RAM ties added. Round 2's placement was kept at both (19.05 and
+19.85 ns estimated).
+
+So the paths this was aimed at are shorter on both seeds, by 0.8 ns
+and more for `err_code_q` and 1.6 ns for `resw_q`, and seed 2 has 0.90
+ns inside 12.00 where it had 0.51. **Seed 1's figure did not move**:
+its latest is now `h264_deblock`'s, `s3_k` into `pb`, two lookup tables
+whose first input crosses 40 tiles in 9.63 ns from a register of 99
+sinks — a placement of that seed's, not logic depth (`h264_deblock`'s
+latest at this seed was 10.06 before). The parser's own latest is now the
+partition and list registers (`part_q`, `lst_q`) through `use_q`'s
+choice, `rt`, `reads` and `go` into the enables of `tok_q` and
+`err_code_q`, seven lookup tables and a wide multiplexer at seed 2: what is left in the parser
+is `go` itself, which every state's writes hang on. More endpoints are
+over 9.0 than before at both seeds, and fewer over 10 at seed 1; what
+the placer made of the change below 10 ns was not separated from the
+seed.
 
 The two builds of `8522d4ca` were made on 4 December 2026 with a binary
 of `origin/master` at `5e2e9972` (the branch rebased onto it, nothing of
