@@ -1137,7 +1137,7 @@ itself carries small sets written for this repository.
 | `cpu5a22`, `ppu5c77` | Peter Lemon's `PeterLemon/SNES` test ROMs: processor instruction tests, PPU feature demos per mode, with source | **no licence file** (*checked*: GitHub reports none). They may be fetched and run; nothing derived from them may be committed, and that includes expected-output images | `CPUTest` **run** (§6.8): all 23 `CPU` ROMs to their end with no `FAIL`; `SPC700/INC`'s sound program on the module, all 14 tests. *This cell read "planned"*; the PPU demos are not run |
 | the console, `w65c816`, `spc700`, the loader | `gilyon/snes-tests` (processor and SPC instruction tests that report on screen). *This row used to read "`cpu5a22` timing": the ROMs' READMEs say they test no timing* | MIT (*checked*: the `LICENSE` file) | **run: `cputest-basic` and `spctest` both say `Success` on the console** (§6.8) |
 | `cpu5a22`, `ppu5c77` timing | `undisbeliever/snes-test-roms`: HDMA, IRQ and auto-joypad timing, with source | zlib (*checked* through GitHub's licence field) | planned |
-| `snes_apu` (loader, timers, ports) | none independent: a main-processor model and programs written here, `tests/ip_snes_apu.rs` | — | **run: 12 of 12 tests, and a thirteenth `#[ignore]`d that was run too; a reading held to itself** (§6.4). *This cell read "11 of 11"; tests have been added since* |
+| `snes_apu` (loader, timers, ports) | none independent: a main-processor model and programs written here, `tests/ip_snes_apu.rs` | — | **run: 13 of 13 tests, and a fourteenth `#[ignore]`d that was run too; a reading held to itself** (§6.4). *This cell read "11 of 11", then "12 of 12"; tests have been added since* |
 | `snes_apu` | blargg's SPC and DSP test ROMs (`spc_dsp6`, `spc_smp`, `spc_timer`, `spc_mem_access_times`) | **looked for and not found** (§6.7): no licence is stated where they are discussed or linked. *This row used to say "not checked"* | **not fetched** |
 | `sdsp` | none that is single-step, and **none independent**: `tools/sdsp_model.py`, a model written here from the same documentation, compared sample for sample (`tests/ip_sdsp.rs`) | — | **run: 7 260 of 7 260 samples in the gate, 20 000 of 20 000 in the ignored run; one reading written twice** (§6.6) |
 
@@ -1262,8 +1262,9 @@ outputs' changes.
   description.** A misreading shared by the loader and by the test's
   main processor passes. What would measure it is a sound driver
   somebody else wrote, or blargg's ROMs, and neither has been run.
-- Thirteen deliberate faults, three in the loader's source and ten in
-  the RTL — four of those in how the DSP shares the RAM and the
+- Fifteen deliberate faults (thirteen until 9 December 2026, when two in
+  a timer's enable were added), three in the loader's source and twelve
+  in the RTL — four of those in how the DSP shares the RAM and the
   registers, and a fifth, added with the echo on 2 December, in where
   the echo's write lands — each fail the check they should. (This
   sentence said twelve and nine until 4 December; it was written before
@@ -1569,6 +1570,21 @@ took 442 s for 9.8 million) is sixteen hours; it has not been run that
 far. `lemon_cputest_roms_mark_every_result_pass` now gives an SPC700
 ROM 150 million clocks and 88 million more for each wait in its sound
 program's source, so a run made is a run that fits.
+
+*Re-checked on 9 December 2026*, the question having been listed as
+open again in a handoff written before the above landed. The timer
+rules (rates of 128 and 16 processor cycles, zero meaning 256, a
+four-bit output cleared by reading, an enable from 0 to 1 clearing the
+count and the output) were read again against the SNESdev wiki's
+"S-SMP" page and the RTL: as built. `ACLK_INC` = 399 955 = 2²⁴ × 2.048
+/ 85.909, so the 88 million clocks a wait is right. The enable, which
+no test held, now has a gate test and two deliberate faults
+(`tests/ip_snes_apu.rs`). Run again: the wait test **1 048 563
+cycles**; the seven sound programs **162 of 162**, each report
+1 048 560 to 1 048 600 cycles after the last (3 707 s). **The timers
+are not at fault, and nothing in the RTL changed.** The whole ROM on
+the console has still not been run (sixteen hours), and no part's
+timer has been measured.
 
 ## 7. The order to build in
 

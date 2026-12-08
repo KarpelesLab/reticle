@@ -259,11 +259,12 @@ with the test playing the main processor on the four ports.
 | `a_boot_rom_can_come_from_a_file_instead` | `IPL_FROM_FILE` = 1 not running the file's 64 bytes. It was seen to fail: with the file's name misspelt the ports read zero | that a missing file is *reported*: the compiled simulator loads nothing and says nothing, and the module then runs whatever zeros are |
 | `control_clears_the_ports_it_names` | the wrong pair of ports cleared, or none | what happens when the main processor writes in the same clock: a choice here, measured nowhere |
 | `the_timers_count_at_their_rates` | a wrong rate, target zero not meaning 256, an output that does not wrap at sixteen, that does not clear when read or that reads other than what it held | a wrong **phase** — the first count after an enable is only required within one period — and the part's behaviour when a tick and a read coincide |
-| `a_test_rom_s_millisecond_wait_takes_its_ticks` (and, ignored, `the_test_roms_millisecond_wait_takes_a_second`) | Peter Lemon's SPC700 ROMs' wait loop, byte for byte, taking other than 32 × 128 cycles a pass: a wrong 8 kHz divider or target, or a `bbc` poll that loses or doubles counts | the divider's phase within a tick; whether writing `CONTROL` with a timer's bit already set restarts it |
-| `each_deliberate_fault_is_caught` | a check that stopped being able to fail on one of thirteen faults: three in the loader, ten in the RTL, five of those in how the DSP is wired in | a fault not on the list; and nothing here puts a fault in the **timing** argument above |
+| `a_test_rom_s_millisecond_wait_takes_its_ticks` (and, ignored, `the_test_roms_millisecond_wait_takes_a_second`) | Peter Lemon's SPC700 ROMs' wait loop, byte for byte, taking other than 32 × 128 cycles a pass: a wrong 8 kHz divider or target, or a `bbc` poll that loses or doubles counts | the divider's phase within a tick; whether writing `CONTROL` with a timer's bit already set restarts it (the next row holds that) |
+| `enabling_a_timer_restarts_it_and_rewriting_its_bit_does_not` | an enable going from 0 to 1 that does not clear the output or restart the count; a write of the bit over a set bit that restarts the timer — the ROMs above do that once a wait | a restart that clears the output but keeps the count (its first count comes early by less than the divider's phase allows); and it is a reading — the SNESdev wiki's "transition from clear to set" — that both it and Fullsnes's "0 = Disable, set TnOUT = 0" agree with here, not a measurement |
+| `each_deliberate_fault_is_caught` | a check that stopped being able to fail on one of fifteen faults: three in the loader, twelve in the RTL, five of those in how the DSP is wired in and two in a timer's enable. *Thirteen and ten until 9 December 2026* | a fault not on the list; and nothing here puts a fault in the **timing** argument above |
 | `reset_reaches_the_ready_signature_with_no_x` | an `x` from uninitialised RAM reaching a port on the four-state simulator | |
 
-Two of the thirteen faults are worth a paragraph each, and so is one
+Two of the faults are worth a paragraph each, and so is one
 thing the test heard that was not a fault. A loader that **does not
 wait for a block's first index** — it goes straight to comparing — was
 put in and every test passed. The test's main processor wrote its next
@@ -338,6 +339,26 @@ A wait is 88 million of the console's clocks, so the 150 million was
 the budget. This is a program that works with this reading of the
 timer, not a measurement of the part's: the ROM would pass a timer a
 few percent off, and reads one bit of one timer.
+
+*Re-checked on 9 December 2026*, when the question was put again as
+"open" (the handoff of 3 December had been written before the account
+above landed). The timers against what the documents say: timers 0 and
+1 tick every 128 processor cycles and timer 2 every 16 (8 and 64 kHz of
+the 1.024 MHz cycle rate), a target of zero is 256, the output is four
+bits cleared by being read, and an enable going from 0 to 1 clears the
+count and the output (the SNESdev wiki's "S-SMP" page, read again that
+day; Fullsnes as quoted in `docs/snes.md` §3.5) — all as built. The
+console's `ACLK_INC` of 399 955 is 2²⁴ × 2.048 MHz / 85.909 MHz, so
+the harness's 88 million clocks a wait is right. The enable, which no
+test held, now has one,
+`enabling_a_timer_restarts_it_and_rewriting_its_bit_does_not`, with
+two deliberate faults. And the runs again, after the rebase: the
+ignored wait test **1 048 563 cycles**; all seven sound programs **162
+of 162 reported passed**, each report 1 048 560 to 1 048 600 cycles
+after the last (3 707 s for the seven at a load of about 15). **Nothing
+was wrong with the timers and nothing in the RTL changed.** Still not
+done: the whole ROM on the console (about sixteen hours of simulation),
+and any measurement of a part's timer.
 
 ## Not verified at all
 
