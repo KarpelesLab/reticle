@@ -375,7 +375,10 @@ endmodule
 
 // One texture coordinate as a tile sees it: shifted as the tile says and
 // made relative to the tile's corner; then, when the tile clamps, held
-// between its two corners, where it has no fraction. The texel is the
+// between its two corners, where it has no fraction. Past the far corner
+// it is that corner's whole texel less the near one's (this was the
+// difference of the corners taken whole, which nothing held;
+// angrylion-rdp-plus has this, docs/n64.md section 10). The texel is the
 // low sixteen bits of a signed index — all that the mirror and the mask
 // can reach — and the fraction is the filter's five bits.
 //
@@ -398,7 +401,8 @@ module n64_rdp_axis (
     wire [12:0]        max     = {1'b0, high} - {1'b0, low};
     wire               under   = rel[21];
     wire               over    = !under && (max[12] || rel[21:3] >= {7'd0, max[11:0]});
-    wire [9:0]         top     = max[12] ? 10'd0 : max[11:2];
+    wire [10:0]        whole   = {1'b0, high[11:2]} - {1'b0, low[11:2]};
+    wire [9:0]         top     = whole[10] ? 10'd0 : whole[9:0];
     assign texel = !clamp ? rel[20:5] : under ? 16'd0 : over ? {6'd0, top} : rel[20:5];
     assign frac  = clamp && (under || over) ? 5'd0 : rel[4:0];
 endmodule
@@ -684,6 +688,7 @@ module n64_rdp (
     reg [63:0] r_st;
     reg        r_flip;
     reg [9:0]  r_x0, r_y0;
+    reg [1:0]  r_xf;
 
     // ---- the primitive ---------------------------------------------------------
     reg        e_lm, p_shade, p_tex, p_rect, p_z;
@@ -942,12 +947,15 @@ module n64_rdp (
     reg  [7:0]  tm_lo [0:1023];
     reg  [7:0]  tm_he [0:1023];
     reg  [7:0]  tm_ho [0:1023];
-    reg  [7:0]  pl_e [0:255];
-    reg  [7:0]  pl_o [0:255];
+    // The upper half again, as the palette: an entry's four copies, the
+    // filter's four taps reading one each.
+    reg  [7:0]  pl_e [0:1023];
+    reg  [7:0]  pl_o [0:1023];
+    reg  [1:0]  cor_c, cor_d, cor_e;
     reg  [7:0]  q_le, q_lo, q_he, q_ho, q_pe, q_po;
     wire [9:0]  tm_ad = loading ? tw_word : tr_word;
-    wire [7:0]  pl_ad = loading ? tw_word[9:2] : pal_ix;
-    wire        pl_we = tw_half && tw_word[1:0] == 2'd0;
+    wire [9:0]  pl_ad = loading ? tw_word : {pal_ix, cor_e};
+    wire        pl_we = tw_half;
     always @(posedge clk) begin
         if (tw_even && !tw_half)
             tm_le[tm_ad] <= tw_de;
@@ -1231,7 +1239,10 @@ module n64_rdp (
     wire        la       = need_n && e_lm;
     assign      lb       = need_n && !e_lm;
     wire        has2     = need_0 && need_1;
-    wire        filt     = om_filt && !copy_mode;
+    // Through a palette a point-sampled texel is fetched four times too:
+    // the same texel, each tap reading its own copy of the entry, weighed
+    // by the filter.
+    wire        filt     = (om_filt || om_tlut) && !copy_mode;
     // Depth in this primitive: read before a piece, written after it;
     // and a triangle's, brought to the line's first pixel with the rest.
     wire        z_rd     = om_zcmp && !om_cyc[1];
@@ -1566,11 +1577,21 @@ module n64_rdp (
     wire signed [26:0] step_t = (copy_mode && r_flip) ? pt1 >>> 2 : pt1;
     wire signed [27:0] sum_s  = $signed({st_s0, 5'd0}) + step_s;
     wire signed [27:0] sum_t  = $signed({st_t0, 5'd0}) + step_t;
-    // Outside copy mode a coordinate is sixteen bits and wraps.
+    // Outside copy mode a rectangle's coordinates are a triangle's: the
+    // one that follows X starts a quarter of its step back for each
+    // quarter its left edge is into the pixel, at half the precision of
+    // the five bits below s10.5 (the model's attr_at; this said the
+    // coordinate started whole at the corner pixel, which
+    // angrylion-rdp-plus does not, docs/n64.md section 10). A coordinate
+    // is sixteen bits and wraps.
+    wire signed [18:0] fq_s  = r_flip ? 19'sd0 : $signed({1'b0, r_xf}) * st_ds;
+    wire signed [18:0] fq_t  = r_flip ? $signed({1'b0, r_xf}) * st_dt : 19'sd0;
+    wire signed [28:0] r6_s  = $signed({st_s0, 6'd0}) - ((fq_s + 19'sd1) >>> 1) + $signed({ps1, 1'b0});
+    wire signed [28:0] r6_t  = $signed({st_t0, 6'd0}) - ((fq_t + 19'sd1) >>> 1) + $signed({pt1, 1'b0});
     wire signed [22:0] co_s = copy_mode ? sum_s[27:5]
-                            : p_rect ? {{7{sum_s[20]}}, sum_s[20:5]} : {{7{as1[15]}}, as1};
+                            : p_rect ? {{7{r6_s[21]}}, r6_s[21:6]} : {{7{as1[15]}}, as1};
     wire signed [22:0] co_t = copy_mode ? sum_t[27:5]
-                            : p_rect ? {{7{sum_t[20]}}, sum_t[20:5]} : {{7{at1[15]}}, at1};
+                            : p_rect ? {{7{r6_t[21]}}, r6_t[21:6]} : {{7{at1[15]}}, at1};
 
     // Perspective: S and T divided by W, with 7FFF as one, through one
     // reciprocal — W's fifteen bits shifted up until the top one is set,
@@ -1748,13 +1769,13 @@ module n64_rdp (
     wire [3:0]  t_mask_s  = w_ta[7:4];
     wire [9:0]  ss_w, ts_w;
     n64_rdp_wrap u_wrap_s (
-        .whole  (si_b + {15'd0, corner[0]}),
+        .whole  (si_b + {15'd0, corner[0] && om_filt}),
         .mirror (t_mir_s),
         .mask   (t_mask_s),
         .texel  (ss_w)
     );
     n64_rdp_wrap u_wrap_t (
-        .whole  (ti_b + {15'd0, corner[1]}),
+        .whole  (ti_b + {15'd0, corner[1] && om_filt}),
         .mirror (t_mir_t),
         .mask   (t_mask_t),
         .texel  (ts_w)
@@ -1769,8 +1790,9 @@ module n64_rdp (
     reg  [8:0]  row_d;
     reg         todd_d;
     // A texel's byte address: the row's, plus S in the tile's size, with
-    // bit 2 turned on an odd row. A 32-bit texel is at half that address
-    // in both halves.
+    // bit 2 turned on an odd row. A 32-bit texel is two bytes of each
+    // half at the address a 16-bit one has (this said half the row's
+    // address, which nothing held; docs/n64.md section 10).
     wire [8:0]  d_tmem = tg_d[1] ? ta2[32:24] : ta[32:24];
     wire [1:0]  d_size = tg_d[1] ? ta2[43:42] : ta[43:42];
     wire [1:0]  e_size = tg_e[1] ? ta2[43:42] : ta[43:42];
@@ -1781,8 +1803,7 @@ module n64_rdp (
     wire [11:0] tx_off = d_size == 2'd0 ? {3'd0, ss_d[9:1]} : d_size == 2'd1 ? {2'd0, ss_d}
                                                             : {1'b0, ss_d, 1'b0};
     wire [11:0] tx_a   = ({tx_row, 3'd0} + tx_off) ^ {9'd0, todd_d, 2'b00};
-    wire [10:0] tx_a32 = ({tx_row, 2'd0} + {ss_d, 1'b0}) ^ {8'd0, todd_d, 2'b00};
-    assign tr_word = d_size == 2'd3 ? tx_a32[10:1] : tx_a[10:1];
+    assign tr_word = tx_a[10:1];
     reg         half_e, odd_e, nib_e;
     wire [7:0]  tx_even = half_e ? q_he : q_le;
     wire [7:0]  tx_odd  = half_e ? q_ho : q_lo;
@@ -1791,9 +1812,11 @@ module n64_rdp (
     wire [31:0] raw_w   = e_size == 2'd3 ? {q_le, q_lo, q_he, q_ho}
                         : e_size == 2'd2 ? {16'd0, tx_even, tx_odd}
                         : e_size == 2'd1 ? {24'd0, tx_byte} : {28'd0, tx_nib};
-    // A CI4's index has the tile's palette above it; a wider texel's is
-    // its low byte.
-    assign pal_ix = e_size == 2'd0 ? {t_pal, tx_nib} : raw_w[7:0];
+    // A CI4's index has the tile's palette above it; a CI8's is its
+    // byte, and a 16- or 32-bit texel's its top byte (this said the low
+    // byte, which nothing held; docs/n64.md section 10).
+    assign pal_ix = e_size == 2'd0 ? {t_pal, tx_nib} : e_size == 2'd1 ? raw_w[7:0]
+                  : e_size == 2'd2 ? raw_w[15:8] : raw_w[31:24];
     reg  [31:0] raw_f;
     wire [15:0] pal_w   = {q_pe, q_po};
     wire [15:0] c_value = om_tlut ? pal_w : raw_f[15:0];
@@ -1901,6 +1924,9 @@ module n64_rdp (
         ss_c   <= ss_w;
         ts_c   <= ts_w;
         slot_c <= slot;
+        cor_c  <= corner;
+        cor_d  <= cor_c;
+        cor_e  <= cor_d;
         wt_c   <= slot[0] ? wt_s : wt_t;
         mid_c  <= om_mid && sf_b == 5'd16 && tf_b == 5'd16;
         vc     <= vb;
@@ -2217,6 +2243,7 @@ module n64_rdp (
                             r_st <= 64'd0;
                         r_flip <= op == 6'h25;
                         r_x0   <= c[23:14];
+                        r_xf   <= c[13:12];
                         r_y0   <= c[11:2];
                         state  <= S_INIT;
                     end else if (op == 6'h30 || op == 6'h33 || op == 6'h34) begin

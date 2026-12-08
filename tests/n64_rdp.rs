@@ -1605,7 +1605,17 @@ fn a_texture_rectangle_samples_its_tile_in_one_cycle_mode() {
             set_texture_image(size, 8, TEX),
             set_tile(7, format, size, 0, 0, 0),
             extent(0x33, 7, 0, 0, texels - 1, 0x800 / words),
-            set_tile(0, format, size, words, 0, 1 << 20),
+            // A 32-bit tile's line counts each half's words: half the
+            // row's (this test gave the whole row's, when the model
+            // halved the row's address instead; docs/n64.md section 10).
+            set_tile(
+                0,
+                format,
+                size,
+                if size == 3 { words / 2 } else { words },
+                0,
+                1 << 20,
+            ),
             extent(0x32, 0, 0, 0, 3 << 2, 1 << 2),
             // bi_lerp_0: the filter is a filter and not the YUV converter.
             other_modes(NO_DITHER | 2 << 8 | 1 << 43 | modes),

@@ -543,7 +543,7 @@ fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
 #[test]
 fn the_rdp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 8 + 18 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 9 + 18 * CORPUS.0 as usize);
     let written: usize = cases.iter().map(|c| c.out.len()).sum();
     assert!(written > 5000, "the corpus draws: {written} words");
     let bursts = run_all(rdp_design(), cases);
@@ -988,13 +988,28 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "a rectangle's S does not wrap at sixteen bits",
-            ": p_rect ? {{7{sum_s[20]}}, sum_s[20:5]} : {{7{as1[15]}}, as1};",
-            ": p_rect ? sum_s[27:5] : {{7{as1[15]}}, as1};",
+            ": p_rect ? {{7{r6_s[21]}}, r6_s[21:6]} : {{7{as1[15]}}, as1};",
+            ": p_rect ? r6_s[28:6] : {{7{as1[15]}}, as1};",
         ),
         (
             "outside copy mode S moves a quarter of DsDx a pixel too",
-            "wire signed [26:0] step_s = (copy_mode && !r_flip) ? ps1 >>> 2 : ps1;",
-            "wire signed [26:0] step_s = !r_flip ? ps1 >>> 2 : ps1;",
+            "- ((fq_s + 19'sd1) >>> 1) + $signed({ps1, 1'b0});",
+            "- ((fq_s + 19'sd1) >>> 1) + $signed({ps1 >>> 2, 1'b0});",
+        ),
+        (
+            "a rectangle's S starts whole at its corner pixel",
+            "- ((fq_s + 19'sd1) >>> 1) + $signed({ps1, 1'b0});",
+            "+ $signed({ps1, 1'b0});",
+        ),
+        (
+            "a clamped coordinate's top is the corners' difference taken whole",
+            "wire [10:0]        whole   = {1'b0, high[11:2]} - {1'b0, low[11:2]};",
+            "wire [10:0]        whole   = {1'b0, max[11:2]};",
+        ),
+        (
+            "a palette's four copies are read as one",
+            "wire [9:0]  pl_ad = loading ? tw_word : {pal_ix, cor_e};",
+            "wire [9:0]  pl_ad = loading ? tw_word : {pal_ix, 2'd0};",
         ),
         (
             "perspective is ignored",
@@ -1064,8 +1079,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "a tile whose far corner is before its near one clamps to it all the same",
-            "wire [9:0]         top     = max[12] ? 10'd0 : max[11:2];",
-            "wire [9:0]         top     = max[11:2];",
+            "wire [9:0]         top     = whole[10] ? 10'd0 : whole[9:0];",
+            "wire [9:0]         top     = whole[9:0];",
         ),
         (
             "S is clamped to T's far corner",
@@ -1074,8 +1089,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "the filter is ignored",
-            "wire        filt     = om_filt && !copy_mode;",
-            "wire        filt     = 1'b0;",
+            "wire        filt     = (om_filt || om_tlut) && !copy_mode;",
+            "wire        filt     = om_tlut && !copy_mode;",
         ),
         (
             "the filter starts from the near corner always",
@@ -1153,14 +1168,14 @@ fn a_broken_rdp_does_not_pass() {
             "if (1'b0)\n            tex_w = tex_pal;",
         ),
         (
-            "a wide texel's palette index is its first byte",
-            "assign pal_ix = e_size == 2'd0 ? {t_pal, tx_nib} : raw_w[7:0];",
-            "assign pal_ix = e_size == 2'd0 ? {t_pal, tx_nib} : tx_byte;",
+            "a wide texel's palette index is its low byte",
+            ": e_size == 2'd2 ? raw_w[15:8] : raw_w[31:24];",
+            ": e_size == 2'd2 ? raw_w[7:0] : raw_w[7:0];",
         ),
         (
-            "a 32-bit texel is addressed as a 16-bit one",
-            "assign tr_word = d_size == 2'd3 ? tx_a32[10:1] : tx_a[10:1];",
+            "a 32-bit texel's row is at half its address",
             "assign tr_word = tx_a[10:1];",
+            "assign tr_word = d_size == 2'd3 ? (({tx_row, 2'd0} + {ss_d, 1'b0}) ^ {8'd0, todd_d, 2'b00}) >> 1 : tx_a[10:1];",
         ),
         (
             "a 32-bit texel's halves are exchanged",

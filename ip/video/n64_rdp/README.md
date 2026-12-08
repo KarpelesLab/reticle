@@ -687,6 +687,18 @@ to. `docs/n64.md` section 10 has the table rule by rule; in short:
   No console's picture of depth or dither has been compared: snapper64
   has no depth group, and of libdragon's tests that were read none
   draws through a Z-buffer (`docs/n64.md` section 8).
+- **A second reading, not a console** (added 2026-12-09):
+  angrylion-rdp-plus, run as a black box on the same lists
+  (`tests/n64_rdp_angrylion.rs`; `docs/n64.md` section 10, "A second
+  reading", has the figures). It matches the console in every
+  snapper64 group the model matches. Where it and the model disagreed
+  on textures, four rules were changed in both the model and this RTL
+  to its reading — a rectangle's coordinate along X starting where its
+  edge is in the pixel, a clamp's top texel, a 32-bit tile's row
+  address, a palette read through each tap's own copy and by a wide
+  texel's top byte — and the fault test has a fault for each. What it
+  agrees with is two readings agreeing; what it disagrees with and was
+  not changed is listed there with the reason.
 - **Chosen, where nothing was recalled either**: the perspective
   divider's table and its rounding, and what a W of nothing does. The
   quotient's low bits are the model's and not the console's.

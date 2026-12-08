@@ -1773,6 +1773,97 @@ fn zbuffer_print() -> Case {
 /// The registers on their own: masking, START held while pending, an
 /// empty transfer, FREEZE pausing and resuming, FLUSH, and a command
 /// split over two writes of END.
+/// What two rules turn on that the generated cases reached only by
+/// chance, and stopped reaching when the corpus was made again on
+/// 2026-12-09 (texture coordinates changed under it):
+///
+/// * memory's dz, whose two low bits are a depth word's ninth bits:
+///   a row written at the primitive's depth with a dz of 4 (its code
+///   0b0010, the ninth bits differing), one with a dz of 64 (0b0110),
+///   then each compared, as a decal, with pixels a step deeper apiece —
+///   one and eight — so that the slack memory's dz gives decides where
+///   along the row they stop being drawn;
+/// * COMBINED's alpha as the colour's C in the second cycle: the
+///   primitive's colour times its alpha, 0x80.
+fn slack_print() -> Case {
+    let rect = |x0: u64, y0: u64, x1: u64, y1: u64| {
+        op(0x36) | (x1 << 2) << 44 | (y1 << 2) << 32 | (x0 << 2) << 12 | y0 << 2
+    };
+    let mut list = vec![
+        op(0x3F) | 2 << 51 | 15 << 32 | u64::from(ZBUF),
+        op(0x2D) | (16 << 2) << 12 | (16 << 2),
+        op(0x2F) | 3 << 52,
+        op(0x37) | 0xFFFC_FFFC,
+        op(0x36) | (15 << 2) << 44 | (3 << 2) << 32,
+        op(0x3F) | 2 << 51 | 15 << 32 | u64::from(IMAGE),
+        op(0x3E) | u64::from(ZBUF),
+        op(0x3C) | 3 << 6 | 3,
+        op(0x3A) | 0x8040_C0FF,
+        // Written, not compared, at the primitive's depth.
+        op(0x2F) | 3 << 38 | 3 << 36 | 1 << 5 | 1 << 2,
+        op(0x2E) | 0x1000 << 16 | 4,
+        rect(0, 0, 16, 1),
+        op(0x2E) | 0x1000 << 16 | 64,
+        rect(0, 1, 16, 2),
+        // Compared as decals, not written, a pixel a step deeper each:
+        // a decal is drawn while within the slack of memory's depth.
+        op(0x27),
+        op(0x3A) | 0x20F0_40FF,
+        op(0x2F) | 3 << 38 | 3 << 36 | 3 << 10 | 1 << 4 | 1 << 2,
+    ];
+    for (row, step) in [(0u64, 1u64), (1, 8)] {
+        for k in 0..16u64 {
+            list.push(op(0x2E) | (0x1000 + k * step) << 16);
+            list.push(rect(k, row, k + 1, row + 1));
+        }
+    }
+    // 2-cycle: the first cycle PRIMITIVE and its alpha; the second
+    // PRIMITIVE times COMBINED's alpha, and COMBINED's alpha.
+    list.extend([
+        op(0x27),
+        op(0x2F) | 1 << 52 | 3 << 38 | 3 << 36,
+        op(0x3C)
+            | 15 << 52
+            | 31 << 47
+            | 7 << 44
+            | 7 << 41
+            | 3 << 37
+            | 7 << 32
+            | 15 << 28
+            | 15 << 24
+            | 7 << 21
+            | 7 << 18
+            | 3 << 15
+            | 7 << 12
+            | 3 << 9
+            | 7 << 6
+            | 7 << 3,
+        op(0x3A) | 0x8040_C080,
+        rect(0, 2, 16, 4),
+        op(0x29),
+    ]);
+    let end = LIST + 8 * list.len() as u32;
+    let mut case = Case {
+        name: "slack_print".to_owned(),
+        list,
+        accesses: vec![
+            Access {
+                write: true,
+                reg: 0,
+                value: LIST,
+            },
+            Access {
+                write: true,
+                reg: 1,
+                value: end,
+            },
+        ],
+        ..Case::default()
+    };
+    run_on_executor(&mut case);
+    case
+}
+
 fn registers() -> Case {
     let list = vec![
         op(0x3F) | 2 << 51 | 7 << 32 | u64::from(IMAGE),
@@ -2060,6 +2151,7 @@ pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
         blend_print(),
         depth_print(),
         zbuffer_print(),
+        slack_print(),
     ];
     for n in 0..count {
         for (kind, fill, size, shade) in [

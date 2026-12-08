@@ -1016,7 +1016,7 @@ impl Rdp {
     /// four channels; and with `tlut_en` the texel is an index into the
     /// palette, whose entries are RGBA16 or IA16 by `tlut_type` `[W:
     /// Commands, Set Other Modes]`.
-    fn decode(&mut self, tile: &Tile, raw: u32) -> [i32; 4] {
+    fn decode(&mut self, tile: &Tile, raw: u32, copy: u32) -> [i32; 4] {
         let five = |v: u32| ((v & 31) << 3 | (v & 31) >> 2) as i32;
         let four = |v: u32| ((v & 15) << 4 | (v & 15)) as i32;
         let sixteen = |w: u32, ia: bool| {
@@ -1033,11 +1033,16 @@ impl Rdp {
             }
         };
         if self.mode(47) {
+            // A 16- or 32-bit texel indexes by its top byte. This said
+            // its low byte, which nothing held; angrylion-rdp-plus takes
+            // the top one (`tests/n64_rdp_angrylion.rs`).
             let index = match tile.size {
                 0 => u32::from(tile.palette) << 4 | raw,
-                _ => raw & 0xFF,
+                1 => raw & 0xFF,
+                2 => raw >> 8 & 0xFF,
+                _ => raw >> 24,
             };
-            let a = 0x800 + index * 8;
+            let a = 0x800 + index * 8 + copy * 2;
             let w = u32::from(self.tmem[(a & 0xFFF) as usize]) << 8
                 | u32::from(self.tmem[((a + 1) & 0xFFF) as usize]);
             return sixteen(w, self.mode(46));
@@ -1073,24 +1078,48 @@ impl Rdp {
     /// `step_x` pixels along its line and `step_y` lines down: S, T and W
     /// as 32 bits whose upper half is s10.5.
     ///
-    /// A rectangle's are its S and T at its upper-left pixel plus a whole
-    /// DsDx a pixel and DtDy a line, exchanged when flipped `[W:
-    /// Commands, Texture Rectangle]`; nothing is corrected for where in
-    /// the pixel the corner is, and W is zero. A triangle's are
+    /// A rectangle's are a triangle's — "a left-major triangle" `[W:
+    /// Commands, Texture Rectangle]` — whose S changes by DsDx along X
+    /// and T by DtDy down the edge and along Y, exchanged when flipped,
+    /// through [`Rdp::attr_at`]; W is zero. So the coordinate along X
+    /// starts back by the fraction of the pixel its left edge is in.
+    /// **This said** "S and T at its upper-left pixel plus a whole DsDx a
+    /// pixel … nothing is corrected for where in the pixel the corner
+    /// is"; angrylion-rdp-plus corrects, as the triangle arithmetic
+    /// snapper64 checked does (`tests/n64_rdp_angrylion.rs`), and no
+    /// console picture of a rectangle has said either. A triangle's are
     /// [`Rdp::attr_at`]'s, **`[R]` by analogy with shade**: no console
     /// picture has a texture in it.
     fn coords(px: &Px, step_x: i32, step_y: i32) -> Option<[i32; 3]> {
         match px.prim.tex {
             Tex::None => None,
-            Tex::Rect { st, flip, x0, y0 } => {
+            Tex::Rect { st, flip, .. } => {
                 let [s0, t0, dsdx, dtdy] = st.map(i32::from);
-                let (dx, dy) = (px.x - x0 + step_x, px.span.y - y0 + step_y);
-                let (along_s, along_t) = if flip { (dy, dx) } else { (dx, dy) };
-                Some([
-                    (s0 << 16).wrapping_add((dsdx << 11).wrapping_mul(along_s)),
-                    (t0 << 16).wrapping_add((dtdy << 11).wrapping_mul(along_t)),
-                    0,
-                ])
+                // S and T as a triangle's attributes: one changes along
+                // X, the other down the (upright) edge and along Y.
+                let along_x = |start: i32, d: i32| Attr {
+                    start: start << 16,
+                    dx: d << 11,
+                    de: 0,
+                    dy: 0,
+                };
+                let along_y = |start: i32, d: i32| Attr {
+                    start: start << 16,
+                    dx: 0,
+                    de: d << 11,
+                    dy: d << 11,
+                };
+                let (s, t) = if flip {
+                    (along_y(s0, dsdx), along_x(t0, dtdy))
+                } else {
+                    (along_x(s0, dsdx), along_y(t0, dtdy))
+                };
+                let at = |a: &Attr| {
+                    Rdp::attr_at(a, px.prim.yh, &px.span, px.x)
+                        .wrapping_add((a.dx & !0x1F).wrapping_mul(step_x))
+                        .wrapping_add((a.dy & !0x1F).wrapping_mul(step_y))
+                };
+                Some([at(&s), at(&t), 0])
             }
             Tex::Tri(attrs) => Some(attrs.map(|a| {
                 Rdp::attr_at(&a, px.prim.yh, &px.span, px.x)
@@ -1160,7 +1189,11 @@ impl Rdp {
     ///
     /// `[R]`, unwitnessed: the clamp applies when the tile asks for it or
     /// has no mask; it holds the texel between the tile's two corners,
-    /// and a clamped coordinate has no fraction.
+    /// and a clamped coordinate has no fraction. Past the far corner the
+    /// texel is the far corner's whole texel less the near one's. **This
+    /// said** the corners' difference taken whole — 22 for corners at
+    /// 1.75 and 24.5, where angrylion-rdp-plus has 23
+    /// (`tests/n64_rdp_angrylion.rs`); neither is a console's.
     fn tile_axis(c: i32, shift: u8, lo: u16, hi: u16, clamp: bool, mask: u8) -> (i32, i32) {
         let c = if shift <= 10 {
             c >> shift
@@ -1174,7 +1207,8 @@ impl Rdp {
                 return (0, 0);
             }
             if (c >> 3) >= max {
-                return (max.max(0) >> 2, 0);
+                let top = (i32::from(hi) >> 2) - (i32::from(lo) >> 2);
+                return (top.max(0), 0);
             }
         }
         (c >> 5, c & 31)
@@ -1220,17 +1254,29 @@ impl Rdp {
         }
         let (si, sf) = Rdp::tile_axis(s, tile.shift_s, tile.sl, tile.sh, tile.clamp_s, tile.mask_s);
         let (ti, tf) = Rdp::tile_axis(t, tile.shift_t, tile.tl, tile.th, tile.clamp_t, tile.mask_t);
-        let fetch = |this: &mut Rdp, ds: i32, dt: i32| {
+        let fetch = |this: &mut Rdp, ds: i32, dt: i32, copy: u32| {
             let ss = Rdp::wrap_axis(si + ds, tile.mirror_s, tile.mask_s);
             let ts = Rdp::wrap_axis(ti + dt, tile.mirror_t, tile.mask_t);
             let raw = this.texel(&tile, ss, ts);
-            this.decode(&tile, raw)
+            this.decode(&tile, raw, copy)
         };
-        let t00 = fetch(self, 0, 0);
-        if !self.mode(45) {
+        // Point sampled, the four taps are the one texel; through a
+        // palette each still reads its own copy of the entry, and the
+        // filter still weighs them. This read the entry's first copy for
+        // every tap; the copies are LOAD_TLUT's four of one entry and
+        // differ only when something else wrote them. angrylion-rdp-plus's
+        // reading (`tests/n64_rdp_angrylion.rs`), not a console's.
+        let point = !self.mode(45);
+        let near = |d: i32| if point { 0 } else { d };
+        let t00 = fetch(self, 0, 0, 0);
+        if point && !self.mode(47) {
             return t00;
         }
-        let (t10, t01, t11) = (fetch(self, 1, 0), fetch(self, 0, 1), fetch(self, 1, 1));
+        let (t10, t01, t11) = (
+            fetch(self, near(1), 0, 1),
+            fetch(self, 0, near(1), 2),
+            fetch(self, near(1), near(1), 3),
+        );
         let middle = self.mode(44) && sf == 16 && tf == 16;
         std::array::from_fn(|ch| {
             if middle {
@@ -1405,6 +1451,17 @@ impl Rdp {
     /// address has bit 2 flipped on an odd row; and a 32-bit texel is
     /// two 16-bit halves, red and green in the lower half of TMEM and
     /// blue and alpha at the same place in the upper.
+    ///
+    /// For a 32-bit tile the address and the line count in each half's
+    /// own 64-bit words, so that a row of four texels is one word of
+    /// each. **This said the row's address was halved** — the tile's
+    /// address and line counted across both halves — which nothing held;
+    /// angrylion-rdp-plus counts them in each half's words
+    /// (`tests/n64_rdp_angrylion.rs`), and libdragon's `rdpq_tex.c` sets
+    /// an RGBA32 tile's pitch to half the row's bytes, "as texture data
+    /// is split in two halves" — a quarter of the width in words, which
+    /// under the old rule would have drawn every row from half a row.
+    /// Neither is a console's picture.
     fn texel(&self, tile: &Tile, s: u32, t: u32) -> u32 {
         let row = u32::from(tile.tmem) * 8 + u32::from(tile.line) * 8 * t;
         let swap = if t & 1 != 0 { 4 } else { 0 };
@@ -1417,7 +1474,7 @@ impl Rdp {
             1 => byte(row + s),
             2 => byte(row + 2 * s) << 8 | byte(row + 2 * s + 1),
             _ => {
-                let a = (row / 2 + 2 * s) & 0x7FF;
+                let a = (row + 2 * s) & 0x7FF;
                 byte(a) << 24 | byte(a + 1) << 16 | byte(a | 0x800) << 8 | byte((a + 1) | 0x800)
             }
         }
