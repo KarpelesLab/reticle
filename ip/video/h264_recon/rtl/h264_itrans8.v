@@ -170,6 +170,16 @@ module h264_itrans8 (
         endcase
     end
 
+    // The chain shifts in a process of its own, on the clock alone, so
+    // that its having no reset is said rather than left for the flow to
+    // warn about (S0013: a register assigned beside an asynchronous reset
+    // but not under it). The same flip-flops as when it shared the
+    // process below.
+    always @(posedge clk) begin
+        if (in_valid || colp) s <= {16'd0, s[1023:16]};
+        if (row_end) s[1023:896] <= yrow;
+    end
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             g0 <= 16'sd0; g1 <= 16'sd0; g2 <= 16'sd0; g3 <= 16'sd0;
@@ -205,10 +215,6 @@ module h264_itrans8 (
                 endcase
                 in_col <= in_col + 3'd1;
             end
-
-            // ---- the chain ----
-            if (in_valid || colp) s <= {16'd0, s[1023:16]};
-            if (row_end) s[1023:896] <= yrow;
 
             // ---- columns ----
             colq <= colp;
