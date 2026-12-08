@@ -13,6 +13,8 @@
 //! - [`rdp`] is the RDP: its registers, its commands, and as much of its
 //!   pixel pipeline as is built.
 //! - [`machine`] is the memory map around them, and the boot paths.
+//! - [`angrylion`] runs another project's RDP as a black box, as a
+//!   second reading to hold [`rdp`] to; it is not part of the executor.
 //!
 //! No emulator's source was read for any of it.
 
@@ -28,6 +30,7 @@
     clippy::cast_lossless
 )]
 
+pub mod angrylion;
 pub mod cpu;
 pub mod fpu;
 pub mod machine;

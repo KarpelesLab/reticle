@@ -27,6 +27,17 @@
 //! ```sh
 //! cargo test --test n64_rdp_snapper -- --ignored --nocapture
 //! ```
+//!
+//! With `RETICLE_SNAPPER_WITNESS=1`, and angrylion-rdp-plus built by
+//! `tools/n64_angrylion_fetch.sh`, every picture is drawn by that
+//! renderer too and compared with the same dump, and each group reports
+//! that count as well. That is not a check of the model: it is how far
+//! the other reading `tests/n64_rdp_angrylion.rs` holds the model to is
+//! a console's. Measured on 2026-12-09: in every group the model matches
+//! — Rect-Tri Slopes 500, Color-Combiner 1C 11, Tri Shape+CVG 3 888,
+//! Span Tri 216 — it matches as well, and in every group the model does
+//! not match — fill-mode triangles, the three No-Sync groups, Undefined
+//! Shade — it does not either. Nothing in the counts is asserted of it.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -44,6 +55,7 @@ mod n64;
 
 use std::path::PathBuf;
 
+use n64::angrylion;
 use n64::rdp::{Host, Rdp};
 
 /// The commit `tools/n64_snapper64_fetch.sh` fetches.
@@ -81,6 +93,14 @@ fn dumps() -> Option<PathBuf> {
         );
         None
     }
+}
+
+/// angrylion-rdp-plus's harness, when `RETICLE_SNAPPER_WITNESS` asks for
+/// it to be compared with the dumps as well.
+fn witness_harness() -> Option<PathBuf> {
+    static H: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    H.get_or_init(|| std::env::var_os("RETICLE_SNAPPER_WITNESS").and_then(|_| angrylion::harness()))
+        .clone()
 }
 
 #[test]
@@ -146,6 +166,14 @@ struct Surface {
     height: u32,
     /// Bytes a pixel: 4, or 2 for the one group that draws to RGBA16.
     bpp: u32,
+    /// What was done to it, in order, for angrylion-rdp-plus to do again:
+    /// a clear by the processor, or a list.
+    steps: Vec<Step>,
+}
+
+enum Step {
+    Clear(u32),
+    List(Vec<u64>),
 }
 
 fn op(n: u64) -> u64 {
@@ -184,6 +212,7 @@ impl Surface {
             width,
             height,
             bpp,
+            steps: Vec::new(),
         };
         s.clear(clear);
         s.run(&[
@@ -197,6 +226,7 @@ impl Surface {
     }
 
     fn clear(&mut self, value: u32) {
+        self.steps.push(Step::Clear(value));
         for i in 0..self.width * self.height * self.bpp / 4 {
             let at = (FB + 4 * i) as usize;
             self.mem.ram[at..at + 4].copy_from_slice(&value.to_be_bytes());
@@ -205,6 +235,9 @@ impl Surface {
 
     /// `DPL::runSync`: the list with a SYNC_FULL after it.
     fn run(&mut self, words: &[u64]) {
+        let mut list = words.to_vec();
+        list.push(op(0x29));
+        self.steps.push(Step::List(list));
         let mut at = LIST as usize;
         for w in words.iter().chain(&[op(0x29)]) {
             self.mem.ram[at..at + 8].copy_from_slice(&w.to_be_bytes());
@@ -217,11 +250,43 @@ impl Surface {
     fn bytes(&self) -> &[u8] {
         &self.mem.ram[FB as usize..(FB + self.bpp * self.width * self.height) as usize]
     }
+
+    /// The same steps through angrylion-rdp-plus, and its picture. A
+    /// SET_COMBINE_MODE of zero goes first, as the model starts with.
+    fn witness(&self, harness: &std::path::Path) -> Vec<u8> {
+        let mut lists = vec![angrylion::bytes(&[op(0x3C)])];
+        let mut runs = Vec::new();
+        let mut at = LIST;
+        runs.push((at, at + 8));
+        at += 8;
+        for step in &self.steps {
+            match step {
+                Step::Clear(v) => runs.push((0xFFFF_FFFE, *v)),
+                Step::List(list) => {
+                    let b = angrylion::bytes(list);
+                    runs.push((at, at + b.len() as u32));
+                    at += b.len() as u32;
+                    lists.push(b);
+                }
+            }
+        }
+        let all: Vec<u8> = lists.concat();
+        angrylion::run(
+            harness,
+            &[(LIST, &all)],
+            &runs,
+            (FB, self.bpp * self.width * self.height),
+        )
+    }
 }
 
 /// What a group's comparison found.
 #[derive(Default)]
 struct Tally {
+    /// The same for angrylion-rdp-plus, when `RETICLE_SNAPPER_WITNESS`
+    /// is set and its harness is built: the witness's own agreement with
+    /// the console, which is what says how far to trust it elsewhere.
+    witness: Option<Box<Tally>>,
     pictures: u32,
     matching: u32,
     missing: u32,
@@ -235,6 +300,12 @@ impl Tally {
     /// Compares a surface with its dump and counts.
     fn compare(&mut self, dir: &std::path::Path, group: &str, test: &str, n: u32, s: &Surface) {
         self.compare_bytes(dir, group, test, n, s.bytes(), s.width);
+        if let Some(h) = witness_harness() {
+            let got = s.witness(&h);
+            self.witness
+                .get_or_insert_with(Box::default)
+                .compare_bytes(dir, group, test, n, &got, s.width);
+        }
     }
 
     /// The same for an RGBA32 picture that is not a surface as drawn.
@@ -289,6 +360,9 @@ impl Tally {
     }
 
     fn report(&self, group: &str) {
+        if let Some(w) = &self.witness {
+            w.report(&format!("{group}, angrylion-rdp-plus"));
+        }
         println!(
             "{group}: {} of {} pictures are the console's ({} pixels differ in the rest; {} dumps not found)",
             self.matching, self.pictures, self.pixels, self.missing
