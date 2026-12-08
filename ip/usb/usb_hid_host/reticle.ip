@@ -9,7 +9,9 @@
 # `usb_hid_decode` turns one report into twelve named buttons and sixteen
 # numbered ones; `usb_hid_class` is the sequence — SET_PROTOCOL for a boot
 # keyboard, SET_IDLE, the report descriptor, then one IN every few frames —
-# and `usb_hid_host` is that on `usb_host_port`.
+# and `usb_hid_host` is that on `usb_host_port`. `rtl/usb_hid_pads.v` is two
+# players: two `usb_hid_host`s on two ports, each player crossed whole
+# into a console's clock.
 #
 # The port underneath is `usb_host_ulpi`'s with everything switched on: a
 # low-speed device plugged straight in, a device that is unplugged and
@@ -40,6 +42,7 @@ source rtl/usb_hid_report.v
 source rtl/usb_hid_decode.v
 source rtl/usb_hid_class.v
 source rtl/usb_hid_host.v
+source rtl/usb_hid_pads.v
 
 depends usb_host_ulpi ^1.0.0
 
