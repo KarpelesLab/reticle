@@ -775,7 +775,9 @@ module n64_rdp (
     reg [10:0] pleft;
     reg [4:0]  bcnt;
     reg [22:0] wsave;
-    reg [5:0]  pwords;
+    reg [5:0]  pwords, rwords;
+    // Whether the piece in hand is its line's first.
+    reg        line0;
     // Depth's words: the next piece's first, this piece's, its pixels,
     // and whether the burst in hand is of depth.
     reg [22:0] zw, zs;
@@ -1430,6 +1432,32 @@ module n64_rdp (
                       : img_size == 2'd3 ? {m_w0[15:0], m_w1[15:8]}
                       : {m_w0[15:11], 3'd0, m_w0[10:6], 3'd0, m_w0[5:1], 3'd0};
     wire [2:0]  m_cvg = !om_imrd ? 3'd7 : img_size == 2'd3 ? m_w1[7:5] : {m_w0[0], m_w0[17:16]};
+    // In 2-cycle mode the first pass takes memory's colour and coverage
+    // from the pixel before in the walker's order `[W: Commands, Set
+    // Other Modes, Hazards]`: the one to the left when the major edge is
+    // on the left, to the right when it is on the right — each pixel of
+    // the span, drawn or not, reads it. At a line's start in the walker's
+    // order it is the last pixel the walker read, on the line before or
+    // in the primitive before (angrylion-rdp-plus, docs/n64.md section
+    // 10). The walker's order is the RTL's on the left; on the right a
+    // line's last pixel here is its first there, and its first here its
+    // last there.
+    function [26:0] mem_dec;
+        input [17:0] w0;
+        input [17:0] w1;
+        begin
+            mem_dec = !om_imrd ? {24'd0, 3'd7}
+                    : img_size == 2'd3 ? {w0[15:0], w1[15:8], w1[7:5]}
+                    : {w0[15:11], 3'd0, w0[10:6], 3'd0, w0[5:1], 3'd0, w0[0], w0[17:16]};
+        end
+    endfunction
+    wire [3:0]  c_i    = s4[3:0];
+    wire [3:0]  q_i    = e_lm ? c_i - 4'd1 : c_i + 4'd1;
+    wire [26:0] mem_c  = mem_dec(ma[img_size == 2'd3 ? {1'b0, c_i[2:0]} : c_i], mb[c_i[2:0]]);
+    wire [26:0] mem_q  = mem_dec(ma[img_size == 2'd3 ? {1'b0, q_i[2:0]} : q_i], mb[q_i[2:0]]);
+    wire        px_l0  = line0 && c_i == 4'd0;
+    wire        px_ln  = pleft == 11'd0 && {1'b0, c_i} == pn - 5'd1;
+    reg  [26:0] carry, lxm, pm5;
 
     // A pass is P * A + M * B on five-bit factors. In 2-cycle mode the
     // first pass is always made, by the first selects, and what it gives
@@ -1460,11 +1488,14 @@ module n64_rdp (
             endcase
         end
     endfunction
-    wire [23:0] b_p   = b_colour(bs_p, b_in, m_rgb, blend[31:8], fog);
-    wire [23:0] b_m   = b_colour(bs_m, b_in, m_rgb, blend[31:8], fog);
+    wire        b_pv  = !fin;
+    wire [23:0] b_mem = b_pv ? pm5[26:3] : m_rgb;
+    wire [2:0]  b_mcv = b_pv ? pm5[2:0] : m_cvg;
+    wire [23:0] b_p   = b_colour(bs_p, b_in, b_mem, blend[31:8], fog);
+    wire [23:0] b_m   = b_colour(bs_m, b_in, b_mem, blend[31:8], fog);
     wire [7:0]  b_a8  = bs_a == 2'd0 ? al5 : bs_a == 2'd1 ? fog_a : bs_a == 2'd2 ? sha5 : 8'd0;
     wire [4:0]  b_a   = b_a8[7:3];
-    wire [4:0]  b_b   = bs_b == 2'd0 ? ~b_a : bs_b == 2'd1 ? {m_cvg, 2'b00}
+    wire [4:0]  b_b   = bs_b == 2'd0 ? ~b_a : bs_b == 2'd1 ? {b_mcv, 2'b00}
                       : bs_b == 2'd2 ? 5'd31 : 5'd0;
     wire        b_dv  = fin && !om_force;
     // Against memory's coverage, A and B are first moved right by how far
@@ -1548,7 +1579,9 @@ module n64_rdp (
     function [7:0] quot;
         input [30:0] q;
         begin
-            quot = q[30:25] != 6'd0 ? 8'hFF : q[24:17];
+            // Its low eight bits: it wraps, as the forced sum does
+            // (this held it to 255; docs/n64.md section 10).
+            quot = q[24:17];
         end
     endfunction
     wire [23:0] pass  = dv_f ? {quot(q_r), quot(q_g), quot(q_b)}
@@ -2025,6 +2058,18 @@ module n64_rdp (
             // word's lowest.
             zw5  <= {dz_px[1:0], z_enc(z_px), dz_px[3:2]};
             sa5  <= dz_bp > dz_bm ? dz_bp - dz_bm : 4'd0;
+            if (e_lm) begin
+                pm5   <= c_i == 4'd0 ? carry : mem_q;
+                carry <= mem_c;
+            end else begin
+                // The carry is still the line before's at the line's
+                // last pixel here: it moves only then.
+                pm5 <= !px_ln ? mem_q : carry;
+                if (px_l0)
+                    lxm <= mem_c;
+                if (px_ln)
+                    carry <= px_l0 ? mem_c : lxm;
+            end
             sb5  <= dz_bm > dz_bp ? dz_bm - dz_bp : 4'd0;
         end
         z2b  <= z_now;
@@ -2122,9 +2167,15 @@ module n64_rdp (
         ? (j[0] ? {2'b00, d_rgb[7:0], b_cw, 5'd0} : {1'b0, d_rgb[8], d_rgb[23:8]})
         : {b_cw[1:0], d_rgb[23:19], d_rgb[15:11], d_rgb[7:3], b_cw[2]};
 
-    // A piece: sixteen pixels at most, eight of 32 bits.
-    wire [4:0]  c_max = img_size == 2'd3 ? 5'd8 : 5'd16;
+    // A piece: sixteen pixels at most, eight of 32 bits — twelve and four
+    // in 2-cycle mode with the major edge on the right, whose first pass
+    // takes memory from the pixel to the right of each: a piece that is
+    // not its line's last reads one pixel past its end. (A multiple of
+    // four still, which dither's X wants.)
+    wire        c_ext = two && !e_lm;
+    wire [4:0]  c_max = img_size == 2'd3 ? (c_ext ? 5'd4 : 5'd8) : (c_ext ? 5'd12 : 5'd16);
     wire [4:0]  c_n   = pleft > {6'd0, c_max} ? c_max : pleft[4:0];
+    wire [4:0]  c_rn  = c_n + {4'd0, c_ext && pleft > {6'd0, c_n}};
 
     assign wr_data  = fill_mode ? {f_n1, f_lo[0], f_hi, f_lo} : one_data;
     // Nothing is written beyond the eight megabytes the port addresses.
@@ -2464,8 +2515,12 @@ module n64_rdp (
                     pro    <= la || (lb && piece0);
                     piece0 <= 1'b0;
                     pleft <= pleft - {6'd0, c_n};
-                    nleft <= img_size == 2'd3 ? {6'd0, c_n, 1'b0} : {7'd0, c_n};
+                    nleft <= (om_imrd && !copy_mode)
+                           ? (img_size == 2'd3 ? {6'd0, c_rn, 1'b0} : {7'd0, c_rn})
+                           : (img_size == 2'd3 ? {6'd0, c_n, 1'b0} : {7'd0, c_n});
                     pwords <= img_size == 2'd3 ? {c_n, 1'b0} : {1'b0, c_n};
+                    rwords <= img_size == 2'd3 ? {c_rn, 1'b0} : {1'b0, c_rn};
+                    line0  <= piece0;
                     wsave <= wa;
                     j     <= 12'd0;
                     zs    <= zw;
@@ -2499,7 +2554,7 @@ module n64_rdp (
                             end else begin
                                 wa    <= wsave;
                                 j     <= 12'd0;
-                                nleft <= {6'd0, pwords};
+                                nleft <= {6'd0, (zph && om_imrd) ? rwords : pwords};
                                 zph   <= 1'b0;
                                 state <= (zph && om_imrd) ? S_RREQ : S_PIX;
                             end

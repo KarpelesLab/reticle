@@ -1610,7 +1610,7 @@ fn blend_print() -> Case {
 /// rectangle whose first pass, with B nothing, must not divide — since
 /// M counts one more dividing or not, B as one less A no longer shows
 /// it — and an anti-aliased triangle dividing white by white with B all
-/// of it and A one, whose quotient, 255 · 33 / 32, is held to 255.
+/// of it and A one, whose quotient, 255 · 33 / 32, wraps to 6.
 fn blend_dz_print() -> Case {
     let modes = |b: u64| op(0x2F) | 3 << 38 | 3 << 36 | 1 << 6 | 1 << 3 | b;
     let list = vec![
@@ -1677,7 +1677,7 @@ fn blend_dz_print() -> Case {
         modes(1 << 52 | 3 << 24 | 1 << 22 | 3 << 18),
         op(0x36) | (16 << 2) << 44 | (12 << 2) << 32 | (8 << 2),
         // Dividing with B all of it and A one: P and M white, so that
-        // the quotient, 255 · 33 / 32, is held to 255.
+        // the quotient, 255 · 33 / 32, wraps to 6.
         op(0x27),
         op(0x3C)
             | 15 << 52
@@ -1722,6 +1722,101 @@ fn blend_dz_print() -> Case {
                 value: end,
             },
         ],
+        ..Case::default()
+    };
+    run_on_executor(&mut case);
+    case
+}
+
+/// 2-cycle mode's first pass, which takes memory's colour and coverage
+/// from the pixel before in the walker's order `[W: Commands, Set Other
+/// Modes, Hazards]` — every pixel of the span reads it, drawn or not,
+/// and at a line's start it is the last the walker read before, on the
+/// line above or in the primitive before (angrylion-rdp-plus,
+/// `docs/n64.md` section 10). On a 16-bit image of 32 by 16 over a
+/// background of IA16 texels, whose alpha times the coverage makes
+/// memory's coverage differ pixel to pixel, the first pass gives memory
+/// (P the input, A nothing, M memory, B all of it) and the second
+/// passes it on:
+///
+/// * a triangle with its major edge on the left, wider than a piece;
+/// * one with it on the right, whose pieces read a pixel past their end;
+/// * a pixel drawn in 1-cycle mode, then a rectangle whose first pixel
+///   takes that pixel's memory;
+/// * and a rectangle whose first pass reads memory's coverage as B, at a
+///   primitive depth whose dz is 15 — memory's when no depth is compared
+///   — so that nothing is moved.
+fn two_cycle_prev_print() -> Case {
+    let two = |selects: u64, more: u64| {
+        op(0x2F) | 1 << 52 | 3 << 38 | 3 << 36 | selects << 16 | 1 << 6 | 2 << 8 | more
+    };
+    // P0 the input, A0 nothing, M0 memory, B0 all of it; the second
+    // cycle's P the input.
+    let give_memory = 3 << 10 | 1 << 6 | 2 << 2;
+    // P0 the blend colour, A0 nothing, M0 the blend colour, B0 memory's
+    // coverage.
+    let give_coverage = 2 << 14 | 3 << 10 | 2 << 6 | 1 << 2;
+    let list = vec![
+        op(0x3F) | 2 << 51 | 31 << 32 | u64::from(IMAGE),
+        op(0x2D) | (32 << 2) << 12 | (16 << 2),
+        op(0x3D) | 2 << 51 | 63 << 32 | u64::from(TEXTURE),
+        op(0x35) | 2 << 51 | 7 << 24,
+        op(0x33) | 7 << 24 | 2047 << 12,
+        // IA16, a line of 32 texels, masked to 32 both ways.
+        op(0x35) | 3 << 53 | 2 << 51 | 8 << 41 | 5 << 14 | 5 << 4,
+        // The background: TEX0, its alpha times the coverage.
+        op(0x2F) | 1 << 43 | 1 << 42 | 3 << 38 | 3 << 36 | 1 << 12,
+        op(0x3C) | 1 << 15 | 1 << 9 | 1 << 6 | 1,
+        op(0x24) | (32 << 2) << 44 | (16 << 2) << 32,
+        0x400 << 16 | 0x400,
+        op(0x27),
+        op(0x3C) | 3 << 15 | 3 << 9,
+        op(0x3A) | 0x4080_C0FF,
+        op(0x39) | 0xFFFF_FF00,
+        two(give_memory, 0),
+        // The major edge on the left, from 0.5 to 31.5 at its widest.
+        op(0x08) | 1 << 55 | 20 << 32 | 8 << 16 | 1,
+        0x1F_8000 << 32 | 0xFFFF_0000,
+        0x8000 << 32,
+        0x8000 << 32 | 0x7_8000,
+        // On the right.
+        op(0x08) | 40 << 32 | 28 << 16 | 21,
+        0x1_0000 << 32 | 0x2_0000,
+        0x1F_C000 << 32,
+        0x1F_C000 << 32 | 0xFFF8_0000,
+        // A pixel in 1-cycle mode, then a rectangle from the left.
+        op(0x27),
+        op(0x2F) | 3 << 38 | 3 << 36 | 1 << 6,
+        op(0x3C) | 3 << 15 | 3 << 9 | 3 << 6 | 3,
+        op(0x36) | (30 << 2) << 44 | (11 << 2) << 32 | (29 << 2) << 12 | (10 << 2),
+        op(0x27),
+        op(0x3C) | 3 << 15 | 3 << 9,
+        two(give_memory, 0),
+        op(0x36) | (20 << 2) << 44 | (13 << 2) << 32 | (2 << 2) << 12 | (11 << 2),
+        // Memory's coverage, at a dz of 15.
+        op(0x27),
+        op(0x2E) | 0x8000,
+        two(give_coverage, 1 << 2),
+        op(0x36) | (32 << 2) << 44 | (16 << 2) << 32 | (13 << 2),
+        op(0x29),
+    ];
+    let end = LIST + 8 * list.len() as u32;
+    let mut case = Case {
+        name: "two_cycle_prev_print".to_owned(),
+        list,
+        accesses: vec![
+            Access {
+                write: true,
+                reg: 0,
+                value: LIST,
+            },
+            Access {
+                write: true,
+                reg: 1,
+                value: end,
+            },
+        ],
+        texture: Some(0x2C1E),
         ..Case::default()
     };
     run_on_executor(&mut case);
@@ -2282,6 +2377,7 @@ pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
         next_texel(),
         blend_print(),
         blend_dz_print(),
+        two_cycle_prev_print(),
         depth_print(),
         zbuffer_print(),
         slack_print(),

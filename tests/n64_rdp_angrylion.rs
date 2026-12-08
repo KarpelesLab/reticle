@@ -19,6 +19,7 @@
 //! | `the_fetch_script_names_the_commit_this_file_does` | the pin |
 //! | `a_rectangle_s_coordinate_starts_where_its_edge_is`, `a_clamp_s_top_is_the_corners_whole_texels`, `a_32_bit_tile_counts_its_line_in_each_half`, `each_tap_reads_its_own_copy_of_a_palette_entry` | the four rules the model took from this reading, each on a texture whose texels say where they are, model and witness equal |
 //! | `the_blender_moves_a_and_b_by_how_far_the_dz_are_apart` | the blender's rule taken from this reading: against memory's coverage, A and B moved by the dz apart, and dividing, M counting one more; a pixel a setting, model and witness equal |
+//! | `alpha_compare_in_two_cycles_takes_the_next_pixel` | a disagreement decided and not built, pinned: 2-cycle alpha compare takes the next pixel's first-cycle alpha, as the wiki says and the witness does |
 //! | `an_edge_that_leans_out_carries_texture_differently` | a disagreement left standing, pinned: a texture coordinate on a triangle whose major edge leans out |
 //! | `textures`, `blender`, `depth` | random scenes of each feature, both renderers, every pixel: the counts are printed per kind and their totals pinned (at the default four scenes a kind) |
 //! | `corpus` | the committed RTL corpus, each case cut at its first primitive that differs |
@@ -903,7 +904,7 @@ fn blender() {
     }
     report(&tallies);
     if count() == 4 {
-        assert_eq!(totals(&tallies), (85, 102), "the pinned agreement moved");
+        assert_eq!(totals(&tallies), (95, 102), "the pinned agreement moved");
     }
 }
 
@@ -1021,7 +1022,7 @@ fn corpus() {
             found.unwrap_or_else(|| "agree".into())
         );
     }
-    assert_eq!((agree, cases.len()), (20, 82), "the pinned agreement moved");
+    assert_eq!((agree, cases.len()), (22, 83), "the pinned agreement moved");
 }
 
 /// TMEM where every sixteen-bit texel says where it is: texel k is
@@ -1437,4 +1438,93 @@ fn the_blender_moves_a_and_b_by_how_far_the_dz_are_apart() {
     }
     // Not one value throughout: the shifts were reached.
     assert!(values.len() > 12, "{values:?}");
+}
+
+/// Alpha compare in 2-cycle mode, a disagreement left standing, pinned:
+/// "Alpha compare uses the output of the first combiner cycle of the next
+/// pixel as the value to compare to the threshold" `[W: Commands, Set
+/// Other Modes, Hazards]`, and the witness does just that — the next in
+/// the walker's order, to the right with the major edge on the left and
+/// to the left with it on the right, after the alpha fixup with that
+/// pixel's coverage. The model compares the pixel's own last cycle, and
+/// so does the RTL; this is decided and not built (`docs/n64.md` section
+/// 10).
+///
+/// Two triangles a setting, the first cycle's alpha SHADE's, rising 16 a
+/// pixel to the right, the second cycle's ENVIRONMENT's, 0xC0; the
+/// threshold 0x80. Per setting (plain, `alpha_cvg_select`,
+/// `cvg_x_alpha`, then 1-cycle mode with SHADE's alpha in both cycles):
+/// how many pixels one reading draws and the other does not. 1-cycle
+/// mode, which has no next pixel to take, agrees.
+#[test]
+fn alpha_compare_in_two_cycles_takes_the_next_pixel() {
+    let Some(h) = harness() else { return };
+    let combine = |ad1: u64| {
+        op(0x3C)
+            | 15 << 52
+            | 31 << 47
+            | 7 << 44
+            | 7 << 41
+            | 15 << 37
+            | 31 << 32
+            | 15 << 28
+            | 15 << 24
+            | 7 << 21
+            | 7 << 18
+            | 3 << 15
+            | 7 << 12
+            | 4 << 9
+            | if ad1 == 4 { 3 << 6 } else { 0 }
+            | 7 << 3
+            | ad1
+    };
+    let shaded = |v: [(f64, i64); 3]| {
+        let mut v = v;
+        let (mut words, at) = edges(&mut v, 4, 0);
+        words.extend(plane_words(
+            &[
+                (200.0, 0.0, 0.0),
+                (100.0, 0.0, 0.0),
+                (50.0, 0.0, 0.0),
+                (4.0, 16.0, 0.0),
+            ],
+            at,
+        ));
+        words
+    };
+    let mut list = preamble(3, None);
+    list.extend([
+        op(0x3A) | 0xAABB_CC40,
+        op(0x3B) | 0x1122_33C0,
+        op(0x39) | 0x0000_0080,
+    ]);
+    let settings: [(u64, u64, u64); 4] = [(1, 0, 0), (1, 1, 0), (1, 0, 1), (0, 0, 0)];
+    for (k, &(two, acs, cxa)) in settings.iter().enumerate() {
+        list.extend([
+            op(0x27),
+            combine(if two == 1 { 5 } else { 4 }),
+            op(0x2F) | two << 52 | 3 << 38 | 3 << 36 | 2 << 8 | acs << 13 | cxa << 12 | 1,
+        ]);
+        let y0 = (k as i64) * 16;
+        list.extend(shaded([(0.0, y0), (31.9, y0 + 4), (0.0, y0 + 8)]));
+        list.extend(shaded([(31.9, y0 + 8), (0.0, y0 + 12), (31.9, y0 + 16)]));
+    }
+    list.push(op(0x29));
+    let m = on_model(&list, None).expect("the model has it");
+    let a = on_witness(&h, &list, None, "alpha compare");
+    let mut differ = Vec::new();
+    for k in 0..4 {
+        let mut n = 0;
+        for y in 4 * k..4 * k + 4 {
+            for x in 0..WIDTH {
+                let at = (IMAGE + 4 * (y * WIDTH + x)) as usize;
+                n += u32::from((m[at + 3] != 0) != (a[at + 3] != 0));
+            }
+        }
+        differ.push(n);
+    }
+    println!("pixels drawn by one reading and not the other: {differ:?}");
+    // Pinned: the two readings part in 2-cycle mode and agree in 1-cycle.
+    // Building the rule moves the first three to nothing.
+    assert_eq!(differ, [32, 2, 32, 0]);
 }

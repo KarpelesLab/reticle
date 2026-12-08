@@ -543,7 +543,7 @@ fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
 #[test]
 fn the_rdp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 10 + 18 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 11 + 18 * CORPUS.0 as usize);
     let written: usize = cases.iter().map(|c| c.out.len()).sum();
     assert!(written > 5000, "the corpus draws: {written} words");
     let bursts = run_all(rdp_design(), cases);
@@ -1473,8 +1473,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "memory's coverage as B is not in quarters",
-            "bs_b == 2'd1 ? {m_cvg, 2'b00}",
-            "bs_b == 2'd1 ? {2'b00, m_cvg}",
+            "bs_b == 2'd1 ? {b_mcv, 2'b00}",
+            "bs_b == 2'd1 ? {2'b00, b_mcv}",
         ),
         (
             "B as one less A is A",
@@ -1507,9 +1507,11 @@ fn a_broken_rdp_does_not_pass() {
             "4'd3:  rcp15 = 18'd43690;",
         ),
         (
-            "the blender's quotient is not held to 255",
-            "quot = q[30:25] != 6'd0 ? 8'hFF : q[24:17];",
+            // Was "the blender's quotient is not held to 255", until the
+            // second reading showed it wrapping (docs/n64.md section 10).
+            "the blender's quotient is held to 255",
             "quot = q[24:17];",
+            "quot = q[30:25] != 6'd0 ? 8'hFF : q[24:17];",
         ),
         (
             "a pixel of full alpha blends all the same",
@@ -1866,6 +1868,46 @@ fn a_broken_rdp_does_not_pass() {
             "an entry of the magic square is a bit out",
             "5'h09: d_th = 3'd5;",
             "5'h09: d_th = 3'd4;",
+        ),
+        (
+            "2-cycle mode's first pass takes its own pixel's memory",
+            "wire        b_pv  = !fin;",
+            "wire        b_pv  = 1'b0;",
+        ),
+        (
+            "the first pass's memory coverage is its own pixel's",
+            "bs_b == 2'd1 ? {b_mcv, 2'b00}",
+            "bs_b == 2'd1 ? {m_cvg, 2'b00}",
+        ),
+        (
+            "with the major edge on the right the pixel before is to the left",
+            "wire [3:0]  q_i    = e_lm ? c_i - 4'd1 : c_i + 4'd1;",
+            "wire [3:0]  q_i    = c_i - 4'd1;",
+        ),
+        (
+            "a piece's first pixel on the left takes no memory from the piece before",
+            "pm5   <= c_i == 4'd0 ? carry : mem_q;",
+            "pm5   <= mem_q;",
+        ),
+        (
+            "a line's first pixel on the right takes memory from past its end",
+            "pm5 <= !px_ln ? mem_q : carry;",
+            "pm5 <= mem_q;",
+        ),
+        (
+            "a piece on the right reads no pixel past its end",
+            "wire [4:0]  c_rn  = c_n + {4'd0, c_ext && pleft > {6'd0, c_n}};",
+            "wire [4:0]  c_rn  = c_n;",
+        ),
+        (
+            "after a line on the right, the last pixel read is its rightmost",
+            "carry <= px_l0 ? mem_c : lxm;",
+            "carry <= mem_c;",
+        ),
+        (
+            "a line on the right starts from what its own first pixel read",
+            "pm5 <= !px_ln ? mem_q : carry;",
+            "pm5 <= !px_ln ? mem_q : lxm;",
         ),
         (
             "an entry of the Bayer matrix is a bit out",

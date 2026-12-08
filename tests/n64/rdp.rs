@@ -296,6 +296,10 @@ pub struct Rdp {
     pub unimplemented: Vec<&'static str>,
     /// The pixel in hand.
     px: Option<Px>,
+    /// Memory's colour and coverage as the last pixel of 1-cycle or
+    /// 2-cycle mode read them, which 2-cycle mode's first pass takes in
+    /// place of its own pixel's ([`Rdp::cycle_pixel`]).
+    prev_mem: ([u8; 3], u32),
 }
 
 fn sext(v: u64, bits: u32) -> i32 {
@@ -370,6 +374,7 @@ impl Rdp {
             executed: [0; 64],
             unimplemented: Vec::new(),
             px: None,
+            prev_mem: ([0; 3], 0),
         }
     }
 
@@ -906,8 +911,16 @@ impl Rdp {
                 }
             }
             _ => {
+                // In the walker's order: from the major edge, so leftward
+                // when it is on the right `[W: Commands, Fill Triangle]`.
+                // Only 2-cycle mode's first pass can tell.
                 for span in &spans {
-                    for x in span.lx..=span.rx {
+                    for i in 0..=span.rx - span.lx {
+                        let x = if prim.left_major {
+                            span.lx + i
+                        } else {
+                            span.rx - i
+                        };
                         self.cycle_pixel(host, prim, span, x);
                     }
                 }
@@ -1993,11 +2006,14 @@ impl Rdp {
     /// 1 − A the divide changes nothing, and with B as memory's coverage
     /// it divides by exactly A + B + 1. (This model had M counting four
     /// more, `[R]`, which overshot P · 1 − A blends by up to a seventh.)
-    /// **The quotient is `[chosen]`** where the divisor is above 32: the
-    /// true one, truncated and held to 255. Up to 32 it is the second
-    /// reading's, exactly; above it the second reading gives values that
-    /// are no quotient of these sums, which no divide reached with A as
-    /// coverage can be (coverage that does not overflow keeps it to 32).
+    /// The quotient's low eight bits are written, as the forced sum's are:
+    /// a quotient above 255 wraps. Up to a divisor of 32 that is the
+    /// second reading's, exactly (and this said it was held to 255,
+    /// `[chosen]`; the second reading wraps it). **Above 32 the quotient
+    /// is `[chosen]`**, the same: the second reading gives values there
+    /// that are no quotient of these sums, which no divide reached with A
+    /// as coverage can be (coverage that does not overflow keeps it to
+    /// 32).
     #[allow(clippy::too_many_arguments)]
     fn blend_pass(
         &mut self,
@@ -2040,7 +2056,7 @@ impl Rdp {
         for ch in 0..3 {
             let num = u32::from(p[ch]) * a + u32::from(m[ch]) * (b + 1);
             out[ch] = if divide {
-                (num / den).min(255) as u8
+                (num / den) as u8
             } else {
                 (num >> 5) as u8
             };
@@ -2113,11 +2129,23 @@ impl Rdp {
     ///   upper two bits beside it and its lower two in the ninth bits
     ///   `[R]`, unwitnessed.
     ///
+    /// * **2-cycle mode's first pass** takes memory's colour and coverage
+    ///   from the pixel before in the walker's order — "In the first
+    ///   cycle of 2-cycle mode, memory color is read from the previous
+    ///   pixel", and coverage likewise `[W: Commands, Set Other Modes,
+    ///   Hazards]`. Which pixel that is was measured against
+    ///   angrylion-rdp-plus (`docs/n64.md` section 10): the walker goes
+    ///   from the major edge, every pixel of the span reads memory drawn
+    ///   or not, and at a line's start it is the last pixel the walker
+    ///   read, on the line before or in the primitive before. The
+    ///   overflow, the second pass and what is written take the pixel's
+    ///   own.
+    ///
     /// **Not modelled, of what the wiki lists:** chroma key; the 2-cycle
     /// pipeline's borrowings from the neighbouring pixel other than
-    /// TEX1's — memory's colour and coverage in the first pass, shade
-    /// alpha in the second, the alpha that alpha compare sees `[W:
-    /// Commands, Set Other Modes, Hazards]`.
+    /// TEX1's and memory's — shade alpha in the second cycle, the alpha
+    /// that alpha compare sees `[W: Commands, Set Other Modes,
+    /// Hazards]`.
     fn cycle_pixel(&mut self, host: &mut dyn Host, prim: &Prim, span: &Span, x: i32) {
         const MAGIC: [[u8; 4]; 4] = [[0, 6, 1, 7], [4, 2, 5, 3], [3, 5, 2, 4], [7, 1, 6, 0]];
         const BAYER: [[u8; 4]; 4] = [[0, 4, 1, 5], [4, 0, 5, 1], [3, 7, 2, 6], [7, 3, 6, 2]];
@@ -2147,6 +2175,9 @@ impl Rdp {
                 _ => ([host.rdram(addr); 3], 7),
             }
         };
+        // Every pixel the walker visits reads memory, drawn or not, and
+        // 2-cycle mode's first pass is given the previous one's.
+        let prev = std::mem::replace(&mut self.prev_mem, (mem, mem_cvg));
         let (mut cvg, first, off) = Rdp::coverage(span, x);
         if if aa { cvg == 0 } else { !first } {
             return;
@@ -2268,7 +2299,7 @@ impl Rdp {
         let dz_shift = (pix_dz.saturating_sub(mem_dz), mem_dz.saturating_sub(pix_dz));
         let mut input = [combined[0], combined[1], combined[2]];
         if two {
-            input = self.blend_pass(0, input, mem, alpha, mem_cvg, false, dz_shift);
+            input = self.blend_pass(0, input, prev.0, alpha, prev.1, false, dz_shift);
         }
         let colour = |s: u32, rdp: &Rdp| match s {
             0 => input,
