@@ -21,10 +21,12 @@
 //                  (`rv64imac_expand`), decoded, checked, and the
 //                  register file is read. A head whose half-words carry
 //                  a fault bit becomes an instruction page fault.
-//     X  execute   forwarding, the ALU, the branch decision, the address;
-//                  M-extension operations wait here (`rv64imac_muldiv`).
-//     M  memory    the commit point. The data address is translated
-//                  through the data TLB, data memory is accessed, CSRs
+//     X  execute   forwarding, the ALU, the branch decision, the address,
+//                  and the data TLB looked up on it; M-extension
+//                  operations wait here (`rv64imac_muldiv`).
+//     M  memory    the commit point. The data address is translated with
+//                  what the TLB said in X (or what a walk filled), its
+//                  permissions checked, data memory is accessed, CSRs
 //                  are read and written, and every trap — exception or
 //                  interrupt, to M or delegated to S — is taken here.
 //     W  write     the register file is written; the trace is presented.
@@ -1076,9 +1078,21 @@ module rv64imac #(
     wire        m_canon = (&m_result[63:38]) | ~(|m_result[63:38]);
     wire [26:0] m_vpn_w = m_result[38:12];
     wire [1:0]  m_acc   = m_is_st ? ACC_W : ACC_R;
-    wire        dt_hit;
-    wire [43:0] dt_ppn;
-    wire [5:0]  dt_perm;
+    // The data TLB is looked up in X, on the address the adder makes
+    // there, and what it says is registered into M with the instruction:
+    // a lookup in M put the comparators between `m_result` and the
+    // decision that M is done, which was the core's longest path. Nothing
+    // can change the buffer between the two: a data walk fills it only
+    // while M waits (and then M takes the leaf it filled, below), and a
+    // flush is M's own SFENCE.VMA or `satp` write, after which the
+    // instruction in X is refetched. The permissions are still checked
+    // in M, against the privilege, SUM and MXR of that moment.
+    wire        xt_hit;
+    wire [43:0] xt_ppn;
+    wire [5:0]  xt_perm;
+    reg         dt_hit;
+    reg  [43:0] dt_ppn;
+    reg  [5:0]  dt_perm;
     wire        m_xok   = ~m_tr | (m_canon & dt_hit
                         & pte_ok(dt_perm, m_acc, eff_prv, mstatus_sum, mstatus_mxr));
     wire [63:0] m_pa    = m_tr ? {8'd0, dt_ppn, m_result[11:0]} : m_result;
@@ -1150,6 +1164,11 @@ module rv64imac #(
     assign wk_ifault = wk_fault & wk_src & ~(wk_busy & wk_stale) & ~redirect;
     wire        wk_dfault = wk_fault & ~wk_src;
 
+    // The leaf a walk fills, as the 4 KiB page of the address walked.
+    wire [43:0] wk_leaf_ppn = (wk_lvl == 2'd2) ? {pte[53:28], wk_vpn[17:0]}
+                            : (wk_lvl == 2'd1) ? {pte[53:19], wk_vpn[8:0]}
+                            :                    pte[53:10];
+
     wire [8:0]  wk_next_idx = (wk_lvl == 2'd2) ? wk_vpn[17:9] : wk_vpn[8:0];
 
     always @(posedge clk or negedge rst_n) begin
@@ -1203,10 +1222,10 @@ module rv64imac #(
         .clk   (clk),
         .rst_n (rst_n),
         .flush (tlb_flush),
-        .vpn   (m_vpn_w),
-        .hit   (dt_hit),
-        .ppn   (dt_ppn),
-        .perm  (dt_perm),
+        .vpn   (x_sum[38:12]),
+        .hit   (xt_hit),
+        .ppn   (xt_ppn),
+        .perm  (xt_perm),
         .we    (wk_fill & ~wk_src_i),
         .wvpn  (wk_vpn),
         .wlvl  (wk_lvl),
@@ -1312,6 +1331,9 @@ module rv64imac #(
             m_fencei <= 1'b0;
             m_amo_r  <= 1'b0;
             m_md     <= 1'b0;
+            dt_hit   <= 1'b0;
+            dt_ppn   <= 44'd0;
+            dt_perm  <= 6'd0;
             m_busy   <= 1'b0;
             m_pf     <= 1'b0;
             amo_ph   <= 1'b0;
@@ -1400,10 +1422,20 @@ module rv64imac #(
                     m_fencei <= x_fencei;
                     m_amo_r  <= x_amo;
                     m_md     <= x_md;
+                    dt_hit   <= xt_hit;
+                    dt_ppn   <= xt_ppn;
+                    dt_perm  <= xt_perm;
                 end
             end else begin
                 m_busy <= 1'b1;
                 if (wk_dfault) m_pf <= 1'b1;
+                // A data walk for this instruction filled the TLB: what it
+                // filled is the translation now.
+                if (wk_fill & ~wk_src_i) begin
+                    dt_hit  <= 1'b1;
+                    dt_ppn  <= wk_leaf_ppn;
+                    dt_perm <= pte_perm;
+                end
                 if (m_req & dmem_ready & m_rmw & ~amo_ph) begin
                     amo_ph <= 1'b1;
                     amo_q  <= ld_data;
