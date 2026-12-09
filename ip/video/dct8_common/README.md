@@ -14,6 +14,8 @@ these pieces exist once.
 | `bitwin` | a 64-bit window onto a bitstream: bytes in, the next 32 bits out, up to 32 consumed a cycle |
 | `row_add` | prediction plus residual, limited to [0, 255], eight lanes |
 | `blk_wr` | a row of eight samples written as one four-word burst at the place `frame_addr` gives it |
+| `idct_red` | the reduced transforms of a decode at 1/2, 1/4 or 1/8 of the size: a block's coefficients in, its 4x4, 2x2 or single sample out; 33, 2 and 1 cycles a block, two multipliers (`jpeg_dec` only) |
+| `row_wr` | `blk_wr` for rows of 8, 4, 2 or 1 samples, a lone sample by its byte enable (`jpeg_dec` only) |
 
 Written from ITU-T H.262 (02/2000, and the 02/2012 prepublished text for
 comparison) and ITU-T T.81 (09/1992); clause numbers are theirs. No other
@@ -81,6 +83,84 @@ the non-zero coefficients, in any order, and `c_done` ends the block.
 The only stall is the output: a row complete while the one before is
 still waiting stops everything but the coefficient port.
 
+## The reduced transforms
+
+**T.81 defines no decode at a fraction of the size.** Its only reduced
+resolution is hierarchical mode's, whose downsampling filter it leaves
+unspecified (J.1.1.1, read); a sequential image is decoded at its coded
+size. So what `idct_red` computes is **this design's choice**, made for
+`jpeg_dec`'s decode to 1/2, 1/4 and 1/8 (its README, "A fraction of the
+size"). It is the usual reduced inverse DCT: block (8 x 8 coefficients)
+in, N x N samples out, N = 4, 2, 1, from the block's **lowest N x N
+coefficients** only, at the 8-point transform's normalisation (so a
+flat block keeps its level and the picture its brightness):
+
+    f_N[y][x] = 1/4  sum over u, v < N of  C(u) C(v) F[v][u]
+                     cos((2x+1) u pi / 2N) cos((2y+1) v pi / 2N)
+
+with T.81 A.3.3's C(0) = 1/sqrt(2), C(k) = 1 otherwise; at N = 8 it is
+A.3.3's IDCT. In fixed point, exactly:
+
+| N | scale | arithmetic | against the real-number f_N |
+|---|---|---|---|
+| 1 | 1/8 | `(F[0][0] + 4) >>> 3` | exact, rounded half up |
+| 2 | 1/4 | the cosines are all +-1/sqrt(2), so a 2x2 Hadamard: `(F00 + sx F01 + sy F10 + sx sy F11 + 4) >>> 3`, sx = +1 at x = 0 and -1 at x = 1, sy likewise in y | exact, rounded half up |
+| 4 | 1/2 | `idct8`'s own arithmetic on the even half of its constants (below) | within 1 |
+
+Every result is then saturated to [-256, 255], as `idct8`'s are, and
+the caller adds 128 (`row_add`). `>>>` is an arithmetic shift, so each
+rounding is half up.
+
+**The 4x4 is `idct8` on even inputs.** cos((2n+1) k pi / 8) =
+cos((2n+1) 2k pi / 16), so the four-point constants K4[n][k] = round(8192
+C(k)/2 cos((2n+1) k pi / 8)) are exactly `idct8`'s K[n][2k]: 2896, 3784,
+2896, 1567 for n = 0 and 2896, 1567, -2896, -3784 for n = 1, with
+K4[3-n][k] = (-1)^k K4[n][k] after rounding. Pass 1 (down the four
+columns) rounds to four fractional bits, `(s + 2^8) >>> 9`; pass 2
+(along the rows) to an integer, `(s + 2^16) >>> 17`. So the 4x4 is, bit
+for bit, what `idct8` gives for the block with F[v][u] moved to
+F[2v][2u] and every other coefficient zero, read at its top-left 4 x 4,
+and that is how the test's model computes it. Its sums stay under 2^29
+(pass 2's inputs under 2^16 times constants whose magnitudes sum to 11
+143), so 30-bit accumulators hold them.
+
+**How it relates to libjpeg's scaled decode.** libjpeg (`djpeg -scale
+1/2`, `1/4`, `1/8`) decodes to the same sizes, and was compared as a
+black box: its source was not read. *Measured* on `jpeg_dec`'s corpus
+with libjpeg-turbo 3.1.4.1 (`reduced_model_is_within_tolerance_of_djpeg`,
+luma only): **identical at 1/8**; at 1/2 and 1/4 up to 42 and 25 apart,
+7.5 and 6.9 on average over the worst picture. **The two are different
+transforms**: libjpeg's 1/2 and 1/4 come within 0.6 on average of an
+s x s box average of the whole-size decode, this one 3 to 7.5 from it.
+Keeping only the lowest N x N frequencies is a sharp low-pass, which
+rings on the corpus's synthetic test patterns (hard edges and noise,
+much of their energy above the kept frequencies); on a picture with
+less of it the two would be closer, *but that is reasoning, not
+measured here*. A transform nearer the box average would fold in the
+higher coefficients too; this one was asked for, and is the cheaper.
+
+### The reduced schedule
+
+Two multipliers take one input a cycle: the even inputs build E[0..1],
+the odd ones O[0..1], and out[n] = E[n] + O[n], out[3-n] = E[n] - O[n].
+A shadow takes the four sums when a vector's last product arrives, and
+the outputs are formed one a cycle from it while the next vector
+accumulates, so one rounding serves all four and the transpose memory
+has one write port (distributed RAM, as the banks are). 32 reads a
+block and one to start the next: **33 cycles a 4x4 block**, counted by
+`idct_red_cycles_a_block` (6 608 for 200). Pass 2 starts the cycle after
+pass 1's last read, at cycle c; row y reads mid[y][3] at cycle c + 4 +
+4y, and that word was written at the end of cycle c + 3 + y: in time,
+with nothing to spare for row 0.
+
+The 2x2 and 1x1 need no multiplier: the four lowest coefficients are
+caught in registers as they are written, and a row comes a cycle from
+them (2 and 1 cycles a block), once nothing of a 4x4 block is still in
+the pipeline, so rows stay in order when blocks of different sizes
+follow each other. The coefficient port is `idct8`'s (two banks, any
+order, only the non-zero ones, a mask so a bank needs no clearing); a
+coefficient with u or v of 4 or more is dropped on the way in.
+
 ## Inverse quantisation
 
 H.262 7.4.2.3 reconstructs `((2 QF + k) W quantiser_scale) / 32`, k = 0
@@ -115,6 +195,13 @@ client port. A row every six cycles when the port never waits. `idle`
 says every beat taken has been accepted, which is what a decoder waits
 for before it calls a picture done.
 
+`row_wr` is the same for rows of 8 >> `r_w` samples, x a multiple of
+the width: 8, 4 and 2 samples are 4, 2 and 1 whole words (`cmd_len` 3,
+1, 0), and one sample is one word with `wr_be` 01 at an even x and 10 at
+an odd one, so the other sample of the word is kept. A width that
+divides 32 never crosses a tile line. `blk_wr` is left as it was, so
+`mpeg2_dec` builds exactly what it did.
+
 ## What is checked
 
 | claim | test | checked or quoted |
@@ -127,6 +214,10 @@ for before it calls a picture done.
 | `coef_iq` is H.262 7.4 and T.81's dequantisation | `coef_iq_is_the_reconstruction_formula`: 20 000 levels against a transcription of 7.4.5, both scans against Figures 7-2 and 7-3 as printed, matrices written in zig-zag order, -2048 and 2047 and small levels, the parity | **checked** against the reading; a misreading the transcription shares would not show (the decoders' comparisons with ffmpeg are the independent check) |
 | `bitwin` returns the bits it was given | `bitwin_gives_back_the_bits_it_was_given` | **checked** |
 | `blk_wr` writes each row where `frame_addr` says | `blk_wr_puts_each_row_where_frame_addr_says` | **checked** against the layout written again in Rust from `sdram_burst`'s README |
+| the model of `idct_red` is the reduced transform defined above | `idct_red_model_is_within_1_of_the_real_reduced_transform`: the random-block test's 60 000 blocks at each of 1/2, 1/4, 1/8, and every DC alone | **checked**: within 1 everywhere; at 1/4 and 1/8 the only differences are halves, rounded up here and away from zero in the real-number reference; a DC alone gives a flat block |
+| `idct_red` is its model, bit for bit | `idct_red_is_its_model`: 2 418 blocks, sizes interleaved at random, every non-zero coefficient written (most of them to be dropped) in random order, extremes, input and output stalled three cycles in ten; `o_last` and the unused lanes checked | **checked** |
+| 33 cycles a 4x4 block; 2 and 1.5 a 2x2 and 1x1 | `idct_red_cycles_a_block` | **counted**; the 4x4 figure asserted, the others bound by the test's own loading (a write and `c_done` a cycle each) |
+| `row_wr` writes rows of 8, 4, 2 and 1 samples where `frame_addr` says, keeping a lone sample's neighbour | `row_wr_puts_each_row_where_frame_addr_says`: 4 000 rows in a small area, the memory merging by `wr_be` | **checked** |
 
 The random-block figures, all 60 000 blocks through the RTL (bounds:
 peak 1, peak MSE 0.06, overall MSE 0.02, peak mean 0.015, overall mean
@@ -152,6 +243,11 @@ peak 1, peak MSE 0.06, overall MSE 0.02, peak mean 0.015, overall mean
 The first row is why the RTL is held to a bit-exact model and not only
 to the statistics: a transform can be wrong and still conform.
 
+`idct_red`'s and `row_wr`'s deliberate faults are in `jpeg_dec`'s test,
+where they show as pictures (its README, "The deliberate faults"): a 4x4
+constant off by one, the 2x2's sign, the coefficients above u = 3 kept,
+a lone sample in the wrong byte.
+
 ## Resources
 
 `idct8` alone, `reticle fpga ip/video/dct8_common/rtl/idct8.v --top idct8
@@ -167,12 +263,26 @@ netlist (10 December 2026). **Mapped only**: not placed or routed.
 | `DSP48E1` | 4, the multipliers |
 | mapped logic depth | 4 |
 
+`idct_red` alone (`--top idct_red --param TAGW=24`, `jpeg_dec`'s tag
+width; 10 December 2026, mapped only): **844 LUT6**, 726 `FDCE` and 2
+`FDPE`, 92 `CARRY4`, 5 `RAM32M` (the banks and the transpose memory), 2
+`DSP48E1`, depth 4. *As first written*, with its banks and transpose
+store as registers and four outputs rounded at once, it mapped to 1 425
+LUT6 and 1 276 flip-flops, more than `idct8` with twice the multipliers;
+forming the outputs one a cycle, as `idct8` does, is what let both
+stores become RAM. `row_wr` maps to 132 LUT6 against `blk_wr`'s 71.
+
 The other pieces are measured inside the decoders: `jpeg_dec` maps to
-3 464 LUT6 and `mpeg2_dec` to 6 999, each with its own copy of these.
+3 444 LUT6 (4 743 with its reduced paths; both re-measured on 10
+December 2026) and `mpeg2_dec` to 6 999 (its README), each with its own
+copy of these.
 
 ## What these tests would not catch
 
 - A misreading of Annex A or of 7.4 that the model and the RTL share.
+- Whether the reduced transform is a good one: it is held to its own
+  definition, and the comparison with libjpeg (above) says how far that
+  definition is from another.
   The decoders' comparisons with ffmpeg's decodes, through ffmpeg's own
   IDCT, are what stands outside it.
 - Anything about timing on a part.

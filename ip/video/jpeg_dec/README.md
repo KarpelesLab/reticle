@@ -7,12 +7,15 @@ Its ports are [`h264_dec`](../h264_dec/README.md)'s: a byte stream, two
 `sdram_burst` client ports packed as that decoder packs them, the
 `disp`/`rel` handshake and a status byte, plus three outputs that say
 what the offered picture is. So anything written to drive `h264_dec` can
-drive this one.
+drive this one. Built with `REDUCED` = 1 it also decodes a picture
+straight to **1/2, 1/4 or 1/8 of its size** (*A fraction of the size*),
+for an application that keeps several large photos in memory at about
+the size of its screen.
 
 | module | what it is |
 |---|---|
 | `jpeg_dec` | the decoder: marker parser, Huffman tables, the entropy decoder, slots and the display handshake |
-| from [`dct8_common`](../dct8_common/README.md) | `bitwin`, `coef_iq` (and `scan8`), `idct8`, `row_add`, `blk_wr` |
+| from [`dct8_common`](../dct8_common/README.md) | `bitwin`, `coef_iq` (and `scan8`), `idct8`, `row_add`, `blk_wr`; with `REDUCED` = 1, `idct_red` and `row_wr` |
 
 Written from ITU-T T.81 (09/1992); the 2004 corrigendum (read) changes
 only Annex L's patent list. Clause numbers are T.81's. No other decoder's
@@ -56,7 +59,7 @@ and **never shown**, so nothing is decoded wrong:
 | 0 | a frame it does not decode: progressive, lossless, hierarchical or arithmetic (SOF2, 3, 5–7, 9–11, 13–15, DAC) |
 | 1 | a sample precision other than 8 (12-bit, and anything cjpeg's `-precision` makes), or a sixteen-bit DQT |
 | 2 | a layout it does not decode: other than one or three components, other sampling (4:1:1, 4:4:0), several scans (a non-interleaved three-scan image), Ss/Se/Ah/Al other than 0/63/0, Huffman table ids above 1, a height of 0 (DNL), a second scan |
-| 3 | a picture the frame layout cannot hold: luma beyond `TW` x `TH` tiles, or chroma beyond `ceil(TW/2)` x `ceil(TH/2)` |
+| 3 | a picture the frame layout cannot hold: luma beyond `TW` x `TH` tiles, or chroma beyond `ceil(TW/2)` x `ceil(TH/2)`, at the scale asked for |
 | 4 | corrupt entropy-coded data: a code no table has, a run past the 64th coefficient, an undefined table, another marker where a RST was due, a DHT that overflows |
 | 5 | a RST out of sequence: counted, **not** refused; decoding goes on |
 
@@ -109,6 +112,76 @@ EOI is never offered.
 |---|---|
 | `TW`, `TH` | `frame_addr`'s luma tiles across and down (32 x 32 samples each); 40 x 23 is 1280 x 720 |
 | `NSLOT` | frame slots, 2 to 16 |
+| `REDUCED` | 1 builds the decode at a fraction of the size and its `scale` input; 0 (the default) builds none of it and ignores `scale` |
+
+## A fraction of the size
+
+`scale[1:0]` asks for the picture at **1/1, 1/2, 1/4 or 1/8** of its
+size (0 to 3; s = 2^`scale` below). It is **sampled at each image's
+SOI** and takes effect when that image's scan starts (once everything of
+the image before is written), so a Motion JPEG stream may change it
+from one image to the next; a change within an image is not looked at.
+A driver holds it from before the image's first byte; one that does not
+connect the port builds with `REDUCED` = 0, which ignores it (an
+unconnected input reads as x).
+
+**Each 8 x 8 block becomes 4 x 4, 2 x 2 or one sample.** T.81 defines no
+reduced decode, so the transform is this design's choice:
+`dct8_common`'s README, "The reduced transforms", defines it exactly — at
+1/8 the DC alone, `(F[0][0] + 4) >>> 3`; at 1/4 a 2x2 Hadamard of the
+four lowest coefficients; at 1/2 the 4-point inverse DCT of the lowest
+4 x 4 in `idct8`'s own fixed point; each saturated, 128 added, limited
+to [0, 255] as at 1/1. **It is not libjpeg's**: measured against `djpeg
+-scale`, identical at 1/8 and up to 42 (1/2) and 25 (1/4) apart on this
+corpus's sharp test patterns, where libjpeg's is close to a box average
+of the whole-size picture and this one, a sharp low-pass, rings
+(*What is checked*). Every coefficient is still entropy-decoded, since
+the code must be; only the lowest N x N reach the transform.
+
+**The size.** Every plane is ceil(its size / s) across and down, its
+blocks at 8 / s samples a block, whole MCUs written as at 1/1. So the
+luma plane is ceil(w/s) x ceil(h/s), and the chroma planes keep the
+subsampling: at 4:2:0 ceil(ceil(w/2)/s) = ceil(ceil(w/s)/2), half the
+scaled luma, rounded up, as a reader that assumes 4:2:0 expects. **At
+1/8 a 4:2:0 chroma block, which covers 16 x 16 luma samples, becomes
+one chroma sample beside 2 x 2 luma samples** — the DC of a 16 x 16 area,
+where the luma samples are the DCs of 8 x 8 ones; at 4:2:2 one chroma
+sample beside 2 x 1. A grey picture's chroma planes are written with 128
+at 4:2:0 geometry of the scaled picture. `disp_w` and `disp_h` say the
+scaled luma size; `disp_fmt` is the picture's format, unchanged.
+
+**The memory.** A reduced picture is written into the same layout as a
+whole one, at the top left of its slot: `frame_addr` with the same `TW`
+and `TH`, a slot `FRAME_ROWS` x 4 096 bytes whatever the scale. What the
+scale changes is **what the layout must hold**: the layout check
+(status bit 3) is made on the scaled picture, so `TW` x `TH` — and with
+them every slot — can be sized for the picture as shown rather than as
+coded. *Arithmetic from `frame_addr`'s formula, not measured beyond the
+tests' layouts*: a 4000 x 3000 (12 MP) photo would need 125 x 94 tiles
+at 1/1, beyond the layout's 64 x 64 (2 048 samples), so it cannot be
+decoded whole at all; at 1/8 (500 x 375) it fits a 720 x 1280 portrait
+layout (`TW` 23, `TH` 40, 1 440 KiB a slot); at 1/4 (1000 x 750, or 750
+x 1000 upright) a 1024 x 1280 layout (32 x 40, 1 920 KiB a slot), where
+the whole photo would take about 18 MB were the layout allowed so wide.
+The picture coded may be up to 2 048 blocks across and down at 1/8
+(`TW`, `TH` 64), 16 384 samples; a block's place is held in 11 bits with
+`REDUCED` = 1 and in 8 without.
+
+**Faster, and fewer writes.** Counted from reset to the offer, headers
+included, nothing held back (`jpeg_dec_cycles_a_block`):
+
+| cycles a block | 1/1 | 1/2 | 1/4 | 1/8 |
+|---|---|---|---|---|
+| 64x48 at quantiser 1 (2 917 bytes, the densest) | 278.9 | 277.5 | 277.0 | 277.0 |
+| 48x32 at quantiser 31 (370 bytes) | 137.0 | 56.1 | 48.1 | 48.1 |
+| write bursts a block (both) | 8 of 4 words | 4 of 2 words | 2 of 1 word | 1 of 1 byte |
+
+At 1/1 `idct8`'s 129 cycles a block bind a coarse image; at a reduced
+scale they are gone (`idct_red` takes 33, 2 or 1) and the entropy
+decoder binds, which a dense image is bound by at every scale: its
+Huffman codes are found a length a cycle, and every coefficient must
+be. The build with `REDUCED` = 1 takes exactly the cycles at 1/1 that
+the build without does (asserted).
 
 ## How
 
@@ -166,7 +239,13 @@ decoding except the inverse DCT's arithmetic, so:
 | a picture the layout cannot hold is refused (bit 3), luma and chroma | `jpeg_dec_refuses_a_picture_too_large` | **checked** |
 | the committed `.yuv` files are what the ffmpeg here decodes | `ffmpeg_decodes_the_corpus_as_committed` (skips without ffmpeg) | **checked**: identical with ffmpeg 8.1.2 |
 | a decoded picture is offered only when whole in memory | every decode test reads it the cycle it is offered | **checked** |
-| rate | `jpeg_dec_cycles_a_block` | **counted**: 278 cycles a block on the densest image (64x48 at quantiser 1, 2 917 bytes), 136 on a coarse one, where `idct8`'s 129 binds |
+| rate | `jpeg_dec_cycles_a_block` | **counted**: 278 cycles a block on the densest image (64x48 at quantiser 1, 2 917 bytes), 136 on a coarse one, where `idct8`'s 129 binds; at each reduced scale the table above, each scale fewer than the one above it and the reduced build's 1/1 equal to the plain build's (asserted) |
+| at 1/2, 1/4, 1/8 the RTL is the reduced model bit for bit, on every image | `jpeg_dec_decodes_the_corpus_at_every_scale`: the sixteen images at 1/1, 1/2, 1/4 and 1/8 through the `REDUCED` = 1 build, 64 decodes under stalls, every picture read out of memory as offered (grey chroma held to 128 at every scale, a partial write refused except at 1/8, a sample never written reported) | **checked**: equal to the model; within 1 of the real-number reduced transform; at 1/1 within 1 of ffmpeg as before |
+| the reduced model is the transform `dct8_common`'s README defines | `reduced_model_is_within_1_of_the_real_reduced_transform` | **checked**: within 1 on every image at every scale |
+| the reduced model against libjpeg's scaled decode (luma: `djpeg` writes no chroma plane) | `reduced_model_is_within_tolerance_of_djpeg` (skips without `djpeg`) | **checked** with libjpeg-turbo 3.1.4.1: sizes equal; at 1/1 within 1; at 1/8 **identical**; at 1/2 within 42 and 7.5 on average at worst, at 1/4 within 25 and 6.9; libjpeg's 1/2 and 1/4 within 0.6 on average of a box average of the whole decode, this design's 3 to 7.5 from it. Bounds (`DJPEG_TOLERANCE`, `DJPEG_MEAN`) just above |
+| `scale` is taken at each image's SOI | `jpeg_dec_takes_a_new_scale_at_each_image`: four Motion JPEG frames at 1/8, 1/1, 1/4, 1/2 | **checked** |
+| a picture the layout refuses at 1/1 fits it at a reduced scale | `jpeg_dec_fits_a_reduced_picture_into_a_smaller_layout`: 64x48 into one tile at 1/2 and 1/8, 4:4:4 48x32 into 2 x 1 tiles at 1/2 | **checked**: refused (bit 3) at 1/1, decoded bit for bit at the smaller scale |
+| `REDUCED` = 0 ignores `scale` | `jpeg_dec_without_the_reduced_paths_ignores_scale` | **checked**: asked for 1/4, the whole picture |
 
 **At 100 MHz** that is 360 000 to 735 000 blocks a second: a 640x480
 4:2:0 picture (7 200 blocks) in 10 to 20 ms. *Arithmetic from the counted
@@ -180,6 +259,11 @@ figures, not measured at that size.*
 | Cb dequantised with the luma table (ffmpeg writes one table for all components, so a cjpeg image) | `cj420_48x32_rst3b` | Cb (0, 0) is 186, the model says 225 |
 | luma blocks 2 and 3 of a 4:2:0 MCU swapped | `ff420_48x32_q3` | luma (0, 8) is 28, the model says 71 |
 | the window's skip registered (the decoder as first written) | `cj_gray_48x32_1bit` | refused, status 0x10, no picture: *run once against the committed version, not kept as a test* |
+| `idct_red`: K4[0][1] = 3784 made 3785 | `ff420_64x48_q1` at 1/2 | luma (3, 12) is 24, the model says 25: a fraction of a count, which only the bit-exact comparison sees |
+| `idct_red`: the 2x2's F01 added at x = 1 | `cj422_40x24_q90_opt` at 1/4 | luma (1, 0) is 48, the model says 41 |
+| `idct_red`: coefficients at u = 4..7 kept, folding onto u = 0..3 | `ff420_64x48_q1` at 1/2 | luma (0, 0) is 123, the model says 69 |
+| `row_wr`: a lone sample's byte enables swapped | `ff444_32x24_q4` at 1/8 | luma (0, 0) is 93, the model says 49 |
+| the layout check made on the whole-size picture | `ff420_64x48_q1` at 1/2 into one tile | refused, status 0x08, no picture |
 
 ### What these tests would not catch
 
@@ -193,26 +277,41 @@ figures, not measured at that size.*
   leaves no room for one that moves blocks.
 - Timing on a part, and a real `sdram_burst` (the memory here answers as
   the port's contract says).
+- At a reduced scale: a misreading shared by the model and the RTL that
+  moves samples by less than libjpeg's own difference at 1/2 and 1/4
+  (at 1/8 and 1/1 the comparison is tight); anything in chroma against
+  libjpeg; a picture too large even at 1/8 (refused by the same check,
+  not tried); a picture wider than the corpus's 64 samples, so the
+  widened block places are exercised only to 8 blocks.
 
 ## Resources
 
-`reticle fpga <frame_addr.v, dct8_common's six files, jpeg_dec.v> --top
-jpeg_dec --device xc7a100t-fgg484 --speed-grade 2 --report`, the
-default memory mapping, on the mapped netlist (10 December 2026, release
-build). **Mapped only**: not placed or routed, so no timing figure.
+`reticle fpga <frame_addr.v, dct8_common's eight files, jpeg_dec.v> --top
+jpeg_dec --device xc7a100t-fgg484 --speed-grade 2 --report`, with
+`--param REDUCED=1` for the second column, the default memory mapping,
+on the mapped netlist (10 December 2026, release build). **Mapped
+only**: not placed or routed, so no timing figure.
 
-| | `jpeg_dec` | of the XC7A100T (DS180, *quoted*) | `h264_dec` (its README) |
-|---|---|---|---|
-| LUT6 | **3 464** (5.5 %) | 63 400 | ~51 000 (53 563 with B slices, mapped the same way) |
-| flip-flops | 1 891 (1 878 `FDCE`, 5 `FDPE`, 8 `FDRE`) | 126 800 | 17 413 |
-| `CARRY4` | 229 | | 3 645 |
-| distributed RAM | 34 `RAM64M`, 1 `RAM64X1D` | | |
-| block RAM | 1 `RAMB18E1` (the Huffman symbols) | 135 `RAMB36` | 34 `RAMB36E1`, 8 `RAMB18E1` |
-| `DSP48E1` | 6 (four in `idct8`, two in `coef_iq`) | 240 | 21 |
-| mapped logic depth | 10 | | 10 |
+| | `jpeg_dec` | with `REDUCED` = 1 | of the XC7A100T (DS180, *quoted*) | `h264_dec` (its README) |
+|---|---|---|---|---|
+| LUT6 | **3 448** (5.4 %) | **4 743** (7.5 %) | 63 400 | ~51 000 (53 563 with B slices, mapped the same way) |
+| flip-flops | 1 885 (1 872 `FDCE`, 5 `FDPE`, 8 `FDRE`) | 2 691 (2 674 `FDCE`, 9 `FDPE`, 8 `FDRE`) | 126 800 | 17 413 |
+| `CARRY4` | 229 | 352 | | 3 645 |
+| distributed RAM | 34 `RAM64M`, 1 `RAM64X1D` | and 5 `RAM32M` | | |
+| block RAM | 1 `RAMB18E1` (the Huffman symbols) | the same | 135 `RAMB36` | 34 `RAMB36E1`, 8 `RAMB18E1` |
+| `DSP48E1` | 6 (four in `idct8`, two in `coef_iq`) | 8 (two in `idct_red`) | 240 | 21 |
+| mapped logic depth | 10 | 10 | | 10 |
 
-Of the 3 464, `idct8` alone maps to 1 103 (its own row in
-`dct8_common`'s README). **About a fifteenth of the H.264 decoder.**
+**The reduced paths cost 1 295 LUT6 and 806 flip-flops**: `idct_red`
+844 LUT6 and 728 flip-flops on its own, `row_wr` 61 LUT6 more than
+`blk_wr`, the rest the choice between the two transforms' rows, the
+scaled places and sizes, and block places three bits wider (in
+`idct8`'s tags too). This source with `REDUCED` = 0 maps 4 LUT6 above
+the decoder before the change, 3 444 on the same day; the 3 464 this
+README gave before was measured with an earlier build of the tools.
+`idct8` alone maps to 1 103 (its own row in `dct8_common`'s README).
+**About a fifteenth of the H.264 decoder**, a tenth with the reduced
+paths.
 
 ## Not done
 
