@@ -117,6 +117,10 @@ pub(crate) struct State {
     /// False to run every group every time, as the engine did before it
     /// had groups: the reference the skipping is tested against.
     skip: bool,
+    /// Set by an [`Op::Force`] that changed a register.
+    forced: bool,
+    /// Set while [`State::observe_resets`] runs.
+    observing: bool,
 }
 
 /// How many operations a [`Group`] holds at most.
@@ -135,11 +139,13 @@ const COAST_CYCLES: u8 = 24;
 /// there. If every word the group reads from outside itself — and the
 /// contents of every memory it reads — is what it was then, running the
 /// group again would write the same values, and it is not run. That is
-/// the whole argument, and it is why three kinds of group are never
+/// the whole argument, and it is why two kinds of group are never
 /// skipped (`always`): one that queues a memory write or a side effect,
 /// which is an action and not a value; and one that writes into the
-/// state region, as the asynchronous-reset prologue does, because the
-/// commit writes there too.
+/// state region or a word another op writes too, because then what the
+/// slot holds is not only the group's doing. Neither happens in a
+/// program the lowering produced: the asynchronous resets, which do
+/// write the state region, are a third list that is not cut into groups.
 #[derive(Clone, Debug)]
 struct Group {
     /// The operations, as a range of the list the group is of.
@@ -215,6 +221,16 @@ fn op_io(op: &Op, reads: &mut Vec<Slot>) -> (Option<Slot>, Option<u32>, bool) {
         | Op::Assert { .. }
         | Op::Finish { .. }
         | Op::Stop { .. } => (None, None, true),
+        // Only ever in the reset list, which is not cut into groups; both
+        // write a slot they read, so neither is a value.
+        Op::ResetEdge { fire, active, prev } => {
+            reads.extend([*active, *prev]);
+            (Some(*fire), None, true)
+        }
+        Op::Force { dst, fire, value } => {
+            reads.extend([*fire, *value, *dst]);
+            (Some(*dst), None, true)
+        }
     }
 }
 
@@ -370,6 +386,8 @@ impl State {
             ran: 0,
             skipped: 0,
             skip: true,
+            forced: false,
+            observing: false,
         }
     }
 
@@ -533,6 +551,17 @@ impl State {
     /// Applies the queued memory writes, then makes the next state
     /// current.
     pub(crate) fn commit(&mut self, prog: &Program) {
+        self.apply_pending(prog);
+        if prog.state_len > 0 {
+            self.regs.copy_within(
+                prog.state_next..prog.state_next + prog.state_len,
+                prog.state_cur,
+            );
+        }
+    }
+
+    /// Applies the queued memory writes.
+    fn apply_pending(&mut self, prog: &Program) {
         // Indexed rather than drained, so the queue keeps its capacity and
         // a steady-state cycle allocates nothing.
         for i in 0..self.pending.len() {
@@ -570,12 +599,6 @@ impl State {
                 words::word_mask(layout.elem_words - 1, layout.elem_width);
         }
         self.pending.clear();
-        if prog.state_len > 0 {
-            self.regs.copy_within(
-                prog.state_next..prog.state_next + prog.state_len,
-                prog.state_cur,
-            );
-        }
     }
 
     /// A slot's value as a number, negative when the slot is signed and
@@ -748,7 +771,58 @@ impl State {
                     self.effects.push(Effect::Stop);
                 }
             }
+            Op::ResetEdge { fire, active, prev } => {
+                let now = !words::is_zero(&self.regs[active.range()]);
+                let was = self.regs[prev.off as usize] != 0;
+                if self.observing {
+                    // Only a release is recorded: a rise is the next full
+                    // look's to find, after the edge.
+                    self.regs[fire.off as usize] = 0;
+                    self.regs[prev.off as usize] = u64::from(now && was);
+                } else {
+                    self.regs[fire.off as usize] = u64::from(now && !was);
+                    self.regs[prev.off as usize] = u64::from(now);
+                }
+            }
+            Op::Force { dst, fire, value } => {
+                if self.regs[fire.off as usize] != 0
+                    && self.regs[dst.range()] != self.regs[value.range()]
+                {
+                    self.regs.copy_within(value.range(), dst.off as usize);
+                    self.forced = true;
+                }
+            }
         }
+    }
+
+    /// Looks at the reset conditions after the settle that comes before a
+    /// clock edge, without forcing anything: a reset released there has
+    /// to be seen released, or a reset the edge then raises again would
+    /// look as if it had never fallen (`CompiledSim::step`).
+    pub(crate) fn observe_resets(&mut self, prog: &Program) {
+        self.observing = true;
+        for op in &prog.late[..prog.late_conds] {
+            self.exec(prog, op);
+        }
+        self.observing = false;
+    }
+
+    /// Runs the asynchronous resets after a settle; true when one of them
+    /// changed a register, so that the combinational region has to be
+    /// settled again.
+    pub(crate) fn run_resets(&mut self, prog: &Program) -> bool {
+        self.forced = false;
+        for op in &prog.late {
+            self.exec(prog, op);
+        }
+        // A memory a reset arm writes is written now, not at an edge.
+        // Nothing else is queued here: a settle never runs between the
+        // clock edge's list and its commit.
+        if !self.pending.is_empty() {
+            self.apply_pending(prog);
+            self.forced = true;
+        }
+        self.forced
     }
 
     fn resize(&mut self, dst: Slot, a: Slot) {
@@ -1071,6 +1145,9 @@ mod tests {
         Program {
             comb: Vec::new(),
             seq: Vec::new(),
+            late: Vec::new(),
+            resets: 0,
+            late_conds: 0,
             init: vec![0; words],
             state_cur: 0,
             state_next: 0,

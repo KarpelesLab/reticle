@@ -155,6 +155,19 @@ struct Unit {
     span: Span,
 }
 
+/// Who reads a signal, as far as deciding whether a combinational
+/// process's partial assignment of it can be seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadBy {
+    /// Nothing.
+    Nobody,
+    /// Only this process.
+    Only(usize),
+    /// Two or more readers, a reader that is not a process, or the
+    /// outside world through a port of the top.
+    Others,
+}
+
 /// Where one asynchronous reset comes from.
 #[derive(Clone, Copy, Debug)]
 enum AsyncSource {
@@ -164,16 +177,21 @@ enum AsyncSource {
     Cell(usize),
 }
 
+/// What an asynchronous reset's condition reads.
+#[derive(Clone, Copy, Debug)]
+enum ResetCond {
+    /// A process's `async` edge: a net.
+    Sig(SigId),
+    /// A cell's `rst` input: an expression.
+    Expr(ExprId),
+}
+
 /// One asynchronous reset: what makes it active and what it forces.
 struct AsyncReset {
-    id: usize,
     inst: InstId,
     source: AsyncSource,
-    /// The signal the reset condition reads.
-    cond: SigId,
+    cond: ResetCond,
     polarity: Polarity,
-    /// The signals the reset forces; used to order the prologue.
-    targets: Vec<SigId>,
     label: String,
     span: Span,
 }
@@ -187,9 +205,13 @@ struct Ctx<'d> {
     /// True when a signal the unit does not assign keeps its current
     /// value: a register holds, a combinational net latches.
     hold: bool,
-    /// True while lowering the asynchronous-reset prologue, where only an
-    /// input or a register may be read.
-    prologue: bool,
+    /// True while lowering the reset arm of a process for its
+    /// asynchronous reset, whose side effects are left out: the clock
+    /// edge's run of the same body has them.
+    reset_arm: bool,
+    /// In the reset arm, the one-bit value that says the reset has just
+    /// become active: what a memory write there is enabled by.
+    fire: Option<ValId>,
     /// Signals pinned to a value, used to force a reset condition true
     /// while the reset branch is lowered.
     force: BTreeMap<SigId, ValId>,
@@ -224,12 +246,18 @@ pub(crate) struct Lowerer<'d> {
     cse: HashMap<Key, (ValId, bool)>,
     consts: HashMap<(u32, bool, Vec<u64>), ValId>,
     cursor: usize,
-    /// True while the asynchronous-reset prologue is being emitted, where
-    /// values may not be shared with the rest of the program.
-    in_prologue: bool,
+    /// True while the asynchronous resets are being emitted, whose values
+    /// may not be shared with the rest of the program.
+    in_late: bool,
     comb: Vec<Op>,
     seq: Vec<Op>,
     side: Vec<Op>,
+    /// The asynchronous resets; see [`Op::ResetEdge`].
+    late: Vec<Op>,
+    /// The number of resets in `late`.
+    resets: usize,
+    /// How many ops at the head of `late` are conditions and edges.
+    late_conds: usize,
     /// The value that holds each signal's settled value.
     env: Vec<Option<ValId>>,
     /// State index of each signal.
@@ -239,6 +267,8 @@ pub(crate) struct Lowerer<'d> {
     state_next: Vec<Slot>,
     /// Bits of each signal a driver has produced so far.
     covered: Vec<Option<Vec<u64>>>,
+    /// Who reads each signal.
+    read_by: Vec<ReadBy>,
     widest: usize,
 }
 
@@ -287,6 +317,9 @@ pub(crate) fn build(
         fold: State::new(&Program {
             comb: Vec::new(),
             seq: Vec::new(),
+            late: Vec::new(),
+            resets: 0,
+            late_conds: 0,
             init: Vec::new(),
             state_cur: 0,
             state_next: 0,
@@ -299,6 +332,9 @@ pub(crate) fn build(
         fold_prog: Program {
             comb: Vec::new(),
             seq: Vec::new(),
+            late: Vec::new(),
+            resets: 0,
+            late_conds: 0,
             init: Vec::new(),
             state_cur: 0,
             state_next: 0,
@@ -312,16 +348,20 @@ pub(crate) fn build(
         cse: HashMap::new(),
         consts: HashMap::new(),
         cursor: 0,
-        in_prologue: false,
+        in_late: false,
         comb: Vec::new(),
         seq: Vec::new(),
         side: Vec::new(),
+        late: Vec::new(),
+        resets: 0,
+        late_conds: 0,
         env: vec![None; signals],
         state_of: vec![None; signals],
         state_sigs: Vec::new(),
         state_cur: Vec::new(),
         state_next: Vec::new(),
         covered: vec![None; signals],
+        read_by: vec![ReadBy::Nobody; signals],
         widest: 1,
     };
     low.run()
@@ -331,6 +371,7 @@ impl<'d> Lowerer<'d> {
     fn run(mut self) -> Result<super::Plan<'d>, Vec<Ineligible>> {
         let clock = self.scan();
         let units = self.collect_units();
+        self.find_readers(&units);
         let order = self.sort_units(&units);
         if !self.errors.is_empty() {
             return Err(self.errors);
@@ -344,11 +385,11 @@ impl<'d> Lowerer<'d> {
             return Err(self.errors);
         }
         self.check_blocking_races();
-        self.lower_async_resets();
         for i in order {
             self.lower_unit(&units[i]);
         }
         self.check_coverage();
+        self.lower_async_resets();
         self.lower_sequential();
         if !self.errors.is_empty() {
             return Err(self.errors);
@@ -481,14 +522,14 @@ impl<'d> Lowerer<'d> {
             srcs: srcs.to_vec(),
             imm: imm.to_vec(),
         };
-        // The asynchronous-reset prologue is the one part of the
-        // program that is not in single assignment form: it writes a
-        // register's own slot. Everything it computes therefore reads a
-        // register from *before* that write, so sharing such a value with
-        // the rest of the program — or with a later prologue entry —
-        // would hand out a pre-reset value. A folded constant is exempt:
-        // it depends on nothing that changes.
-        if !self.in_prologue
+        // The asynchronous resets are the one part of the program that is
+        // not in single assignment form: they write a register's own
+        // slot. What they compute therefore reads a register from *before*
+        // a force, so sharing such a value with the rest of the program
+        // would hand out a pre-reset value; and they run after the settle,
+        // so nothing they compute exists yet when the settle runs. A folded
+        // constant is exempt: it depends on nothing that changes.
+        if !self.in_late
             && let Some((v, in_seq)) = self.cse.get(&key)
             && (!*in_seq || seq)
         {
@@ -506,12 +547,14 @@ impl<'d> Lowerer<'d> {
             self.is_const[dst as usize] = true;
             self.cse.insert(key, (dst, false));
         } else {
-            if seq {
+            if self.in_late {
+                self.late.push(op);
+            } else if seq {
                 self.seq.push(op);
             } else {
                 self.comb.push(op);
             }
-            if !self.in_prologue {
+            if !self.in_late {
                 self.cse.insert(key, (dst, seq));
             }
         }
@@ -766,6 +809,59 @@ impl<'d> Lowerer<'d> {
             });
         }
         units
+    }
+
+    /// Fills in [`Lowerer::read_by`]: every process, driver and cell that
+    /// reads each signal, and the top's ports, which the testbench reads.
+    fn find_readers(&mut self, units: &[Unit]) {
+        let note = |read_by: &mut Vec<ReadBy>, sig: SigId, who: Option<usize>| {
+            let slot = &mut read_by[sig.idx()];
+            *slot = match (*slot, who) {
+                (ReadBy::Nobody, Some(p)) => ReadBy::Only(p),
+                (ReadBy::Only(q), Some(p)) if q == p => ReadBy::Only(p),
+                _ => ReadBy::Others,
+            };
+        };
+        let mut read_by = std::mem::take(&mut self.read_by);
+        for unit in units {
+            if let UnitKind::Driver(_) = unit.kind {
+                for sig in &unit.reads {
+                    note(&mut read_by, *sig, None);
+                }
+            }
+        }
+        for p in 0..self.sim.procs.len() {
+            let inst = self.sim.procs[p].inst;
+            let process: &'d Process = self.sim.procs[p].process;
+            let mut nets = BTreeSet::new();
+            let mut mems = BTreeSet::new();
+            block_reads(self.module(inst), &process.body, &mut nets, &mut mems);
+            if let ProcessKind::Sensitive(list) = &process.kind {
+                nets.extend(list.iter().copied());
+            }
+            for n in nets {
+                note(&mut read_by, self.sig_of(inst, n), Some(p));
+            }
+        }
+        for c in 0..self.sim.cells.len() {
+            let inst = self.sim.cells[c].inst;
+            let cell: &'d Cell = self.sim.cells[c].cell;
+            let m = self.module(inst);
+            for (_, e) in &cell.inputs {
+                let mut nets = BTreeSet::new();
+                let mut mems = BTreeSet::new();
+                expr_reads(m, *e, &mut nets, &mut mems);
+                for n in nets {
+                    note(&mut read_by, self.sig_of(inst, n), None);
+                }
+            }
+        }
+        if let Some(top) = self.sim.instances.first() {
+            for port in &top.m.ports {
+                note(&mut read_by, top.nets[port.net.index()], None);
+            }
+        }
+        self.read_by = read_by;
     }
 
     fn driver_span(&self, inst: InstId, source: DriverSource, target: &Target) -> Option<Span> {
@@ -1189,7 +1285,8 @@ impl<'d> Lowerer<'d> {
             m: self.module(inst),
             seq,
             hold: seq,
-            prologue: false,
+            reset_arm: false,
+            fire: None,
             force: BTreeMap::new(),
             guard: None,
             cur: BTreeMap::new(),
@@ -1374,7 +1471,19 @@ impl<'d> Lowerer<'d> {
                 .iter()
                 .zip(mask.iter().chain(std::iter::repeat(&0)))
                 .all(|(w, d)| w & !d == 0);
-            if !complete {
+            // A bit some path leaves alone holds its old value in the event
+            // simulator, which is a latch -- unless no logic can see it. A
+            // net only this process reads, and that it reads only where it
+            // has assigned it (reading it before is a loop, refused above),
+            // is a temporary: a function's inlined arguments and result are
+            // exactly that, assigned in the branch that calls the function
+            // and read there. What it holds outside that branch reaches no
+            // other logic, so the time-zero value in its undefined bits is
+            // as good as the latched one, and only `get` can tell them
+            // apart. A net *nothing* reads is still refused: then `get` is
+            // its only reader, and it would read something else.
+            let private = self.read_by[sig.idx()] == ReadBy::Only(p.idx());
+            if !complete && !private {
                 let name = self.sig_name(sig);
                 let span = self.sim.signals[sig.idx()].span;
                 self.err(name, Reason::Latch, Some(span));
@@ -1391,51 +1500,57 @@ impl<'d> Lowerer<'d> {
 
     // -- asynchronous resets ---------------------------------------------
 
-    /// Emits the asynchronous-reset prologue: the operations that run at
-    /// the head of the combinational region and force a register to its
-    /// reset value while its reset is active.
+    /// Emits the asynchronous resets: the list that runs after the
+    /// combinational region and forces a register to its reset value
+    /// when its reset becomes active.
     ///
     /// An asynchronous reset is the one thing in a synchronous design that
     /// happens *between* edges, and a cycle-based engine that waited for
     /// the edge would disagree with the event simulator about everything
     /// the reset register feeds during that cycle — including what an
-    /// unreset memory captures at the very next edge. Applying it before
-    /// the settle costs one `Mux` per register and makes the two engines
-    /// agree. The price is that the reset must be readable before the
-    /// settle, which is why it has to come from an input or a register.
+    /// unreset memory captures at the very next edge. So each reset is
+    /// looked at after every settle, from the settled values: its
+    /// condition may come out of logic (`rst_n & run`), out of another
+    /// reset register (a reset synchroniser) or out of the register it
+    /// resets (a self-clearing pulse), and its value may read anything.
+    /// When one forces a register that held something else, the settle
+    /// runs again ([`super::CompiledSim::settle`]).
+    ///
+    /// It fires when the condition *becomes* active, as the event
+    /// simulator runs `always @(posedge clk or negedge rst_n)` when `rst_n`
+    /// falls and not while it stays low ([`Op::ResetEdge`]). That is what
+    /// makes a process with both a set and a reset agree with it: with
+    /// both active, releasing the reset leaves the register reset until
+    /// the next clock edge rather than letting the set take it.
+    ///
+    /// The list has three parts, in this order: every reset's condition
+    /// and edge detector, then every reset's values (and memory writes),
+    /// then every force. The event simulator runs every process an edge
+    /// triggers before any of their non-blocking assignments lands, so a
+    /// register one reset forces must not change what another reset's
+    /// condition or value reads in the same pass -- a self-clearing pulse
+    /// that also resets a second register is exactly that. The next pass,
+    /// after the settle that follows the forces, sees the new values.
     fn lower_async_resets(&mut self) {
-        let mut entries = self.async_entries();
-        // A reset may itself come from a register with an asynchronous
-        // reset — a reset synchroniser is exactly that — so an override
-        // has to be emitted after the override of whatever its condition
-        // reads. Repeatedly take an entry nothing else still has to
-        // produce; what is left over is a cycle among the resets.
-        let mut order = Vec::with_capacity(entries.len());
-        while !entries.is_empty() {
-            let ready = entries.iter().position(|e| {
-                !entries
-                    .iter()
-                    .any(|o| o.id != e.id && o.targets.contains(&e.cond))
-            });
-            match ready {
-                Some(i) => order.push(entries.remove(i)),
-                None => {
-                    for e in &entries {
-                        self.err(e.label.clone(), Reason::AsyncResetLogic, Some(e.span));
-                    }
-                    return;
-                }
+        let entries = self.async_entries();
+        self.in_late = true;
+        let mut fires = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            fires.push(self.reset_edge(entry));
+        }
+        self.late_conds = self.late.len();
+        let mut forces = Vec::new();
+        for (entry, fire) in entries.iter().zip(fires) {
+            if let Some(fire) = fire {
+                self.emit_async_reset(entry, fire, &mut forces);
             }
         }
-        self.in_prologue = true;
-        for entry in order {
-            self.emit_async_reset(&entry);
-        }
-        self.in_prologue = false;
+        self.late.append(&mut forces);
+        self.in_late = false;
     }
 
-    /// Every asynchronous reset in the design, with the signal its
-    /// condition reads and the signals it forces.
+    /// Every asynchronous reset in the design, with what its condition
+    /// reads.
     fn async_entries(&mut self) -> Vec<AsyncReset> {
         let mut out: Vec<AsyncReset> = Vec::new();
         for p in 0..self.sim.procs.len() {
@@ -1445,23 +1560,16 @@ impl<'d> Lowerer<'d> {
             };
             let inst = self.sim.procs[p].inst;
             let label = format!("process {}", self.sim.procs[p].name);
-            let targets: Vec<SigId> = self
-                .block_writes(inst, &process.body)
-                .into_iter()
-                .map(|(sig, _)| sig)
-                .collect();
             for edge in resets {
                 if edge.polarity == Polarity::Any {
                     self.err(label.clone(), Reason::AsyncResetLogic, Some(process.span));
                     continue;
                 }
                 out.push(AsyncReset {
-                    id: out.len(),
                     inst,
                     source: AsyncSource::Process(p),
-                    cond: self.sig_of(inst, edge.net),
+                    cond: ResetCond::Sig(self.sig_of(inst, edge.net)),
                     polarity: edge.polarity,
-                    targets: targets.clone(),
                     label: label.clone(),
                     span: process.span,
                 });
@@ -1477,24 +1585,19 @@ impl<'d> Lowerer<'d> {
                 continue;
             }
             let label = format!("cell {}.{}", self.sim.instances[inst.idx()].path, cell.name);
-            let Some(q) = cell.output("q") else { continue };
-            let m = self.module(inst);
-            let rst = cell.input("rst").and_then(|e| m.exprs.get(e));
-            let Some(ExprKind::Net(n)) = rst.map(|node| &node.kind) else {
+            let Some(rst) = cell.input("rst") else {
                 self.err(label, Reason::AsyncResetLogic, Some(cell.span));
                 continue;
             };
             out.push(AsyncReset {
-                id: out.len(),
                 inst,
                 source: AsyncSource::Cell(c),
-                cond: self.sig_of(inst, *n),
+                cond: ResetCond::Expr(rst),
                 polarity: if r.active_high {
                     Polarity::Pos
                 } else {
                     Polarity::Neg
                 },
-                targets: vec![self.sig_of(inst, q)],
                 label,
                 span: cell.span,
             });
@@ -1502,41 +1605,57 @@ impl<'d> Lowerer<'d> {
         out
     }
 
-    /// Emits one reset's override: the condition, the value it forces,
-    /// and the `Mux` that applies it to the register's current state.
-    fn emit_async_reset(&mut self, entry: &AsyncReset) {
-        let Some(active) =
-            self.reset_condition(entry.cond, entry.polarity, &entry.label, entry.span)
-        else {
-            return;
-        };
+    /// Emits one reset's condition and edge detector, and returns the bit
+    /// that says it fired.
+    fn reset_edge(&mut self, entry: &AsyncReset) -> Option<ValId> {
+        let active = self.reset_condition(entry)?;
+        let fire = self.alloc(1, false);
+        let prev = self.alloc(1, false);
+        self.late.push(Op::ResetEdge {
+            fire: self.slot(fire),
+            active: self.slot(active),
+            prev: self.slot(prev),
+        });
+        self.resets += 1;
+        Some(fire)
+    }
+
+    /// Emits what one reset forces: the values into the reset list, and
+    /// an [`Op::Force`] for each register into `forces`.
+    fn emit_async_reset(&mut self, entry: &AsyncReset, fire: ValId, forces: &mut Vec<Op>) {
         match entry.source {
             AsyncSource::Cell(c) => {
                 let cell: &'d Cell = self.sim.cells[c].cell;
                 let CellKind::Dff { reset: Some(r), .. } = &cell.kind else {
                     return;
                 };
-                let Some(&target) = entry.targets.first() else {
-                    return;
-                };
+                let Some(q) = cell.output("q") else { return };
+                let target = self.sig_of(entry.inst, q);
                 let width = self.sig_width(target);
                 let signed = self.sig_signed(target);
                 let value = self.constant(&r.value.resize(width).with_signed(signed));
-                self.force_on_reset(target, active, value);
+                self.force_on_reset(target, fire, value, forces);
             }
             AsyncSource::Process(p) => {
+                let ResetCond::Sig(cond) = entry.cond else {
+                    return;
+                };
                 let process: &'d Process = self.sim.procs[p].process;
                 // Run the body with the reset forced active: the branch
                 // folds, so only the reset arm is lowered, and what it
-                // leaves in the local view is the reset value.
-                let width = self.sig_width(entry.cond);
+                // leaves in the local view is the reset value. Another
+                // asynchronous control of the same process is read as it
+                // is, so a set behind a reset forces what the body's
+                // priority says.
+                let width = self.sig_width(cond);
                 let level =
                     self.constant(&Logic::from_bool(entry.polarity == Polarity::Pos).resize(width));
                 let writes = self.block_writes(entry.inst, &process.body);
                 let mut ctx = self.new_ctx(entry.inst, false, entry.label.clone(), entry.span);
                 ctx.hold = true;
-                ctx.prologue = true;
-                ctx.force.insert(entry.cond, level);
+                ctx.reset_arm = true;
+                ctx.fire = Some(fire);
+                ctx.force.insert(cond, level);
                 self.seed(&mut ctx, &writes);
                 self.block(&mut ctx, &process.body);
                 let targets: Vec<SigId> = ctx.writes.iter().copied().collect();
@@ -1549,28 +1668,23 @@ impl<'d> Lowerer<'d> {
                         (_, Some(v)) if Some(v) != seeded => v,
                         _ => continue,
                     };
-                    self.force_on_reset(target, active, value);
+                    self.force_on_reset(target, fire, value, forces);
                 }
             }
         }
     }
 
-    /// The one-bit "this reset is active" value, or `None` when the reset
-    /// comes from logic the prologue cannot read.
-    fn reset_condition(
-        &mut self,
-        sig: SigId,
-        polarity: Polarity,
-        label: &str,
-        span: Span,
-    ) -> Option<ValId> {
-        if polarity == Polarity::Any || self.covered[sig.idx()].is_some() {
-            self.err(label.to_owned(), Reason::AsyncResetLogic, Some(span));
-            return None;
-        }
-        let value = self.env[sig.idx()]?;
+    /// The one-bit "this reset is active" value, from the settled values.
+    fn reset_condition(&mut self, entry: &AsyncReset) -> Option<ValId> {
+        let value = match entry.cond {
+            ResetCond::Sig(sig) => self.env[sig.idx()]?,
+            ResetCond::Expr(e) => {
+                let mut ctx = self.new_ctx(entry.inst, false, entry.label.clone(), entry.span);
+                self.expr(&mut ctx, e)
+            }
+        };
         let level = self.truth(false, value);
-        Some(if polarity == Polarity::Pos {
+        Some(if entry.polarity == Polarity::Pos {
             level
         } else {
             self.emit(
@@ -1590,26 +1704,44 @@ impl<'d> Lowerer<'d> {
         })
     }
 
-    /// Emits `cur = active ? value : cur` at the head of the combinational
-    /// region. The destination is a state slot, not a fresh one, so this
-    /// is the one place the program is not in single assignment form —
-    /// and it is safe because the op reads the slot before it writes it.
-    fn force_on_reset(&mut self, target: SigId, active: ValId, value: ValId) {
+    /// Emits `cur = fire ? value : cur` into the reset list. The
+    /// destination is a state slot, not a fresh one, so this is one of
+    /// the two places the program is not in single assignment form.
+    fn force_on_reset(&mut self, target: SigId, fire: ValId, value: ValId, forces: &mut Vec<Op>) {
         let Some(idx) = self.state_of[target.idx()] else {
             return;
         };
         let cur = self.state_cur[idx];
         let value = self.resize(false, value, cur.width, cur.signed);
-        let slot = self.slot(value);
-        if slot == cur {
+        if self.slot(value) == cur {
             return;
         }
-        self.comb.push(Op::Mux {
+        let slot = self.slot_snapshot(self.slot(value));
+        forces.push(Op::Force {
             dst: cur,
-            s: self.slot(active),
-            a: cur,
-            b: slot,
+            fire: self.slot(fire),
+            value: slot,
         });
+    }
+
+    /// `slot` itself, or, when it is a register's current state, a copy
+    /// of it made in the reset list's values: a force or a memory write of
+    /// one reset that reads a register straight from its state slot would
+    /// otherwise read what another reset forced into it in the same pass
+    /// (`lower_async_resets`).
+    fn slot_snapshot(&mut self, slot: Slot) -> Slot {
+        let in_state = self.state_cur.first().is_some_and(|first| {
+            let len: usize = self.state_cur.iter().map(|s| s.words as usize).sum();
+            let state = first.off as usize..first.off as usize + len;
+            slot.range().any(|w| state.contains(&w))
+        });
+        if !in_state {
+            return slot;
+        }
+        let copy = self.alloc(slot.width, slot.signed);
+        let dst = self.slot(copy);
+        self.late.push(Op::Resize { dst, a: slot });
+        dst
     }
 
     /// The one-bit truth value of an already-lowered value.
@@ -1917,7 +2049,7 @@ impl<'d> Lowerer<'d> {
                 value,
                 enable,
             } => {
-                if !ctx.seq {
+                if !ctx.seq && !ctx.reset_arm {
                     self.err(
                         ctx.label.clone(),
                         Reason::MemoryOutsideEdge,
@@ -1938,21 +2070,15 @@ impl<'d> Lowerer<'d> {
                     }
                     None => ctx.guard,
                 };
-                self.seq.push(Op::MemWrite {
-                    mem: u32::try_from(mid.idx()).expect("memory index fits"),
-                    addr: self.slot(a),
-                    data: self.slot(v),
-                    en: en.map(|g| self.slot(g)),
-                    bits: MemBits::Whole,
-                });
+                self.mem_write(ctx, mid, a, v, en, MemBits::Whole);
             }
-            // The asynchronous-reset prologue re-runs the body with the
-            // reset forced, so its side effects would fire a second time.
+            // The asynchronous reset re-runs the body with the reset
+            // forced, so its side effects would fire a second time.
             StmtKind::SysCall { .. }
             | StmtKind::Assert { .. }
             | StmtKind::Finish
             | StmtKind::Stop
-                if ctx.prologue => {}
+                if ctx.reset_arm => {}
             StmtKind::SysCall { name, args } => self.syscall(ctx, name.as_str(), args, stmt.span),
             StmtKind::MemFile { op, .. } => self.err(
                 ctx.label.clone(),
@@ -2410,7 +2536,7 @@ impl<'d> Lowerer<'d> {
                 }
             }
             Lvalue::MemElem { mem, addr } => {
-                if !ctx.seq {
+                if !ctx.seq && !ctx.reset_arm {
                     self.err(ctx.label.clone(), Reason::MemoryOutsideEdge, Some(ctx.span));
                     return;
                 }
@@ -2419,13 +2545,7 @@ impl<'d> Lowerer<'d> {
                 let layout = &self.fold_prog.mems[mid.idx()];
                 let (ew, signed) = (layout.elem_width, layout.signed);
                 let v = self.resize(ctx.seq, value, ew, signed);
-                self.seq.push(Op::MemWrite {
-                    mem: u32::try_from(mid.idx()).expect("memory index fits"),
-                    addr: self.slot(a),
-                    data: self.slot(v),
-                    en: ctx.guard.map(|g| self.slot(g)),
-                    bits: MemBits::Whole,
-                });
+                self.mem_write(ctx, mid, a, v, ctx.guard, MemBits::Whole);
             }
             Lvalue::MemPart {
                 mem,
@@ -2433,7 +2553,7 @@ impl<'d> Lowerer<'d> {
                 offset,
                 width,
             } => {
-                if !ctx.seq {
+                if !ctx.seq && !ctx.reset_arm {
                     self.err(ctx.label.clone(), Reason::MemoryOutsideEdge, Some(ctx.span));
                     return;
                 }
@@ -2441,18 +2561,58 @@ impl<'d> Lowerer<'d> {
                 let o = self.expr(ctx, *offset);
                 let mid = self.mem_of(ctx.inst, *mem);
                 let v = self.resize(ctx.seq, value, *width, false);
-                self.seq.push(Op::MemWrite {
-                    mem: u32::try_from(mid.idx()).expect("memory index fits"),
-                    addr: self.slot(a),
-                    data: self.slot(v),
-                    en: ctx.guard.map(|g| self.slot(g)),
-                    bits: MemBits::Part {
-                        offset: self.slot(o),
-                        width: *width,
-                    },
-                });
+                let bits = MemBits::Part {
+                    offset: self.slot(o),
+                    width: *width,
+                };
+                self.mem_write(ctx, mid, a, v, ctx.guard, bits);
             }
         }
+    }
+
+    /// Queues a memory write: at the clock edge, or, in the reset arm of a
+    /// process, when its asynchronous reset becomes active, which the
+    /// reset list applies at once (`State::run_resets`).
+    fn mem_write(
+        &mut self,
+        ctx: &Ctx<'d>,
+        mid: MemId,
+        addr: ValId,
+        data: ValId,
+        en: Option<ValId>,
+        bits: MemBits,
+    ) {
+        let en = match (ctx.reset_arm, ctx.fire, en) {
+            (true, Some(fire), Some(e)) => Some(self.and_guard(false, Some(fire), e)),
+            (true, Some(fire), None) => Some(fire),
+            _ => en,
+        };
+        let mut op = Op::MemWrite {
+            mem: u32::try_from(mid.idx()).expect("memory index fits"),
+            addr: self.slot(addr),
+            data: self.slot(data),
+            en: en.map(|g| self.slot(g)),
+            bits,
+        };
+        if !ctx.reset_arm {
+            self.seq.push(op);
+            return;
+        }
+        // Applied after every force of the pass, so it must not read a
+        // register's state slot directly.
+        if let Op::MemWrite {
+            addr, data, bits, ..
+        } = &mut op
+        {
+            *addr = self.slot_snapshot(*addr);
+            *data = self.slot_snapshot(*data);
+            match bits {
+                MemBits::Whole => {}
+                MemBits::Part { offset, .. } => *offset = self.slot_snapshot(*offset),
+                MemBits::Mask(mask) => *mask = self.slot_snapshot(*mask),
+            }
+        }
+        self.late.push(op);
     }
 
     fn lvalue_width(&self, ctx: &Ctx<'d>, lv: &Lvalue) -> u32 {
@@ -2528,11 +2688,6 @@ impl<'d> Lowerer<'d> {
     fn read_sig(&mut self, ctx: &mut Ctx<'d>, sig: SigId) -> ValId {
         if let Some(v) = ctx.force.get(&sig) {
             return *v;
-        }
-        if ctx.prologue && self.covered[sig.idx()].is_some() {
-            // The prologue runs before the combinational region, so a net
-            // a driver produces has no value yet.
-            self.err(ctx.label.clone(), Reason::AsyncResetLogic, Some(ctx.span));
         }
         if ctx.writes.contains(&sig) {
             let width = self.sig_width(sig);
@@ -2625,7 +2780,7 @@ impl<'d> Lowerer<'d> {
                 width,
                 up,
             } => {
-                let b = self.expr(ctx, *base);
+                let b = self.slice_base(ctx, *base);
                 let o = self.expr(ctx, *offset);
                 let up = *up;
                 self.emit(
@@ -2757,6 +2912,64 @@ impl<'d> Lowerer<'d> {
                 self.zero(width.max(1), false)
             }
         }
+    }
+
+    /// The operand of an indexed part-select (`a[off +: w]`).
+    ///
+    /// The Verilog elaborator writes `a[i +: 8]` with a computed `i` that
+    /// may be negative as `{a, 7'bx}[i + 7 +: 8]`: the operand padded below
+    /// with as many unknown bits as the slice can reach under it, so that
+    /// those bits read `x` as the language says. Those are bits outside
+    /// the operand, which this engine reads as zero wherever else they
+    /// occur ([`super::engine`]), so a padding part made of nothing but
+    /// unknown bits is taken as zeros here rather than refused as an
+    /// unknown constant. Any other unknown bit still is.
+    fn slice_base(&mut self, ctx: &mut Ctx<'d>, base: ExprId) -> ValId {
+        let Some(ExprKind::Concat(parts)) = ctx.m.exprs.get(base).map(|n| &n.kind) else {
+            return self.expr(ctx, base);
+        };
+        let padding = |e: &ExprId| {
+            ctx.m
+                .exprs
+                .get(*e)
+                .and_then(|n| n.as_const())
+                .is_some_and(|c| c.width() > 0 && words::all_ones(c.unknown_words(), c.width()))
+        };
+        if !parts.iter().any(padding) {
+            return self.expr(ctx, base);
+        }
+        let parts = parts.clone();
+        let mut vals = Vec::with_capacity(parts.len());
+        for e in &parts {
+            if padding(e) {
+                let c = ctx
+                    .m
+                    .exprs
+                    .get(*e)
+                    .and_then(|n| n.as_const())
+                    .expect("a constant");
+                vals.push(self.zero(c.width(), false));
+            } else {
+                vals.push(self.expr(ctx, *e));
+            }
+        }
+        let width: u32 = vals
+            .iter()
+            .map(|v| self.slot(*v).width)
+            .fold(0u32, u32::saturating_add);
+        self.emit(
+            ctx.seq,
+            tag::CONCAT,
+            &[],
+            &vals,
+            width,
+            false,
+            true,
+            |dst, a| Op::Concat {
+                dst,
+                parts: a.to_vec().into_boxed_slice(),
+            },
+        )
     }
 
     /// A binary operator, sized exactly as the event simulator's shared
@@ -3091,6 +3304,7 @@ impl<'d> Lowerer<'d> {
         let stats = ProgramStats {
             comb_ops: self.comb.len(),
             seq_ops: self.seq.len(),
+            reset_ops: self.late.len(),
             registers: self.state_sigs.len(),
             state_bits: self
                 .state_sigs
@@ -3103,6 +3317,9 @@ impl<'d> Lowerer<'d> {
         let prog = Program {
             comb: self.comb,
             seq: self.seq,
+            late: self.late,
+            resets: self.resets,
+            late_conds: self.late_conds,
             init: self.fold.regs,
             state_cur,
             state_next,

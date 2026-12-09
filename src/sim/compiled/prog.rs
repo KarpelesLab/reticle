@@ -11,6 +11,10 @@
 //!   register, every memory write and every surviving side effect
 //!   (`$display`, an immediate assertion, `$finish`). It only *computes*;
 //!   nothing it produces is visible until the commit.
+//! * `late` is the asynchronous resets: run after `comb`, each one finds
+//!   out whether its reset has become active since it last looked and, if
+//!   so, forces its registers to their reset values. When that changes a
+//!   register, `comb` runs again (see [`Op::ResetEdge`]).
 //!
 //! The register file is one `Vec<u64>`. Every value — a constant, a net, a
 //! temporary, a register's current and next state — owns a fixed, disjoint
@@ -293,6 +297,33 @@ pub(crate) enum Op {
         /// Guard; the op runs when it is non-zero or absent.
         guard: Option<Slot>,
     },
+    /// The edge detector of one asynchronous reset: `fire` = `active` is
+    /// non-zero and `prev` is zero, then `prev` = `active`.
+    ///
+    /// The event simulator runs a process like `always @(posedge clk or
+    /// negedge rst_n)` when `rst_n` *falls*, not while it is low, so a
+    /// reset forces its registers once, when it becomes active, and then
+    /// leaves them alone until the next clock edge: `prev` is what the
+    /// condition was at the last settle, and this is the only op besides
+    /// [`Op::Force`] that writes a slot it also reads.
+    ResetEdge {
+        /// One bit: the reset became active since the last settle.
+        fire: Slot,
+        /// One bit: the reset is active now.
+        active: Slot,
+        /// One bit: the reset was active at the last settle.
+        prev: Slot,
+    },
+    /// `dst = value` when `fire` is non-zero: a register forced to its
+    /// reset value. `dst` is the register's current-state slot.
+    Force {
+        /// The register's current-state slot.
+        dst: Slot,
+        /// The [`Op::ResetEdge`] result that decides.
+        fire: Slot,
+        /// The reset value, sized to `dst`.
+        value: Slot,
+    },
 }
 
 /// A memory of the compiled design, elements packed word-aligned.
@@ -317,6 +348,14 @@ pub(crate) struct Program {
     pub(crate) comb: Vec<Op>,
     /// The clock edge: next-state computation and side effects.
     pub(crate) seq: Vec<Op>,
+    /// The asynchronous resets, run after `comb`; see [`Op::ResetEdge`].
+    pub(crate) late: Vec<Op>,
+    /// The number of [`Op::ResetEdge`]s in `late`, which bounds how many
+    /// times one settle can usefully run `comb` again.
+    pub(crate) resets: usize,
+    /// How many ops at the head of `late` compute the reset conditions
+    /// and their edges; the values and the forces follow.
+    pub(crate) late_conds: usize,
     /// The register file at reset: constants and initial state.
     pub(crate) init: Vec<u64>,
     /// First word of the current-state block.
@@ -342,6 +381,9 @@ pub struct ProgramStats {
     pub comb_ops: usize,
     /// Operations run at the clock edge.
     pub seq_ops: usize,
+    /// Operations of the asynchronous resets, run after the
+    /// combinational region.
+    pub reset_ops: usize,
     /// State elements (registers and registered memory reads).
     pub registers: usize,
     /// Bits of state.
@@ -356,8 +398,14 @@ impl std::fmt::Display for ProgramStats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} comb ops, {} edge ops, {} registers ({} bits), {} memories, {} words",
-            self.comb_ops, self.seq_ops, self.registers, self.state_bits, self.memories, self.words
+            "{} comb ops, {} edge ops, {} reset ops, {} registers ({} bits), {} memories, {} words",
+            self.comb_ops,
+            self.seq_ops,
+            self.reset_ops,
+            self.registers,
+            self.state_bits,
+            self.memories,
+            self.words
         )
     }
 }
@@ -415,6 +463,7 @@ mod tests {
         let s = ProgramStats {
             comb_ops: 4,
             seq_ops: 2,
+            reset_ops: 3,
             registers: 1,
             state_bits: 8,
             words: 12,
@@ -422,7 +471,7 @@ mod tests {
         };
         assert_eq!(
             s.to_string(),
-            "4 comb ops, 2 edge ops, 1 registers (8 bits), 0 memories, 12 words"
+            "4 comb ops, 2 edge ops, 3 reset ops, 1 registers (8 bits), 0 memories, 12 words"
         );
     }
 }

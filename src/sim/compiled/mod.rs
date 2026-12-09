@@ -69,6 +69,43 @@
 //! cycles does `n` settles, not `2n`. Nothing allocates in the steady
 //! state except a `$display` that actually produces text.
 //!
+//! # Asynchronous resets
+//!
+//! A reset is the one thing in a synchronous design that happens between
+//! edges, and the engine models it as the event simulator does, from the
+//! settled values: after every settle each asynchronous reset (an `async`
+//! edge of a clocked process, or a `dff` cell's asynchronous reset) is
+//! looked at, and one that has **become active** since the last look
+//! forces its registers — and the memory elements its reset arm writes —
+//! to their reset values; when that changed something, the settle runs
+//! again. So:
+//!
+//! - **Asserted between edges**, a reset acts at once, and everything it
+//!   feeds sees it before the next edge. Its condition may come out of
+//!   logic (`rst_n & run`), out of a reset synchroniser, or out of the
+//!   register it resets.
+//! - **Released between edges**, nothing moves until the next edge.
+//! - **Held**, the reset forces once, when it rises, as a process waits
+//!   for `negedge rst_n` and not for `!rst_n`: a set behind a reset in one
+//!   process stays reset when the reset falls, until the next edge, and a
+//!   reset value read from an input is the one the input had when the
+//!   reset rose.
+//! - **Changed with the clock edge** — set between the last settle and a
+//!   [`CompiledSim::step`] — a reset is in the edge's time slot: the edge
+//!   samples what was there before, the reset's own registers take their
+//!   reset branch as the body says, and the reset acts after the edge, as
+//!   the event simulator's non-blocking assignments land after every
+//!   process the edge woke. [`CompiledSim::settle`] (or a `get`) between
+//!   the two makes it a reset between edges instead.
+//! - **Not seen**: a reset that rises and falls again between two settles,
+//!   since nothing looks in between; and a pulse made of delta cycles
+//!   inside one settle (a glitch), which the event simulator may act on
+//!   and one pass of the combinational region does not have.
+//!
+//! Resets that keep re-triggering each other end the run with an error
+//! after one settle more than there are resets; the event simulator loops
+//! on those too, until its limit of events a time slot.
+//!
 //! # Next to the event simulator
 //!
 //! [`CompiledSim`] mirrors the parts of
@@ -106,7 +143,10 @@
 //!   static sources of unknown; three dynamic ones remain and are resolved
 //!   as zero rather than `x`: a select outside its operand, division or
 //!   remainder by zero, and a `Pmux` with several select bits set (which
-//!   takes the lowest one).
+//!   takes the lowest one). The first includes the unknown bits the
+//!   Verilog elaborator pads an operand with for an indexed part-select
+//!   that may reach below it (`{v, 7'bx}[i + 7 +: 8]`), which are bits
+//!   outside the operand and read as zero like any other.
 //! - **Wire resolution.** No tri-state, no multiply driven net, no
 //!   `inout` that needs resolving.
 //! - **Concurrent assertions.** [`sim::assertion`](crate::sim::assertion)
@@ -128,9 +168,8 @@
 //! What *is* here besides the run: `$display` and `$write` (formatted by
 //! the same code the event simulator uses, so the text is identical),
 //! `$finish`, `$stop`, memories with the event simulator's read-old write
-//! semantics, asynchronous resets (applied before the settle, so a
-//! register clears the moment its reset asserts, as it does in the event
-//! simulator), and everything the time-zero initialisers did, because
+//! semantics, asynchronous resets ([above](#asynchronous-resets)), and
+//! everything the time-zero initialisers did, because
 //! compiled mode gets its initial state by running the event simulator's
 //! time zero.
 //!

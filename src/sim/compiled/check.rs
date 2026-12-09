@@ -14,7 +14,7 @@
 //! |-------------|----------------|
 //! | every process is combinational, clocked, or a time-zero initialiser | a `free` process, a `wait`, a delayed assignment |
 //! | one clock | two clock nets, both edges of one net, a clock generated inside the design |
-//! | no level-sensitive storage | a `dlatch` cell, a combinational process that does not assign on every path |
+//! | no level-sensitive storage | a `dlatch` cell, a combinational process that does not assign on every path a net something else reads |
 //! | one driver per bit | two drivers of the same bit, a `tristate` cell, an unresolved black box |
 //! | no combinational loop | a cycle in the dependency graph of the combinational units |
 //! | no race between processes | a clocked blocking write another clocked unit reads, or one net a process assigns both blockingly and non-blockingly |
@@ -111,8 +111,12 @@ pub enum Reason {
     SeveralClocks(String),
     /// The clock is produced inside the design rather than driven in.
     GeneratedClock,
-    /// An asynchronous reset whose condition or value comes out of
-    /// combinational logic.
+    /// An asynchronous control on both edges of its signal, which has no
+    /// level that makes it active, or a reset cell with no reset input.
+    ///
+    /// (This also used to be a reset whose condition or value came out of
+    /// combinational logic, when the resets ran before the settle; they
+    /// run after it now, and take those.)
     AsyncResetLogic,
     /// A sensitivity list that does not list everything the body reads, so
     /// the event simulator would keep a stale value the compiled engine
@@ -188,7 +192,7 @@ impl fmt::Display for Reason {
                 f.write_str("the clock is produced inside the design, so a cycle has no fixed meaning")
             }
             Reason::AsyncResetLogic => f.write_str(
-                "an asynchronous reset is applied before the settle, so its condition and value must come from an input or a register, not from combinational logic",
+                "an asynchronous control on both edges of its signal has no level that makes it active",
             ),
             Reason::IncompleteSensitivity => f.write_str(
                 "the sensitivity list does not cover everything the body reads",

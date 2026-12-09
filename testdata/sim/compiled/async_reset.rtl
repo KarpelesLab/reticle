@@ -1,0 +1,241 @@
+// Asynchronous resets for compiled fast mode, run through both engines by
+// `tests/sim_compiled.rs`: by the corpus sweep with random inputs, and by
+// `asynchronous_resets_agree_between_edges_and_at_them` and
+// `asynchronous_resets_agree_under_random_stimulus`, which also assert
+// and release each reset between edges and in the time slot of a clock
+// edge.
+//
+// Each is a shape the engine got wrong before it ran the resets after
+// the settle, on their rising edge (checked, 10 December 2026, by running
+// these tests against the engine before that change): it refused
+// `gated` (a reset out of a gate, as `h264_accel` resets its decoder with
+// `rst_n & run`), `cellform` (the cell form with a reset out of an
+// expression) and `memreset` (a memory cleared by a reset); it accepted
+// `pulse` (a register that clears itself and resets two others on the
+// way), `setreset` (a set behind a reset in one process) and `sampled`
+// (a reset value read from an input, which the event simulator samples
+// when the reset rises and does not follow) and diverged from the event
+// simulator on all three. `chain` (a reset synchroniser) it already got
+// right.
+
+// The decoder's reset in `h264_accel`: the outside reset, and a register
+// the design itself clears and sets at a clock edge.
+module gated
+  net %clk u1 wire
+  net %rst_n u1 wire
+  net %stop u1 wire
+  net %go u1 wire
+  net %d u4 wire
+  net %run u1 reg
+  net %drst_n u1 wire
+  net %q u4 reg
+  net %seen u4 wire
+  port clk in %clk
+  port rst_n in %rst_n
+  port stop in %stop
+  port go in %go
+  port d in %d
+  port run out %run
+  port q out %q
+  port seen out %seen
+  assign %drst_n = and(%rst_n, %run)
+  assign %seen = add(%q, 4'd1)
+  process ctl seq posedge %clk async negedge %rst_n
+    if lnot(%rst_n)
+      %run <= 1'd1
+    else
+      if %stop
+        %run <= 1'd0
+      else
+        if %go
+          %run <= 1'd1
+        end
+      end
+    end
+  end
+  process user seq posedge %clk async negedge %drst_n
+    if lnot(%drst_n)
+      %q <= 4'd9
+    else
+      %q <= add(%q, %d)
+    end
+  end
+end
+
+// A reset synchroniser feeding a second register's reset. The process
+// that depends is declared first, so source order is the wrong order.
+module chain
+  net %clk u1 wire
+  net %rst_n u1 wire
+  net %d u4 wire
+  net %s0 u1 reg
+  net %sync_n u1 reg
+  net %q u4 reg
+  port clk in %clk
+  port rst_n in %rst_n
+  port d in %d
+  port sync_n out %sync_n
+  port q out %q
+  process user seq posedge %clk async negedge %sync_n
+    if lnot(%sync_n)
+      %q <= 4'd0
+    else
+      %q <= add(%q, %d)
+    end
+  end
+  process syncer seq posedge %clk async negedge %rst_n
+    if lnot(%rst_n)
+      %s0 <= 1'd0
+      %sync_n <= 1'd0
+    else
+      %s0 <= 1'd1
+      %sync_n <= %s0
+    end
+  end
+end
+
+// A register that clears itself through its own reset: it is one only
+// between the edge that sets it and the reset that follows, which counts
+// the pulse in `tag` and resets `hit` to the count on the way. The event
+// simulator runs both processes on the rising edge of `p` before either
+// assignment lands, so `hit` takes `tag` as it was before the pulse.
+module pulse
+  net %clk u1 wire
+  net %fire u1 wire
+  net %p u1 reg
+  net %tag u4 reg
+  net %hit u4 reg
+  net %hits u4 reg
+  port clk in %clk
+  port fire in %fire
+  port p out %p
+  port tag out %tag
+  port hit out %hit
+  port hits out %hits
+  process gen seq posedge %clk async posedge %p
+    if %p
+      %p <= 1'd0
+      %tag <= add(%tag, 4'd1)
+    else
+      %p <= %fire
+    end
+  end
+  process obs seq posedge %clk async posedge %p
+    if %p
+      %hit <= %tag
+    else
+      %hit <= 4'd0
+    end
+  end
+  process count seq posedge %clk
+    if ne(%hit, 4'd0)
+      %hits <= add(%hits, 4'd1)
+    end
+  end
+end
+
+// A set and a reset in one process, the reset first. With both active,
+// releasing the reset leaves the register reset until the next edge: the
+// process runs on the rising edges of `rst` and `set`, not on the fall of
+// `rst`.
+module setreset
+  net %clk u1 wire
+  net %rst u1 wire
+  net %set u1 wire
+  net %d u1 wire
+  net %q u1 reg
+  net %nq u1 wire
+  port clk in %clk
+  port rst in %rst
+  port set in %set
+  port d in %d
+  port q out %q
+  port nq out %nq
+  assign %nq = not(%q)
+  process ff seq posedge %clk async posedge %rst, posedge %set
+    if %rst
+      %q <= 1'd0
+    else
+      if %set
+        %q <= 1'd1
+      else
+        %q <= %d
+      end
+    end
+  end
+end
+
+// The cell form, its reset out of an expression.
+module cellform
+  net %clk u1 wire
+  net %a u1 wire
+  net %b u1 wire
+  net %d u4 wire
+  net %q u4 wire
+  net %next u4 wire
+  port clk in %clk
+  port a in %a
+  port b in %b
+  port d in %d
+  port q out %q
+  cell add0 add (a=%q, b=%d) -> (y=%next)
+  cell ff0 dff pos arst pos 4'd5 (clk=%clk, d=%next, rst=and(%a, %b)) -> (q=%q)
+end
+
+// A memory cleared element by element when the reset becomes active, as
+// `h264_residual` clears its DC coefficients.
+module memreset
+  net %clk u1 wire
+  net %rst_n u1 wire
+  net %we u1 wire
+  net %addr u2 wire
+  net %wdata u8 wire
+  net %k s32 var
+  net %rdata u8 wire
+  net %sum u8 reg
+  port clk in %clk
+  port rst_n in %rst_n
+  port we in %we
+  port addr in %addr
+  port wdata in %wdata
+  port rdata out %rdata
+  port sum out %sum
+  memory @m 4 x u8
+  assign %rdata = @m[%addr]
+  process wr seq posedge %clk async negedge %rst_n
+    if lnot(%rst_n)
+      for %k = 32'sd0; lt(%k, 32'sd4); %k = add(%k, 32'sd1)
+        @m[%k[1:0]] <= 8'd0
+      end
+    else
+      if %we
+        @m[%addr] <= %wdata
+      end
+    end
+  end
+  process acc seq posedge %clk
+    %sum <= add(%sum, %rdata)
+  end
+end
+
+// A reset value read from an input: taken when the reset becomes active,
+// held while it stays active whatever the input does, until an edge.
+module sampled
+  net %clk u1 wire
+  net %rst u1 wire
+  net %init u4 wire
+  net %d u4 wire
+  net %q u4 reg
+  port clk in %clk
+  port rst in %rst
+  port init in %init
+  port d in %d
+  port q out %q
+  process ff seq posedge %clk async posedge %rst
+    if %rst
+      %q <= %init
+    else
+      %q <= %d
+    end
+  end
+end

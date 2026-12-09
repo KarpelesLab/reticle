@@ -557,9 +557,14 @@ fn the_eligibility_census_is_the_one_in_the_golden_file() {
         match check(&subject.design, options) {
             Ok(plan) => {
                 let s = plan.stats();
+                let resets = if s.reset_ops > 0 {
+                    format!(", {} reset ops", s.reset_ops)
+                } else {
+                    String::new()
+                };
                 let _ = writeln!(
                     report,
-                    "  {top}: eligible ({} comb ops, {} edge ops, {} registers, {} bits)",
+                    "  {top}: eligible ({} comb ops, {} edge ops{resets}, {} registers, {} bits)",
                     s.comb_ops, s.seq_ops, s.registers, s.state_bits
                 );
             }
@@ -577,6 +582,385 @@ fn the_eligibility_census_is_the_one_in_the_golden_file() {
         }
     }
     golden("testdata/sim/compiled_eligibility.txt", &report);
+}
+
+// ---------------------------------------------------------------------------
+// Asynchronous resets, between edges and at them
+// ---------------------------------------------------------------------------
+
+/// Both engines on one design, driven in lockstep a step at a time and
+/// compared after every step: every net, every memory element.
+///
+/// [`compare`] drives every input once a cycle while the clock is low, so
+/// a reset there only ever changes between edges. This drives one input
+/// at a time, settling after each, and can also change one in the same
+/// time slot as the clock's rising edge, which is the other place a reset
+/// can change.
+struct Lockstep<'d> {
+    label: String,
+    event: Simulator<'d>,
+    fast: CompiledSim<'d>,
+    clk: NetHandle,
+    nets: Vec<(String, NetHandle)>,
+    mems: Vec<(String, MemHandle, MemHandle)>,
+    /// What has been done, for the message when the two disagree.
+    log: Vec<String>,
+}
+
+impl<'d> Lockstep<'d> {
+    fn new(design: &'d Design, top: &str) -> Lockstep<'d> {
+        let fast = CompiledSim::new(
+            design,
+            CompileOptions {
+                top: Some(top.to_owned()),
+                zero_init: true,
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap_or_else(|p| panic!("{top} is not eligible: {p:?}"));
+        let mut event = Simulator::new(
+            design,
+            SimOptions {
+                top: Some(top.to_owned()),
+                ..SimOptions::default()
+            },
+        )
+        .expect("the compiled check already elaborated this design");
+        event.run_until(0);
+        // The same start as `compare`: the event simulator's time zero
+        // with every unknown bit cleared, copied into the compiled engine.
+        let nets = event.nets();
+        for (_, h) in &nets {
+            let value = two_state(&event.get(*h));
+            event.set(*h, value);
+        }
+        let mut mems = Vec::new();
+        for (i, (name, m)) in event.memories().into_iter().enumerate() {
+            for e in 0..event.mem_len(m) {
+                let index = u64::try_from(e).expect("fits");
+                if let Some(v) = event.get_mem(m, index) {
+                    event.set_mem(m, index, two_state(&v));
+                }
+            }
+            mems.push((name, m, fast.memories()[i].1));
+        }
+        event.run_for(1);
+        let clk = event
+            .net(&format!("{top}.clk"))
+            .unwrap_or_else(|| panic!("{top} has no clk"));
+        let mut run = Lockstep {
+            label: top.to_owned(),
+            event,
+            fast,
+            clk,
+            nets,
+            mems,
+            log: Vec::new(),
+        };
+        for (_, h) in &run.nets {
+            if run.fast.is_settable(*h) {
+                run.fast.set(*h, two_state(&run.event.get(*h)));
+            }
+        }
+        for (_, em, fm) in &run.mems {
+            for e in 0..run.event.mem_len(*em) {
+                let index = u64::try_from(e).expect("fits");
+                if let Some(v) = run.event.get_mem(*em, index) {
+                    run.fast.set_mem(*fm, index, two_state(&v));
+                }
+            }
+        }
+        run.compare("the start");
+        run
+    }
+
+    fn net(&self, name: &str) -> NetHandle {
+        let path = format!("{}.{name}", self.label);
+        self.event
+            .net(&path)
+            .unwrap_or_else(|| panic!("no net {path}"))
+    }
+
+    /// Changes one input between edges and lets both settle.
+    fn set(&mut self, name: &str, value: u64) {
+        let h = self.net(name);
+        let v = Logic::from_u64(value, self.event.get(h).width());
+        self.event.set(h, v.clone());
+        self.event.run_for(1);
+        self.fast.set(h, v);
+        self.log.push(format!("{name} = {value}"));
+        self.compare(&format!("after {name} = {value}"));
+    }
+
+    /// One rising edge of the clock, with `with` changed in the same time
+    /// slot if given, then the falling edge.
+    fn edge(&mut self, with: Option<(&str, u64)>) {
+        if let Some((name, value)) = with {
+            let h = self.net(name);
+            let v = Logic::from_u64(value, self.event.get(h).width());
+            self.event.set(h, v.clone());
+            self.fast.set(h, v);
+        }
+        self.event.set(self.clk, Logic::ones(1));
+        self.event.run_for(1);
+        self.event.set(self.clk, Logic::zero(1));
+        self.event.run_for(1);
+        self.fast.step();
+        let what = match with {
+            Some((name, value)) => format!("edge with {name} = {value}"),
+            None => "edge".to_owned(),
+        };
+        self.log.push(what.clone());
+        self.compare(&format!("after the {what}"));
+    }
+
+    fn compare(&mut self, when: &str) {
+        let tail = self.log.len().saturating_sub(12);
+        for (name, h) in &self.nets {
+            let want = self.event.get(*h);
+            if want.width() == 0 {
+                continue;
+            }
+            let got = self.fast.get(*h);
+            assert!(
+                same(&want, &got),
+                "{}: {name} diverged {when}\n  event    = {want}\n  compiled = {got}\n  \
+                 last steps: {}",
+                self.label,
+                self.log[tail..].join("; ")
+            );
+        }
+        for (name, em, fm) in &self.mems {
+            for e in 0..self.event.mem_len(*em) {
+                let index = u64::try_from(e).expect("fits");
+                let want = self.event.get_mem(*em, index).expect("in range");
+                let got = self.fast.get_mem(*fm, index).expect("in range");
+                assert!(
+                    same(&want, &got),
+                    "{}: {name}[{e}] diverged {when}\n  event    = {want}\n  compiled = {got}\n  \
+                     last steps: {}",
+                    self.label,
+                    self.log[tail..].join("; ")
+                );
+            }
+        }
+    }
+
+    fn value(&mut self, name: &str) -> u64 {
+        let h = self.net(name);
+        self.fast.get(h).to_u64().expect("two-state")
+    }
+}
+
+fn async_reset_design() -> Design {
+    parse_rtl(&testdata("testdata/sim/compiled/async_reset.rtl"))
+        .expect("testdata/sim/compiled/async_reset.rtl parses")
+}
+
+/// Each asynchronous-reset shape of `async_reset.rtl`, through the cases
+/// that decide it: the reset asserted between edges (it acts at once, and
+/// what it feeds sees it before the next edge), released between edges
+/// (nothing moves until the edge), asserted and released together with
+/// the clock edge, and a reset that the design's own registers raise at
+/// an edge. Both engines are compared after every step, and the values
+/// the cases are about are asserted too, so that a test in which both
+/// engines did nothing would not pass.
+///
+/// What it would catch: a reset that waits for the edge, or acts on a
+/// release; a reset out of logic or out of a register seen a settle late;
+/// a reset that keeps forcing while it stays active (the level model the
+/// engine had before, which a set behind a reset and a sampled reset
+/// value tell apart); two resets triggered together where one sees the
+/// other's force; a memory a reset clears left alone. What it would not:
+/// a reset pulse that starts and ends between two settles of the
+/// compiled engine, which it never sees (documented in `docs/simulation.md`).
+#[test]
+fn asynchronous_resets_agree_between_edges_and_at_them() {
+    let design = async_reset_design();
+
+    // A reset out of a gate: the outside reset, then the design's own
+    // `run`, which clears at an edge and resets `q` right after it.
+    let mut s = Lockstep::new(&design, "gated");
+    s.set("rst_n", 0);
+    assert_eq!(s.value("q"), 9, "the reset acts between edges");
+    assert_eq!(s.value("seen"), 10, "and the logic it feeds sees it");
+    s.set("d", 1);
+    s.edge(None);
+    s.set("rst_n", 1);
+    assert_eq!(s.value("q"), 9, "a release moves nothing before the edge");
+    s.edge(None);
+    s.edge(None);
+    assert_eq!(s.value("q"), 11);
+    s.set("stop", 1);
+    assert_eq!(s.value("q"), 11, "`stop` acts at the edge, not before");
+    s.edge(None);
+    assert_eq!(s.value("run"), 0);
+    assert_eq!(
+        s.value("q"),
+        9,
+        "the edge that clears `run` resets `q` after it"
+    );
+    s.edge(Some(("stop", 0)));
+    s.set("go", 1);
+    s.edge(None);
+    assert_eq!(
+        s.value("q"),
+        9,
+        "the edge that sets `run` still sees the reset"
+    );
+    s.edge(None);
+    assert_eq!(s.value("q"), 10);
+    s.edge(Some(("rst_n", 0)));
+    assert_eq!(s.value("q"), 9, "a reset with the edge wins over it");
+    s.edge(Some(("rst_n", 1)));
+    assert_eq!(s.value("q"), 10, "a release with the edge lets it count");
+
+    // A synchroniser: the outside reset clears both registers between
+    // edges; the release takes two edges to reach `q`.
+    let mut s = Lockstep::new(&design, "chain");
+    s.set("d", 3);
+    s.set("rst_n", 0);
+    assert_eq!((s.value("sync_n"), s.value("q")), (0, 0));
+    s.set("rst_n", 1);
+    s.edge(None);
+    s.edge(None);
+    assert_eq!(s.value("sync_n"), 1);
+    assert_eq!(
+        s.value("q"),
+        0,
+        "the edge that releases `q` still sees it reset"
+    );
+    s.edge(None);
+    assert_eq!(s.value("q"), 3);
+    s.set("rst_n", 0);
+    assert_eq!(
+        (s.value("sync_n"), s.value("q")),
+        (0, 0),
+        "both in one settle"
+    );
+
+    // A register that clears itself, and resets two others on the way:
+    // `hit` takes `tag` as it was before the pulse counted it.
+    let mut s = Lockstep::new(&design, "pulse");
+    s.set("fire", 1);
+    s.edge(None);
+    assert_eq!(s.value("p"), 0, "the pulse cleared itself");
+    assert_eq!(s.value("tag"), 1, "counted once");
+    s.edge(None);
+    assert_eq!(
+        (s.value("tag"), s.value("hit")),
+        (2, 1),
+        "`hit` read `tag` before"
+    );
+    s.set("fire", 0);
+    s.edge(None);
+    assert_eq!((s.value("hit"), s.value("hits")), (0, 1));
+
+    // A set behind a reset: releasing the reset with the set still active
+    // leaves the register reset until the next edge.
+    let mut s = Lockstep::new(&design, "setreset");
+    s.set("set", 1);
+    assert_eq!(s.value("q"), 1);
+    s.set("rst", 1);
+    assert_eq!(s.value("q"), 0);
+    s.set("rst", 0);
+    assert_eq!(s.value("q"), 0, "the fall of `rst` runs nothing");
+    s.edge(None);
+    assert_eq!(s.value("q"), 1, "the edge takes the set");
+    s.set("set", 0);
+    s.set("d", 0);
+    s.edge(Some(("set", 1)));
+    assert_eq!(s.value("q"), 1);
+
+    // The cell form, its reset an expression.
+    let mut s = Lockstep::new(&design, "cellform");
+    s.set("d", 2);
+    s.edge(None);
+    s.set("a", 1);
+    s.set("b", 1);
+    assert_eq!(s.value("q"), 5);
+    s.set("a", 0);
+    s.edge(None);
+    assert_eq!(s.value("q"), 7);
+
+    // A memory a reset clears.
+    let mut s = Lockstep::new(&design, "memreset");
+    s.set("rst_n", 1);
+    s.set("we", 1);
+    for a in 0..4 {
+        s.set("addr", a);
+        s.set("wdata", 10 + a);
+        s.edge(None);
+    }
+    s.set("we", 0);
+    s.set("addr", 2);
+    assert_eq!(s.value("rdata"), 12);
+    s.set("rst_n", 0);
+    assert_eq!(
+        s.value("rdata"),
+        0,
+        "the reset clears the memory between edges"
+    );
+
+    // A reset value read from an input: sampled when the reset becomes
+    // active, then held.
+    let mut s = Lockstep::new(&design, "sampled");
+    s.set("init", 4);
+    s.set("rst", 1);
+    assert_eq!(s.value("q"), 4);
+    s.set("init", 6);
+    assert_eq!(s.value("q"), 4, "not followed while the reset stays active");
+    s.edge(None);
+    assert_eq!(s.value("q"), 6, "the edge takes it again");
+}
+
+/// The same shapes driven at random, one input or one edge at a time,
+/// with a quarter of the edges changing an input in their own time slot:
+/// four thousand steps a module, compared after every one.
+///
+/// What it would catch, beyond the directed test above: an order of
+/// changes nobody thought to write down. What it would not: anything the
+/// modules do not contain.
+#[test]
+fn asynchronous_resets_agree_under_random_stimulus() {
+    let design = async_reset_design();
+    let tops: Vec<String> = design
+        .modules
+        .iter()
+        .map(|(_, m)| m.name.to_string())
+        .collect();
+    for (i, top) in tops.iter().enumerate() {
+        let mut s = Lockstep::new(&design, top);
+        assert!(
+            s.fast.stats().reset_ops > 0,
+            "{top} has no asynchronous reset"
+        );
+        let m = &design.modules[design.module_by_name(top).expect("the top exists")];
+        let inputs: Vec<(String, u32)> = m
+            .ports
+            .iter()
+            .filter(|p| p.dir == PortDir::In)
+            .filter_map(|p| {
+                let net = m.nets.get(p.net)?;
+                let name = net.name.to_string();
+                (name != "clk").then(|| (name, net.ty.width().unwrap_or(1)))
+            })
+            .collect();
+        let mut rng = Rng::new(0xA5_0000 + u64::try_from(i).expect("fits"));
+        let digest_before = s.fast.digest(true);
+        for _ in 0..4_000 {
+            let pick = usize::try_from(rng.next_u64() % inputs.len() as u64).expect("fits");
+            let (name, width) = &inputs[pick];
+            let value = rng.bits(*width).to_u64().expect("narrow");
+            match rng.next_u64() % 8 {
+                0..=3 => s.set(name, value),
+                4 | 5 => s.edge(None),
+                _ => s.edge(Some((name, value))),
+            }
+        }
+        // Not a run in which nothing happened.
+        assert_ne!(digest_before, s.fast.digest(true), "{top}: nothing moved");
+    }
 }
 
 /// Compares `text` with a golden file, rewriting it under `UPDATE_EXPECT`.

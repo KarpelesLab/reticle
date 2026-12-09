@@ -216,12 +216,36 @@ impl<'d> CompiledSim<'d> {
     ///
     /// [`CompiledSim::get`] and [`CompiledSim::step`] do this for you; it
     /// is public for a caller that wants the cost at a known place.
+    ///
+    /// When an asynchronous reset has become active, its registers are
+    /// forced to their reset values and the region is settled again, as
+    /// many times as forcing keeps changing something: a reset that comes
+    /// out of logic or out of another reset register can only be seen
+    /// once the logic before it has settled.
     pub fn settle(&mut self) {
-        if self.dirty {
-            let CompiledSim { plan, state, .. } = self;
-            state.run(&plan.prog, super::engine::List::Comb);
-            self.dirty = false;
+        if !self.dirty {
+            return;
         }
+        self.dirty = false;
+        let CompiledSim { plan, state, .. } = self;
+        let prog = &plan.prog;
+        // Without a cycle among the resets, each fires at most once a
+        // settle, so the region settles at most once more than there are
+        // resets. More than that is resets that keep re-triggering each
+        // other, which the event simulator would loop on too.
+        for _ in 0..=prog.resets {
+            state.run(prog, super::engine::List::Comb);
+            if prog.late.is_empty() || !state.run_resets(prog) {
+                return;
+            }
+        }
+        state.run(prog, super::engine::List::Comb);
+        self.messages.push(Diagnostic::error(format!(
+            "asynchronous resets kept forcing each other at cycle {}: the design oscillates \
+             between edges",
+            self.cycle
+        )));
+        self.status = Status::Finished;
     }
 
     /// The current value of a net, settling first if an input changed.
@@ -307,7 +331,22 @@ impl<'d> CompiledSim<'d> {
         if self.status != Status::Running {
             return false;
         }
-        self.settle();
+        // What was set since the last settle changes in the time slot of
+        // this edge, so a reset it asserts acts *after* the edge, as the
+        // event simulator's non-blocking assignments land after every
+        // process the edge woke has sampled: settle the logic for the edge
+        // but leave the resets to the settle after the commit. A reset the
+        // last edge raised was applied by that settle, before this edge.
+        // A reset released here is noted, though: if the edge raises it
+        // again, that is a new rise.
+        if self.dirty {
+            let CompiledSim { plan, state, .. } = self;
+            state.run(&plan.prog, super::engine::List::Comb);
+            if !plan.prog.late.is_empty() {
+                state.observe_resets(&plan.prog);
+            }
+            self.dirty = false;
+        }
         {
             let CompiledSim { plan, state, .. } = self;
             state.effects.clear();
@@ -320,6 +359,13 @@ impl<'d> CompiledSim<'d> {
         }
         self.cycle += 1;
         self.dirty = true;
+        // A reset that becomes active in this edge's time slot (one set
+        // with it, or one the edge itself raised) acts in that slot, before
+        // anything can be set for the next edge. Without resets, the settle
+        // can wait for whoever looks next.
+        if !self.plan.prog.late.is_empty() {
+            self.settle();
+        }
         true
     }
 

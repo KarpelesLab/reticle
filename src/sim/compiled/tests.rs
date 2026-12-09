@@ -753,10 +753,10 @@ end
     assert!(has(&problems, &Reason::DynamicLoopBound));
 }
 
-/// An asynchronous reset is applied before the settle, so it has to be
-/// readable there.
+/// An asynchronous reset acts between edges, and what it feeds sees it
+/// before the next one.
 #[test]
-fn asynchronous_resets_are_applied_before_the_settle() {
+fn asynchronous_resets_act_between_edges() {
     let design = parse(
         "\
 module areset
@@ -796,9 +796,10 @@ end
     assert_eq!(sim.get(q).to_u64(), Some(0));
     assert_eq!(sim.get(doubled).to_u64(), Some(0));
 
-    // A reset that comes out of combinational logic cannot be read that
-    // early, so the design is refused rather than mis-simulated.
-    let problems = refuse(
+    // A reset that comes out of combinational logic acts as soon as the
+    // logic has settled. This was refused until the resets ran after the
+    // settle rather than before it (`lower_async_resets`).
+    let design = parse(
         "\
 module gated
   net %clk u1 wire
@@ -823,7 +824,17 @@ module gated
 end
 ",
     );
-    assert!(has(&problems, &Reason::AsyncResetLogic));
+    let mut sim = check(&design, options()).unwrap().compile();
+    let a = sim.net("gated.a").unwrap();
+    let b = sim.net("gated.b").unwrap();
+    let d = sim.net("gated.d").unwrap();
+    let q = sim.net("gated.q").unwrap();
+    sim.set(d, Logic::from_u64(6, 4));
+    sim.set(a, Logic::from_bool(true));
+    sim.step();
+    assert_eq!(sim.get(q).to_u64(), Some(6));
+    sim.set(b, Logic::from_bool(true));
+    assert_eq!(sim.get(q).to_u64(), Some(0), "cleared without an edge");
 }
 
 /// Cell-form designs go through the same lowering as the process form.
@@ -1008,11 +1019,14 @@ end
     assert_eq!(sim.get(q).to_u64(), Some(0));
 }
 
-/// Two asynchronous resets that reset each other have no order to be
-/// applied in.
+/// Two asynchronous resets that reset each other. This used to be
+/// refused, because the resets ran before the settle in an order computed
+/// at compile time and there was none; they now run after it, as often as
+/// forcing changes something, so the pair settles as the event simulator
+/// settles it: from zero, each holds the other in reset.
 #[test]
-fn resets_that_depend_on_each_other_are_refused() {
-    let problems = refuse(
+fn resets_that_reset_each_other_settle() {
+    let design = parse(
         "\
 module knot
   net %clk u1 wire
@@ -1038,7 +1052,56 @@ module knot
 end
 ",
     );
-    assert!(has(&problems, &Reason::AsyncResetLogic));
+    let mut sim = check(&design, options()).unwrap().compile();
+    let a = sim.net("knot.a").unwrap();
+    let b = sim.net("knot.b").unwrap();
+    sim.run_cycles(3);
+    assert_eq!(
+        (sim.get(a).to_u64(), sim.get(b).to_u64()),
+        (Some(0), Some(0))
+    );
+    assert!(!sim.finished());
+    assert_eq!(sim.messages().error_count(), 0);
+}
+
+/// Resets that keep re-triggering each other between edges: `a` toggles
+/// when `a ^ b` rises and `b` when it falls, so every force raises the
+/// other's condition. The event simulator loops on this until its limit
+/// of events a time slot; the compiled engine stops after one settle more
+/// than there are resets and says why, rather than looping forever.
+#[test]
+fn resets_that_never_settle_end_the_run() {
+    let design = parse(
+        "\
+module ring
+  net %clk u1 wire
+  net %a u1 reg
+  net %b u1 reg
+  net %x u1 wire
+  net %y u1 wire
+  port clk in %clk
+  port a out %a
+  port b out %b
+  assign %x = xor(%a, %b)
+  assign %y = not(%x)
+  process pa seq posedge %clk async posedge %x
+    if %x
+      %a <= not(%a)
+    end
+  end
+  process pb seq posedge %clk async posedge %y
+    if %y
+      %b <= not(%b)
+    end
+  end
+end
+",
+    );
+    let mut sim = check(&design, options()).unwrap().compile();
+    sim.settle();
+    assert!(sim.finished());
+    assert_eq!(sim.messages().error_count(), 1);
+    assert!(!sim.step(), "a finished run does not step");
 }
 
 /// A blocking assignment in a clocked process is a register update like
@@ -1307,10 +1370,12 @@ end
     assert_eq!(sim.get(zhit).to_u64(), Some(0));
 }
 
-/// The prologue reads a register before it forces it, so nothing it
-/// computes may be shared with a driver that runs after the force.
+/// The reset list reads a register before it forces it, so nothing it
+/// computes may be shared with a driver that runs after the force. (The
+/// list was a prologue before the settle when this was written; the
+/// hazard is the same after it.)
 #[test]
-fn the_reset_prologue_does_not_share_its_reads() {
+fn the_reset_list_does_not_share_its_reads() {
     let design = parse(
         "\
 module shared
@@ -1345,8 +1410,8 @@ end
     sim.run_cycles(3);
     assert_eq!(sim.get(a).to_u64(), Some(3));
     assert_eq!(sim.get(sum).to_u64(), Some(4));
-    // The reset clears `a` before the settle, so `sum` is 1, not 4: the
-    // prologue's own `add(a, 1)` must not be what the driver reuses.
+    // The reset clears `a` between edges, so `sum` is 1, not 4: the reset
+    // list's own `add(a, 1)` must not be what the driver reuses.
     sim.set(rst, Logic::from_bool(true));
     assert_eq!(sim.get(a).to_u64(), Some(0));
     assert_eq!(sim.get(sum).to_u64(), Some(1));
@@ -1446,5 +1511,113 @@ fn wide_selects_cost_what_they_select() {
     assert!(
         wide < narrow * 4,
         "64 one-bit selects from a 6 144-bit bus took {wide:?}, from a 128-bit one {narrow:?}"
+    );
+}
+
+/// A function's inlined arguments and result are nets the calling process
+/// assigns only in the branch that calls it and reads only there. They
+/// hold their value elsewhere in the event simulator, which nothing can
+/// see, so they are not latches; the same partial assignment of a net
+/// another unit reads, or that nothing reads at all, still is.
+#[test]
+fn a_temporary_only_its_process_reads_is_not_a_latch() {
+    let temp = |reader: &str| {
+        format!(
+            "\
+module temp
+  net %en u1 wire
+  net %a u8 wire
+  net %y u8 wire
+  net %z u8 wire
+  net %t u8 var
+  port en in %en
+  port a in %a
+  port y out %y
+  port z out %z
+  {reader}
+  process comb
+    if %en
+      %t = add(%a, 8'd1)
+      %y = %t
+    else
+      %y = 8'd0
+    end
+  end
+end
+"
+        )
+    };
+    let design = parse(&temp("assign %z = 8'd0"));
+    let mut sim = check(&design, options()).unwrap().compile();
+    let en = sim.net("temp.en").unwrap();
+    let a = sim.net("temp.a").unwrap();
+    let y = sim.net("temp.y").unwrap();
+    sim.set(a, Logic::from_u64(4, 8));
+    sim.set(en, Logic::from_bool(true));
+    assert_eq!(sim.get(y).to_u64(), Some(5));
+    sim.set(en, Logic::from_bool(false));
+    assert_eq!(sim.get(y).to_u64(), Some(0));
+
+    // Read by another unit, the held value is visible: a latch.
+    let problems = refuse(&temp("assign %z = %t"));
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.object == "temp.t" && p.reason == Reason::Latch)
+    );
+}
+
+/// The Verilog elaborator writes `v[8 * i +: 8]` with a signed `i` as
+/// `{v, 7'bx}[8 * i + 7 +: 8]`, padding the operand below with unknown
+/// bits for a slice that reaches under it. Those bits are outside the
+/// operand, which this engine reads as zero everywhere else, so the
+/// padding is taken as zeros; an unknown bit anywhere else is still
+/// refused.
+#[test]
+fn the_padding_of_an_indexed_slice_reads_as_zero() {
+    let design = parse(
+        "\
+module pad
+  net %v u16 wire
+  net %off s32 wire
+  net %y u8 wire
+  port v in %v
+  port off in %off
+  port y out %y
+  assign %y = {%v, 7'bxxxxxxx}[add(resize(%off, s33), 33'sd7) +: 8]
+end
+",
+    );
+    let mut sim = check(&design, options()).unwrap().compile();
+    let v = sim.net("pad.v").unwrap();
+    let off = sim.net("pad.off").unwrap();
+    let y = sim.net("pad.y").unwrap();
+    sim.set(v, Logic::from_u64(0xA5C3, 16));
+    sim.set(off, Logic::from_u64(8, 32));
+    assert_eq!(sim.get(y).to_u64(), Some(0xA5));
+    sim.set(off, Logic::from_u64(0, 32));
+    assert_eq!(sim.get(y).to_u64(), Some(0xC3));
+    // Four bits below the operand: its low nibble on top of four zeros.
+    sim.set(
+        off,
+        Logic::from_u64((-4i64).cast_unsigned() & 0xFFFF_FFFF, 32),
+    );
+    assert_eq!(sim.get(y).to_u64(), Some(0x30));
+
+    let problems = refuse(
+        "\
+module notpad
+  net %v u16 wire
+  net %y u8 wire
+  port v in %v
+  port y out %y
+  assign %y = {%v[3:0], 4'bxxxx}
+end
+",
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|p| matches!(p.reason, Reason::UnknownConstant(_)))
     );
 }

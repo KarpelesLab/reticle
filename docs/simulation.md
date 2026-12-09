@@ -385,6 +385,9 @@ changed.
 3. **Commit** — make the next state current in one `copy_within` and apply
    the memory writes. Committing all at once is what makes a cycle-based
    run agree with non-blocking semantics without modelling them.
+4. **Resets** — after every settle, each asynchronous reset that has
+   become active forces its registers; if that changed one, settle again
+   (below).
 
 **Not every operation runs in every cycle.** Each of the two lists is
 cut into groups of 48 consecutive operations, and a group is left out
@@ -392,10 +395,11 @@ when every word it reads from outside itself — and every memory it
 reads — is what it was when the group last ran. The program is in
 single assignment form, so what the group wrote then is still there and
 is what it would write now. A design that mostly waits on a clock
-enable is mostly left out. Three kinds of group always run: one that
-queues a memory write or a side effect, one that writes into the
-register region (the asynchronous-reset prologue, below), and one that
-writes a word something else also writes. A group that has run eight
+enable is mostly left out. Two kinds of group always run: one that
+queues a memory write or a side effect, and one that writes into the
+register region or a word something else also writes (neither of which a
+lowered program has; the resets, which do write the register region,
+are a list of their own that is not cut into groups). A group that has run eight
 cycles in a row is run for the next twenty-four without being asked,
 so a design that is all activity pays little for the question.
 `set` on a net the program drives makes everything run once, so that
@@ -404,10 +408,78 @@ runs every operation every cycle — the reference — and `digest` hashes
 everything the engine holds, which is how the two are compared;
 `activity()` says how many groups ran and how many did not.
 
-An asynchronous reset is the exception that is applied *before* the settle,
-since that is where it happens in the event simulator; its condition and
-value therefore have to come from an input or a register, not from
-combinational logic.
+### Asynchronous resets
+
+A reset is the one thing in a synchronous design that happens between
+edges. The compiled engine looks at every asynchronous reset after every
+settle, from the settled values, and a reset that has **become active**
+since the last look forces its registers, and the memory elements its
+reset arm writes, to their reset values; when that changed something,
+the combinational region settles again, as many times as forcing keeps
+changing something. Each reset reads its condition and value before any
+reset of that pass forces anything, as every process an edge wakes runs
+before any of their non-blocking assignments lands. The cases:
+
+| | Event simulator | Compiled engine |
+|---|---|---|
+| asserted between edges | the process runs on `negedge rst_n`, at once | forced at the next settle (a `get` is one), before the next edge |
+| released between edges | `posedge rst_n` is not in the list: nothing | nothing until the edge |
+| held across an edge | the body takes its reset branch | the same: the edge reads the reset as the body does |
+| held, with a second control (`set`) | runs on the edges of each, not their levels: releasing the reset leaves it reset until the next clock | the same, because a reset fires on its rise, not its level |
+| changed together with the clock edge | the edge samples the old values; the reset's assignments land after | `set` then `step` with no settle between: the same |
+| raised by logic the edge changes (`rst_n & run`, `run` cleared at the edge) | acts right after the edge | the settle after the commit, the same |
+| rising and falling between two settles, or a glitch inside one | may act on it | not seen |
+| resets re-triggering each other forever | stops at its limit of events a slot | stops after one settle more than there are resets, with an error |
+
+The condition may come out of logic, a synchroniser or the register it
+resets, the value may read anything, and a reset arm may clear a memory.
+
+**What this section said before, and why it changed.** It said a reset
+"is applied *before* the settle, since that is where it happens in the
+event simulator; its condition and value therefore have to come from an
+input or a register, not from combinational logic". That was a
+restriction of the engine's design, not of the event simulator, and it
+kept `h264_accel` off the compiled engine (its decoder's reset is
+`rst_n & dec_run`). Running the resets before the settle also made each
+one a level: it forced its registers on every settle while active, which
+the event simulator does not do, and on the shapes in
+`testdata/sim/compiled/async_reset.rtl` it diverged from the event
+simulator three ways — a set behind a reset that took over when the reset
+fell, a reset value that followed its input while the reset was held, and
+a self-clearing register whose own force hid its pulse from a second
+reset (checked: those tests run against the engine before the change).
+
+**Checked**, three ways, all in `tests/sim_compiled.rs` against the event
+simulator: the corpus sweep runs every module of `async_reset.rtl` for
+2 000 random cycles; `asynchronous_resets_agree_between_edges_and_at_them`
+walks each through the cases of the table and asserts the values the
+cases are about; `asynchronous_resets_agree_under_random_stimulus` changes
+one input, or takes one edge with or without an input in its time slot,
+four thousand times a module, comparing every net and memory element
+after every step (and was run once at 200 000 steps a module, all
+agreeing). Each fault planted to see it caught was: resets as levels
+(`setreset` diverges after `rst = 0`), the forces interleaved with the
+values (`pulse.hit`), and no note taken of a release in the settle before
+an edge (`gated.q`, by the random test only).
+
+Two more shapes the engine used to refuse, both because of how the
+Verilog elaborator writes things, are taken now:
+
+- **An indexed part-select's padding.** `v[8 * i +: 8]` with a signed `i`
+  is elaborated as `{v, 7'bx}[8 * i + 7 +: 8]`, so that a slice reaching
+  below the operand reads `x` there. Those bits are outside the operand,
+  which this engine reads as zero everywhere else, so a padding part that
+  is all unknown bits is taken as zeros; any other unknown literal is
+  still refused.
+- **A function's temporaries.** A function called inside an `if` is
+  inlined, and its arguments and result become nets the process assigns
+  only in that branch: in the event simulator they keep their value
+  elsewhere, which looks like a latch. A net only the process itself
+  reads, and only where it has assigned it, cannot be seen keeping its
+  value by any other logic, so it is not refused; `get` on it outside the
+  branch reads its time-zero value where the event simulator reads the
+  last one. A net nothing reads at all is still refused, since then `get`
+  is its only reader.
 
 ### Eligibility
 
@@ -420,7 +492,7 @@ be:
 |-------------|----------------|
 | every process combinational, clocked or a time-zero initialiser | a `free` process, a `wait`, a delayed assignment |
 | one clock, driven from outside | two clock nets, both edges of one net, a clock the design generates |
-| no level-sensitive storage | a `dlatch`, or a combinational unit that leaves a bit unassigned on some path |
+| no level-sensitive storage | a `dlatch`, or a combinational unit that leaves a bit unassigned on some path, of a net another unit or a port reads |
 | one driver per bit | two drivers of the same bit, `tristate`, an unresolved black box |
 | no combinational loop | a cycle among the combinational units |
 | no race between processes | a clocked blocking write another clocked unit reads, or one net a process assigns both blockingly and non-blockingly |
