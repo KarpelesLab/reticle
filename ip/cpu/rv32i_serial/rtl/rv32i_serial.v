@@ -222,7 +222,6 @@ module rv32i_serial #(
     // and the four CSR rows too.
     localparam integer RB = (CSR != 0) ? 7 : 5;
     localparam integer RA = RB + NB;
-    localparam [3:0]   C4 = CHUNK;
     localparam [0:0]   HAS_CSR = (CSR != 0) ? 1'b1 : 1'b0;
 
     // Any other width is refused at elaboration, naming itself.
@@ -427,16 +426,28 @@ module rv32i_serial #(
 
     reg  [C-1:0]  prev;
     reg           oor_q;
+    // A left shift is a right shift of the bit-reversed word: its chunks
+    // are taken in reversed and its result reversed back, so that one
+    // funnel, by the remainder, serves both directions.
+    wire [C-1:0]  ra_rev;
+    wire [C-1:0]  fun_rev;
+    wire [C-1:0]  sh_fun;
+    genvar gr;
+    generate
+        for (gr = 0; gr < C; gr = gr + 1) begin : g_rev
+            assign ra_rev[gr]  = ra_q[C - 1 - gr];
+            assign fun_rev[gr] = sh_fun[C - 1 - gr];
+        end
+    endgenerate
     wire [C-1:0]  sh_fill = {C{sh_right & sh_arith & prev[C-1]}};
-    wire [C-1:0]  sh_cur  = oor_q ? sh_fill : ra_q;
+    wire [C-1:0]  sh_cur  = oor_q ? sh_fill : sh_right ? ra_q : ra_rev;
     always @(posedge clk) begin
         prev  <= sh_cur;
         oor_q <= sh_oor;
     end
-    wire [2*C-1:0] sh_win = sh_right ? {sh_cur, prev} : {prev, sh_cur};
-    wire [3:0]     sh_amt = sh_right ? {1'b0, sh_r} : (C4 - {1'b0, sh_r});
-    wire [2*C-1:0] sh_wsh = sh_win >> sh_amt;
-    wire [C-1:0]   sh_out = sh_wsh[C-1:0];
+    wire [2*C-1:0] sh_wsh = {sh_cur, prev} >> sh_r;
+    assign sh_fun = sh_wsh[C-1:0];
+    wire [C-1:0]   sh_out = sh_right ? sh_fun : fun_rev;
 
     // -----------------------------------------------------------------
     // The immediate, a chunk at a time: bit i of it is one of a handful
