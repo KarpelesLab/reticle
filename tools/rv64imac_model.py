@@ -38,7 +38,15 @@ architecture"), where they still apply:
       is pending and enabled; the instruction there has not run and is
       `xepc`. In this model that is the boundary after the instruction
       whose effect made it pending and enabled (a CSR write, an xRET, a
-      store to the interrupt device).
+      store to the interrupt device) -- except that it is not taken
+      before a multiply or divide the hart implements: that instruction
+      runs, and the interrupt is taken at the first boundary after it
+      that is not before another. The RTL core cannot take one there
+      without throwing away up to sixty-six clocks of division, which
+      under interrupts that come faster than that never finishes; the
+      manual puts no bound on when a pending interrupt is taken, so the
+      two were made to agree on this (tools/rv64imac_model.md, "Compared
+      with the RTL core").
   C2. WFI waits until `mip & mie` is non-zero, whether or not interrupts
       are globally enabled or delegated, and then retires.
   C3. Misaligned loads, stores, LR, SC and AMOs trap (4, or 6 for SC and
@@ -963,6 +971,29 @@ class Hart:
         rec.maddr, rec.mpaddr = addr & ~7, pa & ~7
         rec.wmask, rec.wdata = ((1 << size) - 1) << (addr & 7), value << (8 * (addr & 7))
 
+    def muldiv_next(self):
+        """Whether the instruction at pc is a multiply or divide this hart
+        implements (C1). Looks without side effects: a fetch that would
+        fault, or set an A bit, is not made, nor counted as a walk."""
+        walks = self.walks
+        try:
+            low = self.plat.read(self.translate(self.pc, FETCH, self.prv, update=False), 2)
+            if low & 3 != 3:
+                return False
+            high = self.plat.read(
+                self.translate((self.pc + 2) & M64, FETCH, self.prv, update=False), 2)
+        except Trap:
+            return False
+        finally:
+            self.walks = walks
+        insn = low | high << 16
+        opcode, f3 = insn & 0x7F, insn >> 12 & 7
+        if insn >> 25 != 1 or opcode not in (0x33, 0x3B):
+            return False
+        if f3 >= 4:
+            return self.cfg.div
+        return self.cfg.mul and (opcode == 0x33 or f3 == 0)
+
     def fetch16(self, addr):
         pa = self.translate(addr, FETCH, self.prv)
         return self.plat.read(pa, 2)
@@ -973,6 +1004,8 @@ class Hart:
         """Runs one instruction boundary. Returns a Record, or None when an
         interrupt was taken instead of an instruction."""
         chosen = self.pending_interrupt()
+        if chosen is not None and self.muldiv_next():
+            chosen = None
         if chosen is not None:
             cause, to_s = chosen
             self.enter_trap(cause, 0, True, to_s)
@@ -1121,9 +1154,15 @@ class Hart:
                 raise Trap(EXC_ILLEGAL, insn)
             self.do_wfi()
         elif name == "sfence.vma":
+            # The operands are read, and shown, before the privilege check,
+            # as a CSR instruction's source is: an illegal SFENCE.VMA's
+            # record names rs1 and rs2 like an illegal CSRRW's names rs1.
+            # Nothing architectural depends on it; it is the trace's
+            # convention, agreed with the RTL core's RVFI (see
+            # tools/rv64imac_model.md, "Compared with the RTL core").
+            self.reads(rec, rs1, rs2)
             if self.prv == PRV_U or (self.prv == PRV_S and self.mstatus & ST_TVM):
                 raise Trap(EXC_ILLEGAL, insn)
-            self.reads(rec, rs1, rs2)
         elif name in CSR_OPS:
             self.exec_csr(rec, name, insn, rd, rs1)
         elif name.startswith("lr."):

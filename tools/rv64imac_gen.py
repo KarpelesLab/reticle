@@ -93,22 +93,28 @@ STRADDLE_RD = 30
 
 # The committed corpus: name, kind, seed, configuration, A/D policy, items.
 CORPUS = [
-    ("full_mix_1", "mix", 1, "mac", "hw", 110),
-    ("full_mix_2", "mix", 2, "mac", "hw", 110),
-    ("full_wide", "wide", 3, "mac", "hw", 140),
-    ("full_priv", "priv", 4, "mac", "hw", 90),
-    ("full_flow", "flow", 5, "mac", "hw", 130),
-    ("full_mem", "mem", 6, "mac", "hw", 130),
-    ("full_vm_1", "vm", 113, "mac", "hw", 35),
-    ("full_vm_2", "vm", 138, "mac", "hw", 35),
-    ("full_vm_svade", "vm", 149, "mac", "svade", 35),
-    ("min_mix", "mix", 10, "", "hw", 100),
-    ("mc_mix", "mix", 11, "mc", "hw", 130),
-    ("za_vm", "vm", 12, "za", "hw", 30),
-    ("m_arith", "arith", 13, "m", "hw", 130),
+    ("full_mix_1", "mix", 1, "mac", "svade", 110),
+    ("full_mix_2", "mix", 2, "mac", "svade", 110),
+    ("full_wide", "wide", 3, "mac", "svade", 140),
+    ("full_priv", "priv", 4, "mac", "svade", 90),
+    ("full_flow", "flow", 5, "mac", "svade", 130),
+    ("full_mem", "mem", 6, "mac", "svade", 130),
+    ("full_vm_1", "vm", 113, "mac", "svade", 35),
+    ("full_vm_2", "vm", 138, "mac", "svade", 35),
+    ("full_vm_3", "vm", 149, "mac", "svade", 35),
+    # The one program for hardware A/D update, which the core does not do:
+    # it keeps the model's own path in the corpus.
+    ("full_vm_hw", "vm", 113, "mac", "hw", 35),
+    ("min_mix", "mix", 10, "", "svade", 100),
+    ("mc_mix", "mix", 11, "mc", "svade", 130),
+    ("za_vm", "vm", 12, "za", "svade", 30),
+    # Page-table edits in S, with and without SFENCE.VMA: `Gen.i_tlb`.
+    ("full_tlb_1", "tlb", 16, "mac", "svade", 30),
+    ("full_tlb_2", "tlb", 17, "ma", "svade", 30),
+    ("m_arith", "arith", 13, "m", "svade", 130),
     # Interrupted at random by the bench; see `Gen.prologue`.
-    ("async_full", "async", 14, "mac", "hw", 160),
-    ("async_min", "async", 15, "", "hw", 120),
+    ("async_full", "async", 14, "mac", "svade", 160),
+    ("async_min", "async", 15, "", "svade", 120),
 ]
 
 ITEMS = ("alu", "mem", "branch", "loop", "jump", "csr", "atomic", "illegal", "env", "irq",
@@ -132,6 +138,10 @@ WEIGHTS = {
     "vm": dict(alu=10, mem=8, branch=3, loop=2, jump=3, csr=3, atomic=4, illegal=2, env=1,
                irq=2, wfi=1, smc=1, fence=1, md=2, far=1, wide=3, excursion=30, mprv=8,
                counter=2, status=2),
+    # Excursions into S under Sv39, mostly to edit the page tables: `Gen.i_tlb`.
+    "tlb": dict(alu=6, mem=4, branch=2, loop=1, jump=2, csr=1, atomic=2, illegal=1, env=0,
+                irq=1, wfi=0, smc=0, fence=1, md=1, far=0, wide=1, excursion=40, mprv=2,
+                counter=0, status=0),
     "arith": dict(alu=30, mem=6, branch=4, loop=2, jump=2, csr=1, atomic=0, illegal=1, env=0,
                   irq=0, wfi=0, smc=0, fence=0, md=50, far=1, wide=20, excursion=0, mprv=0,
                   counter=0, status=0),
@@ -385,13 +395,16 @@ def frame_words(rng, letters):
     alone, and the upper half of `addi x30, x0, 0` after a straddle), then
     C.JR ra; at 0xffe the lower half of that `addi`. Without C: `jalr x0,
     0(ra)` at offset 0. Random data in the rest of the first 0x100 bytes,
-    which is where the probes reach, and zeros beyond."""
+    which is where the probes reach, and zeros beyond, but for
+    `jalr x0, 0(ra)` at 0xff8, which `Gen.i_tlb` returns through while
+    the fetch runs ahead into the next page."""
     words = {}
     for f in range(NFRAMES):
         base = FRAMES + f * 0x1000
         for off in range(0, 0x100, 4):
             words[(base + off) // 4] = rng.getrandbits(32)
         words[(base + 0xFFC) // 4] = rng.getrandbits(32)
+        words[(base + 0xFF8) // 4] = 0x0000_8067
         if "c" in letters:
             words[base // 4] = 0x8082 << 16 | 0x0000
             last = (base + 0xFFC) // 4
@@ -616,6 +629,9 @@ class Gen:
                 if key not in IN_EXCURSION:
                     w[key] = 0
             w["probe"] = (30 if self.kind == "vm" else 12) if self.sv39 else 0
+            w["tlb"] = {"vm": 6, "tlb": 40}.get(self.kind, 0) if (
+                self.sv39 and self.mode == "S" and not self.tvm and not simple
+                and self.depth <= 1) else 0
             w["sfence"] = 3
             w["xret"] = 2
         names = sorted(w)
@@ -1067,6 +1083,11 @@ class Gen:
         a.opi("addi", rd, 0, 0)
 
     def lines(self):
+        """Interrupt lines to raise. One line alone a third of the time: the
+        priority order hides the timer behind the other two machine lines
+        when several are up, and MTI taken in M and in S was a gap."""
+        if self.rng.random() < 0.35:
+            return self.rng.choice([1, 2, 4, 8])
         return self.rng.randint(1, 15)
 
     def i_irq(self):
@@ -1202,7 +1223,11 @@ class Gen:
         a, rng = self.asm, self.rng
         base, slot = self.probe_address()
         r = rng.random()
-        fetch_ok = slot and prefix_mprv is None
+        # A fetch from a test slot, whose PTE decides, or from an address
+        # whose walk always faults (non-canonical, unmapped, a misaligned
+        # superpage, a U page from S): an instruction page fault found by
+        # the walker rather than by a permission check.
+        fetch_ok = prefix_mprv is None and (slot or rng.random() < 0.5)
         if fetch_ok and r < 0.2:
             off = 0xFFE if self.cfg.c and rng.random() < 0.5 and base < SLOT_VA + 0x7000 else 0
             a.li(TP, base + off)
@@ -1251,6 +1276,121 @@ class Gen:
                 a.sfence(0, 0)
         self.probe()
 
+    def i_tlb(self):
+        """Page-table changes a translation cache must not get wrong, made
+        in S with Sv39 on. Each starts from SFENCE.VMA, so that what a TLB
+        holds is known, and leaves the tables as it found them.
+
+        Three of them change a PTE *without* SFENCE.VMA, which the manual
+        does not require a hart to notice. They are written so that a
+        hart whose TLB keeps only leaves that permitted an access, walks
+        again when a cached leaf forbids one, never caches a fault, and
+        lets a new leaf displace every entry it overlaps, sees exactly
+        what the model (which has no TLB) sees; the RTL core is such a
+        hart. A conforming hart with another TLB could disagree with them
+        and still be right, which is why they are in the "vm" kind only.
+
+          dup      a 4 KiB leaf cached, then its level-1 pointer turned
+                   into a megapage leaf over it without a fence, and a
+                   miss elsewhere in the megapage: the old leaf must not
+                   survive beside the new one.
+          invalid  a leaf that faulted, made valid without a fence.
+          upgrade  a read-only leaf cached, made writable without a fence.
+          dirty    Svade: a store faults on D clear, software sets D
+                   without a fence, and the store is tried again.
+
+        And two that need no such assumption:
+
+          mxr      a load from an execute-only page faults, and succeeds
+                   once S sets MXR through `sstatus`.
+          straddle (with C) an instruction whose first half is on an
+                   executable page and whose second is on one not mapped:
+                   `xepc` the instruction, `xtval` the second half.
+          stale    a return from the last doubleword of an executable
+                   page whose next page is not mapped: the fetch runs
+                   ahead into it, and the walk that finds nothing there
+                   was for a path the return leaves. Its fault must not
+                   reach the instructions after the return.
+        """
+        a, rng = self.asm, self.rng
+        i, j = rng.sample(range(NSLOTS), 2)
+        frame = FRAMES // 0x1000 + rng.randrange(NFRAMES)
+        # Away from the code at the start and end of a frame.
+        off = rng.randrange(0x100, 0xF00, 8)
+        va_i = SLOT_VA + i * 0x1000 + off
+        va_j = SLOT_VA + j * 0x1000 + rng.randrange(0x100, 0xF00, 8)
+        case = rng.choice(["dup", "invalid", "upgrade", "dirty", "mxr", "stale", "straddle"])
+        if case == "straddle" and not self.cfg.c:
+            case = "stale"
+
+        def set_pte(addr, value):
+            a.li(TP, addr)
+            a.li(T6, value)
+            a.store("sd", T6, TP, 0)
+
+        def access(name, va):
+            a.li(TP, va)
+            if name.startswith("s"):
+                a.store(name, self.src(), TP, 0)
+            else:
+                a.load(name, self.reg(), TP, 0)
+
+        a.sfence(0, 0)
+        rw = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D
+        if case == "dup":
+            set_pte(PT_L0 + 8 * i, pte(frame, rw))
+            a.sfence(0, 0)
+            access("ld", va_i)
+            # A megapage at physical 0 over all eight slots: loads only,
+            # since it maps the code.
+            set_pte(PT_L1, pte(0, PTE_V | PTE_R | PTE_A))
+            access("ld", va_j)
+            access("ld", va_i)
+            set_pte(PT_L1, pte(PT_L0 >> 12, PTE_V))
+        elif case == "invalid":
+            set_pte(PT_L0 + 8 * i, 0)
+            a.sfence(0, 0)
+            access("ld", va_i)
+            set_pte(PT_L0 + 8 * i, pte(frame, rw))
+            access(rng.choice(["ld", "sd"]), va_i)
+        elif case == "upgrade":
+            set_pte(PT_L0 + 8 * i, pte(frame, PTE_V | PTE_R | PTE_A))
+            a.sfence(0, 0)
+            access("ld", va_i)
+            access("sd", va_i)
+            set_pte(PT_L0 + 8 * i, pte(frame, rw))
+            access("sd", va_i)
+        elif case == "dirty":
+            set_pte(PT_L0 + 8 * i, pte(frame, PTE_V | PTE_R | PTE_W | PTE_A))
+            a.sfence(0, 0)
+            access("ld", va_i)
+            access("sd", va_i)
+            set_pte(PT_L0 + 8 * i, pte(frame, rw))
+            access("sd", va_i)
+        elif case == "mxr":
+            set_pte(PT_L0 + 8 * i, pte(frame, PTE_V | PTE_X | PTE_A))
+            a.sfence(0, 0)
+            a.li(T6, model.ST_MXR)
+            a.csr("csrrc", 0, C["sstatus"], T6)
+            access("ld", va_i)
+            a.csr("csrrs", 0, C["sstatus"], T6)
+            access("ld", va_i)
+            a.csr("csrrc", 0, C["sstatus"], T6)
+        else:
+            # "stale" returns from 0xff8; "straddle" runs the instruction
+            # at 0xffe, whose second half is on the page that faults.
+            i = min(i, NSLOTS - 2)
+            set_pte(PT_L0 + 8 * i, pte(frame, PTE_V | PTE_R | PTE_X | PTE_A))
+            set_pte(PT_L0 + 8 * (i + 1), 0)
+            a.sfence(0, 0)
+            a.li(TP, SLOT_VA + i * 0x1000 + (0xFF8 if case == "stale" else 0xFFE))
+            a.jalr(RA, TP, 0)
+            # Work after the return, before the fence below refetches: a
+            # fault wrongly queued behind the returned-to code shows here.
+            for _ in range(4):
+                self.i_alu()
+        a.sfence(0, 0)
+
     def i_mprv(self):
         """M-mode loads and stores at the privilege of MPP, through Sv39."""
         a, rng = self.asm, self.rng
@@ -1279,8 +1419,9 @@ class Gen:
         """Down to S or U, with or without Sv39, some items there, and an
         ECALL back to M."""
         a, rng = self.asm, self.rng
-        variant = rng.choice(["s_bare", "s_ident", "s_high", "s_high", "u_bare", "u_sv39",
-                              "u_sv39"])
+        variant = rng.choice(["s_ident", "s_high"]) if self.kind == "tlb" else rng.choice([
+            "s_bare", "s_ident", "s_high", "s_high", "u_bare", "u_sv39",
+            "u_sv39"])
         # No interrupt in M from here to the MRET: one would leave MPP at U.
         a.csr("csrrci", 0, C["mstatus"], 8)
         mode = "S" if variant[0] == "s" else "U"
@@ -1319,15 +1460,31 @@ class Gen:
         st |= rng.choice([0, model.ST_SIE]) | rng.choice([0, model.ST_SPIE])
         st |= model.ST_TW * self.tw | model.ST_TSR * self.tsr | model.ST_TVM * self.tvm
         st |= rng.choice([0, model.ST_MPIE])
+        # MPRV set across the MRET, which leaves M and so must clear it.
+        st |= rng.choice([0, 0, 0, model.ST_MPRV])
         clear = (0x1800 | model.ST_SUM | model.ST_MXR | model.ST_SIE | model.ST_SPIE
                  | model.ST_TW | model.ST_TSR | model.ST_TVM | model.ST_MPRV | model.ST_MPIE)
         # Interrupts: every M line enabled, so that WFI in S can be woken
         # by one; some S ones; perhaps an STI or SSI pending from the start.
         a.li(TP, 0x888 | rng.choice([0, 0x222, 0x200, 0x020, 0x002]))
         a.csrw(C["mie"], TP)
-        if rng.random() < 0.25:
+        both = not self.tsr and rng.random() < 0.2
+        if both:
+            # An S interrupt delegated, enabled and pending, waiting for
+            # the MRET like the machine line raised below.
+            a.li(TP, rng.choice([0x20, 0x2, 0x200]))
+            for csr in ("mideleg", "mie", "mip"):
+                a.csr("csrrs", 0, C[csr], TP)
+            st |= model.ST_SIE
+        elif rng.random() < 0.25:
             a.li(TP, rng.choice([0x20, 0x2, 0x200]))
             a.csr("csrrs", 0, C["mip"], TP)
+        if both:
+            # A machine line up as well: MIE is clear here, so both wait
+            # for the MRET, and the machine interrupt must be taken first.
+            a.li(TP, DEV)
+            a.opi("addi", T6, 0, rng.choice([1, 2, 4]))
+            a.store("sd", T6, TP, 0x10)
         # Where code, data and devices are.
         alias = {"s_bare": 0, "s_ident": 0, "s_high": HIGH, "u_bare": 0, "u_sv39": U_ALIAS}[variant]
         dev = {"s_high": HIGH + DEV, "u_sv39": U_DEV}.get(variant, DEV)
