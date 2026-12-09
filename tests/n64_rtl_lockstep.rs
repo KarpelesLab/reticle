@@ -220,7 +220,7 @@ impl<'d> Rtl<'d> {
             sim.net(&path)
                 .unwrap_or_else(|| panic!("no net `{path}` in the simulation"))
         };
-        let (rst_n, nmi, count_tick) = (net("rst_n"), net("nmi"), net("count_tick"));
+        let (rst_n, nmi, count_tick, ce) = (net("rst_n"), net("nmi"), net("count_tick"), net("ce"));
         let mut rtl = Rtl {
             bus_addr: net("bus_addr"),
             bus_req: net("bus_req"),
@@ -253,6 +253,8 @@ impl<'d> Rtl<'d> {
         ] {
             rtl.sim.set(net, Logic::from_u64(0, width));
         }
+        // The core now has a clock-enable; this harness runs it free.
+        rtl.sim.set(ce, Logic::from_u64(1, 1));
         rtl.sim.step();
         rtl.sim.step();
         rtl.sim.set(rst_n, Logic::from_u64(1, 1));

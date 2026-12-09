@@ -240,7 +240,11 @@ module n64_core #(
         // button's warning; nothing drives them here.
         .irq({4'd0, cpu_irq}), .nmi(1'b0), .count_tick(count_tick),
         .dbg_step(dbg_step), .dbg_trap(dbg_trap), .dbg_pc(dbg_pc),
-        .dbg_reg(dbg_reg), .dbg_data(dbg_data)
+        .dbg_reg(dbg_reg), .dbg_data(dbg_data),
+        // Run free: `ce` high. The save-state (SS_ENABLE defaults to 0) is
+        // not brought out of the core yet, so its restore ports are left
+        // unconnected — harmless, as the restore is compile-time dead.
+        .ce(1'b1)
     );
 
     // ------------------------------------------------------------------
