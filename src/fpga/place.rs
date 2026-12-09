@@ -2144,6 +2144,12 @@ struct SiteRules {
     gated: Vec<Vec<(u32, u32)>>,
     /// Per instance, [`RouteThroughs::room`]; empty for none.
     room: Vec<bool>,
+    /// Per signal, whether it is a tie: nothing drives it and every pin it
+    /// reaches holds a constant, which the backend makes after routing on a
+    /// fixed wire (`xray::tie_bypass_generates`, `xray::tie_flip_flop_data`),
+    /// and which no way through a bel can carry, since nothing is routed into
+    /// one. Empty when there is none.
+    undriven: Vec<bool>,
     /// Per group, where its pools start in one numbering of every group's
     /// pools, for [`SiteRules::judge`]'s list of the pools a move touches.
     pool_base: Vec<u32>,
@@ -2609,6 +2615,7 @@ impl SiteRules {
             groups: Vec::new(),
             gated: Vec::new(),
             room: throughs.room.clone(),
+            undriven: Vec::new(),
             pool_base: Vec::new(),
             pool_seen: Vec::new(),
             pool_mark: Cell::new(0),
@@ -3013,6 +3020,24 @@ impl SiteRules {
             {
                 out.per_instance[pin.instance].push((*role, tied, false));
             }
+        }
+        // A signal nothing drives is a tie on a fixed wire, and may not count on
+        // a way through a bel: see `SiteRules::undriven`. The N64 RDP's
+        // flip-flops with constant data found their bypass input taken by
+        // another signal when this counted the lane's free table as their way
+        // in (2026-12-09).
+        let tie = |s: &Signal| {
+            s.driver.is_none()
+                && !s.sinks.is_empty()
+                && s.sinks.iter().all(|p| {
+                    matches!(
+                        netlist.pins[*p].constant,
+                        Some(crate::logic::Bit::Zero | crate::logic::Bit::One)
+                    )
+                })
+        };
+        if netlist.signals.iter().any(tie) {
+            out.undriven = netlist.signals.iter().map(tie).collect();
         }
         out.role_count = out.roles.len();
         if netlist.signals.len() < (1 << 30) {
@@ -3469,7 +3494,7 @@ impl SiteRules {
             let (sinks, driven) = if drives {
                 (u32::MAX, *mask)
             } else {
-                (*mask, 0)
+                (*mask & self.reachable(group, pool, signal), 0)
             };
             let spilled = !heap.is_empty();
             let wanted = if spilled {
@@ -3533,6 +3558,22 @@ impl SiteRules {
         out
     }
 
+    /// The wires of one pool `signal` may arrive on, one bit per wire: all of
+    /// them, but for a signal nothing drives ([`SiteRules::undriven`]), which
+    /// is tied on a fixed wire after routing and cannot come through a bel.
+    fn reachable(&self, group: &ControlGroup, pool: u32, signal: usize) -> u32 {
+        if !self.undriven.get(signal).copied().unwrap_or(false) {
+            return u32::MAX;
+        }
+        let ways = group
+            .gates
+            .get(pool as usize)
+            .map_or(&[][..], Vec::as_slice);
+        !ways.iter().fold(0u32, |mask, (bit, _, _)| {
+            mask | 1u32.checked_shl(*bit).unwrap_or(0)
+        })
+    }
+
     /// Whether one pool fits once `after` has happened with the wires of
     /// `shut` taken away as well: [`SiteRules::pool_fits`] asked again with
     /// some of its ways through a bel closed.
@@ -3554,7 +3595,7 @@ impl SiteRules {
             let (sinks, driven) = if drives {
                 (u32::MAX, *mask)
             } else {
-                (*mask, 0)
+                (*mask & self.reachable(group, pool, signal), 0)
             };
             if let Some((_, allowed, on)) = wanted.iter_mut().find(|(s, _, _)| *s == signal) {
                 *allowed &= sinks;
@@ -14877,6 +14918,51 @@ mod tests {
         )
     }
 
+    /// **A tie may not count on a way through a table.** Two flip-flops of a
+    /// lane whose data comes from elsewhere share it, one on the bypass input
+    /// and one through the free table; two whose data is a tie the backend
+    /// makes on the bypass input after routing may not, since nothing is routed
+    /// through a table to a tie. The N64 RDP placed a tied flip-flop counting
+    /// on the table and a flip-flop beside it on the bypass, and the tie then
+    /// held the bypass: "no path exists" (2026-12-09). Would catch a tie
+    /// allowed a way through again; would not catch a tie on a wire this model
+    /// leaves out, nor a tie the backend makes without a constant on its pin.
+    #[test]
+    fn a_tie_counts_on_no_way_through_a_table() {
+        let (graph, throughs) = through_lane();
+        let site = |bel: &str| {
+            (0..graph.sites.len())
+                .find(|s| graph.sites[*s].tile == (0, 0) && graph.sites[*s].bel == bel)
+                .unwrap()
+        };
+        let (ffa, ffb) = (site("ffa"), site("ffb"));
+        // Two flip-flops of one lane, each with data nothing drives: two signals
+        // fed from elsewhere, or two ties (`xray::tie_flip_flop_data`'s, each
+        // its own signal and its pin a constant).
+        for (tied, allowed) in [(false, true), (true, false)] {
+            let mut netlist = netlist_of(
+                2,
+                &[
+                    ("ff", "FDRE", &[("d", 0, false)]),
+                    ("ff", "FDRE", &[("d", 1, false)]),
+                ],
+            );
+            if tied {
+                for pin in &mut netlist.pins {
+                    pin.constant = Some(crate::logic::Bit::Zero);
+                }
+            }
+            let rules = SiteRules::find_with(&netlist, &graph, &throughs);
+            let mut placement = Placement::new(2, graph.sites.len());
+            placement.place(0, ffa);
+            assert_eq!(
+                rules.allows(&placement, &[(1, ffb)]),
+                allowed,
+                "tied: {tied}"
+            );
+        }
+    }
+
     /// **A way through a table is a wire into the lane while the table lets
     /// it.** Two flip-flops fed from elsewhere in one lane have the bypass
     /// for one and need a way for the other: with the table free the upper
@@ -17079,6 +17165,121 @@ mod tests {
                 shared.allows(&placement, &[(1, site("ff"))]),
                 allowed,
                 "a RAM's data {data:?} beside a flip-flop's {flip_flop:?}"
+            );
+        }
+    }
+
+    /// **A flip-flop whose data is a constant keeps the bypass input it is tied
+    /// on.** As a slice has it, two flip-flops of a lane (`<L>FF` and
+    /// `<L>5FF`) both reach their data from `<L>X`, and the 7-series backend ties
+    /// a constant there after routing (`xray::ffdata`). Given its signal nothing
+    /// drives by `tie_flip_flop_data`, the tied flip-flop holds that wire, and a
+    /// flip-flop beside it whose data must come in on it may not share the
+    /// lane, whether that data is another signal or another tie (one signal
+    /// each, so two zeros are kept apart too, which costs a lane and nothing
+    /// else). Would catch the tie not counted as the wire's, the defect
+    /// b3e3a78e met for a distributed RAM's data bit ("no path exists", the
+    /// N64 RDP): the last row is the second without the call, and is allowed.
+    /// Would not catch the backend tying a wire this model leaves out.
+    #[test]
+    fn a_flip_flops_constant_data_keeps_its_bypass_input() {
+        let mut arch = Arch::new("t", "test", 2, 1);
+        let mut tile = TileType::new("slice", "logic_tile", 8, 8);
+        for name in ["in", "byp", "x", "d0", "d1"] {
+            tile.wires.push(WireDecl {
+                name: name.to_owned(),
+                dx: 0,
+                dy: 0,
+            });
+        }
+        // A wire from the tile to the west, the interconnect's switch to the
+        // bypass input (`BYP_ALT` to `BYP`), the input itself with no switch
+        // (`BYP` to `<L>X`), and each flip-flop's data mux (`<L>FFMUX.<L>X`,
+        // `<L>5FFMUX.IN_B`).
+        for (from, to, bit) in [
+            (WireRef::at("in", -1, 0), "in", Some(3)),
+            (WireRef::local("in"), "byp", Some(0)),
+            (WireRef::local("byp"), "x", None),
+            (WireRef::local("x"), "d0", Some(1)),
+            (WireRef::local("x"), "d1", Some(2)),
+        ] {
+            tile.pips.push(PipDecl {
+                from,
+                to: WireRef::local(to),
+                bits: bit
+                    .map(|b| crate::fpga::arch::ConfigBit::new(0, b))
+                    .into_iter()
+                    .collect(),
+            });
+        }
+        for (bel, d) in [("ff0", "d0"), ("ff1", "d1")] {
+            let mut ff = BelDecl::new(bel, "ff");
+            ff.pins.push(("d".to_owned(), WireRef::local(d)));
+            tile.bels.push(ff);
+        }
+        arch.tile_types.push(tile);
+        arch.set_tile(0, 0, 0);
+        arch.set_tile(1, 0, 0);
+        let graph = arch.build_graph();
+        let sites: Vec<usize> = (0..graph.sites.len())
+            .filter(|s| graph.sites[*s].kind == "ff" && graph.sites[*s].tile == (1, 0))
+            .collect();
+        use crate::logic::Bit;
+        // The second flip-flop's data: a signal, a constant, or nothing at all.
+        let netlist = |second: (Option<usize>, Option<Bit>), tie: bool| {
+            let pin = |instance: usize, (signal, constant)| NetPin {
+                instance,
+                port: "D".to_owned(),
+                bit: 0,
+                role: "d".to_owned(),
+                output: false,
+                signal,
+                constant,
+            };
+            let instance = |i: usize| Instance {
+                cell: CellId::from_index(i),
+                name: format!("r{i}"),
+                primitive: "FDRE".to_owned(),
+                kind: "ff".to_owned(),
+                pins: vec![i],
+                pin: None,
+            };
+            let mut n = Netlist {
+                instances: vec![instance(0), instance(1)],
+                pins: vec![pin(0, (None, Some(Bit::Zero))), pin(1, second)],
+                signals: second
+                    .0
+                    .map(|_| Signal {
+                        name: "s".to_owned(),
+                        driver: None,
+                        sinks: vec![1],
+                    })
+                    .into_iter()
+                    .collect(),
+                off_fabric: Vec::new(),
+                sterilises: Vec::new(),
+                gate_inverted: Vec::new(),
+            };
+            if tie {
+                crate::fpga::xray::tie_flip_flop_data(&mut n);
+            }
+            n
+        };
+        for (second, tie, allowed) in [
+            ((None, None), true, true),
+            ((Some(0), None), true, false),
+            ((None, Some(Bit::Zero)), true, false),
+            ((Some(0), None), false, true),
+        ] {
+            let netlist = netlist(second, tie);
+            let shared = SiteRules::find(&netlist, &graph);
+            let mut placement = Placement::new(2, graph.sites.len());
+            placement.place(0, sites[0]);
+            assert_eq!(
+                shared.allows(&placement, &[(1, sites[1])]),
+                allowed,
+                "a tied flip-flop (tied: {tie}) beside one whose data is {second:?}: {:?}",
+                shared.refusal(&placement, 1, sites[1])
             );
         }
     }

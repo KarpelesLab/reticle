@@ -475,15 +475,22 @@ fn no_primitive_input_is_left_holding_a_constant() {
         "the absorbed roles these designs reach have changed"
     );
     // And the per-device exemptions, which are the device files' own
-    // `absorbs` clauses rather than this table's rows. There is one, and
-    // naming it here is what keeps it from growing unnoticed.
+    // `absorbs` clauses rather than this table's rows. There are two, and
+    // naming them here is what keeps them from growing unnoticed: the ECP5's
+    // pad data, and since 2026-12-09 a 7-series flip-flop's data, which
+    // `wide_state`'s top bit holds at zero and `xray::ffdata` ties on the
+    // slice's bypass input (`docs/fpga-xray.md`, "A constant routed like a
+    // signal").
     let declared: Vec<(&str, &str, &str)> = declared
         .iter()
         .map(|(device, kind, role)| (*device, kind.as_str(), role.as_str()))
         .collect();
     assert_eq!(
         declared,
-        [("ecp5-12f-CABGA256", "io", "dout")],
+        [
+            ("ecp5-12f-CABGA256", "io", "dout"),
+            ("xc7a35t-cpg236", "ff", "d")
+        ],
         "the `absorbs` clauses these designs reach have changed. A pin excused by a device file \
          rather than by the table above is a family saying it has a mechanism another family has \
          not got, and there should be very few"

@@ -180,6 +180,7 @@ mod config;
 mod dcireset;
 pub mod delay;
 mod dsp;
+mod ffdata;
 mod fifo;
 mod finish;
 mod idelay;
@@ -216,6 +217,7 @@ pub use cmt::{
 pub use dcireset::unread_dci_resets;
 pub use delay::{DelayModel, SpeedGrade};
 pub use dsp::{DSP_PRIMITIVE, dsp_local_muxes, dsp_pin_wires};
+pub use ffdata::{flip_flop_tie, tie_flip_flop_data};
 pub use fifo::{
     Shape as FifoShape, check as fifo_check, features as fifo_features,
     input_roles as fifo_input_roles, offset_ranges as fifo_offset_ranges,

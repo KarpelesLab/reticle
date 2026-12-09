@@ -512,7 +512,12 @@ fn chains(module: &Module, found: &[Stage], view: &BitView<'_>, min_length: u32)
             continue;
         };
         let other = &found[before];
+        // A flip-flop whose data is a constant, which a family may leave on the
+        // pin for the backend to tie in the slice (`xc7.dev`'s `absorbs d`),
+        // starts no chain: a shift register's `D` is a table input with no such
+        // tie, and would be left undriven. The chain starts after it.
         if before != index
+            && !matches!(other.d, SigBit::Const(_))
             && !other.reads_pad
             && reads.get(&other.q).copied().unwrap_or(0) == 1
             && other.reset == SigBit::Const(Bit::Zero)
@@ -847,5 +852,83 @@ mod tests {
                 "at index {index}: {init:?}"
             );
         }
+    }
+
+    /// **A flip-flop whose data is a constant starts no shift register, and two
+    /// of them are still one.** On the 7 series a flip-flop's constant data is
+    /// left on the pin for the backend to tie on the slice's bypass input
+    /// (`xc7.dev`'s `absorbs d`, `xray::ffdata`); a shift register's `D` has no
+    /// such tie, and a constant there would read whatever its wire reads
+    /// undriven. Four stages, the first's data a zero, and beside them two
+    /// copies of another register whose data is a one: the copies are merged,
+    /// the chain is the last three, and the shift register reads the first's
+    /// output. Would catch the constant
+    /// stage taken into the chain (the shift register's `D` a constant), and
+    /// constant stages left out of the merge too, which cost the N64 RDP 28
+    /// flip-flops when this rule was first written in `stages`. Would not catch
+    /// another family's shift register taking one, which none here does.
+    #[test]
+    fn a_flip_flop_with_constant_data_starts_no_shift_register() {
+        let mut map = SourceMap::new();
+        let file = map.add("top.v", "").unwrap();
+        let span = Span::new(file, 0, 0);
+        let mut b = ModuleBuilder::new("top", span);
+        let clk = b.input("clk", Type::bit());
+        let y = b.output("y", Type::bit());
+        let z0 = b.output("z0", Type::bit());
+        let z1 = b.output("z1", Type::bit());
+        let q: Vec<_> = (0..6)
+            .map(|i| b.add_net(format!("q{i}"), Type::bit()))
+            .collect();
+        for i in 0..6usize {
+            let d = match i {
+                0 => b.const_bit(false),
+                4 | 5 => b.const_bit(true),
+                _ => b.net(q[i - 1]),
+            };
+            let inputs = vec![(Name::new("clk"), b.net(clk)), (Name::new("d"), d)];
+            b.cell(
+                format!("r{i}"),
+                CellKind::Dff {
+                    clk_pos: true,
+                    has_enable: false,
+                    reset: None,
+                },
+                inputs,
+                vec![(Name::new("q"), q[i])],
+            );
+        }
+        for (out, from) in [(y, q[3]), (z0, q[4]), (z1, q[5])] {
+            let from = b.net(from);
+            b.assign(out, from);
+        }
+        let mut design = Design::new();
+        let top = design.add_module(b.finish());
+        design.top = Some(top);
+        let device = target("xc7a35t-cpg236").expect("the device");
+        let mut diags = Diagnostics::new();
+        crate::fpga::techcells::map_cells(&mut design, top, device, &mut diags);
+        assert!(!diags.has_errors(), "{}", diags.render(&map));
+        let report = extract(&mut design, top, device, &Constraints::new(), 2).unwrap();
+        assert_eq!(report.merged, 1, "{report:?}");
+        assert_eq!(report.shift_registers, 1, "{report:?}");
+
+        let m = &design.modules[top];
+        let view = BitView::new(m).unwrap();
+        let mut data = Vec::new();
+        for (_, cell) in m.cells.iter() {
+            let CellKind::Blackbox(name) = &cell.kind else {
+                continue;
+            };
+            if name.as_str().starts_with("SRL") {
+                data.push(one_bit(&view, cell.input("D")));
+            }
+        }
+        assert_eq!(data.len(), 1);
+        assert!(
+            matches!(data[0], Some(SigBit::Slot(_))),
+            "the shift register reads {:?}",
+            data[0]
+        );
     }
 }

@@ -98,6 +98,12 @@
 #     shared tile controls. HIGH confidence (7-series CLB, UG474).
 #     `init` is deliberately absent from the `ff` line: each flop has
 #     its own INIT and none is forced to a fixed power-up value.
+#     Each `FD*` line `absorbs d` since 2026-12-09: a constant on a
+#     flip-flop's data is not a lookup table routed like a signal but a
+#     tie on the slice's bypass input `<L>X`, which the data mux selects,
+#     a zero from `GND_WIRE` over a ground fan and a one the wire left
+#     undriven, as a `CARRY4` generate on that input is tied
+#     (`src/fpga/xray/ffdata.rs`, which says what of it is measured).
 #   * Latches: LDCE and LDPE, and only those two, because they are all
 #     Vivado makes of the twelve latch primitives: an `LD` comes back from
 #     its synthesis as an `LDCE` with `GE` and `CLR` tied, an `LDP` as an
@@ -448,26 +454,26 @@ device xc7a35t-cpg236
   bel CARRY4 carry width 4 port ci=CI cyinit=CYINIT p=S di=DI s=O co=CO
   bel MUXF7 mux7 port i0=I0 i1=I1 s=S o=O outputs O
   bel MUXF8 mux8 port i0=I0 i1=I1 s=S o=O outputs O
-  bel FDRE ff count 41600 mode posedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE ff mode posedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE ff mode posedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE ff mode posedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDSE ff mode posedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDSE ff mode posedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDCE ff mode posedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDCE ff mode posedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDPE ff mode posedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
-  bel FDPE ff mode posedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
-  bel FDRE_1 ff mode negedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE_1 ff mode negedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE_1 ff mode negedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE_1 ff mode negedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDSE_1 ff mode negedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDSE_1 ff mode negedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDCE_1 ff mode negedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDCE_1 ff mode negedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDPE_1 ff mode negedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
-  bel FDPE_1 ff mode negedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDRE ff absorbs d count 41600 mode posedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE ff absorbs d mode posedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE ff absorbs d mode posedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE ff absorbs d mode posedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDSE ff absorbs d mode posedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDSE ff absorbs d mode posedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDCE ff absorbs d mode posedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDCE ff absorbs d mode posedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDPE ff absorbs d mode posedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDPE ff absorbs d mode posedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDRE_1 ff absorbs d mode negedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE_1 ff absorbs d mode negedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE_1 ff absorbs d mode negedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE_1 ff absorbs d mode negedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDSE_1 ff absorbs d mode negedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDSE_1 ff absorbs d mode negedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDCE_1 ff absorbs d mode negedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDCE_1 ff absorbs d mode negedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDPE_1 ff absorbs d mode negedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDPE_1 ff absorbs d mode negedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
   bel LDCE latch port clk=G d=D q=Q en=GE rst=CLR param INIT=1'b0 outputs Q
   bel LDPE latch port clk=G d=D q=Q en=GE rst=PRE param INIT=1'b1 outputs Q
   bel SRLC32E srl32 port d=D clk=CLK ce=CE a=A q=Q q31=Q31 param INIT=32'h00000000 outputs Q,Q31
@@ -781,26 +787,26 @@ device xc7a35t-ftg256
   bel CARRY4 carry width 4 port ci=CI cyinit=CYINIT p=S di=DI s=O co=CO
   bel MUXF7 mux7 port i0=I0 i1=I1 s=S o=O outputs O
   bel MUXF8 mux8 port i0=I0 i1=I1 s=S o=O outputs O
-  bel FDRE ff count 41600 mode posedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE ff mode posedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE ff mode posedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE ff mode posedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDSE ff mode posedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDSE ff mode posedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDCE ff mode posedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDCE ff mode posedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDPE ff mode posedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
-  bel FDPE ff mode posedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
-  bel FDRE_1 ff mode negedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE_1 ff mode negedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE_1 ff mode negedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE_1 ff mode negedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDSE_1 ff mode negedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDSE_1 ff mode negedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDCE_1 ff mode negedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDCE_1 ff mode negedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDPE_1 ff mode negedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
-  bel FDPE_1 ff mode negedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDRE ff absorbs d count 41600 mode posedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE ff absorbs d mode posedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE ff absorbs d mode posedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE ff absorbs d mode posedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDSE ff absorbs d mode posedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDSE ff absorbs d mode posedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDCE ff absorbs d mode posedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDCE ff absorbs d mode posedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDPE ff absorbs d mode posedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDPE ff absorbs d mode posedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDRE_1 ff absorbs d mode negedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE_1 ff absorbs d mode negedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE_1 ff absorbs d mode negedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE_1 ff absorbs d mode negedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDSE_1 ff absorbs d mode negedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDSE_1 ff absorbs d mode negedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDCE_1 ff absorbs d mode negedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDCE_1 ff absorbs d mode negedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDPE_1 ff absorbs d mode negedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDPE_1 ff absorbs d mode negedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
   bel LDCE latch port clk=G d=D q=Q en=GE rst=CLR param INIT=1'b0 outputs Q
   bel LDPE latch port clk=G d=D q=Q en=GE rst=PRE param INIT=1'b1 outputs Q
   bel SRLC32E srl32 port d=D clk=CLK ce=CE a=A q=Q q31=Q31 param INIT=32'h00000000 outputs Q,Q31
@@ -1175,26 +1181,26 @@ device xc7a100t-ftg256
   bel CARRY4 carry width 4 port ci=CI cyinit=CYINIT p=S di=DI s=O co=CO
   bel MUXF7 mux7 port i0=I0 i1=I1 s=S o=O outputs O
   bel MUXF8 mux8 port i0=I0 i1=I1 s=S o=O outputs O
-  bel FDRE ff count 126800 mode posedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE ff mode posedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE ff mode posedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE ff mode posedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDSE ff mode posedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDSE ff mode posedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDCE ff mode posedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDCE ff mode posedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDPE ff mode posedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
-  bel FDPE ff mode posedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
-  bel FDRE_1 ff mode negedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE_1 ff mode negedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE_1 ff mode negedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE_1 ff mode negedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDSE_1 ff mode negedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDSE_1 ff mode negedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDCE_1 ff mode negedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDCE_1 ff mode negedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDPE_1 ff mode negedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
-  bel FDPE_1 ff mode negedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDRE ff absorbs d count 126800 mode posedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE ff absorbs d mode posedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE ff absorbs d mode posedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE ff absorbs d mode posedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDSE ff absorbs d mode posedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDSE ff absorbs d mode posedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDCE ff absorbs d mode posedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDCE ff absorbs d mode posedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDPE ff absorbs d mode posedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDPE ff absorbs d mode posedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDRE_1 ff absorbs d mode negedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE_1 ff absorbs d mode negedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE_1 ff absorbs d mode negedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE_1 ff absorbs d mode negedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDSE_1 ff absorbs d mode negedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDSE_1 ff absorbs d mode negedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDCE_1 ff absorbs d mode negedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDCE_1 ff absorbs d mode negedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDPE_1 ff absorbs d mode negedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDPE_1 ff absorbs d mode negedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
   bel LDCE latch port clk=G d=D q=Q en=GE rst=CLR param INIT=1'b0 outputs Q
   bel LDPE latch port clk=G d=D q=Q en=GE rst=PRE param INIT=1'b1 outputs Q
   bel SRLC32E srl32 port d=D clk=CLK ce=CE a=A q=Q q31=Q31 param INIT=32'h00000000 outputs Q,Q31
@@ -1581,26 +1587,26 @@ device xc7a100t-fgg484
   bel CARRY4 carry width 4 port ci=CI cyinit=CYINIT p=S di=DI s=O co=CO
   bel MUXF7 mux7 port i0=I0 i1=I1 s=S o=O outputs O
   bel MUXF8 mux8 port i0=I0 i1=I1 s=S o=O outputs O
-  bel FDRE ff count 126800 mode posedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE ff mode posedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE ff mode posedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE ff mode posedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDSE ff mode posedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDSE ff mode posedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDCE ff mode posedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDCE ff mode posedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDPE ff mode posedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
-  bel FDPE ff mode posedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
-  bel FDRE_1 ff mode negedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE_1 ff mode negedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE_1 ff mode negedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE_1 ff mode negedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDSE_1 ff mode negedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDSE_1 ff mode negedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDCE_1 ff mode negedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDCE_1 ff mode negedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDPE_1 ff mode negedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
-  bel FDPE_1 ff mode negedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDRE ff absorbs d count 126800 mode posedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE ff absorbs d mode posedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE ff absorbs d mode posedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE ff absorbs d mode posedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDSE ff absorbs d mode posedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDSE ff absorbs d mode posedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDCE ff absorbs d mode posedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDCE ff absorbs d mode posedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDPE ff absorbs d mode posedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDPE ff absorbs d mode posedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDRE_1 ff absorbs d mode negedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE_1 ff absorbs d mode negedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE_1 ff absorbs d mode negedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE_1 ff absorbs d mode negedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDSE_1 ff absorbs d mode negedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDSE_1 ff absorbs d mode negedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDCE_1 ff absorbs d mode negedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDCE_1 ff absorbs d mode negedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDPE_1 ff absorbs d mode negedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDPE_1 ff absorbs d mode negedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
   bel LDCE latch port clk=G d=D q=Q en=GE rst=CLR param INIT=1'b0 outputs Q
   bel LDPE latch port clk=G d=D q=Q en=GE rst=PRE param INIT=1'b1 outputs Q
   bel SRLC32E srl32 port d=D clk=CLK ce=CE a=A q=Q q31=Q31 param INIT=32'h00000000 outputs Q,Q31
@@ -2105,26 +2111,26 @@ device xc7a200t-fbg484
   bel CARRY4 carry width 4 port ci=CI cyinit=CYINIT p=S di=DI s=O co=CO
   bel MUXF7 mux7 port i0=I0 i1=I1 s=S o=O outputs O
   bel MUXF8 mux8 port i0=I0 i1=I1 s=S o=O outputs O
-  bel FDRE ff count 269200 mode posedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE ff mode posedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE ff mode posedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE ff mode posedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDSE ff mode posedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDSE ff mode posedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDCE ff mode posedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDCE ff mode posedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDPE ff mode posedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
-  bel FDPE ff mode posedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
-  bel FDRE_1 ff mode negedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE_1 ff mode negedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE_1 ff mode negedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDRE_1 ff mode negedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
-  bel FDSE_1 ff mode negedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDSE_1 ff mode negedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
-  bel FDCE_1 ff mode negedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDCE_1 ff mode negedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
-  bel FDPE_1 ff mode negedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
-  bel FDPE_1 ff mode negedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDRE ff absorbs d count 269200 mode posedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE ff absorbs d mode posedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE ff absorbs d mode posedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE ff absorbs d mode posedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDSE ff absorbs d mode posedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDSE ff absorbs d mode posedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDCE ff absorbs d mode posedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDCE ff absorbs d mode posedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDPE ff absorbs d mode posedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDPE ff absorbs d mode posedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDRE_1 ff absorbs d mode negedge port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE_1 ff absorbs d mode negedge,enable port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE_1 ff absorbs d mode negedge,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDRE_1 ff absorbs d mode negedge,enable,sync_reset port clk=C d=D q=Q en=CE rst=R param INIT=1'b0
+  bel FDSE_1 ff absorbs d mode negedge,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDSE_1 ff absorbs d mode negedge,enable,sync_set port clk=C d=D q=Q en=CE rst=S param INIT=1'b1
+  bel FDCE_1 ff absorbs d mode negedge,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDCE_1 ff absorbs d mode negedge,enable,async_reset port clk=C d=D q=Q en=CE rst=CLR param INIT=1'b0
+  bel FDPE_1 ff absorbs d mode negedge,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
+  bel FDPE_1 ff absorbs d mode negedge,enable,async_set port clk=C d=D q=Q en=CE rst=PRE param INIT=1'b1
   bel LDCE latch port clk=G d=D q=Q en=GE rst=CLR param INIT=1'b0 outputs Q
   bel LDPE latch port clk=G d=D q=Q en=GE rst=PRE param INIT=1'b1 outputs Q
   bel SRLC32E srl32 port d=D clk=CLK ce=CE a=A q=Q q31=Q31 param INIT=32'h00000000 outputs Q,Q31

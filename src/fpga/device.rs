@@ -4414,9 +4414,10 @@ end
         assert_eq!(io.name, "TRELLIS_IO");
         assert!(io.absorbs_constant("dout"), "{:?}", io.absorbs);
         // The 7 series' clause is on its clock buffers' and IO registers'
-        // control pins, a FIFO's inputs and a distributed RAM's addresses and
-        // data, and on nothing else: each one's backend pass (`xray::bufg`,
-        // `xray::iologic`, `xray::cmt`, `xray::bram`, `xray::lutram`) gives a
+        // control pins, a FIFO's inputs, a distributed RAM's addresses and
+        // data and a flip-flop's data, and on nothing else: each one's backend
+        // pass (`xray::bufg`, `xray::iologic`, `xray::cmt`, `xray::bram`,
+        // `xray::lutram`, `xray::ffdata`) gives a
         // constant there by the pin's inverter or a tie instead of a lookup
         // table.
         for name in ["xc7a35t-cpg236", "xc7a35t-ftg256", "xc7a100t-ftg256"] {
@@ -4439,10 +4440,21 @@ end
                 lutrams += 1;
             }
             assert!(lutrams >= 19, "{name}: {lutrams} distributed RAM shapes");
+            // A flip-flop's data, on every one of its twenty lines, which
+            // `xray::ffdata` ties on the slice's bypass input; and nothing else
+            // of it, its enable and reset being the slice's own muxes'.
+            let mut flip_flops = 0;
+            for bel in device.bels.iter().filter(|b| b.role == BelRole::Ff) {
+                assert_eq!(bel.absorbs, ["d"], "{name}: `{}`", bel.name);
+                flip_flops += 1;
+            }
+            assert_eq!(flip_flops, 20, "{name}: flip-flop lines");
             let absorbing: Vec<(&str, Vec<&str>)> = device
                 .bels
                 .iter()
-                .filter(|b| !b.absorbs.is_empty() && b.role != BelRole::LutRam)
+                .filter(|b| {
+                    !b.absorbs.is_empty() && !matches!(b.role, BelRole::LutRam | BelRole::Ff)
+                })
                 .map(|b| {
                     (
                         b.name.as_str(),

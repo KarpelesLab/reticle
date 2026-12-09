@@ -4874,6 +4874,9 @@ fn write_xc7_bitstream(
     // drives from here on, so that the placer keeps the input for it, and is
     // tied after routing. See `xray::tie_bypass_generates`.
     reticle::fpga::xray::tie_bypass_generates(design, top, &mut netlist);
+    // And so is a flip-flop's constant data, tied on the same input: see
+    // `xray::ffdata`.
+    reticle::fpga::xray::tie_flip_flop_data(&mut netlist);
     let mut options = place_options(args)?;
     // This fabric's anneal effort, unless the command line names one:
     // see `xray::PLACE_EFFORT`.
@@ -5206,8 +5209,9 @@ fn write_xc7_bitstream(
                 &mut closed,
             );
         }
-        // And the wires a carry generate's tie on its bypass input will hold:
-        // see `XrayFabric::bypass_tie_wires`. Nothing without one.
+        // And the wires a carry generate's or a flip-flop's constant data's tie
+        // on its bypass input will hold: see `XrayFabric::bypass_tie_wires`.
+        // Nothing without one.
         fabric.bypass_tie_wires(&graph, &netlist, &placement).close(
             graph.nodes.len(),
             &mut node_base,

@@ -1483,6 +1483,10 @@ pub struct BlockRamReport {
     /// (`xray::lutram::wants`), and left at the interconnect's `VCC_WIRE`
     /// default for a one; counted apart from the block RAMs' and the DSPs'.
     pub lutram_ties: (usize, usize),
+    /// Flip-flops whose data is a constant, tied on their lane's bypass input
+    /// (`xray::ffdata`): to zero over a ground fan, and left at the input's
+    /// `VCC_WIRE` default for a one.
+    pub flip_flop_ties: (usize, usize),
 }
 
 impl BlockRamReport {
@@ -1495,6 +1499,13 @@ impl BlockRamReport {
                 "note: {} carry generate(s) tied to zero on their lane's bypass input, {} left \
                  at its VCC default\n",
                 self.bypass_zeros, self.bypass_ones
+            );
+        }
+        if self.flip_flop_ties != (0, 0) {
+            out += &format!(
+                "note: {} flip-flop data input(s) tied to zero on their lane's bypass input, {} \
+                 left at its VCC default\n",
+                self.flip_flop_ties.0, self.flip_flop_ties.1
             );
         }
         if self.lutram_ties != (0, 0) {
@@ -2952,7 +2963,8 @@ impl XrayFabric {
     }
 
     /// The wires the ties of the carry generates left on a bypass input
-    /// ([`super::tie_bypass_generates`]) will hold, for the router to keep
+    /// ([`super::tie_bypass_generates`]), and of the flip-flops whose data is
+    /// a constant ([`super::tie_flip_flop_data`]), will hold, for the router to keep
     /// clear: the bypass input and every wire behind it with no switch
     /// between, `<L>X`, `BYP<n>` and `BYP_ALT<n>`, outright (`held`), and for a
     /// zero the ground fan that reaches `BYP_ALT<n>` (`fans`), as a block RAM's
@@ -2973,7 +2985,7 @@ impl XrayFabric {
         let mut held: Vec<NodeId> = Vec::new();
         let mut fans: Vec<NodeId> = Vec::new();
         let mut seen: HashSet<NodeId> = HashSet::new();
-        for (bypass, value) in bypass_ties(graph, netlist, placement) {
+        for (bypass, value, _) in bypass_ties(graph, netlist, placement) {
             for behind in fixed_chain(graph, bypass) {
                 if seen.insert(behind) {
                     held.push(behind);
@@ -3231,18 +3243,32 @@ impl XrayFabric {
         // a zero is `GND_WIRE -> GFAN<k> -> BYP_ALT<n>`, and the rest of the
         // way to `<L>X` has no switch; a one is the input left undriven. See
         // `bypass_tie_wires`, which kept those wires clear of the routes.
-        for (bypass, value) in bypass_ties(graph, netlist, placement) {
+        // A flip-flop's constant data is the same tie, and its data mux set to
+        // the bypass input: see `xray::ffdata`.
+        for (bypass, value, mux) in bypass_ties(graph, netlist, placement) {
             let vcc = &self.block_ram.vcc_defaults;
+            let what = if mux.is_some() {
+                "a flip-flop's data"
+            } else {
+                "a carry generate"
+            };
             tie(&self.arch, graph, vcc, &used, &mut ties, bypass, value).map_err(|message| {
                 BlockRamError {
                     instance: graph.wire(bypass).full_name(),
-                    message: format!("tying a carry generate to {value:?}: {message}"),
+                    message: format!("tying {what} to {value:?}: {message}"),
                 }
             })?;
-            if value == Bit::One {
-                report.bypass_ones += 1;
-            } else {
-                report.bypass_zeros += 1;
+            let count = match (mux, value) {
+                (Some(_), Bit::One) => &mut report.flip_flop_ties.1,
+                (Some(_), _) => &mut report.flip_flop_ties.0,
+                (None, Bit::One) => &mut report.bypass_ones,
+                (None, _) => &mut report.bypass_zeros,
+            };
+            *count += 1;
+            if let Some(mux) = mux
+                && !ties.pips.contains(&mux)
+            {
+                ties.pips.push(mux);
             }
         }
 
@@ -3263,34 +3289,49 @@ impl XrayFabric {
 /// Each `CARRY4` generate tied on its lane's bypass input
 /// ([`super::bypass_tie`]), as the bypass input's node and the constant: the
 /// generate pin's one source with no bit of its own, `<L>X`, which `<L>CY0`
-/// clear selects.
+/// clear selects. And each flip-flop whose data is tied there
+/// ([`super::flip_flop_tie`]), with the pip of its data mux that selects the
+/// bypass input (`<L>FFMUX.<L>X`, `<L>5FFMUX.IN_B`), whose bits the tie sets
+/// too.
 fn bypass_ties(
     graph: &RoutingGraph,
     netlist: &Netlist,
     placement: &Placement,
-) -> Vec<(NodeId, Bit)> {
+) -> Vec<(NodeId, Bit, Option<PipId>)> {
     let mut out = Vec::new();
     for (index, instance) in netlist.instances.iter().enumerate() {
-        if instance.primitive != "CARRY4" {
+        let carry = instance.primitive == "CARRY4";
+        if !carry && instance.kind != "ff" {
             continue;
         }
         let Some(site) = placement.site_of(index) else {
             continue;
         };
         for pin in &instance.pins {
-            let Some(value) = super::bypass_tie(netlist, *pin) else {
+            let value = if carry {
+                super::bypass_tie(netlist, *pin)
+            } else {
+                super::flip_flop_tie(netlist, *pin)
+            };
+            let Some(value) = value else {
                 continue;
             };
-            let Some(generate) = graph.sites[site].pin(&netlist.pins[*pin].role) else {
+            let Some(sink) = graph.sites[site].pin(&netlist.pins[*pin].role) else {
                 continue;
             };
+            if !carry {
+                if let Some((mux, bypass)) = super::ffdata::bypass_of(graph, sink) {
+                    out.push((bypass, value, Some(mux)));
+                }
+                continue;
+            }
             if let Some(bypass) = graph
-                .incoming(generate)
+                .incoming(sink)
                 .iter()
                 .find(|pip| graph.pip_bits(**pip).is_empty())
                 .map(|pip| graph.pip(*pip).from)
             {
-                out.push((bypass, value));
+                out.push((bypass, value, None));
             }
         }
     }
