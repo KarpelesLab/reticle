@@ -197,13 +197,20 @@ module h264_intra #(
     // -----------------------------------------------------------------
     reg [127:0] colb;          // luma: the row above / bottom of last block, per column
     reg [63:0]  ar;            // luma p[16..23, -1], from the macroblock above-right
-    reg [127:0] rowr;          // luma: the column left / right of last block, per row
-    reg [127:0] rowr_n;        // this macroblock's right column, for the next one
+    // luma: the column left / right of last block, per row. Each row's
+    // right sample is written over its left neighbour's as the row's
+    // last word is made, which no later word of the macroblock reads
+    // (8-128 Intra_16x16 horizontal reads its own row, a cycle before;
+    // the planes and the DCs were set up before the walk), so that at
+    // the end it is the next macroblock's left column. Until 10 December
+    // 2026 that column went into `rowr*_n` and was copied over at the
+    // end, 256 flip-flops and a second source for every `rowr*` bit.
+    reg [127:0] rowr;
     reg [127:0] cg;            // block corners: byte 4 by + bx is p[4 bx - 1, 4 by - 1]
     reg [7:0]   dl, dcb, dcr;  // p[-1, -1] of each component
     reg [7:0]   nd_l, nd_cb, nd_cr;   // ... of the next macroblock
     reg [63:0]  colb_cb, colb_cr;
-    reg [63:0]  rowr_cb, rowr_cr, rowr_cb_n, rowr_cr_n;
+    reg [63:0]  rowr_cb, rowr_cr;
 
     // A byte of a vector by a variable index, as a multiplexer: a
     // part-select at a computed offset (`v[8 * i +: 8]`) is built by this
@@ -785,6 +792,11 @@ module h264_intra #(
     // -----------------------------------------------------------------
     wire [9:0] mbx10 = {3'd0, mb_x};
 
+    wire        colb_ld = (state == ST_LOAD) && (ld >= 4'd1) && (ld <= 4'd4);
+    wire        colb_we = colb_ld || (s2_v && s2_p == 2'd0 && s2_i4 && s2_r == 2'd3);
+    wire [1:0]  colb_wk = colb_ld ? (ld[1:0] - 2'd1) : s2_bx;
+    wire [31:0] colb_wd = colb_ld ? lb_q : rec_w;
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state <= ST_IDLE;
@@ -802,10 +814,10 @@ module h264_intra #(
             q_b <= 16'sd0; q_b3 <= 16'sd0; q_c <= 16'sd0; pacc <= 16'sd0; prow <= 16'sd0;
             s2_v <= 1'b0; s2_p <= 2'd0; s2_i4 <= 1'b0; s2_r <= 2'd0; s2_ya <= 4'd0;
             s2_wa <= 2'd0; s2_bx <= 2'd0; s2_by <= 2'd0; s2_pred <= 32'd0; s2_res <= 40'd0;
-            colb <= 128'd0; ar <= 64'd0; rowr <= 128'd0; rowr_n <= 128'd0; cg <= 128'd0;
+            colb <= 128'd0; ar <= 64'd0; rowr <= 128'd0; cg <= 128'd0;
             dl <= 8'd0; dcb <= 8'd0; dcr <= 8'd0; nd_l <= 8'd0; nd_cb <= 8'd0; nd_cr <= 8'd0;
             colb_cb <= 64'd0; colb_cr <= 64'd0;
-            rowr_cb <= 64'd0; rowr_cr <= 64'd0; rowr_cb_n <= 64'd0; rowr_cr_n <= 64'd0;
+            rowr_cb <= 64'd0; rowr_cr <= 64'd0;
             dc4_q <= 8'd0;
             bx_q <= 2'd0; by_q <= 2'd0;
             dc16 <= 8'd0; dcc_cb <= 32'd0; dcc_cr <= 32'd0;
@@ -849,17 +861,12 @@ module h264_intra #(
                     end
                     // Every index constant: see byte16.
                     for (bk = 0; bk < 16; bk = bk + 1) begin
-                        if (s2_wa == 2'd3 && s2_ya == bk)
-                            rowr_n[8 * bk +: 8] <= rec_w[31:24];
-                        if (s2_i4 && s2_ya == bk)
+                        if ((s2_i4 || s2_wa == 2'd3) && s2_ya == bk)
                             rowr[8 * bk +: 8] <= rec_w[31:24];
                         if (s2_i4 && s2_r == 2'd3 && s2_bx != 2'd3 && s2_by != 2'd3 &&
                             {s2_by + 2'd1, s2_bx + 2'd1} == bk)
                             cg[8 * bk +: 8] <= rec_w[31:24];
                     end
-                    for (bk = 0; bk < 4; bk = bk + 1)
-                        if (s2_i4 && s2_r == 2'd3 && s2_bx == bk)
-                            colb[32 * bk +: 32] <= rec_w;
                 end else begin
                     if (s2_ya[2:0] == 3'd7) begin
                         lb_we <= 1'b1;
@@ -869,12 +876,20 @@ module h264_intra #(
                     end
                     for (bk = 0; bk < 8; bk = bk + 1) begin
                         if (s2_wa[0] && s2_ya[2:0] == bk) begin
-                            if (s2_p == 2'd1) rowr_cb_n[8 * bk +: 8] <= rec_w[31:24];
-                            else              rowr_cr_n[8 * bk +: 8] <= rec_w[31:24];
+                            if (s2_p == 2'd1) rowr_cb[8 * bk +: 8] <= rec_w[31:24];
+                            else              rowr_cr[8 * bk +: 8] <= rec_w[31:24];
                         end
                     end
                 end
             end
+
+            // `colb`'s words: the row above's four as the line buffer
+            // gives them, or an Intra_4x4 block's bottom row. One
+            // choice of the word written, shared by the four (it was a
+            // choice per bit, of a word each).
+            if (colb_we)
+                for (bk = 0; bk < 4; bk = bk + 1)
+                    if (colb_wk == bk) colb[32 * bk +: 32] <= colb_wd;
 
             // ---- the gather: a lane a cycle into the line ----
             gq_v   <= gather;
@@ -1010,19 +1025,15 @@ module h264_intra #(
                     case (ld)
                         4'd0: lb_ra <= {mbx10[7:0], 2'd1};
                         4'd1: begin
-                            colb[31:0] <= lb_q;
                             lb_ra <= {mbx10[7:0], 2'd2};
                         end
                         4'd2: begin
-                            colb[63:32] <= lb_q;
                             lb_ra <= {mbx10[7:0], 2'd3};
                         end
                         4'd3: begin
-                            colb[95:64] <= lb_q;
                             lb_ra <= {mbx10[7:0] + 8'd1, 2'd0};
                         end
                         4'd4: begin
-                            colb[127:96] <= lb_q;
                             dl   <= nd_l;
                             nd_l <= lb_q[31:24];
                             lb_ra <= {mbx10[7:0] + 8'd1, 2'd1};
@@ -1117,13 +1128,10 @@ module h264_intra #(
 
                 ST_FLUSH: begin
                     // The last word is in S1 on the first cycle here, in
-                    // S2 on the second, and its right sample in rowr*_n
+                    // S2 on the second, and its right sample in rowr_cr
                     // after that.
                     fl <= fl + 2'd1;
                     if (fl == 2'd2) begin
-                        rowr    <= rowr_n;
-                        rowr_cb <= rowr_cb_n;
-                        rowr_cr <= rowr_cr_n;
                         state   <= ST_IDLE;
                         done    <= 1'b1;
                     end
