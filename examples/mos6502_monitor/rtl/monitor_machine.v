@@ -140,7 +140,11 @@ module monitor_machine #(
         .nmi        (1'b0),
         .dbg_pc     (),
         .dbg_retire (),
-        .dbg_trap   ()
+        .dbg_trap   (),
+        // Save-state unused here: hold the restore path off.
+        .ss_o       (),
+        .ss_i       (143'd0),
+        .ss_we      (1'b0)
     );
 
     // -----------------------------------------------------------------
