@@ -1,6 +1,7 @@
 //! `ip/video/dct8_common`: the inverse DCT, the inverse quantiser, the
 //! bitstream window and the row writer that `jpeg_dec` and `mpeg2_dec`
-//! share.
+//! share, and the reduced transforms and the short-row writer `jpeg_dec`
+//! decodes to a fraction of the size with.
 //!
 //! | Test | What it proves |
 //! |------|----------------|
@@ -11,6 +12,10 @@
 //! | `coef_iq_is_the_reconstruction_formula` | H.262 7.4.1–7.4.4 and T.81's dequantisation against a transcription of 7.4.5, every scan position both scans, matrices written in zig-zag order, and the parity of the sum |
 //! | `bitwin_gives_back_the_bits_it_was_given` | random consumption from 1 to 32 bits against the bit string |
 //! | `blk_wr_puts_each_row_where_frame_addr_says` | rows at random places and slots read back through the layout as `tests/ip_h264_dec.rs` writes it |
+//! | `idct_red_model_is_within_1_of_the_real_reduced_transform` | the model of `idct_red` against the reduced transform its README defines, over the random-block test's blocks at 1/2, 1/4 and 1/8; no simulation |
+//! | `idct_red_is_its_model` | `idct_red` against its model bit for bit, blocks of all three sizes interleaved, every coefficient written (those to drop too), input and output stalled |
+//! | `idct_red_cycles_a_block` | 33 cycles a 4x4 block, counted; the 2x2 and 1x1 figures printed |
+//! | `row_wr_puts_each_row_where_frame_addr_says` | rows of 8, 4, 2 and 1 samples read back through the layout, a lone sample's neighbour kept |
 //! | `fault_*` | that the comparisons fail when the RTL is wrong, and which comparison sees what |
 
 #![cfg(all(feature = "verilog", feature = "sim"))]
@@ -27,7 +32,7 @@ mod dct8;
 
 use dct8::{
     Drive, Ieee1180Rand, Layout, Memory, Patch, Rng, STALLING, STEADY, Sim, design, idct_model,
-    idct_real, idct_reference, round_away,
+    idct_real, idct_reduced_model, idct_reduced_reference, idct_reference, round_away,
 };
 
 const PKG: [&str; 1] = ["ip/video/dct8_common"];
@@ -789,6 +794,385 @@ fn blk_wr_puts_each_row_where_frame_addr_says() {
     }
     println!(
         "{sent} rows, {} samples where the layout says, {cycles} cycles",
+        want.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// idct_red: the reduced transforms
+// ---------------------------------------------------------------------------
+
+/// The real-number reduced transform against the model of `idct_red`,
+/// on the random-block test's 60 000 blocks at each of 1/2, 1/4 and 1/8
+/// (only the lowest N x N of each block counts), and the extremes of a
+/// DC alone. No simulation.
+///
+/// Would catch: the 4x4 model not computing the transform the README
+/// defines (its constants, its two roundings), and a 2x2 or 1x1 off by a
+/// rounding. Would not catch: a definition that is itself a poor choice;
+/// the JPEG test's comparison with libjpeg says how it compares.
+#[test]
+fn idct_red_model_is_within_1_of_the_real_reduced_transform() {
+    for sc in 1..=3u32 {
+        let mut peak = 0;
+        let (mut differ, mut n) = (0usize, 0usize);
+        for (l, h, sign) in CONDITIONS {
+            for b in condition_blocks(l, h, sign, 10_000) {
+                let m = idct_reduced_model(&b, sc);
+                let r = idct_reduced_reference(&b, sc);
+                for (a, c) in m.iter().zip(&r) {
+                    peak = peak.max((a - c).abs());
+                    differ += usize::from(a != c);
+                    n += 1;
+                }
+            }
+        }
+        for dc in -2048..=2047 {
+            let mut b = [0i32; 64];
+            b[0] = dc;
+            let m = idct_reduced_model(&b, sc);
+            let r = idct_reduced_reference(&b, sc);
+            assert!(m.iter().all(|v| *v == m[0]), "a DC alone is not flat");
+            for (a, c) in m.iter().zip(&r) {
+                peak = peak.max((a - c).abs());
+            }
+        }
+        println!(
+            "1/{}: the model within {peak} of the real reduced transform \
+             ({differ} of {n} samples differ)",
+            1 << sc
+        );
+        assert!(peak <= 1, "1/{}: {peak}", 1 << sc);
+    }
+}
+
+/// A block for `idct_red`: its 64 coefficients (those outside the lowest
+/// N x N are written too, and must be dropped) and its scale, 1 to 3.
+#[derive(Clone)]
+struct RedJob {
+    coef: [i32; 64],
+    sc: u32,
+}
+
+/// Runs `jobs` through `idct_red`, every non-zero coefficient of each
+/// block written in a random order, and collects each block's N x N
+/// samples. Also returns the cycles taken.
+fn run_idct_red(
+    design: &'static reticle::ir::Design,
+    jobs: &[RedJob],
+    drive: Drive,
+) -> (Vec<Vec<i32>>, u64) {
+    let mut sim = Sim::new(design);
+    let mut rng = Rng(drive.seed | 1);
+    for (n, w) in [
+        ("c_we", 1),
+        ("c_addr", 6),
+        ("c_data", 12),
+        ("c_done", 1),
+        ("c_sc", 2),
+        ("c_tag", 8),
+        ("o_ready", 1),
+    ] {
+        sim.set(n, w, 0);
+    }
+    sim.set("rst_n", 1, 0);
+    sim.step();
+    sim.set("rst_n", 1, 1);
+    let side = |j: &RedJob| 8usize >> j.sc;
+    let mut outs: Vec<Vec<i32>> = jobs.iter().map(|j| vec![0; side(j) * side(j)]).collect();
+    let mut rows_seen = vec![0usize; jobs.len()];
+    let total: usize = jobs.iter().map(side).sum();
+    let mut next_job = 0usize;
+    let mut writes: Vec<(usize, i32)> = Vec::new();
+    let mut loading = false;
+    let mut done_rows = 0usize;
+    let mut cycles = 0u64;
+    while done_rows < total {
+        cycles += 1;
+        assert!(cycles < 200 * (jobs.len() as u64 + 10), "idct_red stopped");
+        if !loading && next_job < jobs.len() {
+            let mut w: Vec<(usize, i32)> = jobs[next_job]
+                .coef
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| **c != 0)
+                .map(|(i, c)| (i, *c))
+                .collect();
+            for i in (1..w.len()).rev() {
+                let j = rng.below(i as u64 + 1) as usize;
+                w.swap(i, j);
+            }
+            writes = w;
+            loading = true;
+        }
+        let c_ready = sim.get("c_ready") != 0;
+        let mut we = false;
+        let mut done = false;
+        if loading && c_ready && !rng.chance(drive.stall) {
+            if let Some((a, c)) = writes.pop() {
+                we = true;
+                sim.set("c_addr", 6, a as u64);
+                sim.set("c_data", 12, (c as u64) & 0xFFF);
+                done = writes.is_empty() && rng.chance(50);
+            } else {
+                done = true;
+            }
+        }
+        sim.set("c_we", 1, u64::from(we));
+        sim.set("c_done", 1, u64::from(done));
+        let j = &jobs[next_job.min(jobs.len() - 1)];
+        sim.set("c_sc", 2, u64::from(j.sc));
+        sim.set("c_tag", 8, (next_job & 0xFF) as u64);
+        if done {
+            loading = false;
+            next_job += 1;
+        }
+        let ready = !rng.chance(drive.stall);
+        sim.set("o_ready", 1, u64::from(ready));
+        if ready && sim.get("o_valid") != 0 {
+            let row = sim.get("o_row") as usize;
+            let tag = sim.get("o_tag") as usize;
+            let last = sim.get("o_last") != 0;
+            let data = sim.get_wide("o_data");
+            let k = (0..jobs.len())
+                .find(|&k| (k & 0xFF) == tag && rows_seen[k] < side(&jobs[k]))
+                .expect("a row for a block that was not sent");
+            let n = side(&jobs[k]);
+            assert_eq!(rows_seen[k], row, "block {k}: rows out of order");
+            assert_eq!(last, row + 1 == n, "block {k}: o_last at row {row}");
+            for x in 0..4 {
+                let v = ((data >> (9 * x)) & 0x1FF) as i32;
+                if x < n {
+                    outs[k][row * n + x] = if v >= 256 { v - 512 } else { v };
+                } else {
+                    assert_eq!(v, 0, "block {k}: lane {x} above N = {n} is not zero");
+                }
+            }
+            rows_seen[k] += 1;
+            done_rows += 1;
+        }
+        sim.step();
+    }
+    (outs, cycles)
+}
+
+/// The blocks `idct_red_is_its_model` runs: random-test blocks of each
+/// condition (all 64 coefficients, most of them to be dropped), sparse
+/// blocks with extremes anywhere, and a DC alone at both ends, each at a
+/// random scale, so blocks of different sizes follow each other.
+fn red_jobs(per_condition: usize) -> Vec<RedJob> {
+    let mut rng = Rng(41);
+    let mut jobs = Vec::new();
+    for (l, h, sign) in CONDITIONS {
+        for b in condition_blocks(l, h, sign, per_condition) {
+            jobs.push(RedJob {
+                coef: b,
+                sc: 1 + rng.below(3) as u32,
+            });
+        }
+    }
+    for _ in 0..600 {
+        let mut c = [0i32; 64];
+        for _ in 0..rng.below(8) {
+            let v = match rng.below(4) {
+                0 => 2047,
+                1 => -2048,
+                _ => (rng.below(4095) as i32) - 2047,
+            };
+            // Half of them inside the lowest 4 x 4.
+            let at = if rng.chance(50) {
+                (8 * rng.below(4) + rng.below(4)) as usize
+            } else {
+                rng.below(64) as usize
+            };
+            c[at] = v;
+        }
+        jobs.push(RedJob {
+            coef: c,
+            sc: 1 + rng.below(3) as u32,
+        });
+    }
+    for dc in [-2048, 2047, -4, -5, 3, 4] {
+        for sc in 1..=3 {
+            let mut c = [0i32; 64];
+            c[0] = dc;
+            jobs.push(RedJob { coef: c, sc });
+        }
+    }
+    jobs
+}
+
+fn red_design(patches: &[Patch<'_>]) -> &'static reticle::ir::Design {
+    design(&PKG, "idct_red", patches, &[])
+}
+
+/// `idct_red` against its model, bit for bit: 300 random-test blocks of
+/// each condition and 600 sparse ones at random scales, extremes and
+/// the rounding's edges of a DC alone at every scale, every non-zero
+/// coefficient written (the high ones must be dropped) in a random
+/// order, the input and the output held back three cycles in ten.
+///
+/// Would catch: a constant, a rounding, a sign, the transpose register
+/// read too early, a coefficient outside the lowest N x N kept, the mask
+/// that makes unwritten words zero, a 2x2 or 1x1 row overtaking an
+/// unfinished 4x4 block, `o_last` or the unused lanes wrong. Would not
+/// catch: a mistake the RTL and the model share, which
+/// `idct_red_model_is_within_1_of_the_real_reduced_transform` is for.
+#[test]
+fn idct_red_is_its_model() {
+    let jobs = red_jobs(300);
+    let (outs, cycles) = run_idct_red(red_design(&[]), &jobs, STALLING);
+    for (k, (o, j)) in outs.iter().zip(&jobs).enumerate() {
+        let want = idct_reduced_model(&j.coef, j.sc);
+        assert_eq!(*o, want, "block {k} at 1/{}", 1 << j.sc);
+    }
+    println!(
+        "{} blocks equal to the model, {cycles} cycles with stalls",
+        jobs.len()
+    );
+}
+
+/// Cycles a block at each scale, 200 blocks each, the input loaded ahead
+/// and the output never held back: 33 at 1/2 (asserted, as a count); at
+/// 1/4 and 1/8 the harness's own loading binds (a write and `c_done` a
+/// cycle each), and the figures are printed.
+#[test]
+fn idct_red_cycles_a_block() {
+    let mut rng = Rng(5);
+    for sc in 1..=3u32 {
+        let jobs: Vec<RedJob> = (0..200)
+            .map(|_| {
+                let mut c = [0i32; 64];
+                c[0] = (rng.below(2000) as i32) - 1000;
+                RedJob { coef: c, sc }
+            })
+            .collect();
+        let (_, cycles) = run_idct_red(red_design(&[]), &jobs, Drive { stall: 0, ..STEADY });
+        println!(
+            "1/{}: {cycles} cycles for 200 blocks: {:.1} a block",
+            1 << sc,
+            cycles as f64 / 200.0
+        );
+        if sc == 1 {
+            assert!(cycles <= 200 * 33 + 40, "{cycles} cycles for 200 blocks");
+        }
+    }
+}
+
+/// `row_wr`: rows of 8, 4, 2 and 1 samples at random places and slots,
+/// widths at random, each read back through the layout, and the other
+/// sample of a word written alone kept.
+///
+/// Would catch: a row's words in the wrong place or order, a burst of the
+/// wrong length, a lone sample in the wrong byte or written over its
+/// neighbour (the memory merges by `wr_be`, and most neighbours have been
+/// written before), a beat lost, `idle` early. Would not catch: anything
+/// about `frame_addr` that the test's own copy of the layout shares.
+#[test]
+fn row_wr_puts_each_row_where_frame_addr_says() {
+    let layout = Layout { tw: 4, th: 4 };
+    let tw = layout.tw.to_string();
+    let th = layout.th.to_string();
+    let d = design(&PKG, "row_wr", &[], &[("TW", &tw), ("TH", &th)]);
+    let mut sim = Sim::new(d);
+    let mut rng = Rng(23);
+    for (n, w) in [
+        ("r_valid", 1),
+        ("r_slot", 4),
+        ("r_plane", 2),
+        ("r_x", 11),
+        ("r_y", 11),
+        ("r_w", 2),
+        ("cmd_ready", 1),
+        ("wr_ready", 1),
+    ] {
+        sim.set(n, w, 0);
+    }
+    sim.set("r_data", 64, 0);
+    sim.set("rst_n", 1, 0);
+    sim.step();
+    sim.set("rst_n", 1, 1);
+    let mut mem = Memory {
+        byte_writes: true,
+        ..Memory::default()
+    };
+    let mut want: std::collections::HashMap<(u32, usize, u32, u32), u8> = Default::default();
+    let mut sent = [0u32; 4];
+    let mut row = None;
+    let mut cycles = 0u64;
+    while sent.iter().sum::<u32>() < 4000 || mem.writing.is_some() || sim.get("idle") == 0 {
+        cycles += 1;
+        assert!(cycles < 200_000, "row_wr stopped");
+        if row.is_none() && sent.iter().sum::<u32>() < 4000 {
+            // A small area, so that words are written again and again.
+            let slot = rng.below(2) as u32;
+            let plane = rng.below(3) as usize;
+            let rw = rng.below(4) as u32;
+            let n = 8 >> rw;
+            let x = n * rng.below(u64::from(64 / n)) as u32;
+            let y = rng.below(16) as u32;
+            let data: Vec<u8> = (0..8).map(|_| rng.next() as u8).collect();
+            row = Some((slot, plane, x, y, rw, data));
+        }
+        let rv = row.is_some() && rng.chance(80);
+        sim.set("r_valid", 1, u64::from(rv));
+        if let Some((slot, plane, x, y, rw, data)) = &row {
+            sim.set("r_slot", 4, u64::from(*slot));
+            sim.set("r_plane", 2, *plane as u64);
+            sim.set("r_x", 11, u64::from(*x));
+            sim.set("r_y", 11, u64::from(*y));
+            sim.set("r_w", 2, u64::from(*rw));
+            let v = data
+                .iter()
+                .rev()
+                .fold(0u64, |a, b| (a << 8) | u64::from(*b));
+            sim.set("r_data", 64, v);
+        }
+        let cr = !rng.chance(30);
+        let wr = !rng.chance(30);
+        sim.set("cmd_ready", 1, u64::from(cr));
+        sim.set("wr_ready", 1, u64::from(wr));
+        if sim.get("cmd_valid") != 0 && cr {
+            assert!(mem.writing.is_none(), "a command inside a burst");
+            let len = sim.get("cmd_len") as u32;
+            mem.writing = Some((sim.get("cmd_addr") as u32, len, 0));
+        }
+        if sim.get("wr_valid") != 0 && wr {
+            let (a, len, k) = mem.writing.expect("a beat outside a burst");
+            let be = sim.get("wr_be") & 3;
+            let word = sim.get("wr_data") as u16;
+            let keep = mem.words.get(&(a + k)).copied().unwrap_or(0);
+            let mask: u16 = match be {
+                1 => 0x00FF,
+                2 => 0xFF00,
+                3 => 0xFFFF,
+                _ => panic!("a beat that writes nothing"),
+            };
+            mem.words.insert(a + k, (keep & !mask) | (word & mask));
+            *mem.written.entry(a + k).or_insert(0) |= be as u8;
+            mem.writing = (k != len).then_some((a, len, k + 1));
+        }
+        if sim.get("idle") != 0 {
+            assert!(mem.writing.is_none(), "idle with a beat to go");
+        }
+        if rv && sim.get("r_ready") != 0 {
+            let (slot, plane, x, y, rw, data) = row.take().expect("a row");
+            for (i, b) in data.iter().take(8 >> rw).enumerate() {
+                want.insert((slot, plane, x + i as u32, y), *b);
+            }
+            sent[rw as usize] += 1;
+        }
+        sim.step();
+    }
+    for (&(slot, plane, x, y), &b) in &want {
+        assert_eq!(
+            mem.sample(layout, slot, plane, x, y),
+            Some(b),
+            "slot {slot} plane {plane} ({x}, {y})"
+        );
+    }
+    println!(
+        "rows of 8, 4, 2, 1: {sent:?}; {} samples where the layout says, {cycles} cycles",
         want.len()
     );
 }

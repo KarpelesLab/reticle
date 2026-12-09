@@ -7,11 +7,14 @@
 # F.2.1.4) with the inverse scans of `scan8`; `bitwin` a 32-bit window
 # onto a bitstream; `blk_wr` the writer of eight-sample rows into
 # `sdram_burst`'s tiled frame layout, and `row_add` the prediction
-# added and clamped in front of it. README.md says what is checked.
+# added and clamped in front of it; `idct_red` the reduced 4x4, 2x2 and
+# 1x1 transforms of a decode at 1/2, 1/4 or 1/8 of the size, and
+# `row_wr` the writer of their shorter rows. README.md says what is
+# checked.
 name dct8_common
 version 0.1.0
 license MIT
-description "Shared pieces of the JPEG and MPEG-2 decoders: an 8x8 inverse DCT passing H.262 Annex A and the IEEE 1180 random-block test, inverse quantisation and scans, a bitstream window, and a row writer into the tiled SDRAM frame layout"
+description "Shared pieces of the JPEG and MPEG-2 decoders: an 8x8 inverse DCT passing H.262 Annex A and the IEEE 1180 random-block test, inverse quantisation and scans, a bitstream window, a row writer into the tiled SDRAM frame layout, and reduced 4x4/2x2/1x1 inverse transforms for decoding at 1/2, 1/4 or 1/8 of the size"
 
 top idct8
 target xc7
@@ -24,6 +27,8 @@ source rtl/coef_iq.v
 source rtl/bitwin.v
 source rtl/row_add.v
 source rtl/blk_wr.v
+source rtl/idct_red.v
+source rtl/row_wr.v
 
 param TAGW int 8 1..32
 

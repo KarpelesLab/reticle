@@ -317,6 +317,80 @@ pub fn idct_model_with(coef: &[i32; 64], k: &[[i64; 8]; 8], round1: i64) -> [i32
     out
 }
 
+/// The samples a block of a picture decoded at 1/2^`sc` becomes, `sc` 1
+/// to 3: N = 8 >> sc to a side, `f[y*N + x]`.
+///
+/// What `idct_red` computes, written from its README rather than from its
+/// code: at N = 4 `idct8`'s arithmetic on F[v][u] moved to F[2v][2u] (the
+/// 4-point constants are exactly `idct8`'s K[n][2k]), read at the top
+/// left; at N = 2 the 2x2 Hadamard of the four lowest coefficients,
+/// (sum + 4) >> 3; at N = 1 (F[0][0] + 4) >> 3. Saturated to [-256, 255].
+pub fn idct_reduced_model(coef: &[i32; 64], sc: u32) -> Vec<i32> {
+    idct_reduced_model_with(coef, sc, &idct_constants())
+}
+
+/// `idct_reduced_model` with other constants at N = 4, for a deliberate
+/// fault.
+pub fn idct_reduced_model_with(coef: &[i32; 64], sc: u32, k: &[[i64; 8]; 8]) -> Vec<i32> {
+    let sat = |v: i32| v.clamp(-256, 255);
+    match sc {
+        1 => {
+            let mut moved = [0i32; 64];
+            for v in 0..4 {
+                for u in 0..4 {
+                    moved[16 * v + 2 * u] = coef[8 * v + u];
+                }
+            }
+            let full = idct_model_with(&moved, k, 256);
+            (0..16).map(|i| full[(i / 4) * 8 + i % 4]).collect()
+        }
+        2 => {
+            let (f00, f01, f10, f11) = (coef[0], coef[1], coef[8], coef[9]);
+            let mut out = Vec::with_capacity(4);
+            for y in 0..2 {
+                for x in 0..2 {
+                    let sx = if x == 0 { 1 } else { -1 };
+                    let sy = if y == 0 { 1 } else { -1 };
+                    let s = f00 + sx * f01 + sy * f10 + sx * sy * f11;
+                    out.push(sat((s + 4) >> 3));
+                }
+            }
+            out
+        }
+        3 => vec![sat((coef[0] + 4) >> 3)],
+        _ => panic!("scale {sc} is not a reduced one"),
+    }
+}
+
+/// The real-number reduced transform the README defines, rounded half
+/// away from zero and saturated: the N-point inverse DCT of the lowest
+/// N x N coefficients at the 8-point normalisation,
+/// f(y, x) = 1/4 sum C(u) C(v) F[v][u] cos((2x+1) u pi / 2N) cos((2y+1) v pi / 2N).
+pub fn idct_reduced_reference(coef: &[i32; 64], sc: u32) -> Vec<i32> {
+    let n = 8usize >> sc;
+    let b = |x: usize, u: usize| {
+        let c = if u == 0 {
+            std::f64::consts::FRAC_1_SQRT_2
+        } else {
+            1.0
+        };
+        0.5 * c * ((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI / (2 * n) as f64).cos()
+    };
+    let mut out = Vec::with_capacity(n * n);
+    for y in 0..n {
+        for x in 0..n {
+            let mut s = 0.0f64;
+            for v in 0..n {
+                for u in 0..n {
+                    s += f64::from(coef[v * 8 + u]) * b(y, v) * b(x, u);
+                }
+            }
+            out.push(round_away(s).clamp(-256, 255));
+        }
+    }
+    out
+}
+
 /// The pseudo-random generator of the IEEE 1180 test, as that test is
 /// commonly published (it is not in any text staged with this
 /// repository; the package README says so): a linear congruential
@@ -418,12 +492,26 @@ pub struct Memory {
     pub write_bursts: u64,
     pub read_bursts: u64,
     pub read_words: u64,
+    /// Whether a write may enable one byte of a word (`wr_be` 01 or 10):
+    /// a decoder writing a picture at 1/8 of its size writes one sample at
+    /// a time. Off, a partial write is an error, as it is for a decoder
+    /// that never makes one.
+    pub byte_writes: bool,
+    /// With `byte_writes`, which bytes of each word were written (bit 0
+    /// the low one), so that a sample never written is still found.
+    pub written: HashMap<u32, u8>,
 }
 
 impl Memory {
     /// A sample of `plane` at (x, y) in `slot`, or `None` if never written.
     pub fn sample(&self, layout: Layout, slot: u32, plane: usize, x: u32, y: u32) -> Option<u8> {
-        let w = self.words.get(&layout.word(slot, plane, x, y))?;
+        let addr = layout.word(slot, plane, x, y);
+        let w = self.words.get(&addr)?;
+        if let Some(m) = self.written.get(&addr)
+            && m & (1 << (x % 2)) == 0
+        {
+            return None;
+        }
         Some(if x.is_multiple_of(2) {
             w.to_le_bytes()[0]
         } else {
@@ -569,11 +657,21 @@ pub fn memory_outputs(
         let Some((addr, len, k)) = mem.writing else {
             return Err(format!("cycle {now}: a write beat outside a burst"));
         };
-        if sim.get("wr_be") & 3 != 3 {
-            return Err(format!("cycle {now}: a partial write"));
-        }
+        let be = (sim.get("wr_be") & 3) as u8;
         let word = u16::try_from(sim.get("wr_data") & 0xFFFF).expect("16 bits");
-        mem.words.insert(addr + k, word);
+        if be != 3 && !(mem.byte_writes && be != 0) {
+            return Err(format!("cycle {now}: a partial write (wr_be {be:#04b})"));
+        }
+        let keep = mem.words.get(&(addr + k)).copied().unwrap_or(0);
+        let mask: u16 = match be {
+            1 => 0x00FF,
+            2 => 0xFF00,
+            _ => 0xFFFF,
+        };
+        mem.words.insert(addr + k, (keep & !mask) | (word & mask));
+        if mem.byte_writes {
+            *mem.written.entry(addr + k).or_insert(0) |= be;
+        }
         moved = true;
         mem.writing = (k != len).then_some((addr, len, k + 1));
     }
@@ -587,6 +685,15 @@ pub fn memory_outputs(
 /// Whether `ffmpeg` runs here. A test that needs it prints why it skips.
 pub fn have_ffmpeg() -> bool {
     std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Whether libjpeg's `djpeg` runs here. A test that needs it prints why it
+/// skips.
+pub fn have_djpeg() -> bool {
+    std::process::Command::new("djpeg")
         .arg("-version")
         .output()
         .is_ok_and(|o| o.status.success())
