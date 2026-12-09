@@ -840,8 +840,14 @@ module rv32i_serial #(
                 assign v_rs1[gj * C +: C]   = rf[{1'b0, rs1} * N + gj];
                 assign v_rs2[gj * C +: C]   = rf[{1'b0, rs2} * N + gj];
                 assign v_rd[gj * C +: C]    = rf[{1'b0, r_rd} * N + gj];
-                assign v_mepc[gj * C +: C]  = rf[(64 + SL_MEPC) * N + gj];
-                assign v_mtval[gj * C +: C] = rf[(64 + SL_MTVAL) * N + gj];
+                // With CSR = 0 the store has no CSR slots to read.
+                if (CSR != 0) begin : g_csr
+                    assign v_mepc[gj * C +: C]  = rf[(64 + SL_MEPC) * N + gj];
+                    assign v_mtval[gj * C +: C] = rf[(64 + SL_MTVAL) * N + gj];
+                end else begin : g_nocsr
+                    assign v_mepc[gj * C +: C]  = {C{1'b0}};
+                    assign v_mtval[gj * C +: C] = {C{1'b0}};
+                end
             end
 
             wire uses_rs1 = is_jalr | is_br | is_ld | is_st | is_alu | (is_csr & ~f3[2]);
