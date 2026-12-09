@@ -112,8 +112,8 @@ New with RV64, S mode and Sv39:
                 access itself. A fetch sets A on each page it reads.
         `svade` a leaf PTE with A=0, or with D=0 under a store or AMO,
                 raises the page fault of the access instead.
-      The RTL author picks one and documents it; the corpus is written
-      for `hw` and the generator can write either.
+      The RTL author picks one and documents it; the corpus has programs
+      for each (mostly `hw`) and the generator can write either.
   N11. A non-leaf PTE with D, A or U set, or any PTE with a bit of 63:54
       set (N, PBMT and the reserved bits: neither Svnapot nor Svpbmt is
       implemented), raises a page fault: the manual's step 3, "any bits

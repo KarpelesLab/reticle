@@ -1,0 +1,230 @@
+# rv64imac_model
+
+A clean-room instruction-set model of a Linux-capable RISC-V hart —
+RV64IMAC, Zicsr, Zifencei, Zicntr, M/S/U, trap delegation, Sv39 — and a
+generator of programs for it. It is the oracle the RTL core
+`ip/cpu/rv64imac` is to be held to, retirement by retirement, as
+`ip/cpu/rv32imac` is held to `tools/rv32imac_model.py`.
+
+It was written from the ratified manuals and nothing else: *The RISC-V
+Instruction Set Manual*, Volume I, and Volume II from its `Priv-v1.12`
+sources (both CC-BY-4.0). No other model's or core's source was read —
+not Spike, not Sail, and not the RTL core it is to judge, which was
+being written at the same time by someone else.
+
+This page says what is here, what was checked against what, what each
+check would and would not have caught, and what rests on a reading of
+the manual alone. The model's own header is the authority on the hart,
+the choices and the trace format; it is not repeated here.
+
+## Files
+
+| File | What it is |
+|---|---|
+| `tools/rv64imac_model.py` | the model. Its header lists **every choice the manuals leave open** (C1–C10 carried over from rv32imac, N1–N16 new), defines the **trace format** and the **platform** |
+| `tools/rv64imac_gen.py` | the program generator. Its header gives the memory map, the address space under Sv39 and how the handlers work |
+| `testdata/ip/rv64imac_model/` | the committed corpus: 15 programs (`.hex`) and the model's traces of them (`.trace`), 28 620 records |
+| `tests/rv64imac_model.rs` | keeps all of the below in CI; each test skips cleanly, saying why, when python3, the suite or a compiler is missing |
+| `tests/rv64imac_model/arch.py`, `model_test.h`, `link.ld` | the architecture-test harness, its target header and linker script |
+| `tests/rv64imac_model/compiled_c.py`, `c/` | compiled C on the model, with a start-up file, a linker script and a console header for this platform |
+
+```sh
+python3 tools/rv64imac_model.py trace testdata/ip/rv64imac_model/full_vm_1.hex
+python3 tools/rv64imac_model.py gen --kind vm --seed 7 --ad svade -o /tmp/p.hex
+python3 tools/rv64imac_model.py soak --count 400       # fresh programs must halt
+python3 tools/rv64imac_model.py selftest               # the Sv39 worked cases
+python3 tests/rv64imac_model/arch.py                   # riscv-arch-test 2.7.4
+python3 tests/rv64imac_model/compiled_c.py             # C against the host
+```
+
+## For whoever compares a core with it
+
+- **The A/D policy is an option** (`--ad hw` or `--ad svade`, and an
+  `ad=` field in a program's header). The corpus is mostly `hw`, with
+  one `svade` program; a core that implements one policy runs the
+  programs written for it, and a generator run (`gen --ad`) makes more.
+- **`asid_bits=0`** in every header: `satp.ASID` reads zero (N8). A core
+  that implements ASID bits writes different `satp` values into the
+  trace, and the model takes the field (`Config(asid_bits=...)`).
+- **Memory fields differ from rv32imac's.** There a load showed the whole
+  bus word (`rmask` 0xF). Here `r` and `w` show **the access's own byte
+  lanes** within the 8-byte doubleword, which is what RVFI's
+  `rvfi_mem_rmask` means. The physical address is shown with `@` only
+  when it differs from the virtual one.
+- **Implicit accesses are not in the trace.** A page-table walk and a
+  hardware A/D write are seen only through what they cause, and the
+  programs read every test slot's PTE back after using it so that A
+  and D reach the trace.
+- **No TLB in the model.** Every PTE write in a generated program is
+  followed by SFENCE.VMA before anything can use it, so a core that
+  caches translations must agree; a core that does not invalidate on
+  SFENCE.VMA would be caught by the S-mode PTE rewrites.
+- **The platform** (RAM at 0, devices at 0x1000_0000, `time` from a
+  register the program writes) is defined in the model's header. The
+  bench must provide the same, including the `ARM` register that raises
+  lines when the hart sleeps in WFI.
+- The `async_*` programs are for interrupts raised by the bench at
+  random cycles, as rv32imac's are: outside the handler, the core must
+  retire what the model retires with no interrupt at all.
+
+## How it was checked
+
+Measured on 2026-12-09 with clang 22.1.8 and LLD 20.1.8 (LLVM's
+integrated assembler; `riscv64-elf-gcc` was not installed on the machine
+that day, so **no figure here was measured with GNU as**), the host's
+`cc` (GCC 15.3.0, x86_64), and Python 3.14.7.
+
+### 1. The official architecture tests, against shipped signatures
+
+[`riscv-arch-test`](https://github.com/riscv-non-isa/riscv-arch-test)
+release 2.7.4 (commit `96e3589a`), fetched by `tools/riscv_arch_fetch.sh`
+into the per-user cache and never committed. It is the last release that
+ships `references/*.reference_output`, which its README says were made
+with the Sail model or Spike — so nothing written here had a hand in
+the expected answers. All 116 tests run say
+`SPDX-License-Identifier: BSD-3-Clause` (checked with grep).
+
+| Suite | `-march` | Result | Words equal to the shipped signature | Code-offset words (below) |
+|---|---|---|---|---|
+| `rv64i_m/I` | rv64i | 50 of 50 | 35 716 | 0 |
+| `rv64i_m/M` | rv64im | 13 of 13 | 19 132 | 0 |
+| `rv64i_m/C` | rv64ic | 33 of 33 | 15 715 | 1, in `cebreak` |
+| `rv64i_m/Zifencei` | rv64i | 1 of 1 | 4 | 0 |
+| `rv64i_m/privilege` | rv64i | 19 of 19 | 2 268 | 28, in 10 tests |
+
+116 of 116, 368 233 instructions. `jalr-01`, which the rv32 harness
+cannot assemble with GNU as (`la x0`), assembles with clang and passes.
+
+**The one allowance, and why it is not a loophole.** For every trap the
+suite's handler stores `mepc` minus the address of the label
+`rvtest_prolog_done`, and for a breakpoint `mtval` minus the same label.
+Those are code offsets: they depend on how the assembler expanded every
+`li` and `la` between the label and the trap, and LLVM does not expand a
+64-bit `li` the way GNU as does — the first difference was exactly 40
+bytes of register set-up. So a signature word may differ from the shipped
+one **only** if it is one of those offsets, and then it is checked against
+this binary instead: the instruction at the offset must be one that raises
+the recorded `mcause` (a load for 4, EBREAK for 3, ECALL for 11, ...), and
+a breakpoint's `mtval` must equal its `mepc`. Every other word — `mcause`,
+the vector taken, data-relative `mtval`, every computed result — must be
+the shipped one exactly. 29 words in 11 tests were checked the weaker
+way; the harness prints the count.
+
+**Is the harness alive?** One-line faults planted in a copy of the model,
+one at a time:
+
+| Planted fault | Caught by |
+|---|---|
+| `mepc` of an exception is the next instruction | the code-offset check, in 6 privilege tests |
+| C.LDSP drops offset bits 8:6 | `cldsp-01` |
+| SRAIW and SRAW shift in zeros | `sraiw-01`, `sraw-01` |
+| DIVW / DIVUW by zero give 0 | `divw-01`, `divuw-01` |
+| MULW not sign-extended | `mulw-01` |
+| a misaligned load's `mtval` rounded down | 5 privilege tests |
+| DIV / DIVW of the most negative number by −1 gives 0 | **nothing**: the suite has no such case, in either width |
+
+The last is the same gap the rv32 README records for RV32: signed
+division overflow rests on the model and the reading alone.
+
+**What this layer would catch**: a wrong result of any unprivileged
+instruction the suite exercises, with its generator's operand values;
+misaligned-access and ECALL/EBREAK traps in M mode.
+**What it would not**: anything about S or U mode, delegation,
+interrupts, Sv39, the CSRs themselves, LR/SC and the AMOs (2.7.4 has no
+A tests for RV64).
+
+### 2. Compiled C, against the host
+
+The four C programs of `tests/rv32imac_bench/c/` (crc, sort, divide,
+kernels — read, not changed), compiled at -O2 for RV64IMAC and for
+RV64IM, run on the model, print **exactly what the same sources print
+compiled for the host**: 8 of 8, 450 882 instructions. The expected
+output comes from neither the model nor the suite. This is what a
+compiler really emits for RV64 — `*W` arithmetic, LD/SD, the RV64C forms,
+calls, a stack — and nothing of the privileged architecture.
+
+### 3. Sv39, against hand-worked cases
+
+`selftest`: 25 cases worked by hand from the manual's "Virtual Address
+Translation Process" before the model was run on them — a 4 KiB page, a
+mega- and a gigapage and a misaligned one of each, the high half,
+non-canonical addresses, V=0, W without R, a pointer at level 0, U with
+and without SUM, execution of a U page from S, MXR, a store to a
+read-only page, A and D under both policies, a fault leaving A clear,
+reserved PTE bits, M mode and MPRV. All pass.
+
+**What this is worth**: it checks the code against the reading, so it
+would catch a slip in the translation code (one of the cases did catch a
+mistake — in the test, not the model). It cannot catch a misreading,
+because the same person wrote both.
+
+### 4. The generator: halting, and coverage
+
+`soak` runs fresh programs on the model; 600 of 600 halted, across every
+kind, configuration and A/D policy. That shows the generator makes
+programs that terminate, and nothing about whether the model is right.
+Getting there found five generator faults: an S handler whose own SRET
+is illegal under TSR, an interrupt in M between setting MPP and the MRET,
+a loop counter in the register a fetch probe links into, a U-mode
+excursion meant to be bare left under Sv39, and compressed branches
+whose offsets wrapped silently (the encoders now refuse an offset that
+does not fit).
+
+What the committed corpus contains, counted on the model: page faults 12,
+13 and 15 taken in M and in S, from every mode that can raise them,
+among them a fault on the second half of an instruction straddling a
+page (3); 20 hardware A/D writes; SC succeeding (41) and failing (13);
+SSI, STI and SEI delegated to S; each of the six interrupts taken to M
+at least once (MEI and MSI from all three modes, MTI only from U, STI
+only from S); ECALL from U delegated and not; MPRV loads and stores at
+S and at U.
+
+## What rests on reading alone
+
+Everything in this list is the model's reading of the privileged manual,
+checked by nothing written by anyone else. It is most of what makes the
+hart Linux-capable, and it is where the RTL core and this model are most
+likely to agree on the same mistake.
+
+- S mode: SRET, `sstatus` as a view, `sie` / `sip` as views, `stvec`,
+  `sepc`, `scause`, `stval`, `scounteren`, `senvcfg`.
+- Delegation: `medeleg`, `mideleg`, which bits exist, that a trap never
+  goes from M to S, that delegated interrupts are masked in M.
+- Interrupts: the enable conditions for M- and S-targeted interrupts,
+  their priority, `mip.SEIP`'s software bit and the CSRRS/CSRRC rule.
+- Sv39 beyond the worked cases, and the worked cases themselves.
+- The A/D policies, MPRV, SUM, MXR, TVM, TSR, TW.
+- Every WARL choice and which CSRs exist (the header's list).
+- LR/SC: the reservation, and what SC does when it fails.
+- WFI and its waking.
+- Signed division overflow (above).
+
+The readings most worth a second opinion, because the text could be read
+another way or the choice is the model's own:
+
+| Where | Reading or choice |
+|---|---|
+| N11 | a non-leaf PTE with D, A or U set faults (step 3's "reserved" bits). The generator never makes one |
+| N13 | SC is translated and checked as a store even when it will fail; a failing SC sets no A/D bit |
+| N12 | the trace record of an instruction page fault has `insn` 0 |
+| N9 | WFI in U is always illegal, because S exists |
+| N4 | `mip.SEIP` reads the software bit OR the line; CSRRS/CSRRC start from the software bit |
+| N2, N3 | the writable bits of `medeleg` and `mideleg` |
+| C3 | misalignment is checked before translation, so a misaligned access never page-faults |
+
+The way to close the gap is the one the rv32 README names: run the same
+programs on Sail or Spike and compare trace for trace, which the trace
+format was kept simple enough to allow, and which was not done; and boot
+an unmodified kernel before anything is claimed for the core.
+
+## What is not done
+
+- No PMP, no access faults, no debug module, no F or D, no Sv48.
+- No comparison with any reference model for the privileged
+  architecture (above).
+- The corpus covers the A/D policies unevenly: one `svade` program to
+  three `hw`-mode programs with VM excursions.
+- `cycle` is never compared: the model does not count clocks.
+- Nothing about a TLB is in the model. Generated programs never rely on
+  stale translations, so a core's TLB is tested only for not *keeping*
+  what SFENCE.VMA should have removed.
