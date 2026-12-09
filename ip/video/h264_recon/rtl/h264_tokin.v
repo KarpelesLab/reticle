@@ -248,7 +248,11 @@ module h264_tokin #(
     reg        blk_c7_r;            // ... given whole (category 7)
     wire       blk8   = (EN_8X8 != 0) && blk8_r;
     wire       blk_c7 = (EN_8X8 != 0) && (EN_CABAC != 0) && blk_c7_r;
-    reg [63:0] mask;                // a 4x4 block uses the low sixteen
+    // A 4x4 block uses the low sixteen; without the 8x8 transform there
+    // are no others.
+    localparam integer MSKW = (EN_8X8 != 0) ? 64 : 16;
+    reg [MSKW-1:0] mask;
+    wire [MSKW-1:0] mask_next = mask >> 16;   // the next sixteen, or none
     reg [1:0]  m8_b;                // the 8x8 block whose mask is leaving
     reg [1:0]  m8_n;                // which sixteen bits of it
     reg        m8_end;              // ... and the macroblock ends after it
@@ -389,23 +393,25 @@ module h264_tokin #(
     reg [13:0] l_mvy1 [0:3];
     reg [4:0]  l_ref1 [0:3];
 
-    // The row above: one entry per macroblock column.
-    reg [79:0] row_intra;
-    reg        ul_intra, ul_next;   // the above-left's, saved before it is overwritten
-    // One block RAM: entry 4x + k is {qp[5:0], nz bottom row[3:0]} of
-    // the macroblock (written into all four) and {ref, mvy, mvx} of its
-    // list 1 and then of its list 0, of its
-    // block (k, 3).
-    // Without B slices the entry has no list 1, and reads back as none.
-    localparam integer TMW = (EN_B != 0) ? 76 : 43;
+    // The row above: one block RAM, entry 4x + k is {intra, qp[5:0], nz
+    // bottom row[3:0]} of the macroblock (written into all four) and
+    // {ref, mvy, mvx} of its list 1 and then of its list 0, of its block
+    // (k, 3). Without B slices the entry has no list 1, and reads back as
+    // none. Whether the macroblock above is intra is `t_info_q[10]`, and
+    // whether the one above and to the right is, `tc_intra`, read from
+    // its entry after the four; until 10 December 2026 the row's intra
+    // bits were 80 flip-flops of their own, read through two 80-way
+    // choices.
+    reg        ul_intra, tc_intra;  // above-left (Intra_8x8's D), above-right
+    localparam integer TMW = (EN_B != 0) ? 77 : 44;
     reg [TMW-1:0] tmv [0:4*MAX_W_MBS-1];
-    reg [9:0]  t_info_q;
+    reg [10:0] t_info_q;
     reg [TMW-1:0] tmv_rd;
-    wire [75:0] tmv_q;
+    wire [76:0] tmv_q;
     reg [8:0]  tmv_ra;
     reg        tmv_we;
     reg [8:0]  tmv_wa;
-    reg [75:0] tmv_wd;
+    reg [76:0] tmv_wd;
     reg [13:0] t_mvx [0:3];
     reg [13:0] t_mvy [0:3];
     reg [4:0]  t_ref [0:3];
@@ -420,14 +426,14 @@ module h264_tokin #(
 
     always @(posedge clk) begin
         if (tmv_we) tmv[tmv_wa] <= (EN_B != 0) ? tmv_wd[TMW-1:0]
-                                               : {tmv_wd[75:66], tmv_wd[32:0]};
+                                               : {tmv_wd[76:66], tmv_wd[32:0]};
         tmv_rd <= tmv[tmv_ra];
     end
     generate
         if (EN_B != 0) begin : g_tmv_b
             assign tmv_q = tmv_rd;
         end else begin : g_tmv_p
-            assign tmv_q = {tmv_rd[42:33], NOVEC, tmv_rd[32:0]};
+            assign tmv_q = {tmv_rd[43:33], NOVEC, tmv_rd[32:0]};
         end
     endgenerate
 
@@ -530,7 +536,7 @@ module h264_tokin #(
     wire [3:0]  p_blk = sv ? blk_at(se - 2'd1, sk) : blk_at(sk, se - 2'd1);
     wire        s_mb  = (se == 2'd0);             // a macroblock edge
     wire        cur_intra = (kind != K_INT);
-    wire        p_intra = s_mb ? (sv ? l_intra : row_intra[mb_x]) : cur_intra;
+    wire        p_intra = s_mb ? (sv ? l_intra : t_info_q[10]) : cur_intra;
     wire        p_nz    = s_mb ? (sv ? l_nz[sk] : t_info_q[sk]) : nz[p_blk];
     // The two read ports: the edge's two sides, or when the macroblock
     // is handed on its bottom row (a) and its right column (b).
@@ -607,8 +613,8 @@ module h264_tokin #(
     // macroblock is not available to it.
     wire ci = cip && cur_intra;
     wire av_a = a_in && !(ci && !l_intra);
-    wire av_b = b_in && !(ci && !row_intra[mb_x]);
-    wire av_c = c_in && !(ci && !row_intra[mb_x + 7'd1]);
+    wire av_b = b_in && !(ci && !t_info_q[10]);
+    wire av_c = c_in && !(ci && !tc_intra);
     // D is only Intra_8x8's.
     wire av_d = (EN_8X8 != 0) && d_in && !(ci && !ul_intra);
 
@@ -667,13 +673,13 @@ module h264_tokin #(
             off_a <= 5'sd0; off_b <= 5'sd0; cqp_off <= 5'sd0; cqp_off2 <= 5'sd0; frame <= 4'd0;
             mb_x <= 7'd0; mb_y <= 7'd0; kind <= K_I4; i16_mode <= 2'd0; c_mode <= 2'd0;
             i4_modes <= 64'd0; qp <= 6'd0; t8x8 <= 1'b0; nz <= 16'd0;
-            blk_open <= 1'b0; blk <= 5'd0; blk_zz <= 1'b0; mask <= 64'd0;
+            blk_open <= 1'b0; blk <= 5'd0; blk_zz <= 1'b0; mask <= {MSKW{1'b0}};
             blk8_r <= 1'b0; blk_c7_r <= 1'b0; m8_b <= 2'd0; m8_n <= 2'd0; m8_end <= 1'b0;
             pcm_n <= 9'd0; pcm_k <= 2'd0; pcm_data <= 24'd0;
             bs <= 96'd0; addr <= 13'd0;
             l_intra <= 1'b0; l_qp <= 6'd0; l_nz <= 4'd0;
-            row_intra <= 80'd0; ul_intra <= 1'b0; ul_next <= 1'b0;
-            t_info_q <= 10'd0; tmv_ra <= 9'd0; tmv_we <= 1'b0; tmv_wa <= 9'd0; tmv_wd <= 76'd0;
+            ul_intra <= 1'b0; tc_intra <= 1'b0;
+            t_info_q <= 11'd0; tmv_ra <= 9'd0; tmv_we <= 1'b0; tmv_wa <= 9'd0; tmv_wd <= 77'd0;
             cw_en <= 1'b0; cw_addr <= 10'd0; cw_data <= 16'd0;
             mw_en <= 1'b0; mw_addr <= 6'd0; mw_mask <= 16'd0;
             clr_en <= 1'b0; clr_half <= 1'b0;
@@ -774,7 +780,7 @@ module h264_tokin #(
                                 mw_en   <= 1'b1;
                                 mw_addr <= blk8 ? {half, 1'b0, blk[3:2], 2'd0} : {half, blk};
                                 mw_mask <= mask[15:0];
-                                mask    <= {16'd0, mask[63:16]};
+                                mask    <= mask_next;
                                 if (blk8) begin
                                     m8_b   <= blk[3:2];
                                     m8_n   <= 2'd1;
@@ -810,8 +816,8 @@ module h264_tokin #(
                             cw_addr <= blk8 ? {half, 1'b0, blk[3:2], co_pos}
                                             : {half, blk, co_pos[3:0]};
                             cw_data <= data[15:0];
-                            for (i = 0; i < 64; i = i + 1)
-                                if (co_pos == i && (EN_8X8 != 0 || i < 16)) mask[i] <= 1'b1;
+                            for (i = 0; i < MSKW; i = i + 1)
+                                if (co_pos == i) mask[i] <= 1'b1;
                         end
                         T_PCM: begin
                             pcm_data <= data;
@@ -825,7 +831,7 @@ module h264_tokin #(
                                     mw_en   <= 1'b1;
                                     mw_addr <= blk8 ? {half, 1'b0, blk[3:2], 2'd0} : {half, blk};
                                     mw_mask <= mask[15:0];
-                                    mask    <= {16'd0, mask[63:16]};
+                                    mask    <= mask_next;
                                     if (blk8) begin
                                         m8_b   <= blk[3:2];
                                         m8_n   <= 2'd1;
@@ -855,7 +861,7 @@ module h264_tokin #(
                     in_mb    <= 1'b1;
                     nz       <= 16'd0;
                     blk_open <= 1'b0;
-                    mask     <= 64'd0;
+                    mask     <= {MSKW{1'b0}};
                     pcm_n    <= 9'd0;
                     t8x8     <= 1'b0;
                     c_mode   <= 2'd0;
@@ -883,18 +889,20 @@ module h264_tokin #(
                     mw_en   <= 1'b1;
                     mw_addr <= {half, 1'b0, m8_b, m8_n};
                     mw_mask <= mask[15:0];
-                    mask    <= {16'd0, mask[63:16]};
+                    mask    <= mask_next;
                     m8_n    <= m8_n + 2'd1;
                     if (m8_n == 2'd3) st <= m8_end ? S_TOP : S_TOK;
                 end
 
                 // The row above's entry for this column: four motion
-                // vector reads, one a cycle, and the info word.
+                // vector reads, one a cycle, and the info word; then the
+                // next column's first, for whether it is intra.
                 S_TOP: begin
                     step   <= step + 6'd1;
-                    tmv_ra <= {mb_x, step[1:0] + 2'd1};
-                    if (step == 6'd1) t_info_q <= tmv_q[75:66];
-                    if (step != 6'd0) begin
+                    tmv_ra <= (step == 6'd3) ? {mb_x + 7'd1, 2'd0} : {mb_x, step[1:0] + 2'd1};
+                    if (step == 6'd1) t_info_q <= tmv_q[76:66];
+                    if (step == 6'd5) tc_intra <= tmv_q[76];
+                    if (step != 6'd0 && step != 6'd5) begin
                         t_mvx[step[1:0] - 2'd1] <= tmv_q[13:0];
                         t_mvy[step[1:0] - 2'd1] <= tmv_q[27:14];
                         t_ref[step[1:0] - 2'd1] <= tmv_q[32:28];
@@ -902,7 +910,7 @@ module h264_tokin #(
                         t_mvy1[step[1:0] - 2'd1] <= tmv_q[60:47];
                         t_ref1[step[1:0] - 2'd1] <= tmv_q[65:61];
                     end
-                    if (step == 6'd4) begin
+                    if (step == 6'd5) begin
                         st   <= S_BS;
                         step <= 6'd0;
                     end
@@ -947,8 +955,7 @@ module h264_tokin #(
                         d_off_b    <= off_b;
                         // The row above's entries for this column become
                         // this macroblock's.
-                        ul_intra  <= row_intra[mb_x];
-                        row_intra[mb_x] <= cur_intra;
+                        ul_intra  <= t_info_q[10];
                         l_intra   <= cur_intra;
                         l_qp      <= qp_dbf;
                         l_nz      <= {nz[15], nz[13], nz[7], nz[5]};
@@ -958,7 +965,7 @@ module h264_tokin #(
                     if (step < 6'd4) begin
                         tmv_we <= 1'b1;
                         tmv_wa <= {mb_x, step[1:0]};
-                        tmv_wd <= {qp_dbf, nz[15], nz[14], nz[11], nz[10], a_m1, a_m0};
+                        tmv_wd <= {cur_intra, qp_dbf, nz[15], nz[14], nz[11], nz[10], a_m1, a_m0};
                         l_mvx[step[1:0]]  <= b_m0[13:0];
                         l_mvy[step[1:0]]  <= b_m0[27:14];
                         l_ref[step[1:0]]  <= b_m0[32:28];

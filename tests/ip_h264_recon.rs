@@ -3125,7 +3125,12 @@ fn draw_coded_picture(
     intra_only: bool,
     smooth: bool,
 ) -> (PicDesc, Planes) {
-    let mut pic = draw_picture(rng, w, h, slices, intra_only);
+    let pic = draw_picture(rng, w, h, slices, intra_only);
+    code_picture(rng, pic, smooth)
+}
+
+/// Levels, residuals and the model's decode for a drawn picture.
+fn code_picture(rng: &mut Rng, mut pic: PicDesc, smooth: bool) -> (PicDesc, Planes) {
     if smooth {
         for mb in pic.mbs.iter_mut() {
             mb.qp = rng.range(22, 51);
@@ -3172,6 +3177,33 @@ fn draw_coded_picture(
     let before = construct(&pic, &residuals);
     let after = deblock_picture(&pic, &before);
     (pic, after)
+}
+
+/// A picture made for one case the random ones meet too rarely to be
+/// relied on: under constrained_intra_pred_flag, an Intra_4x4
+/// macroblock whose neighbour above is intra and whose neighbour above
+/// and to the right is inter, with block 5 -- the one that reads mbAddrC
+/// -- predicted Intra_4x4_Diagonal_Down_Left, which takes p[4..7, -1]
+/// from C when C is available and repeats p[3, -1] when it is not.
+/// mbAddrC's availability taken as mbAddrB's (planted in `h264_tokin`
+/// on 10 December 2026, when C's intra bit moved into the line buffer)
+/// passed the random pictures and fails on this one.
+fn cip_above_right_picture(rng: &mut Rng) -> (PicDesc, Planes) {
+    let mut pic = draw_picture(rng, 3, 2, 1, false);
+    pic.slices[0].constrained_intra = true;
+    let kinds = [K_I4, K_I4, K_INTER, K_I4, K_I4, K_I4];
+    for (addr, &kind) in kinds.iter().enumerate() {
+        let qp = rng.range(10, 40);
+        pic.mbs[addr] = blank_mb(rng, kind, qp);
+        let av = pic.avail(addr, kind != K_INTER);
+        let mut mb = pic.mbs[addr].clone();
+        draw_modes(rng, &mut mb, av);
+        pic.mbs[addr] = mb;
+    }
+    // Macroblock (1, 1): B intra and available, C inter and not.
+    assert_eq!(pic.avail(4, true), [true, true, false, true]);
+    pic.mbs[4].i4_modes[5] = 3;
+    code_picture(rng, pic, false)
 }
 
 /// The SDRAM end of the port: commands and beats into a word map, with
@@ -3389,7 +3421,9 @@ fn check_frames(run: &ReconRun, pictures: &[(PicDesc, Planes)]) {
 /// wrong bits, the boundary strengths derived wrongly (a motion vector
 /// difference of exactly 4 read as small was caught by it), constrained
 /// intra prediction's rule left off the macroblock above and to the
-/// right (caught too), and bursts that cross an SDRAM row. Would not
+/// right (caught too), that macroblock's availability taken as the one
+/// above's (only by the directed picture at the end,
+/// `cip_above_right_picture`), and bursts that cross an SDRAM row. Would not
 /// catch a misreading of the Recommendation that the model shares —
 /// that is what the model agent's dumps and ffmpeg's pictures are for.
 #[test]
@@ -3408,10 +3442,11 @@ fn recon_decodes_pictures_through_the_sdram_port() {
         (1, 3, 1, false, true),
         (5, 4, 2, false, true),
     ];
-    let pictures: Vec<(PicDesc, Planes)> = shapes
+    let mut pictures: Vec<(PicDesc, Planes)> = shapes
         .iter()
         .map(|&(w, h, s, intra, smooth)| draw_coded_picture(&mut rng, w, h, s, intra, smooth))
         .collect();
+    pictures.push(cip_above_right_picture(&mut rng));
     let run = run_recon(&mut b, &pictures, &mut rng, true);
     check_frames(&run, &pictures);
     let mbs: usize = pictures.iter().map(|(p, _)| p.mbs.len()).sum();
