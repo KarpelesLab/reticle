@@ -184,6 +184,9 @@ craft craft_b_temporal
 # 8.1.2.
 craft craft_cabac_b
 craft craft_reorder
+# pic_order_cnt_type 1 whose output order is not its decoding order, the
+# one thing x264 never writes for that POC type. Made with ffmpeg 8.1.2.
+craft craft_poc1_reorder
 
 # Main and High: CABAC, B slices, the 8x8 transform, scaling matrices and
 # weighted prediction. b-adapt=0 forces B pictures, which x264's adaptive

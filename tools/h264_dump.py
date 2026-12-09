@@ -23,6 +23,7 @@ FORMAT = "h264-model-dump 2"
 SPS_DIMS, SLICE_HDR, SLICE_QP, SLICE_DBLK, SLICE_REF, SLICE_FIRST = 0x01, 0x02, 0x03, 0x04, 0x05, 0x06
 SPS_INFO, SPS_POC, SPS_CROP, SLICE_POC, RPLM = 0x07, 0x08, 0x09, 0x0A, 0x0B
 PWT_DENOM, PWT, DRPM, MMCO = 0x0C, 0x0D, 0x0E, 0x0F
+SPS_POC1 = 0x1A
 SCL = 0x50
 MB_START, MB_TYPE, MB_QP, I4_MODE, MVD, SUB_MB_TYPE = 0x10, 0x11, 0x12, 0x13, 0x14, 0x15
 I8_MODE, REF_IDX, MB_CBP = 0x17, 0x18, 0x19
@@ -142,6 +143,24 @@ class Trace:
                          | (always0 << 3)),
               "SPS_POC type %d log2_max_frame_num %d log2_max_poc_lsb %d" % (
                   sps.poc_type, sps.log2_max_frame_num, lsb))
+            # pic_order_cnt_type 1 parameters (8.2.1.2): emitted only for
+            # type 1, so every other stream's token sequence is unchanged.
+            # A positional run of SPS_POC1 tokens behind SPS_POC: N, then
+            # offset_for_non_ref_pic, offset_for_top_to_bottom_field, then N
+            # partial sums of offset_for_ref_frame[] (the last is
+            # ExpectedDeltaPerPicOrderCntCycle). docs/h264-decoder.md §1.
+            if sps.poc_type == 1:
+                ofr = sps.offset_for_ref_frame
+                n = len(ofr)
+                e(lines, tok(SPS_POC1, n), "SPS_POC1 cycle %d" % n)
+                e(lines, tok(SPS_POC1, s_bits(sps.offset_for_non_ref_pic, 24)),
+                  "SPS_POC1 off_non_ref %d" % sps.offset_for_non_ref_pic)
+                e(lines, tok(SPS_POC1, s_bits(sps.offset_for_top_to_bottom_field, 24)),
+                  "SPS_POC1 off_ttb %d" % sps.offset_for_top_to_bottom_field)
+                acc = 0
+                for v in ofr:
+                    acc += v
+                    e(lines, tok(SPS_POC1, s_bits(acc, 24)), "SPS_POC1 sum %d" % acc)
             cl, cr, ct, cb = sps.crop
             e(lines, tok(SPS_CROP, (cl << 18) | (cr << 12) | (ct << 6) | cb),
               "SPS_CROP %d %d %d %d" % sps.crop)

@@ -1626,7 +1626,32 @@ def b_direct_stream(temporal=False):
     return bytes(out)
 
 
+def reorder_poc1_stream():
+    """pic_order_cnt_type 1 whose output order is not its decoding order.
+
+    The offset_for_ref_frame cycle is [1, 1] (ExpectedDeltaPerPicOrderCntCycle
+    2, partial sums 1 and 2) and delta_pic_order_always_zero_flag is 0, so
+    each slice carries delta_pic_order_cnt[0]. Four I_PCM reference pictures,
+    frame_num 0..3, whose expectedPicOrderCnt from 8.2.1.2 is 0, 1, 2, 3; the
+    deltas 0, 3, 0, 3 make the picture order counts 0, 4, 2, 6 — decoded in
+    that order but output 0, 2, 4, 6. The third picture (count 2) is decoded
+    after the second (count 4) and output before it. frame_num 3 reaches the
+    second turn of the cycle, so its count uses picOrderCntCycleCnt 1: it
+    exercises the multiply as well as the per-entry partial sum. The VUI says
+    two pictures may be held for reorder."""
+    s = Stream(2, 2, poc_type=1, max_refs=4, log2_fn=4, poc_cycle=[1, 1],
+               reorder=2)
+    r = Rng(23)
+    pcm = lambda i: ("pcm", r)  # noqa: E731
+    s.slice("I", all_mbs(s, pcm), 0, idr=True, delta_poc=0)
+    s.slice("I", all_mbs(s, pcm), 1, delta_poc=3)
+    s.slice("I", all_mbs(s, pcm), 2, delta_poc=0)
+    s.slice("I", all_mbs(s, pcm), 3, delta_poc=3)
+    return bytes(s.out)
+
+
 STREAMS = {
+    "craft_poc1_reorder": reorder_poc1_stream,
     "craft_b_direct": b_direct_stream,
     "craft_b_temporal": lambda: b_direct_stream(temporal=True),
     "craft_b_syntax": b_syntax_stream,
