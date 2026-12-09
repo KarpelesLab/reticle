@@ -297,8 +297,15 @@ module vr4300_fpu (
     wire [31:0] mul_p0  = x_m[23:0]  * mul_b;
     wire [31:0] mul_p1  = x_m[47:24] * mul_b;
     wire [12:0] mul_p2  = x_m[52:48] * mul_b;
-    wire [61:0] mul_sum = {8'd0, mag[53:0]} + {30'd0, mul_p0}
-                        + {6'd0, mul_p1, 24'd0} + {1'b0, mul_p2, 48'd0};
+    // `mul_p0` (bits 0..31) and `mul_p2` shifted to 48 (bits 48..60) never
+    // share a bit, so summing them is only laying them side by side — one
+    // operand, no carry between. Folding them into `mul_p02` leaves a
+    // three-operand add, one carry chain, where four operands became two
+    // chains in series: that second chain was the late part of the path
+    // into the magnitude register. The sum is bit for bit the same.
+    wire [60:0] mul_p02 = {mul_p2, 16'd0, mul_p0};
+    wire [61:0] mul_sum = {8'd0, mag[53:0]} + {6'd0, mul_p1, 24'd0}
+                        + {1'b0, mul_p02};
 
     // A step of the divide.
     wire        div_ge  = (rem[53:0] >= {1'b0, y_m});
