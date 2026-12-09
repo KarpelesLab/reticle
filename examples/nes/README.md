@@ -1438,10 +1438,35 @@ Not proved:
   real part, and 126 MHz through a TMDS serialiser is the most demanding
   thing in this repository. It is entirely possible that it does not. The
   Basys 3 build asks for less — 100 MHz, and no serialiser at all — but
-  through logic 31 levels deep where it was 23, and nothing checks that
-  either. The console's logic is only *enabled* one clock in nineteen or
-  twenty-four, so its long paths could be given several clocks; no
-  constraint here says so.
+  through logic 31 levels deep where it was 23. The console's logic is
+  only *enabled* one clock in nineteen or twenty-four, so its long paths
+  could be given several clocks; no constraint here says so, and that is
+  the whole of the story below.
+
+  Reticle's own timing-driven place and route — `--timing-driven
+  --bitstream` for `xc7a35t-cpg236`, speed grade 1 (the part's), under
+  the Vivado-2026.1-fitted delay model (`--delay-model vivado`) at the
+  default `--place-effort 10` — puts the **worst register-to-register
+  path at 24.06 ns, a Fmax of 41.6 MHz**, ending at the processor's zero
+  flag (`u_cpu.p_z`) through its subtractors from the processor's state
+  register. That is a *processor* path, and the processor advances only
+  on `go` — one bus cycle in three dots, so one clock in fifty-seven, or
+  570 ns — so it has about **24x the time it takes**. Every path the
+  model puts past the 10 ns period is like it: a processor, sound-unit or
+  picture-unit path, each enabled one clock in fifty-seven (the processor
+  and sound unit) or nineteen (the picture unit and the console's
+  memories). The only logic that runs *every* clock — the two clock
+  dividers and `vga_out`'s pixel counters — meets the 10 ns period with
+  room, which is why none of it is in that list. So the design is
+  comfortable, by a wide margin, at the rate the board clocks it; what it
+  does not do is close a *single-cycle* 100 MHz analysis, because nothing
+  tells the timer that the deep logic is multicycle, and Reticle's own
+  report says so in the same breath (24.06 ns "of 10.00"). This is
+  measured by Reticle's fitted model, not on a part and not by Vivado's
+  own timer; no silicon has confirmed it. Shortening the 24 ns path would
+  change neither the margin that matters (still twenty-odd times over)
+  nor the single-cycle verdict (the logic cannot be made to fit 10 ns),
+  so it was measured and left alone.
 - **that a commercial game would run.** None has been tried and none is
   here to try. Most would not start: there is no mapper, and most
   cartridges need one. This console runs the program in `sw/` and, in
