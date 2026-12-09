@@ -472,10 +472,10 @@ pin — from this directory (the files are the twenty-two
 
 | | used | of the XC7A100T |
 |---|---|---|
-| LUT6 | 39 589 | 63 400 (62%) |
-| flip-flops | 11 718 | 126 800 |
-| CARRY4 | 1 771 | |
-| DSP48E1 | 39 | 240 |
+| LUT6 | 39 870 | 63 400 (63%) |
+| flip-flops | 11 910 | 126 800 |
+| CARRY4 | 1 789 | |
+| DSP48E1 | 40 | 240 |
 | block RAM | 7 RAMB36E1 and 31 RAMB18E1 | 135 RAMB36 |
 
 That is with the processor's caches and the RDP as far as `n64_rdp`
@@ -494,6 +494,7 @@ is built, the defaults. How it got there, each measured when that block went in:
 | and its fifth, 2-cycle mode, image read and the blender (measured 2026-12-04) | 38 433 | 11 143 |
 | with RDRAM's ninth bits stored, the processor answered in SP memory during a DMA, MI's repeat mode, the VI's row length over three clocks, and the PI's held write and measured DMA rules (2026-12-04; 38 793 and 11 275 with the hold at 128 clocks) | 38 811 | 11 276 |
 | and `n64_rdp`'s sixth stage, the Z-buffer and dither (measured 2026-12-04, 1 771 CARRY4, the DSP48E1 and block RAM unchanged) | 39 589 | 11 718 |
+| and `n64_rdp`'s second reading's rules, with a rectangle's start registered (measured 2026-12-09 on this branch's whole tree, so with whatever else changed since; 1 789 CARRY4, 40 DSP48E1, the block RAM unchanged) | 39 870 | 11 910 |
 
 The last row's changes were first measured on the RDP's first two
 stages, on top of the 33 253 row: the ninth bits and the answer in SP
@@ -536,10 +537,47 @@ as first built, this paragraph said the console did not fit.)
 
 ## Timing
 
-**The console as it is — the RDP with its Z-buffer and dither — meets
+**The console with the RDP's second reading's rules meets its clock:
+14.13 ns of 16 on seed 1** (measured 2026-12-09). That is the console
+of the size table's last row — `n64_rdp` with the day's texture,
+blender, 2-cycle, alpha compare, depth and shade rules, and a
+rectangle's start registered, which took the RDP alone from 14.12 ns
+back to 11.34 (`ip/video/n64_rdp/README.md`). By the command further
+down with the RDP's sources added, without `--param CACHE=0`,
+`--region` or `--max-pips`, at `--place-effort 1` and `--place-seed
+1`, on the flow of `b67ae18d`, run alone under `nice` on a shared
+machine; the peak is `VmHWM` read every ten seconds from `/proc`. The
+flow loaded the whole die by itself: the design wants 55 694
+lookup-table sites with room to route, and 23,5 to 147,208 has 54 248.
+
+| seed | region | routed estimate | latest endpoint | over 13 / 14 / 16 ns | signals routed | bits set, unexplained | minutes | peak |
+|---|---|---|---|---|---|---|---|---|
+| 1 | whole die, grown by the flow | **14.13 ns** | `wired_late`'s enable | 414 / 1 / 0 | 64 263 of 64 263 | 2 662 001, 0 | 26 | 6.16 GiB |
+
+Every bit set decoded with none unexplained (into 1 678 896 features
+over 17 120 tiles), the arcs those bits select exactly the router's and
+the block RAM ties, 12 455 of 12 455 clock pins on the global network,
+no endpoint late; 41 766 lookup tables, 1 600 of them paired into
+`LUT6_2`. **The latest is the processor's `step` enables again**:
+`wired_late` at 14.13, then `random` at 13.81 to 13.96 and `pc` at
+13.63 to 13.75. By block, latest first: the processor 14.13,
+`sdram_burst` 13.79 (its `wdf` memory's data input), the AI 13.74 (`busy`'s
+enable), the SI 13.25, the RDP 13.15 (`pipe_busy`'s enable, then the
+coordinate's `sf_b` and `si_b` at 13.11 and 13.00), the PI 13.13, the
+MI 13.08, the RSP 12.90, the VI 12.04, `n64_rdram` 11.94. Of the 414
+endpoints over 13 ns, 337 are the processor's, 50 the AI's and 3 the
+RDP's. **Against the same seed before the day's RDP changes, 13.64 ns
+with nothing over 14 and 68 over 13, this is 0.49 ns later and the
+latest is no longer the FPU's `mag`**, but one seed is one sample:
+the four seeds below spread over 0.35 ns on one netlist, and this
+seed's 14.13 is inside the 13.90 to 14.40 the same console gave in the
+smaller box. The RDP is not the limit; its latest is 1 ns under the
+processor's. Seeds 2 to 4 were not run.
+
+**The console before those rules — the RDP with its Z-buffer and dither — meets
 its clock on two seeds of two: 13.64 ns and 13.57 ns of 16**
-(measured 2026-12-04). That is the console of the size table's last
-row, 39 589 LUT6 alone and 39 605 behind the harness. By the command
+(measured 2026-12-04). That is the console of the size table's row
+before last, 39 589 LUT6 alone and 39 605 behind the harness. By the command
 further down with the RDP's sources added, without `--param CACHE=0`,
 `--region` or `--max-pips`, at `--place-effort 1`, on `master`'s flow
 as of commit `387b1cab`, 47 and 30 minutes on a machine running other
