@@ -27,6 +27,9 @@ the choices and the trace format; it is not repeated here.
 | `tests/rv64imac_model.rs` | keeps all of the below in CI; each test skips cleanly, saying why, when python3, the suite or a compiler is missing |
 | `tests/rv64imac_model/arch.py`, `model_test.h`, `link.ld` | the architecture-test harness, its target header and linker script |
 | `tests/rv64imac_model/compiled_c.py`, `c/` | compiled C on the model, with a start-up file, a linker script and a console header for this platform |
+| `tools/spike_fetch.sh` | fetches and builds Spike, pinned, into `~/.cache/reticle/spike/<commit>/`; never committed |
+| `tools/rv64imac_spike.py` | the model against Spike, retirement by retirement ("Compared with Spike", below) |
+| `tests/rv64imac_spike.rs` | keeps that comparison; skips cleanly without python3 or a Spike build (CI has neither) |
 
 ```sh
 python3 tools/rv64imac_model.py trace testdata/ip/rv64imac_model/full_vm_1.hex
@@ -35,6 +38,9 @@ python3 tools/rv64imac_model.py soak --count 400       # fresh programs must hal
 python3 tools/rv64imac_model.py selftest               # the Sv39 worked cases
 python3 tests/rv64imac_model/arch.py                   # riscv-arch-test 2.7.4
 python3 tests/rv64imac_model/compiled_c.py             # C against the host
+tools/spike_fetch.sh                                   # once: Spike into the cache
+python3 tools/rv64imac_spike.py corpus                 # the corpus, against Spike
+python3 tools/rv64imac_spike.py fresh --count 200      # fresh programs, against Spike
 ```
 
 ## For whoever compares a core with it
@@ -221,49 +227,208 @@ straddling instruction page fault (N12), where the core showed half an
 instruction. Every other record of the corpus, and of 300 fresh
 programs, agreed from the start.
 
+## Compared with Spike
+
+Measured on 2026-12-10. Spike is riscv-isa-sim, the RISC-V reference ISA
+simulator (BSD 3-clause, `LICENSE` of the pinned tree), at master commit
+`8d3aef65` (its `--help` says `1.1.1-dev`; the last tag, v1.1.0, is from
+2021). `tools/spike_fetch.sh` takes it and its SoftFloat submodule into
+the cache and builds it there. It was used **only as a program**: its
+command line, its `--help`, `--dump-dts` and the text of `-l
+--log-commits`. Its source was not read, for the comparison tool or for
+the model, so it is a third reading of the manual beside the model's and
+the RTL core's. This is the comparison the sections above say was
+missing.
+
+### What was run
+
+The 18 programs of the corpus cannot run on Spike as they are: Spike's
+boot ROM sits at physical 0x1000, inside the program, and its UART at
+0x1000_0000, where the model's device page is. So the generator builds
+each again for Spike's platform (`Gen(..., platform="spike")`): the same
+kind, seed, configuration and A/D policy, with these changes, all in
+`tools/rv64imac_gen.py` and none of them touching the committed corpus
+(checked: `corpus` writes it byte for byte as before):
+
+| Model's platform | Spike variant |
+|---|---|
+| RAM at 0, 1 MiB | the same, less [0x1000, 0x2000), Spike's boot ROM: the code jumps over it (`-m0:0x1000,0x2000:0xfe000`) |
+| halt register | a store of 1 to `tohost` at 0xF_F000 |
+| IRQ lines MSI, MTI, MEI, SEI | the CLINT: MSI is `msip`; MTI is `mtimecmp` set to 0 (raised) or all ones (lowered); MEI folds onto MSI; **SEI is dropped** (no line a program can raise in Spike; `mip.SEIP`'s software bit is still exercised) |
+| ARM: lines raised when WFI sleeps | **no sleeping WFI**: in M the line goes up first with MIE clear, so WFI retires at once (C2); none in S |
+| `time` set by the program | `time` read only where the read traps |
+| random words may be loads | no random loads (their address is random, and outside RAM Spike raises an access fault where this platform reads zero, C4), nor random words writing a register the generator holds |
+| `scontext` (0x5A8) and `tselect` (0x7A0) as absent CSRs | 0xFFF instead: Spike has both even with `--triggers=0` |
+| hardware A/D (`ad=hw`) | Svadu, with `menvcfg.ADUE` set in the prologue |
+
+Spike runs with `--isa=rv64i[m][a][c]_zicsr_zifencei_zicntr_zihpm` plus
+`_zmmul` for the `z` configurations and `_svade` or `_svadu` for the A/D
+policy, `--pmpregions=0 --no-dm --triggers=0`, and `-l --log-commits`.
+`--help` lists neither Svade nor Svadu; that the two ISA strings select
+them was found by running: under `_svade` a leaf with A or D clear
+faults, under `_svadu` it faults until ADUE is set and is updated after.
+
+### What is compared
+
+Each retirement, trap and interrupt, in order: pc, instruction bits,
+privilege; the register written and its value; a load's address; a
+store's address, size and data; a trap's cause and `xtval` (and through
+the next record, where it went); an interrupt's cause and `xepc`; and
+every CSR Spike's log names as written, against the model's value of
+that CSR after the instruction. Not compared: a load's data except
+through the register it lands in, and the one CSR Spike logs that the
+model has not (`mvip`, 0x309, which Spike writes beside `mip`).
+
+The tool streams: it reads Spike's log as Spike writes it, holds one
+event, and kills Spike at the model's halt. Peak resident memory was
+31 MiB for the tool and for Spike, over 200 programs. *An earlier
+version read each log whole and reached tens of gigabytes on a shared
+machine; it was stopped, and that is why it streams.*
+
+### Results
+
+| Run | Programs | Records | Traps | Interrupts | CSR writes | Disagree |
+|---|---|---|---|---|---|---|
+| the corpus, Spike variants | 18 | 40 649 | 706 | 55 | 5 236 | 0 |
+| fresh, seeds 5000-5199 | 200 | 944 576 | 17 444 | 1 412 | 126 841 | 0 |
+
+after the allowances below. Before them, 15 of the 18 corpus programs
+disagreed, and every disagreement was one of these.
+
+**Is the comparison alive?** One-line faults planted in a copy of the
+model, one at a time, run against the corpus variants:
+
+| Planted fault | Programs that catch it |
+|---|---|
+| a delegated interrupt taken in M | 9 |
+| SRET does not restore SIE | 14 |
+| `sstatus` hides SUM | 7 |
+| MXR ignored | 2 |
+| TSR ignored | 3 |
+| TW ignored | 1 |
+| a misaligned superpage translated | 5 |
+| MTI taken before MSI | 8 |
+| Svade: D not checked on a store | 6 |
+| SPP not recorded on a trap to S | 11 |
+| an exception in M delegated to S | 11 |
+| U pages readable from S without SUM | 5 |
+| a page fault's `xtval` 0 | 15 |
+| `sie` writable where not delegated | 4 |
+| a non-canonical address translated | 9 |
+| SSI taken before SEI | **nothing**: it needs SEI and SSI pending together, and the Spike variants raise SEI only through `mip`'s software bit |
+
+### Disagreements, and the verdicts
+
+None of them was the model being wrong; **no change to the RTL core
+follows from this comparison**. Each is a point the manual leaves to the
+implementation, and the comparison gives the model Spike's answer
+(`SpikeChoices` in the tool, or a `Config` option of the model) so that
+everything around it can still be compared. Each allowance was checked
+to matter: turned off, it makes programs disagree again.
+
+| What | Spike | Model | Verdict |
+|---|---|---|---|
+| `mstatus.MPP` at reset | U | M (N16) | "The mstatus fields MIE and MPRV are reset to 0" (and MBE); MPP is not named; both allowed (quoted from Priv 1.12, *Reset*) |
+| `medeleg` bit 0 with C | read-only zero | writable (N2) | WARL; with C no fetch can be misaligned, so Spike's is the tidier choice, but both are allowed |
+| the LR reservation set | an SC succeeds only at the LR's own address | the LR's doubleword (N13) | the A chapter lets the set be any size that holds the LR's bytes; both allowed. Now `Config(lr_exact=True)` in the model |
+| a failing SC under hardware A/D | sets A and D in the leaf | sets neither (N13) | see below |
+| `satp.ASID` | 16 bits | 0 (N8, `asid_bits`) | ASIDLEN is the implementation's; the comparison runs the model with 16 |
+| `mcause` / `scause` after writing a code the hart lacks | keeps what was written | bit 63 and four bits (C9) | WLRL: a read after an illegal write may return anything |
+| `marchid` | 5 | 0 (C7) | 0 means "not implemented"; both allowed |
+| `mstatus.FS` without F | writable, with SD | read-only zero (N1) | "If S-mode is implemented but the F extension is not, FS may optionally be read-only zero" (Priv 1.12); both allowed |
+| an interrupt raised by a store to the CLINT | taken at the next explicit write to an interrupt CSR, xRET or trap (here up to 6 instructions later); in U, often never before the line is lowered | taken at once (C1) | the manual requires the conditions to be evaluated "in a bounded amount of time" after a line changes and *immediately* after an xRET or an explicit write to a CSR they depend on. The comparison lets the model wait only where the manual lets the hart wait, and the generator follows each raised line in M or S with a write of no bits to `mstatus`/`sstatus`, which obliges Spike to look |
+| an interrupt before a multiply or divide | taken | held back (C1) | no bound on the wait is set by the manual; the comparison runs the model without the hold |
+| `scontext`, `tselect` | present | absent (C7) | Sdtrig is optional; avoided in the variants |
+| loads outside RAM | access fault | read zero (C4) | a platform difference, not the hart's; avoided in the variants |
+
+**A failing SC and the D bit.** Under Svadu Spike sets D (and A) in the
+leaf PTE for an SC.D that fails; the model sets nothing, because the SC
+writes nothing. The manual (Priv 1.12 and the current 1.13 text, the
+latter fetched for this question) says "when the virtual page is written
+and the D bit is clear, the PTE is updated to set the D bit", and that D
+updates "must be exact (i.e. non-speculative)". It does not name SC.
+A failing SC does not write the page, so the model's reading follows
+the letter; Spike's costs at most an unneeded write-back and is never a
+correctness problem for software. The model keeps its reading; the
+comparison gives the model Spike's for the comparison only. The RTL core
+implements Svade, where a failing SC with D clear faults in both readings
+(N13), so the question does not reach it today.
+
+### What it would not catch
+
+- The "never taken" interrupts: 6 in the corpus run, 125 in the fresh
+  run, nearly all raised in U, where no CSR write can oblige Spike to
+  look. The model's decision to take those is checked by nothing here.
+- MEI and SEI from a line, the priority between SEI and the others (the
+  planted SSI/SEI swap above), WFI that sleeps, `time`, `cycle`.
+- Anything where the model and Spike make the same choice that a third
+  hart would make differently — the `tlb` kind's edits without
+  SFENCE.VMA agree with Spike's TLB, which says nothing about other TLBs.
+- The original corpus programs themselves: only their Spike variants
+  run on Spike. A variant draws its random choices as the corpus program
+  does until its first WFI item or the first random instruction word it
+  rejects, and from there is a program of its own.
+
+A run of `--instructions=1600000` stopped Spike after about 18 000
+retirements of one program; that limit is not understood and is now
+100 million, with Spike killed at the model's halt.
+
 ## What rests on reading alone
 
-Everything in this list is the model's reading of the privileged manual,
-checked by nothing written by anyone else. It is most of what makes the
-hart Linux-capable, and it is where the RTL core and this model are most
-likely to agree on the same mistake.
+*Until 2026-12-10 this section said that everything below was "checked
+by nothing written by anyone else". Since the Spike comparison above,
+most of it is checked by Spike where the generated programs go; what
+follows says which, and what is still the model's reading alone.*
+
+Now agreed with Spike, record for record, on 218 programs (above):
 
 - S mode: SRET, `sstatus` as a view, `sie` / `sip` as views, `stvec`,
-  `sepc`, `scause`, `stval`, `scounteren`, `senvcfg`.
-- Delegation: `medeleg`, `mideleg`, which bits exist, that a trap never
-  goes from M to S, that delegated interrupts are masked in M.
+  `sepc`, `scause`, `stval`, `scounteren`.
+- Delegation: `medeleg` and `mideleg` (bit 0 of `medeleg` aside, a WARL
+  difference), that a trap never goes from M to S, that delegated
+  interrupts are masked in M.
 - Interrupts: the enable conditions for M- and S-targeted interrupts,
-  their priority, `mip.SEIP`'s software bit and the CSRRS/CSRRC rule.
-- Sv39 beyond the worked cases, and the worked cases themselves.
-- The A/D policies, MPRV, SUM, MXR, TVM, TSR, TW.
-- Every WARL choice and which CSRs exist (the header's list).
-- LR/SC: the reservation, and what SC does when it fails.
-- WFI and its waking.
-- Signed division overflow (above).
+  MSI before MTI, M before S, `mip.SEIP`'s software bit.
+- Sv39 on everything the generator makes: page faults of each kind from
+  each mode, superpages, non-canonical addresses, straddling fetches.
+- Svade, and hardware A/D as Svadu with ADUE set; MPRV, SUM, MXR, TVM,
+  TSR, TW (planted faults in each are caught, above).
+- C3: a misaligned access in a test slot traps as misaligned, never as a
+  page fault.
+- N9: WFI in U is illegal.
 
-The readings most worth a second opinion, because the text could be read
-another way or the choice is the model's own:
+Still the model's reading alone:
 
-| Where | Reading or choice |
-|---|---|
-| N11 | a non-leaf PTE with D, A or U set faults (step 3's "reserved" bits). The generator never makes one |
-| N13 | SC is translated and checked as a store even when it will fail; a failing SC sets no A/D bit |
-| N12 | the trace record of an instruction page fault has `insn` 0 |
-| N9 | WFI in U is always illegal, because S exists |
-| N4 | `mip.SEIP` reads the software bit OR the line; CSRRS/CSRRC start from the software bit |
-| N2, N3 | the writable bits of `medeleg` and `mideleg` |
-| C3 | misalignment is checked before translation, so a misaligned access never page-faults |
+- The SEI line and its priority against SSI and STI; MEI from a line.
+- WFI that sleeps and what wakes it.
+- `senvcfg` and `menvcfg` beyond ADUE (Spike's other bits were never
+  set by a program).
+- Signed division overflow (above): not looked for in the Spike runs.
+- Whether the model takes the interrupts Spike never took (above, "What
+  it would not catch").
 
-The way to close the gap is the one the rv32 README names: run the same
-programs on Sail or Spike and compare trace for trace, which the trace
-format was kept simple enough to allow, and which was not done; and boot
-an unmodified kernel before anything is claimed for the core.
+The readings most worth a second opinion, and where they now stand:
+
+| Where | Reading or choice | Since Spike |
+|---|---|---|
+| N11 | a non-leaf PTE with D, A or U set faults (step 3's "reserved" bits). The generator never makes one | unchecked |
+| N13 | SC is translated and checked as a store even when it will fail; a failing SC sets no A/D bit | the first half agreed (Svade programs fault alike); the second differs, both defensible (above) |
+| N12 | the trace record of an instruction page fault has `insn` 0 | a trace convention; Spike logs no bits either |
+| N9 | WFI in U is always illegal, because S exists | agreed |
+| N4 | `mip.SEIP` reads the software bit OR the line; CSRRS/CSRRC start from the software bit | the software bit agreed; the line unchecked |
+| N2, N3 | the writable bits of `medeleg` and `mideleg` | agreed but for `medeleg` bit 0 with C (WARL) |
+| C3 | misalignment is checked before translation, so a misaligned access never page-faults | agreed |
+
+The rv32 README's way to close the gap was to run the same programs on
+Sail or Spike; Spike is done (above). What remains is Sail, a third
+model that is not a simulator built for speed, and booting an
+unmodified kernel before anything is claimed for the core.
 
 ## What is not done
 
 - No PMP, no access faults, no debug module, no F or D, no Sv48.
-- No comparison with any reference model for the privileged
-  architecture (above).
+- No comparison with Sail. Spike's is done (above), on Spike variants
+  of the corpus, not the corpus programs themselves.
 - The corpus covers the A/D policies unevenly: one `hw` program, the
   rest `svade`, because that is what the RTL core implements.
 - `cycle` is never compared: the model does not count clocks.
