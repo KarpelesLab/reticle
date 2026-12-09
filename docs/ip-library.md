@@ -3250,10 +3250,18 @@ exactly what this table is for.
 | `rv32i` | `rv32i` | REGFILE_BRAM=1 | LUT6 | 16 x dff, 2176 x lut, 1 x memory 32x32, 2 x memrd, 1 x memwr | 28 |
 | `rv32i` | `rv32i` | REGFILE_BRAM=1 | iCE40 HX1K | 220 x SB_CARRY, 2 x SB_DFFE, 292 x SB_DFFER, 66 x SB_DFFR, 1 x SB_GB, 208 x SB_IO, 2358 x SB_LUT4, 4 x SB_RAM40_4K | 34 |
 | `rv32i` | `rv32i` | REGFILE_BRAM=1 | ECP5 45F | 117 x CCU2C, 1 x DCCA, 4 x DP16KD, 2041 x LUT4, 360 x TRELLIS_FF, 208 x TRELLIS_IO | 33 |
-| `rv32i_serial_mcu` | `rv32i_serial_mcu` | MEM_FILE= | LUT4 | 45 x dff, 876 x lut, 1 x memory 1024x32, 1 x memory 1024x4, 3 x memrd, 2 x memwr | 18 |
-| `rv32i_serial_mcu` | `rv32i_serial_mcu` | MEM_FILE= | LUT6 | 45 x dff, 721 x lut, 1 x memory 1024x32, 1 x memory 1024x4, 3 x memrd, 2 x memwr | 18 |
-| `rv32i_serial_mcu` | `rv32i_serial_mcu` | MEM_FILE= | iCE40 HX1K | 48 x SB_CARRY, 7 x SB_DFF, 214 x SB_DFFE, 71 x SB_DFFER, 41 x SB_DFFES, 46 x SB_DFFR, 1 x SB_GB, 133 x SB_IO, 933 x SB_LUT4, 10 x SB_RAM40_4K | 17 |
-| `rv32i_serial_mcu` | `rv32i_serial_mcu` | MEM_FILE= | ECP5 45F | 31 x CCU2C, 1 x DCCA, 6 x DP16KD, 829 x LUT4, 375 x TRELLIS_FF, 133 x TRELLIS_IO | 16 |
+| `rv32i_serial` | `rv32i_serial` | CHUNK=4, CSR=1 | LUT4 | 62 x dff, 567 x lut, 1 x memory 1024x4, 2 x memrd, 1 x memwr | 14 |
+| `rv32i_serial` | `rv32i_serial` | CHUNK=4, CSR=1 | LUT6 | 62 x dff, 458 x lut, 1 x memory 1024x4, 2 x memrd, 1 x memwr | 13 |
+| `rv32i_serial` | `rv32i_serial` | CHUNK=4, CSR=1 | iCE40 HX1K | 17 x SB_CARRY, 7 x SB_DFF, 167 x SB_DFFE, 47 x SB_DFFER, 11 x SB_DFFR, 1 x SB_GB, 719 x SB_IO, 563 x SB_LUT4, 2 x SB_RAM40_4K | 13 |
+| `rv32i_serial` | `rv32i_serial` | CHUNK=4, CSR=1 | ECP5 45F | 14 x CCU2C, 1 x DCCA, 2 x DP16KD, 553 x LUT4, 232 x TRELLIS_FF, 719 x TRELLIS_IO | 13 |
+| `rv32i_serial` | `rv32i_serial` | CHUNK=4, CSR=0 | LUT4 | 39 x dff, 374 x lut, 1 x memory 256x4, 2 x memrd, 1 x memwr | 11 |
+| `rv32i_serial` | `rv32i_serial` | CHUNK=4, CSR=0 | LUT6 | 39 x dff, 295 x lut, 1 x memory 256x4, 2 x memrd, 1 x memwr | 11 |
+| `rv32i_serial` | `rv32i_serial` | CHUNK=4, CSR=0 | iCE40 HX1K | 17 x SB_CARRY, 7 x SB_DFF, 150 x SB_DFFE, 36 x SB_DFFER, 11 x SB_DFFR, 1 x SB_GB, 719 x SB_IO, 361 x SB_LUT4, 2 x SB_RAM40_4K | 11 |
+| `rv32i_serial` | `rv32i_serial` | CHUNK=4, CSR=0 | ECP5 45F | 14 x CCU2C, 1 x DCCA, 2 x DP16KD, 351 x LUT4, 204 x TRELLIS_FF, 719 x TRELLIS_IO | 10 |
+| `rv32i_serial_mcu` | `rv32i_serial_mcu` | MEM_FILE= | LUT4 | 78 x dff, 859 x lut, 1 x memory 1024x32, 1 x memory 1024x4, 3 x memrd, 2 x memwr | 14 |
+| `rv32i_serial_mcu` | `rv32i_serial_mcu` | MEM_FILE= | LUT6 | 78 x dff, 702 x lut, 1 x memory 1024x32, 1 x memory 1024x4, 3 x memrd, 2 x memwr | 13 |
+| `rv32i_serial_mcu` | `rv32i_serial_mcu` | MEM_FILE= | iCE40 HX1K | 48 x SB_CARRY, 7 x SB_DFF, 248 x SB_DFFE, 71 x SB_DFFER, 41 x SB_DFFES, 46 x SB_DFFR, 1 x SB_GB, 133 x SB_IO, 920 x SB_LUT4, 10 x SB_RAM40_4K | 13 |
+| `rv32i_serial_mcu` | `rv32i_serial_mcu` | MEM_FILE= | ECP5 45F | 31 x CCU2C, 1 x DCCA, 6 x DP16KD, 805 x LUT4, 409 x TRELLIS_FF, 133 x TRELLIS_IO | 13 |
 | `rv32imac` | `rv32imac` | EXT_M=0, EXT_A=0, EXT_C=0, EXT_U=0, BRANCH_PRED=0 | LUT4 | 69 x dff, 3743 x lut, 1 x memory 32x32, 2 x memrd, 1 x memwr | 53 |
 | `rv32imac` | `rv32imac` | EXT_M=0, EXT_A=0, EXT_C=0, EXT_U=0, BRANCH_PRED=0 | LUT6 | 69 x dff, 2904 x lut, 1 x memory 32x32, 2 x memrd, 1 x memwr | 47 |
 | `rv32imac` | `rv32imac` | EXT_M=0, EXT_A=0, EXT_C=0, EXT_U=0, BRANCH_PRED=0 | iCE40 HX1K | 336 x SB_CARRY, 662 x SB_DFFER, 203 x SB_DFFR, 1 x SB_GB, 720 x SB_IO, 3279 x SB_LUT4, 4 x SB_RAM40_4K | 45 |

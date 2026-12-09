@@ -382,6 +382,18 @@ const VARIANTS: &[Variant] = &[
         top: "rv32i",
         params: &[("REGFILE_BRAM", "1")],
     },
+    // rv32i_serial at its default four bits a clock, with and without its
+    // machine-mode CSRs; `ip/cpu/rv32i_serial/README.md` has every width.
+    Variant {
+        package: "rv32i_serial",
+        top: "rv32i_serial",
+        params: &[("CHUNK", "4"), ("CSR", "1")],
+    },
+    Variant {
+        package: "rv32i_serial",
+        top: "rv32i_serial",
+        params: &[("CHUNK", "4"), ("CSR", "0")],
+    },
     // The microcontroller around rv32i_serial, with no firmware image:
     // a library build has no file to give `$readmemh`, and the RAM costs
     // the same block RAMs empty or full. An override is taken as written,
