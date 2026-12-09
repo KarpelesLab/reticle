@@ -138,7 +138,16 @@ fn design_from(sources: &[(String, String)]) -> Design {
     }
     assert!(!diags.has_errors(), "{}", diags.render(&map));
     let refs: Vec<_> = files.iter().collect();
-    let options = ElabOptions::new(Dialect::Verilog2005).with_top("n64_rsp");
+    // Every test elaborates with the save-state ports built (`SS_ENABLE`
+    // on). In simulation the parameter costs nothing — it does not change
+    // RAM inference, which the compiled sim does not model — and the
+    // functional tests simply leave `ss_we` and the save-port write
+    // enables low, so the core behaves exactly as with the ports absent.
+    // `a_saved_state_restores_and_the_rsp_retraces_itself` is the one test
+    // that drives them.
+    let options = ElabOptions::new(Dialect::Verilog2005)
+        .with_top("n64_rsp")
+        .with_param("SS_ENABLE", "1");
     let design = elaborate(&refs, &options, &mut diags);
     assert!(!diags.has_errors(), "{}", diags.render(&map));
     design.expect("a design")
@@ -308,6 +317,23 @@ impl<'d> Rsp<'d> {
             ("rd_data", 18, 0),
             ("rd_last", 1, 0),
             ("rst_n", 1, 0),
+            // The save-state inputs are held quiescent, so `ss_load` is low
+            // and every save port is idle: the functional tests never touch
+            // them.
+            ("ss_we", 1, 0),
+            ("ss_i", 1532, 0),
+            ("ss_imem_we", 1, 0),
+            ("ss_imem_addr", 10, 0),
+            ("ss_imem_wd", 32, 0),
+            ("ss_dmem_we", 1, 0),
+            ("ss_dmem_addr", 10, 0),
+            ("ss_dmem_wd", 32, 0),
+            ("ss_regs_we", 1, 0),
+            ("ss_regs_addr", 5, 0),
+            ("ss_regs_din", 32, 0),
+            ("ss_vreg_we", 1, 0),
+            ("ss_vreg_addr", 5, 0),
+            ("ss_vreg_din", 128, 0),
         ] {
             let net = rsp.net_named(name);
             rsp.sim.set(net, Logic::from_u64(value, width));
@@ -1345,4 +1371,343 @@ fn a_broken_arbiter_does_not_pass() {
         assert!(caught, "an RSP in which {what} passes");
         println!("caught: {what}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Save-state round-trip
+// ---------------------------------------------------------------------------
+
+/// The save ports of `n64_rsp`, gathered for the round-trip test.
+struct SaveState {
+    o: NetHandle,
+    i: NetHandle,
+    we: NetHandle,
+    imem_addr: NetHandle,
+    imem_we: NetHandle,
+    imem_wd: NetHandle,
+    imem_rd: NetHandle,
+    dmem_addr: NetHandle,
+    dmem_we: NetHandle,
+    dmem_wd: NetHandle,
+    dmem_rd: NetHandle,
+    regs_addr: NetHandle,
+    regs_we: NetHandle,
+    regs_din: NetHandle,
+    regs_dout: NetHandle,
+    vreg_addr: NetHandle,
+    vreg_we: NetHandle,
+    vreg_din: NetHandle,
+    vreg_dout: NetHandle,
+}
+
+/// What a save captured: the scalar vector and the four memories, each as
+/// the save port reads it (IMEM and DMEM word by word, the two register
+/// files register by register).
+struct Snapshot {
+    scalar: Logic,
+    imem: Vec<Logic>,
+    dmem: Vec<Logic>,
+    regs: Vec<Logic>,
+    vreg: Vec<Logic>,
+}
+
+impl SaveState {
+    fn of(r: &Rsp) -> SaveState {
+        let n = |s: &str| r.net_named(s);
+        SaveState {
+            o: n("ss_o"),
+            i: n("ss_i"),
+            we: n("ss_we"),
+            imem_addr: n("ss_imem_addr"),
+            imem_we: n("ss_imem_we"),
+            imem_wd: n("ss_imem_wd"),
+            imem_rd: n("ss_imem_rd"),
+            dmem_addr: n("ss_dmem_addr"),
+            dmem_we: n("ss_dmem_we"),
+            dmem_wd: n("ss_dmem_wd"),
+            dmem_rd: n("ss_dmem_rd"),
+            regs_addr: n("ss_regs_addr"),
+            regs_we: n("ss_regs_we"),
+            regs_din: n("ss_regs_din"),
+            regs_dout: n("ss_regs_dout"),
+            vreg_addr: n("ss_vreg_addr"),
+            vreg_we: n("ss_vreg_we"),
+            vreg_din: n("ss_vreg_din"),
+            vreg_dout: n("ss_vreg_dout"),
+        }
+    }
+
+    /// A save: `ss_o` and every memory word, all read combinationally with
+    /// no clock, so the whole capture is one instant of the core's state.
+    fn save(&self, r: &mut Rsp) -> Snapshot {
+        let read = |r: &mut Rsp, addr: NetHandle, data: NetHandle, n: u64, bits: u32| {
+            (0..n)
+                .map(|idx| {
+                    r.sim.set(addr, Logic::from_u64(idx, bits));
+                    r.sim.get(data)
+                })
+                .collect::<Vec<Logic>>()
+        };
+        Snapshot {
+            scalar: r.sim.get(self.o),
+            imem: read(r, self.imem_addr, self.imem_rd, 1024, 10),
+            dmem: read(r, self.dmem_addr, self.dmem_rd, 1024, 10),
+            regs: read(r, self.regs_addr, self.regs_dout, 32, 5),
+            vreg: read(r, self.vreg_addr, self.vreg_dout, 32, 5),
+        }
+    }
+
+    /// Streams one memory back, the given write port held high across the
+    /// pass. `ss_we` must already be high so the core stands frozen; its
+    /// own writes of the memory are off while it is.
+    fn stream(
+        &self,
+        r: &mut Rsp,
+        addr: NetHandle,
+        we: NetHandle,
+        wd: NetHandle,
+        bits: u32,
+        words: &[Logic],
+    ) {
+        r.sim.set(we, Logic::from_u64(1, 1));
+        for (idx, word) in words.iter().enumerate() {
+            r.sim.set(
+                addr,
+                Logic::from_u64(u64::try_from(idx).expect("small"), bits),
+            );
+            r.sim.set(wd, word.clone());
+            r.sim.step();
+        }
+        r.sim.set(we, Logic::from_u64(0, 1));
+    }
+
+    /// A restore: hold `ss_we` so the core freezes at `snapshot.scalar`,
+    /// stream each memory back under it, then let go. `scribble` first
+    /// overwrites every memory with a value nothing in the snapshot holds,
+    /// so that a restore path left out shows as a divergence rather than a
+    /// memory that happened to be right already (IMEM in particular is
+    /// never written by the core, so without this its restore would be
+    /// untested).
+    fn restore(&self, r: &mut Rsp, snapshot: &Snapshot) {
+        r.sim.set(self.we, Logic::from_u64(1, 1));
+        r.sim.set(self.i, snapshot.scalar.clone());
+
+        let junk32 = |n: usize| vec![Logic::from_u64(0xA5A5_5A5A, 32); n];
+        let junk128 = vec![
+            Logic::from_u64(0xA5A5_5A5A_A5A5_5A5A, 64)
+                .concat(&Logic::from_u64(0x5A5A_A5A5_5A5A_A5A5, 64));
+            32
+        ];
+        self.stream(
+            r,
+            self.imem_addr,
+            self.imem_we,
+            self.imem_wd,
+            10,
+            &junk32(1024),
+        );
+        self.stream(
+            r,
+            self.dmem_addr,
+            self.dmem_we,
+            self.dmem_wd,
+            10,
+            &junk32(1024),
+        );
+        self.stream(
+            r,
+            self.regs_addr,
+            self.regs_we,
+            self.regs_din,
+            5,
+            &junk32(32),
+        );
+        self.stream(r, self.vreg_addr, self.vreg_we, self.vreg_din, 5, &junk128);
+
+        self.stream(
+            r,
+            self.imem_addr,
+            self.imem_we,
+            self.imem_wd,
+            10,
+            &snapshot.imem,
+        );
+        self.stream(
+            r,
+            self.dmem_addr,
+            self.dmem_we,
+            self.dmem_wd,
+            10,
+            &snapshot.dmem,
+        );
+        self.stream(
+            r,
+            self.regs_addr,
+            self.regs_we,
+            self.regs_din,
+            5,
+            &snapshot.regs,
+        );
+        self.stream(
+            r,
+            self.vreg_addr,
+            self.vreg_we,
+            self.vreg_din,
+            5,
+            &snapshot.vreg,
+        );
+
+        r.sim.set(self.we, Logic::from_u64(0, 1));
+    }
+}
+
+/// A rich mid-flight state saved, the core free-run and its `ss_o` traced
+/// every clock, the save restored and the same clocks replayed: the two
+/// traces must be identical. The scalar vector rides `ss_o` and is loaded
+/// in the held `ss_we`; the four block RAMs — IMEM, DMEM, the scalar
+/// register file and the 4096-bit vector register file — are streamed
+/// through their addressed save ports, never a parallel restore, so the
+/// default build keeps inferring them as RAM.
+///
+/// Why it is sharp. Three guards stand after the restore. The scalar
+/// vector is compared whole (`ss_o == snapshot.scalar`), and then every
+/// clock of the replay against the ground trace: a scalar the free-run
+/// moved — the accumulator, the products, the program counter, the state,
+/// the operand latches — that is dropped from the restore keeps its
+/// post-run value and shows at once, even where the continuation never
+/// reads it. The four memories are read back and compared directly; since
+/// `restore` first scribbles each with a pattern the snapshot never held,
+/// a dropped memory stream shows whether or not the program would touch
+/// that word (IMEM, which the core never writes, is covered only because
+/// of the scribble). The non-vacuity check on the accumulator guarantees
+/// the save point is live state, not a reset the restore need not have
+/// reproduced.
+///
+/// Verified sharp by hand, each reverted: routing `acc` to a scratch
+/// register in the restore branch (the scalar comparison and the replay
+/// both fail); disabling the product `p_r` restore (the replay fails);
+/// and skipping the IMEM stream and the vector-register stream in
+/// `restore` (the memory read-back fails). The DMEM and register-file
+/// streams are the same read-back comparison, term for term.
+///
+/// What it does not catch: a scalar flip-flop the free-run leaves at its
+/// reset value — the DMA-queue and signal registers, with a program that
+/// does no DMA — is carried on `ss_o` and restored but is not told from a
+/// drop here, since both runs read it the same (the known limitation of a
+/// trace-equality save-state test). And, being pure simulation, nothing
+/// about RAM inference on a part: that rests on `SS_ENABLE` gating every
+/// save-port write, read by eye.
+#[test]
+fn a_saved_state_restores_and_the_rsp_retraces_itself() {
+    let design = rsp_design();
+    // A sweep of the func-0..15 vector ops — the multiplies and the
+    // multiply-accumulates. It keeps the accumulator, the products, the
+    // operand latches, the flags and the vector registers all churning
+    // back to back, and does no DMA, so nothing but the clock moves while
+    // a restore streams the memories back and the save point lands on live
+    // state rather than something already dead.
+    let case = committed_cases()
+        .iter()
+        .find(|c| c.name == "sweep_ops_00")
+        .expect("the sweep_ops_00 case");
+
+    let mut r = Rsp::new(design);
+    let ss = SaveState::of(&r);
+    for (&i, &w) in &case.imem {
+        r.port(R_IMEM + u64::from(i), Some(w));
+    }
+    for (&i, &w) in &case.dmem {
+        r.port(R_DMEM + u64::from(i), Some(w));
+    }
+    r.port(R_PC, Some(0));
+    r.port(R_STATUS, Some(1)); // clear HALT: the core runs
+
+    // Into a rich mid-flight state: run past the prologue's loads until
+    // the accumulator (the low 384 bits of `ss_o`) is non-zero and the
+    // core is mid vector-arithmetic, then a few clocks more. This keeps
+    // the save point off reset and on live state without pinning a clock
+    // count to the program.
+    const TRACE: u64 = 40;
+    let mut setup = 0;
+    while r.sim.get(ss.o).slice(383, 0) == Logic::zero(384) {
+        r.clock();
+        setup += 1;
+        assert!(
+            setup < 2000 && r.get(r.halted) == 0,
+            "the accumulator never came alive before the program ended"
+        );
+    }
+    for _ in 0..8 {
+        r.clock();
+    }
+    assert_eq!(
+        r.get(r.halted),
+        0,
+        "the setup halted the core before the save"
+    );
+
+    let snapshot = ss.save(&mut r);
+
+    // Not vacuous: the save must have moved the core off reset.
+    let reset_scalar = Rsp::new(design).sim.get(ss.o);
+    assert_ne!(
+        snapshot.scalar, reset_scalar,
+        "the setup left the core at reset; the round-trip would be vacuous"
+    );
+
+    // Free-run from the save, tracing `ss_o` every clock.
+    let mut ground = Vec::new();
+    for _ in 0..TRACE {
+        r.clock();
+        ground.push(r.sim.get(ss.o));
+    }
+    assert_eq!(
+        r.get(r.halted),
+        0,
+        "the core halted during the traced run; shorten TRACE"
+    );
+
+    // The scalar restore is only proven sharp for state the free-run
+    // actually moved: a field static across the trace reads the same
+    // whether or not it is restored. The accumulator rides the low 384
+    // bits of `ss_o`; assert it changed, so that dropping it from the
+    // restore would be caught here rather than slipping through.
+    let post = r.sim.get(ss.o);
+    assert_ne!(
+        post.slice(383, 0),
+        snapshot.scalar.slice(383, 0),
+        "the accumulator did not move during the trace; the save point is dead for it"
+    );
+
+    // Restore and replay the same clocks.
+    ss.restore(&mut r, &snapshot);
+    assert_eq!(
+        r.sim.get(ss.o),
+        snapshot.scalar,
+        "restore did not reproduce the saved scalar state"
+    );
+    let after = ss.save(&mut r);
+    assert!(
+        after.imem == snapshot.imem
+            && after.dmem == snapshot.dmem
+            && after.regs == snapshot.regs
+            && after.vreg == snapshot.vreg,
+        "restore did not reproduce the four memories"
+    );
+
+    let mut replay = Vec::new();
+    for _ in 0..TRACE {
+        r.clock();
+        replay.push(r.sim.get(ss.o));
+    }
+
+    assert_eq!(
+        ground, replay,
+        "the restored core did not retrace its state"
+    );
+    println!(
+        "saved {} scalar bits plus four memories, traced {TRACE} clocks, restored and retraced \
+         them exactly",
+        snapshot.scalar.width()
+    );
 }

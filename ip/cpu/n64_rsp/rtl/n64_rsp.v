@@ -113,7 +113,9 @@
 //   is said to have there. Nothing arbitrates the memories as the part
 //   does (it does not: the processor wins and the RSP's access is lost);
 //   here the processor waits.
-module n64_rsp (
+module n64_rsp #(
+    parameter SS_ENABLE = 0
+) (
     input  wire        clk,
     input  wire        rst_n,
 
@@ -161,8 +163,65 @@ module n64_rsp (
     output wire        dbg_step,
     output wire [11:0] dbg_pc,
     output wire [4:0]  dbg_reg,
-    output wire [31:0] dbg_data
+    output wire [31:0] dbg_data,
+
+    // Save-state. `ss_o` is every functional scalar flip-flop of the core
+    // — the program counter, the SP registers, the DMA engine, the vector
+    // unit's accumulator, flags and operand latches, the reciprocal
+    // pipeline, the processor-port and XBUS latches, and the eight
+    // registered products — concatenated in the fixed order documented at
+    // the `SS_*` localparams below. To restore, drive `ss_i` with a value
+    // read from `ss_o` and hold `ss_we` high: while it is high the core is
+    // frozen at `ss_i` (its normal updates and its own writes of the four
+    // memories are suppressed) so the four addressed memory ports can be
+    // streamed back under it; the last `ss_we` edge leaves every scalar at
+    // `ss_i`. Width is `SS_W` (1532). Everything here is parameter-gated:
+    // with `SS_ENABLE` zero `ss_we` does nothing and the memory save
+    // ports are compile-time dead, so the block RAMs keep inferring and a
+    // consumer that leaves it off pays nothing.
+    output wire [1531:0] ss_o,
+    input  wire [1531:0] ss_i,
+    input  wire          ss_we,
+
+    // The four memories are block RAM and cannot ride `ss_o`; each has an
+    // addressed save port that borrows its write port. IMEM and DMEM are
+    // word-addressed exactly as the processor's register port sees them
+    // (DMEM's sixteen byte lanes gathered into the 32-bit word index its
+    // low two bits choose); the two register files by register number.
+    // Every `ss_*_rd`/`ss_*_dout` is a combinational read, so a save is
+    // one settle and no clock; every write lands on an `ss_*_we` edge.
+    input  wire [9:0]    ss_imem_addr,
+    input  wire          ss_imem_we,
+    input  wire [31:0]   ss_imem_wd,
+    output wire [31:0]   ss_imem_rd,
+    input  wire [9:0]    ss_dmem_addr,
+    input  wire          ss_dmem_we,
+    input  wire [31:0]   ss_dmem_wd,
+    output wire [31:0]   ss_dmem_rd,
+    input  wire [4:0]    ss_regs_addr,
+    input  wire          ss_regs_we,
+    input  wire [31:0]   ss_regs_din,
+    output wire [31:0]   ss_regs_dout,
+    input  wire [4:0]    ss_vreg_addr,
+    input  wire          ss_vreg_we,
+    input  wire [127:0]  ss_vreg_din,
+    output wire [127:0]  ss_vreg_dout
 );
+    // -----------------------------------------------------------------
+    // Save-state. `ss_load` is the one gate: set only when SS_ENABLE is
+    // nonzero and `ss_we` is high, it both selects the scalar restore
+    // branch of the main process and holds every memory's ordinary write
+    // enable clear so a streamed restore stands alone. The scalar vector
+    // runs [SS_SCALAR .. ] then the eight products [SS_P .. ]; the order
+    // inside SS_SCALAR matches the `ss_o` concatenation and the restore
+    // branch, assigned side by side so they cannot drift.
+    // -----------------------------------------------------------------
+    localparam SS_SCALAR   = 0;
+    localparam SS_SCALAR_W = 1260;
+    localparam SS_P        = SS_SCALAR_W;       // 1260: eight 34-bit products
+    localparam SS_P_W      = 272;               // 8 * 34
+    localparam SS_W        = SS_P + SS_P_W;     // 1532
+    wire ss_load = (SS_ENABLE != 0) & ss_we;
     localparam [3:0] S_IDLE = 4'd0;
     localparam [3:0] S_EXEC = 4'd1;
     localparam [3:0] S_MEM  = 4'd2;
@@ -246,28 +305,62 @@ module n64_rsp (
     wire [9:0]  im_addr;
     wire        im_we;
     wire [31:0] im_wd;
+    // The save port borrows the one write port, the way the SNES/ppu OAM
+    // save port does: a single muxed write, never a second one, so the
+    // block RAM shape is unchanged. The save side of every mux is behind a
+    // literal-parameter gate, so with SS_ENABLE zero it folds away and the
+    // save inputs leave no trace — the memory keeps its one clocked write
+    // and one clocked read and infers as block RAM.
+    wire        im_ss_wr = (SS_ENABLE != 0) & ss_imem_we;
+    wire        im_we_mx = im_ss_wr | (im_we & ~ss_load);
+    wire [9:0]  im_aw_mx = im_ss_wr ? ss_imem_addr : im_addr;
+    wire [31:0] im_wd_mx = im_ss_wr ? ss_imem_wd   : im_wd;
     always @(posedge clk) begin
-        if (im_we) imem[im_addr] <= im_wd;
+        if (im_we_mx) imem[im_aw_mx] <= im_wd_mx;
         im_q <= imem[im_addr];
     end
+    // The read is behind the same gate: with SS_ENABLE zero the
+    // `imem[...]` read vanishes, so IMEM keeps only its clocked read. An
+    // asynchronous read port would force it to flip-flops even unused.
+    assign ss_imem_rd = (SS_ENABLE != 0) ? imem[ss_imem_addr] : 32'd0;
 
     wire [127:0] dl_addr;           // eight bits a lane, lane 0 at the top
     wire [15:0]  dl_we;             // bit i is lane i
     wire [127:0] dl_wd;
     wire [127:0] dl_q;
     genvar g;
+    // The save port borrows these sixteen write ports. Lane g holds byte
+    // `g % 4` (byte 0 the highest) of word-group `g / 4`, which is the
+    // group the word index's low two bits choose; its line is the word
+    // index's high eight bits. `ss_dmem_q` is every lane's byte at that
+    // line, gathered below into the one 32-bit word the port reads.
+    wire [127:0] ss_dmem_q;
     generate
         for (g = 0; g < 16; g = g + 1) begin : g_dm
             reg  [7:0] mem [0:255];
             reg  [7:0] q;
             wire [7:0] ad = dl_addr[127 - 8 * g -: 8];
+            // One muxed write, the save side behind the literal-parameter
+            // gate so it folds away at SS_ENABLE zero and the lane keeps
+            // its single clocked write and read.
+            wire       dm_ss_wr = (SS_ENABLE != 0) & ss_dmem_we & (ss_dmem_addr[1:0] == g / 4);
+            wire       dm_we_mx = dm_ss_wr | (dl_we[g] & ~ss_load);
+            wire [7:0] dm_aw_mx = dm_ss_wr ? ss_dmem_addr[9:2] : ad;
+            wire [7:0] dm_wd_mx = dm_ss_wr ? ss_dmem_wd[31 - 8 * (g % 4) -: 8]
+                                           : dl_wd[127 - 8 * g -: 8];
             always @(posedge clk) begin
-                if (dl_we[g]) mem[ad] <= dl_wd[127 - 8 * g -: 8];
+                if (dm_we_mx) mem[dm_aw_mx] <= dm_wd_mx;
                 q <= mem[ad];
             end
             assign dl_q[127 - 8 * g -: 8] = q;
+            assign ss_dmem_q[127 - 8 * g -: 8] =
+                (SS_ENABLE != 0) ? mem[ss_dmem_addr[9:2]] : 8'd0;
         end
     endgenerate
+    assign ss_dmem_rd = (ss_dmem_addr[1:0] == 2'd0) ? ss_dmem_q[127:96]
+                      : (ss_dmem_addr[1:0] == 2'd1) ? ss_dmem_q[95:64]
+                      : (ss_dmem_addr[1:0] == 2'd2) ? ss_dmem_q[63:32]
+                      :                               ss_dmem_q[31:0];
 
     // Sixteen bytes rotated: byte i of the result is byte i + n of the
     // argument. Two stages of four ways each.
@@ -315,9 +408,16 @@ module n64_rsp (
     wire        rf_we;
     wire [4:0]  rf_wa;
     wire [31:0] rf_wd;
+    // One muxed write, the save side behind the literal-parameter gate so
+    // it folds away at SS_ENABLE zero and `regs` is left exactly as it was.
+    wire        rf_ss_wr = (SS_ENABLE != 0) & ss_regs_we;
+    wire        rf_we_mx = rf_ss_wr | (rf_we & ~ss_load);
+    wire [4:0]  rf_wa_mx = rf_ss_wr ? ss_regs_addr : rf_wa;
+    wire [31:0] rf_wd_mx = rf_ss_wr ? ss_regs_din  : rf_wd;
     always @(posedge clk) begin
-        if (rf_we) regs[rf_wa] <= rf_wd;
+        if (rf_we_mx) regs[rf_wa_mx] <= rf_wd_mx;
     end
+    assign ss_regs_dout = (SS_ENABLE != 0) ? regs[ss_regs_addr] : 32'd0;
     wire [31:0] a = (rs == 5'd0) ? 32'd0 : regs[rs];
     wire [31:0] b = (rt == 5'd0) ? 32'd0 : regs[rt];
 
@@ -330,17 +430,22 @@ module n64_rsp (
     wire [4:0]   vw_addr;
     wire [7:0]   vw_we;
     wire [127:0] vw_data;
-    n64_rsp_vreg u_vreg (
-        .clk    (clk),
-        .ra     (rd),
-        .qa     (qa),
-        .rb     (rt),
-        .qb     (qb),
-        .spread (v_spread),
-        .turn   (ir[10:8]),
-        .wa     (vw_addr),
-        .we     (vw_we),
-        .wd     (vw_data)
+    n64_rsp_vreg #(.SS_ENABLE (SS_ENABLE)) u_vreg (
+        .clk     (clk),
+        .ra      (rd),
+        .qa      (qa),
+        .rb      (rt),
+        .qb      (qb),
+        .spread  (v_spread),
+        .turn    (ir[10:8]),
+        .wa      (vw_addr),
+        // Held clear while a restore streams, so the save port stands alone.
+        .we      (vw_we & {8{~ss_load}}),
+        .wd      (vw_data),
+        .ss_addr (ss_vreg_addr),
+        .ss_we   (ss_vreg_we),
+        .ss_din  (ss_vreg_din),
+        .ss_dout (ss_vreg_dout)
     );
 
     // Byte `j` of a register, byte 0 the highest: a multiplexer, sixteen
@@ -851,9 +956,11 @@ module n64_rsp (
             wire signed [33:0] pp = ma * mb;
             reg  [33:0] p_r;
             always @(posedge clk) begin
-                if (in_exec) p_r <= pp;
+                if (ss_load)      p_r <= ss_i[SS_P + 34 * g +: 34];
+                else if (in_exec) p_r <= pp;
             end
             assign p_all[34 * g +: 34] = p_r;
+            assign ss_o[SS_P + 34 * g +: 34] = p_r;
         end
         // The accumulator and the flags are kept so that the four lanes
         // about to be computed are always the low half: each cycle of the
@@ -1160,6 +1267,21 @@ module n64_rsp (
     wire sema_rd = (x_done & x_c0rd & (rd[2:0] == 3'd7))
                  | (rp_sp_rd & (rq_addr[4:2] == 3'd7));
 
+    // Every scalar flip-flop, in the order the restore branch below loads
+    // them. This assign and that branch are the only two places the order
+    // appears; keep them identical.
+    assign ss_o[SS_SCALAR +: SS_SCALAR_W] =
+        {state, pc, npc, ir_r, m_a,
+         halted, broke, sstep, intbreak, sig, intr, sema,
+         dma_mem, dma_ram, dma_busy, dma_seen, dma_out, dma_st, dma_half, dma_beat,
+         dma_row, dma_left, dma_cnt, dma_skip, dma_buf,
+         p_mem, p_ram, p_mem_v, p_ram_v, q_full, q_out, q_row, q_cnt, q_skip,
+         vco, vcc, vce, vs_r, vt_r, rc_lane, div_in, div_out, div_dp, rc_data,
+         rc_mask, rc_min, rc_zero, rc_amt,
+         rp_busy, rq, rq_we, rq_addr, rq_wdata, rp_done, xb_busy, xb_done, xb_half,
+         xb_data, rp_out, spread_r, ph1_r, v_ctl_r, rp_mem, rp_imem, wq_sel, rp_data,
+         acc};
+
     integer k;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -1230,6 +1352,23 @@ module n64_rsp (
             wq_sel   <= 2'd0;
             rp_data  <= 32'd0;
             acc      <= 384'd0;
+        end else if (ss_load) begin
+            // ---- a save-state restore ----
+            // Load every scalar flip-flop from `ss_i`, the whole vector on
+            // the edge, in the order `ss_o` above concatenates them. While
+            // `ss_we` is held the core takes this branch every clock, so it
+            // stands frozen at `ss_i` and its memory writes stay off while
+            // the four addressed ports are streamed back under it.
+            {state, pc, npc, ir_r, m_a,
+             halted, broke, sstep, intbreak, sig, intr, sema,
+             dma_mem, dma_ram, dma_busy, dma_seen, dma_out, dma_st, dma_half, dma_beat,
+             dma_row, dma_left, dma_cnt, dma_skip, dma_buf,
+             p_mem, p_ram, p_mem_v, p_ram_v, q_full, q_out, q_row, q_cnt, q_skip,
+             vco, vcc, vce, vs_r, vt_r, rc_lane, div_in, div_out, div_dp, rc_data,
+             rc_mask, rc_min, rc_zero, rc_amt,
+             rp_busy, rq, rq_we, rq_addr, rq_wdata, rp_done, xb_busy, xb_done, xb_half,
+             xb_data, rp_out, spread_r, ph1_r, v_ctl_r, rp_mem, rp_imem, wq_sel, rp_data,
+             acc} <= ss_i[SS_SCALAR +: SS_SCALAR_W];
         end else begin
             // ---- the processor's port ----
             // A request is seen once: not again in the cycle it is being
