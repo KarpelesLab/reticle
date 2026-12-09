@@ -95,7 +95,7 @@ use std::rc::Rc;
 
 use super::arch::{Arch, FastMap, NodeId, RoutingGraph};
 use super::constraints::{Constraints, matches_glob};
-use super::device::{BelRole, Device};
+use super::device::{BelRole, Device, PllDividerRole};
 use crate::ir::emit::{BitView, SigBit};
 use crate::ir::{CellId, CellKind, Design, ModuleId, ModuleRef};
 
@@ -1128,7 +1128,25 @@ fn describe(device: &Device, primitive: &str) -> Option<(String, Vec<(String, St
         .iter()
         .filter(|p| p.name == primitive)
     {
-        kind = Some(BelRole::Pll.keyword().to_owned());
+        // A clock generator whose feedback divider is fractional is an MMCM,
+        // not a plain PLL: the fraction is what lets it reach the frequencies
+        // a PLL cannot (which is why the solver legitimately picks it), and it
+        // has its own site (`mmcm`) with its own register map, so placing it
+        // where a PLL goes builds a clock that never runs. The 7 series' MMCM
+        // writes its feedback to `CLKFBOUT_MULT_F` where its PLL writes
+        // `CLKFBOUT_MULT`; a family with no MMCM site keeps every generator on
+        // its PLL site. (CHECKED: a synthesized `MMCME2_BASE` reaches its
+        // config arm and its bitstream decodes only with this; see
+        // `fpga_xray_freq`.)
+        let fractional = pll
+            .divider(PllDividerRole::Feedback)
+            .is_some_and(|d| d.param.ends_with("_F"));
+        let has_mmcm_site = device.bels.iter().any(|b| b.role == BelRole::Mmcm);
+        kind = Some(if fractional && has_mmcm_site {
+            BelRole::Mmcm.keyword().to_owned()
+        } else {
+            BelRole::Pll.keyword().to_owned()
+        });
         for (role, name) in &pll.ports {
             if !bases.iter().any(|(p, _)| p == name) {
                 bases.push((name.clone(), role.clone()));
