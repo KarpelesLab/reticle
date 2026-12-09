@@ -415,8 +415,16 @@ module h264_deblock #(
     // Stage 3: the six results, and where they go.
     reg        s3_v, s3_vert;
     reg [1:0]  s3_e;
-    reg [2:0]  s3_k;
     reg [47:0] s3_out;          // p2 lowest .. q2 highest
+    // How far the line has turned since it was taken, one copy for each
+    // row of Q, P and L the result can be written into: the write-back
+    // decode reads it in every one of the 99 lookup tables that pick a
+    // byte, and one flip-flop for all of them had one reader 40 tiles
+    // away. `keep` stops synthesis merging the four back into one.
+    (* keep *) reg [2:0] s3_k0;
+    (* keep *) reg [2:0] s3_k1;
+    (* keep *) reg [2:0] s3_k2;
+    (* keep *) reg [2:0] s3_k3;
 
     // -----------------------------------------------------------------
     // Emission
@@ -494,7 +502,10 @@ module h264_deblock #(
     // Where the line taken k rotations ago is now: row 4 - k, column
     // 16 - k (8 - k for chroma). Four rotations bring a row back to
     // row 0, where the next edge takes it the cycle after.
-    wire [2:0] wb_k = s3_k + {2'b00, s3_vert ? rot_v : rot_h};
+    // wb_kr[3 * r +: 3] is the same count, from row r's own copy.
+    wire       wb_rot = s3_vert ? rot_v : rot_h;
+    wire [11:0] wb_kr = {s3_k3 + {2'b00, wb_rot}, s3_k2 + {2'b00, wb_rot},
+                         s3_k1 + {2'b00, wb_rot}, s3_k0 + {2'b00, wb_rot}};
     reg [511:0] qr, pr;
     reg [127:0] lrr;
 
@@ -525,7 +536,7 @@ module h264_deblock #(
         for (r = 0; r < 4; r = r + 1) begin
             for (c = 0; c < 4; c = c + 1) begin
                 for (j = 0; j < 6; j = j + 1) begin
-                    if (v_wb && wb_k == 4 - r && s3_e == c) begin
+                    if (v_wb && wb_kr[3 * r +: 3] == 4 - r && s3_e == c) begin
                         if (4 * c + 1 + j < 4)
                             ln[32 * r + 8 * (4 * c + 1 + j) +: 8] = s3_out[8 * j +: 8];
                         else
@@ -535,9 +546,9 @@ module h264_deblock #(
             end
         end
         for (c = 4; c < 16; c = c + 1) begin
-            if (h_wb && ((luma && c >= 12 && wb_k == 16 - c) ||
-                         (!luma && c >= 4 && c <= 7 && wb_k == 8 - c))) begin
-                for (r = 0; r < 4; r = r + 1) begin
+            for (r = 0; r < 4; r = r + 1) begin
+                if (h_wb && ((luma && c >= 12 && wb_kr[3 * r +: 3] == 16 - c) ||
+                             (!luma && c >= 4 && c <= 7 && wb_kr[3 * r +: 3] == 8 - c))) begin
                     if (r >= 1) pn[128 * r + 8 * c +: 8] = s3_out[8 * (r - 1) +: 8];
                     if (r <= 2) qn[128 * r + 8 * c +: 8] = s3_out[24 + 8 * r +: 8];
                 end
@@ -564,7 +575,9 @@ module h264_deblock #(
             done <= 1'b0;
             qb <= 512'd0; pb <= 512'd0; lr <= 128'd0;
             s1_v <= 1'b0; s1_vert <= 1'b0; s1_chroma <= 1'b0; s1_e <= 2'd0;
-            s1_k <= 3'd0; s2_k <= 3'd0; s3_k <= 3'd0; s1_win <= 64'd0; s1_bs <= 3'd0; s1_alpha <= 8'd0;
+            s1_k <= 3'd0; s2_k <= 3'd0;
+            s3_k0 <= 3'd0; s3_k1 <= 3'd0; s3_k2 <= 3'd0; s3_k3 <= 3'd0;
+            s1_win <= 64'd0; s1_bs <= 3'd0; s1_alpha <= 8'd0;
             s1_beta <= 5'd0; s1_tc0 <= 5'd0;
             s2_v <= 1'b0; s2_vert <= 1'b0; s2_e <= 2'd0; s2_mid <= 138'd0;
             s3_v <= 1'b0; s3_vert <= 1'b0; s3_e <= 2'd0; s3_out <= 48'd0;
@@ -605,7 +618,10 @@ module h264_deblock #(
             if (s2_v) begin
                 s3_vert <= s2_vert;
                 s3_e    <= s2_e;
-                s3_k    <= s2_k + {2'b00, s2_vert ? rot_v : rot_h};
+                s3_k0   <= s2_k + {2'b00, s2_vert ? rot_v : rot_h};
+                s3_k1   <= s2_k + {2'b00, s2_vert ? rot_v : rot_h};
+                s3_k2   <= s2_k + {2'b00, s2_vert ? rot_v : rot_h};
+                s3_k3   <= s2_k + {2'b00, s2_vert ? rot_v : rot_h};
                 s3_out  <= {f_q2, f_q1, f_q0, f_p0, f_p1, f_p2};
             end
             case (ph)
