@@ -315,16 +315,29 @@ measurement that means something.
 
 ## Not done
 
-- **B slices**, as a decoder: `h264_dpb`'s part is built (3 December
+- ~~**B slices**, as a decoder: `h264_dpb`'s part is built (3 December
   2026: both lists, the co-located picture's slot, the scale factors),
   and `status[7]` still says a B slice passed, because the stages behind
-  do not decode one yet. *Until then this item read "list 1, the
-  POC-ordered initial lists, the co-located picture".* Of that part,
-  **the exchange of list 1's first two entries** (8.2.4.2.3) had met no
-  stream when this was written; `craft_b_direct` has it now, the model
-  matches ffmpeg on it and `fault_list_1_not_exchanged` fails. And a B
-  slice's lists are by order count, so **pic_order_cnt_type 1**, below,
-  now makes pictures wrong and not only their order.
+  do not decode one yet.~~ **Stale — the stages behind decode one now**,
+  and this bullet was left under *Not done* after they caught up. By 4
+  December 2026 every B slice of the scope decodes bit-exact to ffmpeg
+  with `status` 0 — CAVLC and CABAC, spatial and temporal direct,
+  default, implicit and explicit weights — as the *B slices* rows of
+  *What is checked* record and `dec_decodes_b_slices`,
+  `dec_decodes_temporal_direct`, `dec_decodes_cabac_b_slices` and
+  `dec_decodes_b_direct_from_a_b_picture_and_crossed_lists` assert.
+  `status[7]` now means a `col_miss` or direct_8x8_inference_flag 0, not
+  "a B slice passed" (`rtl/h264_dpb.v`'s `status` legend). *Verified 10
+  December 2026: those five tests pass and `tests/h264_model.rs` matches
+  ffmpeg on all 71 streams.* *Until 3 December this item read "list 1,
+  the POC-ordered initial lists, the co-located picture".* Of
+  `h264_dpb`'s part, **the exchange of list 1's first two entries**
+  (8.2.4.2.3) had met no stream when this was written; `craft_b_direct`
+  has it now, the model matches ffmpeg on it and
+  `fault_list_1_not_exchanged` fails. And a B slice's reference lists are
+  by order count, so a **pic_order_cnt_type 1** (below) B stream whose
+  output order is not its decoding order would get wrong lists and wrong
+  pictures, not only a wrong order — no stream of the corpus is such.
 - **pic_order_cnt_type 1.** Its expected deltas are SPS syntax the parser
   skips, so `h264_dpb` cannot compute the order count: `status[5]`, and
   the pictures are output in decoding order. A P slice's lists do not use
