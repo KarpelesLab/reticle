@@ -116,6 +116,14 @@ the vector taken, data-relative `mtval`, every computed result — must be
 the shipped one exactly. 29 words in 11 tests were checked the weaker
 way; the harness prints the count.
 
+*Checked later, 2026-12-10:* with GCC 16.2.1 and GNU as
+(`riscv64-unknown-elf-gcc`) installed, the same harness finds **0**
+code-offset words: every test that assembles matches the shipped
+signature word for word, which bears out the explanation (LLVM's
+shorter `li` expansion). GNU as refuses `jalr-01` (`la x0`), so that
+run is 115 of 115 assembled, 1 not assembled. The RTL core's harness
+now applies this same rule (`tests/ip_rv64imac_arch.rs`).
+
 **Is the harness alive?** One-line faults planted in a copy of the model,
 one at a time:
 
