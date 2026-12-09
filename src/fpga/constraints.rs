@@ -819,7 +819,7 @@ impl Constraints {
         };
         self.check_pins(module, device, diags);
         self.check_placement(design, module, device, diags);
-        self.check_timing(design, module, diags);
+        self.check_timing(design, module, device, diags);
     }
 
     fn check_pins(&self, module: &Module, device: &Device, diags: &mut Diagnostics) {
@@ -1205,8 +1205,14 @@ impl Constraints {
         }
     }
 
-    fn check_timing(&self, design: &Design, module: &Module, diags: &mut Diagnostics) {
-        let clock_nets = clock_driven_nets(module);
+    fn check_timing(
+        &self,
+        design: &Design,
+        module: &Module,
+        device: &Device,
+        diags: &mut Diagnostics,
+    ) {
+        let clock_nets = clock_driven_nets(design, module, device);
         // A clock constrained on a net nothing drives is one the design
         // asks a PLL for, and the PLL is fed from a clock constrained on
         // an input port — which then clocks no flip-flop directly and
@@ -1967,7 +1973,7 @@ fn reaches_input_port(module: &Module, name: &str) -> bool {
         .is_some_and(|p| p.dir == PortDir::In)
 }
 
-fn clock_driven_nets(module: &Module) -> Vec<String> {
+fn clock_driven_nets(design: &Design, module: &Module, device: &Device) -> Vec<String> {
     let mut nets = Vec::new();
     for (_, cell) in module.cells.iter() {
         let port = match &cell.kind {
@@ -1988,6 +1994,37 @@ fn clock_driven_nets(module: &Module) -> Vec<String> {
                 if let Some(net) = module.nets.get(edge.net) {
                     nets.push(net.name.as_str().to_owned());
                 }
+            }
+        }
+    }
+    // A clock manager's reference input is a clock sink too: the net
+    // feeding a `CLKIN1`/`CLKIN2`/`CLKFBIN` of an `MMCME2_*` or a
+    // `PLLE2_*` clocks that manager, which the flow then buffers onto the
+    // global network like a flip-flop's clock (issue #16). Without this a
+    // design whose only clocked thing is an MMCM — the pin drives no
+    // flip-flop of its own — was told its reference clock clocked nothing.
+    // The manager primitives and their clock-input ports come from the
+    // device, so this stays family-agnostic. Checked before flattening,
+    // so a manager is still an instance of its primitive (or of a library
+    // wrapper the device also names, `MMCME2_BASE`).
+    let manager_clock_ports = device.manager_clock_input_ports();
+    for (_, instance) in module.instances.iter() {
+        let target = match &instance.module {
+            crate::ir::ModuleRef::Resolved(id) => {
+                design.modules.get(*id).map(|m| m.name.as_str().to_owned())
+            }
+            crate::ir::ModuleRef::Unresolved(name) => Some(name.as_str().to_owned()),
+        };
+        let Some(target) = target else { continue };
+        // A parametrised instance is specialised to a module named
+        // `<primitive>$<params>`, so match the name up to the first `$`.
+        let base = target.split('$').next().unwrap_or(&target);
+        for (port, expr) in &instance.connections {
+            if manager_clock_ports
+                .iter()
+                .any(|(m, p)| m == base && p == port.as_str())
+            {
+                collect_net_names(module, *expr, &mut nets);
             }
         }
     }

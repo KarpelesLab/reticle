@@ -2253,6 +2253,38 @@ impl Device {
         names
     }
 
+    /// The `(primitive, port)` pairs that are a clock manager's clock
+    /// inputs: a `ref` (`CLKIN1`), `clkin2` (`CLKIN2`) or `fb` (`CLKFBIN`)
+    /// of an `MMCME2_*`/`PLLE2_*` bel, and of the `pll` shapes the device
+    /// names (the library wrappers `MMCME2_BASE`/`PLLE2_BASE`). A net that
+    /// drives one of these clocks the manager; the flow buffers it onto the
+    /// global network, and a timing check must not call it idle (issue
+    /// #16). Sorted and without duplicates.
+    pub fn manager_clock_input_ports(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for bel in self
+            .bels
+            .iter()
+            .filter(|b| matches!(b.role, BelRole::Mmcm | BelRole::Pll))
+        {
+            for role in ["ref", "clkin2", "fb"] {
+                if let Some(port) = bel.port(role) {
+                    out.push((bel.name.clone(), port.to_owned()));
+                }
+            }
+        }
+        for pll in &self.clock_resources.plls {
+            for role in ["ref", "clkin2", "fb"] {
+                if let Some(port) = pll.port(role) {
+                    out.push((pll.name.clone(), port.to_owned()));
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// The package pin with the given name.
     pub fn pin(&self, name: &str) -> Option<&Pin> {
         self.pins.iter().find(|p| p.name == name)

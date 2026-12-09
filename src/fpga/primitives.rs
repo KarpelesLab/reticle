@@ -125,7 +125,7 @@
 //! [`Cell::params`]: crate::ir::Cell::params
 //! [`Cell::attrs`]: crate::ir::Cell::attrs
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 
 use super::arch::FastMap;
@@ -9119,12 +9119,27 @@ impl Mapper<'_> {
             // Vivado refuses (`REQP-1975`, `oserdese2_probe` under
             // `run_placed.sh`). A role whose port another role names already
             // (an `IDDR`'s `clkb` is its `C`) is that port once.
+            //
+            // A clock manager's reference input is a clock sink too: `ref`
+            // (`CLKIN1`), the second input `clkin2` (`CLKIN2`) and the
+            // feedback input `fb` (`CLKFBIN`). Vivado takes a clock-capable
+            // pin into an MMCM or a PLL over the global clock network, not
+            // on general interconnect, and an `MMCME2_BASE` fed straight
+            // from the pin never raised `LOCKED` on an XC7A100T while the
+            // same source through a `BUFG` did (issue #16). Left out, the
+            // flow buffered the pin only when it also clocked flip-flops
+            // and otherwise warned the net clocked nothing. The feedback
+            // net the manager closes on itself (`CLKFBOUT` -> `CLKFBIN`)
+            // must stay a plain wire, which `feedback_nets` below keeps off
+            // a buffer; `fb` earns one only when a *pin* drives it.
             .flat_map(|b| {
-                let mut ports: Vec<(String, String)> =
-                    ["dclk", "psclk", "clk", "p0_clk", "p1_clk", "c", "refclk"]
-                        .into_iter()
-                        .filter_map(|role| b.port(role).map(|p| (b.name.clone(), p.to_owned())))
-                        .collect();
+                let mut ports: Vec<(String, String)> = [
+                    "dclk", "psclk", "clk", "p0_clk", "p1_clk", "c", "refclk", "ref", "clkin2",
+                    "fb",
+                ]
+                .into_iter()
+                .filter_map(|role| b.port(role).map(|p| (b.name.clone(), p.to_owned())))
+                .collect();
                 for role in ["clkb", "clkdiv", "clkdivp", "oclk", "oclkb"] {
                     if let Some(p) = b.port(role)
                         && !ports.iter().any(|(_, q)| q == p)
@@ -9133,6 +9148,21 @@ impl Mapper<'_> {
                     }
                 }
                 ports
+            })
+            .collect();
+        // The manager clock inputs that must be on the global network
+        // whatever their fanout: `(primitive, port)` for each clock
+        // manager's `ref` (`CLKIN1`), `clkin2` (`CLKIN2`) and `fb`
+        // (`CLKFBIN`). See [`ClockFanout::forced`].
+        let forced_ports: BTreeSet<(String, String)> = self
+            .device
+            .bels
+            .iter()
+            .filter(|b| matches!(b.role, BelRole::Mmcm | BelRole::Pll))
+            .flat_map(|b| {
+                ["ref", "clkin2", "fb"]
+                    .into_iter()
+                    .filter_map(|role| b.port(role).map(|p| (b.name.clone(), p.to_owned())))
             })
             .collect();
         // Which net each clock pin reads, how many pins that is, and which
@@ -9175,17 +9205,19 @@ impl Mapper<'_> {
             }
         }
         for (id, cell) in module.cells.iter() {
-            let ports: Vec<(usize, String)> = match &cell.kind {
+            // Each sink as `(clock pins, port, must-be-on-the-network)`.
+            let ports: Vec<(usize, String, bool)> = match &cell.kind {
                 CellKind::Dff { .. } => vec![(
                     cell.output("q").map_or(1, |q| {
                         usize::try_from(net_width(module, q)).unwrap_or(1).max(1)
                     }),
                     "clk".to_owned(),
+                    false,
                 )],
                 CellKind::MemRdPort { clocked, .. } | CellKind::MemWrPort { clocked, .. }
                     if *clocked =>
                 {
-                    vec![(1, "clk".to_owned())]
+                    vec![(1, "clk".to_owned(), false)]
                 }
                 CellKind::Blackbox(primitive) => {
                     let mut found = Vec::new();
@@ -9195,7 +9227,9 @@ impl Mapper<'_> {
                         .chain(&port_clocks)
                         .filter(|(name, _)| name == primitive.as_str())
                     {
-                        found.push((1, port.clone()));
+                        let forced =
+                            forced_ports.contains(&(primitive.as_str().to_owned(), port.clone()));
+                        found.push((1, port.clone(), forced));
                     }
                     if found.is_empty() {
                         continue;
@@ -9204,7 +9238,7 @@ impl Mapper<'_> {
                 }
                 _ => continue,
             };
-            for (pins, port) in ports {
+            for (pins, port, forced) in ports {
                 let Some(clk) = cell.input(&port) else {
                     continue;
                 };
@@ -9216,9 +9250,11 @@ impl Mapper<'_> {
                     net,
                     sinks: Vec::new(),
                     pins: 0,
+                    forced: false,
                 });
                 entry.sinks.push((id, port));
                 entry.pins += pins;
+                entry.forced |= forced;
             }
         }
         // A clock the design already buffers itself — the output of a
@@ -9282,11 +9318,45 @@ impl Mapper<'_> {
                 }
             }
         }
-        fanout.retain(|_, entry| !buffered_already.contains(&entry.net));
-        // Highest fanout first, ties broken by name so the choice is
-        // reproducible.
+        // The feedback a clock manager closes on itself: the net its
+        // `fbout` output (`CLKFBOUT`) drives, which reaches its own
+        // `CLKFBIN`. It is the whole feedback loop, and both the flow's own
+        // PLL solver and Vivado assume it is a plain wire — a `BUFG`
+        // dropped into it would add a delay the chosen dividers never
+        // allowed for. So a feedback net stays off a global buffer even
+        // though `CLKFBIN` is a clock sink; the sink earns a buffer only
+        // when a *pin* drives it (external feedback), never the manager's
+        // own output.
+        let mut feedback_nets: Vec<NetId> = Vec::new();
+        for (_, cell) in module.cells.iter() {
+            if let CellKind::Blackbox(primitive) = &cell.kind
+                && let Some(fbout) = self.device.bels.iter().find_map(|b| {
+                    (b.name == primitive.as_str() && matches!(b.role, BelRole::Mmcm | BelRole::Pll))
+                        .then(|| b.port("fbout"))
+                        .flatten()
+                })
+            {
+                for (port, net) in &cell.outputs {
+                    if port.as_str() == fbout {
+                        feedback_nets.push(*net);
+                    }
+                }
+            }
+        }
+        fanout.retain(|_, entry| {
+            !buffered_already.contains(&entry.net) && !feedback_nets.contains(&entry.net)
+        });
+        // A clock that must be on the network first, so a scarce buffer is
+        // never spent on an ordinary clock while a manager's reference
+        // input is left on general interconnect; then highest fanout, ties
+        // broken by name so the choice is reproducible.
         let mut candidates: Vec<(String, ClockFanout)> = fanout.into_iter().collect();
-        candidates.sort_by(|a, b| b.1.pins.cmp(&a.1.pins).then_with(|| a.0.cmp(&b.0)));
+        candidates.sort_by(|a, b| {
+            b.1.forced
+                .cmp(&a.1.forced)
+                .then_with(|| b.1.pins.cmp(&a.1.pins))
+                .then_with(|| a.0.cmp(&b.0))
+        });
 
         let available = self.device.clock_resources.global_buffers;
         let mut used = u32::try_from(buffered_already.len()).unwrap_or(u32::MAX);
@@ -9296,10 +9366,11 @@ impl Mapper<'_> {
                 net,
                 sinks: cells,
                 pins: count,
+                forced,
             },
         ) in candidates
         {
-            if count < self.options.global_buffer_threshold {
+            if !forced && count < self.options.global_buffer_threshold {
                 self.report.clocks.push(ClockMapping {
                     net: name,
                     fanout: count,
@@ -9393,6 +9464,13 @@ struct ClockFanout {
     /// How many clock *pins* that is once the cells are mapped, which is
     /// what the threshold is measured against.
     pins: usize,
+    /// At least one sink *must* be on the global network whatever its
+    /// fanout: a clock manager's reference input (`CLKIN1`, `CLKIN2` or a
+    /// pin-driven `CLKFBIN`). Vivado takes a clock-capable pin into an MMCM
+    /// or a PLL over the clock network, and on the part the manager does
+    /// not lock when the pin reaches it on general interconnect instead
+    /// (issue #16). Such a net earns a buffer below the threshold.
+    forced: bool,
 }
 
 /// Where one read port's muxing output goes, and what to call the cells
