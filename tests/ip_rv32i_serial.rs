@@ -433,8 +433,8 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "a write to x0 lands",
         file: "rv32i_serial.v",
-        find: "(st_exec  & ((wr_exec & rd_nz) |",
-        replace: "(st_exec  & ((wr_exec) |",
+        find: "ra_z  <= (a_row == {RB{1'b0}});",
+        replace: "ra_z  <= 1'b0;",
     },
     Fault {
         name: "MRET leaves mstatus.MIE alone",
@@ -469,8 +469,8 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "mepc keeps the low bits a CSR write gives it",
         file: "rv32i_serial.v",
-        find: "(c_mtvec | c_mepc) & (cnt",
-        replace: "(c_mtvec) & (cnt",
+        find: "((slot_a == SL_MTVEC) | (slot_a == SL_MEPC))",
+        replace: "(slot_a == SL_MTVEC)",
     },
     Fault {
         name: "a write of mcause drops bit 31",

@@ -16,10 +16,12 @@
 //! | `loads_and_stores_every_width_and_offset` | SB, SH, SW at every legal offset and LB, LBU, LH, LHU, LW back, with sign and zero extension |
 //! | `branches_jumps_and_links` | the six branches taken and not, JAL and JALR links and targets, JALR clearing bit 0, AUIPC, LUI |
 //! | `a_recursive_function_on_the_stack` | Fibonacci of 12 by the definition, every frame on a stack |
-//! | `traps_csrs_and_interrupts` | ECALL, EBREAK, an illegal word, misaligned loads, stores, JAL, JALR and a taken branch, each with the `mcause`, `mepc` and `mtval` the privileged manual and `tools/rv32imac_model.py` give; the CSRs read and written; an unknown CSR and a write to a read-only one; the three interrupts with their causes and priority; WFI woken by a line; a `dbg_trap` pulse for each trap, with `dbg_pc` its `mepc` |
-//! | `without_csrs_the_system_opcode_does_nothing` | with CSR = 0, ECALL, EBREAK, MRET and CSR instructions retire as no-ops and the rest of a program runs |
+//! | `traps_csrs_and_interrupts` | ECALL, EBREAK, an illegal word, misaligned loads, stores, JAL, JALR and a taken branch, each with the `mcause`, `mepc` and `mtval` the privileged manual and `tools/rv32imac_model.py` give; the CSRs read and written; an unknown CSR and a write to a read-only one; the three interrupts with their causes and priority; WFI woken by a line; a `dbg_trap` pulse for each trap, with `dbg_pc` its `mepc`, in the first clock of the handler's fetch for an exception and an interrupt alike |
+//! | `without_csrs_every_exception_goes_to_the_trap_vector` | with CSR = 0, an illegal word, every SYSTEM instruction, a misaligned load, store, jump or taken branch each go to `TRAP_VECTOR` having changed nothing, with a `dbg_trap` pulse naming it; what must not trap does not |
+//! | `garbage_in_the_register_store_changes_nothing` | with the register store filled with ones or random values before reset, x0, the CSR immediates, the specified reset values, the low bits of `mtvec` and `mepc`, a trap and RVFI's x0 are all still right |
+//! | `the_register_store_never_reads_where_it_writes` | the cases that once read the store where it was being written in the same clock no longer do |
 //! | `cycles_per_instruction_class` | the clocks each class of instruction takes, counted between retirements, equal the formula the README gives, at every width |
-//! | `the_bus_contract_holds` | every run above checks it: a request is never withdrawn, never changes while it waits, and both addresses are word aligned |
+//! | `the_bus_contract_holds` | every run above checks it: a request is never withdrawn, never changes while it waits, and both addresses are word aligned; and the register store is never read, on either port, at the address written in the same clock |
 //!
 //! What these would not catch: anything the programs do not do. They are
 //! directed, and the operand tables are small; the model comparison is
@@ -83,6 +85,11 @@ fn source() -> Option<String> {
 }
 
 fn design(text: &str, chunk: u32, csr: u32, rvfi: u32) -> Design {
+    design_with(text, chunk, csr, rvfi, &[])
+}
+
+/// [`design`], with more parameters overridden.
+fn design_with(text: &str, chunk: u32, csr: u32, rvfi: u32, more: &[(&str, &str)]) -> Design {
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();
     let id = map.add(SOURCE.to_owned(), text).expect("the source fits");
@@ -94,11 +101,14 @@ fn design(text: &str, chunk: u32, csr: u32, rvfi: u32) -> Design {
         &mut diags,
     );
     assert!(!diags.has_errors(), "{}", diags.render(&map));
-    let options = ElabOptions::new(Dialect::Verilog2005)
+    let mut options = ElabOptions::new(Dialect::Verilog2005)
         .with_top("rv32i_serial")
         .with_param("CHUNK", chunk.to_string().as_str())
         .with_param("CSR", csr.to_string().as_str())
         .with_param("RVFI", rvfi.to_string().as_str());
+    for (name, value) in more {
+        options = options.with_param(*name, *value);
+    }
     let design = elaborate(&[&parsed], &options, &mut diags);
     assert!(!diags.has_errors(), "{}", diags.render(&map));
     design.expect("a design")
@@ -133,6 +143,24 @@ struct Nets {
     dbg_retire: NetHandle,
     dbg_trap: NetHandle,
     dbg_pc: NetHandle,
+    /// The register store's ports, `[rf_we, rf_wa, rf_ra, rf_rb]`, which
+    /// the README lists for a bench: every step checks that no address is
+    /// read on either port in the clock it is written.
+    rf: [NetHandle; 4],
+    /// `[rvfi_valid, rvfi_rs1_addr, rvfi_rs1_rdata, rvfi_rs2_addr,
+    /// rvfi_rs2_rdata]`, watched only when asked for (`RVFI = 1`).
+    rvfi: Option<[NetHandle; 5]>,
+}
+
+/// What the register store holds before reset.
+#[derive(Clone, Copy, Debug)]
+enum Fill {
+    /// What the simulator gives an uninitialised memory: zero.
+    Zero,
+    /// Every bit set.
+    Ones,
+    /// A pseudo-random value in each element, from this seed.
+    Random(u64),
 }
 
 struct Bench<'d> {
@@ -157,6 +185,10 @@ struct Bench<'d> {
     traps: u64,
     /// `dbg_pc` at every `dbg_trap` pulse.
     trap_pcs: Vec<u32>,
+    /// `imem_req` and `imem_addr` in the clock of every `dbg_trap` pulse.
+    trap_fetches: Vec<(u32, u32)>,
+    /// Records `RVFI = 1` gave that named x0 as a source.
+    rvfi_x0_reads: u64,
 }
 
 /// Long enough after an arm for the program to have reached its WFI.
@@ -174,7 +206,19 @@ fn lanes(be: u32) -> u32 {
 
 impl<'d> Bench<'d> {
     fn new(design: &'d Design, program: &[u32], stalls: u64, seed: u64) -> Bench<'d> {
-        let sim = CompiledSim::new(
+        Bench::filled(design, program, stalls, seed, Fill::Zero)
+    }
+
+    /// A bench whose core's register store holds `fill` when it comes out
+    /// of reset, rather than the zeros the simulator would give it.
+    fn filled(
+        design: &'d Design,
+        program: &[u32],
+        stalls: u64,
+        seed: u64,
+        fill: Fill,
+    ) -> Bench<'d> {
+        let mut sim = CompiledSim::new(
             design,
             CompileOptions {
                 zero_init: true,
@@ -188,8 +232,30 @@ impl<'d> Bench<'d> {
                 .collect();
             panic!("not eligible for compiled mode:\n  {}", why.join("\n  "))
         });
+        let top = sim.top_name().to_owned();
+        if !matches!(fill, Fill::Zero) {
+            let path = format!("{top}.rf");
+            let mem = sim
+                .memory(&path)
+                .unwrap_or_else(|| panic!("no memory {path} to fill"));
+            let width = sim.get_mem(mem, 0).expect("an element 0").width();
+            let mut rng = Rng(match fill {
+                Fill::Random(seed) => seed | 1,
+                _ => 1,
+            });
+            for index in 0..sim.mem_len(mem) as u64 {
+                let value = match fill {
+                    Fill::Ones => u64::MAX,
+                    _ => rng.next(),
+                } & ((1_u64 << width) - 1);
+                assert!(
+                    sim.set_mem(mem, index, Logic::from_u64(value, width)),
+                    "element {index} of {path}"
+                );
+            }
+        }
         let net = |name: &str| {
-            let path = format!("{}.{name}", sim.top_name());
+            let path = format!("{top}.{name}");
             sim.net(&path).unwrap_or_else(|| panic!("no net {path}"))
         };
         let n = Nets {
@@ -209,6 +275,8 @@ impl<'d> Bench<'d> {
             dbg_retire: net("dbg_retire"),
             dbg_trap: net("dbg_trap"),
             dbg_pc: net("dbg_pc"),
+            rf: [net("rf_we"), net("rf_wa"), net("rf_ra"), net("rf_rb")],
+            rvfi: None,
         };
         let mut ram = vec![0; RAM_WORDS];
         ram[..program.len()].copy_from_slice(program);
@@ -230,6 +298,8 @@ impl<'d> Bench<'d> {
             retired: 0,
             traps: 0,
             trap_pcs: Vec::new(),
+            trap_fetches: Vec::new(),
+            rvfi_x0_reads: 0,
         };
         for net in [
             bench.n.imem_ready,
@@ -369,6 +439,16 @@ impl<'d> Bench<'d> {
         if d_ok && d_shape[1] != 0 {
             self.write(d_shape[0], d_shape[3], d_shape[2]);
         }
+        let [we, wa, ra, rb] = self.n.rf;
+        if self.get(we) != 0 {
+            let (wa, ra, rb) = (self.get(wa), self.get(ra), self.get(rb));
+            assert!(
+                wa != ra && wa != rb,
+                "clock {}: the register store is written at {wa:#x} while it is read \
+                 there (port a {ra:#x}, port b {rb:#x})",
+                self.cycles
+            );
+        }
         self.sim.step();
         self.cycles += 1;
         if self.get(self.n.dbg_retire) != 0 {
@@ -378,7 +458,43 @@ impl<'d> Bench<'d> {
             self.traps += 1;
             let pc = self.get(self.n.dbg_pc);
             self.trap_pcs.push(pc);
+            let fetch = (self.get(self.n.imem_req), self.get(self.n.imem_addr));
+            self.trap_fetches.push(fetch);
         }
+        if let Some([valid, rs1, rs1v, rs2, rs2v]) = self.n.rvfi
+            && self.get(valid) != 0
+        {
+            for (addr, data) in [(rs1, rs1v), (rs2, rs2v)] {
+                if self.get(addr) == 0 {
+                    self.rvfi_x0_reads += 1;
+                    let value = self.get(data);
+                    assert_eq!(
+                        value, 0,
+                        "clock {}: RVFI reports x0 as {value:#x}",
+                        self.cycles
+                    );
+                }
+            }
+        }
+    }
+
+    /// Watches the `rvfi_*` source fields too, for a core built with
+    /// `RVFI = 1`: x0 must be reported as zero there.
+    fn watch_rvfi(&mut self) {
+        let top = self.sim.top_name().to_owned();
+        let net = |name: &str| {
+            let path = format!("{top}.{name}");
+            self.sim
+                .net(&path)
+                .unwrap_or_else(|| panic!("no net {path}"))
+        };
+        self.n.rvfi = Some([
+            net("rvfi_valid"),
+            net("rvfi_rs1_addr"),
+            net("rvfi_rs1_rdata"),
+            net("rvfi_rs2_addr"),
+            net("rvfi_rs2_rdata"),
+        ]);
     }
 
     /// Runs until the program writes the halt register.
@@ -1055,27 +1171,352 @@ fn traps_csrs_and_interrupts() {
             bench.trap_pcs, mepcs,
             "CHUNK={chunk}: dbg_pc at each dbg_trap"
         );
+        // One rule for exceptions and interrupts alike: the pulse is in
+        // the first clock of the handler's first fetch.
+        for (i, fetch) in bench.trap_fetches.iter().enumerate() {
+            assert_eq!(
+                *fetch,
+                (1, HANDLER),
+                "CHUNK={chunk}: trap {i}: [imem_req, imem_addr] with dbg_trap"
+            );
+        }
     });
 }
 
+/// Where a `CSR = 0` core is told to go on an exception.
+const TRAP_VECTOR: u32 = 0x6000;
+
+/// With `CSR = 0`, every instruction the `CSR = 1` core would trap on —
+/// an illegal word, every SYSTEM instruction (ECALL, EBREAK, MRET, WFI and
+/// the CSR instructions, none of which this build has), a misaligned load
+/// or store, a jump or taken branch to an address that is not a multiple
+/// of four — goes to `TRAP_VECTOR` having changed nothing else: no
+/// register, no memory, no bus access, no link. `dbg_trap` pulses for
+/// each, in the first clock of the fetch from `TRAP_VECTOR`, with `dbg_pc`
+/// the instruction's address. The instructions that must not trap (an
+/// untaken misaligned branch, a JALR whose sum has only bit 0 set, aligned
+/// narrow accesses) do not.
+///
+/// Would catch: any of those cases doing something else (it used to be a
+/// no-op for SYSTEM, and unspecified for the rest: a misaligned JALR left
+/// the pc's bit 1 set while `imem_addr` dropped it); a trap that writes a
+/// register or memory; a `dbg_trap` that is missing, extra, or names the
+/// wrong instruction. Would not catch: encodings this program does not
+/// try; the illegal-instruction decode is shared with `CSR = 1`, where
+/// `traps_csrs_and_interrupts` and the model comparison cover it.
 #[test]
-fn without_csrs_the_system_opcode_does_nothing() {
+fn without_csrs_every_exception_goes_to_the_trap_vector() {
+    let Some(text) = source() else { return };
+    // The handler counts in x29 and goes back to x30.
+    let mut h = Prog::default();
+    h.emit(asm::addi(29, 29, 1)).emit(asm::jalr(0, 30, 0));
+    let handler = h.finish();
+
     let mut c = Checked::new();
-    c.p.li(5, 0x1234).li(6, 0x5678);
-    c.p.emit(asm::ecall())
-        .emit(asm::ebreak())
-        .emit(asm::csrrw(5, MSCRATCH, 6))
-        .emit(asm::csrrs(5, MISA, 0))
-        .emit(asm::mret())
-        .emit(asm::wfi())
-        .emit(asm::addi(7, 5, 1));
-    c.check(5, 0x1234);
-    c.check(7, 0x1235);
+    let mut faults = Vec::new();
+    c.p.li(5, SCRATCH).li(6, 0x5A5A_A5A5).li(7, 0x77).li(29, 0);
+    c.p.li(8, 0x1122_3344).emit(asm::sw(8, 5, 0));
+    // Each fault comes after x30 is set to the address that follows it.
+    let mut fault = |c: &mut Checked, insn: u32| {
+        c.p.emit(asm::auipc(30, 0)).emit(asm::addi(30, 30, 12));
+        faults.push(c.p.at());
+        c.p.emit(insn);
+    };
+    for insn in [
+        asm::illegal(),
+        asm::ecall(),
+        asm::ebreak(),
+        asm::mret(),
+        asm::wfi(),
+        asm::csrrw(7, MSCRATCH, 6),
+        asm::csrrs(7, MISA, 0),
+        asm::csrrwi(7, MSCRATCH, 3),
+        csrrci(7, MSTATUS, 8),
+        asm::lw(7, 5, 1),
+        asm::lw(7, 5, 2),
+        asm::lh(7, 5, 3),
+        asm::lhu(7, 5, 1),
+        asm::sw(6, 5, 2),
+        asm::sh(6, 5, 1),
+        asm::sh(6, 5, 3),
+        asm::jal(7, 6),
+        asm::beq(0, 0, 6),
+        asm::bge(0, 0, -2),
+    ] {
+        fault(&mut c, insn);
+    }
+    // A JALR to a target with bit 1 set, linking into x7: x9 holds an
+    // aligned address, and the sum is two past it.
+    c.p.emit(asm::auipc(9, 0));
+    fault(&mut c, asm::jalr(7, 9, 2 + 8));
+    c.check(29, 19 + 1);
+    // Nothing above wrote x7 or the word at SCRATCH.
+    c.check(7, 0x77);
+    c.p.emit(asm::lw(8, 5, 0));
+    c.check(8, 0x1122_3344);
+    // These do not trap: an untaken misaligned branch, a JALR whose sum
+    // has bit 0 set (it is cleared), aligned narrow accesses.
+    c.p.emit(asm::bne(0, 0, 6));
+    let at = c.p.at();
+    c.p.emit(asm::auipc(9, 0))
+        .emit(asm::jalr(7, 9, 13))
+        .emit(asm::addi(7, 0, 1));
+    c.check(7, at + 8);
+    c.p.emit(asm::lh(8, 5, 2)).emit(asm::sh(6, 5, 2));
+    c.check(8, 0x1122);
+    c.p.emit(asm::lbu(8, 5, 3));
+    c.check(8, 0xA5);
+    c.check(29, 20);
     c.p.halt();
-    let program = c.p.finish();
-    each_width(&program, 0, 2_000, |chunk, bench| {
+    let main = c.p.finish();
+    let at = (TRAP_VECTOR / 4) as usize;
+    let mut program = main.clone();
+    program.resize(at, 0);
+    program.extend(handler);
+
+    let vector = format!("32'h{TRAP_VECTOR:08x}");
+    for chunk in WIDTHS {
+        let design = design_with(&text, chunk, 0, 0, &[("TRAP_VECTOR", vector.as_str())]);
+        for stalls in [0, 3] {
+            let mut bench = Bench::new(&design, &program, stalls, 0xC0 + u64::from(chunk));
+            bench.run(400_000 * (1 + stalls));
+            c.verify(chunk, &bench);
+            assert_eq!(
+                bench.trap_pcs, faults,
+                "CHUNK={chunk}: dbg_pc at each dbg_trap"
+            );
+            for (i, fetch) in bench.trap_fetches.iter().enumerate() {
+                assert_eq!(
+                    *fetch,
+                    (1, TRAP_VECTOR),
+                    "CHUNK={chunk}: trap {i}: [imem_req, imem_addr] with dbg_trap"
+                );
+            }
+        }
+    }
+}
+
+/// The values a program run on a store full of garbage must still give.
+///
+/// Every architectural value that does not depend on x1..x31 holding
+/// anything in particular: x0 through both read ports and as a shift
+/// amount, written and read back; the CSR immediates; the reset values of
+/// `mstatus`, `mie` and `mcause`; bits 1:0 of `mtvec` and `mepc`, which
+/// read zero before anything has written them; a trap and an MRET.
+fn garbage_program(csr: bool) -> (Vec<u32>, Checked, Vec<[u32; 4]>) {
+    let mut c = Checked::new();
+    let mut log = Vec::new();
+    // x0, read on port a, on port b, and as a shift amount.
+    c.p.li(5, 0x8765_4321);
+    c.p.emit(asm::add(7, 0, 0));
+    c.check(7, 0);
+    c.p.emit(asm::addi(7, 0, 5));
+    c.check(7, 5);
+    c.p.emit(asm::sub(7, 0, 5));
+    c.check(7, 0x789A_BCDF);
+    c.p.emit(asm::or(7, 5, 0));
+    c.check(7, 0x8765_4321);
+    c.p.emit(asm::sll(7, 5, 0)).emit(asm::sra(8, 0, 5));
+    c.check(7, 0x8765_4321);
+    c.check(8, 0);
+    c.p.emit(asm::sltu(7, 0, 5)).emit(asm::slt(8, 5, 0));
+    c.check(7, 1);
+    c.check(8, 1);
+    // A write to x0 is dropped.
+    c.p.emit(asm::addi(0, 5, 1))
+        .emit(asm::slt(0, 5, 0))
+        .emit(asm::add(7, 0, 0))
+        .emit(asm::add(8, 5, 0));
+    c.check(7, 0);
+    c.check(8, 0x8765_4321);
+    // x0 as a store's data and a branch's operands.
+    c.p.li(6, SCRATCH)
+        .emit(asm::sw(5, 6, 0))
+        .emit(asm::sw(0, 6, 0));
+    c.p.emit(asm::lw(7, 6, 0));
+    c.check(7, 0);
+    c.p.emit(asm::addi(7, 0, 1))
+        .emit(asm::bne(0, 0, 8))
+        .emit(asm::addi(7, 7, 1));
+    c.check(7, 2);
+    if csr {
+        // The reset values, before anything is written.
+        for (csr, value) in [(MSTATUS, 0x1800), (MIE, 0), (MCAUSE, 0)] {
+            c.p.emit(asm::csrrs(7, csr, 0));
+            c.check(7, value);
+        }
+        for csr in [MTVEC, MEPC] {
+            c.p.emit(asm::csrrs(7, csr, 0)).emit(asm::andi(7, 7, 3));
+            c.check(7, 0);
+        }
+        // The CSR immediates come from the instruction.
+        c.p.emit(asm::csrrwi(0, MSCRATCH, 0x15))
+            .emit(asm::csrrs(7, MSCRATCH, 0));
+        c.check(7, 0x15);
+        c.p.emit(asm::csrrsi(7, MSCRATCH, 0x0A))
+            .emit(asm::csrrs(8, MSCRATCH, 0));
+        c.check(7, 0x15);
+        c.check(8, 0x1F);
+        c.p.emit(csrrci(7, MSCRATCH, 0x13))
+            .emit(asm::csrrs(8, MSCRATCH, 0));
+        c.check(7, 0x1F);
+        c.check(8, 0x0C);
+        c.p.emit(asm::csrrwi(7, MSCRATCH, 0))
+            .emit(asm::csrrs(8, MSCRATCH, 0));
+        c.check(7, 0x0C);
+        c.check(8, 0);
+        // x0 as a CSR source.
+        c.p.emit(asm::csrrw(0, MSCRATCH, 5))
+            .emit(asm::csrrw(7, MSCRATCH, 0))
+            .emit(asm::csrrs(8, MSCRATCH, 0));
+        c.check(7, 0x8765_4321);
+        c.check(8, 0);
+        // A trap, into the handler and back out with MRET.
+        c.p.li(28, LOG).li(5, HANDLER).emit(asm::csrrw(0, MTVEC, 5));
+        log.push([11, c.p.at(), 0, 0x1800]);
+        c.p.emit(asm::ecall());
+        c.p.emit(asm::csrrs(7, MSTATUS, 0));
+        c.check(7, 0x1880);
+    }
+    c.p.halt();
+    let program = if csr {
+        with_handler(&c.p.finish())
+    } else {
+        c.p.finish()
+    };
+    (program, c, log)
+}
+
+/// Nothing architectural depends on what the register store holds before
+/// reset: it is filled with every bit set, and with random values from
+/// three seeds, before the core comes out of reset, and the programs of
+/// [`garbage_program`] still give exactly their values, with and without
+/// CSRs, at every width; with `RVFI = 1`, too, where x0 must be reported
+/// as zero in every record that names it as a source.
+///
+/// Would catch: x0 read out of the store rather than made zero in logic
+/// (it used to rely on the store coming up zero); CSR immediates read out
+/// of literal rows of the store (they used to be); `mtvec` or `mepc`
+/// giving back low bits nothing wrote; a reset value of `mstatus`, `mie`
+/// or `mcause` held in the store. Would not catch: anything that depends
+/// on a register this program writes before it reads it, which garbage
+/// cannot reach; nor the store's real power-up behaviour on a part, which
+/// is not simulated.
+#[test]
+fn garbage_in_the_register_store_changes_nothing() {
+    let Some(text) = source() else { return };
+    for csr in [true, false] {
+        let (program, c, log) = garbage_program(csr);
+        for chunk in WIDTHS {
+            for rvfi in [0, 1] {
+                let design = design(&text, chunk, u32::from(csr), rvfi);
+                for fill in [
+                    Fill::Ones,
+                    Fill::Random(1),
+                    Fill::Random(0xC0FFEE),
+                    Fill::Random((u64::from(chunk) << 40) | 7),
+                ] {
+                    let mut bench = Bench::filled(&design, &program, 1, 0x77, fill);
+                    if rvfi == 1 {
+                        bench.watch_rvfi();
+                    }
+                    bench.run(100_000);
+                    let what = format!("CSR={} RVFI={rvfi} {fill:?}", u32::from(csr));
+                    for (i, want) in c.expect.iter().enumerate() {
+                        let got = bench.word(RESULTS + 4 * i as u32);
+                        assert_eq!(
+                            got, *want,
+                            "CHUNK={chunk} {what}: result {i}: {got:#x} for {want:#x}"
+                        );
+                    }
+                    for (i, entry) in log.iter().enumerate() {
+                        let at = LOG + 16 * i as u32;
+                        let got = [0, 4, 8, 12].map(|o| bench.word(at + o));
+                        assert_eq!(got, *entry, "CHUNK={chunk} {what}: trap {i}");
+                    }
+                    assert_eq!(bench.traps, log.len() as u64, "CHUNK={chunk} {what}: traps");
+                    if rvfi == 1 {
+                        assert!(
+                            bench.rvfi_x0_reads > 10,
+                            "CHUNK={chunk} {what}: RVFI named x0 only {} times",
+                            bench.rvfi_x0_reads
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The register store is never read, on either port, at the address it
+/// is written in the same clock — whether or not the read's data is used.
+/// Every run in this file checks that a clock at a time on the nets
+/// `rf_we`, `rf_wa`, `rf_ra` and `rf_rb`; this program aims at the cases
+/// that once did it: an SLT into one of its own sources, whose bit 0 is
+/// written in the clock after its pass (in the next fetch, or in the
+/// first clock of an interrupt's trap); a byte load from offset 3 into
+/// its own base register (at `CHUNK = 8`, the load's write index ran
+/// level with the unused read index); and shifts by amounts whose whole
+/// chunks run off the end into the source register itself.
+///
+/// Would catch: a read and a write of one address in one clock, on any
+/// path these programs take. Would not catch: a path no program here
+/// takes. The data a colliding read returns was never used, so before
+/// the fix this was a hazard for a block RAM that returns undefined data
+/// or corrupts on such a collision, not a wrong result in simulation.
+#[test]
+fn the_register_store_never_reads_where_it_writes() {
+    let mut c = Checked::new();
+    let mut log: Vec<u32> = Vec::new();
+    c.p.li(28, LOG).li(5, HANDLER).emit(asm::csrrw(0, MTVEC, 5));
+    c.p.li(5, 0x8000_0001).li(6, 3);
+    c.p.emit(asm::slt(5, 5, 6)).emit(asm::sltu(6, 5, 6));
+    c.check(5, 1);
+    c.check(6, 1);
+    c.p.li(7, 9).emit(asm::slti(7, 7, 10));
+    c.check(7, 1);
+    c.p.li(8, SCRATCH).li(9, 0x8899_AABB).emit(asm::sw(9, 8, 0));
+    c.p.emit(asm::lb(8, 8, 3));
+    c.check(8, 0xFFFF_FF88);
+    c.p.li(8, SCRATCH).emit(asm::lbu(8, 8, 3));
+    c.check(8, 0x88);
+    for sh in [14, 16, 20, 24, 27, 28, 30, 31] {
+        c.p.li(5, 0xF234_5678).emit(asm::srai(5, 5, sh));
+        c.check(5, (0xF234_5678_u32 as i32 >> sh) as u32);
+        c.p.li(5, 0xF234_5678).emit(asm::slli(5, 5, sh));
+        c.check(5, 0xF234_5678_u32 << sh);
+        c.p.li(5, 0xF234_5678).li(6, sh).emit(asm::srl(5, 5, 6));
+        c.check(5, 0xF234_5678_u32 >> sh);
+    }
+    // An interrupt taken after an SLT into its own source: the timer is
+    // armed, and comes while the core runs a long row of them.
+    c.p.li(5, 0x080)
+        .emit(asm::csrrw(0, MIE, 5))
+        .emit(asm::csrrsi(0, MSTATUS, 8));
+    c.p.li(26, DEV_ARM)
+        .li(5, 2)
+        .li(8, 0)
+        .emit(asm::sw(5, 26, 0));
+    let row = c.p.at();
+    for _ in 0..120 {
+        c.p.emit(asm::slt(8, 8, 8));
+    }
+    let end = c.p.at();
+    c.p.emit(csrrci(0, MSTATUS, 8));
+    c.check(8, 0);
+    log.push(0x8000_0007);
+    c.p.halt();
+    let program = with_handler(&c.p.finish());
+    each_width(&program, 1, 20_000, |chunk, bench| {
         c.verify(chunk, bench);
-        assert_eq!(bench.traps, 0, "CHUNK={chunk}: no traps without CSRs");
+        assert_eq!(bench.traps, 1, "CHUNK={chunk}: one interrupt");
+        assert_eq!(bench.word(LOG), log[0], "CHUNK={chunk}: its cause");
+        let mepc = bench.word(LOG + 4);
+        assert!(
+            (row + 4..=end).contains(&mepc),
+            "CHUNK={chunk}: the interrupt came at {mepc:#x}, not after an SLT in \
+             {row:#x}..{end:#x}"
+        );
     });
 }
 
@@ -1111,7 +1552,7 @@ fn cycles_per_instruction_class() {
         for csr in [0, 1] {
             let design = design(&text, chunk, csr, 0);
             let n = u64::from(32 / chunk);
-            let jalr = if csr == 1 { 2 * n + 3 } else { n + 2 };
+            let jalr = 2 * n + 3;
             let mut classes: Vec<(&str, Vec<u32>, u64)> = vec![
                 ("addi", vec![asm::addi(6, 6, 1)], n + 2),
                 ("add", vec![asm::add(6, 6, 7)], n + 2),

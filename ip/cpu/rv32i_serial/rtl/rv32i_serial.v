@@ -10,15 +10,24 @@
 //   come second. `ip/cpu/rv32i_serial/README.md` is the long account:
 //   what was measured and what was checked against what.
 //
-//   The register store. x1..x31 live in one RAM read a chunk at a time,
-//   (32 rows x 32 / CHUNK) words of CHUNK bits: one block RAM on every
-//   family measured, copied once for its second read port. Row 0, x0, is
-//   never written and reads as the zero it was initialised to. With
-//   CSR = 1 the RAM has 128 rows: rows 32..63 hold the constants 0..31,
-//   never written, which is how a CSR immediate instruction reads its
-//   five-bit literal through the port a register comes through; and rows
-//   64..67 are the four CSRs that hold whole words, mscratch, mepc, mtvec
-//   and mtval. Everything else the hart has is in flip-flops.
+//   The register store. The registers live in one RAM read a chunk at a
+//   time, (64 rows x 32 / CHUNK) words of CHUNK bits: one block RAM on
+//   every family measured, copied once for its second read port. Rows
+//   0..31 are x0..x31; with CSR = 1, rows 32..35 are the four CSRs that
+//   hold whole words, mscratch, mepc, mtvec and mtval; the other rows are
+//   never written. Everything else the hart has is in flip-flops.
+//
+//   Nothing relies on what the RAM holds before it is written, so it
+//   needs no initial contents and a flow that cannot give a RAM any
+//   (an ASIC's) builds the same core. x0 is zero in logic: a write to it
+//   lands in row 0 like any other, and a read of row 0 is forced to zero
+//   after the RAM, on both ports. A CSR immediate instruction's operand
+//   is its rs1 field, taken from the instruction register like any other
+//   immediate. Bits 1:0 of mtvec and mepc are forced to zero when they
+//   are read, so they read zero even before anything has written them.
+//   Every reset value the privileged manual specifies (M mode, mstatus.MIE
+//   and MPRV = 0, misa, mcause = 0, the pc = RESET_VECTOR) is a
+//   flip-flop with a reset or a constant.
 //
 //   Passes. Every instruction is a fetch and one or more passes over the
 //   chunks. A pass is a prime clock, which only presents the first read
@@ -65,8 +74,8 @@
 //   Against memories that answer in the cycle they are asked, with
 //   N = 32 / CHUNK, an instruction takes N + 2 clocks for an ALU
 //   operation, LUI, AUIPC, JAL, FENCE or MRET; N + 3 for a shift by an
-//   immediate; 2N + 3 for a branch, taken or not, for JALR (N + 2 with
-//   CSR = 0) and for a CSR instruction; 2N + 4 for a load, a store and a
+//   immediate; 2N + 3 for a branch, taken or not, for JALR and for a CSR
+//   instruction; 2N + 4 for a load, a store and a
 //   shift by a register: 10, 11, 19 and 20 at CHUNK = 4. Each wait state
 //   either memory adds is a clock more.
 //
@@ -109,11 +118,60 @@
 //   whether or not MIE is set, and then retires. MRET restores MIE from
 //   MPIE and sets MPIE. FENCE and FENCE.I are no-ops: nothing is cached.
 //
-//   With CSR = 0 none of that is built: the SYSTEM opcode (ECALL, EBREAK,
-//   MRET, WFI, the CSR instructions) retires as a no-op, the interrupt
-//   inputs are ignored, and nothing traps. An illegal encoding, a
-//   misaligned access or a misaligned jump then does something
-//   unspecified.
+//   With CSR = 0 there are no CSRs, no interrupts (the inputs are
+//   ignored) and no SYSTEM instructions, but every case above still
+//   traps, to the fixed address TRAP_VECTOR: an illegal word, which here
+//   includes every SYSTEM-opcode word (ECALL, EBREAK, MRET, WFI and the
+//   six CSR instructions); a misaligned load or store; a JAL, JALR or
+//   taken branch to an address that is not a multiple of four. The
+//   instruction changes nothing — no register, no memory access, no link
+//   — and the next fetch is from TRAP_VECTOR. Nothing records where it
+//   came from (there is no mepc); `dbg_trap` and `dbg_pc` say so outside.
+//
+//   `dbg_trap` pulses for one clock for every trap, exception or
+//   interrupt, with or without CSRs: in the first clock of the fetch of
+//   the handler's first instruction, with `dbg_pc` the trap's mepc (the
+//   address of the instruction that trapped, or for an interrupt of the
+//   one it was taken before). `dbg_retire` pulses in the clock after an
+//   instruction retires, so for an interrupt the order is the retirement
+//   of the instruction before it, then the trap.
+//
+//   Register-store collisions. A block RAM read and written at one
+//   address in one clock, on different ports, may return anything, so no
+//   address is ever read on either port in a clock that writes it —
+//   whether or not the data read is wanted. The argument:
+//
+//     - A port whose data the next clock will not use reads row 63, which
+//       nothing writes (writes go to rows 0..35). The reads that are used
+//       are, on port a, rs1 or a CSR row in EXEC (an ALU operand, an
+//       address, a comparison, a CSR's old value, MRET's mepc), rs1 in
+//       EXEC2 for JALR and a register shift, rs1 in TRAP1 for a load's,
+//       store's or JALR's mtval, and mtvec in TRAP2; on port b, rs2 (or
+//       a CSR instruction's rs1) in EXEC for OP, a branch, a store and a
+//       register-form CSR instruction. FETCH, MEM, LOAD, an interrupt's or
+//       an illegal word's TRAP1, and a shift's chunks past the end of the
+//       word read row 63 on both.
+//     - A used read is in the same pass as any write of its clock, and a
+//       pass reads chunk k + 1 at step k while it writes chunk k: the
+//       read index is a count N wide, so at the last step it is chunk 0,
+//       and N >= 4. ALU results, JAL's and JALR's links, a CSR's new
+//       value (written to its own row as it is read) are such passes. A
+//       right shift writes chunk k and reads chunk k + 2 + q (q whole
+//       chunks of the amount), a left shift writes N-1-k and reads
+//       N-1-(k+2+q): never the same chunk, and row 63 once k + 2 + q
+//       passes the end. TRAP1 writes mtval's row and reads a register's;
+//       TRAP2 writes mepc's and reads mtvec's.
+//     - The writes outside such a pass are a load's or a CSR's old value
+//       in LOAD, and an SLT's bit 0 in the clock after its pass (the next
+//       FETCH, or an interrupt's first TRAP1 clock): both ports read row
+//       63 then.
+//
+//   Before this was arranged, three collisions were possible, all on
+//   reads whose data was thrown away: an SLT into one of its own sources
+//   (the deferred bit-0 write against the fetch's idle reads), a byte
+//   load from offset 3 into its own base at CHUNK = 8 (the load's write
+//   index level with the idle read index), and a shift into its own
+//   source by an amount that runs whole chunks off the end.
 //
 //   RVFI = 1 drives the RISC-V Formal Interface on the `rvfi_*` ports as
 //   `rv32imac` does: a record per retired or trapped instruction, M mode,
@@ -122,7 +180,7 @@
 //   marks the first instruction of a handler. The record comes a clock
 //   after the instruction ends. It reads whole registers out of the
 //   store, which no block RAM can do, so it is a simulation and formal
-//   feature: an FPGA flow cannot map an RVFI = 1 build at all.
+//   feature: an FPGA flow can only put the store in lookup-table RAM.
 //
 // What it does not do
 //   No M, A, C or other extension; no user or supervisor mode, no PMP,
@@ -132,12 +190,12 @@
 //   emulated. There is no `sleep` output: a system that wants to gate a
 //   clock during WFI has only the two quiet buses to go by.
 //
-//   x1..x31 and the CSR rows come up as the RAM's initial contents, zero,
-//   when the part is configured, and a reset does not clear them: `x1`..
-//   `x31` are undefined after reset, as the ISA says, and so are
-//   `mscratch`, `mepc`, `mtvec` and `mtval`, as the privileged manual
-//   allows. A target that cannot give a RAM initial contents would need
-//   x0 and the literal rows written some other way.
+//   A reset does not clear the register store: `x1`..`x31` are undefined
+//   after reset, as the ISA allows, and so are `mscratch`, `mepc` (bits
+//   31:2), `mtvec` (bits 31:2) and `mtval`, as the privileged manual
+//   allows. Software must write `mtvec` before anything traps. RESET_VECTOR
+//   and TRAP_VECTOR have their bits 1:0 ignored, so the pc is always a
+//   multiple of four and `imem_addr` is always the pc.
 //
 //   The three interrupt inputs must already be synchronous to `clk`.
 module rv32i_serial #(
@@ -150,7 +208,10 @@ module rv32i_serial #(
     // none of it.
     parameter        CSR          = 1,
     // 1 drives the `rvfi_*` ports; 0 ties them low and builds nothing.
-    parameter        RVFI         = 0
+    parameter        RVFI         = 0,
+    // With CSR = 0, where an exception goes (bits 1:0 are ignored). With
+    // CSR = 1 it is unused: `mtvec` says where.
+    parameter [31:0] TRAP_VECTOR  = 32'h0000_0000
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -219,11 +280,13 @@ module rv32i_serial #(
     localparam integer N  = 32 / CHUNK;
     localparam integer NB = (CHUNK == 1) ? 5 : (CHUNK == 2) ? 4 : (CHUNK == 4) ? 3 : 2;
     localparam integer LC = (CHUNK == 1) ? 0 : (CHUNK == 2) ? 1 : (CHUNK == 4) ? 2 : 3;
-    // Rows of the register store: x0..x31; with CSR, the literals 0..31
-    // and the four CSR rows too.
-    localparam integer RB = (CSR != 0) ? 7 : 5;
+    // Rows of the register store, 64 of them: x0..x31, then with CSR the
+    // four CSR rows; the rest are never written, and row 63 is where a
+    // port reads when what it reads is not wanted.
+    localparam integer RB = 6;
     localparam integer RA = RB + NB;
     localparam [0:0]   HAS_CSR = (CSR != 0) ? 1'b1 : 1'b0;
+    localparam [RB-1:0] ROW_IDLE = {RB{1'b1}};
 
     // Any other width is refused at elaboration, naming itself.
     generate
@@ -255,6 +318,9 @@ module rv32i_serial #(
     localparam [2:0] S_LOAD  = 3'd4;
     localparam [2:0] S_TRAP1 = 3'd5;
     localparam [2:0] S_TRAP2 = 3'd6;
+    // Where an exception or interrupt goes first: with no `mtval` to
+    // write, a CSR = 0 core goes straight to the pass that loads the pc.
+    localparam [2:0] S_TRAP  = (CSR != 0) ? S_TRAP1 : S_TRAP2;
 
     reg  [2:0]    state;
     reg           run;          // the N steps of a pass, after its prime
@@ -309,7 +375,6 @@ module rv32i_serial #(
     wire [31:0] dw = imem_rdata;
     wire [4:0] d_opc = dw[6:2];
     wire [2:0] d_f3 = dw[14:12];
-    wire [4:0] d_rd = dw[11:7];
     wire [4:0] d_rs1 = dw[19:15];
     wire [11:0] d_csra = dw[31:20];
     wire d_is_lui   = (d_opc == 5'b01101);
@@ -327,7 +392,6 @@ module rv32i_serial #(
     wire d_is_shift = d_is_alu & (d_f3[1:0] == 2'b01);
     wire d_is_rsh   = d_is_op & (d_f3[1:0] == 2'b01);
     wire d_is_slt   = d_is_alu & (d_f3[2:1] == 2'b01);
-    wire d_rd_nz    = (d_rd != 5'd0);
 
     wire d_sys_priv  = d_is_sys & (d_f3 == 3'b000) & (dw[19:7] == 13'd0);
     wire d_is_ecall  = HAS_CSR & d_sys_priv & (d_csra == 12'h000);
@@ -371,12 +435,12 @@ module rv32i_serial #(
         | (d_is_op & d_op_ok)
         | (d_is_fence & (d_f3[2:1] == 2'b00))
         | d_is_ecall | d_is_ebreak | d_is_mret | d_is_wfi | d_is_csr);
-    wire d_illegal = HAS_CSR & ~(d_enc_ok & ~(d_is_csr & d_csr_bad));
+    wire d_illegal = ~(d_enc_ok & ~(d_is_csr & d_csr_bad));
 
     // What the instruction takes after its first pass.
-    wire d_two_pass = d_is_br | (d_is_jalr & HAS_CSR) | d_is_rsh;
+    wire d_two_pass = d_is_br | d_is_jalr | d_is_rsh;
     wire d_one_pass = ~(d_is_ld | d_is_st | d_is_csr | d_two_pass);
-    wire d_wr_exec  = (d_is_alu & ~d_is_rsh) | d_is_lui | d_is_auipc | d_is_jal | (d_is_jalr & ~HAS_CSR);
+    wire d_wr_exec  = (d_is_alu & ~d_is_rsh) | d_is_lui | d_is_auipc | d_is_jal;
     reg         is_lui;
     reg         is_auipc;
     reg         is_jal;
@@ -390,7 +454,6 @@ module rv32i_serial #(
     reg         is_shift;
     reg         is_rsh;
     reg         is_slt;
-    reg         rd_nz;
     reg         is_ecall;
     reg         is_ebreak;
     reg         is_mret;
@@ -399,11 +462,7 @@ module rv32i_serial #(
     reg         c_mstatus;
     reg         c_misa;
     reg         c_mie;
-    reg         c_mtvec;
-    reg         c_mscratch;
-    reg         c_mepc;
     reg         c_mcause;
-    reg         c_mtval;
     reg         c_mip;
     reg         csr_ram;
     reg         csr_wr;
@@ -428,7 +487,6 @@ module rv32i_serial #(
             is_shift   <= d_is_shift;
             is_rsh     <= d_is_rsh;
             is_slt     <= d_is_slt;
-            rd_nz      <= d_rd_nz;
             is_ecall   <= d_is_ecall;
             is_ebreak  <= d_is_ebreak;
             is_mret    <= d_is_mret;
@@ -437,11 +495,7 @@ module rv32i_serial #(
             c_mstatus  <= d_c_mstatus;
             c_misa     <= d_c_misa;
             c_mie      <= d_c_mie;
-            c_mtvec    <= d_c_mtvec;
-            c_mscratch <= d_c_mscratch;
-            c_mepc     <= d_c_mepc;
             c_mcause   <= d_c_mcause;
-            c_mtval    <= d_c_mtval;
             c_mip      <= d_c_mip;
             csr_ram    <= d_csr_ram;
             csr_wr     <= d_csr_wr;
@@ -455,21 +509,19 @@ module rv32i_serial #(
     end
 
     // -----------------------------------------------------------------
-    // The register store: 32 rows of N chunks, or 128 with CSR, read a
-    // chunk a clock on two ports and written a chunk a clock on one. Row
-    // 0 is x0 and is never written, so it reads as the zero it was
-    // initialised with; rows 32..63 are the literals 0..31.
+    // The register store: 64 rows of N chunks, read a chunk a clock on
+    // two ports and written a chunk a clock on one. Nothing in it is
+    // relied on before it has been written: it has no initial contents.
+    // x0's row is written like any other and never read as such, since
+    // a read of row 0 is made zero after the RAM (ra_z, rb_z); bits 1:0
+    // of mtvec and mepc are made zero the same way (ra_lo).
+    //
+    // For a bench, the ports are these nets, and no address is ever read
+    // on either port in a clock that writes it (the argument is in the
+    // header): rf_ra and rf_rb, the read addresses; rf_wa, rf_we and
+    // rf_wd, the write; ra_q and rb_q, the data read, a clock later.
     // -----------------------------------------------------------------
-    reg  [C-1:0]  rf [0:((1 << RB) * N) - 1];
-    integer rf_i;
-    reg  [31:0]   rf_v;
-    initial begin
-        for (rf_i = 0; rf_i < (1 << RB) * N; rf_i = rf_i + 1) begin
-            rf_v = rf_i / N;
-            rf_v = ((rf_v >= 32) && (rf_v < 64)) ? ((rf_v - 32) >> (C * (rf_i % N))) : 32'd0;
-            rf[rf_i] = rf_v[C-1:0];
-        end
-    end
+    reg  [C-1:0]  rf [0:(64 * N) - 1];
 
     reg  [C-1:0]  ra_q;
     reg  [C-1:0]  rb_q;
@@ -484,6 +536,18 @@ module rv32i_serial #(
         ra_q <= rf[rf_ra];
         rb_q <= rf[rf_rb];
     end
+
+    // What was read, with x0 and the low bits of mtvec and mepc made zero.
+    reg           ra_z;         // port a read row 0
+    reg           rb_z;         // port b read row 0
+    reg           ra_lo;        // port a read bits 1:0 of mtvec or mepc
+    // mtvec and mepc keep bits 1:0 zero, which at CHUNK = 1 is two chunks.
+    localparam [C-1:0]  LOW2 = (C == 1) ? 1 : 3;
+    localparam [NB-1:0] LOWK = (C == 1) ? 2 : 1;
+    // For the shifter and the store data; the ALU operands fold the same
+    // masks into their selects (op_a, op_b).
+    wire [C-1:0]  ra_d = ra_q & ~{C{ra_z}};
+    wire [C-1:0]  rb_d = rb_q & ~{C{rb_z}};
 
     // The chunk a read asks for is the one the next step uses: the read
     // is a clock ahead of the step, and a pass starts with a prime clock
@@ -520,12 +584,12 @@ module rv32i_serial #(
     genvar gr;
     generate
         for (gr = 0; gr < C; gr = gr + 1) begin : g_rev
-            assign ra_rev[gr]  = ra_q[C - 1 - gr];
+            assign ra_rev[gr]  = ra_d[C - 1 - gr];
             assign fun_rev[gr] = sh_fun[C - 1 - gr];
         end
     endgenerate
     wire [C-1:0]  sh_fill = {C{sh_right & sh_arith & prev[C-1]}};
-    wire [C-1:0]  sh_cur  = oor_q ? sh_fill : sh_right ? ra_q : ra_rev;
+    wire [C-1:0]  sh_cur  = oor_q ? sh_fill : sh_right ? ra_d : ra_rev;
     always @(posedge clk) begin
         prev  <= sh_cur;
         oor_q <= sh_oor;
@@ -565,10 +629,14 @@ module rv32i_serial #(
             end
         end
     endgenerate
-    // Chunk cnt of the immediate and of the constant CSR bits: bit b of
-    // each is a selection, by cnt, from the bits b, C + b, 2C + b, ...
+    // A CSR immediate instruction's operand: its rs1 field, zero-extended.
+    wire [31:0] zim32 = {27'd0, rs1};
+    // Chunk cnt of the immediate, of the constant CSR bits and of the CSR
+    // immediate: bit b of each is a selection, by cnt, from the bits b,
+    // C + b, 2C + b, ...
     wire [C-1:0] imm_nib;
     wire [C-1:0] cst_nib;
+    wire [C-1:0] zim_nib;
     wire [31:0]  cst32;
     // The step, one-hot: most of the constant bits are zero, and an AND
     // with a zero costs nothing where a multiplexer input does.
@@ -579,21 +647,26 @@ module rv32i_serial #(
         for (gc = 0; gc < C; gc = gc + 1) begin : g_pick
             wire [N-1:0] iv;
             wire [N-1:0] cv;
+            wire [N-1:0] zv;
             for (gk = 0; gk < N; gk = gk + 1) begin : g_k
                 assign iv[gk] = imm32[gk * C + gc];
                 assign cv[gk] = cst32[gk * C + gc];
+                assign zv[gk] = zim32[gk * C + gc];
             end
             assign imm_nib[gc] = iv[cnt];
             assign cst_nib[gc] = |(cv & hot);
+            assign zim_nib[gc] = |(zv & hot);
         end
     endgenerate
 
     // -----------------------------------------------------------------
-    // CSRs that are not in the store, as a chunk at a time.
+    // CSRs that are not in the store, as a chunk at a time; with CSR = 0,
+    // the trap vector, which TRAP2 puts in the pc.
     // -----------------------------------------------------------------
     wire [31:0] mstatus_w = {19'd0, 2'b11, 3'd0, mpie_b, 3'd0, mie_b, 3'd0};
     wire [31:0] mcause_w  = {mc_int, 27'd0, mc_code};
-    assign cst32 = ({32{c_mstatus}} & mstatus_w)
+    assign cst32 = (CSR == 0) ? {TRAP_VECTOR[31:2], 2'b00}
+                      : ({32{c_mstatus}} & mstatus_w)
                       | ({32{c_misa}}    & 32'h4000_0100)
                       | ({32{c_mie}}     & {20'd0, meie, 3'd0, mtie, 3'd0, msie, 3'd0})
                       | ({32{c_mip}}     & {20'd0, irq_external, 3'd0, irq_timer, 3'd0,
@@ -611,18 +684,20 @@ module rv32i_serial #(
 
     wire pa_ram = (st_exec & (is_alu | is_ld | is_st | is_br | is_jalr | is_mret
                               | (is_csr & csr_ram)))
-                | (st_exec2 & is_jalr) | (st_trap1 & t_rs1) | st_trap2;
+                | (st_exec2 & is_jalr) | (st_trap1 & t_rs1) | (st_trap2 & HAS_CSR);
     wire pa_pc  = (st_exec & (is_auipc | is_jal)) | (st_trap1 & t_pc);
-    wire pa_cst = st_exec & is_csr & ~csr_ram;
-    wire pb_reg = st_exec & (is_op | is_br | is_csr);
+    wire pa_cst = (st_exec & is_csr & ~csr_ram) | (st_trap2 & ~HAS_CSR);
+    wire pb_reg = st_exec & (is_op | is_br | (is_csr & ~f3[2]));
+    wire pb_zim = st_exec & is_csr & f3[2];
     wire pb_imm = (st_exec & (is_opi | is_lui | is_auipc | is_ld | is_st | is_jalr | is_jal))
                 | (st_exec2 & is_jalr) | (st_trap1 & (t_raw | t_imm));
     wire sub_op = is_op & ir[30] & (f3 == 3'b000);
     wire inv_b  = st_exec & (sub_op | is_slt | is_br | (is_csr & (f3[1:0] == 2'b11)));
 
-    wire [C-1:0] op_a = (ra_q & {C{pa_ram}}) | (pc[C-1:0] & {C{pa_pc}})
+    wire [C-1:0] op_a = (ra_q & ~(LOW2 & {C{ra_lo}}) & {C{pa_ram & ~ra_z}}) | (pc[C-1:0] & {C{pa_pc}})
                       | (cst_nib & {C{pa_cst}});
-    wire [C-1:0] op_b = ((rb_q & {C{pb_reg}}) | (imm_nib & {C{pb_imm}})) ^ {C{inv_b}};
+    wire [C-1:0] op_b = ((rb_q & {C{pb_reg & ~rb_z}}) | (imm_nib & {C{pb_imm}})
+                      | (zim_nib & {C{pb_zim}})) ^ {C{inv_b}};
     // One adder with the carry in below its lowest bit.
     wire [C+1:0] sum_w  = {1'b0, op_a, 1'b1} + {1'b0, op_b, cy_a};
     wire [C-1:0] sum    = sum_w[C:1];
@@ -666,8 +741,7 @@ module rv32i_serial #(
     wire [C-1:0] psum   = psum_w[C:1];
     wire         cout_p = psum_w[C+1];
 
-    wire pc_from_a = (st_exec & (is_jal | is_mret | (is_jalr & ~HAS_CSR)))
-                   | (st_exec2 & is_jalr) | st_trap2;
+    wire pc_from_a = (st_exec & (is_jal | is_mret)) | (st_exec2 & is_jalr) | st_trap2;
     wire [C-1:0] pc_in = pc_from_a ? res_out : psum;
     wire pc_shift = run & ((st_exec & one_pass) | st_exec2 | st_load | st_trap1 | st_trap2);
 
@@ -698,36 +772,44 @@ module rv32i_serial #(
     // -----------------------------------------------------------------
     // Register store ports.
     // -----------------------------------------------------------------
-    wire       a_slot = st_trap2 | (st_exec & (is_mret | (is_csr & csr_ram)));
+    // Port a reads rs1, or a CSR row (32 + slot); port b reads rs2, or a
+    // CSR register-form instruction's rs1. A port whose data the next
+    // clock will not use reads row 63 instead, which nothing writes: that
+    // is what keeps a read off the address being written (the header).
+    wire       a_slot = HAS_CSR & (st_trap2 | (st_exec & (is_mret | (is_csr & csr_ram))));
     wire [1:0] slot_a = st_trap2 ? SL_MTVEC : is_mret ? SL_MEPC : csr_slot;
     wire [NB-1:0] a_idx = shift_pass ? sh_idx : rix[NB-1:0];
-    wire [6+NB:0] ra_full = {a_slot & HAS_CSR, 1'b0, a_slot ? {3'b000, slot_a} : rs1, a_idx};
-    assign rf_ra = ra_full[RA-1:0];
+    // A shift's chunk past either end of the word is fill, not a read.
+    wire       a_use  = shift_pass ? ~sh_oor : pa_ram;
+    wire [RB-1:0] a_row = ~a_use ? ROW_IDLE : a_slot ? {4'b1000, slot_a} : {1'b0, rs1};
+    assign rf_ra = {a_row, a_idx};
 
     wire [NB-1:0] bmask = (st_exec & is_st & ~f3[1]) ? (f3[0] ? BM_HALF : BM_BYTE)
                                                      : {NB{1'b1}};
-    // A CSR instruction's source is rs1, or for the immediate forms the
-    // row holding the literal its rs1 field names.
-    wire [6+NB:0] rb_full = {1'b0, is_csr & f3[2], is_csr ? rs1 : rs2, rix[NB-1:0] & bmask};
-    assign rf_rb = rb_full[RA-1:0];
+    wire       b_use  = st_exec & (is_op | is_br | is_st | (is_csr & ~f3[2]));
+    wire [RB-1:0] b_row = b_use ? {1'b0, is_csr ? rs1 : rs2} : ROW_IDLE;
+    assign rf_rb = {b_row, rix[NB-1:0] & bmask};
 
-    wire       w_slot = ~slt_pend & (st_trap1 | st_trap2 | (st_exec & is_csr));
+    always @(posedge clk) begin
+        ra_z  <= (a_row == {RB{1'b0}});
+        rb_z  <= (b_row == {RB{1'b0}});
+        ra_lo <= a_slot & ((slot_a == SL_MTVEC) | (slot_a == SL_MEPC)) & (a_idx < LOWK);
+    end
+
+    wire       w_slot = HAS_CSR & ~slt_pend & (st_trap1 | st_trap2 | (st_exec & is_csr));
     wire [1:0] slot_w = st_trap1 ? SL_MTVAL : st_trap2 ? SL_MEPC : csr_slot;
     wire [NB-1:0] w_idx = st_load ? ld_widx : (shift_pass & ~sh_right) ? ~cnt : cnt;
-    wire [6+NB:0] wa_full = {w_slot & HAS_CSR, 1'b0, w_slot ? {3'b000, slot_w} : rd, w_idx};
-    assign rf_wa = wa_full[RA-1:0];
+    wire [RB-1:0] w_row = w_slot ? {4'b1000, slot_w} : {1'b0, rd};
+    assign rf_wa = {w_row, w_idx};
 
-    wire sel_p = (st_exec & (is_jal | (is_jalr & ~HAS_CSR))) | (st_exec2 & is_jalr) | st_trap2;
-    // mtvec and mepc keep bits 1:0 zero: a write there is dropped.
-    localparam [C-1:0] LOW2 = (C == 1) ? 1 : 3;
-    wire       low_wr  = st_exec & is_csr & (c_mtvec | c_mepc) & (cnt < ((C == 1) ? 2 : 1));
-    wire [C-1:0] wkeep = ~(LOW2 & {C{low_wr}});
-    assign rf_wd = (sel_p ? psum : st_load ? ld_nib : res_out) & wkeep;
+    wire sel_p = (st_exec & is_jal) | (st_exec2 & is_jalr) | st_trap2;
+    assign rf_wd = sel_p ? psum : st_load ? ld_nib : res_out;
+    // A write to x0 lands in row 0, which is never read as such.
     assign rf_we = slt_pend | (run & (
-          (st_exec  & ((wr_exec & rd_nz) | (is_csr & csr_ram & csr_wr)))
-        | (st_exec2 & (is_rsh | is_jalr) & rd_nz)
-        | (st_load  & (is_ld | is_csr) & rd_nz)
-        | st_trap1 | st_trap2));
+          (st_exec  & (wr_exec | (is_csr & csr_ram & csr_wr)))
+        | (st_exec2 & (is_rsh | is_jalr))
+        | (st_load  & (is_ld | is_csr))
+        | (HAS_CSR & (st_trap1 | st_trap2))));
 
     // -----------------------------------------------------------------
     // Traps and interrupts.
@@ -740,16 +822,16 @@ module rv32i_serial #(
     wire [3:0] irq_code = irq_e ? 4'd11 : irq_s ? 4'd3 : 4'd7;
 
     wire jal_mis   = is_jal & ir[21];
-    wire dec_trap  = HAS_CSR & (illegal | is_ecall | is_ebreak | jal_mis);
+    wire dec_trap  = illegal | is_ecall | is_ebreak | jal_mis;
     wire wfi_hold  = is_wfi & ~irq_pend;
     wire dec_now   = st_exec & ~run & dec_trap;
-    wire late_trap = HAS_CSR & last & st_exec & (((is_ld | is_st) & mis_ls)
+    wire late_trap = last & st_exec & (((is_ld | is_st) & mis_ls)
                    | (is_jalr & lo2[1]) | (is_br & taken_f & ir[8]));
     wire end_insn  = last & ((st_exec & one_pass) | st_exec2 | st_load | st_trap2);
     wire irq_take  = end_insn & irq_now;
     wire exc_take  = dec_now | late_trap;
     wire enter     = exc_take | irq_take;
-    // The clock an interrupt is reported on: its TRAP1 prime.
+    // The clock pc_q takes an interrupt's mepc, for dbg_pc: TRAP1's prime.
     wire irq_report = st_trap1 & ~run & irq_t;
 
     reg [3:0] exc_code;
@@ -776,7 +858,7 @@ module rv32i_serial #(
             run      <= 1'b0;
             p2       <= 1'b0;
             cnt      <= {NB{1'b0}};
-            pc       <= RESET_VECTOR;
+            pc       <= {RESET_VECTOR[31:2], 2'b00};
             slt_pend <= 1'b0;
             irq_t    <= 1'b0;
         end else begin
@@ -785,16 +867,16 @@ module rv32i_serial #(
             run      <= run ? ~last : prime_go;
             if (p2_set) p2 <= 1'b1;
             else if (last) p2 <= 1'b0;
-            slt_pend <= st_exec & last & is_slt & rd_nz;
+            slt_pend <= st_exec & last & is_slt;
             if (pc_shift) pc <= {pc_in, pc[31:C]};
             if (enter) irq_t <= irq_take;
 
             case (state)
                 S_FETCH: if (imem_ready) state <= S_EXEC;
                 S_EXEC: begin
-                    if (dec_now) state <= S_TRAP1;
+                    if (dec_now) state <= S_TRAP;
                     else if (last) begin
-                        if (late_trap)          state <= S_TRAP1;
+                        if (late_trap)          state <= S_TRAP;
                         else if (is_ld | is_st) state <= S_MEM;
                         else if (two_pass)      state <= S_EXEC2;
                         else if (is_csr)        state <= S_LOAD;
@@ -833,7 +915,7 @@ module rv32i_serial #(
         end else if (run & st_load) begin
             sr <= {sr[C-1:0], sr[31:C]};
         end else if (run & st_exec & (is_st | is_rsh | is_csr)) begin
-            sr <= {is_csr ? op_a : rb_q, sr[31:C]};
+            sr <= {is_csr ? op_a : rb_d, sr[31:C]};
         end
     end
 
@@ -897,7 +979,9 @@ module rv32i_serial #(
     // Buses.
     // -----------------------------------------------------------------
     assign imem_req   = st_fetch;
-    assign imem_addr  = {pc[31:2], 2'b00};
+    // The pc is always a multiple of four (see the header), and the bus
+    // is the register itself: a bench checking alignment checks the pc.
+    assign imem_addr  = pc;
     assign dmem_req   = st_mem;
     assign dmem_we    = st_mem & is_st;
     assign dmem_addr  = {addr_q[31:2], 2'b00};
@@ -916,14 +1000,14 @@ module rv32i_serial #(
             dbg_trap_q   <= 1'b0;
         end else begin
             dbg_retire_q <= retire_now;
-            // An exception is reported when its trap is complete, the
-            // clock its RVFI record comes; an interrupt, which has no
-            // record, at its TRAP1 prime.
-            dbg_trap_q   <= (st_trap2 & last & ~irq_t) | irq_report;
+            // Every trap, exception or interrupt, is reported when it is
+            // complete: in the first clock of the handler's first fetch.
+            dbg_trap_q   <= st_trap2 & last;
         end
     end
     // pc_q still holds the address on the clock after either pulse: the
-    // next fetch cannot have completed by then.
+    // next fetch cannot have completed by then. For an interrupt it was
+    // set to the address of the instruction not yet run, at TRAP1's prime.
     assign dbg_pc     = pc_q;
     assign dbg_retire = dbg_retire_q;
     assign dbg_trap   = dbg_trap_q;
@@ -945,8 +1029,8 @@ module rv32i_serial #(
                 assign v_rd[gj * C +: C]    = rf[{1'b0, r_rd} * N + gj];
                 // With CSR = 0 the store has no CSR slots to read.
                 if (CSR != 0) begin : g_csr
-                    assign v_mepc[gj * C +: C]  = rf[(64 + SL_MEPC) * N + gj];
-                    assign v_mtval[gj * C +: C] = rf[(64 + SL_MTVAL) * N + gj];
+                    assign v_mepc[gj * C +: C]  = rf[(32 + SL_MEPC) * N + gj];
+                    assign v_mtval[gj * C +: C] = rf[(32 + SL_MTVAL) * N + gj];
                 end else begin : g_nocsr
                     assign v_mepc[gj * C +: C]  = {C{1'b0}};
                     assign v_mtval[gj * C +: C] = {C{1'b0}};
@@ -1015,9 +1099,10 @@ module rv32i_serial #(
                 end else begin
                     r_valid <= rec_now;
                     // Read before the instruction writes anything.
+                    // x0's row may hold anything: x0 reads as zero.
                     if (st_exec & ~run) begin
-                        c_rs1v <= v_rs1;
-                        c_rs2v <= v_rs2;
+                        c_rs1v <= (rs1 == 5'd0) ? 32'd0 : v_rs1;
+                        c_rs2v <= (rs2 == 5'd0) ? 32'd0 : v_rs2;
                     end
                     if (st_mem & dmem_ready) begin
                         c_rdata <= dmem_rdata;
@@ -1072,7 +1157,7 @@ module rv32i_serial #(
             assign rvfi_mem_rdata = r_rdata;
             assign rvfi_mem_wdata = r_wdata;
             assign rvfi_csr_mstatus_wdata = r_mstatus;
-            assign rvfi_csr_mepc_wdata    = v_mepc;
+            assign rvfi_csr_mepc_wdata    = {v_mepc[31:2], 2'b00};
             assign rvfi_csr_mcause_wdata  = r_mcause;
             assign rvfi_csr_mtval_wdata   = v_mtval;
         end else begin : g_no_rvfi

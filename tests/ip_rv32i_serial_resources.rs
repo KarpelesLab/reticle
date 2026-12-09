@@ -11,7 +11,7 @@
 //!
 //! | Test | What it proves |
 //! |------|----------------|
-//! | `footprint_at_every_width_and_target` | every width (1, 2, 4, 8) with and without CSRs maps on an ECP5, two iCE40s and an Artix-7 without an error or an unmapped cell; the register store is block RAM on all of them (two blocks, one per read port; four on an iCE40 for the one build too deep for its block) and never lookup tables; and at CHUNK = 4 the lookup-table counts stay under the bounds below |
+//! | `footprint_at_every_width_and_target` | every width (1, 2, 4, 8) with and without CSRs maps on an ECP5, two iCE40s and an Artix-7 without an error or an unmapped cell; the register store is block RAM on all of them (two blocks, one per read port, at every width) and never lookup tables; and at CHUNK = 4 the lookup-table counts stay under the bounds below |
 //!
 //! The bounds are a few per cent above what was measured on 2026-12-10, so
 //! that a change which costs logic fails here and has to say why. They
@@ -44,13 +44,15 @@ const DEVICES: [(&str, &str, &str); 4] = [
 ];
 
 /// Lookup tables at CHUNK = 4: (device, CSR, at most). Measured on
-/// 2026-12-10: 351 and 553 `LUT4` on the ECP5, 361 and 563 `SB_LUT4` on
-/// the UP5K.
+/// 2026-12-10, after the core stopped relying on the RAM's initial
+/// contents and gave `CSR = 0` defined traps: 412 and 587 `LUT4` on the
+/// ECP5, 425 and 597 `SB_LUT4` on the UP5K (351, 553, 361 and 563
+/// before).
 const BOUNDS: [(&str, u32, usize); 4] = [
-    ("ecp5-12f-CABGA256", 0, 365),
-    ("ecp5-12f-CABGA256", 1, 575),
-    ("ice40-up5k-sg48", 0, 375),
-    ("ice40-up5k-sg48", 1, 585),
+    ("ecp5-12f-CABGA256", 0, 425),
+    ("ecp5-12f-CABGA256", 1, 605),
+    ("ice40-up5k-sg48", 0, 440),
+    ("ice40-up5k-sg48", 1, 615),
 ];
 
 /// The block each family keeps the register store in.
@@ -140,14 +142,11 @@ fn footprint_at_every_width_and_target() {
                 );
                 // The register store is block RAM, a block per read port,
                 // and no part of it fell back to lookup tables or
-                // flip-flops. One build needs two a port: with CSRs the
-                // store is 128 rows, which at one bit a chunk is 4096 x 1,
-                // and the iCE40's block is at most 2048 deep.
-                let blocks = if family == "ice40" && chunk == 1 && csr == 1 {
-                    4
-                } else {
-                    2
-                };
+                // flip-flops. The store is 64 rows at every width, which
+                // at one bit a chunk is 2048 x 1, within an iCE40 block
+                // too (with 128 rows, before 2026-12-10, that build took
+                // four).
+                let blocks = 2;
                 assert_eq!(
                     count(bram),
                     blocks,
