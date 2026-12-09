@@ -413,8 +413,8 @@ module ppu5c77 #(
     // table. With `SS_ENABLE` 0 every path below folds to a constant, the
     // block RAMs keep inferring and a consumer that leaves these ports
     // unconnected pays nothing.
-    output wire [1340:0]   ss_o,
-    input  wire [1340:0]   ss_i,
+    output wire [1360:0]   ss_o,
+    input  wire [1360:0]   ss_i,
     input  wire            ss_we,
     input  wire            ss_en,
 
@@ -450,17 +450,17 @@ module ppu5c77 #(
     // offsets after it, restored there. Order within `SS_SCALAR` matches
     // its `assign` and its restore branch exactly, so the two cannot drift.
     // ------------------------------------------------------------------
-    localparam SS_SCALAR   = 0;     localparam SS_SCALAR_W = 1225;
-    localparam SS_RASTER   = 1225;  // h_q, v_q, field_q, hblank_q, vblank_q (21)
-    localparam SS_VQLO     = 1246;  // vq_lo    [7:0]
-    localparam SS_VQHI     = 1254;  // vq_hi    [7:0]
-    localparam SS_OAMLO    = 1262;  // oam_lo_q [15:0]
-    localparam SS_OAMHI    = 1278;  // oam_hi_q [7:0]
-    localparam SS_CG       = 1286;  // cg_q     [14:0]
-    localparam SS_OBJ      = 1301;  // obj_q    [8:0]
-    localparam SS_LIST     = 1310;  // list_q   [6:0]
-    localparam SS_MPY      = 1317;  // mpy_q    [23:0]
-    localparam SS_W        = 1341;
+    localparam SS_SCALAR   = 0;     localparam SS_SCALAR_W = 1245;
+    localparam SS_RASTER   = 1245;  // h_q, v_q, field_q, hblank_q, vblank_q (21)
+    localparam SS_VQLO     = 1266;  // vq_lo    [7:0]
+    localparam SS_VQHI     = 1274;  // vq_hi    [7:0]
+    localparam SS_OAMLO    = 1282;  // oam_lo_q [15:0]
+    localparam SS_OAMHI    = 1298;  // oam_hi_q [7:0]
+    localparam SS_CG       = 1306;  // cg_q     [14:0]
+    localparam SS_OBJ      = 1321;  // obj_q    [8:0]
+    localparam SS_LIST     = 1330;  // list_q   [6:0]
+    localparam SS_MPY      = 1337;  // mpy_q    [23:0]
+    localparam SS_W        = 1361;
 
     // High when the save port owns the memories and the block is paused.
     // Both fold to a constant zero unless the build sets `SS_ENABLE`.
@@ -710,6 +710,10 @@ module ppu5c77 #(
     reg  [7:0] out_slot;
     reg  [7:0] in_slot;
     wire [3:0] st_next   = pixel_dot ? 4'd1 : (st_q == 4'd0) ? 4'd0 : st_q + 4'd1;
+    // The slot that will be `out_slot` next clock, so the per-layer scroll
+    // select can be registered a cycle early (see `o_hofs_q`/`o_vofs_q`).
+    wire [7:0] nxt_slot  = slot_of(mode, st_next);
+    wire [1:0] nxt_layer = nxt_slot[3:2];
     wire       out_go    = out_slot[7] && !black_q;
     wire [2:0] out_kind  = out_slot[6:4];
     wire [1:0] out_layer = out_slot[3:2];
@@ -736,9 +740,15 @@ module ppu5c77 #(
     // want different entries on the same dot, and each has its own.
     wire        o_opt   = (out_kind == K_OPTH) || (out_kind == K_OPTV) || (out_kind == K_OPT);
     wire [1:0]  o_geo   = o_opt ? 2'd2 : out_layer;         // whose map
-    wire [9:0]  o_hofs  = hofs_q[11 * out_layer +: 10];
-    wire [9:0]  o_vofs  = vofs_q[10 * out_layer +: 10];
-    wire [8:0]  o_sum   = {1'b0, x_q} + {6'd0, o_hofs[2:0]};  // [8:3]: the tile across
+    // The layer's own scroll, selected a cycle early by `nxt_layer` and
+    // registered beside `out_slot`: the per-layer mux is the head of the
+    // path into `vaddr_q`, and `out_slot` already knows the layer a clock
+    // ahead, so the select costs nothing here. Writes to a layer's scroll
+    // happen only under forced blank, when nothing is fetched, so the
+    // registered value is the one the fetch would have read this clock.
+    reg  [9:0]  o_hofs_q;
+    reg  [9:0]  o_vofs_q;
+    wire [8:0]  o_sum   = {1'b0, x_q} + {6'd0, o_hofs_q[2:0]};  // [8:3]: the tile across
     // Modes 5 and 6: a tile is sixteen half-dots across, which is eight
     // dots and two characters, whatever its size bit says; the bit still
     // makes it sixteen lines tall.
@@ -746,8 +756,8 @@ module ppu5c77 #(
     wire        o_uses  = ((mode == 3'd2) || (mode == 3'd4) || (mode == 3'd6)) && !out_layer[1];
     wire [7:0]  o_oh    = opth_q[8 * out_layer[0] +: 8];
     wire [10:0] o_ov    = optv_q[11 * out_layer[0] +: 11];
-    wire [6:0]  o_coarse = (o_uses && o_oh[7]) ? o_oh[6:0] : o_hofs[9:3];
-    wire [9:0]  o_down   = (o_uses && o_ov[10]) ? o_ov[9:0] : o_vofs;
+    wire [6:0]  o_coarse = (o_uses && o_oh[7]) ? o_oh[6:0] : o_hofs_q[9:3];
+    wire [9:0]  o_down   = (o_uses && o_ov[10]) ? o_ov[9:0] : o_vofs_q;
     // Vertical mosaic: every line of a block is its first line.
     wire [8:0]  o_line  = v_q - {5'd0, mosaic_q[out_layer] ? mosv_q : 4'd0};
     wire [9:0]  bg_px   = {1'b0, o_sum} + {o_coarse, 3'b000};
@@ -1517,6 +1527,7 @@ module ppu5c77 #(
         cgadsub_q, fixed_q, overscan_q, interlace_q, oamrel_q, oamaddr_q,
         oamlsb_q, cgaddr_q, cglsb_q,
         st_q, x_q, y_q, black_q, mosv_q, mossz_q, mosx_q, out_slot, in_slot,
+        o_hofs_q, o_vofs_q,
         map_q, col1_q, col1s_q, col2s_q, col2_q, col3_q, col4_q, opth_q,
         optv_q, m7opx_q, m7opy_q, m7opb_q, m7px_q, m7py_q, m7ax_q, m7ay_q,
         m7tile_q, vaddr_q, vwdata_q, vwe_lo_q, vwe_hi_q, vpf_q, range_over_q,
@@ -1583,6 +1594,8 @@ module ppu5c77 #(
             direct_q     <= 1'b0;
             out_slot     <= 8'd0;
             in_slot      <= 8'd0;
+            o_hofs_q     <= 10'd0;
+            o_vofs_q     <= 10'd0;
             mosv_q       <= 4'd0;
             mossz_q      <= 4'd0;
             mosx_q       <= 4'd0;
@@ -1706,6 +1719,7 @@ module ppu5c77 #(
              cgadsub_q, fixed_q, overscan_q, interlace_q, oamrel_q, oamaddr_q,
              oamlsb_q, cgaddr_q, cglsb_q,
              st_q, x_q, y_q, black_q, mosv_q, mossz_q, mosx_q, out_slot, in_slot,
+             o_hofs_q, o_vofs_q,
              map_q, col1_q, col1s_q, col2s_q, col2_q, col3_q, col4_q, opth_q,
              optv_q, m7opx_q, m7opy_q, m7opb_q, m7px_q, m7py_q, m7ax_q, m7ay_q,
              m7tile_q, vaddr_q, vwdata_q, vwe_lo_q, vwe_hi_q, vpf_q, range_over_q,
@@ -1857,8 +1871,12 @@ module ppu5c77 #(
                 st_q <= st_q + 4'd1;        // 15 wraps to idle
             end
 
-            out_slot <= slot_of(mode, st_next);
+            out_slot <= nxt_slot;
             in_slot  <= slot_of(mode, st_next - 4'd2);
+            // The scroll for the slot that becomes `out_slot` next clock,
+            // selected now so the mux is off the path into `vaddr_q`.
+            o_hofs_q <= hofs_q[11 * nxt_layer +: 10];
+            o_vofs_q <= vofs_q[10 * nxt_layer +: 10];
 
             // Mode 7's eight products, two a clock.
             m7px_q <= m7opx_q * m7opb_q;

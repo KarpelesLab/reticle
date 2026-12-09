@@ -183,10 +183,10 @@ module snes_console #(
     // (`ss_ch_*`). The battery SRAM is read and written through the board's
     // own `save_*` port, which `pause` lets through the same way `hold`
     // does. The immutable ROM is reloaded from its image, not saved. Width
-    // of `ss_o`/`ss_i` is 4672.
+    // of `ss_o`/`ss_i` is 4692.
     input  wire          pause,
-    output wire [4671:0] ss_o,
-    input  wire [4671:0] ss_i,
+    output wire [4691:0] ss_o,
+    input  wire [4691:0] ss_i,
     input  wire          ss_we,
 
     // Processor-chip DMA channel files (12 bytes each, 8 channels).
@@ -249,13 +249,13 @@ module snes_console #(
     // Save-state layout — each sub-block's vector, then this file's glue.
     // -----------------------------------------------------------------
     localparam SS_MAIN_W = 676;   // snes_main.ss_o (cpu5a22 + board glue)
-    localparam SS_PPU_W  = 1341;  // ppu5c77.ss_o
+    localparam SS_PPU_W  = 1361;  // ppu5c77.ss_o
     localparam SS_APU_W  = 2616;  // snes_apu.ss_o (spc700 + sdsp + glue)
     localparam SS_CGLUE_W = 39;   // this file's own flip-flops
     localparam SS_MAIN  = 0;
     localparam SS_PPU   = SS_MAIN + SS_MAIN_W;   // 676
-    localparam SS_APU   = SS_PPU + SS_PPU_W;     // 2017
-    localparam SS_CGLUE = SS_APU + SS_APU_W;     // 4633
+    localparam SS_APU   = SS_PPU + SS_PPU_W;     // 2037
+    localparam SS_CGLUE = SS_APU + SS_APU_W;     // 4653
 
     localparam C_MCNT   = SS_CGLUE + 0;    // mclk_cnt  [2:0]
     localparam C_MQ     = SS_CGLUE + 3;    // mclk_q
@@ -272,7 +272,7 @@ module snes_console #(
 
     wire ss_load  = (SS_ENABLE != 0) & ss_we;
     wire pause_g  = (SS_ENABLE != 0) & pause;
-    wire [4671:0] ss_i_g = (SS_ENABLE != 0) ? ss_i : 4672'd0;
+    wire [4691:0] ss_i_g = (SS_ENABLE != 0) ? ss_i : 4692'd0;
     // -----------------------------------------------------------------
     // Reset: a register, so that `hold` is a clean edge for everything.
     // -----------------------------------------------------------------

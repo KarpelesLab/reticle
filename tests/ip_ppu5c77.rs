@@ -1014,8 +1014,8 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "both layers take the entry BG1's scroll picks",
-        find: "wire [8:0]  o_sum   = {1'b0, x_q} + {6'd0, o_hofs[2:0]};  // [8:3]: the tile across",
-        replace: "wire [8:0]  o_sum   = {1'b0, x_q} + {6'd0, (o_opt ? hofs_q[2:0] : o_hofs[2:0])};",
+        find: "wire [8:0]  o_sum   = {1'b0, x_q} + {6'd0, o_hofs_q[2:0]};  // [8:3]: the tile across",
+        replace: "wire [8:0]  o_sum   = {1'b0, x_q} + {6'd0, (o_opt ? hofs_q[2:0] : o_hofs_q[2:0])};",
         scripts: &["mode2_a", "mode2_b"],
     },
     Fault {
@@ -1026,14 +1026,14 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "a horizontal offset is added to the scroll, not put in its place",
-        find: "wire [6:0]  o_coarse = (o_uses && o_oh[7]) ? o_oh[6:0] : o_hofs[9:3];",
-        replace: "wire [6:0]  o_coarse = (o_uses && o_oh[7]) ? (o_oh[6:0] + o_hofs[9:3]) : o_hofs[9:3];",
+        find: "wire [6:0]  o_coarse = (o_uses && o_oh[7]) ? o_oh[6:0] : o_hofs_q[9:3];",
+        replace: "wire [6:0]  o_coarse = (o_uses && o_oh[7]) ? (o_oh[6:0] + o_hofs_q[9:3]) : o_hofs_q[9:3];",
         scripts: &["mode2_a", "mode4_a"],
     },
     Fault {
         name: "a vertical offset is ignored",
-        find: "wire [9:0]  o_down   = (o_uses && o_ov[10]) ? o_ov[9:0] : o_vofs;",
-        replace: "wire [9:0]  o_down   = o_vofs;",
+        find: "wire [9:0]  o_down   = (o_uses && o_ov[10]) ? o_ov[9:0] : o_vofs_q;",
+        replace: "wire [9:0]  o_down   = o_vofs_q;",
         scripts: &["mode2_a", "mode4_a"],
     },
     Fault {

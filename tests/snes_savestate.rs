@@ -100,7 +100,7 @@ const SOURCES: &[&str] = &[
 /// The file `snes_console`'s `$readmemh` names for the internal ROM.
 const ROM_FILE: &str = "sw/hello.hex";
 /// The width of the console save vector, `ss_o`/`ss_i`.
-const SS_W: u32 = 4672;
+const SS_W: u32 = 4692;
 
 /// `examples/snes`, when this copy of the crate has it.
 fn example() -> Option<PathBuf> {

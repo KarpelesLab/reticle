@@ -375,6 +375,28 @@ is the first that can place this many block RAMs.
 bits select are exactly the ones the router chose and the block RAM
 ties added*.
 
+**Pre-registering the picture unit's scroll select — 10.48 → 9.81 ns.**
+The binding path was `u_console.u_ppu.vaddr_q`, the PPU VRAM address
+register, about twelve logic levels headed by the per-layer scroll
+multiplexer (`hofs_q`/`vofs_q` indexed by the fetch's layer). `ppu5c77`
+now selects each layer's own H and V scroll a clock early — the layer is
+already known a clock ahead, from the registered fetch slot `out_slot` —
+and registers it (`o_hofs_q`, `o_vofs_q`), so that mux is off the path
+into `vaddr_q`. Scroll is written only under forced blank, when nothing
+is fetched, so the registered value is the one the fetch would have read
+that clock; every `ip_ppu5c77` and whole-console hash is bit-for-bit
+unchanged. On the current base the routed estimate went **10.48 ns →
+9.81 ns of the 11.0 ns asked** (seed 2, same command as below; 0 bits
+unexplained each time, the arcs the router's), which against the 12.0 ns
+of 83.333 MHz is **1.52 ns → 2.19 ns in hand**. The bottleneck moved off
+the picture unit onto the two processors' own paths, which the two
+multicycle exceptions below already cover. The two flops widen the PPU
+save vector 1341 → 1361 and the console's `ss_*` 4672 → 4692. **CHECKED**
+on this base; the table above is an earlier tree and the seed pair it was
+measured on, left as it was (that base routed at 10.80 ns on seed 2, this
+one at 10.48 ns before the scroll change — a difference of the trees, not
+of this change).
+
 ```sh
 reticle fpga testdata/snes/timing_harness.v \
     examples/snes/rtl/snes_console.v examples/snes/rtl/snes_main.v \
