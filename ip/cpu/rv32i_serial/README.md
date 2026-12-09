@@ -26,7 +26,12 @@ costs, what was checked against what, and what is not done.
 | datapath | 32-bit, multi-cycle | `CHUNK` bits, one chunk a clock | 32-bit, five-stage pipeline |
 | registers | a 32 x 32 array | a RAM of `CHUNK`-bit words, read a chunk at a time | a 32 x 32 array |
 | clocks an instruction | 2 or 3 | 10 to 20 at `CHUNK = 4` (below) | 1.2 to 1.4 |
-| ECP5 12F, as its own top | 2041 `LUT4` (`docs/ip-library.md`) | **356 `LUT4`** (`CSR = 0`), **578** (`CSR = 1`) | 3088 `LUT4`, smallest build |
+| ECP5 45F, as its own top | 2041 `LUT4`, `REGFILE_BRAM=1` | **356 `LUT4`** (`CSR = 0`), **578** (`CSR = 1`) | 3088 `LUT4`, smallest build |
+
+The `rv32i` and `rv32imac` figures are quoted from the footprint table in
+[`docs/ip-library.md`](../../../docs/ip-library.md); this core's were
+measured the same way, and are the same on the 45F as on the 12F the
+rest of this page uses.
 
 One file, `rtl/rv32i_serial.v`. Its header is the short account of the
 microarchitecture; this page is the long one.
@@ -54,7 +59,9 @@ The handshake is `rv32i`'s: a request and its address are held until a
 rising edge sees `*_ready`, and that edge is the transfer; addresses are
 word aligned; a read is a whole word and `dmem_be` says which lanes a
 store writes. The core never asks on both ports in one cycle, so one
-memory can serve both, as `examples/soc` shares its ROM.
+memory can serve both, as `examples/soc` shares its ROM between
+`rv32i`'s two ports. (That this core runs `examples/soc` was not
+checked here.)
 
 ## How it works
 
@@ -258,9 +265,9 @@ word into a shift register), and the logic unit about 25.
 
 `CHUNK = 1` is the smallest (271 `LUT4`) and 3.4 times slower than
 `CHUNK = 4`; `CHUNK = 8` is 40 per cent larger than 4 without CSRs (21
-with) and 1.7 times faster. Most of what grows with the width is multiplexers, a few a
-bit: the operand selection, the result selection, the shift funnel and
-the immediate's final selection.
+with) and 1.7 times faster. Most of what grows with the width is
+multiplexers, a few a bit: the operand selection, the result selection,
+the shift funnel and the immediate's final selection.
 
 Two things not to read into the table. The flip-flops include the
 32-bit instruction register, pc, address register, data register and
@@ -328,8 +335,12 @@ repository; the committed comparison of this core with the model is
 another layer's, in its own files. **What this would catch** that the
 directed tests would not: decode slips in either party (the model
 matches (mask, match) pairs, the core decodes fields), an interrupt at
-the wrong boundary, any RVFI field wrong. **What it would not**: the
-same misreading in both, one author having written core and model.
+the wrong boundary, any RVFI field wrong. **What it would not**: a
+misreading the model and this core share. The model was written for
+`rv32imac`, not for this core, which helps; but where the manuals leave
+a choice (what `mtval` gets, which CSRs exist, WARL fields) this core
+was made to choose as the model does, so agreement there proves
+nothing about the manuals.
 
 ### Not done
 
