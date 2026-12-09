@@ -115,7 +115,16 @@ module spc700 (
     output wire        sync,  // this cycle fetches an opcode
 
     output wire        sleeping,  // SLEEP has been executed
-    output wire        stopped    // STOP has been executed
+    output wire        stopped,   // STOP has been executed
+
+    // Save-state. `ss_o` is every functional flip-flop of this core,
+    // concatenated in the fixed order documented at the `SS_*` localparams
+    // below. To restore, drive `ss_i` with a value previously read from
+    // `ss_o` and raise `ss_we` for one clock with `ce` low (the core
+    // paused); the whole state is loaded on that edge. Width is `SS_W`.
+    output wire [96:0] ss_o,
+    input  wire [96:0] ss_i,
+    input  wire        ss_we
 );
     // -----------------------------------------------------------------
     // What one cycle does to the bus and the address latch.
@@ -273,6 +282,34 @@ module spc700 (
     reg        dvx;    // bit 16 of DIV's dividend
 
     wire [7:0] psw = {f_n, f_v, f_p, f_b, f_h, f_i, f_z, f_c};
+
+    // -----------------------------------------------------------------
+    // Save-state layout — the bit offset of each field inside ss_o/ss_i.
+    // SS_W = 97 bits total. Every functional flip-flop of the core is
+    // here and nothing else: the decode, sequence, bus and arithmetic
+    // `reg`s are all combinational (`always @*`) and rebuild from these.
+    // The capture (`assign ss_o`) and the restore branch in the clock
+    // concatenate the same fields in this order, so the two cannot drift
+    // apart silently. `boot` is the one field whose reset value is not
+    // zero (it starts at 2, the first read of the reset vector).
+    // -----------------------------------------------------------------
+    localparam SS_W     = 97;
+    localparam SS_PC    = 0;    // architectural registers
+    localparam SS_A     = 16;
+    localparam SS_X     = 24;
+    localparam SS_Y     = 32;
+    localparam SS_SP    = 40;
+    localparam SS_PSW   = 48;   // {N,V,P,B,H,I,Z,C}
+    localparam SS_IR    = 56;   // the microsequencer
+    localparam SS_T     = 64;
+    localparam SS_BOOT  = 68;
+    localparam SS_AD    = 70;   // operand latches and word scratch
+    localparam SS_TMP   = 86;
+    localparam SS_WC    = 94;
+    localparam SS_WZ    = 95;
+    localparam SS_DVX   = 96;
+
+    assign ss_o = {dvx, wz, wc, tmp, ad, boot, t, ir, psw, sp, y, x, a, pc};
 
     // -----------------------------------------------------------------
     // Decode: the opcode's shape and what it operates on.
@@ -943,6 +980,24 @@ module spc700 (
             wc   <= 1'b0;
             wz   <= 1'b0;
             dvx  <= 1'b0;
+        end else if (ss_we) begin
+            // Restore beats the functional update: the whole state is
+            // loaded from `ss_i`, in the order `ss_o` packs it, and `ce`
+            // is expected low so no cycle is taken on the same edge.
+            pc  <= ss_i[SS_PC  +: 16];
+            a   <= ss_i[SS_A   +: 8];
+            x   <= ss_i[SS_X   +: 8];
+            y   <= ss_i[SS_Y   +: 8];
+            sp  <= ss_i[SS_SP  +: 8];
+            {f_n, f_v, f_p, f_b, f_h, f_i, f_z, f_c} <= ss_i[SS_PSW +: 8];
+            ir  <= ss_i[SS_IR  +: 8];
+            t   <= ss_i[SS_T   +: 4];
+            boot <= ss_i[SS_BOOT +: 2];
+            ad  <= ss_i[SS_AD  +: 16];
+            tmp <= ss_i[SS_TMP +: 8];
+            wc  <= ss_i[SS_WC];
+            wz  <= ss_i[SS_WZ];
+            dvx <= ss_i[SS_DVX];
         end else if (ce) begin
             if (boot == 2'd2) begin
                 pc[7:0] <= din;
