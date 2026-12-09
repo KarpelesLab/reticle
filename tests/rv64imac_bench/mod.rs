@@ -476,8 +476,8 @@ impl<'d> Bench<'d> {
             wdata: self.rvfi(13),
             csrs: [0; 8],
         };
-        for i in 0..8 {
-            r.csrs[i] = self.rvfi(14 + i);
+        for (i, csr) in r.csrs.iter_mut().enumerate() {
+            *csr = self.rvfi(14 + i);
         }
         self.records += 1;
         if !r.trap {

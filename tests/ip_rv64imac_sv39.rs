@@ -63,7 +63,7 @@ fn images(tools: &Tools) -> Vec<(String, Vec<u8>)> {
                 "rv64imac",
                 &dir.join(format!("{name}.S")),
                 &[],
-                &[dir.clone()],
+                std::slice::from_ref(&dir),
                 &dir.join("link.ld"),
                 &scratch.join(format!("{name}.elf")),
             )
