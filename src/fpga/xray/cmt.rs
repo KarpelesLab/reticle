@@ -1226,6 +1226,73 @@ pub(super) fn zhold_arc(tile_type: &str) -> Option<&'static str> {
 }
 
 impl XrayFabric {
+    /// The ways into each placed clock manager's reference inputs that are not
+    /// the clock row, when a global buffer drives them, for
+    /// [`RouteOptions::closed`](crate::fpga::route::RouteOptions::closed): the
+    /// `CLK_IN1_INT` (`CLKIN1`) and `CLK_IN2_INT` (`CLKIN2`) wires their input
+    /// muxes take from the interconnect, and the `FREQ_BB<n>` frequency
+    /// backbone lines beside them.
+    ///
+    /// A buffered reference has a dedicated road: the clock row's
+    /// `HCLK_CMT_MUX_MMCM_CLKIN1` (or `_PLLE2_`) from the row's `BUFHCLK`
+    /// track, onto `CLK_IN1_HCLK`. `tests/fpga_xray_pll.rs` asks for it, and
+    /// since cd7ae789 put a manager's reference on its pad's global buffer the
+    /// `MMCME2_BASE` and both `PLLE2` probes take it. But it was only a
+    /// preference, and `mmcme2_adv_probe` on the XC7A100T, built
+    /// `--timing-driven`, brought its clock off a leaf's `GCLK_B0` onto `GFAN1`
+    /// and up sixteen tiles of `BYP_BOUNCE` into `CLK_IN1_INT`: the path
+    /// [`XrayFabric::clock_node_costs`] has as a hold violation on a part, here
+    /// with the interconnect's jitter in the manager's loop. The same placement
+    /// built without `--timing-driven` took the clock row. With only the
+    /// interconnect closed it took `CLK_FREQ_BB1`, the way in that Vivado's node
+    /// graph refuses and its router never takes (`docs/fpga-vivado-parity.md`,
+    /// `Constraints 18-11693`). With both closed, the clock row is the way in.
+    ///
+    /// A reference no buffer drives, a pad's on its own road or a fabric
+    /// signal's, keeps every way in.
+    #[must_use]
+    pub fn buffered_reference_entries(
+        &self,
+        graph: &RoutingGraph,
+        netlist: &Netlist,
+        placement: &Placement,
+    ) -> super::bram::TieWires {
+        let mut held = Vec::new();
+        for (index, instance) in netlist.instances.iter().enumerate() {
+            if !matches!(instance.kind.as_str(), "mmcm" | "pll") {
+                continue;
+            }
+            let Some(site) = placement.site_of(index) else {
+                continue;
+            };
+            let site = &graph.sites[site];
+            for role in ["ref", "clkin2"] {
+                let buffered = pins_of_role(instance, netlist, role)
+                    .and_then(|pin| pin.signal)
+                    .and_then(|signal| netlist.signals[signal].driver)
+                    .is_some_and(|driver| {
+                        let kind = &netlist.instances[netlist.pins[driver].instance].kind;
+                        matches!(kind.as_str(), "gb" | "bufh")
+                    });
+                let Some(pin) = site.pin(role).filter(|_| buffered) else {
+                    continue;
+                };
+                for pip in graph.incoming(pin) {
+                    let from = graph.pip(*pip).from;
+                    let name = &graph.wire(from).name;
+                    let off_row = name.ends_with("_INT") || name.contains("FREQ_BB");
+                    if off_row && !held.contains(&from) {
+                        held.push(from);
+                    }
+                }
+            }
+        }
+        super::bram::TieWires {
+            fans: Vec::new(),
+            held,
+        }
+    }
+
     /// Configures every PLL the placement put on a clock management tile,
     /// and says how many bits that set.
     ///

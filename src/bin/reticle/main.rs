@@ -5233,6 +5233,11 @@ fn write_xc7_bitstream(
             &mut network,
             &mut closed,
         );
+        // And a clock manager's buffered reference comes in on the clock row,
+        // not off the interconnect: see `XrayFabric::buffered_reference_entries`.
+        fabric
+            .buffered_reference_entries(&graph, &netlist, &placement)
+            .close(graph.nodes.len(), &mut node_base, &mut network, &mut closed);
         // A lookup table's inputs are the router's to choose among, and the
         // truth table follows them below. See `xray::lutswap`.
         let mut equivalent =
