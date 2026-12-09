@@ -8792,15 +8792,30 @@ impl Mapper<'_> {
         let mut sources: Vec<(String, NetId, f64)> = Vec::new();
         let mut wanted: Vec<(String, NetId, f64, Span)> = Vec::new();
         for clock in &self.constraints.clocks {
-            let Some(net) = module.net_by_name(&clock.net) else {
-                continue;
-            };
             let frequency = clock.frequency_mhz();
             if frequency <= 0.0 {
                 continue;
             }
+            // A clock constraint names either a net or a port. In reticle's
+            // `$pad` IO model a port and its net carry different names
+            // (`port clk in %clk$pad`), so a reference clock written on the
+            // port's net (`clock_mhz`) arrives here as a net name `module.port`
+            // cannot find, and one written on the port name (`create_clock`)
+            // arrives as a name `net_by_name` cannot find. Prefer a net of
+            // that name — the buffered clock, which is what a PLL takes its
+            // reference from — and fall back to the port's own net, which
+            // survives dead-code elimination because it is a port.
+            let net = module
+                .net_by_name(&clock.net)
+                .or_else(|| module.port(&clock.net).map(|p| p.net));
+            let Some(net) = net else {
+                continue;
+            };
+            // An input either way: the name is an input port, or the net it
+            // resolved to is one an input port exposes (`port_of_net`).
             let is_input = module
                 .port(&clock.net)
+                .or_else(|| module.port_of_net(net))
                 .is_some_and(|p| p.dir == PortDir::In);
             if is_input {
                 sources.push((clock.net.clone(), net, frequency));
@@ -12687,6 +12702,79 @@ mod tests {
         assert_eq!(cells_named(&design, top, "SB_PLL40_CORE"), 1);
         assert!(report.to_text().contains("sys -> SB_PLL40_CORE from clk"));
         assert!(!validate(&design).has_errors());
+    }
+
+    /// Like [`generated_clocks`], but in reticle's `$pad` IO model, where a
+    /// port and its net carry different names (`port clk in %clk$pad`). The
+    /// source clock `clk` is thus a port whose net is `clk$pad`.
+    fn generated_clocks_pad(generated: &[&str]) -> (Design, ModuleId, SourceMap) {
+        let (map, span) = span();
+        let mut b = ModuleBuilder::new("top", span);
+        let clk_pad = b.add_net("clk$pad", Type::bit());
+        b.add_port("clk", PortDir::In, clk_pad);
+        let d_pad = b.add_net("d$pad", Type::bit());
+        b.add_port("d", PortDir::In, d_pad);
+        let d_e = b.net(d_pad);
+        for (i, name) in generated.iter().enumerate() {
+            let net = b.add_net(*name, Type::bit());
+            let net_e = b.net(net);
+            let q = b.add_net(format!("q{i}"), Type::bit());
+            b.cell(
+                format!("ff{i}"),
+                CellKind::Dff {
+                    clk_pos: true,
+                    has_enable: false,
+                    reset: None,
+                },
+                vec![(Name::new("clk"), net_e), (Name::new("d"), d_e)],
+                vec![(Name::new("q"), q)],
+            );
+        }
+        let mut design = Design::new();
+        let top = design.add_module(b.finish());
+        design.top = Some(top);
+        (design, top, map)
+    }
+
+    #[test]
+    fn a_pad_model_source_clock_is_found_by_port_or_net_name() {
+        // Root cause: in the `$pad` IO model (`port clk in %clk$pad`) the
+        // source clock's port name (`clk`) and net name (`clk$pad`) differ.
+        // A reference written on the port (`create_clock clk`) arrives as a
+        // name `net_by_name` cannot find; one written on the port's net
+        // (`clock_mhz` on `clk$pad`) arrives as a name `module.port` cannot
+        // find. Both must resolve to the same input and build the PLL that
+        // makes the requested clock. Before the `port_of_net`/`net_of_port`
+        // resolution this reported `no clock is constrained on an input
+        // port to generate it from` (F0303) and built nothing, for every
+        // frequency request in this model. Would catch either half of the
+        // resolution being dropped; would not catch a wrong divider, which
+        // the solver's own tests pin.
+        for source in ["clk", "clk$pad"] {
+            let (mut design, top, sources) = generated_clocks_pad(&["sys"]);
+            let mut diags = Diagnostics::new();
+            let report = map(
+                &mut design,
+                top,
+                target("ice40-hx1k-tq144").unwrap(),
+                &clocks(&[(source, 12.0), ("sys", 48.0)]),
+                &pll_options(),
+                &mut diags,
+            );
+            assert_eq!(
+                diags.len(),
+                0,
+                "source `{source}`: {}",
+                diags.render(&sources)
+            );
+            assert_eq!(report.plls.len(), 1, "source `{source}`");
+            let pll = &report.plls[0];
+            assert_eq!(pll.net, "sys", "source `{source}`");
+            assert_eq!(pll.source, source);
+            assert_eq!(pll.achieved_hz, 48_000_000, "source `{source}`");
+            assert_eq!(cells_named(&design, top, "SB_PLL40_CORE"), 1);
+            assert!(!validate(&design).has_errors(), "source `{source}`");
+        }
     }
 
     #[test]

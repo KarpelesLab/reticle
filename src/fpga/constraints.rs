@@ -1274,10 +1274,7 @@ impl Constraints {
                     .iter()
                     .any(|p| p.io.ddr.as_deref() == Some(clock.net.as_str()))
                 && !generated(&clock.net)
-                && !(feeds_a_pll
-                    && module
-                        .port(&clock.net)
-                        .is_some_and(|p| p.dir == PortDir::In))
+                && !(feeds_a_pll && reaches_input_port(module, &clock.net))
             {
                 diags.push(
                     Diagnostic::warning(format!(
@@ -1953,6 +1950,21 @@ fn collect_net_ids(module: &Module, id: ExprId, out: &mut Vec<crate::ir::NetId>)
         }
         stack.extend(operands(&node.kind));
     }
+}
+
+/// Whether `name` names an input port, or a net an input port exposes.
+///
+/// A clock constraint names either a net or a port, and in reticle's `$pad`
+/// IO model a port and its net carry different names (`port clk in
+/// %clk$pad`): a reference clock written on the port's net cannot be found by
+/// [`Module::port`], and one written on the port name cannot be found by
+/// [`Module::net_by_name`]. Resolving through both is what lets a PLL's
+/// reference clock be recognised as the input it is.
+fn reaches_input_port(module: &Module, name: &str) -> bool {
+    module
+        .port(name)
+        .or_else(|| module.net_by_name(name).and_then(|n| module.port_of_net(n)))
+        .is_some_and(|p| p.dir == PortDir::In)
 }
 
 fn clock_driven_nets(module: &Module) -> Vec<String> {
