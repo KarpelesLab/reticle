@@ -158,6 +158,12 @@ but four GPIO outputs, two inputs and a two-bit payload address:
 | global clocks | 2 | 16 |
 | pads | 9 | 197 |
 
+On a Basys 3 (`xc7a35t-cpg236`, the same example with the parameters
+`board/basys3.rcf` names) it is 1641 LUT6 at depth 8, 76 CARRY4 and 481
+flip-flops, with the firmware RAM in one initialised RAMB36E1 and the
+register file in two RAMB18E1; that bitstream too decodes with 0
+unexplained bits, and has not been loaded either.
+
 The eight block RAMs are the firmware RAM (four, one per byte lane, each a
 2048 x 9 block of which 1024 words are used: 8 KiB costs the same) and the
 core's register file (four: two copies, one per read port, each 32 bits
