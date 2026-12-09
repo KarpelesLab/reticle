@@ -1,0 +1,19 @@
+# A payload design with a RISC-V microcontroller dropped into it.
+#
+# rtl/rv32_mcu_top.v is the payload and the glue; the MCU comes from the
+# IP library by name, with whatever core its own reticle.ip depends on.
+# The firmware is fw/main.c, built into fw/firmware.hex by
+# tools/rv32_firmware.sh. README.md has the commands.
+name rv32_mcu
+top rv32_mcu_top
+
+# A Great Scott Gadgets Cynthion: the Lattice ECP5 LFE5U-12F.
+device ecp5-12f-CABGA256
+
+source rtl/rv32_mcu_top.v
+constraints board/cynthion.rcf
+testbench tb/rv32_mcu_tb.v
+
+library ../../ip
+
+depends rv32i_serial_mcu ^1.0.0

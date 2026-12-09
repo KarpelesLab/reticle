@@ -1,0 +1,30 @@
+# Great Scott Gadgets Cynthion r1.4 (Lattice ECP5 LFE5U-12F, caBGA-256),
+# for rv32_mcu_top with its defaults (60 MHz, active-low LEDs and button,
+# the serial drive window on).
+#
+# Every ball is one the designs under testdata/fpga/cynthion/ already use,
+# with the provenance written there:
+#
+#   A8         the 60 MHz oscillator             clock_blink.rcf
+#   M14        the USER button, low when held,   button_led.rcf
+#              pulled up on the board (do not pull it down here)
+#   E13 .. C11 the six FPGA LEDs, active low     leds.rcf
+#   T14        the UART transmit pin, on the     usb_ulpi_trace.rcf
+#              same net as the debug MCU's JTAG
+#              TMS: the design drives it only
+#              inside its window, and -pullup
+#              yes idles it high outside
+#
+# Read T14's console on the host through Apollo (/dev/ttyACM0) at 115200
+# 8N1, after asking for some other rate first; usb_ulpi_trace.v's header
+# says why. Do not start a JTAG transaction while the window is open
+# (0.28 s to 17.9 s after configuration).
+set_io -io_standard LVCMOS33 clk A8
+set_io -io_standard LVCMOS33 button M14
+set_io -io_standard LVCMOS33 led[0] E13
+set_io -io_standard LVCMOS33 led[1] C13
+set_io -io_standard LVCMOS33 led[2] B14
+set_io -io_standard LVCMOS33 led[3] A15
+set_io -io_standard LVCMOS33 led[4] D12
+set_io -io_standard LVCMOS33 led[5] C11
+set_io -io_standard LVCMOS33 -pullup yes uart_tx T14
