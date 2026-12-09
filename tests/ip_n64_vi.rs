@@ -22,6 +22,7 @@
 //! | `sync_is_as_long_as_vi_burst_says` | the two sync levels counted in cycles and lines |
 //! | `the_registers_hold_what_the_wiki_says` | reset values, widths, the mirror, and nothing running while TYPE is 0 |
 //! | `late_says_when_rdram_did_not_keep_up` | a memory that answers too slowly raises `late`, and the picture is right again when it answers in time |
+//! | `a_saved_state_restores_and_the_vi_retraces_itself` | the parameter-gated save-state: a mid-flight state saved, traced, restored and replayed to the same trace, with the line buffer streamed through its addressed port |
 //!
 //! **What these would and would not catch.** A row or pixel from the
 //! wrong address, a colour bit in the wrong place, a pixel at the wrong
@@ -42,6 +43,8 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use reticle::ir::Design;
+use reticle::logic::Logic;
+use reticle::sim::NetHandle;
 
 use n64_bench::unit::Unit;
 
@@ -49,6 +52,21 @@ fn design() -> &'static Design {
     static DESIGN: OnceLock<Design> = OnceLock::new();
     DESIGN.get_or_init(|| {
         n64_bench::elaborate_top(&n64_bench::package("ip/video/n64_vi"), "n64_vi", &[])
+    })
+}
+
+/// The same block with its save-state ports built (`SS_ENABLE` on). In
+/// simulation the parameter costs nothing — it does not change RAM
+/// inference, which the compiled sim does not model — so the functional
+/// tests above leave it off and only the round-trip below turns it on.
+fn design_ss() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| {
+        n64_bench::elaborate_top(
+            &n64_bench::package("ip/video/n64_vi"),
+            "n64_vi",
+            &[("SS_ENABLE", "1".to_owned())],
+        )
     })
 }
 
@@ -529,4 +547,223 @@ fn late_says_when_rdram_did_not_keep_up() {
         "late again with a prompt memory"
     );
     vi.check();
+}
+
+// ---------------------------------------------------------------------------
+// Save-state round-trip
+// ---------------------------------------------------------------------------
+
+/// The save ports of `n64_vi`, gathered for the round-trip.
+struct Save {
+    o: NetHandle,
+    i: NetHandle,
+    we: NetHandle,
+    lbuf_addr: NetHandle,
+    lbuf_we: NetHandle,
+    lbuf_wd: NetHandle,
+    lbuf_rd: NetHandle,
+}
+
+/// What a save captured: the scalar vector and the 2048-word line buffer,
+/// each read combinationally with no clock, so the capture is one instant.
+struct Snap {
+    scalar: Logic,
+    lbuf: Vec<Logic>,
+}
+
+impl Save {
+    fn of(vi: &Unit<'_>) -> Save {
+        let n = |s: &str| vi.net(s);
+        Save {
+            o: n("ss_o"),
+            i: n("ss_i"),
+            we: n("ss_we"),
+            lbuf_addr: n("ss_lbuf_addr"),
+            lbuf_we: n("ss_lbuf_we"),
+            lbuf_wd: n("ss_lbuf_wd"),
+            lbuf_rd: n("ss_lbuf_rd"),
+        }
+    }
+
+    fn save(&self, vi: &mut Unit<'_>) -> Snap {
+        let lbuf = (0..2048u64)
+            .map(|idx| {
+                vi.sim.set(self.lbuf_addr, Logic::from_u64(idx, 11));
+                vi.sim.get(self.lbuf_rd)
+            })
+            .collect();
+        Snap {
+            scalar: vi.sim.get(self.o),
+            lbuf,
+        }
+    }
+
+    /// Streams the line buffer back, the write port held high across the
+    /// pass; `ss_we` must already be high so the block stands frozen.
+    fn stream(&self, vi: &mut Unit<'_>, words: &[Logic]) {
+        vi.sim.set(self.lbuf_we, Logic::from_u64(1, 1));
+        for (idx, word) in words.iter().enumerate() {
+            vi.sim.set(self.lbuf_addr, Logic::from_u64(idx as u64, 11));
+            vi.sim.set(self.lbuf_wd, word.clone());
+            vi.sim.step();
+        }
+        vi.sim.set(self.lbuf_we, Logic::from_u64(0, 1));
+    }
+
+    /// A restore: hold `ss_we` so the block freezes at `snap.scalar`,
+    /// stream the line buffer back under it, then let go. The buffer is
+    /// scribbled first with a value the snapshot never held, so a dropped
+    /// stream shows as a divergence rather than a buffer already right.
+    fn restore(&self, vi: &mut Unit<'_>, snap: &Snap) {
+        vi.sim.set(self.we, Logic::from_u64(1, 1));
+        vi.sim.set(self.i, snap.scalar.clone());
+        let junk = vec![Logic::from_u64(0x5A_A5A5, 24); 2048];
+        self.stream(vi, &junk);
+        self.stream(vi, &snap.lbuf);
+        vi.sim.set(self.we, Logic::from_u64(0, 1));
+    }
+}
+
+/// The RDRAM port and the register port held quiescent, so that the clocks
+/// after a save are a function of the block's own state alone and can be
+/// replayed exactly. `vclk_en` stays high, so the raster runs on.
+fn freeze(vi: &mut Unit<'_>) {
+    for name in ["cmd_ready", "rd_valid", "rd_data", "rd_last", "reg_req"] {
+        vi.set(name, 0);
+    }
+}
+
+/// A rich mid-flight state saved, the block free-run with its RDRAM and
+/// register ports quiescent and `ss_o` traced every clock, the save
+/// restored and the same clocks replayed: the two traces must match. The
+/// scalar vector rides `ss_o`; the line buffer — the block's one block RAM
+/// — is streamed through its addressed save port, never a parallel
+/// restore, so the default build keeps inferring it as RAM.
+///
+/// Why it is sharp. After the restore the scalar vector is compared whole
+/// (`ss_o == snap.scalar`), and then every clock of the replay against the
+/// ground trace: a flip-flop the free-run moved — the raster counters, the
+/// fetch engine's state, `xacc`, `show`, the interrupt — that is dropped
+/// from the restore keeps its post-run value and shows at once. The line
+/// buffer is read back and compared; the scribble makes a dropped stream
+/// show whether or not the replay would read that word.
+///
+/// The one flip-flop the trace cannot catch is `lq`, the line-buffer read
+/// latch, because it is overwritten every clock by `lbuf[{disp_sel,xacc}]`
+/// — so after the buffer stream it reconstructs on its own, whether or not
+/// it was restored, and its saved value is observable only at the restore
+/// instant itself. To hold the `lq` restore to account, the save point is
+/// chosen deliberately at a clock where `lq` differs from the buffer word
+/// its read address then points at: there a dropped `lq` restore leaves
+/// the reconstructed `lbuf[addr]`, not the saved `lq`, and the whole-vector
+/// comparison catches it.
+///
+/// Verified sharp by hand, each reverted: dropping `lq` from the restore
+/// (the whole-vector comparison fails, because of the chosen save point);
+/// dropping the line-buffer stream from `restore` (the read-back fails);
+/// routing `xacc` to a scratch field in the restore branch (the replay
+/// diverges).
+///
+/// What it does not catch: a flip-flop the free-run leaves static — a
+/// register nothing writes while the ports are quiescent — is carried on
+/// `ss_o` and restored but is not told from a drop by the trace, though a
+/// drop could not compile (the concatenation is width-pinned) and the
+/// whole-vector comparison would still catch a mis-wired restore. And,
+/// being pure simulation, nothing about RAM inference on a part: that
+/// rests on `SS_ENABLE` gating the save-port write, read by eye.
+#[test]
+fn a_saved_state_restores_and_the_vi_retraces_itself() {
+    const TRACE: u64 = 80;
+    let mut vi = Unit::new(design_ss(), 11);
+    vi.set("vclk_en", 1);
+    let ss = Save::of(&vi);
+
+    // A small raster so the active region and its line fetches come
+    // quickly: run it into the active region, so the line buffers hold a
+    // fetched row, `xacc` is walking it and `show` is toggling — live
+    // state, not a reset.
+    let mode = Mode::small();
+    mode.program(&mut vi);
+    let mut setup = 0;
+    while vi.get("vid_valid") == 0 {
+        vi.clock();
+        setup += 1;
+        assert!(setup < 20_000, "no pixel was ever scanned out");
+    }
+    // Then stop at a clock where `lq` (the low 24 bits of `ss_o`) differs
+    // from the buffer word its read address `{disp_sel, xacc[19:10]}`
+    // points at. `xacc` is `ss_o[44:25]`, `disp_sel` is `ss_o[199]`. There
+    // a dropped `lq` restore cannot hide behind the streamed buffer.
+    let mut found = false;
+    for _ in 0..40_000 {
+        vi.clock();
+        let o = vi.sim.get(ss.o);
+        let lq = o.slice(23, 0).to_u64().expect("lq fits");
+        let xacc = o.slice(44, 25).to_u64().expect("xacc fits");
+        let disp = o.slice(199, 199).to_u64().expect("a bit");
+        let addr = (disp << 10) | (xacc >> 10);
+        vi.sim.set(ss.lbuf_addr, Logic::from_u64(addr, 11));
+        let word = vi.sim.get(ss.lbuf_rd).to_u64().expect("a word");
+        if lq != word {
+            found = true;
+            break;
+        }
+    }
+    assert!(
+        found,
+        "no clock had `lq` differ from its buffer word; the lq restore would be untested"
+    );
+
+    // Quiesce the ports and take the snapshot; from here the block's
+    // evolution is its own and replayable.
+    freeze(&mut vi);
+    let snapshot = ss.save(&mut vi);
+
+    // Not vacuous: off reset, and the line buffer holds a fetched row.
+    let reset_scalar = Unit::new(design_ss(), 11).sim.get(ss.o);
+    assert_ne!(
+        snapshot.scalar, reset_scalar,
+        "the setup left the block at reset; the round-trip would be vacuous"
+    );
+    assert!(
+        snapshot.lbuf.iter().any(|w| !w.is_zero()),
+        "the line buffer was never filled; the stream would be untested"
+    );
+
+    // Free-run from the save, tracing `ss_o`.
+    let mut ground = Vec::new();
+    for _ in 0..TRACE {
+        vi.sim.step();
+        ground.push(vi.sim.get(ss.o));
+    }
+    assert_ne!(
+        ground.last().expect("a trace"),
+        &snapshot.scalar,
+        "the trace did not move the block; the save point is dead"
+    );
+
+    // Restore and replay the same clocks.
+    ss.restore(&mut vi, &snapshot);
+    assert_eq!(
+        vi.sim.get(ss.o),
+        snapshot.scalar,
+        "restore did not reproduce the saved scalar state"
+    );
+    let after = ss.save(&mut vi);
+    assert!(
+        after.lbuf == snapshot.lbuf,
+        "restore did not reproduce the line buffer"
+    );
+
+    let mut replay = Vec::new();
+    for _ in 0..TRACE {
+        vi.sim.step();
+        replay.push(vi.sim.get(ss.o));
+    }
+    assert_eq!(ground, replay, "the restored block did not retrace itself");
+    println!(
+        "saved {} scalar bits plus the 2048-word line buffer, traced {TRACE} clocks, restored and \
+         retraced them exactly",
+        snapshot.scalar.width()
+    );
 }

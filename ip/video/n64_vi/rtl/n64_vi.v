@@ -63,7 +63,9 @@
 //   line buffer test registers: held, or reading zero, and without
 //   effect. An active region that begins on a field's very first line
 //   shows that line from a buffer nothing filled.
-module n64_vi (
+module n64_vi #(
+    parameter SS_ENABLE = 0
+) (
     input  wire        clk,
     input  wire        rst_n,
     // One pulse per period of the video clock: a quarter pixel.
@@ -99,8 +101,50 @@ module n64_vi (
     output wire        vid_vsync,
     output wire        vid_frame,
     output wire        vid_field,
-    output wire        late
+    output wire        late,
+
+    // Save-state. `ss_o` is every functional flip-flop of the block — the
+    // sixteen registers, the raster counters, the row-fetch engine's state
+    // and the line-buffer read latch — concatenated in the fixed order the
+    // `ss_o` assign and the restore branch below share; keep the two
+    // identical. To restore, drive `ss_i` with a value read from `ss_o`
+    // and hold `ss_we` high: the block then stands frozen at `ss_i` (its
+    // ordinary updates and its own line-buffer write are suppressed) while
+    // the addressed line-buffer port is streamed back under it; the last
+    // `ss_we` edge leaves every flip-flop at `ss_i`. Width is `SS_W` (540).
+    // Everything is parameter-gated: with `SS_ENABLE` zero `ss_we` does
+    // nothing and the save port is compile-time dead, so the line buffer
+    // keeps inferring as block RAM and a consumer that leaves the port off
+    // pays nothing.
+    output wire [539:0] ss_o,
+    input  wire [539:0] ss_i,
+    input  wire         ss_we,
+    // The line buffer is block RAM and cannot ride `ss_o`; it has an
+    // addressed save port that borrows its write port. The address is the
+    // buffer index (bit 10 the buffer, bits 9:0 the pixel) and `ss_lbuf_rd`
+    // a combinational read, so a save is one settle and no clock; a write
+    // lands on an `ss_lbuf_we` edge.
+    input  wire [10:0]  ss_lbuf_addr,
+    input  wire         ss_lbuf_we,
+    input  wire [23:0]  ss_lbuf_wd,
+    output wire [23:0]  ss_lbuf_rd
 );
+    // ------------------------------------------------------------------
+    // Save-state. `ss_load` is the one gate: set only when SS_ENABLE is
+    // nonzero and `ss_we` is high, it selects the restore branch of the
+    // main process and holds the line buffer's ordinary write enable clear
+    // so a streamed restore stands alone. `lq`, the line buffer's read
+    // latch, rides the low 24 bits of the vector but is restored in the
+    // line-buffer process below, where it is written; every other flip-flop
+    // is the 516-bit `SS_MAIN` group loaded by the main process.
+    // ------------------------------------------------------------------
+    localparam SS_LQ     = 0;              // lq [23:0]
+    localparam SS_LQ_W   = 24;
+    localparam SS_MAIN   = SS_LQ_W;        // 24: every other flip-flop
+    localparam SS_MAIN_W = 516;
+    localparam SS_W      = SS_MAIN + SS_MAIN_W;    // 540
+    wire ss_load = (SS_ENABLE != 0) & ss_we;
+
     // ------------------------------------------------------------------
     // The registers
     // ------------------------------------------------------------------
@@ -240,16 +284,45 @@ module n64_vi (
     wire [23:0] px32 = {hold, rd_data[15:8]};
     wire        lwe  = (fs == F_DATA) && rd_valid && (!type32 || half);
 
+    // The line buffer's one write port is shared with the save port: a
+    // single muxed write, the save side behind the literal-parameter gate
+    // so it folds away at SS_ENABLE zero and the memory keeps its one
+    // clocked write and one clocked read, inferring as block RAM. The core's
+    // own write is held off while a restore streams.
+    wire        lb_ss_wr = (SS_ENABLE != 0) & ss_lbuf_we;
+    wire        lb_we_mx = lb_ss_wr | (lwe & ~ss_load);
+    wire [10:0] lb_aw_mx = lb_ss_wr ? ss_lbuf_addr : {~disp_sel, wi};
+    wire [23:0] lb_wd_mx = lb_ss_wr ? ss_lbuf_wd : (type32 ? px32 : px16);
     always @(posedge clk) begin
-        if (lwe)
-            lbuf[{~disp_sel, wi}] <= type32 ? px32 : px16;
+        if (lb_we_mx)
+            lbuf[lb_aw_mx] <= lb_wd_mx;
         lq <= lbuf[{disp_sel, xacc[19:10]}];
+        // `lq` rides the vector; it is restored here, where it is written.
+        if (ss_load) lq <= ss_i[SS_LQ +: SS_LQ_W];
     end
+    // The save read is combinational and behind the same gate: with
+    // SS_ENABLE zero the `lbuf[...]` read vanishes, so the buffer keeps
+    // only its clocked read. An ungated async read would force it to
+    // flip-flops even unused.
+    assign ss_lbuf_rd = (SS_ENABLE != 0) ? lbuf[ss_lbuf_addr] : 24'd0;
 
     assign vid_valid = show;
     assign vid_r     = lq[23:16];
     assign vid_g     = lq[15:8];
     assign vid_b     = lq[7:0];
+
+    // Every flip-flop but `lq`, in the order the restore branch loads
+    // them. This assign and that branch are the only two places the order
+    // appears; keep them identical. `lq` is the low 24 bits, driven and
+    // restored in the line-buffer process above.
+    assign ss_o = {
+        ctrl, origin, width, v_intr, burst, v_total, h_total, leap,
+        leap_a, leap_b, h_start, h_end, v_start, v_end, vb_start, vb_end,
+        x_off, x_scale, y_off, y_scale, test_addr, irq_f, ack, rdata,
+        h, v, vs_l, ve_l, line_on, frame_q,
+        fs, disp_sel, primed, yacc, yrow, off, wa, left, wi, half, hold,
+        late_q, npix_m1_q, prod_q, xacc, show,
+        lq};
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -268,6 +341,19 @@ module n64_vi (
             left <= 12'd0; wi <= 10'd0; half <= 1'b0; hold <= 16'd0;
             late_q <= 1'b0; xacc <= 20'd0; show <= 1'b0;
             npix_m1_q <= 10'd0; prod_q <= 23'd0;
+        end else if (ss_load) begin
+            // ---- a save-state restore ----
+            // Load every flip-flop but `lq` from `ss_i`, in the order
+            // `ss_o` above concatenates them. While `ss_we` is held the
+            // block takes this branch every clock, so it stands frozen at
+            // `ss_i` and its line-buffer write stays off while the save
+            // port streams the buffer back under it.
+            {ctrl, origin, width, v_intr, burst, v_total, h_total, leap,
+             leap_a, leap_b, h_start, h_end, v_start, v_end, vb_start, vb_end,
+             x_off, x_scale, y_off, y_scale, test_addr, irq_f, ack, rdata,
+             h, v, vs_l, ve_l, line_on, frame_q,
+             fs, disp_sel, primed, yacc, yrow, off, wa, left, wi, half, hold,
+             late_q, npix_m1_q, prod_q, xacc, show} <= ss_i[SS_MAIN +: SS_MAIN_W];
         end else begin
             npix_m1_q <= npix_m1;
             prod_q    <= prod;
