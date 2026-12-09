@@ -4,25 +4,32 @@ An RV64 system on chip built to run the software a Linux machine boots
 with: [`rv64imac`](../../ip/cpu/rv64imac) (RV64IMAC, M/S/U, Sv39),
 [`riscv_clint`](../../ip/bus/riscv_clint),
 [`riscv_plic`](../../ip/bus/riscv_plic) and
-[`uart16550`](../../ip/bus/uart16550) from Reticle's IP library, a boot
-ROM holding a reset stub and the device tree, and main memory behind two
-ports. `rtl/rv64_soc.v` is the only HDL written for it.
+[`uart16550`](../../ip/bus/uart16550) from Reticle's IP library, the
+H.264 decoder [`h264_accel`](../../ip/video/h264_accel) as a device beside
+them, a boot ROM holding a reset stub and the device tree, and main
+memory behind two ports. `rtl/rv64_soc.v` is the only HDL written for it.
 
 [`tests/rv64_soc.rs`](../../tests/rv64_soc.rs) simulates it on Reticle's
-compiled simulator. **What runs, what was measured and what is left is
-in [How far it gets](#how-far-it-gets).**
+compiled simulator, with the decoder on the event-driven one beside it.
+**What runs, what was measured and what is left is in
+[How far it gets](#how-far-it-gets)**; the decoder, and the program on
+the core that drives it, are in [The H.264 decoder](#the-h264-decoder).
 
 ## What is here
 
 ```text
 examples/rv64_soc/
-  reticle.proj         the project: four library packages by name
-  rtl/rv64_soc.v       the SoC: core, boot ROM, decoders, CLINT, PLIC, UART
+  reticle.proj         the project: five library packages by name
+  rtl/rv64_soc.v       the SoC: core, boot ROM, decoders, CLINT, PLIC, UART,
+                       the H.264 decoder and the arbiter in front of RAM
   sw/rv64_soc.dts      the device tree
   sw/bootrom.S         the reset stub; the compiled tree follows it
   sw/bootrom.hex       the two built, for $readmemh (generated, checked)
   sw/init.c            the whole user space: a static /init
   sw/linux.config      the kernel configuration, over allnoconfig
+  sw/h264_bare.c       a bare-metal program: H.264 through the decoder,
+  sw/h264_bare.S       an MD5 a frame on the console; its entry
+  sw/h264_bare.ld      and its link script
 ```
 
 and, outside it, `tools/rv64_soc_fetch.sh` and `tools/rv64_soc_build.sh`,
@@ -37,7 +44,10 @@ Neither the sources nor anything built from them is committed.
 | `0x0200_0000` | CLINT, 64 KiB window | `msip`, `mtimecmp` at +0x4000, `mtime` at +0xBFF8 |
 | `0x0C00_0000` | PLIC, 64 MiB window | 31 sources, 2 contexts |
 | `0x1000_0000` | 16550 UART | registers a byte apart (`reg-shift` 0) |
+| `0x1001_0000` | H.264 decoder, 4 KiB window | `h264_accel`'s registers: an interim arrangement ([The H.264 decoder](#the-h264-decoder)) |
+| `0x1002_0000` | reserved, 4 KiB | for a 2D GPU (not written); nothing decodes it yet, so it reads zero |
 | `0x8000_0000` | RAM, 64 MiB (`RAM_ABITS` = 26) | the `ram_i_*` and `ram_d_*` ports |
+| `0x83F0_0000` | of which 1 MiB reserved | the decoder's frames (`reserved-memory`, `no-map`) |
 
 The addresses are QEMU `virt`'s, chosen because they cost nothing and a
 reader who knows that machine then knows this one. Only the addresses
@@ -47,17 +57,20 @@ flash) is here, and the root node does not claim to be `virt`.
 Interrupts: `msip[0]` and `mtip[0]` are the core's `irq_software` and
 `irq_timer`; PLIC context 0 (hart 0 in M) is `irq_external` and context
 1 (hart 0 in S) is `irq_s_external`; the UART's `irq` is PLIC source 10,
-which is UART0's line on `virt` too. The core's `mtime` input is the
+which is UART0's line on `virt` too, and the decoder's is source 11, a
+level. Source 12 is reserved for the GPU. The core's `mtime` input is the
 CLINT's counter, which counts every clock (`TICK_DIV` = 1).
 
 **Main memory is not in the RTL.** The SoC has two memory ports, one for
 fetches and one for data, each with the core's request/ready handshake;
 `tests/rv64_soc.rs` answers both from a 64 MiB vector in the clock they
 ask. Two ports because both of the core's buses are busy in the same
-clock, and a dual-ported memory needs no arbiter. A board whose memory
-has one port needs an arbiter in front of it, which is not written; a
-board also needs a memory controller, which the library has for SDRAM
-and HyperRAM but not wired here. So this is a system to simulate, and
+clock. The fetch port is the core's alone; the data port is shared by
+the core's data port and the decoder's master port through an arbiter
+([below](#the-arbiter)). A board whose memory has one port needs a
+second arbiter, between fetches and data, which is not written; a board
+also needs a memory controller, which the library has for SDRAM and
+HyperRAM but not wired here. So this is a system to simulate, and
 **not yet something to put on a part**.
 
 Every address decode compares every bit above its window: an untranslated
@@ -91,6 +104,8 @@ the committed file to be exactly that; `UPDATE_EXPECT=1` rewrites it.
 | `clint@2000000` | `"sifive,clint0", "riscv,clint0"` | the single-window SiFive layout `riscv_clint` implements. OpenSBI v1.9's `fdt_timer_mtimer` (the timer) and `fdt_ipi_mswi` (the software interrupt) match both strings (read in the source). Linux's `timer-clint` matches both strings but is built only for an M-mode kernel; this kernel runs in S and its timer is the SBI |
 | `interrupt-controller@c000000` | `"sifive,plic-1.0.0", "riscv,plic0"` | the register map `riscv_plic` implements, under the specific name first and the generic one second, as the binding asks. Both strings are in the match tables of OpenSBI v1.9's `fdt_irqchip_plic` and Linux 7.3.8's `irq-sifive-plic` (read in the source). Contexts: `<&cpu0_intc 11>` (M), `<&cpu0_intc 9>` (S) |
 | `serial@10000000` | `"ns16550a"` | the part `uart16550` imitates: FIFOs that work, which `ns16550` (no `a`) would tell a driver not to trust. In the match tables of OpenSBI v1.9's `uart8250` and Linux 7.3.8's `8250_of`, where it selects `PORT_16550A` (read in the source) |
+| `video-codec@10010000` | `"reticle,h264-accel"` | `h264_accel` and nothing else claims to be it. `reg` is the 4 KiB window, `interrupts` = `<11>` on the PLIC, `memory-region` the reserved node below. Nothing in OpenSBI or Linux matches it, and nothing will: the decoder is to be driven by the GPU, not by the CPU, so the Linux driver will be the GPU's. `sw/h264_bare.c` finds the device through this node, and the decoding test checks what it found |
+| `reserved-memory/h264-frames@83f00000` | none | 1 MiB at the top of RAM, `no-map`: the decoder's frame memory (960 KiB, its `REGION`), which the kernel must neither use nor map cacheable. No `compatible`: it is not a `shared-dma-pool` until a driver wants `dma_alloc_coherent` from it |
 
 Two numbers in it describe the simulation, not a board, and the file
 says so: `timebase-frequency` is 10 MHz (with `mtime` counting every
@@ -257,6 +272,14 @@ the same images, reached the 16-million sample with the same 12 947 692
 instructions: the fix changed how fast the clocks went, not what
 happened in them.
 
+**Not yet run again with the decoder's node and reserved region in the
+tree.** Both runs above are from before them; the boot after them has
+not been measured (it is half an hour, and was not started on the
+shared machine this round). What the change asks of the boot is read,
+not run: the kernel must accept a `no-map` reserved region at the top of
+RAM (the 1 MiB comes out of "available"), and nothing in it matches
+`reticle,h264-accel`. The test runs the base with the decoder absent.
+
 ### The slowdown at the console handover, and its cause
 
 **What was seen.** Up to 14 million clocks the simulation ran at 13 000
@@ -333,6 +356,213 @@ probably matter (none of them tried or measured):
    OpenSBI and Linux together printed about 6 000 characters up to the
    handover, a million clocks.
 
+## The H.264 decoder
+
+**This is an interim arrangement, a test vehicle.** The decoders are not
+meant to stay devices of the CPU: a 2D GPU, a later package, is to own
+the display and the video decoders, with the CPU talking to the GPU and
+the GPU driving the decoders and blitting their frames into an RGB565
+framebuffer. Attaching `h264_accel` straight to the core's bus now
+proves three things that arrangement needs too — the decoder working
+out of the system's RAM, the RAM arbiter with a second master on it, and
+memory shared between a device and the core — with a program on the
+core standing in for the GPU. The arbiter, the address decode and the
+device-tree work stay; the GPU will be a master on the same arbiter, at
+the window and PLIC source reserved for it above.
+
+### What is built
+
+`rtl/rv64_soc.v` has three modules for the system and two helpers:
+
+| module | |
+|---|---|
+| `rv64_soc` | the system: `rv64_soc_base` and `rv64_soc_h264` joined by the decoder's register port, master port and `irq` |
+| `rv64_soc_base` | everything but the decoder: core, ROM, CLINT, PLIC, UART, decoders, the arbiter |
+| `rv64_soc_h264` | `h264_accel` at this system's parameters, and nothing else |
+| `rv64_soc_ram_arbiter` | N masters onto the RAM data port, round robin |
+| `rv64_soc_or_columns` | the arbiter's AND-OR mux, a column at a time |
+
+The split is for simulation: `h264_recon` is not eligible for the
+compiled engine (it has asynchronous-reset logic and `x` constants the
+engine refuses — checked, by asking the engine), so the test runs
+`rv64_soc_base` on the compiled engine and `rv64_soc_h264` on the
+event-driven one, and passes the join's wires between them every clock.
+Every output of `h264_accel` is a register (`output reg`, written only
+on the clock edge — read in its source), so nothing is combinational
+across the join and the two halves side by side are the same circuit as
+`rv64_soc`. `the_whole_system_joins_the_decoder` simulates `rv64_soc`
+itself, whole, to show the top joins them as the test does.
+
+The decoder's parameters, chosen for pictures up to 320x256 (QVGA and
+a little) and for the test streams:
+
+| parameter | value | what it buys, what it costs |
+|---|---|---|
+| `MAX_W_MBS` | 20 | the widest picture, 320 samples: what the decoder's line buffers are sized for |
+| `TW`, `TH` | 10, 8 | `frame_addr`'s tiles of 32x32 luma: 320x256 |
+| `NSLOT` | 6 | four reference frames (`p_64x48_ref4` has four, the most in the corpus's Baseline streams), one to decode into, one on screen: `NSLOT` >= max_num_ref_frames + 2 |
+| `REORDER` | 16 | "not known" |
+| `AW` | 32 | RAM is at `0x8000_0000` |
+
+Frame memory: a frame is 24 luma rows and 8 rows for each chroma plane
+of 4 KiB (`LAYOUT`), 160 KiB a slot, **960 KiB for six** (`REGION` =
+983 040), in the 1 MiB the device tree reserves at `0x83F0_0000`. Each
+slot more is 160 KiB; 1280x720 at 16 slots would be 21.9 MiB, a third of
+this RAM. (The layout's tiles waste some: a 320x240 frame's samples are
+112.5 KiB of the 160.) The register values are checked: the program
+prints them and the test compares them with the figures here.
+
+### The arbiter
+
+`rv64_soc_ram_arbiter` shares the RAM data port among N masters
+(`NMASTER` in `rv64_soc_base`): master 0 is the core's data port,
+master 1 the decoder, and master 2 is where the GPU will go. Each master
+has the core's handshake (a request held, unchanged, to its `ready`,
+never withdrawn; one doubleword a request). The policy:
+
+- **A granted request keeps the port until its `ready`.** Nothing is
+  taken back mid-request, and the RAM port's request never changes under
+  a `ready` it has not given.
+- **Otherwise round robin**, in the same clock: the first asking master
+  after the one that had the last transfer, in the order 0, 1, ..., N-1,
+  0 (the core first after reset). A master alone is granted at once, so
+  with RAM that answers in the clock the arbiter costs nothing.
+- **No master starves**: once a master asks, each other master can have
+  at most one transfer before its turn, so it waits for at most N - 1
+  transfers whatever the others do. A decoder burst of 16 doublewords is
+  interleaved with the core's accesses rather than served ahead of them,
+  and a core in a tight copy loop cannot shut a device out.
+- **Why not the core first**: a core keeping the port busy — de-tiling
+  a frame is exactly that — would hold every device off for as long as
+  it ran, and a device's work would stall behind the program waiting for
+  it. Round robin bounds both sides.
+- **No buffer**: a write is in RAM when its `ready` is seen, so a write
+  by any master is visible to every later read by any master, which is
+  what `h264_accel`'s ordering argument asks of the system. The RAM
+  behind the port must keep that promise too; the testbench's does.
+
+A master's access outside RAM (the decoder's, here) is answered at once
+and never reaches the RAM port, which carries only the offset into RAM.
+The fetch port stays the core's alone.
+
+**Checked**, two ways: `the_ram_arbiter_is_round_robin_for_any_number_of_masters`
+drives the arbiter alone at three and four masters with random requests
+and a randomly refusing RAM, every clock requiring one asking master
+granted, the grant kept under a refused request, the RAM port carrying
+exactly that master's fields, and no master waiting through more than
+N - 1 transfers — and requiring that bound to be reached by every master,
+so that the test is known to load it. With the rotation removed (a fixed
+priority), it fails at clock 8: master 1 waited through 3 transfers. And
+the decoding test runs the real two masters with the RAM refusing three
+clocks in ten, checking the same rules on the system's RAM port.
+
+### The program on the core
+
+`sw/h264_bare.c` (with `h264_bare.S` and `h264_bare.ld`), bare metal in M
+mode, no library: built by the test with `riscv64-unknown-elf-gcc` (16.2.1
+here) or, failing that, clang with `ld.lld`, as the core's own tests
+find them; `-O2`, `-Wall -Wextra -Werror`. Loaded at `0x8000_0000`,
+where the ROM's stub jumps; the test puts the stream at `0x8100_0000`
+behind a doubleword `"H264STRM"` and its length. It:
+
+1. finds the decoder **through the device tree** the stub hands over:
+   the node compatible with `reticle,h264-accel`, its `reg`, its
+   `interrupts` and the reserved node its `memory-region` names;
+2. reads `ID`, `PARAMS`, `LAYOUT` and `REGION` and checks the region fits;
+3. parses the stream's SPS for the size, the cropping and
+   max_num_ref_frames (the device reports none of them), and refuses a
+   stream the build cannot hold (wider than `MAX_W_MBS` or `TW`, taller
+   than `TH`, or with more references than `NSLOT` - 2);
+4. enables the decoder's PLIC source for context 0, sets `mtvec`,
+   `mie.MEIE` and `mstatus.MIE`, programs the device and starts it;
+5. sleeps in `wfi`. The trap handler claims the source, masks the
+   device (`EN` = 0, so the level falls), sets a flag and completes; the
+   main loop then services `PEND` and unmasks. For each picture it pops
+   `DISP`, gives back the slot it held before (at once: see below),
+   reads the cropped frame out of the new slot with the formula of
+   `h264_accel`'s README ("Finding a sample"; a tile's row of 32 samples
+   is 32 consecutive bytes), computes the **MD5 of the frame as I420**
+   and prints it;
+6. at DONE gives back the last slot and halts.
+
+**When to give the old slot back** (found by `craft_reorder`). As first
+written, the program gave back the previous slot after reading the new
+frame, some 40 000 clocks after the pop. `craft_reorder` keeps three
+reference frames and has pictures waiting to be shown out of order, so
+the decoder needed that slot to go on; waiting for it, the decoder was
+quiet, every byte of the stream had gone in, and `DONE` — which counts
+`EOS_WAIT` + 4 096 quiet clocks after the last byte — rose with three
+pictures still to come. The program's own check ("a picture offered
+after DONE") stopped it after 10 frames, all ten equal to ffmpeg's.
+Given back right after the pop, all 13 come out (below). The device's
+README says DONE means "everything the decoder will output has been
+popped"; that holds only while the program gives slots back within
+that wait, which neither README said. `h264_accel`'s own test releases
+in the same clock as the pop, so it could not see this. **A fix in the
+device** (not made here; that package is not this work's): hold the
+quiet count while the decoder has pictures it has not shown and is
+waiting for a slot, or while any slot is with the program.
+
+The comparison is the MD5 itself, against ffmpeg's for the same frame
+(`testdata/ip/h264/*.md5`, committed, the files the decoder's own tests
+use): nothing is simplified for the core, and nothing of ffmpeg is run.
+
+### What decodes, and what it costs
+
+Measured on 10 December 2026, release build, two simulations at a
+time, at a load average of 20 to 67 on the shared machine; every line
+decoded from the `uart_tx` pin. Clocks are the system's, wall time the
+simulation's:
+
+| stream | frames | what it adds | RAM | START to DONE | a frame | of which the core reading it | clocks simulated | wall |
+|---|---|---|---|---|---|---|---|---|
+| `p_32x32_dump` (default test) | 3 | I, P, P | stalling | 180 744 | 60 248 | 45 210 | 260 933 | 85 s |
+| `intra_32x32_qp26` | 3 | I only | plain | 169 783 | 56 594 | 41 587 | 249 145 | 67 s |
+| `crop_30x18` | 4 | cropping; chroma 15 wide | plain | 164 858 | 41 214 | 26 693 | 245 467 | 64 s |
+| `idr_32x32_gop3` | 7 | an IDR every third picture | stalling | 415 347 | 59 335 | 45 356 | 494 514 | 133 s |
+| `p_48x32_parts` | 6 | P partitions | plain | 432 517 | 72 086 | 57 756 | 515 924 | 151 s |
+| `p_64x48_ref4` | 10 | four reference frames (`NSLOT` 6 exactly) | stalling | 1 175 269 | 117 526 | 103 062 | 1 261 686 | 416 s |
+| `p_80x48_pan` | 6 | the widest Baseline picture of the corpus | plain | 862 864 | 143 810 | 128 784 | 940 810 | 300 s |
+| `craft_reorder` | 13 | P pictures shown out of decoding order | plain | 742 785 | 57 137 | 41 516 | 835 006 | 211 s |
+
+**All eight streams, 52 frames: every frame's MD5 equal to ffmpeg's,
+`status` 0** (checked). "Stalling" is the RAM data port refusing three
+clocks in ten, where the arbiter's rules were checked every clock; the
+most transfers either master waited through was one, the bound for two.
+Which program each row is from: `p_32x32_dump` and `craft_reorder` are
+the committed program; the other six are the program before the slot
+was given back at the pop (below), the only change between the two
+being where that one `RELEASE` store sits. They were not run again: the
+rerun was stopped on the shared machine. Clock counts depend on that
+order by a few hundred (`p_32x32_dump`: 181 042 before, 180 744 after);
+the frames do not.
+
+**Clocks a frame** are the program's own (`mcycle`), START to DONE over
+the frames, so they include the decoder's end-of-stream wait (its
+`EOS_WAIT` and `DONE`'s quiet count, about 12 000 clocks a stream). Of a
+32x32 frame's ~60 000 clocks, about 41 000 are the core de-tiling the
+1 536 bytes and hashing them (27 clocks a byte; it was 58 before MD5 was
+unrolled and aligned runs copied a doubleword at a time) and about
+15 000 are the frame's line on the console at 160 clocks a character.
+The decoder itself needs a few thousand (`h264_dec`'s README: some 630
+cycles a macroblock, four macroblocks here); the core, not the decoder,
+is the bound in this arrangement, which is one more reason the GPU is
+to do the blitting.
+
+**Wall time** is set by the decoder's event-driven simulation: about
+3 000 clocks a second for the joined system, against 13 000 to 16 000
+for the base alone on the compiled engine, and the same in a release and
+a dev (`opt-level` 1) build (85 to 87 s for the default test in both).
+`VmHWM` stayed under 180 MB a process.
+
+### What a Linux driver would need
+
+None for this device as it stands: the CPU is not to drive the decoders,
+and the driver will be the GPU's. What carries over to it is in the
+tree already: a node with `reg`, `interrupts` on the PLIC and a
+`memory-region` for frame memory the kernel must neither use nor map
+cacheable.
+
 ## Testing
 
 ```sh
@@ -341,7 +571,11 @@ cargo test --features ip,verilog,sim --test rv64_soc
 
 | Test | Needs | What it shows |
 |---|---|---|
-| `the_project_resolves_and_elaborates` | — | the manifest builds from exactly the four library packages and `rtl/rv64_soc.v` |
+| `the_project_resolves_and_elaborates` | — | the manifest builds from the five library packages it names, the decoder's own dependencies, and `rtl/rv64_soc.v` |
+| `the_ram_arbiter_is_round_robin_for_any_number_of_masters` | — | [above](#the-arbiter) |
+| `the_whole_system_joins_the_decoder` | — | `rv64_soc` itself, decoder inside, on the event-driven engine (88 clocks, a fraction of a second): the core reads the decoder's `ID` and `PARAMS` at `0x1001_0000`; the decoder, started on 8 bytes in RAM, fetches them through the arbiter (`BS_ADDR` advances by 8); `FETCHED` reaches `mip.MEIP` and a claim through context 0 returns 11 |
+| `the_core_decodes_h264_through_the_device` | a RISC-V GCC, or clang with `ld.lld` | `p_32x32_dump` (I, P, P) decoded under `sw/h264_bare.c`, every frame's MD5 equal to ffmpeg's, status 0, with the RAM refusing three clocks in ten and the arbiter's rules checked every clock; the device's address, interrupt, frame region and registers as the program found and printed them |
+| `the_core_decodes_more_baseline_h264` (`#[ignore]`: twelve minutes, two at a time) | the same | seven more streams, [above](#what-decodes-and-what-it-costs); `RETICLE_RV64_SOC_H264=name,name` plays only those, and `RETICLE_RV64_SOC_CYCLES` caps each (default 20 million) |
 | `bootrom_hex_is_the_stub_and_the_device_tree` | clang, `ld.lld`, `llvm-objcopy`, `dtc` | `sw/bootrom.hex` is what the sources build to, with no warning from `dtc` |
 | `the_boot_rom_hands_over_and_every_interrupt_line_is_wired` | — | a program assembled in the test, run from RAM after the ROM's stub: `a0` = 0 and `a1` = `0x1018`; the tree's magic read through the ROM's data port; `mip` exactly MSIP after `msip` = 1, exactly MTIP after `mtimecmp` = 0; `mtime` counting; MEIP and SEIP together after the UART's transmit interrupt is enabled through the PLIC for both contexts; a claim through context 0 returning 10; and an `R` decoded off `uart_tx` |
 | `opensbi_prints_its_banner` (`#[ignore]`: minutes) | `tools/rv64_soc_build.sh opensbi` | above |
@@ -357,4 +591,18 @@ What the wiring test would catch: an interrupt line on the wrong `mip`
 bit, the UART on the wrong PLIC source, a context swapped, a decoder
 answering the wrong window, the stub handing over the wrong registers.
 What it would not: anything about the devices' behaviour beyond one
-access each — that is their own tests' job.
+access each — that is their own tests' job. The wiring test runs
+`rv64_soc_base` with the decoder absent (its window answering at once
+with zero), as do the OpenSBI and Linux tests: none of that software
+touches the device, and the decoder's event-driven simulation would make
+the 28-minute boot several times longer.
+
+What the decoding tests would catch: the program, the device tree and
+the RTL disagreeing about where the decoder, its interrupt or its frames
+are; an interrupt not reaching the core (the program only wakes on it);
+the de-tiling, the SPS parse or the cropping wrong in the C; a decoder
+write not visible to a later read by the core; the arbiter moving or
+dropping a granted request or starving a master. What they would not: a
+fault that only larger, longer or B-slice streams show (the decoder's
+own tests cover the corpus), a RAM that is not plain memory, or anything
+on a part.
