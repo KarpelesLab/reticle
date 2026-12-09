@@ -310,6 +310,13 @@ module rv64imac #(
     wire [127:0] q_merge = q_shift | ({64'd0, f_in} << {q_left[2:0], 4'b0000});
     wire [7:0]  qf_merge = qf_shift | ({4'd0, f_fl} << q_left[2:0]);
 
+    // The head's address one and two half-words on, added before it is
+    // known whether D takes one, two or none: that decision comes late,
+    // out of whether everything behind D moves, and an adder after it was
+    // on the core's longest path.
+    wire [62:0] q_pc_1 = q_pc + 63'd1;
+    wire [62:0] q_pc_2 = q_pc + 63'd2;
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             f_pc      <= RESET_VECTOR[63:1];
@@ -342,7 +349,7 @@ module rv64imac #(
                 q_data <= f_push ? q_merge : q_shift;
                 q_flt  <= f_push ? qf_merge : qf_shift;
                 q_cnt  <= q_left + (f_push ? {1'b0, f_n} : 4'd0);
-                q_pc   <= q_pc + {61'd0, d_n};
+                q_pc   <= (d_n == 2'd2) ? q_pc_2 : (d_n == 2'd1) ? q_pc_1 : q_pc;
                 if (f_push)    f_pc   <= {f_pc[62:2] + 61'd1, 2'b00};
                 if (wk_ifault) f_stop <= 1'b1;
             end
@@ -1098,8 +1105,14 @@ module rv64imac #(
     wire [63:0] m_pa    = m_tr ? {8'd0, dt_ppn, m_result[11:0]} : m_result;
 
     // ---- data memory ----------------------------------------------------
+    // SC compares its physical address with the reservation, and spends
+    // one clock in M doing it: the comparison is registered (`sc_hit`,
+    // valid with `sc_chk`) rather than put between the translation and
+    // the decision that M is done. Neither input changes while SC waits.
     wire sc_ok   = resv_v & (resv_addr == m_pa[63:3]);
-    wire m_asks  = m_load | m_store | m_lr | (m_sc & sc_ok) | m_rmw;
+    reg  sc_chk;
+    reg  sc_hit;
+    wire m_asks  = m_load | m_store | m_lr | (m_sc & sc_chk & sc_hit) | m_rmw;
     assign m_req_raw = m_valid & ~m_trap & m_asks & m_xok;
     wire m_req   = m_req_raw & wk_idle;
     wire m_write = m_store | m_sc | (m_rmw & amo_ph);
@@ -1270,7 +1283,7 @@ module rv64imac #(
     // so that nothing it finds is filled after the flush.
     wire m_serial  = m_sfence | m_satp_w;
     wire m_done    = m_valid & ~m_trap
-                   & (m_mem ? (m_xok & (~m_asks | (m_req & dmem_ready & (~m_rmw | amo_ph))))
+                   & (m_mem ? (m_xok & (~m_sc | sc_chk) & (~m_asks | (m_req & dmem_ready & (~m_rmw | amo_ph))))
                       : m_wfi ? wfi_wake
                       : m_serial ? wk_idle
                       :         1'b1);
@@ -1291,7 +1304,7 @@ module rv64imac #(
     reg [63:0] m_wb;
     always @(*) begin
         if      (m_rmw)          m_wb = amo_q;
-        else if (m_sc)           m_wb = {63'd0, ~sc_ok};
+        else if (m_sc)           m_wb = {63'd0, ~sc_hit};
         else if (m_load | m_lr)  m_wb = ld_data;
         else if (m_csr)          m_wb = csr_rdata;
         else                     m_wb = m_result;
@@ -1331,6 +1344,8 @@ module rv64imac #(
             m_fencei <= 1'b0;
             m_amo_r  <= 1'b0;
             m_md     <= 1'b0;
+            sc_chk   <= 1'b0;
+            sc_hit   <= 1'b0;
             dt_hit   <= 1'b0;
             dt_ppn   <= 44'd0;
             dt_perm  <= 6'd0;
@@ -1402,6 +1417,7 @@ module rv64imac #(
             if (m_free) begin
                 m_valid <= x_go;
                 m_busy  <= 1'b0;
+                sc_chk  <= 1'b0;
                 m_pf    <= 1'b0;
                 amo_ph  <= 1'b0;
                 if (x_go) begin
@@ -1428,6 +1444,8 @@ module rv64imac #(
                 end
             end else begin
                 m_busy <= 1'b1;
+                sc_chk <= m_xok;
+                sc_hit <= sc_ok;
                 if (wk_dfault) m_pf <= 1'b1;
                 // A data walk for this instruction filled the TLB: what it
                 // filled is the translation now.
@@ -1624,7 +1642,7 @@ module rv64imac #(
             reg [63:0] r_wdata;
 
             wire m_reads  = m_load | m_lr | m_rmw;
-            wire m_writes = m_store | (m_sc & sc_ok) | m_rmw;
+            wire m_writes = m_store | (m_sc & sc_hit) | m_rmw;
 
             always @(posedge clk or negedge rst_n) begin
                 if (!rst_n) begin
