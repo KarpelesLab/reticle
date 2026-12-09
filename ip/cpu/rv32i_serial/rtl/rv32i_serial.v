@@ -328,11 +328,17 @@ module rv32i_serial #(
     wire d_is_slt   = d_is_alu & (d_f3[2:1] == 2'b01);
     wire d_rd_nz    = (d_rd != 5'd0);
 
-    wire d_sys_priv  = d_is_sys & (d_f3 == 3'b000) & (dw[19:7] == 13'd0);
-    wire d_is_ecall  = HAS_CSR & d_sys_priv & (d_csra == 12'h000);
-    wire d_is_ebreak = HAS_CSR & d_sys_priv & (d_csra == 12'h001);
-    wire d_is_mret   = HAS_CSR & d_sys_priv & (d_csra == 12'h302);
-    wire d_is_wfi    = HAS_CSR & d_sys_priv & (d_csra == 12'h105);
+    // With the illegal check, ECALL, EBREAK, MRET and WFI are exact
+    // words. Without it any other SYSTEM word with funct3 = 0 is
+    // unspecified, so bits 9, 8 and 0 of the CSR field tell them apart.
+    localparam [0:0] EXACT = (ILLEGAL != 0) ? 1'b1 : 1'b0;
+    wire d_sys_priv  = d_is_sys & (d_f3 == 3'b000) & (~EXACT | (dw[19:7] == 13'd0));
+    wire d_is_ecall  = HAS_CSR & d_sys_priv
+                     & (EXACT ? (d_csra == 12'h000) : ((d_csra[9:8] == 2'b00) & ~d_csra[0]));
+    wire d_is_ebreak = HAS_CSR & d_sys_priv
+                     & (EXACT ? (d_csra == 12'h001) : ((d_csra[9:8] == 2'b00) & d_csra[0]));
+    wire d_is_mret   = HAS_CSR & d_sys_priv & (EXACT ? (d_csra == 12'h302) : d_csra[9]);
+    wire d_is_wfi    = HAS_CSR & d_sys_priv & (EXACT ? (d_csra == 12'h105) : (d_csra[9:8] == 2'b01));
     wire d_is_csr    = HAS_CSR & d_is_sys & (d_f3[1:0] != 2'b00);
 
     wire d_c_mstatus  = (d_csra == 12'h300);

@@ -17,7 +17,7 @@
 //! | `branches_jumps_and_links` | the six branches taken and not, JAL and JALR links and targets, JALR clearing bit 0, AUIPC, LUI |
 //! | `a_recursive_function_on_the_stack` | Fibonacci of 12 by the definition, every frame on a stack |
 //! | `traps_csrs_and_interrupts` | ECALL, EBREAK, an illegal word, misaligned loads, stores, JAL, JALR and a taken branch, each with the `mcause`, `mepc` and `mtval` the privileged manual and `tools/rv32imac_model.py` give; the CSRs read and written; an unknown CSR and a write to a read-only one; the three interrupts with their causes and priority; WFI woken by a line; a `dbg_trap` pulse for each trap, with `dbg_pc` its `mepc` |
-//! | `without_the_illegal_check_the_other_traps_remain` | with ILLEGAL = 0, ECALL and a misaligned load still trap; an undefined word and an unknown CSR do not, and the CSR reads as zero |
+//! | `without_the_illegal_check_the_other_traps_remain` | with ILLEGAL = 0, ECALL, EBREAK and a misaligned load still trap and MRET returns; an undefined word and an unknown CSR do not, and the CSR reads as zero |
 //! | `without_csrs_the_system_opcode_does_nothing` | with CSR = 0, ECALL, EBREAK, MRET and CSR instructions retire as no-ops and the rest of a program runs |
 //! | `cycles_per_instruction_class` | the clocks each class of instruction takes, counted between retirements, equal the formula the README gives, at every width |
 //! | `the_bus_contract_holds` | every run above checks it: a request is never withdrawn, never changes while it waits, and both addresses are word aligned |
@@ -1096,7 +1096,9 @@ fn without_the_illegal_check_the_other_traps_remain() {
     // An ECALL still traps; an undefined word and an unknown CSR do not,
     // and the CSR reads as zero.
     let ecall = c.p.at();
-    c.p.emit(asm::ecall())
+    c.p.emit(asm::ecall());
+    let ebreak = c.p.at();
+    c.p.emit(asm::ebreak())
         .emit(asm::illegal())
         .emit(asm::addi(7, 0, 9))
         .emit(asm::csrrs(7, 0x7C0, 0));
@@ -1113,7 +1115,7 @@ fn without_the_illegal_check_the_other_traps_remain() {
         c.verify(chunk, &bench);
         assert_eq!(
             bench.trap_pcs,
-            [ecall, misaligned],
+            [ecall, ebreak, misaligned],
             "CHUNK={chunk}: the traps"
         );
     }
