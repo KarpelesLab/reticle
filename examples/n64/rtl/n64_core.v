@@ -240,7 +240,12 @@ module n64_core #(
         // button's warning; nothing drives them here.
         .irq({4'd0, cpu_irq}), .nmi(1'b0), .count_tick(count_tick),
         .dbg_step(dbg_step), .dbg_trap(dbg_trap), .dbg_pc(dbg_pc),
-        .dbg_reg(dbg_reg), .dbg_data(dbg_data)
+        .dbg_reg(dbg_reg), .dbg_data(dbg_data),
+        // Run free (ce high); save-state not brought out of the core yet,
+        // so hold the restore paths off. An unconnected input reads as x.
+        .ce(1'b1),
+        .ss_o(), .ss_i(3560'd0), .ss_we(1'b0),
+        .save_addr(5'd0), .save_we(1'b0), .save_din(94'd0), .save_dout()
     );
 
     // ------------------------------------------------------------------
