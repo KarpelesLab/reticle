@@ -1752,12 +1752,16 @@ module h264_parse #(
                 end
                 // Each offset_for_ref_frame[i] folds into the running prefix
                 // sum, which is stored at {seq_parameter_set_id, i}.
+                // Without type 1 (EN_POC1 0) they are read past, and none
+                // of this is built.
                 S_SPS_OFR: begin
-                    ocp_we  <= (EN_POC1 != 0);
-                    ocp_wa  <= {s_id, ofr_idx[5:0]};
-                    ocp_wd  <= ofr_acc + sev[23:0];
-                    ofr_acc <= ofr_acc + sev[23:0];
-                    ofr_idx <= ofr_idx + 7'd1;
+                    if (EN_POC1 != 0) begin
+                        ocp_we  <= 1'b1;
+                        ocp_wa  <= {s_id, ofr_idx[5:0]};
+                        ocp_wd  <= ofr_acc + sev[23:0];
+                        ofr_acc <= ofr_acc + sev[23:0];
+                        ofr_idx <= ofr_idx + 7'd1;
+                    end
                     cyc_q   <= cyc_q - 8'd1;
                     if (cyc_q == 8'd1) st_q <= S_SPS_MAXR;
                 end
@@ -2045,25 +2049,29 @@ module h264_parse #(
                 // the cycle length, offset_for_non_ref_pic,
                 // offset_for_top_to_bottom_field, then one SPS_POC1 token per
                 // prefix sum of offset_for_ref_frame[], read from the store.
-                S_E_P1N: begin
+                // Never entered without type 1 (EN_POC1 0), and then not
+                // built: as states the flow could not see were dead, they
+                // kept the SPS's three type-1 fields and the token choice
+                // for them.
+                S_E_P1N: if (EN_POC1 != 0) begin
                     emit(8'h1A, {16'd0, a_ncyc});
                     ej_q <= 6'd0;
                     st_q <= S_E_P1O;
                 end
-                S_E_P1O: begin
+                S_E_P1O: if (EN_POC1 != 0) begin
                     emit(8'h1A, a_onrp);
                     st_q <= S_E_P1T;
                 end
-                S_E_P1T: begin
+                S_E_P1T: if (EN_POC1 != 0) begin
                     emit(8'h1A, a_ottb);
                     st_q <= (a_ncyc == 8'd0) ? S_E_CROP : S_E_P1C0;
                 end
-                S_E_P1C0: begin
+                S_E_P1C0: if (EN_POC1 != 0) begin
                     ocp_ra_q <= {ap_sps, ej_q};
                     st_q <= S_E_P1C1;
                 end
-                S_E_P1C1: st_q <= S_E_P1C2;
-                S_E_P1C2: begin
+                S_E_P1C1: if (EN_POC1 != 0) st_q <= S_E_P1C2;
+                S_E_P1C2: if (EN_POC1 != 0) begin
                     emit(8'h1A, ocp_rd_q);
                     if (ej_q + 6'd1 == a_ncyc[5:0]) begin
                         st_q <= S_E_CROP;

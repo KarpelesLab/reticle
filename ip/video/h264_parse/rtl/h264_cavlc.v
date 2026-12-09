@@ -85,7 +85,15 @@ module h264_cavlc (
     reg [2:0]  sl_q;
     reg [4:0]  zl_q;
     reg [5:0]  pos_q;
-    reg [255:0] lv_v;
+    // The levels, levelVal[i] at i: the trailing ones as their three
+    // signs (`t1s_q`, the first one's highest), the others in a
+    // distributed RAM of sixteen words, one write a cycle -- a level is
+    // written in its own state, at `i_q` -- and read without a clock as
+    // the COEF tokens go out. (Until 10 December 2026 they were 256
+    // flip-flops, all sixteen words loadable from the level and three of
+    // them from the signs, read through a sixteen-way choice.)
+    reg [15:0] lvm [0:15];
+    reg [2:0]  t1s_q;
 
     // The decode of the window, latched in the first phase.
     reg        d_ctv;
@@ -99,60 +107,9 @@ module h264_cavlc (
     reg [3:0]  d_rb;
     reg [5:0]  d_len;
 
-    function [15:0] pick16x16;
-        input [255:0] v;
-        input [3:0] i;
-        begin
-            case (i)
-            4'd0: pick16x16 = v[15:0];
-            4'd1: pick16x16 = v[31:16];
-            4'd2: pick16x16 = v[47:32];
-            4'd3: pick16x16 = v[63:48];
-            4'd4: pick16x16 = v[79:64];
-            4'd5: pick16x16 = v[95:80];
-            4'd6: pick16x16 = v[111:96];
-            4'd7: pick16x16 = v[127:112];
-            4'd8: pick16x16 = v[143:128];
-            4'd9: pick16x16 = v[159:144];
-            4'd10: pick16x16 = v[175:160];
-            4'd11: pick16x16 = v[191:176];
-            4'd12: pick16x16 = v[207:192];
-            4'd13: pick16x16 = v[223:208];
-            4'd14: pick16x16 = v[239:224];
-            4'd15: pick16x16 = v[255:240];
-            default: pick16x16 = 16'd0;
-            endcase
-        end
-    endfunction
-    function [255:0] put16x16;
-        input [255:0] v;
-        input [3:0] i;
-        input [15:0] x;
-        begin
-            put16x16 = v;
-            case (i)
-            4'd0: put16x16[15:0] = x;
-            4'd1: put16x16[31:16] = x;
-            4'd2: put16x16[47:32] = x;
-            4'd3: put16x16[63:48] = x;
-            4'd4: put16x16[79:64] = x;
-            4'd5: put16x16[95:80] = x;
-            4'd6: put16x16[111:96] = x;
-            4'd7: put16x16[127:112] = x;
-            4'd8: put16x16[143:128] = x;
-            4'd9: put16x16[159:144] = x;
-            4'd10: put16x16[175:160] = x;
-            4'd11: put16x16[191:176] = x;
-            4'd12: put16x16[207:192] = x;
-            4'd13: put16x16[223:208] = x;
-            4'd14: put16x16[239:224] = x;
-            4'd15: put16x16[255:240] = x;
-            default: ;
-            endcase
-        end
-    endfunction
-
-    wire [15:0] lv_cur = pick16x16(lv_v, i_q[3:0]);
+    wire        lv_t1  = (i_q < {3'd0, t1_q});
+    wire        lv_sgn = (i_q[1:0] == 2'd0) ? t1s_q[2] : (i_q[1:0] == 2'd1) ? t1s_q[1] : t1s_q[0];
+    wire [15:0] lv_cur = lv_t1 ? (lv_sgn ? 16'hFFFF : 16'd1) : lvm[i_q[3:0]];
     assign busy = (st_q != C_IDLE);
 
     // maxNumCoeff and the first scan position of this kind of block.
@@ -243,6 +200,10 @@ module h264_cavlc (
     // and (-c - 1) >> 1, which is ~(c >> 1), for an odd one.
     reg  [14:0] d_lcode;
     wire [15:0] level = d_lcode[0] ? ~{2'b00, d_lcode[14:1]} : ({2'b00, d_lcode[14:1]} + 16'd1);
+    always @(posedge clk) begin
+        if (st_q == C_LVL)
+            lvm[i_q[3:0]] <= level;
+    end
     wire [5:0]  lvl_len = {1'b0, prefix} + 6'd1 + {2'd0, ssize};
 
     // ---- total_zeros -------------------------------------------------------
@@ -305,22 +266,18 @@ module h264_cavlc (
             sl_q   <= 3'd0;
             zl_q   <= 5'd0;
             pos_q  <= 6'd0;
-            lv_v   <= 256'd0;
+            t1s_q  <= 3'd0;
         end else if (abort) begin
             st_q <= C_IDLE;
         end else begin
-            // The levels are written whenever their state is current, not
-            // only on `go`: a write before the decode is in is of a level
-            // that is written again before `i_q` moves, and the 256 bits'
-            // enables are then a decode of the state and not of `go`,
-            // which was this block's longest path by its fan-out.
-            if (st_q == C_TOK) begin
-                lv_v[0 +: 16]  <= d_signs[2] ? 16'hFFFF : 16'd1;
-                lv_v[16 +: 16] <= d_signs[1] ? 16'hFFFF : 16'd1;
-                lv_v[32 +: 16] <= d_signs[0] ? 16'hFFFF : 16'd1;
-            end
-            if (st_q == C_LVL)
-                lv_v <= put16x16(lv_v, i_q[3:0], level);
+            // The trailing ones' signs are kept whenever their state is
+            // current, not only on `go`: a write before the decode is in
+            // is written again before the state moves, and the enables are
+            // then a decode of the state and not of `go`, which was this
+            // block's longest path by its fan-out. (The levels' writes,
+            // below, are the same.)
+            if (st_q == C_TOK)
+                t1s_q <= d_signs;
             case (st_q)
             C_IDLE:
                 if (start) begin
