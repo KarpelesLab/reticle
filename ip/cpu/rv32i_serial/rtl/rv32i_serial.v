@@ -71,7 +71,10 @@ module rv32i_serial #(
     localparam integer N  = 32 / CHUNK;
     localparam integer NB = (CHUNK == 1) ? 5 : (CHUNK == 2) ? 4 : (CHUNK == 4) ? 3 : 2;
     localparam integer LC = (CHUNK == 1) ? 0 : (CHUNK == 2) ? 1 : (CHUNK == 4) ? 2 : 3;
-    localparam integer RA = 6 + NB;
+    // Rows of the register store: x0..x31; with CSR, the literals 0..31
+    // and the four CSR rows too.
+    localparam integer RB = (CSR != 0) ? 7 : 5;
+    localparam integer RA = RB + NB;
     localparam [3:0]   C4 = CHUNK;
     localparam [0:0]   HAS_CSR = (CSR != 0) ? 1'b1 : 1'b0;
 
@@ -225,11 +228,15 @@ module rv32i_serial #(
     // on two ports and written a chunk a clock on one. Row 0 is x0 and is
     // never written, so it reads as the zero it was initialised with.
     // -----------------------------------------------------------------
-    reg  [C-1:0]  rf [0:(64 * N) - 1];
+    reg  [C-1:0]  rf [0:((1 << RB) * N) - 1];
     integer rf_i;
+    integer rf_r;
     initial begin
-        for (rf_i = 0; rf_i < 64 * N; rf_i = rf_i + 1)
-            rf[rf_i] = {C{1'b0}};
+        for (rf_i = 0; rf_i < (1 << RB) * N; rf_i = rf_i + 1) begin
+            rf_r = rf_i / N;
+            rf[rf_i] = ((rf_r >= 32) && (rf_r < 64)) ? (((rf_r - 32) >> (C * (rf_i % N))) & ((1 << C) - 1))
+                                                    : 0;
+        end
     end
 
     reg  [C-1:0]  ra_q;
@@ -292,26 +299,25 @@ module rv32i_serial #(
     wire f_j   = is_jal;
     wire f_b   = is_br;
     wire f_s   = is_st;
-    wire f_z   = is_csr;
     wire [31:0] imm32;
     genvar gi;
     generate
         for (gi = 0; gi < 32; gi = gi + 1) begin : g_imm
             if (gi == 0) begin : g0
-                assign imm32[gi] = f_raw ? ir[0] : f_s ? ir[7] : f_z ? ir[15]
+                assign imm32[gi] = f_raw ? ir[0] : f_s ? ir[7]
                                  : (f_u | f_j | f_b) ? 1'b0 : ir[20];
             end else if (gi < 5) begin : g1
-                assign imm32[gi] = f_raw ? ir[gi] : (f_s | f_b) ? ir[7 + gi] : f_z ? ir[15 + gi]
+                assign imm32[gi] = f_raw ? ir[gi] : (f_s | f_b) ? ir[7 + gi]
                                  : f_u ? 1'b0 : ir[20 + gi];
             end else if (gi < 11) begin : g5
-                assign imm32[gi] = f_raw ? ir[gi] : (f_u | f_z) ? 1'b0 : ir[20 + gi];
+                assign imm32[gi] = f_raw ? ir[gi] : f_u ? 1'b0 : ir[20 + gi];
             end else if (gi == 11) begin : g11
-                assign imm32[gi] = f_raw ? ir[gi] : (f_u | f_z) ? 1'b0 : f_b ? ir[7]
+                assign imm32[gi] = f_raw ? ir[gi] : f_u ? 1'b0 : f_b ? ir[7]
                                  : f_j ? ir[20] : ir[31];
             end else if (gi < 20) begin : g12
-                assign imm32[gi] = (f_raw | f_u | f_j) ? ir[gi] : f_z ? 1'b0 : ir[31];
+                assign imm32[gi] = (f_raw | f_u | f_j) ? ir[gi] : ir[31];
             end else begin : g20
-                assign imm32[gi] = (f_raw | f_u) ? ir[gi] : f_z ? 1'b0 : ir[31];
+                assign imm32[gi] = (f_raw | f_u) ? ir[gi] : ir[31];
             end
         end
     endgenerate
@@ -364,9 +370,8 @@ module rv32i_serial #(
                 | (st_exec2 & is_jalr) | (st_trap1 & t_rs1) | st_trap2;
     wire pa_pc  = (st_exec & (is_auipc | is_jal)) | (st_trap1 & t_pc);
     wire pa_cst = st_exec & is_csr & ~csr_ram;
-    wire pb_reg = st_exec & (is_op | is_br | (is_csr & ~f3[2]));
-    wire pb_imm = (st_exec & (is_opi | is_lui | is_auipc | is_ld | is_st | is_jalr | is_jal
-                              | (is_csr & f3[2])))
+    wire pb_reg = st_exec & (is_op | is_br | is_csr);
+    wire pb_imm = (st_exec & (is_opi | is_lui | is_auipc | is_ld | is_st | is_jalr | is_jal))
                 | (st_exec2 & is_jalr) | (st_trap1 & (t_raw | t_imm));
     wire sub_op = is_op & ir[30] & (f3 == 3'b000);
     wire inv_b  = st_exec & (sub_op | is_slt | is_br | (is_csr & (f3[1:0] == 2'b11)));
@@ -397,7 +402,7 @@ module rv32i_serial #(
                      : use_lg             ? lg
                      :                      sum;
     // JALR's target has bit 0 cleared.
-    wire [C-1:0] clr0    = is_jalr & first;
+    wire [C-1:0] clr0    = is_jalr & first & ~illegal;
     wire [C-1:0] res_out = res & ~clr0;
 
     wire signed_cmp = is_br ? ~f3[1] : ~f3[0];
@@ -452,16 +457,21 @@ module rv32i_serial #(
     wire       a_slot = st_trap2 | (st_exec & (is_mret | (is_csr & csr_ram)));
     wire [1:0] slot_a = st_trap2 ? SL_MTVEC : is_mret ? SL_MEPC : csr_slot;
     wire [NB-1:0] a_idx = shift_pass ? sh_idx : rix[NB-1:0];
-    assign rf_ra = {a_slot, a_slot ? {3'b000, slot_a} : rs1, a_idx};
+    wire [6+NB:0] ra_full = {a_slot & HAS_CSR, 1'b0, a_slot ? {3'b000, slot_a} : rs1, a_idx};
+    assign rf_ra = ra_full[RA-1:0];
 
     wire [NB-1:0] bmask = (st_exec & is_st & ~f3[1]) ? (f3[0] ? BM_HALF : BM_BYTE)
                                                      : {NB{1'b1}};
-    assign rf_rb = {1'b0, is_csr ? rs1 : rs2, rix[NB-1:0] & bmask};
+    // A CSR instruction's source is rs1, or for the immediate forms the
+    // row holding the literal its rs1 field names.
+    wire [6+NB:0] rb_full = {1'b0, is_csr & f3[2], is_csr ? rs1 : rs2, rix[NB-1:0] & bmask};
+    assign rf_rb = rb_full[RA-1:0];
 
     wire       w_slot = ~slt_pend & (st_trap1 | st_trap2 | (st_exec & is_csr));
     wire [1:0] slot_w = st_trap1 ? SL_MTVAL : st_trap2 ? SL_MEPC : csr_slot;
     wire [NB-1:0] w_idx = st_load ? ld_widx : (shift_pass & ~sh_right) ? ~cnt : cnt;
-    assign rf_wa = {w_slot, w_slot ? {3'b000, slot_w} : rd, w_idx};
+    wire [6+NB:0] wa_full = {w_slot & HAS_CSR, 1'b0, w_slot ? {3'b000, slot_w} : rd, w_idx};
+    assign rf_wa = wa_full[RA-1:0];
 
     wire sel_p = (st_exec & (is_jal | (is_jalr & ~HAS_CSR))) | (st_exec2 & is_jalr) | st_trap2;
     // mtvec and mepc keep bits 1:0 zero: a write there is dropped.
@@ -596,41 +606,46 @@ module rv32i_serial #(
         end
     endgenerate
 
-    // Machine-mode state outside the store.
+    // Machine-mode state outside the store. A CSR instruction's new
+    // value was shifted into addr_q by EXEC and is taken at LOAD's prime.
+    wire csr_upd = HAS_CSR & st_load & ~run & is_csr & csr_wr;
+    wire mret_go = st_exec & ~run & is_mret;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            mie_b   <= 1'b0;
-            mpie_b  <= 1'b0;
-            msie    <= 1'b0;
-            mtie    <= 1'b0;
-            meie    <= 1'b0;
+            msie <= 1'b0;
+            mtie <= 1'b0;
+            meie <= 1'b0;
+        end else if (csr_upd & c_mie) begin
+            msie <= addr_q[3];
+            mtie <= addr_q[7];
+            meie <= addr_q[11];
+        end
+    end
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            mie_b  <= 1'b0;
+            mpie_b <= 1'b0;
+        end else if (HAS_CSR & enter) begin
+            mpie_b <= mie_b;
+            mie_b  <= 1'b0;
+        end else if (mret_go) begin
+            mie_b  <= mpie_b;
+            mpie_b <= 1'b1;
+        end else if (csr_upd & c_mstatus) begin
+            mie_b  <= addr_q[3];
+            mpie_b <= addr_q[7];
+        end
+    end
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
             mc_int  <= 1'b0;
             mc_code <= 4'd0;
-        end else if (HAS_CSR) begin
-            if (enter) begin
-                mpie_b  <= mie_b;
-                mie_b   <= 1'b0;
-                mc_int  <= irq_take;
-                mc_code <= irq_take ? irq_code : exc_code;
-            end else if (st_exec & ~run & is_mret) begin
-                mie_b  <= mpie_b;
-                mpie_b <= 1'b1;
-            end else if (st_load & ~run & is_csr & csr_wr) begin
-                // The new value was shifted into addr_q by EXEC.
-                if (c_mstatus) begin
-                    mie_b  <= addr_q[3];
-                    mpie_b <= addr_q[7];
-                end
-                if (c_mie) begin
-                    msie <= addr_q[3];
-                    mtie <= addr_q[7];
-                    meie <= addr_q[11];
-                end
-                if (c_mcause) begin
-                    mc_code <= addr_q[3:0];
-                    mc_int  <= addr_q[31];
-                end
-            end
+        end else if (HAS_CSR & enter) begin
+            mc_int  <= irq_take;
+            mc_code <= irq_take ? irq_code : exc_code;
+        end else if (csr_upd & c_mcause) begin
+            mc_int  <= addr_q[31];
+            mc_code <= addr_q[3:0];
         end
     end
 
@@ -681,8 +696,8 @@ module rv32i_serial #(
                 assign v_rs1[gj * C +: C]   = rf[{1'b0, rs1} * N + gj];
                 assign v_rs2[gj * C +: C]   = rf[{1'b0, rs2} * N + gj];
                 assign v_rd[gj * C +: C]    = rf[{1'b0, r_rd} * N + gj];
-                assign v_mepc[gj * C +: C]  = rf[(32 + SL_MEPC) * N + gj];
-                assign v_mtval[gj * C +: C] = rf[(32 + SL_MTVAL) * N + gj];
+                assign v_mepc[gj * C +: C]  = rf[(64 + SL_MEPC) * N + gj];
+                assign v_mtval[gj * C +: C] = rf[(64 + SL_MTVAL) * N + gj];
             end
 
             wire uses_rs1 = is_jalr | is_br | is_ld | is_st | is_alu | (is_csr & ~f3[2]);

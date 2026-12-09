@@ -899,6 +899,11 @@ fn traps_csrs_and_interrupts() {
     c.p.emit(asm::ebreak());
     exc(&mut log, 2, c.p.at(), asm::illegal());
     c.p.emit(asm::illegal());
+    // A JALR with funct3 = 1 is illegal, and mtval is all of its bits:
+    // bit 0 is not cleared as a JALR's target's would be.
+    let insn = asm::jalr(0, 0, 0) | 1 << 12;
+    exc(&mut log, 2, c.p.at(), insn);
+    c.p.emit(insn);
     // Misaligned loads and stores, and the ones that are not.
     c.p.li(5, SCRATCH + 1);
     exc(&mut log, 4, c.p.at(), SCRATCH + 1);
