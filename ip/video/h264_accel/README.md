@@ -90,11 +90,44 @@ a byte after `in_last` as the start of a new stream.
 DONE rises once a stream, `EOS_WAIT` + 4 096 cycles after the byte marked
 last went in, counted over cycles in which nothing happens: no request on
 the master port, no burst in the collector, no command from the decoder,
-and no picture offered. So it means "everything the decoder will output
-has been popped". A picture the program does not pop holds DONE off.
+no picture offered, and **no more than one slot with the program**
+(popped by DISP and not given back by RELEASE). So it means "everything
+the decoder will output has been popped". A picture the program does not
+pop holds DONE off, and so does a second slot it has not given back.
 The wait is the decoder's own end-of-stream wait and `h264_inter`'s
 3 072-cycle cache flush, with room; it is a count of quiet clocks, as
 `h264_dec`'s own is, because the decoder has no "idle" output.
+
+**Why the slots count.** A decoder waiting for a slot is quiet too. As
+first written, the count did not look at slots, and DONE meant what the
+paragraph above says only while the program gave a slot back within the
+wait: `examples/rv64_soc`'s bare-metal program first gave back the frame
+on screen some 40 000 clocks after popping the next (it read the new
+frame first), and on `craft_reorder` at `NSLOT` 6 — three references,
+pictures waiting to be shown out of order — the decoder needed that slot
+to go on, every byte had gone in, and DONE rose with three pictures still
+to come; the program stopped at DONE after 10 of 13. Neither README said
+so. Neither `h264_dec` nor `h264_dpb` has an output that says the decoder
+is waiting for a slot, so the device keeps its own account, from the
+register port alone: a bit a slot, set by the pop that hands it out,
+cleared by the RELEASE that gives it back. The program may keep **one**
+— the frame on screen — without holding DONE off, because with
+`NSLOT` ≥ max_num_ref_frames + 2 (*Finding a sample*, "How many slots")
+one slot held never stops the decoder: it always has one to decode into
+or a picture to offer, and an offered picture holds the count anyway.
+With two held, it may be waiting for one of them, so the count starts
+again until the program is back to one. (Derived inside the device, not
+read from the decoder; the rule's premise is the sizing rule, which a
+program that sizes `NSLOT` below it breaks in other ways first.)
+*Checked* by `accel_done_waits_for_slots_given_back_late`: that stream,
+that `NSLOT`, the slot given back 40 000 cycles after each pop: all 13
+pictures, every one equal to ffmpeg's, then one DONE; with the slot
+condition taken back out of a copy of the RTL, 9 pictures and then DONE.
+
+So a program that keeps two frames until DONE (a double-buffered display
+waiting for DONE to give both back) never sees it: give back all but one
+before waiting for DONE. The slots are forgotten at a reset, with the
+rest.
 
 A stream the decoder refuses (`status[0]`) **may or may not reach
 DONE**, so a program does not wait for it: it sees DSTAT, reads STATUS,
@@ -320,12 +353,13 @@ lands outside `FRAME_BASE` + `REGION`.
 | beyond Baseline: CABAC, the 8x8 transform, weighted prediction, B slices shown out of decoding order | `accel_decodes_cabac_and_b_streams` (ignored), at `REORDER` 2, the same day: `cabac_i_qp1`, `high8_cabac_64x48`, `weightp_64x48`, `b_cavlc_64x48`, `b_pyramid_64x48`, `craft_b_direct`, **38 frames, 170 496 samples, every frame matches ffmpeg**, `status` 0 | **checked** |
 | a bus that takes 40 cycles or more over every request | `accel_decodes_under_a_slow_bus`: `intra_32x32_qp26`, `p_32x32_dump`, in the gate | **checked**; the control for the third fault below |
 | the display queue paces the decoder; the slots come back | `accel_display_queue_paces_the_decoder` at `NSLOT` 5: `craft_reorder` whole (13 frames, P pictures shown out of decoding order) with the CPU 5 000 cycles late to every pop; the bus silent for 15 000 cycles with a picture offered and not popped, twice; DISP popping one picture a read; the decoder stopping, nothing offered, with four slots held, and resuming when they are given back | **checked** |
+| DONE waits for a slot given back late | `accel_done_waits_for_slots_given_back_late` at `NSLOT` 6: `craft_reorder` with every RELEASE 40 000 cycles after its pop: 13 frames, then one DONE; 9 frames before DONE with the fix taken out (*DONE*) | **checked** |
 | polling with every interrupt off; each source against EN; W1C | `accel_interrupts_follow_pending_and_enable` | **checked** |
 | a refused stream raises DSTAT and `status[0]`; reset clears both; the next stream decodes | `accel_reports_an_error_and_recovers_by_reset`: `craft_scl_far`, then `p_32x32_dump` | **checked** |
 | reset with a request on the bus, three times mid-stream; nothing on the bus after it until START; the next stream decodes | `accel_reset_mid_stream_then_decodes` | **checked** |
 | the comparison fails when the bridge is wrong | `fault_*`, below | **checked** |
 | ordering of port 0's writes before port 1's reads | — | **argued** (*Ordering*), not isolated by a test: every P picture of every stream above reads what the picture before wrote, through the same sequencer, and the RAM model refuses a read of a lane never written; a read that overtook a write of a lane written before would read the older picture's sample and differ from ffmpeg |
-| the master port against the SoC's arbiter and RAM | — | **not checked**: the SoC does not have the device yet |
+| the master port against the SoC's arbiter and RAM | `examples/rv64_soc` (its README, "The H.264 decoder") | **checked** there, eight streams; *this row said "not checked: the SoC does not have the device yet", which was true when written* |
 
 ### The deliberate faults
 

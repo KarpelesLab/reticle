@@ -362,6 +362,15 @@ module h264_accel #(
     reg  [QW-1:0] quiet;
     reg           done_given;
     reg  [7:0]    dstatus_q;
+    // The slots the CPU has popped and not given back, a bit a slot (16,
+    // because RELEASE takes any four-bit slot). One is the frame on
+    // screen, which NSLOT >= max_num_ref_frames + 2 leaves it without
+    // ever stopping the decoder: with one held, the decoder can always
+    // decode or offer a picture. With two or more held it may be waiting
+    // for one of them, quiet, with pictures still to come, so the count
+    // to DONE does not run then.
+    reg  [15:0]   held;
+    wire          held_many = (held & (held - 16'd1)) != 16'd0;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -377,6 +386,7 @@ module h264_accel #(
             disp_valid_q <= 1'b0; disp_wait <= 1'b0;
             ended <= 1'b0;     done_st <= 1'b0; done_given <= 1'b0;
             quiet <= {QW{1'b0}};
+            held <= 16'd0;
             dstatus_q <= 8'd0;
             fbuf <= 64'd0;     fb_ptr <= 3'd0;  fb_n <= 4'd0;
             fp_ptr <= 3'd0;    fp_n <= 4'd0;
@@ -395,6 +405,9 @@ module h264_accel #(
             if (sact) s_rdata <= s_we ? 64'd0 : rd_mux;
             pop_q <= pop_now;
             if (pop_now) last_poc <= disp_poc;
+            // (A pop is a read and a release a write: never in one clock.)
+            if (swr && sdw == R_REL && s_be[0]) held[s_wdata[3:0]] <= 1'b0;
+            if (pop_now) held[disp_frame] <= 1'b1;
             rel_q <= swr && sdw == R_REL && s_be[0] && dec_run;
             if (swr && sdw == R_REL && s_be[0]) rel_slot <= s_wdata[3:0];
             if (swr && sdw == R_EN && s_be[0]) irq_en <= s_wdata[3:0];
@@ -445,7 +458,7 @@ module h264_accel #(
             // The count starts again at a START: a count left full by the
             // stream before would otherwise call the new one done at once.
             if (!ended || start_now || q != Q_IDLE || cst != C_FREE
-                || cmd_valid != 2'b00 || disp_valid)
+                || cmd_valid != 2'b00 || disp_valid || held_many)
                 quiet <= {QW{1'b0}};
             else if (quiet != DONE_WAIT[QW-1:0])
                 quiet <= quiet + 1'b1;
@@ -572,6 +585,7 @@ module h264_accel #(
                     ended <= 1'b0; done_st <= 1'b0; done_given <= 1'b0;
                     disp_wait <= 1'b0;
                     f_prio <= 1'b0;
+                    held <= 16'd0;
                 end
                 default: q <= Q_IDLE;
             endcase

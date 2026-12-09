@@ -23,6 +23,7 @@
 //! | `accel_decodes_every_baseline_stream` (ignored: minutes) | all 29 CAVLC I/P streams of `tests/ip_h264_dec.rs`'s `BASELINE` |
 //! | `accel_decodes_cabac_and_b_streams` (ignored: minutes) | streams with CABAC, the 8x8 transform and B slices, out of order |
 //! | `accel_display_queue_paces_the_decoder` | a CPU slow to pop and slow to release stops the decoder, and it resumes |
+//! | `accel_done_waits_for_slots_given_back_late` | DONE does not rise while the decoder may be waiting for a slot the CPU holds |
 //! | `accel_interrupts_follow_pending_and_enable` | polling with interrupts off, then the line against PEND and EN |
 //! | `accel_reports_an_error_and_recovers_by_reset` | a refused stream raises `status[0]` and DSTAT; reset clears it and the next stream decodes |
 //! | `accel_reset_mid_stream_then_decodes` | reset while bursts are on the bus, then a whole stream |
@@ -850,12 +851,17 @@ struct Policy {
     pop_delay: u64,
     /// Frames the CPU keeps before it gives the oldest back.
     keep: usize,
+    /// Cycles between popping a picture and giving the oldest back, in
+    /// which the CPU services nothing: the time a program takes to read
+    /// the new frame before it lets go of the one on screen.
+    release_delay: u64,
 }
 
 const DRIVER: Policy = Policy {
     use_irq: true,
     pop_delay: 0,
     keep: 1,
+    release_delay: 0,
 };
 
 /// What a run produced.
@@ -945,6 +951,7 @@ fn drive(
             run.shown.push((slot, poc));
             held.push(slot);
             if held.len() > pol.keep {
+                sys.idle(pol.release_delay)?;
                 let old = held.remove(0);
                 sys.wr(RELEASE, old)?;
             }
@@ -1278,6 +1285,7 @@ fn accel_display_queue_paces_the_decoder() {
         use_irq: true,
         pop_delay: 5_000,
         keep: 1,
+        release_delay: 0,
     };
     let run = drive(&mut sys, &lay, &bytes, want.len(), pol).unwrap_or_else(|e| panic!("{e}"));
     compare(name, &run, &want).unwrap_or_else(|e| panic!("{e}"));
@@ -1350,6 +1358,60 @@ fn accel_display_queue_paces_the_decoder() {
          the next picture after {} transfers",
         sys.transfers - before
     );
+}
+
+/// DONE waits for slots given back late.
+///
+/// `craft_reorder` keeps three reference frames and shows P pictures out
+/// of decoding order; at `NSLOT` 6, as `examples/rv64_soc` builds the
+/// device, the decoder needs the slot the CPU had on screen to go on.
+/// The CPU here gives that slot back 40 000 cycles after popping the
+/// next picture, as the first version of that example's bare-metal
+/// program did while it read the new frame. The decoder is then quiet,
+/// every byte of the stream has gone in, and DONE used to count its
+/// 8 192 quiet cycles and rise with pictures still to come: that program
+/// stopped at DONE with 10 of the 13. It must now see all 13, every one
+/// equal to ffmpeg's, and DONE after the last.
+///
+/// With the count no longer held while the CPU holds two slots (the
+/// fix, put back out), it fails: that is the second run here. What it
+/// would not catch: a decoder waiting for a slot while the CPU holds
+/// only one, which the `NSLOT >= max_num_ref_frames + 2` rule rules out
+/// (README, "Slots").
+#[test]
+fn accel_done_waits_for_slots_given_back_late() {
+    let name = "craft_reorder";
+    let Some((bytes, want)) = stream(name) else {
+        return;
+    };
+    let late = Policy {
+        release_delay: 40_000,
+        ..DRIVER
+    };
+    let run_on = |patches: &[Patch<'_>]| {
+        let d = design(patches, &[("NSLOT", "6")]);
+        let mut sys = System::new(&d, RANDOM);
+        let lay = bring_up(&mut sys).expect("brings up");
+        assert_eq!(lay.nslot, 6);
+        drive(&mut sys, &lay, &bytes, want.len(), late)
+            .and_then(|run| compare(name, &run, &want).map(|()| run))
+    };
+    let run = run_on(&[]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(run.done, 1, "one DONE");
+    report(name, &run);
+    let old = run_on(&[(
+        "h264_accel.v",
+        "|| cmd_valid != 2'b00 || disp_valid || held_many)",
+        "|| cmd_valid != 2'b00 || disp_valid)",
+    )]);
+    match old {
+        Ok(run) => panic!(
+            "without the fix, {} frames and DONE {}: the test does not load it",
+            run.frames.len(),
+            run.done
+        ),
+        Err(e) => println!("without the fix: {e}"),
+    }
 }
 
 /// Runs until the master port has been idle 5 000 cycles, or says it
