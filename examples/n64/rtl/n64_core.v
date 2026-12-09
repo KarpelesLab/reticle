@@ -95,7 +95,16 @@ module n64_core #(
     // 1: the processor has its two caches, as the console's does, and
     // a line of one is one burst of RDRAM. 0: it has neither, every
     // access is a transfer on the bus, and CACHE does nothing.
-    parameter CACHE            = 1
+    parameter CACHE            = 1,
+    // 1: build the whole-console save-state port (below). At the default
+    // 0 it is compiled out: every core is instantiated with its own
+    // `SS_ENABLE` zero, the processor's `ce` is the constant one it used
+    // to be tied to, no core sees `ss_we` or a memory-save strobe, and
+    // the glue flip-flops keep their plain update — so the core is
+    // byte-for-byte the one without it, every memory still infers as RAM,
+    // and `n64_console` and a board pay nothing. `tests/n64_savestate.rs`
+    // sets it to 1.
+    parameter SS_ENABLE        = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -103,6 +112,13 @@ module n64_core #(
     // and the loader go on working. A board holds it while it loads a
     // ROM image.
     input  wire        hold,
+    // Save-state pause. High (with SS_ENABLE): the processor and the RCP
+    // freeze on a cycle boundary — the processor through its `ce`, every
+    // other core by having its own `ss_we` held so it reloads its state
+    // into itself, and the console's own timing and handshake flip-flops
+    // by holding their update — with no reset, so lowering it resumes
+    // bit-identically. At SS_ENABLE = 0 it does nothing.
+    input  wire        pause,
 
     // What a console's PIF knows: 0 PAL, 1 NTSC, 2 MPAL; and the seed
     // of the cartridge's CIC (3F for a 6102).
@@ -167,8 +183,186 @@ module n64_core #(
     input  wire        pad_present,
     input  wire [15:0] pad_buttons,
     input  wire [7:0]  pad_x,
-    input  wire [7:0]  pad_y
+    input  wire [7:0]  pad_y,
+
+    // -----------------------------------------------------------------
+    // Whole-console save-state (built only when SS_ENABLE = 1)
+    //
+    // Two halves, as the SNES and NES consoles have. The wire vector
+    // `ss_o`/`ss_i` carries every console flip-flop that is not in a
+    // block RAM: each core's own `ss_o`, in the fixed order of the `SS_*`
+    // localparams below, then this file's own timing and handshake flops.
+    // Reading `ss_o` is combinational, so a host paused with `pause` high
+    // samples the whole vector in one instant. To restore, drive `ss_i`
+    // with a value previously read and raise `ss_we` (with `pause` high):
+    // every core and every glue flop loads from `ss_i` on each edge while
+    // it is held, so the last edge leaves the whole console at `ss_i`.
+    //
+    // The writable on-chip memories cannot ride a wire, so they share one
+    // addressed stream: `ss_mem_sel` picks the memory, `ss_mem_addr` the
+    // word, and the stream borrows the one read/write port each array
+    // already has — `ss_mem_rd` is that memory's word combinationally,
+    // and raising `ss_mem_we` (with `ss_we`/`pause` high, so the owning
+    // core is frozen) writes `ss_mem_wd` into it. One region a memory:
+    //
+    //   0  vr4300 general registers   (32 x 64)
+    //   1  vr4300 TLB entries         (32 x 94)
+    //   2  RSP IMEM                    (1024 x 32)
+    //   3  RSP DMEM                    (1024 x 32)
+    //   4  RSP scalar registers        (32 x 32)
+    //   5  RSP vector registers        (32 x 128)
+    //   6  RDP TMEM                     (1024 x 48)
+    //   7  RDP tile descriptors         (8 x 95)
+    //   8  RDP per-piece buffers        (16 x 117)
+    //   9  VI line buffer               (2048 x 24)
+    //   10 PI DMA buffer                (64 x 16)
+    //   11 SI PIF RAM                   (64 x 8)
+    //
+    // The immutable boot ROM and cartridge image are not here, and the
+    // external RDRAM is streamed over the SDRAM bus by the board, not
+    // through this port. Width is `SS_W` (9770), spelled out as a literal
+    // because a port cannot see a body localparam.
+    input  wire          ss_we,
+    input  wire [9769:0] ss_i,
+    output wire [9769:0] ss_o,
+    input  wire [3:0]    ss_mem_sel,
+    input  wire [10:0]   ss_mem_addr,
+    input  wire          ss_mem_we,
+    input  wire [127:0]  ss_mem_wd,
+    output wire [127:0]  ss_mem_rd
 );
+    // -----------------------------------------------------------------
+    // Save-state layout and gates
+    // -----------------------------------------------------------------
+    localparam SS_CPU_W   = 1512;  // vr4300.ss_o
+    localparam SS_RSP_W   = 1532;  // n64_rsp.ss_o
+    localparam SS_RDP_W   = 5141;  // n64_rdp.ss_o
+    localparam SS_RDRAM_W = 193;   // n64_rdram.ss_o (NPORTS = 7)
+    localparam SS_MI_W    = 50;    // n64_mi.ss_o
+    localparam SS_PI_W    = 357;   // n64_pi.ss_o
+    localparam SS_VI_W    = 540;   // n64_vi.ss_o
+    localparam SS_AI_W    = 200;   // n64_ai.ss_o
+    localparam SS_SI_W    = 199;   // n64_si.ss_o
+    localparam SS_GLUE_W  = 46;    // this file's own flip-flops
+
+    localparam SS_CPU   = 0;
+    localparam SS_RSP   = SS_CPU   + SS_CPU_W;
+    localparam SS_RDP   = SS_RSP   + SS_RSP_W;
+    localparam SS_RDRAM = SS_RDP   + SS_RDP_W;
+    localparam SS_MI    = SS_RDRAM + SS_RDRAM_W;
+    localparam SS_PI    = SS_MI    + SS_MI_W;
+    localparam SS_VI    = SS_PI    + SS_PI_W;
+    localparam SS_AI    = SS_VI    + SS_VI_W;
+    localparam SS_SI    = SS_AI    + SS_AI_W;
+    localparam SS_GLUE  = SS_SI    + SS_SI_W;
+    localparam SS_W     = SS_GLUE  + SS_GLUE_W;
+
+    // The glue flops inside the glue region.
+    localparam SS_CACC = SS_GLUE + 0;   // count_acc   (padded to 8)
+    localparam SS_VACC = SS_GLUE + 8;   // vclk_acc    (padded to 32)
+    localparam SS_CRST = SS_GLUE + 40;  // core_rst_n
+    localparam SS_SACK = SS_GLUE + 41;  // stub_ack
+    localparam SS_SHLT = SS_GLUE + 42;  // stub_halted
+    localparam SS_RACK = SS_GLUE + 43;  // rreg_ack
+    localparam SS_LDST = SS_GLUE + 44;  // ld_state    [1:0]
+
+    // Every control the console acts on passes the gate first, so at
+    // SS_ENABLE = 0 each is the constant zero and the paths below fold
+    // away: no core sees `ss_we`, no memory a stream, the pause never
+    // freezes anything. `ss_frozen` is the clock-enable pause — high
+    // whenever the console is paused; `ss_restore` is a restore in
+    // progress, which selects `ss_i` over the freeze-in-place loopback
+    // and loads the glue flops.
+    wire ss_on      = (SS_ENABLE != 0);
+    wire ss_frozen  = ss_on & pause;
+    wire ss_restore = ss_on & ss_we;
+    // Forced to a constant at SS_ENABLE = 0 so the console never reads the
+    // `ss_i` input there (as the NES console's `ss_i_g` is).
+    wire [SS_W-1:0] ss_i_g = ss_on ? ss_i : {SS_W{1'b0}};
+    wire [127:0]    ss_wd_g = ss_on ? ss_mem_wd : 128'd0;
+
+    // The processor pauses through its own clock enable; every other core
+    // freezes by having `ss_we` held so it reloads its state into itself.
+    wire cpu_ce  = ss_on ? ~pause : 1'b1;
+    wire core_we = ss_frozen;
+
+    // The addressed memory stream, decoded to one write-enable a region.
+    wire mem_we = ss_on & ss_mem_we;
+    wire ss_we_gpr   = mem_we & (ss_mem_sel == 4'd0);
+    wire ss_we_tlb   = mem_we & (ss_mem_sel == 4'd1);
+    wire ss_we_imem  = mem_we & (ss_mem_sel == 4'd2);
+    wire ss_we_dmem  = mem_we & (ss_mem_sel == 4'd3);
+    wire ss_we_regs  = mem_we & (ss_mem_sel == 4'd4);
+    wire ss_we_vreg  = mem_we & (ss_mem_sel == 4'd5);
+    wire ss_we_tmem  = mem_we & (ss_mem_sel == 4'd6);
+    wire ss_we_tile  = mem_we & (ss_mem_sel == 4'd7);
+    wire ss_we_buf   = mem_we & (ss_mem_sel == 4'd8);
+    wire ss_we_lbuf  = mem_we & (ss_mem_sel == 4'd9);
+    wire ss_we_pibuf = mem_we & (ss_mem_sel == 4'd10);
+    wire ss_we_pif   = mem_we & (ss_mem_sel == 4'd11);
+
+    // Each core's save vector, and each memory's read-back word. Driven by
+    // the instances below (zeroed where a core is left out).
+    wire [SS_CPU_W-1:0]   cpu_ss_o;
+    wire [SS_RSP_W-1:0]   rsp_ss_o;
+    wire [SS_RDP_W-1:0]   rdp_ss_o;
+    wire [SS_RDRAM_W-1:0] rdram_ss_o;
+    wire [SS_MI_W-1:0]    mi_ss_o;
+    wire [SS_PI_W-1:0]    pi_ss_o;
+    wire [SS_VI_W-1:0]    vi_ss_o;
+    wire [SS_AI_W-1:0]    ai_ss_o;
+    wire [SS_SI_W-1:0]    si_ss_o;
+    wire [63:0]  gpr_save_dout;
+    wire [93:0]  tlb_save_dout;
+    wire [31:0]  rsp_imem_rd, rsp_dmem_rd, rsp_regs_dout;
+    wire [127:0] rsp_vreg_dout;
+    wire [47:0]  rdp_tmem_rd;
+    wire [94:0]  rdp_tile_rd;
+    wire [116:0] rdp_buf_rd;
+    wire [23:0]  vi_lbuf_rd;
+    wire [15:0]  pi_buf_rd;
+    wire [7:0]   si_pif_rd;
+
+    // The load-wins cores reload `ss_i` while restoring, otherwise their
+    // own `ss_o` — so holding `ss_we` (a bare freeze) leaves them exactly
+    // where they were. The processor needs no loopback: `ce` low holds it.
+    wire [SS_RSP_W-1:0]   rsp_ss_i   = ss_restore ? ss_i_g[SS_RSP   +: SS_RSP_W]   : rsp_ss_o;
+    wire [SS_RDP_W-1:0]   rdp_ss_i   = ss_restore ? ss_i_g[SS_RDP   +: SS_RDP_W]   : rdp_ss_o;
+    wire [SS_RDRAM_W-1:0] rdram_ss_i = ss_restore ? ss_i_g[SS_RDRAM +: SS_RDRAM_W] : rdram_ss_o;
+    wire [SS_MI_W-1:0]    mi_ss_i    = ss_restore ? ss_i_g[SS_MI    +: SS_MI_W]    : mi_ss_o;
+    wire [SS_PI_W-1:0]    pi_ss_i    = ss_restore ? ss_i_g[SS_PI    +: SS_PI_W]    : pi_ss_o;
+    wire [SS_VI_W-1:0]    vi_ss_i    = ss_restore ? ss_i_g[SS_VI    +: SS_VI_W]    : vi_ss_o;
+    wire [SS_AI_W-1:0]    ai_ss_i    = ss_restore ? ss_i_g[SS_AI    +: SS_AI_W]    : ai_ss_o;
+    wire [SS_SI_W-1:0]    si_ss_i    = ss_restore ? ss_i_g[SS_SI    +: SS_SI_W]    : si_ss_o;
+
+    // The save vector: every core's `ss_o` in order, then the glue flops.
+    // Each core already drives its own `ss_o` to zero at SS_ENABLE = 0, so
+    // only the glue needs the gate here to fold the port away.
+    assign ss_o[SS_CPU   +: SS_CPU_W]   = cpu_ss_o;
+    assign ss_o[SS_RSP   +: SS_RSP_W]   = rsp_ss_o;
+    assign ss_o[SS_RDP   +: SS_RDP_W]   = rdp_ss_o;
+    assign ss_o[SS_RDRAM +: SS_RDRAM_W] = rdram_ss_o;
+    assign ss_o[SS_MI    +: SS_MI_W]    = mi_ss_o;
+    assign ss_o[SS_PI    +: SS_PI_W]    = pi_ss_o;
+    assign ss_o[SS_VI    +: SS_VI_W]    = vi_ss_o;
+    assign ss_o[SS_AI    +: SS_AI_W]    = ai_ss_o;
+    assign ss_o[SS_SI    +: SS_SI_W]    = si_ss_o;
+
+    // The addressed read-back: the selected memory's word, zero-extended.
+    assign ss_mem_rd =
+          (ss_mem_sel == 4'd0)  ? {64'd0,  gpr_save_dout}
+        : (ss_mem_sel == 4'd1)  ? {34'd0,  tlb_save_dout}
+        : (ss_mem_sel == 4'd2)  ? {96'd0,  rsp_imem_rd}
+        : (ss_mem_sel == 4'd3)  ? {96'd0,  rsp_dmem_rd}
+        : (ss_mem_sel == 4'd4)  ? {96'd0,  rsp_regs_dout}
+        : (ss_mem_sel == 4'd5)  ?          rsp_vreg_dout
+        : (ss_mem_sel == 4'd6)  ? {80'd0,  rdp_tmem_rd}
+        : (ss_mem_sel == 4'd7)  ? {33'd0,  rdp_tile_rd}
+        : (ss_mem_sel == 4'd8)  ? {11'd0,  rdp_buf_rd}
+        : (ss_mem_sel == 4'd9)  ? {104'd0, vi_lbuf_rd}
+        : (ss_mem_sel == 4'd10) ? {112'd0, pi_buf_rd}
+        : (ss_mem_sel == 4'd11) ? {120'd0, si_pif_rd}
+        :                         128'd0;
     // ------------------------------------------------------------------
     // Reset and time
     // ------------------------------------------------------------------
@@ -176,8 +370,9 @@ module n64_core #(
     // `rst_n` is or `hold` is high.
     reg core_rst_n;
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) core_rst_n <= 1'b0;
-        else        core_rst_n <= !hold;
+        if (!rst_n)            core_rst_n <= 1'b0;
+        else if (ss_restore)   core_rst_n <= ss_i_g[SS_CRST];
+        else if (!ss_frozen)   core_rst_n <= !hold;
     end
 
     // The accumulator holds less than COUNT_DEN; the sum may reach
@@ -189,8 +384,9 @@ module n64_core #(
     wire          count_tick = (count_sum >= COUNT_DEN[CW-1:0]);
     wire [CW-1:0] count_wrap = count_sum - COUNT_DEN[CW-1:0];
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) count_acc <= {AW{1'b0}};
-        else        count_acc <= count_tick ? count_wrap[AW-1:0] : count_sum[AW-1:0];
+        if (!rst_n)          count_acc <= {AW{1'b0}};
+        else if (ss_restore) count_acc <= ss_i_g[SS_CACC +: AW];
+        else if (!ss_frozen) count_acc <= count_tick ? count_wrap[AW-1:0] : count_sum[AW-1:0];
     end
 
     // The video clock, as an enable: the VI counts quarter pixels by
@@ -202,9 +398,16 @@ module n64_core #(
     wire           vclk_en   = (vclk_sum >= VCLK_DEN[VCW-1:0]);
     wire [VCW-1:0] vclk_wrap = vclk_sum - VCLK_DEN[VCW-1:0];
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) vclk_acc <= {VAW{1'b0}};
-        else        vclk_acc <= vclk_en ? vclk_wrap[VAW-1:0] : vclk_sum[VAW-1:0];
+        if (!rst_n)          vclk_acc <= {VAW{1'b0}};
+        else if (ss_restore) vclk_acc <= ss_i_g[SS_VACC +: VAW];
+        else if (!ss_frozen) vclk_acc <= vclk_en ? vclk_wrap[VAW-1:0] : vclk_sum[VAW-1:0];
     end
+
+    // The glue flops on the save vector, padded to their fixed-width slots
+    // and gated so the port folds to zero at SS_ENABLE = 0.
+    assign ss_o[SS_CACC +: 8]  = ss_on ? {{(8-AW){1'b0}},   count_acc} : 8'd0;
+    assign ss_o[SS_VACC +: 32] = ss_on ? {{(32-VAW){1'b0}}, vclk_acc}  : 32'd0;
+    assign ss_o[SS_CRST]       = ss_on ? core_rst_n  : 1'b0;
 
     // ------------------------------------------------------------------
     // The processor
@@ -230,7 +433,7 @@ module n64_core #(
     wire [4:0]  dbg_reg;
     wire [63:0] dbg_data;
 
-    vr4300 #(.COUNT_ON_STEP(0), .FPU(FPU), .CACHE(CACHE)) cpu (
+    vr4300 #(.COUNT_ON_STEP(0), .FPU(FPU), .CACHE(CACHE), .SS_ENABLE(SS_ENABLE)) cpu (
         .clk(clk), .rst_n(core_rst_n),
         .bus_addr(bus_addr), .bus_req(bus_req), .bus_we(bus_we),
         .bus_fetch(bus_fetch), .bus_be(bus_be), .bus_wdata(bus_wdata),
@@ -241,10 +444,16 @@ module n64_core #(
         .irq({4'd0, cpu_irq}), .nmi(1'b0), .count_tick(count_tick),
         .dbg_step(dbg_step), .dbg_trap(dbg_trap), .dbg_pc(dbg_pc),
         .dbg_reg(dbg_reg), .dbg_data(dbg_data),
-        // Run free: `ce` high. The save-state (SS_ENABLE defaults to 0) is
-        // not brought out of the core yet, so its restore ports are left
-        // unconnected — harmless, as the restore is compile-time dead.
-        .ce(1'b1)
+        // `ce` low is the save-state pause; a restore is done with `ce`
+        // low and `ss_we` high. At SS_ENABLE = 0 `ce` is the constant one
+        // it used to be tied to and the restore ports are compile-time
+        // dead.
+        .ce(cpu_ce),
+        .ss_o(cpu_ss_o), .ss_i(ss_i_g[SS_CPU +: SS_CPU_W]), .ss_we(ss_restore),
+        .gpr_save_addr(ss_mem_addr[4:0]), .gpr_save_we(ss_we_gpr),
+        .gpr_save_din(ss_wd_g[63:0]), .gpr_save_dout(gpr_save_dout),
+        .tlb_save_addr(ss_mem_addr[4:0]), .tlb_save_we(ss_we_tlb),
+        .tlb_save_din(ss_wd_g[93:0]), .tlb_save_dout(tlb_save_dout)
     );
 
     // ------------------------------------------------------------------
@@ -300,21 +509,28 @@ module n64_core #(
         if (!core_rst_n) begin
             stub_ack    <= 1'b0;
             stub_halted <= 1'b0;
-        end else begin
+        end else if (ss_restore) begin
+            stub_ack    <= ss_i_g[SS_SACK];
+            stub_halted <= ss_i_g[SS_SHLT];
+        end else if (!ss_frozen) begin
             stub_ack    <= bus_req && sel_stub && !stub_ack;
             stub_halted <= stub_sp_status && !bus_we;
         end
     end
+    assign ss_o[SS_SACK] = ss_on ? stub_ack    : 1'b0;
+    assign ss_o[SS_SHLT] = ss_on ? stub_halted : 1'b0;
 
     // RDRAM's own registers: there is no Rambus device to have them.
     // The same acknowledgement drops the second half of a doubleword
     // stored to SP memory.
     reg rreg_ack;
     always @(posedge clk or negedge core_rst_n) begin
-        if (!core_rst_n) rreg_ack <= 1'b0;
-        else             rreg_ack <= bus_req && !rreg_ack &&
+        if (!core_rst_n)     rreg_ack <= 1'b0;
+        else if (ss_restore) rreg_ack <= ss_i_g[SS_RACK];
+        else if (!ss_frozen) rreg_ack <= bus_req && !rreg_ack &&
                                      (sel_rreg || ((RSP != 0) && sp_second));
     end
+    assign ss_o[SS_RACK] = ss_on ? rreg_ack : 1'b0;
 
     // The answer is chosen by who answers, not by the address. Each
     // block's ready is a register that rises only for a request it was
@@ -420,9 +636,11 @@ module n64_core #(
         .NPORTS(NP), .EXPANSION(EXPANSION),
         // The ninth bits are the RDP's to write and read and the VI's
         // to read; nobody else sees them.
-        .NINTH_WR(1 << P_DP), .NINTH_RD((1 << P_DP) | (1 << P_VI))
+        .NINTH_WR(1 << P_DP), .NINTH_RD((1 << P_DP) | (1 << P_VI)),
+        .SS_ENABLE(SS_ENABLE)
     ) rdram (
         .clk(clk), .rst_n(core_rst_n),
+        .ss_o(rdram_ss_o), .ss_i(rdram_ss_i), .ss_we(core_we),
         .cmd_valid(r_cmd_valid), .cmd_ready(r_cmd_ready), .cmd_we(r_cmd_we),
         .cmd_addr(r_cmd_addr), .cmd_len(r_cmd_len),
         // The RDP always has the ninth bits; the VI says when.
@@ -463,8 +681,9 @@ module n64_core #(
     wire pi_irq, vi_irq, ai_irq, si_irq, sp_irq, dp_irq;
     wire dp_clear;
 
-    n64_mi mi (
+    n64_mi #(.SS_ENABLE(SS_ENABLE)) mi (
         .clk(clk), .rst_n(core_rst_n),
+        .ss_o(mi_ss_o), .ss_i(mi_ss_i), .ss_we(core_we),
         .reg_req(bus_req && sel_mi), .reg_we(bus_we), .reg_addr(bus_addr[19:2]),
         .reg_wdata(bus_wdata), .reg_ready(mi_ready), .reg_rdata(mi_rdata),
         // SP, SI, AI, VI, PI, DP.
@@ -484,8 +703,17 @@ module n64_core #(
 
     generate
         if (RSP != 0) begin : g_rsp
-            n64_rsp rsp (
+            n64_rsp #(.SS_ENABLE(SS_ENABLE)) rsp (
                 .clk(clk), .rst_n(core_rst_n),
+                .ss_o(rsp_ss_o), .ss_i(rsp_ss_i), .ss_we(core_we),
+                .ss_imem_addr(ss_mem_addr[9:0]), .ss_imem_we(ss_we_imem),
+                .ss_imem_wd(ss_wd_g[31:0]), .ss_imem_rd(rsp_imem_rd),
+                .ss_dmem_addr(ss_mem_addr[9:0]), .ss_dmem_we(ss_we_dmem),
+                .ss_dmem_wd(ss_wd_g[31:0]), .ss_dmem_rd(rsp_dmem_rd),
+                .ss_regs_addr(ss_mem_addr[4:0]), .ss_regs_we(ss_we_regs),
+                .ss_regs_din(ss_wd_g[31:0]), .ss_regs_dout(rsp_regs_dout),
+                .ss_vreg_addr(ss_mem_addr[4:0]), .ss_vreg_we(ss_we_vreg),
+                .ss_vreg_din(ss_wd_g[127:0]), .ss_vreg_dout(rsp_vreg_dout),
                 .reg_req(bus_req && sel_sp), .reg_we(bus_we),
                 .reg_addr(bus_addr[19:2]), .reg_wdata(bus_wdata),
                 .reg_ready(sp_ready), .reg_rdata(sp_rdata), .irq(sp_irq),
@@ -506,6 +734,11 @@ module n64_core #(
                 .dbg_step(), .dbg_pc(), .dbg_reg(), .dbg_data()
             );
         end else begin : g_no_rsp
+            assign rsp_ss_o       = {SS_RSP_W{1'b0}};
+            assign rsp_imem_rd    = 32'd0;
+            assign rsp_dmem_rd    = 32'd0;
+            assign rsp_regs_dout  = 32'd0;
+            assign rsp_vreg_dout  = 128'd0;
             assign sp_ready       = 1'b0;
             assign sp_rdata       = 32'd0;
             assign sp_irq         = 1'b0;
@@ -523,8 +756,15 @@ module n64_core #(
         end
 
         if (RDP != 0) begin : g_rdp
-            n64_rdp rdp (
+            n64_rdp #(.SS_ENABLE(SS_ENABLE)) rdp (
                 .clk(clk), .rst_n(core_rst_n),
+                .ss_o(rdp_ss_o), .ss_i(rdp_ss_i), .ss_we(core_we),
+                .ss_tmem_addr(ss_mem_addr[9:0]), .ss_tmem_we(ss_we_tmem),
+                .ss_tmem_wd(ss_wd_g[47:0]), .ss_tmem_rd(rdp_tmem_rd),
+                .ss_tile_addr(ss_mem_addr[2:0]), .ss_tile_we(ss_we_tile),
+                .ss_tile_wd(ss_wd_g[94:0]), .ss_tile_rd(rdp_tile_rd),
+                .ss_buf_addr(ss_mem_addr[3:0]), .ss_buf_we(ss_we_buf),
+                .ss_buf_wd(ss_wd_g[116:0]), .ss_buf_rd(rdp_buf_rd),
                 .reg_req(bus_req && sel_dp), .reg_we(bus_we),
                 .reg_addr(bus_addr[19:2]), .reg_wdata(bus_wdata),
                 .reg_ready(dp_ready), .reg_rdata(dp_rdata), .irq(dp_irq),
@@ -541,6 +781,10 @@ module n64_core #(
                 .busy()
             );
         end else begin : g_no_rdp
+            assign rdp_ss_o   = {SS_RDP_W{1'b0}};
+            assign rdp_tmem_rd = 48'd0;
+            assign rdp_tile_rd = 95'd0;
+            assign rdp_buf_rd  = 117'd0;
             // Nothing behind the RSP's port: zero on a read, a write
             // dropped.
             reg dp_ack;
@@ -568,8 +812,11 @@ module n64_core #(
     // ------------------------------------------------------------------
     wire vi_late;
 
-    n64_vi vi (
+    n64_vi #(.SS_ENABLE(SS_ENABLE)) vi (
         .clk(clk), .rst_n(core_rst_n), .vclk_en(vclk_en),
+        .ss_o(vi_ss_o), .ss_i(vi_ss_i), .ss_we(core_we),
+        .ss_lbuf_addr(ss_mem_addr[10:0]), .ss_lbuf_we(ss_we_lbuf),
+        .ss_lbuf_wd(ss_wd_g[23:0]), .ss_lbuf_rd(vi_lbuf_rd),
         .reg_req(bus_req && sel_vi), .reg_we(bus_we), .reg_addr(bus_addr[19:2]),
         .reg_wdata(bus_wdata), .reg_ready(vi_ready), .reg_rdata(vi_rdata),
         .irq(vi_irq),
@@ -582,8 +829,9 @@ module n64_core #(
         .vid_field(vid_field), .late(vi_late)
     );
 
-    n64_ai ai (
+    n64_ai #(.SS_ENABLE(SS_ENABLE)) ai (
         .clk(clk), .rst_n(core_rst_n), .vclk_en(vclk_en),
+        .ss_o(ai_ss_o), .ss_i(ai_ss_i), .ss_we(core_we),
         .reg_req(bus_req && sel_ai), .reg_we(bus_we), .reg_addr(bus_addr[19:2]),
         .reg_wdata(bus_wdata), .reg_ready(ai_ready), .reg_rdata(ai_rdata),
         .irq(ai_irq),
@@ -596,8 +844,11 @@ module n64_core #(
 
     wire rom_lock;
 
-    n64_si si (
+    n64_si #(.SS_ENABLE(SS_ENABLE)) si (
         .clk(clk), .rst_n(core_rst_n),
+        .ss_o(si_ss_o), .ss_i(si_ss_i), .ss_we(core_we),
+        .ss_pif_addr(ss_mem_addr[5:0]), .ss_pif_we(ss_we_pif),
+        .ss_pif_wd(ss_wd_g[7:0]), .ss_pif_rd(si_pif_rd),
         .reg_req(bus_req && sel_si), .reg_we(bus_we), .reg_addr(bus_addr[19:2]),
         .reg_wdata(bus_wdata), .reg_ready(si_ready), .reg_rdata(si_rdata),
         .irq(si_irq),
@@ -621,8 +872,11 @@ module n64_core #(
     wire [31:1] cart_addr;
     wire [15:0] cart_wdata, cart_rdata;
 
-    n64_pi pi (
+    n64_pi #(.SS_ENABLE(SS_ENABLE)) pi (
         .clk(clk), .rst_n(core_rst_n),
+        .ss_o(pi_ss_o), .ss_i(pi_ss_i), .ss_we(core_we),
+        .ss_buf_addr(ss_mem_addr[5:0]), .ss_buf_we(ss_we_pibuf),
+        .ss_buf_wd(ss_wd_g[15:0]), .ss_buf_rd(pi_buf_rd),
         .reg_req(bus_req && sel_pi), .reg_we(bus_we), .reg_addr(bus_addr[19:2]),
         .reg_wdata(bus_wdata), .reg_ready(pi_ready), .reg_rdata(pi_rdata),
         .irq(pi_irq),
@@ -673,7 +927,9 @@ module n64_core #(
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             ld_state <= 2'd0;
-        end else begin
+        end else if (ss_restore) begin
+            ld_state <= ss_i_g[SS_LDST +: 2];
+        end else if (!ss_frozen) begin
             case (ld_state)
                 2'd0: if (ld_valid)    ld_state <= 2'd1;
                 2'd1: if (l_cmd_ready) ld_state <= 2'd2;
@@ -683,6 +939,7 @@ module n64_core #(
         end
     end
     assign ld_ready = (ld_state == 2'd3);
+    assign ss_o[SS_LDST +: 2] = ss_on ? ld_state : 2'd0;
 
     // ------------------------------------------------------------------
     // The SDRAM's three ports.

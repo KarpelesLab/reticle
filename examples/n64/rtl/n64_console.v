@@ -50,7 +50,11 @@ module n64_console #(
     parameter SDRAM_CAS        = 2,
     parameter SDRAM_INIT_US    = 200,
     parameter SDRAM_CAL_EN     = 1,
-    parameter SDRAM_PHY_RD_LAT = 8
+    parameter SDRAM_PHY_RD_LAT = 8,
+    // 1: build the whole-console save-state port (passed to `n64_core`).
+    // At the default 0 it is compiled out and the console is byte-for-byte
+    // the one without it; `tests/n64_savestate.rs` sets it to 1.
+    parameter SS_ENABLE        = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -58,6 +62,9 @@ module n64_console #(
     // and the loader go on working. A board holds it while it loads a
     // ROM image.
     input  wire        hold,
+    // Save-state pause: freezes the processor and the RCP on a cycle
+    // boundary with no reset (SS_ENABLE only). See `n64_core`.
+    input  wire        pause,
 
     // What a console's PIF knows: 0 PAL, 1 NTSC, 2 MPAL; and the seed
     // of the cartridge's CIC (3F for a 6102).
@@ -126,7 +133,20 @@ module n64_console #(
     input  wire        pad_present,
     input  wire [15:0] pad_buttons,
     input  wire [7:0]  pad_x,
-    input  wire [7:0]  pad_y
+    input  wire [7:0]  pad_y,
+
+    // Whole-console save-state, built only when SS_ENABLE = 1. These are
+    // `n64_core`'s own save ports passed straight through; its header
+    // documents the vector layout and the addressed memory stream. Width
+    // is `n64_core`'s `SS_W` (9770).
+    input  wire          ss_we,
+    input  wire [9769:0] ss_i,
+    output wire [9769:0] ss_o,
+    input  wire [3:0]    ss_mem_sel,
+    input  wire [10:0]   ss_mem_addr,
+    input  wire          ss_mem_we,
+    input  wire [127:0]  ss_mem_wd,
+    output wire [127:0]  ss_mem_rd
 );
     wire [2:0]  s_cmd_valid, s_cmd_ready, s_cmd_we;
     wire [71:0] s_cmd_addr;
@@ -141,9 +161,12 @@ module n64_console #(
         .BOOT_FILE(BOOT_FILE), .EXPANSION(EXPANSION),
         .COUNT_NUM(COUNT_NUM), .COUNT_DEN(COUNT_DEN),
         .VCLK_NUM(VCLK_NUM), .VCLK_DEN(VCLK_DEN), .RSP_STUB(RSP_STUB),
-        .FPU(FPU), .RSP(RSP), .CACHE(CACHE), .RDP(RDP)
+        .FPU(FPU), .RSP(RSP), .CACHE(CACHE), .RDP(RDP), .SS_ENABLE(SS_ENABLE)
     ) core (
-        .clk(clk), .rst_n(rst_n), .hold(hold),
+        .clk(clk), .rst_n(rst_n), .hold(hold), .pause(pause),
+        .ss_we(ss_we), .ss_i(ss_i), .ss_o(ss_o),
+        .ss_mem_sel(ss_mem_sel), .ss_mem_addr(ss_mem_addr),
+        .ss_mem_we(ss_mem_we), .ss_mem_wd(ss_mem_wd), .ss_mem_rd(ss_mem_rd),
         .tv_type(tv_type), .cic_seed(cic_seed), .boot_ipl3(boot_ipl3),
         .s_cmd_valid(s_cmd_valid), .s_cmd_ready(s_cmd_ready),
         .s_cmd_we(s_cmd_we), .s_cmd_addr(s_cmd_addr), .s_cmd_len(s_cmd_len),
