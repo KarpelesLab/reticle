@@ -215,15 +215,114 @@ fn built() -> Option<&'static BTreeMap<(String, String), Built>> {
         .as_ref()
 }
 
+/// The probes whose `placed.txt` entry is Vivado's bitstream of an
+/// implementation the flow no longer makes, until `run_placed.sh`,
+/// `decode_placed.sh` and `placed_features.py` are run on them again.
+///
+/// The clock managers' five, made on 2026-11-19, have the manager's `CLKIN1`
+/// on the pad's own net (`.CLKIN1(n3_clk_0)` in the netlist written for
+/// Vivado), the `BUFG` beside it clocking only the flip-flops, and that net on
+/// general interconnect into `CLK_IN1_INT`. cd7ae789 (issue #16) made a
+/// manager's reference input a clock sink that earns the pad's global buffer,
+/// because an `MMCME2_BASE` fed from the pad off the interconnect never locked
+/// on an XC7A100T and the same one through a `BUFG` did. The netlist changed
+/// (`.CLKIN1(n46_clk_gb_0)`, the buffer's output) and the placement with it.
+/// Checked on 2026-12-10: at 5d387987 all five build their entries feature for
+/// feature, and at cd7ae789 none does (117 to 385 features only Reticle's
+/// each). Nothing in that is wrong of Reticle; what is missing is Vivado's
+/// bitstream of the new implementation, and the machine that found this had no
+/// Vivado to ask. [`reference_on_the_pads_buffer_and_the_clock_row`] holds what
+/// the new implementation must do meanwhile, and a probe matching its entry
+/// again fails the test, so that it leaves this list when the entry is made
+/// again.
+const AWAITING_VIVADO: [(&str, &str); 5] = [
+    ("mmcme2_adv_probe", "xc7a100t-ftg256"),
+    ("mmcme2_base_probe", "xc7a100t-ftg256"),
+    ("mmcme2_base_probe", "xc7a35t-cpg236"),
+    ("plle2_adv_probe", "xc7a100t-ftg256"),
+    ("plle2_base_probe", "xc7a100t-ftg256"),
+];
+
+/// The manager's `CLKIN1`, in the netlist written for Vivado, is the output of
+/// a `BUFG`, as cd7ae789 made it; and in the bitstream it arrives on the clock
+/// row, a `BUFHCLK` track through the row's `HCLK_CMT_MUX_*_CLKIN1`, and not on
+/// `CLK_IN1_INT` or a `FREQ_BB` line (`XrayFabric::buffered_reference_entries`).
+/// Would catch cd7ae789 lost (the reference back on the pad's own net, as in
+/// the entries), and `mmcme2_adv_probe`'s clock taken off a leaf onto sixteen
+/// tiles of bounces into `CLK_IN1_INT` again, which it was before
+/// `buffered_reference_entries` closed that way. Would not catch a bit Vivado
+/// would set otherwise for the new implementation, which only its bitstream
+/// would.
+fn reference_on_the_pads_buffer_and_the_clock_row(name: &str, device: &str, one: &Built) {
+    let pin = |line: &str, pin: &str| {
+        let at = line.find(&format!(".{pin}("))? + pin.len() + 2;
+        line[at..].split(')').next().map(str::to_owned)
+    };
+    let manager = one
+        .verilog
+        .lines()
+        .find(|l| l.contains("E2_ADV"))
+        .unwrap_or_else(|| panic!("{name} on {device}: no manager in\n{}", one.verilog));
+    let reference = pin(manager, "CLKIN1").expect("CLKIN1 is connected");
+    assert!(
+        one.verilog
+            .lines()
+            .filter(|l| l.trim_start().starts_with("BUFG "))
+            .any(|l| pin(l, "O").as_deref() == Some(reference.as_str())),
+        "{name} on {device}: CLKIN1 is `{reference}`, which no BUFG drives:\n{}",
+        one.verilog
+    );
+    let clkin1: Vec<&String> = one
+        .decoded
+        .iter()
+        .filter(|f| f.contains("_CLKIN1."))
+        .collect();
+    assert!(
+        clkin1
+            .iter()
+            .any(|f| f.contains("_CLKIN1.HCLK_CMT_CK_BUFHCLK")),
+        "{name} on {device}: {clkin1:?}"
+    );
+    assert!(
+        !clkin1
+            .iter()
+            .any(|f| f.ends_with("_CLK_IN1_INT") || f.contains("FREQ_BB")),
+        "{name} on {device}: {clkin1:?}"
+    );
+}
+
 /// **Reticle's own bitstream of each probe is Vivado's bitstream of the same
 /// placement and routes**, feature for feature. See the module documentation
-/// for what it holds.
+/// for what it holds. A probe [`AWAITING_VIVADO`] names is held to what its new
+/// implementation must do instead.
 #[test]
 fn each_probe_is_vivados_bitstream_of_its_routes() {
     let Some(built) = built() else { return };
     let theirs = fixture();
     let mut wrong = Vec::new();
     for (key, one) in built {
+        if AWAITING_VIVADO.contains(&(key.0.as_str(), key.1.as_str())) {
+            eprintln!(
+                "{} on {}: not held to placed.txt until Vivado is asked again",
+                key.0, key.1
+            );
+            assert!(
+                one.decoded != theirs[key],
+                "{} on {}: matches placed.txt again; take it out of `AWAITING_VIVADO`",
+                key.0,
+                key.1
+            );
+            reference_on_the_pads_buffer_and_the_clock_row(&key.0, &key.1, one);
+            assert!(
+                one.log
+                    .contains("the interconnect arcs those bits select are exactly the ones"),
+                "{} on {}: {}",
+                key.0,
+                key.1,
+                one.log
+            );
+            continue;
+        }
         let want = &theirs[key];
         let only_ours: Vec<_> = one.decoded.difference(want).collect();
         let only_theirs: Vec<_> = want.difference(&one.decoded).collect();
