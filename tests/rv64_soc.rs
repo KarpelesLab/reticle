@@ -7,7 +7,7 @@
 //! | `the_project_resolves_and_elaborates` | the manifest builds from exactly four library packages and `rtl/rv64_soc.v` | nothing |
 //! | `bootrom_hex_is_the_stub_and_the_device_tree` | `sw/bootrom.hex` is `sw/bootrom.S` assembled with `sw/rv64_soc.dts` compiled into it | clang with the RISC-V back end, `ld.lld`, `llvm-objcopy`, `dtc` |
 //! | `the_boot_rom_hands_over_and_every_interrupt_line_is_wired` | out of reset the ROM's stub reaches RAM with a0 = 0 and a1 = the device tree, which the data port can read; `msip`, `mtip`, both PLIC contexts and the UART's PLIC source each reach `mip`; a claim through context 0 returns the UART's source; a byte written to THR comes out of `uart_tx` | nothing |
-//! | `opensbi_prints_its_banner` | OpenSBI's generic platform, `FW_PAYLOAD` with its own test payload, boots on the SoC, prints its banner out of the 16550 and runs the payload in S mode, whose SBI console call prints too | `tools/rv64_soc_build.sh opensbi` |
+//! | `opensbi_prints_its_banner` (ignored) | OpenSBI's generic platform, `FW_PAYLOAD` with its own test payload, boots on the SoC, prints its banner out of the 16550 and runs the payload in S mode, whose SBI console call prints too | `tools/rv64_soc_build.sh opensbi` |
 //! | `linux_boots_as_far_as_it_gets` (ignored) | runs OpenSBI with a Linux payload for a capped number of clocks and prints what came out | `tools/rv64_soc_build.sh` |
 //!
 //! Every serial byte here is decoded **from the `uart_tx` pin**, a clock
@@ -784,7 +784,11 @@ fn limit(var: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+/// OpenSBI to its test payload: 5.3 million clocks, which is six and a
+/// half minutes of a release build here and longer in a debug one, so it
+/// is not part of the default run.
 #[test]
+#[ignore = "runs for minutes: OpenSBI to its S-mode test payload"]
 fn opensbi_prints_its_banner() {
     let Some(dir) = example() else { return };
     let Some(firmware) = image(
