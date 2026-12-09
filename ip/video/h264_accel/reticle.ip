@@ -1,0 +1,46 @@
+# h264_accel -- the H.264 decoder as a memory-mapped device of a 64-bit
+# RISC-V system: `h264_dec` behind a register file on the request/ready
+# slave port riscv_clint, riscv_plic and uart16550 use, with one master
+# port in rv64imac's shape carrying the bitstream DMA and the decoder's
+# two sdram_burst client ports, bridged to system RAM, and an interrupt
+# line for a PLIC source.
+#
+# README.md has the register map, how the master port is shared and
+# ordered, how a program finds a sample, and what was checked.
+name h264_accel
+version 0.1.0
+license MIT
+description "H.264 decoder as a memory-mapped device: h264_dec behind registers on a 64-bit request/ready slave port, bitstream DMA and frame memory through one 64-bit master port, display queue and slot release by register, interrupt for a PLIC"
+
+top h264_accel
+target xc7
+
+depends h264_dec ^0.1.0
+
+source rtl/h264_accel.v
+
+param MAX_W_MBS int 80 1..128
+param TW int 40 1..64
+param TH int 23 1..64
+param NSLOT int 16 3..16
+param REORDER int 16 0..16
+param EOS_WAIT int 4096 64..65535
+param AW int 32 26..56
+
+port clk in
+port rst_n in
+port s_req in
+port s_we in
+port s_addr in 12
+port s_wdata in 64
+port s_be in 8
+port s_rdata out 64
+port s_ready out
+port m_req out
+port m_we out
+port m_addr out 64
+port m_wdata out 64
+port m_be out 8
+port m_rdata in 64
+port m_ready in
+port irq out
