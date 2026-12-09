@@ -69,7 +69,14 @@ module nes_console #(
     parameter CHR_FILE  = "sw/chr.hex",
     parameter PRG_BYTES = 16384,
     // 1 is vertical mirroring (nametables side by side), 0 horizontal.
-    parameter MIRROR    = 1
+    parameter MIRROR    = 1,
+    // Build the whole-console save-state port (below). At the default 0 it
+    // is compiled out: the cores' `ss_we` is held low, the picture unit's
+    // OAM save port is off, and the work and nametable RAMs keep their
+    // plain single write port, so the console is byte-for-byte the one
+    // without it and `ram`/`nt`/`oam` all stay block RAM. `nes_top` and
+    // `nes_basys3` take the default; `tests/nes_savestate.rs` sets it to 1.
+    parameter SS_ENABLE = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -99,18 +106,156 @@ module nes_console #(
     output wire [8:0]  dbg_line,
     output wire [15:0] dbg_pc,
     output wire        dbg_retire,
-    output wire        dbg_dma
+    output wire        dbg_dma,
+
+    // -----------------------------------------------------------------
+    // Whole-console save-state
+    //
+    // A host stops the console with `en` low, reads the machine out, and
+    // later writes it back and runs on from exactly there. The port is
+    // live only while `en` is low; while `en` is high it does nothing and
+    // the console is the running machine's. `nes_top` and `nes_basys3`
+    // leave all of it unconnected, which is how a build that does not
+    // save keeps the cost of this to nothing.
+    //
+    // Two halves, because the state has two shapes. The wire vector
+    // `ss_o`/`ss_i` carries every console flip-flop that is not in a block
+    // RAM: the three cores' own `ss_o` vectors, packed one after another,
+    // then this board's glue (the processor-phase counter, the sprite-DMA
+    // engine, the sample-DMA step, the open bus, the two controller shift
+    // registers and their latches, and the previous picture-bus address).
+    // Reading `ss_o` is combinational, so a host samples the whole vector
+    // in the paused instant; to restore, it drives `ss_i` with a value
+    // previously read and raises `ss_we` for one clock with `en` low —
+    // every core and every glue flop loads on that one edge, the load
+    // always winning over the frozen functional update.
+    //
+    // The writable memories cannot ride a wire, so they have a
+    // byte-addressed stream modelled on the picture unit's OAM port and
+    // the SNES cartridge-SRAM `save_*` port. A block RAM on this device
+    // (DP16KD) has only two ports and each is read-only or write-only, so
+    // there is no spare port for a private save latch: the stream borrows
+    // the one read port and the one write port the running machine uses.
+    // Raising `ss_mem_re` for a byte reads it — `ss_mem_rdata` is the byte
+    // at `ss_mem_addr` one clock behind the address — and raising
+    // `ss_mem_we` writes `ss_mem_wdata`. The address space is
+    //
+    //     $0000-$07FF  work RAM          (2 KiB)
+    //     $0800-$0FFF  nametable RAM     (2 KiB)
+    //     $1000-$10FF  picture-unit OAM  (256 bytes, inside ppu2c02)
+    //
+    // The immutable program and pattern ROMs are reloaded from the image
+    // the console was built with, so they are not in either half.
+    //
+    // The read-data flops of the four block RAMs (`ram_q`, `prg_q`,
+    // `nt_q`, `chr_q`) are those block RAMs' own output registers, which
+    // cannot be loaded from a wire without pulling the read out of the RAM
+    // as a generic combinational read. They are rebuilt instead: a restore
+    // ends by raising `ss_prime` for one clock, on which each block RAM
+    // re-reads the address its flop last read, refilling the flop. The
+    // processor-side flops re-read the live bus address (stable across a
+    // processor cycle, so the value they would hold between cycles never
+    // reaches an output); the picture-side flops re-read `ppu_addr_q`, the
+    // previous picture-bus address, which `ss_o` carries because the
+    // picture fetch advances every dot and feeds the video directly.
+    // Streaming a RAM out through the shared read port also disturbs these
+    // flops, so `ss_prime` is equally how a save leaves the console able
+    // to run on. `ss_mem_re` is the one signal that lets the shared read
+    // port serve the stream, so a bare `en`-low pause (every dot gap in
+    // `nes_top`) leaves the flops alone.
+    //
+    // Width is `SS_W` = 1487, spelled out here because a port cannot use a
+    // body localparam; the `SS_*` offsets below do the slicing.
+    output wire [1486:0] ss_o,
+    input  wire [1486:0] ss_i,
+    input  wire          ss_we,
+    input  wire          ss_prime,
+    input  wire [12:0]   ss_mem_addr,
+    input  wire          ss_mem_re,
+    input  wire          ss_mem_we,
+    input  wire [7:0]    ss_mem_wdata,
+    output wire [7:0]    ss_mem_rdata
 );
     localparam PRG_BITS = $clog2(PRG_BYTES);
+
+    // -----------------------------------------------------------------
+    // Save-state layout — the width of each core's vector, the glue flops
+    // that follow them, and the bit offset of every field inside
+    // `ss_o`/`ss_i`. The glue offsets each name one flip-flop (or one
+    // small group) and its restore lives in that flop's own always block.
+    // -----------------------------------------------------------------
+    localparam SS_CPU_W  = 143;  // mos6502.ss_o
+    localparam SS_PPU_W  = 919;  // ppu2c02.ss_o (OAM streams separately)
+    localparam SS_APU_W  = 352;  // apu2a03.ss_o
+    localparam SS_GLUE_W = 73;   // this board's own flip-flops
+    localparam SS_W      = SS_CPU_W + SS_PPU_W + SS_APU_W + SS_GLUE_W;
+
+    localparam SS_CPU  = 0;
+    localparam SS_PPU  = SS_CPU + SS_CPU_W;
+    localparam SS_APU  = SS_PPU + SS_PPU_W;
+    localparam SS_GLUE = SS_APU + SS_APU_W;
+
+    // The read-data flops of the block RAMs (`ram_q`/`prg_q`/`nt_q`/
+    // `chr_q`/`nt_sel_q`) are not here: they are rebuilt by `ss_prime`.
+    // Only `ppu_addr_q`, the address the picture-side flops must re-read,
+    // has to be carried.
+    localparam SS_CPUPH    = SS_GLUE + 0;   // cpu_ph         [1:0]
+    localparam SS_OUTPEND  = SS_GLUE + 2;   // out_pend
+    localparam SS_STROBE   = SS_GLUE + 3;   // pad_strobe
+    localparam SS_PAD1SR   = SS_GLUE + 4;   // pad1_sr        [7:0]
+    localparam SS_PAD2SR   = SS_GLUE + 12;  // pad2_sr        [7:0]
+    localparam SS_PAD1RDQ  = SS_GLUE + 20;  // pad1_rd_q
+    localparam SS_PAD2RDQ  = SS_GLUE + 21;  // pad2_rd_q
+    localparam SS_OAMREQ   = SS_GLUE + 22;  // oam_req
+    localparam SS_OAMRUN   = SS_GLUE + 23;  // oam_run
+    localparam SS_OAMHAVE  = SS_GLUE + 24;  // oam_have
+    localparam SS_OAMPAGE  = SS_GLUE + 25;  // oam_page       [7:0]
+    localparam SS_OAMINDEX = SS_GLUE + 33;  // oam_index      [7:0]
+    localparam SS_OAMBYTE  = SS_GLUE + 41;  // oam_byte       [7:0]
+    localparam SS_DMCSTEP  = SS_GLUE + 49;  // dmc_step       [1:0]
+    localparam SS_DB       = SS_GLUE + 51;  // db             [7:0]
+    localparam SS_PPUADDRQ = SS_GLUE + 59;  // ppu_addr_q     [13:0]
+
+    // The three cores' own vectors, brought up to the console port, and
+    // the picture unit's OAM read-back.
+    wire [SS_CPU_W-1:0] cpu_ss_o;
+    wire [SS_PPU_W-1:0] ppu_ss_o;
+    wire [SS_APU_W-1:0] apu_ss_o;
+    wire [7:0]          ppu_ss_oam_rdata;
+
+    wire ss_sel_ram = (ss_mem_addr[12:11] == 2'b00);
+    wire ss_sel_nt  = (ss_mem_addr[12:11] == 2'b01);
+    wire ss_sel_oam = (ss_mem_addr[12:11] == 2'b10);
+
+    // Every save-state control the board acts on passes through the gate
+    // first, so at `SS_ENABLE = 0` each is the constant zero and the paths
+    // below fold away to the plain console: the cores see no `ss_we`, the
+    // RAMs no stream, the priming read never fires.
+    wire ss_we_g     = (SS_ENABLE != 0) & ss_we;
+    wire ss_prime_g  = (SS_ENABLE != 0) & ss_prime;
+    wire ss_re_g     = (SS_ENABLE != 0) & ss_mem_re;
+    wire ss_we_mem_g = (SS_ENABLE != 0) & ss_mem_we;
+
+    // The restore data, forced to a constant at `SS_ENABLE = 0` so the
+    // console never reads the `ss_i` input there — otherwise a flop the
+    // save vector feeds but the machine does not (`ppu_addr_q`) can keep a
+    // restore mux alive, reading an input the plain top leaves undriven.
+    wire [1486:0] ss_i_g = (SS_ENABLE != 0) ? ss_i : {1487{1'b0}};
+
+    assign ss_o[SS_CPU +: SS_CPU_W] = cpu_ss_o;
+    assign ss_o[SS_PPU +: SS_PPU_W] = ppu_ss_o;
+    assign ss_o[SS_APU +: SS_APU_W] = apu_ss_o;
 
     // -----------------------------------------------------------------
     // The processor's cycle out of three dots
     // -----------------------------------------------------------------
     reg [1:0] cpu_ph;
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n)   cpu_ph <= 2'd0;
-        else if (en)  cpu_ph <= (cpu_ph == 2'd2) ? 2'd0 : cpu_ph + 2'd1;
+        if (!rst_n)       cpu_ph <= 2'd0;
+        else if (ss_we_g) cpu_ph <= ss_i_g[SS_CPUPH +: 2];
+        else if (en)      cpu_ph <= (cpu_ph == 2'd2) ? 2'd0 : cpu_ph + 2'd1;
     end
+    assign ss_o[SS_CPUPH +: 2] = cpu_ph;
 
     wire cpu_tick  = en & (cpu_ph == 2'd2);
 
@@ -150,10 +295,11 @@ module nes_console #(
         .dbg_pc     (dbg_pc),
         .dbg_retire (dbg_retire),
         .dbg_trap   (),
-        // Save-state not yet brought out of the console: hold it off.
-        .ss_o       (),
-        .ss_i       (143'd0),
-        .ss_we      (1'b0)
+        // Save-state, brought out to the console port. The load on `ss_we`
+        // wins over `go`/`ready`, so pausing with `en` low is enough.
+        .ss_o       (cpu_ss_o),
+        .ss_i       (ss_i_g[SS_CPU +: SS_CPU_W]),
+        .ss_we      (ss_we_g)
     );
 
     // -----------------------------------------------------------------
@@ -240,12 +386,28 @@ module nes_console #(
     wire sel_ppu = (bus_addr[15:13] == 3'b001);
     wire sel_prg = bus_addr[15];
 
+    // One address for the read and the write, as the original had, so the
+    // memory stays a single-port block RAM: the stream's address while it
+    // writes or reads a byte of work RAM, otherwise the processor's — which
+    // the priming read also uses, the value being stable across a cycle.
+    // The read fires on `en` (the running machine), on the stream reading a
+    // byte out, or on `ss_prime` (a restore rebuilding `ram_q`). `ram_q`
+    // stays the block RAM's own output register — never loaded from a wire
+    // — so the read never spills out as a generic `$memrd`. The program ROM
+    // is immutable and its flop `prg_q` rebuilds the same way. At
+    // `SS_ENABLE = 0` every `ss_*_g` is zero and this is the plain console:
+    // `ram_a = bus_addr`, `ram_re = en`, `ram_we = en & bus_write & sel_ram`.
+    wire        ram_wr  = ss_we_mem_g & ss_sel_ram;   // a restore byte
+    wire        ram_srd = ss_re_g & ss_sel_ram;        // a save read byte
+    wire [10:0] ram_a   = (ram_wr | ram_srd) ? ss_mem_addr[10:0] : bus_addr[10:0];
+    wire        ram_we  = (en & bus_write & sel_ram) | ram_wr;
+    wire [7:0]  ram_wd  = ram_wr ? ss_mem_wdata : bus_wdata;
+    wire        ram_re  = en | ss_prime_g | ram_srd;
+
     always @(posedge clk) begin
-        if (en) begin
-            if (bus_write & sel_ram) ram[bus_addr[10:0]] <= bus_wdata;
-            ram_q <= ram[bus_addr[10:0]];
-            prg_q <= prg[bus_addr[PRG_BITS-1:0]];
-        end
+        if (ram_we) ram[ram_a] <= ram_wd;
+        if (ram_re) ram_q <= ram[ram_a];
+        if (en | ss_prime_g) prg_q <= prg[bus_addr[PRG_BITS-1:0]];
     end
 
     // -----------------------------------------------------------------
@@ -257,7 +419,11 @@ module nes_console #(
     wire        ppu_we;
     reg  [7:0]  ppu_rdata;
 
-    ppu2c02 u_ppu (
+    ppu2c02 #(
+        // Build the picture unit's OAM save port only when the console's
+        // save-state is built; at the default its OAM stays block RAM.
+        .SS_ENABLE (SS_ENABLE)
+    ) u_ppu (
         .clk       (clk),
         .rst_n     (rst_n),
         .en        (en),
@@ -278,14 +444,15 @@ module nes_console #(
         .vid_frame (vid_frame),
         .dbg_dot   (dbg_dot),
         .dbg_line  (dbg_line),
-        // Save-state not yet brought out of the console: hold it off.
-        .ss_o       (),
-        .ss_i       (919'd0),
-        .ss_we      (1'b0),
-        .ss_oam_addr  (8'd0),
-        .ss_oam_we    (1'b0),
-        .ss_oam_wdata (8'd0),
-        .ss_oam_rdata ()
+        // Save-state: the register vector on the console port, and the OAM
+        // block RAM on the console's byte stream at $1000-$10FF.
+        .ss_o       (ppu_ss_o),
+        .ss_i       (ss_i_g[SS_PPU +: SS_PPU_W]),
+        .ss_we      (ss_we_g),
+        .ss_oam_addr  (ss_mem_addr[7:0]),
+        .ss_oam_we    (ss_we_mem_g & ss_sel_oam),
+        .ss_oam_wdata (ss_mem_wdata),
+        .ss_oam_rdata (ppu_ss_oam_rdata)
     );
 
     // -----------------------------------------------------------------
@@ -320,11 +487,11 @@ module nes_console #(
         .dmc_ack  (dmc_get & cpu_tick),
         .dmc_din  (bus_q),
         .pcm      (audio),
-        // Save-state not yet brought out of the console: tie the restore
-        // path off so nothing loads, and leave `ss_o` observed by nothing.
-        .ss_o     (),
-        .ss_i     (352'd0),
-        .ss_we    (1'b0)
+        // Save-state, on the console port. The load on `ss_we` wins over
+        // `ce`, so pausing with `en` low (which holds `ce` low) is enough.
+        .ss_o     (apu_ss_o),
+        .ss_i     (ss_i_g[SS_APU +: SS_APU_W]),
+        .ss_we    (ss_we_g)
     );
 
     // -----------------------------------------------------------------
@@ -364,6 +531,13 @@ module nes_console #(
             pad2_sr    <= 8'd0;
             pad1_rd_q  <= 1'b0;
             pad2_rd_q  <= 1'b0;
+        end else if (ss_we_g) begin
+            out_pend   <= ss_i_g[SS_OUTPEND];
+            pad_strobe <= ss_i_g[SS_STROBE];
+            pad1_sr    <= ss_i_g[SS_PAD1SR +: 8];
+            pad2_sr    <= ss_i_g[SS_PAD2SR +: 8];
+            pad1_rd_q  <= ss_i_g[SS_PAD1RDQ];
+            pad2_rd_q  <= ss_i_g[SS_PAD2RDQ];
         end else if (cpu_tick) begin
             out_pend  <= out_now;
             if (!apu_put) pad_strobe <= out_now;
@@ -378,6 +552,12 @@ module nes_console #(
             end
         end
     end
+    assign ss_o[SS_OUTPEND]      = out_pend;
+    assign ss_o[SS_STROBE]       = pad_strobe;
+    assign ss_o[SS_PAD1SR +: 8]  = pad1_sr;
+    assign ss_o[SS_PAD2SR +: 8]  = pad2_sr;
+    assign ss_o[SS_PAD1RDQ]      = pad1_rd_q;
+    assign ss_o[SS_PAD2RDQ]      = pad2_rd_q;
 
     // -----------------------------------------------------------------
     // What a read sees
@@ -428,19 +608,66 @@ module nes_console #(
     wire        nt_sel   = ppu_addr[13];
     wire [10:0] nt_index = {MIRROR ? ppu_addr[10] : ppu_addr[11], ppu_addr[9:0]};
 
+    // `ppu_addr_q` is the picture-bus address of the previous dot — the one
+    // `nt_q`/`chr_q`/`nt_sel_q` were read with. It is carried in `ss_o` so
+    // that `ss_prime` can re-read exactly those bytes; the picture fetch
+    // advances every dot, so unlike the processor's address this one cannot
+    // be taken from the live bus.
+    reg [13:0] ppu_addr_q;
     always @(posedge clk) begin
-        if (en) begin
-            if (ppu_we & nt_sel) nt[nt_index] <= ppu_wdata;
-            nt_q     <= nt[nt_index];
-            chr_q    <= chr[ppu_addr[12:0]];
-            nt_sel_q <= nt_sel;
-        end
+        if (en)           ppu_addr_q <= ppu_addr;
+        else if (ss_we_g) ppu_addr_q <= ss_i_g[SS_PPUADDRQ +: 14];
+    end
+    assign ss_o[SS_PPUADDRQ +: 14] = ppu_addr_q;
+
+    wire [10:0] nt_index_q = {MIRROR ? ppu_addr_q[10] : ppu_addr_q[11], ppu_addr_q[9:0]};
+
+    // The nametable RAM shares its read and write ports with the stream the
+    // same way the work RAM does; on `ss_prime` it re-reads the saved
+    // picture index. The pattern ROM is immutable and keeps the picture bus
+    // to itself, with one read address — the live one while running, the
+    // saved one while priming — so it stays a single read port feeding
+    // `chr_q` and does not spill out as a `$memrd`. At `SS_ENABLE = 0` the
+    // gated strobes are zero and this folds to the plain console.
+    wire        nt_wr  = ss_we_mem_g & ss_sel_nt;
+    wire        nt_srd = ss_re_g & ss_sel_nt;
+    wire [10:0] nt_a   = ss_prime_g         ? nt_index_q
+                       : (nt_wr | nt_srd)   ? ss_mem_addr[10:0]
+                       :                      nt_index;
+    wire        nt_we  = (en & ppu_we & nt_sel) | nt_wr;
+    wire [7:0]  nt_wd  = nt_wr ? ss_mem_wdata : ppu_wdata;
+    wire        nt_re  = en | ss_prime_g | nt_srd;
+    wire [12:0] chr_a  = ss_prime_g ? ppu_addr_q[12:0] : ppu_addr[12:0];
+
+    always @(posedge clk) begin
+        if (nt_we) nt[nt_a] <= nt_wd;
+        if (nt_re) nt_q <= nt[nt_a];
+
+        if (en | ss_prime_g)  chr_q    <= chr[chr_a];
+        if (en)               nt_sel_q <= nt_sel;
+        else if (ss_prime_g)  nt_sel_q <= ppu_addr_q[13];
     end
 
     always @* begin
         if (nt_sel_q) ppu_rdata = nt_q;
         else          ppu_rdata = chr_q;
     end
+
+    // The byte-stream read-back: the memory the last address named, one
+    // clock behind it. OAM comes from inside the picture unit; the two
+    // 2 KiB RAMs reuse their read-data flops. The range is registered so
+    // that it lines up with the data a clock later.
+    reg ss_sel_oam_q;
+    reg ss_sel_nt_q;
+    always @(posedge clk) begin
+        if (ss_re_g) begin
+            ss_sel_oam_q <= ss_sel_oam;
+            ss_sel_nt_q  <= ss_sel_nt;
+        end
+    end
+    assign ss_mem_rdata = ss_sel_oam_q ? ppu_ss_oam_rdata
+                        : ss_sel_nt_q  ? nt_q
+                        :                ram_q;
 
     // -----------------------------------------------------------------
     // The DMA units' own state, and the data lines
@@ -457,6 +684,15 @@ module nes_console #(
             oam_byte  <= 8'd0;
             dmc_step  <= 2'd0;
             db        <= 8'd0;
+        end else if (ss_we_g) begin
+            oam_req   <= ss_i_g[SS_OAMREQ];
+            oam_run   <= ss_i_g[SS_OAMRUN];
+            oam_have  <= ss_i_g[SS_OAMHAVE];
+            oam_page  <= ss_i_g[SS_OAMPAGE  +: 8];
+            oam_index <= ss_i_g[SS_OAMINDEX +: 8];
+            oam_byte  <= ss_i_g[SS_OAMBYTE  +: 8];
+            dmc_step  <= ss_i_g[SS_DMCSTEP  +: 2];
+            db        <= ss_i_g[SS_DB       +: 8];
         end else if (cpu_tick) begin
             // The data lines keep what was last on them. The status
             // register is read inside the chip and puts nothing there:
@@ -500,4 +736,12 @@ module nes_console #(
             end
         end
     end
+    assign ss_o[SS_OAMREQ]        = oam_req;
+    assign ss_o[SS_OAMRUN]        = oam_run;
+    assign ss_o[SS_OAMHAVE]       = oam_have;
+    assign ss_o[SS_OAMPAGE  +: 8] = oam_page;
+    assign ss_o[SS_OAMINDEX +: 8] = oam_index;
+    assign ss_o[SS_OAMBYTE  +: 8] = oam_byte;
+    assign ss_o[SS_DMCSTEP  +: 2] = dmc_step;
+    assign ss_o[SS_DB       +: 8] = db;
 endmodule
