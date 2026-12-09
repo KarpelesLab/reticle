@@ -697,11 +697,11 @@ fn slice(
             }
         }
         // Motion vectors (7.6.3.1), frame-based.
-        for s in 0..2 {
+        for (s, pmv_s) in pmv.iter_mut().enumerate() {
             if !((s == 0 && (f || (intra && pic.cmv))) || (s == 1 && bw)) {
                 continue;
             }
-            for t in 0..2 {
+            for (t, pmv_st) in pmv_s.iter_mut().enumerate() {
                 let fc = pic.f[s][t];
                 let rsize = fc - 1;
                 let mc = i32::from(b.vlc(mpeg2_vlc::MCODE).ok_or(8u8)?);
@@ -713,14 +713,14 @@ fn slice(
                     if mc < 0 { -d } else { d }
                 };
                 let f16 = 16 << rsize;
-                let mut v = pmv[s][t] + delta;
+                let mut v = *pmv_st + delta;
                 if v < -f16 {
                     v += 2 * f16;
                 }
                 if v > f16 - 1 {
                     v -= 2 * f16;
                 }
-                pmv[s][t] = v;
+                *pmv_st = v;
             }
         }
         if intra && pic.cmv {

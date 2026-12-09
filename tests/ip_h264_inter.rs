@@ -2879,9 +2879,9 @@ fn check_mvpred_b(sim: &mut CompiledSim<'_>, name: &str, rng: &mut Rng) -> [usiz
                             n[4] += 1;
                         }
                     }
-                    for lx in 0..2 {
+                    for (lx, list) in e.iter().enumerate() {
                         assert_eq!(
-                            e[lx], mb.mv[lx],
+                            *list, mb.mv[lx],
                             "{name}: list {lx} of macroblock ({}, {}) of picture {pic}, kind {kind}",
                             pos.0, pos.1
                         );
@@ -3307,7 +3307,7 @@ fn inter_merges_two_lists_on_random_b_macroblocks() {
                 tokens.push(tok::make(tok::MB_CBP, 0));
                 tokens.push(tok::make(tok::MB_QP, 26));
                 tokens.push(tok::make(tok::MB_END, 0));
-                for w in 0..96usize {
+                for (w, (&p0, &p1)) in preds[0].iter().zip(&preds[1]).enumerate().take(96) {
                     let mut word = 0u32;
                     for lane in 0..4usize {
                         let i = if w < 64 {
@@ -3316,8 +3316,8 @@ fn inter_merges_two_lists_on_random_b_macroblocks() {
                             let k = (w - 64) % 16;
                             (k / 4) * 4 + (4 * (k % 2) + lane) / 2
                         };
-                        let a = preds[0][w] >> (8 * lane) & 255;
-                        let b = preds[1][w] >> (8 * lane) & 255;
+                        let a = p0 >> (8 * lane) & 255;
+                        let b = p1 >> (8 * lane) & 255;
                         let px = match (used(0, i), used(1, i)) {
                             (true, true) => (a + b + 1) >> 1,
                             (true, false) => a,

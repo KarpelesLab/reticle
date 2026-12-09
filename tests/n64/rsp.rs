@@ -695,7 +695,7 @@ impl Rsp {
             }
             // VMACQ: no multiply at all, a rounding step on the accumulator.
             11 => {
-                for i in 0..8 {
+                for (i, o) in out.iter_mut().enumerate() {
                     let mut high = (acc_s(self.acc[i]) >> 16) as i32;
                     if high < -0x20 && high & 0x20 == 0 {
                         high += 0x20;
@@ -704,7 +704,7 @@ impl Rsp {
                     }
                     self.acc[i] =
                         ((i64::from(high) as u64) << 16 | (self.acc[i] & 0xFFFF)) & ACC_MASK;
-                    out[i] = clamp_signed(i64::from(high >> 1)) & !15;
+                    *o = clamp_signed(i64::from(high >> 1)) & !15;
                 }
             }
             // VADD, VSUB: with the carry, clamped; the low accumulator is not.
@@ -770,8 +770,8 @@ impl Rsp {
             }
             // VSAR: a third of the accumulator, by the element.
             29 => {
-                for i in 0..8 {
-                    out[i] = match e {
+                for (i, o) in out.iter_mut().enumerate() {
+                    *o = match e {
                         8 => (self.acc[i] >> 32) as u16,
                         9 => (self.acc[i] >> 16) as u16,
                         10 => self.acc[i] as u16,
