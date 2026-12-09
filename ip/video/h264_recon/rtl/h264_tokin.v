@@ -623,13 +623,38 @@ module h264_tokin #(
     reg  [1:0]  in_q;                  // {b_in, a_in}
     reg  [35:0] qpc_q;
     reg  [5:0]  qpcb_q, qpcr_q;
+    reg  [2:0]  qk;
+    reg  [5:0]  qk_y;
+    always @* begin
+        case (qk)
+            3'd0, 3'd3: qk_y = qp_dbf;
+            3'd1, 3'd4: qk_y = l_qp;
+            3'd2, 3'd5: qk_y = top_qp;
+            default:    qk_y = qp;
+        endcase
+    end
+    wire [5:0]  qpc_k = qpc(qk_y, (qk < 3'd3 || qk == 3'd6) ? cqp_off : cqp_off2);
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) qk <= 3'd0;
+        else        qk <= qk + 3'd1;
+    end
     always @(posedge clk) begin
         avail_q <= {av_d, av_c, av_b, av_a};
         in_q    <= {b_in, a_in};
-        qpc_q   <= {qpc(top_qp, cqp_off2), qpc(l_qp, cqp_off2), qpc(qp_dbf, cqp_off2),
-                    qpc(top_qp, cqp_off), qpc(l_qp, cqp_off), qpc(qp_dbf, cqp_off)};
-        qpcb_q  <= qpc(qp, cqp_off);
-        qpcr_q  <= qpc(qp, cqp_off2);
+        // The eight QPCs, one a cycle through one Table 8-15, round and
+        // round: each is at most eight cycles old, and what it is made of
+        // has been still for 33 (10 December 2026; they were eight
+        // tables at once, about 340 lookup tables more).
+        case (qk)
+            3'd0: qpc_q[5:0]   <= qpc_k;
+            3'd1: qpc_q[11:6]  <= qpc_k;
+            3'd2: qpc_q[17:12] <= qpc_k;
+            3'd3: qpc_q[23:18] <= qpc_k;
+            3'd4: qpc_q[29:24] <= qpc_k;
+            3'd5: qpc_q[35:30] <= qpc_k;
+            3'd6: qpcb_q       <= qpc_k;
+            default: qpcr_q    <= qpc_k;
+        endcase
     end
 
     integer i;
