@@ -1997,9 +1997,8 @@ impl Rdp {
     /// "a cheap integer log2" `[W: Commands, Set Primitive Depth]` — here
     /// the position of its highest bit. Otherwise `[R]`: the triangle's
     /// interpolated depth, corrected as shade is, less its low thirteen
-    /// bits and not below zero; and for dz the sum of the sizes of DzDx
-    /// and DzDy's upper halves, rounded up to a power of two. One part of
-    /// it is the second reading's (`docs/n64.md` section 10): the step
+    /// bits and not below zero; and dz is in [`Rdp::pixel_dz`]. One part
+    /// of it is the second reading's (`docs/n64.md` section 10): the step
     /// along the line keeps all of DzDx, where shade's drops its low five
     /// bits (this took shade's: over sixty triangles on an upright edge,
     /// at depths the format keeps exactly, 73 of 4 077 pixels were a unit
@@ -2023,6 +2022,16 @@ impl Rdp {
     /// whether or not depth is enabled: a primitive without depth
     /// coefficients has a dz of one, exponent 0. The blender wants it
     /// even without depth (see [`Rdp::blend_pass`]).
+    ///
+    /// A triangle's: the sizes of DzDx's and DzDy's upper halves, a
+    /// negative one's its ones' complement (-8.0 is 7, -7.5 is 7),
+    /// summed, and the number of bits the sum takes, held to 15 — so a
+    /// sum of 8 is dz 16, of 7 dz 8, of nothing dz 1. Measured against
+    /// angrylion-rdp-plus, by the two bits of dz a Z-buffer word shows and
+    /// by the slack of a decal over memory whose dz is one (`docs/n64.md`
+    /// section 10). This was the sum of the two's complements, at least
+    /// one, rounded up to a power of two — a sum of 8 was dz 8 — `[R]`
+    /// that nothing held.
     fn pixel_dz(&self) -> u32 {
         if self.mode(2) {
             return 31u32
@@ -2032,8 +2041,10 @@ impl Rdp {
         let Some(a) = self.px.and_then(|px| px.prim.z) else {
             return 0;
         };
-        let dz = ((a.dx >> 16).unsigned_abs() + (a.dy >> 16).unsigned_abs()).clamp(1, 0x8000);
-        dz.next_power_of_two().trailing_zeros()
+        // A negative coefficient's size is its ones' complement: -8.0 is
+        // 7, -7.5 is 7.
+        let size = |v: i32| ((v ^ (v >> 31)) >> 16) as u32;
+        (32 - (size(a.dx) + size(a.dy)).leading_zeros()).min(15)
     }
 
     // -- the blender ----------------------------------------------------------

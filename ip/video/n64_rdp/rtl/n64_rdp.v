@@ -299,8 +299,10 @@ endmodule
 // the first covered sample, and the pixel's depth from that, u15.3 —
 // the value's bits 30:13, or nothing where it is below nothing
 // (`Rdp::depth`). And dz, which is the triangle's and not a pixel's:
-// the sizes of DzDx's and DzDy's upper halves, summed, held to between
-// one and 0x8000 and rounded up to a power of two, whose exponent it is.
+// the sizes of DzDx's and DzDy's upper halves — a negative one's ones'
+// complement — summed, and the number of bits the sum takes, held to 15
+// (angrylion-rdp-plus, measured; this was the two's complements' sum
+// rounded up to a power of two, docs/n64.md section 10).
 //
 // The value is stepped by all of DX, where shade drops its low five
 // bits (angrylion-rdp-plus; this stepped bits 31:5, as S, T and W are,
@@ -352,11 +354,11 @@ module n64_rdp_zattr (
     wire [33:0] cor = (off_x[0] ? sx : 34'd0) + (off_x[1] ? {sx[32:0], 1'b0} : 34'd0)
                     + (off_y[0] ? sy : 34'd0) + (off_y[1] ? {sy[32:0], 1'b0} : 34'd0);
     wire [31:0] sum = v2 + d2;
-    // |DzDx| + |DzDy| of their upper halves, and its exponent rounded up.
-    wire [16:0] ax  = dx[31] ? 17'd0 - {1'b1, dx[31:16]} : {1'b0, dx[31:16]};
-    wire [16:0] ay  = dy[31] ? 17'd0 - {1'b1, dy[31:16]} : {1'b0, dy[31:16]};
-    reg  [17:0] dsum;
-    wire [14:0] dm1 = dsum[14:0] - 15'd1;
+    // The sizes of DzDx's and DzDy's upper halves, a negative one's its
+    // ones' complement (-8.0 is 7), summed; dz is how many bits that takes.
+    wire [14:0] ax  = dx[31] ? ~dx[30:16] : dx[30:16];
+    wire [14:0] ay  = dy[31] ? ~dy[30:16] : dy[30:16];
+    reg  [15:0] dsum;
     function [3:0] bitlen15;
         input [14:0] x;
         begin
@@ -373,7 +375,7 @@ module n64_rdp_zattr (
         // The coefficients are still while a primitive is drawn, and are
         // loaded clocks before its first pixel: these two follow them.
         dsum <= {1'b0, ax} + {1'b0, ay};
-        dz   <= dsum[17:15] != 3'd0 ? 4'd15 : dsum == 18'd0 ? 4'd0 : bitlen15(dm1);
+        dz   <= dsum[15] ? 4'd15 : bitlen15(dsum[14:0]);
     end
 endmodule
 

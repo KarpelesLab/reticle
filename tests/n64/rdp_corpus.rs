@@ -2191,6 +2191,70 @@ fn depth_start_print() -> Case {
     case
 }
 
+/// A triangle's dz (angrylion-rdp-plus, `docs/n64.md` section 10): the
+/// sizes of DzDx's and DzDy's upper halves, a negative one's its ones'
+/// complement, summed, and the number of bits the sum takes, held to
+/// 15. A 16-bit image of 32 by 8 over a Z-buffer, depth written and not
+/// compared, a line four pixels long for each sum: nothing (dz 1, which
+/// the ninth bits show), 8 from DzDx (dz 16, where a power of two at or
+/// above the sum is 8), -8.0 of DzDx (7, dz 8, where its negation is 8),
+/// -4.0 of each (6, dz 8), and one past 0x7FFF (dz held to 15).
+fn dz_print() -> Case {
+    let mut list = vec![
+        op(0x3F) | 2 << 51 | 31 << 32 | u64::from(ZBUF),
+        op(0x2D) | (32 << 2) << 12 | (8 << 2),
+        op(0x2F) | 3 << 52,
+        op(0x37) | 0xFFFC_FFFC,
+        op(0x36) | (31 << 2) << 44 | (7 << 2) << 32,
+        op(0x27),
+        op(0x3F) | 2 << 51 | 31 << 32 | u64::from(IMAGE),
+        op(0x3E) | u64::from(ZBUF),
+        op(0x3C) | 3 << 6 | 3,
+        op(0x3A) | 0x8040_C0FF,
+        op(0x2F) | 3 << 38 | 3 << 36 | 1 << 5,
+    ];
+    let whole = |v: i64| (v << 16) as u32 as u64;
+    for (y, dx, dy) in [
+        (0u64, 0u64, 0u64),
+        (1, whole(8), 0),
+        (2, whole(-8), 0),
+        (3, whole(-4), whole(-4)),
+        (4, whole(1), 0x7FFF_8000),
+    ] {
+        // Major edge upright on the left at X 4, four pixels, one line;
+        // depth a half of the way, DzDy also DzDe.
+        list.extend([
+            op(0x09) | 1 << 55 | (4 * y + 4) << 32 | (4 * y + 4) << 16 | (4 * y),
+            8 << 48,
+            4 << 48,
+            8 << 48,
+            0x4000_0000 << 32 | dx,
+            dy << 32 | dy,
+        ]);
+    }
+    list.push(op(0x29));
+    let end = LIST + 8 * list.len() as u32;
+    let mut case = Case {
+        name: "dz_print".to_owned(),
+        list,
+        accesses: vec![
+            Access {
+                write: true,
+                reg: 0,
+                value: LIST,
+            },
+            Access {
+                write: true,
+                reg: 1,
+                value: end,
+            },
+        ],
+        ..Case::default()
+    };
+    run_on_executor(&mut case);
+    case
+}
+
 /// Depth's and dither's small print, on a 16-bit image over a Z-buffer
 /// cleared to the farthest depth:
 ///
@@ -2772,6 +2836,7 @@ pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
         frac_print(),
         depth_step_print(),
         depth_start_print(),
+        dz_print(),
         depth_print(),
         zbuffer_print(),
         slack_print(),

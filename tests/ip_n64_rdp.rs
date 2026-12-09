@@ -543,7 +543,7 @@ fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
 #[test]
 fn the_rdp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 16 + 18 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 17 + 18 * CORPUS.0 as usize);
     let written: usize = cases.iter().map(|c| c.out.len()).sum();
     assert!(written > 5000, "the corpus draws: {written} words");
     let bursts = run_all(rdp_design(), cases);
@@ -1667,25 +1667,29 @@ fn a_broken_rdp_does_not_pass() {
             "dsum <= {1'b0, ax} + {1'b0, ay};",
             "dsum <= {1'b0, ax};",
         ),
+        // The four below were, until dz took angrylion-rdp-plus's rule,
+        // "a negative DzDx's size is a unit short" (its ones' complement,
+        // which is now the rule), "dz is rounded down", "dz is not held to
+        // 0x8000" and "dz of nothing is not held to one".
         (
-            "a negative DzDx's size is a unit short",
-            "wire [16:0] ax  = dx[31] ? 17'd0 - {1'b1, dx[31:16]} : {1'b0, dx[31:16]};",
-            "wire [16:0] ax  = dx[31] ? {1'b0, ~dx[31:16]} : {1'b0, dx[31:16]};",
+            "a negative DzDx's size is its negation's",
+            "wire [14:0] ax  = dx[31] ? ~dx[30:16] : dx[30:16];",
+            "wire [14:0] ax  = dx[31] ? 15'd0 - dx[30:16] : dx[30:16];",
         ),
         (
-            "dz is rounded down",
-            ": bitlen15(dm1);",
-            ": bitlen15(dsum[14:0]) - 4'd1;",
+            "dz is the power of two at or above the sum",
+            ": bitlen15(dsum[14:0]);",
+            ": bitlen15(dsum[14:0] - 15'd1);",
         ),
         (
-            "dz is not held to 0x8000",
-            "dz   <= dsum[17:15] != 3'd0 ? 4'd15",
-            "dz   <= dsum[17:16] != 2'd0 ? 4'd15",
+            "dz past 0x7FFF is not held to 15",
+            "dz   <= dsum[15] ? 4'd15",
+            "dz   <= dsum[15] ? 4'd0",
         ),
         (
-            "dz of nothing is not held to one",
-            ": dsum == 18'd0 ? 4'd0 :",
-            ":",
+            "a sum of nothing has dz two",
+            "bitlen15(dsum[14:0]);",
+            "bitlen15(dsum[14:0] | 15'd1);",
         ),
         (
             "a 2-cycle pixel's depth is the next one's",
