@@ -66,6 +66,18 @@ reference list construction and marking (the syntax is surfaced as `SLICE_POC`,
 `RPLM`, `DRPM` and `MMCO` tokens for a DPB manager), motion vector
 prediction, and everything after the residual.
 
+## Builds without some tools
+
+*10 December 2026.* `EN_CABAC`, `EN_B`, `EN_8X8`, `EN_WP` and
+`EN_SCALING`, each 1 by default: at 0 the parser has no logic of that
+tool — `h264_cabac` is not instantiated, the tool's states are empty,
+the active sets' flags for it read as 0 — and refuses a slice that
+needs it at activation with `ERROR` 7, the tools in its detail, then
+drops every NAL unit until reset. A set with scaling lists, in a build
+without them, is kept only as far as saying it has some.
+`ip/video/h264_dec/README.md`, "Builds without some tools", has the
+figures and the tests.
+
 ## What is checked, and against what
 
 | check | test | corpus |

@@ -639,6 +639,20 @@ flow then stops sooner. And this is the block alone, in half the die;
 the whole decoder shares the die with four other blocks
 (`ip/video/h264_dec/README.md`, *Timing*).
 
+## Builds without some tools
+
+*10 December 2026.* `EN_8X8`, `EN_SCALING`, `EN_B` and `EN_CABAC`, each
+1 by default: at 0 the 8x8 transform (`h264_itrans8`, Intra_8x8, the
+8x8 edges' rule), the weight table, list 1's vectors in the boundary
+strengths, or the whole-8x8 coefficient blocks of CABAC are not built,
+and their tokens are taken and ignored. Two changes made for the
+Constrained Baseline build's sake shrink every build: `h264_deblock`
+reads P's words through one choice where it had four (424 lookup
+tables), and `h264_tokin` makes its eight chroma QPs through one Table
+8-15 (267). `h264_itrans4`'s column pass made serial gave 138 and a
+level of logic, and was not kept. All of it, and what is left:
+`ip/video/h264_dec/README.md`, "Builds without some tools".
+
 ## What is and is not checked
 
 | claim | how | checked or quoted |

@@ -568,6 +568,19 @@ Every prediction is three cycles later than it was, weighted or not: in
 636. In the whole decoder the weights are 342 lookup tables, not 828:
 that README has the two mappings.
 
+## Builds without some tools
+
+*10 December 2026.* `h264_inter` takes `EN_B` and `EN_WP`, and
+`h264_mvpred` `EN_B`, each 1 by default. Without B slices there is no
+list 1 in either — no second vector bank, two-list task, scratch buffer
+or implicit weights here; no direct prediction, colZeroFlag memory or
+co-located vectors (40 `RAMB36E1`) in `h264_mvpred` — and without
+explicit weights no `PWT` is kept. With both 0 the weights' four stages
+are not built and the prediction buffer is written from stage 6, four
+cycles sooner. Both rely on `h264_parse`, built the same way, refusing
+what they would need: `ip/video/h264_dec/README.md`, "Builds without
+some tools".
+
 ## What is checked
 
 All in `tests/ip_h264_inter.rs`, on the compiled simulator. "Bit-exact"
