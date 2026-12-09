@@ -397,14 +397,14 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "branch funct3 010 and 011 are legal",
         file: "rv32i_serial.v",
-        find: "| (is_br & (f3[2:1] != 2'b01))",
-        replace: "| is_br",
+        find: "| (d_is_br & (d_f3[2:1] != 2'b01))",
+        replace: "| d_is_br",
     },
     Fault {
         name: "CSRRS and CSRRC with x0 write",
         file: "rv32i_serial.v",
-        find: "wire csr_wr     = (f3[1:0] == 2'b01) | (rs1 != 5'd0);",
-        replace: "wire csr_wr     = 1'b1;",
+        find: "wire d_csr_wr     = (d_f3[1:0] == 2'b01) | (d_rs1 != 5'd0);",
+        replace: "wire d_csr_wr     = 1'b1;",
     },
     Fault {
         name: "JALR keeps bit 0 of its target",
