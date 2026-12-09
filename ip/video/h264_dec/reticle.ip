@@ -38,6 +38,11 @@ param TH int 23 1..64
 param NSLOT int 16 3..16
 param REORDER int 16 0..16
 param EOS_WAIT int 4096 64..65535
+param EN_CABAC int 1 0..1
+param EN_B int 1 0..1
+param EN_8X8 int 1 0..1
+param EN_WP int 1 0..1
+param EN_SCALING int 1 0..1
 
 port clk in
 port rst_n in
@@ -64,3 +69,6 @@ port disp_poc out 32
 port rel_valid in
 port rel_frame in 4
 port status out 8
+port pic_w_mbs out 12
+port pic_h_mbs out 12
+port pic_crop out 24

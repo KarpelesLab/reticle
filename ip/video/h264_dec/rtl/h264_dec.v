@@ -101,7 +101,16 @@ module h264_dec #(
     input  wire        rel_valid,
     input  wire [3:0]  rel_frame,
 
-    output wire [7:0]  status
+    output wire [7:0]  status,
+
+    // The active picture's size, as the parser last sent it: SPS_DIMS
+    // (PicWidthInMbs, FrameHeightInMbs) and SPS_CROP ({left, right, top,
+    // bottom}, six bits each, in crop units), both emitted when a slice
+    // activates the SPS, so these are the picture being decoded's, not
+    // merely the last SPS seen. Zero until the first.
+    output reg  [11:0] pic_w_mbs,
+    output reg  [11:0] pic_h_mbs,
+    output reg  [23:0] pic_crop
 );
     // -----------------------------------------------------------------
     // bytes -> tokens -> tokens with vectors
@@ -135,6 +144,17 @@ module h264_dec #(
     // Two tokens of queue behind the parser: what it consumes each cycle
     // depends on whether its output slot is free, and that is a
     // flip-flop of this queue and not `h264_mvpred`'s state.
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            pic_w_mbs <= 12'd0;
+            pic_h_mbs <= 12'd0;
+            pic_crop  <= 24'd0;
+        end else if (p_valid && p_ready) begin
+            if (p_tok[31:24] == 8'h01) {pic_w_mbs, pic_h_mbs} <= p_tok[23:0];
+            if (p_tok[31:24] == 8'h09) pic_crop <= p_tok[23:0];
+        end
+    end
+
     h264_tok_slice parse_out (
         .clk(clk), .rst_n(rst_n),
         .in_tok(p_tok), .in_valid(p_valid), .in_ready(p_ready),

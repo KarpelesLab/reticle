@@ -96,7 +96,8 @@ bytes ─► h264_parse ─► h264_mvpred ─► h264_dpb ─┬─► h264_rec
 | `cmd_*`, `wr_*`, `rd_*` | two `sdram_burst` client ports, packed as the controller packs them (port *p* is bits `[p*W +: W]`): port 0 is `h264_recon`'s and only writes, port 1 `h264_inter`'s and only reads |
 | `disp_valid`, `disp_ready`, `disp_frame[3:0]`, `disp_poc[31:0]` | the next picture to show |
 | `rel_valid`, `rel_frame[3:0]` | the display gives a slot back |
-| `status[7:0]` | `h264_dpb`'s, sticky |
+| `status[7:0]` | `h264_dpb`'s, sticky; `[5]` a slice refused for a tool this build left out (*Builds without some tools*) |
+| `pic_w_mbs[11:0]`, `pic_h_mbs[11:0]`, `pic_crop[23:0]` | the active picture's size in macroblocks and its cropping (`{left, right, top, bottom}`, six bits each, in crop units), latched from the parser's `SPS_DIMS` and `SPS_CROP` tokens, which it sends when a slice activates the SPS; zero until then (10 December 2026, for `h264_accel`). The end-to-end tests compare them with the tokens at every picture displayed |
 
 | parameter | |
 |---|---|
@@ -105,6 +106,7 @@ bytes ─► h264_parse ─► h264_mvpred ─► h264_dpb ─┬─► h264_rec
 | `NSLOT` | frame slots, 3 to 16 |
 | `REORDER` | what the VUI's max_num_reorder_frames would say; 16 is "not known" |
 | `EOS_WAIT` | quiet cycles after the byte marked `in_last` before the pictures still waiting are output |
+| `EN_CABAC`, `EN_B`, `EN_8X8`, `EN_WP`, `EN_SCALING` | the tools a build may leave out, each 1 by default: *Builds without some tools* |
 
 ### For a display
 

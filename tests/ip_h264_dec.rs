@@ -421,6 +421,10 @@ struct Pins {
     rel_valid: NetHandle,
     rel_frame: NetHandle,
     status: NetHandle,
+    // The picture's size as `h264_dec` reports it.
+    pic_w_mbs: NetHandle,
+    pic_h_mbs: NetHandle,
+    pic_crop: NetHandle,
     // Inside: the parser's tokens, for the picture's size and cropping.
     p_tok: NetHandle,
     p_valid: NetHandle,
@@ -453,6 +457,9 @@ impl Pins {
             rel_valid: net(sim, "rel_valid"),
             rel_frame: net(sim, "rel_frame"),
             status: net(sim, "status"),
+            pic_w_mbs: net(sim, "pic_w_mbs"),
+            pic_h_mbs: net(sim, "pic_h_mbs"),
+            pic_crop: net(sim, "pic_crop"),
             p_tok: net(sim, "p_tok"),
             p_valid: net(sim, "p_valid"),
             p_ready: net(sim, "p_ready"),
@@ -659,6 +666,22 @@ fn decode(design: &Design, stream: &[u8], expect: usize, drive: Drive) -> Result
             }
         }
         if dr && get(&mut sim, p.disp_valid) != 0 {
+            // The size ports say what the parser's tokens said.
+            let ports = (
+                get(&mut sim, p.pic_w_mbs),
+                get(&mut sim, p.pic_h_mbs),
+                get(&mut sim, p.pic_crop),
+            );
+            let tokens = (
+                u64::from(dims.0),
+                u64::from(dims.1),
+                u64::from((crop[0] << 18) | (crop[1] << 12) | (crop[2] << 6) | crop[3]),
+            );
+            if ports != tokens {
+                return Err(format!(
+                    "cycle {now}: pic_w_mbs, pic_h_mbs, pic_crop {ports:?}, the tokens {tokens:?}"
+                ));
+            }
             let slot = u32::try_from(get(&mut sim, p.disp_frame)).expect("4 bits");
             let poc = u32::try_from(get(&mut sim, p.disp_poc)).expect("32 bits");
             let frame = read_frame(&mem, drive.layout, slot, dims, crop)
