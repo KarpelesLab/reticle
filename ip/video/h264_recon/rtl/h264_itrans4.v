@@ -24,11 +24,27 @@
 //
 // Timing
 //   `in_valid` may be high every cycle: a block's last coefficient
-//   arrives, the column pass runs on the next edge, and its four rows
-//   leave over the four cycles after that while the next block's rows
-//   are already coming in. `tag` travels with the block. `had` is
-//   sampled with the block's first coefficient and must not change
-//   until its last.
+//   arrives, and its four rows leave over the four cycles after the
+//   next edge while the next block's rows are already coming in. `tag`
+//   travels with the block. `had` is sampled with the block's first
+//   coefficient and must not change until its last.
+//
+//   A Hadamard block's rows leave slower: each is held four cycles,
+//   `out_col` counting 0..3 under it, so that the caller can take one
+//   value a cycle through one multiplier. Nothing may enter for the
+//   sixteen cycles a Hadamard block takes to leave (h264_residual waits
+//   for it anyway).
+//
+// The column pass works out one row of results a cycle, the row being
+// sent next, straight from the row pass's four registers: output row k
+// of column j is a +- b with a = x0 +- x2 and b = x1 +- x3 (one of them
+// halved, 8-340 / 8-341), the signs and the halving chosen by k. The
+// next block's first row lands in `rows0` on the edge the last of these
+// rows is registered, so the registers hold for exactly as long as they
+// are read. (Until 10 December 2026 four whole butterflies worked out
+// all sixteen results on one edge into four more 80-bit registers, and
+// a four-way choice sent them: the same sums, regrouped, twice the
+// adders and 320 flip-flops more.)
 module h264_itrans4 (
     input  wire               clk,
     input  wire               rst_n,
@@ -38,6 +54,8 @@ module h264_itrans4 (
     input  wire        [5:0]  in_tag,
     output reg                out_valid,
     output reg         [1:0]  out_row,
+    // With `out_had`, which value of the row is the one being taken now.
+    output reg         [1:0]  out_col,
     output reg         [5:0]  out_tag,
     output reg                out_had,
     // Row `out_row`, column j in bits [20*j +: 20]. With `had` low only
@@ -72,28 +90,36 @@ module h264_itrans4 (
     wire        [79:0] row_out = butterfly({{4{g0[15]}}, g0}, {{4{g1[15]}}, g1},
                                            {{4{g2[15]}}, g2}, din, blk_had);
 
-    // The column pass, all four columns at once, once a block.
+    // The column pass, one output row a cycle: row `ck` of each column.
     reg               col_go;
     reg        [5:0]  col_tag;
     reg               col_had;
-    wire       [79:0] c0 = butterfly(rows0[19:0],  rows1[19:0],  rows2[19:0],  rows3[19:0],  col_had);
-    wire       [79:0] c1 = butterfly(rows0[39:20], rows1[39:20], rows2[39:20], rows3[39:20], col_had);
-    wire       [79:0] c2 = butterfly(rows0[59:40], rows1[59:40], rows2[59:40], rows3[59:40], col_had);
-    wire       [79:0] c3 = butterfly(rows0[79:60], rows1[79:60], rows2[79:60], rows3[79:60], col_had);
+    wire       [1:0]  ck   = col_go ? 2'd0 : out_row + 2'd1;
+    wire              k03  = (ck == 2'd0) || (ck == 2'd3);
+    wire              hd   = col_go ? col_had : out_had;
+    function [19:0] colrow;
+        input signed [19:0] x0, x1, x2, x3;
+        input        [1:0]  k;
+        input               k03, h;
+        reg signed [19:0] a, p, q, b;
+        begin
+            a = (k == 2'd1 || k == 2'd2) ? (x0 - x2) : (x0 + x2);   // e1 : e0
+            p = (k03 || h) ? x1 : (x1 >>> 1);
+            q = (k03 && !h) ? (x3 >>> 1) : x3;
+            b = k03 ? (p + q) : (p - q);                            // e3 : e2
+            colrow = k[1] ? (a - b) : (a + b);                      // 8-342 .. 8-345
+        end
+    endfunction
+    wire       [79:0] crow = {colrow(rows0[79:60], rows1[79:60], rows2[79:60], rows3[79:60], ck, k03, hd),
+                              colrow(rows0[59:40], rows1[59:40], rows2[59:40], rows3[59:40], ck, k03, hd),
+                              colrow(rows0[39:20], rows1[39:20], rows2[39:20], rows3[39:20], ck, k03, hd),
+                              colrow(rows0[19:0],  rows1[19:0],  rows2[19:0],  rows3[19:0],  ck, k03, hd)};
 
-    // h[i][j] for the block being sent: column pass output i of column j.
-    reg        [79:0] hrow0, hrow1, hrow2, hrow3;
-
-    // The four results of the row being sent.
+    // The row being sent.
     reg        [79:0] sel;
-    always @* begin
-        case (out_row)
-            2'd0:    sel = hrow0;
-            2'd1:    sel = hrow1;
-            2'd2:    sel = hrow2;
-            default: sel = hrow3;
-        endcase
-    end
+    // The next row goes in: at a block's column pass, and after each row
+    // but the last -- a Hadamard row after its fourth value.
+    wire next_row = out_valid && (out_row != 2'd3) && (!out_had || out_col == 2'd3);
 
     // 8-354 on each, or the Hadamard result as it stands.
     function [19:0] finish;
@@ -116,8 +142,8 @@ module h264_itrans4 (
             blk_had <= 1'b0; blk_tag <= 6'd0;
             rows0 <= 80'd0; rows1 <= 80'd0; rows2 <= 80'd0; rows3 <= 80'd0;
             col_go <= 1'b0; col_tag <= 6'd0; col_had <= 1'b0;
-            hrow0 <= 80'd0; hrow1 <= 80'd0; hrow2 <= 80'd0; hrow3 <= 80'd0;
-            out_valid <= 1'b0; out_row <= 2'd0; out_tag <= 6'd0; out_had <= 1'b0;
+            sel <= 80'd0;
+            out_valid <= 1'b0; out_row <= 2'd0; out_col <= 2'd0; out_tag <= 6'd0; out_had <= 1'b0;
         end else begin
             col_go <= 1'b0;
             if (in_valid) begin
@@ -147,19 +173,18 @@ module h264_itrans4 (
                 in_col <= in_col + 2'd1;
             end
 
-            // Column pass: column j's outputs are h[0..3][j].
+            // Column pass: output row ck of every column.
+            if (col_go || next_row) sel <= crow;
             if (col_go) begin
-                hrow0 <= {c3[19:0],  c2[19:0],  c1[19:0],  c0[19:0]};
-                hrow1 <= {c3[39:20], c2[39:20], c1[39:20], c0[39:20]};
-                hrow2 <= {c3[59:40], c2[59:40], c1[59:40], c0[59:40]};
-                hrow3 <= {c3[79:60], c2[79:60], c1[79:60], c0[79:60]};
                 out_valid <= 1'b1;
                 out_row   <= 2'd0;
+                out_col   <= 2'd0;
                 out_tag   <= col_tag;
                 out_had   <= col_had;
             end else if (out_valid) begin
-                if (out_row == 2'd3) out_valid <= 1'b0;
-                out_row <= out_row + 2'd1;
+                if (out_had) out_col <= out_col + 2'd1;
+                if (next_row) out_row <= out_row + 2'd1;
+                else if (!out_had || out_col == 2'd3) out_valid <= 1'b0;
             end
         end
     end
