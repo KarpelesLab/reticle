@@ -819,3 +819,281 @@ def write_corpus(directory):
             handle.write(text)
         with open(os.path.join(directory, name + ".trace"), "w", newline="\n") as handle:
             handle.write(trace)
+
+
+# ---------------------------------------------------------------------------
+# Programs for `ip/cpu/rv32i_serial`: RV32I in machine mode, the model's
+# configuration "" (`tests/ip_rv32i_serial.rs`).
+#
+# That core is smaller than the model's smallest hart, so these programs
+# keep to what both have. Left out, and why:
+#
+#   - the counters (`cycle`, `instret`, `mcycle`, `minstret`), `mvendorid`,
+#     `marchid`, `mimpid`, `mconfigptr`, `mstatush`, `mcountinhibit` and
+#     the `mhpm*` registers: the model's hart has them and `rv32i_serial`
+#     does not, so an access is legal in one and illegal in the other;
+#   - vectored `mtvec`: `rv32i_serial` has the direct mode only, so
+#     `mtvec` is only ever written with a multiple of four;
+#   - FENCE.I and WFI: neither is part of RV32I with Zicsr, and the
+#     serial core has no `sleep` port for the bench to wake it by;
+#   - a random write of a value outside the model's WARL mask to `mcause`,
+#     whose exception code is WLRL: a hart keeping fewer bits is right too.
+#
+# Everything here is additive: the rv32imac corpus above does not change
+# by a byte, which `tests/ip_rv32imac.rs` checks.
+# ---------------------------------------------------------------------------
+
+MHARTID = 0xF14
+
+# name, kind, seed, items. Every one is configuration "" (RV32I, M only).
+CORPUS_RV32I = [
+    ("i_mix_1", "i_mix", 101, 150),
+    ("i_mix_2", "i_mix", 102, 150),
+    ("i_mix_3", "i_mix", 103, 150),
+    ("i_priv_1", "i_priv", 104, 120),
+    ("i_priv_2", "i_priv", 105, 120),
+    ("i_flow", "i_flow", 106, 130),
+    ("i_mem", "i_mem", 107, 130),
+    # Interrupted at random by the bench, as rv32imac's async programs.
+    ("i_async_1", "i_async", 108, 150),
+    ("i_async_2", "i_async", 109, 120),
+    # No CSR, no trap, no handler: for the core built with CSR = 0.
+    ("i_nocsr_1", "i_nocsr", 110, 150),
+    ("i_nocsr_2", "i_nocsr", 111, 150),
+]
+
+WEIGHTS_RV32I = {
+    "i_mix": dict(alu=30, mem=16, branch=8, loop=3, jump=6, csr=8, illegal=4, env=2, irq=4,
+                  fence=1, far=2),
+    "i_priv": dict(alu=10, mem=4, branch=2, loop=1, jump=2, csr=20, illegal=8, env=6, irq=12,
+                   fence=1, far=1),
+    "i_flow": dict(alu=14, mem=6, branch=22, loop=8, jump=22, csr=1, illegal=2, env=1, irq=4,
+                   fence=2, far=7),
+    "i_mem": dict(alu=12, mem=40, branch=6, loop=4, jump=3, csr=1, illegal=1, env=1, irq=3,
+                  fence=1, far=1),
+    "i_async": dict(alu=30, mem=18, branch=10, loop=5, jump=10, fence=1, far=3),
+    "i_nocsr": dict(alu=30, mem=18, branch=10, loop=5, jump=10, fence=1, far=3),
+}
+
+
+class GenRV32I(Gen):
+    """`Gen` held to RV32I, machine mode, and the CSRs `rv32i_serial` has."""
+
+    # Registers both harts have that a program may write as it likes.
+    CSRS_RW = [MSTATUS, MSTATUS, MSTATUS, MISA, MIE, MIE, MEPC, MTVAL, MIP, MCAUSE]
+    # Registers neither has: every access is an illegal instruction.
+    CSRS_ABSENT = [0x302, 0x303, 0x306, 0x180, 0x3A0, 0x3B0, 0x7A0, 0x7B0, 0x100, 0x105,
+                   0x141, 0x000, 0xFFF]
+
+    # Reserved encodings in the major opcodes RV32I has, and opcodes it
+    # does not have. Each is an illegal instruction for any RV32I.
+    ILLEGAL_I = [0xFFFF_FFFF, 0x0000_007F, 0x0000_2063, 0x0000_3063, 0x0000_3003,
+                 0x0000_6003, 0x0000_3023, 0x0000_4023, 0x0400_0033, 0x4000_1033,
+                 0x4000_7033, 0x0200_1013, 0x8000_5013, 0x4000_1013, 0x0000_1067,
+                 0x0000_302F, 0x3800_202F, 0x0000_000B, 0x0000_0057, 0x0000_0007,
+                 0x0000_0027, 0x0000_0053, 0x0000_001B, 0x0000_003B]
+    # SYSTEM encodings that are not ECALL, EBREAK, MRET or a CSR access,
+    # which only a decoder that looks at every field rejects: SRET, DRET,
+    # URET, the funct3 hole, ECALL and EBREAK with a register field set,
+    # and MRET with rs2 or rd set. In the `i_priv` programs only.
+    ILLEGAL_SYSTEM = [0x1020_0073, 0x7B20_0073, 0x0020_0073, 0x0000_4073,
+                      0x0010_0073 | 1 << 7, 0x0000_0073 | 1 << 15, 0x3020_0073 | 1 << 20,
+                      0x3020_0073 | 1 << 7]
+    # Opcodes a random word is given: the computational ones, whose
+    # random fields are mostly legal, and ones RV32I does not have.
+    RANDOM_OPCODES = [0x13, 0x13, 0x33, 0x33, 0x37, 0x17, 0x0B, 0x2B, 0x5B, 0x7B, 0x07,
+                      0x27, 0x43, 0x47, 0x4B, 0x4F, 0x53, 0x57, 0x2F, 0x77, 0x1B, 0x3B]
+
+    def __init__(self, kind, seed):
+        self.rng = random.Random("rv32i/%s/%d" % (kind, seed))
+        self.cfg = model.Config("")
+        self.kind = kind
+        self.weights = WEIGHTS_RV32I[kind]
+        self.asm = Asm()
+        self.free = list(FREE)
+        self.user = False
+        self.depth = 0
+        # Nothing that traps: the async programs are interrupted at random
+        # and must compute the same, and a nocsr core has no handler.
+        self.quiet = kind in ("i_async", "i_nocsr")
+
+    def prologue(self):
+        a = self.asm
+        a.jal(0, "start")
+        if self.kind == "i_nocsr":
+            a.label("start")
+        else:
+            while a.pc < 0x40:
+                a.emit32(0x0000_0013)
+            # The handler, at 0x40: step over an exception, clear the
+            # lines on an interrupt. `mtvec` is direct.
+            a.label("handler")
+            a.csr("csrrw", 5, MSCRATCH, 5)
+            a.store("sw", 6, 5, 0)
+            a.store("sw", 7, 5, 4)
+            a.csr("csrrs", 6, MCAUSE, 0)
+            a.branch("blt", 6, 0, "handler_irq")
+            a.csr("csrrs", 7, MEPC, 0)
+            a.opi("addi", 7, 7, 4)
+            a.csr("csrrw", 0, MEPC, 7)
+            a.jal(0, "handler_out")
+            a.label("handler_irq")
+            a.lui(7, model.DEV_BASE >> 12)
+            a.store("sw", 0, 7, 8)
+            a.label("handler_out")
+            a.load("lw", 6, 5, 0)
+            a.load("lw", 7, 5, 4)
+            a.csr("csrrw", 5, MSCRATCH, 5)
+            a.emit32(0x3020_0073)
+            a.label("start")
+            a.li(TP, SAVE)
+            a.csr("csrrw", 0, MSCRATCH, TP)
+            a.la(TP, "handler")
+            a.csr("csrrw", 0, MTVEC, TP)
+        a.li(GP, DATA)
+        a.li(S0, DATA_S0)
+        a.li(SP, DATA_SP)
+        for r in FREE:
+            a.li(r, self.value())
+        if self.kind == "i_async":
+            a.li(TP, 0x888)
+            a.csr("csrrw", 0, MIE, TP)
+            a.csr("csrrsi", 0, MSTATUS, 8)
+
+    def item(self, simple=False):
+        w = dict(self.weights)
+        if simple or self.depth > 1:
+            for key in ("loop", "irq", "jump", "far"):
+                w[key] = 0
+        names = sorted(n for n in w if w[n])
+        pick = self.rng.choices(names, [w[n] for n in names])[0]
+        getattr(self, "i_" + pick)()
+
+    def i_jump(self):
+        a, rng = self.asm, self.rng
+        if not self.quiet and rng.random() < 0.1:
+            # A branch to a target that is not a multiple of four: the
+            # misaligned-fetch exception if it is taken, nothing if not.
+            target = a.new_label()
+            name, rs1, rs2 = rng.choice(list(F3_BRANCH)), self.src(), self.src()
+            a.emit32(lambda pc, labels: enc_b(F3_BRANCH[name], rs1, rs2, labels[target] - pc + 2))
+            self.body(rng.randint(0, 2))
+            a.label(target)
+            return
+        Gen.i_jump(self)
+
+    def i_csr(self):
+        a, rng = self.asm, self.rng
+        r = rng.random()
+        if r < 0.12:         # read-only uses of the registers the bench owns
+            a.csr("csrrs", self.rd(), rng.choice([MTVEC, MSCRATCH]), 0)
+            return
+        r = rng.random()
+        if r < 0.7:
+            addr = rng.choice(self.CSRS_RW)
+        elif r < 0.9:
+            addr = rng.choice(self.CSRS_ABSENT)
+        else:
+            addr = MHARTID   # read only: a write is illegal
+        name = rng.choice(list(F3_CSR))
+        if addr == MCAUSE:
+            # Only values the model keeps whole (see the top of this part).
+            if name.endswith("i"):
+                src = rng.randint(0, 15)
+            else:
+                src = TP
+                a.li(TP, rng.choice([0, 1 << 31]) | rng.randint(0, 15))
+        else:
+            src = rng.randint(0, 31) if name.endswith("i") else self.src()
+        a.csr(name, self.rd(), addr, src)
+
+    def i_illegal(self):
+        a, rng = self.asm, self.rng
+        r = rng.random()
+        if self.kind == "i_priv" and r < 0.3:
+            a.emit32(rng.choice(self.ILLEGAL_SYSTEM))
+        elif r < 0.7:
+            a.emit32(rng.choice(self.ILLEGAL_I))
+        elif r < 0.85:
+            # Legal with M, illegal here.
+            a.op(rng.choice(["mul", "div", "remu", "mulhu"]), self.rd(), self.src(), self.src())
+        else:
+            word = rng.getrandbits(25) << 7 | rng.choice(self.RANDOM_OPCODES)
+            # The destination is one the program may lose.
+            a.emit32(word & ~(0x1F << 7) | self.reg() << 7)
+
+    def i_fence(self):
+        self.asm.emit32(self.rng.choice([0x0000_000F, 0x0FF0_000F, 0x0330_000F, 0x8330_000F]))
+
+
+def build_rv32i(kind, seed, size):
+    """`build` for `GenRV32I`."""
+    gen = GenRV32I(kind, seed)
+    gen.prologue()
+    for _ in range(size):
+        gen.item()
+    gen.epilogue()
+    halves = gen.asm.image()
+    if gen.asm.pc > DATA:
+        raise model.ModelError("the program runs into its data")
+    words = {}
+    for addr, half in halves.items():
+        words[addr >> 2] = words.get(addr >> 2, 0) | half << (8 * (addr & 2))
+    data = random.Random("rv32i-data/%d" % seed)
+    for i in range(DATA_WORDS):
+        words[DATA // 4 + i] = data.getrandbits(32)
+    return words
+
+
+def program_text_rv32i(kind, seed, size):
+    words = build_rv32i(kind, seed, size)
+    lines = ["// A program for rv32i_serial, made by tools/rv32imac_gen.py; do not edit.",
+             "// kind=%s seed=%d config=- size=%d" % (kind, seed, size)]
+    expect = 0
+    for index in sorted(words):
+        if index != expect:
+            lines.append("@%x" % index)
+        lines.append("%08x" % words[index])
+        expect = index + 1
+    return "\n".join(lines) + "\n"
+
+
+def write_corpus_rv32i(directory):
+    import os
+    os.makedirs(directory, exist_ok=True)
+    for name, kind, seed, size in CORPUS_RV32I:
+        text = program_text_rv32i(kind, seed, size)
+        trace = trace_text(text, "")
+        with open(os.path.join(directory, name + ".hex"), "w", newline="\n") as handle:
+            handle.write(text)
+        with open(os.path.join(directory, name + ".trace"), "w", newline="\n") as handle:
+            handle.write(trace)
+
+
+def main(argv):
+    """The RV32I programs' own commands; rv32imac's are the model's.
+
+        rv32imac_gen.py rv32i-corpus DIR
+        rv32imac_gen.py rv32i-gen --seed N --kind KIND [--size N] -o PROG.hex
+    """
+    import argparse
+    parser = argparse.ArgumentParser(description="programs for rv32i_serial")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("rv32i-corpus")
+    p.add_argument("dir")
+    p = sub.add_parser("rv32i-gen")
+    p.add_argument("--seed", type=int, required=True)
+    p.add_argument("--kind", default="i_mix", choices=sorted(WEIGHTS_RV32I))
+    p.add_argument("--size", type=int, default=400)
+    p.add_argument("-o", "--output", required=True)
+    args = parser.parse_args(argv)
+    if args.cmd == "rv32i-corpus":
+        write_corpus_rv32i(args.dir)
+    else:
+        with open(args.output, "w", newline="\n") as handle:
+            handle.write(program_text_rv32i(args.kind, args.seed, args.size))
+
+
+if __name__ == "__main__":
+    import sys
+    main(sys.argv[1:])
