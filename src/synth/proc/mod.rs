@@ -585,9 +585,13 @@ impl Ctx<'_> {
                 En::Cond(e) => Some(e),
             };
             // Registered read: `q <= mem[a]` with nothing else reading the
-            // port becomes a clocked read port driving `q`.
+            // port becomes a clocked read port driving `q`. A signed `q`
+            // reaches here as `q <= resize(mem[a], sN)`, a width-preserving
+            // cast that only reinterprets the bits, which is seen through:
+            // the block's own read drives the signed net directly, its bits
+            // being the same (`registered_read_net`).
             if plan.reset.is_none()
-                && let ExprKind::Net(data) = self.m.expr(plan.d).kind
+                && let Some(data) = registered_read_net(self.m, plan.d)
                 && let Some(cell) = rd_ports.get(&data)
                 && uses.get(&data).copied().unwrap_or(0) == 1
             {
@@ -793,6 +797,31 @@ fn set_mem_init(mem: &mut Memory, addr: u64, data: Const) {
         init.push(Const::x(width));
     }
     init[idx] = data;
+}
+
+/// The net a register's `d` loads from directly, seen through a
+/// width-preserving signedness cast.
+///
+/// `q <= mem[a]` lowers to `d = %rd`, the read port's data net. A *signed*
+/// `q` lowers to `d = resize(%rd, sN)` where `N` is the port's own width:
+/// the resize changes only how the bits are read, not the bits, because the
+/// stored data is the same bits and signedness is only how the reader
+/// interprets them. Both are the read port driving the register's net, so
+/// both may become a clocked read. A resize that truncates or sign-extends
+/// is a real operation on the bits and is left to the flip-flop, which is
+/// why only an equal-width cast is seen through.
+fn registered_read_net(m: &Module, d: ExprId) -> Option<NetId> {
+    match m.expr(d).kind {
+        ExprKind::Net(net) => Some(net),
+        ExprKind::Resize { expr, width, .. } => {
+            let operand = m.expr(expr);
+            match operand.kind {
+                ExprKind::Net(net) if operand.width() == Some(width) => Some(net),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// How many times each net is referenced from the expression DAG rooted at
