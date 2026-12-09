@@ -1,0 +1,997 @@
+// gpu2d_engine — the GPU's command processor and blitter.
+//
+// What it does
+//   Fetches commands from a ring in memory (`cmd_base`, `cmd_size`,
+//   between its own `cmd_head` and the program's `cmd_tail`), one
+//   doubleword a request, and carries each out before fetching the next.
+//   README.md, "Commands", is the specification of every command and
+//   every bit of one; "The arithmetic" defines the scaling exactly. In
+//   brief: SET_DST and SET_SRC describe surfaces {base, stride, width,
+//   height}; FILL writes one colour into a rectangle; COPY copies a
+//   rectangle, as if the whole source were read before anything is
+//   written, optionally leaving the destination alone where the source
+//   is a key colour; SCALE resamples a rectangle into another of any
+//   size, nearest or bilinear; FLIP hands the display a new base, at its
+//   next vertical blanking, and may wait for it; WAIT_VSYNC waits for
+//   one; FENCE records a number and raises an interrupt once every write
+//   before it has been answered.
+//
+//   One datapath does the three drawing commands. A destination line is
+//   a "run" of pixels through a five-stage pipeline: a generator steps a
+//   16.16 source position, two row buffers in block RAM give the four
+//   neighbours of that position in one clock (each row buffer is two
+//   banks, even and odd pixels, so that a pixel and its right-hand
+//   neighbour are always in different banks), a horizontal and a
+//   vertical weighting stage interpolate, and a packer gathers pixels
+//   into doublewords with a byte lane enable for each. FILL replaces the
+//   four neighbours with its colour; COPY is the nearest-neighbour
+//   resampling with a step of exactly one; SCALE is either.
+//
+//   COPY reads a source line, or a segment of LB_PIX - 4 pixels of one,
+//   into a row buffer whole before writing any of it, and goes through
+//   the rectangle backwards — last line first, last segment first —
+//   when the destination's first pixel is at a higher address than the
+//   source's. Between them those make an overlapping copy right in all
+//   directions for two rectangles of one surface (README.md, "COPY").
+//
+//   SCALE keeps two source rows, tagged with their row number, in the
+//   two row buffers by the row's parity, so that consecutive destination
+//   rows that need the same source rows read them once.
+//
+// What it does not do
+//   One request at a time on its port, as the port is. A source row of
+//   a SCALE must fit a row buffer: at most LB_PIX - 3 pixels, else the
+//   command fails. No YUV yet (README.md, "Plugging in the decoders").
+module gpu2d_engine #(
+    parameter AW     = 32,
+    // Pixels a row buffer holds: a power of two, 64 to 4096.
+    parameter LB_PIX = 2048
+) (
+    input  wire          clk,
+    input  wire          rst_n,
+
+    // One cycle: reset the engine, once no request of its is out.
+    // `rst_done` is high in the clock whose edge makes the reset, so
+    // that the ring's tail can be cleared on the same edge as its head.
+    input  wire          srst,
+    output reg           rst_busy,
+    output wire          rst_done,
+
+    // May fetch commands.
+    input  wire          run,
+    input  wire [AW-1:3] cmd_base,
+    input  wire [15:3]   cmd_size,
+    input  wire [15:3]   cmd_tail,
+    output reg  [15:3]   cmd_head,
+
+    output wire          busy,
+    output reg           halted,
+    output wire          waiting,
+    output reg  [1:0]    err_code,
+    output reg  [15:3]   err_at,
+    output reg  [31:0]   fence,
+    output reg           fence_hit,
+    output reg           err_hit,
+
+    // To and from the display.
+    output reg           flip_req,
+    output reg  [AW-1:1] flip_base,
+    input  wire          vsync,
+    input  wire          taken,
+
+    // The arbiter's client port.
+    output wire          e_req,
+    output wire          e_we,
+    output wire [AW-1:3] e_addr,
+    output wire [63:0]   e_wdata,
+    output wire [7:0]    e_be,
+    input  wire          e_ready,
+    input  wire [63:0]   e_rdata
+);
+    localparam LBA = $clog2(LB_PIX);   // a pixel's place in a row buffer
+    localparam LBW = LBA - 2;          // a word's place in one bank
+    localparam [17:0] SEGN  = LB_PIX - 4;
+    localparam [15:0] SWMAX = LB_PIX - 3;
+
+    // ---- opcodes (README.md, "Commands") ----
+    localparam [7:0] OP_NOP    = 8'h00;
+    localparam [7:0] OP_DST    = 8'h01;
+    localparam [7:0] OP_SRC    = 8'h02;
+    localparam [7:0] OP_FILL   = 8'h03;
+    localparam [7:0] OP_COPY   = 8'h04;
+    localparam [7:0] OP_SCALE  = 8'h05;
+    localparam [7:0] OP_FLIP   = 8'h06;
+    localparam [7:0] OP_VSYNC  = 8'h07;
+    localparam [7:0] OP_FENCE  = 8'h08;
+
+    // ---- error codes ----
+    localparam [1:0] E_OPCODE  = 2'd1;
+    localparam [1:0] E_WIDE    = 2'd2;
+    localparam [1:0] E_OUTSIDE = 2'd3;
+
+    // ---- states ----
+    localparam [5:0] S_IDLE  = 6'd0,  S_FETCH = 6'd1,  S_EXEC  = 6'd2,
+                     S_ERR   = 6'd3,  S_WFLIP = 6'd4,  S_WVS   = 6'd5,
+                     S_C1    = 6'd6,  S_C2    = 6'd7,  S_C3    = 6'd8,
+                     S_C4    = 6'd9,  S_D1    = 6'd10, S_D2    = 6'd11,
+                     S_D3    = 6'd12, S_ROW   = 6'd13, S_RA    = 6'd14,
+                     S_RB    = 6'd15, S_SEG   = 6'd16, S_GO    = 6'd17,
+                     S_NEXT  = 6'd18, S_LDSET = 6'd19, S_LOAD  = 6'd20,
+                     S_RUN   = 6'd21, S_K1    = 6'd22, S_DIVX  = 6'd23,
+                     S_DIVY  = 6'd24, S_K4    = 6'd25, S_K5    = 6'd26,
+                     S_K6    = 6'd27, S_T1    = 6'd28, S_T2    = 6'd29,
+                     S_T3    = 6'd30, S_T3B   = 6'd31, S_T4    = 6'd32,
+                     S_T4B   = 6'd33, S_T5    = 6'd34, S_T6    = 6'd35,
+                     S_TN    = 6'd36, S_W3    = 6'd37, S_W4    = 6'd38,
+                     S_W5    = 6'd39;
+
+    reg  [5:0]  state;
+    reg  [5:0]  ret;        // where LOAD and RUN return to
+
+    // ---- the command ----
+    reg  [63:0] w0, w1, w2;
+    reg  [1:0]  fk;         // words of it fetched
+    reg  [15:3] cmd_at;     // where it began
+    wire [7:0]  op = w0[7:0];
+
+    // ---- surfaces ----
+    reg  [AW-1:0] d_base, s_base;
+    reg  [15:0]   d_stride, s_stride;
+    reg  [15:0]   d_w, d_h, s_w, s_h;
+
+    // ---- the drawing command in hand ----
+    reg           m_fill;       // FILL (else COPY or SCALE)
+    reg           m_copy;       // COPY
+    reg           m_bil;        // bilinear
+    reg           m_key;        // key enabled
+    reg  [15:0]   m_colour;     // FILL's colour, or the key
+    // A rectangle, signed: the destination's and the source's corner,
+    // the width and height (COPY / FILL), as they are clipped.
+    reg  signed [17:0] cx, cy, cw, ch, qx, qy;
+    reg  signed [17:0] lw_s, lh_s;
+    reg  signed [17:0] ox, oy;
+    reg           rev;          // COPY backwards
+    reg  [15:0]   ro;           // the line of the rectangle in hand
+    reg  [15:0]   rows;         // lines left
+    reg  [AW-1:0] drow, srow;   // their first pixel's byte address
+    reg  [17:0]   seg_s, seg_n; // the segment of the line in hand
+    // SCALE.
+    reg  [15:0]   sw, sh;       // the source rectangle's size
+    reg  [29:0]   step_x, step_y;
+    reg  [15:0]   i0, i1, j0, j1, jj;
+    reg  [31:0]   ux0;
+    reg  [15:0]   ya;           // the top source row of the destination row
+    reg           ysame;        // the bottom one is the same row
+    reg  [7:0]    fy;
+    reg  [15:0]   tag0, tag1;   // the source row in each row buffer
+    reg           tv0, tv1;
+
+    // Byte offsets of the clipped corners and of the segment in hand.
+    wire [AW-1:0] cx2   = {{(AW-17){1'b0}}, cx[15:0], 1'b0};
+    wire [AW-1:0] qx2   = {{(AW-17){1'b0}}, qx[15:0], 1'b0};
+    wire [AW-1:0] seg2  = {{(AW-17){1'b0}}, seg_s[15:0], 1'b0};
+    wire [15:0]   cxi   = cx[15:0] + i0;
+    wire [AW-1:0] cxi2  = {{(AW-17){1'b0}}, cxi, 1'b0};
+
+    // ---- the multiplier ----
+    // Its operands are registers written by one state, and its product
+    // is a register read two states later.
+    reg  [15:0]   mul_a;
+    reg  [29:0]   mul_b;
+    reg  [45:0]   mul_p;
+    always @(posedge clk)
+        mul_p <= mul_a * mul_b;
+
+    // ---- the divider: 32 clocks, restoring ----
+    reg  [31:0]   dv_q;
+    reg  [15:0]   dv_r;
+    reg  [15:0]   dv_d;
+    reg  [5:0]    dv_c;
+    wire [16:0]   dv_t  = {dv_r, dv_q[31]};
+    wire          dv_ge = dv_t >= {1'b0, dv_d};
+
+    // ---- the row loader ----
+    reg  [AW-1:0] ld_addr;      // the first pixel's byte address
+    reg  [17:0]   ld_n;         // pixels
+    reg           ld_buf;       // into row buffer 0 or 1
+    reg  [AW-1:3] ld_a;
+    reg  [LBW:0]  ld_k, ld_words;
+    reg  [1:0]    bo0, bo1;     // each row buffer's first pixel lane
+
+    // Words a row load reads: its first pixel's lane, its pixels, and
+    // three to round up, in fours.
+    wire [LBW+2:0] ld_sum = {{(LBW+1){1'b0}}, ld_addr[2:1]} + ld_n[LBW+2:0] + 3'd3;
+
+    // ---- the run ----
+    reg  [15:0]   g_n;          // pixels still to generate
+    reg  [31:0]   g_ux;         // the next one's source position, 16.16
+    reg  [29:0]   g_step;
+    reg  [AW-1:0] g_dptr;       // the next one's byte address
+    reg           r_p;          // the row buffer of the top row
+    reg  [15:0]   r_swm1;       // the source's last column
+
+    // ---- the pipeline ----
+    reg           s1_v, s2_v, s3_v, s4_v;
+    reg           s1_b0, s1_e0h, s1_o0h, s1_b1, s1_e1h, s1_o1h;
+    reg           s1_xs, s1_last, s2_last, s3_last, s4_last;
+    reg  [7:0]    s1_fx, s2_fx;
+    reg  [AW-1:3] s1_da, s2_da, s3_da, s4_da;
+    reg  [1:0]    s1_ln, s2_ln, s3_ln, s4_ln;
+    reg           s2_kh, s3_kh, s4_kh;
+    reg  [15:0]   s2_c00, s2_c10, s2_c01, s2_c11;
+    reg  [12:0]   s3_h0r, s3_h1r, s3_h0b, s3_h1b;
+    reg  [13:0]   s3_h0g, s3_h1g;
+    reg  [15:0]   s4_px;
+    // The packer, and the write it hands the port.
+    reg  [63:0]   pk_d;
+    reg  [7:0]    pk_be;
+    reg           wb_v;
+    reg  [AW-1:3] wb_a;
+    reg  [63:0]   wb_d;
+    reg  [7:0]    wb_be;
+
+    wire s4_emit = s4_v && (s4_ln == 2'd3 || s4_last);
+    wire adv     = !(s4_emit && wb_v);
+
+    // =================================================================
+    // The port
+    // =================================================================
+    wire in_fetch = (state == S_FETCH) && (cmd_head != cmd_tail);
+    wire in_load  = (state == S_LOAD);
+    wire in_write = (state == S_RUN) && wb_v;
+    assign e_req   = in_fetch || in_load || in_write;
+    assign e_we    = (state == S_RUN);
+    assign e_addr  = (state == S_FETCH) ? cmd_base + {{(AW-16){1'b0}}, cmd_head}
+                   : (state == S_LOAD)  ? ld_a : wb_a;
+    assign e_wdata = wb_d;
+    // Reads ask for the whole doubleword; a write for the lanes it fills.
+    assign e_be    = (state == S_RUN) ? wb_be : 8'hFF;
+
+    assign busy    = (state != S_IDLE) || (cmd_head != cmd_tail);
+    assign waiting = (state == S_WFLIP) || (state == S_WVS);
+
+    // =================================================================
+    // The row buffers
+    // =================================================================
+    wire        ld_we = in_load && e_ready;
+    wire [31:0] ld_e  = {e_rdata[47:32], e_rdata[15:0]};
+    wire [31:0] ld_o  = {e_rdata[63:48], e_rdata[31:16]};
+
+    // The generator's sample: nearest is the position's floor; bilinear
+    // the floor of half a pixel less, its fraction the weight, clamped
+    // to the row (README.md, "The arithmetic").
+    wire signed [31:0] g_v  = $signed(g_ux) - (m_bil ? 32'sd32768 : 32'sd0);
+    wire        g_neg = g_v[31];
+    wire [15:0] g_x0  = g_v[31:16];
+    wire        g_xs  = !m_bil || g_neg || (g_x0 == r_swm1);
+    wire [LBA-1:0] g_a = g_neg ? {LBA{1'b0}} : g_x0[LBA-1:0];
+    wire [7:0]  g_fx  = m_bil ? g_v[15:8] : 8'd0;
+    // In each row buffer: the pixel, its right-hand neighbour, and which
+    // of the two is the even one.
+    wire [LBA-1:0] g_i0  = {{(LBA-2){1'b0}}, bo0} + g_a;
+    wire [LBA-1:0] g_i0n = g_i0 + 1'b1;
+    wire [LBA-1:0] g_e0  = g_i0[0] ? g_i0n : g_i0;
+    wire [LBA-1:0] g_o0  = g_i0[0] ? g_i0 : g_i0n;
+    wire [LBA-1:0] g_i1  = {{(LBA-2){1'b0}}, bo1} + g_a;
+    wire [LBA-1:0] g_i1n = g_i1 + 1'b1;
+    wire [LBA-1:0] g_e1  = g_i1[0] ? g_i1n : g_i1;
+    wire [LBA-1:0] g_o1  = g_i1[0] ? g_i1 : g_i1n;
+
+    wire [31:0] q_e0, q_o0, q_e1, q_o1;
+    ram_sdp #(.WIDTH(32), .DEPTH(LB_PIX / 4)) u_e0 (
+        .wr_clk (clk), .wr_en (ld_we && !ld_buf), .wr_addr (ld_k[LBW-1:0]), .wr_data (ld_e),
+        .rd_clk (clk), .rd_en (adv), .rd_addr (g_e0[LBA-1:2]), .rd_data (q_e0)
+    );
+    ram_sdp #(.WIDTH(32), .DEPTH(LB_PIX / 4)) u_o0 (
+        .wr_clk (clk), .wr_en (ld_we && !ld_buf), .wr_addr (ld_k[LBW-1:0]), .wr_data (ld_o),
+        .rd_clk (clk), .rd_en (adv), .rd_addr (g_o0[LBA-1:2]), .rd_data (q_o0)
+    );
+    ram_sdp #(.WIDTH(32), .DEPTH(LB_PIX / 4)) u_e1 (
+        .wr_clk (clk), .wr_en (ld_we && ld_buf), .wr_addr (ld_k[LBW-1:0]), .wr_data (ld_e),
+        .rd_clk (clk), .rd_en (adv), .rd_addr (g_e1[LBA-1:2]), .rd_data (q_e1)
+    );
+    ram_sdp #(.WIDTH(32), .DEPTH(LB_PIX / 4)) u_o1 (
+        .wr_clk (clk), .wr_en (ld_we && ld_buf), .wr_addr (ld_k[LBW-1:0]), .wr_data (ld_o),
+        .rd_clk (clk), .rd_en (adv), .rd_addr (g_o1[LBA-1:2]), .rd_data (q_o1)
+    );
+
+    // =================================================================
+    // The pipeline's arithmetic
+    // =================================================================
+    // Stage 1: the four neighbours out of the banks.
+    wire [15:0] e0v = s1_e0h ? q_e0[31:16] : q_e0[15:0];
+    wire [15:0] o0v = s1_o0h ? q_o0[31:16] : q_o0[15:0];
+    wire [15:0] e1v = s1_e1h ? q_e1[31:16] : q_e1[15:0];
+    wire [15:0] o1v = s1_o1h ? q_o1[31:16] : q_o1[15:0];
+    wire [15:0] pa0 = s1_b0 ? o0v : e0v;
+    wire [15:0] pb0 = s1_b0 ? e0v : o0v;
+    wire [15:0] pa1 = s1_b1 ? o1v : e1v;
+    wire [15:0] pb1 = s1_b1 ? e1v : o1v;
+    wire [15:0] paP = r_p ? pa1 : pa0;
+    wire [15:0] pbP = r_p ? pb1 : pb0;
+    wire [15:0] paQ = r_p ? pa0 : pa1;
+    wire [15:0] pbQ = r_p ? pb0 : pb1;
+    wire [15:0] n00 = paP;
+    wire [15:0] n10 = s1_xs ? paP : pbP;
+    wire [15:0] n01 = ysame ? n00 : paQ;
+    wire [15:0] n11 = ysame ? n10 : (s1_xs ? paQ : pbQ);
+    wire        n_kh = m_key && !m_bil && !m_fill && (paP == m_colour);
+
+    // Stage 2: across. Weights 256 - f and f.
+    wire [8:0]  wx1 = {1'b0, s2_fx};
+    wire [8:0]  wx0 = 9'd256 - wx1;
+    wire [12:0] h0r = s2_c00[15:11] * wx0 + s2_c10[15:11] * wx1;
+    wire [13:0] h0g = s2_c00[10:5]  * wx0 + s2_c10[10:5]  * wx1;
+    wire [12:0] h0b = s2_c00[4:0]   * wx0 + s2_c10[4:0]   * wx1;
+    wire [12:0] h1r = s2_c01[15:11] * wx0 + s2_c11[15:11] * wx1;
+    wire [13:0] h1g = s2_c01[10:5]  * wx0 + s2_c11[10:5]  * wx1;
+    wire [12:0] h1b = s2_c01[4:0]   * wx0 + s2_c11[4:0]   * wx1;
+
+    // Stage 3: down, and the rounding.
+    wire [8:0]  wy1 = {1'b0, fy};
+    wire [8:0]  wy0 = 9'd256 - wy1;
+    wire [21:0] vr  = s3_h0r * wy0 + s3_h1r * wy1 + 22'd32768;
+    wire [22:0] vg  = s3_h0g * wy0 + s3_h1g * wy1 + 23'd32768;
+    wire [21:0] vb  = s3_h0b * wy0 + s3_h1b * wy1 + 22'd32768;
+
+    // The packer: stage 4's pixel into its lane.
+    wire [63:0] pk_dn  = (pk_d & ~(64'hFFFF << {s4_ln, 4'b0}))
+                         | ({48'd0, s4_px} << {s4_ln, 4'b0});
+    wire [7:0]  pk_ben = pk_be | (s4_kh ? 8'd0 : (8'b11 << {s4_ln, 1'b0}));
+
+    always @(posedge clk) begin
+        if (adv) begin
+            // Stage 1, written by the generator below with s1_v.
+            s2_c00  <= m_fill ? m_colour : n00;
+            s2_c10  <= m_fill ? m_colour : n10;
+            s2_c01  <= m_fill ? m_colour : n01;
+            s2_c11  <= m_fill ? m_colour : n11;
+            s2_fx   <= s1_fx;
+            s2_kh   <= n_kh;
+            s2_da   <= s1_da;
+            s2_ln   <= s1_ln;
+            s2_last <= s1_last;
+            s3_h0r  <= h0r;
+            s3_h0g  <= h0g;
+            s3_h0b  <= h0b;
+            s3_h1r  <= h1r;
+            s3_h1g  <= h1g;
+            s3_h1b  <= h1b;
+            s3_kh   <= s2_kh;
+            s3_da   <= s2_da;
+            s3_ln   <= s2_ln;
+            s3_last <= s2_last;
+            s4_px   <= {vr[20:16], vg[21:16], vb[20:16]};
+            s4_kh   <= s3_kh;
+            s4_da   <= s3_da;
+            s4_ln   <= s3_ln;
+            s4_last <= s3_last;
+        end
+    end
+
+    // =================================================================
+    // The sequencer
+    // =================================================================
+    wire [15:3] head_n  = (cmd_head + 1'b1 == cmd_size) ? 13'd0 : cmd_head + 1'b1;
+    wire [7:0]  op_f    = (fk == 2'd0) ? e_rdata[7:0] : op;
+    wire [1:0]  op_len  = (op_f == OP_DST || op_f == OP_SRC || op_f == OP_FILL) ? 2'd1
+                        : (op_f == OP_COPY || op_f == OP_SCALE) ? 2'd2 : 2'd0;
+
+    // Clipping (README.md, "Clipping").
+    wire signed [17:0] ncx = -cx;
+    wire signed [17:0] nqx = -qx;
+    wire signed [17:0] ncy = -cy;
+    wire signed [17:0] nqy = -qy;
+    wire signed [17:0] mx1 = (ncx > nqx) ? ncx : nqx;
+    wire signed [17:0] my1 = (ncy > nqy) ? ncy : nqy;
+    wire signed [17:0] lw_d = {2'b00, d_w};
+    wire signed [17:0] lh_d = {2'b00, d_h};
+    wire signed [17:0] rw_d = lw_d - cx;
+    wire signed [17:0] rw_s = lw_s - qx;
+    wire signed [17:0] rh_d = lh_d - cy;
+    wire signed [17:0] rh_s = lh_s - qy;
+    wire signed [17:0] mw1 = (rw_d < rw_s) ? rw_d : rw_s;
+    wire signed [17:0] mh1 = (rh_d < rh_s) ? rh_d : rh_s;
+
+    // SCALE's checks and its destination clip.
+    wire signed [17:0] k_sx  = {{2{w2[15]}}, w2[15:0]};
+    wire signed [17:0] k_sy  = {{2{w2[31]}}, w2[31:16]};
+    wire [16:0]   k_xe  = w2[15:0] + w2[47:32];
+    wire [16:0]   k_ye  = w2[31:16] + w2[63:48];
+    wire          k_out = w2[15] || w2[31] || (k_xe > {1'b0, s_w}) || (k_ye > {1'b0, s_h});
+    wire          k_wide = (w2[47:32] > SWMAX) || (w2[63:48] > 16'd16383);
+    wire signed [17:0] k_i0 = (cx < 0) ? -cx : 18'sd0;
+    wire signed [17:0] k_j0 = (cy < 0) ? -cy : 18'sd0;
+    wire signed [17:0] k_i1 = (cw < lw_d - cx) ? cw : lw_d - cx;
+    wire signed [17:0] k_j1 = (ch < lh_d - cy) ? ch : lh_d - cy;
+
+    // A destination row's vertical sample.
+    wire [31:0]   t_uy  = {2'b00, step_y[29:1]} + mul_p[31:0];
+    wire signed [31:0] t_v = $signed(t_uy) - (m_bil ? 32'sd32768 : 32'sd0);
+    wire          t_neg = t_v[31];
+    wire [15:0]   t_y0  = t_v[31:16];
+    wire          t_same = !m_bil || t_neg || (t_y0 == sh - 1'b1);
+    wire [15:0]   t_ya  = t_neg ? 16'd0 : t_y0;
+    wire          t_hit0 = tv0 && (tag0 == ya);
+    wire          t_hit1 = tv1 && (tag1 == ya);
+    wire [15:0]   ya1   = ya + 1'b1;
+    wire          t_hitq = ya[0] ? (tv0 && tag0 == ya1) : (tv1 && tag1 == ya1);
+
+    wire          run_done = (g_n == 16'd0) && !s1_v && !s2_v && !s3_v && !s4_v && !wb_v;
+
+    reg           rst_pend;
+    wire          rst_go = rst_pend && (!e_req || e_ready);
+    assign rst_done = rst_go;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            rst_pend <= 1'b0;
+            rst_busy <= 1'b0;
+        end else begin
+            if (srst)
+                rst_pend <= 1'b1;
+            else if (rst_go)
+                rst_pend <= 1'b0;
+            rst_busy <= (srst || rst_pend) && !rst_go;
+        end
+    end
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state     <= S_IDLE;
+            ret       <= S_IDLE;
+            cmd_head  <= 13'd0;
+            halted    <= 1'b0;
+            err_code  <= 2'd0;
+            err_at    <= 13'd0;
+            fence_hit <= 1'b0;
+            err_hit   <= 1'b0;
+            flip_req  <= 1'b0;
+            g_n       <= 16'd0;
+            s1_v      <= 1'b0;
+            s2_v      <= 1'b0;
+            s3_v      <= 1'b0;
+            s4_v      <= 1'b0;
+            wb_v      <= 1'b0;
+            wb_a      <= {(AW-3){1'b0}};
+            wb_d      <= 64'd0;
+            wb_be     <= 8'd0;
+            pk_d      <= 64'd0;
+            pk_be     <= 8'd0;
+            tv0       <= 1'b0;
+            tv1       <= 1'b0;
+            fence     <= 32'd0;
+            flip_base <= {(AW-1){1'b0}};
+            d_base    <= {AW{1'b0}};
+            s_base    <= {AW{1'b0}};
+            d_stride  <= 16'd0;
+            s_stride  <= 16'd0;
+            d_w       <= 16'd0;
+            d_h       <= 16'd0;
+            s_w       <= 16'd0;
+            s_h       <= 16'd0;
+            s1_b0     <= 1'b0;
+            s1_e0h    <= 1'b0;
+            s1_o0h    <= 1'b0;
+            s1_b1     <= 1'b0;
+            s1_e1h    <= 1'b0;
+            s1_o1h    <= 1'b0;
+            s1_xs     <= 1'b0;
+            s1_fx     <= 8'd0;
+            s1_da     <= {(AW-1-3+1){1'b0}};
+            s1_ln     <= 2'd0;
+            s1_last   <= 1'b0;
+            g_ux      <= 32'd0;
+            g_dptr    <= {(AW-1+1){1'b0}};
+            fk        <= 2'd0;
+            cmd_at    <= 13'd0;
+            w0        <= 64'd0;
+            w1        <= 64'd0;
+            w2        <= 64'd0;
+            m_fill    <= 1'b0;
+            m_copy    <= 1'b0;
+            m_bil     <= 1'b0;
+            m_key     <= 1'b0;
+            m_colour  <= 16'd0;
+            cx        <= 18'd0;
+            cy        <= 18'd0;
+            cw        <= 18'd0;
+            ch        <= 18'd0;
+            qx        <= 18'd0;
+            qy        <= 18'd0;
+            lw_s      <= 18'd0;
+            lh_s      <= 18'd0;
+            ox        <= 18'd0;
+            oy        <= 18'd0;
+            mul_a     <= 16'd0;
+            mul_b     <= 30'd0;
+            rev       <= 1'b0;
+            ro        <= 16'd0;
+            rows      <= 16'd0;
+            drow      <= {(AW-1+1){1'b0}};
+            srow      <= {(AW-1+1){1'b0}};
+            seg_s     <= 18'd0;
+            seg_n     <= 18'd0;
+            ld_addr   <= {(AW-1+1){1'b0}};
+            ld_n      <= 18'd0;
+            ld_buf    <= 1'b0;
+            g_step    <= 30'd0;
+            r_p       <= 1'b0;
+            ysame     <= 1'b0;
+            fy        <= 8'd0;
+            r_swm1    <= 16'd0;
+            ld_a      <= {(AW-1-3+1){1'b0}};
+            ld_k      <= {(LBW+1){1'b0}};
+            ld_words  <= {(LBW+1){1'b0}};
+            bo1       <= 2'd0;
+            bo0       <= 2'd0;
+            sw        <= 16'd0;
+            sh        <= 16'd0;
+            dv_q      <= 32'd0;
+            dv_r      <= 16'd0;
+            dv_d      <= 16'd0;
+            dv_c      <= 6'd0;
+            step_x    <= 30'd0;
+            step_y    <= 30'd0;
+            i0        <= 16'd0;
+            j0        <= 16'd0;
+            i1        <= 16'd0;
+            j1        <= 16'd0;
+            ux0       <= 32'd0;
+            jj        <= 16'd0;
+            ya        <= 16'd0;
+            tag1      <= 16'd0;
+            tag0      <= 16'd0;
+        end else if (rst_go) begin
+            // A soft reset, once no request of the engine's is out. The
+            // surfaces and the fence are kept; a program sets the
+            // surfaces again after a reset anyway.
+            state     <= S_IDLE;
+            ret       <= S_IDLE;
+            cmd_head  <= 13'd0;
+            halted    <= 1'b0;
+            err_code  <= 2'd0;
+            err_at    <= 13'd0;
+            fence_hit <= 1'b0;
+            err_hit   <= 1'b0;
+            flip_req  <= 1'b0;
+            g_n       <= 16'd0;
+            s1_v      <= 1'b0;
+            s2_v      <= 1'b0;
+            s3_v      <= 1'b0;
+            s4_v      <= 1'b0;
+            wb_v      <= 1'b0;
+            pk_be     <= 8'd0;
+            tv0       <= 1'b0;
+            tv1       <= 1'b0;
+        end else begin
+            fence_hit <= 1'b0;
+            err_hit   <= 1'b0;
+            flip_req  <= 1'b0;
+
+            // ---- the pipeline, whatever the state ----
+            if (adv) begin
+                s2_v <= s1_v;
+                s3_v <= s2_v;
+                s4_v <= s3_v;
+                if (s4_v) begin
+                    if (s4_emit) begin
+                        pk_be <= 8'd0;
+                        if (pk_ben != 8'd0) begin
+                            wb_v  <= 1'b1;
+                            wb_a  <= s4_da;
+                            wb_d  <= pk_dn;
+                            wb_be <= pk_ben;
+                        end
+                    end else begin
+                        pk_d  <= pk_dn;
+                        pk_be <= pk_ben;
+                    end
+                end
+                if (state == S_RUN && g_n != 16'd0) begin
+                    s1_v    <= 1'b1;
+                    s1_b0   <= g_i0[0];
+                    s1_e0h  <= g_e0[1];
+                    s1_o0h  <= g_o0[1];
+                    s1_b1   <= g_i1[0];
+                    s1_e1h  <= g_e1[1];
+                    s1_o1h  <= g_o1[1];
+                    s1_xs   <= g_xs;
+                    s1_fx   <= g_fx;
+                    s1_da   <= g_dptr[AW-1:3];
+                    s1_ln   <= g_dptr[2:1];
+                    s1_last <= (g_n == 16'd1);
+                    g_n     <= g_n - 1'b1;
+                    g_ux    <= g_ux + {2'b00, g_step};
+                    g_dptr  <= g_dptr + 2'd2;
+                end else begin
+                    s1_v <= 1'b0;
+                end
+            end
+            if (in_write && e_ready)
+                wb_v <= 1'b0;
+
+            case (state)
+            // ---- fetching ----
+            S_IDLE: begin
+                if (run && !rst_pend && cmd_head != cmd_tail) begin
+                    state  <= S_FETCH;
+                    fk     <= 2'd0;
+                    cmd_at <= cmd_head;
+                end
+            end
+            S_FETCH: begin
+                if (in_fetch && e_ready) begin
+                    cmd_head <= head_n;
+                    case (fk)
+                    2'd0: w0 <= e_rdata;
+                    2'd1: w1 <= e_rdata;
+                    default: w2 <= e_rdata;
+                    endcase
+                    if (fk == op_len)
+                        state <= S_EXEC;
+                    else
+                        fk <= fk + 1'b1;
+                end
+            end
+            S_EXEC: begin
+                m_fill <= (op == OP_FILL);
+                m_copy <= (op == OP_COPY);
+                m_bil  <= (op == OP_SCALE) && w0[9];
+                m_key  <= (op != OP_FILL) && w0[8];
+                m_colour <= w0[31:16];
+                cx <= {{2{w1[15]}}, w1[15:0]};
+                cy <= {{2{w1[31]}}, w1[31:16]};
+                cw <= {2'b00, w1[47:32]};
+                ch <= {2'b00, w1[63:48]};
+                case (op)
+                OP_NOP: state <= S_IDLE;
+                OP_DST: begin
+                    d_base   <= w0[32 +: AW];
+                    d_stride <= w1[15:0];
+                    d_w      <= w1[31:16];
+                    d_h      <= w1[47:32];
+                    state    <= S_IDLE;
+                end
+                OP_SRC: begin
+                    s_base   <= w0[32 +: AW];
+                    s_stride <= w1[15:0];
+                    s_w      <= w1[31:16];
+                    s_h      <= w1[47:32];
+                    state    <= S_IDLE;
+                end
+                OP_FILL: begin
+                    qx   <= {{2{w1[15]}}, w1[15:0]};
+                    qy   <= {{2{w1[31]}}, w1[31:16]};
+                    lw_s <= {2'b00, d_w};
+                    lh_s <= {2'b00, d_h};
+                    state <= S_C1;
+                end
+                OP_COPY: begin
+                    qx   <= {{2{w2[15]}}, w2[15:0]};
+                    qy   <= {{2{w2[31]}}, w2[31:16]};
+                    lw_s <= {2'b00, s_w};
+                    lh_s <= {2'b00, s_h};
+                    state <= S_C1;
+                end
+                OP_SCALE: state <= S_K1;
+                OP_FLIP: begin
+                    flip_req  <= 1'b1;
+                    flip_base <= w0[33 +: AW-1];
+                    state     <= w0[8] ? S_WFLIP : S_IDLE;
+                end
+                OP_VSYNC: state <= S_WVS;
+                OP_FENCE: begin
+                    fence     <= w0[63:32];
+                    fence_hit <= 1'b1;
+                    state     <= S_IDLE;
+                end
+                default: begin
+                    err_code <= E_OPCODE;
+                    state    <= S_ERR;
+                end
+                endcase
+            end
+            S_ERR: begin
+                if (!halted) begin
+                    halted  <= 1'b1;
+                    err_hit <= 1'b1;
+                    err_at  <= cmd_at;
+                end
+            end
+            S_WFLIP: if (taken) state <= S_IDLE;
+            S_WVS:   if (vsync) state <= S_IDLE;
+
+            // ---- FILL and COPY: clip ----
+            S_C1: begin
+                ox <= (mx1 > 0) ? mx1 : 18'sd0;
+                oy <= (my1 > 0) ? my1 : 18'sd0;
+                state <= S_C2;
+            end
+            S_C2: begin
+                cx <= cx + ox;
+                qx <= qx + ox;
+                cw <= cw - ox;
+                cy <= cy + oy;
+                qy <= qy + oy;
+                ch <= ch - oy;
+                state <= S_C3;
+            end
+            S_C3: begin
+                if (mw1 < cw) cw <= mw1;
+                if (mh1 < ch) ch <= mh1;
+                state <= S_C4;
+            end
+            S_C4: begin
+                if (cw <= 0 || ch <= 0) begin
+                    state <= S_IDLE;
+                end else if (m_copy) begin
+                    mul_a <= cy[15:0];
+                    mul_b <= {14'd0, d_stride};
+                    state <= S_D1;
+                end else begin
+                    rev   <= 1'b0;
+                    ro    <= 16'd0;
+                    rows  <= ch[15:0];
+                    state <= S_ROW;
+                end
+            end
+            // Which way: backwards if the destination starts higher.
+            S_D1: begin
+                mul_a <= qy[15:0];
+                mul_b <= {14'd0, s_stride};
+                state <= S_D2;
+            end
+            S_D2: begin
+                drow  <= d_base + mul_p[AW-1:0] + cx2;
+                state <= S_D3;
+            end
+            S_D3: begin
+                srow  <= s_base + mul_p[AW-1:0] + qx2;
+                state <= S_GO;
+            end
+            S_GO: begin
+                rev   <= drow > srow;
+                ro    <= (drow > srow) ? ch[15:0] - 1'b1 : 16'd0;
+                rows  <= ch[15:0];
+                tv0   <= 1'b0;
+                state <= S_ROW;
+            end
+            // ---- a line of FILL or COPY ----
+            S_ROW: begin
+                mul_a <= cy[15:0] + ro;
+                mul_b <= {14'd0, d_stride};
+                state <= S_RA;
+            end
+            S_RA: begin
+                mul_a <= qy[15:0] + ro;
+                mul_b <= {14'd0, s_stride};
+                state <= S_RB;
+            end
+            S_RB: begin
+                drow  <= d_base + mul_p[AW-1:0] + cx2;
+                if (!m_copy) begin
+                    seg_s <= 18'd0;
+                    seg_n <= cw;
+                end else if (!rev) begin
+                    seg_s <= 18'd0;
+                    seg_n <= (cw < SEGN) ? cw : SEGN;
+                end else begin
+                    seg_s <= (cw > SEGN) ? cw - SEGN : 18'd0;
+                    seg_n <= (cw > SEGN) ? SEGN : cw;
+                end
+                state <= S_SEG;
+            end
+            S_SEG: begin
+                // mul_p is the source line's offset now.
+                if (m_copy) begin
+                    ld_addr <= s_base + mul_p[AW-1:0] + qx2 + seg2;
+                    ld_n    <= seg_n;
+                    ld_buf  <= 1'b0;
+                    ret     <= S_RUN;
+                    state   <= S_LDSET;
+                end else begin
+                    state <= S_RUN;
+                end
+                g_n    <= seg_n[15:0];
+                g_ux   <= 32'd32768;
+                g_step <= 30'd65536;
+                g_dptr <= drow + seg2;
+                r_p    <= 1'b0;
+                ysame  <= 1'b1;
+                fy     <= 8'd0;
+                r_swm1 <= 16'hFFFF;
+            end
+            S_NEXT: begin
+                if (!rev && seg_s + seg_n < cw) begin
+                    seg_s <= seg_s + seg_n;
+                    seg_n <= (cw - seg_s - seg_n < SEGN) ? cw - seg_s - seg_n : SEGN;
+                    mul_a <= qy[15:0] + ro;
+                    mul_b <= {14'd0, s_stride};
+                    state <= S_SEG;
+                end else if (rev && seg_s != 18'd0) begin
+                    seg_s <= (seg_s > SEGN) ? seg_s - SEGN : 18'd0;
+                    seg_n <= (seg_s > SEGN) ? SEGN : seg_s;
+                    mul_a <= qy[15:0] + ro;
+                    mul_b <= {14'd0, s_stride};
+                    state <= S_SEG;
+                end else if (rows == 16'd1) begin
+                    state <= S_IDLE;
+                end else begin
+                    rows  <= rows - 1'b1;
+                    ro    <= rev ? ro - 1'b1 : ro + 1'b1;
+                    state <= S_ROW;
+                end
+            end
+
+            // ---- loading a row buffer ----
+            S_LDSET: begin
+                ld_a     <= ld_addr[AW-1:3];
+                ld_k     <= {(LBW+1){1'b0}};
+                ld_words <= ld_sum[LBW+2:2];
+                if (ld_buf) bo1 <= ld_addr[2:1];
+                else        bo0 <= ld_addr[2:1];
+                state    <= S_LOAD;
+            end
+            S_LOAD: begin
+                if (e_ready) begin
+                    ld_a <= ld_a + 1'b1;
+                    ld_k <= ld_k + 1'b1;
+                    if (ld_k + 1'b1 == ld_words)
+                        state <= ret;
+                end
+            end
+
+            // ---- a run ----
+            S_RUN: begin
+                if (run_done)
+                    state <= m_fill || m_copy ? S_NEXT : S_TN;
+            end
+
+            // ---- SCALE: checks, steps, clip ----
+            S_K1: begin
+                sw <= w2[47:32];
+                sh <= w2[63:48];
+                qx <= k_sx;
+                qy <= k_sy;
+                r_swm1 <= w2[47:32] - 1'b1;
+                if (w1[47:32] == 16'd0 || w1[63:48] == 16'd0 ||
+                    w2[47:32] == 16'd0 || w2[63:48] == 16'd0) begin
+                    state <= S_IDLE;
+                end else if (k_out) begin
+                    err_code <= E_OUTSIDE;
+                    state    <= S_ERR;
+                end else if (k_wide) begin
+                    err_code <= E_WIDE;
+                    state    <= S_ERR;
+                end else begin
+                    dv_q  <= {w2[47:32], 16'd0};
+                    dv_r  <= 16'd0;
+                    dv_d  <= w1[47:32];
+                    dv_c  <= 6'd32;
+                    state <= S_DIVX;
+                end
+            end
+            S_DIVX: begin
+                if (dv_c != 6'd0) begin
+                    dv_r <= dv_ge ? dv_t[15:0] - dv_d : dv_t[15:0];
+                    dv_q <= {dv_q[30:0], dv_ge};
+                    dv_c <= dv_c - 1'b1;
+                end else begin
+                    step_x <= dv_q[29:0];
+                    dv_q   <= {sh, 16'd0};
+                    dv_r   <= 16'd0;
+                    dv_d   <= ch[15:0];
+                    dv_c   <= 6'd32;
+                    state  <= S_DIVY;
+                end
+            end
+            S_DIVY: begin
+                if (dv_c != 6'd0) begin
+                    dv_r <= dv_ge ? dv_t[15:0] - dv_d : dv_t[15:0];
+                    dv_q <= {dv_q[30:0], dv_ge};
+                    dv_c <= dv_c - 1'b1;
+                end else begin
+                    step_y <= dv_q[29:0];
+                    state  <= S_K4;
+                end
+            end
+            S_K4: begin
+                i0 <= k_i0[15:0];
+                j0 <= k_j0[15:0];
+                i1 <= k_i1[15:0];
+                j1 <= k_j1[15:0];
+                if (k_i1 <= k_i0 || k_j1 <= k_j0) begin
+                    state <= S_IDLE;
+                end else begin
+                    mul_a <= k_i0[15:0];
+                    mul_b <= step_x;
+                    state <= S_K5;
+                end
+            end
+            S_K5: state <= S_K6;
+            S_K6: begin
+                ux0 <= {2'b00, step_x[29:1]} + mul_p[31:0];
+                jj  <= j0;
+                tv0 <= 1'b0;
+                tv1 <= 1'b0;
+                state <= S_T1;
+            end
+            // ---- SCALE: a destination row ----
+            S_T1: begin
+                mul_a <= jj;
+                mul_b <= step_y;
+                state <= S_T2;
+            end
+            S_T2: state <= S_T3;
+            S_T3: begin
+                ya    <= t_ya;
+                ysame <= t_same;
+                fy    <= m_bil ? t_v[15:8] : 8'd0;
+                r_p   <= t_ya[0];
+                mul_a <= qy[15:0] + t_ya;
+                mul_b <= {14'd0, s_stride};
+                state <= S_W3;
+            end
+            S_W3: state <= S_T3B;
+            S_T3B: begin
+                // The top row, into the buffer of its parity, unless it
+                // is there.
+                if (ya[0] ? t_hit1 : t_hit0) begin
+                    state <= S_T4;
+                end else begin
+                    if (ya[0]) begin tag1 <= ya; tv1 <= 1'b1; end
+                    else       begin tag0 <= ya; tv0 <= 1'b1; end
+                    ld_addr <= s_base + mul_p[AW-1:0] + qx2;
+                    ld_n    <= {2'b00, sw};
+                    ld_buf  <= ya[0];
+                    ret     <= S_T4;
+                    state   <= S_LDSET;
+                end
+            end
+            S_T4: begin
+                mul_a <= qy[15:0] + ya1;
+                mul_b <= {14'd0, s_stride};
+                state <= S_W4;
+            end
+            S_W4: state <= S_T4B;
+            S_T4B: begin
+                // The bottom row, into the other buffer.
+                if (ysame || t_hitq) begin
+                    state <= S_T5;
+                end else begin
+                    if (ya[0]) begin tag0 <= ya1; tv0 <= 1'b1; end
+                    else       begin tag1 <= ya1; tv1 <= 1'b1; end
+                    ld_addr <= s_base + mul_p[AW-1:0] + qx2;
+                    ld_n    <= {2'b00, sw};
+                    ld_buf  <= !ya[0];
+                    ret     <= S_T5;
+                    state   <= S_LDSET;
+                end
+            end
+            S_T5: begin
+                mul_a <= cy[15:0] + jj;
+                mul_b <= {14'd0, d_stride};
+                state <= S_W5;
+            end
+            S_W5: state <= S_T6;
+            S_T6: begin
+                g_n    <= i1 - i0;
+                g_ux   <= ux0;
+                g_step <= step_x;
+                g_dptr <= d_base + mul_p[AW-1:0] + cxi2;
+                state  <= S_RUN;
+            end
+            S_TN: begin
+                if (jj + 1'b1 == j1) begin
+                    state <= S_IDLE;
+                end else begin
+                    jj    <= jj + 1'b1;
+                    state <= S_T1;
+                end
+            end
+            default: state <= S_IDLE;
+            endcase
+        end
+    end
+endmodule

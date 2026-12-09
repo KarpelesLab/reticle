@@ -1,0 +1,75 @@
+# gpu2d -- a basic 2D GPU for a 32- or 64-bit system: fill, overlapping
+# copy with a colour key, and nearest or bilinear scaling into RGB565
+# surfaces in system memory, from a command ring the GPU fetches itself;
+# and a display that reads an RGB565 framebuffer a few lines ahead of its
+# own raster, with pan, vertical wrap and a flip at vertical blanking,
+# out as a pixel stream with timing (DE, HSYNC, VSYNC, start of frame and
+# of line) for a display client such as a MIPI DSI one.
+#
+# Registers on the request/ready slave port of the platform blocks
+# (32 or 64 bits wide), every memory access through one master port in
+# rv64imac's data-port shape, an interrupt line for a PLIC.
+#
+# README.md is the specification: registers, commands, the scaling
+# arithmetic, the pixel stream, the two clocks, and what was checked.
+name gpu2d
+version 0.1.0
+license MIT
+description "Basic 2D GPU: fill, overlap-safe copy with colour key, nearest and bilinear scale into RGB565 surfaces from a command ring in memory; a display with pan, wrap and vsync flip as a timed pixel stream; 32/64-bit request/ready slave registers, one 64-bit master port, PLIC interrupt"
+
+top gpu2d
+target xc7
+
+source rtl/gpu2d_arb.v
+source rtl/gpu2d_scan.v
+source rtl/gpu2d_engine.v
+source rtl/gpu2d.v
+
+depends ram_wrapper ^1.0.0
+depends cdc_sync ^1.0.0
+
+param DW int 64 32..64
+param AW int 32 17..32
+param H_ACTIVE int 720 16..4095
+param H_FP int 24 1..4095
+param H_SYNC int 16 1..4095
+param H_BP int 40 1..4095
+param V_ACTIVE int 1280 2..4095
+param V_FP int 8 0..4095
+param V_SYNC int 4 1..4095
+param V_BP int 8 0..4095
+param HS_POL int 0 0..1
+param VS_POL int 0 0..1
+param LINES int 4 2..8
+param LB_PIX int 2048 64..4096
+param BORDER int 0 0..65535
+
+port clk in
+port rst_n in
+port s_req in
+port s_we in
+port s_addr in 12
+port s_wdata in DW
+port s_be in DW/8
+port s_rdata out DW
+port s_ready out
+port m_req out
+port m_we out
+port m_addr out 64
+port m_wdata out 64
+port m_be out 8
+port m_rdata in 64
+port m_ready in
+port irq out
+port pix_clk in
+port pix_rst_n in
+port pix_ce in
+port vid_de out
+port vid_hs out
+port vid_vs out
+port vid_sof out
+port vid_sol out
+port vid_pixel out 16
+port vid_r out 8
+port vid_g out 8
+port vid_b out 8
