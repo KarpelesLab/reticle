@@ -219,7 +219,7 @@ and `end_signature` compared with the signature **the release ships**,
 which its README says was made with the Sail model or Spike. Nothing
 written here had a hand in those signatures. `tests/ip_rv64imac_arch.rs`.
 
-| Suite | Tests | Word for word | Shifted (below) | Fail | Signature words | Instructions retired |
+| Suite | Tests | Word for word | Code offsets checked against the binary (below) | Fail | Signature words | Instructions retired |
 |---|---|---|---|---|---|---|
 | `rv64i_m/I` | 50 | 50 | 0 | 0 | 35 716 | 183 256 |
 | `rv64i_m/M` | 13 | 13 | 0 | 0 | 19 132 | 102 419 |
@@ -237,12 +237,29 @@ shipped: 29 words in all. The handler stores `mepc` minus the address of
 prologue loading all 31 registers with 64-bit constants, which clang
 encodes in 40 bytes fewer than the toolchain the references were made
 with. Every cause, every `mtval` and every result word of those tests
-matches. The harness counts a test as shifted only when **every** word
-that differs is 0x28 below the shipped one; any other difference fails
-it. The 40 bytes are inferred from the signatures and this toolchain's
-own layout — they were **not measured** on the reference toolchain,
-which was not available. With a RISC-V GCC installed, the expectation is
-that these become word-for-word passes; that is not checked.
+matches. The 40 bytes are inferred from the signatures and this
+toolchain's own layout — they were **not measured** on the reference
+toolchain, which was not available. With a RISC-V GCC installed, the
+expectation is that these become word-for-word passes; that is not
+checked.
+
+How a shifted word is accepted changed. *First reading, kept for the
+record:* the harness accepted a test when every word that differed was
+exactly 0x28 below the shipped one. That rests on the inference above
+about a toolchain never run here, and says nothing about whether the
+trap was taken at an instruction that could raise it in the binary that
+did run. *Now* it uses the rule the model's harness
+(`tests/rv64imac_model/arch.py`) applied from the start: a differing
+word must be one of a trap record's code offsets (`mepc`, or `mtval`
+for causes 0, 1, 3 and 12, each relative to `rvtest_prolog_done`), and
+then the instruction at that offset **in this binary** must be one that
+raises the recorded `mcause` (a load for 4, a store or AMO for 6, EBREAK
+or C.EBREAK for 3, a jump or branch for 0, ECALL for 8, 9, 11), and a
+breakpoint's `mtval` must equal its `mepc`. Any other differing word
+fails the test. Measured 2026-12-09: the same 29 words in the same 11
+tests are accepted this way. Planting `mepc` = the *next* instruction
+for exceptions fails `ebreak`, `ecall` and every misaligned-access test
+("mepc 0x388 is not an instruction raising cause 4").
 
 **What this layer would catch**: a wrong result of any instruction the
 suite exercises, with the operand values its generator chose for

@@ -108,8 +108,9 @@ enum Outcome {
         words: usize,
         retired: u64,
     },
-    /// Every word matches except relative-`mepc` words, each exactly
-    /// [`LAYOUT_SHIFT`] below the shipped value: see there.
+    /// Every word matches except code offsets in the trap records, each
+    /// of which was checked against this binary instead: see
+    /// [`code_offsets_check`].
     Shifted {
         words: usize,
         shifted: usize,
@@ -210,14 +211,15 @@ fn one(
         let differing: Vec<usize> = (0..expected.len())
             .filter(|&i| signature[i] != expected[i])
             .collect();
-        if differing
-            .iter()
-            .all(|&i| expected[i].wrapping_sub(signature[i]) == LAYOUT_SHIFT)
-        {
-            return Outcome::Shifted {
-                words: expected.len(),
-                shifted: differing.len(),
-            };
+        match code_offsets_check(&image, begin, &signature, &differing) {
+            Ok(()) => {
+                return Outcome::Shifted {
+                    words: expected.len(),
+                    shifted: differing.len(),
+                };
+            }
+            Err(Some(why)) => return Outcome::Fail(why),
+            Err(None) => {}
         }
         let shown: Vec<String> = differing
             .iter()
@@ -232,23 +234,126 @@ fn one(
     }
 }
 
-/// What the trapping tests' relative-`mepc` words differ by when the
-/// tests are assembled by clang rather than the GCC the references were
-/// made with.
+/// Whether every word of the signature that differs from the shipped
+/// one is a code offset that this binary explains; `Err(None)` when a
+/// word that is not a code offset differs (an ordinary failure), and
+/// `Err(Some(why))` when a code offset does not hold up.
 ///
-/// The trapping tests are the privilege suite's and `cebreak-01` in C.
-/// Each trap the suite's handler takes stores `mepc` minus the address of
-/// `rvtest_prolog_done`. Between that label and the test body is the
-/// prologue that loads all 31 registers with 64-bit constants, and clang
-/// materialises those `li`s in 40 bytes fewer than the reference
-/// toolchain did: every relative `mepc` of every test comes out 0x28
-/// lower, while every cause, every `mtval` and every result word matches.
-/// A test is counted as shifted, not passed, only when **every** word
-/// that differs is a word 0x28 below the shipped one; any other
-/// difference is a failure. The 40 bytes are inferred from the shipped
-/// signatures and this toolchain's own layout, and were not measured on
-/// the reference toolchain, which is not installed here.
-const LAYOUT_SHIFT: u32 = 0x28;
+/// The suite's trap handler stores, for each trap, four doublewords at
+/// `mtrap_sigptr`: the vector taken, `mcause`, `mepc` minus the address
+/// of `rvtest_prolog_done`, and `mtval` (minus the same label when the
+/// cause makes it a code address: 0, 1, 3, 12). Those two are code
+/// offsets: they depend on how the assembler expanded every `li` and `la`
+/// between the label and the trap, and clang does not expand a 64-bit
+/// `li` the way the toolchain the references were made with did. So such
+/// a word may differ from the shipped one, and is then checked against
+/// *this* binary: the instruction at the label plus the offset must be
+/// one that raises the recorded `mcause` (a load for 4, a store or AMO
+/// for 6, EBREAK or C.EBREAK for 3, a jump or branch for 0, ECALL for 8,
+/// 9 and 11), and a breakpoint's `mtval` must equal its `mepc`.
+///
+/// This is `tests/rv64imac_model/arch.py`'s rule, which the model's
+/// harness applied from the start. This harness used to accept a word
+/// when it was exactly 0x28 below the shipped one — the 40 bytes clang
+/// saves in the register prologue — which is weaker in two ways: it
+/// checks that the trap was taken at the instruction the reference
+/// toolchain's layout puts 0x28 further on, which is an inference about a
+/// toolchain that was never run here, rather than at an instruction that
+/// can raise the cause in the binary that ran; and it would fail
+/// outright under a toolchain whose layout differs by another amount.
+/// Both harnesses now use this one.
+fn code_offsets_check(
+    image: &bench::Image,
+    begin: u64,
+    signature: &[u32],
+    differing: &[usize],
+) -> Result<(), Option<String>> {
+    if differing.is_empty() {
+        return Ok(());
+    }
+    let (Ok(tsig), Ok(prolog)) = (
+        image.symbol("mtrap_sigptr"),
+        image.symbol("rvtest_prolog_done"),
+    ) else {
+        return Err(None);
+    };
+    let Some(first) = tsig.checked_sub(begin).map(|b| (b / 4) as usize) else {
+        return Err(None);
+    };
+    // Which signature words are code offsets: (is mtval, record, cause).
+    let mut layout = std::collections::BTreeMap::new();
+    let mut rec = first;
+    // Filled with 0xdeadbeef until a trap writes a record of four
+    // doublewords; a record may run past the end of the signature.
+    while rec < (first + 128).min(signature.len().saturating_sub(5)) {
+        let end = (rec + 8).min(signature.len());
+        if signature[rec..end].iter().all(|&w| w == 0xDEAD_BEEF) {
+            break;
+        }
+        let cause = u64::from(signature[rec + 2]) | u64::from(signature[rec + 3]) << 32;
+        layout.insert(rec + 4, (false, rec, cause));
+        layout.insert(rec + 5, (false, rec, cause));
+        if matches!(cause, 0 | 1 | 3 | 12) {
+            layout.insert(rec + 6, (true, rec, cause));
+            layout.insert(rec + 7, (true, rec, cause));
+        }
+        rec += 8;
+    }
+    for &i in differing {
+        let Some(&(is_tval, rec, cause)) = layout.get(&i) else {
+            return Err(None);
+        };
+        let rel = u64::from(signature[rec + 4]) | u64::from(signature[rec + 5]) << 32;
+        let at = prolog.wrapping_add(rel);
+        if !raises(&image.bytes, at, cause) {
+            return Err(Some(format!(
+                "trap record at word {rec}: mepc {at:#x} is not an instruction raising cause \
+                 {cause}"
+            )));
+        }
+        if is_tval && cause == 3 && signature[i] != signature[i - 2] {
+            return Err(Some(format!(
+                "trap record at word {rec}: a breakpoint's mtval is not its mepc"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the instruction at `addr` in the image is one that can raise
+/// exception `cause`.
+fn raises(image: &[u8], addr: u64, cause: u64) -> bool {
+    let Ok(at) = usize::try_from(addr) else {
+        return false;
+    };
+    let Some(half) = image.get(at..at + 2) else {
+        return false;
+    };
+    let half = u16::from_le_bytes([half[0], half[1]]);
+    if half & 3 != 3 {
+        let (quadrant, funct3) = (half & 3, half >> 13);
+        return match cause {
+            3 => half == 0x9002,
+            4 => matches!((quadrant, funct3), (0, 2 | 3) | (2, 2 | 3)),
+            6 => matches!((quadrant, funct3), (0, 6 | 7) | (2, 6 | 7)),
+            0 => matches!((quadrant, funct3), (1, 5..=7) | (2, 4)),
+            _ => false,
+        };
+    }
+    let Some(word) = image.get(at..at + 4) else {
+        return false;
+    };
+    let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+    let opcode = word & 0x7F;
+    match cause {
+        3 => word == 0x0010_0073,
+        8 | 9 | 11 => word == 0x0000_0073,
+        4 => opcode == 0x03 || (opcode == 0x2F && word >> 27 == 2),
+        6 => opcode == 0x23 || opcode == 0x2F,
+        0 => matches!(opcode, 0x63 | 0x6F | 0x67),
+        _ => false,
+    }
+}
 
 /// Tests the suite ships that a toolchain refuses: suite, test, and the
 /// complaint that identifies the refusal. Empty until one is seen.
@@ -314,8 +419,8 @@ fn arch_suite(name: &str, march: &str) {
     }
     println!(
         "riscv-arch-test 2.7.4 ({}) rv64i_m/{name}: {passed} of {} pass word for word, \
-         {shifted_tests} match but for {shifted_words} relative-mepc words shifted by the \
-         toolchain's layout, {} fail, {} not assembled {unbuilt:?}; {words} signature words, \
+         {shifted_tests} match but for {shifted_words} code-offset words checked against \
+         the binary instead, {} fail, {} not assembled {unbuilt:?}; {words} signature words, \
          {retired} instructions; expected signatures shipped with the suite; toolchain {}",
         &OLD_COMMIT[..8],
         tests.len(),
