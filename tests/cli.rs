@@ -952,6 +952,66 @@ fn sim_reads_a_bit_of_an_array_element() {
     assert_eq!(stdout, xsim);
 }
 
+/// **A bit- or part-select of one element of an unpacked array is that
+/// element's bits** (IEEE 1364-2005 §4.9.3), once the element is fully
+/// addressed, at a constant or a run-time element index. This is the exact
+/// case of issue #13: `cfg[0][39:32]` of a `reg [39:0] cfg [0:3]`, which was
+/// refused as "a part-select of a whole array" because name resolution saw
+/// through `cfg[0]` to the array. A genuine select of a range of the array
+/// itself (`cfg[39:32]`, no element index) is still refused, since the IR has
+/// no such value. Would catch the element select refused again, reading the
+/// wrong bits, or the whole-array select quietly producing a value; it would
+/// not catch a part-select that crosses from one element into the next (not a
+/// construct the frontend forms), nor a write target, which the assignment
+/// tests above pin.
+#[test]
+fn sim_selects_bits_of_an_array_element_issue_13() {
+    let dir = scratch("sim_array_element_part_select");
+
+    // (a) the issue's own repro, and (b) the same at a run-time index.
+    let read = dir.join("psel.v");
+    std::fs::write(
+        &read,
+        "module psel;\n\
+         \x20   reg [39:0] cfg [0:3];\n\
+         \x20   integer n;\n\
+         \x20   initial begin\n\
+         \x20       cfg[0] = 40'h0112345678;\n\
+         \x20       cfg[1] = 40'hAABBCCDDEE;\n\
+         \x20       $display(\"%h %h\", cfg[0][39:32], cfg[0][31:0]);\n\
+         \x20       for (n = 0; n < 2; n = n + 1)\n\
+         \x20           $display(\"%h %h\", cfg[n][39:32], cfg[n][31:0]);\n\
+         \x20       $finish;\n\
+         \x20   end\n\
+         endmodule\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(&["sim", "--quiet", "--top", "psel", read.to_str().unwrap()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stdout, "01 12345678\n01 12345678\naa bbccddee\n",
+        "{stderr}"
+    );
+
+    // (c) a part-select of the whole array (no element index) is still refused.
+    let whole = dir.join("whole.v");
+    std::fs::write(
+        &whole,
+        "module whole;\n\
+         \x20   reg [39:0] cfg [0:3];\n\
+         \x20   reg [7:0] x;\n\
+         \x20   initial x = cfg[39:32];\n\
+         endmodule\n",
+    )
+    .unwrap();
+    let (code, _, stderr) = run(&["sim", "--quiet", "--top", "whole", whole.to_str().unwrap()]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("a part-select of a whole array"),
+        "{stderr}"
+    );
+}
+
 /// **An integer operator inside a real expression is still an integer's**
 /// (IEEE 1364-2005 §5.5.1): in `(s / 2) * r` the division truncates and only
 /// its quotient becomes real. The answers are `xsim`'s for the same loop. The
