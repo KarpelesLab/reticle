@@ -1,0 +1,412 @@
+# rv64imac
+
+A pipelined RV64IMAC_Zicsr_Zifencei_Zicntr processor core with machine,
+supervisor and user modes and Sv39 virtual memory: the first step of the
+Linux-capable successor that
+[`rv32imac`'s README](../rv32imac/README.md#towards-a-linux-capable-successor)
+lays out. Floating point is not in it; a kernel built with
+`CONFIG_FPU=n` does not need it.
+
+It was written from the ratified manuals and from nothing else — *The
+RISC-V Instruction Set Manual*, Volume I (Unprivileged Architecture) and
+Volume II (Privileged Architecture), both CC-BY-4.0. No other core's
+source was read. It started as a copy of `rv32imac`'s three files, and
+keeps that core's pipeline, hazard logic, fetch queue, commit-in-M
+discipline and bus handshake.
+
+This page says what the core is, what was checked against what, what
+each check would and would not have caught, what was measured, and what
+is not done. **Nothing has booted on it.** No kernel, no SBI, no
+compiled C has run here; see "What is not done".
+
+## What it is
+
+| | `rv32imac` | `rv64imac` |
+|---|---|---|
+| instruction set | RV32I, M, A, C, Zicsr, Zifencei, `cycle` and `instret` | RV64I, M, A (`.W` and `.D`), C (RV64C), Zicsr, Zifencei, Zicntr (`cycle`, `time`, `instret`) |
+| privilege | M and U | M, S and U, delegation by `medeleg` / `mideleg` |
+| memory | physical | Sv39, with a TLB in front of fetch and one in front of data, and a page-table walker |
+| datapath | five-stage pipeline, forwarding, branch prediction | the same pipeline, 64 bits wide |
+| bus | request/ready, 32-bit address and data | the same handshake and port names, 64-bit address and data |
+| trace | RVFI, 32-bit, `mstatus` / `mepc` / `mcause` / `mtval` | RVFI, 64-bit, those four plus `sepc` / `scause` / `stval` / `satp`, the privilege mode, and the physical address beside the virtual one |
+
+Four files: `rtl/rv64imac.v` (the pipeline, the CSRs, the trap unit and
+the walker), `rtl/rv64imac_expand.v` (RV64C as the base instruction it
+abbreviates), `rtl/rv64imac_muldiv.v` (the M extension) and
+`rtl/rv64imac_tlb.v` (one translation buffer; the core has two). Each
+header says what the module does and does not do. `fpga/` holds the
+measurement harness and its pin file, which are not sources of the
+package.
+
+### Parameters
+
+| Parameter | Default | What it builds |
+|---|---|---|
+| `RESET_VECTOR` | `0` | where the core fetches from after reset, in M mode, untranslated |
+| `EXT_M` | 1 | MUL, MULH, MULHSU, MULHU, MULW |
+| `DIVIDER` | 1 | with `EXT_M`: the eight divisions. `EXT_M=1, DIVIDER=0` is Zmmul, and `misa` then does not claim M |
+| `MUL_FAST` | 1 | 1: one 65 x 65 product between two registers, three clocks in execute. 0: shift and add, sixty-six |
+| `EXT_A` | 1 | LR, SC and the AMOs, `.W` and `.D` |
+| `EXT_C` | 1 | the compressed instructions |
+| `BRANCH_PRED` | 2 | as `rv32imac`: 0 none, 1 static, 2 a table of two-bit counters |
+| `BHT_BITS` | 6 | log2 of the number of counters |
+| `TLB_BITS` | 2 | log2 of the number of entries in each TLB: four each by default, one at 0 |
+| `RVFI` | 0 | 1 drives the `rvfi_*` ports |
+
+There is no `EXT_U`: S mode needs U, and a Linux-capable hart has both.
+
+### The bus
+
+`rv32imac`'s handshake on ports of the same names: the core holds a
+request and its address until a rising edge sees `*_ready`, and that edge
+is the transfer. What changed is the width, and the choice was made for
+both ports alike:
+
+- **Addresses are 64 bits and doubleword aligned**; **both data buses
+  are 64 bits**; `dmem_be` has eight lanes. One memory width serves both
+  ports.
+- **`dmem_be` is meaningful on reads.** `rv32imac` reads a whole word
+  and says so; here a load, LR or AMO puts its own byte lanes on
+  `dmem_be` — LW at offset 4 is `0xF0`, LB at offset 3 is `0x08` — and
+  only a page-table read asks for all eight. A device whose reads have
+  side effects (an interrupt controller's claim register, a UART's
+  receive buffer) can decode them. The memory still returns the whole
+  doubleword on `dmem_rdata`, and the core takes its lanes from it.
+  `rvfi_mem_rmask` reports the same lanes.
+- **The fetch takes a doubleword.** The queue grew from four half-words
+  to eight. The reason is the clocked memory `rv32imac`'s README worries
+  about: under this handshake an answer is in the clock of the request
+  or it is a wait state, so against a memory with a clocked read the
+  fetch is one answer every two clocks. A 32-bit fetch then delivers one
+  32-bit instruction every two clocks; a 64-bit fetch delivers two. That
+  is an argument from the handshake and was **not measured** here.
+- A translated address is a Sv39 physical address and has bits 63:56
+  zero. An untranslated one (M mode, or Bare) is the effective address,
+  all 64 bits of it: nothing truncates it, and there are no access faults
+  to give for one that names nothing.
+- As on `rv32imac`, both ports are used in the same clock, and a fetch
+  may be for nothing and must have no side effects. Now so may a
+  page-table read made for a fetch: a walk started down a path that a
+  branch then leaves runs to its end (a request cannot be withdrawn) and
+  its result is dropped if it was a fault.
+- The data port is shared between M and the walker. Neither withdraws a
+  request the other's arrival would interrupt: a walk for the fetch
+  starts only when M is not asking for the port, and M asks only when
+  no walk is under way.
+
+### Privileged architecture
+
+M, S and U. The CSRs that exist:
+
+| CSR | Notes |
+|---|---|
+| `mstatus` | SIE, MIE, SPIE, MPIE, SPP, MPP, MPRV, SUM, MXR, TVM, TW, TSR; UXL and SXL read 2; MPP holds M, S or U and a write of 10 leaves it; FS, VS, XS, SD, the endianness bits read 0 |
+| `sstatus` | the view: SIE, SPIE, SPP, SUM, MXR, and UXL; writes reach only those |
+| `misa` | read-only: MXL = 2, I, S, U and the letters built |
+| `medeleg` | bits 0..9, 12, 13, 15 writable (`0xB3FF`); ECALL from M (11) and the reserved 10 and 14 read 0 |
+| `mideleg` | SSI, STI, SEI (`0x222`) writable |
+| `mie`, `mip` | SSI, MSI, STI, MTI, SEI, MEI. MSIP, MTIP, MEIP are the inputs. SSIP, STIP and SEIP have a software bit M writes (there is no Sstc); SEIP reads as that bit ORed with `irq_s_external`, and CSRRS / CSRRC modify the software bit alone, as the manual has it |
+| `sie`, `sip` | `mie` / `mip` seen through `mideleg`; through `sip` S writes SSIP and nothing else |
+| `mtvec`, `stvec` | BASE and MODE bit 0, direct or vectored |
+| `mcounteren`, `scounteren` | CY, TM, IR. Below M a counter needs its `mcounteren` bit, and in U its `scounteren` bit too |
+| `mscratch`, `sscratch`, `mepc`, `sepc`, `mcause`, `scause`, `mtval`, `stval` | `xepc` bit 0 is zero; `xcause` keeps the interrupt bit and a four-bit code |
+| `satp` | MODE Bare (0) or Sv39 (8), PPN of 44 bits; ASID reads 0 (ASIDLEN is zero). A write with any other MODE has no effect at all, which the manual allows |
+| `mcycle`, `minstret` | 64 bits, writable |
+| `cycle`, `time`, `instret` | `time` is the `mtime` input |
+| `menvcfg`, `senvcfg`, `mcountinhibit`, `mvendorid`, `marchid`, `mimpid`, `mhartid`, `mconfigptr`, `mhpmcounter3..31`, `mhpmevent3..31`, `hpmcounter3..31` | read zero, ignore writes |
+
+Everything else — `pmpcfg*`, `pmpaddr*`, `mstatush` and the other
+RV32-only halves, the hypervisor and debug registers, `stimecmp` — does
+not exist, and touching it is an illegal instruction. A CSR whose address
+says it belongs to a higher privilege than the hart's is illegal, and so
+is `satp` from S under TVM.
+
+Exceptions, with the cause and what `xtval` receives:
+
+| Cause | | `xtval` |
+|---|---|---|
+| 0 | instruction address misaligned — only without `EXT_C` | the target |
+| 2 | illegal instruction | the instruction's bits (sixteen of them for a compressed one) |
+| 3 | breakpoint | the instruction's address |
+| 4, 6 | load, store/AMO address misaligned | the address |
+| 8, 9, 11 | ECALL from U, S, M | 0 |
+| 12 | instruction page fault | the virtual address of the half-word that could not be fetched: for an instruction straddling two pages that faults on its second half, `xepc` is the instruction and `xtval` the second half's address |
+| 13, 15 | load, store/AMO page fault | the virtual address. SC and the AMOs are stores; LR is a load |
+
+A trap from S or U whose cause has its `medeleg` (or, for an interrupt,
+`mideleg`) bit set is taken in S, which writes `sepc`, `scause`,
+`stval` and SPP / SPIE / SIE; every other trap, and every trap from M, is
+taken in M. SRET is legal in M, and in S unless TSR; MRET in M only.
+SFENCE.VMA is illegal in U, and in S under TVM. WFI is illegal in U
+whatever TW says (the manual lets an implementation with S do that), and
+in S under TW.
+
+Interrupts: one for M is taken when the hart is below M or MIE is set;
+one delegated to S when the hart is in U, or in S with SIE set, never in
+M. All interrupts for M come before any for S, and within each the order
+is MEI, MSI, MTI, SEI, SSI, STI.
+
+### Sv39
+
+- **Which accesses are translated.** A fetch when the hart is in S or U;
+  a load or store when the effective privilege — MPP if MPRV is set, the
+  current mode otherwise — is S or U; both only with `satp.MODE` Sv39.
+- **The walk** reads one PTE a step through the data port: three levels,
+  the manual's algorithm. A PTE that is not valid, has W without R, has
+  any of bits 63:54 set (Svnapot and Svpbmt are not implemented, so those
+  bits are reserved), or is a pointer at level 0, is a page fault. So is
+  a superpage whose low PPN fields are not zero, and a virtual address
+  whose bits 63:39 are not all equal to bit 38 (checked before any read).
+- **Permissions.** R, W and X as the manual has them, MXR making an
+  execute-only page readable; a U page is reachable from U, from S for
+  loads and stores only with SUM, and **never executed from S**; an S page
+  is never reachable from U.
+- **A and D: Svade.** A leaf with A clear, or a store (or SC, or AMO) to
+  a leaf with D clear, is a page fault. **The walker never writes a PTE**;
+  software sets the bits, as Linux does in its fault handler. Chosen over
+  hardware update because it keeps the walker read-only: no atomic
+  read-modify-write of a PTE, nothing a speculative fetch walk could
+  change.
+- **The TLBs.** Two, fully associative, `2^TLB_BITS` entries each, filled
+  in round robin with leaves the walk accepted (valid, A set, aligned);
+  each holds the page's level, so a superpage is one entry. An entry
+  whose permissions do not allow an access is not trusted to say so: the
+  access walks again, and the walk decides. A fill invalidates every entry
+  that overlaps the new one, so no address ever has two. SFENCE.VMA
+  flushes both whatever its operands, and so does any write to `satp`;
+  either waits first for a walk under way to end, and then the pipeline
+  is refetched, as after FENCE.I.
+- **The fetch.** Each half-word in the fetch queue carries a fault bit. A
+  fetch walk that ends in a fault queues the half-words it was for, marked,
+  and the fetch stops until a redirect. Decode turns an instruction any
+  of whose half-words is marked into an instruction page fault, which
+  then travels to M like any other exception: it is taken only if the
+  instruction is reached.
+
+Choices the manuals leave to the implementation, made here and not
+already said: an interrupt is taken on an instruction that has only just
+arrived in M (as on `rv32imac`), so a load waiting for a walk is not
+interrupted; the LR reservation is one physical doubleword; misaligned
+loads and stores trap.
+
+## How it was checked
+
+Two layers so far, plus the fabric flow's own report. Both run the core
+on the bench in `tests/rv64imac_bench/`, which reads the RVFI port and
+can check the bus contract a cycle at a time.
+
+### Toolchain
+
+The arch tests and the directed programs are assembled at test time by
+whatever RISC-V toolchain `tests/rv64imac_bench/mod.rs` finds:
+`RETICLE_RISCV_GCC`, then `riscv64-elf-gcc` or `riscv64-unknown-elf-gcc`,
+then `clang` with its RISC-V back end and `ld.lld`. Each candidate must
+link a two-instruction RV64 program first; with none, every test skips
+and says why. **Every figure on this page was measured with clang
+22.1.8 and LLD 20.1.8**, because no RISC-V GCC was installed on the
+machine on 2026-12-09.
+
+### 1. The official architecture tests
+
+[`riscv-arch-test`](https://github.com/riscv-non-isa/riscv-arch-test)
+release 2.7.4 (commit `96e3589a`), fetched by `tools/riscv_arch_fetch.sh`
+(unchanged: the `rv64i_m` suites are in the same release it already
+fetches for `rv32imac`) and never committed. Each test is assembled for
+the ISA its own `RVTEST_ISA` line names with the suite's `arch_test.h`
+and a target header written here (`tests/rv64imac_bench/arch/`), run on
+the full build in Bare M mode, and the memory between `begin_signature`
+and `end_signature` compared with the signature **the release ships**,
+which its README says was made with the Sail model or Spike. Nothing
+written here had a hand in those signatures. `tests/ip_rv64imac_arch.rs`.
+
+| Suite | Tests | Word for word | Shifted (below) | Fail | Signature words | Instructions retired |
+|---|---|---|---|---|---|---|
+| `rv64i_m/I` | 50 | 50 | 0 | 0 | 35 716 | 183 256 |
+| `rv64i_m/M` | 13 | 13 | 0 | 0 | 19 132 | 102 419 |
+| `rv64i_m/C` | 33 | 32 | 1 (`cebreak-01`) | 0 | 15 716 | 75 473 |
+| `rv64i_m/Zifencei` | 1 | 1 | 0 | 0 | 4 | 240 |
+| `rv64i_m/privilege` | 19 | 9 | 10 | 0 | 2 296 | 2 392 |
+
+Measured 2026-12-09.
+
+**What "shifted" is.** Eleven tests — every one in which the suite's
+trap handler runs — match the shipped signature in every word except
+the *relative `mepc`* words, and each of those is exactly 0x28 lower than
+shipped: 29 words in all. The handler stores `mepc` minus the address of
+`rvtest_prolog_done`, and between that label and the test body is a
+prologue loading all 31 registers with 64-bit constants, which clang
+encodes in 40 bytes fewer than the toolchain the references were made
+with. Every cause, every `mtval` and every result word of those tests
+matches. The harness counts a test as shifted only when **every** word
+that differs is 0x28 below the shipped one; any other difference fails
+it. The 40 bytes are inferred from the signatures and this toolchain's
+own layout — they were **not measured** on the reference toolchain,
+which was not available. With a RISC-V GCC installed, the expectation is
+that these become word-for-word passes; that is not checked.
+
+**What this layer would catch**: a wrong result of any instruction the
+suite exercises, with the operand values its generator chose for
+coverage — the whole RV64I set with the `*W` forms, LD, SD, LWU and the
+six-bit shifts, all thirteen M instructions, RV64C — and the cause and
+`mtval` of ECALL, EBREAK and misaligned accesses. **What it would not**:
+anything that never reaches the signature, and the whole of S mode, Sv39,
+interrupts and the A extension, which this release has no `rv64i_m` test
+for.
+
+### 2. Directed S-mode and Sv39 programs
+
+Three self-checking assembly programs written for this repository
+(`tests/rv64imac_bench/sv39/`): each halts with the number of the first
+check that failed, or 0. `tests/ip_rv64imac_sv39.rs`.
+
+| Program | Checks | What |
+|---|---|---|
+| `deleg.S` | 37 + 3 | `misa`; the writable bits of `medeleg` and `mideleg`; `sstatus` as a view; MPP's WARL; where each trap lands with and without delegation, a delegated cause raised in M staying in M; `sepc`, `stval`, SPP; SRET into U; in U, SRET, `sstatus`, WFI, SFENCE.VMA and counters illegal; TSR, TW and TVM in S; `mcounteren` and `scounteren` for `cycle`, `time` and `instret` |
+| `irq.S` | 26 + 3 | `sie` / `sip` through `mideleg`; a delegated interrupt not taken in M, nor in S with SIE clear; SSIP and STIP from software, STIP not clearable through `sip`; SEIP from `irq_s_external`; a machine interrupt in S taken in M with MIE clear; M-level before S-level, shown by where M's interrupt was taken; vectored `stvec` for interrupts and not exceptions; WFI in S waking with SIE clear |
+| `sv39.S` | 64 + 3 | a page table built in memory: a 4 KiB page through three levels; a 1 GiB identity page the S code runs from; a 2 MiB page with data and code through it; a misaligned 2 MiB and 1 GiB page; an invalid PTE, a read-only page, A clear, D clear for a store, an AMO and (not) for LR; W without R, a level-0 pointer, a reserved bit; SFENCE.VMA after software sets D and after a page is moved; SUM for loads and stores, and S never executing a U page under SUM; MXR; a fetch from a page without X; an instruction straddling into an unmapped page (`xepc` the instruction, `xtval` the second half); non-canonical load, store and fetch; page faults delegated to S; U running code through a U mapping and faulting on its return to an S page; MPRV with MPP = S and with MPP = U; back to Bare |
+
+The "+ 3" is the same three narrow loads at the start of each (checks
+90 to 92: a word, a half-word and a byte at known offsets), which give
+the bench reads whose byte lanes it checks: every data transfer's
+`dmem_be` must be one naturally aligned access, and a run with no read
+narrower than eight lanes fails.
+
+Each runs on the full build and on one with one-entry TLBs, no branch
+prediction and the iterative multiplier, each with no wait states and
+with up to three random ones on both ports, with the bus contract
+checked every cycle. All twelve runs halt with 0.
+
+**Is it alive?** `planted_faults_are_caught` plants twenty-one one-line
+faults in the RTL, one at a time, and requires some program to notice
+each — after requiring the unmodified core to pass the same procedure:
+
+| Planted fault | Caught by |
+|---|---|
+| `medeleg` is ignored | `deleg.S` check 16 |
+| SRET leaves SIE alone | `irq.S` check 23 |
+| TSR is ignored | `deleg.S` check 28 |
+| U reads counters `scounteren` forbids | `deleg.S` check 34 |
+| a delegated interrupt ignores SIE and the mode | `irq.S` never halts |
+| S-level interrupts before M-level | `irq.S` check 18 |
+| the supervisor external line is not SEIP | `irq.S` check 12 |
+| SUM is ignored | `sv39.S` check 28 |
+| S executes U pages under SUM | `sv39.S` never halts |
+| MXR is ignored | `sv39.S` never halts |
+| A is not checked | `sv39.S` check 18 |
+| D is not checked for a store | `sv39.S` check 21 |
+| a misaligned superpage is accepted | `sv39.S` check 9 |
+| SFENCE.VMA flushes nothing | `sv39.S` check 27 |
+| a straddling fetch fault names the first half | `sv39.S` check 43 |
+| a non-canonical data address is translated | `sv39.S` check 50 |
+| MPRV is ignored | `sv39.S` check 61 |
+| `satp` takes any mode with bit 63 set | `sv39.S` check 2 |
+| a reserved PTE bit is ignored | `sv39.S` check 49 |
+| a load asks for every byte lane | `deleg.S`: the bench sees no narrow read |
+| the walker reads level 1 with the level-0 index | `sv39.S` never halts |
+
+One of them was **not** caught by the first version of `irq.S`, and
+that is the useful result: with the priority reversed, S's handler is
+entered first and M's interrupt is then taken on its first instruction,
+so the order the handlers *finish* in, and every register the program
+looked at, came out the same. The check that catches it now looks at
+*where* M's interrupt was taken.
+
+**What this layer would catch**: a misreading of the privileged manual
+on any of the points above *that the programs' author did not share*,
+and any pipeline, walker or TLB defect that changes the outcome of a
+check. **What it would not**: a misreading made the same way in the RTL
+and in the program, because one person wrote both from the same manual —
+these programs state what was intended and check that the RTL does it;
+they are not an independent reference. Nor anything no check looks at:
+two TLB entries for one page (the fill invalidates overlaps, and nothing
+here makes the same page fill twice, so a planted fault there would not
+be caught and none was planted), a stale fetch walk whose fault should
+have been dropped, interrupts at arbitrary cycles, the timing of a walk.
+
+### What rests on what
+
+| Claim | Arch tests (1) | Directed programs (2) |
+|---|---|---|
+| RV64I, the W forms, loads and stores of every width | yes, shipped signatures | incidentally |
+| M, all thirteen | yes, shipped signatures | no |
+| RV64C | yes, shipped signatures | incidentally |
+| A, `.W` and `.D` | **no test exists in 2.7.4** | one AMOADD.D and one LR.D, for their page faults |
+| ECALL, EBREAK, misaligned accesses in M | yes, shipped signatures (shifted `mepc`, above) | ECALL in S and U |
+| S mode, delegation, SRET, the views, TSR / TW / TVM, counter enables | no | yes, one author |
+| Interrupts, S and M, WFI | no | yes, one author, at points the program chooses |
+| Sv39, page faults, SUM / MXR / MPRV, A / D, SFENCE.VMA | no | yes, one author |
+| Wait states on both ports change nothing | no (none) | yes |
+
+Everything in the lower half rests on one person's reading of the
+privileged manual. The next round is meant to close that: an
+instruction-set model of the same hart written separately, compared
+with this core's RVFI stream record for record, which is what the trace
+port's extra CSRs and its physical address are for.
+
+## Resources and timing
+
+Built through `reticle fpga` once, on 2026-12-09, behind a four-pin
+harness like `rv32imac`'s (`fpga/rv64imac_harness.v`: inputs out of a
+shift register, outputs into a register XORed down to one pin), so that
+the figures are the core's own logic and its own register-to-register
+paths. The harness is in the counts: 198 flip-flops of input shift
+register, 270 of output register, one for `dout`, and an XOR tree.
+
+```sh
+reticle fpga ip/cpu/rv64imac/fpga/rv64imac_harness.v \
+    ip/cpu/rv64imac/rtl/rv64imac_expand.v ip/cpu/rv64imac/rtl/rv64imac_muldiv.v \
+    ip/cpu/rv64imac/rtl/rv64imac_tlb.v ip/cpu/rv64imac/rtl/rv64imac.v \
+    --top rv64imac_harness --device xc7a100t-fgg484 --speed-grade 2 --timing-driven \
+    --constraints ip/cpu/rv64imac/fpga/harness_fgg484.rcf --bitstream out.bit
+```
+
+The full build (every default, `MUL_FAST=1`, `TLB_BITS=2`):
+
+| Device | LUTs | Flip-flops | Block RAM | DSP | Carry | Wide muxes | Routed estimate |
+|---|---|---|---|---|---|---|---|
+| XC7A100T-FGG484, grade 2 | 9148 LUT6 in the written netlist; 9649 tables placed, the difference being the 450 buffer and 52 constant tables the carry mapping adds | 3609 (3605 FDCE, 4 FDPE), 469 of them the harness | 2 RAMB36E1 | 16 DSP48E1 | 427 CARRY4 | 233 MUXF7, 68 MUXF8 | **17.32 ns** against the 10 ns asked |
+
+The cell counts were read from the structural netlist the flow wrote
+(`rv64imac_harness.v` in the output directory); the table count, the
+estimate and the rest from its log. The bitstream's 644 892 set bits all
+decode back through the database, 0 unexplained, and the arcs they select
+are exactly the ones the router chose. **It was not loaded into a part.**
+`rv32imac`'s full build is 3841 LUT6, 1448 flip-flops and 4 DSP48E1 by
+the same flow, so this core is about two and a half times its size: the
+datapath doubled, the 65 x 65 product (four times the DSP blocks of the
+33 x 33 one), two TLBs of four entries, the walker, and the S-mode CSRs.
+
+These figures were measured on the commit before `dmem_be` started
+carrying a load's own byte lanes (a multiplexer input changed from a
+constant to `m_be`); that build was not repeated.
+
+**17.32 ns is not a clock rate to plan with.** The latest path is the
+one a combinational TLB in the commit stage makes: out of `m_result`
+(the virtual address), through the data TLB's comparators, the physical
+address, the reservation comparison of SC (`sc_ok`), the decision that M
+is done, and from there the redirect into the fetch queue. `rv32imac`'s
+latest path was 11.24 ns. Registering the TLB lookup — translating in X
+or spending a clock in M on a memory access — is the obvious next step
+for the clock and was not done; this round was about the architecture.
+What the routed estimate is, and is not, is as `rv32imac`'s README says:
+a delay model fitted to Vivado's timer, not a measurement.
+
+No ECP5 or iCE40 build was made.
+
+## What is not done
+
+- **Nothing boots.** No OpenSBI, no kernel, no compiled C has run on it.
+  The bar this round was the architecture tests and the directed programs.
+- **No independent reference for S mode and Sv39.** See the table above.
+- **The A extension is unchecked against anything but itself**: release
+  2.7.4 has no `rv64i_m/A`, and the later releases ship no signatures.
+- **PMP**: zero regions; `pmpcfg*` and `pmpaddr*` do not exist, which an
+  SBI probing them must tolerate (OpenSBI probes with a trap handler).
+- **No access faults** (there is no bus error input), **no Sstc**, **no
+  Svnapot, Svpbmt or Svinval**, **no ASIDs**, no hardware A/D update.
+- **No F or D.**
+- **No debug module, no triggers.**
+- **No caches**, and no instruction buffer in front of a clocked memory.
+- **Nothing was run on a part.** Every figure here is simulation or the
+  flow's own estimate.
+- **RVFI is a trace, not a proof.** No formal property was run on it.

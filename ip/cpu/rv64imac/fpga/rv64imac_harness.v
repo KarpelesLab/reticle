@@ -1,0 +1,96 @@
+// rv64imac_harness — `rv64imac` behind four pins, for measuring it.
+//
+// Not part of the package's sources: the same thing
+// `testdata/fpga/rv32imac/rv32imac_harness.v` is around `rv32imac`.
+// Every input of the core comes out of a shift register fed from `din`
+// and every output goes into a register whose bits are XORed down to
+// `dout`, so the build keeps all of the core, and its timing is the
+// core's own register-to-register paths plus the one level of registers
+// a real neighbour would also present.
+//
+// What the harness itself adds to the figures: 198 flip-flops of input
+// shift register (both read buses, both readies, four interrupt lines
+// and `mtime`), 270 of output register and one for `dout`, and the XOR
+// tree.
+//
+// The parameters are the core's, passed through, for `--param`.
+module rv64imac_harness #(
+    parameter EXT_M       = 1,
+    parameter DIVIDER     = 1,
+    parameter MUL_FAST    = 1,
+    parameter EXT_A       = 1,
+    parameter EXT_C       = 1,
+    parameter BRANCH_PRED = 2,
+    parameter BHT_BITS    = 6,
+    parameter TLB_BITS    = 2
+) (
+    input  wire clk,
+    input  wire rst_n,
+    input  wire din,
+    output reg  dout
+);
+    reg [197:0] in_q;
+
+    wire [63:0] imem_addr;
+    wire        imem_req;
+    wire [63:0] dmem_addr;
+    wire        dmem_req;
+    wire        dmem_we;
+    wire [7:0]  dmem_be;
+    wire [63:0] dmem_wdata;
+    wire [63:0] dbg_pc;
+    wire        dbg_retire;
+    wire        dbg_trap;
+    wire        sleep;
+
+    rv64imac #(
+        .RESET_VECTOR (64'h0),
+        .EXT_M        (EXT_M),
+        .DIVIDER      (DIVIDER),
+        .MUL_FAST     (MUL_FAST),
+        .EXT_A        (EXT_A),
+        .EXT_C        (EXT_C),
+        .BRANCH_PRED  (BRANCH_PRED),
+        .BHT_BITS     (BHT_BITS),
+        .TLB_BITS     (TLB_BITS),
+        .RVFI         (0)
+    ) u_cpu (
+        .clk            (clk),
+        .rst_n          (rst_n),
+        .imem_addr      (imem_addr),
+        .imem_req       (imem_req),
+        .imem_ready     (in_q[0]),
+        .imem_rdata     (in_q[64:1]),
+        .dmem_addr      (dmem_addr),
+        .dmem_req       (dmem_req),
+        .dmem_we        (dmem_we),
+        .dmem_be        (dmem_be),
+        .dmem_wdata     (dmem_wdata),
+        .dmem_ready     (in_q[65]),
+        .dmem_rdata     (in_q[129:66]),
+        .irq_timer      (in_q[130]),
+        .irq_software   (in_q[131]),
+        .irq_external   (in_q[132]),
+        .irq_s_external (in_q[133]),
+        .mtime          (in_q[197:134]),
+        .dbg_pc         (dbg_pc),
+        .dbg_retire     (dbg_retire),
+        .dbg_trap       (dbg_trap),
+        .sleep          (sleep)
+    );
+
+    reg [269:0] out_q;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            in_q  <= 198'd0;
+            out_q <= 270'd0;
+            dout  <= 1'b0;
+        end else begin
+            in_q  <= {in_q[196:0], din};
+            out_q <= {sleep, dbg_trap, dbg_retire, dbg_pc, dmem_wdata, dmem_be, dmem_we,
+                      dmem_req, dmem_addr, imem_req, imem_addr};
+            dout  <= ^out_q;
+        end
+    end
+endmodule

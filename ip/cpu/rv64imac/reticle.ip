@@ -1,0 +1,83 @@
+# rv64imac: RV64IMAC_Zicsr_Zifencei_Zicntr with machine, supervisor and
+# user modes and Sv39 virtual memory, in rv32imac's five-stage pipeline,
+# on rv32imac's request/ready handshake widened to 64-bit addresses and
+# data. README.md says what was checked against what, and what is not
+# done.
+name rv64imac
+version 0.1.0
+license MIT
+description "Pipelined RV64IMAC_Zicsr_Zifencei_Zicntr core, M/S/U modes, Sv39 MMU with TLBs and a page-table walker, precise traps, RVFI trace; checked against the official architecture tests and directed S-mode and Sv39 programs"
+
+top rv64imac
+target ice40
+target ecp5
+target xc7
+
+source rtl/rv64imac_expand.v
+source rtl/rv64imac_muldiv.v
+source rtl/rv64imac_tlb.v
+source rtl/rv64imac.v
+
+param RESET_VECTOR bits 64'h0000000000000000
+param EXT_M int 1 0..1
+param DIVIDER int 1 0..1
+param MUL_FAST int 1 0..1
+param EXT_A int 1 0..1
+param EXT_C int 1 0..1
+param BRANCH_PRED int 2 0..2
+param BHT_BITS int 6 1..10
+param TLB_BITS int 2 0..5
+param RVFI int 0 0..1
+
+port clk in
+port rst_n in
+port imem_addr out 64
+port imem_req out
+port imem_ready in
+port imem_rdata in 64
+port dmem_addr out 64
+port dmem_req out
+port dmem_we out
+port dmem_be out 8
+port dmem_wdata out 64
+port dmem_ready in
+port dmem_rdata in 64
+port irq_timer in
+port irq_software in
+port irq_external in
+port irq_s_external in
+port mtime in 64
+port dbg_pc out 64
+port dbg_retire out
+port dbg_trap out
+port sleep out
+port rvfi_valid out
+port rvfi_order out 64
+port rvfi_insn out 32
+port rvfi_trap out
+port rvfi_halt out
+port rvfi_intr out
+port rvfi_mode out 2
+port rvfi_ixl out 2
+port rvfi_rs1_addr out 5
+port rvfi_rs2_addr out 5
+port rvfi_rs1_rdata out 64
+port rvfi_rs2_rdata out 64
+port rvfi_rd_addr out 5
+port rvfi_rd_wdata out 64
+port rvfi_pc_rdata out 64
+port rvfi_pc_wdata out 64
+port rvfi_mem_addr out 64
+port rvfi_mem_paddr out 64
+port rvfi_mem_rmask out 8
+port rvfi_mem_wmask out 8
+port rvfi_mem_rdata out 64
+port rvfi_mem_wdata out 64
+port rvfi_csr_mstatus_wdata out 64
+port rvfi_csr_mepc_wdata out 64
+port rvfi_csr_mcause_wdata out 64
+port rvfi_csr_mtval_wdata out 64
+port rvfi_csr_sepc_wdata out 64
+port rvfi_csr_scause_wdata out 64
+port rvfi_csr_stval_wdata out 64
+port rvfi_csr_satp_wdata out 64

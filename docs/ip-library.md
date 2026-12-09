@@ -46,6 +46,9 @@ ip/
               rtl/vr4300_muldiv.v  rtl/vr4300_fpu.v  rtl/vr4300.v
     rv32imac/ reticle.ip  README.md  rtl/rv32imac_expand.v
               rtl/rv32imac_muldiv.v  rtl/rv32imac.v
+    rv64imac/ reticle.ip  README.md  rtl/rv64imac_expand.v
+              rtl/rv64imac_muldiv.v  rtl/rv64imac_tlb.v  rtl/rv64imac.v
+              fpga/rv64imac_harness.v  fpga/harness_fgg484.rcf
     spc700/   reticle.ip  README.md  rtl/spc700.v
     w65c816/  reticle.ip  README.md  rtl/w65c816.v
     cpu5a22/  reticle.ip  README.md  rtl/cpu5a22.v
@@ -169,6 +172,7 @@ It is distributed as part of the repository instead.
 | `ram_wrapper` | `ram_sdp`, `ram_sp` | portable block RAM wrappers, single and simple dual port, optional output register | — |
 | `rv32i` | `rv32i` | the whole RV32I base integer set, multi-cycle, machine-mode CSRs, traps and interrupts | — |
 | `rv32imac` | `rv32imac`, `rv32imac_expand`, `rv32imac_muldiv` | RV32IMAC_Zicsr_Zifencei in a five-stage pipeline with machine and user modes: forwarding, branch prediction, precise traps, `mtvec` direct and vectored, `mtval`, LR/SC and the AMOs, the whole RV32C set, an iterative divider, a retirement trace on the RISC-V Formal Interface, and every extension a parameter — on `rv32i`'s bus; `ip/cpu/rv32imac/README.md` | — |
+| `rv64imac` | `rv64imac`, `rv64imac_expand`, `rv64imac_muldiv`, `rv64imac_tlb` | RV64IMAC_Zicsr_Zifencei_Zicntr in `rv32imac`'s five-stage pipeline with machine, supervisor and user modes and **Sv39**: `medeleg` / `mideleg` delegation, SRET, the `sstatus` / `sie` / `sip` views, SUM, MXR, TVM, TSR, TW, MPRV, a TLB in front of fetch and of data, a page-table walker on the data port, Svade A/D faults, a `time` input; on `rv32imac`'s handshake widened to 64-bit addresses and data. Checked against riscv-arch-test 2.7.4's shipped `rv64i_m` signatures and directed S-mode and Sv39 programs; nothing boots Linux on it yet; `ip/cpu/rv64imac/README.md` | — |
 | `mos6502` | `mos6502` | the documented MOS 6502: 56 mnemonics, 13 addressing modes, decimal mode, RES / NMI / IRQ / BRK, documented cycle counts, a `halt` that stops reads and not writes, and behind `UNOFFICIAL` the undocumented opcodes of the NMOS part | — |
 | `armv4t` | `armv4t` | ARMv4T-compatible core: the ARM and Thumb instruction sets, seven modes with banked registers, all seven exceptions, restartable aborts on the base-restored model; multi-cycle on `rv32i`'s bus and **not** cycle-exact. An independent implementation from public documentation, not an Arm product; `ip/cpu/armv4t/README.md` | — |
 | `w65c816` | `w65c816` | the WDC 65C816, bus-cycle accurate: all 256 opcodes in emulation and native mode, 24-bit addressing, VDA / VPA, decimal mode in both widths, MVN / MVP, WAI / STP; `ip/cpu/w65c816/README.md` | — |
