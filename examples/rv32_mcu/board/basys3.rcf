@@ -2,7 +2,7 @@
 #
 #   --param CLK_HZ=100000000 --param ACTIVE_LOW=0 --param WINDOW=0
 #
-# The board's oscillator is 100 MHz, which the top divides by SYS_DIV (4)
+# The board's oscillator is 100 MHz, which the top divides by SYS_DIV (2)
 # for the MCU, and it derives the UART divisor and the blink step from
 # that; the Basys 3's LEDs and buttons are active high; and its A18 is a
 # plain serial pin to the USB-UART bridge, with nothing else on the net,

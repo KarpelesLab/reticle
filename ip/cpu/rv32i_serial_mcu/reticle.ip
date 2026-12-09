@@ -4,9 +4,7 @@
 # interrupt and a payload bus to the host design's own registers.
 # README.md has the memory map and the firmware flow.
 #
-# TODO(lead): the core is `rv32i` until `rv32i_serial` is in the
-# library. Switching is this `depends` line and the one instance marked
-# CORE in rtl/rv32i_serial_mcu.v.
+# The core is rv32i_serial; CHUNK and CSR are its parameters, passed on.
 name rv32i_serial_mcu
 version 1.0.0
 license MIT
@@ -27,7 +25,7 @@ param UART_EN int 1 0..1
 param CLK_DIV int 521 2..65535
 param TIMER_EN int 1 0..1
 param PBUS_AW int 8 1..28
-param CHUNK int 4 1..32
+param CHUNK int 4 1..8
 param CSR int 1 0..1
 
 port clk in
@@ -47,4 +45,4 @@ port dbg_pc out 32
 port dbg_retire out
 port dbg_trap out
 
-depends rv32i ^1.0.0
+depends rv32i_serial ^0.1.0

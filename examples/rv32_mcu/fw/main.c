@@ -9,7 +9,12 @@
  *     the program is in its main loop;
  *   - shows the step count's low two bits on the payload's own LEDs, by
  *     writing the payload's register 1;
- *   - prints `button N` each time the payload's press counter moves.
+ *   - prints `button NN`, the count in hex, each time the payload's press
+ *     counter moves.
+ *
+ * Hex and not decimal on purpose: RV32I has no divide, so a decimal
+ * number is __udivsi3 a digit, and on the chunk-serial core that is
+ * thousands of clocks with the LEDs not being updated. Shifts are cheap.
  *
  * Rebuild fw/firmware.hex, from examples/rv32_mcu, with
  *
@@ -36,16 +41,10 @@ void mcu_trap(uint32_t mcause)
     }
 }
 
-static void put_dec(uint32_t value)
+static void put_byte(uint32_t value)
 {
-    char digits[10];
-    int n = 0;
-    do {
-        digits[n++] = (char)('0' + value % 10u);
-        value /= 10u;
-    } while (value);
-    while (n)
-        mcu_putc(digits[--n]);
+    mcu_putc("0123456789abcdef"[(value >> 4) & 15u]);
+    mcu_putc("0123456789abcdef"[value & 15u]);
 }
 
 int main(void)
@@ -71,7 +70,7 @@ int main(void)
         if (now != presses) {
             presses = now;
             mcu_puts("button ");
-            put_dec(now);
+            put_byte(now);
             mcu_puts("\r\n");
         }
     }

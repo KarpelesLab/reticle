@@ -1,7 +1,8 @@
 # A RISC-V microcontroller to drop into a design you already have
 
 `rv32i_serial_mcu` is the smallest useful thing that turns "my FPGA design
-needs a little software" into one instance: a RV32I core, one RAM holding
+needs a little software" into one instance: `rv32i_serial`, the
+chunk-serial RV32I core, one RAM holding
 the program and its data, and four cheap peripherals, behind ports that
 need no glue. Its payload bus reaches the host design's own registers, so
 firmware can drive the design it sits in rather than only blink LEDs.
@@ -15,7 +16,7 @@ hex file the RAM loads with `$readmemh` when the FPGA is configured.
 - §4 the firmware flow
 - §5 what it costs, measured
 - §6 what was checked, and what was only read
-- §7 the core, and the switch to `rv32i_serial`
+- §7 the core, and what changed when it replaced `rv32i`
 - §8 what it does not do
 
 ## 1. The instance
@@ -38,12 +39,12 @@ rv32i_serial_mcu #(
 | Parameter | Default | Meaning |
 |-----------|---------|---------|
 | `MEM_WORDS` | 1024 | the RAM, in 32-bit words; a power of two |
-| `MEM_FILE` | `firmware.hex` | the image `$readmemh` loads, relative to where the tool runs |
+| `MEM_FILE` | `firmware.hex` | the image `$readmemh` loads, relative to where the tool runs; empty loads none |
 | `GPIO_OUT_W`, `GPIO_IN_W` | 8, 8 | 1 to 32 pins each; pins nobody reads are removed by synthesis |
 | `UART_EN`, `CLK_DIV` | 1, 521 | the transmit-only UART and its clocks per bit (at least 2) |
 | `TIMER_EN` | 1 | the free-running timer and its compare interrupt |
 | `PBUS_AW` | 8 | payload bus address width, in words |
-| `CHUNK`, `CSR` | 4, 1 | passed to `rv32i_serial` (§7); ignored by the stand-in |
+| `CHUNK`, `CSR` | 4, 1 | the core's: bits a clock (1, 2, 4, 8), and the machine-mode CSRs, traps and interrupts (§7) |
 
 `examples/rv32_mcu/rtl/rv32_mcu_top.v` is the worked example: a payload
 with three registers of its own, the MCU dropped in, and nothing else but a
@@ -89,28 +90,41 @@ Every data access has one wait state and ends the same way: `dmem_ready`
 is a flip-flop and `dmem_rdata` comes from flip-flops — the RAM's output
 register or `io_q`, which takes a peripheral or payload read the cycle it
 is served. Nothing the core drives comes back into the core through this
-module in the same cycle. That matters because in a multi-cycle core
-`dmem_addr` is the output of the address adder: the first version decoded
-it combinationally into `dmem_ready` and `dmem_rdata`, and the payload bus
-was the core's outputs wired straight out. Registering both took the
-example from 2332 LUTs and 470 flip-flops to **2240 and 541**, the read
-mux having shrunk. The depth did not fall (42 then, 43 now), and should
-not have been expected to: what is left of it is the core's own address
-adder into the RAM's address pins, which no register here can shorten
-without a second wait state.
+module in the same cycle. It was written that way against `rv32i`, whose
+`dmem_addr` is the output of its address adder: the first version decoded
+that combinationally into `dmem_ready` and `dmem_rdata`, and registering
+both took the example from 2332 LUTs and 470 flip-flops to 2240 and 541.
+With `rv32i_serial` it is what keeps the MCU out of the depth altogether:
+the example maps to **16** LUT levels on an ECP5, which is the core's own
+figure (`ip/cpu/rv32i_serial/README.md`, `CHUNK = 4`, `CSR = 1`).
 
 The two core ports share the RAM's one port. A data access has it while
 the core asks for one, chosen on `dmem_req` alone so that no decode sits
-in front of the RAM's address; a fetch waits. Both candidate cores fetch
-and access data in different states, so neither ever waits.
+in front of the RAM's address; a fetch waits. `rv32i_serial` (like
+`rv32i`) fetches and accesses data in different states, so it never waits.
 
-**The clock rate is not this module's to set, and with the stand-in core
-it is low.** `rv32i` maps to about 33 LUT levels on an ECP5 on its own
-and the MCU around it to 43, and `docs/fpga-trellis.md` found 19 levels
-too many for 60 MHz on that part and 12 enough. Reticle's ECP5 delay model
-is a count of levels, not nanoseconds, so no slack figure exists to quote.
-The example therefore runs the MCU on the board clock divided by four
-(§7 says what changes with the serial core).
+**Whether 16 levels close 60 MHz on an ECP5 is not known.**
+`docs/fpga-trellis.md` found 19 levels too many for 60 MHz on that part
+and 12 enough, and Reticle's ECP5 delay model counts levels rather than
+nanoseconds, so there is no slack figure to quote. The example runs the
+MCU at half the board clock (`SYS_DIV = 2`, 30 MHz) for its first
+bring-up, and builds at 60 MHz too (`SYS_DIV = 1`; the bitstream decodes
+with 0 unexplained bits) for the board to answer. With `CSR = 0` the core
+is 12 levels, the depth that was enough, at the price of the interrupts.
+
+At `CHUNK = 4` an instruction takes 10 to 20 clocks plus this module's
+one wait state per access: the selftest takes 199 980 clocks here, against
+51 246 for an earlier version of it on `rv32i` (it now waits longer
+between timer interrupts; see below). Two things in firmware follow:
+
+- **Leave room between timer interrupts.** crt0's trap entry saves and
+  restores sixteen registers, about twenty clocks a load or store, so a
+  handler costs on the order of a thousand clocks. A `TIMECMP` re-armed
+  closer than that lands in the past and fires only after the 2^32 wrap.
+- **Avoid divides in anything the design waits on.** RV32I has none, so
+  `/` and `%` are `__udivsi3`, thirty-two shift-and-subtract steps, and
+  `%` a multiply as well: printing a one-digit decimal number took about
+  14 000 clocks in the example's testbench. The example prints in hex.
 
 ## 4. Firmware
 
@@ -146,34 +160,40 @@ is the part C depends on.
 ## 5. What it costs
 
 Measured by `reticle fpga --bitstream` on `examples/rv32_mcu` for the
-Cynthion's `ecp5-12f-CABGA256`, with the stand-in core, the defaults above
-but four GPIO outputs, two inputs and a two-bit payload address:
+Cynthion's `ecp5-12f-CABGA256`, the defaults above but four GPIO outputs,
+two inputs and a two-bit payload address, against the core alone (its
+README's table, `CHUNK = 4`, `CSR = 1`, same part):
 
-| Resource | Used | LFE5U-12F has |
-|----------|------|---------------|
-| `LUT4` | 2240 | 12144 |
-| `CCU2C` | 158 | — |
-| `TRELLIS_FF` | 541 | 12144 |
-| `DP16KD` | 8 | 32 |
-| global clocks | 2 | 16 |
-| pads | 9 | 197 |
+| Resource | Example | Core alone | MCU and payload | LFE5U-12F has |
+|----------|---------|------------|-----------------|---------------|
+| `LUT4` | 812 | 578 | 234 | 12144 |
+| `CCU2C` | 55 | 14 | 41 | — |
+| `TRELLIS_FF` | 379 | 198 | 181 | 12144 |
+| `DP16KD` | 6 | 2 | 4 | 32 |
+| global clocks | 2 | | | 16 |
+| pads | 9 | | | 197 |
+| depth | 16 | 16 | — | |
+
+The four block RAMs of the MCU's share are the firmware RAM, one per byte
+lane, each a 2048 x 9 block of which 1024 words are used (so 8 KiB costs
+the same); the core's two are its register store, copied for its second
+read port. "MCU and payload" is everything that is not the core: the
+MCU's arbiter, decode, four peripherals and registered payload bus, and
+the example's own payload registers, window counter, divider and reset.
+Of the MCU's share the timer is the largest part — a 32-bit counter
+(sixteen carry cells), its compare register and the equality — and
+`TIMER_EN = 0` removes it. The `docs/ip-library.md` footprint table has
+the MCU alone, with every option at its default, on LUT4, LUT6, an iCE40
+HX1K and an ECP5.
 
 On a Basys 3 (`xc7a35t-cpg236`, the same example with the parameters
-`board/basys3.rcf` names) it is 1641 LUT6 at depth 8, 76 CARRY4 and 481
-flip-flops, with the firmware RAM in one initialised RAMB36E1 and the
-register file in two RAMB18E1; that bitstream too decodes with 0
-unexplained bits, and has not been loaded either.
+`board/basys3.rcf` names) it is 629 LUT6 at depth 10, 22 CARRY4, 298
+flip-flops and 4 SRL16E, with the firmware RAM in one initialised
+RAMB36E1 and the register store in two RAMB18E1; that bitstream too
+decodes with 0 unexplained bits, and has not been loaded either.
 
-The eight block RAMs are the firmware RAM (four, one per byte lane, each a
-2048 x 9 block of which 1024 words are used: 8 KiB costs the same) and the
-core's register file (four: two copies, one per read port, each 32 bits
-wide in two 18-bit blocks). Almost every LUT is the core: `rv32i` alone is
-2041 LUT4 and 360 flip-flops on an ECP5 (`docs/ip-library.md`'s footprint
-table). Everything else — the MCU's arbiter, decode, four peripherals and
-registered payload bus, and the example's own payload, window counter,
-divider and reset — is about 200 LUTs and 180 flip-flops. The timer is
-the largest single part of the MCU's share: a 32-bit counter, its compare
-register and the equality.
+With `rv32i`, the core this was first built around, the same example was
+2240 LUT4, 158 CCU2C, 541 flip-flops and 8 block RAMs at depth 43.
 
 ## 6. What was checked, and what was only read
 
@@ -198,9 +218,9 @@ Checked, by `tests/ip_rv32i_serial_mcu.rs`:
   primitive, and the firmware byte for byte in the four lanes' `INITVAL`s.
 
 Checked by hand, once, and not by a test: `reticle fpga --bitstream` on the
-example places, routes and writes a bitstream in which all 80998 set bits
+example places, routes and writes a bitstream in which all 31488 set bits
 decode back through the database, with 0 unexplained, into exactly the
-arcs the router chose.
+arcs the router chose (31812 at `SYS_DIV = 1`, and 48074 for the Basys 3).
 
 Only read, not measured: **anything on silicon.** No board has run this.
 In particular the order of a block RAM's initial contents on an ECP5 is
@@ -213,17 +233,25 @@ program whose words were where the core looked for them.
 ## 7. The core
 
 The core is one instance in `rtl/rv32i_serial_mcu.v`, marked `CORE`, and
-one `depends` line in `reticle.ip`. Today they are `rv32i`, the
-multi-cycle core, standing in for `rv32i_serial`, the chunk-serial one
-being written alongside: the ports are the same, so switching is those two
-lines (the comment at the instance has the replacement). The tests
-resolve the MCU by name and print which core they ran on.
+one `depends` line in `reticle.ip`: `rv32i_serial` at `CHUNK` and `CSR`.
+The MCU was built and tested first around `rv32i`, the multi-cycle core,
+which has the same ports, and then switched; the tests resolve the MCU by
+name and print which core they ran on, and everything in §6 passed on both
+without a change to the RTL around the instance.
 
-What the switch should change, and what to measure when it lands: the LUT
-count (the stand-in is most of the 2240), the depth (and with it whether
-the example can drop its clock divider, `SYS_DIV`), and the cycles per
-instruction, which the selftest's printed clock count shows (51 246 with
-`rv32i`).
+What the switch changed: the example went from 2240 LUT4 to 812 and from
+depth 43 to 16, and its divider from 4 to 2; the selftest went from about
+51 000 clocks to about 200 000. What it changed in firmware: the example
+prints its button count in hex, because on `rv32i_serial` the decimal
+version's two divides kept the main loop away from the LEDs for the whole
+of a button press in the testbench, and the selftest's timer interval went
+from 2000 clocks to 8000, to leave the handler room (§3). Neither was
+wrong on `rv32i`; both were too tight for a core five times slower.
+
+`CSR = 0` builds the core without CSRs, traps or interrupts: about 220
+LUT4 less, and then the timer's compare and `irq_ext` reach nothing, crt0's
+`csrw mtvec` is a no-op, and `wfi` retires at once. Set `TIMER_EN = 0` with
+it unless the firmware polls `TIMER`.
 
 ## 8. What it does not do
 

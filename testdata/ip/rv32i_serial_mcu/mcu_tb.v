@@ -22,7 +22,7 @@
 module mcu_tb;
     parameter MEM_FILE = "selftest.hex";
     parameter CLK_DIV  = 8;
-    parameter TIMEOUT  = 400000;
+    parameter TIMEOUT  = 2000000;
 
     reg clk = 1'b0;
     always #5 clk = ~clk;

@@ -452,7 +452,7 @@ const EXAMPLE_DIV: u64 = 4;
 
 /// The banner and the button line the example's firmware prints.
 const EXAMPLE_LINES: &str =
-    "\r\nrv32i_serial_mcu: hello from the payload's CPU, id 5254434c\r\nbutton 1\r\n";
+    "\r\nrv32i_serial_mcu: hello from the payload's CPU, id 5254434c\r\nbutton 01\r\n";
 
 /// The value a recorded net had at `time`.
 fn value_at(changes: &[(u64, Option<u64>)], time: u64) -> Option<u64> {

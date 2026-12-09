@@ -1,8 +1,8 @@
 // rv32_mcu_tb: the example top with its times shortened, so a simulation
 // sees the whole story in about half a million board clocks rather than
-// seconds of them. The top keeps its SYS_DIV of 4, so the MCU runs on
-// every fourth board clock, as on the board, and in MCU clocks: 8 a
-// serial bit and a blink step every 2000. The serial window is counted in
+// seconds of them. The bench sets SYS_DIV to 4 (the top's default is 2),
+// so the divider is exercised and the MCU runs on every fourth board
+// clock; in MCU clocks, 8 a serial bit and a blink step every 2000. The serial window is counted in
 // board clocks and is open from 2^10 to 2^19 of them.
 //
 // The button (active low, as on a Cynthion) is pressed from MCU clock

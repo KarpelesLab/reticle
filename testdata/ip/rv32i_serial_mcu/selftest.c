@@ -31,7 +31,11 @@
 #define BUS_IRQ_SET MCU_PBUS(3)
 #define BUS_IRQ_CLR MCU_PBUS(4)
 
-#define TICK 2000u
+/* Clocks between timer interrupts. Long enough for the handler (crt0's
+ * thirty-two saves and restores, at about twenty clocks each on the
+ * chunk-serial core) to finish well inside one, so a re-arm is never in
+ * the past. */
+#define TICK 8000u
 
 static volatile uint32_t ticks;
 static volatile uint32_t externals;

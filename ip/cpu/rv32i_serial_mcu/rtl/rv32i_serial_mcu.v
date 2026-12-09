@@ -13,12 +13,14 @@
 //   ld.lld; no RISC-V GCC is needed. `README.md` has the whole flow.
 //
 // The core
-//   The core is instantiated in exactly one place, marked CORE below. It
-//   is meant to be `rv32i_serial`, the chunk-serial RV32I core, and is
-//   `rv32i`, the multi-cycle one, until that package is in the library:
-//   the two have the same ports, so switching is that one instance (and
-//   the `depends` line of `reticle.ip`). CHUNK and CSR are passed to
-//   `rv32i_serial` and ignored by `rv32i`.
+//   `rv32i_serial`, the chunk-serial RV32I core, instantiated in exactly
+//   one place, marked CORE below. CHUNK and CSR are its parameters: bits
+//   a clock (10 to 20 clocks an instruction at 4, plus this module's wait
+//   states) and the machine-mode CSRs, traps and interrupts, without
+//   which the timer and `irq_ext` reach nothing. `rv32i`, the multi-cycle
+//   core this was first built around, has the same ports and drops into
+//   the same instance (with REGFILE_BRAM in place of CHUNK and CSR) for
+//   five times the logic and a fifth of the clocks per instruction.
 //
 // Memory map (byte addresses)
 //
@@ -50,8 +52,8 @@
 //   peripheral reads are registered into `io_q`, so no path runs from the
 //   core's outputs back to its inputs through this module. The two core
 //   ports share the RAM's one port: a data access goes first and a fetch
-//   waits for it. A core that never asks on both ports at once — both
-//   candidate cores fetch and access data in different states — never
+//   waits for it. A core that never asks on both ports at once —
+//   rv32i_serial and rv32i fetch and access data in different states — never
 //   waits for the other. A UART store while the transmitter is busy
 //   waits for it; a payload access takes one clock to register the
 //   request, then as long as the host takes to raise `pbus_ready`.
@@ -81,6 +83,7 @@ module rv32i_serial_mcu #(
     parameter integer MEM_WORDS  = 1024,
     // The firmware image `$readmemh` loads: one 32-bit word per line,
     // the word at address 0 first, as tools/rv32_firmware.sh writes it.
+    // Empty loads nothing, for a build that only measures the MCU.
     parameter         MEM_FILE   = "firmware.hex",
     // GPIO widths, 1 to 32. Pins nobody reads cost nothing: their logic
     // is removed by synthesis.
@@ -94,8 +97,8 @@ module rv32i_serial_mcu #(
     parameter integer TIMER_EN   = 1,
     // Payload bus address width, in words, 1 to 28.
     parameter integer PBUS_AW    = 8,
-    // Passed to rv32i_serial: bits per step of its datapath, and 1 for
-    // the machine-mode CSRs, traps and interrupts. Ignored by rv32i.
+    // The core's: bits per step of its datapath (1, 2, 4 or 8), and 1 for
+    // the machine-mode CSRs, traps and interrupts.
     parameter integer CHUNK      = 4,
     parameter integer CSR        = 1
 ) (
@@ -147,21 +150,12 @@ module rv32i_serial_mcu #(
 
     wire        timer_irq;
 
-    // CORE. The stand-in until `rv32i_serial` is in the library. The
-    // switch is this instance:
-    //
-    //     rv32i_serial #(
-    //         .RESET_VECTOR (32'h0000_0000),
-    //         .CHUNK        (CHUNK),
-    //         .CSR          (CSR)
-    //     ) u_cpu ( ...the same ports... , .rvfi_* left open );
-    //
-    // and `depends rv32i_serial ^1.0.0` in reticle.ip.
-    rv32i #(
+    // CORE. Its RVFI trace is not built (RVFI = 0, the default) and its
+    // `rvfi_*` ports are left open.
+    rv32i_serial #(
         .RESET_VECTOR (32'h0000_0000),
-        // The register file in block RAM, which is what keeps the
-        // multi-cycle core small; it costs no cycle.
-        .REGFILE_BRAM (1)
+        .CHUNK        (CHUNK),
+        .CSR          (CSR)
     ) u_cpu (
         .clk          (clk),
         .rst_n        (rst_n),
@@ -245,7 +239,11 @@ module rv32i_serial_mcu #(
     // The RAM
     // -----------------------------------------------------------------
     reg [31:0] mem [0:MEM_WORDS-1];
-    initial $readmemh(MEM_FILE, mem);
+    generate
+        if (MEM_FILE != "") begin : g_image
+            initial $readmemh(MEM_FILE, mem);
+        end
+    endgenerate
 
     wire [MEM_BITS-1:0] ram_index = dmem_req ? dmem_addr[MEM_BITS+1:2]
                                              : imem_addr[MEM_BITS+1:2];

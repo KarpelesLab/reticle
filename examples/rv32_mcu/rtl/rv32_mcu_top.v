@@ -23,12 +23,16 @@
 //      can shorten it without rebuilding the firmware
 //
 // THE CLOCK. The board's clock is CLK_HZ; the MCU and the payload run on
-// it divided by SYS_DIV, a power of two, from a counter bit. That is for
-// the stand-in core: `rv32i` maps to about 43 LUT levels between
-// registers on an ECP5, and docs/fpga-trellis.md found 19 too many for
-// 60 MHz there and 12 enough, so this runs it at 15 MHz. TODO(lead):
-// with `rv32i_serial` in the MCU, measure its depth and try SYS_DIV = 1.
-// The UART divisor and the blink step follow from CLK_HZ / SYS_DIV unless
+// it divided by SYS_DIV, a power of two, from a counter bit: by 2, so
+// 30 MHz on a Cynthion. The design maps to 16 LUT levels between
+// registers on an ECP5, all of them the core's (rv32i_serial at CHUNK 4
+// with CSRs is 16 on its own), and docs/fpga-trellis.md found 19 levels
+// too many for 60 MHz on that part and 12 enough. 16 is between, and
+// Reticle's ECP5 delay model counts levels rather than nanoseconds, so
+// SYS_DIV = 1 is plausible and unmeasured: an experiment for a board,
+// where 2 is the margin for a first bring-up. (The multi-cycle `rv32i`
+// this example was first built around was 43 levels and needed 4.) The
+// UART divisor and the blink step follow from CLK_HZ / SYS_DIV unless
 // they are given.
 //
 // THE SERIAL PIN ON A CYNTHION. Ball T14 is the FPGA's UART transmit pin
@@ -47,7 +51,7 @@
 module rv32_mcu_top #(
     // The board's clock, and the divider in front of the MCU (see above).
     parameter integer CLK_HZ     = 60000000,
-    parameter integer SYS_DIV    = 4,
+    parameter integer SYS_DIV    = 2,
     // MCU clocks per UART bit, for 115200 baud, rounded.
     parameter integer CLK_DIV    = (CLK_HZ / SYS_DIV + 57600) / 115200,
     // MCU clocks per step of the firmware's blink: a quarter second.
