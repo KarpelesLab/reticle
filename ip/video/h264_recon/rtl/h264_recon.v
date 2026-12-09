@@ -108,7 +108,9 @@ module h264_recon #(
     wire [3:0]  d_avail, d_frame;
     wire        d_last_col, d_last_row, d_t8x8;
     wire [2:0]  d_filt;
-    wire [95:0] d_bs;
+    wire        bs_we;
+    wire [7:0]  bs_wa;
+    wire [2:0]  bs_wd;
     wire [53:0] d_qps;
     wire [4:0]  d_off_a, d_off_b;
 
@@ -127,21 +129,22 @@ module h264_recon #(
         .d_mb_x(d_mb_x), .d_i16_mode(d_i16_mode), .d_c_mode(d_c_mode),
         .d_i4_modes(d_i4_modes), .d_avail(d_avail),
         .d_mb_y(d_mb_y), .d_last_col(d_last_col), .d_last_row(d_last_row),
-        .d_frame(d_frame), .d_filt(d_filt), .d_t8x8(d_t8x8), .d_bs(d_bs),
-        .d_qps(d_qps), .d_off_a(d_off_a), .d_off_b(d_off_b)
+        .d_frame(d_frame), .d_filt(d_filt), .d_t8x8(d_t8x8),
+        .d_qps(d_qps), .d_off_a(d_off_a), .d_off_b(d_off_b),
+        .bs_we(bs_we), .bs_wa(bs_wa), .bs_wd(bs_wd)
     );
 
     // The descriptor ring, one copy a reader.
     reg [21:0]  ring1 [0:7];    // B1: 8x8 transform, kind, QPs
     reg [82:0]  ring2 [0:7];    // B2: 8x8 transform, position, modes, availability
-    reg [183:0] ring3 [0:7];    // C: everything the filter wants
+    reg [87:0]  ring3 [0:7];    // C: everything the filter wants but bS (its own memory)
 
     always @(posedge clk) begin
         if (d_we) begin
             ring1[d_idx] <= {d_t8x8, d_kind, d_qp_y, d_qp_cb, d_qp_cr};
             ring2[d_idx] <= {d_t8x8, d_mb_x, d_kind, d_i16_mode, d_c_mode, d_i4_modes, d_avail};
             ring3[d_idx] <= {d_mb_x, d_mb_y, d_last_col, d_last_row, d_frame, d_filt, d_t8x8,
-                             d_bs, d_qps, d_off_a, d_off_b};
+                             d_qps, d_off_a, d_off_b};
         end
     end
 
@@ -156,7 +159,7 @@ module h264_recon #(
     // memory directly, in front of everything they did with it.
     reg [21:0]  r1;
     reg [82:0]  r2;
-    reg [183:0] r3;
+    reg [87:0]  r3;
     always @(posedge clk) begin
         r1 <= ring1[b1_cnt];
         r2 <= ring2[b2_cnt];
@@ -225,10 +228,11 @@ module h264_recon #(
     h264_deblock #(.MAX_W_MBS(MAX_W_MBS)) deblock (
         .clk(clk), .rst_n(rst_n),
         .go(c_go), .busy(c_busy), .done(c_done),
-        .mb_x(r3[183:177]), .mb_y(r3[176:170]),
-        .last_col(r3[169]), .last_row(r3[168]), .frame(r3[167:164]),
-        .filt_left(r3[161]), .filt_top(r3[162]), .filt_inner(r3[163]),
-        .t8x8(EN_8X8 != 0 && r3[160]), .bs(r3[159:64]),
+        .mb_x(r3[87:81]), .mb_y(r3[80:74]),
+        .last_col(r3[73]), .last_row(r3[72]), .frame(r3[71:68]),
+        .filt_left(r3[65]), .filt_top(r3[66]), .filt_inner(r3[67]),
+        .t8x8(EN_8X8 != 0 && r3[64]),
+        .slot(c_cnt), .bs_we(bs_we), .bs_wa(bs_wa), .bs_wd(bs_wd),
         .qp_y(r3[15:10]), .qp_y_left(r3[21:16]), .qp_y_top(r3[27:22]),
         .qp_cb(r3[33:28]), .qp_cb_left(r3[39:34]), .qp_cb_top(r3[45:40]),
         .qp_cr(r3[51:46]), .qp_cr_left(r3[57:52]), .qp_cr_top(r3[63:58]),

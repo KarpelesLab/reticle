@@ -31,7 +31,7 @@ use std::path::Path;
 
 use reticle::diag::Diagnostics;
 use reticle::ir::Design;
-use reticle::logic::{Bit, Logic};
+use reticle::logic::Logic;
 use reticle::sim::{NetHandle, SimOptions, Simulator};
 use reticle::source::SourceMap;
 use reticle::verilog::{Dialect, ElabOptions, NoIncludes, elaborate, parse_source};
@@ -108,20 +108,6 @@ fn si(v: usize) -> i32 {
 
 fn word(width: u32, value: u64) -> Logic {
     Logic::from_u64(value, width)
-}
-
-/// A value wider than 64 bits.
-fn logic_u128(width: u32, value: u128) -> Logic {
-    let bits: Vec<Bit> = (0..width)
-        .map(|i| {
-            if value >> i & 1 == 1 {
-                Bit::One
-            } else {
-                Bit::Zero
-            }
-        })
-        .collect();
-    Logic::from_bits(&bits)
 }
 
 /// A net of the top instance.
@@ -2783,7 +2769,10 @@ fn deblock_filters_pictures_as_8_7_says() {
             ("filt_top", 1),
             ("filt_inner", 1),
             ("t8x8", 1),
-            ("bs", 96),
+            ("slot", 3),
+            ("bs_we", 1),
+            ("bs_wa", 8),
+            ("bs_wd", 3),
             ("qp_y", 6),
             ("qp_y_left", 6),
             ("qp_y_top", 6),
@@ -2865,13 +2854,21 @@ fn deblock_filters_pictures_as_8_7_says() {
             b.set("filt_left", u64::from(prm.filt_left));
             b.set("filt_top", u64::from(prm.filt_top));
             b.set("filt_inner", u64::from(prm.filt_inner));
-            b.set(
-                "bs",
-                u64::try_from(prm.bs & u128::from(u64::MAX)).expect("low"),
-            );
-            // `set` takes 64 bits; the top 32 of `bs` go through a wider Logic.
-            let bs_net = top_net(&b.sim, "bs");
-            b.sim.set(bs_net, logic_u128(96, prm.bs));
+            // The boundary strengths into their memory, at this
+            // macroblock's place of eight, one a cycle as stage A writes
+            // them.
+            let slot = u64::try_from(addr % 8).expect("small");
+            b.set("slot", slot);
+            b.set("bs_we", 1);
+            for seg in 0..32u64 {
+                b.set("bs_wa", slot << 5 | seg);
+                b.set(
+                    "bs_wd",
+                    u64::try_from(prm.bs >> (3 * seg) & 7).expect("three bits"),
+                );
+                b.cycle();
+            }
+            b.set("bs_we", 0);
             for (k, name) in [
                 "qp_y",
                 "qp_y_left",

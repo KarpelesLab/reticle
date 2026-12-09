@@ -153,10 +153,14 @@ module h264_tokin #(
     output reg  [3:0]   d_frame,
     output reg  [2:0]   d_filt,           // {inner, top, left}
     output reg          d_t8x8,
-    output reg  [95:0]  d_bs,
     output reg  [53:0]  d_qps,            // 9 QPs: y, y_left, y_top, cb, cb_left, cb_top, cr, ...
     output reg  [4:0]   d_off_a,
-    output reg  [4:0]   d_off_b
+    output reg  [4:0]   d_off_b,
+    // The 32 boundary strengths, one a cycle as S_BS derives them, into
+    // h264_deblock's memory of them at {macroblock a_cnt % 8, segment}.
+    output reg          bs_we,
+    output reg  [7:0]   bs_wa,
+    output reg  [2:0]   bs_wd
 );
     // -----------------------------------------------------------------
     // Tags
@@ -492,7 +496,6 @@ module h264_tokin #(
     reg        in_mb;
     reg [5:0]  step;
     reg [23:0] pcm_data;
-    reg [95:0] bs;
     reg [12:0] addr;                   // CurrMbAddr
 
     wire [2:0] a_ahead_b1 = a_cnt - b1_cnt;
@@ -673,7 +676,7 @@ module h264_tokin #(
             blk_open <= 1'b0; blk <= 5'd0; blk_zz <= 1'b0; mask <= {MSKW{1'b0}};
             blk8_r <= 1'b0; blk_c7_r <= 1'b0; m8_b <= 2'd0; m8_n <= 2'd0; m8_end <= 1'b0;
             pcm_n <= 9'd0; pcm_k <= 2'd0; pcm_data <= 24'd0;
-            bs <= 96'd0; addr <= 13'd0;
+            bs_we <= 1'b0; bs_wa <= 8'd0; bs_wd <= 3'd0; addr <= 13'd0;
             l_intra <= 1'b0; l_qp <= 6'd0; l_nz <= 4'd0;
             ul_intra <= 1'b0; tc_intra <= 1'b0;
             t_info_q <= 11'd0; tmv_ra <= 9'd0; tmv_we <= 1'b0; tmv_wa <= 9'd0; tmv_wd <= 77'd0;
@@ -685,7 +688,7 @@ module h264_tokin #(
             d_qp_cr <= 6'd0; d_mb_x <= 7'd0; d_i16_mode <= 2'd0; d_c_mode <= 2'd0;
             d_i4_modes <= 64'd0; d_avail <= 4'd0; d_mb_y <= 7'd0; d_last_col <= 1'b0;
             d_last_row <= 1'b0; d_frame <= 4'd0; d_filt <= 3'd0; d_t8x8 <= 1'b0;
-            d_bs <= 96'd0; d_qps <= 54'd0; d_off_a <= 5'd0; d_off_b <= 5'd0;
+            d_qps <= 54'd0; d_off_a <= 5'd0; d_off_b <= 5'd0;
             has0 <= 16'd0; has1 <= 16'd0; mvx_h <= 14'd0;
             for (i = 0; i < 4; i = i + 1) begin
             end
@@ -700,7 +703,11 @@ module h264_tokin #(
 
             // The segment read last cycle, compared now.
             bq_v <= (st == S_BS) && !step[5];
-            if (bq_v) bs[3 * bq_step +: 3] <= s_bs;
+            // (Until 10 December 2026 they were kept here, 96 flip-flops,
+            // and went into the descriptor with the rest.)
+            bs_we <= bq_v;
+            bs_wa <= {a_cnt, bq_step};
+            bs_wd <= s_bs;
 
             case (st)
                 S_TOK: if (take) begin
@@ -934,7 +941,6 @@ module h264_tokin #(
                                        (mb_y != 7'd0) && (idc != 2'd1) && !(idc == 2'd2 && !in_q[1]),
                                        (mb_x != 7'd0) && (idc != 2'd1) && !(idc == 2'd2 && !in_q[0])};
                         d_t8x8     <= t8x8;
-                        d_bs       <= bs;
                         d_qps      <= {qpc_q, top_qp, l_qp, qp_dbf};
                         d_off_a    <= off_a;
                         d_off_b    <= off_b;

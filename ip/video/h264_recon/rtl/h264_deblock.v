@@ -79,10 +79,13 @@
 //   Chroma likewise with rows 0..5 and 6..7.
 //
 // The parameters of the macroblock (all held from `go` to `done`)
-//   `bs` holds 32 boundary strengths, three bits each: vertical edge e
-//   (x = 4e) segment k (rows 4k..4k+3) at [3 * (4e + k) +: 3], horizontal
-//   edge e (y = 4e) segment k (columns 4k..4k+3) at [48 + 3 * (4e + k) +: 3],
-//   already derived by 8.7.2.1 upstream. A chroma edge takes the bS of
+//   The 32 boundary strengths, three bits each, already derived by
+//   8.7.2.1 upstream, are in a memory of their own here, written through
+//   `bs_*` at {macroblock % 8, segment} and read at `slot`, the
+//   macroblock's: vertical edge e (x = 4e) segment k (rows 4k..4k+3) at
+//   segment 4e + k, horizontal edge e (y = 4e) segment k (columns
+//   4k..4k+3) at 16 + 4e + k. (Until 10 December 2026 they came as a
+//   96-bit input with the rest of the descriptor, in that order.) A chroma edge takes the bS of
 //   the luma edge through the luma sample (2x, 2y) (8.7.2's chroma rule):
 //   chroma edge 0 is luma edge 0, chroma edge 1 (x or y = 4) luma edge 2,
 //   and chroma line l segment l / 2.
@@ -132,7 +135,10 @@ module h264_deblock #(
     input  wire        filt_top,
     input  wire        filt_inner,
     input  wire        t8x8,
-    input  wire [95:0] bs,
+    input  wire [2:0]  slot,
+    input  wire        bs_we,
+    input  wire [7:0]  bs_wa,
+    input  wire [2:0]  bs_wd,
     input  wire [5:0]  qp_y,
     input  wire [5:0]  qp_y_left,
     input  wire [5:0]  qp_y_top,
@@ -368,13 +374,11 @@ module h264_deblock #(
     // The edge's luma edge index and the segment the line is in.
     wire [1:0] f_le   = f_luma ? f_eb : {f_eb[0], 1'b0};
     wire [1:0] seg    = f_luma ? f_pos[3:2] : f_pos[2:1];
-    reg  [2:0] op_bs_raw;
-    integer bi;
-    always @* begin
-        op_bs_raw = 3'd0;
-        for (bi = 0; bi < 32; bi = bi + 1)
-            if ({!f_vert, f_le, seg} == bi) op_bs_raw = bs[3 * bi +: 3];
+    reg  [2:0] bsm [0:255];
+    always @(posedge clk) begin
+        if (bs_we) bsm[bs_wa] <= bs_wd;
     end
+    wire [2:0] op_bs_raw = bsm[{slot, !f_vert, f_le, seg}];
 
     // Is this edge filtered at all?
     wire mb_edge  = (f_eb == 2'd0);
