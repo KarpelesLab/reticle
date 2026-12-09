@@ -29,7 +29,9 @@
 #![cfg(feature = "fpga")]
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "cli")]
+use std::path::PathBuf;
 
 use reticle::fpga::device::PinKind;
 use reticle::fpga::xray::{SpeedGrade, XrayDatabase, XrayOptions};
@@ -220,6 +222,7 @@ fn the_fbg484_opens_on_its_own_fabric() {
     );
 }
 
+#[cfg(feature = "cli")]
 fn testdata() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fpga/xc7a200t")
 }
