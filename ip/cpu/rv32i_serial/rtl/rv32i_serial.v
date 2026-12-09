@@ -727,7 +727,6 @@ module rv32i_serial #(
     wire signed_cmp = is_br ? ~f3[1] : ~f3[0];
     wire lt_now  = ~cout_a ^ (signed_cmp & (op_a[C-1] ^ ~op_b[C-1]));
     wire eq_now  = (sum == {C{1'b0}});
-    wire taken_f = f3[2] ? (f3[0] ^ lt_now) : (f3[0] ^ (eq_q & eq_now));
     wire taken_q = f3[2] ? (f3[0] ^ lt_q) : (f3[0] ^ eq_q);
 
     // -----------------------------------------------------------------
@@ -825,11 +824,21 @@ module rv32i_serial #(
     wire dec_trap  = illegal | is_ecall | is_ebreak | jal_mis;
     wire wfi_hold  = is_wfi & ~irq_pend;
     wire dec_now   = st_exec & ~run & dec_trap;
-    wire late_trap = last & st_exec & (((is_ld | is_st) & mis_ls)
-                   | (is_jalr & lo2[1]) | (is_br & taken_f & ir[8]));
+    wire late_trap = last & st_exec & (((is_ld | is_st) & mis_ls) | (is_jalr & lo2[1]));
+    // A taken branch to a target that is not a multiple of four traps at
+    // EXEC2's prime clock, from the comparison EXEC registered, and that
+    // clock serves as the trap pass's prime: the next is its first step.
+    // A branch always has an EXEC2 and nothing has moved by its prime
+    // (the pc advances only in EXEC2's steps); that prime reads row 63 on
+    // both ports, as the trap pass's own would (a branch's TRAP1 takes
+    // mtval from the pc and the immediate, and with CSR = 0 TRAP2 reads
+    // nothing), and loads the same immediate. So the trap takes the very
+    // clocks it took when it was decided at EXEC's last step, from the
+    // adder's comparison, which put the adder in front of `state`.
+    wire br_trap   = st_exec2 & ~run & is_br & taken_q & ir[8];
     wire end_insn  = last & ((st_exec & one_pass) | st_exec2 | st_load | st_trap2);
     wire irq_take  = end_insn & irq_now;
-    wire exc_take  = dec_now | late_trap;
+    wire exc_take  = dec_now | late_trap | br_trap;
     wire enter     = exc_take | irq_take;
     // The clock pc_q takes an interrupt's mepc, for dbg_pc: TRAP1's prime.
     wire irq_report = st_trap1 & ~run & irq_t;
@@ -882,6 +891,7 @@ module rv32i_serial #(
                         else if (is_csr)        state <= S_LOAD;
                     end
                 end
+                S_EXEC2: if (br_trap) state <= S_TRAP;
                 S_MEM:   if (dmem_ready) state <= S_LOAD;
                 S_TRAP1: if (last) state <= S_TRAP2;
                 default: ;

@@ -18,6 +18,7 @@
 //! | `a_recursive_function_on_the_stack` | Fibonacci of 12 by the definition, every frame on a stack |
 //! | `traps_csrs_and_interrupts` | ECALL, EBREAK, an illegal word, misaligned loads, stores, JAL, JALR and a taken branch, each with the `mcause`, `mepc` and `mtval` the privileged manual and `tools/rv32imac_model.py` give; the CSRs read and written; an unknown CSR and a write to a read-only one; the three interrupts with their causes and priority; WFI woken by a line; a `dbg_trap` pulse for each trap, with `dbg_pc` its `mepc`, in the first clock of the handler's fetch for an exception and an interrupt alike |
 //! | `without_csrs_every_exception_goes_to_the_trap_vector` | with CSR = 0, an illegal word, every SYSTEM instruction, a misaligned load, store, jump or taken branch each go to `TRAP_VECTOR` having changed nothing, with a `dbg_trap` pulse naming it; what must not trap does not |
+//! | `misaligned_branches_trap_only_when_taken` | each of the six branches to a misaligned target, taken and not, forwards and backwards, with and without CSRs: a trap exactly when taken, with `mcause` 0, `mepc` the branch and `mtval` the target (or to `TRAP_VECTOR`), coming back after the branch, in the clocks the README gives |
 //! | `garbage_in_the_register_store_changes_nothing` | with the register store filled with ones or random values before reset, x0, the CSR immediates, the specified reset values, the low bits of `mtvec` and `mepc`, a trap and RVFI's x0 are all still right |
 //! | `the_register_store_never_reads_where_it_writes` | the cases that once read the store where it was being written in the same clock no longer do |
 //! | `cycles_per_instruction_class` | the clocks each class of instruction takes, counted between retirements, equal the formula the README gives, at every width |
@@ -187,6 +188,12 @@ struct Bench<'d> {
     trap_pcs: Vec<u32>,
     /// `imem_req` and `imem_addr` in the clock of every `dbg_trap` pulse.
     trap_fetches: Vec<(u32, u32)>,
+    /// The clock of the last `dbg_retire` pulse.
+    retire_at: u64,
+    /// Clocks from the last `dbg_retire` pulse to each `dbg_trap` pulse:
+    /// for an exception, from the first clock of the faulting
+    /// instruction's fetch to the first of the handler's.
+    trap_spans: Vec<u64>,
     /// Records `RVFI = 1` gave that named x0 as a source.
     rvfi_x0_reads: u64,
 }
@@ -299,6 +306,8 @@ impl<'d> Bench<'d> {
             traps: 0,
             trap_pcs: Vec::new(),
             trap_fetches: Vec::new(),
+            retire_at: 0,
+            trap_spans: Vec::new(),
             rvfi_x0_reads: 0,
         };
         for net in [
@@ -453,6 +462,7 @@ impl<'d> Bench<'d> {
         self.cycles += 1;
         if self.get(self.n.dbg_retire) != 0 {
             self.retired += 1;
+            self.retire_at = self.cycles;
         }
         if self.get(self.n.dbg_trap) != 0 {
             self.traps += 1;
@@ -460,6 +470,7 @@ impl<'d> Bench<'d> {
             self.trap_pcs.push(pc);
             let fetch = (self.get(self.n.imem_req), self.get(self.n.imem_addr));
             self.trap_fetches.push(fetch);
+            self.trap_spans.push(self.cycles - self.retire_at);
         }
         if let Some([valid, rs1, rs1v, rs2, rs2v]) = self.n.rvfi
             && self.get(valid) != 0
@@ -1291,6 +1302,152 @@ fn without_csrs_every_exception_goes_to_the_trap_vector() {
                     (1, TRAP_VECTOR),
                     "CHUNK={chunk}: trap {i}: [imem_req, imem_addr] with dbg_trap"
                 );
+            }
+        }
+    }
+}
+
+/// **A taken branch to an address that is not a multiple of four traps,
+/// and an untaken one does not**, for all six branches over operands that
+/// make each of them go both ways, forwards and backwards, at every width,
+/// with and without CSRs, with and without wait states.
+///
+/// With `CSR = 1` each trap is checked for `mcause` 0, `mepc` the branch
+/// and `mtval` its target; with `CSR = 0` for going to `TRAP_VECTOR`. For
+/// both: the number of traps, `dbg_pc` at each `dbg_trap` (the branch),
+/// the handler's fetch in that clock, that the program goes on at the
+/// instruction after the branch either way (never at the target), and —
+/// without wait states — the clocks from the branch's fetch to the
+/// handler's: 3N + 4 with CSRs and 2N + 3 without, what they were when the
+/// trap was decided at `EXEC`'s last step rather than at `EXEC2`'s prime.
+///
+/// Would catch: a misaligned branch that traps when not taken, or not
+/// when taken, for any condition or sign of offset; a trap with the wrong
+/// cause, `mepc` or `mtval`; one that goes to the target, or comes back
+/// anywhere but after the branch; a trap a clock longer or shorter. Each
+/// of the first three was planted in the RTL and this test failed on it
+/// (2026-12-10). Would not catch: a branch whose condition is wrong in a
+/// way `branches_jumps_and_links` does not see either; offsets whose bit
+/// 1 is clear (those are aligned, and that test takes them).
+#[test]
+fn misaligned_branches_trap_only_when_taken() {
+    let Some(text) = source() else { return };
+    type Branch = fn(u32, u32, i32) -> u32;
+    let branches: [(&str, Branch); 6] = [
+        ("beq", asm::beq),
+        ("bne", asm::bne),
+        ("blt", asm::blt),
+        ("bge", asm::bge),
+        ("bltu", asm::bltu),
+        ("bgeu", asm::bgeu),
+    ];
+    let pairs: [(u32, u32); 6] = [
+        (5, 5),
+        (5, 7),
+        (7, 5),
+        (0xFFFF_FFFF, 1),
+        (1, 0xFFFF_FFFF),
+        (0x8000_0000, 0x7FFF_FFFF),
+    ];
+    let offsets = [6, -2, 10, -6, 2];
+    for csr in [0, 1] {
+        // The handler counts traps in x29, logs (mcause, mepc, mtval) from
+        // x28 up when there are CSRs, and goes back to x30.
+        let (log_reg, t) = (28, 31);
+        let mut h = Prog::default();
+        if csr == 1 {
+            for (i, c) in [MCAUSE, MEPC, MTVAL].into_iter().enumerate() {
+                h.emit(asm::csrrs(t, c, 0))
+                    .emit(asm::sw(t, log_reg, 4 * i as i32));
+            }
+            h.emit(asm::addi(log_reg, log_reg, 12));
+        }
+        h.emit(asm::addi(29, 29, 1)).emit(asm::jalr(0, 30, 0));
+        let handler = h.finish();
+
+        let mut c = Checked::new();
+        c.p.li(log_reg, LOG).li(29, 0).li(7, 0);
+        if csr == 1 {
+            c.p.li(5, HANDLER).emit(asm::csrrw(0, MTVEC, 5));
+        }
+        let mut traps: Vec<(u32, u32)> = Vec::new();
+        let mut cases = 0;
+        let mut k = 0;
+        for (a, b) in pairs {
+            c.p.li(5, a).li(6, b);
+            for (name, f) in branches {
+                let taken = match name {
+                    "beq" => a == b,
+                    "bne" => a != b,
+                    "blt" => (a as i32) < (b as i32),
+                    "bge" => (a as i32) >= (b as i32),
+                    "bltu" => a < b,
+                    _ => a >= b,
+                };
+                let off = offsets[k % offsets.len()];
+                k += 1;
+                // x30 is the address after the branch, where the handler
+                // returns to; x7 counts the arrivals there.
+                c.p.emit(asm::auipc(30, 0)).emit(asm::addi(30, 30, 12));
+                let at = c.p.at();
+                if taken {
+                    traps.push((at, at.wrapping_add(off as u32)));
+                }
+                c.p.emit(f(5, 6, off)).emit(asm::addi(7, 7, 1));
+                cases += 1;
+            }
+        }
+        c.check(29, traps.len() as u32);
+        c.check(7, cases);
+        c.p.halt();
+        let mut program = c.p.finish();
+        let at = (HANDLER / 4) as usize;
+        assert!(program.len() <= at, "the program runs into the handler");
+        program.resize(at, 0);
+        program.extend(handler);
+        let vector = format!("32'h{HANDLER:08x}");
+
+        for chunk in WIDTHS {
+            let design = design_with(&text, chunk, csr, 0, &[("TRAP_VECTOR", vector.as_str())]);
+            let n = u64::from(32 / chunk);
+            for stalls in [0, 3] {
+                let seed = 0xB4 + u64::from(chunk) + 16 * u64::from(csr);
+                let mut bench = Bench::new(&design, &program, stalls, seed);
+                bench.run(200_000 * (1 + stalls));
+                let at = format!("CSR={csr} CHUNK={chunk} stalls={stalls}");
+                for (i, want) in c.expect.iter().enumerate() {
+                    let got = bench.word(RESULTS + 4 * i as u32);
+                    assert_eq!(got, *want, "{at}: result {i}: {got:#x} for {want:#x}");
+                }
+                let pcs: Vec<u32> = traps.iter().map(|(pc, _)| *pc).collect();
+                assert_eq!(bench.trap_pcs, pcs, "{at}: dbg_pc at each dbg_trap");
+                for (i, fetch) in bench.trap_fetches.iter().enumerate() {
+                    assert_eq!(
+                        *fetch,
+                        (1, HANDLER),
+                        "{at}: trap {i}: [imem_req, imem_addr] with dbg_trap"
+                    );
+                }
+                if csr == 1 {
+                    for (i, (pc, target)) in traps.iter().enumerate() {
+                        let entry = LOG + 12 * i as u32;
+                        let got = [0, 4, 8].map(|o| bench.word(entry + o));
+                        assert_eq!(
+                            got,
+                            [0, *pc, *target],
+                            "{at}: trap {i}: [mcause, mepc, mtval]"
+                        );
+                    }
+                }
+                if stalls == 0 {
+                    let want = if csr == 1 { 3 * n + 4 } else { 2 * n + 3 };
+                    for (i, span) in bench.trap_spans.iter().enumerate() {
+                        assert_eq!(
+                            *span, want,
+                            "{at}: trap {i}: clocks from the branch's fetch to the handler's"
+                        );
+                    }
+                }
             }
         }
     }

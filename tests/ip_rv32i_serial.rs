@@ -1079,8 +1079,8 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "a misaligned branch traps when not taken",
         file: "rv32i_serial.v",
-        find: "(is_br & taken_f & ir[8])",
-        replace: "(is_br & ir[8])",
+        find: "is_br & taken_q & ir[8];",
+        replace: "is_br & ir[8];",
     },
     Fault {
         name: "an interrupt ignores mstatus.MIE",
