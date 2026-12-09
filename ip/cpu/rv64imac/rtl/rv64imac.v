@@ -90,7 +90,7 @@ module rv64imac #(
     parameter        EXT_M        = 1,
     // With EXT_M, 1 builds the divisions too; 0 is Zmmul.
     parameter        DIVIDER      = 1,
-    // 1 multiplies with one 65 x 65 product, three clocks in execute; 0
+    // 1 multiplies with a 65 x 65 product in two clocks, four in execute; 0
     // by shift and add, sixty-six.
     parameter        MUL_FAST     = 1,
     // 1 builds LR, SC and the AMOs, .W and .D.
@@ -315,7 +315,9 @@ module rv64imac #(
     // out of whether everything behind D moves, and an adder after it was
     // on the core's longest path.
     wire [62:0] q_pc_1 = q_pc + 63'd1;
-    wire [62:0] q_pc_2 = q_pc + 63'd2;
+    // (Written apart so that synthesis does not share one adder between
+    // them behind a multiplexer on its operand, which it did.)
+    wire [62:0] q_pc_2 = {q_pc[62:1] + 62'd1, q_pc[0]};
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
