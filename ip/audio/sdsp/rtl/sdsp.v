@@ -130,7 +130,17 @@
 //   `overrun` goes high, and stays, if a `tick` arrives before the
 //   sample before it is finished: the samples are then wrong, and the
 //   clock is too slow for the rate asked of it.
-module sdsp (
+module sdsp #(
+    // 1 builds the save-state read/write paths of the three memories
+    // (`regs`, `vst`, `fir`). At 0 (the default) every one of those paths
+    // is a compile-time-dead branch of a `SS_ENABLE`-gated condition, so
+    // each memory keeps its single functional read and write port and
+    // infers as block or distributed RAM — a consumer that does not save
+    // state, `snes_apu` among them, pays nothing and ties the ports off.
+    // The scalar `ss_o`/`ss_i` capture is always driven; the scalars are
+    // flip-flops either way. See `regs`, `vst` and `fir` below.
+    parameter SS_ENABLE = 0
+) (
     input  wire        clk,
     input  wire        rst_n,
 
@@ -156,21 +166,38 @@ module sdsp (
     output wire        busy,
     output reg         overrun,
 
-    // Save-state. `ss_o` is every functional scalar flip-flop of this
-    // block, plus the eight voices' state (`vst`) and the echo history
-    // ring (`fir`) — both short arrays — concatenated in the fixed order
-    // laid out at the `SS_*` localparams below. To restore, drive `ss_i`
-    // with a value previously read from `ss_o` and raise `ss_we` for one
-    // clock in a clock the block is idle in (`busy` low — between
-    // samples); that whole state is loaded on the edge. Width is `SS_W`.
+    // Save-state. `ss_o` carries every functional scalar flip-flop of this
+    // block, in the fixed order laid out at the `SS_*` localparams below.
+    // To restore the scalars, drive `ss_i` with a value previously read
+    // from `ss_o` and raise `ss_we` for one clock in a clock the block is
+    // idle in (`busy` low — between samples); they load on the edge. Width
+    // is `SS_W`. (The upper bits of the vector, above the scalars, are a
+    // reserved, always-zero region: the three memories used to ride there
+    // but now have byte/word-addressed ports of their own — see below —
+    // and the region is kept only so the vector width, and the tie-off a
+    // consumer writes, does not change with `SS_ENABLE`.)
     //
-    // The 128-entry register file is block-RAM-shaped, so it is not in
-    // the vector: it is saved and restored a byte at a time through
-    // `ss_reg_*`, the way the sound RAM behind `mem_*` is (that RAM is
-    // the parent's, and is saved there, not here). `ss_reg_dout` is
-    // `regs[ss_reg_addr]` combinationally; `ss_reg_we` with `ss_reg_addr`
-    // and `ss_reg_din` writes one register. Stream all 128 with the block
-    // held (`stall` high) so its own accesses stand aside.
+    // Three memories are too RAM-shaped to ride a wire vector — reading
+    // all of their entries at once would be a read port per entry and would
+    // force them to flip-flops — so each has an addressed save port that
+    // borrows its one functional read and write port the way the ppu2c02
+    // OAM port does, live only when `SS_ENABLE` builds it:
+    //
+    //   * the 128-entry register file `regs`, a byte at a time through
+    //     `ss_reg_*` (the way the sound RAM behind `mem_*` is; that RAM is
+    //     the parent's, saved there, not here);
+    //   * the eight voices' decode/envelope state `vst`, one 143-bit entry
+    //     at a time through `ss_vst_*`;
+    //   * the echo history ring `fir`, one 30-bit entry at a time through
+    //     `ss_fir_*`.
+    //
+    // For each: `*_dout` is the addressed entry combinationally when the
+    // port is built and a compile-time zero otherwise (so the extra,
+    // asynchronous read port folds away and the memory keeps its one
+    // functional read); `*_we` with `*_addr` and `*_din` writes one entry
+    // through the one write port, muxed so the memory stays single-write.
+    // Stream every entry with the block held (`stall` high) so its own
+    // accesses stand aside.
     //
     // Two one-clock pipeline registers are deliberately left out: the
     // Gaussian ROM's output and `regs_q`, the register-file read latch.
@@ -181,10 +208,20 @@ module sdsp (
     input  wire [2298:0] ss_i,
     input  wire          ss_we,
 
-    input  wire [6:0]    ss_reg_addr,
-    input  wire          ss_reg_we,
-    input  wire [7:0]    ss_reg_din,
-    output wire [7:0]    ss_reg_dout
+    input  wire [6:0]     ss_reg_addr,
+    input  wire           ss_reg_we,
+    input  wire [7:0]     ss_reg_din,
+    output wire [7:0]     ss_reg_dout,
+
+    input  wire [2:0]     ss_vst_addr,
+    input  wire           ss_vst_we,
+    input  wire [142:0]   ss_vst_din,
+    output wire [142:0]   ss_vst_dout,
+
+    input  wire [2:0]     ss_fir_addr,
+    input  wire           ss_fir_we,
+    input  wire [29:0]    ss_fir_din,
+    output wire [29:0]    ss_fir_dout
 );
     // -----------------------------------------------------------------
     // States. One state is one clock in which the block is not held.
@@ -253,19 +290,19 @@ module sdsp (
 
     // -----------------------------------------------------------------
     // Save-state layout — the bit offset of each block inside ss_o/ss_i.
-    // SS_W = 2299 bits total. (The register file is not here; it has its
-    // own byte-wide port.)
+    // SS_W = 2299 bits total.
     //
     //   [914:0]       the scalar flip-flops (SS_SCALAR). The order
     //                 matches the one concatenation that reads them and
     //                 the one that restores them, so the two cannot drift
     //                 apart silently.
-    //   vst[0..7]     each voice's decode/envelope state (SS_VST)
-    //   fir[0..7]     the echo history ring              (SS_FIR)
-    //
-    // `vst` and `fir` are eight-deep, so putting them on `ss_o` makes
-    // them flip-flops, which for eight entries is the cheaper form in any
-    // case.
+    //   [2298:915]    a reserved, always-zero region (SS_VST..). The three
+    //                 memories (`regs`, `vst`, `fir`) used to ride here; to
+    //                 keep them inferring as RAM they moved to addressed
+    //                 ports, and this region stays only so the vector width
+    //                 — and a consumer's tie-off — does not change. `SS_VST`
+    //                 and `SS_FIR` now name only the start of that region,
+    //                 which `ss_o` drives to zero.
     // -----------------------------------------------------------------
     localparam SS_SCALAR   = 0;
     localparam SS_SCALAR_W = 915;
@@ -310,13 +347,33 @@ module sdsp (
     wire       rw_en   = reg_wr | (go & e_wreq);
     wire [6:0] rw_addr = reg_wr ? reg_addr : e_waddr;
     wire [7:0] rw_data = reg_wr ? reg_wdata : e_wdata;
-    // The register file's save port: one write from `ss_reg_*` muxed into
-    // the one write port (so the file stays a single-write-port memory),
-    // and a combinational read of the addressed byte.
-    assign ss_reg_dout = regs[ss_reg_addr];
+    // The register file's save port borrows the one write port and the one
+    // read port, the way the ppu2c02 OAM port does. The write address, data
+    // and enable, and the read of the addressed byte, are selected by a
+    // `generate` on `SS_ENABLE`: when it is zero the save side is not
+    // elaborated at all — the write reduces to the one functional
+    // `regs[rw_addr] <= rw_data` and `ss_reg_dout` is a constant — so the
+    // file keeps one clocked read and one write and infers as block RAM
+    // with no extra logic. When the port is built the write is one muxed
+    // statement (still one write port) and the read is combinational.
+    wire [6:0] reg_wr_at;
+    wire [7:0] reg_wr_d;
+    wire       reg_wr_en;
+    generate
+        if (SS_ENABLE != 0) begin : g_reg_sv
+            assign ss_reg_dout = regs[ss_reg_addr];
+            assign reg_wr_at   = ss_reg_we ? ss_reg_addr : rw_addr;
+            assign reg_wr_d    = ss_reg_we ? ss_reg_din  : rw_data;
+            assign reg_wr_en   = ss_reg_we | rw_en;
+        end else begin : g_reg_plain
+            assign ss_reg_dout = 8'h00;
+            assign reg_wr_at   = rw_addr;
+            assign reg_wr_d    = rw_data;
+            assign reg_wr_en   = rw_en;
+        end
+    endgenerate
     always @(posedge clk) begin
-        if (ss_reg_we)  regs[ss_reg_addr] <= ss_reg_din;
-        else if (rw_en) regs[rw_addr] <= rw_data;
+        if (reg_wr_en) regs[reg_wr_at] <= reg_wr_d;
         regs_q <= regs[rr_addr];
     end
 
@@ -360,20 +417,34 @@ module sdsp (
     reg  [142:0] vst [0:7];
     reg          vst_we;
     wire [142:0] vst_r = vst[v];
-    always @(posedge clk) begin
-        if (ss_we) begin
-            vst[0] <= ss_i[SS_VST + 0 * 143 +: 143];
-            vst[1] <= ss_i[SS_VST + 1 * 143 +: 143];
-            vst[2] <= ss_i[SS_VST + 2 * 143 +: 143];
-            vst[3] <= ss_i[SS_VST + 3 * 143 +: 143];
-            vst[4] <= ss_i[SS_VST + 4 * 143 +: 143];
-            vst[5] <= ss_i[SS_VST + 5 * 143 +: 143];
-            vst[6] <= ss_i[SS_VST + 6 * 143 +: 143];
-            vst[7] <= ss_i[SS_VST + 7 * 143 +: 143];
-        end else if (vst_we) begin
-            vst[v] <= {w_addr, w_cnt, w_hdr, w_byte, w_frac, w_gpos, w_need,
-                       t0, t1, t2, t3, w_env, w_hid, w_est, w_kd, w_first};
+    wire [142:0] vst_pack =
+        {w_addr, w_cnt, w_hdr, w_byte, w_frac, w_gpos, w_need,
+         t0, t1, t2, t3, w_env, w_hid, w_est, w_kd, w_first};
+    // The save port borrows the one read and the one write port, selected by
+    // a `generate` on `SS_ENABLE` exactly as the register file above. At the
+    // default the save side is not elaborated — the write reduces to the one
+    // functional `vst[v] <= vst_pack` and `ss_vst_dout` is a constant — so
+    // `vst` keeps one read (`vst_r`) and one write (`vst_we`) and infers as
+    // distributed RAM with no extra logic. When built, the write is one
+    // muxed statement (one write port) and the read is combinational.
+    wire [2:0]   vst_wr_at;
+    wire [142:0] vst_wr_d;
+    wire         vst_wr_en;
+    generate
+        if (SS_ENABLE != 0) begin : g_vst_sv
+            assign ss_vst_dout = vst[ss_vst_addr];
+            assign vst_wr_at   = ss_vst_we ? ss_vst_addr : v;
+            assign vst_wr_d    = ss_vst_we ? ss_vst_din  : vst_pack;
+            assign vst_wr_en   = ss_vst_we | vst_we;
+        end else begin : g_vst_plain
+            assign ss_vst_dout = {143{1'b0}};
+            assign vst_wr_at   = v;
+            assign vst_wr_d    = vst_pack;
+            assign vst_wr_en   = vst_we;
         end
+    endgenerate
+    always @(posedge clk) begin
+        if (vst_wr_en) vst[vst_wr_at] <= vst_wr_d;
     end
 
     // The voice's eight registers.
@@ -429,19 +500,30 @@ module sdsp (
     reg         fir_we;
     wire [2:0]  fir_ra = fptr + 3'd1 + fk;
     wire [29:0] fir_r = fir[fir_ra];
-    always @(posedge clk) begin
-        if (ss_we) begin
-            fir[0] <= ss_i[SS_FIR + 0 * 30 +: 30];
-            fir[1] <= ss_i[SS_FIR + 1 * 30 +: 30];
-            fir[2] <= ss_i[SS_FIR + 2 * 30 +: 30];
-            fir[3] <= ss_i[SS_FIR + 3 * 30 +: 30];
-            fir[4] <= ss_i[SS_FIR + 4 * 30 +: 30];
-            fir[5] <= ss_i[SS_FIR + 5 * 30 +: 30];
-            fir[6] <= ss_i[SS_FIR + 6 * 30 +: 30];
-            fir[7] <= ss_i[SS_FIR + 7 * 30 +: 30];
-        end else if (fir_we) begin
-            fir[fptr] <= {ein_l, ein_r};
+    wire [29:0] fir_pack = {ein_l, ein_r};
+    // Saved through the same `generate`-selected addressed single-port
+    // pattern as `vst`: at the default the save side is not elaborated, the
+    // write reduces to the one functional `fir[fptr] <= fir_pack`, and `fir`
+    // keeps its single write (`fir_we`) and single read (`fir_r`) and infers
+    // as distributed RAM.
+    wire [2:0]  fir_wr_at;
+    wire [29:0] fir_wr_d;
+    wire        fir_wr_en;
+    generate
+        if (SS_ENABLE != 0) begin : g_fir_sv
+            assign ss_fir_dout = fir[ss_fir_addr];
+            assign fir_wr_at   = ss_fir_we ? ss_fir_addr : fptr;
+            assign fir_wr_d    = ss_fir_we ? ss_fir_din  : fir_pack;
+            assign fir_wr_en   = ss_fir_we | fir_we;
+        end else begin : g_fir_plain
+            assign ss_fir_dout = {30{1'b0}};
+            assign fir_wr_at   = fptr;
+            assign fir_wr_d    = fir_pack;
+            assign fir_wr_en   = fir_we;
         end
+    endgenerate
+    always @(posedge clk) begin
+        if (fir_wr_en) fir[fir_wr_at] <= fir_wr_d;
     end
 
     // -----------------------------------------------------------------
@@ -838,10 +920,12 @@ module sdsp (
             audio_l   <= 16'h0000;
             audio_r   <= 16'h0000;
             overrun   <= 1'b0;
-        end else if (ss_we) begin
+        end else if ((SS_ENABLE != 0) && ss_we) begin
             // Restore: load every scalar flip-flop from `ss_i`, the whole
-            // state on one edge, ahead of the functional update. The
-            // arrays are restored in their own always blocks above; the
+            // state on one edge, ahead of the functional update. Behind the
+            // `SS_ENABLE` gate so a consumer that does not save state pays
+            // nothing for the restore mux on each scalar. The arrays are
+            // restored through their addressed ports above; the
             // Gaussian ROM register is left alone (dead while idle).
             {st, mvoll, mvolr, evoll, evolr, efb, flg, koff, kon_pend, pmon,
              non, eon, dir, esa, edl, firc, endx,
@@ -1274,9 +1358,11 @@ module sdsp (
     end
 
     // -----------------------------------------------------------------
-    // Save-state capture: the scalar flip-flops, then `vst` and `fir`,
-    // onto `ss_o`. The scalar order here is the one the restore branch
-    // in the clock above reads back, field for field.
+    // Save-state capture: the scalar flip-flops onto `ss_o`. The scalar
+    // order here is the one the restore branch in the clock above reads
+    // back, field for field. `vst` and `fir` are not here — they are read
+    // through their addressed ports — so the rest of the vector is a
+    // reserved, always-zero region.
     // -----------------------------------------------------------------
     assign ss_o[SS_SCALAR +: SS_SCALAR_W] =
         {st, mvoll, mvolr, evoll, evolr, efb, flg, koff, kon_pend, pmon,
@@ -1294,13 +1380,10 @@ module sdsp (
          fs, fp1, fp2, mul_a, mul_b, prod,
          audio_valid, audio_l, audio_r, overrun};
 
-    genvar gv;
-    generate
-        for (gv = 0; gv < 8; gv = gv + 1) begin : g_ss_vst_out
-            assign ss_o[SS_VST + gv * 143 +: 143] = vst[gv];
-        end
-        for (gv = 0; gv < 8; gv = gv + 1) begin : g_ss_fir_out
-            assign ss_o[SS_FIR + gv * 30 +: 30] = fir[gv];
-        end
-    endgenerate
+    // The reserved region above the scalars, driven to zero. The three
+    // memories that used to ride it now have addressed ports (reading all
+    // of their entries at once, as a vector did, is a read port per entry
+    // and would force them to flip-flops), and the region is kept only so
+    // the vector width does not change with `SS_ENABLE`.
+    assign ss_o[SS_VST +: (SS_W - SS_VST)] = {(SS_W - SS_VST){1'b0}};
 endmodule

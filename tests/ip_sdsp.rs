@@ -78,8 +78,12 @@ fn read(rel: &str) -> Option<String> {
     }
 }
 
-/// Elaborates the block, each source passed through `edit` first.
-fn design_with(edit: impl Fn(&str, &str) -> String) -> Option<Design> {
+/// Elaborates the block, each source passed through `edit` first. With
+/// `save_state` the `SS_ENABLE` parameter is set to 1, building the
+/// save-state read/write paths of the three memories; at the default they
+/// are compile-time dead so the memories infer as RAM, which is what every
+/// functional test wants and what the save-state round-trip must turn on.
+fn design_with(save_state: bool, edit: impl Fn(&str, &str) -> String) -> Option<Design> {
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();
     let mut files = Vec::new();
@@ -95,7 +99,10 @@ fn design_with(edit: impl Fn(&str, &str) -> String) -> Option<Design> {
         ));
     }
     assert!(!diags.has_errors(), "{}", diags.render(&map));
-    let options = ElabOptions::new(Dialect::Verilog2005).with_top("sdsp");
+    let mut options = ElabOptions::new(Dialect::Verilog2005).with_top("sdsp");
+    if save_state {
+        options = options.with_param("SS_ENABLE", "1");
+    }
     let refs: Vec<_> = files.iter().collect();
     let design = elaborate(&refs, &options, &mut diags);
     assert!(!diags.has_errors(), "{}", diags.render(&map));
@@ -103,7 +110,12 @@ fn design_with(edit: impl Fn(&str, &str) -> String) -> Option<Design> {
 }
 
 fn design() -> Option<Design> {
-    design_with(|_, text| text.to_owned())
+    design_with(false, |_, text| text.to_owned())
+}
+
+/// The block with its save-state ports built, for the round-trip test.
+fn design_savestate() -> Option<Design> {
+    design_with(true, |_, text| text.to_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -216,6 +228,14 @@ struct Dsp<'d> {
     ss_reg_we: NetHandle,
     ss_reg_din: NetHandle,
     ss_reg_dout: NetHandle,
+    ss_vst_addr: NetHandle,
+    ss_vst_we: NetHandle,
+    ss_vst_din: NetHandle,
+    ss_vst_dout: NetHandle,
+    ss_fir_addr: NetHandle,
+    ss_fir_we: NetHandle,
+    ss_fir_din: NetHandle,
+    ss_fir_dout: NetHandle,
     /// `stall` is high in the clocks whose number, modulo the length,
     /// selects a one here.
     stall_pattern: Vec<bool>,
@@ -272,6 +292,14 @@ impl<'d> Dsp<'d> {
             ss_reg_we: name("ss_reg_we"),
             ss_reg_din: name("ss_reg_din"),
             ss_reg_dout: name("ss_reg_dout"),
+            ss_vst_addr: name("ss_vst_addr"),
+            ss_vst_we: name("ss_vst_we"),
+            ss_vst_din: name("ss_vst_din"),
+            ss_vst_dout: name("ss_vst_dout"),
+            ss_fir_addr: name("ss_fir_addr"),
+            ss_fir_we: name("ss_fir_we"),
+            ss_fir_din: name("ss_fir_din"),
+            ss_fir_dout: name("ss_fir_dout"),
             stall_pattern: vec![false],
             clocks: 0,
             worst: 0,
@@ -284,11 +312,17 @@ impl<'d> Dsp<'d> {
             dsp.reg_rd,
             dsp.ss_we,
             dsp.ss_reg_we,
+            dsp.ss_vst_we,
+            dsp.ss_fir_we,
         ] {
             dsp.sim.set(net, bit(false));
         }
         dsp.sim.set(dsp.ss_reg_addr, word(7, 0));
         dsp.sim.set(dsp.ss_reg_din, word(8, 0));
+        dsp.sim.set(dsp.ss_vst_addr, word(3, 0));
+        dsp.sim.set(dsp.ss_vst_din, word(143, 0));
+        dsp.sim.set(dsp.ss_fir_addr, word(3, 0));
+        dsp.sim.set(dsp.ss_fir_din, word(30, 0));
         dsp.sim.set(dsp.mem_rdata, word(8, 0));
         dsp.sim.set(dsp.reg_addr, word(7, 0));
         dsp.sim.set(dsp.reg_wdata, word(8, 0));
@@ -371,7 +405,9 @@ impl<'d> Dsp<'d> {
         (left, right)
     }
 
-    /// The scalar/vst/fir state of the block, as the `ss_o` port.
+    /// The scalar state of the block, as the `ss_o` port. (The three
+    /// memories have their own addressed save ports — see the snapshots
+    /// below — so they are not on this vector.)
     fn state(&mut self) -> Logic {
         self.sim.get(self.ss_o)
     }
@@ -387,12 +423,34 @@ impl<'d> Dsp<'d> {
             .collect()
     }
 
-    /// Loads a previously captured state, the block idle. The register
-    /// file is streamed back a byte at a time with the block held, then
-    /// the scalar/vst/fir vector is loaded in one `ss_we` clock, and the
-    /// parent's RAM — snapshotted by the caller — is put back. The block
-    /// is held throughout so its own accesses stand aside.
-    fn restore(&mut self, snapshot: &Logic, regs: &[u8], ram: &[u8]) {
+    /// The eight `vst` entries, read through their addressed save port.
+    /// `ss_vst_dout` is combinational, so no clock is spent.
+    fn vst_snapshot(&mut self) -> Vec<Logic> {
+        (0..8)
+            .map(|i| {
+                self.sim.set(self.ss_vst_addr, word(3, i));
+                self.sim.get(self.ss_vst_dout)
+            })
+            .collect()
+    }
+
+    /// The eight `fir` entries, read through their addressed save port.
+    fn fir_snapshot(&mut self) -> Vec<Logic> {
+        (0..8)
+            .map(|i| {
+                self.sim.set(self.ss_fir_addr, word(3, i));
+                self.sim.get(self.ss_fir_dout)
+            })
+            .collect()
+    }
+
+    /// Loads a previously captured state, the block idle. The three
+    /// memories are streamed back through their addressed ports a word at a
+    /// time with the block held, then the scalar vector is loaded in one
+    /// `ss_we` clock, and the parent's RAM — snapshotted by the caller — is
+    /// put back. The block is held throughout so its own accesses stand
+    /// aside.
+    fn restore(&mut self, snapshot: &Logic, regs: &[u8], vst: &[Logic], fir: &[Logic], ram: &[u8]) {
         self.sim.set(self.stall, bit(true));
         for (i, &byte) in regs.iter().enumerate() {
             self.sim
@@ -402,6 +460,22 @@ impl<'d> Dsp<'d> {
             self.sim.step();
         }
         self.sim.set(self.ss_reg_we, bit(false));
+        for (i, entry) in vst.iter().enumerate() {
+            self.sim
+                .set(self.ss_vst_addr, word(3, u64::try_from(i).expect("short")));
+            self.sim.set(self.ss_vst_din, entry.clone());
+            self.sim.set(self.ss_vst_we, bit(true));
+            self.sim.step();
+        }
+        self.sim.set(self.ss_vst_we, bit(false));
+        for (i, entry) in fir.iter().enumerate() {
+            self.sim
+                .set(self.ss_fir_addr, word(3, u64::try_from(i).expect("short")));
+            self.sim.set(self.ss_fir_din, entry.clone());
+            self.sim.set(self.ss_fir_we, bit(true));
+            self.sim.step();
+        }
+        self.sim.set(self.ss_fir_we, bit(false));
         self.sim.set(self.ss_i, snapshot.clone());
         self.sim.set(self.ss_we, bit(true));
         self.sim.step();
@@ -813,7 +887,7 @@ fn each_deliberate_fault_is_caught() {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(fault) = FAULTS.get(i) else { break };
-                    let design = design_with(|path, text| {
+                    let design = design_with(false, |path, text| {
                         if path != RTL {
                             return text.to_owned();
                         }
@@ -848,22 +922,31 @@ fn each_deliberate_fault_is_caught() {
 /// boundary, free-run and trace the state each clock, restore the save,
 /// free-run the same samples, and assert the two traces are identical.
 ///
+/// The design is elaborated with `SS_ENABLE = 1` so the save-state ports
+/// of the three memories are built; at the default they are compile-time
+/// dead and the memories infer as RAM, which the functional tests above
+/// rely on.
+///
 /// The continuation runs free — no register writes — so the rate counter,
 /// the noise LFSR, every voice's envelope and BRR decode, and the echo
 /// filter all keep evolving; one wrong bit in the saved or restored state
-/// diverges within a sample. Because `ss_o` is compared in full every
-/// clock, a bit dropped from the restore shows up even where the
-/// continuation never reads it: that bit stays at its pre-restore value
-/// in the replay while the save had another, so the two traces differ at
-/// once. The register file (through `ss_reg_*`) and the sound RAM behind
-/// `mem_*` are saved and restored alongside — the file the way the parent
-/// would, the RAM because it is the parent's — so dropping either restore
-/// makes the echo scenario's replay diverge too, and the register
-/// readback is also compared directly after the restore.
+/// diverges within a sample. Because `ss_o` (the scalars) is compared in
+/// full every clock, a bit dropped from the scalar restore shows up even
+/// where the continuation never reads it: that bit stays at its
+/// pre-restore value in the replay while the save had another, so the two
+/// traces differ at once. The three memories are not on that vector — each
+/// has its own addressed save port — so they are saved and restored
+/// through them: the register file byte by byte (`ss_reg_*`), the voice
+/// state and echo history entry by entry (`ss_vst_*`, `ss_fir_*`), and the
+/// sound RAM behind `mem_*` the way the parent would. A memory's saved
+/// contents feed back into the scalars as the continuation reads them (a
+/// voice loads `vst` into `w_*`, the echo reads `fir`), so a wrong restore
+/// of any of them diverges the replay too, and each memory's readback is
+/// also compared directly after the restore.
 ///
 /// What it would NOT catch: a flip-flop left out of the save altogether
 /// (it is in neither trace) — the inventory was built from the reset list
-/// and the three array always blocks to be exhaustive for exactly that
+/// and the three memory always blocks to be exhaustive for exactly that
 /// reason — and anything the continuation does not exercise that also is
 /// not saved. Two one-clock pipeline registers, the Gaussian ROM output
 /// and the register-file read latch `regs_q`, are deliberately not saved;
@@ -871,11 +954,13 @@ fn each_deliberate_fault_is_caught() {
 /// while idle.
 ///
 /// Verified sharp: temporarily dropping `lfsr` from the scalar restore,
-/// one `vst`/`fir` element from theirs, the register-file stream, and the
-/// RAM restore each made this test fail; all reverted.
+/// one `vst`/`fir` entry from its stream, the register-file stream, and
+/// the RAM restore each made this test fail; all reverted.
 #[test]
 fn a_saved_state_restores_and_the_block_retraces_itself() {
-    let Some(design) = design() else { return };
+    let Some(design) = design_savestate() else {
+        return;
+    };
     let all = scenarios();
     // An echo scenario: it fills the voice state, the echo history ring
     // and the echo buffer in RAM, so the save must carry all three.
@@ -898,10 +983,13 @@ fn a_saved_state_restores_and_the_block_retraces_itself() {
         dsp.sample(|_| {});
     }
 
-    // The block is idle between samples here: save the vector, the
-    // register file and the RAM.
+    // The block is idle between samples here: save the scalar vector, the
+    // three memories (register file, voice state, echo history) through
+    // their addressed ports, and the RAM.
     let snapshot = dsp.state();
     let regs_snapshot = dsp.regs_snapshot();
+    let vst_snapshot = dsp.vst_snapshot();
+    let fir_snapshot = dsp.fir_snapshot();
     let ram_snapshot = dsp.ram.clone();
 
     // Not vacuous: the setup must have moved the block off reset.
@@ -919,7 +1007,13 @@ fn a_saved_state_restores_and_the_block_retraces_itself() {
     }
 
     // Restore and replay the same samples.
-    dsp.restore(&snapshot, &regs_snapshot, &ram_snapshot);
+    dsp.restore(
+        &snapshot,
+        &regs_snapshot,
+        &vst_snapshot,
+        &fir_snapshot,
+        &ram_snapshot,
+    );
     assert_eq!(
         dsp.state(),
         snapshot,
@@ -929,6 +1023,16 @@ fn a_saved_state_restores_and_the_block_retraces_itself() {
         dsp.regs_snapshot(),
         regs_snapshot,
         "restore did not reproduce the register file"
+    );
+    assert_eq!(
+        dsp.vst_snapshot(),
+        vst_snapshot,
+        "restore did not reproduce the voice state"
+    );
+    assert_eq!(
+        dsp.fir_snapshot(),
+        fir_snapshot,
+        "restore did not reproduce the echo history"
     );
     let mut replay = Vec::new();
     for _ in 0..TRACE_SAMPLES {
