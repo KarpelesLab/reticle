@@ -7065,7 +7065,112 @@ address or data bit, `--memories legacy` included: the bit is tied in its
 tile instead of routed from a table, the same value. Nothing of it has been
 on a part. *Not done*: the other pins `const0` still reaches, a flip-flop's
 constant data among them, are routed as before; this class of collision is
-closed for a RAM's pins only.
+closed for a RAM's pins only. *Done the same day for a flip-flop's data,
+below.*
+
+#### The flip-flops' constant data, tied too (2026-12-09)
+
+**What was still routed from a table.** Every pin the 7 series' `.dev` file
+does not say `absorbs` and that holds a constant gets the design's one
+`const0` or `const1` table (`techcells::pins_needing_a_driver`): after the RAM
+fix those are a flip-flop's `D`, a distributed RAM's write enable, a shift
+register's `D`, an output buffer's `I`, a `MUXF7`/`MUXF8` input and a latch's
+`D`. A `CARRY4`'s constant generate was already tied on its bypass input, a
+`DSP48E1`'s and a block RAM's constant inputs at the block, and a clock
+buffer's, IO register's and clock manager's controls by their inverters or
+ties. Counted on the netlist each build writes (sinks of `const0`/`const1`,
+on `88aa22e8`'s flow):
+
+| design | sinks of the constant tables before | after |
+|---|---|---|
+| N64 RDP harness (README's command) | 3, all `FDRE.D` zero | **0**: 3 flip-flop ties |
+| N64 console harness (`examples/n64`, synthesis only) | 79: `FDCE.D` 70 zeros and 3 ones, `FDRE.D` 5 zeros, `FDPE.D` 1 zero | **0** |
+| `testdata/fpga/vivado/qor`'s 13 designs, `carry_counter`, and `examples/basys3`'s `io_exercise`, `lutram`, `pll_blink`, `blink_carry` | 0 | 0 |
+
+So on every design measured, the flip-flop's data was the only class left,
+and none of the others was reached at all.
+
+**The tie.** Each `FD*` line of `xc7.dev` now says `absorbs d`, so the
+constant reaches the backend as a constant, and `xray::ffdata` ties it on the
+slice's bypass input `<L>X`, which the flip-flop's data mux selects
+(`<L>FFMUX.<L>X`, or `<L>5FFMUX.IN_B` for the five-input one): a zero is
+`GND_WIRE -> GFAN<k> -> BYP_ALT<n>`, with `BYP<n>` and `<L>X` behind it
+unswitched, and a one is the input left undriven, reading `VCC_WIRE`. It is
+the carry generate's tie, made by the same code after routing
+(`configure_block_rams`, `bypass_ties`) over the same held wires
+(`bypass_tie_wires`), plus the data mux's bits, which go into the tie pips so
+that every bit is still accounted for. The placer is told as for the
+generate: the pin is given a signal of its own nothing drives
+(`tie_flip_flop_data`), which holds the bypass input.
+
+*Checked*: the interconnect half, on Vivado's own routes of a `CARRY4`
+generate (`docs/fpga-vivado-parity.md`, "A ground on the bypass input"): the
+wire is the same `<L>X` whichever cell of the slice reads it, and the one
+measured the same way. The slice half, `<L>FFMUX.<L>X` and `<L>5FFMUX.IN_B`,
+is what every flip-flop fed from outside its slice already takes here.
+*Inferred, not measured*: that Vivado makes a flip-flop's constant data this
+way. No fixture here has a flip-flop whose `D` Vivado routed from `<const0>`
+or `<const1>`, and Vivado was not run for this.
+
+**Two faults the first build found**, both on the RDP:
+
+- *A tie counted on a way through a table.* Seeds 1 to 3 all failed with "no
+  path exists" (`r_cur[0]` to a carry's `DI[0]`; `rd_mux[22]` to
+  `dp_rdata[22]`'s flip-flop; `major[2]` to a carry's `DI[2]`). The placer's
+  pools (`SiteRules`) let the tied flip-flop's signal arrive through the
+  lane's free table (`xray::thru`'s way through), and gave the bypass input to
+  its neighbour; the tie then held the bypass. A tie, a signal nothing drives
+  whose every pin holds a constant, now counts on no way through a bel
+  (`SiteRules::undriven`, `reachable`), as nothing is ever routed into one.
+  This applies to the carry generates' ties as well, which had been lucky.
+- *Constant flip-flops kept out of the merge.* The first version kept a
+  flip-flop whose data is a constant out of `srl::stages` so that no shift
+  register would start on it (its `D` is a table input with no tie). That
+  also kept the copies `srl::merge` folds from being found: 28 more
+  flip-flops on the RDP (`dp_rdata` and `reg_rdata` bits 25 to 31,
+  `out_r`'s). The rule is now in `chains`: such a flip-flop starts no chain,
+  and the chain begins after it.
+
+*Run*, the README's command with `--place-seed` and `--route-attempts 1`, this
+branch's release binary, one at a time under `nice` (peak is `VmHWM`, read
+every five seconds):
+
+| seed | before (RAM fix only) | after: routed estimate | signals routed | flip-flop ties | bits set | seconds | peak |
+|---|---|---|---|---|---|---|---|
+| 1 | 11.21 ns | **11.23 ns** | 19 746 of 19 746 | 3 zeros | 668 840 | 246 | 1.71 GiB |
+| 2 | 11.14 ns | **11.29 ns** | 19 746 of 19 746 | 3 zeros | 672 362 | 180 | 1.71 GiB |
+| 3 | 11.34 ns | **11.51 ns** | 19 746 of 19 746 | 3 zeros | 670 470 | 175 | 1.71 GiB |
+
+Every row: every set bit decoded with none unexplained, the arcs exactly the
+router's and the ties', 188 carry generates and 393 RAM inputs tied as before,
+and the written netlist names no constant table. One signal fewer than before
+is `const0` itself. The placements differ from the RAM fix's, so the
+estimates are not a comparison of the two.
+
+*Tests.* `fpga_xray_ffdata`'s `a_flip_flops_constant_data_is_tied_on_its_bypass_input`
+builds a zero and a one on the real fabric: the log counts one tie of each,
+the bitstream decodes to two bypass data muxes and one grounded `BYP_ALT`, and
+no constant table is in the netlist; it would not catch a tie on another
+lane's bypass than its register's. `place`'s
+`a_flip_flops_constant_data_keeps_its_bypass_input` (the tie holds the wire)
+and `a_tie_counts_on_no_way_through_a_table` (fails with the rule taken out,
+checked), `srl`'s `a_flip_flop_with_constant_data_starts_no_shift_register`
+(fails with the `chains` rule taken out, checked, and would have caught the
+merge fault), `ffdata`'s own, and `fpga_constants`, which now names the 7
+series' `ff`/`d` beside the ECP5's `io`/`dout` as a device file's exemption.
+`fpga_xray_fgg484`'s ignored RDP test asserts the flip-flop ties too.
+
+**This can change a bitstream** wherever a flip-flop's data is a constant:
+the value arrives on the bypass input from a tie instead of from a table
+somewhere else, and that table is gone. Nothing of it has been on a part.
+*Not done*: the other classes above keep their table. None was reached on
+any design measured, so the collision cannot happen there today; the likely
+one is an output pad's constant (`assign led = 1'b1`), and a tie there would
+need the `IOI` tile's way in from the interconnect, which no fixture here
+records (`testdata/fpga/vivado/io` has `o_lvcmos33`'s `assign r = 1'b0`, but
+only the `IOB` tile's features). Making the table's net cheaper to give way
+(one table a clock region, or a net the router may rip up first) was not
+done, since nothing measured still has one.
 
 ### A second route only where it can matter (2026-12-03)
 
@@ -7781,6 +7886,8 @@ will have.
 | `src/fpga/xray/parse.rs` | one reader per file of the database |
 | `src/fpga/xray/lutram.rs` | a `SLICEM`'s distributed RAM: the `RAM64X1D` bel, its pins, its blocks and its bits, with the sources of the quoted part |
 | `src/fpga/xray/carry.rs` | `legalise_carries`: a lookup table for every propagate bit of a `CARRY4` that has none, and the constant generates in `O5` |
+| `src/fpga/xray/ffdata.rs` | a flip-flop whose data is a constant, tied on its lane's bypass input after routing (2026-12-09), with what of it is measured and what inferred |
+| `tests/fpga_xray_ffdata.rs` | that tie on the real fabric: one zero and one one, the data muxes and the ground decoded |
 | `src/fpga/xray/sites.rs` | the inside of a site: pin names from UG474 and UG471, the wire each sits on, the orientations the database only implies, the IO recipe read off Vivado's own bitstream, and the clock tables — the `BUFGCTRL`, the `BUFHCE` of a clock row, the wires that cost bits to touch and the rebuffer enables |
 | `src/fpga/xray/clock_rules.rs` | the bits that belong to no pip: a global clock's rebuffer enables at the ends of its live segments, and a clock row's `HCLK_CMT_CK_BUFHCLK<n>_USED` for each `BUFHCE` in use, both by Vivado's rules, once the routing is known (until 2026-11-18, `XrayFabric::enable_global_clocks` set both enables over the whole column) |
 | `src/fpga/xray/xadc.rs` | the XADC: its pins from prjxray's tile JSON, and its register layout, derived from NewAE's Husky image |
