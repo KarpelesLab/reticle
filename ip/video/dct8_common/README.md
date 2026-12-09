@@ -122,11 +122,24 @@ for before it calls a picture done.
 | the model meets Annex A's requirements 1, 3 and 4 | `idct8_model_meets_annex_a` | **checked**: requirement 3 applies to all 60 000 random blocks and holds; requirement 4's peak error is 1 |
 | the model passes the IEEE 1180 random-block test | the same | **checked against the test as commonly published; the test itself is quoted**, not read: IEEE 1180-1990 is not staged here (oxideav's `mpeg12video/idct-accuracy-spec.md` says why). The generator (x = 1103515245 x + 12345 from 1), the six conditions ([-256, 255], [-5, 5], [-300, 300] and their negations), 10 000 blocks each, coefficients by a double-precision forward DCT rounded and limited to twelve bits, and the five bounds (peak 1, peak MSE 0.06, overall MSE 0.02, peak mean 0.015, overall mean 0.0015) are that reading |
 | the RTL is the model, bit for bit | `idct8_is_its_model`: 3 000 random-test blocks, the 4 096 of set F, 300 sparse blocks, F[7][7] toggled at random, coefficients written in random order, input and output stalled three cycles in ten | **checked** |
-| the RTL itself passes the random-block test | `idct8_runs_the_whole_random_block_test` (ignored: minutes) | **checked** by running it; and implied by the two rows above |
+| the RTL itself passes the random-block test | `idct8_runs_the_whole_random_block_test` (ignored: a minute of simulation) | **checked**, run on 10 December 2026: the figures below, measured on the RTL's own outputs, identical to the model's |
 | 128 cycles a block | `idct8_takes_128_cycles_a_block` | **checked**, counted |
 | `coef_iq` is H.262 7.4 and T.81's dequantisation | `coef_iq_is_the_reconstruction_formula`: 20 000 levels against a transcription of 7.4.5, both scans against Figures 7-2 and 7-3 as printed, matrices written in zig-zag order, -2048 and 2047 and small levels, the parity | **checked** against the reading; a misreading the transcription shares would not show (the decoders' comparisons with ffmpeg are the independent check) |
 | `bitwin` returns the bits it was given | `bitwin_gives_back_the_bits_it_was_given` | **checked** |
 | `blk_wr` writes each row where `frame_addr` says | `blk_wr_puts_each_row_where_frame_addr_says` | **checked** against the layout written again in Rust from `sdram_burst`'s README |
+
+The random-block figures, all 60 000 blocks through the RTL (bounds:
+peak 1, peak MSE 0.06, overall MSE 0.02, peak mean 0.015, overall mean
+0.0015):
+
+| samples in | peak | peak MSE | overall MSE | peak mean | overall mean |
+|---|---|---|---|---|---|
+| [-256, 255] | 1 | 0.0182 | 0.0149 | 0.0028 | 0.00024 |
+| the same, negated | 1 | 0.0181 | 0.0149 | 0.0026 | 0.00018 |
+| [-5, 5] | 1 | 0.0109 | 0.0090 | 0.0025 | 0.00012 |
+| the same, negated | 1 | 0.0109 | 0.0090 | 0.0025 | 0.00008 |
+| [-300, 300] | 1 | 0.0177 | 0.0142 | 0.0036 | 0.00005 |
+| the same, negated | 1 | 0.0177 | 0.0142 | 0.0033 | 0.00014 |
 
 ### The deliberate faults
 

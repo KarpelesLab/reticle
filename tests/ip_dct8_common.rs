@@ -6,7 +6,7 @@
 //! |------|----------------|
 //! | `idct8_model_meets_annex_a` | the model of `idct8` against H.262 Annex A (02/2000): the IEEE 1180 random-block statistics over 10 000 blocks of each of the six input conditions, and the Annex's requirements 1, 3 and 4 |
 //! | `idct8_is_its_model` | the RTL against the model, bit for bit, on 3 000 random-test blocks, the 4 096 blocks of requirement 4, sparse blocks written in random order, F\[7\]\[7\] toggled at random, and the output stalled at random |
-//! | `idct8_runs_the_whole_random_block_test` (ignored: minutes) | the 60 000 blocks through the RTL itself, statistics measured on its outputs |
+//! | `idct8_runs_the_whole_random_block_test` (ignored: a minute) | the 60 000 blocks through the RTL itself, statistics measured on its outputs |
 //! | `idct8_takes_128_cycles_a_block` | the rate the header states, counted |
 //! | `coef_iq_is_the_reconstruction_formula` | H.262 7.4.1–7.4.4 and T.81's dequantisation against a transcription of 7.4.5, every scan position both scans, matrices written in zig-zag order, and the parity of the sum |
 //! | `bitwin_gives_back_the_bits_it_was_given` | random consumption from 1 to 32 bits against the bit string |
@@ -432,7 +432,7 @@ fn idct8_is_its_model() {
 
 /// The whole random-block test, measured on the RTL's own outputs.
 #[test]
-#[ignore = "minutes of simulation"]
+#[ignore = "a minute of simulation"]
 fn idct8_runs_the_whole_random_block_test() {
     let d = idct_design(&[]);
     for (l, h, sign) in CONDITIONS {
