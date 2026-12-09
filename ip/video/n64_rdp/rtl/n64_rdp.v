@@ -63,7 +63,9 @@
 // measured; this was all of DX and DY, with the sum's bits 26:2 added
 // to the whole value, docs/n64.md section 10). Depth's is the same
 // without ten bits (n64_rdp_zattr).
-module n64_rdp_shade (
+module n64_rdp_shade #(
+    parameter SS_ENABLE = 0
+) (
     input  wire        clk,
     // Sixteen bits of a coefficient word, and which of the eight words.
     input  wire        ld,
@@ -80,26 +82,36 @@ module n64_rdp_shade (
     // The first covered sample, in quarters across and down.
     input  wire [1:0]  off_x,
     input  wire [1:0]  off_y,
-    output wire [7:0]  shade
+    output wire [7:0]  shade,
+    // Save-state: this channel's flip-flops, loaded on `ss_we`.
+    output wire [130:0] ss_o,
+    input  wire [130:0] ss_i,
+    input  wire         ss_we
 );
+    wire ss_load = (SS_ENABLE != 0) & ss_we;
     reg [19:0] v;
+    assign ss_o = (SS_ENABLE != 0) ? {v, start, dx, de, dy} : 131'd0;
     always @(posedge clk) begin
-        if (ld) begin
-            case (ld_i)
-                3'd0: start[24:16] <= ld_d[8:0];
-                3'd1: dx[31:16]    <= ld_d;
-                3'd2: start[15:0]  <= ld_d;
-                3'd3: dx[15:0]     <= ld_d;
-                3'd4: de[26:16]    <= ld_d[10:0];
-                3'd5: dy[26:16]    <= ld_d[10:0];
-                3'd6: de[15:0]     <= ld_d;
-                3'd7: dy[15:0]     <= ld_d;
-            endcase
+        if (ss_load) begin
+            {v, start, dx, de, dy} <= ss_i;
+        end else begin
+            if (ld) begin
+                case (ld_i)
+                    3'd0: start[24:16] <= ld_d[8:0];
+                    3'd1: dx[31:16]    <= ld_d;
+                    3'd2: start[15:0]  <= ld_d;
+                    3'd3: dx[15:0]     <= ld_d;
+                    3'd4: de[26:16]    <= ld_d[10:0];
+                    3'd5: dy[26:16]    <= ld_d[10:0];
+                    3'd6: de[15:0]     <= ld_d;
+                    3'd7: dy[15:0]     <= ld_d;
+                endcase
+            end
+            if (v_we)
+                v <= v_d;
+            else if (step)
+                v <= v + dx[24:5];
         end
-        if (v_we)
-            v <= v_d;
-        else if (step)
-            v <= v + dx[24:5];
     end
     // The value's bits 24:14 plus a quarter of DX's bits 26:14 for each
     // quarter across and of DY's for each down, the sum's two low bits
@@ -117,9 +129,14 @@ endmodule
 // bits from bit 8 are the result. ALPHA is the fourth channel, whose
 // selects are three bits and mean other things.
 module n64_rdp_comb #(
-    parameter ALPHA = 0
+    parameter ALPHA = 0,
+    parameter SS_ENABLE = 0
 ) (
     input  wire       clk,
+    // Save-state: this channel's pipeline flip-flops, loaded on `ss_we`.
+    output wire [47:0] ss_o,
+    input  wire [47:0] ss_i,
+    input  wire        ss_we,
     input  wire [3:0] sel_a,
     input  wire [3:0] sel_b,
     input  wire [4:0] sel_c,
@@ -254,11 +271,17 @@ module n64_rdp_comb #(
     reg  signed [16:0] p;
     wire signed [20:0] prod = ab * cc;
     wire signed [20:0] sum  = prod + $signed({dd, 8'd128});
+    wire ss_load = (SS_ENABLE != 0) & ss_we;
+    assign ss_o = (SS_ENABLE != 0) ? {ab, cc, dd, p} : 48'd0;
     always @(posedge clk) begin
-        ab <= {in_a[9], in_a} - {in_b[9], in_b};
-        cc <= in_c;
-        dd <= in_d;
-        p  <= sum[16:0];
+        if (ss_load) begin
+            {ab, cc, dd, p} <= ss_i;
+        end else begin
+            ab <= {in_a[9], in_a} - {in_b[9], in_b};
+            cc <= in_c;
+            dd <= in_d;
+            p  <= sum[16:0];
+        end
     end
     assign nine = p[16:8];
 endmodule
@@ -266,7 +289,9 @@ endmodule
 // One of a triangle's texture attributes — S, T or W — as the command
 // gives it, and its value at the pixel in hand. All 32 bits count: the
 // upper sixteen of the value are the coordinate, s10.5.
-module n64_rdp_tattr (
+module n64_rdp_tattr #(
+    parameter SS_ENABLE = 0
+) (
     input  wire        clk,
     input  wire        ld,
     input  wire [2:0]  ld_i,
@@ -279,26 +304,36 @@ module n64_rdp_tattr (
     input  wire        v_we,
     input  wire [26:0] v_d,
     input  wire        step,
-    output wire [15:0] at
+    output wire [15:0] at,
+    // Save-state: this coordinate's flip-flops, loaded on `ss_we`.
+    output wire [154:0] ss_o,
+    input  wire [154:0] ss_i,
+    input  wire         ss_we
 );
+    wire ss_load = (SS_ENABLE != 0) & ss_we;
     reg [26:0] v;
+    assign ss_o = (SS_ENABLE != 0) ? {v, start, dx, de, dy} : 155'd0;
     always @(posedge clk) begin
-        if (ld) begin
-            case (ld_i)
-                3'd0: start[31:16] <= ld_d;
-                3'd1: dx[31:16]    <= ld_d;
-                3'd2: start[15:0]  <= ld_d;
-                3'd3: dx[15:0]     <= ld_d;
-                3'd4: de[31:16]    <= ld_d;
-                3'd5: dy[31:16]    <= ld_d;
-                3'd6: de[15:0]     <= ld_d;
-                3'd7: dy[15:0]     <= ld_d;
-            endcase
+        if (ss_load) begin
+            {v, start, dx, de, dy} <= ss_i;
+        end else begin
+            if (ld) begin
+                case (ld_i)
+                    3'd0: start[31:16] <= ld_d;
+                    3'd1: dx[31:16]    <= ld_d;
+                    3'd2: start[15:0]  <= ld_d;
+                    3'd3: dx[15:0]     <= ld_d;
+                    3'd4: de[31:16]    <= ld_d;
+                    3'd5: dy[31:16]    <= ld_d;
+                    3'd6: de[15:0]     <= ld_d;
+                    3'd7: dy[15:0]     <= ld_d;
+                endcase
+            end
+            if (v_we)
+                v <= v_d;
+            else if (step)
+                v <= v + dx[31:5];
         end
-        if (v_we)
-            v <= v_d;
-        else if (step)
-            v <= v + dx[31:5];
     end
     assign at = v[26:11];
 endmodule
@@ -325,7 +360,9 @@ endmodule
 //
 // The depth is registered twice: the correction in the stage after the
 // pixel's coverage, the sum in the one after that.
-module n64_rdp_zattr (
+module n64_rdp_zattr #(
+    parameter SS_ENABLE = 0
+) (
     input  wire        clk,
     input  wire        ld,
     input  wire        ld_hi,
@@ -343,24 +380,34 @@ module n64_rdp_zattr (
     input  wire [1:0]  off_x,
     input  wire [1:0]  off_y,
     output reg  [17:0] z,
-    output reg  [3:0]  dz
+    output reg  [3:0]  dz,
+    // Save-state: depth's flip-flops, loaded on `ss_we`. The two clocked
+    // blocks own disjoint fields, so each restores its own slice.
+    output wire [241:0] ss_o,
+    input  wire [241:0] ss_i,
+    input  wire         ss_we
 );
+    wire ss_load = (SS_ENABLE != 0) & ss_we;
     reg [31:0] v;
     reg [21:0] v2, d2;
     always @(posedge clk) begin
-        if (ld) begin
-            if (ld_hi) begin
-                de <= ld_d[63:32];
-                dy <= ld_d[31:0];
-            end else begin
-                start <= ld_d[63:32];
-                dx    <= ld_d[31:0];
+        if (ss_load) begin
+            {v, start, dx, de, dy} <= ss_i[82 +: 160];
+        end else begin
+            if (ld) begin
+                if (ld_hi) begin
+                    de <= ld_d[63:32];
+                    dy <= ld_d[31:0];
+                end else begin
+                    start <= ld_d[63:32];
+                    dx    <= ld_d[31:0];
+                end
             end
+            if (v_we)
+                v <= {v_d, 5'd0} + {{13{v_lo[18]}}, v_lo};
+            else if (step)
+                v <= dx + v;
         end
-        if (v_we)
-            v <= {v_d, 5'd0} + {{13{v_lo[18]}}, v_lo};
-        else if (step)
-            v <= dx + v;
     end
     wire [23:0] sx  = {{2{dx[31]}}, dx[31:10]};
     wire [23:0] sy  = {{2{dy[31]}}, dy[31:10]};
@@ -382,14 +429,19 @@ module n64_rdp_zattr (
                      : x[2] ? 4'd3 : x[1] ? 4'd2 : x[0] ? 4'd1 : 4'd0;
         end
     endfunction
+    assign ss_o = (SS_ENABLE != 0) ? {v, start, dx, de, dy, v2, d2, z, dsum, dz} : 242'd0;
     always @(posedge clk) begin
-        v2   <= v[31:10];
-        d2   <= cor[23:2];
-        z    <= !sum[21] ? sum[20:3] : sum[20] ? 18'd0 : 18'h3FFFF;
-        // The coefficients are still while a primitive is drawn, and are
-        // loaded clocks before its first pixel: these two follow them.
-        dsum <= {1'b0, ax} + {1'b0, ay};
-        dz   <= dsum[15] ? 4'd15 : bitlen15(dsum[14:0]);
+        if (ss_load) begin
+            {v2, d2, z, dsum, dz} <= ss_i[0 +: 82];
+        end else begin
+            v2   <= v[31:10];
+            d2   <= cor[23:2];
+            z    <= !sum[21] ? sum[20:3] : sum[20] ? 18'd0 : 18'h3FFFF;
+            // The coefficients are still while a primitive is drawn, and are
+            // loaded clocks before its first pixel: these two follow them.
+            dsum <= {1'b0, ax} + {1'b0, ay};
+            dz   <= dsum[15] ? 4'd15 : bitlen15(dsum[14:0]);
+        end
     end
 endmodule
 
@@ -450,7 +502,9 @@ endmodule
 // The product is made outside, of the neighbour less the first texel
 // with 256 added so that it is never below nothing; the 256 fractions
 // too many are taken off here.
-module n64_rdp_filt1 (
+module n64_rdp_filt1 #(
+    parameter SS_ENABLE = 0
+) (
     input  wire        clk,
     input  wire        v,
     input  wire        filt,
@@ -460,7 +514,11 @@ module n64_rdp_filt1 (
     input  wire [7:0]  t,
     output wire [9:0]  d,
     input  wire [13:0] prod,
-    output wire [7:0]  res
+    output wire [7:0]  res,
+    // Save-state: this channel's accumulators, loaded on `ss_we`.
+    output wire [31:0] ss_o,
+    input  wire [31:0] ss_i,
+    input  wire        ss_we
 );
     reg  [7:0]  base;
     reg  [13:0] acc;
@@ -472,8 +530,12 @@ module n64_rdp_filt1 (
     // Valid with a point-sampled texel, and with a filtered pixel's
     // fourth.
     assign res = !filt ? t : mid ? mean[9:2] : acc[12:5];
+    wire ss_load = (SS_ENABLE != 0) & ss_we;
+    assign ss_o = (SS_ENABLE != 0) ? {base, acc, sum} : 32'd0;
     always @(posedge clk) begin
-        if (v && filt) begin
+        if (ss_load) begin
+            {base, acc, sum} <= ss_i;
+        end else if (v && filt) begin
             case (slot)
                 2'd0: begin
                     base <= t;
@@ -492,7 +554,9 @@ endmodule
 // The filter's four channels, two to a multiplier: the two differences
 // fourteen bits apart in one operand, which a product of ten bits by
 // six — 511 by 32 at most — does not cross.
-module n64_rdp_filt (
+module n64_rdp_filt #(
+    parameter SS_ENABLE = 0
+) (
     input  wire        clk,
     input  wire        v,
     input  wire        filt,
@@ -500,7 +564,11 @@ module n64_rdp_filt (
     input  wire [5:0]  wt,
     input  wire        mid,
     input  wire [31:0] t,
-    output wire [31:0] res
+    output wire [31:0] res,
+    // Save-state: the four channels' accumulators, loaded on `ss_we`.
+    output wire [127:0] ss_o,
+    input  wire [127:0] ss_i,
+    input  wire         ss_we
 );
     wire [39:0] d;
     wire [23:0] pair0 = {d[9:0], 4'd0, d[19:10]};
@@ -511,7 +579,7 @@ module n64_rdp_filt (
     genvar c;
     generate
         for (c = 0; c < 4; c = c + 1) begin : g_ch
-            n64_rdp_filt1 u_ch (
+            n64_rdp_filt1 #(.SS_ENABLE (SS_ENABLE)) u_ch (
                 .clk  (clk),
                 .v    (v),
                 .filt (filt),
@@ -521,13 +589,18 @@ module n64_rdp_filt (
                 .t    (t[8 * c +: 8]),
                 .d    (d[10 * c +: 10]),
                 .prod (prod[14 * c +: 14]),
-                .res  (res[8 * c +: 8])
+                .res  (res[8 * c +: 8]),
+                .ss_o (ss_o[32 * c +: 32]),
+                .ss_i (ss_i[32 * c +: 32]),
+                .ss_we (ss_we)
             );
         end
     endgenerate
 endmodule
 
-module n64_rdp (
+module n64_rdp #(
+    parameter SS_ENABLE = 0             // 1: wire up the save-state ports
+) (
     input  wire        clk,
     input  wire        rst_n,
 
@@ -565,8 +638,78 @@ module n64_rdp (
     input  wire        rd_last,
 
     // High while a list is being fetched or drawn, for a testbench.
-    output wire        busy
+    output wire        busy,
+
+    // Save-state. `ss_o` is every functional flip-flop of this stage and
+    // of its shade, texture, depth, combiner and filter submodules,
+    // concatenated in the fixed order documented at the `SS_*` localparams
+    // below. To restore, drive `ss_i` with a value previously read from
+    // `ss_o` and hold `ss_we` high: while it is high the whole stage is
+    // frozen at `ss_i` (its normal updates and its own writes of every
+    // memory are suppressed) so the three addressed memory ports can be
+    // streamed back under it; the last `ss_we` edge leaves every scalar at
+    // `ss_i`. Width is `SS_W`. Everything here is parameter-gated: with
+    // `SS_ENABLE` zero `ss_we` does nothing, the memory save reads fold to
+    // constants, and a consumer that leaves these ports unconnected pays
+    // nothing — every array keeps its original ports and still infers as
+    // block RAM.
+    // Width is `SS_W` (5141); the ANSI header cannot see a body localparam,
+    // so the literal is written here and checked against `SS_W` below.
+    output wire [5140:0]   ss_o,
+    input  wire [5140:0]   ss_i,
+    input  wire            ss_we,
+
+    // TMEM and the palette copy, six byte banks on one 1024-word address:
+    // {tm_le, tm_lo, tm_he, tm_ho, pl_e, pl_o}.
+    input  wire [9:0]  ss_tmem_addr,
+    input  wire        ss_tmem_we,
+    input  wire [47:0] ss_tmem_wd,
+    output wire [47:0] ss_tmem_rd,
+
+    // The eight tile descriptors, both memories on one address: {tile_a
+    // (47), tile_b (48)}.
+    input  wire [2:0]  ss_tile_addr,
+    input  wire        ss_tile_we,
+    input  wire [94:0] ss_tile_wd,
+    output wire [94:0] ss_tile_rd,
+
+    // The per-piece buffers, sixteen words on one address:
+    // {ma (18), mb (18), zr (18), zo (18), pbuf (28), lfifo (16), acok
+    // (1)}. `mb` is only eight deep; its save write is ignored above eight
+    // and its read aliases the low three address bits.
+    input  wire [3:0]   ss_buf_addr,
+    input  wire         ss_buf_we,
+    input  wire [116:0] ss_buf_wd,
+    output wire [116:0] ss_buf_rd
 );
+    // ---- save-state layout ----------------------------------------------------
+    // The order each field occupies in `ss_o`/`ss_i`. The submodule
+    // segments are driven by the instances; the scalar segments by the
+    // `assign ss_o[...]` near each one and restored in the matching clocked
+    // block. SS_MAIN is last and biggest; its `assign` and its restore
+    // branch share one identical reg list so they cannot drift.
+    localparam SS_SH   = 0;                    // 4 * 131  shade channels
+    localparam SS_TX   = SS_SH   + 4 * 131;    // 3 * 155  S, T, W
+    localparam SS_ZA   = SS_TX   + 3 * 155;    // 242      depth
+    localparam SS_CC   = SS_ZA   + 242;        // 4 * 48   combiner channels
+    localparam SS_FL   = SS_CC   + 4 * 48;     // 4 * 32   filter channels
+    localparam SS_ATTR = SS_FL   + 4 * 32;     // 189      the attribute datapath
+    localparam SS_RB   = SS_ATTR + 189;        // 58       rb_s, rb_t
+    localparam SS_TEX  = SS_RB   + 58;         // 659      the texture pipeline
+    localparam SS_PIX  = SS_TEX  + 659;        // 610      the pixel pipeline
+    localparam SS_AC   = SS_PIX  + 610;        // 1        a1_prev
+    localparam SS_TQ   = SS_AC   + 1;          // 48       the TMEM read latches
+    localparam SS_MAIN = SS_TQ   + 48;         // 2025     the main block
+    localparam SS_W    = SS_MAIN + 2025;
+
+    // `ss_load` gates every scalar restore and freezes the stage: nonzero
+    // `SS_ENABLE` and `ss_we` high. A memory save write is gated by that
+    // memory's own `we` (streamed one port at a time with `ss_we` held),
+    // the way the RSP's addressed ports are. At the default all fold to a
+    // constant zero, so the restore and the save writes are dead code.
+    wire ss_load    = (SS_ENABLE != 0) & ss_we;
+    wire ss_tmem_wr = (SS_ENABLE != 0) & ss_tmem_we;
+    wire ss_buf_wr  = (SS_ENABLE != 0) & ss_buf_we;
     localparam [4:0] S_IDLE  = 5'd0;
     localparam [4:0] S_FREQ  = 5'd1;
     localparam [4:0] S_FDAT  = 5'd2;
@@ -688,13 +831,24 @@ module n64_rdp (
                        : op == 6'h36 ? 3'd0 : op[5:3] == 3'b001 ? c[50:48] : c[26:24];
     wire [46:0] ta_now = tile_a[tix];
     wire [47:0] tb_now = tile_b[tix];
+    // The save port borrows each tile memory's one write, muxed in so the
+    // default build keeps exactly the original single write port.
+    wire        ss_tile_wr = (SS_ENABLE != 0) & ss_tile_we;
+    wire        ta_we = ss_tile_wr | ((state == S_EXEC && op == 6'h35) & ~ss_load);
+    wire [2:0]  ta_aw = ss_tile_wr ? ss_tile_addr : c[26:24];
+    wire [46:0] ta_wd = ss_tile_wr ? ss_tile_wd[94:48] : {c[55:51], c[49:32], c[23:0]};
+    wire        tb_we = ss_tile_wr | ((state == S_EXEC &&
+                        (op == 6'h30 || op == 6'h32 || op == 6'h33 || op == 6'h34)) & ~ss_load);
+    wire [2:0]  tb_aw = ss_tile_wr ? ss_tile_addr : c[26:24];
+    wire [47:0] tb_wd = ss_tile_wr ? ss_tile_wd[47:0] : {c[55:44], c[43:32], c[23:12], c[11:0]};
+    assign ss_tile_rd = (SS_ENABLE != 0) ? {tile_a[ss_tile_addr], tile_b[ss_tile_addr]} : 95'd0;
     always @(posedge clk) begin
-        if (state == S_EXEC && op == 6'h35)
-            tile_a[c[26:24]] <= {c[55:51], c[49:32], c[23:0]};
+        if (ta_we)
+            tile_a[ta_aw] <= ta_wd;
     end
     always @(posedge clk) begin
-        if (state == S_EXEC && (op == 6'h30 || op == 6'h32 || op == 6'h33 || op == 6'h34))
-            tile_b[c[26:24]] <= {c[55:44], c[43:32], c[23:12], c[11:0]};
+        if (tb_we)
+            tile_b[tb_aw] <= tb_wd;
     end
     // The primitive's tile, which a load's is too, and the next one,
     // which is 2-cycle mode's second texture.
@@ -951,10 +1105,13 @@ module n64_rdp (
     wire [4:0]  l_most  = swords > 13'd16 ? 5'd16 : swords[4:0];
     wire [4:0]  l_len   = l_row < {5'd0, l_most} ? l_row[4:0] : l_most;
     wire [4:0]  l_len_m = l_len - 5'd1;
+    wire        lfifo_we = ss_buf_wr | ((state == S_LRD && rd_valid) & ~ss_load);
+    wire [3:0]  lfifo_aw = ss_buf_wr ? ss_buf_addr : fcnt[3:0];
+    wire [15:0] lfifo_wd = ss_buf_wr ? ss_buf_wd[16:1] : (sw[22] ? 16'd0 : rd_data[15:0]);
     always @(posedge clk) begin
         // Beyond the eight megabytes there is nothing, and it reads zero.
-        if (state == S_LRD && rd_valid)
-            lfifo[fcnt[3:0]] <= sw[22] ? 16'd0 : rd_data[15:0];
+        if (lfifo_we)
+            lfifo[lfifo_aw] <= lfifo_wd;
     end
     wire [15:0] f_word  = lfifo[fidx[3:0]];
     wire [7:0]  f_byte  = fph ? f_word[7:0] : f_word[15:8];
@@ -989,36 +1146,69 @@ module n64_rdp (
     wire [9:0]  tm_ad = loading ? tw_word : tr_word;
     wire [9:0]  pl_ad = loading ? tw_word : {pal_ix, cor_e};
     wire        pl_we = tw_half;
+    // Each bank's one write is muxed with the save port; each read latch
+    // freezes at `ss_i` during a restore. The save read is combinational,
+    // all six banks on `ss_tmem_addr`, behind the `SS_ENABLE` ternary so
+    // the default build adds no port.
+    assign ss_tmem_rd = (SS_ENABLE != 0)
+        ? {tm_le[ss_tmem_addr], tm_lo[ss_tmem_addr], tm_he[ss_tmem_addr],
+           tm_ho[ss_tmem_addr], pl_e[ss_tmem_addr], pl_o[ss_tmem_addr]}
+        : 48'd0;
+    wire        le_we = ss_tmem_wr | ((tw_even && !tw_half) & ~ss_load);
+    wire [9:0]  le_aw = ss_tmem_wr ? ss_tmem_addr : tm_ad;
+    wire [7:0]  le_wd = ss_tmem_wr ? ss_tmem_wd[47:40] : tw_de;
     always @(posedge clk) begin
-        if (tw_even && !tw_half)
-            tm_le[tm_ad] <= tw_de;
-        q_le <= tm_le[tm_ad];
+        if (le_we)
+            tm_le[le_aw] <= le_wd;
+        if (ss_load) q_le <= ss_i[SS_TQ + 40 +: 8];
+        else         q_le <= tm_le[tm_ad];
     end
+    wire        lo_we = ss_tmem_wr | ((tw_odd && !tw_half) & ~ss_load);
+    wire [9:0]  lo_aw = ss_tmem_wr ? ss_tmem_addr : tm_ad;
+    wire [7:0]  lo_wd = ss_tmem_wr ? ss_tmem_wd[39:32] : tw_do;
     always @(posedge clk) begin
-        if (tw_odd && !tw_half)
-            tm_lo[tm_ad] <= tw_do;
-        q_lo <= tm_lo[tm_ad];
+        if (lo_we)
+            tm_lo[lo_aw] <= lo_wd;
+        if (ss_load) q_lo <= ss_i[SS_TQ + 32 +: 8];
+        else         q_lo <= tm_lo[tm_ad];
     end
+    wire        he_we = ss_tmem_wr | ((tw_even && tw_half) & ~ss_load);
+    wire [9:0]  he_aw = ss_tmem_wr ? ss_tmem_addr : tm_ad;
+    wire [7:0]  he_wd = ss_tmem_wr ? ss_tmem_wd[31:24] : tw_de;
     always @(posedge clk) begin
-        if (tw_even && tw_half)
-            tm_he[tm_ad] <= tw_de;
-        q_he <= tm_he[tm_ad];
+        if (he_we)
+            tm_he[he_aw] <= he_wd;
+        if (ss_load) q_he <= ss_i[SS_TQ + 24 +: 8];
+        else         q_he <= tm_he[tm_ad];
     end
+    wire        ho_we = ss_tmem_wr | ((tw_odd && tw_half) & ~ss_load);
+    wire [9:0]  ho_aw = ss_tmem_wr ? ss_tmem_addr : tm_ad;
+    wire [7:0]  ho_wd = ss_tmem_wr ? ss_tmem_wd[23:16] : tw_do;
     always @(posedge clk) begin
-        if (tw_odd && tw_half)
-            tm_ho[tm_ad] <= tw_do;
-        q_ho <= tm_ho[tm_ad];
+        if (ho_we)
+            tm_ho[ho_aw] <= ho_wd;
+        if (ss_load) q_ho <= ss_i[SS_TQ + 16 +: 8];
+        else         q_ho <= tm_ho[tm_ad];
     end
+    wire        pe_we = ss_tmem_wr | ((tw_even && pl_we) & ~ss_load);
+    wire [9:0]  pe_aw = ss_tmem_wr ? ss_tmem_addr : pl_ad;
+    wire [7:0]  pe_wd = ss_tmem_wr ? ss_tmem_wd[15:8] : tw_de;
     always @(posedge clk) begin
-        if (tw_even && pl_we)
-            pl_e[pl_ad] <= tw_de;
-        q_pe <= pl_e[pl_ad];
+        if (pe_we)
+            pl_e[pe_aw] <= pe_wd;
+        if (ss_load) q_pe <= ss_i[SS_TQ + 8 +: 8];
+        else         q_pe <= pl_e[pl_ad];
     end
+    wire        po_we = ss_tmem_wr | ((tw_odd && pl_we) & ~ss_load);
+    wire [9:0]  po_aw = ss_tmem_wr ? ss_tmem_addr : pl_ad;
+    wire [7:0]  po_wd = ss_tmem_wr ? ss_tmem_wd[7:0] : tw_do;
     always @(posedge clk) begin
-        if (tw_odd && pl_we)
-            pl_o[pl_ad] <= tw_do;
-        q_po <= pl_o[pl_ad];
+        if (po_we)
+            pl_o[po_aw] <= po_wd;
+        if (ss_load) q_po <= ss_i[SS_TQ + 0 +: 8];
+        else         q_po <= pl_o[pl_ad];
     end
+    assign ss_o[SS_TQ +: 48] = (SS_ENABLE != 0) ? {q_le, q_lo, q_he, q_ho, q_pe, q_po} : 48'd0;
 
     // The pixel offered to the pipeline, and its eight samples on the
     // chequerboard against the line's four sublines.
@@ -1075,7 +1265,7 @@ module n64_rdp (
     genvar g;
     generate
         for (g = 0; g < 4; g = g + 1) begin : g_sh
-            n64_rdp_shade u_shade (
+            n64_rdp_shade #(.SS_ENABLE (SS_ENABLE)) u_shade (
                 .clk   (clk),
                 .ld    (sh_ld),
                 .ld_i  ({~have[2], have[1:0]}),
@@ -1089,12 +1279,15 @@ module n64_rdp (
                 .step  (v1_step),
                 .off_x (off_x),
                 .off_y (off_y),
-                .shade (sh_now[31 - 8 * g -: 8])
+                .shade (sh_now[31 - 8 * g -: 8]),
+                .ss_o  (ss_o[SS_SH + 131 * g +: 131]),
+                .ss_i  (ss_i[SS_SH + 131 * g +: 131]),
+                .ss_we (ss_we)
             );
         end
         // S, T and W.
         for (g = 0; g < 3; g = g + 1) begin : g_tx
-            n64_rdp_tattr u_tattr (
+            n64_rdp_tattr #(.SS_ENABLE (SS_ENABLE)) u_tattr (
                 .clk   (clk),
                 .ld    (tx_ld),
                 .ld_i  ({!have[2], have[1:0]}),
@@ -1106,11 +1299,14 @@ module n64_rdp (
                 .v_we  (state == S_ATTR && an == g + 5 && p_tex),
                 .v_d   (a_v),
                 .step  (t_step),
-                .at    (tx_now[16 * g +: 16])
+                .at    (tx_now[16 * g +: 16]),
+                .ss_o  (ss_o[SS_TX + 155 * g +: 155]),
+                .ss_i  (ss_i[SS_TX + 155 * g +: 155]),
+                .ss_we (ss_we)
             );
         end
     endgenerate
-    n64_rdp_zattr u_zattr (
+    n64_rdp_zattr #(.SS_ENABLE (SS_ENABLE)) u_zattr (
         .clk   (clk),
         .ld    (zx_ld),
         .ld_hi (have != z_at),
@@ -1126,7 +1322,10 @@ module n64_rdp (
         .off_x (off_x),
         .off_y (off_y),
         .z     (z_now),
-        .dz    (z_dzp)
+        .dz    (z_dzp),
+        .ss_o  (ss_o[SS_ZA +: 242]),
+        .ss_i  (ss_i[SS_ZA +: 242]),
+        .ss_we (ss_we)
     );
 
     // One datapath brings an attribute to a line's first pixel, an
@@ -1228,15 +1427,20 @@ module n64_rdp (
     reg  [26:0] m_xl;
     reg  [9:0]  m_xh;
     reg  [24:0] m_d;
+    assign ss_o[SS_ATTR +: 189] = (SS_ENABLE != 0) ? {m_lo, m_s, m_el, m_eh, m_f, m_xl, m_xh, m_d} : 189'd0;
     always @(posedge clk) begin
-        m_lo <= p_lo;
-        m_s  <= a_start;
-        m_el <= p_el[28:0];
-        m_eh <= p_eh[14:0];
-        m_f  <= p_frac[31:0];
-        m_xl <= p_xl[26:0];
-        m_xh <= p_xh[9:0];
-        m_d  <= lean_out ? 25'd0 : a_t3;
+        if (ss_load) begin
+            {m_lo, m_s, m_el, m_eh, m_f, m_xl, m_xh, m_d} <= ss_i[SS_ATTR +: 189];
+        end else begin
+            m_lo <= p_lo;
+            m_s  <= a_start;
+            m_el <= p_el[28:0];
+            m_eh <= p_eh[14:0];
+            m_f  <= p_frac[31:0];
+            m_xl <= p_xl[26:0];
+            m_xh <= p_xh[9:0];
+            m_d  <= lean_out ? 25'd0 : a_t3;
+        end
     end
     wire [31:0] a_edge = m_s + {3'd0, m_el} + {m_eh, 17'd0};
     wire [31:0] a_base = {a_edge[31:9], 9'd0} + {m_d, 7'd0} - m_f;
@@ -1362,8 +1566,11 @@ module n64_rdp (
     wire [31:0] tx1   = set0 ? c_t1 : c_tn;
     generate
         for (g = 0; g < 4; g = g + 1) begin : g_cc
-            n64_rdp_comb #(.ALPHA(g == 3)) u_comb (
+            n64_rdp_comb #(.ALPHA(g == 3), .SS_ENABLE (SS_ENABLE)) u_comb (
                 .clk      (clk),
+                .ss_o     (ss_o[SS_CC + 48 * g +: 48]),
+                .ss_i     (ss_i[SS_CC + 48 * g +: 48]),
+                .ss_we    (ss_we),
                 .sel_a    (g == 3 ? {1'b0, u_aa} : u_a),
                 .sel_b    (g == 3 ? {1'b0, u_ab} : u_b),
                 .sel_c    (g == 3 ? {2'b00, u_ac} : u_c),
@@ -1435,10 +1642,18 @@ module n64_rdp (
     reg         a1_prev;
     wire        ac_we = v2b && (bg_p ? (s2b[17] || s2b[3:0] != 4'd0) : !s2b[17]);
     wire [3:0]  ac_i  = bg_p ? s2b[3:0] - 4'd1 : s2b[3:0];
+    // `acok` rides the buffer save port (its one bit); `a1_prev` rides the
+    // scalar vector.
+    wire        acok_we = ss_buf_wr | (ac_we & ~ss_load);
+    wire [3:0]  acok_aw = ss_buf_wr ? ss_buf_addr : ac_i;
+    wire        acok_wd = ss_buf_wr ? ss_buf_wd[0] : (bg_p ? a1_ok : a1_prev);
+    assign ss_o[SS_AC +: 1] = (SS_ENABLE != 0) ? a1_prev : 1'b0;
     always @(posedge clk) begin
-        if (ac_we)
-            acok[ac_i] <= bg_p ? a1_ok : a1_prev;
-        if (v2b)
+        if (acok_we)
+            acok[acok_aw] <= acok_wd;
+        if (ss_load)
+            a1_prev <= ss_i[SS_AC +: 1];
+        else if (v2b)
             a1_prev <= a1_ok;
     end
     reg  [23:0] rgb5;
@@ -1733,9 +1948,14 @@ module n64_rdp (
     // of three (this was all of it in front of the axis, 14.1 ns of the 16
     // placed and routed, where the texture's pipeline had been 11.2).
     reg  signed [28:0] rb_s, rb_t;
+    assign ss_o[SS_RB +: 58] = (SS_ENABLE != 0) ? {rb_s, rb_t} : 58'd0;
     always @(posedge clk) begin
-        rb_s <= $signed({st_s0, 6'd0}) - ((fq_s + 19'sd1) >>> 1);
-        rb_t <= $signed({st_t0, 6'd0}) - ((fq_t + 19'sd1) >>> 1);
+        if (ss_load) begin
+            {rb_s, rb_t} <= ss_i[SS_RB +: 58];
+        end else begin
+            rb_s <= $signed({st_s0, 6'd0}) - ((fq_s + 19'sd1) >>> 1);
+            rb_t <= $signed({st_t0, 6'd0}) - ((fq_t + 19'sd1) >>> 1);
+        end
     end
     wire signed [28:0] r6_s  = rb_s + $signed({ps1, 1'b0});
     wire signed [28:0] r6_t  = rb_t + $signed({pt1, 1'b0});
@@ -2015,7 +2235,7 @@ module n64_rdp (
     wire [31:0] tex_res;
     assign res_v   = vg && (!filt || slot_g == 2'd3);
     assign res_lau = tg_g[0];
-    n64_rdp_filt u_filt (
+    n64_rdp_filt #(.SS_ENABLE (SS_ENABLE)) u_filt (
         .clk  (clk),
         .v    (vg),
         .filt (filt),
@@ -2023,9 +2243,43 @@ module n64_rdp (
         .wt   (wt_g),
         .mid  (mid_g),
         .t    (tx_g),
-        .res  (tex_res)
+        .res  (tex_res),
+        .ss_o (ss_o[SS_FL +: 128]),
+        .ss_i (ss_i[SS_FL +: 128]),
+        .ss_we (ss_we)
     );
+    // The texture pipeline's flip-flops, one identical list for the save
+    // concatenation and the restore load.
+    assign ss_o[SS_TEX +: 659] = (SS_ENABLE == 0) ? 659'd0 :
+        {ps1, pt1, as1, at1, aw1, va,
+         tg_a, tg_q1, tg_q2, tg_q3, tg_q4, tg_b, tg_c, tg_d, tg_e, tg_f, tg_g,
+         q1_s, q1_t, q1_sat, q1_sh, q1_point, q1_diff, q1_f, vq1,
+         q2_s, q2_t, q2_sat, q2_sh, q2_rcp, vq2,
+         q3_ps, q3_pt, q3_sat, q3_sh, q3_sn, q3_tn, vq3,
+         q4_s, q4_t, vq4,
+         si_b, ti_b, sf_b, tf_b, vb,
+         ss_c, ts_c, slot_c, cor_c, cor_d, cor_e, wt_c, mid_c, vc,
+         row_d, ss_d, todd_d, slot_d, wt_d, mid_d, vd,
+         half_e, odd_e, nib_e, slot_e, wt_e, mid_e, ve,
+         raw_f, slot_f, wt_f, mid_f, vf,
+         tx_g, slot_g, wt_g, mid_g, vg,
+         t1_cur, t0_prev, t0_cur};
     always @(posedge clk) begin
+      if (ss_load) begin
+        {ps1, pt1, as1, at1, aw1, va,
+         tg_a, tg_q1, tg_q2, tg_q3, tg_q4, tg_b, tg_c, tg_d, tg_e, tg_f, tg_g,
+         q1_s, q1_t, q1_sat, q1_sh, q1_point, q1_diff, q1_f, vq1,
+         q2_s, q2_t, q2_sat, q2_sh, q2_rcp, vq2,
+         q3_ps, q3_pt, q3_sat, q3_sh, q3_sn, q3_tn, vq3,
+         q4_s, q4_t, vq4,
+         si_b, ti_b, sf_b, tf_b, vb,
+         ss_c, ts_c, slot_c, cor_c, cor_d, cor_e, wt_c, mid_c, vc,
+         row_d, ss_d, todd_d, slot_d, wt_d, mid_d, vd,
+         half_e, odd_e, nib_e, slot_e, wt_e, mid_e, ve,
+         raw_f, slot_f, wt_f, mid_f, vf,
+         tx_g, slot_g, wt_g, mid_g, vg,
+         t1_cur, t0_prev, t0_cur} <= ss_i[SS_TEX +: 659];
+      end else begin
         ps1    <= pr_s;
         pt1    <= pr_t;
         as1    <= tx_now[15:0];
@@ -2115,12 +2369,32 @@ module n64_rdp (
                 t0_cur  <= tex_res;
             end
         end
+      end
     end
 
     // A piece's pixels, as they will be written: whether, the coverage,
     // the colour — or, in copy mode, whether and the sixteen bits.
     reg  [27:0] pbuf [0:15];
+    // The pixel pipeline's flip-flops, one identical list for the save
+    // concatenation and the restore load.
+    assign ss_o[SS_PIX +: 610] = (SS_ENABLE == 0) ? 610'd0 :
+        {v1, i1, h1, v2, gh1, s2, sh2, c_t0, c_tn, c_t1,
+         v3, s3, v2b, s2b, v3b, s3b, v4, s4,
+         rgb5, al5, sha5, cv5, put5, i5, gh5,
+         zf5, zn5, zi5, zx5, zw5, sa5, pm5, carry, lxm, sb5,
+         z2b, z3b, z4, vb0, vb1, vn,
+         pp_r, pp_g, pp_b, mm_r, mm_g, mm_b,
+         alt_f, use_f, dv_f, rcp_f, cw_f, put_f, zw_f, i_f, gh_f};
     always @(posedge clk) begin
+      if (ss_load) begin
+        {v1, i1, h1, v2, gh1, s2, sh2, c_t0, c_tn, c_t1,
+         v3, s3, v2b, s2b, v3b, s3b, v4, s4,
+         rgb5, al5, sha5, cv5, put5, i5, gh5,
+         zf5, zn5, zi5, zx5, zw5, sa5, pm5, carry, lxm, sb5,
+         z2b, z3b, z4, vb0, vb1, vn,
+         pp_r, pp_g, pp_b, mm_r, mm_g, mm_b,
+         alt_f, use_f, dv_f, rcp_f, cw_f, put_f, zw_f, i_f, gh_f} <= ss_i[SS_PIX +: 610];
+      end else begin
         v1   <= g_v;
         i1   <= gi;
         h1   <= hit;
@@ -2202,29 +2476,56 @@ module n64_rdp (
         zw_f  <= zw5;
         i_f   <= i5;
         gh_f  <= gh5;
+      end
     end
+    // The per-piece buffers share one save address `ss_buf_addr`; each
+    // borrows its one write port, muxed so the default build is unchanged.
+    // `mb` is only eight deep: its save write is ignored at and above
+    // eight, and its save read aliases the low three bits.
+    wire         ma_we = ss_buf_wr | ((state == S_RDAT && rd_valid && !zph
+                         && !(img_size == 2'd3 && j[0])) & ~ss_load);
+    wire [3:0]   ma_aw = ss_buf_wr ? ss_buf_addr
+                       : (img_size == 2'd3 ? {1'b0, j[3:1]} : j[3:0]);
+    wire [17:0]  ma_wd = ss_buf_wr ? ss_buf_wd[116:99] : (wa[22] ? 18'd0 : rd_data);
     always @(posedge clk) begin
-        if (state == S_RDAT && rd_valid && !zph && !(img_size == 2'd3 && j[0]))
-            ma[img_size == 2'd3 ? {1'b0, j[3:1]} : j[3:0]] <= wa[22] ? 18'd0 : rd_data;
+        if (ma_we)
+            ma[ma_aw] <= ma_wd;
     end
+    wire         mb_we = (ss_buf_wr & ~ss_buf_addr[3])
+                       | ((state == S_RDAT && rd_valid && !zph && img_size == 2'd3 && j[0]) & ~ss_load);
+    wire [2:0]   mb_aw = ss_buf_wr ? ss_buf_addr[2:0] : j[3:1];
+    wire [17:0]  mb_wd = ss_buf_wr ? ss_buf_wd[98:81] : (wa[22] ? 18'd0 : rd_data);
     always @(posedge clk) begin
-        if (state == S_RDAT && rd_valid && !zph && img_size == 2'd3 && j[0])
-            mb[j[3:1]] <= wa[22] ? 18'd0 : rd_data;
+        if (mb_we)
+            mb[mb_aw] <= mb_wd;
     end
+    wire         zr_we = ss_buf_wr | ((state == S_RDAT && rd_valid && zph) & ~ss_load);
+    wire [3:0]   zr_aw = ss_buf_wr ? ss_buf_addr : j[3:0];
+    wire [17:0]  zr_wd = ss_buf_wr ? ss_buf_wd[80:63] : (wa[22] ? 18'd0 : rd_data);
     always @(posedge clk) begin
-        if (state == S_RDAT && rd_valid && zph)
-            zr[j[3:0]] <= wa[22] ? 18'd0 : rd_data;
+        if (zr_we)
+            zr[zr_aw] <= zr_wd;
     end
+    wire         zo_we = ss_buf_wr | ((vn && !gh_f) & ~ss_load);
+    wire [3:0]   zo_aw = ss_buf_wr ? ss_buf_addr : i_f;
+    wire [17:0]  zo_wd = ss_buf_wr ? ss_buf_wd[62:45] : zw_f;
     always @(posedge clk) begin
-        if (vn && !gh_f)
-            zo[i_f] <= zw_f;
+        if (zo_we)
+            zo[zo_aw] <= zo_wd;
     end
     wire        c_we = copy_mode && vf;
+    wire         pbuf_we = ss_buf_wr | ((c_we || (vn && !gh_f)) & ~ss_load);
+    wire [3:0]   pbuf_aw = ss_buf_wr ? ss_buf_addr : (c_we ? gi : i_f);
+    wire [27:0]  pbuf_wd = ss_buf_wr ? ss_buf_wd[44:17]
+                         : (c_we ? {c_put, 11'd0, c_value} : {put_f, cw_f, rgb});
     always @(posedge clk) begin
-        if (c_we || (vn && !gh_f))
-            pbuf[c_we ? gi : i_f] <= c_we ? {c_put, 11'd0, c_value}
-                                          : {put_f, cw_f, rgb};
+        if (pbuf_we)
+            pbuf[pbuf_aw] <= pbuf_wd;
     end
+    assign ss_buf_rd = (SS_ENABLE != 0)
+        ? {ma[ss_buf_addr], mb[ss_buf_addr[2:0]], zr[ss_buf_addr], zo[ss_buf_addr],
+           pbuf[ss_buf_addr], lfifo[ss_buf_addr], acok[ss_buf_addr]}
+        : 117'd0;
     wire        idle_pipe = !(v1 || v2 || v3 || v2b || v3b || v4 || vb0 || vb1 || vn
                               || va || vq1 || vq2 || vq3 || vq4
                               || vb || vc || vd || ve || vf || vg);
@@ -2299,6 +2600,32 @@ module n64_rdp (
     wire want = !freeze && (flush ? (r_cur != r_end || have != 5'd0) : r_cur < r_end);
     assign busy = state != S_IDLE || want;
 
+    // The main block's flip-flops, one identical list for the save
+    // concatenation and the restore load below.
+    assign ss_o[SS_MAIN +: 2025] = (SS_ENABLE == 0) ? 2025'd0 :
+        {state, r_start, r_end, r_cur, xbus, freeze, flush, pipe_busy, start_pend,
+         irq, reg_ready, dp_ready, have, rcnt, zph, xq, gk, gi, xt, slot,
+         word, w0, r_st, e_xl, e_dxl, e_xh, e_dxh, e_xm, e_dxm,
+         ta, tb, p_tile, e_lm, e_yl, e_ym, e_yh, p_shade, p_tex, p_z, p_rect,
+         r_flip, r_x0, r_xf, r_y0,
+         ld_kind, ld_32, ld_sl, ld_tl, ld_dxt, ld_row, ld_rows, ld_words,
+         key_center, key_scale, k4, k5, pz_z, pz_dz, zimg,
+         sc_xh, sc_yh, sc_xl, sc_yl, sc_field, sc_odd,
+         om_cyc, om_cvg, om_aa, om_ad, om_ac, om_tlut, om_ia, om_persp, om_filt, om_mid,
+         om_bl, om_force, om_acs, om_cvgxa, om_coc, om_imrd, om_zsrc, om_zcmp, om_zupd, om_zmode, om_dith,
+         fill, fog, fog_a, blend, prim_lod, prim, env,
+         cc0_a, cc0_b, cc0_c, cc0_d, ca0_a, ca0_b, ca0_c, ca0_d,
+         cc_a, cc_b, cc_c, cc_d, ca_a, ca_b, ca_c, ca_d,
+         tex_size, tex_width, tex_addr, img_size, img_width, img_addr,
+         ta2, tb2, major, minor, dq_major, dq_minor, k,
+         sp_l0, sp_l1, sp_l2, sp_l3, sp_r0, sp_r1, sp_r2, sp_r3, sp_v,
+         all_under, all_over, sp_y, sp_ln, mx,
+         lx, rx, yw, wa, s_odd, e_even, rb, nleft, j, pleft, piece0,
+         zw, an, gcnt, bg_p, fg_p, fs, hold, grp, pro, line0,
+         wsave, zs, pn, bcnt, pwords, rwords, reg_rdata, dp_rdata,
+         ld_pix, ld_w, ld_cnt, sw, skip, bleft, swords, bi, wto, wodd,
+         lbn, fcnt, fidx, e0, e1, tc, fph};
+
     always @(posedge clk) begin
         if (!rst_n) begin
             state      <= S_IDLE;
@@ -2316,6 +2643,34 @@ module n64_rdp (
             have       <= 5'd0;
             rcnt       <= 2'd0;
             zph        <= 1'b0;
+        end else if (ss_load) begin
+            // A save-state restore: every main-block flip-flop loaded from
+            // `ss_i`, in the order `ss_o` concatenates them above. Held
+            // while `ss_we` is high, so the block stands frozen at `ss_i`
+            // and its memory writes stay off while the addressed ports are
+            // streamed back under it.
+            {state, r_start, r_end, r_cur, xbus, freeze, flush, pipe_busy, start_pend,
+             irq, reg_ready, dp_ready, have, rcnt, zph, xq, gk, gi, xt, slot,
+             word, w0, r_st, e_xl, e_dxl, e_xh, e_dxh, e_xm, e_dxm,
+             ta, tb, p_tile, e_lm, e_yl, e_ym, e_yh, p_shade, p_tex, p_z, p_rect,
+             r_flip, r_x0, r_xf, r_y0,
+             ld_kind, ld_32, ld_sl, ld_tl, ld_dxt, ld_row, ld_rows, ld_words,
+             key_center, key_scale, k4, k5, pz_z, pz_dz, zimg,
+             sc_xh, sc_yh, sc_xl, sc_yl, sc_field, sc_odd,
+             om_cyc, om_cvg, om_aa, om_ad, om_ac, om_tlut, om_ia, om_persp, om_filt, om_mid,
+             om_bl, om_force, om_acs, om_cvgxa, om_coc, om_imrd, om_zsrc, om_zcmp, om_zupd, om_zmode, om_dith,
+             fill, fog, fog_a, blend, prim_lod, prim, env,
+             cc0_a, cc0_b, cc0_c, cc0_d, ca0_a, ca0_b, ca0_c, ca0_d,
+             cc_a, cc_b, cc_c, cc_d, ca_a, ca_b, ca_c, ca_d,
+             tex_size, tex_width, tex_addr, img_size, img_width, img_addr,
+             ta2, tb2, major, minor, dq_major, dq_minor, k,
+             sp_l0, sp_l1, sp_l2, sp_l3, sp_r0, sp_r1, sp_r2, sp_r3, sp_v,
+             all_under, all_over, sp_y, sp_ln, mx,
+             lx, rx, yw, wa, s_odd, e_even, rb, nleft, j, pleft, piece0,
+             zw, an, gcnt, bg_p, fg_p, fs, hold, grp, pro, line0,
+             wsave, zs, pn, bcnt, pwords, rwords, reg_rdata, dp_rdata,
+             ld_pix, ld_w, ld_cnt, sw, skip, bleft, swords, bi, wto, wodd,
+             lbn, fcnt, fidx, e0, e1, tc, fph} <= ss_i[SS_MAIN +: 2025];
         end else begin
             if (dp_clear)
                 irq <= 1'b0;

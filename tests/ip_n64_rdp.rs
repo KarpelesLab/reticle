@@ -118,10 +118,17 @@ fn sources() -> Vec<(String, String)> {
 }
 
 fn design_from(sources: &[(String, String)]) -> Design {
-    design_with_top(sources, "n64_rdp")
+    // Every test elaborates the RTL with the save-state ports built
+    // (`SS_ENABLE` 1). In simulation it costs nothing — the compiled sim
+    // does not model RAM inference — and the functional tests simply leave
+    // `ss_we` and the memory save-port write enables low, so the core
+    // behaves exactly as with the ports absent.
+    // `a_saved_state_restores_and_the_rdp_retraces_itself` is the one test
+    // that drives them.
+    design_with_top(sources, "n64_rdp", &[("SS_ENABLE", "1")])
 }
 
-fn design_with_top(sources: &[(String, String)], top: &str) -> Design {
+fn design_with_top(sources: &[(String, String)], top: &str, params: &[(&str, &str)]) -> Design {
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();
     let mut files = Vec::new();
@@ -137,7 +144,10 @@ fn design_with_top(sources: &[(String, String)], top: &str) -> Design {
     }
     assert!(!diags.has_errors(), "{}", diags.render(&map));
     let refs: Vec<_> = files.iter().collect();
-    let options = ElabOptions::new(Dialect::Verilog2005).with_top(top);
+    let mut options = ElabOptions::new(Dialect::Verilog2005).with_top(top);
+    for (name, value) in params {
+        options = options.with_param(*name, *value);
+    }
     let design = elaborate(&refs, &options, &mut diags);
     assert!(!diags.has_errors(), "{}", diags.render(&map));
     design.expect("a design")
@@ -1917,8 +1927,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "colour read is memory's depth too",
-            "if (state == S_RDAT && rd_valid && zph)",
-            "if (state == S_RDAT && rd_valid)",
+            "((state == S_RDAT && rd_valid && zph) & ~ss_load)",
+            "((state == S_RDAT && rd_valid) & ~ss_load)",
         ),
         (
             "depth's words go out as a 32-bit colour's",
@@ -2032,8 +2042,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "on the right the verdict is the pixel's own",
-            "acok[ac_i] <= bg_p ? a1_ok : a1_prev;",
-            "acok[ac_i] <= a1_ok;",
+            "(bg_p ? a1_ok : a1_prev)",
+            "(a1_ok)",
         ),
         (
             "on the left a piece has no ghost after it",
@@ -2072,13 +2082,13 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "a ghost is written",
-            "if (c_we || (vn && !gh_f))",
-            "if (c_we || vn)",
+            "((c_we || (vn && !gh_f)) & ~ss_load)",
+            "((c_we || vn) & ~ss_load)",
         ),
         (
             "a ghost's depth is written",
-            "if (vn && !gh_f)\n            zo[i_f] <= zw_f;",
-            "if (vn)\n            zo[i_f] <= zw_f;",
+            "((vn && !gh_f) & ~ss_load)",
+            "((vn) & ~ss_load)",
         ),
         (
             "a ghost's memory is carried",
@@ -2240,6 +2250,7 @@ fn the_mapped_netlist_runs_the_corpus() {
             ("wrapper.v".to_owned(), MAPPED_WRAPPER.to_owned()),
         ],
         "n64_rdp_mapped",
+        &[],
     );
     // The event simulator makes some twenty clocks a second of this
     // netlist, so RETICLE_RDP_CASES may name the cases to run, by a part
@@ -2478,4 +2489,315 @@ fn the_flag_is_cleared_by_mi_and_the_rsp_reaches_the_registers() {
         r.clock();
     }
     assert_eq!(seen, [("processor", 0x2008), ("rsp", 0x2000)]);
+}
+
+// ---------------------------------------------------------------------------
+// Save-state round-trip
+// ---------------------------------------------------------------------------
+
+/// One addressed memory save port: its four nets and its shape.
+struct MemPort {
+    addr: NetHandle,
+    we: NetHandle,
+    wd: NetHandle,
+    rd: NetHandle,
+    addr_bits: u32,
+    depth: u64,
+    data_bits: u32,
+}
+
+/// The save ports of `n64_rdp`, gathered for the round-trip test: the
+/// scalar vector `ss_o`/`ss_i`/`ss_we`, and the three addressed memory
+/// ports — TMEM's six banks, the tile descriptors, and the per-piece
+/// buffers.
+struct SaveState {
+    o: NetHandle,
+    i: NetHandle,
+    we: NetHandle,
+    mems: Vec<(&'static str, MemPort)>,
+}
+
+/// What a save captured: the scalar vector, each memory word for word, and
+/// the modelled RDRAM (its FSM phase and its contents), so that a restore
+/// reproduces the whole environment the free-run saw.
+struct Snapshot {
+    scalar: Logic,
+    mems: Vec<Vec<Logic>>,
+    ram_state: RamState,
+    ram_mem: HashMap<u32, u32>,
+}
+
+impl SaveState {
+    fn of(r: &Rdp) -> SaveState {
+        let n = |s: &str| r.net(s);
+        let mem = |p: &str, addr_bits, depth, data_bits| {
+            (
+                "",
+                MemPort {
+                    addr: n(&format!("ss_{p}_addr")),
+                    we: n(&format!("ss_{p}_we")),
+                    wd: n(&format!("ss_{p}_wd")),
+                    rd: n(&format!("ss_{p}_rd")),
+                    addr_bits,
+                    depth,
+                    data_bits,
+                },
+            )
+        };
+        SaveState {
+            o: n("ss_o"),
+            i: n("ss_i"),
+            we: n("ss_we"),
+            mems: vec![
+                ("tmem", mem("tmem", 10, 1024, 48).1),
+                ("tile", mem("tile", 3, 8, 95).1),
+                ("buf", mem("buf", 4, 16, 117).1),
+            ],
+        }
+    }
+
+    /// A save: `ss_o` and every memory word, all read combinationally with
+    /// no clock, so the capture is one instant of the stage's state. The
+    /// modelled RDRAM is cloned alongside it.
+    fn save(&self, r: &mut Rdp) -> Snapshot {
+        let scalar = r.sim.get(self.o);
+        let mems = self
+            .mems
+            .iter()
+            .map(|(_, p)| {
+                (0..p.depth)
+                    .map(|idx| {
+                        r.sim.set(p.addr, Logic::from_u64(idx, p.addr_bits));
+                        r.sim.get(p.rd)
+                    })
+                    .collect::<Vec<Logic>>()
+            })
+            .collect();
+        Snapshot {
+            scalar,
+            mems,
+            ram_state: r.state,
+            ram_mem: r.mem.clone(),
+        }
+    }
+
+    /// Streams one memory back, its write port held high across the pass.
+    /// `ss_we` must already be high so the stage stands frozen; its own
+    /// writes of the memory are off while it is.
+    fn stream(&self, r: &mut Rdp, p: &MemPort, words: &[Logic]) {
+        r.sim.set(p.we, Logic::from_u64(1, 1));
+        for (idx, word) in words.iter().enumerate() {
+            r.sim.set(p.addr, Logic::from_u64(idx as u64, p.addr_bits));
+            r.sim.set(p.wd, word.clone());
+            r.sim.step();
+        }
+        r.sim.set(p.we, Logic::from_u64(0, 1));
+    }
+
+    /// A restore: hold `ss_we` so the stage freezes at `snapshot.scalar`,
+    /// stream each memory back under it, then let go. Each memory is first
+    /// scribbled with a pattern the snapshot never holds, so that a restore
+    /// path left out shows as a divergence rather than a memory that
+    /// happened to be right already. The modelled RDRAM is set back too.
+    fn restore(&self, r: &mut Rdp, snapshot: &Snapshot) {
+        let junk = |width: u32| -> Logic {
+            let mut out: Option<Logic> = None;
+            let mut left = width;
+            while left > 0 {
+                let w = left.min(32);
+                let chunk = Logic::from_u64(0xA5A5_5A5A & ((1u64 << w) - 1), w);
+                out = Some(match out {
+                    None => chunk,
+                    Some(acc) => acc.concat(&chunk),
+                });
+                left -= w;
+            }
+            out.expect("a nonzero width")
+        };
+
+        r.sim.set(self.we, Logic::from_u64(1, 1));
+        r.sim.set(self.i, snapshot.scalar.clone());
+
+        for (_, p) in &self.mems {
+            let scribble = vec![junk(p.data_bits); p.depth as usize];
+            self.stream(r, p, &scribble);
+        }
+        for ((_, p), words) in self.mems.iter().zip(&snapshot.mems) {
+            self.stream(r, p, words);
+        }
+
+        r.sim.set(self.we, Logic::from_u64(0, 1));
+        r.state = snapshot.ram_state;
+        r.mem = snapshot.ram_mem.clone();
+    }
+}
+
+/// A rich mid-raster state saved, the RDP free-run and its `ss_o` traced
+/// every clock, the save restored and the same clocks replayed: the two
+/// traces must be identical. The scalar vector — every functional
+/// flip-flop of the stage and of its shade, texture, depth, combiner and
+/// filter submodules — rides `ss_o` and is loaded in the held `ss_we`; the
+/// three block/distributed RAMs (TMEM's six banks, the tile descriptors,
+/// the per-piece buffers) are streamed through their addressed ports, never
+/// a parallel restore, so the default build keeps inferring them as RAM.
+///
+/// Why it is sharp. The scalar vector is compared whole after the restore,
+/// then every clock of the replay against the ground trace: a flip-flop the
+/// free-run moved that is dropped from the restore keeps its post-run value
+/// and shows at once, even where the continuation never reads it. The three
+/// memories are read back and compared directly; since `restore` first
+/// scribbles each with a pattern the snapshot never held, a dropped memory
+/// stream shows whether or not the program would touch that word. The
+/// non-vacuity checks guarantee the save point is live state — mid-raster,
+/// with the texture/pixel pipelines full and TMEM loaded — not a reset the
+/// restore need not have reproduced.
+///
+/// Verified sharp by breaking one restore path at a time and seeing it
+/// fail, each reverted: dropping `carry` from the main restore list (the
+/// scalar compare and the replay both fail); skipping the TMEM stream (the
+/// memory read-back fails); not restoring the submodule shade/filter state
+/// (the replay fails a few clocks in).
+///
+/// What it does not catch: a flip-flop the free-run leaves static across
+/// the trace reads the same whether or not it is restored (the known limit
+/// of a trace-equality save-state test); and, being pure simulation,
+/// nothing about RAM inference on a part — that rests on `SS_ENABLE` gating
+/// every save path, read from the `--report` by eye.
+#[test]
+fn a_saved_state_restores_and_the_rdp_retraces_itself() {
+    let design = rdp_design();
+
+    // A committed case that loads a texture and draws the most: it fills
+    // TMEM and keeps the texture and pixel pipelines churning, so the save
+    // lands on live state.
+    let case = committed_cases()
+        .iter()
+        .filter(|c| c.texture.is_some() && !c.out.is_empty())
+        .max_by_key(|c| c.out.len())
+        .expect("a textured drawing case");
+
+    let mut r = Rdp::new(design);
+    let ss = SaveState::of(&r);
+
+    // The list and the texture into the modelled RDRAM, as `differences_on`
+    // lays them out.
+    for (i, w) in case.list.iter().enumerate() {
+        for half in 0..4u32 {
+            let word = (w >> (48 - 16 * half)) as u32 & 0xFFFF;
+            r.mem
+                .insert(rdp_corpus::LIST / 2 + 4 * i as u32 + half, word);
+        }
+    }
+    if let Some(seed) = case.texture {
+        for (i, pair) in rdp_corpus::texture_bytes(seed).chunks(2).enumerate() {
+            let word = u32::from(pair[0]) << 8 | u32::from(pair[1]);
+            r.mem.insert(rdp_corpus::TEXTURE / 2 + i as u32, word);
+        }
+    }
+
+    // Kick the whole list off at once and run it, with no register polling,
+    // until it reaches a rich mid-raster point: the pixel pipeline is live
+    // (the PIX segment of `ss_o`, bits 2457..=3066, non-zero) AND TMEM holds
+    // loaded texels (a sample of its save-read port is non-zero, so a load
+    // has run and a textured primitive is being drawn). Checking TMEM only
+    // when the pipeline is live keeps the sampling cheap.
+    const PIX_LO: u32 = 2457;
+    const PIX_HI: u32 = 3066;
+    let (tmem_addr, tmem_rd) = {
+        let p = &ss.mems[0].1;
+        (p.addr, p.rd)
+    };
+    r.port(false, 0, Some(rdp_corpus::LIST));
+    r.port(
+        false,
+        1,
+        Some(rdp_corpus::LIST + 8 * case.list.len() as u32),
+    );
+    let mut setup = 0u64;
+    let mut prev_pix = r.sim.get(ss.o).slice(PIX_HI, PIX_LO);
+    loop {
+        r.clock();
+        setup += 1;
+        assert!(
+            setup < 2_000_000 && r.get("busy") == 1,
+            "a textured primitive never rasterised with TMEM loaded before the list drained"
+        );
+        let pix = r.sim.get(ss.o).slice(PIX_HI, PIX_LO);
+        // The pixel pipeline is live and still moving this clock — not a
+        // drained, static tail — and a texture has been loaded.
+        let moving = !pix.is_zero() && pix != prev_pix;
+        prev_pix = pix;
+        if moving {
+            let tmem_loaded = (0..1024u64).step_by(37).any(|a| {
+                r.sim.set(tmem_addr, Logic::from_u64(a, 10));
+                !r.sim.get(tmem_rd).is_zero()
+            });
+            if tmem_loaded {
+                break;
+            }
+        }
+    }
+    assert_eq!(r.get("busy"), 1, "the draw ended before the save");
+
+    let snapshot = ss.save(&mut r);
+
+    // Not vacuous: the save moved the stage well off reset, and TMEM holds
+    // loaded texels (the tmem memory, the first of `mems`, is non-zero).
+    let reset_scalar = Rdp::new(design).sim.get(ss.o);
+    assert_ne!(
+        snapshot.scalar, reset_scalar,
+        "the setup left the stage at reset; the round-trip would be vacuous"
+    );
+    assert!(
+        snapshot.mems[0].iter().any(|w| !w.is_zero()),
+        "TMEM is empty at the save point; the texture never loaded"
+    );
+
+    // Free-run from the save, tracing `ss_o` every clock.
+    const TRACE: u64 = 40;
+    let mut ground = Vec::new();
+    for _ in 0..TRACE {
+        r.clock();
+        ground.push(r.sim.get(ss.o));
+    }
+    assert_eq!(
+        r.get("busy"),
+        1,
+        "the draw ended during the traced run; shorten TRACE"
+    );
+
+    // The trace must have moved the pipelines, or the restore of them would
+    // be proven by nothing.
+    let post = r.sim.get(ss.o);
+    assert_ne!(
+        post.slice(PIX_HI, PIX_LO),
+        snapshot.scalar.slice(PIX_HI, PIX_LO),
+        "the pixel pipeline did not move during the trace; the save point is dead for it"
+    );
+
+    // Restore and replay the same clocks.
+    ss.restore(&mut r, &snapshot);
+    assert_eq!(
+        r.sim.get(ss.o),
+        snapshot.scalar,
+        "restore did not reproduce the saved scalar state"
+    );
+    let after = ss.save(&mut r);
+    assert!(
+        after.mems == snapshot.mems,
+        "restore did not reproduce the three memories"
+    );
+
+    let mut replay = Vec::new();
+    for _ in 0..TRACE {
+        r.clock();
+        replay.push(r.sim.get(ss.o));
+    }
+
+    assert_eq!(ground, replay, "the restored RDP did not retrace its state");
+    println!(
+        "saved {} scalar bits plus TMEM, tiles and buffers, traced {TRACE} clocks, restored and \
+         retraced them exactly",
+        snapshot.scalar.width()
+    );
 }
