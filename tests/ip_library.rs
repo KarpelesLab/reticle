@@ -279,6 +279,25 @@ const VARIANTS: &[Variant] = &[
         top: "uart_line_coding",
         params: &[],
     },
+    // The three platform blocks of a Linux-capable RV64 system, at the
+    // settings `examples/rv64_soc` builds them with: one hart; 31
+    // sources and the two contexts of hart 0 in M and in S; the 16550
+    // with its registers a byte apart, as QEMU `virt` has them.
+    Variant {
+        package: "riscv_clint",
+        top: "riscv_clint",
+        params: &[("HARTS", "1")],
+    },
+    Variant {
+        package: "riscv_plic",
+        top: "riscv_plic",
+        params: &[("SOURCES", "31"), ("PRIO_BITS", "3"), ("CONTEXTS", "2")],
+    },
+    Variant {
+        package: "uart16550",
+        top: "uart16550",
+        params: &[("REG_SHIFT", "0")],
+    },
     Variant {
         package: "spi_master",
         top: "spi_master",
@@ -383,6 +402,15 @@ const VARIANTS: &[Variant] = &[
     Variant {
         package: "rv32imac",
         top: "rv32imac",
+        params: &[("MUL_FAST", "0")],
+    },
+    // rv64imac once, with the shift-and-add multiplier for the reason
+    // given for rv32imac above: its single product is 65 x 65, which
+    // these rows would otherwise measure in lookup tables.
+    // `ip/cpu/rv64imac/README.md` has the figures with DSP blocks.
+    Variant {
+        package: "rv64imac",
+        top: "rv64imac",
         params: &[("MUL_FAST", "0")],
     },
     Variant {

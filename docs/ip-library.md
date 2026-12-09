@@ -286,12 +286,19 @@ handshake widened to 64 bits, one wait state an access, with `be`
 qualifying reads as well as writes because the PLIC's claim and four of
 the UART's registers have read side effects
 ([`ip/bus/riscv_clint/README.md`](../ip/bus/riscv_clint/README.md#the-bus)
-says it in full). They are not in the footprint table below. Each was
+says it in full). They are in the footprint table below at the settings
+[`examples/rv64_soc`](../examples/rv64_soc/README.md) builds them with
+(they were not, when this paragraph was first written), and `rv64imac`
+with them. Each was
 placed and routed on the XC7A100T-FGG484 at speed grade 2 behind a
 four-pin harness in its own `fpga/` folder, at its defaults, and every
 set bit of each bitstream decodes back through the database with nothing
-unexplained; no bitstream was loaded into a part, and no driver has run
-against any of the three:
+unexplained; no bitstream was loaded into a part. When this was written
+no driver had run against any of the three; since then OpenSBI v1.9's
+own `aclint-mtimer`, `aclint-mswi`, PLIC and `uart8250` drivers have,
+in simulation, on `examples/rv64_soc`, and Linux 7.3.8's SBI earlycon
+after them ([`examples/rv64_soc/README.md`](../examples/rv64_soc/README.md)
+says how far that got):
 
 | Block | LUT6 | Flip-flops (the block's) | Other | Routed estimate |
 |---|---|---|---|---|
@@ -3152,6 +3159,18 @@ exactly what this table is for.
 | `uart` | `uart_line_coding` | (defaults) | LUT6 | 15 x lut | 3 |
 | `uart` | `uart_line_coding` | (defaults) | iCE40 HX1K | 34 x SB_IO, 19 x SB_LUT4 | 3 |
 | `uart` | `uart_line_coding` | (defaults) | ECP5 45F | 18 x LUT4, 34 x TRELLIS_IO | 3 |
+| `riscv_clint` | `riscv_clint` | HARTS=1 | LUT4 | 6 x dff, 486 x lut | 43 |
+| `riscv_clint` | `riscv_clint` | HARTS=1 | LUT6 | 6 x dff, 339 x lut | 32 |
+| `riscv_clint` | `riscv_clint` | HARTS=1 | iCE40 HX1K | 63 x SB_CARRY, 129 x SB_DFFER, 64 x SB_DFFES, 2 x SB_DFFR, 1 x SB_GB, 224 x SB_IO, 427 x SB_LUT4 | 43 |
+| `riscv_clint` | `riscv_clint` | HARTS=1 | ECP5 45F | 33 x CCU2C, 1 x DCCA, 425 x LUT4, 195 x TRELLIS_FF, 224 x TRELLIS_IO | 43 |
+| `riscv_plic` | `riscv_plic` | SOURCES=31, PRIO_BITS=3, CONTEXTS=2 | LUT4 | 161 x dff, 1622 x lut | 19 |
+| `riscv_plic` | `riscv_plic` | SOURCES=31, PRIO_BITS=3, CONTEXTS=2 | LUT6 | 161 x dff, 1323 x lut | 15 |
+| `riscv_plic` | `riscv_plic` | SOURCES=31, PRIO_BITS=3, CONTEXTS=2 | iCE40 HX1K | 287 x SB_DFFER, 11 x SB_DFFR, 1 x SB_GB, 200 x SB_IO, 1624 x SB_LUT4 | 19 |
+| `riscv_plic` | `riscv_plic` | SOURCES=31, PRIO_BITS=3, CONTEXTS=2 | ECP5 45F | 1 x DCCA, 1623 x LUT4, 298 x TRELLIS_FF, 200 x TRELLIS_IO | 19 |
+| `uart16550` | `uart16550` | REG_SHIFT=0 | LUT4 | 50 x dff, 457 x lut, 1 x memory 16x11, 1 x memory 16x8, 2 x memrd, 2 x memwr | 9 |
+| `uart16550` | `uart16550` | REG_SHIFT=0 | LUT6 | 50 x dff, 404 x lut, 1 x memory 16x11, 1 x memory 16x8, 2 x memrd, 2 x memwr | 7 |
+| `uart16550` | `uart16550` | REG_SHIFT=0 | iCE40 HX1K | 55 x SB_CARRY, 304 x SB_DFFE, 185 x SB_DFFER, 3 x SB_DFFES, 36 x SB_DFFR, 10 x SB_DFFS, 1 x SB_GB, 157 x SB_IO, 1116 x SB_LUT4 | 9 |
+| `uart16550` | `uart16550` | REG_SHIFT=0 | ECP5 45F | 48 x CCU2C, 1 x DCCA, 419 x LUT4, 5 x TRELLIS_DPR16X4, 234 x TRELLIS_FF, 157 x TRELLIS_IO | 7 |
 | `spi_master` | `spi_master` | CPOL=0, CPHA=0, CLK_DIV=4, WIDTH=8 | LUT4 | 10 x dff, 87 x lut | 6 |
 | `spi_master` | `spi_master` | CPOL=0, CPHA=0, CLK_DIV=4, WIDTH=8 | LUT6 | 10 x dff, 80 x lut | 4 |
 | `spi_master` | `spi_master` | CPOL=0, CPHA=0, CLK_DIV=4, WIDTH=8 | iCE40 HX1K | 22 x SB_CARRY, 35 x SB_DFFER, 1 x SB_DFFES, 17 x SB_DFFR, 1 x SB_GB, 25 x SB_IO, 74 x SB_LUT4 | 3 |
@@ -3216,6 +3235,10 @@ exactly what this table is for.
 | `rv32imac` | `rv32imac` | MUL_FAST=0 | LUT6 | 153 x dff, 4481 x lut, 1 x memory 32x32, 2 x memrd, 1 x memwr | 47 |
 | `rv32imac` | `rv32imac` | MUL_FAST=0 | iCE40 HX1K | 399 x SB_CARRY, 966 x SB_DFFER, 2 x SB_DFFES, 203 x SB_DFFR, 1 x SB_GB, 720 x SB_IO, 5198 x SB_LUT4, 4 x SB_RAM40_4K | 43 |
 | `rv32imac` | `rv32imac` | MUL_FAST=0 | ECP5 45F | 213 x CCU2C, 1 x DCCA, 4 x DP16KD, 4981 x LUT4, 1171 x TRELLIS_FF, 720 x TRELLIS_IO | 43 |
+| `rv64imac` | `rv64imac` | MUL_FAST=0 | LUT4 | 234 x dff, 13673 x lut, 1 x memory 32x64, 2 x memrd, 1 x memwr | 94 |
+| `rv64imac` | `rv64imac` | MUL_FAST=0 | LUT6 | 234 x dff, 10583 x lut, 1 x memory 32x64, 2 x memrd, 1 x memwr | 85 |
+| `rv64imac` | `rv64imac` | MUL_FAST=0 | iCE40 HX1K | 812 x SB_CARRY, 2655 x SB_DFFER, 4 x SB_DFFES, 340 x SB_DFFR, 1 x SB_GB, 1693 x SB_IO, 12578 x SB_LUT4, 8 x SB_RAM40_4K | 79 |
+| `rv64imac` | `rv64imac` | MUL_FAST=0 | ECP5 45F | 423 x CCU2C, 1 x DCCA, 8 x DP16KD, 12151 x LUT4, 2999 x TRELLIS_FF, 1693 x TRELLIS_IO | 79 |
 | `mos6502` | `mos6502` | DECIMAL_MODE=1 | LUT4 | 30 x dff, 1886 x lut | 18 |
 | `mos6502` | `mos6502` | DECIMAL_MODE=1 | LUT6 | 30 x dff, 1411 x lut | 17 |
 | `mos6502` | `mos6502` | DECIMAL_MODE=1 | iCE40 HX1K | 179 x SB_CARRY, 138 x SB_DFFER, 3 x SB_DFFES, 2 x SB_DFFR, 1 x SB_GB, 345 x SB_IO, 1921 x SB_LUT4 | 16 |
