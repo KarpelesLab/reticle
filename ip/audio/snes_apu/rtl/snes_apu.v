@@ -145,7 +145,9 @@ module snes_apu #(
         .clk(clk), .rst_n(rst_n), .ce(cpu_ce),
         .addr(cpu_addr), .dout(cpu_dout), .din(cpu_din),
         .rd(cpu_rd), .we(cpu_we), .sync(cpu_sync),
-        .sleeping(cpu_sleeping), .stopped(cpu_stopped)
+        .sleeping(cpu_sleeping), .stopped(cpu_stopped),
+        // Save-state not yet brought out of the sound unit: hold it off.
+        .ss_o(), .ss_i(97'd0), .ss_we(1'b0)
     );
 
     // The processor's address, data and strobes are functions of its
