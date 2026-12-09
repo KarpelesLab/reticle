@@ -18,9 +18,13 @@
 //!
 //! What they would not: an interrupt the model takes that Spike never
 //! takes before the program lowers the line again in U mode (the tool
-//! counts these, "never taken"), the MEI and SEI lines (Spike has no line
-//! a program can raise for them), WFI that sleeps, `time`, `cycle`,
-//! accesses outside RAM, and anything the generator never makes.
+//! counts these, "never taken"), the MEI and SEI lines in U under Sv39
+//! (the PLIC is not mapped there), a WFI woken by anything but the timer
+//! (Spike's is the only line that can come up while the hart sleeps),
+//! `time`, `cycle`, accesses outside RAM, and anything the generator
+//! never makes. Since 2026-12-10 the MEI and SEI lines are raised through
+//! Spike's PLIC elsewhere, so the priority between SEI and SSI or STI is
+//! compared (a planted swap is caught), and so is WFI that sleeps.
 //!
 //! Both skip cleanly, saying why, without python3 or without a Spike
 //! build (`tools/spike_fetch.sh`, or `RETICLE_SPIKE`); CI has neither.
@@ -72,7 +76,7 @@ fn the_model_retires_what_spike_retires() {
     };
     assert!(report.contains("0 programs differ"), "{report}");
     let agreed = report.lines().filter(|l| l.contains(" agree: ")).count();
-    assert!(agreed >= 18, "only {agreed} programs compared:\n{report}");
+    assert!(agreed >= 21, "only {agreed} programs compared:\n{report}");
 }
 
 #[test]

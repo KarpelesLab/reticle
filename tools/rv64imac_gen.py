@@ -94,12 +94,26 @@ DEV = model.DEV_BASE
 
 # The Spike platform (`Gen(..., platform="spike")`, for
 # tools/rv64imac_spike.py): the same memory at 0, but no device page.
-# Interrupt lines are Spike's CLINT -- MSI is `msip`, MTI is `mtimecmp`
-# set to 0 (raised: `mtime` is never below it) or to all ones (lowered:
-# `mtime` never reaches it) -- and the halt is a store of 1 to `tohost`.
-# The CLINT is megapage-aligned, so U_DEV maps it as it maps DEV.
+# Interrupt lines are Spike's CLINT and PLIC. MSI is `msip`; MTI is
+# `mtimecmp` set to 0 (raised: `mtime` is never below it) or to all ones
+# (lowered: `mtime` never reaches it). MEI and SEI are the PLIC's two
+# contexts for the hart, M (0) and S (1), with source 1 enabled in one
+# or not: source 1 is the UART's interrupt, which the prologue makes
+# permanently pending by asking for it whenever the transmitter is empty,
+# as it always is. (Found by running Spike, `--dump-dts` and a program
+# reading `mip`: the line follows the enable bit at once.) The halt is a
+# store of 1 to `tohost`. The CLINT is megapage-aligned, so U_DEV maps it
+# as it maps DEV; the PLIC is not reachable from U under Sv39.
 SPIKE_CLINT = 0x0200_0000
 SPIKE_MTIMECMP = 0x4000                 # its offset from the CLINT
+SPIKE_PLIC = 0x0C00_0000
+SPIKE_PLIC_ENABLE = 0x2000              # context 0's enables; context 1's at +0x80
+SPIKE_UART_IER = 0x1000_0001
+# `mtimecmp` set to SPIKE_ARM * n is a line armed for the next WFI that
+# sleeps: Spike then runs `mtime` forward to it (measured: WFI with
+# `mtimecmp` 3000 ahead retired with `mtime` exactly 3000), and no
+# program runs long enough for `mtime` to get there otherwise.
+SPIKE_ARM = 0x1_0000
 SPIKE_TOHOST = 0xF_F000
 SPIKE_ROM, SPIKE_ROM_END = 0x1000, 0x2000  # its boot ROM, not RAM
 
@@ -128,13 +142,19 @@ CORPUS = [
     ("full_tlb_1", "tlb", 16, "mac", "svade", 30),
     ("full_tlb_2", "tlb", 17, "ma", "svade", 30),
     ("m_arith", "arith", 13, "m", "svade", 130),
+    # Interrupts pending together, WFI that sleeps, the signed division
+    # overflow: added 2026-12-10 (`Gen.i_prio`, `Gen.i_divov`).
+    ("full_irq_1", "irq", 18, "mac", "svade", 90),
+    ("full_irq_2", "irq", 19, "ma", "svade", 90),
+    ("min_irq", "irq", 22, "", "svade", 90),
     # Interrupted at random by the bench; see `Gen.prologue`.
     ("async_full", "async", 14, "mac", "svade", 160),
     ("async_min", "async", 15, "", "svade", 120),
 ]
 
 ITEMS = ("alu", "mem", "branch", "loop", "jump", "csr", "atomic", "illegal", "env", "irq",
-         "wfi", "smc", "fence", "md", "far", "wide", "excursion", "mprv", "counter", "status")
+         "wfi", "smc", "fence", "md", "far", "wide", "excursion", "mprv", "counter", "status",
+         "prio", "divov")
 WEIGHTS = {
     "mix": dict(alu=26, mem=14, branch=8, loop=3, jump=6, csr=6, atomic=6, illegal=4, env=2,
                 irq=3, wfi=2, smc=2, fence=1, md=8, far=2, wide=10, excursion=4, mprv=2,
@@ -167,10 +187,16 @@ WEIGHTS = {
     "async": dict(alu=30, mem=18, branch=10, loop=5, jump=10, csr=0, atomic=6, illegal=0,
                   env=0, irq=0, wfi=0, smc=2, fence=1, md=10, far=3, wide=10, excursion=0,
                   mprv=0, counter=0, status=0),
+    # Interrupts pending together, WFI that sleeps, `time`, and the signed
+    # division overflow: `Gen.i_prio`, `Gen.i_divov`. Added 2026-12-10 for
+    # what the comparisons had not reached (tools/rv64imac_model.md).
+    "irq": dict(alu=12, mem=4, branch=2, loop=1, jump=2, csr=2, atomic=1, illegal=2, env=1,
+                irq=4, wfi=4, smc=0, fence=0, md=2, far=0, wide=2, excursion=4, mprv=0,
+                counter=4, status=2, prio=24, divov=4),
 }
 # Items an excursion's body may hold, in either mode.
 IN_EXCURSION = ("alu", "mem", "branch", "loop", "jump", "csr", "atomic", "illegal", "env",
-                "irq", "wfi", "smc", "fence", "md", "wide", "counter", "status")
+                "irq", "wfi", "smc", "fence", "md", "wide", "counter", "status", "divov")
 
 
 # ---------------------------------------------------------------------------
@@ -462,6 +488,8 @@ class Gen:
         # instructions outside the handler must retire exactly as they do
         # when nothing interrupts them.
         self.quiet = kind == "async"
+        # Spike: how many times `i_prio` has armed the timer (SPIKE_ARM).
+        self.arms = 0
 
     # -- choices --
     def reg(self):
@@ -596,8 +624,11 @@ class Gen:
             a.csr("csrrc", 0, C["sie"], 7)
             a.csr("csrrci", 0, C["sip"], 2)
         if self.spike:
-            # The CLINT's lines down, with the two registers the handler
-            # has saved.
+            # The CLINT's and the PLIC's lines down, with the two
+            # registers the handler has saved.
+            a.lui(7, (SPIKE_PLIC + SPIKE_PLIC_ENABLE) >> 12)
+            a.store("sw", 0, 7, 0)
+            a.store("sw", 0, 7, 0x80)
             a.lui(7, SPIKE_CLINT >> 12)
             a.store("sw", 0, 7, 0)
             a.lui(7, (SPIKE_CLINT + SPIKE_MTIMECMP) >> 12)
@@ -633,6 +664,19 @@ class Gen:
         if self.spike:
             # Spike's mtimecmp does not start at all ones.
             self.set_lines(0, SPIKE_CLINT)
+            # The PLIC's source 1, the UART, at priority 1 over a
+            # threshold of 0 in both contexts, and the UART asking for
+            # its interrupt while its transmitter is empty: from here a
+            # context's line is its enable bit (`set_lines`).
+            a.li(TP, SPIKE_PLIC + 4)
+            a.opi("addi", T6, 0, 1)
+            a.store("sw", T6, TP, 0)
+            for context in (0x20_0000, 0x20_1000):
+                a.li(TP, SPIKE_PLIC + context)
+                a.store("sw", 0, TP, 0)
+            a.li(TP, SPIKE_UART_IER)
+            a.opi("addi", T6, 0, 2)
+            a.store("sb", T6, TP, 0)
             if self.cfg.ad == "hw":
                 # Svadu: the hart updates A and D once menvcfg.ADUE is set.
                 a.li(TP, 1 << 61)
@@ -674,9 +718,10 @@ class Gen:
 
     # -- items --
     def item(self, simple=False):
-        w = dict(self.weights)
+        w = dict.fromkeys(ITEMS, 0)
+        w.update(self.weights)
         if simple or self.depth > 1:
-            for key in ("loop", "smc", "irq", "wfi", "jump", "far", "excursion", "mprv"):
+            for key in ("loop", "smc", "irq", "wfi", "jump", "far", "excursion", "mprv", "prio"):
                 w[key] = 0
         if self.mode != "M":
             for key in ITEMS:
@@ -1114,17 +1159,24 @@ class Gen:
                 # harmless to the program around it.
                 while True:
                     word = rng.getrandbits(30) << 2 | 3
+                    # Its destination, whatever the word turns out to be,
+                    # is not a register the generator holds: the pointers,
+                    # and a loop's counter, which `i_loop` takes out of
+                    # `free` while the loop runs. A counter overwritten
+                    # with a large value made a Spike variant loop for
+                    # ever. The same could happen to a program for the
+                    # model; until 2026-12-10 only the Spike variants were
+                    # guarded, and the corpus was regenerated with this.
+                    rd = word >> 7 & 31
+                    held = rd in (SP, GP, TP, S0) or rd in FREE and rd not in self.free
                     if word & 0x7F not in (0x63, 0x67, 0x6F, 0x23, 0x2F, 0x73, 0x0F) \
-                            and (word >> 7 & 31) not in (SP, GP, TP, S0) \
+                            and not held \
                             and not (self.spike and (word & 0x7F == 0x03
-                                                     or (word >> 7 & 31) not in self.free)):
+                                                     or rd not in self.free)):
                         # (Spike: no load either. Its address is random,
                         # and outside RAM Spike raises an access fault
-                        # where the model's platform reads zero, C4. Nor
-                        # a destination outside `free`: a loop's counter
-                        # was overwritten once, and the program never
-                        # halted. The same could happen to "reticle"
-                        # programs; none in the corpus does.)
+                        # where the model's platform reads zero, C4. And,
+                        # as before, nothing outside `free` at all.)
                         break
                 a.emit32(word)
 
@@ -1165,13 +1217,23 @@ class Gen:
         return self.rng.randint(1, 15)
 
     def set_lines(self, lines, base, reg=T6):
-        """Spike: the CLINT lines that model lines `lines` stand for,
-        through the CLINT at `base` as this mode sees it. MEI folds onto
-        MSI; SEI has no line a program can raise in Spike, so it is
-        dropped. Leaves TP pointing at mtimecmp."""
+        """Spike: the CLINT and PLIC lines that model lines `lines`
+        stand for, through the CLINT at `base` as this mode sees it, and
+        the PLIC beside it. Where the PLIC is out of reach (U under
+        Sv39) MEI folds onto MSI and SEI is dropped. Leaves TP pointing
+        at mtimecmp."""
         a = self.asm
-        msi = 1 if lines & (model.LINE_MSI | model.LINE_MEI) else 0
+        plic = None if base == U_DEV else base - SPIKE_CLINT + SPIKE_PLIC
+        mei = plic is not None and lines & model.LINE_MEI
+        sei = plic is not None and lines & model.LINE_SEI
+        msi = 1 if lines & model.LINE_MSI or lines & model.LINE_MEI and not mei else 0
         mti = lines & model.LINE_MTI
+        if plic is not None:
+            a.li(TP, plic + SPIKE_PLIC_ENABLE)
+            a.opi("addi", reg, 0, 2 if mei else 0)
+            a.store("sw", reg, TP, 0)
+            a.opi("addi", reg, 0, 2 if sei else 0)
+            a.store("sw", reg, TP, 0x80)
         a.li(TP, base)
         a.opi("addi", reg, 0, msi)
         a.store("sw", reg, TP, 0)
@@ -1187,11 +1249,9 @@ class Gen:
 
     @staticmethod
     def spike_lines(lines):
-        """`lines` as Spike can raise them, never none: what `set_lines`
-        raises, or MSI if it would raise nothing (an SEI alone)."""
-        if not lines & (model.LINE_MSI | model.LINE_MEI | model.LINE_MTI):
-            return model.LINE_MSI
-        return lines
+        """`lines` as Spike can raise them in M, never none. (Before the
+        PLIC was used, an SEI alone was raised as MSI.)"""
+        return lines or model.LINE_MSI
 
     def i_irq(self):
         """Lines raised through the device, and in M the software bits of
@@ -1272,6 +1332,179 @@ class Gen:
         self.i_alu()
         a.li(TP, self.dev)
         a.store("sd", 0, TP, 0x10)
+
+    def i_divov(self):
+        """The one signed overflow of the M extension: the most negative
+        value divided by -1, which the architecture tests never reach
+        (tools/rv64imac_model.md). DIV and REM, or DIVW and REMW with
+        garbage in the upper halves, which must be ignored. Illegal in a
+        configuration without the divider, which is checked too."""
+        a, rng = self.asm, self.rng
+        x = self.reg()
+        y = rng.choice([r for r in self.free if r != x])
+        if rng.random() < 0.5:
+            a.li(x, rng.getrandbits(32) << 32 | 0x8000_0000)
+            a.li(y, rng.getrandbits(32) << 32 | 0xFFFF_FFFF)
+            names = ["divw", "remw"]
+        else:
+            a.li(x, 1 << 63)
+            a.li(y, M64)
+            names = ["div", "rem"]
+        rng.shuffle(names)
+        for name in names:
+            a.op(name, self.rd(), x, y)
+
+    def raise_lines(self, lines, base, reg=T6):
+        """Lines up (or down, with 0) through the device page at `base`,
+        or Spike's CLINT and PLIC there."""
+        if self.spike:
+            self.set_lines(lines, base, reg)
+        else:
+            a = self.asm
+            a.li(TP, base)
+            a.opi("addi", reg, 0, lines)
+            a.store("sd", reg, TP, 0x10)
+
+    def arm(self, lines, base, reg=T6):
+        """Lines to come up when the hart next sleeps in WFI. Spike can
+        arm only the timer (SPIKE_ARM), so there MTI is armed whatever
+        `lines` asks, and `mie.MTIE` must be set for it to wake anything."""
+        a = self.asm
+        if self.spike:
+            self.arms += 1
+            a.li(TP, base + SPIKE_MTIMECMP)
+            a.li(reg, SPIKE_ARM * self.arms)
+            a.store("sd", reg, TP, 0)
+        else:
+            a.li(TP, base)
+            a.opi("addi", reg, 0, lines)
+            a.store("sd", reg, TP, 0x18)
+
+    def i_prio(self):
+        """Several interrupts pending at once, and WFI that sleeps.
+
+        Four cases, from M at the top level:
+          m      nothing delegated: some of SSIP, STIP and SEIP's software
+                 bit set in `mip`, some of the SEI, MEI and MSI lines
+                 raised, all with MIE clear; `mip` read; then MIE set, and
+                 the one taken shows the priority among them. The handler
+                 clears everything, so one interrupt is taken.
+          s, u   SSI, STI and SEI delegated: some of them pending (SEI
+                 from the line, the software bit, or both), then MRET into
+                 S (bare) with SIE set or clear, or into U, where they are
+                 taken at once or when S sets SIE. The S handler clears
+                 the lines, SSIP and the cause's own `sie` bit, so each
+                 cause is taken at most once, highest first.
+          wfi_s  in S (TW clear) a delegated SEI armed and WFI: the hart
+                 sleeps, the line wakes it, and the interrupt is taken
+                 after the WFI if SIE is set, or later when S sets it.
+                 Sometimes MEI armed with it, which must go to M first.
+          wfi_m  in M with SEI delegated, enabled in `mie` and armed: WFI
+                 sleeps and wakes, though the interrupt is never taken in
+                 M; the manual says WFI is "unaffected by ... mideleg".
+        Spike arms only the timer, MTI, which is never delegated: there
+        the WFI cases sleep and wake on MTI (to M), with MIE or SIE clear
+        or set."""
+        a, rng = self.asm, self.rng
+        case = rng.choice(["m", "m", "s", "s", "u", "wfi_s", "wfi_m"])
+        a.csr("csrrci", 0, C["mstatus"], 8)
+        a.csrw(C["medeleg"], 0)
+        sei, mei, msi = model.LINE_SEI, model.LINE_MEI, model.LINE_MSI
+        if case == "m":
+            a.csrw(C["mideleg"], 0)
+            a.li(TP, 0xAAA)
+            a.csrw(C["mie"], TP)
+            while True:
+                lines = rng.choice([0, sei, sei, sei | mei, sei | msi, mei | msi, mei])
+                sw = rng.choice([0, 0x2, 0x20, 0x22, 0x200, 0x202, 0x222])
+                if bin(lines).count("1") + bin(sw).count("1") >= 2:
+                    break
+            if lines:
+                self.raise_lines(lines, self.devbase)
+            if sw:
+                a.li(TP, sw)
+                a.csr("csrrs", self.rd(), C["mip"], TP)
+                if lines & sei:
+                    # The line down and `mip` read: a CSRRS above that
+                    # took SEIP from the line, not from the software
+                    # bit, would show here (N4). Then up again.
+                    self.raise_lines(lines & ~sei, self.devbase)
+                    a.csr("csrrs", self.rd(), C["mip"], 0)
+                    self.raise_lines(lines, self.devbase)
+            a.csr("csrrs", self.rd(), C["mip"], 0)
+            self.i_alu()
+            a.csr("csrrsi", 0, C["mstatus"], 8)
+            self.i_alu()
+            a.csr("csrrci", 0, C["mstatus"], 8)
+        elif case == "wfi_m":
+            a.li(TP, 0x222)
+            a.csrw(C["mideleg"], TP)
+            a.li(TP, rng.choice([0x200, 0x222, 0x2AA]) | (0x80 if self.spike else 0))
+            a.csrw(C["mie"], TP)
+            if rng.random() < 0.5:
+                a.csr("csrrsi", 0, C["mstatus"], 8)
+            self.arm(sei, self.devbase)
+            a.emit32(WFI)
+            a.csr("csrrs", self.rd(), C["mip"], 0)
+            self.i_alu()
+            a.csr("csrrsi", 0, C["mstatus"], 8)
+            self.i_alu()
+            a.csr("csrrci", 0, C["mstatus"], 8)
+        else:
+            a.li(TP, 0x222)
+            a.csrw(C["mideleg"], TP)
+            a.csrw(C["satp"], 0)
+            # MTI enabled for Spike's armed timer; MEI for an armed MEI.
+            a.li(TP, 0x222 | 0x880)
+            a.csrw(C["mie"], TP)
+            mode = model.PRV_U if case == "u" else model.PRV_S
+            sie = case != "u" and rng.random() < 0.5
+            if case in ("s", "u"):
+                while True:
+                    lines = rng.choice([0, sei, sei])
+                    sw = rng.choice([0, 0x2, 0x20, 0x22, 0x200, 0x202, 0x222])
+                    if bin(lines).count("1") + bin(sw & 0x22).count("1") >= 2 \
+                            or lines and sw & 0x200 and sw & 0x22:
+                        break
+                if lines:
+                    self.raise_lines(lines, self.devbase)
+                if sw:
+                    a.li(TP, sw)
+                    a.csr("csrrs", 0, C["mip"], TP)
+            entry = a.new_label()
+            a.la(TP, entry)
+            a.csrw(C["mepc"], TP)
+            clear = (0x1800 | model.ST_SUM | model.ST_MXR | model.ST_SIE | model.ST_SPIE
+                     | model.ST_TW | model.ST_TSR | model.ST_TVM | model.ST_MPRV | model.ST_MPIE)
+            a.li(TP, clear)
+            a.csr("csrrc", 0, C["mstatus"], TP)
+            a.li(TP, mode << 11 | (model.ST_SIE if sie else 0))
+            a.csr("csrrs", 0, C["mstatus"], TP)
+            a.emit32(MRET)
+            a.label(entry)
+            self.mode = "S" if mode == model.PRV_S else "U"
+            self.i_alu()
+            if case == "wfi_s":
+                self.arm(sei | (mei if rng.random() < 0.3 else 0), self.devbase)
+                a.emit32(WFI)
+                self.i_alu()
+            if self.mode == "S":
+                a.csr("csrrs", self.rd(), C["sip"], 0)
+                if not sie:
+                    a.csr("csrrsi", 0, C["sstatus"], 2)
+            for _ in range(rng.randint(1, 3)):
+                self.i_alu()
+            self.mode = "M"
+            a.emit32(ECALL)
+        # Everything down again, nothing delegated.
+        if self.spike:
+            self.set_lines(0, self.devbase)
+        else:
+            self.raise_lines(0, self.devbase)
+            a.li(TP, self.devbase)
+            a.store("sd", 0, TP, 0x18)
+        a.csrw(C["mip"], 0)
+        a.csrw(C["mideleg"], 0)
 
     # -- privilege, translation --
     def i_sfence(self):

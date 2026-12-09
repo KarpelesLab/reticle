@@ -23,7 +23,7 @@ the choices and the trace format; it is not repeated here.
 |---|---|
 | `tools/rv64imac_model.py` | the model. Its header lists **every choice the manuals leave open** (C1–C10 carried over from rv32imac, N1–N16 new), defines the **trace format** and the **platform** |
 | `tools/rv64imac_gen.py` | the program generator. Its header gives the memory map, the address space under Sv39 and how the handlers work |
-| `testdata/ip/rv64imac_model/` | the committed corpus: 18 programs (`.hex`) and the model's traces of them (`.trace`), 43 217 records |
+| `testdata/ip/rv64imac_model/` | the committed corpus: 21 programs (`.hex`) and the model's traces of them (`.trace`), 52 829 records. *18 programs and 43 217 records until 2026-12-10*, when the three `irq` programs were added (below, "The corpus, 2026-12-10") |
 | `tests/rv64imac_model.rs` | keeps all of the below in CI; each test skips cleanly, saying why, when python3, the suite or a compiler is missing |
 | `tests/rv64imac_model/arch.py`, `model_test.h`, `link.ld` | the architecture-test harness, its target header and linker script |
 | `tests/rv64imac_model/compiled_c.py`, `c/` | compiled C on the model, with a start-up file, a linker script and a console header for this platform |
@@ -200,12 +200,83 @@ three modes, MTI only from U, STI only from S); ECALL from U delegated
 and not; MPRV loads and stores at S and at U. Those counts were not
 taken again after the corpus was regenerated for Svade.
 
-Counted on the corpus as it is now (from the traces, 2026-12-09): 50
+Counted on the corpus as it was on 2026-12-09 (from the traces): 50
 instruction page faults, 25 of them straddling a page; 25 returns while
 the fetch runs ahead into an unmapped page; 12 megapages written over a
 cached 4 KiB leaf; MTI taken to M from M (5), from S (12) and from U
 (6), MEI and MSI from all three modes. Added because the RTL comparison
 showed them missing or because a planted fault went uncaught (below).
+
+### 5. The corpus, 2026-12-10: what changed, and why
+
+**A generator fault, fixed for every platform.** A random instruction
+word (`Gen.i_illegal`) could name as its destination a loop's counter,
+which `i_loop` holds out of `free` while the loop runs; overwritten
+with a large value, the counter kept the loop going for ever. It was
+found when a Spike variant never halted, and was fixed then for the
+Spike variants only, with the note that the same could happen to a
+program for the model. It now holds for both: a random word never
+writes a register the generator holds (the pointers and a loop's
+counter). Measured: of 6000 fresh programs (seeds 2000-7999, every
+kind and configuration in turn, 200 items, `svade`), 35 are written
+differently with the fix, and 2 of those did not halt before it (seed
+3742, `priv`, no extensions; seed 4734, `vm`, `mc`); both halt with
+it. **No program of the committed corpus changed** because of this:
+regenerated, all 18 were byte for byte what was committed.
+
+**Three programs added**, `full_irq_1`, `full_irq_2` and `min_irq`
+(kind `irq`: `Gen.i_prio` and `Gen.i_divov`, at weights no other kind
+has, so that no existing program changed). They are for what the
+comparisons had not reached:
+
+| Counted on the model running the corpus | the 18 programs before | the three added |
+|---|---|---|
+| an S-level interrupt taken with SEI and SSI both pending and enabled | 0 | 19 (SEI taken each time) |
+| ... with SEI and STI pending | 0 | 17 (SEI each time) |
+| ... with SSI and STI pending | 0 | 12 (SSI 4, and SEI above both 8) |
+| an M-level interrupt with SEI and SSI pending, undelegated | 0 | 12 (SEI 6; MEI or MSI above both 6) |
+| SEI taken in S, from S / from U | 0 / 0 | 31 / 8 |
+| SEI taken with the line up | 6 (all in M) | 45 |
+| WFI that sleeps in S, SIE set / clear | 1 / 8 | 12 / 3 |
+| WFI that sleeps in M, MIE set / clear | 13 / 9 | 10 / 16 |
+| WFI in M woken only by an interrupt delegated to S | 1 | 10 |
+| a signed overflow: DIV or REM / DIVW or REMW | 4 / 8 | 8 / 18 |
+
+(Counted with a throw-away script around the model that is not
+committed; the figures are for orientation, not a claim anything
+rests on.) Signed division overflow and `time` were in the corpus
+before, through `Gen.i_md`'s corner operands and `Gen.i_counter`:
+the planted faults below show both were already caught by the RTL
+comparison, which this page did not say.
+
+**Planted in a copy of the model, one at a time**, against the corpus
+programs the core is compared on (the core retires exactly the
+committed traces, so a program whose trace the faulty model writes
+differently is one the RTL comparison would fail; this was also run
+literally for the SSI/SEI swap, below) and against Spike:
+
+| Planted fault in the model | RTL comparison: programs that catch it | of them, added 2026-12-10 | Spike: programs |
+|---|---|---|---|
+| SSI taken before SEI | 3 | 3 | 3 |
+| STI taken before SEI | 3 | 3 | 3 |
+| MSI taken before MEI | 8 | 3 | 8 |
+| the SEI line ignored | 6 (the model stops: a WFI nothing wakes) | 3 | 13 |
+| the MEI line raises SEIP | 15 | 3 | 16 |
+| CSRRS on `mip` starts from the line, not SEIP's own bit (N4) | 2 | 2 | 3 |
+| WFI does not sleep (the armed lines never come) | 14 | 3 | **0**: see below |
+| `time` reads 0 | 10 | 3 | 0: no Spike variant reads `time` where it succeeds |
+| DIV / DIVW overflow gives quotient 0 | 4 | 2 | 3 |
+| REM / REMW overflow gives the dividend | 6 | 2 | 5 |
+
+So the SSI/SEI and STI/SEI orders and N4's read-modify-write rule were
+caught by nothing before these programs; the rest were caught already
+and are now caught more often. The Spike comparison does not catch a
+model whose WFI does not sleep because, for Spike, the sleep is the
+comparison tool's (`SpikeChoices.do_wfi` raises the timer the model's
+platform cannot know about); what Spike checks is everything around
+it — that the WFI retires, in which mode, and which interrupt is then
+taken where, with what `xepc`. 29 WFIs slept in the three programs'
+Spike variants, and all agreed.
 
 ## Compared with the RTL core
 
@@ -254,8 +325,8 @@ kind, seed, configuration and A/D policy, with these changes, all in
 |---|---|
 | RAM at 0, 1 MiB | the same, less [0x1000, 0x2000), Spike's boot ROM: the code jumps over it (`-m0:0x1000,0x2000:0xfe000`) |
 | halt register | a store of 1 to `tohost` at 0xF_F000 |
-| IRQ lines MSI, MTI, MEI, SEI | the CLINT: MSI is `msip`; MTI is `mtimecmp` set to 0 (raised) or all ones (lowered); MEI folds onto MSI; **SEI is dropped** (no line a program can raise in Spike; `mip.SEIP`'s software bit is still exercised) |
-| ARM: lines raised when WFI sleeps | **no sleeping WFI**: in M the line goes up first with MIE clear, so WFI retires at once (C2); none in S |
+| IRQ lines MSI, MTI, MEI, SEI | the CLINT: MSI is `msip`; MTI is `mtimecmp` set to 0 (raised) or all ones (lowered). MEI and SEI: the PLIC's contexts 0 (M) and 1 (S), with the UART's source 1 enabled in one or not (below). From U under Sv39, where the PLIC is not mapped, MEI folds onto MSI and SEI is dropped. *Until 2026-12-10 that was so everywhere*: "no line a program can raise in Spike" for SEI, which was wrong |
+| ARM: lines raised when WFI sleeps | `Gen.i_wfi`: no sleeping WFI (in M the line goes up first with MIE clear, so WFI retires at once, C2; none in S). `Gen.i_prio` (the `irq` kind): WFI that sleeps, in M and in S, woken by the timer, armed by setting `mtimecmp` far ahead |
 | `time` set by the program | `time` read only where the read traps |
 | random words may be loads | no random loads (their address is random, and outside RAM Spike raises an access fault where this platform reads zero, C4), nor random words writing a register the generator holds |
 | `scontext` (0x5A8) and `tselect` (0x7A0) as absent CSRs | 0xFFF instead: Spike has both even with `--triggers=0` |
@@ -264,6 +335,25 @@ kind, seed, configuration and A/D policy, with these changes, all in
 Spike runs with `--isa=rv64i[m][a][c]_zicsr_zifencei_zicntr_zihpm` plus
 `_zmmul` for the `z` configurations and `_svade` or `_svadu` for the A/D
 policy, `--pmpregions=0 --no-dm --triggers=0`, and `-l --log-commits`.
+**The PLIC and the sleeping WFI, found by running (2026-12-10).**
+`--dump-dts` lists a `riscv,plic0` at 0x0C00_0000 whose contexts are
+the hart's MEI (11) and SEI (9), and an `ns16550a` at 0x1000_0000 as its
+source 1. A program that set source 1's priority to 1, enabled it in
+context 1 and set the UART's IER to 2 (interrupt while the transmitter
+is empty, which it always is: nothing is ever sent) read `mip` = 0x280
+on the next instruction, SEIP up; clearing the enable cleared SEIP at
+once, and context 0 did the same for MEIP (0x880). With SSIP set too and
+MIE then set, Spike took interrupt 9, SEI. So the generator's Spike
+variants raise MEI and SEI by the enable bits (`set_lines`; the handler
+clears them, and nothing ever claims the source, so it stays pending).
+And WFI with `mtimecmp` 3000 ahead of `mtime` (which read 0) and MIE
+clear retired with MTIP up and `mtime` reading exactly 3000: Spike
+sleeps by running the timer forward. `Gen.i_prio` arms it at multiples
+of 0x1_0000 (`SPIKE_ARM`), far beyond what `mtime` reaches otherwise,
+and the comparison raises MTI in the model when it sleeps
+(`SpikeChoices.do_wfi`), as the model's ARM register would. 29 WFIs
+sleep this way in the corpus variants.
+
 `--help` lists neither Svade nor Svadu; that the two ISA strings select
 them was found by running: under `_svade` a leaf with A or D clear
 faults, under `_svadu` it faults until ADUE is set and is updated after.
@@ -291,6 +381,7 @@ machine; it was stopped, and that is why it streams.*
 |---|---|---|---|---|---|---|
 | the corpus, Spike variants | 18 | 40 649 | 706 | 55 | 5 236 | 0 |
 | fresh, seeds 5000-5199 | 200 | 944 576 | 17 444 | 1 412 | 126 841 | 0 |
+| the corpus with the `irq` programs, MEI and SEI through the PLIC (2026-12-10) | 21 | 54 584 | 821 | 183 | 7 666 | 0 |
 
 after the allowances below. Before them, 15 of the 18 corpus programs
 disagreed, and every disagreement was one of these.
@@ -315,7 +406,7 @@ model, one at a time, run against the corpus variants:
 | a page fault's `xtval` 0 | 15 |
 | `sie` writable where not delegated | 4 |
 | a non-canonical address translated | 9 |
-| SSI taken before SEI | **nothing**: it needs SEI and SSI pending together, and the Spike variants raise SEI only through `mip`'s software bit |
+| SSI taken before SEI | **nothing**, at first: it needs SEI and SSI pending together, and the Spike variants then raised SEI only through `mip`'s software bit. Since 2026-12-10, 3 (the `irq` programs, with SEI through the PLIC); STI before SEI, 3; MSI before MEI, 8 (5.) |
 
 ### Disagreements, and the verdicts
 
@@ -359,8 +450,13 @@ implements Svade, where a failing SC with D clear faults in both readings
 - The "never taken" interrupts: 6 in the corpus run, 125 in the fresh
   run, nearly all raised in U, where no CSR write can oblige Spike to
   look. The model's decision to take those is checked by nothing here.
-- MEI and SEI from a line, the priority between SEI and the others (the
-  planted SSI/SEI swap above), WFI that sleeps, `time`, `cycle`.
+- *Until 2026-12-10:* MEI and SEI from a line, the priority between SEI
+  and the others (the planted SSI/SEI swap above), WFI that sleeps.
+  Since then: MEI and SEI in U under Sv39 only; WFI woken by anything
+  but the timer; and a fault in the model's own sleep, which the
+  comparison stands in for (5., "WFI does not sleep").
+- `time` (Spike's runs on its own; the variants read it only where the
+  read traps) and `cycle`.
 - Anything where the model and Spike make the same choice that a third
   hart would make differently — the `tlb` kind's edits without
   SFENCE.VMA agree with Spike's TLB, which says nothing about other TLBs.
@@ -380,7 +476,9 @@ by nothing written by anyone else". Since the Spike comparison above,
 most of it is checked by Spike where the generated programs go; what
 follows says which, and what is still the model's reading alone.*
 
-Now agreed with Spike, record for record, on 218 programs (above):
+Now agreed with Spike, record for record, on 218 programs (above), and
+since 2026-12-10 on the 21 of the corpus with MEI and SEI from Spike's
+PLIC:
 
 - S mode: SRET, `sstatus` as a view, `sie` / `sip` as views, `stvec`,
   `sepc`, `scause`, `stval`, `scounteren`.
@@ -388,7 +486,11 @@ Now agreed with Spike, record for record, on 218 programs (above):
   difference), that a trap never goes from M to S, that delegated
   interrupts are masked in M.
 - Interrupts: the enable conditions for M- and S-targeted interrupts,
-  MSI before MTI, M before S, `mip.SEIP`'s software bit.
+  MSI before MTI, M before S, `mip.SEIP`'s software bit; since
+  2026-12-10 the MEI and SEI lines, MEI before MSI, SEI before SSI and
+  STI (planted swaps caught, 5.), N4's read-modify-write of `mip` with
+  the line up, and WFI that sleeps and is woken by the timer, with and
+  without MIE / SIE.
 - Sv39 on everything the generator makes: page faults of each kind from
   each mode, superpages, non-canonical addresses, straddling fetches.
 - Svade, and hardware A/D as Svadu with ADUE set; MPRV, SUM, MXR, TVM,
@@ -399,11 +501,16 @@ Now agreed with Spike, record for record, on 218 programs (above):
 
 Still the model's reading alone:
 
-- The SEI line and its priority against SSI and STI; MEI from a line.
-- WFI that sleeps and what wakes it.
+- *Until 2026-12-10:* the SEI line and its priority against SSI and
+  STI; MEI from a line; WFI that sleeps. All now agreed with Spike
+  (above) but WFI woken by a line other than the timer, which is
+  compared only with the RTL core.
 - `senvcfg` and `menvcfg` beyond ADUE (Spike's other bits were never
   set by a program).
-- Signed division overflow (above): not looked for in the Spike runs.
+- Signed division overflow: *this said "not looked for in the Spike
+  runs"*; it was there all along, through `Gen.i_md`'s corners, and a
+  planted fault in it is caught by 3 Spike variants (5.). The
+  architecture suite still has no such case.
 - Whether the model takes the interrupts Spike never took (above, "What
   it would not catch").
 
@@ -415,7 +522,7 @@ The readings most worth a second opinion, and where they now stand:
 | N13 | SC is translated and checked as a store even when it will fail; a failing SC sets no A/D bit | the first half agreed (Svade programs fault alike); the second differs, both defensible (above) |
 | N12 | the trace record of an instruction page fault has `insn` 0 | a trace convention; Spike logs no bits either |
 | N9 | WFI in U is always illegal, because S exists | agreed |
-| N4 | `mip.SEIP` reads the software bit OR the line; CSRRS/CSRRC start from the software bit | the software bit agreed; the line unchecked |
+| N4 | `mip.SEIP` reads the software bit OR the line; CSRRS/CSRRC start from the software bit | agreed, line included, since 2026-12-10 (a planted fault is caught by 3 programs) |
 | N2, N3 | the writable bits of `medeleg` and `mideleg` | agreed but for `medeleg` bit 0 with C (WARL) |
 | C3 | misalignment is checked before translation, so a misaligned access never page-faults | agreed |
 

@@ -14,18 +14,29 @@ WHAT IS RUN
 The programs of the committed corpus (tools/rv64imac_gen.py, `CORPUS`),
 each built again for Spike's platform (`Gen(..., platform="spike")`): the
 same kinds, seeds, configurations and A/D policies, with the device page
-replaced. Spike has no halt register, no interrupt lines a program can
-raise by a store, no ARM register and no settable `time`, so:
+replaced. Spike has no halt register, no interrupt register a program
+writes, no ARM register and no settable `time`, so:
 
   memory      RAM at physical 0, 1 MiB, as for the model, less Spike's
               boot ROM at [0x1000, 0x2000), which the code jumps over
   halt        a store of 1 to `tohost` (SPIKE_TOHOST in the generator)
   lines       MSI is the CLINT's `msip`; MTI is `mtimecmp` set to 0
-              (raised) or all ones (lowered); MEI folds onto MSI; SEI is
-              dropped (no device to raise it), so only `mip.SEIP`'s
-              software bit is exercised
-  WFI         in M only with a line already up (it retires at once);
-              none in S where it would sleep (see `Gen.i_wfi`)
+              (raised) or all ones (lowered); MEI and SEI are the PLIC's
+              M and S contexts with the UART's source enabled or not
+              (the UART, told to interrupt while its transmitter is
+              empty, keeps that source pending). From U under Sv39 the
+              PLIC is not mapped, and there MEI folds onto MSI and SEI is
+              dropped. *Until 2026-12-10 MEI always folded onto MSI and
+              SEI was always dropped, because Spike was thought to have
+              no line a program could raise for them; `--dump-dts` shows
+              the PLIC and the UART behind it, and a program reading
+              `mip` showed the line following the enable bit at once.*
+  WFI         `Gen.i_wfi`: in M only with a line already up (it retires
+              at once), none in S. `Gen.i_prio`: WFI that sleeps, in M
+              and S, woken by the timer, armed by setting `mtimecmp` far
+              ahead (gen.SPIKE_ARM): Spike runs `mtime` forward to it
+              while the hart sleeps, and the model raises MTI when it
+              sleeps (`SpikeChoices.do_wfi`) as its ARM register would
   time        never read where the read succeeds
 
 The model runs each variant on `SpikePlatform` below, which gives it the
@@ -171,21 +182,42 @@ def program_elf(words):
 # ---------------------------------------------------------------------------
 
 class SpikePlatform(model.Platform):
-    """RAM at 0; the CLINT's `msip` and `mtimecmp`; `tohost`."""
+    """RAM at 0; the CLINT's `msip` and `mtimecmp`; the PLIC's source 1
+    (the UART) in its two contexts; `tohost`."""
 
     MSIP = gen.SPIKE_CLINT
     MTIMECMP = gen.SPIKE_CLINT + gen.SPIKE_MTIMECMP
+    PLIC = gen.SPIKE_PLIC
+    ENABLE0 = gen.SPIKE_PLIC + gen.SPIKE_PLIC_ENABLE
+    ENABLE1 = ENABLE0 + 0x80
+    PRIORITY1 = gen.SPIKE_PLIC + 4
+    THRESHOLD0, THRESHOLD1 = gen.SPIKE_PLIC + 0x20_0000, gen.SPIKE_PLIC + 0x20_1000
 
     def __init__(self, size=RAM_SIZE):
         model.Platform.__init__(self, size)
         self.msip = 0
         self.mtimecmp = 0
+        self.fired = False
+        self.plic = {self.ENABLE0: 0, self.ENABLE1: 0, self.PRIORITY1: 0,
+                     self.THRESHOLD0: 0, self.THRESHOLD1: 0}
+        self.ier = 0
+
+    def armed(self):
+        """`mtimecmp` set ahead (gen.SPIKE_ARM): MTI comes up when the
+        hart sleeps, which is when Spike runs `mtime` forward to it."""
+        return self.mtimecmp not in (0, M64)
 
     def update(self):
-        # mtime is never compared, and a program only ever sets mtimecmp
-        # to 0 or to all ones, between which any mtime gives one answer.
+        # mtime is never compared. A program sets mtimecmp to 0 (MTI up),
+        # all ones (down), or a multiple of SPIKE_ARM no program reaches
+        # but by sleeping in WFI (`fired`).
+        uart = bool(self.ier & 2)
+        p = self.plic
+        mei = uart and p[self.ENABLE0] & 2 and p[self.PRIORITY1] > p[self.THRESHOLD0]
+        sei = uart and p[self.ENABLE1] & 2 and p[self.PRIORITY1] > p[self.THRESHOLD1]
         self.lines = (model.LINE_MSI if self.msip & 1 else 0) | (
-            model.LINE_MTI if self.mtimecmp == 0 else 0)
+            model.LINE_MTI if self.mtimecmp == 0 or self.fired else 0) | (
+            model.LINE_MEI if mei else 0) | (model.LINE_SEI if sei else 0)
 
     def read(self, pa, size):
         if pa + size <= len(self.ram):
@@ -205,6 +237,11 @@ class SpikePlatform(model.Platform):
             self.msip = (self.msip & ~lanes | value << shift) & M64
         elif pa & ~7 == self.MTIMECMP:
             self.mtimecmp = (self.mtimecmp & ~lanes | value << shift) & M64
+            self.fired = False
+        elif pa in self.plic and size == 4:
+            self.plic[pa] = value
+        elif pa == gen.SPIKE_UART_IER and size == 1:
+            self.ier = value
         self.update()
 
 
@@ -289,6 +326,15 @@ class SpikeChoices(model.Hart):
         if self.hold:
             return None
         return model.Hart.pending_interrupt(self)
+
+    def do_wfi(self):
+        # The timer armed ahead fires when the hart sleeps: Spike runs
+        # `mtime` forward to `mtimecmp` (measured, gen.SPIKE_ARM). This
+        # stands for the model platform's ARM register.
+        if not self.mip() & self.mie and self.plat.armed():
+            self.plat.fired = True
+            self.plat.update()
+        model.Hart.do_wfi(self)
 
     def note(self, rec):
         """Whether `rec` obliges an immediate evaluation: an xRET, or a

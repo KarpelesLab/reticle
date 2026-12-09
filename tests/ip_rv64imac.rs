@@ -499,6 +499,73 @@ const FAULTS: &[Fault] = &[
         find: "& ~m_busy & ~m_md;",
         replace: "& ~m_busy;",
     },
+    // Added 2026-12-10 with the `irq` programs (`Gen.i_prio`, `i_divov`).
+    Fault {
+        name: "SSI before SEI",
+        file: CORE,
+        find: "                         : irq_set[9]  ? 4'd9\n                         : irq_set[1]  ? 4'd1",
+        replace: "                         : irq_set[1]  ? 4'd1\n                         : irq_set[9]  ? 4'd9",
+    },
+    Fault {
+        name: "MSI before MEI",
+        file: CORE,
+        find: "irq_set[11] ? 4'd11\n                         : irq_set[3]  ? 4'd3",
+        replace: "irq_set[3] ? 4'd3\n                         : irq_set[11]  ? 4'd11",
+    },
+    Fault {
+        name: "SEIP follows the machine external line",
+        file: CORE,
+        find: "wire        seip     = mip_se | irq_s_external;",
+        replace: "wire        seip     = mip_se | irq_external;",
+    },
+    Fault {
+        name: "the machine external line is ignored",
+        file: CORE,
+        find: "{52'd0, irq_external, 1'b0, seip,",
+        replace: "{52'd0, 1'b0, 1'b0, seip,",
+    },
+    Fault {
+        name: "CSRRS / CSRRC on mip start from the line, not SEIP's own bit",
+        file: CORE,
+        find: "wire [63:0] csr_old = (m_csra == 12'h344) ? mip_sw : csr_rdata;",
+        replace: "wire [63:0] csr_old = csr_rdata;",
+    },
+    Fault {
+        name: "WFI never sleeps",
+        file: CORE,
+        find: ": m_wfi ? wfi_wake",
+        replace: ": m_wfi ? 1'b1",
+    },
+    Fault {
+        name: "WFI wakes only for an interrupt it could take",
+        file: CORE,
+        find: "wire wfi_wake  = (irq_pend != 12'd0);",
+        replace: "wire wfi_wake  = irq_any;",
+    },
+    Fault {
+        name: "WFI is legal in U",
+        file: CORE,
+        find: "(m_wfi & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tw)))",
+        replace: "(m_wfi & (priv == PRV_S) & mstatus_tw)",
+    },
+    Fault {
+        name: "time reads the cycle count",
+        file: CORE,
+        find: "12'hC01: csr_rdata = mtime;",
+        replace: "12'hC01: csr_rdata = mcycle_r;",
+    },
+    Fault {
+        name: "DIV of the most negative number by -1 gives 0",
+        file: "rv64imac_muldiv.v",
+        find: "wire [63:0]  quotient  = neg_q ? (64'd0 - lo) : lo;",
+        replace: "wire [63:0]  quotient  = neg_q ? (64'd0 - lo) : (~op[0] & ~word & lo[63]) ? 64'd0 : lo;",
+    },
+    Fault {
+        name: "DIVW of the most negative word by -1 gives 0",
+        file: "rv64imac_muldiv.v",
+        find: "wire [63:0]  quotient  = neg_q ? (64'd0 - lo) : lo;",
+        replace: "wire [63:0]  quotient  = neg_q ? (64'd0 - lo) : (~op[0] & word & lo[31]) ? 64'd0 : lo;",
+    },
 ];
 
 /// Whether any program in the corpus tells a core built from `sources`

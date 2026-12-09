@@ -390,6 +390,7 @@ each instruction. The bench provides the model's platform (devices at
 | Run | Programs | Records | Result |
 |---|---|---|---|
 | the corpus, each program under the default build with no wait states and with up to three, with one-entry TLBs, no branch prediction and the iterative multiplier, and with static prediction | 15 | 38 788, four times | all agree |
+| the same, with the three `irq` programs added on 2026-12-10 (below) | 18 | 48 400, four times | all agree |
 | the two `async` programs under random interrupts on all four lines, four seeds each, outside the handler against the model's uninterrupted trace | 2 | 1 641 | all agree |
 | `a_long_random_run_agrees_with_the_model` (`#[ignore]`d): fresh programs, every kind and configuration, a third of them with one-entry TLBs | 300 | 2 791 783 | all agree (on the last timing commit, `517a79dc`) |
 
@@ -435,8 +436,8 @@ from one valid translation to another without a fence is not in the
 corpus at all: this core would keep the stale one, the model has none to
 keep, and both are right.
 
-**Is it alive?** `planted_faults_are_caught` plants twenty one-line
-faults, one at a time, after requiring the unmodified core to pass the
+**Is it alive?** `planted_faults_are_caught` plants thirty-one one-line
+faults (twenty until 2026-12-10), one at a time, after requiring the unmodified core to pass the
 same procedure, and each makes some corpus program differ from the
 model:
 
@@ -462,12 +463,34 @@ model:
 | a straddling fetch fault names the first half | `full_tlb_1` |
 | a stale fetch walk's fault is kept | `full_tlb_1` |
 | a division waiting in X is interrupted | `full_mix_1` (the interrupt is taken a record early) |
+| SSI before SEI | `full_irq_1` — **and by no program before 2026-12-10** |
+| CSRRS / CSRRC on `mip` start from the line, not SEIP's own bit | `full_irq_1` — **and by no program before 2026-12-10** |
+| MSI before MEI | `full_irq_1` (before: `full_mix_2`) |
+| SEIP follows the machine external line | `full_irq_1` (before: `full_priv`) |
+| the machine external line is ignored | `full_irq_1` (before: `full_mem`) |
+| WFI never sleeps | `full_flow` |
+| WFI wakes only for an interrupt it could take | `full_irq_1` never finishes (before: `full_mix_1`) |
+| WFI is legal in U | `full_irq_2` never finishes (before: `full_priv`) |
+| `time` reads the cycle count | `full_irq_1` (before: `full_mix_1`) |
+| DIV of the most negative number by -1 gives 0 | `full_flow` |
+| DIVW of the most negative word by -1 gives 0 | `full_flow` |
 
 Four of them were **not** caught by the corpus as the model's author
 left it (regenerated for Svade): M-level before S-level, MPRV across
 MRET, MXR, and the stale fetch fault. That is what the added programs
 are for. The duplicate-entry fault was planted together with the
-programs that catch it and was not tried against the earlier corpus. The stale fetch fault was still not caught by the first
+programs that catch it and was not tried against the earlier corpus.
+The eleven added on 2026-12-10 were also run against the corpus as it
+was before the `irq` programs (`RV64IMAC_CORPUS` names another
+directory of programs and traces): two were caught by nothing — the
+SSI/SEI order and N4's rule that CSRRS on `mip` starts from SEIP's own
+bit — and the other nine were caught already, in the programs named in
+brackets. Signed division overflow, which no architecture test reaches,
+was in the corpus all along through the generator's corner operands.
+Faults planted in a copy of the *model* are in
+`tools/rv64imac_model.md` (5.); the SSI/SEI swap there was also run
+literally, its traces given to this test through `RV64IMAC_CORPUS`, and
+the three `irq` programs differ from the core under all four builds. The stale fetch fault was still not caught by the first
 version of the new program, because the instruction after the return
 was SFENCE.VMA, whose refetch flushed the wrongly queued fault before
 anything reached it; the program now runs four instructions first.

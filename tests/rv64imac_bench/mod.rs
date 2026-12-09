@@ -1030,8 +1030,18 @@ pub fn python() -> Option<&'static str> {
     }
 }
 
+/// The committed corpus, or the directory `RV64IMAC_CORPUS` names: one
+/// that a copy of the model with a fault planted in it wrote
+/// (`rv64imac_model.py corpus DIR`), to show that the comparison with the
+/// core catches the fault, or an older corpus, to show what it did not.
 pub fn corpus_dir() -> PathBuf {
-    root().join("testdata/ip/rv64imac_model")
+    match std::env::var_os("RV64IMAC_CORPUS").filter(|v| !v.is_empty()) {
+        Some(dir) => {
+            println!("the corpus from RV64IMAC_CORPUS: {}", dir.to_string_lossy());
+            PathBuf::from(dir)
+        }
+        None => root().join("testdata/ip/rv64imac_model"),
+    }
 }
 
 /// The first place two traces part, as text a person can act on.
