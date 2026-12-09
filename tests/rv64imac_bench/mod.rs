@@ -583,8 +583,7 @@ pub fn tools() -> Option<Tools> {
             version: format!("{} with {}", first_line("clang"), first_line("ld.lld")),
         });
     }
-    let probe_dir = std::env::temp_dir().join(format!("reticle-rv64-probe-{}", std::process::id()));
-    let _ = fs::create_dir_all(&probe_dir);
+    let probe_dir = scratch("probe");
     let probe = probe_dir.join("p.S");
     let _ = fs::write(
         &probe,
@@ -707,9 +706,15 @@ pub fn build(
     Image::of(tools, elf)
 }
 
-/// A scratch directory of this process's own.
+/// A scratch directory of this call's own: tests in one process run on
+/// several threads, and one must not remove what another is using.
 pub fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("reticle-rv64imac-{name}-{}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "reticle-rv64imac-{name}-{}-{n}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir).expect("a scratch directory");
     dir
 }
