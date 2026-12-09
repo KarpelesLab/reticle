@@ -244,8 +244,10 @@ module h264_tokin #(
     reg        blk_open;
     reg [4:0]  blk;                 // for a part of an 8x8 block, {0, luma8x8BlkIdx, part}
     reg        blk_zz;              // its positions go through the zig-zag
-    reg        blk8;                // it is an 8x8 block, or a part of one
-    reg        blk_c7;              // ... given whole (category 7)
+    reg        blk8_r;              // it is an 8x8 block, or a part of one
+    reg        blk_c7_r;            // ... given whole (category 7)
+    wire       blk8   = (EN_8X8 != 0) && blk8_r;
+    wire       blk_c7 = (EN_8X8 != 0) && (EN_CABAC != 0) && blk_c7_r;
     reg [63:0] mask;                // a 4x4 block uses the low sixteen
     reg [1:0]  m8_b;                // the 8x8 block whose mask is leaving
     reg [1:0]  m8_n;                // which sixteen bits of it
@@ -641,7 +643,7 @@ module h264_tokin #(
             mb_x <= 7'd0; mb_y <= 7'd0; kind <= K_I4; i16_mode <= 2'd0; c_mode <= 2'd0;
             i4_modes <= 64'd0; qp <= 6'd0; t8x8 <= 1'b0; nz <= 16'd0;
             blk_open <= 1'b0; blk <= 5'd0; blk_zz <= 1'b0; mask <= 64'd0;
-            blk8 <= 1'b0; blk_c7 <= 1'b0; m8_b <= 2'd0; m8_n <= 2'd0; m8_end <= 1'b0;
+            blk8_r <= 1'b0; blk_c7_r <= 1'b0; m8_b <= 2'd0; m8_n <= 2'd0; m8_end <= 1'b0;
             pcm_n <= 9'd0; pcm_k <= 2'd0; pcm_data <= 24'd0;
             bs <= 96'd0; addr <= 13'd0;
             l_intra <= 1'b0; l_qp <= 6'd0; l_nz <= 4'd0;
@@ -756,8 +758,8 @@ module h264_tokin #(
                                 end
                             end
                             blk_open <= 1'b1;
-                            blk8     <= cb_8;
-                            blk_c7   <= cb_c7;
+                            blk8_r   <= cb_8;
+                            blk_c7_r <= cb_c7;
                             blk_zz   <= (cb_cat != 4'd3) && (cb_cat != 4'd4);
                             case (cb_cat)
                                 4'd0: blk <= 5'd24;
@@ -784,7 +786,7 @@ module h264_tokin #(
                                             : {half, blk, co_pos[3:0]};
                             cw_data <= data[15:0];
                             for (i = 0; i < 64; i = i + 1)
-                                if (co_pos == i) mask[i] <= 1'b1;
+                                if (co_pos == i && (EN_8X8 != 0 || i < 16)) mask[i] <= 1'b1;
                         end
                         T_PCM: begin
                             pcm_data <= data;

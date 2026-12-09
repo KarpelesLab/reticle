@@ -1616,6 +1616,9 @@ module h264_inter #(
     reg  [7:0]  sc2 [0:127];
     reg  [7:0]  sc3 [0:127];
     wire [6:0]  c6_word = c6[F_WORD +: 7];
+    wire [DW-1:0] c6_ctl = {EN_B != 0 && c6[F_PASS +: 2] == 2'd1, c6[F_V] && c6[F_EMIT],
+                            c6[F_BANK], c6[F_WORD +: 7], c6[F_LANES +: 4], c6[F_SHIFT +: 2],
+                            c6[F_V] && c6[F_LAST]};
     wire [31:0] sc_rd   = {sc3[c6_word], sc2[c6_word], sc1[c6_word], sc0[c6_word]};
     wire [31:0] sc_px   = c6[F_SHIFT + 1] ? {16'd0, sc_rd[31:16]} : sc_rd;
 
@@ -1623,8 +1626,7 @@ module h264_inter #(
         if (!rst_n) begin
             c7 <= {DW{1'b0}}; c8 <= {DW{1'b0}}; c9 <= {DW{1'b0}}; c10 <= {DW{1'b0}};
         end else begin
-            c7  <= {EN_B != 0 && c6[F_PASS +: 2] == 2'd1, c6[F_V] && c6[F_EMIT], c6[F_BANK], c6[F_WORD +: 7],
-                    c6[F_LANES +: 4], c6[F_SHIFT +: 2], c6[F_V] && c6[F_LAST]};
+            c7  <= c6_ctl;
             c8  <= c7;
             c9  <= c8;
             c10 <= c9;
@@ -1702,12 +1704,19 @@ module h264_inter #(
     reg  [7:0]  pb1 [0:255];
     reg  [7:0]  pb2 [0:255];
     reg  [7:0]  pb3 [0:255];
-    wire [7:0]  w_a = {c10[E_BANK], c10[E_WORD +: 7]};
-    wire [3:0]  w_l = c10[E_LANES +: 4];
-    wire        w_go = c10[E_GO] && !c10[E_SCR];
-    wire        w_sc = c10[E_GO] && c10[E_SCR];
+    // With neither weights nor a second list every weight is 1 and every
+    // offset 0, and stages 7 to 10 would hand on the filter's samples as
+    // they are: they are not built, and the buffer is written from stage
+    // 6, four cycles sooner.
+    localparam    PLAIN = (EN_B == 0) && (EN_WP == 0);
+    wire [DW-1:0] cw  = PLAIN ? c6_ctl : c10;
+    wire [31:0]   wpx = PLAIN ? o_px : w10_px;
+    wire [7:0]  w_a = {cw[E_BANK], cw[E_WORD +: 7]};
+    wire [3:0]  w_l = cw[E_LANES +: 4];
+    wire        w_go = cw[E_GO] && !cw[E_SCR];
+    wire        w_sc = cw[E_GO] && cw[E_SCR];
     // Two outputs at lanes 2 and 3 when the first lane is 2.
-    wire [31:0] w_d = c10[E_SHIFT + 1] ? {w10_px[15:0], w10_px[15:0]} : w10_px;
+    wire [31:0] w_d = cw[E_SHIFT + 1] ? {wpx[15:0], wpx[15:0]} : wpx;
     always @(posedge clk) begin
         if (w_go && w_l[0]) pb0[w_a] <= w_d[7:0];
         if (w_go && w_l[1]) pb1[w_a] <= w_d[15:8];
@@ -1739,7 +1748,7 @@ module h264_inter #(
             pred_data  <= 32'd0;
         end else begin
             s_done <= 1'b0;
-            if (c10[E_LAST]) pb_ready[c10[E_BANK]] <= 1'b1;
+            if (cw[E_LAST]) pb_ready[cw[E_BANK]] <= 1'b1;
             if (pred_valid && pred_ready) pred_valid <= 1'b0;
             if (pb_ready[s_bank] && (!pred_valid || pred_ready)) begin
                 pred_valid <= 1'b1;

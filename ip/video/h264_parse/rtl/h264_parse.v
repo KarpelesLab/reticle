@@ -1175,8 +1175,8 @@ module h264_parse #(
 
     // The partition counts of the current inter macroblock.
     wire       k_p8 = (kind_q == K_P8 || kind_q == K_P8R0);
-    wire       k_b8 = (kind_q == K_B8);
-    wire [1:0] nparts_m1 = (kind_q == K_P16 || kind_q == K_B16) ? 2'd0 :
+    wire       k_b8 = (EN_B != 0) && (kind_q == K_B8);
+    wire [1:0] nparts_m1 = (kind_q == K_P16 || (EN_B != 0 && kind_q == K_B16)) ? 2'd0 :
                            (k_p8 || k_b8) ? 2'd3 : 2'd1;
     wire [1:0] sub_cur   = pick2x4(sub_q, part_q);
     wire [3:0] sub4_cur  = sub4_q[4 * part_q +: 4];
@@ -1226,7 +1226,7 @@ module h264_parse #(
     wire       no_small = k_p8 ? (sub_q == 8'd0) :
                           k_b8 ? (b8_whole(sub4_q[3:0]) && b8_whole(sub4_q[7:4]) &&
                                   b8_whole(sub4_q[11:8]) && b8_whole(sub4_q[15:12])) :
-                          (kind_q == K_BDIR) ? a_d8 : 1'b1;
+                          (EN_B != 0 && kind_q == K_BDIR) ? a_d8 : 1'b1;
 
     // QPY after mb_qp_delta, 7.4.5, for 8-bit video.
     wire [6:0] qsum = {1'b0, qp_q} + sev[6:0];
@@ -1726,7 +1726,10 @@ module h264_parse #(
                         scl_pps_q <= 1'b0;
                         scl_i_q   <= 4'd0;
                         scl_n_q   <= (s_cf == 2'd3) ? 4'd12 : 4'd8;
-                        st_q      <= S_SCL_FLAG;
+                        // A build without scaling matrices keeps the set
+                        // only as far as saying it has some: a slice that
+                        // activates it is refused.
+                        st_q      <= (EN_SCALING != 0) ? S_SCL_FLAG : S_SPS_STORE;
                     end else
                         st_q <= S_SPS_LMFN;
                 end
@@ -1825,7 +1828,7 @@ module h264_parse #(
                 // ---------------------------------------------------------
                 // scaling_list(), 7.3.2.1.1.1. A 4:4:4 set's lists past the
                 // eighth are parsed to be skipped: that set is refused.
-                S_SCL_FLAG: begin
+                S_SCL_FLAG: if (EN_SCALING != 0) begin
                     scl_j_q    <= 7'd0;
                     scl_last_q <= 8'd8;
                     if (uval[0]) begin
@@ -1834,7 +1837,7 @@ module h264_parse #(
                     end else
                         scl_list_done;
                 end
-                S_SCL_DELTA: begin
+                S_SCL_DELTA: if (EN_SCALING != 0) begin
                     // nextScale = (lastScale + delta_scale + 256) % 256. A
                     // zero ends the list's explicit values: at the first
                     // it says "the default list", and later that the rest
@@ -1854,7 +1857,7 @@ module h264_parse #(
                         if (scl_j_q + 7'd1 == scl_size) scl_list_done;
                     end
                 end
-                S_SCL_FILL: begin
+                S_SCL_FILL: if (EN_SCALING != 0) begin
                     scl_we  <= scl_keep;
                     scl_wa  <= {scl_slot, scl_ea(scl_i_q[2:0], scl_j_q[5:0])};
                     scl_wd  <= scl_last_q;
@@ -1922,7 +1925,7 @@ module h264_parse #(
                         scl_pps_q <= 1'b1;
                         scl_i_q   <= 4'd0;
                         scl_n_q   <= p_t8 ? 4'd8 : 4'd6;
-                        st_q      <= S_SCL_FLAG;
+                        st_q      <= (EN_SCALING != 0) ? S_SCL_FLAG : S_PPS_STORE;
                     end else
                         st_q <= S_PPS_CQP2;
                 end
@@ -2089,14 +2092,14 @@ module h264_parse #(
                 end
                 // One entry of the picture's matrices: its place in the
                 // lists' memory, a cycle for the memory, and the token.
-                S_E_SCL0: begin
+                S_E_SCL0: if (EN_SCALING != 0) begin
                     scl_ra_q <= {(e_src[4:3] == SRC_PPS) ? {1'b1, pps_id_q[2:0]}
                                                          : {2'b00, ap_sps[1:0]},
                                  scl_ea(e_sl, ej_q)};
                     st_q <= S_E_SCL1;
                 end
                 S_E_SCL1: st_q <= S_E_SCL2;
-                S_E_SCL2: begin
+                S_E_SCL2: if (EN_SCALING != 0) begin
                     emit(8'h50, {el_q, 7'd0, ej_q,
                                  (e_src[4:3] == SRC_ROM) ? e_rom : scl_rd_q});
                     if (e_last) begin
@@ -2131,7 +2134,7 @@ module h264_parse #(
                     emit(8'h0A, poc1_q);
                     st_q <= s_ovr;
                 end
-                S_SH_DSP: begin dsp_q <= uval[0]; st_q <= S_SH_OVR; end
+                S_SH_DSP: if (EN_B != 0) begin dsp_q <= uval[0]; st_q <= S_SH_OVR; end
                 S_SH_OVR: begin
                     if (uval[0]) st_q <= S_SH_L0;
                     else if (ap_l0 > 5'd15 || (is_b && ap_l1 > 5'd15)) fail(E_SYNTAX, 16'd0);
@@ -2142,7 +2145,7 @@ module h264_parse #(
                     if (uev > 32'd15) fail(E_SYNTAX, 16'd0);
                     else st_q <= is_b ? S_SH_L1 : S_E_REF;
                 end
-                S_SH_L1: begin
+                S_SH_L1: if (EN_B != 0) begin
                     l1_q <= uev[3:0];
                     if (uev > 32'd15) fail(E_SYNTAX, 16'd0); else st_q <= S_E_REF;
                 end
@@ -2168,11 +2171,11 @@ module h264_parse #(
                         st_q <= S_RPLM_IDC;
                     end
                 end
-                S_PWT_LD: begin
+                S_PWT_LD: if (EN_WP != 0) begin
                     pwt_w_q <= uev[7:0];
                     if (uev > 32'd7) fail(E_SYNTAX, 16'd0); else st_q <= S_PWT_CD;
                 end
-                S_PWT_CD: begin
+                S_PWT_CD: if (EN_WP != 0) begin
                     if (uev > 32'd7) fail(E_SYNTAX, 16'd0);
                     else begin
                         emit(8'h0C, {18'd0, uev[2:0], pwt_w_q[2:0]});
@@ -2181,27 +2184,27 @@ module h264_parse #(
                         st_q <= S_PWT_LF;
                     end
                 end
-                S_PWT_LF: begin
+                S_PWT_LF: if (EN_WP != 0) begin
                     if (uval[0]) st_q <= S_PWT_LW; else st_q <= S_PWT_CF;
                 end
-                S_PWT_LW, S_PWT_CW: begin
+                S_PWT_LW, S_PWT_CW: if (EN_WP != 0) begin
                     pwt_w_q <= sev[7:0];
                     if (!fits(sev, 6'd8)) fail(E_SYNTAX, 16'd0);
                     else st_q <= (st_q == S_PWT_LW) ? S_PWT_LO : S_PWT_CO;
                 end
-                S_PWT_LO: begin
+                S_PWT_LO: if (EN_WP != 0) begin
                     if (!fits(sev, 6'd8)) fail(E_SYNTAX, 16'd0);
                     else begin
                         emit(8'h0D, {lst_q, pwt_i_q, 2'd0, pwt_w_q, sev[7:0]});
                         st_q <= S_PWT_CF;
                     end
                 end
-                S_PWT_CF: begin
+                S_PWT_CF: if (EN_WP != 0) begin
                     pwt_j_q <= 1'b0;
                     if (uval[0]) st_q <= S_PWT_CW;
                     else pwt_next;
                 end
-                S_PWT_CO: begin
+                S_PWT_CO: if (EN_WP != 0) begin
                     if (!fits(sev, 6'd8)) fail(E_SYNTAX, 16'd0);
                     else begin
                         emit(8'h0D, {lst_q, pwt_i_q, pwt_j_q ? 2'd2 : 2'd1, pwt_w_q, sev[7:0]});
@@ -2243,7 +2246,7 @@ module h264_parse #(
                         st_q <= S_MMCO_OP;
                     end
                 end
-                S_SH_CII: begin
+                S_SH_CII: if (EN_CABAC != 0) begin
                     cii_q <= uev[1:0];
                     if (uev > 32'd2) fail(E_SYNTAX, 16'd0); else st_q <= S_SH_QPD;
                 end
@@ -2308,21 +2311,21 @@ module h264_parse #(
                 // Slice data, 7.3.4, with CABAC: cabac_alignment_one_bit,
                 // the initialisation of 9.3.1, then per macroblock an
                 // mb_skip_flag (P), the macroblock and end_of_slice_flag.
-                S_CB_ALIGN:
+                S_CB_ALIGN: if (EN_CABAC != 0)
                     st_q <= S_CB_INIT;
-                S_CB_INIT:
+                S_CB_INIT: if (EN_CABAC != 0)
                     st_q <= S_CB_LOOP;
-                S_CB_LOOP:
+                S_CB_LOOP: if (EN_CABAC != 0)
                     st_q <= is_pb ? S_CB_SKIP : S_MB_START;
-                S_CB_SKIP: begin
+                S_CB_SKIP: if (EN_CABAC != 0) begin
                     skip_q <= 16'd1;
                     st_q   <= uval[0] ? S_SK_START : S_MB_START;
                 end
-                S_CB_EOS:
+                S_CB_EOS: if (EN_CABAC != 0)
                     st_q <= uval[0] ? S_SLICE_END : S_CB_LOOP;
-                S_CB_REINIT:
+                S_CB_REINIT: if (EN_CABAC != 0)
                     st_q <= S_MB_END;
-                S_CB_RES: begin
+                S_CB_RES: if (EN_CABAC != 0) begin
                     res_q <= res_q + 5'd1;
                     st_q  <= S_RES;
                 end
@@ -2462,7 +2465,8 @@ module h264_parse #(
                     // at the head of the state's longest path.
                     if (k_b8 ? (uev > 32'd12) : (uev > 32'd3)) fail(E_SYNTAX, addr_q);
                     else begin
-                        sub4_q[4 * part_q +: 4] <= uev[3:0];
+                        // A P sub_mb_type is two bits.
+                        sub4_q[4 * part_q +: 4] <= (EN_B != 0) ? uev[3:0] : {2'b00, uev[1:0]};
                         if (k_b8) use_q[2 * part_q +: 2] <= bsub_pred(uev[3:0]);
                         part_q <= part_q + 2'd1;
                         if (part_q == 2'd3) st_q <= S_SUB_TOK;
@@ -2473,7 +2477,7 @@ module h264_parse #(
                     part_q <= 2'd0;
                     st_q <= S_REF;
                 end
-                S_T8A: begin t8_r <= uval[0]; st_q <= S_IPRED; end
+                S_T8A: if (EN_8X8 != 0) begin t8_r <= uval[0]; st_q <= S_IPRED; end
                 S_IPRED: begin
                     if (t8_q) begin
                         emit(8'h17, {18'd0, ip_q[1:0], mfinal});
@@ -2552,7 +2556,7 @@ module h264_parse #(
                     else
                         st_q <= S_CBPTOK;
                 end
-                S_T8B: begin t8_r <= uval[0]; st_q <= S_CBPTOK; end
+                S_T8B: if (EN_8X8 != 0) begin t8_r <= uval[0]; st_q <= S_CBPTOK; end
                 S_CBPTOK: begin
                     emit(8'h19, {15'd0, t8_q, cpm_q, cbp_q});
                     st_q <= (cbp_q != 6'd0 || kind_q == K_I16) ? S_QPD : S_QPTOK;

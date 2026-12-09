@@ -457,6 +457,21 @@ module h264_deblock #(
     wire [2:0]  e_pw = luma ? 3'd4 : 3'd2;      // words a row of P
     wire [3:0]  fin_u = t[3:0] - nwords[3:0];   // PH_FIN: Q's word
 
+    // The one word of P any phase reads, {row, word}: PH_XFER the word
+    // landing (tm1), PH_FIN word t, PH_EMITP the word being sent. One
+    // sixteen-way choice across P's 512 bits where there were four, one
+    // a phase (10 December 2026).
+    wire [1:0]  ek_w = ek[1:0] - 2'd1;
+    reg  [3:0]  pw_i;
+    always @* begin
+        case (ph)
+            PH_XFER:  pw_i = {bw_row(luma, tm1[3:0]), bw_w(luma, tm1[3:0])};
+            PH_FIN:   pw_i = {bw_row(luma, t[3:0]), bw_w(luma, t[3:0])};
+            default:  pw_i = luma ? {er[1:0], ek_w} : {1'b1, er[0], ek_w};
+        endcase
+    end
+    wire [31:0] pb_word = band_word(pb, pw_i[3:2], pw_i[1:0]);
+
     // The read ports, answering the cycle after.
     always @* begin
         cur_ra  = 7'd0;
@@ -644,7 +659,7 @@ module h264_deblock #(
                             cur_we <= 1'b1;
                             cur_wa <= slot_addr(plane, {band - 2'd2, bw_row(luma, tm1[3:0])},
                                                 bw_w(luma, tm1[3:0]));
-                            cur_wd <= band_word(pb, bw_row(luma, tm1[3:0]), bw_w(luma, tm1[3:0]));
+                            cur_wd <= pb_word;
                         end
                     end
                     if (t == {1'b0, nwords}) begin
@@ -701,8 +716,7 @@ module h264_deblock #(
                         end
                     end else begin
                         op_valid <= 1'b1;
-                        op_data  <= {2'b00, luma ? band_word(pb, er[1:0], ek[1:0] - 2'd1)
-                                                 : band_word(pb, {1'b1, er[0]}, ek[1:0] - 2'd1)};
+                        op_data  <= {2'b00, pb_word};
                         if (ek == e_pw) begin
                             ek <= 3'd0;
                             er <= er + 6'd1;
@@ -729,7 +743,7 @@ module h264_deblock #(
                             cur_we <= 1'b1;
                             cur_wa <= slot_addr(plane, {nbands - 2'd1, bw_row(luma, t[3:0])},
                                                 bw_w(luma, t[3:0]));
-                            cur_wd <= band_word(pb, bw_row(luma, t[3:0]), bw_w(luma, t[3:0]));
+                            cur_wd <= pb_word;
                         end
                     end else begin
                         cur_we <= 1'b1;

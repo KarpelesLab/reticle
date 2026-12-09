@@ -1244,10 +1244,10 @@ module h264_dpb #(
                     // over its other occurrence.
                     for (c = 0; c < 17; c = c + 1) begin
                         if (c == ridx) begin
-                            if (r_list) lst1[c] <= {1'b1, tgt};
+                            if (EN_B != 0 && r_list) lst1[c] <= {1'b1, tgt};
                             else        lst[c]  <= {1'b1, tgt};
                         end else if ((c > ridx) && (c != 0)) begin
-                            if (r_list) lst1[c] <= lst1[(c == 0) ? 0 : c - 1];
+                            if (EN_B != 0 && r_list) lst1[c] <= lst1[(c == 0) ? 0 : c - 1];
                             else        lst[c]  <= lst[(c == 0) ? 0 : c - 1];
                         end
                     end
@@ -1262,7 +1262,7 @@ module h264_dpb #(
                 if (lst_ci != {1'b1, tgt}) begin
                     for (c = 0; c < 17; c = c + 1)
                         if (c == ni) begin
-                            if (r_list) lst1[c] <= lst_ci;
+                            if (EN_B != 0 && r_list) lst1[c] <= lst_ci;
                             else        lst[c]  <= lst_ci;
                         end
                     ni <= ni + 5'd1;
