@@ -1,26 +1,43 @@
-// rv64_soc — a Linux-shaped RISC-V system from four library blocks.
+// rv64_soc — a Linux-shaped RISC-V system from five library blocks.
 //
-// The processor is `rv64imac` (RV64IMAC, M/S/U, Sv39) and the platform
-// devices are `riscv_clint`, `riscv_plic` and `uart16550`, all from the
-// Reticle IP library through `reticle.proj`. What this file adds is the
-// glue a platform needs around them and nothing more:
+// The processor is `rv64imac` (RV64IMAC, M/S/U, Sv39), the platform
+// devices are `riscv_clint`, `riscv_plic` and `uart16550`, and the H.264
+// decoder `h264_accel` is a device beside them, all from the Reticle IP
+// library through `reticle.proj`. What this file adds is the glue a
+// platform needs around them and nothing more:
 //
 //   * a boot ROM in block RAM, loaded from a hex file with `$readmemh`:
 //     a five-instruction reset stub and the device tree blob after it
 //     (sw/bootrom.S, sw/rv64_soc.dts, sw/bootrom.hex);
 //   * an address decoder for the data port and one for the fetch port;
 //   * the interrupt wiring: the CLINT's software and timer lines, the
-//     PLIC's two contexts, the UART on a PLIC source;
+//     PLIC's two contexts, the UART and the decoder on PLIC sources;
+//   * an arbiter that shares the RAM data port between the core's data
+//     port and the decoder's master port;
 //   * two ports out to main memory, one for fetches and one for data.
+//
+// Three modules, so that a simulator can take the system in two halves:
+//
+//   rv64_soc        the system: rv64_soc_base and rv64_soc_h264, joined
+//                   by the decoder's register port, master port and irq.
+//   rv64_soc_base   everything but the decoder. Its h264_* ports are the
+//                   decoder's ports seen from the system side.
+//   rv64_soc_h264   h264_accel at the parameters this system builds it
+//                   with, and nothing else.
+//
+// Every output of h264_accel is a register, so nothing is combinational
+// across the join: tests/rv64_soc.rs runs rv64_soc_base on the compiled
+// engine and rv64_soc_h264 on the event-driven one (h264_recon is not
+// eligible for the compiled engine) and passes the join's wires between
+// them every clock, which is the same circuit as rv64_soc.
 //
 // Main memory is NOT in this file. It is the two `ram_*` ports, which a
 // testbench answers (tests/rv64_soc.rs keeps 64 MiB in a Rust vector) and
-// which on a board would go to a memory controller. A dual-ported memory
-// needs no arbiter, and that is the reason it is two ports: both of the
-// core's buses are in use in the same clock, and an arbiter in front of a
-// single-ported memory would cost a clock on every collision. A board
-// whose memory has one port needs that arbiter in front of it, and it is
-// not here.
+// which on a board would go to a memory controller. The fetch port is
+// the core's alone; the data port is the core's data port and the
+// decoder's master port through the arbiter below. A board whose memory
+// has one port needs another arbiter, between the fetch port and the
+// data port, which is not here.
 //
 // Memory map (byte addresses). The map is QEMU `virt`'s where that cost
 // nothing, so that a reader who knows that machine knows this one:
@@ -32,12 +49,16 @@
 //   0x1000_0000  UART       256-byte window, registers a byte apart
 //                           (REG_SHIFT 0, as on QEMU virt), the eight
 //                           registers repeating in it
+//   0x1001_0000  H.264      4 KiB window: h264_accel's registers
 //   0x8000_0000  RAM        2^RAM_ABITS bytes, through the ram_* ports
 //   anything else           answers at once: reads zero, writes dropped
 //
 // The decode compares every address bit above the window: an untranslated
 // address on this core is the full 64-bit effective address, and an
-// address with a stray high bit must not alias a device.
+// address with a stray high bit must not alias a device. The decoder's
+// master port is decoded the same way: an access of it outside RAM is
+// answered at once (reads zero, writes dropped) and never reaches the RAM
+// port, which carries only the offset into RAM.
 //
 // The fetch port reaches the ROM and RAM; a fetch from anywhere else is
 // answered at once with zeros, which decode as an illegal instruction if
@@ -51,6 +72,7 @@
 //   irq_external    PLIC context 0  (hart 0, M mode)
 //   irq_s_external  PLIC context 1  (hart 0, S mode)
 //   PLIC source 10  the UART's irq  (QEMU virt's UART0 line is 10 too)
+//   PLIC source 11  the decoder's irq, a level
 //
 // `mtime` counts the clocks in which the CLINT's `tick` is high; `tick`
 // is high one clock in TICK_DIV. The core's `time` CSR reads the same
@@ -83,8 +105,9 @@ module rv64_soc #(
     input  wire                 ram_i_ready,
     input  wire [63:0]          ram_i_rdata,
 
-    // Main memory, data side. `ram_d_be` qualifies reads as well as
-    // writes; plain memory may ignore it on a read.
+    // Main memory, data side: the core's data port or the decoder's
+    // master port, whichever the arbiter granted. `ram_d_be` qualifies
+    // reads as well as writes; plain memory may ignore it on a read.
     output wire                 ram_d_req,
     output wire                 ram_d_we,
     output wire [RAM_ABITS-1:0] ram_d_addr,
@@ -92,6 +115,198 @@ module rv64_soc #(
     output wire [63:0]          ram_d_wdata,
     input  wire                 ram_d_ready,
     input  wire [63:0]          ram_d_rdata
+);
+    wire        h264_s_req, h264_s_we;
+    wire [11:0] h264_s_addr;
+    wire [63:0] h264_s_wdata, h264_s_rdata;
+    wire [7:0]  h264_s_be;
+    wire        h264_s_ready;
+    wire        h264_m_req, h264_m_we, h264_m_ready;
+    wire [63:0] h264_m_addr, h264_m_wdata, h264_m_rdata;
+    wire [7:0]  h264_m_be;
+    wire        h264_irq;
+
+    rv64_soc_base #(
+        .ROM_FILE  (ROM_FILE),
+        .RAM_ABITS (RAM_ABITS),
+        .TICK_DIV  (TICK_DIV)
+    ) base (
+        .clk          (clk),
+        .rst_n        (rst_n),
+        .uart_tx      (uart_tx),
+        .uart_rx      (uart_rx),
+        .ram_i_req    (ram_i_req),
+        .ram_i_addr   (ram_i_addr),
+        .ram_i_ready  (ram_i_ready),
+        .ram_i_rdata  (ram_i_rdata),
+        .ram_d_req    (ram_d_req),
+        .ram_d_we     (ram_d_we),
+        .ram_d_addr   (ram_d_addr),
+        .ram_d_be     (ram_d_be),
+        .ram_d_wdata  (ram_d_wdata),
+        .ram_d_ready  (ram_d_ready),
+        .ram_d_rdata  (ram_d_rdata),
+        .h264_s_req   (h264_s_req),
+        .h264_s_we    (h264_s_we),
+        .h264_s_addr  (h264_s_addr),
+        .h264_s_wdata (h264_s_wdata),
+        .h264_s_be    (h264_s_be),
+        .h264_s_rdata (h264_s_rdata),
+        .h264_s_ready (h264_s_ready),
+        .h264_m_req   (h264_m_req),
+        .h264_m_we    (h264_m_we),
+        .h264_m_addr  (h264_m_addr),
+        .h264_m_wdata (h264_m_wdata),
+        .h264_m_be    (h264_m_be),
+        .h264_m_rdata (h264_m_rdata),
+        .h264_m_ready (h264_m_ready),
+        .h264_irq     (h264_irq)
+    );
+
+    rv64_soc_h264 h264 (
+        .clk     (clk),
+        .rst_n   (rst_n),
+        .s_req   (h264_s_req),
+        .s_we    (h264_s_we),
+        .s_addr  (h264_s_addr),
+        .s_wdata (h264_s_wdata),
+        .s_be    (h264_s_be),
+        .s_rdata (h264_s_rdata),
+        .s_ready (h264_s_ready),
+        .m_req   (h264_m_req),
+        .m_we    (h264_m_we),
+        .m_addr  (h264_m_addr),
+        .m_wdata (h264_m_wdata),
+        .m_be    (h264_m_be),
+        .m_rdata (h264_m_rdata),
+        .m_ready (h264_m_ready),
+        .irq     (h264_irq)
+    );
+endmodule
+
+// rv64_soc_h264 — h264_accel as this system builds it: a picture of up to
+// 320x256 (QVGA and a little), six frame slots.
+//
+//   MAX_W_MBS 20   the widest picture is 20 macroblocks, 320 samples:
+//                  what the decoder's line buffers are sized for
+//   TW, TH 10, 8   frame_addr's tiles of 32x32 luma samples: 320x256
+//   NSLOT 6        a slot for each of up to four reference frames, one
+//                  to decode into and one the program holds on screen
+//                  (NSLOT >= max_num_ref_frames + 2, h264_accel's README)
+//   REORDER 16     "not known": the decoder bumps pictures out as the
+//                  slots fill, which is right for any stream
+//   AW 32          RAM is at 0x8000_0000, so the master port drives 32
+//                  address bits
+//
+// Frame memory, from frame_addr's layout (h264_accel's LAYOUT and REGION
+// registers say the same): 3 tile-quads across x 8 tile rows = 24 luma
+// rows, 2 x 4 = 8 rows for each chroma plane, so FRAME_ROWS = 40 rows of
+// 4 KiB: 160 KiB a slot, 960 KiB (983 040 bytes) for six. The device
+// tree reserves 1 MiB of RAM at 0x83F0_0000 for it. Each slot more is
+// another 160 KiB; 1280x720 (TW 40, TH 23) at 16 slots would be 21.9 MiB.
+module rv64_soc_h264 #(
+    parameter integer MAX_W_MBS = 20,
+    parameter integer TW        = 10,
+    parameter integer TH        = 8,
+    parameter integer NSLOT     = 6,
+    parameter integer REORDER   = 16,
+    parameter integer EOS_WAIT  = 4096,
+    parameter integer AW        = 32
+) (
+    input  wire        clk,
+    input  wire        rst_n,
+    input  wire        s_req,
+    input  wire        s_we,
+    input  wire [11:0] s_addr,
+    input  wire [63:0] s_wdata,
+    input  wire [7:0]  s_be,
+    output wire [63:0] s_rdata,
+    output wire        s_ready,
+    output wire        m_req,
+    output wire        m_we,
+    output wire [63:0] m_addr,
+    output wire [63:0] m_wdata,
+    output wire [7:0]  m_be,
+    input  wire [63:0] m_rdata,
+    input  wire        m_ready,
+    output wire        irq
+);
+    h264_accel #(
+        .MAX_W_MBS (MAX_W_MBS),
+        .TW        (TW),
+        .TH        (TH),
+        .NSLOT     (NSLOT),
+        .REORDER   (REORDER),
+        .EOS_WAIT  (EOS_WAIT),
+        .AW        (AW)
+    ) accel (
+        .clk     (clk),
+        .rst_n   (rst_n),
+        .s_req   (s_req),
+        .s_we    (s_we),
+        .s_addr  (s_addr),
+        .s_wdata (s_wdata),
+        .s_be    (s_be),
+        .s_rdata (s_rdata),
+        .s_ready (s_ready),
+        .m_req   (m_req),
+        .m_we    (m_we),
+        .m_addr  (m_addr),
+        .m_wdata (m_wdata),
+        .m_be    (m_be),
+        .m_rdata (m_rdata),
+        .m_ready (m_ready),
+        .irq     (irq)
+    );
+endmodule
+
+// rv64_soc_base — the system without the decoder: the core, the boot ROM,
+// the CLINT, the PLIC, the UART, the decoders, and the arbiter in front
+// of the RAM data port. The h264_* ports are where rv64_soc joins
+// h264_accel.
+module rv64_soc_base #(
+    parameter ROM_FILE  = "sw/bootrom.hex",
+    parameter RAM_ABITS = 26,
+    parameter TICK_DIV  = 1
+) (
+    input  wire                 clk,
+    input  wire                 rst_n,
+
+    output wire                 uart_tx,
+    input  wire                 uart_rx,
+
+    output wire                 ram_i_req,
+    output wire [RAM_ABITS-1:0] ram_i_addr,
+    input  wire                 ram_i_ready,
+    input  wire [63:0]          ram_i_rdata,
+
+    output wire                 ram_d_req,
+    output wire                 ram_d_we,
+    output wire [RAM_ABITS-1:0] ram_d_addr,
+    output wire [7:0]           ram_d_be,
+    output wire [63:0]          ram_d_wdata,
+    input  wire                 ram_d_ready,
+    input  wire [63:0]          ram_d_rdata,
+
+    // The decoder's register port, driven from the core's data port.
+    output wire                 h264_s_req,
+    output wire                 h264_s_we,
+    output wire [11:0]          h264_s_addr,
+    output wire [63:0]          h264_s_wdata,
+    output wire [7:0]           h264_s_be,
+    input  wire [63:0]          h264_s_rdata,
+    input  wire                 h264_s_ready,
+
+    // The decoder's master port, answered through the arbiter.
+    input  wire                 h264_m_req,
+    input  wire                 h264_m_we,
+    input  wire [63:0]          h264_m_addr,
+    input  wire [63:0]          h264_m_wdata,
+    input  wire [7:0]           h264_m_be,
+    output wire [63:0]          h264_m_rdata,
+    output wire                 h264_m_ready,
+
+    input  wire                 h264_irq
 );
     // -----------------------------------------------------------------
     // The core
@@ -174,7 +389,7 @@ module rv64_soc #(
     // -----------------------------------------------------------------
     // Decoders. Each select depends on the address alone, which the core
     // holds for as long as its request waits, so a select never changes
-    // under a request.
+    // under a request. The same holds of the decoder's master port.
     // -----------------------------------------------------------------
     localparam [63:0] RAM_BASE = 64'h0000_0000_8000_0000;
 
@@ -185,7 +400,10 @@ module rv64_soc #(
     wire d_clint = dmem_addr[63:16] == 48'h0200;
     wire d_plic  = dmem_addr[63:26] == 38'h3;
     wire d_uart  = dmem_addr[63:8]  == 56'h10_0000;
+    wire d_h264  = dmem_addr[63:12] == 52'h1_0010;
     wire d_ram   = dmem_addr[63:RAM_ABITS] == RAM_BASE[63:RAM_ABITS];
+
+    wire m_ram   = h264_m_addr[63:RAM_ABITS] == RAM_BASE[63:RAM_ABITS];
 
     // -----------------------------------------------------------------
     // Boot ROM: 512 doublewords, one copy, two read ports (fetch and
@@ -216,20 +434,66 @@ module rv64_soc #(
     end
 
     // -----------------------------------------------------------------
-    // Main memory
+    // Main memory, fetch side: the core's alone.
     // -----------------------------------------------------------------
     assign ram_i_req   = imem_req & i_ram;
     assign ram_i_addr  = imem_addr[RAM_ABITS-1:0];
 
-    assign ram_d_req   = dmem_req & d_ram;
-    assign ram_d_we    = dmem_we;
-    assign ram_d_addr  = dmem_addr[RAM_ABITS-1:0];
-    assign ram_d_be    = dmem_be;
-    assign ram_d_wdata = dmem_wdata;
+    // -----------------------------------------------------------------
+    // Main memory, data side: rv64_soc_ram_arbiter, below, over NMASTER
+    // masters. Master 0 is the core's data port; each device with a
+    // master port is one more:
+    //
+    //   master 0   the core's data port
+    //   master 1   h264_accel (window 0x1001_0000, PLIC source 11), the
+    //              interim arrangement: the decoder as a device of the
+    //              core's, to prove it, the arbiter and shared memory
+    //   master 2   reserved: a 2D GPU (window 0x1002_0000, PLIC source
+    //              12), which is to own the display and the video
+    //              decoders; not written
+    //
+    // Only the first two exist. A master asks only for an address in RAM;
+    // a device's access outside RAM is answered here at once (reads zero,
+    // writes dropped) and never reaches the RAM port, which carries only
+    // the offset into RAM.
+    // -----------------------------------------------------------------
+    localparam integer NMASTER = 2;
+
+    wire [NMASTER-1:0]           arb_req   = {h264_m_req & m_ram, dmem_req & d_ram};
+    wire [NMASTER-1:0]           arb_we    = {h264_m_we, dmem_we};
+    wire [NMASTER*RAM_ABITS-1:0] arb_addr  = {h264_m_addr[RAM_ABITS-1:0],
+                                              dmem_addr[RAM_ABITS-1:0]};
+    wire [NMASTER*8-1:0]         arb_be    = {h264_m_be, dmem_be};
+    wire [NMASTER*64-1:0]        arb_wdata = {h264_m_wdata, dmem_wdata};
+    wire [NMASTER-1:0]           arb_ready;
+
+    rv64_soc_ram_arbiter #(
+        .N     (NMASTER),
+        .ABITS (RAM_ABITS)
+    ) arb (
+        .clk       (clk),
+        .rst_n     (rst_n),
+        .req       (arb_req),
+        .we        (arb_we),
+        .addr      (arb_addr),
+        .be        (arb_be),
+        .wdata     (arb_wdata),
+        .ready     (arb_ready),
+        .gnt       (),
+        .ram_req   (ram_d_req),
+        .ram_we    (ram_d_we),
+        .ram_addr  (ram_d_addr),
+        .ram_be    (ram_d_be),
+        .ram_wdata (ram_d_wdata),
+        .ram_ready (ram_d_ready)
+    );
+
+    assign h264_m_ready = m_ram ? arb_ready[1] : h264_m_req;
+    assign h264_m_rdata = m_ram ? ram_d_rdata : 64'd0;
 
     // -----------------------------------------------------------------
-    // CLINT, PLIC and UART, each on its own request line of the data
-    // port.
+    // CLINT, PLIC, UART and the decoder's registers, each on its own
+    // request line of the data port.
     // -----------------------------------------------------------------
     reg [31:0] tick_count;
     wire       tick = TICK_DIV <= 1 ? 1'b1 : tick_count == 32'd0;
@@ -261,7 +525,7 @@ module rv64_soc #(
     );
 
     wire        uart_irq;
-    wire [31:1] sources = {20'd0, uart_irq, 9'd0};
+    wire [31:1] sources = {19'd0, h264_irq, uart_irq, 9'd0};
 
     wire [63:0] plic_rdata;
     wire        plic_ready;
@@ -311,6 +575,12 @@ module rv64_soc #(
         .irq    (uart_irq)
     );
 
+    assign h264_s_req   = dmem_req & d_h264;
+    assign h264_s_we    = dmem_we;
+    assign h264_s_addr  = dmem_addr[11:0];
+    assign h264_s_wdata = dmem_wdata;
+    assign h264_s_be    = dmem_be;
+
     // -----------------------------------------------------------------
     // Answers
     // -----------------------------------------------------------------
@@ -319,14 +589,152 @@ module rv64_soc #(
     assign imem_rdata = i_ram ? ram_i_rdata :
                         i_rom ? rom_iq      : 64'd0;
 
-    assign dmem_ready = d_ram   ? ram_d_ready :
-                        d_rom   ? rom_d_ready :
-                        d_clint ? clint_ready :
-                        d_plic  ? plic_ready  :
-                        d_uart  ? uart_ready  : 1'b1;
-    assign dmem_rdata = d_ram   ? ram_d_rdata :
-                        d_rom   ? rom_dq      :
-                        d_clint ? clint_rdata :
-                        d_plic  ? plic_rdata  :
-                        d_uart  ? uart_rdata  : 64'd0;
+    assign dmem_ready = d_ram   ? arb_ready[0] :
+                        d_rom   ? rom_d_ready  :
+                        d_clint ? clint_ready  :
+                        d_plic  ? plic_ready   :
+                        d_uart  ? uart_ready   :
+                        d_h264  ? h264_s_ready : 1'b1;
+    assign dmem_rdata = d_ram   ? ram_d_rdata  :
+                        d_rom   ? rom_dq       :
+                        d_clint ? clint_rdata  :
+                        d_plic  ? plic_rdata   :
+                        d_uart  ? uart_rdata   :
+                        d_h264  ? h264_s_rdata : 64'd0;
+endmodule
+
+// rv64_soc_ram_arbiter — N masters onto one RAM port, round robin.
+//
+// Every master has the core's data-port handshake: a request is held,
+// unchanged, until the edge that sees its `ready`, and is never
+// withdrawn; each request is one doubleword transfer. `req[i]` means
+// "master i asks for RAM"; the fields of master i are the i-th slice of
+// each packed bus. Read data is the RAM's, shared: only the granted
+// master's `ready` rises.
+//
+// The grant policy:
+//
+//   * A request granted and not answered in its clock stays granted until
+//     it is (`held`, `held_gnt`): nothing is taken back from a master in
+//     the middle of a request, and the RAM port's request never changes
+//     under a `ready` it has not given.
+//   * Otherwise the grant goes, in the same clock, to the first asking
+//     master after the one that had the last transfer, in the cyclic order
+//     0, 1, ..., N-1, 0: round robin, one transfer a turn. After reset the
+//     order starts at master 0 (the core).
+//
+// Why no master starves: once master i asks, every other master can have
+// at most one transfer before i's turn comes (each is passed over until
+// the pointer comes round), so i waits for at most N-1 transfers,
+// whatever the others do. A device's burst of 16 doublewords is
+// interleaved with the core's accesses rather than served ahead of them,
+// and a core in a tight loop of loads cannot shut a device out either.
+//
+// Why round robin and not the core first: with the core first, a core
+// that keeps the port busy (a copy loop, as de-tiling a frame is) would
+// hold every device off for as long as it ran; the devices' real-time
+// work (a decoder's reference reads) would stall behind the program
+// waiting for that work. Round robin bounds both sides. What it costs
+// the core is at most N-1 transfers a request when every device is
+// busy; the codecs' own ports, not this bus, are what bound them
+// (h264_accel's README).
+//
+// No buffer: a write is in RAM when its `ready` is seen, so a write by
+// any master is visible to every later read by any master, which
+// h264_accel's ordering argument asks of the system. The RAM behind the
+// port must keep that promise too; the testbench's does.
+module rv64_soc_ram_arbiter #(
+    parameter integer N     = 2,
+    parameter integer ABITS = 26
+) (
+    input  wire               clk,
+    input  wire               rst_n,
+    input  wire [N-1:0]       req,
+    input  wire [N-1:0]       we,
+    input  wire [N*ABITS-1:0] addr,
+    input  wire [N*8-1:0]     be,
+    input  wire [N*64-1:0]    wdata,
+    output wire [N-1:0]       ready,
+    // The master the port is given to this clock, one-hot (zero when none
+    // asks): for a testbench to watch the policy.
+    output wire [N-1:0]       gnt,
+    output wire               ram_req,
+    output wire               ram_we,
+    output wire [ABITS-1:0]   ram_addr,
+    output wire [7:0]         ram_be,
+    output wire [63:0]        ram_wdata,
+    input  wire               ram_ready
+);
+    reg         held;       // a granted request waits for its ready
+    reg [N-1:0] held_gnt;   // ... and whose it is
+    reg [N-1:0] last;       // who had the last transfer, one-hot
+
+    // The masters after `last` in index order, then the lowest asking one
+    // among them if any, else the lowest asking one at all.
+    wire [N-1:0] after = ~((last << 1) - {{(N-1){1'b0}}, 1'b1});
+    wire [N-1:0] hi    = req & after;
+    wire [N-1:0] pick  = |hi ? hi & (~hi + {{(N-1){1'b0}}, 1'b1})
+                             : req & (~req + {{(N-1){1'b0}}, 1'b1});
+    assign gnt = held ? held_gnt : pick;
+
+    // The granted master's fields: each master's masked by its grant,
+    // then ORed down each bit's column (rv64_soc_or_columns). No running
+    // OR through one vector: the compiled simulator takes a vector whose
+    // slices depend on one another for a combinational loop.
+    wire [N-1:0]       we_m;
+    wire [N*ABITS-1:0] addr_m;
+    wire [N*8-1:0]     be_m;
+    wire [N*64-1:0]    wdata_m;
+    genvar i;
+    generate
+        for (i = 0; i < N; i = i + 1) begin : m
+            assign we_m[i]                = we[i] & gnt[i];
+            assign addr_m[i*ABITS +: ABITS] = addr[i*ABITS +: ABITS] & {ABITS{gnt[i]}};
+            assign be_m[i*8 +: 8]         = be[i*8 +: 8] & {8{gnt[i]}};
+            assign wdata_m[i*64 +: 64]    = wdata[i*64 +: 64] & {64{gnt[i]}};
+        end
+    endgenerate
+
+    rv64_soc_or_columns #(.N (N), .W (1))     or_we    (.in (we_m),    .out (ram_we));
+    rv64_soc_or_columns #(.N (N), .W (ABITS)) or_addr  (.in (addr_m),  .out (ram_addr));
+    rv64_soc_or_columns #(.N (N), .W (8))     or_be    (.in (be_m),    .out (ram_be));
+    rv64_soc_or_columns #(.N (N), .W (64))    or_wdata (.in (wdata_m), .out (ram_wdata));
+
+    assign ram_req   = |(req & gnt);
+    assign ready     = gnt & {N{ram_ready}};
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            held     <= 1'b0;
+            held_gnt <= {N{1'b0}};
+            // As if the last master had the last transfer: master 0 first.
+            last     <= {1'b1, {(N-1){1'b0}}};
+        end else if (ram_req) begin
+            held     <= ~ram_ready;
+            held_gnt <= gnt;
+            if (ram_ready)
+                last <= gnt;
+        end
+    end
+endmodule
+
+// rv64_soc_or_columns — out[b] is the OR of bit b of each of N W-bit
+// slices of `in`, slice k at in[k*W +: W].
+module rv64_soc_or_columns #(
+    parameter integer N = 2,
+    parameter integer W = 1
+) (
+    input  wire [N*W-1:0] in,
+    output wire [W-1:0]   out
+);
+    genvar b, k;
+    generate
+        for (b = 0; b < W; b = b + 1) begin : bit_or
+            wire [N-1:0] column;
+            for (k = 0; k < N; k = k + 1) begin : of
+                assign column[k] = in[k*W + b];
+            end
+            assign out[b] = |column;
+        end
+    endgenerate
 endmodule

@@ -15,6 +15,13 @@
 //                       1 for 115200 baud and a bit is 16 clocks. The
 //                       16550's real clock is the SoC clock; a board's
 //                       device tree would give that, and its divisor.
+//
+// The H.264 decoder (h264_accel, rtl/rv64_soc.v's rv64_soc_h264) keeps
+// its frames in system RAM: 960 KiB at the parameters the SoC builds it
+// with (six slots of 160 KiB, its REGION register), in the 1 MiB
+// reserved below at the top of RAM, out of the kernel's way (no-map).
+// Its node names that region with memory-region, so a driver finds both
+// through the tree; examples/rv64_soc/sw/h264_bare.c does.
 
 /dts-v1/;
 
@@ -58,6 +65,17 @@
 		reg = <0x0 0x80000000 0x0 0x4000000>;
 	};
 
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		h264_frames: h264-frames@83f00000 {
+			reg = <0x0 0x83f00000 0x0 0x100000>;
+			no-map;
+		};
+	};
+
 	soc {
 		#address-cells = <2>;
 		#size-cells = <2>;
@@ -87,6 +105,14 @@
 			current-speed = <115200>;
 			interrupt-parent = <&plic>;
 			interrupts = <10>;
+		};
+
+		video-codec@10010000 {
+			compatible = "reticle,h264-accel";
+			reg = <0x0 0x10010000 0x0 0x1000>;
+			interrupt-parent = <&plic>;
+			interrupts = <11>;
+			memory-region = <&h264_frames>;
 		};
 	};
 };
