@@ -2268,3 +2268,22 @@ fn baseline_build_decodes_the_recipe() {
         Err(e) => panic!("{e}"),
     }
 }
+
+/// The size ports' check fails when they are wrong: width and height
+/// latched the wrong way round, which a square picture would not show,
+/// so a picture of 4 x 3 macroblocks.
+#[test]
+fn fault_picture_size_ports_swapped() {
+    let design = design(
+        &[(
+            "h264_dec.v",
+            "{pic_w_mbs, pic_h_mbs} <= p_tok[23:0];",
+            "{pic_h_mbs, pic_w_mbs} <= p_tok[23:0];",
+        )],
+        &[],
+    );
+    match check_stream(&design, "intra_64x48_qp38", STEADY) {
+        Ok(_) => panic!("the size ports' check passes with width and height swapped"),
+        Err(e) => println!("with the size ports swapped: {e}"),
+    }
+}
