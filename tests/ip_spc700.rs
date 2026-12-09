@@ -15,6 +15,7 @@
 //! | `the_committed_vectors_catch_each_deliberate_fault` | faults put into the RTL text one at a time; each must fail a committed case of the opcodes named beside it |
 //! | `a_program_runs_from_reset_to_stop` | a program on the **event** simulator, which is four-state: reset, a loop, a call, MUL, STOP |
 //! | `withholding_the_enable_changes_no_cycle` | the same program with `ce` low in three patterns: more clocks, the identical bus trace |
+//! | `a_saved_state_restores_and_the_core_retraces_itself` | the `ss_o`/`ss_i`/`ss_we` save-state port: a save point swept over every cycle of a rich program, each restored and replayed bit for bit |
 //! | `every_singlestep_vector_matches_cycle_for_cycle` (`#[ignore]`) | the whole of <https://github.com/SingleStepTests/spc700>: 256 000 cases |
 //! | `the_singlestep_vectors_catch_each_deliberate_fault` (`#[ignore]`) | the same faults against that suite, printing how many of its cases reach each |
 //!
@@ -287,6 +288,17 @@ struct Core<'d> {
     sp: NetHandle,
     /// C, Z, I, H, B, P, V, N: bit order of the status byte.
     flags: [NetHandle; 8],
+    // Save-state: the packed vector out, the vector in, and its write
+    // strobe.
+    ss_o: NetHandle,
+    ss_i: NetHandle,
+    ss_we: NetHandle,
+    // Three interior flip-flops, read only to prove a save-state run
+    // drives the word carry, the word-zero latch and DIV's extra bit
+    // live, so a snapshot taken mid-flight carries them.
+    dvx: NetHandle,
+    wc: NetHandle,
+    wz: NetHandle,
 }
 
 fn bit(value: bool) -> Logic {
@@ -343,10 +355,17 @@ impl<'d> Core<'d> {
                 name("f_v"),
                 name("f_n"),
             ],
+            ss_o: name("ss_o"),
+            ss_i: name("ss_i"),
+            ss_we: name("ss_we"),
+            dvx: name("dvx"),
+            wc: name("wc"),
+            wz: name("wz"),
             sim,
         };
         core.sim.set(core.ce, bit(true));
         core.sim.set(core.din, word(8, 0));
+        core.sim.set(core.ss_we, bit(false));
         core.sim.set(core.rst_n, bit(false));
         core.sim.step();
         core.sim.set(core.rst_n, bit(true));
@@ -387,6 +406,41 @@ impl<'d> Core<'d> {
             sp: low8(self.get(self.sp)),
             psw,
         }
+    }
+
+    /// The whole functional state of the core, as the `ss_o` port.
+    fn state(&mut self) -> Logic {
+        self.sim.get(self.ss_o)
+    }
+
+    /// Loads a previously captured state, the core paused. One clock with
+    /// `ss_we` high and `ce` low: the restore beats the functional update,
+    /// which is what gives it priority over `ce` in the one clocked block.
+    fn restore(&mut self, snapshot: &Logic) {
+        self.sim.set(self.ss_i, snapshot.clone());
+        self.sim.set(self.ss_we, bit(true));
+        self.sim.set(self.ce, bit(false));
+        self.sim.step();
+        self.sim.set(self.ss_we, bit(false));
+        self.sim.set(self.ce, bit(true));
+    }
+
+    /// One cycle with the bus answered from `ram`: a read takes the byte
+    /// there (open bus if nothing wrote it), a write updates it. `din` is
+    /// consumed only on a read, so a stale value on other cycles is
+    /// harmless and the trace stays deterministic.
+    fn step_mem(&mut self, ram: &mut BTreeMap<u16, u8>) {
+        let addr = u16::try_from(self.get(self.addr)).expect("sixteen bits");
+        let rd = self.get(self.rd) != 0;
+        let we = self.get(self.we) != 0;
+        if we {
+            let byte = u8::try_from(self.get(self.dout)).expect("eight bits");
+            ram.insert(addr, byte);
+        } else if rd {
+            let byte = ram.get(&addr).copied().unwrap_or(OPEN_BUS);
+            self.sim.set(self.din, word(8, u64::from(byte)));
+        }
+        self.sim.step();
     }
 }
 
@@ -1098,5 +1152,142 @@ fn withholding_the_enable_changes_no_cycle() {
             "the bus cycles differ with {pattern:?}"
         );
         assert!(slow.mem == free.mem, "memory differs with {pattern:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The save-state port
+// ---------------------------------------------------------------------------
+
+/// A program chosen so that every saved field is live at some cycle: the
+/// word instructions MOVW/ADDW/SUBW drive the word carry `wc` and the
+/// word-zero latch `wz`; DIV drives `dvx` across its eleven cycles; an
+/// indexed read drives the operand latch `ad` and the scratch `tmp`;
+/// stores exercise the stack pointer and memory; and reset at the front
+/// drives `boot`. It ends in STOP so the run is bounded. Hand-assembled.
+fn rich_program() -> BTreeMap<u16, u8> {
+    let mut mem = BTreeMap::new();
+    let mut at = |org: u16, bytes: &[u8]| {
+        for (i, byte) in bytes.iter().enumerate() {
+            mem.insert(org + u16::try_from(i).expect("short"), *byte);
+        }
+    };
+    at(
+        0x0200,
+        &[
+            0xCD, 0xEF, //       mov  x, #$EF
+            0xBD, //             mov  sp, x
+            0x8F, 0x00, 0x20, // mov  $20, #$00
+            0x8F, 0x01, 0x21, // mov  $21, #$01
+            0xBA, 0x20, //       movw ya, $20     ; a<-$00 y<-$01, wz set
+            0x8F, 0x44, 0x22, // mov  $22, #$44
+            0x8F, 0x02, 0x23, // mov  $23, #$02
+            0x7A, 0x22, //       addw ya, $22     ; wc/wz, a/y, flags
+            0x8F, 0x55, 0x24, // mov  $24, #$55
+            0x8F, 0x03, 0x25, // mov  $25, #$03
+            0x9A, 0x24, //       subw ya, $24     ; wc/wz
+            0x8D, 0xC0, //       mov  y, #$C0
+            0xE8, 0x50, //       mov  a, #$50
+            0xCD, 0x07, //       mov  x, #$07
+            0x9E, //             div  ya, x       ; dvx live, 11 cycles
+            0x8D, 0x06, //       mov  y, #$06
+            0xE8, 0x07, //       mov  a, #$07
+            0xCF, //             mul  ya          ; 9 cycles
+            0xE8, 0xAA, //       mov  a, #$AA
+            0xC4, 0x30, //       mov  $30, a
+            0xCD, 0x02, //       mov  x, #$02
+            0xF4, 0x2E, //       mov  a, $2E+X    ; reads $30: ad, tmp, wait
+            0x30, 0x02, //       bmi  +2          ; N set, taken: X_REL, waits
+            0x00, //             nop
+            0x00, //             nop
+            0xDA, 0x32, //       movw $32, ya     ; store word
+            0xFF, //             stop
+        ],
+    );
+    at(0xFFFE, &[0x00, 0x02]);
+    mem
+}
+
+/// Save the whole core mid-flight, run on, restore the save, and run the
+/// same cycles again: the state `ss_o` must retrace itself exactly. The
+/// save point is swept over *every* cycle of a rich program — reset, the
+/// word instructions, DIV, MUL, an indexed read, a taken branch, stores —
+/// so whatever flip-flop is live at a given cycle is both captured and
+/// restored from that cycle's snapshot, and the continuation is replayed
+/// bit for bit against the ground-truth run.
+///
+/// This checks every bit named in `ss_o`/`ss_i` is both captured and
+/// reloaded, and that the capture and restore lists pack identically: a
+/// dropped or mis-packed bit diverges within a few cycles of the first
+/// snapshot where that bit is live and then consumed — DIV's `dvx`, the
+/// word carry `wc`, the word-zero `wz`, the operand latch `ad`, the
+/// microsequencer's `t`, `ir` and the architectural registers all are.
+/// It would NOT catch a true flip-flop left out of `ss_o` entirely whose
+/// value never reaches another saved register before being overwritten;
+/// the state inventory (every `reg` written in the one clocked block, and
+/// no combinational `reg`) was built to be exhaustive for that reason.
+#[test]
+fn a_saved_state_restores_and_the_core_retraces_itself() {
+    let Some(text) = rtl_text() else { return };
+    let design = design_from(&text);
+
+    // Ground truth: one run from reset, recording the state entering each
+    // cycle and the memory as it stood then, so any cycle can be a save
+    // point with the bus answered identically on replay.
+    const CYCLES: usize = 250;
+    let mut ground = Core::new(&design);
+    let mut ram = rich_program();
+    let mut pre: Vec<Logic> = Vec::with_capacity(CYCLES);
+    let mut rams: Vec<BTreeMap<u16, u8>> = Vec::with_capacity(CYCLES);
+    let (mut saw_dvx, mut saw_wc, mut saw_wz, mut saw_stop, mut saw_boot) =
+        (false, false, false, false, false);
+    for _ in 0..CYCLES {
+        pre.push(ground.state());
+        rams.push(ram.clone());
+        saw_dvx |= ground.get(ground.dvx) != 0;
+        saw_wc |= ground.get(ground.wc) != 0;
+        saw_wz |= ground.get(ground.wz) != 0;
+        saw_stop |= ground.get(ground.stopped) != 0;
+        saw_boot |= ground.get(ground.boot) != 0;
+        ground.step_mem(&mut ram);
+    }
+
+    // The run must have been as rich as the test claims, or a dropped bit
+    // could hide in a field that was never live.
+    assert!(saw_boot, "reset's boot sequence never ran");
+    assert!(
+        saw_dvx,
+        "DIV never drove dvx; the program is not rich enough"
+    );
+    assert!(saw_wc, "no word instruction drove the word carry wc");
+    assert!(saw_wz, "no word instruction drove the word-zero latch wz");
+    assert!(
+        saw_stop,
+        "the program did not reach STOP within {CYCLES} cycles"
+    );
+    assert_ne!(pre[0], pre[CYCLES - 1], "the state never moved");
+
+    // Sweep the save point over every cycle. From each, restore into a
+    // fresh core, replay a window with the bus answered from that cycle's
+    // memory, and require the state to retrace the ground-truth run.
+    const WINDOW: usize = 48;
+    let mut replay = Core::new(&design);
+    for s in 0..CYCLES - 1 {
+        replay.restore(&pre[s]);
+        assert_eq!(
+            replay.state(),
+            pre[s],
+            "cycle {s}: restore did not reproduce the saved state"
+        );
+        let mut ram = rams[s].clone();
+        let window = WINDOW.min(CYCLES - 1 - s);
+        for k in 1..=window {
+            replay.step_mem(&mut ram);
+            assert_eq!(
+                replay.state(),
+                pre[s + k],
+                "cycle {s}: the restored core diverged {k} cycles into replay"
+            );
+        }
     }
 }
