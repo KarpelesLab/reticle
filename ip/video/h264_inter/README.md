@@ -568,6 +568,19 @@ Every prediction is three cycles later than it was, weighted or not: in
 636. In the whole decoder the weights are 342 lookup tables, not 828:
 that README has the two mappings.
 
+**`h264_mvpred`'s neighbours in distributed RAM** (10 December 2026).
+The row above (above-left, the four above, above-right) and the left
+column were ten 38-bit registers a list, loaded by index and read
+through six- and four-way choices in front of the neighbour lookup;
+they are a 16-word distributed RAM a list now, written one a cycle as
+`S_LOAD` and `S_COMMIT` always wrote them, and read at the neighbour's
+entry by the lookup (or by `S_COMMIT`, at entry 4, for the next
+macroblock's above-left). Mapped alone the same way, before and after
+by one build: **2 452 → 1 712 LUT6** without B slices, **4 983 → 3 553**
+with them, 8 (16) `RAM32M` more, mapped depth 6 (9) as before. Every
+mvpred test passes, and fails with a left-column entry written one place
+along or the above-left read from entry 3. Not routed.
+
 ## Builds without some tools
 
 *10 December 2026.* `h264_inter` takes `EN_B` and `EN_WP`, and

@@ -105,6 +105,20 @@ On `MB_END` it derives, for the descriptor:
   constrained_intra_pred_flag not inter (8.3.1.2 step 3, 8.3.3, 8.3.4).
 - **filterLeftMbEdgeFlag, filterTopMbEdgeFlag, filterInternalEdgesFlag**
   (8.7 step 2), with disable_deblocking_filter_idc 1 and 2.
+Since 10 December 2026 two things go past the descriptor: each bS is
+written, a cycle after it is derived, into `h264_deblock`'s own 256 x 3
+memory of them at {macroblock % 8, segment}, and each `I4_MODE` (and
+`I8_MODE`) into `h264_intra`'s 128 x 4 memory of modes at {macroblock %
+8, block}; the stage reading them reads at its own counter. Stage A
+writes macroblock *m* while the readers work at most six behind it, so
+the places never collide. The row above's intra bits are in the line
+buffer with its QPs (one more read, of the next column's entry, for
+mbAddrC), and the neighbour blocks' vectors in an eight-word
+distributed RAM a list. Until then the strengths and the modes were 160
+flip-flops here, the descriptor carried them (ring3 was three
+`RAMB36E1`), and the row's intra bits were 80 flip-flops read through
+two 80-way choices.
+
 - **QPs**: chroma QP from Table 8-15 with chroma_qp_index_offset for Cb and
   second_chroma_qp_index_offset for Cr (8.5.8); and for the filter each
   macroblock's QPY with I_PCM's taken as 0 (8.7.2's qPz), for this
@@ -124,6 +138,33 @@ A level is five stages from the coefficient memory to the transform —
 read, the weight out of its table, LevelScale, the product, the shift —
 where it was two until 3 December 2026 (*Timing*); they are depth and
 not rate, a few cycles a macroblock.
+
+**One multiplier and one shifter for every scaling** (since 10 December
+2026). A DC value to be scaled enters the same pipeline at its weight
+stage, in cycles in which no level does: an Intra_16x16 DC value as the
+Hadamard sends it — `h264_itrans4` holds each Hadamard row four cycles
+and says which of its values is being taken — and a chroma DC value from
+the 2x2 transform, (c00 ± c01) ± (c10 ± c11) with the signs the position
+chooses, a value a cycle. Its result goes into a 32-word distributed RAM
+of DC values (dcY at 0..15, dcC at 16..23) with a bit saying whether it
+is zero, where a level's would go to the transform. The shift is one
+function, of the product's low 22 bits and of amounts worked out a stage
+earlier, for 8-337, 8.5.13.1, 8-322 and 8-326 (the last without the
+rounding term). Until then the Intra_16x16 DC values had four multiplier
+blocks and four shifters of their own, a Hadamard row at a time, into
+256 flip-flops, and the chroma DC values one of each behind both 2x2
+transforms worked out whole: 1 548 lookup tables and five `DSP48E1`
+more. An Intra_16x16 macroblock with DC levels waits twelve cycles
+longer for its DC values: 453 for the worst macroblock of the residual
+test, where it was 441.
+
+**`h264_itrans4`'s column pass works out one output row a cycle** (since
+10 December 2026), the row being sent next, straight from the row
+pass's four registers: output row k of a column is a ± b with a = x0 ±
+x2 and b = x1 ± x3 (one of them halved, 8-340 / 8-341), chosen by k —
+8-342 to 8-345 regrouped, the same values modulo 2^20, on the same
+cycles. It made all sixteen at once on one edge with four whole
+butterflies into 320 more flip-flops before: 397 lookup tables.
 
 **An 8x8-transformed macroblock's luma** is four 8x8 blocks instead:
 8.5.13.1's scaling, LevelScale8x8 = weightScale8x8 × normAdjust8x8 with
@@ -380,7 +421,9 @@ before the block-at-a-time predictor was made a lane at a time, and is
 why the dense I picture's figure matters: it is still 575. (443, 435,
 224 and 368 until 3 December 2026; *Timing* has what each change cost.)
 Since 10 December the deblocker's 487 leaves the residual stage's 450
-the nearest under it, and the prediction stage's 384 and 228.
+the nearest under it, and the prediction stage's 384 and 228. (453 for
+the worst 4x4 macroblock since the DC values share the residual stage's
+multiplier, later that day; still under 487.)
 
 ## Resources
 
@@ -558,6 +601,30 @@ itself late, 11.49 ns: the table read, the choice of normAdjust and
 three adders. Two placements of two netlists: 0.4 ns between the totals
 is not a measurement of anything; the `t_d` row is the one with a
 reason behind it.
+
+**Later the same day** (`ip/video/h264_dec/README.md`, *The third
+round*): the residual stage's scalings on one multiplier and one
+shifter, `h264_itrans4`'s column pass a row a cycle, the deblocker's
+indexA/indexB once a cycle, bS and Intra4x4PredMode written straight
+into memories of `h264_deblock`'s and `h264_intra`'s own, `h264_tokin`'s
+row of intra bits in its line buffer and its neighbour vectors in
+distributed RAM, and `h264_intra`'s left column in place and its words
+above through one choice. Mapped the same way, the commit before the
+round and its last by one build of the flow:
+
+| `h264_recon` | LUT6 | flip-flops | block RAM, `DSP48E1` |
+|---|---|---|---|
+| full, before | 15 216 | 7 445 | 11 + 7, 8 |
+| **full, now** | **11 160** | 5 698 | 8 + 7, 3 |
+| Constrained Baseline, before | 12 754 | 5 811 | 11 + 6, 8 |
+| **Constrained Baseline, now** | **8 931** | 4 251 | 8 + 5, 3 |
+
+with 61 `RAM32M` and 70 `RAM64M` where there were 48 and 64 (ring3 is
+distributed RAM now, 88 bits wide; the DC values, the neighbour
+vectors, the strengths and the modes have memories of their own).
+Cycles: 487 a macroblock in steady state, as before; the residual
+stage's worst macroblock in its test 453 (441: an Intra_16x16 one waits
+twelve cycles more for its DC values). Not routed.
 
 Each module on its own, the same way: `h264_intra` 7 179, `h264_residual`
 5 376 (4 054 before; `h264_itrans8` is 1 196 of it), `h264_tokin` 3 893
@@ -755,7 +822,7 @@ without some tools".
 |---|---|---|
 | the edge filter, both bS < 4 and bS = 4, luma and chroma | 20 000 lines against 8-460 .. 8-489 | **checked** against a model transcribed from the equations |
 | Tables 8-16 and 8-17 | every index and bS | **checked** against the same tables typed again into the test; both were read from one PDF |
-| scaling, transforms, Hadamard, chroma DC, I_PCM | 48 macroblocks of levels drawn inside the bitstream's range limits | **checked** against the model |
+| scaling, transforms, Hadamard, chroma DC, I_PCM | 48 macroblocks of levels drawn inside the bitstream's range limits, and (since 10 December 2026) 192 of chroma DC levels alone at qPc 1 and 2, the only QPs at which 8-326's want of a rounding term shows with flat weights | **checked** against the model. A shared shifter that rounded chroma DC values passed the 48 and fails the 192 |
 | LevelScale8x8 and the 8x8 transform (8.5.13) | `residual_matches_8_5_13_for_8x8_blocks`: 116 coded and 44 empty 8x8 blocks at QPs across the range and at 0, 35, 36 and 51, in the same memory as 4x4-transformed macroblocks | **checked** against 8.5.13 written out in the test, every intermediate value held to the clause's 16-bit constraint. The normAdjust8x8 values in the test and in the HDL were both typed from the model's table, not twice from the Recommendation: a wrong value there would be shared, and it is the real streams that say it is not |
 | every intra mode, availability, constrained intra prediction | whole pictures, three slices, every mode the neighbours allow, all used | **checked** against the model. The planes' shared setup of 10 December 2026 was held to two planted faults, each failing `intra_constructs_pictures_as_8_3_says`: luma's constant part taken as a − 5 (b + c) and Cr's job never started (Cr predicted from Cb's b, c and constant) |
 | Intra_8x8 (8.3.2): the reference sample filter, every mode, every availability | `intra_8x8_constructs_pictures_as_8_3_2_says`: the same pictures with two in three of the I_NxN macroblocks Intra_8x8, each of the nine modes 17 times or more | **checked** against 8.3.2.2 written out in the test. Not reached: p′[-1, -1] with the row above or the column to the left missing, which no mode that may be used then reads |

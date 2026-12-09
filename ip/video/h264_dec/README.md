@@ -658,6 +658,117 @@ build's netlist split), `h264_tokin` (1 900), the parser's CAVLC block
 and bit reader. **Not done**: none of these builds was placed or
 routed. The deblocker's mapped depth is 4 where it was 7, and
 `h264_recon`'s stays 7, which is a reading and not a timing figure.
+(*Later the same day* the indexA/indexB pairs, `h264_residual` and
+`h264_tokin` were taken on, and more besides: *The third round*, below.)
+
+### The third round: the residual stage, the parser, and registers that were memories
+
+*10 December 2026, later still.* `reticle fpga <a stage's files> --top
+<stage> --device xc7a100t-fgg484 --speed-grade 2 --report`, each stage
+alone and the whole decoder without a harness (`h264_parse` with
+`MAX_W_MBS` 80, as `h264_dec` builds it), the commit this round started
+from (`10b19cbc`) and its last, both mapped by one build of the flow
+(`origin/master` at the round's end, which the work was rebased onto).
+LUT6 cells, flip-flops, then block RAM as `RAMB36E1` + `RAMB18E1` and
+`DSP48E1`:
+
+| | Constrained Baseline, before | **now** | full, before | **now** |
+|---|---|---|---|---|
+| `h264_parse` | 7 168, 1 985 (4 + 2) | **5 609**, 1 516 (3 + 1) | 14 005, 3 171 | **12 655**, 2 847 |
+| `h264_mvpred` | 2 452, 1 049 | **1 712**, 667 | 4 983, 2 024 | **3 553**, 1 248 |
+| `h264_dpb` | 2 986, 825 | unchanged | 5 182, 1 438 | unchanged |
+| `h264_inter` | 5 342, 2 500 | unchanged | 7 515, 3 358 | unchanged |
+| `h264_recon` | 12 754, 5 811 (11 + 6, 8 DSP) | **8 931**, 4 251 (8 + 5, 3 DSP) | 15 216, 7 445 (11 + 7, 8 DSP) | **11 160**, 5 698 (8 + 7, 3 DSP) |
+| **`h264_dec`** | 30 910, 12 264 (26 + 8, 9 DSP) | **24 665**, 9 856 (22 + 6, 4 DSP) | 46 679, 17 575 (71 + 11, 11 DSP) | **39 949**, 14 724 (68 + 11, 6 DSP) |
+
+**The Constrained Baseline decoder is 24 665 lookup tables, 39 % of the
+XC7A100T's 63 400, where it was 30 910 (49 %)**: 6 245 fewer, 20 %, and
+2 408 flip-flops, four `RAMB36E1`, two `RAMB18E1` and five `DSP48E1`
+fewer. Some of what left the lookup tables went into distributed RAM:
+the whole decoder has 114 `RAM32M`, 37 `RAM32X1D`, 16 `RAM32X1S`, 118
+`RAM64M` and 4 `RAM64X1D` where it had 95, 34, none, 112 and 2 — 126
+lookup-table sites more of `SLICEM`s, so some 6 100 sites fewer in all.
+The full build gives back 6 730. (The "before" column is within 64 of
+the second round's table, which was another build of the flow.)
+
+Each change, Constrained Baseline, measured on its own against the
+build before it (the table is all of them together):
+
+| change | | cycles |
+|---|---|---|
+| `h264_itrans4`'s column pass a row of outputs a cycle, from the row pass's registers, where four whole butterflies made all sixteen into four more 80-bit registers | `h264_residual` alone 4 053 → 3 656 | none |
+| **every scaling of `h264_residual` on one multiplier and one shifter**: the Intra_16x16 DC values (four multipliers and four shifters of their own) and the chroma DC values (one of each, behind both 2x2 transforms worked out whole) enter the level pipeline at its weight stage; a 32-word distributed RAM of DC values where they were 384 flip-flops; and without scaling matrices no weight table, `scl_on` or `w00` (registers never written, which the flow kept, with a `RAMB18E1`) | `h264_residual` 3 656 → 2 108, 6 → 1 DSP; `h264_recon` 12 754 → 10 850 with the change before | an Intra_16x16 macroblock with DC levels 12 more in the residual stage: its test's worst 453 where it was 441, under the deblocker's 487 |
+| **ue(v) and se(v): one subtraction and one negation** after the leading-zero count chooses the field, for short and long codes alike, where both were worked out for each of sixteen lengths (and again for the long code in `S_LONG3`) | `h264_parse` 7 168 → 6 469 | a long code one cycle less |
+| `EN_POC1` 0: the `SPS_POC1` token states and the offset cycle's sum inside the parameter's test (never entered, but they kept the SPS's type-1 fields) | `h264_parse` 6 469 → 6 270 | none |
+| the CAVLC block's sixteen levels in a distributed RAM, the trailing ones as their three signs, where they were 256 flip-flops behind a sixteen-way choice | `h264_parse` 6 270 → 5 697 | none |
+| `h264_deblock`'s indexA/indexB made once a cycle, for the line two cycles on, where all three kinds of edge had theirs | `h264_recon` 10 850 → 10 746 | none |
+| `h264_tokin`: the row above's intra bits in its line buffer (one more read, for mbAddrC) where they were 80 flip-flops behind two 80-way choices; a 16-bit coefficient mask without the 8x8 transform | `h264_tokin` alone 2 251 → 1 908 | one in stage A, which waits on tokens |
+| `h264_mvpred`'s neighbours (above-left, above, above-right, left) in a distributed RAM a list, where they were ten registers a list behind six- and four-way choices | `h264_mvpred` 2 451 → 1 710 (full 4 982 → 3 552) | none |
+| `h264_tokin`'s neighbour blocks' vectors in a distributed RAM | `h264_tokin` 1 908 → 1 598 | none |
+| the boundary strengths written straight into a memory in `h264_deblock`, at {macroblock % 8, segment}, where they were 96 flip-flops in `h264_tokin` and 96 bits of the descriptor (ring3 three `RAMB36E1` for eight entries) | `h264_recon` 10 093 → 9 916, 11 → 8 `RAMB36E1` | none |
+| the Intra4x4PredModes the same, into `h264_intra` | `h264_recon` 9 916 → 9 703 | none |
+| `h264_intra`'s left column written in place, where it went into `rowr*_n` and was copied at the end; `colb`'s four words written through one shared choice of the word, where every bit chose between the line buffer and the bottom row with logic of its own | `h264_recon` 9 703 → 8 931 (−262 and −510) | none |
+| the parser's macroblock context (TotalCoeffs, modes) written through one choice each, the same way | `h264_parse` 5 697 → 5 609 | none |
+
+**The cycle budget.** Through the whole decoder the two full-dimension
+streams take **559 and 557 cycles a macroblock** (`tall_32x1280`,
+`wide_720x32`; memory answering in 12 cycles, never refusing), where
+they took 558 and 557, against 925. `h264_recon`'s steady state is 487,
+as before, and the stage nearest under the deblocker is the residual's
+453.
+
+**What is checked**, on the last commit after the rebase: every test of
+`tests/ip_h264_recon.rs`, `ip_h264_parse.rs`, `ip_h264_inter.rs`,
+`ip_h264_dpb.rs`, `ip_h264_dec.rs` (55, the full build's end-to-end,
+CABAC, 8x8, weights, scaling, B-slice, refusal and fault tests and the
+Baseline build's five streams) and `ip_h264_accel.rs`; and the Baseline
+corpus, `baseline_build_decodes_every_baseline_stream`: **30 streams,
+166 frames, every one ffmpeg's, `status` 0**, with
+`dec_decodes_every_baseline_stream` (the full build on the same corpus)
+passing. Each change was held to planted faults, one at a time (the
+commit messages name them): every one failed a test. Three of the
+changes reached what no test looked at, and each has a test now:
+
+- whether a chroma DC value is rounded (8-326 says not, and the shared
+  shifter rounds the others) shows only at qPc 1 and 2 with flat
+  weights, and then as one in dcC, once in 64 blocks: a shifter that
+  rounded them passed the residual test's 48 macroblocks. It has 192
+  macroblocks of chroma DC levels alone at those QPs now, and fails at
+  the 24th;
+- a long Exp-Golomb code's value: the corpus that has them was compared
+  by macroblock, which a code's length decides and its value does not,
+  so codeNum + 1 taken as two more passed every parser test.
+  `h264_parse_reads_long_exp_golomb_codes_whole` reads the two 35-bit
+  se(v) codes of the `pcm` corpus;
+- mbAddrC's availability under constrained intra prediction taken as
+  mbAddrB's (a risk of moving the intra bits into the line buffer):
+  two more random pictures did not meet the case; a directed picture,
+  `cip_above_right_picture`, has it.
+
+**Not done**: none of these builds was placed or routed. The mapped
+depth is 10 for the decoder, 7 for `h264_recon` and 10 for `h264_parse`,
+as before, which is a reading and not a timing figure; the residual
+stage's mapped depth alone went from 5 to 7 (the chroma 2x2 sums and
+the Hadamard value's choice in front of the multiplier), within the
+stage's 7.
+
+Tried and not kept: `h264_inter`'s nine per-sample clamps worked out in
+the reference lines' own frame, small adds and compares in place of
+nine 15-bit clamps — 5 342 → 5 319, the flow had already shared most of
+them; reverted. The CAVLC levels' shared-write trick applied to
+`h264_intra`'s other line-buffer loads (`ar`, `colb_cb`, `colb_cr`) —
+one lookup table, since each of those has one source; not kept.
+
+Not tried, largest first: `h264_inter`'s filters four outputs wide
+(the 6-tap and bilinear filters, their clips and the segment's nine
+16-way byte choices are some 2 800 of its 5 342; two outputs a cycle
+would halve most of it and double the interpolation's cycles, which are
+not what an inter macroblock waits on, but no real stream's cycles were
+measured with it); `h264_intra`'s other neighbour registers (`colb`,
+`rowr`, `cg`, read at several indices at once); the parser's token and
+next-state choice (`tok_q` some 460, `st_q` 530) and the bit reader's
+64-to-32 rotator (some 500), both on its timing path; `h264_dpb`'s list
+of seventeen registers.
 
 ## Resources
 

@@ -90,6 +90,19 @@ where it was a block RAM, and the 256 valid bits one.
 `ip/video/h264_dec/README.md`, "Builds without some tools", has the
 figures and the tests.
 
+Later still the same day, three changes that shrink every build
+(`ip/video/h264_dec/README.md`, *The third round*): ue(v) and se(v) are
+one subtraction and one negation after the count chooses the field, for
+the long code too (whose `S_LONG3` is gone: a long code is a cycle
+quicker), where both were worked out for each of the sixteen lengths;
+the CAVLC block's levels are a sixteen-word distributed RAM and three
+signs, where they were 256 flip-flops; and the macroblock context's
+TotalCoeffs and modes are written through one choice each. With
+`EN_POC1` 0 the `SPS_POC1` states are now inside the parameter's test
+too. `h264_parse` alone, `MAX_W_MBS` 80: 7 168 → 5 609 LUT6 in the
+Constrained Baseline build, 14 005 → 12 655 in the full one, mapped
+depth 10 both.
+
 ## What is checked, and against what
 
 | check | test | corpus |
@@ -97,6 +110,7 @@ figures and the tests.
 | the table transcription: every VLC prefix-free, Kraft sums as each table's shape implies, cbp columns permutations of 0..47 | `the_vlc_transcription_is_a_set_of_prefix_codes` | `h264_parse_vlc_tables.txt` |
 | `h264_vlc` decodes every code of that transcription, under five paddings | `h264_vlc_decodes_every_code_of_the_tables` | the same |
 | every macroblock's class and QPY are what ffmpeg's decoder reports, picture for picture, and the token grammar holds | `h264_parse_agrees_with_ffmpeg_on_every_macroblock` | eight streams, below: six CAVLC, two CABAC |
+| the values of Exp-Golomb codes too long for the window (the two-state long path): offset_for_non_ref_pic −100000 and delta_pic_order_cnt[0] 70000, 35-bit se(v) codes, as their tokens carry them. The row above cannot see a wrong value, only a wrong length; added 10 December 2026, when the long path lost its own arithmetic, after codeNum + 1 taken as two more passed every other test | `h264_parse_reads_long_exp_golomb_codes_whole` | `pcm` |
 | the same tokens under random backpressure on both sides | `h264_parse_holds_a_stream_under_backpressure` | the smallest CAVLC corpus and the smallest CABAC one |
 | a slice cut short is one `ERROR` code 6 and costs only its own picture; 40 single-bit corruptions of slice data never stop the parser or lose the last picture's end | `h264_parse_reports_truncation_and_survives_corruption` | `tiny` (CAVLC) and `cabac` |
 | token for token against the software model's dumps | `h264_parse_matches_the_models_token_dumps` | the seventeen committed `h264_tokens_*.txt`: 43 518 tokens, 34 319 of them from eleven CABAC dumps, as the test prints. (*This row said fourteen dumps, 39 628 tokens and ten CABAC dumps: it was written before the two High-profile CAVLC dumps were committed, and before `cqm_p_64x48`'s, whose two pictures carry 448 `SCL` tokens.*) |
