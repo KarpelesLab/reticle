@@ -4606,6 +4606,21 @@ fn write_xc7_bitstream(
                     .or(Some(region));
             }
         }
+        // A clock manager's outputs reach the interconnect across its whole
+        // clock region, not only the region's `HCLK` row, so load every
+        // clock region a manager sits in whole. Grown only to the manager's
+        // site, the box can stop partway up its clock region and leave an
+        // output — a generated clock, or `LOCKED` — with no wire to what
+        // reads it (issue #17). See `region_with_full_clock_regions`.
+        if let Some(region) = options.region
+            && (needs_clock_manager(design, top, device)
+                || needs_role(design, top, device, reticle::fpga::BelRole::Mmcm))
+        {
+            options.region = Some(
+                db.region_with_full_clock_regions(&files, region)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
         // And a design with a block RAM needs a block RAM column, which
         // a pad's neighbourhood may not reach. The tile is five
         // interconnect rows tall and its own grid position is its lowest
@@ -6264,16 +6279,31 @@ fn write_xc7_bitstream(
             .trim_start_matches("xc")
             .trim_end_matches("-1"),
     );
+    // A design that is not fully routed is a failed build, and the
+    // bitstream it would produce configures less than the design asks for:
+    // loaded on a part the device still shows DONE and nothing works, which
+    // looks like a hardware fault (issue #17). So nothing is written to the
+    // user's path unless every signal with a reader is routed. The decode
+    // report below still reads the `frames` held in memory, so a build that
+    // did not route can still be inspected; what it cannot do is leave a
+    // `.bit` or `.bin` behind that something later mistakes for the design.
+    //
+    // A signal nobody reads — a carry chain's per-bit carry outs, mostly —
+    // is not one the router owes a path, so it is not counted against it.
+    let routable = netlist.routable().len();
+    let fully_routed = routed >= routable;
     let bytes = xc7::write_bit_with(&header, &fabric.part, &frames, &bit_options)
         .map_err(|e| e.to_string())?;
-    std::fs::write(path, &bytes).map_err(|e| format!("cannot write `{path}`: {e}"))?;
-    write_xc7_side_files(args, &header, path, &bytes)?;
-    if args.flag("logic-location-file") {
-        let text = db
-            .logic_location_text(&files, &fabric.part, &graph, &netlist, &placement)
-            .map_err(|e| e.to_string())?;
-        let ll = xc7_side_file(path, "ll");
-        std::fs::write(&ll, text).map_err(|e| format!("cannot write `{ll}`: {e}"))?;
+    if fully_routed {
+        std::fs::write(path, &bytes).map_err(|e| format!("cannot write `{path}`: {e}"))?;
+        write_xc7_side_files(args, &header, path, &bytes)?;
+        if args.flag("logic-location-file") {
+            let text = db
+                .logic_location_text(&files, &fabric.part, &graph, &netlist, &placement)
+                .map_err(|e| e.to_string())?;
+            let ll = xc7_side_file(path, "ll");
+            std::fs::write(&ll, text).map_err(|e| format!("cannot write `{ll}`: {e}"))?;
+        }
     }
     laps.lap("configure and write");
 
@@ -6282,12 +6312,21 @@ fn write_xc7_bitstream(
     if packing.carries > 0 {
         note.push_str(&format!("note: {}", packing.to_text()));
     }
-    note.push_str(&format!(
-        "note: wrote {path}, {} byte(s), {} frame(s), {} configuration bit(s) set\n",
-        bytes.len(),
-        fabric.part.layout.frames(),
-        frames.ones()
-    ));
+    if fully_routed {
+        note.push_str(&format!(
+            "note: wrote {path}, {} byte(s), {} frame(s), {} configuration bit(s) set\n",
+            bytes.len(),
+            fabric.part.layout.frames(),
+            frames.ones()
+        ));
+    } else {
+        note.push_str(&format!(
+            "note: did not write {path}: the design is not fully routed, so no .bit or .bin \
+             was emitted ({} frame(s), {} configuration bit(s) would have been set)\n",
+            fabric.part.layout.frames(),
+            frames.ones()
+        ));
+    }
     note.push_str(&format!(
         "note: {} instance(s) placed on real sites, {} held at a package pin, \
          {} pin(s) the fabric gives no wire\n",
@@ -6295,9 +6334,6 @@ fn write_xc7_bitstream(
         placement_report.fixed,
         placement_report.off_fabric
     ));
-    // A signal nobody reads — a carry chain's per-bit carry outs, mostly —
-    // is not one the router owes a path, so it is not counted against it.
-    let routable = netlist.routable().len();
     note.push_str(&format!(
         "note: {routed} of {routable} signal(s) with a reader routed\n"
     ));
@@ -6351,20 +6387,23 @@ fn write_xc7_bitstream(
              configuration nobody can account for\n",
         );
     }
-    // A design that is not fully routed is a failed build. The bitstream is
-    // still written, as it always was, so that `--decode` and this report
-    // have something to read; but nothing should take it for the design,
-    // and four of the language corpus's designs were taken for built
-    // because this was a warning on a build that exited 0.
+    // A design that is not fully routed is a failed build, so no bitstream
+    // was written (see the write above); nothing should take a partial
+    // configuration for the design, and four of the language corpus's
+    // designs were taken for built because this was a warning on a build
+    // that exited 0. Earlier this flow wrote the `.bit` anyway "to be
+    // looked at" — loaded on a part it configured, raised DONE and did
+    // nothing, which read as a hardware fault (issue #17), so now the file
+    // is withheld and `--decode` has the in-memory report instead.
     let unrouted = (routed < routable).then(|| {
         let why = failure.as_deref().map_or_else(String::new, |reason| {
             format!(" (the router gave up: {reason})")
         });
         format!(
             "the design is NOT FULLY ROUTED: {routed} of {routable} signal(s) with a reader \
-             routed{why}. A signal with no path contributes nothing to the bitstream, so \
-             `{path}` configures less than the design asks for: it was written to be looked \
-             at, not loaded. `docs/fpga-xray.md` lists the bel pins and site paths this flow \
+             routed{why}. A signal with no path contributes nothing to the bitstream, which \
+             would configure less than the design asks for, so no bitstream was written to \
+             `{path}`. `docs/fpga-xray.md` lists the bel pins and site paths this flow \
              knows about; a signal that needs one it does not is the usual reason."
         )
     });

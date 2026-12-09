@@ -2433,6 +2433,67 @@ impl XrayDatabase {
         Ok(out)
     }
 
+    /// The same region, grown so that every clock region it overlaps is
+    /// held whole, from one boundary to the next.
+    ///
+    /// A clock manager — an `MMCME2_*` or a `PLLE2_*` — sits in the
+    /// `CMT_TOP` tiles of one clock region, and its outputs reach the
+    /// interconnect across that whole region, not only its `HCLK` centre
+    /// row. A region grown just far enough to hold the manager's site can
+    /// stop partway up its clock region, and then an output that leaves the
+    /// site above the box has no wire to whatever reads it. That is issue
+    /// #17: a `PLLE2_BASE`/`MMCME2_BASE` design built with no `--region`
+    /// put its `MMCME2_ADV` at grid row 147, in the clock region spanning
+    /// rows 105-156, the box ended at row 152, and the manager's `LOCKED`
+    /// had no path to the pad that drove an output from it — the maze found
+    /// the driver and the sink in disconnected components ("the
+    /// architecture has no wire joining them"), on a placement that routes
+    /// with the whole die loaded. Loading the clock region whole fixes it
+    /// the way [`XrayDatabase::region_with_clock_rows`] fixes a clocked
+    /// cell with no `HCLK` row; the difference is that this grows to the
+    /// region's boundaries, not to its centre.
+    ///
+    /// The boundaries are the midpoints between `HCLK` centres, as in that
+    /// method; the top region's upper edge is row 0 and the bottom
+    /// region's lower edge is the die's last row.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`XrayDatabase::tiles`].
+    pub fn region_with_full_clock_regions(
+        &self,
+        files: &dyn FileProvider,
+        region: GridRegion,
+    ) -> Result<GridRegion, XrayError> {
+        let shared_tiles = self.tiles_shared(files)?;
+        let tiles: &[XrayTile] = &shared_tiles;
+        let die_y = tiles
+            .iter()
+            .map(|tile| tile.grid_y)
+            .max()
+            .unwrap_or(region.y1);
+        let rows: BTreeSet<u32> = tiles
+            .iter()
+            .filter(|tile| matches!(tile.tile_type.as_str(), "HCLK_L" | "HCLK_R"))
+            .map(|tile| tile.grid_y)
+            .collect();
+        let rows: Vec<u32> = rows.into_iter().collect();
+        let mut out = region;
+        for (index, row) in rows.iter().enumerate() {
+            let top = index
+                .checked_sub(1)
+                .map_or(0, |before| u32::midpoint(rows[before], *row) + 1);
+            let bottom = rows
+                .get(index + 1)
+                .map_or(die_y, |after| u32::midpoint(*row, *after));
+            if region.y0 <= bottom && region.y1 >= top {
+                out.y0 = out.y0.min(top);
+                out.y1 = out.y1.max(bottom);
+            }
+        }
+        Ok(out)
+    }
+
     /// The tiles of `region` whose way to the interconnect is not all inside
     /// it: a tile is given every interconnect tile (`INT_L`, `INT_R`) its
     /// wires join, directly or through an interface tile
