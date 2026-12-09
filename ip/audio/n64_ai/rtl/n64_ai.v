@@ -47,7 +47,9 @@
 //   8 KiB boundary plays the next one from 0x2000 further on. A buffer
 //   above 8 MiB wraps into the console's memory. A length of zero is
 //   dropped.
-module n64_ai (
+module n64_ai #(
+    parameter SS_ENABLE = 0
+) (
     input  wire        clk,
     input  wire        rst_n,
     // One pulse per period of the video clock.
@@ -72,8 +74,29 @@ module n64_ai (
 
     output wire        aud_valid,
     output wire [15:0] aud_l,
-    output wire [15:0] aud_r
+    output wire [15:0] aud_r,
+
+    // Save-state. `ss_o` is every functional flip-flop of the block — the
+    // six registers, the interrupt flag, the BUSY/FULL state, the playing
+    // and waiting buffers' address/length double-buffer, the sample clock,
+    // the DMA state and the sample FIFO — concatenated in the fixed order
+    // the `ss_o` assign and the restore branch below share; keep the two
+    // identical. To restore, drive `ss_i` with a value read from `ss_o`
+    // and hold `ss_we` high: the block then stands frozen at `ss_i`, and
+    // the last `ss_we` edge leaves every flip-flop at `ss_i`. Width is
+    // `SS_W` (200). There is no memory here — the sample FIFO is two
+    // registers — so the whole state rides `ss_o`. Everything is
+    // parameter-gated: with `SS_ENABLE` zero `ss_we` does nothing, so a
+    // consumer that leaves the port off pays nothing.
+    output wire [199:0] ss_o,
+    input  wire [199:0] ss_i,
+    input  wire         ss_we
 );
+    // `ss_load` is the one gate: set only when SS_ENABLE is nonzero and
+    // `ss_we` is high, it selects the restore branch of the process below.
+    localparam SS_W = 200;
+    wire ss_load = (SS_ENABLE != 0) & ss_we;
+
     reg [23:3] dram;           // AI_DRAM_ADDR
     reg        enable;
     reg [13:0] dacrate;
@@ -113,6 +136,14 @@ module n64_ai (
     // The buffer playing gives its last sample this cycle.
     wire        last_done = (fs == 2'd2) && rd_valid && rd_last && (rem == 16'd1);
 
+    // Every flip-flop, in the order the restore branch loads them. This
+    // assign and that branch are the only two places the order appears;
+    // keep them identical.
+    assign ss_o = {
+        dram, enable, dacrate, bitrate, irq_f, busy, full,
+        cur, rem, nxt_addr, nxt_len, cnt, due, fs,
+        left_q, right_q, valid_q, ack, rdata};
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             dram <= 21'd0; enable <= 1'b0; dacrate <= 14'd0; bitrate <= 4'd0;
@@ -121,6 +152,14 @@ module n64_ai (
             cnt <= 14'd0; due <= 1'b0; fs <= 2'd0;
             left_q <= 16'd0; right_q <= 16'd0; valid_q <= 1'b0;
             ack <= 1'b0; rdata <= 32'd0;
+        end else if (ss_load) begin
+            // ---- a save-state restore ----
+            // Load every flip-flop from `ss_i`, in the order `ss_o` above
+            // concatenates them. While `ss_we` is held the block takes this
+            // branch every clock, so it stands frozen at `ss_i`.
+            {dram, enable, dacrate, bitrate, irq_f, busy, full,
+             cur, rem, nxt_addr, nxt_len, cnt, due, fs,
+             left_q, right_q, valid_q, ack, rdata} <= ss_i;
         end else begin
             ack     <= go;
             valid_q <= 1'b0;

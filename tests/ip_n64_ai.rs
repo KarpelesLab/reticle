@@ -12,6 +12,7 @@
 //! | `one_buffer_waits_while_one_plays` | FULL, a third buffer dropped, the second starting where the first ends with no sample lost or repeated, the interrupt at each start |
 //! | `nothing_plays_until_the_dma_is_enabled` | AI_CONTROL, and a buffer given before it |
 //! | `the_registers_read_as_the_wiki_says` | the write-only registers reading as AI_LENGTH, AI_STATUS's fixed bits, the mirror, a length of zero |
+//! | `a_saved_state_restores_and_the_ai_retraces_itself` | the parameter-gated save-state: a mid-flight state saved, traced, restored and replayed to the same trace (no memory — the whole state rides the vector) |
 //!
 //! **What these would and would not catch.** A sample from the wrong
 //! address, the two channels exchanged, a wrong rate, a buffer lost or
@@ -29,6 +30,7 @@ mod sdram_model;
 use std::sync::OnceLock;
 
 use reticle::ir::Design;
+use reticle::logic::Logic;
 
 use n64_bench::unit::Unit;
 
@@ -36,6 +38,20 @@ fn design() -> &'static Design {
     static DESIGN: OnceLock<Design> = OnceLock::new();
     DESIGN.get_or_init(|| {
         n64_bench::elaborate_top(&n64_bench::package("ip/audio/n64_ai"), "n64_ai", &[])
+    })
+}
+
+/// The same block with its save-state port built (`SS_ENABLE` on). The
+/// parameter costs nothing in simulation, so the functional tests above
+/// leave it off and only the round-trip below turns it on.
+fn design_ss() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| {
+        n64_bench::elaborate_top(
+            &n64_bench::package("ip/audio/n64_ai"),
+            "n64_ai",
+            &[("SS_ENABLE", "1".to_owned())],
+        )
     })
 }
 
@@ -242,4 +258,123 @@ fn the_registers_read_as_the_wiki_says() {
     ai.write_reg(LENGTH, 7);
     assert_eq!(ai.read_reg(STATUS) & FULL, 0);
     ai.check();
+}
+
+// ---------------------------------------------------------------------------
+// Save-state round-trip
+// ---------------------------------------------------------------------------
+
+/// The RDRAM port and the register port held quiescent, so that the clocks
+/// after a save are a function of the block's own state alone and can be
+/// replayed exactly. `vclk_en` stays high, so the sample clock runs on.
+fn freeze(ai: &mut Unit<'_>) {
+    for name in ["cmd_ready", "rd_valid", "rd_data", "rd_last", "reg_req"] {
+        ai.set(name, 0);
+    }
+}
+
+/// A rich mid-flight state saved, the block free-run with its ports
+/// quiescent and `ss_o` traced every clock, the save restored and the same
+/// clocks replayed: the two traces must match. There is no memory here —
+/// the sample FIFO is two registers — so the whole state rides `ss_o` and
+/// is loaded in the held `ss_we`.
+///
+/// Why it is sharp. The block is driven into a live state — a buffer
+/// playing, a second queued (FULL), a sample or two already given, the
+/// sample clock mid-period — so the registers hold values far from reset.
+/// After the restore the whole vector is compared (`ss_o == snapshot`), so
+/// any field restored to the wrong place shows; and then every clock of
+/// the replay against the ground trace, so a field the free-run moves —
+/// the sample-period counter, `due`, the DMA state — that is dropped from
+/// the restore diverges at once. The non-vacuity check is that the save
+/// moved the block off reset and the trace moved it further.
+///
+/// Verified sharp by hand, each reverted: swapping two fields in the
+/// restore concatenation (the whole-vector comparison fails); holding the
+/// counter `cnt` out of the restore (it cannot compile — the
+/// concatenation is width-pinned to `ss_o`'s 200 bits — which is itself
+/// the guard that no field is silently dropped).
+///
+/// What it does not catch: a field the free-run leaves static while the
+/// ports are quiescent — the buffer addresses and the played samples,
+/// which move only when RDRAM answers — is restored and carried but not
+/// told from a drop by the trace alone; the whole-vector comparison is
+/// what covers it. And, being pure simulation, nothing about a part.
+#[test]
+fn a_saved_state_restores_and_the_ai_retraces_itself() {
+    const TRACE: u64 = 60;
+    let mut ai = Unit::new(design_ss(), 12);
+    ai.set("vclk_en", 1);
+    let o = ai.net("ss_o");
+    let i = ai.net("ss_i");
+    let we = ai.net("ss_we");
+
+    // A buffer playing, a second queued, a few samples given: live state.
+    let (a, b) = (0x0001_0000, 0x0030_0100);
+    ai.write_reg(DACRATE, 9);
+    ai.write_reg(CONTROL, 1);
+    ai.write_reg(DRAM_ADDR, a);
+    ai.write_reg(LENGTH, 64);
+    ai.write_reg(STATUS, 0);
+    ai.write_reg(DRAM_ADDR, b);
+    ai.write_reg(LENGTH, 48);
+    // Run until some samples have played, so `cur`, `rem` and the sample
+    // FIFO are off their starting values.
+    let watch = ai.watch("aud_valid", &[]);
+    while ai.log.iter().filter(|e| e.1 == watch).count() < 3 {
+        ai.clock();
+        assert!(ai.cycle < 50_000, "no sample ever played");
+    }
+    ai.run(5);
+
+    // Quiesce the ports and take the snapshot; from here the block's
+    // evolution is its own and replayable.
+    freeze(&mut ai);
+    let save = |ai: &mut Unit<'_>| ai.sim.get(o);
+    let snapshot = save(&mut ai);
+
+    let reset = Unit::new(design_ss(), 12).sim.get(o);
+    assert_ne!(
+        snapshot, reset,
+        "the setup left the block at reset; the round-trip would be vacuous"
+    );
+
+    // Free-run from the save, tracing `ss_o`.
+    let mut ground = Vec::new();
+    for _ in 0..TRACE {
+        ai.sim.step();
+        ground.push(ai.sim.get(o));
+    }
+    assert_ne!(
+        ground.last().expect("a trace"),
+        &snapshot,
+        "the trace did not move the block; the save point is dead"
+    );
+
+    // Restore: hold `ss_we` so the block freezes at `snapshot`, then let
+    // go. One edge is enough — there is no memory to stream — but a few
+    // are taken to stand in for a held restore.
+    ai.sim.set(we, Logic::from_u64(1, 1));
+    ai.sim.set(i, snapshot.clone());
+    for _ in 0..3 {
+        ai.sim.step();
+    }
+    ai.sim.set(we, Logic::from_u64(0, 1));
+    assert_eq!(
+        ai.sim.get(o),
+        snapshot,
+        "restore did not reproduce the saved state"
+    );
+
+    // Replay the same clocks.
+    let mut replay = Vec::new();
+    for _ in 0..TRACE {
+        ai.sim.step();
+        replay.push(ai.sim.get(o));
+    }
+    assert_eq!(ground, replay, "the restored block did not retrace itself");
+    println!(
+        "saved {} scalar bits, traced {TRACE} clocks, restored and retraced them exactly",
+        snapshot.width()
+    );
 }
