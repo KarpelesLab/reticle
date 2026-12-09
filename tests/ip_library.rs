@@ -382,6 +382,16 @@ const VARIANTS: &[Variant] = &[
         top: "rv32i",
         params: &[("REGFILE_BRAM", "1")],
     },
+    // The microcontroller around rv32i_serial, with no firmware image:
+    // a library build has no file to give `$readmemh`, and the RAM costs
+    // the same block RAMs empty or full. An override is taken as written,
+    // quotes and all (`"x"` would be three characters), so the empty
+    // string is spelled empty.
+    Variant {
+        package: "rv32i_serial_mcu",
+        top: "rv32i_serial_mcu",
+        params: &[("MEM_FILE", "")],
+    },
     // rv32imac twice: the smallest build, and every extension with the
     // shift-and-add multiplier. The single-product multiplier is left out
     // on purpose: nothing these rows measure puts a product on a DSP

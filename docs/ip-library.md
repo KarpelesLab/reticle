@@ -43,6 +43,8 @@ ip/
     mos6502/  reticle.ip  rtl/mos6502.v
     rv32i/    reticle.ip  rtl/rv32i.v
     rv32i_serial/  reticle.ip  README.md  rtl/rv32i_serial.v
+    rv32i_serial_mcu/  reticle.ip  README.md  rtl/rv32i_serial_mcu.v
+                       fw/crt0.S  fw/mcu.ld  fw/mcu.h  fw/mcu_rt.c
     vr4300/   reticle.ip  README.md  rtl/vr4300_seg.v  rtl/vr4300_tlb.v
               rtl/vr4300_muldiv.v  rtl/vr4300_fpu.v  rtl/vr4300.v
     rv32imac/ reticle.ip  README.md  rtl/rv32imac_expand.v
@@ -175,6 +177,7 @@ It is distributed as part of the repository instead.
 | `ram_wrapper` | `ram_sdp`, `ram_sp` | portable block RAM wrappers, single and simple dual port, optional output register | — |
 | `rv32i` | `rv32i` | the whole RV32I base integer set, multi-cycle, machine-mode CSRs, traps and interrupts | — |
 | `rv32i_serial` | `rv32i_serial` | the whole RV32I base integer set **a chunk at a time**: `CHUNK` = 1, 2, 4 or 8 bits a clock, the registers (and four CSRs) in one RAM read a chunk at a time, so a 32-bit operation takes 32 / `CHUNK` clocks and the core is a few hundred lookup tables — 356 `LUT4` on an ECP5 at 4 bits without CSRs, 578 with machine-mode Zicsr, every exception and the three interrupts (`CSR = 1`, the default). 10 to 20 clocks an instruction at 4 bits; on `rv32i`'s bus, with `rv32imac`'s RVFI trace; `ip/cpu/rv32i_serial/README.md` | — |
+| `rv32i_serial_mcu` | `rv32i_serial_mcu` | a microcontroller to drop into a design: `rv32i_serial`, one RAM holding program and data loaded by `$readmemh`, GPIO, a transmit-only UART, a timer with a compare interrupt and a registered payload bus to the host design's own registers; C firmware through `tools/rv32_firmware.sh` (clang and ld.lld, no RISC-V GCC); `ip/cpu/rv32i_serial_mcu/README.md` and `examples/rv32_mcu` | `rv32i_serial` |
 | `rv32imac` | `rv32imac`, `rv32imac_expand`, `rv32imac_muldiv` | RV32IMAC_Zicsr_Zifencei in a five-stage pipeline with machine and user modes: forwarding, branch prediction, precise traps, `mtvec` direct and vectored, `mtval`, LR/SC and the AMOs, the whole RV32C set, an iterative divider, a retirement trace on the RISC-V Formal Interface, and every extension a parameter — on `rv32i`'s bus; `ip/cpu/rv32imac/README.md` | — |
 | `rv64imac` | `rv64imac`, `rv64imac_expand`, `rv64imac_muldiv`, `rv64imac_tlb` | RV64IMAC_Zicsr_Zifencei_Zicntr in `rv32imac`'s five-stage pipeline with machine, supervisor and user modes and **Sv39**: `medeleg` / `mideleg` delegation, SRET, the `sstatus` / `sie` / `sip` views, SUM, MXR, TVM, TSR, TW, MPRV, a TLB in front of fetch and of data, a page-table walker on the data port, Svade A/D faults, a `time` input; on `rv32imac`'s handshake widened to 64-bit addresses and data. Checked against riscv-arch-test 2.7.4's shipped `rv64i_m` signatures and directed S-mode and Sv39 programs; nothing boots Linux on it yet; `ip/cpu/rv64imac/README.md` | — |
 | `mos6502` | `mos6502` | the documented MOS 6502: 56 mnemonics, 13 addressing modes, decimal mode, RES / NMI / IRQ / BRK, documented cycle counts, a `halt` that stops reads and not writes, and behind `UNOFFICIAL` the undocumented opcodes of the NMOS part | — |
@@ -3239,6 +3242,10 @@ exactly what this table is for.
 | `rv32i` | `rv32i` | REGFILE_BRAM=1 | LUT6 | 16 x dff, 2176 x lut, 1 x memory 32x32, 2 x memrd, 1 x memwr | 28 |
 | `rv32i` | `rv32i` | REGFILE_BRAM=1 | iCE40 HX1K | 220 x SB_CARRY, 2 x SB_DFFE, 292 x SB_DFFER, 66 x SB_DFFR, 1 x SB_GB, 208 x SB_IO, 2358 x SB_LUT4, 4 x SB_RAM40_4K | 34 |
 | `rv32i` | `rv32i` | REGFILE_BRAM=1 | ECP5 45F | 117 x CCU2C, 1 x DCCA, 4 x DP16KD, 2041 x LUT4, 360 x TRELLIS_FF, 208 x TRELLIS_IO | 33 |
+| `rv32i_serial_mcu` | `rv32i_serial_mcu` | MEM_FILE= | LUT4 | 45 x dff, 876 x lut, 1 x memory 1024x32, 1 x memory 1024x4, 3 x memrd, 2 x memwr | 18 |
+| `rv32i_serial_mcu` | `rv32i_serial_mcu` | MEM_FILE= | LUT6 | 45 x dff, 721 x lut, 1 x memory 1024x32, 1 x memory 1024x4, 3 x memrd, 2 x memwr | 18 |
+| `rv32i_serial_mcu` | `rv32i_serial_mcu` | MEM_FILE= | iCE40 HX1K | 48 x SB_CARRY, 7 x SB_DFF, 214 x SB_DFFE, 71 x SB_DFFER, 41 x SB_DFFES, 46 x SB_DFFR, 1 x SB_GB, 133 x SB_IO, 933 x SB_LUT4, 10 x SB_RAM40_4K | 17 |
+| `rv32i_serial_mcu` | `rv32i_serial_mcu` | MEM_FILE= | ECP5 45F | 31 x CCU2C, 1 x DCCA, 6 x DP16KD, 829 x LUT4, 375 x TRELLIS_FF, 133 x TRELLIS_IO | 16 |
 | `rv32imac` | `rv32imac` | EXT_M=0, EXT_A=0, EXT_C=0, EXT_U=0, BRANCH_PRED=0 | LUT4 | 69 x dff, 3743 x lut, 1 x memory 32x32, 2 x memrd, 1 x memwr | 53 |
 | `rv32imac` | `rv32imac` | EXT_M=0, EXT_A=0, EXT_C=0, EXT_U=0, BRANCH_PRED=0 | LUT6 | 69 x dff, 2904 x lut, 1 x memory 32x32, 2 x memrd, 1 x memwr | 47 |
 | `rv32imac` | `rv32imac` | EXT_M=0, EXT_A=0, EXT_C=0, EXT_U=0, BRANCH_PRED=0 | iCE40 HX1K | 336 x SB_CARRY, 662 x SB_DFFER, 203 x SB_DFFR, 1 x SB_GB, 720 x SB_IO, 3279 x SB_LUT4, 4 x SB_RAM40_4K | 45 |
