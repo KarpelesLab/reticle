@@ -277,7 +277,15 @@ module nes_console #(
         .vid_color (vid_color),
         .vid_frame (vid_frame),
         .dbg_dot   (dbg_dot),
-        .dbg_line  (dbg_line)
+        .dbg_line  (dbg_line),
+        // Save-state not yet brought out of the console: hold it off.
+        .ss_o       (),
+        .ss_i       (919'd0),
+        .ss_we      (1'b0),
+        .ss_oam_addr  (8'd0),
+        .ss_oam_we    (1'b0),
+        .ss_oam_wdata (8'd0),
+        .ss_oam_rdata ()
     );
 
     // -----------------------------------------------------------------
