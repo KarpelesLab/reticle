@@ -831,7 +831,7 @@ fn linux_boots_as_far_as_it_gets() {
     soc.load(0, &firmware);
     let cap = limit("RETICLE_RV64_SOC_CYCLES", 200_000_000);
     let start = Instant::now();
-    let mut next = 10_000_000;
+    let mut next = 2_000_000;
     let mut found = false;
     while soc.cycles < cap {
         if soc.run_until("reticle init: hello", next.min(cap) - soc.cycles) {
@@ -841,7 +841,7 @@ fn linux_boots_as_far_as_it_gets() {
         let pc = soc.pc();
         let rate = soc.rate(start);
         println!("[pc {pc:#x}] {rate}");
-        next += 10_000_000;
+        next += 2_000_000;
     }
     let text = soc.console_text();
     println!("{text}");
