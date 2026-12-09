@@ -39,9 +39,10 @@
 //! `rv32imac`'s bench: no request may change when its answer is put on
 //! the bus in the same cycle, no request may be withdrawn unanswered or
 //! change while it waits, and both addresses are word aligned. The
-//! corpus runs check the `dbg_*` ports against the trace too:
-//! `dbg_retire` with each record that did not trap, `dbg_pc` its pc, and
-//! `dbg_trap` with each that did.
+//! corpus runs check the `dbg_*` ports against the trace too: a
+//! `dbg_retire` pulse for each record that did not trap with `dbg_pc` its
+//! pc, and a `dbg_trap` pulse for each trap with `dbg_pc` its `mepc`, in
+//! order (the core presents the pulse and the record a clock apart).
 //!
 //! The tests skip, saying so, until `ip/cpu/rv32i_serial/` exists.
 //! `RETICLE_RV32I_SERIAL_STANDIN=1` runs them on a stand-in (`rv32imac`
@@ -79,7 +80,7 @@ fn core_trace(
     seed: u64,
     no_csrs: bool,
 ) -> Vec<String> {
-    let mut bench = Bench::new(design, RAM_WORDS, stalls, seed);
+    let mut bench = bench::new_bench(design, RAM_WORDS, stalls, seed);
     bench.check_contract = true;
     bench.check_dbg = true;
     program.load_into(&mut bench);
@@ -216,8 +217,15 @@ fn first_wrong_record(
 /// its clocks per instruction, per clock. A serial core spends tens of
 /// clocks on an instruction, and odds fixed per clock would interrupt it
 /// again before the handler's MRET had let one instruction through.
-fn odds(design: &reticle::ir::Design, program: &Program, per_instruction: f64) -> u64 {
-    let mut bench = Bench::new(design, RAM_WORDS, 0, 1);
+fn odds(
+    design: &reticle::ir::Design,
+    program: &Program,
+    stalls: u64,
+    seed: u64,
+    per_instruction: f64,
+) -> u64 {
+    // Measured under the same wait states as the run it is for.
+    let mut bench = bench::new_bench(design, RAM_WORDS, stalls, seed);
     program.load_into(&mut bench);
     bench.run_quiet(LIMIT);
     let cpi = bench.cycles as f64 / bench.records as f64;
@@ -236,7 +244,7 @@ fn interrupts_at_random_cycles_change_nothing_but_the_handler() {
     let mut jobs = Vec::new();
     for c in 0..chunks.len() {
         for p in 0..interrupted.len() {
-            for run in [(1, 0, 7.0), (2, 2, 10.0), (3, 3, 30.0), (4, 1, 9.0)] {
+            for run in [(1, 0, 7.0), (2, 2, 10.0), (3, 3, 12.0), (4, 1, 9.0)] {
                 jobs.push((c, p, run));
             }
         }
@@ -246,10 +254,11 @@ fn interrupts_at_random_cycles_change_nothing_but_the_handler() {
         let (name, program, trace) = interrupted[p];
         let expected = OutsideHandler::all(trace.lines());
         let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
-        let odds = odds(design, program, per);
-        let mut bench = Bench::new(design, RAM_WORDS, stalls, seed);
+        let odds = odds(design, program, stalls, seed, per);
+        let mut bench = bench::new_bench(design, RAM_WORDS, stalls, seed);
         bench.random_irq = Some(odds);
         bench.check_contract = true;
+        bench.check_dbg = true;
         program.load_into(&mut bench);
         let records = bench.run(LIMIT);
         let mut text = TraceText::default();
@@ -346,10 +355,129 @@ struct Fault {
     replace: &'static str,
 }
 
-/// One-line mutations of `ip/cpu/rv32i_serial/rtl/`, each a mistake the
-/// corpus has to notice. Written against the core once it exists; each
-/// must match its file exactly once.
-const FAULTS: &[Fault] = &[];
+/// One-line mutations of `ip/cpu/rv32i_serial/rtl/rv32i_serial.v`, each
+/// a mistake the corpus has to notice at the default `CHUNK`; each must
+/// match its file exactly once. They aim at what an RV32I core has to
+/// get right whatever its RTL looks like (a carry between chunks, a
+/// comparison's signedness, a decode hole, a byte lane, a WARL bit, a
+/// trap's cause and value, an interrupt's priority and gating), so that
+/// a rewrite for size only needs the texts brought up to date.
+const FAULTS: &[Fault] = &[
+    Fault {
+        name: "SUB adds",
+        file: "rv32i_serial.v",
+        find: "wire sub_op = is_op & ir[30] & (f3 == 3'b000);",
+        replace: "wire sub_op = 1'b0;",
+    },
+    Fault {
+        name: "the ALU's carry is dropped between chunks",
+        file: "rv32i_serial.v",
+        find: "cy_a <= cout_a;",
+        replace: "cy_a <= 1'b0;",
+    },
+    Fault {
+        name: "BLTU and BGEU compare signed",
+        file: "rv32i_serial.v",
+        find: "wire signed_cmp = is_br ? ~f3[1] : ~f3[0];",
+        replace: "wire signed_cmp = is_br ? 1'b1 : ~f3[0];",
+    },
+    Fault {
+        name: "equality looks at the last chunk only",
+        file: "rv32i_serial.v",
+        find: "eq_q <= (first | eq_q) & eq_now;",
+        replace: "eq_q <= eq_now;",
+    },
+    Fault {
+        name: "SRL and SRLI fill with the sign",
+        file: "rv32i_serial.v",
+        find: "sh_right & sh_arith & prev[C-1]",
+        replace: "sh_right & prev[C-1]",
+    },
+    Fault {
+        name: "branch funct3 010 and 011 are legal",
+        file: "rv32i_serial.v",
+        find: "| (is_br & (f3[2:1] != 2'b01))",
+        replace: "| is_br",
+    },
+    Fault {
+        name: "CSRRS and CSRRC with x0 write",
+        file: "rv32i_serial.v",
+        find: "wire csr_wr     = (f3[1:0] == 2'b01) | (rs1 != 5'd0);",
+        replace: "wire csr_wr     = 1'b1;",
+    },
+    Fault {
+        name: "JALR keeps bit 0 of its target",
+        file: "rv32i_serial.v",
+        find: "wire [C-1:0] clr0    = is_jalr & first & ~illegal;",
+        replace: "wire [C-1:0] clr0    = 1'b0;",
+    },
+    Fault {
+        name: "SH writes the other half",
+        file: "rv32i_serial.v",
+        find: "2'b01:   st_be = lo2[1] ? 4'b1100 : 4'b0011;",
+        replace: "2'b01:   st_be = lo2[1] ? 4'b0011 : 4'b1100;",
+    },
+    Fault {
+        name: "LB takes byte 2's sign from byte 3",
+        file: "rv32i_serial.v",
+        find: "(lo2[0] ? dmem_rdata[31] : dmem_rdata[23])",
+        replace: "(lo2[0] ? dmem_rdata[31] : dmem_rdata[31])",
+    },
+    Fault {
+        name: "LBU and LHU sign-extend",
+        file: "rv32i_serial.v",
+        find: "{C{sign_q & ~f3[2] & is_ld}}",
+        replace: "{C{sign_q & is_ld}}",
+    },
+    Fault {
+        name: "a write to x0 lands",
+        file: "rv32i_serial.v",
+        find: "(st_exec  & ((wr_exec & rd_nz) |",
+        replace: "(st_exec  & ((wr_exec) |",
+    },
+    Fault {
+        name: "MRET leaves mstatus.MIE alone",
+        file: "rv32i_serial.v",
+        find: "mie_b  <= mpie_b;",
+        replace: "mie_b  <= mie_b;",
+    },
+    Fault {
+        name: "the timer outranks the software interrupt",
+        file: "rv32i_serial.v",
+        find: "irq_s ? 4'd3 : 4'd7;",
+        replace: "irq_m ? 4'd7 : 4'd3;",
+    },
+    Fault {
+        name: "EBREAK's mtval is not its pc",
+        file: "rv32i_serial.v",
+        find: "(is_ebreak | is_jal | is_br)",
+        replace: "(is_jal | is_br)",
+    },
+    Fault {
+        name: "a misaligned branch traps when not taken",
+        file: "rv32i_serial.v",
+        find: "(is_br & taken_f & ir[8])",
+        replace: "(is_br & ir[8])",
+    },
+    Fault {
+        name: "an interrupt ignores mstatus.MIE",
+        file: "rv32i_serial.v",
+        find: "wire irq_now  = HAS_CSR & mie_b & irq_pend;",
+        replace: "wire irq_now  = HAS_CSR & irq_pend;",
+    },
+    Fault {
+        name: "mepc keeps the low bits a CSR write gives it",
+        file: "rv32i_serial.v",
+        find: "(c_mtvec | c_mepc) & (cnt",
+        replace: "(c_mtvec) & (cnt",
+    },
+    Fault {
+        name: "a write of mcause drops bit 31",
+        file: "rv32i_serial.v",
+        find: "mc_int  <= addr_q[31];",
+        replace: "mc_int  <= 1'b0;",
+    },
+];
 
 /// Faults for the stand-in, `rv32imac`'s own that an RV32I machine-mode
 /// build can show (from `tests/ip_rv32imac.rs`): run instead of
@@ -429,7 +557,7 @@ fn corpus_catches(
         // A broken core may trip the bench's own checks of the bus; that
         // is a catch too, and it must not take the test down with it.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut bench = Bench::new(&design, RAM_WORDS, 2, 7);
+            let mut bench = bench::new_bench(&design, RAM_WORDS, 2, 7);
             bench.check_contract = true;
             if interrupted {
                 bench.random_irq = Some(200);
@@ -561,7 +689,7 @@ fn a_long_random_run_agrees_with_the_model() {
             let hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(|_| {}));
             let halted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut bench = Bench::new(design, RAM_WORDS, 0, seed);
+                let mut bench = bench::new_bench(design, RAM_WORDS, 0, seed);
                 program.load_into(&mut bench);
                 bench.run_quiet(2_000_000);
             }))

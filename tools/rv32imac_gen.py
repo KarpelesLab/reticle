@@ -828,16 +828,21 @@ def write_corpus(directory):
 # That core is smaller than the model's smallest hart, so these programs
 # keep to what both have. Left out, and why:
 #
-#   - the counters (`cycle`, `instret`, `mcycle`, `minstret`), `mvendorid`,
-#     `marchid`, `mimpid`, `mconfigptr`, `mstatush`, `mcountinhibit` and
-#     the `mhpm*` registers: the model's hart has them and `rv32i_serial`
-#     does not, so an access is legal in one and illegal in the other;
+#   - the counters (`cycle`, `instret`, `mcycle`, `minstret`),
+#     `mcountinhibit` and the `mhpm*` registers: the model's hart has them
+#     and `rv32i_serial` does not, so an access is legal in one and
+#     illegal in the other;
 #   - vectored `mtvec`: `rv32i_serial` has the direct mode only, so
 #     `mtvec` is only ever written with a multiple of four;
-#   - FENCE.I and WFI: neither is part of RV32I with Zicsr, and the
-#     serial core has no `sleep` port for the bench to wake it by;
+#   - FENCE.I, which is not part of RV32I with Zicsr;
 #   - a random write of a value outside the model's WARL mask to `mcause`,
 #     whose exception code is WLRL: a hart keeping fewer bits is right too.
+#
+# WFI is in: the serial core has no `sleep` port, so its bench reads the
+# core's own nets to see it waiting (tests/rv32i_serial_bench/mod.rs).
+# (An earlier version left WFI out, `mvendorid`..`mconfigptr` and
+# `mstatush` too, on a reading of the core's CSR list before the core
+# existed; it has all of them.)
 #
 # Everything here is additive: the rv32imac corpus above does not change
 # by a byte, which `tests/ip_rv32imac.rs` checks.
@@ -864,13 +869,13 @@ CORPUS_RV32I = [
 
 WEIGHTS_RV32I = {
     "i_mix": dict(alu=30, mem=16, branch=8, loop=3, jump=6, csr=8, illegal=4, env=2, irq=4,
-                  fence=1, far=2),
+                  wfi=2, fence=1, far=2),
     "i_priv": dict(alu=10, mem=4, branch=2, loop=1, jump=2, csr=20, illegal=8, env=6, irq=12,
-                   fence=1, far=1),
+                   wfi=6, fence=1, far=1),
     "i_flow": dict(alu=14, mem=6, branch=22, loop=8, jump=22, csr=1, illegal=2, env=1, irq=4,
-                   fence=2, far=7),
+                   wfi=1, fence=2, far=7),
     "i_mem": dict(alu=12, mem=40, branch=6, loop=4, jump=3, csr=1, illegal=1, env=1, irq=3,
-                  fence=1, far=1),
+                  wfi=1, fence=1, far=1),
     "i_async": dict(alu=30, mem=18, branch=10, loop=5, jump=10, fence=1, far=3),
     "i_nocsr": dict(alu=30, mem=18, branch=10, loop=5, jump=10, fence=1, far=3),
 }
@@ -880,7 +885,10 @@ class GenRV32I(Gen):
     """`Gen` held to RV32I, machine mode, and the CSRs `rv32i_serial` has."""
 
     # Registers both harts have that a program may write as it likes.
-    CSRS_RW = [MSTATUS, MSTATUS, MSTATUS, MISA, MIE, MIE, MEPC, MTVAL, MIP, MCAUSE]
+    CSRS_RW = [MSTATUS, MSTATUS, MSTATUS, MISA, MIE, MIE, MEPC, MTVAL, MIP, MCAUSE, MCAUSE,
+               MCAUSE, 0x310]
+    # Read only, and zero in both: a write is illegal.
+    CSRS_RO = [0xF11, 0xF12, 0xF13, MHARTID, 0xF15]
     # Registers neither has: every access is an illegal instruction.
     CSRS_ABSENT = [0x302, 0x303, 0x306, 0x180, 0x3A0, 0x3B0, 0x7A0, 0x7B0, 0x100, 0x105,
                    0x141, 0x000, 0xFFF]
@@ -963,7 +971,7 @@ class GenRV32I(Gen):
     def item(self, simple=False):
         w = dict(self.weights)
         if simple or self.depth > 1:
-            for key in ("loop", "irq", "jump", "far"):
+            for key in ("loop", "irq", "wfi", "jump", "far"):
                 w[key] = 0
         names = sorted(n for n in w if w[n])
         pick = self.rng.choices(names, [w[n] for n in names])[0]
@@ -994,7 +1002,7 @@ class GenRV32I(Gen):
         elif r < 0.9:
             addr = rng.choice(self.CSRS_ABSENT)
         else:
-            addr = MHARTID   # read only: a write is illegal
+            addr = rng.choice(self.CSRS_RO)
         name = rng.choice(list(F3_CSR))
         if addr == MCAUSE:
             # Only values the model keeps whole (see the top of this part).
