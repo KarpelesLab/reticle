@@ -45,7 +45,7 @@ package.
 | `RESET_VECTOR` | `0` | where the core fetches from after reset, in M mode, untranslated |
 | `EXT_M` | 1 | MUL, MULH, MULHSU, MULHU, MULW |
 | `DIVIDER` | 1 | with `EXT_M`: the eight divisions. `EXT_M=1, DIVIDER=0` is Zmmul, and `misa` then does not claim M |
-| `MUL_FAST` | 1 | 1: one 65 x 65 product between two registers, three clocks in execute. 0: shift and add, sixty-six |
+| `MUL_FAST` | 1 | 1: a 65 x 65 product as four registered 33 x 33 partial products summed a clock later, four clocks in execute (three before the timing work below). 0: shift and add, sixty-six |
 | `EXT_A` | 1 | LR, SC and the AMOs, `.W` and `.D` |
 | `EXT_C` | 1 | the compressed instructions |
 | `BRANCH_PRED` | 2 | as `rv32imac`: 0 none, 1 static, 2 a table of two-bit counters |
@@ -177,6 +177,10 @@ is MEI, MSI, MTI, SEI, SSI, STI.
   flushes both whatever its operands, and so does any write to `satp`;
   either waits first for a walk under way to end, and then the pipeline
   is refetched, as after FENCE.I.
+  The data TLB is looked up in X, on the address X computes, and the
+  answer travels into M with the instruction, where the permissions are
+  checked; the fetch TLB is looked up in F. (Until the timing work below
+  the data lookup was in M.)
 - **The fetch.** Each half-word in the fetch queue carries a fault bit. A
   fetch walk that ends in a fault queues the half-words it was for, marked,
   and the fetch stops until a redirect. Decode turns an instruction any
@@ -387,7 +391,7 @@ each instruction. The bench provides the model's platform (devices at
 |---|---|---|---|
 | the corpus, each program under the default build with no wait states and with up to three, with one-entry TLBs, no branch prediction and the iterative multiplier, and with static prediction | 15 | 38 788, four times | all agree |
 | the two `async` programs under random interrupts on all four lines, four seeds each, outside the handler against the model's uninterrupted trace | 2 | 1 641 | all agree |
-| `a_long_random_run_agrees_with_the_model` (`#[ignore]`d): fresh programs, every kind and configuration, a third of them with one-entry TLBs | 300 | 2 788 802 | all agree |
+| `a_long_random_run_agrees_with_the_model` (`#[ignore]`d): fresh programs, every kind and configuration, a third of them with one-entry TLBs | 300 | 2 791 783 | all agree (on the last timing commit, `517a79dc`) |
 
 Measured 2026-12-09. The corpus is all Svade, the A/D policy this core
 implements, except `full_vm_hw`, which keeps the model's
@@ -501,10 +505,10 @@ notes list the readings most worth that third opinion.
 
 ## Resources and timing
 
-Built through `reticle fpga` once, on 2026-12-09, behind a four-pin
-harness like `rv32imac`'s (`fpga/rv64imac_harness.v`: inputs out of a
-shift register, outputs into a register XORed down to one pin), so that
-the figures are the core's own logic and its own register-to-register
+Built through `reticle fpga` behind a four-pin harness like
+`rv32imac`'s (`fpga/rv64imac_harness.v`: inputs out of a shift
+register, outputs into a register XORed down to one pin), so that the
+figures are the core's own logic and its own register-to-register
 paths. The harness is in the counts: 198 flip-flops of input shift
 register, 270 of output register, one for `dout`, and an XOR tree.
 
@@ -513,39 +517,55 @@ reticle fpga ip/cpu/rv64imac/fpga/rv64imac_harness.v \
     ip/cpu/rv64imac/rtl/rv64imac_expand.v ip/cpu/rv64imac/rtl/rv64imac_muldiv.v \
     ip/cpu/rv64imac/rtl/rv64imac_tlb.v ip/cpu/rv64imac/rtl/rv64imac.v \
     --top rv64imac_harness --device xc7a100t-fgg484 --speed-grade 2 --timing-driven \
-    --constraints ip/cpu/rv64imac/fpga/harness_fgg484.rcf --bitstream out.bit
+    --constraints ip/cpu/rv64imac/fpga/harness_fgg484.rcf --bitstream out.bit \
+    --timing-endpoints endpoints.txt
 ```
 
-The full build (every default, `MUL_FAST=1`, `TLB_BITS=2`):
+The full build (every default, `MUL_FAST=1`, `TLB_BITS=2`), as the
+package is now, measured 2026-12-10:
 
 | Device | LUTs | Flip-flops | Block RAM | DSP | Carry | Wide muxes | Routed estimate |
 |---|---|---|---|---|---|---|---|
-| XC7A100T-FGG484, grade 2 | 9148 LUT6 in the written netlist; 9649 tables placed, the difference being the 450 buffer and 52 constant tables the carry mapping adds | 3609 (3605 FDCE, 4 FDPE), 469 of them the harness | 2 RAMB36E1 | 16 DSP48E1 | 427 CARRY4 | 233 MUXF7, 68 MUXF8 | **17.32 ns** against the 10 ns asked |
+| XC7A100T-FGG484, grade 2 | 9496 LUT6 in the written netlist; 10 076 tables placed, the difference being the 497 buffer and 84 constant tables the carry mapping adds | 3935 (3929 FDCE, 6 FDPE), 469 of them the harness | 2 RAMB36E1 | 16 DSP48E1 | 486 CARRY4 | 278 MUXF7, 52 MUXF8 | **13.74 ns** against the 10 ns asked |
 
 The cell counts were read from the structural netlist the flow wrote
 (`rv64imac_harness.v` in the output directory); the table count, the
-estimate and the rest from its log. The bitstream's 644 892 set bits all
-decode back through the database, 0 unexplained, and the arcs they select
-are exactly the ones the router chose. **It was not loaded into a part.**
-`rv32imac`'s full build is 3841 LUT6, 1448 flip-flops and 4 DSP48E1 by
-the same flow, so this core is about two and a half times its size: the
-datapath doubled, the 65 x 65 product (four times the DSP blocks of the
-33 x 33 one), two TLBs of four entries, the walker, and the S-mode CSRs.
+estimate and the rest from its log. The bitstream's 675 688 bits all
+decode back through the database, 0 unexplained, and the arcs they
+select are exactly the ones the router chose. **It was not loaded into a
+part.** `rv32imac`'s full build is 3841 LUT6, 1448 flip-flops and 4
+DSP48E1 by the same flow, so this core is about two and a half times its
+size: the datapath doubled, the 65 x 65 product (four times the DSP
+blocks of the 33 x 33 one), two TLBs of four entries, the walker, and the
+S-mode CSRs.
 
-These figures were measured on the commit before `dmem_be` started
-carrying a load's own byte lanes (a multiplexer input changed from a
-constant to `m_be`); that build was not repeated.
+**How the clock came down.** Each row is one build of the same harness,
+the same command, on the commit named; every one of them decoded with 0
+bits unexplained and the arcs exactly the router's.
 
-**17.32 ns is not a clock rate to plan with.** The latest path is the
-one a combinational TLB in the commit stage makes: out of `m_result`
-(the virtual address), through the data TLB's comparators, the physical
-address, the reservation comparison of SC (`sc_ok`), the decision that M
-is done, and from there the redirect into the fetch queue. `rv32imac`'s
-latest path was 11.24 ns. Registering the TLB lookup — translating in X
-or spending a clock in M on a memory access — is the obvious next step
-for the clock and was not done; this round was about the architecture.
-What the routed estimate is, and is not, is as `rv32imac`'s README says:
-a delay model fitted to Vivado's timer, not a measurement.
+| Commit | Routed estimate | Latest path |
+|---|---|---|
+| first measurement (2026-12-09, before `dmem_be` carried a load's own lanes; not repeated) | 17.32 ns | as the next row |
+| `b446af61`, before any timing change | 17.49 ns | out of `m_result` (the virtual address), through the **data TLB's comparators**, the physical address, SC's reservation comparison (`sc_ok`), the decision that M is done, and the redirect into the 63-bit adder that advances the fetch queue's head |
+| `2182b197` + `39237751`: the data TLB looked up in X and registered into M; SC's comparison registered (SC spends one more clock in M); the queue head's next addresses added early | 15.93 ns | the **single-clock 65 x 65 product**, through four cascaded DSP48E1 and a three-term sum. The pipeline's own latest path was 14.66 ns: register file, forwarding, the branch comparison, the redirect, and the queue head's adder, which synthesis had put back by sharing the two early adders behind a multiplexer |
+| `517a79dc`: the product as four 33 x 33 partial products, registered, summed a clock later (a multiply takes one clock more); the two adders written so they are not shared | **13.74 ns** | out of the register file's block RAM, through forwarding, the 64-bit adder / branch comparison in X, the redirect, and into the fetch queue's half-word shift. The multiplier's latest path is now 11.52 ns |
+
+What the TLB move rests on is said where it is made (`rv64imac.v`, at
+`xt_hit`): nothing can change the data TLB between X's lookup and M's
+use, because a data fill happens only while M waits (M then takes the
+leaf the walk filled) and a flush is M's own SFENCE.VMA or `satp` write,
+after which X is refetched. The comparison with the model (layer 3), the
+directed programs and the architecture tests were run on each of these
+commits and agree; `a_long_random_run_agrees_with_the_model` was run on
+the last.
+
+**13.74 ns is not a clock rate to plan with either.** The latest path is
+now the same shape as `rv32imac`'s (11.24 ns): register file, forwarding,
+the adder, the redirect, everything that depends on whether decode
+moves — sixty-four bits wide instead of thirty-two. Breaking it means
+resolving branches a stage later, as `rv32imac`'s README says of its
+own. What the routed estimate is, and is not, is as that README says: a
+delay model fitted to Vivado's timer, not a measurement.
 
 No ECP5 or iCE40 build was made.
 
