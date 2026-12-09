@@ -180,7 +180,10 @@
 //   `rv32imac` does: a record per retired or trapped instruction, M mode,
 //   the registers read and written, the memory access as the bus saw it,
 //   and `mstatus`, `mepc`, `mcause` and `mtval` after it; `rvfi_intr`
-//   marks the first instruction of a handler. The record comes a clock
+//   marks the first instruction of a handler. With CSR = 0 the four CSR
+//   ports are zero on every record, since there are no CSRs: a trap's
+//   record is rvfi_trap, pc_rdata the instruction, pc_wdata TRAP_VECTOR,
+//   nothing written. The record comes a clock
 //   after the instruction ends. It reads whole registers out of the
 //   store, which no block RAM can do, so it is a simulation and formal
 //   feature: an FPGA flow can only put the store in lookup-table RAM.
@@ -1173,10 +1176,15 @@ module rv32i_serial #(
             assign rvfi_mem_wmask = r_wmask;
             assign rvfi_mem_rdata = r_rdata;
             assign rvfi_mem_wdata = r_wdata;
-            assign rvfi_csr_mstatus_wdata = r_mstatus;
-            assign rvfi_csr_mepc_wdata    = {v_mepc[31:2], 2'b00};
-            assign rvfi_csr_mcause_wdata  = r_mcause;
-            assign rvfi_csr_mtval_wdata   = v_mtval;
+            // With CSR = 0 there are no CSRs to report, and every record
+            // gives all four as zero, a trap's included: the trap is the
+            // record's rvfi_trap, pc_rdata and pc_wdata (TRAP_VECTOR).
+            // mstatus would otherwise read 0x1800, MPP's constant, beside
+            // an mepc of zero that dbg_pc contradicts.
+            assign rvfi_csr_mstatus_wdata = {32{HAS_CSR}} & r_mstatus;
+            assign rvfi_csr_mepc_wdata    = {32{HAS_CSR}} & {v_mepc[31:2], 2'b00};
+            assign rvfi_csr_mcause_wdata  = {32{HAS_CSR}} & r_mcause;
+            assign rvfi_csr_mtval_wdata   = {32{HAS_CSR}} & v_mtval;
         end else begin : g_no_rvfi
             assign rvfi_valid     = 1'b0;
             assign rvfi_order     = 64'd0;

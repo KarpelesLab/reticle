@@ -19,6 +19,8 @@
 //! | `traps_csrs_and_interrupts` | ECALL, EBREAK, an illegal word, misaligned loads, stores, JAL, JALR and a taken branch, each with the `mcause`, `mepc` and `mtval` the privileged manual and `tools/rv32imac_model.py` give; the CSRs read and written; an unknown CSR and a write to a read-only one; the three interrupts with their causes and priority; WFI woken by a line; a `dbg_trap` pulse for each trap, with `dbg_pc` its `mepc`, in the first clock of the handler's fetch for an exception and an interrupt alike |
 //! | `without_csrs_every_exception_goes_to_the_trap_vector` | with CSR = 0, an illegal word, every SYSTEM instruction, a misaligned load, store, jump or taken branch each go to `TRAP_VECTOR` having changed nothing, with a `dbg_trap` pulse naming it; what must not trap does not |
 //! | `misaligned_branches_trap_only_when_taken` | each of the six branches to a misaligned target, taken and not, forwards and backwards, with and without CSRs: a trap exactly when taken, with `mcause` 0, `mepc` the branch and `mtval` the target (or to `TRAP_VECTOR`), coming back after the branch, in the clocks the README gives |
+//! | `every_trap_takes_the_clocks_the_readme_gives` | every kind of exception, with and without CSRs, at every width, takes the clocks the README gives from its fetch to the handler's: N + 3 without CSRs for one found at decode and 2N + 3 for one found later, 2N + 4 and 3N + 4 with CSRs |
+//! | `without_csrs_every_trap_record_says_the_same_thing` | with CSR = 0 and RVFI = 1, every kind of trap's record has the one form the README gives: trapped, the instruction and its sources, `TRAP_VECTOR` next, nothing written, the four CSRs zero (as on every record), and the handler's first record marked |
 //! | `garbage_in_the_register_store_changes_nothing` | with the register store filled with ones or random values before reset, x0, the CSR immediates, the specified reset values, the low bits of `mtvec` and `mepc`, a trap and RVFI's x0 are all still right |
 //! | `the_register_store_never_reads_where_it_writes` | the cases that once read the store where it was being written in the same clock no longer do |
 //! | `cycles_per_instruction_class` | the clocks each class of instruction takes, counted between retirements, equal the formula the README gives, at every width |
@@ -151,6 +153,49 @@ struct Nets {
     /// `[rvfi_valid, rvfi_rs1_addr, rvfi_rs1_rdata, rvfi_rs2_addr,
     /// rvfi_rs2_rdata]`, watched only when asked for (`RVFI = 1`).
     rvfi: Option<[NetHandle; 5]>,
+    /// `rvfi_valid` and every field of [`RECORD`], watched only when
+    /// asked for ([`Bench::record_rvfi`]).
+    record: Option<(NetHandle, Vec<NetHandle>)>,
+}
+
+/// The `rvfi_*` fields a record is read from, in the order
+/// [`Bench::records`] holds them; [`field`] finds one by name. Only the
+/// low 32 bits of `rvfi_order` are kept.
+const RECORD: [&str; 24] = [
+    "rvfi_order",
+    "rvfi_insn",
+    "rvfi_trap",
+    "rvfi_halt",
+    "rvfi_intr",
+    "rvfi_mode",
+    "rvfi_ixl",
+    "rvfi_rs1_addr",
+    "rvfi_rs2_addr",
+    "rvfi_rs1_rdata",
+    "rvfi_rs2_rdata",
+    "rvfi_rd_addr",
+    "rvfi_rd_wdata",
+    "rvfi_pc_rdata",
+    "rvfi_pc_wdata",
+    "rvfi_mem_addr",
+    "rvfi_mem_rmask",
+    "rvfi_mem_wmask",
+    "rvfi_mem_rdata",
+    "rvfi_mem_wdata",
+    "rvfi_csr_mstatus_wdata",
+    "rvfi_csr_mepc_wdata",
+    "rvfi_csr_mcause_wdata",
+    "rvfi_csr_mtval_wdata",
+];
+
+/// One field of a record [`Bench::record_rvfi`] took, by its name in
+/// [`RECORD`] without the `rvfi_` prefix.
+fn field(record: &[u32], name: &str) -> u32 {
+    let at = RECORD
+        .iter()
+        .position(|f| f.strip_prefix("rvfi_") == Some(name))
+        .unwrap_or_else(|| panic!("no field {name}"));
+    record[at]
 }
 
 /// What the register store holds before reset.
@@ -196,6 +241,9 @@ struct Bench<'d> {
     trap_spans: Vec<u64>,
     /// Records `RVFI = 1` gave that named x0 as a source.
     rvfi_x0_reads: u64,
+    /// Every RVFI record, as [`RECORD`] lists its fields, once
+    /// [`Bench::record_rvfi`] has been asked for.
+    records: Vec<Vec<u32>>,
 }
 
 /// Long enough after an arm for the program to have reached its WFI.
@@ -284,6 +332,7 @@ impl<'d> Bench<'d> {
             dbg_pc: net("dbg_pc"),
             rf: [net("rf_we"), net("rf_wa"), net("rf_ra"), net("rf_rb")],
             rvfi: None,
+            record: None,
         };
         let mut ram = vec![0; RAM_WORDS];
         ram[..program.len()].copy_from_slice(program);
@@ -309,6 +358,7 @@ impl<'d> Bench<'d> {
             retire_at: 0,
             trap_spans: Vec::new(),
             rvfi_x0_reads: 0,
+            records: Vec::new(),
         };
         for net in [
             bench.n.imem_ready,
@@ -487,6 +537,27 @@ impl<'d> Bench<'d> {
                 }
             }
         }
+        if let Some(valid) = self.n.record.as_ref().map(|(valid, _)| *valid)
+            && self.get(valid) != 0
+        {
+            let fields = self.n.record.as_ref().map(|(_, f)| f.clone());
+            let record = fields.into_iter().flatten().map(|f| self.get(f)).collect();
+            self.records.push(record);
+        }
+    }
+
+    /// Keeps every RVFI record whole, for a core built with `RVFI = 1`.
+    fn record_rvfi(&mut self) {
+        let top = self.sim.top_name().to_owned();
+        let net = |name: &str| {
+            let path = format!("{top}.{name}");
+            self.sim
+                .net(&path)
+                .unwrap_or_else(|| panic!("no net {path}"))
+        };
+        let valid = net("rvfi_valid");
+        let fields = RECORD.iter().map(|name| net(name)).collect();
+        self.n.record = Some((valid, fields));
     }
 
     /// Watches the `rvfi_*` source fields too, for a core built with
@@ -1448,6 +1519,256 @@ fn misaligned_branches_trap_only_when_taken() {
                         );
                     }
                 }
+            }
+        }
+    }
+}
+
+/// When an exception is found, which decides what it costs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Found {
+    /// When the instruction is decoded: an illegal word (with `CSR = 0`
+    /// every SYSTEM word), ECALL, EBREAK, a misaligned JAL.
+    Decoded,
+    /// At the end of `EXEC`: a misaligned load, store or JALR.
+    EndOfExec,
+    /// At `EXEC2`'s prime: a taken branch to a misaligned target.
+    Exec2Prime,
+}
+
+impl Found {
+    /// Clocks from the first of the instruction's fetch to the first of
+    /// the handler's, with memories that answer at once: the README's
+    /// figures ("Clocks an instruction"), for `n` = 32 / `CHUNK`.
+    fn clocks(self, csr: u32, n: u64) -> u64 {
+        match (self, csr) {
+            (Found::Decoded, 0) => n + 3,
+            (Found::Decoded, _) => 2 * n + 4,
+            (_, 0) => 2 * n + 3,
+            _ => 3 * n + 4,
+        }
+    }
+}
+
+/// One instruction of [`every_trap`] that traps.
+struct Trap {
+    /// Its address.
+    at: u32,
+    insn: u32,
+    found: Found,
+    /// The sources its record names, `(register, value)`, or `(0, 0)` for
+    /// none: an instruction whose encoding is legal names the registers
+    /// it reads, trap or not; an illegal word names none.
+    rs1: (u32, u32),
+    rs2: (u32, u32),
+}
+
+/// The base register [`every_trap`]'s loads and stores use (x5).
+const TRAP_BASE: u32 = SCRATCH;
+/// What [`every_trap`] keeps in x6, the data its stores would write.
+const TRAP_DATA: u32 = 0x5A5A_A5A5;
+
+/// A program that takes every kind of exception the core has, each from
+/// the instruction after a plain ADDI and each coming back after itself,
+/// with a handler at `TRAP_VECTOR` that counts them in x29 and goes back
+/// to x30. With `CSR = 1` it sets `mtvec` first, and leaves out the SYSTEM
+/// words that build has (MRET, WFI, the CSR instructions), which do not
+/// trap there.
+fn every_trap(csr: u32) -> (Vec<u32>, Vec<Trap>) {
+    let mut p = Prog::default();
+    if csr == 1 {
+        p.li(5, TRAP_VECTOR).emit(asm::csrrw(0, MTVEC, 5));
+    }
+    p.li(5, TRAP_BASE).li(6, TRAP_DATA).li(29, 0);
+    let mut traps = Vec::new();
+    let mut trap = |p: &mut Prog, insn: u32, found: Found, rs1: (u32, u32), rs2: (u32, u32)| {
+        p.emit(asm::auipc(30, 0)).emit(asm::addi(30, 30, 12));
+        traps.push(Trap {
+            at: p.at(),
+            insn,
+            found,
+            rs1,
+            rs2,
+        });
+        p.emit(insn);
+    };
+    let none = (0, 0);
+    let (x5, x6) = ((5, TRAP_BASE), (6, TRAP_DATA));
+    let mut decoded = vec![asm::illegal(), asm::ecall(), asm::ebreak()];
+    if csr == 0 {
+        decoded.extend([
+            asm::mret(),
+            asm::wfi(),
+            asm::csrrw(7, MSCRATCH, 6),
+            asm::csrrs(7, MISA, 0),
+            asm::csrrwi(7, MSCRATCH, 3),
+            csrrci(7, MSTATUS, 8),
+        ]);
+    }
+    decoded.push(asm::jal(7, 6));
+    for insn in decoded {
+        trap(&mut p, insn, Found::Decoded, none, none);
+    }
+    for insn in [asm::lw(7, 5, 1), asm::lh(7, 5, 3), asm::lhu(7, 5, 1)] {
+        trap(&mut p, insn, Found::EndOfExec, x5, none);
+    }
+    for insn in [asm::sw(6, 5, 2), asm::sh(6, 5, 1)] {
+        trap(&mut p, insn, Found::EndOfExec, x5, x6);
+    }
+    // x9 is its own address; the sum has bit 1 set.
+    let x9 = p.at();
+    p.emit(asm::auipc(9, 0));
+    trap(&mut p, asm::jalr(7, 9, 10), Found::EndOfExec, (9, x9), none);
+    trap(&mut p, asm::beq(5, 5, 6), Found::Exec2Prime, x5, x5);
+    trap(&mut p, asm::bge(6, 6, -2), Found::Exec2Prime, x6, x6);
+    p.halt();
+    let mut program = p.finish();
+    let at = (TRAP_VECTOR / 4) as usize;
+    assert!(program.len() <= at, "the program runs into the handler");
+    program.resize(at, 0);
+    program.extend([asm::addi(29, 29, 1), asm::jalr(0, 30, 0)]);
+    (program, traps)
+}
+
+/// **Every kind of exception takes the clocks the README gives**, with
+/// and without CSRs, at every width: from the first clock of the faulting
+/// instruction's fetch to the first of the handler's, with memories that
+/// answer at once, N + 3 without CSRs for one found at decode (an illegal
+/// word, each SYSTEM word, ECALL, EBREAK, a misaligned JAL) and 2N + 3
+/// for one found later (a misaligned LW, LH, LHU, SW, SH or JALR, or a
+/// taken misaligned branch); 2N + 4 and 3N + 4 with CSRs. With up to
+/// three wait states the same program must still trap at each faulting
+/// instruction and nowhere else.
+///
+/// Would catch: a trap a clock longer or shorter than the README says,
+/// for any kind at any width (`TRAP1` run without CSRs, an `EXEC` that
+/// does not stop at its prime for a decoded trap, a late trap that runs
+/// a pass more), and a trap missing or extra. Planted, `TRAP1` entered
+/// with `CSR = 0` (every figure N + 1 too long) failed it (2026-12-10).
+/// Would not catch: the clocks of an interrupt, which
+/// `traps_csrs_and_interrupts` covers only for where its pulse falls;
+/// clocks under wait states, which are not asserted (each wait state is
+/// a clock more, by the handshake).
+#[test]
+fn every_trap_takes_the_clocks_the_readme_gives() {
+    let Some(text) = source() else { return };
+    let vector = format!("32'h{TRAP_VECTOR:08x}");
+    for csr in [0, 1] {
+        let (program, traps) = every_trap(csr);
+        let pcs: Vec<u32> = traps.iter().map(|t| t.at).collect();
+        for chunk in WIDTHS {
+            let design = design_with(&text, chunk, csr, 0, &[("TRAP_VECTOR", vector.as_str())]);
+            let n = u64::from(32 / chunk);
+            for stalls in [0, 3] {
+                let seed = 0x7C + u64::from(chunk) + 16 * u64::from(csr);
+                let mut bench = Bench::new(&design, &program, stalls, seed);
+                bench.run(100_000 * (1 + stalls));
+                let at = format!("CSR={csr} CHUNK={chunk} stalls={stalls}");
+                assert_eq!(bench.trap_pcs, pcs, "{at}: dbg_pc at each dbg_trap");
+                if stalls != 0 {
+                    continue;
+                }
+                for (i, t) in traps.iter().enumerate() {
+                    let want = t.found.clocks(csr, n);
+                    assert_eq!(
+                        bench.trap_spans[i], want,
+                        "{at}: trap {i}, {:#010x} ({:?}): clocks from its fetch to the \
+                         handler's",
+                        t.insn, t.found
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// **Without CSRs, the RVFI record of every trap follows one rule** (the
+/// README's "Without CSRs"): the trapping instruction's record has
+/// `rvfi_trap` set, `rvfi_intr` clear, `pc_rdata` the instruction and
+/// `insn` its bits, `pc_wdata` `TRAP_VECTOR`, no destination (`rd_addr`
+/// and `rd_wdata` zero: a jump does not link, a load writes nothing), no
+/// memory access (both masks, the address and both data zero), the
+/// sources a legal encoding reads with their values and none for an
+/// illegal word, M mode; the next record is the handler's first
+/// instruction, `rvfi_intr` set, `pc_rdata` `TRAP_VECTOR`, its order one
+/// more. Every record, a trap's or not, reports the four CSRs as zero,
+/// since there are none; and the trap records' `pc_rdata` are exactly
+/// the `dbg_pc` of the `dbg_trap` pulses. At every width, with and
+/// without wait states.
+///
+/// Would catch: a trap record that is missing, extra, or names the wrong
+/// instruction or next pc; a trapped instruction reported as writing a
+/// register or memory; a CSR field reporting state the build does not
+/// have: before 2026-12-10 `rvfi_csr_mstatus_wdata` read 0x1800 (the
+/// constant MPP) beside an `mepc` of zero, and this test failed on that
+/// core. Would not catch: anything about `CSR = 1` records, which
+/// `tests/ip_rv32i_serial.rs` compares with the model field for field.
+#[test]
+fn without_csrs_every_trap_record_says_the_same_thing() {
+    let Some(text) = source() else { return };
+    let vector = format!("32'h{TRAP_VECTOR:08x}");
+    let (program, traps) = every_trap(0);
+    let pcs: Vec<u32> = traps.iter().map(|t| t.at).collect();
+    for chunk in WIDTHS {
+        let design = design_with(&text, chunk, 0, 1, &[("TRAP_VECTOR", vector.as_str())]);
+        for stalls in [0, 3] {
+            let mut bench = Bench::new(&design, &program, stalls, 0xF1 + u64::from(chunk));
+            bench.record_rvfi();
+            bench.run(100_000 * (1 + stalls));
+            let at = format!("CHUNK={chunk} stalls={stalls}");
+            assert_eq!(bench.trap_pcs, pcs, "{at}: dbg_pc at each dbg_trap");
+            let records = &bench.records;
+            for (i, r) in records.iter().enumerate() {
+                assert_eq!(field(r, "order"), i as u32, "{at}: record {i}'s order");
+                for csr in ["mstatus", "mepc", "mcause", "mtval"] {
+                    let got = field(r, &format!("csr_{csr}_wdata"));
+                    assert_eq!(got, 0, "{at}: record {i} reports {csr} as {got:#x}");
+                }
+                assert_eq!(
+                    [field(r, "halt"), field(r, "mode"), field(r, "ixl")],
+                    [0, 3, 1],
+                    "{at}: record {i}: halt, mode, ixl"
+                );
+            }
+            let trapped: Vec<usize> = (0..records.len())
+                .filter(|&i| field(&records[i], "trap") != 0)
+                .collect();
+            let got: Vec<u32> = trapped
+                .iter()
+                .map(|&i| field(&records[i], "pc_rdata"))
+                .collect();
+            assert_eq!(got, pcs, "{at}: the trap records' pc_rdata");
+            for (t, &i) in traps.iter().zip(&trapped) {
+                let r = &records[i];
+                let what = format!("{at}: the record of {:#010x} at {:#x}", t.insn, t.at);
+                let want = [
+                    ("insn", t.insn),
+                    ("intr", 0),
+                    ("pc_wdata", TRAP_VECTOR),
+                    ("rd_addr", 0),
+                    ("rd_wdata", 0),
+                    ("mem_addr", 0),
+                    ("mem_rmask", 0),
+                    ("mem_wmask", 0),
+                    ("mem_rdata", 0),
+                    ("mem_wdata", 0),
+                    ("rs1_addr", t.rs1.0),
+                    ("rs1_rdata", t.rs1.1),
+                    ("rs2_addr", t.rs2.0),
+                    ("rs2_rdata", t.rs2.1),
+                ];
+                for (name, want) in want {
+                    let got = field(r, name);
+                    assert_eq!(got, want, "{what}: {name} is {got:#x}, not {want:#x}");
+                }
+                let next = records
+                    .get(i + 1)
+                    .unwrap_or_else(|| panic!("{what}: no record after it"));
+                assert_eq!(
+                    [field(next, "intr"), field(next, "pc_rdata")],
+                    [1, TRAP_VECTOR],
+                    "{what}: the next record's intr and pc_rdata"
+                );
             }
         }
     }

@@ -228,8 +228,16 @@ branch's fetch to the handler's, 2N + 3 without CSRs (**checked** by
 2026-12-10 it was found at `EXEC`'s last step, in the same clocks). An
 interrupt adds 2N + 2 between the instruction it follows and the
 handler's first fetch. With `CSR = 0` (exceptions only) there is no
-`TRAP1`, and each exception costs N + 1 clocks less (counted from the
-RTL; measured only for the misaligned branch).
+`TRAP1`, and each exception costs N + 1 clocks less: N + 3 from the
+fetch of one found at decode to the handler's (11 at `CHUNK = 4`), and
+2N + 3 for one found later, a misaligned load, store, JALR or taken
+branch (19). **Checked**: `every_trap_takes_the_clocks_the_readme_gives`
+holds every kind — an illegal word, each SYSTEM word, ECALL, EBREAK, a
+misaligned JAL, LW, LH, LHU, SW, SH, JALR and two taken branches — to
+these figures and to the `CSR = 1` ones above, at every width. Until
+2026-12-10 the `CSR = 0` figures were counted from the RTL and, like
+the `CSR = 1` ones, measured only for the misaligned branch; the count
+was right.
 JALR takes two passes with or without CSRs: the first finds whether the
 target is aligned, so that a misaligned one can trap before the link is
 written (until 2026-12-10, `CSR = 0` took one pass and did not check).
@@ -303,6 +311,29 @@ are RV32I instructions whose whole effect is a trap to the execution
 environment, which is what they do here; MRET, WFI and the CSR
 instructions belong to extensions this build does not have, so they are
 illegal.
+
+With `RVFI = 1` a trap here has one record, and it says what happened
+without inventing state the build does not have: `rvfi_trap` set,
+`rvfi_insn` and `rvfi_pc_rdata` the instruction (the same address
+`dbg_pc` gives at the `dbg_trap` pulse), `rvfi_pc_wdata` `TRAP_VECTOR`,
+no destination (`rd_addr` and `rd_wdata` zero), no memory access (both
+masks zero, and the address and data with them), and the sources a
+legal encoding reads with their values — rs1 for a load or JALR, rs1
+and rs2 for a store or branch, none for a JAL or an illegal word, which
+here includes every SYSTEM word: what the `CSR = 1` record of the same
+trap names. The next record, the handler's first
+instruction, has `rvfi_intr` set. **The four `rvfi_csr_*_wdata` ports
+are zero on every record**, a trap's included: there are no CSRs to
+report. A trace checker reads a `CSR = 0` trap from `rvfi_trap`,
+`pc_rdata` and `pc_wdata`, not from `mepc`. (`rv32imac`'s list, which
+these ports follow, has no CSR masks to say "not written" with, so zero
+is the only way to say "not there"; it is also what both cores drive
+when the ports are not built.) **Checked**:
+`without_csrs_every_trap_record_says_the_same_thing`, every kind of trap
+at every width, with and without wait states. Until 2026-12-10
+`rvfi_csr_mstatus_wdata` read 0x1800 here, the constant MPP of a
+`mstatus` this build does not have, beside an `mepc`, `mcause` and
+`mtval` of zero, and the test failed on that core.
 
 **Checked**: `without_csrs_every_exception_goes_to_the_trap_vector` runs
 each case at every width, with and without wait states, and checks
@@ -481,6 +512,8 @@ no address of the register store read in a clock that writes it.
 | `garbage_in_the_register_store_changes_nothing` | the RAM filled with ones and with random values before reset, with and without CSRs, with and without RVFI: x0 on both ports, written and read back; the CSR immediates; the reset values of `mstatus`, `mie`, `mcause`; bits 1:0 of `mtvec` and `mepc` before any write; a trap and its MRET; RVFI reporting x0 as zero |
 | `the_register_store_never_reads_where_it_writes` | the three cases that used to read the RAM where it was being written (above); every other run checks the same thing a clock at a time |
 | `cycles_per_instruction_class` | the table above, at every width, with and without CSRs |
+| `every_trap_takes_the_clocks_the_readme_gives` | every kind of exception (an illegal word, ECALL, EBREAK, every other SYSTEM word without CSRs, misaligned JAL, LW, LH, LHU, SW, SH, JALR, two taken branches), with and without CSRs: the clocks from its fetch to the handler's, as "Clocks an instruction" gives them, at every width |
+| `without_csrs_every_trap_record_says_the_same_thing` | `CSR = 0`, `RVFI = 1`: each of those traps' record has the form "Without CSRs" gives, the next record is marked as the handler's first, and every record reports the four CSRs as zero |
 
 **What these would catch**: a wrong result in any instruction they
 execute, at any width, in place or not; a trap with the wrong cause,
