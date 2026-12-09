@@ -54,7 +54,15 @@ module n64_console #(
     // 1: build the whole-console save-state port (passed to `n64_core`).
     // At the default 0 it is compiled out and the console is byte-for-byte
     // the one without it; `tests/n64_savestate.rs` sets it to 1.
-    parameter SS_ENABLE        = 0
+    parameter SS_ENABLE        = 0,
+    // The cartridge ROM's source, passed to `n64_core`: 0 the SDRAM image
+    // (the default), 1 an SD card. The SD parameters below do nothing at 0.
+    parameter ROM_SOURCE       = 0,
+    parameter [31:0] SD_ROM_BYTES = 32'h0200_0000,
+    parameter SD_CACHE_BITS    = 4,
+    parameter SD_CNT_W         = 24,
+    parameter SD_CLK_HZ        = 62500000,
+    parameter SD_HIGH_SPEED    = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -135,6 +143,17 @@ module n64_console #(
     input  wire [7:0]  pad_x,
     input  wire [7:0]  pad_y,
 
+    // The SD card, when ROM_SOURCE = 1 (passed straight to `n64_core`);
+    // tied off otherwise. `rom_base_lba` is the ROM file's first block on
+    // the card, driven by the board. A board wraps `sd_cmd_o`/`sd_cmd_oe`
+    // into the CMD pad and `sd_dat_i` from the DAT pads; DAT3 pulled up.
+    input  wire [31:0] rom_base_lba,
+    output wire        sd_clk,
+    output wire        sd_cmd_o,
+    output wire        sd_cmd_oe,
+    input  wire        sd_cmd_i,
+    input  wire [3:0]  sd_dat_i,
+
     // Whole-console save-state, built only when SS_ENABLE = 1. These are
     // `n64_core`'s own save ports passed straight through; its header
     // documents the vector layout and the addressed memory stream. Width
@@ -161,9 +180,15 @@ module n64_console #(
         .BOOT_FILE(BOOT_FILE), .EXPANSION(EXPANSION),
         .COUNT_NUM(COUNT_NUM), .COUNT_DEN(COUNT_DEN),
         .VCLK_NUM(VCLK_NUM), .VCLK_DEN(VCLK_DEN), .RSP_STUB(RSP_STUB),
-        .FPU(FPU), .RSP(RSP), .CACHE(CACHE), .RDP(RDP), .SS_ENABLE(SS_ENABLE)
+        .FPU(FPU), .RSP(RSP), .CACHE(CACHE), .RDP(RDP), .SS_ENABLE(SS_ENABLE),
+        .ROM_SOURCE(ROM_SOURCE), .SD_ROM_BYTES(SD_ROM_BYTES),
+        .SD_CACHE_BITS(SD_CACHE_BITS), .SD_CNT_W(SD_CNT_W),
+        .SD_CLK_HZ(SD_CLK_HZ), .SD_HIGH_SPEED(SD_HIGH_SPEED)
     ) core (
         .clk(clk), .rst_n(rst_n), .hold(hold), .pause(pause),
+        .rom_base_lba(rom_base_lba),
+        .sd_clk(sd_clk), .sd_cmd_o(sd_cmd_o), .sd_cmd_oe(sd_cmd_oe),
+        .sd_cmd_i(sd_cmd_i), .sd_dat_i(sd_dat_i),
         .ss_we(ss_we), .ss_i(ss_i), .ss_o(ss_o),
         .ss_mem_sel(ss_mem_sel), .ss_mem_addr(ss_mem_addr),
         .ss_mem_we(ss_mem_we), .ss_mem_wd(ss_mem_wd), .ss_mem_rd(ss_mem_rd),

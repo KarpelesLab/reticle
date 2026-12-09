@@ -104,7 +104,23 @@ module n64_core #(
     // byte-for-byte the one without it, every memory still infers as RAM,
     // and `n64_console` and a board pay nothing. `tests/n64_savestate.rs`
     // sets it to 1.
-    parameter SS_ENABLE        = 0
+    parameter SS_ENABLE        = 0,
+    // The cartridge ROM's source: 0 the ROM image in the SDRAM
+    // (`n64_cart`, the default and what every test here builds), 1 an SD
+    // card (`n64_cart_sd`), which holds a ROM bigger than the SDRAM can
+    // keep beside RDRAM. docs/n64.md, "ROM on an SD card", has the mode.
+    parameter ROM_SOURCE       = 0,
+    // SD-ROM only (ROM_SOURCE = 1). SD_ROM_BYTES is where "nothing
+    // answers" begins, a byte offset from 1000_0000 (32 MiB by default);
+    // SD_CACHE_BITS the extent reader's block cache; SD_CNT_W the host's
+    // block-count width; SD_CLK_HZ and SD_HIGH_SPEED the `sd_host` card
+    // clock. They do nothing at ROM_SOURCE = 0 — the SD half is not built
+    // — so the default core is unchanged.
+    parameter [31:0] SD_ROM_BYTES = 32'h0200_0000,
+    parameter SD_CACHE_BITS    = 4,
+    parameter SD_CNT_W         = 24,
+    parameter SD_CLK_HZ        = 62500000,
+    parameter SD_HIGH_SPEED    = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -184,6 +200,20 @@ module n64_core #(
     input  wire [15:0] pad_buttons,
     input  wire [7:0]  pad_x,
     input  wire [7:0]  pad_y,
+
+    // The SD card the ROM is streamed from, when ROM_SOURCE = 1; held in
+    // reset and tied off otherwise, so the default build never drives it.
+    // `rom_base_lba` is the ROM file's first 512-byte block on the card,
+    // which the board works out and drives in (no file system is parsed
+    // here). A board turns `sd_cmd_o`/`sd_cmd_oe` into the bidirectional
+    // CMD pad and `sd_dat_i` from the four DAT pads; DAT3 must be pulled
+    // up, or a card enters SPI mode (`sd_host`).
+    input  wire [31:0] rom_base_lba,
+    output wire        sd_clk,
+    output wire        sd_cmd_o,
+    output wire        sd_cmd_oe,
+    input  wire        sd_cmd_i,
+    input  wire [3:0]  sd_dat_i,
 
     // -----------------------------------------------------------------
     // Whole-console save-state (built only when SS_ENABLE = 1)
@@ -898,15 +928,75 @@ module n64_core #(
     wire [23:0] k_cmd_addr;
     wire [15:0] k_rd_data;
 
-    n64_cart cart (
-        .clk(clk), .rst_n(core_rst_n),
-        .cart_req(cart_req), .cart_we(cart_we), .cart_addr(cart_addr),
-        .cart_wdata(cart_wdata), .cart_ready(cart_ready), .cart_none(cart_none),
-        .cart_rdata(cart_rdata),
-        .s_cmd_valid(k_cmd_valid), .s_cmd_ready(k_cmd_ready),
-        .s_cmd_addr(k_cmd_addr), .s_rd_valid(k_rd_valid), .s_rd_data(k_rd_data),
-        .text_valid(text_valid), .text_data(text_data), .text_ready(text_ready)
-    );
+    // The cartridge, chosen by ROM_SOURCE. At the default 0 it is
+    // `n64_cart` on SDRAM client port 1, exactly as before, and the SD
+    // pins are tied off; at 1 it is `n64_cart_sd` with an `sd_host`, the
+    // SDRAM ROM port left idle. `n64_cart_sd` and `sd_host` are only named
+    // in the branch ROM_SOURCE selects, so the default build needs neither
+    // file.
+    generate
+    if (ROM_SOURCE == 0) begin : g_rom_sdram
+        n64_cart cart (
+            .clk(clk), .rst_n(core_rst_n),
+            .cart_req(cart_req), .cart_we(cart_we), .cart_addr(cart_addr),
+            .cart_wdata(cart_wdata), .cart_ready(cart_ready),
+            .cart_none(cart_none), .cart_rdata(cart_rdata),
+            .s_cmd_valid(k_cmd_valid), .s_cmd_ready(k_cmd_ready),
+            .s_cmd_addr(k_cmd_addr), .s_rd_valid(k_rd_valid),
+            .s_rd_data(k_rd_data),
+            .text_valid(text_valid), .text_data(text_data),
+            .text_ready(text_ready)
+        );
+        assign sd_clk    = 1'b0;
+        assign sd_cmd_o  = 1'b1;
+        assign sd_cmd_oe = 1'b0;
+    end else begin : g_rom_sd
+        // The SDRAM's ROM client port is unused: its command never fires.
+        assign k_cmd_valid = 1'b0;
+        assign k_cmd_addr  = 24'd0;
+
+        // Between `n64_cart_sd`'s extent reader and `sd_host`.
+        wire                hc_valid, hc_ready, hh_ready, hh_valid;
+        wire                hh_done, hh_failed;
+        wire [31:0]         hc_lba;
+        wire [SD_CNT_W-1:0] hc_count;
+        wire [7:0]          hh_data;
+        wire [3:0]          hh_err;
+
+        n64_cart_sd #(
+            .ROM_BYTES(SD_ROM_BYTES), .CNT_W(SD_CNT_W),
+            .CACHE_BITS(SD_CACHE_BITS)
+        ) cart (
+            .clk(clk), .rst_n(core_rst_n),
+            .rom_base_lba(rom_base_lba),
+            .cart_req(cart_req), .cart_we(cart_we), .cart_addr(cart_addr),
+            .cart_wdata(cart_wdata), .cart_ready(cart_ready),
+            .cart_none(cart_none), .cart_rdata(cart_rdata),
+            .h_cmd_valid(hc_valid), .h_cmd_ready(hc_ready),
+            .h_cmd_lba(hc_lba), .h_cmd_count(hc_count),
+            .h_data(hh_data), .h_valid(hh_valid), .h_ready(hh_ready),
+            .h_done(hh_done), .h_err_code(hh_err), .h_failed(hh_failed),
+            .text_valid(text_valid), .text_data(text_data),
+            .text_ready(text_ready)
+        );
+
+        // The card keeps its identification across a `hold` or a core
+        // reset, so it is on `rst_n`, not `core_rst_n`.
+        sd_host #(
+            .CLK_HZ(SD_CLK_HZ), .HIGH_SPEED(SD_HIGH_SPEED), .CNT_W(SD_CNT_W)
+        ) sdhost (
+            .clk(clk), .rst_n(rst_n), .restart(1'b0),
+            .ready(), .failed(hh_failed), .card_hc(), .card_hs(),
+            .cmd_valid(hc_valid), .cmd_ready(hc_ready),
+            .cmd_lba(hc_lba), .cmd_count(hc_count),
+            .rd_data(hh_data), .rd_valid(hh_valid), .rd_last(),
+            .rd_ready(hh_ready),
+            .done(hh_done), .err_code(hh_err), .err_cmd(), .err_resp(),
+            .sd_clk(sd_clk), .sd_cmd_o(sd_cmd_o), .sd_cmd_oe(sd_cmd_oe),
+            .sd_cmd_i(sd_cmd_i), .sd_dat_i(sd_dat_i)
+        );
+    end
+    endgenerate
 
     // ------------------------------------------------------------------
     // The boot stub
