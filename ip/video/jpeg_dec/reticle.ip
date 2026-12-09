@@ -1,0 +1,55 @@
+# jpeg_dec -- a baseline JPEG decoder: JPEG images (or a Motion JPEG run
+# of them) in as bytes, each picture written into sdram_burst's tiled
+# frame layout, and offered to a display in order, with the same memory
+# and display ports as h264_dec.
+#
+# ITU-T T.81 sequential DCT, Huffman coded, eight bits a sample: one
+# component, or three at 4:4:4, 4:2:2 or 4:2:0 in one interleaved scan,
+# with DQT, DHT, DRI and RST markers and byte stuffing. Progressive,
+# lossless, hierarchical, arithmetic and 12-bit frames are refused with
+# a sticky status bit and never shown. README.md says what is checked.
+name jpeg_dec
+version 0.1.0
+license MIT
+description "Baseline JPEG decoder: T.81 sequential DCT with Huffman coding, 8-bit, greyscale or 4:4:4 / 4:2:2 / 4:2:0, restart markers, Motion JPEG frame by frame; pictures into the tiled SDRAM frame layout with h264_dec's display ports; what it does not decode is refused with a status bit"
+
+top jpeg_dec
+target xc7
+
+depends dct8_common ^0.1.0
+depends sdram_burst ^1.0.0
+
+source rtl/jpeg_dec.v
+
+param TW int 40 1..64
+param TH int 23 1..64
+param NSLOT int 4 2..16
+
+port clk in
+port rst_n in
+port in_byte in 8
+port in_valid in
+port in_last in
+port in_ready out
+port cmd_valid out 2
+port cmd_ready in 2
+port cmd_we out 2
+port cmd_addr out 48
+port cmd_len out 8
+port wr_valid out 2
+port wr_ready in 2
+port wr_data out 32
+port wr_be out 4
+port rd_valid in 2
+port rd_data in 32
+port rd_last in 2
+port disp_valid out
+port disp_ready in
+port disp_frame out 4
+port disp_poc out 32
+port disp_w out 12
+port disp_h out 12
+port disp_fmt out 2
+port rel_valid in
+port rel_frame in 4
+port status out 8
