@@ -27,6 +27,7 @@
 //! |------|----------------|
 //! | `model_is_within_tolerance_of_ffmpeg` | the model against ffmpeg on every stream, and the drift between `idct8` and the real IDCT; no simulation |
 //! | `mpeg2_dec_decodes_the_corpus` | the RTL on every stream that decodes, all three comparisons, display order, ports and display stalling |
+//! | `mpeg2_dec_cycles_a_macroblock` | prints the rate, counted in cycles |
 //! | `mpeg2_dec_refuses_what_it_does_not_decode` | field prediction, MPEG-1, 4:2:2, a field picture (a stream's picture_structure rewritten): the status bit each raises, nothing of it shown |
 //! | `ffmpeg_decodes_the_corpus_as_committed` | the committed decodes are what the ffmpeg here writes (skips without ffmpeg) |
 //! | `fault_*` | that the comparisons fail when the RTL is wrong |
@@ -1149,6 +1150,22 @@ fn mpeg2_dec_decodes_the_corpus() {
     let results = jobs::map(&DECODES, |name| check(d, name, STALLING).map(|_| ()));
     for r in results {
         r.unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+/// Cycles a macroblock with nothing held back and a read latency of 12:
+/// printed, not asserted (a count of cycles, never a time).
+#[test]
+fn mpeg2_dec_cycles_a_macroblock() {
+    let d = mpeg2_design(&[]);
+    for name in ["ip_64x48", "ipb_64x48", "pan_64x48"] {
+        let got = check(d, name, Drive { stall: 0, ..STEADY }).unwrap_or_else(|e| panic!("{e}"));
+        let mbs = got.shown.len() as u64 * 12;
+        println!(
+            "{name}: {mbs} macroblocks, the last picture offered at cycle {}: {} cycles a macroblock",
+            got.cycles,
+            got.cycles / mbs
+        );
     }
 }
 

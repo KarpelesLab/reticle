@@ -1,0 +1,223 @@
+# `mpeg2_dec`
+
+An MPEG-2 video decoder: an H.262 elementary stream in as bytes, each
+picture written into `sdram_burst`'s tiled frame layout through one
+client port while the references are read through another, and the
+pictures offered to a display in display order. Its ports are
+[`h264_dec`](../h264_dec/README.md)'s and
+[`jpeg_dec`](../jpeg_dec/README.md)'s: anything written to drive one
+drives the others.
+
+| module | what it is |
+|---|---|
+| `mpeg2_dec` | headers, slices and macroblocks, motion vectors, the block loop, reconstruction, reference slots and display order |
+| `mpeg2_mc` | frame motion compensation for a macroblock: the reference read through port 1, half-sample interpolation, the prediction buffer and the bidirectional average |
+| `mpeg2_vlc` | every variable length code table of Annex B the decoder reads, decoded at once from a 16-bit window |
+| from [`dct8_common`](../dct8_common/README.md) | `bitwin`, `coef_iq` (and `scan8`), `idct8`, `row_add`, `blk_wr` |
+
+Written from ITU-T H.262 (02/2000), with the 02/2012 prepublished text and
+oxideav's `h262-errata-and-clarifications.md` beside it (its two entries
+concern 4:2:2 profile signalling and the 4:4:4 coded block pattern, both
+outside what this decodes). Clause numbers are the 02/2000 edition's. No
+other decoder's source was read; ffmpeg is the black box that made the
+streams and whose decodes the pictures are compared with.
+
+**Nothing here has been on a board.** What is proved is what
+`tests/ip_mpeg2_dec.rs` checks in simulation and what the FPGA flow
+reports; *What is checked* says which.
+
+## What it decodes
+
+Main Profile, frame pictures, 4:2:0, as far as Main Level's sizes need
+and `TW`, `TH` allow:
+
+- sequence header with both quantiser matrices loaded or defaulted
+  (6.3.11), sequence extension (sizes, progressive_sequence,
+  chroma_format), GOP header, picture header, picture coding extension,
+  quant matrix extension (the chroma matrices read and dropped: 4:2:0
+  uses two); other extensions and user data skipped to the next start
+  code;
+- slices with their extension bits, macroblock_escape and address
+  increments, **skipped macroblocks** in P and B pictures (7.6.6);
+- macroblock types of I, P and B pictures; quantiser_scale_code in slices
+  and macroblocks, **both quantiser scale types** (Table 7-6);
+- **intra and non-intra inverse quantisation** (7.4) with every intra DC
+  precision, both scans, both intra VLC tables (B.14, B.15) with B.14's
+  first-coefficient rule and escapes, and **mismatch control** (7.4.4);
+- **frame DCT and field DCT** (dct_type when frame_pred_frame_dct is 0;
+  a field-DCT block's rows go to alternate lines, 6.1.3);
+- motion vectors (7.6.3.1) with every f_code, the predictors reset and
+  carried as Tables 7-9 and 7.6.3.4 say, **concealment motion vectors**
+  read and kept in the predictors (not tested: ffmpeg does not write
+  them);
+- **frame-based motion compensation** (Table 7-14's frame rows) at half
+  sample accuracy: forward, backward, and bidirectional averaged
+  (7.6.4, 7.6.7.1), chroma vectors halved toward zero (7.6.3.7);
+- **display order**: a B picture is offered when it is decoded; an I or P
+  picture when the next I or P picture begins, or at sequence_end_code,
+  or when the stream runs out after the byte marked `in_last`.
+
+## What it refuses
+
+Each with a sticky bit of `status`, the picture abandoned and not shown:
+
+| bit | refused |
+|---|---|
+| 0 | what this decoder does not take: no sequence extension (MPEG-1), a chroma format other than 4:2:0, a scalable extension, **a field picture** (picture_structure other than frame), a D picture or a reserved type |
+| 1 | **field-based or dual-prime prediction** in a frame picture (frame_motion_type other than frame-based) |
+| 2 | a picture larger than the frame layout (`2 TW` x `2 TH` macroblocks) |
+| 3 | corrupt data: a code no table has, a run past the 64th coefficient, a macroblock outside the picture, a skipped macroblock in an I picture, a zero quantiser_scale_code |
+| 4 | a P or B picture whose references are not there |
+
+A refused I or P picture takes the references with it, so the P and B
+pictures after it are refused (bit 4) until the next I picture. Field
+pictures and field prediction are what an interlaced broadcast stream
+uses; ffmpeg writes them with `+ilme` (field prediction; field pictures
+it does not write at all). They are the first thing to add (*Not done*).
+
+## For a display, or a GPU
+
+As `jpeg_dec`'s README says, word for word where it applies:
+`disp_valid` means the picture in slot `disp_frame` is completely
+written — every row of it accepted by port 0 — and is the next to show;
+`disp_w` and `disp_h` are horizontal_size and vertical_size (the slot
+holds whole macroblocks); `disp_fmt` is 1, 4:2:0; `disp_poc` counts the
+pictures offered. A consumer finds each sample by `frame_addr`'s
+formula. The display takes a slot with `disp_ready` and gives it back
+on `rel_valid`; a slot it holds is never written, nor is a reference.
+
+**Slots**: two references, one to decode into, one for the display:
+`NSLOT` at least 4, default 5 (one more lets a B picture be decoded while
+one is offered and one is held). A display that holds `disp_ready` low
+stalls the decoder at the next picture that must be offered; one that
+never gives a slot back stops it. Both are back-pressure.
+
+**Ordering of the two ports**: as in `h264_dec`, nothing orders them in
+the controller; a picture's macroblocks read references only after the
+picture before is whole in memory, because the decoder starts a picture
+only once every row of the last one has been accepted.
+
+| parameter | |
+|---|---|
+| `TW`, `TH` | `frame_addr`'s luma tiles across and down; 23 x 18 holds 720 x 576 |
+| `NSLOT` | frame slots, 4 to 16 |
+
+## How
+
+`bitwin` takes the bytes as they come; a state machine walks the syntax
+of 6.2 with the window, and **what each state consumes is a Mealy output
+of that state**, so the next state reads the bits after it (the lesson
+`jpeg_dec`'s first version taught). `mpeg2_vlc` decodes every table from
+the window at once; the state uses the one it needs.
+
+A macroblock's header and vectors are parsed; the parser hands the
+reconstruction a descriptor (place, intra, coded blocks, dct_type,
+directions, vectors, slots) once the macroblock before is written, then
+parses the coded blocks into `coef_iq` and `idct8` while `mpeg2_mc`
+fetches the prediction: an issuer sends every burst of the three planes
+(a row is one burst, or two where it crosses a tile), and a receiver,
+walking the same rows, interpolates each row the cycle its last word
+arrives. A bidirectional macroblock is fetched twice, the second
+averaged into the first. Then block by block, row by row, the prediction
+plus the transform's row (or zero, for a block not coded) is limited and
+written by `blk_wr`.
+
+**The Annex B tables were transcribed by a script**, run once over the
+text of the 02/2000 edition, not typed: it checked each table prefix-free
+with the number of codes Annex B lists, and that B.14 and B.15 hold the
+same (run, level) pairs. The same transcription is in the test's model
+(`tests/mpeg2_vlc/mod.rs`), so a transcription error would be shared;
+the comparison with ffmpeg is what stands outside it.
+
+## What is checked
+
+Whole pictures, sample by sample, read out of the memory model through
+the frame layout at the moment each is offered, in the order offered.
+The memory refuses a read of a word nothing wrote — a reference read
+from the wrong slot, or before it was written — and every port and the
+display stall three cycles in ten.
+
+**Three references, and which is which.** H.262 fixes everything but the
+IDCT's arithmetic, and predicts from earlier pictures, so an IDCT's
+rounding carries into the pictures predicted from it:
+
+1. **bit for bit** against a decoder written in the test from H.262 with
+   `idct8`'s bit-exact model as its IDCT;
+2. against the same decoder with the real-number IDCT of Annex A:
+   **within 2 on every picture** of every stream, the drift along a GOP
+   that mismatch control bounds;
+3. **within 3** (`FFMPEG_TOLERANCE`) and at least 50 dB (`FFMPEG_PSNR`)
+   against ffmpeg's decode, committed (`testdata/ip/mpeg2/*.yuv`).
+   **Measured: at most 2, and 59.7 dB at worst**, on every stream.
+
+| claim | test | checked or quoted |
+|---|---|---|
+| the model is within 2 of ffmpeg on all eight streams (59.7 dB at worst) and within 2 of itself with the real IDCT | `model_is_within_tolerance_of_ffmpeg` | **checked** |
+| the RTL decodes all eight bit for bit with the model, in display order, under stalls: I/P with a short GOP; B pictures two between anchors in an open GOP; the intra VLC table with the alternate scan at a fine quantiser; the non-linear scale with ten-bit DC at a coarse one; field DCT on interlaced content; long vectors from a panning window (larger f_codes); a size of whole macroblocks plus a part (40x24); downloaded matrices — 59 pictures, 552 macroblocks | `mpeg2_dec_decodes_the_corpus` | **checked** |
+| field prediction (bit 1, and bit 4 for the P pictures after), MPEG-1, 4:2:2 and field pictures (bit 0) refused, nothing of them shown that the model does not show | `mpeg2_dec_refuses_what_it_does_not_decode` | **checked**; the field-picture stream is ffmpeg's with picture_structure rewritten, since ffmpeg writes none |
+| the committed `.yuv` files are what the ffmpeg here decodes | `ffmpeg_decodes_the_corpus_as_committed` (skips without ffmpeg) | **checked**: identical with ffmpeg 8.1.2 |
+| rate | `mpeg2_dec_cycles_a_macroblock` | **counted**: 889 cycles a macroblock on I/P, 997 with B pictures, 908 on the pan, read latency 12, nothing stalled |
+| Main Level in real time | — | **arithmetic, not measured**: 720 x 576 x 25 is 40 500 macroblocks a second, about 40 M cycles at ~1 000 a macroblock, 40 % of 100 MHz — if the SDRAM keeps up with some 500 words a bidirectional macroblock, which this test's memory always does |
+| IDCT conformance | `dct8_common`'s README | **checked** there |
+
+### The deliberate faults
+
+| fault | stream | how it shows |
+|---|---|---|
+| no mismatch control (F[7][7] never toggled) | `ipb_64x48` | picture 0, sample 33: 29, the model says 28 |
+| chroma vectors halved with DIV (toward minus infinity), as luma's are | `pan_64x48` | picture 1, a chroma sample: 96, the model says 104 |
+| the bidirectional average rounded down | `ipb_64x48` | picture 1 (a B picture), sample 3: 63, the model says 64 |
+| dct_type ignored (field-DCT rows written as frame rows) | `ildct_64x48` | picture 0, sample 64: 74, the model says 64 |
+
+The field-DCT fault passed at first: the stream then was progressive
+content encoded with `+ildct`, and ffmpeg chose frame DCT for every
+macroblock. The stream is now two fields of a fast pan woven into each
+frame, and the fault is caught. *A test that passes against a broken
+implementation said nothing until then.*
+
+### What these tests would not catch
+
+- What ffmpeg's encoder never writes: concealment motion vectors, slices
+  starting mid-row, macroblock_escape, quantiser_scale_code changes
+  within a slice beyond what rate control does, B pictures before the
+  first anchor (an open GOP's leading pictures), sequence headers
+  repeated mid-stream with new matrices.
+- Pictures at Main Level's size: the streams are at most 64x48. Nothing
+  counts in fewer bits than 720 x 576 needs (macroblocks across and down
+  are seven bits, positions eleven), but a full-size stream has not been
+  run.
+- Timing on a part, and a real `sdram_burst`.
+
+## Resources
+
+`reticle fpga <frame_addr.v, dct8_common's six files, mpeg2_vlc.v,
+mpeg2_mc.v, mpeg2_dec.v> --top mpeg2_dec --device xc7a100t-fgg484
+--speed-grade 2 --report`, on the mapped netlist (10 December 2026,
+release build). **Mapped only**: not placed or routed.
+
+| | `mpeg2_dec` | of the XC7A100T (DS180, *quoted*) | `h264_dec` (its README) |
+|---|---|---|---|
+| LUT6 | **6 999** (11 %) | 63 400 | ~51 000 (53 563 with B slices) |
+| flip-flops | 2 169 (2 166 `FDCE`, 3 `FDPE`) | 126 800 | 17 413 |
+| `CARRY4` | 668 | | 3 645 |
+| distributed RAM | 86 `RAM32M`, 4 `RAM32X1D`, 26 `RAM64M` (the prediction buffer, the matrices, the transform's banks) | | |
+| block RAM | none | 135 `RAMB36` | 34 `RAMB36E1`, 8 `RAMB18E1` |
+| `DSP48E1` | 7 | 240 | 21 |
+| mapped logic depth | 12 | | 10 |
+
+**About a seventh of the H.264 decoder.** Both new decoders together
+(10 463 LUT6, sharing nothing on a part since each instantiates its own
+`dct8_common` pieces) are a fifth of it.
+
+## Not done
+
+- **Field pictures, field prediction (16x8 in frame pictures' field
+  mode, field-based) and dual prime.** The motion compensation fetches
+  rows of one field by stepping two lines, which `mpeg2_mc` would do with
+  a field select and a doubled stride; the vectors need the r = 1
+  predictors and Table 7-9's field rows; dual prime its own arithmetic.
+- 4:2:2 (High and 4:2:2 profiles): chroma blocks 6 and 7, the extended
+  coded block pattern, the chroma matrices.
+- Error concealment and resynchronisation inside a picture: a damaged
+  picture is abandoned whole.
+- A full-size stream, and timing.

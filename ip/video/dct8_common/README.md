@@ -139,6 +139,24 @@ for before it calls a picture done.
 The first row is why the RTL is held to a bit-exact model and not only
 to the statistics: a transform can be wrong and still conform.
 
+## Resources
+
+`idct8` alone, `reticle fpga ip/video/dct8_common/rtl/idct8.v --top idct8
+--device xc7a100t-fgg484 --speed-grade 2 --report`, on the mapped
+netlist (10 December 2026). **Mapped only**: not placed or routed.
+
+| | `idct8` |
+|---|---|
+| LUT6 | 1 103 (and 16 `MUXF7`, 8 `MUXF8`) |
+| flip-flops | 1 028 `FDCE`: the accumulators, their shadow, the pipeline, the masks |
+| `CARRY4` | 89 |
+| distributed RAM | 14 `RAM64M`: the two coefficient banks and the transpose memory |
+| `DSP48E1` | 4, the multipliers |
+| mapped logic depth | 4 |
+
+The other pieces are measured inside the decoders: `jpeg_dec` maps to
+3 464 LUT6 and `mpeg2_dec` to 6 999, each with its own copy of these.
+
 ## What these tests would not catch
 
 - A misreading of Annex A or of 7.4 that the model and the RTL share.
