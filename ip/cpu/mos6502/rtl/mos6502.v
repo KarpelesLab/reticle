@@ -267,7 +267,18 @@ module mos6502 #(
     // instruction finished on the previous edge.
     output wire [15:0] dbg_pc,
     output wire        dbg_retire,
-    output wire        dbg_trap
+    output wire        dbg_trap,
+
+    // Save-state. `ss_o` is every functional flip-flop of this core,
+    // concatenated in the fixed order documented at the `SS_*` localparams
+    // below. To restore, drive `ss_i` with a value previously read from
+    // `ss_o` and raise `ss_we` for one clock with the core paused (hold
+    // `ready` low, `halt` low); the whole state is loaded on that edge
+    // ahead of the functional update, so the load always wins. Width is
+    // `SS_W` = 143.
+    output wire [142:0] ss_o,
+    input  wire [142:0] ss_i,
+    input  wire         ss_we
 );
     // -----------------------------------------------------------------
     // Addressing modes.
@@ -1138,6 +1149,33 @@ module mos6502 #(
     assign dbg_trap   = dbg_trap_q;
 
     // -----------------------------------------------------------------
+    // Save-state layout — the bit offset of each group inside ss_o/ss_i.
+    // SS_W = 143 bits total, MSB first in the concatenation below, which
+    // the restore branch of the sequential core repeats verbatim so the
+    // two cannot drift apart silently. Only true flip-flops are here: the
+    // combinational `reg`s driven in `always @*` (am, op, kind, sh_res,
+    // sh_c, branch_flag, store_d, do_int, nxt, last_cycle, addr_c, we_c,
+    // dout_c) are excluded, and this core holds no memory.
+    //
+    //   [142:89] architectural: a_r x_r y_r s_r, flags N V D I Z C, pc
+    //   [ 88:18] microarchitectural: ir md bl adl adh fix st int_res
+    //            int_brk vec_nmi nmi_q nmi_pend irq_s int_seen hz op_pc
+    //   [ 17: 0] debug trace: dbg_pc_q dbg_retire_q dbg_trap_q
+    // -----------------------------------------------------------------
+    localparam SS_W     = 143;
+    localparam SS_DBG   = 0;    localparam SS_DBG_W   = 18;
+    localparam SS_MICRO = 18;   localparam SS_MICRO_W = 71;
+    localparam SS_ARCH  = 89;   localparam SS_ARCH_W  = 54;
+
+    assign ss_o[SS_ARCH +: SS_ARCH_W] =
+        {a_r, x_r, y_r, s_r, p_n, p_v, p_d, p_i, p_z, p_c, pc};
+    assign ss_o[SS_MICRO +: SS_MICRO_W] =
+        {ir, md, bl, adl, adh, fix, st, int_res, int_brk, vec_nmi, nmi_q,
+         nmi_pend, irq_s, int_seen, hz, op_pc};
+    assign ss_o[SS_DBG +: SS_DBG_W] =
+        {dbg_pc_q, dbg_retire_q, dbg_trap_q};
+
+    // -----------------------------------------------------------------
     // The sequential core.
     // -----------------------------------------------------------------
     always @(posedge clk or negedge rst_n) begin
@@ -1174,6 +1212,16 @@ module mos6502 #(
             dbg_pc_q <= 16'h0000;
             dbg_retire_q <= 1'b0;
             dbg_trap_q   <= 1'b0;
+        end else if (ss_we) begin
+            // Save-state restore. Loads every functional register from
+            // `ss_i` regardless of `go`/`ready`, ahead of the functional
+            // update below, so the load is the one driver that wins. The
+            // concatenation matches the `ss_o` assigns bit for bit.
+            {a_r, x_r, y_r, s_r, p_n, p_v, p_d, p_i, p_z, p_c, pc} <=
+                ss_i[SS_ARCH +: SS_ARCH_W];
+            {ir, md, bl, adl, adh, fix, st, int_res, int_brk, vec_nmi, nmi_q,
+             nmi_pend, irq_s, int_seen, hz, op_pc} <= ss_i[SS_MICRO +: SS_MICRO_W];
+            {dbg_pc_q, dbg_retire_q, dbg_trap_q} <= ss_i[SS_DBG +: SS_DBG_W];
         end else begin
             dbg_retire_q <= go & last_cycle & (st != S_VECH);
             dbg_trap_q   <= go & (st == S_VECH);
