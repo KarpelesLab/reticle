@@ -1012,6 +1012,9 @@ impl Rdp {
     /// which is `off` quarters across and down. A pixel drawn without
     /// anti-aliasing always has its corner covered, which is why the
     /// console's shaded pictures, none anti-aliased, say nothing of it.
+    /// Depth was corrected here too until angrylion-rdp-plus showed it
+    /// taken without the low ten bits of anything ([`Rdp::depth`]);
+    /// whether shade's is so was not measured.
     fn corrected(a: &Attr, v: i32, off: (i32, i32)) -> i32 {
         let d = i64::from(a.dx) * i64::from(off.0) + i64::from(a.dy) * i64::from(off.1);
         v.wrapping_add((d >> 2) as i32)
@@ -1995,14 +1998,26 @@ impl Rdp {
     /// With `z_source_sel` both are the primitive depth register's: the
     /// depth is "the integer part of the s15.3 value" and dz goes through
     /// "a cheap integer log2" `[W: Commands, Set Primitive Depth]` — here
-    /// the position of its highest bit. Otherwise `[R]`: the triangle's
-    /// interpolated depth, corrected as shade is, less its low thirteen
-    /// bits and not below zero; and dz is in [`Rdp::pixel_dz`]. One part
-    /// of it is the second reading's (`docs/n64.md` section 10): the step
-    /// along the line keeps all of DzDx, where shade's drops its low five
-    /// bits (this took shade's: over sixty triangles on an upright edge,
-    /// at depths the format keeps exactly, 73 of 4 077 pixels were a unit
-    /// off the witness; with all of DzDx, 10).
+    /// the position of its highest bit. Otherwise the triangle's
+    /// interpolated depth, `[R]` but for what the second reading measured
+    /// (`docs/n64.md` section 10, angrylion-rdp-plus, no console):
+    ///
+    /// * the step along the line keeps all of DzDx, where shade's drops
+    ///   its low five bits (this took shade's: over sixty triangles on an
+    ///   upright edge, at depths the format keeps exactly, 73 of 4 077
+    ///   pixels were a unit off the witness; with all of DzDx, 10);
+    /// * the correction to the first covered sample is taken without the
+    ///   low ten bits of anything: the value's bits 31:10 gain DzDx's bits
+    ///   31:10 times the quarters across and DzDy's times the quarters
+    ///   down, over four, rounded down (this corrected with all 32 bits,
+    ///   as shade is, and was a unit deeper in 105 of 1 854 anti-aliased
+    ///   pixels at depths kept exactly);
+    /// * the depth is the value's bits 30:13 where its top two bits are
+    ///   00 or 01, the farthest where they are 10 and nothing where they
+    ///   are 11 — so a value that wraps past the top of 32 bits comes
+    ///   round again (this held anything negative to nothing);
+    ///
+    /// and dz is in [`Rdp::pixel_dz`].
     fn depth(&mut self) -> (u32, u32) {
         if self.mode(2) {
             return ((u32::from(self.prim_z) << 3) & 0x3_FFFF, self.pixel_dz());
@@ -2013,8 +2028,13 @@ impl Rdp {
             return (0, 0);
         };
         let at = Rdp::attr_stepped(&a, px.prim.yh, &px.span, px.x, !0);
-        let v = Rdp::corrected(&a, at, px.off);
-        let z = (v >> 13).max(0) as u32 & 0x3_FFFF;
+        let cor = ((a.dx >> 10) * px.off.0 + (a.dy >> 10) * px.off.1) >> 2;
+        let v = (at >> 10).wrapping_add(cor) << 10;
+        let z = match (v as u32) >> 30 {
+            2 => 0x3_FFFF,
+            3 => 0,
+            _ => (v >> 13) as u32 & 0x3_FFFF,
+        };
         (z, self.pixel_dz())
     }
 

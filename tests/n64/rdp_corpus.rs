@@ -2255,6 +2255,84 @@ fn dz_print() -> Case {
     case
 }
 
+/// A triangle's depth where the value is corrected and where it is out
+/// of range (angrylion-rdp-plus, `docs/n64.md` section 10), on a 16-bit
+/// image of 32 by 8 over a Z-buffer, depth written and not compared:
+///
+/// * six lines anti-aliased, each starting one to three sublines down
+///   with the major edge upright on the left, at depths the format
+///   keeps exactly, so that every pixel is corrected to a sample below
+///   its corner — by the value's bits 31:10 and DzDx's and DzDy's, over
+///   four, rounded down, which on some pixels is a unit less than with
+///   all their bits, and on the sixth line's is a unit more than
+///   without DzDy's bit 10;
+/// * a line whose depth climbs by 2 047 a pixel from 30 000, so that the
+///   value's top two bits go 01, 10, 11 and back to 00 along it: the
+///   farthest, then nothing, then depth again.
+fn depth_value_print() -> Case {
+    let mut list = vec![
+        op(0x3F) | 2 << 51 | 31 << 32 | u64::from(ZBUF),
+        op(0x2D) | (32 << 2) << 12 | (8 << 2),
+        op(0x2F) | 3 << 52,
+        op(0x37) | 0xFFFC_FFFC,
+        op(0x36) | (31 << 2) << 44 | (7 << 2) << 32,
+        op(0x27),
+        op(0x3F) | 2 << 51 | 31 << 32 | u64::from(IMAGE),
+        op(0x3E) | u64::from(ZBUF),
+        op(0x3C) | 3 << 6 | 3,
+        op(0x3A) | 0x8040_C0FF,
+        op(0x2F) | 3 << 38 | 3 << 36 | 1 << 5 | 1 << 3,
+    ];
+    let word = |v: i64| v as u32 as u64;
+    // One line: (y, sublines down, X in 16.16, pixels, start, DzDx, DzDy).
+    let line = |list: &mut Vec<u64>, y: u64, k: u64, x: i64, w: i64, z: [i64; 3]| {
+        let xr = x + (w << 16);
+        list.extend([
+            op(0x09) | 1 << 55 | (4 * y + 4) << 32 | (4 * y + 4) << 16 | (4 * y + k),
+            word(xr) << 32,
+            word(x) << 32,
+            word(xr) << 32,
+            word(z[0]) << 32 | word(z[1]),
+            word(z[2]) << 32 | word(z[2]),
+        ]);
+    };
+    for (y, k, f, z) in [
+        (0u64, 3u64, 0xF961i64, [0x7F58_6713i64, 0x5_3F4D, 0x6_DECD]),
+        (1, 3, 0xE84E, [0x7F58_86DD, 0x5E2C, 0xD198]),
+        (2, 2, 0x7826, [0x7F58_EBAD, 0x3_997D, 0x2_B708]),
+        (3, 1, 0xE662, [0x7F58_7D0D, 0x3_0F4F, 0x5_4A98]),
+        (4, 3, 0x8000, [0x7F68_6713, -0x5_3F4D, -0x6_DECD]),
+        // Three of DzDy's 2^10 three quarters down is two: the value two
+        // short of a unit of depth comes to it exactly.
+        (5, 3, 0, [0x7F5F_F800, 0, 0xC00]),
+    ] {
+        line(&mut list, y, k, (4 << 16) + f, 4, z);
+    }
+    list.extend([op(0x27), op(0x2F) | 3 << 38 | 3 << 36 | 1 << 5]);
+    line(&mut list, 6, 0, 2 << 16, 28, [30000 << 16, 2047 << 16, 0]);
+    list.push(op(0x29));
+    let end = LIST + 8 * list.len() as u32;
+    let mut case = Case {
+        name: "depth_value_print".to_owned(),
+        list,
+        accesses: vec![
+            Access {
+                write: true,
+                reg: 0,
+                value: LIST,
+            },
+            Access {
+                write: true,
+                reg: 1,
+                value: end,
+            },
+        ],
+        ..Case::default()
+    };
+    run_on_executor(&mut case);
+    case
+}
+
 /// Depth's and dither's small print, on a 16-bit image over a Z-buffer
 /// cleared to the farthest depth:
 ///
@@ -2837,6 +2915,7 @@ pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
         depth_step_print(),
         depth_start_print(),
         dz_print(),
+        depth_value_print(),
         depth_print(),
         zbuffer_print(),
         slack_print(),

@@ -543,7 +543,7 @@ fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
 #[test]
 fn the_rdp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 17 + 18 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 18 + 18 * CORPUS.0 as usize);
     let written: usize = cases.iter().map(|c| c.out.len()).sum();
     assert!(written > 5000, "the corpus draws: {written} words");
     let bursts = run_all(rdp_design(), cases);
@@ -1639,28 +1639,53 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "depth is not corrected to the first covered sample",
-            "wire [31:0] sum = v2 + d2;",
-            "wire [31:0] sum = v2;",
+            "wire [21:0] sum = v2 + d2;",
+            "wire [21:0] sum = v2;",
         ),
         (
             "depth's correction across and down are exchanged",
-            "+ (off_x[1] ? {sx[32:0], 1'b0} : 34'd0)",
-            "+ (off_y[1] ? {sx[32:0], 1'b0} : 34'd0)",
+            "+ (off_x[1] ? {sx[22:0], 1'b0} : 24'd0)",
+            "+ (off_y[1] ? {sx[22:0], 1'b0} : 24'd0)",
         ),
         (
             "depth's correction loses DX's sign",
-            "wire [33:0] sx  = {{2{dx[31]}}, dx};",
-            "wire [33:0] sx  = {2'b00, dx};",
+            "wire [23:0] sx  = {{2{dx[31]}}, dx[31:10]};",
+            "wire [23:0] sx  = {2'b00, dx[31:10]};",
         ),
         (
             "depth's correction keeps a bit too many",
-            "d2   <= cor[33:2];",
-            "d2   <= {cor[32:2], 1'b0};",
+            "d2   <= cor[23:2];",
+            "d2   <= {cor[22:2], 1'b0};",
+        ),
+        // The value and the correction without their low ten bits, and
+        // the range held by the value's top two bits, are
+        // angrylion-rdp-plus's (docs/n64.md section 10). The one before
+        // these was "a depth below nothing is not held to nothing", the
+        // value's top bit alone deciding.
+        (
+            "depth's correction is rounded up",
+            "d2   <= cor[23:2];",
+            "d2   <= cor[23:2] + {21'd0, |cor[1:0]};",
         ),
         (
-            "a depth below nothing is not held to nothing",
-            "z    <= sum[31] ? 18'd0 : sum[30:13];",
-            "z    <= sum[30:13];",
+            "depth's value is rounded at its tenth bit",
+            "v2   <= v[31:10];",
+            "v2   <= v[31:10] + {21'd0, v[9]};",
+        ),
+        (
+            "depth's correction drops DzDy's eleventh bit too",
+            "wire [23:0] sy  = {{2{dy[31]}}, dy[31:10]};",
+            "wire [23:0] sy  = {{2{dy[31]}}, dy[31:11], 1'b0};",
+        ),
+        (
+            "a depth out of range is nothing, as it was",
+            "sum[20] ? 18'd0 : 18'h3FFFF;",
+            "18'd0;",
+        ),
+        (
+            "a depth below nothing is the farthest",
+            "sum[20] ? 18'd0 : 18'h3FFFF;",
+            "18'h3FFFF;",
         ),
         (
             "dz is DzDx's alone",

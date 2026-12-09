@@ -295,20 +295,24 @@ module n64_rdp_tattr (
 endmodule
 
 // A triangle's depth: its four coefficients as the command's two words
-// give them, its value at the pixel in hand, corrected as shade is to
-// the first covered sample, and the pixel's depth from that, u15.3 —
-// the value's bits 30:13, or nothing where it is below nothing
-// (`Rdp::depth`). And dz, which is the triangle's and not a pixel's:
-// the sizes of DzDx's and DzDy's upper halves — a negative one's ones'
-// complement — summed, and the number of bits the sum takes, held to 15
-// (angrylion-rdp-plus, measured; this was the two's complements' sum
-// rounded up to a power of two, docs/n64.md section 10).
+// give them, its value at the pixel in hand, corrected to the first
+// covered sample, and the pixel's depth from that, u15.3 — the value's
+// bits 30:13 where its top two bits are 00 or 01, the farthest where
+// they are 10 and nothing where they are 11 (`Rdp::depth`). And dz,
+// which is the triangle's and not a pixel's: the sizes of DzDx's and
+// DzDy's upper halves — a negative one's ones' complement — summed, and
+// the number of bits the sum takes, held to 15 (angrylion-rdp-plus,
+// measured; this was the two's complements' sum rounded up to a power
+// of two, docs/n64.md section 10).
 //
 // The value is stepped by all of DX, where shade drops its low five
 // bits (angrylion-rdp-plus; this stepped bits 31:5, as S, T and W are,
-// docs/n64.md section 10). The correction is a quarter of DX for each
-// quarter across and of DY for each down, in 34 bits, of which bits 33:2
-// are added.
+// docs/n64.md section 10). The correction is taken without the low ten
+// bits of anything: a quarter of DX's bits 31:10 for each quarter across
+// and of DY's for each down, in 24 bits, of which bits 23:2 are added to
+// the value's bits 31:10. (It was all 32 bits of each, with bits 33:2 of
+// the sum added, and depth went below nothing as nothing; both are
+// angrylion-rdp-plus's, measured, docs/n64.md section 10.)
 //
 // The depth is registered twice: the correction in the stage after the
 // pixel's coverage, the sum in the one after that.
@@ -332,8 +336,8 @@ module n64_rdp_zattr (
     output reg  [17:0] z,
     output reg  [3:0]  dz
 );
-    reg [31:0] v, v2;
-    reg [31:0] d2;
+    reg [31:0] v;
+    reg [21:0] v2, d2;
     always @(posedge clk) begin
         if (ld) begin
             if (ld_hi) begin
@@ -349,11 +353,12 @@ module n64_rdp_zattr (
         else if (step)
             v <= dx + v;
     end
-    wire [33:0] sx  = {{2{dx[31]}}, dx};
-    wire [33:0] sy  = {{2{dy[31]}}, dy};
-    wire [33:0] cor = (off_x[0] ? sx : 34'd0) + (off_x[1] ? {sx[32:0], 1'b0} : 34'd0)
-                    + (off_y[0] ? sy : 34'd0) + (off_y[1] ? {sy[32:0], 1'b0} : 34'd0);
-    wire [31:0] sum = v2 + d2;
+    wire [23:0] sx  = {{2{dx[31]}}, dx[31:10]};
+    wire [23:0] sy  = {{2{dy[31]}}, dy[31:10]};
+    wire [23:0] cor = (off_x[0] ? sx : 24'd0) + (off_x[1] ? {sx[22:0], 1'b0} : 24'd0)
+                    + (off_y[0] ? sy : 24'd0) + (off_y[1] ? {sy[22:0], 1'b0} : 24'd0);
+    // The value's bits 31:10, corrected.
+    wire [21:0] sum = v2 + d2;
     // The sizes of DzDx's and DzDy's upper halves, a negative one's its
     // ones' complement (-8.0 is 7), summed; dz is how many bits that takes.
     wire [14:0] ax  = dx[31] ? ~dx[30:16] : dx[30:16];
@@ -369,9 +374,9 @@ module n64_rdp_zattr (
         end
     endfunction
     always @(posedge clk) begin
-        v2   <= v;
-        d2   <= cor[33:2];
-        z    <= sum[31] ? 18'd0 : sum[30:13];
+        v2   <= v[31:10];
+        d2   <= cor[23:2];
+        z    <= !sum[21] ? sum[20:3] : sum[20] ? 18'd0 : 18'h3FFFF;
         // The coefficients are still while a primitive is drawn, and are
         // loaded clocks before its first pixel: these two follow them.
         dsum <= {1'b0, ax} + {1'b0, ay};
