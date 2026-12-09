@@ -606,7 +606,8 @@ fn ffmpeg_pictures(name: &str, like: &[Picture]) -> Vec<Vec<u8>> {
 }
 
 /// The images that decode, and how many pictures each holds.
-const DECODES: [&str; 15] = [
+const DECODES: [&str; 16] = [
+    "cj_gray_48x32_1bit",
     "ff420_48x32_q3",
     "ff420_37x21_q5",
     "ff422_48x32_q2",

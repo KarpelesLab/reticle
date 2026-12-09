@@ -74,7 +74,11 @@ cj cj420_48x32_rst3b     48 32 -quality 75 -restart 3B
 cj cj422_40x24_q90_opt   40 24 -sample 2x1 -quality 90 -optimize
 cj cj444_24x16_q100      24 16 -sample 1x1 -quality 100
 cj cj_gray_27x19_rst2b   27 19 -grayscale -quality 70 -restart 2B
-for n in cj_gray_40x24_q85 cj420_48x32_rst1 cj420_48x32_rst3b cj422_40x24_q90_opt \
+# A nearly flat picture with optimised tables: one-bit codes in both.
+$FF -f lavfi -i "color=c=gray:size=48x32,noise=alls=10:allf=u" -frames:v 1 \
+    -pix_fmt gray "$T/flat.pgm"
+cjpeg -grayscale -quality 50 -optimize -outfile cj_gray_48x32_1bit.jpg "$T/flat.pgm"
+for n in cj_gray_48x32_1bit cj_gray_40x24_q85 cj420_48x32_rst1 cj420_48x32_rst3b cj422_40x24_q90_opt \
          cj444_24x16_q100 cj_gray_27x19_rst2b; do
     ref "$n.jpg"
 done

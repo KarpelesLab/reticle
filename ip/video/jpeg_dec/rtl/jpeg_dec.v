@@ -394,6 +394,19 @@ module jpeg_dec #(
                  !((hv0[7:4] == hv1[7:4]) && (hv0[3:0] != hv1[3:0]));
     wire last_mcu  = (mcu_x == mcux[7:0] - 8'd1) && (mcu_y == mcuy[7:0] - 8'd1);
 
+    // What is consumed, in the cycle the window is read (a Mealy output,
+    // so that the next state reads the bits after): a code and its
+    // magnitude; and, waiting for a RST, the interval's padding, so that
+    // the front end can reach the marker.
+    always @(*) begin
+        wskip = 6'd0;
+        if (st == E_HMAG && have && !((ac && ssss > 4'd10) || (!ac && rs > 8'd11)))
+            wskip = need;
+        else if (st == E_RST && mcu_done && !last_mcu && dri != 16'd0 &&
+                 rst_left == 16'd1 && !mk_seen)
+            wskip = (wcount > 7'd32) ? 6'd32 : wcount[5:0];
+    end
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             st <= H_SEEK;
@@ -422,7 +435,6 @@ module jpeg_dec #(
             fe_ff <= 1'b0;
             mk_seen <= 1'b0;
             mk_ent <= 8'd0;
-            wskip <= 6'd0;
             wclr <= 1'b0;
             mcu_x <= 8'd0; mcu_y <= 8'd0;
             comp <= 2'd0; blk <= 2'd0;
@@ -452,7 +464,6 @@ module jpeg_dec #(
             status <= 8'd0;
         end else begin
             // Defaults: one-cycle strobes.
-            wskip <= 6'd0;
             wclr <= 1'b0;
             lv_valid <= 1'b0;
             m_we <= 1'b0;
@@ -820,7 +831,6 @@ module jpeg_dec #(
                     st <= E_BEND;
                     drain <= 2'd3;
                 end else if (have) begin
-                    wskip <= need;
                     hl <= 5'd1;
                     if (!ac) begin
                         // DC: the difference added to the prediction.
@@ -916,7 +926,6 @@ module jpeg_dec #(
                     // E.2.4: the interval is over; a RST must follow. What
                     // is left in the window is padding: let it go, so the
                     // front end can reach the marker.
-                    if (!mk_seen) wskip <= (wcount > 7'd32) ? 6'd32 : wcount[5:0];
                     if (mk_seen) begin
                         if (mk_ent[7:3] != 5'b11010) begin
                             status[4] <= 1'b1;
