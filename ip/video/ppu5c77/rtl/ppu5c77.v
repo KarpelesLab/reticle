@@ -358,7 +358,8 @@
 //   words of nine; each has one write port and one registered read port.
 
 module ppu5c77 #(
-    parameter PAL = 0                   // 1: 312 lines, and $213F says so
+    parameter PAL = 0,                  // 1: 312 lines, and $213F says so
+    parameter SS_ENABLE = 0             // 1: wire up the save-state ports
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -387,8 +388,84 @@ module ppu5c77 #(
     output reg  [8:0]  pix_x,           // 0-255, or 0-511 with `hires`
     output wire [8:0]  pix_y,
     output reg  [14:0] pix_rgb,         // {blue, green, red}
-    output wire        hires            // this pixel is one of 512: two to a dot
+    output wire        hires,           // this pixel is one of 512: two to a dot
+
+    // Save-state. `ss_o` is every functional scalar flip-flop of this
+    // block — the raster counters, the whole register file, the fetch and
+    // colour-math pipelines, the sprite reader, the latches, and the
+    // registered read port of each memory — concatenated in the fixed
+    // order documented at the `SS_*` localparams below. To restore, drive
+    // `ss_i` with a value previously read from `ss_o`, raise `ss_en` to
+    // pause the block (no `dot_en`, no bus strobe) and pulse `ss_we` for
+    // one clock; the whole scalar state loads on that edge. Width `SS_W`.
+    //
+    // The five block RAMs — VRAM (64 KiB, the two byte planes on one
+    // address), CGRAM (256 words of 15 bits), OAM (a 256-word memory and a
+    // 32-byte one), the sprite line buffer (256 words of 9) and the sprite
+    // candidate list (32 words of 7) — cannot ride `ss_o`; each is streamed
+    // through an addressed port that borrows its one write port and its one
+    // registered read port while the block is paused (`ss_en` high, the way
+    // ppu2c02's `ss_oam_*` port does): set the address, step, and the word
+    // is at `ss_*_rdata`; raise `ss_*_we` to write `ss_*_wdata`. The
+    // functional read registers are held across the stream, so streaming
+    // out does not disturb the running state. `ss_oam_addr` bit 8 selects
+    // the 32-byte high table (indexed by bits 4-0) over the 256-word low
+    // table. With `SS_ENABLE` 0 every path below folds to a constant, the
+    // block RAMs keep inferring and a consumer that leaves these ports
+    // unconnected pays nothing.
+    output wire [1340:0]   ss_o,
+    input  wire [1340:0]   ss_i,
+    input  wire            ss_we,
+    input  wire            ss_en,
+
+    input  wire [14:0]     ss_vram_addr,
+    input  wire            ss_vram_we,
+    input  wire [15:0]     ss_vram_wdata,   // {hi plane, lo plane}
+    output wire [15:0]     ss_vram_rdata,
+
+    input  wire [7:0]      ss_cgram_addr,
+    input  wire            ss_cgram_we,
+    input  wire [14:0]     ss_cgram_wdata,
+    output wire [14:0]     ss_cgram_rdata,
+
+    input  wire [8:0]      ss_oam_addr,     // bit 8: the 32-byte high table
+    input  wire            ss_oam_we,
+    input  wire [15:0]     ss_oam_wdata,    // low table: whole word; high: [7:0]
+    output wire [15:0]     ss_oam_rdata,
+
+    input  wire [7:0]      ss_objbuf_addr,
+    input  wire            ss_objbuf_we,
+    input  wire [8:0]      ss_objbuf_wdata,
+    output wire [8:0]      ss_objbuf_rdata,
+
+    input  wire [4:0]      ss_objlist_addr,
+    input  wire            ss_objlist_we,
+    input  wire [6:0]      ss_objlist_wdata,
+    output wire [6:0]      ss_objlist_rdata
 );
+    // ------------------------------------------------------------------
+    // Save-state layout. `SS_SCALAR` is the one big concatenation restored
+    // in the main clocked block; the memory read-port registers and the
+    // multiplier are driven in their own always blocks and so occupy named
+    // offsets after it, restored there. Order within `SS_SCALAR` matches
+    // its `assign` and its restore branch exactly, so the two cannot drift.
+    // ------------------------------------------------------------------
+    localparam SS_SCALAR   = 0;     localparam SS_SCALAR_W = 1225;
+    localparam SS_RASTER   = 1225;  // h_q, v_q, field_q, hblank_q, vblank_q (21)
+    localparam SS_VQLO     = 1246;  // vq_lo    [7:0]
+    localparam SS_VQHI     = 1254;  // vq_hi    [7:0]
+    localparam SS_OAMLO    = 1262;  // oam_lo_q [15:0]
+    localparam SS_OAMHI    = 1278;  // oam_hi_q [7:0]
+    localparam SS_CG       = 1286;  // cg_q     [14:0]
+    localparam SS_OBJ      = 1301;  // obj_q    [8:0]
+    localparam SS_LIST     = 1310;  // list_q   [6:0]
+    localparam SS_MPY      = 1317;  // mpy_q    [23:0]
+    localparam SS_W        = 1341;
+
+    // High when the save port owns the memories and the block is paused.
+    // Both fold to a constant zero unless the build sets `SS_ENABLE`.
+    wire ss_mem  = (SS_ENABLE != 0) & ss_en;
+    wire ss_load = (SS_ENABLE != 0) & ss_we;
     // ------------------------------------------------------------------
     // Registers a program writes.
     // ------------------------------------------------------------------
@@ -488,6 +565,8 @@ module ppu5c77 #(
             field_q  <= 1'b0;
             hblank_q <= 1'b1;
             vblank_q <= 1'b0;
+        end else if (ss_load) begin
+            {h_q, v_q, field_q, hblank_q, vblank_q} <= ss_i[SS_RASTER +: 21];
         end else if (dot_en) begin
             h_q <= h_n;
             v_q <= v_n;
@@ -789,16 +868,32 @@ module ppu5c77 #(
     reg [7:0]  vq_hi;
     reg [1:0]  vpf_q;                   // a prefetch on its way
 
+    // The save port borrows the one address, one write enable and the
+    // registered read of each plane. Paused, both planes share
+    // `ss_vram_addr` and are written together from `ss_vram_wdata`.
+    reg [7:0] ss_vram_rd_lo_q;
+    reg [7:0] ss_vram_rd_hi_q;
+    wire [14:0] vram_a    = ss_mem ? ss_vram_addr       : vaddr_q;
+    wire        vram_we_l = ss_mem ? ss_vram_we         : vwe_lo_q;
+    wire        vram_we_h = ss_mem ? ss_vram_we         : vwe_hi_q;
+    wire [7:0]  vram_d_l  = ss_mem ? ss_vram_wdata[7:0] : vwdata_q;
+    wire [7:0]  vram_d_h  = ss_mem ? ss_vram_wdata[15:8]: vwdata_q;
+    assign ss_vram_rdata  = {ss_vram_rd_hi_q, ss_vram_rd_lo_q};
+
     always @(posedge clk) begin
-        if (vwe_lo_q)
-            vram_lo[vaddr_q] <= vwdata_q;
-        vq_lo <= vram_lo[vaddr_q];
+        if (vram_we_l)
+            vram_lo[vram_a] <= vram_d_l;
+        if (ss_mem) ss_vram_rd_lo_q <= vram_lo[vram_a];
+        else        vq_lo           <= vram_lo[vram_a];
+        if (ss_load) vq_lo <= ss_i[SS_VQLO +: 8];
     end
 
     always @(posedge clk) begin
-        if (vwe_hi_q)
-            vram_hi[vaddr_q] <= vwdata_q;
-        vq_hi <= vram_hi[vaddr_q];
+        if (vram_we_h)
+            vram_hi[vram_a] <= vram_d_h;
+        if (ss_mem) ss_vram_rd_hi_q <= vram_hi[vram_a];
+        else        vq_hi           <= vram_hi[vram_a];
+        if (ss_load) vq_hi <= ss_i[SS_VQHI +: 8];
     end
 
     // $2115's translation: the low 8, 9 or 10 bits turned left by three.
@@ -910,16 +1005,36 @@ module ppu5c77 #(
                        : looking ? look_idx_q[6:2]
                        :           oamaddr_q[4:0];
 
+    // The save port muxes each table's one read and one write port. A
+    // registered copy of `ss_oam_addr` bit 8 selects which table's word
+    // the merged `ss_oam_rdata` shows, aligned to the read's one-clock
+    // latency.
+    reg [15:0] ss_oam_rd_lo_q;
+    reg [7:0]  ss_oam_rd_hi_q;
+    reg        ss_oam_sel_q;
+    wire [7:0]  oam_lo_a  = ss_mem ? ss_oam_addr[7:0] : oam_ra;
+    wire [4:0]  oam_hi_a  = ss_mem ? ss_oam_addr[4:0] : oam_hra;
+    wire        oam_lo_we = ss_mem ? (ss_oam_we && !ss_oam_addr[8]) : oam_we_lo;
+    wire        oam_hi_we = ss_mem ? (ss_oam_we &&  ss_oam_addr[8]) : oam_we_hi;
+    wire [15:0] oam_lo_d  = ss_mem ? ss_oam_wdata      : {b_din, oamlsb_q};
+    wire [7:0]  oam_hi_d  = ss_mem ? ss_oam_wdata[7:0] : b_din;
+    assign ss_oam_rdata   = ss_oam_sel_q ? {8'd0, ss_oam_rd_hi_q} : ss_oam_rd_lo_q;
+
     always @(posedge clk) begin
-        if (oam_we_lo)
-            oam_lo[oamaddr_q[8:1]] <= {b_din, oamlsb_q};
-        oam_lo_q <= oam_lo[oam_ra];
+        if (oam_lo_we)
+            oam_lo[oam_lo_a] <= oam_lo_d;
+        if (ss_mem) ss_oam_rd_lo_q <= oam_lo[oam_lo_a];
+        else        oam_lo_q       <= oam_lo[oam_lo_a];
+        if (ss_load) oam_lo_q <= ss_i[SS_OAMLO +: 16];
     end
 
     always @(posedge clk) begin
-        if (oam_we_hi)
-            oam_hi[oamaddr_q[4:0]] <= b_din;
-        oam_hi_q <= oam_hi[oam_hra];
+        if (oam_hi_we)
+            oam_hi[oam_hi_a] <= oam_hi_d;
+        if (ss_mem) ss_oam_rd_hi_q <= oam_hi[oam_hi_a];
+        else        oam_hi_q       <= oam_hi[oam_hi_a];
+        if (ss_load) oam_hi_q <= ss_i[SS_OAMHI +: 8];
+        if (ss_mem)  ss_oam_sel_q <= ss_oam_addr[8];
     end
 
     wire [7:0] oam_byte = oamaddr_q[9] ? oam_hi_q
@@ -940,10 +1055,19 @@ module ppu5c77 #(
     wire       l_keep  = (look_q == 2'd2) && l_rows && !l_gone;
     wire       list_we = l_keep && (obj_count_q != 6'd32);
 
+    reg [6:0] ss_objlist_rd_q;
+    wire [4:0] ol_wr_a = ss_mem ? ss_objlist_addr  : obj_count_q[4:0];
+    wire [4:0] ol_rd_a = ss_mem ? ss_objlist_addr  : f_ent_q;
+    wire [6:0] ol_wr_d = ss_mem ? ss_objlist_wdata : look_idx_q;
+    wire       ol_wr_e = ss_mem ? ss_objlist_we    : list_we;
+    assign ss_objlist_rdata = ss_objlist_rd_q;
+
     always @(posedge clk) begin
-        if (list_we)
-            obj_list[obj_count_q[4:0]] <= look_idx_q;
-        list_q <= obj_list[f_ent_q];
+        if (ol_wr_e)
+            obj_list[ol_wr_a] <= ol_wr_d;
+        if (ss_mem) ss_objlist_rd_q <= obj_list[ol_rd_a];
+        else        list_q          <= obj_list[ol_rd_a];
+        if (ss_load) list_q <= ss_i[SS_LIST +: 7];
     end
 
     // Reading one sprite's tiles.
@@ -984,10 +1108,19 @@ module ppu5c77 #(
     wire [7:0] ob_wa    = ob_clear ? x_q : f_dot[7:0];
     wire [8:0] ob_wd    = ob_clear ? 9'd0 : {f_attr_q[5:4], f_attr_q[3:1], f_col};
 
+    reg [8:0] ss_objbuf_rd_q;
+    wire [7:0] ob_wr_a = ss_mem ? ss_objbuf_addr  : ob_wa;
+    wire [7:0] ob_rd_a = ss_mem ? ss_objbuf_addr  : x_q;
+    wire [8:0] ob_wr_d = ss_mem ? ss_objbuf_wdata : ob_wd;
+    wire       ob_wr_e = ss_mem ? ss_objbuf_we    : ob_we;
+    assign ss_objbuf_rdata = ss_objbuf_rd_q;
+
     always @(posedge clk) begin
-        if (ob_we)
-            objbuf[ob_wa] <= ob_wd;
-        obj_q <= objbuf[x_q];
+        if (ob_wr_e)
+            objbuf[ob_wr_a] <= ob_wr_d;
+        if (ss_mem) ss_objbuf_rd_q <= objbuf[ob_rd_a];
+        else        obj_q          <= objbuf[ob_rd_a];
+        if (ss_load) obj_q <= ss_i[SS_OBJ +: 9];
     end
 
     // ------------------------------------------------------------------
@@ -1004,10 +1137,18 @@ module ppu5c77 #(
                         : (tl_q == 3'd2) ? subidx_q
                         :                  cgaddr_q[8:1];
 
+    reg [14:0] ss_cgram_rd_q;
+    wire [7:0]  cg_a    = ss_mem ? ss_cgram_addr        : cg_raddr;
+    wire        cg_we_e = ss_mem ? ss_cgram_we          : cg_we;
+    wire [14:0] cg_d    = ss_mem ? ss_cgram_wdata       : {b_din[6:0], cglsb_q};
+    assign ss_cgram_rdata = ss_cgram_rd_q;
+
     always @(posedge clk) begin
-        if (cg_we)
-            cgram[cgaddr_q[8:1]] <= {b_din[6:0], cglsb_q};
-        cg_q <= cgram[cg_raddr];
+        if (cg_we_e)
+            cgram[cg_a] <= cg_d;
+        if (ss_mem) ss_cgram_rd_q <= cgram[cg_a];
+        else        cg_q          <= cgram[cg_a];
+        if (ss_load) cg_q <= ss_i[SS_CG +: 15];
     end
 
     // ------------------------------------------------------------------
@@ -1029,6 +1170,8 @@ module ppu5c77 #(
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n)
             mpy_q <= 24'h000001;
+        else if (ss_load)
+            mpy_q <= ss_i[SS_MPY +: 24];
         else
             mpy_q <= mpy_a * mpy_b;
     end
@@ -1360,6 +1503,44 @@ module ppu5c77 #(
     endfunction
 
     // ------------------------------------------------------------------
+    // Save-state output. The scalar concatenation; its order is repeated
+    // verbatim by the restore branch in the main block below. The memory
+    // read-port registers and the multiplier are placed at their named
+    // offsets (and restored in their own always blocks).
+    // ------------------------------------------------------------------
+    assign ss_o[SS_SCALAR +: SS_SCALAR_W] = {
+        fblank_q, bright_q, obsel_q, oamrot_q, bgmode_q, mosaic_q, m7sel_q,
+        m7blo_q, m7c_q, m7d_q, m7x_q, m7y_q, m7hofs_q, m7vofs_q, extbg_q,
+        pseudo_q, objil_q, direct_q, bgsc_q, nba_q, hofs_q, vofs_q, bgold_q,
+        vinc_hi_q, vxlate_q, vstep_q, vmadd_q, vpre_q, m7a_q, m7bhi_q,
+        m7old_q, wsel_q, wlog_q, wh_q, tm_q, ts_q, tmw_q, tsw_q, cgw_q,
+        cgadsub_q, fixed_q, overscan_q, interlace_q, oamrel_q, oamaddr_q,
+        oamlsb_q, cgaddr_q, cglsb_q,
+        st_q, x_q, y_q, black_q, mosv_q, mossz_q, mosx_q, out_slot, in_slot,
+        map_q, col1_q, col1s_q, col2s_q, col2_q, col3_q, col4_q, opth_q,
+        optv_q, m7opx_q, m7opy_q, m7opb_q, m7px_q, m7py_q, m7ax_q, m7ay_q,
+        m7tile_q, vaddr_q, vwdata_q, vwe_lo_q, vwe_hi_q, vpf_q, range_over_q,
+        time_over_q, time_pend_q, obj_first_q, obj_count_q, look_q,
+        look_idx_q, fs_q, f_ent_q, f_x_q, f_y_q, f_wl_q, f_tile_q, f_attr_q,
+        f_t_q, f_at_q, f_tiles_q, f_w0_q, f_w1_q, f_p_q, cgidx_q, subidx_q,
+        tl_q, ophct_q, opvct_q, oph_ff_q, opv_ff_q, latched_q, wrio7_q,
+        ob1_q, ob2_q, lp1_q, lp2_q, lp1s_q, lp2s_q, lp3_q, lp4_q, lpo_q,
+        inside_q, math_q, halve_q, clip_q, usefixed_q, dmain_q, dsub_q,
+        tsub_q, tfixed_q, tbright_q, tblack_q, tx_q, ty_q, mainc_q, mix_q,
+        thires_q, smix_q, pmath_q, pclip_q, pfixed_q, phalve_q, pmainc_q,
+        pix_valid, pix_x, pix_rgb
+    };
+    assign ss_o[SS_RASTER +: 21] = {h_q, v_q, field_q, hblank_q, vblank_q};
+    assign ss_o[SS_VQLO  +: 8]  = vq_lo;
+    assign ss_o[SS_VQHI  +: 8]  = vq_hi;
+    assign ss_o[SS_OAMLO +: 16] = oam_lo_q;
+    assign ss_o[SS_OAMHI +: 8]  = oam_hi_q;
+    assign ss_o[SS_CG    +: 15] = cg_q;
+    assign ss_o[SS_OBJ   +: 9]  = obj_q;
+    assign ss_o[SS_LIST  +: 7]  = list_q;
+    assign ss_o[SS_MPY   +: 24] = mpy_q;
+
+    // ------------------------------------------------------------------
     // Everything clocked that is not a counter or a memory.
     // ------------------------------------------------------------------
     wire [14:0] vmadd_lo_n = {vmadd_q[14:8], b_din};
@@ -1512,6 +1693,34 @@ module ppu5c77 #(
             f_w0_q       <= 16'd0;
             f_w1_q       <= 16'd0;
             f_p_q        <= 3'd0;
+        end else if (ss_load) begin
+            // Restore: load every scalar flip-flop from `ss_i`, in the one
+            // order the `ss_o` concatenation above uses. The memory
+            // read-port registers and the multiplier are restored in their
+            // own always blocks on the same edge.
+            {fblank_q, bright_q, obsel_q, oamrot_q, bgmode_q, mosaic_q, m7sel_q,
+             m7blo_q, m7c_q, m7d_q, m7x_q, m7y_q, m7hofs_q, m7vofs_q, extbg_q,
+             pseudo_q, objil_q, direct_q, bgsc_q, nba_q, hofs_q, vofs_q, bgold_q,
+             vinc_hi_q, vxlate_q, vstep_q, vmadd_q, vpre_q, m7a_q, m7bhi_q,
+             m7old_q, wsel_q, wlog_q, wh_q, tm_q, ts_q, tmw_q, tsw_q, cgw_q,
+             cgadsub_q, fixed_q, overscan_q, interlace_q, oamrel_q, oamaddr_q,
+             oamlsb_q, cgaddr_q, cglsb_q,
+             st_q, x_q, y_q, black_q, mosv_q, mossz_q, mosx_q, out_slot, in_slot,
+             map_q, col1_q, col1s_q, col2s_q, col2_q, col3_q, col4_q, opth_q,
+             optv_q, m7opx_q, m7opy_q, m7opb_q, m7px_q, m7py_q, m7ax_q, m7ay_q,
+             m7tile_q, vaddr_q, vwdata_q, vwe_lo_q, vwe_hi_q, vpf_q, range_over_q,
+             time_over_q, time_pend_q, obj_first_q, obj_count_q, look_q,
+             look_idx_q, fs_q, f_ent_q, f_x_q, f_y_q, f_wl_q, f_tile_q, f_attr_q,
+             f_t_q, f_at_q, f_tiles_q, f_w0_q, f_w1_q, f_p_q, cgidx_q, subidx_q,
+             tl_q, ophct_q, opvct_q, oph_ff_q, opv_ff_q, latched_q, wrio7_q,
+             ob1_q, ob2_q, lp1_q, lp2_q, lp1s_q, lp2s_q, lp3_q, lp4_q, lpo_q,
+             inside_q, math_q, halve_q, clip_q, usefixed_q, dmain_q, dsub_q,
+             tsub_q, tfixed_q, tbright_q, tblack_q, tx_q, ty_q, mainc_q, mix_q,
+             thires_q, smix_q, pmath_q, pclip_q, pfixed_q, phalve_q, pmainc_q,
+             pix_valid, pix_x, pix_rgb} <= ss_i[SS_SCALAR +: SS_SCALAR_W];
+        end else if (ss_mem) begin
+            // Paused: the whole scalar datapath holds while the memories
+            // stream through their save ports.
         end else begin
             vwe_lo_q  <= 1'b0;
             vwe_hi_q  <= 1'b0;

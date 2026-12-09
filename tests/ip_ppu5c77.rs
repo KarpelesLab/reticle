@@ -1391,3 +1391,476 @@ fn planted_faults_are_caught() {
         missed.join("\n")
     );
 }
+
+// ---------------------------------------------------------------------------
+// Save-state round trip.
+//
+// With `SS_ENABLE` set, the block exposes `ss_o`/`ss_i`/`ss_we`/`ss_en` for its
+// scalar flip-flops and an addressed `ss_*` port for each of its five block
+// RAMs. This test drives the block into a rich mid-flight state, streams every
+// memory out and checks the stream against what was written (the read path),
+// then saves the scalar vector, runs a stretch of free dots tracing `ss_o`,
+// restores the vector and streams every memory back in, and replays the same
+// dots: the `ss_o` trace must retrace itself exactly.
+//
+// What this proves: that every scalar bit named in `ss_o`/`ss_i` is both
+// captured and reloaded and that the two lists pack identically (a dropped or
+// mis-packed bit diverges on the first compared clock, because the restored
+// state would already differ from the save); that each memory's save read port
+// returns the stored word (the read-path assertions); and that the memory
+// restore paths reconstruct the arrays that actually evolve during a free run
+// — the sprite line buffer and the candidate list are written every rendered
+// line, so a broken `ss_objbuf`/`ss_objlist` restore shows as a divergence
+// through `obj_q`/`lpo_q`/`list_q`. The free continuation does no register
+// writes, so the raster, the fetch and colour-math pipelines, the mode-7
+// products and the sprite reader all keep evolving and one wrong bit diverges
+// within a few clocks.
+//
+// What it does NOT prove: VRAM, CGRAM and OAM do not change during a
+// write-free run, so a *symmetric* addressing fault in their out-and-in stream
+// (same permutation both ways) would round-trip identical contents; the
+// read-path assertions below pin the out direction against known writes, which
+// is the outside check for that. A true flip-flop left out of `ss_o` entirely
+// is caught only if it feeds one that is in it; the inventory was built from a
+// grep of every `reg` and every memory array to be exhaustive for that reason.
+// Static configuration registers written once and never read back differently
+// (for instance the window-logic and map-base registers) are restored and
+// held, but a free run does not exercise a divergence in them.
+
+/// Elaborate `ppu5c77` with the save-state ports wired up.
+fn design_ss(text: &str) -> Design {
+    let mut map = SourceMap::new();
+    let mut diags = Diagnostics::new();
+    let id = map.add(SOURCE.to_owned(), text).expect("the source fits");
+    let parsed = parse_source(
+        &mut map,
+        id,
+        Dialect::Verilog2005,
+        &mut NoIncludes,
+        &mut diags,
+    );
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    let options = ElabOptions::new(Dialect::Verilog2005)
+        .with_top("ppu5c77")
+        .with_param("PAL", "0")
+        .with_param("SS_ENABLE", "1");
+    let design = elaborate(&[&parsed], &options, &mut diags);
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    design.expect("ppu5c77 elaborates with SS_ENABLE")
+}
+
+/// The block on a bench that can drive the bus, step dots, and work the
+/// save-state ports.
+struct Ss<'d> {
+    sim: CompiledSim<'d>,
+    dot_en: NetHandle,
+    b_addr: NetHandle,
+    b_din: NetHandle,
+    b_wr: NetHandle,
+    h: NetHandle,
+    v: NetHandle,
+    ss_o: NetHandle,
+    ss_i: NetHandle,
+    ss_we: NetHandle,
+    ss_en: NetHandle,
+    vram_addr: NetHandle,
+    vram_we: NetHandle,
+    vram_wdata: NetHandle,
+    vram_rdata: NetHandle,
+    cgram_addr: NetHandle,
+    cgram_we: NetHandle,
+    cgram_wdata: NetHandle,
+    cgram_rdata: NetHandle,
+    oam_addr: NetHandle,
+    oam_we: NetHandle,
+    oam_wdata: NetHandle,
+    oam_rdata: NetHandle,
+    objbuf_addr: NetHandle,
+    objbuf_we: NetHandle,
+    objbuf_wdata: NetHandle,
+    objbuf_rdata: NetHandle,
+    objlist_addr: NetHandle,
+    objlist_we: NetHandle,
+    objlist_wdata: NetHandle,
+    objlist_rdata: NetHandle,
+}
+
+impl<'d> Ss<'d> {
+    fn boot(design: &'d Design) -> Ss<'d> {
+        let sim = CompiledSim::new(
+            design,
+            CompileOptions {
+                zero_init: true,
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap_or_else(|problems| {
+            let why: Vec<String> = problems
+                .iter()
+                .map(|i| format!("{}: {}", i.object, i.reason))
+                .collect();
+            panic!(
+                "ppu5c77 (SS_ENABLE) is not eligible for the compiled simulator:\n  {}",
+                why.join("\n  ")
+            )
+        });
+        let net = |name: &str| {
+            sim.net(&format!("ppu5c77.{name}"))
+                .unwrap_or_else(|| panic!("no net `{name}`"))
+        };
+        let rst_n = net("rst_n");
+        let (dot_en, b_rd, wrio7) = (net("dot_en"), net("b_rd"), net("wrio7"));
+        let mut ss = Ss {
+            dot_en,
+            b_addr: net("b_addr"),
+            b_din: net("b_din"),
+            b_wr: net("b_wr"),
+            h: net("h"),
+            v: net("v"),
+            ss_o: net("ss_o"),
+            ss_i: net("ss_i"),
+            ss_we: net("ss_we"),
+            ss_en: net("ss_en"),
+            vram_addr: net("ss_vram_addr"),
+            vram_we: net("ss_vram_we"),
+            vram_wdata: net("ss_vram_wdata"),
+            vram_rdata: net("ss_vram_rdata"),
+            cgram_addr: net("ss_cgram_addr"),
+            cgram_we: net("ss_cgram_we"),
+            cgram_wdata: net("ss_cgram_wdata"),
+            cgram_rdata: net("ss_cgram_rdata"),
+            oam_addr: net("ss_oam_addr"),
+            oam_we: net("ss_oam_we"),
+            oam_wdata: net("ss_oam_wdata"),
+            oam_rdata: net("ss_oam_rdata"),
+            objbuf_addr: net("ss_objbuf_addr"),
+            objbuf_we: net("ss_objbuf_we"),
+            objbuf_wdata: net("ss_objbuf_wdata"),
+            objbuf_rdata: net("ss_objbuf_rdata"),
+            objlist_addr: net("ss_objlist_addr"),
+            objlist_we: net("ss_objlist_we"),
+            objlist_wdata: net("ss_objlist_wdata"),
+            objlist_rdata: net("ss_objlist_rdata"),
+            sim,
+        };
+        for (net, width, value) in [
+            (ss.dot_en, 1, 0),
+            (ss.b_addr, 6, 0),
+            (ss.b_din, 8, 0),
+            (ss.b_wr, 1, 0),
+            (b_rd, 1, 0),
+            (wrio7, 1, 1),
+            (ss.ss_we, 1, 0),
+            (ss.ss_en, 1, 0),
+            (ss.vram_we, 1, 0),
+            (ss.cgram_we, 1, 0),
+            (ss.oam_we, 1, 0),
+            (ss.objbuf_we, 1, 0),
+            (ss.objlist_we, 1, 0),
+            (rst_n, 1, 0),
+        ] {
+            ss.sim.set(net, bits(value, width));
+        }
+        ss.sim.step();
+        ss.sim.step();
+        ss.sim.set(rst_n, bits(1, 1));
+        ss
+    }
+
+    fn get(&mut self, net: NetHandle) -> u64 {
+        self.sim.get(net).to_u64().expect("two-state")
+    }
+
+    fn ss(&mut self) -> Logic {
+        self.sim.get(self.ss_o)
+    }
+
+    /// A bus write: a one-clock strobe and the three clocks the port asks
+    /// for after it, as `Bench::strobe` does.
+    fn write(&mut self, addr: u64, data: u64) {
+        self.sim.set(self.b_addr, bits(addr, 6));
+        self.sim.set(self.b_din, bits(data, 8));
+        self.sim.set(self.b_wr, bits(1, 1));
+        self.sim.step();
+        self.sim.set(self.b_wr, bits(0, 1));
+        for _ in 0..3 {
+            self.sim.step();
+        }
+    }
+
+    /// One free dot: `dot_en` for one clock, then fifteen idle clocks.
+    fn dot(&mut self) {
+        self.sim.set(self.dot_en, bits(1, 1));
+        self.sim.step();
+        self.sim.set(self.dot_en, bits(0, 1));
+        for _ in 0..15 {
+            self.sim.step();
+        }
+    }
+
+    /// Steps free dots until the counters read `(v, h)`.
+    fn run_to(&mut self, v: u64, h: u64) {
+        let mut limit = 2 * 313 * 341;
+        while (self.get(self.v), self.get(self.h)) != (v, h) {
+            self.dot();
+            limit -= 1;
+            assert!(limit != 0, "the counters never reached {v}, {h}");
+        }
+    }
+
+    /// Runs `dots` free dots, collecting `ss_o` after every clock.
+    fn trace_free(&mut self, dots: u64) -> Vec<Logic> {
+        let mut trace = Vec::with_capacity(usize::try_from(dots * 16).expect("fits"));
+        for _ in 0..dots {
+            self.sim.set(self.dot_en, bits(1, 1));
+            self.sim.step();
+            trace.push(self.ss());
+            self.sim.set(self.dot_en, bits(0, 1));
+            for _ in 0..15 {
+                self.sim.step();
+                trace.push(self.ss());
+            }
+        }
+        trace
+    }
+
+    /// Streams a memory out through its read port: set the address, step,
+    /// and the word is at `rdata`. Non-destructive — `ss_en` freezes the
+    /// datapath and holds the functional read registers.
+    fn mem_out(&mut self, addr: NetHandle, aw: u32, rdata: NetHandle, n: u64) -> Vec<u64> {
+        self.sim.set(self.ss_en, bits(1, 1));
+        let mut out = Vec::with_capacity(usize::try_from(n).expect("fits"));
+        for a in 0..n {
+            self.sim.set(addr, bits(a, aw));
+            self.sim.step();
+            out.push(self.get(rdata));
+        }
+        self.sim.set(self.ss_en, bits(0, 1));
+        out
+    }
+
+    /// Streams a memory back in through its write port.
+    fn mem_in(
+        &mut self,
+        addr: NetHandle,
+        aw: u32,
+        we: NetHandle,
+        wdata: NetHandle,
+        dw: u32,
+        data: &[u64],
+    ) {
+        self.sim.set(self.ss_en, bits(1, 1));
+        self.sim.set(we, bits(1, 1));
+        for (a, &d) in data.iter().enumerate() {
+            self.sim.set(addr, bits(a as u64, aw));
+            self.sim.set(wdata, bits(d, dw));
+            self.sim.step();
+        }
+        self.sim.set(we, bits(0, 1));
+        self.sim.set(self.ss_en, bits(0, 1));
+    }
+
+    /// OAM is two arrays behind one port: `ss_oam_addr` bit 8 picks the
+    /// 32-byte high table. Returns `(low words, high bytes)`.
+    fn oam_out(&mut self) -> (Vec<u64>, Vec<u64>) {
+        self.sim.set(self.ss_en, bits(1, 1));
+        let mut lo = Vec::with_capacity(256);
+        for a in 0..256u64 {
+            self.sim.set(self.oam_addr, bits(a, 9));
+            self.sim.step();
+            lo.push(self.get(self.oam_rdata));
+        }
+        let mut hi = Vec::with_capacity(32);
+        for a in 0..32u64 {
+            self.sim.set(self.oam_addr, bits(0x100 | a, 9));
+            self.sim.step();
+            hi.push(self.get(self.oam_rdata) & 0xFF);
+        }
+        self.sim.set(self.ss_en, bits(0, 1));
+        (lo, hi)
+    }
+
+    fn oam_in(&mut self, lo: &[u64], hi: &[u64]) {
+        self.sim.set(self.ss_en, bits(1, 1));
+        self.sim.set(self.oam_we, bits(1, 1));
+        for (a, &d) in lo.iter().enumerate() {
+            self.sim.set(self.oam_addr, bits(a as u64, 9));
+            self.sim.set(self.oam_wdata, bits(d, 16));
+            self.sim.step();
+        }
+        for (a, &d) in hi.iter().enumerate() {
+            self.sim.set(self.oam_addr, bits(0x100 | a as u64, 9));
+            self.sim.set(self.oam_wdata, bits(d, 16));
+            self.sim.step();
+        }
+        self.sim.set(self.oam_we, bits(0, 1));
+        self.sim.set(self.ss_en, bits(0, 1));
+    }
+
+    /// Restores the scalar vector: `ss_en` paused, `ss_we` for one clock.
+    fn restore_scalars(&mut self, snap: &Logic) {
+        self.sim.set(self.ss_i, snap.clone());
+        self.sim.set(self.ss_en, bits(1, 1));
+        self.sim.set(self.ss_we, bits(1, 1));
+        self.sim.step();
+        self.sim.set(self.ss_we, bits(0, 1));
+        self.sim.set(self.ss_en, bits(0, 1));
+    }
+}
+
+const VRAM_WORDS: u64 = 32768;
+
+#[test]
+fn a_saved_state_restores_and_the_block_retraces_itself() {
+    let Some(text) = source() else { return };
+    let design = design_ss(&text);
+    let mut p = Ss::boot(&design);
+
+    // -- Drive a rich mid-flight state. The reset leaves the block in
+    //    forced blank, so VRAM is writable; load it, CGRAM and OAM, then
+    //    set up a scene, lift the blank and run into an active line.
+
+    // VRAM: fill the low 256 words with a varied, mostly-opaque pattern so
+    // the sprite and background fetches land on real data and so a sprite's
+    // pixels differ from row to row — the sprite line buffer then carries
+    // line-specific content, which is what makes its save/restore
+    // observable. Then sixteen known words at $0100 for the read-path check.
+    p.write(0x00, 0x8F); // forced blank, full brightness
+    p.write(0x15, 0x80); // VRAM step 1, increment on the high byte
+    p.write(0x16, 0x00);
+    p.write(0x17, 0x00); // word address $0000
+    for i in 0..256u64 {
+        let word = ((i.wrapping_mul(0x0137) ^ 0xABCD) | 0x0101) & 0xFFFF;
+        p.write(0x18, word & 0xFF);
+        p.write(0x19, (word >> 8) & 0xFF);
+    }
+    p.write(0x16, 0x00);
+    p.write(0x17, 0x01); // word address $0100
+    let mut vram_known: Vec<(u64, u64)> = Vec::new();
+    for i in 0..16u64 {
+        let lo = 0x10 + i;
+        let hi = 0xA0 ^ i;
+        p.write(0x18, lo);
+        p.write(0x19, hi);
+        vram_known.push((0x0100 + i, (hi << 8) | lo));
+    }
+
+    // CGRAM: eight entries from index $10.
+    p.write(0x21, 0x10);
+    let mut cgram_known: Vec<(u64, u64)> = Vec::new();
+    for i in 0..8u64 {
+        let value = (0x3A5 + i * 0x111) & 0x7FFF;
+        p.write(0x22, value & 0xFF);
+        p.write(0x22, (value >> 8) & 0x7F);
+        cgram_known.push((0x10 + i, value & 0x7FFF));
+    }
+
+    // OAM: four sprites (x, y, tile, attr), placed on the lines about to be
+    // drawn and with two of them past the save point's dot so their line
+    // buffer pixels are read, not yet reached, during the free run.
+    p.write(0x02, 0x00);
+    p.write(0x03, 0x00);
+    let sprites: [(u64, u64, u64, u64); 4] = [
+        (0xC8, 0x00, 0x00, 0x30), // x 200, on lines 1..8, priority 3
+        (0x96, 0x01, 0x02, 0x72), // x 150, flipped
+        (0x28, 0x00, 0x04, 0x31), // x 40
+        (0x40, 0x02, 0x06, 0x33), // x 64
+    ];
+    let mut oam_lo_known: Vec<(usize, u64)> = Vec::new();
+    for (i, &(x, y, tile, attr)) in sprites.iter().enumerate() {
+        p.write(0x04, x);
+        p.write(0x04, y);
+        p.write(0x04, tile);
+        p.write(0x04, attr);
+        oam_lo_known.push((2 * i, (y << 8) | x));
+        oam_lo_known.push((2 * i + 1, (attr << 8) | tile));
+    }
+    // High table ($200 = word $100): byte 0 keeps sprites 0-3 small and on
+    // screen (x bit 8 and size clear); bytes 1-2 are arbitrary known values.
+    p.write(0x02, 0x00);
+    p.write(0x03, 0x01);
+    let oam_hi_vals: [u64; 3] = [0x00, 0xA5, 0x5A];
+    let mut oam_hi_known: Vec<(usize, u64)> = Vec::new();
+    for (i, &b) in oam_hi_vals.iter().enumerate() {
+        p.write(0x04, b);
+        oam_hi_known.push((i, b));
+    }
+
+    // A scene, the blank lifted, a few scroll and window writes.
+    p.write(0x05, 0x01); // mode 1
+    p.write(0x2C, 0x17); // BG1-3 and sprites on the main screen
+    p.write(0x2D, 0x02); // BG2 on the sub screen
+    p.write(0x06, 0x21); // mosaic size 2 on BG1
+    p.write(0x0D, 0x34); // BG1 scroll
+    p.write(0x0D, 0x01);
+    p.write(0x0E, 0x12);
+    p.write(0x0E, 0x00);
+    p.write(0x31, 0x23); // colour math on BG1, BG2
+    p.write(0x30, 0x02); // add the sub screen
+    p.write(0x00, 0x0F); // lift the blank, full brightness
+    p.run_to(3, 150); // an active line, mid-pixel-pipeline
+
+    // -- The read path: stream every memory out and check the known writes.
+    let vram = p.mem_out(p.vram_addr, 15, p.vram_rdata, VRAM_WORDS);
+    for &(a, w) in &vram_known {
+        let a = usize::try_from(a).expect("fits");
+        assert_eq!(vram[a], w, "VRAM word ${a:04x} read back wrong");
+    }
+    let cgram = p.mem_out(p.cgram_addr, 8, p.cgram_rdata, 256);
+    for &(a, w) in &cgram_known {
+        let a = usize::try_from(a).expect("fits");
+        assert_eq!(cgram[a], w, "CGRAM entry ${a:02x} read back wrong");
+    }
+    let (oam_lo, oam_hi) = p.oam_out();
+    for &(a, w) in &oam_lo_known {
+        assert_eq!(oam_lo[a], w, "OAM low word {a} read back wrong");
+    }
+    for &(a, b) in &oam_hi_known {
+        assert_eq!(oam_hi[a], b, "OAM high byte {a} read back wrong");
+    }
+    let objbuf = p.mem_out(p.objbuf_addr, 8, p.objbuf_rdata, 256);
+    let objlist = p.mem_out(p.objlist_addr, 5, p.objlist_rdata, 32);
+
+    // -- The scalar snapshot, and a check the setup is off reset.
+    let snap = p.ss();
+    let reset_state = Ss::boot(&design).ss();
+    assert_ne!(
+        snap, reset_state,
+        "setup left the block at reset; the round trip would be vacuous"
+    );
+
+    // -- Ground truth: the state each clock over a stretch of free dots.
+    //    260 dots cross a whole line — pixels, the horizontal blank, and
+    //    the sprite read at dot 278 — so the sprite line buffer and
+    //    candidate list are rewritten and their restore is exercised.
+    const DOTS: u64 = 260;
+    let ground = p.trace_free(DOTS);
+
+    // -- Restore the vector, stream every memory back, and confirm the
+    //    whole scalar state matches the save.
+    p.restore_scalars(&snap);
+    p.mem_in(p.vram_addr, 15, p.vram_we, p.vram_wdata, 16, &vram);
+    p.mem_in(p.cgram_addr, 8, p.cgram_we, p.cgram_wdata, 15, &cgram);
+    p.oam_in(&oam_lo, &oam_hi);
+    p.mem_in(p.objbuf_addr, 8, p.objbuf_we, p.objbuf_wdata, 9, &objbuf);
+    p.mem_in(
+        p.objlist_addr,
+        5,
+        p.objlist_we,
+        p.objlist_wdata,
+        7,
+        &objlist,
+    );
+    assert_eq!(p.ss(), snap, "restore did not reproduce the saved vector");
+
+    // -- Replay the same dots; the trace must retrace itself exactly.
+    let replay = p.trace_free(DOTS);
+    assert_eq!(
+        ground.len(),
+        replay.len(),
+        "ground and replay traces differ in length"
+    );
+    for (i, (g, r)) in ground.iter().zip(replay.iter()).enumerate() {
+        assert_eq!(g, r, "the restored block diverged at clock {i}");
+    }
+}
