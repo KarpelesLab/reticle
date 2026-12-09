@@ -7,6 +7,7 @@
 //! |---|---|
 //! | `the_sv39_worked_cases_hold` | the model translates 25 page-table cases as they were worked by hand from the privileged manual's translation algorithm: 4 KiB pages, mega- and gigapages, misaligned superpages, non-canonical addresses, invalid and reserved PTEs, U and SUM, MXR, A and D under both policies, MPRV |
 //! | `the_model_passes_the_architecture_tests` | riscv-arch-test 2.7.4 `rv64i_m` I, M, C, Zifencei and privilege, assembled here, run on the model, leave the signature **the suite ships** (made upstream by Sail or Spike), word for word — except the trap records' code offsets, which depend on the assembler and are checked against the binary instead (`tests/rv64imac_model/arch.py` says how) |
+//! | `the_model_prints_what_the_host_prints` | the four C programs of `tests/rv32imac_bench/c/`, compiled at -O2 for RV64IMAC and for RV64IM and run on the model, print exactly what the same sources print compiled for the host: an answer that comes from neither the model nor the suite |
 //! | `the_committed_corpus_is_what_the_model_writes` | the programs and traces in `testdata/ip/rv64imac_model/` are byte for byte what the generator and the model write today, so the oracle cannot change under the core compared with it |
 //! | `generated_programs_run_to_their_halt` | 48 fresh programs, across every kind, configuration and A/D policy, each run by the model to its halt: a program that hangs is a generator fault |
 //!
@@ -23,7 +24,8 @@
 //!
 //! Everything skips cleanly, saying why, without python3, without a
 //! fetched riscv-arch-test (`tools/riscv_arch_fetch.sh`), or without a
-//! RISC-V compiler (`riscv64-elf-gcc`, or clang with `ld.lld`).
+//! RISC-V compiler (`riscv64-elf-gcc`, or clang with `ld.lld`), or for
+//! the compiled C without a host compiler.
 
 use std::fs;
 use std::path::PathBuf;
@@ -98,6 +100,20 @@ fn the_model_passes_the_architecture_tests() {
         // Skipped: no suite or no compiler, and the reason is printed.
         Some(2) => {}
         _ => panic!("the architecture tests fail on the model:\n{report}"),
+    }
+}
+
+#[test]
+fn the_model_prints_what_the_host_prints() {
+    let Some(py) = python() else { return };
+    let out = script(py, "tests/rv64imac_model/compiled_c.py", &[]);
+    let report = text(&out);
+    print!("{report}");
+    match out.status.code() {
+        Some(0) => assert!(report.contains("8 of 8 agree"), "{report}"),
+        // Skipped: no RISC-V or no host compiler, and the reason is printed.
+        Some(2) => {}
+        _ => panic!("compiled C differs on the model:\n{report}"),
     }
 }
 
