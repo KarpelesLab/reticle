@@ -15,6 +15,5 @@ logic:
 netlist:
   1 x BUFG
   18 x IBUF
-  1 x LUT6
   8 x OBUF
   8 x RAM64X1D
