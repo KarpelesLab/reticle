@@ -325,7 +325,7 @@ impl Dev {
                     };
                     self.phase = Phase::ReadDone;
                 } else {
-                    let stall = self.slow && self.ticks % 3 == 0;
+                    let stall = self.slow && self.ticks.is_multiple_of(3);
                     let valid = !stall;
                     self.d = Drive {
                         rvalid: valid,
@@ -345,7 +345,7 @@ impl Dev {
                     };
                     self.phase = Phase::WriteDone;
                 } else {
-                    let stall = self.slow && self.ticks % 4 == 0;
+                    let stall = self.slow && self.ticks.is_multiple_of(4);
                     let ready = !stall;
                     self.d = Drive {
                         wready: ready,
