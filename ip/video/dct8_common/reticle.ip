@@ -1,0 +1,43 @@
+# dct8_common -- the pieces the JPEG and MPEG-2 decoders share.
+#
+# `idct8` is the 8x8 inverse DCT of ITU-T H.262 Annex A (and T.81
+# A.3.3), in fixed point that passes the Annex's accuracy requirements
+# and the random-block test of IEEE 1180 it cites; `coef_iq` the
+# inverse quantisation both standards reduce to (H.262 7.4, T.81
+# F.2.1.4) with the inverse scans of `scan8`; `bitwin` a 32-bit window
+# onto a bitstream; `blk_wr` the writer of eight-sample rows into
+# `sdram_burst`'s tiled frame layout, and `row_add` the prediction
+# added and clamped in front of it. README.md says what is checked.
+name dct8_common
+version 0.1.0
+license MIT
+description "Shared pieces of the JPEG and MPEG-2 decoders: an 8x8 inverse DCT passing H.262 Annex A and the IEEE 1180 random-block test, inverse quantisation and scans, a bitstream window, and a row writer into the tiled SDRAM frame layout"
+
+top idct8
+target xc7
+
+depends sdram_burst ^1.0.0
+
+source rtl/idct8.v
+source rtl/scan8.v
+source rtl/coef_iq.v
+source rtl/bitwin.v
+source rtl/row_add.v
+source rtl/blk_wr.v
+
+param TAGW int 8 1..32
+
+port clk in
+port rst_n in
+port c_ready out
+port c_we in
+port c_addr in 6
+port c_data in 12
+port c_done in
+port c_mm in
+port c_tag in TAGW
+port o_valid out
+port o_ready in
+port o_row out 3
+port o_data out 72
+port o_tag out TAGW
