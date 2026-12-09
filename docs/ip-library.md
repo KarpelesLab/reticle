@@ -122,6 +122,8 @@ ip/
     dvi_tx_pll/  reticle.ip  rtl/dvi_tx_pll.v
     frame_scanout/  reticle.ip  README.md  rtl/ycbcr_rgb.v
                     rtl/yuv420_rgb.v  rtl/frame_scanout.v
+    h264_accel/  reticle.ip  README.md  rtl/h264_accel.v
+                 fpga/h264_accel_harness.v  fpga/harness_fbg484.rcf
     n64_vi/      reticle.ip  README.md  rtl/n64_vi.v
     mjpeg_enc/   reticle.ip  README.md  rtl/jpeg_fdct.v
                  rtl/jpeg_quant.v  rtl/jpeg_entropy.v  rtl/mjpeg_enc.v
@@ -195,6 +197,7 @@ It is distributed as part of the repository instead.
 | `sdsp` | `sdsp`, `sdsp_gauss` | the Super Nintendo's S-DSP: eight BRR voices, four-point Gaussian interpolation, ADSR and GAIN envelopes, noise, pitch modulation, the echo, a 16-bit stereo sample per tick; held sample for sample to a model written from the same documentation, which is not an independent oracle; `ip/audio/sdsp/README.md` | — |
 | `snes_apu` | `snes_apu`, `snes_apu_timer`, `snes_apu_ipl` | the Super Nintendo's sound module: `spc700`, `sdsp`, 64 KiB of RAM shared between them, three timers, the four ports at `$2140`–`$2143`, and a boot ROM slot holding a loader written here to the documented upload handshake (not the original's bytes; a parameter loads a user's file instead); `ip/audio/snes_apu/README.md` | `spc700`, `sdsp` |
 | `frame_scanout` | `frame_scanout`, `ycbcr_rgb`, `yuv420_rgb` | the display's frame reader: a decoded 4:2:0 frame slot out of SDRAM through one `sdram_burst` port, a line ahead of the raster in tile-line bursts, the slot flipped in vertical blanking, cropping and centring, chroma replicated and converted to RGB by BT.709 or BT.601 in integers held to ffmpeg's within one, onto the pixel socket of `dvi_tx` and `vga_out`, across an explicit crossing between the SDRAM clock and the pixel clock; `ip/video/frame_scanout/README.md` | `sdram_burst`, `ram_wrapper`, `cdc_sync` |
+| `h264_accel` | `h264_accel` | the H.264 decoder `h264_dec` as a memory-mapped device of a 64-bit RISC-V system: registers on the platform blocks' request/ready slave port (start, reset, bitstream DMA address and length, frame-region base, a display queue popped by a side-effect read, slot release, the decoder's parameters and `frame_addr` layout, sticky interrupt sources), one master port in `rv64imac`'s shape carrying the bitstream DMA and the decoder's two `sdram_burst` client ports bridged to 64-bit RAM accesses, ordered so that a write is on the bus before any read taken after it, and a level interrupt for a PLIC; every frame read out of RAM by a driver model and checked against ffmpeg; `ip/video/h264_accel/README.md` | `h264_dec` |
 | `eth_mac_rgmii` | `eth_mac_rgmii` | gigabit Ethernet MAC over RGMII: the RMII MAC's frame logic an octet a cycle behind DDR IO, optional IO delays | `eth_mac_rmii` |
 | `usb_device_fs` | `usb_device_fs`, `usb_fs_rx`, `usb_fs_tx`, `usb_dev_core`, `usb_pkt_rx`, `usb_ctrl_ep`, `usb_bulk_ep` | USB full-speed device: NRZI, bit stuffing, SYNC and EOP, CRC5 and CRC16 checked, a control endpoint that enumerates, and a bulk endpoint pair with a byte interface | — |
 | `usb_device_fs_pll` | `usb_device_fs_pll` | `usb_device_fs` with its 48 MHz from the device's PLL and a 12 MHz board clock | `usb_device_fs` |

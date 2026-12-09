@@ -26,7 +26,8 @@
 //! | `accel_interrupts_follow_pending_and_enable` | polling with interrupts off, then the line against PEND and EN |
 //! | `accel_reports_an_error_and_recovers_by_reset` | a refused stream raises `status[0]` and DSTAT; reset clears it and the next stream decodes |
 //! | `accel_reset_mid_stream_then_decodes` | reset while bursts are on the bus, then a whole stream |
-//! | `fault_*` | the comparison fails when the bridge is wrong |
+//! | `accel_decodes_under_a_slow_bus` | the same two streams with every request waiting 40 cycles or more |
+//! | `fault_*` | the comparison fails when the bridge is wrong: three one-line faults, each caught |
 //!
 //! The bus model checks the master port's rules on every cycle: a
 //! request is held, unchanged, until the edge that sees `ready`;
@@ -1585,7 +1586,6 @@ fn fault_read_lane_off_by_one() {
 /// burst is not in RAM. The design without the fault passes under the
 /// same bus (`accel_decodes_under_a_slow_bus`).
 #[test]
-#[ignore = "a minute of simulation"]
 fn fault_picture_shown_before_its_last_write() {
     let e = must_fail(
         (
@@ -1626,7 +1626,6 @@ const SLOW: Bus = Bus {
 /// The control for `fault_picture_shown_before_its_last_write`: the same
 /// stream, the same slow bus, the design as it is.
 #[test]
-#[ignore = "a minute of simulation"]
 fn accel_decodes_under_a_slow_bus() {
     let d = design(&[], &[]);
     run_all(&d, &["intra_32x32_qp26", "p_32x32_dump"], SLOW, DRIVER);
