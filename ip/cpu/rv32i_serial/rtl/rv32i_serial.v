@@ -144,10 +144,6 @@ module rv32i_serial #(
     // 1 builds machine-mode Zicsr, the traps and the interrupts; 0 builds
     // none of it.
     parameter        CSR          = 1,
-    // With CSR, 1 traps on every encoding RV32I leaves undefined and on
-    // every CSR this hart does not have; 0 builds none of that check, and
-    // such an instruction then does something unspecified.
-    parameter        ILLEGAL      = 1,
     // 1 drives the `rvfi_*` ports; 0 ties them low and builds nothing.
     parameter        RVFI         = 0
 ) (
@@ -328,17 +324,11 @@ module rv32i_serial #(
     wire d_is_slt   = d_is_alu & (d_f3[2:1] == 2'b01);
     wire d_rd_nz    = (d_rd != 5'd0);
 
-    // With the illegal check, ECALL, EBREAK, MRET and WFI are exact
-    // words. Without it any other SYSTEM word with funct3 = 0 is
-    // unspecified, so bits 9, 8 and 0 of the CSR field tell them apart.
-    localparam [0:0] EXACT = (ILLEGAL != 0) ? 1'b1 : 1'b0;
-    wire d_sys_priv  = d_is_sys & (d_f3 == 3'b000) & (~EXACT | (dw[19:7] == 13'd0));
-    wire d_is_ecall  = HAS_CSR & d_sys_priv
-                     & (EXACT ? (d_csra == 12'h000) : ((d_csra[9:8] == 2'b00) & ~d_csra[0]));
-    wire d_is_ebreak = HAS_CSR & d_sys_priv
-                     & (EXACT ? (d_csra == 12'h001) : ((d_csra[9:8] == 2'b00) & d_csra[0]));
-    wire d_is_mret   = HAS_CSR & d_sys_priv & (EXACT ? (d_csra == 12'h302) : d_csra[9]);
-    wire d_is_wfi    = HAS_CSR & d_sys_priv & (EXACT ? (d_csra == 12'h105) : (d_csra[9:8] == 2'b01));
+    wire d_sys_priv  = d_is_sys & (d_f3 == 3'b000) & (dw[19:7] == 13'd0);
+    wire d_is_ecall  = HAS_CSR & d_sys_priv & (d_csra == 12'h000);
+    wire d_is_ebreak = HAS_CSR & d_sys_priv & (d_csra == 12'h001);
+    wire d_is_mret   = HAS_CSR & d_sys_priv & (d_csra == 12'h302);
+    wire d_is_wfi    = HAS_CSR & d_sys_priv & (d_csra == 12'h105);
     wire d_is_csr    = HAS_CSR & d_is_sys & (d_f3[1:0] != 2'b00);
 
     wire d_c_mstatus  = (d_csra == 12'h300);
@@ -376,7 +366,7 @@ module rv32i_serial #(
         | (d_is_op & d_op_ok)
         | (d_is_fence & (d_f3[2:1] == 2'b00))
         | d_is_ecall | d_is_ebreak | d_is_mret | d_is_wfi | d_is_csr);
-    wire d_illegal = HAS_CSR & (ILLEGAL != 0) & ~(d_enc_ok & ~(d_is_csr & d_csr_bad));
+    wire d_illegal = HAS_CSR & ~(d_enc_ok & ~(d_is_csr & d_csr_bad));
 
     // What the instruction takes after its first pass.
     wire d_two_pass = d_is_br | (d_is_jalr & HAS_CSR) | d_is_rsh;
