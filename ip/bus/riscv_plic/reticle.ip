@@ -1,0 +1,32 @@
+# riscv_plic: the platform-level interrupt controller a RISC-V device tree
+# calls `riscv,plic0`, on a 64-bit request/ready slave port: priorities,
+# pending bits, per-context enables, thresholds and claim / complete, with
+# level-triggered gateways. README.md has the register map, the bus and
+# what was checked.
+#
+#   rtl/riscv_plic.v   riscv_plic_tree (one level of the claim tree a
+#                      module, recursively), then riscv_plic
+name riscv_plic
+version 1.0.0
+license MIT
+description "RISC-V PLIC (riscv,plic0 map): level-triggered gateways, priorities, per-context enables, thresholds and claim/complete on a 64-bit request/ready port"
+
+top riscv_plic
+
+source rtl/riscv_plic.v
+
+param SOURCES int 31 1..1023
+param PRIO_BITS int 3 1..16
+param CONTEXTS int 2 1..15872
+
+port clk in
+port rst_n in
+port req in
+port we in
+port addr in 26
+port wdata in 64
+port be in 8
+port rdata out 64
+port ready out
+port src in SOURCES
+port eip out CONTEXTS
