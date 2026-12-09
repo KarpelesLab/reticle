@@ -25,10 +25,16 @@ ip/
     n64_mi/      reticle.ip  README.md  rtl/n64_mi.v
     n64_pi/      reticle.ip  README.md  rtl/n64_pi.v
     n64_si/      reticle.ip  README.md  rtl/n64_si.v
+    riscv_clint/ reticle.ip  README.md  rtl/riscv_clint.v
+                 fpga/riscv_clint_harness.v  fpga/harness_fgg484.rcf
+    riscv_plic/  reticle.ip  README.md  rtl/riscv_plic.v
+                 fpga/riscv_plic_harness.v  fpga/harness_fgg484.rcf
     spi_display_rx/  reticle.ip  README.md  rtl/spi_display_rx.v
     spi_master/  reticle.ip  rtl/spi_master.v
     uart/        reticle.ip  README.md  rtl/uart_tx.v  rtl/uart_rx.v
                  rtl/uart.v  rtl/uart_baud_div.v
+    uart16550/   reticle.ip  README.md  rtl/uart16550.v
+                 fpga/uart16550_harness.v  fpga/harness_fgg484.rcf
   compress/
     inflate/  reticle.ip  README.md  rtl/inflate_adler.v
               rtl/inflate_window.v  rtl/inflate.v
@@ -157,6 +163,9 @@ It is distributed as part of the repository instead.
 | `pwm` | `pwm` | counter-comparator PWM, duty latched once per period | — |
 | `timer` | `timer` | prescaled auto-reload down-counter with a pulse and a sticky interrupt | — |
 | `axil_gpio` | `axil_gpio` | AXI4-Lite GPIO subordinate: data, direction and set registers | `cdc_sync` |
+| `riscv_clint` | `riscv_clint` | the RISC-V core-local interruptor a device tree calls `riscv,clint0`: an ACLINT MSWI and MTIMER in the SiFive layout (`msip` at +0, `mtimecmp` at +0x4000, `mtime` at +0xBFF8), `HARTS` harts, 64-bit registers written by bytes, halves or whole, `mtime` counting a timebase enable, and per hart `msip`, `mtip` and the `time` value; on a 64-bit request/ready slave port. Specified from the ACLINT document; `ip/bus/riscv_clint/README.md` | — |
+| `riscv_plic` | `riscv_plic`, `riscv_plic_tree` | the RISC-V platform-level interrupt controller in the `riscv,plic0` map: `SOURCES` level-triggered gateways, `PRIO_BITS` priorities and thresholds, `CONTEXTS` enables and claim / complete, one interrupt line per context, the claim found by a tree every clock; on the same port. Specified from the PLIC specification 1.0.0; `ip/bus/riscv_plic/README.md` | — |
+| `uart16550` | `uart16550` | a 16550A-compatible UART for the `ns16550a` driver: RBR/THR, IER, IIR/FCR, LCR, MCR, LSR, MSR, SCR and the divisor latch, 16-byte FIFOs with per-character errors, the character timeout, loopback, modem lines and one interrupt, with a register stride of 1, 2 or 4 bytes; on the same port. Written from the author's knowledge of the PC16550D data sheet, which was not re-read; `ip/bus/uart16550/README.md` | — |
 | `ram_wrapper` | `ram_sdp`, `ram_sp` | portable block RAM wrappers, single and simple dual port, optional output register | — |
 | `rv32i` | `rv32i` | the whole RV32I base integer set, multi-cycle, machine-mode CSRs, traps and interrupts | — |
 | `rv32imac` | `rv32imac`, `rv32imac_expand`, `rv32imac_muldiv` | RV32IMAC_Zicsr_Zifencei in a five-stage pipeline with machine and user modes: forwarding, branch prediction, precise traps, `mtvec` direct and vectored, `mtval`, LR/SC and the AMOs, the whole RV32C set, an iterative divider, a retirement trace on the RISC-V Formal Interface, and every extension a parameter — on `rv32i`'s bus; `ip/cpu/rv32imac/README.md` | — |
@@ -263,6 +272,28 @@ game data. It is not in the footprint table below; on the
 XC7A100T-FGG484 it is 2 802 LUT6 eight levels deep, 1 285 flip-flops, 16
 RAMB36E1, 3 RAMB18E1 and 4 DSP48E1, with a routed estimate of 9.36 ns at
 speed grade 2 behind a four-pin harness.
+
+`riscv_clint`, `riscv_plic` and `uart16550` are the **platform** a
+Linux-capable RISC-V core needs around it — a timer, an interrupt
+controller and a console, each with the register map OpenSBI's and
+Linux's own drivers expect, so that an ordinary device tree describes
+them — and they share one slave port: `rv32imac`'s request/ready
+handshake widened to 64 bits, one wait state an access, with `be`
+qualifying reads as well as writes because the PLIC's claim and four of
+the UART's registers have read side effects
+([`ip/bus/riscv_clint/README.md`](../ip/bus/riscv_clint/README.md#the-bus)
+says it in full). They are not in the footprint table below. Each was
+placed and routed on the XC7A100T-FGG484 at speed grade 2 behind a
+four-pin harness in its own `fpga/` folder, at its defaults, and every
+set bit of each bitstream decodes back through the database with nothing
+unexplained; no bitstream was loaded into a part, and no driver has run
+against any of the three:
+
+| Block | LUT6 | Flip-flops (the block's) | Other | Routed estimate |
+|---|---|---|---|---|
+| `riscv_clint`, 1 hart | 367 | 418 (195) | 24 CARRY4 | 3.76 ns |
+| `riscv_plic`, 31 sources, 2 contexts | 1635 | 497 (298) | 18 CARRY4, 32 MUXF7, 14 MUXF8 | 6.73 ns |
+| `uart16550`, stride 1 | 379 | 390 (234) | 19 CARRY4, 3 RAM32M, 2 RAM32X1D | 4.61 ns |
 
 Three other blocks carry a page.
 [`ip/bus/spi_display_rx/README.md`](../ip/bus/spi_display_rx/README.md) is
