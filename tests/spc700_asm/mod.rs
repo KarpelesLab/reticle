@@ -393,7 +393,7 @@ pub(crate) fn assemble(source: &str) -> Result<Image, String> {
 
     for (n, raw) in source.lines().enumerate() {
         let line = n + 1;
-        let fail = |why: String| format!("line {line}: {why}");
+        let fail = move |why: String| format!("line {line}: {why}");
         let mut text = raw.split(';').next().unwrap_or("").trim().to_lowercase();
         if let Some((label, rest)) = text.split_once(':')
             && is_value(label.trim())
@@ -441,7 +441,7 @@ pub(crate) fn assemble(source: &str) -> Result<Image, String> {
         let mut operands = Vec::new();
         if !rest.is_empty() {
             for part in rest.split(',') {
-                operands.push(parse_operand(mnemonic, part).map_err(&fail)?);
+                operands.push(parse_operand(mnemonic, part).map_err(fail)?);
             }
         }
         let mut found = None;

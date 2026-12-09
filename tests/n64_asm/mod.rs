@@ -628,7 +628,7 @@ pub fn assemble(source: &str, base: u32, defines: &[(&str, u64)]) -> Result<Imag
     let mut address = base;
     for (index, raw) in source.lines().enumerate() {
         let number = index + 1;
-        let fail = |why: String| format!("line {number}: {why}");
+        let fail = move |why: String| format!("line {number}: {why}");
         let mut text = raw;
         // A `#` inside a string is not a comment.
         let mut quoted = false;
@@ -670,14 +670,14 @@ pub fn assemble(source: &str, base: u32, defines: &[(&str, u64)]) -> Result<Imag
                 return Err(fail("`.equ` takes a name and a value".into()));
             }
             if !fixed.contains(&args[0].as_str()) {
-                let value = eval(&args[1], &symbols).map_err(&fail)?;
+                let value = eval(&args[1], &symbols).map_err(fail)?;
                 if symbols.insert(args[0].clone(), value).is_some() {
                     return Err(fail(format!("`{}` is defined twice", args[0])));
                 }
             }
             continue;
         }
-        let words = size(mnemonic, &args).map_err(&fail)?;
+        let words = size(mnemonic, &args).map_err(fail)?;
         lines.push(Line {
             number,
             mnemonic: mnemonic.to_owned(),
