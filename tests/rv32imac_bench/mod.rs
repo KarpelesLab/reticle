@@ -304,6 +304,8 @@ pub struct Bench<'d> {
     sim: CompiledSim<'d>,
     nets: Nets,
     mtval: NetHandle,
+    /// `dbg_pc`, `dbg_retire` and `dbg_trap`.
+    dbg: [NetHandle; 3],
     order: NetHandle,
     pub ram: Vec<u32>,
     pub lines: u32,
@@ -330,6 +332,11 @@ pub struct Bench<'d> {
     pub fixed_wait: Option<u64>,
     /// Check each cycle that no request depends on its own answer.
     pub check_contract: bool,
+    /// Check each cycle that `dbg_retire` is high exactly when a record
+    /// that did not trap is presented, that `dbg_pc` is then its pc, and
+    /// that `dbg_trap` is high with every record that trapped: the
+    /// `dbg_*` ports agree with the trace, in the same cycle.
+    pub check_dbg: bool,
     driven_lines: u32,
     /// What each port asked for, while that request is still waiting.
     i_held: Option<u32>,
@@ -381,11 +388,13 @@ impl<'d> Bench<'d> {
             rvfi: RVFI.map(net),
         };
         let mtval = net("rvfi_csr_mtval_wdata");
+        let dbg = ["dbg_pc", "dbg_retire", "dbg_trap"].map(net);
         let order = net("rvfi_order");
         let mut bench = Bench {
             sim,
             nets,
             mtval,
+            dbg,
             order,
             ram: vec![0; ram_words],
             lines: 0,
@@ -403,6 +412,7 @@ impl<'d> Bench<'d> {
             raised: 0,
             fixed_wait: None,
             check_contract: false,
+            check_dbg: false,
             driven_lines: 0,
             i_held: None,
             d_held: None,
@@ -602,6 +612,21 @@ impl<'d> Bench<'d> {
         self.cycles += 1;
 
         let v = self.nets.rvfi;
+        if self.check_dbg {
+            let (valid, trap) = (self.get(v[0]) != 0, self.get(v[2]) != 0);
+            let [pc, retire, trapped] = self.dbg.map(|n| self.get(n));
+            assert_eq!(
+                retire != 0,
+                valid && !trap,
+                "dbg_retire disagrees with rvfi_valid and rvfi_trap"
+            );
+            if retire != 0 {
+                assert_eq!(pc, self.get(v[11]), "dbg_pc is not the retired pc");
+            }
+            if valid && trap {
+                assert_ne!(trapped, 0, "a record trapped and dbg_trap is low");
+            }
+        }
         if self.get(v[0]) == 0 {
             return None;
         }

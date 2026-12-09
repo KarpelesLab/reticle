@@ -38,7 +38,10 @@
 //! Every run here also checks the bus contract a cycle at a time, with
 //! `rv32imac`'s bench: no request may change when its answer is put on
 //! the bus in the same cycle, no request may be withdrawn unanswered or
-//! change while it waits, and both addresses are word aligned.
+//! change while it waits, and both addresses are word aligned. The
+//! corpus runs check the `dbg_*` ports against the trace too:
+//! `dbg_retire` with each record that did not trap, `dbg_pc` its pc, and
+//! `dbg_trap` with each that did.
 //!
 //! The tests skip, saying so, until `ip/cpu/rv32i_serial/` exists.
 //! `RETICLE_RV32I_SERIAL_STANDIN=1` runs them on a stand-in (`rv32imac`
@@ -78,6 +81,7 @@ fn core_trace(
 ) -> Vec<String> {
     let mut bench = Bench::new(design, RAM_WORDS, stalls, seed);
     bench.check_contract = true;
+    bench.check_dbg = true;
     program.load_into(&mut bench);
     let records = bench.run(LIMIT);
     let mut text = TraceText::default();
