@@ -180,10 +180,10 @@ module jpeg_dec #(
     wire [13:0] lh = v2 ? {my, 1'b0} : {1'b0, my};
     wire [13:0] cw = ch2 ? {mx, 1'b0} : {1'b0, mx};            // chroma blocks across
     wire [13:0] chh = cv2 ? {my, 1'b0} : {1'b0, my};
-    // At 1/s a block is 8/s samples, so the layout holds s times as many.
     // The picture's size at its scale: ceil(X / s), ceil(Y / s).
     wire [16:0] fxs = ({1'b0, fx} + ((17'd1 << scr) - 17'd1)) >> scr;
     wire [16:0] fys = ({1'b0, fy} + ((17'd1 << scr) - 17'd1)) >> scr;
+    // At 1/s a block is 8/s samples, so the layout holds s times as many.
     wire [13:0] lim_lw = (scs == 2'd0) ? 4 * TW  : (scs == 2'd1) ? 8 * TW  :
                          (scs == 2'd2) ? 16 * TW : 32 * TW;
     wire [13:0] lim_lh = (scs == 2'd0) ? 4 * TH  : (scs == 2'd1) ? 8 * TH  :
