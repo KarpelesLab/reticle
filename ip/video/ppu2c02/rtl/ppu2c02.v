@@ -202,8 +202,51 @@ module ppu2c02 (
 
     // Where the raster is, for a testbench.
     output wire [8:0]  dbg_dot,
-    output wire [8:0]  dbg_line
+    output wire [8:0]  dbg_line,
+
+    // Save-state. `ss_o` is every functional flip-flop of this block
+    // *except the primary OAM*, concatenated in the fixed order documented
+    // at the `SS_*` localparams below. To restore, drive `ss_i` with a
+    // value previously read from `ss_o` and raise `ss_we` for one clock
+    // with `en` low (the block paused); the whole vector is loaded on that
+    // edge. Width is `SS_W`.
+    output wire [918:0] ss_o,
+    input  wire [918:0] ss_i,
+    input  wire         ss_we,
+
+    // The 256-byte primary OAM is a block RAM and cannot ride the `ss_o`
+    // wire, so it has its own byte-addressed save port. It is live only
+    // while `en` is low: `ss_oam_rdata` is the byte at `ss_oam_addr`
+    // registered one clock behind the address (as `vram_din` and the SNES
+    // `save_dout` are), and raising `ss_oam_we` writes `ss_oam_wdata` to
+    // `ss_oam_addr`. While `en` is high the port is ignored and OAM is the
+    // raster's.
+    input  wire [7:0]   ss_oam_addr,
+    input  wire         ss_oam_we,
+    input  wire [7:0]   ss_oam_wdata,
+    output wire [7:0]   ss_oam_rdata
 );
+    // -----------------------------------------------------------------
+    // Save-state layout — the bit offset of each block inside ss_o/ss_i.
+    // SS_W = 919 bits total. Order within a block matches that block's
+    // concatenation in its `ss_o[...] = {...}` assign and its restore
+    // branch, so the two cannot drift apart silently. The primary OAM is
+    // not here; it streams through the `ss_oam_*` port.
+    // -----------------------------------------------------------------
+    localparam SS_W      = 919;
+    localparam SS_RASTER = 0;    localparam SS_RASTER_W = 19;   // dot/line/odd_frame
+    localparam SS_REGS   = 19;   localparam SS_REGS_W   = 79;   // registers, loopy, IO
+    localparam SS_BG     = 98;   localparam SS_BG_W     = 88;   // background pipeline
+    localparam SS_SPR    = 186;  localparam SS_SPR_W    = 285;  // sprite eval + 2nd OAM
+    localparam SS_PAL    = 471;  localparam SS_PAL_W    = 192;  // palette RAM
+    localparam SS_SLOT   = 663;  localparam SS_SLOT_W   = 32;   // 8 sprite slots, 32 each
+
+    // Inside SS_SPR the two OAM read-port flops sit in the low bits, and
+    // the rest (driven by a different `always` block) sits above them.
+    localparam SS_OAMRA   = SS_SPR + 0;     // oam_ra_q (2)
+    localparam SS_OAMQ    = SS_SPR + 2;     // oam_q    (8)
+    localparam SS_SPR_HI  = SS_SPR + 10;    // sp_plane0 .. ev_first
+    localparam SS_SPR_HI_W = SS_SPR_W - 10; // = 275
     // -----------------------------------------------------------------
     // The raster
     // -----------------------------------------------------------------
@@ -215,11 +258,15 @@ module ppu2c02 (
     reg       odd_frame;
     wire      skip_dot;    // the dot an odd frame leaves out
 
+    assign ss_o[SS_RASTER +: SS_RASTER_W] = {dot, line, odd_frame};
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             dot       <= 9'd0;
             line      <= 9'd0;
             odd_frame <= 1'b0;
+        end else if (ss_we) begin
+            {dot, line, odd_frame} <= ss_i[SS_RASTER +: SS_RASTER_W];
         end else if (en) begin
             if ((dot == DOT_LAST) || skip_dot) begin
                 dot  <= 9'd0;
@@ -395,11 +442,34 @@ module ppu2c02 (
     // A write through $2004 while the picture is being drawn stores
     // nothing: the part bumps OAMADDR instead.
     wire oam_we = reg_we & (reg_addr == 3'd4) & ~rendering_now;
+
+    // The save port borrows the one write port and the one read port while
+    // the block is paused (`en` low), the way the SNES cartridge-SRAM
+    // `save_*` port does: one muxed address and one muxed data path, so the
+    // block RAM shape is unchanged. `oam_q`/`oam_ra_q` keep their value
+    // through the stream and are reloaded from `ss_i` on the `ss_we` edge.
+    wire [7:0] oam_rd_at = en ? oam_raddr : ss_oam_addr;
+    wire [7:0] oam_wr_at = en ? oam_addr  : ss_oam_addr;
+    wire       oam_wr_en = en ? oam_we    : ss_oam_we;
+    wire [7:0] oam_wr_d  = en ? reg_din   : ss_oam_wdata;
+    reg  [7:0] ss_oam_rd_q;
+    assign ss_oam_rdata = ss_oam_rd_q;
+
+    // The two OAM read-port flops occupy the low bits of the SS_SPR block.
+    assign ss_o[SS_OAMQ  +: 8] = oam_q;
+    assign ss_o[SS_OAMRA +: 2] = oam_ra_q;
+
     always @(posedge clk) begin
+        if (oam_wr_en) oam[oam_wr_at] <= oam_wr_d;
         if (en) begin
-            oam_q    <= oam[oam_raddr];
-            oam_ra_q <= oam_raddr[1:0];
-            if (oam_we) oam[oam_addr] <= reg_din;
+            oam_q    <= oam[oam_rd_at];
+            oam_ra_q <= oam_rd_at[1:0];
+        end else begin
+            ss_oam_rd_q <= oam[oam_rd_at];
+            if (ss_we) begin
+                oam_q    <= ss_i[SS_OAMQ  +: 8];
+                oam_ra_q <= ss_i[SS_OAMRA +: 2];
+            end
         end
     end
 
@@ -596,6 +666,9 @@ module ppu2c02 (
             reg       prio;
             reg       zero;
 
+            assign ss_o[(SS_SLOT + g*SS_SLOT_W) +: SS_SLOT_W] =
+                {cnt, rem, lo, hi, palette, prio, zero};
+
             always @(posedge clk or negedge rst_n) begin
                 if (!rst_n) begin
                     cnt     <= 8'd0;
@@ -605,6 +678,9 @@ module ppu2c02 (
                     palette <= 2'd0;
                     prio    <= 1'b0;
                     zero    <= 1'b0;
+                end else if (ss_we) begin
+                    {cnt, rem, lo, hi, palette, prio, zero}
+                        <= ss_i[(SS_SLOT + g*SS_SLOT_W) +: SS_SLOT_W];
                 end else if (en) begin
                     if (sp_load && (sp_slot == g)) begin
                         lo      <= sp_fetch_lo;
@@ -716,6 +792,18 @@ module ppu2c02 (
 
     integer i;
 
+    // The functional flops this `always` block owns, concatenated for the
+    // save-state. `oam_q`/`oam_ra_q` occupy the low ten bits of SS_SPR and
+    // are driven by the OAM process, so this block fills SS_SPR_HI and up.
+    assign ss_o[SS_REGS +: SS_REGS_W] =
+        {ctrl, mask, st_vblank, st_sprite0, st_overflow, v, t, fine_x, w,
+         read_buffer, fill_buffer, oam_addr, io_latch, vbl_q};
+    assign ss_o[SS_BG +: SS_BG_W] =
+        {nt_byte, at_byte, pat_lo, sr_lo, sr_hi, sr_al, sr_ah};
+    assign ss_o[SS_SPR_HI +: SS_SPR_HI_W] =
+        {sp_plane0, sec, sec_count, sec_zero, ev_state, ev_m, ev_first};
+    assign ss_o[SS_PAL +: SS_PAL_W] = pal;
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             ctrl        <= 8'd0;
@@ -750,6 +838,15 @@ module ppu2c02 (
             // program fills it before it shows a sprite.
             pal         <= 192'd0;
             sec         <= {256{1'b1}};
+        end else if (ss_we) begin
+            {ctrl, mask, st_vblank, st_sprite0, st_overflow, v, t, fine_x, w,
+             read_buffer, fill_buffer, oam_addr, io_latch, vbl_q}
+                <= ss_i[SS_REGS +: SS_REGS_W];
+            {nt_byte, at_byte, pat_lo, sr_lo, sr_hi, sr_al, sr_ah}
+                <= ss_i[SS_BG +: SS_BG_W];
+            {sp_plane0, sec, sec_count, sec_zero, ev_state, ev_m, ev_first}
+                <= ss_i[SS_SPR_HI +: SS_SPR_HI_W];
+            pal <= ss_i[SS_PAL +: SS_PAL_W];
         end else if (en) begin
             // ---- the flags the raster owns -------------------------
             vbl_q <= st_vblank;
