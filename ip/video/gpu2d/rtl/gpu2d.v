@@ -17,13 +17,12 @@
 //   And `irq`, a level for a PLIC source.
 //
 //   Inside: `gpu2d_scan` (the display), `gpu2d_engine` (command fetch and
-//   the drawing datapath) and `gpu2d_arb`, which puts the two onto the
-//   master port.
+//   the drawing datapath), up to three `gpu2d_dec` (a video decoder each,
+//   EN_JPEG, EN_MPEG2, EN_H264) and `gpu2d_arb`, which puts them onto the
+//   master port: the display first, then the decoders, the engine last.
 //
 // What it does not do
-//   No video decoding yet: the arbiter and the command set leave room
-//   for it (README.md, "Plugging in the decoders"). No bus errors: the
-//   bus has none.
+//   No bus errors: the bus has none.
 module gpu2d #(
     // The slave port's data width: 32 or 64.
     parameter DW       = 64,
@@ -48,7 +47,29 @@ module gpu2d #(
     // 64 to 4096. The widest SCALE source is LB_PIX - 3.
     parameter LB_PIX   = 2048,
     // RGB565 shown in the active area while the display is off.
-    parameter BORDER   = 0
+    parameter BORDER   = 0,
+    // The decoders: each 1 builds it, 0 builds nothing of it.
+    parameter EN_JPEG  = 0,
+    parameter EN_MPEG2 = 0,
+    parameter EN_H264  = 0,
+    // Their frame layout (frame_addr's luma tiles across and down; 40 x
+    // 23 holds 1280 x 720) and their slots.
+    parameter DEC_TW      = 40,
+    parameter DEC_TH      = 23,
+    parameter JPEG_NSLOT  = 3,
+    parameter MPEG2_NSLOT = 5,
+    parameter H264_NSLOT  = 6,
+    // h264_dec's own, passed through: Constrained Baseline by default.
+    parameter H264_MAX_W_MBS  = 80,
+    parameter H264_REORDER    = 16,
+    parameter H264_EOS_WAIT   = 4096,
+    parameter H264_EN_CABAC   = 0,
+    parameter H264_EN_B       = 0,
+    parameter H264_EN_8X8     = 0,
+    parameter H264_EN_WP      = 0,
+    parameter H264_EN_SCALING = 0,
+    parameter H264_EN_POC1    = 0,
+    parameter H264_PPS_IDS    = 1
 ) (
     input  wire            clk,
     input  wire            rst_n,
@@ -98,7 +119,25 @@ module gpu2d #(
                      R_SCTRL   = 6'h0C, R_SBASE   = 6'h0D, R_SSTRIDE = 6'h0E,
                      R_SWLO    = 6'h0F, R_SWHI    = 6'h10, R_SCUR    = 6'h11,
                      R_FRAMES  = 6'h12, R_UNDER   = 6'h13, R_SIZE    = 6'h14,
-                     R_PARAMS  = 6'h15;
+                     R_PARAMS  = 6'h15, R_DPARAMS = 6'h16, R_DLAYOUT = 6'h17,
+                     R_FBJ     = 6'h18, R_FBM     = 6'h19, R_FBH     = 6'h1A,
+                     R_DSTATUS = 6'h1B, R_PSIZE   = 6'h1C, R_PINFO   = 6'h1D,
+                     R_PPOC    = 6'h1E, R_DERR    = 6'h1F, R_HELD0   = 6'h20,
+                     R_HELD1   = 6'h21;
+
+    // The decoders' layout, as frame_addr derives it.
+    localparam integer TWQ         = (DEC_TW + 3) / 4;
+    localparam integer CTW         = (DEC_TW + 1) / 2;
+    localparam integer CTH         = (DEC_TH + 1) / 2;
+    localparam integer CTWQ        = (CTW + 3) / 4;
+    localparam integer FRAME_ROWS  = DEC_TH * TWQ + 2 * CTH * CTWQ;
+    localparam [12:0] FROWS_V = FRAME_ROWS;
+    localparam [6:0]  TW_V    = DEC_TW;
+    localparam [6:0]  TH_V    = DEC_TH;
+    localparam [2:0]  DEN     = {EN_H264 != 0, EN_MPEG2 != 0, EN_JPEG != 0};
+    localparam [4:0]  NSJ_V   = (EN_JPEG != 0) ? JPEG_NSLOT : 0;
+    localparam [4:0]  NSM_V   = (EN_MPEG2 != 0) ? MPEG2_NSLOT : 0;
+    localparam [4:0]  NSH_V   = (EN_H264 != 0) ? H264_NSLOT : 0;
 
     localparam [3:0]  LBA_V = $clog2(LB_PIX);
     localparam [3:0]  SLW_V = $clog2(LINES);
@@ -109,8 +148,9 @@ module gpu2d #(
 
     // ---- the registers ----
     reg           run;
-    reg  [4:0]    pend;
-    reg  [4:0]    en;
+    reg  [6:0]    pend;
+    reg  [6:0]    en;
+    reg  [AW-1:3] fb_j, fb_m, fb_h;
     reg  [AW-1:3] cbase;
     reg  [15:3]   csize;
     reg  [15:3]   ctail;
@@ -125,7 +165,7 @@ module gpu2d #(
 
     // ---- the blocks' outputs ----
     wire          e_rst_busy, e_rst_done, e_busy, e_halted, e_waiting;
-    wire [1:0]    e_err;
+    wire [2:0]    e_err;
     wire [15:3]   e_errat, e_head;
     wire [31:0]   e_fence;
     wire          e_fence_hit, e_err_hit, e_flip;
@@ -134,19 +174,69 @@ module gpu2d #(
     wire [AW-1:1] sc_base;
 
     // The address registers as 32-bit words, their unkept bits zero.
-    reg  [31:0]   v_cbase, v_sbase, v_swlo, v_swhi, v_scur;
+    reg  [31:0]   v_cbase, v_sbase, v_swlo, v_swhi, v_scur, v_fbj, v_fbm, v_fbh;
     always @* begin
         v_cbase = 32'd0;
         v_sbase = 32'd0;
         v_swlo  = 32'd0;
         v_swhi  = 32'd0;
         v_scur  = 32'd0;
+        v_fbj   = 32'd0;
+        v_fbm   = 32'd0;
+        v_fbh   = 32'd0;
         v_cbase[AW-1:3] = cbase;
         v_sbase[AW-1:1] = p_base;
         v_swlo[AW-1:3]  = p_wlo;
         v_swhi[AW-1:3]  = p_whi;
         v_scur[AW-1:1]  = sc_base;
+        v_fbj[AW-1:3]   = fb_j;
+        v_fbm[AW-1:3]   = fb_m;
+        v_fbh[AW-1:3]   = fb_h;
     end
+
+    // ---- the decoders' outputs (zero where one is not built) ----
+    wire [2:0]    d_go, d_pop, d_rel, d_fetching, d_vis, d_done, d_refused, d_rstb, d_err;
+    wire [AW-1:0] d_go_addr;
+    wire [31:0]   d_go_len;
+    wire          d_go_last;
+    wire [3:0]    d_rel_slot;
+    wire [1:0]    q_dec;
+    wire [3:0]    q_slot;
+    wire [31:0] ds_status;
+    wire [15:0] ds_vslot;
+    wire [127:0] ds_vpoc;
+    wire [47:0] ds_vw;
+    wire [47:0] ds_vh;
+    wire [7:0] ds_vfmt;
+    wire [27:0] ds_vx0;
+    wire [27:0] ds_vy0;
+    wire [3:0] ds_qheld;
+    wire [47:0] ds_qw;
+    wire [47:0] ds_qh;
+    wire [7:0] ds_qfmt;
+    wire [27:0] ds_qx0;
+    wire [27:0] ds_qy0;
+    wire [63:0] ds_held;
+    wire [3:0] ds_curv;
+    wire [15:0] ds_curs;
+    wire [4*QW-1:0] ds_fb;
+    assign ds_fb[(0)*QW +: QW] = fb_j;
+    assign ds_fb[(1)*QW +: QW] = fb_m;
+    assign ds_fb[(2)*QW +: QW] = fb_h;
+    assign ds_fb[(3)*QW +: QW] = {(AW-3){1'b0}};
+
+    // What the last DEC_WAIT found, and the refusal halted on.
+    wire          pic_valid, pic_ended, pic_hit;
+    wire [1:0]    pic_dec, pic_fmt;
+    wire [3:0]    pic_slot;
+    wire [11:0]   pic_w, pic_h;
+    wire [6:0]    pic_x0, pic_y0;
+    wire [31:0]   pic_poc;
+    wire [7:0]    derr_status;
+    wire [1:0]    derr_dec;
+
+    // CTRL[1] reads 1 until the engine and every decoder are out of reset.
+    wire          rst_busy = e_rst_busy || (|d_rstb);
 
     // ---- a register's value, by word offset ----
     function [31:0] rd32;
@@ -156,12 +246,12 @@ module gpu2d #(
             if (w[9:6] == 4'd0) begin
                 case (w[5:0])
                 R_ID:      rd32 = 32'h4750_3244;
-                R_VERSION: rd32 = 32'h0000_0001;
-                R_CTRL:    rd32 = {30'd0, e_rst_busy, run};
-                R_STATUS:  rd32 = {20'd0, 2'd0, e_err, 3'd0, sc_en, p_commit,
+                R_VERSION: rd32 = 32'h0000_0002;
+                R_CTRL:    rd32 = {30'd0, rst_busy, run};
+                R_STATUS:  rd32 = {21'd0, e_err, 3'd0, sc_en, p_commit,
                                    e_waiting, e_halted, e_busy};
-                R_PEND:    rd32 = {27'd0, pend};
-                R_EN:      rd32 = {27'd0, en};
+                R_PEND:    rd32 = {25'd0, pend};
+                R_EN:      rd32 = {25'd0, en};
                 R_CBASE:   rd32 = v_cbase;
                 R_CSIZE:   rd32 = {16'd0, csize, 3'd0};
                 R_CHEAD:   rd32 = {16'd0, e_head, 3'd0};
@@ -178,6 +268,20 @@ module gpu2d #(
                 R_UNDER:   rd32 = {16'd0, unders};
                 R_SIZE:    rd32 = {VA_V, HA_V};
                 R_PARAMS:  rd32 = {8'd0, DW_V, SLW_V, LBA_V, AW_V};
+                R_DPARAMS: rd32 = {3'd0, NSH_V, 3'd0, NSM_V, 3'd0, NSJ_V, 5'd0, DEN};
+                R_DLAYOUT: rd32 = {3'd0, FROWS_V, 1'b0, TH_V, 1'b0, TW_V};
+                R_FBJ:     rd32 = v_fbj;
+                R_FBM:     rd32 = v_fbm;
+                R_FBH:     rd32 = v_fbh;
+                R_DSTATUS: rd32 = {1'b0, d_done, 1'b0, d_fetching,
+                                   ds_status[(2)*8 +: 8], ds_status[(1)*8 +: 8], ds_status[(0)*8 +: 8]};
+                R_PSIZE:   rd32 = {4'd0, pic_h, 4'd0, pic_w};
+                R_PINFO:   rd32 = {1'b0, pic_y0, 1'b0, pic_x0, 6'd0, pic_ended, pic_valid,
+                                   pic_dec, pic_fmt, pic_slot};
+                R_PPOC:    rd32 = pic_poc;
+                R_DERR:    rd32 = {22'd0, derr_dec, derr_status};
+                R_HELD0:   rd32 = {ds_held[(1)*16 +: 16], ds_held[(0)*16 +: 16]};
+                R_HELD1:   rd32 = {16'd0, ds_held[(2)*16 +: 16]};
                 default:   rd32 = 32'd0;
                 endcase
             end
@@ -220,8 +324,11 @@ module gpu2d #(
             s_ready  <= 1'b0;
             s_rdata  <= {DW{1'b0}};
             run      <= 1'b0;
-            pend     <= 5'd0;
-            en       <= 5'd0;
+            pend     <= 7'd0;
+            en       <= 7'd0;
+            fb_j     <= {QW{1'b0}};
+            fb_m     <= {QW{1'b0}};
+            fb_h     <= {QW{1'b0}};
             cbase    <= {QW{1'b0}};
             csize    <= 13'd0;
             ctail    <= 13'd0;
@@ -271,11 +378,23 @@ module gpu2d #(
                         end
                         R_PEND: begin
                             mg = merge(32'd0, wd, wb);
-                            pend <= pend & ~mg[4:0];
+                            pend <= pend & ~mg[6:0];
                         end
                         R_EN: begin
-                            mg = merge({27'd0, en}, wd, wb);
-                            en <= mg[4:0];
+                            mg = merge({25'd0, en}, wd, wb);
+                            en <= mg[6:0];
+                        end
+                        R_FBJ: begin
+                            mg = merge(v_fbj, wd, wb);
+                            fb_j <= mg[AW-1:3];
+                        end
+                        R_FBM: begin
+                            mg = merge(v_fbm, wd, wb);
+                            fb_m <= mg[AW-1:3];
+                        end
+                        R_FBH: begin
+                            mg = merge(v_fbh, wd, wb);
+                            fb_h <= mg[AW-1:3];
                         end
                         R_CBASE: begin
                             mg = merge(v_cbase, wd, wb);
@@ -327,6 +446,8 @@ module gpu2d #(
             if (sc_taken)    pend[2] <= 1'b1;
             if (e_err_hit)   pend[3] <= 1'b1;
             if (sc_late)     pend[4] <= 1'b1;
+            if (pic_hit)     pend[5] <= 1'b1;
+            if (|d_err)      pend[6] <= 1'b1;
 
             irq <= |(pend & en);
         end
@@ -341,9 +462,98 @@ module gpu2d #(
     wire [AW-1:3] e_addr;
     wire [63:0]   e_wdata;
     wire [7:0]    e_be;
-    wire [1:0]    c_ready;
+    wire [4:0]    c_ready;
     wire [63:0]   c_rdata;
     wire [QW-1:0] mq;
+    // The decoders' client ports: clients 1 to 3 of the arbiter.
+    wire [2:0]    dc_req, dc_we;
+    wire [3*QW-1:0] dc_addr;
+    wire [3*64-1:0] dc_wdata;
+    wire [3*8-1:0]  dc_be;
+
+
+    genvar gd;
+    generate
+        for (gd = 0; gd < 3; gd = gd + 1) begin : g_dec
+            localparam integer ON = (gd == 0) ? EN_JPEG : (gd == 1) ? EN_MPEG2 : EN_H264;
+            localparam integer NS = (gd == 0) ? JPEG_NSLOT : (gd == 1) ? MPEG2_NSLOT : H264_NSLOT;
+            if (ON != 0) begin : on
+                gpu2d_dec #(
+                    .KIND (gd), .AW (AW), .TW (DEC_TW), .TH (DEC_TH), .NSLOT (NS),
+                    .MAX_W_MBS (H264_MAX_W_MBS), .REORDER (H264_REORDER),
+                    .EOS_WAIT (H264_EOS_WAIT), .EN_CABAC (H264_EN_CABAC),
+                    .EN_B (H264_EN_B), .EN_8X8 (H264_EN_8X8), .EN_WP (H264_EN_WP),
+                    .EN_SCALING (H264_EN_SCALING), .EN_POC1 (H264_EN_POC1),
+                    .PPS_IDS (H264_PPS_IDS)
+                ) u_dec (
+                    .clk (clk), .rst_n (rst_n),
+                    .srst (srst), .rst_busy (d_rstb[gd]),
+                    .go (d_go[gd]), .go_addr (d_go_addr), .go_len (d_go_len),
+                    .go_last (d_go_last), .fetching (d_fetching[gd]),
+                    .fbase (ds_fb[(gd)*QW +: QW]),
+                    .vis (d_vis[gd]), .v_slot (ds_vslot[(gd)*4 +: 4]), .v_poc (ds_vpoc[(gd)*32 +: 32]),
+                    .v_w (ds_vw[(gd)*12 +: 12]), .v_h (ds_vh[(gd)*12 +: 12]), .v_fmt (ds_vfmt[(gd)*2 +: 2]),
+                    .v_x0 (ds_vx0[(gd)*7 +: 7]), .v_y0 (ds_vy0[(gd)*7 +: 7]), .pop (d_pop[gd]),
+                    .rel (d_rel[gd]), .rel_slot (d_rel_slot), .q_slot (q_slot),
+                    .q_held (ds_qheld[(gd)*1 +: 1]), .q_w (ds_qw[(gd)*12 +: 12]), .q_h (ds_qh[(gd)*12 +: 12]),
+                    .q_fmt (ds_qfmt[(gd)*2 +: 2]), .q_x0 (ds_qx0[(gd)*7 +: 7]), .q_y0 (ds_qy0[(gd)*7 +: 7]),
+                    .held (ds_held[(gd)*16 +: 16]), .cur_v (ds_curv[(gd)*1 +: 1]), .cur_slot (ds_curs[(gd)*4 +: 4]),
+                    .done (d_done[gd]), .status (ds_status[(gd)*8 +: 8]),
+                    .refused (d_refused[gd]), .err_rise (d_err[gd]),
+                    .c_req (dc_req[gd]), .c_we (dc_we[gd]),
+                    .c_addr (dc_addr[gd*QW +: QW]), .c_wdata (dc_wdata[gd*64 +: 64]),
+                    .c_be (dc_be[gd*8 +: 8]), .c_ready (c_ready[gd+1]), .c_rdata (c_rdata)
+                );
+            end else begin : off
+                assign d_rstb[gd] = 1'b0;
+                assign d_fetching[gd] = 1'b0;
+                assign d_vis[gd] = 1'b0;
+                assign d_done[gd] = 1'b0;
+                assign d_refused[gd] = 1'b0;
+                assign d_err[gd] = 1'b0;
+                assign ds_status[(gd)*8 +: 8] = 8'd0;
+                assign ds_vslot[(gd)*4 +: 4] = 4'd0;
+                assign ds_vpoc[(gd)*32 +: 32] = 32'd0;
+                assign ds_vw[(gd)*12 +: 12] = 12'd0;
+                assign ds_vh[(gd)*12 +: 12] = 12'd0;
+                assign ds_vfmt[(gd)*2 +: 2] = 2'd0;
+                assign ds_vx0[(gd)*7 +: 7] = 7'd0;
+                assign ds_vy0[(gd)*7 +: 7] = 7'd0;
+                assign ds_qheld[(gd)*1 +: 1] = 1'b0;
+                assign ds_qw[(gd)*12 +: 12] = 12'd0;
+                assign ds_qh[(gd)*12 +: 12] = 12'd0;
+                assign ds_qfmt[(gd)*2 +: 2] = 2'd0;
+                assign ds_qx0[(gd)*7 +: 7] = 7'd0;
+                assign ds_qy0[(gd)*7 +: 7] = 7'd0;
+                assign ds_held[(gd)*16 +: 16] = 16'd0;
+                assign ds_curv[(gd)*1 +: 1] = 1'b0;
+                assign ds_curs[(gd)*4 +: 4] = 4'd0;
+                assign dc_req[gd] = 1'b0;
+                assign dc_we[gd] = 1'b0;
+                assign dc_addr[gd*QW +: QW] = {QW{1'b0}};
+                assign dc_wdata[gd*64 +: 64] = 64'd0;
+                assign dc_be[gd*8 +: 8] = 8'd0;
+            end
+        end
+    endgenerate
+    // The fourth decoder number names none.
+    assign ds_status[(3)*8 +: 8] = 8'd0;
+    assign ds_vslot[(3)*4 +: 4] = 4'd0;
+    assign ds_vpoc[(3)*32 +: 32] = 32'd0;
+    assign ds_vw[(3)*12 +: 12] = 12'd0;
+    assign ds_vh[(3)*12 +: 12] = 12'd0;
+    assign ds_vfmt[(3)*2 +: 2] = 2'd0;
+    assign ds_vx0[(3)*7 +: 7] = 7'd0;
+    assign ds_vy0[(3)*7 +: 7] = 7'd0;
+    assign ds_qheld[(3)*1 +: 1] = 1'b0;
+    assign ds_qw[(3)*12 +: 12] = 12'd0;
+    assign ds_qh[(3)*12 +: 12] = 12'd0;
+    assign ds_qfmt[(3)*2 +: 2] = 2'd0;
+    assign ds_qx0[(3)*7 +: 7] = 7'd0;
+    assign ds_qy0[(3)*7 +: 7] = 7'd0;
+    assign ds_held[(3)*16 +: 16] = 16'd0;
+    assign ds_curv[(3)*1 +: 1] = 1'b0;
+    assign ds_curs[(3)*4 +: 4] = 4'd0;
 
     gpu2d_scan #(
         .AW (AW),
@@ -362,7 +572,10 @@ module gpu2d #(
         .vid_sof (vid_sof), .vid_sol (vid_sol), .vid_pixel (vid_pixel)
     );
 
-    gpu2d_engine #(.AW (AW), .LB_PIX (LB_PIX)) u_engine (
+    gpu2d_engine #(
+        .AW (AW), .LB_PIX (LB_PIX), .DEC_TW (DEC_TW), .DEC_TH (DEC_TH),
+        .YUV (DEN != 3'd0)
+    ) u_engine (
         .clk (clk), .rst_n (rst_n),
         .srst (srst), .rst_busy (e_rst_busy), .rst_done (e_rst_done),
         .run (run), .cmd_base (cbase), .cmd_size (csize), .cmd_tail (ctail),
@@ -373,16 +586,34 @@ module gpu2d #(
         .flip_req (e_flip), .flip_base (e_flip_base),
         .vsync (sc_vsync), .taken (sc_taken),
         .e_req (e_req), .e_we (e_we), .e_addr (e_addr), .e_wdata (e_wdata),
-        .e_be (e_be), .e_ready (c_ready[1]), .e_rdata (c_rdata)
+        .e_be (e_be), .e_ready (c_ready[4]), .e_rdata (c_rdata),
+        .dec_en (DEN),
+        .d_go (d_go), .d_go_addr (d_go_addr), .d_go_len (d_go_len), .d_go_last (d_go_last),
+        .d_pop (d_pop), .d_rel (d_rel), .d_rel_slot (d_rel_slot),
+        .d_fetching (d_fetching), .d_vis (d_vis), .d_done (d_done),
+        .d_refused (d_refused), .d_rstb (d_rstb),
+        .q_dec (q_dec), .q_slot (q_slot),
+        .q_status (ds_status[(q_dec)*8 +: 8]), .q_fbase (ds_fb[(q_dec)*QW +: QW]),
+        .v_slot (ds_vslot[(q_dec)*4 +: 4]), .v_poc (ds_vpoc[(q_dec)*32 +: 32]),
+        .v_w (ds_vw[(q_dec)*12 +: 12]), .v_h (ds_vh[(q_dec)*12 +: 12]), .v_fmt (ds_vfmt[(q_dec)*2 +: 2]),
+        .v_x0 (ds_vx0[(q_dec)*7 +: 7]), .v_y0 (ds_vy0[(q_dec)*7 +: 7]),
+        .q_held (ds_qheld[(q_dec)*1 +: 1]), .q_w (ds_qw[(q_dec)*12 +: 12]), .q_h (ds_qh[(q_dec)*12 +: 12]),
+        .q_fmt (ds_qfmt[(q_dec)*2 +: 2]), .q_x0 (ds_qx0[(q_dec)*7 +: 7]), .q_y0 (ds_qy0[(q_dec)*7 +: 7]),
+        .q_cur_v (ds_curv[(q_dec)*1 +: 1]), .q_cur_slot (ds_curs[(q_dec)*4 +: 4]),
+        .pic_valid (pic_valid), .pic_ended (pic_ended), .pic_dec (pic_dec),
+        .pic_slot (pic_slot), .pic_fmt (pic_fmt), .pic_w (pic_w), .pic_h (pic_h),
+        .pic_x0 (pic_x0), .pic_y0 (pic_y0), .pic_poc (pic_poc), .pic_hit (pic_hit),
+        .derr_status (derr_status), .derr_dec (derr_dec)
     );
 
-    gpu2d_arb #(.NC (2), .QW (QW)) u_arb (
+    // Client 0 the display, 1 to 3 the decoders, 4 the engine.
+    gpu2d_arb #(.NC (5), .QW (QW)) u_arb (
         .clk (clk), .rst_n (rst_n),
-        .c_req   ({e_req, sc_req}),
-        .c_we    ({e_we, 1'b0}),
-        .c_addr  ({e_addr, sc_addr}),
-        .c_wdata ({e_wdata, 64'd0}),
-        .c_be    ({e_be, 8'hFF}),
+        .c_req   ({e_req, dc_req, sc_req}),
+        .c_we    ({e_we, dc_we, 1'b0}),
+        .c_addr  ({e_addr, dc_addr, sc_addr}),
+        .c_wdata ({e_wdata, dc_wdata, 64'd0}),
+        .c_be    ({e_be, dc_be, 8'hFF}),
         .c_ready (c_ready),
         .c_rdata (c_rdata),
         .m_req (m_req), .m_we (m_we), .m_addr (mq),

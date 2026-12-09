@@ -6,27 +6,39 @@
 # out as a pixel stream with timing (DE, HSYNC, VSYNC, start of frame and
 # of line) for a display client such as a MIPI DSI one.
 #
+# The video decoders (jpeg_dec, mpeg2_dec, h264_dec) can be built into
+# it, each behind a parameter: the GPU feeds a decoder its bitstream from
+# memory, waits for a picture, and converts and scales it into an RGB565
+# rectangle (YUV_BLIT), so the CPU never talks to a decoder.
+#
 # Registers on the request/ready slave port of the platform blocks
 # (32 or 64 bits wide), every memory access through one master port in
 # rv64imac's data-port shape, an interrupt line for a PLIC.
 #
-# README.md is the specification: registers, commands, the scaling
-# arithmetic, the pixel stream, the two clocks, and what was checked.
+# README.md is the specification: registers, commands, the scaling and
+# colour arithmetic, the pixel stream, the two clocks, and what was
+# checked.
 name gpu2d
-version 0.1.0
+version 0.2.0
 license MIT
-description "Basic 2D GPU: fill, overlap-safe copy with colour key, nearest and bilinear scale into RGB565 surfaces from a command ring in memory; a display with pan, wrap and vsync flip as a timed pixel stream; 32/64-bit request/ready slave registers, one 64-bit master port, PLIC interrupt"
+description "Basic 2D GPU: fill, overlap-safe copy with colour key, nearest and bilinear scale into RGB565 surfaces from a command ring in memory; optional JPEG, MPEG-2 and H.264 decoders driven from the ring, their pictures converted and scaled into RGB565 (YUV_BLIT); a display with pan, wrap and vsync flip as a timed pixel stream; 32/64-bit request/ready slave registers, one 64-bit master port, PLIC interrupt"
 
 top gpu2d
 target xc7
 
 source rtl/gpu2d_arb.v
 source rtl/gpu2d_scan.v
+source rtl/gpu2d_ycc.v
 source rtl/gpu2d_engine.v
+source rtl/gpu2d_dec.v
 source rtl/gpu2d.v
 
 depends ram_wrapper ^1.0.0
 depends cdc_sync ^1.0.0
+depends sdram_burst ^1.0.0
+depends jpeg_dec ^0.1.0
+depends mpeg2_dec ^0.1.0
+depends h264_dec ^0.1.0
 
 param DW int 64 32..64
 param AW int 32 17..32
@@ -43,6 +55,24 @@ param VS_POL int 0 0..1
 param LINES int 4 2..8
 param LB_PIX int 2048 64..4096
 param BORDER int 0 0..65535
+param EN_JPEG int 0 0..1
+param EN_MPEG2 int 0 0..1
+param EN_H264 int 0 0..1
+param DEC_TW int 40 1..64
+param DEC_TH int 23 1..64
+param JPEG_NSLOT int 3 2..16
+param MPEG2_NSLOT int 5 4..16
+param H264_NSLOT int 6 3..16
+param H264_MAX_W_MBS int 80 1..128
+param H264_REORDER int 16 0..16
+param H264_EOS_WAIT int 4096 64..65535
+param H264_EN_CABAC int 0 0..1
+param H264_EN_B int 0 0..1
+param H264_EN_8X8 int 0 0..1
+param H264_EN_WP int 0 0..1
+param H264_EN_SCALING int 0 0..1
+param H264_EN_POC1 int 0 0..1
+param H264_PPS_IDS int 1 1..256
 
 port clk in
 port rst_n in

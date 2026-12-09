@@ -38,14 +38,29 @@
 //   two row buffers by the row's parity, so that consecutive destination
 //   rows that need the same source rows read them once.
 //
+//   The decoders (README.md, "The decoders"): DEC_START hands a decoder
+//   a chunk of bitstream, DEC_WAIT waits for its next picture (or the
+//   stream's end, or a refusal) and takes it, DEC_RELEASE gives a slot
+//   back. YUV_BLIT is SCALE with another row loader: a source row is
+//   read from the decoder's tiled frame (`frame_addr`'s layout), a
+//   doubleword of luma and, as the format needs, one of Cb and one of
+//   Cr, and each pixel goes through `gpu2d_ycc` into RGB565 before it is
+//   written into the row buffer. From the row buffers on, it is SCALE.
+//
 // What it does not do
 //   One request at a time on its port, as the port is. A source row of
-//   a SCALE must fit a row buffer: at most LB_PIX - 3 pixels, else the
-//   command fails. No YUV yet (README.md, "Plugging in the decoders").
+//   a SCALE must fit a row buffer: at most LB_PIX - 3 pixels (LB_PIX - 7
+//   for YUV_BLIT), else the command fails. The YUV row loader does not
+//   overlap its reads with its conversion.
 module gpu2d_engine #(
     parameter AW     = 32,
     // Pixels a row buffer holds: a power of two, 64 to 4096.
-    parameter LB_PIX = 2048
+    parameter LB_PIX = 2048,
+    // The decoders' frame layout (frame_addr's TW and TH).
+    parameter DEC_TW = 40,
+    parameter DEC_TH = 23,
+    // 0: no decoder is built, and neither is YUV_BLIT's row loader.
+    parameter YUV    = 1
 ) (
     input  wire          clk,
     input  wire          rst_n,
@@ -67,7 +82,7 @@ module gpu2d_engine #(
     output wire          busy,
     output reg           halted,
     output wire          waiting,
-    output reg  [1:0]    err_code,
+    output reg  [2:0]    err_code,
     output reg  [15:3]   err_at,
     output reg  [31:0]   fence,
     output reg           fence_hit,
@@ -86,12 +101,64 @@ module gpu2d_engine #(
     output wire [63:0]   e_wdata,
     output wire [7:0]    e_be,
     input  wire          e_ready,
-    input  wire [63:0]   e_rdata
+    input  wire [63:0]   e_rdata,
+
+    // ---- the decoders (bit d: JPEG 0, MPEG-2 1, H.264 2) ----
+    input  wire [2:0]    dec_en,       // built
+    output reg  [2:0]    d_go,         // a chunk, with the three below
+    output reg  [AW-1:0] d_go_addr,
+    output reg  [31:0]   d_go_len,
+    output reg           d_go_last,
+    output reg  [2:0]    d_pop,        // take the picture offered
+    output reg  [2:0]    d_rel,        // give d_rel_slot back
+    output reg  [3:0]    d_rel_slot,
+    input  wire [2:0]    d_fetching,
+    input  wire [2:0]    d_vis,
+    input  wire [2:0]    d_done,
+    input  wire [2:0]    d_refused,
+    input  wire [2:0]    d_rstb,
+    // The decoder the command in hand names, and the slot it names: the
+    // signals below are that decoder's, chosen outside.
+    output wire [1:0]    q_dec,
+    output wire [3:0]    q_slot,
+    input  wire [7:0]    q_status,
+    input  wire [AW-1:3] q_fbase,
+    input  wire [3:0]    v_slot,
+    input  wire [31:0]   v_poc,
+    input  wire [11:0]   v_w,
+    input  wire [11:0]   v_h,
+    input  wire [1:0]    v_fmt,
+    input  wire [6:0]    v_x0,
+    input  wire [6:0]    v_y0,
+    input  wire          q_held,
+    input  wire [11:0]   q_w,
+    input  wire [11:0]   q_h,
+    input  wire [1:0]    q_fmt,
+    input  wire [6:0]    q_x0,
+    input  wire [6:0]    q_y0,
+    input  wire          q_cur_v,
+    input  wire [3:0]    q_cur_slot,
+    // What the last DEC_WAIT found.
+    output reg           pic_valid,
+    output reg           pic_ended,
+    output reg  [1:0]    pic_dec,
+    output reg  [3:0]    pic_slot,
+    output reg  [1:0]    pic_fmt,
+    output reg  [11:0]   pic_w,
+    output reg  [11:0]   pic_h,
+    output reg  [6:0]    pic_x0,
+    output reg  [6:0]    pic_y0,
+    output reg  [31:0]   pic_poc,
+    output reg           pic_hit,
+    // The refusal the engine halted on.
+    output reg  [7:0]    derr_status,
+    output reg  [1:0]    derr_dec
 );
     localparam LBA = $clog2(LB_PIX);   // a pixel's place in a row buffer
     localparam LBW = LBA - 2;          // a word's place in one bank
     localparam [17:0] SEGN  = LB_PIX - 4;
     localparam [15:0] SWMAX = LB_PIX - 3;
+    localparam [15:0] YWMAX = LB_PIX - 7;
 
     // ---- opcodes (README.md, "Commands") ----
     localparam [7:0] OP_NOP    = 8'h00;
@@ -103,11 +170,18 @@ module gpu2d_engine #(
     localparam [7:0] OP_FLIP   = 8'h06;
     localparam [7:0] OP_VSYNC  = 8'h07;
     localparam [7:0] OP_FENCE  = 8'h08;
+    localparam [7:0] OP_DSTART = 8'h10;
+    localparam [7:0] OP_DWAIT  = 8'h11;
+    localparam [7:0] OP_YUV    = 8'h12;
+    localparam [7:0] OP_DREL   = 8'h13;
 
     // ---- error codes ----
-    localparam [1:0] E_OPCODE  = 2'd1;
-    localparam [1:0] E_WIDE    = 2'd2;
-    localparam [1:0] E_OUTSIDE = 2'd3;
+    localparam [2:0] E_OPCODE  = 3'd1;
+    localparam [2:0] E_WIDE    = 3'd2;
+    localparam [2:0] E_OUTSIDE = 3'd3;
+    localparam [2:0] E_NODEC   = 3'd4;
+    localparam [2:0] E_REFUSED = 3'd5;
+    localparam [2:0] E_SLOT    = 3'd6;
 
     // ---- states ----
     localparam [5:0] S_IDLE  = 6'd0,  S_FETCH = 6'd1,  S_EXEC  = 6'd2,
@@ -123,7 +197,11 @@ module gpu2d_engine #(
                      S_T3    = 6'd30, S_T3B   = 6'd31, S_T4    = 6'd32,
                      S_T4B   = 6'd33, S_T5    = 6'd34, S_T6    = 6'd35,
                      S_TN    = 6'd36, S_W3    = 6'd37, S_W4    = 6'd38,
-                     S_W5    = 6'd39;
+                     S_W5    = 6'd39, S_DS    = 6'd40, S_DW    = 6'd41,
+                     S_YS    = 6'd42, S_YA    = 6'd43, S_YB    = 6'd44,
+                     S_YRY   = 6'd45, S_YC0   = 6'd46, S_YRB   = 6'd47,
+                     S_YC1   = 6'd48, S_YRR   = 6'd49, S_YCV   = 6'd50,
+                     S_YDR   = 6'd51;
 
     reg  [5:0]  state;
     reg  [5:0]  ret;        // where LOAD and RUN return to
@@ -165,6 +243,15 @@ module gpu2d_engine #(
     reg  [7:0]    fy;
     reg  [15:0]   tag0, tag1;   // the source row in each row buffer
     reg           tv0, tv1;
+    // YUV_BLIT: the picture's slot, format, size and origin, the matrix,
+    // and the decoder's frame base.
+    reg           m_yuv;
+    reg  [3:0]    m_slot;
+    reg  [1:0]    m_fmt;
+    reg  [1:0]    m_mat;
+    reg  [11:0]   p_w, p_h;
+    reg  [6:0]    p_x0, p_y0;
+    reg  [AW-1:3] m_fb;
 
     // Byte offsets of the clipped corners and of the segment in hand.
     wire [AW-1:0] cx2   = {{(AW-17){1'b0}}, cx[15:0], 1'b0};
@@ -196,11 +283,60 @@ module gpu2d_engine #(
     reg           ld_buf;       // into row buffer 0 or 1
     reg  [AW-1:3] ld_a;
     reg  [LBW:0]  ld_k, ld_words;
-    reg  [1:0]    bo0, bo1;     // each row buffer's first pixel lane
+    reg  [2:0]    bo0, bo1;     // each row buffer's first pixel's place
+
+    // ---- the YUV row loader ----
+    reg  [10:0]   yl_x, yl_y;   // the next luma doubleword's first pixel, the row
+    reg  [LBW:0]  yl_n;         // luma doublewords left in the row
+    reg           yl_first;
+    reg  [LBW:0]  yk;           // the next row buffer word
+    reg  [2:0]    yc_i;         // the pixel of the doubleword being fed
+    reg  [63:0]   ydw, cbdw, crdw;
+    reg  [1:0]    fa_plane;
+    reg  [10:0]   fa_x, fa_y;
+    wire [23:0]   fa_addr;
+    wire [4:0]    fa_run;
+    localparam ON = (YUV != 0);
+    reg           f_v, y_v1, y_v2, y_v3;
+    reg  [7:0]    f_y, f_cb, f_cr;
+    wire [15:0]   y_rgb;
+    generate
+        if (ON) begin : g_yuv
+            frame_addr #(.TW(DEC_TW), .TH(DEC_TH)) u_fa (
+                .frame ({1'b0, m_slot}), .plane (fa_plane), .x (fa_x), .y (fa_y),
+                .addr (fa_addr), .run (fa_run)
+            );
+            gpu2d_ycc u_ycc (
+                .clk (clk), .en (1'b1), .mat (m_mat),
+                .y (f_y), .cb (f_cb), .cr (f_cr), .rgb (y_rgb)
+            );
+        end else begin : g_noyuv
+            assign fa_addr = 24'd0;
+            assign fa_run  = 5'd0;
+            assign y_rgb   = 16'd0;
+        end
+    endgenerate
+    wire unused_run = &{1'b0, fa_run};
+    wire [AW-1:3] fa_dw = m_fb + {{(AW-25){1'b0}}, fa_addr[23:2]};
+
+    // The pixel fed: its luma, and the chroma it takes (README.md, "The
+    // colour conversion": 4:2:0 and 4:2:2 repeat each chroma sample over
+    // two luma columns; grey takes 128).
+    wire [2:0]    yc_ci = (m_fmt == 2'd3) ? yc_i : {yl_x[3], yc_i[2:1]};
+    // Four converted pixels make a row buffer word in each bank.
+    reg  [1:0]    gk;
+    reg  [15:0]   gp0, gp1, gp2;
+    wire          yw_we = y_v3 && (gk == 2'd3);
+    wire [31:0]   yw_e  = {gp2, gp0};
+    wire [31:0]   yw_o  = {y_rgb, gp1};
+    wire          y_empty = !f_v && !y_v1 && !y_v2 && !y_v3;
 
     // Words a row load reads: its first pixel's lane, its pixels, and
     // three to round up, in fours.
     wire [LBW+2:0] ld_sum = {{(LBW+1){1'b0}}, ld_addr[2:1]} + ld_n[LBW+2:0] + 3'd3;
+    // Luma doublewords a YUV row reads: its first pixel's place in its
+    // doubleword, its pixels, and seven to round up, in eights.
+    wire [LBW+2:0] yl_sum = {{LBW{1'b0}}, qx[2:0]} + sw[LBW+2:0] + 3'd7;
 
     // ---- the run ----
     reg  [15:0]   g_n;          // pixels still to generate
@@ -238,11 +374,12 @@ module gpu2d_engine #(
     // =================================================================
     wire in_fetch = (state == S_FETCH) && (cmd_head != cmd_tail);
     wire in_load  = (state == S_LOAD);
+    wire in_yreq  = (state == S_YRY) || (state == S_YRB) || (state == S_YRR);
     wire in_write = (state == S_RUN) && wb_v;
-    assign e_req   = in_fetch || in_load || in_write;
+    assign e_req   = in_fetch || in_load || in_yreq || in_write;
     assign e_we    = (state == S_RUN);
     assign e_addr  = (state == S_FETCH) ? cmd_base + {{(AW-16){1'b0}}, cmd_head}
-                   : (state == S_LOAD)  ? ld_a : wb_a;
+                   : (in_load || in_yreq) ? ld_a : wb_a;
     assign e_wdata = wb_d;
     // Reads ask for the whole doubleword; a write for the lanes it fills.
     assign e_be    = (state == S_RUN) ? wb_be : 8'hFF;
@@ -256,6 +393,11 @@ module gpu2d_engine #(
     wire        ld_we = in_load && e_ready;
     wire [31:0] ld_e  = {e_rdata[47:32], e_rdata[15:0]};
     wire [31:0] ld_o  = {e_rdata[63:48], e_rdata[31:16]};
+    // A row buffer is written by a load or by the YUV loader.
+    wire           rb_we = ld_we || yw_we;
+    wire [LBW-1:0] rb_wa = m_yuv ? yk[LBW-1:0] : ld_k[LBW-1:0];
+    wire [31:0]    rb_e  = m_yuv ? yw_e : ld_e;
+    wire [31:0]    rb_o  = m_yuv ? yw_o : ld_o;
 
     // The generator's sample: nearest is the position's floor; bilinear
     // the floor of half a pixel less, its fraction the weight, clamped
@@ -268,30 +410,30 @@ module gpu2d_engine #(
     wire [7:0]  g_fx  = m_bil ? g_v[15:8] : 8'd0;
     // In each row buffer: the pixel, its right-hand neighbour, and which
     // of the two is the even one.
-    wire [LBA-1:0] g_i0  = {{(LBA-2){1'b0}}, bo0} + g_a;
+    wire [LBA-1:0] g_i0  = {{(LBA-3){1'b0}}, bo0} + g_a;
     wire [LBA-1:0] g_i0n = g_i0 + 1'b1;
     wire [LBA-1:0] g_e0  = g_i0[0] ? g_i0n : g_i0;
     wire [LBA-1:0] g_o0  = g_i0[0] ? g_i0 : g_i0n;
-    wire [LBA-1:0] g_i1  = {{(LBA-2){1'b0}}, bo1} + g_a;
+    wire [LBA-1:0] g_i1  = {{(LBA-3){1'b0}}, bo1} + g_a;
     wire [LBA-1:0] g_i1n = g_i1 + 1'b1;
     wire [LBA-1:0] g_e1  = g_i1[0] ? g_i1n : g_i1;
     wire [LBA-1:0] g_o1  = g_i1[0] ? g_i1 : g_i1n;
 
     wire [31:0] q_e0, q_o0, q_e1, q_o1;
     ram_sdp #(.WIDTH(32), .DEPTH(LB_PIX / 4)) u_e0 (
-        .wr_clk (clk), .wr_en (ld_we && !ld_buf), .wr_addr (ld_k[LBW-1:0]), .wr_data (ld_e),
+        .wr_clk (clk), .wr_en (rb_we && !ld_buf), .wr_addr (rb_wa), .wr_data (rb_e),
         .rd_clk (clk), .rd_en (adv), .rd_addr (g_e0[LBA-1:2]), .rd_data (q_e0)
     );
     ram_sdp #(.WIDTH(32), .DEPTH(LB_PIX / 4)) u_o0 (
-        .wr_clk (clk), .wr_en (ld_we && !ld_buf), .wr_addr (ld_k[LBW-1:0]), .wr_data (ld_o),
+        .wr_clk (clk), .wr_en (rb_we && !ld_buf), .wr_addr (rb_wa), .wr_data (rb_o),
         .rd_clk (clk), .rd_en (adv), .rd_addr (g_o0[LBA-1:2]), .rd_data (q_o0)
     );
     ram_sdp #(.WIDTH(32), .DEPTH(LB_PIX / 4)) u_e1 (
-        .wr_clk (clk), .wr_en (ld_we && ld_buf), .wr_addr (ld_k[LBW-1:0]), .wr_data (ld_e),
+        .wr_clk (clk), .wr_en (rb_we && ld_buf), .wr_addr (rb_wa), .wr_data (rb_e),
         .rd_clk (clk), .rd_en (adv), .rd_addr (g_e1[LBA-1:2]), .rd_data (q_e1)
     );
     ram_sdp #(.WIDTH(32), .DEPTH(LB_PIX / 4)) u_o1 (
-        .wr_clk (clk), .wr_en (ld_we && ld_buf), .wr_addr (ld_k[LBW-1:0]), .wr_data (ld_o),
+        .wr_clk (clk), .wr_en (rb_we && ld_buf), .wr_addr (rb_wa), .wr_data (rb_o),
         .rd_clk (clk), .rd_en (adv), .rd_addr (g_o1[LBA-1:2]), .rd_data (q_o1)
     );
 
@@ -374,8 +516,26 @@ module gpu2d_engine #(
     // =================================================================
     wire [15:3] head_n  = (cmd_head + 1'b1 == cmd_size) ? 13'd0 : cmd_head + 1'b1;
     wire [7:0]  op_f    = (fk == 2'd0) ? e_rdata[7:0] : op;
-    wire [1:0]  op_len  = (op_f == OP_DST || op_f == OP_SRC || op_f == OP_FILL) ? 2'd1
-                        : (op_f == OP_COPY || op_f == OP_SCALE) ? 2'd2 : 2'd0;
+    wire [1:0]  op_len  = (op_f == OP_DST || op_f == OP_SRC || op_f == OP_FILL
+                           || op_f == OP_DSTART) ? 2'd1
+                        : (op_f == OP_COPY || op_f == OP_SCALE || op_f == OP_YUV) ? 2'd2 : 2'd0;
+
+    // The decoder a command names, whether it is built, and the slot:
+    // the one given ([11] set) or the one taken last and not given back.
+    wire [1:0]  w_dec   = w0[9:8];
+    assign q_dec  = w_dec;
+    assign q_slot = w0[11] ? w0[15:12] : q_cur_slot;
+    wire [3:0]  den4    = {1'b0, dec_en};
+    wire [3:0]  dfet4   = {1'b0, d_fetching};
+    wire [3:0]  dvis4   = {1'b0, d_vis};
+    wire [3:0]  ddone4  = {1'b0, d_done};
+    wire [3:0]  dref4   = {1'b0, d_refused};
+    wire [3:0]  drst4   = {1'b0, d_rstb};
+    wire        d_ok    = den4[w_dec];
+    wire [2:0]  d_one   = 3'b001 << w_dec;
+    // A slot to act on: given and held, or the current one.
+    wire        s_bad   = w0[11] && !q_held;
+    wire        s_none  = !w0[11] && !q_cur_v;
 
     // Clipping (README.md, "Clipping").
     wire signed [17:0] ncx = -cx;
@@ -393,13 +553,16 @@ module gpu2d_engine #(
     wire signed [17:0] mw1 = (rw_d < rw_s) ? rw_d : rw_s;
     wire signed [17:0] mh1 = (rh_d < rh_s) ? rh_d : rh_s;
 
-    // SCALE's checks and its destination clip.
-    wire signed [17:0] k_sx  = {{2{w2[15]}}, w2[15:0]};
-    wire signed [17:0] k_sy  = {{2{w2[31]}}, w2[31:16]};
+    // SCALE's checks and its destination clip; YUV_BLIT's source is the
+    // picture, and its origin is the picture's crop origin.
+    wire signed [17:0] k_sx  = {{2{w2[15]}}, w2[15:0]} + (m_yuv ? {11'd0, p_x0} : 18'sd0);
+    wire signed [17:0] k_sy  = {{2{w2[31]}}, w2[31:16]} + (m_yuv ? {11'd0, p_y0} : 18'sd0);
+    wire [15:0]   k_w   = m_yuv ? {4'd0, p_w} : s_w;
+    wire [15:0]   k_h   = m_yuv ? {4'd0, p_h} : s_h;
     wire [16:0]   k_xe  = w2[15:0] + w2[47:32];
     wire [16:0]   k_ye  = w2[31:16] + w2[63:48];
-    wire          k_out = w2[15] || w2[31] || (k_xe > {1'b0, s_w}) || (k_ye > {1'b0, s_h});
-    wire          k_wide = (w2[47:32] > SWMAX) || (w2[63:48] > 16'd16383);
+    wire          k_out = w2[15] || w2[31] || (k_xe > {1'b0, k_w}) || (k_ye > {1'b0, k_h});
+    wire          k_wide = (w2[47:32] > (m_yuv ? YWMAX : SWMAX)) || (w2[63:48] > 16'd16383);
     wire signed [17:0] k_i0 = (cx < 0) ? -cx : 18'sd0;
     wire signed [17:0] k_j0 = (cy < 0) ? -cy : 18'sd0;
     wire signed [17:0] k_i1 = (cw < lw_d - cx) ? cw : lw_d - cx;
@@ -542,6 +705,58 @@ module gpu2d_engine #(
             ya        <= 16'd0;
             tag1      <= 16'd0;
             tag0      <= 16'd0;
+            m_yuv     <= 1'b0;
+            m_slot    <= 4'd0;
+            m_fmt     <= 2'd0;
+            m_mat     <= 2'd0;
+            p_w       <= 12'd0;
+            p_h       <= 12'd0;
+            p_x0      <= 7'd0;
+            p_y0      <= 7'd0;
+            m_fb      <= {(AW-3){1'b0}};
+            yl_x      <= 11'd0;
+            yl_y      <= 11'd0;
+            yl_n      <= {(LBW+1){1'b0}};
+            yl_first  <= 1'b0;
+            yk        <= {(LBW+1){1'b0}};
+            yc_i      <= 3'd0;
+            ydw       <= 64'd0;
+            cbdw      <= 64'd0;
+            crdw      <= 64'd0;
+            fa_plane  <= 2'd0;
+            fa_x      <= 11'd0;
+            fa_y      <= 11'd0;
+            f_v       <= 1'b0;
+            y_v1      <= 1'b0;
+            y_v2      <= 1'b0;
+            y_v3      <= 1'b0;
+            f_y       <= 8'd0;
+            f_cb      <= 8'd0;
+            f_cr      <= 8'd0;
+            gk        <= 2'd0;
+            gp0       <= 16'd0;
+            gp1       <= 16'd0;
+            gp2       <= 16'd0;
+            d_go      <= 3'd0;
+            d_go_addr <= {AW{1'b0}};
+            d_go_len  <= 32'd0;
+            d_go_last <= 1'b0;
+            d_pop     <= 3'd0;
+            d_rel     <= 3'd0;
+            d_rel_slot <= 4'd0;
+            pic_valid <= 1'b0;
+            pic_ended <= 1'b0;
+            pic_dec   <= 2'd0;
+            pic_slot  <= 4'd0;
+            pic_fmt   <= 2'd0;
+            pic_w     <= 12'd0;
+            pic_h     <= 12'd0;
+            pic_x0    <= 7'd0;
+            pic_y0    <= 7'd0;
+            pic_poc   <= 32'd0;
+            pic_hit   <= 1'b0;
+            derr_status <= 8'd0;
+            derr_dec  <= 2'd0;
         end else if (rst_go) begin
             // A soft reset, once no request of the engine's is out. The
             // surfaces and the fence are kept; a program sets the
@@ -564,10 +779,44 @@ module gpu2d_engine #(
             pk_be     <= 8'd0;
             tv0       <= 1'b0;
             tv1       <= 1'b0;
+            m_yuv     <= 1'b0;
+            f_v       <= 1'b0;
+            y_v1      <= 1'b0;
+            y_v2      <= 1'b0;
+            y_v3      <= 1'b0;
+            d_go      <= 3'd0;
+            d_pop     <= 3'd0;
+            d_rel     <= 3'd0;
+            pic_hit   <= 1'b0;
+            // The decoders are reset with the engine: every slot is
+            // theirs again.
+            pic_valid <= 1'b0;
         end else begin
             fence_hit <= 1'b0;
             err_hit   <= 1'b0;
             flip_req  <= 1'b0;
+            d_go      <= 3'd0;
+            d_pop     <= 3'd0;
+            d_rel     <= 3'd0;
+            pic_hit   <= 1'b0;
+
+            // ---- the YUV loader's conversion, whatever the state ----
+            f_v  <= (state == S_YCV);
+            y_v1 <= f_v;
+            y_v2 <= y_v1;
+            y_v3 <= y_v2;
+            f_y  <= ydw[{yc_i, 3'b000} +: 8];
+            f_cb <= (m_fmt == 2'd0) ? 8'd128 : cbdw[{yc_ci, 3'b000} +: 8];
+            f_cr <= (m_fmt == 2'd0) ? 8'd128 : crdw[{yc_ci, 3'b000} +: 8];
+            if (y_v3) begin
+                gk <= gk + 1'b1;
+                case (gk)
+                2'd0: gp0 <= y_rgb;
+                2'd1: gp1 <= y_rgb;
+                2'd2: gp2 <= y_rgb;
+                default: yk <= yk + 1'b1;
+                endcase
+            end
 
             // ---- the pipeline, whatever the state ----
             if (adv) begin
@@ -637,8 +886,17 @@ module gpu2d_engine #(
             S_EXEC: begin
                 m_fill <= (op == OP_FILL);
                 m_copy <= (op == OP_COPY);
-                m_bil  <= (op == OP_SCALE) && w0[9];
-                m_key  <= (op != OP_FILL) && w0[8];
+                m_yuv  <= ON && (op == OP_YUV) && d_ok;
+                m_bil  <= ((op == OP_SCALE) && w0[9]) || ((op == OP_YUV) && w0[10]);
+                m_key  <= (op == OP_COPY || op == OP_SCALE) && w0[8];
+                m_slot <= q_slot;
+                m_fmt  <= q_fmt;
+                m_mat  <= w0[17:16];
+                p_w    <= q_w;
+                p_h    <= q_h;
+                p_x0   <= q_x0;
+                p_y0   <= q_y0;
+                m_fb   <= q_fbase;
                 m_colour <= w0[31:16];
                 cx <= {{2{w1[15]}}, w1[15:0]};
                 cy <= {{2{w1[31]}}, w1[31:16]};
@@ -686,6 +944,40 @@ module gpu2d_engine #(
                     fence_hit <= 1'b1;
                     state     <= S_IDLE;
                 end
+                OP_DSTART, OP_DWAIT: begin
+                    if (!d_ok) begin
+                        err_code <= E_NODEC;
+                        state    <= S_ERR;
+                    end else begin
+                        state    <= (op == OP_DSTART) ? S_DS : S_DW;
+                    end
+                end
+                OP_DREL: begin
+                    if (!d_ok) begin
+                        err_code <= E_NODEC;
+                        state    <= S_ERR;
+                    end else if (s_bad) begin
+                        err_code <= E_SLOT;
+                        state    <= S_ERR;
+                    end else begin
+                        if (!s_none) begin
+                            d_rel      <= d_one;
+                            d_rel_slot <= q_slot;
+                        end
+                        state <= S_IDLE;
+                    end
+                end
+                OP_YUV: begin
+                    if (!d_ok) begin
+                        err_code <= E_NODEC;
+                        state    <= S_ERR;
+                    end else if (s_bad) begin
+                        err_code <= E_SLOT;
+                        state    <= S_ERR;
+                    end else begin
+                        state    <= s_none ? S_IDLE : S_K1;
+                    end
+                end
                 default: begin
                     err_code <= E_OPCODE;
                     state    <= S_ERR;
@@ -701,6 +993,48 @@ module gpu2d_engine #(
             end
             S_WFLIP: if (taken) state <= S_IDLE;
             S_WVS:   if (vsync) state <= S_IDLE;
+
+            // ---- the decoders ----
+            S_DS: begin
+                // A chunk once the decoder has taken the one before.
+                if (!dfet4[w_dec] && !drst4[w_dec]) begin
+                    if (w1[31:0] != 32'd0)
+                        d_go <= d_one;
+                    d_go_addr <= w0[32 +: AW];
+                    d_go_len  <= w1[31:0];
+                    d_go_last <= w0[12];
+                    state     <= S_IDLE;
+                end
+            end
+            S_DW: begin
+                // A picture first, then a refusal, then the end.
+                if (dvis4[w_dec]) begin
+                    d_pop     <= d_one;
+                    pic_valid <= 1'b1;
+                    pic_ended <= 1'b0;
+                    pic_dec   <= w_dec;
+                    pic_slot  <= v_slot;
+                    pic_fmt   <= v_fmt;
+                    pic_w     <= v_w;
+                    pic_h     <= v_h;
+                    pic_x0    <= v_x0;
+                    pic_y0    <= v_y0;
+                    pic_poc   <= v_poc;
+                    pic_hit   <= 1'b1;
+                    state     <= S_IDLE;
+                end else if (dref4[w_dec]) begin
+                    derr_status <= q_status;
+                    derr_dec    <= w_dec;
+                    err_code    <= E_REFUSED;
+                    state       <= S_ERR;
+                end else if (ddone4[w_dec]) begin
+                    pic_valid <= 1'b0;
+                    pic_ended <= 1'b1;
+                    pic_dec   <= w_dec;
+                    pic_hit   <= 1'b1;
+                    state     <= S_IDLE;
+                end
+            end
 
             // ---- FILL and COPY: clip ----
             S_C1: begin
@@ -829,9 +1163,87 @@ module gpu2d_engine #(
                 ld_a     <= ld_addr[AW-1:3];
                 ld_k     <= {(LBW+1){1'b0}};
                 ld_words <= ld_sum[LBW+2:2];
-                if (ld_buf) bo1 <= ld_addr[2:1];
-                else        bo0 <= ld_addr[2:1];
+                if (ld_buf) bo1 <= {1'b0, ld_addr[2:1]};
+                else        bo0 <= {1'b0, ld_addr[2:1]};
                 state    <= S_LOAD;
+            end
+
+            // ---- loading a row buffer from a decoded picture ----
+            S_YS: begin
+                yl_x     <= {qx[10:3], 3'b000};
+                yl_n     <= yl_sum[LBW+2:3];
+                yl_first <= 1'b1;
+                yk       <= {(LBW+1){1'b0}};
+                gk       <= 2'd0;
+                if (ld_buf) bo1 <= qx[2:0];
+                else        bo0 <= qx[2:0];
+                state    <= S_YA;
+            end
+            S_YA: begin
+                fa_plane <= 2'd0;
+                fa_x     <= yl_x;
+                fa_y     <= yl_y;
+                state    <= S_YB;
+            end
+            S_YB: begin
+                ld_a  <= fa_dw;
+                state <= S_YRY;
+            end
+            S_YRY: begin
+                if (e_ready) begin
+                    ydw  <= e_rdata;
+                    yc_i <= 3'd0;
+                    // The chroma doubleword, when this luma doubleword
+                    // starts a new one: every time at 4:4:4, every other
+                    // time at 4:2:x, never for grey.
+                    if (m_fmt != 2'd0 && (m_fmt == 2'd3 || !yl_x[3] || yl_first)) begin
+                        fa_plane <= 2'd1;
+                        fa_x     <= (m_fmt == 2'd3) ? yl_x : {1'b0, yl_x[10:1]};
+                        fa_y     <= (m_fmt == 2'd1) ? {1'b0, yl_y[10:1]} : yl_y;
+                        state    <= S_YC0;
+                    end else begin
+                        state    <= S_YCV;
+                    end
+                end
+            end
+            S_YC0: begin
+                ld_a  <= fa_dw;
+                state <= S_YRB;
+            end
+            S_YRB: begin
+                if (e_ready) begin
+                    cbdw     <= e_rdata;
+                    fa_plane <= 2'd2;
+                    state    <= S_YC1;
+                end
+            end
+            S_YC1: begin
+                ld_a  <= fa_dw;
+                state <= S_YRR;
+            end
+            S_YRR: begin
+                if (e_ready) begin
+                    crdw  <= e_rdata;
+                    state <= S_YCV;
+                end
+            end
+            S_YCV: begin
+                // A pixel a clock into the conversion.
+                yc_i <= yc_i + 1'b1;
+                if (yc_i == 3'd7) begin
+                    if (yl_n == {{LBW{1'b0}}, 1'b1}) begin
+                        state <= S_YDR;
+                    end else begin
+                        yl_x     <= yl_x + 11'd8;
+                        yl_n     <= yl_n - 1'b1;
+                        yl_first <= 1'b0;
+                        state    <= S_YA;
+                    end
+                end
+            end
+            S_YDR: begin
+                if (y_empty)
+                    state <= ret;
             end
             S_LOAD: begin
                 if (e_ready) begin
@@ -945,8 +1357,9 @@ module gpu2d_engine #(
                     ld_addr <= s_base + mul_p[AW-1:0] + qx2;
                     ld_n    <= {2'b00, sw};
                     ld_buf  <= ya[0];
+                    yl_y    <= qy[10:0] + ya[10:0];
                     ret     <= S_T4;
-                    state   <= S_LDSET;
+                    state   <= (ON && m_yuv) ? S_YS : S_LDSET;
                 end
             end
             S_T4: begin
@@ -965,8 +1378,9 @@ module gpu2d_engine #(
                     ld_addr <= s_base + mul_p[AW-1:0] + qx2;
                     ld_n    <= {2'b00, sw};
                     ld_buf  <= !ya[0];
+                    yl_y    <= qy[10:0] + ya1[10:0];
                     ret     <= S_T5;
-                    state   <= S_LDSET;
+                    state   <= (ON && m_yuv) ? S_YS : S_LDSET;
                 end
             end
             S_T5: begin

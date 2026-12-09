@@ -42,6 +42,14 @@
 //! | `flips_only_at_vsync` | double buffering by FLIP with wait, the CPU committing at random instants: every frame whole and from one buffer, the flip in the frame after its commit |
 //! | `scanout_margin_under_sdram_bandwidth` | 720-pixel lines at the panel's assumed timing, the blitter running flat out, the SDRAM-shaped memory: no line late, and the margin measured |
 //! | `the_bench_catches_deliberate_faults` | each of the checks above fails on a planted fault |
+//! | `jpeg_images_decode_through_the_gpu` | JPEG in every format through DEC_START, DEC_WAIT, YUV_BLIT and DEC_RELEASE: each picture against ffmpeg's decode, each blit byte for byte |
+//! | `mpeg2_streams_decode_through_the_gpu` | MPEG-2 with B pictures, two decoders running at once |
+//! | `a_video_plays_with_flip_between_frames` | decoded pictures blitted and flipped: every frame shown one of them, whole, in order |
+//! | `a_refused_stream_halts_with_the_decoders_status`, `a_decoder_left_out_and_a_bad_slot_halt` | errors 4, 5 and 6, and the reset after them |
+//! | `the_colour_constants_are_the_formulas` | the conversion's table is its formulas; no simulation |
+//! | `scanout_margin_with_the_decoders_running` | the display's margin with a decoder running |
+//! | `h264_streams_decode_through_the_gpu` (ignored) | H.264 Constrained Baseline, every frame's md5 ffmpeg's |
+//! | `the_video_bench_catches_deliberate_faults` | the decoders' checks fail on planted faults |
 //!
 //! Nothing here has run on a part, and no panel has shown a picture.
 
@@ -86,9 +94,36 @@ fn package(dir: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn sources() -> Vec<(String, String)> {
+/// The sources of a build: the GPU's, `frame_addr` (which YUV_BLIT's row
+/// loader instantiates), and the packages of each decoder `dec` builds
+/// (bit 0 JPEG, 1 MPEG-2, 2 H.264). A decoder left out is not given to
+/// the elaborator at all, so a build without it shows that nothing of it
+/// is needed.
+fn sources(dec: u32) -> Vec<(String, String)> {
     let mut all = package("ip/memory/ram_wrapper");
     all.extend(package("ip/util/cdc_sync"));
+    all.push(read("ip/memory/sdram_burst/rtl/frame_addr.v"));
+    let mut pkgs: Vec<&str> = Vec::new();
+    if dec & 3 != 0 {
+        pkgs.push("ip/video/dct8_common");
+    }
+    if dec & 1 != 0 {
+        pkgs.push("ip/video/jpeg_dec");
+    }
+    if dec & 2 != 0 {
+        pkgs.push("ip/video/mpeg2_dec");
+    }
+    if dec & 4 != 0 {
+        pkgs.extend([
+            "ip/video/h264_parse",
+            "ip/video/h264_inter",
+            "ip/video/h264_recon",
+            "ip/video/h264_dec",
+        ]);
+    }
+    for p in pkgs {
+        all.extend(package(p));
+    }
     all.extend(package("ip/video/gpu2d"));
     all
 }
@@ -110,6 +145,11 @@ struct Config {
     lines: u32,
     lb_pix: u32,
     border: u16,
+    /// The decoders built: bit 0 JPEG, 1 MPEG-2, 2 H.264.
+    dec: u32,
+    /// Their frame layout, `frame_addr`'s luma tiles across and down.
+    tw: u32,
+    th: u32,
 }
 
 impl Config {
@@ -130,10 +170,13 @@ const SMALL: Config = Config {
     lines: 2,
     lb_pix: 64,
     border: 0x1234,
+    dec: 0,
+    tw: 2,
+    th: 2,
 };
 
 fn design(cfg: Config, fault: Option<Fault>) -> Design {
-    let mut all = sources();
+    let mut all = sources(cfg.dec);
     if let Some(f) = fault {
         let hits: usize = all.iter().map(|(_, t)| t.matches(f.from).count()).sum();
         assert_eq!(hits, 1, "the fault `{}` applies {hits} times", f.from);
@@ -169,6 +212,11 @@ fn design(cfg: Config, fault: Option<Fault>) -> Design {
         ("LINES", cfg.lines),
         ("LB_PIX", cfg.lb_pix),
         ("BORDER", u32::from(cfg.border)),
+        ("EN_JPEG", cfg.dec & 1),
+        ("EN_MPEG2", cfg.dec >> 1 & 1),
+        ("EN_H264", cfg.dec >> 2 & 1),
+        ("DEC_TW", cfg.tw),
+        ("DEC_TH", cfg.th),
     ];
     let mut options = ElabOptions::new(Dialect::Verilog2005).with_top("gpu2d");
     let values: Vec<(&str, String)> = params.iter().map(|(n, v)| (*n, v.to_string())).collect();
@@ -275,6 +323,35 @@ enum Cmd {
     WaitVsync,
     Fence(u32),
     Raw(Vec<u64>),
+    /// DEC_START: a decoder, a chunk of bitstream, LAST.
+    DecStart {
+        dec: u32,
+        addr: u64,
+        len: u32,
+        last: bool,
+    },
+    /// DEC_WAIT for a decoder's next picture.
+    DecWait(u32),
+    /// YUV_BLIT: from the slot given, or the decoder's current picture.
+    Yuv {
+        dec: u32,
+        slot: Option<u32>,
+        dst: Rect,
+        src: Rect,
+        bil: bool,
+        mat: u32,
+    },
+    /// DEC_RELEASE: the slot given, or the current picture.
+    DecRelease {
+        dec: u32,
+        slot: Option<u32>,
+    },
+}
+
+/// A command's slot field: `[11]` set and the slot in `[15:12]`, or
+/// nothing for the decoder's current picture.
+fn slot_bits(slot: Option<u32>) -> u64 {
+    slot.map_or(0, |s| 1 << 11 | u64::from(s) << 12)
 }
 
 fn surface_words(op: u64, s: &Surface) -> Vec<u64> {
@@ -318,15 +395,78 @@ impl Cmd {
             Cmd::WaitVsync => vec![7],
             Cmd::Fence(v) => vec![8 | u64::from(*v) << 32],
             Cmd::Raw(w) => w.clone(),
+            Cmd::DecStart {
+                dec,
+                addr,
+                len,
+                last,
+            } => vec![
+                0x10 | u64::from(*dec) << 8 | u64::from(*last) << 12 | (addr & 0xFFFF_FFFF) << 32,
+                u64::from(*len),
+            ],
+            Cmd::DecWait(dec) => vec![0x11 | u64::from(*dec) << 8],
+            Cmd::Yuv {
+                dec,
+                slot,
+                dst,
+                src,
+                bil,
+                mat,
+            } => vec![
+                0x12 | u64::from(*dec) << 8
+                    | u64::from(*bil) << 10
+                    | slot_bits(*slot)
+                    | u64::from(*mat) << 16,
+                dst.word(),
+                src.word(),
+            ],
+            Cmd::DecRelease { dec, slot } => vec![0x13 | u64::from(*dec) << 8 | slot_bits(*slot)],
         }
     }
 }
 
 /// The renderer's state: the surfaces, and what a command did.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct RefState {
     dst: Option<Surface>,
     src: Option<Surface>,
+    /// The decoders built (`Config::dec`).
+    dec_en: u32,
+    /// The pictures each decoder's DEC_WAITs take, in order, as the
+    /// probe saw them in memory; none left means the stream ended.
+    pics: [VecDeque<Pic>; 3],
+    /// The slots taken and not given back: (decoder, picture).
+    held: Vec<(u32, Pic)>,
+    /// Each decoder's current picture: the slot its last DEC_WAIT took.
+    cur: [Option<u32>; 3],
+    /// A DEC_WAIT on this decoder halts on a refusal (the test says so).
+    refuse: [bool; 3],
+}
+
+impl RefState {
+    fn held_pic(&self, dec: u32, slot: u32) -> Option<&Pic> {
+        self.held
+            .iter()
+            .find(|(d, p)| *d == dec && p.slot == slot)
+            .map(|(_, p)| p)
+    }
+
+    /// The slot a YUV_BLIT or DEC_RELEASE acts on: `Ok(None)` for none.
+    fn slot_of(&self, dec: u32, slot: Option<u32>) -> Result<Option<u32>, Halt> {
+        match slot {
+            Some(s) if self.held_pic(dec, s).is_none() => Err(Halt::BadSlot),
+            Some(s) => Ok(Some(s)),
+            None => Ok(self.cur[us(u64::from(dec))]),
+        }
+    }
+
+    fn built(&self, dec: u32) -> Result<(), Halt> {
+        if dec < 3 && self.dec_en >> dec & 1 != 0 {
+            Ok(())
+        } else {
+            Err(Halt::NoDecoder)
+        }
+    }
 }
 
 /// An error a command stops the GPU with (README.md, "Errors").
@@ -335,6 +475,9 @@ enum Halt {
     Opcode,
     Wide,
     Outside,
+    NoDecoder,
+    Refused,
+    BadSlot,
 }
 
 impl Halt {
@@ -343,6 +486,9 @@ impl Halt {
             Halt::Opcode => 1,
             Halt::Wide => 2,
             Halt::Outside => 3,
+            Halt::NoDecoder => 4,
+            Halt::Refused => 5,
+            Halt::BadSlot => 6,
         }
     }
 }
@@ -397,15 +543,106 @@ fn blend(c: [u64; 4], fx: u64, fy: u64) -> u64 {
         >> 16
 }
 
+/// SCALE's resampling (README.md, "The arithmetic") of a source given
+/// as `get(x, y)` relative to the source rectangle, into the destination
+/// rectangle clipped to `d`: the pixels to write. With `key` and
+/// nearest, a sample of the key colour is left out.
+fn resample(
+    d: &Surface,
+    dst: Rect,
+    src: Rect,
+    bil: bool,
+    key: Option<u16>,
+    get: &dyn Fn(i64, i64) -> u16,
+) -> Vec<(i64, i64, u16)> {
+    let step_x = (u64::try_from(src.w).expect("w") << 16) / u64::try_from(dst.w).expect("w");
+    let step_y = (u64::try_from(src.h).expect("h") << 16) / u64::try_from(dst.h).expect("h");
+    let (i0, i1) = (0.max(-dst.x), dst.w.min(i(d.w) - dst.x));
+    let (j0, j1) = (0.max(-dst.y), dst.h.min(i(d.h) - dst.y));
+    let mut out = Vec::new();
+    for j in j0..j1 {
+        let (y0, ys, fy) = sample(step_y, j, src.h, bil);
+        let y1 = if ys { y0 } else { y0 + 1 };
+        for ii in i0..i1 {
+            let (x0, xs, fx) = sample(step_x, ii, src.w, bil);
+            let x1 = if xs { x0 } else { x0 + 1 };
+            let n = [get(x0, y0), get(x1, y0), get(x0, y1), get(x1, y1)];
+            if !bil && Some(n[0]) == key {
+                continue;
+            }
+            let ch = |sh: u32, m: u16| {
+                let c = n.map(|p| u64::from((p >> sh) & m));
+                u16::try_from(blend(c, fx, fy)).expect("a channel") << sh
+            };
+            out.push((dst.x + ii, dst.y + j, ch(11, 31) | ch(5, 63) | ch(0, 31)));
+        }
+    }
+    out
+}
+
 /// One command on the expected memory. `Err` is the error it halts with.
 fn render(mem: &mut [u8], st: &mut RefState, cmd: &Cmd, lb_pix: u32) -> Result<(), Halt> {
     match cmd {
         Cmd::Nop | Cmd::Flip { .. } | Cmd::WaitVsync | Cmd::Fence(_) => {}
         Cmd::Dst(s) => st.dst = Some(*s),
         Cmd::Src(s) => st.src = Some(*s),
-        Cmd::Raw(w) => {
-            if !matches!(w[0] & 0xFF, 0 | 7 | 8) {
-                return Err(Halt::Opcode);
+        Cmd::Raw(w) => match w[0] & 0xFF {
+            0 | 7 | 8 => {}
+            // The decoders' commands, here only to name one not built.
+            0x10..=0x13 => st.built(u32::try_from(w[0] >> 8 & 3).expect("two bits"))?,
+            _ => return Err(Halt::Opcode),
+        },
+        Cmd::DecStart { dec, .. } => st.built(*dec)?,
+        Cmd::DecWait(dec) => {
+            st.built(*dec)?;
+            let d = us(u64::from(*dec));
+            if st.refuse[d] {
+                return Err(Halt::Refused);
+            }
+            if let Some(p) = st.pics[d].pop_front() {
+                st.cur[d] = Some(p.slot);
+                st.held
+                    .retain(|(hd, hp)| !(*hd == *dec && hp.slot == p.slot));
+                st.held.push((*dec, p));
+            }
+        }
+        Cmd::DecRelease { dec, slot } => {
+            st.built(*dec)?;
+            if let Some(s) = st.slot_of(*dec, *slot)? {
+                st.held.retain(|(hd, hp)| !(*hd == *dec && hp.slot == s));
+                let d = us(u64::from(*dec));
+                if st.cur[d] == Some(s) {
+                    st.cur[d] = None;
+                }
+            }
+        }
+        Cmd::Yuv {
+            dec,
+            slot,
+            dst,
+            src,
+            bil,
+            mat,
+        } => {
+            st.built(*dec)?;
+            let Some(s) = st.slot_of(*dec, *slot)? else {
+                return Ok(());
+            };
+            let pic = st.held_pic(*dec, s).expect("held").clone();
+            let d = st.dst.expect("a destination");
+            if dst.w == 0 || dst.h == 0 || src.w == 0 || src.h == 0 {
+                return Ok(());
+            }
+            if src.x < 0 || src.y < 0 || src.x + src.w > i(pic.w) || src.y + src.h > i(pic.h) {
+                return Err(Halt::Outside);
+            }
+            if src.w > i(lb_pix) - 7 || src.h > 16383 {
+                return Err(Halt::Wide);
+            }
+            let k = ycc_constants(*mat);
+            let get = |x: i64, y: i64| pic.rgb(src.x + x, src.y + y, *mat, &k);
+            for (x, y, c) in resample(&d, *dst, *src, *bil, None, &get) {
+                put(mem, &d, x, y, c);
             }
         }
         Cmd::Fill(r, c) => {
@@ -449,35 +686,10 @@ fn render(mem: &mut [u8], st: &mut RefState, cmd: &Cmd, lb_pix: u32) -> Result<(
             if src.w > i(lb_pix) - 3 || src.h > 16383 {
                 return Err(Halt::Wide);
             }
-            let step_x =
-                (u64::try_from(src.w).expect("w") << 16) / u64::try_from(dst.w).expect("w");
-            let step_y =
-                (u64::try_from(src.h).expect("h") << 16) / u64::try_from(dst.h).expect("h");
-            let (i0, i1) = (0.max(-dst.x), dst.w.min(i(d.w) - dst.x));
-            let (j0, j1) = (0.max(-dst.y), dst.h.min(i(d.h) - dst.y));
-            let mut out = Vec::new();
-            for j in j0..j1 {
-                let (y0, ys, fy) = sample(step_y, j, src.h, *bil);
-                let y1 = if ys { y0 } else { y0 + 1 };
-                for ii in i0..i1 {
-                    let (x0, xs, fx) = sample(step_x, ii, src.w, *bil);
-                    let x1 = if xs { x0 } else { x0 + 1 };
-                    let n = [
-                        px(mem, &s, src.x + x0, src.y + y0),
-                        px(mem, &s, src.x + x1, src.y + y0),
-                        px(mem, &s, src.x + x0, src.y + y1),
-                        px(mem, &s, src.x + x1, src.y + y1),
-                    ];
-                    if !*bil && Some(n[0]) == *key {
-                        continue;
-                    }
-                    let ch = |sh: u32, m: u16| {
-                        let c = n.map(|p| u64::from((p >> sh) & m));
-                        u16::try_from(blend(c, fx, fy)).expect("a channel") << sh
-                    };
-                    out.push((dst.x + ii, dst.y + j, ch(11, 31) | ch(5, 63) | ch(0, 31)));
-                }
-            }
+            let out = {
+                let get = |x: i64, y: i64| px(mem, &s, src.x + x, src.y + y);
+                resample(&d, *dst, *src, *bil, *key, &get)
+            };
             for (x, y, c) in out {
                 put(mem, &d, x, y, c);
             }
@@ -779,6 +991,18 @@ mod reg {
     pub(super) const UNDERRUNS: u32 = 0x4C;
     pub(super) const SIZE: u32 = 0x50;
     pub(super) const PARAMS: u32 = 0x54;
+    pub(super) const DEC_PARAMS: u32 = 0x58;
+    pub(super) const DEC_LAYOUT: u32 = 0x5C;
+    pub(super) const FB_JPEG: u32 = 0x60;
+    pub(super) const FB_MPEG2: u32 = 0x64;
+    pub(super) const FB_H264: u32 = 0x68;
+    pub(super) const DEC_STATUS: u32 = 0x6C;
+    pub(super) const PIC_SIZE: u32 = 0x70;
+    pub(super) const PIC_INFO: u32 = 0x74;
+    pub(super) const PIC_POC: u32 = 0x78;
+    pub(super) const DEC_ERR: u32 = 0x7C;
+    pub(super) const DEC_HELD0: u32 = 0x80;
+    pub(super) const DEC_HELD1: u32 = 0x84;
 }
 
 /// PEND bits.
@@ -787,6 +1011,8 @@ const P_VSYNC: u64 = 2;
 const P_FLIP: u64 = 4;
 const P_ERROR: u64 = 8;
 const P_UNDER: u64 = 16;
+const P_PIC: u64 = 32;
+const P_DECERR: u64 = 64;
 
 /// Where the command ring lives in every test.
 const RING: u64 = RAM_BASE + 0xF_0000;
@@ -873,8 +1099,11 @@ struct Bench<'d> {
     done: Option<u64>,
     video: Video,
     margin: Option<Margin>,
-    /// Transfers on the master port by who asked (scanout, engine).
-    xfers: [u64; 2],
+    /// Transfers on the master port by the arbiter's client: the scanout,
+    /// the three decoders, the engine.
+    xfers: [u64; 5],
+    /// The decoders' probe, for the tests that build them.
+    vid: Option<VidProbe>,
 }
 
 fn get(sim: &Simulator<'_>, n: NetHandle, what: &str) -> u64 {
@@ -951,7 +1180,8 @@ impl<'d> Bench<'d> {
             done: None,
             video: Video::default(),
             margin: None,
-            xfers: [0; 2],
+            xfers: [0; 5],
+            vid: None,
         };
         let dw = cfg.dw;
         let rst_n = b.n("rst_n");
@@ -973,11 +1203,24 @@ impl<'d> Bench<'d> {
             b.sim.set(n, Logic::from_u64(0, w));
         }
         b.sim.run_for(10);
+        // The decoders have registers with synchronous resets, which a
+        // reset with no clock edge in it leaves unknown: give a build
+        // with decoders eight clocks of reset.
+        let mut extra = 0;
+        if cfg.dec != 0 {
+            for _ in 0..8 {
+                b.sim.set(b.p.clk, Logic::from_bool(true));
+                b.sim.run_for(1);
+                b.sim.set(b.p.clk, Logic::from_bool(false));
+                b.sim.run_for(1);
+                extra += 2;
+            }
+        }
         b.sim.set(rst_n, Logic::from_u64(1, 1));
         b.sim.set(pix_rst_n, Logic::from_u64(1, 1));
         b.sim.set(b.p.pix_ce, Logic::from_u64(1, 1));
         b.sim.run_for(10);
-        b.now = 20;
+        b.now = 20 + extra;
         // The first frame after reset is shown with the display off.
         let off = Scan {
             en: false,
@@ -1076,8 +1319,17 @@ impl<'d> Bench<'d> {
         if let Some(v) = self.mem.cycle(self.cyc, req)? {
             self.set(self.p.m_rdata, 64, v);
             self.set(self.p.m_ready, 1, 1);
-            let who = usize::from(self.g(self.n_grant()) & 2 != 0);
+            let grant = self.g(self.n_grant());
+            let who = us(u64::from(grant.trailing_zeros()));
             self.xfers[who] += 1;
+            if let Some(r) = req
+                && r.we
+            {
+                self.check_write(who, r.addr)?;
+            }
+        }
+        if self.vid.is_some() {
+            self.probe_decoders();
         }
 
         // A vertical blanking: the frame to come, as memory is now.
@@ -1328,6 +1580,14 @@ struct Driver {
     fence: u32,
     /// The first command the GPU will halt on, by the reference.
     halt: Option<Halt>,
+    /// Render only at `settle`, once the pictures the decoders gave are
+    /// known: the video tests.
+    defer: bool,
+    pending: Vec<Cmd>,
+    /// Byte ranges (offsets in RAM) `compare` leaves out: the decoders'
+    /// frame regions, which only the decoders write (the bench checks
+    /// that at every write) and which the test compares otherwise.
+    skip: Vec<(usize, usize)>,
 }
 
 impl Driver {
@@ -1340,11 +1600,41 @@ impl Driver {
         Ok(Driver {
             tail: 0,
             expect: b.mem.ram.clone(),
-            st: RefState::default(),
+            st: RefState {
+                dec_en: b.cfg.dec,
+                ..RefState::default()
+            },
             lb_pix: b.cfg.lb_pix,
             fence: 0,
             halt: None,
+            defer: false,
+            pending: Vec::new(),
+            skip: Vec::new(),
         })
+    }
+
+    /// Renders what `push` deferred, with the pictures the probe saw.
+    fn settle(&mut self, b: &mut Bench<'_>) {
+        if let Some(v) = b.vid.as_mut() {
+            for (d, q) in v.pics.iter_mut().enumerate() {
+                self.st.pics[d].extend(q.drain(..));
+            }
+        }
+        for c in std::mem::take(&mut self.pending) {
+            if self.halt.is_none()
+                && let Err(h) = render(&mut self.expect, &mut self.st, &c, self.lb_pix)
+            {
+                self.halt = Some(h);
+            }
+        }
+    }
+
+    /// Puts `bytes` at `off` in RAM, real and expected, readable.
+    fn place(&mut self, b: &mut Bench<'_>, off: u64, bytes: &[u8]) {
+        let a = us(off);
+        b.mem.ram[a..a + bytes.len()].copy_from_slice(bytes);
+        self.expect[a..a + bytes.len()].copy_from_slice(bytes);
+        b.mem.allow(RAM_BASE + off, bytes.len() as u64);
     }
 
     /// Writes commands into the ring, waiting for room, and moves the
@@ -1369,11 +1659,15 @@ impl Driver {
             self.expect[a..a + 8].copy_from_slice(&w.to_le_bytes());
             self.tail = (self.tail + 8) % RING_SIZE;
         }
-        for c in cmds {
-            if self.halt.is_none()
-                && let Err(h) = render(&mut self.expect, &mut self.st, c, self.lb_pix)
-            {
-                self.halt = Some(h);
+        if self.defer {
+            self.pending.extend(cmds.iter().cloned());
+        } else {
+            for c in cmds {
+                if self.halt.is_none()
+                    && let Err(h) = render(&mut self.expect, &mut self.st, c, self.lb_pix)
+                {
+                    self.halt = Some(h);
+                }
             }
         }
         b.wr(reg::CMD_TAIL, self.tail)
@@ -1398,14 +1692,26 @@ impl Driver {
                 }
             }
         }
+        self.settle(b);
         self.compare(b)
     }
 
     fn compare(&self, b: &Bench<'_>) -> Result<(), String> {
         let bad: Vec<usize> = (0..RAM_SIZE)
             .filter(|&a| b.mem.ram[a] != self.expect[a])
+            .filter(|&a| !self.skip.iter().any(|&(lo, hi)| (lo..hi).contains(&a)))
             .collect();
         if let Some(&a) = bad.first() {
+            if std::env::var_os("GPU2D_SHOW_DIFFS").is_some() {
+                for &a in bad.iter().take(40) {
+                    eprintln!(
+                        "  {:#x}: {:#04x}, not {:#04x}",
+                        RAM_BASE + a as u64,
+                        b.mem.ram[a],
+                        self.expect[a]
+                    );
+                }
+            }
             return Err(format!(
                 "{} bytes of memory differ; the first at {:#x}: {:#04x}, not {:#04x}",
                 bad.len(),
@@ -1456,9 +1762,9 @@ fn drawing_bench(
     let mut b = Bench::new(design, cfg, pace, seed);
     let d = surface(&mut b, 0x1002, 2 * 97 + 6, 97, 41);
     let s = surface(&mut b, 0x8006, 2 * 83 + 2, 83, 37);
-    let fb = surface(&mut b, 0x2_0000, 64, 32, 16);
+    let fb = surface(&mut b, 0x2_0000, 2 * cfg.h[0], cfg.h[0], cfg.v[0]);
     let mut drv = Driver::new(&mut b)?;
-    show(&mut b, fb.base, 64, None)?;
+    show(&mut b, fb.base, u64::from(2 * cfg.h[0]), None)?;
     drv.push(&mut b, &[Cmd::Dst(d), Cmd::Src(s)])?;
     Ok((b, drv, d, s))
 }
@@ -1564,7 +1870,7 @@ fn registers(design: &Design, cfg: Config) -> Result<(), String> {
         }
     };
     want("ID", b.rd(reg::ID)?, 0x4750_3244)?;
-    want("VERSION", b.rd(reg::VERSION)?, 1)?;
+    want("VERSION", b.rd(reg::VERSION)?, 2)?;
     want(
         "SIZE",
         b.rd(reg::SIZE)?,
@@ -1578,7 +1884,10 @@ fn registers(design: &Design, cfg: Config) -> Result<(), String> {
     )?;
     // Every writable register holds the bits README.md says and no more.
     for (name, off, mask) in [
-        ("EN", reg::EN, 0x1F),
+        ("EN", reg::EN, 0x7F),
+        ("FB_JPEG", reg::FB_JPEG, 0xFFFF_FFF8),
+        ("FB_MPEG2", reg::FB_MPEG2, 0xFFFF_FFF8),
+        ("FB_H264", reg::FB_H264, 0xFFFF_FFF8),
         ("CMD_BASE", reg::CMD_BASE, 0xFFFF_FFF8),
         ("CMD_SIZE", reg::CMD_SIZE, 0xFFF8),
         ("CMD_TAIL", reg::CMD_TAIL, 0xFFF8),
@@ -1610,12 +1919,28 @@ fn registers(design: &Design, cfg: Config) -> Result<(), String> {
         reg::FENCE,
         reg::ERR_AT,
         reg::SIZE,
+        reg::DEC_LAYOUT,
     ] {
         let before = b.rd(off)?;
         b.wr(off, 0xFFFF_FFFF)?;
         want("a read-only register", b.rd(off)?, before)?;
     }
-    for off in [0x58, 0x5C, 0xFC, 0x100, 0x800, 0xFFC] {
+    // No decoder built: their registers read zero, but for the layout.
+    for off in [
+        reg::DEC_PARAMS,
+        reg::DEC_STATUS,
+        reg::PIC_SIZE,
+        reg::PIC_INFO,
+        reg::PIC_POC,
+        reg::DEC_ERR,
+        reg::DEC_HELD0,
+        reg::DEC_HELD1,
+        0x88,
+        0xFC,
+        0x100,
+        0x800,
+        0xFFC,
+    ] {
         b.wr(off, 0xFFFF_FFFF)?;
         want(&format!("offset {off:#x}"), b.rd(off)?, 0)?;
     }
@@ -1630,7 +1955,7 @@ fn registers(design: &Design, cfg: Config) -> Result<(), String> {
         want(
             "ID and VERSION",
             b.access(0, false, 0, 0xFF)?,
-            1 << 32 | 0x4750_3244,
+            2 << 32 | 0x4750_3244,
         )?;
     }
     // VSYNC pends every frame; EN gates irq; a write of ones clears.
@@ -1657,6 +1982,12 @@ fn registers(design: &Design, cfg: Config) -> Result<(), String> {
         return Err(format!("FRAMES went {f0} to {f1} in three frames"));
     }
     want("UNDERRUNS", b.rd(reg::UNDERRUNS)?, 0)?;
+    // The layout the decoders would use: 2 x 2 tiles, four rows a frame.
+    want(
+        "DEC_LAYOUT",
+        b.rd(reg::DEC_LAYOUT)?,
+        u64::from(cfg.tw) | u64::from(cfg.th) << 8 | u64::from(Layout::of(&cfg).frame_rows()) << 16,
+    )?;
     Ok(())
 }
 
@@ -1927,8 +2258,12 @@ fn scales_nearest_and_bilinear() {
 /// One bad command between good ones: the GPU stops on it with its code
 /// and ring offset, writes nothing after it, and a reset brings it back.
 fn bad_command(design: &Design, bad: &Cmd, halt: Halt) -> Result<(), String> {
+    bad_command_on(design, SMALL, bad, halt)
+}
+
+fn bad_command_on(design: &Design, cfg: Config, bad: &Cmd, halt: Halt) -> Result<(), String> {
     let pace = Pace::Random { min: 0, stall: 10 };
-    let (mut b, mut drv, d, s) = drawing_bench(design, SMALL, pace, 41)?;
+    let (mut b, mut drv, d, s) = drawing_bench(design, cfg, pace, 41)?;
     let fill = |x, y, c| Cmd::Fill(Rect { x, y, w: 20, h: 5 }, c);
     drv.push(&mut b, &[fill(1, 1, 0x1111)])?;
     let at = drv.tail;
@@ -1945,7 +2280,7 @@ fn bad_command(design: &Design, bad: &Cmd, halt: Halt) -> Result<(), String> {
         return Err(format!("PEND {pend:#x} after a bad command"));
     }
     let status = b.rd(reg::STATUS)?;
-    if status & 2 == 0 || (status >> 8) & 3 != halt.code() {
+    if status & 2 == 0 || (status >> 8) & 7 != halt.code() {
         return Err(format!("STATUS {status:#x} after {halt:?}"));
     }
     let err_at = b.rd(reg::ERR_AT)?;
@@ -1994,7 +2329,10 @@ fn bad_commands_halt_and_reset_recovers() {
     let r = |x, w| Rect { x, y: 0, w, h: 4 };
     let cases = [
         (Cmd::Raw(vec![0x42]), Halt::Opcode),
-        (Cmd::Raw(vec![0xFFFF_FF10]), Halt::Opcode),
+        // 0x10 is DEC_START now; with no decoder built, error 4.
+        (Cmd::Raw(vec![0xFFFF_FF10]), Halt::NoDecoder),
+        (Cmd::Raw(vec![0xFFFF_FF14]), Halt::Opcode),
+        (Cmd::DecWait(0), Halt::NoDecoder),
         (scale_cmd(r(80, 4), true), Halt::Outside),
         (scale_cmd(r(-1, 4), false), Halt::Outside),
         (scale_cmd(r(0, 62), false), Halt::Wide),
@@ -2025,10 +2363,10 @@ fn soft_reset_mid_blit_keeps_the_bus() {
             b.mem.ram[a..a + 8].copy_from_slice(&w.to_le_bytes());
         }
         b.wr(reg::CMD_TAIL, start + 16)?;
-        // Wait for a write of the engine's to be out on the bus.
+        // Wait for a write of the engine's (client 4) to be out on the bus.
         let grant = b.n_grant();
         let mut spins = 0;
-        while spins < 300 || !(b.g(b.p.m_req) != 0 && b.g(b.p.m_we) != 0 && b.g(grant) == 2) {
+        while spins < 300 || !(b.g(b.p.m_req) != 0 && b.g(b.p.m_we) != 0 && b.g(grant) == 1 << 4) {
             b.sys_cycle()?;
             spins += 1;
         }
@@ -2350,6 +2688,9 @@ fn panel(lines: u32) -> Config {
         lines,
         lb_pix: 2048,
         border: 0,
+        dec: 0,
+        tw: 2,
+        th: 2,
     }
 }
 
@@ -2373,6 +2714,9 @@ struct MarginReport {
     scan_xfers: u64,
     engine_xfers: u64,
     clocks: u64,
+    /// The decoders' transfers, and the pictures DEC_WAIT took.
+    dec_xfers: u64,
+    pictures: usize,
 }
 
 /// The display showing a 720-pixel-wide framebuffer while the engine
@@ -2386,13 +2730,86 @@ fn margin(
     frames: usize,
     strict: bool,
 ) -> Result<MarginReport, String> {
-    let cfg = panel(lines);
+    margin_with(design, lines, other, frames, strict, false)
+}
+
+/// `margin`, and with `video` the JPEG and MPEG-2 decoders built and
+/// MPEG-2 decoding all the while too: each picture waited for, blitted
+/// into the engine's surface scaled bilinearly to 96 x 72 (clipped to
+/// its 24 lines), given back, and the stream started again when it ends.
+fn margin_with(
+    design: &Design,
+    lines: u32,
+    other: u64,
+    frames: usize,
+    strict: bool,
+    video: bool,
+) -> Result<MarginReport, String> {
+    let cfg = Config {
+        dec: if video { 0b011 } else { 0 },
+        ..panel(lines)
+    };
     let mut b = Bench::with_periods(design, cfg, Pace::Sdram { other }, 81, PANEL_PERIODS);
     b.video.tolerate = !strict;
     let fb = surface(&mut b, 0, 1440, 720, 24);
     let a = surface(&mut b, 0x1_0000, 1440, 720, 24);
     let small = surface(&mut b, 0x2_0000, 720, 360, 12);
     let mut drv = Driver::new(&mut b)?;
+    let mut stream = Vec::new();
+    if video {
+        b.vid = Some(VidProbe {
+            layout: Layout::of(&cfg),
+            pics: Default::default(),
+            taken: Vec::new(),
+            nets: None,
+        });
+        drv.defer = true;
+        for (dec, off) in [reg::FB_JPEG, reg::FB_MPEG2].into_iter().enumerate() {
+            b.wr(off, RAM_BASE + FB_REGION[dec])?;
+            let (lo, hi) = b.vid.as_ref().expect("a probe").region(dec);
+            b.mem.allow(lo, hi - lo);
+            drv.skip.push((us(lo - RAM_BASE), us(hi - RAM_BASE)));
+        }
+        let m2v = testdata("mpeg2/ipb_64x48.m2v");
+        let n = testdata("mpeg2/ipb_64x48.yuv").len() / (64 * 48 * 3 / 2);
+        drv.place(&mut b, BS_MPEG2, &m2v);
+        stream.push(Cmd::DecStart {
+            dec: MPEG2,
+            addr: RAM_BASE + BS_MPEG2,
+            len: u32::try_from(m2v.len()).expect("small"),
+            last: true,
+        });
+        for _ in 0..n {
+            stream.extend([
+                Cmd::DecWait(MPEG2),
+                Cmd::Dst(a),
+                Cmd::Yuv {
+                    dec: MPEG2,
+                    slot: None,
+                    dst: Rect {
+                        x: 100,
+                        y: 0,
+                        w: 96,
+                        h: 72,
+                    },
+                    src: Rect {
+                        x: 0,
+                        y: 0,
+                        w: 64,
+                        h: 48,
+                    },
+                    bil: true,
+                    mat: 0,
+                },
+                Cmd::DecRelease {
+                    dec: MPEG2,
+                    slot: None,
+                },
+            ]);
+        }
+        // The DEC_WAIT that finds the end.
+        stream.push(Cmd::DecWait(MPEG2));
+    }
     show(&mut b, fb.base, 1440, None)?;
     let whole = Rect {
         x: 0,
@@ -2434,15 +2851,20 @@ fn margin(
         b.idle(200)?;
     }
     b.margin = Some(Margin::default());
-    let (s0, e0) = (b.xfers[0], b.xfers[1]);
+    let (s0, e0) = (b.xfers[0], b.xfers[4]);
+    let d0 = b.xfers[1] + b.xfers[2];
     let c0 = b.cyc;
     while b.video.frames.len() < 2 + frames {
         // Keep the engine's queue from running dry.
         if b.rd(reg::CMD_HEAD)? == drv.tail {
+            if !stream.is_empty() {
+                drv.push(&mut b, &stream)?;
+            }
             drv.push(&mut b, &work)?;
         }
         b.idle(500)?;
     }
+    let dec_xfers = b.xfers[1] + b.xfers[2] - d0;
     let m = b.margin.take().expect("the probe");
     let pend = b.rd(reg::PEND)?;
     let unders = b.rd(reg::UNDERRUNS)? - m.unders0;
@@ -2452,7 +2874,7 @@ fn margin(
             m.late
         ));
     }
-    let (scan_xfers, engine_xfers, clocks) = (b.xfers[0] - s0, b.xfers[1] - e0, b.cyc - c0);
+    let (scan_xfers, engine_xfers, clocks) = (b.xfers[0] - s0, b.xfers[4] - e0, b.cyc - c0);
     // The engine's work is checked, byte for byte, where nothing is
     // expected to be late; where the display is behind it may hold the
     // engine off for as long as it stays behind.
@@ -2477,6 +2899,8 @@ fn margin(
         scan_xfers,
         engine_xfers,
         clocks,
+        dec_xfers,
+        pictures: b.vid.as_ref().map_or(0, |v| v.taken.len()),
     })
 }
 
@@ -2486,7 +2910,8 @@ fn print_margin(r: &MarginReport) {
          ({} pixels wrong); \
          slack {} clocks at least, {} on average, least lines ahead {}; \
          a line's fetch {} clocks at most, \
-         {} on average, of a {}-clock line; transfers: scanout {}, engine {}, in {} clocks",
+         {} on average, of a {}-clock line; transfers: scanout {}, engine {}, decoders {} \
+         ({} pictures), in {} clocks",
         r.lines,
         r.other,
         r.frames,
@@ -2501,6 +2926,8 @@ fn print_margin(r: &MarginReport) {
         r.line_period,
         r.scan_xfers,
         r.engine_xfers,
+        r.dec_xfers,
+        r.pictures,
         r.clocks
     );
 }
@@ -2520,6 +2947,57 @@ fn scanout_margin_under_sdram_bandwidth() {
         assert!(r.due >= 24, "{} lines due", r.due);
         assert_eq!(r.late, 0, "a line was late");
         assert!(r.engine_xfers > 1000, "the engine hardly ran");
+    }
+}
+
+/// The display's margin with the decoders built and MPEG-2 decoding and
+/// blitting beside the drawing, the other master at a tenth: no line
+/// late, and every byte the engine and the decoders' blits wrote right.
+///
+/// Would catch: the decoders put ahead of the display in the arbiter, or
+/// a decoder's traffic that starves the display. Would not catch: a
+/// decoder's worst case — 64 x 48 pictures are what it decodes here.
+#[test]
+fn scanout_margin_with_the_decoders_running() {
+    let d = design(
+        Config {
+            dec: 0b011,
+            ..panel(4)
+        },
+        None,
+    );
+    let r = margin_with(&d, 4, 10, 2, true, true).unwrap_or_else(|e| panic!("{e}"));
+    print_margin(&r);
+    assert_eq!(r.late, 0, "a line was late");
+    assert!(r.pictures >= 2, "{} pictures decoded", r.pictures);
+    assert!(r.dec_xfers > 1000, "the decoder hardly ran");
+}
+
+/// The same with the decoders, longer and at a quarter: for the README.
+#[test]
+#[ignore = "longer margin runs with the decoders, for the README's table"]
+fn scanout_margin_with_the_decoders_measured_longer() {
+    let d4 = design(
+        Config {
+            dec: 0b011,
+            ..panel(4)
+        },
+        None,
+    );
+    let d2 = design(
+        Config {
+            dec: 0b011,
+            ..panel(2)
+        },
+        None,
+    );
+    let runs = [(4, 10), (2, 10), (4, 25), (2, 25)];
+    let reports = jobs::map(&runs, |&(lines, other)| {
+        let d = if lines == 4 { &d4 } else { &d2 };
+        margin_with(d, lines, other, 6, false, true)
+    });
+    for r in reports {
+        print_margin(&r.unwrap_or_else(|e| panic!("{e}")));
     }
 }
 
@@ -2709,6 +3187,1365 @@ fn the_bench_catches_deliberate_faults() {
         let d = design(cfg, Some(*fault));
         let r =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_check(&d, *check, cfg)));
+        let said = match r {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e),
+            Err(p) => Some(
+                p.downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                    .unwrap_or_else(|| "a panic".to_owned()),
+            ),
+        };
+        (*name, *check, said)
+    });
+    let mut missed = Vec::new();
+    for (name, check, said) in results {
+        match said {
+            Some(e) => eprintln!("caught: {name} ({check:?}): {e}"),
+            None => missed.push(name),
+        }
+    }
+    assert!(missed.is_empty(), "faults no check noticed: {missed:?}");
+}
+
+// ---------------------------------------------------------------------------
+// The decoders (README.md, "The decoders")
+// ---------------------------------------------------------------------------
+//
+// A build with decoders is checked as the drawing is, and more:
+//
+// * the **probe** watches the engine take each picture (`d_pop`) and
+//   copies the picture's planes out of the memory model at that clock,
+//   through the frame layout written again here; the reference renderer
+//   converts and scales *that copy*, so every byte YUV_BLIT writes is
+//   held to the README's arithmetic exactly;
+// * the copy is held to **ffmpeg's decode** of the same stream — within
+//   the decoder's own tolerance for JPEG (2) and MPEG-2 (3), whose
+//   transforms ffmpeg approximates its own way, and by md5 for H.264,
+//   which is bit exact — so the decoder, its DMA and its bridge through
+//   the GPU are checked against something independent of all of them;
+// * every write on the master port is checked for **who** made it: a
+//   decoder's only inside its own frame region, the engine never inside
+//   one. The regions are then left out of the byte-for-byte comparison of
+//   the rest of memory, which still covers every other byte.
+
+const JPEG: u32 = 0;
+const MPEG2: u32 = 1;
+const H264: u32 = 2;
+
+/// Where things live in the video tests (offsets in RAM).
+const BS_JPEG: u64 = 0x3_0000;
+const BS_MPEG2: u64 = 0x3_8000;
+const BS_H264: u64 = 0x3_C000;
+const FB_REGION: [u64; 3] = [0x4_0000, 0x6_0000, 0x8_0000];
+const FB_A: u64 = 0xC_0000;
+const FB_B: u64 = 0xC_4000;
+/// The decoders' slots at the GPU's defaults.
+const NSLOTS: [u32; 3] = [3, 5, 6];
+
+/// A raster and build for the video tests: JPEG and MPEG-2, a 48 x 32
+/// panel, row buffers of 128 (YUV_BLIT takes sources up to 121 wide),
+/// and a 64 x 64 frame layout.
+const VIDEO: Config = Config {
+    dw: 64,
+    h: [48, 4, 4, 8],
+    v: [32, 1, 1, 2],
+    lines: 2,
+    lb_pix: 128,
+    border: 0x0841,
+    dec: 0b011,
+    tw: 2,
+    th: 2,
+};
+
+/// `frame_addr`'s layout, written again from
+/// `ip/memory/sdram_burst/README.md`, "The frame layout".
+#[derive(Clone, Copy, Debug)]
+struct Layout {
+    tw: u32,
+    th: u32,
+}
+
+impl Layout {
+    fn of(cfg: &Config) -> Layout {
+        Layout {
+            tw: cfg.tw,
+            th: cfg.th,
+        }
+    }
+
+    /// (rows of luma, rows of a chroma plane, tiles across over four for
+    /// luma and for chroma), each rounded up.
+    fn rows(self) -> (u32, u32, u32, u32) {
+        let twq = self.tw.div_ceil(4);
+        let ctwq = self.tw.div_ceil(2).div_ceil(4);
+        (self.th * twq, self.th.div_ceil(2) * ctwq, twq, ctwq)
+    }
+
+    fn frame_rows(self) -> u32 {
+        let (l, c, _, _) = self.rows();
+        l + 2 * c
+    }
+
+    /// A slot's bytes: its rows in each of four banks, 512 words a row.
+    fn slot_bytes(self) -> u64 {
+        u64::from(self.frame_rows()) * 4096
+    }
+
+    /// The word address of sample (x, y) of a plane of a slot.
+    fn word(self, slot: u32, plane: usize, x: u32, y: u32) -> u64 {
+        let (tx, ty) = (x >> 5, y >> 5);
+        let (luma_rows, chroma_rows, twq, ctwq) = self.rows();
+        let (base, across) = match plane {
+            0 => (0, twq),
+            1 => (luma_rows, ctwq),
+            _ => (luma_rows + chroma_rows, ctwq),
+        };
+        let row = slot * self.frame_rows() + base + ty * across + (tx >> 2);
+        let bank = (tx + 2 * ty) & 3;
+        u64::from((row << 11) | (bank << 9) | ((y & 31) << 4) | ((x & 31) >> 1))
+    }
+}
+
+/// A decoded picture as it was in memory when the GPU took it.
+#[derive(Clone, Debug)]
+struct Pic {
+    dec: u32,
+    slot: u32,
+    w: u32,
+    h: u32,
+    x0: u32,
+    y0: u32,
+    /// 0 grey, 1 4:2:0, 2 4:2:2, 3 4:4:4.
+    fmt: u32,
+    poc: u32,
+    /// The planes from (0, 0) to the picture's far corner (its crop
+    /// origin plus its size), each at its own resolution, and their sizes.
+    planes: [Vec<u8>; 3],
+    dims: [(u32, u32); 3],
+}
+
+/// A chroma plane's size for a luma size, by format.
+fn chroma_dims(fmt: u32, w: u32, h: u32) -> (u32, u32) {
+    match fmt {
+        0 => (0, 0),
+        1 => (w.div_ceil(2), h.div_ceil(2)),
+        2 => (w.div_ceil(2), h),
+        _ => (w, h),
+    }
+}
+
+impl Pic {
+    #[allow(clippy::too_many_arguments)]
+    fn snapshot(
+        mem: &[u8],
+        layout: Layout,
+        fbase: u64,
+        dec: u32,
+        slot: u32,
+        (w, h, x0, y0): (u32, u32, u32, u32),
+        fmt: u32,
+        poc: u32,
+    ) -> Pic {
+        let (fw, fh) = (x0 + w, y0 + h);
+        let dims = [(fw, fh), chroma_dims(fmt, fw, fh), chroma_dims(fmt, fw, fh)];
+        let planes = [0, 1, 2].map(|p| {
+            let (pw, ph) = dims[p];
+            let mut v = Vec::with_capacity(us(u64::from(pw * ph)));
+            for y in 0..ph {
+                for x in 0..pw {
+                    let a = fbase - RAM_BASE + 2 * layout.word(slot, p, x, y) + u64::from(x & 1);
+                    v.push(mem[us(a)]);
+                }
+            }
+            v
+        });
+        Pic {
+            dec,
+            slot,
+            w,
+            h,
+            x0,
+            y0,
+            fmt,
+            poc,
+            planes,
+            dims,
+        }
+    }
+
+    fn at(&self, p: usize, x: u32, y: u32) -> u8 {
+        self.planes[p][us(u64::from(y * self.dims[p].0 + x))]
+    }
+
+    /// The picture's pixel (x, y), from its origin, in RGB565 (README.md,
+    /// "The colour conversion"): luma at the pixel, the chroma sample
+    /// that covers it (each repeated over two columns at 4:2:x and two
+    /// rows at 4:2:0), 128 for grey.
+    fn rgb(&self, x: i64, y: i64, mat: u32, k: &[i64; 5]) -> u16 {
+        let lx = self.x0 + u32::try_from(x).expect("inside");
+        let ly = self.y0 + u32::try_from(y).expect("inside");
+        let (cx, cy) = match self.fmt {
+            1 => (lx / 2, ly / 2),
+            2 => (lx / 2, ly),
+            _ => (lx, ly),
+        };
+        let (cb, cr) = if self.fmt == 0 {
+            (128, 128)
+        } else {
+            (self.at(1, cx, cy), self.at(2, cx, cy))
+        };
+        ycc(self.at(0, lx, ly), cb, cr, mat, k)
+    }
+
+    /// The visible picture's planes, cropped, one after another: what
+    /// ffmpeg writes (luma, then Cb and Cr at the format's resolution;
+    /// grey is luma alone).
+    fn cropped(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for y in 0..self.h {
+            for x in 0..self.w {
+                out.push(self.at(0, self.x0 + x, self.y0 + y));
+            }
+        }
+        if self.fmt != 0 {
+            let (cw, ch) = chroma_dims(self.fmt, self.w, self.h);
+            let (sx, sy) = match self.fmt {
+                1 => (1, 1),
+                2 => (1, 0),
+                _ => (0, 0),
+            };
+            for p in 1..3 {
+                for y in 0..ch {
+                    for x in 0..cw {
+                        out.push(self.at(p, (self.x0 >> sx) + x, (self.y0 >> sy) + y));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The conversion's constants for a matrix (`[16]` BT.709, `[17]` full
+/// range): KY, KRV, KGU, KGV, KBU, the real coefficients times 4096
+/// rounded to the nearest, computed here from Kr and Kb and the ranges'
+/// stretches — not copied from the README's table, which
+/// `the_colour_constants_are_the_formulas` holds to these.
+fn ycc_constants(mat: u32) -> [i64; 5] {
+    let (kr, kb) = if mat & 1 != 0 {
+        (0.2126, 0.0722)
+    } else {
+        (0.299, 0.114)
+    };
+    let kg = 1.0 - kr - kb;
+    let (sy, sc) = if mat & 2 != 0 {
+        (1.0, 1.0)
+    } else {
+        (255.0 / 219.0, 255.0 / 224.0)
+    };
+    let r = |v: f64| {
+        let t = (v * 4096.0).round();
+        assert!((0.0..20_000.0).contains(&t), "a constant out of range");
+        // In range by the assertion.
+        #[allow(clippy::cast_possible_truncation)]
+        let k = t as i64;
+        k
+    };
+    [
+        r(sy),
+        r(2.0 * (1.0 - kr) * sc),
+        r(2.0 * kb * (1.0 - kb) / kg * sc),
+        r(2.0 * kr * (1.0 - kr) / kg * sc),
+        r(2.0 * (1.0 - kb) * sc),
+    ]
+}
+
+/// README.md's conversion of one pixel, to RGB565.
+fn ycc(y: u8, cb: u8, cr: u8, mat: u32, k: &[i64; 5]) -> u16 {
+    let y0 = if mat & 2 != 0 { 0 } else { 16 };
+    let (ys, cbs, crs) = (i64::from(y) - y0, i64::from(cb) - 128, i64::from(cr) - 128);
+    let clip = |v: i64| (v >> 12).clamp(0, 255);
+    let r8 = clip(k[0] * ys + k[1] * crs + 2048);
+    let g8 = clip(k[0] * ys - k[2] * cbs - k[3] * crs + 2048);
+    let b8 = clip(k[0] * ys + k[4] * cbs + 2048);
+    let n = |c: i64, m: i64| u16::try_from((c * m + 127) / 255).expect("a channel");
+    n(r8, 31) << 11 | n(g8, 63) << 5 | n(b8, 31)
+}
+
+/// What the decoders' probe keeps.
+struct VidProbe {
+    layout: Layout,
+    /// Pictures taken, by decoder, not yet handed to the reference.
+    pics: [VecDeque<Pic>; 3],
+    /// Every picture taken, in order.
+    taken: Vec<Pic>,
+    nets: Option<[NetHandle; 9]>,
+}
+
+impl VidProbe {
+    fn region(&self, dec: usize) -> (u64, u64) {
+        let lo = RAM_BASE + FB_REGION[dec];
+        (lo, lo + u64::from(NSLOTS[dec]) * self.layout.slot_bytes())
+    }
+}
+
+impl Bench<'_> {
+    /// A write's maker may write there: a decoder inside its own frame
+    /// region only, anything else outside every region.
+    fn check_write(&self, who: usize, addr: u64) -> Result<(), String> {
+        let Some(v) = &self.vid else {
+            return Ok(());
+        };
+        for d in 0..3 {
+            let (lo, hi) = v.region(d);
+            let inside = (lo..hi).contains(&addr);
+            if who == d + 1 && !inside {
+                return Err(format!(
+                    "clock {}: decoder {d} wrote {addr:#x}, outside its frames",
+                    self.cyc
+                ));
+            }
+            if who != d + 1 && inside && self.cfg.dec >> d & 1 != 0 {
+                return Err(format!(
+                    "clock {}: client {who} wrote {addr:#x}, into decoder {d}'s frames",
+                    self.cyc
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// When the engine takes a picture, its planes as memory holds them.
+    fn probe_decoders(&mut self) {
+        let mut v = self.vid.take().expect("a probe");
+        let nets = *v.nets.get_or_insert_with(|| {
+            [
+                "d_pop", "pic_slot", "pic_w", "pic_h", "pic_x0", "pic_y0", "pic_fmt", "pic_poc",
+                "pic_dec",
+            ]
+            .map(|n| self.n(&format!("u_engine.{n}")))
+        });
+        let pop = self.g(nets[0]);
+        if pop != 0 {
+            let g = |k: usize| u32::try_from(self.g(nets[k])).expect("small");
+            let dec = pop.trailing_zeros();
+            assert_eq!(g(8), dec, "the picture's decoder");
+            let pic = Pic::snapshot(
+                &self.mem.ram,
+                v.layout,
+                RAM_BASE + FB_REGION[us(u64::from(dec))],
+                dec,
+                g(1),
+                (g(2), g(3), g(4), g(5)),
+                g(6),
+                g(7),
+            );
+            v.pics[us(u64::from(dec))].push_back(pic.clone());
+            v.taken.push(pic);
+        }
+        self.vid = Some(v);
+    }
+}
+
+/// A bench for the decoders: their frame bases set, their regions
+/// readable and left out of the comparison, a destination surface of
+/// 130 x 90 (odd base, a stride wider than the line), the display on.
+fn video_bench(
+    design: &Design,
+    cfg: Config,
+    pace: Pace,
+    seed: u64,
+) -> Result<(Bench<'_>, Driver, Surface), String> {
+    let mut b = Bench::new(design, cfg, pace, seed);
+    let layout = Layout::of(&cfg);
+    b.vid = Some(VidProbe {
+        layout,
+        pics: Default::default(),
+        taken: Vec::new(),
+        nets: None,
+    });
+    let d = surface(&mut b, 0x1002, 2 * 130 + 6, 130, 90);
+    let fb = surface(&mut b, FB_A, 2 * cfg.h[0], cfg.h[0], cfg.v[0]);
+    let mut drv = Driver::new(&mut b)?;
+    drv.defer = true;
+    for (dec, off) in [reg::FB_JPEG, reg::FB_MPEG2, reg::FB_H264]
+        .into_iter()
+        .enumerate()
+    {
+        b.wr(off, RAM_BASE + FB_REGION[dec])?;
+        let (lo, hi) = b.vid.as_ref().expect("a probe").region(dec);
+        b.mem.allow(lo, hi - lo);
+        drv.skip.push((us(lo - RAM_BASE), us(hi - RAM_BASE)));
+    }
+    show(&mut b, fb.base, u64::from(2 * cfg.h[0]), None)?;
+    drv.push(&mut b, &[Cmd::Dst(d)])?;
+    Ok((b, drv, d))
+}
+
+fn testdata(rel: &str) -> Vec<u8> {
+    let p = root().join("testdata/ip").join(rel);
+    fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// The "WxH" in a test file's name.
+fn size_in_name(name: &str) -> (u32, u32) {
+    name.split('_')
+        .find_map(|t| {
+            let (w, h) = t.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        })
+        .unwrap_or_else(|| panic!("{name}: no size in the name"))
+}
+
+/// The largest difference between two sample runs.
+fn max_diff(a: &[u8], b: &[u8]) -> u8 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| x.abs_diff(*y))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Three blits of a picture of w x h: the whole of it 1:1, a crop of it
+/// scaled bilinearly, and a quarter of it scaled up past the surface's
+/// left and bottom edges. `k` moves them and picks the matrices.
+fn three_blits(dec: u32, w: u32, h: u32, k: u32) -> Vec<Cmd> {
+    let (w, h, k) = (i(w), i(h), i(k));
+    let mat = |m: i64| u32::try_from(m % 4).expect("small");
+    vec![
+        Cmd::Yuv {
+            dec,
+            slot: None,
+            dst: Rect {
+                x: 1 + k % 5,
+                y: 1,
+                w,
+                h,
+            },
+            src: Rect { x: 0, y: 0, w, h },
+            bil: false,
+            mat: if dec == JPEG { 2 } else { mat(k) },
+        },
+        Cmd::Yuv {
+            dec,
+            slot: None,
+            dst: Rect {
+                x: 70,
+                y: 2 + k % 3,
+                w: 2 * w / 3 + 1,
+                h: h / 2 + 3,
+            },
+            src: Rect {
+                x: 1,
+                y: 2,
+                w: w - 3,
+                h: h - 3,
+            },
+            bil: true,
+            mat: mat(k + 1),
+        },
+        Cmd::Yuv {
+            dec,
+            slot: None,
+            dst: Rect {
+                x: -5,
+                y: 55,
+                w: w + 9,
+                h: h * 3 / 2,
+            },
+            src: Rect {
+                x: w / 4,
+                y: h / 4,
+                w: w / 2,
+                h: h / 2,
+            },
+            bil: k % 2 == 1,
+            mat: mat(k + 2),
+        },
+    ]
+}
+
+/// The JPEG format a test image's name says.
+fn jpeg_fmt(name: &str) -> u32 {
+    if name.contains("gray") {
+        0
+    } else if name.contains("422") {
+        2
+    } else if name.contains("444") {
+        3
+    } else {
+        1
+    }
+}
+
+/// Decodes JPEG images (and Motion JPEG) one after another through the
+/// GPU, three blits a picture; every byte of memory compared, the
+/// pictures against ffmpeg's decodes, PIC_* against the images.
+fn jpegs(design: &Design, pace: Pace, seed: u64, names: &[&str]) -> Result<usize, String> {
+    let (mut b, mut drv, _) = video_bench(design, VIDEO, pace, seed)?;
+    let mut want = Vec::new();
+    for (k, name) in names.iter().enumerate() {
+        let file = if name.contains("mjpeg") {
+            format!("jpeg/{name}.mjpeg")
+        } else {
+            format!("jpeg/{name}.jpg")
+        };
+        let bytes = testdata(&file);
+        let (w, h) = size_in_name(name);
+        let fmt = jpeg_fmt(name);
+        let (cw, ch) = chroma_dims(fmt, w, h);
+        let ff = testdata(&format!("jpeg/{name}.yuv"));
+        let per = us(u64::from(w * h + 2 * cw * ch));
+        let n = ff.len() / per;
+        drv.place(&mut b, BS_JPEG, &bytes);
+        let mut cmds = vec![Cmd::DecStart {
+            dec: JPEG,
+            addr: RAM_BASE + BS_JPEG,
+            len: u32::try_from(bytes.len()).expect("small"),
+            last: true,
+        }];
+        for p in 0..n {
+            cmds.push(Cmd::DecWait(JPEG));
+            cmds.extend(three_blits(
+                JPEG,
+                w,
+                h,
+                u32::try_from(k + p).expect("small"),
+            ));
+            cmds.push(Cmd::DecRelease {
+                dec: JPEG,
+                slot: None,
+            });
+            want.push((w, h, fmt, ff[p * per..(p + 1) * per].to_vec(), *name));
+        }
+        // A Motion JPEG stream ends: a DEC_WAIT finds no picture, and a
+        // YUV_BLIT of the current picture, given back, does nothing.
+        if n > 1 {
+            cmds.push(Cmd::DecWait(JPEG));
+            cmds.extend(three_blits(JPEG, w, h, 0));
+        }
+        drv.push(&mut b, &cmds)?;
+        // A JPEG picture here is some tens of thousands of clocks.
+        drv.finish(&mut b, 600_000)?;
+        let (info, size) = (b.rd(reg::PIC_INFO)?, b.rd(reg::PIC_SIZE)?);
+        // After the end, PICTURE is clear and ENDED set; the other
+        // fields keep the last picture's.
+        let (mask, want_info) = if n > 1 {
+            (0x3C0, 1 << 9)
+        } else {
+            (0x3F0, 1 << 8 | u64::from(fmt) << 4)
+        };
+        if info & mask != want_info || (n == 1 && size != u64::from(h) << 16 | u64::from(w)) {
+            return Err(format!(
+                "{name}: PIC_INFO {info:#x}, PIC_SIZE {size:#x} after its last DEC_WAIT"
+            ));
+        }
+    }
+    let taken = b.vid.as_ref().expect("a probe").taken.clone();
+    if taken.len() != want.len() {
+        return Err(format!(
+            "{} pictures taken, {} expected",
+            taken.len(),
+            want.len()
+        ));
+    }
+    for (p, (w, h, fmt, ff, name)) in taken.iter().zip(&want) {
+        if (p.w, p.h, p.fmt) != (*w, *h, *fmt) {
+            return Err(format!(
+                "{name}: the picture is {}x{} format {}",
+                p.w, p.h, p.fmt
+            ));
+        }
+        let d = max_diff(&p.cropped(), ff);
+        if d > 2 {
+            return Err(format!("{name}: {d} from ffmpeg's decode"));
+        }
+    }
+    let pend = b.rd(reg::PEND)?;
+    if pend & P_PIC == 0 || pend & P_DECERR != 0 {
+        return Err(format!("PEND {pend:#x} after the pictures"));
+    }
+    Ok(taken.len())
+}
+
+const JPEG_IMAGES: [&str; 7] = [
+    "cj_gray_27x19_rst2b",
+    "ff420_37x21_q5",
+    "ff422_48x32_q2",
+    "cj422_40x24_q90_opt",
+    "ff444_32x24_q4",
+    "cj444_24x16_q100",
+    "ffmjpeg_48x32_4f",
+];
+
+/// Every format JPEG has: grey at an odd size, 4:2:0 at an odd size,
+/// 4:2:2 in both encoders' layouts, 4:4:4 in both, and a four-picture
+/// Motion JPEG stream; under a memory that stalls.
+///
+/// Would catch: a wrong sample address in the row loader (a plane, a
+/// tile, a bank, the chroma row of 4:2:0 or 4:2:2), chroma taken from
+/// the wrong column, any error of the conversion's arithmetic or
+/// rounding in any of the four matrices, a crop or scale wrong, a blit
+/// written outside its rectangle, the decoder's DMA or bridge wrong
+/// (against ffmpeg), the picture taken before its last write is in
+/// memory (the snapshot then differs from what the blit reads), a slot
+/// not given back (the Motion JPEG stream stops at its fourth picture
+/// with three slots). Would not catch: what no image here exercises —
+/// pictures wider than 48, crop origins (JPEG has none).
+#[test]
+fn jpeg_images_decode_through_the_gpu() {
+    let design = design(VIDEO, None);
+    let n = jpegs(
+        &design,
+        Pace::Random { min: 0, stall: 30 },
+        101,
+        &JPEG_IMAGES,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(n, 10, "pictures");
+}
+
+/// MPEG-2 streams and a Motion JPEG stream decoded at once, their
+/// pictures waited for in turn and blitted: two decoders on the arbiter
+/// together. Returns the pictures taken.
+fn mpeg2_and_jpeg(
+    design: &Design,
+    pace: Pace,
+    seed: u64,
+    stream: &str,
+) -> Result<Vec<Pic>, String> {
+    let (mut b, mut drv, _) = video_bench(design, VIDEO, pace, seed)?;
+    let m2v = testdata(&format!("mpeg2/{stream}.m2v"));
+    let mj = testdata("jpeg/ffmjpeg_48x32_4f.mjpeg");
+    let (w, h) = size_in_name(stream);
+    let ff = testdata(&format!("mpeg2/{stream}.yuv"));
+    let per = us(u64::from(w * h * 3 / 2));
+    let n = ff.len() / per;
+    drv.place(&mut b, BS_MPEG2, &m2v);
+    drv.place(&mut b, BS_JPEG, &mj);
+    let mut cmds = vec![
+        Cmd::DecStart {
+            dec: MPEG2,
+            addr: RAM_BASE + BS_MPEG2,
+            len: u32::try_from(m2v.len()).expect("small"),
+            last: true,
+        },
+        Cmd::DecStart {
+            dec: JPEG,
+            addr: RAM_BASE + BS_JPEG,
+            len: u32::try_from(mj.len()).expect("small"),
+            last: true,
+        },
+    ];
+    for p in 0..n {
+        cmds.push(Cmd::DecWait(MPEG2));
+        cmds.extend(three_blits(MPEG2, w, h, u32::try_from(p).expect("small")));
+        cmds.push(Cmd::DecRelease {
+            dec: MPEG2,
+            slot: None,
+        });
+        if p < 4 {
+            cmds.push(Cmd::DecWait(JPEG));
+            cmds.push(Cmd::Yuv {
+                dec: JPEG,
+                slot: None,
+                dst: Rect {
+                    x: 80,
+                    y: 40,
+                    w: 48,
+                    h: 32,
+                },
+                src: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 48,
+                    h: 32,
+                },
+                bil: false,
+                mat: 2,
+            });
+            cmds.push(Cmd::DecRelease {
+                dec: JPEG,
+                slot: None,
+            });
+        }
+        if cmds.len() > 20 {
+            drv.push(&mut b, &cmds)?;
+            cmds.clear();
+        }
+    }
+    cmds.push(Cmd::DecWait(MPEG2));
+    drv.push(&mut b, &cmds)?;
+    drv.finish(&mut b, 5_000_000)?;
+    let info = b.rd(reg::PIC_INFO)?;
+    if info & 0x3C0 != 1 << 9 | 1 << 6 {
+        return Err(format!("PIC_INFO {info:#x} after the stream ended"));
+    }
+    let taken = b.vid.take().expect("a probe").taken;
+    let m: Vec<&Pic> = taken.iter().filter(|p| p.dec == MPEG2).collect();
+    if m.len() != n {
+        return Err(format!("{} MPEG-2 pictures, {n} expected", m.len()));
+    }
+    for (k, p) in m.iter().enumerate() {
+        if (p.w, p.h, p.fmt, p.poc) != (w, h, 1, u32::try_from(k).expect("small")) {
+            return Err(format!(
+                "picture {k}: {}x{} format {} poc {}",
+                p.w, p.h, p.fmt, p.poc
+            ));
+        }
+        let d = max_diff(&p.cropped(), &ff[k * per..(k + 1) * per]);
+        if d > 3 {
+            return Err(format!("{stream} picture {k}: {d} from ffmpeg's decode"));
+        }
+    }
+    let jf = testdata("jpeg/ffmjpeg_48x32_4f.yuv");
+    for (k, p) in taken.iter().filter(|p| p.dec == JPEG).enumerate() {
+        let per = 48 * 32 * 3 / 2;
+        let d = max_diff(&p.cropped(), &jf[k * per..(k + 1) * per]);
+        if d > 2 {
+            return Err(format!("Motion JPEG picture {k}: {d} from ffmpeg's decode"));
+        }
+    }
+    Ok(taken)
+}
+
+/// `ipb_64x48` (I, P and B pictures, shown out of decoding order) with
+/// a Motion JPEG stream decoding beside it; and `odd_40x24`, a size of
+/// whole macroblocks and a part.
+///
+/// Would catch, beyond the JPEG test: port 1 of the bridge (MPEG-2's
+/// reference reads) handing over a wrong word — every P and B picture
+/// then drifts from ffmpeg's; the write-before-read order broken where
+/// it shows; display order lost (the order counts are checked); the two
+/// decoders' traffic crossed (each write is checked for its region).
+/// Would not catch: an ordering fault the timing here never exposes.
+#[test]
+fn mpeg2_streams_decode_through_the_gpu() {
+    let design = design(VIDEO, None);
+    let cases = [("ipb_64x48", 111u64), ("odd_40x24", 112)];
+    for r in jobs::map(&cases, |(s, seed)| {
+        mpeg2_and_jpeg(&design, Pace::Random { min: 0, stall: 20 }, *seed, s)
+    }) {
+        r.unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+/// A video played: each MPEG-2 picture blitted into the back buffer,
+/// scaled to the panel, its slot given back, then FLIP with WAIT. The
+/// memory is compared as everywhere; and every frame the display showed
+/// from the first flip on must be one of the pictures, rendered by the
+/// reference, whole, in order, none skipped.
+fn video_flips(design: &Design, seed: u64, stream: &str) -> Result<usize, String> {
+    let (mut b, mut drv, _) = video_bench(design, VIDEO, Pace::Random { min: 0, stall: 10 }, seed)?;
+    let fbs = [
+        surface(&mut b, FB_A, 96, 48, 32),
+        surface(&mut b, FB_B, 96, 48, 32),
+    ];
+    let m2v = testdata(&format!("mpeg2/{stream}.m2v"));
+    let (w, h) = size_in_name(stream);
+    let n = testdata(&format!("mpeg2/{stream}.yuv")).len() / us(u64::from(w * h * 3 / 2));
+    drv.place(&mut b, BS_MPEG2, &m2v);
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        w: 48,
+        h: 32,
+    };
+    let src = Rect {
+        x: 0,
+        y: 0,
+        w: i(w),
+        h: i(h),
+    };
+    let mut cmds = vec![Cmd::DecStart {
+        dec: MPEG2,
+        addr: RAM_BASE + BS_MPEG2,
+        len: u32::try_from(m2v.len()).expect("small"),
+        last: true,
+    }];
+    for k in 0..n {
+        let back = fbs[(k + 1) % 2];
+        cmds.extend([
+            Cmd::DecWait(MPEG2),
+            Cmd::Dst(back),
+            Cmd::Yuv {
+                dec: MPEG2,
+                slot: None,
+                dst: whole,
+                src,
+                bil: true,
+                mat: 1,
+            },
+            Cmd::DecRelease {
+                dec: MPEG2,
+                slot: None,
+            },
+            Cmd::Flip {
+                base: back.base,
+                wait: true,
+            },
+        ]);
+    }
+    drv.push(&mut b, &cmds)?;
+    drv.finish(&mut b, 10_000_000)?;
+    // Two frames more, so that the last picture is shown.
+    let shown = b.video.frames.len();
+    while b.video.frames.len() < shown + 2 {
+        b.idle(500)?;
+    }
+    // The pictures as the reference blits them.
+    let taken = b.vid.as_ref().expect("a probe").taken.clone();
+    if taken.len() != n {
+        return Err(format!("{} pictures taken, {n} expected", taken.len()));
+    }
+    let k1 = ycc_constants(1);
+    let images: Vec<Vec<u16>> = taken
+        .iter()
+        .map(|p| {
+            let mut img = vec![0u16; 48 * 32];
+            let get = |x: i64, y: i64| p.rgb(x, y, 1, &k1);
+            for (x, y, c) in resample(&fbs[0], whole, src, true, None, &get) {
+                img[us(u64::try_from(y * 48 + x).expect("inside"))] = c;
+            }
+            img
+        })
+        .collect();
+    let mut next = 0;
+    for (k, (scan, frame)) in b.video.frames.iter().enumerate() {
+        let from_buffer = scan.en && (scan.base == fbs[0].base || scan.base == fbs[1].base);
+        let which = images.iter().position(|img| img == frame);
+        match which {
+            Some(p) if p == next || (next > 0 && p == next - 1) => {
+                if p == next {
+                    next += 1;
+                }
+            }
+            Some(p) => {
+                return Err(format!(
+                    "frame {k} shows picture {p} where {} or {next} was due",
+                    next.saturating_sub(1)
+                ));
+            }
+            None if next > 0 && from_buffer => {
+                return Err(format!(
+                    "frame {k} is no picture: a torn or unfinished frame"
+                ));
+            }
+            None => {}
+        }
+    }
+    if next != n {
+        return Err(format!("{next} of {n} pictures shown"));
+    }
+    Ok(n)
+}
+
+/// Would catch: a picture blitted wrong or into the buffer on screen
+/// (a frame is then no picture, or a torn one), FLIP's wait not waiting
+/// for the decoder's pictures, a picture shown out of order or skipped,
+/// and the scanned stream not what memory held (the bench's pixel check).
+/// Would not catch: what the drawing tests already cover and this does
+/// not repeat (every pan and wrap of the display).
+#[test]
+fn a_video_plays_with_flip_between_frames() {
+    let design = design(VIDEO, None);
+    let n = video_flips(&design, 121, "ipb_64x48").unwrap_or_else(|e| panic!("{e}"));
+    assert!(n >= 6, "{n} pictures");
+}
+
+/// A stream a decoder refuses: DEC_WAIT halts with error 5, DEC_ERR
+/// says which decoder and its status, DECERR and ERROR pend, nothing
+/// after it is drawn; RESET clears the decoder too, and the next stream
+/// decodes.
+fn refused(design: &Design, dec: u32, file: &str, status: u64) -> Result<(), String> {
+    let (mut b, mut drv, _) = video_bench(design, VIDEO, Pace::Random { min: 0, stall: 10 }, 131)?;
+    let bad = testdata(file);
+    let bs = if dec == JPEG { BS_JPEG } else { BS_MPEG2 };
+    drv.place(&mut b, bs, &bad);
+    b.wr(reg::EN, P_ERROR | P_DECERR)?;
+    drv.push(
+        &mut b,
+        &[Cmd::DecStart {
+            dec,
+            addr: RAM_BASE + bs,
+            len: u32::try_from(bad.len()).expect("small"),
+            last: true,
+        }],
+    )?;
+    let at = drv.tail;
+    drv.push(
+        &mut b,
+        &[
+            Cmd::DecWait(dec),
+            Cmd::Fill(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 30,
+                    h: 30,
+                },
+                0x7777,
+            ),
+        ],
+    )?;
+    b.wait_irq(3_000_000)?;
+    // The DECERR interrupt may come first; wait for the halt.
+    let mut tries = 0;
+    while b.rd(reg::PEND)? & P_ERROR == 0 {
+        b.idle(1000)?;
+        tries += 1;
+        if tries > 3000 {
+            return Err("DECERR but no halt".into());
+        }
+    }
+    let (pend, status_r, err_at, derr) = (
+        b.rd(reg::PEND)?,
+        b.rd(reg::STATUS)?,
+        b.rd(reg::ERR_AT)?,
+        b.rd(reg::DEC_ERR)?,
+    );
+    if pend & P_DECERR == 0 || (status_r >> 8) & 7 != 5 || err_at != at {
+        return Err(format!(
+            "PEND {pend:#x}, STATUS {status_r:#x}, ERR_AT {err_at:#x} after a refusal"
+        ));
+    }
+    if derr != u64::from(dec) << 8 | status {
+        return Err(format!(
+            "DEC_ERR {derr:#x}, not decoder {dec} status {status:#x}"
+        ));
+    }
+    drv.st.refuse[us(u64::from(dec))] = true;
+    drv.settle(&mut b);
+    drv.compare(&b)?;
+    // RESET: the engine and the decoders.
+    b.wr(reg::CTRL, 3)?;
+    while b.rd(reg::CTRL)? & 2 != 0 {}
+    b.wr(reg::PEND, 0x7F)?;
+    let ds = b.rd(reg::DEC_STATUS)?;
+    if ds & 0xFFFF != 0 {
+        return Err(format!("DEC_STATUS {ds:#x} after the reset"));
+    }
+    drv.tail = 0;
+    drv.halt = None;
+    drv.st.refuse = [false; 3];
+    let good = testdata("jpeg/ff420_48x32_q3.jpg");
+    drv.place(&mut b, BS_JPEG, &good);
+    let mut cmds = vec![
+        Cmd::DecStart {
+            dec: JPEG,
+            addr: RAM_BASE + BS_JPEG,
+            len: u32::try_from(good.len()).expect("small"),
+            last: true,
+        },
+        Cmd::DecWait(JPEG),
+    ];
+    cmds.extend(three_blits(JPEG, 48, 32, 3));
+    cmds.push(Cmd::DecRelease {
+        dec: JPEG,
+        slot: None,
+    });
+    drv.push(&mut b, &cmds)?;
+    b.wr(reg::EN, P_CMD | P_ERROR)?;
+    drv.finish(&mut b, 3_000_000)
+}
+
+/// A progressive JPEG (status bit 0) and an MPEG-1 stream (bit 0 of
+/// MPEG-2's), each refused, then a good image after a reset.
+///
+/// Would catch: a refusal waited on for ever (the halt never comes), the
+/// wrong decoder or status reported, a command after the refusal carried
+/// out (the fill after it is compared), a reset that leaves the decoder
+/// refused (the next image would not decode). Would not catch: a refusal
+/// reported only after a picture of the same stream, which these streams
+/// do not have.
+#[test]
+fn a_refused_stream_halts_with_the_decoders_status() {
+    let design = design(VIDEO, None);
+    let cases = [
+        (JPEG, "jpeg/cj_progressive_32x16.jpg", 0x01u64),
+        (MPEG2, "mpeg2/mpeg1_64x48.m1v", 0x01),
+    ];
+    for r in jobs::map(&cases, |(d, f, s)| refused(&design, *d, f, *s)) {
+        r.unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+/// A decoder that was not built, and slots that are not held: errors 4
+/// and 6, with nothing after them drawn, and the reset recovering.
+///
+/// Would catch: a command to a missing decoder waiting for ever or doing
+/// something, a slot given back or blitted that the GPU does not hold.
+/// Would not catch: a slot held by the GPU but stale — the decoder's
+/// table is what it is.
+#[test]
+fn a_decoder_left_out_and_a_bad_slot_halt() {
+    let design = design(VIDEO, None);
+    let r = Rect {
+        x: 0,
+        y: 0,
+        w: 8,
+        h: 8,
+    };
+    let cases = [
+        (Cmd::DecWait(H264), Halt::NoDecoder),
+        (
+            Cmd::DecStart {
+                dec: 3,
+                addr: RAM_BASE,
+                len: 8,
+                last: true,
+            },
+            Halt::NoDecoder,
+        ),
+        (
+            Cmd::Yuv {
+                dec: H264,
+                slot: None,
+                dst: r,
+                src: r,
+                bil: false,
+                mat: 0,
+            },
+            Halt::NoDecoder,
+        ),
+        (
+            Cmd::DecRelease {
+                dec: JPEG,
+                slot: Some(2),
+            },
+            Halt::BadSlot,
+        ),
+        (
+            Cmd::Yuv {
+                dec: MPEG2,
+                slot: Some(1),
+                dst: r,
+                src: r,
+                bil: true,
+                mat: 1,
+            },
+            Halt::BadSlot,
+        ),
+    ];
+    for res in jobs::map(&cases, |(c, h)| bad_command_on(&design, VIDEO, c, *h)) {
+        res.unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+/// The README's table of the conversion's constants is what the formulas
+/// give, and limited range is `frame_scanout`'s `ycbcr_rgb`: no
+/// simulation.
+#[test]
+fn the_colour_constants_are_the_formulas() {
+    let table: [[i64; 5]; 4] = [
+        [4769, 6537, 1605, 3330, 8263],
+        [4769, 7343, 873, 2183, 8652],
+        [4096, 5743, 1410, 2925, 7258],
+        [4096, 6450, 767, 1917, 7601],
+    ];
+    for (mat, row) in table.iter().enumerate() {
+        assert_eq!(
+            &ycc_constants(u32::try_from(mat).expect("small")),
+            row,
+            "matrix {mat}"
+        );
+    }
+    // The 565 narrowing: round to the nearest, no ties, and the RTL's
+    // (t + (t >> 8) + 1) >> 8 for t / 255.
+    for c in 0..=255i64 {
+        for m in [31, 63] {
+            let t = c * m + 127;
+            assert_eq!((t + (t >> 8) + 1) >> 8, t / 255, "{c} to {m}");
+            let exact = c * m * 2;
+            assert_ne!(exact % 510, 255, "a tie at {c}");
+        }
+    }
+    // Black, white and the primaries at limited range.
+    let k = ycc_constants(0);
+    assert_eq!(ycc(16, 128, 128, 0, &k), 0);
+    assert_eq!(ycc(235, 128, 128, 0, &k), 0xFFFF);
+    let kf = ycc_constants(2);
+    assert_eq!(ycc(0, 128, 128, 2, &kf), 0);
+    assert_eq!(ycc(255, 128, 128, 2, &kf), 0xFFFF);
+}
+
+/// H.264's md5 files: one line a frame, "N md5".
+fn h264_md5s(name: &str) -> Option<Vec<String>> {
+    let p = root().join(format!("testdata/ip/h264/{name}.md5"));
+    let text = fs::read_to_string(p).ok()?;
+    Some(
+        text.lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_whitespace().nth(1).map(str::to_owned))
+            .collect(),
+    )
+}
+
+/// RFC 1321, as `tests/ip_h264_dec.rs` has it (and holds to the RFC's
+/// own test suite there).
+fn md5(data: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    let k: Vec<u32> = (1..=64u32)
+        .map(|i| {
+            let v = (f64::from(i).sin().abs() * 4_294_967_296.0).floor();
+            // Below 2^32 by construction.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let t = v as u32;
+            t
+        })
+        .collect();
+    let mut msg = data.to_vec();
+    let bits = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bits.to_le_bytes());
+    let mut h: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    for block in msg.chunks(64) {
+        let m: Vec<u32> = block
+            .chunks(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let [mut a, mut b, mut c, mut d] = h;
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let t = a.wrapping_add(f).wrapping_add(k[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(t.rotate_left(S[i]));
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+    }
+    h.iter()
+        .flat_map(|w| w.to_le_bytes())
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[test]
+fn md5_is_rfc_1321s() {
+    assert_eq!(md5(b""), "d41d8cd98f00b204e9800998ecf8427e");
+    assert_eq!(md5(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+}
+
+/// H.264 alone, the Constrained Baseline build.
+const VIDEO_H264: Config = Config {
+    dec: 0b100,
+    ..VIDEO
+};
+
+/// Constrained Baseline streams through the GPU: every frame's md5
+/// against ffmpeg's, the blits byte for byte, PIC_SIZE and the crop.
+fn h264s(design: &Design, seed: u64, names: &[&str]) -> Result<usize, String> {
+    let (mut b, mut drv, _) =
+        video_bench(design, VIDEO_H264, Pace::Random { min: 0, stall: 20 }, seed)?;
+    let mut want = Vec::new();
+    for (k, name) in names.iter().enumerate() {
+        let Some(md5s) = h264_md5s(name) else {
+            println!("{name}: no md5 file, skipped");
+            continue;
+        };
+        let bytes = testdata(&format!("h264/{name}.264"));
+        let (w, h) = size_in_name(name);
+        drv.place(&mut b, BS_H264, &bytes);
+        let mut cmds = vec![Cmd::DecStart {
+            dec: H264,
+            addr: RAM_BASE + BS_H264,
+            len: u32::try_from(bytes.len()).expect("small"),
+            last: true,
+        }];
+        for p in 0..md5s.len() {
+            cmds.push(Cmd::DecWait(H264));
+            cmds.extend(three_blits(
+                H264,
+                w,
+                h,
+                u32::try_from(k + p).expect("small"),
+            ));
+            cmds.push(Cmd::DecRelease {
+                dec: H264,
+                slot: None,
+            });
+        }
+        cmds.push(Cmd::DecWait(H264));
+        drv.push(&mut b, &cmds)?;
+        drv.finish(&mut b, 20_000_000)?;
+        let info = b.rd(reg::PIC_INFO)?;
+        if info & 0x3C0 != 1 << 9 | 2 << 6 {
+            return Err(format!("{name}: PIC_INFO {info:#x} after the stream ended"));
+        }
+        want.extend(md5s.into_iter().map(|m| (*name, w, h, m)));
+    }
+    let ds = b.rd(reg::DEC_STATUS)?;
+    let taken = &b.vid.as_ref().expect("a probe").taken;
+    if taken.len() != want.len() {
+        return Err(format!(
+            "{} frames, {} expected; DEC_STATUS {ds:#x}, transfers by client {:?}",
+            taken.len(),
+            want.len(),
+            b.xfers
+        ));
+    }
+    for (k, (p, (name, w, h, m))) in taken.iter().zip(&want).enumerate() {
+        if (p.w, p.h, p.fmt) != (*w, *h, 1) {
+            return Err(format!(
+                "{name}: frame {k} is {}x{} format {}",
+                p.w, p.h, p.fmt
+            ));
+        }
+        if md5(&p.cropped()) != *m {
+            return Err(format!("{name}: frame {k} is not ffmpeg's"));
+        }
+    }
+    Ok(taken.len())
+}
+
+/// I and P pictures, and a cropped picture (30 x 18 from 32 x 32), the
+/// Constrained Baseline build. Ignored: the H.264 decoder in the event
+/// simulator takes half a minute in a release build (27.6 s, 10 December 2026).
+///
+/// Would catch, beyond the others: the crop (PIC_SIZE, and the blits'
+/// origin), the H.264 decoder's bridge (every frame's md5). Would not
+/// catch: a crop with a left or top offset — libx264 crops at the right
+/// and bottom only, and no stream here has one.
+#[test]
+#[ignore = "half a minute in a release build, minutes in a debug one: H.264 in the event simulator"]
+fn h264_streams_decode_through_the_gpu() {
+    let design = design(VIDEO_H264, None);
+    let n = h264s(
+        &design,
+        141,
+        &["intra_32x32_qp26", "p_32x32_dump", "crop_30x18"],
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(n > 0, "no frame");
+}
+
+/// Which video check a fault is for.
+#[derive(Clone, Copy, Debug)]
+enum VCheck {
+    /// 4:2:0 at an odd size, 4:2:2 and 4:4:4.
+    Jpeg,
+    /// Motion JPEG: four pictures through three slots.
+    Mjpeg,
+    /// MPEG-2 with B pictures, beside Motion JPEG.
+    Mpeg2,
+    /// `jpeg_images_decode_through_the_gpu` exactly: its images, its
+    /// stalling memory and seed.
+    JpegStalling,
+}
+
+fn run_vcheck(design: &Design, check: VCheck) -> Result<(), String> {
+    let quick = Pace::Random { min: 0, stall: 0 };
+    match check {
+        VCheck::Jpeg => jpegs(
+            design,
+            quick,
+            201,
+            &["ff420_37x21_q5", "ff422_48x32_q2", "cj444_24x16_q100"],
+        )
+        .map(|_| ()),
+        VCheck::Mjpeg => jpegs(design, quick, 202, &["ffmjpeg_48x32_4f"]).map(|_| ()),
+        VCheck::Mpeg2 => mpeg2_and_jpeg(design, quick, 203, "ipb_64x48").map(|_| ()),
+        VCheck::JpegStalling => jpegs(
+            design,
+            Pace::Random { min: 0, stall: 30 },
+            101,
+            &JPEG_IMAGES,
+        )
+        .map(|_| ()),
+    }
+}
+
+const VFAULTS: &[(&str, Fault, VCheck)] = &[
+    (
+        "4:2:x chroma always from the first half of its doubleword",
+        Fault {
+            from: "(m_fmt == 2'd3) ? yc_i : {yl_x[3], yc_i[2:1]};",
+            to: "(m_fmt == 2'd3) ? yc_i : {1'b0, yc_i[2:1]};",
+        },
+        VCheck::Jpeg,
+    ),
+    (
+        "the 4:2:0 chroma row not halved",
+        Fault {
+            from: "fa_y     <= (m_fmt == 2'd1) ? {1'b0, yl_y[10:1]} : yl_y;",
+            to: "fa_y     <= yl_y;",
+        },
+        VCheck::Jpeg,
+    ),
+    (
+        "full range converted with limited range's luma offset",
+        Fault {
+            from: "(mat[1] ? 10'sd0 : 10'sd16)",
+            to: "10'sd16",
+        },
+        VCheck::Jpeg,
+    ),
+    (
+        "green narrowed to six bits without rounding",
+        Fault {
+            from: "* 14'd63 + 14'd127;",
+            to: "* 14'd63;",
+        },
+        VCheck::Jpeg,
+    ),
+    (
+        "a picture offered in the clock it rises, its last burst unwritten",
+        Fault {
+            from: "&& !(d_rise && cst != C_FREE)",
+            to: "",
+        },
+        VCheck::JpegStalling,
+    ),
+    (
+        "port 1 hands over the word in the next lane",
+        Fault {
+            from: "rbuf[{r_lane, 4'b0000} +: 16]",
+            to: "rbuf[{r_lane + 2'd1, 4'b0000} +: 16]",
+        },
+        VCheck::Mpeg2,
+    ),
+    (
+        "DEC_RELEASE never reaches the decoder",
+        Fault {
+            from: "rel_q <= rel && dec_run && !rst_req;",
+            to: "rel_q <= 1'b0;",
+        },
+        VCheck::Mjpeg,
+    ),
+    (
+        "the bitstream's bytes from the wrong end of each doubleword",
+        Fault {
+            from: "fbuf[{fb_ptr, 3'b000} +: 8]",
+            to: "fbuf[{~fb_ptr, 3'b000} +: 8]",
+        },
+        VCheck::Jpeg,
+    ),
+];
+
+/// Each fault above must fail its check: the decoders' part of the GPU.
+#[test]
+fn the_video_bench_catches_deliberate_faults() {
+    let results = jobs::map(VFAULTS, |(name, fault, check)| {
+        let d = design(VIDEO, Some(*fault));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_vcheck(&d, *check)));
         let said = match r {
             Ok(Ok(())) => None,
             Ok(Err(e)) => Some(e),
