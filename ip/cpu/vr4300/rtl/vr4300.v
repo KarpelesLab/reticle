@@ -1290,6 +1290,17 @@ module vr4300 #(
     // Where each kind of instruction ends.
     // -----------------------------------------------------------------
     wire commit_exec  = exec_ok & ~d_mem & ~d_md & ~d_tlbp & ~d_fp;
+    // Commit for an instruction that ends in EXEC and can raise none of
+    // the two exceptions the adder decides — overflow (`e_ov`) and the
+    // conditional trap (`e_tr`). It gates on the early exceptions only,
+    // so its write-enables do not wait for the 64-bit adder, the
+    // comparison and the e_ov/e_tr/e_any cone behind it (which was the
+    // core's latest path: the TLB entries' and CP0 registers' write
+    // enables, EXEC's commit). For every instruction it is used on —
+    // the COP0 and COP2 writes below, none of which is ADD/SUB/DADD/DSUB
+    // or a trap — `d_ovf`, `d_ovf64` and `d_trap` are all zero, so
+    // `e_any == e_early` and this is bit-identical to `commit_exec`.
+    wire commit_exec_ne = in_exec & ~e_early & ~d_mem & ~d_md & ~d_tlbp & ~d_fp;
     wire commit_fp    = in_fp & fp_done & ~fp_fault;
     wire commit_md    = (state == S_MD) & md_done;
     wire commit_probe = (state == S_TLB) & (tlb_for == T_PROBE);
@@ -1319,7 +1330,19 @@ module vr4300 #(
                                  : {52'hFFFF_FFFF_80000, vec_off};
 
     wire mem_writes_reg = (~m_store | m_sc) & ~m_fpld & ~m_cop;
-    assign rf_we = (commit_exec & (ex_dest != 5'd0))
+    // The general-register write an EXEC instruction makes. Everything
+    // but the overflow test is decode and state, so it is computed
+    // beside the 64-bit adder; only `e_ov`, which the adder decides,
+    // gates it from behind. It is equal to `commit_exec & (ex_dest !=
+    // 0)`: the `e_tr` that `commit_exec` also carries never matters
+    // here, because a trap sets no destination (`ex_dest` is zero for
+    // it), so the two agree bit for bit. This keeps the adder's whole
+    // exception cone — e_ov | e_tr | e_early, then exec_ok and
+    // commit_exec — off the register file's write enable, which was the
+    // latest endpoint once the TLB and CP0 enables came off it.
+    wire gpr_commit = in_exec & ~e_early & ~d_mem & ~d_md & ~d_tlbp & ~d_fp
+                    & (ex_dest != 5'd0);
+    assign rf_we = (gpr_commit & ~e_ov)
                  | (commit_mem & mem_writes_reg & (rt != 5'd0));
     assign rf_wa = commit_mem ? rt : ex_dest;
     assign rf_wd = commit_mem ? ld_val : ex_val;
@@ -1562,7 +1585,7 @@ module vr4300 #(
                      : m_dword ? 2'd3 : m_half ? 2'd1 : m_byte ? 2'd0 : 2'd2;
     assign bus_lo    = a_small ? ea[1:0] : 2'd0;
 
-    assign tlb_we   = commit_exec & (d_tlbwi | d_tlbwr);
+    assign tlb_we   = commit_exec_ne & (d_tlbwi | d_tlbwr);
     assign tlb_widx = d_tlbwr ? random[4:0] : index_i[4:0];
 
     assign dbg_step = step;
@@ -1602,7 +1625,7 @@ module vr4300 #(
     endgenerate
 
     // CP0 writes: MTC0 gives the low word sign-extended, DMTC0 all 64.
-    wire        c0_we = commit_exec & d_c0wr;
+    wire        c0_we = commit_exec_ne & d_c0wr;
     wire [63:0] c0_wd = rs[0] ? b : {{32{b[31]}}, b[31:0]};
     wire        wr_count   = c0_we & (rd == 5'd9);
     wire        wr_compare = c0_we & (rd == 5'd11);
@@ -1901,9 +1924,9 @@ module vr4300 #(
                 lladdr <= {4'd0, x_pa[31:4]};
             end
 
-            if (commit_exec & d_c2wr) cp2 <= b;
+            if (commit_exec_ne & d_c2wr) cp2 <= b;
 
-            if (commit_exec & d_tlbr) begin
+            if (commit_exec_ne & d_tlbr) begin
                 pagemask <= pm_spread;
                 ehi_r    <= tr_r;
                 ehi_vpn2 <= tr_vpn2;
