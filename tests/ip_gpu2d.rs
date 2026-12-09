@@ -50,6 +50,10 @@
 //! | `scanout_margin_with_the_decoders_running` | the display's margin with a decoder running |
 //! | `h264_streams_decode_through_the_gpu` (ignored) | H.264 Constrained Baseline, every frame's md5 ffmpeg's |
 //! | `the_video_bench_catches_deliberate_faults` | the decoders' checks fail on planted faults |
+//! | `yuv_rows_overlap_fetch_with_conversion` | YUV_BLIT's row loader at a clock a pixel plus a constant; fails on the loader planted serial |
+//! | `blends_mix_every_byte_right` | COPY, SCALE and BLEND with alphas at both ends and between, keyed, in place, clipped, every byte |
+//! | `a_crossfade_between_two_jpegs_plays` | two decoded JPEG pictures crossfaded with BLEND and FLIP: every frame shown checked |
+//! | `full_size_frames_measured` (ignored) | clocks a 720 x 1280 frame for each command, the display running, the SDRAM model at 100 and 166.7 MHz |
 //!
 //! Nothing here has run on a part, and no panel has shown a picture.
 
@@ -3457,8 +3461,8 @@ const FAULTS: &[(&str, Fault, Check)] = &[
     (
         "the blend's green not rounded",
         Fault {
-            from: "+ s4_op[10:5]  * bb + 15'd128;",
-            to: "+ s4_op[10:5]  * bb;",
+            from: "+ s4_opg + 15'd128;",
+            to: "+ s4_opg;",
         },
         Check::Blend,
     ),
