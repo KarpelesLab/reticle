@@ -543,7 +543,7 @@ fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
 #[test]
 fn the_rdp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 14 + 18 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 15 + 18 * CORPUS.0 as usize);
     let written: usize = cases.iter().map(|c| c.out.len()).sum();
     assert!(written > 5000, "the corpus draws: {written} words");
     let bursts = run_all(rdp_design(), cases);
@@ -880,6 +880,12 @@ fn a_broken_rdp_does_not_pass() {
             "the edge's fraction of a pixel is not taken off shade",
             "{m_d, 7'd0} - m_f;",
             "{m_d, 7'd0};",
+        ),
+        (
+            // The rule before 2026-12-09 (docs/n64.md section 10).
+            "the edge's fraction multiplies DX without its low eight bits only",
+            "wire signed [23:0] f_dx8  = {a_dx[31:9], 1'b0};",
+            "wire signed [23:0] f_dx8  = a_dx[31:8];",
         ),
         (
             "shade at the edge keeps its low nine bits",

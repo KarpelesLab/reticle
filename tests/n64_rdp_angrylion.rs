@@ -934,7 +934,7 @@ fn depth() {
     }
     report(&tallies);
     if count() == 4 {
-        assert_eq!(totals(&tallies), (171, 231), "the pinned agreement moved");
+        assert_eq!(totals(&tallies), (173, 231), "the pinned agreement moved");
     }
 }
 
@@ -961,7 +961,7 @@ fn textures() {
     }
     report(&tallies);
     if count() == 4 {
-        assert_eq!(totals(&tallies), (282, 540), "the pinned agreement moved");
+        assert_eq!(totals(&tallies), (289, 540), "the pinned agreement moved");
     }
 }
 
@@ -1022,7 +1022,7 @@ fn corpus() {
             found.unwrap_or_else(|| "agree".into())
         );
     }
-    assert_eq!((agree, cases.len()), (26, 86), "the pinned agreement moved");
+    assert_eq!((agree, cases.len()), (27, 87), "the pinned agreement moved");
 }
 
 /// TMEM where every sixteen-bit texel says where it is: texel k is

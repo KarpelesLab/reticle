@@ -54,7 +54,7 @@
 //
 // Only what reaches the nine bits from bit 16 is kept: the value's low
 // 25 bits, DE and DY's low 27 (a quarter of each is taken), and all of
-// DX, whose upper 24 bits are multiplied.
+// DX, whose upper 24 bits, less the lowest, are multiplied.
 module n64_rdp_shade (
     input  wire        clk,
     // Sixteen bits of a coefficient word, and which of the eight words.
@@ -1115,8 +1115,9 @@ module n64_rdp (
     //   the edge's value   START + DE * lines, less its low nine bits
     //   back up the edge   + 3/4 (DE - DY), each less its low nine bits,
     //                      when the value was taken on the last subline
-    //   to the pixel       - the edge's eight bits of fraction * DX's
-    //                      upper 24; then the low ten bits dropped
+    //   to the pixel       - the edge's eight bits of fraction * DX
+    //                      less its low nine bits, over 256; then the
+    //                      low ten bits dropped
     //   along the line     + DX less its low five * pixels from the edge's
     // DE by the lines and DX by the pixels are each two products, the
     // operand's low seventeen bits and the rest.
@@ -1178,7 +1179,10 @@ module n64_rdp (
     wire signed [12:0] f_ln   = {1'b0, sp_ln};
     wire signed [30:0] p_el   = f_del * f_ln;
     wire signed [27:0] p_eh   = f_deh * f_ln;
-    wire signed [23:0] f_dx8  = a_dx[31:8];
+    // DX without its low nine bits, at the scale of its upper 24
+    // (angrylion-rdp-plus; this took the upper 24 whole, docs/n64.md
+    // section 10).
+    wire signed [23:0] f_dx8  = {a_dx[31:9], 1'b0};
     wire signed [8:0]  f_frac = {1'b0, mx[15:8]};
     wire signed [32:0] p_frac = f_dx8 * f_frac;
     wire signed [17:0] f_dxl  = {1'b0, a_dx[21:5]};

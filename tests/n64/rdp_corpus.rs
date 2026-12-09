@@ -1823,6 +1823,88 @@ fn two_cycle_prev_print() -> Case {
     case
 }
 
+/// Shade's start where the major edge is part of the way into its pixel:
+/// the edge's eight bits of fraction times DX **without its low nine
+/// bits** are taken off (angrylion-rdp-plus, measured over 8 644 pixels
+/// of one-line triangles on an upright edge, `docs/n64.md` section 10;
+/// the model kept bit 8 until 2026-12-09). On a 32-bit image of 32, a
+/// triangle a line, flat on top, its edge at X 4 and a fraction, red's
+/// start and DX those of seven pixels the two rules were seen to part
+/// on, the line long enough to reach each.
+fn frac_print() -> Case {
+    let lines: [(u64, i64, i64); 7] = [
+        (0x9E, 0x6D_9F70, 0x1_6F1C),
+        (0xF0, 0x91_BB13, 0x1_87B1),
+        (0xE6, 0x71_B39A, -0x1_E271),
+        (0x8E, 0x67_4E8D, 0x2FCE),
+        (0xEC, 0x73_A9BF, -0x1_2669),
+        (0xC8, 0x8D_F11F, -0x8EBE),
+        (0x99, 0x89_0931, -0xA6B0),
+    ];
+    let mut list = vec![
+        op(0x3F) | 3 << 51 | 31 << 32 | u64::from(IMAGE),
+        op(0x2D) | (32 << 2) << 12 | (16 << 2),
+        op(0x2F) | 3 << 38 | 3 << 36,
+        // SHADE.
+        op(0x3C)
+            | 15 << 52
+            | 31 << 47
+            | 7 << 44
+            | 7 << 41
+            | 15 << 37
+            | 31 << 32
+            | 15 << 28
+            | 15 << 24
+            | 7 << 21
+            | 7 << 18
+            | 4 << 15
+            | 7 << 12
+            | 4 << 9
+            | 4 << 6
+            | 7 << 3
+            | 4,
+    ];
+    for (y, &(f, start, dx)) in lines.iter().enumerate() {
+        let y = y as u64;
+        let x0 = 4 << 16 | f << 8;
+        let mut w = [0u64; 8];
+        for (int, frac, v) in [(0, 2, start), (1, 3, dx)] {
+            w[int] |= (v as u64 >> 16 & 0xFFFF) << 48;
+            w[frac] |= (v as u64 & 0xFFFF) << 48;
+        }
+        list.extend([
+            // Left major: XH and XM at the edge, XL from 31.5 back to it
+            // over the line.
+            op(0x0C) | 1 << 55 | (4 * y + 4) << 32 | (4 * y) << 16 | (4 * y),
+            0x1F_8000 << 32 | ((x0 as i64 - 0x1F_8000) as u64 & 0x3FFF_FFFF),
+            x0 << 32,
+            x0 << 32,
+        ]);
+        list.extend(w);
+    }
+    list.push(op(0x29));
+    let end = LIST + 8 * list.len() as u32;
+    let mut case = Case {
+        name: "frac_print".to_owned(),
+        list,
+        accesses: vec![
+            Access {
+                write: true,
+                reg: 0,
+                value: LIST,
+            },
+            Access {
+                write: true,
+                reg: 1,
+                value: end,
+            },
+        ],
+        ..Case::default()
+    };
+    run_on_executor(&mut case);
+    case
+}
+
 /// SET_COMBINE_MODE from each cycle's selects: RGB's A, B, C and D, then
 /// alpha's.
 fn combine_word(c0: [u64; 8], c1: [u64; 8]) -> u64 {
@@ -2636,6 +2718,7 @@ pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
         two_cycle_prev_print(),
         alpha_next_print(2),
         alpha_next_print(3),
+        frac_print(),
         depth_step_print(),
         depth_print(),
         zbuffer_print(),

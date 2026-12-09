@@ -968,7 +968,8 @@ impl Rdp {
     ///   nothing brought back);
     /// * the edge's own value loses its low nine bits (12);
     /// * the fraction of the edge's X, eight bits of it, times DX without
-    ///   its low eight bits, is taken off: the value is then the one at
+    ///   its low **nine** bits, over 256, is taken off: the value is then
+    ///   the one at
     ///   the pixel the edge is in (0 without);
     /// * the result loses its low ten bits (6), and gains DX without its
     ///   low five (11) for each pixel from there.
@@ -996,7 +997,10 @@ impl Rdp {
         let frac = (span.major_x >> 8) & 0xFF;
         let start = (edge & !0x1FF)
             .wrapping_add(diff)
-            .wrapping_sub(frac.wrapping_mul(a.dx >> 8))
+            // DX's ninth bit from the bottom is dropped too: the console's
+            // pictures match either way, the second reading only without
+            // it (this kept it until 2026-12-09, `docs/n64.md` section 10).
+            .wrapping_sub(frac.wrapping_mul((a.dx >> 9) << 1))
             & !0x3FF;
         start.wrapping_add((a.dx & dx_mask).wrapping_mul(x - (span.major_x >> 16)))
     }
