@@ -3353,6 +3353,14 @@ const FAULTS: &[(&str, Fault, Check)] = &[
             from: "wire s4_emit = s4_v && (s4_ln == 2'd3 || s4_last);",
             to: "wire s4_emit = s4_v && (s4_ln == 2'd3);",
         },
+        Check::Copies,
+    ),
+    (
+        "FILL's last doubleword of a line written whole",
+        Fault {
+            from: "wire [7:0]  fl_be   = ((8'd1 << {fl_n, 1'b0}) - 8'd1) << {g_dptr[2:1], 1'b0};",
+            to: "wire [7:0]  fl_be   = 8'hFF << {g_dptr[2:1], 1'b0};",
+        },
         Check::Fills,
     ),
     (

@@ -470,6 +470,12 @@ module gpu2d_engine #(
     reg  [7:0]    wb_be;
 
     wire s4_emit = s4_v && (s4_ln == 2'd3 || s4_last);
+
+    // FILL's next write: from the next pixel's lane, as many pixels as
+    // are left or the doubleword holds.
+    wire [2:0]  fl_room = 3'd4 - {1'b0, g_dptr[2:1]};
+    wire [2:0]  fl_n    = (g_n < {13'd0, fl_room}) ? g_n[2:0] : fl_room;
+    wire [7:0]  fl_be   = ((8'd1 << {fl_n, 1'b0}) - 8'd1) << {g_dptr[2:1], 1'b0};
     wire adv     = !(s4_emit && wb_v);
 
     // =================================================================
@@ -1056,7 +1062,7 @@ module gpu2d_engine #(
                         pk_be <= pk_ben;
                     end
                 end
-                if (state == S_RUN && g_n != 16'd0) begin
+                if (state == S_RUN && g_n != 16'd0 && !m_fill) begin
                     s1_v    <= 1'b1;
                     s1_b0   <= g_i0[0];
                     s1_e0h  <= g_e0[1];
@@ -1080,6 +1086,18 @@ module gpu2d_engine #(
             end
             if (in_write && e_ready)
                 wb_v <= 1'b0;
+            // FILL writes its colour a doubleword at a time, not through
+            // the pipeline: the lanes from the next pixel's to the
+            // doubleword's end or the line's, the next write ready in
+            // the clock the last is answered.
+            if (state == S_RUN && m_fill && g_n != 16'd0 && (!wb_v || (in_write && e_ready))) begin
+                wb_v   <= 1'b1;
+                wb_a   <= g_dptr[AW-1:3];
+                wb_d   <= {4{m_colour}};
+                wb_be  <= fl_be;
+                g_n    <= g_n - {13'd0, fl_n};
+                g_dptr <= g_dptr + {{(AW-4){1'b0}}, fl_n, 1'b0};
+            end
 
             case (state)
             // ---- fetching ----
