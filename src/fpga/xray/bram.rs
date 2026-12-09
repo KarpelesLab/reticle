@@ -865,6 +865,10 @@ fn io_logic_wants(
         super::dcireset::wants(instance, site, netlist, wants);
         return;
     }
+    if super::lutram::is_lutram(&instance.kind) {
+        super::lutram::wants(instance, site, netlist, wants);
+        return;
+    }
     let input = matches!(
         instance.primitive.as_str(),
         "IDDR" | "IDDR_2CLK" | "ISERDESE2"
@@ -1475,6 +1479,10 @@ pub struct BlockRamReport {
     pub bypass_zeros: usize,
     /// `CARRY4` generates left at the bypass input's `VCC_WIRE` default.
     pub bypass_ones: usize,
+    /// Distributed RAM address and data wires tied to zero over a ground fan
+    /// (`xray::lutram::wants`), and left at the interconnect's `VCC_WIRE`
+    /// default for a one; counted apart from the block RAMs' and the DSPs'.
+    pub lutram_ties: (usize, usize),
 }
 
 impl BlockRamReport {
@@ -1487,6 +1495,13 @@ impl BlockRamReport {
                 "note: {} carry generate(s) tied to zero on their lane's bypass input, {} left \
                  at its VCC default\n",
                 self.bypass_zeros, self.bypass_ones
+            );
+        }
+        if self.lutram_ties != (0, 0) {
+            out += &format!(
+                "note: {} distributed RAM input(s) tied to zero over a ground fan, {} left at \
+                 the interconnect's VCC default\n",
+                self.lutram_ties.0, self.lutram_ties.1
             );
         }
         if self.rams == 0 {
@@ -2684,10 +2699,21 @@ impl XrayFabric {
             .filter(|i| i.primitive == super::idelay::DELAY)
             .map(|i| i.name.as_str())
             .collect();
+        // And a distributed RAM's, whatever the model: a zero's `BYP_ALT` or
+        // `FAN_ALT` is a hop to a bounce the router likes, and a signal
+        // through it would be written into the RAM; and a one is the wire
+        // left undriven, which a signal through it would not be.
+        let lutrams: HashSet<&str> = netlist
+            .instances
+            .iter()
+            .filter(|i| super::lutram::is_lutram(&i.kind))
+            .map(|i| i.name.as_str())
+            .collect();
         for (want, instance, role, node) in &wants {
             let vivado = (self.block_ram.model == LutRamModel::Vivado
                 && ours.contains(instance.as_str()))
-                || (*want == TiePolicy::Zero && delays.contains(instance.as_str()));
+                || (*want == TiePolicy::Zero && delays.contains(instance.as_str()))
+                || lutrams.contains(instance.as_str());
             // A shift register's enable reads one because nothing drives its
             // wire, and that wire leads to a bounce the router likes: closed
             // to every signal, as a ground fan is.
@@ -3130,6 +3156,14 @@ impl XrayFabric {
             report.rams += 1;
         }
 
+        // A distributed RAM's ties are counted apart: see
+        // `BlockRamReport::lutram_ties`.
+        let lutrams: HashSet<&str> = netlist
+            .instances
+            .iter()
+            .filter(|i| super::lutram::is_lutram(&i.kind))
+            .map(|i| i.name.as_str())
+            .collect();
         // The ties that matter first, so that a fan wire the router left
         // free goes to a write enable before it goes to a data bit nobody
         // writes.
@@ -3169,6 +3203,13 @@ impl XrayFabric {
                 tied = tie_over_bounce(graph, &used, &mut ties, node);
             }
             match (tied, want) {
+                (Ok(()), _) if lutrams.contains(instance.as_str()) => {
+                    if value == Bit::One {
+                        report.lutram_ties.1 += 1;
+                    } else {
+                        report.lutram_ties.0 += 1;
+                    }
+                }
                 (Ok(()), TiePolicy::One | TiePolicy::OneOverMux) => report.ones += 1,
                 (Ok(()), _) => report.zeros += 1,
                 (

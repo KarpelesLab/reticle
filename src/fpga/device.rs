@@ -4414,16 +4414,35 @@ end
         assert_eq!(io.name, "TRELLIS_IO");
         assert!(io.absorbs_constant("dout"), "{:?}", io.absorbs);
         // The 7 series' clause is on its clock buffers' and IO registers'
-        // control pins and a FIFO's inputs, and on nothing else: each one's
-        // backend pass (`xray::bufg`, `xray::iologic`, `xray::cmt`,
-        // `xray::bram`) gives a constant there by the pin's inverter or a
-        // tie instead of a lookup table.
+        // control pins, a FIFO's inputs and a distributed RAM's addresses and
+        // data, and on nothing else: each one's backend pass (`xray::bufg`,
+        // `xray::iologic`, `xray::cmt`, `xray::bram`, `xray::lutram`) gives a
+        // constant there by the pin's inverter or a tie instead of a lookup
+        // table.
         for name in ["xc7a35t-cpg236", "xc7a35t-ftg256", "xc7a100t-ftg256"] {
             let device = super::super::target(name).unwrap();
+            // A distributed RAM's addresses and data in, which `xray::bram`'s
+            // ties ground or leave at one as Vivado does a shift register's
+            // address (`xray::lutram::wants`), on every one of its shapes:
+            // and nothing else of it, not its write enable or its clock.
+            let mut lutrams = 0;
+            for bel in device.bels.iter().filter(|b| b.role == BelRole::LutRam) {
+                let wanted: Vec<&str> = [
+                    "waddr", "raddr", "din", "addra", "addrb", "addrc", "addrd", "dia", "dib",
+                    "dic", "did",
+                ]
+                .into_iter()
+                .filter(|role| bel.port(role).is_some())
+                .collect();
+                assert!(!wanted.is_empty(), "{name}: `{}`", bel.name);
+                assert_eq!(bel.absorbs, wanted, "{name}: `{}`", bel.name);
+                lutrams += 1;
+            }
+            assert!(lutrams >= 19, "{name}: {lutrams} distributed RAM shapes");
             let absorbing: Vec<(&str, Vec<&str>)> = device
                 .bels
                 .iter()
-                .filter(|b| !b.absorbs.is_empty())
+                .filter(|b| !b.absorbs.is_empty() && b.role != BelRole::LutRam)
                 .map(|b| {
                     (
                         b.name.as_str(),

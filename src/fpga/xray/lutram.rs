@@ -68,6 +68,19 @@
 //! evidence; whether a slice so configured remembers anything is not
 //! measured. `examples/basys3/lutram.v` is the hardware test that would.
 //!
+//! # A constant address or data bit
+//!
+//! Is tied after routing in the interconnect tile beside the slice, by
+//! [`wants`] and `bram.rs`'s ties: a zero from `GND_WIRE` over a ground fan, a
+//! one the wire left undriven. That is what Vivado does for a shift register's
+//! address, decoded (`xray::srl`); for a distributed RAM it is **quoted** from
+//! that and not decoded, since none of `testdata/fpga/vivado/lutram/` has its
+//! interconnect, only its slices. Vivado's contents say the value is zero
+//! (`ram16x1d`'s 16 words in the low words of a 32-word table) and not how it
+//! got there. Before 2026-12-09 the bit was driven by the design's one
+//! constant lookup table, routed like a signal, which a full tile could not
+//! carry (`docs/fpga-xray.md`, "A constant routed like a signal").
+//!
 //! # The model before
 //!
 //! [`LutRamModel::Legacy`] is the one `RAM64X1D` this module declared until
@@ -545,6 +558,50 @@ pub(super) fn bels(
         out.push(decl);
     }
     out
+}
+
+/// Whether a placed instance is a distributed RAM of this module's: its kind
+/// is `lutram`, or one of the shapes' own (`lutram_m32`).
+pub(super) fn is_lutram(kind: &str) -> bool {
+    kind == "lutram" || kind.starts_with("lutram_")
+}
+
+/// The ties a distributed RAM's constant address and data pins want: a zero
+/// from `GND_WIRE` over a ground fan, a one the pin's wire left undriven,
+/// which reads `VCC_WIRE`, as `bram.rs`'s ties make both for a block RAM and
+/// a shift register. One want per wire, since a role may name several (a
+/// `RAM128X1S`'s `waddr0` is `D1` and `C1`).
+///
+/// Which pins reach here is `xc7.dev`'s `absorbs` clause on each `lutram`
+/// line: the addresses and the data in. Before 2026-12-09 they had a lookup
+/// table of their own instead (`techcells::drive_constant_data`), one for the
+/// whole design, routed to every such pin like a signal. On the N64 RDP at
+/// `--place-seed 1` that net needed ten pins of one `SLICEM`, a `RAM32M`'s
+/// two upper address bits of each port and both bits of its unused port's
+/// data, in an interconnect tile whose wires were all taken, and took
+/// `BYP_ALT0` as a hop to them, the only way into a flip-flop's data in the
+/// slice beside it. The router negotiated for 100 passes and gave up with that
+/// one node held twice. A tie needs none of the tile's general wires: the
+/// fan is the tile's own, and nothing but a zero is on it
+/// (`docs/fpga-xray.md`, "A constant routed like a signal").
+pub(super) fn wants(
+    instance: &crate::fpga::place::Instance,
+    site: &crate::fpga::arch::ArchSite,
+    netlist: &crate::fpga::place::Netlist,
+    wants: &mut Vec<super::bram::Want>,
+) {
+    for p in &instance.pins {
+        let pin = &netlist.pins[*p];
+        let want = match pin.constant {
+            _ if pin.output || pin.signal.is_some() => continue,
+            Some(crate::logic::Bit::Zero) => super::bram::TiePolicy::Zero,
+            Some(crate::logic::Bit::One) => super::bram::TiePolicy::One,
+            _ => continue,
+        };
+        for node in site.pin_nodes(&pin.role) {
+            wants.push((want, instance.name.clone(), pin.role.clone(), node));
+        }
+    }
 }
 
 /// A site's bel, or `None` when a feature it names is not in `features`.

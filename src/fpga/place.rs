@@ -1966,6 +1966,11 @@ fn occupant_after(
         .filter(|i| by_instance.binary_search(i).is_err())
 }
 
+/// The constant a distributed RAM's pin tied low stands for in
+/// [`SiteRules::per_instance`], beside `usize::MAX` for one tied high: no
+/// signal's number, and not the high one's.
+const TIED_LOW: usize = usize::MAX - 1;
+
 /// The two ways two sites of one tile are not independent, and what each
 /// of them means for a placement.
 ///
@@ -2085,9 +2090,10 @@ struct SiteRules {
     ///
     /// An entry is four bytes, since there is one for every role of every
     /// instance, a hundred and fifty roles on a 7-series part: nought for no
-    /// signal, one for the constant every tied-high enable shares
-    /// (`usize::MAX` in the list), and otherwise the signal's number and one,
-    /// doubled, with whether the instance drives it in the last bit. Empty
+    /// signal, one for the constant every tied-high pin shares (`usize::MAX`
+    /// in the list), `u32::MAX` for the tied-low one ([`TIED_LOW`]), and
+    /// otherwise the signal's number and one, doubled, with whether the
+    /// instance drives it in the last bit. Empty
     /// when a design has too many signals for that, and the lists are
     /// searched as they were.
     by_role: Vec<u32>,
@@ -2983,17 +2989,29 @@ impl SiteRules {
         // reading one, undriven, and a flip-flop's enable in the same slice
         // would put a signal on that wire. So the constant counts as a signal
         // of its own, one all such pins share: `xray::srl` has why.
+        //
+        // And so does a distributed RAM's constant address or data pin, which
+        // the 7-series backend ties after routing (`xray::lutram::wants`): a
+        // data bit on `<L>X` or `<L>I` is on a wire a flip-flop of the slice
+        // may want too, and a flip-flop given it there finds it held for the
+        // tie, with no way in (the N64 RDP, 2026-12-09). A zero is a constant
+        // of its own, [`TIED_LOW`], since a wire held low is no wire held high.
         for pin in &netlist.pins {
-            if pin.role == "ce"
-                && pin.signal.is_none()
+            let kind = netlist.instances[pin.instance].kind.as_str();
+            let srl_enable = pin.role == "ce"
                 && pin.constant == Some(crate::logic::Bit::One)
-                && matches!(
-                    netlist.instances[pin.instance].kind.as_str(),
-                    "srl32" | "srl16"
-                )
+                && matches!(kind, "srl32" | "srl16");
+            let lutram = kind == "lutram" || kind.starts_with("lutram_");
+            let tied = match pin.constant {
+                Some(crate::logic::Bit::One) if srl_enable || lutram => usize::MAX,
+                Some(crate::logic::Bit::Zero) if lutram => TIED_LOW,
+                _ => continue,
+            };
+            if pin.signal.is_none()
+                && !pin.output
                 && let Some(role) = out.roles.get(pin.role.as_str())
             {
-                out.per_instance[pin.instance].push((*role, usize::MAX, false));
+                out.per_instance[pin.instance].push((*role, tied, false));
             }
         }
         out.role_count = out.roles.len();
@@ -3004,6 +3022,7 @@ impl SiteRules {
                     let entry = &mut out.by_role[instance * out.role_count + *role as usize];
                     if *entry == 0 {
                         *entry = match u32::try_from(*signal) {
+                            _ if *signal == TIED_LOW => u32::MAX,
                             Ok(signal) => ((signal + 1) << 1) | u32::from(*drives),
                             Err(_) => 1,
                         };
@@ -3118,6 +3137,7 @@ impl SiteRules {
         match self.by_role[instance * self.role_count + role as usize] {
             0 => None,
             1 => Some((usize::MAX, false)),
+            u32::MAX => Some((TIED_LOW, false)),
             entry => Some(((entry >> 1) as usize - 1, entry & 1 == 1)),
         }
     }
@@ -16959,6 +16979,106 @@ mod tests {
                 shared.allows(&placement, &[(1, site("ff"))]),
                 allowed,
                 "a shift register's enable {enable:?} beside a flip-flop's {flip_flop:?}"
+            );
+        }
+    }
+
+    /// **A distributed RAM's data bit held at a constant keeps its wire, so a
+    /// flip-flop whose data would come in on that wire may not share its
+    /// slice.** As a slice has it: a `RAM32M`'s `DID[1]` is the slice's `DX`,
+    /// and `DFF`'s data is behind a mux on that wire. The 7-series backend ties
+    /// such a bit after routing (`xray::lutram::wants`), holding the wire, and a
+    /// flip-flop the placer put there had no way in: the N64 RDP at seed 1,
+    /// `tg_c`'s flip-flop, "no path exists" (2026-12-09). A zero and a one are
+    /// two constants, and a signal the RAM writes may be the flip-flop's too.
+    /// Would catch the constant not counting as the wire's, which is what failed
+    /// that build; would not catch the backend tying a pin this does not count,
+    /// or a wire of the slice this model leaves out.
+    #[test]
+    fn a_distributed_rams_constant_data_bit_keeps_its_wire() {
+        let mut arch = Arch::new("t", "test", 1, 1);
+        let mut tile = TileType::new("slice", "logic_tile", 8, 8);
+        for name in ["dx", "d"] {
+            tile.wires.push(WireDecl {
+                name: name.to_owned(),
+                dx: 0,
+                dy: 0,
+            });
+        }
+        tile.pips.push(PipDecl {
+            from: WireRef::local("dx"),
+            to: WireRef::local("d"),
+            bits: Vec::new(),
+        });
+        let mut ram = BelDecl::new("ram", "lutram_m32");
+        ram.pins.push(("did1".to_owned(), WireRef::local("dx")));
+        tile.bels.push(ram);
+        let mut ff = BelDecl::new("ff", "ff");
+        ff.pins.push(("d".to_owned(), WireRef::local("d")));
+        tile.bels.push(ff);
+        arch.tile_types.push(tile);
+        arch.set_tile(0, 0, 0);
+        let graph = arch.build_graph();
+        let site = |kind: &str| graph.sites.iter().position(|s| s.kind == kind).unwrap();
+        use crate::logic::Bit;
+        // Each pin a signal, a constant or nothing at all.
+        let netlist = |data: (Option<usize>, Option<Bit>), flip_flop: Option<usize>| {
+            let pin = |instance: usize, role: &str, (signal, constant)| NetPin {
+                instance,
+                port: role.to_uppercase(),
+                bit: 0,
+                role: role.to_owned(),
+                output: false,
+                signal,
+                constant,
+            };
+            let instance = |i: usize, kind: &str, primitive: &str| Instance {
+                cell: CellId::from_index(i),
+                name: format!("c{i}"),
+                primitive: primitive.to_owned(),
+                kind: kind.to_owned(),
+                pins: vec![i],
+                pin: None,
+            };
+            let signals = (0..2)
+                .map(|n| Signal {
+                    name: format!("s{n}"),
+                    driver: None,
+                    sinks: [data.0, flip_flop]
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, signal)| **signal == Some(n))
+                        .map(|(pin, _)| pin)
+                        .collect(),
+                })
+                .collect();
+            Netlist {
+                instances: vec![
+                    instance(0, "lutram_m32", "RAM32M"),
+                    instance(1, "ff", "FDRE"),
+                ],
+                pins: vec![pin(0, "did1", data), pin(1, "d", (flip_flop, None))],
+                signals,
+                off_fabric: Vec::new(),
+                sterilises: Vec::new(),
+                gate_inverted: Vec::new(),
+            }
+        };
+        for (data, flip_flop, allowed) in [
+            ((None, Some(Bit::Zero)), None, true),
+            ((None, Some(Bit::Zero)), Some(0), false),
+            ((None, Some(Bit::One)), Some(0), false),
+            ((Some(0), None), Some(0), true),
+            ((Some(0), None), Some(1), false),
+        ] {
+            let netlist = netlist(data, flip_flop);
+            let shared = SiteRules::find(&netlist, &graph);
+            let mut placement = Placement::new(2, graph.sites.len());
+            placement.place(0, site("lutram_m32"));
+            assert_eq!(
+                shared.allows(&placement, &[(1, site("ff"))]),
+                allowed,
+                "a RAM's data {data:?} beside a flip-flop's {flip_flop:?}"
             );
         }
     }
