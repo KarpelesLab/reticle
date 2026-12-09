@@ -1351,3 +1351,100 @@ end
     assert_eq!(sim.get(a).to_u64(), Some(0));
     assert_eq!(sim.get(sum).to_u64(), Some(1));
 }
+
+/// A design that picks `picks` single bits out of a `width`-bit input
+/// bus, spread over its whole width, into one output: the shape of a
+/// read multiplexer built as an OR of columns of a flattened bus, which
+/// is how `riscv_plic` builds its read data out of a 6 080-bit bus.
+fn bit_picker(width: u32, picks: u32) -> String {
+    let parts: Vec<String> = (0..picks)
+        .rev()
+        .map(|k| {
+            let at = pick_at(width, picks, k);
+            format!("%bus[{at}:{at}]")
+        })
+        .collect();
+    format!(
+        "\
+module pick
+  net %bus u{width} wire
+  net %y u{picks} wire
+  port bus in %bus
+  port y out %y
+  assign %y = {{{}}}
+end
+",
+        parts.join(", ")
+    )
+}
+
+/// The bus bit that [`bit_picker`]'s output bit `k` is.
+fn pick_at(width: u32, picks: u32, k: u32) -> u64 {
+    u64::from(k) * u64::from(width - 1) / u64::from(picks - 1)
+}
+
+/// Settles `rounds` new values of the bus through [`bit_picker`] and
+/// returns how long that took, having checked every result.
+fn time_bit_picker(width: u32, picks: u32, rounds: u64) -> std::time::Duration {
+    let design = parse(&bit_picker(width, picks));
+    let mut sim = check(&design, options()).unwrap().compile();
+    let bus = sim.net("pick.bus").unwrap();
+    let y = sim.net("pick.y").unwrap();
+    let words = width.div_ceil(64) as usize;
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        let mut value = vec![0u64; words];
+        for w in &mut value {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *w = seed;
+        }
+        super::words::mask_top(&mut value, width);
+        let want: u64 = (0..picks).fold(0, |acc, k| {
+            let at = pick_at(width, picks, k);
+            acc | ((value[(at / 64) as usize] >> (at % 64)) & 1) << k
+        });
+        sim.set(bus, Logic::from_planes(width, false, value, vec![0; words]));
+        assert_eq!(sim.get(y).to_u64(), Some(want));
+    }
+    start.elapsed()
+}
+
+/// Taking a bit out of a wide value costs what is taken, not the width
+/// of what it is taken from.
+///
+/// It compares two runs in this process and never a number of seconds:
+/// the same 64 single-bit selects, out of a 128-bit bus and out of a
+/// 6 144-bit one. Before this was fixed, every select copied its whole
+/// source and shifted it, through two fresh allocations: measured on the
+/// engine before the fix, the wide run took 8.8 times the narrow one
+/// (50.0 ms against 5.7), and after it 1.4 times (2.8 ms against 2.0;
+/// what remains is building and setting a 6 144-bit value each round). On the RV64 SoC the PLIC's read
+/// multiplexer (64 columns of 95 bits picked out of its 6 080-bit bus)
+/// did that 6 080 times whenever the bus changed, which was every clock
+/// once a source was pending, and the simulation fell from 11 000 clocks
+/// a second to 2 700.
+///
+/// What it would catch: an extract whose cost grows with its source's
+/// width. What it would not: any other operation that does (an insert
+/// still copies its whole base, which single assignment requires), or a
+/// slowdown that is the same at both widths. The bound (4) is loose, so that
+/// a loaded machine does not make it flaky, and the fastest of five
+/// interleaved runs of each is what is compared.
+#[test]
+fn wide_selects_cost_what_they_select() {
+    let (picks, rounds) = (64, 3_000);
+    let mut narrow = std::time::Duration::MAX;
+    let mut wide = std::time::Duration::MAX;
+    for _ in 0..5 {
+        narrow = narrow.min(time_bit_picker(128, picks, rounds));
+        wide = wide.min(time_bit_picker(6_144, picks, rounds));
+    }
+    println!("64 one-bit selects: {narrow:?} from 128 bits, {wide:?} from 6 144");
+    assert!(
+        wide < narrow * 4,
+        "64 one-bit selects from a 6 144-bit bus took {wide:?}, from a 128-bit one {narrow:?}"
+    );
+}

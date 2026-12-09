@@ -771,36 +771,35 @@ impl State {
             self.regs[dst.off as usize] = shifted & mask_word(dst.width);
             return;
         }
-        let Scratch {
-            a: sa,
-            d: sd,
-            e: se,
-            ..
-        } = &mut self.scratch;
-        read(&self.regs, a, sa);
+        // Straight from the register file: only the words the result
+        // comes from are read, however wide the source.
+        let Scratch { d: sd, .. } = &mut self.scratch;
         blank(sd, dst);
-        words::extract_into(sd, dst.width, sa, a.width, lo, se);
+        words::extract_into(sd, dst.width, &self.regs[a.range()], a.width, lo);
         store(&mut self.regs, dst, sd);
     }
 
     fn insert(&mut self, dst: Slot, base: Slot, part: Slot, lo: i64) {
-        let Scratch { a: sa, d: sd, .. } = &mut self.scratch;
-        read(&self.regs, base, sa);
+        let Scratch { d: sd, .. } = &mut self.scratch;
         blank(sd, dst);
-        words::resize_into(sd, dst.width, sa, base.width, base.signed);
-        read(&self.regs, part, sa);
-        words::insert_into(sd, dst.width, sa, part.width, lo);
+        words::resize_into(
+            sd,
+            dst.width,
+            &self.regs[base.range()],
+            base.width,
+            base.signed,
+        );
+        words::insert_into(sd, dst.width, &self.regs[part.range()], part.width, lo);
         words::mask_top(sd, dst.width);
         store(&mut self.regs, dst, sd);
     }
 
     fn concat(&mut self, dst: Slot, parts: &[Slot]) {
-        let Scratch { a: sa, d: sd, .. } = &mut self.scratch;
+        let Scratch { d: sd, .. } = &mut self.scratch;
         blank(sd, dst);
         let mut pos = 0i64;
         for p in parts.iter().rev() {
-            read(&self.regs, *p, sa);
-            words::insert_into(sd, dst.width, sa, p.width, pos);
+            words::insert_into(sd, dst.width, &self.regs[p.range()], p.width, pos);
             pos += i64::from(p.width);
         }
         words::mask_top(sd, dst.width);

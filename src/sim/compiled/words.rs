@@ -266,14 +266,14 @@ pub(crate) fn cmp(a: &[u64], b: &[u64], width: u32, signed: bool) -> Ordering {
 /// `lo` may be negative or past the end of `src`; the bits outside `src`
 /// read as zero, which is the one place the compiled engine deliberately
 /// differs from the 4-state simulator (which reads them as `x`).
-pub(crate) fn extract_into(
-    dst: &mut [u64],
-    dst_width: u32,
-    src: &[u64],
-    src_width: u32,
-    lo: i64,
-    scratch: &mut Vec<u64>,
-) {
+///
+/// It reads only the source words the result comes from, so its cost is
+/// the width of `dst` and not the width of `src`: taking one bit out of a
+/// vector thousands of bits wide is one or two word reads. (It used to
+/// copy and shift the whole source, twice through a fresh allocation,
+/// which made a design that picks each bit out of a wide bus quadratic in
+/// the bus's width; see `wide_selects_cost_what_they_select`.)
+pub(crate) fn extract_into(dst: &mut [u64], dst_width: u32, src: &[u64], src_width: u32, lo: i64) {
     if dst_width == 0 {
         return;
     }
@@ -281,38 +281,82 @@ pub(crate) fn extract_into(
         dst.fill(0);
         return;
     }
-    let span = src.len().max(dst.len()) + 1;
-    scratch.clear();
-    scratch.resize(span, 0);
-    for (i, slot) in scratch.iter_mut().enumerate() {
-        *slot = src.get(i).copied().unwrap_or(0);
-    }
-    let wide = u32::try_from(span.saturating_mul(64)).unwrap_or(u32::MAX);
-    if lo >= 0 {
-        let n = u64::try_from(lo).expect("checked non-negative");
-        let copy: Vec<u64> = scratch.clone();
-        shr_into(scratch, &copy, wide, n, false);
-    } else {
-        let n = u64::try_from(-lo).expect("checked negative");
-        let copy: Vec<u64> = scratch.clone();
-        shl_into(scratch, &copy, wide, n);
-    }
-    for (i, slot) in dst.iter_mut().enumerate() {
-        *slot = scratch.get(i).copied().unwrap_or(0);
+    // Word `i` of the source, zero outside it.
+    let at = |i: i64| {
+        usize::try_from(i)
+            .ok()
+            .and_then(|i| src.get(i))
+            .copied()
+            .unwrap_or(0)
+    };
+    // Both bounds were checked above, so `lo` is within a u32 of zero and
+    // none of this overflows.
+    let mut pos = lo;
+    for slot in dst.iter_mut() {
+        let word = pos.div_euclid(64);
+        let shift = pos.rem_euclid(64);
+        *slot = if shift == 0 {
+            at(word)
+        } else {
+            (at(word) >> shift) | (at(word + 1) << (64 - shift))
+        };
+        pos += 64;
     }
     mask_top(dst, dst_width);
 }
 
 /// Replaces bits `[lo, lo + part_width)` of `dst` with `part`; the bits of
 /// `part` that fall outside `dst` are dropped.
+///
+/// A word of `part` at a time, so a 64-bit field costs one or two word
+/// writes rather than 64 bit writes.
 pub(crate) fn insert_into(dst: &mut [u64], dst_width: u32, part: &[u64], part_width: u32, lo: i64) {
-    for i in 0..part_width {
-        let at = lo + i64::from(i);
-        if at < 0 || at >= i64::from(dst_width) {
-            continue;
+    for k in 0..part_width.div_ceil(64) {
+        let i = k as usize;
+        let v = part.get(i).copied().unwrap_or(0) & word_mask(i, part_width);
+        let n = (part_width - 64 * k).min(64);
+        put_bits(dst, dst_width, lo + 64 * i64::from(k), v, n);
+    }
+}
+
+/// Writes the low `n` bits of `v` (`n` at most 64) at bit `at` of `dst`,
+/// dropping what falls outside `[0, dst_width)`.
+fn put_bits(dst: &mut [u64], dst_width: u32, at: i64, v: u64, n: u32) {
+    let (mut v, mut n) = (v, n);
+    let at = if at < 0 {
+        // What falls below bit 0 is dropped; a cut of `n` or more is all
+        // of it.
+        match u32::try_from(at.unsigned_abs()) {
+            Ok(cut) if cut < n => {
+                v >>= cut;
+                n -= cut;
+                0
+            }
+            _ => return,
         }
-        let at = u32::try_from(at).expect("checked in range");
-        set_bit(dst, at, get_bit(part, i));
+    } else {
+        match u32::try_from(at) {
+            Ok(at) => at,
+            Err(_) => return,
+        }
+    };
+    if at >= dst_width || n == 0 {
+        return;
+    }
+    let n = n.min(dst_width - at);
+    let mask = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+    let v = v & mask;
+    let word = (at / 64) as usize;
+    let shift = at % 64;
+    if let Some(w) = dst.get_mut(word) {
+        *w = (*w & !(mask << shift)) | (v << shift);
+    }
+    if shift > 0
+        && shift + n > 64
+        && let Some(w) = dst.get_mut(word + 1)
+    {
+        let back = 64 - shift;
+        *w = (*w & !(mask >> back)) | (v >> back);
     }
 }
 
@@ -469,7 +513,6 @@ mod tests {
     #[test]
     fn shifts_and_selects_match_logic() {
         let mut rng = Rng(0x9E37_79B9);
-        let mut scratch = Vec::new();
         for width in [1u32, 5, 8, 31, 64, 65, 96, 129] {
             for _ in 0..10 {
                 for signed in [false, true] {
@@ -485,10 +528,24 @@ mod tests {
                         shr_into(&mut out, a.value_words(), width, n, fill);
                         same(&out, &a.sshr_by(&amount));
                     }
-                    for lo in [-3i64, 0, 1, 7, i64::from(width) - 1, i64::from(width) + 2] {
-                        for w in [1u32, 2, 8, width] {
+                    let top = i64::from(width);
+                    for lo in [
+                        -65i64,
+                        -64,
+                        -3,
+                        0,
+                        1,
+                        7,
+                        63,
+                        64,
+                        65,
+                        top - 64,
+                        top - 1,
+                        top + 2,
+                    ] {
+                        for w in [1u32, 2, 8, 63, 64, 65, 130, width] {
                             let mut out = buf(w);
-                            extract_into(&mut out, w, a.value_words(), width, lo, &mut scratch);
+                            extract_into(&mut out, w, a.value_words(), width, lo);
                             let want = crate::sim::value::select_bits(&a, lo, w);
                             let known: Vec<u64> = want
                                 .value_words()
@@ -504,6 +561,32 @@ mod tests {
                         resize_into(&mut out, to, a.value_words(), width, signed);
                         same(&out, &a.resize(to));
                     }
+                }
+            }
+        }
+    }
+
+    /// `insert_into` a word at a time against the definition, a bit at a
+    /// time, at every alignment and with fields that hang off either end.
+    #[test]
+    fn insert_matches_bit_by_bit() {
+        let mut rng = Rng(0xC0FF_EE11);
+        for dst_width in [1u32, 7, 64, 65, 130, 200] {
+            for part_width in [1u32, 3, 63, 64, 65, 128, 129] {
+                for lo in [-70i64, -64, -1, 0, 1, 31, 63, 64, 65, 127, 128, 199] {
+                    let base = random(&mut rng, dst_width, false);
+                    let part = random(&mut rng, part_width, false);
+                    let mut got = base.value_words().to_vec();
+                    insert_into(&mut got, dst_width, part.value_words(), part_width, lo);
+                    let mut want = base.value_words().to_vec();
+                    for i in 0..part_width {
+                        let at = lo + i64::from(i);
+                        if (0..i64::from(dst_width)).contains(&at) {
+                            let bit = get_bit(part.value_words(), i);
+                            set_bit(&mut want, u32::try_from(at).unwrap(), bit);
+                        }
+                    }
+                    assert_eq!(got, want, "{part_width} bits at {lo} of {dst_width}");
                 }
             }
         }
@@ -543,8 +626,7 @@ mod tests {
         insert_into(&mut dst, 8, &[0b11], 2, -1);
         assert_eq!(dst[0], 0b1001_1001);
         let mut out = vec![0u64; 1];
-        let mut scratch = Vec::new();
-        extract_into(&mut out, 0, &[1], 4, 0, &mut scratch);
+        extract_into(&mut out, 0, &[1], 4, 0);
         assert!(is_zero(&out));
         assert_eq!(cmp(&[], &[], 0, true), Ordering::Equal);
     }
