@@ -509,7 +509,7 @@ fn where_the_roms_tests_begin() {
     }
     let last = map.last().expect("the ROM printed something");
     assert!(
-        last.1.contains("Failed 4 of 3721"),
+        last.1.contains("Failed 0 of 3721"),
         "booted by the stub the ROM ends differently: {:?} at step {}",
         last.1,
         last.0
