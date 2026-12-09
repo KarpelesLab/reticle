@@ -291,8 +291,8 @@ the reference go.
 - `REGION` bytes of RAM for the frames: 21.9 MiB at the defaults, which
   is a third of the SoC's 64 MiB. A smaller `TW`/`TH`/`NSLOT` for the
   pictures the system will show is the first thing to choose — 23 x 40
-  for 720x1280 is the same size; a QVGA build (`TW` 10, `TH` 8, `NSLOT`
-  6) needs 0.6 MiB.
+  for 720x1280 is about the same (360 rows a frame for 350); a QVGA build (`TW` 10, `TH` 8, `NSLOT`
+  6) needs 0.9 MiB (40 rows a frame, 160 KiB a slot).
 - For Linux: the frame region uncached or mapped as such (the core has
   no caches today), and a device-tree node with `reg` and `interrupts`.
 
@@ -316,6 +316,9 @@ lands outside `FRAME_BASE` + `REGION`.
 |---|---|---|
 | ID, PARAMS, LAYOUT and REGION say what the parameters are, at the defaults and with all seven moved; FRAME_BASE and BS_ADDR hold `AW` bits, byte lanes | `accel_registers_say_what_the_parameters_are` | **checked** against `frame_addr`'s formula written again in the test |
 | a driver decodes Annex B from RAM to frames in RAM, interrupt-driven, the bus stalling | `accel_decodes_small_streams_under_a_driver`: `intra_32x32_qp26`, `p_32x32_dump`, 6 frames, 9 216 samples, in the gate | **checked**, every frame matches ffmpeg, `status` 0, one FETCHED and one DONE each |
+| the same, over the whole Baseline corpus | `accel_decodes_every_baseline_stream` (ignored: seven minutes here with the next row, two at a time, release build), run on 10 December 2026: **all 29 CAVLC I and P streams `h264_dec`'s README counts, 183 frames, 473 280 samples, every frame matches ffmpeg**, one FETCHED and one DONE each, `status` 0 but `craft_mmco_poc1`'s 0x20 (pic_order_cnt_type 1, which the decoder flags and decodes) with its one DSTAT | **checked** |
+| beyond Baseline: CABAC, the 8x8 transform, weighted prediction, B slices shown out of decoding order | `accel_decodes_cabac_and_b_streams` (ignored), at `REORDER` 2, the same day: `cabac_i_qp1`, `high8_cabac_64x48`, `weightp_64x48`, `b_cavlc_64x48`, `b_pyramid_64x48`, `craft_b_direct`, **38 frames, 170 496 samples, every frame matches ffmpeg**, `status` 0 | **checked** |
+| a bus that takes 40 cycles or more over every request | `accel_decodes_under_a_slow_bus`: `intra_32x32_qp26`, `p_32x32_dump`, in the gate | **checked**; the control for the third fault below |
 | the display queue paces the decoder; the slots come back | `accel_display_queue_paces_the_decoder` at `NSLOT` 5: `craft_reorder` whole (13 frames, P pictures shown out of decoding order) with the CPU 5 000 cycles late to every pop; the bus silent for 15 000 cycles with a picture offered and not popped, twice; DISP popping one picture a read; the decoder stopping, nothing offered, with four slots held, and resuming when they are given back | **checked** |
 | polling with every interrupt off; each source against EN; W1C | `accel_interrupts_follow_pending_and_enable` | **checked** |
 | a refused stream raises DSTAT and `status[0]`; reset clears both; the next stream decodes | `accel_reports_an_error_and_recovers_by_reset`: `craft_scl_far`, then `p_32x32_dump` | **checked** |
@@ -333,6 +336,7 @@ before it elaborates:
 |---|---|---|
 | port 1 hands over the word in the next lane | `p_32x32_dump` | frame 1 differs, the first P picture (the I picture reads nothing, and matches) |
 | the bitstream's bytes taken from the wrong end of each doubleword | `intra_32x32_qp26` | no frame is shown |
+| DISP shows a picture as soon as `h264_dec` offers it, not once the collector has drained | `intra_32x32_qp26`, on the 40-cycle bus | frame 0: Cr sample (8, 15) never written — the picture's last burst was still in the collector when the CPU read it. The slow bus is there because on a quick one the last burst would mostly be on the bus within the cycles `h264_dpb` takes to mark and offer the picture, and the fault could pass: *argued; the fault was not run on the quick bus* |
 
 ### What these tests would not catch
 
@@ -341,6 +345,77 @@ before it elaborates:
 - A lost write that no later picture reads and no frame shows.
 - Timing on a part; the 16-bit ports' real throughput against an SDRAM
   controller. The RAM here answers in a cycle or a few.
+
+## Resources
+
+`fpga/h264_accel_harness.v` behind the four pins of
+`fpga/harness_fbg484.rcf`, the decoder's sources with it, at the
+defaults, on the XC7A200T in the FBG484 (10 December 2026, the sources
+as at this package's first commit, a release build of the flow):
+
+```sh
+reticle fpga ip/video/h264_accel/fpga/h264_accel_harness.v \
+    ip/video/h264_accel/rtl/h264_accel.v ip/memory/sdram_burst/rtl/frame_addr.v \
+    ip/video/h264_parse/rtl/*.v ip/video/h264_inter/rtl/*.v \
+    ip/video/h264_recon/rtl/*.v ip/video/h264_dec/rtl/*.v \
+    --top h264_accel_harness --device xc7a200t-fbg484 --speed-grade 2 \
+    --timing-driven --place-effort 1 --place-seed 1 \
+    --constraints ip/video/h264_accel/fpga/harness_fbg484.rcf --report \
+    --bitstream accel.bit --timing-endpoints endpoints.txt
+```
+
+**Mapped and placed; not routed.** The run was capped at 8 GB of memory
+on a shared machine, and passed it — 8.31 GB — as routing began, 23
+minutes in; it was stopped there and not repeated. So there is no routed
+timing figure and no bitstream, and nothing below has been checked bit
+by bit. From the mapping report and the placer:
+
+| | used | the XC7A200T has (DS180, *quoted*) | share | of an XC7A100T (63 400 LUT6, 135 RAMB36, 240 DSP) |
+|---|---|---|---|---|
+| LUT6 | 53 101 (harness included; 57 685 tables placed in 56 524 sites, the carry pass's and the `LUT6_2` pairing's difference) | 134 600 | 39 % | 84 % |
+| flip-flops | 19 657 (11 185 `FDCE`, 8 305 `FDRE`, 97 `FDSE`, 70 `FDPE`) | 269 200 | 7 % | 16 % |
+| `CARRY4` | 3 371 | 33 650 | 10 % | |
+| `MUXF7` / `MUXF8` | 1 957 / 388 | | | |
+| distributed RAM | 101 `RAM32M`, 34 `RAM32X1D`, 130 `RAM64M`, 12 `RAM64X1D`, 136 `SRL16E` | | | |
+| block RAM | 70 `RAMB36E1`, 9 `RAMB18E1` | 365 | 20 % | 55 % |
+| `DSP48E1` | 11 | 740 | 1.5 % | |
+| mapped logic depth | 10 | | | |
+
+The placer's estimate was 21.07 ns at its best round of four against
+10 ns asked (`--place-effort 1`): a placement figure, not a routed one,
+and how the two compare for this design was not measured, so it says
+nothing about whether the device closes. (`h264_dec` alone routes at
+9.94 and 10.14 ns on the XC7A100T, asked for 9.0, its README's *Timing*;
+the slave and master paths here are register to register.) The device's own logic is small next to the decoder
+— a 24-bit and an `AW`-bit adder, a five-doubleword collector, the
+register file — and was not separated from it: `h264_dec`'s README last
+gives 49 114 lookup tables for the decoder alone on the XC7A100T, from a
+different commit, so the difference here (some 4 000 with the harness's
+355 flip-flops and its XOR tree) is not a measurement of the device.
+
+**The SoC on the XC7A200T versus the XC7A100T** (an estimate, from
+figures each measured on its own, by the same flow, never together):
+
+| | LUT6 | block RAM (RAMB36) | DSP |
+|---|---|---|---|
+| `h264_accel` with the decoder (above) | 53 100 | 74.5 | 11 |
+| `rv64imac` (its README: 9 496 in the netlist, 10 076 tables placed; ~10 700 is the figure given for this estimate) | 10 700 | 2 | 16 |
+| `riscv_clint` + `riscv_plic` + `uart16550` (`docs/ip-library.md`, each with its harness) | 2 380 | 0 | 0 |
+| boot ROM, address decoders, the arbiter in front of RAM | ~500, not measured | 1 | 0 |
+| **sum** | **~66 700** | **~78** | **27** |
+| XC7A100T | 63 400: **105 %, does not fit** | 135: 58 % | 240 |
+| XC7A200T | 134 600: **~50 %** | 365: 21 % | 740 |
+
+and before a memory controller for the board's RAM, which is not in
+either figure. The decoder at its full feature set does not fit the
+XC7A100T beside the core; on the XC7A200T the whole system takes about
+half the lookup tables. A Constrained Baseline build of the decoder
+(CAVLC, I and P, 4x4 only — compile-out parameters planned for
+`h264_dec`, not written) would take back most of what CABAC, B slices,
+the 8x8 transform, weighted prediction and scaling matrices cost, which
+`h264_dec`'s README puts at some 4 100 for B slices and 660 for scaling
+matrices, the rest not measured apart; whether that brings the 100T
+within reach is not known.
 
 ## Not done
 
