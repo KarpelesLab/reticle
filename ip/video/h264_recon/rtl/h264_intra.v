@@ -100,9 +100,13 @@
 //   macroblock — a, b, c and the constant part — and after that is one
 //   addition a word as the fetch walks the plane, and one a sample.
 //
-// Cost: eleven cycles to read the neighbours, eleven to set up, 336 for
-// Intra_4x4 luma, 180 for Intra_8x8 or 64 for any other, 32 for chroma,
-// three to drain.
+// Cost: eleven cycles to read the neighbours, one to start (twelve
+// for an Intra_16x16 macroblock, whose luma plane is set up first),
+// 336 for Intra_4x4 luma, 180 for Intra_8x8 or 64 for any other, 32
+// for chroma, three to drain. The chroma planes are set up while the
+// plane before them is predicted. Until 10 December 2026 every
+// macroblock was set up for all three planes at once, in eleven
+// cycles, with three copies of the arithmetic.
 //
 // Until 3 December 2026 the prediction was chosen and the residual
 // added in one cycle, with plane prediction's two multiplications in
@@ -272,7 +276,7 @@ module h264_intra #(
     reg [1:0]  s1_r;
     // The plane prediction of the word in S1, less its samples' own
     // multiples of b: see "Plane prediction, a word at a time".
-    reg signed [20:0] s1_pacc, s1_b, s1_b3;
+    reg signed [15:0] s1_pacc, s1_b, s1_b3;
 
     // S2, the add: the word's prediction and its residual, and where it
     // belongs. The prediction is chosen in S1 and added here, a cycle
@@ -522,65 +526,58 @@ module h264_intra #(
     reg [3:0]  pk_dc;
 
     // -----------------------------------------------------------------
-    // Intra_16x16 and chroma: set up once a macroblock
+    // Intra_16x16 and chroma: set up once a macroblock, a plane at a time
     // -----------------------------------------------------------------
-    // The sums of the macroblock's neighbours, a term a setup step.
+    // One set of adders for the three planes, used for luma (only in an
+    // Intra_16x16 macroblock), then Cb and Cr (only in an intra one): a
+    // job of n steps of sums (n = 8 for luma, 4 for chroma), then b, c
+    // and the chroma DCs, then b + c and the luma DC, then the constant
+    // part. Until 10 December 2026 each plane had its own, all three at
+    // once (`ip/video/h264_recon/README.md`, *Resources*).
     //
     // 8-126 / 8-127: H = sum over x' = 0..7 of (x' + 1) * (p[8 + x', -1]
     // - p[6 - x', -1]), and V down the left column, p[-1, -1] being the
     // corner. Taken from the last term to the first, with `ha` the sum
     // of the differences so far and `hb` the sum of the `ha`s, `hb`
-    // ends as H: the difference taken at step k (x' = 7 - k) is in `ha`
-    // for the 8 - k steps from then on, which is its weight. Two
+    // ends as H: the difference taken at step k (x' = n - 1 - k) is in
+    // `ha` for the n - k steps from then on, which is its weight. Two
     // additions a step and nothing multiplied. 8-148 / 8-149 for 4:2:0
     // (xCF = yCF = 0) are the same over four terms.
     //
-    // 8-118 .. 8-121's sums of sixteen ride on the same bytes: step k
-    // reads p[15 - k] and p[k - 1], which over the eight steps is every
-    // sample but p[7], and step 0 has that in the corner's place.
+    // The DCs' sums ride on the same bytes: step k reads p[2n - 1 - k]
+    // (into `sth`) and p[k - 1] (into `stl`), which over the n steps is
+    // every sample but p[n - 1], and step 0 has that in the corner's
+    // place. For luma 8-118 .. 8-121 want sth + stl; for chroma's
+    // 8-132 .. 8-141 `stl` is the four samples p[0..3, -1] and `sth`
+    // p[4..7, -1]. `slh` and `sll` the same down the left column.
     //
     // Until 3 December 2026 every one of these was formed at once in
     // the first setup cycle — eight subtractions, their multiples and
     // their sum, six times over, and two sums of sixteen — which was
     // 11.9 and 14.2 ns of 10 by the flow's estimate and some 600
     // lookup tables more.
-    wire        su0 = (su == 4'd0);
-    wire [2:0]  su_hi = ~su[2:0];                 // 7 - k
+    reg  [1:0]  sj;                               // the job: 0 luma, 1 Cb, 2 Cr, 3 none
+    wire        sj_l  = (sj == 2'd0);
+    wire [3:0]  sj_n  = sj_l ? 4'd8 : 4'd4;       // steps of sums
+    wire        su0   = (su == 4'd0);
+    wire        su_acc = (su < sj_n);
+    wire [2:0]  su_hi = ~su[2:0];                 // n - 1 - k, within its half
     wire [2:0]  su_lo = su[2:0] - 3'd1;           // k - 1
-    wire [7:0]  t_hi  = byte8(colb[127:64], su_hi);
-    wire [7:0]  t_lo  = byte8(colb[63:0], su_lo);
-    wire [7:0]  l_hi  = byte8(rowr[127:64], su_hi);
-    wire [7:0]  l_lo  = byte8(rowr[63:0], su_lo);
-    wire signed [9:0] dh = $signed({2'b00, t_hi}) - $signed({2'b00, su0 ? dl : t_lo});
-    wire signed [9:0] dv = $signed({2'b00, l_hi}) - $signed({2'b00, su0 ? dl : l_lo});
-    reg  signed [11:0] ha, va;                    // eight differences: within 2040
+    wire [63:0] jt_c  = sj[1] ? colb_cr : colb_cb;
+    wire [63:0] jl_c  = sj[1] ? rowr_cr : rowr_cb;
+    wire [7:0]  t_hi  = sj_l ? byte8(colb[127:64], su_hi) : byte4(jt_c[63:32], su_hi[1:0]);
+    wire [7:0]  t_lo  = sj_l ? byte8(colb[63:0], su_lo)   : byte4(jt_c[31:0], su_lo[1:0]);
+    wire [7:0]  l_hi  = sj_l ? byte8(rowr[127:64], su_hi) : byte4(jl_c[63:32], su_hi[1:0]);
+    wire [7:0]  l_lo  = sj_l ? byte8(rowr[63:0], su_lo)   : byte4(jl_c[31:0], su_lo[1:0]);
+    wire [7:0]  t_n1  = sj_l ? colb[63:56] : jt_c[31:24];  // p[n - 1, -1]
+    wire [7:0]  l_n1  = sj_l ? rowr[63:56] : jl_c[31:24];
+    wire [7:0]  jcor  = sj_l ? dl : (sj[1] ? dcr : dcb);
+    wire signed [9:0] dh = $signed({2'b00, t_hi}) - $signed({2'b00, su0 ? jcor : t_lo});
+    wire signed [9:0] dv = $signed({2'b00, l_hi}) - $signed({2'b00, su0 ? jcor : l_lo});
+    reg  signed [11:0] ha, va;                    // n differences: within 2040
     reg  signed [14:0] hb, vb;                    // H, V: within 9180
-    reg  [11:0] s16t, s16l;
-
-    wire [7:0]  tcb_hi = byte4(colb_cb[63:32], su_hi[1:0]);
-    wire [7:0]  tcb_lo = byte4(colb_cb[31:0], su_lo[1:0]);
-    wire [7:0]  lcb_hi = byte4(rowr_cb[63:32], su_hi[1:0]);
-    wire [7:0]  lcb_lo = byte4(rowr_cb[31:0], su_lo[1:0]);
-    wire [7:0]  tcr_hi = byte4(colb_cr[63:32], su_hi[1:0]);
-    wire [7:0]  tcr_lo = byte4(colb_cr[31:0], su_lo[1:0]);
-    wire [7:0]  lcr_hi = byte4(rowr_cr[63:32], su_hi[1:0]);
-    wire [7:0]  lcr_lo = byte4(rowr_cr[31:0], su_lo[1:0]);
-    wire signed [9:0] dhcb = $signed({2'b00, tcb_hi}) - $signed({2'b00, su0 ? dcb : tcb_lo});
-    wire signed [9:0] dvcb = $signed({2'b00, lcb_hi}) - $signed({2'b00, su0 ? dcb : lcb_lo});
-    wire signed [9:0] dhcr = $signed({2'b00, tcr_hi}) - $signed({2'b00, su0 ? dcr : tcr_lo});
-    wire signed [9:0] dvcr = $signed({2'b00, lcr_hi}) - $signed({2'b00, su0 ? dcr : lcr_lo});
-    reg  signed [10:0] hcba, vcba, hcra, vcra;    // four differences: within 1020
-    reg  signed [12:0] hcbb, vcbb, hcrb, vcrb;    // within 2550
-
-    // The four-sample sums chroma DC is made of: each component's two
-    // halves of the row above and of the column to the left.
-    function [9:0] sum4;
-        input [31:0] v;
-        begin
-            sum4 = {2'd0, v[7:0]} + {2'd0, v[15:8]} + {2'd0, v[23:16]} + {2'd0, v[31:24]};
-        end
-    endfunction
-    reg [9:0] ct_cb0, ct_cb1, cl_cb0, cl_cb1, ct_cr0, ct_cr1, cl_cr0, cl_cr1;
+    reg  [10:0] sth, stl, slh, sll;               // sums of up to eight samples
+    reg  [11:0] s16t, s16l;                       // luma: sums of sixteen
 
     // Chroma DC, 8-132 .. 8-141, for one component's block k.
     function [7:0] cdc;
@@ -613,39 +610,49 @@ module h264_intra #(
             end
         end
     endfunction
+    wire [31:0] dcc_now = {cdc(sth[9:0], slh[9:0], 2'd3, avail_a, avail_b),
+                           cdc(stl[9:0], slh[9:0], 2'd2, avail_a, avail_b),
+                           cdc(sth[9:0], sll[9:0], 2'd1, avail_a, avail_b),
+                           cdc(stl[9:0], sll[9:0], 2'd0, avail_a, avail_b)};
 
     reg [7:0]  dc16;
     reg [31:0] dcc_cb, dcc_cr;            // block k at [8k +: 8]
-    wire signed [19:0] h16_q = {{5{hb[14]}}, hb};
-    wire signed [19:0] v16_q = {{5{vb[14]}}, vb};
-    wire signed [19:0] hcb_q = {{7{hcbb[12]}}, hcbb};
-    wire signed [19:0] vcb_q = {{7{vcbb[12]}}, vcbb};
-    wire signed [19:0] hcr_q = {{7{hcrb[12]}}, hcrb};
-    wire signed [19:0] vcr_q = {{7{vcrb[12]}}, vcrb};
-    reg signed [19:0] pl_b, pl_c, pl_base;   // luma plane
-    reg signed [19:0] cb_b, cb_c, cb_base;
-    reg signed [19:0] cr_b, cr_c, cr_base;
+    // The last job's b, c and constant part, for the plane whose walk
+    // is loaded next (`ld_plane`). b and c are within 1355 (chroma:
+    // (34 * 2550 + 32) >> 6), b + c within 2710, and the constant part,
+    // which is the prediction at (0, 0) before its >> 5, within 20 000.
+    reg signed [11:0] n_b, n_c;
+    reg signed [15:0] n_base;
+    reg signed [11:0] bt, ct;                // the job's b and c
+    reg signed [12:0] ut;                    // ... and b + c
+    reg               srun;                  // a job is running
 
     // Every multiplication by a constant is written as shifts and adds.
     // The flow folds a multiply and the add after it into a DSP48E1, and
     // for these it left the adder's outputs undriven; shifts are what a
-    // multiplier by 5, 34, 16, 7 or 3 would be anyway.
-    wire signed [19:0] pl_b_now = ((h16_q <<< 2) + h16_q + 20'sd32) >>> 6;
-    wire signed [19:0] pl_c_now = ((v16_q <<< 2) + v16_q + 20'sd32) >>> 6;
-    wire signed [19:0] cb_b_now = ((hcb_q <<< 5) + (hcb_q <<< 1) + 20'sd32) >>> 6;
-    wire signed [19:0] cb_c_now = ((vcb_q <<< 5) + (vcb_q <<< 1) + 20'sd32) >>> 6;
-    wire signed [19:0] cr_b_now = ((hcr_q <<< 5) + (hcr_q <<< 1) + 20'sd32) >>> 6;
-    wire signed [19:0] cr_c_now = ((vcr_q <<< 5) + (vcr_q <<< 1) + 20'sd32) >>> 6;
-    wire signed [19:0] a16  = ($signed({12'd0, rowr[127:120]}) + $signed({12'd0, colb[127:120]})) <<< 4;
-    wire signed [19:0] acb  = ($signed({12'd0, rowr_cb[63:56]}) + $signed({12'd0, colb_cb[63:56]})) <<< 4;
-    wire signed [19:0] acr  = ($signed({12'd0, rowr_cr[63:56]}) + $signed({12'd0, colb_cr[63:56]})) <<< 4;
-    // From b and c as registers, a setup step after them.
-    wire signed [19:0] pl_base_now = a16 - ((pl_b <<< 3) - pl_b) -
-                                     ((pl_c <<< 3) - pl_c) + 20'sd16;
-    wire signed [19:0] cb_base_now = acb - ((cb_b <<< 1) + cb_b) -
-                                     ((cb_c <<< 1) + cb_c) + 20'sd16;
-    wire signed [19:0] cr_base_now = acr - ((cr_b <<< 1) + cr_b) -
-                                     ((cr_c <<< 1) + cr_c) + 20'sd16;
+    // multiplier by 5, 34, 7 or 3 would be anyway. 8-123 .. 8-125 and
+    // 8-145 .. 8-147: b = (5 H + 32) >> 6 for luma, (34 H + 32) >> 6 for
+    // chroma, and c alike.
+    wire signed [19:0] hb_q = {{5{hb[14]}}, hb};
+    wire signed [19:0] vb_q = {{5{vb[14]}}, vb};
+    wire signed [19:0] b_now = ((sj_l ? (hb_q <<< 2) : (hb_q <<< 5)) +
+                                (sj_l ? hb_q : (hb_q <<< 1)) + 20'sd32) >>> 6;
+    wire signed [19:0] c_now = ((sj_l ? (vb_q <<< 2) : (vb_q <<< 5)) +
+                                (sj_l ? vb_q : (vb_q <<< 1)) + 20'sd32) >>> 6;
+    // The constant part of 8-122 / 8-144: a - 7 (b + c) + 16 for luma,
+    // a - 3 (b + c) + 16 for chroma, a = 16 (p[-1, N - 1] + p[N - 1, -1]).
+    wire [7:0]  a_l = sj_l ? rowr[127:120] : jl_c[63:56];
+    wire [7:0]  a_t = sj_l ? colb[127:120] : jt_c[63:56];
+    wire signed [15:0] a_now = ($signed({8'd0, a_l}) + $signed({8'd0, a_t})) <<< 4;
+    wire signed [15:0] ut16  = {{3{ut[12]}}, ut};
+    wire signed [15:0] base_now = a_now + 16'sd16 -
+                                  (sj_l ? ((ut16 <<< 3) - ut16) : ((ut16 <<< 1) + ut16));
+    // The job's last step. The luma job is the setup's whole wait: when
+    // it ends, `sj` moves to Cb's, and the cycle after loads luma's walk.
+    // Cb's job runs while luma is predicted, and Cr's while Cb is: each
+    // is seven steps, where the plane before it takes 16 cycles or more.
+    wire        su_end    = (su == sj_n + 4'd2);
+    wire        setup_end = (state == ST_SETUP) && (sj != 2'd0);
 
     // Plane prediction, a word at a time. 8-122 and 8-144 are
     //   (base + b * x + c * y) >> 5
@@ -657,25 +664,21 @@ module h264_intra #(
     // multiplications by a position and three additions for each of
     // four samples, for each of three planes, in the cycle that also
     // added the residual. The sums are modulo 2^21, as they were.
-    reg signed [20:0] q_b, q_b3, q_c;     // the plane being fetched: b, 3b, c
-    reg signed [20:0] pacc, prow;
+    reg signed [15:0] q_b, q_b3, q_c;     // the plane being fetched: b, 3b, c
+    reg signed [15:0] pacc, prow;
     // The fetch moves to another plane: luma after the setup, Cb after
     // luma's last word or block, Cr after Cb's last word.
-    wire        ld_plane = (state == ST_SETUP && su == 4'd10) ||
+    wire        ld_plane = setup_end ||
                            (state == ST_LUMA && (is_n ? (s0_r == n_last &&
                                                          s0_k == (t8 ? 4'd3 : 4'd15))
                                                       : (s0_go && s0_w == 2'd3 &&
                                                          s0_y == 4'd15))) ||
                            (state == ST_CHR && s0_go && s0_w[0] && s0_y == 4'd7 &&
                             s0_p == 2'd1);
-    wire signed [19:0] ld_b    = (state == ST_SETUP) ? pl_b :
-                                 (state == ST_LUMA)  ? cb_b : cr_b;
-    wire signed [19:0] ld_c    = (state == ST_SETUP) ? pl_c :
-                                 (state == ST_LUMA)  ? cb_c : cr_c;
-    wire signed [19:0] ld_base = (state == ST_SETUP) ? pl_base :
-                                 (state == ST_LUMA)  ? cb_base : cr_base;
-    wire signed [20:0] ld_b21  = {ld_b[19], ld_b};
-    wire signed [20:0] row_nxt = prow + q_c;
+    wire signed [15:0] ld_b16  = {{4{n_b[11]}}, n_b};
+    wire signed [15:0] row_nxt = prow + q_c;
+    // Cr's job starts as Cb's walk is loaded, in an intra macroblock.
+    wire        cr_go   = ld_plane && (state == ST_LUMA) && (kind == K_I4 || kind == K_I16);
 
     wire [12:0] dc16_both = {1'b0, s16t} + {1'b0, s16l} + 13'd16;
     wire [11:0] dc16_t    = s16t + 12'd8;
@@ -684,24 +687,34 @@ module h264_intra #(
     // -----------------------------------------------------------------
     // S1: the prediction of the word in flight
     // -----------------------------------------------------------------
+    // Every value clipped is within 16 bits: a plane prediction after
+    // its >> 5 is within 625, a sample plus a residual within 767.
     function [7:0] clip1;
-        input signed [20:0] v;
+        input signed [15:0] v;
         begin
-            if (v < 21'sd0)        clip1 = 8'd0;
-            else if (v > 21'sd255) clip1 = 8'd255;
+            if (v < 16'sd0)        clip1 = 8'd0;
+            else if (v > 16'sd255) clip1 = 8'd255;
             else                   clip1 = v[7:0];
         end
     endfunction
 
+    // A block at a time: each sample's (E[lo] + 2 E[mid] + E[hi] + 2).
+    // Four wires, not one variable assigned in each turn of the loop
+    // below, which this flow built as a chain of adders: 88 lookup
+    // tables more (10 December 2026).
+    wire [39:0] nsum4;
+    genvar gi;
+    generate for (gi = 0; gi < 4; gi = gi + 1) begin : g_ns
+        assign nsum4[10 * gi +: 10] = {2'd0, pk[24 * gi +: 8]} + {1'b0, pk[24 * gi + 8 +: 8], 1'b0} +
+                                      {2'd0, pk[24 * gi + 16 +: 8]} + 10'd2;
+    end endgenerate
     reg [31:0] pred_w;
     reg [3:0]  lx;
-    reg signed [20:0] pv;
-    reg [9:0]  nsum;
+    reg signed [15:0] pv;
     always @* begin
         pred_w = 32'd0;
         lx     = 4'd0;
-        pv     = 21'sd0;
-        nsum   = 10'd0;
+        pv     = 16'sd0;
         for (ie = 0; ie < 4; ie = ie + 1) begin
             lx = {s1_w, ie[1:0]};
             case (ie)
@@ -711,9 +724,7 @@ module h264_intra #(
                 default: pv = (s1_pacc + s1_b3) >>> 5;
             endcase
             if (s1_i4) begin
-                nsum = {2'd0, pk[24 * ie +: 8]} + {1'b0, pk[24 * ie + 8 +: 8], 1'b0} +
-                       {2'd0, pk[24 * ie + 16 +: 8]} + 10'd2;
-                pred_w[8 * ie +: 8] = pk_dc[ie] ? dc4_q : nsum[9:2];
+                pred_w[8 * ie +: 8] = pk_dc[ie] ? dc4_q : nsum4[10 * ie + 2 +: 8];
             end else if (kind == K_INT) begin
                 pred_w[8 * ie +: 8] = s1_pred[8 * ie +: 8];
             end else if (kind == K_PCM) begin
@@ -742,15 +753,15 @@ module h264_intra #(
 
     // S2: prediction plus residual, clipped.
     reg [31:0] rec_w;
-    reg signed [20:0] sum;
+    reg signed [15:0] sum;
     reg signed [9:0]  res;
     always @* begin
         rec_w = 32'd0;
-        sum   = 21'sd0;
+        sum   = 16'sd0;
         res   = 10'sd0;
         for (ig = 0; ig < 4; ig = ig + 1) begin
             res = $signed(s2_res[10 * ig +: 10]);
-            sum = $signed({13'd0, s2_pred[8 * ig +: 8]}) + {{11{res[9]}}, res};
+            sum = $signed({8'd0, s2_pred[8 * ig +: 8]}) + {{6{res[9]}}, res};
             rec_w[8 * ig +: 8] = clip1(sum);
         end
     end
@@ -781,8 +792,8 @@ module h264_intra #(
             acc_l <= 11'd0; acc_t <= 11'd0; pk <= 96'd0; pk_dc <= 4'd0;
             s1_v <= 1'b0; s1_y <= 4'd0; s1_w <= 2'd0; s1_p <= 2'd0; s1_zero <= 1'b0;
             s1_pred <= 32'd0; s1_i4 <= 1'b0; s1_r <= 2'd0;
-            s1_pacc <= 21'sd0; s1_b <= 21'sd0; s1_b3 <= 21'sd0;
-            q_b <= 21'sd0; q_b3 <= 21'sd0; q_c <= 21'sd0; pacc <= 21'sd0; prow <= 21'sd0;
+            s1_pacc <= 16'sd0; s1_b <= 16'sd0; s1_b3 <= 16'sd0;
+            q_b <= 16'sd0; q_b3 <= 16'sd0; q_c <= 16'sd0; pacc <= 16'sd0; prow <= 16'sd0;
             s2_v <= 1'b0; s2_p <= 2'd0; s2_i4 <= 1'b0; s2_r <= 2'd0; s2_ya <= 4'd0;
             s2_wa <= 2'd0; s2_bx <= 2'd0; s2_by <= 2'd0; s2_pred <= 32'd0; s2_res <= 40'd0;
             colb <= 128'd0; ar <= 64'd0; rowr <= 128'd0; rowr_n <= 128'd0; cg <= 128'd0;
@@ -794,13 +805,10 @@ module h264_intra #(
             dc16 <= 8'd0; dcc_cb <= 32'd0; dcc_cr <= 32'd0;
             ha <= 12'sd0; va <= 12'sd0; hb <= 15'sd0; vb <= 15'sd0;
             s16t <= 12'd0; s16l <= 12'd0;
-            hcba <= 11'sd0; vcba <= 11'sd0; hcra <= 11'sd0; vcra <= 11'sd0;
-            hcbb <= 13'sd0; vcbb <= 13'sd0; hcrb <= 13'sd0; vcrb <= 13'sd0;
-            ct_cb0 <= 10'd0; ct_cb1 <= 10'd0; cl_cb0 <= 10'd0; cl_cb1 <= 10'd0;
-            ct_cr0 <= 10'd0; ct_cr1 <= 10'd0; cl_cr0 <= 10'd0; cl_cr1 <= 10'd0;
-            pl_b <= 20'sd0; pl_c <= 20'sd0; pl_base <= 20'sd0;
-            cb_b <= 20'sd0; cb_c <= 20'sd0; cb_base <= 20'sd0;
-            cr_b <= 20'sd0; cr_c <= 20'sd0; cr_base <= 20'sd0;
+            sj <= 2'd3;
+            sth <= 11'd0; stl <= 11'd0; slh <= 11'd0; sll <= 11'd0;
+            bt <= 12'sd0; ct <= 12'sd0; ut <= 13'sd0; srun <= 1'b0;
+            n_b <= 12'sd0; n_c <= 12'sd0; n_base <= 16'sd0;
             lb_we <= 1'b0; lb_wa <= 10'd0; lb_wd <= 32'd0; lb_ra <= 10'd0;
             ow_en <= 1'b0; ow_addr <= 7'd0; ow_data <= 32'd0;
         end else begin
@@ -909,11 +917,11 @@ module h264_intra #(
 
             // ---- the plane prediction's walk ----
             if (ld_plane) begin
-                q_b   <= ld_b21;
-                q_b3  <= (ld_b21 <<< 1) + ld_b21;
-                q_c   <= {ld_c[19], ld_c};
-                pacc  <= {ld_base[19], ld_base};
-                prow  <= {ld_base[19], ld_base};
+                q_b   <= ld_b16;
+                q_b3  <= (ld_b16 <<< 1) + ld_b16;
+                q_c   <= {{4{n_c[11]}}, n_c};
+                pacc  <= n_base;
+                prow  <= n_base;
             end else if (s0_go) begin
                 if ((s0_p == 2'd0) ? (s0_w == 2'd3) : s0_w[0]) begin
                     prow <= row_nxt;
@@ -932,6 +940,54 @@ module h264_intra #(
                 by_q    <= sp_by;
                 pk      <= line_q;
                 pk_dc   <= line_dc;
+            end
+
+            // ---- the setup engine: a job a plane ----
+            // n steps of sums, then b, c and the chroma DCs, then b + c
+            // and the luma DC, then the constant part.
+            if (srun) begin
+                su <= su + 4'd1;
+                if (su_acc) begin
+                    ha  <= (su0 ? 12'sd0 : ha) + dh;
+                    hb  <= (su0 ? 15'sd0 : (hb + ha)) + dh;
+                    va  <= (su0 ? 12'sd0 : va) + dv;
+                    vb  <= (su0 ? 15'sd0 : (vb + va)) + dv;
+                    sth <= (su0 ? 11'd0 : sth) + {3'd0, t_hi};
+                    stl <= (su0 ? 11'd0 : stl) + {3'd0, su0 ? t_n1 : t_lo};
+                    slh <= (su0 ? 11'd0 : slh) + {3'd0, l_hi};
+                    sll <= (su0 ? 11'd0 : sll) + {3'd0, su0 ? l_n1 : l_lo};
+                end
+                if (su == sj_n) begin
+                    bt   <= b_now[11:0];
+                    ct   <= c_now[11:0];
+                    n_b  <= b_now[11:0];
+                    n_c  <= c_now[11:0];
+                    s16t <= {1'b0, sth} + {1'b0, stl};
+                    s16l <= {1'b0, slh} + {1'b0, sll};
+                    if (sj == 2'd1) dcc_cb <= dcc_now;
+                    if (sj == 2'd2) dcc_cr <= dcc_now;
+                end
+                if (su == sj_n + 4'd1) begin
+                    ut <= {bt[11], bt} + {ct[11], ct};
+                    // 8-118 .. 8-121.
+                    if (sj_l) begin
+                        if (avail_a && avail_b) dc16 <= dc16_both[12:5];
+                        else if (avail_a)       dc16 <= dc16_l[11:4];
+                        else if (avail_b)       dc16 <= dc16_t[11:4];
+                        else                    dc16 <= 8'd128;
+                    end
+                end
+                if (su_end) begin
+                    n_base <= base_now;
+                    su     <= 4'd0;
+                    if (sj_l) sj   <= 2'd1;       // Cb's job at once
+                    else      srun <= 1'b0;
+                end
+            end
+            if (cr_go) begin
+                sj   <= 2'd2;
+                su   <= 4'd0;
+                srun <= 1'b1;
             end
 
             case (state)
@@ -992,87 +1048,25 @@ module h264_intra #(
                             nd_cr <= lb_q[31:24];
                             state <= ST_SETUP;
                             su    <= 4'd0;
+                            sj    <= (kind == K_I16) ? 2'd0 : ((kind == K_I4) ? 2'd1 : 2'd3);
+                            srun  <= (kind == K_I16) || (kind == K_I4);
+                            // The corners the macroblock's edge gives.
+                            cg[7:0]     <= dl;
+                            cg[15:8]    <= colb[31:24];
+                            cg[23:16]   <= colb[63:56];
+                            cg[31:24]   <= colb[95:88];
+                            cg[39:32]   <= rowr[31:24];
+                            cg[71:64]   <= rowr[63:56];
+                            cg[103:96]  <= rowr[95:88];
                         end
                     endcase
                 end
 
-                // Eleven steps: eight for the neighbours' sums, then b
-                // and c and the DCs, then the constant parts, then the
-                // luma plane's walk is loaded.
-                ST_SETUP: begin
-                    su <= su + 4'd1;
-                    if (su0) begin
-                        // The corners the macroblock's edge gives.
-                        cg[7:0]     <= dl;
-                        cg[15:8]    <= colb[31:24];
-                        cg[23:16]   <= colb[63:56];
-                        cg[31:24]   <= colb[95:88];
-                        cg[39:32]   <= rowr[31:24];
-                        cg[71:64]   <= rowr[63:56];
-                        cg[103:96]  <= rowr[95:88];
-                        ct_cb0 <= sum4(colb_cb[31:0]);
-                        ct_cb1 <= sum4(colb_cb[63:32]);
-                        cl_cb0 <= sum4(rowr_cb[31:0]);
-                        cl_cb1 <= sum4(rowr_cb[63:32]);
-                        ct_cr0 <= sum4(colb_cr[31:0]);
-                        ct_cr1 <= sum4(colb_cr[63:32]);
-                        cl_cr0 <= sum4(rowr_cr[31:0]);
-                        cl_cr1 <= sum4(rowr_cr[63:32]);
-                    end
-                    if (!su[3]) begin
-                        ha   <= (su0 ? 12'sd0 : ha) + dh;
-                        hb   <= (su0 ? 15'sd0 : (hb + ha)) + dh;
-                        va   <= (su0 ? 12'sd0 : va) + dv;
-                        vb   <= (su0 ? 15'sd0 : (vb + va)) + dv;
-                        s16t <= (su0 ? 12'd0 : s16t) + {4'd0, t_hi} +
-                                {4'd0, su0 ? colb[63:56] : t_lo};
-                        s16l <= (su0 ? 12'd0 : s16l) + {4'd0, l_hi} +
-                                {4'd0, su0 ? rowr[63:56] : l_lo};
-                    end
-                    if (su[3:2] == 2'd0) begin
-                        hcba <= (su0 ? 11'sd0 : hcba) + dhcb;
-                        hcbb <= (su0 ? 13'sd0 : (hcbb + hcba)) + dhcb;
-                        vcba <= (su0 ? 11'sd0 : vcba) + dvcb;
-                        vcbb <= (su0 ? 13'sd0 : (vcbb + vcba)) + dvcb;
-                        hcra <= (su0 ? 11'sd0 : hcra) + dhcr;
-                        hcrb <= (su0 ? 13'sd0 : (hcrb + hcra)) + dhcr;
-                        vcra <= (su0 ? 11'sd0 : vcra) + dvcr;
-                        vcrb <= (su0 ? 13'sd0 : (vcrb + vcra)) + dvcr;
-                    end
-                    if (su == 4'd8) begin
-                        // 8-118 .. 8-121.
-                        if (avail_a && avail_b) dc16 <= dc16_both[12:5];
-                        else if (avail_a)       dc16 <= dc16_l[11:4];
-                        else if (avail_b)       dc16 <= dc16_t[11:4];
-                        else                    dc16 <= 8'd128;
-                        dcc_cb <= {cdc(ct_cb1, cl_cb1, 2'd3, avail_a, avail_b),
-                                   cdc(ct_cb0, cl_cb1, 2'd2, avail_a, avail_b),
-                                   cdc(ct_cb1, cl_cb0, 2'd1, avail_a, avail_b),
-                                   cdc(ct_cb0, cl_cb0, 2'd0, avail_a, avail_b)};
-                        dcc_cr <= {cdc(ct_cr1, cl_cr1, 2'd3, avail_a, avail_b),
-                                   cdc(ct_cr0, cl_cr1, 2'd2, avail_a, avail_b),
-                                   cdc(ct_cr1, cl_cr0, 2'd1, avail_a, avail_b),
-                                   cdc(ct_cr0, cl_cr0, 2'd0, avail_a, avail_b)};
-                        // 8-123 .. 8-125 and 8-145 .. 8-147.
-                        pl_b    <= pl_b_now;
-                        pl_c    <= pl_c_now;
-                        cb_b    <= cb_b_now;
-                        cb_c    <= cb_c_now;
-                        cr_b    <= cr_b_now;
-                        cr_c    <= cr_c_now;
-                    end
-                    if (su == 4'd9) begin
-                        // The constant part of 8-122 / 8-144.
-                        pl_base <= pl_base_now;
-                        cb_base <= cb_base_now;
-                        cr_base <= cr_base_now;
-                    end
-                    if (su == 4'd10) begin
-                        // The luma plane's walk is loaded (`ld_plane`).
-                        state   <= ST_LUMA;
-                        s0_y <= 4'd0; s0_w <= 2'd0; s0_p <= 2'd0;
-                        s0_k <= 4'd0; s0_r <= 6'd0;
-                    end
+                // The luma job, if there is one, then luma's walk.
+                ST_SETUP: if (setup_end) begin
+                    state   <= ST_LUMA;
+                    s0_y <= 4'd0; s0_w <= 2'd0; s0_p <= 2'd0;
+                    s0_k <= 4'd0; s0_r <= 6'd0;
                 end
 
                 ST_LUMA: begin
