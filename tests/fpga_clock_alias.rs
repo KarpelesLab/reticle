@@ -23,7 +23,7 @@
 //! reaching flip-flops through a combinational `always` block, which the
 //! check does not follow.
 
-#![cfg(feature = "fpga")]
+#![cfg(all(feature = "fpga", feature = "verilog"))]
 
 use reticle::diag::Diagnostics;
 use reticle::fpga::{Constraints, target};
