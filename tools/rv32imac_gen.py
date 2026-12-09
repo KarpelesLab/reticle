@@ -834,7 +834,8 @@ def write_corpus(directory):
 #     illegal in the other;
 #   - vectored `mtvec`: `rv32i_serial` has the direct mode only, so
 #     `mtvec` is only ever written with a multiple of four;
-#   - FENCE.I, which is not part of RV32I with Zicsr;
+#   - FENCE.I, which is not part of RV32I with Zicsr, but for the
+#     `i_corner` programs' few: both harts take it as a no-op;
 #   - a random write of a value outside the model's WARL mask to `mcause`,
 #     whose exception code is WLRL: a hart keeping fewer bits is right too.
 #
@@ -860,11 +861,26 @@ CORPUS_RV32I = [
     ("i_flow", "i_flow", 106, 130),
     ("i_mem", "i_mem", 107, 130),
     # Interrupted at random by the bench, as rv32imac's async programs.
-    ("i_async_1", "i_async", 108, 150),
-    ("i_async_2", "i_async", 109, 120),
+    # (150 and 120 items until the bench's interrupt counts were raised.)
+    ("i_async_1", "i_async", 108, 400),
+    ("i_async_2", "i_async", 109, 360),
     # No CSR, no trap, no handler: for the core built with CSR = 0.
     ("i_nocsr_1", "i_nocsr", 110, 150),
     ("i_nocsr_2", "i_nocsr", 111, 150),
+    # Added for the coverage list of `tests/ip_rv32i_serial.rs`
+    # (`the_corpus_covers_the_list`): directed corners and every CSR
+    # form; and, for the bench to interrupt, a longer async program and
+    # programs that trap as well. Size 0: the program is its list of
+    # directed items and nothing random (`build_rv32i`).
+    ("i_corner_1", "i_corner", 112, 220),
+    ("i_corner_2", "i_corner", 113, 220),
+    ("i_csr", "i_csr", 114, 0),
+    ("i_async_3", "i_async", 115, 300),
+    ("i_async_trap_1", "i_async_trap", 116, 240),
+    ("i_async_trap_2", "i_async_trap", 117, 240),
+    # Every kind of exception once, between loads and stores: the bench
+    # raises an interrupt at each clock around each of them in turn.
+    ("i_sweep", "i_sweep", 118, 0),
 ]
 
 WEIGHTS_RV32I = {
@@ -878,6 +894,15 @@ WEIGHTS_RV32I = {
                   wfi=1, fence=1, far=1),
     "i_async": dict(alu=30, mem=18, branch=10, loop=5, jump=10, fence=1, far=3),
     "i_nocsr": dict(alu=30, mem=18, branch=10, loop=5, jump=10, fence=1, far=3),
+    "i_corner": dict(corner=60, alu=10, mem=10, branch=5, jump=4, csr=4, illegal=2, env=1,
+                     irq=3, wfi=1),
+    # As i_async, with exceptions too: an interrupt may arrive at any clock
+    # of an instruction that traps, or of its handler.
+    "i_async_trap": dict(alu=26, mem=18, branch=10, loop=4, jump=10, fence=1, far=2, env=4,
+                         illegal=4),
+    # Directed only: `GenRV32I.csr_tasks` and `GenRV32I.sweep_body`.
+    "i_csr": dict(alu=1),
+    "i_sweep": dict(alu=1),
 }
 
 
@@ -924,6 +949,8 @@ class GenRV32I(Gen):
         # Nothing that traps: the async programs are interrupted at random
         # and must compute the same, and a nocsr core has no handler.
         self.quiet = kind in ("i_async", "i_nocsr")
+        # The directed items still to do (`i_corner`, `build_rv32i`).
+        self.tasks = None
 
     def prologue(self):
         a = self.asm
@@ -963,7 +990,7 @@ class GenRV32I(Gen):
         a.li(SP, DATA_SP)
         for r in FREE:
             a.li(r, self.value())
-        if self.kind == "i_async":
+        if self.kind in ("i_async", "i_async_trap", "i_sweep"):
             a.li(TP, 0x888)
             a.csr("csrrw", 0, MIE, TP)
             a.csr("csrrsi", 0, MSTATUS, 8)
@@ -1033,11 +1060,303 @@ class GenRV32I(Gen):
     def i_fence(self):
         self.asm.emit32(self.rng.choice([0x0000_000F, 0x0FF0_000F, 0x0330_000F, 0x8330_000F]))
 
+    # -- coverage-directed items -----------------------------------------
+    #
+    # `tests/ip_rv32i_serial.rs` holds the corpus to a list of what it must
+    # exercise (`the_corpus_covers_the_list`), and random choices alone
+    # left gaps in it: the operands where signed and unsigned order
+    # disagree, shifts by 0 and 31, x0 as the destination of each class,
+    # most of the CSR forms. Each list below is made once per program,
+    # shuffled, and worked through an item at a time, so a program with
+    # enough items does all of it.
+
+    # Comparison operands where signed and unsigned order disagree, and
+    # equal operands (None).
+    CMP_PAIRS = [(0x8000_0000, 0x7FFF_FFFF), (0x7FFF_FFFF, 0x8000_0000), (model.M32, 0),
+                 (0, model.M32), None]
+    CMP_EDGES = [0x8000_0000, 0x7FFF_FFFF, model.M32, 0]
+    ALU_REG = ["add", "sub", "sll", "slt", "sltu", "xor", "srl", "sra", "or", "and"]
+    ALU_IMM = list(F3_IMM) + ["slli", "srli", "srai"]
+
+    def corner_tasks(self):
+        tasks = []
+        for op in ("slt", "sltu", "blt", "bge", "bltu", "bgeu"):
+            for pair in range(len(self.CMP_PAIRS)):
+                tasks.append(("cmp", op, pair))
+        for op in ("slti", "sltiu"):
+            for edge in self.CMP_EDGES:
+                tasks.append(("cmpi", op, edge))
+        for op in ("slli", "srli", "srai", "sll", "srl", "sra"):
+            for amount in (0, 31):
+                tasks.append(("shift", op, amount))
+        for op in ("sll", "srl", "sra"):
+            tasks.append(("shift", op, None))      # an amount with bits above 4 set
+        for cls in ("op", "opi", "lui", "auipc", "jal", "jalr", "load", "csr"):
+            tasks.append(("rd0", cls))
+        for cls in ("op", "opi", "load", "jalr", "csr"):
+            tasks.append(("rs1_rd", cls))
+        for cls in ("op", "branch", "store"):
+            tasks.append(("rs1_rs2", cls))
+        for name in list(F3_LOAD) + list(F3_STORE):
+            for off in range(4):
+                tasks.append(("mem", name, off))
+        for name, offsets in (("lb", 4), ("lbu", 4), ("lh", 2), ("lhu", 2)):
+            for off in range(offsets):
+                for negative in (False, True):
+                    tasks.append(("sign", name, off, negative))
+        tasks.append(("fence_i",))
+        self.rng.shuffle(tasks)
+        return tasks
+
+    def i_corner(self):
+        if not self.tasks:
+            self.tasks = self.corner_tasks()
+        task = self.tasks.pop()
+        getattr(self, "corner_" + task[0])(*task[1:])
+
+    def other(self, *taken):
+        return self.rng.choice([r for r in self.free if r not in taken])
+
+    def corner_cmp(self, op, pair):
+        a, rng = self.asm, self.rng
+        x = self.reg()
+        y = self.other(x)
+        if self.CMP_PAIRS[pair] is None:
+            a.li(x, self.value())
+            if rng.random() < 0.5:
+                y = x
+            else:
+                a.op("add", y, x, 0)
+        else:
+            a.li(x, self.CMP_PAIRS[pair][0])
+            a.li(y, self.CMP_PAIRS[pair][1])
+        if op in ("slt", "sltu"):
+            a.op(op, rng.choice([self.reg(), x, y]), x, y)
+        else:
+            target = a.new_label()
+            a.branch(op, x, y, target)
+            a.opi("addi", self.reg(), 0, rng.randint(1, 99))
+            a.label(target)
+
+    def corner_cmpi(self, op, edge):
+        a, rng = self.asm, self.rng
+        x = self.reg()
+        a.li(x, edge)
+        a.opi(op, rng.choice([self.reg(), x]), x, rng.choice([-1, 0, 1, -2048, 2047]))
+
+    def corner_shift(self, op, amount):
+        a, rng = self.asm, self.rng
+        x = self.reg()
+        a.li(x, 0x8000_0000 | rng.getrandbits(31))
+        if op.endswith("i"):
+            a.opi(op, rng.choice([self.reg(), x]), x, amount)
+        else:
+            y = self.other(x)
+            if amount is None:
+                amount = rng.getrandbits(27) << 5 | rng.choice([0, 31, rng.randint(1, 30)])
+            a.li(y, amount)
+            a.op(op, rng.choice([self.reg(), x, y]), x, y)
+
+    def corner_rd0(self, cls):
+        a, rng = self.asm, self.rng
+        if cls == "op":
+            a.op(rng.choice(self.ALU_REG), 0, self.src(), self.src())
+        elif cls == "opi":
+            name = rng.choice(self.ALU_IMM)
+            imm = rng.randint(0, 31) if name in ("slli", "srli", "srai") else self.imm12()
+            a.opi(name, 0, self.src(), imm)
+        elif cls == "lui":
+            a.lui(0, rng.getrandbits(20))
+        elif cls == "auipc":
+            a.auipc(0, rng.getrandbits(20))
+        elif cls in ("jal", "jalr"):
+            target = a.new_label()
+            if cls == "jal":
+                a.jal(0, target)
+            else:
+                a.la(TP, target)
+                a.jalr(0, TP, 0)
+            a.opi("addi", self.reg(), 0, 7)
+            a.label(target)
+        elif cls == "load":
+            a.load(rng.choice(list(F3_LOAD)), 0, GP, rng.randrange(0, 0x100, 4))
+        else:
+            a.csr(rng.choice(["csrrs", "csrrc"]), 0, rng.choice([MSCRATCH, MTVEC, MCAUSE]), 0)
+
+    def corner_rs1_rd(self, cls):
+        a, rng = self.asm, self.rng
+        x = self.reg()
+        if cls == "op":
+            a.op(rng.choice(self.ALU_REG), x, x, self.src())
+        elif cls == "opi":
+            name = rng.choice(self.ALU_IMM)
+            imm = rng.randint(0, 31) if name in ("slli", "srli", "srai") else self.imm12()
+            a.opi(name, x, x, imm)
+        elif cls == "load":
+            a.li(x, DATA + rng.randrange(0, 0x100, 4))
+            a.load(rng.choice(list(F3_LOAD)), x, x, 0)
+        elif cls == "jalr":
+            target = a.new_label()
+            a.la(x, target)
+            a.jalr(x, x, 0)
+            a.label(target)
+        else:
+            # mtval swapped with a register, which must get the old value
+            # while the CSR takes the register's.
+            a.csr("csrrw", x, MTVAL, x)
+
+    def corner_rs1_rs2(self, cls):
+        a, rng = self.asm, self.rng
+        if cls == "op":
+            x = self.src()
+            a.op(rng.choice(self.ALU_REG), self.rd(), x, x)
+        elif cls == "branch":
+            x = self.src()
+            target = a.new_label()
+            a.branch(rng.choice(list(F3_BRANCH)), x, x, target)
+            a.opi("addi", self.reg(), 0, 5)
+            a.label(target)
+        else:
+            # A base register stored at an address it gives.
+            base = rng.choice([GP, S0, SP])
+            a.store(rng.choice(list(F3_STORE)), base, base, rng.randrange(0, 0x40, 4))
+
+    def corner_mem(self, name, off):
+        a, rng = self.asm, self.rng
+        base = rng.choice([GP, S0, SP])
+        imm = rng.randrange(0, 0xF0, 4) + off
+        if name in F3_LOAD:
+            a.load(name, self.rd(), base, imm)
+        else:
+            a.store(name, self.src(), base, imm)
+
+    def corner_sign(self, name, off, negative):
+        """A narrow load whose sign bit is chosen: the byte or half-word is
+        stored just before it."""
+        a, rng = self.asm, self.rng
+        size = model.LOADS[name][0]
+        x = self.reg()
+        top = 1 << (8 * size - 1)
+        value = rng.getrandbits(8 * size - 1) | (top if negative else 0)
+        a.li(x, (rng.getrandbits(32) << (8 * size) | value) & model.M32)
+        imm = rng.randrange(0, 0xF0, 4) + off * size
+        a.store("sb" if size == 1 else "sh", x, GP, imm)
+        a.load(name, rng.choice([self.reg(), x]), GP, imm)
+
+    def corner_fence_i(self):
+        # FENCE.I: a no-op in both harts (rv32i_serial's README says so),
+        # and the funct3 = 001 corner of the MISC-MEM decode.
+        self.asm.emit32(0x0000_100F)
+
+    # The CSRs both harts have.
+    CSRS_ALL = [MSTATUS, MISA, MIE, MTVEC, 0x310, MSCRATCH, MEPC, MCAUSE, MTVAL, MIP,
+                0xF11, 0xF12, 0xF13, MHARTID, 0xF15]
+    # Registers neither has, beyond `CSRS_ABSENT`: the ends of the ranges
+    # the implemented ones sit in, and some the manual defines for harts
+    # with more than these two have. Never a counter: the model's hart
+    # has them and rv32i_serial does not (the top of this part).
+    CSRS_ABSENT_MORE = [0xF10, 0xF16, 0xF17, 0x30F, 0x311, 0x345, 0x346, 0x30A, 0x34A,
+                        0x34B, 0x747, 0x7C0, 0x800, 0x3A1, 0x30C, 0x001, 0x003]
+
+    def csr_tasks(self):
+        """Every form of every CSR instruction on every CSR both harts
+        have, with rd x0 and not, and with the source x0 (or a zero
+        immediate) and not; then a read and a write of each absent one."""
+        tasks = []
+        for addr in self.CSRS_ALL:
+            for name in F3_CSR:
+                for rd0 in (False, True):
+                    for src0 in (False, True):
+                        tasks.append((addr, name, rd0, src0))
+        for addr in self.CSRS_ABSENT + self.CSRS_ABSENT_MORE:
+            tasks.append((addr, "csrrs", False, True))
+            tasks.append((addr, "csrrw", self.rng.random() < 0.5, False))
+        self.rng.shuffle(tasks)
+        return tasks
+
+    def csr_access(self, addr, name, rd0, src0):
+        """One CSR instruction of a chosen form, what it needs before it,
+        and the CSRs the handler relies on put back after it (with nothing
+        between that can trap)."""
+        a, rng = self.asm, self.rng
+        rd = 0 if rd0 else self.reg()
+        if src0:
+            src = 0
+        elif name.endswith("i"):
+            src = rng.randint(1, 31)
+            if addr == MTVEC:
+                # Bit 0 stays clear: direct mode (the top of this part).
+                src = (src & ~1) or 2
+            elif addr == MCAUSE:
+                src = rng.randint(1, 15)
+        else:
+            src = self.other(rd)
+            if addr == MCAUSE:
+                a.li(src, rng.choice([0, 1 << 31]) | rng.randint(0, 15))
+            elif addr == MTVEC:
+                a.li(src, (self.value() & ~1) or 2)
+            elif rng.random() < 0.5:
+                a.li(src, self.value())
+        a.csr(name, rd, addr, src)
+        if addr == MTVEC:
+            # The handler is at 0x40 (`prologue`), out of `la`'s reach.
+            a.li(TP, 0x40)
+            a.csr("csrrw", 0, MTVEC, TP)
+        elif addr == MSCRATCH:
+            a.li(TP, SAVE)
+            a.csr("csrrw", 0, MSCRATCH, TP)
+
+    def sweep_body(self):
+        """Every exception this hart can take, once each, after a load
+        and a store; then the four misaligned jumps."""
+        a = self.asm
+        sites = [
+            lambda: a.emit32(0x0000_0073),                  # ECALL
+            lambda: a.emit32(0x0010_0073),                  # EBREAK
+            lambda: a.emit32(0x0000_0000),                  # an illegal word
+            lambda: a.csr("csrrw", 9, MHARTID, 9),          # a read-only CSR written
+            lambda: a.csr("csrrs", 9, 0x7C0, 0),            # an absent CSR
+            lambda: a.load("lw", 9, GP, 2),
+            lambda: a.load("lh", 9, GP, 5),
+            lambda: a.load("lhu", 9, GP, 3),
+            lambda: a.store("sw", 10, GP, 1),
+            lambda: a.store("sh", 10, GP, 7),
+        ]
+        for site in sites:
+            a.load("lw", 11, GP, 0x10)
+            a.store("sw", 11, GP, 0x20)
+            site()
+            a.op("add", 12, 12, 11)
+        # Each jump to a target two bytes off a multiple of four, taken;
+        # then one branch that is not taken, which must not trap. x14 is 1.
+        a.opi("addi", 14, 0, 1)
+        branches = [("beq", 0, 0), ("bne", 14, 0), ("blt", 0, 14), ("bge", 14, 0),
+                    ("bltu", 0, 14), ("bgeu", 14, 0), ("bltu", 0, 0)]
+        for style in [("jal",), ("jalr",)] + branches:
+            target = a.new_label()
+            a.load("lw", 11, GP, 0x10)
+            if style[0] == "jal":
+                a.emit32(lambda pc, labels, t=target: enc_j(1, labels[t] - pc + 2))
+            elif style[0] == "jalr":
+                a.la(TP, target, 2)
+                a.jalr(1, TP, 0)
+            else:
+                a.emit32(lambda pc, labels, t=target, b=style:
+                         enc_b(F3_BRANCH[b[0]], b[1], b[2], labels[t] - pc + 2))
+            a.opi("addi", 13, 13, 1)
+            a.label(target)
+        a.op("add", 12, 12, 13)
+
 
 def build_rv32i(kind, seed, size):
     """`build` for `GenRV32I`."""
     gen = GenRV32I(kind, seed)
     gen.prologue()
+    if kind == "i_csr":
+        for task in gen.csr_tasks():
+            gen.csr_access(*task)
+    elif kind == "i_sweep":
+        gen.sweep_body()
     for _ in range(size):
         gen.item()
     gen.epilogue()
