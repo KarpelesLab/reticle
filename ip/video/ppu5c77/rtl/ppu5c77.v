@@ -1149,13 +1149,19 @@ module ppu5c77 #(
 
     reg [14:0] ss_cgram_rd_q;
     wire [7:0]  cg_a    = ss_mem ? ss_cgram_addr        : cg_raddr;
+    // A register write always lands at the address pointer `cgaddr_q`, not
+    // at `cg_a`: the read mux puts the dot's colour number on `cg_a` while
+    // a pixel reads CGRAM (`tl_q` 1 or 2), and a CPU write that clock — a
+    // palette DMA under forced blank makes a run of them — would otherwise
+    // land on that number instead of where it was aimed.
+    wire [7:0]  cg_wa   = ss_mem ? ss_cgram_addr        : cgaddr_q[8:1];
     wire        cg_we_e = ss_mem ? ss_cgram_we          : cg_we;
     wire [14:0] cg_d    = ss_mem ? ss_cgram_wdata       : {b_din[6:0], cglsb_q};
     assign ss_cgram_rdata = ss_cgram_rd_q;
 
     always @(posedge clk) begin
         if (cg_we_e)
-            cgram[cg_a] <= cg_d;
+            cgram[cg_wa] <= cg_d;
         if (ss_mem) ss_cgram_rd_q <= cgram[cg_a];
         else        cg_q          <= cgram[cg_a];
         if (ss_load) cg_q <= ss_i[SS_CG +: 15];
