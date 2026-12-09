@@ -260,8 +260,18 @@ const MMCM_BEL: &str = "MMCME2_ADV";
 /// The name the feature reader gives a CMT's PLL bel: its feature prefix.
 const PLL_BEL: &str = "PLLE2_ADV";
 
-/// The one primitive this module configures.
+/// The `PLLE2_BASE` a frequency request synthesizes, kept under its own
+/// name through placement (`fpga::primitives` inserts it as a blackbox
+/// after the cell library would have expanded it). Its register map is a
+/// `PLLE2_ADV`'s, so it is configured the same way.
 const PLL_PRIMITIVE: &str = "PLLE2_BASE";
+
+/// The `MMCME2_BASE` the same path synthesizes on an MMCM. It, too, keeps
+/// its name to placement and has an `MMCME2_ADV`'s register map — a
+/// synthesized one carries `DIVCLK_DIVIDE`, `CLKFBOUT_MULT_F` and
+/// `CLKOUT0_DIVIDE_F`, which the MMCM branch of
+/// [`XrayFabric::configure_clock_managers`] reads like the `_ADV`'s.
+const MMCM_PRIMITIVE: &str = "MMCME2_BASE";
 
 /// The settings of one counter of the PLL, as XAPP888's divider registers
 /// hold them for a 50 % duty cycle and no phase shift.
@@ -569,9 +579,11 @@ pub struct MmcmSettings {
 /// Why a PLL could not be configured.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClockManagerError {
-    /// A cell of another primitive sits on a PLL site. An `MMCME2_BASE`
-    /// is a different block with a different register map; configuring
-    /// it with a PLL's would give a part that computes nothing.
+    /// A cell of a primitive this flow does not configure sits on a clock
+    /// management site. A `PLLE2_BASE`/`PLLE2_ADV` on the PLL and an
+    /// `MMCME2_BASE`/`MMCME2_ADV` on the MMCM are configured; anything else
+    /// is a different block whose registers this does not know, and writing
+    /// a manager's into it would give a part that computes nothing.
     Unsupported {
         /// The instance.
         instance: String,
@@ -606,8 +618,8 @@ impl fmt::Display for ClockManagerError {
             } => write!(
                 f,
                 "`{instance}` is a `{primitive}` on a clock management site; this flow \
-                 configures `{PLL_PRIMITIVE}` and `PLLE2_ADV` on a PLL and `MMCME2_ADV` on an \
-                 MMCM, and another block's registers would configure nothing"
+                 configures `{PLL_PRIMITIVE}` and `PLLE2_ADV` on a PLL and `{MMCM_PRIMITIVE}` and \
+                 `MMCME2_ADV` on an MMCM, and another block's registers would configure nothing"
             ),
             ClockManagerError::BadParameter {
                 instance,
@@ -1261,7 +1273,7 @@ impl XrayFabric {
             };
             let mmcm = match (bel.name.as_str(), instance.primitive.as_str()) {
                 (PLL_BEL, PLL_PRIMITIVE | "PLLE2_ADV") => false,
-                (MMCM_BEL, "MMCME2_ADV") => true,
+                (MMCM_BEL, MMCM_PRIMITIVE | "MMCME2_ADV") => true,
                 (PLL_BEL | MMCM_BEL, _) => {
                     return Err(ClockManagerError::Unsupported {
                         instance: instance.name.clone(),
