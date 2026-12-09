@@ -745,21 +745,59 @@ to. `docs/n64.md` section 10 has the table rule by rule; in short:
 xc7a100t-fgg484 --speed-grade 2 --report`, as built on 2026-12-03 and,
 for the last two columns, 2026-12-04:
 
-| | first stage | with the pipeline and shade | with TMEM, the loads and copy mode | with textures in 1-cycle mode | with 2-cycle mode, image read and the blender | with the Z-buffer and dither |
-|---|---|---|---|---|---|---|
-| LUT6 | 2 955 | 4 311 | 5 841, eight levels deep at most | 8 147, eleven deep at most | 9 489, eleven deep at most | **10 318**, ten deep at most |
-| flip-flops | | 1 820 | 2 237 | 3 177 | 3 772 | 4 215 |
-| CARRY4 | 196 | 328 | 464 | 588 | 625 | 718 |
-| DSP48E1 | 0 | 8 | 12 | 18 | 25 | **25** |
-| RAM32M | 0 | 5 | 24: the tiles 16, the piece's buffer 5, a load's sixteen words 3 | 24 | 30 | 36 |
-| SRL16E | | | 8 | 24 | 23 | 23 |
-| RAMB18E1 | 0 | 0 | 6: TMEM | 6 | 6 | **6** |
+| | first stage | with the pipeline and shade | with TMEM, the loads and copy mode | with textures in 1-cycle mode | with 2-cycle mode, image read and the blender | with the Z-buffer and dither | with the second reading's rules (2026-12-09) |
+|---|---|---|---|---|---|---|---|
+| LUT6 | 2 955 | 4 311 | 5 841, eight levels deep at most | 8 147, eleven deep at most | 9 489, eleven deep at most | 10 318, ten deep at most | **10 607**, ten deep at most |
+| flip-flops | | 1 820 | 2 237 | 3 177 | 3 772 | 4 215 | 4 346 |
+| CARRY4 | 196 | 328 | 464 | 588 | 625 | 718 | 728 |
+| DSP48E1 | 0 | 8 | 12 | 18 | 25 | 25 | **26** |
+| RAM32M | 0 | 5 | 24: the tiles 16, the piece's buffer 5, a load's sixteen words 3 | 24 | 30 | 36 | 48, and one RAM32X1D |
+| SRL16E | | | 8 | 24 | 23 | 23 | 25 |
+| RAMB18E1 | 0 | 0 | 6: TMEM | 6 | 6 | 6 | **6** |
 
 (The third column was measured again with the flow the fourth was
 measured with, `origin/master` at `fd8ceef4`, and is the same 5 841.
 The fifth is the flow of `origin/master` at `5e2e9972`; the sixth is
 the flow of `f2aaab8d`, which measures the fifth's RTL at the same
-9 489.)
+9 489. The seventh is the RTL of `03cfc610` with the flow of
+`b67ae18d`, measured 2026-12-09; that flow measures the sixth's RTL,
+`f06fd1e8`, at the same 10 318, 4 215, 718 and 25, so the seventh's
+difference is the RTL's alone.)
+
+**The second reading's rules cost 289 lookup tables, 131 flip-flops
+and one DSP48E1**, measured commit by commit on 2026-12-09, each
+commit's `n64_rdp.v` through the same flow:
+
+| commit | the rule | LUT6 | flip-flops | CARRY4 | DSP48E1 | RAM32M |
+|---|---|---|---|---|---|---|
+| `f06fd1e8` | the Z-buffer and dither | 10 318 | 4 215 | 718 | 25 | 36 |
+| `389d30ca` | four texture rules | 10 489 | 4 251 | 758 | 25 | 36 |
+| `e0f2f917` | the blender against memory's coverage | 10 535 | 4 259 | 758 | 25 | 36 |
+| `b8dd918d` | 2-cycle's first pass reads the pixel before's memory | 10 715 | 4 348 | 765 | 25 | 48 |
+| `638f519b` | memory's dz widens where the stored depth is coarse | 10 738 | 4 348 | 769 | 25 | 48 |
+| `b29687a8` | depth steps by all of DzDx | 10 748 | 4 363 | 773 | 25 | 48 |
+| `90bfae7f` | 2-cycle alpha compare takes the next pixel's first cycle | 10 999 | 4 381 | 792 | 25 | 48 and a RAM32X1D |
+| `d9dabaa8` | the edge's fraction times DX drops DX's low nine bits | 10 999 | 4 381 | 792 | 25 | the same |
+| `c577465b` | depth at a line's first pixel keeps DzDx's low five bits | 11 014 | 4 381 | 790 | **26**: `p_lo`, 13 by 6 | the same |
+| `e9ed8c54` | a triangle's dz is the bit length of the sizes' sum | 10 965 | 4 379 | 776 | 26 | the same |
+| `862e34a0` | depth out of range and its correction | 10 924 | 4 349 | 768 | 26 | the same |
+| `03cfc610` | shade's correction drops fourteen bits | **10 607** | 4 346 | 728 | 26 | the same |
+
+The twelve RAM32M more are the memory buffers `ma` and `mb`, three
+each before and nine each since `b8dd918d`; the RAM32X1D is `acok`,
+sixteen bits of the alpha compare's answer for the ghost pixel. TMEM's
+two palette halves, `pl_e` and `pl_o`, are 1024 by 8 now where they
+were 256 by 8, in the same two RAMB18E1. The deepest path stayed ten
+lookup tables throughout.
+
+**Shade's correction, measured: 149 lookup tables a channel at 27
+bits, 70 at 13.** By replacing `corr` in `n64_rdp_shade` with zero
+and synthesising again: the RTL of `03cfc610` is 10 607 with the
+correction and 10 327 without, 280 for the four channels and 48
+CARRY4; its parent's, with the 27-bit additions, 10 924 and the same
+10 327, 597 and 88 CARRY4. (The figure below, "about 130 a channel",
+was by count of what was written and never measured; the measurement
+says 149 for what it counted.)
 
 **The Z-buffer and dither are 829 lookup tables and no block**, not
 measured piece by piece. By what was written: depth's own attribute
@@ -829,8 +867,10 @@ what was written: each channel of shade keeps 111 bits of coefficients
 and a 20-bit interpolator, and corrects to the first covered sample
 with four 27-bit additions — about 130 lookup tables a channel that
 only an anti-aliased edge pixel needs. (Since 2026-12-09 the
-additions are of 13 bits, the correction dropping fourteen; not
-measured again.) **That is the first thing to
+additions are of 13 bits, the correction dropping fourteen. Measured
+since, on 2026-12-09, by synthesising without it: 149 a channel at 27
+bits, as this counted, and 70 at 13 — the section's start has how.)
+**That is the first thing to
 cut if this has to shrink**: one such adder shared, at the cost of a
 few clocks on each pixel whose corner is not covered.
 
@@ -946,14 +986,18 @@ asked, and the figure to watch is the port's, not the pipeline's.
 
 **What the size is worth.** The plan's guess for the whole RDP was
 20 000 to 30 000 lookup tables, and the console's other blocks leave it
-about 20 000 of the part's 63 400. This is 10 318 with all of the
+about 20 000 of the part's 63 400. This is 10 607 with all of the
 pixel pipeline but level of detail: the edge walker, the span writer,
 all eight interpolated attributes, both combiner cycles, two textures
 sampled at level 0, TMEM with its loads, image read, the blender's two
-passes, the Z-buffer and dither. (It was 9 489 before the Z-buffer and
+passes, the Z-buffer and dither, and the second reading's rules. (It
+was 10 318 before those rules, 9 489 before the Z-buffer and
 dither, 8 147 before the blender, 2-cycle mode and image read.)
 **What to cut first if it has to shrink**, in the order of what was
 measured: perspective's two fourteen-place shifts could be one, used
 twice, on a pixel that is four clocks anyway; and shade's correction
-to a covered sample, 130 lookup tables a channel when measured and
-narrower since, is still four adders where one would do.
+to a covered sample, 70 lookup tables a channel at 13 bits (measured
+2026-12-09; this said "130 when measured", which was a count of the
+27-bit adders, never a measurement), is still four adders where one
+would do: three channels' 210 of its 280 at most to win, less the
+sharing's selects, which were not measured.
