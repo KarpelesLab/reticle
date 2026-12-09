@@ -212,9 +212,12 @@ whatever RISC-V toolchain `tests/rv64imac_bench/mod.rs` finds:
 `RETICLE_RISCV_GCC`, then `riscv64-elf-gcc` or `riscv64-unknown-elf-gcc`,
 then `clang` with its RISC-V back end and `ld.lld`. Each candidate must
 link a two-instruction RV64 program first; with none, every test skips
-and says why. **Every figure on this page was measured with clang
+and says why. **The figures on this page were measured with clang
 22.1.8 and LLD 20.1.8**, because no RISC-V GCC was installed on the
-machine on 2026-12-09.
+machine when the work was done, except where a GCC run is named: GCC
+16.2.1 (`riscv64-unknown-elf-gcc`) was installed late on 2026-12-09, and
+the architecture tests were run with it once (below). With it installed
+the bench picks it first; clang stays the fallback.
 
 ### 1. The official architecture tests
 
@@ -250,8 +253,17 @@ with. Every cause, every `mtval` and every result word of those tests
 matches. The 40 bytes are inferred from the signatures and this
 toolchain's own layout — they were **not measured** on the reference
 toolchain, which was not available. With a RISC-V GCC installed, the
-expectation is that these become word-for-word passes; that is not
-checked.
+expectation is that these become word-for-word passes. *That was
+the expectation; it was then checked:* assembled by GCC 16.2.1 and GNU
+as on 2026-12-09, every test of all five suites that assembles matches
+the shipped signature **word for word**, the eleven trapping tests
+included — 0 code-offset words, against 29 under clang — so the
+explanation (clang's shorter register prologue) holds. One test does
+not assemble with GNU as: `jalr-01` uses `la x0`, which GNU as
+refuses and LLVM's assembler takes; the harness lists it as known
+(`NOT_BUILT`) and fails on any other refusal. GCC run, `rv64i_m`: I 49
+of 50 (one not assembled), M 13, C 33, Zifencei 1, privilege 19; the
+model's harness gives the same counts with GCC.
 
 How a shifted word is accepted changed. *First reading, kept for the
 record:* the harness accepted a test when every word that differed was

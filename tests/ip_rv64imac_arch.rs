@@ -356,8 +356,10 @@ fn raises(image: &[u8], addr: u64, cause: u64) -> bool {
 }
 
 /// Tests the suite ships that a toolchain refuses: suite, test, and the
-/// complaint that identifies the refusal. Empty until one is seen.
-const NOT_BUILT: &[(&str, &str, &str)] = &[];
+/// complaint that identifies the refusal. GNU as will not take `la x0`
+/// (`jalr-01`, line 158), which LLVM's assembler does; the rv32 harness
+/// and the model's harness meet the same refusal.
+const NOT_BUILT: &[(&str, &str, &str)] = &[("I", "jalr-01", "illegal operands `la x0,")];
 
 fn arch_suite(name: &str, march: &str) {
     let Some(sources) = bench::sources() else {
