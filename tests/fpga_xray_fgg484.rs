@@ -701,6 +701,11 @@ fn the_whole_decoder_routes_with_no_region_named() {
 /// mechanisms have tests of their own, which do not depend on one:
 /// `place`'s `a_distributed_rams_constant_data_bit_keeps_its_wire` and
 /// `fpga_xray_lutram_vivado`'s `a_rams_constant_address_is_grounded_beside_it`.
+/// Since the same day it also asserts that the flip-flops whose data is a
+/// constant are tied on their bypass input rather than routed from that table
+/// (`xray::ffdata`), whose own tests are `place`'s
+/// `a_flip_flops_constant_data_keeps_its_bypass_input` and
+/// `a_tie_counts_on_no_way_through_a_table`, and `fpga_xray_ffdata`.
 #[test]
 #[ignore = "places and routes the N64 RDP: about four minutes and 1.8 GiB"]
 fn the_rdp_routes_at_seed_1_without_placing_again() {
@@ -731,6 +736,7 @@ fn the_rdp_routes_at_seed_1_without_placing_again() {
         " 0 bit(s) unexplained, 0 tile(s) with no segbits file",
         "the interconnect arcs those bits select are exactly the ones the router chose",
         "distributed RAM input(s) tied to zero over a ground fan",
+        "flip-flop data input(s) tied to zero on their lane's bypass input",
     ] {
         assert!(log.contains(said), "nothing said `{said}`");
     }
