@@ -1,0 +1,28 @@
+# riscv_clint: the core-local interruptor a RISC-V platform's device tree
+# calls `riscv,clint0` -- an ACLINT MSWI and MTIMER in the SiFive layout,
+# on a 64-bit request/ready slave port. README.md has the register map,
+# the bus and what was checked.
+name riscv_clint
+version 1.0.0
+license MIT
+description "RISC-V CLINT (ACLINT MSWI + MTIMER, SiFive layout): msip, mtimecmp and mtime on a 64-bit request/ready port, mtime counting a timebase enable"
+
+top riscv_clint
+
+source rtl/riscv_clint.v
+
+param HARTS int 1 1..4095
+
+port clk in
+port rst_n in
+port req in
+port we in
+port addr in 16
+port wdata in 64
+port be in 8
+port rdata out 64
+port ready out
+port tick in
+port msip out HARTS
+port mtip out HARTS
+port mtime_o out 64
