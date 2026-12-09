@@ -42,6 +42,7 @@ use std::sync::OnceLock;
 
 use reticle::ir::Design;
 use reticle::logic::Logic;
+use reticle::sim::compiled::{CompileOptions, CompiledSim};
 use reticle::sim::{NetHandle, SimOptions, Simulator};
 
 use n64::cpu::Bus;
@@ -1388,4 +1389,313 @@ fn the_ninth_bits_are_stored_for_the_ports_that_have_them() {
     assert_eq!(around[1..], want[..15]);
     assert_eq!(read(&mut b, 0, 0x4211, 3), [want[14], want[15], 0x3_FFFF]);
     b.check();
+}
+
+// ---------------------------------------------------------------------------
+// Save-state round-trip
+// ---------------------------------------------------------------------------
+
+/// `n64_rdram` alone with the save-state port built. Two ports; port 0
+/// reads the ninth bits, so a read on it is a ninth-region burst followed
+/// by the data burst, which fills the ninth-bit buffer richly.
+fn ss_design() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| {
+        n64_bench::elaborate_top(
+            &n64_bench::package("ip/memory/n64_rdram"),
+            "n64_rdram",
+            &[
+                ("SS_ENABLE", "1".to_owned()),
+                ("NPORTS", "2".to_owned()),
+                ("NINTH_RD", "1".to_owned()),
+                ("NINTH_WR", "0".to_owned()),
+                ("EXPANSION", "1".to_owned()),
+            ],
+        )
+    })
+}
+
+/// What the downstream `sdram_burst` client port is in the middle of.
+/// Nothing but reads here: a grant after a short wait, then words.
+#[derive(Clone, Copy)]
+enum M {
+    Idle,
+    Granting(u64),
+    Reading { left: u32, wait: u32 },
+}
+
+/// `n64_rdram` on the compiled simulator with a small, deterministic
+/// model of its one downstream SDRAM port, which the test can snapshot so
+/// a replay sees the same answers.
+struct Rd<'d> {
+    sim: CompiledSim<'d>,
+    m: M,
+    rng: u64,
+    /// A running read-data counter, so each word is its own value.
+    rdc: u64,
+    nets: RdNets,
+}
+
+struct RdNets {
+    m_cmd_valid: NetHandle,
+    m_cmd_len: NetHandle,
+    state: NetHandle,
+    ss_o: NetHandle,
+    ss_i: NetHandle,
+    ss_we: NetHandle,
+}
+
+impl<'d> Rd<'d> {
+    fn new(design: &'d Design) -> Rd<'d> {
+        let options = CompileOptions {
+            zero_init: true,
+            ..CompileOptions::default()
+        };
+        let sim = CompiledSim::new(design, options).unwrap_or_else(|problems| {
+            let why: Vec<String> = problems.iter().map(ToString::to_string).collect();
+            panic!("n64_rdram does not qualify:\n  {}", why.join("\n  "))
+        });
+        let net = |name: &str| {
+            let path = format!("{}.{name}", sim.top_name());
+            sim.net(&path).unwrap_or_else(|| panic!("no net `{path}`"))
+        };
+        let nets = RdNets {
+            m_cmd_valid: net("m_cmd_valid"),
+            m_cmd_len: net("m_cmd_len"),
+            state: net("state"),
+            ss_o: net("ss_o"),
+            ss_i: net("ss_i"),
+            ss_we: net("ss_we"),
+        };
+        let mut rd = Rd {
+            sim,
+            m: M::Idle,
+            rng: 0x1234_5678_9ABC_DEF1,
+            rdc: 0,
+            nets,
+        };
+        // Every top-level input to zero, then a read command on port 0
+        // held for the whole run: a read of eight words that also fetches
+        // the ninth bits. Reset is released after two edges.
+        let names: Vec<String> = rd
+            .sim
+            .nets()
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| name.matches('.').count() == 1)
+            .collect();
+        for name in names {
+            if let Some(h) = rd.sim.net(&name)
+                && rd.sim.is_settable(h)
+            {
+                let width = rd.sim.get(h).width();
+                rd.sim.set(h, Logic::zero(width));
+            }
+        }
+        rd.sim.step();
+        rd.sim.step();
+        rd.set("rst_n", 1, 1);
+        // Port 0: a read of eight words at word 0x100, with the ninth
+        // bits (cmd_nine bit 0). Held for the whole run, so when one read
+        // ends the arbiter grants it again.
+        rd.set("cmd_valid", 2, 0b01);
+        rd.set("cmd_we", 2, 0b00);
+        rd.set("cmd_addr", 44, 0x100);
+        rd.set("cmd_len", 8, 7);
+        rd.set("cmd_nine", 2, 0b01);
+        rd
+    }
+
+    fn set(&mut self, name: &str, width: u32, value: u64) {
+        let path = format!("{}.{name}", self.sim.top_name());
+        let net = self
+            .sim
+            .net(&path)
+            .unwrap_or_else(|| panic!("no net `{path}`"));
+        self.sim.set(net, Logic::from_u64(value, width));
+    }
+
+    fn u(&mut self, net: NetHandle) -> u64 {
+        self.sim.get(net).to_u64().expect("no x")
+    }
+
+    /// The model's side of one cycle, then the edge. The model reads the
+    /// DUT's `m_*` outputs this cycle and drives the answers it samples at
+    /// the edge.
+    fn clock(&mut self) {
+        let cmd_valid = self.u(self.nets.m_cmd_valid) == 1;
+        let mut d_cmd_ready = false;
+        let mut d_rd: Option<(u16, bool)> = None;
+        self.m = match self.m {
+            M::Idle => {
+                if cmd_valid {
+                    M::Granting(self.rng % 3)
+                } else {
+                    M::Idle
+                }
+            }
+            M::Granting(0) => {
+                d_cmd_ready = true;
+                let len = u32::try_from(self.u(self.nets.m_cmd_len)).expect("4 bits") + 1;
+                M::Reading { left: len, wait: 2 }
+            }
+            M::Granting(n) => M::Granting(n - 1),
+            M::Reading { left, wait } => {
+                if wait > 0 {
+                    M::Reading {
+                        left,
+                        wait: wait - 1,
+                    }
+                } else {
+                    let word = u16::try_from((self.rdc.wrapping_mul(0x1111) + 0x1234) & 0xFFFF)
+                        .expect("sixteen bits");
+                    self.rdc += 1;
+                    d_rd = Some((word, left == 1));
+                    self.rng ^= self.rng << 13;
+                    self.rng ^= self.rng >> 7;
+                    self.rng ^= self.rng << 17;
+                    if left == 1 {
+                        M::Idle
+                    } else {
+                        M::Reading {
+                            left: left - 1,
+                            wait: u32::try_from(self.rng % 2).expect("bit"),
+                        }
+                    }
+                }
+            }
+        };
+        self.set("m_cmd_ready", 1, u64::from(d_cmd_ready));
+        self.set("m_wr_ready", 1, 0);
+        let (valid, data, last) = match d_rd {
+            Some((w, l)) => (1, u64::from(w), u64::from(l)),
+            None => (0, 0, 0),
+        };
+        self.set("m_rd_valid", 1, valid);
+        self.set("m_rd_data", 16, data);
+        self.set("m_rd_last", 1, last);
+        self.sim.step();
+    }
+
+    fn state(&mut self) -> u64 {
+        self.sim.get(self.nets.state).to_u64().expect("no x")
+    }
+
+    fn ss_o(&mut self) -> Logic {
+        self.sim.get(self.nets.ss_o)
+    }
+}
+
+/// A read in flight — its ninth-bit buffer filled, the data words coming
+/// up — is saved off `ss_o`, the block free-run with the model answering
+/// for a run of clocks and its `ss_o` traced, then that state restored and
+/// the identical clocks replayed with the model put back to its save-point
+/// state. The two traces must match bit for bit.
+///
+/// Why it is sharp. The read moves the arbiter state, the beat counters
+/// and the ninth-bit read pointer every clock, and when it ends the held
+/// command is granted again, so the state at the end of the run differs
+/// from the save point in many fields. The restore is held to
+/// `ss_o == snapshot` right after it, which catches any flop left out of
+/// the two restore branches, and the replay trace catches a field whose
+/// continuation would diverge. There is no RAM in this block — the
+/// console's memory is the external SDRAM — so the whole state rides
+/// `ss_o`; the default build (SS_ENABLE 0) leaves the port dead, read by
+/// eye in the RTL.
+///
+/// What it does not catch: RAM inference on a part, this being pure
+/// simulation; and the RI registers, which this read leaves unmoved and
+/// so are carried and restored but not told from a drop here (the known
+/// limit of a trace-equality save-state test) — set to non-reset values
+/// at the save point so the restore is at least checked for correctness.
+#[test]
+fn a_saved_state_restores_and_the_block_retraces_itself() {
+    const SS_W: u32 = 2 + 186;
+    const TRACE: usize = 48;
+
+    let mut rd = Rd::new(ss_design());
+
+    // Rich RI state at the save point: non-reset mode, config and
+    // refresh, written through the register port before the read starts.
+    // `reg_addr` carries address bits [19:2], so register `num` (at
+    // [4:2]) is simply `num` in the net's low bits.
+    let reg_ready = {
+        let path = format!("{}.reg_ready", rd.sim.top_name());
+        rd.sim.net(&path).expect("reg_ready")
+    };
+    for (num, value) in [(0u64, 0xA), (1, 0x55), (4, 0x1234)] {
+        rd.set("cmd_valid", 2, 0); // no burst during the register writes
+        rd.set("reg_req", 1, 1);
+        rd.set("reg_we", 1, 1);
+        rd.set("reg_addr", 18, num);
+        rd.set("reg_wdata", 32, value);
+        let mut guard = 0;
+        loop {
+            if rd.u(reg_ready) == 1 {
+                rd.clock();
+                rd.set("reg_req", 1, 0);
+                break;
+            }
+            rd.clock();
+            guard += 1;
+            assert!(guard < 50, "the RI write was never answered");
+        }
+    }
+    // Resume the held read command.
+    rd.set("reg_req", 1, 0);
+    rd.set("reg_we", 1, 0);
+    rd.set("cmd_valid", 2, 0b01);
+
+    // Into the data phase of the read (S_RD = 4), by which point the
+    // ninth-bit buffer has been filled by the ninth-region burst.
+    let mut guard = 0;
+    while rd.state() != 4 {
+        rd.clock();
+        guard += 1;
+        assert!(guard < 500, "the read never reached its data phase");
+    }
+
+    let snapshot = rd.ss_o();
+    let reset = Rd::new(ss_design()).ss_o();
+    assert_ne!(
+        snapshot, reset,
+        "the setup left the block at reset; the round-trip would be vacuous"
+    );
+
+    // Snapshot the model, free-run tracing `ss_o`.
+    let saved_model = (rd.m, rd.rng, rd.rdc);
+    let mut ground = Vec::new();
+    for _ in 0..TRACE {
+        rd.clock();
+        ground.push(rd.ss_o());
+    }
+    assert_ne!(
+        rd.ss_o(),
+        snapshot,
+        "the read did not move the state; the trace would be vacuous"
+    );
+
+    // Restore: hold `ss_we`, drive `ss_i`, one edge loads the state. No
+    // RAM to stream.
+    rd.set("m_cmd_ready", 1, 0);
+    rd.set("m_rd_valid", 1, 0);
+    rd.sim.set(rd.nets.ss_we, Logic::from_u64(1, 1));
+    rd.sim.set(rd.nets.ss_i, snapshot.clone());
+    rd.sim.step();
+    rd.sim.set(rd.nets.ss_we, Logic::from_u64(0, 1));
+    (rd.m, rd.rng, rd.rdc) = saved_model;
+    assert_eq!(
+        rd.ss_o(),
+        snapshot,
+        "restore did not reproduce the saved state"
+    );
+
+    // Replay the identical clocks.
+    let mut replay = Vec::new();
+    for _ in 0..TRACE {
+        rd.clock();
+        replay.push(rd.ss_o());
+    }
+    assert_eq!(ground, replay, "the restored block did not retrace itself");
+    println!("saved {SS_W} scalar bits, traced {TRACE} clocks, restored and retraced them exactly");
 }

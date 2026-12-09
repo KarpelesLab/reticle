@@ -102,7 +102,8 @@ module n64_rdram #(
     parameter ADDR_BITS   = NPORTS * 22,
     parameter LEN_BITS    = NPORTS * 4,
     parameter DATA_BITS   = NPORTS * 18,
-    parameter BE_BITS     = NPORTS * 2
+    parameter BE_BITS     = NPORTS * 2,
+    parameter SS_ENABLE   = 0           // 1: wire up the save-state port
 ) (
     input  wire                 clk,
     input  wire                 rst_n,
@@ -149,9 +150,60 @@ module n64_rdram #(
 
     // A pulse from whoever decodes the processor's bus: an access to
     // 0080_0000-03EF_FFFF, which sets RI_ERROR's Over bit.
-    input  wire                 over_range
+    input  wire                 over_range,
+
+    // Save-state. `ss_o` is every functional flip-flop of this block —
+    // the arbiter's FSM state, granted port and one-hot grant, the
+    // command in flight (direction, address, length, beats left), the
+    // Ack pulse, the ninth-bit buffer of the transaction in flight
+    // (`c_nw`, `c_nr`, `n_hi`, `n_lo`, `n_en`, `n_wp`, `n_rp`), and the
+    // RI's register port (`ack`/`rdata`), its five registers and the two
+    // error bits — concatenated in the order documented at the `SS_*`
+    // localparams below, which the two restore branches repeat verbatim.
+    // There is no RAM here (the console's memory is the external SDRAM),
+    // so the whole state rides `ss_o`. To restore, drive `ss_i` with a
+    // value read from `ss_o` and hold `ss_we` high: while it is high the
+    // block is frozen and its ordinary updates are suppressed, so the
+    // state loads on the `ss_we` edge and stays at `ss_i`. Everything is
+    // parameter-gated: with `SS_ENABLE` zero `ss_we` does nothing, so a
+    // consumer that leaves it off pays nothing. Width is `NPORTS + 186`
+    // (the granted port is carried zero-extended to three bits).
+    output wire [NPORTS+185:0]  ss_o,
+    input  wire [NPORTS+185:0]  ss_i,
+    input  wire                 ss_we
 );
     localparam PW = (NPORTS <= 2) ? 1 : $clog2(NPORTS);
+
+    // Save-state layout, low field first. The variable-width fields (the
+    // one-hot `grant`, `NPORTS` wide, and the granted port `who`, carried
+    // in a fixed three-bit slot) are at the bottom; everything above is
+    // fixed. `SS_W` must equal the port width `NPORTS + 186`.
+    localparam SS_GRANT   = 0;                  // grant        (NPORTS)
+    localparam SS_WHO     = SS_GRANT + NPORTS;  // who, padded  (3)
+    localparam SS_STATE   = SS_WHO + 3;         // state        (4)
+    localparam SS_CWE     = SS_STATE + 4;       // c_we         (1)
+    localparam SS_CADDR   = SS_CWE + 1;         // c_addr       (22)
+    localparam SS_CLEN    = SS_CADDR + 22;      // c_len        (4)
+    localparam SS_LEFT    = SS_CLEN + 4;        // left         (4)
+    localparam SS_SETACK  = SS_LEFT + 4;        // set_ack      (1)
+    localparam SS_CNW     = SS_SETACK + 1;      // c_nw         (1)
+    localparam SS_CNR     = SS_CNW + 1;         // c_nr         (1)
+    localparam SS_NHI     = SS_CNR + 1;         // n_hi         (18)
+    localparam SS_NLO     = SS_NHI + 18;        // n_lo         (18)
+    localparam SS_NEN     = SS_NLO + 18;        // n_en         (18)
+    localparam SS_NWP     = SS_NEN + 18;        // n_wp         (5)
+    localparam SS_NRP     = SS_NWP + 5;         // n_rp         (5)
+    localparam SS_ACK     = SS_NRP + 5;         // ack          (1)
+    localparam SS_RDATA   = SS_ACK + 1;         // rdata        (32)
+    localparam SS_RIMODE  = SS_RDATA + 32;      // ri_mode      (4)
+    localparam SS_RICFG   = SS_RIMODE + 4;      // ri_config    (7)
+    localparam SS_RISEL   = SS_RICFG + 7;       // ri_select    (8)
+    localparam SS_RIREF   = SS_RISEL + 8;       // ri_refresh   (23)
+    localparam SS_RILAT   = SS_RIREF + 23;      // ri_latency   (4)
+    localparam SS_ERRACK  = SS_RILAT + 4;       // err_ack      (1)
+    localparam SS_ERROVER = SS_ERRACK + 1;      // err_over     (1)
+    localparam SS_W       = SS_ERROVER + 1;     // NPORTS + 186
+    wire ss_load = (SS_ENABLE != 0) & ss_we;
 
     localparam [3:0] S_IDLE  = 4'd0,   // nobody granted
                      S_GRANT = 4'd1,   // cmd_ready is up for one cycle
@@ -256,6 +308,36 @@ module n64_rdram #(
 
     reg     set_ack;
     integer k;
+
+    // Save-state output. The granted port is carried zero-extended to a
+    // fixed three-bit slot; the rest ride at their named offsets. The two
+    // restore branches below repeat these assignments verbatim.
+    wire [2:0] ss_who = who;
+    assign ss_o[SS_GRANT   +: NPORTS] = grant;
+    assign ss_o[SS_WHO     +: 3]      = ss_who;
+    assign ss_o[SS_STATE   +: 4]      = state;
+    assign ss_o[SS_CWE     +: 1]      = c_we;
+    assign ss_o[SS_CADDR   +: 22]     = c_addr;
+    assign ss_o[SS_CLEN    +: 4]      = c_len;
+    assign ss_o[SS_LEFT    +: 4]      = left;
+    assign ss_o[SS_SETACK  +: 1]      = set_ack;
+    assign ss_o[SS_CNW     +: 1]      = c_nw;
+    assign ss_o[SS_CNR     +: 1]      = c_nr;
+    assign ss_o[SS_NHI     +: 18]     = n_hi;
+    assign ss_o[SS_NLO     +: 18]     = n_lo;
+    assign ss_o[SS_NEN     +: 18]     = n_en;
+    assign ss_o[SS_NWP     +: 5]      = n_wp;
+    assign ss_o[SS_NRP     +: 5]      = n_rp;
+    assign ss_o[SS_ACK     +: 1]      = ack;
+    assign ss_o[SS_RDATA   +: 32]     = rdata;
+    assign ss_o[SS_RIMODE  +: 4]      = ri_mode;
+    assign ss_o[SS_RICFG   +: 7]      = ri_config;
+    assign ss_o[SS_RISEL   +: 8]      = ri_select;
+    assign ss_o[SS_RIREF   +: 23]     = ri_refresh;
+    assign ss_o[SS_RILAT   +: 4]      = ri_latency;
+    assign ss_o[SS_ERRACK  +: 1]      = err_ack;
+    assign ss_o[SS_ERROVER +: 1]      = err_over;
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             c_nw    <= 1'b0;
@@ -273,6 +355,24 @@ module n64_rdram #(
             c_len   <= 4'd0;
             left    <= 4'd0;
             set_ack <= 1'b0;
+        end else if (ss_load) begin
+            // A restore loads this block's flops from `ss_i`, in the
+            // `ss_o` order.
+            grant   <= ss_i[SS_GRANT  +: NPORTS];
+            who     <= ss_i[SS_WHO    +: PW];
+            state   <= ss_i[SS_STATE  +: 4];
+            c_we    <= ss_i[SS_CWE    +: 1];
+            c_addr  <= ss_i[SS_CADDR  +: 22];
+            c_len   <= ss_i[SS_CLEN   +: 4];
+            left    <= ss_i[SS_LEFT   +: 4];
+            set_ack <= ss_i[SS_SETACK +: 1];
+            c_nw    <= ss_i[SS_CNW    +: 1];
+            c_nr    <= ss_i[SS_CNR    +: 1];
+            n_hi    <= ss_i[SS_NHI    +: 18];
+            n_lo    <= ss_i[SS_NLO    +: 18];
+            n_en    <= ss_i[SS_NEN    +: 18];
+            n_wp    <= ss_i[SS_NWP    +: 5];
+            n_rp    <= ss_i[SS_NRP    +: 5];
         end else begin
             set_ack <= 1'b0;
             case (state)
@@ -413,6 +513,17 @@ module n64_rdram #(
             ri_latency <= 4'hF;
             err_ack    <= 1'b0;
             err_over   <= 1'b0;
+        end else if (ss_load) begin
+            // A restore loads the RI block's flops from `ss_i`.
+            ack        <= ss_i[SS_ACK     +: 1];
+            rdata      <= ss_i[SS_RDATA   +: 32];
+            ri_mode    <= ss_i[SS_RIMODE  +: 4];
+            ri_config  <= ss_i[SS_RICFG   +: 7];
+            ri_select  <= ss_i[SS_RISEL   +: 8];
+            ri_refresh <= ss_i[SS_RIREF   +: 23];
+            ri_latency <= ss_i[SS_RILAT   +: 4];
+            err_ack    <= ss_i[SS_ERRACK  +: 1];
+            err_over   <= ss_i[SS_ERROVER +: 1];
         end else begin
             ack <= go;
             if (set_ack)
