@@ -39,7 +39,9 @@
 //   ("RDRAM register mode") are held and read back and change nothing:
 //   both act on the path between the processor and RDRAM, and that
 //   path here knows neither.
-module n64_mi (
+module n64_mi #(
+    parameter SS_ENABLE = 0             // 1: wire up the save-state port
+) (
     input  wire        clk,
     input  wire        rst_n,
 
@@ -61,8 +63,35 @@ module n64_mi (
     // write has used it up.
     output wire        rep,
     output wire [6:0]  rep_count,
-    input  wire        rep_used
+    input  wire        rep_used,
+
+    // Save-state. `ss_o` is every functional flip-flop of this block —
+    // the mode register's flags and count, the mask, the RDP-clear pulse,
+    // and the register port's `ack`/`rdata` latches — concatenated in the
+    // order documented at the `SS_*` localparams below. To restore, drive
+    // `ss_i` with a value read from `ss_o` and hold `ss_we` high: while it
+    // is high the block is frozen and its ordinary updates are suppressed,
+    // so the state loads on the `ss_we` edge and stays at `ss_i`. There is
+    // no RAM here, so the whole state rides `ss_o`. Everything is
+    // parameter-gated: with `SS_ENABLE` zero `ss_we` does nothing, so a
+    // consumer that leaves it off pays nothing.
+    output wire [49:0] ss_o,
+    input  wire [49:0] ss_i,
+    input  wire        ss_we
 );
+    // Save-state layout: the `ss_o` concatenation, low bits first, matches
+    // the restore branch in the main block below.
+    localparam SS_ACK    = 0;                   // ack            (1)
+    localparam SS_RDATA  = SS_ACK + 1;          // rdata          (32)
+    localparam SS_RCNT   = SS_RDATA + 32;       // repeat_count   (7)
+    localparam SS_RMODE  = SS_RCNT + 7;         // repeat_mode    (1)
+    localparam SS_EBUS   = SS_RMODE + 1;        // ebus_mode      (1)
+    localparam SS_UPPER  = SS_EBUS + 1;         // upper_mode     (1)
+    localparam SS_MASK   = SS_UPPER + 1;        // mask           (6)
+    localparam SS_DPC    = SS_MASK + 6;         // dp_clear_q     (1)
+    localparam SS_W      = SS_DPC + 1;          // 50
+    wire ss_load = (SS_ENABLE != 0) & ss_we;
+
     localparam [31:0] VERSION = 32'h0202_0102;
 
     reg        ack;
@@ -84,6 +113,17 @@ module n64_mi (
     assign rep       = repeat_mode;
     assign rep_count = repeat_count;
 
+    // The whole state on `ss_o`, in the order the restore branch below
+    // repeats.
+    assign ss_o[SS_ACK   +: 1]  = ack;
+    assign ss_o[SS_RDATA +: 32] = rdata;
+    assign ss_o[SS_RCNT  +: 7]  = repeat_count;
+    assign ss_o[SS_RMODE +: 1]  = repeat_mode;
+    assign ss_o[SS_EBUS  +: 1]  = ebus_mode;
+    assign ss_o[SS_UPPER +: 1]  = upper_mode;
+    assign ss_o[SS_MASK  +: 6]  = mask;
+    assign ss_o[SS_DPC   +: 1]  = dp_clear_q;
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             ack          <= 1'b0;
@@ -94,6 +134,16 @@ module n64_mi (
             upper_mode   <= 1'b0;
             mask         <= 6'd0;
             dp_clear_q   <= 1'b0;
+        end else if (ss_load) begin
+            // A restore loads every flop from `ss_i`, in the `ss_o` order.
+            ack          <= ss_i[SS_ACK   +: 1];
+            rdata        <= ss_i[SS_RDATA +: 32];
+            repeat_count <= ss_i[SS_RCNT  +: 7];
+            repeat_mode  <= ss_i[SS_RMODE +: 1];
+            ebus_mode    <= ss_i[SS_EBUS  +: 1];
+            upper_mode   <= ss_i[SS_UPPER +: 1];
+            mask         <= ss_i[SS_MASK  +: 6];
+            dp_clear_q   <= ss_i[SS_DPC   +: 1];
         end else begin
             ack        <= go;
             dp_clear_q <= 1'b0;

@@ -40,6 +40,20 @@ fn design() -> &'static Design {
     })
 }
 
+/// The same block with the save-state port built (`SS_ENABLE` on). In
+/// simulation the parameter costs nothing; the functional tests above
+/// elaborate it off, so both shapes are exercised.
+fn ss_design() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| {
+        n64_bench::elaborate_top(
+            &n64_bench::package("ip/bus/n64_mi"),
+            "n64_mi",
+            &[("SS_ENABLE", "1".to_owned())],
+        )
+    })
+}
+
 struct Mi<'d> {
     sim: CompiledSim<'d>,
     reg_req: NetHandle,
@@ -64,12 +78,16 @@ const INTERRUPT: u32 = 0x08;
 const MASK: u32 = 0x0C;
 
 impl<'d> Mi<'d> {
-    fn new() -> Mi<'d> {
+    fn new() -> Mi<'static> {
+        Mi::new_on(design())
+    }
+
+    fn new_on(design: &'d Design) -> Mi<'d> {
         let options = CompileOptions {
             zero_init: true,
             ..CompileOptions::default()
         };
-        let sim = CompiledSim::new(design(), options).unwrap_or_else(|problems| {
+        let sim = CompiledSim::new(design, options).unwrap_or_else(|problems| {
             let why: Vec<String> = problems.iter().map(ToString::to_string).collect();
             panic!("n64_mi does not qualify:\n  {}", why.join("\n  "))
         });
@@ -113,6 +131,13 @@ impl<'d> Mi<'d> {
 
     fn get(&mut self, net: NetHandle) -> u64 {
         self.sim.get(net).to_u64().expect("no x")
+    }
+
+    fn net_named(&self, name: &str) -> NetHandle {
+        let path = format!("{}.{name}", self.sim.top_name());
+        self.sim
+            .net(&path)
+            .unwrap_or_else(|| panic!("no net `{path}`"))
     }
 
     fn clock(&mut self) {
@@ -295,4 +320,115 @@ fn repeat_mode_is_armed_here_and_used_up_from_outside() {
     // And software's own clear bit still disarms it.
     mi.access(true, MODE, 0x80 | 0x7F);
     assert_eq!(mi.get(mi.rep), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Save-state round-trip
+// ---------------------------------------------------------------------------
+
+/// A fixed, deterministic stimulus for the traced run, applied the same
+/// way to the free-run and to the replay so the two must agree. It churns
+/// every saved flop: the mode flags and count, the mask, the latched read
+/// data, the register-port `ack`, and the one-cycle RDP-clear pulse.
+/// Returns (reg_req, reg_we, addr word, wdata, irq_in, rep_used).
+fn stimulus(cycle: usize) -> (u64, u64, u64, u32, u64, u64) {
+    match cycle % 8 {
+        0 => (1, 1, u64::from(MODE >> 2), 0x0100 | 0x2A, 0b01_0101, 0), // arm repeat, count
+        1 => (0, 0, 0, 0, 0b01_0101, 0),
+        2 => (1, 1, u64::from(MASK >> 2), 0x0555, 0, 0), // clear the masks
+        3 => (0, 0, 0, 0, 0, 1),                         // a rep_used pulse disarms
+        4 => (1, 0, u64::from(INTERRUPT >> 2), 0, 0b11_0011, 0), // read: rdata <- flags
+        5 => (0, 0, 0, 0, 0b11_0011, 0),
+        6 => (1, 1, u64::from(MODE >> 2), 0x0800 | 0x0100 | 0x55, 0, 0), // DP pulse + arm
+        _ => (0, 0, 0, 0, 0, 0),
+    }
+}
+
+/// A rich mid-flight state saved off `ss_o`, the block driven by a fixed
+/// stimulus for a run of clocks with its `ss_o` traced, then that state
+/// restored and the identical clocks replayed: the two traces must match
+/// bit for bit, and the restore must reproduce the saved state exactly.
+///
+/// Why it is sharp. The stimulus moves every saved flop during the trace,
+/// so the state at the end of the free-run differs from the save point in
+/// each field. The restore is then held to `ss_o == snapshot` right after
+/// it, which catches any flop left out of the restore branch (its value
+/// would still be the post-run one), and the replay trace catches a flop
+/// whose continuation would diverge. There is no RAM in this block, so the
+/// whole state rides `ss_o`; the default build (SS_ENABLE 0) leaves the
+/// port dead, read by eye in the RTL.
+///
+/// What it does not catch: RAM inference on a part, this being pure
+/// simulation; and anything the stimulus does not move — here nothing,
+/// since every saved flop is churned.
+#[test]
+fn a_saved_state_restores_and_the_block_retraces_itself() {
+    const SS_W: u32 = 50;
+    const TRACE: usize = 24;
+
+    let mut mi = Mi::new_on(ss_design());
+    let ss_o = mi.net_named("ss_o");
+    let ss_i = mi.net_named("ss_i");
+    let ss_we = mi.net_named("ss_we");
+    mi.set(ss_we, 1, 0);
+    mi.set(ss_i, SS_W, 0);
+
+    // Into a rich mid-flight state: repeat armed with a count, EBus set,
+    // every mask set, and a read's data latched.
+    mi.write(MODE, 0x0100 | 0x0400 | 0x2A);
+    mi.write(MASK, 0x0AAA);
+    mi.set(mi.irq_in, 6, 0b10_1010);
+    mi.read(INTERRUPT);
+
+    let snapshot = mi.sim.get(ss_o);
+    let reset = Mi::new_on(ss_design()).sim.get(ss_o);
+    assert_ne!(
+        snapshot, reset,
+        "the setup left the block at reset; the round-trip would be vacuous"
+    );
+
+    // Free-run under the stimulus, tracing `ss_o` after every edge.
+    let drive = |mi: &mut Mi, cycle: usize| {
+        let (req, we, addr, wdata, irq, rep_used) = stimulus(cycle);
+        mi.set(mi.reg_req, 1, req);
+        mi.set(mi.reg_we, 1, we);
+        mi.set(mi.reg_addr, 18, addr);
+        mi.set(mi.reg_wdata, 32, u64::from(wdata));
+        mi.set(mi.irq_in, 6, irq);
+        mi.set(mi.rep_used, 1, rep_used);
+    };
+    let mut ground = Vec::new();
+    for cycle in 0..TRACE {
+        drive(&mut mi, cycle);
+        mi.clock();
+        ground.push(mi.sim.get(ss_o));
+    }
+    assert_ne!(
+        mi.sim.get(ss_o),
+        snapshot,
+        "the stimulus did not move the state; the trace would be vacuous"
+    );
+
+    // Restore: hold `ss_we`, drive `ss_i` with the snapshot, one edge loads
+    // it. There is no RAM to stream.
+    mi.set(mi.reg_req, 1, 0);
+    mi.set(ss_we, 1, 1);
+    mi.sim.set(ss_i, snapshot.clone());
+    mi.sim.step();
+    mi.set(ss_we, 1, 0);
+    assert_eq!(
+        mi.sim.get(ss_o),
+        snapshot,
+        "restore did not reproduce the saved state"
+    );
+
+    // Replay the identical clocks.
+    let mut replay = Vec::new();
+    for cycle in 0..TRACE {
+        drive(&mut mi, cycle);
+        mi.clock();
+        replay.push(mi.sim.get(ss_o));
+    }
+    assert_eq!(ground, replay, "the restored block did not retrace itself");
+    println!("saved {SS_W} scalar bits, traced {TRACE} clocks, restored and retraced them exactly");
 }
