@@ -149,7 +149,7 @@ writes `reticle init: hello` to it and then sleeps in `ppoll` forever.
 
 Measured on 2026-12-09 and 2026-12-10, on the compiled simulator,
 release build (`cargo test --release`), one thread, on a shared 64-core
-machine whose load average was between 17 and 50 during the runs. Every
+machine whose load average was between 17 and 60 during the runs. Every
 line of console text below was decoded from the `uart_tx` pin.
 
 ### OpenSBI: boots, prints its banner, runs its payload in S mode
@@ -190,7 +190,9 @@ character of `Test payload running` (0.856 instructions a clock), in
 commit this branch was rebased onto, the same run was 5 323 679 clocks,
 the same instruction count, at 10 800 clocks a second under a heavier
 load; a debug build ran the first two million clocks at 8 700 a
-second.) The test then stops; after it, the payload asks the SBI to
+second. All of these are from before the engine fix described under
+Linux below, after which the early Linux boot ran at 16 600 clocks a
+second against 13 000 to 15 000; this run was not repeated after it.) The test then stops; after it, the payload asks the SBI to
 shut down, which this platform cannot do (it has no reset device), and
 OpenSBI says `sbi_ecall_shutdown failed to execute.`, which is right.
 
@@ -199,13 +201,14 @@ probed every CSR it wanted with a trap handler, and emulates the
 misaligned loads and stores the core traps on (`MEDELEG` leaves causes 4
 and 6 in M).
 
-### Linux: through earlycon and onto the 16550, not yet to init
+### Linux: boots to `/init`
 
-`linux_boots_as_far_as_it_gets`, OpenSBI with the kernel as its payload,
-capped at 40 million clocks. The kernel's early console (SBI) prints from
-its first line, the kernel sets up Sv39, its memory, the PLIC and the
-timer, and the 8250 driver binds the 16550 through the device tree and
-takes the console over:
+`linux_boots_to_init`, OpenSBI with the kernel as its payload. The
+kernel's early console (SBI) prints from its first line, the kernel sets
+up Sv39, its memory, the PLIC and the timer, the 8250 driver binds the
+16550 through the device tree and takes the console over, the initcalls
+finish, the kernel frees its init memory and starts the initramfs's
+`/init`, which prints its line:
 
 ```text
 Linux version 7.3.8 (...) (clang version 22.1.8, LLD 20.1.8) #1 PREEMPT ...
@@ -227,64 +230,108 @@ Serial: 8250/16550 driver, 1 ports, IRQ sharing disabled
 10000000.serial: ttyS0 MMIO:0x0000000010000000 (irq = 1, base_baud = 115200) is a 16550A
 printk: console [ttyS0] enabled
 printk: legacy bootconsole [sbi0] disabled
+clk: Disabling unused clocks
+Freeing unused kernel image (initmem) memory: 228K
+Kernel memory protection not selected by kernel config.
+Run /init as init process
+reticle init: hello
 ```
 
-That is about **16 million clocks and 13 million instructions** from
-reset (progress is sampled every two million clocks; the 16-million
-sample is 12 947 692 instructions, the 18-million one 14 458 360). The lines `console [ttyS0] enabled`
-and `bootconsole [sbi0] disabled` come out twice, once through each
-console, which is what Linux does when both are on one wire.
+**23 028 833 clocks and 18 296 926 instructions** from reset to the last
+character of `reticle init: hello` (0.795 instructions a clock), in
+1 697 s of simulation (28 minutes): **13 600 clocks a second** over the
+whole boot. Peak resident memory of the test process was **40 MB**
+(`VmHWM`, read from `/proc/self/status` at each sample). Measured on 2026-12-10, release
+build, at a load average of 25 to 45. No framing error on the line.
+A second run, of the test as committed, gave exactly the same clock and
+instruction counts in 2 018 s at a load average of 45 to 50.
+The lines `console [ttyS0] enabled` and `bootconsole [sbi0] disabled`
+come out twice, once through each console, which is what Linux does when
+both are on one wire.
 
-**Then it stops being measurable, and why is not known.** Up to 14
-million clocks the simulation ran at 13 000 to 15 000 clocks a second;
-from 14 to 16 million it ran at 5 200, and from 16 to 18 million at
-**2 000** (995 s for two million clocks). The kernel was still working:
-it retired 1.51 million instructions in those two million clocks (0.75
-a clock, against 0.86 earlier), and the 18-million sample's pc is in
-`internal_create_group`, sysfs work of the initcalls. Nothing is
-printed in that stretch, which is expected — the next lines are
-`Freeing unused kernel image` and `Run /init as init process`. The run
-was stopped there, at 18 million clocks, by hand. The run on the core
-before the rebase slowed down at the same point the same way.
+Along the way (the test prints a sample every two million clocks):
+the console handover is at about 16 million clocks (the 16-million
+sample is 12 947 692 instructions), `Freeing unused kernel image` and
+`Run /init` come at about 23 million. The run before the fix below, on
+the same images, reached the 16-million sample with the same 12 947 692
+instructions: the fix changed how fast the clocks went, not what
+happened in them.
 
-So the kernel is not stuck; **the simulator is**. Its clocks a second
-fell by a factor of seven on the same design, while the harness does
-the same work every clock whatever the program does. That points at the
-compiled engine — its activity skipping winning less, or some state that
-grows — and not at Linux or the SoC. Not established, because the
-profiler that would say it was not available on this machine (`perf`
-is not installed and `ptrace` is restricted to parents). It is the next
-thing to find.
+### The slowdown at the console handover, and its cause
 
-### Speed, and what a full boot would take
+**What was seen.** Up to 14 million clocks the simulation ran at 13 000
+to 15 000 clocks a second; from 14 to 16 million it ran at 5 200, and
+from 16 to 18 million at **2 000** (995 s for two million clocks), while
+the kernel was still retiring 0.75 instructions a clock. That run was
+stopped by hand at 18 million clocks.
 
-**Estimates, not measurements.** At the 13 700 clocks a second measured
-for OpenSBI, a second of the SoC at a nominal 10 MHz is twelve minutes
-of simulation. OpenSBI to its payload is 5.3 million clocks. Linux
-reached its console handover at 16 million. What remains to `/init` —
-the initcalls of a kernel this small, unpacking a three-entry initramfs,
-freeing init memory, starting init — is guessed at **5 to 25 million
-more clocks**, a guess and not a count (it includes any wait the kernel
-makes in jiffies, each 100 000 clocks here). At 13 700 clocks a second
-that would be **6 to 30 more minutes**, so **a whole boot to `/init` of
-roughly 25 to 45 minutes** if the simulator kept its early speed — which,
-after the handover, it did not: at the 2 000 clocks a second it fell to,
-the same remainder is 40 minutes to three and a half hours.
+**What this file said then, and why it was wrong.** It said the cause
+pointed at the compiled engine, "its activity skipping winning less, or
+some state that grows". It was the engine, but neither of those: nothing
+grew (resident memory stayed between 37 and 41 MB from start to `/init`),
+and the skipping was not the problem either. The number of groups of
+operations run a clock did go up at the handover, from 120 to 190, but
+that is a factor of 1.6 and the rate fell by a factor of five.
 
-What would make it comfortable, in the order they would matter:
+**How it was found** (checked). The engine was given per-group run counts
+and timings for one run (a temporary change, not committed), printed
+every million clocks. Before the handover the time was spread over the
+core's own logic. From 15 to 16 million clocks, dozens of groups
+that had barely run before were running 260 000 times a million clocks
+at 4.4 µs each, every one of them 24 single-bit `Extract`s and 24
+`Insert`s: `riscv_plic`'s read multiplexer, which builds each bit of the
+read data as the OR of a 95-bit column picked bit by bit out of its
+6 080-bit `part` bus (`64 * NPART`, with `NPART` = 95 contributors).
 
-1. **Find the slowdown** above. It is the difference between a boot in
-   under an hour and no boot at all.
-2. **A faster engine.** The compiled engine interprets a list of
+**The cause.** The compiled engine's extract copied its whole source
+into scratch, and the word kernel under it then copied it twice more,
+through two fresh allocations, and shifted all of it, to return one
+bit: about 300 words moved per bit, 6 080 bits. That cost was there from
+reset, but the groups reading `part` were skipped while it did not
+change, and it does not change while every PLIC priority and pending
+bit is zero, whatever the address. Once one is not — the kernel's PLIC
+driver sets priorities and the 8250 driver enables the UART's
+interrupt — `part` changes with the data address the core puts on the
+bus, every clock. (That last step is read from the RTL and agrees with
+the profile; which bit went non-zero first was not traced.)
+
+**The fix** (`src/sim/compiled/words.rs` and `engine.rs`): an extract
+reads only the source words its result comes from, straight from the
+register file, and an insert writes a word at a time rather than a bit.
+`wide_selects_cost_what_they_select` in `src/sim/compiled/tests.rs`
+pins it by comparing two runs in one process, the same 64 one-bit
+selects out of a 128-bit and a 6 144-bit bus: 8.8 times as long for the
+wide one before, 1.4 times after. From 14 to 16 million clocks the boot
+then ran at **13 100 clocks a second** (5 200 before), from 16 to 18
+million at **11 000** (2 000 before), and the early boot went from about
+13 700 to 16 600 clocks a second, since the core's own logic extracts
+from values wider than a word too.
+
+What is still slower after the handover: 10 500 to 11 000 clocks a
+second against 16 600 before it, with 197 groups run a clock against
+120. That is the PLIC and the 8250 doing real work every clock now, not
+established further than that.
+
+### Speed
+
+At 13 600 clocks a second over the whole boot, a second of the SoC at a
+nominal 10 MHz is twelve minutes of simulation, and the boot to `/init`
+is 28 minutes. What would make it faster, in the order they would
+probably matter (none of them tried or measured):
+
+1. **A faster engine.** The compiled engine interprets a list of
    operations; generated native code, or the engine's settle run once
    a clock rather than twice (the harness reads the RAM requests and
    then writes the answers, which makes the engine settle the design
-   twice), might each be worth a factor; neither was tried or measured.
+   twice), might each be worth a factor.
+2. **Cheaper wide buses.** An insert still copies its whole base, which
+   single assignment requires: the PLIC's `part` bus is built by about
+   a hundred inserts into a 95-word value whenever it changes (read
+   from the RTL and the profile's group shapes, not counted).
 3. **Fewer clocks a character.** Each console character costs 160
    clocks at a divisor of 1 because the drivers wait for it to leave;
    OpenSBI and Linux together printed about 6 000 characters up to the
    handover, a million clocks.
-   Small next to the rest.
 
 ## Testing
 
@@ -298,7 +345,7 @@ cargo test --features ip,verilog,sim --test rv64_soc
 | `bootrom_hex_is_the_stub_and_the_device_tree` | clang, `ld.lld`, `llvm-objcopy`, `dtc` | `sw/bootrom.hex` is what the sources build to, with no warning from `dtc` |
 | `the_boot_rom_hands_over_and_every_interrupt_line_is_wired` | — | a program assembled in the test, run from RAM after the ROM's stub: `a0` = 0 and `a1` = `0x1018`; the tree's magic read through the ROM's data port; `mip` exactly MSIP after `msip` = 1, exactly MTIP after `mtimecmp` = 0; `mtime` counting; MEIP and SEIP together after the UART's transmit interrupt is enabled through the PLIC for both contexts; a claim through context 0 returning 10; and an `R` decoded off `uart_tx` |
 | `opensbi_prints_its_banner` (`#[ignore]`: minutes) | `tools/rv64_soc_build.sh opensbi` | above |
-| `linux_boots_as_far_as_it_gets` (`#[ignore]`: up to an hour) | `tools/rv64_soc_build.sh` | above; set `RETICLE_RV64_SOC_CYCLES` for the cap and `RETICLE_RV64_SOC_ECHO=1` to watch the console as it comes |
+| `linux_boots_to_init` (`#[ignore]`: half an hour) | `tools/rv64_soc_build.sh` | above: `/init`'s line right after the kernel's `Run /init as init process`, no framing error; set `RETICLE_RV64_SOC_CYCLES` for the cap (default 40 million), `RETICLE_RV64_SOC_EVERY` for the sampling interval and `RETICLE_RV64_SOC_ECHO=1` to watch the console as it comes |
 
 Every byte of console output in these tests is decoded **from the
 `uart_tx` pin**, a clock at a time at sixteen clocks a bit, with the

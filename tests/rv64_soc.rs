@@ -8,7 +8,7 @@
 //! | `bootrom_hex_is_the_stub_and_the_device_tree` | `sw/bootrom.hex` is `sw/bootrom.S` assembled with `sw/rv64_soc.dts` compiled into it | clang with the RISC-V back end, `ld.lld`, `llvm-objcopy`, `dtc` |
 //! | `the_boot_rom_hands_over_and_every_interrupt_line_is_wired` | out of reset the ROM's stub reaches RAM with a0 = 0 and a1 = the device tree, which the data port can read; `msip`, `mtip`, both PLIC contexts and the UART's PLIC source each reach `mip`; a claim through context 0 returns the UART's source; a byte written to THR comes out of `uart_tx` | nothing |
 //! | `opensbi_prints_its_banner` (ignored) | OpenSBI's generic platform, `FW_PAYLOAD` with its own test payload, boots on the SoC, prints its banner out of the 16550 and runs the payload in S mode, whose SBI console call prints too | `tools/rv64_soc_build.sh opensbi` |
-//! | `linux_boots_as_far_as_it_gets` (ignored) | runs OpenSBI with a Linux payload for a capped number of clocks and prints what came out | `tools/rv64_soc_build.sh` |
+//! | `linux_boots_to_init` (ignored) | OpenSBI hands over to Linux, which boots to the initramfs's `/init`, whose line comes out of the 16550 | `tools/rv64_soc_build.sh` |
 //!
 //! Every serial byte here is decoded **from the `uart_tx` pin**, a clock
 //! at a time, at sixteen clocks a bit: the divisor of 1 that the device
@@ -24,7 +24,7 @@
 //!
 //! What none of this shows: that the SoC runs on a part (no FPGA build of
 //! it has been made with main memory behind it), anything about Linux past
-//! where the capped run stops, or that the device tree is right for
+//! `/init`'s first line, or that the device tree is right for
 //! anything but the two programs that read it here.
 
 #![cfg(all(feature = "ip", feature = "verilog", feature = "sim"))]
@@ -776,6 +776,19 @@ fn image(name: &str, how: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// This process's resident and peak memory, from `/proc/self/status`
+/// where there is one.
+fn memory_use() -> String {
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .map_or("?".to_owned(), |v| v.trim().to_owned())
+    };
+    format!("VmRSS {}, VmHWM {}", field("VmRSS:"), field("VmHWM:"))
+}
+
 /// A clock limit from the environment, or the default.
 fn limit(var: &str, default: u64) -> u64 {
     std::env::var(var)
@@ -819,13 +832,16 @@ fn opensbi_prints_its_banner() {
     assert_eq!(soc.rx.framing_errors, 0);
 }
 
-/// OpenSBI with a Linux payload, for as many clocks as
-/// `RETICLE_RV64_SOC_CYCLES` allows (default 200 million). It asserts
-/// only that OpenSBI handed over: how far Linux gets is printed, with the
-/// rate, and is what `examples/rv64_soc/README.md` records.
+/// OpenSBI with a Linux payload, booted until the initramfs's `/init`
+/// prints its line: 23.0 million clocks, which was 28 minutes of a
+/// release build here. `RETICLE_RV64_SOC_CYCLES` caps it (default 40
+/// million); every `RETICLE_RV64_SOC_EVERY` clocks (default two million)
+/// it prints the pc, the rate, how many of the engine's groups ran and
+/// were skipped a clock, and the process's memory, which is how the
+/// simulator's slowdown at the console handover was found.
 #[test]
-#[ignore = "runs for up to an hour: a capped Linux boot"]
-fn linux_boots_as_far_as_it_gets() {
+#[ignore = "runs for about half an hour: Linux to /init"]
+fn linux_boots_to_init() {
     let Some(dir) = example() else { return };
     let Some(firmware) = image("opensbi_linux.bin", "tools/rv64_soc_build.sh") else {
         return;
@@ -833,10 +849,12 @@ fn linux_boots_as_far_as_it_gets() {
     let design = soc_design(&dir);
     let mut soc = Soc::new(&design, &dir);
     soc.load(0, &firmware);
-    let cap = limit("RETICLE_RV64_SOC_CYCLES", 200_000_000);
+    let cap = limit("RETICLE_RV64_SOC_CYCLES", 40_000_000);
     let start = Instant::now();
-    let mut next = 2_000_000;
+    let every = limit("RETICLE_RV64_SOC_EVERY", 2_000_000).max(1);
+    let mut next = every;
     let mut found = false;
+    let mut last = (soc.cycles, soc.sim.activity(), Instant::now());
     while soc.cycles < cap {
         if soc.run_until("reticle init: hello", next.min(cap) - soc.cycles) {
             found = true;
@@ -844,14 +862,31 @@ fn linux_boots_as_far_as_it_gets() {
         }
         let pc = soc.pc();
         let rate = soc.rate(start);
-        println!("[pc {pc:#x}] {rate}");
-        next += 2_000_000;
+        let (ran, skipped) = soc.sim.activity();
+        let clocks = (soc.cycles - last.0).max(1) as f64;
+        println!(
+            "[pc {pc:#x}] {rate}; this stretch {:.0} clocks/s, groups run {:.1} and skipped \
+             {:.1} a clock; {}",
+            clocks / last.2.elapsed().as_secs_f64().max(1e-9),
+            (ran - last.1.0) as f64 / clocks,
+            (skipped - last.1.1) as f64 / clocks,
+            memory_use()
+        );
+        last = (soc.cycles, (ran, skipped), Instant::now());
+        next += every;
     }
     let text = soc.console_text();
     println!("{text}");
-    println!("{}", soc.rate(start));
+    println!("{}; {}", soc.rate(start), memory_use());
     assert!(text.contains("OpenSBI v1.9"), "no banner:\n{text}");
-    if found {
-        println!("init ran after {} clocks", soc.cycles);
-    }
+    assert!(
+        found,
+        "/init printed nothing within {cap} clocks; pc {:#x}",
+        soc.pc()
+    );
+    assert!(
+        text.contains("Run /init as init process\r\nreticle init: hello"),
+        "init's line is not where the kernel started it:\n{text}"
+    );
+    assert_eq!(soc.rx.framing_errors, 0);
 }
