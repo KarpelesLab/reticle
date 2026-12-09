@@ -20,6 +20,7 @@ source rtl/rv32i_serial.v
 param RESET_VECTOR bits 32'h00000000
 param CHUNK int 4 1..8
 param CSR int 1 0..1
+param ILLEGAL int 1 0..1
 param RVFI int 0 0..1
 
 port clk in

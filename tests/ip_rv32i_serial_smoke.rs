@@ -17,6 +17,7 @@
 //! | `branches_jumps_and_links` | the six branches taken and not, JAL and JALR links and targets, JALR clearing bit 0, AUIPC, LUI |
 //! | `a_recursive_function_on_the_stack` | Fibonacci of 12 by the definition, every frame on a stack |
 //! | `traps_csrs_and_interrupts` | ECALL, EBREAK, an illegal word, misaligned loads, stores, JAL, JALR and a taken branch, each with the `mcause`, `mepc` and `mtval` the privileged manual and `tools/rv32imac_model.py` give; the CSRs read and written; an unknown CSR and a write to a read-only one; the three interrupts with their causes and priority; WFI woken by a line; a `dbg_trap` pulse for each trap, with `dbg_pc` its `mepc` |
+//! | `without_the_illegal_check_the_other_traps_remain` | with ILLEGAL = 0, ECALL and a misaligned load still trap; an undefined word and an unknown CSR do not, and the CSR reads as zero |
 //! | `without_csrs_the_system_opcode_does_nothing` | with CSR = 0, ECALL, EBREAK, MRET and CSR instructions retire as no-ops and the rest of a program runs |
 //! | `cycles_per_instruction_class` | the clocks each class of instruction takes, counted between retirements, equal the formula the README gives, at every width |
 //! | `the_bus_contract_holds` | every run above checks it: a request is never withdrawn, never changes while it waits, and both addresses are word aligned |
@@ -83,6 +84,11 @@ fn source() -> Option<String> {
 }
 
 fn design(text: &str, chunk: u32, csr: u32, rvfi: u32) -> Design {
+    design_with(text, chunk, csr, rvfi, &[])
+}
+
+/// [`design`], with more parameters set.
+fn design_with(text: &str, chunk: u32, csr: u32, rvfi: u32, more: &[(&str, &str)]) -> Design {
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();
     let id = map.add(SOURCE.to_owned(), text).expect("the source fits");
@@ -99,6 +105,9 @@ fn design(text: &str, chunk: u32, csr: u32, rvfi: u32) -> Design {
         .with_param("CHUNK", chunk.to_string().as_str())
         .with_param("CSR", csr.to_string().as_str())
         .with_param("RVFI", rvfi.to_string().as_str());
+    let options = more.iter().fold(options, |options, (name, value)| {
+        options.with_param(*name, *value)
+    });
     let design = elaborate(&[&parsed], &options, &mut diags);
     assert!(!diags.has_errors(), "{}", diags.render(&map));
     design.expect("a design")
@@ -1077,6 +1086,37 @@ fn without_csrs_the_system_opcode_does_nothing() {
         c.verify(chunk, bench);
         assert_eq!(bench.traps, 0, "CHUNK={chunk}: no traps without CSRs");
     });
+}
+
+#[test]
+fn without_the_illegal_check_the_other_traps_remain() {
+    let Some(text) = source() else { return };
+    let mut c = Checked::new();
+    c.p.li(28, LOG).li(5, HANDLER).emit(asm::csrrw(0, MTVEC, 5));
+    // An ECALL still traps; an undefined word and an unknown CSR do not,
+    // and the CSR reads as zero.
+    let ecall = c.p.at();
+    c.p.emit(asm::ecall())
+        .emit(asm::illegal())
+        .emit(asm::addi(7, 0, 9))
+        .emit(asm::csrrs(7, 0x7C0, 0));
+    c.check(7, 0);
+    c.p.li(5, SCRATCH + 1);
+    let misaligned = c.p.at();
+    c.p.emit(asm::lw(6, 5, 0));
+    c.p.halt();
+    let program = with_handler(&c.p.finish());
+    for chunk in WIDTHS {
+        let design = design_with(&text, chunk, 1, 0, &[("ILLEGAL", "0")]);
+        let mut bench = Bench::new(&design, &program, 0, 1);
+        bench.run(20_000 * 32 / u64::from(chunk));
+        c.verify(chunk, &bench);
+        assert_eq!(
+            bench.trap_pcs,
+            [ecall, misaligned],
+            "CHUNK={chunk}: the traps"
+        );
+    }
 }
 
 /// Clocks per copy of `body`, from the difference between a program with

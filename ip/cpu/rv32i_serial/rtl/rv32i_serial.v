@@ -144,6 +144,10 @@ module rv32i_serial #(
     // 1 builds machine-mode Zicsr, the traps and the interrupts; 0 builds
     // none of it.
     parameter        CSR          = 1,
+    // With CSR, 1 traps on every encoding RV32I leaves undefined and on
+    // every CSR this hart does not have; 0 builds none of that check, and
+    // such an instruction then does something unspecified.
+    parameter        ILLEGAL      = 1,
     // 1 drives the `rvfi_*` ports; 0 ties them low and builds nothing.
     parameter        RVFI         = 0
 ) (
@@ -359,7 +363,7 @@ module rv32i_serial #(
         | (is_op & op_ok)
         | (is_fence & (f3[2:1] == 2'b00))
         | is_ecall | is_ebreak | is_mret | is_wfi | is_csr);
-    wire illegal = HAS_CSR & ~(enc_ok & ~(is_csr & csr_bad));
+    wire illegal = HAS_CSR & (ILLEGAL != 0) & ~(enc_ok & ~(is_csr & csr_bad));
 
     // What the instruction takes after its first pass.
     wire two_pass = is_br | (is_jalr & HAS_CSR) | is_rsh;
