@@ -77,22 +77,24 @@ module usb_host_port #(
     parameter [5:0]   VENDOR_ADDR  = 6'h00,
     parameter [7:0]   VENDOR_DATA  = 8'h00,
     parameter integer REG_TRIES    = 16,
-    // `usb_host_sie`'s.
+    // `usb_host_sie`'s. `TX_PER_BYTE`, `TX_OVERHEAD`, `LS_GAP_CYCLES` and
+    // `WIRE_TOKEN_LS` are hardware-measured (issue #18); its header says so.
     parameter integer FRAME_CYCLES   = 60000,
     parameter integer TIMEOUT_CYCLES = 4096,
     parameter integer RETRIES        = 3,
-    parameter integer TX_PER_BYTE    = 48,
-    parameter integer TX_OVERHEAD    = 128,
+    parameter integer TX_PER_BYTE    = 44,
+    parameter integer TX_OVERHEAD    = 100,
     parameter integer GAP_CYCLES     = 12,
     parameter integer TURNAROUND     = 9,
-    parameter integer LS_GAP_CYCLES  = 100,
+    parameter integer LS_GAP_CYCLES  = 10,
     parameter integer LS_TURNAROUND  = 100,
-    // `usb_host_enum`'s.
+    parameter integer WIRE_TOKEN_LS  = 1650,
+    // `usb_host_enum`'s. `NAK_CYCLES` is hardware-measured (issue #18).
     parameter integer DEBOUNCE_CYCLES = 6_000_000,
     parameter integer RESET_HOLD      = 3_600_000,
     parameter integer RESET_RECOVERY  = 1_200_000,
     parameter integer ADDR_SETTLE     = 300_000,
-    parameter integer NAK_CYCLES      = 3_000_000,
+    parameter integer NAK_CYCLES      = 30_000_000,
     parameter [6:0]   DEV_ADDR        = 7'd1,
     parameter [6:0]   MAXPKT0_MIN     = 7'd8,
     parameter [6:0]   DESC_MAX        = 7'd64,
@@ -137,6 +139,11 @@ module usb_host_port #(
     output wire       reg_ok,
     output wire       reg_busy,
 
+    // Pass over the hub port being reached now: `usb_host_enum`'s `skip`,
+    // and its header is where it is described (issue #18). Tie low where a
+    // device is used however it enumerates.
+    input  wire       skip,
+
     // The bus, while it is running.
     output wire [10:0] frame,
     output wire        sof_sent,
@@ -155,6 +162,10 @@ module usb_host_port #(
     output wire [7:0]  cfg_value,
     output wire        hub,
     output wire [3:0]  hub_port,
+    // `usb_host_enum`'s port-status bits, for a board that wants to show why
+    // a hub port was passed over (issue #18).
+    output wire        pst_enable,
+    output wire        pst_ls,
 
     // The descriptor bytes, as they arrive: `desc_data` belongs at
     // `desc_index` of descriptor `desc_tag`, and `desc_done` says that one
@@ -268,7 +279,8 @@ module usb_host_port #(
         .TURNAROUND     (TURNAROUND),
         .LOW_SPEED      (LOW_SPEED),
         .LS_GAP_CYCLES  (LS_GAP_CYCLES),
-        .LS_TURNAROUND  (LS_TURNAROUND)
+        .LS_TURNAROUND  (LS_TURNAROUND),
+        .WIRE_TOKEN_LS  (WIRE_TOKEN_LS)
     ) u_sie (
         .clk        (clk60),
         .rst_n      (rst_n),
@@ -329,6 +341,7 @@ module usb_host_port #(
         .clk         (clk60),
         .rst_n       (rst_n),
         .en          (enum_en),
+        .skip        (skip),
         .phy_ready   (phy_ready),
         .line_state  (line_state),
         .reg_start   (e_reg_start),
@@ -371,6 +384,8 @@ module usb_host_port #(
         .cfg_value   (cfg_value),
         .hub         (hub),
         .hub_port    (hub_port),
+        .pst_enable  (pst_enable),
+        .pst_ls      (pst_ls),
         .desc_data   (desc_data),
         .desc_valid  (desc_valid),
         .desc_index  (desc_index),
@@ -410,20 +425,21 @@ module usb_host_ulpi #(
     parameter [5:0]   VENDOR_ADDR  = 6'h00,
     parameter [7:0]   VENDOR_DATA  = 8'h00,
     parameter integer REG_TRIES    = 16,
-    // `usb_host_sie`'s.
+    // `usb_host_sie`'s. `TX_PER_BYTE` and `TX_OVERHEAD` are hardware-measured
+    // (issue #18); the engine's header says so.
     parameter integer FRAME_CYCLES   = 60000,
     parameter integer TIMEOUT_CYCLES = 4096,
     parameter integer RETRIES        = 3,
-    parameter integer TX_PER_BYTE    = 48,
-    parameter integer TX_OVERHEAD    = 128,
+    parameter integer TX_PER_BYTE    = 44,
+    parameter integer TX_OVERHEAD    = 100,
     parameter integer GAP_CYCLES     = 12,
     parameter integer TURNAROUND     = 9,
-    // `usb_host_enum`'s.
+    // `usb_host_enum`'s. `NAK_CYCLES` is hardware-measured (issue #18).
     parameter integer DEBOUNCE_CYCLES = 6_000_000,
     parameter integer RESET_HOLD      = 3_600_000,
     parameter integer RESET_RECOVERY  = 1_200_000,
     parameter integer ADDR_SETTLE     = 300_000,
-    parameter integer NAK_CYCLES      = 3_000_000,
+    parameter integer NAK_CYCLES      = 30_000_000,
     parameter [6:0]   DEV_ADDR        = 7'd1,
     parameter [6:0]   MAXPKT0_MIN     = 7'd8,
     parameter [6:0]   DESC_MAX        = 7'd64,
@@ -541,6 +557,9 @@ module usb_host_ulpi #(
         .reg_done     (reg_done),
         .reg_ok       (reg_ok),
         .reg_busy     (reg_busy),
+        // This wrapper drives no hub and uses whatever enumerates, so no
+        // port is ever passed over.
+        .skip         (1'b0),
         .frame        (frame),
         .sof_sent     (sof_sent),
         .stage        (stage),

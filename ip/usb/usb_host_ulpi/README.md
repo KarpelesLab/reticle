@@ -385,8 +385,14 @@ the three places where the next thing the engine does is transmit: after
 a SOF, after a token that has data to follow it, and after an ACK.
 `TX_PER_BYTE` clocks a byte and `TX_OVERHEAD` for the SYNC field, the end
 of packet and the transceiver's own latency. At 60 MHz a full-speed bit
-is 5 clocks, so a byte is 40 — and the default is **48**, which is 40
-plus the worst case of a stuffed zero after every six ones.
+is 5 clocks, so a byte is 40 — and the defaults are **44** and **100**,
+**measured on hardware** (issue #18): a USB3320, a powered hub and a
+low-speed game pad. They were 48 and 128, which left about nineteen bit
+times between the token's end of packet and the data's SYNC, past the
+sixteen to eighteen a device may wait, so neither a full-speed device nor
+the pad answered a SETUP (`fail_stage` 9, `fail_status` 4). `TX_OVERHEAD`
+also has a floor: at 45 the next transmit command came before the packet
+had left the wire and the root port failed at stage 4, which is why 100.
 
 There is deliberately **no count after this host's own data packet**, and
 the argument is in `usb_host_sie`'s header: what follows one is always
@@ -404,8 +410,17 @@ this host enumerates. A device that did have one would be the first thing
 a ULPI trace should be pointed at, and the fix would not be a shorter
 count but a **measurement** of the transceiver's
 transmit-command-to-wire latency, which is what `TX_OVERHEAD` is standing
-in for. MEDIUM that ten bit times is safe; LOW that any particular
-device tolerates it.
+in for. That measurement has now been made on a part (issue #18): the
+defaults are what a USB3320 and a real pad want, so this is no longer the
+reading it was — it is CHECKED on hardware that these values enumerate a
+device, though only the one arrangement that issue describes.
+
+At low speed the token's own time on the wire is a parameter of its own,
+`WIRE_TOKEN_LS`, and **not** `WIRE_TOKEN * 8`: a low-speed token through a
+hub goes out behind a full-speed preamble and SYNC that do not scale by
+eight, so eight times the full-speed figure leaves the gap too long and
+the pad does not answer. 1650 is measured on hardware (issue #18) and
+`LS_GAP_CYCLES`, the idle bus after it, need then only be 10.
 
 ---
 
@@ -463,7 +478,10 @@ would be one toggle for every endpoint.
 likes while it gets ready, so a NAK re-sends the transaction and the
 bound on that is a **clock** and not a count: `NAK_CYCLES` for the whole
 control transfer. A count would be a different limit for a slow device
-than for a fast one.
+than for a fast one. The default is **500 ms** (`30_000_000`), **measured
+on hardware** (issue #18): it was 50 ms, and a hub NAKed
+`SetPortFeature(PORT_RESET)` for the whole 50 ms and failed it
+(`fail_stage` 26, `fail_status` 1) where 500 ms passes.
 
 ---
 

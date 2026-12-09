@@ -41,10 +41,14 @@
 //   `ulpi_data_oe`, as every bidirectional pin in this library is, and the
 //   three-state buffers belong to the top of the design.
 //
-//   **No controller has been plugged into this.** It has been simulated
-//   against a model of a transceiver and of five devices, written here
-//   from the same documents as the block itself; README.md says exactly
-//   what that does and does not establish.
+//   **One arrangement has run on a part** (issue #18): a USB3320 on an
+//   XC7A100T, a powered hub, and a low-speed pad on the hub's port 4, which
+//   enumerated and delivered its buttons once the SETUP-to-DATA timing,
+//   `NAK_CYCLES`, `WIRE_TOKEN_LS` and the hub-port skip of that issue were
+//   in. Everything else has only been simulated, against a model of a
+//   transceiver and of five devices written here from the same documents as
+//   the block itself; README.md says exactly what that does and does not
+//   establish, and that the hardware is one board, one hub and one pad.
 module usb_hid_host #(
     // `usb_ulpi_host_link`'s. `VENDOR_ADDR` and `VENDOR_DATA` are one
     // transceiver register a board may need written — the one that
@@ -53,23 +57,27 @@ module usb_hid_host #(
     parameter [5:0]   VENDOR_ADDR  = 6'h00,
     parameter [7:0]   VENDOR_DATA  = 8'h00,
     parameter integer REG_TRIES    = 16,
-    // `usb_host_sie`'s.
+    // `usb_host_sie`'s. `TX_PER_BYTE`, `TX_OVERHEAD`, `LS_GAP_CYCLES` and
+    // `WIRE_TOKEN_LS` are hardware-measured (issue #18); the engine's header
+    // is where the measurement is written down.
     parameter integer FRAME_CYCLES   = 60000,
     parameter integer TIMEOUT_CYCLES = 4096,
     parameter integer RETRIES        = 3,
-    parameter integer TX_PER_BYTE    = 48,
-    parameter integer TX_OVERHEAD    = 128,
+    parameter integer TX_PER_BYTE    = 44,
+    parameter integer TX_OVERHEAD    = 100,
     parameter integer GAP_CYCLES     = 12,
     parameter integer TURNAROUND     = 9,
-    parameter integer LS_GAP_CYCLES  = 100,
+    parameter integer LS_GAP_CYCLES  = 10,
     parameter integer LS_TURNAROUND  = 100,
+    parameter integer WIRE_TOKEN_LS  = 1650,
     // `usb_host_enum`'s. These are the waits USB measures in
-    // milliseconds, and a simulation makes them small.
+    // milliseconds, and a simulation makes them small. `NAK_CYCLES` is
+    // hardware-measured (issue #18).
     parameter integer DEBOUNCE_CYCLES = 6_000_000,
     parameter integer RESET_HOLD      = 3_600_000,
     parameter integer RESET_RECOVERY  = 1_200_000,
     parameter integer ADDR_SETTLE     = 300_000,
-    parameter integer NAK_CYCLES      = 3_000_000,
+    parameter integer NAK_CYCLES      = 30_000_000,
     parameter integer DETACH_CYCLES   = 15_000,
     parameter integer HUB_POWER_WAIT  = 6_000_000,
     parameter integer HUB_RESET_WAIT  = 1_800_000,
@@ -166,12 +174,19 @@ module usb_hid_host #(
     output wire       unsupported,
 
     // The port, for a board that wants to show why nothing is happening.
+    // With a hub on the port, `hub_port` is the port being reached and
+    // `pst_enable`/`pst_ls` are two bits of its last-read status — together
+    // they are what shows a non-controller behind a hub being passed over
+    // so the ports after it are still scanned (issue #18).
     output wire       phy_ready,
     output wire [1:0] line_state,
     output wire [1:0] vbus_state,
     output wire       attached,
     output wire       low_speed,
     output wire       hub,
+    output wire [3:0] hub_port,
+    output wire       pst_enable,
+    output wire       pst_ls,
     output wire [4:0] stage,
     output wire       failed,
     output wire [4:0] fail_stage,
@@ -204,6 +219,7 @@ module usb_hid_host #(
         .TURNAROUND      (TURNAROUND),
         .LS_GAP_CYCLES   (LS_GAP_CYCLES),
         .LS_TURNAROUND   (LS_TURNAROUND),
+        .WIRE_TOKEN_LS   (WIRE_TOKEN_LS),
         .DEBOUNCE_CYCLES (DEBOUNCE_CYCLES),
         .RESET_HOLD      (RESET_HOLD),
         .RESET_RECOVERY  (RESET_RECOVERY),
@@ -246,6 +262,10 @@ module usb_hid_host #(
         .reg_done     (),
         .reg_ok       (),
         .reg_busy     (),
+        // The class raises `unsupported` for a device it cannot use. Behind
+        // a hub that means pass the port over and reach the next; on a
+        // device straight on the port it has no effect (issue #18).
+        .skip         (unsupported),
         .frame        (),
         .sof_sent     (sof_sent),
         .stage        (stage),
@@ -260,7 +280,9 @@ module usb_hid_host #(
         .cfg_total    (cfg_total),
         .cfg_value    (),
         .hub          (hub),
-        .hub_port     (),
+        .hub_port     (hub_port),
+        .pst_enable   (pst_enable),
+        .pst_ls       (pst_ls),
         .desc_data    (),
         .desc_valid   (),
         .desc_index   (),

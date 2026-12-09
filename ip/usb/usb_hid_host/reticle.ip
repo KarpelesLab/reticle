@@ -53,17 +53,18 @@ param REG_TRIES int 16 1..255
 param FRAME_CYCLES int 60000 16..16777215
 param TIMEOUT_CYCLES int 4096 16..16777215
 param RETRIES int 3 0..255
-param TX_PER_BYTE int 48 1..255
-param TX_OVERHEAD int 128 0..65535
+param TX_PER_BYTE int 44 1..255
+param TX_OVERHEAD int 100 0..65535
 param GAP_CYCLES int 12 1..255
 param TURNAROUND int 9 1..255
-param LS_GAP_CYCLES int 100 1..255
+param LS_GAP_CYCLES int 10 1..255
 param LS_TURNAROUND int 100 1..255
+param WIRE_TOKEN_LS int 1650 1..65535
 param DEBOUNCE_CYCLES int 6000000 1..268435455
 param RESET_HOLD int 3600000 1..268435455
 param RESET_RECOVERY int 1200000 1..268435455
 param ADDR_SETTLE int 300000 1..268435455
-param NAK_CYCLES int 3000000 1..268435455
+param NAK_CYCLES int 30000000 1..268435455
 param DETACH_CYCLES int 15000 1..268435455
 param HUB_POWER_WAIT int 6000000 1..268435455
 param HUB_RESET_WAIT int 1800000 1..268435455
@@ -140,6 +141,9 @@ port vbus_state out 2
 port attached out
 port low_speed out
 port hub out
+port hub_port out 4
+port pst_enable out
+port pst_ls out
 port stage out 5
 port failed out
 port fail_stage out 5

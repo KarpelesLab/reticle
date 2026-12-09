@@ -2767,6 +2767,9 @@ fn a_gamepad_behind_a_hub_is_found() {
     rig.connect(1_000_000);
     assert!(rig.flag("hub"));
     assert_eq!(rig.value("u_port.hub_port"), 3);
+    // The same value is brought out of `usb_hid_host`, which used to leave
+    // `hub_port` unconnected (issue #18, point 4).
+    assert_eq!(rig.value("hub_port"), 3);
     assert!(rig.flag("mapped"));
 
     // The hub is at address 1 and configured; every port was powered; the
@@ -2835,6 +2838,86 @@ impl Rig<'_> {
         );
         self.run(200);
     }
+}
+
+/// A device behind the hub that the board cannot use must not hide the ports
+/// after it (issue #18, point 3). The dock in the report put a full-speed
+/// device of its own on an early port and the pad on a later one: the device
+/// enumerated, the class raised `unsupported`, and before this the scan sat
+/// on it for ever and never reached the pad. Here a vendor-class device is
+/// on port 1 and a pad on port 4; the pad is found all the same.
+///
+/// What this pins: that `unsupported` is wired to the port's `skip`, that
+/// the mask advances the scan past the device, and — because the skipped
+/// device keeps the address the pad is about to be given — that its port is
+/// taken off the bus so the two do not collide. It also reads the top-level
+/// `hub_port`, `pst_enable` and `pst_ls` (point 4).
+///
+/// What it does not catch is anything about a *real* hub or a real device's
+/// descriptors: the vendor-class device here is this file's model of one,
+/// and a real dock's device might fail in a way this does not. The variant
+/// below, with the mask's skip neutralised, is what shows the skip is
+/// load-bearing: without it the pad is never reached.
+#[test]
+fn a_skipped_device_does_not_hide_the_ports_after_it() {
+    let design = design(FRAME_FS, &[]);
+    let mut rig = Rig::new(&design);
+    let mut four = hub(4);
+    four.plug(1, xinput_pad());
+    four.plug(4, gamepad());
+    rig.plug(four);
+
+    // The scan reaches port 4 and the pad is read in spite of the
+    // unsupported device on port 1.
+    rig.connect(2_000_000);
+    assert!(rig.flag("hub"));
+    assert!(rig.flag("mapped"));
+    assert!(!rig.flag("unsupported"), "{}", rig.state());
+    assert_eq!(rig.value("hub_port"), 4);
+
+    // The port-status bits are brought out, and say the pad's port is an
+    // enabled full-speed one (point 4).
+    assert!(rig.flag("pst_enable"));
+    assert!(!rig.flag("pst_ls"));
+
+    // The pad is at the next address; the skipped device is off the bus, so
+    // the poll reaches only the pad.
+    assert_eq!(rig.dev().behind(4).addr, 2);
+    assert!(
+        !rig.dev().ports[0].enabled,
+        "the skipped port was left enabled"
+    );
+    rig.send_behind(4, &pad_report(0x80, 0x80, 1 << 1, HAT_NONE), 60_000);
+    assert_eq!(rig.pad(), A);
+    rig.assert_clean();
+}
+
+/// The same arrangement with the mask's skip in `E_HUBSTAT` turned into a
+/// dead branch: the scan comes back to port 1 for ever and the pad on port 4
+/// is never reached. This is what the test above would look like if the fix
+/// for point 3 were not there — it never connects.
+#[test]
+fn without_the_skip_a_hidden_port_stays_hidden() {
+    let design = elaborate_top(
+        SOURCES,
+        "usb_hid_host",
+        &{
+            let mut p = FAST.to_vec();
+            p.push(("FRAME_CYCLES", FRAME_FS));
+            p
+        },
+        &[("if (port_mask[hport]) begin", "if (1'b0) begin")],
+    );
+    let mut rig = Rig::new(&design);
+    let mut four = hub(4);
+    four.plug(1, xinput_pad());
+    four.plug(4, gamepad());
+    rig.plug(four);
+    assert!(
+        !rig.until(2_000_000, |r| r.flag("connected")),
+        "the pad was reached without the skip: {}",
+        rig.state()
+    );
 }
 
 /// A low-speed keyboard behind a hub, read through a preamble: the

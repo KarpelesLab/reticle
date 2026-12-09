@@ -66,11 +66,17 @@
 //
 //   `TX_PER_BYTE` clocks a byte and `TX_OVERHEAD` for the SYNC field, the
 //   end of packet and the transceiver's own latency. At 60 MHz a
-//   full-speed bit is 5 clocks, so a byte is 40 — and the default is 48,
-//   which is 40 plus the worst case of a stuffed zero after every six ones
-//   (a byte of all ones is 9⅓ bit times). Both are upper bounds on
-//   purpose: too long only delays the next packet, too short puts a
-//   transmit command onto a bus the transceiver is not listening to.
+//   full-speed bit is 5 clocks, so a byte is 40, and the defaults of 44 and
+//   100 are **measured on hardware** (issue #18: a USB3320, a powered hub,
+//   a low-speed game pad). They are smaller than the 48 and 128 this file
+//   first carried, which left about nineteen bit times between the token's
+//   end of packet and the data's SYNC — past the sixteen to eighteen a
+//   device may wait, so neither a full-speed device nor the pad answered a
+//   SETUP. `TX_OVERHEAD` has a **floor**: at 45 the next transmit command
+//   came before the packet had left the wire and the root port failed at
+//   stage 4, which is why 100 and not less. Both are upper bounds on the
+//   wire time on purpose: too long only delays the next packet, too short
+//   puts a transmit command onto a bus the transceiver is not listening to.
 //
 //   **There is no count after this host's own data packet**, and that is
 //   not an omission. What follows a data packet is always listening, never
@@ -130,7 +136,16 @@
 //       full-speed ones (USB 2.0 §7.1.11), except the two inter-packet gaps,
 //       which have parameters of their own because ULPI 1.1 Table 10 gives a
 //       low-speed Link 77 to 247 clocks where eight times the full-speed
-//       default would be 72;
+//       default would be 72 — and except the **token's** time on the wire,
+//       which has `WIRE_TOKEN_LS` of its own. Eight times the full-speed
+//       token overshoots a low-speed one through a hub: the preamble and the
+//       SYNC go out at full speed and do not scale by eight, so a token that
+//       is `WIRE_TOKEN * 8` clocks leaves twenty low-speed bit times between
+//       its end of packet and the data's SYNC and a low-speed pad gives up
+//       before the data. `WIRE_TOKEN_LS = 1650` is **measured on hardware**
+//       (issue #18: a USB3320 in preamble mode, a powered hub, a low-speed
+//       game pad) and lands the gap at about seven and a half bit times,
+//       where the pad answers; `WIRE_TOKEN * 8` did not;
 //     * **there is no SOF.** A low-speed device is kept from suspending by a
 //       keep-alive, an end of packet with no packet in front of it, once a
 //       frame (USB 2.0 §11.8.4.1), and the transceiver makes one out of the
@@ -202,9 +217,10 @@ module usb_host_sie #(
     parameter integer RETRIES = 3,
     // Clocks of a full-speed byte on the wire, and the clocks the SYNC
     // field, the EOP and the transceiver's own latency add. The header
-    // says why 48 and not 40, and what the slack costs.
-    parameter integer TX_PER_BYTE = 48,
-    parameter integer TX_OVERHEAD = 128,
+    // says why 44 and 100, which are measured on hardware (issue #18), and
+    // what the slack costs.
+    parameter integer TX_PER_BYTE = 44,
+    parameter integer TX_OVERHEAD = 100,
     // Clocks of an idle bus between the host's own two packets — a token
     // and the data that follows it — counted from the end of the first on
     // the wire. ULPI 1.1 Table 10 allows a full-speed Link 7 to 18.
@@ -221,10 +237,21 @@ module usb_host_sie #(
     parameter integer LOW_SPEED = 0,
     // `GAP_CYCLES` and `TURNAROUND` for a low-speed device. ULPI 1.1
     // Table 10 allows a low-speed Link 77 to 247 clocks from the receive
-    // command that reports the end of the packet before it; 100 is inside
-    // that and leaves the transceiver's own latency on both sides of it.
-    parameter integer LS_GAP_CYCLES = 100,
-    parameter integer LS_TURNAROUND = 100
+    // command that reports the end of the packet before it; `LS_TURNAROUND`
+    // of 100 is inside that and leaves the transceiver's own latency on both
+    // sides of it. `LS_GAP_CYCLES` is only the idle bus between the host's
+    // own token and its data — `WIRE_TOKEN_LS` already covers the token's
+    // time on the wire — so it need not be that long: 10 is **measured on
+    // hardware** (issue #18).
+    parameter integer LS_GAP_CYCLES = 10,
+    parameter integer LS_TURNAROUND = 100,
+    // Clocks a low-speed token (through a hub's preamble) takes on the wire,
+    // counted where `WIRE_TOKEN` is for full speed. **Not** `WIRE_TOKEN * 8`:
+    // the preamble and the SYNC go out at full speed and do not scale by
+    // eight. 1650 is **measured on hardware** (issue #18: a USB3320 in
+    // preamble mode, a powered hub, a low-speed game pad); the header says
+    // what a too-long or too-short value does.
+    parameter integer WIRE_TOKEN_LS = 1650
 ) (
     input  wire       clk,
     input  wire       rst_n,
@@ -340,15 +367,22 @@ module usb_host_sie #(
                                      ? GAP_LS : GAP_FS;
 
     // A low-speed bit is eight full-speed ones, and so is everything that
-    // was counted in them.
-    localparam integer LS_MUL        = (LOW_SPEED != 0) ? 8 : 1;
-    localparam integer WIRE_TOKEN_LS = WIRE_TOKEN * 8;
-    localparam integer WIRE_HS_LS    = WIRE_HS * 8;
-    localparam integer TIMEOUT_LS    = TIMEOUT_CYCLES * 8;
+    // was counted in them — except the token, whose preamble and SYNC go out
+    // at full speed, so its low-speed time is `WIRE_TOKEN_LS` and not a
+    // multiple of `WIRE_TOKEN`.
+    localparam integer LS_MUL     = (LOW_SPEED != 0) ? 8 : 1;
+    localparam integer WIRE_HS_LS = WIRE_HS * 8;
+    localparam integer TIMEOUT_LS = TIMEOUT_CYCLES * 8;
 
     localparam integer FRAME_W = $clog2(FRAME_CYCLES);
     localparam integer TO_W    = $clog2(TIMEOUT_CYCLES * LS_MUL + 1);
-    localparam integer WIRE_W  = $clog2(WIRE_TOKEN * LS_MUL + 1);
+    // The widest wire count any path uses, so `wire_left` is exactly wide
+    // enough for whichever speed and packet is in flight.
+    localparam integer WIRE_LSX  = (WIRE_TOKEN_LS > WIRE_HS_LS)
+                                       ? WIRE_TOKEN_LS : WIRE_HS_LS;
+    localparam integer WIRE_MAXC = (LOW_SPEED != 0 && WIRE_LSX > WIRE_TOKEN)
+                                       ? WIRE_LSX : WIRE_TOKEN;
+    localparam integer WIRE_W  = $clog2(WIRE_MAXC + 1);
     localparam integer GAP_W   = $clog2(GAP_MAX + 1);
     localparam integer TRY_W   = $clog2(RETRIES + 1);
 

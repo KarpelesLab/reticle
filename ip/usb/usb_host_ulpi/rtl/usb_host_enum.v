@@ -269,8 +269,12 @@ module usb_host_enum #(
     // addressed at its new address. §9.2.6.3 gives it 2 ms; 5 ms here.
     parameter integer ADDR_SETTLE = 300_000,
     // Clocks a control transfer may spend being NAKed before it is a
-    // failure. 50 ms at 60 MHz.
-    parameter integer NAK_CYCLES = 3_000_000,
+    // failure. 500 ms at 60 MHz. It was 50 ms (3_000_000), which is plenty
+    // for a device but not for a slow hub: `SetPortFeature(PORT_RESET)`
+    // NAKed for the whole 50 ms and failed on the hardware of issue #18
+    // (fail_stage 26, fail_status 1), where 500 ms passes. **Measured on
+    // hardware.**
+    parameter integer NAK_CYCLES = 30_000_000,
     // The address this host gives the device on its port. Any of 1 to 126:
     // with `HUB` set the device behind a hub gets the next one.
     parameter [6:0] DEV_ADDR = 7'd1,
@@ -328,6 +332,14 @@ module usb_host_enum #(
     // so that something else can use it. This is how a design probes the
     // transceiver before it drives anything.
     input  wire       en,
+    // The board asks the scan to pass over the hub port it is on now. Raised
+    // while the device behind the hub is one the board cannot use — a HID
+    // host raises it from `unsupported` — it marks the port and moves on, so
+    // a non-controller on an early port does not hide the ports after it
+    // (issue #18). Only acts behind a hub; ignored with `HUB` zero or on a
+    // device straight on the port. The mark is kept until reset, across the
+    // restart `REARM` does, so the scan still reaches the later ports.
+    input  wire       skip,
 
     // From `usb_ulpi_host_link`.
     input  wire       phy_ready,
@@ -382,6 +394,13 @@ module usb_host_enum #(
     output wire [7:0] cfg_value,
     output wire       hub,
     output wire [3:0] hub_port,
+    // Two bits of the port status last read, from wPortStatus
+    // (USB 2.0 §11.24.2.7.1): the port is enabled, and the device on it is a
+    // low-speed one. They are what tells a non-controller behind a hub from
+    // an empty or reset port, so a board can show why a scan passed a port
+    // over (issue #18). Meaningful only with `HUB` set.
+    output wire       pst_enable,
+    output wire       pst_ls,
 
     // The descriptor bytes, as they arrive. `desc_tag` is 0 for the device
     // descriptor and 1 for the configuration descriptor, and with `HUB`
@@ -491,6 +510,7 @@ module usb_host_enum #(
     localparam [4:0] E_HUBSTAT2 = 5'd28;  // is the port enabled
     localparam [4:0] E_HUBCLR   = 5'd29;  // ClearPortFeature(C_PORT_RESET)
     localparam [4:0] E_HUBREC   = 5'd30;  // the device coming back
+    localparam [4:0] E_HUBDIS   = 5'd31;  // disable a port being passed over
 
     // The control-transfer engine inside a stage, and the one transaction
     // the pipe can ask for that is not a control transfer.
@@ -521,6 +541,7 @@ module usb_host_enum #(
     localparam [1:0] HW_DEB   = 2'd2;
 
     // The hub's port features (USB 2.0 §11.24.2, the feature selectors).
+    localparam [15:0] PORT_ENABLE  = 16'd1;
     localparam [15:0] PORT_RESET   = 16'd4;
     localparam [15:0] PORT_POWER   = 16'd8;
     localparam [15:0] C_PORT_RESET = 16'd20;
@@ -593,10 +614,16 @@ module usb_host_enum #(
     reg        tier;
     reg [3:0]  hport;
     reg [3:0]  nports;
+    // A bit a hub port, high for a port to pass over. Set when a device
+    // behind the hub fails a request or the board raises `skip`, and **not**
+    // cleared by the restart, so a non-controller on an early port stops
+    // hiding the ports after it (issue #18). Sixteen bits for ports 1 to 15;
+    // bit 0 is never read, the ports being numbered from one.
+    reg [15:0] port_mask;
     reg        hub_deb;
     reg [1:0]  hub_wsel;
     reg        flush_hub;
-    reg        pst_conn, pst_enable, pst_reset, pst_ls;
+    reg        pst_conn, pst_enable_q, pst_reset, pst_ls_q;
     // The device behind the hub is a low-speed one, and where the
     // register is around the transaction to it.
     reg        dev_ls;
@@ -628,6 +655,8 @@ module usb_host_enum #(
     assign cfg_value   = cfg_value_q;
     assign hub         = hub_q;
     assign hub_port    = hport;
+    assign pst_enable  = pst_enable_q;
+    assign pst_ls      = pst_ls_q;
 
     assign reg_start = reg_start_q;
     assign reg_write = reg_write_q;
@@ -808,13 +837,14 @@ module usb_host_enum #(
             tier          <= 1'b0;
             hport         <= 4'd1;
             nports        <= 4'd1;
+            port_mask     <= 16'd0;
             hub_deb       <= 1'b0;
             hub_wsel      <= HW_SCAN;
             flush_hub     <= 1'b0;
             pst_conn      <= 1'b0;
-            pst_enable    <= 1'b0;
+            pst_enable_q  <= 1'b0;
             pst_reset     <= 1'b0;
-            pst_ls        <= 1'b0;
+            pst_ls_q      <= 1'b0;
             dev_ls        <= 1'b0;
             pre           <= P_OFF;
             c_done_q      <= 1'b0;
@@ -854,11 +884,11 @@ module usb_host_enum #(
                         // enabled, bit 4 it is in reset, bit 9 the device
                         // is a low-speed one.
                         if (at == 0) begin
-                            pst_conn   <= in_byte[0];
-                            pst_enable <= in_byte[1];
-                            pst_reset  <= in_byte[4];
+                            pst_conn     <= in_byte[0];
+                            pst_enable_q <= in_byte[1];
+                            pst_reset    <= in_byte[4];
                         end
-                        if (at == 1) pst_ls <= in_byte[1];
+                        if (at == 1) pst_ls_q <= in_byte[1];
                     end
                 end else if (ctl_tag == TAG_DEVICE) begin
                     // Byte 7 of the device descriptor is bMaxPacketSize0
@@ -1146,9 +1176,12 @@ module usb_host_enum #(
                             wait_cnt     <= 0;
                             if (HUB != 0 && tier) begin
                                 // The device behind the hub, and not the
-                                // hub: go back to asking the hub.
-                                flush_hub <= 1'b1;
-                                stg       <= E_FLUSH;
+                                // hub: mark this port so the scan does not
+                                // come back to it, and go back to asking the
+                                // hub about the next one (issue #18).
+                                port_mask[hport] <= 1'b1;
+                                flush_hub        <= 1'b1;
+                                stg              <= E_FLUSH;
                             end else begin
                                 stg <= E_FAIL;
                             end
@@ -1253,7 +1286,30 @@ module usb_host_enum #(
                                 E_HUBSTAT: begin
                                     if (HUB != 0) begin
                                         wait_cnt <= 0;
-                                        if (pst_conn && hub_deb) begin
+                                        if (port_mask[hport]) begin
+                                            // A port passed over: a device
+                                            // on it failed or the board asked
+                                            // for it to be skipped (issue
+                                            // #18). While it is still enabled
+                                            // it is on the bus at the address
+                                            // the next device will be given,
+                                            // so take it off first; once it
+                                            // is off, on to the next port.
+                                            if (pst_conn && pst_enable_q) begin
+                                                control(request(8'h23, 8'h01,
+                                                            PORT_ENABLE,
+                                                            {12'd0, hport},
+                                                            16'd0),
+                                                        1'b0, 0, DEV_ADDR,
+                                                        TAG_DEVICE, 1'b0, 1'b0);
+                                                stg <= E_HUBDIS;
+                                            end else begin
+                                                hub_deb  <= 1'b0;
+                                                hport    <= hport_next;
+                                                hub_wsel <= HW_SCAN;
+                                                stg      <= E_HUBSCAN;
+                                            end
+                                        end else if (pst_conn && hub_deb) begin
                                             // Still there after the
                                             // debounce: reset it.
                                             control(request(8'h23, 8'h03,
@@ -1290,10 +1346,10 @@ module usb_host_enum #(
                                             hub_wsel <= HW_SCAN;
                                             stg      <= E_HUBSCAN;
                                         end else if (pst_reset
-                                                     || !pst_enable) begin
+                                                     || !pst_enable_q) begin
                                             // The hub has not finished.
                                             stg <= E_HUBRWAIT;
-                                        end else if (pst_ls && !PRE_EN) begin
+                                        end else if (pst_ls_q && !PRE_EN) begin
                                             // A low-speed device behind a
                                             // hub, and this build does
                                             // not talk to one: reported,
@@ -1305,7 +1361,7 @@ module usb_host_enum #(
                                             hub_wsel    <= HW_SCAN;
                                             stg         <= E_HUBSCAN;
                                         end else begin
-                                            dev_ls <= pst_ls;
+                                            dev_ls <= pst_ls_q;
                                             control(request(8'h23, 8'h01,
                                                         C_PORT_RESET,
                                                         {12'd0, hport},
@@ -1338,7 +1394,19 @@ module usb_host_enum #(
                         end
                     end
                     E_UP: begin
-                        if (REARM != 0 && c_lost) begin
+                        if (HUB != 0 && tier && skip) begin
+                            // The board cannot use the device behind the hub
+                            // — a HID host raises `skip` from `unsupported`.
+                            // It enumerated, so it is no failure: mark its
+                            // port, so the scan passes over it from now on,
+                            // and go back to the hub for the next port
+                            // (issue #18). Without this the device sits at
+                            // `E_UP` and the ports after it are never asked.
+                            port_mask[hport] <= 1'b1;
+                            wait_cnt         <= 0;
+                            flush_hub        <= 1'b1;
+                            stg              <= E_FLUSH;
+                        end else if (REARM != 0 && c_lost) begin
                             // Whatever is on the pipe says the device has
                             // stopped answering it.
                             failed_q      <= 1'b1;
@@ -1471,6 +1539,22 @@ module usb_host_enum #(
                             end else begin
                                 wait_cnt <= wait_cnt + 1'b1;
                             end
+                        end
+                    end
+                    E_HUBDIS: begin
+                        // The ClearPortFeature(PORT_ENABLE) that takes a
+                        // passed-over device off the bus. Its outcome does
+                        // not matter — a hub that will not disable a port is
+                        // no worse off than before — so either end of it
+                        // goes on to the next port (issue #18).
+                        if (HUB != 0 && (ctl == C_OK || ctl == C_BAD)) begin
+                            ctl      <= C_IDLE;
+                            nak_cnt  <= 0;
+                            got      <= 0;
+                            hub_deb  <= 1'b0;
+                            hport    <= hport_next;
+                            hub_wsel <= HW_SCAN;
+                            stg      <= E_HUBSCAN;
                         end
                     end
                     default: begin

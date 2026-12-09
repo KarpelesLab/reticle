@@ -13,11 +13,18 @@ a HID device once it has one. That package grew a second top for it,
 `usb_host_port`, and its README §11 is the account of what was added there
 and what it rests on; this page does not repeat it.
 
-**No controller has been plugged into this.** Not a pad, not a keyboard,
-not a hub. Everything this page calls CHECKED was checked in simulation
-against a model of a transceiver and of five devices written in
-`tests/ip_usb_hid_host.rs`, from the same documents as the block. §9 says
-exactly what that establishes, and it is less than it looks.
+**One arrangement has now run on a part** (issue #18): on an XC7A100T with
+a USB3320 in ULPI output-clock mode, a powered USB-C dock's hub on the
+port, and a low-speed game pad on the hub's port 4 — the pad enumerated
+and its buttons arrived on the wires. That took the five changes issue #18
+measured, which are what the hardware-measured defaults here are. Before
+it, **nothing had been plugged in** — not a pad, not a keyboard, not a
+hub. Everything this page calls CHECKED is still checked only in
+simulation, against a model of a transceiver and of five devices written
+in `tests/ip_usb_hid_host.rs`, from the same documents as the block; the
+one hardware session is noted where it bears on a claim, and it is one
+board, one hub and one pad. §9 says exactly what the simulation
+establishes, and it is less than it looks.
 
 Nothing was transcribed from anybody's implementation, and no other USB
 host's source was read. The encodings below are read out of published
@@ -334,13 +341,16 @@ whole of it.
 > The model holds the host to no frame in preamble mode, no preamble for
 > the hub itself, and the transceiver being able to hear the answer when
 > it comes; with the gate on frames taken out of the sequencer the test
-> fails on the first of those. **LOW that it works on a part**, for three
-> reasons the model cannot speak to: the hub in the model opens its
-> low-speed ports because the model says so; nothing here knows how long
-> a USB3320 takes to act on a write to Function Control, and the
-> transaction starts a few clocks after the write is acknowledged; and a
-> frame late by a tenth is outside what USB 2.0 §7.1.12 allows a host,
-> which hubs tolerate or do not.
+> fails on the first of those. This was **LOW that it works on a part**;
+> **it now works on a part** (issue #18): through a USB3320's preamble
+> mode a low-speed game pad behind a powered hub ACKed, its descriptors
+> and reports were read, and the token on the wire was bit-correct — once
+> the SETUP-to-DATA timing of §6 was fixed and the low-speed token given
+> its own `WIRE_TOKEN_LS`. What remains LOW is the rest of the model's
+> weaknesses: the hub in the model opens its low-speed ports because the
+> model says so, and a frame late by a tenth is outside what USB 2.0
+> §7.1.12 allows a host, which hubs tolerate or do not. Only the one
+> arrangement that issue describes has been on a part.
 
 ---
 
@@ -365,14 +375,17 @@ ordinary detach.
 > `a_gamepad_behind_a_hub_is_found` against a four-port model, including a
 > move from one port to another.
 >
-> **LOW that it works with a real hub**, and here is why the model is weak
-> evidence. A real hub is almost always a high-speed one: during this
-> host's reset it will chirp, get no answer, and fall back to full speed
-> (USB 2.0 §7.1.7.5), which the model does not do. A real hub has a
-> status-change endpoint this host never polls and change bits it never
-> clears except one. And a real hub's timing — how long after power a
-> port reports a connection, how long a reset takes — is a property of the
-> hub that 100 ms and 30 ms waits are a guess at.
+> **It works with a real hub** (issue #18): a powered USB-C dock's hub, a
+> low-speed pad on its port 4, the pad enumerated and its buttons on the
+> wires — once the SETUP-to-DATA timing of §6 and `NAK_CYCLES` were fixed
+> (a slow hub NAKed `SetPortFeature(PORT_RESET)` for the whole 50 ms the
+> old default allowed). Still LOW for the rest, and here is why the model
+> is otherwise weak evidence. A real hub is almost always a high-speed
+> one: during this host's reset it will chirp, get no answer, and fall
+> back to full speed (USB 2.0 §7.1.7.5), which the model does not do. A
+> real hub has a status-change endpoint this host never polls and change
+> bits it never clears except one. And only the one hub and pad of that
+> issue have been on a part.
 
 **What it is not**: it reaches **one** device, the first it finds,
 **whatever that device is**. Two pads behind one hub are not read, and
@@ -381,12 +394,24 @@ the class driver's state and of the report reader's map, the hub scan
 carrying on after a device is up, and the pipe shared between the two —
 which is most of a second `usb_hid_class` and a scheduler this host has
 never had, not a parameter. A second player is a second port, and
-`usb_hid_pads` is that, below. A hub with something that is not a HID device on a
-lower-numbered port than the controller gives `unsupported` and stays
-there until that thing is unplugged; and with two controllers on it, the
-lower port's is the one read. A device that stays connected and never
-enumerates keeps the ports after it from being looked at. A hub behind
-the hub is a device with no HID interface.
+`usb_hid_pads` is that, below. With two controllers on it, the
+lower port's is the one read. A hub behind the hub is a device with no
+HID interface.
+
+A device on a lower-numbered port that the host cannot use no longer
+hides the ports after it (issue #18): `usb_hid_class`'s `unsupported` is
+wired to the port's `skip`, which marks that hub port, takes the device
+off the bus so its address is free, and carries the scan on to the next
+port; a device behind the hub that fails a request marks its port the
+same way. The mark is kept across the restart, so the scan still reaches
+the later ports. This is what let the pad on the dock's port 4 be found
+past the dock's own full-speed device on port 1.
+
+> CHECKED: `a_skipped_device_does_not_hide_the_ports_after_it` reaches a
+> pad on port 4 past a vendor-class device on port 1, and
+> `without_the_skip_a_hidden_port_stays_hidden` is the same with the
+> skip's mask branch turned off — it never connects. On a part this is
+> the arrangement issue #18 describes.
 
 `HUB = 0` leaves all of it out, for 164 lookup tables.
 
