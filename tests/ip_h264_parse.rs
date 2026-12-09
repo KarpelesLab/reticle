@@ -520,7 +520,9 @@ fn structure(tokens: &[u32]) -> Vec<Picture> {
                 ));
                 i += 1;
             }
-            0x02..=0x0F => {
+            // SPS and slice tokens, and SPS_POC1 (the pic_order_cnt_type 1
+            // parameters, behind SPS_POC), all inside a picture.
+            0x02..=0x0F | 0x1A => {
                 assert!(in_pic, "slice token {t:08x} outside a picture at {i}");
                 i += 1;
             }

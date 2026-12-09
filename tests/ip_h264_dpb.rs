@@ -886,6 +886,11 @@ fn run(design: &Design, s: &Sequence, reorder: u64, rng: &mut Rng, what: &str) -
         b.set("flush", 1, u64::from(all_in));
         b.settle();
 
+        // SPS_POC1 tokens (the pic_order_cnt_type 1 parameters) are read by
+        // the dpb and not forwarded, so they never appear at the output.
+        while passed < s.tokens.len() && s.tokens[passed].0 >> 24 == 0x1A {
+            passed += 1;
+        }
         let took = iv && b.get("in_ready") == 1;
         if or && b.get("out_valid") == 1 {
             let (want, check) = &s.tokens[passed];
@@ -1119,6 +1124,105 @@ fn dpb_matches_the_model_on_random_sequences() {
         modified > 200 && long_named > 20,
         "no modification was drawn"
     );
+}
+
+/// pic_order_cnt_type 1 (8.2.1.2): the expected count from the SPS_POC1
+/// tokens' offset cycle, and the output order it makes. This is the one
+/// clause the model of `dpb_matches_the_model_on_random_sequences` does
+/// not reach (it draws types 0 and 2), so it is pinned here on a fixed
+/// sequence instead.
+///
+/// Four I pictures, cycle `offset_for_ref_frame` [1, 1]
+/// (ExpectedDeltaPerPicOrderCntCycle 2, partial sums 1 and 2) with
+/// delta_pic_order_cnt[0] 0, 3, 0, 3. 8.2.1.2 gives expectedPicOrderCnt
+/// 0, 1, 2, 3 (the fourth needs picOrderCntCycleCnt 1, so the serial
+/// multiply runs), and the deltas make the order counts 0, 4, 2, 6:
+/// decoded in that order, displayed 0, 2, 4, 6. The same counts and the
+/// same output order the system ffmpeg gives `craft_poc1_reorder`, which
+/// `tests/h264_model.rs` holds the model to; here the hardware alone is
+/// held to the counts and the order, with `status` staying zero (so the
+/// old `status[5]`, "pic_order_cnt_type 1", is gone).
+///
+/// Would catch: a wrong expected count (the divide, the multiply, the
+/// per-entry partial sum, offset_for_non_ref_pic), the display order not
+/// following the count, an SPS_POC1 token forwarded instead of read, or
+/// `status[5]` still raised. Would not catch: a non-reference picture's
+/// offset (none here), or a cycle longer than one turn's worth that the
+/// model does not also mis-handle.
+#[test]
+fn dpb_orders_a_pic_order_cnt_type1_sequence() {
+    let design = design();
+    let seq = Seq {
+        max_frame_num: 16,
+        max_poc_lsb: 16,
+        poc_type: 1,
+        max_refs: 4,
+        w_mbs: 2,
+        h_mbs: 2,
+        level: 30,
+    };
+    let deltas = [0i64, 3, 0, 3];
+    let pocs = [0i64, 4, 2, 6];
+    let mut tokens: Vec<(u32, Check)> = Vec::new();
+    let mut pictures: Vec<Expect> = Vec::new();
+    for k in 0..4usize {
+        let idr = k == 0;
+        let frame_num = k as u32;
+        tokens.push((tok(0x01, (seq.w_mbs << 12) | seq.h_mbs), Check::Nothing));
+        tokens.push((
+            tok(
+                0x07,
+                (66 << 16) | (seq.level << 8) | ((seq.max_refs as u32) << 3) | 4,
+            ),
+            Check::Nothing,
+        ));
+        // SPS_POC: pic_order_cnt_type 1, log2_max_frame_num 4.
+        tokens.push((tok(0x08, (1 << 22) | (4 << 17) | (1 << 10)), Check::Nothing));
+        // SPS_POC1: cycle length 2, offset_for_non_ref_pic 0,
+        // offset_for_top_to_bottom_field 0, then the partial sums 1 and 2.
+        tokens.push((tok(0x1A, 2), Check::Nothing));
+        tokens.push((tok(0x1A, 0), Check::Nothing));
+        tokens.push((tok(0x1A, 0), Check::Nothing));
+        tokens.push((tok(0x1A, 1), Check::Nothing));
+        tokens.push((tok(0x1A, 2), Check::Nothing));
+        tokens.push((tok(0x09, 0), Check::Nothing));
+        // I slice, a reference.
+        tokens.push((
+            tok(0x02, (2 << 20) | (u32::from(idr) << 19) | (1 << 17)),
+            Check::Nothing,
+        ));
+        tokens.push((tok(0x06, 0), Check::Start(k)));
+        // SLICE_POC subtype 2: delta_pic_order_cnt[0].
+        tokens.push((
+            tok(0x0A, (2 << 22) | (deltas[k] as u32 & 0x3F_FFFF)),
+            Check::Nothing,
+        ));
+        tokens.push((tok(0x05, frame_num), Check::Nothing));
+        tokens.push((tok(0x0E, 0), Check::Nothing));
+        tokens.push((tok(0x03, 26 << 16), Check::List(vec![])));
+        tokens.push((tok(0x04, 0), Check::Nothing));
+        tokens.push((tok(0x10, 0), Check::Nothing));
+        tokens.push((tok(0x19, 0), Check::Nothing));
+        tokens.push((tok(0x3F, 0), Check::Nothing));
+        tokens.push((tok(0x40, 0), Check::Nothing));
+        tokens.push((tok(0x41, 0), Check::End(k)));
+        pictures.push(Expect {
+            poc: pocs[k],
+            period: 0,
+            refs: (0..k).collect(),
+            idr,
+            no_output_of_prior_pics: false,
+        });
+    }
+    let s = Sequence {
+        seq,
+        tokens,
+        pictures,
+    };
+    let mut rng = Rng(0x0D80_0B5E_ED00_1A01);
+    let shown = run(&design, &s, 2, &mut rng, "type1");
+    in_output_order(&s, &shown, "type1");
+    assert_eq!(shown, vec![0, 2, 1, 3], "type1: display order");
 }
 
 /// no_output_of_prior_pics_flag (C.4.4): the pictures still waiting when
