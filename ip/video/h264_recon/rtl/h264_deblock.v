@@ -382,14 +382,17 @@ module h264_deblock #(
                             : (filt_inner && !(f_luma && t8x8 && f_eb[0]));
     wire [2:0] op_bs = edge_on ? op_bs_raw : 3'd0;
 
-    // indexA and indexB (8-453 to 8-455) of the plane's three kinds of
-    // edge: inside the macroblock, its left edge and its top edge, with
-    // the macroblock on the other side's QP in qPav. They are registers,
-    // two cycles behind the plane they are made for, so that plane is
-    // the one of the line two cycles on. The QPs and offsets they are
-    // made of are registered first: the descriptor's ring is a block
-    // RAM, which answers 2.2 ns into the cycle.
-    reg  [5:0] qq_r, ql_r, qt_r;
+    // indexA and indexB (8-453 to 8-455) of the line two cycles on, with
+    // the QP of the macroblock on the other side of its edge in qPav:
+    // this one's inside it, the left one's on its left edge, the one
+    // above's on its top edge. A register, two cycles behind the line it
+    // is made for, since a line starts every cycle of PH_FILT; before
+    // that phase it is made for its first line, on the left edge. The
+    // QPs and offsets it is made of are registered first: the
+    // descriptor's ring is a block RAM, which answers 2.2 ns into the
+    // cycle. (Until 10 December 2026 all three kinds of edge had their
+    // indices made every cycle, and the line's edge chose among them.)
+    reg  [5:0] qq_r, qn_r;
     reg  signed [4:0] oa_r, ob_r;
     function [11:0] index_ab;             // {indexA, indexB}
         input [5:0] qp_p;
@@ -405,29 +408,29 @@ module h264_deblock #(
         end
     endfunction
 
-    // The plane of the line two cycles on: luma until t 126, Cb to 158.
-    wire [1:0] ix_plane = (ph != PH_FILT) ? 2'd0 :
-                          (t < 8'd126) ? 2'd0 : (t < 8'd158) ? 2'd1 : 2'd2;
+    // The line two cycles on, as PH_FILT's t numbers lines (above).
+    wire [7:0] ix_t     = (ph != PH_FILT) ? 8'd0 : t + 8'd2;
+    wire       ix_luma  = !ix_t[7];
+    wire       ix_vert  = ix_luma ? !ix_t[6] : !ix_t[4];
+    wire       ix_mbe   = ix_luma ? (ix_t[5:4] == 2'd0) : !ix_t[3];
+    wire [1:0] ix_plane = ix_luma ? 2'd0 : (ix_t[5] ? 2'd2 : 2'd1);
     wire [5:0] qp_q = (ix_plane == 2'd0) ? qp_y : (ix_plane == 2'd1) ? qp_cb : qp_cr;
     wire [5:0] qp_l = (ix_plane == 2'd0) ? qp_y_left : (ix_plane == 2'd1) ? qp_cb_left : qp_cr_left;
     wire [5:0] qp_t = (ix_plane == 2'd0) ? qp_y_top  : (ix_plane == 2'd1) ? qp_cb_top  : qp_cr_top;
-    reg  [11:0] ix_in, ix_left, ix_top;
+    wire [5:0] qp_n = !ix_mbe ? qp_q : ix_vert ? qp_l : qp_t;
+    reg  [11:0] f_ix;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            ix_in <= 12'd0; ix_left <= 12'd0; ix_top <= 12'd0;
-            qq_r <= 6'd0; ql_r <= 6'd0; qt_r <= 6'd0; oa_r <= 5'sd0; ob_r <= 5'sd0;
+            f_ix <= 12'd0;
+            qq_r <= 6'd0; qn_r <= 6'd0; oa_r <= 5'sd0; ob_r <= 5'sd0;
         end else begin
-            qq_r    <= qp_q;
-            ql_r    <= qp_l;
-            qt_r    <= qp_t;
-            oa_r    <= off_a;
-            ob_r    <= off_b;
-            ix_in   <= index_ab(qq_r, qq_r);
-            ix_left <= index_ab(ql_r, qq_r);
-            ix_top  <= index_ab(qt_r, qq_r);
+            qq_r <= qp_q;
+            qn_r <= qp_n;
+            oa_r <= off_a;
+            ob_r <= off_b;
+            f_ix <= index_ab(qn_r, qq_r);
         end
     end
-    wire [11:0] f_ix = !mb_edge ? ix_in : (f_vert ? ix_left : ix_top);
 
     // -----------------------------------------------------------------
     // Emission
