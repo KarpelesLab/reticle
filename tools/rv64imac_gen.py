@@ -59,6 +59,11 @@ the model sees (the model caches none), and the test slots' PTEs are
 read back in M after each excursion so that what the hart did to A and D
 is in the trace.
 
+A second platform, "spike" (`build(..., platform="spike")`), makes the
+same programs for Spike's memory map, for `tools/rv64imac_spike.py`:
+SPIKE_CLINT below says what changes. It never changes a "reticle"
+program, so the committed corpus is the same with or without it.
+
 Imported by `rv64imac_model.py` for its `gen` and `corpus` commands.
 """
 
@@ -86,6 +91,17 @@ BAD_GIGA = 0x8000_0000
 NO_MAP = 0xC000_0000
 HIGH = 0xFFFF_FFC0_0000_0000
 DEV = model.DEV_BASE
+
+# The Spike platform (`Gen(..., platform="spike")`, for
+# tools/rv64imac_spike.py): the same memory at 0, but no device page.
+# Interrupt lines are Spike's CLINT -- MSI is `msip`, MTI is `mtimecmp`
+# set to 0 (raised: `mtime` is never below it) or to all ones (lowered:
+# `mtime` never reaches it) -- and the halt is a store of 1 to `tohost`.
+# The CLINT is megapage-aligned, so U_DEV maps it as it maps DEV.
+SPIKE_CLINT = 0x0200_0000
+SPIKE_MTIMECMP = 0x4000                 # its offset from the CLINT
+SPIKE_TOHOST = 0xF_F000
+SPIKE_ROM, SPIKE_ROM_END = 0x1000, 0x2000  # its boot ROM, not RAM
 
 ZERO, RA, SP, GP, TP, S0, T6 = 0, 1, 2, 3, 4, 8, 31
 FREE = [1, 5, 6, 7] + list(range(9, 31))
@@ -379,8 +395,12 @@ class Asm:
 
     def la(self, rd, target, bias=0):
         """auipc + addi: the address of a label, plus `bias`."""
-        self.emit32(enc_u(0x17, rd, 0))
-        self.emit32(lambda pc, labels: enc_i(0x13, 0, rd, rd, labels[target] - (pc - 4) + bias))
+        def parts(pc, labels):
+            off = labels[target] - pc + bias
+            low = model.sx(off, 12)
+            return (off - low) >> 12, low
+        self.emit32(lambda pc, labels: enc_u(0x17, rd, parts(pc, labels)[0]))
+        self.emit32(lambda pc, labels: enc_i(0x13, 0, rd, rd, parts(pc - 4, labels)[1]))
 
     def low20(self, rd):
         """rd & 0xfffff, the physical address of any code alias."""
@@ -415,7 +435,14 @@ def frame_words(rng, letters):
 
 
 class Gen:
-    def __init__(self, kind, seed, letters, ad):
+    def __init__(self, kind, seed, letters, ad, platform="reticle"):
+        # "reticle" is the model's own platform; "spike" is the one
+        # above. A Spike variant draws its choices as the program for the
+        # model does until its first WFI item, which it must build
+        # differently (`i_wfi`); from there on it is a program of its own.
+        # "reticle" programs are unchanged by the option's existence.
+        self.spike = platform == "spike"
+        self.devbase = SPIKE_CLINT if self.spike else DEV
         self.rng = random.Random("rv64/%s/%d/%s/%s" % (kind, seed, letters, ad))
         self.cfg = model.Config(letters, ad=ad)
         self.kind = kind
@@ -427,7 +454,7 @@ class Gen:
         self.mode = "M"
         self.sv39 = False
         self.alias = 0              # what code and data addresses are offset by
-        self.dev = DEV              # the devices' address in this mode
+        self.dev = self.devbase     # the devices' address in this mode
         self.tw = self.tsr = self.tvm = False
         self.counteren = (0, 0)     # mcounteren, scounteren
         # An "async" program runs with interrupts enabled and never raises
@@ -487,7 +514,7 @@ class Gen:
             (PT_L1 + 8 * 0, pte(PT_L0 >> 12, PTE_V)),
             (PT_L1 + 8 * 1, pte(0, RWXAD | PTE_U)),
             (PT_L1 + 8 * 2, pte(1, PTE_V | PTE_R | PTE_W | PTE_U | PTE_A | PTE_D)),
-            (PT_L1 + 8 * 3, pte(DEV >> 12, PTE_V | PTE_R | PTE_W | PTE_U | PTE_A | PTE_D)),
+            (PT_L1 + 8 * 3, pte(self.devbase >> 12, PTE_V | PTE_R | PTE_W | PTE_U | PTE_A | PTE_D)),
         ]
         for addr, value in entries:
             a.li(TP, addr)
@@ -556,8 +583,9 @@ class Gen:
             a.emit32(MRET)
         a.jal(0, p + "out")
         a.label(p + "irq")
-        a.lui(7, DEV >> 12)
-        a.store("sd", 0, 7, 0x10)
+        if not self.spike:
+            a.lui(7, DEV >> 12)
+            a.store("sd", 0, 7, 0x10)
         if level == "m":
             a.csrw(C["mip"], 0)
         else:
@@ -567,6 +595,14 @@ class Gen:
             a.op("sll", 7, 7, 6)
             a.csr("csrrc", 0, C["sie"], 7)
             a.csr("csrrci", 0, C["sip"], 2)
+        if self.spike:
+            # The CLINT's lines down, with the two registers the handler
+            # has saved.
+            a.lui(7, SPIKE_CLINT >> 12)
+            a.store("sw", 0, 7, 0)
+            a.lui(7, (SPIKE_CLINT + SPIKE_MTIMECMP) >> 12)
+            a.opi("addi", 6, 0, -1)
+            a.store("sd", 6, 7, 0)
         a.label(p + "out")
         a.load("ld", 6, 5, 0)
         a.load("ld", 7, 5, 8)
@@ -586,8 +622,21 @@ class Gen:
                 a.jal(0, level + "_handler")
         self.handler("m")
         self.handler("s")
+        if self.spike:
+            # Spike's boot ROM is at [0x1000, 0x2000): nothing of the
+            # program may be there.
+            if a.pc > SPIKE_ROM:
+                raise model.ModelError("the handlers run into Spike's boot ROM")
+            a.skip(SPIKE_ROM_END - a.pc)
 
         a.label("start")
+        if self.spike:
+            # Spike's mtimecmp does not start at all ones.
+            self.set_lines(0, SPIKE_CLINT)
+            if self.cfg.ad == "hw":
+                # Svadu: the hart updates A and D once menvcfg.ADUE is set.
+                a.li(TP, 1 << 61)
+                a.csr("csrrs", 0, C["menvcfg"], TP)
         a.li(TP, SAVE_M)
         a.csrw(C["mscratch"], TP)
         a.li(TP, SAVE_S)
@@ -613,8 +662,13 @@ class Gen:
         a = self.asm
         a.li(TP, model.ST_MPRV)
         a.csr("csrrc", 0, C["mstatus"], TP)
-        a.lui(TP, DEV >> 12)
-        a.store("sw", 0, TP, 0)
+        if self.spike:
+            a.li(TP, SPIKE_TOHOST)
+            a.opi("addi", T6, 0, 1)
+            a.store("sd", T6, TP, 0)
+        else:
+            a.lui(TP, DEV >> 12)
+            a.store("sw", 0, TP, 0)
         a.label("spin")
         a.jal(0, "spin")
 
@@ -946,6 +1000,10 @@ class Gen:
             addr = rng.choice(self.CSR_RW)
         name = rng.choice(list(F3_CSR))
         src = rng.randint(0, 31) if name.endswith("i") else self.src()
+        if self.spike and addr in (0x5A8, 0x7A0):
+            # Spike has `scontext` and `tselect` (Sdtrig) even with no
+            # triggers; the model has neither (C7).
+            addr = 0xFFF
         a.csr(name, self.rd(), addr, src)
 
     def i_status(self):
@@ -966,18 +1024,25 @@ class Gen:
         """`time` after the program sets it, and `instret`, in modes where
         they may or may not be visible. `cycle` only where it traps."""
         a, rng = self.asm, self.rng
-        if self.mode == "M":
+        value = rng.getrandbits(64 if self.mode == "M" else 40)
+        if self.spike:
+            pass                # Spike's time runs on its own: see below
+        elif self.mode == "M":
             a.lui(TP, DEV >> 12)
-            a.li(T6, rng.getrandbits(64))
+            a.li(T6, value)
             a.store("sd", T6, TP, 0x20)
         else:
             a.li(TP, self.dev)
-            a.li(T6, rng.getrandbits(40))
+            a.li(T6, value)
             a.store("sd", T6, TP, 0x20)
         choices = [C["time"], C["instret"]]
         m, s = self.counteren
         if self.mode == "S" and not m & 1 or self.mode == "U" and not m & s & 1:
             choices.append(C["cycle"])
+        time_traps = self.mode == "S" and not m & 2 or self.mode == "U" and not m & s & 2
+        if self.spike and not time_traps:
+            # `time` only where reading it traps: Spike's runs on its own.
+            choices[0] = C["instret"]
         a.csr("csrrs", self.rd(), rng.choice(choices), 0)
 
     def i_atomic(self):
@@ -1050,7 +1115,16 @@ class Gen:
                 while True:
                     word = rng.getrandbits(30) << 2 | 3
                     if word & 0x7F not in (0x63, 0x67, 0x6F, 0x23, 0x2F, 0x73, 0x0F) \
-                            and (word >> 7 & 31) not in (SP, GP, TP, S0):
+                            and (word >> 7 & 31) not in (SP, GP, TP, S0) \
+                            and not (self.spike and (word & 0x7F == 0x03
+                                                     or (word >> 7 & 31) not in self.free)):
+                        # (Spike: no load either. Its address is random,
+                        # and outside RAM Spike raises an access fault
+                        # where the model's platform reads zero, C4. Nor
+                        # a destination outside `free`: a loop's counter
+                        # was overwritten once, and the program never
+                        # halted. The same could happen to "reticle"
+                        # programs; none in the corpus does.)
                         break
                 a.emit32(word)
 
@@ -1090,6 +1164,35 @@ class Gen:
             return self.rng.choice([1, 2, 4, 8])
         return self.rng.randint(1, 15)
 
+    def set_lines(self, lines, base, reg=T6):
+        """Spike: the CLINT lines that model lines `lines` stand for,
+        through the CLINT at `base` as this mode sees it. MEI folds onto
+        MSI; SEI has no line a program can raise in Spike, so it is
+        dropped. Leaves TP pointing at mtimecmp."""
+        a = self.asm
+        msi = 1 if lines & (model.LINE_MSI | model.LINE_MEI) else 0
+        mti = lines & model.LINE_MTI
+        a.li(TP, base)
+        a.opi("addi", reg, 0, msi)
+        a.store("sw", reg, TP, 0)
+        a.li(TP, base + SPIKE_MTIMECMP)
+        a.opi("addi", reg, 0, 0 if mti else -1)
+        a.store("sd", reg, TP, 0)
+        if lines and self.mode != "U":
+            # Spike takes an interrupt raised by a store some time later,
+            # as the manual allows, but must evaluate at once after an
+            # explicit write to mstatus: a write of no bits is one.
+            a.opi("addi", reg, 0, 0)
+            a.csr("csrrs", 0, C["mstatus" if self.mode == "M" else "sstatus"], reg)
+
+    @staticmethod
+    def spike_lines(lines):
+        """`lines` as Spike can raise them, never none: what `set_lines`
+        raises, or MSI if it would raise nothing (an SEI alone)."""
+        if not lines & (model.LINE_MSI | model.LINE_MEI | model.LINE_MTI):
+            return model.LINE_MSI
+        return lines
+
     def i_irq(self):
         """Lines raised through the device, and in M the software bits of
         mip, then all cleared."""
@@ -1108,16 +1211,22 @@ class Gen:
             if rng.random() < 0.5:
                 a.csr("csrrsi", 0, C["sstatus"], 2)
         reg = self.reg()
-        a.li(TP, self.dev)
-        a.opi("addi", reg, 0, self.lines())
-        a.store("sd", reg, TP, 0x10)
+        if self.spike:
+            self.set_lines(self.lines(), self.dev, reg)
+        else:
+            a.li(TP, self.dev)
+            a.opi("addi", reg, 0, self.lines())
+            a.store("sd", reg, TP, 0x10)
         for _ in range(rng.randint(0, 3)):
             self.i_alu()
         if rng.random() < 0.5 and self.mode == "M":
             a.csr("csrrsi", 0, C["mstatus"], 8)
             self.i_alu()
-        a.li(TP, self.dev)
-        a.store("sd", 0, TP, 0x10)
+        if self.spike:
+            self.set_lines(0, self.dev)
+        else:
+            a.li(TP, self.dev)
+            a.store("sd", 0, TP, 0x10)
         if self.mode == "M":
             a.csrw(C["mip"], 0)
 
@@ -1131,10 +1240,31 @@ class Gen:
             a.li(TP, 0xAAA)
             a.csr("csrrs", 0, C["mie"], TP)
             if rng.random() < 0.5:
-                a.csr(rng.choice(["csrrsi", "csrrci"]), 0, C["mstatus"], 8)
+                op = rng.choice(["csrrsi", "csrrci"])
+                if not self.spike:
+                    a.csr(op, 0, C["mstatus"], 8)
             lines = self.lines()
         else:
             lines = rng.choice([1, 2, 4, 3, 7])    # M lines: mie has them (see excursion)
+        if self.spike:
+            # Nothing in Spike raises a line while the hart sleeps, so the
+            # lines go up first, with MIE clear: WFI then finds an
+            # interrupt pending and enabled in mie, and retires at once
+            # (C2), and the interrupt is taken when MIE is set after it.
+            # In S, where an M interrupt cannot be masked, WFI would have
+            # nothing to wait for once it is taken: none there.
+            if self.mode != "M":
+                self.i_alu()
+                return
+            a.csr("csrrci", 0, C["mstatus"], 8)
+            self.set_lines(self.spike_lines(lines), self.dev, reg)
+            a.emit32(WFI)
+            self.i_alu()
+            if rng.random() < 0.5:
+                a.csr("csrrsi", 0, C["mstatus"], 8)
+                self.i_alu()
+            self.set_lines(0, self.dev)
+            return
         a.li(TP, self.dev)
         a.opi("addi", reg, 0, lines)
         a.store("sd", reg, TP, 0x18)
@@ -1320,6 +1450,14 @@ class Gen:
         va_i = SLOT_VA + i * 0x1000 + off
         va_j = SLOT_VA + j * 0x1000 + rng.randrange(0x100, 0xF00, 8)
         case = rng.choice(["dup", "invalid", "upgrade", "dirty", "mxr", "stale", "straddle"])
+        if case == "dup" and self.spike and 1 in (i, j):
+            # The megapage maps slot 1 onto physical 0x1000, Spike's boot
+            # ROM, which the model does not have.
+            i, j = (2 if i == 1 else i), (3 if j == 1 else j)
+            if i == j:
+                j = 4
+            va_i = SLOT_VA + i * 0x1000 + (va_i & 0xFFF)
+            va_j = SLOT_VA + j * 0x1000 + (va_j & 0xFFF)
         if case == "straddle" and not self.cfg.c:
             case = "stale"
 
@@ -1482,12 +1620,16 @@ class Gen:
         if both:
             # A machine line up as well: MIE is clear here, so both wait
             # for the MRET, and the machine interrupt must be taken first.
-            a.li(TP, DEV)
-            a.opi("addi", T6, 0, rng.choice([1, 2, 4]))
-            a.store("sd", T6, TP, 0x10)
+            lines = rng.choice([1, 2, 4])
+            if self.spike:
+                self.set_lines(lines, SPIKE_CLINT)
+            else:
+                a.li(TP, DEV)
+                a.opi("addi", T6, 0, lines)
+                a.store("sd", T6, TP, 0x10)
         # Where code, data and devices are.
         alias = {"s_bare": 0, "s_ident": 0, "s_high": HIGH, "u_bare": 0, "u_sv39": U_ALIAS}[variant]
-        dev = {"s_high": HIGH + DEV, "u_sv39": U_DEV}.get(variant, DEV)
+        dev = {"s_high": HIGH + self.devbase, "u_sv39": U_DEV}.get(variant, self.devbase)
         entry = a.new_label()
         a.li(GP, alias + DATA)
         a.li(S0, alias + DATA_S0)
@@ -1506,23 +1648,26 @@ class Gen:
         self.mode, self.sv39, self.alias, self.dev = mode, sv39, alias, dev
         for _ in range(rng.randint(3, 10)):
             self.item(simple=False)
-        self.mode, self.sv39, self.alias, self.dev = "M", False, 0, DEV
+        self.mode, self.sv39, self.alias, self.dev = "M", False, 0, self.devbase
         a.emit32(ECALL)
         # Back in M, at the physical address after the ECALL.
         a.li(GP, DATA)
         a.li(S0, DATA_S0)
         a.li(SP, DATA_SP)
         a.csrw(C["mip"], 0)
-        a.lui(TP, DEV >> 12)
-        a.store("sd", 0, TP, 0x10)
+        if self.spike:
+            self.set_lines(0, SPIKE_CLINT)
+        else:
+            a.lui(TP, DEV >> 12)
+            a.store("sd", 0, TP, 0x10)
         if sv39:
             self.read_slots()
         self.tw = self.tsr = self.tvm = False
 
 
-def build(kind, seed, letters, size, ad="hw"):
+def build(kind, seed, letters, size, ad="hw", platform="reticle"):
     """A program: its words by word index, as a dictionary."""
-    gen = Gen(kind, seed, letters, ad)
+    gen = Gen(kind, seed, letters, ad, platform)
     gen.prologue()
     for _ in range(size):
         gen.item()

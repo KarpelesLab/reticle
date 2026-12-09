@@ -138,7 +138,10 @@ New with RV64, S mode and Sv39:
       its physical address lies in that doubleword. SC is translated and
       checked as a store whether or not it will succeed (so it can page
       fault, after the alignment check); when it fails it writes nothing
-      and updates no A or D bit.
+      and updates no A or D bit. (`Config(lr_exact=True)` narrows the
+      reservation set to the LR's own address, as Spike has it; the
+      manual allows either, tools/rv64imac_model.md "Compared with
+      Spike".)
   N14. SFENCE.VMA is illegal in U mode, and in S mode when TVM=1;
       otherwise it has no effect in this model, which caches no
       translation. Generated programs fence after every page-table
@@ -289,8 +292,11 @@ def bits(word, hi, lo):
 class Config:
     """Which optional unprivileged parts the hart has, and its choices."""
 
-    def __init__(self, letters="mac", ad="hw", asid_bits=0):
+    def __init__(self, letters="mac", ad="hw", asid_bits=0, lr_exact=False):
         self.letters = letters
+        # N13's reservation set: the LR's doubleword, or (lr_exact, as
+        # Spike has it) only an SC to the LR's own address succeeds.
+        self.lr_exact = lr_exact
         self.mul = "m" in letters or "z" in letters
         self.div = "m" in letters
         self.a = "a" in letters
@@ -664,7 +670,7 @@ class Hart:
         self.satp = 0
         self.mcycle = 0
         self.minstret = 0
-        self.reservation = None    # a physical doubleword address (N13)
+        self.reservation = None    # the LR's physical address (N13)
         self.intr_next = False
         self.table = list(BASE)
         if config.mul:
@@ -1169,7 +1175,7 @@ class Hart:
             a, _ = self.reads(rec, rs1, 0)
             size = 4 if name.endswith(".w") else 8
             value = self.load(rec, a, size, True)
-            self.reservation = (rec.mpaddr | (a & 7)) & ~7
+            self.reservation = rec.mpaddr | (a & 7)
             self.writes(rec, rd, value)
         elif name.startswith("sc."):
             a, b = self.reads(rec, rs1, rs2)
@@ -1178,7 +1184,9 @@ class Hart:
                 raise Trap(EXC_SMISALIGN, a)
             prv = self.data_privilege()
             pa = self.translate(a, STORE, prv, update=False)
-            if self.reservation is not None and pa & ~7 == self.reservation:
+            if self.reservation is not None and (
+                    pa == self.reservation if self.cfg.lr_exact
+                    else pa & ~7 == self.reservation & ~7):
                 pa = self.translate(a, STORE, prv)
                 self.store(rec, a, size, b, pa)
                 self.writes(rec, rd, 0)
