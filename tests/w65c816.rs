@@ -1570,3 +1570,194 @@ fn stalling_the_bus_changes_no_cycle() {
         assert!(slow.mem == free.mem, "memory differs with {pattern:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// The save-state round-trip
+// ---------------------------------------------------------------------------
+
+/// The core elaborated with its save-state restore path alive
+/// (`SS_ENABLE = 1`). At the default the `ss_i`/`ss_we` logic is dead, so
+/// a round-trip test must ask for it by parameter.
+fn design_ss(text: &str) -> Design {
+    let mut map = SourceMap::new();
+    let mut diags = Diagnostics::new();
+    let id = map.add(RTL.to_owned(), text).expect("the source fits");
+    let file = parse_source(
+        &mut map,
+        id,
+        Dialect::Verilog2005,
+        &mut NoIncludes,
+        &mut diags,
+    );
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    let options = ElabOptions::new(Dialect::Verilog2005)
+        .with_top("w65c816")
+        .with_param("SS_ENABLE", "1");
+    let design = elaborate(&[&file], &options, &mut diags);
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    design.expect("a design")
+}
+
+/// A short native-mode loop that never ends: it reads, adds to, and
+/// writes back a handful of direct-page bytes every pass, so the
+/// accumulator, the index, the flags and that memory all keep moving. It
+/// is the continuation's fuel — one wrong restored bit diverges within a
+/// pass or two.
+fn loop_program() -> BTreeMap<u32, u8> {
+    let mut mem = BTreeMap::new();
+    let bytes: &[(u32, &[u8])] = &[
+        (0x00_8000, &[0x18]),             //              clc
+        (0x00_8001, &[0xFB]),             //              xce            ; native
+        (0x00_8002, &[0xC2, 0x30]),       //        rep #$30       ; 16-bit A/X/Y
+        (0x00_8004, &[0xA2, 0xFF, 0x01]), //  ldx #$01FF
+        (0x00_8007, &[0x9A]),             //              txs
+        (0x00_8008, &[0xE6, 0x10]),       //  loop: inc $10
+        (0x00_800A, &[0xA5, 0x10]),       //        lda $10
+        (0x00_800C, &[0x69, 0x34, 0x12]), //  adc #$1234
+        (0x00_800F, &[0x85, 0x12]),       //        sta $12
+        (0x00_8011, &[0xA6, 0x12]),       //        ldx $12
+        (0x00_8013, &[0xE8]),             //              inx
+        (0x00_8014, &[0x86, 0x14]),       //        stx $14
+        (0x00_8016, &[0x45, 0x10]),       //        eor $10
+        (0x00_8018, &[0x85, 0x16]),       //        sta $16
+        (0x00_801A, &[0x4C, 0x08, 0x80]), //  jmp loop
+    ];
+    for (org, chunk) in bytes {
+        for (i, b) in chunk.iter().enumerate() {
+            mem.insert(org + u32::try_from(i).expect("small"), *b);
+        }
+    }
+    // The direct-page bytes the loop works on, so no read is undefined.
+    for addr in [0x00_0010, 0x00_0012, 0x00_0014, 0x00_0016] {
+        mem.insert(addr, 0);
+    }
+    // RES vector -> $8000.
+    mem.insert(0x00_FFFC, 0x00);
+    mem.insert(0x00_FFFD, 0x80);
+    mem
+}
+
+/// The compiled core wrapped with a flat memory and the save-state nets.
+struct Saver<'d> {
+    core: Core<'d>,
+    ss_o: NetHandle,
+    ss_i: NetHandle,
+    ss_we: NetHandle,
+    ram: BTreeMap<u32, u8>,
+}
+
+impl<'d> Saver<'d> {
+    fn boot(design: &'d Design, ram: BTreeMap<u32, u8>) -> Saver<'d> {
+        let core = Core::new(design);
+        let ss_o = core.sim.net("w65c816.ss_o").expect("ss_o");
+        let ss_i = core.sim.net("w65c816.ss_i").expect("ss_i");
+        let ss_we = core.sim.net("w65c816.ss_we").expect("ss_we");
+        let mut s = Saver {
+            core,
+            ss_o,
+            ss_i,
+            ss_we,
+            ram,
+        };
+        s.core.sim.set(s.ss_we, bit(false));
+        s
+    }
+
+    /// One bus cycle: answer a read from memory, take a write into it.
+    fn cycle(&mut self) {
+        let addr = u32::try_from(self.core.get(self.core.addr)).expect("24 bits") & 0xFF_FFFF;
+        let we = self.core.get(self.core.we) != 0;
+        let sel = self.core.get(self.core.vda) != 0 || self.core.get(self.core.vpa) != 0;
+        if we {
+            if sel {
+                let byte = u8::try_from(self.core.get(self.core.dout)).expect("eight bits");
+                self.ram.insert(addr, byte);
+            }
+        } else {
+            let byte = self.ram.get(&addr).copied().unwrap_or(0);
+            self.core.sim.set(self.core.din, word(8, u64::from(byte)));
+        }
+        self.core.sim.step();
+    }
+
+    fn state(&mut self) -> Logic {
+        self.core.sim.get(self.ss_o)
+    }
+
+    /// Loads a captured state, the core paused: one clock with `ss_we`
+    /// high and `ce` low, so the restore beats the functional update.
+    fn restore(&mut self, snapshot: &Logic) {
+        self.core.sim.set(self.ss_i, snapshot.clone());
+        self.core.sim.set(self.ss_we, bit(true));
+        self.core.sim.set(self.core.ce, bit(false));
+        self.core.sim.step();
+        self.core.sim.set(self.ss_we, bit(false));
+        self.core.sim.set(self.core.ce, bit(true));
+    }
+}
+
+/// Save the core mid-flight, run on, restore the save with memory put
+/// back as it was, and replay the same cycles: `ss_o` must retrace itself
+/// exactly, byte for byte.
+///
+/// This proves every bit named in `ss_o`/`ss_i` is both captured and
+/// reloaded, and that the capture and restore lists pack identically: a
+/// dropped, mis-ordered or mis-sized bit shows as a divergence on the
+/// first compared cycle, because the restored state would already differ
+/// from the save. Running the continuation free — no interrupts, the same
+/// looping program — is what makes it sharp: the accumulator, the index,
+/// the flags, the program counter and the direct-page bytes all evolve,
+/// so one wrong restored bit diverges within a pass or two.
+///
+/// It would NOT catch a true flip-flop left out of `ss_o` entirely unless
+/// that flop feeds one that is in it; the inventory was built exhaustive
+/// against exactly that. It drives no interrupt and no reset, so `nmi_q`
+/// and `nmi_pend` are exercised as held state here, not as an edge.
+#[test]
+fn a_saved_state_restores_and_the_core_retraces_itself() {
+    let Some(text) = rtl_text() else { return };
+    let design = design_ss(&text);
+
+    let mut saver = Saver::boot(&design, loop_program());
+    // Out of reset and several passes into the loop: a rich mid-flight
+    // state, the registers and memory well away from where they started.
+    for _ in 0..200 {
+        saver.cycle();
+    }
+
+    let snapshot = saver.state();
+    let reset_state = Saver::boot(&design, loop_program()).state();
+    assert_ne!(
+        snapshot, reset_state,
+        "the setup left the core at reset; the round-trip would be vacuous"
+    );
+    let ram_at_save = saver.ram.clone();
+
+    // Ground truth: the state each cycle for a while from the save point.
+    let ground: Vec<Logic> = (0..400)
+        .map(|_| {
+            saver.cycle();
+            saver.state()
+        })
+        .collect();
+
+    // Put the core and its memory back to the save and replay.
+    saver.restore(&snapshot);
+    saver.ram = ram_at_save;
+    assert_eq!(
+        saver.state(),
+        snapshot,
+        "restore did not reproduce the saved state"
+    );
+    let replay: Vec<Logic> = (0..400)
+        .map(|_| {
+            saver.cycle();
+            saver.state()
+        })
+        .collect();
+
+    assert_eq!(
+        ground, replay,
+        "the restored core did not retrace its state"
+    );
+}
