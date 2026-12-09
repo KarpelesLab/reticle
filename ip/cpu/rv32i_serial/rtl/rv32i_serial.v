@@ -303,71 +303,155 @@ module rv32i_serial #(
     wire [4:0]  rs2  = ir[24:20];
     wire [11:0] csra = ir[31:20];
 
-    wire is_lui   = (opc == 5'b01101);
-    wire is_auipc = (opc == 5'b00101);
-    wire is_jal   = (opc == 5'b11011);
-    wire is_jalr  = (opc == 5'b11001);
-    wire is_br    = (opc == 5'b11000);
-    wire is_ld    = (opc == 5'b00000);
-    wire is_st    = (opc == 5'b01000);
-    wire is_opi   = (opc == 5'b00100);
-    wire is_op    = (opc == 5'b01100);
-    wire is_fence = (opc == 5'b00011);
-    wire is_sys   = (opc == 5'b11100);
-    wire is_alu   = is_op | is_opi;
-    wire is_shift = is_alu & (f3[1:0] == 2'b01);
-    wire is_rsh   = is_op & (f3[1:0] == 2'b01);
-    wire is_slt   = is_alu & (f3[2:1] == 2'b01);
-    wire rd_nz    = (rd != 5'd0);
+    // The decode, of the word the fetch is taking, held beside ir: the
+    // control comes out of flip-flops for the whole instruction.
+    wire [31:0] dw = imem_rdata;
+    wire [4:0] d_opc = dw[6:2];
+    wire [2:0] d_f3 = dw[14:12];
+    wire [4:0] d_rd = dw[11:7];
+    wire [4:0] d_rs1 = dw[19:15];
+    wire [11:0] d_csra = dw[31:20];
+    wire d_is_lui   = (d_opc == 5'b01101);
+    wire d_is_auipc = (d_opc == 5'b00101);
+    wire d_is_jal   = (d_opc == 5'b11011);
+    wire d_is_jalr  = (d_opc == 5'b11001);
+    wire d_is_br    = (d_opc == 5'b11000);
+    wire d_is_ld    = (d_opc == 5'b00000);
+    wire d_is_st    = (d_opc == 5'b01000);
+    wire d_is_opi   = (d_opc == 5'b00100);
+    wire d_is_op    = (d_opc == 5'b01100);
+    wire d_is_fence = (d_opc == 5'b00011);
+    wire d_is_sys   = (d_opc == 5'b11100);
+    wire d_is_alu   = d_is_op | d_is_opi;
+    wire d_is_shift = d_is_alu & (d_f3[1:0] == 2'b01);
+    wire d_is_rsh   = d_is_op & (d_f3[1:0] == 2'b01);
+    wire d_is_slt   = d_is_alu & (d_f3[2:1] == 2'b01);
+    wire d_rd_nz    = (d_rd != 5'd0);
 
-    wire sys_priv  = is_sys & (f3 == 3'b000) & (ir[19:7] == 13'd0);
-    wire is_ecall  = HAS_CSR & sys_priv & (csra == 12'h000);
-    wire is_ebreak = HAS_CSR & sys_priv & (csra == 12'h001);
-    wire is_mret   = HAS_CSR & sys_priv & (csra == 12'h302);
-    wire is_wfi    = HAS_CSR & sys_priv & (csra == 12'h105);
-    wire is_csr    = HAS_CSR & is_sys & (f3[1:0] != 2'b00);
+    wire d_sys_priv  = d_is_sys & (d_f3 == 3'b000) & (dw[19:7] == 13'd0);
+    wire d_is_ecall  = HAS_CSR & d_sys_priv & (d_csra == 12'h000);
+    wire d_is_ebreak = HAS_CSR & d_sys_priv & (d_csra == 12'h001);
+    wire d_is_mret   = HAS_CSR & d_sys_priv & (d_csra == 12'h302);
+    wire d_is_wfi    = HAS_CSR & d_sys_priv & (d_csra == 12'h105);
+    wire d_is_csr    = HAS_CSR & d_is_sys & (d_f3[1:0] != 2'b00);
 
-    wire c_mstatus  = (csra == 12'h300);
-    wire c_misa     = (csra == 12'h301);
-    wire c_mie      = (csra == 12'h304);
-    wire c_mtvec    = (csra == 12'h305);
-    wire c_mstatush = (csra == 12'h310);
-    wire c_mscratch = (csra == 12'h340);
-    wire c_mepc     = (csra == 12'h341);
-    wire c_mcause   = (csra == 12'h342);
-    wire c_mtval    = (csra == 12'h343);
-    wire c_mip      = (csra == 12'h344);
-    wire c_id       = (csra[11:3] == 9'b1111_0001_0) & (csra[2:0] != 3'd0)
-                    & (csra[2:0] != 3'd6) & (csra[2:0] != 3'd7);
-    wire csr_ram    = c_mtvec | c_mscratch | c_mepc | c_mtval;
-    wire csr_known  = csr_ram | c_mstatus | c_misa | c_mie | c_mstatush | c_mcause
-                    | c_mip | c_id;
-    wire csr_wr     = (f3[1:0] == 2'b01) | (rs1 != 5'd0);
-    wire csr_bad    = ~csr_known | (csr_wr & (csra[11:10] == 2'b11));
-    wire [1:0] csr_slot = {~csra[6] | csra[1], csra[6] & csra[0]};
+    wire d_c_mstatus  = (d_csra == 12'h300);
+    wire d_c_misa     = (d_csra == 12'h301);
+    wire d_c_mie      = (d_csra == 12'h304);
+    wire d_c_mtvec    = (d_csra == 12'h305);
+    wire d_c_mstatush = (d_csra == 12'h310);
+    wire d_c_mscratch = (d_csra == 12'h340);
+    wire d_c_mepc     = (d_csra == 12'h341);
+    wire d_c_mcause   = (d_csra == 12'h342);
+    wire d_c_mtval    = (d_csra == 12'h343);
+    wire d_c_mip      = (d_csra == 12'h344);
+    wire d_c_id       = (d_csra[11:3] == 9'b1111_0001_0) & (d_csra[2:0] != 3'd0)
+                    & (d_csra[2:0] != 3'd6) & (d_csra[2:0] != 3'd7);
+    wire d_csr_ram    = d_c_mtvec | d_c_mscratch | d_c_mepc | d_c_mtval;
+    wire d_csr_known  = d_csr_ram | d_c_mstatus | d_c_misa | d_c_mie | d_c_mstatush | d_c_mcause
+                    | d_c_mip | d_c_id;
+    wire d_csr_wr     = (d_f3[1:0] == 2'b01) | (d_rs1 != 5'd0);
+    wire d_csr_bad    = ~d_csr_known | (d_csr_wr & (d_csra[11:10] == 2'b11));
+    wire [1:0] d_csr_slot = {~d_csra[6] | d_csra[1], d_csra[6] & d_csra[0]};
 
-    wire f7_zero = (ir[31:25] == 7'd0);
-    wire f7_alt  = (ir[31:25] == 7'b0100000);
-    wire opi_ok  = (f3 == 3'b001) ? f7_zero
-                 : (f3 == 3'b101) ? (f7_zero | f7_alt)
+    wire d_f7_zero = (dw[31:25] == 7'd0);
+    wire d_f7_alt  = (dw[31:25] == 7'b0100000);
+    wire d_opi_ok  = (d_f3 == 3'b001) ? d_f7_zero
+                 : (d_f3 == 3'b101) ? (d_f7_zero | d_f7_alt)
                  : 1'b1;
-    wire op_ok   = f7_zero | (f7_alt & ((f3 == 3'b000) | (f3 == 3'b101)));
-    wire enc_ok  = (ir[1:0] == 2'b11) & (
-          is_lui | is_auipc | is_jal
-        | (is_jalr & (f3 == 3'b000))
-        | (is_br & (f3[2:1] != 2'b01))
-        | (is_ld & (f3 != 3'b011) & (f3[2:1] != 2'b11))
-        | (is_st & ~f3[2] & (f3[1:0] != 2'b11))
-        | (is_opi & opi_ok)
-        | (is_op & op_ok)
-        | (is_fence & (f3[2:1] == 2'b00))
-        | is_ecall | is_ebreak | is_mret | is_wfi | is_csr);
-    wire illegal = HAS_CSR & (ILLEGAL != 0) & ~(enc_ok & ~(is_csr & csr_bad));
+    wire d_op_ok   = d_f7_zero | (d_f7_alt & ((d_f3 == 3'b000) | (d_f3 == 3'b101)));
+    wire d_enc_ok  = (dw[1:0] == 2'b11) & (
+          d_is_lui | d_is_auipc | d_is_jal
+        | (d_is_jalr & (d_f3 == 3'b000))
+        | (d_is_br & (d_f3[2:1] != 2'b01))
+        | (d_is_ld & (d_f3 != 3'b011) & (d_f3[2:1] != 2'b11))
+        | (d_is_st & ~d_f3[2] & (d_f3[1:0] != 2'b11))
+        | (d_is_opi & d_opi_ok)
+        | (d_is_op & d_op_ok)
+        | (d_is_fence & (d_f3[2:1] == 2'b00))
+        | d_is_ecall | d_is_ebreak | d_is_mret | d_is_wfi | d_is_csr);
+    wire d_illegal = HAS_CSR & (ILLEGAL != 0) & ~(d_enc_ok & ~(d_is_csr & d_csr_bad));
 
     // What the instruction takes after its first pass.
-    wire two_pass = is_br | (is_jalr & HAS_CSR) | is_rsh;
-    wire one_pass = ~(is_ld | is_st | is_csr | two_pass);
-    wire wr_exec  = (is_alu & ~is_rsh) | is_lui | is_auipc | is_jal | (is_jalr & ~HAS_CSR);
+    wire d_two_pass = d_is_br | (d_is_jalr & HAS_CSR) | d_is_rsh;
+    wire d_one_pass = ~(d_is_ld | d_is_st | d_is_csr | d_two_pass);
+    wire d_wr_exec  = (d_is_alu & ~d_is_rsh) | d_is_lui | d_is_auipc | d_is_jal | (d_is_jalr & ~HAS_CSR);
+    reg         is_lui;
+    reg         is_auipc;
+    reg         is_jal;
+    reg         is_jalr;
+    reg         is_br;
+    reg         is_ld;
+    reg         is_st;
+    reg         is_opi;
+    reg         is_op;
+    reg         is_alu;
+    reg         is_shift;
+    reg         is_rsh;
+    reg         is_slt;
+    reg         rd_nz;
+    reg         is_ecall;
+    reg         is_ebreak;
+    reg         is_mret;
+    reg         is_wfi;
+    reg         is_csr;
+    reg         c_mstatus;
+    reg         c_misa;
+    reg         c_mie;
+    reg         c_mtvec;
+    reg         c_mscratch;
+    reg         c_mepc;
+    reg         c_mcause;
+    reg         c_mtval;
+    reg         c_mip;
+    reg         csr_ram;
+    reg         csr_wr;
+    reg  [1:0]  csr_slot;
+    reg         illegal;
+    reg         enc_ok;
+    reg         two_pass;
+    reg         one_pass;
+    reg         wr_exec;
+    always @(posedge clk) begin
+        if (st_fetch & imem_ready) begin
+            is_lui     <= d_is_lui;
+            is_auipc   <= d_is_auipc;
+            is_jal     <= d_is_jal;
+            is_jalr    <= d_is_jalr;
+            is_br      <= d_is_br;
+            is_ld      <= d_is_ld;
+            is_st      <= d_is_st;
+            is_opi     <= d_is_opi;
+            is_op      <= d_is_op;
+            is_alu     <= d_is_alu;
+            is_shift   <= d_is_shift;
+            is_rsh     <= d_is_rsh;
+            is_slt     <= d_is_slt;
+            rd_nz      <= d_rd_nz;
+            is_ecall   <= d_is_ecall;
+            is_ebreak  <= d_is_ebreak;
+            is_mret    <= d_is_mret;
+            is_wfi     <= d_is_wfi;
+            is_csr     <= d_is_csr;
+            c_mstatus  <= d_c_mstatus;
+            c_misa     <= d_c_misa;
+            c_mie      <= d_c_mie;
+            c_mtvec    <= d_c_mtvec;
+            c_mscratch <= d_c_mscratch;
+            c_mepc     <= d_c_mepc;
+            c_mcause   <= d_c_mcause;
+            c_mtval    <= d_c_mtval;
+            c_mip      <= d_c_mip;
+            csr_ram    <= d_csr_ram;
+            csr_wr     <= d_csr_wr;
+            csr_slot   <= d_csr_slot;
+            illegal    <= d_illegal;
+            enc_ok     <= d_enc_ok;
+            two_pass   <= d_two_pass;
+            one_pass   <= d_one_pass;
+            wr_exec    <= d_wr_exec;
+        end
+    end
 
     // -----------------------------------------------------------------
     // The register store: 32 rows of N chunks, or 128 with CSR, read a
