@@ -205,7 +205,14 @@ fn tools() -> Option<Tools> {
         );
         return None;
     }
-    let base: Vec<String> = vec!["--target=riscv32-unknown-elf".into(), "-fuse-ld=lld".into()];
+    // clang 18 for a bare-metal RISC-V target reports `-nostartfiles` as
+    // an unused argument, which `-Werror` in `compile_c` turns into a
+    // failed compile; GCC uses the flag, so only clang is told to ignore it.
+    let base: Vec<String> = vec![
+        "--target=riscv32-unknown-elf".into(),
+        "-fuse-ld=lld".into(),
+        "-Wno-unused-command-line-argument".into(),
+    ];
     // A directory of this call's own: the tests of this file look for
     // their tools on several threads at once.
     static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
