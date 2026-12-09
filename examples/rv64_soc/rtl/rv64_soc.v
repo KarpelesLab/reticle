@@ -16,7 +16,7 @@
 //     port and the decoder's master port;
 //   * two ports out to main memory, one for fetches and one for data.
 //
-// Three modules, so that a simulator can take the system in two halves:
+// Three modules:
 //
 //   rv64_soc        the system: rv64_soc_base and rv64_soc_h264, joined
 //                   by the decoder's register port, master port and irq.
@@ -25,11 +25,12 @@
 //   rv64_soc_h264   h264_accel at the parameters this system builds it
 //                   with, and nothing else.
 //
-// Every output of h264_accel is a register, so nothing is combinational
-// across the join: tests/rv64_soc.rs runs rv64_soc_base on the compiled
-// engine and rv64_soc_h264 on the event-driven one (h264_recon is not
-// eligible for the compiled engine) and passes the join's wires between
-// them every clock, which is the same circuit as rv64_soc.
+// tests/rv64_soc.rs runs rv64_soc whole on the compiled engine where the
+// decoder takes part, and rv64_soc_base alone, its decoder window
+// answered from outside, for firmware that never touches the decoder.
+// (The split was made so that a simulator could run the decoder on the
+// event-driven engine beside a compiled base, when the compiled engine
+// did not take h264_accel's asynchronous reset out of logic; it now does.)
 //
 // Main memory is NOT in this file. It is the two `ram_*` ports, which a
 // testbench answers (tests/rv64_soc.rs keeps 64 MiB in a Rust vector) and

@@ -783,9 +783,12 @@ int main(u64 hartid, const u8 *dtb) {
             // read: the decoder may need it to go on (a stream that keeps
             // references and pictures waiting to be shown fills the
             // others), and while it waits for a slot it is quiet, which
-            // DONE counts. Given back only after the frame was read --
+            // DONE counted. Given back only after the frame was read --
             // 40 000 clocks and more here -- DONE rose with three pictures
-            // of craft_reorder still to come.
+            // of craft_reorder still to come. (The device now holds DONE
+            // off while two slots are out, so that version would see all
+            // of them too, only later; giving back early keeps the decoder
+            // busy while the core reads.)
             if (held >= 0) wr(R_RELEASE, (u64)held);
             held = (int)slot;
             u64 t1 = rdcycle();

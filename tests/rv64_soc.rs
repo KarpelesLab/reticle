@@ -6,7 +6,7 @@
 //! | Test | What it shows | Needs |
 //! |------|---------------|-------|
 //! | `the_project_resolves_and_elaborates` | the manifest builds from the five library packages it names (and what they depend on) and `rtl/rv64_soc.v` | nothing |
-//! | `the_whole_system_joins_the_decoder` | the top module itself, decoder inside, on the event-driven engine: the core reads the decoder's ID and PARAMS, the decoder fetches from RAM through the arbiter, its interrupt reaches the core as PLIC source 11 | nothing |
+//! | `the_two_engines_agree_on_the_whole_system` | the top module, decoder inside, on the event-driven and the compiled engine side by side, every net and memory element compared every clock: the core reads the decoder's ID and PARAMS, the decoder fetches from RAM through the arbiter, its interrupt reaches the core as PLIC source 11 | nothing |
 //! | `the_core_decodes_h264_through_the_device` | `sw/h264_bare.c` on the core decodes a P stream through the decoder, interrupt-driven, and prints each frame's MD5, which matches ffmpeg's; the RAM stalls and the arbiter is checked every clock | a RISC-V GCC, or clang with `ld.lld` |
 //! | `the_core_decodes_more_baseline_h264` (ignored) | the same for seven more streams | the same |
 //! | `bootrom_hex_is_the_stub_and_the_device_tree` | `sw/bootrom.hex` is `sw/bootrom.S` assembled with `sw/rv64_soc.dts` compiled into it | clang with the RISC-V back end, `ld.lld`, `llvm-objcopy`, `dtc` |
@@ -20,15 +20,15 @@
 //! the 16550's reset divisor too. Nothing reads the UART's registers to
 //! find out what was sent.
 //!
-//! The simulator is the compiled two-state engine for `rv64_soc_base`,
-//! the system without the decoder, and the event-driven engine for
-//! `rv64_soc_h264`, the decoder, which is not eligible for the compiled
-//! one (`h264_recon` has asynchronous-reset logic it does not take). The
-//! test joins the two halves every clock as `rv64_soc` joins them; every
-//! output of the decoder is a register, so that is the same circuit (see
-//! `Soc::step`), and `the_whole_system_joins_the_decoder` runs the top
-//! itself to show the join is the top's. The firmware tests run the base
-//! with the decoder absent: its window answers at once with zero. Main
+//! The simulator is the compiled two-state engine, on `rv64_soc` itself
+//! where the decoder takes part and on `rv64_soc_base`, the system
+//! without it, where it does not: the firmware tests run the base, whose
+//! decoder window answers at once with zero. (Until the compiled engine
+//! took asynchronous resets out of logic, the decoder ran on the
+//! event-driven engine beside the base, joined to it every clock; `git
+//! log` has that arrangement.) `the_two_engines_agree_on_the_whole_system`
+//! is what shows the compiled engine runs the whole system as the
+//! event-driven one does. Main
 //! memory is 64 MiB in a `Vec<u64>` answering both RAM ports with no
 //! wait state, or the data port with random ones where a test says so;
 //! the core, the ROM and the devices are the RTL. Each test that runs the
@@ -430,8 +430,8 @@ impl Rx {
 }
 
 /// The SoC with main memory, a serial receiver on `uart_tx` and a clock
-/// count: `rv64_soc_base` on the compiled engine, and the decoder either
-/// absent or `rv64_soc_h264` on the event-driven engine beside it.
+/// count, on the compiled engine: `rv64_soc`, decoder inside, or
+/// `rv64_soc_base` with the decoder absent.
 struct Soc<'d> {
     sim: CompiledSim<'d>,
     io: Io,
@@ -442,23 +442,23 @@ struct Soc<'d> {
     /// Echo the console to stdout as it arrives.
     echo: bool,
     join: Join,
-    /// `rv64_soc_h264`, when the decoder is present.
-    decoder: Option<Box<Decoder<'d>>>,
+    /// The decoder is inside (`rv64_soc`), not absent (`rv64_soc_base`).
+    decoder: bool,
+    /// Transfers on the decoder's master port, and how many were writes.
+    transfers: u64,
+    writes: u64,
     /// Wait states on the RAM data port, if any.
     stall: Option<Stall>,
 }
 
-/// `rv64_soc_base`'s side of the join with the decoder: the `h264_*`
-/// ports. With no decoder they are answered as nothing is: an access to
-/// the window at once, reading zero, writes dropped, the master port and
-/// the interrupt idle. That is what the firmware tests run with; none of
-/// that firmware touches the device.
+/// The nets between `rv64_soc_base` and the decoder: the base's `h264_*`
+/// ports, which in `rv64_soc` are wires of the same names. With no
+/// decoder they are answered as nothing is: an access to the window at
+/// once, reading zero, writes dropped, the master port and the interrupt
+/// idle. That is what the firmware tests run with; none of that firmware
+/// touches the device.
 struct Join {
     s_req: NetHandle,
-    s_we: NetHandle,
-    s_addr: NetHandle,
-    s_wdata: NetHandle,
-    s_be: NetHandle,
     s_rdata: NetHandle,
     s_ready: NetHandle,
     m_req: NetHandle,
@@ -466,7 +466,6 @@ struct Join {
     m_addr: NetHandle,
     m_wdata: NetHandle,
     m_be: NetHandle,
-    m_rdata: NetHandle,
     m_ready: NetHandle,
     irq: NetHandle,
     /// The arbiter's view, for checking its policy: who asks for RAM, and
@@ -476,17 +475,15 @@ struct Join {
 }
 
 impl Join {
-    fn new(sim: &CompiledSim<'_>) -> Join {
+    /// `base` is the path from the top to `rv64_soc_base`'s instance,
+    /// empty or `base.`.
+    fn new(sim: &CompiledSim<'_>, base: &str) -> Join {
         let net = |name: &str| {
             let path = format!("{}.{name}", sim.top_name());
             sim.net(&path).unwrap_or_else(|| panic!("no net {path}"))
         };
         Join {
             s_req: net("h264_s_req"),
-            s_we: net("h264_s_we"),
-            s_addr: net("h264_s_addr"),
-            s_wdata: net("h264_s_wdata"),
-            s_be: net("h264_s_be"),
             s_rdata: net("h264_s_rdata"),
             s_ready: net("h264_s_ready"),
             m_req: net("h264_m_req"),
@@ -494,30 +491,15 @@ impl Join {
             m_addr: net("h264_m_addr"),
             m_wdata: net("h264_m_wdata"),
             m_be: net("h264_m_be"),
-            m_rdata: net("h264_m_rdata"),
             m_ready: net("h264_m_ready"),
             irq: net("h264_irq"),
-            arb_req: net("arb.req"),
-            arb_gnt: net("arb.gnt"),
+            arb_req: net(&format!("{base}arb.req")),
+            arb_gnt: net(&format!("{base}arb.gnt")),
         }
     }
 
-    /// The base's outputs that are the decoder's inputs, in the order of
-    /// [`DECODER_INPUTS`].
-    fn inputs(&self) -> [NetHandle; 7] {
-        [
-            self.s_req,
-            self.s_we,
-            self.s_addr,
-            self.s_wdata,
-            self.s_be,
-            self.m_rdata,
-            self.m_ready,
-        ]
-    }
-
     /// The decoder's outputs, which are the base's inputs, with their
-    /// widths, in the order of [`DECODER_OUTPUTS`].
+    /// widths: what the testbench drives when the decoder is absent.
     fn outputs(&self) -> [(NetHandle, u32); 8] {
         [
             (self.s_rdata, 64),
@@ -529,85 +511,6 @@ impl Join {
             (self.m_be, 8),
             (self.irq, 1),
         ]
-    }
-}
-
-/// `rv64_soc_h264`'s inputs and their widths.
-const DECODER_INPUTS: [(&str, u32); 7] = [
-    ("s_req", 1),
-    ("s_we", 1),
-    ("s_addr", 12),
-    ("s_wdata", 64),
-    ("s_be", 8),
-    ("m_rdata", 64),
-    ("m_ready", 1),
-];
-/// `rv64_soc_h264`'s outputs, every one a register in `h264_accel`.
-const DECODER_OUTPUTS: [&str; 8] = [
-    "s_rdata", "s_ready", "m_req", "m_we", "m_addr", "m_wdata", "m_be", "irq",
-];
-
-/// `rv64_soc_h264` on the event-driven engine (`h264_recon` is not
-/// eligible for the compiled one), and its pins.
-struct Decoder<'d> {
-    sim: Simulator<'d>,
-    clk: NetHandle,
-    rst_n: NetHandle,
-    inputs: [NetHandle; 7],
-    outputs: [NetHandle; 8],
-    /// Transfers on its master port, and how many were writes.
-    transfers: u64,
-    writes: u64,
-}
-
-impl<'d> Decoder<'d> {
-    /// `rv64_soc_h264` out of the same elaborated design as the base, so
-    /// at the parameters `rtl/rv64_soc.v` gives it; held in reset.
-    fn new(design: &'d Design) -> Decoder<'d> {
-        let sim = Simulator::new(
-            design,
-            SimOptions {
-                top: Some(half(design, "rv64_soc_h264")),
-                ..SimOptions::default()
-            },
-        )
-        .unwrap_or_else(|d| panic!("rv64_soc_h264 does not simulate: {d:?}"));
-        let net = |name: &str| {
-            let path = format!("{}.{name}", sim.top_name());
-            sim.net(&path).unwrap_or_else(|| panic!("no net {path}"))
-        };
-        let inputs = DECODER_INPUTS.map(|(name, _)| net(name));
-        let outputs = DECODER_OUTPUTS.map(net);
-        let mut dec = Decoder {
-            clk: net("clk"),
-            rst_n: net("rst_n"),
-            sim,
-            inputs,
-            outputs,
-            transfers: 0,
-            writes: 0,
-        };
-        for (n, (_, w)) in inputs.iter().zip(DECODER_INPUTS) {
-            dec.sim.set(*n, Logic::from_u64(0, w));
-        }
-        dec.sim.set(dec.clk, Logic::from_u64(0, 1));
-        dec.sim.set(dec.rst_n, Logic::from_u64(0, 1));
-        dec
-    }
-
-    /// One rising edge, as `tests/ip_h264_accel.rs` takes it.
-    fn edge(&mut self) {
-        self.sim.run_for(4);
-        self.sim.set(self.clk, Logic::from_u64(1, 1));
-        self.sim.run_for(5);
-        self.sim.set(self.clk, Logic::from_u64(0, 1));
-    }
-
-    fn get(&self, net: NetHandle) -> u64 {
-        self.sim
-            .get(net)
-            .to_u64()
-            .unwrap_or_else(|| panic!("{} holds x or z", self.sim.net_name(net)))
     }
 }
 
@@ -656,16 +559,18 @@ impl<'d> Soc<'d> {
         Soc::with(design, dir, false, None)
     }
 
-    /// `rv64_soc_base` on the compiled engine, with the decoder joined to
-    /// it if `decoder`, and the RAM data port refusing three clocks in
+    /// `rv64_soc` on the compiled engine if `decoder`, else
+    /// `rv64_soc_base`, with the RAM data port refusing three clocks in
     /// ten if `stall_seed` is given.
     fn with(design: &'d Design, dir: &Path, decoder: bool, stall_seed: Option<u64>) -> Soc<'d> {
         let mut files = MemoryFiles::new();
         files.insert("sw/bootrom.hex", read(dir, "sw/bootrom.hex"));
+        let top = if decoder { "rv64_soc" } else { "rv64_soc_base" };
+        let base = if decoder { "base." } else { "" };
         let sim = CompiledSim::new(
             design,
             CompileOptions {
-                top: Some(half(design, "rv64_soc_base")),
+                top: Some(half(design, top)),
                 zero_init: true,
                 files: Some(Box::new(files)),
                 ..CompileOptions::default()
@@ -697,10 +602,10 @@ impl<'d> Soc<'d> {
             d_wdata: net("ram_d_wdata"),
             d_ready: net("ram_d_ready"),
             d_rdata: net("ram_d_rdata"),
-            pc: net("cpu.dbg_pc"),
-            instret: net("cpu.minstret_r"),
+            pc: net(&format!("{base}cpu.dbg_pc")),
+            instret: net(&format!("{base}cpu.minstret_r")),
         };
-        let join = Join::new(&sim);
+        let join = Join::new(&sim, base);
         let mut soc = Soc {
             sim,
             io,
@@ -713,7 +618,9 @@ impl<'d> Soc<'d> {
             cycles: 0,
             echo: std::env::var_os("RETICLE_RV64_SOC_ECHO").is_some(),
             join,
-            decoder: decoder.then(|| Box::new(Decoder::new(design))),
+            decoder,
+            transfers: 0,
+            writes: 0,
             stall: stall_seed.map(|seed| Stall {
                 rng: seed | 1,
                 ..Stall::default()
@@ -724,20 +631,14 @@ impl<'d> Soc<'d> {
         soc.sim.set(soc.io.i_ready, Logic::from_u64(1, 1));
         soc.sim.set(soc.io.d_ready, Logic::from_u64(1, 1));
         soc.sim.set(soc.io.uart_rx, Logic::from_u64(1, 1));
-        for (n, w) in soc.join.outputs() {
-            soc.sim.set(n, Logic::from_u64(0, w));
-        }
-        soc.sim.set(soc.io.rst_n, Logic::from_u64(0, 1));
-        for _ in 0..2 {
-            soc.sim.step();
-            if let Some(dec) = &mut soc.decoder {
-                dec.edge();
+        if !decoder {
+            for (n, w) in soc.join.outputs() {
+                soc.sim.set(n, Logic::from_u64(0, w));
             }
         }
+        soc.sim.set(soc.io.rst_n, Logic::from_u64(0, 1));
+        soc.sim.run_cycles(2);
         soc.sim.set(soc.io.rst_n, Logic::from_u64(1, 1));
-        if let Some(dec) = &mut soc.decoder {
-            dec.sim.set(dec.rst_n, Logic::from_u64(1, 1));
-        }
         soc
     }
 
@@ -781,21 +682,10 @@ impl<'d> Soc<'d> {
         )
     }
 
-    /// One clock: the decoder's outputs into the base, answer whichever
-    /// RAM ports ask, the base's outputs into the decoder, take the edge
-    /// in both, sample the serial line.
-    ///
-    /// Every output of `h264_accel` is a register, so what it drives in a
-    /// clock is known before the base settles, and nothing the base
-    /// drives back can change it before the edge: this is `rv64_soc`'s
-    /// join, clock for clock.
+    /// One clock: answer whichever RAM ports ask (and the decoder's
+    /// window, if the decoder is absent), take the edge, sample the
+    /// serial line.
     fn step(&mut self) {
-        if let Some(dec) = &self.decoder {
-            for ((n, w), d) in self.join.outputs().into_iter().zip(dec.outputs) {
-                let v = dec.get(d);
-                self.sim.set(n, Logic::from_u64(v, w));
-            }
-        }
         if self.get(self.io.i_req) != 0 {
             let addr = self.get(self.io.i_addr);
             let word = self.ram[(addr >> 3) as usize];
@@ -852,18 +742,11 @@ impl<'d> Soc<'d> {
                 self.cycles
             );
         }
-        if let Some(dec) = &mut self.decoder {
-            for (n, d) in self.join.inputs().into_iter().zip(dec.inputs) {
-                let v = self.sim.get(n);
-                dec.sim.set(d, v);
+        if self.decoder {
+            if self.get(self.join.m_req) & self.get(self.join.m_ready) != 0 {
+                self.transfers += 1;
+                self.writes += self.get(self.join.m_we);
             }
-            let m_req = dec.get(dec.outputs[2]);
-            let m_ready = self.sim.get(self.join.m_ready).to_u64().expect("two-state");
-            if m_req & m_ready != 0 {
-                dec.transfers += 1;
-                dec.writes += dec.get(dec.outputs[3]);
-            }
-            dec.edge();
         } else {
             let req = self.get(self.join.s_req);
             self.sim.set(self.join.s_ready, Logic::from_u64(req, 1));
@@ -1322,7 +1205,7 @@ fn the_ram_arbiter_is_round_robin_for_any_number_of_masters() {
 }
 
 // ---------------------------------------------------------------------------
-// The whole system, decoder inside, on the event-driven engine
+// The whole system, decoder inside, on both engines
 // ---------------------------------------------------------------------------
 
 /// A program for the whole system: it stores, at `RESULTS`, the
@@ -1330,8 +1213,9 @@ fn the_ram_arbiter_is_round_robin_for_any_number_of_masters() {
 /// source (11) for context 0 and its FETCHED interrupt; points it at 8
 /// bytes in RAM and starts a chunk (not the last, so the decoder just
 /// waits for more); spins until `mip.MEIP`; then stores a 1, BS_ADDR
-/// (which the fetch advances), PEND, the ID context 0 claims, and a 1
-/// when it is done.
+/// (which the fetch advances), PEND, the ID context 0 claims; resets the
+/// decoder through `CTRL.RESET` and waits for that to end, storing PEND
+/// after it at 56; and stores a 1 at 48 when it is done.
 fn joined_program() -> Vec<u32> {
     use rv::*;
     vec![
@@ -1368,48 +1252,125 @@ fn joined_program() -> Vec<u32> {
         lui(T5, 0xC200), // context 0's claim
         lw(T4, T5, 4),
         sd(T4, T1, 40),
-        sw(T4, T5, 4), // complete
+        sw(T4, T5, 4),  // complete
+        addi(T4, 0, 2), // CTRL = RESET: the decoder's reset, out of logic
+        sd(T4, T0, 0x08),
+        ld(T2, T0, 0x08), // wait for CTRL[1] to fall
+        andi(T2, T2, 2),
+        beq(T2, 0, 8),
+        beq(0, 0, -12),
+        ld(T2, T0, 0x18), // PEND, which the reset clears
+        sd(T2, T1, 56),
         addi(T4, 0, 1),
         sd(T4, T1, 48),
         SPIN,
     ]
 }
 
-/// The whole of `rv64_soc` -- `rv64_soc_base` and `rv64_soc_h264` joined
-/// as the top joins them -- with the core reaching the decoder's
-/// registers, the decoder fetching from RAM through the arbiter and its
-/// interrupt reaching the core through the PLIC. This is the one test
-/// that simulates the top module itself rather than its two halves side
-/// by side, so it is what shows the halves are joined as the co-simulation
-/// joins them: on the event-driven engine, because the decoder is not
-/// eligible for the compiled one.
+/// A value with every `x` and `z` bit read as zero.
+fn two_state(value: &Logic) -> Logic {
+    let words: Vec<u64> = value
+        .value_words()
+        .iter()
+        .zip(value.unknown_words())
+        .map(|(v, u)| v & !u)
+        .collect();
+    let unknown = vec![0u64; words.len()];
+    Logic::from_planes(value.width(), value.is_signed(), words, unknown)
+}
+
+/// The whole of `rv64_soc`, decoder inside, on both engines side by
+/// side: the event-driven one, which is the reference, and the compiled
+/// one, which the decoding tests run on. The core reaches the decoder's
+/// registers, the decoder fetches from RAM through the arbiter, and its
+/// interrupt reaches the core through the PLIC, then the core resets the
+/// decoder through `CTRL.RESET` (`dec_run` falls at an edge, and with it
+/// the decoder's reset `rst_n & dec_run`), while every net and
+/// every memory element of the system is compared between the two
+/// engines every clock, before the edge; both are answered from one RAM.
 ///
-/// Would catch: the register window at the wrong address or decoded
-/// short, a decoder port left unconnected or crossed in the top, the
-/// interrupt on a PLIC source other than 11, the arbiter never granting
-/// the decoder, the decoder built at parameters other than the ones
-/// `SOC_PARAMS` and the co-simulation assume. Would not catch: anything
-/// that needs a picture decoded; that is the co-simulation's test.
+/// The decoder's reset is `rst_n & dec_run`, logic, and the decoder
+/// holds memories its resets clear (`h264_residual`'s DC coefficients):
+/// what the compiled engine refused until it ran resets after the settle.
+/// The comparison starts from the event simulator's time zero with every
+/// unknown bit cleared, as `tests/sim_compiled.rs` starts.
+///
+/// Would catch: the compiled engine computing anything in the system
+/// differently from the event-driven one in these clocks; the register
+/// window at the wrong address or decoded short, a decoder port left
+/// unconnected or crossed in the top, the interrupt on a PLIC source
+/// other than 11, the arbiter never granting the decoder, the decoder
+/// built at parameters other than `SOC_PARAMS`. Would not catch: a
+/// difference only a decoded picture, a reset in the middle of a picture or a
+/// longer run reaches (the decoding tests compare every frame with
+/// ffmpeg's instead), or anything both engines get wrong alike.
 #[test]
-fn the_whole_system_joins_the_decoder() {
+fn the_two_engines_agree_on_the_whole_system() {
     let Some(dir) = example() else { return };
     let design = soc_design(&dir);
-    let mut files = MemoryFiles::new();
-    files.insert("sw/bootrom.hex", read(&dir, "sw/bootrom.hex"));
-    let mut sim = Simulator::new(
+    let top = half(&design, "rv64_soc");
+    let files = || {
+        let mut f = MemoryFiles::new();
+        f.insert("sw/bootrom.hex", read(&dir, "sw/bootrom.hex"));
+        f
+    };
+    let mut fast = CompiledSim::new(
+        &design,
+        CompileOptions {
+            top: Some(top.clone()),
+            zero_init: true,
+            files: Some(Box::new(files())),
+            ..CompileOptions::default()
+        },
+    )
+    .unwrap_or_else(|p| panic!("rv64_soc is not eligible for compiled mode: {p:?}"));
+    let mut event = Simulator::new(
         &design,
         SimOptions {
-            files: Some(Box::new(files)),
+            top: Some(top),
+            files: Some(Box::new(files())),
             ..SimOptions::default()
         },
     )
     .unwrap_or_else(|d| panic!("rv64_soc does not simulate: {d:?}"));
+    event.run_until(0);
+    let nets = event.nets();
+    for (_, h) in &nets {
+        let v = two_state(&event.get(*h));
+        event.set(*h, v);
+    }
+    let mems: Vec<_> = event
+        .memories()
+        .into_iter()
+        .zip(fast.memories())
+        .map(|((name, e), (_, f))| (name, e, f))
+        .collect();
+    for (_, e, _) in &mems {
+        for k in 0..event.mem_len(*e) as u64 {
+            if let Some(v) = event.get_mem(*e, k) {
+                event.set_mem(*e, k, two_state(&v));
+            }
+        }
+    }
+    event.run_for(1);
+    for (_, h) in &nets {
+        if fast.is_settable(*h) {
+            fast.set(*h, event.get(*h));
+        }
+    }
+    for (_, e, f) in &mems {
+        for k in 0..event.mem_len(*e) as u64 {
+            if let Some(v) = event.get_mem(*e, k) {
+                fast.set_mem(*f, k, v);
+            }
+        }
+    }
     let net = |name: &str| {
-        let path = format!("{}.{name}", sim.top_name());
-        sim.net(&path).unwrap_or_else(|| panic!("no net {path}"))
+        let path = format!("{}.{name}", fast.top_name());
+        fast.net(&path).unwrap_or_else(|| panic!("no net {path}"))
     };
-    let [clk, rst_n, uart_rx, i_req, i_addr, i_ready, i_rdata] = [
-        "clk",
+    let clk = net("clk");
+    let [rst_n, uart_rx, i_req, i_addr, i_ready, i_rdata] = [
         "rst_n",
         "uart_rx",
         "ram_i_req",
@@ -1433,47 +1394,80 @@ fn the_whole_system_joins_the_decoder() {
         ram[k] = u64::from(w[0]) | u64::from(*w.get(1).unwrap_or(&0)) << 32;
     }
     ram[0x1100 / 8] = 0x0000_0001_0000_0000; // eight bytes for the fetch
+    let both = |event: &mut Simulator<'_>, fast: &mut CompiledSim<'_>, n: NetHandle, v: Logic| {
+        event.set(n, v.clone());
+        fast.set(n, v);
+    };
     let one = |v: u64| Logic::from_u64(v, 1);
     for n in [i_ready, d_ready, uart_rx] {
-        sim.set(n, one(1));
+        both(&mut event, &mut fast, n, one(1));
     }
-    sim.set(clk, one(0));
-    sim.set(rst_n, one(0));
-    let edge = |sim: &mut Simulator<'_>| {
-        sim.run_for(4);
-        sim.set(clk, one(1));
-        sim.run_for(5);
-        sim.set(clk, one(0));
+    event.set(clk, one(0));
+    let edge = |event: &mut Simulator<'_>, fast: &mut CompiledSim<'_>| {
+        event.run_for(4);
+        event.set(clk, one(1));
+        event.run_for(5);
+        event.set(clk, one(0));
+        fast.step();
     };
-    edge(&mut sim);
-    edge(&mut sim);
-    sim.set(rst_n, one(1));
-    let get = |sim: &Simulator<'_>, n: NetHandle| sim.get(n).to_u64().unwrap_or(0);
+    both(&mut event, &mut fast, rst_n, one(0));
+    edge(&mut event, &mut fast);
+    edge(&mut event, &mut fast);
+    both(&mut event, &mut fast, rst_n, one(1));
+    let get = |fast: &mut CompiledSim<'_>, n: NetHandle| fast.get(n).to_u64().expect("two-state");
     let start = Instant::now();
     let mut clocks: u32 = 0;
+    let mut compared = 0u64;
     while clocks < 4_000 && ram[RESULTS / 8 + 6] != 1 {
-        sim.run_for(1);
-        if get(&sim, i_req) != 0 {
-            let at = get(&sim, i_addr) as usize / 8;
-            sim.set(i_rdata, Logic::from_u64(*ram.get(at).unwrap_or(&0), 64));
+        if get(&mut fast, i_req) != 0 {
+            let at = get(&mut fast, i_addr) as usize / 8;
+            let v = Logic::from_u64(*ram.get(at).unwrap_or(&0), 64);
+            both(&mut event, &mut fast, i_rdata, v);
         }
-        if get(&sim, d_req) != 0 {
-            let at = get(&sim, d_addr) as usize / 8;
+        if get(&mut fast, d_req) != 0 {
+            let at = get(&mut fast, d_addr) as usize / 8;
             assert!(at < ram.len(), "a data access at RAM + {:#x}", at * 8);
-            if get(&sim, d_we) != 0 {
-                let mask = lanes(get(&sim, d_be));
-                ram[at] = (ram[at] & !mask) | (get(&sim, d_wdata) & mask);
+            if get(&mut fast, d_we) != 0 {
+                let mask = lanes(get(&mut fast, d_be));
+                ram[at] = (ram[at] & !mask) | (get(&mut fast, d_wdata) & mask);
             } else {
-                sim.set(d_rdata, Logic::from_u64(ram[at], 64));
+                both(&mut event, &mut fast, d_rdata, Logic::from_u64(ram[at], 64));
             }
         }
-        edge(&mut sim);
+        event.run_for(1);
+        for (name, h) in &nets {
+            let want = event.get(*h);
+            if want.width() == 0 || *h == clk {
+                continue;
+            }
+            let got = fast.get(*h);
+            assert!(
+                !want.has_unknown() && want.value_words() == got.value_words(),
+                "clock {clocks}: {name} is {want} on the event-driven engine, {got} compiled"
+            );
+            compared += 1;
+        }
+        for (name, e, f) in &mems {
+            for k in 0..event.mem_len(*e) as u64 {
+                let want = event.get_mem(*e, k).expect("in range");
+                let got = fast.get_mem(*f, k).expect("in range");
+                assert!(
+                    !want.has_unknown() && want.value_words() == got.value_words(),
+                    "clock {clocks}: {name}[{k}] is {want} on the event-driven engine, {got} \
+                     compiled"
+                );
+                compared += 1;
+            }
+        }
+        edge(&mut event, &mut fast);
         clocks += 1;
     }
     let secs = start.elapsed().as_secs_f64();
     println!(
-        "{clocks} clocks of the whole system in {secs:.1} s: {:.0} clocks a second",
-        f64::from(clocks) / secs.max(1e-9)
+        "{clocks} clocks of the whole system on both engines, {} nets and {} memories, \
+         {compared} values compared, in {secs:.1} s",
+        nets.len(),
+        mems.len()
     );
     let result = |k: usize| ram[RESULTS / 8 + k];
     assert_eq!(
@@ -1499,6 +1493,7 @@ fn the_whole_system_joins_the_decoder() {
     );
     assert_eq!(result(4) & 0xF, 2, "PEND is FETCHED and nothing else");
     assert_eq!(result(5), 11, "context 0 claims the decoder's source");
+    assert_eq!(result(7), 0, "PEND after the decoder's reset");
 }
 
 // ---------------------------------------------------------------------------
@@ -1849,15 +1844,14 @@ fn play(
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| format!("`{done}`: no clocks"))?;
     let instret = soc.instret();
-    let dec = soc.decoder.as_ref().expect("present");
     Ok(Played {
         frames,
         clocks,
         simulated: soc.cycles,
         secs,
         instret,
-        transfers: dec.transfers,
-        writes: dec.writes,
+        transfers: soc.transfers,
+        writes: soc.writes,
         stall: soc.stall.as_ref().map(|s| (s.refused, s.worst.clone())),
         memory: memory_use(),
     })
@@ -1958,9 +1952,10 @@ fn report_played(name: &str, p: &Played) {
 /// the device under `sw/h264_bare.c` on the core, every frame's MD5, as
 /// the core computed it out of the frame region, against ffmpeg's; the
 /// RAM data port refusing three clocks in ten, so that the arbiter holds
-/// requests and both masters wait on each other. A minute and a half of
-/// wall time here, release or dev build alike: the decoder's event-driven
-/// simulation sets the pace, at about 3 000 clocks a second.
+/// requests and both masters wait on each other. About 45 s of wall time
+/// in a release build here, the whole system on the compiled engine at
+/// about 5 700 clocks a second (60 s, 4 360 a second, with the decoder on
+/// the event-driven engine beside it, as it ran before).
 ///
 /// Would catch: the program or the device tree disagreeing with the
 /// RTL about where the decoder is, its interrupt or its frames; an

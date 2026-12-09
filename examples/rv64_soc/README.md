@@ -10,7 +10,7 @@ them, a boot ROM holding a reset stub and the device tree, and main
 memory behind two ports. `rtl/rv64_soc.v` is the only HDL written for it.
 
 [`tests/rv64_soc.rs`](../../tests/rv64_soc.rs) simulates it on Reticle's
-compiled simulator, with the decoder on the event-driven one beside it.
+compiled simulator, decoder and all.
 **What runs, what was measured and what is left is in
 [How far it gets](#how-far-it-gets)**; the decoder, and the program on
 the core that drives it, are in [The H.264 decoder](#the-h264-decoder).
@@ -382,16 +382,25 @@ the window and PLIC source reserved for it above.
 | `rv64_soc_ram_arbiter` | N masters onto the RAM data port, round robin |
 | `rv64_soc_or_columns` | the arbiter's AND-OR mux, a column at a time |
 
-The split is for simulation: `h264_recon` is not eligible for the
-compiled engine (it has asynchronous-reset logic and `x` constants the
-engine refuses — checked, by asking the engine), so the test runs
+The split was made for simulation, and is kept because the firmware
+tests run `rv64_soc_base` alone (below). **What this section said
+before**, and why it no longer holds: "`h264_recon` is not eligible for
+the compiled engine (it has asynchronous-reset logic and `x` constants
+the engine refuses — checked, by asking the engine), so the test runs
 `rv64_soc_base` on the compiled engine and `rv64_soc_h264` on the
-event-driven one, and passes the join's wires between them every clock.
-Every output of `h264_accel` is a register (`output reg`, written only
-on the clock edge — read in its source), so nothing is combinational
-across the join and the two halves side by side are the same circuit as
-`rv64_soc`. `the_whole_system_joins_the_decoder` simulates `rv64_soc`
-itself, whole, to show the top joins them as the test does.
+event-driven one, and passes the join's wires between them every
+clock." Asked again (10 December 2026, `check` on `h264_accel`), the
+engine named three things: asynchronous resets whose condition comes
+out of logic (the decoder's reset is `rst_n & dec_run`), memories
+cleared in a reset arm (`h264_residual`), and, in `h264_deblock` and
+`h264_intra`, unknown-bit literals and nets assigned on some paths only.
+The literals were the Verilog elaborator's padding of indexed
+part-selects and the nets were inlined functions' arguments; none was a
+property of the decoder. The compiled engine now takes all of them
+(`docs/simulation.md`, "Asynchronous resets"), so the tests run
+`rv64_soc` whole on it, and `the_two_engines_agree_on_the_whole_system`
+runs it on both engines side by side, comparing every net and memory
+element every clock.
 
 The decoder's parameters, chosen for pictures up to 320x256 (QVGA and
 a little) and for the test streams:
@@ -498,10 +507,13 @@ Given back right after the pop, all 13 come out (below). The device's
 README says DONE means "everything the decoder will output has been
 popped"; that holds only while the program gives slots back within
 that wait, which neither README said. `h264_accel`'s own test releases
-in the same clock as the pop, so it could not see this. **A fix in the
-device** (not made here; that package is not this work's): hold the
-quiet count while the decoder has pictures it has not shown and is
-waiting for a slot, or while any slot is with the program.
+in the same clock as the pop, so it could not see this. **Fixed in the
+device since** (`h264_accel`'s README, "DONE"): the quiet count starts
+again while the program holds two slots or more, so that the late
+release would now see all 13 too, later. This paragraph first proposed
+holding the count "while any slot is with the program"; that would
+never let DONE rise under a program that keeps the frame on screen, as
+this one does, so the device allows one.
 
 The comparison is the MD5 itself, against ffmpeg's for the same frame
 (`testdata/ip/h264/*.md5`, committed, the files the decoder's own tests
@@ -549,11 +561,30 @@ cycles a macroblock, four macroblocks here); the core, not the decoder,
 is the bound in this arrangement, which is one more reason the GPU is
 to do the blitting.
 
-**Wall time** is set by the decoder's event-driven simulation: about
-3 000 clocks a second for the joined system, against 13 000 to 16 000
-for the base alone on the compiled engine, and the same in a release and
-a dev (`opt-level` 1) build (85 to 87 s for the default test in both).
-`VmHWM` stayed under 180 MB a process.
+**Wall time.** The table's wall times are from the decoder on the
+event-driven engine beside the compiled base: about 3 000 clocks a
+second for the joined system, against 13 000 to 16 000 for the base
+alone, and the same in a release and a dev (`opt-level` 1) build (85 to
+87 s for the default test in both). `VmHWM` stayed under 180 MB a
+process.
+
+With the whole system on the compiled engine, the default test
+(`p_32x32_dump`, same clocks, same frames, release build, one test at a
+time) took **45.7 s, 5 700 clocks a second**, where the joined
+arrangement took **59.9 s, 4 360 clocks a second** measured the same
+morning on the same tree (load 25 for the joined run, 38 to 48 for the
+compiled one; `VmHWM` 79 MB joined, 156 MB compiled). So the decoder on
+the compiled engine is a factor of 1.3, not the factor of four or five
+the base alone suggests: the base alone runs at 13 000 to 16 000. What
+the decoder costs on the compiled engine (counted, one run): of the 3 150
+groups of operations each clock looks at, 186 run and 2 963 are left
+out, and asking whether a group may be left out — comparing every word
+it reads with what it read last time — is now most of each clock. The whole
+system is 51 491 operations of logic, 68 276 at the clock edge and
+1 590 of resets, most of it the decoder's and most of that idle most of
+the time. A cheaper way to know a group is
+unchanged (a mark set by whoever writes its inputs, rather than a
+comparison) is the next thing to try; not tried.
 
 ### What a Linux driver would need
 
@@ -573,7 +604,7 @@ cargo test --features ip,verilog,sim --test rv64_soc
 |---|---|---|
 | `the_project_resolves_and_elaborates` | — | the manifest builds from the five library packages it names, the decoder's own dependencies, and `rtl/rv64_soc.v` |
 | `the_ram_arbiter_is_round_robin_for_any_number_of_masters` | — | [above](#the-arbiter) |
-| `the_whole_system_joins_the_decoder` | — | `rv64_soc` itself, decoder inside, on the event-driven engine (88 clocks, a fraction of a second): the core reads the decoder's `ID` and `PARAMS` at `0x1001_0000`; the decoder, started on 8 bytes in RAM, fetches them through the arbiter (`BS_ADDR` advances by 8); `FETCHED` reaches `mip.MEIP` and a claim through context 0 returns 11 |
+| `the_two_engines_agree_on_the_whole_system` | — | `rv64_soc`, decoder inside, on the event-driven and the compiled engine side by side for 121 clocks, every one of its 7 166 nets and every element of its 103 memories compared before every edge (14 million values, a second): the core reads the decoder's `ID` and `PARAMS` at `0x1001_0000`; the decoder, started on 8 bytes in RAM, fetches them through the arbiter (`BS_ADDR` advances by 8); `FETCHED` reaches `mip.MEIP` and a claim through context 0 returns 11; then `CTRL.RESET` resets the decoder through its reset out of logic and PEND reads 0. With the compiled engine's reset polarity planted wrong, it fails at clock 89, in that reset |
 | `the_core_decodes_h264_through_the_device` | a RISC-V GCC, or clang with `ld.lld` | `p_32x32_dump` (I, P, P) decoded under `sw/h264_bare.c`, every frame's MD5 equal to ffmpeg's, status 0, with the RAM refusing three clocks in ten and the arbiter's rules checked every clock; the device's address, interrupt, frame region and registers as the program found and printed them |
 | `the_core_decodes_more_baseline_h264` (`#[ignore]`: twelve minutes, two at a time) | the same | seven more streams, [above](#what-decodes-and-what-it-costs); `RETICLE_RV64_SOC_H264=name,name` plays only those, and `RETICLE_RV64_SOC_CYCLES` caps each (default 20 million) |
 | `bootrom_hex_is_the_stub_and_the_device_tree` | clang, `ld.lld`, `llvm-objcopy`, `dtc` | `sw/bootrom.hex` is what the sources build to, with no warning from `dtc` |
@@ -594,8 +625,8 @@ What it would not: anything about the devices' behaviour beyond one
 access each — that is their own tests' job. The wiring test runs
 `rv64_soc_base` with the decoder absent (its window answering at once
 with zero), as do the OpenSBI and Linux tests: none of that software
-touches the device, and the decoder's event-driven simulation would make
-the 28-minute boot several times longer.
+touches the device, and the decoder, even idle and compiled, costs most
+of each clock's simulation time (below).
 
 What the decoding tests would catch: the program, the device tree and
 the RTL disagreeing about where the decoder, its interrupt or its frames

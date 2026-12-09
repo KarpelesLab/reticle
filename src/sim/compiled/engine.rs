@@ -121,6 +121,8 @@ pub(crate) struct State {
     forced: bool,
     /// Set while [`State::observe_resets`] runs.
     observing: bool,
+    /// Set by an [`Op::ResetEdge`] that fired.
+    fired: bool,
 }
 
 /// How many operations a [`Group`] holds at most.
@@ -388,6 +390,7 @@ impl State {
             skip: true,
             forced: false,
             observing: false,
+            fired: false,
         }
     }
 
@@ -782,6 +785,7 @@ impl State {
                 } else {
                     self.regs[fire.off as usize] = u64::from(now && !was);
                     self.regs[prev.off as usize] = u64::from(now);
+                    self.fired |= now && !was;
                 }
             }
             Op::Force { dst, fire, value } => {
@@ -812,7 +816,16 @@ impl State {
     /// settled again.
     pub(crate) fn run_resets(&mut self, prog: &Program) -> bool {
         self.forced = false;
-        for op in &prog.late {
+        self.fired = false;
+        for op in &prog.late[..prog.late_conds] {
+            self.exec(prog, op);
+        }
+        // The values and forces do nothing unless a reset fired, and on
+        // almost every settle none has.
+        if !self.fired {
+            return false;
+        }
+        for op in &prog.late[prog.late_conds..] {
             self.exec(prog, op);
         }
         // A memory a reset arm writes is written now, not at an edge.
