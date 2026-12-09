@@ -303,6 +303,17 @@ module gpu2d_engine #(
     reg  [10:0]   yl_x, yl_y;   // the next chunk's first pixel, the row
     reg  [LBW:0]  yl_n;         // luma doublewords left to fetch
     reg  [LBW:0]  yk;           // the next row buffer word
+    // 4:2:0's chroma row, kept for the second luma row that shares it:
+    // the row's chroma doublewords as the fetch read them, Cb's then
+    // Cr's, at their place from the row's first; the chroma row they are
+    // and whether they are there (only within one command).
+    reg  [10:0]   yl_x0;        // the row's first chunk's first pixel
+    reg           cr_v;
+    reg  [9:0]    cr_row;
+    reg           cr_use;       // this row takes its chroma from there
+    reg           lq_v;         // a chroma doubleword read from there
+    reg  [1:0]    lq_pl;
+    reg  [1:0]    lq_k;
     localparam [1:0] F_IDLE = 2'd0, F_SET = 2'd1, F_RUN = 2'd2;
     reg  [1:0]    f_st;
     reg  [1:0]    f_pl;         // the plane of the run being read
@@ -365,6 +376,26 @@ module gpu2d_engine #(
     assign fa_x = (f_nxt == 2'd0 || m_fmt == 2'd3) ? yl_x : {1'b0, yl_x[10:4], 3'b000};
     assign fa_y = (f_nxt != 2'd0 && m_fmt == 2'd1) ? {1'b0, yl_y[10:1]} : yl_y;
     wire          f_done = (f_st == F_RUN) && e_ready && f_last && (f_pl == 2'd0);
+    // A chroma run of a row that reuses the kept chroma row reads it a
+    // doubleword a clock instead of memory.
+    wire          f_local = cr_use && (f_pl != 2'd0);
+    wire          f_step  = (f_st == F_RUN) && (f_local || e_ready);
+    wire [8:0]    cr_x   = {2'b00, yl_x[10:4]} - {2'b00, yl_x0[10:4]} + {7'd0, f_k};
+    wire [LBA-4:0] cr_rel = cr_x[LBA-4:0];
+    wire [LBA-3:0] cr_a   = {f_pl[1], cr_rel};
+    wire [63:0]   q_cr;
+    generate
+        if (ON) begin : g_crow
+            ram_sdp #(.WIDTH(64), .DEPTH(LB_PIX / 4)) u_crow (
+                .wr_clk (clk), .wr_en (m_fmt == 2'd1 && !cr_use && f_st == F_RUN && e_ready
+                                       && f_pl != 2'd0),
+                .wr_addr (cr_a), .wr_data (e_rdata),
+                .rd_clk (clk), .rd_en (1'b1), .rd_addr (cr_a), .rd_data (q_cr)
+            );
+        end else begin : g_nocrow
+            assign q_cr = 64'd0;
+        end
+    endgenerate
 
     // The pixel fed: its luma, and the chroma it takes (README.md, "The
     // colour conversion": 4:2:0 and 4:2:2 repeat each chroma sample over
@@ -380,12 +411,16 @@ module gpu2d_engine #(
     wire [63:0]   c_cbdw = cbb[{r_s, c_ci}];
     wire [63:0]   c_crdw = crb[{r_s, c_ci}];
     always @(posedge clk) begin
-        if (f_st == F_RUN && e_ready) begin
+        if (f_st == F_RUN && e_ready && !f_local) begin
             case (f_pl)
             2'd0:    yb[{w_s, f_k}]  <= e_rdata;
             2'd1:    cbb[{w_s, f_k}] <= e_rdata;
             default: crb[{w_s, f_k}] <= e_rdata;
             endcase
+        end
+        if (lq_v) begin
+            if (lq_pl == 2'd1) cbb[{w_s, lq_k}] <= q_cr;
+            else               crb[{w_s, lq_k}] <= q_cr;
         end
     end
     // Four converted pixels make a row buffer word in each bank.
@@ -442,7 +477,7 @@ module gpu2d_engine #(
     // =================================================================
     wire in_fetch = (state == S_FETCH) && (cmd_head != cmd_tail);
     wire in_load  = (state == S_LOAD);
-    wire in_yreq  = (state == S_YL) && (f_st == F_RUN);
+    wire in_yreq  = (state == S_YL) && (f_st == F_RUN) && !f_local;
     wire in_write = (state == S_RUN) && wb_v;
     assign e_req   = in_fetch || in_load || in_yreq || in_write;
     assign e_we    = (state == S_RUN);
@@ -843,6 +878,13 @@ module gpu2d_engine #(
             sx1       <= 1'b0;
             c_k       <= 2'd0;
             c_i       <= 3'd0;
+            yl_x0     <= 11'd0;
+            cr_v      <= 1'b0;
+            cr_row    <= 10'd0;
+            cr_use    <= 1'b0;
+            lq_v      <= 1'b0;
+            lq_pl     <= 2'd0;
+            lq_k      <= 2'd0;
             f_v       <= 1'b0;
             y_v1      <= 1'b0;
             y_v2      <= 1'b0;
@@ -905,6 +947,13 @@ module gpu2d_engine #(
             full1     <= 1'b0;
             c_k       <= 2'd0;
             c_i       <= 3'd0;
+            yl_x0     <= 11'd0;
+            cr_v      <= 1'b0;
+            cr_row    <= 10'd0;
+            cr_use    <= 1'b0;
+            lq_v      <= 1'b0;
+            lq_pl     <= 2'd0;
+            lq_k      <= 2'd0;
             f_v       <= 1'b0;
             y_v1      <= 1'b0;
             y_v2      <= 1'b0;
@@ -946,6 +995,9 @@ module gpu2d_engine #(
             full1 <= (full1 && !(c_done && r_s))  || (f_done && w_s);
 
             // ---- the YUV loader's fetch ----
+            lq_v  <= (f_st == F_RUN) && f_local;
+            lq_pl <= f_pl;
+            lq_k  <= f_k;
             case (f_st)
             F_SET: begin
                 if (!(w_s ? full1 : full0)) begin
@@ -956,7 +1008,7 @@ module gpu2d_engine #(
                 end
             end
             F_RUN: begin
-                if (e_ready) begin
+                if (f_step) begin
                     ld_a <= ld_a + 1'b1;
                     f_k  <= f_k + 1'b1;
                     if (f_last && f_pl != 2'd0) begin
@@ -1369,6 +1421,10 @@ module gpu2d_engine #(
                 gk       <= 2'd0;
                 if (ld_buf) bo1 <= qx[2:0];
                 else        bo0 <= qx[2:0];
+                yl_x0    <= {qx[10:3], 3'b000};
+                cr_use   <= (m_fmt == 2'd1) && cr_v && (cr_row == yl_y[10:1]);
+                cr_v     <= (m_fmt == 2'd1);
+                cr_row   <= yl_y[10:1];
                 f_st     <= F_SET;
                 state    <= S_YL;
             end
@@ -1394,6 +1450,7 @@ module gpu2d_engine #(
 
             // ---- SCALE: checks, steps, clip ----
             S_K1: begin
+                cr_v   <= 1'b0;
                 sw <= w2[47:32];
                 sh <= w2[63:48];
                 qx <= k_sx;

@@ -1037,7 +1037,10 @@ impl Memory {
     /// in clocks; at another memory clock the same figures count the
     /// memory's clocks, and a run's next doubleword is ready four of
     /// them after the last one was (the bridge holding at most that one
-    /// ahead of the port), not after its transfer.
+    /// ahead of the port), not after its transfer. A request continues a
+    /// run if it comes within four clocks of the memory or of the GPU,
+    /// whichever is longer: the bridge, on the GPU's side, keeps a burst
+    /// going across the port's own gap at either clock.
     fn sdram_due(&mut self, r: &Req, now: u64) -> u64 {
         let off = r.addr - RAM_BASE;
         let bank = us((off >> 10) & 3);
@@ -1047,7 +1050,7 @@ impl Memory {
         let mt = self.mt;
         match self.last {
             Some((a, we, t, ready))
-                if a + 8 == r.addr && we == r.we && now <= t + 4 * mt && open =>
+                if a + 8 == r.addr && we == r.we && now <= t + 4 * mt.max(TICKS) && open =>
             {
                 now.max(t).max(ready + 4 * mt)
             }
@@ -4781,6 +4784,14 @@ fn run_vcheck(design: &Design, check: VCheck) -> Result<(), String> {
 
 const VFAULTS: &[(&str, Fault, VCheck)] = &[
     (
+        "4:2:0's kept chroma row taken for any luma row",
+        Fault {
+            from: "cr_v && (cr_row == yl_y[10:1]);",
+            to: "cr_v;",
+        },
+        VCheck::Jpeg,
+    ),
+    (
         "4:2:x chroma always from the first half of its doubleword",
         Fault {
             from: "(m_fmt == 2'd3) ? c_i : {c_kx[0], c_i[2:1]};",
@@ -4929,7 +4940,7 @@ struct OpReport {
 /// framebuffer and the memory shaped like the SDRAM (`mt`: its clock,
 /// `TICKS` for 100 MHz, 3 for 166.7 MHz; another master at a tenth),
 /// each timed in clocks and every byte compared after it.
-fn full_size(design: &Design, mt: u64) -> Result<Vec<OpReport>, String> {
+fn full_size(design: &Design, mt: u64, n_ops: usize) -> Result<Vec<OpReport>, String> {
     let cfg = full_cfg();
     let mut b = Bench::with_periods(design, cfg, Pace::Sdram { other: 10 }, 91, PANEL_PERIODS);
     b.mem.mt = mt;
@@ -5014,9 +5025,11 @@ fn full_size(design: &Design, mt: u64) -> Result<Vec<OpReport>, String> {
             },
         ),
     ];
-    drv.push(&mut b, &[Cmd::Src2(c)])?;
+    if n_ops > 4 {
+        drv.push(&mut b, &[Cmd::Src2(c)])?;
+    }
     let mut out = Vec::new();
-    for (name, cmd) in ops {
+    for (name, cmd) in ops.into_iter().take(n_ops) {
         let (c0, e0, s0) = (b.cyc, b.xfers[4], b.xfers[0]);
         let (m0, l0) = {
             let m = b.margin.as_ref().expect("the probe");
@@ -5039,16 +5052,29 @@ fn full_size(design: &Design, mt: u64) -> Result<Vec<OpReport>, String> {
     Ok(out)
 }
 
-/// Clocks a full-size frame for FILL, COPY and YUV_BLIT (1:1, and
-/// 360 x 640 scaled bilinearly to the panel) with the display running,
-/// at 100 MHz and at 166.7 MHz memory: the README's *Throughput* table.
-/// Each command's every byte is compared too. Minutes: ignored.
+/// Clocks a full-size frame for FILL, COPY, YUV_BLIT (1:1, and 360 x 640
+/// scaled bilinearly to the panel, and 1:1 with an alpha) and BLEND (a
+/// crossfade frame) with the display running, at 100 MHz and at 166.7
+/// MHz memory: the README's *Throughput* table. Each command's every
+/// byte is compared too. Half an hour: ignored.
+///
+/// `GPU2D_FULL_MEM` (100 or 166) runs one memory clock of the two, and
+/// `GPU2D_FULL_OPS` only the first so many commands: for measuring a
+/// past version of the engine, which has fewer.
 #[test]
-#[ignore = "full-size frames for the README's throughput table; minutes"]
+#[ignore = "full-size frames for the README's throughput table; half an hour"]
 fn full_size_frames_measured() {
     let d = design(full_cfg(), None);
-    let runs = [TICKS, 3];
-    let reports = jobs::map(&runs, |&mt| full_size(&d, mt));
+    let env = |k: &str| std::env::var(k).ok();
+    let runs: Vec<u64> = match env("GPU2D_FULL_MEM").as_deref() {
+        Some("100") => vec![TICKS],
+        Some("166") => vec![3],
+        _ => vec![TICKS, 3],
+    };
+    let n_ops = env("GPU2D_FULL_OPS")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(usize::MAX);
+    let reports = jobs::map(&runs, |&mt| full_size(&d, mt, n_ops));
     for (mt, r) in runs.iter().zip(reports) {
         let r = r.unwrap_or_else(|e| panic!("{e}"));
         let mhz = if *mt == TICKS { "100" } else { "166.7" };
