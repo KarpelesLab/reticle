@@ -366,7 +366,11 @@ module snes_apu #(
                 .reg_rd(cpu_mid),
                 .reg_rdata(dsp_rdata),
                 .audio_valid(audio_valid), .audio_l(audio_l), .audio_r(audio_r),
-                .busy(dsp_busy), .overrun(dsp_overrun)
+                .busy(dsp_busy), .overrun(dsp_overrun),
+                // Save-state not yet brought out of the sound unit: off.
+                .ss_o(), .ss_i(2299'd0), .ss_we(1'b0),
+                .ss_reg_addr(7'd0), .ss_reg_we(1'b0), .ss_reg_din(8'd0),
+                .ss_reg_dout()
             );
         end else begin : g_no_dsp
             assign dsp_mem_addr = 16'h0000;
