@@ -60,17 +60,24 @@
 //   a register on each operand and on the product; **shift**. Until 3
 //   December 2026 the last four were one stage and a half: LevelScale
 //   was formed in the read cycle, behind a table read without a clock,
-//   and the multiplier and the shift shared the next. qP / 6 and qP % 6 are registers, where they were
-//   functions of the QPs as the descriptor gave them. The three
-//   LevelScale(m, 0, 0) of the DC paths (8-321, 8-322, 8-326) are
-//   registers too, from the six weights at position (0, 0) of the 4x4
-//   lists, which are kept as they are written, and each of those
-//   products is a register before it is shifted.
-//   Every product is written with operands of the widths they have (a
-//   16-bit level by 15 bits, a 20-bit sum by 14), which is one
-//   multiplier block each: written sign-extended to the width of the
-//   result they were three blocks each and a carry chain, 18 blocks
-//   where there are 6.
+//   and the multiplier and the shift shared the next. qP / 6 and qP % 6
+//   are registers, where they were functions of the QPs as the
+//   descriptor gave them. The three LevelScale(m, 0, 0) of the DC paths
+//   (8-321, 8-322, 8-326) are registers too, from the six weights at
+//   position (0, 0) of the 4x4 lists, which are kept as they are
+//   written.
+//   **Every product of this stage is made on the one multiplier block
+//   and shifted by the one shifter**, a 20-bit operand by 15 bits: a
+//   DC value to be scaled enters the pipeline at the weight stage, in
+//   cycles in which no level does — an Intra_16x16 DC value as the
+//   Hadamard sends it, one a cycle, and a chroma DC value from the 2x2
+//   transform, one a cycle — and its result is written into the DC
+//   memory (`dcm`) where a level's would go to the transform. (Until 10
+//   December 2026 the DC paths had five multiplier blocks and five
+//   shifters of their own, four of them for a Hadamard row at a time;
+//   an Intra_16x16 macroblock takes twelve cycles more for it, 453 for
+//   the worst of this file's test where it was 441. The 2x2 transform
+//   was all eight values at once, chosen among.)
 //
 // The 8x8 transform (`t8`, transform_size_8x8_flag)
 //   Stage A writes an 8x8 luma block's levels at their raster position
@@ -93,7 +100,8 @@
 //   An I_PCM macroblock costs 384. The stages between a level and the
 //   transform add their depth once a macroblock, not once a block: 441
 //   cycles for the worst macroblock of this file's test where it was
-//   435, and 449 for 443 with the 8x8 transform.
+//   435, and 449 for 443 with the 8x8 transform; 453 since the DC
+//   values share the multiplier (450 with the 8x8 transform).
 module h264_residual #(
     // The 8x8 transform and scaling matrices, each 1 by default
     // (h264_recon's header): at 0, no `h264_itrans8`, and no weight
@@ -170,6 +178,12 @@ module h264_residual #(
     reg [7:0]  wq;                 // the weight read a cycle ago
     wire [7:0] rd_wa;
     wire       scl_wr = (EN_SCALING != 0) && scl_we;
+    // Without scaling matrices every weight is 16, and nothing of the
+    // table is built: `scl_on` and `w00` are constants then, where as
+    // registers that are never written the flow kept them, the table's
+    // block RAM and the adders of three LevelScales.
+    wire        scl_on_w = (EN_SCALING != 0) && scl_on;
+    wire [47:0] w00_w    = (EN_SCALING != 0) ? w00 : {6{8'd16}};
     always @(posedge clk) begin
         if (scl_wr) wtab[scl_wa] <= scl_wd;
         wq <= wtab[rd_wa];
@@ -384,57 +398,35 @@ module h264_residual #(
         end
     endfunction
 
-    // 8-336 / 8-337 for a 4x4 block, and their 8x8 counterparts of
-    // 8.5.13.1 (with `is8`): the same product with the position's
-    // LevelScale, and a shift that starts two places further down.
-    // The product c * LevelScale is made a stage earlier (`prod4`), in
-    // one multiplier block with a register either side of it; this is
-    // the shift.
-    function signed [15:0] scale_ac;
-        input signed [29:0] prod;      // c * LevelScale(qP % 6, i, j)
-        input [6:0] dm;                // {qP / 6, qP % 6}
-        input       is8;
-        reg signed [29:0] r;
-        reg        [3:0]  base;
+    // Every scaling of this stage is one product and one shift, on one
+    // multiplier block and one shifter:
+    //   8-336 / 8-337, a 4x4 block's level: c * LevelScale4x4, then
+    //     << (qP / 6 - 4), or rounded >> (4 - qP / 6);
+    //   8.5.13.1, an 8x8 block's: the same, from 6 (with `is8`);
+    //   8-321 / 8-322, an Intra_16x16 DC value: f * LevelScale4x4(qP %
+    //     6, 0, 0), from 6;
+    //   8-326, a chroma DC value: (f * LevelScale4x4(qP % 6, 0, 0)) <<
+    //     (qP / 6) >> 5, which is << (qP / 6 - 5) or >> (5 - qP / 6)
+    //     with no rounding.
+    // The amounts (`sl` left, `sr` right) are worked out a stage before
+    // the shift. Only the low sixteen bits of the result are kept, and a
+    // right shift is at most 6, so only the low 22 bits of the product
+    // can reach them: the product is kept to those.
+    // (Until 10 December 2026 the Intra_16x16 DC values had four
+    // multipliers and four shifters of their own, a Hadamard row at a
+    // time, and the chroma DC values one of each.)
+    function signed [15:0] scale_sh;
+        input signed [21:0] prod;
+        input        [2:0]  sl;
+        input        [2:0]  sr;
+        input               rnd;
+        reg signed [21:0] r;
         begin
-            base = is8 ? 4'd6 : 4'd4;
-            if (dm[6:3] >= base)
-                r = prod <<< (dm[6:3] - base);
+            if (sr == 3'd0)
+                r = prod <<< sl;
             else
-                r = (prod + (30'sd1 <<< (base - 4'd1 - dm[6:3]))) >>> (base - dm[6:3]);
-            scale_ac = r[15:0];
-        end
-    endfunction
-
-    // 8-321 / 8-322: one Intra_16x16 DC value from its Hadamard result,
-    // with LevelScale4x4(qP % 6, 0, 0).
-    // The product f * LevelScale4x4(qP % 6, 0, 0) is a register (`hp`).
-    function signed [15:0] scale_dcy;
-        input signed [32:0] p;
-        input [6:0] dm;
-        reg signed [33:0] prod;
-        reg signed [33:0] r;
-        begin
-            prod = {p[32], p};
-            if (dm[6:3] >= 4'd6)
-                r = prod <<< (dm[6:3] - 4'd6);
-            else
-                r = (prod + (34'sd1 <<< (4'd5 - dm[6:3]))) >>> (4'd6 - dm[6:3]);
-            scale_dcy = r[15:0];
-        end
-    endfunction
-
-    // 8-326: one chroma DC value from its 2x2 transform result.
-    // The product is a register here too (`cp`).
-    function signed [15:0] scale_dcc;
-        input signed [32:0] p;
-        input [6:0] dm;
-        reg signed [33:0] prod;
-        reg signed [33:0] r;
-        begin
-            prod = {p[32], p};
-            r = (prod <<< dm[6:3]) >>> 5;
-            scale_dcc = r[15:0];
+                r = (prod + (rnd ? (22'sd1 <<< (sr - 3'd1)) : 22'sd0)) >>> sr;
+            scale_sh = r[15:0];
         end
     endfunction
 
@@ -461,10 +453,10 @@ module h264_residual #(
     // of these is used sixteen cycles later (eight for chroma).
     wire        mb_inter = (kind == K_INT);
     reg  [12:0] ls_dcy, ls_dccb, ls_dccr;
-    wire [13:0] ls_dcy_n  = wmul(w00[7:0], {1'b0, norm_adjust(dm_y[2:0], 2'd0)});
-    wire [13:0] ls_dccb_n = wmul(mb_inter ? w00[39:32] : w00[15:8],
+    wire [13:0] ls_dcy_n  = wmul(w00_w[7:0], {1'b0, norm_adjust(dm_y[2:0], 2'd0)});
+    wire [13:0] ls_dccb_n = wmul(mb_inter ? w00_w[39:32] : w00_w[15:8],
                                  {1'b0, norm_adjust(dm_cb[2:0], 2'd0)});
-    wire [13:0] ls_dccr_n = wmul(mb_inter ? w00[47:40] : w00[23:16],
+    wire [13:0] ls_dccr_n = wmul(mb_inter ? w00_w[47:40] : w00_w[23:16],
                                  {1'b0, norm_adjust(dm_cr[2:0], 2'd0)});
     // Reset like the rest of this stage's state, which also keeps them
     // flip-flops of the fabric: without it the flow takes a register in
@@ -489,7 +481,7 @@ module h264_residual #(
     // -----------------------------------------------------------------
     localparam [3:0] S_IDLE  = 4'd0;
     localparam [3:0] S_LDC   = 4'd1;   // read the luma DC block
-    localparam [3:0] S_LDCW  = 4'd2;   // wait for its Hadamard
+    localparam [3:0] S_LDCW  = 4'd2;   // wait for its Hadamard, scaling it
     localparam [3:0] S_CDC   = 4'd3;   // read the two chroma DC blocks
     localparam [3:0] S_CDCW  = 4'd4;   // scale them
     localparam [3:0] S_BLK   = 4'd5;   // the 24 blocks
@@ -500,15 +492,20 @@ module h264_residual #(
     reg [3:0]  state;
     reg [4:0]  blk;
     reg [3:0]  pos;
-    reg [3:0]  dcrows;                 // Hadamard rows still to come back
     reg [3:0]  drain;
 
-    // The scaled DC values: dcY in raster order of the 4x4 array (which
-    // Figure 8-6 makes the raster order of the blocks themselves), and
-    // dcC with Cb's four first.
-    reg signed [15:0] dcy [0:15];
-    reg signed [15:0] dcc [0:7];
-    integer k, kz;
+    // The scaled DC values, one memory: dcY at 0..15 in raster order of
+    // the 4x4 array (which Figure 8-6 makes the raster order of the
+    // blocks themselves), dcC at 16..23, Cb's four first. One write a
+    // cycle, from the shifter, and one read, at the shift stage of a
+    // block's position 0. `dcnz` says which are not zero; a luma value
+    // whose bit is clear reads as zero, which is how a macroblock with
+    // no Intra16x16DCLevel has none. (Until 10 December 2026 these were
+    // 384 flip-flops, sixteen written at a time, and 24 comparisons
+    // every cycle for `dcnz`.)
+    reg signed [15:0] dcm [0:31];
+    reg        [23:0] dcnz;
+    integer k;
 
     // Chroma DC levels as they are read.
     reg signed [15:0] cdc0, cdc1, cdc2, cdc3, cdc4, cdc5, cdc6, cdc7;
@@ -527,17 +524,8 @@ module h264_residual #(
     // This block's DC, when it has one taken from elsewhere.
     wire        blk_is_chroma = (blk >= 5'd16);
     wire        blk_has_dc    = blk_is_chroma || (kind == K_I16);
-    // Which DC values are not zero, a cycle behind the values: the
-    // last of them is written ten cycles or more before the block that
-    // asks.
-    reg  [15:0] dcy_nz;
-    reg  [7:0]  dcc_nz;
-    always @(posedge clk) begin
-        for (kz = 0; kz < 16; kz = kz + 1) dcy_nz[kz] <= (dcy[kz] != 16'sd0);
-        for (kz = 0; kz < 8; kz = kz + 1)  dcc_nz[kz] <= (dcc[kz] != 16'sd0);
-    end
-    wire        blk_dc_nz = blk_is_chroma ? dcc_nz[blk[2:0]]
-                                          : dcy_nz[blk_raster(blk[3:0])];
+    wire        blk_dc_nz = blk_is_chroma ? dcnz[{2'b10, blk[2:0]}]
+                                          : dcnz[blk_raster(blk[3:0])];
     wire        blk_coded = cnz[blk];
     // A luma block of an 8x8-transformed macroblock is a quarter of an
     // 8x8 block, and the whole of it is worked or none.
@@ -614,6 +602,11 @@ module h264_residual #(
     // own. The table stage is there because a block RAM answers 2.2 ns
     // into the cycle: LevelScale straight from it was the block's
     // latest path but one once the rest was inside 9 ns.
+    //
+    // A DC value to be scaled enters at the weight stage instead (`dc3`),
+    // with its LevelScale(m, 0, 0): an Intra_16x16 one as the Hadamard
+    // gives it, a value a cycle, and a chroma one from the 2x2 transform
+    // below. The walk sends no level while either is going on.
     wire signed [15:0] lvl = r_bit ? $signed(cq) : 16'sd0;
 
     // Table stage.
@@ -629,34 +622,73 @@ module h264_residual #(
     reg         [4:0]  r3_blk;
     reg         [3:0]  r3_pos;
     reg         [1:0]  r3_what;
-    reg  signed [15:0] lvl3;
+    reg                r3_dcl, r3_dcc;  // a luma or chroma DC value to scale
+    reg  signed [19:0] lvl3;
     reg         [13:0] lsq;
     // Multiply stage.
     reg                r4_v;
     reg         [4:0]  r4_blk;
     reg         [3:0]  r4_pos;
     reg         [1:0]  r4_what;
+    reg                r4_dcw;          // ... whose scaled value is written now
+    reg         [2:0]  r4_sl, r4_sr;
+    reg                r4_rnd;
     reg  signed [15:0] lvl4;
-    reg  signed [29:0] prod4;
+    reg  signed [21:0] prod4;
     wire signed [14:0] lsq_s = {1'b0, lsq};
+
+    // The DC values entering: the Hadamard's value of the row it is
+    // sending, and the chroma 2x2 transform (8-324), f = [1 1; 1 -1] c
+    // [1 1; 1 -1], one value a cycle: with c00..c11 the component's four
+    // levels, f is (c00 +- c01) +- (c10 +- c11), the inner signs minus
+    // for column 1 and the outer for row 1.
+    wire               dcl_in  = o_valid && o_had;
+    wire signed [19:0] dcl_val = o_data[20 * o_col +: 20];
+    wire               dcc_in  = (state == S_CDCW) && (drain == 4'd0);
+    wire signed [19:0] cc0 = pos[2] ? cdc4 : cdc0;
+    wire signed [19:0] cc1 = pos[2] ? cdc5 : cdc1;
+    wire signed [19:0] cc2 = pos[2] ? cdc6 : cdc2;
+    wire signed [19:0] cc3 = pos[2] ? cdc7 : cdc3;
+    wire signed [19:0] ct1 = pos[0] ? (cc0 - cc1) : (cc0 + cc1);
+    wire signed [19:0] ct2 = pos[0] ? (cc2 - cc3) : (cc2 + cc3);
+    wire signed [19:0] dcc_val = pos[1] ? (ct1 - ct2) : (ct1 + ct2);
+
     always @(posedge clk) begin
         lvl2  <= lvl;
-        wq2   <= scl_on ? wq : 8'd16;
+        wq2   <= scl_on_w ? wq : 8'd16;
         nq2   <= nq;
-        lvl3  <= lvl2;
-        lsq   <= wmul(wq2, nq2);
-        lvl4  <= lvl3;
+        if (dcl_in) begin
+            lvl3 <= dcl_val;
+            lsq  <= {1'b0, ls_dcy};
+        end else if (dcc_in) begin
+            lvl3 <= dcc_val;
+            lsq  <= {1'b0, pos[2] ? ls_dccr : ls_dccb};
+        end else begin
+            lvl3 <= {{4{lvl2[15]}}, lvl2};
+            lsq  <= wmul(wq2, nq2);
+        end
+        lvl4  <= lvl3[15:0];
         prod4 <= lvl3 * lsq_s;
     end
 
-    // Shift stage: the transform's input.
-    wire [6:0] r4_dm = (r4_blk >= 5'd20) ? dm_cr : ((r4_blk >= 5'd16) ? dm_cb : dm_y);
+    // The shift's amounts, for what is at the weight stage.
+    wire [6:0] r3_dm   = (r3_blk >= 5'd20) ? dm_cr : ((r3_blk >= 5'd16) ? dm_cb : dm_y);
+    wire       r3_is8  = t8 && !r3_blk[4] && !r3_dcl;
+    wire [3:0] r3_base = r3_dcc ? 4'd5 : (r3_dcl || r3_is8) ? 4'd6 : 4'd4;
+    wire [3:0] r3_lsh  = r3_dm[6:3] - r3_base;
+    wire [3:0] r3_rsh  = r3_base - r3_dm[6:3];
+
+    // Shift stage: the transform's input, or a DC value.
     wire r4_dcpos = (r4_pos == 4'd0) && ((r4_blk >= 5'd16) || (kind == K_I16));
-    wire signed [15:0] r4_dc = (r4_blk >= 5'd16) ? dcc[r4_blk[2:0]]
-                                                 : dcy[blk_raster(r4_blk[3:0])];
+    wire [4:0] r4_dca = (r4_blk >= 5'd16) ? {2'b10, r4_blk[2:0]}
+                                          : {1'b0, blk_raster(r4_blk[3:0])};
+    wire signed [15:0] r4_dc = dcnz[r4_dca] ? dcm[r4_dca] : 16'sd0;
 
     wire r4_is8 = t8 && !r4_blk[4];
-    wire signed [15:0] r4_scaled = scale_ac(prod4, r4_dm, r4_is8);
+    wire signed [15:0] r4_scaled = scale_sh(prod4, r4_sl, r4_sr, r4_rnd);
+    always @(posedge clk) begin
+        if (r4_dcw) dcm[r4_blk] <= r4_scaled;
+    end
     reg               t_v;
     reg               t_v8;
     reg signed [15:0] t_d;
@@ -665,6 +697,7 @@ module h264_residual #(
 
     wire        o_valid;
     wire [1:0]  o_row;
+    wire [1:0]  o_col;
     wire [5:0]  o_tag;
     wire        o_had;
     wire [79:0] o_data;
@@ -672,8 +705,8 @@ module h264_residual #(
     h264_itrans4 xform (
         .clk(clk), .rst_n(rst_n),
         .in_valid(t_v), .in_d(t_d), .had(t_had), .in_tag(t_tag),
-        .out_valid(o_valid), .out_row(o_row), .out_tag(o_tag), .out_had(o_had),
-        .out_data(o_data)
+        .out_valid(o_valid), .out_row(o_row), .out_col(o_col), .out_tag(o_tag),
+        .out_had(o_had), .out_data(o_data)
     );
 
     wire        o8_valid;
@@ -705,65 +738,23 @@ module h264_residual #(
     // The PCM gather: four samples make a residual word.
     reg [29:0] pcm_acc;
 
-    // The chroma DC transform, 8-324: f = [1 1; 1 -1] c [1 1; 1 -1].
-    function [79:0] dc2x2;
-        input signed [15:0] c00, c01, c10, c11;
-        reg signed [19:0] a00, a01, a10, a11;
-        begin
-            a00 = c00; a01 = c01; a10 = c10; a11 = c11;
-            dc2x2 = {(a00 - a01) - (a10 - a11),   // f11
-                     (a00 + a01) - (a10 + a11),   // f10
-                     (a00 - a01) + (a10 - a11),   // f01
-                     (a00 + a01) + (a10 + a11)};  // f00
-        end
-    endfunction
-
-    wire [79:0] fcb = dc2x2(cdc0, cdc1, cdc2, cdc3);
-    wire [79:0] fcr = dc2x2(cdc4, cdc5, cdc6, cdc7);
-    wire [79:0] fsel = pos[2] ? fcr : fcb;
-    wire [19:0] cdc_f = fsel[20 * pos[1:0] +: 20];
-
-    // The DC paths' products, a register either side of each multiplier:
-    // the Hadamard's row of four, and one chroma DC value a cycle.
-    reg                hp_v;
-    reg         [1:0]  hp_row;
-    reg  signed [32:0] hp0, hp1, hp2, hp3;
-    wire signed [13:0] ls_dcy_s = {1'b0, ls_dcy};
-    reg                fq_v, cp_v;
-    reg         [2:0]  fq_pos, cp_pos;
-    reg  signed [19:0] fq;
-    reg  signed [13:0] fls;
-    reg  signed [32:0] cp;
-    always @(posedge clk) begin
-        hp_row <= o_row;
-        hp0    <= $signed(o_data[19:0])  * ls_dcy_s;
-        hp1    <= $signed(o_data[39:20]) * ls_dcy_s;
-        hp2    <= $signed(o_data[59:40]) * ls_dcy_s;
-        hp3    <= $signed(o_data[79:60]) * ls_dcy_s;
-        fq     <= cdc_f;
-        fq_pos <= pos[2:0];
-        fls    <= {1'b0, pos[2] ? ls_dccr : ls_dccb};
-        cp     <= fq * fls;
-        cp_pos <= fq_pos;
-    end
-
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state <= S_IDLE;
-            blk <= 5'd0; pos <= 4'd0; dcrows <= 4'd0; drain <= 4'd0;
+            blk <= 5'd0; pos <= 4'd0; drain <= 4'd0;
             done <= 1'b0;
             r_v <= 1'b0; r_blk <= 5'd0; r_pos <= 4'd0; r_bit <= 1'b0; r_what <= 2'd0;
             r2_v <= 1'b0; r2_blk <= 5'd0; r2_pos <= 4'd0; r2_what <= 2'd0;
             r3_v <= 1'b0; r3_blk <= 5'd0; r3_pos <= 4'd0; r3_what <= 2'd0;
+            r3_dcl <= 1'b0; r3_dcc <= 1'b0;
             r4_v <= 1'b0; r4_blk <= 5'd0; r4_pos <= 4'd0; r4_what <= 2'd0;
-            hp_v <= 1'b0; fq_v <= 1'b0; cp_v <= 1'b0;
+            r4_dcw <= 1'b0; r4_sl <= 3'd0; r4_sr <= 3'd0; r4_rnd <= 1'b0;
             t_v <= 1'b0; t_v8 <= 1'b0; t_d <= 16'sd0; t_had <= 1'b0; t_tag <= 6'd0;
             pcm_acc <= 30'd0;
             zf0 <= 24'd0; zf1 <= 24'd0;
             cdc0 <= 16'sd0; cdc1 <= 16'sd0; cdc2 <= 16'sd0; cdc3 <= 16'sd0;
             cdc4 <= 16'sd0; cdc5 <= 16'sd0; cdc6 <= 16'sd0; cdc7 <= 16'sd0;
-            for (k = 0; k < 16; k = k + 1) dcy[k] <= 16'sd0;
-            for (k = 0; k < 8; k = k + 1) dcc[k] <= 16'sd0;
+            dcnz <= 24'd0;
         end else begin
             done <= 1'b0;
 
@@ -779,14 +770,30 @@ module h264_residual #(
             r2_blk  <= r_blk;
             r2_pos  <= r_pos;
             r2_what <= r_what;
-            r3_v    <= r2_v;
+            r3_v    <= r2_v && !dcl_in && !dcc_in;
             r3_blk  <= r2_blk;
             r3_pos  <= r2_pos;
             r3_what <= r2_what;
+            r3_dcl  <= dcl_in;
+            r3_dcc  <= dcc_in && !dcl_in;
+            // A DC value's place in `dcm`, carried where a block number
+            // goes: it chooses the component's qP the same way.
+            if (dcl_in)      r3_blk <= {1'b0, o_row, o_col};
+            else if (dcc_in) r3_blk <= {2'b10, pos[2:0]};
             r4_v    <= r3_v;
             r4_blk  <= r3_blk;
             r4_pos  <= r3_pos;
             r4_what <= r3_what;
+            r4_dcw  <= r3_dcl || r3_dcc;
+            r4_rnd  <= !r3_dcc;
+            if (r3_dm[6:3] >= r3_base) begin
+                r4_sl <= r3_lsh[2:0];
+                r4_sr <= 3'd0;
+            end else begin
+                r4_sl <= 3'd0;
+                r4_sr <= r3_rsh[2:0];
+            end
+            if (r4_dcw) dcnz[r4_blk] <= (r4_scaled != 16'sd0);
 
             // ---- shift stage ----
             t_v   <= r4_v && ((r4_what == 2'd0 && !r4_is8) || r4_what == 2'd1);
@@ -813,21 +820,6 @@ module h264_residual #(
                 endcase
             end
 
-            // ---- transform output ----
-            hp_v <= o_valid && o_had;
-            if (hp_v) begin
-                dcy[{hp_row, 2'd0}] <= scale_dcy(hp0, dm_y);
-                dcy[{hp_row, 2'd1}] <= scale_dcy(hp1, dm_y);
-                dcy[{hp_row, 2'd2}] <= scale_dcy(hp2, dm_y);
-                dcy[{hp_row, 2'd3}] <= scale_dcy(hp3, dm_y);
-            end
-            // The chroma DC values, two cycles behind the walk that asks
-            // for them (S_CDCW): the first chroma block is at least
-            // eight cycles after the last.
-            fq_v <= (state == S_CDCW) && (drain == 4'd0);
-            cp_v <= fq_v;
-            if (cp_v) dcc[cp_pos] <= scale_dcc(cp, cp_pos[2] ? dm_cr : dm_cb);
-
             // PCM samples: four to a word, written below.
             if (r_v && r_what == 2'd3)
                 pcm_acc <= {2'b00, cq[7:0], pcm_acc[29:10]};
@@ -841,9 +833,8 @@ module h264_residual #(
                         state <= S_PCM;
                     end else if (kind == K_I16 && coded[24]) begin
                         state  <= S_LDC;
-                        dcrows <= 4'd4;
                     end else begin
-                        for (k = 0; k < 16; k = k + 1) dcy[k] <= 16'sd0;
+                        dcnz[15:0] <= 16'd0;
                         state <= S_CDC;
                     end
                 end
@@ -851,8 +842,10 @@ module h264_residual #(
                     pos <= pos + 4'd1;
                     if (pos == 4'd15) state <= S_LDCW;
                 end
+                // The Hadamard's sixteen values leave a cycle each, and
+                // each is scaled as it does (`dcl_in`).
                 S_LDCW: begin
-                    if (o_valid && o_had && o_row == 2'd3) begin
+                    if (o_valid && o_had && o_row == 2'd3 && o_col == 2'd3) begin
                         pos   <= 4'd0;
                         state <= S_CDC;
                     end
@@ -870,8 +863,8 @@ module h264_residual #(
                     if (drain != 4'd0) begin
                         drain <= drain - 4'd1;
                     end else begin
-                        // One a cycle, through one multiplier: Cb's four,
-                        // then Cr's (`fq`, `cp`, above).
+                        // One a cycle, through the multiplier: Cb's four,
+                        // then Cr's (`dcc_in`, above).
                         pos <= pos + 4'd1;
                         if (pos == 4'd7) begin
                             blk   <= 5'd0;

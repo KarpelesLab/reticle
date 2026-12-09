@@ -906,6 +906,40 @@ fn residual_matches_8_5_for_every_kind() {
         }
     }
     println!("h264_residual: at most {worst} cycles a macroblock");
+
+    // Chroma DC values alone, at qPc 1 and 2. 8-326 does not round and
+    // 8-322 and 8-337 do; with flat weights LevelScale4x4(m, 0, 0) is 16
+    // times normAdjust, so the two differ only where qPc / 6 is 0,
+    // normAdjust(qPc % 6, 0, 0) is odd (qPc 1 and 2) and f is odd -- and
+    // then by one in dcC, which moves every residual of a block with no
+    // AC level across a multiple of 64 once in 64 blocks. The draws
+    // above meet that a handful of times, and a shifter that rounded
+    // chroma DC values passed them; these 192 macroblocks of chroma DC
+    // levels alone meet it some 750 times.
+    for case in 0..192u32 {
+        let qp = 1 + i32::try_from(case % 2).expect("small");
+        let qpc = [qp, 3 - qp];
+        let mut lv = Levels::zero();
+        for b in 25..27 {
+            for p in 0..4 {
+                lv.blocks[b][p] = i64::from(rng.range(-40, 40));
+            }
+            lv.coded[b] = true;
+        }
+        let half = u64::from(case % 2);
+        residual_load(&mut bench, half, &lv, false);
+        let (got, _) = residual_run(&mut bench, half, 2, qp, qpc);
+        let want = mb_residuals(&lv, 2, qp, qpc);
+        for b in 16..24 {
+            assert_eq!(
+                got[b],
+                want[b],
+                "chroma DC case {case}: qpc {qpc:?} block {b}, levels {:?} {:?}",
+                &lv.blocks[25][..4],
+                &lv.blocks[26][..4]
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
