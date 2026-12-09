@@ -28,15 +28,19 @@ mod imac;
 // What each test binary uses of it differs.
 #[allow(unused_imports)]
 pub use imac::{
-    Bench, DEV_HALT, DEV_IRQ, Program, Record, Rng, TraceText, elaborate_sources, first_difference,
-    parse_program, python, read_file, root, scratch,
+    Bench, DEV_HALT, DEV_IRQ, Program, Record, Rng, TraceText, Watch, elaborate_sources,
+    first_difference, parse_program, python, read_file, root, scratch,
 };
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use reticle::diag::Diagnostics;
 use reticle::ir::Design;
+use reticle::sim::NetHandle;
+use reticle::sim::compiled::CompiledSim;
 use reticle::source::SourceMap;
 use reticle::verilog::{Dialect, ElabOptions, NoIncludes, elaborate, parse_source};
 
@@ -319,5 +323,225 @@ impl OutsideHandler {
     pub fn all<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
         let mut filter = OutsideHandler::default();
         lines.filter_map(|line| filter.keep(line)).collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The register RAM: a read and a write of one address in one clock
+// ---------------------------------------------------------------------------
+
+/// The nets of `rv32i_serial` that are its register RAM's ports, by their
+/// path below the top level. One list, so that a rename in the core is
+/// one edit here.
+///
+/// The RAM is read on the clock edge, a port's address presented in the
+/// cycle before, and written on the edge: `rf[rf_wa] <= rf_wd` when
+/// `rf_we`, `ra_q <= rf[rf_ra]`, `rb_q <= rf[rf_rb]`. A read enable, if a
+/// port gets one, goes in its third field; with none, the port reads
+/// every clock.
+pub const RAM_PORTS: RamPorts = RamPorts {
+    write_enable: "rf_we",
+    write_addr: "rf_wa",
+    reads: [("rf_ra", "ra_q", None), ("rf_rb", "rb_q", None)],
+    pc: "dbg_pc",
+};
+
+/// The collisions the core is known to make on a value it does not use:
+/// each a name and the nets (below the top level) that must all have
+/// the given values in that clock, as narrowly as the core's nets allow.
+/// A collision that matches none of these fails the test. An entry whose
+/// net is renamed or gone matches nothing, so its collisions fail too and
+/// say so; one the core stops making is simply never matched, and should
+/// go (`the_register_ram_is_never_read_where_it_is_written` prints the
+/// count of each).
+///
+/// Every one is a read whose value the clock after does not look at,
+/// which the checker's `poison` confirms on each run: it replaces what
+/// the port read with its complement and the trace still has to match.
+pub const RAM_ALLOWED: [(&str, &[(&str, u64)]); 4] = [
+    // An SLT's (SLTI's, SLTU's, SLTIU's) one-bit result is known only
+    // after the last chunk, so bit 0 is written in the clock after the
+    // pass (the README: "bit 0 is written in the clock after, when the
+    // write port is idle"). That clock is the next FETCH, whose read
+    // ports still present the SLT's rs1 and rs2 at chunk 0: with rd = rs1
+    // or rd = rs2 (for SLTI, the rs2 field is immediate bits) that is the
+    // row being written. FETCH uses neither port.
+    (
+        "an SLT's deferred bit 0, in the FETCH after it",
+        &[("slt_pend", 1), ("st_fetch", 1)],
+    ),
+    // The same, when an interrupt is taken at the end of that SLT: the
+    // clock is TRAP1's prime instead. An interrupt's TRAP1 writes mtval
+    // with zero and uses neither port either. (The case the core's author
+    // named.)
+    (
+        "an SLT's deferred bit 0, in an interrupt's first TRAP1 clock",
+        &[("slt_pend", 1), ("st_trap1", 1)],
+    ),
+    // A shift whose source chunk index runs past the end of the register
+    // reads a wrapped address, which for a register shifted into itself
+    // can be the chunk being written; `sh_oor` marks the read, and the
+    // clock after replaces its value with the fill (`oor_q`).
+    (
+        "a shift reading past the end of its source, whose value it replaces with the fill",
+        &[("shift_pass", 1), ("sh_oor", 1)],
+    ),
+    // LOAD writes a load's (or a CSR's old) value into rd from the data
+    // register, while the read ports present whatever rs1, rs2 and the
+    // step index give; nothing in LOAD reads either port.
+    (
+        "a LOAD pass, which uses neither read port",
+        &[("st_load", 1)],
+    ),
+];
+
+/// See [`RAM_PORTS`].
+pub struct RamPorts {
+    pub write_enable: &'static str,
+    pub write_addr: &'static str,
+    /// Each read port: its address, the register its data lands in, and
+    /// its enable if it has one.
+    pub reads: [(&'static str, &'static str, Option<&'static str>); 2],
+    /// What a report gives as the pc: the address of the instruction
+    /// that last retired or trapped.
+    pub pc: &'static str,
+}
+
+/// One clock in which a port read the address the write port wrote.
+#[derive(Clone, Debug)]
+pub struct Collision {
+    /// The clock edge it happened on.
+    pub cycle: u64,
+    pub pc: u32,
+    /// Which read port, by its address net.
+    pub port: &'static str,
+    /// The RAM address, the same on both ports.
+    pub addr: u64,
+    /// The allow-list entry it matched, if any.
+    pub allowed: Option<&'static str>,
+}
+
+/// What [`RamCollisions`] found, shared with the test that installed it.
+pub type Collisions = Rc<RefCell<Vec<Collision>>>;
+
+/// An allow-list entry's nets, each with the value it must have.
+type Terms = Vec<(NetHandle, u64)>;
+
+/// A [`Watch`] that finds, every clock, a read port presenting the
+/// address the write port is writing.
+///
+/// Which value such a read returns is the RAM's choice — this simulator
+/// returns the old one, and a block RAM may return the old, the new, or
+/// neither, by its family and mode — so the core may only do it where it
+/// does not use the value. With `poison` set the checker makes sure of
+/// that: after each such edge it replaces what the port read with its
+/// complement, so a core that uses the value disagrees with the model and
+/// the trace comparison fails.
+///
+/// **What this catches**: every read-during-write of one address in the
+/// register RAM, at any `CHUNK`, reported by clock, pc and address; with
+/// poison, any use of what such a read returned. **What it does not**: a
+/// read that returns the wrong row for another reason (the trace
+/// comparison's business), or a collision in a clock no program reaches.
+pub struct RamCollisions {
+    we: NetHandle,
+    wa: NetHandle,
+    reads: Vec<(&'static str, NetHandle, NetHandle, Option<NetHandle>)>,
+    pc: NetHandle,
+    /// `RAM_ALLOWED` with its nets found; an entry with a net missing
+    /// has `None` and matches nothing.
+    allowed: Vec<(&'static str, Option<Terms>)>,
+    poison: bool,
+    /// Read-data registers to poison after this edge.
+    hit: Vec<NetHandle>,
+    pub found: Collisions,
+}
+
+fn value(sim: &mut CompiledSim<'_>, net: NetHandle) -> u64 {
+    sim.get(net).to_u64().expect("two-state")
+}
+
+impl RamCollisions {
+    /// Installs the checker on a bench, or says which net is not there.
+    pub fn install(bench: &mut Bench<'_>, poison: bool) -> Result<Collisions, String> {
+        let sim = bench.sim();
+        let top = sim.top_name().to_owned();
+        let net = |name: &str| {
+            sim.net(&format!("{top}.{name}"))
+                .ok_or_else(|| format!("no net {top}.{name} (RAM_PORTS names the RAM's ports)"))
+        };
+        let mut reads = Vec::new();
+        for (addr, data, enable) in RAM_PORTS.reads {
+            let enable = enable.map(&net).transpose()?;
+            reads.push((addr, net(addr)?, net(data)?, enable));
+        }
+        let found: Collisions = Rc::default();
+        let checker = RamCollisions {
+            we: net(RAM_PORTS.write_enable)?,
+            wa: net(RAM_PORTS.write_addr)?,
+            reads,
+            pc: net(RAM_PORTS.pc)?,
+            allowed: RAM_ALLOWED
+                .iter()
+                .map(|&(why, terms)| {
+                    let found: Result<Vec<_>, _> =
+                        terms.iter().map(|&(n, v)| net(n).map(|h| (h, v))).collect();
+                    (why, found.ok())
+                })
+                .collect(),
+            poison,
+            hit: Vec::new(),
+            found: Rc::clone(&found),
+        };
+        bench.watch = Some(Box::new(checker));
+        Ok(found)
+    }
+
+    /// The entry of [`RAM_ALLOWED`] this clock matches, if any.
+    fn allowed(&self, sim: &mut CompiledSim<'_>) -> Option<&'static str> {
+        self.allowed.iter().find_map(|(why, terms)| {
+            let terms = terms.as_ref()?;
+            terms
+                .iter()
+                .all(|&(net, want)| value(sim, net) == want)
+                .then_some(*why)
+        })
+    }
+}
+
+impl<'d> Watch<'d> for RamCollisions {
+    fn before_edge(&mut self, sim: &mut CompiledSim<'d>, cycle: u64) {
+        self.hit.clear();
+        if value(sim, self.we) == 0 {
+            return;
+        }
+        let wa = value(sim, self.wa);
+        let mut hit = Vec::new();
+        for &(port, addr, data, enable) in &self.reads {
+            if enable.is_some_and(|e| value(sim, e) == 0) || value(sim, addr) != wa {
+                continue;
+            }
+            let allowed = self.allowed(sim);
+            let pc = u32::try_from(value(sim, self.pc)).expect("thirty-two bits");
+            self.found.borrow_mut().push(Collision {
+                cycle,
+                pc,
+                port,
+                addr: wa,
+                allowed,
+            });
+            hit.push(data);
+        }
+        self.hit = hit;
+    }
+
+    fn after_edge(&mut self, sim: &mut CompiledSim<'d>, _cycle: u64) {
+        if !self.poison {
+            return;
+        }
+        for &data in &self.hit {
+            let poisoned = sim.get(data).not();
+            sim.set(data, poisoned);
+        }
     }
 }
