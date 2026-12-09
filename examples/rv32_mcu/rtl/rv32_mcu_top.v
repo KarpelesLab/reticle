@@ -63,6 +63,12 @@ module rv32_mcu_top #(
     parameter integer WINDOW     = 1,
     parameter integer OPEN_BIT   = 24,
     parameter integer SHUT_BIT   = 30,
+    // The core's, passed to the MCU: bits a clock and the machine-mode
+    // CSRs. The firmware needs CSR = 1 (its timer interrupt); the others
+    // are here so that every configuration can be built and timed in
+    // this context (tests/rv32i_serial_timing.rs).
+    parameter integer CHUNK      = 4,
+    parameter integer CSR        = 1,
     // The firmware, relative to where the tool runs: the commands in
     // README.md run from examples/rv32_mcu.
     parameter         MEM_FILE   = "fw/firmware.hex"
@@ -152,7 +158,9 @@ module rv32_mcu_top #(
         .GPIO_OUT_W (4),
         .GPIO_IN_W  (2),
         .CLK_DIV    (CLK_DIV),
-        .PBUS_AW    (2)
+        .PBUS_AW    (2),
+        .CHUNK      (CHUNK),
+        .CSR        (CSR)
     ) u_mcu (
         .clk        (sys_clk),
         .rst_n      (rst_n),
