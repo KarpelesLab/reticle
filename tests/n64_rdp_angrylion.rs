@@ -20,6 +20,7 @@
 //! | `a_rectangle_s_coordinate_starts_where_its_edge_is`, `a_clamp_s_top_is_the_corners_whole_texels`, `a_32_bit_tile_counts_its_line_in_each_half`, `each_tap_reads_its_own_copy_of_a_palette_entry` | the four rules the model took from this reading, each on a texture whose texels say where they are, model and witness equal |
 //! | `the_blender_moves_a_and_b_by_how_far_the_dz_are_apart` | the blender's rule taken from this reading: against memory's coverage, A and B moved by the dz apart, and dividing, M counting one more; a pixel a setting, model and witness equal |
 //! | `alpha_compare_in_two_cycles_takes_the_next_pixel` | the rule taken from the wiki and this reading: 2-cycle alpha compare takes the next pixel's first-cycle alpha after the fixup with its coverage, one past the span at a line's end; eleven settings, model and witness equal |
+//! | `shade_is_corrected_without_its_low_fourteen_bits_and_texture_not_at_all` | the rule taken from this reading for shade's correction to the first covered sample, and its finding that S, T and W have none: random anti-aliased one-line triangles, model and witness equal |
 //! | `an_edge_that_leans_out_carries_texture_differently` | a disagreement left standing, pinned: a texture coordinate on a triangle whose major edge leans out |
 //! | `textures`, `blender`, `depth` | random scenes of each feature, both renderers, every pixel: the counts are printed per kind and their totals pinned (at the default four scenes a kind) |
 //! | `corpus` | the committed RTL corpus, each case cut at its first primitive that differs |
@@ -1022,7 +1023,7 @@ fn corpus() {
             found.unwrap_or_else(|| "agree".into())
         );
     }
-    assert_eq!((agree, cases.len()), (30, 90), "the pinned agreement moved");
+    assert_eq!((agree, cases.len()), (31, 91), "the pinned agreement moved");
 }
 
 /// TMEM where every sixteen-bit texel says where it is: texel k is
@@ -1694,5 +1695,155 @@ fn memory_s_dz_widens_where_the_depth_is_coarse() {
             dm, da,
             "memory's dz {memory_rows} at {at:#x} behind {behind}"
         );
+    }
+}
+
+/// One-line anti-aliased triangles, both edges upright, sixteen to a
+/// scene, each starting zero to three sublines down from a left edge at
+/// a whole pixel or a fraction of one, so that most pixels are
+/// corrected to a sample below or right of their corner: shade (kind 0
+/// its colour, 1 its alpha as the colour), or a texture whose texels say
+/// where they are with S (2), T (3) or W under perspective (4) moving by
+/// a texel or more a quarter of a pixel. Every coefficient's low bits
+/// are random.
+fn corrected_scene(rng: &mut Rng, kind: u64) -> Vec<u64> {
+    let mut list = preamble(3, None);
+    if kind >= 2 {
+        list.extend(load_all());
+    }
+    // Anti-aliased, forced P * 0 + M * 1 with M the pixel: its colour as
+    // it comes.
+    let modes = 3 << 38 | 3 << 36 | 3 << 26 | 3 << 24 | 2 << 18 | 2 << 16 | 1 << 14 | 1 << 3;
+    list.push(op(0x2F) | modes | 1 << 43 | 1 << 42 | u64::from(kind == 4) << 51);
+    // (A - B) * C + D: SHADE; 1 * SHADE's alpha; TEX0. Alpha is SHADE's.
+    let (a, c, d) = [(15, 31, 4), (6, 11, 7), (15, 31, 1)][kind.min(2) as usize];
+    list.push(
+        op(0x3C)
+            | a << 52
+            | c << 47
+            | 7 << 44
+            | 7 << 41
+            | a << 37
+            | c << 32
+            | 15 << 28
+            | 15 << 24
+            | 7 << 21
+            | 7 << 18
+            | d << 15
+            | 7 << 12
+            | 4 << 9
+            | d << 6
+            | 7 << 3
+            | 4,
+    );
+    if kind >= 2 {
+        list.push(op(0x35) | 2 << 51 | 8 << 41);
+        list.push(op(0x32) | (1023 << 2) << 12 | (1023 << 2));
+    }
+    let fx = |x: f64| (x * 65536.0).round() as i64 as u64 & 0x0FFF_FFFF;
+    let signed = |rng: &mut Rng, m: u64| if rng.chance(50) { m } else { m.wrapping_neg() };
+    // Eight words of four lanes of (start, DX, DE, DY), 32 bits each.
+    let words = |lanes: &[[u64; 4]; 4]| {
+        let mut w = [0u64; 8];
+        for (lane, v) in lanes.iter().enumerate() {
+            let at = 48 - 16 * lane;
+            for (int, frac, v) in [(0, 2, v[0]), (1, 3, v[1]), (4, 6, v[2]), (5, 7, v[3])] {
+                w[int] |= (v >> 16 & 0xFFFF) << at;
+                w[frac] |= (v & 0xFFFF) << at;
+            }
+        }
+        w
+    };
+    let texels = |t: f64| (t * 32.0 * 65536.0).round() as i64 as u64;
+    for l in 0..16u64 {
+        let left = rng.chance(67);
+        let frac = if rng.chance(50) {
+            rng.below(256) as f64 / 256.0
+        } else {
+            0.0
+        };
+        let x0 = rng.below(6) as f64 + frac;
+        let x1 = x0 + 4.0 + rng.below(10) as f64 + rng.below(4) as f64 / 4.0;
+        let (xh, xm) = if left { (x0, x1) } else { (x1, x0) };
+        let (top, bottom) = (4 * l + rng.below(4), 4 * l + 4);
+        list.extend([
+            op(if kind >= 2 { 0x0E } else { 0x0C })
+                | u64::from(left) << 55
+                | bottom << 32
+                | bottom << 16
+                | top,
+            fx(xm) << 32,
+            fx(xh) << 32,
+            fx(xm) << 32,
+        ]);
+        let mut shade = [[0u64; 4]; 4];
+        for lane in &mut shade {
+            let bits = rng.pick(&[8, 14, 16, 18, 20]);
+            let dx = rng.next() & ((1 << bits) - 1);
+            let dx = signed(rng, dx);
+            let bits = rng.pick(&[8, 14, 16, 18, 20]);
+            let dy = rng.next() & ((1 << bits) - 1);
+            let dy = signed(rng, dy);
+            *lane = [(64 + rng.below(128)) << 16 | rng.below(1 << 16), dx, dy, dy];
+        }
+        list.extend(words(&shade));
+        if kind >= 2 {
+            let mut tex = [[0u64; 4]; 4];
+            let along = texels(0.25 + rng.below(8) as f64 / 4.0);
+            let along = signed(rng, along);
+            let down = texels(2.0 + rng.below(9) as f64 / 2.0);
+            let down = signed(rng, down);
+            let low = rng.below(1 << 16);
+            match kind {
+                2 => tex[0] = [texels(40.0) | low, along, down, down],
+                3 => tex[1] = [texels(20.0) | low, along, down, down],
+                _ => {
+                    // T 16 texels times W; W about a half, moving by a
+                    // thirty-second to an eighth a line.
+                    let dw = (0x400 + rng.below(0xC00)) << 16 | low;
+                    let dw = signed(rng, dw);
+                    tex[1][0] = 0x200 << 16;
+                    tex[2] = [(0x3000 + rng.below(0x2000)) << 16 | low, 0, dw, dw];
+                }
+            }
+            list.extend(words(&tex));
+        }
+    }
+    list.push(op(0x29));
+    list
+}
+
+/// Shade's correction to the first covered sample, and no correction of
+/// the texture coordinates, as this reading has them (`docs/n64.md`
+/// section 10): over random anti-aliased one-line triangles, every pixel
+/// of model and witness equal. Under the model's rule before, shade
+/// corrected with all 32 bits, 430 of 598 colour pixels and 535 of 596
+/// alpha ones were equal (tried). S, T and W were not corrected before
+/// either; with a correction of all 32 bits put in the model, they
+/// were equal in 121 of 575, 197 of 628 and 225 of 611 (tried), so this
+/// sees a correction put in.
+#[test]
+fn shade_is_corrected_without_its_low_fourteen_bits_and_texture_not_at_all() {
+    let Some(h) = harness() else { return };
+    let texture = index_texture();
+    let mut rng = Rng(0x00C0_77EC);
+    for (kind, what) in ["shade", "shade's alpha", "S", "T", "W"].iter().enumerate() {
+        let (mut same, mut drawn) = (0, 0);
+        for _ in 0..4 {
+            let list = corrected_scene(&mut rng, kind as u64);
+            let tex = (kind >= 2).then_some(&texture[..]);
+            let m = on_model(&list, tex).expect("the model has it");
+            let a = on_witness(&h, &list, tex, "corrected");
+            for p in 0..(WIDTH * HEIGHT) as usize {
+                let at = IMAGE as usize + 4 * p;
+                let (pm, pa) = (&m[at..at + 4], &a[at..at + 4]);
+                if pm != [0; 4] || pa != [0; 4] {
+                    drawn += 1;
+                    same += usize::from(pm == pa);
+                }
+            }
+        }
+        println!("{what}: {same} of {drawn} pixels equal");
+        assert_eq!(same, drawn, "{what}");
     }
 }

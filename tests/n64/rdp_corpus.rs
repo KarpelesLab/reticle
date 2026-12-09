@@ -2255,6 +2255,100 @@ fn dz_print() -> Case {
     case
 }
 
+/// Shade corrected to the first covered sample (angrylion-rdp-plus,
+/// `docs/n64.md` section 10), on a 32-bit image of 32 by 8: four lines
+/// anti-aliased, each starting one to three sublines down with the
+/// major edge upright on the left at a whole pixel, so that every pixel
+/// is corrected a quarter across or none and one to three down — by the
+/// value's bits 31:14 and DX's and DY's, over four, rounded down. The
+/// first two lines' coefficients were chosen so that each of these
+/// differs in some pixel: all 32 bits of each (the rule before), the
+/// correction rounded up, the value rounded at its bit 13, DY's bit 14
+/// dropped, the sum's two low bits kept.
+fn shade_value_print() -> Case {
+    let mut list = vec![
+        op(0x3F) | 3 << 51 | 31 << 32 | u64::from(IMAGE),
+        op(0x2D) | (32 << 2) << 12 | (8 << 2),
+        // (0 - 0) * 0 + SHADE, colour and alpha, both cycles.
+        op(0x3C)
+            | 15 << 52
+            | 31 << 47
+            | 7 << 44
+            | 7 << 41
+            | 15 << 37
+            | 31 << 32
+            | 15 << 28
+            | 15 << 24
+            | 7 << 21
+            | 7 << 18
+            | 4 << 15
+            | 7 << 12
+            | 4 << 9
+            | 4 << 6
+            | 7 << 3
+            | 4,
+        // Anti-aliased, no dither, forced P * 0 + M * 1 with M the pixel:
+        // its colour as it comes.
+        op(0x2F) | 3 << 38 | 3 << 36 | 3 << 26 | 3 << 24 | 2 << 18 | 2 << 16 | 1 << 14 | 1 << 3,
+    ];
+    let word = |v: u32| u64::from(v);
+    let first = [
+        (0x0098_B4E0, 0x0006_B135, 0x0001_3BDF),
+        (0x0041_C472, 0xFFFC_22CF, 0xFFFD_26AB),
+        (0x00AD_1CBC, 0x0007_652F, 0x0007_57D5),
+    ];
+    let second = [
+        (0x00BA_BE7E, 0xFFFF_5DA4, 0xFFF2_62A9),
+        (0x0084_042D, 0x0006_6661, 0xFFF0_0FD1),
+        (0x0098_2B1E, 0xFFFE_5773, 0x0008_C0E9),
+    ];
+    for (y, k, lanes) in [
+        (0u64, 3u64, first),
+        (1, 3, second),
+        (2, 1, first),
+        (3, 2, second),
+    ] {
+        list.extend([
+            op(0x0C) | 1 << 55 | (4 * y + 4) << 32 | (4 * y + 4) << 16 | (4 * y + k),
+            12 << 48,
+            4 << 48,
+            12 << 48,
+        ]);
+        // Shade's eight words; alpha is the first lane's again, and DE
+        // is DY.
+        let mut w = [0u64; 8];
+        for (lane, &(start, dx, dy)) in lanes.iter().chain(&lanes[..1]).enumerate() {
+            let at = 48 - 16 * lane;
+            for (int, frac, v) in [(0, 2, start), (1, 3, dx), (4, 6, dy), (5, 7, dy)] {
+                w[int] |= (word(v) >> 16) << at;
+                w[frac] |= (word(v) & 0xFFFF) << at;
+            }
+        }
+        list.extend(w);
+    }
+    list.push(op(0x29));
+    let end = LIST + 8 * list.len() as u32;
+    let mut case = Case {
+        name: "shade_value_print".to_owned(),
+        list,
+        accesses: vec![
+            Access {
+                write: true,
+                reg: 0,
+                value: LIST,
+            },
+            Access {
+                write: true,
+                reg: 1,
+                value: end,
+            },
+        ],
+        ..Case::default()
+    };
+    run_on_executor(&mut case);
+    case
+}
+
 /// A triangle's depth where the value is corrected and where it is out
 /// of range (angrylion-rdp-plus, `docs/n64.md` section 10), on a 16-bit
 /// image of 32 by 8 over a Z-buffer, depth written and not compared:
@@ -2916,6 +3010,7 @@ pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
         depth_start_print(),
         dz_print(),
         depth_value_print(),
+        shade_value_print(),
         depth_print(),
         zbuffer_print(),
         slack_print(),

@@ -55,6 +55,14 @@
 // Only what reaches the nine bits from bit 16 is kept: the value's low
 // 25 bits, DE and DY's low 27 (a quarter of each is taken), and all of
 // DX, whose upper 24 bits, less the lowest, are multiplied.
+//
+// The correction to the first covered sample is taken without the low
+// fourteen bits of anything: a quarter of DX's bits 26:14 for each
+// quarter across and of DY's for each down, in 13 bits, of which bits
+// 12:2 are added to the value's bits 24:14 (angrylion-rdp-plus,
+// measured; this was all of DX and DY, with the sum's bits 26:2 added
+// to the whole value, docs/n64.md section 10). Depth's is the same
+// without ten bits (n64_rdp_zattr).
 module n64_rdp_shade (
     input  wire        clk,
     // Sixteen bits of a coefficient word, and which of the eight words.
@@ -93,12 +101,13 @@ module n64_rdp_shade (
         else if (step)
             v <= v + dx[24:5];
     end
-    // The value plus a quarter of DX for each quarter across and of DY
-    // for each down, the sum's two low bits dropped.
-    wire [26:0] corr = (off_x[0] ? dx[26:0] : 27'd0) + (off_x[1] ? {dx[25:0], 1'b0} : 27'd0)
-                     + (off_y[0] ? dy : 27'd0) + (off_y[1] ? {dy[25:0], 1'b0} : 27'd0);
-    wire [24:0] at   = {v, 5'd0} + corr[26:2];
-    wire [8:0]  nine = at[24:16];
+    // The value's bits 24:14 plus a quarter of DX's bits 26:14 for each
+    // quarter across and of DY's for each down, the sum's two low bits
+    // dropped.
+    wire [12:0] corr = (off_x[0] ? dx[26:14] : 13'd0) + (off_x[1] ? {dx[25:14], 1'b0} : 13'd0)
+                     + (off_y[0] ? dy[26:14] : 13'd0) + (off_y[1] ? {dy[25:14], 1'b0} : 13'd0);
+    wire [10:0] at   = v[19:9] + corr[12:2];
+    wire [8:0]  nine = at[10:2];
     assign shade = !nine[8] ? nine[7:0] : !nine[7] ? 8'hFF : 8'h00;
 endmodule
 

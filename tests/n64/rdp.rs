@@ -1007,17 +1007,23 @@ impl Rdp {
 
     /// "RGBA and Depth Correction": shade and depth are "subpixel-
     /// corrected using the computed coverage value" `[W: Pipeline]`. How,
-    /// is `[R]` and **unwitnessed**: a pixel whose own corner is not
-    /// covered takes them at its first covered sample point instead,
-    /// which is `off` quarters across and down. A pixel drawn without
-    /// anti-aliasing always has its corner covered, which is why the
-    /// console's shaded pictures, none anti-aliased, say nothing of it.
-    /// Depth was corrected here too until angrylion-rdp-plus showed it
-    /// taken without the low ten bits of anything ([`Rdp::depth`]);
-    /// whether shade's is so was not measured.
-    fn corrected(a: &Attr, v: i32, off: (i32, i32)) -> i32 {
-        let d = i64::from(a.dx) * i64::from(off.0) + i64::from(a.dy) * i64::from(off.1);
-        v.wrapping_add((d >> 2) as i32)
+    /// is `[R]` and **unwitnessed by a console**: a pixel whose own
+    /// corner is not covered takes them at its first covered sample point
+    /// instead, which is `off` quarters across and down. A pixel drawn
+    /// without anti-aliasing always has its corner covered, which is why
+    /// the console's shaded pictures, none anti-aliased, say nothing of
+    /// it. Texture coordinates are not corrected at all.
+    ///
+    /// The arithmetic is angrylion-rdp-plus's, measured (`docs/n64.md`
+    /// section 10): everything loses its low `drop` bits — the value, DX
+    /// and DY — and the value gains DX times the quarters across plus DY
+    /// times the quarters down, over four, rounded down. Shade drops
+    /// fourteen and depth ten ([`Rdp::depth`]). This took all 32 bits of
+    /// each, which for shade was a unit off the witness in 7 641 of
+    /// 48 733 channels of anti-aliased pixels corrected off the corner.
+    fn corrected(a: &Attr, v: i32, off: (i32, i32), drop: u32) -> i32 {
+        let cor = ((a.dx >> drop) * off.0 + (a.dy >> drop) * off.1) >> 2;
+        (v >> drop).wrapping_add(cor) << drop
     }
 
     /// Nine bits to eight: 256 to 383 are 255 and 384 to 511 are 0, the
@@ -1116,7 +1122,11 @@ impl Rdp {
     /// snapper64 checked does (`tests/n64_rdp_angrylion.rs`), and no
     /// console picture of a rectangle has said either. A triangle's are
     /// [`Rdp::attr_at`]'s, **`[R]` by analogy with shade**: no console
-    /// picture has a texture in it.
+    /// picture has a texture in it. Unlike shade and depth they are not
+    /// corrected to a pixel's first covered sample: angrylion-rdp-plus
+    /// does not correct S, T or W, measured on anti-aliased pixels where
+    /// a correction would have moved the texel (`docs/n64.md` section
+    /// 10).
     fn coords(px: &Px, step_x: i32, step_y: i32) -> Option<[i32; 3]> {
         match px.prim.tex {
             Tex::None => None,
@@ -1747,7 +1757,7 @@ impl Rdp {
         match px.prim.shade {
             Some(attrs) => attrs.map(|a| {
                 let v = Rdp::attr_at(&a, px.prim.yh, &px.span, px.x);
-                Rdp::clamp9(Rdp::corrected(&a, v, px.off) >> 16)
+                Rdp::clamp9(Rdp::corrected(&a, v, px.off, 14) >> 16)
             }),
             None => {
                 self.lacks("shade on a primitive without shade coefficients");
@@ -2007,11 +2017,12 @@ impl Rdp {
     ///   upright edge, at depths the format keeps exactly, 73 of 4 077
     ///   pixels were a unit off the witness; with all of DzDx, 10);
     /// * the correction to the first covered sample is taken without the
-    ///   low ten bits of anything: the value's bits 31:10 gain DzDx's bits
-    ///   31:10 times the quarters across and DzDy's times the quarters
-    ///   down, over four, rounded down (this corrected with all 32 bits,
-    ///   as shade is, and was a unit deeper in 105 of 1 854 anti-aliased
-    ///   pixels at depths kept exactly);
+    ///   low ten bits of anything ([`Rdp::corrected`]): the value's bits
+    ///   31:10 gain DzDx's bits 31:10 times the quarters across and
+    ///   DzDy's times the quarters down, over four, rounded down (this
+    ///   corrected with all 32 bits, as shade then was, and was a unit
+    ///   deeper in 105 of 1 854 anti-aliased pixels at depths kept
+    ///   exactly);
     /// * the depth is the value's bits 30:13 where its top two bits are
     ///   00 or 01, the farthest where they are 10 and nothing where they
     ///   are 11 — so a value that wraps past the top of 32 bits comes
@@ -2028,8 +2039,7 @@ impl Rdp {
             return (0, 0);
         };
         let at = Rdp::attr_stepped(&a, px.prim.yh, &px.span, px.x, !0);
-        let cor = ((a.dx >> 10) * px.off.0 + (a.dy >> 10) * px.off.1) >> 2;
-        let v = (at >> 10).wrapping_add(cor) << 10;
+        let v = Rdp::corrected(&a, at, px.off, 10);
         let z = match (v as u32) >> 30 {
             2 => 0x3_FFFF,
             3 => 0,

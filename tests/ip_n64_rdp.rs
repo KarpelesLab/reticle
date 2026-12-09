@@ -543,7 +543,7 @@ fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
 #[test]
 fn the_rdp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 18 + 18 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 19 + 18 * CORPUS.0 as usize);
     let written: usize = cases.iter().map(|c| c.out.len()).sum();
     assert!(written > 5000, "the corpus draws: {written} words");
     let bursts = run_all(rdp_design(), cases);
@@ -919,8 +919,37 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "shade's correction keeps the sum's two low bits",
-            "{v, 5'd0} + corr[26:2];",
-            "{v, 5'd0} + corr[24:0];",
+            "v[19:9] + corr[12:2];",
+            "v[19:9] + corr[10:0];",
+        ),
+        // The value and the correction without their low fourteen bits
+        // are angrylion-rdp-plus's (docs/n64.md section 10); the first
+        // of these is the rule before, all of each.
+        (
+            "shade's correction keeps all the bits of the value, DX and DY",
+            "    wire [12:0] corr = (off_x[0] ? dx[26:14] : 13'd0) + (off_x[1] ? {dx[25:14], 1'b0} : 13'd0)
+                     + (off_y[0] ? dy[26:14] : 13'd0) + (off_y[1] ? {dy[25:14], 1'b0} : 13'd0);
+    wire [10:0] at   = v[19:9] + corr[12:2];
+    wire [8:0]  nine = at[10:2];",
+            "    wire [26:0] corr = (off_x[0] ? dx[26:0] : 27'd0) + (off_x[1] ? {dx[25:0], 1'b0} : 27'd0)
+                     + (off_y[0] ? dy : 27'd0) + (off_y[1] ? {dy[25:0], 1'b0} : 27'd0);
+    wire [24:0] at   = {v, 5'd0} + corr[26:2];
+    wire [8:0]  nine = at[24:16];",
+        ),
+        (
+            "shade's correction is rounded up",
+            "v[19:9] + corr[12:2];",
+            "v[19:9] + corr[12:2] + {10'd0, |corr[1:0]};",
+        ),
+        (
+            "shade's value is rounded at its bit 13",
+            "v[19:9] + corr[12:2];",
+            "v[19:9] + {10'd0, v[8]} + corr[12:2];",
+        ),
+        (
+            "shade's correction drops DY's bit 14 too",
+            "(off_y[0] ? dy[26:14] : 13'd0)",
+            "(off_y[0] ? {dy[26:15], 1'b0} : 13'd0)",
         ),
         (
             "shade is not clamped",
