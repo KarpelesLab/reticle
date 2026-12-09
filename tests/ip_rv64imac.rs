@@ -1,0 +1,700 @@
+//! `ip/cpu/rv64imac` against `tools/rv64imac_model.py`, retirement by
+//! retirement.
+//!
+//! The two were written separately from the same manuals, each without
+//! reading the other, so this is the first check of the core's S mode,
+//! delegation, interrupts and Sv39 by something its author did not write.
+//! `ip/cpu/rv64imac/README.md` ("How it was checked", layer 3) records
+//! every disagreement it found and which side the manual says was wrong.
+//!
+//! | Test | What it proves |
+//! |------|----------------|
+//! | `the_corpus_retires_as_the_model_says` | every Svade program in `testdata/ip/rv64imac_model/` retires on the core exactly the records the model wrote, in order: pc, instruction bits, next pc, trap and handler flags, privilege mode, source registers and their values, destination and its value, virtual and physical address, byte lanes and data of every access, and `mstatus` / `mepc` / `mcause` / `mtval` / `sepc` / `scause` / `stval` / `satp` after each — with no wait states, with random ones on both ports, with each branch predictor, with the iterative multiplier and with one-entry TLBs |
+//! | `interrupts_at_random_cycles_change_nothing_but_the_handler` | the `async_*` programs with the bench raising one of the four interrupt lines at random cycles: outside the handler, the core retires exactly what the model retires with no interrupt at all |
+//! | `planted_faults_are_caught` | the comparison is not vacuous: each of a list of one-line faults planted in the RTL makes some corpus program fail, after the unmodified core passes the same procedure |
+//! | `a_long_random_run_agrees_with_the_model` (`#[ignore]`) | freshly generated Svade programs, every kind and configuration, against the model run on them there and then |
+//!
+//! That the committed programs and traces are what the model and the
+//! generator write today is `tests/rv64imac_model.rs`'s
+//! `the_committed_corpus_is_what_the_model_writes`, which this relies on.
+//!
+//! What this would catch: the pipeline disagreeing with a machine that has
+//! none (forwarding, stalls, flushes, the fetch queue, a trap that is not
+//! precise); the TLBs or the walker disagreeing with a model that has
+//! neither, under every page-table change the generator makes; and any
+//! reading of the privileged manual that the two authors did not share.
+//! What it would not: a reading they did share, which is why every
+//! disagreement was settled from the manual rather than by moving one side
+//! to the other; anything the generator does not emit
+//! (`tools/rv64imac_gen.py` says what it does); `cycle`, which the model
+//! does not count; and the `hw` A/D policy, which the core does not
+//! implement — the corpus programs written for it are skipped here, and
+//! say so.
+//!
+//! Every run also checks the bus contract a cycle at a time, as the
+//! other two `rv64imac` tests do.
+//!
+//! Python is needed only to generate; the comparison reads the committed
+//! files.
+
+#![cfg(all(feature = "verilog", feature = "sim"))]
+
+#[path = "rv64imac_bench/mod.rs"]
+mod bench;
+#[path = "jobs/mod.rs"]
+mod jobs;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::process::Command;
+
+use bench::{Bench, Build, Program, TraceText};
+
+/// No corpus program comes near this many cycles.
+const LIMIT: u64 = 600_000;
+
+/// The corpus: name, program, model trace.
+fn corpus() -> Vec<(String, Program, String)> {
+    let dir = bench::corpus_dir();
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|e| e.expect("a directory entry").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "hex"))
+        .map(|p| {
+            p.file_stem()
+                .expect("a name")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| {
+            let program = bench::parse_program(&bench::read_file(&dir.join(format!("{name}.hex"))));
+            let trace = bench::read_file(&dir.join(format!("{name}.trace")));
+            (name, program, trace)
+        })
+        .collect()
+}
+
+/// Designs by build, elaborated once each.
+struct Designs {
+    built: BTreeMap<String, reticle::ir::Design>,
+}
+
+impl Designs {
+    /// Every build in `builds`, elaborated.
+    fn new(sources: &[(String, String)], builds: &[Build]) -> Designs {
+        let mut wanted: Vec<Build> = Vec::new();
+        for build in builds {
+            if !wanted
+                .iter()
+                .any(|b| format!("{b:?}") == format!("{build:?}"))
+            {
+                wanted.push(build.clone());
+            }
+        }
+        let designs = jobs::map(&wanted, |build| build.design(sources));
+        Designs {
+            built: wanted
+                .iter()
+                .map(|b| format!("{b:?}"))
+                .zip(designs)
+                .collect(),
+        }
+    }
+
+    fn get(&self, build: &Build) -> &reticle::ir::Design {
+        &self.built[&format!("{build:?}")]
+    }
+}
+
+/// Runs a program on a core and returns its trace as text lines; a run
+/// that does not halt returns what it retired, which then differs.
+fn core_trace(
+    design: &reticle::ir::Design,
+    program: &Program,
+    stalls: u64,
+    seed: u64,
+) -> Vec<String> {
+    let mut bench = program.bench(design, stalls, seed);
+    bench.check_contract = true;
+    let records = bench.run(LIMIT).unwrap_or_else(|partial| partial);
+    let mut text = TraceText::default();
+    records.iter().map(|r| text.line(r)).collect()
+}
+
+/// The builds a deterministic program is compared on, and the wait
+/// states for each: as built by default without and with wait states,
+/// then under what the model cannot see.
+fn variants(letters: &str) -> Vec<(Build, u64)> {
+    let default = Build::new(letters);
+    vec![
+        (default.clone(), 0),
+        (default, 3),
+        (
+            Build {
+                branch_pred: 0,
+                mul_fast: false,
+                tlb_bits: 0,
+                ..Build::new(letters)
+            },
+            2,
+        ),
+        (
+            Build {
+                branch_pred: 1,
+                ..Build::new(letters)
+            },
+            2,
+        ),
+    ]
+}
+
+/// Whether the core can run a program: it implements Svade only.
+fn runnable(name: &str, program: &Program) -> bool {
+    if program.ad == "svade" {
+        return true;
+    }
+    println!(
+        "{name}: skipped, written for hardware A/D update (ad={}), which the core does not do",
+        program.ad
+    );
+    false
+}
+
+#[test]
+fn the_corpus_retires_as_the_model_says() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let all = corpus();
+    let runs: Vec<(usize, Build, u64)> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, p, _))| p.kind != "async" && runnable(name, p))
+        .flat_map(|(i, (_, p, _))| variants(&p.config).into_iter().map(move |(b, s)| (i, b, s)))
+        .collect();
+    let builds: Vec<Build> = runs.iter().map(|(_, b, _)| b.clone()).collect();
+    let designs = Designs::new(&sources, &builds);
+    let results = jobs::map(&runs, |(i, build, stalls)| {
+        let (_, program, trace) = &all[*i];
+        let got = core_trace(designs.get(build), program, *stalls, 0x5EED);
+        let expected: Vec<&str> = trace.lines().collect();
+        bench::first_difference(&expected, &got)
+    });
+    let mut failures = Vec::new();
+    let mut programs = std::collections::BTreeSet::new();
+    let mut records = 0;
+    for ((i, build, stalls), diff) in runs.iter().zip(results) {
+        let (name, _, trace) = &all[*i];
+        if programs.insert(*i) {
+            records += trace.lines().count();
+        }
+        if let Some(diff) = diff {
+            failures.push(format!(
+                "{name}, {build:?}, up to {stalls} wait states: {diff}"
+            ));
+        }
+    }
+    println!(
+        "{} programs, {records} records, each compared under {} builds and wait states",
+        programs.len(),
+        variants("").len()
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(programs.len() >= 10, "only {} programs ran", programs.len());
+}
+
+/// Records outside the trap handlers, as text without the CSR groups and
+/// the handler flag. The handlers are everything from the vector tables
+/// at 0x40 to `start`, which is where the reset jump goes.
+fn outside_handler<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut filter = OutsideHandler::default();
+    lines.filter_map(|line| filter.keep(line)).collect()
+}
+
+/// [`outside_handler`], a line at a time.
+#[derive(Default)]
+struct OutsideHandler {
+    /// Where the reset jump went: the end of the handlers.
+    start: Option<u64>,
+}
+
+impl OutsideHandler {
+    /// The line as it is compared, or `None` for one inside a handler.
+    fn keep(&mut self, line: &str) -> Option<String> {
+        let mut fields = line.split(' ');
+        let pc = u64::from_str_radix(fields.next().expect("a pc"), 16).expect("hex");
+        let _insn = fields.next();
+        let npc = u64::from_str_radix(fields.next().expect("a next pc"), 16).expect("hex");
+        let start = *self.start.get_or_insert(npc);
+        if (0x40..start).contains(&pc) {
+            return None;
+        }
+        // An interrupted run differs in the handler flag, the CSRs, and
+        // in nothing else.
+        let kept: Vec<String> = line
+            .split(' ')
+            .enumerate()
+            .filter(|(i, f)| {
+                *i < 4 || !(f.starts_with('c') || f.starts_with('s') || f.starts_with('v'))
+            })
+            .map(|(i, f)| {
+                if i == 3 {
+                    let flags = f.replace('I', "");
+                    if flags.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        flags
+                    }
+                } else {
+                    f.to_owned()
+                }
+            })
+            .collect();
+        Some(kept.join(" "))
+    }
+}
+
+#[test]
+fn interrupts_at_random_cycles_change_nothing_but_the_handler() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let all: Vec<(String, Program, String)> = corpus()
+        .into_iter()
+        .filter(|(_, p, _)| p.kind == "async")
+        .collect();
+    assert!(
+        all.len() >= 2,
+        "the corpus has fewer than two async programs"
+    );
+    let runs: Vec<(usize, u64, u64, u64)> = (0..all.len())
+        .flat_map(|i| {
+            [(1, 0, 9), (2, 2, 14), (3, 3, 40), (4, 1, 12)]
+                .map(|(seed, s, odds)| (i, seed, s, odds))
+        })
+        .collect();
+    let builds: Vec<Build> = all.iter().map(|(_, p, _)| Build::new(&p.config)).collect();
+    let designs = Designs::new(&sources, &builds);
+    let results = jobs::map(&runs, |(i, seed, stalls, odds)| {
+        let (name, program, trace) = &all[*i];
+        let expected = outside_handler(trace.lines());
+        let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+        let mut bench = program.bench(designs.get(&Build::new(&program.config)), *stalls, *seed);
+        bench.random_irq = Some(*odds);
+        bench.check_contract = true;
+        let records = bench.run(LIMIT).unwrap_or_else(|partial| partial);
+        let mut text = TraceText::default();
+        let lines: Vec<String> = records.iter().map(|r| text.line(r)).collect();
+        let got = outside_handler(lines.iter().map(String::as_str));
+        if let Some(diff) = bench::first_difference(&expected, &got) {
+            let tail = lines[lines.len().saturating_sub(12)..].join("\n        ");
+            return Err(format!(
+                "{name}, seed {seed}, up to {stalls} wait states, {} records in {} cycles: \
+                 {diff}  the core's last records:\n        {tail}",
+                lines.len(),
+                bench.cycles
+            ));
+        }
+        // An interrupt is one record marked as the first of a handler
+        // whose `mcause` has its top bit set.
+        let taken = records
+            .iter()
+            .filter(|r| r.intr && r.csrs[2] >> 63 == 1)
+            .count() as u64;
+        if taken <= 20 {
+            return Err(format!(
+                "{name}, seed {seed}: only {taken} interrupts were taken"
+            ));
+        }
+        if taken + 1 < bench.raised {
+            return Err(format!(
+                "{name}, seed {seed}: {} raised and {taken} taken",
+                bench.raised
+            ));
+        }
+        Ok(format!(
+            "{name} seed {seed}: {taken} interrupts over {} instructions",
+            bench.retired
+        ))
+    });
+    let mut failures = Vec::new();
+    for result in results {
+        match result {
+            Ok(line) => println!("{line}"),
+            Err(why) => failures.push(why),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Runs a program and stops at the first record that is not the model's.
+///
+/// For a core that may be broken: a fault usually shows within a few
+/// hundred instructions, and a broken core may never reach its halt.
+fn first_wrong_record(
+    bench: &mut Bench<'_>,
+    expected: &[String],
+    outside_handler_only: bool,
+) -> Option<String> {
+    let mut text = TraceText::default();
+    let mut filter = OutsideHandler::default();
+    let mut at = 0;
+    for _ in 0..LIMIT {
+        let Some(record) = bench.step() else { continue };
+        let last = record.wmask != 0 && record.paddr == bench.halt_addr();
+        let line = text.line(&record);
+        let line = if outside_handler_only {
+            filter.keep(&line)
+        } else {
+            Some(line)
+        };
+        if let Some(line) = line {
+            match expected.get(at) {
+                Some(want) if *want == line => at += 1,
+                Some(_) => return Some(format!("record {at} differs")),
+                None => return Some(format!("record {at} is past the end of the model's trace")),
+            }
+        }
+        if last {
+            return (at != expected.len())
+                .then(|| format!("halts after {at} of {} records", expected.len()));
+        }
+    }
+    Some(format!("does not finish ({at} records in)"))
+}
+
+/// A fault to plant: a name, the file, the text to find in it, and what
+/// to put there instead.
+struct Fault {
+    name: &'static str,
+    file: &'static str,
+    find: &'static str,
+    replace: &'static str,
+}
+
+const CORE: &str = "rv64imac.v";
+
+const FAULTS: &[Fault] = &[
+    Fault {
+        name: "forwarding prefers W over M",
+        file: CORE,
+        find: "                     : x_fw1_m ? m_result\n                     : x_fw1_w ? w_result",
+        replace: "                     : x_fw1_w ? w_result\n                     : x_fw1_m ? m_result",
+    },
+    Fault {
+        name: "no load-use stall",
+        file: CORE,
+        find: "wire x_ready = ~((x_fw1_m | x_fw2_m) & m_late);",
+        replace: "wire x_ready = 1'b1;",
+    },
+    Fault {
+        name: "SC succeeds without a reservation",
+        file: CORE,
+        find: "wire sc_ok   = resv_v & (resv_addr == m_pa[63:3]);",
+        replace: "wire sc_ok   = 1'b1;",
+    },
+    Fault {
+        name: "a fetch outstanding at a redirect is kept",
+        file: CORE,
+        find: "if (redirect) bus_stale <= 1'b1;",
+        replace: "if (redirect) bus_stale <= 1'b0;",
+    },
+    Fault {
+        name: "medeleg is ignored",
+        file: CORE,
+        find: "(m_irq ? irq_s : medeleg_r[exc_code]);",
+        replace: "(m_irq ? irq_s : 1'b0);",
+    },
+    Fault {
+        name: "M's interrupts after S's within the priority order",
+        file: CORE,
+        find: "wire        irq_s    = (irq_to_m == 12'd0);",
+        replace: "wire        irq_s    = (irq_to_s != 12'd0);",
+    },
+    Fault {
+        name: "MTI before MSI",
+        file: CORE,
+        find: "                         : irq_set[3]  ? 4'd3\n                         : irq_set[7]  ? 4'd7",
+        replace: "                         : irq_set[7]  ? 4'd7\n                         : irq_set[3]  ? 4'd3",
+    },
+    Fault {
+        name: "the supervisor external line is not SEIP",
+        file: CORE,
+        find: "wire        seip     = mip_se | irq_s_external;",
+        replace: "wire        seip     = mip_se;",
+    },
+    Fault {
+        name: "a trap to S writes the next pc to sepc",
+        file: CORE,
+        find: "sepc_r       <= m_pc;",
+        replace: "sepc_r       <= m_npc;",
+    },
+    Fault {
+        name: "a trap to S leaves SPP alone",
+        file: CORE,
+        find: "mstatus_spp  <= priv[0];",
+        replace: "mstatus_spp  <= mstatus_spp;",
+    },
+    Fault {
+        name: "MRET to S or U leaves MPRV set",
+        file: CORE,
+        find: "if (mstatus_mpp != PRV_M) mstatus_mprv <= 1'b0;",
+        replace: "mstatus_mprv <= mstatus_mprv;",
+    },
+    Fault {
+        name: "MPRV is ignored",
+        file: CORE,
+        find: "wire [1:0]  eff_prv   = mstatus_mprv ? mstatus_mpp : priv;",
+        replace: "wire [1:0]  eff_prv   = priv;",
+    },
+    Fault {
+        name: "SUM is ignored",
+        file: CORE,
+        find: "(sum & (acc != ACC_X))",
+        replace: "(acc != ACC_X)",
+    },
+    Fault {
+        name: "MXR is ignored",
+        file: CORE,
+        find: "(p[0] | (mxr & p[2]))",
+        replace: "p[0]",
+    },
+    Fault {
+        name: "a store to a page with D clear is allowed (Svade)",
+        file: CORE,
+        find: "(p[1] & p[5])",
+        replace: "p[1]",
+    },
+    Fault {
+        name: "SFENCE.VMA and satp writes flush nothing",
+        file: CORE,
+        find: "assign tlb_flush  = m_done & m_serial;",
+        replace: "assign tlb_flush  = 1'b0;",
+    },
+    Fault {
+        name: "a TLB fill leaves the entries it overlaps",
+        file: "rv64imac_tlb.v",
+        find: "end else if (overlap) begin",
+        replace: "end else if (1'b0) begin",
+    },
+    Fault {
+        name: "a straddling fetch fault names the first half",
+        file: CORE,
+        find: "x_result = {x_pc + {62'd0, x_ipf_hi}, 1'b0};",
+        replace: "x_result = {x_pc, 1'b0};",
+    },
+    Fault {
+        name: "a stale fetch walk's fault is kept",
+        file: CORE,
+        find: "& ~(wk_busy & wk_stale) & ~redirect;",
+        replace: "& ~redirect;",
+    },
+    Fault {
+        name: "a division waiting in X is interrupted",
+        file: CORE,
+        find: "& ~m_busy & ~m_md;",
+        replace: "& ~m_busy;",
+    },
+];
+
+/// Whether any program in the corpus tells a core built from `sources`
+/// from the model: the first program that does, and how.
+fn corpus_catches(
+    sources: &[(String, String)],
+    all: &[(String, Program, String)],
+) -> Option<String> {
+    // The programs that run the same way every time first, then the ones
+    // the bench interrupts at random.
+    let ordered: Vec<&(String, Program, String)> = all
+        .iter()
+        .filter(|(_, p, _)| p.kind != "async" && p.ad == "svade")
+        .chain(all.iter().filter(|(_, p, _)| p.kind == "async"))
+        .collect();
+    let builds: Vec<Build> = ordered
+        .iter()
+        .map(|(_, p, _)| Build::new(&p.config))
+        .collect();
+    let designs = Designs::new(sources, &builds);
+    for (name, program, trace) in ordered {
+        let design = designs.get(&Build::new(&program.config));
+        let interrupted = program.kind == "async";
+        let expected: Vec<String> = if interrupted {
+            outside_handler(trace.lines())
+        } else {
+            trace.lines().map(str::to_owned).collect()
+        };
+        // A broken core may trip the bench's own checks of the bus; that
+        // is a catch too, and it must not take the test down with it.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut bench = program.bench(design, 2, 7);
+            bench.check_contract = true;
+            if interrupted {
+                bench.random_irq = Some(9);
+            }
+            first_wrong_record(&mut bench, &expected, interrupted)
+        }));
+        match outcome {
+            Ok(None) => {}
+            Ok(Some(how)) => return Some(format!("{name}: {how}")),
+            Err(payload) => {
+                let why = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("a panic");
+                let why = why.lines().next().unwrap_or(why);
+                return Some(format!("{name}: the bench stops it: {why}"));
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn planted_faults_are_caught() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let all = corpus();
+    // The control first: the same procedure on the sources as they are
+    // must find nothing, or every catch below would mean nothing.
+    let mut cases: Vec<Option<&Fault>> = vec![None];
+    cases.extend(FAULTS.iter().map(Some));
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let outcomes = jobs::map(&cases, |fault| {
+        let Some(fault) = fault else {
+            return corpus_catches(&sources, &all)
+                .map(|by| Err(format!("the unmodified core is reported faulty by {by}")))
+                .unwrap_or(Ok(String::new()));
+        };
+        let mut planted = sources.clone();
+        let source = planted
+            .iter_mut()
+            .find(|(name, _)| name.ends_with(&format!("/{}", fault.file)))
+            .expect("the file");
+        let count = source.1.matches(fault.find).count();
+        if count != 1 {
+            return Err(format!(
+                "{}: the text to replace occurs {count} times",
+                fault.name
+            ));
+        }
+        source.1 = source.1.replace(fault.find, fault.replace);
+        match corpus_catches(&planted, &all) {
+            Some(by) => Ok(format!("{}: caught by {by}", fault.name)),
+            None => Err(format!("{}: no program noticed", fault.name)),
+        }
+    });
+    std::panic::set_hook(hook);
+    let mut missed = Vec::new();
+    for outcome in outcomes {
+        match outcome {
+            Ok(line) if line.is_empty() => {}
+            Ok(line) => println!("{line}"),
+            Err(why) => missed.push(why),
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "faults the corpus does not catch:\n{}",
+        missed.join("\n")
+    );
+}
+
+#[test]
+#[ignore = "a few hundred generated programs; minutes"]
+fn a_long_random_run_agrees_with_the_model() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(py) = bench::python() else { return };
+    let count: u64 = std::env::var("RV64IMAC_LONG")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let configs = ["mac", "mac", "mac", "", "mc", "za", "m", "ac", "zc"];
+    let kinds = ["mix", "priv", "flow", "mem", "vm", "wide", "arith", "tlb"];
+    // Each program's build is one of three per configuration: the
+    // default, then what the model cannot see.
+    let build_of = |config: &str, seed: u64| match seed % 3 {
+        0 => Build::new(config),
+        1 => Build {
+            branch_pred: 0,
+            mul_fast: false,
+            tlb_bits: 0,
+            ..Build::new(config)
+        },
+        _ => Build {
+            branch_pred: 1,
+            ..Build::new(config)
+        },
+    };
+    let seeds: Vec<u64> = (1000..1000 + count).collect();
+    let nth = |n: u64, len: usize| usize::try_from(n).expect("a small seed") % len;
+    let config_of = |seed: u64| configs[nth(seed, configs.len())];
+    let kind_of = |seed: u64| kinds[nth(seed / 9, kinds.len())];
+    let builds: Vec<Build> = seeds.iter().map(|&s| build_of(config_of(s), s)).collect();
+    let designs = Designs::new(&sources, &builds);
+    let scratch = bench::scratch("long");
+    let results = jobs::map(&seeds, |&seed| {
+        let (config, kind) = (config_of(seed), kind_of(seed));
+        let hex = scratch.join(format!("p{seed}.hex"));
+        let model = bench::root().join("tools/rv64imac_model.py");
+        let made = Command::new(py)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .arg(&model)
+            .args(["gen", "--seed", &seed.to_string(), "--kind", kind])
+            .args(["--config", config, "--ad", "svade", "--size", "200", "-o"])
+            .arg(&hex)
+            .output()
+            .expect("run the generator");
+        if !made.status.success() {
+            return Err(format!(
+                "seed {seed}, kind {kind}: the generator failed: {}",
+                String::from_utf8_lossy(&made.stderr)
+            ));
+        }
+        let traced = Command::new(py)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .arg(&model)
+            .arg("trace")
+            .arg(&hex)
+            .output()
+            .expect("run the model");
+        if !traced.status.success() {
+            return Err(format!(
+                "seed {seed}, kind {kind}: the model failed: {}",
+                String::from_utf8_lossy(&traced.stderr)
+            ));
+        }
+        let program = bench::parse_program(&bench::read_file(&hex));
+        let trace = String::from_utf8(traced.stdout).expect("text");
+        let build = build_of(config, seed);
+        let got = core_trace(designs.get(&build), &program, seed % 4, seed);
+        let expected: Vec<&str> = trace.lines().collect();
+        match bench::first_difference(&expected, &got) {
+            Some(diff) => Err(format!("seed {seed}, kind {kind}, {build:?}: {diff}")),
+            None => Ok(expected.len()),
+        }
+    });
+    let _ = fs::remove_dir_all(&scratch);
+    let mut failures = Vec::new();
+    let mut records = 0;
+    for result in results {
+        match result {
+            Ok(n) => records += n,
+            Err(why) => failures.push(why),
+        }
+    }
+    println!(
+        "{} programs, {records} records, {} disagree",
+        seeds.len(),
+        failures.len()
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

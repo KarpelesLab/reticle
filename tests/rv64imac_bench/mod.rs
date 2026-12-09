@@ -3,25 +3,33 @@
 //! retirement trace read off the RVFI port.
 //!
 //! Shared by `tests/ip_rv64imac_arch.rs` (the official architecture
-//! tests) and `tests/ip_rv64imac_sv39.rs` (directed S-mode and Sv39
-//! programs), and by the toolchain lookup both need.
+//! tests), `tests/ip_rv64imac_sv39.rs` (directed S-mode and Sv39
+//! programs) and `tests/ip_rv64imac.rs` (the core against
+//! `tools/rv64imac_model.py`), and by the toolchain lookup they need.
 //!
 //! The platform. Every device register is a doubleword, because both
-//! buses are 64 bits wide:
+//! buses are 64 bits wide. The devices sit at a base address that is
+//! `0xF000_0000` for the architecture tests and the directed programs
+//! ([`Bench::new`]) and `0x1000_0000` for the model's programs
+//! ([`Bench::model`]), which is where `tools/rv64imac_model.py`'s
+//! `Platform` puts them:
 //!
 //! | Address | What |
 //! |---|---|
 //! | `0x0000_0000` | RAM, as many doublewords as the bench is given |
-//! | `0xF000_0000` | write: halt; the run is over, and the value written is kept |
-//! | `0xF000_0008` | write: a byte of console output (lane 0) |
-//! | `0xF000_0010` | read / write: the interrupt lines, bit 0 software, 1 timer, 2 machine external, 3 supervisor external |
-//! | `0xF000_0018` | write: lines to raise once the hart is asleep in WFI |
+//! | base + `0x00` | write: halt; the run is over, and the value written is kept |
+//! | base + `0x08` | write: a byte of console output (lane 0) |
+//! | base + `0x10` | read / write: the interrupt lines, bit 0 software, 1 timer, 2 machine external, 3 supervisor external |
+//! | base + `0x18` | write: lines to raise once the hart is asleep in WFI |
+//! | base + `0x20` | the model's platform only, read / write: what `mtime` (and so `time`) is; it changes only when written |
 //!
-//! Anything else reads as zero and ignores writes. The bench requires
-//! `dmem_be` on every transfer, read or write, to be one naturally
-//! aligned access of one, two, four or eight bytes, and counts the reads
-//! that ask for fewer than eight. `mtime` is the number
-//! of clock edges since reset.
+//! A store merges its byte lanes into a device register. Anything else
+//! reads as zero and ignores writes. The bench requires `dmem_be` on
+//! every transfer, read or write, to be one naturally aligned access of
+//! one, two, four or eight bytes, and counts the reads that ask for
+//! fewer than eight. On the bench's own platform `mtime` is the number
+//! of clock edges since reset; on the model's it is the `TIME` register,
+//! because the model counts no clocks.
 //!
 //! Each port answers after a number of wait states drawn per request
 //! from a seeded generator, between zero and `stalls`; the core's
@@ -53,6 +61,15 @@ pub const DEV_HALT: u64 = 0xF000_0000;
 pub const DEV_PUTC: u64 = 0xF000_0008;
 pub const DEV_IRQ: u64 = 0xF000_0010;
 pub const DEV_ARM: u64 = 0xF000_0018;
+
+/// Where `tools/rv64imac_model.py` puts the same registers, and its
+/// `TIME` register after them.
+pub const MODEL_DEV: u64 = 0x1000_0000;
+const OFF_HALT: u64 = 0x00;
+const OFF_PUTC: u64 = 0x08;
+const OFF_IRQ: u64 = 0x10;
+const OFF_ARM: u64 = 0x18;
+const OFF_TIME: u64 = 0x20;
 
 pub fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -119,11 +136,16 @@ pub struct Record {
     pub trap: bool,
     pub intr: bool,
     pub mode: u32,
+    pub rs1: u32,
+    pub rs1v: u64,
+    pub rs2: u32,
+    pub rs2v: u64,
     pub rd: u32,
     pub rdv: u64,
     pub maddr: u64,
     pub paddr: u64,
     pub rmask: u32,
+    pub rdata: u64,
     pub wmask: u32,
     pub wdata: u64,
     /// mstatus, mepc, mcause, mtval, sepc, scause, stval, satp.
@@ -146,7 +168,7 @@ impl Rng {
     }
 }
 
-const RVFI: [&str; 22] = [
+const RVFI: [&str; 27] = [
     "rvfi_valid",
     "rvfi_insn",
     "rvfi_trap",
@@ -169,6 +191,11 @@ const RVFI: [&str; 22] = [
     "rvfi_csr_scause_wdata",
     "rvfi_csr_stval_wdata",
     "rvfi_csr_satp_wdata",
+    "rvfi_rs1_addr",
+    "rvfi_rs1_rdata",
+    "rvfi_rs2_addr",
+    "rvfi_rs2_rdata",
+    "rvfi_mem_rdata",
 ];
 
 const PORTS: [&str; 18] = [
@@ -196,12 +223,22 @@ const PORTS: [&str; 18] = [
 pub struct Bench<'d> {
     sim: CompiledSim<'d>,
     p: [NetHandle; 18],
-    v: [NetHandle; 22],
+    v: [NetHandle; 27],
     pub ram: Vec<u64>,
     pub lines: u64,
     pub arm: u64,
     pub console: Vec<u8>,
     pub halted: Option<u64>,
+    /// Where the device registers are.
+    pub dev_base: u64,
+    /// The model's `TIME` register, which `mtime` is driven from; `None`
+    /// drives `mtime` with the clock count instead.
+    pub time: Option<u64>,
+    /// When set, a line is raised at random: one chance in this many
+    /// per cycle, while none is raised.
+    pub random_irq: Option<u64>,
+    /// Interrupts the bench raised by `random_irq`.
+    pub raised: u64,
     stalls: u64,
     rng: Rng,
     i_wait: Option<u64>,
@@ -253,6 +290,10 @@ impl<'d> Bench<'d> {
             arm: 0,
             console: Vec::new(),
             halted: None,
+            dev_base: 0xF000_0000,
+            time: None,
+            random_irq: None,
+            raised: 0,
             stalls,
             rng: Rng(seed | 1),
             i_wait: None,
@@ -268,6 +309,20 @@ impl<'d> Bench<'d> {
         };
         bench.reset();
         bench
+    }
+
+    /// The same, on `tools/rv64imac_model.py`'s platform: the devices at
+    /// [`MODEL_DEV`], and `mtime` the `TIME` register, which starts at 0.
+    pub fn model(design: &'d Design, ram_dwords: usize, stalls: u64, seed: u64) -> Bench<'d> {
+        let mut bench = Bench::new(design, ram_dwords, stalls, seed);
+        bench.dev_base = MODEL_DEV;
+        bench.time = Some(0);
+        bench
+    }
+
+    /// The halt register's address on this bench's platform.
+    pub fn halt_addr(&self) -> u64 {
+        self.dev_base + OFF_HALT
     }
 
     fn set(&mut self, i: usize, width: u32, value: u64) {
@@ -311,8 +366,10 @@ impl<'d> Bench<'d> {
         let index = addr >> 3;
         if index < self.ram.len() as u64 {
             self.ram[index as usize]
-        } else if addr == DEV_IRQ {
+        } else if addr == self.dev_base + OFF_IRQ {
             self.lines
+        } else if addr == self.dev_base + OFF_TIME {
+            self.time.unwrap_or(0)
         } else {
             0
         }
@@ -320,16 +377,22 @@ impl<'d> Bench<'d> {
 
     fn write(&mut self, addr: u64, value: u64, be: u64) {
         let index = addr >> 3;
+        let mask = lanes(be);
+        let merge = |old: u64| (old & !mask) | (value & mask);
         if index < self.ram.len() as u64 {
-            let mask = lanes(be);
             let cell = &mut self.ram[index as usize];
-            *cell = (*cell & !mask) | (value & mask);
-        } else {
-            match addr {
-                DEV_HALT => self.halted = Some(value & lanes(be)),
-                DEV_PUTC if be & 1 == 1 => self.console.push((value & 0xFF) as u8),
-                DEV_IRQ => self.lines = value & 15,
-                DEV_ARM => self.arm = value & 15,
+            *cell = merge(*cell);
+        } else if let Some(offset) = addr.checked_sub(self.dev_base) {
+            match offset {
+                OFF_HALT => self.halted = Some(merge(0)),
+                OFF_PUTC if be & 1 == 1 => self.console.push((value & 0xFF) as u8),
+                OFF_IRQ => self.lines = merge(self.lines) & 15,
+                OFF_ARM => self.arm = merge(self.arm) & 15,
+                OFF_TIME => {
+                    if let Some(time) = self.time {
+                        self.time = Some(merge(time));
+                    }
+                }
                 _ => {}
             }
         }
@@ -372,6 +435,13 @@ impl<'d> Bench<'d> {
     /// Answers both ports, takes one clock edge, and returns the record
     /// the edge retired, if it retired one.
     pub fn step(&mut self) -> Option<Record> {
+        if let Some(odds) = self.random_irq
+            && self.lines == 0
+            && self.rng.below(odds) == 0
+        {
+            self.lines = 1 << self.rng.below(4);
+            self.raised += 1;
+        }
         if self.lines != self.driven_lines {
             let lines = self.lines;
             self.set(12, 1, lines & 1);
@@ -380,8 +450,8 @@ impl<'d> Bench<'d> {
             self.set(14, 1, lines >> 3 & 1);
             self.driven_lines = lines;
         }
-        let cycles = self.cycles;
-        self.set(17, 64, cycles);
+        let mtime = self.time.unwrap_or(self.cycles);
+        self.set(17, 64, mtime);
 
         let requests = self.requests();
         let [i_req, i_addr, d_req, d_addr, d_we, d_be, d_wdata, asleep] = requests;
@@ -465,6 +535,10 @@ impl<'d> Bench<'d> {
             trap: self.rvfi(2) != 0,
             intr: self.rvfi(3) != 0,
             mode: self.rvfi(4) as u32,
+            rs1: self.rvfi(22) as u32,
+            rs1v: self.rvfi(23),
+            rs2: self.rvfi(24) as u32,
+            rs2v: self.rvfi(25),
             rd: self.rvfi(5) as u32,
             rdv: self.rvfi(6),
             pc: self.rvfi(7),
@@ -472,6 +546,7 @@ impl<'d> Bench<'d> {
             maddr: self.rvfi(9),
             paddr: self.rvfi(10),
             rmask: self.rvfi(11) as u32,
+            rdata: self.rvfi(26),
             wmask: self.rvfi(12) as u32,
             wdata: self.rvfi(13),
             csrs: [0; 8],
@@ -493,7 +568,7 @@ impl<'d> Bench<'d> {
         for _ in 0..limit {
             if let Some(r) = self.step() {
                 last_pc = r.pc;
-                if r.wmask != 0 && r.paddr == DEV_HALT {
+                if r.wmask != 0 && r.paddr == self.halt_addr() {
                     return Ok(());
                 }
             }
@@ -502,6 +577,22 @@ impl<'d> Bench<'d> {
             "no halt within {limit} cycles, after {} instructions, the last at {last_pc:#x}",
             self.retired
         ))
+    }
+
+    /// Runs until the store to the halt register has retired, keeping
+    /// every record. `Err` after `limit` cycles, with what was retired.
+    pub fn run(&mut self, limit: u64) -> Result<Vec<Record>, Vec<Record>> {
+        let mut out = Vec::new();
+        for _ in 0..limit {
+            if let Some(r) = self.step() {
+                let last = r.wmask != 0 && r.paddr == self.halt_addr();
+                out.push(r);
+                if last {
+                    return Ok(out);
+                }
+            }
+        }
+        Err(out)
     }
 }
 
@@ -721,4 +812,245 @@ pub fn scratch(name: &str) -> PathBuf {
 
 pub fn read_file(path: &Path) -> String {
     fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+// ---------------------------------------------------------------------------
+// The model's programs and traces
+// ---------------------------------------------------------------------------
+
+/// Which optional parts a core is built with: the letters
+/// `tools/rv64imac_model.py` calls a configuration, plus what the model
+/// cannot see.
+#[derive(Clone, Debug)]
+pub struct Build {
+    /// `m`, `z`, `a`, `c`, as the model reads them.
+    pub letters: String,
+    pub branch_pred: u32,
+    pub mul_fast: bool,
+    pub tlb_bits: u32,
+}
+
+impl Build {
+    pub fn new(letters: &str) -> Build {
+        Build {
+            letters: letters.to_owned(),
+            branch_pred: 2,
+            mul_fast: true,
+            tlb_bits: 2,
+        }
+    }
+
+    fn has(&self, letter: char) -> bool {
+        self.letters.contains(letter)
+    }
+
+    pub fn params(&self) -> Vec<(&'static str, String)> {
+        let flag = |on: bool| if on { "1" } else { "0" }.to_owned();
+        vec![
+            ("EXT_M", flag(self.has('m') || self.has('z'))),
+            ("DIVIDER", flag(self.has('m'))),
+            ("MUL_FAST", flag(self.mul_fast)),
+            ("EXT_A", flag(self.has('a'))),
+            ("EXT_C", flag(self.has('c'))),
+            ("BRANCH_PRED", self.branch_pred.to_string()),
+            ("TLB_BITS", self.tlb_bits.to_string()),
+        ]
+    }
+
+    pub fn design(&self, sources: &[(String, String)]) -> Design {
+        design(sources, &self.params())
+    }
+}
+
+/// A program file as `tools/rv64imac_model.py` writes it: `//` header
+/// lines with `key=value` items, then a 32-bit hexadecimal word a line,
+/// with `@index` moving to another word index.
+pub struct Program {
+    pub words: Vec<(usize, u32)>,
+    pub config: String,
+    pub kind: String,
+    /// The A/D policy the model ran it under: `hw` or `svade`.
+    pub ad: String,
+    /// RAM in bytes, from the header (1 MiB when it says nothing).
+    pub ram: usize,
+}
+
+pub fn parse_program(text: &str) -> Program {
+    let mut program = Program {
+        words: Vec::new(),
+        config: "mac".to_owned(),
+        kind: String::new(),
+        ad: "hw".to_owned(),
+        ram: 1 << 20,
+    };
+    let mut index = 0;
+    for line in text.lines() {
+        if let Some(comment) = line.strip_prefix("//") {
+            for item in comment.split_whitespace() {
+                match item.split_once('=') {
+                    Some(("config", v)) => v.replace('-', "").clone_into(&mut program.config),
+                    Some(("kind", v)) => v.clone_into(&mut program.kind),
+                    Some(("ad", v)) => v.clone_into(&mut program.ad),
+                    Some(("ram", v)) => {
+                        let bytes = usize::from_str_radix(v, 16).expect("a RAM size");
+                        if bytes != 0 {
+                            program.ram = bytes;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(at) = line.strip_prefix('@') {
+            index = usize::from_str_radix(at, 16).expect("a word index");
+            continue;
+        }
+        let word = u32::from_str_radix(line, 16).expect("a hexadecimal word");
+        program.words.push((index, word));
+        index += 1;
+    }
+    program
+}
+
+impl Program {
+    /// A bench on the model's platform with this program in its RAM.
+    pub fn bench<'d>(&self, design: &'d Design, stalls: u64, seed: u64) -> Bench<'d> {
+        let mut bench = Bench::model(design, self.ram / 8, stalls, seed);
+        for (index, word) in &self.words {
+            let cell = &mut bench.ram[index / 2];
+            let shift = 32 * (index % 2);
+            *cell = (*cell & !(0xFFFF_FFFF << shift)) | u64::from(*word) << shift;
+        }
+        bench
+    }
+}
+
+/// `mstatus` out of reset: MPP = M, UXL = SXL = 2.
+pub const MSTATUS_RESET: u64 = 0xA_0000_1800;
+
+/// Writes records in the text form of the model's `TraceWriter`, which
+/// the model's docstring defines.
+pub struct TraceText {
+    m: [u64; 4],
+    s: [u64; 3],
+    v: u64,
+    /// Leave the CSR groups out altogether.
+    pub no_csrs: bool,
+}
+
+impl Default for TraceText {
+    fn default() -> TraceText {
+        TraceText {
+            m: [MSTATUS_RESET, 0, 0, 0],
+            s: [0; 3],
+            v: 0,
+            no_csrs: false,
+        }
+    }
+}
+
+impl TraceText {
+    pub fn line(&mut self, r: &Record) -> String {
+        use std::fmt::Write as _;
+        let mut flags = String::new();
+        if r.trap {
+            flags.push('T');
+        }
+        if r.intr {
+            flags.push('I');
+        }
+        match r.mode {
+            0 => flags.push('U'),
+            1 => flags.push('S'),
+            _ => {}
+        }
+        if flags.is_empty() {
+            flags.push('-');
+        }
+        let mut out = format!("{:x} {:x} {:x} {flags}", r.pc, r.insn, r.npc);
+        if r.rs1 != 0 {
+            write!(out, " a{}={:x}", r.rs1, r.rs1v).expect("a string");
+        }
+        if r.rs2 != 0 {
+            write!(out, " b{}={:x}", r.rs2, r.rs2v).expect("a string");
+        }
+        if r.rd != 0 {
+            write!(out, " d{}={:x}", r.rd, r.rdv).expect("a string");
+        }
+        let mut place = format!("{:x}", r.maddr);
+        if r.paddr != r.maddr {
+            write!(place, "@{:x}", r.paddr).expect("a string");
+        }
+        if r.rmask != 0 {
+            let data = r.rdata & lanes(u64::from(r.rmask));
+            write!(out, " r{place}/{:x}={data:x}", r.rmask).expect("a string");
+        }
+        if r.wmask != 0 {
+            let data = r.wdata & lanes(u64::from(r.wmask));
+            write!(out, " w{place}/{:x}={data:x}", r.wmask).expect("a string");
+        }
+        if !self.no_csrs {
+            let c = &r.csrs;
+            let m = [c[0], c[1], c[2], c[3]];
+            if m != self.m {
+                write!(out, " c{:x},{:x},{:x},{:x}", m[0], m[1], m[2], m[3]).expect("a string");
+                self.m = m;
+            }
+            let s = [c[4], c[5], c[6]];
+            if s != self.s {
+                write!(out, " s{:x},{:x},{:x}", s[0], s[1], s[2]).expect("a string");
+                self.s = s;
+            }
+            if c[7] != self.v {
+                write!(out, " v{:x}", c[7]).expect("a string");
+                self.v = c[7];
+            }
+        }
+        out
+    }
+}
+
+/// The Python interpreter, or `None` with the reason printed.
+pub fn python() -> Option<&'static str> {
+    if !root().join("tools/rv64imac_model.py").exists() {
+        println!("skipping: tools/rv64imac_model.py is not in this copy of the crate");
+        return None;
+    }
+    match Command::new("python3").arg("--version").output() {
+        Ok(o) if o.status.success() => Some("python3"),
+        _ => {
+            println!("skipping: python3 is not installed");
+            None
+        }
+    }
+}
+
+pub fn corpus_dir() -> PathBuf {
+    root().join("testdata/ip/rv64imac_model")
+}
+
+/// The first place two traces part, as text a person can act on.
+pub fn first_difference(expected: &[&str], got: &[String]) -> Option<String> {
+    use std::fmt::Write as _;
+    let n = expected.len().max(got.len());
+    for i in 0..n {
+        let e = expected
+            .get(i)
+            .copied()
+            .unwrap_or("<the model's trace ends>");
+        let g = got.get(i).map_or("<the core's trace ends>", String::as_str);
+        if e != g {
+            let mut out = format!("record {i}:\n  model {e}\n  core  {g}\n  before it:\n");
+            for line in &got[i.saturating_sub(6)..i.min(got.len())] {
+                writeln!(out, "        {line}").expect("a string");
+            }
+            return Some(out);
+        }
+    }
+    None
 }
