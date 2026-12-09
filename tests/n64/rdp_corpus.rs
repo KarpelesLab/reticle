@@ -2140,6 +2140,57 @@ fn depth_step_print() -> Case {
     case
 }
 
+/// Depth at a line's first pixel far from the major edge: with the edge
+/// on the right at X 32, the line's first pixel is 32 pixels before it,
+/// and depth there is the edge's less 32 times all of DzDx — its low five
+/// bits too, as the model has it. A 16-bit image of 32 by 2 over a
+/// Z-buffer, depth written, where the format keeps every value: 0x7F80
+/// and sixteen of 8 192 towards the next, so that the depth written is
+/// one less across the line only if DzDx's low five bits, 31, are
+/// counted for every pixel back to the edge.
+fn depth_start_print() -> Case {
+    let list = vec![
+        op(0x3F) | 2 << 51 | 31 << 32 | u64::from(ZBUF),
+        op(0x2D) | (32 << 2) << 12 | (2 << 2),
+        op(0x2F) | 3 << 52,
+        op(0x37) | 0xFFFC_FFFC,
+        op(0x36) | (31 << 2) << 44 | (1 << 2) << 32,
+        op(0x27),
+        op(0x3F) | 2 << 51 | 31 << 32 | u64::from(IMAGE),
+        op(0x3E) | u64::from(ZBUF),
+        op(0x3C) | 3 << 6 | 3,
+        op(0x3A) | 0x8040_C0FF,
+        op(0x2F) | 3 << 38 | 3 << 36 | 1 << 5,
+        op(0x09) | 8 << 32 | 8 << 16,
+        0,
+        0x20_0000 << 32,
+        0,
+        (0x7F80_0000u64 + 0x10) << 32 | 0x1F,
+        0,
+        op(0x29),
+    ];
+    let end = LIST + 8 * list.len() as u32;
+    let mut case = Case {
+        name: "depth_start_print".to_owned(),
+        list,
+        accesses: vec![
+            Access {
+                write: true,
+                reg: 0,
+                value: LIST,
+            },
+            Access {
+                write: true,
+                reg: 1,
+                value: end,
+            },
+        ],
+        ..Case::default()
+    };
+    run_on_executor(&mut case);
+    case
+}
+
 /// Depth's and dither's small print, on a 16-bit image over a Z-buffer
 /// cleared to the farthest depth:
 ///
@@ -2720,6 +2771,7 @@ pub fn cases(count: u32, seed: u64, prims: u64) -> Vec<Case> {
         alpha_next_print(3),
         frac_print(),
         depth_step_print(),
+        depth_start_print(),
         depth_print(),
         zbuffer_print(),
         slack_print(),

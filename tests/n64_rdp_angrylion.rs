@@ -1022,7 +1022,7 @@ fn corpus() {
             found.unwrap_or_else(|| "agree".into())
         );
     }
-    assert_eq!((agree, cases.len()), (27, 87), "the pinned agreement moved");
+    assert_eq!((agree, cases.len()), (28, 88), "the pinned agreement moved");
 }
 
 /// TMEM where every sixteen-bit texel says where it is: texel k is

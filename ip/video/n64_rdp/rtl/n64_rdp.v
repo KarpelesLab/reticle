@@ -321,6 +321,9 @@ module n64_rdp_zattr (
     output reg  [31:0] dy,
     input  wire        v_we,
     input  wire [26:0] v_d,
+    // DX's low five bits times the pixels from the edge, which the value
+    // at the line's first pixel, bits 31:5, does not have.
+    input  wire [18:0] v_lo,
     input  wire        step,
     input  wire [1:0]  off_x,
     input  wire [1:0]  off_y,
@@ -340,7 +343,7 @@ module n64_rdp_zattr (
             end
         end
         if (v_we)
-            v <= {v_d, 5'd0};
+            v <= {v_d, 5'd0} + {{13{v_lo[18]}}, v_lo};
         else if (step)
             v <= dx + v;
     end
@@ -1039,6 +1042,7 @@ module n64_rdp (
     wire        zx_ld = tri_w && w0[56] && (have == z_at || have == z_at + 5'd1);
     reg  [3:0]  an;
     wire [26:0] a_v;
+    reg  [18:0] m_lo;
     wire [1:0]  off_x, off_y;
     wire        v1_step;
     wire        t_step;
@@ -1101,6 +1105,7 @@ module n64_rdp (
         .dy    (z_dy),
         .v_we  (state == S_ATTR && an == 4'd8),
         .v_d   (a_v),
+        .v_lo  (m_lo),
         .step  (v1_step),
         .off_x (off_x),
         .off_y (off_y),
@@ -1193,6 +1198,12 @@ module n64_rdp (
     wire signed [12:0] f_nx   = f_nx0 - {12'd0, lb && an[2] && an[1:0] != 2'd3};
     wire signed [30:0] p_xl   = f_dxl * f_nx;
     wire signed [22:0] p_xh   = f_dxh * f_nx;
+    // Depth keeps all of DX along the line, from the edge's pixel too:
+    // its low five bits times the pixels from the edge, at the value's
+    // own scale (this dropped them at the line's first pixel and kept
+    // them after it, which the model never did).
+    wire signed [5:0]  f_dx5  = {1'b0, a_dx[4:0]};
+    wire signed [18:0] p_lo   = f_dx5 * f_nx;
     wire [24:0] a_t  = {{2{a_de[31]}}, a_de[31:9]} - {{2{a_dy[31]}}, a_dy[31:9]};
     wire [24:0] a_t3 = a_t + {a_t[23:0], 1'b0};
     reg  [31:0] m_s, m_f;
@@ -1202,6 +1213,7 @@ module n64_rdp (
     reg  [9:0]  m_xh;
     reg  [24:0] m_d;
     always @(posedge clk) begin
+        m_lo <= p_lo;
         m_s  <= a_start;
         m_el <= p_el[28:0];
         m_eh <= p_eh[14:0];

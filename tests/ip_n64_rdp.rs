@@ -543,7 +543,7 @@ fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
 #[test]
 fn the_rdp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
-    assert_eq!(cases.len(), 15 + 18 * CORPUS.0 as usize);
+    assert_eq!(cases.len(), 16 + 18 * CORPUS.0 as usize);
     let written: usize = cases.iter().map(|c| c.out.len()).sum();
     assert!(written > 5000, "the corpus draws: {written} words");
     let bursts = run_all(rdp_design(), cases);
@@ -1624,6 +1624,12 @@ fn a_broken_rdp_does_not_pass() {
             "depth is not stepped along the line",
             "v <= dx + v;",
             "v <= v;",
+        ),
+        (
+            // As the RTL had it until 2026-12-09 (docs/n64.md section 10).
+            "depth at a line's first pixel drops DX's low five bits",
+            "v <= {v_d, 5'd0} + {{13{v_lo[18]}}, v_lo};",
+            "v <= {v_d, 5'd0};",
         ),
         (
             // The rule before 2026-12-09, shade's (docs/n64.md section 10).
