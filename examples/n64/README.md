@@ -185,6 +185,55 @@ The controller has three clients: `n64_rdram` (which arbitrates the
 console's own clients onto one port), the cartridge's ROM, and the
 loader.
 
+### ROM on an SD card
+
+The SDRAM path above caps the ROM near 21 MiB — 8 MiB of RDRAM, 4 MiB of
+its ninth bits and a calibration row leave only `9F_FE00` words of the
+32 MiB chip for the image. A full 32 MiB ROM does not fit. For those,
+`n64_core`'s `ROM_SOURCE` parameter picks a second cartridge backend,
+`rtl/n64_cart_sd.v`, that streams the ROM off an SD card instead:
+
+- **`ROM_SOURCE = 0` (the default)** is `n64_cart`, the ROM-in-SDRAM path.
+  The console is byte-for-byte the one described above; nothing here is
+  built and the SD pins are tied off. Every test in this repository builds
+  this default.
+- **`ROM_SOURCE = 1`** is `n64_cart_sd` with an `sd_host`
+  ([`ip/memory/sd_host`](../../ip/memory/sd_host)). A PI cartridge read at
+  `1000_0000 + off` becomes a byte offset `off` into the ROM file, read two
+  bytes at a time through `sd_extent_reader` and returned as one word, the
+  byte at the lower address in bits 15:8 — the order a `.z64` has, as in
+  SDRAM. The offset is byte-addressed, so any ROM up to `SD_ROM_BYTES`
+  (32 MiB by default, and up to the 256 MiB the 28-bit offset reaches) is
+  served without the SDRAM cap. Beyond `SD_ROM_BYTES` the bus is open and a
+  write to the ROM is dropped, as a real cartridge's is. The SDRAM's ROM
+  client port goes idle; RDRAM and the loader keep their two.
+
+**Where the ROM sits on the card is the board's to say, at run time.**
+`rom_base_lba` is an input the board drives with the file's first 512-byte
+block. The board works that out however it likes — a FAT/exFAT directory
+lookup, a partition entry, a fixed place — and hands in the block number;
+**no file system is parsed in hardware**, and the ROM must be one
+contiguous run of blocks (a fragmented file would need the offset-to-block
+mapping done in front of `sd_extent_reader`, which is out of scope here).
+
+**SD is slow, and that is correct.** `sd_extent_reader` keeps a small block
+cache: a cache miss is a 512-byte block read off the card (CMD17), tens of
+thousands of `clk` cycles; a hit is a couple. A PI-DMA burst is a run of
+sequential reads, so the first word of each 512-byte block misses and the
+next 255 hit — the ROM arrives a block at a time and the PI stalls longer
+on the miss. The PI's ready/valid handshake is held across however long
+the card takes, so a slow read never drops or corrupts a word; a read the
+card fails returns a zero word rather than hanging the bus. Random reads
+are slow but correct.
+
+This mode is **checked in simulation only** (`tests/n64_cart_sd.rs`), with
+a pin-level model of an SD card holding a synthetic ROM: it proves a word
+is the extent's two bytes across a block boundary, that a 24 MiB offset —
+past what the SDRAM path can hold — reads the right block off the card, and
+that the cap and a ROM write behave. No real game ROM is used, and the mode
+has not been run on a part. Save memory (`0800_0000`), the 64DD and a 64 MiB
+ROM with its own mapper are not built.
+
 ### What a board supplies, and what it gets
 
 `n64_console` has no pins. Its ports are:
@@ -198,6 +247,7 @@ loader.
 | `sdram_*`, `dq_rise`, `dq_fall`, `dly_*` | the SDRAM as `sdram_burst` hands it to a PHY — [`sdram_phy_xc7`](../../ip/memory/sdram_burst) on a 7-series part — or instantiate `n64_core` beside `sdram_burst_xc7`, which is the controller with those pins on it |
 | `sdram_ready`, `sdram_cal_ok` | the controller's `init_done` and whether calibration found a window |
 | `ld_valid`, `ld_ready`, `ld_addr[23:0]`, `ld_data[15:0]` | the loader |
+| `rom_base_lba[31:0]`, `sd_clk`, `sd_cmd_o`, `sd_cmd_oe`, `sd_cmd_i`, `sd_dat_i[3:0]` | the SD card, only when `ROM_SOURCE = 1` ("ROM on an SD card", above); the board drives `rom_base_lba` with the ROM file's first block and wraps `sd_cmd_o`/`sd_cmd_oe` into the CMD pad with `sd_dat_i` from the four DAT pads (DAT3 pulled up). Tied off at the default `ROM_SOURCE = 0` |
 | `text_valid`, `text_data[7:0]`, `text_ready` | IS-Viewer's text, a byte per handshake; a board puts a UART here |
 | `vid_valid`, `vid_r`, `vid_g`, `vid_b` | **the picture**: one `clk`-cycle strobe with eight bits a channel for each active pixel of the console's own raster |
 | `vid_hsync`, `vid_vsync` | levels, as long as the program's `VI_BURST` makes them, from the start of each line and field |
