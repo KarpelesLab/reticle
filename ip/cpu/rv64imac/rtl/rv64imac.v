@@ -643,6 +643,7 @@ module rv64imac #(
     reg        m_priv;
     reg        m_fencei;
     reg        m_amo_r;
+    reg        m_md;       // an M-extension instruction, which waited in X
 
     wire m_c   = has_c & m_c_r;
     wire m_amo = has_a & m_amo_r;
@@ -878,6 +879,10 @@ module rv64imac #(
     reg        mideleg_se;
     reg [2:0]  mcen;           // TM is bit 1: IR, TM, CY
     reg [2:0]  scen;
+    // FIOM, which only orders I/O against memory: on this in-order hart
+    // every access is already ordered, so it is held and does nothing.
+    reg        menvcfg_fiom;
+    reg        senvcfg_fiom;
     reg [63:0] mscratch_r;
     reg [63:0] sscratch_r;
     reg [62:0] mepc_r;
@@ -943,7 +948,7 @@ module rv64imac #(
             12'h104: csr_rdata = mie_w & mideleg_w;
             12'h105: csr_rdata = {stvec_base, 1'b0, stvec_vec};
             12'h106: csr_rdata = {61'd0, scen};
-            12'h10A: csr_rdata = 64'd0;                 // senvcfg
+            12'h10A: csr_rdata = {63'd0, senvcfg_fiom};
             12'h140: csr_rdata = sscratch_r;
             12'h141: csr_rdata = sepc_w;
             12'h142: csr_rdata = scause_w;
@@ -957,7 +962,7 @@ module rv64imac #(
             12'h304: csr_rdata = mie_w;
             12'h305: csr_rdata = {mtvec_base, 1'b0, mtvec_vec};
             12'h306: csr_rdata = {61'd0, mcen};
-            12'h30A: csr_rdata = 64'd0;                 // menvcfg
+            12'h30A: csr_rdata = {63'd0, menvcfg_fiom};
             12'h320: csr_rdata = 64'd0;                 // mcountinhibit
             12'h340: csr_rdata = mscratch_r;
             12'h341: csr_rdata = mepc_w;
@@ -1017,7 +1022,13 @@ module rv64imac #(
                          : irq_set[9]  ? 4'd9
                          : irq_set[1]  ? 4'd1
                          :               4'd5;
-    wire m_irq = m_valid & irq_any & ~m_busy;
+    // Not on an instruction that has waited in M (a load behind a walk),
+    // and not on a multiplication or division, which waited in X for up
+    // to sixty-six clocks: interrupted there, it would be run again from
+    // the start, and under interrupts that come faster than a division
+    // takes it would never retire. It retires; the interrupt is taken on
+    // the next instruction.
+    wire m_irq = m_valid & irq_any & ~m_busy & ~m_md;
 
     wire m_ill = m_exc ? 1'b0
                : (m_csr & csr_bad)
@@ -1300,6 +1311,7 @@ module rv64imac #(
             m_priv   <= 1'b0;
             m_fencei <= 1'b0;
             m_amo_r  <= 1'b0;
+            m_md     <= 1'b0;
             m_busy   <= 1'b0;
             m_pf     <= 1'b0;
             amo_ph   <= 1'b0;
@@ -1337,6 +1349,8 @@ module rv64imac #(
             mcen          <= 3'd0;
             scen          <= 3'd0;
             mscratch_r    <= 64'd0;
+            menvcfg_fiom  <= 1'b0;
+            senvcfg_fiom  <= 1'b0;
             sscratch_r    <= 64'd0;
             mepc_r        <= 63'd0;
             sepc_r        <= 63'd0;
@@ -1385,6 +1399,7 @@ module rv64imac #(
                     m_priv   <= x_priv;
                     m_fencei <= x_fencei;
                     m_amo_r  <= x_amo;
+                    m_md     <= x_md;
                 end
             end else begin
                 m_busy <= 1'b1;
@@ -1438,6 +1453,7 @@ module rv64imac #(
                         stvec_vec  <= csr_wdata[0];
                     end
                     12'h106: scen <= csr_wdata[2:0];
+                    12'h10A: senvcfg_fiom <= csr_wdata[0];
                     12'h140: sscratch_r <= csr_wdata;
                     12'h141: sepc_r <= csr_wdata[63:1];
                     12'h142: begin
@@ -1493,6 +1509,7 @@ module rv64imac #(
                         mtvec_vec  <= csr_wdata[0];
                     end
                     12'h306: mcen <= csr_wdata[2:0];
+                    12'h30A: menvcfg_fiom <= csr_wdata[0];
                     12'h340: mscratch_r <= csr_wdata;
                     12'h341: mepc_r <= csr_wdata[63:1];
                     12'h342: begin
@@ -1613,7 +1630,11 @@ module rv64imac #(
                     if (m_req & dmem_ready & m_rmw & ~amo_ph) amo_raw <= dmem_rdata;
                     if (w_valid) order <= order + 64'd1;
                     if (m_done | m_exc_any) begin
-                        r_insn  <= m_c ? {16'd0, m_raw} : m_ir;
+                        // An instruction page fault has no instruction to show,
+                        // even when its first half was fetched: 0, as the
+                        // model's trace has it (its choice N12).
+                        r_insn  <= (m_exc & (m_ecode == 4'd12)) ? 32'd0
+                                 : m_c ? {16'd0, m_raw} : m_ir;
                         r_intr  <= intr_next;
                         r_mode  <= priv;
                         r_rs1   <= m_rs1;

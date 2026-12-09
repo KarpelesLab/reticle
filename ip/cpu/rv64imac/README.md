@@ -113,7 +113,8 @@ M, S and U. The CSRs that exist:
 | `satp` | MODE Bare (0) or Sv39 (8), PPN of 44 bits; ASID reads 0 (ASIDLEN is zero). A write with any other MODE has no effect at all, which the manual allows |
 | `mcycle`, `minstret` | 64 bits, writable |
 | `cycle`, `time`, `instret` | `time` is the `mtime` input |
-| `menvcfg`, `senvcfg`, `mcountinhibit`, `mvendorid`, `marchid`, `mimpid`, `mhartid`, `mconfigptr`, `mhpmcounter3..31`, `mhpmevent3..31`, `hpmcounter3..31` | read zero, ignore writes |
+| `menvcfg`, `senvcfg` | FIOM (bit 0) holds what is written and does nothing: every access of this in-order hart is already ordered. The rest reads zero. *First reading, wrong:* both read zero. The manual lets FIOM be read-only zero only "if S-mode is not supported, or if `satp`.MODE is read-only zero"; neither is so here. Found by the model, which had it writable (its N7) |
+| `mcountinhibit`, `mvendorid`, `marchid`, `mimpid`, `mhartid`, `mconfigptr`, `mhpmcounter3..31`, `mhpmevent3..31`, `hpmcounter3..31` | read zero, ignore writes |
 
 Everything else — `pmpcfg*`, `pmpaddr*`, `mstatush` and the other
 RV32-only halves, the hypervisor and debug registers, `stimecmp` — does
@@ -186,8 +187,17 @@ is MEI, MSI, MTI, SEI, SSI, STI.
 Choices the manuals leave to the implementation, made here and not
 already said: an interrupt is taken on an instruction that has only just
 arrived in M (as on `rv32imac`), so a load waiting for a walk is not
-interrupted; the LR reservation is one physical doubleword; misaligned
-loads and stores trap.
+interrupted, and **never on a multiply or divide**, which retires and
+the interrupt is taken on the next instruction; the LR reservation is
+one physical doubleword; misaligned loads and stores trap.
+
+The multiply-and-divide rule was added when the comparison with the
+model (below) found the core livelocked: an interrupt taken on a
+division that had waited sixty-six clocks in X threw the work away, and
+with interrupts arriving faster than that, as the bench's random ones
+do, the division was restarted for ever. The manual puts no bound on
+when a pending interrupt is taken, so the model was changed to the same
+rule (its C1).
 
 ## How it was checked
 
