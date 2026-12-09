@@ -302,10 +302,6 @@ enum Bus {
 struct Core<'d> {
     sim: CompiledSim<'d>,
     rst_n: NetHandle,
-    /// The clock enable, held high the whole run so one step is one clock
-    /// — except in the save-state test, which lowers it to pause and to
-    /// restore.
-    ce: NetHandle,
     bus_addr: NetHandle,
     bus_req: NetHandle,
     bus_we: NetHandle,
@@ -323,15 +319,6 @@ struct Core<'d> {
     dbg_pc: NetHandle,
     dbg_reg: NetHandle,
     dbg_data: NetHandle,
-    /// Save-state: the scalar + register vector, and the TLB's streamed
-    /// entry port.
-    ss_o: NetHandle,
-    ss_i: NetHandle,
-    ss_we: NetHandle,
-    save_addr: NetHandle,
-    save_we: NetHandle,
-    save_din: NetHandle,
-    save_dout: NetHandle,
     count_tick: NetHandle,
     pc: NetHandle,
     hi: NetHandle,
@@ -427,7 +414,6 @@ impl<'d> Core<'d> {
         };
         let mut core = Core {
             rst_n: net("rst_n"),
-            ce: net("ce"),
             bus_addr: net("bus_addr"),
             bus_req: net("bus_req"),
             bus_we: net("bus_we"),
@@ -445,13 +431,6 @@ impl<'d> Core<'d> {
             dbg_pc: net("dbg_pc"),
             dbg_reg: net("dbg_reg"),
             dbg_data: net("dbg_data"),
-            ss_o: net("ss_o"),
-            ss_i: net("ss_i"),
-            ss_we: net("ss_we"),
-            save_addr: net("save_addr"),
-            save_we: net("save_we"),
-            save_din: net("save_din"),
-            save_dout: net("save_dout"),
             count_tick,
             pc: net("pc"),
             hi: net("hi"),
@@ -476,7 +455,6 @@ impl<'d> Core<'d> {
             last: (0, false, 0, 0),
             wrote: 0,
         };
-        core.set(core.ce, 1, 1);
         core.set(core.count_tick, 1, 0);
         core.set(core.bus_ready, 1, 0);
         core.set(core.bus_rdata, 32, 0);
@@ -616,68 +594,6 @@ impl<'d> Core<'d> {
         }
         panic!("no instruction completed in 2000 clocks");
     }
-
-    /// Holds `ce` low for `clocks` rising edges: the core must not move.
-    /// The bus answers nothing while paused (a frozen core asks for the
-    /// same transfer it did before, and takes it when `ce` returns).
-    fn pause(&mut self, clocks: u64) {
-        self.set(self.ce, 1, 0);
-        self.set(self.bus_ready, 1, 0);
-        for _ in 0..clocks {
-            self.sim.step();
-            self.clocks += 1;
-        }
-        self.set(self.ce, 1, 1);
-    }
-
-    /// The core's whole save-state: the scalar + register vector `ss_o`,
-    /// the 32 TLB entries streamed out of `save_*`, and — because it is
-    /// external memory a real save-state keeps too — the bus memory.
-    /// Reading `save_dout` is a pure read (`save_we` stays low), so
-    /// walking `save_addr` disturbs nothing.
-    fn snapshot(&mut self) -> Snapshot {
-        let ss = self.sim.get(self.ss_o);
-        let tlb = (0..32u64)
-            .map(|addr| {
-                self.set(self.save_addr, 5, addr);
-                self.sim.get(self.save_dout)
-            })
-            .collect();
-        Snapshot {
-            ss,
-            tlb,
-            mem: self.mem.clone(),
-        }
-    }
-
-    /// Loads a snapshot with the core paused. One `ss_we` edge restores
-    /// the vector (the scalars, the registers, muldiv, the registered TLB
-    /// lookup); then one `save_we` edge per TLB entry. The loads win over
-    /// the held update, and the bus memory is put back to match.
-    fn restore(&mut self, snap: &Snapshot) {
-        self.set(self.ce, 1, 0);
-        self.sim.set(self.ss_i, snap.ss.clone());
-        self.set(self.ss_we, 1, 1);
-        self.sim.step();
-        self.set(self.ss_we, 1, 0);
-        self.set(self.save_we, 1, 1);
-        for (addr, entry) in snap.tlb.iter().enumerate() {
-            self.set(self.save_addr, 5, u64::try_from(addr).expect("fits"));
-            self.sim.set(self.save_din, entry.clone());
-            self.sim.step();
-        }
-        self.set(self.save_we, 1, 0);
-        self.set(self.ce, 1, 1);
-        self.mem = snap.mem.clone();
-    }
-}
-
-/// A captured save-state: the parallel vector, the TLB entries, and the
-/// external memory.
-struct Snapshot {
-    ss: Logic,
-    tlb: Vec<Logic>,
-    mem: BTreeMap<u32, u32>,
 }
 
 /// Runs one case and says how the core's run differs from the model's,
@@ -1664,287 +1580,6 @@ fn count_follows_count_tick_when_it_is_not_counting_steps() {
         raised > 0 && raised < 20,
         "IP7 was seen both clear and set: set {raised} times of 20"
     );
-}
-
-// ---------------------------------------------------------------------------
-// The clock enable
-// ---------------------------------------------------------------------------
-
-/// A self-contained program at the reset vector (kseg1, so no TLB): some
-/// arithmetic, a load, a store, a taken branch and the long multiply and
-/// divide, so a pause can fall between instructions and inside the
-/// multiplier and the divider.
-const CE_PROGRAM: [u32; 15] = [
-    0x3C14_A000, // LUI   r20, 0xA000
-    0x3694_4000, // ORI   r20, r20, 0x4000
-    0x0282_1821, // ADDU  r3, r20, r2
-    0x8E83_0000, // LW    r3, 0(r20)
-    0xAE83_0004, // SW    r3, 4(r20)
-    0xDE83_0000, // LD    r3, 0(r20)
-    0x1000_0001, // BEQ   r0, r0, +1
-    0x0000_0000, // NOP (delay slot)
-    0x0294_0018, // MULT  r20, r20
-    0x0294_001C, // DMULT r20, r20
-    0x0294_001A, // DIV   r20, r20
-    0x0012_1012, // MFLO  r2
-    0x0012_1010, // MFHI  r2
-    0x0282_1821, // ADDU  r3, r20, r2
-    0x0000_0000, // NOP
-];
-
-/// With `ce` tied high the core is what it always was — the corpus tests
-/// show that. This shows the other half: `ce` low holds every flip-flop,
-/// so a run that pauses between and inside instructions retraces exactly
-/// the run that never paused, and a held core moves nothing at all.
-///
-/// Would catch an `always @(posedge clk)` block that was not gated (its
-/// register would advance during a pause and the two runs would diverge),
-/// and a pause that lost or duplicated a cycle of real work. It leans on
-/// the multiply and divide being in flight across some of the pauses, so
-/// the sub-units' gating is exercised too, not only the core's.
-#[test]
-fn the_clock_enable_pauses_the_core_with_its_state_held() {
-    let mut image = BTreeMap::new();
-    for (i, word) in CE_PROGRAM.iter().enumerate() {
-        image.insert(0x1FC0_0000 + 4 * u32::try_from(i).expect("fits"), *word);
-    }
-    let steps = u64::try_from(CE_PROGRAM.len()).expect("fits");
-
-    // The run that never pauses: its events and the state it ends in.
-    let mut plain = Core::new(core_design(), &image, Bus::Prompt);
-    let events: Vec<Event> = (0..steps).map(|_| plain.step()).collect();
-    let end: Vec<u64> = (1..32).map(|r| plain.reg(r)).collect();
-    let (hi, lo, pc) = (
-        plain.get(plain.hi),
-        plain.get(plain.lo),
-        plain.get(plain.pc),
-    );
-
-    // A held core moves nothing: run a few instructions, then hold `ce`
-    // low for a stretch and show the whole architectural state is where
-    // it was.
-    let mut held = Core::new(core_design(), &image, Bus::Prompt);
-    for _ in 0..5 {
-        held.step();
-    }
-    let before: Vec<u64> = (1..32).map(|r| held.reg(r)).collect();
-    let pc_before = held.get(held.pc);
-    held.pause(40);
-    let after: Vec<u64> = (1..32).map(|r| held.reg(r)).collect();
-    assert_eq!(before, after, "a register moved while `ce` was low");
-    assert_eq!(
-        pc_before,
-        held.get(held.pc),
-        "the pc moved while `ce` was low"
-    );
-
-    // The same run, but with `ce` dropped for two clocks before every
-    // rising edge — between instructions and inside the multi-cycle ones.
-    let mut paused = Core::new(core_design(), &image, Bus::Prompt);
-    let mut seen = Vec::new();
-    let mut guard = 0;
-    while (seen.len() as u64) < steps {
-        paused.pause(2);
-        if let Some(event) = paused.clock() {
-            seen.push(event);
-        }
-        guard += 1;
-        assert!(guard < 100_000, "the paused core made no progress");
-    }
-    assert_eq!(seen, events, "the paused run took a different path");
-    let paused_end: Vec<u64> = (1..32).map(|r| paused.reg(r)).collect();
-    assert_eq!(paused_end, end, "the paused run ended in a different state");
-    assert_eq!(
-        (
-            paused.get(paused.hi),
-            paused.get(paused.lo),
-            paused.get(paused.pc)
-        ),
-        (hi, lo, pc),
-        "HI, LO or the pc differ after a paused run"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Save-state
-// ---------------------------------------------------------------------------
-
-/// A program at the reset vector (kseg1, no TLB needed to run it) that
-/// leaves the core in a rich, mid-flight state: it loads several general
-/// registers, writes CP0 and a TLB entry with TLBWI, then starts a long
-/// DDIV that the capture catches part-way through — so the general
-/// registers, CP0, a written TLB entry, the registered TLB lookup and the
-/// divider's own state are all off their reset values at the save point,
-/// and the free continuation finishes the divide and runs on into NOPs.
-const SS_PROGRAM: [u32; 24] = [
-    0x3C08_8000, // LUI   r8, 0x8000
-    0x3508_1234, // ORI   r8, r8, 0x1234
-    0x3C09_0000, // LUI   r9, 0
-    0x3529_0007, // ORI   r9, r9, 7
-    0x2401_0000, // ADDIU r1, r0, 0        (Index = 0)
-    0x4081_0000, // MTC0  r1, Index
-    0x3C0A_1000, // LUI   r10, 0x1000
-    0x408A_5000, // MTC0  r10, EntryHi
-    0x3C0B_0000, // LUI   r11, 0
-    0x356B_003F, // ORI   r11, r11, 0x3F
-    0x408B_1000, // MTC0  r11, EntryLo0
-    0x408B_1800, // MTC0  r11, EntryLo1
-    0x4080_2800, // MTC0  r0, PageMask
-    0x4200_0002, // TLBWI
-    0x0128_001E, // DDIV  r9, r8           (the long one, caught in flight)
-    0x0000_0000, // NOP
-    0x0000_0000, // NOP
-    0x0000_0000, // NOP
-    0x0000_0000, // NOP
-    0x0000_0000, // NOP
-    0x0000_0000, // NOP
-    0x0000_0000, // NOP
-    0x0000_0000, // NOP
-    0x0000_0000, // NOP
-];
-
-/// The instructions of `SS_PROGRAM` before the DDIV: run through to here
-/// with `step`, then a few raw clocks land inside the divide.
-const SS_SETUP_STEPS: u64 = 14;
-
-/// Drives a fresh core to the mid-divide save point, saves it, runs a
-/// stretch of free cycles recording the state each one, restores the
-/// save, replays the same cycles, and checks the state retraced itself
-/// exactly — the vector `ss_o` cycle by cycle, and the TLB both the
-/// instant it was reloaded and at the end. Returns a one-line report or
-/// the first difference.
-fn save_state_round_trips(design: &Design) -> Result<String, String> {
-    let mut image = BTreeMap::new();
-    for (i, word) in SS_PROGRAM.iter().enumerate() {
-        image.insert(0x1FC0_0000 + 4 * u32::try_from(i).expect("fits"), *word);
-    }
-    let mut core = Core::new(design, &image, Bus::Prompt);
-    for _ in 0..SS_SETUP_STEPS {
-        if core.step().trap {
-            return Err("the setup sequence trapped".to_owned());
-        }
-    }
-    // Part-way into the divide, so the multiply/divide unit's state is
-    // caught mid-flight and not at rest.
-    for _ in 0..20 {
-        core.clock();
-    }
-    let snap = core.snapshot();
-
-    // The save must have left the reset state, or the round-trip is
-    // vacuous.
-    let reset = Core::new(design, &image, Bus::Prompt).snapshot();
-    if snap.ss == reset.ss {
-        return Err("the setup left the core at reset; the round-trip would be vacuous".to_owned());
-    }
-
-    // Ground truth: the vector each cycle for a while from the save point.
-    const N: usize = 140;
-    let ground: Vec<Logic> = (0..N)
-        .map(|_| {
-            core.clock();
-            core.sim.get(core.ss_o)
-        })
-        .collect();
-    let end_tlb = core.snapshot().tlb;
-
-    // Restore the save, the core paused, and check the load reproduced it.
-    core.restore(&snap);
-    if core.sim.get(core.ss_o) != snap.ss {
-        return Err("restore did not reproduce the saved vector".to_owned());
-    }
-    if core.snapshot().tlb != snap.tlb {
-        return Err("restore did not reproduce the TLB entries".to_owned());
-    }
-
-    // Replay the same cycles.
-    let replay: Vec<Logic> = (0..N)
-        .map(|_| {
-            core.clock();
-            core.sim.get(core.ss_o)
-        })
-        .collect();
-    if let Some(at) = ground.iter().zip(&replay).position(|(g, r)| g != r) {
-        return Err(format!("the restored core diverged at cycle {at} of {N}"));
-    }
-    if core.snapshot().tlb != end_tlb {
-        return Err("the TLB differed between the ground run and the replay".to_owned());
-    }
-    Ok(format!(
-        "the 3560-bit vector and 32 TLB entries saved, {N} cycles replayed bit-identically"
-    ))
-}
-
-/// Save the core mid-flight, run on, restore, replay the same cycles: the
-/// state must retrace itself exactly.
-///
-/// This checks every bit named in `ss_o`/`ss_i` and in the TLB save port
-/// is both captured and reloaded, and that capture and restore pack
-/// identically — a dropped or mis-packed bit shows as a divergence on the
-/// first compared cycle, because the save point is reproduced from the
-/// capture. Running the continuation free (no new instructions arriving
-/// but NOPs) is what makes it sharp: the divider in flight, the program
-/// counter, Count and the register the divide writes all keep moving, so
-/// one wrong bit diverges within a few cycles. What it does NOT catch is a
-/// true flip-flop left out of `ss_o` entirely unless it feeds one that is
-/// in it — the inventory in `vr4300.v` was built from every `reg` and
-/// every `always @(posedge clk)` for exactly that reason — nor anything
-/// the FPU or the caches hold, which this save-state does not cover (the
-/// core here is built without them, as the note by `SS_*` says).
-#[test]
-fn a_saved_state_restores_and_the_core_retraces_itself() {
-    match save_state_round_trips(core_design()) {
-        Ok(report) => println!("{report}"),
-        Err(why) => panic!("{why}"),
-    }
-}
-
-/// A round-trip that cannot fail proves nothing, so each restore path is
-/// broken on purpose, one at a time, and the round-trip has to notice:
-/// the scalar vector loaded from the wrong place, a register dropped, the
-/// divider not reloaded, and a TLB entry not reloaded.
-#[test]
-fn a_broken_save_state_restore_does_not_pass() {
-    let faults = [
-        (
-            "the scalar region is restored from the wrong offset",
-            "} <= ss_i[SS_MAIN +: SS_MAIN_W];",
-            "} <= ss_i[SS_GPR +: SS_MAIN_W];",
-        ),
-        (
-            "a general register is not restored",
-            "regs[8]  <= ss_i[SS_GPR + 64 * 8  +: 64];",
-            "regs[8]  <= 64'd0;",
-        ),
-        (
-            "the multiply/divide unit is not restored",
-            "{mode, count, hi_r, lo_r, divisor, mcand_r} <= ss_i;",
-            "{mode, count, hi_r, lo_r, divisor, mcand_r} <= 265'd0;",
-        ),
-        (
-            "a TLB entry is not restored",
-            "if (save_we)       ram[save_addr] <= save_din;",
-            "if (save_we)       ram[save_addr] <= 94'd0;",
-        ),
-    ];
-    for (what, find, replace) in faults {
-        let mut sources = sources();
-        let mut found = 0;
-        for (_, text) in &mut sources {
-            found += text.matches(find).count();
-            *text = text.replace(find, replace);
-        }
-        assert_eq!(
-            found, 1,
-            "the text for `{what}` is in the RTL {found} times"
-        );
-        let design = design_from(&sources, true, false);
-        assert!(
-            save_state_round_trips(&design).is_err(),
-            "a core in which {what} still round-trips"
-        );
-        println!("caught: {what}");
-    }
 }
 
 // ---------------------------------------------------------------------------

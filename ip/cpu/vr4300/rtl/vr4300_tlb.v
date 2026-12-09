@@ -44,9 +44,6 @@
 module vr4300_tlb (
     input  wire        clk,
     input  wire        rst_n,
-    // Clock enable: low holds every entry and the registered lookup, so
-    // the core's `ce` pauses the buffer with the rest of it.
-    input  wire        ce,
 
     // Write one entry.
     input  wire        we,
@@ -75,23 +72,7 @@ module vr4300_tlb (
     output wire [7:0]  rasid,
     output wire        rg,
     output wire [24:0] rlo0,
-    output wire [24:0] rlo1,
-
-    // Save-state. The registered lookup (`hit_q`, `first_q`) is a handful
-    // of bits and rides the core's `ss_*` vector: `ss_o` is {hit_q,
-    // first_q}, restored from `ss_i` on `ss_we`. The 32 entries are far
-    // too wide for a parallel port, so they stream one at a time: with
-    // `save_addr` selecting an entry, `save_dout` is its 94 bits — the
-    // same {mask, r, vpn2, asid, g, lo0, lo1} the RAM holds — and raising
-    // `save_we` writes `save_din` into both the RAM and that entry's match
-    // flip-flops at once, keeping the two faces of an entry in step.
-    output wire [5:0]  ss_o,
-    input  wire [5:0]  ss_i,
-    input  wire        ss_we,
-    input  wire [4:0]  save_addr,
-    input  wire        save_we,
-    input  wire [93:0] save_din,
-    output wire [93:0] save_dout
+    output wire [24:0] rlo1
 );
     // Each mask bit covers two bits of the page number.
     function [11:0] spread;
@@ -125,15 +106,7 @@ module vr4300_tlb (
                     vpn2 <= 27'd0;
                     asid <= 8'd0;
                     g    <= 1'b0;
-                end else if (save_we && (save_addr == gi)) begin
-                    // The same {mask, r, vpn2, asid, g} fields the RAM
-                    // write below stores in save_din[93:50].
-                    mask <= save_din[93:88];
-                    r    <= save_din[87:86];
-                    vpn2 <= save_din[85:59];
-                    asid <= save_din[58:51];
-                    g    <= save_din[50];
-                end else if (ce && we && widx == gi) begin
+                end else if (we && widx == gi) begin
                     mask <= wmask;
                     r    <= wr;
                     vpn2 <= wvpn2_kept;
@@ -164,9 +137,7 @@ module vr4300_tlb (
         if (!rst_n) begin
             hit_q   <= 1'b0;
             first_q <= 5'd0;
-        end else if (ss_we) begin
-            {hit_q, first_q} <= ss_i;
-        end else if (ce) begin
+        end else begin
             hit_q   <= |match;
             first_q <= first;
         end
@@ -174,7 +145,6 @@ module vr4300_tlb (
 
     assign hit  = hit_q;
     assign hidx = first_q;
-    assign ss_o = {hit_q, first_q};
 
     // -----------------------------------------------------------------
     // The whole entry, for the frames and for TLBR.
@@ -182,11 +152,8 @@ module vr4300_tlb (
     reg [93:0] ram [0:31];
 
     always @(posedge clk) begin
-        if (save_we)       ram[save_addr] <= save_din;
-        else if (ce && we) ram[widx]      <= {wmask, wr, wvpn2_kept, wasid, wg, wlo0, wlo1};
+        if (we) ram[widx] <= {wmask, wr, wvpn2_kept, wasid, wg, wlo0, wlo1};
     end
-
-    assign save_dout = ram[save_addr];
 
     wire [4:0]  raddr = raddr_sel ? first_q : ridx;
     wire [93:0] rd    = ram[raddr];

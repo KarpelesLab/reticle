@@ -130,13 +130,6 @@ module vr4300 #(
 ) (
     input  wire        clk,
     input  wire        rst_n,
-    // Clock enable. Low holds every functional flip-flop of the core and
-    // its sub-units, so the processor pauses between clocks with its whole
-    // state preserved and resumes bit-identically when `ce` returns. Tie
-    // it high and the core is what it was before `ce` existed. The async
-    // reset path is never gated. A save-state restore (see `ss_*` and the
-    // `save_*` port below) is done with `ce` low.
-    input  wire        ce,
 
     // The bus: physical, word aligned, big-endian.
     output wire [31:0] bus_addr,
@@ -171,34 +164,7 @@ module vr4300 #(
     output wire        dbg_trap,
     output wire [63:0] dbg_pc,
     output wire [4:0]  dbg_reg,
-    output wire [63:0] dbg_data,
-
-    // Save-state. `ss_o` is every scalar flip-flop of the core — the
-    // pipeline, all of CP0, the cache sequencer's own registers, the
-    // registered TLB lookup and the HI/LO/multiply-divide unit — together
-    // with the 32 general registers, concatenated in the fixed order of
-    // the `SS_*` localparams below; `SS_W` (3560) is its width. The 32 TLB
-    // entries are far too wide for a parallel port, so they stream through
-    // `save_*`: `save_dout` is the 94-bit entry at `save_addr`, and
-    // raising `save_we` writes `save_din` into it. To restore, drive
-    // `ss_i` and `save_din` with values previously read and raise `ss_we`
-    // / `save_we` for one clock with `ce` low; the load wins over the
-    // paused update, and a single driver owns each register.
-    //
-    // What is NOT here: with FPU, vr4300_fpu's 32 registers and FCSR and
-    // its working state; with CACHE, the caches' data and tag memories.
-    // Both are `ce`-gated — a pause holds them — but neither is captured;
-    // this save-state is complete for the base integer core (FPU = 0,
-    // CACHE = 0), which is what the tests exercise. Extending it means a
-    // save port for `u_fpu.fgr` and the cache memories alongside this one,
-    // and the FPU's scalars added to the vector under the FPU generate.
-    output wire [3559:0] ss_o,     // SS_W = 3560
-    input  wire [3559:0] ss_i,
-    input  wire          ss_we,
-    input  wire [4:0]    save_addr,
-    input  wire          save_we,
-    input  wire [93:0]   save_din,
-    output wire [93:0]   save_dout
+    output wire [63:0] dbg_data
 );
     localparam [2:0] S_FETCH = 3'd0;
     localparam [2:0] S_EXEC  = 3'd1;
@@ -229,25 +195,6 @@ module vr4300 #(
     localparam [4:0] X_FPE  = 5'd15;
 
     localparam [63:0] RESET_PC = 64'hFFFF_FFFF_BFC0_0000;
-
-    // -----------------------------------------------------------------
-    // Save-state layout: the offset of each region inside ss_o / ss_i.
-    // The scalar region lists every flip-flop of the main sequential
-    // block, in the order of its reset block; the capture `assign` and
-    // the restore branch repeat that order exactly, so a dropped or
-    // misplaced bit shows at once in the round-trip test. The 32 TLB
-    // entries are not here — they stream through `save_*` — but the
-    // registered TLB lookup (`hit_q`, `first_q`) rides this vector.
-    // -----------------------------------------------------------------
-    localparam SS_MAIN_W = 1241;      // the main block's scalar flip-flops
-    localparam SS_GPR_W  = 2048;      // the 32 general registers, 64 bits each
-    localparam SS_MD_W   = 265;       // vr4300_muldiv
-    localparam SS_TLB_W  = 6;         // the registered TLB lookup
-    localparam SS_W      = SS_MAIN_W + SS_GPR_W + SS_MD_W + SS_TLB_W;  // 3560
-    localparam SS_MAIN   = 0;
-    localparam SS_GPR    = SS_MAIN + SS_MAIN_W;
-    localparam SS_MD     = SS_GPR  + SS_GPR_W;
-    localparam SS_TLB    = SS_MD   + SS_MD_W;
 
     // -----------------------------------------------------------------
     // State.
@@ -688,78 +635,9 @@ module vr4300 #(
     wire [4:0]  rf_wa;
     wire [63:0] rf_wd;
 
-    // Save-state of the register file. The capture reads each register
-    // through a genvar (a constant part-select base); the restore writes
-    // them from `ss_i`, unrolled so every base is constant too — the
-    // compiled simulator takes neither a variable part-select base nor a
-    // continuously-driven unpacked array.
-    genvar ss_g;
-    generate
-        for (ss_g = 0; ss_g < 32; ss_g = ss_g + 1) begin : g_ss_gpr
-            assign ss_o[SS_GPR + ss_g * 64 +: 64] = regs[ss_g];
-        end
-    endgenerate
-
     always @(posedge clk) begin
-        if (ss_we) begin
-            regs[0]  <= ss_i[SS_GPR + 64 * 0  +: 64];
-            regs[1]  <= ss_i[SS_GPR + 64 * 1  +: 64];
-            regs[2]  <= ss_i[SS_GPR + 64 * 2  +: 64];
-            regs[3]  <= ss_i[SS_GPR + 64 * 3  +: 64];
-            regs[4]  <= ss_i[SS_GPR + 64 * 4  +: 64];
-            regs[5]  <= ss_i[SS_GPR + 64 * 5  +: 64];
-            regs[6]  <= ss_i[SS_GPR + 64 * 6  +: 64];
-            regs[7]  <= ss_i[SS_GPR + 64 * 7  +: 64];
-            regs[8]  <= ss_i[SS_GPR + 64 * 8  +: 64];
-            regs[9]  <= ss_i[SS_GPR + 64 * 9  +: 64];
-            regs[10] <= ss_i[SS_GPR + 64 * 10 +: 64];
-            regs[11] <= ss_i[SS_GPR + 64 * 11 +: 64];
-            regs[12] <= ss_i[SS_GPR + 64 * 12 +: 64];
-            regs[13] <= ss_i[SS_GPR + 64 * 13 +: 64];
-            regs[14] <= ss_i[SS_GPR + 64 * 14 +: 64];
-            regs[15] <= ss_i[SS_GPR + 64 * 15 +: 64];
-            regs[16] <= ss_i[SS_GPR + 64 * 16 +: 64];
-            regs[17] <= ss_i[SS_GPR + 64 * 17 +: 64];
-            regs[18] <= ss_i[SS_GPR + 64 * 18 +: 64];
-            regs[19] <= ss_i[SS_GPR + 64 * 19 +: 64];
-            regs[20] <= ss_i[SS_GPR + 64 * 20 +: 64];
-            regs[21] <= ss_i[SS_GPR + 64 * 21 +: 64];
-            regs[22] <= ss_i[SS_GPR + 64 * 22 +: 64];
-            regs[23] <= ss_i[SS_GPR + 64 * 23 +: 64];
-            regs[24] <= ss_i[SS_GPR + 64 * 24 +: 64];
-            regs[25] <= ss_i[SS_GPR + 64 * 25 +: 64];
-            regs[26] <= ss_i[SS_GPR + 64 * 26 +: 64];
-            regs[27] <= ss_i[SS_GPR + 64 * 27 +: 64];
-            regs[28] <= ss_i[SS_GPR + 64 * 28 +: 64];
-            regs[29] <= ss_i[SS_GPR + 64 * 29 +: 64];
-            regs[30] <= ss_i[SS_GPR + 64 * 30 +: 64];
-            regs[31] <= ss_i[SS_GPR + 64 * 31 +: 64];
-        end else if (ce && rf_we) begin
-            regs[rf_wa] <= rf_wd;
-        end
+        if (rf_we) regs[rf_wa] <= rf_wd;
     end
-
-    // Save-state capture of the scalar regions. The main-block scalars
-    // are concatenated in the order of that block's reset list (the
-    // restore in the sequential block repeats this order); muldiv and the
-    // TLB lookup fill their own regions.
-    assign ss_o[SS_MD  +: SS_MD_W]  = md_ss_o;
-    assign ss_o[SS_TLB +: SS_TLB_W] = tlb_ss_o;
-    assign ss_o[SS_MAIN +: SS_MAIN_W] = {
-        state, tlb_for, pc, npc, bd, bpc, ir, maddr, mem_hi, xl_pfn,
-        fetch_busy, nmi_q, nmi_pend, llbit, peek,
-        fs_bad, fs_direct, fs_c, fs_k, fs_good,
-        ms_bad, ms_direct, ms_c, ms_k,
-        cs, c_i, c_idx, c_cnt, c_fill, c_tagw, c_tag, c_old, c_pa, c_cop,
-        ic_ra_q, ic_vld, dc_ra_q, dc_vld,
-        xl_ok, xl_hit, xl_v, xl_d, xl_nc,
-        index_p, index_i, random, wired, wired_late,
-        entrylo0, entrylo1, ctx_pte, xctx_pte, bad_r, bad_vpn2, pagemask,
-        badvaddr, count, ehi_r, ehi_vpn2, ehi_asid, compare, st_hi, st_lo,
-        cause_bd, cause_ce, cause_ip7, cause_sw, cause_code, epc,
-        cfg_ep, cfg_be, cfg_k0, lladdr, watchlo_hi, watchlo_rw, watchhi,
-        perr, taglo, errorepc, latch, cp2
-    };
 
     wire [63:0] a = (rs == 5'd0) ? 64'd0 : regs[rs];
     wire [63:0] b = (rt == 5'd0) ? 64'd0 : regs[rt];
@@ -898,19 +776,9 @@ module vr4300 #(
     wire [5:0] pm_pairs = {pagemask[11], pagemask[9], pagemask[7],
                            pagemask[5],  pagemask[3], pagemask[1]};
 
-    wire [5:0] tlb_ss_o;
-
     vr4300_tlb u_tlb (
         .clk       (clk),
         .rst_n     (rst_n),
-        .ce        (ce),
-        .ss_o      (tlb_ss_o),
-        .ss_i      (ss_i[SS_TLB +: SS_TLB_W]),
-        .ss_we     (ss_we),
-        .save_addr (save_addr),
-        .save_we   (save_we),
-        .save_din  (save_din),
-        .save_dout (save_dout),
         .we        (tlb_we),
         .widx      (tlb_widx),
         .wmask     (pm_pairs),
@@ -1179,15 +1047,9 @@ module vr4300 #(
     wire        exec_ok = in_exec & ~e_any;
     wire        exec_go = in_exec & ~e_early;
 
-    wire [264:0] md_ss_o;
-
     vr4300_muldiv u_md (
         .clk   (clk),
         .rst_n (rst_n),
-        .ce    (ce),
-        .ss_o  (md_ss_o),
-        .ss_i  (ss_i[SS_MD +: SS_MD_W]),
-        .ss_we (ss_we),
         .start (exec_go & d_md),
         .op    (fn[2:0]),
         .a     (a),
@@ -1515,13 +1377,13 @@ module vr4300 #(
             reg [20:0] ic_tq_r;
             reg [31:0] dc_q_r;
             reg [21:0] dt_q_r;
-            always @(posedge clk) if (ce) begin
+            always @(posedge clk) begin
                 if (ic_we) ic_data[{c_idx, c_cnt}] <= bus_rdata;
                 ic_q_r <= ic_data[ic_ra];
                 if (it_we) ic_tag[c_idx] <= {c_tag[21], c_tag[19:0]};
                 ic_tq_r <= ic_tag[ic_ra[11:3]];
             end
-            always @(posedge clk) if (ce) begin
+            always @(posedge clk) begin
                 if (dc_we[3]) dc_b3[dc_wa] <= dc_wd[31:24];
                 if (dc_we[2]) dc_b2[dc_wa] <= dc_wd[23:16];
                 if (dc_we[1]) dc_b1[dc_wa] <= dc_wd[15:8];
@@ -1578,7 +1440,6 @@ module vr4300 #(
             vr4300_fpu u_fpu (
                 .clk      (clk),
                 .rst_n    (rst_n),
-                .ce       (ce),
                 .ir       (ir),
                 .gpr      (b),
                 .fr       (st_fr),
@@ -1699,24 +1560,7 @@ module vr4300 #(
             errorepc   <= 64'd0;
             latch      <= 64'd0;
             cp2        <= 64'd0;
-        end else if (ss_we) begin
-            // Restore, the core paused: the load wins over the update,
-            // and this list is the capture list in `ss_o` reversed into
-            // an assignment — the same order, so the two cannot drift.
-            {state, tlb_for, pc, npc, bd, bpc, ir, maddr, mem_hi, xl_pfn,
-             fetch_busy, nmi_q, nmi_pend, llbit, peek,
-             fs_bad, fs_direct, fs_c, fs_k, fs_good,
-             ms_bad, ms_direct, ms_c, ms_k,
-             cs, c_i, c_idx, c_cnt, c_fill, c_tagw, c_tag, c_old, c_pa, c_cop,
-             ic_ra_q, ic_vld, dc_ra_q, dc_vld,
-             xl_ok, xl_hit, xl_v, xl_d, xl_nc,
-             index_p, index_i, random, wired, wired_late,
-             entrylo0, entrylo1, ctx_pte, xctx_pte, bad_r, bad_vpn2, pagemask,
-             badvaddr, count, ehi_r, ehi_vpn2, ehi_asid, compare, st_hi, st_lo,
-             cause_bd, cause_ce, cause_ip7, cause_sw, cause_code, epc,
-             cfg_ep, cfg_be, cfg_k0, lladdr, watchlo_hi, watchlo_rw, watchhi,
-             perr, taglo, errorepc, latch, cp2} <= ss_i[SS_MAIN +: SS_MAIN_W];
-        end else if (ce) begin
+        end else begin
             nmi_q <= nmi;
             if (nmi & ~nmi_q) nmi_pend <= 1'b1;
 

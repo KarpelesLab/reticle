@@ -49,9 +49,6 @@
 module vr4300_muldiv (
     input  wire        clk,
     input  wire        rst_n,
-    // Clock enable: low holds every flip-flop here, so the core's `ce`
-    // pauses the multiply or divide in flight with its state preserved.
-    input  wire        ce,
 
     input  wire        start,
     input  wire [2:0]  op,
@@ -64,14 +61,7 @@ module vr4300_muldiv (
     input  wire        wr_lo,
 
     output wire [63:0] hi,
-    output wire [63:0] lo,
-
-    // Save-state: every flip-flop here, concatenated, 265 bits wide.
-    // Restore by driving `ss_i` and raising `ss_we` with `ce` low; the
-    // load wins over the paused update.
-    output wire [264:0] ss_o,
-    input  wire [264:0] ss_i,
-    input  wire         ss_we
+    output wire [63:0] lo
 );
     wire op_dword    = op[2];
     wire op_div      = op[1];
@@ -94,7 +84,6 @@ module vr4300_muldiv (
 
     assign hi   = hi_r;
     assign lo   = lo_r;
-    assign ss_o = {mode, count, hi_r, lo_r, divisor, mcand_r};
     assign busy = (mode != M_IDLE);
     assign done = (mode == M_FIN);
 
@@ -186,9 +175,7 @@ module vr4300_muldiv (
             lo_r    <= 64'd0;
             divisor <= 64'd0;
             mcand_r <= 64'd0;
-        end else if (ss_we) begin
-            {mode, count, hi_r, lo_r, divisor, mcand_r} <= ss_i;
-        end else if (ce) begin
+        end else begin
             case (mode)
                 M_IDLE: begin
                     if (start) begin
