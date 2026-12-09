@@ -135,7 +135,13 @@ module snes_main #(
     // Passed to cpu5a22: the 40-clock refresh pause.
     parameter REFRESH   = 1,
     // Passed to cpu5a22: 0 makes every ROM cycle eight master clocks.
-    parameter FASTROM   = 1
+    parameter FASTROM   = 1,
+    // Build the save-state ports below. At the default 0 they compile out:
+    // `cpu5a22`'s `ss_we` is held low, the work-RAM stream folds away and
+    // the array keeps its single read/write port, so this block is
+    // byte-for-byte the one without it. `snes_console` passes its own
+    // SS_ENABLE down; the save-state test sets it to 1.
+    parameter SS_ENABLE = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -199,12 +205,61 @@ module snes_main #(
     output wire        dbg_sync,
     output wire        dbg_dma,
     output wire        dbg_refresh,
-    output wire        dbg_stopped
+    output wire        dbg_stopped,
+
+    // -----------------------------------------------------------------
+    // Save-state (dead unless SS_ENABLE is non-zero)
+    //
+    // `ss_o`/`ss_i` carry `cpu5a22`'s own scalar vector and this block's
+    // glue: the dot-enable phase, the work-RAM serial address WMADD, the
+    // two controller shift registers and their clock latches, the
+    // registered bus-B read byte, and the serial transmitter's byte and
+    // pending flag. The processor chip's DMA channel files stream through
+    // `ss_ch_*` (straight to `cpu5a22`), and the 128 KiB work RAM through
+    // `ss_wram_*`, borrowing the array's one read/write port. `ss_we`
+    // loads the vector ahead of the frozen functional update; raise it for
+    // one clock with the chip paused (`mclk_en` held low). Width is 676.
+    output wire [675:0] ss_o,
+    input  wire [675:0] ss_i,
+    input  wire         ss_we,
+
+    input  wire [2:0]   ss_ch_addr,
+    input  wire         ss_ch_we,
+    input  wire [95:0]  ss_ch_wdata,
+    output wire [95:0]  ss_ch_rdata,
+
+    input  wire [16:0]  ss_wram_addr,
+    input  wire         ss_wram_re,
+    input  wire         ss_wram_we,
+    input  wire [7:0]   ss_wram_wdata,
+    output wire [7:0]   ss_wram_rdata
 );
     localparam WRAM_BITS = $clog2(WRAM_BYTES);
     localparam SRAM_BITS = $clog2(SRAM_BYTES);
     localparam ROM_WORDS = (ROM_INTERNAL != 0) ? ROM_BYTES : 2;
     localparam ROM_BITS  = $clog2(ROM_WORDS);
+
+    // -----------------------------------------------------------------
+    // Save-state layout — `cpu5a22`'s vector, then this block's glue.
+    // -----------------------------------------------------------------
+    localparam SS_CPU_W = 605;   // cpu5a22.ss_o
+    localparam SS_CPU   = 0;
+    localparam SS_GLUE  = SS_CPU + SS_CPU_W;   // 605
+
+    localparam M_DOTPH  = SS_GLUE + 0;    // dot_phase  [2:0]
+    localparam M_WMADD  = SS_GLUE + 3;    // wmadd      [16:0]
+    localparam M_PAD1   = SS_GLUE + 20;   // pad1       [15:0]
+    localparam M_PAD2   = SS_GLUE + 36;   // pad2       [15:0]
+    localparam M_J1CLK  = SS_GLUE + 52;   // joy1_clk_q
+    localparam M_J2CLK  = SS_GLUE + 53;   // joy2_clk_q
+    localparam M_BDINQ  = SS_GLUE + 54;   // b_din_q    [7:0]
+    localparam M_TXBYTE = SS_GLUE + 62;   // tx_byte    [7:0]
+    localparam M_TXPEND = SS_GLUE + 70;   // tx_pending
+
+    wire ss_load    = (SS_ENABLE != 0) & ss_we;
+    wire ss_wram_wg = (SS_ENABLE != 0) & ss_wram_we;
+    wire ss_wram_rg = (SS_ENABLE != 0) & ss_wram_re;
+    wire [675:0] ss_i_g = (SS_ENABLE != 0) ? ss_i : 676'd0;
 
     // -----------------------------------------------------------------
     // The processor chip
@@ -224,7 +279,8 @@ module snes_main #(
 
     cpu5a22 #(
         .REFRESH (REFRESH),
-        .FASTROM (FASTROM)
+        .FASTROM (FASTROM),
+        .SS_ENABLE (SS_ENABLE)
     ) u_cpu (
         .clk         (clk),
         .rst_n       (rst_n),
@@ -263,7 +319,16 @@ module snes_main #(
         .dbg_hdma    (),
         .dbg_refresh (dbg_refresh),
         .dbg_waiting (),
-        .dbg_stopped (dbg_stopped)
+        .dbg_stopped (dbg_stopped),
+        // Save-state, brought up to this block's port. The channel files
+        // stream straight through `ss_ch_*`.
+        .ss_o        (ss_o[SS_CPU +: SS_CPU_W]),
+        .ss_i        (ss_i_g[SS_CPU +: SS_CPU_W]),
+        .ss_we       (ss_load),
+        .ss_ch_addr  (ss_ch_addr),
+        .ss_ch_we    ((SS_ENABLE != 0) & ss_ch_we),
+        .ss_ch_wdata (ss_ch_wdata),
+        .ss_ch_rdata (ss_ch_rdata)
     );
 
     // -----------------------------------------------------------------
@@ -275,8 +340,10 @@ module snes_main #(
     wire       dot_last = (dot_phase == (ppu_dot_long ? 3'd5 : 3'd3));
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n)       dot_phase <= 3'd0;
+        else if (ss_load) dot_phase <= ss_i_g[M_DOTPH +: 3];
         else if (mclk_en) dot_phase <= dot_last ? 3'd0 : dot_phase + 3'd1;
     end
+    assign ss_o[M_DOTPH +: 3] = dot_phase;
     assign ppu_dot_en = mclk_en & dot_last;
     assign ppu_wrio7  = io_out[7];
 
@@ -339,14 +406,25 @@ module snes_main #(
     wire        wram_we     = wm_port ? (b_wr & ~wm_clash) : (a_wr & sel_wram);
     wire [7:0]  wram_wdata  = wm_port ? b_dout : a_dout;
 
+    // The save stream borrows the one read/write port while the chip is
+    // paused; at SS_ENABLE = 0 the gated strobes are zero and this is the
+    // plain machine, so `wram` keeps its single port and stays block RAM.
+    wire        ss_wram_g   = ss_wram_wg | ss_wram_rg;
+    wire [16:0] wram_addr_e = ss_wram_g ? ss_wram_addr : wram_addr;
+    wire        wram_we_e   = wram_we | ss_wram_wg;
+    wire [7:0]  wram_wdata_e = ss_wram_wg ? ss_wram_wdata : wram_wdata;
+
     always @(posedge clk) begin
-        if (wram_we) wram[wram_addr[WRAM_BITS-1:0]] <= wram_wdata;
-        wram_q <= wram[wram_addr[WRAM_BITS-1:0]];
+        if (wram_we_e) wram[wram_addr_e[WRAM_BITS-1:0]] <= wram_wdata_e;
+        wram_q <= wram[wram_addr_e[WRAM_BITS-1:0]];
     end
+    assign ss_wram_rdata = wram_q;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             wmadd <= 17'd0;
+        end else if (ss_load) begin
+            wmadd <= ss_i_g[M_WMADD +: 17];
         end else if (b_wr & b_wma) begin
             case (b_addr[1:0])
                 2'd1:    wmadd[7:0]  <= b_dout;
@@ -357,6 +435,7 @@ module snes_main #(
             wmadd <= wmadd + 17'd1;
         end
     end
+    assign ss_o[M_WMADD +: 17] = wmadd;
 
     // -----------------------------------------------------------------
     // The cartridge
@@ -462,6 +541,9 @@ module snes_main #(
         if (!rst_n) begin
             tx_byte    <= 8'd0;
             tx_pending <= 1'b0;
+        end else if (ss_load) begin
+            tx_byte    <= ss_i_g[M_TXBYTE +: 8];
+            tx_pending <= ss_i_g[M_TXPEND];
         end else if (a_wr & sel_uart & ~a_addr[0]) begin
             tx_byte    <= a_dout;
             tx_pending <= 1'b1;
@@ -469,6 +551,12 @@ module snes_main #(
             tx_pending <= 1'b0;
         end
     end
+    assign ss_o[M_TXBYTE +: 8] = tx_byte;
+    assign ss_o[M_TXPEND]      = tx_pending;
+    // The serial transmitter's own shift state lives inside `u_uart` and
+    // is not on a port, so it is not in the vector: a board that saves
+    // state should drain the transmitter (hold with no byte pending)
+    // before taking the save, or build with UART = 0 as the test does.
 
     generate
         if (UART != 0) begin : g_uart
@@ -507,6 +595,11 @@ module snes_main #(
             pad2       <= 16'h0000;
             joy1_clk_q <= 1'b1;
             joy2_clk_q <= 1'b1;
+        end else if (ss_load) begin
+            pad1       <= ss_i_g[M_PAD1 +: 16];
+            pad2       <= ss_i_g[M_PAD2 +: 16];
+            joy1_clk_q <= ss_i_g[M_J1CLK];
+            joy2_clk_q <= ss_i_g[M_J2CLK];
         end else begin
             joy1_clk_q <= joy1_clk;
             joy2_clk_q <= joy2_clk;
@@ -516,6 +609,10 @@ module snes_main #(
             else if (joy2_clk & ~joy2_clk_q) pad2 <= {pad2[14:0], 1'b1};
         end
     end
+    assign ss_o[M_PAD1 +: 16] = pad1;
+    assign ss_o[M_PAD2 +: 16] = pad2;
+    assign ss_o[M_J1CLK]      = joy1_clk_q;
+    assign ss_o[M_J2CLK]      = joy2_clk_q;
     // The second data line of each port is a multitap's; none is here.
     assign joy1_d = {1'b0, pad1[15]};
     assign joy2_d = {1'b0, pad2[15]};
@@ -539,7 +636,9 @@ module snes_main #(
         else            b_din = open_bus;
     end
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) b_din_q <= 8'h00;
-        else        b_din_q <= b_din;
+        if (!rst_n)       b_din_q <= 8'h00;
+        else if (ss_load) b_din_q <= ss_i_g[M_BDINQ +: 8];
+        else              b_din_q <= b_din;
     end
+    assign ss_o[M_BDINQ +: 8] = b_din_q;
 endmodule

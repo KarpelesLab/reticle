@@ -92,7 +92,13 @@ module snes_console #(
     // 1: a 50 Hz machine, 312 lines.
     parameter PAL       = 0,
     // Clocks to a master clock: 4 to 7.
-    parameter MCLK_DIV  = 4
+    parameter MCLK_DIV  = 4,
+    // Build the whole-console save-state port (below). At the default 0 it
+    // compiles out: every sub-block's `ss_we` is held low, `pause` does
+    // nothing, the memory streams fold away and every memory keeps its
+    // plain ports, so the console is byte-for-byte the one without it. A
+    // board top takes the default; `tests/snes_savestate.rs` sets it to 1.
+    parameter SS_ENABLE = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -148,8 +154,125 @@ module snes_console #(
     output wire        dbg_sync,
     output wire        dbg_dma,
     output wire        dbg_refresh,
-    output wire        dbg_stopped
+    output wire        dbg_stopped,
+
+    // -----------------------------------------------------------------
+    // Whole-console save-state (dead unless SS_ENABLE is non-zero)
+    //
+    // A host stops the console, reads the whole machine out, writes it
+    // back and runs on from exactly there. `hold` cannot do the stopping:
+    // it is a reset, dropping the sub-blocks' state. `pause` instead
+    // FREEZES the console without reset — it holds the three internal
+    // clock enables (`mclk_en`, `aclk_en`, the dot enable) low and pauses
+    // the picture unit — so state stands still at a clean save/restore
+    // boundary. Held low, the console runs; a board top leaves it low.
+    //
+    // Two halves. The wire vector `ss_o`/`ss_i` carries every flip-flop
+    // that is not in a block RAM: `snes_main`'s vector (the processor chip
+    // and the board glue), the picture unit's, the sound module's, and this
+    // file's clock-enable phase and sync registers. Reading `ss_o` is
+    // combinational; to restore, drive `ss_i` and raise `ss_we` for one
+    // clock while paused — every block loads ahead of its frozen update.
+    //
+    // The writable memories cannot ride a wire, so each has an addressed
+    // stream that borrows the memory's one read/write port: the work RAM
+    // (`ss_wram_*`), the sound RAM (`ss_aram_*`), the picture unit's VRAM,
+    // CGRAM, OAM, sprite line buffer and sprite list (`ss_vram_*` …
+    // `ss_objlist_*`), the sound DSP's registers, voice state and echo
+    // history (`ss_dsp_*`), and the processor chip's DMA channel files
+    // (`ss_ch_*`). The battery SRAM is read and written through the board's
+    // own `save_*` port, which `pause` lets through the same way `hold`
+    // does. The immutable ROM is reloaded from its image, not saved. Width
+    // of `ss_o`/`ss_i` is 4672.
+    input  wire          pause,
+    output wire [4671:0] ss_o,
+    input  wire [4671:0] ss_i,
+    input  wire          ss_we,
+
+    // Processor-chip DMA channel files (12 bytes each, 8 channels).
+    input  wire [2:0]    ss_ch_addr,
+    input  wire          ss_ch_we,
+    input  wire [95:0]   ss_ch_wdata,
+    output wire [95:0]   ss_ch_rdata,
+
+    // Work RAM, 128 KiB.
+    input  wire [16:0]   ss_wram_addr,
+    input  wire          ss_wram_re,
+    input  wire          ss_wram_we,
+    input  wire [7:0]    ss_wram_wdata,
+    output wire [7:0]    ss_wram_rdata,
+
+    // Sound RAM, 64 KiB (the echo buffer with it).
+    input  wire [15:0]   ss_aram_addr,
+    input  wire          ss_aram_re,
+    input  wire          ss_aram_we,
+    input  wire [7:0]    ss_aram_wdata,
+    output wire [7:0]    ss_aram_rdata,
+
+    // Picture-unit memories.
+    input  wire [14:0]   ss_vram_addr,
+    input  wire          ss_vram_we,
+    input  wire [15:0]   ss_vram_wdata,
+    output wire [15:0]   ss_vram_rdata,
+    input  wire [7:0]    ss_cgram_addr,
+    input  wire          ss_cgram_we,
+    input  wire [14:0]   ss_cgram_wdata,
+    output wire [14:0]   ss_cgram_rdata,
+    input  wire [8:0]    ss_oam_addr,
+    input  wire          ss_oam_we,
+    input  wire [15:0]   ss_oam_wdata,
+    output wire [15:0]   ss_oam_rdata,
+    input  wire [7:0]    ss_objbuf_addr,
+    input  wire          ss_objbuf_we,
+    input  wire [8:0]    ss_objbuf_wdata,
+    output wire [8:0]    ss_objbuf_rdata,
+    input  wire [4:0]    ss_objlist_addr,
+    input  wire          ss_objlist_we,
+    input  wire [6:0]    ss_objlist_wdata,
+    output wire [6:0]    ss_objlist_rdata,
+
+    // Sound-DSP memories.
+    input  wire [6:0]    ss_dsp_reg_addr,
+    input  wire          ss_dsp_reg_we,
+    input  wire [7:0]    ss_dsp_reg_din,
+    output wire [7:0]    ss_dsp_reg_dout,
+    input  wire [2:0]    ss_dsp_vst_addr,
+    input  wire          ss_dsp_vst_we,
+    input  wire [142:0]  ss_dsp_vst_din,
+    output wire [142:0]  ss_dsp_vst_dout,
+    input  wire [2:0]    ss_dsp_fir_addr,
+    input  wire          ss_dsp_fir_we,
+    input  wire [29:0]   ss_dsp_fir_din,
+    output wire [29:0]   ss_dsp_fir_dout
 );
+    // -----------------------------------------------------------------
+    // Save-state layout — each sub-block's vector, then this file's glue.
+    // -----------------------------------------------------------------
+    localparam SS_MAIN_W = 676;   // snes_main.ss_o (cpu5a22 + board glue)
+    localparam SS_PPU_W  = 1341;  // ppu5c77.ss_o
+    localparam SS_APU_W  = 2616;  // snes_apu.ss_o (spc700 + sdsp + glue)
+    localparam SS_CGLUE_W = 39;   // this file's own flip-flops
+    localparam SS_MAIN  = 0;
+    localparam SS_PPU   = SS_MAIN + SS_MAIN_W;   // 676
+    localparam SS_APU   = SS_PPU + SS_PPU_W;     // 2017
+    localparam SS_CGLUE = SS_APU + SS_APU_W;     // 4633
+
+    localparam C_MCNT   = SS_CGLUE + 0;    // mclk_cnt  [2:0]
+    localparam C_MQ     = SS_CGLUE + 3;    // mclk_q
+    localparam C_AACC   = SS_CGLUE + 4;    // aclk_acc  [23:0]
+    localparam C_AEN    = SS_CGLUE + 28;   // aclk_en
+    localparam C_HSYNC  = SS_CGLUE + 29;   // vid_hsync
+    localparam C_VSYNC  = SS_CGLUE + 30;   // vid_vsync
+    localparam C_HBLK   = SS_CGLUE + 31;   // vid_hblank
+    localparam C_VBLK   = SS_CGLUE + 32;   // vid_vblank
+    localparam C_FRAME  = SS_CGLUE + 33;   // vid_frame
+    localparam C_ATORIG = SS_CGLUE + 34;   // at_origin
+    localparam C_HZEROQ = SS_CGLUE + 35;   // h_zero_q
+    localparam C_BLKLN  = SS_CGLUE + 36;   // blank_line [2:0]
+
+    wire ss_load  = (SS_ENABLE != 0) & ss_we;
+    wire pause_g  = (SS_ENABLE != 0) & pause;
+    wire [4671:0] ss_i_g = (SS_ENABLE != 0) ? ss_i : 4672'd0;
     // -----------------------------------------------------------------
     // Reset: a register, so that `hold` is a clean edge for everything.
     // -----------------------------------------------------------------
@@ -162,11 +285,20 @@ module snes_console #(
     // -----------------------------------------------------------------
     // The master clock.
     // -----------------------------------------------------------------
+    // While `pause` is high the counter holds and the enable is forced
+    // low, so every block that runs on `mclk_en` — the processor chip, the
+    // dot-enable phase in `snes_main`, and so the picture unit — freezes
+    // without losing the phase the counter stands at. A restore loads both.
     reg [2:0] mclk_cnt;
     reg       mclk_q;
     always @(posedge clk or negedge run) begin
         if (!run) begin
             mclk_cnt <= 3'd0;
+            mclk_q   <= 1'b0;
+        end else if (ss_load) begin
+            mclk_cnt <= ss_i_g[C_MCNT +: 3];
+            mclk_q   <= ss_i_g[C_MQ];
+        end else if (pause_g) begin
             mclk_q   <= 1'b0;
         end else begin
             mclk_cnt <= (mclk_cnt == MCLK_DIV - 1) ? 3'd0 : mclk_cnt + 3'd1;
@@ -174,6 +306,8 @@ module snes_console #(
         end
     end
     assign mclk_en = mclk_q;
+    assign ss_o[C_MCNT +: 3] = mclk_cnt;
+    assign ss_o[C_MQ]        = mclk_q;
 
     // -----------------------------------------------------------------
     // The sound module's enable. Its oscillator is its own on the part,
@@ -182,15 +316,26 @@ module snes_console #(
     reg  [23:0] aclk_acc;
     wire [24:0] aclk_sum = {1'b0, aclk_acc} + ACLK_INC;
     reg         aclk_en;
+    // Paused, the accumulator holds and `aclk_en` is forced low: the
+    // processor stops, and its enable going low lets the DSP (whose hold,
+    // `stall`, is `aclk_en`) run the current sample to completion and park
+    // idle — the one point its save is valid. A restore loads both.
     always @(posedge clk or negedge run) begin
         if (!run) begin
             aclk_acc <= 24'd0;
+            aclk_en  <= 1'b0;
+        end else if (ss_load) begin
+            aclk_acc <= ss_i_g[C_AACC +: 24];
+            aclk_en  <= ss_i_g[C_AEN];
+        end else if (pause_g) begin
             aclk_en  <= 1'b0;
         end else begin
             aclk_acc <= aclk_sum[23:0];
             aclk_en  <= aclk_sum[24];
         end
     end
+    assign ss_o[C_AACC +: 24] = aclk_acc;
+    assign ss_o[C_AEN]        = aclk_en;
 
     // -----------------------------------------------------------------
     // The three pieces
@@ -214,7 +359,8 @@ module snes_console #(
         .UART      (UART),
         .CLK_DIV   (CLK_DIV),
         .REFRESH   (REFRESH),
-        .FASTROM   (FASTROM)
+        .FASTROM   (FASTROM),
+        .SS_ENABLE (SS_ENABLE)
     ) u_main (
         .clk           (clk),
         .rst_n         (run),
@@ -249,7 +395,9 @@ module snes_console #(
         .rom_ready     (rom_ready),
         .rom_late      (rom_late),
         .rom_quiet     (rom_quiet),
-        .save_en       (~run),
+        // The battery RAM is the board's while held, and the save-state
+        // host's while paused — the same side port, one state or the other.
+        .save_en       ((~run) | pause_g),
         .save_addr     (save_addr),
         .save_we       (save_we),
         .save_din      (save_din),
@@ -260,11 +408,24 @@ module snes_console #(
         .dbg_sync      (dbg_sync),
         .dbg_dma       (dbg_dma),
         .dbg_refresh   (dbg_refresh),
-        .dbg_stopped   (dbg_stopped)
+        .dbg_stopped   (dbg_stopped),
+        .ss_o          (ss_o[SS_MAIN +: SS_MAIN_W]),
+        .ss_i          (ss_i_g[SS_MAIN +: SS_MAIN_W]),
+        .ss_we         (ss_load),
+        .ss_ch_addr    (ss_ch_addr),
+        .ss_ch_we      (ss_ch_we),
+        .ss_ch_wdata   (ss_ch_wdata),
+        .ss_ch_rdata   (ss_ch_rdata),
+        .ss_wram_addr  (ss_wram_addr),
+        .ss_wram_re    (ss_wram_re),
+        .ss_wram_we    (ss_wram_we),
+        .ss_wram_wdata (ss_wram_wdata),
+        .ss_wram_rdata (ss_wram_rdata)
     );
 
     ppu5c77 #(
-        .PAL (PAL)
+        .PAL (PAL),
+        .SS_ENABLE (SS_ENABLE)
     ) u_ppu (
         .clk       (clk),
         .rst_n     (run),
@@ -286,10 +447,37 @@ module snes_console #(
         .pix_x     (vid_x),
         .pix_y     (vid_y),
         .pix_rgb   (vid_rgb),
-        .hires     ()
+        .hires     (),
+        // Save-state: `ss_en` pauses the block and opens its memory ports.
+        .ss_o          (ss_o[SS_PPU +: SS_PPU_W]),
+        .ss_i          (ss_i_g[SS_PPU +: SS_PPU_W]),
+        .ss_we         (ss_load),
+        .ss_en         (pause_g),
+        .ss_vram_addr  (ss_vram_addr),
+        .ss_vram_we    (ss_vram_we),
+        .ss_vram_wdata (ss_vram_wdata),
+        .ss_vram_rdata (ss_vram_rdata),
+        .ss_cgram_addr (ss_cgram_addr),
+        .ss_cgram_we   (ss_cgram_we),
+        .ss_cgram_wdata(ss_cgram_wdata),
+        .ss_cgram_rdata(ss_cgram_rdata),
+        .ss_oam_addr   (ss_oam_addr),
+        .ss_oam_we     (ss_oam_we),
+        .ss_oam_wdata  (ss_oam_wdata),
+        .ss_oam_rdata  (ss_oam_rdata),
+        .ss_objbuf_addr (ss_objbuf_addr),
+        .ss_objbuf_we   (ss_objbuf_we),
+        .ss_objbuf_wdata(ss_objbuf_wdata),
+        .ss_objbuf_rdata(ss_objbuf_rdata),
+        .ss_objlist_addr (ss_objlist_addr),
+        .ss_objlist_we   (ss_objlist_we),
+        .ss_objlist_wdata(ss_objlist_wdata),
+        .ss_objlist_rdata(ss_objlist_rdata)
     );
 
-    snes_apu u_apu (
+    snes_apu #(
+        .SS_ENABLE (SS_ENABLE)
+    ) u_apu (
         .clk         (clk),
         .rst_n       (run),
         .aclk_en     (aclk_en),
@@ -300,7 +488,28 @@ module snes_console #(
         .port_wr     (apu_port_wr),
         .audio_valid (audio_valid),
         .audio_l     (audio_l),
-        .audio_r     (audio_r)
+        .audio_r     (audio_r),
+        .dsp_overrun (),
+        .ss_o          (ss_o[SS_APU +: SS_APU_W]),
+        .ss_i          (ss_i_g[SS_APU +: SS_APU_W]),
+        .ss_we         (ss_load),
+        .ss_ram_addr   (ss_aram_addr),
+        .ss_ram_re     (ss_aram_re),
+        .ss_ram_we     (ss_aram_we),
+        .ss_ram_wdata  (ss_aram_wdata),
+        .ss_ram_rdata  (ss_aram_rdata),
+        .ss_dsp_reg_addr (ss_dsp_reg_addr),
+        .ss_dsp_reg_we   (ss_dsp_reg_we),
+        .ss_dsp_reg_din  (ss_dsp_reg_din),
+        .ss_dsp_reg_dout (ss_dsp_reg_dout),
+        .ss_dsp_vst_addr (ss_dsp_vst_addr),
+        .ss_dsp_vst_we   (ss_dsp_vst_we),
+        .ss_dsp_vst_din  (ss_dsp_vst_din),
+        .ss_dsp_vst_dout (ss_dsp_vst_dout),
+        .ss_dsp_fir_addr (ss_dsp_fir_addr),
+        .ss_dsp_fir_we   (ss_dsp_fir_we),
+        .ss_dsp_fir_din  (ss_dsp_fir_din),
+        .ss_dsp_fir_dout (ss_dsp_fir_dout)
     );
 
     // -----------------------------------------------------------------
@@ -322,6 +531,15 @@ module snes_console #(
             at_origin  <= 1'b1;
             h_zero_q   <= 1'b1;
             blank_line <= 3'd0;
+        end else if (ss_load) begin
+            vid_hsync  <= ss_i_g[C_HSYNC];
+            vid_vsync  <= ss_i_g[C_VSYNC];
+            vid_hblank <= ss_i_g[C_HBLK];
+            vid_vblank <= ss_i_g[C_VBLK];
+            vid_frame  <= ss_i_g[C_FRAME];
+            at_origin  <= ss_i_g[C_ATORIG];
+            h_zero_q   <= ss_i_g[C_HZEROQ];
+            blank_line <= ss_i_g[C_BLKLN +: 3];
         end else begin
             at_origin  <= origin;
             vid_frame  <= origin & ~at_origin;
@@ -337,4 +555,12 @@ module snes_console #(
             vid_vsync  <= ppu_vblank & (blank_line >= 3'd4) & (blank_line <= 3'd6);
         end
     end
+    assign ss_o[C_HSYNC]      = vid_hsync;
+    assign ss_o[C_VSYNC]      = vid_vsync;
+    assign ss_o[C_HBLK]       = vid_hblank;
+    assign ss_o[C_VBLK]       = vid_vblank;
+    assign ss_o[C_FRAME]      = vid_frame;
+    assign ss_o[C_ATORIG]     = at_origin;
+    assign ss_o[C_HZEROQ]     = h_zero_q;
+    assign ss_o[C_BLKLN +: 3] = blank_line;
 endmodule
