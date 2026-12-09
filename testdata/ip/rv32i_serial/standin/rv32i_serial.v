@@ -8,9 +8,9 @@
 // hart always has its CSRs), and RVFI is always on.
 //
 // Where it differs from what `rv32i_serial` promises, none of which the
-// bench's programs look at: it also has the Zicntr counters, `mvendorid`,
-// `marchid`, `mimpid`, `mconfigptr`, `mstatush`, `mcountinhibit`, the
-// `mhpm*` registers, a vectored `mtvec`, FENCE.I and a WFI that sleeps.
+// bench's programs look at: it also has the Zicntr counters,
+// `mcountinhibit`, the `mhpm*` registers, a vectored `mtvec` and FENCE.I.
+// Its WFI is seen through `sleep`, the real core's through internal nets.
 module rv32i_serial #(
     parameter [31:0] RESET_VECTOR = 32'h0000_0000,
     parameter        CHUNK        = 4,

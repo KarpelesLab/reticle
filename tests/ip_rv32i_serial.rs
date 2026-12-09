@@ -7,8 +7,9 @@
 //! `tools/rv32imac_model.py` with configuration `""` — RV32I, machine
 //! mode only — and the programs are `tools/rv32imac_gen.py`'s RV32I ones
 //! (`GenRV32I`), which keep to what both that hart and this core have:
-//! no counters, no vectored `mtvec`, no FENCE.I, no WFI (the generator
-//! says why for each).
+//! no counters, no vectored `mtvec`, no FENCE.I (the generator says why
+//! for each). WFI is in, seen through the core's own nets since it has
+//! no `sleep` port (`tests/rv32i_serial_bench/mod.rs`).
 //!
 //! | Test | What it proves |
 //! |------|----------------|
