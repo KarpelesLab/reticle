@@ -429,8 +429,15 @@ fn run(sim: &mut CompiledSim<'_>, stream: &[u8], stall: u32, seed: u64) -> Run {
     let tok = net(sim, "tok");
     let tok_valid = net(sim, "tok_valid");
     let tok_ready = net(sim, "tok_ready");
-    // High on the cycle a CABAC bin is decoded.
-    let bin = net(sim, "u_cab.d_exec");
+    // High on the cycle a CABAC bin is decoded. The instance is inside
+    // the `EN_CABAC` generate block, whose name the path may or may not
+    // carry.
+    let bin = sim
+        .nets()
+        .into_iter()
+        .find(|(n, _)| n.ends_with("u_cab.d_exec"))
+        .map(|(_, h)| h)
+        .unwrap_or_else(|| panic!("no net u_cab.d_exec"));
     let mut rng = Lcg(seed);
 
     sim.set(in_valid, Logic::from_bool(false));

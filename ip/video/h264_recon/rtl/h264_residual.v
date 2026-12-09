@@ -94,7 +94,13 @@
 //   transform add their depth once a macroblock, not once a block: 441
 //   cycles for the worst macroblock of this file's test where it was
 //   435, and 449 for 443 with the 8x8 transform.
-module h264_residual (
+module h264_residual #(
+    // The 8x8 transform and scaling matrices, each 1 by default
+    // (h264_recon's header): at 0, no `h264_itrans8`, and no weight
+    // table, every weight being 16.
+    parameter integer EN_8X8     = 1,
+    parameter integer EN_SCALING = 1
+) (
     input  wire        clk,
     input  wire        rst_n,
 
@@ -163,8 +169,9 @@ module h264_residual (
     reg [47:0] w00;
     reg [7:0]  wq;                 // the weight read a cycle ago
     wire [7:0] rd_wa;
+    wire       scl_wr = (EN_SCALING != 0) && scl_we;
     always @(posedge clk) begin
-        if (scl_we) wtab[scl_wa] <= scl_wd;
+        if (scl_wr) wtab[scl_wa] <= scl_wd;
         wq <= wtab[rd_wa];
     end
     always @(posedge clk or negedge rst_n) begin
@@ -174,7 +181,7 @@ module h264_residual (
         end else if (scl_clr) begin
             scl_on <= 1'b0;
             w00    <= {6{8'd16}};
-        end else if (scl_we) begin
+        end else if (scl_wr) begin
             scl_on <= 1'b1;
             if (!scl_wa[7] && scl_wa[3:0] == 4'd0) w00[8 * scl_wa[6:4] +: 8] <= scl_wd;
         end
@@ -675,12 +682,22 @@ module h264_residual (
     wire [39:0] o8_data;
     wire        x8_busy;
 
-    h264_itrans8 xform8 (
-        .clk(clk), .rst_n(rst_n),
-        .in_valid(t_v8), .in_d(t_d), .in_tag(t_tag[3:2]),
-        .busy(x8_busy),
-        .out_valid(o8_valid), .out_idx(o8_idx), .out_tag(o8_tag), .out_data(o8_data)
-    );
+    generate
+        if (EN_8X8 != 0) begin : g_x8
+            h264_itrans8 xform8 (
+                .clk(clk), .rst_n(rst_n),
+                .in_valid(t_v8), .in_d(t_d), .in_tag(t_tag[3:2]),
+                .busy(x8_busy),
+                .out_valid(o8_valid), .out_idx(o8_idx), .out_tag(o8_tag), .out_data(o8_data)
+            );
+        end else begin : g_no_x8
+            assign x8_busy  = 1'b0;
+            assign o8_valid = 1'b0;
+            assign o8_idx   = 4'd0;
+            assign o8_tag   = 2'd0;
+            assign o8_data  = 40'd0;
+        end
+    endgenerate
 
     // Nothing of an 8x8 block is on its way to the residual buffer.
     wire x8_idle = !r_v && !r2_v && !r3_v && !r4_v && !t_v8 && !x8_busy;

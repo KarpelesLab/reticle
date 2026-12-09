@@ -40,7 +40,7 @@
 //   after `in_last` starts a new stream and ends the flush.
 //
 // `status` is `h264_dpb`'s, sticky, with `h264_mvpred`'s `col_miss` in
-// bit 7.
+// bit 7 and, in bit 5, a slice refused for a tool this build left out.
 module h264_dec #(
     // The widest picture, in macroblocks: 80 is 1280 samples.
     parameter integer MAX_W_MBS = 80,
@@ -57,7 +57,18 @@ module h264_dec #(
     // What the VUI's max_num_reorder_frames would say; 16 is "not known".
     parameter [4:0]   REORDER   = 5'd16,
     // Quiet cycles after the last byte before what waits is output.
-    parameter integer EOS_WAIT  = 4096
+    parameter integer EOS_WAIT  = 4096,
+    // The tools a build may leave out, each 1 (in) by default. A tool at
+    // 0 is not built in any stage, and a slice that needs it is refused:
+    // h264_parse sends `ERROR` 7 with the tools in its detail, and
+    // `status[5]` rises (with `status[0]`, as for any `ERROR`). All five
+    // at 0 is the Constrained Baseline build. README.md, "Builds
+    // without some tools".
+    parameter integer EN_CABAC   = 1,   // CABAC (entropy_coding_mode_flag 1)
+    parameter integer EN_B       = 1,   // B slices, direct prediction, implicit weights
+    parameter integer EN_8X8     = 1,   // the 8x8 transform and Intra_8x8
+    parameter integer EN_WP      = 1,   // explicit weighted prediction
+    parameter integer EN_SCALING = 1    // scaling matrices
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -98,7 +109,8 @@ module h264_dec #(
     wire [31:0] p_tok, s_tok, m_tok, d_tok, d_tok_pic;
     wire        p_valid, p_ready, s_valid, s_ready, m_valid, m_ready, d_valid, d_ready;
 
-    h264_parse #(.MAX_W_MBS(MAX_W_MBS)) parse (
+    h264_parse #(.MAX_W_MBS(MAX_W_MBS), .EN_CABAC(EN_CABAC), .EN_B(EN_B), .EN_8X8(EN_8X8),
+                 .EN_WP(EN_WP), .EN_SCALING(EN_SCALING)) parse (
         .clk(clk), .rst_n(rst_n),
         .in_byte(in_byte), .in_valid(in_valid), .in_last(in_last), .in_ready(in_ready),
         .tok(p_tok), .tok_valid(p_valid), .tok_ready(p_ready)
@@ -129,7 +141,7 @@ module h264_dec #(
         .out_tok(s_tok), .out_valid(s_valid), .out_ready(s_ready)
     );
 
-    h264_mvpred #(.MAX_WIDTH_MBS(MAX_W_MBS)) mvpred (
+    h264_mvpred #(.MAX_WIDTH_MBS(MAX_W_MBS), .EN_B(EN_B)) mvpred (
         .clk(clk), .rst_n(rst_n),
         .in_tok(s_tok), .in_valid(s_valid), .in_ready(s_ready),
         .out_tok(m_tok), .out_valid(m_valid), .out_ready(m_ready),
@@ -167,7 +179,7 @@ module h264_dec #(
     wire [12:0] iw_data;
     wire        r_ready, i_ready;
 
-    h264_dpb #(.NSLOT(NSLOT)) dpb (
+    h264_dpb #(.NSLOT(NSLOT), .EN_B(EN_B)) dpb (
         .clk(clk), .rst_n(rst_n),
         .in_tok(m_tok), .in_valid(m_valid), .in_ready(m_ready),
         .out_tok(d_tok), .out_tok_pic(d_tok_pic), .out_valid(d_valid), .out_ready(d_ready),
@@ -193,7 +205,8 @@ module h264_dec #(
     wire [31:0] pred_data;
     wire        pred_valid, pred_ready;
 
-    h264_recon #(.MAX_W_MBS(MAX_W_MBS), .TW(TW), .TH(TH)) recon (
+    h264_recon #(.MAX_W_MBS(MAX_W_MBS), .TW(TW), .TH(TH), .EN_8X8(EN_8X8),
+                 .EN_SCALING(EN_SCALING), .EN_B(EN_B), .EN_CABAC(EN_CABAC)) recon (
         .clk(clk), .rst_n(rst_n),
         .tok_valid(d_valid && i_ready), .tok_ready(r_ready), .tok(d_tok_pic),
         .pred_valid(pred_valid), .pred_ready(pred_ready), .pred_data(pred_data),
@@ -205,7 +218,7 @@ module h264_dec #(
         .rd_valid(rd_valid[0]), .rd_data(rd_data[15:0]), .rd_last(rd_last[0])
     );
 
-    h264_inter #(.TW(TW), .TH(TH)) inter (
+    h264_inter #(.TW(TW), .TH(TH), .EN_B(EN_B), .EN_WP(EN_WP)) inter (
         .clk(clk), .rst_n(rst_n),
         .tok(d_tok), .tok_valid(d_valid && r_ready), .tok_ready(i_ready),
         .map_frames(map_frames), .map1_frames(map1_frames),

@@ -61,7 +61,17 @@
 module h264_parse #(
     // The widest picture, in macroblocks: the line buffer's depth. 128
     // is 2048 luma samples, which covers 720p (80) and 1080p (120).
-    parameter MAX_W_MBS = 128
+    parameter MAX_W_MBS = 128,
+    // The tools a build may leave out, each 1 (in) by default. A tool at
+    // 0 has none of its logic here, and a slice that needs it is refused
+    // with `ERROR` 7 (E_FEATURE), its detail saying which: bit 0 CABAC,
+    // 1 B slices, 2 the 8x8 transform, 3 explicit weighted prediction, 4
+    // scaling matrices. README.md, "Builds without some tools".
+    parameter integer EN_CABAC   = 1,
+    parameter integer EN_B       = 1,
+    parameter integer EN_8X8     = 1,
+    parameter integer EN_WP      = 1,
+    parameter integer EN_SCALING = 1
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -185,7 +195,8 @@ module h264_parse #(
 
     // Error codes, docs/h264-decoder.md §1.8.
     localparam [7:0] E_SPS = 8'd1, E_PPS = 8'd2, E_MISSING = 8'd3,
-                     E_UNSUP = 8'd4, E_SYNTAX = 8'd5, E_SHORT = 8'd6;
+                     E_UNSUP = 8'd4, E_SYNTAX = 8'd5, E_SHORT = 8'd6,
+                     E_FEATURE = 8'd7;
 
     reg [7:0] st_q;
     reg [7:0] ret_q;
@@ -449,7 +460,7 @@ module h264_parse #(
     endfunction
     // The set being parsed: its 256 bytes, and whether it has any.
     wire [3:0]  scl_slot = scl_pps_q ? {1'b1, p_id[2:0]} : {2'b00, s_id[1:0]};
-    wire        scl_keep = (scl_i_q < 4'd8) &&
+    wire        scl_keep = (EN_SCALING != 0) && (scl_i_q < 4'd8) &&
                            (scl_pps_q ? (p_id[7:3] == 5'd0) : (s_id[4:2] == 3'd0));
     wire [6:0]  scl_size = (scl_i_q < 4'd6) ? 7'd16 : 7'd64;
     wire [7:0]  scl_next = sev[7:0] + scl_last_q;
@@ -508,7 +519,7 @@ module h264_parse #(
     end
 
     // The active set, latched at each slice.
-    reg        a_bad, a_scal;
+    reg        a_bad, a_scal_r;
     reg [7:0]  a_prof, a_lvl;
     reg [1:0]  a_cf;
     reg [2:0]  a_bdy, a_bdc;
@@ -525,14 +536,28 @@ module h264_parse #(
     reg [23:0] a_crop;
     reg        ap_bad;
     reg [4:0]  ap_sps;
-    reg        ap_cabac, ap_bfpoc, ap_fmo;
+    reg        ap_cabac_r, ap_bfpoc, ap_fmo;
     reg [4:0]  ap_l0, ap_l1;
-    reg        ap_wp;
-    reg [1:0]  ap_wb;
+    reg        ap_wp_r;
+    reg [1:0]  ap_wb_r;
     reg [5:0]  ap_qp;
     reg [4:0]  ap_cqp, ap_cqp2;
-    reg        ap_dfc, ap_cip, ap_rpc, ap_t8, ap_scal;
+    reg        ap_dfc, ap_cip, ap_rpc, ap_t8_r, ap_scal_r;
     reg [15:0] a_sclc, ap_sclc;
+    // What the active sets say of the five tools a build may leave out,
+    // as this build sees them: a tool left out reads as never used, so
+    // that everything behind it is constant and the flow drops it. A
+    // slice that does use one is refused at activation (E_FEATURE), so
+    // nothing reaches these with a value they would hide.
+    wire       ap_cabac = (EN_CABAC != 0) && ap_cabac_r;
+    wire       ap_t8    = (EN_8X8 != 0) && ap_t8_r;
+    wire       ap_wp    = (EN_WP != 0) && ap_wp_r;
+    // weighted_bipred_idc: 1 (explicit) is weighted prediction's, 2
+    // (implicit) B slices'.
+    wire [1:0] ap_wb    = (EN_B == 0) ? 2'd0 :
+                          (EN_WP != 0) ? ap_wb_r : {ap_wb_r[1], 1'b0};
+    wire       ap_scal  = (EN_SCALING != 0) && ap_scal_r;
+    wire       a_scal   = (EN_SCALING != 0) && a_scal_r;
 
     // The picture's matrices as tokens: the list and the entry being
     // sent, where the list before came from, and the PPS the picture's
@@ -591,10 +616,25 @@ module h264_parse #(
     reg [7:0]  fa_q, fb_q;
     reg [7:0]  err_code_q;
     reg [15:0] err_detail_q;
+    // A slice was refused for a tool this build left out (E_FEATURE):
+    // every NAL unit after it is dropped until reset, so that no picture
+    // is made from a stream this build cannot decode all of.
+    reg        refused_q;
 
     wire is_p = (stype_q == 3'd0);
-    wire is_b = (stype_q == 3'd1);
+    wire is_b = (EN_B != 0) && (stype_q == 3'd1);
     wire is_pb = is_p || is_b;       // a slice with inter macroblocks
+    // The tools left out of this build that the slice being activated
+    // needs, as `ERROR` 7's detail: {scaling matrices, explicit weighted
+    // prediction, 8x8 transform, B slice, CABAC}. Read in S_SH_ACT4, from
+    // the PPS latched a state before and the SPS as it is read.
+    wire [4:0] need = {
+        (EN_SCALING == 0) && (ap_scal_r || sps_rd_q[SPSW-2]),
+        (EN_WP == 0) && ((ap_wp_r && stype_q == 3'd0) || (ap_wb_r == 2'd1 && stype_q == 3'd1)),
+        (EN_8X8 == 0) && ap_t8_r,
+        (EN_B == 0) && (stype_q == 3'd1),
+        (EN_CABAC == 0) && ap_cabac_r
+    };
     reg [3:0]  l1_q;                 // num_ref_idx_l1_active_minus1
     reg        dsp_q;                // direct_spatial_mv_pred_flag
     reg        lst_q;                // the list a ref_idx, mvd, RPLM or weight is of
@@ -615,7 +655,8 @@ module h264_parse #(
     reg [1:0]  i16m_q;
     reg [5:0]  cbp_q;
     reg [1:0]  cpm_q;
-    reg        t8_q;
+    reg        t8_r;
+    wire       t8_q = (EN_8X8 != 0) && t8_r;
     // Four sub_mb_types, four bits each, the first lowest: Table 7-17's
     // 0..3 in a P macroblock, Table 7-18's 0..12 in a B one. `sub_q` is
     // the low two bits of each, which is all a P macroblock has.
@@ -1033,19 +1074,30 @@ module h264_parse #(
     wire        cab_mb_begin, cab_mb_end;
     wire [23:0] cab_val;
     wire [31:0] cab_tok;
-    h264_cabac #(.MAX_W_MBS(MAX_W_MBS)) u_cab (
-        .clk(clk), .rst_n(rst_n),
-        .byte_in(win[31:24]), .byte_ok(avail[6:3] != 4'd0),
-        .nomore(at_end && (avail == 7'd0)), .take(cab_take),
-        .req(cab_req), .op(cab_op), .abort(st_q == S_ERR),
-        .mb_begin(cab_mb_begin), .mb_end(cab_mb_end),
-        .is_p(is_p), .is_b(is_b), .slice_qp(sqp_q), .init_idc(cii_q),
-        .mbx(mbx_q), .avail_a(avail_a), .avail_b(avail_b),
-        .kind(kind_q), .part(part_q), .subp(subp_q), .comp(comp_q), .lst(lst_q), .sub4(sub4_q),
-        .t8(t8_q), .cbp(cbp_q), .cpm(cpm_q), .rcat(rq_cat), .rblk(rq_blk),
-        .ofree(ofree), .done(cab_done), .val(cab_val), .err(cab_err),
-        .short(cab_short), .tok_we(cab_tok_we), .tok(cab_tok)
-    );
+    generate
+        if (EN_CABAC != 0) begin : g_cabac
+            h264_cabac #(.MAX_W_MBS(MAX_W_MBS)) u_cab (
+                .clk(clk), .rst_n(rst_n),
+                .byte_in(win[31:24]), .byte_ok(avail[6:3] != 4'd0),
+                .nomore(at_end && (avail == 7'd0)), .take(cab_take),
+                .req(cab_req), .op(cab_op), .abort(st_q == S_ERR),
+                .mb_begin(cab_mb_begin), .mb_end(cab_mb_end),
+                .is_p(is_p), .is_b(is_b), .slice_qp(sqp_q), .init_idc(cii_q),
+                .mbx(mbx_q), .avail_a(avail_a), .avail_b(avail_b),
+                .kind(kind_q), .part(part_q), .subp(subp_q), .comp(comp_q), .lst(lst_q), .sub4(sub4_q),
+                .t8(t8_q), .cbp(cbp_q), .cpm(cpm_q), .rcat(rq_cat), .rblk(rq_blk),
+                .ofree(ofree), .done(cab_done), .val(cab_val), .err(cab_err),
+                .short(cab_short), .tok_we(cab_tok_we), .tok(cab_tok)
+            );
+        end else begin : g_no_cabac
+            // No CABAC: the elements are all read off the window.
+            assign cab_take = 1'b0;  assign cab_done = 1'b0;
+            assign cab_err = 1'b0;   assign cab_short = 1'b0;
+            assign cab_tok_we = 1'b0; assign cab_val = 24'd0;
+            assign cab_tok = 32'd0;
+            wire unused_cab = &{1'b0, cab_req, cab_op, cab_mb_begin, cab_mb_end};
+        end
+    endgenerate
 
     // ======================================================================
     // mb_type, Tables 7-11 and 7-13
@@ -1485,16 +1537,16 @@ module h264_parse #(
             pps_valid_q <= 256'd0;
             sps_ra_q <= 5'd0; pps_ra_q <= 8'd0;
             sps_we <= 1'b0; pps_we <= 1'b0;
-            a_bad <= 1'b0; a_scal <= 1'b0; a_prof <= 8'd0; a_lvl <= 8'd0;
+            a_bad <= 1'b0; a_scal_r <= 1'b0; a_prof <= 8'd0; a_lvl <= 8'd0;
             a_cf <= 2'd1; a_bdy <= 3'd0; a_bdc <= 3'd0; a_lmfn <= 5'd4;
             a_poct <= 2'd0; a_lmpoc <= 5'd4; a_dpoaz <= 1'b0; a_maxref <= 5'd0;
             a_ncyc <= 8'd0; a_onrp <= 24'sd0; a_ottb <= 24'sd0;
             a_gaps <= 1'b0; a_w <= 12'd1; a_h <= 12'd1; a_fmo <= 1'b1; a_d8 <= 1'b0;
             a_crop <= 24'd0;
-            ap_bad <= 1'b0; ap_sps <= 5'd0; ap_cabac <= 1'b0; ap_bfpoc <= 1'b0;
-            ap_fmo <= 1'b0; ap_l0 <= 5'd0; ap_l1 <= 5'd0; ap_wp <= 1'b0; ap_wb <= 2'd0;
+            ap_bad <= 1'b0; ap_sps <= 5'd0; ap_cabac_r <= 1'b0; ap_bfpoc <= 1'b0;
+            ap_fmo <= 1'b0; ap_l0 <= 5'd0; ap_l1 <= 5'd0; ap_wp_r <= 1'b0; ap_wb_r <= 2'd0;
             ap_qp <= 6'd26; ap_cqp <= 5'd0; ap_cqp2 <= 5'd0; ap_dfc <= 1'b0;
-            ap_cip <= 1'b0; ap_rpc <= 1'b0; ap_t8 <= 1'b0; ap_scal <= 1'b0;
+            ap_cip <= 1'b0; ap_rpc <= 1'b0; ap_t8_r <= 1'b0; ap_scal_r <= 1'b0;
             nri_q <= 2'd0; idr_q <= 1'b0; first_q <= 16'd0; stype_q <= 3'd0;
             pps_id_q <= 8'd0; fn_q <= 16'd0; npoc_q <= 2'd0; poc0_q <= 24'd0;
             l1_q <= 4'd0; dsp_q <= 1'b0; lst_q <= 1'b0;
@@ -1502,11 +1554,11 @@ module h264_parse #(
             pwt_i_q <= 5'd0; pwt_j_q <= 1'b0; pwt_w_q <= 8'd0;
             mmco_op_q <= 3'd0; mmco_x_q <= 16'd0;
             sqp_q <= 6'd26; dfi_q <= 2'd0; cii_q <= 2'd0; fa_q <= 8'd0; fb_q <= 8'd0;
-            err_code_q <= 8'd0; err_detail_q <= 16'd0;
+            err_code_q <= 8'd0; err_detail_q <= 16'd0; refused_q <= 1'b0;
             mbx_q <= 7'd0; mby_q <= 12'd0; addr_q <= 16'd0; rem_q <= 16'd0;
             cnt_q <= 8'd0; pic_done_q <= 1'b0; in_skip_q <= 1'b0; skip_q <= 16'd0;
             qp_q <= 6'd26; kind_q <= K_INXN; i16m_q <= 2'd0; cbp_q <= 6'd0;
-            cpm_q <= 2'd0; t8_q <= 1'b0; sub4_q <= 16'd0; use_q <= 8'h55; part_q <= 2'd0;
+            cpm_q <= 2'd0; t8_r <= 1'b0; sub4_q <= 16'd0; use_q <= 8'h55; part_q <= 2'd0;
             subp_q <= 2'd0; comp_q <= 1'b0; ip_q <= 5'd0; pcm_q <= 7'd0;
             res_q <= 5'd0;
             linter_q <= 1'b0;
@@ -1581,7 +1633,7 @@ module h264_parse #(
                 S_NAL: begin
                     nri_q <= uval[6:5];
                     idr_q <= (uval[4:0] == 5'd5);
-                    if (uval[7])
+                    if (uval[7] || refused_q)
                         st_q <= S_DROP;
                     else case (uval[4:0])
                         5'd7:       st_q <= S_SPS_PROF;
@@ -1904,8 +1956,8 @@ module h264_parse #(
                     st_q <= S_SH_ACT2;
                 S_SH_ACT2: begin
                     {ap_sclc,
-                     ap_bad, ap_sps, ap_cabac, ap_bfpoc, ap_fmo, ap_l0, ap_l1, ap_wp,
-                     ap_wb, ap_qp, ap_cqp, ap_dfc, ap_cip, ap_rpc, ap_t8, ap_scal, ap_cqp2} <= pps_rd_q;
+                     ap_bad, ap_sps, ap_cabac_r, ap_bfpoc, ap_fmo, ap_l0, ap_l1, ap_wp_r,
+                     ap_wb_r, ap_qp, ap_cqp, ap_dfc, ap_cip, ap_rpc, ap_t8_r, ap_scal_r, ap_cqp2} <= pps_rd_q;
                     sps_ra_q <= pps_rd_q[41:37];
                     if (!pps_valid_q[pps_id_q])
                         fail(E_MISSING, 16'd0);
@@ -1915,7 +1967,7 @@ module h264_parse #(
                 S_SH_ACT3:
                     st_q <= S_SH_ACT4;
                 S_SH_ACT4: begin
-                    {a_bad, a_scal, a_prof, a_lvl, a_cf, a_bdy, a_bdc, a_lmfn,
+                    {a_bad, a_scal_r, a_prof, a_lvl, a_cf, a_bdy, a_bdc, a_lmfn,
                      a_poct, a_lmpoc, a_dpoaz, a_ncyc, a_onrp, a_ottb,
                      a_maxref, a_gaps, a_w, a_h,
                      a_fmo, a_d8, a_crop, a_sclc} <= sps_rd_q;
@@ -1927,6 +1979,12 @@ module h264_parse #(
                         fail(E_PPS, 16'd0);
                     else if (ap_bad)
                         fail(E_PPS, 16'd0);
+                    // A tool this build left out: refused, and so is
+                    // everything after it.
+                    else if (need != 5'd0) begin
+                        fail(E_FEATURE, {11'd0, need});
+                        refused_q <= 1'b1;
+                    end
                     // Scaling lists in a set whose id has no room for
                     // them; and a slice that would change the matrices
                     // inside a picture, which are sent once a picture.
@@ -2285,7 +2343,7 @@ module h264_parse #(
                         in_skip_q <= 1'b1;
                         kind_q <= is_b ? K_BSKIP : K_PSKIP;
                         cbp_q  <= 6'd0;
-                        t8_q   <= 1'b0;
+                        t8_r   <= 1'b0;
                         clear_mb(5'd0);
                         st_q <= S_SK_TYPE;
                     end
@@ -2346,7 +2404,7 @@ module h264_parse #(
                     if (mby_q >= a_h) fail(E_SYNTAX, addr_q);
                     else begin
                         emit(8'h10, {5'd0, mbx_q, mby_q});
-                        t8_q  <= 1'b0;
+                        t8_r  <= 1'b0;
                         cpm_q <= 2'd0;
                         clear_mb(5'd0);
                         st_q <= S_MB_TYPE;
@@ -2415,7 +2473,7 @@ module h264_parse #(
                     part_q <= 2'd0;
                     st_q <= S_REF;
                 end
-                S_T8A: begin t8_q <= uval[0]; st_q <= S_IPRED; end
+                S_T8A: begin t8_r <= uval[0]; st_q <= S_IPRED; end
                 S_IPRED: begin
                     if (t8_q) begin
                         emit(8'h17, {18'd0, ip_q[1:0], mfinal});
@@ -2494,7 +2552,7 @@ module h264_parse #(
                     else
                         st_q <= S_CBPTOK;
                 end
-                S_T8B: begin t8_q <= uval[0]; st_q <= S_CBPTOK; end
+                S_T8B: begin t8_r <= uval[0]; st_q <= S_CBPTOK; end
                 S_CBPTOK: begin
                     emit(8'h19, {15'd0, t8_q, cpm_q, cbp_q});
                     st_q <= (cbp_q != 6'd0 || kind_q == K_I16) ? S_QPD : S_QPTOK;

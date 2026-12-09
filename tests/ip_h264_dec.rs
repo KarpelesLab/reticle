@@ -51,6 +51,8 @@ use reticle::sim::{NetHandle, SimOptions, Simulator};
 use reticle::source::SourceMap;
 use reticle::verilog::{Dialect, ElabOptions, NoIncludes, elaborate, parse_source};
 
+mod jobs;
+
 // ---------------------------------------------------------------------------
 // The design
 // ---------------------------------------------------------------------------
@@ -359,6 +361,10 @@ struct Drive {
     /// Print each frame's digest as it is displayed: a full-size run is
     /// an hour, and what it has done so far is worth seeing.
     progress: bool,
+    /// A run that goes quiet before every frame expected is out ends
+    /// there, with what it has, instead of failing: for a stream the
+    /// decoder refuses, after which nothing more comes.
+    quiet_ends: bool,
 }
 
 const STEADY: Drive = Drive {
@@ -367,6 +373,7 @@ const STEADY: Drive = Drive {
     seed: 1,
     layout: LANDSCAPE,
     progress: false,
+    quiet_ends: false,
 };
 
 /// The longest the decoder may show nothing at any of its ports before a
@@ -385,6 +392,8 @@ struct Decoded {
     cycles: u64,
     macroblocks: u64,
     read_words: u64,
+    /// The `ERROR` tokens `h264_parse` sent: {code, detail}, 24 bits.
+    errors: Vec<u32>,
 }
 
 /// The nets a run drives and reads.
@@ -528,6 +537,7 @@ fn decode(design: &Design, stream: &[u8], expect: usize, drive: Drive) -> Result
         cycles: 0,
         macroblocks: 0,
         read_words: 0,
+        errors: Vec::new(),
     };
     let mut dims = (0u32, 0u32);
     let mut crop = [0u32; 4];
@@ -644,6 +654,7 @@ fn decode(design: &Design, stream: &[u8], expect: usize, drive: Drive) -> Result
                 0x01 => dims = ((t >> 12) & 0xFFF, t & 0xFFF),
                 0x09 => crop = [(t >> 18) & 63, (t >> 12) & 63, (t >> 6) & 63, t & 63],
                 0x10 => out.macroblocks += 1,
+                0x7F => out.errors.push(t & 0xFF_FFFF),
                 _ => {}
             }
         }
@@ -681,6 +692,9 @@ fn decode(design: &Design, stream: &[u8], expect: usize, drive: Drive) -> Result
             }
         }
         if now - last_moved > QUIET && out.frames.len() < expect {
+            if drive.quiet_ends {
+                break;
+            }
             let status = get(&mut sim, p.status);
             return Err(format!(
                 "nothing has moved for {QUIET} cycles at cycle {now}: {fed} of {} bytes in, \
@@ -1009,6 +1023,7 @@ const STALLING: Drive = Drive {
     seed: 7,
     layout: LANDSCAPE,
     progress: false,
+    quiet_ends: false,
 };
 
 /// `craft_reorder` and `craft_mmco_poc0` with `REORDER` as given, driven
@@ -1818,4 +1833,415 @@ fn fault_first_prediction_kept_out_of_place() {
             "if (w_sc && w_l[0]) sc0[w_a[6:0]] <= w_d[15:8];",
         ),
     );
+}
+
+// ---------------------------------------------------------------------------
+// Builds without some tools
+// ---------------------------------------------------------------------------
+
+/// The Constrained Baseline build: every tool a build may leave out, left
+/// out (`ip/video/h264_dec/README.md`, "Builds without some tools").
+const BASELINE_BUILD: [(&str, &str); 5] = [
+    ("EN_CABAC", "0"),
+    ("EN_B", "0"),
+    ("EN_8X8", "0"),
+    ("EN_WP", "0"),
+    ("EN_SCALING", "0"),
+];
+
+/// `h264_parse`'s `ERROR` code for a slice that needs a tool the build
+/// left out, and the bit of its detail for each tool.
+const E_FEATURE: u32 = 7;
+const NEED_CABAC: u32 = 1;
+const NEED_B: u32 = 2;
+const NEED_8X8: u32 = 4;
+const NEED_WP: u32 = 8;
+const NEED_SCALING: u32 = 16;
+
+/// `status[5]`: a slice was refused for a tool the build left out.
+const STATUS_REFUSED: u64 = 0x20;
+
+/// Feeds `name` to a build that cannot decode all of it, and checks that
+/// it is refused and nothing is decoded wrongly: exactly one `ERROR`
+/// token, code `E_FEATURE` with `need` as its detail (the tools the
+/// first slice it cannot decode needs and the build lacks), `status[5]`
+/// and `status[0]` raised, fewer frames than ffmpeg shows, and every
+/// frame that is shown one of ffmpeg's, in ffmpeg's order. The parser
+/// drops everything after the refusal, so a second `ERROR` would mean it
+/// went on.
+fn check_refused(design: &Design, name: &str, need: u32) -> Result<Decoded, String> {
+    let want = reference(name);
+    let drive = Drive {
+        quiet_ends: true,
+        ..STEADY
+    };
+    let d = decode(design, &stream_bytes(name), want.len(), drive)
+        .map_err(|e| format!("{name}: {e}"))?;
+    let expected = (E_FEATURE << 16) | need;
+    if d.errors != [expected] {
+        return Err(format!(
+            "{name}: ERROR tokens {:x?}, where one, {expected:#08x}, was expected \
+             (status {:#04x}, {} of {} frames)",
+            d.errors,
+            d.status,
+            d.frames.len(),
+            want.len()
+        ));
+    }
+    if d.status & (STATUS_REFUSED | 1) != STATUS_REFUSED | 1 {
+        return Err(format!(
+            "{name}: status {:#04x}, without bits 5 and 0",
+            d.status
+        ));
+    }
+    if d.frames.len() >= want.len() {
+        return Err(format!(
+            "{name}: all {} frames shown from a stream that was refused",
+            d.frames.len()
+        ));
+    }
+    let mut at = 0;
+    for (k, f) in d.frames.iter().enumerate() {
+        match want[at..].iter().position(|w| w == f) {
+            Some(p) => at += p + 1,
+            None => {
+                return Err(format!(
+                    "{name}: frame {k} shown is none of ffmpeg's from its frame {at} on"
+                ));
+            }
+        }
+    }
+    Ok(d)
+}
+
+/// The Constrained Baseline build decodes the quick streams as the full
+/// build does: every frame against ffmpeg's, in output order, `status` 0.
+///
+/// Would catch: a tool's gating that takes away logic CAVLC I and P
+/// slices use — a `generate` block or a constant that removes more than
+/// its tool, such as list 0's motion along with list 1's, the 4x4
+/// transform along with the 8x8, or the flat weights along with the
+/// matrices. Would not catch what these five streams do not use; the
+/// ignored `baseline_build_decodes_every_baseline_stream` is the whole
+/// corpus's share.
+#[test]
+fn baseline_build_decodes_streams_end_to_end() {
+    let design = design(&[], &BASELINE_BUILD);
+    for name in QUICK {
+        match check_stream(&design, name, STEADY) {
+            Ok(d) => {
+                report(name, &d);
+                assert_eq!(d.status, 0, "{name}: status {:#04x}", d.status);
+                assert!(d.errors.is_empty(), "{name}: ERROR tokens {:x?}", d.errors);
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// Every stream of the corpus that needs none of the five tools — the
+/// 29 of `BASELINE`, `craft_poc1_reorder`, and in the portrait layout
+/// `tall_32x1280` and `wide_720x32` — on the Constrained Baseline build,
+/// every frame against ffmpeg's. Ignored because it is minutes of
+/// simulation, not because it fails.
+#[test]
+#[ignore = "minutes of simulation"]
+fn baseline_build_decodes_every_baseline_stream() {
+    let landscape = design(&[], &BASELINE_BUILD);
+    let mut params = BASELINE_BUILD.to_vec();
+    params.extend([("TW", "23"), ("TH", "40")]);
+    let portrait = design(&[], &params);
+    let tall = Drive {
+        layout: PORTRAIT,
+        ..STEADY
+    };
+    let mut runs: Vec<(&str, &Design, Drive)> = BASELINE
+        .iter()
+        .chain(["craft_poc1_reorder"].iter())
+        .map(|n| (*n, &landscape, STEADY))
+        .collect();
+    runs.push(("tall_32x1280", &portrait, tall));
+    runs.push(("wide_720x32", &portrait, tall));
+    let results = jobs::map(&runs, |(name, design, drive)| {
+        check_stream(design, name, *drive).and_then(|d| {
+            if d.status != 0 || !d.errors.is_empty() {
+                Err(format!(
+                    "{name}: status {:#04x}, ERROR tokens {:x?}",
+                    d.status, d.errors
+                ))
+            } else {
+                Ok(((*name).to_owned(), d))
+            }
+        })
+    });
+    let mut failed = Vec::new();
+    let mut frames = 0;
+    for r in results {
+        match r {
+            Ok((name, d)) => {
+                frames += d.frames.len();
+                report(&name, &d);
+            }
+            Err(e) => {
+                println!("{e}");
+                failed.push(e);
+            }
+        }
+    }
+    println!("{} streams, {frames} frames", runs.len() - failed.len());
+    assert!(
+        failed.is_empty(),
+        "{} streams differ:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
+/// The streams the Constrained Baseline build is given that it cannot
+/// decode, and the detail its refusal must carry: the tools the first
+/// slice it cannot decode needs. Between them, every one of the five.
+const BASELINE_REFUSED: [(&str, u32); 5] = [
+    ("cabac_i_qp1", NEED_CABAC),
+    ("craft_b_direct", NEED_B),
+    ("i8_48x32_modes", NEED_8X8),
+    // Its first P slice, behind a CAVLC I slice it decodes.
+    ("b_cavlc_64x48", NEED_WP),
+    ("craft_scl", NEED_CABAC | NEED_8X8 | NEED_SCALING),
+];
+
+/// The Constrained Baseline build refuses a slice that needs a tool it
+/// left out — CABAC, a B slice, the 8x8 transform, explicit weighted
+/// prediction, scaling matrices — with `ERROR` 7 naming the tools and
+/// `status[5]`, and decodes nothing after it; the pictures it did show
+/// before are ffmpeg's.
+///
+/// Would catch: a build that decodes such a slice instead of refusing it
+/// (`fault_baseline_build_parses_cabac_as_cavlc` and
+/// `fault_baseline_build_takes_a_b_slice_for_another` plant two), a
+/// refusal without `status[5]` (`fault_refusal_without_its_status_bit`),
+/// the wrong tool named, and a parser that goes on after refusing. Would
+/// not catch a tool used only in a slice after the first refused one —
+/// nothing is parsed after it — nor a slice a stream marks as needing
+/// nothing that in fact uses a tool, which the syntax does not allow.
+#[test]
+fn baseline_build_refuses_what_it_left_out() {
+    let design = design(&[], &BASELINE_BUILD);
+    for (name, need) in BASELINE_REFUSED {
+        match check_refused(&design, name, need) {
+            Ok(d) => println!(
+                "{name}: refused, ERROR {:06x}, status {:#04x}, {} of {} frames shown before",
+                d.errors[0],
+                d.status,
+                d.frames.len(),
+                reference(name).len()
+            ),
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// Each tool left out alone: the build refuses a stream that needs it,
+/// naming that tool and no other, and still decodes, every frame against
+/// ffmpeg's, a stream that needs only the tools it kept.
+///
+/// | build | refused, and its detail | decoded whole |
+/// |---|---|---|
+/// | `EN_CABAC` 0 | `cabac_i_qp1`: CABAC | `i8_48x32_modes` (CAVLC, 8x8) |
+/// | `EN_B` 0 | `craft_b_direct`: B, at its third slice | `weightp_64x48` (CABAC, weights) |
+/// | `EN_8X8` 0 | `i8_48x32_modes`: 8x8 | `craft_b_direct` (CAVLC B slices) |
+/// | `EN_WP` 0 | `weightp_64x48`: weights, at its first P slice | `high8_cabac_64x48` (CABAC, 8x8) |
+/// | `EN_SCALING` 0 | `craft_scl`: scaling | `high8_cabac_64x48` |
+///
+/// Would catch: one tool's parameter removing another's logic, or the
+/// parser naming the wrong tool. Would not catch a pair of tools that
+/// interfere only when both are left out; the Constrained Baseline build
+/// has its own two tests.
+#[test]
+fn one_tool_builds_refuse_only_what_they_lack() {
+    let cases: [(&str, &str, u32, &str); 5] = [
+        ("EN_CABAC", "cabac_i_qp1", NEED_CABAC, "i8_48x32_modes"),
+        ("EN_B", "craft_b_direct", NEED_B, "weightp_64x48"),
+        ("EN_8X8", "i8_48x32_modes", NEED_8X8, "craft_b_direct"),
+        ("EN_WP", "weightp_64x48", NEED_WP, "high8_cabac_64x48"),
+        ("EN_SCALING", "craft_scl", NEED_SCALING, "high8_cabac_64x48"),
+    ];
+    let results = jobs::map(&cases, |(param, refused, need, decoded)| {
+        let design = design(&[], &[(*param, "0")]);
+        let r = check_refused(&design, refused, *need).map(|d| d.frames.len());
+        let k = check_stream(&design, decoded, STEADY).and_then(|d| {
+            if d.status == 0 {
+                Ok(d.frames.len())
+            } else {
+                Err(format!("{decoded}: status {:#04x}", d.status))
+            }
+        });
+        (format!("{param} 0"), r, k)
+    });
+    let mut failed = Vec::new();
+    for (build, r, k) in results {
+        match (r, k) {
+            (Ok(shown), Ok(frames)) => println!(
+                "{build}: refused with {shown} frames shown before; decoded {frames} frames"
+            ),
+            (r, k) => failed.push(format!("{build}: {r:?} / {k:?}")),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A refusal check that a build passes when it is planted with `patch`.
+fn refusal_fault(what: &str, name: &str, need: u32, patch: Patch<'_>) {
+    let design = design(&[patch], &BASELINE_BUILD);
+    match check_refused(&design, name, need) {
+        Ok(_) => panic!("the refusal check passes with {what}"),
+        Err(e) => println!("with {what}: {e}"),
+    }
+}
+
+/// The parser's check for CABAC taken out: the Constrained Baseline
+/// build, whose CABAC decoder is not there, reads a CABAC slice's data
+/// as CAVLC — decoding instead of refusing.
+#[test]
+fn fault_baseline_build_parses_cabac_as_cavlc() {
+    refusal_fault(
+        "no check for CABAC",
+        "cabac_i_qp1",
+        NEED_CABAC,
+        ("h264_parse.v", "(EN_CABAC == 0) && ap_cabac_r", "1'b0"),
+    );
+}
+
+/// The parser's check for B slices taken out: a B slice, to a build that
+/// has none, is neither P nor B, and its macroblocks are read as an I
+/// slice's.
+#[test]
+fn fault_baseline_build_takes_a_b_slice_for_another() {
+    refusal_fault(
+        "no check for B slices",
+        "craft_b_direct",
+        NEED_B,
+        ("h264_parse.v", "(EN_B == 0) && (stype_q == 3'd1),", "1'b0,"),
+    );
+}
+
+/// `h264_dpb` not raising `status[5]`: the slice is still refused, and
+/// nothing a system reads says why.
+#[test]
+fn fault_refusal_without_its_status_bit() {
+    refusal_fault(
+        "no status bit",
+        "cabac_i_qp1",
+        NEED_CABAC,
+        (
+            "h264_dpb.v",
+            "if (data[23:16] == 8'd7) status[5] <= 1'b1;",
+            "if (1'b0) status[5] <= 1'b1;",
+        ),
+    );
+}
+
+/// The encoding recipe of `ip/video/h264_dec/README.md`, "Encoding for the
+/// Constrained Baseline build": libx264's options, as ffmpeg takes them,
+/// for `REF` references, which the build's `NSLOT` must be at least two
+/// more than.
+fn recipe_args(refs: u32) -> Vec<String> {
+    [
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "baseline",
+        "-level",
+        "3.1",
+        "-pix_fmt",
+        "yuv420p",
+        "-threads",
+        "1",
+        "-x264-params",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .chain([format!(
+        "cabac=0:bframes=0:8x8dct=0:weightp=0:cqm=flat:ref={refs}:keyint=8:slices=2"
+    )])
+    .collect()
+}
+
+/// A stream made with the recipe at test time — a rotating test pattern,
+/// 80x48, twelve pictures, three references, two slices a picture, an
+/// IDR picture every eight — decoded by the Constrained Baseline build
+/// with `NSLOT` 5, every frame against ffmpeg's decode of the same
+/// bytes, `status` 0 and no `ERROR`. Skipped, saying so, when there is no
+/// ffmpeg or it has no libx264.
+///
+/// Would catch: an option the recipe leaves to libx264's defaults that
+/// makes it use a tool the build refuses (the refusal shows as an
+/// `ERROR` and missing frames), a reference count the slots cannot hold
+/// (`status[3]`, or a stall), and anything the build gets wrong in what
+/// the stream uses. Would not catch a libx264 that behaves differently
+/// at another size, rate or content: the stream is small, and the
+/// recipe's claim for 720x1280 rests on the options, which are the same,
+/// and on the tests of the corpus at full width and height. ffmpeg's
+/// decoder is the reference here as everywhere in this file, and its
+/// output is recomputed each run, not recorded.
+#[test]
+fn baseline_build_decodes_the_recipe() {
+    use std::process::Command;
+    let have = Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("libx264"));
+    if !have {
+        println!("skipping: no ffmpeg with libx264");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("reticle-h264-recipe-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("a scratch directory");
+    let stream = dir.join("recipe.264");
+    let (w, h, frames) = (80usize, 48usize, 12usize);
+    let made = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg(format!(
+            "testsrc2=size={w}x{h}:rate=25,rotate=a=t*2:c=black"
+        ))
+        .args(["-frames:v", &frames.to_string()])
+        .args(recipe_args(3))
+        .args(["-f", "h264"])
+        .arg(&stream)
+        .status()
+        .expect("ffmpeg runs");
+    assert!(made.success(), "ffmpeg could not encode with the recipe");
+    let raw = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&stream)
+        .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+        .output()
+        .expect("ffmpeg runs");
+    assert!(raw.status.success(), "ffmpeg could not decode the stream");
+    let size = w * h * 3 / 2;
+    assert_eq!(raw.stdout.len(), size * frames, "ffmpeg's frames");
+    let want: Vec<String> = raw.stdout.chunks(size).map(md5).collect();
+    let bytes = fs::read(&stream).expect("the stream");
+    let _ = fs::remove_dir_all(&dir);
+
+    let mut params = BASELINE_BUILD.to_vec();
+    params.push(("NSLOT", "5"));
+    let design = design(&[], &params);
+    match check_bytes(&design, "recipe", &bytes, &want, STEADY) {
+        Ok(d) => {
+            report("recipe", &d);
+            assert_eq!(d.status, 0, "status {:#04x}", d.status);
+            assert!(d.errors.is_empty(), "ERROR tokens {:x?}", d.errors);
+        }
+        Err(e) => panic!("{e}"),
+    }
 }

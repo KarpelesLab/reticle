@@ -142,7 +142,16 @@ module h264_inter #(
     parameter integer TH    = 23,
     // 0: every lookup misses, so each window is fetched whole, word for
     // word: the same port traffic as no cache at all, for measuring.
-    parameter integer CACHE = 1
+    parameter integer CACHE = 1,
+    // B slices and explicit weighted prediction, each 1 by default. At
+    // EN_B 0 there is no list 1: no second vector bank, no two-list
+    // task, no scratch buffer and no implicit weights (`map1_frames` and
+    // `iw_data` are not read). At EN_WP 0 no `PWT` is kept and no
+    // explicit weight applied. With both 0 every prediction is the
+    // filtered sample as it is. h264_parse, built the same way, refuses
+    // the slices that would need what is left out.
+    parameter integer EN_B  = 1,
+    parameter integer EN_WP = 1
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -214,6 +223,8 @@ module h264_inter #(
     assign map_ready = (c_state == C_MAP);
     wire        c_take = tok_valid && tok_ready;
     wire [7:0]  c_tag  = tok[31:24];
+    // The list a token is of: always 0 without B slices.
+    wire        t_l1   = (EN_B != 0) && tok[23];
 
     reg  [6:0]  pic_w;              // PicWidthInMbs
     reg  [6:0]  pic_h;              // FrameHeightInMbs
@@ -229,7 +240,7 @@ module h264_inter #(
         end
     end
     // refIdx -> frame, a shift rather than an array of wires.
-    wire [16*FB-1:0] rmap_sh = (tok[23] ? rmapf1 : rmapf) >> (FB * tok[16:13]);
+    wire [16*FB-1:0] rmap_sh = (t_l1 ? rmapf1 : rmapf) >> (FB * tok[16:13]);
     reg  [6:0]  c_mbx, c_mby;
     reg         c_inter;
     reg         c_flush_pend;       // the next job starts a picture
@@ -239,9 +250,11 @@ module h264_inter #(
     // Explicit weights of the slice (8.4.2.3.2): {weight, offset} by
     // {refIdxLX, component} for each list, whether each was sent, and
     // the two logWDs.
-    reg         c_ex;               // the slice has explicit weights: P or SP with
+    reg         c_ex_r;             // the slice has explicit weights: P or SP with
                                     // weighted_pred_flag, B with weighted_bipred_idc 1
-    reg         c_imp;              // a B slice with weighted_bipred_idc 2
+    reg         c_imp_r;            // a B slice with weighted_bipred_idc 2
+    wire        c_ex  = (EN_WP != 0) && c_ex_r;
+    wire        c_imp = (EN_B != 0) && c_imp_r;
     reg         c_ex_n, c_imp_n;    // ...of the slice whose header waits
     wire        c_wp = c_ex || c_imp;   // a block's refIdx is part of what it is
     reg  [15:0] wtab0 [0:63];
@@ -249,16 +262,17 @@ module h264_inter #(
     reg  [31:0] wf_y, wf_cb, wf_cr; // the entry was sent, by {list, refIdx}
     reg  [2:0]  wd_y, wd_c;         // luma and chroma log2_weight_denom
     wire        pipe_idle;          // nothing between the banks and the weights
-    wire        hdr_ex  = (tok[13] && (tok[23:20] == 4'd0 || tok[23:20] == 4'd3)) ||
-                          (tok[23:20] == 4'd1 && tok[12:11] == 2'd1);
-    wire        hdr_imp = (tok[23:20] == 4'd1 && tok[12:11] == 2'd2);
+    wire        hdr_ex  = (EN_WP != 0) &&
+                          ((tok[13] && (tok[23:20] == 4'd0 || tok[23:20] == 4'd3)) ||
+                           (EN_B != 0 && tok[23:20] == 4'd1 && tok[12:11] == 2'd1));
+    wire        hdr_imp = (EN_B != 0) && (tok[23:20] == 4'd1 && tok[12:11] == 2'd2);
     // A weight for refIdx 0..15, in a slice with explicit weights. Frames
     // have no index above 15, and one that came would not be let onto
     // the entry of the index sixteen below it.
     wire        pwt_take = c_take && c_tag == T_PWT && !tok[22] && c_ex;
     always @(posedge clk) begin
-        if (pwt_take && !tok[23]) wtab0[{tok[21:18], tok[17:16]}] <= tok[15:0];
-        if (pwt_take &&  tok[23]) wtab1[{tok[21:18], tok[17:16]}] <= tok[15:0];
+        if (pwt_take && !t_l1) wtab0[{tok[21:18], tok[17:16]}] <= tok[15:0];
+        if (pwt_take &&  t_l1) wtab1[{tok[21:18], tok[17:16]}] <= tok[15:0];
     end
 
     // Two banks of sixteen vectors for each list, by raster block, and
@@ -296,7 +310,7 @@ module h264_inter #(
     reg           s_q01, s_q02, s_q13, s_q23;
     wire [3:0]    m_blk = tok[22:19];
     wire [VW-1:0] m_cur = {c_wp ? tok[16:13] : 4'd0, rmap_sh[FB-1:0], tok[12:0], c_mvx};
-    wire          m_sw    = (tok[23] != c_list);
+    wire          m_sw    = (t_l1 != c_list);
     wire          m_fresh = m_sw || (m_blk[3:2] != c_q);
     wire [2:0]    m_qu    = m_fresh ? 3'd0 : qu;
     wire [2:0]    m_fu    = m_sw ? 3'd0 : fu;
@@ -374,8 +388,8 @@ module h264_inter #(
             c_flush_pend <= 1'b1;
             c_bank       <= 1'b0;
             c_mvx        <= 16'd0;
-            c_ex         <= 1'b0;
-            c_imp        <= 1'b0;
+            c_ex_r       <= 1'b0;
+            c_imp_r      <= 1'b0;
             c_ex_n       <= 1'b0;
             c_imp_n      <= 1'b0;
             wf_y         <= 32'd0;
@@ -429,9 +443,9 @@ module h264_inter #(
                     end
                     T_PWT: if (pwt_take) begin
                         case (tok[17:16])
-                            2'd0:    wf_y[{tok[23], tok[21:18]}]  <= 1'b1;
-                            2'd1:    wf_cb[{tok[23], tok[21:18]}] <= 1'b1;
-                            2'd2:    wf_cr[{tok[23], tok[21:18]}] <= 1'b1;
+                            2'd0:    wf_y[{t_l1, tok[21:18]}]  <= 1'b1;
+                            2'd1:    wf_cb[{t_l1, tok[21:18]}] <= 1'b1;
+                            2'd2:    wf_cr[{t_l1, tok[21:18]}] <= 1'b1;
                             default: ;
                         endcase
                     end
@@ -465,10 +479,10 @@ module h264_inter #(
                         end else begin
                             c_inter <= 1'b1;
                             mvb_we  <= 1'b1;
-                            mvb_wl  <= tok[23];
+                            mvb_wl  <= t_l1;
                             mvb_wa  <= {c_bank, m_blk[3], m_blk[1], m_blk[2], m_blk[0]};
                             mvb_wd  <= m_cur;
-                            case ({tok[23], c_bank})
+                            case ({t_l1, c_bank})
                                 2'b00:   mvu00[{m_blk[3], m_blk[1], m_blk[2], m_blk[0]}] <= 1'b1;
                                 2'b01:   mvu01[{m_blk[3], m_blk[1], m_blk[2], m_blk[0]}] <= 1'b1;
                                 2'b10:   mvu10[{m_blk[3], m_blk[1], m_blk[2], m_blk[0]}] <= 1'b1;
@@ -482,7 +496,7 @@ module h264_inter #(
                                 s_q01 <= s_q01 && e_q01; s_q02 <= s_q02 && e_q02;
                                 s_q13 <= s_q13 && e_q13; s_q23 <= s_q23 && e_q23;
                             end
-                            c_list <= tok[23];
+                            c_list <= t_l1;
                             e_t <= n_t; e_u <= n_u; e_l <= n_l; e_r <= n_r;
                             e_q01 <= n_q01; e_q02 <= n_q02; e_q13 <= n_q13; e_q23 <= n_q23;
                             c_q <= m_blk[3:2];
@@ -518,8 +532,8 @@ module h264_inter #(
             // The bank the next macroblock's vectors go into must be free.
             C_WAIT: if (!busy[c_bank] || (g_release && g_rbank == c_bank)) c_state <= C_RUN;
             C_DRAIN: if (busy == 2'b00 && pipe_idle) begin
-                c_ex    <= c_ex_n;
-                c_imp   <= c_imp_n;
+                c_ex_r  <= c_ex_n;
+                c_imp_r <= c_imp_n;
                 wf_y    <= 32'd0;
                 wf_cb   <= 32'd0;
                 wf_cr   <= 32'd0;
@@ -595,7 +609,7 @@ module h264_inter #(
     wire [VW-1:0] g_mv0 = mvb0[{g_bank, p_by, p_bx}];
     wire [VW-1:0] g_mv1 = mvb1[{g_bank, p_by, p_bx}];
     wire [15:0]   g_um0 = g_bank ? mvu01 : mvu00;
-    wire [15:0]   g_um1 = g_bank ? mvu11 : mvu10;
+    wire [15:0]   g_um1 = (EN_B == 0) ? 16'd0 : g_bank ? mvu11 : mvu10;
     wire          g_u0  = g_um0[{p_by, p_bx}];
     wire          g_u1  = g_um1[{p_by, p_bx}];
     wire          g_two = g_u0 && g_u1;
@@ -1500,11 +1514,11 @@ module h264_inter #(
     // offset and Clip1.
     wire [3:0]  c5_ra   = c5[F_WI + 2 +: 4];
     wire [1:0]  c5_pl   = c5[F_WI +: 2];
-    wire [3:0]  c5_rb   = c5[F_RB +: 4];
-    wire        c5_list = c5[F_LIST];
-    wire [1:0]  c5_pass = c5[F_PASS +: 2];
-    wire [15:0] c5_e0   = wtab0[{c5_ra, c5_pl}];
-    wire [15:0] c5_e1   = wtab1[{c5_rb, c5_pl}];
+    wire [3:0]  c5_rb   = (EN_B != 0) ? c5[F_RB +: 4] : 4'd0;
+    wire        c5_list = (EN_B != 0) && c5[F_LIST];
+    wire [1:0]  c5_pass = (EN_B != 0) ? c5[F_PASS +: 2] : 2'd0;
+    wire [15:0] c5_e0   = (EN_WP != 0) ? wtab0[{c5_ra, c5_pl}] : 16'd0;
+    wire [15:0] c5_e1   = (EN_WP != 0 && EN_B != 0) ? wtab1[{c5_rb, c5_pl}] : 16'd0;
     wire [31:0] c5_wfs  = (c5_pl == 2'd0) ? wf_y : (c5_pl == 2'd1) ? wf_cb : wf_cr;
     wire        c5_f0   = c5_wfs[{1'b0, c5_ra}];
     wire        c5_f1   = c5_wfs[{1'b1, c5_rb}];
@@ -1609,7 +1623,7 @@ module h264_inter #(
         if (!rst_n) begin
             c7 <= {DW{1'b0}}; c8 <= {DW{1'b0}}; c9 <= {DW{1'b0}}; c10 <= {DW{1'b0}};
         end else begin
-            c7  <= {c6[F_PASS +: 2] == 2'd1, c6[F_V] && c6[F_EMIT], c6[F_BANK], c6[F_WORD +: 7],
+            c7  <= {EN_B != 0 && c6[F_PASS +: 2] == 2'd1, c6[F_V] && c6[F_EMIT], c6[F_BANK], c6[F_WORD +: 7],
                     c6[F_LANES +: 4], c6[F_SHIFT +: 2], c6[F_V] && c6[F_LAST]};
             c8  <= c7;
             c9  <= c8;

@@ -41,7 +41,17 @@ module h264_recon #(
     // `frame_addr`'s luma tiles across and down, which every client of
     // the frame layout must agree on: 40 x 23 is 1280 x 720.
     parameter integer TW = 40,
-    parameter integer TH = 23
+    parameter integer TH = 23,
+    // The tools a build may leave out, each 1 by default: the 8x8
+    // transform with Intra_8x8, scaling matrices, B slices (list 1's
+    // vectors in the boundary strengths), and CABAC (its whole-8x8
+    // coefficient blocks). At 0 a tool's tokens are taken and ignored
+    // and its logic is not built; h264_parse, built the same way,
+    // refuses the slices that would send them.
+    parameter integer EN_8X8     = 1,
+    parameter integer EN_SCALING = 1,
+    parameter integer EN_B       = 1,
+    parameter integer EN_CABAC   = 1
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -100,7 +110,8 @@ module h264_recon #(
     wire [53:0] d_qps;
     wire [4:0]  d_off_a, d_off_b;
 
-    h264_tokin #(.MAX_W_MBS(MAX_W_MBS)) tokin (
+    h264_tokin #(.MAX_W_MBS(MAX_W_MBS), .EN_8X8(EN_8X8), .EN_SCALING(EN_SCALING),
+                 .EN_B(EN_B), .EN_CABAC(EN_CABAC)) tokin (
         .clk(clk), .rst_n(rst_n),
         .tok_valid(tok_valid), .tok_ready(tok_ready), .tok(tok),
         .frame_idx(frame_idx),
@@ -162,13 +173,13 @@ module h264_recon #(
     wire [2:0]  b1_ahead_b2 = b1_cnt - b2_cnt;
     wire        b1_go = !b1_run && !b1_hold && (a_cnt != b1_cnt) && (b1_ahead_b2 <= 3'd1);
 
-    h264_residual residual (
+    h264_residual #(.EN_8X8(EN_8X8), .EN_SCALING(EN_SCALING)) residual (
         .clk(clk), .rst_n(rst_n),
         .cw_en(cw_en), .cw_addr(cw_addr), .cw_data(cw_data),
         .mw_en(mw_en), .mw_addr(mw_addr), .mw_mask(mw_mask),
         .clr_en(clr_en), .clr_half(clr_half),
         .scl_clr(scl_clr), .scl_we(scl_we), .scl_wa(scl_wa), .scl_wd(scl_wd),
-        .go(b1_go), .half(b1_cnt[0]), .kind(r1[20:18]), .t8(r1[21]),
+        .go(b1_go), .half(b1_cnt[0]), .kind(r1[20:18]), .t8(EN_8X8 != 0 && r1[21]),
         .qp_y(r1[17:12]), .qp_cb(r1[11:6]), .qp_cr(r1[5:0]),
         .busy(b1_busy), .done(b1_done),
         .rr_addr(rr_addr), .rr_data(rr_data), .zf0(zf0), .zf1(zf1)
@@ -189,8 +200,8 @@ module h264_recon #(
         .clk(clk), .rst_n(rst_n),
         .go(b2_go), .busy(b2_busy), .done(b2_done),
         .mb_x(r2[81:75]), .kind(r2[74:72]), .i16_mode(r2[71:70]), .c_mode(r2[69:68]),
-        .i4_modes(r2[67:4]), .t8(r2[82]),
-        .avail_a(r2[0]), .avail_b(r2[1]), .avail_c(r2[2]), .avail_d(r2[3]),
+        .i4_modes(r2[67:4]), .t8(EN_8X8 != 0 && r2[82]),
+        .avail_a(r2[0]), .avail_b(r2[1]), .avail_c(r2[2]), .avail_d(EN_8X8 != 0 && r2[3]),
         .half(b2_cnt[0]),
         .rr_addr(rr_addr), .rr_data(rr_data), .zf(b2_cnt[0] ? zf1 : zf0),
         .pred_valid(pred_valid), .pred_ready(pred_ready), .pred_data(pred_data),
@@ -217,7 +228,7 @@ module h264_recon #(
         .mb_x(r3[183:177]), .mb_y(r3[176:170]),
         .last_col(r3[169]), .last_row(r3[168]), .frame(r3[167:164]),
         .filt_left(r3[161]), .filt_top(r3[162]), .filt_inner(r3[163]),
-        .t8x8(r3[160]), .bs(r3[159:64]),
+        .t8x8(EN_8X8 != 0 && r3[160]), .bs(r3[159:64]),
         .qp_y(r3[15:10]), .qp_y_left(r3[21:16]), .qp_y_top(r3[27:22]),
         .qp_cb(r3[33:28]), .qp_cb_left(r3[39:34]), .qp_cb_top(r3[45:40]),
         .qp_cr(r3[51:46]), .qp_cr_left(r3[57:52]), .qp_cr_top(r3[63:58]),

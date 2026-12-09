@@ -89,7 +89,14 @@
 // pictures at most one can, with one picture named twice either may,
 // and "no vector" equal to "no vector" covers a block with one.
 module h264_tokin #(
-    parameter integer MAX_W_MBS = 80
+    parameter integer MAX_W_MBS = 80,
+    // The tools a build may leave out (h264_recon's header): each 1 by
+    // default, and at 0 the tokens that only that tool has are taken and
+    // ignored, so that what they would feed is constant.
+    parameter integer EN_8X8     = 1,
+    parameter integer EN_SCALING = 1,
+    parameter integer EN_B       = 1,
+    parameter integer EN_CABAC   = 1
 ) (
     input  wire         clk,
     input  wire         rst_n,
@@ -230,7 +237,7 @@ module h264_tokin #(
     wire [32:0] mv_wd = {data[17:13], data[12], data[12:0], mvx_h};
     always @(posedge clk) begin
         if (mv_we && !data[23]) m0[data[22:19]] <= mv_wd;
-        if (mv_we &&  data[23]) m1[data[22:19]] <= mv_wd;
+        if (mv_we &&  data[23] && EN_B != 0) m1[data[22:19]] <= mv_wd;
     end
 
     // The block whose levels are arriving.
@@ -387,9 +394,12 @@ module h264_tokin #(
     // the macroblock (written into all four) and {ref, mvy, mvx} of its
     // list 1 and then of its list 0, of its
     // block (k, 3).
-    reg [75:0] tmv   [0:4*MAX_W_MBS-1];
+    // Without B slices the entry has no list 1, and reads back as none.
+    localparam integer TMW = (EN_B != 0) ? 76 : 43;
+    reg [TMW-1:0] tmv [0:4*MAX_W_MBS-1];
     reg [9:0]  t_info_q;
-    reg [75:0] tmv_q;
+    reg [TMW-1:0] tmv_rd;
+    wire [75:0] tmv_q;
     reg [8:0]  tmv_ra;
     reg        tmv_we;
     reg [8:0]  tmv_wa;
@@ -403,13 +413,21 @@ module h264_tokin #(
 
     integer n;
     initial begin
-        for (n = 0; n < 4 * MAX_W_MBS; n = n + 1) tmv[n] = 76'd0;
+        for (n = 0; n < 4 * MAX_W_MBS; n = n + 1) tmv[n] = {TMW{1'b0}};
     end
 
     always @(posedge clk) begin
-        if (tmv_we) tmv[tmv_wa] <= tmv_wd;
-        tmv_q <= tmv[tmv_ra];
+        if (tmv_we) tmv[tmv_wa] <= (EN_B != 0) ? tmv_wd[TMW-1:0]
+                                               : {tmv_wd[75:66], tmv_wd[32:0]};
+        tmv_rd <= tmv[tmv_ra];
     end
+    generate
+        if (EN_B != 0) begin : g_tmv_b
+            assign tmv_q = tmv_rd;
+        end else begin : g_tmv_p
+            assign tmv_q = {tmv_rd[42:33], NOVEC, tmv_rd[32:0]};
+        end
+    endgenerate
 
     // -----------------------------------------------------------------
     // Table 8-15
@@ -480,7 +498,9 @@ module h264_tokin #(
 
     // A COEF_BLK: is it (a part of) an 8x8 block, and of the one open?
     wire [3:0] cb_cat  = data[23:20];
-    wire       cb_c7   = (cb_cat == 4'd7);
+    // Category 7, a whole 8x8 block, is CABAC's alone (CAVLC sends an
+    // 8x8 block as four interleaved 4x4 ones).
+    wire       cb_c7   = (EN_8X8 != 0) && (EN_CABAC != 0) && (cb_cat == 4'd7);
     wire       cb_8    = cb_c7 || (t8x8 && cb_cat == 4'd2);
     wire [1:0] cb_b8   = cb_c7 ? data[17:16] : data[19:18];
     wire       cb_same = blk_open && blk8 && !blk_c7 && cb_8 && !cb_c7 && (cb_b8 == blk[3:2]);
@@ -522,11 +542,12 @@ module h264_tokin #(
     wire [32:0] p_m0 = s_mb ? (sv ? {l_ref[sk], l_mvy[sk], l_mvx[sk]}
                                   : {t_ref[sk], t_mvy[sk], t_mvx[sk]})
                             : a_m0;
-    wire [32:0] p_m1 = s_mb ? (sv ? {l_ref1[sk], l_mvy1[sk], l_mvx1[sk]}
+    wire [32:0] p_m1 = (EN_B == 0) ? NOVEC :
+                       s_mb ? (sv ? {l_ref1[sk], l_mvy1[sk], l_mvx1[sk]}
                                   : {t_ref1[sk], t_mvy1[sk], t_mvx1[sk]})
                             : a_m1;
     wire [32:0] q_m0 = b_m0;
-    wire [32:0] q_m1 = b_m1;
+    wire [32:0] q_m1 = (EN_B == 0) ? NOVEC : b_m1;
     // A difference of -3 to 3: 0 to 3 has every bit above the low two
     // clear, -3 to -1 has them all set and the low two not both clear.
     // Read off the difference, with no absolute value in between.
@@ -586,7 +607,8 @@ module h264_tokin #(
     wire av_a = a_in && !(ci && !l_intra);
     wire av_b = b_in && !(ci && !row_intra[mb_x]);
     wire av_c = c_in && !(ci && !row_intra[mb_x + 7'd1]);
-    wire av_d = d_in && !(ci && !ul_intra);
+    // D is only Intra_8x8's.
+    wire av_d = (EN_8X8 != 0) && d_in && !(ci && !ul_intra);
 
     wire [5:0] qp_dbf = (kind == K_PCM) ? 6'd0 : qp;
     wire [5:0] top_qp = t_info_q[9:4];
@@ -664,7 +686,7 @@ module h264_tokin #(
                         T_SPS_DIMS: begin
                             w_mbs <= data[18:12];
                             h_mbs <= data[6:0];
-                            st    <= S_SYNC;
+                            st    <= (EN_SCALING != 0) ? S_SYNC : S_TOK;
                         end
                         T_SCL: begin
                             scl_we <= 1'b1;
@@ -702,7 +724,7 @@ module h264_tokin #(
                             i16_mode <= data[14:13];
                         end
                         T_I4_MODE: i4_modes[4 * data[7:4] +: 4] <= data[3:0];
-                        T_I8_MODE: begin
+                        T_I8_MODE: if (EN_8X8 != 0) begin
                             for (i = 0; i < 4; i = i + 1)
                                 if (data[5:4] == i) i4_modes[16 * i +: 4] <= data[3:0];
                         end
@@ -710,11 +732,11 @@ module h264_tokin #(
                         // which follows it (`h264_mvpred`).
                         T_MV: begin
                             if (!data[18])     mvx_h <= data[13:0];
-                            else if (data[23]) has1[data[22:19]] <= 1'b1;
+                            else if (data[23]) has1[data[22:19]] <= (EN_B != 0);
                             else               has0[data[22:19]] <= 1'b1;
                         end
                         T_MB_CBP: begin
-                            t8x8   <= data[8];
+                            t8x8   <= (EN_8X8 != 0) && data[8];
                             c_mode <= data[7:6];
                         end
                         T_MB_QP: qp <= data[5:0];

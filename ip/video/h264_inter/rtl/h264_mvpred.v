@@ -156,7 +156,13 @@ module h264_mvpred #(
     parameter integer FB = 4,
     // Pictures whose vectors temporal direct prediction can read, as a
     // power of two: the 2^MCB reference pictures decoded last.
-    parameter integer MCB = 1
+    parameter integer MCB = 1,
+    // B slices, 1 by default. At 0 there is no list 1, no direct
+    // prediction and no colZeroFlag or co-located memory: a P-only
+    // block, whose B ports are left unread and `col_miss` low.
+    // h264_parse, built the same way, refuses B slices before this sees
+    // one.
+    parameter integer EN_B = 1
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -230,7 +236,8 @@ module h264_mvpred #(
     reg             need_first;
     reg             sl_b;           // a B slice
     reg             sl_ref;         // of a reference picture (nal_ref_idc != 0)
-    reg             sl_tmp;         // a B slice with temporal direct prediction
+    reg             sl_tmp_r;       // a B slice with temporal direct prediction
+    wire            sl_tmp = (EN_B != 0) && sl_tmp_r;
     reg [CAW-1:0]   mb_addr;        // this macroblock's address
     reg [CAW-1:0]   next_addr;      // the next one's
 
@@ -292,9 +299,10 @@ module h264_mvpred #(
     reg [MW-1:0] cur_wd;
     always @(posedge clk) begin
         if (cur_we && !cur_wl) cur0[cur_wa] <= cur_wd;
-        if (cur_we &&  cur_wl) cur1[cur_wa] <= cur_wd;
+        if (cur_we &&  cur_wl && EN_B != 0) cur1[cur_wa] <= cur_wd;
     end
-    reg [15:0]   dec0, dec1;
+    reg [15:0]   dec0, dec1_r;
+    wire [15:0]  dec1 = (EN_B != 0) ? dec1_r : 16'd0;
     reg [3:0]    cur_ra;
     wire [MW-1:0] cur0_rd = dec0[cur_ra] ? cur0[cur_ra] : NONE;
     wire [MW-1:0] cur1_rd = dec1[cur_ra] ? cur1[cur_ra] : NONE;
@@ -306,28 +314,46 @@ module h264_mvpred #(
     reg [MW-1:0] prev_above3_0;     // the previous macroblock's above[4]
     reg [MW-1:0] prev_above3_1;
 
-    reg [2*MW-1:0] lb [0:LB_DEPTH-1];
-    reg [2*MW-1:0] lb_q;
+    // List 1's half only with B slices.
+    localparam integer LBW = (EN_B != 0) ? 2 * MW : MW;
+    reg [LBW-1:0] lb [0:LB_DEPTH-1];
+    reg [LBW-1:0] lb_rd;
     reg [LB_AW-1:0] lb_raddr;
     reg [LB_AW-1:0] lb_waddr;
     reg [2*MW-1:0] lb_wdata;
     reg          lb_we;
 
     always @(posedge clk) begin
-        if (lb_we) lb[lb_waddr] <= lb_wdata;
-        lb_q <= lb[lb_raddr];
+        if (lb_we) lb[lb_waddr] <= lb_wdata[LBW-1:0];
+        lb_rd <= lb[lb_raddr];
     end
+    wire [2*MW-1:0] lb_q;
+    generate
+        if (EN_B != 0) begin : g_lb2
+            assign lb_q = lb_rd;
+        end else begin : g_lb1
+            assign lb_q = {NONE, lb_rd};
+        end
+    endgenerate
 
     // colZeroFlag of every picture, four bits a macroblock.
-    reg [3:0]    cz [0:(1 << (FB + CAW)) - 1];
-    reg [3:0]    cz_q;
+    wire [3:0]   cz_q;
     reg [FB+CAW-1:0] cz_ra, cz_wa;
     reg [3:0]    cz_wd;
     reg          cz_we;
-    always @(posedge clk) begin
-        if (cz_we) cz[cz_wa] <= cz_wd;
-        cz_q <= cz[cz_ra];
-    end
+    generate
+        if (EN_B != 0) begin : g_cz
+            reg [3:0] cz [0:(1 << (FB + CAW)) - 1];
+            reg [3:0] cz_rd;
+            always @(posedge clk) begin
+                if (cz_we) cz[cz_wa] <= cz_wd;
+                cz_rd <= cz[cz_ra];
+            end
+            assign cz_q = cz_rd;
+        end else begin : g_no_cz
+            assign cz_q = 4'd0;
+        end
+    endgenerate
 
     // The co-located vectors of the 2^MCB reference pictures decoded
     // last, for temporal direct prediction: per macroblock, per 8x8, the
@@ -337,15 +363,23 @@ module h264_mvpred #(
     // in bits 31:0. `ms_of` says which of them a frame slot's picture
     // is in, and `ms_ok` whether it is still there.
     localparam integer CW = 32;
-    reg [4*CW-1:0] cmv [0:(1 << (MCB + CAW)) - 1];
-    reg [4*CW-1:0] cmv_q;
+    wire [4*CW-1:0] cmv_q;
     reg [MCB+CAW-1:0] cmv_ra, cmv_wa;
     reg [4*CW-1:0] cmv_wd;
     reg          cmv_we;
-    always @(posedge clk) begin
-        if (cmv_we) cmv[cmv_wa] <= cmv_wd;
-        cmv_q <= cmv[cmv_ra];
-    end
+    generate
+        if (EN_B != 0) begin : g_cmv
+            reg [4*CW-1:0] cmv [0:(1 << (MCB + CAW)) - 1];
+            reg [4*CW-1:0] cmv_rd;
+            always @(posedge clk) begin
+                if (cmv_we) cmv[cmv_wa] <= cmv_wd;
+                cmv_rd <= cmv[cmv_ra];
+            end
+            assign cmv_q = cmv_rd;
+        end else begin : g_no_cmv
+            assign cmv_q = {(4*CW){1'b0}};
+        end
+    endgenerate
     reg [MCB-1:0] ms_of [0:15];
     reg [15:0]   ms_ok;
     reg [MCB-1:0] ms_cur;           // the picture being decoded's
@@ -359,8 +393,10 @@ module h264_mvpred #(
     reg [1:0]  p_part;              // mbPartIdx
     reg [1:0]  p_sub;               // subMbPartIdx
     reg        p_skip;
-    reg        p_list;              // the list
-    reg        p_direct;            // the whole macroblock's neighbours (8.4.1.2.2)
+    reg        p_list_r;            // the list
+    reg        p_direct_r;          // the whole macroblock's neighbours (8.4.1.2.2)
+    wire       p_list   = (EN_B != 0) && p_list_r;
+    wire       p_direct = (EN_B != 0) && p_direct_r;
     reg signed [15:0] mvd_x;
     reg signed [15:0] mvd_y;
     reg [3:0]  p_step;
@@ -625,12 +661,12 @@ module h264_mvpred #(
     reg  [3*CW-1:0] ce_acc;         // 8x8s 1, 2 and 3
 
     always @* begin
-        if (state == S_TDIR) begin
+        if (EN_B != 0 && state == S_TDIR) begin
             cur_we = t_wr && sub_direct[tq];
             cur_wl = t_wl;
             cur_wa = {tq[1], t_wb[1], tq[0], t_wb[0]};
             cur_wd = t_wl ? {6'd0, d_mv1} : {2'b00, t_ref0, d_mv0};
-        end else if (state == S_DWRITE) begin
+        end else if (EN_B != 0 && state == S_DWRITE) begin
             cur_we = dw_on && dw_use;
             cur_wl = dw_l;
             cur_wa = dw_a;
@@ -756,7 +792,7 @@ module h264_mvpred #(
             need_first  <= 1'b0;
             sl_b        <= 1'b0;
             sl_ref      <= 1'b0;
-            sl_tmp      <= 1'b0;
+            sl_tmp_r    <= 1'b0;
             ms_ok       <= 16'd0;
             ms_cur      <= {MCB{1'b0}};
             ms_nxt      <= {MCB{1'b0}};
@@ -784,14 +820,14 @@ module h264_mvpred #(
             inter_mb    <= 1'b0;
             emitted     <= 1'b0;
             dec0        <= 16'd0;
-            dec1        <= 16'd0;
+            dec1_r      <= 16'd0;
             prev_above3_0 <= NONE;
             prev_above3_1 <= NONE;
             p_part      <= 2'd0;
             p_sub       <= 2'd0;
             p_skip      <= 1'b0;
-            p_list      <= 1'b0;
-            p_direct    <= 1'b0;
+            p_list_r    <= 1'b0;
+            p_direct_r  <= 1'b0;
             geo         <= GEO_MB;
             p_step      <= 4'd0;
             w_r         <= 2'd0;
@@ -851,9 +887,9 @@ module h264_mvpred #(
                 if (tag == T_MVD) begin
                     p_part   <= in_tok[22:21];
                     p_sub    <= in_tok[20:19];
-                    p_list   <= in_tok[23];
+                    p_list_r <= in_tok[23];
                     p_skip   <= 1'b0;
-                    p_direct <= 1'b0;
+                    p_direct_r <= 1'b0;
                     geo      <= geom(in_tok[22:21], in_tok[20:19], kind, sub_types);
                     if (!in_tok[18]) begin
                         mvd_x <= in_tok[15:0];
@@ -874,9 +910,9 @@ module h264_mvpred #(
                     T_SLICE_HDR: begin
                         sl_b   <= (in_tok[23:20] == 4'd1);
                         sl_ref <= (in_tok[18:17] != 2'd0);
-                        sl_tmp <= 1'b0;
+                        sl_tmp_r <= 1'b0;
                     end
-                    T_SLICE_DBLK:  sl_tmp <= sl_b && !in_tok[21];
+                    T_SLICE_DBLK:  sl_tmp_r <= sl_b && !in_tok[21];
                     T_SLICE_FIRST: begin
                         need_first <= 1'b1;
                         next_addr  <= in_tok[CAW-1:0];
@@ -908,15 +944,16 @@ module h264_mvpred #(
                     T_MB_TYPE: begin
                         kind     <= in_tok[23:19];
                         dec0     <= 16'd0;
-                        dec1     <= 16'd0;
+                        dec1_r     <= 16'd0;
                         emitted  <= 1'b0;
-                        inter_mb <= (in_tok[23:19] >= 5'd4) && (in_tok[23:19] <= 5'd15);
+                        inter_mb <= (in_tok[23:19] >= 5'd4) &&
+                                    (in_tok[23:19] <= ((EN_B != 0) ? 5'd15 : 5'd9));
                         if (in_tok[23:19] == 5'd9) begin
                             p_part   <= 2'd0;
                             p_sub    <= 2'd0;
                             p_skip   <= 1'b1;
-                            p_list   <= 1'b0;
-                            p_direct <= 1'b0;
+                            p_list_r   <= 1'b0;
+                            p_direct_r <= 1'b0;
                             geo      <= GEO_MB;
                             mvd_x    <= 16'sd0;
                             mvd_y    <= 16'sd0;
@@ -927,8 +964,8 @@ module h264_mvpred #(
                         if (in_tok[23:19] == 5'd10 || in_tok[23:19] == 5'd15) begin
                             sub_direct <= 4'b1111;
                             p_skip     <= 1'b0;
-                            p_list     <= 1'b0;
-                            p_direct   <= 1'b1;
+                            p_list_r     <= 1'b0;
+                            p_direct_r   <= 1'b1;
                             geo        <= GEO_MB;
                             p_step     <= 4'd0;
                             tq         <= 2'd0;
@@ -947,8 +984,8 @@ module h264_mvpred #(
                             if (in_tok[3:0] == 4'd0 || in_tok[7:4] == 4'd0 ||
                                 in_tok[11:8] == 4'd0 || in_tok[15:12] == 4'd0) begin
                                 p_skip   <= 1'b0;
-                                p_list   <= 1'b0;
-                                p_direct <= 1'b1;
+                                p_list_r   <= 1'b0;
+                                p_direct_r <= 1'b1;
                                 geo      <= GEO_MB;
                                 p_step   <= 4'd0;
                                 tq       <= 2'd0;
@@ -1018,7 +1055,7 @@ module h264_mvpred #(
                             if (!p_list) begin
                                 d_ref0 <= d_min;
                                 d_mv0  <= mvp_q;
-                                p_list <= 1'b1;
+                                p_list_r <= 1'b1;
                                 p_step <= 4'd0;
                             end else begin
                                 d_ref1 <= d_min;
@@ -1032,7 +1069,7 @@ module h264_mvpred #(
                     end
                     default: begin
                         // One block a cycle, row by row.
-                        if (p_list) dec1[{gy + w_r, gx + w_c}] <= 1'b1;
+                        if (p_list) dec1_r[{gy + w_r, gx + w_c}] <= 1'b1;
                         else        dec0[{gy + w_r, gx + w_c}] <= 1'b1;
                         if (w_c + 2'd1 == gw[1:0] || gw == 3'd4 && w_c == 2'd3) begin
                             w_c <= 2'd0;
@@ -1052,9 +1089,9 @@ module h264_mvpred #(
 
             // The direct 8x8s, one block of one list a cycle; an 8x8 that
             // is not direct is passed over.
-            S_DWRITE: begin
+            S_DWRITE: if (EN_B != 0) begin
                 if (dw_on && dw_use) begin
-                    if (dw_l) dec1[dw_a] <= 1'b1;
+                    if (dw_l) dec1_r[dw_a] <= 1'b1;
                     else      dec0[dw_a] <= 1'b1;
                 end
                 if (dw_on && !(dw_b == 2'd3 && dw_l)) begin
@@ -1065,14 +1102,14 @@ module h264_mvpred #(
                     dw_l <= 1'b0;
                     dw_q <= dw_q + 2'd1;
                     if (dw_q == 2'd3) begin
-                        p_direct <= 1'b0;
+                        p_direct_r <= 1'b0;
                         state    <= S_PASS;
                     end
                 end
             end
 
             // Temporal direct: each direct 8x8 in turn.
-            S_TDIR: begin
+            S_TDIR: if (EN_B != 0) begin
                 t_step <= t_step + 4'd1;
                 case (t_step)
                     4'd0: begin
@@ -1094,14 +1131,14 @@ module h264_mvpred #(
                         t_step <= 4'd0;
                         tq     <= tq + 2'd1;
                         if (tq == 2'd3) begin
-                            p_direct <= 1'b0;
+                            p_direct_r <= 1'b0;
                             state    <= S_PASS;
                         end
                     end
                     default: ;
                 endcase
                 if (t_wr && sub_direct[tq]) begin
-                    if (t_wl) dec1[{tq[1], t_wb[1], tq[0], t_wb[0]}] <= 1'b1;
+                    if (t_wl) dec1_r[{tq[1], t_wb[1], tq[0], t_wb[0]}] <= 1'b1;
                     else      dec0[{tq[1], t_wb[1], tq[0], t_wb[0]}] <= 1'b1;
                 end
             end

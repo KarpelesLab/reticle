@@ -126,7 +126,8 @@
 //
 // `status` is sticky until reset:
 //   [0] an `ERROR` token passed            [4] more than 32 MMCOs in a slice
-//   [1] a gap in frame_num                 [5] unused (type 1 is supported)
+//   [1] a gap in frame_num                 [5] the stream needs a tool this
+//                                              build left out (`ERROR` 7)
 //   [2] an RPLM or MMCO named a picture    [6] a picture was output early,
 //       that is not a reference                to free a slot
 //   [3] no slot can ever be freed          [7] a B slice whose direct
@@ -135,7 +136,13 @@
 //                                              not decoded right
 module h264_dpb #(
     // Frame slots this decoder may use, 3 to 16.
-    parameter integer NSLOT = 16
+    parameter integer NSLOT = 16,
+    // B slices, 1 by default. At 0 nothing of list 1, the initial lists
+    // by order count, RefPicList1[0] or the scale factors is built: the
+    // outputs that carry them are constant, and a B slice header is taken
+    // as a P one would be (h264_parse, built the same way, refuses B
+    // slices before this sees one).
+    parameter integer EN_B = 1
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -564,27 +571,28 @@ module h264_dpb #(
             wire [4:0] f = lst1[g];
             assign map_frames[4 * g +: 4]  = e[3:0];
             assign map_used[g]             = e[4] && (g < nact);
-            assign map1_frames[4 * g +: 4] = f[3:0];
-            assign map1_used[g]            = f[4] && (g < nact1);
+            assign map1_frames[4 * g +: 4] = (EN_B != 0) ? f[3:0] : 4'd0;
+            assign map1_used[g]            = (EN_B != 0) && f[4] && (g < nact1);
         end
     endgenerate
-    wire [4:0] col_e  = lst1[0];
+    wire [4:0] col_e  = (EN_B != 0) ? lst1[0] : 5'd0;
     assign col_frame  = col_e[3:0];
     assign col_short  = col_e[4] && is_short[col_e[3:0]];
 
     // The frame slot refIdxLX of the token on the input names, and the
     // entry the closing-up of 8.2.4.3 is looking at.
-    wire [4:0] mv_entry = data[23] ? lst1[{1'b0, data[16:13]}] : lst[{1'b0, data[16:13]}];
-    wire [4:0] lst_ci   = r_list ? lst1[ci] : lst[ci];
-    wire [4:0] nact_r   = r_list ? nact1 : nact;
+    wire [4:0] mv_entry = (EN_B != 0 && data[23]) ? lst1[{1'b0, data[16:13]}]
+                                                  : lst[{1'b0, data[16:13]}];
+    wire [4:0] lst_ci   = (EN_B != 0 && r_list) ? lst1[ci] : lst[ci];
+    wire [4:0] nact_r   = (EN_B != 0 && r_list) ? nact1 : nact;
     wire       mv_vert  = (tag == T_MV) && data[18];
 
     // -----------------------------------------------------------------
     // The scale factors (8.4.1.2.3, 8.4.2.3.1)
     // -----------------------------------------------------------------
     reg [12:0] dsf_tab [0:255];
-    assign iw_data  = dsf_tab[iw_addr];
-    assign dsf_data = dsf_tab[dsf_addr];
+    assign iw_data  = (EN_B != 0) ? dsf_tab[iw_addr] : 13'd0;
+    assign dsf_data = (EN_B != 0) ? dsf_tab[dsf_addr] : 13'd0;
     reg [3:0]  di, dj;              // refIdxL0, refIdxL1
     reg signed [31:0] d_p0;         // PicOrderCnt of list 0's picture
     reg        d_l0, d_l1;          // each is long-term
@@ -622,7 +630,7 @@ module h264_dpb #(
     wire [10:0] d_clip = (d_rnd < -23'sd1024) ? 11'h400 :
                          (d_rnd > 23'sd1023)  ? 11'h3FF : d_rnd[10:0];
     wire        d_plain = d_l0 || d_same;
-    wire        d_wr = (st == S_DS_WR);
+    wire        d_wr = (EN_B != 0) && (st == S_DS_WR);
     always @(posedge clk) begin
         if (d_wr) dsf_tab[{di, dj}] <= {d_plain, d_l1, d_plain ? 11'd0 : d_dsf};
     end
@@ -732,7 +740,7 @@ module h264_dpb #(
         end else begin
             if (pic_done) done_seen <= 1'b1;
             if (rel_valid) held[rel_frame] <= 1'b0;
-            if (col_miss) status[7] <= 1'b1;
+            if (EN_B != 0 && col_miss) status[7] <= 1'b1;
 
             case (st)
             // ---------------------------------------------------------
@@ -774,14 +782,14 @@ module h264_dpb #(
                     end
                     T_SLICE_HDR: begin
                         sl_p      <= (data[23:20] == 4'd0);
-                        sl_b      <= (data[23:20] == 4'd1);
-                        sl_imp    <= (data[23:20] == 4'd1) && (data[12:11] == 2'd2);
+                        sl_b      <= (EN_B != 0) && (data[23:20] == 4'd1);
+                        sl_imp    <= (EN_B != 0) && (data[23:20] == 4'd1) && (data[12:11] == 2'd2);
                         idr       <= data[19];
                         is_ref    <= (data[18:17] != 2'd0);
                         map_valid <= 1'b0;
                         // What the stages behind this cannot decode: a B
                         // slice whose colZeroFlag is per 4x4 block...
-                        if (data[23:20] == 4'd1 && !d8inf) status[7] <= 1'b1;
+                        if (EN_B != 0 && data[23:20] == 4'd1 && !d8inf) status[7] <= 1'b1;
                     end
                     T_SLICE_FIRST: begin
                         first_slice <= (data == 24'd0);
@@ -821,13 +829,13 @@ module h264_dpb #(
                         nact1  <= sl_b ? {1'b0, data[19:16]} + 5'd1 : 5'd0;
                         st     <= S_POC1;
                     end
-                    T_RPLM: if ((sl_p && !data[23]) || sl_b) begin
+                    T_RPLM: if ((sl_p && !data[23]) || (EN_B != 0 && sl_b)) begin
                         r_idc  <= data[22:21];
                         r_val  <= data[16:0];
-                        r_list <= data[23];
+                        r_list <= (EN_B != 0) && data[23];
                         // List 1's operations start from the picture's
                         // own number again, at its first entry.
-                        if (data[23] && !r_l1) begin
+                        if (EN_B != 0 && data[23] && !r_l1) begin
                             r_l1 <= 1'b1;
                             ridx <= 5'd0;
                             pred <= cur_fn;
@@ -859,7 +867,12 @@ module h264_dpb #(
                         end
                     end
                     T_PIC_END:  st <= S_PE_WAIT;
-                    T_ERROR:    status[0] <= 1'b1;
+                    T_ERROR: begin
+                        status[0] <= 1'b1;
+                        // h264_parse's E_FEATURE: the stream needs a tool
+                        // this build left out.
+                        if (data[23:16] == 8'd7) status[5] <= 1'b1;
+                    end
                     default: ;
                 endcase
             end else if (flush && !in_valid && !pic_open && (qn == 2'd0) && (waits != 16'd0)) begin
@@ -987,7 +1000,7 @@ module h264_dpb #(
             // before the picture in output order and how many after,
             // which says whether the two full lists will be equal.
             // ---------------------------------------------------------
-            S_LB_INIT: begin
+            S_LB_INIT: if (EN_B != 0) begin
                 last_poc <= poc;
                 nb <= 5'd0;
                 na <= 5'd0;
@@ -995,7 +1008,7 @@ module h264_dpb #(
                 st <= S_LB_CNT;
             end
 
-            S_LB_CNT: begin
+            S_LB_CNT: if (EN_B != 0) begin
                 if (is_short[si] && (poc_si < last_poc)) nb <= nb + 5'd1;
                 if (is_short[si] && (poc_si > last_poc)) na <= na + 5'd1;
                 si <= si + 4'd1;
@@ -1014,11 +1027,11 @@ module h264_dpb #(
                                 (!bv || (wrap17 > bwrap))) begin
                         bv <= 1'b1; best <= si; bwrap <= wrap17;
                     end
-                    M_DESC: if (is_short[si] && (poc_si < last_poc) &&
+                    M_DESC: if (EN_B != 0 && is_short[si] && (poc_si < last_poc) &&
                                 (!bv || (poc_si > bpoc))) begin
                         bv <= 1'b1; best <= si; bpoc <= poc_si;
                     end
-                    M_ASC: if (is_short[si] && (poc_si > last_poc) &&
+                    M_ASC: if (EN_B != 0 && is_short[si] && (poc_si > last_poc) &&
                                (!bv || (poc_si < bpoc))) begin
                         bv <= 1'b1; best <= si; bpoc <= poc_si;
                     end
@@ -1039,24 +1052,24 @@ module h264_dpb #(
                 end else if (bv) begin
                     for (c = 0; c < 16; c = c + 1)
                         if (c == li) begin
-                            if (l_list) lst1[c] <= {1'b1, best};
+                            if (EN_B != 0 && l_list) lst1[c] <= {1'b1, best};
                             else        lst[c]  <= {1'b1, best};
                         end
                     li        <= li + 5'd1;
                     lfirst    <= 1'b0;
                     last_wrap <= bwrap;
                     last_lt   <= blt;
-                    last_poc  <= bpoc;
+                    if (EN_B != 0) last_poc <= bpoc;
                     st        <= (li + 5'd1 == l_target) ? S_LI_DONE : S_LI_SCAN;
                 end else if (lmode != M_LONG) begin
                     // This run is exhausted: a B list's other short-term
                     // run, from the picture's own order count again, or
                     // the long-term pictures.
-                    if (lmode == M_WRAP || lsecond) lmode <= M_LONG;
+                    if (EN_B == 0 || lmode == M_WRAP || lsecond) lmode <= M_LONG;
                     else                            lmode <= (lmode == M_DESC) ? M_ASC : M_DESC;
                     lsecond  <= 1'b1;
                     lfirst   <= 1'b1;
-                    last_poc <= poc;
+                    if (EN_B != 0) last_poc <= poc;
                     st       <= S_LI_SCAN;
                 end else begin
                     st <= S_LI_DONE;
@@ -1066,7 +1079,7 @@ module h264_dpb #(
             S_LI_DONE: begin
                 si <= 4'd0;
                 bv <= 1'b0;
-                if (!sl_b) begin
+                if (EN_B == 0 || !sl_b) begin
                     st <= S_IDLE;
                 end else if (!l_list) begin
                     // List 1: the pictures after this one first. Equal
@@ -1092,7 +1105,7 @@ module h264_dpb #(
             // ---------------------------------------------------------
             // DistScaleFactor for each pair of entries (8-197 .. 8-202)
             // ---------------------------------------------------------
-            S_DS_NEXT: begin
+            S_DS_NEXT: if (EN_B != 0) begin
                 si <= d_e0[3:0];
                 if ({1'b0, di} >= nact) begin
                     map_valid <= 1'b1;
@@ -1108,14 +1121,14 @@ module h264_dpb #(
                 end
             end
 
-            S_DS_P0: begin
+            S_DS_P0: if (EN_B != 0) begin
                 d_p0 <= poc_si;
                 d_l0 <= is_long[si];
                 si   <= d_e1[3:0];
                 st   <= S_DS_P1;
             end
 
-            S_DS_P1: begin
+            S_DS_P1: if (EN_B != 0) begin
                 d_tb   <= clip8(d_tb_w);
                 d_td   <= clip8({poc_si[31], poc_si} - {d_p0[31], d_p0});
                 d_same <= (poc_si == d_p0);
@@ -1123,7 +1136,7 @@ module h264_dpb #(
                 st     <= S_DS_DIV0;
             end
 
-            S_DS_DIV0: begin
+            S_DS_DIV0: if (EN_B != 0) begin
                 d_num <= 15'd16384 + {8'd0, d_td_abs[7:1]};
                 d_den <= d_td_abs;
                 d_rem <= 9'd0;
@@ -1132,7 +1145,7 @@ module h264_dpb #(
                 st    <= d_same ? S_DS_FIN : S_DS_DIV;
             end
 
-            S_DS_DIV: begin
+            S_DS_DIV: if (EN_B != 0) begin
                 d_rem <= d_sub ? d_rem_n - {1'b0, d_den} : d_rem_n;
                 d_q   <= {d_q[13:0], d_sub};
                 d_num <= {d_num[13:0], 1'b0};
@@ -1146,7 +1159,7 @@ module h264_dpb #(
                 end
             end
 
-            S_DS_MUL: begin
+            S_DS_MUL: if (EN_B != 0) begin
                 if (d_a[0]) d_m <= d_m + d_qs;
                 d_qs  <= {d_qs[20:0], 1'b0};
                 d_a   <= {1'b0, d_a[7:1]};
@@ -1154,12 +1167,12 @@ module h264_dpb #(
                 if (d_cnt == 4'd1) st <= S_DS_FIN;
             end
 
-            S_DS_FIN: begin
+            S_DS_FIN: if (EN_B != 0) begin
                 d_dsf <= d_clip;
                 st    <= S_DS_WR;
             end
 
-            S_DS_WR: begin
+            S_DS_WR: if (EN_B != 0) begin
                 if ({1'b0, dj} + 5'd1 >= d_n1) begin
                     dj <= 4'd0;
                     di <= di + 4'd1;
