@@ -583,10 +583,10 @@ mod rv {
     pub(super) const MIP: u32 = 0x344;
 
     fn i(op: u32, rd: u32, f3: u32, rs1: u32, imm: i32) -> u32 {
-        ((imm as u32 & 0xFFF) << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op
+        ((imm.cast_unsigned() & 0xFFF) << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op
     }
     fn s(f3: u32, rs1: u32, rs2: u32, imm: i32) -> u32 {
-        let imm = imm as u32;
+        let imm = imm.cast_unsigned();
         ((imm >> 5 & 0x7F) << 25)
             | (rs2 << 20)
             | (rs1 << 15)
