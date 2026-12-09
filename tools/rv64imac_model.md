@@ -23,7 +23,7 @@ the choices and the trace format; it is not repeated here.
 |---|---|
 | `tools/rv64imac_model.py` | the model. Its header lists **every choice the manuals leave open** (C1–C10 carried over from rv32imac, N1–N16 new), defines the **trace format** and the **platform** |
 | `tools/rv64imac_gen.py` | the program generator. Its header gives the memory map, the address space under Sv39 and how the handlers work |
-| `testdata/ip/rv64imac_model/` | the committed corpus: 15 programs (`.hex`) and the model's traces of them (`.trace`), 28 620 records |
+| `testdata/ip/rv64imac_model/` | the committed corpus: 18 programs (`.hex`) and the model's traces of them (`.trace`), 43 217 records |
 | `tests/rv64imac_model.rs` | keeps all of the below in CI; each test skips cleanly, saying why, when python3, the suite or a compiler is missing |
 | `tests/rv64imac_model/arch.py`, `model_test.h`, `link.ld` | the architecture-test harness, its target header and linker script |
 | `tests/rv64imac_model/compiled_c.py`, `c/` | compiled C on the model, with a start-up file, a linker script and a console header for this platform |
@@ -40,9 +40,11 @@ python3 tests/rv64imac_model/compiled_c.py             # C against the host
 ## For whoever compares a core with it
 
 - **The A/D policy is an option** (`--ad hw` or `--ad svade`, and an
-  `ad=` field in a program's header). The corpus is mostly `hw`, with
-  one `svade` program; a core that implements one policy runs the
-  programs written for it, and a generator run (`gen --ad`) makes more.
+  `ad=` field in a program's header). The RTL core implements Svade, so
+  since 2026-12-09 the corpus is all `svade` but for one program,
+  `full_vm_hw`, which keeps the hardware-update path in it. *Before
+  that it was the other way round*, mostly `hw` with one `svade`
+  program, written before the core's choice was known.
 - **`asid_bits=0`** in every header: `satp.ASID` reads zero (N8). A core
   that implements ASID bits writes different `satp` values into the
   trace, and the model takes the field (`Config(asid_bits=...)`).
@@ -55,7 +57,11 @@ python3 tests/rv64imac_model/compiled_c.py             # C against the host
   hardware A/D write are seen only through what they cause, and the
   programs read every test slot's PTE back after using it so that A
   and D reach the trace.
-- **No TLB in the model.** Every PTE write in a generated program is
+- **No TLB in the model.** The `tlb` kind (`Gen.i_tlb`) edits page
+  tables in S, three times *without* SFENCE.VMA, in ways that a hart
+  with the TLB the RTL core documents must see as the model does; its
+  docstring says which assumption each makes, and a hart with another
+  TLB may legitimately disagree with those three. Otherwise: Every PTE write in a generated program is
   followed by SFENCE.VMA before anything can use it, so a core that
   caches translations must agree; a core that does not invalidate on
   SFENCE.VMA would be caught by the S-mode PTE rewrites.
@@ -170,14 +176,42 @@ excursion meant to be bare left under Sv39, and compressed branches
 whose offsets wrapped silently (the encoders now refuse an offset that
 does not fit).
 
-What the committed corpus contains, counted on the model: page faults 12,
-13 and 15 taken in M and in S, from every mode that can raise them,
-among them a fault on the second half of an instruction straddling a
-page (3); 20 hardware A/D writes; SC succeeding (41) and failing (13);
-SSI, STI and SEI delegated to S; each of the six interrupts taken to M
-at least once (MEI and MSI from all three modes, MTI only from U, STI
-only from S); ECALL from U delegated and not; MPRV loads and stores at
-S and at U.
+What the committed corpus contained before 2026-12-09, counted on the
+model: page faults 12, 13 and 15 taken in M and in S, from every mode
+that can raise them, among them a fault on the second half of an
+instruction straddling a page (3); 20 hardware A/D writes; SC
+succeeding (41) and failing (13); SSI, STI and SEI delegated to S; each
+of the six interrupts taken to M at least once (MEI and MSI from all
+three modes, MTI only from U, STI only from S); ECALL from U delegated
+and not; MPRV loads and stores at S and at U. Those counts were not
+taken again after the corpus was regenerated for Svade.
+
+Counted on the corpus as it is now (from the traces, 2026-12-09): 50
+instruction page faults, 25 of them straddling a page; 25 returns while
+the fetch runs ahead into an unmapped page; 12 megapages written over a
+cached 4 KiB leaf; MTI taken to M from M (5), from S (12) and from U
+(6), MEI and MSI from all three modes. Added because the RTL comparison
+showed them missing or because a planted fault went uncaught (below).
+
+## Compared with the RTL core
+
+`tests/ip_rv64imac.rs` runs the corpus on `ip/cpu/rv64imac` and compares
+the core's RVFI with these traces record for record;
+`ip/cpu/rv64imac/README.md` ("How it was checked", layer 3) has the
+figures and the planted faults. What the comparison changed here:
+
+| Where | Before | After, and why |
+|---|---|---|
+| C1 | an interrupt is taken at the first boundary at which it is pending and enabled | not before a multiply or divide the hart implements. The core livelocked when an interrupt on a division threw sixty-six clocks of work away; the manual sets no bound on when a pending interrupt is taken, so the two agree on this instead. A choice, not a correction |
+| SFENCE.VMA | an illegal one's record named no operands | it names rs1 and rs2, as an illegal CSR instruction's record already named its source. A trace convention, not architecture |
+| the corpus | mostly `hw`; no program made a TLB hold two entries for one page, ran ahead into an unmapped page, or had an M and an S interrupt pending together | all `svade` but one, and the generator does all three (and more: the `tlb` kind) |
+
+Where the model was right and the core wrong: `menvcfg` / `senvcfg`
+FIOM (N7), which the core read as zero though the manual allows that
+only without S mode or with `satp` read-only Bare; and the record of a
+straddling instruction page fault (N12), where the core showed half an
+instruction. Every other record of the corpus, and of 300 fresh
+programs, agreed from the start.
 
 ## What rests on reading alone
 
@@ -222,9 +256,10 @@ an unmodified kernel before anything is claimed for the core.
 - No PMP, no access faults, no debug module, no F or D, no Sv48.
 - No comparison with any reference model for the privileged
   architecture (above).
-- The corpus covers the A/D policies unevenly: one `svade` program to
-  three `hw`-mode programs with VM excursions.
+- The corpus covers the A/D policies unevenly: one `hw` program, the
+  rest `svade`, because that is what the RTL core implements.
 - `cycle` is never compared: the model does not count clocks.
-- Nothing about a TLB is in the model. Generated programs never rely on
+- Nothing about a TLB is in the model. Outside the `tlb` kind (above),
+  generated programs never rely on
   stale translations, so a core's TLB is tested only for not *keeping*
   what SFENCE.VMA should have removed.

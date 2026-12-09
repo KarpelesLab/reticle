@@ -201,7 +201,7 @@ rule (its C1).
 
 ## How it was checked
 
-Two layers so far, plus the fabric flow's own report. Both run the core
+Three layers, plus the fabric flow's own report. All run the core
 on the bench in `tests/rv64imac_bench/`, which reads the RVFI port and
 can check the bus contract a cycle at a time.
 
@@ -350,25 +350,142 @@ here makes the same page fill twice, so a planted fault there would not
 be caught and none was planted), a stale fetch walk whose fault should
 have been dropped, interrupts at arbitrary cycles, the timing of a walk.
 
+### 3. The core against a separately written model
+
+`tools/rv64imac_model.py` is an instruction-set model of the same hart
+written at the same time by someone else, from the same manuals,
+without reading this core (and this core was written without reading
+it); `tools/rv64imac_model.md` is its account. Its generator
+(`tools/rv64imac_gen.py`) writes random programs with
+directed pieces — excursions into S and U with and without Sv39, page
+faults from every mode, delegation, interrupts through a device, MPRV,
+LR/SC and the AMOs, page-table edits in S — and the model writes the
+trace of each: one record per retirement with every field RVFI has.
+`tests/ip_rv64imac.rs` runs the committed programs
+(`testdata/ip/rv64imac_model/`) on the core and compares the RVFI
+stream with the model's trace **record for record**: pc, instruction
+bits, next pc, trap and handler flags, privilege mode, source registers
+and the values read, destination and the value written, virtual and
+physical address, byte lanes and data of every access, and `mstatus`,
+`mepc`, `mcause`, `mtval`, `sepc`, `scause`, `stval` and `satp` after
+each instruction. The bench provides the model's platform (devices at
+`0x1000_0000`, a `TIME` register that `mtime` follows).
+
+| Run | Programs | Records | Result |
+|---|---|---|---|
+| the corpus, each program under the default build with no wait states and with up to three, with one-entry TLBs, no branch prediction and the iterative multiplier, and with static prediction | 15 | 38 788, four times | all agree |
+| the two `async` programs under random interrupts on all four lines, four seeds each, outside the handler against the model's uninterrupted trace | 2 | 1 641 | all agree |
+| `a_long_random_run_agrees_with_the_model` (`#[ignore]`d): fresh programs, every kind and configuration, a third of them with one-entry TLBs | 300 | 2 788 802 | all agree |
+
+Measured 2026-12-09. The corpus is all Svade, the A/D policy this core
+implements, except `full_vm_hw`, which keeps the model's
+hardware-update path in the corpus and which this test skips and says
+so.
+
+**What it found.** The two agreed from the first run on every
+unprivileged instruction, on Sv39 and its page faults, on delegation and
+on the CSRs the generator then exercised: two people reading the same
+manual did not, there, read it differently. What they disagreed on,
+each settled from the manual or, where it leaves the choice open, by
+agreeing and saying so:
+
+| Disagreement | Which side was wrong, and why |
+|---|---|
+| `menvcfg` / `senvcfg`: the core read both as zero; the model held FIOM | **the core**. Volume II lets FIOM be read-only zero only "if S-mode is not supported, or if `satp`.MODE is read-only zero"; this hart has Sv39. Fixed (the CSR table above keeps the wrong reading) |
+| Interrupts at random cycles: the core livelocked in `async_full`, retiring nothing outside the handler | **neither, but the core's choice was bad**. An interrupt arriving while a division waited sixty-six clocks in X was taken on the division in M, discarding it; interrupts faster than that restarted it for ever. The manual puts no bound on when a pending interrupt is taken. Now a multiply or divide is never interrupted, and the model was changed to the same rule (its C1) |
+| An illegal SFENCE.VMA: the core's record named rs1 and rs2, the model's none | **a trace convention**, nothing architectural. The model now reads the operands before the privilege check, as it already did for an illegal CSR instruction |
+| An instruction page fault on the second half of a straddling instruction: the core's record showed the first half's sixteen bits, the model's 0 | **a trace convention**. The core's RVFI now shows 0 for every instruction page fault, the model's N12 |
+| The architecture tests' code-offset words | not a disagreement between the two, but between their harnesses: this core's accepted a word 0x28 below the shipped one, the model's checked it against the binary. Both use the stronger rule now (layer 1) |
+
+**What the corpus did not have, and now has.** Programs added for what
+neither the model's corpus nor the directed programs covered: a 4 KiB
+leaf cached and then overtaken by a megapage over it, which must
+displace it (12 times); a fetch that runs ahead into an unmapped page
+behind a return, whose fault must be dropped (25); an instruction
+straddling into an unmapped page (25); a leaf made valid, made writable
+and given D, each without SFENCE.VMA; MXR through `sstatus`; fetches
+whose walk always faults (non-canonical, unmapped, a misaligned
+superpage); MTI taken in M from M (5) and from S (12); MPRV left set
+across an MRET into S or U; and a delegated S interrupt pending beside a
+machine line at an MRET, where the machine one must be taken first.
+
+Three of those change a PTE *without* SFENCE.VMA. The manual does not
+require a hart to notice such a change, so a conforming hart with
+another TLB could disagree with them and be right; they are written for
+what this core's TLB documents (only permitting leaves are cached, a
+cached leaf that forbids an access is walked again, no fault is cached,
+a fill displaces every entry it overlaps), and they say so. A change
+from one valid translation to another without a fence is not in the
+corpus at all: this core would keep the stale one, the model has none to
+keep, and both are right.
+
+**Is it alive?** `planted_faults_are_caught` plants twenty one-line
+faults, one at a time, after requiring the unmodified core to pass the
+same procedure, and each makes some corpus program differ from the
+model:
+
+| Planted fault | Caught by |
+|---|---|
+| forwarding prefers W over M | `full_flow` |
+| no load-use stall | `full_flow` |
+| SC succeeds without a reservation | `full_mem` |
+| a fetch outstanding at a redirect is kept | `full_flow` |
+| `medeleg` is ignored | `full_flow` |
+| S-level interrupts before M-level | `full_mem` |
+| MTI before MSI | `full_mem` |
+| the supervisor external line is not SEIP | `full_priv` |
+| a trap to S writes the next pc to `sepc` | `full_flow` |
+| a trap to S leaves SPP alone | `full_mem` |
+| MRET to S or U leaves MPRV set | `full_mem` |
+| MPRV is ignored | `full_mem` |
+| SUM is ignored | `full_priv` |
+| MXR is ignored | `full_tlb_1` |
+| a store to a page with D clear is allowed | `full_mem` |
+| SFENCE.VMA and `satp` writes flush nothing | `full_tlb_1` |
+| a TLB fill leaves the entries it overlaps | `full_tlb_1` |
+| a straddling fetch fault names the first half | `full_tlb_1` |
+| a stale fetch walk's fault is kept | `full_tlb_1` |
+| a division waiting in X is interrupted | `full_mix_1` (the interrupt is taken a record early) |
+
+Four of them were **not** caught by the corpus as the model's author
+left it (regenerated for Svade): M-level before S-level, MPRV across
+MRET, MXR, and the stale fetch fault. That is what the added programs
+are for. The duplicate-entry fault was planted together with the
+programs that catch it and was not tried against the earlier corpus. The stale fetch fault was still not caught by the first
+version of the new program, because the instruction after the return
+was SFENCE.VMA, whose refetch flushed the wrongly queued fault before
+anything reached it; the program now runs four instructions first.
+
+**What this layer would catch**: any difference between the pipeline
+and a machine with none, between the TLBs and walker and a model with
+neither, and any reading of the manual on which the two authors
+differed, on everything the generator emits — which is most of the
+privileged architecture this hart has. **What it would not**: a reading
+both authors shared (the model's notes list the ones most worth a
+third opinion); anything the generator does not emit; `cycle`, which
+the model does not count; hardware A/D update, which the core does not
+do; and the order of events no program can see, such as a walk's
+timing. It is still not Sail or Spike.
+
 ### What rests on what
 
-| Claim | Arch tests (1) | Directed programs (2) |
-|---|---|---|
-| RV64I, the W forms, loads and stores of every width | yes, shipped signatures | incidentally |
-| M, all thirteen | yes, shipped signatures | no |
-| RV64C | yes, shipped signatures | incidentally |
-| A, `.W` and `.D` | **no test exists in 2.7.4** | one AMOADD.D and one LR.D, for their page faults |
-| ECALL, EBREAK, misaligned accesses in M | yes, shipped signatures (shifted `mepc`, above) | ECALL in S and U |
-| S mode, delegation, SRET, the views, TSR / TW / TVM, counter enables | no | yes, one author |
-| Interrupts, S and M, WFI | no | yes, one author, at points the program chooses |
-| Sv39, page faults, SUM / MXR / MPRV, A / D, SFENCE.VMA | no | yes, one author |
-| Wait states on both ports change nothing | no (none) | yes |
+| Claim | Arch tests (1) | Directed programs (2) | The model (3) |
+|---|---|---|---|
+| RV64I, the W forms, loads and stores of every width | yes, shipped signatures | incidentally | yes |
+| M, all thirteen | yes, shipped signatures | no | yes |
+| RV64C | yes, shipped signatures | incidentally | yes |
+| A, `.W` and `.D` | **no test exists in 2.7.4** | one AMOADD.D and one LR.D, for their page faults | yes, a second author |
+| ECALL, EBREAK, misaligned accesses in M | yes, shipped signatures (code offsets checked against the binary, above) | ECALL in S and U | yes |
+| S mode, delegation, SRET, the views, TSR / TW / TVM, counter enables | no | yes, one author | yes, a second author |
+| Interrupts, S and M, WFI | no | yes, one author, at points the program chooses | yes, a second author; and at random cycles |
+| Sv39, page faults, SUM / MXR / MPRV, A / D, SFENCE.VMA | no | yes, one author | yes, a second author |
+| Wait states on both ports change nothing | no (none) | yes | yes |
 
-Everything in the lower half rests on one person's reading of the
-privileged manual. The next round is meant to close that: an
-instruction-set model of the same hart written separately, compared
-with this core's RVFI stream record for record, which is what the trace
-port's extra CSRs and its physical address are for.
+The lower half no longer rests on one person's reading of the
+privileged manual, but on two people's readings that agree — which is
+not the same as an independent reference such as Sail or Spike: a
+misreading both made is invisible to all three layers. The model's
+notes list the readings most worth that third opinion.
 
 ## Resources and timing
 
@@ -424,7 +541,8 @@ No ECP5 or iCE40 build was made.
 
 - **Nothing boots.** No OpenSBI, no kernel, no compiled C has run on it.
   The bar this round was the architecture tests and the directed programs.
-- **No independent reference for S mode and Sv39.** See the table above.
+- **No reference model for S mode and Sv39 beyond the second author's**
+  (layer 3): nothing here has been compared with Sail or Spike.
 - **The A extension is unchecked against anything but itself**: release
   2.7.4 has no `rv64i_m/A`, and the later releases ship no signatures.
 - **PMP**: zero regions; `pmpcfg*` and `pmpaddr*` do not exist, which an
