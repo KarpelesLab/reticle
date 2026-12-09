@@ -1,0 +1,1696 @@
+// rv64imac — a pipelined RV64IMAC_Zicsr_Zifencei_Zicntr processor core
+// with machine, supervisor and user modes and Sv39 virtual memory.
+//
+// What it does
+//   RV64I, M, A, C, Zicsr, Zifencei, Zicntr (`cycle`, `time`,
+//   `instret`), and the privileged architecture of an M/S/U hart with
+//   Sv39 paging, written from the ratified unprivileged and privileged
+//   manuals and from nothing else. It started as a copy of `rv32imac`
+//   and keeps that core's pipeline, its hazards, its bus handshake and
+//   its commit-in-M discipline; `ip/cpu/rv64imac/README.md` is the long
+//   account of what changed, what was checked against what, and what is
+//   not done.
+//
+//   The pipeline is `rv32imac`'s five stages:
+//
+//     F  fetch     `imem_req` asks for a doubleword, translated through
+//                  the instruction TLB when paging applies to the fetch;
+//                  half-words land in a queue of up to eight, each with a
+//                  page-fault bit.
+//     D  decode    the head of the queue is expanded if compressed
+//                  (`rv64imac_expand`), decoded, checked, and the
+//                  register file is read. A head whose half-words carry
+//                  a fault bit becomes an instruction page fault.
+//     X  execute   forwarding, the ALU, the branch decision, the address;
+//                  M-extension operations wait here (`rv64imac_muldiv`).
+//     M  memory    the commit point. The data address is translated
+//                  through the data TLB, data memory is accessed, CSRs
+//                  are read and written, and every trap — exception or
+//                  interrupt, to M or delegated to S — is taken here.
+//     W  write     the register file is written; the trace is presented.
+//
+//   The bus. Both ports keep `rv32i`'s request/ready handshake and their
+//   names, widened: addresses are 64 bits, doubleword aligned; both data
+//   buses are 64 bits; `dmem_be` has eight lanes. A translated address
+//   has bits 63:56 zero (Sv39 physical addresses are 56 bits); an
+//   untranslated one is the effective address, all 64 bits. A fetch may
+//   be for nothing and must have no side effects; so may a page-table
+//   read made for a fetch.
+//
+//   Privilege. M, S and U. `medeleg` and `mideleg` choose, in the one
+//   trap unit, whether a trap from S or U is taken in S; `sstatus`,
+//   `sie` and `sip` are views of `mstatus`, `mie` and `mip`; SRET beside
+//   MRET; `mstatus` has SIE, MIE, SPIE, MPIE, SPP, MPP, MPRV, SUM, MXR,
+//   TVM, TW and TSR, and UXL / SXL read 2 (64 bits).
+//
+//   Sv39. `satp` MODE is Bare (0) or Sv39 (8); a write of any other mode
+//   has no effect, as the manual allows. ASIDLEN is zero. Fetches are
+//   translated when the hart is in S or U; data accesses when the
+//   effective privilege (MPP under MPRV, else the current mode) is S or
+//   U. A page-table walk borrows the data port. A and D are handled the
+//   Svade way: a leaf with A clear, or a store to a leaf with D clear,
+//   is a page fault and the walker never writes a PTE. Page faults are
+//   causes 12, 13 and 15 with the virtual address in `xtval`; for an
+//   instruction that straddles two pages and faults on its second half,
+//   `xepc` is the instruction and `xtval` the second half's address.
+//   SFENCE.VMA flushes both TLBs whatever its operands, and so does a
+//   write to `satp`; each first waits for a walk in progress to end.
+//
+//   Interrupts: `irq_external`, `irq_software` and `irq_timer` are MEIP,
+//   MSIP and MTIP; `irq_s_external` is ORed into SEIP. SSIP, STIP and
+//   SEIP's own bit are written by software (no Sstc). Priority is the
+//   manual's: interrupts for M before those for S, and within each
+//   MEI, MSI, MTI, SEI, SSI, STI.
+//
+//   `time` reads the `mtime` input, from M always, from S where
+//   `mcounteren.TM` allows and from U where `scounteren.TM` does too.
+//
+//   RVFI, with RVFI = 1, is the retirement trace with 64-bit data, plus
+//   the value after the instruction of `mstatus`, `mepc`, `mcause`,
+//   `mtval`, `sepc`, `scause`, `stval` and `satp`; `rvfi_mode` is the
+//   privilege the instruction ran in. `rvfi_mem_addr` is the virtual
+//   doubleword address, `rvfi_mem_paddr` the physical one.
+//
+// What it does not do
+//   No F or D, no PMP (zero regions; `pmpcfg*` and `pmpaddr*` do not
+//   exist), no access faults (there is no bus error input), no Sstc, no
+//   Svnapot or Svpbmt (PTE bits 63:54 must be zero, else a page fault),
+//   no hardware A/D update, no ASIDs, no debug module, no hypervisor.
+//   Misaligned loads and stores trap. `x1`..`x31` are undefined until
+//   written. The interrupt inputs and `mtime` must be synchronous to
+//   `clk`.
+module rv64imac #(
+    // The address the core fetches from after reset.
+    parameter [63:0] RESET_VECTOR = 64'h0000_0000_0000_0000,
+    // 1 builds MUL, MULH, MULHSU, MULHU and MULW.
+    parameter        EXT_M        = 1,
+    // With EXT_M, 1 builds the divisions too; 0 is Zmmul.
+    parameter        DIVIDER      = 1,
+    // 1 multiplies with one 65 x 65 product, three clocks in execute; 0
+    // by shift and add, sixty-six.
+    parameter        MUL_FAST     = 1,
+    // 1 builds LR, SC and the AMOs, .W and .D.
+    parameter        EXT_A        = 1,
+    // 1 builds the compressed instructions.
+    parameter        EXT_C        = 1,
+    // 0 predicts nothing, 1 jumps from D and predicts backward branches
+    // taken, 2 predicts branches from a table of two-bit counters.
+    parameter        BRANCH_PRED  = 2,
+    // log2 of the number of two-bit counters when BRANCH_PRED = 2.
+    parameter        BHT_BITS     = 6,
+    // log2 of the number of entries in each of the two TLBs.
+    parameter        TLB_BITS     = 2,
+    // 1 drives the `rvfi_*` ports; 0 ties them low.
+    parameter        RVFI         = 0
+) (
+    input  wire        clk,
+    input  wire        rst_n,
+
+    // Instruction port: a doubleword at a time.
+    output wire [63:0] imem_addr,
+    output wire        imem_req,
+    input  wire        imem_ready,
+    input  wire [63:0] imem_rdata,
+
+    // Data port. `dmem_addr` is doubleword aligned; `dmem_be` selects the
+    // byte lanes of a store. Reads are always a whole doubleword.
+    output wire [63:0] dmem_addr,
+    output wire        dmem_req,
+    output wire        dmem_we,
+    output wire [7:0]  dmem_be,
+    output wire [63:0] dmem_wdata,
+    input  wire        dmem_ready,
+    input  wire [63:0] dmem_rdata,
+
+    // Interrupts, synchronous to `clk`.
+    input  wire        irq_timer,
+    input  wire        irq_software,
+    input  wire        irq_external,
+    input  wire        irq_s_external,
+
+    // The platform's `mtime`, which the `time` CSR reads.
+    input  wire [63:0] mtime,
+
+    output wire [63:0] dbg_pc,
+    output wire        dbg_retire,
+    output wire        dbg_trap,
+    output wire        sleep,
+
+    // RISC-V Formal Interface, when RVFI = 1.
+    output wire        rvfi_valid,
+    output wire [63:0] rvfi_order,
+    output wire [31:0] rvfi_insn,
+    output wire        rvfi_trap,
+    output wire        rvfi_halt,
+    output wire        rvfi_intr,
+    output wire [1:0]  rvfi_mode,
+    output wire [1:0]  rvfi_ixl,
+    output wire [4:0]  rvfi_rs1_addr,
+    output wire [4:0]  rvfi_rs2_addr,
+    output wire [63:0] rvfi_rs1_rdata,
+    output wire [63:0] rvfi_rs2_rdata,
+    output wire [4:0]  rvfi_rd_addr,
+    output wire [63:0] rvfi_rd_wdata,
+    output wire [63:0] rvfi_pc_rdata,
+    output wire [63:0] rvfi_pc_wdata,
+    output wire [63:0] rvfi_mem_addr,
+    output wire [63:0] rvfi_mem_paddr,
+    output wire [7:0]  rvfi_mem_rmask,
+    output wire [7:0]  rvfi_mem_wmask,
+    output wire [63:0] rvfi_mem_rdata,
+    output wire [63:0] rvfi_mem_wdata,
+    // The value of each CSR after the instruction.
+    output wire [63:0] rvfi_csr_mstatus_wdata,
+    output wire [63:0] rvfi_csr_mepc_wdata,
+    output wire [63:0] rvfi_csr_mcause_wdata,
+    output wire [63:0] rvfi_csr_mtval_wdata,
+    output wire [63:0] rvfi_csr_sepc_wdata,
+    output wire [63:0] rvfi_csr_scause_wdata,
+    output wire [63:0] rvfi_csr_stval_wdata,
+    output wire [63:0] rvfi_csr_satp_wdata
+);
+    localparam [6:0] OP_LUI    = 7'b0110111;
+    localparam [6:0] OP_AUIPC  = 7'b0010111;
+    localparam [6:0] OP_JAL    = 7'b1101111;
+    localparam [6:0] OP_JALR   = 7'b1100111;
+    localparam [6:0] OP_BRANCH = 7'b1100011;
+    localparam [6:0] OP_LOAD   = 7'b0000011;
+    localparam [6:0] OP_STORE  = 7'b0100011;
+    localparam [6:0] OP_IMM    = 7'b0010011;
+    localparam [6:0] OP_IMM32  = 7'b0011011;
+    localparam [6:0] OP_REG    = 7'b0110011;
+    localparam [6:0] OP_REG32  = 7'b0111011;
+    localparam [6:0] OP_FENCE  = 7'b0001111;
+    localparam [6:0] OP_SYSTEM = 7'b1110011;
+    localparam [6:0] OP_AMO    = 7'b0101111;
+
+    localparam [1:0] PRV_U = 2'b00;
+    localparam [1:0] PRV_S = 2'b01;
+    localparam [1:0] PRV_M = 2'b11;
+
+    // Kinds of access, for the permission check.
+    localparam [1:0] ACC_X = 2'd0;
+    localparam [1:0] ACC_R = 2'd1;
+    localparam [1:0] ACC_W = 2'd2;
+
+    wire has_m   = (EXT_M != 0);
+    wire has_div = (EXT_M != 0) && (DIVIDER != 0);
+    wire has_a   = (EXT_A != 0);
+    wire has_c   = (EXT_C != 0);
+
+    // misa: MXL = 2 (64 bits), I, S, U, and the letters built.
+    localparam [63:0] MISA = 64'h8000_0000_0014_0100
+        | ((EXT_A != 0) ? 64'h1 : 64'd0)
+        | ((EXT_C != 0) ? 64'h4 : 64'd0)
+        | (((EXT_M != 0) && (DIVIDER != 0)) ? 64'h1000 : 64'd0);
+
+    // Whether a leaf's permission bits {D, A, U, X, W, R} allow an access
+    // of kind `acc` at privilege `prv` with SUM and MXR as given. S never
+    // executes from a U page; S reads and writes one only with SUM.
+    function pte_ok;
+        input [5:0] p;
+        input [1:0] acc;
+        input [1:0] prv;
+        input       sum;
+        input       mxr;
+        begin
+            pte_ok = p[4]
+                   & ((prv == PRV_U) ? p[3] : (~p[3] | (sum & (acc != ACC_X))))
+                   & ((acc == ACC_X) ? p[2]
+                    : (acc == ACC_R) ? (p[0] | (mxr & p[2]))
+                    :                  (p[1] & p[5]));
+        end
+    endfunction
+
+    // Every instruction address is held without its bit 0.
+
+    // -----------------------------------------------------------------
+    // Signals that cross stages, declared before their use.
+    // -----------------------------------------------------------------
+    wire        m_redirect;
+    wire [62:0] m_target;
+    wire        x_redirect;
+    wire [62:0] x_target;
+    wire        d_redirect;
+    wire [62:0] d_target;
+    wire        redirect    = m_redirect | x_redirect | d_redirect;
+    wire [62:0] redirect_pc = m_redirect ? m_target
+                            : x_redirect ? x_target
+                            :              d_target;
+
+    wire        d_go;
+    wire        x_go;
+    wire        m_free;
+    wire        m_flush;
+
+    // Privilege state the fetch needs.
+    reg  [1:0]  priv;
+    reg         satp_sv39;
+    reg  [43:0] satp_ppn;
+    reg         mstatus_sum;
+    reg         mstatus_mxr;
+
+    // The walker, as the fetch sees it.
+    wire        wk_idle;
+    wire        wk_ifault;     // a fetch walk ends in a page fault now
+    wire        wk_start_d;    // M starts a data walk now
+    wire        m_req_raw;     // M wants the data port now
+
+    // -----------------------------------------------------------------
+    // F: the fetch and its queue.
+    // -----------------------------------------------------------------
+    reg [62:0]  f_pc;
+    reg         f_stop;      // a fault was queued; fetch nothing more
+    reg         bus_busy;
+    reg         bus_stale;
+    reg [60:0]  bus_addr;    // the physical doubleword asked for
+
+    reg [127:0] q_data;      // up to eight half-words, the oldest lowest
+    reg [7:0]   q_flt;       // ... and whether each is a page fault
+    reg [3:0]   q_cnt;
+    reg [62:0]  q_pc;
+
+    // Translation of the fetch address.
+    wire        f_tr    = satp_sv39 & (priv != PRV_M);
+    wire [26:0] f_vpn   = f_pc[37:11];
+    wire        f_canon = (&f_pc[62:37]) | ~(|f_pc[62:37]);
+    wire        it_hit;
+    wire [43:0] it_ppn;
+    wire [5:0]  it_perm;
+    wire        f_iok   = ~f_tr | (f_canon & it_hit & pte_ok(it_perm, ACC_X, priv, 1'b0, 1'b0));
+    wire [60:0] f_pword = f_tr ? {8'd0, it_ppn, f_pc[10:2]} : f_pc[62:2];
+
+    wire [60:0] f_word = bus_busy ? bus_addr : f_pword;
+    wire        f_want = ~bus_busy & (q_cnt <= 4'd4) & ~f_stop;
+    assign imem_addr = {f_word, 3'b000};
+    assign imem_req  = bus_busy | (f_want & f_iok);
+
+    wire        f_done = imem_req & imem_ready;
+    wire        f_take = f_done & ~bus_stale & ~redirect;
+    // A fetch aimed into a doubleword keeps the half-words from there on.
+    wire [2:0]  f_n    = 3'd4 - {1'b0, f_pc[1:0]};
+    wire [63:0] f_data = imem_rdata >> {f_pc[1:0], 4'b0000};
+    wire        f_push = f_take | wk_ifault;
+    wire [63:0] f_in   = wk_ifault ? 64'd0 : f_data;
+    wire [3:0]  f_fl   = wk_ifault ? (4'b1111 >> f_pc[1:0]) : 4'b0000;
+
+    wire        d_c;
+    wire [1:0]  d_n     = d_go ? (d_c ? 2'd1 : 2'd2) : 2'd0;
+    wire [3:0]  q_left  = q_cnt - {2'b00, d_n};
+    wire [127:0] q_shift = (d_n == 2'd2) ? {32'd0, q_data[127:32]}
+                         : (d_n == 2'd1) ? {16'd0, q_data[127:16]}
+                         :                 q_data;
+    wire [7:0]  qf_shift = (d_n == 2'd2) ? {2'd0, q_flt[7:2]}
+                         : (d_n == 2'd1) ? {1'd0, q_flt[7:1]}
+                         :                 q_flt;
+    wire [127:0] q_merge = q_shift | ({64'd0, f_in} << {q_left[2:0], 4'b0000});
+    wire [7:0]  qf_merge = qf_shift | ({4'd0, f_fl} << q_left[2:0]);
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            f_pc      <= RESET_VECTOR[63:1];
+            f_stop    <= 1'b0;
+            bus_busy  <= 1'b0;
+            bus_stale <= 1'b0;
+            bus_addr  <= 61'd0;
+            q_data    <= 128'd0;
+            q_flt     <= 8'd0;
+            q_cnt     <= 4'd0;
+            q_pc      <= RESET_VECTOR[63:1];
+        end else begin
+            if (f_done) begin
+                bus_busy  <= 1'b0;
+                bus_stale <= 1'b0;
+            end else if (imem_req) begin
+                bus_busy <= 1'b1;
+                bus_addr <= f_word;
+                if (redirect) bus_stale <= 1'b1;
+            end
+
+            if (redirect) begin
+                q_data <= 128'd0;
+                q_flt  <= 8'd0;
+                q_cnt  <= 4'd0;
+                q_pc   <= redirect_pc;
+                f_pc   <= redirect_pc;
+                f_stop <= 1'b0;
+            end else begin
+                q_data <= f_push ? q_merge : q_shift;
+                q_flt  <= f_push ? qf_merge : qf_shift;
+                q_cnt  <= q_left + (f_push ? {1'b0, f_n} : 4'd0);
+                q_pc   <= q_pc + {61'd0, d_n};
+                if (f_push)    f_pc   <= {f_pc[62:2] + 61'd1, 2'b00};
+                if (wk_ifault) f_stop <= 1'b1;
+            end
+        end
+    end
+
+    // -----------------------------------------------------------------
+    // D: expand, decode, check, read the registers, predict.
+    // -----------------------------------------------------------------
+    wire [31:0] c_ir;
+    wire        c_illegal;
+    rv64imac_expand u_expand (
+        .c       (q_data[15:0]),
+        .ir      (c_ir),
+        .illegal (c_illegal)
+    );
+
+    assign d_c = has_c & (q_data[1:0] != 2'b11);
+    wire        d_has = d_c ? (q_cnt != 4'd0) : (q_cnt >= 4'd2);
+    wire [31:0] d_ir  = d_c ? c_ir : q_data[31:0];
+    // The instruction's half-words, or one of them, could not be fetched.
+    wire        d_fault    = q_flt[0] | (~d_c & q_flt[1]);
+    wire        d_fault_hi = ~q_flt[0];
+
+    wire [6:0] d_opc = d_ir[6:0];
+    wire [2:0] d_f3  = d_ir[14:12];
+    wire [6:0] d_f7  = d_ir[31:25];
+    wire [4:0] d_f5  = d_ir[31:27];
+
+    wire d_is_lui    = (d_opc == OP_LUI);
+    wire d_is_auipc  = (d_opc == OP_AUIPC);
+    wire d_is_jal    = (d_opc == OP_JAL);
+    wire d_is_jalr   = (d_opc == OP_JALR);
+    wire d_is_branch = (d_opc == OP_BRANCH);
+    wire d_is_load   = (d_opc == OP_LOAD);
+    wire d_is_store  = (d_opc == OP_STORE);
+    wire d_is_opimm  = (d_opc == OP_IMM);
+    wire d_is_opimm32 = (d_opc == OP_IMM32);
+    wire d_is_op     = (d_opc == OP_REG);
+    wire d_is_op32   = (d_opc == OP_REG32);
+    wire d_is_fence  = (d_opc == OP_FENCE);
+    wire d_is_system = (d_opc == OP_SYSTEM);
+    wire d_is_amo    = (d_opc == OP_AMO);
+
+    wire d_is_md     = (d_is_op | d_is_op32) & (d_f7 == 7'b0000001);
+    wire d_is_csr    = d_is_system & (d_f3[1:0] != 2'b00);
+    wire d_is_sfence = d_is_system & (d_f3 == 3'b000) & (d_f7 == 7'b0001001)
+                     & (d_ir[11:7] == 5'd0);
+    // ECALL, EBREAK, MRET, SRET and WFI are five whole words.
+    wire d_is_priv   = (d_ir == 32'h0000_0073) | (d_ir == 32'h0010_0073)
+                     | (d_ir == 32'h3020_0073) | (d_ir == 32'h1020_0073)
+                     | (d_ir == 32'h1050_0073) | d_is_sfence;
+    wire d_is_lr     = d_is_amo & (d_f5 == 5'b00010);
+    wire d_is_fencei = d_is_fence & (d_f3 == 3'b001);
+
+    // RV64 shifts take six bits of shamt: funct6 is 000000 or 010000.
+    wire d_imm_legal = (d_f3 == 3'b001) ? (d_ir[31:26] == 6'b000000)
+                     : (d_f3 == 3'b101) ? ((d_ir[31:26] == 6'b000000) | (d_ir[31:26] == 6'b010000))
+                     : 1'b1;
+    wire d_imm32_legal = (d_f3 == 3'b000)
+                       | ((d_f3 == 3'b001) & (d_f7 == 7'b0000000))
+                       | ((d_f3 == 3'b101) & ((d_f7 == 7'b0000000) | (d_f7 == 7'b0100000)));
+    wire d_op_legal  = (d_f7 == 7'b0000000)
+                     | ((d_f7 == 7'b0100000) & ((d_f3 == 3'b000) | (d_f3 == 3'b101)))
+                     | (d_is_md & (d_f3[2] ? has_div : has_m));
+    // OP-32: ADDW SLLW SRLW, SUBW SRAW, MULW and the four W divisions.
+    wire d_op32_legal = ((d_f7 == 7'b0000000) & ((d_f3 == 3'b000) | (d_f3 == 3'b001) | (d_f3 == 3'b101)))
+                      | ((d_f7 == 7'b0100000) & ((d_f3 == 3'b000) | (d_f3 == 3'b101)))
+                      | (d_is_md & (d_f3[2] ? has_div : (has_m & (d_f3 == 3'b000))));
+    wire d_amo_legal = has_a & ((d_f3 == 3'b010) | (d_f3 == 3'b011))
+                     & ((d_f5[1:0] == 2'b00) | (d_f5[4:2] == 3'b000))
+                     & (~d_is_lr | (d_ir[24:20] == 5'd0));
+
+    wire d_legal = ~d_fault & ~(d_c & c_illegal) & (
+          d_is_lui | d_is_auipc | d_is_jal
+        | (d_is_jalr    & (d_f3 == 3'b000))
+        | (d_is_branch  & (d_f3 != 3'b010) & (d_f3 != 3'b011))
+        | (d_is_load    & (d_f3 != 3'b111))
+        | (d_is_store   & (d_f3[2] == 1'b0))
+        | (d_is_opimm   & d_imm_legal)
+        | (d_is_opimm32 & d_imm32_legal)
+        | (d_is_op      & d_op_legal)
+        | (d_is_op32    & d_op32_legal)
+        | (d_is_fence   & ((d_f3 == 3'b000) | (d_f3 == 3'b001)))
+        | (d_is_amo     & d_amo_legal)
+        | d_is_csr | d_is_priv);
+
+    wire [31:0] d_imm_i = {{20{d_ir[31]}}, d_ir[31:20]};
+    wire [31:0] d_imm_s = {{20{d_ir[31]}}, d_ir[31:25], d_ir[11:7]};
+    wire [31:0] d_imm_b = {{19{d_ir[31]}}, d_ir[31], d_ir[7], d_ir[30:25], d_ir[11:8], 1'b0};
+    wire [31:0] d_imm_u = {d_ir[31:12], 12'b0};
+    wire [31:0] d_imm_j = {{11{d_ir[31]}}, d_ir[31], d_ir[19:12], d_ir[20], d_ir[30:21], 1'b0};
+
+    // Immediates are kept as 32 bits and sign extended where used.
+    reg [31:0] d_imm;
+    always @(*) begin
+        case (d_opc)
+            OP_STORE:         d_imm = d_imm_s;
+            OP_BRANCH:        d_imm = d_imm_b;
+            OP_LUI, OP_AUIPC: d_imm = d_imm_u;
+            OP_JAL:           d_imm = d_imm_j;
+            OP_AMO:           d_imm = 32'd0;
+            default:          d_imm = d_imm_i;
+        endcase
+    end
+
+    wire d_uses_rs1 = d_is_jalr | d_is_branch | d_is_load | d_is_store | d_is_opimm
+                    | d_is_opimm32 | d_is_op | d_is_op32 | d_is_amo | d_is_sfence
+                    | (d_is_csr & ~d_f3[2]);
+    wire d_uses_rs2 = d_is_branch | d_is_store | d_is_op | d_is_op32 | d_is_sfence
+                    | (d_is_amo & ~d_is_lr);
+    wire d_writes   = d_is_lui | d_is_auipc | d_is_jal | d_is_jalr | d_is_load
+                    | d_is_opimm | d_is_opimm32 | d_is_op | d_is_op32 | d_is_amo | d_is_csr;
+    wire [4:0] d_rs1 = (d_legal & d_uses_rs1) ? d_ir[19:15] : 5'd0;
+    wire [4:0] d_rs2 = (d_legal & d_uses_rs2) ? d_ir[24:20] : 5'd0;
+    wire [4:0] d_rd  = (d_legal & d_writes)   ? d_ir[11:7]  : 5'd0;
+
+    wire [62:0] d_bt = q_pc + {{32{d_imm[31]}}, d_imm[31:1]};
+    assign d_target  = d_bt;
+
+    wire [1:0] bht_rd;
+    wire       d_guess = (BRANCH_PRED == 2) ? bht_rd[1]
+                       : (BRANCH_PRED == 1) ? d_imm[31]
+                       :                      1'b0;
+    wire d_pred = (BRANCH_PRED != 0) & d_legal & (has_c | ~d_bt[0])
+                & (d_is_jal | (d_is_branch & d_guess));
+    assign d_redirect = d_go & d_pred;
+
+    // -----------------------------------------------------------------
+    // X registers.
+    // -----------------------------------------------------------------
+    reg        x_valid;
+    reg [62:0] x_pc;
+    reg [31:0] x_ir;
+    reg        x_c_r;
+    reg [31:0] x_imm;
+    reg [4:0]  x_rs1;
+    reg [4:0]  x_rs2;
+    reg [4:0]  x_rd;
+    reg        x_illegal;
+    reg        x_ipf;       // an instruction page fault ...
+    reg        x_ipf_hi;    // ... on the instruction's second half
+    reg        x_pred;
+    reg        x_lui;
+    reg        x_auipc;
+    reg        x_jal;
+    reg        x_jalr;
+    reg        x_branch;
+    reg        x_load;
+    reg        x_store;
+    reg        x_alu;
+    reg        x_word;      // an OP-32 or OP-IMM-32 instruction
+    reg        x_md_r;
+    reg        x_csr;
+    reg        x_priv;
+    reg        x_fencei;
+    reg        x_amo_r;
+    reg        x_use_imm;
+
+    wire x_c   = has_c & x_c_r;
+    wire x_md  = has_m & x_md_r;
+    wire x_amo = has_a & x_amo_r;
+
+    wire x_free = ~x_valid | x_go;
+    assign d_go = d_has & x_free & ~x_redirect & ~m_flush;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            x_valid   <= 1'b0;
+            x_pc      <= 63'd0;
+            x_ir      <= 32'd0;
+            x_c_r     <= 1'b0;
+            x_imm     <= 32'd0;
+            x_rs1     <= 5'd0;
+            x_rs2     <= 5'd0;
+            x_rd      <= 5'd0;
+            x_illegal <= 1'b0;
+            x_ipf     <= 1'b0;
+            x_ipf_hi  <= 1'b0;
+            x_pred    <= 1'b0;
+            x_lui     <= 1'b0;
+            x_auipc   <= 1'b0;
+            x_jal     <= 1'b0;
+            x_jalr    <= 1'b0;
+            x_branch  <= 1'b0;
+            x_load    <= 1'b0;
+            x_store   <= 1'b0;
+            x_alu     <= 1'b0;
+            x_word    <= 1'b0;
+            x_md_r    <= 1'b0;
+            x_csr     <= 1'b0;
+            x_priv    <= 1'b0;
+            x_fencei  <= 1'b0;
+            x_amo_r   <= 1'b0;
+            x_use_imm <= 1'b0;
+        end else if (m_flush) begin
+            x_valid <= 1'b0;
+        end else if (x_free) begin
+            x_valid <= d_go;
+            if (d_go) begin
+                x_pc      <= q_pc;
+                x_ir      <= d_ir;
+                x_c_r     <= d_c;
+                x_imm     <= d_imm;
+                x_rs1     <= d_rs1;
+                x_rs2     <= d_rs2;
+                x_rd      <= d_rd;
+                x_illegal <= ~d_legal & ~d_fault;
+                x_ipf     <= d_fault;
+                x_ipf_hi  <= d_fault_hi;
+                x_pred    <= d_pred;
+                x_lui     <= d_legal & d_is_lui;
+                x_auipc   <= d_legal & d_is_auipc;
+                x_jal     <= d_legal & d_is_jal;
+                x_jalr    <= d_legal & d_is_jalr;
+                x_branch  <= d_legal & d_is_branch;
+                x_load    <= d_legal & d_is_load;
+                x_store   <= d_legal & d_is_store;
+                x_alu     <= d_legal & (d_is_opimm | d_is_opimm32 | ((d_is_op | d_is_op32) & ~d_is_md));
+                x_word    <= d_is_opimm32 | d_is_op32;
+                x_md_r    <= d_legal & d_is_md;
+                x_csr     <= d_legal & d_is_csr;
+                x_priv    <= d_legal & d_is_priv;
+                x_fencei  <= d_legal & d_is_fencei;
+                x_amo_r   <= d_legal & d_is_amo;
+                x_use_imm <= ~(d_is_op | d_is_op32 | d_is_branch);
+            end
+        end
+    end
+
+    // -----------------------------------------------------------------
+    // The register file, read on the edge into X, written from W.
+    // -----------------------------------------------------------------
+    reg  [63:0] regs [0:31];
+    reg  [63:0] rf_q1;
+    reg  [63:0] rf_q2;
+    reg  [63:0] byp1;
+    reg  [63:0] byp2;
+    reg         byp1_v;
+    reg         byp2_v;
+
+    reg  [4:0]  w_rd;
+    reg  [63:0] w_result;
+    wire        rf_we = (w_rd != 5'd0);
+
+    wire byp_d1 = rf_we & (w_rd == d_rs1);
+    wire byp_d2 = rf_we & (w_rd == d_rs2);
+    wire byp_x1 = rf_we & (w_rd == x_rs1);
+    wire byp_x2 = rf_we & (w_rd == x_rs2);
+
+    always @(posedge clk) begin
+        if (d_go) begin
+            rf_q1 <= regs[d_rs1];
+            rf_q2 <= regs[d_rs2];
+        end
+        if (rf_we) regs[w_rd] <= w_result;
+    end
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            byp1   <= 64'd0;
+            byp2   <= 64'd0;
+            byp1_v <= 1'b0;
+            byp2_v <= 1'b0;
+        end else begin
+            if (d_go) begin
+                byp1_v <= byp_d1;
+                if (byp_d1) byp1 <= w_result;
+            end else if (byp_x1) begin
+                byp1_v <= 1'b1;
+                byp1   <= w_result;
+            end
+            if (d_go) begin
+                byp2_v <= byp_d2;
+                if (byp_d2) byp2 <= w_result;
+            end else if (byp_x2) begin
+                byp2_v <= 1'b1;
+                byp2   <= w_result;
+            end
+        end
+    end
+
+    // -----------------------------------------------------------------
+    // M registers, declared here because X forwards from them.
+    // -----------------------------------------------------------------
+    reg        m_valid;
+    reg [62:0] m_pc;
+    reg [62:0] m_npc;
+    reg [31:0] m_ir;
+    reg        m_c_r;
+    reg [4:0]  m_rd;
+    reg [63:0] m_result;   // the value, the virtual address, or the CSR operand
+    reg [63:0] m_sdata;
+    reg [7:0]  m_be;
+    reg        m_exc;      // an exception found in D or X ...
+    reg [3:0]  m_ecode;    // ... and its cause
+    reg        m_load;
+    reg        m_store;
+    reg        m_csr;
+    reg        m_priv;
+    reg        m_fencei;
+    reg        m_amo_r;
+
+    wire m_c   = has_c & m_c_r;
+    wire m_amo = has_a & m_amo_r;
+
+    wire m_late = m_load | m_csr | m_amo;
+
+    // -----------------------------------------------------------------
+    // X: forward, compute, decide.
+    // -----------------------------------------------------------------
+    wire x_fw1_m = m_valid & (m_rd != 5'd0) & (m_rd == x_rs1);
+    wire x_fw2_m = m_valid & (m_rd != 5'd0) & (m_rd == x_rs2);
+    wire x_fw1_w = rf_we & (w_rd == x_rs1);
+    wire x_fw2_w = rf_we & (w_rd == x_rs2);
+
+    wire [63:0] x_r1 = (x_rs1 == 5'd0) ? 64'd0
+                     : x_fw1_m ? m_result
+                     : x_fw1_w ? w_result
+                     : byp1_v  ? byp1
+                     :           rf_q1;
+    wire [63:0] x_r2 = (x_rs2 == 5'd0) ? 64'd0
+                     : x_fw2_m ? m_result
+                     : x_fw2_w ? w_result
+                     : byp2_v  ? byp2
+                     :           rf_q2;
+    wire x_ready = ~((x_fw1_m | x_fw2_m) & m_late);
+
+    wire [2:0] x_f3 = x_ir[14:12];
+    wire [6:0] x_f7 = x_ir[31:25];
+
+    wire [63:0] x_imm64 = {{32{x_imm[31]}}, x_imm};
+    wire [63:0] x_b     = x_use_imm ? x_imm64 : x_r2;
+
+    wire x_slt      = x_alu & ((x_f3 == 3'b010) | (x_f3 == 3'b011));
+    wire x_do_sub   = (x_alu & ~x_use_imm & x_f7[5] & (x_f3 == 3'b000)) | x_slt | x_branch;
+    wire x_cmp_sign = x_branch ? ~x_f3[1] : (x_f3 == 3'b010);
+
+    wire [64:0] x_a_ext  = {x_r1[63] & x_cmp_sign, x_r1};
+    wire [64:0] x_b_ext  = {x_b[63]  & x_cmp_sign, x_b};
+    wire [64:0] x_addsub = x_do_sub ? (x_a_ext - x_b_ext) : (x_a_ext + x_b_ext);
+    wire [63:0] x_sum    = x_addsub[63:0];
+    wire        x_less   = x_addsub[64];
+    wire        x_equal  = (x_r1 == x_b);
+
+    // Shifts: six bits of amount, five for the word forms, whose right
+    // shifts work on the low word extended as the shift wants it.
+    wire [5:0]  x_shamt    = x_word ? {1'b0, x_b[4:0]} : x_b[5:0];
+    wire        x_sra      = x_f7[5] & (x_f3 == 3'b101);
+    wire [63:0] x_shr_src  = ~x_word ? x_r1
+                           : x_sra  ? {{32{x_r1[31]}}, x_r1[31:0]}
+                           :          {32'd0, x_r1[31:0]};
+    wire [64:0] x_shr_in   = {x_sra & x_shr_src[63], x_shr_src};
+    wire [64:0] x_shr_full = $signed(x_shr_in) >>> x_shamt;
+    wire [63:0] x_shl      = x_r1 << x_shamt;
+
+    reg [63:0] x_alu_raw;
+    always @(*) begin
+        case (x_f3)
+            3'b000:  x_alu_raw = x_sum;
+            3'b001:  x_alu_raw = x_shl;
+            3'b010:  x_alu_raw = {63'd0, x_less};
+            3'b011:  x_alu_raw = {63'd0, x_less};
+            3'b100:  x_alu_raw = x_r1 ^ x_b;
+            3'b101:  x_alu_raw = x_shr_full[63:0];
+            3'b110:  x_alu_raw = x_r1 | x_b;
+            default: x_alu_raw = x_r1 & x_b;
+        endcase
+    end
+    wire [63:0] x_alu_out = x_word ? {{32{x_alu_raw[31]}}, x_alu_raw[31:0]} : x_alu_raw;
+
+    reg x_cond;
+    always @(*) begin
+        case (x_f3)
+            3'b000:  x_cond = x_equal;
+            3'b001:  x_cond = ~x_equal;
+            3'b100:  x_cond = x_less;
+            3'b101:  x_cond = ~x_less;
+            3'b110:  x_cond = x_less;
+            default: x_cond = ~x_less;
+        endcase
+    end
+
+    wire [62:0] x_pc_imm  = x_pc + {{32{x_imm[31]}}, x_imm[31:1]};
+    wire [62:0] x_pc_next = x_pc + (x_c ? 63'd1 : 63'd2);
+    wire        x_taken   = x_branch & x_cond;
+    wire [62:0] x_npc     = x_jalr              ? x_sum[63:1]
+                          : (x_jal | x_taken)   ? x_pc_imm
+                          :                       x_pc_next;
+    wire x_tgt_bad = ~has_c & (x_jal | x_jalr | x_taken) & x_npc[0];
+
+    // Data memory: size 0 byte, 1 half, 2 word, 3 doubleword.
+    wire [2:0] x_off    = x_sum[2:0];
+    wire [1:0] x_size   = x_amo ? {1'b1, x_f3[0]} : x_f3[1:0];
+    wire       x_is_mem = x_load | x_store | x_amo;
+    wire       x_mem_bad = x_is_mem & (((x_size == 2'd1) & x_off[0])
+                                     | ((x_size == 2'd2) & (x_off[1:0] != 2'b00))
+                                     | ((x_size == 2'd3) & (x_off != 3'b000)));
+    wire       x_amo_lr  = x_amo & (x_ir[31:27] == 5'b00010);
+
+    reg [7:0]  x_be;
+    reg [63:0] x_sdata;
+    always @(*) begin
+        case (x_size)
+            2'd3: begin
+                x_be    = 8'hFF;
+                x_sdata = x_r2;
+            end
+            2'd2: begin
+                x_be    = x_off[2] ? 8'hF0 : 8'h0F;
+                x_sdata = {2{x_r2[31:0]}};
+            end
+            2'd1: begin
+                x_be    = 8'h03 << x_off;
+                x_sdata = {4{x_r2[15:0]}};
+            end
+            default: begin
+                x_be    = 8'h01 << x_off;
+                x_sdata = {8{x_r2[7:0]}};
+            end
+        endcase
+    end
+
+    wire        md_done;
+    wire [63:0] md_result;
+    wire        x_md_wait = x_md & ~md_done;
+    generate
+        if (EXT_M != 0) begin : g_muldiv
+            rv64imac_muldiv #(
+                .DIVIDER  (DIVIDER),
+                .MUL_FAST (MUL_FAST)
+            ) u_muldiv (
+                .clk    (clk),
+                .rst_n  (rst_n),
+                .start  (x_valid & x_md & x_ready & ~md_done),
+                .clear  (x_go | m_flush),
+                .op     (x_f3),
+                .word   (x_word),
+                .a_in   (x_r1),
+                .b_in   (x_r2),
+                .done   (md_done),
+                .result (md_result)
+            );
+        end else begin : g_no_muldiv
+            assign md_done   = 1'b1;
+            assign md_result = 64'd0;
+        end
+    endgenerate
+
+    wire       x_exc   = x_ipf | x_illegal | x_tgt_bad | x_mem_bad;
+    wire [3:0] x_ecode = x_ipf     ? 4'd12
+                       : x_illegal ? 4'd2
+                       : x_tgt_bad ? 4'd0
+                       : (x_load | x_amo_lr) ? 4'd4
+                       :                       4'd6;
+
+    reg [63:0] x_result;
+    always @(*) begin
+        if      (x_ipf)           x_result = {x_pc + {62'd0, x_ipf_hi}, 1'b0};
+        else if (x_tgt_bad)       x_result = {x_npc, 1'b0};
+        else if (x_is_mem)        x_result = x_sum;
+        else if (x_lui)           x_result = x_imm64;
+        else if (x_auipc)         x_result = {x_pc_imm, 1'b0};
+        else if (x_jal | x_jalr)  x_result = {x_pc_next, 1'b0};
+        else if (x_md)            x_result = md_result;
+        else if (x_csr)           x_result = x_f3[2] ? {59'd0, x_ir[19:15]} : x_r1;
+        else                      x_result = x_alu_out;
+    end
+
+    assign x_go = x_valid & x_ready & ~x_md_wait & m_free & ~m_flush;
+
+    assign x_redirect = x_go & ~x_exc
+                      & ((x_branch & (x_taken != x_pred)) | (x_jal & ~x_pred) | x_jalr);
+    assign x_target   = x_jalr              ? x_sum[63:1]
+                      : (x_branch & x_pred) ? x_pc_next
+                      :                       x_pc_imm;
+
+    generate
+        if (BRANCH_PRED == 2) begin : g_bht
+            localparam BHT_N = 1 << BHT_BITS;
+            reg  [2*BHT_N-1:0] bht;
+            wire [BHT_BITS-1:0] bht_ri = q_pc[BHT_BITS-1:0];
+            wire [BHT_BITS-1:0] bht_wi = x_pc[BHT_BITS-1:0];
+            wire [1:0] bht_old = bht[{bht_wi, 1'b0} +: 2];
+            wire [1:0] bht_new = x_taken ? ((bht_old == 2'd3) ? 2'd3 : bht_old + 2'd1)
+                                         : ((bht_old == 2'd0) ? 2'd0 : bht_old - 2'd1);
+            assign bht_rd = bht[{bht_ri, 1'b0} +: 2];
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    bht <= {(2*BHT_N){1'b0}};
+                end else if (x_go & x_branch) begin
+                    bht[{bht_wi, 1'b0} +: 2] <= bht_new;
+                end
+            end
+        end else begin : g_no_bht
+            assign bht_rd = 2'b00;
+        end
+    endgenerate
+
+    // -----------------------------------------------------------------
+    // M: the commit point.
+    // -----------------------------------------------------------------
+    wire [2:0]  m_f3   = m_ir[14:12];
+    wire [4:0]  m_f5   = m_ir[31:27];
+    wire [11:0] m_csra = m_ir[31:20];
+    wire m_lr     = m_amo & (m_f5 == 5'b00010);
+    wire m_sc     = m_amo & (m_f5 == 5'b00011);
+    wire m_rmw    = m_amo & ~m_lr & ~m_sc;
+    wire m_amo_w  = ~m_f3[0];
+    wire m_sfence = m_priv & (m_ir[31:25] == 7'b0001001);
+    wire m_ecall  = m_priv & ~m_sfence & (m_ir[31:20] == 12'h000);
+    wire m_ebreak = m_priv & ~m_sfence & (m_ir[31:20] == 12'h001);
+    wire m_mret   = m_priv & ~m_sfence & (m_ir[31:20] == 12'h302);
+    wire m_sret   = m_priv & ~m_sfence & (m_ir[31:20] == 12'h102);
+    wire m_wfi    = m_priv & ~m_sfence & (m_ir[31:20] == 12'h105);
+
+    // ---- CSR state ----------------------------------------------------
+    reg        mstatus_sie;
+    reg        mstatus_mie;
+    reg        mstatus_spie;
+    reg        mstatus_mpie;
+    reg        mstatus_spp;
+    reg [1:0]  mstatus_mpp;
+    reg        mstatus_mprv;
+    reg        mstatus_tvm;
+    reg        mstatus_tw;
+    reg        mstatus_tsr;
+    reg [61:0] mtvec_base;
+    reg        mtvec_vec;
+    reg [61:0] stvec_base;
+    reg        stvec_vec;
+    reg [15:0] medeleg_r;
+    reg        mideleg_ss;
+    reg        mideleg_st;
+    reg        mideleg_se;
+    reg [2:0]  mcen;           // TM is bit 1: IR, TM, CY
+    reg [2:0]  scen;
+    reg [63:0] mscratch_r;
+    reg [63:0] sscratch_r;
+    reg [62:0] mepc_r;
+    reg [62:0] sepc_r;
+    reg        mcause_int;
+    reg [3:0]  mcause_code;
+    reg        scause_int;
+    reg [3:0]  scause_code;
+    reg [63:0] mtval_r;
+    reg [63:0] stval_r;
+    reg        mie_ss, mie_ms, mie_st, mie_mt, mie_se, mie_me;
+    reg        mip_ss, mip_st, mip_se;
+    reg [63:0] mcycle_r;
+    reg [63:0] minstret_r;
+    reg        resv_v;
+    reg [60:0] resv_addr;
+    reg        m_busy;
+    reg        m_pf;           // a walk for this instruction found a page fault
+    reg        amo_ph;
+    reg [63:0] amo_q;
+
+    // Which exceptions may be delegated: not 10, 11 (ECALL from M) or 14.
+    localparam [15:0] MEDELEG_MASK = 16'hB3FF;
+
+    wire [63:0] mstatus_w = {28'd0, 2'b10, 2'b10, 9'd0, mstatus_tsr, mstatus_tw, mstatus_tvm,
+                             mstatus_mxr, mstatus_sum, mstatus_mprv, 4'd0, mstatus_mpp, 2'd0,
+                             mstatus_spp, mstatus_mpie, 1'b0, mstatus_spie, 1'b0, mstatus_mie,
+                             1'b0, mstatus_sie, 1'b0};
+    // sstatus: SIE, SPIE, UBE, SPP, VS, FS, XS, SUM, MXR, UXL, SD.
+    localparam [63:0] SSTATUS_MASK = 64'h8000_0003_000D_E762;
+    wire [63:0] sstatus_w = mstatus_w & SSTATUS_MASK;
+
+    wire        seip     = mip_se | irq_s_external;
+    wire [63:0] mip_w    = {52'd0, irq_external, 1'b0, seip, 1'b0, irq_timer, 1'b0, mip_st,
+                            1'b0, irq_software, 1'b0, mip_ss, 1'b0};
+    // What CSRRS and CSRRC modify: SEIP is its software bit alone.
+    wire [63:0] mip_sw   = {mip_w[63:10], mip_se, mip_w[8:0]};
+    wire [63:0] mie_w    = {52'd0, mie_me, 1'b0, mie_se, 1'b0, mie_mt, 1'b0, mie_st,
+                            1'b0, mie_ms, 1'b0, mie_ss, 1'b0};
+    wire [63:0] mideleg_w = {54'd0, mideleg_se, 3'd0, mideleg_st, 3'd0, mideleg_ss, 1'b0};
+    wire [63:0] mepc_w    = {mepc_r[62:1], mepc_r[0] & has_c, 1'b0};
+    wire [63:0] sepc_w    = {sepc_r[62:1], sepc_r[0] & has_c, 1'b0};
+    wire [63:0] mcause_w  = {mcause_int, 59'd0, mcause_code};
+    wire [63:0] scause_w  = {scause_int, 59'd0, scause_code};
+    wire [63:0] satp_w    = {satp_sv39, 19'd0, satp_ppn};
+
+    // The privilege data accesses are made with.
+    wire [1:0]  eff_prv   = mstatus_mprv ? mstatus_mpp : priv;
+
+    // ---- CSR access -----------------------------------------------------
+    wire csr_lo5_hpm = (m_csra[4:0] >= 5'd3);
+    wire csr_is_hpm  = csr_lo5_hpm
+                     & ((m_csra[11:5] == 7'b1011_000) | (m_csra[11:5] == 7'b0011_001)
+                      | (m_csra[11:5] == 7'b1100_000));
+
+    reg [63:0] csr_rdata;
+    reg        csr_known;
+    always @(*) begin
+        csr_rdata = 64'd0;
+        csr_known = 1'b1;
+        case (m_csra)
+            12'h100: csr_rdata = sstatus_w;
+            12'h104: csr_rdata = mie_w & mideleg_w;
+            12'h105: csr_rdata = {stvec_base, 1'b0, stvec_vec};
+            12'h106: csr_rdata = {61'd0, scen};
+            12'h10A: csr_rdata = 64'd0;                 // senvcfg
+            12'h140: csr_rdata = sscratch_r;
+            12'h141: csr_rdata = sepc_w;
+            12'h142: csr_rdata = scause_w;
+            12'h143: csr_rdata = stval_r;
+            12'h144: csr_rdata = mip_w & mideleg_w;
+            12'h180: csr_rdata = satp_w;
+            12'h300: csr_rdata = mstatus_w;
+            12'h301: csr_rdata = MISA;
+            12'h302: csr_rdata = {48'd0, medeleg_r};
+            12'h303: csr_rdata = mideleg_w;
+            12'h304: csr_rdata = mie_w;
+            12'h305: csr_rdata = {mtvec_base, 1'b0, mtvec_vec};
+            12'h306: csr_rdata = {61'd0, mcen};
+            12'h30A: csr_rdata = 64'd0;                 // menvcfg
+            12'h320: csr_rdata = 64'd0;                 // mcountinhibit
+            12'h340: csr_rdata = mscratch_r;
+            12'h341: csr_rdata = mepc_w;
+            12'h342: csr_rdata = mcause_w;
+            12'h343: csr_rdata = mtval_r;
+            12'h344: csr_rdata = mip_w;
+            12'hB00, 12'hC00: csr_rdata = mcycle_r;
+            12'hC01: csr_rdata = mtime;
+            12'hB02, 12'hC02: csr_rdata = minstret_r;
+            12'hF11, 12'hF12, 12'hF13, 12'hF14, 12'hF15: csr_rdata = 64'd0;
+            default: csr_known = csr_is_hpm;
+        endcase
+    end
+
+    // Bits 9:8 of the address are the lowest privilege that may touch it,
+    // bits 11:10 = 11 make it read-only. The counters at C00..C1F are
+    // gated by `mcounteren` below M and by `scounteren` too in U.
+    wire csr_is_ucnt = (m_csra[11:5] == 7'b1100_000);
+    wire cnt_m = (m_csra[4:0] == 5'd0) ? mcen[0]
+               : (m_csra[4:0] == 5'd1) ? mcen[1]
+               : (m_csra[4:0] == 5'd2) ? mcen[2]
+               :                         1'b0;
+    wire cnt_s = (m_csra[4:0] == 5'd0) ? scen[0]
+               : (m_csra[4:0] == 5'd1) ? scen[1]
+               : (m_csra[4:0] == 5'd2) ? scen[2]
+               :                         1'b0;
+    wire csr_cnt_ok  = ~csr_is_ucnt | (priv == PRV_M) | (cnt_m & ((priv == PRV_S) | cnt_s));
+    wire csr_prv_ok  = (priv >= m_csra[9:8]);
+    wire csr_tvm_bad = (m_csra == 12'h180) & (priv == PRV_S) & mstatus_tvm;
+    wire csr_wsel    = (m_f3[1:0] == 2'b01);
+    wire csr_wr      = csr_wsel | (m_ir[19:15] != 5'd0);
+    wire csr_bad     = ~csr_known | (csr_wr & (m_csra[11:10] == 2'b11))
+                     | ~csr_prv_ok | ~csr_cnt_ok | csr_tvm_bad;
+
+    wire [63:0] csr_old = (m_csra == 12'h344) ? mip_sw : csr_rdata;
+    reg  [63:0] csr_wdata;
+    always @(*) begin
+        case (m_f3[1:0])
+            2'b01:   csr_wdata = m_result;
+            2'b10:   csr_wdata = csr_old | m_result;
+            default: csr_wdata = csr_old & ~m_result;
+        endcase
+    end
+
+    // ---- interrupts -------------------------------------------------------
+    wire [11:0] irq_pend = mip_w[11:0] & mie_w[11:0];
+    wire        m_irq_en = (priv != PRV_M) | mstatus_mie;
+    wire        s_irq_en = (priv == PRV_U) | ((priv == PRV_S) & mstatus_sie);
+    wire [11:0] irq_to_m = irq_pend & ~mideleg_w[11:0] & {12{m_irq_en}};
+    wire [11:0] irq_to_s = irq_pend & mideleg_w[11:0] & {12{s_irq_en}};
+    wire        irq_s    = (irq_to_m == 12'd0);
+    wire [11:0] irq_set  = irq_s ? irq_to_s : irq_to_m;
+    wire        irq_any  = (irq_set != 12'd0);
+    wire [3:0]  irq_code = irq_set[11] ? 4'd11
+                         : irq_set[3]  ? 4'd3
+                         : irq_set[7]  ? 4'd7
+                         : irq_set[9]  ? 4'd9
+                         : irq_set[1]  ? 4'd1
+                         :               4'd5;
+    wire m_irq = m_valid & irq_any & ~m_busy;
+
+    wire m_ill = m_exc ? 1'b0
+               : (m_csr & csr_bad)
+               | (m_mret & (priv != PRV_M))
+               | (m_sret & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tsr)))
+               | (m_wfi & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tw)))
+               | (m_sfence & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tvm)));
+    wire m_exc_any = m_valid & ~m_irq & (m_exc | m_ill | m_ecall | m_ebreak | m_pf);
+
+    // A store, SC or AMO is a store for translation and faults.
+    wire m_is_st = m_store | (m_amo & ~m_lr);
+
+    reg [3:0]  exc_code;
+    reg [63:0] exc_tval;
+    always @(*) begin
+        if (m_exc) begin
+            exc_code = m_ecode;
+            exc_tval = (m_ecode == 4'd2) ? {32'd0, m_ir} : m_result;
+        end else if (m_ill) begin
+            exc_code = 4'd2;
+            exc_tval = {32'd0, m_ir};
+        end else if (m_pf) begin
+            exc_code = m_is_st ? 4'd15 : 4'd13;
+            exc_tval = m_result;
+        end else if (m_ebreak) begin
+            exc_code = 4'd3;
+            exc_tval = {m_pc, 1'b0};
+        end else begin
+            exc_code = (priv == PRV_M) ? 4'd11 : (priv == PRV_S) ? 4'd9 : 4'd8;
+            exc_tval = 64'd0;
+        end
+    end
+
+    wire        m_trap    = m_irq | m_exc_any;
+    wire [3:0]  trap_code = m_irq ? irq_code : exc_code;
+    // Taken in S: from S or U, and delegated.
+    wire        trap_s    = (priv != PRV_M) & (m_irq ? irq_s : medeleg_r[exc_code]);
+    wire [61:0] trap_base = trap_s
+                          ? stvec_base + ((stvec_vec & m_irq) ? {58'd0, irq_code} : 62'd0)
+                          : mtvec_base + ((mtvec_vec & m_irq) ? {58'd0, irq_code} : 62'd0);
+
+    // ---- data translation ---------------------------------------------------
+    wire        m_mem   = m_load | m_store | m_amo;
+    wire        m_tr    = satp_sv39 & (eff_prv != PRV_M);
+    wire        m_canon = (&m_result[63:38]) | ~(|m_result[63:38]);
+    wire [26:0] m_vpn_w = m_result[38:12];
+    wire [1:0]  m_acc   = m_is_st ? ACC_W : ACC_R;
+    wire        dt_hit;
+    wire [43:0] dt_ppn;
+    wire [5:0]  dt_perm;
+    wire        m_xok   = ~m_tr | (m_canon & dt_hit
+                        & pte_ok(dt_perm, m_acc, eff_prv, mstatus_sum, mstatus_mxr));
+    wire [63:0] m_pa    = m_tr ? {8'd0, dt_ppn, m_result[11:0]} : m_result;
+
+    // ---- data memory ----------------------------------------------------
+    wire sc_ok   = resv_v & (resv_addr == m_pa[63:3]);
+    wire m_asks  = m_load | m_store | m_lr | (m_sc & sc_ok) | m_rmw;
+    assign m_req_raw = m_valid & ~m_trap & m_asks & m_xok;
+    wire m_req   = m_req_raw & wk_idle;
+    wire m_write = m_store | m_sc | (m_rmw & amo_ph);
+
+    // AMO operands: a word is taken sign extended, which orders signed
+    // and unsigned 32-bit values the same as their 64-bit extensions.
+    wire [63:0] amo_b    = m_amo_w ? {{32{m_sdata[31]}}, m_sdata[31:0]} : m_sdata;
+    reg  [63:0] amo_new;
+    wire        amo_lt_s = ($signed(amo_q) < $signed(amo_b));
+    wire        amo_lt_u = (amo_q < amo_b);
+    always @(*) begin
+        case (m_f5[4:2])
+            3'b000:  amo_new = m_f5[0] ? amo_b : (amo_q + amo_b);   // AMOSWAP, AMOADD
+            3'b001:  amo_new = amo_q ^ amo_b;
+            3'b011:  amo_new = amo_q & amo_b;
+            3'b010:  amo_new = amo_q | amo_b;
+            3'b100:  amo_new = amo_lt_s ? amo_q : amo_b;            // AMOMIN
+            3'b101:  amo_new = amo_lt_s ? amo_b : amo_q;            // AMOMAX
+            3'b110:  amo_new = amo_lt_u ? amo_q : amo_b;            // AMOMINU
+            default: amo_new = amo_lt_u ? amo_b : amo_q;            // AMOMAXU
+        endcase
+    end
+    wire [63:0] m_wdata = m_rmw ? (m_amo_w ? {2{amo_new[31:0]}} : amo_new) : m_sdata;
+
+    // ---- the page-table walker --------------------------------------------
+    // One walk at a time, for M's data access or for the fetch, on the
+    // data port. A walk for the fetch that a redirect overtakes runs to
+    // its end (a request cannot be withdrawn) and its fault is dropped.
+    reg         wk_busy;
+    reg         wk_src_i;
+    reg         wk_stale;
+    reg [1:0]   wk_lvl;
+    reg [26:0]  wk_vpn;
+    reg [1:0]   wk_acc;
+    reg [52:0]  wk_a;          // the PTE's physical doubleword address
+
+    assign wk_idle = ~wk_busy;
+    assign wk_start_d = wk_idle & m_valid & ~m_trap & m_mem & ~m_xok;
+    wire   wk_start_i = wk_idle & ~wk_start_d & f_want & ~f_iok & ~m_req_raw & ~redirect;
+    wire   wk_start   = wk_start_d | wk_start_i;
+    wire   st_canon   = wk_start_d ? m_canon : f_canon;
+    wire [26:0] st_vpn = wk_start_d ? m_vpn_w : f_vpn;
+
+    wire [63:0] pte      = dmem_rdata;
+    wire [5:0]  pte_perm = {pte[7:6], pte[4:1]};
+    wire        pte_bad  = ~pte[0] | (~pte[1] & pte[2]) | (pte[63:54] != 10'd0);
+    wire        pte_leaf = pte[1] | pte[3];
+    wire        pte_mis  = (wk_lvl == 2'd2) ? (pte[27:10] != 18'd0)
+                         : (wk_lvl == 2'd1) ? (pte[18:10] != 9'd0)
+                         :                    1'b0;
+    wire [1:0]  wk_prv   = wk_src_i ? priv : eff_prv;
+    wire        leaf_ok  = ~pte_mis & pte_ok(pte_perm, wk_acc, wk_prv, mstatus_sum, mstatus_mxr);
+    wire        wk_step  = wk_busy & dmem_ready;
+    wire        wk_end   = wk_step & (pte_bad | pte_leaf | (wk_lvl == 2'd0));
+    wire        wk_fill  = wk_step & ~pte_bad & pte_leaf & leaf_ok;
+    // A walk ends in a fault now: an address that is not canonical (at
+    // the start, with no read), or a PTE that is invalid, reserved, a
+    // pointer at level 0, a misaligned superpage, or a leaf whose
+    // permissions or A / D forbid the access.
+    wire        wk_fault = (wk_start & ~st_canon) | (wk_end & ~wk_fill);
+    wire        wk_src   = wk_busy ? wk_src_i : wk_start_i;
+    assign wk_ifault = wk_fault & wk_src & ~(wk_busy & wk_stale) & ~redirect;
+    wire        wk_dfault = wk_fault & ~wk_src;
+
+    wire [8:0]  wk_next_idx = (wk_lvl == 2'd2) ? wk_vpn[17:9] : wk_vpn[8:0];
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            wk_busy  <= 1'b0;
+            wk_src_i <= 1'b0;
+            wk_stale <= 1'b0;
+            wk_lvl   <= 2'd0;
+            wk_vpn   <= 27'd0;
+            wk_acc   <= 2'd0;
+            wk_a     <= 53'd0;
+        end else if (wk_busy) begin
+            if (redirect & wk_src_i) wk_stale <= 1'b1;
+            if (wk_step) begin
+                if (wk_end) begin
+                    wk_busy <= 1'b0;
+                end else begin
+                    wk_lvl <= wk_lvl - 2'd1;
+                    wk_a   <= {pte[53:10], wk_next_idx};
+                end
+            end
+        end else if (wk_start & st_canon) begin
+            wk_busy  <= 1'b1;
+            wk_src_i <= ~wk_start_d;
+            wk_stale <= 1'b0;
+            wk_lvl   <= 2'd2;
+            wk_vpn   <= st_vpn;
+            wk_acc   <= wk_start_d ? m_acc : ACC_X;
+            wk_a     <= {satp_ppn, st_vpn[26:18]};
+        end
+    end
+
+    wire tlb_flush;
+
+    rv64imac_tlb #(.BITS(TLB_BITS)) u_itlb (
+        .clk   (clk),
+        .rst_n (rst_n),
+        .flush (tlb_flush),
+        .vpn   (f_vpn),
+        .hit   (it_hit),
+        .ppn   (it_ppn),
+        .perm  (it_perm),
+        .we    (wk_fill & wk_src_i),
+        .wvpn  (wk_vpn),
+        .wlvl  (wk_lvl),
+        .wppn  (pte[53:10]),
+        .wperm (pte_perm)
+    );
+
+    rv64imac_tlb #(.BITS(TLB_BITS)) u_dtlb (
+        .clk   (clk),
+        .rst_n (rst_n),
+        .flush (tlb_flush),
+        .vpn   (m_vpn_w),
+        .hit   (dt_hit),
+        .ppn   (dt_ppn),
+        .perm  (dt_perm),
+        .we    (wk_fill & ~wk_src_i),
+        .wvpn  (wk_vpn),
+        .wlvl  (wk_lvl),
+        .wppn  (pte[53:10]),
+        .wperm (pte_perm)
+    );
+
+    // ---- the data port: the walker's, or M's ---------------------------------
+    assign dmem_addr  = wk_busy ? {8'd0, wk_a, 3'b000} : {m_pa[63:3], 3'b000};
+    assign dmem_req   = wk_busy | m_req;
+    assign dmem_we    = m_req & m_write;
+    assign dmem_be    = (~wk_busy & m_write) ? m_be : 8'hFF;
+    assign dmem_wdata = wk_busy ? 64'd0 : m_wdata;
+
+    wire [2:0]  m_off   = m_result[2:0];
+    wire [31:0] ld_word = m_off[2] ? dmem_rdata[63:32] : dmem_rdata[31:0];
+    wire [15:0] ld_half = m_off[1] ? ld_word[31:16] : ld_word[15:0];
+    wire [7:0]  ld_byte = m_off[0] ? ld_half[15:8]  : ld_half[7:0];
+    reg  [63:0] ld_data;
+    always @(*) begin
+        if (m_amo) begin
+            ld_data = m_amo_w ? {{32{ld_word[31]}}, ld_word} : dmem_rdata;
+        end else begin
+            case (m_f3)
+                3'b000:  ld_data = {{56{ld_byte[7]}}, ld_byte};
+                3'b001:  ld_data = {{48{ld_half[15]}}, ld_half};
+                3'b010:  ld_data = {{32{ld_word[31]}}, ld_word};
+                3'b100:  ld_data = {56'd0, ld_byte};
+                3'b101:  ld_data = {48'd0, ld_half};
+                3'b110:  ld_data = {32'd0, ld_word};
+                default: ld_data = dmem_rdata;
+            endcase
+        end
+    end
+
+    // ---- completion -------------------------------------------------------
+    wire wfi_wake  = (irq_pend != 12'd0);
+    wire m_satp_w  = m_csr & csr_wr & (m_csra == 12'h180);
+    // SFENCE.VMA and a write to satp wait for a walk under way to end,
+    // so that nothing it finds is filled after the flush.
+    wire m_serial  = m_sfence | m_satp_w;
+    wire m_done    = m_valid & ~m_trap
+                   & (m_mem ? (m_xok & (~m_asks | (m_req & dmem_ready & (~m_rmw | amo_ph))))
+                      : m_wfi ? wfi_wake
+                      : m_serial ? wk_idle
+                      :         1'b1);
+    wire m_leave   = m_done | m_trap;
+    assign m_free  = ~m_valid | m_leave;
+
+    wire m_do_mret   = m_done & m_mret;
+    wire m_do_sret   = m_done & m_sret;
+    wire m_do_fence  = m_done & (m_fencei | m_serial);
+    assign tlb_flush  = m_done & m_serial;
+    assign m_redirect = m_trap | m_do_mret | m_do_sret | m_do_fence;
+    assign m_flush    = m_redirect;
+    assign m_target   = m_trap    ? {trap_base, 1'b0}
+                      : m_do_mret ? mepc_w[63:1]
+                      : m_do_sret ? sepc_w[63:1]
+                      :             m_npc;
+
+    reg [63:0] m_wb;
+    always @(*) begin
+        if      (m_rmw)          m_wb = amo_q;
+        else if (m_sc)           m_wb = {63'd0, ~sc_ok};
+        else if (m_load | m_lr)  m_wb = ld_data;
+        else if (m_csr)          m_wb = csr_rdata;
+        else                     m_wb = m_result;
+    end
+
+    wire csr_we = m_done & m_csr & csr_wr;
+
+    // ---- W and the trace --------------------------------------------------
+    reg        w_valid;
+    reg        w_trap;
+    reg        w_trapped;
+    reg [62:0] w_pc;
+    reg        intr_next;
+
+    assign dbg_pc     = {w_pc, 1'b0};
+    assign dbg_retire = w_valid & ~w_trap;
+    assign dbg_trap   = w_trapped;
+    assign sleep      = m_valid & m_wfi & m_busy;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            m_valid  <= 1'b0;
+            m_pc     <= 63'd0;
+            m_npc    <= 63'd0;
+            m_ir     <= 32'd0;
+            m_c_r    <= 1'b0;
+            m_rd     <= 5'd0;
+            m_result <= 64'd0;
+            m_sdata  <= 64'd0;
+            m_be     <= 8'd0;
+            m_exc    <= 1'b0;
+            m_ecode  <= 4'd0;
+            m_load   <= 1'b0;
+            m_store  <= 1'b0;
+            m_csr    <= 1'b0;
+            m_priv   <= 1'b0;
+            m_fencei <= 1'b0;
+            m_amo_r  <= 1'b0;
+            m_busy   <= 1'b0;
+            m_pf     <= 1'b0;
+            amo_ph   <= 1'b0;
+            amo_q    <= 64'd0;
+
+            w_valid   <= 1'b0;
+            w_trap    <= 1'b0;
+            w_trapped <= 1'b0;
+            w_pc      <= 63'd0;
+            w_rd      <= 5'd0;
+            w_result  <= 64'd0;
+            intr_next <= 1'b0;
+
+            priv          <= PRV_M;
+            mstatus_sie   <= 1'b0;
+            mstatus_mie   <= 1'b0;
+            mstatus_spie  <= 1'b0;
+            mstatus_mpie  <= 1'b0;
+            mstatus_spp   <= 1'b0;
+            mstatus_mpp   <= PRV_M;
+            mstatus_mprv  <= 1'b0;
+            mstatus_sum   <= 1'b0;
+            mstatus_mxr   <= 1'b0;
+            mstatus_tvm   <= 1'b0;
+            mstatus_tw    <= 1'b0;
+            mstatus_tsr   <= 1'b0;
+            mtvec_base    <= 62'd0;
+            mtvec_vec     <= 1'b0;
+            stvec_base    <= 62'd0;
+            stvec_vec     <= 1'b0;
+            medeleg_r     <= 16'd0;
+            mideleg_ss    <= 1'b0;
+            mideleg_st    <= 1'b0;
+            mideleg_se    <= 1'b0;
+            mcen          <= 3'd0;
+            scen          <= 3'd0;
+            mscratch_r    <= 64'd0;
+            sscratch_r    <= 64'd0;
+            mepc_r        <= 63'd0;
+            sepc_r        <= 63'd0;
+            mcause_int    <= 1'b0;
+            mcause_code   <= 4'd0;
+            scause_int    <= 1'b0;
+            scause_code   <= 4'd0;
+            mtval_r       <= 64'd0;
+            stval_r       <= 64'd0;
+            mie_ss        <= 1'b0;
+            mie_ms        <= 1'b0;
+            mie_st        <= 1'b0;
+            mie_mt        <= 1'b0;
+            mie_se        <= 1'b0;
+            mie_me        <= 1'b0;
+            mip_ss        <= 1'b0;
+            mip_st        <= 1'b0;
+            mip_se        <= 1'b0;
+            satp_sv39     <= 1'b0;
+            satp_ppn      <= 44'd0;
+            mcycle_r      <= 64'd0;
+            minstret_r    <= 64'd0;
+            resv_v        <= 1'b0;
+            resv_addr     <= 61'd0;
+        end else begin
+            // -- the M register --
+            if (m_free) begin
+                m_valid <= x_go;
+                m_busy  <= 1'b0;
+                m_pf    <= 1'b0;
+                amo_ph  <= 1'b0;
+                if (x_go) begin
+                    m_pc     <= x_pc;
+                    m_npc    <= x_npc;
+                    m_ir     <= x_ir;
+                    m_c_r    <= x_c;
+                    m_rd     <= x_exc ? 5'd0 : x_rd;
+                    m_result <= x_result;
+                    m_sdata  <= x_sdata;
+                    m_be     <= x_be;
+                    m_exc    <= x_exc;
+                    m_ecode  <= x_ecode;
+                    m_load   <= x_load;
+                    m_store  <= x_store;
+                    m_csr    <= x_csr;
+                    m_priv   <= x_priv;
+                    m_fencei <= x_fencei;
+                    m_amo_r  <= x_amo;
+                end
+            end else begin
+                m_busy <= 1'b1;
+                if (wk_dfault) m_pf <= 1'b1;
+                if (m_req & dmem_ready & m_rmw & ~amo_ph) begin
+                    amo_ph <= 1'b1;
+                    amo_q  <= ld_data;
+                end
+            end
+
+            // -- W --
+            w_valid   <= m_done | m_exc_any;
+            w_trap    <= m_exc_any;
+            w_trapped <= m_trap;
+            if (m_leave) w_pc <= m_pc;
+            w_rd      <= m_done ? m_rd : 5'd0;
+            w_result  <= m_wb;
+            if (m_irq)                    intr_next <= 1'b1;
+            else if (m_done | m_exc_any)  intr_next <= m_exc_any;
+
+            // -- counters --
+            mcycle_r <= (csr_we & (m_csra == 12'hB00)) ? csr_wdata : mcycle_r + 64'd1;
+            if (csr_we & (m_csra == 12'hB02)) minstret_r <= csr_wdata;
+            else if (m_done)                  minstret_r <= minstret_r + 64'd1;
+
+            // -- the reservation --
+            if (m_trap | m_do_mret | m_do_sret | (m_done & m_sc)) begin
+                resv_v <= 1'b0;
+            end else if (m_done & m_lr) begin
+                resv_v    <= 1'b1;
+                resv_addr <= m_pa[63:3];
+            end
+
+            // -- CSR writes, then what a trap or xRET does to them --
+            if (csr_we) begin
+                case (m_csra)
+                    12'h100: begin
+                        mstatus_sie  <= csr_wdata[1];
+                        mstatus_spie <= csr_wdata[5];
+                        mstatus_spp  <= csr_wdata[8];
+                        mstatus_sum  <= csr_wdata[18];
+                        mstatus_mxr  <= csr_wdata[19];
+                    end
+                    12'h104: begin
+                        if (mideleg_ss) mie_ss <= csr_wdata[1];
+                        if (mideleg_st) mie_st <= csr_wdata[5];
+                        if (mideleg_se) mie_se <= csr_wdata[9];
+                    end
+                    12'h105: begin
+                        stvec_base <= csr_wdata[63:2];
+                        stvec_vec  <= csr_wdata[0];
+                    end
+                    12'h106: scen <= csr_wdata[2:0];
+                    12'h140: sscratch_r <= csr_wdata;
+                    12'h141: sepc_r <= csr_wdata[63:1];
+                    12'h142: begin
+                        scause_int  <= csr_wdata[63];
+                        scause_code <= csr_wdata[3:0];
+                    end
+                    12'h143: stval_r <= csr_wdata;
+                    12'h144: begin
+                        if (mideleg_ss) mip_ss <= csr_wdata[1];
+                    end
+                    12'h180: begin
+                        // MODE is Bare or Sv39; a write of another mode
+                        // has no effect at all.
+                        if (csr_wdata[63:60] == 4'h8) begin
+                            satp_sv39 <= 1'b1;
+                            satp_ppn  <= csr_wdata[43:0];
+                        end else if (csr_wdata[63:60] == 4'h0) begin
+                            satp_sv39 <= 1'b0;
+                            satp_ppn  <= csr_wdata[43:0];
+                        end
+                    end
+                    12'h300: begin
+                        mstatus_sie  <= csr_wdata[1];
+                        mstatus_mie  <= csr_wdata[3];
+                        mstatus_spie <= csr_wdata[5];
+                        mstatus_mpie <= csr_wdata[7];
+                        mstatus_spp  <= csr_wdata[8];
+                        // MPP is WARL: M, S and U; 10 leaves it.
+                        if (csr_wdata[12:11] != 2'b10) mstatus_mpp <= csr_wdata[12:11];
+                        mstatus_mprv <= csr_wdata[17];
+                        mstatus_sum  <= csr_wdata[18];
+                        mstatus_mxr  <= csr_wdata[19];
+                        mstatus_tvm  <= csr_wdata[20];
+                        mstatus_tw   <= csr_wdata[21];
+                        mstatus_tsr  <= csr_wdata[22];
+                    end
+                    12'h302: medeleg_r <= csr_wdata[15:0] & MEDELEG_MASK;
+                    12'h303: begin
+                        mideleg_ss <= csr_wdata[1];
+                        mideleg_st <= csr_wdata[5];
+                        mideleg_se <= csr_wdata[9];
+                    end
+                    12'h304: begin
+                        mie_ss <= csr_wdata[1];
+                        mie_ms <= csr_wdata[3];
+                        mie_st <= csr_wdata[5];
+                        mie_mt <= csr_wdata[7];
+                        mie_se <= csr_wdata[9];
+                        mie_me <= csr_wdata[11];
+                    end
+                    12'h305: begin
+                        mtvec_base <= csr_wdata[63:2];
+                        mtvec_vec  <= csr_wdata[0];
+                    end
+                    12'h306: mcen <= csr_wdata[2:0];
+                    12'h340: mscratch_r <= csr_wdata;
+                    12'h341: mepc_r <= csr_wdata[63:1];
+                    12'h342: begin
+                        mcause_int  <= csr_wdata[63];
+                        mcause_code <= csr_wdata[3:0];
+                    end
+                    12'h343: mtval_r <= csr_wdata;
+                    12'h344: begin
+                        mip_ss <= csr_wdata[1];
+                        mip_st <= csr_wdata[5];
+                        mip_se <= csr_wdata[9];
+                    end
+                    default: mtval_r <= mtval_r;
+                endcase
+            end
+
+            if (m_trap) begin
+                if (trap_s) begin
+                    sepc_r       <= m_pc;
+                    scause_int   <= m_irq;
+                    scause_code  <= trap_code;
+                    stval_r      <= m_irq ? 64'd0 : exc_tval;
+                    mstatus_spie <= mstatus_sie;
+                    mstatus_sie  <= 1'b0;
+                    mstatus_spp  <= priv[0];
+                    priv         <= PRV_S;
+                end else begin
+                    mepc_r       <= m_pc;
+                    mcause_int   <= m_irq;
+                    mcause_code  <= trap_code;
+                    mtval_r      <= m_irq ? 64'd0 : exc_tval;
+                    mstatus_mpie <= mstatus_mie;
+                    mstatus_mie  <= 1'b0;
+                    mstatus_mpp  <= priv;
+                    priv         <= PRV_M;
+                end
+            end else if (m_do_mret) begin
+                mstatus_mie  <= mstatus_mpie;
+                mstatus_mpie <= 1'b1;
+                priv         <= mstatus_mpp;
+                mstatus_mpp  <= PRV_U;
+                if (mstatus_mpp != PRV_M) mstatus_mprv <= 1'b0;
+            end else if (m_do_sret) begin
+                mstatus_sie  <= mstatus_spie;
+                mstatus_spie <= 1'b1;
+                priv         <= mstatus_spp ? PRV_S : PRV_U;
+                mstatus_spp  <= 1'b0;
+                mstatus_mprv <= 1'b0;
+            end
+        end
+    end
+
+    // -----------------------------------------------------------------
+    // RVFI.
+    // -----------------------------------------------------------------
+    generate
+        if (RVFI != 0) begin : g_rvfi
+            reg [15:0] x_raw;
+            reg [15:0] m_raw;
+            reg [4:0]  m_rs1;
+            reg [4:0]  m_rs2;
+            reg [63:0] m_r1;
+            reg [63:0] m_r2;
+            reg [63:0] amo_raw;
+
+            reg [63:0] order;
+            reg [31:0] r_insn;
+            reg        r_intr;
+            reg [1:0]  r_mode;
+            reg [4:0]  r_rs1;
+            reg [4:0]  r_rs2;
+            reg [63:0] r_r1;
+            reg [63:0] r_r2;
+            reg [62:0] r_npc;
+            reg [60:0] r_maddr;
+            reg [60:0] r_paddr;
+            reg [7:0]  r_rmask;
+            reg [7:0]  r_wmask;
+            reg [63:0] r_rdata;
+            reg [63:0] r_wdata;
+
+            wire m_reads  = m_load | m_lr | m_rmw;
+            wire m_writes = m_store | (m_sc & sc_ok) | m_rmw;
+
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    x_raw   <= 16'd0;
+                    m_raw   <= 16'd0;
+                    m_rs1   <= 5'd0;
+                    m_rs2   <= 5'd0;
+                    m_r1    <= 64'd0;
+                    m_r2    <= 64'd0;
+                    amo_raw <= 64'd0;
+                    order   <= 64'd0;
+                    r_insn  <= 32'd0;
+                    r_intr  <= 1'b0;
+                    r_mode  <= PRV_M;
+                    r_rs1   <= 5'd0;
+                    r_rs2   <= 5'd0;
+                    r_r1    <= 64'd0;
+                    r_r2    <= 64'd0;
+                    r_npc   <= 63'd0;
+                    r_maddr <= 61'd0;
+                    r_paddr <= 61'd0;
+                    r_rmask <= 8'd0;
+                    r_wmask <= 8'd0;
+                    r_rdata <= 64'd0;
+                    r_wdata <= 64'd0;
+                end else begin
+                    if (d_go) x_raw <= q_data[15:0];
+                    if (m_free & x_go) begin
+                        m_raw <= x_raw;
+                        m_rs1 <= x_rs1;
+                        m_rs2 <= x_rs2;
+                        m_r1  <= x_r1;
+                        m_r2  <= x_r2;
+                    end
+                    if (m_req & dmem_ready & m_rmw & ~amo_ph) amo_raw <= dmem_rdata;
+                    if (w_valid) order <= order + 64'd1;
+                    if (m_done | m_exc_any) begin
+                        r_insn  <= m_c ? {16'd0, m_raw} : m_ir;
+                        r_intr  <= intr_next;
+                        r_mode  <= priv;
+                        r_rs1   <= m_rs1;
+                        r_rs2   <= m_rs2;
+                        r_r1    <= m_r1;
+                        r_r2    <= m_r2;
+                        r_npc   <= m_target;
+                        r_maddr <= m_result[63:3];
+                        r_paddr <= m_pa[63:3];
+                        r_rmask <= (m_done & m_reads)  ? 8'hFF : 8'h00;
+                        r_wmask <= (m_done & m_writes) ? dmem_be : 8'h00;
+                        r_rdata <= m_rmw ? amo_raw : dmem_rdata;
+                        r_wdata <= dmem_wdata;
+                        if (~m_redirect) r_npc <= m_npc;
+                    end
+                end
+            end
+
+            wire r_mem = (r_rmask != 8'd0) | (r_wmask != 8'd0);
+
+            assign rvfi_valid     = w_valid;
+            assign rvfi_order     = order;
+            assign rvfi_insn      = r_insn;
+            assign rvfi_trap      = w_trap;
+            assign rvfi_halt      = 1'b0;
+            assign rvfi_intr      = r_intr;
+            assign rvfi_mode      = r_mode;
+            assign rvfi_ixl       = 2'b10;
+            assign rvfi_rs1_addr  = r_rs1;
+            assign rvfi_rs2_addr  = r_rs2;
+            assign rvfi_rs1_rdata = r_r1;
+            assign rvfi_rs2_rdata = r_r2;
+            assign rvfi_rd_addr   = w_rd;
+            assign rvfi_rd_wdata  = (w_rd == 5'd0) ? 64'd0 : w_result;
+            assign rvfi_pc_rdata  = {w_pc, 1'b0};
+            assign rvfi_pc_wdata  = {r_npc, 1'b0};
+            assign rvfi_mem_addr  = r_mem ? {r_maddr, 3'b000} : 64'd0;
+            assign rvfi_mem_paddr = r_mem ? {r_paddr, 3'b000} : 64'd0;
+            assign rvfi_mem_rmask = r_rmask;
+            assign rvfi_mem_wmask = r_wmask;
+            assign rvfi_mem_rdata = (r_rmask != 8'd0) ? r_rdata : 64'd0;
+            assign rvfi_mem_wdata = (r_wmask != 8'd0) ? r_wdata : 64'd0;
+            assign rvfi_csr_mstatus_wdata = mstatus_w;
+            assign rvfi_csr_mepc_wdata    = mepc_w;
+            assign rvfi_csr_mcause_wdata  = mcause_w;
+            assign rvfi_csr_mtval_wdata   = mtval_r;
+            assign rvfi_csr_sepc_wdata    = sepc_w;
+            assign rvfi_csr_scause_wdata  = scause_w;
+            assign rvfi_csr_stval_wdata   = stval_r;
+            assign rvfi_csr_satp_wdata    = satp_w;
+        end else begin : g_no_rvfi
+            assign rvfi_valid     = 1'b0;
+            assign rvfi_order     = 64'd0;
+            assign rvfi_insn      = 32'd0;
+            assign rvfi_trap      = 1'b0;
+            assign rvfi_halt      = 1'b0;
+            assign rvfi_intr      = 1'b0;
+            assign rvfi_mode      = 2'b00;
+            assign rvfi_ixl       = 2'b00;
+            assign rvfi_rs1_addr  = 5'd0;
+            assign rvfi_rs2_addr  = 5'd0;
+            assign rvfi_rs1_rdata = 64'd0;
+            assign rvfi_rs2_rdata = 64'd0;
+            assign rvfi_rd_addr   = 5'd0;
+            assign rvfi_rd_wdata  = 64'd0;
+            assign rvfi_pc_rdata  = 64'd0;
+            assign rvfi_pc_wdata  = 64'd0;
+            assign rvfi_mem_addr  = 64'd0;
+            assign rvfi_mem_paddr = 64'd0;
+            assign rvfi_mem_rmask = 8'd0;
+            assign rvfi_mem_wmask = 8'd0;
+            assign rvfi_mem_rdata = 64'd0;
+            assign rvfi_mem_wdata = 64'd0;
+            assign rvfi_csr_mstatus_wdata = 64'd0;
+            assign rvfi_csr_mepc_wdata    = 64'd0;
+            assign rvfi_csr_mcause_wdata  = 64'd0;
+            assign rvfi_csr_mtval_wdata   = 64'd0;
+            assign rvfi_csr_sepc_wdata    = 64'd0;
+            assign rvfi_csr_scause_wdata  = 64'd0;
+            assign rvfi_csr_stval_wdata   = 64'd0;
+            assign rvfi_csr_satp_wdata    = 64'd0;
+        end
+    endgenerate
+endmodule
