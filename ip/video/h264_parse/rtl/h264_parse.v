@@ -1468,14 +1468,24 @@ module h264_parse #(
         end
     endtask
 
-    // Clears the current macroblock's context before it is parsed.
+    // The current macroblock's context -- its blocks' TotalCoeffs and
+    // modes -- has two writers, the clearing of a macroblock before it
+    // is parsed and the blocks as they are decoded. The states say which
+    // in these variables (blocking, set afresh each cycle), and one write
+    // at the end of the cycle takes one value for every entry it writes:
+    // each flip-flop has one source and an enable. Until 10 December
+    // 2026 each writer wrote the registers itself, and every bit chose
+    // among them (some 180 lookup tables).
+    reg       cx_fill;              // clear_mb this cycle
+    reg [4:0] cx_tc;                // ... with this TotalCoeff
+    reg       cx_puty, cx_putb, cx_putr;   // a block's TotalCoeff, at rr or cidx
+    reg       cx_md1, cx_md4;       // a 4x4 block's mode at lr, an 8x8 one's at its four
+    integer   cxk;
     task clear_mb;
         input [4:0] tc;
         begin
-            tcy_v <= {16{tc}};
-            md_v  <= {16{4'd2}};
-            tcb_v <= {4{tc}};
-            tcr_v <= {4{tc}};
+            cx_fill = 1'b1;
+            cx_tc   = tc;
         end
     endtask
 
@@ -1551,6 +1561,9 @@ module h264_parse #(
             ltcb_v <= 10'd0;
             ltcr_v <= 10'd0;
         end else begin
+            cx_fill = 1'b0; cx_tc = 5'd0;
+            cx_puty = 1'b0; cx_putb = 1'b0; cx_putr = 1'b0;
+            cx_md1  = 1'b0; cx_md4  = 1'b0;
             if (tv_q && tok_ready)
                 tv_q <= 1'b0;
             sps_we <= 1'b0;
@@ -2479,12 +2492,10 @@ module h264_parse #(
                         emit(8'h17, {18'd0, ip_q[1:0], mfinal});
                         // The 8x8 block's four 4x4 positions, so that a
                         // later Intra_4x4 or Intra_8x8 neighbour finds it.
-                        md_v <= put4x16(put4x16(put4x16(put4x16(md_v,
-                                    {ly, lx}, mfinal), {ly, lx + 2'd1}, mfinal),
-                                    {ly + 2'd1, lx}, mfinal), {ly + 2'd1, lx + 2'd1}, mfinal);
+                        cx_md4 = 1'b1;
                     end else begin
                         emit(8'h13, {16'd0, ip_q[3:0], mfinal});
-                        md_v <= put4x16(md_v, lr, mfinal);
+                        cx_md1 = 1'b1;
                     end
                     ip_q <= ip_q + 5'd1;
                     if (ip_q == (t8_q ? 5'd3 : 5'd15)) st_q <= S_CPM;
@@ -2596,11 +2607,11 @@ module h264_parse #(
                         fail(E_SYNTAX, addr_q);
                     else if (cav_done) begin
                         if (res_q >= 5'd1 && res_q <= 5'd16)
-                            tcy_v <= put5x16(tcy_v, rr, cav_tc);
+                            cx_puty = 1'b1;
                         else if (res_q >= 5'd19 && res_q <= 5'd22)
-                            tcb_v <= put5x4(tcb_v, cidx, cav_tc);
+                            cx_putb = 1'b1;
                         else if (res_q >= 5'd23)
-                            tcr_v <= put5x4(tcr_v, cidx, cav_tc);
+                            cx_putr = 1'b1;
                         res_q  <= res_q + 5'd1;
                         st_q   <= S_RES;
                         resw_q <= 1'b0;
@@ -2609,6 +2620,24 @@ module h264_parse #(
                 default:
                     st_q <= S_DROP;
                 endcase
+            end
+
+            // The context's one write (above, `cx_*`).
+            for (cxk = 0; cxk < 16; cxk = cxk + 1) begin
+                if (cx_fill || (cx_puty && rr == cxk))
+                    tcy_v[5 * cxk +: 5] <= cx_fill ? cx_tc : cav_tc;
+                if (cx_fill || (cx_md1 && lr == cxk) ||
+                    (cx_md4 && cxk[3:2] == ly && cxk[1:0] == lx) ||
+                    (cx_md4 && cxk[3:2] == ly && cxk[1:0] == lx + 2'd1) ||
+                    (cx_md4 && cxk[3:2] == ly + 2'd1 && cxk[1:0] == lx) ||
+                    (cx_md4 && cxk[3:2] == ly + 2'd1 && cxk[1:0] == lx + 2'd1))
+                    md_v[4 * cxk +: 4] <= cx_fill ? 4'd2 : mfinal;
+            end
+            for (cxk = 0; cxk < 4; cxk = cxk + 1) begin
+                if (cx_fill || (cx_putb && cidx == cxk))
+                    tcb_v[5 * cxk +: 5] <= cx_fill ? cx_tc : cav_tc;
+                if (cx_fill || (cx_putr && cidx == cxk))
+                    tcr_v[5 * cxk +: 5] <= cx_fill ? cx_tc : cav_tc;
             end
         end
     end
