@@ -226,7 +226,12 @@ module cpu5a22 #(
     // six, where a slower console is better than a wrong byte.
     parameter FASTROM = 1,
     // The chip version $4210 reports.
-    parameter [3:0] VERSION = 4'd2
+    parameter [3:0] VERSION = 4'd2,
+    // Save-state. 0 (the default) leaves the restore paths and the
+    // channel save port compile-time dead: the channel register file
+    // keeps its single write port and infers as RAM, and a consumer that
+    // never saves pays nothing. Passed down to the `w65c816` core.
+    parameter SS_ENABLE = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -286,8 +291,51 @@ module cpu5a22 #(
     output wire        dbg_dma,      // a DMA has stopped the processor
     output wire        dbg_refresh,  // the refresh pause
     output wire        dbg_waiting,  // WAI is waiting
-    output wire        dbg_stopped   // STP has stopped the processor
+    output wire        dbg_stopped,  // STP has stopped the processor
+
+    // Save-state. `ss_o` carries every scalar functional flip-flop of
+    // the chip, the wrapped `w65c816` core's among them (region SS_CORE).
+    // To restore, drive `ss_i` with a value previously read from `ss_o`
+    // and raise `ss_we` for one clock; it loads ahead of any functional
+    // update, so `mclk_en` may stand either way. Width is SS_W. Dead
+    // unless SS_ENABLE is non-zero.
+    output wire [604:0] ss_o,
+    input  wire [604:0] ss_i,
+    input  wire         ss_we,
+
+    // The eight DMA channel register files are RAM-shaped, so they ride
+    // their own byte-addressed save port rather than `ss_o`. With the
+    // chip paused, `ss_ch_rdata` is the twelve bytes of the channel at
+    // `ss_ch_addr` (dmap in the low byte, up to spare in the high), and
+    // raising `ss_ch_we` writes `ss_ch_wdata` to that channel through the
+    // file's existing write port. Dead unless SS_ENABLE is non-zero.
+    input  wire [2:0]   ss_ch_addr,
+    input  wire         ss_ch_we,
+    input  wire [95:0]  ss_ch_wdata,
+    output wire [95:0]  ss_ch_rdata
 );
+    // -----------------------------------------------------------------
+    // Save-state layout — the bit offset of each block inside ss_o/ss_i.
+    // SS_W = 605 bits. A region's order matches that block's
+    // concatenation in its `assign ss_o[...]` and its restore branch, so
+    // the two cannot drift apart silently. The channel register files are
+    // not here; they stream through the `ss_ch_*` port.
+    // -----------------------------------------------------------------
+    localparam SS_W      = 605;
+    localparam SS_CORE   = 0;    localparam SS_CORE_W  = 215; // the w65c816
+    localparam SS_CBUS   = 215;  localparam SS_CBUS_W  = 35;  // registered core bus
+    localparam SS_CLAST  = 250;  localparam SS_CLAST_W = 4;   // c_last
+    localparam SS_LINE   = 254;  localparam SS_LINE_W  = 21;  // h_q, lx, refresh
+    localparam SS_JCLK   = 275;  localparam SS_JCLK_W  = 3;   // joypad clocks
+    localparam SS_MAIN   = 278;  localparam SS_MAIN_W  = 277; // the big block
+    localparam SS_HDMA   = 555;  localparam SS_HDMA_W  = 50;  // HDMA
+
+    wire ss_load    = (SS_ENABLE != 0) & ss_we;
+    wire ss_ch_load = (SS_ENABLE != 0) & ss_ch_we;
+
+    // The wrapped core's save-state, which is region SS_CORE of ours.
+    wire [SS_CORE_W-1:0] core_ss_o;
+    assign ss_o[SS_CORE +: SS_CORE_W] = core_ss_o;
     // -----------------------------------------------------------------
     // The processor
     // -----------------------------------------------------------------
@@ -313,6 +361,8 @@ module cpu5a22 #(
             c_we   <= 1'b0;
             c_vda  <= 1'b0;
             c_vpa  <= 1'b0;
+        end else if (ss_load) begin
+            {c_addr, c_dout, c_we, c_vda, c_vpa} <= ss_i[SS_CBUS +: SS_CBUS_W];
         end else begin
             c_addr <= core_addr;
             c_dout <= core_dout;
@@ -326,7 +376,7 @@ module cpu5a22 #(
     reg         nmi_core, irq_core;
     wire        c_waiting, c_stopped;
 
-    w65c816 u_core (
+    w65c816 #(.SS_ENABLE(SS_ENABLE)) u_core (
         .clk     (clk),
         .rst_n   (rst_n),
         .ce      (ce_core),
@@ -345,7 +395,12 @@ module cpu5a22 #(
         .irq     (irq_core),
         .nmi     (nmi_core),
         .waiting (c_waiting),
-        .stopped (c_stopped)
+        .stopped (c_stopped),
+        // The core's save-state is region SS_CORE of ours; it gates its
+        // own restore on the SS_ENABLE passed down, so `ss_we` is safe.
+        .ss_o    (core_ss_o),
+        .ss_i    (ss_i[SS_CORE +: SS_CORE_W]),
+        .ss_we   (ss_we)
     );
 
     wire        c_access = c_vda | c_vpa;
@@ -391,6 +446,8 @@ module cpu5a22 #(
             h_q     <= 9'h1FF;
             lx      <= 11'd0;
             refresh <= 1'b0;
+        end else if (ss_load) begin
+            {h_q, lx, refresh} <= ss_i[SS_LINE +: SS_LINE_W];
         end else if (mclk_en) begin
             h_q <= h;
             if (lx_now != 11'h7FF) lx <= lx_now + 11'd1;
@@ -437,8 +494,9 @@ module cpu5a22 #(
     // enable, and that is far enough without a decoder in front of it.
     reg [3:0] c_last;
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) c_last <= 4'd5;
-        else        c_last <= c_len - 4'd1;
+        if (!rst_n)       c_last <= 4'd5;
+        else if (ss_load) c_last <= ss_i[SS_CLAST +: SS_CLAST_W];
+        else              c_last <= c_len - 4'd1;
     end
     wire acc_end = tick & ~dma_run & (cc == c_last);
     wire c_rd    = acc_end & c_access & ~c_we;
@@ -704,6 +762,8 @@ module cpu5a22 #(
             joy1_clk_q <= 1'b1;
             joy2_clk_q <= 1'b1;
             ce_qq      <= 1'b0;
+        end else if (ss_load) begin
+            {joy1_clk_q, joy2_clk_q, ce_qq} <= ss_i[SS_JCLK +: SS_JCLK_W];
         end else begin
             ce_qq      <= ce_core;
             joy1_clk_q <= ~(aj_clk_low | (rd_4016 & joy_live));
@@ -788,31 +848,80 @@ module cpu5a22 #(
         endcase
     end
 
+    // The save port borrows the file's one write port while the chip is
+    // paused (`ss_ch_load`): each file's write address, enable and data
+    // are muxed between the functional path and the save path, exactly as
+    // `ppu2c02`'s OAM port does. At SS_ENABLE = 0, `ss_ch_load` is a
+    // compile-time zero, so every mux below folds to the functional path
+    // and each file keeps its original single write port — it still maps
+    // as block RAM or logic. The save read is likewise dead there.
+    wire [2:0] ch_wr = ss_ch_load ? ss_ch_addr : ch;
+
+    wire       dmap_we  = ss_ch_load | (wr_dma & (dn == 4'h0));
+    wire [7:0] dmap_d   = ss_ch_load ? ss_ch_wdata[7:0]   : c_dout;
+    wire       bbad_we  = ss_ch_load | (wr_dma & (dn == 4'h1));
+    wire [7:0] bbad_d   = ss_ch_load ? ss_ch_wdata[15:8]  : c_dout;
+    // One write a memory: the processor and a transfer never write in the
+    // same clock, so the transfer's byte is chosen in front.
+    wire       a1tl_we  = ss_ch_load | (wr_dma & (dn == 4'h2)) | d_dst;
+    wire [7:0] a1tl_d   = ss_ch_load ? ss_ch_wdata[23:16]
+                        : d_dst ? a1t_next[7:0] : c_dout;
+    wire       a1th_we  = ss_ch_load | (wr_dma & (dn == 4'h3)) | d_dst;
+    wire [7:0] a1th_d   = ss_ch_load ? ss_ch_wdata[31:24]
+                        : d_dst ? a1t_next[15:8] : c_dout;
+    wire       a1b_we   = ss_ch_load | (wr_dma & (dn == 4'h4));
+    wire [7:0] a1b_d    = ss_ch_load ? ss_ch_wdata[39:32] : c_dout;
+    wire       dasl_we  = ss_ch_load | (wr_dma & (dn == 4'h5)) | d_dst | h_dasl_we;
+    wire [7:0] dasl_d   = ss_ch_load ? ss_ch_wdata[47:40]
+                        : h_dasl_we ? (h_xfer ? das_inc[7:0] : dma_data)
+                        : d_dst ? das_next[7:0] : c_dout;
+    wire       dash_we  = ss_ch_load | (wr_dma & (dn == 4'h6)) | d_dst | h_dash_we;
+    wire [7:0] dash_d   = ss_ch_load ? ss_ch_wdata[55:48]
+                        : h_dash_we ? (h_xfer ? das_inc[15:8] : dma_data)
+                        : d_dst ? das_next[15:8] : c_dout;
+    wire       dasb_we  = ss_ch_load | (wr_dma & (dn == 4'h7));
+    wire [7:0] dasb_d   = ss_ch_load ? ss_ch_wdata[63:56] : c_dout;
+    wire       a2al_we  = ss_ch_load | (wr_dma & (dn == 4'h8)) | h_a2a_we;
+    wire [7:0] a2al_d   = ss_ch_load ? ss_ch_wdata[71:64]
+                        : h_a2a_we ? h_a2a_d[7:0] : c_dout;
+    wire       a2ah_we  = ss_ch_load | (wr_dma & (dn == 4'h9)) | h_a2a_we;
+    wire [7:0] a2ah_d   = ss_ch_load ? ss_ch_wdata[79:72]
+                        : h_a2a_we ? h_a2a_d[15:8] : c_dout;
+    wire       ntrl_we  = ss_ch_load | (wr_dma & (dn == 4'hA)) | h_ntrl_we;
+    wire [7:0] ntrl_d   = ss_ch_load ? ss_ch_wdata[87:80]
+                        : h_ntrl_we ? (h_load ? dma_data : ntrl_dec) : c_dout;
+    wire       spare_we = ss_ch_load | (wr_dma & ((dn == 4'hB) | (dn == 4'hF)));
+    wire [7:0] spare_d  = ss_ch_load ? ss_ch_wdata[95:88] : c_dout;
+
     always @(posedge clk) begin
-        if (wr_dma & (dn == 4'h0)) dmap[ch] <= c_dout;
-        if (wr_dma & (dn == 4'h1)) bbad[ch] <= c_dout;
-        // One write a memory: the processor and a transfer never write
-        // in the same clock, so the transfer's byte is chosen in front.
-        if ((wr_dma & (dn == 4'h2)) | d_dst)
-            a1tl[ch] <= d_dst ? a1t_next[7:0] : c_dout;
-        if ((wr_dma & (dn == 4'h3)) | d_dst)
-            a1th[ch] <= d_dst ? a1t_next[15:8] : c_dout;
-        if (wr_dma & (dn == 4'h4)) a1b[ch]  <= c_dout;
-        if ((wr_dma & (dn == 4'h5)) | d_dst | h_dasl_we)
-            dasl[ch] <= h_dasl_we ? (h_xfer ? das_inc[7:0] : dma_data)
-                      : d_dst ? das_next[7:0] : c_dout;
-        if ((wr_dma & (dn == 4'h6)) | d_dst | h_dash_we)
-            dash[ch] <= h_dash_we ? (h_xfer ? das_inc[15:8] : dma_data)
-                      : d_dst ? das_next[15:8] : c_dout;
-        if (wr_dma & (dn == 4'h7)) dasb[ch] <= c_dout;
-        if ((wr_dma & (dn == 4'h8)) | h_a2a_we)
-            a2al[ch] <= h_a2a_we ? h_a2a_d[7:0] : c_dout;
-        if ((wr_dma & (dn == 4'h9)) | h_a2a_we)
-            a2ah[ch] <= h_a2a_we ? h_a2a_d[15:8] : c_dout;
-        if ((wr_dma & (dn == 4'hA)) | h_ntrl_we)
-            ntrl[ch] <= h_ntrl_we ? (h_load ? dma_data : ntrl_dec) : c_dout;
-        if (wr_dma & ((dn == 4'hB) | (dn == 4'hF))) spare[ch] <= c_dout;
+        if (dmap_we)  dmap[ch_wr]  <= dmap_d;
+        if (bbad_we)  bbad[ch_wr]  <= bbad_d;
+        if (a1tl_we)  a1tl[ch_wr]  <= a1tl_d;
+        if (a1th_we)  a1th[ch_wr]  <= a1th_d;
+        if (a1b_we)   a1b[ch_wr]   <= a1b_d;
+        if (dasl_we)  dasl[ch_wr]  <= dasl_d;
+        if (dash_we)  dash[ch_wr]  <= dash_d;
+        if (dasb_we)  dasb[ch_wr]  <= dasb_d;
+        if (a2al_we)  a2al[ch_wr]  <= a2al_d;
+        if (a2ah_we)  a2ah[ch_wr]  <= a2ah_d;
+        if (ntrl_we)  ntrl[ch_wr]  <= ntrl_d;
+        if (spare_we) spare[ch_wr] <= spare_d;
     end
+
+    // The save read: the twelve bytes of channel `ss_ch_addr`, dmap in
+    // the low byte through spare in the high. Asynchronous, like the
+    // file's functional reads, and in a branch guarded by SS_ENABLE so it
+    // and its extra read index vanish entirely at the default.
+    generate
+        if (SS_ENABLE != 0) begin : g_ss_ch_read
+            assign ss_ch_rdata =
+                {spare[ss_ch_addr], ntrl[ss_ch_addr], a2ah[ss_ch_addr], a2al[ss_ch_addr],
+                 dasb[ss_ch_addr], dash[ss_ch_addr], dasl[ss_ch_addr], a1b[ss_ch_addr],
+                 a1th[ss_ch_addr], a1tl[ss_ch_addr], bbad[ss_ch_addr], dmap[ss_ch_addr]};
+        end else begin : g_no_ss_ch_read
+            assign ss_ch_rdata = 96'd0;
+        end
+    endgenerate
 
     // -----------------------------------------------------------------
     // Everything else
@@ -869,6 +978,14 @@ module cpu5a22 #(
             joy2       <= 16'h0000;
             joy3       <= 16'h0000;
             joy4       <= 16'h0000;
+        end else if (ss_load) begin
+            {din_q, ce_q, ce_core, nmi_core, irq_core, memsel,
+             dst, cc, g8, slot, pc_cnt, mdmaen, dma_go, dch, dstep, dma_data, mdr,
+             nmi_en, joy_en, hv_mode, htime, vtime, wrio, rdnmi, timeup, vblank_q,
+             nmi_due, nmi_line_q, nmi_edge, irq_dly, irq_armed,
+             wrmpya, wrdiv, rddiv, rdmpy, shifter, mul_a, math_n, math_div,
+             out0, jtick, aj_armed, aj_busy, aj_latch, aj_clk_low, aj_step,
+             joy1, joy2, joy3, joy4} <= ss_i[SS_MAIN +: SS_MAIN_W];
         end else begin
             // ---------------------------------------------------------
             // The processor's cycle
@@ -1129,6 +1246,9 @@ module cpu5a22 #(
             hdmaen <= 8'h00;
             h_req  <= 1'b0;
             h_kind <= 1'b0;
+        end else if (ss_load) begin
+            {hst, hcnt, hslot, hch, hbyte, h_left, h_do, h_term, hdmaen,
+             h_req, h_kind} <= ss_i[SS_HDMA +: SS_HDMA_W];
         end else begin
             if (wr_cpu & (rn == 5'h0C)) hdmaen <= c_dout;
 
@@ -1202,6 +1322,26 @@ module cpu5a22 #(
             endcase
         end
     end
+
+    // Save-state capture. Each region's order matches its restore branch
+    // above; SS_CORE is driven from the core instance. Combinational
+    // `reg`s (c_len, next_ch, next_after, b_off, h_last, reg_rdata,
+    // a1t_next, h_low) are not state and are left out.
+    assign ss_o[SS_CBUS  +: SS_CBUS_W]  = {c_addr, c_dout, c_we, c_vda, c_vpa};
+    assign ss_o[SS_CLAST +: SS_CLAST_W] = c_last;
+    assign ss_o[SS_LINE  +: SS_LINE_W]  = {h_q, lx, refresh};
+    assign ss_o[SS_JCLK  +: SS_JCLK_W]  = {joy1_clk_q, joy2_clk_q, ce_qq};
+    assign ss_o[SS_MAIN  +: SS_MAIN_W]  =
+        {din_q, ce_q, ce_core, nmi_core, irq_core, memsel,
+         dst, cc, g8, slot, pc_cnt, mdmaen, dma_go, dch, dstep, dma_data, mdr,
+         nmi_en, joy_en, hv_mode, htime, vtime, wrio, rdnmi, timeup, vblank_q,
+         nmi_due, nmi_line_q, nmi_edge, irq_dly, irq_armed,
+         wrmpya, wrdiv, rddiv, rdmpy, shifter, mul_a, math_n, math_div,
+         out0, jtick, aj_armed, aj_busy, aj_latch, aj_clk_low, aj_step,
+         joy1, joy2, joy3, joy4};
+    assign ss_o[SS_HDMA  +: SS_HDMA_W]  =
+        {hst, hcnt, hslot, hch, hbyte, h_left, h_do, h_term, hdmaen,
+         h_req, h_kind};
 
     assign open_bus    = mdr;
     assign quiet       = hrun ? (htick & (h_step ? (hslot == 3'd0) : (hst == H_PICK)))

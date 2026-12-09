@@ -213,7 +213,11 @@
 //   `dout` is driven in every cycle rather than floating on a read, and
 //   there is no BE, no SO-style pin and no RDY output: this is a pair
 //   of unidirectional buses, not the original's pins.
-module w65c816 (
+module w65c816 #(
+    // Save-state. 0 (the default) leaves the restore path compile-time
+    // dead, so a consumer that never saves pays nothing for it.
+    parameter SS_ENABLE = 0
+) (
     input  wire        clk,
     input  wire        rst_n,
 
@@ -245,8 +249,25 @@ module w65c816 (
 
     // High while WAI is waiting for an interrupt, and after STP.
     output wire        waiting,
-    output wire        stopped
+    output wire        stopped,
+
+    // Save-state. `ss_o` is every scalar functional flip-flop of the
+    // core, concatenated in the fixed order the `assign ss_o` below
+    // lists (and the restore branch mirrors, so the two cannot drift).
+    // To restore, drive `ss_i` with a value previously read from `ss_o`
+    // and raise `ss_we` for one clock with `ce` low (the core paused);
+    // the whole state loads on that edge, ahead of any functional
+    // update. Width is SS_W. Dead unless SS_ENABLE is non-zero.
+    output wire [214:0] ss_o,
+    input  wire [214:0] ss_i,
+    input  wire         ss_we
 );
+    // Save-state width: a_r,x_r,y_r,s_r,d_r,pc (16 each) = 96; pbr,dbr
+    // (8 each) = 16; the nine flags p_n..p_e = 9; ir = 8; op = 6; am = 5;
+    // ab,aa (24 each) = 48; md = 16; st = 6; int_kind = 3; nmi_q,nmi_pend
+    // = 2. Total 215.
+    localparam SS_W = 215;
+    wire ss_load = (SS_ENABLE != 0) & ss_we;
     // -----------------------------------------------------------------
     // Addressing modes.
     // -----------------------------------------------------------------
@@ -1186,6 +1207,14 @@ module w65c816 (
     assign waiting = (st == S_WAIT);
     assign stopped = (st == S_STOP);
 
+    // Save-state: every scalar functional flip-flop, in the fixed order
+    // the restore branch below reloads them. Combinational `reg`s
+    // (`op_f`, `am_f`, `kind`, `nxt`, the bus drivers, the arithmetic)
+    // are left out: they are not state.
+    assign ss_o = {a_r, x_r, y_r, s_r, d_r, pc, pbr, dbr,
+                   p_n, p_v, p_m, p_x, p_d, p_i, p_z, p_c, p_e,
+                   ir, op, am, ab, aa, md, st, int_kind, nmi_q, nmi_pend};
+
     // -----------------------------------------------------------------
     // Execution.
     // -----------------------------------------------------------------
@@ -1265,6 +1294,12 @@ module w65c816 (
             int_kind <= K_RES;
             nmi_q    <= 1'b0;
             nmi_pend <= 1'b0;
+        end else if (ss_load) begin
+            // Restore beats both the functional update and the NMI-edge
+            // latch below; it loads the whole state in one clock.
+            {a_r, x_r, y_r, s_r, d_r, pc, pbr, dbr,
+             p_n, p_v, p_m, p_x, p_d, p_i, p_z, p_c, p_e,
+             ir, op, am, ab, aa, md, st, int_kind, nmi_q, nmi_pend} <= ss_i;
         end else begin
             nmi_q <= nmi;
 
