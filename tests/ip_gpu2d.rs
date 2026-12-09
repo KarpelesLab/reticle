@@ -2043,8 +2043,8 @@ fn soft_reset_mid_blit_keeps_the_bus() {
         // other byte outside the ring is the old one.
         let ring = us(RING - RAM_BASE)..us(RING - RAM_BASE + RING_SIZE);
         let mut done = 0;
-        for a in 0..RAM_SIZE {
-            if ring.contains(&a) || b.mem.ram[a] == old[a] {
+        for (a, &was) in old.iter().enumerate().take(RAM_SIZE) {
+            if ring.contains(&a) || b.mem.ram[a] == was {
                 continue;
             }
             let off = (a as u64 + RAM_BASE).wrapping_sub(d.base);
