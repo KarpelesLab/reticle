@@ -24,13 +24,20 @@
 //! | Test | What it proves |
 //! |------|----------------|
 //! | `model_is_within_tolerance_of_ffmpeg` | the model against ffmpeg on every image of the corpus, and the real-IDCT model within 1 of `idct8`'s; no simulation |
-//! | `jpeg_dec_decodes_the_corpus` | the RTL on all fifteen images, all three comparisons, the input, memory and display stalling |
-//! | `jpeg_dec_cycles_a_block` | prints the rate, counted in cycles |
+//! | `jpeg_dec_decodes_the_corpus` | the RTL on all seventeen images, all three comparisons, the input, memory and display stalling |
+//! | `jpeg_dec_cycles_a_block` | prints the rate at every scale, counted in cycles, with and without the reduced paths |
 //! | `jpeg_dec_decodes_motion_jpeg` | four frames of ffmpeg's Motion JPEG, offered in order, slots given back |
 //! | `jpeg_dec_decodes_what_mjpeg_enc_writes` | the files `ip/video/mjpeg_enc` writes in simulation (its own test holds it to them byte for byte) |
 //! | `jpeg_dec_refuses_what_it_does_not_decode` | progressive, arithmetic, 12-bit, lossless, 4:1:1 and three-scan images: the status bit each should raise, nothing shown, and the image after each decoded |
 //! | `jpeg_dec_refuses_a_picture_too_large` | the layout check, at a small `TW` and `TH` |
 //! | `ffmpeg_decodes_the_corpus_as_committed` | the committed decodes are what the ffmpeg here writes (skips without ffmpeg) |
+//! | `reduced_model_is_within_1_of_the_real_reduced_transform` | the reduced model (1/2, 1/4, 1/8) against the real-number IDCT averaged over each square; no simulation |
+//! | `reduced_model_is_close_to_a_box_average_of_the_whole_decode` | each reduced picture against a box average of the model's own 1/1 picture, all planes; no simulation |
+//! | `reduced_model_is_within_tolerance_of_djpeg` | the reduced model's luma against libjpeg's scaled decode, a black box (skips without `djpeg`) |
+//! | `jpeg_dec_decodes_the_corpus_at_every_scale` | the reduced build on every image at 1/1, 1/2, 1/4, 1/8, bit for bit with the model |
+//! | `jpeg_dec_takes_a_new_scale_at_each_image` | `scale` changed at every image of a Motion JPEG stream |
+//! | `jpeg_dec_fits_a_reduced_picture_into_a_smaller_layout` | pictures refused at 1/1 decoded into the same layout at 1/2 and 1/8 |
+//! | `jpeg_dec_without_the_reduced_paths_ignores_scale` | `REDUCED` = 0 decodes the whole size whatever `scale` says |
 //! | `fault_*` | that the comparisons fail when the RTL is wrong |
 
 #![cfg(all(feature = "verilog", feature = "sim"))]
@@ -625,7 +632,7 @@ fn ffmpeg_pictures(name: &str, like: &[Picture]) -> Vec<Vec<u8>> {
 }
 
 /// The images that decode, and how many pictures each holds.
-const DECODES: [&str; 16] = [
+const DECODES: [&str; 17] = [
     "cj_gray_48x32_1bit",
     "ff420_48x32_q3",
     "ff420_37x21_q5",
@@ -642,6 +649,7 @@ const DECODES: [&str; 16] = [
     "cj444_24x16_q100",
     "cj_gray_27x19_rst2b",
     "ffmjpeg_48x32_4f",
+    "ff420_128x96_photo",
 ];
 
 /// The images the decoder refuses, and the status bit each raises.
@@ -1260,23 +1268,19 @@ fn images(data: &[u8]) -> Vec<&[u8]> {
 /// and libjpeg's scaled decode (`djpeg -grayscale -scale 1/s`), by scale,
 /// and the largest mean absolute difference of one picture's luma.
 ///
-/// The two use different reduced transforms. This design's keeps only
-/// the block's lowest N x N coefficients (the README, "The reduced
-/// transforms"); libjpeg's are its own (its manual says only "scale the
-/// output image by a factor M/N"; its source was not read). Measured on
-/// this corpus with libjpeg-turbo 3.1.4.1: at 1/1 within 1 (the
-/// full-size IDCTs), at 1/8 identical, at 1/2 and 1/4 up to 42 and 25
-/// apart, 7.5 and 6.9 on average over a picture. What the test also
-/// prints says which way: libjpeg's 1/2 and 1/4 are within 0.6 on
-/// average of an s x s box average of the whole-size decode, this
-/// design's 3 to 7.5 from it, on pictures (synthetic test patterns,
-/// sharp edges and noise) whose energy above the kept frequencies is
-/// large, so cutting it off rings. The bounds are set just above those
-/// figures: at 1/1 and 1/8 they are tight; at 1/2 and 1/4 they catch a
-/// gross misreading (a picture of the wrong size, transposed, its blocks
-/// misplaced or its level lost) and not a small one.
-const DJPEG_TOLERANCE: [u32; 4] = [2, 48, 32, 1];
-const DJPEG_MEAN: [f64; 4] = [0.1, 8.0, 7.5, 0.05];
+/// libjpeg is a black box here (its manual says only "scale the output
+/// image by a factor M/N"; its source was not read), so how close its
+/// reduced transforms are to this design's is a measurement. With
+/// libjpeg-turbo 3.1.4.1 on this corpus: within 1 at every scale, 0.04
+/// on average over the worst picture, identical at 1/8 — so both compute,
+/// up to rounding, the box average of the block. *As first written* this
+/// design's 1/2 and 1/4 kept only the lowest N x N coefficients and were
+/// up to 42 and 25 from libjpeg, 7.5 and 6.9 on average; the bounds were
+/// 48 and 32 then. Now set just above what is measured: tight enough
+/// that the old transform, a constant off by a few, or one coefficient
+/// pair dropped would fail.
+const DJPEG_TOLERANCE: [u32; 4] = [2, 2, 2, 1];
+const DJPEG_MEAN: [f64; 4] = [0.1, 0.1, 0.1, 0.05];
 
 /// The mean absolute difference of two planes.
 fn mean_abs(a: &[u8], b: &[u8]) -> f64 {
@@ -1388,6 +1392,74 @@ fn reduced_model_is_within_1_of_the_real_reduced_transform() {
     }
 }
 
+/// The largest difference allowed between a reduced picture and an s x s
+/// box average of the same image decoded whole, both by the model, and
+/// the largest mean absolute difference over a picture, by scale. The
+/// reduced transform is defined as that average (of the real-number
+/// IDCT, before any rounding or limiting), so what is left is the two
+/// decodes' fixed-point roundings and the whole decode's clamping of each
+/// sample to [0, 255] before it is averaged. Measured, and bounded just
+/// above; the figures are printed.
+const BOX_TOLERANCE: [u32; 4] = [0, 16, 8, 3];
+const BOX_MEAN: [f64; 4] = [0.0, 0.3, 0.25, 0.15];
+
+/// Every image at 1/2, 1/4 and 1/8 against a box average of its 1/1
+/// decode, all three planes, both from the model: each reduced sample
+/// whose s x s square lies inside the picture (one cut by the right or
+/// bottom edge averages padding the cropped picture no longer has).
+///
+/// Would catch: a reduced transform that is not the box average it is
+/// defined as — one that keeps only the lowest frequencies rings, and
+/// was 3 to 7.5 from this average on average and up to tens of levels at
+/// edges, which is what this test was written against — and a block
+/// placed or normalised wrongly. Would not catch: anything the 1/1 decode
+/// and the reduced one get wrong together (the entropy decoding is
+/// shared), which the comparisons with ffmpeg and libjpeg are for.
+#[test]
+fn reduced_model_is_close_to_a_box_average_of_the_whole_decode() {
+    let mut worst_at = [0u32; 4];
+    let mut mean_at = [0f64; 4];
+    for name in DECODES {
+        let whole = pictures_at(name, 0, true, 64, 64);
+        for sc in 1..=3u32 {
+            let s = 1u32 << sc;
+            let reduced = pictures_at(name, sc, true, 64, 64);
+            for (k, (f, r)) in whole.iter().zip(&reduced).enumerate() {
+                let (mut worst, mut sum, mut n) = (0u32, 0u64, 0u64);
+                for ((pw, ph, full), (rw, _, red)) in f.planes.iter().zip(&r.planes) {
+                    let boxed = box_average(full, *pw, *ph, s);
+                    for y in 0..ph / s {
+                        for x in 0..pw / s {
+                            let at = (y * rw + x) as usize;
+                            let d = u32::from(red[at].abs_diff(boxed[at]));
+                            worst = worst.max(d);
+                            sum += u64::from(d);
+                            n += 1;
+                        }
+                    }
+                }
+                let mean = sum as f64 / n as f64;
+                println!(
+                    "{name} #{k} at 1/{s}: within {worst} of a box average of the 1/1 decode, \
+                     {mean:.3} on average over {n} samples"
+                );
+                assert!(
+                    worst <= BOX_TOLERANCE[sc as usize] && mean <= BOX_MEAN[sc as usize],
+                    "{name} #{k} at 1/{s}: {worst} from the box average, {mean:.3} on average"
+                );
+                worst_at[sc as usize] = worst_at[sc as usize].max(worst);
+                mean_at[sc as usize] = mean_at[sc as usize].max(mean);
+            }
+        }
+    }
+    println!(
+        "largest difference from a box average of the 1/1 decode, at 1/2, 1/4, 1/8: \
+         {:?}; largest mean over a picture: {:.3?}",
+        &worst_at[1..],
+        &mean_at[1..]
+    );
+}
+
 /// The reduced model's luma against libjpeg's scaled decode, a black box,
 /// at 1/1 (which checks the harness: libjpeg's full-size IDCT against
 /// `idct8`'s) and at 1/2, 1/4 and 1/8, every image of the corpus,
@@ -1397,10 +1469,10 @@ fn reduced_model_is_within_1_of_the_real_reduced_transform() {
 ///
 /// Would catch: a misreading of what a scaled decode is that the model
 /// and the RTL share — the output size, the crop, the block placement,
-/// the normalisation (a flat block must keep its level), which
-/// coefficients a reduced block is made of. Would not catch: a difference
-/// under the tolerance, which the two transforms' own difference fills;
-/// nor anything in chroma.
+/// the normalisation, which coefficients a reduced block is made of
+/// (the truncated transform this replaced fails it by tens). Would not
+/// catch: a difference of a level, which the two decoders' roundings
+/// fill; nor anything in chroma.
 #[test]
 fn reduced_model_is_within_tolerance_of_djpeg() {
     if !have_djpeg() {
@@ -1638,53 +1710,54 @@ fn fault_at(what: &str, name: &str, patch: Patch<'_>, sc: u32, layout: Layout) {
     }
 }
 
-/// One 4x4 constant, K4[0][1] = 3784, made 3785: a fraction of a count
+/// One 4x4 constant, M[0][1] = 3711, made 3712: a fraction of a count
 /// at the rows' first and last samples. The bit-exact comparison sees it;
 /// a tolerance would not.
 #[test]
 fn fault_reduced_constant_off_by_one() {
     fault_at(
-        "K4[0][1] off by one",
+        "M[0][1] off by one",
         "ff420_64x48_q1",
         (
             "idct_red.v",
-            "3'b0_01:                   kc = 13'sd3784;",
-            "3'b0_01:                   kc = 13'sd3785;",
+            "4'b0_001: kc = 13'sd3711;",
+            "4'b0_001: kc = 13'sd3712;",
         ),
         1,
         LAYOUT,
     );
 }
 
-/// The 2x2 transform's horizontal difference made a sum: the right-hand
-/// sample of each 2x2 block computed as the left-hand one.
+/// The 2x2's constant for k = 3 with its sign lost: one of the folded-in
+/// higher coefficients added where it should be taken away.
 #[test]
-fn fault_reduced_hadamard_sign() {
+fn fault_reduced_folded_coefficient_sign() {
     fault_at(
-        "F01 added at x = 1",
+        "M[0][3] at 1/4 positive",
         "cj422_40x24_q90_opt",
         (
             "idct_red.v",
-            "wire signed [13:0] hb = $signed({{2{f00[11]}}, f00}) - $signed({{2{f01[11]}}, f01});",
-            "wire signed [13:0] hb = $signed({{2{f00[11]}}, f00}) + $signed({{2{f01[11]}}, f01});",
+            "3'd3:    kc = -13'sd922;",
+            "3'd3:    kc = 13'sd922;",
         ),
         2,
         LAYOUT,
     );
 }
 
-/// The coefficients at u = 4..7 kept, folding onto u = 0..3: what a
-/// reduced transform that took the block's first coefficients in any
-/// order, rather than its lowest frequencies, would do.
+/// The coefficients with u or v of 4 or more dropped on the way in: the
+/// transform as first written (a 4-point IDCT of the lowest 4x4 is this,
+/// up to the constants), and the one a reduced IDCT "restricted to the
+/// low frequencies" would be. It rings, and every comparison sees it.
 #[test]
-fn fault_reduced_high_frequencies_kept() {
+fn fault_reduced_high_frequencies_dropped() {
     fault_at(
-        "u >= 4 not dropped",
+        "u, v >= 4 dropped",
         "ff420_64x48_q1",
         (
             "idct_red.v",
+            "wire        c_keep = c_we & c_ready;",
             "wire        c_keep = c_we & c_ready & ~c_addr[5] & ~c_addr[2];",
-            "wire        c_keep = c_we & c_ready & ~c_addr[5];",
         ),
         1,
         LAYOUT,

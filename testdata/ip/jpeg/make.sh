@@ -91,3 +91,13 @@ cj cj_lossless_32x16     32 16 -lossless 1
 cj cj411_32x16           32 16 -sample 4x1
 printf '0;\n1;\n2;\n' > "$T/scans.txt"
 cj cj_threescans_32x16   32 16 -scans "$T/scans.txt"
+
+# Photograph-like content, so that the reduced decodes are not judged on
+# sharp test patterns alone: ffmpeg's Mandelbrot source rendered at four
+# times the size and reduced with an area filter (smooth gradients, soft
+# detail along the set's edge, no aliasing), a little noise for grain.
+# Generated; no photograph of anything.
+$FF -f lavfi -i "mandelbrot=size=512x384:rate=25:start_scale=1.5:end_scale=1.5:start_x=-0.75:start_y=0.1:outer=normalized_iteration_count:inner=convergence" \
+    -vf "scale=128:96:flags=area,noise=alls=3:allf=u,format=rgb24" -frames:v 1 -update 1 "$T/photo.ppm"
+$FF -i "$T/photo.ppm" $BX -c:v mjpeg -pix_fmt yuvj420p -qmin 1 -q:v 3 ff420_128x96_photo.jpg
+ref ff420_128x96_photo.jpg

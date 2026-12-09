@@ -12,9 +12,9 @@
 //! | `coef_iq_is_the_reconstruction_formula` | H.262 7.4.1–7.4.4 and T.81's dequantisation against a transcription of 7.4.5, every scan position both scans, matrices written in zig-zag order, and the parity of the sum |
 //! | `bitwin_gives_back_the_bits_it_was_given` | random consumption from 1 to 32 bits against the bit string |
 //! | `blk_wr_puts_each_row_where_frame_addr_says` | rows at random places and slots read back through the layout as `tests/ip_h264_dec.rs` writes it |
-//! | `idct_red_model_is_within_1_of_the_real_reduced_transform` | the model of `idct_red` against the reduced transform its README defines, over the random-block test's blocks at 1/2, 1/4 and 1/8; no simulation |
-//! | `idct_red_is_its_model` | `idct_red` against its model bit for bit, blocks of all three sizes interleaved, every coefficient written (those to drop too), input and output stalled |
-//! | `idct_red_cycles_a_block` | 33 cycles a 4x4 block, counted; the 2x2 and 1x1 figures printed |
+//! | `idct_red_model_is_within_1_of_the_real_reduced_transform` | the model of `idct_red` against the real-number IDCT averaged over each square, the transform its README defines, over the random-block test's blocks at 1/2, 1/4 and 1/8; no simulation |
+//! | `idct_red_is_its_model` | `idct_red` against its model bit for bit, blocks of all three sizes interleaved, every non-zero coefficient written in random order, input and output stalled |
+//! | `idct_red_cycles_a_block` | 49 cycles a 4x4 block and 41 a 2x2, counted; the 1x1 figure printed |
 //! | `row_wr_puts_each_row_where_frame_addr_says` | rows of 8, 4, 2 and 1 samples read back through the layout, a lone sample's neighbour kept |
 //! | `fault_*` | that the comparisons fail when the RTL is wrong, and which comparison sees what |
 
@@ -802,17 +802,47 @@ fn blk_wr_puts_each_row_where_frame_addr_says() {
 // idct_red: the reduced transforms
 // ---------------------------------------------------------------------------
 
-/// The real-number reduced transform against the model of `idct_red`,
-/// on the random-block test's 60 000 blocks at each of 1/2, 1/4 and 1/8
-/// (only the lowest N x N of each block counts), and the extremes of a
-/// DC alone. No simulation.
+/// The model of `idct_red` against the real-number reduced transform —
+/// the real-number IDCT averaged over each s x s square — on the
+/// random-block test's 60 000 blocks at each of 1/2, 1/4 and 1/8, and
+/// every DC alone. The constants are also checked against the header's
+/// table and the symmetry the RTL relies on. No simulation.
 ///
-/// Would catch: the 4x4 model not computing the transform the README
-/// defines (its constants, its two roundings), and a 2x2 or 1x1 off by a
-/// rounding. Would not catch: a definition that is itself a poor choice;
-/// the JPEG test's comparison with libjpeg says how it compares.
+/// Would catch: the model not computing the box average it is defined as
+/// (a constant, a pass, a rounding, a coefficient left out), and the
+/// symmetry M[N-1-n][k] = (-1)^k M[n][k] failing after rounding (the RTL
+/// holds only half the rows). Would not catch: a mistake in the RTL,
+/// which `idct_red_is_its_model` is for.
 #[test]
 fn idct_red_model_is_within_1_of_the_real_reduced_transform() {
+    assert_eq!(
+        dct8::idct_reduced_constants(1)[..2],
+        [
+            [2896, 3711, 2676, 1303, 0, -871, -1108, -738],
+            [2896, 1537, -2676, -3146, 0, 2102, 1108, -306]
+        ],
+        "the header's table at N = 4"
+    );
+    assert_eq!(
+        dct8::idct_reduced_constants(2)[0],
+        [2896, 2624, 0, -922, 0, 616, 0, -522],
+        "the header's table at N = 2"
+    );
+    for sc in 1..=3 {
+        let m = dct8::idct_reduced_constants(sc);
+        let n = m.len();
+        for r in 0..n {
+            for k in 0..8 {
+                let sign = if k % 2 == 0 { 1 } else { -1 };
+                assert_eq!(
+                    m[n - 1 - r][k],
+                    sign * m[r][k],
+                    "1/{}: the symmetry",
+                    1 << sc
+                );
+            }
+        }
+    }
     for sc in 1..=3u32 {
         let mut peak = 0;
         let (mut differ, mut n) = (0usize, 0usize);
@@ -957,7 +987,7 @@ fn run_idct_red(
 }
 
 /// The blocks `idct_red_is_its_model` runs: random-test blocks of each
-/// condition (all 64 coefficients, most of them to be dropped), sparse
+/// condition (all 64 coefficients, every one of which counts), sparse
 /// blocks with extremes anywhere, and a DC alone at both ends, each at a
 /// random scale, so blocks of different sizes follow each other.
 fn red_jobs(per_condition: usize) -> Vec<RedJob> {
@@ -1009,13 +1039,14 @@ fn red_design(patches: &[Patch<'_>]) -> &'static reticle::ir::Design {
 /// `idct_red` against its model, bit for bit: 300 random-test blocks of
 /// each condition and 600 sparse ones at random scales, extremes and
 /// the rounding's edges of a DC alone at every scale, every non-zero
-/// coefficient written (the high ones must be dropped) in a random
-/// order, the input and the output held back three cycles in ten.
+/// coefficient written in a random order, the input and the output held
+/// back three cycles in ten.
 ///
-/// Would catch: a constant, a rounding, a sign, the transpose register
-/// read too early, a coefficient outside the lowest N x N kept, the mask
-/// that makes unwritten words zero, a 2x2 or 1x1 row overtaking an
-/// unfinished 4x4 block, `o_last` or the unused lanes wrong. Would not
+/// Would catch: a constant, a rounding, a sign, a pair of inputs read
+/// from the wrong place, the transpose memory read too early, the mask
+/// that makes unwritten words zero, a 1x1 overtaking an unfinished larger
+/// block, blocks of 4x4 and 2x2 mixed up, `o_last` or the unused lanes
+/// wrong. Would not
 /// catch: a mistake the RTL and the model share, which
 /// `idct_red_model_is_within_1_of_the_real_reduced_transform` is for.
 #[test]
@@ -1033,9 +1064,9 @@ fn idct_red_is_its_model() {
 }
 
 /// Cycles a block at each scale, 200 blocks each, the input loaded ahead
-/// and the output never held back: 33 at 1/2 (asserted, as a count); at
-/// 1/4 and 1/8 the harness's own loading binds (a write and `c_done` a
-/// cycle each), and the figures are printed.
+/// and the output never held back: 49 at 1/2 and 41 at 1/4 (asserted, as
+/// counts); at 1/8 the harness's own loading binds (a write and `c_done`
+/// a cycle each), and the figure is printed.
 #[test]
 fn idct_red_cycles_a_block() {
     let mut rng = Rng(5);
@@ -1053,9 +1084,12 @@ fn idct_red_cycles_a_block() {
             1 << sc,
             cycles as f64 / 200.0
         );
-        if sc == 1 {
-            assert!(cycles <= 200 * 33 + 40, "{cycles} cycles for 200 blocks");
-        }
+        let per = match sc {
+            1 => 49,
+            2 => 41,
+            _ => 2,
+        };
+        assert!(cycles <= 200 * per + 40, "{cycles} cycles for 200 blocks");
     }
 }
 

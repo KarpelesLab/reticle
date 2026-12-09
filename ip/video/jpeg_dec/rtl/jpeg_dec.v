@@ -58,9 +58,9 @@
 //   effect when that image's scan starts, so a Motion JPEG stream may
 //   change it between images. At 1/2, 1/4 and 1/8 each block becomes 4x4,
 //   2x2 or 1 sample through `idct_red` in place of `idct8`, written by
-//   `row_wr` in place of `blk_wr`; every coefficient is still decoded,
-//   since the entropy code must be, but only the lowest N x N reach the
-//   transform. Each plane is then ceil(its size / s) across and down, so
+//   `row_wr` in place of `blk_wr`; each output sample is the average of
+//   the block's inverse DCT over the s x s samples it stands for, from all
+//   64 coefficients. Each plane is then ceil(its size / s) across and down, so
 //   chroma stays at half or full luma resolution; `disp_w` and `disp_h`
 //   are the scaled luma size; the picture is written at the top left of
 //   its slot and [3] checks the scaled picture against `TW`, `TH`, so a
@@ -324,7 +324,7 @@ module jpeg_dec #(
         .o_valid(o_valid8), .o_ready(o_ready8), .o_row(o_row8), .o_data(o_data8), .o_tag(o_tag8)
     );
 
-    // At 1/2, 1/4, 1/8: idct_red, which keeps only the lowest N x N.
+    // At 1/2, 1/4, 1/8: idct_red, each block averaged over s x s samples.
     wire        c_readyr, o_validr, o_readyr, o_lastr;
     wire [1:0]  o_rowr;
     wire [35:0] o_datar;

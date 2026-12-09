@@ -317,75 +317,80 @@ pub fn idct_model_with(coef: &[i32; 64], k: &[[i64; 8]; 8], round1: i64) -> [i32
     out
 }
 
+/// The constants of the reduced transform at 1/2^`sc`, written from its
+/// definition (the average of T.81 A.3.3's IDCT over the s x s samples an
+/// output stands for, s = 2^sc) rather than copied from the RTL: row n is
+/// round(8192 * 1/s * sum over x = sn .. sn+s-1 of C(k)/2 cos((2x+1) k pi/16)).
+pub fn idct_reduced_constants(sc: u32) -> Vec<[i64; 8]> {
+    let s = 1usize << sc;
+    (0..8 / s)
+        .map(|n| {
+            let mut row = [0i64; 8];
+            for (k, c) in row.iter_mut().enumerate() {
+                let avg: f64 = (n * s..n * s + s).map(|x| basis(x, k)).sum::<f64>() / s as f64;
+                *c = i64::from(round_away(avg * 8192.0));
+            }
+            row
+        })
+        .collect()
+}
+
 /// The samples a block of a picture decoded at 1/2^`sc` becomes, `sc` 1
 /// to 3: N = 8 >> sc to a side, `f[y*N + x]`.
 ///
-/// What `idct_red` computes, written from its README rather than from its
-/// code: at N = 4 `idct8`'s arithmetic on F[v][u] moved to F[2v][2u] (the
-/// 4-point constants are exactly `idct8`'s K[n][2k]), read at the top
-/// left; at N = 2 the 2x2 Hadamard of the four lowest coefficients,
-/// (sum + 4) >> 3; at N = 1 (F[0][0] + 4) >> 3. Saturated to [-256, 255].
+/// What `idct_red` computes, written from its header rather than from its
+/// code: the separable transform out[n] = sum over all eight k of F[k]
+/// M[n][k] with `idct_reduced_constants`, pass 1 down the eight columns
+/// rounded to four fractional bits ((s + 2^8) >> 9), pass 2 along the N
+/// rows rounded to an integer ((s + 2^16) >> 17), saturated to
+/// [-256, 255]. At N = 1 the average is F[0][0] / 8 exactly, and
+/// `idct_red` computes that, (F[0][0] + 4) >> 3, not the two passes
+/// (2896^2 / 2^26 is not quite 1/8).
 pub fn idct_reduced_model(coef: &[i32; 64], sc: u32) -> Vec<i32> {
-    idct_reduced_model_with(coef, sc, &idct_constants())
-}
-
-/// `idct_reduced_model` with other constants at N = 4, for a deliberate
-/// fault.
-pub fn idct_reduced_model_with(coef: &[i32; 64], sc: u32, k: &[[i64; 8]; 8]) -> Vec<i32> {
-    let sat = |v: i32| v.clamp(-256, 255);
-    match sc {
-        1 => {
-            let mut moved = [0i32; 64];
-            for v in 0..4 {
-                for u in 0..4 {
-                    moved[16 * v + 2 * u] = coef[8 * v + u];
-                }
-            }
-            let full = idct_model_with(&moved, k, 256);
-            (0..16).map(|i| full[(i / 4) * 8 + i % 4]).collect()
-        }
-        2 => {
-            let (f00, f01, f10, f11) = (coef[0], coef[1], coef[8], coef[9]);
-            let mut out = Vec::with_capacity(4);
-            for y in 0..2 {
-                for x in 0..2 {
-                    let sx = if x == 0 { 1 } else { -1 };
-                    let sy = if y == 0 { 1 } else { -1 };
-                    let s = f00 + sx * f01 + sy * f10 + sx * sy * f11;
-                    out.push(sat((s + 4) >> 3));
-                }
-            }
-            out
-        }
-        3 => vec![sat((coef[0] + 4) >> 3)],
-        _ => panic!("scale {sc} is not a reduced one"),
+    if sc == 3 {
+        return vec![((coef[0] + 4) >> 3).clamp(-256, 255)];
     }
+    idct_reduced_model_with(coef, sc, &idct_reduced_constants(sc))
 }
 
-/// The real-number reduced transform the README defines, rounded half
-/// away from zero and saturated: the N-point inverse DCT of the lowest
-/// N x N coefficients at the 8-point normalisation,
-/// f(y, x) = 1/4 sum C(u) C(v) F[v][u] cos((2x+1) u pi / 2N) cos((2y+1) v pi / 2N).
-pub fn idct_reduced_reference(coef: &[i32; 64], sc: u32) -> Vec<i32> {
+/// `idct_reduced_model` with other constants, for a deliberate fault.
+pub fn idct_reduced_model_with(coef: &[i32; 64], sc: u32, m: &[[i64; 8]]) -> Vec<i32> {
     let n = 8usize >> sc;
-    let b = |x: usize, u: usize| {
-        let c = if u == 0 {
-            std::f64::consts::FRAC_1_SQRT_2
-        } else {
-            1.0
-        };
-        0.5 * c * ((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI / (2 * n) as f64).cos()
-    };
+    let mut mid = vec![0i64; n * 8]; // [n][u]
+    for u in 0..8 {
+        for (r, row) in m.iter().enumerate() {
+            let s: i64 = (0..8).map(|v| i64::from(coef[v * 8 + u]) * row[v]).sum();
+            mid[r * 8 + u] = (s + 256) >> 9;
+        }
+    }
+    let mut out = vec![0i32; n * n];
+    for y in 0..n {
+        for (x, row) in m.iter().enumerate() {
+            let s: i64 = (0..8).map(|u| mid[y * 8 + u] * row[u]).sum();
+            let v = ((s + 65_536) >> 17).clamp(-256, 255);
+            out[y * n + x] = i32::try_from(v).expect("saturated");
+        }
+    }
+    out
+}
+
+/// The real-number reduced transform: the real-number IDCT of the block
+/// averaged over each s x s square, rounded half away from zero and
+/// saturated.
+pub fn idct_reduced_reference(coef: &[i32; 64], sc: u32) -> Vec<i32> {
+    let s = 1usize << sc;
+    let n = 8 / s;
+    let f = idct_real(coef);
     let mut out = Vec::with_capacity(n * n);
     for y in 0..n {
         for x in 0..n {
-            let mut s = 0.0f64;
-            for v in 0..n {
-                for u in 0..n {
-                    s += f64::from(coef[v * 8 + u]) * b(y, v) * b(x, u);
+            let mut sum = 0.0f64;
+            for yy in y * s..y * s + s {
+                for xx in x * s..x * s + s {
+                    sum += f[yy * 8 + xx];
                 }
             }
-            out.push(round_away(s).clamp(-256, 255));
+            out.push(round_away(sum / (s * s) as f64).clamp(-256, 255));
         }
     }
     out
