@@ -483,7 +483,7 @@ impl<'d> System<'d> {
                     }
                     for lane in 0..8 {
                         if be >> lane & 1 != 0 {
-                            self.ram[base + lane] = (wdata >> (8 * lane)) as u8;
+                            self.ram[base + lane] = wdata.to_le_bytes()[lane];
                             self.mark(base + lane);
                         }
                     }
@@ -932,7 +932,9 @@ fn drive(
                 return Err("PEND said a picture, DISP said none".to_owned());
             }
             let slot = d & 0xF;
-            let poc = i64::from((d >> 32) as u32 as i32);
+            let poc = i64::from(i32::from_le_bytes(
+                d.to_le_bytes()[4..8].try_into().expect("four bytes"),
+            ));
             if sys.rd(DISP_POC)? != d >> 32 {
                 return Err("DISP_POC is not DISP's order count".to_owned());
             }
