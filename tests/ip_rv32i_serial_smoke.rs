@@ -16,7 +16,7 @@
 //! | `loads_and_stores_every_width_and_offset` | SB, SH, SW at every legal offset and LB, LBU, LH, LHU, LW back, with sign and zero extension |
 //! | `branches_jumps_and_links` | the six branches taken and not, JAL and JALR links and targets, JALR clearing bit 0, AUIPC, LUI |
 //! | `a_recursive_function_on_the_stack` | Fibonacci of 12 by the definition, every frame on a stack |
-//! | `traps_csrs_and_interrupts` | ECALL, EBREAK, an illegal word, misaligned loads, stores, JAL, JALR and a taken branch, each with the `mcause`, `mepc` and `mtval` the privileged manual and `tools/rv32imac_model.py` give; the CSRs read and written; an unknown CSR and a write to a read-only one; the three interrupts with their causes and priority; WFI woken by a line |
+//! | `traps_csrs_and_interrupts` | ECALL, EBREAK, an illegal word, misaligned loads, stores, JAL, JALR and a taken branch, each with the `mcause`, `mepc` and `mtval` the privileged manual and `tools/rv32imac_model.py` give; the CSRs read and written; an unknown CSR and a write to a read-only one; the three interrupts with their causes and priority; WFI woken by a line; a `dbg_trap` pulse for each trap, with `dbg_pc` its `mepc` |
 //! | `without_csrs_the_system_opcode_does_nothing` | with CSR = 0, ECALL, EBREAK, MRET and CSR instructions retire as no-ops and the rest of a program runs |
 //! | `cycles_per_instruction_class` | the clocks each class of instruction takes, counted between retirements, equal the formula the README gives, at every width |
 //! | `the_bus_contract_holds` | every run above checks it: a request is never withdrawn, never changes while it waits, and both addresses are word aligned |
@@ -132,6 +132,7 @@ struct Nets {
     rst_n: NetHandle,
     dbg_retire: NetHandle,
     dbg_trap: NetHandle,
+    dbg_pc: NetHandle,
 }
 
 struct Bench<'d> {
@@ -154,6 +155,8 @@ struct Bench<'d> {
     cycles: u64,
     retired: u64,
     traps: u64,
+    /// `dbg_pc` at every `dbg_trap` pulse.
+    trap_pcs: Vec<u32>,
 }
 
 /// Long enough after an arm for the program to have reached its WFI.
@@ -205,6 +208,7 @@ impl<'d> Bench<'d> {
             rst_n: net("rst_n"),
             dbg_retire: net("dbg_retire"),
             dbg_trap: net("dbg_trap"),
+            dbg_pc: net("dbg_pc"),
         };
         let mut ram = vec![0; RAM_WORDS];
         ram[..program.len()].copy_from_slice(program);
@@ -225,6 +229,7 @@ impl<'d> Bench<'d> {
             cycles: 0,
             retired: 0,
             traps: 0,
+            trap_pcs: Vec::new(),
         };
         for net in [
             bench.n.imem_ready,
@@ -371,6 +376,8 @@ impl<'d> Bench<'d> {
         }
         if self.get(self.n.dbg_trap) != 0 {
             self.traps += 1;
+            let pc = self.get(self.n.dbg_pc);
+            self.trap_pcs.push(pc);
         }
     }
 
@@ -1040,6 +1047,13 @@ fn traps_csrs_and_interrupts() {
             bench.traps,
             log.len() as u64,
             "CHUNK={chunk}: dbg_trap pulses"
+        );
+        // dbg_pc names the instruction that trapped, or for an interrupt
+        // the one it was taken before: mepc, either way.
+        let mepcs: Vec<u32> = log.iter().map(|entry| entry[1]).collect();
+        assert_eq!(
+            bench.trap_pcs, mepcs,
+            "CHUNK={chunk}: dbg_pc at each dbg_trap"
         );
     });
 }
