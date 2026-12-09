@@ -231,25 +231,30 @@ printk: legacy bootconsole [sbi0] disabled
 
 That is about **16 million clocks and 13 million instructions** from
 reset (progress is sampled every two million clocks; the 16-million
-sample is 12 947 692 instructions). The lines `console [ttyS0] enabled`
+sample is 12 947 692 instructions, the 18-million one 14 458 360). The lines `console [ttyS0] enabled`
 and `bootconsole [sbi0] disabled` come out twice, once through each
 console, which is what Linux does when both are on one wire.
 
 **Then it stops being measurable, and why is not known.** Up to 14
 million clocks the simulation ran at 13 000 to 15 000 clocks a second;
-from 14 to 16 million it ran at 5 200; after the console handover
-nothing more was printed and the next sample, at 18 million, had not
-come after another fifteen minutes (under 2 200 clocks a second). The
-run on the core before the rebase stopped printing at exactly the same
-line, the same way. What was not established: whether the kernel is
-still progressing (no console text is expected between the handover
-and `Run /init as init process` but initcalls and freeing init memory),
-and why the simulator's clocks a second should fall by a factor of six
-or more on the same design — the per-clock cost of the harness does not
-depend on what the program does, so this points at the compiled engine
-(its activity skipping, or something that grows), not at Linux. That is
-the next thing to find, with a profiler this machine did not have
-(`perf` is not installed and `ptrace` is restricted to parents).
+from 14 to 16 million it ran at 5 200, and from 16 to 18 million at
+**2 000** (995 s for two million clocks). The kernel was still working:
+it retired 1.51 million instructions in those two million clocks (0.75
+a clock, against 0.86 earlier), and the 18-million sample's pc is in
+`internal_create_group`, sysfs work of the initcalls. Nothing is
+printed in that stretch, which is expected — the next lines are
+`Freeing unused kernel image` and `Run /init as init process`. The run
+was stopped there, at 18 million clocks, by hand. The run on the core
+before the rebase slowed down at the same point the same way.
+
+So the kernel is not stuck; **the simulator is**. Its clocks a second
+fell by a factor of seven on the same design, while the harness does
+the same work every clock whatever the program does. That points at the
+compiled engine — its activity skipping winning less, or some state that
+grows — and not at Linux or the SoC. Not established, because the
+profiler that would say it was not available on this machine (`perf`
+is not installed and `ptrace` is restricted to parents). It is the next
+thing to find.
 
 ### Speed, and what a full boot would take
 
@@ -263,7 +268,8 @@ more clocks**, a guess and not a count (it includes any wait the kernel
 makes in jiffies, each 100 000 clocks here). At 13 700 clocks a second
 that would be **6 to 30 more minutes**, so **a whole boot to `/init` of
 roughly 25 to 45 minutes** if the simulator kept its early speed — which,
-after the handover, it did not.
+after the handover, it did not: at the 2 000 clocks a second it fell to,
+the same remainder is 40 minutes to three and a half hours.
 
 What would make it comfortable, in the order they would matter:
 

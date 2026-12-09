@@ -824,7 +824,7 @@ fn opensbi_prints_its_banner() {
 /// only that OpenSBI handed over: how far Linux gets is printed, with the
 /// rate, and is what `examples/rv64_soc/README.md` records.
 #[test]
-#[ignore = "runs for many minutes: a capped Linux boot"]
+#[ignore = "runs for up to an hour: a capped Linux boot"]
 fn linux_boots_as_far_as_it_gets() {
     let Some(dir) = example() else { return };
     let Some(firmware) = image("opensbi_linux.bin", "tools/rv64_soc_build.sh") else {
