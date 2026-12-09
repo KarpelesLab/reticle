@@ -757,6 +757,8 @@ struct Run {
     shown: Vec<(u32, u32, Picture)>,
     status: u64,
     cycles: u64,
+    /// Write bursts port 0 issued, counted by the memory.
+    bursts: u64,
 }
 
 const LAYOUT: Layout = Layout { tw: 4, th: 4 };
@@ -820,6 +822,7 @@ fn run_at(
         shown: Vec::new(),
         status: 0,
         cycles: 0,
+        bursts: 0,
     };
     let (mut fed, mut now, mut last_moved) = (0usize, 0u64, 0u64);
     let mut on_screen: Option<u32> = None;
@@ -894,6 +897,7 @@ fn run_at(
         }
     }
     out.status = sim.get("status");
+    out.bursts = mem.write_bursts;
     if fed < stream.len() {
         return Err(format!("only {fed} of {} bytes were taken", stream.len()));
     }
@@ -1048,10 +1052,13 @@ fn jpeg_dec_cycles_a_block() {
         for sc in 0..=3 {
             let at = check_at(r, name, steady, sc, LAYOUT).unwrap_or_else(|e| panic!("{e}"));
             println!(
-                "{name} with REDUCED = 1 at 1/{}: offered at cycle {}: {:.1} cycles a block",
+                "{name} with REDUCED = 1 at 1/{}: offered at cycle {}: {:.1} cycles a block; \
+                 {} write bursts, {:.1} a block",
                 1 << sc,
                 at.cycles,
-                at.cycles as f64 / f64::from(blocks)
+                at.cycles as f64 / f64::from(blocks),
+                at.bursts,
+                at.bursts as f64 / f64::from(blocks)
             );
             if sc == 0 {
                 assert_eq!(at.cycles, got.cycles, "{name}: the 1/1 path changed speed");
@@ -1710,7 +1717,7 @@ fn fault_layout_checked_at_the_whole_size() {
         "ff420_64x48_q1",
         (
             "jpeg_dec.v",
-            "wire fits = (lw <= ((4 * TW) << scs)) && (lh <= ((4 * TH) << scs)) &&",
+            "wire fits = (lw <= lim_lw) && (lh <= lim_lh) &&",
             "wire fits = (lw <= (4 * TW)) && (lh <= (4 * TH)) &&",
         ),
         1,

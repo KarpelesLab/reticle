@@ -184,9 +184,16 @@ module jpeg_dec #(
     // The picture's size at its scale: ceil(X / s), ceil(Y / s).
     wire [16:0] fxs = ({1'b0, fx} + ((17'd1 << scr) - 17'd1)) >> scr;
     wire [16:0] fys = ({1'b0, fy} + ((17'd1 << scr) - 17'd1)) >> scr;
-    wire fits = (lw <= ((4 * TW) << scs)) && (lh <= ((4 * TH) << scs)) &&
-                ((nf == 2'd1) || ((cw <= ((4 * CTW) << scs)) &&
-                                  (chh <= ((4 * CTH) << scs))));
+    wire [13:0] lim_lw = (scs == 2'd0) ? 4 * TW  : (scs == 2'd1) ? 8 * TW  :
+                         (scs == 2'd2) ? 16 * TW : 32 * TW;
+    wire [13:0] lim_lh = (scs == 2'd0) ? 4 * TH  : (scs == 2'd1) ? 8 * TH  :
+                         (scs == 2'd2) ? 16 * TH : 32 * TH;
+    wire [13:0] lim_cw = (scs == 2'd0) ? 4 * CTW  : (scs == 2'd1) ? 8 * CTW  :
+                         (scs == 2'd2) ? 16 * CTW : 32 * CTW;
+    wire [13:0] lim_ch = (scs == 2'd0) ? 4 * CTH  : (scs == 2'd1) ? 8 * CTH  :
+                         (scs == 2'd2) ? 16 * CTH : 32 * CTH;
+    wire fits = (lw <= lim_lw) && (lh <= lim_lh) &&
+                ((nf == 2'd1) || ((cw <= lim_cw) && (chh <= lim_ch)));
 
     // ------------------------------------------------------------------
     // Huffman tables. htab[{t, l-1}] = {valid, MAXCODE, VALPTR - MINCODE}

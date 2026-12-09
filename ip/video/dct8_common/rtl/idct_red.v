@@ -50,16 +50,20 @@
 // Timing
 //   N = 4 is two multipliers in `idct8`'s schedule at half its size:
 //   four reads a vector, one input a cycle, even inputs to E[0..1], odd
-//   to O[0..1], out[n] = E[n] + O[n] and out[3-n] = E[n] - O[n] formed
-//   in the cycle after a shadow takes them; pass 1's outputs go into a
-//   sixteen-word transpose register, pass 2's are the row. 32 reads a
-//   block and one cycle to start the next: 33 cycles a block. Row y of
-//   pass 2 reads column 3 of the transpose register in the cycle after
-//   it is written (counted in the README).
-//   N = 2 and N = 1 need no multiplier: a row a cycle straight from the
-//   bank, once nothing of an N = 4 block is still in the pipeline (so
-//   rows stay in order when blocks of different sizes follow each
-//   other), 2 and 1 cycles a block.
+//   to O[0..1]; a shadow takes them when the vector's last product
+//   arrives, and out[n] = E[n] + O[n], out[3-n] = E[n] - O[n] are formed
+//   one a cycle from it while the next vector accumulates. Pass 1's
+//   outputs go into a sixteen-word transpose memory, pass 2's into the
+//   row. 32 reads a block and one cycle to start the next: 33 cycles a
+//   block. Pass 2 starts the cycle after pass 1's last read; row y reads
+//   mid[y][3] four cycles after that read and 4y cycles later, and it
+//   was written at the end of cycle 3 + y, so in time with nothing to
+//   spare for row 0 (README, "The reduced transforms").
+//   N = 2 and N = 1 need no multiplier: the four lowest coefficients are
+//   also caught in registers as they are written, and a row comes a
+//   cycle from them, once nothing of an N = 4 block is still in the
+//   pipeline (so rows stay in order when blocks of different sizes
+//   follow each other): 2 and 1 cycles a block.
 //   The only stall is the output: a row that is ready while the one
 //   before has not been taken stops everything but the coefficient port.
 module idct_red #(
@@ -84,33 +88,26 @@ module idct_red #(
     output reg  [TAGW-1:0] o_tag
 );
     // ------------------------------------------------------------------
-    // The two banks: sixteen twelve-bit words each, at {bank, v, u}.
+    // The two banks: sixteen twelve-bit words each, at {bank, v, u}, and
+    // a mask that makes an unwritten word zero. The four lowest
+    // coefficients are also kept in registers of their own, which is all
+    // N = 2 and N = 1 read.
     // ------------------------------------------------------------------
-    reg [383:0] cf;
+    reg [11:0]  cm [0:31];
     reg [15:0]  nz0, nz1;
     reg [1:0]   full;
     reg         fb;          // the bank being filled
     reg         cb;          // the bank read next
     reg [1:0]   sc0, sc1;
     reg [TAGW-1:0] tag0, tag1;
+    // F[0][0], F[0][1], F[1][0], F[1][1]: bank b's in bits [12b +: 12].
+    reg [23:0]  lo00, lo01, lo10, lo11;
 
     assign c_ready = ~full[fb];
 
     wire        c_keep = c_we & c_ready & ~c_addr[5] & ~c_addr[2];
     wire [3:0]  c_wa   = {c_addr[4:3], c_addr[1:0]};
 
-    // A coefficient of bank cb, zero where nothing was written.
-    function [11:0] coef;
-        input [383:0] mem;
-        input [15:0]  nzm;
-        input         bank;
-        input [3:0]   a;
-        begin
-            coef = nzm[a] ? mem[12 * {bank, a} +: 12] : 12'd0;
-        end
-    endfunction
-
-    wire [15:0] nz_cb  = cb ? nz1 : nz0;
     wire [1:0]  sc_cb  = cb ? sc1 : sc0;
     wire        dir_cb = sc_cb[1];       // 2x2 or 1x1: no multiplier
 
@@ -125,11 +122,13 @@ module idct_red #(
 
     wire adv;                   // everything of N = 4 advances together
 
-    // Pass 2's input: mid[y][u] at {y, u}, 18 bits signed each.
-    reg [287:0] tm;
+    // Pass 2's input: mid[y][u] at {y, u}, 18 bits signed.
+    reg [17:0] tm [0:15];
 
-    wire [11:0] c_val = coef(cf, nz_cb, cb, {rd_k, rd_vec[1:0]});   // v = k, u = vec
-    wire [17:0] t_val = tm[18 * {rd_vec[1:0], rd_k} +: 18];         // y = vec, u = k
+    wire [3:0]  c_rd  = {rd_k, rd_vec[1:0]};                 // v = k, u = vec
+    wire        c_nz  = cb ? nz1[c_rd] : nz0[c_rd];
+    wire [11:0] c_val = c_nz ? cm[{cb, c_rd}] : 12'd0;
+    wire [17:0] t_val = tm[{rd_vec[1:0], rd_k}];             // y = vec, u = k
     wire [17:0] rd_x  = rd_vec[2] ? t_val : {{6{c_val[11]}}, c_val};
 
     wire start4    = ~rd_act & full[cb] & ~dir_cb;
@@ -197,10 +196,13 @@ module idct_red #(
         end
     endfunction
 
-    // Stage 2: two products.
+    // Stage 2: two products. In pass 2 an input is under 2^16 in
+    // magnitude (pass 1's largest is 2048 * 11143 / 512, 44 572) and the
+    // constants' magnitudes sum to 11 143, so every product and every sum
+    // below is under 2^29: 30 bits hold E + O and E - O.
     reg               s2_v, s2_last, s2_odd, s2_first;
     reg [2:0]         s2_vec;
-    reg signed [30:0] s2_p0, s2_p1;
+    reg signed [29:0] s2_p0, s2_p1;
     reg [TAGW-1:0]    s2_tag;
 
     always @(posedge clk or negedge rst_n) begin
@@ -210,8 +212,8 @@ module idct_red #(
             s2_odd <= 1'b0;
             s2_first <= 1'b0;
             s2_vec <= 3'd0;
-            s2_p0 <= 31'sd0;
-            s2_p1 <= 31'sd0;
+            s2_p0 <= 30'sd0;
+            s2_p1 <= 30'sd0;
             s2_tag <= {TAGW{1'b0}};
         end else if (adv) begin
             s2_v <= s1_v;
@@ -226,38 +228,32 @@ module idct_red #(
         end
     end
 
-    // Stage 3: the accumulators and their shadow. In pass 2 an input is
-    // under 2^16 in magnitude (pass 1's largest is 2048 * 11143 / 512,
-    // 44 572) and the constants' magnitudes sum to 11 143, so every sum
-    // is under 2^29 and 31 bits hold E + O and E - O.
-    reg signed [30:0] e0, e1, o0, o1;
-    reg signed [30:0] she0, she1, sho0, sho1;
+    // Stage 3: the accumulators, and the shadow they hand over to.
+    reg signed [29:0] e0, e1, o0, o1;
+    reg signed [29:0] she0, she1, sho0, sho1;
     reg [2:0]         sh_vec;
     reg [TAGW-1:0]    sh_tag;
-    reg               se_act;
 
-    wire signed [30:0] o0n = (s2_first ? 31'sd0 : o0) + s2_p0;
-    wire signed [30:0] o1n = (s2_first ? 31'sd0 : o1) + s2_p1;
+    wire signed [29:0] o0n = (s2_first ? 30'sd0 : o0) + s2_p0;
+    wire signed [29:0] o1n = (s2_first ? 30'sd0 : o1) + s2_p1;
     wire handoff = adv & s2_v & s2_last;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            e0 <= 31'sd0; e1 <= 31'sd0; o0 <= 31'sd0; o1 <= 31'sd0;
-            she0 <= 31'sd0; she1 <= 31'sd0; sho0 <= 31'sd0; sho1 <= 31'sd0;
+            e0 <= 30'sd0; e1 <= 30'sd0; o0 <= 30'sd0; o1 <= 30'sd0;
+            she0 <= 30'sd0; she1 <= 30'sd0; sho0 <= 30'sd0; sho1 <= 30'sd0;
             sh_vec <= 3'd0;
             sh_tag <= {TAGW{1'b0}};
-            se_act <= 1'b0;
         end else if (adv) begin
             if (s2_v) begin
                 if (s2_odd) begin
                     o0 <= o0n;
                     o1 <= o1n;
                 end else begin
-                    e0 <= (s2_first ? 31'sd0 : e0) + s2_p0;
-                    e1 <= (s2_first ? 31'sd0 : e1) + s2_p1;
+                    e0 <= (s2_first ? 30'sd0 : e0) + s2_p0;
+                    e1 <= (s2_first ? 30'sd0 : e1) + s2_p1;
                 end
             end
-            se_act <= handoff;
             if (handoff) begin
                 // k = 3 is odd: O is completed by this cycle's products.
                 she0 <= e0; she1 <= e1;
@@ -268,51 +264,48 @@ module idct_red #(
         end
     end
 
-    // Stage 4: the vector's four outputs at once.
-    wire signed [30:0] q0 = she0 + sho0;
-    wire signed [30:0] q1 = she1 + sho1;
-    wire signed [30:0] q2 = she1 - sho1;
-    wire signed [30:0] q3 = she0 - sho0;
+    // ------------------------------------------------------------------
+    // Stage 4: four outputs, one a cycle, out[m] for m = 0..3: E[m] + O[m]
+    // for m = 0, 1, and E[3-m] - O[3-m] for m = 2, 3.
+    // ------------------------------------------------------------------
+    reg        se_act;
+    reg [1:0]  se_m;
+    reg [35:0] asm_d;            // the row so far
 
+    wire        se_j   = se_m[1] ? ~se_m[0] : se_m[0];
+    wire signed [29:0] se_e = se_j ? she1 : she0;
+    wire signed [29:0] se_o = se_j ? sho1 : sho0;
+    wire signed [29:0] se_s = se_m[1] ? (se_e - se_o) : (se_e + se_o);
+    wire [1:0]  se_pos = se_m;
+    wire        se_p2  = sh_vec[2];
     // Pass 1: round to four fractional bits.
-    function [17:0] r1;
-        input signed [30:0] s;
-        reg   signed [30:0] t;
-        begin
-            t = (s + 31'sd256) >>> 9;
-            r1 = t[17:0];
-        end
-    endfunction
-
+    wire signed [29:0] se_r1 = (se_s + 30'sd256) >>> 9;
     // Pass 2: round to an integer and saturate.
-    function [8:0] r2;
-        input signed [30:0] s;
-        reg   signed [30:0] t;
-        begin
-            t = (s + 31'sd65536) >>> 17;
-            r2 = (t > 31'sd255) ? 9'd255 : (t < -31'sd256) ? 9'h100 : t[8:0];
-        end
-    endfunction
+    wire signed [29:0] se_r2 = (se_s + 30'sd65536) >>> 17;
+    wire [8:0] se_sat = (se_r2 > 30'sd255)  ? 9'd255 :
+                        (se_r2 < -30'sd256) ? 9'h100 : se_r2[8:0];
 
-    wire emit4 = se_act & sh_vec[2];
-    assign adv = ~(emit4 & o_valid & ~o_ready);
+    // The row is complete at m = 3.
+    wire se_emit = se_act & se_p2 & (se_m == 2'd3);
+    assign adv = ~(se_emit & o_valid & ~o_ready);
+
+    reg [35:0] row_now;
+    always @(*) begin
+        row_now = asm_d;
+        row_now[se_pos*9 +: 9] = se_sat;
+    end
 
     always @(posedge clk) begin
-        if (adv & se_act & ~sh_vec[2]) begin
-            tm[18 * {2'd0, sh_vec[1:0]} +: 18] <= r1(q0);
-            tm[18 * {2'd1, sh_vec[1:0]} +: 18] <= r1(q1);
-            tm[18 * {2'd2, sh_vec[1:0]} +: 18] <= r1(q2);
-            tm[18 * {2'd3, sh_vec[1:0]} +: 18] <= r1(q3);
-        end
+        if (adv & se_act & ~se_p2) tm[{se_pos, sh_vec[1:0]}] <= se_r1[17:0];
     end
 
     // ------------------------------------------------------------------
-    // N = 2 and N = 1, straight from the bank.
+    // N = 2 and N = 1, from the four registers.
     // ------------------------------------------------------------------
-    wire [11:0] f00 = coef(cf, nz_cb, cb, 4'b00_00);
-    wire [11:0] f01 = coef(cf, nz_cb, cb, 4'b00_01);
-    wire [11:0] f10 = coef(cf, nz_cb, cb, 4'b01_00);
-    wire [11:0] f11 = coef(cf, nz_cb, cb, 4'b01_01);
+    wire [11:0] f00 = cb ? lo00[23:12] : lo00[11:0];
+    wire [11:0] f01 = cb ? lo01[23:12] : lo01[11:0];
+    wire [11:0] f10 = cb ? lo10[23:12] : lo10[11:0];
+    wire [11:0] f11 = cb ? lo11[23:12] : lo11[11:0];
     wire signed [13:0] ha = $signed({{2{f00[11]}}, f00}) + $signed({{2{f01[11]}}, f01});
     wire signed [13:0] hb = $signed({{2{f00[11]}}, f00}) - $signed({{2{f01[11]}}, f01});
     wire signed [13:0] hc = $signed({{2{f10[11]}}, f10}) + $signed({{2{f11[11]}}, f11});
@@ -332,13 +325,11 @@ module idct_red #(
     wire       busy4 = rd_act | s1_v | s2_v | se_act;
     wire       dgo   = ~busy4 & full[cb] & dir_cb & (~o_valid | o_ready);
     wire       d_end = ~sc_cb[0] ? d_row : 1'b1;     // 2x2: after row 1; 1x1: at once
-    wire signed [14:0] h_y0x0 = {ha[13], ha} + {hc[13], hc};
-    wire signed [14:0] h_y0x1 = {hb[13], hb} + {hd[13], hd};
-    wire signed [14:0] h_y1x0 = {ha[13], ha} - {hc[13], hc};
-    wire signed [14:0] h_y1x1 = {hb[13], hb} - {hd[13], hd};
+    // Row 0 is (a + c, b + d), row 1 (a - c, b - d).
+    wire signed [14:0] h_x0 = d_row ? ({ha[13], ha} - {hc[13], hc}) : ({ha[13], ha} + {hc[13], hc});
+    wire signed [14:0] h_x1 = d_row ? ({hb[13], hb} - {hd[13], hd}) : ({hb[13], hb} + {hd[13], hd});
     wire [35:0] d_data = sc_cb[0] ? {27'd0, r3({{3{f00[11]}}, f00})} :
-                         d_row    ? {18'd0, r3(h_y1x1), r3(h_y1x0)} :
-                                    {18'd0, r3(h_y0x1), r3(h_y0x0)};
+                                    {18'd0, r3(h_x1), r3(h_x0)};
     wire       dfree = dgo & d_end;
 
     // ------------------------------------------------------------------
@@ -357,15 +348,25 @@ module idct_red #(
             sc1 <= 2'd1;
             tag0 <= {TAGW{1'b0}};
             tag1 <= {TAGW{1'b0}};
+            lo00 <= 24'd0; lo01 <= 24'd0; lo10 <= 24'd0; lo11 <= 24'd0;
             d_row <= 1'b0;
         end else begin
-            if (c_keep) begin
-                if (fb) nz1[c_wa] <= 1'b1;
-                else nz0[c_wa] <= 1'b1;
-            end
+            // A freed bank is never the one being written: it was full.
             if (bank_free) begin
                 if (cb) nz1 <= 16'd0;
                 else nz0 <= 16'd0;
+                lo00[12 * cb +: 12] <= 12'd0;
+                lo01[12 * cb +: 12] <= 12'd0;
+                lo10[12 * cb +: 12] <= 12'd0;
+                lo11[12 * cb +: 12] <= 12'd0;
+            end
+            if (c_keep) begin
+                if (fb) nz1[c_wa] <= 1'b1;
+                else nz0[c_wa] <= 1'b1;
+                if (c_wa == 4'b00_00) lo00[12 * fb +: 12] <= c_data;
+                if (c_wa == 4'b00_01) lo01[12 * fb +: 12] <= c_data;
+                if (c_wa == 4'b01_00) lo10[12 * fb +: 12] <= c_data;
+                if (c_wa == 4'b01_01) lo11[12 * fb +: 12] <= c_data;
             end
             if (c_done & c_ready) begin
                 if (fb) begin
@@ -388,11 +389,14 @@ module idct_red #(
     end
 
     always @(posedge clk) begin
-        if (c_keep) cf[12 * {fb, c_wa} +: 12] <= c_data;
+        if (c_keep) cm[{fb, c_wa}] <= c_data;
     end
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            se_act <= 1'b0;
+            se_m <= 2'd0;
+            asm_d <= 36'd0;
             o_valid <= 1'b0;
             o_row <= 2'd0;
             o_last <= 1'b0;
@@ -400,13 +404,27 @@ module idct_red #(
             o_tag <= {TAGW{1'b0}};
         end else begin
             if (o_valid & o_ready) o_valid <= 1'b0;
-            if (adv & emit4) begin
-                o_valid <= 1'b1;
-                o_row <= sh_vec[1:0];
-                o_last <= (sh_vec[1:0] == 2'd3);
-                o_data <= {r2(q3), r2(q2), r2(q1), r2(q0)};
-                o_tag <= sh_tag;
-            end else if (dgo) begin
+            if (adv) begin
+                if (se_act) begin
+                    if (se_p2) asm_d <= row_now;
+                    se_m <= se_m + 2'd1;
+                    if (se_m == 2'd3) se_act <= 1'b0;
+                end
+                if (se_emit) begin
+                    o_valid <= 1'b1;
+                    o_row <= sh_vec[1:0];
+                    o_last <= (sh_vec[1:0] == 2'd3);
+                    o_data <= row_now;
+                    o_tag <= sh_tag;
+                end
+                // A handoff restarts the outputs; it comes at the earliest
+                // in the cycle that finishes the vector before.
+                if (handoff) begin
+                    se_act <= 1'b1;
+                    se_m <= 2'd0;
+                end
+            end
+            if (dgo) begin
                 o_valid <= 1'b1;
                 o_row <= {1'b0, d_row};
                 o_last <= d_end;
