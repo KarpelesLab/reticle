@@ -44,6 +44,9 @@
 module vr4300_tlb (
     input  wire        clk,
     input  wire        rst_n,
+    // Clock enable: low holds every entry and the registered lookup, so
+    // the core's `ce` pauses the buffer with the rest of it.
+    input  wire        ce,
 
     // Write one entry.
     input  wire        we,
@@ -106,7 +109,7 @@ module vr4300_tlb (
                     vpn2 <= 27'd0;
                     asid <= 8'd0;
                     g    <= 1'b0;
-                end else if (we && widx == gi) begin
+                end else if (ce && we && widx == gi) begin
                     mask <= wmask;
                     r    <= wr;
                     vpn2 <= wvpn2_kept;
@@ -137,7 +140,7 @@ module vr4300_tlb (
         if (!rst_n) begin
             hit_q   <= 1'b0;
             first_q <= 5'd0;
-        end else begin
+        end else if (ce) begin
             hit_q   <= |match;
             first_q <= first;
         end
@@ -152,7 +155,7 @@ module vr4300_tlb (
     reg [93:0] ram [0:31];
 
     always @(posedge clk) begin
-        if (we) ram[widx] <= {wmask, wr, wvpn2_kept, wasid, wg, wlo0, wlo1};
+        if (ce && we) ram[widx] <= {wmask, wr, wvpn2_kept, wasid, wg, wlo0, wlo1};
     end
 
     wire [4:0]  raddr = raddr_sel ? first_q : ridx;

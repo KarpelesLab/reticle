@@ -130,6 +130,13 @@ module vr4300 #(
 ) (
     input  wire        clk,
     input  wire        rst_n,
+    // Clock enable. Low holds every functional flip-flop of the core and
+    // its sub-units, so the processor pauses between clocks with its whole
+    // state preserved and resumes bit-identically when `ce` returns. Tie
+    // it high and the core is what it was before `ce` existed — the
+    // enabled writes fold back to plain ones. The async reset path is
+    // never gated.
+    input  wire        ce,
 
     // The bus: physical, word aligned, big-endian.
     output wire [31:0] bus_addr,
@@ -636,7 +643,7 @@ module vr4300 #(
     wire [63:0] rf_wd;
 
     always @(posedge clk) begin
-        if (rf_we) regs[rf_wa] <= rf_wd;
+        if (ce && rf_we) regs[rf_wa] <= rf_wd;
     end
 
     wire [63:0] a = (rs == 5'd0) ? 64'd0 : regs[rs];
@@ -779,6 +786,7 @@ module vr4300 #(
     vr4300_tlb u_tlb (
         .clk       (clk),
         .rst_n     (rst_n),
+        .ce        (ce),
         .we        (tlb_we),
         .widx      (tlb_widx),
         .wmask     (pm_pairs),
@@ -1050,6 +1058,7 @@ module vr4300 #(
     vr4300_muldiv u_md (
         .clk   (clk),
         .rst_n (rst_n),
+        .ce    (ce),
         .start (exec_go & d_md),
         .op    (fn[2:0]),
         .a     (a),
@@ -1377,13 +1386,13 @@ module vr4300 #(
             reg [20:0] ic_tq_r;
             reg [31:0] dc_q_r;
             reg [21:0] dt_q_r;
-            always @(posedge clk) begin
+            always @(posedge clk) if (ce) begin
                 if (ic_we) ic_data[{c_idx, c_cnt}] <= bus_rdata;
                 ic_q_r <= ic_data[ic_ra];
                 if (it_we) ic_tag[c_idx] <= {c_tag[21], c_tag[19:0]};
                 ic_tq_r <= ic_tag[ic_ra[11:3]];
             end
-            always @(posedge clk) begin
+            always @(posedge clk) if (ce) begin
                 if (dc_we[3]) dc_b3[dc_wa] <= dc_wd[31:24];
                 if (dc_we[2]) dc_b2[dc_wa] <= dc_wd[23:16];
                 if (dc_we[1]) dc_b1[dc_wa] <= dc_wd[15:8];
@@ -1440,6 +1449,7 @@ module vr4300 #(
             vr4300_fpu u_fpu (
                 .clk      (clk),
                 .rst_n    (rst_n),
+                .ce       (ce),
                 .ir       (ir),
                 .gpr      (b),
                 .fr       (st_fr),
@@ -1560,7 +1570,7 @@ module vr4300 #(
             errorepc   <= 64'd0;
             latch      <= 64'd0;
             cp2        <= 64'd0;
-        end else begin
+        end else if (ce) begin
             nmi_q <= nmi;
             if (nmi & ~nmi_q) nmi_pend <= 1'b1;
 

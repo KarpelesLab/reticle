@@ -302,6 +302,9 @@ enum Bus {
 struct Core<'d> {
     sim: CompiledSim<'d>,
     rst_n: NetHandle,
+    /// The clock enable, held high in every functional test so one
+    /// `clock()` is one processor cycle.
+    ce: NetHandle,
     bus_addr: NetHandle,
     bus_req: NetHandle,
     bus_we: NetHandle,
@@ -414,6 +417,7 @@ impl<'d> Core<'d> {
         };
         let mut core = Core {
             rst_n: net("rst_n"),
+            ce: net("ce"),
             bus_addr: net("bus_addr"),
             bus_req: net("bus_req"),
             bus_we: net("bus_we"),
@@ -460,6 +464,9 @@ impl<'d> Core<'d> {
         core.set(core.bus_rdata, 32, 0);
         core.set(core.irq, 5, 0);
         core.set(core.nmi, 1, 0);
+        // Held high so one `clock()` is one cycle. The clock-enable test
+        // is the only one that drops it.
+        core.set(core.ce, 1, 1);
         core.set(core.rst_n, 1, 0);
         core.sim.step();
         core.sim.step();
@@ -1579,6 +1586,72 @@ fn count_follows_count_tick_when_it_is_not_counting_steps() {
     assert!(
         raised > 0 && raised < 20,
         "IP7 was seen both clear and set: set {raised} times of 20"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The clock enable
+// ---------------------------------------------------------------------------
+
+/// Dropping `ce` holds the whole core still — the pipeline, and the
+/// multiply-divide unit mid-operation — and raising it again resumes
+/// bit-identically. A run that is paused at several points, inside a
+/// multiply and a divide among them, retraces the program counter, HI, LO
+/// and a register of the run that never paused, and while `ce` is low none
+/// of them moves.
+#[test]
+fn the_clock_enable_pauses_the_core_with_its_state_held() {
+    // At the reset vector (kseg1): load two registers, a multiply and a
+    // divide so the sub-unit is gated too, read the results, and loop back
+    // to the multiply so the unit keeps running.
+    let body: [u32; 9] = [
+        0x3C01_1234, // LUI   r1, 0x1234
+        0x3421_5678, // ORI   r1, r1, 0x5678
+        0x3402_0007, // ORI   r2, r0, 7
+        0x0022_0018, // MULT  r1, r2
+        0x0022_001A, // DIV   r1, r2
+        0x0000_1812, // MFLO  r3
+        0x0000_2010, // MFHI  r4
+        0x1000_FFFB, // BEQ   r0, r0, back to the MULT
+        0x0000_0000, // NOP, in the delay slot
+    ];
+    let mut image = BTreeMap::new();
+    for (i, word) in body.iter().enumerate() {
+        image.insert(0x1FC0_0000 + 4 * u32::try_from(i).expect("fits"), *word);
+    }
+    const N: usize = 220;
+    let look = |c: &mut Core| (c.get(c.pc), c.get(c.hi), c.get(c.lo), c.reg(2), c.reg(3));
+
+    // The run that never pauses.
+    let mut a = Core::new(core_design(), &image, Bus::Prompt);
+    let trace_a: Vec<_> = (0..N)
+        .map(|_| {
+            a.clock();
+            look(&mut a)
+        })
+        .collect();
+
+    // The same run, held low for three cycles at three points. While it
+    // is held nothing moves, and the cycles it does take retrace the run
+    // above.
+    let mut b = Core::new(core_design(), &image, Bus::Prompt);
+    let mut trace_b = Vec::with_capacity(N);
+    for i in 0..N {
+        if i == 40 || i == 90 || i == 150 {
+            let held = look(&mut b);
+            b.set(b.ce, 1, 0);
+            for _ in 0..3 {
+                b.sim.step();
+                assert_eq!(look(&mut b), held, "ce low moved the core at clock {i}");
+            }
+            b.set(b.ce, 1, 1);
+        }
+        b.clock();
+        trace_b.push(look(&mut b));
+    }
+    assert_eq!(
+        trace_a, trace_b,
+        "the paused core did not retrace the unpaused one"
     );
 }
 

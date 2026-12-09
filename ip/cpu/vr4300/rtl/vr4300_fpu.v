@@ -75,6 +75,10 @@
 module vr4300_fpu (
     input  wire        clk,
     input  wire        rst_n,
+    // Clock enable: low holds every flip-flop and register here, so the
+    // core's `ce` pauses the operation in flight with its state preserved.
+    // The register file keeps its single-write-port shape under it.
+    input  wire        ce,
 
     input  wire [31:0] ir,
     input  wire [63:0] gpr,
@@ -376,7 +380,7 @@ module vr4300_fpu (
     wire [4:0]  fgr_wa = mv_we ? a_idx : fd;
     wire [63:0] fgr_wd = mv_we ? mv_data : k_res;
     always @(posedge clk) begin
-        if (fgr_we) fgr[fgr_wa] <= fgr_wd;
+        if (ce && fgr_we) fgr[fgr_wa] <= fgr_wd;
     end
 
     // An operation that is finished the moment it is classified.
@@ -426,7 +430,7 @@ module vr4300_fpu (
             k_cw    <= 1'b0;
             k_c     <= 1'b0;
             k_ctc   <= 1'b0;
-        end else begin
+        end else if (ce) begin
             case (state)
                 F_IDLE: if (start) begin
                     k_flags <= X_NONE;
