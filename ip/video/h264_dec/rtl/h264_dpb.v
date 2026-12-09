@@ -9,10 +9,12 @@
 //   through unchanged and in order; the slice-level tokens the parser
 //   surfaces for this block are read on the way:
 //
-//   * 8.2.1, picture order count, for pic_order_cnt_type 0 and 2, frames
-//     only: PicOrderCntMsb from `SLICE_POC`'s pic_order_cnt_lsb and the
-//     previous reference picture's, FrameNumOffset from frame_num, and
-//     the special case after memory_management_control_operation 5.
+//   * 8.2.1, picture order count, for all three pic_order_cnt_types, frames
+//     only: for type 0, PicOrderCntMsb from `SLICE_POC`'s pic_order_cnt_lsb
+//     and the previous reference picture's; for types 1 and 2, FrameNumOffset
+//     from frame_num; the special case after memory_management_control_
+//     operation 5; and for type 1 (8.2.1.2) the expected count from the
+//     `SPS_POC1` tokens' offset cycle, a serial divide and multiply.
 //   * 8.2.4.1 and 8.2.4.2.1, the initial list 0 of a P slice: the
 //     short-term references by descending PicNum (FrameNumWrap, for
 //     frames), then the long-term ones by ascending LongTermPicNum, cut
@@ -117,11 +119,6 @@
 //     (8.4.2.3.2, P slices). Until it did, a P slice whose PPS sets
 //     weighted_pred_flag raised `status[7]` here, because nothing else
 //     said the samples were wrong; it no longer does.
-//   * pic_order_cnt_type 1: its expected deltas (offset_for_ref_frame and
-//     the rest) are in the SPS and the parser does not surface them.
-//     Such a stream decodes — a P slice's lists do not depend on the
-//     picture order count — and is output in decoding order with
-//     `status[5]` raised.
 //   * Gaps in frame_num (8.2.5.2): `status[1]`, and no frame is invented.
 //   * Fields and MBAFF, which the parser refuses.
 //   * Errors: an `ERROR` token raises `status[0]`. A picture that loses a
@@ -129,7 +126,7 @@
 //
 // `status` is sticky until reset:
 //   [0] an `ERROR` token passed            [4] more than 32 MMCOs in a slice
-//   [1] a gap in frame_num                 [5] pic_order_cnt_type 1
+//   [1] a gap in frame_num                 [5] unused (type 1 is supported)
 //   [2] an RPLM or MMCO named a picture    [6] a picture was output early,
 //       that is not a reference                to free a slot
 //   [3] no slot can ever be freed          [7] a B slice whose direct
@@ -205,6 +202,7 @@ module h264_dpb #(
     localparam [7:0] T_SLICE_FIRST = 8'h06;
     localparam [7:0] T_SPS_INFO    = 8'h07;
     localparam [7:0] T_SPS_POC     = 8'h08;
+    localparam [7:0] T_SPS_POC1    = 8'h1A;
     localparam [7:0] T_SLICE_POC   = 8'h0A;
     localparam [7:0] T_RPLM        = 8'h0B;
     localparam [7:0] T_DRPM        = 8'h0E;
@@ -257,7 +255,13 @@ module h264_dpb #(
         S_DS_DIV  = 6'd32,  //   tx = (16384 + |td / 2|) / td
         S_DS_MUL  = 6'd33,  //   tb * tx
         S_DS_FIN  = 6'd34,  //   (.. + 32) >> 6, clipped
-        S_DS_WR   = 6'd35;
+        S_DS_WR   = 6'd35,
+        // pic_order_cnt_type 1 (8.2.1.2): expectedPicOrderCnt, frames
+        S_P1_ABS  = 6'd36,  // absFrameNum, then absFrameNum - 1
+        S_P1_DIV  = 6'd37,  // picOrderCntCycleCnt, frameNumInPicOrderCntCycle
+        S_P1_MUL0 = 6'd38,
+        S_P1_MUL  = 6'd39,  // picOrderCntCycleCnt * ExpectedDelta
+        S_P1_FIN  = 6'd40;  // + the cycle's partial sum, + non-ref offset
 
     // How the bumping was entered.
     localparam [1:0] B_FULL = 2'd0,   // while the buffer is over-full
@@ -337,6 +341,32 @@ module h264_dpb #(
     reg [4:0]  nact1;               // num_ref_idx_l1_active, 0..16
     reg [15:0] poc_lsb;
     reg signed [21:0] dbot;         // delta_pic_order_cnt_bottom
+    reg signed [21:0] pd0, pd1;     // delta_pic_order_cnt[0], [1] (type 1)
+
+    // pic_order_cnt_type 1 parameters (8.2.1.2), from the SPS_POC1 tokens:
+    // the cycle length, offset_for_non_ref_pic, offset_for_top_to_bottom_field,
+    // ExpectedDeltaPerPicOrderCntCycle, and a partial sum of
+    // offset_for_ref_frame[] per entry of the cycle. CYCMAX entries, the most
+    // h264_parse keeps; a longer cycle never reaches here.
+    localparam integer CYCMAX = 64;
+    reg [7:0]  p1_n;                // num_ref_frames_in_pic_order_cnt_cycle
+    reg signed [31:0] p1_onrp;      // offset_for_non_ref_pic
+    reg signed [31:0] p1_ottb;      // offset_for_top_to_bottom_field
+    reg signed [31:0] p1_delta;     // ExpectedDeltaPerPicOrderCntCycle
+    reg signed [23:0] p1_sum [0:CYCMAX-1];
+    reg [8:0]  p1_k;                // which SPS_POC1 token is next
+    // The serial divide and multiply of the expected count.
+    reg [31:0] p1_num;              // absFrameNum - 1, shifted out from the top
+    reg [31:0] p1_quo;              // picOrderCntCycleCnt
+    reg [7:0]  p1_rem;              // frameNumInPicOrderCntCycle
+    reg signed [31:0] p1_prod;      // |picOrderCntCycleCnt * ExpectedDelta|
+    reg signed [31:0] p1_mc;        // the multiplicand, shifted up
+    reg [31:0] p1_mp;               // the multiplier, shifted down
+    reg [5:0]  p1_cnt;
+    reg        p1_pos;              // absFrameNum > 0
+    wire [8:0] p1_remn = {p1_rem, p1_num[31]};
+    wire       p1_sub  = (p1_remn >= {1'b0, p1_n});
+    wire signed [23:0] p1_s = p1_sum[p1_rem[5:0]];
 
     reg        no_out, ltr, adaptive;   // dec_ref_pic_marking's flags
     reg [23:0] mm [0:31];           // the picture's MMCOs, as the tokens' data
@@ -600,7 +630,10 @@ module h264_dpb #(
     // Every token goes straight on, except SLICE_FIRST 0, which is held
     // in S_PUSH's name until the picture has its slot.
     wire       first0 = (tag == T_SLICE_FIRST) && (data == 24'd0);
-    assign push   = (take && !first0) || ((st == S_PUSH) && (qn != 2'd2));
+    // SPS_POC1 tokens are read here and not passed on: the stages behind
+    // this one never see them, so their input stays byte-identical.
+    wire       is_poc1 = (tag == T_SPS_POC1);
+    assign push   = (take && !first0 && !is_poc1) || ((st == S_PUSH) && (qn != 2'd2));
     assign push_d = (st == S_PUSH) ? {5'd0, T_SLICE_FIRST, 24'd0}
                                    : {mv_vert, mv_entry[3:0], in_tok};
 
@@ -632,6 +665,24 @@ module h264_dpb #(
                                    ? poc + ((dbot < 22'sd0) ? dbot_s : 32'sd0)
                                    : (poc <<< 1) - (is_ref ? 32'sd0 : 32'sd1);
     wire [15:0] fn_next = (prev_ref_fn + 16'd1) & (max_fn[15:0] - 16'd1);
+
+    // pic_order_cnt_type 1 (8.2.1.2). `msb` holds FrameNumOffset here.
+    //   absFrameNum = (N != 0) ? FrameNumOffset + frame_num : 0, less one for
+    //   a non-reference picture with a positive one.
+    wire signed [31:0] p1_afn0 = (p1_n != 8'd0) ? (msb + fn_s) : 32'sd0;
+    wire signed [31:0] p1_afn  = (!is_ref && (p1_afn0 > 32'sd0)) ? (p1_afn0 - 32'sd1) : p1_afn0;
+    //   expectedPicOrderCnt = picOrderCntCycleCnt * ExpectedDelta + the cycle's
+    //   partial sum when absFrameNum > 0, plus offset_for_non_ref_pic for a
+    //   non-reference picture.
+    wire signed [31:0] p1_cyc_val  = p1_delta[31] ? -p1_prod : p1_prod;
+    wire signed [31:0] p1_sum_s    = {{8{p1_s[23]}}, p1_s};
+    wire signed [31:0] p1_expected = (p1_pos ? (p1_cyc_val + p1_sum_s) : 32'sd0)
+                                     + (is_ref ? 32'sd0 : p1_onrp);
+    //   TopFieldOrderCnt and BottomFieldOrderCnt; PicOrderCnt is the smaller.
+    wire signed [31:0] p1_d0_s = {{10{pd0[21]}}, pd0};
+    wire signed [31:0] p1_d1_s = {{10{pd1[21]}}, pd1};
+    wire signed [31:0] p1_top  = p1_expected + p1_d0_s;
+    wire signed [31:0] p1_bot  = p1_top + p1_ottb + p1_d1_s;
 
     assign st_store = (st == S_STORE);
     assign lt_mm    = (st == S_MM_SCAN) && (mop[23:21] == 3'd3) && is_short[si] &&
@@ -670,6 +721,11 @@ module h264_dpb #(
             ridx <= 5'd0; pred <= 16'd0; r_idc <= 2'd0; r_val <= 17'd0;
             nowrap <= 19'sd0; key <= 17'sd0; found <= 1'b0; tgt <= 4'd0;
             ci <= 5'd0; ni <= 5'd0;
+            pd0 <= 22'sd0; pd1 <= 22'sd0;
+            p1_n <= 8'd0; p1_onrp <= 32'sd0; p1_ottb <= 32'sd0; p1_delta <= 32'sd0;
+            p1_k <= 9'd0; p1_num <= 32'd0; p1_quo <= 32'd0; p1_rem <= 8'd0;
+            p1_prod <= 32'sd0; p1_mc <= 32'sd0; p1_mp <= 32'd0; p1_cnt <= 6'd0;
+            p1_pos <= 1'b0;
             map_valid <= 1'b0;
             disp_valid <= 1'b0; disp_frame <= 4'd0; disp_poc <= 32'd0;
             status <= 8'd0;
@@ -695,7 +751,26 @@ module h264_dpb #(
                         poc_type <= data[23:22];
                         l2_fn    <= data[21:17];
                         l2_poc   <= data[16:12];
-                        if (data[23:22] == 2'd1) status[5] <= 1'b1;
+                        // The SPS_POC1 tokens of a type-1 SPS follow: count
+                        // them from zero.
+                        p1_k     <= 9'd0;
+                    end
+                    // pic_order_cnt_type 1 parameters (8.2.1.2), in order: the
+                    // cycle length, offset_for_non_ref_pic,
+                    // offset_for_top_to_bottom_field, then one partial sum of
+                    // offset_for_ref_frame[] per cycle entry.
+                    T_SPS_POC1: begin
+                        case (p1_k)
+                            9'd0: p1_n    <= data[7:0];
+                            9'd1: p1_onrp <= {{8{data[23]}}, data[23:0]};
+                            9'd2: p1_ottb <= {{8{data[23]}}, data[23:0]};
+                            default: begin
+                                p1_sum[(p1_k - 9'd3) & 9'h03F] <= data[23:0];
+                                if (p1_k - 9'd3 == {1'b0, p1_n} - 9'd1)
+                                    p1_delta <= {{8{data[23]}}, data[23:0]};
+                            end
+                        endcase
+                        p1_k <= p1_k + 9'd1;
                     end
                     T_SLICE_HDR: begin
                         sl_p      <= (data[23:20] == 4'd0);
@@ -713,6 +788,8 @@ module h264_dpb #(
                         if (data == 24'd0) begin
                             poc_lsb   <= 16'd0;
                             dbot      <= 22'sd0;
+                            pd0       <= 22'sd0;
+                            pd1       <= 22'sd0;
                             no_out    <= 1'b0;
                             ltr       <= 1'b0;
                             adaptive  <= 1'b0;
@@ -735,6 +812,8 @@ module h264_dpb #(
                     T_SLICE_POC: if (first_slice) begin
                         if (data[23:22] == 2'd0) poc_lsb <= data[15:0];
                         if (data[23:22] == 2'd1) dbot    <= data[21:0];
+                        if (data[23:22] == 2'd2) pd0     <= data[21:0];
+                        if (data[23:22] == 2'd3) pd1     <= data[21:0];
                     end
                     T_SLICE_REF: begin
                         cur_fn <= data[15:0];
@@ -829,7 +908,8 @@ module h264_dpb #(
             S_POC1: begin
                 if (!idr && (cur_fn != prev_ref_fn) && (cur_fn != fn_next)) status[1] <= 1'b1;
                 msb <= (idr ? 32'sd0 : prev_msb) + (((poc_type != 2'd0) && idr) ? 32'sd0 : msb_step);
-                st <= first_slice ? S_POC2 : (sl_p ? S_LI_SCAN : sl_b ? S_LB_INIT : S_IDLE);
+                st <= first_slice ? ((poc_type == 2'd1) ? S_P1_ABS : S_POC2)
+                                  : (sl_p ? S_LI_SCAN : sl_b ? S_LB_INIT : S_IDLE);
                 // The initial lists start here for every slice.
                 li <= 5'd0; lmode <= M_WRAP; lsecond <= 1'b0; l_list <= 1'b0; lfirst <= 1'b1;
                 swap1 <= 1'b0;
@@ -848,6 +928,57 @@ module h264_dpb #(
 
             S_POC3: begin
                 poc <= ((poc_type != 2'd0) && idr) ? 32'sd0 : poc_last;
+                st  <= sl_p ? S_LI_SCAN : sl_b ? S_LB_INIT : S_IDLE;
+            end
+
+            // ---------------------------------------------------------
+            // pic_order_cnt_type 1 (8.2.1.2), frames
+            // ---------------------------------------------------------
+            S_P1_ABS: begin
+                p1_pos  <= (p1_afn > 32'sd0);
+                p1_rem  <= 8'd0;
+                p1_prod <= 32'sd0;
+                if (p1_afn > 32'sd0) begin
+                    // absFrameNum - 1 drives the serial divide by N.
+                    p1_num <= p1_afn - 32'sd1;
+                    p1_quo <= 32'd0;
+                    p1_cnt <= 6'd32;
+                    st     <= S_P1_DIV;
+                end else begin
+                    st <= S_P1_FIN;
+                end
+            end
+
+            // picOrderCntCycleCnt = (absFrameNum - 1) / N and
+            // frameNumInPicOrderCntCycle = (absFrameNum - 1) % N, a bit a step.
+            S_P1_DIV: begin
+                p1_rem <= p1_sub ? (p1_remn[7:0] - p1_n) : p1_remn[7:0];
+                p1_quo <= {p1_quo[30:0], p1_sub};
+                p1_num <= {p1_num[30:0], 1'b0};
+                p1_cnt <= p1_cnt - 6'd1;
+                if (p1_cnt == 6'd1) st <= S_P1_MUL0;
+            end
+
+            S_P1_MUL0: begin
+                p1_prod <= 32'sd0;
+                p1_mc   <= p1_delta[31] ? -p1_delta : p1_delta;   // |ExpectedDelta|
+                p1_mp   <= p1_quo;                                 // picOrderCntCycleCnt
+                p1_cnt  <= 6'd32;
+                st      <= S_P1_MUL;
+            end
+
+            // |picOrderCntCycleCnt * ExpectedDelta|, a bit a step; the sign is
+            // ExpectedDelta's and is applied in S_P1_FIN.
+            S_P1_MUL: begin
+                if (p1_mp[0]) p1_prod <= p1_prod + p1_mc;
+                p1_mc  <= p1_mc <<< 1;
+                p1_mp  <= p1_mp >> 1;
+                p1_cnt <= p1_cnt - 6'd1;
+                if (p1_cnt == 6'd1) st <= S_P1_FIN;
+            end
+
+            S_P1_FIN: begin
+                poc <= (p1_top <= p1_bot) ? p1_top : p1_bot;
                 st  <= sl_p ? S_LI_SCAN : sl_b ? S_LB_INIT : S_IDLE;
             end
 
