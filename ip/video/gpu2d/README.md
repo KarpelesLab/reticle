@@ -4,7 +4,7 @@ A basic 2D GPU for a 32- or 64-bit system: it fills, copies and scales
 rectangles of RGB565 surfaces in system memory, from a command ring it
 fetches itself, and shows a framebuffer on a panel with pan, wrap and a
 flip at vertical blanking, as a pixel stream with timing. Written for
-the board this library's video work aims at ("rui30": an XC7A100T, a
+the board this library's video work aims at (an XC7A100T, a
 W9825G6KH SDR SDRAM, a 720 x 1280 portrait MIPI DSI panel whose DSI
 client lives in another repository) and for
 [`examples/rv64_soc`](../../../examples/rv64_soc/README.md), with the

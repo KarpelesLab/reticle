@@ -454,8 +454,8 @@ Where the numbers come from:
   least and costs most, and was not pursued.
 
 So the choice is (a) unless lookup tables or a second hub are what a board
-is short of. The board this library's consoles are built for, the
-"rui30", has two USB3320 ports (quoted from `docs/handoff-2026-12-03.md`;
+is short of. The board this library's consoles are built for has
+two USB3320 ports (quoted from `docs/handoff-2026-12-03.md`;
 its board files are in another repository and were not read here). The SNES is 12 274 LUT6 of
 the part's 63 400 and has room for 6 743; the N64 has one controller port
 and needs one `usb_hid_host`. **(b) is the route if a board has one port,

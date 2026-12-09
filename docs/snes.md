@@ -1627,7 +1627,7 @@ Taken on **2 December 2026**. The questions are kept as they were asked.
    SDRAM can hold the console. Confirm it, or name another with external
    memory. That choice fixes the system clock (§4).
    **Decided: the XC7A100T-FGG484 with the W9825G6KH SDRAM** (the
-   "rui30" board), built with `--device xc7a100t-fgg484 --speed-grade
+   target board), built with `--device xc7a100t-fgg484 --speed-grade
    2`. The console core stays board-neutral — a pixel stream out,
    sixteen-bit stereo samples out, controller state in as plain wires —
    and the board top with the display lives in another repository.
