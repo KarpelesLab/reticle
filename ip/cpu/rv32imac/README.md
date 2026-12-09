@@ -256,6 +256,35 @@ on the core, and the memory between `begin_signature` and
 the full build (every extension, user mode). Measured on 2026-12-01 with
 `riscv64-elf-gcc` 16.2.0 and GNU Binutils 2.47.
 
+**Every figure on this page was measured with GCC 16.2.0 on
+2026-12-01**, and stays as it was measured. On 2026-12-09 no RISC-V GCC
+was installed any more, and `tests/ip_rv32imac_sw.rs` learned to fall
+back to clang with its RISC-V back end and `ld.lld` (it still tries
+`RETICLE_RISCV_GCC`, `riscv64-elf-gcc` and `riscv64-unknown-elf-gcc`
+first, and says which it used). Re-run that day with **clang 22.1.8 and
+LLD 20.1.8**:
+
+- The architecture tests: I 38 of 38, M 8 of 8, C 27 of 27, Zifencei 1
+  of 1, privilege 16 of 16 against the shipped signatures, and A 9 of 9
+  against the model's. **`jalr-01` assembles under clang** (it accepts
+  `la x0, ...`) **and passes**, so with clang the I suite has no test
+  left out.
+- Compiled C: this clang has no `compiler-rt` built for RV32, so a
+  program that calls a run-time routine cannot be linked, and the test
+  reports it as not run rather than passed. `crc` and `sort` for
+  RV32IMAC and `crc` for RV32I linked and printed the host's output;
+  `divide` (`__udivdi3`, `__umoddi3`) and `kernels` (`memcpy`) for
+  RV32IMAC, and `sort`, `divide` and `kernels` for RV32I (`__mulsi3`,
+  `__divsi3`, `__umodsi3` and the rest), did not run.
+- Instructions per clock (`instructions_per_clock`, memories with no
+  wait state), on what clang emits, which is not what GCC emits: `crc`
+  is 26 517 instructions for RV32IMAC where GCC's is 38 431, so **these
+  are not comparable with the tables below**. Full build, `BRANCH_PRED`
+  0 / 1 / 2 / 2 with `MUL_FAST=0`: `crc` 0.795 / 0.828 / 0.827 / 0.827;
+  `sort` (45 454 instructions) 0.742 / 0.706 / 0.789 / 0.712. Smallest
+  build, RV32I: `crc` (26 515) 0.900 / 0.942 / 0.942. One wait state on
+  both ports, full build: `crc` 0.541, `sort` 0.469.
+
 **Why two releases.** Release 2.7.4 (commit `96e3589a`) is the last
 whose tests come with `references/*.reference_output`, which its README
 says were generated with the Sail model or Spike. Those are the signatures

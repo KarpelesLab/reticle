@@ -21,10 +21,15 @@
 //! committed: `tools/riscv_arch_fetch.sh` puts it in the per-user cache,
 //! or `RETICLE_RISCV_ARCH_TEST_OLD` / `RETICLE_RISCV_ARCH_TEST` name an
 //! unpacked copy — the directory holding `riscv-test-suite/`. Without
-//! it, or without a RISC-V GCC (`RETICLE_RISCV_GCC`, else
-//! `riscv64-elf-gcc` or `riscv64-unknown-elf-gcc` on the path), each
-//! test prints why and passes, so **a green run may have skipped all of
-//! this**: the line each test prints says which it was.
+//! it, or without a RISC-V toolchain, each test prints why and passes, so
+//! **a green run may have skipped all of this**: the line each test
+//! prints says which it was. The toolchain is a RISC-V GCC
+//! (`RETICLE_RISCV_GCC`, else `riscv64-elf-gcc` or
+//! `riscv64-unknown-elf-gcc` on the path) and, failing that, clang with
+//! its RISC-V back end and `ld.lld`. Each run says which it used. A clang
+//! without `compiler-rt` built for RV32 cannot link a C program that
+//! needs a run-time routine (`__udivdi3`, `__mulsi3`, `memcpy`), and that
+//! program is reported as not run rather than passed.
 //!
 //! What these would and would not catch. An architecture test checks
 //! the results an instruction leaves in registers, by storing them; it
@@ -97,11 +102,26 @@ fn suite(var: &str, commit: &str) -> Option<PathBuf> {
     }
 }
 
-/// A RISC-V cross compiler and the two binutils beside it.
+/// A RISC-V compiler driver and the two binutils beside it.
 struct Tools {
-    gcc: String,
+    /// The driver: a GCC built for RISC-V, or clang.
+    cc: String,
+    /// Arguments every compilation gets ahead of its own: the target and
+    /// the linker for clang, nothing for a GCC built for RISC-V.
+    base: Vec<String>,
     objcopy: String,
     nm: String,
+    /// Whether the compiler's run-time routines (a multiply or divide it
+    /// has no instruction for, a `memcpy` it calls) can be linked: libgcc
+    /// for GCC, `compiler-rt`'s builtins for clang. Without them a C
+    /// program that needs one is not run, and says so.
+    runtime: bool,
+    /// GCC, whose GNU ld warns about the C programs' one RWX segment and
+    /// is told not to; ld.lld has no such warning and no such flag.
+    gnu: bool,
+    /// What it is, for the reports: the driver's first line of
+    /// `--version`.
+    version: String,
 }
 
 fn runs(program: &str) -> bool {
@@ -111,9 +131,39 @@ fn runs(program: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-/// The compiler, or `None` with the reason printed. It has to accept the
-/// ISA string and have a libgcc for RV32, which a 64-bit-only build of
-/// the toolchain does not.
+fn first_line(program: &str) -> String {
+    Command::new(program)
+        .arg("--version")
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_owned()
+        })
+        .unwrap_or_default()
+}
+
+/// The run-time library a driver names for an ISA, if the file exists.
+fn runtime_file(cc: &str, base: &[String], extra: &[&str], march: &str) -> Option<String> {
+    let out = Command::new(cc)
+        .args(base)
+        .args([&format!("-march={march}"), "-mabi=ilp32"])
+        .args(extra)
+        .arg("-print-libgcc-file-name")
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (out.status.success() && Path::new(&path).is_file()).then_some(path)
+}
+
+/// The toolchain, or `None` with the reason printed. Tried in order:
+/// `RETICLE_RISCV_GCC`, `riscv64-elf-gcc`, `riscv64-unknown-elf-gcc` —
+/// each of which has to accept the ISA strings and have a libgcc for
+/// RV32, which a 64-bit-only build of the toolchain does not — and then
+/// `clang` with its RISC-V back end and `ld.lld`, which must link a
+/// two-instruction RV32 program first.
 fn tools() -> Option<Tools> {
     let named = std::env::var("RETICLE_RISCV_GCC")
         .ok()
@@ -122,40 +172,84 @@ fn tools() -> Option<Tools> {
         Some(gcc) => vec![gcc],
         None => vec!["riscv64-elf-gcc".into(), "riscv64-unknown-elf-gcc".into()],
     };
-    let Some(gcc) = candidates.into_iter().find(|c| runs(c)) else {
-        println!("skipping: no RISC-V GCC (set RETICLE_RISCV_GCC, or install riscv64-elf-gcc)");
-        return None;
-    };
-    let prefix = gcc.strip_suffix("gcc").unwrap_or(&gcc).to_owned();
-    let tools = Tools {
-        objcopy: format!("{prefix}objcopy"),
-        nm: format!("{prefix}nm"),
-        gcc,
-    };
-    if !runs(&tools.objcopy) || !runs(&tools.nm) {
-        println!("skipping: {} has no objcopy and nm beside it", tools.gcc);
-        return None;
-    }
-    for march in ["rv32imac_zicsr_zifencei", "rv32i_zicsr_zifencei"] {
-        let libgcc = Command::new(&tools.gcc)
-            .args([
-                &format!("-march={march}"),
-                "-mabi=ilp32",
-                "-print-libgcc-file-name",
-            ])
-            .output();
-        let found = libgcc.is_ok_and(|o| {
-            o.status.success() && Path::new(String::from_utf8_lossy(&o.stdout).trim()).is_file()
-        });
-        if !found {
-            println!(
-                "skipping: {} has no libgcc for -march={march} -mabi=ilp32",
-                tools.gcc
-            );
+    if let Some(gcc) = candidates.into_iter().find(|c| runs(c)) {
+        let prefix = gcc.strip_suffix("gcc").unwrap_or(&gcc).to_owned();
+        let tools = Tools {
+            objcopy: format!("{prefix}objcopy"),
+            nm: format!("{prefix}nm"),
+            base: Vec::new(),
+            runtime: true,
+            gnu: true,
+            version: first_line(&gcc),
+            cc: gcc,
+        };
+        if !runs(&tools.objcopy) || !runs(&tools.nm) {
+            println!("skipping: {} has no objcopy and nm beside it", tools.cc);
             return None;
         }
+        for march in ["rv32imac_zicsr_zifencei", "rv32i_zicsr_zifencei"] {
+            if runtime_file(&tools.cc, &[], &[], march).is_none() {
+                println!(
+                    "skipping: {} has no libgcc for -march={march} -mabi=ilp32",
+                    tools.cc
+                );
+                return None;
+            }
+        }
+        return Some(tools);
     }
-    Some(tools)
+    if !(runs("clang") && runs("ld.lld") && runs("llvm-objcopy") && runs("llvm-nm")) {
+        println!(
+            "skipping: no RISC-V toolchain (set RETICLE_RISCV_GCC, or install riscv64-elf-gcc, \
+             or clang with ld.lld, llvm-objcopy and llvm-nm)"
+        );
+        return None;
+    }
+    let base: Vec<String> = vec!["--target=riscv32-unknown-elf".into(), "-fuse-ld=lld".into()];
+    // A directory of this call's own: the tests of this file look for
+    // their tools on several threads at once.
+    static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let probe =
+        std::env::temp_dir().join(format!("reticle-rv32imac-probe-{}-{n}", std::process::id()));
+    let _ = fs::create_dir_all(&probe);
+    let _ = fs::write(
+        probe.join("p.S"),
+        ".globl _start\n_start:\n  fence.i\n  lw a0, 0(a0)\n",
+    );
+    let linked = Command::new("clang")
+        .args(&base)
+        .args([
+            "-march=rv32imac_zicsr_zifencei",
+            "-mabi=ilp32",
+            "-nostdlib",
+            "-nostartfiles",
+            "-static",
+            "-o",
+        ])
+        .arg(probe.join("p.elf"))
+        .arg(probe.join("p.S"))
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let _ = fs::remove_dir_all(&probe);
+    if !linked {
+        println!("skipping: clang and ld.lld here cannot link RV32 (no RISC-V back end?)");
+        return None;
+    }
+    // compiler-rt for both ISAs, or none: a runtime for one only would
+    // make the two cores run different sets of programs.
+    let runtime = ["rv32imac_zicsr_zifencei", "rv32i_zicsr_zifencei"]
+        .iter()
+        .all(|march| runtime_file("clang", &base, &["--rtlib=compiler-rt"], march).is_some());
+    Some(Tools {
+        cc: "clang".into(),
+        base,
+        objcopy: "llvm-objcopy".into(),
+        nm: "llvm-nm".into(),
+        runtime,
+        gnu: false,
+        version: format!("{} with {}", first_line("clang"), first_line("ld.lld")),
+    })
 }
 
 /// Runs a command to completion; its output on success, everything it
@@ -264,20 +358,21 @@ fn signature_of(
     let stem = source.file_stem().expect("a name").to_string_lossy();
     let elf = scratch.join(format!("{stem}.elf"));
     let support = bench::root().join("tests/rv32imac_bench/arch");
-    let mut gcc = Command::new(&tools.gcc);
-    gcc.args([
-        &format!("-march={march}_zicsr_zifencei"),
-        "-mabi=ilp32",
-        "-static",
-    ])
-    .args([
-        "-mcmodel=medany",
-        "-fvisibility=hidden",
-        "-nostdlib",
-        "-nostartfiles",
-        "-w",
-    ])
-    .arg("-DXLEN=32");
+    let mut gcc = Command::new(&tools.cc);
+    gcc.args(&tools.base)
+        .args([
+            &format!("-march={march}_zicsr_zifencei"),
+            "-mabi=ilp32",
+            "-static",
+        ])
+        .args([
+            "-mcmodel=medany",
+            "-fvisibility=hidden",
+            "-nostdlib",
+            "-nostartfiles",
+            "-w",
+        ])
+        .arg("-DXLEN=32");
     for name in case_defines(&text) {
         gcc.arg(format!("-D{name}=True"));
     }
@@ -434,7 +529,7 @@ fn arch_suite(var: &str, commit: &str, name: &str, march: &str, reference: Refer
     println!(
         "riscv-arch-test {tag} ({short}) rv32i_m/{name}: {} of {} pass, {} fail, {} not assembled; \
          {words} signature words, {instructions} instructions; expected signatures {}; \
-         licence files {license}",
+         licence files {license}; assembled by {}",
         tests.len() - failed.len() - unbuilt.len(),
         tests.len(),
         failed.len(),
@@ -443,6 +538,7 @@ fn arch_suite(var: &str, commit: &str, name: &str, march: &str, reference: Refer
             Reference::Shipped => "shipped with the suite",
             Reference::Model => "from tools/rv32imac_model.py, NOT independent of the model layer",
         },
+        tools.version,
     );
     assert!(failed.is_empty(), "rv32i_m/{name}:\n{}", failed.join("\n"));
 }
@@ -512,16 +608,16 @@ const PROGRAMS: [(&str, &str); 4] = [
     ),
 ];
 
-/// Compiles one of the C programs for an ISA string.
-fn compile_c(tools: &Tools, name: &str, march: &str, scratch: &Path) -> Image {
+/// Compiles one of the C programs for an ISA string. `Err` names the
+/// run-time routines the program needs when the toolchain has none to
+/// link (clang without `compiler-rt` for RV32); any other failure panics.
+fn compile_c(tools: &Tools, name: &str, march: &str, scratch: &Path) -> Result<Image, String> {
     let dir = bench::root().join("tests/rv32imac_bench/c");
     let elf = scratch.join(format!("{name}.{march}.elf"));
-    let built = run(Command::new(&tools.gcc)
-        .args([
-            &format!("-march={march}_zicsr_zifencei"),
-            "-mabi=ilp32",
-            "-O2",
-        ])
+    let march = format!("{march}_zicsr_zifencei");
+    let mut cc = Command::new(&tools.cc);
+    cc.args(&tools.base)
+        .args([&format!("-march={march}"), "-mabi=ilp32", "-O2"])
         .args([
             "-Wall",
             "-Wextra",
@@ -529,18 +625,41 @@ fn compile_c(tools: &Tools, name: &str, march: &str, scratch: &Path) -> Image {
             "-ffreestanding",
             "-nostdlib",
             "-nostartfiles",
-        ])
-        .args(["-Wl,--no-warn-rwx-segments", "-T"])
+        ]);
+    if tools.gnu {
+        cc.arg("-Wl,--no-warn-rwx-segments");
+    }
+    cc.arg("-T")
         .arg(dir.join("link.ld"))
         .arg("-o")
         .arg(&elf)
         .arg(dir.join("crt0.S"))
-        .arg(dir.join(format!("{name}.c")))
-        .arg("-lgcc"));
-    if let Err(why) = built {
-        panic!("{name} for {march}: {why}");
+        .arg(dir.join(format!("{name}.c")));
+    if tools.gnu {
+        cc.arg("-lgcc");
+    } else if tools.runtime {
+        let builtins = runtime_file(&tools.cc, &tools.base, &["--rtlib=compiler-rt"], &march)
+            .expect("found when the tools were");
+        cc.arg(builtins);
     }
-    Image::of(tools, &elf).unwrap_or_else(|e| panic!("{name}: {e}"))
+    match run(&mut cc) {
+        Ok(_) => Ok(Image::of(tools, &elf).unwrap_or_else(|e| panic!("{name}: {e}"))),
+        Err(why) if !tools.runtime && why.contains("undefined symbol") => {
+            let mut needs: Vec<&str> = why
+                .split("undefined symbol: ")
+                .skip(1)
+                .filter_map(|rest| rest.split_whitespace().next())
+                .collect();
+            needs.sort_unstable();
+            needs.dedup();
+            Err(format!(
+                "{name} for {march} needs {} and {} has no run-time library for RV32 to link",
+                needs.join(", "),
+                tools.cc
+            ))
+        }
+        Err(why) => panic!("{name} for {march}: {why}"),
+    }
 }
 
 /// What one run of a program came to.
@@ -569,6 +688,7 @@ fn compiled_c_runs() {
         return;
     };
     let Some(tools) = tools() else { return };
+    println!("compiled by {}", tools.version);
     let scratch = bench::scratch("c");
     // The full core runs what GCC emits for RV32IMAC; the smallest runs
     // RV32I, where every multiply and divide is a call into libgcc.
@@ -580,7 +700,13 @@ fn compiled_c_runs() {
             if name == "divide" && letters.is_empty() {
                 continue;
             }
-            let image = compile_c(&tools, name, march, &scratch);
+            let image = match compile_c(&tools, name, march, &scratch) {
+                Ok(image) => image,
+                Err(why) => {
+                    println!("not run: {why}");
+                    continue;
+                }
+            };
             // Once against memories that answer at once, which is where
             // the figure comes from, and `kernels` again against ones
             // that make it wait.
@@ -622,7 +748,10 @@ fn the_model_runs_the_compiled_c() {
                 // Python is slow, and these are the two long ones.
                 continue;
             }
-            compile_c(&tools, name, march, &scratch);
+            if let Err(why) = compile_c(&tools, name, march, &scratch) {
+                println!("not run: {why}");
+                continue;
+            }
             let out = run(Command::new(py)
                 .env("PYTHONDONTWRITEBYTECODE", "1")
                 .arg(bench::root().join("tools/rv32imac_model.py"))
@@ -647,6 +776,7 @@ fn instructions_per_clock() {
     };
     let Some(tools) = tools() else { return };
     let scratch = bench::scratch("ipc");
+    println!("compiled by {}", tools.version);
     println!("instructions retired / clocks, memories that answer in the cycle they are asked");
     println!("program    march      pred  mul    instructions      clocks   per clock");
     for (letters, march) in [("macu", "rv32imac"), ("", "rv32i")] {
@@ -664,7 +794,13 @@ fn instructions_per_clock() {
                 if name == "divide" && letters.is_empty() && pred != 2 {
                     continue;
                 }
-                let image = compile_c(&tools, name, march, &scratch);
+                let image = match compile_c(&tools, name, march, &scratch) {
+                    Ok(image) => image,
+                    Err(why) => {
+                        println!("not run: {why}");
+                        continue;
+                    }
+                };
                 let out = run_c(&design, &image, 0);
                 assert_eq!(out.console, expected, "{name}");
                 assert_eq!(out.halt, 0, "{name}");
@@ -682,7 +818,13 @@ fn instructions_per_clock() {
     // wait state on every access under this handshake.
     let design = Build::full().design(&sources);
     for (name, _) in PROGRAMS {
-        let image = compile_c(&tools, name, "rv32imac", &scratch);
+        let image = match compile_c(&tools, name, "rv32imac", &scratch) {
+            Ok(image) => image,
+            Err(why) => {
+                println!("not run: {why}");
+                continue;
+            }
+        };
         let mut bench = Bench::new(&design, RAM_WORDS, 0, 3);
         bench.fixed_wait = Some(1);
         bench.load(0, &image.words);
