@@ -7,11 +7,13 @@
 # component, or three at 4:4:4, 4:2:2 or 4:2:0 in one interleaved scan,
 # with DQT, DHT, DRI and RST markers and byte stuffing. Progressive,
 # lossless, hierarchical, arithmetic and 12-bit frames are refused with
-# a sticky status bit and never shown. README.md says what is checked.
+# a sticky status bit and never shown. With REDUCED = 1, `scale` decodes
+# a picture straight to 1/2, 1/4 or 1/8 of its size through reduced
+# inverse DCTs. README.md says what is checked.
 name jpeg_dec
 version 0.1.0
 license MIT
-description "Baseline JPEG decoder: T.81 sequential DCT with Huffman coding, 8-bit, greyscale or 4:4:4 / 4:2:2 / 4:2:0, restart markers, Motion JPEG frame by frame; pictures into the tiled SDRAM frame layout with h264_dec's display ports; what it does not decode is refused with a status bit"
+description "Baseline JPEG decoder: T.81 sequential DCT with Huffman coding, 8-bit, greyscale or 4:4:4 / 4:2:2 / 4:2:0, restart markers, Motion JPEG frame by frame, optionally decoded straight to 1/2, 1/4 or 1/8 of the size; pictures into the tiled SDRAM frame layout with h264_dec's display ports; what it does not decode is refused with a status bit"
 
 top jpeg_dec
 target xc7
@@ -24,6 +26,7 @@ source rtl/jpeg_dec.v
 param TW int 40 1..64
 param TH int 23 1..64
 param NSLOT int 4 2..16
+param REDUCED int 0 0..1
 
 port clk in
 port rst_n in
@@ -53,3 +56,4 @@ port disp_fmt out 2
 port rel_valid in
 port rel_frame in 4
 port status out 8
+port scale in 2

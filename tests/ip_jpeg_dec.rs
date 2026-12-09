@@ -49,8 +49,9 @@ mod jobs;
 use std::fs;
 
 use dct8::{
-    Drive, Layout, Memory, Patch, Rng, STALLING, STEADY, Sim, compare, design, have_ffmpeg,
-    idct_model, idct_reference, memory_inputs, memory_outputs, repo,
+    Drive, Layout, Memory, Patch, Rng, STALLING, STEADY, Sim, compare, design, have_djpeg,
+    have_ffmpeg, idct_model, idct_reduced_model, idct_reduced_reference, idct_reference,
+    memory_inputs, memory_outputs, repo,
 };
 
 const PKGS: [&str; 2] = ["ip/video/dct8_common", "ip/video/jpeg_dec"];
@@ -237,6 +238,21 @@ struct Comp {
 /// limits, so that a refusal is predicted with its status bits. `tw`,
 /// `th` are the layout the picture must fit.
 fn model(data: &[u8], idct: &dyn Fn(&[i32; 64]) -> [i32; 64], tw: u32, th: u32) -> Vec<Outcome> {
+    model_at(data, &|c| idct(c).to_vec(), 0, tw, th)
+}
+
+/// `model` at 1/2^`sc` of the size: each block becomes the N x N
+/// (N = 8 >> sc) samples `block` gives, placed at N times its place in
+/// blocks, every plane cropped to ceil(its size / 2^sc), and the layout
+/// check made on the scaled picture, as the README says the decoder does.
+fn model_at(
+    data: &[u8],
+    block: &dyn Fn(&[i32; 64]) -> Vec<i32>,
+    sc: u32,
+    tw: u32,
+    th: u32,
+) -> Vec<Outcome> {
+    let n = 8u32 >> sc;
     let zz = zigzag();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -408,10 +424,12 @@ fn model(data: &[u8], idct: &dyn Fn(&[i32; 64]) -> [i32; 64], tw: u32, th: u32) 
                 };
                 let mx = x.div_ceil(8 * h0);
                 let my = y.div_ceil(8 * v0);
-                let fits = mx * h0 <= 4 * tw
-                    && my * v0 <= 4 * th
+                // A block is n samples: the layout holds 2^sc times as many.
+                let fits = mx * h0 <= (4 * tw) << sc
+                    && my * v0 <= (4 * th) << sc
                     && (nf == 1
-                        || (mx * hc <= 4 * tw.div_ceil(2) && my * vc <= 4 * th.div_ceil(2)));
+                        || (mx * hc <= (4 * tw.div_ceil(2)) << sc
+                            && my * vc <= (4 * th.div_ceil(2)) << sc));
                 if !fits {
                     refused |= 8;
                     continue;
@@ -428,7 +446,7 @@ fn model(data: &[u8], idct: &dyn Fn(&[i32; 64]) -> [i32; 64], tw: u32, th: u32) 
                 // Planes at the padded size, blocks of whole MCUs.
                 let mut planes: Vec<(u32, u32, Vec<u8>)> = (0..nf)
                     .map(|c| {
-                        let (pw, ph) = (mx * 8 * comps[c].h, my * 8 * comps[c].v);
+                        let (pw, ph) = (mx * n * comps[c].h, my * n * comps[c].v);
                         (pw, ph, vec![0u8; (pw * ph) as usize])
                     })
                     .collect();
@@ -498,13 +516,13 @@ fn model(data: &[u8], idct: &dyn Fn(&[i32; 64]) -> [i32; 64], tw: u32, th: u32) 
                                 coef[n] = (extend(v, s) * q[comp.tq][n]).clamp(-2048, 2047);
                                 k += 1;
                             }
-                            let f = idct(&coef);
+                            let f = block(&coef);
                             let (pw, _, plane) = &mut planes[c];
-                            for yy in 0..8 {
-                                for xx in 0..8 {
-                                    let at = ((by * 8 + yy) * *pw + bx * 8 + xx) as usize;
+                            for yy in 0..n {
+                                for xx in 0..n {
+                                    let at = ((by * n + yy) * *pw + bx * n + xx) as usize;
                                     plane[at] =
-                                        (f[(yy * 8 + xx) as usize] + 128).clamp(0, 255) as u8;
+                                        (f[(yy * n + xx) as usize] + 128).clamp(0, 255) as u8;
                                 }
                             }
                         }
@@ -545,6 +563,7 @@ fn model(data: &[u8], idct: &dyn Fn(&[i32; 64]) -> [i32; 64], tw: u32, th: u32) 
                         (_, 2) => (x.div_ceil(2), y),
                         _ => (x.div_ceil(2), y.div_ceil(2)),
                     };
+                    let (cw, ch) = (cw.div_ceil(1 << sc), ch.div_ceil(1 << sc));
                     let mut v = Vec::with_capacity((cw * ch) as usize);
                     for yy in 0..ch {
                         for xx in 0..cw {
@@ -554,8 +573,8 @@ fn model(data: &[u8], idct: &dyn Fn(&[i32; 64]) -> [i32; 64], tw: u32, th: u32) 
                     (cw, ch, v)
                 };
                 picture = Some(Picture {
-                    w: x,
-                    h: y,
+                    w: x.div_ceil(1 << sc),
+                    h: y.div_ceil(1 << sc),
                     fmt,
                     planes: planes.iter().enumerate().map(|(c, p)| crop(c, p)).collect(),
                 });
@@ -645,7 +664,23 @@ const REFUSES: [(&str, u8); 6] = [
 const FFMPEG_TOLERANCE: u32 = 2;
 
 fn pictures(name: &str, tw: u32, th: u32) -> Vec<Picture> {
-    model(&jpeg_bytes(name), &idct_model, tw, th)
+    pictures_at(name, 0, true, tw, th)
+}
+
+/// What a block becomes at 1/2^`sc`: `idct8`'s or `idct_red`'s bit-exact
+/// model when `exact`, the real-number transform rounded otherwise.
+fn block_at(sc: u32, exact: bool) -> impl Fn(&[i32; 64]) -> Vec<i32> {
+    move |c: &[i32; 64]| match (sc, exact) {
+        (0, true) => idct_model(c).to_vec(),
+        (0, false) => idct_reference(c).to_vec(),
+        (_, true) => idct_reduced_model(c, sc),
+        (_, false) => idct_reduced_reference(c, sc),
+    }
+}
+
+/// The model's pictures of `name` at 1/2^`sc`.
+fn pictures_at(name: &str, sc: u32, exact: bool, tw: u32, th: u32) -> Vec<Picture> {
+    model_at(&jpeg_bytes(name), &block_at(sc, exact), sc, tw, th)
         .into_iter()
         .map(|o| match o {
             Outcome::Picture(p) => p,
@@ -734,11 +769,24 @@ fn jpeg_design(patches: &[Patch<'_>], layout: Layout) -> &'static reticle::ir::D
 
 /// Feeds `stream`, runs until `QUIET` cycles pass with nothing moving,
 /// and reads each offered picture out of memory as the display would.
+/// `scale` is held at 0.
 fn run(
     design: &'static reticle::ir::Design,
     stream: &[u8],
     drive: Drive,
     layout: Layout,
+) -> Result<Run, String> {
+    run_at(design, stream, drive, layout, &|_| 0)
+}
+
+/// `run` with `scale` set to `scale_at(n)` while byte n of the stream is
+/// offered, so that each image's SOI finds the scale meant for it.
+fn run_at(
+    design: &'static reticle::ir::Design,
+    stream: &[u8],
+    drive: Drive,
+    layout: Layout,
+    scale_at: &dyn Fn(usize) -> u32,
 ) -> Result<Run, String> {
     const QUIET: u64 = 20_000;
     let mut sim = Sim::new(design);
@@ -755,13 +803,19 @@ fn run(
         ("disp_ready", 1),
         ("rel_valid", 1),
         ("rel_frame", 4),
+        ("scale", 2),
     ] {
         sim.set(n, w, 0);
     }
     sim.set("rst_n", 1, 0);
     sim.step();
     sim.set("rst_n", 1, 1);
-    let mut mem = Memory::default();
+    // One sample a write only at 1/8; a partial write at any other scale
+    // is still an error.
+    let mut mem = Memory {
+        byte_writes: (0..stream.len()).any(|n| scale_at(n) == 3),
+        ..Memory::default()
+    };
     let mut out = Run {
         shown: Vec::new(),
         status: 0,
@@ -775,6 +829,7 @@ fn run(
         sim.set("in_valid", 1, u64::from(iv));
         sim.set("in_byte", 8, u64::from(stream[fed.min(stream.len() - 1)]));
         sim.set("in_last", 1, u64::from(fed + 1 == stream.len()));
+        sim.set("scale", 2, u64::from(scale_at(fed.min(stream.len() - 1))));
         let ports = memory_inputs(&mut sim, &mut mem, &mut rng, drive, now, layout)?;
         let dr = !rng.chance(drive.stall);
         sim.set("disp_ready", 1, u64::from(dr));
@@ -848,16 +903,28 @@ fn run(
 /// Runs `name` and compares every picture: with the model bit for bit,
 /// with the real-IDCT model within 1, with ffmpeg within the tolerance.
 fn check(design: &'static reticle::ir::Design, name: &str, drive: Drive) -> Result<Run, String> {
-    let want = pictures(name, LAYOUT.tw, LAYOUT.th);
-    let real: Vec<Picture> = model(&jpeg_bytes(name), &idct_reference, LAYOUT.tw, LAYOUT.th)
-        .into_iter()
-        .filter_map(|o| match o {
-            Outcome::Picture(p) => Some(p),
-            Outcome::Refused(_) => None,
-        })
-        .collect();
-    let ff = ffmpeg_pictures(name, &want);
-    let got = run(design, &jpeg_bytes(name), drive, LAYOUT).map_err(|e| format!("{name}: {e}"))?;
+    check_at(design, name, drive, 0, LAYOUT)
+}
+
+/// `check` at 1/2^`sc` into `layout`: at a reduced scale against the
+/// reduced model bit for bit and the real-number reduced transform within
+/// 1; ffmpeg's decodes are of the whole size, so only at 1/1.
+fn check_at(
+    design: &'static reticle::ir::Design,
+    name: &str,
+    drive: Drive,
+    sc: u32,
+    layout: Layout,
+) -> Result<Run, String> {
+    let want = pictures_at(name, sc, true, layout.tw, layout.th);
+    let real = pictures_at(name, sc, false, layout.tw, layout.th);
+    let ff = if sc == 0 {
+        ffmpeg_pictures(name, &want)
+    } else {
+        Vec::new()
+    };
+    let got = run_at(design, &jpeg_bytes(name), drive, layout, &|_| sc)
+        .map_err(|e| format!("{name} at 1/{}: {e}", 1 << sc))?;
     if got.shown.len() != want.len() {
         return Err(format!(
             "{name}: {} pictures shown, {} decoded by the model; status {:#04x}",
@@ -877,7 +944,8 @@ fn check(design: &'static reticle::ir::Design, name: &str, drive: Drive) -> Resu
             if gp != wp {
                 let at = gp.iter().zip(wp).position(|(a, b)| a != b).unwrap_or(0);
                 return Err(format!(
-                    "{name} #{k}: plane {c} sample ({}, {}) is {}, the model says {}",
+                    "{name} #{k} at 1/{}: plane {c} sample ({}, {}) is {}, the model says {}",
+                    1 << sc,
                     at as u32 % pw,
                     at as u32 / pw,
                     gp[at],
@@ -886,6 +954,22 @@ fn check(design: &'static reticle::ir::Design, name: &str, drive: Drive) -> Resu
             }
         }
         let (rworst, _, _) = compare(&flat(g), &flat(&real[k]));
+        if sc != 0 {
+            if rworst > 1 {
+                return Err(format!(
+                    "{name} #{k} at 1/{}: {rworst} from the real reduced transform",
+                    1 << sc
+                ));
+            }
+            println!(
+                "{name} #{k} (poc {poc}) at 1/{}: {}x{}, equal to the model; within {rworst} \
+                 of the real reduced transform",
+                1 << sc,
+                g.w,
+                g.h
+            );
+            continue;
+        }
         let (fworst, fdiffer, n) = compare(&flat(g), &ff[k]);
         if rworst > 1 || fworst > FFMPEG_TOLERANCE {
             return Err(format!(
@@ -932,14 +1016,22 @@ fn jpeg_dec_decodes_the_corpus() {
     }
 }
 
-/// Cycles a block, with nothing held back: printed, not asserted (a
-/// count of cycles, never a time). The 64x48 picture at quantiser 1 is
-/// the densest of the corpus.
+/// Cycles a block, with nothing held back: printed (a count of cycles,
+/// never a time). The 64x48 picture at quantiser 1 is the densest of the
+/// corpus, the 48x32 at quantiser 31 a coarse one. Without the reduced
+/// paths at 1/1, then with them at 1/1, 1/2, 1/4 and 1/8; the blocks
+/// counted are the image's, whatever the scale.
+///
+/// Asserted, as counts compared within one run: the reduced build at 1/1
+/// takes exactly the cycles the build without them does, and each smaller
+/// scale fewer than the one above it.
 #[test]
 fn jpeg_dec_cycles_a_block() {
     let d = jpeg_design(&[], LAYOUT);
+    let r = reduced_design(&[], LAYOUT);
+    let steady = Drive { stall: 0, ..STEADY };
     for name in ["ff420_64x48_q1", "ff420_48x32_q31"] {
-        let got = check(d, name, Drive { stall: 0, ..STEADY }).unwrap_or_else(|e| panic!("{e}"));
+        let got = check(d, name, steady).unwrap_or_else(|e| panic!("{e}"));
         let p = &got.shown[0].2;
         let blocks: u32 = p
             .planes
@@ -952,6 +1044,22 @@ fn jpeg_dec_cycles_a_block() {
             got.cycles,
             got.cycles / u64::from(blocks)
         );
+        let mut before = u64::MAX;
+        for sc in 0..=3 {
+            let at = check_at(r, name, steady, sc, LAYOUT).unwrap_or_else(|e| panic!("{e}"));
+            println!(
+                "{name} with REDUCED = 1 at 1/{}: offered at cycle {}: {:.1} cycles a block",
+                1 << sc,
+                at.cycles,
+                at.cycles as f64 / f64::from(blocks)
+            );
+            if sc == 0 {
+                assert_eq!(at.cycles, got.cycles, "{name}: the 1/1 path changed speed");
+            } else {
+                assert!(at.cycles < before, "{name}: 1/{} is no faster", 1 << sc);
+            }
+            before = at.cycles;
+        }
     }
 }
 
@@ -1107,6 +1215,356 @@ fn ffmpeg_decodes_the_corpus_as_committed() {
 }
 
 // ---------------------------------------------------------------------------
+// A fraction of the size
+// ---------------------------------------------------------------------------
+
+/// `jpeg_dec` with the reduced paths (`REDUCED` = 1).
+fn reduced_design(patches: &[Patch<'_>], layout: Layout) -> &'static reticle::ir::Design {
+    let tw = layout.tw.to_string();
+    let th = layout.th.to_string();
+    design(
+        &PKGS,
+        "jpeg_dec",
+        patches,
+        &[("TW", &tw), ("TH", &th), ("REDUCED", "1")],
+    )
+}
+
+/// Where each image of a stream starts: its SOI. No image of the corpus
+/// carries another SOI inside it (a thumbnail), and entropy-coded data
+/// cannot hold one.
+fn image_starts(data: &[u8]) -> Vec<usize> {
+    (0..data.len().saturating_sub(1))
+        .filter(|&i| data[i] == 0xFF && data[i + 1] == 0xD8)
+        .collect()
+}
+
+/// The images of a stream, each from its SOI to the next one.
+fn images(data: &[u8]) -> Vec<&[u8]> {
+    let starts = image_starts(data);
+    starts
+        .iter()
+        .enumerate()
+        .map(|(k, &s)| &data[s..starts.get(k + 1).copied().unwrap_or(data.len())])
+        .collect()
+}
+
+/// The largest difference allowed between the luma of the reduced model
+/// and libjpeg's scaled decode (`djpeg -grayscale -scale 1/s`), by scale,
+/// and the largest mean absolute difference of one picture's luma.
+///
+/// The two use different reduced transforms. This design's keeps only
+/// the block's lowest N x N coefficients (the README, "The reduced
+/// transforms"); libjpeg's are its own (its manual says only "scale the
+/// output image by a factor M/N"; its source was not read). Measured on
+/// this corpus with libjpeg-turbo 3.1.4.1: at 1/1 within 1 (the
+/// full-size IDCTs), at 1/8 identical, at 1/2 and 1/4 up to 42 and 25
+/// apart, 7.5 and 6.9 on average over a picture. What the test also
+/// prints says which way: libjpeg's 1/2 and 1/4 are within 0.6 on
+/// average of an s x s box average of the whole-size decode, this
+/// design's 3 to 7.5 from it, on pictures (synthetic test patterns,
+/// sharp edges and noise) whose energy above the kept frequencies is
+/// large, so cutting it off rings. The bounds are set just above those
+/// figures: at 1/1 and 1/8 they are tight; at 1/2 and 1/4 they catch a
+/// gross misreading (a picture of the wrong size, transposed, its blocks
+/// misplaced or its level lost) and not a small one.
+const DJPEG_TOLERANCE: [u32; 4] = [2, 48, 32, 1];
+const DJPEG_MEAN: [f64; 4] = [0.1, 8.0, 7.5, 0.05];
+
+/// The mean absolute difference of two planes.
+fn mean_abs(a: &[u8], b: &[u8]) -> f64 {
+    let sum: u64 = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| u64::from(x.abs_diff(*y)))
+        .sum();
+    sum as f64 / a.len().min(b.len()) as f64
+}
+
+/// `plane` (`w` x `h`) reduced by `s` by averaging each s x s square,
+/// rounded, the squares at the right and bottom edges cut to the picture.
+fn box_average(plane: &[u8], w: u32, h: u32, s: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    for y in 0..h.div_ceil(s) {
+        for x in 0..w.div_ceil(s) {
+            let (mut sum, mut n) = (0u32, 0u32);
+            for yy in y * s..((y + 1) * s).min(h) {
+                for xx in x * s..((x + 1) * s).min(w) {
+                    sum += u32::from(plane[(yy * w + xx) as usize]);
+                    n += 1;
+                }
+            }
+            out.push(((sum + n / 2) / n) as u8);
+        }
+    }
+    out
+}
+
+/// libjpeg's decode of `image` at 1/2^`sc`, as the luma plane `djpeg
+/// -grayscale` writes, a PGM: (width, height, samples).
+fn djpeg_luma(image: &[u8], sc: u32) -> (u32, u32, Vec<u8>) {
+    use std::io::Write;
+    let mut child = std::process::Command::new("djpeg")
+        .args(["-grayscale", "-pnm", "-scale", &format!("1/{}", 1 << sc)])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("djpeg runs");
+    let mut stdin = child.stdin.take().expect("a pipe");
+    let o = std::thread::scope(|scope| {
+        scope.spawn(move || stdin.write_all(image).expect("djpeg takes the image"));
+        child.wait_with_output().expect("djpeg finishes")
+    });
+    assert!(
+        o.status.success(),
+        "djpeg failed: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // P5, width, height, maximum, then one whitespace byte and the samples.
+    let d = &o.stdout;
+    let mut at = 0usize;
+    let mut fields = Vec::new();
+    while fields.len() < 4 {
+        while d[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if d[at] == b'#' {
+            while d[at] != b'\n' {
+                at += 1;
+            }
+            continue;
+        }
+        let from = at;
+        while !d[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        fields.push(String::from_utf8_lossy(&d[from..at]).into_owned());
+    }
+    assert_eq!(fields[0], "P5", "djpeg wrote {}", fields[0]);
+    let w: u32 = fields[1].parse().expect("a width");
+    let h: u32 = fields[2].parse().expect("a height");
+    assert_eq!(fields[3], "255");
+    let px = d[at + 1..].to_vec();
+    assert_eq!(px.len(), (w * h) as usize, "djpeg's PGM is not w x h");
+    (w, h, px)
+}
+
+/// The reduced model, bit for bit as the RTL is held to it, against the
+/// real-number reduced transform the README defines, on every image at
+/// 1/2, 1/4 and 1/8. No simulation and no tool.
+///
+/// Would catch: the model's 4x4 transform not being the transform the
+/// README defines (a wrong constant set, a pass forgotten, the
+/// coefficients moved to the wrong place), the 2x2 or 1x1 normalised
+/// wrongly, a block placed at the wrong stride, the crop. Would not
+/// catch: a misreading the README's definition and the model share, which
+/// is what the comparison with libjpeg is for.
+#[test]
+fn reduced_model_is_within_1_of_the_real_reduced_transform() {
+    for name in DECODES {
+        for sc in 1..=3 {
+            let exact = pictures_at(name, sc, true, 64, 64);
+            let real = pictures_at(name, sc, false, 64, 64);
+            for (k, (e, r)) in exact.iter().zip(&real).enumerate() {
+                let (worst, differ, n) = compare(&flat(e), &flat(r));
+                println!(
+                    "{name} #{k} at 1/{}: {}x{}, the model within {worst} of the real \
+                     reduced transform ({differ} of {n} differ)",
+                    1 << sc,
+                    e.w,
+                    e.h
+                );
+                assert!(worst <= 1, "{name} #{k} at 1/{}: {worst}", 1 << sc);
+            }
+        }
+    }
+}
+
+/// The reduced model's luma against libjpeg's scaled decode, a black box,
+/// at 1/1 (which checks the harness: libjpeg's full-size IDCT against
+/// `idct8`'s) and at 1/2, 1/4 and 1/8, every image of the corpus,
+/// Motion JPEG frame by frame. Chroma is not compared: `djpeg` writes
+/// RGB or grey, never the chroma planes, and `-grayscale` keeps the luma
+/// plane as decoded. Skips, saying so, without `djpeg`.
+///
+/// Would catch: a misreading of what a scaled decode is that the model
+/// and the RTL share — the output size, the crop, the block placement,
+/// the normalisation (a flat block must keep its level), which
+/// coefficients a reduced block is made of. Would not catch: a difference
+/// under the tolerance, which the two transforms' own difference fills;
+/// nor anything in chroma.
+#[test]
+fn reduced_model_is_within_tolerance_of_djpeg() {
+    if !have_djpeg() {
+        println!("djpeg is not installed: the reduced model is compared with libjpeg without it");
+        return;
+    }
+    let mut worst_at = [0u32; 4];
+    let mut mean_at = [0f64; 4];
+    for name in DECODES {
+        let data = jpeg_bytes(name);
+        for (k, image) in images(&data).into_iter().enumerate() {
+            for sc in 0..=3u32 {
+                let want = model_at(image, &block_at(sc, true), sc, 64, 64);
+                let [Outcome::Picture(p)] = want.as_slice() else {
+                    panic!("{name} #{k}: the model says {want:?}");
+                };
+                let (w, h, luma) = djpeg_luma(image, sc);
+                assert_eq!((w, h), (p.w, p.h), "{name} #{k} at 1/{}: the size", 1 << sc);
+                let (worst, differ, n) = compare(&p.planes[0].2, &luma);
+                let mad = mean_abs(&p.planes[0].2, &luma);
+                // Both against an s x s box average of the 1/1 decode, which
+                // says which way each transform leans.
+                let full = model_at(image, &block_at(0, true), 0, 64, 64);
+                let [Outcome::Picture(f)] = full.as_slice() else {
+                    unreachable!("it decoded at 1/1 above")
+                };
+                let boxed = box_average(&f.planes[0].2, f.w, f.h, 1 << sc);
+                println!(
+                    "{name} #{k} at 1/{}: {w}x{h}, luma within {worst} of libjpeg \
+                     ({differ} of {n} differ, mean |d| {mad:.2}); mean |d| from a box \
+                     average of the 1/1 decode: this design {:.2}, libjpeg {:.2}",
+                    1 << sc,
+                    mean_abs(&p.planes[0].2, &boxed),
+                    mean_abs(&luma, &boxed)
+                );
+                assert!(
+                    worst <= DJPEG_TOLERANCE[sc as usize] && mad <= DJPEG_MEAN[sc as usize],
+                    "{name} #{k} at 1/{}: {worst} from libjpeg, {mad:.2} on average",
+                    1 << sc
+                );
+                worst_at[sc as usize] = worst_at[sc as usize].max(worst);
+                mean_at[sc as usize] = mean_at[sc as usize].max(mad);
+            }
+        }
+    }
+    println!(
+        "largest difference from libjpeg over the corpus, at 1/1, 1/2, 1/4, 1/8: {worst_at:?}; \
+         largest mean |d| of a picture: {mean_at:.2?}"
+    );
+}
+
+/// Every image of the corpus through the RTL with the reduced paths built,
+/// at 1/1, 1/2, 1/4 and 1/8, the input, the memory and the display
+/// holding back three cycles in ten: 64 decodes, every picture bit for
+/// bit with the model at its scale, within 1 of the real-number transform
+/// at its scale, and at 1/1 within the tolerance of ffmpeg as before.
+///
+/// Would catch: anything in the reduced transforms, the coefficients they
+/// keep, the block placement at each scale, the shorter writes (a sample
+/// never written is reported, so is a partial write except at 1/8), the
+/// grey picture's chroma at each scale (read and held to 128), the scaled
+/// `disp_w` and `disp_h`, and the 1/1 path through the reduced build
+/// changing. Would not catch: a misreading the model shares (see the
+/// comparison with libjpeg), nor timing on a part.
+#[test]
+fn jpeg_dec_decodes_the_corpus_at_every_scale() {
+    let d = reduced_design(&[], LAYOUT);
+    let runs: Vec<(&str, u32)> = DECODES
+        .iter()
+        .flat_map(|n| (0..=3).map(move |sc| (*n, sc)))
+        .collect();
+    let results = jobs::map(&runs, |(name, sc)| {
+        check_at(d, name, STALLING, *sc, LAYOUT).map(|r| (*name, *sc, r.cycles))
+    });
+    for r in results {
+        match r {
+            Ok((name, sc, cycles)) => {
+                println!(
+                    "{name} at 1/{}: the last picture offered at cycle {cycles}",
+                    1 << sc
+                );
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// A Motion JPEG stream whose `scale` changes at every image — 1/8, 1/1,
+/// 1/4, 1/2 — each picture checked at its own scale: `scale` is sampled
+/// at each image's SOI and holds for that image.
+///
+/// Would catch: the scale sampled once per stream, or taking effect in
+/// the middle of an image, or a picture of one scale left half written
+/// when the next one starts at another. Would not catch: a change of
+/// `scale` within one image, which the README says is not looked at.
+#[test]
+fn jpeg_dec_takes_a_new_scale_at_each_image() {
+    const SCALES: [u32; 4] = [3, 0, 2, 1];
+    let d = reduced_design(&[], LAYOUT);
+    let data = jpeg_bytes("ffmjpeg_48x32_4f");
+    let starts = image_starts(&data);
+    let scale_of = |n: usize| SCALES[starts.iter().rposition(|&s| s <= n).unwrap_or(0) % 4];
+    let got = run_at(d, &data, STALLING, LAYOUT, &scale_of).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(got.shown.len(), 4, "status {:#x}", got.status);
+    for (k, image) in images(&data).into_iter().enumerate() {
+        let sc = SCALES[k];
+        let want = model_at(image, &block_at(sc, true), sc, LAYOUT.tw, LAYOUT.th);
+        let [Outcome::Picture(w)] = want.as_slice() else {
+            panic!("#{k}: the model says {want:?}");
+        };
+        let g = &got.shown[k].2;
+        assert_eq!((g.w, g.h), (w.w, w.h), "#{k} at 1/{}", 1 << sc);
+        assert!(g.planes == w.planes, "#{k} at 1/{}: not the model", 1 << sc);
+        println!("#{k} at 1/{}: {}x{}, equal to the model", 1 << sc, g.w, g.h);
+    }
+}
+
+/// What the reduced paths are for: a picture too large for the layout at
+/// 1/1 (refused, status bit 3) decodes into it at 1/2 or less. 64x48
+/// into one tile (32x32) at 1/2 and 1/8; a 48x32 4:4:4 picture, whose
+/// chroma does not fit a layout of 2 x 1 luma tiles at 1/1, at 1/2.
+///
+/// Would catch: the layout check made on the whole-size picture (the
+/// picture would be refused), or not made at all at a reduced scale (a
+/// picture too large even at 1/8 is not tried here, so that half is not
+/// caught). Would not catch: anything about the slot's own size, which is
+/// `TW` and `TH`'s and does not change with the scale.
+#[test]
+fn jpeg_dec_fits_a_reduced_picture_into_a_smaller_layout() {
+    for (name, layout, sc) in [
+        ("ff420_64x48_q1", Layout { tw: 1, th: 1 }, 1),
+        ("ff420_64x48_q1", Layout { tw: 1, th: 1 }, 3),
+        ("ff444_48x32_q4", Layout { tw: 2, th: 1 }, 1),
+    ] {
+        let d = reduced_design(&[], layout);
+        let whole = run(d, &jpeg_bytes(name), STEADY, layout).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(whole.status, 8, "{name} at 1/1");
+        assert!(whole.shown.is_empty(), "{name} at 1/1");
+        let got = check_at(d, name, STEADY, sc, layout).unwrap_or_else(|e| panic!("{e}"));
+        let p = &got.shown[0].2;
+        println!(
+            "{name}: refused at 1/1 by a layout of {} x {} tiles, decoded into it at 1/{} as {}x{}",
+            layout.tw,
+            layout.th,
+            1 << sc,
+            p.w,
+            p.h
+        );
+    }
+}
+
+/// `REDUCED` = 0 ignores `scale`: asked for 1/4, it decodes the whole
+/// size, as the model does at 1/1, and says so in `disp_w` and `disp_h`.
+///
+/// Would catch: the reduced paths half left in a build without them (a
+/// scale reaching the layout check or the writer). Would not catch: what
+/// that build costs, which the README's resource table measures.
+#[test]
+fn jpeg_dec_without_the_reduced_paths_ignores_scale() {
+    let d = jpeg_design(&[], LAYOUT);
+    let name = "cj420_48x32_rst3b";
+    let want = pictures(name, LAYOUT.tw, LAYOUT.th);
+    let got =
+        run_at(d, &jpeg_bytes(name), STEADY, LAYOUT, &|_| 2).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(got.shown.len(), 1);
+    let g = &got.shown[0].2;
+    assert_eq!((g.w, g.h), (48, 32));
+    assert!(g.planes == want[0].planes, "not the whole-size picture");
+}
+
+// ---------------------------------------------------------------------------
 // Deliberate faults
 // ---------------------------------------------------------------------------
 
@@ -1157,8 +1615,105 @@ fn fault_luma_blocks_in_the_wrong_order() {
         "ff420_48x32_q3",
         (
             "jpeg_dec.v",
-            "bx <= (hc ? {mcu_x[6:0], blk[0]} : mcu_x);",
-            "bx <= (hc ? {mcu_x[6:0], blk[0] ^ blk[1]} : mcu_x);",
+            "bx <= (hc ? {mcu_x[BXW-2:0], blk[0]} : mcu_x);",
+            "bx <= (hc ? {mcu_x[BXW-2:0], blk[0] ^ blk[1]} : mcu_x);",
         ),
+    );
+}
+
+/// A deliberate fault in the reduced paths: `patch` in the reduced build,
+/// `name` decoded at 1/2^`sc` into `layout` must then fail its check.
+fn fault_at(what: &str, name: &str, patch: Patch<'_>, sc: u32, layout: Layout) {
+    let d = reduced_design(&[patch], layout);
+    match check_at(d, name, STEADY, sc, layout) {
+        Ok(_) => panic!("{what}: {name} still decodes at 1/{}", 1 << sc),
+        Err(e) => println!("{what}: {e}"),
+    }
+}
+
+/// One 4x4 constant, K4[0][1] = 3784, made 3785: a fraction of a count
+/// at the rows' first and last samples. The bit-exact comparison sees it;
+/// a tolerance would not.
+#[test]
+fn fault_reduced_constant_off_by_one() {
+    fault_at(
+        "K4[0][1] off by one",
+        "ff420_64x48_q1",
+        (
+            "idct_red.v",
+            "3'b0_01:                   kc = 13'sd3784;",
+            "3'b0_01:                   kc = 13'sd3785;",
+        ),
+        1,
+        LAYOUT,
+    );
+}
+
+/// The 2x2 transform's horizontal difference made a sum: the right-hand
+/// sample of each 2x2 block computed as the left-hand one.
+#[test]
+fn fault_reduced_hadamard_sign() {
+    fault_at(
+        "F01 added at x = 1",
+        "cj422_40x24_q90_opt",
+        (
+            "idct_red.v",
+            "wire signed [13:0] hb = $signed({{2{f00[11]}}, f00}) - $signed({{2{f01[11]}}, f01});",
+            "wire signed [13:0] hb = $signed({{2{f00[11]}}, f00}) + $signed({{2{f01[11]}}, f01});",
+        ),
+        2,
+        LAYOUT,
+    );
+}
+
+/// The coefficients at u = 4..7 kept, folding onto u = 0..3: what a
+/// reduced transform that took the block's first coefficients in any
+/// order, rather than its lowest frequencies, would do.
+#[test]
+fn fault_reduced_high_frequencies_kept() {
+    fault_at(
+        "u >= 4 not dropped",
+        "ff420_64x48_q1",
+        (
+            "idct_red.v",
+            "wire        c_keep = c_we & c_ready & ~c_addr[5] & ~c_addr[2];",
+            "wire        c_keep = c_we & c_ready & ~c_addr[5];",
+        ),
+        1,
+        LAYOUT,
+    );
+}
+
+/// One sample at 1/8 written into the other byte of its word: the memory
+/// finds the sample it should hold never written.
+#[test]
+fn fault_eighth_sample_in_the_wrong_byte() {
+    fault_at(
+        "the byte enables swapped",
+        "ff444_32x24_q4",
+        (
+            "row_wr.v",
+            "r_x[0] ? 2'b10 : 2'b01",
+            "r_x[0] ? 2'b01 : 2'b10",
+        ),
+        3,
+        LAYOUT,
+    );
+}
+
+/// The layout check made on the whole-size picture: a picture that fits
+/// at 1/2 is refused.
+#[test]
+fn fault_layout_checked_at_the_whole_size() {
+    fault_at(
+        "the layout check not scaled",
+        "ff420_64x48_q1",
+        (
+            "jpeg_dec.v",
+            "wire fits = (lw <= ((4 * TW) << scs)) && (lh <= ((4 * TH) << scs)) &&",
+            "wire fits = (lw <= (4 * TW)) && (lh <= (4 * TH)) &&",
+        ),
+        1,
+        Layout { tw: 1, th: 1 },
     );
 }
