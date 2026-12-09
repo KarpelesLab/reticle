@@ -49,6 +49,9 @@
 module vr4300_muldiv (
     input  wire        clk,
     input  wire        rst_n,
+    // Clock enable: low holds every flip-flop here, so the core's `ce`
+    // pauses the multiply or divide in flight with its state preserved.
+    input  wire        ce,
 
     input  wire        start,
     input  wire [2:0]  op,
@@ -175,7 +178,7 @@ module vr4300_muldiv (
             lo_r    <= 64'd0;
             divisor <= 64'd0;
             mcand_r <= 64'd0;
-        end else begin
+        end else if (ce) begin
             case (mode)
                 M_IDLE: begin
                     if (start) begin

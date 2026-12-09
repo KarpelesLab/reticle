@@ -302,6 +302,10 @@ enum Bus {
 struct Core<'d> {
     sim: CompiledSim<'d>,
     rst_n: NetHandle,
+    /// The clock enable, held high the whole run so one step is one clock
+    /// — except in the save-state test, which lowers it to pause and to
+    /// restore.
+    ce: NetHandle,
     bus_addr: NetHandle,
     bus_req: NetHandle,
     bus_we: NetHandle,
@@ -414,6 +418,7 @@ impl<'d> Core<'d> {
         };
         let mut core = Core {
             rst_n: net("rst_n"),
+            ce: net("ce"),
             bus_addr: net("bus_addr"),
             bus_req: net("bus_req"),
             bus_we: net("bus_we"),
@@ -455,6 +460,7 @@ impl<'d> Core<'d> {
             last: (0, false, 0, 0),
             wrote: 0,
         };
+        core.set(core.ce, 1, 1);
         core.set(core.count_tick, 1, 0);
         core.set(core.bus_ready, 1, 0);
         core.set(core.bus_rdata, 32, 0);
@@ -593,6 +599,19 @@ impl<'d> Core<'d> {
             }
         }
         panic!("no instruction completed in 2000 clocks");
+    }
+
+    /// Holds `ce` low for `clocks` rising edges: the core must not move.
+    /// The bus answers nothing while paused (a frozen core asks for the
+    /// same transfer it did before, and takes it when `ce` returns).
+    fn pause(&mut self, clocks: u64) {
+        self.set(self.ce, 1, 0);
+        self.set(self.bus_ready, 1, 0);
+        for _ in 0..clocks {
+            self.sim.step();
+            self.clocks += 1;
+        }
+        self.set(self.ce, 1, 1);
     }
 }
 
@@ -1579,6 +1598,105 @@ fn count_follows_count_tick_when_it_is_not_counting_steps() {
     assert!(
         raised > 0 && raised < 20,
         "IP7 was seen both clear and set: set {raised} times of 20"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The clock enable
+// ---------------------------------------------------------------------------
+
+/// A self-contained program at the reset vector (kseg1, so no TLB): some
+/// arithmetic, a load, a store, a taken branch and the long multiply and
+/// divide, so a pause can fall between instructions and inside the
+/// multiplier and the divider.
+const CE_PROGRAM: [u32; 15] = [
+    0x3C14_A000, // LUI   r20, 0xA000
+    0x3694_4000, // ORI   r20, r20, 0x4000
+    0x0282_1821, // ADDU  r3, r20, r2
+    0x8E83_0000, // LW    r3, 0(r20)
+    0xAE83_0004, // SW    r3, 4(r20)
+    0xDE83_0000, // LD    r3, 0(r20)
+    0x1000_0001, // BEQ   r0, r0, +1
+    0x0000_0000, // NOP (delay slot)
+    0x0294_0018, // MULT  r20, r20
+    0x0294_001C, // DMULT r20, r20
+    0x0294_001A, // DIV   r20, r20
+    0x0012_1012, // MFLO  r2
+    0x0012_1010, // MFHI  r2
+    0x0282_1821, // ADDU  r3, r20, r2
+    0x0000_0000, // NOP
+];
+
+/// With `ce` tied high the core is what it always was — the corpus tests
+/// show that. This shows the other half: `ce` low holds every flip-flop,
+/// so a run that pauses between and inside instructions retraces exactly
+/// the run that never paused, and a held core moves nothing at all.
+///
+/// Would catch an `always @(posedge clk)` block that was not gated (its
+/// register would advance during a pause and the two runs would diverge),
+/// and a pause that lost or duplicated a cycle of real work. It leans on
+/// the multiply and divide being in flight across some of the pauses, so
+/// the sub-units' gating is exercised too, not only the core's.
+#[test]
+fn the_clock_enable_pauses_the_core_with_its_state_held() {
+    let mut image = BTreeMap::new();
+    for (i, word) in CE_PROGRAM.iter().enumerate() {
+        image.insert(0x1FC0_0000 + 4 * u32::try_from(i).expect("fits"), *word);
+    }
+    let steps = u64::try_from(CE_PROGRAM.len()).expect("fits");
+
+    // The run that never pauses: its events and the state it ends in.
+    let mut plain = Core::new(core_design(), &image, Bus::Prompt);
+    let events: Vec<Event> = (0..steps).map(|_| plain.step()).collect();
+    let end: Vec<u64> = (1..32).map(|r| plain.reg(r)).collect();
+    let (hi, lo, pc) = (
+        plain.get(plain.hi),
+        plain.get(plain.lo),
+        plain.get(plain.pc),
+    );
+
+    // A held core moves nothing: run a few instructions, then hold `ce`
+    // low for a stretch and show the whole architectural state is where
+    // it was.
+    let mut held = Core::new(core_design(), &image, Bus::Prompt);
+    for _ in 0..5 {
+        held.step();
+    }
+    let before: Vec<u64> = (1..32).map(|r| held.reg(r)).collect();
+    let pc_before = held.get(held.pc);
+    held.pause(40);
+    let after: Vec<u64> = (1..32).map(|r| held.reg(r)).collect();
+    assert_eq!(before, after, "a register moved while `ce` was low");
+    assert_eq!(
+        pc_before,
+        held.get(held.pc),
+        "the pc moved while `ce` was low"
+    );
+
+    // The same run, but with `ce` dropped for two clocks before every
+    // rising edge — between instructions and inside the multi-cycle ones.
+    let mut paused = Core::new(core_design(), &image, Bus::Prompt);
+    let mut seen = Vec::new();
+    let mut guard = 0;
+    while (seen.len() as u64) < steps {
+        paused.pause(2);
+        if let Some(event) = paused.clock() {
+            seen.push(event);
+        }
+        guard += 1;
+        assert!(guard < 100_000, "the paused core made no progress");
+    }
+    assert_eq!(seen, events, "the paused run took a different path");
+    let paused_end: Vec<u64> = (1..32).map(|r| paused.reg(r)).collect();
+    assert_eq!(paused_end, end, "the paused run ended in a different state");
+    assert_eq!(
+        (
+            paused.get(paused.hi),
+            paused.get(paused.lo),
+            paused.get(paused.pc)
+        ),
+        (hi, lo, pc),
+        "HI, LO or the pc differ after a paused run"
     );
 }
 
