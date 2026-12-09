@@ -43,6 +43,8 @@ param EN_B int 1 0..1
 param EN_8X8 int 1 0..1
 param EN_WP int 1 0..1
 param EN_SCALING int 1 0..1
+param EN_POC1 int 1 0..1
+param PPS_IDS int 256 1..256
 
 port clk in
 port rst_n in

@@ -66,12 +66,19 @@ module h264_parse #(
     // 0 has none of its logic here, and a slice that needs it is refused
     // with `ERROR` 7 (E_FEATURE), its detail saying which: bit 0 CABAC,
     // 1 B slices, 2 the 8x8 transform, 3 explicit weighted prediction, 4
-    // scaling matrices. README.md, "Builds without some tools".
+    // scaling matrices, 5 pic_order_cnt_type 1 (since 10 December 2026).
+    // README.md, "Builds without some tools".
     parameter integer EN_CABAC   = 1,
     parameter integer EN_B       = 1,
     parameter integer EN_8X8     = 1,
     parameter integer EN_WP      = 1,
-    parameter integer EN_SCALING = 1
+    parameter integer EN_SCALING = 1,
+    parameter integer EN_POC1    = 1,
+    // How many picture parameter set ids are kept, 0 .. PPS_IDS - 1: a
+    // power of two from 1 to 256 (all of 7.4.2.2's). A PPS with a larger
+    // id is dropped as it arrives, and a slice that names one is refused
+    // with `ERROR` 7, detail bit 6, like a tool left out.
+    parameter integer PPS_IDS    = 256
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -484,13 +491,16 @@ module h264_parse #(
         ocp_rd_q <= ocp_mem[ocp_ra_q];
     end
 
-    // The stores. 167 bits by 32 SPS ids, 59 by 256 PPS ids; a valid bit
-    // per id in registers, so the memories need no reset.
+    // The stores. 167 bits by 32 SPS ids, 59 by PPS_IDS PPS ids; a valid
+    // bit per id in registers, so the memories need no reset. An id is
+    // taken modulo PPS_IDS to address them: one at or above it is never
+    // stored, and a slice naming one never reads them.
     localparam SPSW = 167, PPSW = 59;
+    localparam [7:0] PPS_MASK = PPS_IDS - 1;
     reg [SPSW-1:0] sps_mem [0:31];
-    reg [PPSW-1:0] pps_mem [0:255];
+    reg [PPSW-1:0] pps_mem [0:PPS_IDS-1];
     reg [31:0]     sps_valid_q;
-    reg [255:0]    pps_valid_q;
+    reg [PPS_IDS-1:0] pps_valid_q;
     reg [4:0]      sps_ra_q;
     reg [7:0]      pps_ra_q;
     reg [SPSW-1:0] sps_rd_q;
@@ -514,8 +524,8 @@ module h264_parse #(
     end
     always @(posedge clk) begin
         if (pps_we)
-            pps_mem[p_id] <= pps_wd;
-        pps_rd_q <= pps_mem[pps_ra_q];
+            pps_mem[p_id & PPS_MASK] <= pps_wd;
+        pps_rd_q <= pps_mem[pps_ra_q & PPS_MASK];
     end
 
     // The active set, latched at each slice.
@@ -625,10 +635,14 @@ module h264_parse #(
     wire is_b = (EN_B != 0) && (stype_q == 3'd1);
     wire is_pb = is_p || is_b;       // a slice with inter macroblocks
     // The tools left out of this build that the slice being activated
-    // needs, as `ERROR` 7's detail: {scaling matrices, explicit weighted
-    // prediction, 8x8 transform, B slice, CABAC}. Read in S_SH_ACT4, from
-    // the PPS latched a state before and the SPS as it is read.
-    wire [4:0] need = {
+    // needs, as `ERROR` 7's detail: {pic_order_cnt_type 1, scaling
+    // matrices, explicit weighted prediction, 8x8 transform, B slice,
+    // CABAC}. Read in S_SH_ACT4, from the PPS latched a state before and
+    // the SPS as it is read (its pic_order_cnt_type is bits SPSW - 32
+    // and SPSW - 33, below the bad and scaling flags, profile, level,
+    // chroma format, bit depths and log2_max_frame_num_minus4).
+    wire [5:0] need = {
+        (EN_POC1 == 0) && (sps_rd_q[SPSW-32 -: 2] == 2'd1),
         (EN_SCALING == 0) && (ap_scal_r || sps_rd_q[SPSW-2]),
         (EN_WP == 0) && ((ap_wp_r && stype_q == 3'd0) || (ap_wb_r == 2'd1 && stype_q == 3'd1)),
         (EN_8X8 == 0) && ap_t8_r,
@@ -1534,7 +1548,7 @@ module h264_parse #(
             el_q <= 3'd0; ej_q <= 6'd0; eprev_q <= 5'd0;
             pic_pps_q <= 8'd0; pic_pscal_q <= 1'b0;
             sps_valid_q <= 32'd0;
-            pps_valid_q <= 256'd0;
+            pps_valid_q <= {PPS_IDS{1'b0}};
             sps_ra_q <= 5'd0; pps_ra_q <= 8'd0;
             sps_we <= 1'b0; pps_we <= 1'b0;
             a_bad <= 1'b0; a_scal_r <= 1'b0; a_prof <= 8'd0; a_lvl <= 8'd0;
@@ -1752,26 +1766,30 @@ module h264_parse #(
                     s_dpoaz <= uval[0];
                     st_q <= S_SPS_ONRP;
                 end
+                // Without pic_order_cnt_type 1 (EN_POC1 0) its fields are
+                // read past and not kept: a slice that activates such an
+                // SPS is refused (`need`), so nothing reads them.
                 S_SPS_ONRP: begin
-                    s_onrp <= sev[23:0];
+                    if (EN_POC1 != 0) s_onrp <= sev[23:0];
                     st_q   <= S_SPS_OTTB;
                 end
                 S_SPS_OTTB: begin
-                    s_ottb <= sev[23:0];
+                    if (EN_POC1 != 0) s_ottb <= sev[23:0];
                     st_q   <= S_SPS_NCYC;
                 end
                 S_SPS_NCYC: begin
                     cyc_q   <= uev[7:0];
-                    s_ncyc  <= uev[7:0];
+                    if (EN_POC1 != 0) s_ncyc <= uev[7:0];
                     ofr_acc <= 24'sd0;
                     ofr_idx <= 7'd0;
-                    if (uev > CYCMAX) st_q <= S_DROP;
+                    if (EN_POC1 != 0 && uev > CYCMAX) st_q <= S_DROP;
+                    else if (uev > 32'd255) st_q <= S_DROP;
                     else st_q <= (uev == 32'd0) ? S_SPS_MAXR : S_SPS_OFR;
                 end
                 // Each offset_for_ref_frame[i] folds into the running prefix
                 // sum, which is stored at {seq_parameter_set_id, i}.
                 S_SPS_OFR: begin
-                    ocp_we  <= 1'b1;
+                    ocp_we  <= (EN_POC1 != 0);
                     ocp_wa  <= {s_id, ofr_idx[5:0]};
                     ocp_wd  <= ofr_acc + sev[23:0];
                     ofr_acc <= ofr_acc + sev[23:0];
@@ -1870,7 +1888,7 @@ module h264_parse #(
                 S_PPS_ID: begin
                     p_id <= uev[7:0];
                     p_bad <= 1'b0; p_fmo <= 1'b0; p_t8 <= 1'b0; p_scal <= 1'b0;
-                    if (uev > 32'd255) st_q <= S_DROP; else st_q <= S_PPS_SPS;
+                    if (uev > PPS_IDS - 1) st_q <= S_DROP; else st_q <= S_PPS_SPS;
                 end
                 S_PPS_SPS: begin
                     p_sps <= uev[4:0];
@@ -1936,7 +1954,7 @@ module h264_parse #(
                 end
                 S_PPS_STORE: begin
                     pps_we <= 1'b1;
-                    pps_valid_q[p_id] <= 1'b1;
+                    pps_valid_q[p_id & PPS_MASK] <= 1'b1;
                     st_q <= S_DROP;
                 end
 
@@ -1953,7 +1971,13 @@ module h264_parse #(
                 S_SH_PPS: begin
                     pps_id_q <= uev[7:0];
                     pps_ra_q <= uev[7:0];
-                    if (uev > 32'd255) fail(E_SYNTAX, 16'd0); else st_q <= S_SH_ACT1;
+                    if (uev > 32'd255) fail(E_SYNTAX, 16'd0);
+                    // An id this build keeps no store for: refused, and
+                    // so is everything after it.
+                    else if (uev > PPS_IDS - 1) begin
+                        fail(E_FEATURE, 16'h0040);
+                        refused_q <= 1'b1;
+                    end else st_q <= S_SH_ACT1;
                 end
                 S_SH_ACT1:
                     st_q <= S_SH_ACT2;
@@ -1962,7 +1986,7 @@ module h264_parse #(
                      ap_bad, ap_sps, ap_cabac_r, ap_bfpoc, ap_fmo, ap_l0, ap_l1, ap_wp_r,
                      ap_wb_r, ap_qp, ap_cqp, ap_dfc, ap_cip, ap_rpc, ap_t8_r, ap_scal_r, ap_cqp2} <= pps_rd_q;
                     sps_ra_q <= pps_rd_q[41:37];
-                    if (!pps_valid_q[pps_id_q])
+                    if (!pps_valid_q[pps_id_q & PPS_MASK])
                         fail(E_MISSING, 16'd0);
                     else
                         st_q <= S_SH_ACT3;
@@ -1984,8 +2008,8 @@ module h264_parse #(
                         fail(E_PPS, 16'd0);
                     // A tool this build left out: refused, and so is
                     // everything after it.
-                    else if (need != 5'd0) begin
-                        fail(E_FEATURE, {11'd0, need});
+                    else if (need != 6'd0) begin
+                        fail(E_FEATURE, {10'd0, need});
                         refused_q <= 1'b1;
                     end
                     // Scaling lists in a set whose id has no room for
@@ -2051,7 +2075,7 @@ module h264_parse #(
                 S_E_POCT: begin
                     emit(8'h08, {a_poct, a_lmfn, (a_poct == 2'd0) ? a_lmpoc : 5'd0, a_cf,
                                  a_bdy, a_bdc, a_dpoaz, 3'd0});
-                    st_q <= (a_poct == 2'd1) ? S_E_P1N : S_E_CROP;
+                    st_q <= (EN_POC1 != 0 && a_poct == 2'd1) ? S_E_P1N : S_E_CROP;
                 end
                 // pic_order_cnt_type 1 parameters (8.2.1.2), only for type 1:
                 // the cycle length, offset_for_non_ref_pic,

@@ -25,7 +25,7 @@ the 8x8 transform (`transform_size_8x8_flag`, Intra_8x8 modes,
 and with CABAC the 8x8 residual block), explicit weighted prediction
 tables, multiple reference frames with list modification, and adaptive
 reference marking. Every sequence and picture parameter set is stored by
-id (32 SPS, 256 PPS) and the one a slice names is activated, so a stream
+id (32 SPS, 256 PPS, or `PPS_IDS`) and the one a slice names is activated, so a stream
 may change entropy coder from picture to picture. **Scaling matrices**
 are decoded too (since 2 December 2026): the lists of both parameter
 sets, and Table 7-2's fall-back rules applied at each picture, come out
@@ -75,6 +75,18 @@ the active sets' flags for it read as 0 — and refuses a slice that
 needs it at activation with `ERROR` 7, the tools in its detail, then
 drops every NAL unit until reset. A set with scaling lists, in a build
 without them, is kept only as far as saying it has some.
+
+Later the same day, two more. `EN_POC1` 0: an SPS's
+pic_order_cnt_type 1 fields are read past and not kept (no offset
+cycle store, no `SPS_POC1` tokens), and a slice whose SPS has type 1 is
+refused, `ERROR` 7 detail bit 5; a cycle of up to 255 entries is then
+read past where a build with type 1 drops an SPS with more than 64.
+`PPS_IDS` (256 by default, a power of two): only ids 0 to `PPS_IDS` − 1
+are stored, a PPS with a larger id is dropped as it arrives, and a
+slice naming one is refused, `ERROR` 7 detail bit 6, and everything
+after it dropped as for a tool. At 1 — libx264 writes id 0 only, and so
+does every stream of the corpus — the store is one entry of registers
+where it was a block RAM, and the 256 valid bits one.
 `ip/video/h264_dec/README.md`, "Builds without some tools", has the
 figures and the tests.
 

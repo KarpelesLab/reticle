@@ -127,7 +127,8 @@
 // `status` is sticky until reset:
 //   [0] an `ERROR` token passed            [4] more than 32 MMCOs in a slice
 //   [1] a gap in frame_num                 [5] the stream needs a tool this
-//                                              build left out (`ERROR` 7)
+//                                              build left out, or a PPS id
+//                                              it keeps none for (`ERROR` 7)
 //   [2] an RPLM or MMCO named a picture    [6] a picture was output early,
 //       that is not a reference                to free a slot
 //   [3] no slot can ever be freed          [7] a B slice whose direct
@@ -142,7 +143,13 @@ module h264_dpb #(
     // outputs that carry them are constant, and a B slice header is taken
     // as a P one would be (h264_parse, built the same way, refuses B
     // slices before this sees one).
-    parameter integer EN_B = 1
+    parameter integer EN_B = 1,
+    // pic_order_cnt_type 1, 1 by default. At 0 its order count (the
+    // SPS_POC1 parameters, the serial divide and multiply, the expected
+    // count) is not built and SPS_POC1 tokens are dropped unread:
+    // h264_parse, built the same way, refuses a slice whose SPS has type
+    // 1 before this sees one (10 December 2026).
+    parameter integer EN_POC1 = 1
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -767,7 +774,7 @@ module h264_dpb #(
                     // cycle length, offset_for_non_ref_pic,
                     // offset_for_top_to_bottom_field, then one partial sum of
                     // offset_for_ref_frame[] per cycle entry.
-                    T_SPS_POC1: begin
+                    T_SPS_POC1: if (EN_POC1 != 0) begin
                         case (p1_k)
                             9'd0: p1_n    <= data[7:0];
                             9'd1: p1_onrp <= {{8{data[23]}}, data[23:0]};
@@ -921,7 +928,7 @@ module h264_dpb #(
             S_POC1: begin
                 if (!idr && (cur_fn != prev_ref_fn) && (cur_fn != fn_next)) status[1] <= 1'b1;
                 msb <= (idr ? 32'sd0 : prev_msb) + (((poc_type != 2'd0) && idr) ? 32'sd0 : msb_step);
-                st <= first_slice ? ((poc_type == 2'd1) ? S_P1_ABS : S_POC2)
+                st <= first_slice ? ((EN_POC1 != 0 && poc_type == 2'd1) ? S_P1_ABS : S_POC2)
                                   : (sl_p ? S_LI_SCAN : sl_b ? S_LB_INIT : S_IDLE);
                 // The initial lists start here for every slice.
                 li <= 5'd0; lmode <= M_WRAP; lsecond <= 1'b0; l_list <= 1'b0; lfirst <= 1'b1;
@@ -947,7 +954,7 @@ module h264_dpb #(
             // ---------------------------------------------------------
             // pic_order_cnt_type 1 (8.2.1.2), frames
             // ---------------------------------------------------------
-            S_P1_ABS: begin
+            S_P1_ABS: if (EN_POC1 != 0) begin
                 p1_pos  <= (p1_afn > 32'sd0);
                 p1_rem  <= 8'd0;
                 p1_prod <= 32'sd0;
@@ -964,7 +971,7 @@ module h264_dpb #(
 
             // picOrderCntCycleCnt = (absFrameNum - 1) / N and
             // frameNumInPicOrderCntCycle = (absFrameNum - 1) % N, a bit a step.
-            S_P1_DIV: begin
+            S_P1_DIV: if (EN_POC1 != 0) begin
                 p1_rem <= p1_sub ? (p1_remn[7:0] - p1_n) : p1_remn[7:0];
                 p1_quo <= {p1_quo[30:0], p1_sub};
                 p1_num <= {p1_num[30:0], 1'b0};
@@ -972,7 +979,7 @@ module h264_dpb #(
                 if (p1_cnt == 6'd1) st <= S_P1_MUL0;
             end
 
-            S_P1_MUL0: begin
+            S_P1_MUL0: if (EN_POC1 != 0) begin
                 p1_prod <= 32'sd0;
                 p1_mc   <= p1_delta[31] ? -p1_delta : p1_delta;   // |ExpectedDelta|
                 p1_mp   <= p1_quo;                                 // picOrderCntCycleCnt
@@ -982,7 +989,7 @@ module h264_dpb #(
 
             // |picOrderCntCycleCnt * ExpectedDelta|, a bit a step; the sign is
             // ExpectedDelta's and is applied in S_P1_FIN.
-            S_P1_MUL: begin
+            S_P1_MUL: if (EN_POC1 != 0) begin
                 if (p1_mp[0]) p1_prod <= p1_prod + p1_mc;
                 p1_mc  <= p1_mc <<< 1;
                 p1_mp  <= p1_mp >> 1;
@@ -990,7 +997,7 @@ module h264_dpb #(
                 if (p1_cnt == 6'd1) st <= S_P1_FIN;
             end
 
-            S_P1_FIN: begin
+            S_P1_FIN: if (EN_POC1 != 0) begin
                 poc <= (p1_top <= p1_bot) ? p1_top : p1_bot;
                 st  <= sl_p ? S_LI_SCAN : sl_b ? S_LB_INIT : S_IDLE;
             end

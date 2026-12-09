@@ -1863,14 +1863,21 @@ fn fault_first_prediction_kept_out_of_place() {
 // ---------------------------------------------------------------------------
 
 /// The Constrained Baseline build: every tool a build may leave out, left
-/// out (`ip/video/h264_dec/README.md`, "Builds without some tools").
-const BASELINE_BUILD: [(&str, &str); 5] = [
+/// out, and one picture parameter set id kept
+/// (`ip/video/h264_dec/README.md`, "Builds without some tools").
+const BASELINE_BUILD: [(&str, &str); 7] = [
     ("EN_CABAC", "0"),
     ("EN_B", "0"),
     ("EN_8X8", "0"),
     ("EN_WP", "0"),
     ("EN_SCALING", "0"),
+    ("EN_POC1", "0"),
+    ("PPS_IDS", "1"),
 ];
+
+/// The streams of the corpus whose SPS has pic_order_cnt_type 1, which
+/// the Constrained Baseline build refuses (`EN_POC1` 0).
+const POC_TYPE_1: [&str; 2] = ["craft_mmco_poc1", "craft_poc1_reorder"];
 
 /// `h264_parse`'s `ERROR` code for a slice that needs a tool the build
 /// left out, and the bit of its detail for each tool.
@@ -1880,6 +1887,10 @@ const NEED_B: u32 = 2;
 const NEED_8X8: u32 = 4;
 const NEED_WP: u32 = 8;
 const NEED_SCALING: u32 = 16;
+const NEED_POC1: u32 = 32;
+/// Not a tool: a slice naming a picture parameter set id at or above
+/// `PPS_IDS`, which the parser has no store for.
+const NEED_PPS_ID: u32 = 64;
 
 /// `status[5]`: a slice was refused for a tool the build left out.
 const STATUS_REFUSED: u64 = 0x20;
@@ -1893,13 +1904,23 @@ const STATUS_REFUSED: u64 = 0x20;
 /// drops everything after the refusal, so a second `ERROR` would mean it
 /// went on.
 fn check_refused(design: &Design, name: &str, need: u32) -> Result<Decoded, String> {
-    let want = reference(name);
+    check_refused_bytes(design, name, &stream_bytes(name), &reference(name), need)
+}
+
+/// `check_refused` for bytes that are not a stream of the corpus, with
+/// the frames ffmpeg shows for them.
+fn check_refused_bytes(
+    design: &Design,
+    name: &str,
+    stream: &[u8],
+    want: &[String],
+    need: u32,
+) -> Result<Decoded, String> {
     let drive = Drive {
         quiet_ends: true,
         ..STEADY
     };
-    let d = decode(design, &stream_bytes(name), want.len(), drive)
-        .map_err(|e| format!("{name}: {e}"))?;
+    let d = decode(design, stream, want.len(), drive).map_err(|e| format!("{name}: {e}"))?;
     let expected = (E_FEATURE << 16) | need;
     if d.errors != [expected] {
         return Err(format!(
@@ -1962,11 +1983,13 @@ fn baseline_build_decodes_streams_end_to_end() {
     }
 }
 
-/// Every stream of the corpus that needs none of the five tools — the
-/// 29 of `BASELINE`, `craft_poc1_reorder`, and in the portrait layout
-/// `tall_32x1280` and `wide_720x32` — on the Constrained Baseline build,
-/// every frame against ffmpeg's. Ignored because it is minutes of
-/// simulation, not because it fails.
+/// Every stream of the corpus that needs none of the tools the build
+/// leaves out — the 28 of `BASELINE` whose pic_order_cnt_type is 0 or 2,
+/// and in the portrait layout `tall_32x1280` and `wide_720x32` — on the
+/// Constrained Baseline build, every frame against ffmpeg's. The two
+/// streams of type 1 (`POC_TYPE_1`) are refused, and
+/// `baseline_build_refuses_what_it_left_out` checks that. Ignored because
+/// it is minutes of simulation, not because it fails.
 #[test]
 #[ignore = "minutes of simulation"]
 fn baseline_build_decodes_every_baseline_stream() {
@@ -1980,7 +2003,7 @@ fn baseline_build_decodes_every_baseline_stream() {
     };
     let mut runs: Vec<(&str, &Design, Drive)> = BASELINE
         .iter()
-        .chain(["craft_poc1_reorder"].iter())
+        .filter(|n| !POC_TYPE_1.contains(n))
         .map(|n| (*n, &landscape, STEADY))
         .collect();
     runs.push(("tall_32x1280", &portrait, tall));
@@ -2022,19 +2045,24 @@ fn baseline_build_decodes_every_baseline_stream() {
 
 /// The streams the Constrained Baseline build is given that it cannot
 /// decode, and the detail its refusal must carry: the tools the first
-/// slice it cannot decode needs. Between them, every one of the five.
-const BASELINE_REFUSED: [(&str, u32); 5] = [
+/// slice it cannot decode needs. Between them, every one of the six.
+const BASELINE_REFUSED: [(&str, u32); 7] = [
     ("cabac_i_qp1", NEED_CABAC),
     ("craft_b_direct", NEED_B),
     ("i8_48x32_modes", NEED_8X8),
     // Its first P slice, behind a CAVLC I slice it decodes.
     ("b_cavlc_64x48", NEED_WP),
     ("craft_scl", NEED_CABAC | NEED_8X8 | NEED_SCALING),
+    // pic_order_cnt_type 1: Baseline syntax otherwise, so these two were
+    // in the build's corpus until 10 December 2026.
+    ("craft_mmco_poc1", NEED_POC1),
+    ("craft_poc1_reorder", NEED_POC1),
 ];
 
 /// The Constrained Baseline build refuses a slice that needs a tool it
 /// left out — CABAC, a B slice, the 8x8 transform, explicit weighted
-/// prediction, scaling matrices — with `ERROR` 7 naming the tools and
+/// prediction, scaling matrices, pic_order_cnt_type 1 — with `ERROR` 7
+/// naming the tools and
 /// `status[5]`, and decodes nothing after it; the pictures it did show
 /// before are ffmpeg's.
 ///
@@ -2074,6 +2102,7 @@ fn baseline_build_refuses_what_it_left_out() {
 /// | `EN_8X8` 0 | `i8_48x32_modes`: 8x8 | `craft_b_direct` (CAVLC B slices) |
 /// | `EN_WP` 0 | `weightp_64x48`: weights, at its first P slice | `high8_cabac_64x48` (CABAC, 8x8) |
 /// | `EN_SCALING` 0 | `craft_scl`: scaling | `high8_cabac_64x48` |
+/// | `EN_POC1` 0 | `craft_poc1_reorder`: pic_order_cnt_type 1 | `craft_b_temporal` (CAVLC B, temporal direct, type 0) |
 ///
 /// Would catch: one tool's parameter removing another's logic, or the
 /// parser naming the wrong tool. Would not catch a pair of tools that
@@ -2081,12 +2110,18 @@ fn baseline_build_refuses_what_it_left_out() {
 /// has its own two tests.
 #[test]
 fn one_tool_builds_refuse_only_what_they_lack() {
-    let cases: [(&str, &str, u32, &str); 5] = [
+    let cases: [(&str, &str, u32, &str); 6] = [
         ("EN_CABAC", "cabac_i_qp1", NEED_CABAC, "i8_48x32_modes"),
         ("EN_B", "craft_b_direct", NEED_B, "weightp_64x48"),
         ("EN_8X8", "i8_48x32_modes", NEED_8X8, "craft_b_direct"),
         ("EN_WP", "weightp_64x48", NEED_WP, "high8_cabac_64x48"),
         ("EN_SCALING", "craft_scl", NEED_SCALING, "high8_cabac_64x48"),
+        (
+            "EN_POC1",
+            "craft_poc1_reorder",
+            NEED_POC1,
+            "craft_b_temporal",
+        ),
     ];
     let results = jobs::map(&cases, |(param, refused, need, decoded)| {
         let design = design(&[], &[(*param, "0")]);
@@ -2145,6 +2180,212 @@ fn fault_baseline_build_takes_a_b_slice_for_another() {
         NEED_B,
         ("h264_parse.v", "(EN_B == 0) && (stype_q == 3'd1),", "1'b0,"),
     );
+}
+
+/// The parser's check for pic_order_cnt_type 1 taken out: a build whose
+/// `h264_dpb` has no type-1 order count works the stream's out as type
+/// 2's, and shows its pictures in decoding order.
+#[test]
+fn fault_baseline_build_takes_poc_type_1_for_type_2() {
+    refusal_fault(
+        "no check for pic_order_cnt_type 1",
+        "craft_poc1_reorder",
+        NEED_POC1,
+        (
+            "h264_parse.v",
+            "(EN_POC1 == 0) && (sps_rd_q[SPSW-32 -: 2] == 2'd1),",
+            "1'b0,",
+        ),
+    );
+}
+
+/// `stream` with every picture parameter set and every slice naming
+/// pic_parameter_set_id `id` instead of 0: the PPS's first ue(v) (7.3.2.2)
+/// and a slice header's third (7.3.3, after first_mb_in_slice and
+/// slice_type), rewritten bit by bit with the rest of the RBSP shifted
+/// behind them, its stop bit put back and the emulation prevention
+/// bytes of 7.4.1 made again. CAVLC slices only: their data has no
+/// alignment for the shift to break.
+fn with_pps_id(stream: &[u8], id: u32) -> Vec<u8> {
+    fn rbsp(p: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(p.len());
+        let mut zeros = 0;
+        for &b in p {
+            if zeros >= 2 && b == 3 {
+                zeros = 0;
+                continue;
+            }
+            out.push(b);
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+        }
+        out
+    }
+    fn ebsp(r: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(r.len() + 8);
+        let mut zeros = 0;
+        for &b in r {
+            if zeros >= 2 && b <= 3 {
+                out.push(3);
+                zeros = 0;
+            }
+            out.push(b);
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+        }
+        out
+    }
+    let bit = |d: &[u8], i: usize| (d[i / 8] >> (7 - i % 8)) & 1;
+    let read_ue = |d: &[u8], at: &mut usize| {
+        let mut z = 0;
+        while bit(d, *at) == 0 {
+            z += 1;
+            *at += 1;
+        }
+        *at += 1;
+        let mut v = 0u32;
+        for _ in 0..z {
+            v = (v << 1) | u32::from(bit(d, *at));
+            *at += 1;
+        }
+        (1u32 << z) - 1 + v
+    };
+    let ue_bits = |v: u32, out: &mut Vec<u8>| {
+        let n = 32 - (v + 1).leading_zeros();
+        out.extend(std::iter::repeat_n(0, n as usize - 1));
+        for k in (0..n).rev() {
+            out.push(u8::try_from(((v + 1) >> k) & 1).expect("a bit"));
+        }
+    };
+    // The NAL units, each with its start code's position.
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= stream.len() {
+        if stream[i] == 0 && stream[i + 1] == 0 && stream[i + 2] == 1 {
+            starts.push(i + 3);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    // Everything between the NAL units — start codes, a four-byte one's
+    // leading zero, trailing zeros — is copied as it is.
+    let mut out = Vec::with_capacity(stream.len() + 64);
+    let mut copied = 0;
+    for (k, &s) in starts.iter().enumerate() {
+        let mut e = starts.get(k + 1).map_or(stream.len(), |&n| n - 3);
+        while e > s && stream[e - 1] == 0 {
+            e -= 1;
+        }
+        out.extend_from_slice(&stream[copied..s]);
+        copied = e;
+        let nal = &stream[s..e];
+        let t = nal[0] & 31;
+        if t != 1 && t != 5 && t != 8 {
+            out.extend_from_slice(nal);
+            continue;
+        }
+        let r = rbsp(&nal[1..]);
+        // The last set bit is the stop bit.
+        let last = (0..r.len() * 8)
+            .rev()
+            .find(|&b| bit(&r, b) == 1)
+            .expect("a stop bit");
+        let mut at = 0;
+        let mut bits = Vec::new();
+        let skip = if t == 8 { 0 } else { 2 };
+        for _ in 0..skip {
+            let v = read_ue(&r, &mut at);
+            ue_bits(v, &mut bits);
+        }
+        let old = read_ue(&r, &mut at);
+        assert_eq!(old, 0, "the corpus's streams use pic_parameter_set_id 0");
+        ue_bits(id, &mut bits);
+        bits.extend((at..last).map(|b| bit(&r, b)));
+        bits.push(1);
+        while bits.len() % 8 != 0 {
+            bits.push(0);
+        }
+        let packed: Vec<u8> = bits
+            .chunks(8)
+            .map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | b))
+            .collect();
+        out.push(nal[0]);
+        out.extend(ebsp(&packed));
+    }
+    out.extend_from_slice(&stream[copied..]);
+    out
+}
+
+/// `PPS_IDS`: a build that keeps one picture parameter set id refuses a
+/// slice that names id 1, with `ERROR` 7's detail bit 6 and
+/// `status[5]`, and decodes nothing; one that keeps two decodes the same
+/// stream, every frame against ffmpeg's decode of the stream before its
+/// ids were rewritten (the ids change nothing else). `p_32x32_dump`, I
+/// and P pictures, with its ids rewritten by `with_pps_id`; and with ids
+/// rewritten to 0, which is the stream itself, the rewriting checked to
+/// give back the corpus's bytes.
+///
+/// Would catch: a PPS above the build's ids stored over another id (it
+/// would decode as id 0 instead of being refused), a refusal with the
+/// wrong code or no status bit, and the store sized by one id too few
+/// for the ids it is given. Would not catch a PPS sent with two ids in
+/// one stream, which no stream here has.
+#[test]
+fn builds_refuse_a_pps_id_they_do_not_keep() {
+    let name = "p_32x32_dump";
+    let orig = stream_bytes(name);
+    let same = with_pps_id(&orig, 0);
+    assert!(
+        same == orig,
+        "rewriting the ids to 0 does not give back the stream"
+    );
+    let moved = with_pps_id(&orig, 1);
+    let want = reference(name);
+    let one = design(&[], &BASELINE_BUILD);
+    match check_refused_bytes(&one, name, &moved, &want, NEED_PPS_ID) {
+        Ok(d) => println!(
+            "PPS_IDS 1: id 1 refused, ERROR {:06x}, status {:#04x}",
+            d.errors[0], d.status
+        ),
+        Err(e) => panic!("{e}"),
+    }
+    let mut params = BASELINE_BUILD.to_vec();
+    params.retain(|(k, _)| *k != "PPS_IDS");
+    params.push(("PPS_IDS", "2"));
+    let two = design(&[], &params);
+    match check_bytes(&two, name, &moved, &want, STEADY) {
+        Ok(d) => {
+            report(name, &d);
+            assert_eq!(d.status, 0, "PPS_IDS 2: status {:#04x}", d.status);
+            assert!(
+                d.errors.is_empty(),
+                "PPS_IDS 2: ERROR tokens {:x?}",
+                d.errors
+            );
+        }
+        Err(e) => panic!("PPS_IDS 2: {e}"),
+    }
+}
+
+/// The parser's check of a slice's PPS id against `PPS_IDS` taken out:
+/// the PPS with id 1 was dropped as it arrived, so the slice finds no
+/// PPS and is reported as naming one never received (`ERROR` 3), not
+/// refused.
+#[test]
+fn fault_pps_id_not_checked() {
+    let name = "p_32x32_dump";
+    let moved = with_pps_id(&stream_bytes(name), 1);
+    let design = design(
+        &[(
+            "h264_parse.v",
+            "else if (uev > PPS_IDS - 1) begin",
+            "else if (1'b0) begin",
+        )],
+        &BASELINE_BUILD,
+    );
+    match check_refused_bytes(&design, name, &moved, &reference(name), NEED_PPS_ID) {
+        Ok(_) => panic!("the refusal check passes with the PPS id not checked"),
+        Err(e) => println!("with the PPS id not checked: {e}"),
+    }
 }
 
 /// `h264_dpb` not raising `status[5]`: the slice is still refused, and

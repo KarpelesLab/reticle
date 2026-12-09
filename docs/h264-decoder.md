@@ -338,7 +338,7 @@ Left to later stages:
 | 4 | unsupported slice: SP or SI; a scaling matrix in an SPS whose seq_parameter_set_id is above 3 or a PPS whose pic_parameter_set_id is above 7, which is as far as lists are kept; or a slice that names another PPS than its picture's first slice did when either has a matrix (the matrices are sent once a picture). *Until 2 December 2026: "B, SP or SI, or scaling matrices", every one; until 4 December "a B slice with CABAC (a CAVLC one is tokenised since 3 December 2026), SP or SI"* |
 | 5 | invalid syntax in slice data: no coeff_token matches, mb_type out of range, TotalCoeff + total_zeros too large, a run longer than the zeros left, a level out of range, a macroblock past the end of the picture; with CABAC, a ref_idx, mb_qp_delta, mvd or level whose binarisation runs past what the element can hold |
 | 6 | the slice NAL ended inside a macroblock; with CABAC, the arithmetic decoder needed a bit the NAL unit does not have |
-| 7 | the slice needs a tool this build of the parser left out (its `EN_*` parameters, `ip/video/h264_dec/README.md`, "Builds without some tools"): `detail` bit 0 CABAC, 1 a B slice, 2 transform_8x8_mode_flag, 3 explicit weighted prediction (weighted_pred_flag in a P slice, weighted_bipred_idc 1 in a B one), 4 a scaling matrix in either active parameter set. **After it the parser drops every NAL unit until reset**, so nothing more is decoded from that stream. Never sent by the default build, which leaves nothing out (10 December 2026) |
+| 7 | the slice needs a tool this build of the parser left out (its `EN_*` parameters, `ip/video/h264_dec/README.md`, "Builds without some tools"): `detail` bit 0 CABAC, 1 a B slice, 2 transform_8x8_mode_flag, 3 explicit weighted prediction (weighted_pred_flag in a P slice, weighted_bipred_idc 1 in a B one), 4 a scaling matrix in either active parameter set, 5 pic_order_cnt_type 1 in the active SPS; or bit 6 alone, the slice names a pic_parameter_set_id at or above the build's `PPS_IDS` (a PPS with such an id is dropped as it arrives, silently, as an unused one would be). **After it the parser drops every NAL unit until reset**, so nothing more is decoded from that stream. Never sent by the default build, which leaves nothing out (10 December 2026; bits 5 and 6 later the same day) |
 
 `detail` is the macroblock address for codes 5 and 6, the tools for code
 7, and zero otherwise.
@@ -577,7 +577,7 @@ token back, which is all the flow control a picture needs; and it sees
 | `rel_valid`, `rel_frame[3:0]` | the display gives a slot back |
 | `reorder_max[4:0]` | what the VUI's max_num_reorder_frames would say, which the parser does not read; 16 or more is "not known" |
 | `flush` | the stream has ended: output what waits |
-| `status[7:0]` | sticky: `[0]` an `ERROR` token passed, `[1]` a gap in frame_num, `[2]` an `RPLM` named a picture that is not a reference, `[3]` no slot can ever be freed, `[4]` more than 32 MMCOs, `[5]` an `ERROR` 7 passed: the stream needs a tool the build left out (since 10 December 2026; unused before, and until pic_order_cnt_type 1 was built it was that), `[6]` a picture was output early to free a slot, `[7]` a B slice passed whose direct prediction is not built: direct_8x8_inference_flag 0; or `col_miss` (until 3 December 2026 any B slice; until 2 December 2026 also a P slice with weighted_pred_flag; until 4 December 2026 also direct_spatial_mv_pred_flag 0) |
+| `status[7:0]` | sticky: `[0]` an `ERROR` token passed, `[1]` a gap in frame_num, `[2]` an `RPLM` named a picture that is not a reference, `[3]` no slot can ever be freed, `[4]` more than 32 MMCOs, `[5]` an `ERROR` 7 passed: the stream needs a tool the build left out, or names a PPS id beyond its `PPS_IDS` (since 10 December 2026; unused before, and until pic_order_cnt_type 1 was built it was that), `[6]` a picture was output early to free a slot, `[7]` a B slice passed whose direct prediction is not built: direct_8x8_inference_flag 0; or `col_miss` (until 3 December 2026 any B slice; until 2 December 2026 also a P slice with weighted_pred_flag; until 4 December 2026 also direct_spatial_mv_pred_flag 0) |
 
 ### What it does at each token
 
@@ -688,12 +688,15 @@ given to both of its users so that what one writes the other reads (40 and
 `EOS_WAIT`, the quiet cycles after the byte marked `in_last` before what
 still waits is output.
 
-And five tools a build may leave out, each 1 by default: `EN_CABAC`,
-`EN_B`, `EN_8X8`, `EN_WP` and `EN_SCALING` (10 December 2026). Each is
+And six tools a build may leave out, each 1 by default: `EN_CABAC`,
+`EN_B`, `EN_8X8`, `EN_WP` and `EN_SCALING` (10 December 2026), and
+`EN_POC1`, pic_order_cnt_type 1 (later the same day). Each is
 handed to every stage that has logic of that tool, and at 0 that logic
 is not built; a slice that needs it is refused by the parser with
-`ERROR` 7 and `status[5]`, and nothing after it is decoded. All five at
-0 is the Constrained Baseline build. A stage built without a tool takes
+`ERROR` 7 and `status[5]`, and nothing after it is decoded. `PPS_IDS`,
+256 by default, is how many picture parameter set ids the parser keeps
+(a power of two); a slice naming a larger one is refused the same way.
+All six at 0 and `PPS_IDS` 1 is the Constrained Baseline build. A stage built without a tool takes
 its tokens and ignores them, so it depends on the parser in front of it
 being built the same way, as `h264_dec` builds them.
 `ip/video/h264_dec/README.md`, "Builds without some tools", has what

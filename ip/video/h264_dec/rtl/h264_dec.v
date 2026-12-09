@@ -61,14 +61,18 @@ module h264_dec #(
     // The tools a build may leave out, each 1 (in) by default. A tool at
     // 0 is not built in any stage, and a slice that needs it is refused:
     // h264_parse sends `ERROR` 7 with the tools in its detail, and
-    // `status[5]` rises (with `status[0]`, as for any `ERROR`). All five
-    // at 0 is the Constrained Baseline build. README.md, "Builds
-    // without some tools".
+    // `status[5]` rises (with `status[0]`, as for any `ERROR`). All six
+    // at 0, with PPS_IDS 1, is the Constrained Baseline build. README.md,
+    // "Builds without some tools".
     parameter integer EN_CABAC   = 1,   // CABAC (entropy_coding_mode_flag 1)
     parameter integer EN_B       = 1,   // B slices, direct prediction, implicit weights
     parameter integer EN_8X8     = 1,   // the 8x8 transform and Intra_8x8
     parameter integer EN_WP      = 1,   // explicit weighted prediction
-    parameter integer EN_SCALING = 1    // scaling matrices
+    parameter integer EN_SCALING = 1,   // scaling matrices
+    parameter integer EN_POC1    = 1,   // pic_order_cnt_type 1
+    // Picture parameter set ids kept, a power of two from 1 to 256; a
+    // slice naming a larger one is refused as for a tool left out.
+    parameter integer PPS_IDS    = 256
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -119,7 +123,8 @@ module h264_dec #(
     wire        p_valid, p_ready, s_valid, s_ready, m_valid, m_ready, d_valid, d_ready;
 
     h264_parse #(.MAX_W_MBS(MAX_W_MBS), .EN_CABAC(EN_CABAC), .EN_B(EN_B), .EN_8X8(EN_8X8),
-                 .EN_WP(EN_WP), .EN_SCALING(EN_SCALING)) parse (
+                 .EN_WP(EN_WP), .EN_SCALING(EN_SCALING), .EN_POC1(EN_POC1),
+                 .PPS_IDS(PPS_IDS)) parse (
         .clk(clk), .rst_n(rst_n),
         .in_byte(in_byte), .in_valid(in_valid), .in_last(in_last), .in_ready(in_ready),
         .tok(p_tok), .tok_valid(p_valid), .tok_ready(p_ready)
@@ -199,7 +204,7 @@ module h264_dec #(
     wire [12:0] iw_data;
     wire        r_ready, i_ready;
 
-    h264_dpb #(.NSLOT(NSLOT), .EN_B(EN_B)) dpb (
+    h264_dpb #(.NSLOT(NSLOT), .EN_B(EN_B), .EN_POC1(EN_POC1)) dpb (
         .clk(clk), .rst_n(rst_n),
         .in_tok(m_tok), .in_valid(m_valid), .in_ready(m_ready),
         .out_tok(d_tok), .out_tok_pic(d_tok_pic), .out_valid(d_valid), .out_ready(d_ready),
