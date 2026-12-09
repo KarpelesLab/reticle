@@ -346,54 +346,23 @@ pub const RAM_PORTS: RamPorts = RamPorts {
     pc: "dbg_pc",
 };
 
-/// The collisions the core is known to make on a value it does not use:
-/// each a name and the nets (below the top level) that must all have
-/// the given values in that clock, as narrowly as the core's nets allow.
-/// A collision that matches none of these fails the test. An entry whose
-/// net is renamed or gone matches nothing, so its collisions fail too and
-/// say so; one the core stops making is simply never matched, and should
-/// go (`the_register_ram_is_never_read_where_it_is_written` prints the
-/// count of each).
+/// Collisions the core is allowed to make, on a value it does not use:
+/// each a name and the nets (below the top level) that must all have the
+/// given values in that clock. A collision that matches none of these
+/// fails the test; an entry whose net is renamed or gone matches nothing.
 ///
-/// Every one is a read whose value the clock after does not look at,
-/// which the checker's `poison` confirms on each run: it replaces what
-/// the port read with its complement and the trace still has to match.
-pub const RAM_ALLOWED: [(&str, &[(&str, u64)]); 4] = [
-    // An SLT's (SLTI's, SLTU's, SLTIU's) one-bit result is known only
-    // after the last chunk, so bit 0 is written in the clock after the
-    // pass (the README: "bit 0 is written in the clock after, when the
-    // write port is idle"). That clock is the next FETCH, whose read
-    // ports still present the SLT's rs1 and rs2 at chunk 0: with rd = rs1
-    // or rd = rs2 (for SLTI, the rs2 field is immediate bits) that is the
-    // row being written. FETCH uses neither port.
-    (
-        "an SLT's deferred bit 0, in the FETCH after it",
-        &[("slt_pend", 1), ("st_fetch", 1)],
-    ),
-    // The same, when an interrupt is taken at the end of that SLT: the
-    // clock is TRAP1's prime instead. An interrupt's TRAP1 writes mtval
-    // with zero and uses neither port either. (The case the core's author
-    // named.)
-    (
-        "an SLT's deferred bit 0, in an interrupt's first TRAP1 clock",
-        &[("slt_pend", 1), ("st_trap1", 1)],
-    ),
-    // A shift whose source chunk index runs past the end of the register
-    // reads a wrapped address, which for a register shifted into itself
-    // can be the chunk being written; `sh_oor` marks the read, and the
-    // clock after replaces its value with the fill (`oor_q`).
-    (
-        "a shift reading past the end of its source, whose value it replaces with the fill",
-        &[("shift_pass", 1), ("sh_oor", 1)],
-    ),
-    // LOAD writes a load's (or a CSR's old) value into rd from the data
-    // register, while the read ports present whatever rs1, rs2 and the
-    // step index give; nothing in LOAD reads either port.
-    (
-        "a LOAD pass, which uses neither read port",
-        &[("st_load", 1)],
-    ),
-];
+/// Empty: the core reads no address in a clock that writes it (its
+/// README, "For a bench: the RAM's ports"). Until 2026-12-10 it made
+/// three such reads, each on data it threw away, and this list had four
+/// entries for them, each confirmed unused by the checker's `poison`: an
+/// SLT's bit 0, written in the clock after its pass, against that
+/// clock's idle reads of rs1 and rs2 (in the next FETCH, or in an
+/// interrupt's first TRAP1 clock — the case the core's author had named);
+/// a shift into its own source reading a wrapped, out-of-range chunk
+/// (`CHUNK` 2 and 8); and a LOAD pass, which reads neither port, at
+/// `CHUNK = 8`. The core now sends every unwanted read to row 63, which
+/// nothing writes.
+pub const RAM_ALLOWED: [(&str, &[(&str, u64)]); 0] = [];
 
 /// See [`RAM_PORTS`].
 pub struct RamPorts {
