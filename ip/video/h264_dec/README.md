@@ -476,7 +476,7 @@ it never uses decodes: the check is of what a slice activates.
 | claim | test | |
 |---|---|---|
 | the default build behaves as before | every existing test of the five stages and of `h264_dec` (44, and 12 of `h264_recon`), run on 10 December 2026 on the parameters' commit; after the cleanup below the fast stage tests, `h264_dec`'s end-to-end, CABAC and 8x8, weights, scaling, B-slice and full-height tests, and `tests/ip_h264_accel.rs`. Mapped at the defaults the parameters alone made `h264_dec` 3 lookup tables larger (the `status[5]` decode); with the cleanup it is 667 smaller | **checked** |
-| the Constrained Baseline build decodes what it should, every frame against ffmpeg's | `baseline_build_decodes_streams_end_to_end` (5 streams, in the gate); `baseline_build_decodes_every_baseline_stream` (ignored: every stream of the corpus that needs none of the five tools, 32, including 80 macroblock rows and 45 columns in the portrait layout), run on 10 December 2026 on the parameters' commit and again with the cleanup below: **32 streams, 192 frames, every one ffmpeg's, `status` 0**, and the cycles a macroblock of `tall_32x1280` and `wide_720x32` the full build's, 629 and 638 | **checked** |
+| the Constrained Baseline build decodes what it should, every frame against ffmpeg's | `baseline_build_decodes_streams_end_to_end` (5 streams, in the gate); `baseline_build_decodes_every_baseline_stream` (ignored: every stream of the corpus that needs none of the five tools, 32, including 80 macroblock rows and 45 columns in the portrait layout), run on 10 December 2026 on the parameters' commit and again with the cleanup below: **32 streams, 192 frames, every one ffmpeg's, `status` 0**, and the cycles a macroblock of `tall_32x1280` and `wide_720x32` the full build's, 629 and 638. Run again on 10 December 2026 after the second round (`EN_POC1` 0, `PPS_IDS` 1, the type-1 streams moved to the refused ones): **30 streams, 166 frames, every one ffmpeg's, `status` 0**, 558 and 557 cycles a macroblock against 925; and `dec_decodes_every_baseline_stream`, the full build on the whole Baseline corpus, passes | **checked** |
 | it refuses each tool with the right bit, decodes nothing after, and what it showed before is ffmpeg's | `baseline_build_refuses_what_it_left_out`: `cabac_i_qp1`, `craft_b_direct`, `i8_48x32_modes`, `b_cavlc_64x48` (at its first P slice, which has weights) and `craft_scl` (CABAC, 8x8 and scaling at once) | **checked** |
 | one tool left out alone refuses that tool only, and the build still decodes the others | `one_tool_builds_refuse_only_what_they_lack`: five builds, a refused and a decoded stream each | **checked** |
 | the refusal tests fail on a build that decodes instead of refusing | `fault_baseline_build_parses_cabac_as_cavlc`, `fault_baseline_build_takes_a_b_slice_for_another` (the parser's check for that tool taken out), `fault_refusal_without_its_status_bit` | **checked** |
@@ -643,8 +643,9 @@ The deblocker sets `h264_recon`'s rate and now takes 478 inside a
 picture and 606 at the end of a macroblock row, where two macroblocks
 leave (575 before, for every macroblock): fewer cycles, not more.
 The stage nearest under it is the residual's 450 (worst 8x8 macroblock),
-then the prediction stage's 384. Through the whole decoder, see *What
-is checked*'s Baseline row for the full-dimension streams' figures.
+then the prediction stage's 384. Through the whole decoder the two
+full-dimension streams take 558 and 557 cycles a macroblock where they
+took 629 and 638 (memory answering in 12 cycles, never refusing).
 
 Tried and not kept this round: the plane prediction's per-sample sums
 and the residual's additions in `h264_intra` written as separate wires
