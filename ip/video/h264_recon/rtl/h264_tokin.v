@@ -144,7 +144,6 @@ module h264_tokin #(
     output reg  [6:0]   d_mb_x,
     output reg  [1:0]   d_i16_mode,
     output reg  [1:0]   d_c_mode,
-    output reg  [63:0]  d_i4_modes,       // Intra8x8PredMode[b] at [16b +: 4] with d_t8x8
     output reg  [3:0]   d_avail,          // {D, C, B, A}
     // For h264_deblock.
     output reg  [6:0]   d_mb_y,
@@ -160,7 +159,13 @@ module h264_tokin #(
     // h264_deblock's memory of them at {macroblock a_cnt % 8, segment}.
     output reg          bs_we,
     output reg  [7:0]   bs_wa,
-    output reg  [2:0]   bs_wd
+    output reg  [2:0]   bs_wd,
+    // Intra4x4PredMode (Intra8x8PredMode of block b at 4b), one an
+    // `I4_MODE` token, into h264_intra's memory of them at {macroblock
+    // a_cnt % 8, block}.
+    output reg          md_we,
+    output reg  [6:0]   md_wa,
+    output reg  [3:0]   md_wd
 );
     // -----------------------------------------------------------------
     // Tags
@@ -220,7 +225,6 @@ module h264_tokin #(
     reg [6:0]  mb_x, mb_y;
     reg [2:0]  kind;
     reg [1:0]  i16_mode, c_mode;
-    reg [63:0] i4_modes;
     reg [5:0]  qp;
     reg        t8x8;
     reg [15:0] nz;                  // luma4x4BlkIdx with TotalCoeff > 0
@@ -672,7 +676,7 @@ module h264_tokin #(
             w_mbs <= 7'd1; h_mbs <= 7'd1; first_mb <= 13'd0; cip <= 1'b0; idc <= 2'd0;
             off_a <= 5'sd0; off_b <= 5'sd0; cqp_off <= 5'sd0; cqp_off2 <= 5'sd0; frame <= 4'd0;
             mb_x <= 7'd0; mb_y <= 7'd0; kind <= K_I4; i16_mode <= 2'd0; c_mode <= 2'd0;
-            i4_modes <= 64'd0; qp <= 6'd0; t8x8 <= 1'b0; nz <= 16'd0;
+            md_we <= 1'b0; md_wa <= 7'd0; md_wd <= 4'd0; qp <= 6'd0; t8x8 <= 1'b0; nz <= 16'd0;
             blk_open <= 1'b0; blk <= 5'd0; blk_zz <= 1'b0; mask <= {MSKW{1'b0}};
             blk8_r <= 1'b0; blk_c7_r <= 1'b0; m8_b <= 2'd0; m8_n <= 2'd0; m8_end <= 1'b0;
             pcm_n <= 9'd0; pcm_k <= 2'd0; pcm_data <= 24'd0;
@@ -686,7 +690,7 @@ module h264_tokin #(
             scl_clr <= 1'b0; scl_we <= 1'b0; scl_wa <= 8'd0; scl_wd <= 8'd0;
             d_we <= 1'b0; d_idx <= 3'd0; d_kind <= 3'd0; d_qp_y <= 6'd0; d_qp_cb <= 6'd0;
             d_qp_cr <= 6'd0; d_mb_x <= 7'd0; d_i16_mode <= 2'd0; d_c_mode <= 2'd0;
-            d_i4_modes <= 64'd0; d_avail <= 4'd0; d_mb_y <= 7'd0; d_last_col <= 1'b0;
+            d_avail <= 4'd0; d_mb_y <= 7'd0; d_last_col <= 1'b0;
             d_last_row <= 1'b0; d_frame <= 4'd0; d_filt <= 3'd0; d_t8x8 <= 1'b0;
             d_qps <= 54'd0; d_off_a <= 5'd0; d_off_b <= 5'd0;
             has0 <= 16'd0; has1 <= 16'd0; mvx_h <= 14'd0;
@@ -700,6 +704,7 @@ module h264_tokin #(
             scl_clr <= 1'b0;
             scl_we  <= 1'b0;
             tmv_we <= 1'b0;
+            md_we  <= 1'b0;
 
             // The segment read last cycle, compared now.
             bq_v <= (st == S_BS) && !step[5];
@@ -756,10 +761,17 @@ module h264_tokin #(
                             endcase
                             i16_mode <= data[14:13];
                         end
-                        T_I4_MODE: i4_modes[4 * data[7:4] +: 4] <= data[3:0];
+                        // (Until 10 December 2026 the modes were kept here,
+                        // 64 flip-flops, and went into the descriptor.)
+                        T_I4_MODE: begin
+                            md_we <= 1'b1;
+                            md_wa <= {a_cnt, data[7:4]};
+                            md_wd <= data[3:0];
+                        end
                         T_I8_MODE: if (EN_8X8 != 0) begin
-                            for (i = 0; i < 4; i = i + 1)
-                                if (data[5:4] == i) i4_modes[16 * i +: 4] <= data[3:0];
+                            md_we <= 1'b1;
+                            md_wa <= {a_cnt, data[5:4], 2'b00};
+                            md_wd <= data[3:0];
                         end
                         // The horizontal half waits for the vertical one,
                         // which follows it (`h264_mvpred`).
@@ -931,7 +943,6 @@ module h264_tokin #(
                         d_mb_x     <= mb_x;
                         d_i16_mode <= i16_mode;
                         d_c_mode   <= c_mode;
-                        d_i4_modes <= i4_modes;
                         d_avail    <= avail_q;
                         d_mb_y     <= mb_y;
                         d_last_col <= (mb_x + 7'd1 == w_mbs);

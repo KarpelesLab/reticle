@@ -131,7 +131,14 @@ module h264_intra #(
     input  wire [2:0]  kind,              // 0 I4x4, 1 I16x16, 2 inter, 3 I_PCM
     input  wire [1:0]  i16_mode,          // Intra16x16PredMode
     input  wire [1:0]  c_mode,            // intra_chroma_pred_mode
-    input  wire [63:0] i4_modes,          // Intra4x4PredMode[b] at [4b +: 4]
+    // Intra4x4PredMode[b] (Intra8x8PredMode of block b at 4b) is in a
+    // memory of its own here, written through `md_*` at {macroblock % 8,
+    // b} and read at `slot`, the macroblock's. (Until 10 December 2026
+    // the sixteen came as a 64-bit input, [4b +: 4].)
+    input  wire [2:0]  slot,
+    input  wire        md_we,
+    input  wire [6:0]  md_wa,
+    input  wire [3:0]  md_wd,
     input  wire        t8,                // I_NxN is Intra_8x8: Intra8x8PredMode[b] at [16b +: 4]
     input  wire        avail_a,
     input  wire        avail_b,
@@ -457,13 +464,12 @@ module h264_intra #(
 
     // The mode of the block, and the three lanes each sample of the
     // word being fetched takes: the table answers a cycle later.
-    reg [3:0] n_mode;
-    wire [3:0] mode_k = t8 ? {k8, 2'b00} : s0_k;
-    always @* begin
-        n_mode = 4'd0;
-        for (ij = 0; ij < 16; ij = ij + 1)
-            if (mode_k == ij) n_mode = i4_modes[4 * ij +: 4];
+    reg  [3:0] mdm [0:127];
+    always @(posedge clk) begin
+        if (md_we) mdm[md_wa] <= md_wd;
     end
+    wire [3:0] mode_k = t8 ? {k8, 2'b00} : s0_k;
+    wire [3:0] n_mode = mdm[{slot, mode_k}];
 
     wire [31:0] sel_q;
     h264_intra_sel_rom sel_rom (

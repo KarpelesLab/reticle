@@ -104,7 +104,9 @@ module h264_recon #(
     wire [5:0]  d_qp_y, d_qp_cb, d_qp_cr;
     wire [6:0]  d_mb_x, d_mb_y;
     wire [1:0]  d_i16_mode, d_c_mode;
-    wire [63:0] d_i4_modes;
+    wire        md_we;
+    wire [6:0]  md_wa;
+    wire [3:0]  md_wd;
     wire [3:0]  d_avail, d_frame;
     wire        d_last_col, d_last_row, d_t8x8;
     wire [2:0]  d_filt;
@@ -127,22 +129,23 @@ module h264_recon #(
         .d_we(d_we), .d_idx(d_idx),
         .d_kind(d_kind), .d_qp_y(d_qp_y), .d_qp_cb(d_qp_cb), .d_qp_cr(d_qp_cr),
         .d_mb_x(d_mb_x), .d_i16_mode(d_i16_mode), .d_c_mode(d_c_mode),
-        .d_i4_modes(d_i4_modes), .d_avail(d_avail),
+        .d_avail(d_avail),
         .d_mb_y(d_mb_y), .d_last_col(d_last_col), .d_last_row(d_last_row),
         .d_frame(d_frame), .d_filt(d_filt), .d_t8x8(d_t8x8),
         .d_qps(d_qps), .d_off_a(d_off_a), .d_off_b(d_off_b),
-        .bs_we(bs_we), .bs_wa(bs_wa), .bs_wd(bs_wd)
+        .bs_we(bs_we), .bs_wa(bs_wa), .bs_wd(bs_wd),
+        .md_we(md_we), .md_wa(md_wa), .md_wd(md_wd)
     );
 
     // The descriptor ring, one copy a reader.
     reg [21:0]  ring1 [0:7];    // B1: 8x8 transform, kind, QPs
-    reg [82:0]  ring2 [0:7];    // B2: 8x8 transform, position, modes, availability
+    reg [18:0]  ring2 [0:7];    // B2: 8x8 transform, position, modes, availability (not the 4x4 modes: their own memory)
     reg [87:0]  ring3 [0:7];    // C: everything the filter wants but bS (its own memory)
 
     always @(posedge clk) begin
         if (d_we) begin
             ring1[d_idx] <= {d_t8x8, d_kind, d_qp_y, d_qp_cb, d_qp_cr};
-            ring2[d_idx] <= {d_t8x8, d_mb_x, d_kind, d_i16_mode, d_c_mode, d_i4_modes, d_avail};
+            ring2[d_idx] <= {d_t8x8, d_mb_x, d_kind, d_i16_mode, d_c_mode, d_avail};
             ring3[d_idx] <= {d_mb_x, d_mb_y, d_last_col, d_last_row, d_frame, d_filt, d_t8x8,
                              d_qps, d_off_a, d_off_b};
         end
@@ -158,7 +161,7 @@ module h264_recon #(
     // wait. Until 3 December 2026 the stages read the ring's lookup-table
     // memory directly, in front of everything they did with it.
     reg [21:0]  r1;
-    reg [82:0]  r2;
+    reg [18:0]  r2;
     reg [87:0]  r3;
     always @(posedge clk) begin
         r1 <= ring1[b1_cnt];
@@ -204,8 +207,9 @@ module h264_recon #(
     h264_intra #(.MAX_W_MBS(MAX_W_MBS)) intra (
         .clk(clk), .rst_n(rst_n),
         .go(b2_go), .busy(b2_busy), .done(b2_done),
-        .mb_x(r2[81:75]), .kind(r2[74:72]), .i16_mode(r2[71:70]), .c_mode(r2[69:68]),
-        .i4_modes(r2[67:4]), .t8(EN_8X8 != 0 && r2[82]),
+        .mb_x(r2[17:11]), .kind(r2[10:8]), .i16_mode(r2[7:6]), .c_mode(r2[5:4]),
+        .slot(b2_cnt), .md_we(md_we), .md_wa(md_wa), .md_wd(md_wd),
+        .t8(EN_8X8 != 0 && r2[18]),
         .avail_a(r2[0]), .avail_b(r2[1]), .avail_c(r2[2]), .avail_d(EN_8X8 != 0 && r2[3]),
         .half(b2_cnt[0]),
         .rr_addr(rr_addr), .rr_data(rr_data), .zf(b2_cnt[0] ? zf1 : zf0),

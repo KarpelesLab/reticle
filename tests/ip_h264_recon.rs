@@ -2252,7 +2252,10 @@ fn intra_pictures(with_i8: bool) {
             ("kind", 3),
             ("i16_mode", 2),
             ("c_mode", 2),
-            ("i4_modes", 64),
+            ("slot", 3),
+            ("md_we", 1),
+            ("md_wa", 7),
+            ("md_wd", 4),
             ("t8", 1),
             ("avail_a", 1),
             ("avail_b", 1),
@@ -2325,12 +2328,17 @@ fn intra_pictures(with_i8: bool) {
             b.set("kind", u64::from(mb.kind));
             b.set("i16_mode", u64::from(mb.i16_mode));
             b.set("c_mode", u64::from(mb.c_mode));
-            let modes = mb
-                .i4_modes
-                .iter()
-                .enumerate()
-                .fold(0u64, |acc, (k, &m)| acc | (u64::from(m) << (4 * k)));
-            b.set("i4_modes", modes);
+            // The modes into their memory, at this macroblock's place of
+            // eight, one a cycle as stage A writes them.
+            let slot = u64::try_from(addr % 8).expect("small");
+            b.set("slot", slot);
+            b.set("md_we", 1);
+            for (k, &m) in mb.i4_modes.iter().enumerate() {
+                b.set("md_wa", slot << 4 | u64::try_from(k).expect("small"));
+                b.set("md_wd", u64::from(m));
+                b.cycle();
+            }
+            b.set("md_we", 0);
             b.set("t8", u64::from(mb.t8));
             for (k, name) in ["avail_a", "avail_b", "avail_c", "avail_d"]
                 .iter()
