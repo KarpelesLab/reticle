@@ -23,17 +23,19 @@
 //      can shorten it without rebuilding the firmware
 //
 // THE CLOCK. The board's clock is CLK_HZ; the MCU and the payload run on
-// it divided by SYS_DIV, a power of two, from a counter bit: by 2, so
-// 30 MHz on a Cynthion. The design maps to 16 LUT levels between
-// registers on an ECP5, all of them the core's (rv32i_serial at CHUNK 4
-// with CSRs is 16 on its own), and docs/fpga-trellis.md found 19 levels
-// too many for 60 MHz on that part and 12 enough. 16 is between, and
-// Reticle's ECP5 delay model counts levels rather than nanoseconds, so
-// SYS_DIV = 1 is plausible and unmeasured: an experiment for a board,
-// where 2 is the margin for a first bring-up. (The multi-cycle `rv32i`
-// this example was first built around was 43 levels and needed 4.) The
-// UART divisor and the blink step follow from CLK_HZ / SYS_DIV unless
-// they are given.
+// it divided by SYS_DIV, a power of two, from a counter bit: by 2 by
+// default, so 30 MHz on a Cynthion. Reticle has no delay model for the
+// ECP5, only a level count: 13 LUT levels between registers, all of them
+// the core's, and docs/fpga-trellis.md measured 12 levels working at
+// 60 MHz on that part and 19 failing. So SYS_DIV = 1 there is a board
+// experiment, not a default (README.md, "The clock", says what it must
+// check). On a Basys 3 the flow does time the routed design, and the MCU
+// closes 100 MHz undivided with 1.73 ns to spare: board/basys3.rcf builds
+// it with SYS_DIV = 1. A divided clock is a flip-flop's output that no
+// create_clock names, so where the flow times anything it times only the
+// divider, never the MCU. (The multi-cycle `rv32i` this example was first
+// built around was 43 levels and needed 4.) The UART divisor and the
+// blink step follow from CLK_HZ / SYS_DIV unless they are given.
 //
 // THE SERIAL PIN ON A CYNTHION. Ball T14 is the FPGA's UART transmit pin
 // and is wired, with no resistor, to the debug microcontroller's JTAG

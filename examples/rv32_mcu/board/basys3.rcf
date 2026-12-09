@@ -1,12 +1,19 @@
 # Digilent Basys 3 (Xilinx XC7A35T-1CPG236C), for rv32_mcu_top built with
 #
 #   --param CLK_HZ=100000000 --param ACTIVE_LOW=0 --param WINDOW=0
+#   --param SYS_DIV=1 --timing-driven
 #
-# The board's oscillator is 100 MHz, which the top divides by SYS_DIV (2)
-# for the MCU, and it derives the UART divisor and the blink step from
-# that; the Basys 3's LEDs and buttons are active high; and its A18 is a
-# plain serial pin to the USB-UART bridge, with nothing else on the net,
-# so the drive window is not needed. The balls are the ones
+# The board's oscillator is 100 MHz, and the MCU runs on it undivided
+# (SYS_DIV=1): timing-driven, the routed estimate of its domain is
+# 8.27 ns of the 10 ns below at the part's speed grade 1 -- 121 MHz, 1.73
+# ns of slack -- on a path that is all the core's (README.md, "The clock";
+# tests/rv32i_serial_timing.rs holds it under 9 ns). Do not build it with
+# the top's default SYS_DIV=2 here: the MCU is then clocked from a
+# flip-flop's output that no create_clock names, and the 7-series analysis
+# times only the divider. The top derives the UART divisor and the blink
+# step from CLK_HZ / SYS_DIV; the Basys 3's LEDs and buttons are active
+# high; and its A18 is a plain serial pin to the USB-UART bridge, with
+# nothing else on the net, so the drive window is not needed. The balls are the ones
 # examples/soc/board/basys3.rcf transcribed from Digilent's
 # Basys-3-Master.xdc: W5 the 100 MHz clock, A18 the FPGA's transmit pin
 # (RsTx), U18 the centre button, U16 E19 U19 V19 W18 U15 LD0..LD5.

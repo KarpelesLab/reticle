@@ -53,22 +53,21 @@ reticle fpga --device ecp5-12f-CABGA256 --top rv32_mcu_top \
 ```
 
 which needs the Trellis database (`reticle fetch prjtrellis-db`) and
-reported:
+reported, on 2026-12-10:
 
 ```text
-note: wrote rv32_mcu.bit, 127794 byte(s) compressed, 31488 configuration bit(s) set,
-  9 pad(s), 812 lookup table(s), 55 carry cell(s), 379 flip-flop(s),
+note: wrote rv32_mcu.bit, 127714 byte(s) compressed, 31462 configuration bit(s) set,
+  9 pad(s), 796 lookup table(s), 55 carry cell(s), 413 flip-flop(s),
   0 distributed RAM(s) and 6 block RAM(s) configured, 6/56 bram (32 specified),
-  ..., 2/56 gb (16 specified), 9/197 io, 812/24288 lut (12144 specified)
-note: all 31488 set bit(s) decode back through the database into 9708 arc(s),
-  2255 field(s) and 927 word(s), with 0 unexplained, and the arcs they select
-  are exactly the 9708 the router chose
+  ..., 2/56 gb (16 specified), 9/197 io, 796/24288 lut (12144 specified)
+note: all 31462 set bit(s) decode back through the database into 9811 arc(s),
+  2346 field(s) and 911 word(s), with 0 unexplained, and the arcs they select
+  are exactly the 9811 the router chose
 ```
 
-The core is 578 of those LUT4 and 198 of the flip-flops; the MCU, the
-payload and the glue are the rest
+The mapped depth is 13 LUT levels, all of them the core's
 ([the MCU's README](../../ip/cpu/rv32i_serial_mcu/README.md) §5 has the
-split). The mapped depth is 16 LUT levels, all of them the core's.
+split between the core and the rest).
 
 `fw/firmware.hex` is found relative to the working directory, which is why
 the command runs from here; `MEM_FILE` changes it. `reticle build --synth
@@ -77,30 +76,79 @@ reticle.proj` resolves the project the other way, by name from
 
 For a Basys 3, the same files with `--device xc7a35t-cpg236
 --constraints board/basys3.rcf --param CLK_HZ=100000000 --param
-ACTIVE_LOW=0 --param WINDOW=0` (that file says why each). That needs
-Project X-Ray's database (`reticle fetch prjxray-db`) and reported 629
-LUT6 at depth 10, 22 CARRY4, 298 flip-flops and 4 SRL16E, one RAMB36E1
-(the firmware RAM, initialised) and two RAMB18E1 (the core's register
-store), with all 48074 set bits decoding and 0 unexplained. It warns that
-1 clock pin is reached through general interconnect: the divider's own
-flip-flop, on the undivided clock, which nothing else uses.
+ACTIVE_LOW=0 --param WINDOW=0 --param SYS_DIV=1 --timing-driven` (that
+file says why each). That needs Project X-Ray's database (`reticle fetch
+prjxray-db`) and reported, on 2026-12-10, 605 LUT6 at depth 7, 22 CARRY4,
+332 flip-flops and 4 SRL16E, one RAMB36E1 (the firmware RAM, initialised)
+and two RAMB18E1 (the core's register store), with all 44778 set bits
+decoding and 0 unexplained, and
+
+```text
+note: routed timing estimate: sys 8.27 ns of 10 ns
+```
 
 ## The clock
 
-The MCU and the payload run on the board clock divided by `SYS_DIV`,
-two by default: 30 MHz on a Cynthion. The design maps to 16 LUT levels
-between registers on an ECP5, which is `rv32i_serial`'s own depth at
-`CHUNK = 4` with CSRs, and
-[`docs/fpga-trellis.md`](../../docs/fpga-trellis.md) found 19 too many for
-60 MHz on this part and 12 enough. 16 is between the two, and Reticle's
-ECP5 delay model counts levels rather than nanoseconds, so whether
-`SYS_DIV = 1` (60 MHz) works is a question for the board: it is plausible
-and unmeasured. It builds — `--param SYS_DIV=1` gives a bitstream of 813
-LUT4 and one global clock whose 31812 set bits all decode — and is the
-second thing to load after this one has printed its banner. The UART
+**Basys 3: 100 MHz, undivided, timed.** The MCU runs on the board's
+100 MHz (`SYS_DIV = 1`). Reticle's 7-series flow times a routed design
+with delays fitted to Vivado 2026.1's timer at the part's speed grade
+(1 for the Basys 3's XC7A35T; `docs/fpga-vivado-parity.md` has the fit
+and how close it comes), and the MCU's domain comes out at **8.27 ns of
+10 ns: 121 MHz, 1.73 ns (17 %) of slack**. That is an estimate against
+Vivado's timer, not a measurement on a part; the fitted model's
+endpoints were within 3 % of Vivado's at the median, which the margin
+covers several times over. The latest path is all the core's: `state`,
+the operand selection (the immediate's chunk multiplexer), the ALU's
+`CARRY4`, the branch condition and `late_trap`, back into `state`'s
+enable. `tests/rv32i_serial_timing.rs` holds the estimate under 9 ns.
+
+Do not build the Basys 3 with the top's default `SYS_DIV = 2`. The
+divided clock is a flip-flop's output, which no `create_clock` names, so
+the 7-series analysis times only the divider — "1.13 ns of 10 ns" — and
+the processor not at all. That was this example's Basys 3 build until
+2026-12-10: it built, decoded, and was untimed.
+
+**Cynthion: 30 MHz, divided, not timed by anything.** The MCU and the
+payload run on the board clock divided by `SYS_DIV`, two by default:
+30 MHz. Reticle has **no delay model for the ECP5**
+([`docs/fpga-trellis.md`](../../docs/fpga-trellis.md), "How many
+nanoseconds"), so all it gives is a level count: the design maps to
+**13 lookup-table levels** between registers, carry cells included, all
+of them the core's (`rv32i_serial` at `CHUNK = 4` with CSRs). On this
+part 12 levels were measured working at 60 MHz and 19 failing, so 13 is
+past the last depth anybody has seen work at 60 MHz, and `SYS_DIV = 1` is
+an experiment, not a default.
+
+Why 30 MHz is expected to hold: the same design on an iCE40 HX8K, timed
+from its bitstream with IceStorm's slow-corner delays, closes **39.5 MHz**
+(25.3 ns) on the same path, and the ECP5's fabric is faster than the
+iCE40 HX's by Lattice's datasheets — *quoted, not measured here*. That is
+an argument, not a measurement. The board run has to settle it (below),
+and `tests/rv32i_serial_timing.rs` refuses a default divider of 1 while
+the depth is above 12.
+
+It builds at 60 MHz too — `--param SYS_DIV=1` gives a bitstream whose
+set bits all decode — and that is the experiment for the board. The UART
 divisor and the blink step are derived from `CLK_HZ / SYS_DIV`, so
-changing either is one parameter. (With `rv32i`, the core this example was
-first built around, the depth was 43 and the divider had to be 4.)
+changing either is one parameter. (With `rv32i`, the core this example
+was first built around, the depth was 43 and the divider had to be 4.)
+
+What a board run must check, in order, because nothing static can:
+
+1. at `SYS_DIV = 2`, the banner prints and `button NN` counts presses:
+   the block RAM contents are where the backend put them, and 30 MHz
+   holds;
+2. at `SYS_DIV = 1`, the same, left running for minutes and with the
+   button pressed many times: a path that fails only on some operand
+   values (the ALU's carry into a branch decision, which is the critical
+   path) shows up as a wrong branch now and then — a garbled line, a
+   count that skips, an LED that stops stepping — not as a dead board;
+3. if 60 MHz fails, that is the measurement the ECP5 delay model is
+   missing: 13 levels too many, and the threshold between 12 and 13.
+
+`CHUNK` and `CSR` are parameters of the top too, passed to the MCU, so
+that every configuration of the core can be built and timed in this
+context; the firmware needs `CSR = 1`.
 
 ## The serial pin on a Cynthion
 
@@ -127,6 +175,15 @@ cargo test --all-features --test ip_rv32i_serial_mcu
 | `the_example_maps_onto_the_cynthion_part` | the ECP5 flow, short of placement: no warning, every cell an ECP5 primitive, the firmware byte for byte in the RAM's block RAMs |
 | `the_example_firmware_hex_is_its_source_built` | `fw/firmware.hex` is `fw/main.c` built (or, with another clang, an image that runs the same) |
 
+and, placed, routed and timed (`cargo test --all-features --test
+rv32i_serial_timing`; each skips, saying why, without its database):
+
+| Test | What it shows |
+|------|---------------|
+| `the_basys_3_build_meets_100_mhz_with_margin` | built as `board/basys3.rcf` says, the MCU's domain is the one timed and its routed estimate is at most 9.0 ns of 10 |
+| `the_ice40_builds_are_timed` | at `SYS_DIV = 1`, the iCE40 UP5K and HX8K bitstreams time at no less than 13.5 and 35 MHz (measured 14.9 and 39.5) |
+| `the_cynthion_build_keeps_its_divider_while_too_deep` | the ECP5 depth is at most 13, and the default `SYS_DIV` is 2 while it is above 12 |
+
 The package's own selftest is in the same file; its
 [README](../../ip/cpu/rv32i_serial_mcu/README.md) §6 says what all of it
 would and would not catch.
@@ -139,4 +196,5 @@ the first thing it settles is whether an ECP5 block RAM's initial contents
 sit where this backend puts them, which is still a reading. If the banner
 comes out, they do. The Basys 3 bitstream is built and decodes, and has
 not been loaded either. Neither has the 60 MHz build (`SYS_DIV = 1`), which
-is the other open question.
+is the other open question: "The clock" above says what the board run
+must check.
