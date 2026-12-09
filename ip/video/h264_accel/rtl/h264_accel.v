@@ -207,9 +207,13 @@ module h264_accel #(
 
     // A picture the CPU may see: offered, not being taken, and every
     // write accepted before the offer is on the bus.
+    // `disp_wait` is set at the edge after the offer rises, so in the
+    // clock it rises the collector is looked at directly: a read of DISP
+    // in that clock must not see a picture whose last burst is still in it.
     reg         disp_valid_q;
     reg         disp_wait;
-    wire        vis = disp_valid && !pop_q && !disp_wait && dec_run;
+    wire        disp_rise_busy = disp_valid && !disp_valid_q && cst != C_FREE;
+    wire        vis = disp_valid && !pop_q && !disp_wait && !disp_rise_busy && dec_run;
 
     reg         ended;     // the byte marked in_last has gone in
     reg         done_st;   // and the decoder has been quiet since

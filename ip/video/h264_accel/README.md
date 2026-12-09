@@ -265,6 +265,20 @@ has had its `ready`: if the collector held a burst in that cycle, the
 offer stays hidden until the collector is next empty. So when DISP pops
 a slot, every sample of that picture is in RAM.
 
+*That last sentence was not true for one clock until 10 December 2026.*
+The hiding was a register set at the edge after `disp_valid` rose, so in
+the clock it rose DISP showed the picture whatever the collector held,
+and a read of DISP in exactly that clock popped a picture whose last
+burst was not yet in RAM. Found by reading the RTL, after the GPU's
+decoder (`gpu2d_dec`) was found to have the same one-clock window; the
+device now looks at the collector directly in that clock.
+`accel_disp_read_in_the_offer_s_first_clock` reads DISP back to back
+under a slow bus, twice a stream with the reads shifted by a clock, and
+reads each frame at its pop: every frame matches ffmpeg's, and with the
+fix taken out of a copy of the RTL a run fails. No earlier test could
+see it: the driver waits for the interrupt, which is registered and so
+comes a clock after the offer at the earliest.
+
 ## Interrupts
 
 `irq` is a level, registered: `|(PEND & EN)`, a clock after either
@@ -353,6 +367,7 @@ lands outside `FRAME_BASE` + `REGION`.
 | beyond Baseline: CABAC, the 8x8 transform, weighted prediction, B slices shown out of decoding order | `accel_decodes_cabac_and_b_streams` (ignored), at `REORDER` 2, the same day: `cabac_i_qp1`, `high8_cabac_64x48`, `weightp_64x48`, `b_cavlc_64x48`, `b_pyramid_64x48`, `craft_b_direct`, **38 frames, 170 496 samples, every frame matches ffmpeg**, `status` 0 | **checked** |
 | a bus that takes 40 cycles or more over every request | `accel_decodes_under_a_slow_bus`: `intra_32x32_qp26`, `p_32x32_dump`, in the gate | **checked**; the control for the third fault below |
 | the display queue paces the decoder; the slots come back | `accel_display_queue_paces_the_decoder` at `NSLOT` 5: `craft_reorder` whole (13 frames, P pictures shown out of decoding order) with the CPU 5 000 cycles late to every pop; the bus silent for 15 000 cycles with a picture offered and not popped, twice; DISP popping one picture a read; the decoder stopping, nothing offered, with four slots held, and resuming when they are given back | **checked** |
+| a DISP read in the offer's first clock waits for the last write | `accel_disp_read_in_the_offer_s_first_clock`: `intra_32x32_qp26`, `p_32x32_dump`, DISP polled back to back under the slow bus, two phases each; fails with the fix taken out (*Ordering*) | **checked** |
 | DONE waits for a slot given back late | `accel_done_waits_for_slots_given_back_late` at `NSLOT` 6: `craft_reorder` with every RELEASE 40 000 cycles after its pop: 13 frames, then one DONE; 9 frames before DONE with the fix taken out (*DONE*) | **checked** |
 | polling with every interrupt off; each source against EN; W1C | `accel_interrupts_follow_pending_and_enable` | **checked** |
 | a refused stream raises DSTAT and `status[0]`; reset clears both; the next stream decodes | `accel_reports_an_error_and_recovers_by_reset`: `craft_scl_far`, then `p_32x32_dump` | **checked** |

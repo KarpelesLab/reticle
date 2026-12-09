@@ -24,6 +24,7 @@
 //! | `accel_decodes_cabac_and_b_streams` (ignored: minutes) | streams with CABAC, the 8x8 transform and B slices, out of order |
 //! | `accel_display_queue_paces_the_decoder` | a CPU slow to pop and slow to release stops the decoder, and it resumes |
 //! | `accel_done_waits_for_slots_given_back_late` | DONE does not rise while the decoder may be waiting for a slot the CPU holds |
+//! | `accel_disp_read_in_the_offer_s_first_clock` | a DISP read in the clock a picture is offered does not pop it before its last write is on the bus |
 //! | `accel_interrupts_follow_pending_and_enable` | polling with interrupts off, then the line against PEND and EN |
 //! | `accel_reports_an_error_and_recovers_by_reset` | a refused stream raises `status[0]` and DSTAT; reset clears it and the next stream decodes |
 //! | `accel_reset_mid_stream_then_decodes` | reset while bursts are on the bus, then a whole stream |
@@ -1654,7 +1655,7 @@ fn fault_picture_shown_before_its_last_write() {
     let e = must_fail(
         (
             "h264_accel.v",
-            "vis = disp_valid && !pop_q && !disp_wait && dec_run",
+            "vis = disp_valid && !pop_q && !disp_wait && !disp_rise_busy && dec_run",
             "vis = disp_valid && !pop_q && dec_run",
         ),
         "intra_32x32_qp26",
@@ -1677,6 +1678,105 @@ fn fault_bitstream_bytes_reversed() {
         ),
         "intra_32x32_qp26",
         RANDOM,
+    );
+}
+
+/// A CPU that reads DISP back to back, popping a picture the moment
+/// DISP shows one, and reads the frame out of RAM at once; `shift`
+/// cycles of idle first set which clocks its reads sample.
+fn poll_disp(design: &Design, name: &str, shift: u64) -> Result<Option<usize>, String> {
+    let Some((bytes, want)) = stream(name) else {
+        return Ok(None);
+    };
+    let mut sys = System::new(design, SLOW);
+    let lay = bring_up(&mut sys)?;
+    let pic = picture_of(&bytes);
+    sys.poke(STREAM_AT, &bytes);
+    sys.idle(shift)?;
+    sys.wr(BS_ADDR, STREAM_AT)?;
+    sys.wr(BS_LEN, bytes.len() as u64)?;
+    sys.wr(CTRL, CTRL_START | CTRL_LAST)?;
+    let mut frames = Vec::new();
+    let mut held: Option<u64> = None;
+    let mut reads = 0u64;
+    while frames.len() < want.len() {
+        let d = sys.rd(DISP)?;
+        reads += 1;
+        if d & 0x10 != 0 {
+            let slot = d & 0xF;
+            let frame = read_frame(&sys, &lay, FRAMES_AT, slot, pic)
+                .map_err(|e| format!("{name}: frame {}: {e}", frames.len()))?;
+            frames.push(md5(&frame));
+            if let Some(old) = held.replace(slot) {
+                sys.wr(RELEASE, old)?;
+            }
+        }
+        if reads > 400_000 {
+            return Err(format!(
+                "{name}: {} frames after {reads} reads",
+                frames.len()
+            ));
+        }
+    }
+    for (k, (g, w)) in frames.iter().zip(&want).enumerate() {
+        if g != w {
+            return Err(format!("{name}: frame {k} differs from ffmpeg's"));
+        }
+    }
+    Ok(Some(frames.len()))
+}
+
+/// A DISP read in the very clock the decoder offers a picture.
+///
+/// DISP hides an offer until every write accepted before it is on the
+/// bus (`disp_wait`), but `disp_wait` is a register, set at the edge
+/// *after* the offer rises: in the clock it rises, DISP showed the
+/// picture even with its last burst still in the collector, and a read
+/// in that clock popped it. Found by reading the RTL, after the same
+/// one-clock window was found in `gpu2d_dec`. Here a CPU reads DISP back
+/// to back under a bus that takes 40 cycles a request, so the collector
+/// is busy when the offer rises, and reads the frame out of RAM at the
+/// pop. A read samples every other clock, so each stream is run twice,
+/// shifted by one clock, which puts the first offer's rise under a read
+/// in one of the two runs at least (both, as it turned out).
+///
+/// Both must match ffmpeg. With the check of the collector in the offer's
+/// first clock taken out (the second half), a run must fail: that is what
+/// shows the test reaches the window. Would not catch: a window of more
+/// than one clock, which `fault_picture_shown_before_its_last_write`
+/// covers.
+#[test]
+fn accel_disp_read_in_the_offer_s_first_clock() {
+    let d = design(&[], &[]);
+    for name in ["intra_32x32_qp26", "p_32x32_dump"] {
+        for shift in [0, 1] {
+            match poll_disp(&d, name, shift) {
+                Ok(Some(n)) => println!("{name}, shift {shift}: {n} frames match ffmpeg's"),
+                Ok(None) => return,
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+    let old = design(
+        &[(
+            "h264_accel.v",
+            "!disp_wait && !disp_rise_busy && dec_run",
+            "!disp_wait && dec_run",
+        )],
+        &[],
+    );
+    let mut caught = Vec::new();
+    for name in ["intra_32x32_qp26", "p_32x32_dump"] {
+        for shift in [0, 1] {
+            if let Err(e) = poll_disp(&old, name, shift) {
+                caught.push(format!("shift {shift}: {e}"));
+            }
+        }
+    }
+    println!("without the fix: {caught:?}");
+    assert!(
+        !caught.is_empty(),
+        "the old RTL passes: the test misses the window"
     );
 }
 
