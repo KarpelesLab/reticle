@@ -1,6 +1,140 @@
 // rv32i_serial — a chunk-serial RV32I machine-mode processor core.
 //
-// (header: see the end of development; provisional)
+// What it does
+//   The whole RV32I base integer instruction set, machine mode only, in a
+//   datapath CHUNK bits wide: a 32-bit add, compare or shift takes
+//   32 / CHUNK clocks, one chunk a clock from the bottom up, through a
+//   CHUNK-bit adder with a carry flip-flop. It is built to be the
+//   cheapest RV32I that runs real programs, a few hundred lookup tables
+//   to drop beside an existing design, and the clocks per instruction
+//   come second. `ip/cpu/rv32i_serial/README.md` is the long account:
+//   what was measured and what was checked against what.
+//
+//   The register store. x1..x31 live in one RAM read a chunk at a time,
+//   (32 rows x 32 / CHUNK) words of CHUNK bits: one block RAM on every
+//   family measured, copied once for its second read port. Row 0, x0, is
+//   never written and reads as the zero it was initialised to. With
+//   CSR = 1 the RAM has 128 rows: rows 32..63 hold the constants 0..31,
+//   never written, which is how a CSR immediate instruction reads its
+//   five-bit literal through the port a register comes through; and rows
+//   64..67 are the four CSRs that hold whole words, mscratch, mepc, mtvec
+//   and mtval. Everything else the hart has is in flip-flops.
+//
+//   Passes. Every instruction is a fetch and one or more passes over the
+//   chunks. A pass is a prime clock, which only presents the first read
+//   address (the RAM is read on a clock edge, a step ahead of its use),
+//   then N = 32 / CHUNK steps, each of which reads, computes and writes a
+//   chunk. A shift's pass has two prime clocks, because its first output
+//   chunk needs two input chunks. The states:
+//
+//     FETCH   `imem_req` is high with `imem_addr` = pc until `imem_ready`.
+//     EXEC    the main pass: an ALU result into rd, an address into the
+//             address register, a comparison into two flags, or a CSR's
+//             new value into its row and its old one into the data
+//             register; the pc advances alongside where it can.
+//     EXEC2   a second pass: a branch's pc, taken or not; JALR's link and
+//             target; a register shift's result, its amount having been
+//             read in EXEC.
+//     MEM     `dmem_req` until `dmem_ready`; a load's word is captured.
+//     LOAD    a load's (or a CSR's old) value into rd, a chunk a step,
+//             placed and extended; the pc advances.
+//     TRAP1   mtval is written.
+//     TRAP2   mepc is written with the pc while the pc is replaced by
+//             mtvec, chunk for chunk.
+//
+//   The pc and the address and data registers are shift registers. The
+//   pc moves a chunk a step through its own adder (+ 4, + a branch
+//   offset, or + 0 to rotate it unchanged) or takes the ALU's result, so
+//   `imem_addr` is the register itself and is stable for all of FETCH. A
+//   store's data is read into the data register with the read index
+//   masked, so a byte or half-word arrives already repeated across the
+//   word and `dmem_wdata` is the register. A load's word is taken into it
+//   whole and written to rd from the bottom, the write index offset by
+//   the byte offset, with the sign captured from the bus at the transfer.
+//
+//   Shifts by whole chunks are a matter of which chunk is read; the
+//   remainder is a funnel over two chunks. A right shift walks up the
+//   register and a left shift walks down, so that a register shifted into
+//   itself is never read after it has been written.
+//
+//   Against memories that answer in the cycle they are asked, with
+//   N = 32 / CHUNK, an instruction takes N + 2 clocks for an ALU
+//   operation, LUI, AUIPC, JAL, FENCE or MRET; N + 3 for a shift by an
+//   immediate; 2N + 3 for a branch, taken or not, for JALR (N + 2 with
+//   CSR = 0) and for a CSR instruction; 2N + 4 for a load, a store and a
+//   shift by a register: 10, 11, 19 and 20 at CHUNK = 4. Each wait state
+//   either memory adds is a clock more.
+//
+//   Both memory ports use `rv32i`'s handshake unchanged: the core holds
+//   the request and its address stable until it sees `*_ready` high at a
+//   rising clock edge, and that edge is the transfer. `imem_addr` and
+//   `dmem_addr` are always word aligned and `dmem_be` says which byte
+//   lanes a store writes; a read is always a whole word. Like `rv32i` it
+//   never asks on both ports in the same cycle, so one memory can serve
+//   both.
+//
+//   Machine mode, with CSR = 1. `mstatus` has MIE and MPIE, and MPP reads
+//   3; `mie` and `mip` have their M-mode software, timer and external
+//   bits, `mip`'s being the three inputs; `mtvec` is direct mode only
+//   (bits 1:0 read zero); `mepc` keeps bits 1:0 zero; `mcause` holds bit
+//   31 and bits 3:0; `mscratch` and `mtval` are whole words; `misa` reads
+//   0x40000100 and ignores writes; `mstatush`, `mvendorid`, `marchid`,
+//   `mimpid`, `mhartid` and `mconfigptr` read zero. Any other CSR, and a
+//   write to a CSR whose address says it is read only, is an illegal
+//   instruction. There are no counters: `cycle`, `instret`, `mcycle` and
+//   the rest are not here, and touching one traps.
+//
+//   Exceptions, with `mcause` and what `mtval` is given:
+//
+//     0   instruction address misaligned   the target (a taken branch,
+//                                          JAL or JALR, which neither
+//                                          links nor goes)
+//     2   illegal instruction              the instruction's bits
+//     3   breakpoint (EBREAK)              the instruction's address
+//     4   load address misaligned          the address
+//     6   store address misaligned         the address
+//     11  environment call (ECALL)         0
+//
+//   Interrupts are `irq_external`, `irq_software` and `irq_timer`, `mip`
+//   bits 11, 3 and 7, causes 0x8000000B, 0x80000003 and 0x80000007, in
+//   that order of priority. One is taken at the end of an instruction
+//   when `mstatus.MIE` and its `mie` bit are set, before the next is
+//   fetched: `mepc` is the instruction that has not run. WFI waits, with
+//   nothing on either bus, until an interrupt is pending in `mip & mie`
+//   whether or not MIE is set, and then retires. MRET restores MIE from
+//   MPIE and sets MPIE. FENCE and FENCE.I are no-ops: nothing is cached.
+//
+//   With CSR = 0 none of that is built: the SYSTEM opcode (ECALL, EBREAK,
+//   MRET, WFI, the CSR instructions) retires as a no-op, the interrupt
+//   inputs are ignored, and nothing traps. An illegal encoding, a
+//   misaligned access or a misaligned jump then does something
+//   unspecified.
+//
+//   RVFI = 1 drives the RISC-V Formal Interface on the `rvfi_*` ports as
+//   `rv32imac` does: a record per retired or trapped instruction, M mode,
+//   the registers read and written, the memory access as the bus saw it,
+//   and `mstatus`, `mepc`, `mcause` and `mtval` after it; `rvfi_intr`
+//   marks the first instruction of a handler. The record comes a clock
+//   after the instruction ends. It reads whole registers out of the
+//   store, which no block RAM can do, so it is a simulation and formal
+//   feature: an FPGA flow cannot map an RVFI = 1 build at all.
+//
+// What it does not do
+//   No M, A, C or other extension; no user or supervisor mode, no PMP,
+//   no counters, no vectored `mtvec`, no debug module. No bus error
+//   input, so no access faults: a memory that cannot answer must not
+//   raise `*_ready`. Misaligned loads and stores trap and are not
+//   emulated. There is no `sleep` output: a system that wants to gate a
+//   clock during WFI has only the two quiet buses to go by.
+//
+//   x1..x31 and the CSR rows come up as the RAM's initial contents, zero,
+//   when the part is configured, and a reset does not clear them: `x1`..
+//   `x31` are undefined after reset, as the ISA says, and so are
+//   `mscratch`, `mepc`, `mtvec` and `mtval`, as the privileged manual
+//   allows. A target that cannot give a RAM initial contents would need
+//   x0 and the literal rows written some other way.
+//
+//   The three interrupt inputs must already be synchronous to `clk`.
 module rv32i_serial #(
     // The address the core fetches from after reset.
     parameter [31:0] RESET_VECTOR = 32'h0000_0000,
@@ -16,11 +150,15 @@ module rv32i_serial #(
     input  wire        clk,
     input  wire        rst_n,
 
+    // Instruction port. `imem_req` is held until a rising edge sees
+    // `imem_ready`; that edge takes `imem_rdata`.
     output wire [31:0] imem_addr,
     output wire        imem_req,
     input  wire        imem_ready,
     input  wire [31:0] imem_rdata,
 
+    // Data port. `dmem_addr` is word aligned; `dmem_be` selects the byte
+    // lanes of a store. Reads are always a whole word.
     output wire [31:0] dmem_addr,
     output wire        dmem_req,
     output wire        dmem_we,
@@ -29,14 +167,19 @@ module rv32i_serial #(
     input  wire        dmem_ready,
     input  wire [31:0] dmem_rdata,
 
+    // Machine interrupts, synchronous to `clk`; ignored with CSR = 0.
     input  wire        irq_timer,
     input  wire        irq_software,
     input  wire        irq_external,
 
+    // Retirement trace, as on `rv32i`: `dbg_pc` is the address of the
+    // instruction that retired or trapped on the previous edge (for an
+    // interrupt, of the instruction it was taken before).
     output wire [31:0] dbg_pc,
     output wire        dbg_retire,
     output wire        dbg_trap,
 
+    // RISC-V Formal Interface, when RVFI = 1.
     output wire        rvfi_valid,
     output wire [63:0] rvfi_order,
     output wire [31:0] rvfi_insn,
@@ -58,14 +201,14 @@ module rv32i_serial #(
     output wire [3:0]  rvfi_mem_wmask,
     output wire [31:0] rvfi_mem_rdata,
     output wire [31:0] rvfi_mem_wdata,
+    // The value of each CSR after the instruction.
     output wire [31:0] rvfi_csr_mstatus_wdata,
     output wire [31:0] rvfi_csr_mepc_wdata,
     output wire [31:0] rvfi_csr_mcause_wdata,
     output wire [31:0] rvfi_csr_mtval_wdata
 );
     // -----------------------------------------------------------------
-    // Geometry. A register is N chunks of C bits; the store holds 64 of
-    // them: x0..x31 and four CSRs.
+    // Geometry. A register is N chunks of C bits.
     // -----------------------------------------------------------------
     localparam integer C  = CHUNK;
     localparam integer N  = 32 / CHUNK;
@@ -224,18 +367,19 @@ module rv32i_serial #(
     wire wr_exec  = (is_alu & ~is_rsh) | is_lui | is_auipc | is_jal | (is_jalr & ~HAS_CSR);
 
     // -----------------------------------------------------------------
-    // The register store: 64 registers of N chunks, read a chunk a clock
-    // on two ports and written a chunk a clock on one. Row 0 is x0 and is
-    // never written, so it reads as the zero it was initialised with.
+    // The register store: 32 rows of N chunks, or 128 with CSR, read a
+    // chunk a clock on two ports and written a chunk a clock on one. Row
+    // 0 is x0 and is never written, so it reads as the zero it was
+    // initialised with; rows 32..63 are the literals 0..31.
     // -----------------------------------------------------------------
     reg  [C-1:0]  rf [0:((1 << RB) * N) - 1];
     integer rf_i;
-    integer rf_r;
+    reg  [31:0]   rf_v;
     initial begin
         for (rf_i = 0; rf_i < (1 << RB) * N; rf_i = rf_i + 1) begin
-            rf_r = rf_i / N;
-            rf[rf_i] = ((rf_r >= 32) && (rf_r < 64)) ? (((rf_r - 32) >> (C * (rf_i % N))) & ((1 << C) - 1))
-                                                    : 0;
+            rf_v = rf_i / N;
+            rf_v = ((rf_v >= 32) && (rf_v < 64)) ? ((rf_v - 32) >> (C * (rf_i % N))) : 32'd0;
+            rf[rf_i] = rf_v[C-1:0];
         end
     end
 

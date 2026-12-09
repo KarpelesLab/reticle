@@ -42,6 +42,7 @@ ip/
     armv4t/   reticle.ip  README.md  rtl/armv4t.v
     mos6502/  reticle.ip  rtl/mos6502.v
     rv32i/    reticle.ip  rtl/rv32i.v
+    rv32i_serial/  reticle.ip  README.md  rtl/rv32i_serial.v
     vr4300/   reticle.ip  README.md  rtl/vr4300_seg.v  rtl/vr4300_tlb.v
               rtl/vr4300_muldiv.v  rtl/vr4300_fpu.v  rtl/vr4300.v
     rv32imac/ reticle.ip  README.md  rtl/rv32imac_expand.v
@@ -173,6 +174,7 @@ It is distributed as part of the repository instead.
 | `uart16550` | `uart16550` | a 16550A-compatible UART for the `ns16550a` driver: RBR/THR, IER, IIR/FCR, LCR, MCR, LSR, MSR, SCR and the divisor latch, 16-byte FIFOs with per-character errors, the character timeout, loopback, modem lines and one interrupt, with a register stride of 1, 2 or 4 bytes; on the same port. Written from the author's knowledge of the PC16550D data sheet, which was not re-read; `ip/bus/uart16550/README.md` | — |
 | `ram_wrapper` | `ram_sdp`, `ram_sp` | portable block RAM wrappers, single and simple dual port, optional output register | — |
 | `rv32i` | `rv32i` | the whole RV32I base integer set, multi-cycle, machine-mode CSRs, traps and interrupts | — |
+| `rv32i_serial` | `rv32i_serial` | the whole RV32I base integer set **a chunk at a time**: `CHUNK` = 1, 2, 4 or 8 bits a clock, the registers (and four CSRs) in one RAM read a chunk at a time, so a 32-bit operation takes 32 / `CHUNK` clocks and the core is a few hundred lookup tables — 356 `LUT4` on an ECP5 at 4 bits without CSRs, 578 with machine-mode Zicsr, every exception and the three interrupts (`CSR = 1`, the default). 10 to 20 clocks an instruction at 4 bits; on `rv32i`'s bus, with `rv32imac`'s RVFI trace; `ip/cpu/rv32i_serial/README.md` | — |
 | `rv32imac` | `rv32imac`, `rv32imac_expand`, `rv32imac_muldiv` | RV32IMAC_Zicsr_Zifencei in a five-stage pipeline with machine and user modes: forwarding, branch prediction, precise traps, `mtvec` direct and vectored, `mtval`, LR/SC and the AMOs, the whole RV32C set, an iterative divider, a retirement trace on the RISC-V Formal Interface, and every extension a parameter — on `rv32i`'s bus; `ip/cpu/rv32imac/README.md` | — |
 | `rv64imac` | `rv64imac`, `rv64imac_expand`, `rv64imac_muldiv`, `rv64imac_tlb` | RV64IMAC_Zicsr_Zifencei_Zicntr in `rv32imac`'s five-stage pipeline with machine, supervisor and user modes and **Sv39**: `medeleg` / `mideleg` delegation, SRET, the `sstatus` / `sie` / `sip` views, SUM, MXR, TVM, TSR, TW, MPRV, a TLB in front of fetch and of data, a page-table walker on the data port, Svade A/D faults, a `time` input; on `rv32imac`'s handshake widened to 64-bit addresses and data. Checked against riscv-arch-test 2.7.4's shipped `rv64i_m` signatures and directed S-mode and Sv39 programs; nothing boots Linux on it yet; `ip/cpu/rv64imac/README.md` | — |
 | `mos6502` | `mos6502` | the documented MOS 6502: 56 mnemonics, 13 addressing modes, decimal mode, RES / NMI / IRQ / BRK, documented cycle counts, a `halt` that stops reads and not writes, and behind `UNOFFICIAL` the undocumented opcodes of the NMOS part | — |
@@ -2126,6 +2128,13 @@ is the part that matters:
   output register, and the read-first behaviour on a write.
 - **`rv32i`** — real machine code, assembled in the test and run. See
   [below](#what-the-processor-actually-executes).
+- **`rv32i_serial`** — hand-assembled programs at every width, with and
+  without wait states, checked against values the test computes, plus
+  the clocks of every instruction class against the formula
+  (`tests/ip_rv32i_serial_smoke.rs`), and its footprint on four targets
+  (`tests/ip_rv32i_serial_resources.rs`); the package
+  [README](../ip/cpu/rv32i_serial/README.md) has what each would and
+  would not catch, and what else was run and not committed.
 - **`rv32imac`** — three layers that do not share an author's reading
   where that could be arranged: its retirement trace against an
   instruction-set model, the official architecture tests against the
