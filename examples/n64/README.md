@@ -118,9 +118,25 @@ blocks and the SDRAM.
 A console has three rates — the processor's 93.75 MHz, the RCP's 62.5
 and a video clock. `docs/n64.md` §4 planned the first two from one PLL.
 As built, the processor is on the RCP's clock, because the multi-cycle
-[`vr4300`](../../ip/cpu/vr4300) closes 68 MHz on this part and not
+[`vr4300`](../../ip/cpu/vr4300) closes ~82.6 MHz on this part and not
 93.75: giving it a clock of its own that it cannot use would buy two
-clock domains and a crossing on every bus access, for nothing. The
+clock domains and a crossing on every bus access, for nothing.
+
+That ~82.6 MHz is CHECKED (the `vr4300_timing` harness, FPU=1,
+xc7a100t-fgg484 grade 2, one placement seed — ~0.35 ns spread) and is
+the honest ceiling; an earlier reading of 68 MHz was stale. The binding
+path is the EXEC adder/exception cone: the 64-bit adder's overflow/trap
+verdict must reach the commit decision in the same cycle, and it feeds
+CP0 `Status`'s (`st_lo`'s) shared write-enable through `take_exc`, so
+`st_lo.en` reads as the worst endpoint (~12.1 ns) though the delay is
+the adder cone, not — as a first reading had it — routing or `st_lo`'s
+fan-out. Behind that cone the multiplier (~10.67 ns) and the FPU
+shifter/round (~10.6 ns) already sit at the 93.75 MHz floor, so even a
+perfect split of EXEC into two cycles would only tie the target within
+the placement spread while adding a clock to every instruction — a net
+throughput loss. 82.6 MHz is where it rests.
+
+The
 SDRAM runs at the same 62.5 MHz with CAS latency 2 (`CLK_PS` 16000), so
 there is no crossing there either.
 
