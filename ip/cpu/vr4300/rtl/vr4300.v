@@ -1313,7 +1313,24 @@ module vr4300 #(
                       | commit_fp | commit_cop;
 
     wire take_exc = f_int | f_fault | e_fault | m_fault | pk_take;
-    wire step     = retire | take_exc | f_nmi;
+
+    // `step`, the commit enable, written so the 64-bit adder's exception
+    // cone reaches it only as an OR term rather than through the inverted
+    // `~e_any` that `commit_exec`/`exec_ok` carry. In S_EXEC an
+    // instruction steps when it either finishes (`commit_exec`, gated by
+    // `~e_any`) or faults (`e_fault = in_exec & e_any`); by absorption
+    //   (in_exec & ~e_any & G) | (in_exec & e_any) == in_exec & (e_any | G)
+    // with G = ~d_mem & ~d_md & ~d_tlbp & ~d_fp, so this drops the
+    // inverter and a level of the serial commit_exec/retire/take_exc cone
+    // on the net's worst input while staying bit-identical to
+    // `retire | take_exc | f_nmi`. This enable was the console's latest
+    // endpoint (`wired_late` and `random`; examples/n64/README.md).
+    // `retire` and `take_exc` keep their exact values for the data paths
+    // that select on them.
+    wire exec_step = in_exec & (e_any | (~d_mem & ~d_md & ~d_tlbp & ~d_fp));
+    wire step = exec_step
+              | commit_md | commit_probe | commit_mem | commit_fp | commit_cop
+              | f_int | f_fault | m_fault | pk_take | f_nmi;
 
     wire [4:0]  ex_code = pk_take ? X_FPE
                         : f_int ? X_INT
