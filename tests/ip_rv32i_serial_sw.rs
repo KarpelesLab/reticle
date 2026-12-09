@@ -9,9 +9,9 @@
 //!
 //! | Test | What it proves |
 //! |------|----------------|
-//! | `arch_i` | every test of `rv32i_m/I` of `riscv-arch-test` 2.7.4, run on the core at each `CHUNK`, leaves the signature **the suite ships** for it — produced upstream by the Sail model or Spike, so independent of anything written here |
-//! | `arch_privilege` | the same for `rv32i_m/privilege`: ECALL, EBREAK, and the misaligned jumps, branches, loads and stores, each of which must trap with the right `mcause`, `mepc` and `mtval` (the core built with `CSR = 1`) |
-//! | `compiled_c_runs` | four C programs (`tests/rv32imac_bench/c/`), compiled for plain RV32I and run on the core at each `CHUNK` (`divide`, a million instructions, at the default `CHUNK` only), print exactly what the same sources print when built for the host — a third opinion that involves neither the model nor the suite |
+//! | `arch_i` | every test of `rv32i_m/I` of `riscv-arch-test` 2.7.4, run on the core at each `CHUNK`, leaves the signature **the suite ships** for it — produced upstream by the Sail model or Spike, so independent of anything written here; and again at `CHUNK` 2 and 4 with up to three random wait states on both ports, seeded per test and width, the bus contract checked at every clock |
+//! | `arch_privilege` | the same for `rv32i_m/privilege`, wait states included: ECALL, EBREAK, and the misaligned jumps, branches, loads and stores, each of which must trap with the right `mcause`, `mepc` and `mtval` (the core built with `CSR = 1`) |
+//! | `compiled_c_runs` | four C programs (`tests/rv32imac_bench/c/`), compiled for plain RV32I and run on the core at each `CHUNK` (`divide`, a million instructions, at the default `CHUNK` only), print exactly what the same sources print when built for the host — a third opinion that involves neither the model nor the suite; `kernels` again at each `CHUNK` with up to two random wait states on both ports, and `crc` and `sort` at `CHUNK` 2 and 4 with up to three |
 //! | `clocks_per_instruction` (`#[ignore]`) | prints retirements over clocks for each program and `CHUNK`; nothing is asserted about the numbers |
 //!
 //! The suite is other people's work — its tests say
@@ -34,6 +34,18 @@
 //! programs catch what a compiler actually emits and nothing a compiler
 //! does not emit; built for RV32I, every multiply and divide in them is a
 //! call to a run-time routine made of shifts and adds.
+//!
+//! The runs with wait states would catch a result that depends on when a
+//! memory answers: a fetched word or a loaded one taken on the wrong
+//! clock of a stalled transfer, a trap or a pass that starts before its
+//! access is done, a request that moves while it waits (the contract is
+//! checked at every clock). They are at `CHUNK` 2 and 4 only, to keep the
+//! file's time down; a stall fault that shows only at 1 or 8 is left to
+//! the smoke tests and the model layer, which wait at every width. With
+//! the wait-state draw forced to zero these runs are the zero-wait runs
+//! again, so their passing alone does not show they waited: the clock
+//! counts the C runs print do (2026-12-10: `crc` at `CHUNK = 4` takes
+//! more clocks with waits than without).
 
 #![cfg(all(feature = "verilog", feature = "sim"))]
 #![allow(
@@ -136,21 +148,32 @@ fn assemble(
 }
 
 /// Runs an image to its halt and returns the signature and the count of
-/// instructions retired.
+/// instructions retired: against memories that answer at once, or with
+/// `stalls` set, ones that add up to that many wait states to each
+/// request on either port, drawn from `seed`, with the bus contract
+/// checked at every clock.
 fn signature_of(
     design: &reticle::ir::Design,
     image: &Image,
-    begin: u32,
-    end: u32,
+    (begin, end): (u32, u32),
+    stalls: u64,
+    seed: u64,
 ) -> Result<(Vec<u32>, u64), String> {
-    let mut bench = bench::new_bench(design, RAM_WORDS, 0, 1);
+    let mut bench = bench::new_bench(design, RAM_WORDS, stalls, seed);
+    bench.check_contract = stalls != 0;
     bench.load(0, &image.words);
     // A core that never halts is a failure, not a hang.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         bench.run_quiet(ARCH_LIMIT);
     }));
-    if outcome.is_err() {
-        return Err("the test did not reach its halt".to_owned());
+    if let Err(payload) = outcome {
+        // The bench's own assertion (the bus contract, the cycle limit).
+        let why = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("a panic");
+        return Err(format!("the test did not reach its halt: {why}"));
     }
     let signature = bench.ram[(begin / 4) as usize..(end / 4) as usize].to_vec();
     Ok((signature, bench.retired))
@@ -180,8 +203,16 @@ fn compare(signature: &[u32], expected: &[u32]) -> Result<(), String> {
     ))
 }
 
+/// The widths every architecture test is run at again, with up to
+/// [`ARCH_STALLS`] wait states on both ports: the default and a narrow
+/// one, since how a wait state lands in a pass depends on the width.
+const ARCH_WAIT_CHUNKS: [u32; 2] = [2, 4];
+/// The most wait states those runs add to a request.
+const ARCH_STALLS: u64 = 3;
+
 /// Runs every test of one suite at every width and requires each
-/// signature the suite ships.
+/// signature the suite ships; then again at [`ARCH_WAIT_CHUNKS`] with
+/// random wait states.
 fn arch_suite(name: &str) {
     let Some(sources) = bench::sources() else {
         return;
@@ -274,24 +305,36 @@ fn arch_suite(name: &str) {
 
     let chunks = bench::chunks(&sources);
     let mut runs = Vec::new();
-    for c in 0..chunks.len() {
-        for (t, (_, _, made)) in built.iter().enumerate() {
-            if !matches!(made, Err(why) if why == NO_MODEL) {
-                runs.push((c, t));
+    for stalls in [0, ARCH_STALLS] {
+        for (c, (chunk, _)) in chunks.iter().enumerate() {
+            if stalls != 0 && !ARCH_WAIT_CHUNKS.contains(chunk) {
+                continue;
+            }
+            for (t, (_, _, made)) in built.iter().enumerate() {
+                if !matches!(made, Err(why) if why == NO_MODEL) {
+                    runs.push((c, t, stalls));
+                }
             }
         }
     }
-    let results = jobs::map(&runs, |&(c, t)| {
+    let results = jobs::map(&runs, |&(c, t, stalls)| {
         let (chunk, design) = &chunks[c];
         let (stem, _, made) = &built[t];
+        // A seed of its own for each test and width, named on failure.
+        let seed = 0xA5C0 + 64 * t as u64 + u64::from(*chunk);
         let outcome = match made {
             Err(why) => Err(why.clone()),
-            Ok((image, begin, end, expected)) => signature_of(design, image, *begin, *end)
-                .and_then(|(signature, retired)| {
-                    compare(&signature, expected).map(|()| (retired, expected.len()))
-                }),
+            Ok((image, begin, end, expected)) => {
+                signature_of(design, image, (*begin, *end), stalls, seed).and_then(
+                    |(signature, retired)| {
+                        compare(&signature, expected).map(|()| (retired, expected.len()))
+                    },
+                )
+            }
         };
-        outcome.map_err(|why| format!("{stem}, CHUNK = {chunk}: {why}"))
+        outcome.map_err(|why| {
+            format!("{stem}, CHUNK = {chunk}, up to {stalls} wait states (seed {seed:#x}): {why}")
+        })
     });
     let (mut failed, mut words, mut instructions) = (Vec::new(), 0, 0);
     for result in results {
@@ -303,7 +346,13 @@ fn arch_suite(name: &str) {
             Err(why) => failed.push(why),
         }
     }
+    let waited = runs.iter().filter(|(_, _, stalls)| *stalls != 0).count();
     let widths: Vec<u32> = chunks.iter().map(|(c, _)| *c).collect();
+    let wait_widths: Vec<u32> = widths
+        .iter()
+        .copied()
+        .filter(|c| ARCH_WAIT_CHUNKS.contains(c))
+        .collect();
     let license = ["COPYING.BSD", "COPYING.APACHE", "COPYING.CC"]
         .iter()
         .filter(|f| suite.join(f).is_file())
@@ -312,7 +361,9 @@ fn arch_suite(name: &str) {
         .join(", ");
     println!(
         "riscv-arch-test 2.7.4 ({}) rv32i_m/{name}: {} runs of {} tests at CHUNK {widths:?}, \
-         {} pass, {} fail; {words} signature words, {instructions} instructions; expected \
+         {waited} of them with up to {ARCH_STALLS} random wait states at CHUNK \
+         {wait_widths:?}, {} pass, {} fail; {words} signature words, {instructions} \
+         instructions; expected \
          signatures shipped with the suite but for {} tests; licence files {license}; \
          assembled by {}",
         &OLD_COMMIT[..8],
@@ -453,7 +504,8 @@ fn compiled_c_runs() {
     let _ = fs::remove_dir_all(&scratch);
     let chunks = bench::chunks(&sources);
     // Every program at every width against memories that answer at once,
-    // and `kernels` again against ones that make it wait.
+    // `kernels` again against ones that make it wait, and at the widths
+    // the architecture tests wait at, `crc` and `sort` too.
     let mut runs = Vec::new();
     for (c, (chunk, _)) in chunks.iter().enumerate() {
         for (p, (name, _, _)) in programs.iter().enumerate() {
@@ -466,6 +518,9 @@ fn compiled_c_runs() {
             runs.push((c, p, 0));
             if *name == "kernels" {
                 runs.push((c, p, 2));
+            }
+            if (*name == "crc" || *name == "sort") && ARCH_WAIT_CHUNKS.contains(chunk) {
+                runs.push((c, p, ARCH_STALLS));
             }
         }
     }

@@ -579,8 +579,14 @@ does, so agreement there proves nothing about the manuals.
 ### The architecture tests and compiled C — `tests/ip_rv32i_serial_sw.rs`
 
 - **`riscv-arch-test` 2.7.4**: `rv32i_m/I`, 38 tests, and
-  `rv32i_m/privilege`, 16 tests, at each width — 152 and 64 runs, every
-  one leaving the expected signature. The `I` signatures are the ones
+  `rv32i_m/privilege`, 16 tests, at each width against memories that
+  answer at once, and again at `CHUNK` 2 and 4 with up to three random
+  wait states on both ports (seeded per test and width, the bus contract
+  checked at every clock) — 228 and 96 runs, every one leaving the
+  expected signature. The wait-state runs were added on 2026-12-10;
+  with a fault planted that lets `MEM` end without `dmem_ready`, all 64
+  runs without wait states still passed and all 32 privilege runs with
+  them failed. The `I` signatures are the ones
   **the suite ships**, produced upstream by the Sail model or Spike, so
   independent of anything here. Eight of the privilege tests — the
   misaligned BEQ, BNE, BLT, BGE, BLTU, BGEU, JAL and JALR — are compared
@@ -593,7 +599,9 @@ does, so agreement there proves nothing about the manuals.
 - **Compiled C**: four programs (`tests/rv32imac_bench/c/`: `crc`,
   `sort`, `kernels`, `divide`) built for plain RV32I print exactly what
   the same sources print built for the host — at every width, `divide`
-  (a million instructions) at `CHUNK = 4` only. A third opinion that
+  (a million instructions) at `CHUNK = 4` only; `kernels` again at every
+  width with up to two random wait states, and `crc` and `sort` at
+  `CHUNK` 2 and 4 with up to three. A third opinion that
   involves neither the model nor the suite.
 
 **What these would catch**: a misreading of the manual the model's
