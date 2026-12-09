@@ -33,6 +33,10 @@ module vr4300_timing #(
 
     vr4300 #(.FPU(FPU), .CACHE(CACHE)) u_cpu (
         .clk(clk), .rst_n(in_r[0]),
+        // The console ties `ce` high; so does this harness, so that the
+        // paths the timer sees are the running core's and not a paused one
+        // (an unconnected `ce` would read as a hold and leave no path).
+        .ce(1'b1),
         .bus_addr(bus_addr), .bus_req(bus_req), .bus_we(bus_we),
         .bus_fetch(bus_fetch), .bus_len(bus_len), .bus_size(bus_size),
         .bus_lo(bus_lo), .bus_be(bus_be),
@@ -40,7 +44,13 @@ module vr4300_timing #(
         .bus_ready(in_r[1]), .bus_rdata(in_r[33:2]),
         .irq(in_r[38:34]), .nmi(in_r[39]), .count_tick(in_r[40]),
         .dbg_step(dbg_step), .dbg_trap(dbg_trap), .dbg_pc(dbg_pc),
-        .dbg_reg(dbg_reg), .dbg_data(dbg_data)
+        .dbg_reg(dbg_reg), .dbg_data(dbg_data),
+        // The save-state restore is compile-time dead at SS_ENABLE = 0;
+        // drive its inputs to constants so nothing floats, and leave the
+        // capture outputs (`ss_o`, the `*_save_dout` ports) unread.
+        .ss_i({1512{1'b0}}), .ss_we(1'b0),
+        .gpr_save_addr(5'd0), .gpr_save_we(1'b0), .gpr_save_din(64'd0),
+        .tlb_save_addr(5'd0), .tlb_save_we(1'b0), .tlb_save_din(94'd0)
     );
 
     always @(posedge clk) begin
