@@ -272,13 +272,33 @@ the same images, reached the 16-million sample with the same 12 947 692
 instructions: the fix changed how fast the clocks went, not what
 happened in them.
 
-**Not yet run again with the decoder's node and reserved region in the
-tree.** Both runs above are from before them; the boot after them has
-not been measured (it is half an hour, and was not started on the
-shared machine this round). What the change asks of the boot is read,
-not run: the kernel must accept a `no-map` reserved region at the top of
-RAM (the 1 MiB comes out of "available"), and nothing in it matches
-`reticle,h264-accel`. The test runs the base with the decoder absent.
+**Run again with the decoder's node and reserved region in the tree**
+(10 December 2026, release build, the compiled engine with asynchronous
+resets after the settle, `rv64_soc_base` with the decoder absent as
+before): `/init`'s line came out right after `Run /init as init
+process`, no framing error, in **25 278 299 clocks and 19 359 176
+instructions** (0.766 instructions a clock), **2 012 s** of simulation
+(33.5 minutes), **12 600 clocks a second** over the whole boot, at a load
+average of 25 to 48 falling to 12 at the end; `VmHWM` 70 MB. The kernel
+took the reserved region as the tree says:
+
+```text
+OF: reserved mem: 0x0000000083f00000..0x0000000083ffffff (1024 KiB) nomap non-reusable h264-frames@83f00000
+Memory: 58724K/65536K available (1649K kernel code, 624K rwdata, 536K rodata, 231K init, 234K bss, 5888K reserved, 0K cma-reserved)
+```
+
+1 028 KiB less available than before (59752K), the region and a page of
+bookkeeping, and nothing bound `reticle,h264-accel` (read, not traced:
+the configuration has no driver for it). The boot took 2.25 million
+clocks and 1.06 million instructions more than the runs above; which
+part of the boot grew was not established (at the 16-million-clock sample the core had
+retired 12 649 247 instructions against 12 947 692, so it was already
+behind there, retiring fewer instructions a clock; the cause was not
+traced).
+
+**What this section said before:** "Not yet run again with the
+decoder's node and reserved region in the tree. Both runs above are from
+before them" — true then; the run is above.
 
 ### The slowdown at the console handover, and its cause
 

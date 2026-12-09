@@ -433,6 +433,10 @@ before any of their non-blocking assignments lands. The cases:
 
 The condition may come out of logic, a synchroniser or the register it
 resets, the value may read anything, and a reset arm may clear a memory.
+What a settle costs for it: the conditions and their edge detectors on
+every settle, and the values and forces only when one fired. On the
+RV64 SoC with its H.264 decoder that is 1 590 reset operations, of
+which a settle with nothing firing runs the conditions alone.
 
 **What this section said before, and why it changed.** It said a reset
 "is applied *before* the settle, since that is where it happens in the
