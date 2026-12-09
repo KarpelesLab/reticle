@@ -302,6 +302,18 @@ const RVFI: [&str; 21] = [
     "rvfi_csr_mcause_wdata",
 ];
 
+/// Something a test looks at every clock beside the bench's own checks:
+/// called with the cycle's inputs applied, just before its clock edge,
+/// and again just after the edge. It may read any net of the core, and
+/// may write a register after the edge (which takes effect from the next
+/// cycle). `tests/rv32i_serial_bench/` has the one there is.
+pub trait Watch<'d> {
+    /// Before edge number `cycle` (counted from one, as `Bench::cycles`).
+    fn before_edge(&mut self, sim: &mut CompiledSim<'d>, cycle: u64);
+    /// After it.
+    fn after_edge(&mut self, sim: &mut CompiledSim<'d>, cycle: u64);
+}
+
 /// A running simulation of the core on the platform.
 pub struct Bench<'d> {
     sim: CompiledSim<'d>,
@@ -348,6 +360,8 @@ pub struct Bench<'d> {
     /// What each port asked for, while that request is still waiting.
     i_held: Option<u32>,
     d_held: Option<[u32; 4]>,
+    /// Called around every clock edge, when set.
+    pub watch: Option<Box<dyn Watch<'d> + 'd>>,
 }
 
 fn narrow(value: u64) -> u32 {
@@ -428,6 +442,7 @@ impl<'d> Bench<'d> {
             driven_lines: 0,
             i_held: None,
             d_held: None,
+            watch: None,
         };
         bench.reset();
         bench
@@ -475,6 +490,12 @@ impl<'d> Bench<'d> {
         }
         self.nets.sleep = found;
         Ok(())
+    }
+
+    /// The simulation, for a test that reads the core's own nets between
+    /// clocks.
+    pub fn sim(&mut self) -> &mut CompiledSim<'d> {
+        &mut self.sim
     }
 
     /// Loads words at a word index.
@@ -638,8 +659,14 @@ impl<'d> Bench<'d> {
             self.arm = 0;
         }
 
+        if let Some(watch) = self.watch.as_mut() {
+            watch.before_edge(&mut self.sim, self.cycles + 1);
+        }
         self.sim.step();
         self.cycles += 1;
+        if let Some(watch) = self.watch.as_mut() {
+            watch.after_edge(&mut self.sim, self.cycles);
+        }
 
         let v = self.nets.rvfi;
         if self.check_dbg {
