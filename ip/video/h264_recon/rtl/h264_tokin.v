@@ -386,12 +386,15 @@ module h264_tokin #(
     reg        l_intra;
     reg [5:0]  l_qp;                // QPY as the deblocking filter takes it
     reg [3:0]  l_nz;                // right column: blocks (3, k)
-    reg [13:0] l_mvx [0:3];
-    reg [13:0] l_mvy [0:3];
-    reg [4:0]  l_ref [0:3];
-    reg [13:0] l_mvx1 [0:3];
-    reg [13:0] l_mvy1 [0:3];
-    reg [4:0]  l_ref1 [0:3];
+    // The neighbours' blocks, {ref, mvy, mvx} a list: the row above's
+    // bottom row (blocks (k, 3) of the macroblock above) at k, the left
+    // macroblock's right column (blocks (3, k)) at 4 + k. A distributed
+    // RAM a list, written one a cycle -- in S_TOP from the line buffer,
+    // in S_DESC from this macroblock for the next -- and read at the
+    // edge segment's side in S_BS. Until 10 December 2026 they were
+    // sixteen registers a list read through eight-way choices.
+    reg [32:0] nbv0 [0:7];
+    reg [32:0] nbv1 [0:7];
 
     // The row above: one block RAM, entry 4x + k is {intra, qp[5:0], nz
     // bottom row[3:0]} of the macroblock (written into all four) and
@@ -412,16 +415,14 @@ module h264_tokin #(
     reg        tmv_we;
     reg [8:0]  tmv_wa;
     reg [76:0] tmv_wd;
-    reg [13:0] t_mvx [0:3];
-    reg [13:0] t_mvy [0:3];
-    reg [4:0]  t_ref [0:3];
-    reg [13:0] t_mvx1 [0:3];
-    reg [13:0] t_mvy1 [0:3];
-    reg [4:0]  t_ref1 [0:3];
 
     integer n;
     initial begin
         for (n = 0; n < 4 * MAX_W_MBS; n = n + 1) tmv[n] = {TMW{1'b0}};
+        for (n = 0; n < 8; n = n + 1) begin
+            nbv0[n] = 33'd0;
+            nbv1[n] = 33'd0;
+        end
     end
 
     always @(posedge clk) begin
@@ -547,13 +548,9 @@ module h264_tokin #(
     wire [32:0] b_m0 = has0[rd_b] ? m0[rd_b] : NOVEC;
     wire [32:0] b_m1 = has1[rd_b] ? m1[rd_b] : NOVEC;
     // Each side's {ref, mvy, mvx} in list 0 and in list 1.
-    wire [32:0] p_m0 = s_mb ? (sv ? {l_ref[sk], l_mvy[sk], l_mvx[sk]}
-                                  : {t_ref[sk], t_mvy[sk], t_mvx[sk]})
-                            : a_m0;
+    wire [32:0] p_m0 = s_mb ? nbv0[{sv, sk}] : a_m0;
     wire [32:0] p_m1 = (EN_B == 0) ? NOVEC :
-                       s_mb ? (sv ? {l_ref1[sk], l_mvy1[sk], l_mvx1[sk]}
-                                  : {t_ref1[sk], t_mvy1[sk], t_mvx1[sk]})
-                            : a_m1;
+                       s_mb ? nbv1[{sv, sk}] : a_m1;
     wire [32:0] q_m0 = b_m0;
     wire [32:0] q_m1 = (EN_B == 0) ? NOVEC : b_m1;
     // A difference of -3 to 3: 0 to 3 has every bit above the low two
@@ -691,10 +688,6 @@ module h264_tokin #(
             d_bs <= 96'd0; d_qps <= 54'd0; d_off_a <= 5'd0; d_off_b <= 5'd0;
             has0 <= 16'd0; has1 <= 16'd0; mvx_h <= 14'd0;
             for (i = 0; i < 4; i = i + 1) begin
-                l_mvx[i] <= 14'd0; l_mvy[i] <= 14'd0; l_ref[i] <= 5'd0;
-                t_mvx[i] <= 14'd0; t_mvy[i] <= 14'd0; t_ref[i] <= 5'd0;
-                l_mvx1[i] <= 14'd0; l_mvy1[i] <= 14'd0; l_ref1[i] <= 5'd0;
-                t_mvx1[i] <= 14'd0; t_mvy1[i] <= 14'd0; t_ref1[i] <= 5'd0;
             end
         end else begin
             cw_en  <= 1'b0;
@@ -902,14 +895,6 @@ module h264_tokin #(
                     tmv_ra <= (step == 6'd3) ? {mb_x + 7'd1, 2'd0} : {mb_x, step[1:0] + 2'd1};
                     if (step == 6'd1) t_info_q <= tmv_q[76:66];
                     if (step == 6'd5) tc_intra <= tmv_q[76];
-                    if (step != 6'd0 && step != 6'd5) begin
-                        t_mvx[step[1:0] - 2'd1] <= tmv_q[13:0];
-                        t_mvy[step[1:0] - 2'd1] <= tmv_q[27:14];
-                        t_ref[step[1:0] - 2'd1] <= tmv_q[32:28];
-                        t_mvx1[step[1:0] - 2'd1] <= tmv_q[46:33];
-                        t_mvy1[step[1:0] - 2'd1] <= tmv_q[60:47];
-                        t_ref1[step[1:0] - 2'd1] <= tmv_q[65:61];
-                    end
                     if (step == 6'd5) begin
                         st   <= S_BS;
                         step <= 6'd0;
@@ -966,12 +951,6 @@ module h264_tokin #(
                         tmv_we <= 1'b1;
                         tmv_wa <= {mb_x, step[1:0]};
                         tmv_wd <= {cur_intra, qp_dbf, nz[15], nz[14], nz[11], nz[10], a_m1, a_m0};
-                        l_mvx[step[1:0]]  <= b_m0[13:0];
-                        l_mvy[step[1:0]]  <= b_m0[27:14];
-                        l_ref[step[1:0]]  <= b_m0[32:28];
-                        l_mvx1[step[1:0]] <= b_m1[13:0];
-                        l_mvy1[step[1:0]] <= b_m1[27:14];
-                        l_ref1[step[1:0]] <= b_m1[32:28];
                     end
                     if (step == 6'd3) begin
                         a_cnt <= a_cnt + 3'd1;
@@ -983,6 +962,21 @@ module h264_tokin #(
 
                 default: st <= S_TOK;
             endcase
+        end
+    end
+
+    // The neighbours' blocks' one write port (`nbv0`, `nbv1`): S_TOP's
+    // steps 1..4 take the row above's four entries as the line buffer
+    // gives them, S_DESC's steps 0..3 this macroblock's right column.
+    wire        nbv_wt  = (st == S_TOP) && (step != 6'd0) && (step != 6'd5);
+    wire        nbv_wl  = (st == S_DESC) && (step < 6'd4);
+    wire [2:0]  nbv_wa  = nbv_wl ? {1'b1, step[1:0]} : {1'b0, step[1:0] - 2'd1};
+    wire [32:0] nbv_wd0 = nbv_wl ? b_m0 : tmv_q[32:0];
+    wire [32:0] nbv_wd1 = nbv_wl ? b_m1 : tmv_q[65:33];
+    always @(posedge clk) begin
+        if (nbv_wt || nbv_wl) begin
+            nbv0[nbv_wa] <= nbv_wd0;
+            if (EN_B != 0) nbv1[nbv_wa] <= nbv_wd1;
         end
     end
 endmodule
