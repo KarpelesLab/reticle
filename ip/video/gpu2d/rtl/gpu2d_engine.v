@@ -424,18 +424,21 @@ module gpu2d_engine #(
     wire [63:0]   c_ydw  = yb[{r_s, c_k}];
     wire [63:0]   c_cbdw = cbb[{r_s, c_ci}];
     wire [63:0]   c_crdw = crb[{r_s, c_ci}];
+    // One write port a buffer, so that each stays distributed RAM: a
+    // chroma doubleword comes from memory or from the kept row, never
+    // both in a clock (a row reads its chroma from one or the other).
+    wire          m_wr   = (f_st == F_RUN) && e_ready && !f_local;
+    wire [2:0]    cw_a   = lq_v ? {w_s, lq_k} : {w_s, f_k};
+    wire [63:0]   cw_d   = lq_v ? q_cr : e_rdata;
+    wire          cb_we  = (m_wr && f_pl == 2'd1) || (lq_v && lq_pl == 2'd1);
+    wire          cr_we  = (m_wr && f_pl == 2'd2) || (lq_v && lq_pl == 2'd2);
     always @(posedge clk) begin
-        if (f_st == F_RUN && e_ready && !f_local) begin
-            case (f_pl)
-            2'd0:    yb[{w_s, f_k}]  <= e_rdata;
-            2'd1:    cbb[{w_s, f_k}] <= e_rdata;
-            default: crb[{w_s, f_k}] <= e_rdata;
-            endcase
-        end
-        if (lq_v) begin
-            if (lq_pl == 2'd1) cbb[{w_s, lq_k}] <= q_cr;
-            else               crb[{w_s, lq_k}] <= q_cr;
-        end
+        if (m_wr && f_pl == 2'd0)
+            yb[{w_s, f_k}] <= e_rdata;
+        if (cb_we)
+            cbb[cw_a] <= cw_d;
+        if (cr_we)
+            crb[cw_a] <= cw_d;
     end
     // Four converted pixels make a row buffer word in each bank.
     reg  [1:0]    gk;
