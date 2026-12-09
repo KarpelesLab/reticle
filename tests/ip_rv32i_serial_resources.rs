@@ -44,15 +44,16 @@ const DEVICES: [(&str, &str, &str); 4] = [
 ];
 
 /// Lookup tables at CHUNK = 4: (device, CSR, at most). Measured on
-/// 2026-12-10, after the core stopped relying on the RAM's initial
-/// contents and gave `CSR = 0` defined traps: 412 and 587 `LUT4` on the
-/// ECP5, 425 and 597 `SB_LUT4` on the UP5K (351, 553, 361 and 563
-/// before).
+/// 2026-12-10, after the immediate became a shift register loaded at each
+/// pass's prime (32 flip-flops, and the logic depth 12 -> 9 on the ECP5):
+/// 425 and 598 `LUT4` on the ECP5, 436 and 609 `SB_LUT4` on the UP5K
+/// (412, 587, 425 and 597 before it; 351, 553, 361 and 563 before the
+/// core stopped relying on the RAM's initial contents).
 const BOUNDS: [(&str, u32, usize); 4] = [
-    ("ecp5-12f-CABGA256", 0, 425),
-    ("ecp5-12f-CABGA256", 1, 605),
-    ("ice40-up5k-sg48", 0, 440),
-    ("ice40-up5k-sg48", 1, 615),
+    ("ecp5-12f-CABGA256", 0, 440),
+    ("ecp5-12f-CABGA256", 1, 615),
+    ("ice40-up5k-sg48", 0, 450),
+    ("ice40-up5k-sg48", 1, 625),
 ];
 
 /// The block each family keeps the register store in.

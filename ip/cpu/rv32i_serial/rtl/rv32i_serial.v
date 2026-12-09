@@ -43,7 +43,9 @@
 //             register; the pc advances alongside where it can.
 //     EXEC2   a second pass: a branch's pc, taken or not; JALR's link and
 //             target; a register shift's result, its amount having been
-//             read in EXEC.
+//             read in EXEC. A taken branch to a misaligned target traps
+//             at this pass's prime instead, and that clock becomes the
+//             trap pass's prime.
 //     MEM     `dmem_req` until `dmem_ready`; a load's word is captured.
 //     LOAD    a load's (or a CSR's old) value into rd, a chunk a step,
 //             placed and extended; the pc advances.
@@ -51,7 +53,8 @@
 //     TRAP2   mepc is written with the pc while the pc is replaced by
 //             mtvec, chunk for chunk.
 //
-//   The pc and the address and data registers are shift registers. The
+//   The pc, the address and data registers and the immediate are shift
+//   registers; the immediate is taken whole at each pass's prime. The
 //   pc moves a chunk a step through its own adder (+ 4, + a branch
 //   offset, or + 0 to rotate it unchanged) or takes the ALU's result, so
 //   `imem_addr` is the register itself and is stable for all of FETCH. A
@@ -631,10 +634,15 @@ module rv32i_serial #(
     endgenerate
     // A CSR immediate instruction's operand: its rs1 field, zero-extended.
     wire [31:0] zim32 = {27'd0, rs1};
-    // Chunk cnt of the immediate, of the constant CSR bits and of the CSR
-    // immediate: bit b of each is a selection, by cnt, from the bits b,
-    // C + b, 2C + b, ...
-    wire [C-1:0] imm_nib;
+    // The immediate is taken whole into a shift register on every pass's
+    // prime clock and moved a chunk a step, so the ALU's operand is a
+    // flip-flop rather than the format selection and a multiplexer by
+    // cnt (the state the format depends on, TRAP1's for an illegal word's
+    // bits, is the pass's own at its prime).
+    reg  [31:0]  imm_q;
+    wire [C-1:0] imm_nib = imm_q[C-1:0];
+    // Chunk cnt of the constant CSR bits and of the CSR immediate: bit b
+    // of each is a selection, by cnt, from the bits b, C + b, 2C + b, ...
     wire [C-1:0] cst_nib;
     wire [C-1:0] zim_nib;
     wire [31:0]  cst32;
@@ -645,15 +653,12 @@ module rv32i_serial #(
     genvar gc;
     generate
         for (gc = 0; gc < C; gc = gc + 1) begin : g_pick
-            wire [N-1:0] iv;
             wire [N-1:0] cv;
             wire [N-1:0] zv;
             for (gk = 0; gk < N; gk = gk + 1) begin : g_k
-                assign iv[gk] = imm32[gk * C + gc];
                 assign cv[gk] = cst32[gk * C + gc];
                 assign zv[gk] = zim32[gk * C + gc];
             end
-            assign imm_nib[gc] = iv[cnt];
             assign cst_nib[gc] = |(cv & hot);
             assign zim_nib[gc] = |(zv & hot);
         end
@@ -902,6 +907,8 @@ module rv32i_serial #(
 
     // The datapath registers.
     always @(posedge clk) begin
+        if (pass_st & ~run) imm_q <= imm32;
+        else if (run)       imm_q <= {{C{1'b0}}, imm_q[31:C]};
         if (st_fetch & imem_ready) ir <= imem_rdata;
         // The instruction's address, and an interrupt's: the address of the
         // instruction it was taken before, once the trap is under way.
