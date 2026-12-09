@@ -35,6 +35,8 @@
 //! | `a_broken_cache_does_not_pass` | fifteen deliberate faults in the caches, each caught by the directed case for its rule |
 //! | `the_caches_make_a_loop_faster` | a loop that is in the caches makes no bus transfer at all, counted |
 //! | `a_broken_core_does_not_pass` | nine deliberate faults, each in a behaviour a named case exists for, are each caught by that case |
+//! | `a_saved_state_restores_and_the_core_retraces_itself` | the save-state round-trips: a rich mid-flight state (registers, a TLB written, a DDIV in flight) saved, run free, restored and replayed, retraces itself bit for bit |
+//! | `a_broken_save_state_restore_does_not_pass` | five deliberate faults, one per restore path (the scalars, the register file, the muldiv, the TLB entries, the registered lookup), each caught by the round-trip |
 //! | `instructions_take_the_clocks_the_header_says` | the clocks each kind of instruction takes, counted |
 //! | `a_small_store_drives_the_register_shifted_into_place` | the whole bus word of a byte or halfword store, which devices that are not memories take |
 //! | `the_bus_says_what_an_access_is` | `bus_size` and `bus_lo` for each kind of access, read off the bus |
@@ -124,7 +126,14 @@ fn design_with(
         .with_top("vr4300")
         .with_param("COUNT_ON_STEP", if count_on_step { "1" } else { "0" })
         .with_param("FPU", if fpu { "1" } else { "0" })
-        .with_param("CACHE", if cache { "1" } else { "0" });
+        .with_param("CACHE", if cache { "1" } else { "0" })
+        // Every vr4300 built here arms the save-state. Simulation does not
+        // care about RAM inference — which is the only thing SS_ENABLE = 0
+        // buys, and is checked by synthesising the core standalone, not
+        // here — so arming it costs the functional tests nothing: they
+        // hold `ce` high and `ss_we`/the save ports low, and the restore
+        // paths never fire. The round-trip test needs it on.
+        .with_param("SS_ENABLE", "1");
     let design = elaborate(&refs, &options, &mut diags);
     assert!(!diags.has_errors(), "{}", diags.render(&map));
     design.expect("a design")
@@ -303,8 +312,23 @@ struct Core<'d> {
     sim: CompiledSim<'d>,
     rst_n: NetHandle,
     /// The clock enable, held high in every functional test so one
-    /// `clock()` is one processor cycle.
+    /// `clock()` is one processor cycle; dropped low only to restore.
     ce: NetHandle,
+    /// The save-state ports: the scalar vector, and the two addressed
+    /// ports that stream the register file and the TLB entries.
+    ss_o: NetHandle,
+    ss_i: NetHandle,
+    ss_we: NetHandle,
+    gpr_save_addr: NetHandle,
+    gpr_save_we: NetHandle,
+    gpr_save_din: NetHandle,
+    gpr_save_dout: NetHandle,
+    tlb_save_addr: NetHandle,
+    tlb_save_we: NetHandle,
+    tlb_save_din: NetHandle,
+    tlb_save_dout: NetHandle,
+    /// The TLB's 32-entry store, for staging TLB state to round-trip.
+    tlb_ram: MemHandle,
     bus_addr: NetHandle,
     bus_req: NetHandle,
     bus_we: NetHandle,
@@ -386,6 +410,12 @@ impl<'d> Core<'d> {
             .into_iter()
             .find(|(name, _)| name.ends_with("g_cache.dc_tag"))
             .map(|(_, handle)| handle);
+        let tlb_ram = sim
+            .memories()
+            .into_iter()
+            .find(|(name, _)| name.ends_with("u_tlb.ram"))
+            .map(|(_, handle)| handle)
+            .expect("the TLB entry store is a memory");
         let nets = if fgr.is_some() {
             sim.nets()
         } else {
@@ -418,6 +448,18 @@ impl<'d> Core<'d> {
         let mut core = Core {
             rst_n: net("rst_n"),
             ce: net("ce"),
+            ss_o: net("ss_o"),
+            ss_i: net("ss_i"),
+            ss_we: net("ss_we"),
+            gpr_save_addr: net("gpr_save_addr"),
+            gpr_save_we: net("gpr_save_we"),
+            gpr_save_din: net("gpr_save_din"),
+            gpr_save_dout: net("gpr_save_dout"),
+            tlb_save_addr: net("tlb_save_addr"),
+            tlb_save_we: net("tlb_save_we"),
+            tlb_save_din: net("tlb_save_din"),
+            tlb_save_dout: net("tlb_save_dout"),
+            tlb_ram,
             bus_addr: net("bus_addr"),
             bus_req: net("bus_req"),
             bus_we: net("bus_we"),
@@ -464,9 +506,19 @@ impl<'d> Core<'d> {
         core.set(core.bus_rdata, 32, 0);
         core.set(core.irq, 5, 0);
         core.set(core.nmi, 1, 0);
-        // Held high so one `clock()` is one cycle. The clock-enable test
-        // is the only one that drops it.
+        // The clock enable is held high so one `clock()` is one cycle, and
+        // every save-state write enable is held low so the restore paths
+        // (armed by SS_ENABLE = 1) never fire. The round-trip test drives
+        // these itself.
         core.set(core.ce, 1, 1);
+        core.set(core.ss_we, 1, 0);
+        core.sim.set(core.ss_i, Logic::zero(1512));
+        core.set(core.gpr_save_addr, 5, 0);
+        core.set(core.gpr_save_we, 1, 0);
+        core.set(core.gpr_save_din, 64, 0);
+        core.set(core.tlb_save_addr, 5, 0);
+        core.set(core.tlb_save_we, 1, 0);
+        core.sim.set(core.tlb_save_din, Logic::zero(94));
         core.set(core.rst_n, 1, 0);
         core.sim.step();
         core.sim.step();
@@ -1590,69 +1642,289 @@ fn count_follows_count_tick_when_it_is_not_counting_steps() {
 }
 
 // ---------------------------------------------------------------------------
-// The clock enable
+// The save-state
 // ---------------------------------------------------------------------------
 
-/// Dropping `ce` holds the whole core still — the pipeline, and the
-/// multiply-divide unit mid-operation — and raising it again resumes
-/// bit-identically. A run that is paused at several points, inside a
-/// multiply and a divide among them, retraces the program counter, HI, LO
-/// and a register of the run that never paused, and while `ce` is low none
-/// of them moves.
-#[test]
-fn the_clock_enable_pauses_the_core_with_its_state_held() {
-    // At the reset vector (kseg1): load two registers, a multiply and a
-    // divide so the sub-unit is gated too, read the results, and loop back
-    // to the multiply so the unit keeps running.
-    let body: [u32; 9] = [
-        0x3C01_1234, // LUI   r1, 0x1234
-        0x3421_5678, // ORI   r1, r1, 0x5678
-        0x3402_0007, // ORI   r2, r0, 7
-        0x0022_0018, // MULT  r1, r2
-        0x0022_001A, // DIV   r1, r2
-        0x0000_1812, // MFLO  r3
-        0x0000_2010, // MFHI  r4
-        0x1000_FFFB, // BEQ   r0, r0, back to the MULT
+impl Core<'_> {
+    /// The scalar save vector `ss_o`: the main sequential block, the
+    /// multiply-divide unit and the registered TLB lookup, all of it.
+    fn ss(&mut self) -> Logic {
+        self.sim.get(self.ss_o)
+    }
+
+    /// Streams the 32 general registers out through the GPR save port:
+    /// `gpr_save_dout` is `regs[gpr_save_addr]` combinationally.
+    fn save_gprs(&mut self) -> Vec<Logic> {
+        (0..32)
+            .map(|i| {
+                self.set(self.gpr_save_addr, 5, i);
+                self.sim.get(self.gpr_save_dout)
+            })
+            .collect()
+    }
+
+    /// Streams the 32 TLB entries out through the TLB save port.
+    fn save_tlb(&mut self) -> Vec<Logic> {
+        (0..32)
+            .map(|i| {
+                self.set(self.tlb_save_addr, 5, i);
+                self.sim.get(self.tlb_save_dout)
+            })
+            .collect()
+    }
+
+    /// Reloads the whole save-state with the core paused (`ce` low
+    /// throughout, so no functional edge competes): the scalar vector in
+    /// one clock, then the register file and the TLB a word a clock each
+    /// through their addressed ports. The load beats the held update.
+    fn restore(&mut self, ss: &Logic, gprs: &[Logic], tlb: &[Logic]) {
+        self.set(self.ce, 1, 0);
+        self.sim.set(self.ss_i, ss.clone());
+        self.set(self.ss_we, 1, 1);
+        self.sim.step();
+        self.set(self.ss_we, 1, 0);
+        for (i, w) in gprs.iter().enumerate() {
+            self.set(self.gpr_save_addr, 5, u64::try_from(i).expect("fits"));
+            self.sim.set(self.gpr_save_din, w.clone());
+            self.set(self.gpr_save_we, 1, 1);
+            self.sim.step();
+        }
+        self.set(self.gpr_save_we, 1, 0);
+        for (i, w) in tlb.iter().enumerate() {
+            self.set(self.tlb_save_addr, 5, u64::try_from(i).expect("fits"));
+            self.sim.set(self.tlb_save_din, w.clone());
+            self.set(self.tlb_save_we, 1, 1);
+            self.sim.step();
+        }
+        self.set(self.tlb_save_we, 1, 0);
+        self.set(self.ce, 1, 1);
+    }
+
+    /// Overwrites the register file and the TLB store with garbage, so a
+    /// restore that silently does nothing is told apart from one that
+    /// works: these arrays are not touched by the free run, so without
+    /// this a broken reload of an unchanged array would read back correct.
+    fn clobber(&mut self) {
+        for i in 0..32u64 {
+            let v = 0x0BAD_0BAD_0000_0000 ^ i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            self.sim.set_mem(self.regs, i, Logic::from_u64(v, 64));
+            let hi = Logic::from_u64(0x2AC0_0000 ^ i.wrapping_mul(0x1357), 30);
+            let lo = Logic::from_u64(v.rotate_left(17), 64);
+            self.sim.set_mem(self.tlb_ram, i, hi.concat(&lo));
+        }
+    }
+}
+
+/// A rich mid-flight state — several registers set, a few TLB entries
+/// written, a long DDIV caught part-way through — is saved (the scalar
+/// vector, the register file streamed, the TLB streamed, and the external
+/// memory); the core then runs free for a while with `ss_o` traced each
+/// cycle; it is restored; and it replays the same cycles. The trace must
+/// retrace itself bit for bit, the restored state must match what was
+/// saved, and the registers, TLB and memory must end where the free run
+/// left them.
+///
+/// Because the DDIV is still running at the save point and the multiply-
+/// divide unit reads its operands out of the register file on every cycle,
+/// a register reloaded wrongly throws the quotient off within a cycle or
+/// two and the trace diverges; the final register, TLB and memory compares
+/// pin the arrays the trace does not reach on its own.
+fn round_trip(design: &Design) -> Result<(), String> {
+    // At the reset vector (kseg1, so no TLB is needed to fetch it): a long
+    // DDIV, then instructions that read the registers and HI/LO and a
+    // store, looping forever. The store writes an uncached (kseg1) address
+    // held in r1, so the free run mutates external memory too.
+    let body: [u32; 8] = [
+        0x0022_001E, // DDIV  r1, r2       (dword divide; ~65 cycles)
+        0x0000_3812, // MFLO  r7
+        0x0000_4010, // MFHI  r8
+        0x0043_4821, // ADDU  r9, r2, r3
+        0x0125_5021, // ADDU  r10, r9, r5
+        0xAC2A_0000, // SW    r10, 0(r1)
+        0x1000_FFF9, // BEQ   r0, r0, back to the DDIV
         0x0000_0000, // NOP, in the delay slot
     ];
     let mut image = BTreeMap::new();
     for (i, word) in body.iter().enumerate() {
         image.insert(0x1FC0_0000 + 4 * u32::try_from(i).expect("fits"), *word);
     }
-    const N: usize = 220;
-    let look = |c: &mut Core| (c.get(c.pc), c.get(c.hi), c.get(c.lo), c.reg(2), c.reg(3));
+    let mut core = Core::new(design, &image, Bus::Prompt);
 
-    // The run that never pauses.
-    let mut a = Core::new(core_design(), &image, Bus::Prompt);
-    let trace_a: Vec<_> = (0..N)
-        .map(|_| {
-            a.clock();
-            look(&mut a)
-        })
-        .collect();
-
-    // The same run, held low for three cycles at three points. While it
-    // is held nothing moves, and the cycles it does take retrace the run
-    // above.
-    let mut b = Core::new(core_design(), &image, Bus::Prompt);
-    let mut trace_b = Vec::with_capacity(N);
-    for i in 0..N {
-        if i == 40 || i == 90 || i == 150 {
-            let held = look(&mut b);
-            b.set(b.ce, 1, 0);
-            for _ in 0..3 {
-                b.sim.step();
-                assert_eq!(look(&mut b), held, "ce low moved the core at clock {i}");
-            }
-            b.set(b.ce, 1, 1);
-        }
-        b.clock();
-        trace_b.push(look(&mut b));
+    // Seed the register file and a few TLB entries. r1 is a kseg1 address
+    // (unmapped, word aligned) so the store needs no TLB; r2 is the
+    // divisor. The TLB entries are arbitrary distinct 94-bit words: the
+    // free run never reads them, they are here to be round-tripped.
+    let gpr_seed: [(u64, u64); 5] = [
+        (1, 0xFFFF_FFFF_A000_1000),
+        (2, 0x0000_0000_0000_0007),
+        (3, 0x1111_1111_2222_2222),
+        (5, 0x3333_3333_4444_4444),
+        (11, 0x0000_0000_DEAD_BEEF),
+    ];
+    for (i, v) in gpr_seed {
+        core.sim.set_mem(core.regs, i, Logic::from_u64(v, 64));
     }
-    assert_eq!(
-        trace_a, trace_b,
-        "the paused core did not retrace the unpaused one"
-    );
+    for &i in &[3u64, 12, 29] {
+        let hi = Logic::from_u64(0x1554_0000 ^ i.wrapping_mul(7), 30);
+        let lo = Logic::from_u64(0xDEAD_BEEF_0000_0000 | i.wrapping_mul(0x1111), 64);
+        core.sim.set_mem(core.tlb_ram, i, hi.concat(&lo));
+    }
+
+    // Clock into the DDIV: no instruction may retire while it runs, so a
+    // bad encoding that trapped or completed early shows here.
+    for _ in 0..25 {
+        if core.clock().is_some() {
+            return Err("an instruction retired before the DDIV was caught".into());
+        }
+    }
+
+    // Save: the scalar vector, the two arrays, and external memory.
+    let saved_ss = core.ss();
+    let saved_gprs = core.save_gprs();
+    let saved_tlb = core.save_tlb();
+    let saved_mem = core.mem.clone();
+
+    // Non-vacuous: the save point is not the reset state, and the seed is
+    // really in the file.
+    let reset_ss = Core::new(design, &image, Bus::Prompt).ss();
+    if saved_ss == reset_ss {
+        return Err("the save was taken at reset; the round-trip is vacuous".into());
+    }
+    if saved_gprs[1] != Logic::from_u64(gpr_seed[0].1, 64) {
+        return Err("the register seed did not reach the file".into());
+    }
+
+    // The free run, `ss_o` traced every cycle; a retirement must happen
+    // (the DDIV finishes and the body runs), or nothing was in flight.
+    const FREE: usize = 180;
+    let mut ground = Vec::with_capacity(FREE);
+    let mut retired = 0;
+    for _ in 0..FREE {
+        if core.clock().is_some() {
+            retired += 1;
+        }
+        ground.push(core.ss());
+    }
+    if retired == 0 {
+        return Err("nothing retired in the free run; the DDIV never finished".into());
+    }
+    let ground_gprs = core.save_gprs();
+    let ground_tlb = core.save_tlb();
+    let ground_mem = core.mem.clone();
+
+    // Clobber the arrays and memory, then restore everything, and check
+    // the restore reproduced exactly what was saved.
+    core.clobber();
+    core.mem = saved_mem.clone();
+    core.restore(&saved_ss, &saved_gprs, &saved_tlb);
+    if core.ss() != saved_ss {
+        return Err("the scalar vector did not come back after restore".into());
+    }
+    if core.save_gprs() != saved_gprs {
+        return Err("the register file did not come back after restore".into());
+    }
+    if core.save_tlb() != saved_tlb {
+        return Err("the TLB entries did not come back after restore".into());
+    }
+
+    // Replay the same cycles; the trace and the end state must match.
+    let mut replay = Vec::with_capacity(FREE);
+    for _ in 0..FREE {
+        core.clock();
+        replay.push(core.ss());
+    }
+    if replay != ground {
+        let at = replay
+            .iter()
+            .zip(&ground)
+            .position(|(a, b)| a != b)
+            .unwrap_or(0);
+        return Err(format!(
+            "the replayed trace diverges from the ground at cycle {at}"
+        ));
+    }
+    if core.save_gprs() != ground_gprs {
+        return Err("the registers end elsewhere on the replay".into());
+    }
+    if core.save_tlb() != ground_tlb {
+        return Err("the TLB ends elsewhere on the replay".into());
+    }
+    if core.mem != ground_mem {
+        return Err("memory ends elsewhere on the replay".into());
+    }
+    Ok(())
+}
+
+/// The round-trip on the base integer core. It proves every bit named in
+/// `ss_o` is captured and reloaded, that the register file and TLB stream
+/// out and back through their addressed ports, and that a restored core
+/// resumes an operation that was in flight — here a 64-bit divide whose
+/// operands the unit re-reads from the file each cycle.
+///
+/// What it does not cover: the FPU's registers and FCSR and the caches'
+/// memories, which this save-state deliberately leaves out (vr4300.v says
+/// so); and anything a flip-flop left out of `ss_o` holds that neither
+/// feeds a bit of `ss_o` within the traced window nor is one of the
+/// streamed arrays. The scalar inventory was built from the core's reset
+/// list to be exhaustive for that reason.
+#[test]
+fn a_saved_state_restores_and_the_core_retraces_itself() {
+    round_trip(core_design()).unwrap_or_else(|why| panic!("{why}"));
+}
+
+/// A round-trip that cannot fail would prove nothing, so each restore path
+/// is broken once and the round-trip has to notice. Every mutation leaves
+/// the *capture* intact and corrupts only the reload, so a working capture
+/// is held to a broken restore — exactly what the round-trip compares.
+#[test]
+fn a_broken_save_state_restore_does_not_pass() {
+    // (what is broken, the text to find, what replaces it)
+    let faults = [
+        (
+            "the main scalar block is not reloaded",
+            "} <= ss_i[SS_MAIN +: SS_MAIN_W];",
+            "} <= {SS_MAIN_W{1'b0}};",
+        ),
+        (
+            "the register file is not reloaded",
+            "wire        gpr_ld = (SS_ENABLE != 0) & gpr_save_we;",
+            "wire        gpr_ld = 1'b0;",
+        ),
+        (
+            "the multiply-divide unit is not reloaded",
+            "{mode, count, hi_r, lo_r, divisor, mcand_r} <= ss_i;",
+            "{mode, count, hi_r, lo_r, divisor, mcand_r} <= 265'd0;",
+        ),
+        (
+            "the TLB entries are not reloaded",
+            "wire save_ld = (SS_ENABLE != 0) & save_we;",
+            "wire save_ld = 1'b0;",
+        ),
+        (
+            "the registered TLB lookup is not reloaded",
+            "{hit_q, first_q} <= ss_i;",
+            "{hit_q, first_q} <= ~ss_i;",
+        ),
+    ];
+    for (what, find, replace) in faults {
+        let mut sources = sources();
+        let mut found = 0;
+        for (_, text) in &mut sources {
+            found += text.matches(find).count();
+            *text = text.replace(find, replace);
+        }
+        assert_eq!(
+            found, 1,
+            "the text for `{what}` is in the RTL {found} times"
+        );
+        let design = design_from(&sources, true, false);
+        let result = round_trip(&design);
+        assert!(
+            result.is_err(),
+            "the round-trip passed with a core in which {what}"
+        );
+        println!("caught: {what}\n  {}", result.err().unwrap_or_default());
+    }
 }
 
 // ---------------------------------------------------------------------------

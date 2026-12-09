@@ -41,7 +41,13 @@
 //   every entry matches page zero of address space zero and holds
 //   whatever frames the RAM powers up with. Software that uses the TLB
 //   writes all 32 entries first, on this core as on the part.
-module vr4300_tlb (
+module vr4300_tlb #(
+    // 1 arms the save-state restore. The capture `ss_o`/`save_dout` and
+    // the clock enable `ce` are present either way; at the default 0 the
+    // restore writes are compile-time dead, so the entry RAM keeps
+    // inferring as a one-write-port RAM.
+    parameter SS_ENABLE = 0
+) (
     input  wire        clk,
     input  wire        rst_n,
     // Clock enable: low holds every entry and the registered lookup, so
@@ -75,8 +81,27 @@ module vr4300_tlb (
     output wire [7:0]  rasid,
     output wire        rg,
     output wire [24:0] rlo0,
-    output wire [24:0] rlo1
+    output wire [24:0] rlo1,
+
+    // Save-state. The registered lookup (`hit_q`, `first_q`) is a handful
+    // of bits and rides the core's `ss_*` vector: `ss_o` is {hit_q,
+    // first_q}, restored from `ss_i` on `ss_we`. The 32 entries are far
+    // too wide for a parallel port, so they stream one at a time: with
+    // `save_addr` selecting an entry, `save_dout` is its 94 bits — the
+    // same {mask, r, vpn2, asid, g, lo0, lo1} the RAM holds — and raising
+    // `save_we` (with `ce` low) writes `save_din` into both the RAM and
+    // that entry's match flip-flops at once, keeping the two faces of an
+    // entry in step. Every such write is gated by SS_ENABLE.
+    output wire [5:0]  ss_o,
+    input  wire [5:0]  ss_i,
+    input  wire        ss_we,
+    input  wire [4:0]  save_addr,
+    input  wire        save_we,
+    input  wire [93:0] save_din,
+    output wire [93:0] save_dout
 );
+    wire ss_load = (SS_ENABLE != 0) & ss_we;
+    wire save_ld = (SS_ENABLE != 0) & save_we;
     // Each mask bit covers two bits of the page number.
     function [11:0] spread;
         input [5:0] m;
@@ -109,6 +134,14 @@ module vr4300_tlb (
                     vpn2 <= 27'd0;
                     asid <= 8'd0;
                     g    <= 1'b0;
+                end else if (save_ld && (save_addr == gi)) begin
+                    // The same {mask, r, vpn2, asid, g} fields the RAM
+                    // write below stores in save_din[93:50].
+                    mask <= save_din[93:88];
+                    r    <= save_din[87:86];
+                    vpn2 <= save_din[85:59];
+                    asid <= save_din[58:51];
+                    g    <= save_din[50];
                 end else if (ce && we && widx == gi) begin
                     mask <= wmask;
                     r    <= wr;
@@ -140,6 +173,8 @@ module vr4300_tlb (
         if (!rst_n) begin
             hit_q   <= 1'b0;
             first_q <= 5'd0;
+        end else if (ss_load) begin
+            {hit_q, first_q} <= ss_i;
         end else if (ce) begin
             hit_q   <= |match;
             first_q <= first;
@@ -148,15 +183,29 @@ module vr4300_tlb (
 
     assign hit  = hit_q;
     assign hidx = first_q;
+    assign ss_o = {hit_q, first_q};
 
     // -----------------------------------------------------------------
     // The whole entry, for the frames and for TLBR.
     // -----------------------------------------------------------------
     reg [93:0] ram [0:31];
 
+    // The save port borrows the one write port as a single muxed write
+    // statement (one address, one datum, one enable), the way the SNES
+    // cartridge-SRAM and ppu2c02 OAM ports do, so the entry RAM stays a
+    // one-write-port RAM and does not fall back to flip-flops. Splitting
+    // this into two `if`/`else if` write statements de-RAMs it even when
+    // the save path is dead. At SS_ENABLE = 0 `save_ld` is constant zero,
+    // so the mux folds to `if (ce && we) ram[widx] <= {...}`.
+    wire        ram_we = save_ld ? 1'b1      : (ce & we);
+    wire [4:0]  ram_wa = save_ld ? save_addr : widx;
+    wire [93:0] ram_wd = save_ld ? save_din
+                                 : {wmask, wr, wvpn2_kept, wasid, wg, wlo0, wlo1};
     always @(posedge clk) begin
-        if (ce && we) ram[widx] <= {wmask, wr, wvpn2_kept, wasid, wg, wlo0, wlo1};
+        if (ram_we) ram[ram_wa] <= ram_wd;
     end
+
+    assign save_dout = (SS_ENABLE != 0) ? ram[save_addr] : 94'd0;
 
     wire [4:0]  raddr = raddr_sel ? first_q : ridx;
     wire [93:0] rd    = ram[raddr];

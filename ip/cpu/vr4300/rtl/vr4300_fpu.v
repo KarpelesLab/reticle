@@ -77,7 +77,8 @@ module vr4300_fpu (
     input  wire        rst_n,
     // Clock enable: low holds every flip-flop and register here, so the
     // core's `ce` pauses the operation in flight with its state preserved.
-    // The register file keeps its single-write-port shape under it.
+    // The register file keeps its single-write-port shape under it. This
+    // unit's state is not part of the save-state (see vr4300.v's note).
     input  wire        ce,
 
     input  wire [31:0] ir,
