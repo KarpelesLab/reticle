@@ -178,9 +178,14 @@ fn a_placement_seed_chooses_the_placement() {
 /// exited 0 after giving up, which is what it did: the "NOT FULLY ROUTED"
 /// was a warning, and four builds of the language corpus that exited 0
 /// that way were taken for built. It now pins an exit status of failure,
-/// with the error saying so, and the bitstream still written for
-/// `--decode` to read. Would catch a failure that exits 0 again, or one
-/// that stops writing the file to look at.
+/// with the error saying so. It also pinned the bitstream still being
+/// written, for `--decode` to read; 338f80c4 changed that on purpose,
+/// after an unrouted `.bit` loaded on an XC7A100T configured, raised
+/// DONE and did nothing, which read as a hardware fault. The flow now
+/// writes no `.bit` or `.bin` unless every signal with a reader is
+/// routed (the decode report reads the frames held in memory), and this
+/// test pins that instead. Would catch a failure that exits 0 again, or
+/// an unrouted build that leaves a bitstream on the user's path.
 #[test]
 fn a_route_that_does_not_converge_is_placed_again() {
     let Some(root) = chipdb() else { return };
@@ -226,7 +231,8 @@ fn a_route_that_does_not_converge_is_placed_again() {
         stderr.contains("error: the design is NOT FULLY ROUTED"),
         "{stderr}"
     );
-    assert!(out.join("dut.bit").is_file(), "{stderr}");
+    assert!(!out.join("dut.bit").exists(), "{stderr}");
+    assert!(!out.join("dut.bin").exists(), "{stderr}");
     let again: Vec<&str> = stderr
         .lines()
         .filter(|line| line.contains("placing again with seed"))
