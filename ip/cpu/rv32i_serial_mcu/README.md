@@ -95,22 +95,59 @@ module in the same cycle. It was written that way against `rv32i`, whose
 that combinationally into `dmem_ready` and `dmem_rdata`, and registering
 both took the example from 2332 LUTs and 470 flip-flops to 2240 and 541.
 With `rv32i_serial` it is what keeps the MCU out of the depth altogether:
-the example maps to **16** LUT levels on an ECP5, which is the core's own
-figure (`ip/cpu/rv32i_serial/README.md`, `CHUNK = 4`, `CSR = 1`).
+the example maps to **13** LUT levels on an ECP5, which is the core's own
+figure (`ip/cpu/rv32i_serial/README.md`, `CHUNK = 4`, `CSR = 1`), and the
+latest path of every routed and timed build is the core's, never this
+module's.
 
 The two core ports share the RAM's one port. A data access has it while
 the core asks for one, chosen on `dmem_req` alone so that no decode sits
 in front of the RAM's address; a fetch waits. `rv32i_serial` (like
 `rv32i`) fetches and accesses data in different states, so it never waits.
 
-**Whether 16 levels close 60 MHz on an ECP5 is not known.**
-`docs/fpga-trellis.md` found 19 levels too many for 60 MHz on that part
-and 12 enough, and Reticle's ECP5 delay model counts levels rather than
-nanoseconds, so there is no slack figure to quote. The example runs the
-MCU at half the board clock (`SYS_DIV = 2`, 30 MHz) for its first
-bring-up, and builds at 60 MHz too (`SYS_DIV = 1`; the bitstream decodes
-with 0 unexplained bits) for the board to answer. With `CSR = 0` the core
-is 12 levels, the depth that was enough, at the price of the interrupts.
+**What it was timed at.** Placed, routed and timed on 2026-12-10, the
+example (`examples/rv32_mcu`, `SYS_DIV = 1`, so the MCU on the board's
+clock) by every analysis Reticle has:
+
+| Target | Analysis | `CHUNK = 4`, `CSR = 1` | `CSR = 0` |
+|--------|----------|------------------------|-----------|
+| Artix-7 XC7A35T, grade 1 (Basys 3) | routed, delays fitted to Vivado's timer | 8.27 ns, 121 MHz | 7.80 ns, 128 MHz |
+| iCE40 HX8K | the bitstream, IceStorm's slow corner | 25.29 ns, 39.5 MHz | 20.24 ns, 49.4 MHz |
+| iCE40 UP5K | the same | 67.28 ns, 14.9 MHz | 53.42 ns, 18.7 MHz |
+| ECP5 LFE5U-12F | **none**: lookup-table levels only | 13 levels | 10 levels |
+
+With `CSR = 1` the latest path is the same on all three timed parts: from
+`state` (or a decode flip-flop) through the operand selection — the
+immediate's chunk multiplexer — the ALU's adder, the branch condition and
+the misaligned-branch check (`late_trap`), back into `state`'s enable.
+Without CSRs there is no such check and the latest path is the register
+store's read through the ALU into its own write data.
+`examples/rv32_mcu/README.md`, "The clock", has the rest.
+
+**What would shorten it**, measured on a copy of the core and not made to
+it here (the core is its own package): (1) raise the misaligned-branch
+trap at the prime clock of `EXEC2`, from the registered `taken_q`, rather
+than at `EXEC`'s last step from the adder's `taken_f` — a branch always
+has an `EXEC2`, and nothing has moved by its prime; and (2) hold the
+immediate in a 32-bit shift register loaded on every pass's prime clock
+and shifted a chunk a step, so the ALU's operand is a flip-flop rather
+than a format multiplexer and a chunk multiplexer. With both: the ECP5
+and iCE40 depth 13 → **10**, the UP5K 14.9 → 19.4 MHz, the HX8K 39.5 →
+51.8 MHz, 32 flip-flops more and the same lookup tables; the Artix-7 is
+then limited by the register store's own read-to-write path (8.05 ns).
+(1) alone gives 17.1 and 44.0 MHz and no change of depth. The copy ran
+the selftest in simulation to the same output in the same 199 980
+clocks; the misaligned branch it moves was not exercised by that, and
+nothing else was run on it.
+
+**Whether 13 levels close 60 MHz on an ECP5 is not known.**
+`docs/fpga-trellis.md` measured 12 levels working at 60 MHz on that part
+and 19 failing, and Reticle's ECP5 flow has no delay model, so there is
+no slack figure to quote. The example runs the MCU at half the board
+clock (`SYS_DIV = 2`, 30 MHz) on a Cynthion, and builds at 60 MHz too
+(`SYS_DIV = 1`; the bitstream decodes with 0 unexplained bits) for the
+board to answer. On a Basys 3 it runs undivided at 100 MHz, which the
+routed analysis supports with 17 % to spare.
 
 At `CHUNK = 4` an instruction takes 10 to 20 clocks plus this module's
 one wait state per access: the selftest takes 199 980 clocks here, against
@@ -159,20 +196,20 @@ is the part C depends on.
 
 ## 5. What it costs
 
-Measured by `reticle fpga --bitstream` on `examples/rv32_mcu` for the
-Cynthion's `ecp5-12f-CABGA256`, the defaults above but four GPIO outputs,
+Measured by `reticle fpga --bitstream` on `examples/rv32_mcu` (2026-12-10)
+for the Cynthion's `ecp5-12f-CABGA256`, the defaults above but four GPIO outputs,
 two inputs and a two-bit payload address, against the core alone (its
 README's table, `CHUNK = 4`, `CSR = 1`, same part):
 
 | Resource | Example | Core alone | MCU and payload | LFE5U-12F has |
 |----------|---------|------------|-----------------|---------------|
-| `LUT4` | 812 | 578 | 234 | 12144 |
+| `LUT4` | 796 | 553 | 243 | 12144 |
 | `CCU2C` | 55 | 14 | 41 | — |
-| `TRELLIS_FF` | 379 | 198 | 181 | 12144 |
+| `TRELLIS_FF` | 413 | 232 | 181 | 12144 |
 | `DP16KD` | 6 | 2 | 4 | 32 |
 | global clocks | 2 | | | 16 |
 | pads | 9 | | | 197 |
-| depth | 16 | 16 | — | |
+| depth | 13 | 13 | — | |
 
 The four block RAMs of the MCU's share are the firmware RAM, one per byte
 lane, each a 2048 x 9 block of which 1024 words are used (so 8 KiB costs
@@ -187,8 +224,8 @@ the MCU alone, with every option at its default, on LUT4, LUT6, an iCE40
 HX1K and an ECP5.
 
 On a Basys 3 (`xc7a35t-cpg236`, the same example with the parameters
-`board/basys3.rcf` names) it is 629 LUT6 at depth 10, 22 CARRY4, 298
-flip-flops and 4 SRL16E, with the firmware RAM in one initialised
+`board/basys3.rcf` names, `SYS_DIV = 1` among them) it is 605 LUT6 at
+depth 7, 22 CARRY4, 332 flip-flops and 4 SRL16E, with the firmware RAM in one initialised
 RAMB36E1 and the register store in two RAMB18E1; that bitstream too
 decodes with 0 unexplained bits, and has not been loaded either.
 
@@ -217,10 +254,16 @@ Checked, by `tests/ip_rv32i_serial_mcu.rs`:
 - the ECP5 flow maps the example with no warning, every cell a device
   primitive, and the firmware byte for byte in the four lanes' `INITVAL`s.
 
-Checked by hand, once, and not by a test: `reticle fpga --bitstream` on the
-example places, routes and writes a bitstream in which all 31488 set bits
-decode back through the database, with 0 unexplained, into exactly the
-arcs the router chose (31812 at `SYS_DIV = 1`, and 48074 for the Basys 3).
+Checked by `tests/rv32i_serial_timing.rs` (each skipping, with the
+reason, without its database): `reticle fpga --bitstream` on the example
+places, routes and writes a bitstream in which every set bit decodes back
+through the database, with 0 unexplained, into exactly the arcs the
+router chose — for the Cynthion (31462 bits on 2026-12-10), the Basys 3
+(44778) and an iCE40 UP5K and HX8K — and the timing figures in §3 stay
+within a tenth of what was measured: the Basys 3's routed estimate at
+most 9.0 ns of its 10, the iCE40s' at least 13.5 and 35 MHz, the ECP5's
+depth at most 13, with the Cynthion's divider held at 2 while it is more
+than 12.
 
 Only read, not measured: **anything on silicon.** No board has run this.
 In particular the order of a block RAM's initial contents on an ECP5 is
