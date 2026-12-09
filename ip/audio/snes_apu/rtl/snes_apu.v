@@ -101,7 +101,13 @@ module snes_apu #(
     // 1: with the DSP. 0: without it — $F3 reads zero and the audio
     // output is silence at 32 kHz, the processor, the RAM, the timers
     // and the ports being exactly what they are with it.
-    parameter DSP           = 1
+    parameter DSP           = 1,
+    // Build the save-state ports below. At the default 0 they compile out:
+    // the sub-cores' `ss_we` is held low, the DSP's and this module's
+    // addressed memory ports fold away and the 64 KiB RAM keeps its single
+    // read/write port, so the module is byte-for-byte the one without it.
+    // `snes_console` takes the default; the save-state test sets it to 1.
+    parameter SS_ENABLE     = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -121,8 +127,92 @@ module snes_apu #(
     output wire [15:0] audio_r,
     // High, and it stays high, once the DSP has been asked for a sample
     // before it finished the one before: `aclk_en` is too fast for it.
-    output wire        dsp_overrun
+    output wire        dsp_overrun,
+
+    // -----------------------------------------------------------------
+    // Save-state (dead unless SS_ENABLE is non-zero)
+    //
+    // `ss_o`/`ss_i` carry every scalar flip-flop the module and its
+    // sub-cores hold that is not in a block RAM: the `spc700`'s own vector,
+    // the `sdsp`'s, and this module's glue (the phase, the registered
+    // processor bus, the processor's last-read byte, CONTROL's `rom_en`,
+    // `timer_en` and `dsp_addr`, the three port files, the timer dividers,
+    // the sample divider and the three timers). Reading `ss_o` is
+    // combinational; to restore, drive `ss_i` with a value previously read
+    // and raise `ss_we` for one clock with `aclk_en` low — the load beats
+    // the frozen functional update. The caller must have frozen the module
+    // (`aclk_en` held low) long enough for the DSP to finish its sample and
+    // park idle, which is when the DSP's save is valid.
+    //
+    // The 64 KiB RAM (the echo buffer included) and the DSP's three
+    // memories are too RAM-shaped to ride the vector, so each has an
+    // addressed port that borrows the memory's one read/write port: raise
+    // `ss_ram_re` for a byte to read it (`ss_ram_rdata` a clock behind the
+    // address), `ss_ram_we` to write it; the DSP's `regs`/`vst`/`fir` pass
+    // straight through to `sdsp`'s own ports. Width `SS_W` = 2616.
+    output wire [2615:0] ss_o,
+    input  wire [2615:0] ss_i,
+    input  wire          ss_we,
+
+    input  wire [15:0]  ss_ram_addr,
+    input  wire         ss_ram_re,
+    input  wire         ss_ram_we,
+    input  wire [7:0]   ss_ram_wdata,
+    output wire [7:0]   ss_ram_rdata,
+
+    input  wire [6:0]   ss_dsp_reg_addr,
+    input  wire         ss_dsp_reg_we,
+    input  wire [7:0]   ss_dsp_reg_din,
+    output wire [7:0]   ss_dsp_reg_dout,
+
+    input  wire [2:0]   ss_dsp_vst_addr,
+    input  wire         ss_dsp_vst_we,
+    input  wire [142:0] ss_dsp_vst_din,
+    output wire [142:0] ss_dsp_vst_dout,
+
+    input  wire [2:0]   ss_dsp_fir_addr,
+    input  wire         ss_dsp_fir_we,
+    input  wire [29:0]  ss_dsp_fir_din,
+    output wire [29:0]  ss_dsp_fir_dout
 );
+    // -----------------------------------------------------------------
+    // Save-state layout — the width of each sub-core's vector, this
+    // module's glue, and the bit offset of every field.
+    // -----------------------------------------------------------------
+    localparam SS_SPC_W   = 97;    // spc700.ss_o
+    localparam SS_DSP_W   = 2299;  // sdsp.ss_o (its memories stream apart)
+    localparam SS_AGLUE_W = 220;   // this module's own flip-flops
+    localparam SS_SPC     = 0;
+    localparam SS_DSP     = SS_SPC + SS_SPC_W;     // 97
+    localparam SS_AGLUE   = SS_DSP + SS_DSP_W;     // 2396
+    localparam SS_W       = SS_AGLUE + SS_AGLUE_W; // 2616
+
+    localparam A_PHASE    = SS_AGLUE + 0;    // phase
+    localparam A_QADDR    = SS_AGLUE + 1;    // q_addr     [15:0]
+    localparam A_QDOUT    = SS_AGLUE + 17;   // q_dout     [7:0]
+    localparam A_QRD      = SS_AGLUE + 25;   // q_rd
+    localparam A_QWE      = SS_AGLUE + 26;   // q_we
+    localparam A_MIDQ     = SS_AGLUE + 27;   // mid_q
+    localparam A_CPURAMQ  = SS_AGLUE + 28;   // cpu_ram_q  [7:0]
+    localparam A_ROMEN    = SS_AGLUE + 36;   // rom_en
+    localparam A_TIMEREN  = SS_AGLUE + 37;   // timer_en   [2:0]
+    localparam A_DSPADDR  = SS_AGLUE + 40;   // dsp_addr   [7:0]
+    localparam A_FROMCPU  = SS_AGLUE + 48;   // from_cpu   [31:0]
+    localparam A_FROMCPUQ = SS_AGLUE + 80;   // from_cpu_q [31:0]
+    localparam A_TOCPU    = SS_AGLUE + 112;  // to_cpu     [31:0]
+    localparam A_DIV8K    = SS_AGLUE + 144;  // div8k      [6:0]
+    localparam A_DIV64K   = SS_AGLUE + 151;  // div64k     [3:0]
+    localparam A_SAMPLEDV = SS_AGLUE + 155;  // sample_div [4:0]
+    localparam A_T0       = SS_AGLUE + 160;  // timer 0    [19:0]
+    localparam A_T1       = SS_AGLUE + 180;  // timer 1
+    localparam A_T2       = SS_AGLUE + 200;  // timer 2
+
+    wire ss_load   = (SS_ENABLE != 0) & ss_we;
+    wire ss_ram_wg = (SS_ENABLE != 0) & ss_ram_we;
+    wire ss_ram_rg = (SS_ENABLE != 0) & ss_ram_re;
+    // Force the restore data to a constant at SS_ENABLE = 0 so no restore
+    // mux is left reading an `ss_i` the plain console leaves undriven.
+    wire [2615:0] ss_i_g = (SS_ENABLE != 0) ? ss_i : 2616'd0;
     // -----------------------------------------------------------------
     // The processor, on every second audio clock.
     // -----------------------------------------------------------------
@@ -146,8 +236,11 @@ module snes_apu #(
         .addr(cpu_addr), .dout(cpu_dout), .din(cpu_din),
         .rd(cpu_rd), .we(cpu_we), .sync(cpu_sync),
         .sleeping(cpu_sleeping), .stopped(cpu_stopped),
-        // Save-state not yet brought out of the sound unit: hold it off.
-        .ss_o(), .ss_i(97'd0), .ss_we(1'b0)
+        // Save-state, brought up to the module port. The load on `ss_we`
+        // wins over `ce`, so pausing with `aclk_en` low is enough.
+        .ss_o(ss_o[SS_SPC +: SS_SPC_W]),
+        .ss_i(ss_i_g[SS_SPC +: SS_SPC_W]),
+        .ss_we(ss_load)
     );
 
     // The processor's address, data and strobes are functions of its
@@ -161,11 +254,23 @@ module snes_apu #(
     reg [7:0]  q_dout;
     reg        q_rd, q_we;
     always @(posedge clk) begin
-        q_addr <= cpu_addr;
-        q_dout <= cpu_dout;
-        q_rd   <= cpu_rd;
-        q_we   <= cpu_we;
+        if (ss_load) begin
+            q_addr <= ss_i_g[A_QADDR +: 16];
+            q_dout <= ss_i_g[A_QDOUT +: 8];
+            q_rd   <= ss_i_g[A_QRD];
+            q_we   <= ss_i_g[A_QWE];
+        end else begin
+            q_addr <= cpu_addr;
+            q_dout <= cpu_dout;
+            q_rd   <= cpu_rd;
+            q_we   <= cpu_we;
+        end
     end
+    assign ss_o[A_PHASE]     = phase;
+    assign ss_o[A_QADDR +: 16] = q_addr;
+    assign ss_o[A_QDOUT +: 8]  = q_dout;
+    assign ss_o[A_QRD]       = q_rd;
+    assign ss_o[A_QWE]       = q_we;
 
     wire rd_now = cpu_ce & q_rd;   // a read ends at this edge
     wire wr_now = cpu_ce & q_we;   // a write lands at this edge
@@ -186,21 +291,41 @@ module snes_apu #(
     wire        ram_we    = wr_now | dsp_mem_wr;
     wire [7:0]  ram_wdata = dsp_mem_wr ? dsp_mem_wdata : q_dout;
 
+    // The save stream borrows the one read/write port while the module is
+    // paused: its address wins over the running machine's, and it adds no
+    // second port. At SS_ENABLE = 0 both `ss_ram_*g` are constant zero, so
+    // these fold back to the plain machine's and the array stays block RAM.
+    wire        ss_ram_g   = ss_ram_wg | ss_ram_rg;
+    wire [15:0] ram_addr_e  = ss_ram_g ? ss_ram_addr : ram_addr;
+    wire        ram_we_e    = ram_we | ss_ram_wg;
+    wire [7:0]  ram_wdata_e = ss_ram_wg ? ss_ram_wdata : ram_wdata;
+
     reg [7:0] ram [0:65535];
     reg [7:0] ram_q;
     always @(posedge clk) begin
-        if (ram_we) ram[ram_addr] <= ram_wdata;
-        ram_q <= ram[ram_addr];
+        if (ram_we_e) ram[ram_addr_e] <= ram_wdata_e;
+        ram_q <= ram[ram_addr_e];
     end
+    // The read-back: the byte the last address named, one clock behind it.
+    // `ram_q` is the array's own output register — never loaded from a wire
+    // — so this is a tap, not a second read port.
+    assign ss_ram_rdata = ram_q;
 
     // The processor's byte: read at `cpu_mid`, out of the RAM the clock
     // after, and kept here while the DSP uses the RAM.
     reg       mid_q;
     reg [7:0] cpu_ram_q;
     always @(posedge clk) begin
-        mid_q <= cpu_mid;
-        if (mid_q) cpu_ram_q <= ram_q;
+        if (ss_load) begin
+            mid_q     <= ss_i_g[A_MIDQ];
+            cpu_ram_q <= ss_i_g[A_CPURAMQ +: 8];
+        end else begin
+            mid_q <= cpu_mid;
+            if (mid_q) cpu_ram_q <= ram_q;
+        end
     end
+    assign ss_o[A_MIDQ]        = mid_q;
+    assign ss_o[A_CPURAMQ +: 8] = cpu_ram_q;
 
     // -----------------------------------------------------------------
     // The boot ROM slot.
@@ -242,6 +367,14 @@ module snes_apu #(
             from_cpu   <= 32'h00000000;
             from_cpu_q <= 32'h00000000;
             to_cpu     <= 32'h00000000;
+        end else if (ss_load) begin
+            phase      <= ss_i_g[A_PHASE];
+            rom_en     <= ss_i_g[A_ROMEN];
+            timer_en   <= ss_i_g[A_TIMEREN +: 3];
+            dsp_addr   <= ss_i_g[A_DSPADDR +: 8];
+            from_cpu   <= ss_i_g[A_FROMCPU  +: 32];
+            from_cpu_q <= ss_i_g[A_FROMCPUQ +: 32];
+            to_cpu     <= ss_i_g[A_TOCPU    +: 32];
         end else begin
             if (aclk_en) phase <= ~phase;
             // The main processor writes when it likes; the sound
@@ -270,6 +403,12 @@ module snes_apu #(
             if (port_wr) from_cpu[{port_addr, 3'b000} +: 8] <= port_din;
         end
     end
+    assign ss_o[A_ROMEN]         = rom_en;
+    assign ss_o[A_TIMEREN  +: 3] = timer_en;
+    assign ss_o[A_DSPADDR  +: 8] = dsp_addr;
+    assign ss_o[A_FROMCPU  +: 32] = from_cpu;
+    assign ss_o[A_FROMCPUQ +: 32] = from_cpu_q;
+    assign ss_o[A_TOCPU    +: 32] = to_cpu;
 
     // -----------------------------------------------------------------
     // The timers.
@@ -280,11 +419,16 @@ module snes_apu #(
         if (!rst_n) begin
             div8k  <= 7'd0;
             div64k <= 4'd0;
+        end else if (ss_load) begin
+            div8k  <= ss_i_g[A_DIV8K  +: 7];
+            div64k <= ss_i_g[A_DIV64K +: 4];
         end else if (cpu_ce) begin
             div8k  <= div8k + 7'd1;
             div64k <= div64k + 4'd1;
         end
     end
+    assign ss_o[A_DIV8K  +: 7] = div8k;
+    assign ss_o[A_DIV64K +: 4] = div64k;
     wire tick8k  = cpu_ce & (div8k == 7'd127);
     wire tick64k = cpu_ce & (div64k == 4'd15);
 
@@ -298,19 +442,22 @@ module snes_apu #(
         .clk(clk), .rst_n(rst_n),
         .tick(tick8k & timer_en[0]), .start(timer_start[0]),
         .target_wr(io_wr & (io_reg == 4'hA)), .target(q_dout),
-        .out_rd(io_rd & (io_reg == 4'hD)), .out(t0_out)
+        .out_rd(io_rd & (io_reg == 4'hD)), .out(t0_out),
+        .ss_o(ss_o[A_T0 +: 20]), .ss_i(ss_i_g[A_T0 +: 20]), .ss_we(ss_load)
     );
     snes_apu_timer u_t1 (
         .clk(clk), .rst_n(rst_n),
         .tick(tick8k & timer_en[1]), .start(timer_start[1]),
         .target_wr(io_wr & (io_reg == 4'hB)), .target(q_dout),
-        .out_rd(io_rd & (io_reg == 4'hE)), .out(t1_out)
+        .out_rd(io_rd & (io_reg == 4'hE)), .out(t1_out),
+        .ss_o(ss_o[A_T1 +: 20]), .ss_i(ss_i_g[A_T1 +: 20]), .ss_we(ss_load)
     );
     snes_apu_timer u_t2 (
         .clk(clk), .rst_n(rst_n),
         .tick(tick64k & timer_en[2]), .start(timer_start[2]),
         .target_wr(io_wr & (io_reg == 4'hC)), .target(q_dout),
-        .out_rd(io_rd & (io_reg == 4'hF)), .out(t2_out)
+        .out_rd(io_rd & (io_reg == 4'hF)), .out(t2_out),
+        .ss_o(ss_o[A_T2 +: 20]), .ss_i(ss_i_g[A_T2 +: 20]), .ss_we(ss_load)
     );
 
     // -----------------------------------------------------------------
@@ -341,8 +488,10 @@ module snes_apu #(
     reg [4:0] sample_div;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) sample_div <= 5'd0;
+        else if (ss_load) sample_div <= ss_i_g[A_SAMPLEDV +: 5];
         else if (cpu_ce) sample_div <= sample_div + 5'd1;
     end
+    assign ss_o[A_SAMPLEDV +: 5] = sample_div;
     wire dsp_tick = cpu_ce & (sample_div == 5'd31);
 
     wire dsp_sel = io_page & (io_reg == 4'h3);
@@ -350,7 +499,7 @@ module snes_apu #(
     generate
         if (DSP != 0) begin : g_dsp
             wire dsp_busy;
-            sdsp u_dsp (
+            sdsp #(.SS_ENABLE(SS_ENABLE)) u_dsp (
                 .clk(clk), .rst_n(rst_n),
                 .tick(dsp_tick), .stall(aclk_en),
                 .mem_addr(dsp_mem_addr), .mem_rd(dsp_mem_rd),
@@ -367,10 +516,18 @@ module snes_apu #(
                 .reg_rdata(dsp_rdata),
                 .audio_valid(audio_valid), .audio_l(audio_l), .audio_r(audio_r),
                 .busy(dsp_busy), .overrun(dsp_overrun),
-                // Save-state not yet brought out of the sound unit: off.
-                .ss_o(), .ss_i(2299'd0), .ss_we(1'b0),
-                .ss_reg_addr(7'd0), .ss_reg_we(1'b0), .ss_reg_din(8'd0),
-                .ss_reg_dout()
+                // Save-state, brought up to the module port. The scalar
+                // vector loads on `ss_we`; the three memories stream
+                // through their own addressed ports.
+                .ss_o(ss_o[SS_DSP +: SS_DSP_W]),
+                .ss_i(ss_i_g[SS_DSP +: SS_DSP_W]),
+                .ss_we(ss_load),
+                .ss_reg_addr(ss_dsp_reg_addr), .ss_reg_we(ss_dsp_reg_we),
+                .ss_reg_din(ss_dsp_reg_din),   .ss_reg_dout(ss_dsp_reg_dout),
+                .ss_vst_addr(ss_dsp_vst_addr), .ss_vst_we(ss_dsp_vst_we),
+                .ss_vst_din(ss_dsp_vst_din),   .ss_vst_dout(ss_dsp_vst_dout),
+                .ss_fir_addr(ss_dsp_fir_addr), .ss_fir_we(ss_dsp_fir_we),
+                .ss_fir_din(ss_dsp_fir_din),   .ss_fir_dout(ss_dsp_fir_dout)
             );
         end else begin : g_no_dsp
             assign dsp_mem_addr = 16'h0000;
@@ -382,6 +539,13 @@ module snes_apu #(
             assign audio_l      = 16'h0000;
             assign audio_r      = 16'h0000;
             assign dsp_overrun  = 1'b0;
+            // No DSP: its save slots read back zero and its memory ports
+            // are tied off, so the module's vector width is the same
+            // either way.
+            assign ss_o[SS_DSP +: SS_DSP_W] = {SS_DSP_W{1'b0}};
+            assign ss_dsp_reg_dout = 8'h00;
+            assign ss_dsp_vst_dout = 143'd0;
+            assign ss_dsp_fir_dout = 30'd0;
         end
     endgenerate
 endmodule
@@ -396,19 +560,29 @@ module snes_apu_timer (
     input  wire       target_wr,
     input  wire [7:0] target,
     input  wire       out_rd,     // the output is being read
-    output reg  [3:0] out
+    output reg  [3:0] out,
+    // Save-state: {out, count, goal}. `ss_we` (gated above by SS_ENABLE)
+    // loads the three ahead of any functional update.
+    output wire [19:0] ss_o,
+    input  wire [19:0] ss_i,
+    input  wire        ss_we
 );
     reg  [7:0] goal;
     reg  [7:0] count;
     // Zero stands for 256, which eight bits of count reach by wrapping.
     wire [7:0] next = count + 8'd1;
     wire       hit  = tick & (next == goal);
+    assign ss_o = {out, count, goal};
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             goal  <= 8'h00;
             count <= 8'h00;
             out   <= 4'h0;
+        end else if (ss_we) begin
+            goal  <= ss_i[7:0];
+            count <= ss_i[15:8];
+            out   <= ss_i[19:16];
         end else begin
             if (target_wr) goal <= target;
             if (start) begin
