@@ -1,6 +1,5 @@
 == clocks
 3: warning F0113 clock `c2` has waveform {0 3}, and Reticle's timing holds only a period: half-cycle paths are timed as if it were even
-3: warning F0212 net `clk2` does not clock anything in `design_top`
 4: warning F0113 clock `virt` is virtual, which Reticle's timing has no way to hold: each delay against it is dropped, with a warning of its own
 5: warning F0113 clock `c2add`: `clk2` already has a clock, and Reticle's timing holds one a net, so this `-add` is dropped
 8: warning F0113 clock `g_scale` is on `div_reg[1]/Q`, one bit of a register, and Reticle's clocks are on whole nets: it is dropped, and what it clocks is untimed
@@ -32,7 +31,6 @@ bitstream_option CFGBVS=VCCO
 bitstream_option CONFIG_MODE=SPIx4
 bitstream_option CONFIG_VOLTAGE=3.3
 == delays
-3: warning F0212 net `clk2` does not clock anything in `design_top`
 4: warning F0113 clock `virt` is virtual, which Reticle's timing has no way to hold: each delay against it is dropped, with a warning of its own
 7: note F0114 `set_input_delay -min` needs nothing done here: Reticle's placement has no hold analysis
 8: warning F0113 `set_input_delay -clock virt` is not honoured: that clock has no net here, so this pad is timed in every domain from its buffer alone
@@ -50,7 +48,6 @@ input_delay clk 1.000 ["a$io3"]
 input_delay clk 1.000 ["be$io3"]
 input_delay clk 2.500 ["hi"]
 == exceptions
-3: warning F0212 net `clk2` does not clock anything in `design_top`
 6: warning F0113 `set_false_path` with both `-from` and `-to` is kept and not applied by the timing-driven placement, which cannot tell the paths between two ends apart
 8: note F0114 `set_false_path` between clocks needs nothing done here: Reticle's placement times no path between two clocks at all
 9: warning F0113 `set_false_path -through` is not honoured: Reticle names a path by its two ends alone, so those paths are timed as ordinary paths

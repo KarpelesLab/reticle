@@ -1274,7 +1274,7 @@ impl Constraints {
                     .with_span(clock.span),
                 );
             } else if !inside
-                && !clock_nets.iter().any(|n| n == &clock.net)
+                && !clock_reaches_a_sink(design, module, device, &clock.net, &clock_nets, 0)
                 && !self
                     .pins
                     .iter()
@@ -1971,6 +1971,99 @@ fn reaches_input_port(module: &Module, name: &str) -> bool {
         .port(name)
         .or_else(|| module.net_by_name(name).and_then(|n| module.port_of_net(n)))
         .is_some_and(|p| p.dir == PortDir::In)
+}
+
+/// Whether the net named `name` reaches a clock sink of `module` (one of
+/// `sinks`, its [`clock_driven_nets`]) directly, through continuous
+/// assignments, or through an input port of an instance into the module it
+/// instantiates.
+///
+/// The check runs on the elaborated design, before anything merges an alias
+/// into the net it copies or flattens the hierarchy, so a clock constrained
+/// on its pin and used as `assign sys_clk = clk; always @(posedge sys_clk)`
+/// clocks nothing *by name*: `clk` is no flip-flop's clock, `sys_clk` is.
+/// Comparing names alone told `examples/rv32_mcu` on the Basys 3 (built
+/// with `SYS_DIV = 1`) that its 100 MHz clock clocked nothing, while the
+/// timing analysis applied it to the whole processor. An assignment
+/// carries the clock whatever else its value reads — a gated clock still
+/// clocks what it reaches — and a submodule's port carries it into that
+/// module, where the same question is asked of the port's net.
+///
+/// `depth` bounds the descent: elaboration refuses recursive instantiation,
+/// and this only keeps a malformed design from recursing without end.
+fn clock_reaches_a_sink(
+    design: &Design,
+    module: &Module,
+    device: &Device,
+    name: &str,
+    sinks: &[String],
+    depth: usize,
+) -> bool {
+    let Some(start) = module.net_by_name(name) else {
+        return false;
+    };
+    let mut reached = vec![false; module.nets.len()];
+    mark_net(start, &mut reached);
+    // Continuous assignments, to a fixed point: an alias of an alias.
+    loop {
+        let mut grew = false;
+        for assign in &module.assigns {
+            let mut read = Vec::new();
+            collect_net_ids(module, assign.value, &mut read);
+            if !read
+                .iter()
+                .any(|n| reached.get(n.index()).copied().unwrap_or(false))
+            {
+                continue;
+            }
+            for net in assign.target.nets() {
+                if let Some(slot) = reached.get_mut(net.index())
+                    && !*slot
+                {
+                    *slot = true;
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let is_reached = |id: crate::ir::NetId| reached.get(id.index()).copied().unwrap_or(false);
+    if module
+        .nets
+        .iter()
+        .any(|(id, net)| is_reached(id) && sinks.iter().any(|s| s == net.name.as_str()))
+    {
+        return true;
+    }
+    if depth >= 64 {
+        return false;
+    }
+    for (_, instance) in module.instances.iter() {
+        let Some(child) = instance.module.id().and_then(|id| design.modules.get(id)) else {
+            continue;
+        };
+        let mut child_sinks: Option<Vec<String>> = None;
+        for (port, expr) in &instance.connections {
+            let mut read = Vec::new();
+            collect_net_ids(module, *expr, &mut read);
+            if !read.into_iter().any(is_reached) {
+                continue;
+            }
+            let Some(port) = child.port(port.as_str()).filter(|p| p.dir != PortDir::Out) else {
+                continue;
+            };
+            let Some(net) = child.nets.get(port.net) else {
+                continue;
+            };
+            let sinks = child_sinks.get_or_insert_with(|| clock_driven_nets(design, child, device));
+            if clock_reaches_a_sink(design, child, device, net.name.as_str(), sinks, depth + 1) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn clock_driven_nets(design: &Design, module: &Module, device: &Device) -> Vec<String> {
