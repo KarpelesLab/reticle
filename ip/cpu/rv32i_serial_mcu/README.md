@@ -95,7 +95,7 @@ module in the same cycle. It was written that way against `rv32i`, whose
 that combinationally into `dmem_ready` and `dmem_rdata`, and registering
 both took the example from 2332 LUTs and 470 flip-flops to 2240 and 541.
 With `rv32i_serial` it is what keeps the MCU out of the depth altogether:
-the example maps to **13** LUT levels on an ECP5, which is the core's own
+the example maps to **9** LUT levels on an ECP5, which is the core's own
 figure (`ip/cpu/rv32i_serial/README.md`, `CHUNK = 4`, `CSR = 1`), and the
 latest path of every routed and timed build is the core's, never this
 module's.
@@ -111,43 +111,65 @@ clock) by every analysis Reticle has:
 
 | Target | Analysis | `CHUNK = 4`, `CSR = 1` | `CSR = 0` |
 |--------|----------|------------------------|-----------|
-| Artix-7 XC7A35T, grade 1 (Basys 3) | routed, delays fitted to Vivado's timer | 8.27 ns, 121 MHz | 7.80 ns, 128 MHz |
-| iCE40 HX8K | the bitstream, IceStorm's slow corner | 25.29 ns, 39.5 MHz | 20.24 ns, 49.4 MHz |
-| iCE40 UP5K | the same | 67.28 ns, 14.9 MHz | 53.42 ns, 18.7 MHz |
-| ECP5 LFE5U-12F | **none**: lookup-table levels only | 13 levels | 10 levels |
+| Artix-7 XC7A35T, grade 1 (Basys 3) | routed, delays fitted to Vivado's timer | 8.43 ns, 119 MHz | 7.59 ns, 132 MHz |
+| iCE40 HX8K | the bitstream, IceStorm's slow corner | 19.24 ns, 52.0 MHz | 18.84 ns, 53.1 MHz |
+| iCE40 UP5K | the same | 55.81 ns, 17.9 MHz | 48.03 ns, 20.8 MHz |
+| ECP5 LFE5U-12F | **none**: lookup-table levels only | 9 levels | 9 levels |
 
-With `CSR = 1` the latest path is the same on all three timed parts: from
-`state` (or a decode flip-flop) through the operand selection — the
-immediate's chunk multiplexer — the ALU's adder, the branch condition and
-the misaligned-branch check (`late_trap`), back into `state`'s enable.
-Without CSRs there is no such check and the latest path is the register
-store's read through the ALU into its own write data.
+The latest path is now the register store's own, on every timed part
+and with or without CSRs: from its read port through the operand
+selection, the ALU's adder and the result selection into its write data
+(the iCE40 analysis ends it at the RAM's `WDATA`; on the Artix-7, built
+at a 6 ns constraint so that the analysis lists it, it starts at one
+`RAMB18E1` copy's `DOBDO`, whose clock-to-out is about a quarter of it).
 `examples/rv32_mcu/README.md`, "The clock", has the rest.
 
-**What would shorten it**, measured on a copy of the core and not made to
-it here (the core is its own package): (1) raise the misaligned-branch
-trap at the prime clock of `EXEC2`, from the registered `taken_q`, rather
-than at `EXEC`'s last step from the adder's `taken_f` — a branch always
-has an `EXEC2`, and nothing has moved by its prime; and (2) hold the
-immediate in a 32-bit shift register loaded on every pass's prime clock
-and shifted a chunk a step, so the ALU's operand is a flip-flop rather
-than a format multiplexer and a chunk multiplexer. With both: the ECP5
-and iCE40 depth 13 → **10**, the UP5K 14.9 → 19.4 MHz, the HX8K 39.5 →
-51.8 MHz, 32 flip-flops more and the same lookup tables; the Artix-7 is
-then limited by the register store's own read-to-write path (8.05 ns).
-(1) alone gives 17.1 and 44.0 MHz and no change of depth. The copy ran
-the selftest in simulation to the same output in the same 199 980
-clocks; the misaligned branch it moves was not exercised by that, and
-nothing else was run on it.
+**What shortened it.** With `CSR = 1` the latest path used to be from
+`state` (or a decode flip-flop) through the operand selection — the
+immediate's chunk multiplexer — the ALU's adder, the branch condition and
+the misaligned-branch check, back into `state`'s enable. Two changes to
+the core, both on 2026-12-10 and both held to every test of the core,
+took it off: (1) the misaligned-branch trap is decided at `EXEC2`'s prime
+clock from the registered comparison rather than at `EXEC`'s last step
+from the adder's — a branch always has an `EXEC2`, nothing has moved by
+its prime, and that clock becomes the trap pass's prime, so the trap
+takes the same clocks as before; (2) the immediate is a 32-bit shift
+register loaded at every pass's prime and moved a chunk a step, so the
+ALU's operand is a flip-flop rather than a format and a chunk
+multiplexer. Measured on this example, `CSR = 1`, at the default
+placement seed:
 
-**Whether 13 levels close 60 MHz on an ECP5 is not known.**
+| | before | (1) | (1) and (2) |
+|---|---|---|---|
+| Artix-7 | 8.36 ns | 7.97 ns | 8.43 ns |
+| iCE40 HX8K | 44.60 MHz | 45.80 MHz | 51.98 MHz |
+| iCE40 UP5K | 16.66 MHz | 16.95 MHz | 17.92 MHz |
+| ECP5 depth | 12 | 11 | 9 |
+| core alone, ECP5 | 587 `LUT4`, 232 FF | 585, 232 | 598, 264 |
+
+The Artix-7 row is within the placement's own spread: over the default
+seed and seeds 1 to 3 the three columns give 8.27..9.20 (mean 8.61),
+7.97..8.63 (8.17) and 7.97..8.43 (8.21) ns, so (2) buys nothing there
+and (1) about 0.4 ns; on the iCE40s and in depth (2) is most of the gain.
+(The first measurement of this example, on the core as it was before
+its RAM and `CSR = 0` changes, gave 8.27 ns, 39.5 and 14.9 MHz and 13
+levels, and a scratch copy with (1) and (2) gave 8.05 ns, 51.8 and 19.4
+MHz; the figures above are of the core as committed.) The selftest runs
+in the same 199 980 clocks: neither change moves a clock.
+
+**Whether 9 levels close 60 MHz on an ECP5 is not known.**
 `docs/fpga-trellis.md` measured 12 levels working at 60 MHz on that part
 and 19 failing, and Reticle's ECP5 flow has no delay model, so there is
-no slack figure to quote. The example runs the MCU at half the board
-clock (`SYS_DIV = 2`, 30 MHz) on a Cynthion, and builds at 60 MHz too
-(`SYS_DIV = 1`; the bitstream decodes with 0 unexplained bits) for the
-board to answer. On a Basys 3 it runs undivided at 100 MHz, which the
-routed analysis supports with 17 % to spare.
+no slack figure to quote. 9 is under 12, so the depth no longer forbids
+`SYS_DIV = 1`; the example still runs the MCU at half the board clock
+(`SYS_DIV = 2`, 30 MHz) on a Cynthion by default, because the path now
+starts and ends at a block RAM (whether the 12-level design's did was
+not checked), the iCE40 HX8K times it at 52 MHz rather than above 60,
+and the first board run should settle the block RAM contents at 30 MHz
+before a failure at 60 could be mistaken for them. It builds at 60 MHz
+too (`SYS_DIV = 1`; the bitstream decodes with 0 unexplained bits) for
+the board to answer. On a Basys 3 it runs undivided at 100 MHz, which
+the routed analysis supports with 16 % to spare.
 
 At `CHUNK = 4` an instruction takes 10 to 20 clocks plus this module's
 one wait state per access: the selftest takes 199 980 clocks here, against
@@ -203,13 +225,13 @@ README's table, `CHUNK = 4`, `CSR = 1`, same part):
 
 | Resource | Example | Core alone | MCU and payload | LFE5U-12F has |
 |----------|---------|------------|-----------------|---------------|
-| `LUT4` | 796 | 553 | 243 | 12144 |
+| `LUT4` | 829 | 598 | 231 | 12144 |
 | `CCU2C` | 55 | 14 | 41 | — |
-| `TRELLIS_FF` | 413 | 232 | 181 | 12144 |
+| `TRELLIS_FF` | 445 | 264 | 181 | 12144 |
 | `DP16KD` | 6 | 2 | 4 | 32 |
 | global clocks | 2 | | | 16 |
 | pads | 9 | | | 197 |
-| depth | 13 | 13 | — | |
+| depth | 9 | 9 | — | |
 
 The four block RAMs of the MCU's share are the firmware RAM, one per byte
 lane, each a 2048 x 9 block of which 1024 words are used (so 8 KiB costs
@@ -224,8 +246,8 @@ the MCU alone, with every option at its default, on LUT4, LUT6, an iCE40
 HX1K and an ECP5.
 
 On a Basys 3 (`xc7a35t-cpg236`, the same example with the parameters
-`board/basys3.rcf` names, `SYS_DIV = 1` among them) it is 605 LUT6 at
-depth 7, 22 CARRY4, 332 flip-flops and 4 SRL16E, with the firmware RAM in one initialised
+`board/basys3.rcf` names, `SYS_DIV = 1` among them) it is 603 LUT6 at
+depth 6, 22 CARRY4, 364 flip-flops and 4 SRL16E, with the firmware RAM in one initialised
 RAMB36E1 and the register store in two RAMB18E1; that bitstream too
 decodes with 0 unexplained bits, and has not been loaded either.
 
@@ -258,12 +280,12 @@ Checked by `tests/rv32i_serial_timing.rs` (each skipping, with the
 reason, without its database): `reticle fpga --bitstream` on the example
 places, routes and writes a bitstream in which every set bit decodes back
 through the database, with 0 unexplained, into exactly the arcs the
-router chose — for the Cynthion (31462 bits on 2026-12-10), the Basys 3
-(44778) and an iCE40 UP5K and HX8K — and the timing figures in §3 stay
-within a tenth of what was measured: the Basys 3's routed estimate at
-most 9.0 ns of its 10, the iCE40s' at least 13.5 and 35 MHz, the ECP5's
-depth at most 13, with the Cynthion's divider held at 2 while it is more
-than 12.
+router chose — for the Cynthion (32992 bits on 2026-12-10), the Basys 3
+(47006) and an iCE40 UP5K and HX8K — and the timing figures in §3 stay
+near what was measured: the Basys 3's routed estimate at most 9.0 ns of
+its 10 (measured 8.43), the iCE40s' at least 16 and 46.5 MHz (17.9 and
+52.0), the ECP5's depth at most 9, with the Cynthion's divider held at 2
+whenever it is more than 12.
 
 Only read, not measured: **anything on silicon.** No board has run this.
 In particular the order of a block RAM's initial contents on an ECP5 is
@@ -291,9 +313,10 @@ of a button press in the testbench, and the selftest's timer interval went
 from 2000 clocks to 8000, to leave the handler room (§3). Neither was
 wrong on `rv32i`; both were too tight for a core five times slower.
 
-`CSR = 0` builds the core without CSRs, traps or interrupts: about 220
-LUT4 less, and then the timer's compare and `irq_ext` reach nothing, crt0's
-`csrw mtvec` is a no-op, and `wfi` retires at once. Set `TIMER_EN = 0` with
+`CSR = 0` builds the core without CSRs, traps or interrupts: 164 LUT4
+less in the example (665 against 829, measured 2026-12-10), and then
+the timer's compare and `irq_ext` reach nothing, crt0's `csrw mtvec` is
+a no-op, and `wfi` retires at once. Set `TIMER_EN = 0` with
 it unless the firmware polls `TIMER`.
 
 ## 8. What it does not do

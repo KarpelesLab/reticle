@@ -25,15 +25,15 @@
 // THE CLOCK. The board's clock is CLK_HZ; the MCU and the payload run on
 // it divided by SYS_DIV, a power of two, from a counter bit: by 2 by
 // default, so 30 MHz on a Cynthion. Reticle has no delay model for the
-// ECP5, only a level count: 13 LUT levels between registers, all of them
+// ECP5, only a level count: 9 LUT levels between registers, all of them
 // the core's, and docs/fpga-trellis.md measured 12 levels working at
-// 60 MHz on that part and 19 failing. So SYS_DIV = 1 there is a board
-// experiment, not a default (README.md, "The clock", says what it must
-// check). On a Basys 3 the flow does time the routed design, and the MCU
-// closes 100 MHz undivided with 1.73 ns to spare: board/basys3.rcf builds
-// it with SYS_DIV = 1. A divided clock is a flip-flop's output that no
-// create_clock names, so where the flow times anything it times only the
-// divider, never the MCU. (The multi-cycle `rv32i` this example was first
+// 60 MHz on that part and 19 failing. SYS_DIV = 1 there is still a board
+// experiment rather than the default (README.md, "The clock", says why
+// and what the run must check). On a Basys 3 the flow does time the routed
+// design, and the MCU closes 100 MHz undivided with 1.57 ns to spare:
+// board/basys3.rcf builds it with SYS_DIV = 1. A divided clock is a
+// flip-flop's output that no create_clock names, so where the flow times
+// anything it times only the divider, never the MCU. (The multi-cycle `rv32i` this example was first
 // built around was 43 levels and needed 4.) The UART divisor and the
 // blink step follow from CLK_HZ / SYS_DIV unless they are given.
 //

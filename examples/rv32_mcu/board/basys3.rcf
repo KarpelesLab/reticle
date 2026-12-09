@@ -5,7 +5,7 @@
 #
 # The board's oscillator is 100 MHz, and the MCU runs on it undivided
 # (SYS_DIV=1): timing-driven, the routed estimate of its domain is
-# 8.27 ns of the 10 ns below at the part's speed grade 1 -- 121 MHz, 1.73
+# 8.43 ns of the 10 ns below at the part's speed grade 1 -- 119 MHz, 1.57
 # ns of slack -- on a path that is all the core's (README.md, "The clock";
 # tests/rv32i_serial_timing.rs holds it under 9 ns). Do not build it with
 # the top's default SYS_DIV=2 here: the MCU is then clocked from a

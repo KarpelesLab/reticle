@@ -26,7 +26,7 @@ costs, what was checked against what, and what is not done.
 | datapath | 32-bit, multi-cycle | `CHUNK` bits, one chunk a clock | 32-bit, five-stage pipeline |
 | registers | a 32 x 32 array | a RAM of `CHUNK`-bit words, read a chunk at a time | a 32 x 32 array |
 | clocks an instruction | 2 or 3 | 10 to 20 at `CHUNK = 4` (below) | 1.2 to 1.4 |
-| ECP5 45F, as its own top | 2041 `LUT4`, `REGFILE_BRAM=1` | **412 `LUT4`** (`CSR = 0`), **587** (`CSR = 1`) | 3088 `LUT4`, smallest build |
+| ECP5 45F, as its own top | 2041 `LUT4`, `REGFILE_BRAM=1` | **425 `LUT4`** (`CSR = 0`), **598** (`CSR = 1`) | 3088 `LUT4`, smallest build |
 
 The `rv32i` and `rv32imac` figures are quoted from the footprint table in
 [`docs/ip-library.md`](../../../docs/ip-library.md); this core's were
@@ -166,13 +166,15 @@ output chunk needs two input chunks.
 |---|---|
 | `FETCH` | `imem_req` with `imem_addr` = pc until `imem_ready` |
 | `EXEC` | the main pass: rd from the ALU; or an address into the address register; or a comparison into two flags; or a CSR's new value into its row and its old value into the data register. The pc advances alongside when nothing can still trap |
-| `EXEC2` | a branch's next pc, taken or not; JALR's link and target, once `EXEC` has seen that the target is aligned; a register shift's result, its amount read in `EXEC` |
+| `EXEC2` | a branch's next pc, taken or not; JALR's link and target, once `EXEC` has seen that the target is aligned; a register shift's result, its amount read in `EXEC`. A taken branch to a misaligned target traps at this pass's prime instead, from the comparison `EXEC` registered, and that clock becomes the trap pass's prime |
 | `MEM` | `dmem_req` until `dmem_ready`; a load's word is captured whole |
 | `LOAD` | a load's value, or a CSR's old value, into rd, placed by the byte offset and extended; the pc advances |
 | `TRAP1` | `mtval` is written (`CSR = 1` only: without CSRs a trap goes straight to `TRAP2`) |
 | `TRAP2` | `mepc` is written with the pc while the pc becomes `mtvec`, chunk for chunk; with `CSR = 0` the pc becomes `TRAP_VECTOR` and nothing is written |
 
-The pc, the address register and the data register are shift registers.
+The pc, the address register, the data register and the immediate are
+shift registers; the immediate is taken whole from the instruction
+register at every pass's prime, so the ALU's operand is a flip-flop.
 The pc moves a chunk a step through an adder of its own (+ 4, + a branch
 offset, or + 0, which rotates it unchanged) or takes the ALU's result,
 so `imem_addr` is the register itself, stable for the whole of `FETCH`.
@@ -218,19 +220,27 @@ A trap costs its two passes. An exception found when the instruction is
 decoded (an illegal word, ECALL, EBREAK, a misaligned JAL) is the fetch,
 one clock and 2N + 2 more before the handler's first fetch: 2N + 4 in
 all, 20 at `CHUNK = 4`. One found at the end of `EXEC` (a misaligned
-load, store, JALR or taken branch) adds its 2N + 2 to the `EXEC` it
-took. An interrupt adds 2N + 2 between the instruction it follows and
-the handler's first fetch. With `CSR = 0` (exceptions only) there is no
+load, store or JALR) adds its 2N + 2 to the `EXEC` it took. A taken
+branch to a misaligned target is found at `EXEC2`'s prime, which then
+serves as the trap's first prime, so it costs the same: 3N + 4 from the
+branch's fetch to the handler's, 2N + 3 without CSRs (**checked** by
+`misaligned_branches_trap_only_when_taken`, at every width; until
+2026-12-10 it was found at `EXEC`'s last step, in the same clocks). An
+interrupt adds 2N + 2 between the instruction it follows and the
+handler's first fetch. With `CSR = 0` (exceptions only) there is no
 `TRAP1`, and each exception costs N + 1 clocks less (counted from the
-RTL, not measured).
+RTL; measured only for the misaligned branch).
 JALR takes two passes with or without CSRs: the first finds whether the
 target is aligned, so that a misaligned one can trap before the link is
 written (until 2026-12-10, `CSR = 0` took one pass and did not check).
 
-On the generated programs below (113 281 instructions, traps and
-handlers included), with no wait states, the core averaged 57.4 clocks
-an instruction at `CHUNK = 1`, 30.2 at 2, **16.6 at 4** (1 879 274
-clocks) and 9.8 at 8.
+On the generated programs it was first run on (113 281 instructions,
+traps and handlers included; "Before these were committed", below),
+with no wait states, the core averaged 57.4 clocks an instruction at
+`CHUNK = 1`, 30.2 at 2, **16.6 at 4** (1 879 274 clocks) and 9.8 at 8.
+On compiled C (`tests/ip_rv32i_serial_sw.rs`, which prints and does
+not assert them) it averages 38 to 47 clocks at `CHUNK = 1`, 11.5 to
+13.7 at 4 and 7.0 to 8.2 at 8, measured 2026-12-10.
 
 ### Machine mode (`CSR = 1`)
 
@@ -322,34 +332,34 @@ cell's carry logic beside its table; `CARRY4` on the 7 series).
 
 | Target | `CHUNK` | `CSR` | Lookup tables | Carry | Flip-flops | Block RAM | Depth |
 |---|---|---|---|---|---|---|---|
-| ECP5 12F | 1 | 0 | 358 `LUT4` | 11 | 207 | 2 `DP16KD` | 14 |
-| | 2 | 0 | 368 | 16 | 206 | 2 | 13 |
-| | **4** | **0** | **412** | 14 | 206 | 2 | 12 |
-| | 8 | 0 | 534 | 15 | 208 | 2 | 11 |
-| | 1 | 1 | 541 | 11 | 233 | 2 | 14 |
-| | 2 | 1 | 549 | 16 | 232 | 2 | 12 |
-| | **4** | **1** | **587** | 14 | 232 | 2 | 12 |
-| | 8 | 1 | 737 | 15 | 234 | 2 | 11 |
-| iCE40 UP5K (and HX8K, identical) | 1 | 0 | 369 `SB_LUT4` | 15 | 207 | 2 `SB_RAM40_4K` | 14 |
-| | 2 | 0 | 384 | 18 | 206 | 2 | 14 |
-| | **4** | **0** | **425** | 17 | 206 | 2 | 13 |
-| | 8 | 0 | 541 | 21 | 208 | 2 | 13 |
-| | 1 | 1 | 546 | 15 | 233 | 2 | 14 |
-| | 2 | 1 | 561 | 18 | 232 | 2 | 13 |
-| | **4** | **1** | **597** | 17 | 232 | 2 | 13 |
-| | 8 | 1 | 742 | 21 | 234 | 2 | 13 |
-| Artix-7 35T | 1 | 0 | 264 `LUT6` | 6 | 205 | 2 `RAMB18E1` | 8 |
-| | 2 | 0 | 279 | 5 | 204 | 2 | 8 |
-| | **4** | **0** | **333** | 5 | 204 | 2 | 7 |
-| | 8 | 0 | 411 | 6 | 206 | 2 | 6 |
-| | 1 | 1 | 398 | 6 | 233 | 2 | 8 |
-| | 2 | 1 | 410 | 5 | 232 | 2 | 8 |
-| | **4** | **1** | **456** | 5 | 232 | 2 | 7 |
-| | 8 | 1 | 549 | 6 | 234 | 2 | 7 |
+| ECP5 12F | 1 | 0 | 363 `LUT4` | 11 | 239 | 2 `DP16KD` | 10 |
+| | 2 | 0 | 379 | 16 | 238 | 2 | 9 |
+| | **4** | **0** | **425** | 14 | 238 | 2 | 9 |
+| | 8 | 0 | 541 | 15 | 240 | 2 | 9 |
+| | 1 | 1 | 547 | 11 | 265 | 2 | 11 |
+| | 2 | 1 | 551 | 16 | 264 | 2 | 9 |
+| | **4** | **1** | **598** | 14 | 264 | 2 | 9 |
+| | 8 | 1 | 731 | 15 | 266 | 2 | 9 |
+| iCE40 UP5K (and HX8K, identical) | 1 | 0 | 374 `SB_LUT4` | 15 | 239 | 2 `SB_RAM40_4K` | 10 |
+| | 2 | 0 | 393 | 18 | 238 | 2 | 10 |
+| | **4** | **0** | **436** | 17 | 238 | 2 | 10 |
+| | 8 | 0 | 545 | 21 | 240 | 2 | 10 |
+| | 1 | 1 | 553 | 15 | 265 | 2 | 11 |
+| | 2 | 1 | 562 | 18 | 264 | 2 | 10 |
+| | **4** | **1** | **609** | 17 | 264 | 2 | 10 |
+| | 8 | 1 | 734 | 21 | 266 | 2 | 10 |
+| Artix-7 35T | 1 | 0 | 257 `LUT6` | 6 | 237 | 2 `RAMB18E1` | 6 |
+| | 2 | 0 | 272 | 5 | 236 | 2 | 6 |
+| | **4** | **0** | **317** | 5 | 236 | 2 | 6 |
+| | 8 | 0 | 411 | 6 | 238 | 2 | 6 |
+| | 1 | 1 | 395 | 6 | 265 | 2 | 6 |
+| | 2 | 1 | 400 | 5 | 264 | 2 | 6 |
+| | **4** | **1** | **449** | 5 | 264 | 2 | 6 |
+| | 8 | 1 | 539 | 6 | 266 | 2 | 6 |
 
 **Correctness before size.** Until 2026-12-10 the `CHUNK = 4` figures
 were 351 and 553 `LUT4` (361 and 563 `SB_LUT4`). The changes that took
-them to 412 and 587 stopped the core relying on the RAM's initial
+them to 412 and 587 (and then to 425 and 598, below, for the clock) stopped the core relying on the RAM's initial
 contents, defined what `CSR = 0` does with every instruction, and kept
 the RAM from being read where it is written. Each piece was measured by
 taking it out again and mapping (`CHUNK = 4`, ECP5, `CSR = 0` /
@@ -363,11 +373,23 @@ taking it out again and mapping (`CHUNK = 4`, ECP5, `CSR = 0` /
 | bits 1:0 of `mtvec` and `mepc` forced to zero on the read, not dropped on the write | 0 / about 11 |
 | the CSR immediate from the instruction register, not from literal rows of the RAM | 0 / about 7 |
 
+**For the clock**, afterwards (2026-12-10), two changes measured on
+`examples/rv32_mcu` (below) and against every test: the misaligned-branch
+trap decided at `EXEC2`'s prime from the registered comparison, not at
+`EXEC`'s last step from the adder's (412 / 585, saving 0 / 2), and the
+immediate in a 32-bit shift register loaded at each pass's prime rather
+than selected by step (425 / 598: 13 tables and 32 flip-flops). Together
+they took the depth from 12 to 9 on the ECP5 at `CHUNK = 4`. A third,
+folding the CSR immediate into that register and zeroing it in passes
+that take none, so that the ALU's second operand loses a select, was
+measured over four placement seeds, came out slower on the iCE40, and
+is not here.
+
 Read against the target this core was written to — FazyRV at 4 bits a
 clock in under 500 lookup tables, **as quoted**, with its register file
-in RAM: without CSRs this core is 412 `LUT4` on the ECP5 and 425
+in RAM: without CSRs this core is 425 `LUT4` on the ECP5 and 436
 `SB_LUT4` on an iCE40, inside it; with the whole machine-mode trap
-architecture it is 587 and 597, a sixth over. Before the changes above,
+architecture it is 598 and 609, a fifth over. Before the changes above,
 what the CSRs cost was measured the same way at roughly 200 tables: the
 CSR instructions about 120, of which the read path of the flip-flop
 CSRs is about 40 and their write path about 20; the illegal-instruction
@@ -390,36 +412,61 @@ a one-hot state, a factored CSR-number decode, a table-driven legality
 check, `keep` boundaries — and each came out the same or larger with
 this flow's mapper, so none is here.
 
-`CHUNK = 1` is the smallest (358 `LUT4`) and 3.4 times slower than
-`CHUNK = 4`; `CHUNK = 8` is 30 per cent larger than 4 without CSRs (26
+`CHUNK = 1` is the smallest (363 `LUT4`) and 3.4 times slower than
+`CHUNK = 4`; `CHUNK = 8` is 27 per cent larger than 4 without CSRs (22
 with) and 1.7 times faster. Most of what grows with the width is
 multiplexers, a few a bit: the operand selection, the result selection,
 the shift funnel and the immediate's final selection.
 
 Two things not to read into the table. The flip-flops include the
-32-bit instruction register, pc, address register, data register and
-instruction address (`pc_q`, which is also `dbg_pc`); those are the
-bulk of them and cost no table. And none of these builds was placed,
-routed or timed: the depth column is lookup-table levels, and nothing
-here claims a clock rate. On the ECP5 it counts every cell on the
-longest path, carry cells included: 12 at `CHUNK = 4`, with CSRs and
-without. Which path that is was not traced; the register store's
-read-to-write path through the operand selection, the `CHUNK`-bit carry
-chain and the result selection is the obvious candidate, unchecked.
+32-bit instruction register, pc, address register, data register,
+immediate and instruction address (`pc_q`, which is also `dbg_pc`);
+those are the bulk of them and cost no table. And none of these builds
+was placed, routed or timed: the depth column is lookup-table levels.
+On the ECP5 it counts every cell on the longest path, carry cells
+included: 9 at `CHUNK = 4`, with CSRs and without.
+
+### The clock it runs at
+
+The core was placed, routed and timed inside `examples/rv32_mcu`
+(`rv32i_serial_mcu` around it, `CHUNK = 4`, the MCU on the board's
+clock); [the MCU's README](../rv32i_serial_mcu/README.md) §3 has the
+table, and `tests/rv32i_serial_timing.rs` holds it. Measured
+2026-12-10, `CSR = 1`: an Artix-7 grade 1 at **8.43 ns** (routed, delays
+fitted to Vivado's timer: an estimate, not a part), an iCE40 HX8K at
+**52.0 MHz** and an UP5K at **17.9 MHz** (the bitstream, IceStorm's slow
+corner), an ECP5 at **9 levels** and no time (Reticle has no delay model
+for it). The latest path on the iCE40s ends at the register store's
+write data, and on the Artix-7 (listed at a tighter constraint, so that
+the analysis names it) runs from one copy of the store's read port
+through the operand selection, the adder and the result selection to
+the store's write port: the store's own read-to-write path, which a
+block RAM's clock-to-out starts. Before the two changes above it was
+8.36 ns, 44.6 and 16.7 MHz and 12 levels, on a path from `state`
+through the immediate's step multiplexer, the adder, the branch
+condition and the misaligned-branch check into `state`'s enable. On the
+Artix-7 the placement seed moves the figure as much as those changes
+did: 8.27 to 9.20 ns over four seeds before, 7.97 to 8.43 after.
 
 ## How it was checked
 
-### Directed programs, at every width — committed
+Four committed test files, each run at every width. The first is the
+author's directed programs; the other three are the layers every core
+in this library is held to, as `rv32imac` is: the instruction-set
+model, the official architecture tests, and compiled C. Their headers
+are the exact claims; this is the summary. Every figure below was
+measured on 2026-12-10 by running the tests, unless it says *quoted*.
 
-`tests/ip_rv32i_serial_smoke.rs` runs hand-assembled programs (the
-encoders of `tests/rv32i_asm`) on the core in the compiled simulator, at
-`CHUNK` 1, 2, 4 and 8, each with no wait states and with up to three on
-both ports, and compares what they leave in memory with values the test
-computes itself. Every run also checks the bus contract a cycle at a
-time: no request withdrawn, none moved while it waits or when it is
-answered, both addresses word aligned (`imem_addr` is the pc itself, so
-that checks the pc too), and no address of the register store read in
-a clock that writes it.
+### Directed programs — `tests/ip_rv32i_serial_smoke.rs`
+
+Hand-assembled programs (the encoders of `tests/rv32i_asm`) run on the
+core in the compiled simulator, at `CHUNK` 1, 2, 4 and 8, each with no
+wait states and with up to three on both ports, and what they leave in
+memory compared with values the test computes itself. Every run also
+checks the bus contract a cycle at a time: no request withdrawn, none
+moved while it waits or when it is answered, both addresses word
+aligned (`imem_addr` is the pc itself, so that checks the pc too), and
+no address of the register store read in a clock that writes it.
 
 | Test | What runs |
 |---|---|
@@ -430,6 +477,7 @@ a clock that writes it.
 | `a_recursive_function_on_the_stack` | Fibonacci of 12 by the definition, 465 calls through a stack |
 | `traps_csrs_and_interrupts` | ECALL, EBREAK, an undefined word, an illegal JALR encoding, misaligned LW, LH, LHU, SW, SH (and the aligned ones that must not trap), misaligned JALR (two ways), JAL and a taken branch, and an untaken misaligned branch that must not trap, each with the `mcause`, `mepc`, `mtval` and `mstatus` the handler logs; every CSR form over `mscratch`; each CSR's read value and writable bits; an unknown CSR and two writes to a read-only one; the three interrupts one at a time and all together, with their priority; WFI woken by a line with interrupts disabled and enabled; a `dbg_trap` pulse for every trap and none more, `dbg_pc` its `mepc` each time |
 | `without_csrs_every_exception_goes_to_the_trap_vector` | `CSR = 0`: an illegal word, ECALL, EBREAK, MRET, WFI and four CSR instructions, misaligned LW, LH, LHU, SW, SH, a misaligned JAL, JALR and two taken branches each go to `TRAP_VECTOR` writing no register and no memory, with a `dbg_trap` pulse at the vector's fetch naming each; an untaken misaligned branch, a JALR with bit 0 set and aligned narrow accesses do not trap |
+| `misaligned_branches_trap_only_when_taken` | all six branches to misaligned targets (offsets 6, -2, 10, -6, 2) over six operand pairs that make each go both ways, with and without CSRs: a trap exactly when taken, with `mcause` 0, `mepc` the branch and `mtval` the target (or to `TRAP_VECTOR`), `dbg_trap` at the handler's fetch naming the branch, the program going on after the branch either way, and 3N + 4 clocks (2N + 3 without CSRs) from the branch's fetch to the handler's |
 | `garbage_in_the_register_store_changes_nothing` | the RAM filled with ones and with random values before reset, with and without CSRs, with and without RVFI: x0 on both ports, written and read back; the CSR immediates; the reset values of `mstatus`, `mie`, `mcause`; bits 1:0 of `mtvec` and `mepc` before any write; a trap and its MRET; RVFI reporting x0 as zero |
 | `the_register_store_never_reads_where_it_writes` | the three cases that used to read the RAM where it was being written (above); every other run checks the same thing a clock at a time |
 | `cycles_per_instruction_class` | the table above, at every width, with and without CSRs |
@@ -437,54 +485,106 @@ a clock that writes it.
 **What these would catch**: a wrong result in any instruction they
 execute, at any width, in place or not; a trap with the wrong cause,
 address or value, or one too many; a wait state that changes a result.
-**What they would not**: anything the programs do not do. The operand
-tables are small and the programs were written by the person who wrote
-the core, so a misreading of the manual made twice would pass. The
-illegal-JALR case is there because the generated programs below found
-that `mtval` lost bit 0 of such an instruction and these did not; with
-the fault planted back, the test fails.
+`misaligned_branches_trap_only_when_taken` was written when the trap
+moved from `EXEC`'s last step to `EXEC2`'s prime: it passes on the core
+before and after the move, and fails on each of four faults planted in
+the RTL — the trap taken when the branch is not, never taken, a clock
+late, and with the wrong `mcause`. **What they would not**: anything the
+programs do not do. The operand tables are small and the programs were
+written by the person who wrote the core, so a misreading of the manual
+made twice would pass. The illegal-JALR case is there because generated
+programs found that `mtval` lost bit 0 of such an instruction and these
+did not; with the fault planted back, the test fails.
 
-### Generated programs against the instruction-set model — run, not committed
+### The instruction-set model — `tests/ip_rv32i_serial.rs`
 
-During development the core, built with `RVFI = 1`, was run on programs
-from `tools/rv32imac_gen.py` (configuration `""`: RV32I, M mode) and its
-RVFI stream compared record for record with what
-`tools/rv32imac_model.py` retires: pc, instruction, next pc, trap and
-handler flags, both source registers and values, the destination and
-its value, the memory access, and `mstatus`, `mepc`, `mcause` and
-`mtval` after each instruction. The model was a copy patched to this
-hart's three differences (above). On 2026-12-10:
+The core, built with `RVFI = 1`, retires programs from
+`tools/rv32imac_gen.py` and is compared record for record with
+`tools/rv32imac_model.py` (configuration `""`: RV32I, M mode): pc,
+instruction, next pc, trap and handler flags, mode, both source
+registers and values, the destination and its value, the memory access,
+and `mstatus`, `mepc`, `mcause` and `mtval` after each instruction, at
+every width, with no wait states and with random ones on both ports;
+the `dbg_*` ports against the same trace. The corpus is committed under
+`testdata/ip/rv32i_serial/` (18 programs), and a test holds it to what
+the generator and the model write today. On top of the comparison:
 
-- 26 programs of the `mix`, `priv`, `flow` and `mem` kinds, 113 281
-  records between them including 4 673 traps, at every width, with no
-  wait states and with up to two on both ports: 208 runs, every record
-  equal. This is what found the illegal-JALR `mtval` fault.
-- 3 `async` programs, interrupts enabled throughout and the bench
-  raising a line at random cycles (with the odds scaled to this core's
-  clocks an instruction): at every width, four seeds each, 48 runs and
-  5 136 interrupts; outside the handler every run retires exactly what
-  the model retires with no interrupt at all.
+- **a coverage list** (`tests/rv32i_serial_bench/coverage.rs`), 629
+  items, every one hit: every instruction, every trap cause by each of
+  its sources and the three interrupts, every CSR form on every CSR the
+  core has, thirty CSRs neither hart has, shift amounts 0 and 31, x0 as
+  each class's destination, a source that is the destination, operands
+  where signed and unsigned order disagree, every load and store width
+  at every byte offset;
+- **every CSR number**, all 4096, read and written at each width, trapping
+  exactly as this page's list and the manual's read-only convention say
+  (held to the README, not the model, since the model has the counters);
+- **interrupts**: at random clocks, held or dropped or raised only
+  while an access waits, the core retires outside the handler exactly
+  what the model retires with no interrupt at all, and at every
+  instruction boundary takes one exactly when an enabled line is up;
+  and a line raised at every clock around each of eighteen exceptions,
+  so that one arriving as an exception is found is taken after it;
+- **the register RAM collision rule**, checked at every clock of every
+  corpus run on the nets this page names: no address read as it is
+  written, with no exceptions listed;
+- **21 planted faults**, one-line mutations of the RTL (a carry, a
+  comparison's signedness, a decode hole, a byte lane, a WARL bit, a
+  trap's cause and value, the misaligned-branch condition, an
+  interrupt's priority and gating, among them), each of which some
+  corpus program catches, and the unmodified core caught by none.
 
-The harness and the patched model were scratch and are not in the
-repository; the committed comparison of this core with the model is
-another layer's, in its own files. **What this would catch** that the
-directed tests would not: decode slips in either party (the model
-matches (mask, match) pairs, the core decodes fields), an interrupt at
-the wrong boundary, any RVFI field wrong. **What it would not**: a
-misreading the model and this core share. The model was written for
-`rv32imac`, not for this core, which helps; but where the manuals leave
-a choice (what `mtval` gets, which CSRs exist, WARL fields) this core
-was made to choose as the model does, so agreement there proves
-nothing about the manuals.
+**What this would catch** that the directed tests would not: decode
+slips in either party (the model matches (mask, match) pairs, the core
+decodes fields), an interrupt at the wrong boundary, any RVFI field
+wrong. **What it would not**: a misreading the model and this core
+share. The model was written for `rv32imac`, not for this core, which
+helps; but where the manuals leave a choice (what `mtval` gets, which
+CSRs exist, WARL fields) this core was made to choose as the model
+does, so agreement there proves nothing about the manuals.
+
+### The architecture tests and compiled C — `tests/ip_rv32i_serial_sw.rs`
+
+- **`riscv-arch-test` 2.7.4**: `rv32i_m/I`, 38 tests, and
+  `rv32i_m/privilege`, 16 tests, at each width — 152 and 64 runs, every
+  one leaving the expected signature. The `I` signatures are the ones
+  **the suite ships**, produced upstream by the Sail model or Spike, so
+  independent of anything here. Eight of the privilege tests — the
+  misaligned BEQ, BNE, BLT, BGE, BLTU, BGEU, JAL and JALR — are compared
+  with `tools/rv32imac_model.py`'s signature instead, because the suite
+  ships theirs for a hart with C, where those jumps do not trap; those
+  eight are not independent of the model layer. The suite is other
+  people's work (BSD-3-Clause), fetched into a cache and never
+  committed; without it the tests pass saying they skipped, so **a
+  green run may have skipped them** — the line each prints says which.
+- **Compiled C**: four programs (`tests/rv32imac_bench/c/`: `crc`,
+  `sort`, `kernels`, `divide`) built for plain RV32I print exactly what
+  the same sources print built for the host — at every width, `divide`
+  (a million instructions) at `CHUNK = 4` only. A third opinion that
+  involves neither the model nor the suite.
+
+**What these would catch**: a misreading of the manual the model's
+author shared (for `I` and the independent half of `privilege`), and
+what a compiler actually emits. **What they would not**: anything that
+does not reach a signature or a printed line — timing, a spurious write
+later overwritten, most privileged state; the suite at this version has
+no Zicsr and no interrupt tests for RV32, which rest on the model layer
+alone.
+
+### Before these were committed
+
+During development the core was also run, on a scratch harness with a
+patched copy of the model, over 26 generated programs (113 281 records,
+4 673 traps) and 3 interrupt programs (5 136 interrupts) at every width;
+that is what first found the illegal-JALR `mtval` fault. The harness is
+not in the repository: the model layer above replaced it.
 
 ### Not done
 
-- Nothing on this page covers the official architecture tests
-  (`riscv-arch-test`) or compiled C; `tests/ip_rv32i_serial_sw.rs` runs
-  both, and says what it covers.
 - No formal check.
-- No place and route, no timing, no hardware: nothing here says what
-  clock the core closes at or that it has run on a part.
+- No hardware: nothing here has run on a part. The clock figures under
+  "The clock it runs at" are a routed estimate (Artix-7), a slow-corner
+  analysis of the bitstream (iCE40) and a level count (ECP5).
 
 ## What it does not do
 
