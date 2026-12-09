@@ -44,7 +44,7 @@ saturated silently: a value the field cannot hold is an `ERROR` token instead.
 |---|---|
 | `0x00` | never emitted; a zero tag is a bug |
 | `0x01`–`0x0F` | sequence, picture and slice level |
-| `0x10`–`0x1F` | macroblock level (`0x16` `MV` is produced by `h264_mvpred`, not the parser) |
+| `0x10`–`0x1F` | macroblock level (`0x16` `MV` is produced by `h264_mvpred`, not the parser; `0x1A` `SPS_POC1` is a sequence-level exception, below) |
 | `0x20`–`0x2F` | residual |
 | `0x30`–`0x3E` | raw samples |
 | `0x3F` | `MB_END` |
@@ -61,6 +61,7 @@ saturated silently: a value the field cannot hold is an `ERROR` token instead.
 | `0x01` | `SPS_DIMS` | `[23:12]` PicWidthInMbs, `[11:0]` FrameHeightInMbs |
 | `0x07` | `SPS_INFO` | `[23:16]` profile_idc, `[15:8]` level_idc, `[7:3]` max_num_ref_frames (0..16), `[2]` frame_mbs_only_flag, `[1]` direct_8x8_inference_flag, `[0]` gaps_in_frame_num_value_allowed_flag |
 | `0x08` | `SPS_POC` | `[23:22]` pic_order_cnt_type, `[21:17]` log2_max_frame_num (4..16), `[16:12]` log2_max_pic_order_cnt_lsb (4..16; 0 when pic_order_cnt_type ≠ 0), `[11:10]` chroma_format_idc, `[9:7]` bit_depth_luma_minus8, `[6:4]` bit_depth_chroma_minus8, `[3]` delta_pic_order_always_zero_flag |
+| `0x1A` | `SPS_POC1` | pic_order_cnt_type 1 parameters (8.2.1.2), **emitted only when pic_order_cnt_type == 1**, as a run of tokens behind `SPS_POC`: first `[7:0]` num_ref_frames_in_pic_order_cnt_cycle (N, 0..64), then `[23:0]` offset_for_non_ref_pic (signed), then `[23:0]` offset_for_top_to_bottom_field (signed), then N tokens each `[23:0]` a prefix sum of offset_for_ref_frame[0..i] (signed); the last is ExpectedDeltaPerPicOrderCntCycle. The DPB reads them and does not pass them on, so a non-type-1 stream's token sequence is byte-identical to before this token existed. An SPS whose cycle is longer than 64 is dropped (a slice that then finds no SPS reports `ERROR` code 3) |
 | `0x09` | `SPS_CROP` | `[23:18]` frame_crop_left_offset, `[17:12]` right, `[11:6]` top, `[5:0]` bottom, in the crop units of 7.4.2.1.1 (two luma samples each way for 4:2:0 frames); all zero when frame_cropping_flag is 0 |
 | `0x50` | `SCL` | one weight of the picture's scaling matrices: `[23:21]` list (0..5 the 4x4 lists Intra Y, Cb, Cr, Inter Y, Cb, Cr; 6 and 7 the 8x8 lists Intra Y and Inter Y), `[13:8]` index in the list, which is the zig-zag scan (0..15, or 0..63), `[7:0]` the weight (1..255) |
 | `0x02` | `SLICE_HDR` | `[23:20]` slice_type % 5 (0 P, 1 B, 2 I, 3 SP, 4 SI), `[19]` IdrPicFlag, `[18:17]` nal_ref_idc, `[16]` entropy_coding_mode_flag, `[15]` constrained_intra_pred_flag, `[14]` transform_8x8_mode_flag, `[13]` weighted_pred_flag, `[12:11]` weighted_bipred_idc, `[7:0]` pic_parameter_set_id |
@@ -82,7 +83,8 @@ saturated silently: a value the field cannot hold is an `ERROR` token instead.
 Every slice is, in this order:
 
 ```text
-[SPS_DIMS SPS_INFO SPS_POC SPS_CROP     only when first_mb_in_slice == 0
+[SPS_DIMS SPS_INFO SPS_POC SPS_POC1*    only when first_mb_in_slice == 0
+ SPS_CROP                               SPS_POC1 only when pic_order_cnt_type == 1
  SCL x224]                              ... and the active SPS or PPS has a matrix
 SLICE_HDR SLICE_FIRST
 SLICE_POC*                              pic_order_cnt_lsb, then the deltas, each when present
@@ -573,16 +575,17 @@ token back, which is all the flow control a picture needs; and it sees
 | `rel_valid`, `rel_frame[3:0]` | the display gives a slot back |
 | `reorder_max[4:0]` | what the VUI's max_num_reorder_frames would say, which the parser does not read; 16 or more is "not known" |
 | `flush` | the stream has ended: output what waits |
-| `status[7:0]` | sticky: `[0]` an `ERROR` token passed, `[1]` a gap in frame_num, `[2]` an `RPLM` named a picture that is not a reference, `[3]` no slot can ever be freed, `[4]` more than 32 MMCOs, `[5]` pic_order_cnt_type 1, `[6]` a picture was output early to free a slot, `[7]` a B slice passed whose direct prediction is not built: direct_8x8_inference_flag 0; or `col_miss` (until 3 December 2026 any B slice; until 2 December 2026 also a P slice with weighted_pred_flag; until 4 December 2026 also direct_spatial_mv_pred_flag 0) |
+| `status[7:0]` | sticky: `[0]` an `ERROR` token passed, `[1]` a gap in frame_num, `[2]` an `RPLM` named a picture that is not a reference, `[3]` no slot can ever be freed, `[4]` more than 32 MMCOs, `[5]` unused (was pic_order_cnt_type 1, now supported), `[6]` a picture was output early to free a slot, `[7]` a B slice passed whose direct prediction is not built: direct_8x8_inference_flag 0; or `col_miss` (until 3 December 2026 any B slice; until 2 December 2026 also a P slice with weighted_pred_flag; until 4 December 2026 also direct_spatial_mv_pred_flag 0) |
 
 ### What it does at each token
 
 | token | |
 |---|---|
 | `SPS_DIMS`, `SPS_INFO`, `SPS_POC` | kept: the picture's size and level_idc (for the buffer's size), max_num_ref_frames, pic_order_cnt_type and the two log2 maxima |
+| `SPS_POC1` | **read, not passed on**: num_ref_frames_in_pic_order_cnt_cycle, offset_for_non_ref_pic, offset_for_top_to_bottom_field, and a prefix sum of offset_for_ref_frame[] per cycle entry, for the type-1 order count (8.2.1.2) |
 | `SLICE_HDR` | slice type, IdrPicFlag, nal_ref_idc; `map_valid` falls |
 | `SLICE_FIRST` 0 | **held** until the picture has a slot: one that is not a reference, not waiting for output and not with the display. An IDR picture's references are unmarked first. If none is free, the picture with the smallest order count is output early (`status[6]`) |
-| `SLICE_POC` | pic_order_cnt_lsb and delta_pic_order_cnt_bottom |
+| `SLICE_POC` | pic_order_cnt_lsb and delta_pic_order_cnt_bottom (type 0); delta_pic_order_cnt[0] and [1] (type 1) |
 | `SLICE_REF` | on the picture's first slice, PicOrderCnt (8.2.1); for a P slice the initial list 0 (8.2.4.2.1), found by scanning the slots once per entry; for a B slice both initial lists (8.2.4.2.3), by order count either side of the picture's, and the exchange of list 1's first two entries when the full lists are equal. Nothing more is taken until it is done |
 | `RPLM` | one modification (8.2.4.3) of the list its bit names, before the next token is taken |
 | `DRPM`, `MMCO` | kept, from the picture's first slice |
@@ -627,7 +630,7 @@ the picture being decoded and the one on screen.
 | Table A-1's MaxDpbMbs, as `h264_dpb` has it | **quoted** from the Recommendation. No test moves a level's number: the tests show the buffer bounded and the order right, not that the bound is Table A-1's |
 | *when* a picture is output | **quoted** from C.4.5.3. The tests check the order, and that every picture comes out once; nothing here measures the delay against another decoder's |
 | a reference read never overtakes its write | **argued**, from `sdram_burst`'s header (a write joins the queue when its last word is collected, and the queue is in order), and from `pic_done` coming after that word. The end-to-end test's memory is a model of the port and not the controller, so this is not measured |
-| pic_order_cnt_type 1 | not computed: see below. `craft_mmco_poc1` decodes bit for bit, because P slices' lists do not use the order count, and comes out in the right order only because its output order is its decoding order |
+| pic_order_cnt_type 1 (8.2.1.2) | **checked**. The expected count from the `SPS_POC1` offset cycle, a serial divide and multiply, is held to a fixed sequence (`dpb_orders_a_pic_order_cnt_type1_sequence` in `tests/ip_h264_dpb.rs`) whose counts and output order are the same the system ffmpeg gives `craft_poc1_reorder`; the model decodes that stream bit for bit to ffmpeg (`tests/h264_model.rs`), the parser's tokens equal the model's (`h264_parse_matches_the_model_on_whole_streams`), and the whole decoder shows it and `craft_mmco_poc1` — output order ≠ decoding order for the first — bit for bit to ffmpeg (`dec_tries_the_streams_named`). A cycle over 64 entries is refused upstream |
 
 ### What B slices will need
 
@@ -661,10 +664,13 @@ The interface was laid out so that these are additions:
   real `reorder_max`: the VUI's max_num_reorder_frames, which the parser
   would have to read, or the buffer's fullness decides and pictures come
   late.
-- **pic_order_cnt_type 1** matters once lists depend on the order count.
-  Its offset_for_ref_frame cycle (up to 255 values of 32 bits, per SPS)
-  is not in the parser's SPS store, and `SPS_POC` has no room for it:
-  it needs a token of its own and a memory for it.
+- **pic_order_cnt_type 1** is built now (it followed the above). As this
+  bullet foresaw, the offset_for_ref_frame cycle has a token of its own
+  (`SPS_POC1`) and a memory for it: `h264_parse` keeps the cycle's prefix
+  sums per SPS id (up to 64 entries) and replays them as tokens at each
+  picture; `h264_dpb` reads them and works out expectedPicOrderCnt by
+  8.2.1.2 with a serial divide and multiply, and no longer raises
+  `status[5]`.
 
 ### `h264_dec`
 
@@ -796,6 +802,7 @@ would. What each covers (the full tally is
 | `craft_dbk2_crop` | disable_deblocking_filter_idc 2 across a slice edge, cropping right, top and bottom |
 | `craft_dup_list` | reference lists that name one picture twice ([A, A] and [A, B, A], by list modification with a difference of MaxPicNum), over nearly flat I_PCM so that a boundary strength taken from ref_idx instead of from the picture changes samples |
 | `craft_reorder` | P pictures whose output order is not their decoding order (picture order counts 0, 8, 4, 2, 6, 16...), non-reference P pictures, and a VUI with max_num_reorder_frames 2 |
+| `craft_poc1_reorder` | pic_order_cnt_type 1 (8.2.1.2) whose output order is not its decoding order: an offset_for_ref_frame cycle [1, 1] and delta_pic_order_cnt[0] 0, 3, 0, 3 give order counts 0, 4, 2, 6, output 0, 2, 4, 6; the fourth picture needs picOrderCntCycleCnt 1 |
 | `cabac_i_qp1`, `cabac_p_64x48`, `cabac_aq_64x48` | CABAC: intra at QP 1, P with three references, mb_qp_delta |
 | `cabac_idc1_64x48`, `cabac_idc2_64x48` | cabac_init_idc 1 and 2 (libx264 writes 0 unless told `cabac-idc`) |
 | `cabac_slices_64x48` | three CABAC slices per picture: the contexts start again, and no ctxIdxInc sees across a slice edge |
