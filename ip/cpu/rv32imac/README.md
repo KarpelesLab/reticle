@@ -285,6 +285,15 @@ LLD 20.1.8**:
   build, RV32I: `crc` (26 515) 0.900 / 0.942 / 0.942. One wait state on
   both ports, full build: `crc` 0.541, `sort` 0.469.
 
+Later the same day a RISC-V GCC was installed again
+(`riscv64-unknown-elf-gcc`, Gentoo 16.2.1_p20260926), and the test
+picked it ahead of clang. With it every test passed as on 2026-12-01:
+`jalr-01` not assembled again (GNU as refuses `la x0`), the other 37
+of I and every other suite passing, all four C programs on both cores,
+and `compiled_c_runs` printing the instruction and clock counts of the
+tables below exactly (`crc` 38 431 in 45 867 clocks, `kernels` on the
+smallest build 77 606 in 98 781, and the rest).
+
 **Why two releases.** Release 2.7.4 (commit `96e3589a`) is the last
 whose tests come with `references/*.reference_output`, which its README
 says were generated with the Sail model or Spike. Those are the signatures
