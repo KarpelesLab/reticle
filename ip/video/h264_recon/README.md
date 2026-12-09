@@ -16,6 +16,7 @@ deblocked picture out to SDRAM in the tiled frame layout.
 | `h264_intra_line` | the block's neighbours, 32 bytes read at three lanes at once from lookup-table memory |
 | `h264_deblock` | stage C: the deblocking filter of §8.7, and what is final leaves as row records |
 | `h264_dbf_filter`, `h264_dbf_tables` | one line of eight samples across an edge, and Tables 8-16 and 8-17 |
+| `h264_dbf_bank` | one of the deblocker's eight sample banks: 128 bytes of lookup-table memory, a write port and a read port |
 | `h264_frame_wr` | stage D: row records to `sdram_burst` write bursts |
 
 Everything here was written from ITU-T H.264 (V16, 06/2026). No other
@@ -58,9 +59,12 @@ Each of A, B1, B2 and C counts the macroblocks it has finished, modulo 8,
 and starts macroblock *m* when the stage before it has finished *m* and the
 buffer *m* goes into is free: A fills coefficient half *m* % 2 once B1 has
 finished *m* − 2, B1 fills residual half *m* % 2 once B2 has finished
-*m* − 2, and B2 fills slot *m* % 4 once C has finished *m* − 3, because C
-uses slot *m* − 1 as the left macroblock (and sends it) while it works on
-*m*. Up to seven macroblocks are in flight.
+*m* − 2, and B2 fills slot *m* % 4 once C has finished *m* − 3. Up to
+seven macroblocks are in flight. (C used slot *m* − 1 as the left
+macroblock, and sent it, while it worked on *m*, which is what B2's rule
+was made for; since 10 December 2026 it copies slot *m* into a store of
+its own and reads no other, and the rule is kept because it costs
+nothing: C is the slowest stage.)
 
 ### A — tokens
 
@@ -219,11 +223,13 @@ gather's multiplexer.
 
 An Intra_4x4 block costs 21 cycles and an Intra_8x8 block 45, where an
 Intra_4x4 block used to cost 5. That was a choice of size over speed
-this stage could afford (see *Resources*): 394 cycles for the slowest
-Intra_4x4 macroblock and 238 for an Intra_8x8 one, under the deblocker's
-575. (20 and 44 a block, 368 and 224 a macroblock, until 3 December
-2026: the residual is added a cycle after the prediction is chosen, and
-the macroblock's setup is eleven cycles where it was two. *Timing*.)
+this stage could afford (see *Resources*): 384 cycles for the slowest
+Intra_4x4 macroblock and 228 for an Intra_8x8 one, under the deblocker's
+487. (394 and 238 until 10 December 2026, when the chroma planes' setup
+moved under the prediction of the plane before them, below; 20 and 44 a
+block, 368 and 224 a macroblock, until 3 December 2026: the residual is
+added a cycle after the prediction is chosen, and the macroblock's
+setup is eleven cycles where it was two. *Timing*.)
 
 Intra_16x16, chroma, inter and I_PCM have no dependency inside the
 macroblock and run a word of four samples a cycle in raster order; plane
@@ -232,29 +238,77 @@ last first, so that the sum of the running sums is the weighted sum and
 nothing is multiplied — and after that is one addition a word as the
 fetch walks the plane and one a sample.
 
+**One set of adders sets the three planes up** (since 10 December
+2026), a job a plane: n steps of sums (8 for luma, 4 for chroma), then
+b, c and the chroma DCs, then b + c and the luma DC, then the constant
+part. Luma's job runs before its walk, and only in an Intra_16x16
+macroblock; Cb's while luma is predicted and Cr's while Cb is, seven
+cycles each where the plane before takes sixteen or more, and only in
+an intra macroblock. So an Intra_16x16 macroblock waits twelve cycles
+for its setup, an Intra_4x4 one one, and an inter or I_PCM one one,
+where every macroblock waited eleven. The walk is 16 bits where it was
+21: a prediction before its >> 5 is within 20 000 for both sizes of
+plane (|b| and |c| at most 717 for luma, 1 355 for chroma, a at most
+8 160), and additions modulo 2^16 give every value that is used exactly.
+Until then each plane had its own adders, all three formed in the same
+eleven cycles, and nine registers of results.
+
 ### C — deblocking
 
-`h264_deblock` works a band of four rows at a time: the band's vertical
-edges edge by edge across its rows, then the horizontal edge on top of it.
-That is the order of §8.7 for every sample (a horizontal edge at row 4b
-reads rows 4b − 4 .. 4b + 3; no vertical edge of a band below touches them).
-In a macroblock with transform_size_8x8_flag luma edges 1 and 3 of both
-directions are not filtered (8.7: the transform block edges are the 8x8
-ones); chroma, whose transform stays 4x4, is filtered as ever. The edge
-is still walked, with a bS of 0, so the cost does not depend on it.
-A line crosses the filter in two cycles, a register between what its
-samples decide and the arithmetic (`h264_dbf_filter_a`, `_b`), and is
-written back three cycles after it was taken; a row comes round again
-four lines later, so no edge waits for it.
-The left macroblock's columns are filtered in its own slot, and the
-macroblock above's bottom rows (luma 12..15, chroma 6..7) come from a line
-buffer sized for 1280-sample pictures.
+*Since 10 December 2026.* `h264_deblock` copies the macroblock out of its
+slot, a word a cycle, into a store of its own, and filters there: eight
+banks (`h264_dbf_bank`) of 128 bytes of lookup-table memory, each with
+one write port and one read port. Sample (X, Y) of a plane is in bank
+(X + Y) mod 8, so the eight samples of any line across an edge — along
+a row for a vertical edge, along a column for a horizontal one — are in
+eight banks: the line is read in one cycle and its six results written
+in one, through a rotation of the eight bytes by (X + Y) mod 8 of its
+first sample, each bank's address worked out from the position it holds.
+Luma X runs over two macroblocks: the macroblock to the left is the
+other half of the store, where its own filtering left it, so the left
+edge reads its columns 12..15 where they are and nothing is copied
+between the two. The macroblock above's bottom rows (luma 12..15,
+chroma 6..7) come from a line buffer sized for 1280-sample pictures into
+a region of their own, with negative Y.
 
-A sample leaves once nothing later can filter it: the left macroblock's
-rows 0..11 when this one is done, the one above's bottom rows when this
-one's top edge is, the current macroblock's at the end of a row, and the
-whole of the last picture row at once. Every sample is sent exactly once;
-the test checks it.
+A line is started every cycle: luma's vertical edge 0 down its sixteen
+rows, then edges 1, 2 and 3; luma's horizontal edges across their
+sixteen columns; then Cb's two vertical edges, its two horizontal ones,
+and Cr's. That is §8.7's order as a function: a line reads what the line
+before it on the same row (or column) wrote, and that line started 16
+cycles earlier (8 in chroma), where a result is back in the store four
+cycles after its line starts — cycle 0 works out the addresses, 1 reads
+the banks and looks the thresholds up, 2 and 3 are the filter's two
+halves (`h264_dbf_filter_a`, `_b`), 4 writes. A horizontal line and every
+vertical line that touches its samples are at least 22 cycles apart (8
+in chroma). A word copied in goes down the same pipeline as a line with
+a bS of 0, which the filter passes through unchanged. In a macroblock
+with transform_size_8x8_flag luma edges 1 and 3 of both directions are
+not filtered (8.7: the transform block edges are the 8x8 ones); chroma,
+whose transform stays 4x4, is filtered as ever. The edge is still
+walked, with a bS of 0, so the cost does not depend on it.
+
+A sample leaves once nothing later can filter it, read out of the
+store: the left macroblock's rows 0..11 when this one is done, the one
+above's bottom rows when this one's top edge is, the current
+macroblock's at the end of a row, and the whole of the last picture row
+at once. Every sample is sent exactly once; the test checks it. No slot
+is written back.
+
+**Cycles a macroblock**: 96 to copy the slot in, 24 more for the rows
+above when there are any, 196 to filter (192 lines and four for the last
+to land), then what leaves — five cycles a luma row and three a chroma
+row, 32 for the rows above and 128 for a whole macroblock — and two to
+start and finish: **478 inside a picture**, 606 at the end of a
+macroblock row, where two macroblocks leave. 575 before.
+
+*Until 10 December 2026* it worked a band of four rows at a time in
+registers: Q the band, P the band above it, L the four columns to its
+left, 1 152 flip-flops each byte of which had five to seven sources (an
+edge's line turned the registers under it rather than reaching into
+them, and the left macroblock's columns were filtered in its own slot
+and written back there, as each band was). That was 6 058 lookup tables
+mapped alone; this is 1 994 and 48 `RAM64M` (*Resources*).
 
 ### D — SDRAM
 
@@ -298,11 +352,14 @@ have.
 
 ## Measured
 
-**Cycles a macroblock, 575 in steady state** (576 until 3 December
-2026), from
+**Cycles a macroblock, 487 in steady state** since 10 December 2026,
+when the deblocker moved into lookup-table memory (*C — deblocking*);
+575 until then, and 576 until 3 December 2026. From
 `recon_keeps_within_the_720p30_budget`, for a dense I picture (every block
 coded), a P picture and a P_Skip-only one alike: the deblocker's fixed
-cost sets the rate. *The 575 is not a cycle saved.* The test divides ten
+cost sets the rate. With every port stalling at random,
+`recon_decodes_pictures_through_the_sdram_port` sees 556 (626 before).
+*What follows is from before 10 December.* *The 575 is not a cycle saved.* The test divides ten
 macroblocks' cycles by ten and rounds down, the dense I picture as a
 whole takes 13 cycles more than it did (18 407 for 18 394), and which of
 the day's changes moved the quotient under 576 was not looked into. The budget for 1280x720 at 30 pictures a second at
@@ -312,7 +369,7 @@ is the real limit. With every port stalling at random,
 `recon_decodes_pictures_through_the_sdram_port` sees 626.
 
 **The 8x8 transform does not change it: 575** (576 until the same
-day), from
+day; 487 since 10 December 2026), from
 `recon_keeps_within_the_budget_with_the_8x8_transform`, for a picture of
 Intra_8x8 macroblocks and one of inter macroblocks with every 8x8 block
 and every chroma block coded. The stages in front of the deblocker are
@@ -322,8 +379,43 @@ prediction stage 238 for Intra_8x8 and 394 for Intra_4x4 — which was 128
 before the block-at-a-time predictor was made a lane at a time, and is
 why the dense I picture's figure matters: it is still 575. (443, 435,
 224 and 368 until 3 December 2026; *Timing* has what each change cost.)
+Since 10 December the deblocker's 487 leaves the residual stage's 450
+the nearest under it, and the prediction stage's 384 and 228.
 
 ## Resources
+
+**Since 10 December 2026**, the deblocker in lookup-table memory and the
+prediction stage's planes set up with one set of adders, mapped with
+`reticle fpga ip/video/h264_recon/rtl/*.v ip/memory/sdram_burst/rtl/frame_addr.v
+--top h264_recon --device xc7a100t-fgg484 --speed-grade 2 --report`, the
+commit before and after by one build of the flow; the Constrained
+Baseline build is `EN_8X8`, `EN_SCALING`, `EN_B` and `EN_CABAC` 0:
+
+| `h264_recon` | LUT6 | flip-flops | distributed RAM | block RAM, `DSP48E1` |
+|---|---|---|---|---|
+| full, before | 21 027 | 8 763 | 54 `RAM32M`, 24 `RAM32X1D`, 16 `RAM64M`, 2 `RAM64X1D` | 11 + 7, 8 |
+| **full, now** | **15 215** | 7 445 | the same and 48 `RAM64M` more | the same |
+| Constrained Baseline, before | 18 565 | 7 129 | 48 `RAM32M`, 24 `RAM32X1D`, 16 `RAM64M`, 2 `RAM64X1D` | 11 + 6, 8 |
+| **Constrained Baseline, now** | **12 752** | 5 811 | the same and 48 `RAM64M` more | the same |
+
+**5 812 lookup tables fewer, 31 %**; the 48 `RAM64M` are the deblocker's
+banks, 192 lookup tables' worth of `SLICEM` sites. By module, each mapped
+alone:
+
+| module | before | now | what |
+|---|---|---|---|
+| `h264_deblock` | 6 058 LUT6, 1 718 flip-flops, 4 `RAMB36E1` | 1 994, 703, 4 `RAMB36E1` and 48 `RAM64M` | the band registers replaced by the banks, the left macroblock no longer written back into its slot. Of the 1 994, the filter's two halves are 723 and the tables 37 (mapped alone) |
+| `h264_intra`, `t8` and `avail_d` tied to 0 as the Constrained Baseline build has them | 5 356, 2 132 | 4 181, 1 828 | the three planes' setup one set of adders (some 500 of it), the plane walk and its nine results 16 bits and three registers (some 480), and each sample's Intra_4x4 sum a wire of its own (88: one variable assigned in each turn of a loop was built as a chain of adders) |
+
+What the deblocker's 1 994 is, besides the filter: the eight banks'
+addresses (each worked out from the position the bank holds), the two
+rotations of eight bytes, three indexA/indexB pairs, the bS selection,
+and the copying in and the sending out. Tried and not kept: the plane
+prediction's per-sample sums and the residual's additions written as
+wires as the Intra_4x4 sums were (3 lookup tables). Not tried: the
+indexA/indexB pairs made one at a time (some 60), and fewer slots —
+they are block RAM, so fewer would give back block RAM and no lookup
+tables.
 
 **As it is since 3 December 2026**, `h264_recon` mapped alone (`--report`,
 no harness) at the commit this work started from and after it, by one
@@ -650,8 +742,12 @@ Constrained Baseline build's sake shrink every build: `h264_deblock`
 reads P's words through one choice where it had four (424 lookup
 tables), and `h264_tokin` makes its eight chroma QPs through one Table
 8-15 (267). `h264_itrans4`'s column pass made serial gave 138 and a
-level of logic, and was not kept. All of it, and what is left:
-`ip/video/h264_dec/README.md`, "Builds without some tools".
+level of logic, and was not kept. Later the same day the deblocker was
+rebuilt around lookup-table memory and the prediction stage's setup
+shared across planes, which shrink every build by 5 812 (*Resources*;
+the first change's 424 went with the band registers it was made in).
+All of it, and what is left: `ip/video/h264_dec/README.md`, "Builds
+without some tools".
 
 ## What is and is not checked
 
@@ -661,10 +757,10 @@ level of logic, and was not kept. All of it, and what is left:
 | Tables 8-16 and 8-17 | every index and bS | **checked** against the same tables typed again into the test; both were read from one PDF |
 | scaling, transforms, Hadamard, chroma DC, I_PCM | 48 macroblocks of levels drawn inside the bitstream's range limits | **checked** against the model |
 | LevelScale8x8 and the 8x8 transform (8.5.13) | `residual_matches_8_5_13_for_8x8_blocks`: 116 coded and 44 empty 8x8 blocks at QPs across the range and at 0, 35, 36 and 51, in the same memory as 4x4-transformed macroblocks | **checked** against 8.5.13 written out in the test, every intermediate value held to the clause's 16-bit constraint. The normAdjust8x8 values in the test and in the HDL were both typed from the model's table, not twice from the Recommendation: a wrong value there would be shared, and it is the real streams that say it is not |
-| every intra mode, availability, constrained intra prediction | whole pictures, three slices, every mode the neighbours allow, all used | **checked** against the model |
+| every intra mode, availability, constrained intra prediction | whole pictures, three slices, every mode the neighbours allow, all used | **checked** against the model. The planes' shared setup of 10 December 2026 was held to two planted faults, each failing `intra_constructs_pictures_as_8_3_says`: luma's constant part taken as a − 5 (b + c) and Cr's job never started (Cr predicted from Cb's b, c and constant) |
 | Intra_8x8 (8.3.2): the reference sample filter, every mode, every availability | `intra_8x8_constructs_pictures_as_8_3_2_says`: the same pictures with two in three of the I_NxN macroblocks Intra_8x8, each of the nine modes 17 times or more | **checked** against 8.3.2.2 written out in the test. Not reached: p′[-1, -1] with the row above or the column to the left missing, which no mode that may be used then reads |
 | the table of lanes in `h264_intra_sel_rom` | `tools/h264_recon_tables.py --check` | **not in the gate**: the generator is Python and nothing runs it there. The table is checked through what it predicts, by the two tests above and the streams |
-| the deblocking order, slot and line buffer movement, every sample sent once | whole pictures with back-pressure | **checked** against the model |
+| the deblocking order, slot and line buffer movement, every sample sent once | whole pictures with back-pressure | **checked** against the model. Since 10 December 2026 the same test holds the banked store: the first version of it had the rows above at addresses that were also luma rows 8..11, and the test failed at once (rows 8..10 of every macroblock with a row above wrong); two faults planted afterwards, a luma line that does not write q2 back and chroma lines ordered so that a row's two edges are one cycle apart instead of eight, each failed it too |
 | bS derivation, token fields, the stages in step, bursts inside a row | eight pictures end to end through an SDRAM model | **checked** against the model |
 | **every sample of every picture of real streams** | `recon_matches_the_models_dumps_of_real_streams`: the seven committed dumps (`testdata/ip/h264_*_{intra_32x32_qp26,intra_48x32_qp12,p_32x32_dump,craft_pcm,i8_48x32_modes,high8_cip_48x32,cqm_p_64x48}.txt`), 18 pictures; the seventh has scaling matrices (the default lists, in the PPS: a picture of Intra_16x16 macroblocks and one of Intra_8x8 and inter ones). By hand on 2 December 2026 with the ignored test below, dumped whole: `craft_scl` (12 pictures: lists from the SPS, the PPS and both, then none), `i8_cqm_128x96` (2) and the first three pictures of `cqm_p_64x48` — **17 pictures with scaling matrices, every sample**; and nine one-line faults in `h264_residual.v` and `h264_tokin.v` each fail `craft_scl`'s (the Intra_16x16 DC's weight left at 16; chroma DC with the intra and inter lists swapped, and Cr's with Cb's weight; the 8x8 lists swapped; Cr blocks with Cb's list; inter 4x4 blocks with the intra lists; 4x4 and 8x8 weights stored without the zig-zag; the table cleared without waiting for the residual stage). `cqm_p_64x48`'s fourth picture does not match here and is not expected to: its list 0 names a picture twice (*Not done*); through `h264_dec` it does. `recon_matches_more_of_the_models_dumps` (ignored; `RETICLE_H264_DUMPS`), run on 1 December 2026 over every stream of `testdata/ip/h264` without B slices or weighted prediction, dumped whole: **39 streams, 181 pictures**. 28 are Baseline, crafted or CABAC intra — QP 1 and 51, Intra_16x16, constrained intra prediction, three slices, FilterOffsets −3/+3 and +6/−6, deblocking off and idc 2, P_Skip-heavy, four references, P_8x8 sub-partitions, cropping, long-term references and every MMCO — and **11 are High profile, 42 pictures**: `i8_48x32_modes`, `i8_cavlc_128x96` and `i8_cabac_128x96` (Intra_8x8, every mode, CAVLC's four-part blocks and CABAC's whole ones), `high8_cip_48x32` and `_64x48` (Intra_8x8 under constrained intra prediction, the 8x8 transform in inter macroblocks), `high8_p_64x48`, `high8_qp1_48x32`, `high8_qp51_48x32`, `high8_slices_64x48`, `high8_aq_64x48`, `high8_cabac_64x48` | **checked** against the model's `post` rows, the model being bit-exact with ffmpeg on these streams (`tests/h264_model.rs`). The tokens are the parser's as the model dumps them; the `MV`s and the inter prediction are taken from the model's inter dump, so this is recon alone. **Four streams do not match and are not expected to**: `high_cavlc_64x48`, `cabac_p_64x48`, `cabac_aq_64x48` and `weightp_64x48`, each of which x264 wrote with weighted P prediction and a picture twice in list 0 (see *Not done*). For the first the picture before deblocking was compared and is identical; for the other three only the fact of the repeated picture was looked at |
 | the two High dumps hold what they are for | `the_high_profile_dumps_cover_what_they_are_for` counts, from the tokens: every Intra8x8PredMode (12, 10, 11, 12, 9, 4, 8, 9, 9 blocks), 21 Intra_8x8 and 3 inter macroblocks with the 8x8 transform, 7 coded 8x8 blocks in the inter ones, 2 Intra_8x8 macroblocks under constrained intra prediction, 19 macroblock edges with the 8x8 transform on one side only | **checked** |

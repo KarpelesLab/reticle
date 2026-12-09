@@ -17,10 +17,11 @@ run as a black box, to decode streams for comparison.
 `tests/ip_h264_dec.rs` and `tests/ip_h264_dpb.rs` check in simulation, and
 what the FPGA flow reports; *What is checked* says which is which.
 
-*Builds without some tools* (10 December 2026) has five parameters
-that leave CABAC, B slices, the 8x8 transform, explicit weights and
-scaling matrices out, the Constrained Baseline build that is all five,
-and the libx264 options that make streams for it.
+*Builds without some tools* (10 December 2026) has six parameters
+that leave CABAC, B slices, the 8x8 transform, explicit weights,
+scaling matrices and pic_order_cnt_type 1 out, one that keeps fewer
+picture parameter set ids, the Constrained Baseline build that is all
+of them, and the libx264 options that make streams for it.
 
 It decodes what its stages decode: CAVLC or CABAC I and P slices of 8-bit
 4:2:0 frame pictures, with the 4x4 or the 8x8 transform, explicit
@@ -111,7 +112,8 @@ bytes ─► h264_parse ─► h264_mvpred ─► h264_dpb ─┬─► h264_rec
 | `NSLOT` | frame slots, 3 to 16 |
 | `REORDER` | what the VUI's max_num_reorder_frames would say; 16 is "not known" |
 | `EOS_WAIT` | quiet cycles after the byte marked `in_last` before the pictures still waiting are output |
-| `EN_CABAC`, `EN_B`, `EN_8X8`, `EN_WP`, `EN_SCALING` | the tools a build may leave out, each 1 by default: *Builds without some tools* |
+| `EN_CABAC`, `EN_B`, `EN_8X8`, `EN_WP`, `EN_SCALING`, `EN_POC1` | the tools a build may leave out, each 1 by default: *Builds without some tools* |
+| `PPS_IDS` | picture parameter set ids the parser keeps, a power of two, 256 by default: *Builds without some tools* |
 
 ### For a display
 
@@ -345,7 +347,10 @@ measurement that means something.
   by order count, so a **pic_order_cnt_type 1** (below) B stream whose
   output order is not its decoding order would get wrong lists and wrong
   pictures, not only a wrong order — no stream of the corpus is such.
-- **pic_order_cnt_type 1.** Its expected deltas are SPS syntax the parser
+- ~~**pic_order_cnt_type 1.**~~ **Stale: its order count is built since
+  10 December 2026** (`h264_dpb`, `S_P1_*`; `craft_poc1_reorder` is shown
+  in ffmpeg's order), and a build may leave it out (`EN_POC1`, *Builds
+  without some tools*). What this bullet said: Its expected deltas are SPS syntax the parser
   skips, so `h264_dpb` cannot compute the order count: `status[5]`, and
   the pictures are output in decoding order. A P slice's lists do not use
   the order count, so the *pictures* are right — `craft_mmco_poc1` matches
@@ -424,14 +429,17 @@ ONLY="cqm_p_64x48 craft_scl craft_scl_far" tools/h264_streams.sh   # in this ord
 
 ## Builds without some tools
 
-*10 December 2026.* Five parameters of `h264_dec`, each 1 by default, so
+*10 December 2026.* Six parameters of `h264_dec`, each 1 by default, so
 that the default build is the decoder as it was: at 0, a tool's logic is
 not built in any stage, and a stream that needs it is **refused, never
-decoded wrongly**. All five at 0 is the **Constrained Baseline build**:
-CAVLC, I and P slices, the 4x4 transform, flat scaling, no weights —
-what libx264 writes for `-profile:v baseline`, and what a system that
-encodes its own streams for it needs (*Encoding for the Constrained
-Baseline build*, below).
+decoded wrongly**; and `PPS_IDS`, 256 by default. All six at 0 with
+`PPS_IDS` 1 is the **Constrained Baseline build**: CAVLC, I and P
+slices, the 4x4 transform, flat scaling, no weights, pic_order_cnt_type
+0 or 2, picture parameter set 0 — what libx264 writes for
+`-profile:v baseline`, and what a system that encodes its own streams
+for it needs (*Encoding for the Constrained Baseline build*, below).
+(`EN_POC1` and `PPS_IDS` were added later the same day; until then the
+build was the first five at 0, and kept type 1 and 256 ids.)
 
 | parameter | the tool | what is not built when it is 0 |
 |---|---|---|
@@ -440,6 +448,8 @@ Baseline build*, below).
 | `EN_8X8` | transform_8x8_mode_flag: the 8x8 transform and Intra_8x8 | `h264_parse`'s transform_size_8x8_flag and the 8x8 intra modes; `h264_recon`'s `h264_itrans8`, Intra_8x8 (its reference filter and corner), the 8x8 coefficient placement and the deblocking of 8x8 edges |
 | `EN_WP` | explicit weighted prediction (weighted_pred_flag in a P slice, weighted_bipred_idc 1 in a B one) | `h264_parse`'s pred_weight_table states; `h264_inter`'s weight tables and their products, offsets and rounding. With `EN_B` 0 as well, the four stages the weights took are not built and a prediction reaches the buffer four cycles sooner |
 | `EN_SCALING` | scaling matrices in either parameter set | `h264_parse`'s lists' store and walk (a set with lists is kept only as far as saying so), `h264_recon`'s weight table: every weight is 16 |
+| `EN_POC1` | pic_order_cnt_type 1 (8.2.1.2) in the active SPS | `h264_parse`'s store of the offset cycle and the SPS's type-1 fields (read past, not kept) and its `SPS_POC1` tokens; `h264_dpb`'s cycle parameters, serial divider and multiplier and expected count. Types 0 and 2 are kept: libx264 writes 2 for Baseline |
+| `PPS_IDS` (not 0 or 1: a count, a power of two from 1 to 256) | pic_parameter_set_id at or above it | `h264_parse`'s PPS store and valid bits for those ids: at 1 one entry of registers where 256 were a block RAM. A PPS with such an id is dropped as it arrives; a slice naming one is refused like a tool left out |
 
 Implicit weights (weighted_bipred_idc 2) are B slices' and go with
 `EN_B`. A stage built without a tool takes that tool's tokens and
@@ -451,7 +461,8 @@ guard.
 the slice type and the two active parameter sets, which of the tools it
 lacks the slice needs, and if any sends `ERROR` 7 with them in its
 detail — bit 0 CABAC, 1 B slice, 2 the 8x8 transform, 3 explicit
-weights, 4 scaling matrices (`docs/h264-decoder.md` §1.8) — and from
+weights, 4 scaling matrices, 5 pic_order_cnt_type 1, or bit 6 alone for
+a pic_parameter_set_id beyond `PPS_IDS` (`docs/h264-decoder.md` §1.8) — and from
 then on **drops every NAL unit until reset**. `h264_dpb` raises
 `status[5]` at that `ERROR` (and `status[0]`, as at any): sticky, and
 the one bit a system needs to watch. Nothing after the refused slice is
@@ -469,13 +480,15 @@ it never uses decodes: the check is of what a slice activates.
 | it refuses each tool with the right bit, decodes nothing after, and what it showed before is ffmpeg's | `baseline_build_refuses_what_it_left_out`: `cabac_i_qp1`, `craft_b_direct`, `i8_48x32_modes`, `b_cavlc_64x48` (at its first P slice, which has weights) and `craft_scl` (CABAC, 8x8 and scaling at once) | **checked** |
 | one tool left out alone refuses that tool only, and the build still decodes the others | `one_tool_builds_refuse_only_what_they_lack`: five builds, a refused and a decoded stream each | **checked** |
 | the refusal tests fail on a build that decodes instead of refusing | `fault_baseline_build_parses_cabac_as_cavlc`, `fault_baseline_build_takes_a_b_slice_for_another` (the parser's check for that tool taken out), `fault_refusal_without_its_status_bit` | **checked** |
+| pic_order_cnt_type 1 and `PPS_IDS` (10 December 2026, later) | `baseline_build_refuses_what_it_left_out` now refuses `craft_mmco_poc1` and `craft_poc1_reorder` with bit 5 (both were in the Baseline build's corpus until then, and leave it); `one_tool_builds_refuse_only_what_they_lack` has a sixth build, `EN_POC1` 0, refusing `craft_poc1_reorder` and decoding `craft_b_temporal`; `builds_refuse_a_pps_id_they_do_not_keep` rewrites `p_32x32_dump`'s ids to 1 (bit by bit, emulation prevention made again; rewritten to 0 it gives back the corpus's bytes): `PPS_IDS` 1 refuses it with bit 6 and `status[5]`, `PPS_IDS` 2 decodes it, every frame ffmpeg's. Faults: `fault_baseline_build_takes_poc_type_1_for_type_2` and `fault_pps_id_not_checked` take each check out, and the refusal test fails (no `ERROR` at all, and `ERROR` 3 three times) | **checked** |
 | the encoding recipe stays inside the build | `baseline_build_decodes_the_recipe`: a stream libx264 makes with it at test time (when ffmpeg has libx264), decoded with `NSLOT` 5 and three references, every frame against ffmpeg's decode of the same bytes | **checked**, at 80x48 |
 | a 720x1280 stream made with the recipe decodes | — | **not run**: the options do not depend on the size, and the corpus's full-width and full-height streams are Constrained Baseline |
 
 What these would not catch: a tool two parameters interfere over only
-when both are 0 and the corpus's Baseline streams do not exercise; and
-the stages' parameters used apart from `h264_dec`, where nothing
-refuses.
+when both are 0 and the corpus's Baseline streams do not exercise; the
+stages' parameters used apart from `h264_dec`, where nothing refuses;
+and a PPS id between 1 and 255 other than 1, or a stream with two PPS
+ids, which the corpus does not have (every stream of it uses id 0).
 
 ### Encoding for the Constrained Baseline build
 
@@ -584,13 +597,66 @@ Tried and not kept:
   whose paths are near the period for 0.6 % of the stage was not worth
   it; reverted.
 
-Not tried, in the order they would be: `h264_deblock`'s band registers
+~~Not tried, in the order they would be: `h264_deblock`'s band registers
 (Q, P and L, 1 152 flip-flops, each byte with five to seven sources)
 as lookup-table memory read a line at a time, the one change that
 would take thousands rather than hundreds, and a redesign of the block;
 pic_order_cnt_type 1 as a sixth parameter (`h264_dpb`'s 700, and libx264
 never writes it); the PPS ids the parser keeps (256, where an encoder
-made for this decoder uses one).
+made for this decoder uses one).~~ **All three done later the same day**,
+below; the deblocker's estimate of thousands held, and the parser's
+"some 520" for the PPS ids measured 537 to 563.
+
+### The second round: the deblocker, the prediction stage's setup, type 1, PPS ids
+
+*10 December 2026, later.* Mapped the same way, the commit this round
+started from (`080937a0`) and the last of it, by one build of the flow
+(the "before" column is within 64 of the table above, which was another
+build). LUT6, then flip-flops:
+
+| | before | Constrained Baseline now | | full now |
+|---|---|---|---|---|
+| `h264_parse` | 7 718, 2 188 (5 + 2 BRAM) | **7 181**, 1 985 (4 + 2 BRAM) | full 14 052 | 14 026 |
+| `h264_mvpred` | unchanged | | | |
+| `h264_dpb` | 3 919, 1 133 (8 `RAM64M`) | **2 985**, 825 (none) | full 5 182 | 5 182 |
+| `h264_inter` | unchanged | | | |
+| `h264_recon` | 18 565, 7 129 | **12 752**, 5 811 (and 48 `RAM64M` more) | full 21 027 | 15 215, 7 445 |
+| **`h264_dec`** | 38 134, 14 094 (27 + 8 BRAM, 9 DSP) | **30 974**, 12 264 (26 + 8 BRAM, 9 DSP; 112 `RAM64M` for 72) | full 52 498, 18 894 | **46 677**, 17 575 |
+
+**The Constrained Baseline decoder is 30 974 lookup tables, 49 % of the
+XC7A100T's 63 400, where it was 38 134 (60 %)**: 7 160 fewer, 19 %, and
+one block RAM fewer; the 40 `RAM64M` more are the deblocker's banks
+(48) less `h264_dpb`'s type-1 cycle (8), 160 lookup tables' worth of
+`SLICEM` sites. The full build gives back the deblocker's and the
+prediction stage's share too. Each change on its own, Constrained
+Baseline:
+
+| change | | cycles a macroblock |
+|---|---|---|
+| **`h264_deblock` in eight banks of lookup-table memory** (`ip/video/h264_recon/README.md`, *C — deblocking*): the macroblock copied in once, sample (X, Y) in bank (X + Y) mod 8 so that any line across an edge is eight banks, a line a cycle, the left macroblock where its own filtering left it, nothing written back to a slot | `h264_deblock` alone 6 058 → 1 994 (and 48 `RAM64M`), 1 718 → 703 flip-flops | 575 → **487** in `h264_recon`'s steady state, 626 → 556 with every port stalling |
+| **`h264_intra`'s three planes set up with one set of adders**, Cb's and Cr's while the plane before is predicted, the walk 16 bits, each Intra_4x4 sum a wire of its own | `h264_intra` alone (`t8` 0) 5 356 → 4 181 | Intra_4x4 394 → 384, inter 122 → 112 |
+| `EN_POC1` 0 | `h264_dpb` 3 919 → 2 985 and 8 `RAM64M`; `h264_parse` −75 | none |
+| `PPS_IDS` 1 | `h264_parse` −563, one `RAMB36E1` | none |
+
+**The cycle budget.** 925 cycles a macroblock is 720p30 at 100 MHz.
+The deblocker sets `h264_recon`'s rate and now takes 478 inside a
+picture and 606 at the end of a macroblock row, where two macroblocks
+leave (575 before, for every macroblock): fewer cycles, not more.
+The stage nearest under it is the residual's 450 (worst 8x8 macroblock),
+then the prediction stage's 384. Through the whole decoder, see *What
+is checked*'s Baseline row for the full-dimension streams' figures.
+
+Tried and not kept this round: the plane prediction's per-sample sums
+and the residual's additions in `h264_intra` written as separate wires
+as the Intra_4x4 sums were — 3 lookup tables. Not tried: `h264_deblock`'s
+three indexA/indexB pairs made one at a time (some 60); fewer slots in
+`h264_recon`, now that the deblocker reads only its own (they are block
+RAM: it would give back block RAM, not lookup tables); and the stages
+this round did not touch — `h264_residual` (3 500 in the Baseline
+build's netlist split), `h264_tokin` (1 900), the parser's CAVLC block
+and bit reader. **Not done**: none of these builds was placed or
+routed. The deblocker's mapped depth is 4 where it was 7, and
+`h264_recon`'s stays 7, which is a reading and not a timing figure.
 
 ## Resources
 
