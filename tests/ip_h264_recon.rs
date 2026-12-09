@@ -2762,13 +2762,9 @@ fn deblock_filters_pictures_as_8_7_says() {
             ("off_a", 5),
             ("off_b", 5),
             ("cur_rd", 32),
-            ("left_rd", 32),
             ("op_room", 1),
         ],
-        &[
-            "busy", "done", "cur_ra", "cur_we", "cur_wa", "cur_wd", "left_ra", "left_we",
-            "left_wa", "left_wd", "op_valid", "op_data",
-        ],
+        &["busy", "done", "cur_ra", "op_valid", "op_data"],
     );
     let mut rng = Rng(0xDEB1_0003);
     let mut worst = 0u64;
@@ -2865,20 +2861,11 @@ fn deblock_filters_pictures_as_8_7_says() {
             b.cycle();
             b.set("go", 0);
             let start = b.cycles;
-            let (cur, left) = (addr % 4, (addr + 3) % 4);
+            let cur = addr % 4;
             loop {
                 // Back-pressure now and then.
                 b.set("op_room", u64::from(rng.below(5) != 0));
                 let cra = usize::try_from(b.get("cur_ra")).expect("small");
-                let lra = usize::try_from(b.get("left_ra")).expect("small");
-                if b.get("cur_we") == 1 {
-                    let a = usize::try_from(b.get("cur_wa")).expect("small");
-                    slots[cur][a] = u32::try_from(b.get("cur_wd")).expect("word");
-                }
-                if b.get("left_we") == 1 {
-                    let a = usize::try_from(b.get("left_wa")).expect("small");
-                    slots[left][a] = u32::try_from(b.get("left_wd")).expect("word");
-                }
                 if b.get("op_valid") == 1 {
                     let rec = b.get_wide("op_data");
                     sink.take(rec);
@@ -2886,7 +2873,6 @@ fn deblock_filters_pictures_as_8_7_says() {
                 let finished = b.get("done") == 1;
                 b.cycle();
                 b.set("cur_rd", u64::from(slots[cur][cra.min(95)]));
-                b.set("left_rd", u64::from(slots[left][lra.min(95)]));
                 if finished {
                     break;
                 }

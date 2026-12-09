@@ -18,6 +18,7 @@ depends sdram_burst ^1.0.0
 
 source rtl/h264_dbf_tables.v
 source rtl/h264_dbf_filter.v
+source rtl/h264_dbf_bank.v
 source rtl/h264_itrans4.v
 source rtl/h264_itrans8.v
 source rtl/h264_intra_sel_rom.v

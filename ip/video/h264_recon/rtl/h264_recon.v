@@ -24,10 +24,12 @@
 //   finished m and the buffer m goes into is free:
 //     A  fills coefficient half m % 2   once B1 has finished m - 2;
 //     B1 fills residual half m % 2      once B2 has finished m - 2;
-//     B2 fills slot m % 4               once C has finished m - 3 (C uses
-//                                       slot m - 1 as the left one, and
-//                                       sends it, while it works on m);
-//     C  works on slot m % 4.
+//     B2 fills slot m % 4               once C has finished m - 3;
+//     C  copies slot m % 4 into a store of its own and works there.
+//   (Until 10 December 2026 C filtered in the slots, used slot m - 1 as
+//   the left one and sent it while it worked on m, which is what the
+//   rule for B2 was made for. It is kept: it costs nothing, since C is
+//   the slowest stage, and C no longer needs it.)
 //   So up to seven macroblocks are in flight and a slow stage only
 //   stalls the ones before it.
 //
@@ -215,10 +217,8 @@ module h264_recon #(
     wire        c_busy, c_done;
     wire        c_go = !c_run && (b2_cnt != c_cnt);
 
-    wire [6:0]  cur_ra, cur_wa, left_ra, left_wa;
-    wire        cur_we, left_we;
-    wire [31:0] cur_wd, left_wd;
-    reg  [31:0] cur_rd, left_rd;
+    wire [6:0]  cur_ra;
+    reg  [31:0] cur_rd;
     wire        op_valid, op_room;
     wire [33:0] op_data;
 
@@ -233,9 +233,7 @@ module h264_recon #(
         .qp_cb(r3[33:28]), .qp_cb_left(r3[39:34]), .qp_cb_top(r3[45:40]),
         .qp_cr(r3[51:46]), .qp_cr_left(r3[57:52]), .qp_cr_top(r3[63:58]),
         .off_a(r3[9:5]), .off_b(r3[4:0]),
-        .cur_ra(cur_ra), .cur_rd(cur_rd), .cur_we(cur_we), .cur_wa(cur_wa), .cur_wd(cur_wd),
-        .left_ra(left_ra), .left_rd(left_rd), .left_we(left_we), .left_wa(left_wa),
-        .left_wd(left_wd),
+        .cur_ra(cur_ra), .cur_rd(cur_rd),
         .op_valid(op_valid), .op_data(op_data), .op_room(op_room)
     );
 
@@ -244,7 +242,6 @@ module h264_recon #(
     // -----------------------------------------------------------------
     wire [1:0] s_b2   = b2_cnt[1:0];
     wire [1:0] s_cur  = c_cnt[1:0];
-    wire [1:0] s_left = c_cnt[1:0] - 2'd1;
 
     reg [31:0] slot0 [0:127];
     reg [31:0] slot1 [0:127];
@@ -252,16 +249,15 @@ module h264_recon #(
     reg [31:0] slot3 [0:127];
     reg [31:0] sq0, sq1, sq2, sq3;
 
-    // Each slot's one write: B2's when it is B2's, else the deblocker's
-    // through whichever role the slot has. B2's slot is never the
-    // deblocker's current or left one (it is one or two ahead).
+    // Each slot's one write is B2's. The deblocker reads its current
+    // slot once, into a store of its own, and writes nothing back (until
+    // 10 December 2026 it filtered in the slots, and wrote the current
+    // and the left one). B2's slot is never the deblocker's current one.
     function [39:0] slot_w;            // {we, addr[6:0], data}
         input [1:0] s;
         begin
-            if (s == s_b2 && ow_en)          slot_w = {1'b1, ow_addr, ow_data};
-            else if (s == s_cur && cur_we)   slot_w = {1'b1, cur_wa, cur_wd};
-            else if (s == s_left && left_we) slot_w = {1'b1, left_wa, left_wd};
-            else                             slot_w = 40'd0;
+            if (s == s_b2 && ow_en) slot_w = {1'b1, ow_addr, ow_data};
+            else                    slot_w = 40'd0;
         end
     endfunction
 
@@ -269,10 +265,6 @@ module h264_recon #(
     wire [39:0] w1 = slot_w(2'd1);
     wire [39:0] w2 = slot_w(2'd2);
     wire [39:0] w3 = slot_w(2'd3);
-    wire [6:0]  ra0 = (s_cur == 2'd0) ? cur_ra : left_ra;
-    wire [6:0]  ra1 = (s_cur == 2'd1) ? cur_ra : left_ra;
-    wire [6:0]  ra2 = (s_cur == 2'd2) ? cur_ra : left_ra;
-    wire [6:0]  ra3 = (s_cur == 2'd3) ? cur_ra : left_ra;
 
     integer n;
     initial begin
@@ -286,10 +278,10 @@ module h264_recon #(
         if (w1[39]) slot1[w1[38:32]] <= w1[31:0];
         if (w2[39]) slot2[w2[38:32]] <= w2[31:0];
         if (w3[39]) slot3[w3[38:32]] <= w3[31:0];
-        sq0 <= slot0[ra0];
-        sq1 <= slot1[ra1];
-        sq2 <= slot2[ra2];
-        sq3 <= slot3[ra3];
+        sq0 <= slot0[cur_ra];
+        sq1 <= slot1[cur_ra];
+        sq2 <= slot2[cur_ra];
+        sq3 <= slot3[cur_ra];
     end
 
     // Which slot answered last cycle's read: the roles move only when
@@ -300,12 +292,6 @@ module h264_recon #(
             2'd1:    cur_rd = sq1;
             2'd2:    cur_rd = sq2;
             default: cur_rd = sq3;
-        endcase
-        case (s_left)
-            2'd0:    left_rd = sq0;
-            2'd1:    left_rd = sq1;
-            2'd2:    left_rd = sq2;
-            default: left_rd = sq3;
         endcase
     end
 
