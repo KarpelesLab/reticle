@@ -572,6 +572,60 @@ the SI 12.90 and 13.44, the PI 12.63 and 12.53, the MI 12.57 and
 alone is 11.63 ns by its own README; here it is 1.5 ns later, and still
 not the limit.
 
+**The box the flow grows costs this console about 0.56 ns: measured
+on four seeds a side, and the two sides do not overlap.** The question
+was whether "the region cost 0.71 ns" (below, on the console before the
+Z-buffer) was the region's cost or one seed's luck. It was settled on
+this console, the same netlist as the table above, by running the same
+command on seeds 1 to 4 twice: once as above, where the flow loads the
+whole die by itself, and once with `--region 23,5,147,208` given, the
+box the flow grows first and the one the earlier console was placed
+in. Nothing else differs: the same 55 845 instances, the same 1 600
+lookup tables paired into `LUT6_2` on both sides, the same
+`--place-effort 1`, no `--max-pips` (the default, 200 million, loads
+the whole die). The flow was `master` as of commit `752b1b54`, measured
+2026-12-09, one run at a time under `nice` on a machine running other
+work, so the minutes are not comparable between rows; the peak is
+`VmHWM` read every ten seconds from `/proc`:
+
+| seed | region | routed estimate | latest endpoint | over 13 / 14 / 16 ns | signals routed | bits set, unexplained | minutes | peak |
+|---|---|---|---|---|---|---|---|---|
+| 1 | whole die, grown by the flow | **13.64 ns** | the FPU's `mag` bit 52 | 68 / 0 / 0 | 63 604 of 63 604 | 2 614 395, 0 | 38 | 6.15 GiB |
+| 2 | whole die, grown by the flow | **13.57 ns** | the FPU's `mag` bit 53 | 107 / 0 / 0 | 63 604 of 63 604 | 2 630 631, 0 | 30 | 6.15 GiB |
+| 3 | whole die, grown by the flow | **13.45 ns** | `pc` bit 63's enable | 339 / 0 / 0 | 63 604 of 63 604 | 2 598 073, 0 | 33 | 6.14 GiB |
+| 4 | whole die, grown by the flow | **13.80 ns** | `wired_late`'s enable | 736 / 0 / 0 | 63 604 of 63 604 | 2 619 419, 0 | 28 | 6.15 GiB |
+| 1 | 23,5 to 147,208, given | **14.26 ns** | `wired_late`'s enable | 2 238 / 10 / 0 | 63 604 of 63 604 | 2 628 161, 0 | 30 | 5.27 GiB |
+| 2 | 23,5 to 147,208, given | **14.40 ns** | `wired_late`'s enable | 2 214 / 3 / 0 | 63 604 of 63 604 | 2 609 497, 0 | 26 | 5.27 GiB |
+| 3 | 23,5 to 147,208, given | **14.15 ns** | `wired_late`'s enable | 2 280 / 14 / 0 | 63 604 of 63 604 | 2 612 011, 0 | 34 | 5.27 GiB |
+| 4 | 23,5 to 147,208, given | **13.90 ns** | `wired_late`'s enable | 664 / 0 / 0 | 63 604 of 63 604 | 2 628 283, 0 | 39 | 5.27 GiB |
+
+Every row: every bit set decoded with none unexplained, the arcs those
+bits select exactly the router's and the block RAM ties, 12 251 of
+12 251 clock pins on the global network, no endpoint late. The "latest
+endpoint" is the processor's in every row; the path into it was not
+listed, because the flow lists paths only for late endpoints and none
+was. **Seeds 1 and 2 on the whole die reproduce the table above
+exactly** — the same nanoseconds, bits, endpoint counts and block
+figures — on a flow 33 commits later, so the flow's changes since
+`387b1cab` did not touch this design's result.
+
+The whole die: 13.45 to 13.80 ns, mean 13.62, a spread of 0.35. The
+box: 13.90 to 14.40 ns, mean 14.18, a spread of 0.50. **The difference
+of the means, 0.56 ns, is larger than either side's spread, and the
+box's best seed is later than the whole die's worst**; seed for seed
+the box is later by 0.62, 0.83, 0.70 and 0.10 ns. With four against
+four and no overlap, the chance of that ordering if the region did
+nothing is 1 in 70 one-sided (a rank test; a t-test on the same eight
+gives t = 4.4 on 6 degrees of freedom). The box also moves the latest
+group off the FPU and onto the processor's `step` enables
+(`wired_late`, `pc`, the TLB entries) on all four seeds, and puts
+about 2 200 endpoints over 13 ns on three of them where the whole die
+has 68 to 736. **Three seeds a side would have been enough** at this
+effect size and spread — the first three of each already did not
+overlap — and one a side was not: seed 4 alone would have put the cost
+at 0.10 ns. The whole die's price is memory, 6.15 GiB at peak against
+5.27.
+
 **The console with the RDP's stages up to D — its first five: texture,
 2-cycle mode, image read and the blender, before the Z-buffer and
 dither — met its clock on two seeds of two: 13.52 ns and 14.96 ns of
@@ -659,6 +713,19 @@ attributed to the region, so neither the 0.71 ns nor "about half of the
 difference" is measured: telling the region's effect apart needs
 several seeds on each side, and only the three runs in the table were
 made.
+
+**Several seeds on each side have since been run, on the console as it
+is, and the region is a real cost: 0.56 ns on average** (the table
+under the first one in this section, four seeds a side, 2026-12-09).
+So the 0.71 ns was the right size and the wrong evidence: it is inside
+the range of the four seed-for-seed differences measured since (0.10 to
+0.83 ns), but one pair could not have shown it, and seed 1's 13.52 ns
+here was the box's luck on this netlist, not the box costing nothing.
+What was not re-run is this console itself: the measurement is on the
+console with the Z-buffer and dither, 778 LUT6 larger, in the same box
+at 75% of its lookup-table sites where this one filled 73%. "About half
+of the difference" from 14.96 ns stays unmeasured: that compared two
+netlists, and nothing here separates them.
 
 **With the RDP's first two stages: 14.57 ns and 14.74 ns of 16, on two
 seeds of two** (measured before the RDP's third stage, and before the
