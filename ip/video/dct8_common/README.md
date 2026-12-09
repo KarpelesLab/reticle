@@ -14,7 +14,7 @@ these pieces exist once.
 | `bitwin` | a 64-bit window onto a bitstream: bytes in, the next 32 bits out, up to 32 consumed a cycle |
 | `row_add` | prediction plus residual, limited to [0, 255], eight lanes |
 | `blk_wr` | a row of eight samples written as one four-word burst at the place `frame_addr` gives it |
-| `idct_red` | the reduced transforms of a decode at 1/2, 1/4 or 1/8 of the size: a block's coefficients in, its 4x4, 2x2 or single sample out; 33, 2 and 1 cycles a block, two multipliers (`jpeg_dec` only) |
+| `idct_red` | the reduced transforms of a decode at 1/2, 1/4 or 1/8 of the size: a block's coefficients in, its 4x4, 2x2 or single sample out, each the box average of the block's IDCT over the samples it stands for; 49, 41 and 1 cycles a block, four multipliers (`jpeg_dec` only) |
 | `row_wr` | `blk_wr` for rows of 8, 4, 2 or 1 samples, a lone sample by its byte enable (`jpeg_dec` only) |
 
 Written from ITU-T H.262 (02/2000, and the 02/2012 prepublished text for
@@ -90,76 +90,95 @@ resolution is hierarchical mode's, whose downsampling filter it leaves
 unspecified (J.1.1.1, read); a sequential image is decoded at its coded
 size. So what `idct_red` computes is **this design's choice**, made for
 `jpeg_dec`'s decode to 1/2, 1/4 and 1/8 (its README, "A fraction of the
-size"). It is the usual reduced inverse DCT: block (8 x 8 coefficients)
-in, N x N samples out, N = 4, 2, 1, from the block's **lowest N x N
-coefficients** only, at the 8-point transform's normalisation (so a
-flat block keeps its level and the picture its brightness):
+size"): **each output sample is the average of the block's inverse DCT
+over the s x s samples it stands for** (s = 2, 4, 8; N = 8/s samples to
+a side), computed straight from the coefficients. That is what a
+picture shown smaller should be — a box filter of the whole decode —
+and it is derived here from T.81 A.3.3's IDCT, not taken from anywhere.
 
-    f_N[y][x] = 1/4  sum over u, v < N of  C(u) C(v) F[v][u]
-                     cos((2x+1) u pi / 2N) cos((2y+1) v pi / 2N)
+**The derivation.** A.3.3's IDCT is separable,
+`s(y,x) = sum_v sum_u C(v)/2 cos((2y+1)v pi/16) C(u)/2 cos((2x+1)u pi/16) S(v,u)`,
+with C(0) = 1/sqrt(2) and C(k) = 1 otherwise, so its average over an
+s x s square is the product of two one-dimensional averages. In one
+dimension output n covers x = sn .. sn+s-1:
 
-with T.81 A.3.3's C(0) = 1/sqrt(2), C(k) = 1 otherwise; at N = 8 it is
-A.3.3's IDCT. In fixed point, exactly:
+    out[n] = sum over k = 0..7 of F[k] M[n][k],
+    M[n][k] = 1/s sum over x = sn .. sn+s-1 of C(k)/2 cos((2x+1) k pi / 16)
 
-| N | scale | arithmetic | against the real-number f_N |
-|---|---|---|---|
-| 1 | 1/8 | `(F[0][0] + 4) >>> 3` | exact, rounded half up |
-| 2 | 1/4 | the cosines are all +-1/sqrt(2), so a 2x2 Hadamard: `(F00 + sx F01 + sy F10 + sx sy F11 + 4) >>> 3`, sx = +1 at x = 0 and -1 at x = 1, sy likewise in y | exact, rounded half up |
-| 4 | 1/2 | `idct8`'s own arithmetic on the even half of its constants (below) | within 1 |
+and the s cosines, equally spaced, sum in closed form (cos a + cos b =
+2 cos((a+b)/2) cos((a-b)/2), twice for s = 4):
 
-Every result is then saturated to [-256, 255], as `idct8`'s are, and
-the caller adds 128 (`row_add`). `>>>` is an arithmetic shift, so each
-rounding is half up.
+| s | M[n][k] |
+|---|---|
+| 2 | C(k)/2 cos(k pi/16) cos((2n+1) k pi/8) |
+| 4 | C(k)/2 cos(k pi/16) cos(k pi/8) cos((2n+1) k pi/4) |
+| 8 | C(0)/2 = 1/(2 sqrt 2) at k = 0, and 0 for every other k, so out = F[0][0]/8: the DC alone is already the box average |
 
-**The 4x4 is `idct8` on even inputs.** cos((2n+1) k pi / 8) =
-cos((2n+1) 2k pi / 16), so the four-point constants K4[n][k] = round(8192
-C(k)/2 cos((2n+1) k pi / 8)) are exactly `idct8`'s K[n][2k]: 2896, 3784,
-2896, 1567 for n = 0 and 2896, 1567, -2896, -3784 for n = 1, with
-K4[3-n][k] = (-1)^k K4[n][k] after rounding. Pass 1 (down the four
-columns) rounds to four fractional bits, `(s + 2^8) >>> 9`; pass 2
-(along the rows) to an integer, `(s + 2^16) >>> 17`. So the 4x4 is, bit
-for bit, what `idct8` gives for the block with F[v][u] moved to
-F[2v][2u] and every other coefficient zero, read at its top-left 4 x 4,
-and that is how the test's model computes it. Its sums stay under 2^29
-(pass 2's inputs under 2^16 times constants whose magnitudes sum to 11
-143), so 30-bit accumulators hold them.
+**All eight coefficients count.** For k = N .. 7 the factor
+cos((2n+1) k pi/2N) is +-cos((2n+1)(2N-k) pi/2N): the higher frequencies
+fold onto the lower outputs, each with its own weight. Only k = 4 (and,
+at s = 4, k = 2 and 6 too) averages to zero over the square. A transform of the lowest N x N coefficients only — what
+this module computed as first written, the "standard" reduced IDCT — is
+a sharp low-pass instead of a box filter, and it rings: on this corpus it
+was 3 to 7.5 levels from the box average on average and up to 42 from
+libjpeg's 1/2. Keeping the low frequencies only, but with the box
+factors cos(k pi/16) (and cos(k pi/8)) applied, is no better (measured
+while choosing, by a script outside the repository on libjpeg's own
+whole decodes: 3.8 to 9.8 from the box average on average at 1/2,
+against 3.1 to 7.5 for the plain truncation and 0.16 to 0.26 for the
+box-average transform).
+
+**In fixed point**, as `idct8`: the constants are round(8192 M[n][k]),
+thirteen-bit signed, and M[N-1-n][k] = (-1)^k M[n][k] holds after
+rounding (asserted), so the RTL holds rows n < N/2 only:
+
+| | k = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|---|---|---|---|
+| N = 4, n = 0 | 2896 | 3711 | 2676 | 1303 | 0 | -871 | -1108 | -738 |
+| N = 4, n = 1 | 2896 | 1537 | -2676 | -3146 | 0 | 2102 | 1108 | -306 |
+| N = 2, n = 0 | 2896 | 2624 | 0 | -922 | 0 | 616 | 0 | -522 |
+
+Pass 1 (down the eight columns, N outputs each) rounds to four
+fractional bits, `(s + 2^8) >>> 9`; pass 2 (along the N rows, eight
+inputs each) to an integer, `(s + 2^16) >>> 17`; then the result is
+saturated to [-256, 255], as `idct8`'s are, and the caller adds 128.
+`>>>` is an arithmetic shift, so each rounding is half up. Every row of
+constants sums to at most 13 771 in magnitude, so pass 1's outputs stay
+under 2^16 and pass 2's sums under 2^30. At N = 1 the two passes would
+give F[0][0] 2896^2 / 2^26, not quite F[0][0]/8, so the exact value is
+computed instead: `(F[0][0] + 4) >>> 3`.
 
 **How it relates to libjpeg's scaled decode.** libjpeg (`djpeg -scale
-1/2`, `1/4`, `1/8`) decodes to the same sizes, and was compared as a
-black box: its source was not read. *Measured* on `jpeg_dec`'s corpus
-with libjpeg-turbo 3.1.4.1 (`reduced_model_is_within_tolerance_of_djpeg`,
-luma only): **identical at 1/8**; at 1/2 and 1/4 up to 42 and 25 apart,
-7.5 and 6.9 on average over the worst picture. **The two are different
-transforms**: libjpeg's 1/2 and 1/4 come within 0.6 on average of an
-s x s box average of the whole-size decode, this one 3 to 7.5 from it.
-Keeping only the lowest N x N frequencies is a sharp low-pass, which
-rings on the corpus's synthetic test patterns (hard edges and noise,
-much of their energy above the kept frequencies); on a picture with
-less of it the two would be closer, *but that is reasoning, not
-measured here*. A transform nearer the box average would fold in the
-higher coefficients too; this one was asked for, and is the cheaper.
+1/2`, `1/4`, `1/8`) decodes to the same sizes and was compared as a black
+box; its source was not read. *Measured* with libjpeg-turbo 3.1.4.1 on
+`jpeg_dec`'s corpus (`reduced_model_is_within_tolerance_of_djpeg`, luma):
+**within 1 at every scale**, 0.04 on average over the worst picture,
+identical at 1/8. So, up to rounding, the two compute the same thing;
+whether libjpeg derives it the same way is not known here.
 
 ### The reduced schedule
 
-Two multipliers take one input a cycle: the even inputs build E[0..1],
-the odd ones O[0..1], and out[n] = E[n] + O[n], out[3-n] = E[n] - O[n].
-A shadow takes the four sums when a vector's last product arrives, and
+Four multipliers take two inputs a cycle, F[2j] and F[2j+1] of a vector
+of eight: the even one builds E[0..1], the odd one O[0..1], and out[n] =
+E[n] + O[n], out[N-1-n] = E[n] - O[n] (at N = 2 the n = 1 multipliers
+are given the n = 0 constants and each output is formed twice). A
+shadow takes the four sums when a vector's last products arrive, and
 the outputs are formed one a cycle from it while the next vector
-accumulates, so one rounding serves all four and the transpose memory
-has one write port (distributed RAM, as the banks are). 32 reads a
-block and one to start the next: **33 cycles a 4x4 block**, counted by
-`idct_red_cycles_a_block` (6 608 for 200). Pass 2 starts the cycle after
-pass 1's last read, at cycle c; row y reads mid[y][3] at cycle c + 4 +
-4y, and that word was written at the end of cycle c + 3 + y: in time,
-with nothing to spare for row 0.
+accumulates, so one rounding serves all of them and the transpose
+memory (32 words, distributed RAM) has one write port. Pass 1 is eight
+vectors of four cycles, pass 2 is N; with one cycle to start the next
+block that is **49 cycles a 4x4 block and 41 a 2x2**, counted by
+`idct_red_cycles_a_block` (9 808 and 8 208 for 200). Pass 2 starts the
+cycle after pass 1's last read, at cycle c; row y reads mid[y][7] at
+cycle c + 4 + 4y, written at the end of cycle c + 3 + y (c + 3 + 2y at
+N = 2): in time.
 
-The 2x2 and 1x1 need no multiplier: the four lowest coefficients are
-caught in registers as they are written, and a row comes a cycle from
-them (2 and 1 cycles a block), once nothing of a 4x4 block is still in
-the pipeline, so rows stay in order when blocks of different sizes
-follow each other. The coefficient port is `idct8`'s (two banks, any
-order, only the non-zero ones, a mask so a bank needs no clearing); a
-coefficient with u or v of 4 or more is dropped on the way in.
+The 1x1 needs no multiplier: F[0][0] is caught in a register as it is
+written, and the sample comes the cycle after (1 cycle a block), once
+nothing of a larger block is still in the pipeline, so rows stay in
+order when blocks of different sizes follow each other. The coefficient
+port is `idct8`'s: two banks of 64 words, any order, only the non-zero
+ones, a mask so a bank needs no clearing.
 
 ## Inverse quantisation
 
@@ -214,9 +233,9 @@ divides 32 never crosses a tile line. `blk_wr` is left as it was, so
 | `coef_iq` is H.262 7.4 and T.81's dequantisation | `coef_iq_is_the_reconstruction_formula`: 20 000 levels against a transcription of 7.4.5, both scans against Figures 7-2 and 7-3 as printed, matrices written in zig-zag order, -2048 and 2047 and small levels, the parity | **checked** against the reading; a misreading the transcription shares would not show (the decoders' comparisons with ffmpeg are the independent check) |
 | `bitwin` returns the bits it was given | `bitwin_gives_back_the_bits_it_was_given` | **checked** |
 | `blk_wr` writes each row where `frame_addr` says | `blk_wr_puts_each_row_where_frame_addr_says` | **checked** against the layout written again in Rust from `sdram_burst`'s README |
-| the model of `idct_red` is the reduced transform defined above | `idct_red_model_is_within_1_of_the_real_reduced_transform`: the random-block test's 60 000 blocks at each of 1/2, 1/4, 1/8, and every DC alone | **checked**: within 1 everywhere; at 1/4 and 1/8 the only differences are halves, rounded up here and away from zero in the real-number reference; a DC alone gives a flat block |
-| `idct_red` is its model, bit for bit | `idct_red_is_its_model`: 2 418 blocks, sizes interleaved at random, every non-zero coefficient written (most of them to be dropped) in random order, extremes, input and output stalled three cycles in ten; `o_last` and the unused lanes checked | **checked** |
-| 33 cycles a 4x4 block; 2 and 1.5 a 2x2 and 1x1 | `idct_red_cycles_a_block` | **counted**; the 4x4 figure asserted, the others bound by the test's own loading (a write and `c_done` a cycle each) |
+| the model of `idct_red` is the reduced transform defined above: the real-number IDCT averaged over each square | `idct_red_model_is_within_1_of_the_real_reduced_transform`: the random-block test's 60 000 blocks at each of 1/2, 1/4, 1/8, and every DC alone; the constants against the table and the symmetry | **checked**: within 1 everywhere (1.6 %, 1.0 % and 6.2 % of samples differ by 1; at 1/8 only halves, rounded up here and away from zero in the reference); a DC alone gives a flat block |
+| `idct_red` is its model, bit for bit | `idct_red_is_its_model`: 2 418 blocks, sizes interleaved at random, every non-zero coefficient written in random order, extremes, input and output stalled three cycles in ten; `o_last` and the unused lanes checked | **checked** |
+| 49 cycles a 4x4 block, 41 a 2x2, 1.5 a 1x1 | `idct_red_cycles_a_block` | **counted**; the 4x4 and 2x2 figures asserted, the 1x1 bound by the test's own loading (a write and `c_done` a cycle each) |
 | `row_wr` writes rows of 8, 4, 2 and 1 samples where `frame_addr` says, keeping a lone sample's neighbour | `row_wr_puts_each_row_where_frame_addr_says`: 4 000 rows in a small area, the memory merging by `wr_be` | **checked** |
 
 The random-block figures, all 60 000 blocks through the RTL (bounds:
@@ -245,8 +264,9 @@ to the statistics: a transform can be wrong and still conform.
 
 `idct_red`'s and `row_wr`'s deliberate faults are in `jpeg_dec`'s test,
 where they show as pictures (its README, "The deliberate faults"): a 4x4
-constant off by one, the 2x2's sign, the coefficients above u = 3 kept,
-a lone sample in the wrong byte.
+constant off by one, a folded coefficient's sign, the coefficients
+above u, v = 3 dropped (the transform as first written), a lone sample
+in the wrong byte.
 
 ## Resources
 
@@ -264,25 +284,27 @@ netlist (10 December 2026). **Mapped only**: not placed or routed.
 | mapped logic depth | 4 |
 
 `idct_red` alone (`--top idct_red --param TAGW=24`, `jpeg_dec`'s tag
-width; 10 December 2026, mapped only): **844 LUT6**, 726 `FDCE` and 2
-`FDPE`, 92 `CARRY4`, 5 `RAM32M` (the banks and the transpose memory), 2
-`DSP48E1`, depth 4. *As first written*, with its banks and transpose
-store as registers and four outputs rounded at once, it mapped to 1 425
-LUT6 and 1 276 flip-flops, more than `idct8` with twice the multipliers;
-forming the outputs one a cycle, as `idct8` does, is what let both
-stores become RAM. `row_wr` maps to 132 LUT6 against `blk_wr`'s 71.
+width; 10 December 2026, mapped only): **876 LUT6**, 846 `FDCE` and 2
+`FDPE`, 61 `CARRY4`, 16 `RAM64M` (the two banks of 64 words, read two
+at a time) and 6 `RAM32M` (the transpose memory), 4 `DSP48E1`, depth 3.
+*Its history*: as first written, the truncated transform with its banks
+and transpose store in registers mapped to 1 425 LUT6 and 1 276
+flip-flops; forming the outputs one a cycle made both stores RAM (844
+LUT6, 2 `DSP48E1`); the box-average transform, which reads all 64
+coefficients two at a time, costs 32 LUT6 and two multipliers more than
+that. `row_wr` maps to 132 LUT6 against `blk_wr`'s 71.
 
 The other pieces are measured inside the decoders: `jpeg_dec` maps to
-3 444 LUT6 (4 743 with its reduced paths; both re-measured on 10
+3 448 LUT6 (4 756 with its reduced paths; both measured on 10
 December 2026) and `mpeg2_dec` to 6 999 (its README), each with its own
 copy of these.
 
 ## What these tests would not catch
 
 - A misreading of Annex A or of 7.4 that the model and the RTL share.
-- Whether the reduced transform is a good one: it is held to its own
-  definition, and the comparison with libjpeg (above) says how far that
-  definition is from another.
+- Whether the reduced transform suits a picture: it is held to its own
+  definition, the box average; `jpeg_dec`'s test measures how close its
+  pictures come to a box average of the whole decode and to libjpeg's.
   The decoders' comparisons with ffmpeg's decodes, through ffmpeg's own
   IDCT, are what stands outside it.
 - Anything about timing on a part.
