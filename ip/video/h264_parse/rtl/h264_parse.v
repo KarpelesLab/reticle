@@ -147,6 +147,9 @@ module h264_parse #(
         S_E_DIMS    = 8'd74,  S_E_INFO    = 8'd75,  S_E_POCT    = 8'd76,
         S_E_CROP    = 8'd77,  S_E_HDR     = 8'd78,  S_E_FIRST   = 8'd79,
         S_E_POC0    = 8'd80,  S_E_POC1    = 8'd81,
+        // pic_order_cnt_type 1 parameters as SPS_POC1 tokens, behind SPS_POC
+        S_E_P1N     = 8'd150, S_E_P1O     = 8'd151, S_E_P1T     = 8'd152,
+        S_E_P1C0    = 8'd153, S_E_P1C1    = 8'd154, S_E_P1C2    = 8'd155,
         S_SH_OVR    = 8'd82,  S_SH_L0     = 8'd83,  S_E_REF     = 8'd84,
         S_RPLM_F    = 8'd85,  S_RPLM_IDC  = 8'd86,  S_RPLM_V    = 8'd87,
         S_PWT_LD    = 8'd88,  S_PWT_CD    = 8'd89,  S_PWT_LF    = 8'd90,
@@ -370,6 +373,13 @@ module h264_parse #(
     reg [1:0]  s_poct;
     reg [4:0]  s_lmpoc;
     reg        s_dpoaz;
+    // pic_order_cnt_type 1 (7.3.2.1.1): the cycle length, offset_for_non_ref_pic
+    // and offset_for_top_to_bottom_field; the running prefix sum of
+    // offset_for_ref_frame[] and the index into the cycle while it is walked.
+    reg [7:0]  s_ncyc;
+    reg signed [23:0] s_onrp, s_ottb;
+    reg signed [23:0] ofr_acc;
+    reg [6:0]  ofr_idx;
     reg [4:0]  s_maxref;
     reg        s_gaps;
     reg [11:0] s_w, s_h;
@@ -444,9 +454,28 @@ module h264_parse #(
     wire [6:0]  scl_size = (scl_i_q < 4'd6) ? 7'd16 : 7'd64;
     wire [7:0]  scl_next = sev[7:0] + scl_last_q;
 
-    // The stores. 111 bits by 32 SPS ids, 59 by 256 PPS ids; a valid bit
+    // pic_order_cnt_type 1's offset cycle, stored per SPS id while the SPS
+    // is parsed and replayed as SPS_POC1 tokens at each picture (8.2.1.2).
+    // CYCMAX entries an id: num_ref_frames_in_pic_order_cnt_cycle past this
+    // is refused (the NAL is dropped), as a cycle that long is seen nowhere.
+    // The prefix sums are kept, so the token stream carries them ready and
+    // neither this block nor h264_dpb re-sums the array.
+    localparam integer CYCMAX = 64;
+    reg signed [23:0] ocp_mem [0:32*CYCMAX-1];
+    reg        ocp_we;
+    reg [10:0] ocp_wa;
+    reg signed [23:0] ocp_wd;
+    reg [10:0] ocp_ra_q;
+    reg signed [23:0] ocp_rd_q;
+    always @(posedge clk) begin
+        if (ocp_we)
+            ocp_mem[ocp_wa] <= ocp_wd;
+        ocp_rd_q <= ocp_mem[ocp_ra_q];
+    end
+
+    // The stores. 167 bits by 32 SPS ids, 59 by 256 PPS ids; a valid bit
     // per id in registers, so the memories need no reset.
-    localparam SPSW = 111, PPSW = 59;
+    localparam SPSW = 167, PPSW = 59;
     reg [SPSW-1:0] sps_mem [0:31];
     reg [PPSW-1:0] pps_mem [0:255];
     reg [31:0]     sps_valid_q;
@@ -460,7 +489,8 @@ module h264_parse #(
     // The lists' two bits each go below the SPS's fields and above the
     // PPS's, so that the bits this file names by position stay put.
     wire [SPSW-1:0] sps_wd = {s_bad, s_scal, s_prof, s_lvl, s_cf, s_bdy, s_bdc, s_lmfn,
-                              s_poct, s_lmpoc, s_dpoaz, s_maxref, s_gaps, s_w, s_h,
+                              s_poct, s_lmpoc, s_dpoaz, s_ncyc, s_onrp, s_ottb,
+                              s_maxref, s_gaps, s_w, s_h,
                               s_fmo, s_d8, s_crop, scl_code_q};
     wire [PPSW-1:0] pps_wd = {scl_code_q,
                               p_bad, p_sps, p_cabac, p_bfpoc, p_fmo, p_l0, p_l1, p_wp,
@@ -486,6 +516,8 @@ module h264_parse #(
     reg [1:0]  a_poct;
     reg [4:0]  a_lmpoc;
     reg        a_dpoaz;
+    reg [7:0]  a_ncyc;
+    reg signed [23:0] a_onrp, a_ottb;
     reg [4:0]  a_maxref;
     reg        a_gaps;
     reg [11:0] a_w, a_h;
@@ -1435,6 +1467,9 @@ module h264_parse #(
             s_maxref <= 5'd0; s_gaps <= 1'b0; s_w <= 12'd0; s_h <= 12'd0;
             s_fmo <= 1'b1; s_d8 <= 1'b0; s_crop <= 24'd0; crop_i_q <= 2'd0;
             cyc_q <= 8'd0;
+            s_ncyc <= 8'd0; s_onrp <= 24'sd0; s_ottb <= 24'sd0;
+            ofr_acc <= 24'sd0; ofr_idx <= 7'd0;
+            ocp_we <= 1'b0; ocp_wa <= 11'd0; ocp_wd <= 24'sd0; ocp_ra_q <= 11'd0;
             p_id <= 8'd0; p_sps <= 5'd0; p_cabac <= 1'b0; p_bfpoc <= 1'b0;
             p_fmo <= 1'b0; p_l0 <= 5'd0; p_l1 <= 5'd0; p_wp <= 1'b0; p_wb <= 2'd0;
             p_qp <= 6'd26; p_cqp <= 5'd0; p_cqp2 <= 5'd0; p_dfc <= 1'b0;
@@ -1453,6 +1488,7 @@ module h264_parse #(
             a_bad <= 1'b0; a_scal <= 1'b0; a_prof <= 8'd0; a_lvl <= 8'd0;
             a_cf <= 2'd1; a_bdy <= 3'd0; a_bdc <= 3'd0; a_lmfn <= 5'd4;
             a_poct <= 2'd0; a_lmpoc <= 5'd4; a_dpoaz <= 1'b0; a_maxref <= 5'd0;
+            a_ncyc <= 8'd0; a_onrp <= 24'sd0; a_ottb <= 24'sd0;
             a_gaps <= 1'b0; a_w <= 12'd1; a_h <= 12'd1; a_fmo <= 1'b1; a_d8 <= 1'b0;
             a_crop <= 24'd0;
             ap_bad <= 1'b0; ap_sps <= 5'd0; ap_cabac <= 1'b0; ap_bfpoc <= 1'b0;
@@ -1488,6 +1524,7 @@ module h264_parse #(
             sps_we <= 1'b0;
             pps_we <= 1'b0;
             scl_we <= 1'b0;
+            ocp_we <= 1'b0;
             if (go && rt == RT_UE && !ue_long)
                 long_ok_q <= 1'b0;
             // The middle phase of an Exp-Golomb read: the value, selected
@@ -1587,6 +1624,7 @@ module h264_parse #(
                     s_lvl  <= uval[7:0];
                     s_cf   <= 2'd1; s_bdy <= 3'd0; s_bdc <= 3'd0;
                     s_scal <= 1'b0; s_bad <= 1'b0; s_lmpoc <= 5'd0; s_dpoaz <= 1'b0;
+                    s_ncyc <= 8'd0; s_onrp <= 24'sd0; s_ottb <= 24'sd0;
                     s_crop <= 24'd0; s_fmo <= 1'b1;
                     st_q <= S_SPS_ID;
                 end
@@ -1659,17 +1697,31 @@ module h264_parse #(
                     s_dpoaz <= uval[0];
                     st_q <= S_SPS_ONRP;
                 end
-                S_SPS_ONRP:
-                    st_q <= S_SPS_OTTB;
-                S_SPS_OTTB:
-                    st_q <= S_SPS_NCYC;
+                S_SPS_ONRP: begin
+                    s_onrp <= sev[23:0];
+                    st_q   <= S_SPS_OTTB;
+                end
+                S_SPS_OTTB: begin
+                    s_ottb <= sev[23:0];
+                    st_q   <= S_SPS_NCYC;
+                end
                 S_SPS_NCYC: begin
-                    cyc_q <= uev[7:0];
-                    if (uev > 32'd255) st_q <= S_DROP;
+                    cyc_q   <= uev[7:0];
+                    s_ncyc  <= uev[7:0];
+                    ofr_acc <= 24'sd0;
+                    ofr_idx <= 7'd0;
+                    if (uev > CYCMAX) st_q <= S_DROP;
                     else st_q <= (uev == 32'd0) ? S_SPS_MAXR : S_SPS_OFR;
                 end
+                // Each offset_for_ref_frame[i] folds into the running prefix
+                // sum, which is stored at {seq_parameter_set_id, i}.
                 S_SPS_OFR: begin
-                    cyc_q <= cyc_q - 8'd1;
+                    ocp_we  <= 1'b1;
+                    ocp_wa  <= {s_id, ofr_idx[5:0]};
+                    ocp_wd  <= ofr_acc + sev[23:0];
+                    ofr_acc <= ofr_acc + sev[23:0];
+                    ofr_idx <= ofr_idx + 7'd1;
+                    cyc_q   <= cyc_q - 8'd1;
                     if (cyc_q == 8'd1) st_q <= S_SPS_MAXR;
                 end
                 S_SPS_MAXR: begin
@@ -1864,7 +1916,8 @@ module h264_parse #(
                     st_q <= S_SH_ACT4;
                 S_SH_ACT4: begin
                     {a_bad, a_scal, a_prof, a_lvl, a_cf, a_bdy, a_bdc, a_lmfn,
-                     a_poct, a_lmpoc, a_dpoaz, a_maxref, a_gaps, a_w, a_h,
+                     a_poct, a_lmpoc, a_dpoaz, a_ncyc, a_onrp, a_ottb,
+                     a_maxref, a_gaps, a_w, a_h,
                      a_fmo, a_d8, a_crop, a_sclc} <= sps_rd_q;
                     if (!sps_valid_q[ap_sps])
                         fail(E_MISSING, 16'd0);
@@ -1937,7 +1990,38 @@ module h264_parse #(
                 S_E_POCT: begin
                     emit(8'h08, {a_poct, a_lmfn, (a_poct == 2'd0) ? a_lmpoc : 5'd0, a_cf,
                                  a_bdy, a_bdc, a_dpoaz, 3'd0});
-                    st_q <= S_E_CROP;
+                    st_q <= (a_poct == 2'd1) ? S_E_P1N : S_E_CROP;
+                end
+                // pic_order_cnt_type 1 parameters (8.2.1.2), only for type 1:
+                // the cycle length, offset_for_non_ref_pic,
+                // offset_for_top_to_bottom_field, then one SPS_POC1 token per
+                // prefix sum of offset_for_ref_frame[], read from the store.
+                S_E_P1N: begin
+                    emit(8'h1A, {16'd0, a_ncyc});
+                    ej_q <= 6'd0;
+                    st_q <= S_E_P1O;
+                end
+                S_E_P1O: begin
+                    emit(8'h1A, a_onrp);
+                    st_q <= S_E_P1T;
+                end
+                S_E_P1T: begin
+                    emit(8'h1A, a_ottb);
+                    st_q <= (a_ncyc == 8'd0) ? S_E_CROP : S_E_P1C0;
+                end
+                S_E_P1C0: begin
+                    ocp_ra_q <= {ap_sps, ej_q};
+                    st_q <= S_E_P1C1;
+                end
+                S_E_P1C1: st_q <= S_E_P1C2;
+                S_E_P1C2: begin
+                    emit(8'h1A, ocp_rd_q);
+                    if (ej_q + 6'd1 == a_ncyc[5:0]) begin
+                        st_q <= S_E_CROP;
+                    end else begin
+                        ej_q <= ej_q + 6'd1;
+                        st_q <= S_E_P1C0;
+                    end
                 end
                 S_E_CROP: begin
                     emit(8'h09, a_crop);
