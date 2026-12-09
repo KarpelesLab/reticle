@@ -782,6 +782,7 @@ commit's `n64_rdp.v` through the same flow:
 | `e9ed8c54` | a triangle's dz is the bit length of the sizes' sum | 10 965 | 4 379 | 776 | 26 | the same |
 | `862e34a0` | depth out of range and its correction | 10 924 | 4 349 | 768 | 26 | the same |
 | `03cfc610` | shade's correction drops fourteen bits | **10 607** | 4 346 | 728 | 26 | the same |
+| the next commit | a rectangle's start registered, for timing (below) | 10 611 | 4 404 | 740 | 26 | the same |
 
 The twelve RAM32M more are the memory buffers `ma` and `mb`, three
 each before and nine each since `b8dd918d`; the RAM32X1D is `acok`,
@@ -874,9 +875,11 @@ bits, as this counted, and 70 at 13 — the section's start has how.)
 cut if this has to shrink**: one such adder shared, at the cost of a
 few clocks on each pixel whose corner is not covered.
 
-**Timing: 11.63 ns between registers, 86.0 MHz, against the part's
-62.5** (8.72 ns before TMEM and copy mode, 10.02 before textures, 11.04
-before 2-cycle mode and the blender, 11.38 before the Z-buffer). That is the flow's own timing model for the RDP behind a
+**Timing: 11.34 ns between registers, 88.2 MHz, against the part's
+62.5** (measured 2026-12-09, with the second reading's rules and a
+rectangle's start registered; 8.72 ns before TMEM and copy mode, 10.02
+before textures, 11.04 before 2-cycle mode and the blender, 11.38
+before the Z-buffer, 11.63 with it). That is the flow's own timing model for the RDP behind a
 four-pin harness, with the clock asked for at 16 ns:
 
 ```sh
@@ -886,6 +889,60 @@ reticle fpga testdata/ip/n64_rdp_timing.v ip/video/n64_rdp/rtl/n64_rdp.v \
     --timing-driven --place-effort 1 \
     --bitstream harness.bit --timing-endpoints endpoints.txt
 ```
+
+**On 2026-12-09, after the second reading's rules, it was 14.12 ns,
+and one register took it back to 11.34.** Measured with that command
+and `--place-seed`, on the flow of `b67ae18d`, one run at a time under
+`nice` on a machine running other work; the peak is `VmHWM` read every
+ten seconds from `/proc`:
+
+| RTL | seed | routed estimate | latest endpoint | over 13 / 14 / 16 ns | signals routed | bits set, unexplained | seconds | peak |
+|---|---|---|---|---|---|---|---|---|
+| `f06fd1e8`, the Z-buffer and dither | 1 | **11.83 ns** | `pp_t`'s operand, S's and T's multiply | 0 / 0 / 0 | 19 043 of 19 043 | 675 174, 0 | 140 | 1.70 GiB |
+| `389d30ca`, the texture rules | 1 | **15.14 ns** | `si_b` | not counted | 19 477 of 19 477 | 676 332, 0 | 160 | 1.71 GiB |
+| `03cfc610`, all of the day's rules | 1 | **14.12 ns** | `ti_b` bit 0 | 42 / 3 / 0 | 19 628 of 19 628 | 674 168, 0 | 150 | 1.70 GiB |
+| `03cfc610` | 2 | **14.40 ns** | `ti_b` bit 7 | 42 / 36 / 0 | 19 628 of 19 628 | 671 342, 0 | 160 | 1.71 GiB |
+| with the rectangle's start registered | 1, routed as 2 | **11.34 ns** | `pp_t`'s operand | 0 / 0 / 0 | 19 747 of 19 747 | 673 276, 0 | 380 | 1.77 GiB |
+| with the rectangle's start registered | 3 | **11.41 ns** | `pp_s`'s operand | 0 / 0 / 0 | 19 747 of 19 747 | 670 524, 0 | 180 | 1.71 GiB |
+
+Every row: every bit set decoded with none unexplained, and the arcs
+those bits select exactly the router's and the block RAM ties, and
+every clock pin a global buffer drives arrived on the global clock
+network. **The first row is
+the RTL the 11.63 below was measured on**, so the flow of `b67ae18d`
+puts it 0.20 ns later than the flow of `f2aaab8d` did, at one seed:
+the flow, or the seed, not the design.
+
+**The regression was the texture rules' `389d30ca`, and it was all
+one path**: into the coordinate's registers after the axis, `si_b`,
+`ti_b`, `sf_b`, `tf_b`, which before were the 11.2 below. That commit
+made a rectangle's coordinate start a quarter-step back for each
+quarter its left edge is into the pixel, and wrote it as
+`{st_s0, 6'd0} - ((r_xf * st_ds + 1) >>> 1) + {ps1, 1'b0}`: a 16 by 3
+product in lookup tables and a sum of three in front of the select of
+the coordinate, the shift by the tile, the subtraction of its corner,
+the comparison with the far one and the clamp, all in one clock. The
+path was not listed pin by pin — the flow lists paths only for late
+endpoints — and it is named by its endpoints and by bisecting the
+commits. **The fix registers the part that is the rectangle's alone**,
+the start less the quarter-steps, a clock after the registers the
+command loaded, as PS1 and PT1 already are: the rectangle's command
+loads them clocks before its first pixel (S_EXEC, S_INIT and the
+walk), so the coordinate is the same on every clock it is read.
+`tests/ip_n64_rdp.rs` passes with it, all of it — the corpus, the
+mapped netlist and `a_broken_rdp_does_not_pass`, whose two faults on
+this line are rewritten to break the same two rules in the new text —
+and `clocks_a_pixel` prints every figure of the table further down to
+the hundredth. It costs 58 flip-flops and 4 lookup tables. The
+latest paths are the reciprocal's again, into S's and T's multipliers,
+at 11.3 to 11.4; the coordinate's registers are 10.5 and 10.6.
+
+**Seed 1 did not route with the fix**: one node, `X106Y110/BYP_ALT0`,
+was still wanted by two signals after 100 iterations, the constant
+zero tied into one of `tile_b`'s RAM32M address pins and the only way
+into a flip-flop's data, and the flow placed again with seed 2 by
+itself (`--route-attempts`), which is why that row took 380 seconds.
+That is the flow's to look at; it was not.
 
 `routed timing estimate: sys 11.63 ns of 16 ns`, with the flow of
 `f2aaab8d`, measured 2026-12-04, at one seed, in nine minutes on a
@@ -986,7 +1043,7 @@ asked, and the figure to watch is the port's, not the pipeline's.
 
 **What the size is worth.** The plan's guess for the whole RDP was
 20 000 to 30 000 lookup tables, and the console's other blocks leave it
-about 20 000 of the part's 63 400. This is 10 607 with all of the
+about 20 000 of the part's 63 400. This is 10 611 with all of the
 pixel pipeline but level of detail: the edge walker, the span writer,
 all eight interpolated attributes, both combiner cycles, two textures
 sampled at level 0, TMEM with its loads, image read, the blender's two

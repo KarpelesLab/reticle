@@ -1028,13 +1028,13 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "outside copy mode S moves a quarter of DsDx a pixel too",
-            "- ((fq_s + 19'sd1) >>> 1) + $signed({ps1, 1'b0});",
-            "- ((fq_s + 19'sd1) >>> 1) + $signed({ps1 >>> 2, 1'b0});",
+            "rb_s + $signed({ps1, 1'b0});",
+            "rb_s + $signed({ps1 >>> 2, 1'b0});",
         ),
         (
             "a rectangle's S starts whole at its corner pixel",
-            "- ((fq_s + 19'sd1) >>> 1) + $signed({ps1, 1'b0});",
-            "+ $signed({ps1, 1'b0});",
+            "rb_s <= $signed({st_s0, 6'd0}) - ((fq_s + 19'sd1) >>> 1);",
+            "rb_s <= $signed({st_s0, 6'd0});",
         ),
         (
             "a clamped coordinate's top is the corners' difference taken whole",

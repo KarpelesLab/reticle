@@ -1727,8 +1727,18 @@ module n64_rdp (
     // is sixteen bits and wraps.
     wire signed [18:0] fq_s  = r_flip ? 19'sd0 : $signed({1'b0, r_xf}) * st_ds;
     wire signed [18:0] fq_t  = r_flip ? $signed({1'b0, r_xf}) * st_dt : 19'sd0;
-    wire signed [28:0] r6_s  = $signed({st_s0, 6'd0}) - ((fq_s + 19'sd1) >>> 1) + $signed({ps1, 1'b0});
-    wire signed [28:0] r6_t  = $signed({st_t0, 6'd0}) - ((fq_t + 19'sd1) >>> 1) + $signed({pt1, 1'b0});
+    // The start less that quarter-step is the rectangle's alone, so it is
+    // made a clock ahead from the registers the command loaded, as PS1 and
+    // PT1 are: a coordinate is then one addition, not a multiply and a sum
+    // of three (this was all of it in front of the axis, 14.1 ns of the 16
+    // placed and routed, where the texture's pipeline had been 11.2).
+    reg  signed [28:0] rb_s, rb_t;
+    always @(posedge clk) begin
+        rb_s <= $signed({st_s0, 6'd0}) - ((fq_s + 19'sd1) >>> 1);
+        rb_t <= $signed({st_t0, 6'd0}) - ((fq_t + 19'sd1) >>> 1);
+    end
+    wire signed [28:0] r6_s  = rb_s + $signed({ps1, 1'b0});
+    wire signed [28:0] r6_t  = rb_t + $signed({pt1, 1'b0});
     wire signed [22:0] co_s = copy_mode ? sum_s[27:5]
                             : p_rect ? {{7{r6_s[21]}}, r6_s[21:6]} : {{7{as1[15]}}, as1};
     wire signed [22:0] co_t = copy_mode ? sum_t[27:5]
