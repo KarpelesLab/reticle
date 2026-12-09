@@ -168,7 +168,13 @@
 //
 //   No analogue output, no NTSC or PAL colour encoding and no
 //   composite artefacts: the output is a palette index per pixel.
-module ppu2c02 (
+module ppu2c02 #(
+    // 1 builds the OAM save-state port. At 0 (the default) it is
+    // compile-time dead, so OAM keeps its single read port and infers as
+    // block RAM; a consumer that does not save state pays nothing. The
+    // scalar `ss_o` capture is always driven. See the OAM block below.
+    parameter SS_ENABLE = 0
+) (
     input  wire        clk,
     input  wire        rst_n,
     // One dot. The whole block advances on an `en` edge and on nothing
@@ -448,10 +454,17 @@ module ppu2c02 (
     // `save_*` port does: one muxed address and one muxed data path, so the
     // block RAM shape is unchanged. `oam_q`/`oam_ra_q` keep their value
     // through the stream and are reloaded from `ss_i` on the `ss_we` edge.
-    wire [7:0] oam_rd_at = en ? oam_raddr : ss_oam_addr;
-    wire [7:0] oam_wr_at = en ? oam_addr  : ss_oam_addr;
-    wire       oam_wr_en = en ? oam_we    : ss_oam_we;
-    wire [7:0] oam_wr_d  = en ? reg_din   : ss_oam_wdata;
+    // The save port drives OAM only when it is built (`SS_ENABLE`) and the
+    // unit is paused (`en` low). At the default `SS_ENABLE = 0`, `sv` is a
+    // compile-time zero, so every mux below folds to the functional path
+    // and OAM keeps its original single read port — it still infers as
+    // block RAM. The `ss_oam_rd_q` read and the restore live in a branch
+    // that is likewise dead when `SS_ENABLE = 0`.
+    wire       sv        = (SS_ENABLE != 0) & ~en;
+    wire [7:0] oam_rd_at = sv ? ss_oam_addr : oam_raddr;
+    wire [7:0] oam_wr_at = sv ? ss_oam_addr : oam_addr;
+    wire       oam_wr_en = sv ? ss_oam_we   : oam_we;
+    wire [7:0] oam_wr_d  = sv ? ss_oam_wdata : reg_din;
     reg  [7:0] ss_oam_rd_q;
     assign ss_oam_rdata = ss_oam_rd_q;
 
@@ -464,7 +477,7 @@ module ppu2c02 (
         if (en) begin
             oam_q    <= oam[oam_rd_at];
             oam_ra_q <= oam_rd_at[1:0];
-        end else begin
+        end else if (SS_ENABLE != 0) begin
             ss_oam_rd_q <= oam[oam_rd_at];
             if (ss_we) begin
                 oam_q    <= ss_i[SS_OAMQ  +: 8];

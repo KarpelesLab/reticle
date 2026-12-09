@@ -82,7 +82,11 @@ fn design() -> Design {
         &mut diags,
     );
     assert!(!diags.has_errors(), "{}", diags.render(&map));
-    let options = ElabOptions::new(Dialect::Verilog2005).with_top("ppu2c02");
+    let options = ElabOptions::new(Dialect::Verilog2005)
+        .with_top("ppu2c02")
+        // Build the OAM save port (default-off so a console keeps OAM as
+        // block RAM); this is a simulation, where inference does not apply.
+        .with_param("SS_ENABLE", "1");
     let design = elaborate(&[&parsed], &options, &mut diags);
     assert!(!diags.has_errors(), "{}", diags.render(&map));
     design.expect("ppu2c02 elaborates")
