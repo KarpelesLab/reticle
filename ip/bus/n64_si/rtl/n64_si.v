@@ -75,7 +75,9 @@
 //   button. SI_PIF_AD_WR4B and SI_PIF_AD_RD4B: writes are dropped. The
 //   address written to the two copy registers: the copy is always the
 //   whole of PIF RAM.
-module n64_si (
+module n64_si #(
+    parameter SS_ENABLE = 0             // 1: wire up the save-state ports
+) (
     input  wire        clk,
     input  wire        rst_n,
 
@@ -115,8 +117,41 @@ module n64_si (
     input  wire        pad_present,
     input  wire [15:0] pad_buttons,
     input  wire [7:0]  pad_x,
-    input  wire [7:0]  pad_y
+    input  wire [7:0]  pad_y,
+
+    // Save-state. `ss_o` is every functional scalar flip-flop of the
+    // block — the FSM state, the software-visible registers and flags
+    // (SI_DRAM_ADDR, the interrupt and DMA-error bits, the two copy
+    // requests, the boot and ROM-lock flags), the copy and direct-access
+    // counters and latches, and the joybus frame's parser state —
+    // concatenated in the fixed order documented at the `SS_*` block
+    // below, which the restore branch repeats verbatim. The combinational
+    // regs (`cb`, `ptr`, `ram_we`, `ram_d`) are not here. To restore,
+    // drive `ss_i` with a value read from `ss_o` and hold `ss_we` high:
+    // while it is high the block is frozen at `ss_i` (its ordinary
+    // updates and its own write of PIF RAM are suppressed) so the RAM's
+    // addressed save port can be streamed back under it; the last `ss_we`
+    // edge leaves every scalar at `ss_i`. Everything is parameter-gated:
+    // with `SS_ENABLE` zero `ss_we` does nothing and the PIF-RAM save
+    // port is compile-time dead, so the RAM keeps inferring and a
+    // consumer that leaves it off pays nothing.
+    output wire [198:0] ss_o,
+    input  wire [198:0] ss_i,
+    input  wire         ss_we,
+
+    // PIF RAM (64 bytes) rides an addressed save port that borrows its
+    // one write port; the read is behind a literal-parameter gate so it
+    // folds away at `SS_ENABLE` zero.
+    input  wire [5:0]   ss_pif_addr,
+    input  wire         ss_pif_we,
+    input  wire [7:0]   ss_pif_wd,
+    output wire [7:0]   ss_pif_rd
 );
+    // Save-state gate: set only when `SS_ENABLE` is nonzero and `ss_we`
+    // is high, it selects the scalar restore branch and holds PIF RAM's
+    // ordinary write enable clear.
+    wire ss_load = (SS_ENABLE != 0) & ss_we;
+
     localparam [4:0] S_IDLE  = 5'd0,
                      S_PR    = 5'd1,    // direct read, a byte a cycle
                      S_PW    = 5'd2,    // direct write, likewise
@@ -169,10 +204,20 @@ module n64_si (
     reg [7:0]  ram_d;
     wire [7:0] rq = ram[ptr];
 
+    // The save port borrows the one write port: a single muxed write, the
+    // save side behind the literal-parameter gate so it folds away at
+    // `SS_ENABLE` zero and the RAM keeps its one clocked write. The save
+    // read is behind the same gate, so the extra read port vanishes
+    // unused.
+    wire       ram_ss_wr = (SS_ENABLE != 0) & ss_pif_we;
+    wire       ram_we_mx = ram_ss_wr | (ram_we & ~ss_load);
+    wire [5:0] ram_aw_mx = ram_ss_wr ? ss_pif_addr : ptr;
+    wire [7:0] ram_wd_mx = ram_ss_wr ? ss_pif_wd   : ram_d;
     always @(posedge clk) begin
-        if (ram_we)
-            ram[ptr] <= ram_d;
+        if (ram_we_mx)
+            ram[ram_aw_mx] <= ram_wd_mx;
     end
+    assign ss_pif_rd = (SS_ENABLE != 0) ? ram[ss_pif_addr] : 8'd0;
 
     // ------------------------------------------------------------------
     // The controller
@@ -292,6 +337,17 @@ module n64_si (
     assign wr_data   = {2'b00, hold};
     assign wr_be     = 2'b11;
 
+    // ------------------------------------------------------------------
+    // Save-state output. The scalar concatenation; its order is repeated
+    // verbatim by the restore branch below, so the two cannot drift. PIF
+    // RAM is streamed through its own addressed port and is not here.
+    // ------------------------------------------------------------------
+    assign ss_o = {
+        state, dram, irq_f, dma_error, want_rd, want_wr, rd_dir,
+        frame_set, booting, rom_lock_q, wi, bk, hold, word, pack,
+        ji, ch, tx, rx, skip, rxpos, cmdb, rk, pad_q, ack, rdata
+    };
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state <= S_IDLE; dram <= 24'd0; irq_f <= 1'b0; dma_error <= 1'b0;
@@ -301,6 +357,12 @@ module n64_si (
             ji <= 7'd0; ch <= 3'd0; tx <= 6'd0; rx <= 6'd0; skip <= 1'b0;
             rxpos <= 6'd0; cmdb <= 8'd0; rk <= 3'd0; pad_q <= 32'd0;
             ack <= 1'b0; rdata <= 32'd0;
+        end else if (ss_load) begin
+            // A restore loads every scalar flop from `ss_i`, in the
+            // `ss_o` order; PIF RAM is streamed through its own port.
+            {state, dram, irq_f, dma_error, want_rd, want_wr, rd_dir,
+             frame_set, booting, rom_lock_q, wi, bk, hold, word, pack,
+             ji, ch, tx, rx, skip, rxpos, cmdb, rk, pad_q, ack, rdata} <= ss_i;
         end else begin
             ack  <= go;
             pack <= 1'b0;

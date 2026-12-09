@@ -32,6 +32,8 @@ mod sdram_model;
 use std::sync::OnceLock;
 
 use reticle::ir::Design;
+use reticle::logic::Logic;
+use reticle::sim::NetHandle;
 
 use n64_bench::unit::Unit;
 
@@ -39,6 +41,20 @@ fn design() -> &'static Design {
     static DESIGN: OnceLock<Design> = OnceLock::new();
     DESIGN.get_or_init(|| {
         n64_bench::elaborate_top(&n64_bench::package("ip/bus/n64_si"), "n64_si", &[])
+    })
+}
+
+/// The same block with the save-state ports built (`SS_ENABLE` on). In
+/// simulation the parameter costs nothing; the functional tests above
+/// elaborate it off, so both shapes are exercised.
+fn ss_design() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| {
+        n64_bench::elaborate_top(
+            &n64_bench::package("ip/bus/n64_si"),
+            "n64_si",
+            &[("SS_ENABLE", "1".to_owned())],
+        )
     })
 }
 
@@ -396,4 +412,208 @@ fn the_registers_and_an_overlapping_copy() {
     assert_eq!(si.bursts.len(), 32);
     assert!(si.bursts.iter().all(|b| b.0 && b.2 == 1));
     si.check();
+}
+
+// ---------------------------------------------------------------------------
+// Save-state round-trip
+// ---------------------------------------------------------------------------
+
+/// The save ports of `n64_si`, gathered for the round-trip test.
+struct SaveState {
+    o: NetHandle,
+    i: NetHandle,
+    we: NetHandle,
+    pif_addr: NetHandle,
+    pif_we: NetHandle,
+    pif_wd: NetHandle,
+    pif_rd: NetHandle,
+}
+
+/// What a save captured: the scalar vector and the 64 bytes of PIF RAM,
+/// read combinationally with no clock, so the whole capture is one
+/// instant of the block's state.
+struct Snapshot {
+    scalar: Logic,
+    ram: Vec<Logic>,
+}
+
+impl SaveState {
+    fn of(si: &Unit) -> SaveState {
+        SaveState {
+            o: si.net("ss_o"),
+            i: si.net("ss_i"),
+            we: si.net("ss_we"),
+            pif_addr: si.net("ss_pif_addr"),
+            pif_we: si.net("ss_pif_we"),
+            pif_wd: si.net("ss_pif_wd"),
+            pif_rd: si.net("ss_pif_rd"),
+        }
+    }
+
+    fn save(&self, si: &mut Unit) -> Snapshot {
+        let ram = (0..64)
+            .map(|a| {
+                si.sim.set(self.pif_addr, Logic::from_u64(a, 6));
+                si.sim.get(self.pif_rd)
+            })
+            .collect();
+        Snapshot {
+            scalar: si.sim.get(self.o),
+            ram,
+        }
+    }
+
+    fn stream(&self, si: &mut Unit, bytes: &[Logic]) {
+        si.sim.set(self.pif_we, Logic::from_u64(1, 1));
+        for (a, byte) in bytes.iter().enumerate() {
+            si.sim.set(
+                self.pif_addr,
+                Logic::from_u64(u64::try_from(a).expect("small"), 6),
+            );
+            si.sim.set(self.pif_wd, byte.clone());
+            si.sim.step();
+        }
+        si.sim.set(self.pif_we, Logic::from_u64(0, 1));
+    }
+
+    /// Hold `ss_we` so the block freezes at `snapshot.scalar`, scribble
+    /// PIF RAM with a byte it never held, stream it back, then let go.
+    fn restore(&self, si: &mut Unit, snapshot: &Snapshot) {
+        si.sim.set(self.we, Logic::from_u64(1, 1));
+        si.sim.set(self.i, snapshot.scalar.clone());
+        let junk = vec![Logic::from_u64(0xA5, 8); 64];
+        self.stream(si, &junk);
+        self.stream(si, &snapshot.ram);
+        si.sim.set(self.we, Logic::from_u64(0, 1));
+    }
+}
+
+/// A joybus frame caught mid-parse is saved off `ss_o` and PIF RAM's save
+/// port, the block free-run with every external input held constant for a
+/// run of clocks and its `ss_o` traced, then that state restored — the
+/// scalar vector loaded in a held `ss_we`, PIF RAM streamed through its
+/// save port — and the identical clocks replayed for a trace that must
+/// match bit for bit.
+///
+/// The parse is the ideal window: executing a frame reads and writes only
+/// PIF RAM (the error flags and the controller's answers), touching
+/// neither the RDRAM port nor the register port, so with the pad wires
+/// held the block runs wholly on its own and the free-run is a pure
+/// function of the saved state. That is what makes the replay
+/// deterministic without having to restore any model outside the block;
+/// the raw `sim.step` here never advances the RDRAM model, and the
+/// transfer stalls harmlessly if the parse finishes within the trace.
+///
+/// Why it is sharp. The parse moves the frame cursor, the channel, the
+/// handshake fields and the reply counter every clock, and writes PIF RAM
+/// as it goes, so the state at the end differs from the save point in many
+/// fields and several RAM bytes. The restore is held to `ss_o == snapshot`
+/// and PIF RAM is read back and compared right after it — the scribble
+/// making a dropped RAM stream show as a divergence — and the replay trace
+/// catches a scalar whose continuation would diverge. PIF RAM rides an
+/// addressed save port, never a parallel restore, so the default build
+/// (SS_ENABLE 0) keeps inferring it as RAM, read by eye in the RTL.
+///
+/// What it does not catch: RAM inference on a part, this being pure
+/// simulation; and a field the parse happens never to move.
+#[test]
+fn a_saved_state_restores_and_the_block_retraces_itself() {
+    const TRACE: usize = 24;
+    const S_JTOP: u64 = 9;
+    const S_JREP: u64 = 13;
+
+    let mut si = Unit::new(ss_design(), 7);
+    let ss = SaveState::of(&si);
+    si.set("pad_present", 1);
+    si.set("pad_buttons", 0x8001); // A, C-right
+    si.set("pad_x", 0x12);
+    si.set("pad_y", 0x34);
+
+    // A frame: the controller's state on channel 0, an info command of
+    // the empty channel 1, and the end. Copied into PIF RAM, which
+    // announces it; the copy back executes it.
+    let sent = frame(&[
+        0x01, 0x04, 0x01, 0xEE, 0xEE, 0xEE, 0xEE, // channel 0
+        0x01, 0x03, 0x00, 0xDD, 0xDD, 0xDD, // channel 1
+        0xFE,
+    ]);
+    copy_in(&mut si, 0x1000, &sent);
+    si.write_reg(STATUS, 0); // clear the interrupt
+    si.write_reg(DRAM_ADDR, 0x2000);
+    si.write_reg(RD64B, 0x7C0); // ask for the copy out: the parse begins
+
+    // Hold every external input constant for the traced window: the parse
+    // needs none of them, and the RDRAM port stays idle so a copy that
+    // reaches its write-back merely stalls.
+    for (name, value) in [
+        ("reg_req", 0),
+        ("reg_we", 0),
+        ("pif_req", 0),
+        ("cmd_ready", 0),
+        ("wr_ready", 0),
+        ("rd_valid", 0),
+        ("rd_data", 0),
+        ("rd_last", 0),
+        ("ss_we", 0),
+        ("ss_pif_we", 0),
+    ] {
+        si.set(name, value);
+    }
+
+    // Step into the parse, past the first byte so the cursor and the
+    // handshake fields are off zero: a richer save point.
+    let state = si.net("state");
+    let ji = si.net("ji");
+    let mut guard = 0;
+    loop {
+        let s = si.sim.get(state).to_u64().expect("no x");
+        let cursor = si.sim.get(ji).to_u64().expect("no x");
+        if (S_JTOP..=S_JREP).contains(&s) && cursor >= 1 {
+            break;
+        }
+        si.sim.step();
+        guard += 1;
+        assert!(guard < 200, "the parse never began");
+    }
+
+    let snapshot = ss.save(&mut si);
+    let reset = Unit::new(ss_design(), 7).sim.get(ss.o);
+    assert_ne!(
+        snapshot.scalar, reset,
+        "the setup left the block at reset; the round-trip would be vacuous"
+    );
+
+    // Free-run the parse, tracing `ss_o` after every edge.
+    let mut ground = Vec::new();
+    for _ in 0..TRACE {
+        si.sim.step();
+        ground.push(si.sim.get(ss.o));
+    }
+    assert_ne!(
+        si.sim.get(ss.o),
+        snapshot.scalar,
+        "the parse did not move the state; the trace would be vacuous"
+    );
+
+    // Restore and replay the identical clocks.
+    ss.restore(&mut si, &snapshot);
+    assert_eq!(
+        si.sim.get(ss.o),
+        snapshot.scalar,
+        "restore did not reproduce the saved scalar state"
+    );
+    let after = ss.save(&mut si);
+    assert_eq!(after.ram, snapshot.ram, "restore did not reproduce PIF RAM");
+
+    let mut replay = Vec::new();
+    for _ in 0..TRACE {
+        si.sim.step();
+        replay.push(si.sim.get(ss.o));
+    }
+    assert_eq!(ground, replay, "the restored block did not retrace itself");
+    println!(
+        "saved {} scalar bits plus the 64 bytes of PIF RAM, traced {TRACE} clocks, restored and \
+         retraced them exactly",
+        snapshot.scalar.width()
+    );
 }
