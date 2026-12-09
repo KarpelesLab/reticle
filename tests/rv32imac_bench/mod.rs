@@ -18,7 +18,8 @@
 //!
 //! Anything else reads as zero and ignores writes. On a core without a
 //! `sleep` port (`rv32i_serial`, whose bench is built on this one) the
-//! hart is never seen asleep, so nothing armed ever rises.
+//! hart is never seen asleep, so nothing armed ever rises, unless the
+//! test names the core's own nets that mean it (`Bench::sleep_when`).
 //!
 //! Each port answers after a number of wait states drawn per request
 //! from a seeded generator, between zero and `stalls`. The core's
@@ -29,6 +30,7 @@
 #![allow(dead_code)]
 #![allow(unreachable_pub)]
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -269,8 +271,9 @@ struct Nets {
     irq_timer: NetHandle,
     irq_software: NetHandle,
     irq_external: NetHandle,
-    /// `sleep`, on a core that has it.
-    sleep: Option<NetHandle>,
+    /// What says the hart is asleep: `sleep`, on a core that has it, or
+    /// nets that must each have a value. None: never asleep.
+    sleep: Vec<(NetHandle, u32)>,
     rst_n: NetHandle,
     rvfi: [NetHandle; 21],
 }
@@ -332,11 +335,15 @@ pub struct Bench<'d> {
     pub fixed_wait: Option<u64>,
     /// Check each cycle that no request depends on its own answer.
     pub check_contract: bool,
-    /// Check each cycle that `dbg_retire` is high exactly when a record
-    /// that did not trap is presented, that `dbg_pc` is then its pc, and
-    /// that `dbg_trap` is high with every record that trapped: the
-    /// `dbg_*` ports agree with the trace, in the same cycle.
+    /// Check the `dbg_*` ports against the trace: a clock of `dbg_retire`
+    /// for each record that did not trap, `dbg_pc` its pc, and a clock of
+    /// `dbg_trap` for each trap taken, `dbg_pc` that trap's `mepc` (read
+    /// off the first record of the handler, which is marked). Pulses and
+    /// records are paired in order, so a port may lead or lag the trace
+    /// by a clock or two, but a pulse missing, doubled or with the wrong
+    /// pc is caught: neither side may get more than two ahead.
     pub check_dbg: bool,
+    dbg_seen: DbgPairs,
     driven_lines: u32,
     /// What each port asked for, while that request is still waiting.
     i_held: Option<u32>,
@@ -383,7 +390,11 @@ impl<'d> Bench<'d> {
             irq_timer: net("irq_timer"),
             irq_software: net("irq_software"),
             irq_external: net("irq_external"),
-            sleep: sim.net(&format!("{}.sleep", sim.top_name())),
+            sleep: sim
+                .net(&format!("{}.sleep", sim.top_name()))
+                .map(|n| (n, 1))
+                .into_iter()
+                .collect(),
             rst_n: net("rst_n"),
             rvfi: RVFI.map(net),
         };
@@ -413,6 +424,7 @@ impl<'d> Bench<'d> {
             fixed_wait: None,
             check_contract: false,
             check_dbg: false,
+            dbg_seen: DbgPairs::default(),
             driven_lines: 0,
             i_held: None,
             d_held: None,
@@ -445,6 +457,24 @@ impl<'d> Bench<'d> {
         self.sim.step();
         let rst_n = self.nets.rst_n;
         self.set(rst_n, 1, 1);
+    }
+
+    /// Sees the hart as asleep when each of the core's nets named here,
+    /// by their path below the top level, has its value: for a core with
+    /// no `sleep` port. If one is not there nothing changes, and the
+    /// error names it.
+    pub fn sleep_when(&mut self, terms: &[(&str, u32)]) -> Result<(), String> {
+        let mut found = Vec::new();
+        for &(name, value) in terms {
+            let path = format!("{}.{name}", self.sim.top_name());
+            let net = self
+                .sim
+                .net(&path)
+                .ok_or_else(|| format!("no net {path} to tell that the hart sleeps"))?;
+            found.push((net, value));
+        }
+        self.nets.sleep = found;
+        Ok(())
     }
 
     /// Loads words at a word index.
@@ -613,19 +643,24 @@ impl<'d> Bench<'d> {
 
         let v = self.nets.rvfi;
         if self.check_dbg {
-            let (valid, trap) = (self.get(v[0]) != 0, self.get(v[2]) != 0);
             let [pc, retire, trapped] = self.dbg.map(|n| self.get(n));
-            assert_eq!(
-                retire != 0,
-                valid && !trap,
-                "dbg_retire disagrees with rvfi_valid and rvfi_trap"
-            );
             if retire != 0 {
-                assert_eq!(pc, self.get(v[11]), "dbg_pc is not the retired pc");
+                self.dbg_seen.port_retire.push_back(pc);
             }
-            if valid && trap {
-                assert_ne!(trapped, 0, "a record trapped and dbg_trap is low");
+            if trapped != 0 {
+                self.dbg_seen.port_trap.push_back(pc);
             }
+            if self.get(v[0]) != 0 {
+                if self.get(v[2]) == 0 {
+                    let pc = self.get(v[11]);
+                    self.dbg_seen.trace_retire.push_back(pc);
+                }
+                if self.get(v[3]) != 0 {
+                    let mepc = self.get(v[19]);
+                    self.dbg_seen.trace_trap.push_back(mepc);
+                }
+            }
+            self.dbg_seen.pair(self.cycles);
         }
         if self.get(v[0]) == 0 {
             return None;
@@ -670,10 +705,13 @@ impl<'d> Bench<'d> {
             self.get(self.nets.dmem_we),
             self.get(self.nets.dmem_be),
             self.get(self.nets.dmem_wdata),
-            match self.nets.sleep {
-                Some(sleep) => self.get(sleep),
-                None => 0,
-            },
+            u32::from(
+                !self.nets.sleep.is_empty()
+                    && (0..self.nets.sleep.len()).all(|i| {
+                        let (net, value) = self.nets.sleep[i];
+                        self.get(net) == value
+                    }),
+            ),
         ]
     }
 
@@ -712,6 +750,39 @@ impl<'d> Bench<'d> {
             "no halt within {limit} cycles, after {} instructions",
             self.retired
         );
+    }
+}
+
+/// What `Bench::check_dbg` has seen on each side and not yet paired.
+#[derive(Default)]
+struct DbgPairs {
+    port_retire: VecDeque<u32>,
+    trace_retire: VecDeque<u32>,
+    port_trap: VecDeque<u32>,
+    trace_trap: VecDeque<u32>,
+}
+
+impl DbgPairs {
+    fn pair(&mut self, cycle: u64) {
+        for (port, trace, what) in [
+            (&mut self.port_retire, &mut self.trace_retire, "dbg_retire"),
+            (&mut self.port_trap, &mut self.trace_trap, "dbg_trap"),
+        ] {
+            while let (Some(&p), Some(&t)) = (port.front(), trace.front()) {
+                assert_eq!(
+                    p, t,
+                    "clock {cycle}: dbg_pc with {what} is {p:#x} where the trace says {t:#x}"
+                );
+                port.pop_front();
+                trace.pop_front();
+            }
+            assert!(
+                port.len() <= 2 && trace.len() <= 2,
+                "clock {cycle}: {what} and the trace drift apart: {} pulses and {} records unpaired",
+                port.len(),
+                trace.len()
+            );
+        }
     }
 }
 

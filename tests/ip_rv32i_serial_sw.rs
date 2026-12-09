@@ -11,7 +11,7 @@
 //! |------|----------------|
 //! | `arch_i` | every test of `rv32i_m/I` of `riscv-arch-test` 2.7.4, run on the core at each `CHUNK`, leaves the signature **the suite ships** for it — produced upstream by the Sail model or Spike, so independent of anything written here |
 //! | `arch_privilege` | the same for `rv32i_m/privilege`: ECALL, EBREAK, and the misaligned jumps, branches, loads and stores, each of which must trap with the right `mcause`, `mepc` and `mtval` (the core built with `CSR = 1`) |
-//! | `compiled_c_runs` | four C programs (`tests/rv32imac_bench/c/`), compiled for plain RV32I and run on the core at each `CHUNK`, print exactly what the same sources print when built for the host — a third opinion that involves neither the model nor the suite |
+//! | `compiled_c_runs` | four C programs (`tests/rv32imac_bench/c/`), compiled for plain RV32I and run on the core at each `CHUNK` (`divide`, a million instructions, at the default `CHUNK` only), print exactly what the same sources print when built for the host — a third opinion that involves neither the model nor the suite |
 //! | `clocks_per_instruction` (`#[ignore]`) | prints retirements over clocks for each program and `CHUNK`; nothing is asserted about the numbers |
 //!
 //! The suite is other people's work — its tests say
@@ -53,7 +53,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use bench::Bench;
 use toolchain::{Image, MARCH, OLD, OLD_COMMIT, Tools, run};
 
 /// Words of RAM under an architecture test or a C program: 4 MiB.
@@ -144,7 +143,7 @@ fn signature_of(
     begin: u32,
     end: u32,
 ) -> Result<(Vec<u32>, u64), String> {
-    let mut bench = Bench::new(design, RAM_WORDS, 0, 1);
+    let mut bench = bench::new_bench(design, RAM_WORDS, 0, 1);
     bench.load(0, &image.words);
     // A core that never halts is a failure, not a hang.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -416,7 +415,7 @@ struct Outcome {
 }
 
 fn run_c(design: &reticle::ir::Design, image: &Image, stalls: u64) -> Outcome {
-    let mut bench = Bench::new(design, RAM_WORDS, stalls, 3);
+    let mut bench = bench::new_bench(design, RAM_WORDS, stalls, 3);
     bench.check_contract = stalls != 0;
     bench.load(0, &image.words);
     bench.run_quiet(C_LIMIT);
@@ -456,8 +455,14 @@ fn compiled_c_runs() {
     // Every program at every width against memories that answer at once,
     // and `kernels` again against ones that make it wait.
     let mut runs = Vec::new();
-    for c in 0..chunks.len() {
+    for (c, (chunk, _)) in chunks.iter().enumerate() {
         for (p, (name, _, _)) in programs.iter().enumerate() {
+            // `divide` is a million instructions, forty million clocks at
+            // CHUNK = 1: it runs at the default width only, and
+            // `clocks_per_instruction` runs it at every width.
+            if *name == "divide" && *chunk != bench::DEFAULT_CHUNK {
+                continue;
+            }
             runs.push((c, p, 0));
             if *name == "kernels" {
                 runs.push((c, p, 2));

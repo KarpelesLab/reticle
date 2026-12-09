@@ -109,6 +109,23 @@ pub fn sources() -> Option<Vec<(String, String)>> {
     Some(out)
 }
 
+/// The nets of `rv32i_serial` that together mean a WFI is waiting: it
+/// has no `sleep` port, and the bench raises an armed line only when it
+/// sees the hart asleep. The stand-in has its own `sleep`.
+pub const SLEEP_NETS: [(&str, u32); 3] = [("wfi_hold", 1), ("st_exec", 1), ("run", 0)];
+
+/// A bench on the platform, as [`Bench::new`], that can see the core
+/// asleep in WFI.
+pub fn new_bench(design: &Design, ram_words: usize, stalls: u64, seed: u64) -> Bench<'_> {
+    let mut bench = Bench::new(design, ram_words, stalls, seed);
+    if !standin()
+        && let Err(why) = bench.sleep_when(&SLEEP_NETS)
+    {
+        println!("WFI cannot be seen, so a program that waits in it will hang: {why}");
+    }
+    bench
+}
+
 /// How a core is built: the parameters the bench varies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Serial {
