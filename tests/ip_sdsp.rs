@@ -209,6 +209,13 @@ struct Dsp<'d> {
     audio_l: NetHandle,
     audio_r: NetHandle,
     overrun: NetHandle,
+    ss_o: NetHandle,
+    ss_i: NetHandle,
+    ss_we: NetHandle,
+    ss_reg_addr: NetHandle,
+    ss_reg_we: NetHandle,
+    ss_reg_din: NetHandle,
+    ss_reg_dout: NetHandle,
     /// `stall` is high in the clocks whose number, modulo the length,
     /// selects a one here.
     stall_pattern: Vec<bool>,
@@ -258,14 +265,30 @@ impl<'d> Dsp<'d> {
             audio_l: name("audio_l"),
             audio_r: name("audio_r"),
             overrun: name("overrun"),
+            ss_o: name("ss_o"),
+            ss_i: name("ss_i"),
+            ss_we: name("ss_we"),
+            ss_reg_addr: name("ss_reg_addr"),
+            ss_reg_we: name("ss_reg_we"),
+            ss_reg_din: name("ss_reg_din"),
+            ss_reg_dout: name("ss_reg_dout"),
             stall_pattern: vec![false],
             clocks: 0,
             worst: 0,
             sim,
         };
-        for net in [dsp.tick, dsp.stall, dsp.reg_wr, dsp.reg_rd] {
+        for net in [
+            dsp.tick,
+            dsp.stall,
+            dsp.reg_wr,
+            dsp.reg_rd,
+            dsp.ss_we,
+            dsp.ss_reg_we,
+        ] {
             dsp.sim.set(net, bit(false));
         }
+        dsp.sim.set(dsp.ss_reg_addr, word(7, 0));
+        dsp.sim.set(dsp.ss_reg_din, word(8, 0));
         dsp.sim.set(dsp.mem_rdata, word(8, 0));
         dsp.sim.set(dsp.reg_addr, word(7, 0));
         dsp.sim.set(dsp.reg_wdata, word(8, 0));
@@ -346,6 +369,62 @@ impl<'d> Dsp<'d> {
         let left = u16::try_from(self.get(self.audio_l)).expect("sixteen bits");
         let right = u16::try_from(self.get(self.audio_r)).expect("sixteen bits");
         (left, right)
+    }
+
+    /// The scalar/vst/fir state of the block, as the `ss_o` port.
+    fn state(&mut self) -> Logic {
+        self.sim.get(self.ss_o)
+    }
+
+    /// The 128 registers, read a byte at a time through the save port.
+    /// `ss_reg_dout` is combinational, so no clock is spent.
+    fn regs_snapshot(&mut self) -> Vec<u8> {
+        (0..128)
+            .map(|i| {
+                self.sim.set(self.ss_reg_addr, word(7, i));
+                u8::try_from(self.get(self.ss_reg_dout)).expect("eight bits")
+            })
+            .collect()
+    }
+
+    /// Loads a previously captured state, the block idle. The register
+    /// file is streamed back a byte at a time with the block held, then
+    /// the scalar/vst/fir vector is loaded in one `ss_we` clock, and the
+    /// parent's RAM — snapshotted by the caller — is put back. The block
+    /// is held throughout so its own accesses stand aside.
+    fn restore(&mut self, snapshot: &Logic, regs: &[u8], ram: &[u8]) {
+        self.sim.set(self.stall, bit(true));
+        for (i, &byte) in regs.iter().enumerate() {
+            self.sim
+                .set(self.ss_reg_addr, word(7, u64::try_from(i).expect("short")));
+            self.sim.set(self.ss_reg_din, word(8, u64::from(byte)));
+            self.sim.set(self.ss_reg_we, bit(true));
+            self.sim.step();
+        }
+        self.sim.set(self.ss_reg_we, bit(false));
+        self.sim.set(self.ss_i, snapshot.clone());
+        self.sim.set(self.ss_we, bit(true));
+        self.sim.step();
+        self.sim.set(self.ss_we, bit(false));
+        self.sim.set(self.stall, bit(false));
+        self.ram.copy_from_slice(ram);
+    }
+
+    /// One sample, pushing `ss_o` after every clock onto `trace`.
+    fn sample_tracing(&mut self, trace: &mut Vec<Logic>) {
+        let start = self.clocks;
+        self.sim.set(self.tick, bit(true));
+        self.clock();
+        trace.push(self.state());
+        self.sim.set(self.tick, bit(false));
+        while self.get(self.audio_valid) == 0 {
+            assert!(
+                self.clocks - start < 20_000,
+                "a sample was asked for and never came"
+            );
+            self.clock();
+            trace.push(self.state());
+        }
     }
 }
 
@@ -758,5 +837,111 @@ fn each_deliberate_fault_is_caught() {
     assert!(
         missed.is_empty(),
         "with each of these faults every scenario of its group still matches: {missed:#?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Save-state round-trip
+// ---------------------------------------------------------------------------
+
+/// Drive the block into a rich mid-flight state, save it at a sample
+/// boundary, free-run and trace the state each clock, restore the save,
+/// free-run the same samples, and assert the two traces are identical.
+///
+/// The continuation runs free — no register writes — so the rate counter,
+/// the noise LFSR, every voice's envelope and BRR decode, and the echo
+/// filter all keep evolving; one wrong bit in the saved or restored state
+/// diverges within a sample. Because `ss_o` is compared in full every
+/// clock, a bit dropped from the restore shows up even where the
+/// continuation never reads it: that bit stays at its pre-restore value
+/// in the replay while the save had another, so the two traces differ at
+/// once. The register file (through `ss_reg_*`) and the sound RAM behind
+/// `mem_*` are saved and restored alongside — the file the way the parent
+/// would, the RAM because it is the parent's — so dropping either restore
+/// makes the echo scenario's replay diverge too, and the register
+/// readback is also compared directly after the restore.
+///
+/// What it would NOT catch: a flip-flop left out of the save altogether
+/// (it is in neither trace) — the inventory was built from the reset list
+/// and the three array always blocks to be exhaustive for exactly that
+/// reason — and anything the continuation does not exercise that also is
+/// not saved. Two one-clock pipeline registers, the Gaussian ROM output
+/// and the register-file read latch `regs_q`, are deliberately not saved;
+/// both are dead between samples, which is why the save is taken only
+/// while idle.
+///
+/// Verified sharp: temporarily dropping `lfsr` from the scalar restore,
+/// one `vst`/`fir` element from theirs, the register-file stream, and the
+/// RAM restore each made this test fail; all reverted.
+#[test]
+fn a_saved_state_restores_and_the_block_retraces_itself() {
+    let Some(design) = design() else { return };
+    let all = scenarios();
+    // An echo scenario: it fills the voice state, the echo history ring
+    // and the echo buffer in RAM, so the save must carry all three.
+    let sc = all
+        .iter()
+        .find(|s| s.name.contains("one-entry"))
+        .expect("the one-entry echo scenario");
+
+    // Run enough of it, applying the scheduled writes, to leave reset far
+    // behind: a voice playing, the echo running, the counters partway.
+    let setup = 160.min(sc.samples.len());
+    let mut dsp = Dsp::new(&design, &sc.memory);
+    let mut next_write = 0;
+    for n in 0..setup {
+        while next_write < sc.writes.len() && sc.writes[next_write].0 == n {
+            let (_, reg, value) = sc.writes[next_write];
+            dsp.write(reg, value);
+            next_write += 1;
+        }
+        dsp.sample(|_| {});
+    }
+
+    // The block is idle between samples here: save the vector, the
+    // register file and the RAM.
+    let snapshot = dsp.state();
+    let regs_snapshot = dsp.regs_snapshot();
+    let ram_snapshot = dsp.ram.clone();
+
+    // Not vacuous: the setup must have moved the block off reset.
+    let reset_state = Dsp::new(&design, &sc.memory).state();
+    assert_ne!(
+        snapshot, reset_state,
+        "setup left the block at reset; the round-trip would be vacuous"
+    );
+
+    // Free-run from the save, tracing every clock's state.
+    const TRACE_SAMPLES: usize = 48;
+    let mut ground = Vec::new();
+    for _ in 0..TRACE_SAMPLES {
+        dsp.sample_tracing(&mut ground);
+    }
+
+    // Restore and replay the same samples.
+    dsp.restore(&snapshot, &regs_snapshot, &ram_snapshot);
+    assert_eq!(
+        dsp.state(),
+        snapshot,
+        "restore did not reproduce the saved state"
+    );
+    assert_eq!(
+        dsp.regs_snapshot(),
+        regs_snapshot,
+        "restore did not reproduce the register file"
+    );
+    let mut replay = Vec::new();
+    for _ in 0..TRACE_SAMPLES {
+        dsp.sample_tracing(&mut replay);
+    }
+
+    assert_eq!(
+        ground.len(),
+        replay.len(),
+        "the two runs took different clocks"
+    );
+    assert_eq!(
+        ground, replay,
+        "the restored block did not retrace its state"
     );
 }

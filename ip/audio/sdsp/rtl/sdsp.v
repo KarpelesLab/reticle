@@ -154,7 +154,37 @@ module sdsp (
     output reg  [15:0] audio_r,
 
     output wire        busy,
-    output reg         overrun
+    output reg         overrun,
+
+    // Save-state. `ss_o` is every functional scalar flip-flop of this
+    // block, plus the eight voices' state (`vst`) and the echo history
+    // ring (`fir`) — both short arrays — concatenated in the fixed order
+    // laid out at the `SS_*` localparams below. To restore, drive `ss_i`
+    // with a value previously read from `ss_o` and raise `ss_we` for one
+    // clock in a clock the block is idle in (`busy` low — between
+    // samples); that whole state is loaded on the edge. Width is `SS_W`.
+    //
+    // The 128-entry register file is block-RAM-shaped, so it is not in
+    // the vector: it is saved and restored a byte at a time through
+    // `ss_reg_*`, the way the sound RAM behind `mem_*` is (that RAM is
+    // the parent's, and is saved there, not here). `ss_reg_dout` is
+    // `regs[ss_reg_addr]` combinationally; `ss_reg_we` with `ss_reg_addr`
+    // and `ss_reg_din` writes one register. Stream all 128 with the block
+    // held (`stall` high) so its own accesses stand aside.
+    //
+    // Two one-clock pipeline registers are deliberately left out: the
+    // Gaussian ROM's output and `regs_q`, the register-file read latch.
+    // Both are dead between samples (refreshed before the next read), so
+    // a save taken while idle need not carry them — which is the reason
+    // the save must be taken only while idle.
+    output wire [2298:0] ss_o,
+    input  wire [2298:0] ss_i,
+    input  wire          ss_we,
+
+    input  wire [6:0]    ss_reg_addr,
+    input  wire          ss_reg_we,
+    input  wire [7:0]    ss_reg_din,
+    output wire [7:0]    ss_reg_dout
 );
     // -----------------------------------------------------------------
     // States. One state is one clock in which the block is not held.
@@ -221,6 +251,28 @@ module sdsp (
     localparam [1:0] E_SUSTAIN = 2'd2;
     localparam [1:0] E_RELEASE = 2'd3;
 
+    // -----------------------------------------------------------------
+    // Save-state layout — the bit offset of each block inside ss_o/ss_i.
+    // SS_W = 2299 bits total. (The register file is not here; it has its
+    // own byte-wide port.)
+    //
+    //   [914:0]       the scalar flip-flops (SS_SCALAR). The order
+    //                 matches the one concatenation that reads them and
+    //                 the one that restores them, so the two cannot drift
+    //                 apart silently.
+    //   vst[0..7]     each voice's decode/envelope state (SS_VST)
+    //   fir[0..7]     the echo history ring              (SS_FIR)
+    //
+    // `vst` and `fir` are eight-deep, so putting them on `ss_o` makes
+    // them flip-flops, which for eight entries is the cheaper form in any
+    // case.
+    // -----------------------------------------------------------------
+    localparam SS_SCALAR   = 0;
+    localparam SS_SCALAR_W = 915;
+    localparam SS_VST      = SS_SCALAR + SS_SCALAR_W;   // 915
+    localparam SS_FIR      = SS_VST + 8 * 143;          // 2059
+    localparam SS_W        = SS_FIR + 8 * 30;           // 2299
+
     reg [5:0] st;
     wire go = ~stall & ~reg_rd & ~reg_wr;
     assign busy = (st != S_IDLE);
@@ -258,8 +310,13 @@ module sdsp (
     wire       rw_en   = reg_wr | (go & e_wreq);
     wire [6:0] rw_addr = reg_wr ? reg_addr : e_waddr;
     wire [7:0] rw_data = reg_wr ? reg_wdata : e_wdata;
+    // The register file's save port: one write from `ss_reg_*` muxed into
+    // the one write port (so the file stays a single-write-port memory),
+    // and a combinational read of the addressed byte.
+    assign ss_reg_dout = regs[ss_reg_addr];
     always @(posedge clk) begin
-        if (rw_en) regs[rw_addr] <= rw_data;
+        if (ss_reg_we)  regs[ss_reg_addr] <= ss_reg_din;
+        else if (rw_en) regs[rw_addr] <= rw_data;
         regs_q <= regs[rr_addr];
     end
 
@@ -304,8 +361,19 @@ module sdsp (
     reg          vst_we;
     wire [142:0] vst_r = vst[v];
     always @(posedge clk) begin
-        if (vst_we) vst[v] <= {w_addr, w_cnt, w_hdr, w_byte, w_frac, w_gpos, w_need,
-                               t0, t1, t2, t3, w_env, w_hid, w_est, w_kd, w_first};
+        if (ss_we) begin
+            vst[0] <= ss_i[SS_VST + 0 * 143 +: 143];
+            vst[1] <= ss_i[SS_VST + 1 * 143 +: 143];
+            vst[2] <= ss_i[SS_VST + 2 * 143 +: 143];
+            vst[3] <= ss_i[SS_VST + 3 * 143 +: 143];
+            vst[4] <= ss_i[SS_VST + 4 * 143 +: 143];
+            vst[5] <= ss_i[SS_VST + 5 * 143 +: 143];
+            vst[6] <= ss_i[SS_VST + 6 * 143 +: 143];
+            vst[7] <= ss_i[SS_VST + 7 * 143 +: 143];
+        end else if (vst_we) begin
+            vst[v] <= {w_addr, w_cnt, w_hdr, w_byte, w_frac, w_gpos, w_need,
+                       t0, t1, t2, t3, w_env, w_hid, w_est, w_kd, w_first};
+        end
     end
 
     // The voice's eight registers.
@@ -362,7 +430,18 @@ module sdsp (
     wire [2:0]  fir_ra = fptr + 3'd1 + fk;
     wire [29:0] fir_r = fir[fir_ra];
     always @(posedge clk) begin
-        if (fir_we) fir[fptr] <= {ein_l, ein_r};
+        if (ss_we) begin
+            fir[0] <= ss_i[SS_FIR + 0 * 30 +: 30];
+            fir[1] <= ss_i[SS_FIR + 1 * 30 +: 30];
+            fir[2] <= ss_i[SS_FIR + 2 * 30 +: 30];
+            fir[3] <= ss_i[SS_FIR + 3 * 30 +: 30];
+            fir[4] <= ss_i[SS_FIR + 4 * 30 +: 30];
+            fir[5] <= ss_i[SS_FIR + 5 * 30 +: 30];
+            fir[6] <= ss_i[SS_FIR + 6 * 30 +: 30];
+            fir[7] <= ss_i[SS_FIR + 7 * 30 +: 30];
+        end else if (fir_we) begin
+            fir[fptr] <= {ein_l, ein_r};
+        end
     end
 
     // -----------------------------------------------------------------
@@ -759,6 +838,25 @@ module sdsp (
             audio_l   <= 16'h0000;
             audio_r   <= 16'h0000;
             overrun   <= 1'b0;
+        end else if (ss_we) begin
+            // Restore: load every scalar flip-flop from `ss_i`, the whole
+            // state on one edge, ahead of the functional update. The
+            // arrays are restored in their own always blocks above; the
+            // Gaussian ROM register is left alone (dead while idle).
+            {st, mvoll, mvolr, evoll, evolr, efb, flg, koff, kon_pend, pmon,
+             non, eon, dir, esa, edl, firc, endx,
+             e_rpend, e_rhold, m_pend, m_hold, c_pend, c_endx, reg_rdata,
+             v, v_init,
+             w_addr, w_cnt, w_hdr, w_byte, w_frac, w_gpos, w_need,
+             t0, t1, t2, t3, w_env, w_hid, w_est, w_kd, w_first,
+             r_voll, r_volr, r_pitch, r_srcn, r_adsr1, r_adsr2, r_gain, ridx,
+             tick_pend, poll, kon_now, koff_now, cnt, cnt3, cnt5, lfsr,
+             main_l, main_r, echo_l, echo_r, out_e, prev_out, acc, step, tmp,
+             k, lr, dstart, playing,
+             e_idx, e_max, esa_l, fptr, fk, ein_l, ein_r, firo_l, firo_r,
+             mainv, wback,
+             fs, fp1, fp2, mul_a, mul_b, prod,
+             audio_valid, audio_l, audio_r, overrun} <= ss_i[SS_SCALAR +: SS_SCALAR_W];
         end else begin
             audio_valid <= 1'b0;
 
@@ -1174,4 +1272,35 @@ module sdsp (
             end
         end
     end
+
+    // -----------------------------------------------------------------
+    // Save-state capture: the scalar flip-flops, then `vst` and `fir`,
+    // onto `ss_o`. The scalar order here is the one the restore branch
+    // in the clock above reads back, field for field.
+    // -----------------------------------------------------------------
+    assign ss_o[SS_SCALAR +: SS_SCALAR_W] =
+        {st, mvoll, mvolr, evoll, evolr, efb, flg, koff, kon_pend, pmon,
+         non, eon, dir, esa, edl, firc, endx,
+         e_rpend, e_rhold, m_pend, m_hold, c_pend, c_endx, reg_rdata,
+         v, v_init,
+         w_addr, w_cnt, w_hdr, w_byte, w_frac, w_gpos, w_need,
+         t0, t1, t2, t3, w_env, w_hid, w_est, w_kd, w_first,
+         r_voll, r_volr, r_pitch, r_srcn, r_adsr1, r_adsr2, r_gain, ridx,
+         tick_pend, poll, kon_now, koff_now, cnt, cnt3, cnt5, lfsr,
+         main_l, main_r, echo_l, echo_r, out_e, prev_out, acc, step, tmp,
+         k, lr, dstart, playing,
+         e_idx, e_max, esa_l, fptr, fk, ein_l, ein_r, firo_l, firo_r,
+         mainv, wback,
+         fs, fp1, fp2, mul_a, mul_b, prod,
+         audio_valid, audio_l, audio_r, overrun};
+
+    genvar gv;
+    generate
+        for (gv = 0; gv < 8; gv = gv + 1) begin : g_ss_vst_out
+            assign ss_o[SS_VST + gv * 143 +: 143] = vst[gv];
+        end
+        for (gv = 0; gv < 8; gv = gv + 1) begin : g_ss_fir_out
+            assign ss_o[SS_FIR + gv * 30 +: 30] = fir[gv];
+        end
+    endgenerate
 endmodule
