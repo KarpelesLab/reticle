@@ -124,7 +124,16 @@ module apu2a03 (
     input  wire [7:0]  dmc_din,
 
     // The mix, unsigned.
-    output wire [15:0] pcm
+    output wire [15:0] pcm,
+
+    // Save-state. `ss_o` is every functional flip-flop of this block,
+    // concatenated in the fixed order documented at the `SS_*` localparams
+    // below. To restore, drive `ss_i` with a value previously read from
+    // `ss_o` and raise `ss_we` for one clock with `ce` low (the block
+    // paused); the whole state is loaded on that edge. Width is `SS_W`.
+    output wire [351:0] ss_o,
+    input  wire [351:0] ss_i,
+    input  wire         ss_we
 );
     // -----------------------------------------------------------------
     // The sound clock
@@ -134,6 +143,19 @@ module apu2a03 (
 
     wire wr = we & ce;
     wire rd = re & ce;
+
+    // -----------------------------------------------------------------
+    // Save-state layout — the bit offset of each block inside ss_o/ss_i.
+    // SS_W = 352 bits total. Order within a block matches that block's
+    // concatenation in its `ss_o[...] = {...}` assign and its restore
+    // branch, so the two cannot drift apart silently.
+    // -----------------------------------------------------------------
+    localparam SS_W       = 352;
+    localparam SS_FRAME   = 0;    localparam SS_FRAME_W = 28;  // frame/clock/enables
+    localparam SS_P0      = 28;   localparam SS_PW      = 62;  // pulse 0, then pulse 1
+    localparam SS_TRI     = 152;  localparam SS_TRI_W   = 51;  // triangle
+    localparam SS_NOISE   = 203;  localparam SS_NOISE_W = 55;  // noise
+    localparam SS_DMC     = 258;  localparam SS_DMC_W   = 94;  // delta modulation
 
     // -----------------------------------------------------------------
     // The frame counter
@@ -282,6 +304,11 @@ module apu2a03 (
                             ? (constant ? volume : env_decay) : 4'd0;
             assign p_len_nz[g] = (length != 8'd0);
 
+            assign ss_o[(SS_P0 + g*SS_PW) +: SS_PW] =
+                {duty, halt, constant, volume, sw_en, sw_period, sw_negate,
+                 sw_shift, sw_reload, sw_div, period, timer, step, length,
+                 env_start, env_div, env_decay};
+
             always @(posedge clk or negedge rst_n) begin
                 if (!rst_n) begin
                     duty      <= 2'd0;
@@ -301,6 +328,10 @@ module apu2a03 (
                     env_start <= 1'b0;
                     env_div   <= 4'd0;
                     env_decay <= 4'd0;
+                end else if (ss_we) begin
+                    {duty, halt, constant, volume, sw_en, sw_period, sw_negate,
+                     sw_shift, sw_reload, sw_div, period, timer, step, length,
+                     env_start, env_div, env_decay} <= ss_i[(SS_P0 + g*SS_PW) +: SS_PW];
                 end else if (ce) begin
                     // The timer runs at half the processor's rate.
                     if (put_r) begin
@@ -377,6 +408,10 @@ module apu2a03 (
 
     wire [3:0] t_out = t_step[4] ? t_step[3:0] : ~t_step[3:0];
 
+    assign ss_o[SS_TRI +: SS_TRI_W] =
+        {t_control, t_linear_load, t_linear, t_reload, t_period, t_timer,
+         t_step, t_length};
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             t_control     <= 1'b0;
@@ -387,6 +422,9 @@ module apu2a03 (
             t_timer       <= 11'd0;
             t_step        <= 5'd0;
             t_length      <= 8'd0;
+        end else if (ss_we) begin
+            {t_control, t_linear_load, t_linear, t_reload, t_period, t_timer,
+             t_step, t_length} <= ss_i[SS_TRI +: SS_TRI_W];
         end else if (ce) begin
             if (t_timer == 11'd0) begin
                 t_timer <= t_period;
@@ -455,6 +493,10 @@ module apu2a03 (
     wire [3:0] n_out = (~n_lfsr[0] & (n_length != 8'd0))
                      ? (n_constant ? n_volume : n_env_decay) : 4'd0;
 
+    assign ss_o[SS_NOISE +: SS_NOISE_W] =
+        {n_halt, n_constant, n_volume, n_mode, n_rate, n_timer, n_lfsr,
+         n_length, n_env_start, n_env_div, n_env_decay};
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             n_halt      <= 1'b0;
@@ -468,6 +510,9 @@ module apu2a03 (
             n_env_start <= 1'b0;
             n_env_div   <= 4'd0;
             n_env_decay <= 4'd0;
+        end else if (ss_we) begin
+            {n_halt, n_constant, n_volume, n_mode, n_rate, n_timer, n_lfsr,
+             n_length, n_env_start, n_env_div, n_env_decay} <= ss_i[SS_NOISE +: SS_NOISE_W];
         end else if (ce) begin
             if (n_timer == 12'd0) begin
                 n_timer <= n_period - 12'd1;
@@ -564,6 +609,11 @@ module apu2a03 (
     wire [11:0] d_len_full = {d_len_load, 4'd1};
     wire [14:0] d_addr_full = {1'b1, d_addr_load, 6'd0};
 
+    assign ss_o[SS_DMC +: SS_DMC_W] =
+        {d_irq_en, d_loop, d_rate, d_level, d_addr_load, d_len_load, d_addr,
+         d_bytes, d_buffer, d_full, d_shift, d_bits, d_silence, d_timer,
+         d_flag, d_start, d_req, d_live1, d_live2, d_abort};
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             d_irq_en    <= 1'b0;
@@ -589,6 +639,10 @@ module apu2a03 (
             d_live1     <= 1'b0;
             d_live2     <= 1'b0;
             d_abort     <= 1'b0;
+        end else if (ss_we) begin
+            {d_irq_en, d_loop, d_rate, d_level, d_addr_load, d_len_load, d_addr,
+             d_bytes, d_buffer, d_full, d_shift, d_bits, d_silence, d_timer,
+             d_flag, d_start, d_req, d_live1, d_live2, d_abort} <= ss_i[SS_DMC +: SS_DMC_W];
         end else if (ce) begin
             d_live1 <= (d_bytes != 12'd0);
             d_live2 <= d_live1;
@@ -694,6 +748,9 @@ module apu2a03 (
     // -----------------------------------------------------------------
     // The frame counter's state, the enables and the sound clock
     // -----------------------------------------------------------------
+    assign ss_o[SS_FRAME +: SS_FRAME_W] =
+        {put_r, en_r, fc, fc_mode5, fc_inhibit, fc_delay, frame_flag, clr_pend};
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             put_r      <= 1'b0;
@@ -704,6 +761,9 @@ module apu2a03 (
             fc_delay   <= 3'd0;
             frame_flag <= 1'b0;
             clr_pend   <= 1'b0;
+        end else if (ss_we) begin
+            {put_r, en_r, fc, fc_mode5, fc_inhibit, fc_delay, frame_flag, clr_pend}
+                <= ss_i[SS_FRAME +: SS_FRAME_W];
         end else if (ce) begin
             put_r <= ~put_r;
 

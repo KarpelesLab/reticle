@@ -73,6 +73,10 @@ struct Apu<'d> {
     dmc_ack: NetHandle,
     dmc_din: NetHandle,
     pcm: NetHandle,
+    ce: NetHandle,
+    ss_o: NetHandle,
+    ss_i: NetHandle,
+    ss_we: NetHandle,
     /// Cycles since reset was released.
     cycles: u64,
 }
@@ -102,6 +106,10 @@ impl<'d> Apu<'d> {
         };
         let (rst_n, ce) = (net("rst_n"), net("ce"));
         let mut apu = Apu {
+            ce,
+            ss_o: net("ss_o"),
+            ss_i: net("ss_i"),
+            ss_we: net("ss_we"),
             addr: net("addr"),
             din: net("din"),
             we: net("we"),
@@ -188,6 +196,23 @@ impl<'d> Apu<'d> {
         self.align(on_put);
         self.write(0x17, mode);
         self.run(if on_put { 2 } else { 3 });
+    }
+
+    /// The whole functional state of the block, as the `ss_o` port.
+    fn state(&mut self) -> Logic {
+        self.sim.get(self.ss_o)
+    }
+
+    /// Loads a previously captured state, the block paused. One clock
+    /// with `ss_we` high and `ce` low: the restore beats both the
+    /// functional update and any register write that cycle.
+    fn restore(&mut self, snapshot: &Logic) {
+        self.sim.set(self.ss_i, snapshot.clone());
+        self.sim.set(self.ss_we, Logic::from_u64(1, 1));
+        self.sim.set(self.ce, Logic::from_u64(0, 1));
+        self.sim.step();
+        self.sim.set(self.ss_we, Logic::from_u64(0, 1));
+        self.sim.set(self.ce, Logic::from_u64(1, 1));
     }
 }
 
@@ -483,4 +508,88 @@ fn the_sample_channel_asks_for_its_bytes_and_says_when_the_last_was_read() {
     let quiet = apu.get(apu.pcm);
     apu.write(0x11, 0x7F);
     assert!(apu.get(apu.pcm) > quiet, "the level register is mixed in");
+}
+
+/// Save the whole block mid-flight, run on, restore the save, and run the
+/// same cycles again: the state `ss_o` must retrace itself exactly.
+///
+/// This checks every bit named in `ss_o`/`ss_i` is both captured and
+/// reloaded, and that the capture and restore lists pack identically — a
+/// dropped or mis-packed bit shows as a divergence on the first compared
+/// cycle (the restored state would already differ from the save). It
+/// would NOT catch a true flip-flop left out of `ss_o` entirely, unless
+/// that flop feeds one that is in it; the block's state inventory was
+/// built to be exhaustive for exactly that reason. Running the
+/// continuation free (no register writes) is what makes it sharp: the
+/// noise LFSR, the frame counter, the sweep/envelope dividers and every
+/// timer keep evolving, so one wrong bit diverges within a few cycles.
+#[test]
+fn a_saved_state_restores_and_the_block_retraces_itself() {
+    let design = design();
+    let mut apu = Apu::boot(&design);
+
+    // Drive the block into a rich, mid-flight state: every channel
+    // enabled and set up, the DMC started, then thousands of cycles so
+    // the counters, the LFSR, the envelopes and the sweep are all partway
+    // through.
+    for (reg, value) in [
+        (0x15, 0x1F),
+        (0x00, 0xBF),
+        (0x01, 0x8A),
+        (0x02, 0x55),
+        (0x03, 0x02),
+        (0x04, 0x7A),
+        (0x06, 0xAA),
+        (0x07, 0x05),
+        (0x08, 0xC5),
+        (0x0A, 0x33),
+        (0x0B, 0x01),
+        (0x0C, 0x3A),
+        (0x0E, 0x05),
+        (0x0F, 0x08),
+        (0x10, 0x0F),
+        (0x11, 0x40),
+        (0x12, 0x40),
+        (0x13, 0x10),
+        (0x17, 0x00),
+    ] {
+        apu.write(reg, value);
+    }
+    apu.run(5000);
+
+    // The setup must have moved the block off its reset state, or the
+    // test would pass vacuously.
+    let snapshot = apu.state();
+    let reset_state = Apu::boot(&design).state();
+    assert_ne!(
+        snapshot, reset_state,
+        "setup left the block at reset; the round-trip would be vacuous"
+    );
+
+    // Ground truth: the state each cycle for a while from the save point.
+    let ground: Vec<Logic> = (0..2000)
+        .map(|_| {
+            apu.step();
+            apu.state()
+        })
+        .collect();
+
+    // Restore the save and replay the same cycles.
+    apu.restore(&snapshot);
+    assert_eq!(
+        apu.state(),
+        snapshot,
+        "restore did not reproduce the saved state"
+    );
+    let replay: Vec<Logic> = (0..2000)
+        .map(|_| {
+            apu.step();
+            apu.state()
+        })
+        .collect();
+
+    assert_eq!(
+        ground, replay,
+        "the restored block did not retrace its state"
+    );
 }

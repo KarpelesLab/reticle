@@ -307,7 +307,12 @@ module nes_console #(
         .dmc_addr (dmc_addr),
         .dmc_ack  (dmc_get & cpu_tick),
         .dmc_din  (bus_q),
-        .pcm      (audio)
+        .pcm      (audio),
+        // Save-state not yet brought out of the console: tie the restore
+        // path off so nothing loads, and leave `ss_o` observed by nothing.
+        .ss_o     (),
+        .ss_i     (352'd0),
+        .ss_we    (1'b0)
     );
 
     // -----------------------------------------------------------------
