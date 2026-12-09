@@ -16,7 +16,9 @@
 //! | `0xF000_0008` | read / write: the three interrupt lines, bit 0 software, bit 1 timer, bit 2 external |
 //! | `0xF000_000C` | write: lines to raise once the hart is asleep in WFI |
 //!
-//! Anything else reads as zero and ignores writes.
+//! Anything else reads as zero and ignores writes. On a core without a
+//! `sleep` port (`rv32i_serial`, whose bench is built on this one) the
+//! hart is never seen asleep, so nothing armed ever rises.
 //!
 //! Each port answers after a number of wait states drawn per request
 //! from a seeded generator, between zero and `stalls`. The core's
@@ -267,7 +269,8 @@ struct Nets {
     irq_timer: NetHandle,
     irq_software: NetHandle,
     irq_external: NetHandle,
-    sleep: NetHandle,
+    /// `sleep`, on a core that has it.
+    sleep: Option<NetHandle>,
     rst_n: NetHandle,
     rvfi: [NetHandle; 21],
 }
@@ -373,7 +376,7 @@ impl<'d> Bench<'d> {
             irq_timer: net("irq_timer"),
             irq_software: net("irq_software"),
             irq_external: net("irq_external"),
-            sleep: net("sleep"),
+            sleep: sim.net(&format!("{}.sleep", sim.top_name())),
             rst_n: net("rst_n"),
             rvfi: RVFI.map(net),
         };
@@ -642,7 +645,10 @@ impl<'d> Bench<'d> {
             self.get(self.nets.dmem_we),
             self.get(self.nets.dmem_be),
             self.get(self.nets.dmem_wdata),
-            self.get(self.nets.sleep),
+            match self.nets.sleep {
+                Some(sleep) => self.get(sleep),
+                None => 0,
+            },
         ]
     }
 
