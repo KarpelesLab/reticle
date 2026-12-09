@@ -5,6 +5,7 @@
 //! | `the_vlc_transcription_is_a_set_of_prefix_codes` | every VLC of `testdata/ip/h264_parse_vlc_tables.txt` is prefix-free with the Kraft sum its table's shape implies, and each cbp column is a permutation of 0..47 |
 //! | `h264_vlc_decodes_every_code_of_the_tables` | the generated `h264_vlc` decodes every one of those codes, under every padding tried, to the transcribed value and length |
 //! | `h264_parse_agrees_with_ffmpeg_on_every_macroblock` | every structural corpus decodes to the macroblock classes and QPY ffmpeg's decoder reports, picture for picture, with no `ERROR` token and the token grammar of docs/h264-decoder.md §1 respected |
+//! | `h264_parse_reads_long_exp_golomb_codes_whole` | the values of two 35-bit se(v) codes of the `pcm` corpus, which take the long path (a wrong value consumes the right bits, so the comparison above cannot see one) |
 //! | `h264_parse_holds_a_stream_under_backpressure` | the same token stream comes out when the consumer stalls at random and the producer gaps at random |
 //! | `h264_parse_reports_truncation_and_survives_corruption` | a slice cut short is one `ERROR` code 6 and costs only its picture; forty single-bit corruptions of slice data never stop the parser or lose the last picture's end |
 //! | `h264_parse_matches_the_models_token_dumps` | token for token against `tools/h264_model.py`'s dumps, `testdata/ip/h264_tokens_*.txt`: six CAVLC and eleven CABAC |
@@ -703,6 +704,52 @@ fn h264_parse_agrees_with_ffmpeg_on_every_macroblock() {
             r.total_cycles
         );
     }
+}
+
+/// The values of Exp-Golomb codes too long for the window, which take
+/// the parser's two-state long path: the `pcm` corpus's
+/// offset_for_non_ref_pic -100000 (a 35-bit se(v)) and its P picture's
+/// delta_pic_order_cnt[0] 70000 (a 35-bit se(v); `ip/video/h264_parse/
+/// tools/make_pcm.py`). The corpus's other test reads macroblocks, which
+/// a long code's length decides and its value does not: a value worked
+/// out wrong (planted: codeNum + 1 taken as two more) passed it, and the
+/// model's token dumps, which have no code this long.
+#[test]
+fn h264_parse_reads_long_exp_golomb_codes_whole() {
+    let d = design("h264_parse");
+    let mut sim = compiled(&d);
+    let corpus = corpora()
+        .into_iter()
+        .find(|c| c.name == "pcm")
+        .expect("the pcm corpus");
+    let r = run(&mut sim, &corpus.stream, 0, 1);
+    let poc1: Vec<u32> = r
+        .tokens
+        .iter()
+        .filter(|t| *t >> 24 == 0x1A)
+        .map(|t| t & 0xFF_FFFF)
+        .collect();
+    assert_eq!(
+        poc1.first(),
+        Some(&1),
+        "num_ref_frames_in_pic_order_cnt_cycle: {poc1:x?}"
+    );
+    let want_onrp = 0x100_0000 - 100_000;
+    assert_eq!(
+        poc1.get(1),
+        Some(&want_onrp),
+        "offset_for_non_ref_pic: {poc1:x?}"
+    );
+    let deltas: Vec<u32> = r
+        .tokens
+        .iter()
+        .filter(|t| *t >> 24 == 0x0A && (*t >> 22) & 3 == 2)
+        .map(|t| t & 0x3F_FFFF)
+        .collect();
+    assert!(
+        deltas.contains(&70_000),
+        "delta_pic_order_cnt[0]: {deltas:x?}"
+    );
 }
 
 #[test]

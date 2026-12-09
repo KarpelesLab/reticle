@@ -52,9 +52,9 @@
 // Exp-Golomb
 //   ue(v) is decoded in one phase when its code fits the window, which is
 //   every code of 31 bits or fewer: values up to 65534. A longer code
-//   (32..63 bits, values to 2^32 - 2) takes three more states through
-//   `S_LONG1` to `S_LONG3` and returns to the state that asked, which then
-//   finds the value in `long_val_q`. No syntax element this parser keeps
+//   (32..63 bits, values to 2^32 - 2) takes two more states, `S_LONG1`
+//   and `S_LONG2`, and returns to the state that asked, which then finds
+//   the value where a short code's is, worked out of `long_p1_q`. No syntax element this parser keeps
 //   is that large in a stream it accepts; the path exists so that the
 //   ones it skips (offset_for_ref_frame, idr_pic_id) are skipped
 //   correctly whatever they hold.
@@ -130,7 +130,7 @@ module h264_parse #(
     // ======================================================================
     localparam [7:0]
         S_NAL       = 8'd0,   S_DROP      = 8'd1,   S_ERR       = 8'd2,
-        S_LONG1     = 8'd3,   S_LONG2     = 8'd4,   S_LONG3     = 8'd5,
+        S_LONG1     = 8'd3,   S_LONG2     = 8'd4,
         // sequence parameter set
         S_SPS_PROF  = 8'd10,  S_SPS_ID    = 8'd11,  S_SPS_CF    = 8'd12,
         S_SPS_SEP   = 8'd13,  S_SPS_BDY   = 8'd14,  S_SPS_BDC   = 8'd15,
@@ -251,8 +251,6 @@ module h264_parse #(
     wire [5:0] lz_c = clz32(win);
 
     reg        long_ok_q;
-    reg [31:0] long_val_q;
-    reg [31:0] long_sev_q;
     // codeNum + 1 of a long code: the bit before the lz bits S_LONG2 reads.
     wire [31:0] long_p1;
     reg  [31:0] long_p1_q;
@@ -264,64 +262,22 @@ module h264_parse #(
     // fixed fields of the window, `ufK` for lz = K, chosen by lz rather
     // than shifted by an amount computed from it.
     wire        ue_long_c = !long_ok_q && (lz_c > 6'd15);
-    // se(v), Table 9-3: codeNum k is (-1)^(k+1) Ceil(k / 2). With p = k + 1
-    // that is p / 2 for an even p and -(p / 2) for an odd one, so the value
-    // is a halving and a negation of what the window holds, with no
-    // subtraction of the one before them. The one-cycle code is at most 17
-    // bits, so its arithmetic is 17 bits wide; the long path works out both
-    // values in S_LONG2, off this path.
-    // Both values for each of the sixteen code lengths, from the window's
-    // bits directly, in parallel with the leading-zero count; the count
-    // then only selects. A subtraction or a negation after the selection
-    // was the longest path.
-    wire [16:0] uf0 = {16'd0, win[31:31]};
-    wire [16:0] uk0 = uf0 - 17'd1;
-    wire [16:0] sk0 = uf0[0] ? (17'd0 - {1'b0, uf0[16:1]}) : {1'b0, uf0[16:1]};
-    wire [16:0] uf1 = {15'd0, win[30:29]};
-    wire [16:0] uk1 = uf1 - 17'd1;
-    wire [16:0] sk1 = uf1[0] ? (17'd0 - {1'b0, uf1[16:1]}) : {1'b0, uf1[16:1]};
-    wire [16:0] uf2 = {14'd0, win[29:27]};
-    wire [16:0] uk2 = uf2 - 17'd1;
-    wire [16:0] sk2 = uf2[0] ? (17'd0 - {1'b0, uf2[16:1]}) : {1'b0, uf2[16:1]};
-    wire [16:0] uf3 = {13'd0, win[28:25]};
-    wire [16:0] uk3 = uf3 - 17'd1;
-    wire [16:0] sk3 = uf3[0] ? (17'd0 - {1'b0, uf3[16:1]}) : {1'b0, uf3[16:1]};
-    wire [16:0] uf4 = {12'd0, win[27:23]};
-    wire [16:0] uk4 = uf4 - 17'd1;
-    wire [16:0] sk4 = uf4[0] ? (17'd0 - {1'b0, uf4[16:1]}) : {1'b0, uf4[16:1]};
-    wire [16:0] uf5 = {11'd0, win[26:21]};
-    wire [16:0] uk5 = uf5 - 17'd1;
-    wire [16:0] sk5 = uf5[0] ? (17'd0 - {1'b0, uf5[16:1]}) : {1'b0, uf5[16:1]};
-    wire [16:0] uf6 = {10'd0, win[25:19]};
-    wire [16:0] uk6 = uf6 - 17'd1;
-    wire [16:0] sk6 = uf6[0] ? (17'd0 - {1'b0, uf6[16:1]}) : {1'b0, uf6[16:1]};
-    wire [16:0] uf7 = {9'd0, win[24:17]};
-    wire [16:0] uk7 = uf7 - 17'd1;
-    wire [16:0] sk7 = uf7[0] ? (17'd0 - {1'b0, uf7[16:1]}) : {1'b0, uf7[16:1]};
-    wire [16:0] uf8 = {8'd0, win[23:15]};
-    wire [16:0] uk8 = uf8 - 17'd1;
-    wire [16:0] sk8 = uf8[0] ? (17'd0 - {1'b0, uf8[16:1]}) : {1'b0, uf8[16:1]};
-    wire [16:0] uf9 = {7'd0, win[22:13]};
-    wire [16:0] uk9 = uf9 - 17'd1;
-    wire [16:0] sk9 = uf9[0] ? (17'd0 - {1'b0, uf9[16:1]}) : {1'b0, uf9[16:1]};
-    wire [16:0] uf10 = {6'd0, win[21:11]};
-    wire [16:0] uk10 = uf10 - 17'd1;
-    wire [16:0] sk10 = uf10[0] ? (17'd0 - {1'b0, uf10[16:1]}) : {1'b0, uf10[16:1]};
-    wire [16:0] uf11 = {5'd0, win[20:9]};
-    wire [16:0] uk11 = uf11 - 17'd1;
-    wire [16:0] sk11 = uf11[0] ? (17'd0 - {1'b0, uf11[16:1]}) : {1'b0, uf11[16:1]};
-    wire [16:0] uf12 = {4'd0, win[19:7]};
-    wire [16:0] uk12 = uf12 - 17'd1;
-    wire [16:0] sk12 = uf12[0] ? (17'd0 - {1'b0, uf12[16:1]}) : {1'b0, uf12[16:1]};
-    wire [16:0] uf13 = {3'd0, win[18:5]};
-    wire [16:0] uk13 = uf13 - 17'd1;
-    wire [16:0] sk13 = uf13[0] ? (17'd0 - {1'b0, uf13[16:1]}) : {1'b0, uf13[16:1]};
-    wire [16:0] uf14 = {2'd0, win[17:3]};
-    wire [16:0] uk14 = uf14 - 17'd1;
-    wire [16:0] sk14 = uf14[0] ? (17'd0 - {1'b0, uf14[16:1]}) : {1'b0, uf14[16:1]};
-    wire [16:0] uf15 = {1'd0, win[16:1]};
-    wire [16:0] uk15 = uf15 - 17'd1;
-    wire [16:0] sk15 = uf15[0] ? (17'd0 - {1'b0, uf15[16:1]}) : {1'b0, uf15[16:1]};
+    wire [16:0] uf0  = {16'd0, win[31:31]};
+    wire [16:0] uf1  = {15'd0, win[30:29]};
+    wire [16:0] uf2  = {14'd0, win[29:27]};
+    wire [16:0] uf3  = {13'd0, win[28:25]};
+    wire [16:0] uf4  = {12'd0, win[27:23]};
+    wire [16:0] uf5  = {11'd0, win[26:21]};
+    wire [16:0] uf6  = {10'd0, win[25:19]};
+    wire [16:0] uf7  = {9'd0,  win[24:17]};
+    wire [16:0] uf8  = {8'd0,  win[23:15]};
+    wire [16:0] uf9  = {7'd0,  win[22:13]};
+    wire [16:0] uf10 = {6'd0,  win[21:11]};
+    wire [16:0] uf11 = {5'd0,  win[20:9]};
+    wire [16:0] uf12 = {4'd0,  win[19:7]};
+    wire [16:0] uf13 = {3'd0,  win[18:5]};
+    wire [16:0] uf14 = {2'd0,  win[17:3]};
+    wire [16:0] uf15 = {1'd0,  win[16:1]};
     // The selection is by the leading-zero count **as latched** (`lz`), a
     // cycle after the count: an Exp-Golomb read is three phases (count,
     // select, act), where it was two until 3 December 2026. The window
@@ -329,31 +285,43 @@ module h264_parse #(
     // Count and selection in one cycle, from the window register through
     // the tree of `clz32` and this multiplexer into `uev` and `sev`, was
     // the whole decoder's longest path, 12.6 ns of 10.
-    reg  [16:0] ue_sel, se_sel;
+    reg  [16:0] uf_sel;
     always @* begin
         case (lz[3:0])
-        4'd0: begin ue_sel = uk0; se_sel = sk0; end
-        4'd1: begin ue_sel = uk1; se_sel = sk1; end
-        4'd2: begin ue_sel = uk2; se_sel = sk2; end
-        4'd3: begin ue_sel = uk3; se_sel = sk3; end
-        4'd4: begin ue_sel = uk4; se_sel = sk4; end
-        4'd5: begin ue_sel = uk5; se_sel = sk5; end
-        4'd6: begin ue_sel = uk6; se_sel = sk6; end
-        4'd7: begin ue_sel = uk7; se_sel = sk7; end
-        4'd8: begin ue_sel = uk8; se_sel = sk8; end
-        4'd9: begin ue_sel = uk9; se_sel = sk9; end
-        4'd10: begin ue_sel = uk10; se_sel = sk10; end
-        4'd11: begin ue_sel = uk11; se_sel = sk11; end
-        4'd12: begin ue_sel = uk12; se_sel = sk12; end
-        4'd13: begin ue_sel = uk13; se_sel = sk13; end
-        4'd14: begin ue_sel = uk14; se_sel = sk14; end
-        4'd15: begin ue_sel = uk15; se_sel = sk15; end
-        default: begin ue_sel = uk0; se_sel = sk0; end
+        4'd0:  uf_sel = uf0;
+        4'd1:  uf_sel = uf1;
+        4'd2:  uf_sel = uf2;
+        4'd3:  uf_sel = uf3;
+        4'd4:  uf_sel = uf4;
+        4'd5:  uf_sel = uf5;
+        4'd6:  uf_sel = uf6;
+        4'd7:  uf_sel = uf7;
+        4'd8:  uf_sel = uf8;
+        4'd9:  uf_sel = uf9;
+        4'd10: uf_sel = uf10;
+        4'd11: uf_sel = uf11;
+        4'd12: uf_sel = uf12;
+        4'd13: uf_sel = uf13;
+        4'd14: uf_sel = uf14;
+        default: uf_sel = uf15;
         endcase
     end
-    wire [31:0] uev_c   = long_ok_q ? long_val_q : {15'd0, ue_sel};
+    // codeNum + 1, of the one-cycle code or of the long one, and from it
+    // ue(v) = codeNum and se(v), Table 9-3: codeNum k is (-1)^(k+1)
+    // Ceil(k / 2), which with p = k + 1 is p / 2 for an even p and
+    // -(p / 2) for an odd one -- a halving and a negation of p, with no
+    // subtraction of the one before them. One subtraction and one
+    // negation, after the selection, for both lengths of code.
+    // (Until 10 December 2026 both values were worked out for each of
+    // the sixteen lengths in parallel and chosen among by the count, in
+    // the cycle that also counted, and the long code had a subtraction
+    // and a negation of its own: the count and the selection are in two
+    // cycles since 3 December, and that left the sixteen pairs, 32
+    // carry chains, with nothing to shorten.)
+    wire [31:0] p_sel   = long_ok_q ? long_p1_q : {15'd0, uf_sel};
+    wire [31:0] uev_c   = p_sel - 32'd1;
     wire [5:0]  uelen_c = long_ok_q ? 6'd0 : {lz_c[4:0], 1'b1};
-    wire [31:0] sev_c   = long_ok_q ? long_sev_q : {{15{se_sel[16]}}, se_sel};
+    wire [31:0] sev_c   = p_sel[0] ? (32'd0 - {1'b0, p_sel[31:1]}) : {1'b0, p_sel[31:1]};
 
     // The latched decode.
     reg [5:0]  lz;
@@ -1264,7 +1232,7 @@ module h264_parse #(
         need_win  = 1'b1;
         need_more = 1'b0;
         case (st_q)
-        S_DROP, S_ERR, S_LONG3, S_SH_ACT1, S_SH_ACT2, S_SH_ACT3, S_SH_ACT4,
+        S_DROP, S_ERR, S_SH_ACT1, S_SH_ACT2, S_SH_ACT3, S_SH_ACT4,
         S_SPS_STORE, S_PPS_STORE, S_SD_DIV, S_RES, S_RES2, S_CB_LOOP:
             need_win = 1'b0;
         S_CB_INIT, S_CB_SKIP, S_CB_EOS, S_CB_RES, S_CB_REINIT:
@@ -1518,8 +1486,6 @@ module h264_parse #(
             tok_q <= 32'd0;
             tv_q <= 1'b0;
             long_ok_q <= 1'b0;
-            long_val_q <= 32'd0;
-            long_sev_q <= 32'd0;
             long_n_q <= 5'd0;
             long_n1_q <= 6'd0;
             lz <= 6'd0; ue_long <= 1'b0; uev <= 32'd0;
@@ -1672,15 +1638,13 @@ module h264_parse #(
                     end
                 end
                 S_LONG2: begin
+                    // codeNum + 1: the state that asked finds ue(v) and
+                    // se(v) of it where it finds a short code's
+                    // (`p_sel`). Until 10 December 2026 `S_LONG3` worked
+                    // both out, a cycle more.
                     long_p1_q <= long_p1;
-                    st_q      <= S_LONG3;
-                end
-                S_LONG3: begin
-                    // codeNum, and the se(v) of it, from codeNum + 1.
-                    long_val_q <= long_p1_q - 32'd1;
-                    long_sev_q <= long_p1_q[0] ? (32'd0 - {1'b0, long_p1_q[31:1]}) : {1'b0, long_p1_q[31:1]};
-                    long_ok_q  <= 1'b1;
-                    st_q       <= ret_q;
+                    long_ok_q <= 1'b1;
+                    st_q      <= ret_q;
                 end
 
                 // ---------------------------------------------------------
