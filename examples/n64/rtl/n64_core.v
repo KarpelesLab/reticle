@@ -120,7 +120,17 @@ module n64_core #(
     parameter SD_CACHE_BITS    = 4,
     parameter SD_CNT_W         = 24,
     parameter SD_CLK_HZ        = 62500000,
-    parameter SD_HIGH_SPEED    = 0
+    parameter SD_HIGH_SPEED    = 0,
+    // 1: build the block-device port (`n64_blkdev`) on the cartridge bus,
+    // a device N64 software reads and writes 512-byte blocks through to an
+    // external block device the board supplies (below). At the default 0 it
+    // is compiled out — the cartridge bus reaches the ROM cart unchanged and
+    // the `blk_*` port ties off — so the default core is byte-for-byte the
+    // one without it, exactly as ROM_SOURCE gates the SD-ROM path.
+    // `tests/n64_blkdev.rs` sets it to 1. BLK_BLOCKS is the device's buffer
+    // in 512-byte blocks and the most a single transfer moves.
+    parameter BLKDEV           = 0,
+    parameter BLK_BLOCKS       = 2
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -214,6 +224,27 @@ module n64_core #(
     output wire        sd_cmd_oe,
     input  wire        sd_cmd_i,
     input  wire [3:0]  sd_dat_i,
+
+    // The external block device, when BLKDEV = 1 (tied off otherwise). A
+    // generic 512-byte-block port the board connects storage to: a request
+    // (`blk_req`/`blk_lba`/`blk_count`/`blk_write` held until `blk_ack`), a
+    // write-data byte stream, a read-data byte stream, and `blk_done` one
+    // cycle at the end with `blk_err`. Reads can be served by `sd_host`,
+    // writes by a writable backing; the console stays storage-agnostic. See
+    // `n64_blkdev`.
+    output wire        blk_req,
+    output wire [31:0] blk_lba,
+    output wire [7:0]  blk_count,
+    output wire        blk_write,
+    input  wire        blk_ack,
+    output wire [7:0]  blk_wdata,
+    output wire        blk_wvalid,
+    input  wire        blk_wready,
+    input  wire [7:0]  blk_rdata,
+    input  wire        blk_rvalid,
+    output wire        blk_rready,
+    input  wire        blk_done,
+    input  wire        blk_err,
 
     // -----------------------------------------------------------------
     // Whole-console save-state (built only when SS_ENABLE = 1)
@@ -928,7 +959,67 @@ module n64_core #(
     wire [23:0] k_cmd_addr;
     wire [15:0] k_rd_data;
 
-    // The cartridge, chosen by ROM_SOURCE. At the default 0 it is
+    // The cartridge bus between the block-device mux (if any) and the ROM
+    // cartridge. At BLKDEV = 0 it is the PI's `cart_*` bus unchanged.
+    wire        cc_req, cc_we, cc_ready, cc_none;
+    wire [31:1] cc_addr;
+    wire [15:0] cc_wdata, cc_rdata;
+
+    // The optional block device on the cartridge bus. At the default
+    // BLKDEV = 0 the PI's bus reaches the ROM cart directly and the `blk_*`
+    // port ties off, so the console is byte-for-byte the one without it; at
+    // 1 `n64_blkdev` claims the 13FE_0000 window and answers it, and every
+    // other address falls through to the ROM cart, which never sees that
+    // window and keeps its ROM, IS-Viewer and open-bus behaviour unchanged.
+    // `n64_blkdev` is named only in the branch BLKDEV selects, so the
+    // default build does not need the file.
+    generate
+    if (BLKDEV == 0) begin : g_no_blk
+        assign cc_req     = cart_req;
+        assign cc_we      = cart_we;
+        assign cc_addr    = cart_addr;
+        assign cc_wdata   = cart_wdata;
+        assign cart_ready = cc_ready;
+        assign cart_none  = cc_none;
+        assign cart_rdata = cc_rdata;
+
+        assign blk_req    = 1'b0;
+        assign blk_lba    = 32'd0;
+        assign blk_count  = 8'd0;
+        assign blk_write  = 1'b0;
+        assign blk_wdata  = 8'd0;
+        assign blk_wvalid = 1'b0;
+        assign blk_rready = 1'b0;
+    end else begin : g_blk
+        wire        in_blk = (cart_addr[31:16] == 16'h13FE);
+        wire        blk_cready;
+        wire [15:0] blk_crdata;
+
+        assign cc_req   = cart_req && !in_blk;
+        assign cc_we    = cart_we;
+        assign cc_addr  = cart_addr;
+        assign cc_wdata = cart_wdata;
+
+        n64_blkdev #(.BLOCKS(BLK_BLOCKS)) blkdev (
+            .clk(clk), .rst_n(core_rst_n),
+            .cart_req(cart_req && in_blk), .cart_we(cart_we),
+            .cart_addr(cart_addr), .cart_wdata(cart_wdata),
+            .cart_ready(blk_cready), .cart_rdata(blk_crdata),
+            .blk_req(blk_req), .blk_lba(blk_lba), .blk_count(blk_count),
+            .blk_write(blk_write), .blk_ack(blk_ack),
+            .blk_wdata(blk_wdata), .blk_wvalid(blk_wvalid),
+            .blk_wready(blk_wready), .blk_rdata(blk_rdata),
+            .blk_rvalid(blk_rvalid), .blk_rready(blk_rready),
+            .blk_done(blk_done), .blk_err(blk_err)
+        );
+
+        assign cart_ready = in_blk ? blk_cready : cc_ready;
+        assign cart_none  = in_blk ? 1'b0       : cc_none;
+        assign cart_rdata = in_blk ? blk_crdata : cc_rdata;
+    end
+    endgenerate
+
+    // The ROM cartridge, chosen by ROM_SOURCE. At the default 0 it is
     // `n64_cart` on SDRAM client port 1, exactly as before, and the SD
     // pins are tied off; at 1 it is `n64_cart_sd` with an `sd_host`, the
     // SDRAM ROM port left idle. `n64_cart_sd` and `sd_host` are only named
@@ -938,9 +1029,9 @@ module n64_core #(
     if (ROM_SOURCE == 0) begin : g_rom_sdram
         n64_cart cart (
             .clk(clk), .rst_n(core_rst_n),
-            .cart_req(cart_req), .cart_we(cart_we), .cart_addr(cart_addr),
-            .cart_wdata(cart_wdata), .cart_ready(cart_ready),
-            .cart_none(cart_none), .cart_rdata(cart_rdata),
+            .cart_req(cc_req), .cart_we(cc_we), .cart_addr(cc_addr),
+            .cart_wdata(cc_wdata), .cart_ready(cc_ready),
+            .cart_none(cc_none), .cart_rdata(cc_rdata),
             .s_cmd_valid(k_cmd_valid), .s_cmd_ready(k_cmd_ready),
             .s_cmd_addr(k_cmd_addr), .s_rd_valid(k_rd_valid),
             .s_rd_data(k_rd_data),
@@ -969,9 +1060,9 @@ module n64_core #(
         ) cart (
             .clk(clk), .rst_n(core_rst_n),
             .rom_base_lba(rom_base_lba),
-            .cart_req(cart_req), .cart_we(cart_we), .cart_addr(cart_addr),
-            .cart_wdata(cart_wdata), .cart_ready(cart_ready),
-            .cart_none(cart_none), .cart_rdata(cart_rdata),
+            .cart_req(cc_req), .cart_we(cc_we), .cart_addr(cc_addr),
+            .cart_wdata(cc_wdata), .cart_ready(cc_ready),
+            .cart_none(cc_none), .cart_rdata(cc_rdata),
             .h_cmd_valid(hc_valid), .h_cmd_ready(hc_ready),
             .h_cmd_lba(hc_lba), .h_cmd_count(hc_count),
             .h_data(hh_data), .h_valid(hh_valid), .h_ready(hh_ready),

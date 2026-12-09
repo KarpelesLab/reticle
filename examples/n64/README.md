@@ -36,6 +36,8 @@ examples/n64/
   reticle.proj          the project: vr4300, sdram_burst, n64_rdram, n64_mi, n64_pi, n64_vi, n64_ai, n64_si
   rtl/n64_core.v        the console without its SDRAM controller: the map, the clock, the reset
   rtl/n64_cart.v        the cartridge bus's devices: a ROM image in SDRAM, and IS-Viewer
+  rtl/n64_cart_sd.v     the same cartridge bus with the ROM streamed off an SD card (ROM_SOURCE = 1)
+  rtl/n64_blkdev.v      a block-device port on the cartridge bus: N64 software reads/writes 512-byte blocks (BLKDEV = 1)
   rtl/n64_boot.v        the reset vector: the stub and a configuration word
   rtl/n64_console.v     the board-neutral top: n64_core and sdram_burst, wired
   rtl/n64_timing.v      the top behind four pins, to be timed
@@ -234,6 +236,72 @@ that the cap and a ROM write behave. No real game ROM is used, and the mode
 has not been run on a part. Save memory (`0800_0000`), the 64DD and a 64 MiB
 ROM with its own mapper are not built.
 
+### A block device on the cartridge bus
+
+The SD-ROM above only reads. A console that stores a save, a patch or a log
+needs to write too, so `n64_core`'s `BLKDEV` parameter adds a second
+cartridge-bus device, `rtl/n64_blkdev.v`, that N64 software reads **and**
+writes 512-byte blocks through, by LBA. It is the same "the board supplies
+the storage" idea as the SD-ROM: the console RTL stays storage-agnostic and
+a generic block port out of `n64_console` is where the board connects the
+actual device.
+
+- **`BLKDEV = 0` (the default)** compiles the device out entirely — the
+  cartridge bus reaches the ROM cart unchanged and the `blk_*` port ties
+  off — so the console is byte-for-byte the one without it, exactly as
+  `ROM_SOURCE = 0` is for the SD path. Every test in this repository builds
+  this default.
+- **`BLKDEV = 1`** puts `n64_blkdev` on the cartridge bus at a 64 KiB window
+  at `13FE_0000`, the page just below IS-Viewer's `13FF_0000`. Both sit in
+  the top of the 64 MiB Cartridge Domain 1 Address 2 ROM region, which no
+  commercial ROM reaches and where homebrew already puts memory-mapped
+  devices (that is why IS-Viewer is there); a small cart-bus mux in
+  `n64_core` answers that window from the device and leaves the ROM,
+  IS-Viewer and open-bus windows exactly as they were.
+
+**How software drives it.** Sixteen-bit cartridge-word registers in the
+window, read back as written (so software can detect the device):
+
+| Byte | Register | |
+|---|---|---|
+| `00`–`02` | LBA[31:0] | the transfer's first 512-byte block |
+| `04` | COUNT | blocks, 1..`BLK_BLOCKS` (the buffer's size; clamped at GO) |
+| `06` | DIR | bit 0: 0 read (device→buffer), 1 write (buffer→device) |
+| `08` | GO | a write starts a transfer with the current LBA/COUNT/DIR |
+| `0A` | STATUS | bit 0 BUSY, bit 1 DONE, bit 2 ERR |
+
+and a data buffer, `BLK_BLOCKS` × 512 bytes at byte `1000`, big-endian (the
+byte at the lower address in bits 15:8, the `.z64` order the ROM cart uses).
+For a write the N64 fills the buffer — direct cartridge writes, or a PI DMA
+into it — then writes GO; for a read it writes GO, polls DONE, then drains
+the buffer with a PI DMA. STATUS is answered even while BUSY, so a poll
+never stalls the bus.
+
+**The generic block port** out of `n64_console` is `blk_req` with
+`blk_lba`/`blk_count`/`blk_write` (held until `blk_ack`), a write-data byte
+stream (`blk_wdata`/`blk_wvalid`/`blk_wready`), a read-data byte stream
+(`blk_rdata`/`blk_rvalid`/`blk_rready`) and `blk_done` one cycle at the end
+with `blk_err`. 512-byte blocks, in LBA order. Every handshake waits on a
+slow backing, so storage as slow as a card drops nothing. The board wires
+reads to `sd_host` and writes to a writable backing; the LBA is handed over
+as-is, so where the block lives is the board's to decide, like
+`rom_base_lba`.
+
+**Writes are the board's, not `sd_host`'s.** `sd_host` is read-only (no
+CMD24/CMD25), so writing to an SD card is future work; what makes writes
+possible today is this generic port and a board that serves it (a RAM, a
+different flash controller). There is no file system and no placement in
+hardware, and a transfer moves up to `BLK_BLOCKS` blocks — a longer run is
+several transfers.
+
+This is **checked in simulation only** (`tests/n64_blkdev.rs`), against a
+RAM-backed block device modelled in Rust with a slow request and stalled
+data streams: a read puts the backing's bytes in the buffer, a write lands
+in the backing and reads back — both directions round-tripped through the
+port — the BUSY/DONE/ERR handshake behaves, a block past the backing raises
+ERR without hanging the bus, and an address the device does not own is open
+bus. No real image is used and it has not run on a part.
+
 ### What a board supplies, and what it gets
 
 `n64_console` has no pins. Its ports are:
@@ -248,6 +316,7 @@ ROM with its own mapper are not built.
 | `sdram_ready`, `sdram_cal_ok` | the controller's `init_done` and whether calibration found a window |
 | `ld_valid`, `ld_ready`, `ld_addr[23:0]`, `ld_data[15:0]` | the loader |
 | `rom_base_lba[31:0]`, `sd_clk`, `sd_cmd_o`, `sd_cmd_oe`, `sd_cmd_i`, `sd_dat_i[3:0]` | the SD card, only when `ROM_SOURCE = 1` ("ROM on an SD card", above); the board drives `rom_base_lba` with the ROM file's first block and wraps `sd_cmd_o`/`sd_cmd_oe` into the CMD pad with `sd_dat_i` from the four DAT pads (DAT3 pulled up). Tied off at the default `ROM_SOURCE = 0` |
+| `blk_req`, `blk_lba[31:0]`, `blk_count[7:0]`, `blk_write`, `blk_ack`, `blk_wdata[7:0]`, `blk_wvalid`, `blk_wready`, `blk_rdata[7:0]`, `blk_rvalid`, `blk_rready`, `blk_done`, `blk_err` | the external block device, only when `BLKDEV = 1` ("A block device on the cartridge bus", above); the board connects storage to it — reads from `sd_host`, writes to a writable backing. 512-byte blocks by LBA. Tied off at the default `BLKDEV = 0` |
 | `text_valid`, `text_data[7:0]`, `text_ready` | IS-Viewer's text, a byte per handshake; a board puts a UART here |
 | `vid_valid`, `vid_r`, `vid_g`, `vid_b` | **the picture**: one `clk`-cycle strobe with eight bits a channel for each active pixel of the console's own raster |
 | `vid_hsync`, `vid_vsync` | levels, as long as the program's `VI_BURST` makes them, from the start of each line and field |

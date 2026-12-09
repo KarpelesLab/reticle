@@ -62,7 +62,13 @@ module n64_console #(
     parameter SD_CACHE_BITS    = 4,
     parameter SD_CNT_W         = 24,
     parameter SD_CLK_HZ        = 62500000,
-    parameter SD_HIGH_SPEED    = 0
+    parameter SD_HIGH_SPEED    = 0,
+    // 1: build the block-device port (`n64_blkdev`) on the cartridge bus,
+    // passed to `n64_core`. At the default 0 it is compiled out and the
+    // console is byte-for-byte the one without it; the `blk_*` port ties
+    // off. BLK_BLOCKS is the device's buffer in 512-byte blocks.
+    parameter BLKDEV           = 0,
+    parameter BLK_BLOCKS       = 2
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -154,6 +160,24 @@ module n64_console #(
     input  wire        sd_cmd_i,
     input  wire [3:0]  sd_dat_i,
 
+    // The external block device, when BLKDEV = 1 (passed to `n64_core`;
+    // tied off otherwise). A generic 512-byte-block port the board connects
+    // storage to — reads from `sd_host`, writes to a writable backing. See
+    // `n64_blkdev` and `n64_core`.
+    output wire        blk_req,
+    output wire [31:0] blk_lba,
+    output wire [7:0]  blk_count,
+    output wire        blk_write,
+    input  wire        blk_ack,
+    output wire [7:0]  blk_wdata,
+    output wire        blk_wvalid,
+    input  wire        blk_wready,
+    input  wire [7:0]  blk_rdata,
+    input  wire        blk_rvalid,
+    output wire        blk_rready,
+    input  wire        blk_done,
+    input  wire        blk_err,
+
     // Whole-console save-state, built only when SS_ENABLE = 1. These are
     // `n64_core`'s own save ports passed straight through; its header
     // documents the vector layout and the addressed memory stream. Width
@@ -183,12 +207,18 @@ module n64_console #(
         .FPU(FPU), .RSP(RSP), .CACHE(CACHE), .RDP(RDP), .SS_ENABLE(SS_ENABLE),
         .ROM_SOURCE(ROM_SOURCE), .SD_ROM_BYTES(SD_ROM_BYTES),
         .SD_CACHE_BITS(SD_CACHE_BITS), .SD_CNT_W(SD_CNT_W),
-        .SD_CLK_HZ(SD_CLK_HZ), .SD_HIGH_SPEED(SD_HIGH_SPEED)
+        .SD_CLK_HZ(SD_CLK_HZ), .SD_HIGH_SPEED(SD_HIGH_SPEED),
+        .BLKDEV(BLKDEV), .BLK_BLOCKS(BLK_BLOCKS)
     ) core (
         .clk(clk), .rst_n(rst_n), .hold(hold), .pause(pause),
         .rom_base_lba(rom_base_lba),
         .sd_clk(sd_clk), .sd_cmd_o(sd_cmd_o), .sd_cmd_oe(sd_cmd_oe),
         .sd_cmd_i(sd_cmd_i), .sd_dat_i(sd_dat_i),
+        .blk_req(blk_req), .blk_lba(blk_lba), .blk_count(blk_count),
+        .blk_write(blk_write), .blk_ack(blk_ack),
+        .blk_wdata(blk_wdata), .blk_wvalid(blk_wvalid), .blk_wready(blk_wready),
+        .blk_rdata(blk_rdata), .blk_rvalid(blk_rvalid), .blk_rready(blk_rready),
+        .blk_done(blk_done), .blk_err(blk_err),
         .ss_we(ss_we), .ss_i(ss_i), .ss_o(ss_o),
         .ss_mem_sel(ss_mem_sel), .ss_mem_addr(ss_mem_addr),
         .ss_mem_we(ss_mem_we), .ss_mem_wd(ss_mem_wd), .ss_mem_rd(ss_mem_rd),
