@@ -831,7 +831,10 @@ module rv32i_serial #(
             dbg_trap_q   <= 1'b0;
         end else begin
             dbg_retire_q <= retire_now;
-            dbg_trap_q   <= exc_take | irq_report;
+            // An exception is reported when its trap is complete, the
+            // clock its RVFI record comes; an interrupt, which has no
+            // record, at its TRAP1 prime.
+            dbg_trap_q   <= (st_trap2 & last & ~irq_t) | irq_report;
         end
     end
     // pc_q still holds the address on the clock after either pulse: the
