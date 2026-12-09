@@ -944,6 +944,28 @@ into a flip-flop's data, and the flow placed again with seed 2 by
 itself (`--route-attempts`), which is why that row took 380 seconds.
 That is the flow's to look at; it was not.
 
+*Looked at since, the same day, and fixed in the flow*
+(`docs/fpga-xray.md`, "A constant routed like a signal"). The zero was
+the design's one constant lookup table, routed like a signal to ten pins
+of that `RAM32M` (each port's two upper address bits, which this paragraph
+named, and port `D`'s two data bits, which it did not), through a tile with
+no wire to spare, and it took `BYP_ALT0` as a hop to six of them. A
+distributed RAM's constant address and data are now tied in the
+interconnect tile beside it, from a ground fan, as Vivado ties a shift
+register's address. The RTL is the same; with that flow the same command
+routes on the placement it was given, `--route-attempts 1`:
+
+| seed | routed estimate | latest endpoint | over 13 / 14 / 16 ns | signals routed | bits set, unexplained | seconds | peak |
+|---|---|---|---|---|---|---|---|
+| 1 | **11.21 ns** | `pp_t`'s operand | 0 / 0 / 0 | 19 747 of 19 747 | 672 078, 0 | 216 | 1.71 GiB |
+| 2 | **11.14 ns** | `pp_s`'s operand | 0 / 0 / 0 | 19 747 of 19 747 | 672 910, 0 | 220 | 1.71 GiB |
+| 3 | **11.34 ns** | `pp_t`'s operand | 0 / 0 / 0 | 19 747 of 19 747 | 679 250, 0 | 170 | 1.71 GiB |
+
+Each with every set bit decoded and the arcs exactly the router's and the
+ties', 393 of the RAMs' wires tied to zero. None is a placement of the
+rows above, at the same seed or not: the constants no longer reach the
+placer as a net, so it is given another design to place.
+
 `routed timing estimate: sys 11.63 ns of 16 ns`, with the flow of
 `f2aaab8d`, measured 2026-12-04, at one seed, in nine minutes on a
 shared machine. Every one of the bitstream's 656 216 set bits decodes —

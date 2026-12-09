@@ -725,6 +725,16 @@ supposed to be deterministic, and it is the third variant of one defect:
 The first three were each added after something broke. The remedy for the
 other two is the same one: build the constant rather than hunt for it.
 
+*Changed for the second row, 9 December 2026*: a distributed RAM's
+address and data in are **tied** again on this family, from a ground fan
+in the tile beside the slice, and its write enable and clock keep their
+driver. The driver was one lookup table for the whole design, routed to
+every such pin like a signal, and on a full tile of the N64 RDP it took a
+flip-flop's only way in and the route never converged. A tie needs no
+wire of the tile but its own fan, which the router is kept off; the hunt
+this section rejects was a search *after* routing for a fan the router may
+have spent. See "A constant routed like a signal".
+
 ### Both of them are closed now, and they needed different remedies
 
 **CHECKED, 8 October 2026.** The table above predicts one remedy for both.
@@ -6959,6 +6969,103 @@ whose way in the old rule closed, or none whose route the router then
 changed. Which of the two was not looked at: the closed sets were not
 printed. The builds of `h264_recon` took 34 to 39 minutes each, two at a
 time, on a machine at a load average of 20 to 48.
+
+### A constant routed like a signal (2026-12-09)
+
+The N64 RDP behind its harness (`ip/video/n64_rdp/README.md`, *Timing*,
+`--place-seed 1`, on `90278355`) did not route: "1 node(s) are still
+oversubscribed after 100 iteration(s), worst at `X106Y110/BYP_ALT0` (2
+signals: `const0`, `u_rdp.r_y0$pmux[5]`)", and the flow placed again with
+seed 2 by itself, which routed. With `--route-attempts 1` it is an error,
+0 of 19 747 signals routed. The fourth of this family in a week, after the
+cut site, the way with no input left and the flip-flop beside an unread
+carry lane above; like the last, a placement the router could not finish
+because of something the flow itself had put in the way.
+
+**What the router saw**, from a temporary print at the failure (not kept):
+`X106Y110/BYP_ALT0` is the only way into `e_yh`'s flip-flop on `A5FF` of
+the `SLICEL` of `CLBLM_L_X107Y110` (`BYP_ALT0`, `BYP0`, `CLBLM_L_AX`), so
+`reserve_sink_entries` gives it to `r_y0$pmux[5]`. The `SLICEM` beside it
+holds `tile_b$lr0_r0_p7`, a `RAM32M` of `tile_b`, eight words of 48 bits:
+each port's two upper address bits are zero, and so are both bits of its
+port `D`'s data, which nothing writes. Those ten pins were `const0`'s, the
+one lookup table `techcells::drive_constant_data` builds for every zero of
+the design, routed like any signal. It came down the column on bounces,
+`BYP_BOUNCE7` to `BYP_ALT1`, `BYP_ALT2`, `BYP_ALT7`, into `X106Y110` on
+`BYP_BOUNCE_N3_7`, and from there through `BYP_ALT0` to `BYP_BOUNCE0` and
+on to `IMUX28`, `IMUX44`, `BYP_ALT5`, `FAN_ALT3` and `BYP_ALT6`. A
+breadth-first walk from its tree to each of those six pins avoiding
+`BYP_ALT0` found a way for every one, and the shortest of each passed
+nodes other signals held: the tile was full, or near it. That the router
+found taking the reservation's ten thousand on one node cheaper than
+displacing signals on several, every pass for a hundred, is the reading
+that fits; the costs it weighed were not printed.
+
+**That pin had no business being a signal.** A zero on a slice's input is
+two pips in its own interconnect tile, `GND_WIRE` to a ground fan and the
+fan to the input, which is how Vivado makes a shift register's fixed
+address (`xray::srl`, decoded) and how this flow ties a block RAM's,
+a `DSP48E1`'s, an IO register's and a clock manager's. A distributed RAM's
+had been given a driver instead since the table under "A third variant of
+the constant-driver defect", on the reading that the 7 series has no other
+way; it has, and the hunt that table rejected was a different thing, a
+search after routing for a fan the router may have spent.
+
+**The fix.** Each `lutram` line of `xc7.dev` `absorbs` its addresses and
+data in, so they reach the backend as constants and
+`xray::lutram::wants` gives each wire a tie: a zero from a ground fan, a
+one the wire left undriven, both through `bram.rs`'s ties, whose fans the
+router is kept off as for a block RAM (`block_ram_ground_fans`) and whose
+`BYP_ALT` and `FAN_ALT` hops are held outright, since a signal through one
+would be written into the RAM. The write enable and the clock keep their
+driver. *Quoted, not measured*: that Vivado ties a distributed RAM's zero
+this way. No fixture here has a RAM's interconnect, only its slices; its
+contents say the value is zero (`ram16x1d`'s sixteen words are the low
+ones of a 32-word table) and not how it got there.
+
+**The first build of the fix found the class of the last section again**:
+"no path exists from the driver of `u_rdp.tg_b[1]` to
+`u_rdp.tg_c$ff$ff1.D[0]`". With the RAM's data bit a constant and no
+longer a signal, the placer counted `DX` free and seated a flip-flop on it,
+and the tie then held it. A constant pin of a distributed RAM now counts as
+a signal of its own in `SiteRules`, a zero and a one apart, as a shift
+register's enable tied high already did.
+
+*Run:* the README's command at `--place-seed 1` with `--route-attempts 1`,
+on this branch's binary, one at a time under `nice` (the peak is `VmHWM`
+read every five seconds):
+
+| seed | before | after: routed estimate | latest endpoint | signals routed | RAM wires tied | bits set | seconds | peak |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 0 of 19 747, `BYP_ALT0` | **11.21 ns** | `pp_t`'s operand | 19 747 of 19 747 | 393 zeros | 672 078 | 216 | 1.71 GiB |
+| 2 | not built | **11.14 ns** | `pp_s`'s operand | 19 747 of 19 747 | 393 zeros | 672 910 | 220 | 1.71 GiB |
+| 3 | not built | **11.34 ns** | `pp_t`'s operand | 19 747 of 19 747 | 393 zeros | 679 250 | 170 | 1.71 GiB |
+
+Every row: every set bit decoded with none unexplained, and the arcs they
+select exactly the router's and the ties'. The placements are not the old
+flow's: absorbing the constants changes what the placer is given, `const0`
+loses its RAM sinks, so no figure here is comparable to the RDP README's
+table row for row.
+
+*Tests.* `place`'s `a_distributed_rams_constant_data_bit_keeps_its_wire`
+fails without the second change (checked, the RAM's constant left out of
+`SiteRules`). `fpga_xray_lutram_vivado`'s
+`a_rams_constant_address_is_grounded_beside_it` would catch the zero routed
+from a table again, and not a tie on the wrong pin. Neither reproduces a
+full tile: `fpga_xray_fgg484`'s `the_rdp_routes_at_seed_1_without_placing_again`
+is the RDP at seed 1, `#[ignore]`d for its four minutes, and would not catch
+the defect at another seed. Every test of `fpga_xray_lutram_vivado` passes,
+the routed netlist of each of its designs answering as Vivado's build does,
+and so do `fpga_xray_bram_vivado`, `fpga_xray_memarr_vivado`,
+`fpga_xray_slice_cells`, `fpga_xray_bram`, `fpga_xray_lutram` and
+`fpga_constants`.
+
+**This can change a bitstream** wherever a distributed RAM has a constant
+address or data bit, `--memories legacy` included: the bit is tied in its
+tile instead of routed from a table, the same value. Nothing of it has been
+on a part. *Not done*: the other pins `const0` still reaches, a flip-flop's
+constant data among them, are routed as before; this class of collision is
+closed for a RAM's pins only.
 
 ### A second route only where it can matter (2026-12-03)
 
