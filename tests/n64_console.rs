@@ -1149,9 +1149,9 @@ fn the_console_synthesises_for_the_xc7a100t() {
     );
     assert_eq!(
         cells(&report, "DSP48E1"),
-        39,
+        40,
         "the processor's multiplier is three, its FPU's two, the VI's scale one, the RSP's eight, \
-         the RDP's twenty-five"
+         the RDP's twenty-six"
     );
     // The processor's caches are there: four RAMB36 of instructions
     // beside the boot ROM, the VI's line and the RSP's IMEM.
