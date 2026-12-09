@@ -55,7 +55,12 @@
 //   Shifts by whole chunks are a matter of which chunk is read; the
 //   remainder is a funnel over two chunks. A right shift walks up the
 //   register and a left shift walks down, so that a register shifted into
-//   itself is never read after it has been written.
+//   itself is never read after it has been written. A left shift is a
+//   right shift of the bit-reversed word, so one funnel serves both.
+//
+//   The decode is of `imem_rdata`, taken into flip-flops on the fetch
+//   edge beside the instruction register, so the control of every step
+//   comes from flip-flops.
 //
 //   Against memories that answer in the cycle they are asked, with
 //   N = 32 / CHUNK, an instruction takes N + 2 clocks for an ALU

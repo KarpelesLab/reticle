@@ -26,7 +26,7 @@ costs, what was checked against what, and what is not done.
 | datapath | 32-bit, multi-cycle | `CHUNK` bits, one chunk a clock | 32-bit, five-stage pipeline |
 | registers | a 32 x 32 array | a RAM of `CHUNK`-bit words, read a chunk at a time | a 32 x 32 array |
 | clocks an instruction | 2 or 3 | 10 to 20 at `CHUNK = 4` (below) | 1.2 to 1.4 |
-| ECP5 45F, as its own top | 2041 `LUT4`, `REGFILE_BRAM=1` | **356 `LUT4`** (`CSR = 0`), **578** (`CSR = 1`) | 3088 `LUT4`, smallest build |
+| ECP5 45F, as its own top | 2041 `LUT4`, `REGFILE_BRAM=1` | **351 `LUT4`** (`CSR = 0`), **553** (`CSR = 1`) | 3088 `LUT4`, smallest build |
 
 The `rv32i` and `rv32imac` figures are quoted from the footprint table in
 [`docs/ip-library.md`](../../../docs/ip-library.md); this core's were
@@ -126,7 +126,15 @@ Shifts by whole chunks are which chunk is read; the remainder is a
 funnel across two adjacent chunks. A right shift walks up the register
 and a left shift walks down, so a register shifted into itself is never
 read after it has been written — the order that matters is the one that
-keeps `slli x5, x5, 8` correct.
+keeps `slli x5, x5, 8` correct. A left shift is a right shift of the
+bit-reversed word, so its chunks are taken in bit-reversed and its
+result reversed back, and one funnel by the remainder serves both.
+
+The decode — which class of instruction, which CSR, whether it is
+illegal, how many passes it takes — is computed from `imem_rdata` and
+taken into flip-flops on the fetch edge beside the instruction register,
+so every step's control comes from flip-flops rather than through the
+decoder. It costs no clock.
 
 ### Clocks an instruction
 
@@ -221,50 +229,63 @@ cell's carry logic beside its table; `CARRY4` on the 7 series).
 
 | Target | `CHUNK` | `CSR` | Lookup tables | Carry | Flip-flops | Block RAM | Depth |
 |---|---|---|---|---|---|---|---|
-| ECP5 12F | 1 | 0 | 271 `LUT4` | 11 | 187 | 2 `DP16KD` | 14 |
-| | 2 | 0 | 301 | 16 | 186 | 2 | 12 |
-| | **4** | **0** | **356** | 14 | 186 | 2 | 12 |
-| | 8 | 0 | 497 | 15 | 188 | 2 | 11 |
-| | 1 | 1 | 479 | 11 | 199 | 2 | 18 |
-| | 2 | 1 | 495 | 16 | 198 | 2 | 17 |
-| | **4** | **1** | **578** | 14 | 198 | 2 | 16 |
-| | 8 | 1 | 701 | 15 | 200 | 2 | 15 |
-| iCE40 UP5K (and HX8K, identical) | 1 | 0 | 281 `SB_LUT4` | 15 | 187 | 2 `SB_RAM40_4K` | 14 |
-| | 2 | 0 | 308 | 18 | 186 | 2 | 13 |
-| | **4** | **0** | **374** | 17 | 186 | 2 | 13 |
-| | 8 | 0 | 505 | 21 | 188 | 2 | 12 |
-| | 1 | 1 | 487 | 15 | 201 | 4 | 18 |
-| | 2 | 1 | 505 | 18 | 198 | 2 | 17 |
-| | **4** | **1** | **577** | 17 | 198 | 2 | 17 |
-| | 8 | 1 | 692 | 21 | 200 | 2 | 17 |
-| Artix-7 35T | 1 | 0 | 225 `LUT6` | 6 | 183 | 2 `RAMB18E1` | 7 |
-| | 2 | 0 | 250 | 5 | 182 | 2 | 6 |
-| | **4** | **0** | **309** | 5 | 182 | 2 | 6 |
-| | 8 | 0 | 382 | 6 | 184 | 2 | 6 |
-| | 1 | 1 | 373 | 6 | 199 | 2 | 10 |
-| | 2 | 1 | 396 | 5 | 198 | 2 | 10 |
-| | **4** | **1** | **474** | 5 | 198 | 2 | 10 |
-| | 8 | 1 | 566 | 6 | 200 | 2 | 9 |
+| ECP5 12F | 1 | 0 | 284 `LUT4` | 11 | 205 | 2 `DP16KD` | 13 |
+| | 2 | 0 | 299 | 16 | 204 | 2 | 11 |
+| | **4** | **0** | **351** | 14 | 204 | 2 | 10 |
+| | 8 | 0 | 473 | 15 | 206 | 2 | 10 |
+| | 1 | 1 | 494 | 11 | 233 | 2 | 14 |
+| | 2 | 1 | 510 | 16 | 232 | 2 | 14 |
+| | **4** | **1** | **553** | 14 | 232 | 2 | 13 |
+| | 8 | 1 | 674 | 15 | 234 | 2 | 12 |
+| iCE40 UP5K (and HX8K, identical) | 1 | 0 | 294 `SB_LUT4` | 15 | 205 | 2 `SB_RAM40_4K` | 13 |
+| | 2 | 0 | 310 | 18 | 204 | 2 | 12 |
+| | **4** | **0** | **361** | 17 | 204 | 2 | 11 |
+| | 8 | 0 | 474 | 21 | 206 | 2 | 11 |
+| | 1 | 1 | 504 | 15 | 235 | 4 | 14 |
+| | 2 | 1 | 522 | 18 | 232 | 2 | 14 |
+| | **4** | **1** | **563** | 17 | 232 | 2 | 13 |
+| | 8 | 1 | 681 | 21 | 234 | 2 | 13 |
+| Artix-7 35T | 1 | 0 | 216 `LUT6` | 6 | 196 | 2 `RAMB18E1` | 7 |
+| | 2 | 0 | 245 | 5 | 195 | 2 | 6 |
+| | **4** | **0** | **284** | 5 | 195 | 2 | 6 |
+| | 8 | 0 | 372 | 6 | 197 | 2 | 6 |
+| | 1 | 1 | 384 | 6 | 233 | 2 | 8 |
+| | 2 | 1 | 395 | 5 | 232 | 2 | 8 |
+| | **4** | **1** | **440** | 5 | 232 | 2 | 7 |
+| | 8 | 1 | 537 | 6 | 234 | 2 | 7 |
 
 Read against the target this core was written to — FazyRV at 4 bits a
 clock in under 500 lookup tables, **as quoted**, with its register file
-in RAM: without CSRs this core is 356 `LUT4` on the ECP5 and 374
+in RAM: without CSRs this core is 351 `LUT4` on the ECP5 and 361
 `SB_LUT4` on an iCE40, well inside it; with the whole machine-mode trap
-architecture it is 578 and 577, about a sixth over. What the CSRs cost
-is roughly 220 tables, and where they go was measured by taking a piece
+architecture it is 553 and 563, about a tenth over. What the CSRs cost
+is roughly 200 tables, and where they go was measured by taking a piece
 out and mapping again (`CHUNK = 4`, ECP5; the pieces interact, so these
 are approximate and do not add up exactly): the CSR instructions about
-120, of which the read path of the flip-flop CSRs is about 45 and their
-write path about 20; the illegal-instruction check about 60 — every
+120, of which the read path of the flip-flop CSRs is about 40 and their
+write path about 20; the illegal-instruction check about 50 — every
 encoding RV32I leaves undefined has to be recognised to trap on it,
-every CSR number this hart does not have among them; and the trap
-sequencing the rest. In the `CSR = 0` core the same method gives the
-immediate about 75 tables, the shifter about 60 and three carry cells,
-the load path about 45 (33 of them the multiplexers that take a whole
-word into a shift register), and the logic unit about 25.
+every CSR number this hart does not have among them; interrupts about
+20 and the misaligned-access traps about 20. In the `CSR = 0` core the
+same method gives the immediate about 80 tables, the shifter about 45
+and three carry cells, and the word capture of a load about 30 (the
+multiplexers that take a whole word into a shift register).
 
-`CHUNK = 1` is the smallest (271 `LUT4`) and 3.4 times slower than
-`CHUNK = 4`; `CHUNK = 8` is 40 per cent larger than 4 without CSRs (21
+These figures were 356 and 578 `LUT4` in the first version. Two changes
+took them here, each checked against every test below: one shift funnel
+for both directions (356 → 342, 578 → 567) and the decode registered at
+fetch (342 → 351, 567 → 553; it costs a little without CSRs and saves
+more with them, and cuts the logic depth from 12 to 10 and from 16 to
+13). Many other restructurings were tried and measured — a different
+immediate selector, the flip-flop CSRs read through the data register,
+a one-hot state, a factored CSR-number decode, a table-driven legality
+check, `keep` boundaries — and each came out the same or larger with
+this flow's mapper, so none is here. Building without the illegal check
+would take about 50 more off, and was not done: the check is part of
+the trap behaviour the model specifies.
+
+`CHUNK = 1` is the smallest (284 `LUT4`) and 3.4 times slower than
+`CHUNK = 4`; `CHUNK = 8` is 35 per cent larger than 4 without CSRs (22
 with) and 1.7 times faster. Most of what grows with the width is
 multiplexers, a few a bit: the operand selection, the result selection,
 the shift funnel and the immediate's final selection.
@@ -274,7 +295,11 @@ Two things not to read into the table. The flip-flops include the
 instruction address (`pc_q`, which is also `dbg_pc`); those are the
 bulk of them and cost no table. And none of these builds was placed,
 routed or timed: the depth column is lookup-table levels, and nothing
-here claims a clock rate.
+here claims a clock rate. On the ECP5 it counts every cell on the
+longest path, carry cells included: 13 at `CHUNK = 4` with CSRs and 10
+without. Which path that is was not traced; the register store's
+read-to-write path through the operand selection, the `CHUNK`-bit carry
+chain and the result selection is the obvious candidate, unchecked.
 
 ## How it was checked
 
