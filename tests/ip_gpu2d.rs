@@ -150,6 +150,20 @@ struct Config {
     /// Their frame layout, `frame_addr`'s luma tiles across and down.
     tw: u32,
     th: u32,
+    /// JPEG's decoder replaced by `STUB_JPEG`, which decodes nothing and
+    /// offers the picture the test planted: the full-size measurements.
+    stub: Option<StubPic>,
+    /// Bytes of RAM.
+    ram: usize,
+}
+
+/// The picture `STUB_JPEG` offers, again and again: slot 0, its size
+/// and format.
+#[derive(Clone, Copy, Debug)]
+struct StubPic {
+    w: u32,
+    h: u32,
+    fmt: u32,
 }
 
 impl Config {
@@ -173,10 +187,83 @@ const SMALL: Config = Config {
     dec: 0,
     tw: 2,
     th: 2,
+    stub: None,
+    ram: RAM_SIZE,
 };
 
+/// A stand-in for `jpeg_dec` with its ports: it takes every byte and
+/// decodes nothing, and offers slot 0 as a picture of `@W` x `@H` in
+/// format `@F` whenever the GPU does not hold it. The test plants the
+/// planes; the GPU's bridge, slot table and YUV_BLIT are the real ones.
+const STUB_JPEG: &str = "
+module jpeg_dec #(parameter TW = 40, parameter TH = 23, parameter NSLOT = 4) (
+    input  wire        clk,
+    input  wire        rst_n,
+    input  wire [7:0]  in_byte,
+    input  wire        in_valid,
+    input  wire        in_last,
+    output wire        in_ready,
+    output wire [1:0]  cmd_valid,
+    input  wire [1:0]  cmd_ready,
+    output wire [1:0]  cmd_we,
+    output wire [47:0] cmd_addr,
+    output wire [7:0]  cmd_len,
+    output wire [1:0]  wr_valid,
+    input  wire [1:0]  wr_ready,
+    output wire [31:0] wr_data,
+    output wire [3:0]  wr_be,
+    input  wire [1:0]  rd_valid,
+    input  wire [31:0] rd_data,
+    input  wire [1:0]  rd_last,
+    output reg         disp_valid,
+    input  wire        disp_ready,
+    output reg  [3:0]  disp_frame,
+    output reg  [31:0] disp_poc,
+    output reg  [11:0] disp_w,
+    output reg  [11:0] disp_h,
+    output reg  [1:0]  disp_fmt,
+    input  wire        rel_valid,
+    input  wire [3:0]  rel_frame,
+    output reg  [7:0]  status
+);
+    assign in_ready  = 1'b1;
+    assign cmd_valid = 2'b00;
+    assign cmd_we    = 2'b00;
+    assign cmd_addr  = 48'd0;
+    assign cmd_len   = 8'd0;
+    assign wr_valid  = 2'b00;
+    assign wr_data   = 32'd0;
+    assign wr_be     = 4'd0;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            disp_valid <= 1'b0;
+            disp_frame <= 4'd0;
+            disp_poc   <= 32'd0;
+            disp_w     <= 12'd@W;
+            disp_h     <= 12'd@H;
+            disp_fmt   <= 2'd@F;
+            status     <= 8'd0;
+        end else if (disp_valid && disp_ready) begin
+            disp_valid <= 1'b0;
+            disp_poc   <= disp_poc + 1'b1;
+        end else if (rel_valid) begin
+            disp_valid <= 1'b1;
+        end else if (disp_poc == 32'd0) begin
+            disp_valid <= 1'b1;
+        end
+    end
+endmodule
+";
+
 fn design(cfg: Config, fault: Option<Fault>) -> Design {
-    let mut all = sources(cfg.dec);
+    let mut all = sources(cfg.dec & if cfg.stub.is_some() { !1 } else { !0 });
+    if let Some(p) = cfg.stub {
+        let text = STUB_JPEG
+            .replace("@W", &p.w.to_string())
+            .replace("@H", &p.h.to_string())
+            .replace("@F", &p.fmt.to_string());
+        all.insert(0, ("stub_jpeg.v".to_owned(), text));
+    }
     if let Some(f) = fault {
         let hits: usize = all.iter().map(|(_, t)| t.matches(f.from).count()).sum();
         assert_eq!(hits, 1, "the fault `{}` applies {hits} times", f.from);
@@ -274,6 +361,13 @@ fn i(v: u32) -> i64 {
 
 const RAM_BASE: u64 = 0x8000_0000;
 const RAM_SIZE: usize = 1 << 20;
+/// The SDRAM model's ticks in a clock of the GPU's (100 MHz): a tick is
+/// 2 ns, so that 166.7 MHz is a whole 3.
+const TICKS: u64 = 5;
+/// What a bridge between the GPU's clock and a faster memory's costs an
+/// access that does not continue a run: two GPU clocks each way, a
+/// request's synchroniser and its data's.
+const CDC: u64 = 4 * TICKS;
 
 #[derive(Clone, Copy, Debug)]
 struct Surface {
@@ -754,8 +848,14 @@ struct Memory {
     waited: u32,
     cost: u32,
     due: u64,
-    // The SDRAM model's state.
-    last: Option<(u64, bool, u64)>,
+    // The SDRAM model's state, its times in ticks of 2 ns (`TICKS` a
+    // clock of the GPU's 100 MHz): the last transfer's address,
+    // direction, clock and the tick its data was ready.
+    last: Option<(u64, bool, u64, u64)>,
+    /// Ticks of the SDRAM's own clock: 5 at 100 MHz (the GPU's clock),
+    /// 3 at 166.7 MHz. Anything but 5 also puts a bridge across the two
+    /// clocks, `CDC` ticks on every access that does not continue a run.
+    mt: u64,
     rows: [Option<u64>; 4],
     busy_until: u64,
     next_refresh: u64,
@@ -766,12 +866,13 @@ struct Memory {
 }
 
 impl Memory {
-    fn new(pace: Pace, seed: u64) -> Memory {
+    /// A memory of `size` bytes from `RAM_BASE`.
+    fn sized(pace: Pace, seed: u64, size: usize) -> Memory {
         let mut rng = Rng(seed | 1);
-        let ram = (0..RAM_SIZE).map(|_| (rng.next() >> 56) as u8).collect();
+        let ram = (0..size).map(|_| (rng.next() >> 56) as u8).collect();
         Memory {
             ram,
-            readable: vec![false; RAM_SIZE / 8],
+            readable: vec![false; size / 8],
             pace,
             rng,
             pending: None,
@@ -779,9 +880,10 @@ impl Memory {
             cost: 0,
             due: 0,
             last: None,
+            mt: TICKS,
             rows: [None; 4],
             busy_until: 0,
-            next_refresh: 780,
+            next_refresh: 780 * TICKS,
             reads: 0,
             writes: 0,
             error: None,
@@ -801,36 +903,49 @@ impl Memory {
         self.allow(s.base, u64::from(s.stride) * u64::from(s.h));
     }
 
-    /// The clock the SDRAM model answers a request first seen at `now`.
+    /// The tick the SDRAM model answers a request first seen at tick
+    /// `now`. At 100 MHz (`mt` = `TICKS`) every figure is the README's
+    /// in clocks; at another memory clock the same figures count the
+    /// memory's clocks, and a run's next doubleword is ready four of
+    /// them after the last one was (the bridge holding at most that one
+    /// ahead of the port), not after its transfer.
     fn sdram_due(&mut self, r: &Req, now: u64) -> u64 {
         let off = r.addr - RAM_BASE;
         let bank = us((off >> 10) & 3);
         let row = off >> 12;
         let open = self.rows[bank] == Some(row);
         self.rows[bank] = Some(row);
+        let mt = self.mt;
         match self.last {
-            Some((a, we, t)) if a + 8 == r.addr && we == r.we && now <= t + 4 && open => {
-                now.max(t + 4)
+            Some((a, we, t, ready))
+                if a + 8 == r.addr && we == r.we && now <= t + 4 * mt && open =>
+            {
+                now.max(t).max(ready + 4 * mt)
             }
-            _ => now + 3 + if r.we { 1 } else { 5 } + if open { 0 } else { 4 },
+            _ => {
+                let cdc = if mt == TICKS { 0 } else { CDC };
+                now + cdc + (3 + if r.we { 1 } else { 5 } + if open { 0 } else { 4 }) * mt
+            }
         }
     }
 
     /// The memory's clock: the request the GPU presents (if any) and
     /// whether it is answered at this edge, and with what.
     fn cycle(&mut self, now: u64, req: Option<Req>) -> Result<Option<u64>, String> {
+        // The SDRAM model's time, in ticks.
+        let tk = now * TICKS;
         if let Pace::Sdram { other } = self.pace {
-            if now >= self.next_refresh {
-                self.next_refresh += 780;
-                self.busy_until = self.busy_until.max(now) + 8;
+            if tk >= self.next_refresh {
+                self.next_refresh += 780 * TICKS;
+                self.busy_until = self.busy_until.max(tk) + 8 * TICKS;
                 self.rows = [None; 4];
                 self.last = None;
             }
             // Begun with a chance q a free clock, a 10-clock access keeps
             // the memory busy 10q / (1 + 10q) of the time: `other` percent
             // for q = other / (10 (100 - other)).
-            if now >= self.busy_until && self.rng.below(10 * (100 - other)) < other {
-                self.busy_until = now + 10;
+            if tk >= self.busy_until && self.rng.below(10 * (100 - other)) < other {
+                self.busy_until = tk + 10 * TICKS;
                 self.rows[us(self.rng.below(4))] = None;
                 self.last = None;
             }
@@ -852,7 +967,7 @@ impl Memory {
                 let off = r
                     .addr
                     .checked_sub(RAM_BASE)
-                    .filter(|o| *o + 8 <= RAM_SIZE as u64);
+                    .filter(|o| *o + 8 <= self.ram.len() as u64);
                 let Some(off) = off else {
                     return Err(format!("clock {now}: {:#x} is not RAM", r.addr));
                 };
@@ -869,24 +984,31 @@ impl Memory {
                 self.waited = 0;
                 match self.pace {
                     Pace::Random { min, .. } => self.cost = min,
-                    Pace::Sdram { .. } => self.due = self.sdram_due(&r, now),
+                    Pace::Sdram { .. } => self.due = self.sdram_due(&r, tk),
                 }
             }
         }
         let answer = match self.pace {
             Pace::Random { stall, .. } => self.waited >= self.cost && !self.rng.chance(stall),
             Pace::Sdram { .. } => {
-                if now < self.busy_until {
-                    self.due += 1;
+                if tk < self.busy_until {
+                    self.due += TICKS;
                 }
-                now >= self.due && now >= self.busy_until
+                tk >= self.due && tk >= self.busy_until
             }
         };
         if !answer {
             return Ok(None);
         }
         self.pending = None;
-        self.last = Some((r.addr, r.we, now));
+        // At 100 MHz a run's next doubleword counts from the transfer, as
+        // it always has; at another clock, from when the data was ready.
+        let ready = if self.mt == TICKS {
+            tk
+        } else {
+            self.due.min(tk)
+        };
+        self.last = Some((r.addr, r.we, tk, ready));
         let base = us(r.addr - RAM_BASE);
         if r.we {
             for lane in 0..8 {
@@ -1175,7 +1297,7 @@ impl<'d> Bench<'d> {
             ce_every: 1,
             pix_n: 0,
             ce_was: false,
-            mem: Memory::new(pace, seed),
+            mem: Memory::sized(pace, seed, cfg.ram),
             access: None,
             done: None,
             video: Video::default(),
@@ -1697,7 +1819,7 @@ impl Driver {
     }
 
     fn compare(&self, b: &Bench<'_>) -> Result<(), String> {
-        let bad: Vec<usize> = (0..RAM_SIZE)
+        let bad: Vec<usize> = (0..b.mem.ram.len())
             .filter(|&a| b.mem.ram[a] != self.expect[a])
             .filter(|&a| !self.skip.iter().any(|&(lo, hi)| (lo..hi).contains(&a)))
             .collect();
@@ -2691,6 +2813,8 @@ fn panel(lines: u32) -> Config {
         dec: 0,
         tw: 2,
         th: 2,
+        stub: None,
+        ram: RAM_SIZE,
     }
 }
 
@@ -2762,6 +2886,7 @@ fn margin_with(
             pics: Default::default(),
             taken: Vec::new(),
             nets: None,
+            fb: FB_REGION,
         });
         drv.defer = true;
         for (dec, off) in [reg::FB_JPEG, reg::FB_MPEG2].into_iter().enumerate() {
@@ -3257,6 +3382,8 @@ const VIDEO: Config = Config {
     dec: 0b011,
     tw: 2,
     th: 2,
+    stub: None,
+    ram: RAM_SIZE,
 };
 
 /// `frame_addr`'s layout, written again from
@@ -3482,11 +3609,13 @@ struct VidProbe {
     /// Every picture taken, in order.
     taken: Vec<Pic>,
     nets: Option<[NetHandle; 9]>,
+    /// Each decoder's frame region, offsets in RAM.
+    fb: [u64; 3],
 }
 
 impl VidProbe {
     fn region(&self, dec: usize) -> (u64, u64) {
-        let lo = RAM_BASE + FB_REGION[dec];
+        let lo = RAM_BASE + self.fb[dec];
         (lo, lo + u64::from(NSLOTS[dec]) * self.layout.slot_bytes())
     }
 }
@@ -3535,7 +3664,7 @@ impl Bench<'_> {
             let pic = Pic::snapshot(
                 &self.mem.ram,
                 v.layout,
-                RAM_BASE + FB_REGION[us(u64::from(dec))],
+                RAM_BASE + v.fb[us(u64::from(dec))],
                 dec,
                 g(1),
                 (g(2), g(3), g(4), g(5)),
@@ -3565,6 +3694,7 @@ fn video_bench(
         pics: Default::default(),
         taken: Vec::new(),
         nets: None,
+        fb: FB_REGION,
     });
     let d = surface(&mut b, 0x1002, 2 * 130 + 6, 130, 90);
     let fb = surface(&mut b, FB_A, 2 * cfg.h[0], cfg.h[0], cfg.v[0]);
@@ -4477,16 +4607,16 @@ const VFAULTS: &[(&str, Fault, VCheck)] = &[
     (
         "4:2:x chroma always from the first half of its doubleword",
         Fault {
-            from: "(m_fmt == 2'd3) ? yc_i : {yl_x[3], yc_i[2:1]};",
-            to: "(m_fmt == 2'd3) ? yc_i : {1'b0, yc_i[2:1]};",
+            from: "(m_fmt == 2'd3) ? c_i : {c_kx[0], c_i[2:1]};",
+            to: "(m_fmt == 2'd3) ? c_i : {1'b0, c_i[2:1]};",
         },
         VCheck::Jpeg,
     ),
     (
         "the 4:2:0 chroma row not halved",
         Fault {
-            from: "fa_y     <= (m_fmt == 2'd1) ? {1'b0, yl_y[10:1]} : yl_y;",
-            to: "fa_y     <= yl_y;",
+            from: "(f_nxt != 2'd0 && m_fmt == 2'd1) ? {1'b0, yl_y[10:1]} : yl_y;",
+            to: "yl_y;",
         },
         VCheck::Jpeg,
     ),
@@ -4566,4 +4696,323 @@ fn the_video_bench_catches_deliberate_faults() {
         }
     }
     assert!(missed.is_empty(), "faults no check noticed: {missed:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Full size: clocks a frame
+// ---------------------------------------------------------------------------
+
+/// The panel's whole raster, 720 x 1280 in 800 x 1300 at 62.4 MHz beside
+/// a 100 MHz `clk`, the defaults otherwise, and `STUB_JPEG` offering a
+/// 720 x 1280 4:2:0 picture in a 720 x 1280 frame layout (23 x 40
+/// tiles): what full-size video asks of the engine, without decoding a
+/// full-size picture in simulation.
+fn full_cfg() -> Config {
+    Config {
+        dw: 64,
+        h: [720, 24, 16, 40],
+        v: [1280, 8, 4, 8],
+        lines: 4,
+        lb_pix: 2048,
+        border: 0,
+        dec: 1,
+        tw: 23,
+        th: 40,
+        stub: Some(StubPic {
+            w: 720,
+            h: 1280,
+            fmt: 1,
+        }),
+        ram: 16 << 20,
+    }
+}
+
+/// Where things live in the full-size runs (offsets in RAM): the
+/// stand-in decoder's slots, the framebuffer shown and the one drawn.
+const FULL_SLOTS: u64 = 0x20_0000;
+const FULL_A: u64 = 0x80_0000;
+const FULL_B: u64 = 0xA0_0000;
+
+/// What one full-size command cost.
+#[derive(Debug)]
+struct OpReport {
+    name: &'static str,
+    /// From the tail's write to the FENCE after it.
+    clocks: u64,
+    engine: u64,
+    scan: u64,
+    /// The display's lines due while it ran, late, and the least slack.
+    due: usize,
+    late: u64,
+    min_slack: i64,
+}
+
+/// The full-size commands, each alone with the display showing another
+/// framebuffer and the memory shaped like the SDRAM (`mt`: its clock,
+/// `TICKS` for 100 MHz, 3 for 166.7 MHz; another master at a tenth),
+/// each timed in clocks and every byte compared after it.
+fn full_size(design: &Design, mt: u64) -> Result<Vec<OpReport>, String> {
+    let cfg = full_cfg();
+    let mut b = Bench::with_periods(design, cfg, Pace::Sdram { other: 10 }, 91, PANEL_PERIODS);
+    b.mem.mt = mt;
+    b.margin = Some(Margin {
+        armed: true,
+        ..Margin::default()
+    });
+    let layout = Layout::of(&cfg);
+    b.vid = Some(VidProbe {
+        layout,
+        pics: Default::default(),
+        taken: Vec::new(),
+        nets: None,
+        fb: [FULL_SLOTS, 0, 0],
+    });
+    let a = surface(&mut b, FULL_A, 1440, 720, 1280);
+    let fb = surface(&mut b, FULL_B, 1440, 720, 1280);
+    let mut drv = Driver::new(&mut b)?;
+    drv.defer = true;
+    b.wr(reg::FB_JPEG, RAM_BASE + FULL_SLOTS)?;
+    let (lo, hi) = b.vid.as_ref().expect("a probe").region(0);
+    b.mem.allow(lo, hi - lo);
+    drv.skip.push((us(lo - RAM_BASE), us(hi - RAM_BASE)));
+    show(&mut b, a.base, 1440, None)?;
+    drv.push(&mut b, &[Cmd::Dst(fb), Cmd::Src(a), Cmd::DecWait(JPEG)])?;
+    drv.finish(&mut b, 4_000_000)?;
+    while b.g(b.p.a_en) == 0 {
+        b.idle(1000)?;
+    }
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        w: 720,
+        h: 1280,
+    };
+    let yuv = |src: Rect, bil: bool| Cmd::Yuv {
+        dec: JPEG,
+        slot: None,
+        dst: whole,
+        src,
+        bil,
+        mat: 1,
+    };
+    let ops: Vec<(&'static str, Cmd)> = vec![
+        ("FILL", Cmd::Fill(whole, 0x1234)),
+        (
+            "COPY",
+            Cmd::Copy {
+                dst: whole,
+                sx: 0,
+                sy: 0,
+                key: None,
+            },
+        ),
+        ("YUV_BLIT 1:1", yuv(whole, false)),
+        (
+            "YUV_BLIT 360x640 bilinear",
+            yuv(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 360,
+                    h: 640,
+                },
+                true,
+            ),
+        ),
+    ];
+    let mut out = Vec::new();
+    for (name, cmd) in ops {
+        let (c0, e0, s0) = (b.cyc, b.xfers[4], b.xfers[0]);
+        let (m0, l0) = {
+            let m = b.margin.as_ref().expect("the probe");
+            (m.slack.len(), m.late)
+        };
+        drv.push(&mut b, &[cmd])?;
+        drv.finish(&mut b, 40_000_000)?;
+        let m = b.margin.as_ref().expect("the probe");
+        let slack = &m.slack[m0..];
+        out.push(OpReport {
+            name,
+            clocks: b.cyc - c0,
+            engine: b.xfers[4] - e0,
+            scan: b.xfers[0] - s0,
+            due: slack.len(),
+            late: m.late - l0,
+            min_slack: slack.iter().copied().min().unwrap_or(0),
+        });
+    }
+    Ok(out)
+}
+
+/// Clocks a full-size frame for FILL, COPY and YUV_BLIT (1:1, and
+/// 360 x 640 scaled bilinearly to the panel) with the display running,
+/// at 100 MHz and at 166.7 MHz memory: the README's *Throughput* table.
+/// Each command's every byte is compared too. Minutes: ignored.
+#[test]
+#[ignore = "full-size frames for the README's throughput table; minutes"]
+fn full_size_frames_measured() {
+    let d = design(full_cfg(), None);
+    let runs = [TICKS, 3];
+    let reports = jobs::map(&runs, |&mt| full_size(&d, mt));
+    for (mt, r) in runs.iter().zip(reports) {
+        let r = r.unwrap_or_else(|e| panic!("{e}"));
+        let mhz = if *mt == TICKS { "100" } else { "166.7" };
+        for o in r {
+            eprintln!(
+                "memory {mhz} MHz: {}: {} clocks ({:.2} ms at 100 MHz, {:.1} a second); \
+                 engine {} doublewords, display {}; {} lines due, {} late, least slack {}",
+                o.name,
+                o.clocks,
+                o.clocks as f64 / 1e5,
+                1e8 / o.clocks as f64,
+                o.engine,
+                o.scan,
+                o.due,
+                o.late,
+                o.min_slack
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The YUV row loader's overlap
+// ---------------------------------------------------------------------------
+
+/// A build for the overlap's pin: `STUB_JPEG` offering a 640 x 4
+/// picture in format `fmt`, row buffers of 1024, a 640-wide layout.
+fn overlap_cfg(fmt: u32) -> Config {
+    Config {
+        lb_pix: 1024,
+        dec: 1,
+        tw: 20,
+        th: 1,
+        stub: Some(StubPic { w: 640, h: 4, fmt }),
+        ..SMALL
+    }
+}
+
+/// The engine's states that bound a YUV row load (`S_YS`, `S_YL`).
+const S_YS: u64 = 42;
+const S_YL: u64 = 43;
+
+/// YUV_BLITs at 1:1 of rows of 600 and 580 pixels (the second from
+/// x = 13, so its first and last chunks are partial), the memory
+/// answering at the arbiter's quickest: the clocks of each row load,
+/// with the luma doublewords it read. Every byte is compared after.
+fn overlap_rows(design: &Design, fmt: u32) -> Result<Vec<(u64, u64)>, String> {
+    let cfg = overlap_cfg(fmt);
+    let mut b = Bench::new(design, cfg, Pace::Random { min: 0, stall: 0 }, 77);
+    b.vid = Some(VidProbe {
+        layout: Layout::of(&cfg),
+        pics: Default::default(),
+        taken: Vec::new(),
+        nets: None,
+        fb: FB_REGION,
+    });
+    let d = surface(&mut b, 0x1_0000, 1280, 640, 8);
+    let mut drv = Driver::new(&mut b)?;
+    drv.defer = true;
+    b.wr(reg::FB_JPEG, RAM_BASE + FB_REGION[0])?;
+    let (lo, hi) = b.vid.as_ref().expect("a probe").region(0);
+    b.mem.allow(lo, hi - lo);
+    drv.skip.push((us(lo - RAM_BASE), us(hi - RAM_BASE)));
+    let blit = |x: i64, w: i64| Cmd::Yuv {
+        dec: JPEG,
+        slot: None,
+        dst: Rect {
+            x: 0,
+            y: 0,
+            w,
+            h: 4,
+        },
+        src: Rect { x, y: 0, w, h: 4 },
+        bil: false,
+        mat: 0,
+    };
+    drv.push(
+        &mut b,
+        &[Cmd::Dst(d), Cmd::DecWait(JPEG), blit(0, 600), blit(13, 580)],
+    )?;
+    let state = b.n("u_engine.state");
+    let mut rows = Vec::new();
+    let mut from = None;
+    let mut fence = 0;
+    // Watch the loads go by, then the FENCE and the comparison.
+    while rows.len() < 8 {
+        let st = b.g(state);
+        match (st, from) {
+            (S_YS, None) => from = Some(b.cyc),
+            (S_YS | S_YL, _) => {}
+            (_, Some(t)) => {
+                // The luma doublewords: 75 from x = 0; from x = 13,
+                // (5 + 580 + 7) / 8 = 74.
+                let n = if rows.len() < 4 { 75 } else { 74 };
+                rows.push((b.cyc - t, n));
+                from = None;
+            }
+            _ => {}
+        }
+        b.sys_cycle()?;
+        fence += 1;
+        if fence > 200_000 {
+            return Err("the blits never finished".into());
+        }
+    }
+    drv.finish(&mut b, 200_000)?;
+    Ok(rows)
+}
+
+/// The bound the README derives for a row load of `n` luma doublewords
+/// with the memory at the arbiter's quickest: a clock a pixel, `8 n`,
+/// plus two chunk fetches before the conversion runs steadily (each at
+/// most a clock to start and two a doubleword for twelve doublewords,
+/// at 4:4:4) and the conversion's pipeline: `8 n + 2 (1 + 24) + 8`.
+fn overlap_bound(n: u64) -> u64 {
+    8 * n + 58
+}
+
+/// YUV_BLIT's row loader overlaps its reads with its conversion: with
+/// quick memory a row load costs a clock a pixel and a constant, at
+/// 4:2:0 and at 4:4:4 (the most reads a chunk), and every byte is
+/// right. The same run with the loader planted serial — the next
+/// chunk's fetch waiting for the conversion to empty both buffers, which
+/// is what the loader did before — must break the bound.
+///
+/// Would catch: the fetch and the conversion serialised again, or a
+/// loader slower than a clock a pixel plus the constant. Would not
+/// catch: a loss of overlap only on slow memory, where reads bound the
+/// row anyway (`full_size_frames_measured` measures that).
+#[test]
+fn yuv_rows_overlap_fetch_with_conversion() {
+    let serial = Fault {
+        from: "if (!(w_s ? full1 : full0)) begin",
+        to: "if (!full0 && !full1) begin",
+    };
+    let runs = [(1, None), (3, None), (1, Some(serial))];
+    let results = jobs::map(&runs, |&(fmt, fault)| {
+        let d = design(overlap_cfg(fmt), fault);
+        overlap_rows(&d, fmt)
+    });
+    for (&(fmt, fault), r) in runs.iter().zip(results) {
+        let rows = r.unwrap_or_else(|e| panic!("format {fmt}: {e}"));
+        let worst = rows
+            .iter()
+            .map(|&(c, n)| (c, overlap_bound(n)))
+            .max_by_key(|&(c, b)| c * 1000 / b)
+            .expect("rows");
+        eprintln!(
+            "format {fmt}{}: row loads {:?} (clocks, luma doublewords); worst {} of a bound of {}",
+            if fault.is_some() { ", serial" } else { "" },
+            rows,
+            worst.0,
+            worst.1
+        );
+        let within = rows.iter().all(|&(c, n)| c <= overlap_bound(n));
+        if fault.is_some() {
+            assert!(!within, "the serial loader kept within the bound");
+        } else {
+            assert!(within, "a row load past the bound");
+        }
+    }
 }

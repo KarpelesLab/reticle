@@ -50,8 +50,8 @@
 // What it does not do
 //   One request at a time on its port, as the port is. A source row of
 //   a SCALE must fit a row buffer: at most LB_PIX - 3 pixels (LB_PIX - 7
-//   for YUV_BLIT), else the command fails. The YUV row loader does not
-//   overlap its reads with its conversion.
+//   for YUV_BLIT), else the command fails. A row load and the run that
+//   reads it do not overlap.
 module gpu2d_engine #(
     parameter AW     = 32,
     // Pixels a row buffer holds: a power of two, 64 to 4096.
@@ -198,10 +198,7 @@ module gpu2d_engine #(
                      S_T4B   = 6'd33, S_T5    = 6'd34, S_T6    = 6'd35,
                      S_TN    = 6'd36, S_W3    = 6'd37, S_W4    = 6'd38,
                      S_W5    = 6'd39, S_DS    = 6'd40, S_DW    = 6'd41,
-                     S_YS    = 6'd42, S_YA    = 6'd43, S_YB    = 6'd44,
-                     S_YRY   = 6'd45, S_YC0   = 6'd46, S_YRB   = 6'd47,
-                     S_YC1   = 6'd48, S_YRR   = 6'd49, S_YCV   = 6'd50,
-                     S_YDR   = 6'd51;
+                     S_YS    = 6'd42, S_YL    = 6'd43;
 
     reg  [5:0]  state;
     reg  [5:0]  ret;        // where LOAD and RUN return to
@@ -286,14 +283,30 @@ module gpu2d_engine #(
     reg  [2:0]    bo0, bo1;     // each row buffer's first pixel's place
 
     // ---- the YUV row loader ----
-    reg  [10:0]   yl_x, yl_y;   // the next luma doubleword's first pixel, the row
-    reg  [LBW:0]  yl_n;         // luma doublewords left in the row
-    reg           yl_first;
+    // Two halves that overlap (README.md, "How YUV_BLIT runs"): the fetch
+    // reads a chunk — the luma doublewords of the row in one tile line,
+    // at most four, and the chroma doublewords they need, Cb's run, Cr's
+    // run, then luma's — into one of two chunk buffers, while the
+    // conversion feeds the other's pixels into gpu2d_ycc a clock each.
+    reg  [10:0]   yl_x, yl_y;   // the next chunk's first pixel, the row
+    reg  [LBW:0]  yl_n;         // luma doublewords left to fetch
     reg  [LBW:0]  yk;           // the next row buffer word
-    reg  [2:0]    yc_i;         // the pixel of the doubleword being fed
-    reg  [63:0]   ydw, cbdw, crdw;
-    reg  [1:0]    fa_plane;
-    reg  [10:0]   fa_x, fa_y;
+    localparam [1:0] F_IDLE = 2'd0, F_SET = 2'd1, F_RUN = 2'd2;
+    reg  [1:0]    f_st;
+    reg  [1:0]    f_pl;         // the plane of the run being read
+    reg  [1:0]    f_k;          // its doubleword
+    reg           w_s, r_s;     // the chunk buffer filled, and converted
+    reg           full0, full1; // a chunk buffer holds a whole chunk
+    reg  [2:0]    ny0, ny1;     // its luma doublewords
+    reg           sx0, sx1;     // its first pixel's bit 3
+    reg  [1:0]    c_k;          // the conversion's luma doubleword
+    reg  [2:0]    c_i;          // and pixel
+    // The chunk buffers: {buffer, doubleword}.
+    reg  [63:0]   yb  [0:7];
+    reg  [63:0]   cbb [0:7];
+    reg  [63:0]   crb [0:7];
+    wire [1:0]    fa_plane;
+    wire [10:0]   fa_x, fa_y;
     wire [23:0]   fa_addr;
     wire [4:0]    fa_run;
     localparam ON = (YUV != 0);
@@ -319,10 +332,50 @@ module gpu2d_engine #(
     wire unused_run = &{1'b0, fa_run};
     wire [AW-1:3] fa_dw = m_fb + {{(AW-25){1'b0}}, fa_addr[23:2]};
 
+    // The chunk to fetch: its place in its tile line, its luma
+    // doublewords (to the tile line's end or the row's), and its chroma
+    // doublewords (as many at 4:4:4; at 4:2:x the ones covering half
+    // its columns, in one chroma tile line; none for grey).
+    wire [1:0]    f_p    = yl_x[4:3];
+    wire [2:0]    f_room = 3'd4 - {1'b0, f_p};
+    wire [2:0]    f_ny   = (yl_n < {{(LBW-2){1'b0}}, f_room}) ? yl_n[2:0] : f_room;
+    wire [2:0]    f_e    = {1'b0, f_p} + f_ny - 3'd1;
+    wire [2:0]    f_nc   = (m_fmt == 2'd0) ? 3'd0 : (m_fmt == 2'd3) ? f_ny
+                         : {2'b00, f_e[1]} - {2'b00, f_p[1]} + 3'd1;
+    wire [2:0]    f_cnt  = (f_pl == 2'd0) ? f_ny : f_nc;
+    wire          f_last = ({1'b0, f_k} + 3'd1 == f_cnt);
+    // The plane whose run starts next: Cb (or luma, for grey) at a
+    // chunk's start, then Cr, then luma; frame_addr gives its first
+    // doubleword.
+    wire [1:0]    f_nxt  = (f_st == F_SET) ? ((m_fmt != 2'd0) ? 2'd1 : 2'd0)
+                         : (f_pl == 2'd1) ? 2'd2 : 2'd0;
+    assign fa_plane = f_nxt;
+    assign fa_x = (f_nxt == 2'd0 || m_fmt == 2'd3) ? yl_x : {1'b0, yl_x[10:4], 3'b000};
+    assign fa_y = (f_nxt != 2'd0 && m_fmt == 2'd1) ? {1'b0, yl_y[10:1]} : yl_y;
+    wire          f_done = (f_st == F_RUN) && e_ready && f_last && (f_pl == 2'd0);
+
     // The pixel fed: its luma, and the chroma it takes (README.md, "The
     // colour conversion": 4:2:0 and 4:2:2 repeat each chroma sample over
     // two luma columns; grey takes 128).
-    wire [2:0]    yc_ci = (m_fmt == 2'd3) ? yc_i : {yl_x[3], yc_i[2:1]};
+    wire          c_go   = r_s ? full1 : full0;
+    wire [2:0]    c_ny   = r_s ? ny1 : ny0;
+    wire          c_sx   = r_s ? sx1 : sx0;
+    wire [2:0]    c_kx   = {2'b00, c_sx} + {1'b0, c_k};
+    wire [1:0]    c_ci   = (m_fmt == 2'd3) ? c_k : c_kx[2:1];
+    wire [2:0]    c_byte = (m_fmt == 2'd3) ? c_i : {c_kx[0], c_i[2:1]};
+    wire          c_done = c_go && (c_i == 3'd7) && ({1'b0, c_k} + 3'd1 == c_ny);
+    wire [63:0]   c_ydw  = yb[{r_s, c_k}];
+    wire [63:0]   c_cbdw = cbb[{r_s, c_ci}];
+    wire [63:0]   c_crdw = crb[{r_s, c_ci}];
+    always @(posedge clk) begin
+        if (f_st == F_RUN && e_ready) begin
+            case (f_pl)
+            2'd0:    yb[{w_s, f_k}]  <= e_rdata;
+            2'd1:    cbb[{w_s, f_k}] <= e_rdata;
+            default: crb[{w_s, f_k}] <= e_rdata;
+            endcase
+        end
+    end
     // Four converted pixels make a row buffer word in each bank.
     reg  [1:0]    gk;
     reg  [15:0]   gp0, gp1, gp2;
@@ -374,7 +427,7 @@ module gpu2d_engine #(
     // =================================================================
     wire in_fetch = (state == S_FETCH) && (cmd_head != cmd_tail);
     wire in_load  = (state == S_LOAD);
-    wire in_yreq  = (state == S_YRY) || (state == S_YRB) || (state == S_YRR);
+    wire in_yreq  = (state == S_YL) && (f_st == F_RUN);
     wire in_write = (state == S_RUN) && wb_v;
     assign e_req   = in_fetch || in_load || in_yreq || in_write;
     assign e_we    = (state == S_RUN);
@@ -717,15 +770,20 @@ module gpu2d_engine #(
             yl_x      <= 11'd0;
             yl_y      <= 11'd0;
             yl_n      <= {(LBW+1){1'b0}};
-            yl_first  <= 1'b0;
             yk        <= {(LBW+1){1'b0}};
-            yc_i      <= 3'd0;
-            ydw       <= 64'd0;
-            cbdw      <= 64'd0;
-            crdw      <= 64'd0;
-            fa_plane  <= 2'd0;
-            fa_x      <= 11'd0;
-            fa_y      <= 11'd0;
+            f_st      <= F_IDLE;
+            f_pl      <= 2'd0;
+            f_k       <= 2'd0;
+            w_s       <= 1'b0;
+            r_s       <= 1'b0;
+            full0     <= 1'b0;
+            full1     <= 1'b0;
+            ny0       <= 3'd0;
+            ny1       <= 3'd0;
+            sx0       <= 1'b0;
+            sx1       <= 1'b0;
+            c_k       <= 2'd0;
+            c_i       <= 3'd0;
             f_v       <= 1'b0;
             y_v1      <= 1'b0;
             y_v2      <= 1'b0;
@@ -780,6 +838,13 @@ module gpu2d_engine #(
             tv0       <= 1'b0;
             tv1       <= 1'b0;
             m_yuv     <= 1'b0;
+            f_st      <= F_IDLE;
+            w_s       <= 1'b0;
+            r_s       <= 1'b0;
+            full0     <= 1'b0;
+            full1     <= 1'b0;
+            c_k       <= 2'd0;
+            c_i       <= 3'd0;
             f_v       <= 1'b0;
             y_v1      <= 1'b0;
             y_v2      <= 1'b0;
@@ -801,13 +866,55 @@ module gpu2d_engine #(
             pic_hit   <= 1'b0;
 
             // ---- the YUV loader's conversion, whatever the state ----
-            f_v  <= (state == S_YCV);
+            f_v  <= c_go;
             y_v1 <= f_v;
             y_v2 <= y_v1;
             y_v3 <= y_v2;
-            f_y  <= ydw[{yc_i, 3'b000} +: 8];
-            f_cb <= (m_fmt == 2'd0) ? 8'd128 : cbdw[{yc_ci, 3'b000} +: 8];
-            f_cr <= (m_fmt == 2'd0) ? 8'd128 : crdw[{yc_ci, 3'b000} +: 8];
+            f_y  <= c_ydw[{c_i, 3'b000} +: 8];
+            f_cb <= (m_fmt == 2'd0) ? 8'd128 : c_cbdw[{c_byte, 3'b000} +: 8];
+            f_cr <= (m_fmt == 2'd0) ? 8'd128 : c_crdw[{c_byte, 3'b000} +: 8];
+            if (c_go) begin
+                c_i <= c_i + 1'b1;
+                if (c_i == 3'd7)
+                    c_k <= c_done ? 2'd0 : c_k + 1'b1;
+            end
+            if (c_done)
+                r_s <= !r_s;
+            // A chunk buffer fills at its chunk's last doubleword and
+            // empties at its last pixel: never the same one in a clock.
+            full0 <= (full0 && !(c_done && !r_s)) || (f_done && !w_s);
+            full1 <= (full1 && !(c_done && r_s))  || (f_done && w_s);
+
+            // ---- the YUV loader's fetch ----
+            case (f_st)
+            F_SET: begin
+                if (!(w_s ? full1 : full0)) begin
+                    ld_a <= fa_dw;
+                    f_pl <= f_nxt;
+                    f_k  <= 2'd0;
+                    f_st <= F_RUN;
+                end
+            end
+            F_RUN: begin
+                if (e_ready) begin
+                    ld_a <= ld_a + 1'b1;
+                    f_k  <= f_k + 1'b1;
+                    if (f_last && f_pl != 2'd0) begin
+                        ld_a <= fa_dw;
+                        f_pl <= f_nxt;
+                        f_k  <= 2'd0;
+                    end else if (f_last) begin
+                        if (w_s) begin ny1 <= f_ny; sx1 <= yl_x[3]; end
+                        else     begin ny0 <= f_ny; sx0 <= yl_x[3]; end
+                        w_s  <= !w_s;
+                        yl_x <= yl_x + {5'd0, f_ny, 3'b000};
+                        yl_n <= yl_n - {{(LBW-2){1'b0}}, f_ny};
+                        f_st <= (yl_n == {{(LBW-2){1'b0}}, f_ny}) ? F_IDLE : F_SET;
+                    end
+                end
+            end
+            default: ;
+            endcase
             if (y_v3) begin
                 gk <= gk + 1'b1;
                 case (gk)
@@ -1172,77 +1279,16 @@ module gpu2d_engine #(
             S_YS: begin
                 yl_x     <= {qx[10:3], 3'b000};
                 yl_n     <= yl_sum[LBW+2:3];
-                yl_first <= 1'b1;
                 yk       <= {(LBW+1){1'b0}};
                 gk       <= 2'd0;
                 if (ld_buf) bo1 <= qx[2:0];
                 else        bo0 <= qx[2:0];
-                state    <= S_YA;
+                f_st     <= F_SET;
+                state    <= S_YL;
             end
-            S_YA: begin
-                fa_plane <= 2'd0;
-                fa_x     <= yl_x;
-                fa_y     <= yl_y;
-                state    <= S_YB;
-            end
-            S_YB: begin
-                ld_a  <= fa_dw;
-                state <= S_YRY;
-            end
-            S_YRY: begin
-                if (e_ready) begin
-                    ydw  <= e_rdata;
-                    yc_i <= 3'd0;
-                    // The chroma doubleword, when this luma doubleword
-                    // starts a new one: every time at 4:4:4, every other
-                    // time at 4:2:x, never for grey.
-                    if (m_fmt != 2'd0 && (m_fmt == 2'd3 || !yl_x[3] || yl_first)) begin
-                        fa_plane <= 2'd1;
-                        fa_x     <= (m_fmt == 2'd3) ? yl_x : {1'b0, yl_x[10:1]};
-                        fa_y     <= (m_fmt == 2'd1) ? {1'b0, yl_y[10:1]} : yl_y;
-                        state    <= S_YC0;
-                    end else begin
-                        state    <= S_YCV;
-                    end
-                end
-            end
-            S_YC0: begin
-                ld_a  <= fa_dw;
-                state <= S_YRB;
-            end
-            S_YRB: begin
-                if (e_ready) begin
-                    cbdw     <= e_rdata;
-                    fa_plane <= 2'd2;
-                    state    <= S_YC1;
-                end
-            end
-            S_YC1: begin
-                ld_a  <= fa_dw;
-                state <= S_YRR;
-            end
-            S_YRR: begin
-                if (e_ready) begin
-                    crdw  <= e_rdata;
-                    state <= S_YCV;
-                end
-            end
-            S_YCV: begin
-                // A pixel a clock into the conversion.
-                yc_i <= yc_i + 1'b1;
-                if (yc_i == 3'd7) begin
-                    if (yl_n == {{LBW{1'b0}}, 1'b1}) begin
-                        state <= S_YDR;
-                    end else begin
-                        yl_x     <= yl_x + 11'd8;
-                        yl_n     <= yl_n - 1'b1;
-                        yl_first <= 1'b0;
-                        state    <= S_YA;
-                    end
-                end
-            end
-            S_YDR: begin
-                if (y_empty)
+            S_YL: begin
+                // Fetched, converted and written.
+                if (f_st == F_IDLE && !full0 && !full1 && y_empty)
                     state <= ret;
             end
             S_LOAD: begin
