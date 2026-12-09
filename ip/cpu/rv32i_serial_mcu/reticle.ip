@@ -1,0 +1,50 @@
+# rv32i_serial_mcu: a RISC-V microcontroller to drop into an existing
+# design. A core, one RAM holding program and data (loaded from MEM_FILE
+# by $readmemh), GPIO, a transmit-only UART, a timer with a compare
+# interrupt and a payload bus to the host design's own registers.
+# README.md has the memory map and the firmware flow.
+#
+# TODO(lead): the core is `rv32i` until `rv32i_serial` is in the
+# library. Switching is this `depends` line and the one instance marked
+# CORE in rtl/rv32i_serial_mcu.v.
+name rv32i_serial_mcu
+version 1.0.0
+license MIT
+description "Drop-in RV32I microcontroller: core, one firmware RAM, GPIO, UART TX, timer and a register bus to the host design"
+
+top rv32i_serial_mcu
+target ice40
+target ecp5
+target xc7
+
+source rtl/rv32i_serial_mcu.v
+
+param MEM_WORDS int 1024 16..65536
+param MEM_FILE string firmware.hex
+param GPIO_OUT_W int 8 1..32
+param GPIO_IN_W int 8 1..32
+param UART_EN int 1 0..1
+param CLK_DIV int 521 2..65535
+param TIMER_EN int 1 0..1
+param PBUS_AW int 8 1..28
+param CHUNK int 4 1..32
+param CSR int 1 0..1
+
+port clk in
+port rst_n in
+port gpio_out out GPIO_OUT_W
+port gpio_in in GPIO_IN_W
+port uart_tx out
+port irq_ext in
+port pbus_addr out PBUS_AW
+port pbus_stb out
+port pbus_we out
+port pbus_be out 4
+port pbus_wdata out 32
+port pbus_ready in
+port pbus_rdata in 32
+port dbg_pc out 32
+port dbg_retire out
+port dbg_trap out
+
+depends rv32i ^1.0.0
