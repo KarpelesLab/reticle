@@ -1,0 +1,36 @@
+# uart16550: a UART with the NS16550A's registers -- what a device tree's
+# `ns16550a` names and the 8250 drivers of Linux and OpenSBI drive -- on a
+# 64-bit request/ready slave port. README.md has the registers, the bus
+# and what was checked.
+name uart16550
+version 1.0.0
+license MIT
+description "16550A-compatible UART: RBR/THR, IER, IIR/FCR, LCR, MCR, LSR, MSR, SCR, divisor latch, 16-byte FIFOs, loopback and an interrupt, on a 64-bit request/ready port with a register stride of 1 or 4 bytes"
+
+top uart16550
+
+source rtl/uart16550.v
+
+param REG_SHIFT int 0 0..2
+param DIV_RESET int 1 0..65535
+
+port clk in
+port rst_n in
+port req in
+port we in
+port addr in 5
+port wdata in 64
+port be in 8
+port rdata out 64
+port ready out
+port sin in
+port sout out
+port cts_n in
+port dsr_n in
+port ri_n in
+port dcd_n in
+port rts_n out
+port dtr_n out
+port out1_n out
+port out2_n out
+port irq out
