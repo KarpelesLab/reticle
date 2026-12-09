@@ -58,6 +58,20 @@ fn design() -> &'static Design {
     })
 }
 
+/// The same block with the save-state ports built (`SS_ENABLE` on). In
+/// simulation the parameter costs nothing; the functional tests above
+/// elaborate it off, so both shapes are exercised.
+fn ss_design() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| {
+        n64_bench::elaborate_top(
+            &n64_bench::package("ip/bus/n64_pi"),
+            "n64_pi",
+            &[("SS_ENABLE", "1".to_owned())],
+        )
+    })
+}
+
 /// xorshift64, so a run repeats.
 struct Rng(u64);
 
@@ -129,6 +143,7 @@ struct Nets {
 }
 
 /// What the RDRAM model is in the middle of.
+#[derive(Clone, Copy)]
 enum Ram {
     Idle,
     /// A command seen; `cmd_ready` rises after this many cycles.
@@ -170,12 +185,16 @@ struct Pi<'d> {
 }
 
 impl<'d> Pi<'d> {
-    fn new(seed: u64) -> Pi<'d> {
+    fn new(seed: u64) -> Pi<'static> {
+        Pi::new_on(seed, design())
+    }
+
+    fn new_on(seed: u64, design: &'d Design) -> Pi<'d> {
         let options = CompileOptions {
             zero_init: true,
             ..CompileOptions::default()
         };
-        let sim = CompiledSim::new(design(), options).unwrap_or_else(|problems| {
+        let sim = CompiledSim::new(design, options).unwrap_or_else(|problems| {
             let why: Vec<String> = problems.iter().map(ToString::to_string).collect();
             panic!("n64_pi does not qualify:\n  {}", why.join("\n  "))
         });
@@ -261,6 +280,13 @@ impl<'d> Pi<'d> {
 
     fn ram_byte(&self, addr: u32) -> u8 {
         *self.ram.get(&addr).unwrap_or(&ram_initial(addr))
+    }
+
+    fn net_named(&self, name: &str) -> NetHandle {
+        let path = format!("{}.{name}", self.sim.top_name());
+        self.sim
+            .net(&path)
+            .unwrap_or_else(|| panic!("no net `{path}`"))
     }
 
     /// Puts this cycle's slave outputs and processor requests on the
@@ -509,6 +535,63 @@ impl<'d> Pi<'d> {
             self.errors.join("\n  ")
         );
     }
+
+    /// Every mutable field of the two slave models, so that a replay from
+    /// a restored PI sees exactly the stimulus the free-run did.
+    fn model(&self) -> PiModel {
+        PiModel {
+            rng: self.rng.0,
+            ram: self.ram.clone(),
+            ram_state: self.ram_state,
+            s_cmd_ready: self.s_cmd_ready,
+            s_wr_ready: self.s_wr_ready,
+            s_rd: self.s_rd,
+            s_cart: self.s_cart,
+            cart_wait: self.cart_wait,
+            cycle: self.cycle,
+            reg: self.reg,
+            io: self.io,
+            reg_result: self.reg_result,
+            io_result: self.io_result,
+            io_log: self.io_log.clone(),
+        }
+    }
+
+    fn set_model(&mut self, m: PiModel) {
+        self.rng.0 = m.rng;
+        self.ram = m.ram;
+        self.ram_state = m.ram_state;
+        self.s_cmd_ready = m.s_cmd_ready;
+        self.s_wr_ready = m.s_wr_ready;
+        self.s_rd = m.s_rd;
+        self.s_cart = m.s_cart;
+        self.cart_wait = m.cart_wait;
+        self.cycle = m.cycle;
+        self.reg = m.reg;
+        self.io = m.io;
+        self.reg_result = m.reg_result;
+        self.io_result = m.io_result;
+        self.io_log = m.io_log;
+    }
+}
+
+/// A snapshot of the slave models' Rust-side state, cloned at the save
+/// point and put back before the replay so both runs see one stimulus.
+struct PiModel {
+    rng: u64,
+    ram: BTreeMap<u32, u8>,
+    ram_state: Ram,
+    s_cmd_ready: bool,
+    s_wr_ready: bool,
+    s_rd: Option<(u16, bool)>,
+    s_cart: Option<(u16, bool)>,
+    cart_wait: Option<u64>,
+    cycle: u64,
+    reg: Option<(bool, u32, u32)>,
+    io: Option<(bool, u32, u32)>,
+    reg_result: Option<u32>,
+    io_result: Option<u32>,
+    io_log: VecDeque<u64>,
 }
 
 const DRAM_ADDR: u32 = 0x00;
@@ -1243,4 +1326,183 @@ fn the_registers_hold_what_the_wiki_says_they_hold() {
     }
     assert_eq!(pi.ram.len(), size, "it went on after being stopped");
     pi.check();
+}
+
+// ---------------------------------------------------------------------------
+// Save-state round-trip
+// ---------------------------------------------------------------------------
+
+/// The save ports of `n64_pi`, gathered for the round-trip test.
+struct SaveState {
+    o: NetHandle,
+    i: NetHandle,
+    we: NetHandle,
+    buf_addr: NetHandle,
+    buf_we: NetHandle,
+    buf_wd: NetHandle,
+    buf_rd: NetHandle,
+}
+
+/// What a save captured: the scalar vector and the 64-word DMA buffer,
+/// read combinationally with no clock, so the whole capture is one
+/// instant of the block's state.
+struct Snapshot {
+    scalar: Logic,
+    buffer: Vec<Logic>,
+}
+
+impl SaveState {
+    fn of(pi: &Pi) -> SaveState {
+        SaveState {
+            o: pi.net_named("ss_o"),
+            i: pi.net_named("ss_i"),
+            we: pi.net_named("ss_we"),
+            buf_addr: pi.net_named("ss_buf_addr"),
+            buf_we: pi.net_named("ss_buf_we"),
+            buf_wd: pi.net_named("ss_buf_wd"),
+            buf_rd: pi.net_named("ss_buf_rd"),
+        }
+    }
+
+    fn save(&self, pi: &mut Pi) -> Snapshot {
+        let buffer = (0..64)
+            .map(|a| {
+                pi.sim.set(self.buf_addr, Logic::from_u64(a, 6));
+                pi.sim.get(self.buf_rd)
+            })
+            .collect();
+        Snapshot {
+            scalar: pi.sim.get(self.o),
+            buffer,
+        }
+    }
+
+    /// Streams the buffer back, the save write port held across the pass;
+    /// `ss_we` is already high so the block stands frozen.
+    fn stream(&self, pi: &mut Pi, words: &[Logic]) {
+        pi.sim.set(self.buf_we, Logic::from_u64(1, 1));
+        for (a, word) in words.iter().enumerate() {
+            pi.sim.set(
+                self.buf_addr,
+                Logic::from_u64(u64::try_from(a).expect("small"), 6),
+            );
+            pi.sim.set(self.buf_wd, word.clone());
+            pi.sim.step();
+        }
+        pi.sim.set(self.buf_we, Logic::from_u64(0, 1));
+    }
+
+    /// Hold `ss_we` so the block freezes at `snapshot.scalar`, scribble
+    /// the buffer with a pattern the snapshot never held, stream it back,
+    /// then let go. The scribble makes a dropped buffer stream show as a
+    /// divergence rather than a buffer that happened to be right.
+    fn restore(&self, pi: &mut Pi, snapshot: &Snapshot) {
+        pi.sim.set(self.we, Logic::from_u64(1, 1));
+        pi.sim.set(self.i, snapshot.scalar.clone());
+        let junk = vec![Logic::from_u64(0xA5A5, 16); 64];
+        self.stream(pi, &junk);
+        self.stream(pi, &snapshot.buffer);
+        pi.sim.set(self.we, Logic::from_u64(0, 1));
+    }
+}
+
+/// A DMA caught in flight is saved off `ss_o` and the buffer's save port,
+/// the block free-run with both slave models answering for a run of
+/// clocks and its `ss_o` traced, then that state restored — the scalar
+/// vector loaded in a held `ss_we`, the buffer streamed through its save
+/// port — and the identical clocks replayed with the models put back to
+/// their save-point state. The two `ss_o` traces must match bit for bit.
+///
+/// Why it is sharp. The free-run is a running transfer, so every clock
+/// moves the FSM state, the addresses, the block accounting and the
+/// buffer; the state at the end of the run differs from the save point in
+/// many fields. The restore is held to `ss_o == snapshot` and the buffer
+/// read back and compared right after it, which catches any scalar left
+/// out of the restore branch (its post-run value would remain) or any
+/// buffer word not streamed (the scribble guarantees it differs); and the
+/// replay trace catches a field whose continuation would then diverge.
+/// The buffer rides an addressed save port, never a parallel restore, so
+/// the default build (SS_ENABLE 0) keeps inferring it as distributed RAM,
+/// read by eye in the RTL.
+///
+/// What it does not catch: RAM inference on a part, this being pure
+/// simulation; and a field the running transfer happens never to move,
+/// which both runs read the same (the known limit of a trace-equality
+/// save-state test).
+#[test]
+fn a_saved_state_restores_and_the_block_retraces_itself() {
+    const TRACE: usize = 80;
+    let mut pi = Pi::new_on(0xC0FF_EE01, ss_design());
+    let ss = SaveState::of(&pi);
+    pi.sim.set(ss.we, Logic::from_u64(0, 1));
+    pi.sim.set(ss.buf_we, Logic::from_u64(0, 1));
+    pi.drive();
+
+    // Start a long bus -> RDRAM transfer and run it into mid-flight: the
+    // FSM is cycling through planning, fetching the buffer from the bus,
+    // and bursting it back to RDRAM, with the buffer partly filled.
+    pi.write_reg(DRAM_ADDR, 0x0000_2000);
+    pi.write_reg(CART_ADDR, 0x1000_0000);
+    pi.write_reg(WR_LEN, 199);
+    let dma_run = pi.net_named("dma_run");
+    for _ in 0..60 {
+        pi.clock();
+    }
+    assert_eq!(
+        pi.get(dma_run),
+        1,
+        "the transfer ended before the save; lengthen it"
+    );
+
+    let saved_model = pi.model();
+    let snapshot = ss.save(&mut pi);
+
+    // Not vacuous: the save must have moved the block off reset.
+    let reset = Pi::new_on(0xC0FF_EE01, ss_design()).sim.get(ss.o);
+    assert_ne!(
+        snapshot.scalar, reset,
+        "the setup left the block at reset; the round-trip would be vacuous"
+    );
+
+    // Free-run the transfer, tracing `ss_o` after every edge.
+    let mut ground = Vec::new();
+    for _ in 0..TRACE {
+        pi.clock();
+        ground.push(pi.sim.get(ss.o));
+    }
+    assert_ne!(
+        pi.sim.get(ss.o),
+        snapshot.scalar,
+        "the transfer did not move the state; the trace would be vacuous"
+    );
+    pi.check();
+
+    // Restore the block and put the slave models back to the save point.
+    ss.restore(&mut pi, &snapshot);
+    pi.set_model(saved_model);
+    pi.drive();
+    assert_eq!(
+        pi.sim.get(ss.o),
+        snapshot.scalar,
+        "restore did not reproduce the saved scalar state"
+    );
+    let after = ss.save(&mut pi);
+    assert_eq!(
+        after.buffer, snapshot.buffer,
+        "restore did not reproduce the DMA buffer"
+    );
+    pi.drive();
+
+    // Replay the identical clocks.
+    let mut replay = Vec::new();
+    for _ in 0..TRACE {
+        pi.clock();
+        replay.push(pi.sim.get(ss.o));
+    }
+    assert_eq!(ground, replay, "the restored block did not retrace itself");
+    println!(
+        "saved {} scalar bits plus the 64-word buffer, traced {TRACE} clocks, restored and \
+         retraced them exactly",
+        snapshot.scalar.width()
+    );
 }

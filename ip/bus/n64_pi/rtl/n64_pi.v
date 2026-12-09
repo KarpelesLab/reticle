@@ -105,7 +105,8 @@ module n64_pi #(
     // done, chosen: n64-systemtest finds it there after a loop of 10
     // and gone after one of 110 (`cart_memory/write.rs`), which on
     // examples/n64 are some 100 and 700 clocks.
-    parameter IO_HOLD = 256
+    parameter IO_HOLD = 256,
+    parameter SS_ENABLE = 0             // 1: wire up the save-state ports
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -149,8 +150,40 @@ module n64_pi #(
     output wire [15:0] cart_wdata,
     input  wire        cart_ready,
     input  wire        cart_none,
-    input  wire [15:0] cart_rdata
+    input  wire [15:0] cart_rdata,
+
+    // Save-state. `ss_o` is every functional scalar flip-flop of the
+    // block — the FSM state, the software-visible registers (addresses,
+    // the write-length read-back, the interrupt and I/O-busy flags, the
+    // four domains' timing registers), the DMA engine's control and
+    // block accounting, and the direct-access latches — concatenated in
+    // the fixed order documented at the `SS_*` block below, which the
+    // restore branch repeats verbatim. To restore, drive `ss_i` with a
+    // value read from `ss_o` and hold `ss_we` high: while it is high the
+    // block is frozen at `ss_i` (its ordinary updates and its own write
+    // of the buffer are suppressed) so the buffer's addressed save port
+    // can be streamed back under it; the last `ss_we` edge leaves every
+    // scalar at `ss_i`. Everything is parameter-gated: with `SS_ENABLE`
+    // zero `ss_we` does nothing and the buffer save port is compile-time
+    // dead, so the distributed RAM keeps inferring and a consumer that
+    // leaves it off pays nothing.
+    output wire [356:0] ss_o,
+    input  wire [356:0] ss_i,
+    input  wire         ss_we,
+
+    // The 64-word DMA buffer rides an addressed save port that borrows
+    // its one write port; the read is behind a literal-parameter gate so
+    // it folds away at `SS_ENABLE` zero.
+    input  wire [5:0]   ss_buf_addr,
+    input  wire         ss_buf_we,
+    input  wire [15:0]  ss_buf_wd,
+    output wire [15:0]  ss_buf_rd
 );
+    // Save-state gate: set only when `SS_ENABLE` is nonzero and `ss_we`
+    // is high, it selects the scalar restore branch and holds the
+    // buffer's ordinary write enable clear.
+    wire ss_load = (SS_ENABLE != 0) & ss_we;
+
     localparam [3:0] S_IDLE   = 4'd0,
                      S_IOR0   = 4'd1,    // direct read, upper half
                      S_IOR1   = 4'd2,    // direct read, lower half
@@ -311,10 +344,35 @@ module n64_pi #(
                          (state == S_RDATA && rd_valid);
     wire [15:0] buf_d  = (state == S_WFETCH) ? cart_seen : rd_data[15:0];
 
+    // The save port borrows the one write port: a single muxed write,
+    // the save side behind the literal-parameter gate so it folds away
+    // at `SS_ENABLE` zero and the buffer keeps its one clocked write. The
+    // save read is behind the same gate, so the extra read port vanishes
+    // unused.
+    wire        buf_ss_wr = (SS_ENABLE != 0) & ss_buf_we;
+    wire        buf_we_mx = buf_ss_wr | (buf_we & ~ss_load);
+    wire [5:0]  buf_aw_mx = buf_ss_wr ? ss_buf_addr : idx[5:0];
+    wire [15:0] buf_wd_mx = buf_ss_wr ? ss_buf_wd   : buf_d;
     always @(posedge clk) begin
-        if (buf_we)
-            buffer[idx[5:0]] <= buf_d;
+        if (buf_we_mx)
+            buffer[buf_aw_mx] <= buf_wd_mx;
     end
+    assign ss_buf_rd = (SS_ENABLE != 0) ? buffer[ss_buf_addr] : 16'd0;
+
+    // ------------------------------------------------------------------
+    // Save-state output. The scalar concatenation, low field last; its
+    // order is repeated verbatim by the restore branch in the main block
+    // below, so the two cannot drift. The buffer is streamed through its
+    // own addressed port and is not here.
+    // ------------------------------------------------------------------
+    assign ss_o = {
+        state, dram, cart, irq_f, io_busy, wr_len_rb,
+        lat1, lat2, pwd1, pwd2, pgs1, pgs2, rls1, rls2,
+        dma_pend, dma_run, dma_dir, stop, rem, first, short, cut, mis, ext,
+        blk, hi, base, idx, last, cnt, open_lo,
+        io_ack, io_latch, io_wdone, io_hold, io_word, io_a, io_o,
+        ack, rdata
+    };
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -352,6 +410,15 @@ module n64_pi #(
             io_o      <= 1'b0;
             ack       <= 1'b0;
             rdata     <= 32'd0;
+        end else if (ss_load) begin
+            // A restore loads every scalar flop from `ss_i`, in the
+            // `ss_o` order; the buffer is streamed through its own port.
+            {state, dram, cart, irq_f, io_busy, wr_len_rb,
+             lat1, lat2, pwd1, pwd2, pgs1, pgs2, rls1, rls2,
+             dma_pend, dma_run, dma_dir, stop, rem, first, short, cut, mis, ext,
+             blk, hi, base, idx, last, cnt, open_lo,
+             io_ack, io_latch, io_wdone, io_hold, io_word, io_a, io_o,
+             ack, rdata} <= ss_i;
         end else begin
             ack    <= go;
             io_ack <= 1'b0;
