@@ -44,13 +44,13 @@ const DEVICES: [(&str, &str, &str); 4] = [
 ];
 
 /// Lookup tables at CHUNK = 4: (device, CSR, at most). Measured on
-/// 2026-12-10: 356 and 578 `LUT4` on the ECP5, 374 and 577 `SB_LUT4` on
+/// 2026-12-10: 351 and 553 `LUT4` on the ECP5, 361 and 563 `SB_LUT4` on
 /// the UP5K.
 const BOUNDS: [(&str, u32, usize); 4] = [
-    ("ecp5-12f-CABGA256", 0, 375),
-    ("ecp5-12f-CABGA256", 1, 600),
-    ("ice40-up5k-sg48", 0, 395),
-    ("ice40-up5k-sg48", 1, 600),
+    ("ecp5-12f-CABGA256", 0, 365),
+    ("ecp5-12f-CABGA256", 1, 575),
+    ("ice40-up5k-sg48", 0, 375),
+    ("ice40-up5k-sg48", 1, 585),
 ];
 
 /// The block each family keeps the register store in.
