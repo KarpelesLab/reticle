@@ -1,0 +1,279 @@
+// mpeg2_mc — frame motion compensation for one macroblock: a reference
+// picture read through an `sdram_burst` client port, half-sample
+// interpolated, into a prediction buffer that a second call can average
+// into.
+//
+// What it does
+//   H.262 7.6.4 for frame-based prediction in a frame picture (Table
+//   7-14's "Frame" rows), 4:2:0. Given the macroblock's place, the
+//   luminance vector (`mvx`, `mvy`, half samples) and the slot of the
+//   reference, it predicts the 16x16 luminance block and the two 8x8
+//   chrominance blocks:
+//     luminance  int_vec = vector DIV 2 (an arithmetic shift),
+//                half_flag = vector's lowest bit;
+//     chrominance  vector / 2 (7.6.3.7: truncated toward zero), then the
+//                same split;
+//   and each sample is the reference sample, or the "//" average of two
+//   or four (7.6.4: half-integers rounded up, which is +1 >> 1 and
+//   +2 >> 2 for these non-negative sums). With `avg` the result is
+//   averaged with what the buffer holds, (a + b) // 2, which is 7.6.7.1's
+//   combination of a forward and a backward prediction.
+//
+// How
+//   A plane's prediction needs N + half_flag[1] rows (N = 16 or 8) of
+//   N + half_flag[0] samples. Each row is the words from x0/2 to
+//   (x0 + N - 1 + half_flag[0])/2, at most 9, fetched as one burst or
+//   two where they cross a tile (`frame_addr`'s `run`). An issuer sends
+//   every burst of all three planes back to back; a receiver, walking
+//   the same rows, collects each row's words and in the cycle its last
+//   word arrives forms the row (with the row before, for a vertical
+//   half sample) and writes it into the buffer. Read data is not
+//   flow-controlled, and needs none: nothing here ever waits on it.
+//
+//   The buffer is read by the reconstruction a half row (eight samples)
+//   at a time: `p_plane`, `p_row` and, for luminance, `p_half` (the
+//   right eight). Combinational.
+//
+// What it does not do
+//   Field prediction, 16x8 and dual prime, which `mpeg2_dec` refuses
+//   before it gets here; any check that the vector stays inside the
+//   reference, which H.262 7.6.3.8 makes the bitstream's obligation.
+module mpeg2_mc #(
+    parameter TW = 40,
+    parameter TH = 23
+) (
+    input  wire        clk,
+    input  wire        rst_n,
+    input  wire        start,
+    input  wire        avg,
+    input  wire [3:0]  slot,
+    input  wire [6:0]  mbx,
+    input  wire [6:0]  mby,
+    input  wire [13:0] mvx,       // signed, half samples
+    input  wire [13:0] mvy,
+    output wire        busy,
+    output wire        cmd_valid,
+    input  wire        cmd_ready,
+    output wire [23:0] cmd_addr,
+    output wire [3:0]  cmd_len,
+    input  wire        rd_valid,
+    input  wire [15:0] rd_data,
+    input  wire [1:0]  p_plane,
+    input  wire [3:0]  p_row,
+    input  wire        p_half,
+    output wire [63:0] p_data
+);
+    // ------------------------------------------------------------------
+    // The request, held for the whole macroblock
+    // ------------------------------------------------------------------
+    reg        q_avg;
+    reg [3:0]  q_slot;
+    reg [10:0] lx, ly;       // luminance top-left in the reference
+    reg        lhx, lhy;
+    reg [10:0] cx, cy;       // chrominance
+    reg        chx, chy;
+
+    wire signed [13:0] svx = mvx;
+    wire signed [13:0] svy = mvy;
+    // Chrominance: / 2 toward zero.
+    wire signed [13:0] cvx = (svx + {13'd0, svx[13]}) >>> 1;
+    wire signed [13:0] cvy = (svy + {13'd0, svy[13]}) >>> 1;
+    wire signed [13:0] lix = svx >>> 1;
+    wire signed [13:0] liy = svy >>> 1;
+    wire signed [13:0] cix = cvx >>> 1;
+    wire signed [13:0] ciy = cvy >>> 1;
+
+    // ------------------------------------------------------------------
+    // Per plane: where rows start, how many words, how many rows
+    // ------------------------------------------------------------------
+    function [10:0] px0;
+        input [1:0] p;
+        input [10:0] a, b;
+        px0 = (p == 2'd0) ? a : b;
+    endfunction
+
+    // The issuer.
+    reg        i_act;
+    reg [1:0]  i_p;
+    reg [4:0]  i_r;
+    reg [9:0]  i_w;          // next word to ask for
+    wire       i_lum  = (i_p == 2'd0);
+    wire [10:0] i_x0  = i_lum ? lx : cx;
+    wire [10:0] i_y0  = i_lum ? ly : cy;
+    wire       i_hx   = i_lum ? lhx : chx;
+    wire       i_hy   = i_lum ? lhy : chy;
+    wire [4:0] i_n    = i_lum ? 5'd16 : 5'd8;
+    wire [10:0] i_xl  = i_x0 + {6'd0, i_n} - 11'd1 + {10'd0, i_hx};
+    wire [9:0] i_w1   = i_xl[10:1];
+    wire [4:0] i_rows = i_n + {4'd0, i_hy};
+    wire [10:0] i_y   = i_y0 + {6'd0, i_r};
+
+    wire [23:0] fa_addr;
+    wire [4:0]  fa_run;
+    frame_addr #(.TW(TW), .TH(TH)) u_fa (
+        .frame({1'b0, q_slot}), .plane(i_p), .x({i_w, 1'b0}), .y(i_y),
+        .addr(fa_addr), .run(fa_run)
+    );
+    wire [9:0] i_left = i_w1 - i_w + 10'd1;
+    wire [4:0] i_len  = (i_left < {5'd0, fa_run}) ? i_left[4:0] : fa_run;
+
+    assign cmd_valid = i_act;
+    assign cmd_addr  = fa_addr;
+    assign cmd_len   = i_len[3:0] - 4'd1;
+
+    // The receiver.
+    reg        r_act;
+    reg [1:0]  r_p;
+    reg [4:0]  r_r;
+    reg [3:0]  r_k;          // words of this row so far
+    reg [127:0] r_asm;       // words 0..7 of the row; the ninth is the one arriving
+    wire       r_lum  = (r_p == 2'd0);
+    wire [10:0] r_x0  = r_lum ? lx : cx;
+    wire       r_hx   = r_lum ? lhx : chx;
+    wire       r_hy   = r_lum ? lhy : chy;
+    wire [4:0] r_n    = r_lum ? 5'd16 : 5'd8;
+    wire [10:0] r_xl  = r_x0 + {6'd0, r_n} - 11'd1 + {10'd0, r_hx};
+    wire [3:0] r_nw   = r_xl[10:1] - r_x0[10:1] + 10'd1;
+    wire [4:0] r_rows = r_n + {4'd0, r_hy};
+    wire       r_last = rd_valid & r_act & (r_k == r_nw - 4'd1);
+
+    assign busy = i_act | r_act;
+
+    // The completed row: the arriving word in place, then shifted so that
+    // sample 0 is x0 (dropping the even sample before an odd x0).
+    genvar j;
+    wire [143:0] row_w;
+    generate
+        for (j = 0; j < 9; j = j + 1) begin : word
+            if (j < 8) begin : held
+                assign row_w[16*j +: 16] = (r_k == j) ? rd_data : r_asm[16*j +: 16];
+            end else begin : last
+                assign row_w[16*j +: 16] = rd_data;
+            end
+        end
+    endgenerate
+    wire [135:0] s = r_x0[0] ? row_w[143:8] : row_w[135:0];   // 17 samples
+
+    reg  [135:0] prev;       // the row before, 17 samples
+    wire [127:0] outrow;     // 16 samples (8 for chrominance)
+    generate
+        for (j = 0; j < 16; j = j + 1) begin : lane
+            wire [9:0] a0 = {2'd0, s[8*j +: 8]};
+            wire [9:0] a1 = {2'd0, s[8*j+8 +: 8]};
+            wire [9:0] b0 = {2'd0, prev[8*j +: 8]};
+            wire [9:0] b1 = {2'd0, prev[8*j+8 +: 8]};
+            wire [9:0] t  = (!r_hx && !r_hy) ? a0 :
+                            ( r_hx && !r_hy) ? ((a0 + a1 + 10'd1) >> 1) :
+                            (!r_hx &&  r_hy) ? ((b0 + a0 + 10'd1) >> 1) :
+                                               ((b0 + b1 + a0 + a1 + 10'd2) >> 2);
+            assign outrow[8*j +: 8] = t[7:0];
+        end
+    endgenerate
+
+    // ------------------------------------------------------------------
+    // The prediction buffer
+    // ------------------------------------------------------------------
+    reg [127:0] pl  [0:15];
+    reg [63:0]  pcb [0:7];
+    reg [63:0]  pcr [0:7];
+
+    // The row being written, and with `avg` the average with what is there.
+    wire [3:0]   o_row  = r_hy ? (r_r[3:0] - 4'd1) : r_r[3:0];
+    wire         o_en   = r_last & (~r_hy | (r_r != 5'd0));
+    wire [127:0] o_old  = (r_p == 2'd0) ? pl[o_row] :
+                          (r_p == 2'd1) ? {64'd0, pcb[o_row[2:0]]} : {64'd0, pcr[o_row[2:0]]};
+    wire [127:0] o_new;
+    generate
+        for (j = 0; j < 16; j = j + 1) begin : avg_lane
+            wire [8:0] u = ({1'b0, o_old[8*j +: 8]} + {1'b0, outrow[8*j +: 8]} + 9'd1) >> 1;
+            assign o_new[8*j +: 8] = q_avg ? u[7:0] : outrow[8*j +: 8];
+        end
+    endgenerate
+    always @(posedge clk) begin
+        if (o_en) begin
+            if (r_p == 2'd0) pl[o_row] <= o_new;
+            else if (r_p == 2'd1) pcb[o_row[2:0]] <= o_new[63:0];
+            else pcr[o_row[2:0]] <= o_new[63:0];
+        end
+    end
+
+    wire [127:0] lrow = pl[p_row];
+    assign p_data = (p_plane == 2'd0) ? (p_half ? lrow[127:64] : lrow[63:0]) :
+                    (p_plane == 2'd1) ? pcb[p_row[2:0]] : pcr[p_row[2:0]];
+
+    // ------------------------------------------------------------------
+    // Control
+    // ------------------------------------------------------------------
+    wire [10:0] lw0 = {mbx, 4'd0} + lix[10:0];
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            q_avg <= 1'b0;
+            q_slot <= 4'd0;
+            lx <= 11'd0; ly <= 11'd0; lhx <= 1'b0; lhy <= 1'b0;
+            cx <= 11'd0; cy <= 11'd0; chx <= 1'b0; chy <= 1'b0;
+            i_act <= 1'b0; i_p <= 2'd0; i_r <= 5'd0; i_w <= 10'd0;
+            r_act <= 1'b0; r_p <= 2'd0; r_r <= 5'd0; r_k <= 4'd0;
+            r_asm <= 128'd0;
+            prev <= 136'd0;
+        end else begin
+            if (start & ~busy) begin
+                q_avg <= avg;
+                // (lw0 is the first word of the luminance rows.)
+                q_slot <= slot;
+                lx <= {mbx, 4'd0} + lix[10:0];
+                ly <= {mby, 4'd0} + liy[10:0];
+                lhx <= svx[0];
+                lhy <= svy[0];
+                cx <= {1'b0, mbx, 3'd0} + cix[10:0];
+                cy <= {1'b0, mby, 3'd0} + ciy[10:0];
+                chx <= cvx[0];
+                chy <= cvy[0];
+                i_act <= 1'b1;
+                i_p <= 2'd0;
+                i_r <= 5'd0;
+                i_w <= lw0[10:1];
+                r_act <= 1'b1;
+                r_p <= 2'd0;
+                r_r <= 5'd0;
+                r_k <= 4'd0;
+            end
+            // The issuer: a burst per command, rows in order, planes in order.
+            if (i_act & cmd_ready) begin
+                if (i_w + {5'd0, i_len} > i_w1) begin
+                    if (i_r == i_rows - 5'd1) begin
+                        i_r <= 5'd0;
+                        if (i_p == 2'd2) begin
+                            i_act <= 1'b0;
+                        end else begin
+                            i_p <= i_p + 2'd1;
+                            i_w <= cx[10:1];
+                        end
+                    end else begin
+                        i_r <= i_r + 5'd1;
+                        i_w <= i_x0[10:1];
+                    end
+                end else begin
+                    i_w <= i_w + {5'd0, i_len};
+                end
+            end
+            // The receiver.
+            if (rd_valid & r_act) begin
+                if (r_last) begin
+                    r_k <= 4'd0;
+                    prev <= s;
+                    if (r_r == r_rows - 5'd1) begin
+                        r_r <= 5'd0;
+                        if (r_p == 2'd2) r_act <= 1'b0;
+                        else r_p <= r_p + 2'd1;
+                    end else begin
+                        r_r <= r_r + 5'd1;
+                    end
+                end else begin
+                    r_asm <= row_w[127:0];
+                    r_k <= r_k + 4'd1;
+                end
+            end
+        end
+    end
+
+endmodule

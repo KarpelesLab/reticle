@@ -14,7 +14,7 @@
 set -eu
 cd "$(dirname "$0")"
 FF="ffmpeg -v error -y -nostdin"
-BX="-fflags +bitexact -flags:v +bitexact"
+BX="-fflags +bitexact -flags:v +bitexact -threads 1"
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 

@@ -1,0 +1,59 @@
+# mpeg2_dec -- an MPEG-2 video decoder: an H.262 elementary stream in as
+# bytes, each picture written into sdram_burst's tiled frame layout
+# through one client port and its references read through another, and
+# the pictures offered to a display in display order, with the same
+# memory and display ports as h264_dec and jpeg_dec.
+#
+# Main Profile frame pictures, 4:2:0: I, P and B pictures, intra and
+# non-intra inverse quantisation with mismatch control, frame and field
+# DCT, frame-based motion compensation at half-sample accuracy. Field
+# pictures, field and dual-prime prediction, MPEG-1, other chroma
+# formats and scalable extensions are refused with a sticky status bit.
+# README.md says what is checked.
+name mpeg2_dec
+version 0.1.0
+license MIT
+description "MPEG-2 video decoder: H.262 Main Profile frame pictures, I/P/B, 4:2:0, frame and field DCT, half-sample frame motion compensation, display order; pictures into the tiled SDRAM frame layout with h264_dec's display ports; field pictures and field prediction refused with a status bit"
+
+top mpeg2_dec
+target xc7
+
+depends dct8_common ^0.1.0
+depends sdram_burst ^1.0.0
+
+source rtl/mpeg2_vlc.v
+source rtl/mpeg2_mc.v
+source rtl/mpeg2_dec.v
+
+param TW int 40 1..64
+param TH int 23 1..64
+param NSLOT int 5 4..16
+
+port clk in
+port rst_n in
+port in_byte in 8
+port in_valid in
+port in_last in
+port in_ready out
+port cmd_valid out 2
+port cmd_ready in 2
+port cmd_we out 2
+port cmd_addr out 48
+port cmd_len out 8
+port wr_valid out 2
+port wr_ready in 2
+port wr_data out 32
+port wr_be out 4
+port rd_valid in 2
+port rd_data in 32
+port rd_last in 2
+port disp_valid out
+port disp_ready in
+port disp_frame out 4
+port disp_poc out 32
+port disp_w out 12
+port disp_h out 12
+port disp_fmt out 2
+port rel_valid in
+port rel_frame in 4
+port status out 8
