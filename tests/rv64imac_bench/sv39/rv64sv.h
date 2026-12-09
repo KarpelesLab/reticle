@@ -71,6 +71,18 @@
 // From U into S, staying; needs ECALL from U delegated.
 #define TO_S        li a7, 83; la s8, 99f; ecall; 99: li a7, 0
 
+// Loads a word, a half-word and a byte from a doubleword at known
+// offsets and checks each (checks 90, 91, 92): the narrow reads whose
+// byte lanes the bench requires on `dmem_be`.
+#define NARROW_READS                                                    \
+    la t0, 98f; j 97f;                                                  \
+    .balign 8;                                                          \
+  98: .dword 0x8877665544332211;                                        \
+  97:                                                                   \
+    lw t1, 4(t0); CHECKI(t1, 0xFFFFFFFF88776655, 90);                   \
+    lh t1, 2(t0); CHECKI(t1, 0x4433, 91);                               \
+    lbu t1, 7(t0); CHECKI(t1, 0x88, 92)
+
 // Writes a PTE: the physical page of `target` with `flags`, at index
 // `idx` of the table at `tbl`.
 #define PTE(tbl, idx, target, flags)                                    \

@@ -9,6 +9,11 @@
 //! | `irq.S` | `sie` / `sip` as views through `mideleg`; a delegated interrupt not taken in M; SIE in S; SSIP and STIP from software, SEIP from the `irq_s_external` line; a machine interrupt in S going to M with MIE clear; M-level before S-level; vectored `stvec`; WFI in S waking with SIE clear |
 //! | `sv39.S` | a three-level walk to a 4 KiB page; a 2 MiB and a 1 GiB superpage, data and code through them; misaligned superpages; an invalid PTE, a read-only page, A clear, D clear (load, store, AMO, LR), W without R, a level-0 pointer, a reserved bit: each the right cause with the virtual address in `xtval`; SFENCE.VMA after setting D and after moving a page; SUM for loads and stores, and S never executing a U page; MXR; fetch faults with `xepc` and `xtval`, including an instruction straddling into an unmapped page; non-canonical addresses on all three kinds of access; page faults delegated to S; U running code through a U mapping and faulting when it returns to an S page; MPRV with MPP = S and U; back to Bare |
 //!
+//! Each also loads a word, a half-word and a byte at known offsets
+//! (checks 90 to 92), so that the bench sees reads narrower than eight
+//! lanes: `dmem_be` must carry a read's own lanes, and a run without
+//! one narrow read fails.
+//!
 //! `programs_pass` runs each on the full build with no wait states and
 //! with up to three on both ports (the bench checks the bus contract each
 //! cycle), and on builds with one-entry TLBs and no branch prediction.
@@ -76,6 +81,11 @@ fn run(design: &reticle::ir::Design, image: &[u8], stalls: u64) -> Result<u64, S
     bench.check_contract = true;
     bench.load_bytes(image);
     bench.run_quiet(LIMIT)?;
+    // Every program loads words and doublewords: a core asking for all
+    // eight lanes on every read is a failure here.
+    if bench.narrow_reads == 0 {
+        return Err("no read asked for fewer than eight byte lanes".to_owned());
+    }
     bench.halted.ok_or_else(|| "no halt value".to_owned())
 }
 
@@ -242,6 +252,12 @@ const FAULTS: &[Fault] = &[
         file: "rv64imac.v",
         find: "| (pte[63:54] != 10'd0);",
         replace: ";",
+    },
+    Fault {
+        name: "a load asks for every byte lane",
+        file: "rv64imac.v",
+        find: "assign dmem_be    = wk_busy ? 8'hFF : m_be;",
+        replace: "assign dmem_be    = (~wk_busy & m_write) ? m_be : 8'hFF;",
     },
     Fault {
         name: "the walker reads level 1 with the level-0 index",

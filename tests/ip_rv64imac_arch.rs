@@ -19,6 +19,9 @@
 //! and a target header written for this bench
 //! (`tests/rv64imac_bench/arch/`), run on the core, and the memory
 //! between `begin_signature` and `end_signature` compared word for word.
+//! Each test runs twice, the second time with up to two random wait
+//! states on both ports and the bus contract checked every cycle, and
+//! the two signatures must be the same.
 //! The suite is fetched by `tools/riscv_arch_fetch.sh` into the per-user
 //! cache, or named by `RETICLE_RISCV_ARCH_TEST_OLD`; it is never
 //! committed. Without it, or without a toolchain, every test here skips
@@ -166,6 +169,25 @@ fn one(
         return Outcome::Fail(why);
     }
     let signature: Vec<u32> = (begin..end).step_by(4).map(|a| bench.word(a)).collect();
+    // Again with up to two wait states on both ports and the bus contract
+    // checked each cycle: the signature must not change.
+    let stalled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut slow = Bench::new(design, RAM_DWORDS, 2, 7);
+        slow.check_contract = true;
+        slow.load_bytes(&image.bytes);
+        slow.run_quiet(8_000_000).map(|()| {
+            (begin..end)
+                .step_by(4)
+                .map(|a| slow.word(a))
+                .collect::<Vec<u32>>()
+        })
+    }));
+    match stalled {
+        Ok(Ok(words)) if words == signature => {}
+        Ok(Ok(_)) => return Outcome::Fail("wait states change the signature".into()),
+        Ok(Err(why)) => return Outcome::Fail(format!("with wait states: {why}")),
+        Err(_) => return Outcome::Fail("with wait states, the bench stops it".into()),
+    }
     let expected: Vec<u32> =
         bench::read_file(&dir.join(format!("references/{stem}.reference_output")))
             .lines()

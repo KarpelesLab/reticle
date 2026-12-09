@@ -17,7 +17,10 @@
 //! | `0xF000_0010` | read / write: the interrupt lines, bit 0 software, 1 timer, 2 machine external, 3 supervisor external |
 //! | `0xF000_0018` | write: lines to raise once the hart is asleep in WFI |
 //!
-//! Anything else reads as zero and ignores writes. `mtime` is the number
+//! Anything else reads as zero and ignores writes. The bench requires
+//! `dmem_be` on every transfer, read or write, to be one naturally
+//! aligned access of one, two, four or eight bytes, and counts the reads
+//! that ask for fewer than eight. `mtime` is the number
 //! of clock edges since reset.
 //!
 //! Each port answers after a number of wait states drawn per request
@@ -211,6 +214,8 @@ pub struct Bench<'d> {
     pub records: u64,
     /// Check each cycle that no request depends on its own answer.
     pub check_contract: bool,
+    /// Data reads that asked for fewer than all eight lanes.
+    pub narrow_reads: u64,
     driven_lines: u64,
     i_held: Option<u64>,
     d_held: Option<[u64; 4]>,
@@ -256,6 +261,7 @@ impl<'d> Bench<'d> {
             retired: 0,
             records: 0,
             check_contract: false,
+            narrow_reads: 0,
             driven_lines: 0,
             i_held: None,
             d_held: None,
@@ -425,6 +431,19 @@ impl<'d> Bench<'d> {
 
         if d_ok {
             assert_eq!(d_addr & 7, 0, "dmem_addr is doubleword aligned");
+            // Reads carry their own lanes too: one byte, an aligned half,
+            // word or the whole doubleword.
+            let aligned = match d_be.count_ones() {
+                1 => true,
+                2 => d_be.trailing_zeros() % 2 == 0 && d_be >> d_be.trailing_zeros() == 3,
+                4 => d_be == 0x0F || d_be == 0xF0,
+                8 => d_be == 0xFF,
+                _ => false,
+            };
+            assert!(aligned, "dmem_be {d_be:#x} is not one aligned access");
+            if d_we == 0 && d_be != 0xFF {
+                self.narrow_reads += 1;
+            }
             if d_we != 0 {
                 self.write(d_addr, d_wdata, d_be);
             }

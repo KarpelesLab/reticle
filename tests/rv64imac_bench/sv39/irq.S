@@ -13,6 +13,7 @@ _start:
     csrw mtvec, t0
     la t0, s_handler
     csrw stvec, t0
+    NARROW_READS
     li t0, (1 << 2) | (1 << 8)
     csrw medeleg, t0
     li s9, -1

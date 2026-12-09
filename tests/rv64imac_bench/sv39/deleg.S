@@ -13,6 +13,7 @@ _start:
     csrw mtvec, t0
     la t0, s_handler
     csrw stvec, t0
+    NARROW_READS
     li s9, -1
 
     // 1: misa is RV64 with A, C, I, M, S, U.

@@ -31,7 +31,9 @@
 //
 //   The bus. Both ports keep `rv32i`'s request/ready handshake and their
 //   names, widened: addresses are 64 bits, doubleword aligned; both data
-//   buses are 64 bits; `dmem_be` has eight lanes. A translated address
+//   buses are 64 bits; `dmem_be` has eight lanes and is the access's own
+//   lanes on a read as on a write (a page-table read is all eight). Data
+//   comes back as the whole doubleword; the core picks its lanes. A translated address
 //   has bits 63:56 zero (Sv39 physical addresses are 56 bits); an
 //   untranslated one is the effective address, all 64 bits. A fetch may
 //   be for nothing and must have no side effects; so may a page-table
@@ -1205,7 +1207,9 @@ module rv64imac #(
     assign dmem_addr  = wk_busy ? {8'd0, wk_a, 3'b000} : {m_pa[63:3], 3'b000};
     assign dmem_req   = wk_busy | m_req;
     assign dmem_we    = m_req & m_write;
-    assign dmem_be    = (~wk_busy & m_write) ? m_be : 8'hFF;
+    // The access's own byte lanes on reads as well as writes: a device
+    // whose reads have side effects decodes them. A PTE read is all eight.
+    assign dmem_be    = wk_busy ? 8'hFF : m_be;
     assign dmem_wdata = wk_busy ? 64'd0 : m_wdata;
 
     wire [2:0]  m_off   = m_result[2:0];
@@ -1619,7 +1623,7 @@ module rv64imac #(
                         r_npc   <= m_target;
                         r_maddr <= m_result[63:3];
                         r_paddr <= m_pa[63:3];
-                        r_rmask <= (m_done & m_reads)  ? 8'hFF : 8'h00;
+                        r_rmask <= (m_done & m_reads)  ? m_be : 8'h00;
                         r_wmask <= (m_done & m_writes) ? dmem_be : 8'h00;
                         r_rdata <= m_rmw ? amo_raw : dmem_rdata;
                         r_wdata <= dmem_wdata;
