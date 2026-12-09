@@ -23,7 +23,9 @@
 //                  a fault bit becomes an instruction page fault.
 //     X  execute   forwarding, the ALU, the branch decision, the address,
 //                  and the data TLB looked up on it; M-extension
-//                  operations wait here (`rv64imac_muldiv`).
+//                  operations wait here (`rv64imac_muldiv`). A branch or
+//                  jump that went the wrong way is not redirected from
+//                  here but from M, a clock later (`x_misp`).
 //     M  memory    the commit point. The data address is translated with
 //                  what the TLB said in X (or what a walk filled), its
 //                  permissions checked, data memory is accessed, CSRs
@@ -231,16 +233,15 @@ module rv64imac #(
     // -----------------------------------------------------------------
     // Signals that cross stages, declared before their use.
     // -----------------------------------------------------------------
+    // A redirect comes from M (a trap, an xRET, a fence, or a control
+    // transfer that X found mispredicted, a clock after X found it) or
+    // from D (a prediction). X redirects nothing itself: see `x_misp`.
     wire        m_redirect;
     wire [62:0] m_target;
-    wire        x_redirect;
-    wire [62:0] x_target;
     wire        d_redirect;
     wire [62:0] d_target;
-    wire        redirect    = m_redirect | x_redirect | d_redirect;
-    wire [62:0] redirect_pc = m_redirect ? m_target
-                            : x_redirect ? x_target
-                            :              d_target;
+    wire        redirect    = m_redirect | d_redirect;
+    wire [62:0] redirect_pc = m_redirect ? m_target : d_target;
 
     wire        d_go;
     wire        x_go;
@@ -516,7 +517,7 @@ module rv64imac #(
     wire x_amo = has_a & x_amo_r;
 
     wire x_free = ~x_valid | x_go;
-    assign d_go = d_has & x_free & ~x_redirect & ~m_flush;
+    assign d_go = d_has & x_free & ~m_flush;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -655,6 +656,7 @@ module rv64imac #(
     reg        m_fencei;
     reg        m_amo_r;
     reg        m_md;       // an M-extension instruction, which waited in X
+    reg        m_misp;     // the fetch after it went the wrong way (`x_misp`)
 
     wire m_c   = has_c & m_c_r;
     wire m_amo = has_a & m_amo_r;
@@ -824,11 +826,18 @@ module rv64imac #(
 
     assign x_go = x_valid & x_ready & ~x_md_wait & m_free & ~m_flush;
 
-    assign x_redirect = x_go & ~x_exc
-                      & ((x_branch & (x_taken != x_pred)) | (x_jal & ~x_pred) | x_jalr);
-    assign x_target   = x_jalr              ? x_sum[63:1]
-                      : (x_branch & x_pred) ? x_pc_next
-                      :                       x_pc_imm;
+    // Whether the fetch went the wrong way after this instruction: a
+    // branch predicted wrongly, a jump not predicted, and every JALR.
+    // It is not acted on here but registered into M with the
+    // instruction, whose next pc `x_npc` is the right way, and M
+    // redirects the fetch there a clock later (`m_do_br`), discarding
+    // whatever D sent into X meanwhile. Acting on it here put the
+    // register file, forwarding, the 64-bit adder and the comparison in
+    // front of the redirect and everything that depends on whether D
+    // moves, which was the core's longest path; it costs one clock more
+    // on every mispredicted transfer and every JALR.
+    wire x_misp = ~x_exc
+                & ((x_branch & (x_taken != x_pred)) | (x_jal & ~x_pred) | x_jalr);
 
     generate
         if (BRANCH_PRED == 2) begin : g_bht
@@ -1295,8 +1304,9 @@ module rv64imac #(
     wire m_do_mret   = m_done & m_mret;
     wire m_do_sret   = m_done & m_sret;
     wire m_do_fence  = m_done & (m_fencei | m_serial);
+    wire m_do_br     = m_done & m_misp;
     assign tlb_flush  = m_done & m_serial;
-    assign m_redirect = m_trap | m_do_mret | m_do_sret | m_do_fence;
+    assign m_redirect = m_trap | m_do_mret | m_do_sret | m_do_fence | m_do_br;
     assign m_flush    = m_redirect;
     assign m_target   = m_trap    ? {trap_base, 1'b0}
                       : m_do_mret ? mepc_w[63:1]
@@ -1346,6 +1356,7 @@ module rv64imac #(
             m_fencei <= 1'b0;
             m_amo_r  <= 1'b0;
             m_md     <= 1'b0;
+            m_misp   <= 1'b0;
             sc_chk   <= 1'b0;
             sc_hit   <= 1'b0;
             dt_hit   <= 1'b0;
@@ -1440,6 +1451,7 @@ module rv64imac #(
                     m_fencei <= x_fencei;
                     m_amo_r  <= x_amo;
                     m_md     <= x_md;
+                    m_misp   <= x_misp;
                     dt_hit   <= xt_hit;
                     dt_ppn   <= xt_ppn;
                     dt_perm  <= xt_perm;

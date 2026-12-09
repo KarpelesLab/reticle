@@ -16,8 +16,9 @@ discipline and bus handshake.
 
 This page says what the core is, what was checked against what, what
 each check would and would not have caught, what was measured, and what
-is not done. **Nothing has booted on it.** No kernel, no SBI, no
-compiled C has run here; see "What is not done".
+is not done. **Nothing has booted on it** in this package's own tests:
+no kernel and no SBI run here (see "What is not done"). Compiled C does,
+since 2026-12-10 (layer 4).
 
 ## What it is
 
@@ -48,7 +49,7 @@ package.
 | `MUL_FAST` | 1 | 1: a 65 x 65 product as four registered 33 x 33 partial products summed a clock later, four clocks in execute (three before the timing work below). 0: shift and add, sixty-six |
 | `EXT_A` | 1 | LR, SC and the AMOs, `.W` and `.D` |
 | `EXT_C` | 1 | the compressed instructions |
-| `BRANCH_PRED` | 2 | as `rv32imac`: 0 none, 1 static, 2 a table of two-bit counters |
+| `BRANCH_PRED` | 2 | as `rv32imac`: 0 none, 1 static, 2 a table of two-bit counters. A misprediction, and every JALR, is redirected from M, a clock after X finds it ("Resources and timing") |
 | `BHT_BITS` | 6 | log2 of the number of counters |
 | `TLB_BITS` | 2 | log2 of the number of entries in each TLB: four each by default, one at 0 |
 | `RVFI` | 0 | 1 drives the `rvfi_*` ports |
@@ -436,7 +437,7 @@ from one valid translation to another without a fence is not in the
 corpus at all: this core would keep the stale one, the model has none to
 keep, and both are right.
 
-**Is it alive?** `planted_faults_are_caught` plants thirty-one one-line
+**Is it alive?** `planted_faults_are_caught` plants thirty-two one-line
 faults (twenty until 2026-12-10), one at a time, after requiring the unmodified core to pass the
 same procedure, and each makes some corpus program differ from the
 model:
@@ -463,6 +464,7 @@ model:
 | a straddling fetch fault names the first half | `full_tlb_1` |
 | a stale fetch walk's fault is kept | `full_tlb_1` |
 | a division waiting in X is interrupted | `full_mix_1` (the interrupt is taken a record early) |
+| the instruction behind a mispredicted transfer is kept (added with the later branch resolution, below) | `full_flow` |
 | SSI before SEI | `full_irq_1` — **and by no program before 2026-12-10** |
 | CSRRS / CSRRC on `mip` start from the line, not SEIP's own bit | `full_irq_1` — **and by no program before 2026-12-10** |
 | MSI before MEI | `full_irq_1` (before: `full_mix_2`) |
@@ -480,7 +482,7 @@ left it (regenerated for Svade): M-level before S-level, MPRV across
 MRET, MXR, and the stale fetch fault. That is what the added programs
 are for. The duplicate-entry fault was planted together with the
 programs that catch it and was not tried against the earlier corpus.
-The eleven added on 2026-12-10 were also run against the corpus as it
+The eleven added with the `irq` programs were also run against the corpus as it
 was before the `irq` programs (`RV64IMAC_CORPUS` names another
 directory of programs and traces): two were caught by nothing — the
 SSI/SEI order and N4's rule that CSRRS on `mip` starts from SEIP's own
@@ -505,6 +507,26 @@ third opinion); anything the generator does not emit; `cycle`, which
 the model does not count; hardware A/D update, which the core does not
 do; and the order of events no program can see, such as a walk's
 timing. It is still not Sail or Spike.
+
+### 4. Compiled C, against the host
+
+`tests/ip_rv64imac_c.rs`, added 2026-12-10. The four C programs of
+`tests/rv32imac_bench/c/` (read, not changed), compiled at -O2 for
+RV64IMAC and for RV64IM with the start-up file, linker script and
+console header the model's own C check uses
+(`tests/rv64imac_model/c/`), run on the core on the model's platform
+and print exactly what the same sources print compiled for the host,
+and halt with 0: 8 of 8, with no wait states and again with up to two
+on both ports. Measured with GCC 16.2.1 (`riscv64-unknown-elf-gcc`).
+The expected text comes from no one working on this core, the model or
+the suite. `clocks_per_program` (`#[ignore]`d) prints the clock counts
+the table under "Resources and timing" was made with.
+
+**What this would catch**: a wrong result of anything a compiler emits
+— the `*W` arithmetic, LD/SD, RV64C, calls, a stack — that reaches the
+printed checksums, and a core that hangs or traps on real code. **What
+it would not**: anything privileged (M mode, Bare, no interrupt), and a
+fault whose effect never reaches what is printed.
 
 ### What rests on what
 
@@ -545,15 +567,21 @@ reticle fpga ip/cpu/rv64imac/fpga/rv64imac_harness.v \
 ```
 
 The full build (every default, `MUL_FAST=1`, `TLB_BITS=2`), as the
-package is now, measured 2026-12-10:
+package is now, measured 2026-12-10 after branches were resolved a
+stage later (below):
 
 | Device | LUTs | Flip-flops | Block RAM | DSP | Carry | Wide muxes | Routed estimate |
 |---|---|---|---|---|---|---|---|
-| XC7A100T-FGG484, grade 2 | 9496 LUT6 in the written netlist; 10 076 tables placed, the difference being the 497 buffer and 84 constant tables the carry mapping adds | 3935 (3929 FDCE, 6 FDPE), 469 of them the harness | 2 RAMB36E1 | 16 DSP48E1 | 486 CARRY4 | 278 MUXF7, 52 MUXF8 | **13.74 ns** against the 10 ns asked |
+| XC7A100T-FGG484, grade 2 | 9206 LUT6 in the written netlist; 9786 tables placed, the difference being the 497 buffer and 84 constant tables the carry mapping adds | 3936 (3930 FDCE, 6 FDPE), 469 of them the harness | 2 RAMB36E1 | 16 DSP48E1 | 486 CARRY4 | 278 MUXF7, 52 MUXF8 | **11.93 ns** against the 10 ns asked |
+
+Before that change it was 9496 LUT6 (10 076 tables), 3935 flip-flops
+and 13.74 ns, the rest the same; that build was repeated on 2026-12-10
+and gave the same figures.
 
 The cell counts were read from the structural netlist the flow wrote
 (`rv64imac_harness.v` in the output directory); the table count, the
-estimate and the rest from its log. The bitstream's 675 688 bits all
+estimate and the rest from its log. The bitstream's 649 592 bits (675 688
+before) all
 decode back through the database, 0 unexplained, and the arcs they
 select are exactly the ones the router chose. **It was not loaded into a
 part.** `rv32imac`'s full build is 3841 LUT6, 1448 flip-flops and 4
@@ -571,7 +599,8 @@ bits unexplained and the arcs exactly the router's.
 | first measurement (2026-12-09, before `dmem_be` carried a load's own lanes; not repeated) | 17.32 ns | as the next row |
 | `b446af61`, before any timing change | 17.49 ns | out of `m_result` (the virtual address), through the **data TLB's comparators**, the physical address, SC's reservation comparison (`sc_ok`), the decision that M is done, and the redirect into the 63-bit adder that advances the fetch queue's head |
 | `2182b197` + `39237751`: the data TLB looked up in X and registered into M; SC's comparison registered (SC spends one more clock in M); the queue head's next addresses added early | 15.93 ns | the **single-clock 65 x 65 product**, through four cascaded DSP48E1 and a three-term sum. The pipeline's own latest path was 14.66 ns: register file, forwarding, the branch comparison, the redirect, and the queue head's adder, which synthesis had put back by sharing the two early adders behind a multiplexer |
-| `517a79dc`: the product as four 33 x 33 partial products, registered, summed a clock later (a multiply takes one clock more); the two adders written so they are not shared | **13.74 ns** | out of the register file's block RAM, through forwarding, the 64-bit adder / branch comparison in X, the redirect, and into the fetch queue's half-word shift. The multiplier's latest path is now 11.52 ns |
+| `517a79dc`: the product as four 33 x 33 partial products, registered, summed a clock later (a multiply takes one clock more); the two adders written so they are not shared | 13.74 ns | out of the register file's block RAM, through forwarding, the 64-bit adder / branch comparison in X, the redirect, and into the fetch queue's half-word shift. The multiplier's latest path is now 11.52 ns |
+| branches resolved a stage later: X registers whether the fetch went the wrong way (`x_misp`) into M with the instruction, and M redirects to its next pc a clock later, flushing what D sent into X meanwhile (`m_do_br`) | **11.93 ns** | out of the register file's block RAM, through forwarding, the 64-bit adder (the data address), the **data TLB's comparators** in X, and into the registered TLB answer (`dt_ppn`). The redirect is off the path |
 
 What the TLB move rests on is said where it is made (`rv64imac.v`, at
 `xt_hit`): nothing can change the data TLB between X's lookup and M's
@@ -582,20 +611,46 @@ directed programs and the architecture tests were run on each of these
 commits and agree; `a_long_random_run_agrees_with_the_model` was run on
 the last.
 
-**13.74 ns is not a clock rate to plan with either.** The latest path is
-now the same shape as `rv32imac`'s (11.24 ns): register file, forwarding,
-the adder, the redirect, everything that depends on whether decode
-moves — sixty-four bits wide instead of thirty-two. Breaking it means
-resolving branches a stage later, as `rv32imac`'s README says of its
-own. What the routed estimate is, and is not, is as that README says: a
-delay model fitted to Vivado's timer, not a measurement.
+**What the later branch costs, in clocks.** A mispredicted branch, a
+jump the predictor did not take and every JALR (every return) now cost
+one clock more: the instruction D sent into X behind it is thrown away
+in M instead of never being sent. Counted on the compiled C of layer 4,
+memories answering in the clock they are asked, clocks before and after
+the change (the instruction counts do not change):
+
+| Program | RV64IMAC, `BRANCH_PRED=2` | `BRANCH_PRED=1` | `BRANCH_PRED=0` |
+|---|---|---|---|
+| crc (37 796 instructions) | 44 801 → 45 351 (+1.2 %) | 44 785 → 45 321 (+1.2 %) | 48 336 → 53 204 (+10.1 %) |
+| sort (42 117) | 50 436 → 51 719 (+2.5 %) | 51 100 → 52 704 (+3.1 %) | 54 651 → 60 568 (+10.8 %) |
+| divide (75 542) | 158 213 → 159 620 (+0.9 %) | 165 153 → 173 414 (+5.0 %) | 171 120 → 186 348 (+8.9 %) |
+| kernels (40 650) | 54 014 → 55 270 (+2.3 %) | 58 772 → 62 378 (+6.1 %) | 64 027 → 72 254 (+12.8 %) |
+
+RV64IM (no C) moves the same way, +1.2 % to +2.6 % with the default
+predictor. The routed estimate fell by 13 % (13.74 to 11.93 ns, a clock
+15 % faster), so the default build takes 11 to 12 % less time per
+program, `BRANCH_PRED=1` 8 to 12 % less, and a build with no predictor,
+which pays the clock on every taken branch, 2 to 5 % less. It was kept. The comparison with the model (layer 3,
+all 32 planted faults, one of them for the new flush), the directed
+programs, the architecture tests, compiled C and
+`a_long_random_run_agrees_with_the_model` (300 programs, 2 660 514
+records, the `irq` kind among them) agree on it.
+
+**11.93 ns is not a clock rate to plan with either.** The latest path is
+now the data TLB's lookup in X, after the address adder; the next
+candidates are the same adder feeding the queue's redirect from D's
+prediction and M's decision that it is done. What the routed estimate
+is, and is not, is as `rv32imac`'s README says: a delay model fitted to
+Vivado's timer, not a measurement. *Before this change this paragraph
+said "13.74 ns ... Breaking it means resolving branches a stage later";
+that is what was done.*
 
 No ECP5 or iCE40 build was made.
 
 ## What is not done
 
-- **Nothing boots.** No OpenSBI, no kernel, no compiled C has run on it.
-  The bar this round was the architecture tests and the directed programs.
+- **Nothing boots** in this package's tests: no OpenSBI, no kernel. The
+  bar was the architecture tests, the directed programs, the model, and
+  since 2026-12-10 four compiled C programs (layer 4).
 - **No reference model for S mode and Sv39 beyond the second author's**
   (layer 3): nothing here has been compared with Sail or Spike.
 - **The A extension is unchecked against anything but itself**: release

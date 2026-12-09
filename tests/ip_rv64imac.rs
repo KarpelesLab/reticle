@@ -499,6 +499,12 @@ const FAULTS: &[Fault] = &[
         find: "& ~m_busy & ~m_md;",
         replace: "& ~m_busy;",
     },
+    Fault {
+        name: "the instruction behind a mispredicted transfer is kept",
+        file: CORE,
+        find: "assign m_flush    = m_redirect;",
+        replace: "assign m_flush    = m_redirect & ~m_do_br;",
+    },
     // Added 2026-12-10 with the `irq` programs (`Gen.i_prio`, `i_divov`).
     Fault {
         name: "SSI before SEI",
@@ -685,7 +691,9 @@ fn a_long_random_run_agrees_with_the_model() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(300);
     let configs = ["mac", "mac", "mac", "", "mc", "za", "m", "ac", "zc"];
-    let kinds = ["mix", "priv", "flow", "mem", "vm", "wide", "arith", "tlb"];
+    let kinds = [
+        "mix", "priv", "flow", "mem", "vm", "wide", "arith", "tlb", "irq",
+    ];
     // Each program's build is one of three per configuration: the
     // default, then what the model cannot see.
     let build_of = |config: &str, seed: u64| match seed % 3 {
