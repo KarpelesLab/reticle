@@ -622,6 +622,7 @@ rebased since, so the same sources have other hashes on `master`.
 | that and one more, 4 December, **reverted** | `h264_cavlc`'s trailing-ones signs from the latched token length | 11.02 ns, 774 over 9.0, 61 over 10 | 10.79 ns, 666 over 9.0, 55 over 10 | the token queue's valid into the bit reader's window; `h264_tokin`'s state into its mask; the harness's reset |
 | **`master` at `ab1ca62e`**, 6 December | temporal direct (`cee950e0`), CABAC B slices (`ec9451c6`), and the flow's DSP active-low reset fix (`85efd3d1`, `e89849b4`) | **11.46 ns**, 1 174 over 9.0, 243 over 10, **none over 12** | **11.49 ns**, 1 053 over 9.0, 192 over 10, 2 over 11, **none over 12** (run 8 December, `master` at `db0ccfb3`: the flow's own code differs from `ab1ca62e` only in the command line's output check and the single-pad IO tiles' serialisers) | the parser's macroblock kind (`kind_q`) and sub_mb_types (`sub4_q`) into the enables of its own registers (`err_code_q`, `resw_q`, `scl_code_q`, `scl_i_q`) |
 | **`68af2f1b`**, 9 December | `h264_parse`'s which-lists-a-partition-uses a register (`use_q`), not a decode of `kind_q` and `sub4_q` | **11.46 ns**, 1 860 over 9.0, 135 over 10, 5 over 11, **none over 12**; the parser's latest 11.05 | **11.10 ns**, 1 759 over 9.0, 213 over 10, 3 over 11, **none over 12** | seed 1: `h264_deblock`'s `s3_k` (99 sinks) into `pb`, one connection of 9.63 ns over 40 tiles; then the parser's partition and list (`lst_q`, `part_q`) into the enables of `tok_q` and `err_code_q`. Seed 2: those parser paths |
+| **`2e1f16ad`**, 9 December (this worktree's hash) | `h264_deblock`'s `s3_k` four kept copies, one for each row it writes back into | **10.99 ns**, 1 587 over 9.0, 378 over 10, **none over 11**; `h264_deblock`'s latest 10.48 | **11.62 ns**, 1 800 over 9.0, 438 over 10, 34 over 11, **none over 12**; `h264_deblock`'s latest 10.70 | both seeds: the parser's `st_q` (seed 1) or `lst_q` (seed 2) through five lookup tables and a wide multiplexer into `tok_q`'s enable, one connection of 72 or 79 tiles; `s3_k` is in no late path |
 
 **The decoder with B slices: 11.46 ns, which meets 12.00 ns (83.33
 MHz) by 0.54 ns on one seed** (*run*, 6 December 2026: the command
@@ -738,6 +739,57 @@ is `go` itself, which every state's writes hang on. More endpoints are
 over 9.0 than before at both seeds, and fewer over 10 at seed 1; what
 the placer made of the change below 10 ns was not separated from the
 seed.
+
+**With `s3_k` in four copies, `h264_deblock` is off the top at both
+seeds, and the decoder as a whole is no faster: 10.99 and 11.62 ns,
+where it was 11.46 and 11.10** (*run*, 9 December 2026, the command
+above at `--place-seed 1` and `2`, on a release binary of this
+worktree at `2e1f16ad`, the flow's code that of `b8bcd268`; one build
+at a time under `nice`, started at loads of 13 and 14 with other work
+running, 2 366 and 2 512 s, 6.81 and 6.82 GB at the most — `VmHWM`
+polled every 5 s). `s3_k`, the count of how far a line has turned
+since it was taken, was one 3-bit register read by the 99 lookup
+tables of the write-back decode; each row of Q, P and L now decodes
+from its own copy, `(* keep *)` so that synthesis does not merge them
+(`src/synth/keep.rs`: a kept register is "not merged into another
+register"; the flow's own fan-out copying, `src/fpga/xray/replicate.rs`,
+starts at 221 readers, so it never touched this one). The copies are in
+the routed netlist, twelve flip-flops for three. `reticle synth --lut 6`
+of `h264_deblock` alone: 6 357 lookup tables for 6 271 — the decode is
+now made four times — and 53 flip-flop cells for 50. 56 402 lookup
+tables before the `LUT6_2` pairing for 56 377. `tests/ip_h264_recon.rs`
+(12, among them `deblock_filters_pictures_as_8_7_says`) and
+`tests/ip_h264_dec.rs` (44) pass unchanged; the copies always hold the
+same value, so neither would notice a row wired to another row's copy.
+
+| | seed 1, before → after | seed 2, before → after |
+|---|---|---|
+| the decoder's latest | 11.46 → **10.99** ns | 11.10 → **11.62** ns |
+| `h264_deblock`'s latest | 11.46 (`s3_k` into `pb`) → 10.48 (into `qb`) | not recorded → 10.70 (into `s3_out`) |
+| endpoints over 9.0 / 10 / 11 / 12 | 1 860 / 135 / 5 / 0 → 1 587 / 378 / 0 / 0 | 1 759 / 213 / 3 / 0 → 1 800 / 438 / 34 / 0 |
+| endpoints over 10 starting in the parser | — → 344 of 378 | — → 353 of 438 |
+
+Both builds routed every signal, 92 356 of 92 356, and every one of the
+19 129 clock pins on the global clock network; **every set bit decoded
+back — 3 543 972 over 18 037 tiles at seed 1, 3 538 036 over 17 979 at
+seed 2 — with 0 unexplained, no tile without a segbits file and no
+frame with a wrong ECC, and the arcs exactly the router's** and the
+block RAM ties added. Round 2's placement was kept at both (20.60 and
+21.31 ns estimated).
+
+So the path this was for is gone: no `s3_k` connection is in a late
+path, and seed 1 meets 12.00 ns by 1.01 ns where it had 0.54. But the
+latest at both seeds is now the parser's, `tok_q`'s enable through the
+same chain of lookup tables as before (`$lut62349`, `$lut67823` and the
+wide multiplexer at both), whose one long connection crosses 72 tiles at
+seed 1 and 79 at seed 2; seed 2 is 0.52 ns later than before on a path
+this change does not touch. Two seeds a side do not separate that from
+the placer's spread (the region measurement in `examples/n64/README.md`
+needed four a side), so **what this is measured to do is take
+`h264_deblock` off the top, not make the decoder faster**; both seeds
+still meet 12.00 ns, the worse by 0.38. It was kept for that, at 86
+lookup tables; reverting it is the one commit. What would move the
+decoder now is the parser's `go` into `tok_q`'s enable, as above.
 
 The two builds of `8522d4ca` were made on 4 December 2026 with a binary
 of `origin/master` at `5e2e9972` (the branch rebased onto it, nothing of
