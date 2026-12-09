@@ -307,12 +307,23 @@ module h264_mvpred #(
     wire [MW-1:0] cur0_rd = dec0[cur_ra] ? cur0[cur_ra] : NONE;
     wire [MW-1:0] cur1_rd = dec1[cur_ra] ? cur1[cur_ra] : NONE;
 
-    reg [MW-1:0] left0  [0:3];
-    reg [MW-1:0] left1  [0:3];
-    reg [MW-1:0] above0 [0:5];      // [0] above-left, [1..4] above, [5] above-right
-    reg [MW-1:0] above1 [0:5];
+    // The neighbours, a distributed RAM a list: entries 0..5 the row
+    // above (0 above-left, 1..4 above, 5 above-right), 8..11 the left
+    // column. One write a cycle, as S_LOAD brings the row above in and
+    // S_COMMIT keeps the right column, and one read, the neighbour
+    // lookup's (or S_COMMIT's of entry 4). Until 10 December 2026 they
+    // were ten registers a list behind six- and four-way choices.
+    reg [MW-1:0] nbm0 [0:15];
+    reg [MW-1:0] nbm1 [0:15];
     reg [MW-1:0] prev_above3_0;     // the previous macroblock's above[4]
     reg [MW-1:0] prev_above3_1;
+    integer nbi;
+    initial begin
+        for (nbi = 0; nbi < 16; nbi = nbi + 1) begin
+            nbm0[nbi] = NONE;
+            nbm1[nbi] = NONE;
+        end
+    end
 
     // List 1's half only with B slices.
     localparam integer LBW = (EN_B != 0) ? 2 * MW : MW;
@@ -484,16 +495,21 @@ module h264_mvpred #(
     wire [1:0] q_by = q_yo[1:0] - 2'd1;
     wire       q_earlier = ({q_by[1], q_bx[1], q_by[0], q_bx[0]} < {gy[1], gx[1], gy[0], gx[0]});
     reg  [MW:0] nb_q;               // {available, motion}
+    wire [3:0]  nb_ra  = (state == S_COMMIT) ? 4'd4 :
+                         (q_yo == 3'd0) ? {1'b0, q_xo} : {2'b10, q_by};
+    wire [MW-1:0] nb_rd0 = nbm0[nb_ra];
+    wire [MW-1:0] nb_rd1 = nbm1[nb_ra];
+    wire [MW-1:0] nb_rd  = p_list ? nb_rd1 : nb_rd0;
     always @* begin
         if (q_yo == 3'd0) begin
             if (q_xo == 3'd0)
-                nb_q = {avail_d, !avail_d ? NONE : p_list ? above1[0] : above0[0]};
+                nb_q = {avail_d, !avail_d ? NONE : nb_rd};
             else if (q_xo == 3'd5)
-                nb_q = {avail_c, !avail_c ? NONE : p_list ? above1[5] : above0[5]};
+                nb_q = {avail_c, !avail_c ? NONE : nb_rd};
             else
-                nb_q = {avail_b, !avail_b ? NONE : p_list ? above1[q_xo] : above0[q_xo]};
+                nb_q = {avail_b, !avail_b ? NONE : nb_rd};
         end else if (q_xo == 3'd0) begin
-            nb_q = {avail_a, !avail_a ? NONE : p_list ? left1[q_by] : left0[q_by]};
+            nb_q = {avail_a, !avail_a ? NONE : nb_rd};
         end else if (q_xo == 3'd5 || !q_earlier) begin
             nb_q = {1'b0, NONE};
         end else begin
@@ -865,16 +881,10 @@ module h264_mvpred #(
             cz_wd       <= 4'd0;
             cz_acc      <= 3'd0;
             for (k = 0; k < 4; k = k + 1) begin
-                left0[k] <= NONE;
-                left1[k] <= NONE;
                 ref0[k]  <= 6'd0;
                 ref1[k]  <= 6'd0;
             end
             for (k = 0; k < 16; k = k + 1) ms_of[k] <= {MCB{1'b0}};
-            for (k = 0; k < 6; k = k + 1) begin
-                above0[k] <= NONE;
-                above1[k] <= NONE;
-            end
         end else begin
             lb_we  <= 1'b0;
             cz_we  <= 1'b0;
@@ -1019,15 +1029,9 @@ module h264_mvpred #(
                 ld_ix    <= ld_ix + 3'd1;
                 if (ld_ix <= 3'd4) lb_raddr <= mb_x[LB_AW-3:0] * 4 + ld_ix;
                 if (ld_ix == 3'd0) begin
-                    above0[0] <= prev_above3_0;
-                    above1[0] <= prev_above3_1;
                     cz_ra     <= {col_frame, mb_addr};
                     cmv_ra    <= {ms_of[col_frame], mb_addr};
                     col_hit   <= ms_ok[col_frame];
-                end
-                if (ld_ix >= 3'd2) begin
-                    above0[ld_ix - 3'd1] <= lb_q[MW-1:0];
-                    above1[ld_ix - 3'd1] <= lb_q[2*MW-1:MW];
                 end
                 if (ld_ix == 3'd6) state <= S_PASS;
             end
@@ -1167,9 +1171,6 @@ module h264_mvpred #(
                     lb_we    <= 1'b1;
                     lb_waddr <= mb_x[LB_AW-3:0] * 4 + cm_ix[1:0];
                     lb_wdata <= {cur1_rd, cur0_rd};
-                end else if (!cm_ix[3]) begin
-                    left0[cm_ix[1:0]] <= cur0_rd;
-                    left1[cm_ix[1:0]] <= cur1_rd;
                 end
                 case (cm_ix)
                     4'd0: begin                     // block 12: 8x8 2
@@ -1197,14 +1198,30 @@ module h264_mvpred #(
                         ms_of[frame_idx] <= ms_cur;
                         ms_ok[frame_idx] <= 1'b1;
                     end
-                    prev_above3_0 <= above0[4];
-                    prev_above3_1 <= above1[4];
+                    prev_above3_0 <= nb_rd0;   // entry 4: nb_ra in S_COMMIT
+                    prev_above3_1 <= nb_rd1;
                     state <= S_PASS;
                 end
             end
 
             default: state <= S_PASS;
             endcase
+        end
+    end
+
+    // The neighbours' one write port (`nbm0`, `nbm1`): S_LOAD's entries
+    // 0 (the previous macroblock's above[4]) and 1..5 (the line buffer's,
+    // each a cycle after its address), and S_COMMIT's left column.
+    wire          ld_go  = (state == S_LOAD) && !(ld_ix == 3'd0 && !map_valid);
+    wire          nb_wl  = ld_go && (ld_ix == 3'd0 || ld_ix >= 3'd2);
+    wire          nb_wc  = (state == S_COMMIT) && (cm_ix[3:2] == 2'b01);
+    wire [3:0]    nb_wa  = nb_wc ? {2'b10, cm_ix[1:0]} : (ld_ix == 3'd0) ? 4'd0 : {1'b0, ld_ix - 3'd1};
+    wire [MW-1:0] nb_wd0 = nb_wc ? cur0_rd : (ld_ix == 3'd0) ? prev_above3_0 : lb_q[MW-1:0];
+    wire [MW-1:0] nb_wd1 = nb_wc ? cur1_rd : (ld_ix == 3'd0) ? prev_above3_1 : lb_q[2*MW-1:MW];
+    always @(posedge clk) begin
+        if (nb_wl || nb_wc) begin
+            nbm0[nb_wa] <= nb_wd0;
+            if (EN_B != 0) nbm1[nb_wa] <= nb_wd1;
         end
     end
 endmodule
