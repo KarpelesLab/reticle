@@ -200,6 +200,7 @@ Usage:
     rv64imac_model.py corpus DIR                       write the committed corpus
     rv64imac_model.py gen    --seed N --kind KIND -o PROG.hex
     rv64imac_model.py selftest                         the Sv39 worked cases
+    rv64imac_model.py soak   --count N [--seed S]      that N fresh programs halt
 
 A configuration is the letters after "rv64i": m (multiply and divide),
 z (multiply only, Zmmul), a, c. S and U are always there.
@@ -1648,6 +1649,9 @@ def main(argv):
     p.add_argument("--size", type=int, default=300)
     p.add_argument("-o", "--output", required=True)
     sub.add_parser("selftest")
+    p = sub.add_parser("soak")
+    p.add_argument("--count", type=int, default=48)
+    p.add_argument("--seed", type=int, default=1000)
     args = parser.parse_args(argv)
 
     if args.cmd in ("run", "trace"):
@@ -1677,6 +1681,10 @@ def main(argv):
         else:
             sys.stdout.write(plat.console.decode("latin-1"))
             print("halt=%#x retired=%d" % (plat.halted, hart.retired))
+    elif args.cmd == "soak":
+        import rv64imac_gen
+        failed = rv64imac_gen.soak(args.seed, args.count)
+        sys.exit(1 if failed else 0)
     elif args.cmd == "selftest":
         failed = selftest()
         print("%d failed" % failed)
