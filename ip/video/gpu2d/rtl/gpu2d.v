@@ -246,7 +246,7 @@ module gpu2d #(
             if (w[9:6] == 4'd0) begin
                 case (w[5:0])
                 R_ID:      rd32 = 32'h4750_3244;
-                R_VERSION: rd32 = 32'h0000_0002;
+                R_VERSION: rd32 = 32'h0000_0003;
                 R_CTRL:    rd32 = {30'd0, rst_busy, run};
                 R_STATUS:  rd32 = {21'd0, e_err, 3'd0, sc_en, p_commit,
                                    e_waiting, e_halted, e_busy};

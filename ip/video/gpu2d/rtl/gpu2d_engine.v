@@ -170,6 +170,8 @@ module gpu2d_engine #(
     localparam [7:0] OP_FLIP   = 8'h06;
     localparam [7:0] OP_VSYNC  = 8'h07;
     localparam [7:0] OP_FENCE  = 8'h08;
+    localparam [7:0] OP_BLEND  = 8'h09;
+    localparam [7:0] OP_SRC2   = 8'h0A;
     localparam [7:0] OP_DSTART = 8'h10;
     localparam [7:0] OP_DWAIT  = 8'h11;
     localparam [7:0] OP_YUV    = 8'h12;
@@ -198,7 +200,8 @@ module gpu2d_engine #(
                      S_T4B   = 6'd33, S_T5    = 6'd34, S_T6    = 6'd35,
                      S_TN    = 6'd36, S_W3    = 6'd37, S_W4    = 6'd38,
                      S_W5    = 6'd39, S_DS    = 6'd40, S_DW    = 6'd41,
-                     S_YS    = 6'd42, S_YL    = 6'd43;
+                     S_YS    = 6'd42, S_YL    = 6'd43, S_OB0   = 6'd44,
+                     S_OB1   = 6'd45, S_OB2   = 6'd46;
 
     reg  [5:0]  state;
     reg  [5:0]  ret;        // where LOAD and RUN return to
@@ -213,6 +216,9 @@ module gpu2d_engine #(
     reg  [AW-1:0] d_base, s_base;
     reg  [15:0]   d_stride, s_stride;
     reg  [15:0]   d_w, d_h, s_w, s_h;
+    // BLEND's second source.
+    reg  [AW-1:0] b_base;
+    reg  [15:0]   b_stride, b_w, b_h;
 
     // ---- the drawing command in hand ----
     reg           m_fill;       // FILL (else COPY or SCALE)
@@ -220,6 +226,10 @@ module gpu2d_engine #(
     reg           m_bil;        // bilinear
     reg           m_key;        // key enabled
     reg  [15:0]   m_colour;     // FILL's colour, or the key
+    reg           m_blend;      // blend with the operand row (README.md, "Blending")
+    reg           m_two;        // BLEND: the operand is the second source
+    reg  [8:0]    m_alpha;      // the source's weight, 0 to 256
+    reg  signed [17:0] bx, by;  // BLEND: the second source's corner
     // A rectangle, signed: the destination's and the source's corner,
     // the width and height (COPY / FILL), as they are clipped.
     reg  signed [17:0] cx, cy, cw, ch, qx, qy;
@@ -254,6 +264,7 @@ module gpu2d_engine #(
     wire [AW-1:0] cx2   = {{(AW-17){1'b0}}, cx[15:0], 1'b0};
     wire [AW-1:0] qx2   = {{(AW-17){1'b0}}, qx[15:0], 1'b0};
     wire [AW-1:0] seg2  = {{(AW-17){1'b0}}, seg_s[15:0], 1'b0};
+    wire [AW-1:0] bx2   = {{(AW-17){1'b0}}, bx[15:0], 1'b0};
     wire [15:0]   cxi   = cx[15:0] + i0;
     wire [AW-1:0] cxi2  = {{(AW-17){1'b0}}, cxi, 1'b0};
 
@@ -281,6 +292,7 @@ module gpu2d_engine #(
     reg  [AW-1:3] ld_a;
     reg  [LBW:0]  ld_k, ld_words;
     reg  [2:0]    bo0, bo1;     // each row buffer's first pixel's place
+    reg           ld_ob;        // into the operand row instead
 
     // ---- the YUV row loader ----
     // Two halves that overlap (README.md, "How YUV_BLIT runs"): the fetch
@@ -398,6 +410,7 @@ module gpu2d_engine #(
     reg  [AW-1:0] g_dptr;       // the next one's byte address
     reg           r_p;          // the row buffer of the top row
     reg  [15:0]   r_swm1;       // the source's last column
+    reg  [LBA-1:0] g_ob;        // the next pixel's place in the operand row
 
     // ---- the pipeline ----
     reg           s1_v, s2_v, s3_v, s4_v;
@@ -411,6 +424,8 @@ module gpu2d_engine #(
     reg  [12:0]   s3_h0r, s3_h1r, s3_h0b, s3_h1b;
     reg  [13:0]   s3_h0g, s3_h1g;
     reg  [15:0]   s4_px;
+    reg  [1:0]    s1_ol;
+    reg  [15:0]   s2_op, s3_op, s4_op;  // the operand pixel
     // The packer, and the write it hands the port.
     reg  [63:0]   pk_d;
     reg  [7:0]    pk_be;
@@ -447,7 +462,7 @@ module gpu2d_engine #(
     wire [31:0] ld_e  = {e_rdata[47:32], e_rdata[15:0]};
     wire [31:0] ld_o  = {e_rdata[63:48], e_rdata[31:16]};
     // A row buffer is written by a load or by the YUV loader.
-    wire           rb_we = ld_we || yw_we;
+    wire           rb_we = (ld_we && !ld_ob) || yw_we;
     wire [LBW-1:0] rb_wa = m_yuv ? yk[LBW-1:0] : ld_k[LBW-1:0];
     wire [31:0]    rb_e  = m_yuv ? yw_e : ld_e;
     wire [31:0]    rb_o  = m_yuv ? yw_o : ld_o;
@@ -490,6 +505,15 @@ module gpu2d_engine #(
         .rd_clk (clk), .rd_en (adv), .rd_addr (g_o1[LBA-1:2]), .rd_data (q_o1)
     );
 
+    // The operand row: the destination's own pixels, or BLEND's second
+    // source, a doubleword a word, read a pixel a clock beside the row
+    // buffers.
+    wire [63:0] q_ob;
+    ram_sdp #(.WIDTH(64), .DEPTH(LB_PIX / 4)) u_ob (
+        .wr_clk (clk), .wr_en (ld_we && ld_ob), .wr_addr (ld_k[LBW-1:0]), .wr_data (e_rdata),
+        .rd_clk (clk), .rd_en (adv), .rd_addr (g_ob[LBA-1:2]), .rd_data (q_ob)
+    );
+
     // =================================================================
     // The pipeline's arithmetic
     // =================================================================
@@ -529,9 +553,18 @@ module gpu2d_engine #(
     wire [22:0] vg  = s3_h0g * wy0 + s3_h1g * wy1 + 23'd32768;
     wire [21:0] vb  = s3_h0b * wy0 + s3_h1b * wy1 + 22'd32768;
 
+    // Stage 4: the blend, each channel at its own width (README.md,
+    // "Blending"): (A * src + (256 - A) * operand + 128) >> 8.
+    wire [8:0]  ba  = m_alpha;
+    wire [8:0]  bb  = 9'd256 - m_alpha;
+    wire [13:0] blr = s4_px[15:11] * ba + s4_op[15:11] * bb + 14'd128;
+    wire [14:0] blg = s4_px[10:5]  * ba + s4_op[10:5]  * bb + 15'd128;
+    wire [13:0] blb = s4_px[4:0]   * ba + s4_op[4:0]   * bb + 14'd128;
+    wire [15:0] s4_out = m_blend ? {blr[12:8], blg[13:8], blb[12:8]} : s4_px;
+
     // The packer: stage 4's pixel into its lane.
     wire [63:0] pk_dn  = (pk_d & ~(64'hFFFF << {s4_ln, 4'b0}))
-                         | ({48'd0, s4_px} << {s4_ln, 4'b0});
+                         | ({48'd0, s4_out} << {s4_ln, 4'b0});
     wire [7:0]  pk_ben = pk_be | (s4_kh ? 8'd0 : (8'b11 << {s4_ln, 1'b0}));
 
     always @(posedge clk) begin
@@ -546,6 +579,9 @@ module gpu2d_engine #(
             s2_da   <= s1_da;
             s2_ln   <= s1_ln;
             s2_last <= s1_last;
+            s2_op   <= q_ob[{s1_ol, 4'b0000} +: 16];
+            s3_op   <= s2_op;
+            s4_op   <= s3_op;
             s3_h0r  <= h0r;
             s3_h0g  <= h0g;
             s3_h0b  <= h0b;
@@ -571,7 +607,9 @@ module gpu2d_engine #(
     wire [7:0]  op_f    = (fk == 2'd0) ? e_rdata[7:0] : op;
     wire [1:0]  op_len  = (op_f == OP_DST || op_f == OP_SRC || op_f == OP_FILL
                            || op_f == OP_DSTART) ? 2'd1
-                        : (op_f == OP_COPY || op_f == OP_SCALE || op_f == OP_YUV) ? 2'd2 : 2'd0;
+                        : (op_f == OP_COPY || op_f == OP_SCALE || op_f == OP_YUV
+                           || op_f == OP_BLEND) ? 2'd2
+                        : (op_f == OP_SRC2) ? 2'd1 : 2'd0;
 
     // The decoder a command names, whether it is built, and the slot:
     // the one given ([11] set) or the one taken last and not given back.
@@ -595,16 +633,24 @@ module gpu2d_engine #(
     wire signed [17:0] nqx = -qx;
     wire signed [17:0] ncy = -cy;
     wire signed [17:0] nqy = -qy;
-    wire signed [17:0] mx1 = (ncx > nqx) ? ncx : nqx;
-    wire signed [17:0] my1 = (ncy > nqy) ? ncy : nqy;
+    wire signed [17:0] nbx = -bx;
+    wire signed [17:0] nby = -by;
+    wire signed [17:0] mx0 = (ncx > nqx) ? ncx : nqx;
+    wire signed [17:0] my0 = (ncy > nqy) ? ncy : nqy;
+    wire signed [17:0] mx1 = (m_two && nbx > mx0) ? nbx : mx0;
+    wire signed [17:0] my1 = (m_two && nby > my0) ? nby : my0;
     wire signed [17:0] lw_d = {2'b00, d_w};
     wire signed [17:0] lh_d = {2'b00, d_h};
     wire signed [17:0] rw_d = lw_d - cx;
     wire signed [17:0] rw_s = lw_s - qx;
     wire signed [17:0] rh_d = lh_d - cy;
     wire signed [17:0] rh_s = lh_s - qy;
-    wire signed [17:0] mw1 = (rw_d < rw_s) ? rw_d : rw_s;
-    wire signed [17:0] mh1 = (rh_d < rh_s) ? rh_d : rh_s;
+    wire signed [17:0] rw_b = $signed({2'b00, b_w}) - bx;
+    wire signed [17:0] rh_b = $signed({2'b00, b_h}) - by;
+    wire signed [17:0] mw0 = (rw_d < rw_s) ? rw_d : rw_s;
+    wire signed [17:0] mh0 = (rh_d < rh_s) ? rh_d : rh_s;
+    wire signed [17:0] mw1 = (m_two && rw_b < mw0) ? rw_b : mw0;
+    wire signed [17:0] mh1 = (m_two && rh_b < mh0) ? rh_b : mh0;
 
     // SCALE's checks and its destination clip; YUV_BLIT's source is the
     // picture, and its origin is the picture's crop origin.
@@ -615,7 +661,8 @@ module gpu2d_engine #(
     wire [16:0]   k_xe  = w2[15:0] + w2[47:32];
     wire [16:0]   k_ye  = w2[31:16] + w2[63:48];
     wire          k_out = w2[15] || w2[31] || (k_xe > {1'b0, k_w}) || (k_ye > {1'b0, k_h});
-    wire          k_wide = (w2[47:32] > (m_yuv ? YWMAX : SWMAX)) || (w2[63:48] > 16'd16383);
+    wire          k_wide = (w2[47:32] > (m_yuv ? YWMAX : SWMAX)) || (w2[63:48] > 16'd16383)
+                         || (m_blend && {2'b00, w1[47:32]} > SEGN);
     wire signed [17:0] k_i0 = (cx < 0) ? -cx : 18'sd0;
     wire signed [17:0] k_j0 = (cy < 0) ? -cy : 18'sd0;
     wire signed [17:0] k_i1 = (cw < lw_d - cx) ? cw : lw_d - cx;
@@ -674,6 +721,18 @@ module gpu2d_engine #(
             wb_be     <= 8'd0;
             pk_d      <= 64'd0;
             pk_be     <= 8'd0;
+            m_blend   <= 1'b0;
+            m_two     <= 1'b0;
+            m_alpha   <= 9'd0;
+            bx        <= 18'd0;
+            by        <= 18'd0;
+            b_base    <= {AW{1'b0}};
+            b_stride  <= 16'd0;
+            b_w       <= 16'd0;
+            b_h       <= 16'd0;
+            ld_ob     <= 1'b0;
+            g_ob      <= {LBA{1'b0}};
+            s1_ol     <= 2'd0;
             tv0       <= 1'b0;
             tv1       <= 1'b0;
             fence     <= 32'd0;
@@ -838,6 +897,7 @@ module gpu2d_engine #(
             tv0       <= 1'b0;
             tv1       <= 1'b0;
             m_yuv     <= 1'b0;
+            ld_ob     <= 1'b0;
             f_st      <= F_IDLE;
             w_s       <= 1'b0;
             r_s       <= 1'b0;
@@ -957,6 +1017,8 @@ module gpu2d_engine #(
                     s1_da   <= g_dptr[AW-1:3];
                     s1_ln   <= g_dptr[2:1];
                     s1_last <= (g_n == 16'd1);
+                    s1_ol   <= g_ob[1:0];
+                    g_ob    <= g_ob + 1'b1;
                     g_n     <= g_n - 1'b1;
                     g_ux    <= g_ux + {2'b00, g_step};
                     g_dptr  <= g_dptr + 2'd2;
@@ -992,10 +1054,14 @@ module gpu2d_engine #(
             end
             S_EXEC: begin
                 m_fill <= (op == OP_FILL);
-                m_copy <= (op == OP_COPY);
+                m_copy <= (op == OP_COPY) || (op == OP_BLEND);
                 m_yuv  <= ON && (op == OP_YUV) && d_ok;
                 m_bil  <= ((op == OP_SCALE) && w0[9]) || ((op == OP_YUV) && w0[10]);
                 m_key  <= (op == OP_COPY || op == OP_SCALE) && w0[8];
+                m_blend <= ((op == OP_COPY || op == OP_SCALE || op == OP_YUV) && w0[32])
+                           || (op == OP_BLEND);
+                m_two  <= (op == OP_BLEND);
+                m_alpha <= {1'b0, w0[47:40]} + {8'd0, w0[47]};
                 m_slot <= q_slot;
                 m_fmt  <= q_fmt;
                 m_mat  <= w0[17:16];
@@ -1040,6 +1106,22 @@ module gpu2d_engine #(
                     state <= S_C1;
                 end
                 OP_SCALE: state <= S_K1;
+                OP_SRC2: begin
+                    b_base   <= w0[32 +: AW];
+                    b_stride <= w1[15:0];
+                    b_w      <= w1[31:16];
+                    b_h      <= w1[47:32];
+                    state    <= S_IDLE;
+                end
+                OP_BLEND: begin
+                    qx   <= {{2{w2[15]}}, w2[15:0]};
+                    qy   <= {{2{w2[31]}}, w2[31:16]};
+                    bx   <= {{2{w2[47]}}, w2[47:32]};
+                    by   <= {{2{w2[63]}}, w2[63:48]};
+                    lw_s <= {2'b00, s_w};
+                    lh_s <= {2'b00, s_h};
+                    state <= S_C1;
+                end
                 OP_FLIP: begin
                     flip_req  <= 1'b1;
                     flip_base <= w0[33 +: AW-1];
@@ -1150,6 +1232,8 @@ module gpu2d_engine #(
                 state <= S_C2;
             end
             S_C2: begin
+                bx <= bx + ox;
+                by <= by + oy;
                 cx <= cx + ox;
                 qx <= qx + ox;
                 cw <= cw - ox;
@@ -1229,7 +1313,8 @@ module gpu2d_engine #(
                     ld_addr <= s_base + mul_p[AW-1:0] + qx2 + seg2;
                     ld_n    <= seg_n;
                     ld_buf  <= 1'b0;
-                    ret     <= S_RUN;
+                    ld_ob   <= 1'b0;
+                    ret     <= m_blend ? S_OB0 : S_RUN;
                     state   <= S_LDSET;
                 end else begin
                     state <= S_RUN;
@@ -1270,8 +1355,9 @@ module gpu2d_engine #(
                 ld_a     <= ld_addr[AW-1:3];
                 ld_k     <= {(LBW+1){1'b0}};
                 ld_words <= ld_sum[LBW+2:2];
-                if (ld_buf) bo1 <= {1'b0, ld_addr[2:1]};
-                else        bo0 <= {1'b0, ld_addr[2:1]};
+                if (ld_ob)       g_ob <= {{(LBA-2){1'b0}}, ld_addr[2:1]};
+                else if (ld_buf) bo1 <= {1'b0, ld_addr[2:1]};
+                else             bo0 <= {1'b0, ld_addr[2:1]};
                 state    <= S_LOAD;
             end
 
@@ -1403,6 +1489,7 @@ module gpu2d_engine #(
                     ld_addr <= s_base + mul_p[AW-1:0] + qx2;
                     ld_n    <= {2'b00, sw};
                     ld_buf  <= ya[0];
+                    ld_ob   <= 1'b0;
                     yl_y    <= qy[10:0] + ya[10:0];
                     ret     <= S_T4;
                     state   <= (ON && m_yuv) ? S_YS : S_LDSET;
@@ -1424,6 +1511,7 @@ module gpu2d_engine #(
                     ld_addr <= s_base + mul_p[AW-1:0] + qx2;
                     ld_n    <= {2'b00, sw};
                     ld_buf  <= !ya[0];
+                    ld_ob   <= 1'b0;
                     yl_y    <= qy[10:0] + ya1[10:0];
                     ret     <= S_T5;
                     state   <= (ON && m_yuv) ? S_YS : S_LDSET;
@@ -1440,7 +1528,33 @@ module gpu2d_engine #(
                 g_ux   <= ux0;
                 g_step <= step_x;
                 g_dptr <= d_base + mul_p[AW-1:0] + cxi2;
-                state  <= S_RUN;
+                state  <= m_blend ? S_OB0 : S_RUN;
+            end
+            // ---- the operand row of a blend: the destination's pixels
+            // the run will write, or BLEND's second source ----
+            S_OB0: begin
+                if (m_two) begin
+                    mul_a <= by[15:0] + ro;
+                    mul_b <= {14'd0, b_stride};
+                    state <= S_OB1;
+                end else begin
+                    ld_addr <= g_dptr;
+                    ld_n    <= {2'b00, g_n};
+                    ld_ob   <= 1'b1;
+                    ret     <= S_RUN;
+                    state   <= S_LDSET;
+                end
+            end
+            S_OB1: state <= S_OB2;
+            S_OB2: begin
+                ld_addr <= b_base + mul_p[AW-1:0] + bx2 + seg2;
+                ld_n    <= {2'b00, g_n};
+                ld_ob   <= 1'b1;
+                ret     <= S_RUN;
+                state   <= S_LDSET;
+                // The source line's offset again, for the next segment.
+                mul_a   <= qy[15:0] + ro;
+                mul_b   <= {14'd0, s_stride};
             end
             S_TN: begin
                 if (jj + 1'b1 == j1) begin

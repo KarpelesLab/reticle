@@ -440,6 +440,46 @@ enum Cmd {
         dec: u32,
         slot: Option<u32>,
     },
+    /// COPY, SCALE or YUV_BLIT blended onto the destination with an
+    /// alpha (README.md, "Blending").
+    Alpha(u8, Box<Cmd>),
+    /// SET_SRC2: BLEND's second source.
+    Src2(Surface),
+    /// BLEND: the rectangle from (ax, ay) of the source and (bx, by) of
+    /// the second source, mixed with an alpha, into the destination.
+    Blend {
+        dst: Rect,
+        ax: i64,
+        ay: i64,
+        bx: i64,
+        by: i64,
+        alpha: u8,
+    },
+}
+
+/// The alpha's weight of the source, 0 to 256 (README.md, "Blending").
+fn alpha_weight(a: u8) -> u32 {
+    u32::from(a) + u32::from(a >> 7)
+}
+
+/// README.md's blend of a source pixel over an operand pixel, each
+/// channel at its own width.
+fn mix(src: u16, op: u16, a: u8) -> u16 {
+    let w = alpha_weight(a);
+    let ch = |sh: u32, m: u16| {
+        let (s, o) = (u32::from((src >> sh) & m), u32::from((op >> sh) & m));
+        u16::try_from((w * s + (256 - w) * o + 128) >> 8).expect("a channel") << sh
+    };
+    ch(11, 31) | ch(5, 63) | ch(0, 31)
+}
+
+/// A pixel written with or without an alpha.
+fn put_mix(mem: &mut [u8], s: &Surface, x: i64, y: i64, c: u16, alpha: Option<u8>) {
+    let c = match alpha {
+        Some(a) => mix(c, px(mem, s, x, y), a),
+        None => c,
+    };
+    put(mem, s, x, y, c);
 }
 
 /// A command's slot field: `[11]` set and the slot in `[15:12]`, or
@@ -515,6 +555,27 @@ impl Cmd {
                 src.word(),
             ],
             Cmd::DecRelease { dec, slot } => vec![0x13 | u64::from(*dec) << 8 | slot_bits(*slot)],
+            Cmd::Alpha(a, c) => {
+                let mut w = c.words();
+                w[0] |= 1 << 32 | u64::from(*a) << 40;
+                w
+            }
+            Cmd::Src2(s) => surface_words(0x0A, s),
+            Cmd::Blend {
+                dst,
+                ax,
+                ay,
+                bx,
+                by,
+                alpha,
+            } => {
+                let f = |v: i64| u64::try_from(v & 0xFFFF).expect("sixteen bits");
+                vec![
+                    9 | u64::from(*alpha) << 40,
+                    dst.word(),
+                    f(*ax) | f(*ay) << 16 | f(*bx) << 32 | f(*by) << 48,
+                ]
+            }
         }
     }
 }
@@ -524,6 +585,7 @@ impl Cmd {
 struct RefState {
     dst: Option<Surface>,
     src: Option<Surface>,
+    src2: Option<Surface>,
     /// The decoders built (`Config::dec`).
     dec_en: u32,
     /// The pictures each decoder's DEC_WAITs take, in order, as the
@@ -676,7 +738,74 @@ fn resample(
 
 /// One command on the expected memory. `Err` is the error it halts with.
 fn render(mem: &mut [u8], st: &mut RefState, cmd: &Cmd, lb_pix: u32) -> Result<(), Halt> {
+    render_with(mem, st, cmd, lb_pix, None)
+}
+
+/// `render`, blending with `alpha` where it is given (README.md,
+/// "Blending"): as if every source pixel and every destination pixel
+/// were read before anything is written.
+fn render_with(
+    mem: &mut [u8],
+    st: &mut RefState,
+    cmd: &Cmd,
+    lb_pix: u32,
+    alpha: Option<u8>,
+) -> Result<(), Halt> {
+    // A blended SCALE or YUV_BLIT reads its destination row whole: at
+    // most LB_PIX - 4 pixels.
+    let wide_dst = |dst: &Rect| alpha.is_some() && dst.w > i(lb_pix) - 4;
     match cmd {
+        Cmd::Alpha(a, c) => return render_with(mem, st, c, lb_pix, Some(*a)),
+        Cmd::Src2(s) => st.src2 = Some(*s),
+        Cmd::Blend {
+            dst,
+            ax,
+            ay,
+            bx,
+            by,
+            alpha: a,
+        } => {
+            let (d, s, s2) = (
+                st.dst.expect("a destination"),
+                st.src.expect("a source"),
+                st.src2.expect("a second source"),
+            );
+            let ox = 0.max(-dst.x).max(-ax).max(-bx);
+            let oy = 0.max(-dst.y).max(-ay).max(-by);
+            let (dx, dy) = (dst.x + ox, dst.y + oy);
+            let (ax, ay, bx, by) = (ax + ox, ay + oy, bx + ox, by + oy);
+            let w = (dst.w - ox)
+                .min(i(d.w) - dx)
+                .min(i(s.w) - ax)
+                .min(i(s2.w) - bx);
+            let h = (dst.h - oy)
+                .min(i(d.h) - dy)
+                .min(i(s.h) - ay)
+                .min(i(s2.h) - by);
+            if w > 0 && h > 0 {
+                let mut pix = Vec::new();
+                for y in 0..h {
+                    for x in 0..w {
+                        pix.push(mix(
+                            px(mem, &s, ax + x, ay + y),
+                            px(mem, &s2, bx + x, by + y),
+                            *a,
+                        ));
+                    }
+                }
+                for y in 0..h {
+                    for x in 0..w {
+                        put(
+                            mem,
+                            &d,
+                            dx + x,
+                            dy + y,
+                            pix[us(u64::try_from(y * w + x).expect("index"))],
+                        );
+                    }
+                }
+            }
+        }
         Cmd::Nop | Cmd::Flip { .. } | Cmd::WaitVsync | Cmd::Fence(_) => {}
         Cmd::Dst(s) => st.dst = Some(*s),
         Cmd::Src(s) => st.src = Some(*s),
@@ -730,13 +859,13 @@ fn render(mem: &mut [u8], st: &mut RefState, cmd: &Cmd, lb_pix: u32) -> Result<(
             if src.x < 0 || src.y < 0 || src.x + src.w > i(pic.w) || src.y + src.h > i(pic.h) {
                 return Err(Halt::Outside);
             }
-            if src.w > i(lb_pix) - 7 || src.h > 16383 {
+            if src.w > i(lb_pix) - 7 || src.h > 16383 || wide_dst(dst) {
                 return Err(Halt::Wide);
             }
             let k = ycc_constants(*mat);
             let get = |x: i64, y: i64| pic.rgb(src.x + x, src.y + y, *mat, &k);
             for (x, y, c) in resample(&d, *dst, *src, *bil, None, &get) {
-                put(mem, &d, x, y, c);
+                put_mix(mem, &d, x, y, c, alpha);
             }
         }
         Cmd::Fill(r, c) => {
@@ -763,7 +892,7 @@ fn render(mem: &mut [u8], st: &mut RefState, cmd: &Cmd, lb_pix: u32) -> Result<(
                     for x in 0..r.w {
                         let c = pix[us(u64::try_from(y * r.w + x).expect("index"))];
                         if Some(c) != *key {
-                            put(mem, &d, r.x + x, r.y + y, c);
+                            put_mix(mem, &d, r.x + x, r.y + y, c, alpha);
                         }
                     }
                 }
@@ -777,7 +906,7 @@ fn render(mem: &mut [u8], st: &mut RefState, cmd: &Cmd, lb_pix: u32) -> Result<(
             if src.x < 0 || src.y < 0 || src.x + src.w > i(s.w) || src.y + src.h > i(s.h) {
                 return Err(Halt::Outside);
             }
-            if src.w > i(lb_pix) - 3 || src.h > 16383 {
+            if src.w > i(lb_pix) - 3 || src.h > 16383 || wide_dst(dst) {
                 return Err(Halt::Wide);
             }
             let out = {
@@ -785,7 +914,7 @@ fn render(mem: &mut [u8], st: &mut RefState, cmd: &Cmd, lb_pix: u32) -> Result<(
                 resample(&d, *dst, *src, *bil, *key, &get)
             };
             for (x, y, c) in out {
-                put(mem, &d, x, y, c);
+                put_mix(mem, &d, x, y, c, alpha);
             }
         }
     }
@@ -1804,7 +1933,12 @@ impl Driver {
             b.wait_irq(limit)?;
             let pend = b.rd(reg::PEND)?;
             if pend & P_ERROR != 0 {
-                return Err(format!("the GPU halted: STATUS {:#x}", b.rd(reg::STATUS)?));
+                return Err(format!(
+                    "the GPU halted: STATUS {:#x}, ERR_AT {:#x}, DEC_ERR {:#x}",
+                    b.rd(reg::STATUS)?,
+                    b.rd(reg::ERR_AT)?,
+                    b.rd(reg::DEC_ERR)?
+                ));
             }
             if pend & P_CMD != 0 {
                 b.wr(reg::PEND, P_CMD)?;
@@ -1992,7 +2126,7 @@ fn registers(design: &Design, cfg: Config) -> Result<(), String> {
         }
     };
     want("ID", b.rd(reg::ID)?, 0x4750_3244)?;
-    want("VERSION", b.rd(reg::VERSION)?, 2)?;
+    want("VERSION", b.rd(reg::VERSION)?, 3)?;
     want(
         "SIZE",
         b.rd(reg::SIZE)?,
@@ -2077,7 +2211,7 @@ fn registers(design: &Design, cfg: Config) -> Result<(), String> {
         want(
             "ID and VERSION",
             b.access(0, false, 0, 0xFF)?,
-            2 << 32 | 0x4750_3244,
+            3 << 32 | 0x4750_3244,
         )?;
     }
     // VSYNC pends every frame; EN gates irq; a write of ones clears.
@@ -3159,6 +3293,7 @@ enum Check {
     Flips,
     BadCommand,
     Margin,
+    Blend,
 }
 
 fn run_check(design: &Design, check: Check, cfg: Config) -> Result<(), String> {
@@ -3172,6 +3307,7 @@ fn run_check(design: &Design, check: Check, cfg: Config) -> Result<(), String> {
         Check::Display => display(design, 1, 61).map(|_| ()),
         Check::Flips => flips(design, 71).map(|_| ()),
         Check::BadCommand => bad_command(design, &Cmd::Raw(vec![0x42]), Halt::Opcode),
+        Check::Blend => blends(design, quick, 301).map(|_| ()),
         Check::Margin => {
             let r = margin(design, cfg.lines, 10, 2, true)?;
             if r.late == 0 {
@@ -3298,6 +3434,46 @@ const FAULTS: &[(&str, Fault, Check)] = &[
             to: "for (i = 0; i < NC; i = i + 1)",
         },
         Check::Margin,
+    ),
+    (
+        "the blend's weight a step short: alpha 255 is not the source",
+        Fault {
+            from: "m_alpha <= {1'b0, w0[47:40]} + {8'd0, w0[47]};",
+            to: "m_alpha <= {1'b0, w0[47:40]};",
+        },
+        Check::Blend,
+    ),
+    (
+        "the blend's green not rounded",
+        Fault {
+            from: "+ s4_op[10:5]  * bb + 15'd128;",
+            to: "+ s4_op[10:5]  * bb;",
+        },
+        Check::Blend,
+    ),
+    (
+        "the key ignored when blending",
+        Fault {
+            from: "(s4_kh ? 8'd0 : (8'b11 << {s4_ln, 1'b0}))",
+            to: "(s4_kh && !m_blend ? 8'd0 : (8'b11 << {s4_ln, 1'b0}))",
+        },
+        Check::Blend,
+    ),
+    (
+        "the operand pixel from the next lane",
+        Fault {
+            from: "q_ob[{s1_ol, 4'b0000} +: 16]",
+            to: "q_ob[{s1_ol + 2'd1, 4'b0000} +: 16]",
+        },
+        Check::Blend,
+    ),
+    (
+        "BLEND's next segment read from the second source's line",
+        Fault {
+            from: "// The source line's offset again, for the next segment.\n                mul_a   <= qy[15:0] + ro;",
+            to: "mul_a   <= mul_a;",
+        },
+        Check::Blend,
     ),
 ];
 
@@ -4732,6 +4908,8 @@ fn full_cfg() -> Config {
 const FULL_SLOTS: u64 = 0x20_0000;
 const FULL_A: u64 = 0x80_0000;
 const FULL_B: u64 = 0xA0_0000;
+/// The crossfade's other picture.
+const FULL_C: u64 = 0xC0_0000;
 
 /// What one full-size command cost.
 #[derive(Debug)]
@@ -4795,6 +4973,7 @@ fn full_size(design: &Design, mt: u64) -> Result<Vec<OpReport>, String> {
         bil,
         mat: 1,
     };
+    let c = surface(&mut b, FULL_C, 1440, 720, 1280);
     let ops: Vec<(&'static str, Cmd)> = vec![
         ("FILL", Cmd::Fill(whole, 0x1234)),
         (
@@ -4819,7 +4998,23 @@ fn full_size(design: &Design, mt: u64) -> Result<Vec<OpReport>, String> {
                 true,
             ),
         ),
+        (
+            "YUV_BLIT 1:1, alpha 100",
+            Cmd::Alpha(100, Box::new(yuv(whole, false))),
+        ),
+        (
+            "BLEND (a crossfade frame)",
+            Cmd::Blend {
+                dst: whole,
+                ax: 0,
+                ay: 0,
+                bx: 0,
+                by: 0,
+                alpha: 77,
+            },
+        ),
     ];
+    drv.push(&mut b, &[Cmd::Src2(c)])?;
     let mut out = Vec::new();
     for (name, cmd) in ops {
         let (c0, e0, s0) = (b.cyc, b.xfers[4], b.xfers[0]);
@@ -5015,4 +5210,391 @@ fn yuv_rows_overlap_fetch_with_conversion() {
             assert!(within, "a row load past the bound");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Blending
+// ---------------------------------------------------------------------------
+
+/// The alphas every blend test goes through: the ends, either side of
+/// the half, and the two the weight's top bit changes between.
+const ALPHAS: [u8; 7] = [0, 1, 2, 127, 128, 254, 255];
+
+/// COPY, SCALE (nearest with a key, and bilinear) and BLEND with every
+/// alpha in `ALPHAS` and random ones: in place in all eight directions,
+/// across segments, clipped at every edge, keyed, and BLEND into its own
+/// second source and from a first source that overlaps the destination.
+/// Every byte compared with the reference.
+fn blends(design: &Design, pace: Pace, seed: u64) -> Result<u64, String> {
+    let (mut b, mut drv, d, s) = drawing_bench(design, SMALL, pace, seed)?;
+    let s2 = surface(&mut b, 0xA004, 2 * 90 + 4, 90, 30);
+    let mut rng = Rng(seed ^ 0xB1E);
+    let mut n = 0;
+    let alpha = |rng: &mut Rng, k: u64| {
+        if us(k) < ALPHAS.len() {
+            ALPHAS[us(k)]
+        } else {
+            u8::try_from(rng.below(256)).expect("a byte")
+        }
+    };
+    // Key-coloured pixels in the sources.
+    let mut cmds = Vec::new();
+    for surf in [d, s] {
+        cmds.push(Cmd::Dst(surf));
+        for _ in 0..20 {
+            let r = Rect {
+                x: rng.range(0, 80),
+                y: rng.range(0, 35),
+                w: rng.range(1, 9),
+                h: rng.range(1, 4),
+            };
+            cmds.push(Cmd::Fill(r, 0x8000 | (rng.u16() & 3)));
+        }
+    }
+    cmds.extend([Cmd::Dst(d), Cmd::Src(d), Cmd::Src2(s2)]);
+    drv.push(&mut b, &cmds)?;
+    let key = |rng: &mut Rng| rng.chance(50).then(|| 0x8000 | (rng.u16() & 3));
+    // COPY in place, every direction, and a band wider than a segment.
+    let mut k = 0;
+    for (dxs, dys) in [
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+        (-1, -1),
+        (0, 0),
+    ] {
+        let w = rng.range(1, 90);
+        let h = rng.range(1, 12);
+        let sx = rng.range(0, 96 - w);
+        let sy = rng.range(0, 40 - h);
+        let (mx, my) = (rng.range(1, 7), rng.range(1, 5));
+        let dst = Rect {
+            x: sx + dxs * mx,
+            y: sy + dys * my,
+            w,
+            h,
+        };
+        let a = alpha(&mut rng, k);
+        k += 1;
+        let key = key(&mut rng);
+        drv.push(
+            &mut b,
+            &[Cmd::Alpha(a, Box::new(Cmd::Copy { dst, sx, sy, key }))],
+        )?;
+        n += 1;
+    }
+    // From the other surface, clipped anywhere.
+    drv.push(&mut b, &[Cmd::Src(s)])?;
+    for _ in 0..10 {
+        let dst = Rect {
+            x: rng.range(-30, 100),
+            y: rng.range(-10, 45),
+            w: rng.range(0, 95),
+            h: rng.range(0, 12),
+        };
+        let (sx, sy) = (rng.range(-20, 85), rng.range(-8, 40));
+        let a = alpha(&mut rng, k);
+        k += 1;
+        let key = key(&mut rng);
+        drv.push(
+            &mut b,
+            &[Cmd::Alpha(a, Box::new(Cmd::Copy { dst, sx, sy, key }))],
+        )?;
+        n += 1;
+    }
+    // SCALE, nearest keyed and bilinear, up and down, clipped.
+    for t in 0..10 {
+        let src = Rect {
+            x: rng.range(0, 40),
+            y: rng.range(0, 20),
+            w: rng.range(1, 40),
+            h: rng.range(1, 15),
+        };
+        let dst = Rect {
+            x: rng.range(-10, 80),
+            y: rng.range(-5, 35),
+            w: rng.range(1, 60),
+            h: rng.range(1, 20),
+        };
+        let bil = t % 2 == 1;
+        let a = alpha(&mut rng, k);
+        k += 1;
+        let key = if bil { None } else { key(&mut rng) };
+        drv.push(
+            &mut b,
+            &[Cmd::Alpha(a, Box::new(Cmd::Scale { dst, src, bil, key }))],
+        )?;
+        n += 1;
+    }
+    // BLEND: the two sources apart from the destination, clipped
+    // anywhere; then into its own second source (the crossfade's
+    // in-place form); then from a first source that overlaps it.
+    for t in 0..21 {
+        let dst = Rect {
+            x: rng.range(-20, 90),
+            y: rng.range(-8, 40),
+            w: rng.range(0, 95),
+            h: rng.range(0, 12),
+        };
+        let (ax, ay) = (rng.range(-10, 80), rng.range(-5, 35));
+        let (mut bx, mut by) = (rng.range(-10, 85), rng.range(-5, 28));
+        let a = ALPHAS[t % ALPHAS.len()];
+        let mut cmds = Vec::new();
+        match t / 7 {
+            0 => cmds.extend([Cmd::Src(s), Cmd::Src2(s2)]),
+            1 => {
+                cmds.extend([Cmd::Src(s), Cmd::Src2(d)]);
+                (bx, by) = (dst.x, dst.y);
+            }
+            _ => cmds.extend([Cmd::Src(d), Cmd::Src2(s2)]),
+        }
+        cmds.push(Cmd::Blend {
+            dst,
+            ax,
+            ay,
+            bx,
+            by,
+            alpha: a,
+        });
+        drv.push(&mut b, &cmds)?;
+        n += 1;
+    }
+    // BLENDs wider than a segment (60 pixels here), forwards, backwards
+    // (the first source overlapping below and right) and in place.
+    for (src, src2, dst, (ax, ay), (bx, by)) in [
+        (s, s2, (4, 2, 80), (1, 3), (6, 1)),
+        (d, s2, (5, 4, 85), (2, 1), (3, 5)),
+        (s, d, (3, 6, 88), (0, 2), (3, 6)),
+    ] {
+        let dst = Rect {
+            x: dst.0,
+            y: dst.1,
+            w: dst.2,
+            h: 5,
+        };
+        let a = alpha(&mut rng, 99);
+        drv.push(
+            &mut b,
+            &[
+                Cmd::Src(src),
+                Cmd::Src2(src2),
+                Cmd::Blend {
+                    dst,
+                    ax,
+                    ay,
+                    bx,
+                    by,
+                    alpha: a,
+                },
+            ],
+        )?;
+        n += 1;
+    }
+    drv.finish(&mut b, 600_000)?;
+    eprintln!("blends {pace:?}: {n} commands, {} clocks", b.cyc);
+    Ok(n)
+}
+
+/// Would catch: a weight off by one (alpha 255 not giving the source, or
+/// 0 not the destination), a channel rounded wrong, the key ignored
+/// while blending, the destination read from the wrong place or after
+/// an overlapping write, BLEND's second source clipped or addressed
+/// wrong. Would not catch: BLEND from a second source that overlaps the
+/// destination other than exactly in place, which is not supported.
+#[test]
+fn blends_mix_every_byte_right() {
+    let design = design(SMALL, None);
+    let runs = [
+        (Pace::Random { min: 0, stall: 0 }, 301),
+        (Pace::Random { min: 1, stall: 40 }, 302),
+    ];
+    for r in jobs::map(&runs, |&(pace, seed)| blends(&design, pace, seed)) {
+        r.unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+/// The crossfade's alphas, frame by frame: from the first picture to
+/// the second.
+const XFADE: [u8; 9] = [0, 32, 64, 96, 128, 160, 192, 224, 255];
+
+/// Two JPEG pictures decoded through the GPU and converted into two
+/// surfaces, then a crossfade between them, a BLEND into the back buffer
+/// and a FLIP with WAIT a frame, and a last frame made by COPY and a
+/// YUV_BLIT with an alpha: every frame shown is one of the frames as the
+/// reference makes them, whole and in order, none skipped.
+fn crossfade(design: &Design, seed: u64) -> Result<usize, String> {
+    let (mut b, mut drv, _) = video_bench(design, VIDEO, Pace::Random { min: 0, stall: 10 }, seed)?;
+    let fbs = [
+        surface(&mut b, FB_A, 96, 48, 32),
+        surface(&mut b, FB_B, 96, 48, 32),
+    ];
+    let sp = surface(&mut b, 0xC_8000, 96, 48, 32);
+    let sq = surface(&mut b, 0xC_C000, 96, 48, 32);
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        w: 48,
+        h: 32,
+    };
+    let names = ["ff420_48x32_q3", "ff422_48x32_q2"];
+    let mut cmds = Vec::new();
+    let mut at = BS_JPEG;
+    for (k, name) in names.iter().enumerate() {
+        let bytes = testdata(&format!("jpeg/{name}.jpg"));
+        drv.place(&mut b, at, &bytes);
+        cmds.extend([
+            Cmd::DecStart {
+                dec: JPEG,
+                addr: RAM_BASE + at,
+                len: u32::try_from(bytes.len()).expect("small"),
+                last: true,
+            },
+            Cmd::DecWait(JPEG),
+            Cmd::Dst(if k == 0 { sp } else { sq }),
+            Cmd::Yuv {
+                dec: JPEG,
+                slot: None,
+                dst: whole,
+                src: whole,
+                bil: false,
+                mat: 2,
+            },
+        ]);
+        // The first stream given back and waited out before the next
+        // starts; the second picture stays the current one.
+        if k == 0 {
+            cmds.extend([
+                Cmd::DecRelease {
+                    dec: JPEG,
+                    slot: None,
+                },
+                Cmd::DecWait(JPEG),
+            ]);
+        }
+        at += (bytes.len() as u64).div_ceil(8) * 8;
+    }
+    cmds.extend([Cmd::Src(sq), Cmd::Src2(sp)]);
+    drv.push(&mut b, &cmds)?;
+    for (k, &a) in XFADE.iter().enumerate() {
+        let back = fbs[(k + 1) % 2];
+        drv.push(
+            &mut b,
+            &[
+                Cmd::Dst(back),
+                Cmd::Blend {
+                    dst: whole,
+                    ax: 0,
+                    ay: 0,
+                    bx: 0,
+                    by: 0,
+                    alpha: a,
+                },
+                Cmd::Flip {
+                    base: back.base,
+                    wait: true,
+                },
+            ],
+        )?;
+    }
+    // The last frame: the first picture, and the second (still the
+    // decoder's current picture) blitted over it with an alpha.
+    let back = fbs[(XFADE.len() + 1) % 2];
+    drv.push(
+        &mut b,
+        &[
+            Cmd::Dst(back),
+            Cmd::Src(sp),
+            Cmd::Copy {
+                dst: whole,
+                sx: 0,
+                sy: 0,
+                key: None,
+            },
+            Cmd::Alpha(
+                100,
+                Box::new(Cmd::Yuv {
+                    dec: JPEG,
+                    slot: None,
+                    dst: whole,
+                    src: whole,
+                    bil: false,
+                    mat: 2,
+                }),
+            ),
+            Cmd::Flip {
+                base: back.base,
+                wait: true,
+            },
+            Cmd::DecRelease {
+                dec: JPEG,
+                slot: None,
+            },
+        ],
+    )?;
+    drv.finish(&mut b, 4_000_000)?;
+    let shown = b.video.frames.len();
+    while b.video.frames.len() < shown + 2 {
+        b.idle(500)?;
+    }
+    // The frames as the reference makes them.
+    let taken = b.vid.as_ref().expect("a probe").taken.clone();
+    if taken.len() != 2 {
+        return Err(format!("{} pictures taken, 2 expected", taken.len()));
+    }
+    let k2 = ycc_constants(2);
+    let rgb: Vec<Vec<u16>> = taken
+        .iter()
+        .map(|p| {
+            (0..32)
+                .flat_map(|y| (0..48).map(move |x| (x, y)))
+                .map(|(x, y)| p.rgb(x, y, 2, &k2))
+                .collect()
+        })
+        .collect();
+    let mut images: Vec<Vec<u16>> = XFADE
+        .iter()
+        .map(|&a| (0..48 * 32).map(|k| mix(rgb[1][k], rgb[0][k], a)).collect())
+        .collect();
+    images.push(
+        (0..48 * 32)
+            .map(|k| mix(rgb[1][k], rgb[0][k], 100))
+            .collect(),
+    );
+    let mut next = 0;
+    for (k, (scan, frame)) in b.video.frames.iter().enumerate() {
+        let from_buffer = scan.en && (scan.base == fbs[0].base || scan.base == fbs[1].base);
+        if !from_buffer {
+            continue;
+        }
+        if next < images.len() && *frame == images[next] {
+            next += 1;
+        } else if next > 0 && *frame != images[next - 1] {
+            let which = images.iter().position(|img| img == frame);
+            return Err(format!(
+                "frame {k} is {which:?} where crossfade frame {} or {next} was due",
+                next.saturating_sub(1)
+            ));
+        }
+    }
+    if next != images.len() {
+        return Err(format!("{next} of {} crossfade frames shown", images.len()));
+    }
+    Ok(next)
+}
+
+/// Would catch: a blend wrong anywhere on the picture (the frame is then
+/// none of the reference's), BLEND's sources swapped (the sequence runs
+/// backwards), a crossfade frame skipped or shown before it was drawn,
+/// and YUV_BLIT's alpha wrong. Would not catch: what
+/// `blends_mix_every_byte_right` covers and this does not repeat (keys,
+/// clipping, overlap).
+#[test]
+fn a_crossfade_between_two_jpegs_plays() {
+    let design = design(VIDEO, None);
+    let n = crossfade(&design, 131).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(n, XFADE.len() + 1);
 }
