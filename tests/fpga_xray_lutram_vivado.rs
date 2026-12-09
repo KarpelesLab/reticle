@@ -710,6 +710,65 @@ fn a_rams_write_enable_does_not_enable_its_slices_flip_flops() {
     }
 }
 
+/// **A RAM's constant address bit is grounded beside it, not routed to it**:
+/// `ram16x1d` and `mem16x8` are 32-word tables read through 16 words, so the
+/// fifth bit of each address is a zero, which Vivado's contents put there
+/// (`ram16x1d`'s `0000bea300000000` is words 0 to 15 of the upper half), and
+/// the flow now makes it as Vivado makes a shift register's (`xray::srl`):
+/// `GND_WIRE` to a ground fan, the fan to the pin's `IMUX`, in the
+/// interconnect tile beside the slice.
+///
+/// Would catch the zero built as a lookup table routed to every such pin again,
+/// which is what left the N64 RDP unroutable at `--place-seed 1`
+/// (`docs/fpga-xray.md`, "A constant routed like a signal"): the log would
+/// count no tie and no grounded fan would feed a pin. Would not catch a tie on
+/// the wrong pin, since a zero on a pin the RAM does not read decodes the
+/// same; nor what the RDP met, a tile with no wire left, which no small design
+/// here reproduces: `fpga_xray_fgg484`'s `the_rdp_routes_at_seed_1` is that.
+#[test]
+fn a_rams_constant_address_is_grounded_beside_it() {
+    let Some(built) = built() else { return };
+    for name in ["ram16x1d", "mem16x8"] {
+        let one = &built[name];
+        let tied: usize = one
+            .log
+            .lines()
+            .find_map(|line| {
+                let (count, _) = line
+                    .strip_prefix("note: ")?
+                    .split_once(" distributed RAM input(s) tied to zero over a ground fan")?;
+                count.parse().ok()
+            })
+            .unwrap_or_else(|| panic!("{name}: no distributed RAM tie: {}", one.log));
+        assert!(tied > 0, "{name}: {}", one.log);
+        // The fans `GND_WIRE` drives, by tile, and the pins they reach there.
+        let grounded: BTreeSet<(&str, &str)> = one
+            .decoded
+            .features
+            .iter()
+            .filter_map(|(tile, f)| Some((tile.as_str(), f.strip_suffix(".GND_WIRE")?)))
+            .filter(|(_, fan)| fan.starts_with("GFAN"))
+            .collect();
+        let fed = one
+            .decoded
+            .features
+            .iter()
+            .filter(|(tile, f)| {
+                f.split_once('.').is_some_and(|(to, from)| {
+                    to.starts_with("IMUX") && grounded.contains(&(tile.as_str(), from))
+                })
+            })
+            .count();
+        // Not one pip a tie: two cells of one slice share their write
+        // address's wires (`mem16x8`'s two `RAM32X1D` on `C` and `D`), and
+        // a wire is tied once for both, 10 ties over 6 pips there.
+        assert!(
+            fed > 0 && fed <= tied,
+            "{name}: {tied} tie(s) and {fed} grounded IMUX pip(s): {grounded:?}"
+        );
+    }
+}
+
 /// **Vivado's frames have the ECC this decode expects of them**, with a RAM's
 /// contents left out of it: every `.bit` of `lutram.sh`'s output, when
 /// `RETICLE_LUTRAM_BITS` names it. Would catch the exclusion dropped, which

@@ -683,6 +683,66 @@ fn the_whole_decoder_routes_with_no_region_named() {
     assert_eq!(done, of, "{routed}");
 }
 
+/// The N64 RDP behind its four-pin harness, `ip/video/n64_rdp/README.md`'s
+/// command at `--place-seed 1`, routes on the placement it was given: with
+/// `--route-attempts 1` a route that does not converge fails the build rather
+/// than placing again with the next seed, which is what hid this.
+///
+/// `#[ignore]`d for what it costs: about four minutes and 1.8 GiB. It asserts
+/// nothing about how long, nor about the clock.
+///
+/// Would catch: the defect of 2026-12-09, a constant zero built as one lookup
+/// table and routed to ten pins of a `RAM32M` through a tile with no wire left,
+/// taking `BYP_ALT0`, a flip-flop's only way in, for 100 passes; and the
+/// first remedy's own fault, a flip-flop seated on a bypass input the RAM's
+/// tied data bit holds ("no path exists ... `tg_c`"). Would not catch either
+/// at another seed or in another design: the placement is what made the tile
+/// full, and a change anywhere before the router changes the placement. The
+/// mechanisms have tests of their own, which do not depend on one:
+/// `place`'s `a_distributed_rams_constant_data_bit_keeps_its_wire` and
+/// `fpga_xray_lutram_vivado`'s `a_rams_constant_address_is_grounded_beside_it`.
+#[test]
+#[ignore = "places and routes the N64 RDP: about four minutes and 1.8 GiB"]
+fn the_rdp_routes_at_seed_1_without_placing_again() {
+    let Some(root) = chipdb() else { return };
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rdp_seed_1");
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_reticle"))
+        .args(["fpga", "--device", DEVICE, "--chipdb", &root])
+        .args(["--top", "n64_rdp_timing", "--speed-grade", "2"])
+        .args(["--timing-driven", "--place-effort", "1"])
+        .args(["--place-seed", "1", "--route-attempts", "1"])
+        .arg("--constraints")
+        .arg(here.join("testdata/ip/n64_rdp_timing.rcf"))
+        .arg("--output-dir")
+        .arg(&out)
+        .arg("--bitstream")
+        .arg(out.join("harness.bit"))
+        .arg(here.join("testdata/ip/n64_rdp_timing.v"))
+        .arg(here.join("ip/video/n64_rdp/rtl/n64_rdp.v"))
+        .output()
+        .expect("the reticle binary runs");
+    let log = format!("{}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    eprintln!("{log}");
+    assert!(run.status.success(), "{log}");
+    for said in [
+        " 0 bit(s) unexplained, 0 tile(s) with no segbits file",
+        "the interconnect arcs those bits select are exactly the ones the router chose",
+        "distributed RAM input(s) tied to zero over a ground fan",
+    ] {
+        assert!(log.contains(said), "nothing said `{said}`");
+    }
+    let routed = log
+        .lines()
+        .find_map(|line| line.strip_suffix(" signal(s) with a reader routed"))
+        .and_then(|line| line.strip_prefix("note: "))
+        .expect("the count of routed signals");
+    let (done, of) = routed.split_once(" of ").unwrap();
+    assert_eq!(done, of, "{routed}");
+}
+
 /// How many nodes a few pips from `start` reach, forwards or backwards, up
 /// to a few dozen: an independent reading of whether a pin is wired to
 /// anything, which knows nothing of tile types or of `tileconn.json`.
