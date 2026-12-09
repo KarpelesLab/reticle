@@ -60,7 +60,11 @@
 //!    to a zero is left unrouted, except the two a block RAM reads as a
 //!    *one* when nothing drives them, its clock enables `RCLKE` and
 //!    `WCLKE` (`icebox_vlog`'s defaults, and the library's); a zero there
-//!    is refused, since it would make a port that never acts.
+//!    is wired to a cell whose table is all zeros, and that port of the
+//!    block never acts, as the netlist asks. (It was refused once, which
+//!    refused a valid design: a memory two blocks deep whose read address
+//!    never reaches the upper one has that block's read enable decoded to
+//!    zero.)
 //!
 //! 10. A PLL's `LOCK` is passed on by a cell of its own, whose table
 //!     passes its first input through: the PLL drives it on a neighbour
@@ -75,10 +79,9 @@
 //!     PLL, and `implement` puts the PLL on the site whose pad that pin is.
 //!
 //! What it refuses, with a message naming the cell: a clock, an enable of
-//! zero or a set/reset of one tied to a constant, a block RAM clock enable
-//! tied to zero, a DSP block's `CE` tied to zero or its cascade inputs
-//! (`ACCUMCI`, `SIGNEXTIN`, which have no fabric wire) connected, and an
-//! initial one.
+//! zero or a set/reset of one tied to a constant, a DSP block's `CE` tied
+//! to zero or its cascade inputs (`ACCUMCI`, `SIGNEXTIN`, which have no
+//! fabric wire) connected, and an initial one.
 
 use std::collections::BTreeMap;
 
@@ -110,6 +113,9 @@ pub struct PackReport {
     pub feed_out: usize,
     /// Whether a cell driving a constant one was made.
     pub vcc: bool,
+    /// Whether a cell driving a constant zero was made, for a block RAM
+    /// clock enable tied to zero.
+    pub gnd: bool,
     /// The cells made to pass a PLL's `LOCK` on (rule 10), which must sit
     /// in the one logic tile its wire reaches: `(PLL, cell)`, by name.
     pub lock_cells: Vec<(String, String)>,
@@ -427,19 +433,22 @@ pub fn pack(module: &mut Module) -> Result<PackReport, PackError> {
         })
         .collect();
     // The other way round: a block RAM's clock enable reads one undriven,
-    // so a zero on it would need a driver of its own, and would make a port
-    // that never acts. No mapping writes one.
-    for s in others().filter(|s| s.primitive == "SB_RAM40_4K") {
-        for port in ["RCLKE", "WCLKE"] {
-            if s.inputs.get(port) == Some(&SigBit::Const(Bit::Zero)) {
-                return Err(PackError(format!(
-                    "`{}`'s {port} is tied to zero, so that port of the block RAM never acts; \
-                     an undriven {port} reads one, and this flow does not drive a zero onto it",
-                    module.cells[s.id].name
-                )));
-            }
-        }
-    }
+    // so a zero on it needs a driver of its own, a cell whose table is all
+    // zeros. The port then never acts, which is what the netlist says: a
+    // memory split in depth whose read address can never reach a slice
+    // (`{1'b0, ra}` into a memory two blocks deep) has that slice's read
+    // enable decoded to a constant zero, and was refused here once although
+    // the design was valid.
+    let tied_low: Vec<(CellId, String)> = others()
+        .filter(|s| s.primitive == "SB_RAM40_4K")
+        .flat_map(|s| {
+            ["RCLKE", "WCLKE"]
+                .into_iter()
+                .filter(|port| s.inputs.get(*port) == Some(&SigBit::Const(Bit::Zero)))
+                .map(|port| (s.id, port.to_owned()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
     // A DSP block's clock enable gates every register in it, and its
     // cascade ports have no fabric wire: a zero on the one would need a
     // driver nothing here makes (nextpnr leaves an undriven `CE` reading
@@ -863,8 +872,21 @@ pub fn pack(module: &mut Module) -> Result<PackReport, PackError> {
             ..Lc::new(span)
         });
     }
+    // Rule 9's zeros: the cell driving one onto every block RAM clock
+    // enable tied to zero.
+    let gnd = (!tied_low.is_empty()).then(|| {
+        report.gnd = true;
+        extra.push(Lc {
+            name: "$ice40$gnd".to_owned(),
+            init: 0x0000,
+            ..Lc::new(span)
+        });
+        new_nets.push("$ice40$gnd".to_owned());
+        new_nets.len() - 1
+    });
     built.extend(extra);
-    let vcc_cell = vcc.map(|_| built.len() - 1);
+    let gnd_cell = gnd.map(|_| built.len() - 1);
+    let vcc_cell = vcc.map(|_| built.len() - 1 - usize::from(gnd.is_some()));
 
     let owners: Vec<(usize, (NetId, u32))> =
         (0..view.slots()).map(|s| (s, view.owner(s))).collect();
@@ -897,6 +919,10 @@ pub fn pack(module: &mut Module) -> Result<PackReport, PackError> {
         }
     };
     let tied_names: Vec<(String, String)> = tied_high
+        .iter()
+        .map(|(id, port)| (module.cells[*id].name.as_str().to_owned(), port.clone()))
+        .collect();
+    let low_names: Vec<(String, String)> = tied_low
         .iter()
         .map(|(id, port)| (module.cells[*id].name.as_str().to_owned(), port.clone()))
         .collect();
@@ -942,6 +968,8 @@ pub fn pack(module: &mut Module) -> Result<PackReport, PackError> {
         let mut outputs: Vec<(Name, NetId)> = Vec::new();
         let out = if Some(i) == vcc_cell {
             vcc.map(|v| new_net_ids[v])
+        } else if Some(i) == gnd_cell {
+            gnd.map(|g| new_net_ids[g])
         } else {
             lc.out
         };
@@ -1001,6 +1029,22 @@ pub fn pack(module: &mut Module) -> Result<PackReport, PackError> {
                 let width = u32::try_from(parts.len()).unwrap_or(u32::MAX);
                 module.add_expr(Expr::new(ExprKind::Concat(parts), Type::bits(width), span))
             };
+            if let Some((_, c)) = module
+                .cells
+                .iter_mut()
+                .find(|(_, c)| c.name.as_str() == name.as_str())
+            {
+                for (p, input) in &mut c.inputs {
+                    if p.as_str() == port.as_str() {
+                        *input = e;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(g) = gnd {
+        for (name, port) in &low_names {
+            let e = expr_for(module, &Pin::New(g));
             if let Some((_, c)) = module
                 .cells
                 .iter_mut()

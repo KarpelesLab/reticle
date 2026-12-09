@@ -1082,6 +1082,68 @@ fn both_kinds_of_ram_build_and_read_back() {
     );
 }
 
+/// **A block RAM whose read port can never act builds.** 512 words of 16
+/// bits are two `SB_RAM40_4K` deep, and a read address whose top bit is a
+/// constant zero (`{1'b0, ra}`) never reaches the upper block: the mapping
+/// decodes that block's read enables, `RE` and `RCLKE`, to a constant zero.
+/// That is a valid netlist, and packing refused it ("`mem$ram_w0_d1`'s
+/// RCLKE is tied to zero"), because an unrouted `RCLKE` reads one; it is
+/// the shape `rv32i_serial`'s register store had at `CHUNK = 1`, `CSR = 1`
+/// before it shrank to 64 rows (its port B never addressed the CSR rows).
+/// Now the zero is driven by a cell whose table is all zeros, and the build
+/// is held to the same checks as every other: every set bit decodes, the
+/// arcs are the router's, both blocks read back, and an arc ends on each
+/// block's `ram/RCLKE` wire — the zero is routed, not left to read one.
+///
+/// What it would catch: the refusal back (it failed so before the fix,
+/// checked 2026-12-10), or the zero dropped and the pin left unrouted,
+/// which would read one and let the upper block's read port act. What it
+/// would not: what a never-enabled read port's output holds on the silicon,
+/// which the design never selects (the output multiplexer's select is the
+/// registered constant-zero address bit), and which no board here measured.
+#[cfg(feature = "verilog")]
+#[test]
+fn a_block_ram_read_port_that_never_acts_builds() {
+    let Some(db) = chipdb_5k() else { return };
+    let fabric = IceFabric::build(db, "sg48").expect("the fabric builds");
+    let graph = fabric.arch.build_graph();
+    let source = "module top(input clk, input we, input [8:0] wa, input [7:0] ra,\n\
+                  input [15:0] wd, output reg [15:0] q);\n\
+                  reg [15:0] mem [0:511];\n\
+                  wire [8:0] rfull = {1'b0, ra};\n\
+                  always @(posedge clk) begin\n\
+                  if (we) mem[wa] <= wd;\n\
+                  q <= mem[rfull];\n\
+                  end\nendmodule\n";
+    let built = implement_source("never_read", source, "", &fabric, &graph)
+        .unwrap_or_else(|e| panic!("the build was refused: {e}"));
+    assert!(
+        built.decoded.unexplained.is_empty(),
+        "{:?}",
+        built.decoded.unexplained
+    );
+    assert_eq!(built.decoded.arcs.len(), built.chosen);
+    assert_eq!(built.rams, 2, "two block RAMs deep");
+    assert_eq!(built.decoded.rams.len(), 2);
+    assert!(built.pack.gnd, "a cell drives the zero");
+    let db = &fabric.db;
+    // Both blocks' RCLKE are routed: the lower one's from the cell driving
+    // one, the upper one's from the cell driving zero.
+    let routed_rclke = built
+        .decoded
+        .arcs
+        .iter()
+        .filter(|((x, y), dst, _)| {
+            db.nets.get(*dst as usize).is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|(nx, ny, n)| (nx, ny) == (x, y) && n == "ram/RCLKE")
+            })
+        })
+        .count();
+    assert_eq!(routed_rclke, 2, "an arc onto each block RAM's RCLKE");
+}
+
 #[cfg(feature = "verilog")]
 #[test]
 fn the_board_designs_build_and_every_bit_decodes() {

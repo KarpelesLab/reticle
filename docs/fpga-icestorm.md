@@ -346,8 +346,23 @@ nextpnr writes the *read* clock into it), so neither is relied on.
 An unrouted `RCLKE` or `WCLKE` reads one and every other unrouted RAM input
 zero (`icebox_vlog`'s defaults, QUOTED). So packing (rule 9) wires every
 input bit tied to a one — a read enable, an `MASKWREN` bit — to a cell
-driving one, leaves a zero unrouted, and refuses a clock enable tied to
-zero.
+driving one, leaves a zero unrouted, and wires a clock enable tied to zero
+to a cell driving zero (a table of all zeros).
+
+That last used to be a refusal ("`RCLKE` is tied to zero, so that port of
+the block RAM never acts"), on the reading that no mapping writes one. One
+does: a memory split in depth decodes each block's enables from the high
+read address bits, and when those bits are constant — `rv32i_serial`'s
+register store at `CHUNK = 1`, `CSR = 1`, 4096 one-bit words two blocks
+deep, before it shrank to 64 rows, whose second read port never addressed
+the upper half — the unreached block's `RE` and `RCLKE` fold to zero. The
+design was valid and the backend refused it. The block is still built,
+written and never read (its output is never selected: the multiplexer's
+select is that same constant bit, registered); dropping it in the mapping
+would save the block, and is not done. CHECKED by
+`a_block_ram_read_port_that_never_acts_builds` (every bit decodes, and an
+arc reaches each block's `RCLKE`); what a never-enabled read port's output
+holds on the silicon is not measured, since nothing reads it.
 
 **Single-port RAM** (`SB_SPRAM256KA`, four of 16K x 16). They sit at the four
 places IceStorm's `.extra_cell SPRAM` records give, two in each bottom
