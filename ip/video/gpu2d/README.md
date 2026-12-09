@@ -3,21 +3,24 @@
 A basic 2D GPU for a 32- or 64-bit system: it fills, copies and scales
 rectangles of RGB565 surfaces in system memory, from a command ring it
 fetches itself, and shows a framebuffer on a panel with pan, wrap and a
-flip at vertical blanking, as a pixel stream with timing. Written for
-the board this library's video work aims at (an XC7A100T, a
-W9825G6KH SDR SDRAM, a 720 x 1280 portrait MIPI DSI panel whose DSI
-client lives in another repository) and for
-[`examples/rv64_soc`](../../../examples/rv64_soc/README.md), with the
-video decoders to plug into it later (*Plugging in the decoders*).
+flip at vertical blanking, as a pixel stream with timing. Optionally it
+owns the video decoders — JPEG, MPEG-2, H.264, each a parameter — and
+from the same ring feeds one a stream from RAM, waits for its picture,
+and converts and scales it into an RGB565 rectangle (*The decoders*).
+Written for the board this library's video work aims at (an
+XC7A100T, a W9825G6KH SDR SDRAM, a 720 x 1280 portrait MIPI DSI panel
+whose DSI client lives in another repository) and for
+[`examples/rv64_soc`](../../../examples/rv64_soc/README.md).
 
 ```text
              slave port ──► registers ──► CTRL, CMD_*, SCAN_*, PEND/EN ──► irq
                                │
      ┌─────────────────────────┴───────────────────────────────────────┐
      │  gpu2d_engine: command fetch ─► clip ─► row loads ─► 5-stage run │
-     │     (FILL, COPY, SCALE, FLIP, WAIT_VSYNC, FENCE)       │ writes  │
-     │                                                         ▼         │
-     │  gpu2d_arb: scanout first, then the engine (decoders later) ─────┼──► master port
+     │     (FILL, COPY, SCALE, FLIP, WAIT_VSYNC, FENCE,       │ writes  │
+     │      DEC_START, DEC_WAIT, YUV_BLIT, DEC_RELEASE)        ▼         │
+     │  gpu2d_dec x0..3: DMA, decoder, bridge ───────────────►│         │
+     │  gpu2d_arb: scanout first, then the decoders, the engine last ───┼──► master port
      │                                                         ▲         │
      │  gpu2d_scan: LINES line buffers ◄─ fetch, a frame event at vsync  │
      └──────────────── clk │ pix_clk ─────────────────────────────────────┘
@@ -29,7 +32,8 @@ video decoders to plug into it later (*Plugging in the decoders*).
 shown a picture from it.** What is proved is what `tests/ip_gpu2d.rs`
 checks in simulation — against a model of the CPU, a model of memory and
 a decoder of the pixel stream, every byte of memory and every pixel
-compared with a reference renderer written from this file — and what
+compared with a reference renderer written from this file, and every
+decoded picture against ffmpeg's decode of the same stream — and what
 the FPGA flow reports. *What is checked* at the end says which is which.
 
 | file | |
@@ -38,9 +42,15 @@ the FPGA flow reports. *What is checked* at the end says which is which.
 | `rtl/gpu2d_engine.v` | the command processor and the drawing datapath |
 | `rtl/gpu2d_scan.v` | the display: line buffers, their fetch, the timing generator, the two clocks |
 | `rtl/gpu2d_arb.v` | the memory arbiter, for any number of clients |
+| `rtl/gpu2d_ycc.v` | YUV_BLIT's colour conversion, a pixel a clock |
+| `rtl/gpu2d_dec.v` | one decoder with its bitstream DMA and the bridge of its ports onto the arbiter |
 
-It depends on `ram_wrapper` (`ram_sdp`, for the line and row buffers)
-and `cdc_sync` (its one synchroniser).
+It depends on `ram_wrapper` (`ram_sdp`, for the line and row buffers),
+`cdc_sync` (its one synchroniser), `sdram_burst` (`frame_addr`, which
+YUV_BLIT's row loader instantiates whether or not a decoder is built)
+and the decoders' packages, which a build needs only for the decoders it
+enables: `jpeg_dec` and `mpeg2_dec` (both with `dct8_common`), and
+`h264_dec` (with `h264_parse`, `h264_inter`, `h264_recon`).
 
 ## Parameters
 
@@ -54,6 +64,11 @@ and `cdc_sync` (its one synchroniser).
 | `LINES` | 4 | display lines buffered ahead: 2, 4 or 8 |
 | `LB_PIX` | 2048 | pixels in each of the engine's two row buffers, a power of two from 64 to 4096; the widest SCALE source is `LB_PIX - 3` |
 | `BORDER` | 0 | the RGB565 shown in the active area while the display is off |
+| `EN_JPEG`, `EN_MPEG2`, `EN_H264` | 0, 0, 0 | 1 builds the decoder (*The decoders*); 0 builds nothing of it |
+| `DEC_TW`, `DEC_TH` | 40, 23 | the decoders' frame layout: `frame_addr`'s luma tiles across and down, 32 samples each; 40 x 23 holds 1280 x 720, 23 x 40 720 x 1280. One layout for all three |
+| `JPEG_NSLOT`, `MPEG2_NSLOT`, `H264_NSLOT` | 3, 5, 6 | each decoder's frame slots (its README says how many it needs: JPEG 2 or more, MPEG-2 4 or more, H.264 the stream's references + 2) |
+| `H264_MAX_W_MBS`, `H264_REORDER`, `H264_EOS_WAIT` | 80, 16, 4096 | `h264_dec`'s, passed through |
+| `H264_EN_CABAC`, `H264_EN_B`, `H264_EN_8X8`, `H264_EN_WP`, `H264_EN_SCALING`, `H264_EN_POC1`; `H264_PPS_IDS` | 0; 1 | `h264_dec`'s tools, passed through: all six 0 and `PPS_IDS` 1, the default here, is its Constrained Baseline build (its README, *Builds without some tools*); its own default is every tool and 256 ids |
 
 The default raster is the board's panel, 720 x 1280 portrait, with an
 **assumed** blanking (800 x 1300 in all, 62.4 MHz for 60 frames a
@@ -133,11 +148,11 @@ zero. Nothing has a read side effect.
 | offset | name | access | bits |
 |---|---|---|---|
 | `0x00` | `ID` | R | `0x4750_3244` ("GP2D") |
-| `0x04` | `VERSION` | R | `[15:0]` interface version, `0x0001` (0.1) |
-| `0x08` | `CTRL` | R/W | `[0]` RUN: the engine may fetch commands. Write `[1]` = 1: RESET the engine (below); reads 1 until it is over |
-| `0x0C` | `STATUS` | R | `[0]` BUSY: a command is in hand or the ring is not empty; `[1]` HALTED on an error; `[2]` WAITING in FLIP or WAIT_VSYNC; `[3]` COMMIT pending (as `SCAN_CTRL[1]`); `[4]` the frame being shown is on; `[9:8]` the error code |
-| `0x10` | `PEND` | R / W1C lanes | `[0]` CMD: a FENCE was reached; `[1]` VSYNC: a frame event; `[2]` FLIP: a commit was taken; `[3]` ERROR: the engine halted; `[4]` UNDERRUN: a line was not fetched in time. Sticky; cleared by writing ones. An event in the clock of the write stays pending |
-| `0x14` | `EN` | R/W lanes | `[4:0]`: the PEND bits that drive `irq` |
+| `0x04` | `VERSION` | R | `[15:0]` interface version, `0x0002` (0.2: the decoders) |
+| `0x08` | `CTRL` | R/W | `[0]` RUN: the engine may fetch commands. Write `[1]` = 1: RESET the engine and the decoders (below); reads 1 until it is over |
+| `0x0C` | `STATUS` | R | `[0]` BUSY: a command is in hand or the ring is not empty; `[1]` HALTED on an error; `[2]` WAITING in FLIP or WAIT_VSYNC; `[3]` COMMIT pending (as `SCAN_CTRL[1]`); `[4]` the frame being shown is on; `[10:8]` the error code |
+| `0x10` | `PEND` | R / W1C lanes | `[0]` CMD: a FENCE was reached; `[1]` VSYNC: a frame event; `[2]` FLIP: a commit was taken; `[3]` ERROR: the engine halted; `[4]` UNDERRUN: a line was not fetched in time; `[5]` PIC: a DEC_WAIT ended, with a picture or the stream's end; `[6]` DECERR: a decoder refused a picture or stream. Sticky; cleared by writing ones. An event in the clock of the write stays pending |
+| `0x14` | `EN` | R/W lanes | `[6:0]`: the PEND bits that drive `irq` |
 | `0x18` | `CMD_BASE` | R/W lanes | `[AW-1:3]` the ring's first byte |
 | `0x1C` | `CMD_SIZE` | R/W lanes | `[15:3]` the ring's size in bytes, a multiple of 8, 8 to 65 528 |
 | `0x20` | `CMD_HEAD` | R | `[15:3]` the offset of the next doubleword the engine will fetch |
@@ -154,6 +169,18 @@ zero. Nothing has a read side effect.
 | `0x4C` | `UNDERRUNS` | R | `[15:0]` lines late since reset; stops at 65 535 |
 | `0x50` | `SIZE` | R | `[15:0]` `H_ACTIVE`, `[31:16]` `V_ACTIVE` |
 | `0x54` | `PARAMS` | R | `[7:0]` `AW`, `[11:8]` log2 `LB_PIX`, `[15:12]` log2 `LINES`, `[23:16]` `DW` |
+| `0x58` | `DEC_PARAMS` | R | `[2:0]` the decoders built (JPEG, MPEG-2, H.264); `[12:8]`, `[20:16]`, `[28:24]` their `NSLOT`s, 0 for one not built |
+| `0x5C` | `DEC_LAYOUT` | R | `[6:0]` `DEC_TW`, `[14:8]` `DEC_TH`, `[28:16]` `FRAME_ROWS`: a slot is `FRAME_ROWS` × 4 096 bytes |
+| `0x60` | `FB_JPEG` | R/W lanes | `[AW-1:3]` where JPEG's frame region starts. Changed only while its decoder is idle or reset |
+| `0x64` | `FB_MPEG2` | R/W lanes | the same for MPEG-2 |
+| `0x68` | `FB_H264` | R/W lanes | the same for H.264 |
+| `0x6C` | `DEC_STATUS` | R | `[7:0]`, `[15:8]`, `[23:16]` each decoder's status byte (sticky until RESET); `[26:24]` each is fetching a chunk; `[30:28]` each one's stream is done |
+| `0x70` | `PIC_SIZE` | R | the last picture a DEC_WAIT took: `[11:0]` width, `[27:16]` height (after cropping) |
+| `0x74` | `PIC_INFO` | R | `[3:0]` its slot, `[5:4]` format (0 grey, 1 4:2:0, 2 4:2:2, 3 4:4:4), `[7:6]` decoder, `[8]` PICTURE: the last DEC_WAIT took one, `[9]` ENDED: it found the stream's end, `[22:16]` and `[30:24]` the crop origin x and y (H.264; 0 otherwise) |
+| `0x78` | `PIC_POC` | R | its order count: the decoder's `disp_poc` |
+| `0x7C` | `DEC_ERR` | R | the refusal the engine halted on (error 5): `[7:0]` the status, `[9:8]` the decoder |
+| `0x80` | `DEC_HELD0` | R | the slots the GPU holds: `[15:0]` JPEG's, `[31:16]` MPEG-2's |
+| `0x84` | `DEC_HELD1` | R | `[15:0]` H.264's |
 
 Every field is as wide as what it holds. Every register a program can
 write reads zero after reset: the display is off and the engine
@@ -181,7 +208,10 @@ the engine idle, or after a RESET.
 
 Writing `CTRL[1]` resets the engine — command in hand, pipeline, row
 buffer tags, HALTED and its code — and sets `CMD_HEAD` and `CMD_TAIL` to
-0, on the same edge. It waits for the engine's request on the master
+0, on the same edge. It resets every decoder built too, with its DMA and
+bridge (each once its request and burst under way are over, then held
+in reset for 16 clocks): their status, their streams, and every slot
+goes back to its decoder; the frame bases are kept. It waits for the engine's request on the master
 port, if one is out, to be answered: a request is never withdrawn.
 `CTRL[1]` reads 1 until it is over; a program waits for that before it
 writes the ring again from offset 0. The surfaces are kept (a program
@@ -206,7 +236,11 @@ y, **signed**, and `[47:32]` width and `[63:48]` height, unsigned.
 | `0x06` | FLIP | 1 | w0 `[8]` WAIT, `[63:33]` the new display base (bit 32 is ignored) |
 | `0x07` | WAIT_VSYNC | 1 | |
 | `0x08` | FENCE | 1 | w0 `[63:32]` a value |
-| others | — | 1 | the engine halts with error 1. `0x10` to `0x1F` are reserved for the decoders (*Plugging in the decoders*) |
+| `0x10` | DEC_START | 2 | w0 `[9:8]` decoder, `[12]` LAST, `[63:32]` the bitstream; w1 `[31:0]` its length (*The decoders*) |
+| `0x11` | DEC_WAIT | 1 | w0 `[9:8]` decoder |
+| `0x12` | YUV_BLIT | 3 | w0 `[9:8]` decoder, `[10]` BILINEAR, `[11]` SLOT given, `[15:12]` slot, `[17:16]` matrix; w1 the destination rectangle; w2 the source rectangle, in the picture |
+| `0x13` | DEC_RELEASE | 1 | w0 `[9:8]` decoder, `[11]` SLOT given, `[15:12]` slot |
+| others | — | 1 | the engine halts with error 1. `0x14` to `0x1F` stay reserved for the decoders |
 
 A **surface** is {base, stride, width, height}: pixel (x, y) is the
 two bytes at `base + y * stride + 2 * x`, little-endian. Base and
@@ -289,8 +323,11 @@ RESET.
 | code | |
 |---|---|
 | 1 | an opcode not in the table |
-| 2 | SCALE: the source is wider than `LB_PIX - 3` or higher than 16 383 |
-| 3 | SCALE: the source rectangle is not inside the source surface |
+| 2 | SCALE: the source is wider than `LB_PIX - 3` or higher than 16 383; YUV_BLIT: wider than `LB_PIX - 7` |
+| 3 | SCALE: the source rectangle is not inside the source surface; YUV_BLIT: not inside the picture |
+| 4 | a decoder command naming a decoder not built |
+| 5 | DEC_WAIT: the decoder refused the stream (`DEC_ERR`) |
+| 6 | YUV_BLIT, DEC_RELEASE: the slot given is not one the GPU holds |
 
 ## The arithmetic
 
@@ -414,7 +451,11 @@ between a bus's bits.
 **One master port, one request at a time.** Inside, `gpu2d_arb` takes
 the lowest-numbered client asking when the port is free, copies its
 request into the port's registers and holds it to `m_ready`: client 0
-is the display's fetch, client 1 the engine. A request is never changed
+is the display's fetch, clients 1 to 3 the decoders (JPEG, MPEG-2,
+H.264; a client not built never asks), client 4 the engine. A decoder's
+traffic is bounded by its own 16-bit ports and its pace, so it is put
+ahead of the engine: a blit waits, a decoder writing a picture does
+not. A request is never changed
 or withdrawn before its answer, whatever the clients do (a reset
 included). The registered hand-over costs a clock: a transfer is at
 least two.
@@ -422,9 +463,9 @@ least two.
 The display asks only while a line buffer is free: in step with the
 raster that is one line's fetch a line period, and the engine gets
 every clock the display leaves; a display that has fallen behind asks
-all the time and holds the engine off until it catches up (*The
-display's margin* measures both). Both are reads of whole
-doublewords and writes under their lanes, aligned.
+all the time and holds the engine and the decoders off until it
+catches up (*The display's margin* measures both). All are reads of
+whole doublewords and writes under their lanes, aligned.
 
 **What the SoC must give the port** (*Integration*): priority over the
 CPU or a bounded wait, and a bridge to the SDRAM that keeps sequential
@@ -499,59 +540,276 @@ the part and of a bridge that does not exist yet; the real controller
 The figures for 1280 lines are the 24-line figures, not a measurement of
 a whole frame.
 
-## Plugging in the decoders
+**With the decoders running.** `scanout_margin_with_the_decoders_running`
+repeats the four-line, tenth-share run with JPEG and MPEG-2 built and
+MPEG-2 (`ipb_64x48`, again and again) decoding beside the drawing, each
+picture waited for, blitted bilinearly to 96 x 72 into the engine's
+surface and given back. Measured on 10 December 2026, two frames on
+every run of the tests and six in the ignored
+`scanout_margin_with_the_decoders_measured_longer`:
 
-**Not built this round; designed for.** The video decoders
-(`h264_dec` behind `h264_accel` today; `jpeg_dec` and `mpeg2_dec` to
-come) are to belong to the GPU, not the CPU: the GPU starts a decode,
-waits for a picture, converts it to RGB565, scales it into a
-framebuffer rectangle and releases the slot. What that needs, and where
-it goes:
+| lines buffered | other master | frames | lines due | late | slack, least / mean | a line's fetch, mean / most | doublewords: display / decoders / engine |
+|---|---|---|---|---|---|---|---|
+| 4 | 10 % | 2 | 25 | **0** | 2 743 / 3 290 | 905 / 1 101 | 8 640 / 1 482 / 746 |
+| 4 | 10 % | 6 | 121 | **0** | 2 743 / 3 260 | 902 / 1 101 | 25 920 / 4 551 / 1 635 |
+| 2 | 10 % | 6 | 121 | **0** | 197 / 744 | 901 / 1 083 | 25 920 / 4 561 / 1 644 |
+| 4 | 25 % | 6 | 121 | **0** | 2 333 / 2 863 | 1 206 / 1 511 | 25 920 / 1 943 / 858 |
+| 2 | 25 % | 6 | 121 | 37, and **no pixel wrong** | — / 429 | 1 203 / 1 499 | 25 920 / 1 950 / 858 |
 
-* **A client of the arbiter per decoder.** `gpu2d_arb` takes any
-  number of clients (`NC`), and a client port has `h264_accel`'s
-  master-port handshake: request/ready, 64-bit data with byte lanes,
-  one at a time, held to its answer. It takes a doubleword address
-  (`m_addr[AW-1:3]`) where `h264_accel` drives a 64-bit byte address,
-  which is wiring. A decoder joins as client 1, ahead of the engine and behind
-  the display, and the engine moves to the last number. The decoder's
-  traffic is bounded by its own speed; the display's priority is
-  unchanged, so its margin above is what is left *after* the decoder's
-  share is taken as part of "another master" — the measurement to
-  repeat when one is plugged in.
-* **Control from the command ring**, opcodes `0x10` to `0x1F`
-  (reserved; error 1 today):
+The display's figures are the drawing-only runs' within a few clocks
+(least slack 2 743 and 197 at a tenth, the same): the decoders sit
+behind the display in the arbiter and take what it leaves, as the
+engine does, and the same configurations hold or miss. The decoders and
+the engine together moved far less here than the engine alone did in
+the drawing-only runs (17 648 doublewords in six frames at a tenth),
+and that is the program, not the arbiter: the ring puts every drawing
+command behind a DEC_WAIT, so the engine sits idle while MPEG-2 decodes
+the next picture, and the decoder's own pace — one request at a time
+through its bridge, each read paying the SDRAM model's latency — sets
+it: 4 551 doublewords in 2.16 ms, 17 MB/s. *A reading of the figures;
+the decoder's pace against this memory was not measured apart.* What
+the decoders took is small also because the pictures are 64 x 48; *How
+YUV_BLIT runs* has the arithmetic for full size.
 
-  | op | name | what |
-  |---|---|---|
-  | `0x10` | DEC_START | a decoder's bitstream address and length, LAST: what `h264_accel`'s BS_ADDR, BS_LEN and CTRL.START do |
-  | `0x11` | DEC_WAIT | wait until the decoder offers a picture; latch its slot (its DISP) |
-  | `0x12` | YUV_BLIT | a picture in a frame slot to a destination rectangle: the slot's crop rectangle, the destination rectangle, nearest or bilinear, the matrix |
-  | `0x13` | DEC_RELEASE | give the slot back (its RELEASE) |
+## The decoders
 
-  The decoder's registers become the GPU's to drive, over an internal
-  port, so the CPU sees one device; the decoder's interrupt becomes a
-  PEND bit.
-* **YUV_BLIT is a different row loader, and the rest of the datapath
-  is unchanged.** A source row is fetched from the decoder's tiled
-  4:2:0 layout — `frame_addr`'s formula, which `h264_accel`'s README
-  writes out for a program: tile lines of 32 bytes, four doublewords,
-  consecutive tiles in other banks — luma and the chroma row it pairs
-  with, converted by `ycbcr_rgb` (`frame_scanout`'s, instantiated, with
-  its integer arithmetic held to ffmpeg's within one) with the chroma
-  replicated, and written into the row buffers as RGB565. From the row
-  buffers on, the scaler, packer and writes are SCALE's. The row
-  buffers' tags would carry the slot as well as the row.
-* **Cost, to be measured then:** a 720 x 1280 picture at 30 frames a
-  second is 27.6 Mpixel/s through a pipeline that takes one a clock;
-  its reads are four doublewords a tile line (a sequential run broken
-  at every tile, so each fourth read pays a new burst in the model
-  above) and its writes 2 bytes a pixel, which beside the display's 86
-  MB/s is more than 200 MB/s holds at 100 MHz — the same arithmetic
-  that made `frame_scanout`'s README conclude 720p60 output wants a
-  166 MHz SDRAM clock. A decoded picture shown 1:1 without a blit
-  (scanning the YUV slot directly) is what `frame_scanout` does, and
-  is the cheaper path for full-screen video.
+**Built this round, in simulation only.** The video decoders belong to
+the GPU, not to the CPU: a program says "decode this stream from RAM,
+wait for a picture, convert and scale it into this rectangle, give the
+slot back" in the command ring, and never touches a decoder. Each is a
+parameter: `EN_JPEG` builds [`jpeg_dec`](../jpeg_dec/README.md),
+`EN_MPEG2` [`mpeg2_dec`](../mpeg2_dec/README.md), `EN_H264`
+[`h264_dec`](../h264_dec/README.md) — at 0 nothing of it is built, and
+its sources are not even needed (the tests elaborate a build without
+them). The decoders are instantiated unchanged.
+
+```text
+  ring: DEC_START ──► gpu2d_dec: DMA ─► in_byte ─► decoder ─► port 0 writes ─► collector ─┐
+        DEC_WAIT  ◄── the offer (once its last write is in memory) ◄─ disp_*               ├─► arbiter
+        YUV_BLIT  ──► row loader: tiled Y, Cb, Cr ─► gpu2d_ycc ─► row buffers ─► SCALE     │   client 1..3
+        DEC_RELEASE ─► rel_*                        port 1 reads ◄─ hand-over ◄────────────┘
+```
+
+### Each decoder: `gpu2d_dec`
+
+One module wraps whichever decoder `KIND` names. All three have one
+shape — a byte stream in, two 16-bit `sdram_burst` client ports (port 0
+writes, port 1 reads), the `disp`/`rel` handshake and a status byte —
+and around it `gpu2d_dec` is `h264_accel`'s bridge written again (its
+README, "The master port" and "Ordering"; not an instance of it):
+
+* a **DMA** that reads the chunk DEC_START gave, a doubleword a request
+  (all eight lanes), into `in_byte`, `in_last` with the final byte when
+  LAST was set;
+* port 0's **write bursts collected** whole (up to 16 words, five
+  doublewords, a byte mask) and written a doubleword a request under
+  the lanes they cover;
+* port 1's **read bursts** read a doubleword a request and handed over a
+  word a clock;
+* one **sequencer** serving one of those at a time, start to finish. A
+  read command is taken only when no collected write waits, so every
+  write that joined before a read has been answered before the read's
+  first request — the one ordering the decoders need (a reference read
+  of picture n + 1 after every write of picture n).
+
+The decoder's word address w (`frame_addr`'s `{row, bank, column}`) is
+the byte `FB_x + 2 w`: the decoder's **frame region** starts at its
+`FB_JPEG`, `FB_MPEG2` or `FB_H264` register, doubleword aligned, and is
+`NSLOT × FRAME_ROWS × 4 096` bytes (`DEC_LAYOUT` has `FRAME_ROWS`;
+`frame_addr`'s README the formula):
+
+| layout (`DEC_TW` x `DEC_TH`) | a slot | JPEG (3 slots) | MPEG-2 (5) | H.264 (6) |
+|---|---|---|---|---|
+| 40 x 23, 1280 x 720 (the default) | 1 400 KiB | 4.1 MiB | 6.8 MiB | 8.2 MiB |
+| 23 x 40, 720 x 1280 | 1 440 KiB | 4.2 MiB | 7.0 MiB | 8.4 MiB |
+| 2 x 2, 64 x 64 (the tests) | 16 KiB | 48 KiB | 80 KiB | 96 KiB |
+
+*Arithmetic from `frame_addr`'s formula, not measured beyond the tests'
+layout.* All three decoders share the one layout, so it must hold the
+largest picture any of them will decode.
+
+**The offer.** The engine sees a decoder's picture only once every
+write the decoder made before offering it has been answered: if the
+collector is not empty in the clock the offer rises, the offer stays
+hidden until it is. *As first written the rule was `h264_accel`'s — a
+register set at the offer's rising edge — and that register is set a
+clock late: in the rising clock itself the offer showed. A CPU reading
+a register is unlikely to land in that one clock; the engine, waiting
+in DEC_WAIT, always did, and the JPEG test's 4:4:4 image was blitted
+with its last Cr row still in the collector (16 bytes differed). The
+collector is now looked at in that clock too.* (`h264_accel`'s `vis`
+has the same one-clock window; its README's third fault is the shape of
+it. Not changed here: not this package.)
+
+**The stream's end.** A decoder is *done* once the byte marked last
+has gone in and nothing has happened for a while — no request, no
+burst, no command from the decoder, no picture offered: 8 192 clocks
+for JPEG and MPEG-2, `H264_EOS_WAIT` + 4 096 for H.264 (`h264_accel`'s
+DONE, for its reasons). It is a count of quiet clocks because the
+decoders have no "idle" output.
+
+**A refusal** is a status bit that says a picture or stream was not
+decoded: bits 0–4 for JPEG and MPEG-2 (their READMEs, "What it
+refuses"), bit 0 for H.264. JPEG's bit 5 (a restart out of sequence,
+decoded anyway) and H.264's informational bits are not refusals. The
+status is sticky until a RESET.
+
+### The commands
+
+| op | name | words | fields |
+|---|---|---|---|
+| `0x10` | DEC_START | 2 | w0 `[9:8]` decoder (0 JPEG, 1 MPEG-2, 2 H.264), `[12]` LAST, `[63:32]` the bitstream's first byte (any alignment); w1 `[31:0]` its length in bytes |
+| `0x11` | DEC_WAIT | 1 | w0 `[9:8]` decoder |
+| `0x12` | YUV_BLIT | 3 | w0 `[9:8]` decoder, `[10]` BILINEAR, `[11]` SLOT given, `[15:12]` the slot, `[16]` BT.709 (else BT.601), `[17]` FULL range (else limited); w1 the destination rectangle; w2 the source rectangle, in the picture |
+| `0x13` | DEC_RELEASE | 1 | w0 `[9:8]` decoder, `[11]` SLOT given, `[15:12]` the slot |
+
+**DEC_START** waits until the decoder has taken every byte of the chunk
+before (and is out of reset), then hands it this chunk. A zero length
+does nothing. A stream may come in chunks, LAST on the final one only;
+between chunks the decoder waits for bytes. A new stream after a LAST
+one is another DEC_START (each decoder takes a byte after `in_last` as
+the start of a new stream; their READMEs).
+
+**DEC_WAIT** waits, and ends with the first of:
+
+1. the decoder **offers a picture**: the GPU takes it (`disp_ready`) and
+   it becomes the decoder's *current picture*; `PIC_SIZE`, `PIC_INFO`
+   (PICTURE set) and `PIC_POC` describe it; PEND.PIC rises;
+2. a **refusal** is in the status: the engine halts with error 5,
+   `DEC_ERR` holding the decoder and its status; PEND.DECERR rose when
+   the bit did;
+3. the stream is **done**: `PIC_INFO` has ENDED set and PICTURE clear
+   (its other fields keep the last picture's); PEND.PIC rises.
+
+A picture first: a refused JPEG image in a Motion JPEG stream is
+reported by the first DEC_WAIT that finds no picture offered, and the
+status stays set, so every DEC_WAIT after that finds it too until a
+RESET. A DEC_WAIT with no stream started waits until a RESET.
+
+**YUV_BLIT** is SCALE whose source is a decoded picture: the current
+picture of the decoder (SLOT clear), or the slot given (SLOT set), which
+must be one the GPU holds — taken by a DEC_WAIT and not given back —
+else error 6. With SLOT clear and no current picture (none taken yet,
+or given back, or the stream ended) it does nothing: so a program may
+queue "DEC_WAIT, YUV_BLIT, DEC_RELEASE" for more pictures than the
+stream has, and the extra ones do nothing. The source rectangle is in
+the picture's own coordinates — (0, 0) its top left, after H.264's
+cropping — and must lie inside it (error 3) and be at most `LB_PIX - 7`
+pixels wide and 16 383 high (error 2); everything else — the
+destination, its clipping, nearest and bilinear, the arithmetic — is
+SCALE's (*The arithmetic*), on pixels converted as below. No key.
+
+**DEC_RELEASE** gives a slot back to the decoder: the current picture
+(SLOT clear; nothing if there is none) or the slot given, which must be
+held (error 6). Giving back the current picture leaves none.
+
+Commands are still one at a time and in order, so "DEC_WAIT, YUV_BLIT,
+DEC_RELEASE, FLIP with WAIT" plays a video: the slot is given back as
+soon as its picture is in the RGB565 back buffer.
+
+| code | |
+|---|---|
+| 4 | a decoder command naming a decoder that was not built (or decoder 3) |
+| 5 | DEC_WAIT: the decoder refused the stream; `DEC_ERR` says which and its status |
+| 6 | YUV_BLIT or DEC_RELEASE: the slot given is not held |
+
+### The colour conversion
+
+**As defined here and held to exactly** by the test's reference.
+Integers throughout; `>>` an arithmetic shift; `clip` limits to
+0..255; `/` rounds down.
+
+```text
+R8 = clip((KY * (Y - Y0) + KRV * (Cr - 128) + 2048) >> 12)
+G8 = clip((KY * (Y - Y0) - KGU * (Cb - 128) - KGV * (Cr - 128) + 2048) >> 12)
+B8 = clip((KY * (Y - Y0) + KBU * (Cb - 128) + 2048) >> 12)
+
+r5 = (31 * R8 + 127) / 255     g6 = (63 * G8 + 127) / 255     b5 = (31 * B8 + 127) / 255
+```
+
+| `[17:16]` | matrix | Y0 | KY | KRV | KGU | KGV | KBU |
+|---|---|---|---|---|---|---|---|
+| 0 | BT.601, limited | 16 | 4769 | 6537 | 1605 | 3330 | 8263 |
+| 1 | BT.709, limited | 16 | 4769 | 7343 | 873 | 2183 | 8652 |
+| 2 | BT.601, full (JFIF) | 0 | 4096 | 5743 | 1410 | 2925 | 7258 |
+| 3 | BT.709, full | 0 | 4096 | 6450 | 767 | 1917 | 7601 |
+
+The constants are the real coefficients times 4 096, rounded to the
+nearest: KY = 255/219 (limited) or 1, KRV = 2(1 − Kr)·s, KGU =
+2Kb(1 − Kb)/Kg·s, KGV = 2Kr(1 − Kr)/Kg·s, KBU = 2(1 − Kb)·s, with s =
+255/224 (limited) or 1, Kr, Kb = 0.299, 0.114 (BT.601) or 0.2126,
+0.0722 (BT.709), Kg = 1 − Kr − Kb. **Limited range is `frame_scanout`'s
+`ycbcr_rgb` exactly** (same constants, same rounding, same clip): the
+same R8, G8, B8 for every input. `gpu2d_ycc` is a module of its own,
+not an instance of `ycbcr_rgb`, because the matrix and range are chosen
+per command and `ycbcr_rgb` fixes its matrix as a parameter and has no
+full range.
+
+**Narrowing to RGB565 rounds to the nearest** (no quotient is ever a
+tie: 255 is odd), so that `vid_r`'s widening `{r5, r5[4:2]}` gives back
+the 8-bit value within its step. The hardware computes t / 255 as
+`(t + (t >> 8) + 1) >> 8`, which equals it for every t that occurs
+(`the_colour_constants_are_the_formulas` tries all of them).
+
+**Which matrix**: the program's choice. JPEG (JFIF) is BT.601 full
+range, 2; MPEG-2 and H.264 are limited range, BT.601 for standard
+definition and BT.709 for high, as their sequence headers' colour
+descriptions say when they say anything (the GPU does not read them).
+
+**Chroma siting and upsampling: the chroma sample that covers the
+pixel, repeated.** For luma pixel (x, y) of the frame (crop origin
+included):
+
+| format | chroma sample |
+|---|---|
+| grey (JPEG) | Cb = Cr = 128: the chroma planes are not read |
+| 4:2:0 (all three) | (x / 2, y / 2) |
+| 4:2:2 (JPEG) | (x / 2, y) |
+| 4:4:4 (JPEG) | (x, y) |
+
+That is nearest-neighbour upsampling with the chroma sample taken as
+covering the two (or four) luma samples it was made from — JPEG's
+centred siting and MPEG-2's and H.264's left (co-sited horizontally)
+siting are not told apart, and no chroma is interpolated. A 4:2:0
+picture's colour edges are therefore two pixels wide where ffmpeg's
+default scaler would blend them. Conversion happens at the source's
+resolution, before scaling: the bilinear filter then blends RGB565
+pixels, as SCALE does.
+
+### How YUV_BLIT runs
+
+A different row loader, and the rest of the datapath SCALE's. For a
+source row it reads, per eight luma samples, one doubleword of luma
+(a tile line is four doublewords, so a doubleword never crosses a tile)
+and, when the format needs a new one, one doubleword of Cb and one of
+Cr (every luma doubleword at 4:4:4, every other at 4:2:x, none for
+grey); each address is `frame_addr`'s, instantiated in the engine. It
+feeds the eight pixels a clock each into `gpu2d_ycc` (three clocked
+steps), gathers four converted pixels into each row buffer bank's word
+and writes them. The row buffers' first pixel may now be anywhere in a
+doubleword (0 to 7), which is why the source may be `LB_PIX - 7` wide.
+The row buffers' tags hold the source row as for SCALE; they are
+invalidated at every SCALE and YUV_BLIT.
+
+The loader does not overlap its reads with its conversion: eight pixels
+cost their one to three reads (each two clocks or more on the arbiter)
+and eight clocks, so a source row of 4:2:0 costs about two clocks a
+pixel at best (two set-up clocks and a two-clock read for each doubleword, eight clocks to convert) before the scaler's own clock a pixel. *Arithmetic, not
+measured.* At 720 x 1280 and 30 pictures a second that is some 55 M
+clocks a second of row loading, 55 % of 100 MHz, plus the writes — the
+same conclusion the cost paragraph in the earlier plan reached: a blit
+of full-size video at full rate wants the loader overlapped, or the
+picture scanned out directly (*Not done*).
+
+### What the CPU sees
+
+The decoders' registers are the GPU's: the CPU sets the frame bases
+once, and then reads `PIC_*` only if it wants to know the picture's size
+or whether the stream ended. `DEC_STATUS` shows each decoder's status
+byte, whether it is fetching and whether its stream is done;
+`DEC_HELD0`/`1` the slots the GPU holds. RESET resets the decoders with
+the engine: their state, the DMA, the bridges, and every slot goes back
+to its decoder (`CTRL[1]` reads 1 until all of them are out of reset).
 
 ## Integration
 
@@ -564,11 +822,22 @@ What a SoC needs to give it, `examples/rv64_soc` first:
   granted request to its `ready` (neither side withdraws one), with
   priority over the CPU's data port — the display's margin depends on
   how long the GPU waits behind the CPU — and a write visible to every
-  later read once its `ready` is seen (FENCE relies on it).
+  later read once its `ready` is seen (FENCE relies on it, and so do the
+  decoders: a reference read after the write of its picture, and a
+  picture offered only once its last write is answered). An
+  interconnect that let a later read pass a posted write would break
+  both.
 * The panel's `pix_clk` from the DSI client's clocking, and its reset.
 * Memory: a 720 x 1280 RGB565 framebuffer is 1 843 200 bytes; double
   buffering twice that, plus the ring (a few KiB) and whatever surfaces
-  the software draws from.
+  the software draws from. With decoders, each one's frame region
+  (*The decoders*: 4.1 MiB for JPEG, 6.8 MiB for MPEG-2, 8.2 MiB for
+  H.264 at the default 1280 x 720 layout) and room for the bitstreams;
+  the frame bases and the bitstreams in RAM the GPU's master port
+  reaches, uncached for the CPU or flushed before DEC_START.
+* A build choice: which decoders, the layout (`DEC_TW`, `DEC_TH`) for
+  the largest picture, and the slots. *Resources* says what fits the
+  XC7A100T beside the core.
 * For Linux: the framebuffers uncached or written through (the core has
   no cache today), and a device-tree node with `reg` and `interrupts`.
 
@@ -599,6 +868,50 @@ and a multiplexer into a row buffer's address in one clock) and
 `e_addr`'s 29-bit sum; registering the sample one stage earlier, and
 the ring address, are the changes if the routed figure asks for them.
 
+### With the decoders
+
+The same command with `frame_addr.v`, the decoders' sources (as their
+manifests list them), `gpu2d_ycc.v` and `gpu2d_dec.v` added, and the
+parameters below, at the defaults otherwise (`DEC_TW` 40, `DEC_TH` 23,
+slots 3, 5 and 6, H.264 Constrained Baseline), 10 December 2026 on
+`master` at `10b19cbc` (the banked deblocker) with this work on top, the
+default memory mapping, a release build of the flow:
+
+| build | LUT6 | flip-flops | `CARRY4` | block RAM (36 + 18) | `DSP48E1` | depth | time |
+|---|---|---|---|---|---|---|---|
+| no decoder (the default) | 6 661 | 2 778 | 508 | 2 + 4 | 8 | 10 | 2 s |
+| `EN_JPEG` + `EN_MPEG2` | **20 033** | 8 803 | 1 578 | 2 + 5 | 30 | 12 | 8 s |
+| `EN_H264` alone | 39 277 | 16 243 | 2 936 | 28 + 12 | 26 | 10 | 28 s |
+| all three | **52 182** | 21 895 | 3 943 | 28 + 13 | 39 | 11 | 32 s |
+
+The decoder-less build is 472 lookup tables more than the GPU before
+this work (6 189, the same sources mapped by the same build of the
+flow): the decoder commands' decode and the registers; YUV_BLIT's row
+loader, `frame_addr` and `gpu2d_ycc` are not built when no decoder is
+(1 117 more, and 9 DSP blocks, when they were). JPEG and MPEG-2 add
+13 372 to that, of which their READMEs give 3 464 and 6 999 to the
+decoders themselves — so about 2 900 are the two bridges, the loader
+and the converter (*mapped together; not separated*).
+
+**The XC7A100T, with the SoC's core** (an estimate: figures measured
+apart, by the same flow, never placed together):
+
+| | LUT6 | of 63 400 |
+|---|---|---|
+| GPU with JPEG and MPEG-2 | 20 033 | |
+| `rv64imac` (~10 400) and CLINT, PLIC, 16550 (~2 400) | ~12 800 | |
+| **sum** | **~32 800** | **52 %: fits**, before the memory controller and the boot ROM |
+| GPU with all three | 52 182 | |
+| **sum** | **~65 000** | **102 %: does not fit**, by some 1 600 before anything else |
+| GPU with H.264 alone | 39 277 | |
+| **sum** | **~52 100** | 82 % |
+
+So on the 100T the system can have JPEG and MPEG-2, or H.264 (Constrained
+Baseline) alone, but not all three; all three want the XC7A200T or a
+smaller H.264. Block RAM and DSP blocks are not the limit (41 of 135
+RAMB36 and 39 of 240 DSP for all three). **Mapped only**: none of these
+was placed or routed; the GPU's 405 pins need a harness first.
+
 ## What is checked
 
 By `tests/ip_gpu2d.rs`, in simulation, release build, on the date
@@ -626,6 +939,30 @@ was taken at.
 | the display: every pixel of 30 frames each run, aligned, panned by one to three pixels, down by lines with a stride wider than the line, a wrapping ring, off; each frame shown with the configuration committed; at a pixel a clock and one in two | `display_shows_every_pixel` | |
 | double buffering by FLIP with WAIT: every frame shown is a whole finished picture, in order, all of them shown; WAIT_VSYNC waits; the CPU committing at random instants shows from the next frame and stays | `flips_only_at_vsync` | |
 | the margin above, no line late at 4 and at 2 lines buffered with the other master at 10 %, UNDERRUNS and PEND agreeing with the test's own timing of every line | `scanout_margin_under_sdram_bandwidth` | a whole 1280-line frame; the real controller |
+
+The decoders, by the same file (*The decoders*). A **probe** copies
+each picture's planes out of the memory model in the clock the engine
+takes it, through the frame layout written again in the test; the
+reference renderer converts and scales that copy, so every byte
+YUV_BLIT writes is held to *The colour conversion* exactly, and the copy
+itself is held to **ffmpeg's decode** of the same file (committed beside
+it): within 2 for JPEG and 3 for MPEG-2, each decoder's own tolerance
+(their READMEs), and by md5 for H.264, which is bit exact. Every write
+on the master port is checked for who made it — a decoder's only inside
+its own frame region, nothing else inside any — and the regions are
+then left out of the byte-for-byte comparison, which still covers
+every other byte of memory.
+
+| claim | test | what it would not catch |
+|---|---|---|
+| JPEG through the GPU: grey at 27x19, 4:2:0 at 37x21, 4:2:2 in ffmpeg's and cjpeg's layouts, 4:4:4 in both, a four-picture Motion JPEG stream through three slots; three blits a picture — 1:1, a crop scaled bilinearly, a quarter scaled up off the surface's left and bottom edges — in all four matrices; the stream's end; PIC_SIZE, PIC_INFO, PEND.PIC; the memory stalling three clocks in ten | `jpeg_images_decode_through_the_gpu`: 10 pictures, every one within 1 of ffmpeg | pictures wider than 48; a crop origin (JPEG has none) |
+| MPEG-2 through the GPU — I, P and B pictures shown out of decoding order, and a size of whole macroblocks plus a part — with a Motion JPEG stream decoding beside it, the two waited for in turn; order counts; the end | `mpeg2_streams_decode_through_the_gpu`: `ipb_64x48`, `odd_40x24`, and the four JPEG pictures beside each | an ordering fault the timing here never exposes |
+| a video played: each MPEG-2 picture blitted into the back buffer scaled to the panel, its slot given back, FLIP with WAIT; every frame shown from the first flip on is one of the pictures as the reference renders it, whole, in order, none skipped, and every pixel of the stream what memory held | `a_video_plays_with_flip_between_frames` | |
+| a refused stream halts with error 5, `DEC_ERR` the decoder and status, DECERR and ERROR pending, nothing after it drawn; RESET clears the decoder; the next image decodes | `a_refused_stream_halts_with_the_decoders_status`: a progressive JPEG, an MPEG-1 stream | a refusal after a picture of the same stream |
+| a decoder not built (error 4) — and with none built, opcode 0x10 — and a slot not held (error 6), through YUV_BLIT and DEC_RELEASE | `a_decoder_left_out_and_a_bad_slot_halt`, `bad_commands_halt_and_reset_recovers` | |
+| the conversion's constants are the formulas; the narrowing's division and that it has no ties | `the_colour_constants_are_the_formulas` (no simulation) | |
+| the display's margin with JPEG and MPEG-2 built and MPEG-2 decoding and blitting beside the drawing | `scanout_margin_with_the_decoders_running` | a decoder's worst case at full size |
+| H.264, Constrained Baseline: I and P pictures and a cropped one (30 x 18 of 32 x 32), every frame's md5 ffmpeg's, PIC_SIZE the cropped size, the blits byte for byte | `h264_streams_decode_through_the_gpu` (ignored: 27.6 s in a release build), run on 10 December 2026: `intra_32x32_qp26`, `p_32x32_dump`, `crop_30x18`, **10 frames, every one ffmpeg's** | a crop with a left or top offset: no stream here has one; the rest of the Baseline corpus, which `h264_dec`'s own tests decode |
 
 **Against deliberate faults**: `the_bench_catches_deliberate_faults`
 makes each of these one-line changes to the sources in memory and
@@ -660,6 +997,28 @@ head 0 against the old tail, and fetched stale commands.
 `bad_commands_halt_and_reset_recovers` found it (STATUS read BUSY after
 the reset).
 
+`the_video_bench_catches_deliberate_faults` does the same for the
+decoders' part, on every run:
+
+| fault | check | what said so |
+|---|---|---|
+| 4:2:x chroma always from the first half of its doubleword | JPEG | "2200 bytes of memory differ" |
+| the 4:2:0 chroma row not halved | JPEG | "4499 bytes of memory differ" |
+| full range converted with limited range's luma offset | JPEG | "3845 bytes of memory differ" |
+| green narrowed to six bits without rounding | JPEG | "1179 bytes of memory differ" |
+| a picture offered in the clock it rises, its last burst unwritten | the JPEG test as it stands (stalling memory) | "16 bytes of memory differ": the 4:4:4 image's last Cr row |
+| port 1 hands over the word in the next lane | MPEG-2 | "ipb_64x48 picture 1: 214 from ffmpeg's decode": the first P picture |
+| DEC_RELEASE never reaches the decoder | Motion JPEG | "no interrupt in 600000 clocks": the fourth picture never comes with three slots held |
+| the bitstream's bytes from the wrong end of each doubleword | JPEG | "PIC_INFO 0x200": the stream ended with no picture |
+
+The early-offer fault is the bug *The decoders* describes, put back. On
+the quick memory and three images it passed: whether the engine takes
+the offer in that one clock with a write still out depends on the
+memory's timing. It is checked on the run that found it — the JPEG
+test's seven images on the stalling memory — and that it fails there is
+all this says: *a fault this timing-dependent could pass a run with
+other timing.*
+
 Quoted, not measured: the W9825G6KH's timings in the SDRAM model (CAS
 latency 3, tRP and tRCD 2 clocks at 100 MHz, a refresh every 7.8 µs);
 that MIPI DSI video mode carries a timed raster as sync events and
@@ -678,7 +1037,20 @@ Not proved:
 
 ## Not done
 
-* **The decoders**, above.
+* **Faster YUV_BLIT**: the row loader does not overlap its reads with
+  its conversion, and reads each chroma doubleword once per luma row
+  (twice per chroma row at 4:2:0). Overlapping, and keeping a chroma
+  row for the second luma row, are the changes if blits of full-size
+  video are too slow.
+* **Interpolated chroma** (and siting told apart): replication only,
+  above.
+* **Scanning a decoded picture directly** without a blit (what
+  `frame_scanout` does), the cheaper path for full-screen video at 1:1.
+* **The colour description from the stream** (MPEG-2's
+  sequence_display_extension, H.264's VUI): the matrix is the
+  program's choice.
+* **A decoder's frame region below its decode window**: the CPU can
+  read the slots, but nothing stops it writing them.
 * **A valid/ready output** for a command-mode DSI client.
 * **Horizontal wrap**, rotation, alpha blending, lines and text: none
   were asked for; the datapath has room for blending (a fifth stage
