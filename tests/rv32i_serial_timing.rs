@@ -5,8 +5,8 @@
 //! | Test | Target | What it pins |
 //! |------|--------|--------------|
 //! | `the_basys_3_build_meets_100_mhz_with_margin` | Artix-7 `xc7a35t-cpg236`, speed grade 1 | built as `board/basys3.rcf` says, timing-driven: the MCU's whole domain is timed and its routed estimate is at most 9.0 ns of the 10 ns constraint |
-//! | `the_ice40_builds_are_timed` | iCE40 UP5K and HX8K | the longest register-to-register path the analysis finds: at least 13.5 and 35 MHz |
-//! | `the_cynthion_build_keeps_its_divider_while_too_deep` | ECP5 `ecp5-12f-CABGA256` | the mapped depth, at most 13 levels, and that the example's default `SYS_DIV` stays 2 while it is more than 12 |
+//! | `the_ice40_builds_are_timed` | iCE40 UP5K and HX8K | the longest register-to-register path the analysis finds: at least 16 and 46.5 MHz |
+//! | `the_cynthion_build_is_shallow_and_keeps_its_divider` | ECP5 `ecp5-12f-CABGA256` | the mapped depth, at most 9 levels, and that the example's default `SYS_DIV` is 2 whenever it is more than 12 |
 //!
 //! # What is measured and what is not
 //!
@@ -19,7 +19,7 @@
 //! slow-corner delays (`docs/fpga-icestorm.md`: within 3.6 % of nextpnr and
 //! 2.8 % of icetime). The **ECP5** has no delay model in Reticle at all —
 //! `docs/fpga-trellis.md`, "How many nanoseconds" — so all it gives is a
-//! count of lookup-table levels, and whether 13 of them close 60 MHz on the
+//! count of lookup-table levels, and whether 9 of them close 60 MHz on the
 //! LFE5U-12F is not known; the board is what will say.
 //!
 //! All three are counts, not wall-clock times: the same design gives the
@@ -28,10 +28,15 @@
 //! # What these would catch
 //!
 //! - The core or the MCU growing a longer path: the critical path today is
-//!   the core's, from the `state` register through the operand selection
-//!   (the immediate's chunk multiplexer), the ALU's adder, the branch
-//!   condition and `late_trap` back into `state`'s enable, and a change
-//!   that lengthens it, or adds a longer one, moves every figure here.
+//!   the core's register store, from its read port through the operand
+//!   selection, the ALU's adder and the result selection into its own
+//!   write data (the iCE40 analysis names `ram/WDATA`; on the Artix-7, at
+//!   a tighter constraint to make the analysis list it, a `RAMB18E1`'s
+//!   `DOBDO` to the other copy's `DIN`), and a change that lengthens it,
+//!   or adds a longer one, moves every figure here. Until 2026-12-10 it
+//!   was from `state` through the immediate's chunk multiplexer, the
+//!   adder, the branch condition and `late_trap` into `state`'s enable;
+//!   the trap is now decided from flip-flops and the immediate is one.
 //! - The Basys 3 build going back to a divided clock: with `SYS_DIV = 2`
 //!   the MCU sits on a flip-flop's output, which no constraint names, and
 //!   the 7-series analysis then times only the divider — a "1.13 ns of
@@ -40,7 +45,8 @@
 //!   clock pin on general interconnect; each of the three fails on that
 //!   build (the second and third checked by building it, 2026-12-10).
 //! - The Cynthion's divider being dropped to 1 while the depth is above
-//!   the 12 levels the ECP5 was measured to run at 60 MHz.
+//!   the 12 levels the ECP5 was measured to run at 60 MHz. (At 9 levels
+//!   the test allows either; why the default is still 2 is on that test.)
 //!
 //! # What they would not
 //!
@@ -164,10 +170,15 @@ fn number_after(text: &str, key: &str) -> Option<f64> {
 /// the parameters `board/basys3.rcf` names (`SYS_DIV = 1`: the MCU on the
 /// board's 100 MHz) and `--timing-driven`, the routed estimate of the
 /// constrained domain is at most 9.0 ns of 10 ns. Measured 2026-12-10:
-/// **8.27 ns**, 121 MHz, 1.73 ns of slack, on the path from `state`
-/// through the immediate's selection, the ALU's `CARRY4`, the branch
-/// condition and `late_trap` to `state`'s enable — every cell of it the
-/// core's.
+/// **8.43 ns**, 119 MHz, 1.57 ns of slack. That is the default placement
+/// seed, and on this part the seed moves the figure more than the last
+/// change to the core did: over the default seed and seeds 1 to 3
+/// (`--place-seed`), the core before it gave
+/// 8.36, 9.20, 8.59 and 8.27 ns (mean 8.61), and after it 8.43, 7.97,
+/// 8.38 and 8.06 (mean 8.21). The latest path is now the register
+/// store's own read to write, through the operand selection, the ALU's
+/// `CARRY4` and the result selection, and a block RAM's clock-to-out is
+/// a quarter of it; the bound stays at 9.0 for that spread.
 ///
 /// And that domain is the processor's: the estimate is at least 4 ns, and
 /// no clock pin is on general interconnect. With `SYS_DIV = 2` the
@@ -227,15 +238,20 @@ fn the_basys_3_build_meets_100_mhz_with_margin() {
 /// `SYS_DIV = 1` without its serial window (no iCE40 board file: it
 /// measures the processor, not a board), placed and routed for an UP5K and
 /// an HX8K, and the bitstream timed by `icestorm::timing::analyse`.
-/// Measured 2026-12-10: **14.86 MHz** (67.28 ns) on the UP5K and
-/// **39.54 MHz** (25.29 ns) on the HX8K, both on the path from `state`
-/// to `state`'s clock enable through the ALU's adder — 13 lookup tables
-/// and the carry chain. The bounds are a tenth under those.
+/// Measured 2026-12-10: **17.92 MHz** (55.81 ns) on the UP5K and
+/// **51.98 MHz** (19.24 ns) on the HX8K, both ending at the register
+/// store's write data (`ram/WDATA`). The bounds are a tenth under those.
+/// Before the misaligned-branch trap moved to `EXEC2`'s prime and the
+/// immediate became a shift register: 16.66 and 44.60 MHz, on the path
+/// from `state` to `state`'s clock enable through the ALU's adder. With
+/// `--place-seed` 1 to 4 the same core gives 19.90..21.00 and
+/// 48.94..52.59 MHz: the default seed's UP5K figure is the lowest of the
+/// five, and the bounds are against it.
 #[test]
 fn the_ice40_builds_are_timed() {
     let parts = [
-        ("up5k", "ice40-up5k-sg48", 13.5),
-        ("hx8k", "ice40-hx8k-ct256", 35.0),
+        ("up5k", "ice40-up5k-sg48", 16.0),
+        ("hx8k", "ice40-hx8k-ct256", 46.5),
     ];
     let results = jobs::map(&parts, |(name, device, _)| {
         build(
@@ -264,21 +280,33 @@ fn the_ice40_builds_are_timed() {
     }
 }
 
-/// **The Cynthion keeps its divider while the design is deeper than the
-/// ECP5 has been measured to run at 60 MHz.** Reticle's ECP5 flow has no
-/// delay model, so the mapped depth is the only figure: 13 lookup-table
-/// levels, measured 2026-12-10, carry cells included, held here to at most
-/// 13. `docs/fpga-trellis.md` measured 12 levels working at 60 MHz on this
-/// part and 19 failing; so while the depth is above 12, `rv32_mcu_top`'s
-/// default `SYS_DIV` must stay 2 (30 MHz), and this test says so if it is
-/// lowered.
+/// **The Cynthion build is 9 levels deep, and keeps its divider while
+/// it is deeper than the ECP5 has been measured to run at 60 MHz.**
+/// Reticle's ECP5 flow has no delay model, so the mapped depth is the
+/// only figure: 9 lookup-table levels, measured 2026-12-10, carry cells
+/// included, held here to at most 9 (it was 13, then 12, before the
+/// misaligned-branch trap and the immediate came off the path).
+/// `docs/fpga-trellis.md` measured 12 levels working at 60 MHz on this
+/// part and 19 failing, so while the depth is above 12 the default
+/// `SYS_DIV` must be 2 (30 MHz), and this test says so if it is lowered.
 ///
-/// What it would not catch: whether 13 levels close 60 MHz, or 30 — the
-/// board's question. The iCE40 HX8K, a slower fabric than the ECP5's by
-/// Lattice's datasheets (quoted, not measured here), times this design at
-/// 39.5 MHz, which is the reason 30 MHz is expected to hold.
+/// At 9 the rule allows `SYS_DIV = 1`, and the default is still 2, for
+/// three reasons that are evidence rather than levels: (1) the latest
+/// path now starts and ends at a block RAM (the register store's read and
+/// write), and whether the 12-level design that ran at 60 MHz had a block
+/// RAM's clock-to-out on its path was not checked; (2) the iCE40 HX8K,
+/// a slower fabric than the ECP5's by Lattice's datasheets (quoted, not
+/// measured), times this design at 52 MHz, under 60, so it no longer
+/// argues for 60 by itself; (3) nothing of this example has run on a
+/// board yet, and the first run should settle the block RAM contents at
+/// 30 MHz before a failure at 60 could be confused with them. The 60 MHz
+/// build (`--param SYS_DIV=1`) is the board experiment the example's
+/// README describes.
+///
+/// What it would not catch: whether 9 levels close 60 MHz, or 30 — the
+/// board's question.
 #[test]
-fn the_cynthion_build_keeps_its_divider_while_too_deep() {
+fn the_cynthion_build_is_shallow_and_keeps_its_divider() {
     let rcf = example().join("board/cynthion.rcf");
     let Some(log) = build(
         "cynthion",
@@ -293,10 +321,7 @@ fn the_cynthion_build_keeps_its_divider_while_too_deep() {
         .map(|(_, d)| d.trim().parse::<u32>().expect("a depth"))
         .unwrap_or_else(|| panic!("no depth in the report:\n{log}"));
     eprintln!("cynthion: depth {depth}");
-    assert!(
-        depth <= 13,
-        "the example maps to {depth} levels on the ECP5"
-    );
+    assert!(depth <= 9, "the example maps to {depth} levels on the ECP5");
     let top = std::fs::read_to_string(example().join("rtl/rv32_mcu_top.v")).expect("the top");
     let div = top
         .lines()
