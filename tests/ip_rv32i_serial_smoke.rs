@@ -1,0 +1,1125 @@
+//! Directed smoke tests of `ip/cpu/rv32i_serial`, the chunk-serial RV32I
+//! core: hand-assembled programs run on it in the compiled simulator,
+//! their results read back out of memory and compared with values this
+//! file computes for itself.
+//!
+//! These are the package author's tests, kept small on purpose. The
+//! retirement-by-retirement comparison with an instruction-set model is
+//! another layer, in other files; this one is what was run while the core
+//! was written, at every chunk width, so that each width is known to run
+//! real programs at all.
+//!
+//! | Test | What it proves |
+//! |------|----------------|
+//! | `alu_results_at_every_width` | every register-register and register-immediate operation over a table of operand pairs, each result also computed with the destination equal to the first and to the second source, at CHUNK 1, 2, 4 and 8, with and without wait states |
+//! | `shifts_by_every_amount` | SLL, SRL, SRA and their immediate forms by every amount 0..31, into another register and into the source itself |
+//! | `loads_and_stores_every_width_and_offset` | SB, SH, SW at every legal offset and LB, LBU, LH, LHU, LW back, with sign and zero extension |
+//! | `branches_jumps_and_links` | the six branches taken and not, JAL and JALR links and targets, JALR clearing bit 0, AUIPC, LUI |
+//! | `a_recursive_function_on_the_stack` | Fibonacci of 12 by the definition, every frame on a stack |
+//! | `traps_csrs_and_interrupts` | ECALL, EBREAK, an illegal word, misaligned loads, stores, JAL, JALR and a taken branch, each with the `mcause`, `mepc` and `mtval` the privileged manual and `tools/rv32imac_model.py` give; the CSRs read and written; an unknown CSR and a write to a read-only one; the three interrupts with their causes and priority; WFI woken by a line |
+//! | `without_csrs_the_system_opcode_does_nothing` | with CSR = 0, ECALL, EBREAK, MRET and CSR instructions retire as no-ops and the rest of a program runs |
+//! | `cycles_per_instruction_class` | the clocks each class of instruction takes, counted between retirements, equal the formula the README gives, at every width |
+//! | `the_bus_contract_holds` | every run above checks it: a request is never withdrawn, never changes while it waits, and both addresses are word aligned |
+//!
+//! What these would not catch: anything the programs do not do. They are
+//! directed, and the operand tables are small; the model comparison is
+//! where the breadth is.
+
+#![cfg(all(feature = "verilog", feature = "sim"))]
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "bus fields and instruction immediates: each cast is the width the field has"
+)]
+
+#[path = "rv32i_asm/mod.rs"]
+mod asm;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+use reticle::diag::Diagnostics;
+use reticle::ir::Design;
+use reticle::logic::Logic;
+use reticle::sim::NetHandle;
+use reticle::sim::compiled::{CompileOptions, CompiledSim};
+use reticle::source::SourceMap;
+use reticle::verilog::{Dialect, ElabOptions, NoIncludes, elaborate, parse_source};
+
+const SOURCE: &str = "ip/cpu/rv32i_serial/rtl/rv32i_serial.v";
+
+const DEV_HALT: u32 = 0xF000_0000;
+const DEV_IRQ: u32 = 0xF000_0008;
+const DEV_ARM: u32 = 0xF000_000C;
+
+/// Where the programs put their results.
+const RESULTS: u32 = 0x8000;
+/// Scratch memory the load and store tests use.
+const SCRATCH: u32 = 0xA000;
+/// The trap handler's log.
+const LOG: u32 = 0xC000;
+/// A stack, growing down from here.
+const STACK: u32 = 0xFF00;
+/// Words of RAM: 64 KiB.
+const RAM_WORDS: usize = 16384;
+
+const WIDTHS: [u32; 4] = [1, 2, 4, 8];
+
+// ---------------------------------------------------------------------------
+// The core and a bench around it
+// ---------------------------------------------------------------------------
+
+fn source() -> Option<String> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(SOURCE);
+    match fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            println!("skipping: {SOURCE} is not in this copy of the crate");
+            None
+        }
+    }
+}
+
+fn design(text: &str, chunk: u32, csr: u32, rvfi: u32) -> Design {
+    let mut map = SourceMap::new();
+    let mut diags = Diagnostics::new();
+    let id = map.add(SOURCE.to_owned(), text).expect("the source fits");
+    let parsed = parse_source(
+        &mut map,
+        id,
+        Dialect::Verilog2005,
+        &mut NoIncludes,
+        &mut diags,
+    );
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    let options = ElabOptions::new(Dialect::Verilog2005)
+        .with_top("rv32i_serial")
+        .with_param("CHUNK", chunk.to_string().as_str())
+        .with_param("CSR", csr.to_string().as_str())
+        .with_param("RVFI", rvfi.to_string().as_str());
+    let design = elaborate(&[&parsed], &options, &mut diags);
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    design.expect("a design")
+}
+
+/// xorshift64*, so a failure names a seed.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+}
+
+struct Nets {
+    imem_addr: NetHandle,
+    imem_req: NetHandle,
+    imem_ready: NetHandle,
+    imem_rdata: NetHandle,
+    dmem_addr: NetHandle,
+    dmem_req: NetHandle,
+    dmem_we: NetHandle,
+    dmem_be: NetHandle,
+    dmem_wdata: NetHandle,
+    dmem_ready: NetHandle,
+    dmem_rdata: NetHandle,
+    irq: [NetHandle; 3],
+    rst_n: NetHandle,
+    dbg_retire: NetHandle,
+    dbg_trap: NetHandle,
+}
+
+struct Bench<'d> {
+    sim: CompiledSim<'d>,
+    n: Nets,
+    ram: Vec<u32>,
+    halted: Option<u32>,
+    /// The interrupt lines, bit 0 software, bit 1 timer, bit 2 external.
+    lines: u32,
+    /// Lines to raise `ARM_DELAY` cycles after the program asks.
+    arm: u32,
+    arm_at: u64,
+    /// At most this many wait states per request, drawn at random.
+    stalls: u64,
+    rng: Rng,
+    i_wait: Option<u64>,
+    d_wait: Option<u64>,
+    i_held: Option<u32>,
+    d_held: Option<[u32; 4]>,
+    cycles: u64,
+    retired: u64,
+    traps: u64,
+}
+
+/// Long enough after an arm for the program to have reached its WFI.
+const ARM_DELAY: u64 = 400;
+
+fn narrow(value: u64) -> u32 {
+    (value & 0xFFFF_FFFF) as u32
+}
+
+fn lanes(be: u32) -> u32 {
+    (0..4)
+        .filter(|lane| be >> lane & 1 == 1)
+        .fold(0, |acc, lane| acc | 0xFF << (8 * lane))
+}
+
+impl<'d> Bench<'d> {
+    fn new(design: &'d Design, program: &[u32], stalls: u64, seed: u64) -> Bench<'d> {
+        let sim = CompiledSim::new(
+            design,
+            CompileOptions {
+                zero_init: true,
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap_or_else(|problems| {
+            let why: Vec<String> = problems
+                .iter()
+                .map(|p| format!("{}: {}", p.object, p.reason))
+                .collect();
+            panic!("not eligible for compiled mode:\n  {}", why.join("\n  "))
+        });
+        let net = |name: &str| {
+            let path = format!("{}.{name}", sim.top_name());
+            sim.net(&path).unwrap_or_else(|| panic!("no net {path}"))
+        };
+        let n = Nets {
+            imem_addr: net("imem_addr"),
+            imem_req: net("imem_req"),
+            imem_ready: net("imem_ready"),
+            imem_rdata: net("imem_rdata"),
+            dmem_addr: net("dmem_addr"),
+            dmem_req: net("dmem_req"),
+            dmem_we: net("dmem_we"),
+            dmem_be: net("dmem_be"),
+            dmem_wdata: net("dmem_wdata"),
+            dmem_ready: net("dmem_ready"),
+            dmem_rdata: net("dmem_rdata"),
+            irq: [net("irq_software"), net("irq_timer"), net("irq_external")],
+            rst_n: net("rst_n"),
+            dbg_retire: net("dbg_retire"),
+            dbg_trap: net("dbg_trap"),
+        };
+        let mut ram = vec![0; RAM_WORDS];
+        ram[..program.len()].copy_from_slice(program);
+        let mut bench = Bench {
+            sim,
+            n,
+            ram,
+            halted: None,
+            lines: 0,
+            arm: 0,
+            arm_at: 0,
+            stalls,
+            rng: Rng(seed | 1),
+            i_wait: None,
+            d_wait: None,
+            i_held: None,
+            d_held: None,
+            cycles: 0,
+            retired: 0,
+            traps: 0,
+        };
+        for net in [
+            bench.n.imem_ready,
+            bench.n.dmem_ready,
+            bench.n.irq[0],
+            bench.n.irq[1],
+            bench.n.irq[2],
+            bench.n.rst_n,
+        ] {
+            bench.sim.set(net, Logic::from_u64(0, 1));
+        }
+        bench.sim.step();
+        bench.sim.step();
+        let rst_n = bench.n.rst_n;
+        bench.sim.set(rst_n, Logic::from_u64(1, 1));
+        bench
+    }
+
+    fn get(&mut self, net: NetHandle) -> u32 {
+        narrow(self.sim.get(net).to_u64().expect("two-state"))
+    }
+
+    fn set(&mut self, net: NetHandle, width: u32, value: u32) {
+        self.sim.set(net, Logic::from_u64(u64::from(value), width));
+    }
+
+    fn read(&self, addr: u32) -> u32 {
+        let index = (addr >> 2) as usize;
+        if index < self.ram.len() {
+            self.ram[index]
+        } else if addr == DEV_IRQ {
+            self.lines
+        } else {
+            0
+        }
+    }
+
+    fn write(&mut self, addr: u32, value: u32, be: u32) {
+        let index = (addr >> 2) as usize;
+        if index < self.ram.len() {
+            let mask = lanes(be);
+            self.ram[index] = (self.ram[index] & !mask) | (value & mask);
+        } else {
+            match addr {
+                DEV_HALT => self.halted = Some(value),
+                DEV_IRQ => self.lines = value & 7,
+                DEV_ARM => {
+                    self.arm = value & 7;
+                    self.arm_at = self.cycles + ARM_DELAY;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn handshake(asked: bool, wait: &mut Option<u64>, stalls: u64, rng: &mut Rng) -> bool {
+        if !asked {
+            assert!(wait.is_none(), "a request was withdrawn unanswered");
+            return false;
+        }
+        let left = wait.unwrap_or_else(|| {
+            if stalls == 0 {
+                0
+            } else {
+                rng.next() % (stalls + 1)
+            }
+        });
+        if left == 0 {
+            *wait = None;
+            true
+        } else {
+            *wait = Some(left - 1);
+            false
+        }
+    }
+
+    /// One clock edge, with both ports answered and the bus contract
+    /// checked.
+    fn step(&mut self) {
+        if self.arm != 0 && self.cycles >= self.arm_at {
+            self.lines |= self.arm;
+            self.arm = 0;
+        }
+        for (bit, net) in self.n.irq.into_iter().enumerate() {
+            let level = self.lines >> bit & 1;
+            self.set(net, 1, level);
+        }
+        let i_req = self.get(self.n.imem_req) != 0;
+        let i_addr = self.get(self.n.imem_addr);
+        let d_req = self.get(self.n.dmem_req) != 0;
+        let d_shape = [
+            self.get(self.n.dmem_addr),
+            self.get(self.n.dmem_we),
+            self.get(self.n.dmem_be),
+            self.get(self.n.dmem_wdata),
+        ];
+        if i_req {
+            assert_eq!(i_addr & 3, 0, "imem_addr is word aligned");
+        }
+        if d_req {
+            assert_eq!(d_shape[0] & 3, 0, "dmem_addr is word aligned");
+        }
+        let i_ok = Bench::handshake(i_req, &mut self.i_wait, self.stalls, &mut self.rng);
+        if let Some(held) = self.i_held {
+            assert_eq!(held, i_addr, "imem_addr moved while its request waited");
+        }
+        self.i_held = (i_req && !i_ok).then_some(i_addr);
+        let d_ok = Bench::handshake(d_req, &mut self.d_wait, self.stalls, &mut self.rng);
+        if let Some(held) = self.d_held {
+            assert_eq!(held, d_shape, "the data request moved while it waited");
+        }
+        self.d_held = (d_req && !d_ok).then_some(d_shape);
+
+        let i_data = if i_ok { self.read(i_addr) } else { 0xDEAD_BEEF };
+        let d_data = if d_ok {
+            self.read(d_shape[0])
+        } else {
+            0xDEAD_BEEF
+        };
+        let n = &self.n;
+        let (ir, ird, dr, drd) = (n.imem_ready, n.imem_rdata, n.dmem_ready, n.dmem_rdata);
+        self.set(ird, 32, i_data);
+        self.set(ir, 1, u32::from(i_ok));
+        self.set(drd, 32, d_data);
+        self.set(dr, 1, u32::from(d_ok));
+        // An answer must not move the request it answers.
+        assert_eq!(
+            self.get(self.n.imem_req) != 0,
+            i_req,
+            "imem_req moved with its answer"
+        );
+        assert_eq!(
+            self.get(self.n.dmem_req) != 0,
+            d_req,
+            "dmem_req moved with its answer"
+        );
+        if d_ok && d_shape[1] != 0 {
+            self.write(d_shape[0], d_shape[3], d_shape[2]);
+        }
+        self.sim.step();
+        self.cycles += 1;
+        if self.get(self.n.dbg_retire) != 0 {
+            self.retired += 1;
+        }
+        if self.get(self.n.dbg_trap) != 0 {
+            self.traps += 1;
+        }
+    }
+
+    /// Runs until the program writes the halt register.
+    fn run(&mut self, limit: u64) {
+        while self.halted.is_none() {
+            assert!(
+                self.cycles < limit,
+                "no halt within {limit} cycles, {} instructions retired",
+                self.retired
+            );
+            self.step();
+        }
+        // Let the halting store retire.
+        for _ in 0..80 {
+            self.step();
+        }
+    }
+
+    fn word(&self, addr: u32) -> u32 {
+        self.ram[(addr >> 2) as usize]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Programs
+// ---------------------------------------------------------------------------
+
+/// An instruction encoder, given the offset to its target.
+type Encoder = fn(i32) -> u32;
+/// An encoder of a register-register or shift-immediate instruction.
+type RegOp = fn(u32, u32, u32) -> u32;
+/// An encoder of a register-immediate instruction.
+type ImmOp = fn(u32, u32, i32) -> u32;
+
+/// A program under construction, with labels for the branches and jumps.
+#[derive(Default)]
+struct Prog {
+    words: Vec<u32>,
+    labels: BTreeMap<&'static str, usize>,
+    fixups: Vec<(usize, &'static str, Encoder)>,
+}
+
+impl Prog {
+    fn at(&self) -> u32 {
+        (self.words.len() * 4) as u32
+    }
+    fn emit(&mut self, word: u32) -> &mut Self {
+        self.words.push(word);
+        self
+    }
+    fn label(&mut self, name: &'static str) -> &mut Self {
+        assert!(
+            self.labels.insert(name, self.words.len()).is_none(),
+            "{name} twice"
+        );
+        self
+    }
+    /// An instruction whose offset is to a label, from the encoder `f`.
+    fn to(&mut self, name: &'static str, f: Encoder) -> &mut Self {
+        self.fixups.push((self.words.len(), name, f));
+        self.words.push(0);
+        self
+    }
+    /// `rd = value`, in two instructions or one.
+    fn li(&mut self, rd: u32, value: u32) -> &mut Self {
+        let low = ((value & 0xFFF) as i32) << 20 >> 20;
+        let high = value.wrapping_sub(low as u32);
+        if high != 0 {
+            self.emit(asm::lui(rd, high));
+            if low != 0 {
+                self.emit(asm::addi(rd, rd, low));
+            }
+        } else {
+            self.emit(asm::addi(rd, 0, low));
+        }
+        self
+    }
+    /// Writes the halt register, then spins, so that nothing after the
+    /// program is ever executed.
+    fn halt(&mut self) -> &mut Self {
+        self.li(31, DEV_HALT)
+            .emit(asm::sw(0, 31, 0))
+            .emit(asm::jal(0, 0))
+    }
+    fn finish(&self) -> Vec<u32> {
+        let mut words = self.words.clone();
+        for (at, name, f) in &self.fixups {
+            let target = self.labels[name];
+            words[*at] = f(((target as i64 - *at as i64) * 4) as i32);
+        }
+        words
+    }
+}
+
+/// Runs a program at every width, with and without wait states, and
+/// hands each finished bench to `check`.
+fn each_width(program: &[u32], csr: u32, limit: u64, check: impl Fn(u32, &Bench<'_>)) {
+    let Some(text) = source() else { return };
+    for chunk in WIDTHS {
+        let design = design(&text, chunk, csr, 0);
+        for stalls in [0, 3] {
+            let mut bench = Bench::new(&design, program, stalls, 0x5EED + u64::from(chunk));
+            bench.run(limit * 32 / u64::from(chunk) * (1 + stalls));
+            check(chunk, &bench);
+        }
+    }
+}
+
+fn alu(op: &str, a: u32, b: u32) -> u32 {
+    match op {
+        "add" => a.wrapping_add(b),
+        "sub" => a.wrapping_sub(b),
+        "sll" => a << (b & 31),
+        "slt" => u32::from((a as i32) < (b as i32)),
+        "sltu" => u32::from(a < b),
+        "xor" => a ^ b,
+        "srl" => a >> (b & 31),
+        "sra" => ((a as i32) >> (b & 31)) as u32,
+        "or" => a | b,
+        "and" => a & b,
+        _ => unreachable!("{op}"),
+    }
+}
+
+const REG_OPS: [(&str, RegOp); 10] = [
+    ("add", asm::add),
+    ("sub", asm::sub),
+    ("sll", asm::sll),
+    ("slt", asm::slt),
+    ("sltu", asm::sltu),
+    ("xor", asm::xor),
+    ("srl", asm::srl),
+    ("sra", asm::sra),
+    ("or", asm::or),
+    ("and", asm::and),
+];
+
+const IMM_OPS: [(&str, ImmOp); 6] = [
+    ("add", asm::addi),
+    ("slt", asm::slti),
+    ("sltu", asm::sltiu),
+    ("xor", asm::xori),
+    ("or", asm::ori),
+    ("and", asm::andi),
+];
+
+const PAIRS: [(u32, u32); 8] = [
+    (0, 0),
+    (1, 0xFFFF_FFFF),
+    (0x7FFF_FFFF, 1),
+    (0x8000_0000, 0x7FFF_FFFF),
+    (0x1234_5678, 0x0F0F_F0F0),
+    (0xFFFF_FFF0, 0xFFFF_FFF0),
+    (0xDEAD_BEEF, 0x0000_0021),
+    (5, 0x8000_0000),
+];
+
+const IMMS: [i32; 6] = [0, 1, -1, 0x7FF, -0x800, 0x123];
+
+#[test]
+fn alu_results_at_every_width() {
+    let mut p = Prog::default();
+    let mut expect = Vec::new();
+    p.li(10, RESULTS);
+    let mut off = 0;
+    let mut store = |p: &mut Prog, reg: u32, value: u32, off: &mut i32| {
+        p.emit(asm::sw(reg, 10, *off));
+        expect.push(value);
+        *off += 4;
+        if *off == 2044 {
+            p.emit(asm::addi(10, 10, 2044));
+            *off = 0;
+        }
+    };
+    for (a, b) in PAIRS {
+        p.li(5, a).li(6, b);
+        for (name, f) in REG_OPS {
+            let want = alu(name, a, b);
+            p.emit(f(7, 5, 6));
+            store(&mut p, 7, want, &mut off);
+            // The destination is the first source, then the second.
+            p.li(8, a).emit(f(8, 8, 6));
+            store(&mut p, 8, want, &mut off);
+            p.li(9, b).emit(f(9, 5, 9));
+            store(&mut p, 9, want, &mut off);
+        }
+        for imm in IMMS {
+            for (name, f) in IMM_OPS {
+                p.emit(f(7, 5, imm));
+                store(&mut p, 7, alu(name, a, imm as u32), &mut off);
+            }
+        }
+    }
+    // A write to x0 is dropped, and x0 reads as zero.
+    p.emit(asm::addi(0, 5, 99)).emit(asm::add(7, 0, 0));
+    store(&mut p, 7, 0, &mut off);
+    p.halt();
+    let program = p.finish();
+    each_width(&program, 1, 40_000, |chunk, bench| {
+        for (i, want) in expect.iter().enumerate() {
+            let got = bench.word(RESULTS + 4 * i as u32);
+            assert_eq!(got, *want, "CHUNK={chunk}: result {i}");
+        }
+    });
+}
+
+/// The value a CSR immediate instruction's encoder in `asm` lacks.
+fn csrrci(rd: u32, csr: u32, imm: u32) -> u32 {
+    (csr << 20) | (imm << 15) | (0b111 << 12) | (rd << 7) | 0x73
+}
+
+const MSTATUS: u32 = 0x300;
+const MISA: u32 = 0x301;
+const MIE: u32 = 0x304;
+const MTVEC: u32 = 0x305;
+const MSTATUSH: u32 = 0x310;
+const MSCRATCH: u32 = 0x340;
+const MEPC: u32 = 0x341;
+const MCAUSE: u32 = 0x342;
+const MTVAL: u32 = 0x343;
+const MIP: u32 = 0x344;
+const MVENDORID: u32 = 0xF11;
+const MHARTID: u32 = 0xF14;
+
+/// A program that stores a sequence of results, with the values it should
+/// have stored beside it.
+struct Checked {
+    p: Prog,
+    expect: Vec<u32>,
+    off: i32,
+}
+
+impl Checked {
+    fn new() -> Checked {
+        let mut p = Prog::default();
+        p.li(10, RESULTS);
+        Checked {
+            p,
+            expect: Vec::new(),
+            off: 0,
+        }
+    }
+    /// Stores `reg`, which should hold `value`.
+    fn check(&mut self, reg: u32, value: u32) {
+        self.p.emit(asm::sw(reg, 10, self.off));
+        self.expect.push(value);
+        self.off += 4;
+        if self.off == 2044 {
+            self.p.emit(asm::addi(10, 10, 2044));
+            self.off = 0;
+        }
+    }
+    fn verify(&self, chunk: u32, bench: &Bench<'_>) {
+        for (i, want) in self.expect.iter().enumerate() {
+            let got = bench.word(RESULTS + 4 * i as u32);
+            assert_eq!(
+                got, *want,
+                "CHUNK={chunk}: result {i}: {got:#x} for {want:#x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn shifts_by_every_amount() {
+    let mut c = Checked::new();
+    for v in [0x8000_0001_u32, 0x1234_5678, 0xF0F0_0F0F] {
+        c.p.li(5, v);
+        for sh in 0..32 {
+            // The register forms use only rs2[4:0].
+            c.p.li(6, sh | 0xA5A5_A5A0 & !31);
+            let regs: [(&str, RegOp); 3] =
+                [("sll", asm::sll), ("srl", asm::srl), ("sra", asm::sra)];
+            for (name, f) in regs {
+                c.p.emit(f(7, 5, 6));
+                c.check(7, alu(name, v, sh));
+                // Into the first source, and into the second.
+                c.p.li(8, v).emit(f(8, 8, 6));
+                c.check(8, alu(name, v, sh));
+                c.p.emit(asm::addi(9, 6, 0)).emit(f(9, 5, 9));
+                c.check(9, alu(name, v, sh));
+            }
+            let imms: [(&str, RegOp); 3] =
+                [("sll", asm::slli), ("srl", asm::srli), ("sra", asm::srai)];
+            for (name, f) in imms {
+                c.p.emit(f(7, 5, sh));
+                c.check(7, alu(name, v, sh));
+                c.p.li(8, v).emit(f(8, 8, sh));
+                c.check(8, alu(name, v, sh));
+            }
+        }
+    }
+    c.p.halt();
+    let program = c.p.finish();
+    each_width(&program, 1, 60_000, |chunk, bench| c.verify(chunk, bench));
+}
+
+#[test]
+fn loads_and_stores_every_width_and_offset() {
+    let mut c = Checked::new();
+    // What memory should hold, a byte at a time.
+    let mut golden = [0_u8; 64];
+    let values = [0x8182_8384_u32, 0x7F01_FE80, 0xDEAD_BEEF, 0x0000_8001];
+    c.p.li(11, SCRATCH);
+    for (round, value) in values.iter().enumerate() {
+        c.p.li(5, *value);
+        let base = 16 * round as i32;
+        // A word, then bytes and half-words over it at every offset.
+        c.p.emit(asm::sw(5, 11, base));
+        golden[base as usize..base as usize + 4].copy_from_slice(&value.to_le_bytes());
+        c.p.emit(asm::sw(5, 11, base + 4));
+        golden[base as usize + 4..base as usize + 8].copy_from_slice(&value.to_le_bytes());
+        for off in 0..4 {
+            c.p.li(6, value.rotate_left(8 * off as u32) ^ 0x5A);
+            let a = base + 4 + off;
+            c.p.emit(asm::sb(6, 11, a));
+            golden[a as usize] = (value.rotate_left(8 * off as u32) ^ 0x5A) as u8;
+        }
+        for off in [0, 2] {
+            c.p.li(6, !value);
+            let a = base + 8 + off;
+            c.p.emit(asm::sh(6, 11, a));
+            golden[a as usize..a as usize + 2].copy_from_slice(&(!value as u16).to_le_bytes());
+        }
+        // Everything back, every way.
+        for w in 0..3 {
+            let wbase = base + 4 * w;
+            let word =
+                |a: i32| u32::from_le_bytes(golden[a as usize..a as usize + 4].try_into().unwrap());
+            c.p.emit(asm::lw(7, 11, wbase));
+            c.check(7, word(wbase));
+            for off in 0..4 {
+                let byte = golden[(wbase + off) as usize];
+                c.p.emit(asm::lb(7, 11, wbase + off));
+                c.check(7, byte as i8 as i32 as u32);
+                c.p.emit(asm::lbu(7, 11, wbase + off));
+                c.check(7, u32::from(byte));
+            }
+            for off in [0, 2] {
+                let a = (wbase + off) as usize;
+                let half = u16::from_le_bytes([golden[a], golden[a + 1]]);
+                c.p.emit(asm::lh(7, 11, wbase + off));
+                c.check(7, half as i16 as i32 as u32);
+                c.p.emit(asm::lhu(7, 11, wbase + off));
+                c.check(7, u32::from(half));
+            }
+        }
+    }
+    // A negative offset, and a load into its own base register.
+    c.p.li(12, SCRATCH + 8).emit(asm::lw(12, 12, -8));
+    c.check(12, u32::from_le_bytes(golden[0..4].try_into().unwrap()));
+    c.p.halt();
+    let program = c.p.finish();
+    each_width(&program, 1, 40_000, |chunk, bench| c.verify(chunk, bench));
+}
+
+#[test]
+fn branches_jumps_and_links() {
+    let mut c = Checked::new();
+    type Branch = fn(u32, u32, i32) -> u32;
+    let branches: [(&str, Branch); 6] = [
+        ("beq", asm::beq),
+        ("bne", asm::bne),
+        ("blt", asm::blt),
+        ("bge", asm::bge),
+        ("bltu", asm::bltu),
+        ("bgeu", asm::bgeu),
+    ];
+    for (a, b) in PAIRS.iter().chain([(3, 3), (0xFFFF_FFFF, 0)].iter()) {
+        c.p.li(5, *a).li(6, *b);
+        for (name, f) in branches {
+            let taken = match name {
+                "beq" => a == b,
+                "bne" => a != b,
+                "blt" => (*a as i32) < (*b as i32),
+                "bge" => (*a as i32) >= (*b as i32),
+                "bltu" => a < b,
+                _ => a >= b,
+            };
+            // x7 is 0 if the branch skipped the instruction after it.
+            c.p.emit(asm::addi(7, 0, 0))
+                .emit(f(5, 6, 8))
+                .emit(asm::addi(7, 0, 1));
+            c.check(7, u32::from(!taken));
+        }
+    }
+    // A loop: 1 + 2 + ... + 10, counted down with a backward branch.
+    c.p.emit(asm::addi(5, 0, 10)).emit(asm::addi(7, 0, 0));
+    c.p.label("loop")
+        .emit(asm::add(7, 7, 5))
+        .emit(asm::addi(5, 5, -1));
+    c.p.to("loop", |off| asm::bne(5, 0, off));
+    c.check(7, 55);
+    // JAL links the next address and goes where it says.
+    let at = c.p.at();
+    c.p.to("over", |off| asm::jal(1, off));
+    c.p.emit(asm::addi(7, 0, 99));
+    c.p.label("over");
+    c.check(1, at + 4);
+    // LUI and AUIPC.
+    c.p.emit(asm::lui(7, 0xABCD_E000));
+    c.check(7, 0xABCD_E000);
+    let at = c.p.at();
+    c.p.emit(asm::auipc(7, 0x8765_4000));
+    c.check(7, at.wrapping_add(0x8765_4000));
+    // JALR to an address made with AUIPC, with bit 0 of the sum set and
+    // cleared, linking into its own base register.
+    let at = c.p.at();
+    c.p.emit(asm::auipc(5, 0));
+    c.p.emit(asm::jalr(5, 5, 13)); // at + 4 + ... : the target is at + 12
+    c.p.emit(asm::addi(7, 0, 98));
+    c.p.emit(asm::addi(7, 0, 97));
+    c.check(5, at + 8);
+    // A negative JALR offset, backwards to a stub that comes back.
+    c.p.to("past_stub", |off| asm::jal(0, off));
+    c.p.label("stub")
+        .emit(asm::addi(8, 0, 77))
+        .emit(asm::jalr(0, 1, 0));
+    c.p.label("past_stub");
+    let at = c.p.at();
+    c.p.emit(asm::auipc(9, 0));
+    c.p.emit(asm::jalr(1, 9, -8)); // back to stub
+    c.check(8, 77);
+    c.check(1, at + 8);
+    c.p.halt();
+    let program = c.p.finish();
+    each_width(&program, 1, 20_000, |chunk, bench| c.verify(chunk, bench));
+}
+
+#[test]
+fn a_recursive_function_on_the_stack() {
+    let (sp, ra, a0, t0, t1) = (2, 1, 10, 5, 6);
+    let mut p = Prog::default();
+    p.li(sp, STACK).emit(asm::addi(a0, 0, 12));
+    p.to("fib", |off| asm::jal(1, off));
+    p.li(t0, RESULTS)
+        .emit(asm::sw(a0, t0, 0))
+        .emit(asm::sw(sp, t0, 4));
+    p.halt();
+    p.label("fib").emit(asm::slti(t1, a0, 2));
+    p.to("recurse", |off| asm::beq(6, 0, off));
+    p.emit(asm::jalr(0, ra, 0));
+    p.label("recurse")
+        .emit(asm::addi(sp, sp, -12))
+        .emit(asm::sw(ra, sp, 8))
+        .emit(asm::sw(a0, sp, 4))
+        .emit(asm::addi(a0, a0, -1));
+    p.to("fib", |off| asm::jal(1, off));
+    p.emit(asm::sw(a0, sp, 0))
+        .emit(asm::lw(a0, sp, 4))
+        .emit(asm::addi(a0, a0, -2));
+    p.to("fib", |off| asm::jal(1, off));
+    p.emit(asm::lw(t0, sp, 0))
+        .emit(asm::add(a0, a0, t0))
+        .emit(asm::lw(ra, sp, 8))
+        .emit(asm::addi(sp, sp, 12))
+        .emit(asm::jalr(0, ra, 0));
+    let program = p.finish();
+    each_width(&program, 1, 60_000, |chunk, bench| {
+        assert_eq!(bench.word(RESULTS), 144, "CHUNK={chunk}: fib(12)");
+        assert_eq!(
+            bench.word(RESULTS + 4),
+            STACK,
+            "CHUNK={chunk}: the stack pointer"
+        );
+    });
+}
+
+/// Where the trap handler sits.
+const HANDLER: u32 = 0x6000;
+
+/// The handler: it logs `mcause`, `mepc`, `mtval` and `mstatus`, four
+/// words an entry, from `x28` up; steps past an exception; and for an
+/// interrupt lowers every line and returns to where it was taken.
+fn handler() -> Vec<u32> {
+    let (log, t, dev) = (28, 29, 27);
+    let mut h = Prog::default();
+    for (i, csr) in [MCAUSE, MEPC, MTVAL, MSTATUS].into_iter().enumerate() {
+        h.emit(asm::csrrs(t, csr, 0))
+            .emit(asm::sw(t, log, 4 * i as i32));
+    }
+    h.emit(asm::addi(log, log, 16))
+        .emit(asm::csrrs(t, MCAUSE, 0));
+    h.to("irq", |off| asm::blt(29, 0, off));
+    h.emit(asm::csrrs(t, MEPC, 0))
+        .emit(asm::addi(t, t, 4))
+        .emit(asm::csrrw(0, MEPC, t))
+        .emit(asm::mret());
+    h.label("irq")
+        .li(dev, DEV_IRQ)
+        .emit(asm::sw(0, dev, 0))
+        .emit(asm::mret());
+    h.finish()
+}
+
+/// A program with the handler placed at `HANDLER`.
+fn with_handler(main: &[u32]) -> Vec<u32> {
+    let at = (HANDLER / 4) as usize;
+    assert!(main.len() <= at, "the program runs into the handler");
+    let mut image = main.to_vec();
+    image.resize(at, 0);
+    image.extend(handler());
+    image
+}
+
+#[test]
+fn traps_csrs_and_interrupts() {
+    let mut c = Checked::new();
+    // (mcause, mepc, mtval, mstatus) for every trap, in order.
+    let mut log: Vec<[u32; 4]> = Vec::new();
+    let (dev, arm) = (27, 26);
+    c.p.li(28, LOG).li(dev, DEV_IRQ).li(arm, DEV_ARM);
+    // mtvec drops bits 1:0 of what is written.
+    c.p.li(5, HANDLER | 3)
+        .emit(asm::csrrw(0, MTVEC, 5))
+        .emit(asm::csrrs(6, MTVEC, 0));
+    c.check(6, HANDLER);
+
+    let exc = |log: &mut Vec<[u32; 4]>, cause: u32, pc: u32, tval: u32| {
+        log.push([cause, pc, tval, 0x1800]);
+    };
+    exc(&mut log, 11, c.p.at(), 0);
+    c.p.emit(asm::ecall());
+    exc(&mut log, 3, c.p.at(), c.p.at());
+    c.p.emit(asm::ebreak());
+    exc(&mut log, 2, c.p.at(), asm::illegal());
+    c.p.emit(asm::illegal());
+    // Misaligned loads and stores, and the ones that are not.
+    c.p.li(5, SCRATCH + 1);
+    exc(&mut log, 4, c.p.at(), SCRATCH + 1);
+    c.p.emit(asm::lw(6, 5, 0));
+    exc(&mut log, 4, c.p.at(), SCRATCH + 1);
+    c.p.emit(asm::lh(6, 5, 0));
+    exc(&mut log, 4, c.p.at(), SCRATCH + 3);
+    c.p.emit(asm::lhu(6, 5, 2));
+    c.p.emit(asm::lbu(6, 5, 0));
+    exc(&mut log, 6, c.p.at(), SCRATCH + 2);
+    c.p.emit(asm::sw(6, 5, 1));
+    exc(&mut log, 6, c.p.at(), SCRATCH + 1);
+    c.p.emit(asm::sh(6, 5, 0));
+    c.p.emit(asm::sh(6, 5, 1));
+    // Jumps to an address that is not a multiple of four trap on the
+    // jump, which neither links nor goes.
+    c.p.emit(asm::addi(1, 0, 0x55));
+    let base = c.p.at();
+    c.p.emit(asm::auipc(5, 0));
+    exc(&mut log, 0, c.p.at(), base + 10);
+    c.p.emit(asm::jalr(1, 5, 10));
+    exc(&mut log, 0, c.p.at(), base + 10);
+    c.p.emit(asm::jalr(1, 5, 11));
+    exc(&mut log, 0, c.p.at(), c.p.at() + 6);
+    c.p.emit(asm::jal(1, 6));
+    exc(&mut log, 0, c.p.at(), c.p.at() + 6);
+    c.p.emit(asm::beq(0, 0, 6));
+    c.p.emit(asm::bne(0, 0, 6));
+    c.check(1, 0x55);
+
+    // The CSRs, read and written every way.
+    c.p.li(5, 0x1234_5678).emit(asm::csrrw(6, MSCRATCH, 5));
+    c.check(6, 0);
+    c.p.emit(asm::csrrs(7, MSCRATCH, 0));
+    c.check(7, 0x1234_5678);
+    c.p.emit(asm::addi(5, 0, 0xF0))
+        .emit(asm::csrrc(7, MSCRATCH, 5));
+    c.check(7, 0x1234_5678);
+    c.p.emit(asm::csrrsi(7, MSCRATCH, 0x1F));
+    c.check(7, 0x1234_5608);
+    c.p.emit(csrrci(7, MSCRATCH, 3));
+    c.check(7, 0x1234_561F);
+    c.p.emit(asm::csrrwi(7, MSCRATCH, 0x15));
+    c.check(7, 0x1234_561C);
+    c.p.emit(asm::csrrs(7, MSCRATCH, 0));
+    c.check(7, 0x15);
+    for (csr, value) in [
+        (MISA, 0x4000_0100),
+        (MHARTID, 0),
+        (MVENDORID, 0),
+        (MSTATUSH, 0),
+        // MRET has set MPIE.
+        (MSTATUS, 0x1880),
+    ] {
+        c.p.emit(asm::csrrs(7, csr, 0));
+        c.check(7, value);
+    }
+    // Writable bits only.
+    c.p.li(5, 0xFFFF_FFFF);
+    for (csr, value) in [(MIE, 0x888), (MCAUSE, 0x8000_000F), (MEPC, 0xFFFF_FFFC)] {
+        c.p.emit(asm::csrrw(0, csr, 5)).emit(asm::csrrs(7, csr, 0));
+        c.check(7, value);
+    }
+    c.p.emit(asm::csrrw(0, MIE, 0));
+    c.p.li(5, 0xCAFE_F00D)
+        .emit(asm::csrrw(0, MTVAL, 5))
+        .emit(asm::csrrs(7, MTVAL, 0));
+    c.check(7, 0xCAFE_F00D);
+    // misa takes a write and keeps its value.
+    c.p.emit(asm::csrrw(0, MISA, 5))
+        .emit(asm::csrrs(7, MISA, 0));
+    c.check(7, 0x4000_0100);
+    // mip is the three lines.
+    c.p.emit(asm::addi(5, 0, 7))
+        .emit(asm::sw(5, dev, 0))
+        .emit(asm::csrrs(7, MIP, 0));
+    c.check(7, 0x888);
+    c.p.emit(asm::sw(0, dev, 0)).emit(asm::csrrs(7, MIP, 0));
+    c.check(7, 0);
+    // An unknown CSR, and writes to a read-only one.
+    for insn in [
+        asm::csrrs(7, 0x7C0, 0),
+        asm::csrrw(0, MHARTID, 5),
+        asm::csrrs(7, MHARTID, 5),
+    ] {
+        exc(&mut log, 2, c.p.at(), insn);
+        c.p.emit(insn);
+    }
+    c.p.emit(asm::csrrs(7, MHARTID, 0));
+    c.check(7, 0);
+
+    // Interrupts, enabled: each is taken after the store that raises it.
+    c.p.li(5, 0x888)
+        .emit(asm::csrrw(0, MIE, 5))
+        .emit(asm::csrrsi(0, MSTATUS, 8));
+    c.p.emit(asm::csrrs(7, MSTATUS, 0));
+    c.check(7, 0x1888);
+    for (lines, cause) in [(2, 0x8000_0007), (7, 0x8000_000B), (3, 0x8000_0003)] {
+        c.p.emit(asm::addi(5, 0, lines)).emit(asm::sw(5, dev, 0));
+        log.push([cause, c.p.at(), 0, 0x1880]);
+    }
+    // WFI waits for a line whether or not interrupts are enabled.
+    c.p.emit(csrrci(0, MSTATUS, 8));
+    c.p.emit(asm::addi(5, 0, 2))
+        .emit(asm::sw(5, arm, 0))
+        .emit(asm::wfi());
+    c.p.emit(asm::addi(7, 0, 0x77)).emit(asm::sw(0, dev, 0));
+    c.check(7, 0x77);
+    c.p.emit(asm::csrrsi(0, MSTATUS, 8));
+    c.p.emit(asm::addi(5, 0, 2))
+        .emit(asm::sw(5, arm, 0))
+        .emit(asm::wfi());
+    log.push([0x8000_0007, c.p.at(), 0, 0x1880]);
+    // MRET restored MIE from MPIE and set MPIE.
+    c.p.emit(asm::csrrs(7, MSTATUS, 0));
+    c.check(7, 0x1888);
+    c.p.emit(csrrci(0, MSTATUS, 8));
+    c.p.halt();
+
+    let program = with_handler(&c.p.finish());
+    each_width(&program, 1, 40_000, |chunk, bench| {
+        c.verify(chunk, bench);
+        for (i, entry) in log.iter().enumerate() {
+            let at = LOG + 16 * i as u32;
+            let got = [0, 4, 8, 12].map(|o| bench.word(at + o));
+            assert_eq!(
+                got, *entry,
+                "CHUNK={chunk}: trap {i}: [mcause, mepc, mtval, mstatus] = {got:x?}, not {entry:x?}"
+            );
+        }
+        let after = LOG + 16 * log.len() as u32;
+        assert_eq!(bench.word(after), 0, "CHUNK={chunk}: a trap too many");
+        assert_eq!(
+            bench.traps,
+            log.len() as u64,
+            "CHUNK={chunk}: dbg_trap pulses"
+        );
+    });
+}
+
+#[test]
+fn without_csrs_the_system_opcode_does_nothing() {
+    let mut c = Checked::new();
+    c.p.li(5, 0x1234).li(6, 0x5678);
+    c.p.emit(asm::ecall())
+        .emit(asm::ebreak())
+        .emit(asm::csrrw(5, MSCRATCH, 6))
+        .emit(asm::csrrs(5, MISA, 0))
+        .emit(asm::mret())
+        .emit(asm::wfi())
+        .emit(asm::addi(7, 5, 1));
+    c.check(5, 0x1234);
+    c.check(7, 0x1235);
+    c.p.halt();
+    let program = c.p.finish();
+    each_width(&program, 0, 2_000, |chunk, bench| {
+        c.verify(chunk, bench);
+        assert_eq!(bench.traps, 0, "CHUNK={chunk}: no traps without CSRs");
+    });
+}
+
+/// Clocks per copy of `body`, from the difference between a program with
+/// `many` copies and one with `few`, with no wait states.
+fn clocks_per(design: &Design, setup: &[u32], body: &[u32], few: usize, many: usize) -> u64 {
+    let run = |copies: usize| {
+        let mut p = Prog::default();
+        for word in setup {
+            p.emit(*word);
+        }
+        for _ in 0..copies {
+            for word in body {
+                p.emit(*word);
+            }
+        }
+        p.halt();
+        let mut bench = Bench::new(design, &p.finish(), 0, 1);
+        bench.run(1_000_000);
+        bench.cycles
+    };
+    let (a, b) = (run(few), run(many));
+    let span = (many - few) as u64;
+    assert_eq!((b - a) % span, 0, "an uneven number of clocks");
+    (b - a) / span
+}
+
+#[test]
+fn cycles_per_instruction_class() {
+    let Some(text) = source() else { return };
+    let setup = [asm::lui(5, SCRATCH), asm::addi(6, 0, 1), asm::addi(7, 0, 3)];
+    for chunk in WIDTHS {
+        for csr in [0, 1] {
+            let design = design(&text, chunk, csr, 0);
+            let n = u64::from(32 / chunk);
+            let jalr = if csr == 1 { 2 * n + 3 } else { n + 2 };
+            let mut classes: Vec<(&str, Vec<u32>, u64)> = vec![
+                ("addi", vec![asm::addi(6, 6, 1)], n + 2),
+                ("add", vec![asm::add(6, 6, 7)], n + 2),
+                ("lui", vec![asm::lui(8, 0x1000)], n + 2),
+                ("auipc", vec![asm::auipc(8, 0x1000)], n + 2),
+                ("slli", vec![asm::slli(6, 6, 5)], n + 3),
+                ("sll", vec![asm::sll(6, 6, 7)], 2 * n + 4),
+                ("bne, not taken", vec![asm::bne(0, 0, 8)], 2 * n + 3),
+                ("beq, taken", vec![asm::beq(0, 0, 4)], 2 * n + 3),
+                ("jal", vec![asm::jal(0, 4)], n + 2),
+                (
+                    "auipc; jalr",
+                    vec![asm::auipc(9, 0), asm::jalr(0, 9, 8)],
+                    n + 2 + jalr,
+                ),
+                ("lw", vec![asm::lw(8, 5, 0)], 2 * n + 4),
+                ("lb", vec![asm::lb(8, 5, 1)], 2 * n + 4),
+                ("sw", vec![asm::sw(6, 5, 0)], 2 * n + 4),
+            ];
+            if csr == 1 {
+                classes.push(("csrrs", vec![asm::csrrs(8, MSCRATCH, 0)], 2 * n + 3));
+            }
+            for (name, body, want) in classes {
+                let per = clocks_per(&design, &setup, &body, 4, 12);
+                println!("CHUNK={chunk} CSR={csr}: {name}: {per} clocks");
+                assert_eq!(per, want, "CHUNK={chunk} CSR={csr}: {name}");
+            }
+        }
+    }
+}

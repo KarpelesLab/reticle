@@ -1,0 +1,838 @@
+// rv32i_serial — a chunk-serial RV32I machine-mode processor core.
+//
+// (header: see the end of development; provisional)
+module rv32i_serial #(
+    // The address the core fetches from after reset.
+    parameter [31:0] RESET_VECTOR = 32'h0000_0000,
+    // Bits the datapath handles per clock: 1, 2, 4 or 8. A 32-bit
+    // operation takes 32 / CHUNK clocks.
+    parameter        CHUNK        = 4,
+    // 1 builds machine-mode Zicsr, the traps and the interrupts; 0 builds
+    // none of it.
+    parameter        CSR          = 1,
+    // 1 drives the `rvfi_*` ports; 0 ties them low and builds nothing.
+    parameter        RVFI         = 0
+) (
+    input  wire        clk,
+    input  wire        rst_n,
+
+    output wire [31:0] imem_addr,
+    output wire        imem_req,
+    input  wire        imem_ready,
+    input  wire [31:0] imem_rdata,
+
+    output wire [31:0] dmem_addr,
+    output wire        dmem_req,
+    output wire        dmem_we,
+    output wire [3:0]  dmem_be,
+    output wire [31:0] dmem_wdata,
+    input  wire        dmem_ready,
+    input  wire [31:0] dmem_rdata,
+
+    input  wire        irq_timer,
+    input  wire        irq_software,
+    input  wire        irq_external,
+
+    output wire [31:0] dbg_pc,
+    output wire        dbg_retire,
+    output wire        dbg_trap,
+
+    output wire        rvfi_valid,
+    output wire [63:0] rvfi_order,
+    output wire [31:0] rvfi_insn,
+    output wire        rvfi_trap,
+    output wire        rvfi_halt,
+    output wire        rvfi_intr,
+    output wire [1:0]  rvfi_mode,
+    output wire [1:0]  rvfi_ixl,
+    output wire [4:0]  rvfi_rs1_addr,
+    output wire [4:0]  rvfi_rs2_addr,
+    output wire [31:0] rvfi_rs1_rdata,
+    output wire [31:0] rvfi_rs2_rdata,
+    output wire [4:0]  rvfi_rd_addr,
+    output wire [31:0] rvfi_rd_wdata,
+    output wire [31:0] rvfi_pc_rdata,
+    output wire [31:0] rvfi_pc_wdata,
+    output wire [31:0] rvfi_mem_addr,
+    output wire [3:0]  rvfi_mem_rmask,
+    output wire [3:0]  rvfi_mem_wmask,
+    output wire [31:0] rvfi_mem_rdata,
+    output wire [31:0] rvfi_mem_wdata,
+    output wire [31:0] rvfi_csr_mstatus_wdata,
+    output wire [31:0] rvfi_csr_mepc_wdata,
+    output wire [31:0] rvfi_csr_mcause_wdata,
+    output wire [31:0] rvfi_csr_mtval_wdata
+);
+    // -----------------------------------------------------------------
+    // Geometry. A register is N chunks of C bits; the store holds 64 of
+    // them: x0..x31 and four CSRs.
+    // -----------------------------------------------------------------
+    localparam integer C  = CHUNK;
+    localparam integer N  = 32 / CHUNK;
+    localparam integer NB = (CHUNK == 1) ? 5 : (CHUNK == 2) ? 4 : (CHUNK == 4) ? 3 : 2;
+    localparam integer LC = (CHUNK == 1) ? 0 : (CHUNK == 2) ? 1 : (CHUNK == 4) ? 2 : 3;
+    localparam integer RA = 6 + NB;
+    localparam [3:0]   C4 = CHUNK;
+    localparam [0:0]   HAS_CSR = (CSR != 0) ? 1'b1 : 1'b0;
+
+    // Any other width is refused at elaboration, naming itself.
+    generate
+        if ((CHUNK != 1) && (CHUNK != 2) && (CHUNK != 4) && (CHUNK != 8)) begin : g_bad_chunk
+            rv32i_serial_CHUNK_must_be_1_2_4_or_8 refused ();
+        end
+    endgenerate
+
+    // The step that holds bit 2 of a word, for the +4 of the pc, and the
+    // bit within it.
+    localparam integer FOUR_K = 2 / CHUNK;
+    localparam [7:0]   FOUR_B = 8'd1 << (2 % CHUNK);
+    // Chunks in a byte and a half-word, less one: the read mask that
+    // repeats a store's data across the word.
+    localparam [NB-1:0] BM_BYTE = (8 / CHUNK) - 1;
+    localparam [NB-1:0] BM_HALF = (16 / CHUNK) - 1;
+    localparam [NB-1:0] LASTK   = N - 1;
+
+    // The four CSRs kept in the register store, by slot.
+    localparam [1:0] SL_MSCRATCH = 2'd0;
+    localparam [1:0] SL_MEPC     = 2'd1;
+    localparam [1:0] SL_MTVEC    = 2'd2;
+    localparam [1:0] SL_MTVAL    = 2'd3;
+
+    localparam [2:0] S_FETCH = 3'd0;
+    localparam [2:0] S_EXEC  = 3'd1;
+    localparam [2:0] S_EXEC2 = 3'd2;
+    localparam [2:0] S_MEM   = 3'd3;
+    localparam [2:0] S_LOAD  = 3'd4;
+    localparam [2:0] S_TRAP1 = 3'd5;
+    localparam [2:0] S_TRAP2 = 3'd6;
+
+    reg  [2:0]    state;
+    reg           run;          // the N steps of a pass, after its prime
+    reg           p2;           // a shift's second prime cycle is done
+    reg  [NB-1:0] cnt;          // the step, 0..N-1
+
+    reg  [31:0]   pc;           // shifted a chunk a step while it changes
+    reg  [31:0]   ir;
+    reg  [31:0]   pc_q;         // the address of the instruction in ir
+    reg  [31:0]   addr_q;       // a load or store's address, shifted in
+    reg  [31:0]   sr;           // store data, load data, a CSR's old value
+    reg           cy_a;         // the ALU's carry between steps
+    reg           cy_p;         // the pc adder's
+    reg           eq_q;
+    reg           lt_q;
+    reg  [1:0]    lo2;          // the two low bits of an address or target
+    reg           sign_q;       // a narrow load's sign
+    reg           slt_pend;     // write bit 0 of an SLT's result now
+
+    reg           mie_b;        // mstatus.MIE
+    reg           mpie_b;       // mstatus.MPIE
+    reg           msie;
+    reg           mtie;
+    reg           meie;
+    reg           mc_int;       // mcause[31]
+    reg  [3:0]    mc_code;      // mcause[3:0]
+    reg           irq_t;        // the trap being entered is an interrupt
+
+    wire st_fetch = (state == S_FETCH);
+    wire st_exec  = (state == S_EXEC);
+    wire st_exec2 = (state == S_EXEC2);
+    wire st_mem   = (state == S_MEM);
+    wire st_load  = (state == S_LOAD);
+    wire st_trap1 = (state == S_TRAP1);
+    wire st_trap2 = (state == S_TRAP2);
+
+    wire last  = run & (cnt == LASTK);
+    wire first = (cnt == {NB{1'b0}});
+
+    // -----------------------------------------------------------------
+    // Decode.
+    // -----------------------------------------------------------------
+    wire [4:0]  opc  = ir[6:2];
+    wire [2:0]  f3   = ir[14:12];
+    wire [4:0]  rd   = ir[11:7];
+    wire [4:0]  rs1  = ir[19:15];
+    wire [4:0]  rs2  = ir[24:20];
+    wire [11:0] csra = ir[31:20];
+
+    wire is_lui   = (opc == 5'b01101);
+    wire is_auipc = (opc == 5'b00101);
+    wire is_jal   = (opc == 5'b11011);
+    wire is_jalr  = (opc == 5'b11001);
+    wire is_br    = (opc == 5'b11000);
+    wire is_ld    = (opc == 5'b00000);
+    wire is_st    = (opc == 5'b01000);
+    wire is_opi   = (opc == 5'b00100);
+    wire is_op    = (opc == 5'b01100);
+    wire is_fence = (opc == 5'b00011);
+    wire is_sys   = (opc == 5'b11100);
+    wire is_alu   = is_op | is_opi;
+    wire is_shift = is_alu & (f3[1:0] == 2'b01);
+    wire is_rsh   = is_op & (f3[1:0] == 2'b01);
+    wire is_slt   = is_alu & (f3[2:1] == 2'b01);
+    wire rd_nz    = (rd != 5'd0);
+
+    wire sys_priv  = is_sys & (f3 == 3'b000) & (ir[19:7] == 13'd0);
+    wire is_ecall  = HAS_CSR & sys_priv & (csra == 12'h000);
+    wire is_ebreak = HAS_CSR & sys_priv & (csra == 12'h001);
+    wire is_mret   = HAS_CSR & sys_priv & (csra == 12'h302);
+    wire is_wfi    = HAS_CSR & sys_priv & (csra == 12'h105);
+    wire is_csr    = HAS_CSR & is_sys & (f3[1:0] != 2'b00);
+
+    wire c_mstatus  = (csra == 12'h300);
+    wire c_misa     = (csra == 12'h301);
+    wire c_mie      = (csra == 12'h304);
+    wire c_mtvec    = (csra == 12'h305);
+    wire c_mstatush = (csra == 12'h310);
+    wire c_mscratch = (csra == 12'h340);
+    wire c_mepc     = (csra == 12'h341);
+    wire c_mcause   = (csra == 12'h342);
+    wire c_mtval    = (csra == 12'h343);
+    wire c_mip      = (csra == 12'h344);
+    wire c_id       = (csra[11:3] == 9'b1111_0001_0) & (csra[2:0] != 3'd0)
+                    & (csra[2:0] != 3'd6) & (csra[2:0] != 3'd7);
+    wire csr_ram    = c_mtvec | c_mscratch | c_mepc | c_mtval;
+    wire csr_known  = csr_ram | c_mstatus | c_misa | c_mie | c_mstatush | c_mcause
+                    | c_mip | c_id;
+    wire csr_wr     = (f3[1:0] == 2'b01) | (rs1 != 5'd0);
+    wire csr_bad    = ~csr_known | (csr_wr & (csra[11:10] == 2'b11));
+    wire [1:0] csr_slot = {~csra[6] | csra[1], csra[6] & csra[0]};
+
+    wire f7_zero = (ir[31:25] == 7'd0);
+    wire f7_alt  = (ir[31:25] == 7'b0100000);
+    wire opi_ok  = (f3 == 3'b001) ? f7_zero
+                 : (f3 == 3'b101) ? (f7_zero | f7_alt)
+                 : 1'b1;
+    wire op_ok   = f7_zero | (f7_alt & ((f3 == 3'b000) | (f3 == 3'b101)));
+    wire enc_ok  = (ir[1:0] == 2'b11) & (
+          is_lui | is_auipc | is_jal
+        | (is_jalr & (f3 == 3'b000))
+        | (is_br & (f3[2:1] != 2'b01))
+        | (is_ld & (f3 != 3'b011) & (f3[2:1] != 2'b11))
+        | (is_st & ~f3[2] & (f3[1:0] != 2'b11))
+        | (is_opi & opi_ok)
+        | (is_op & op_ok)
+        | (is_fence & (f3[2:1] == 2'b00))
+        | is_ecall | is_ebreak | is_mret | is_wfi | is_csr);
+    wire illegal = HAS_CSR & ~(enc_ok & ~(is_csr & csr_bad));
+
+    // What the instruction takes after its first pass.
+    wire two_pass = is_br | (is_jalr & HAS_CSR) | is_rsh;
+    wire one_pass = ~(is_ld | is_st | is_csr | two_pass);
+    wire wr_exec  = (is_alu & ~is_rsh) | is_lui | is_auipc | is_jal | (is_jalr & ~HAS_CSR);
+
+    // -----------------------------------------------------------------
+    // The register store: 64 registers of N chunks, read a chunk a clock
+    // on two ports and written a chunk a clock on one. Row 0 is x0 and is
+    // never written, so it reads as the zero it was initialised with.
+    // -----------------------------------------------------------------
+    reg  [C-1:0]  rf [0:(64 * N) - 1];
+    integer rf_i;
+    initial begin
+        for (rf_i = 0; rf_i < 64 * N; rf_i = rf_i + 1)
+            rf[rf_i] = {C{1'b0}};
+    end
+
+    reg  [C-1:0]  ra_q;
+    reg  [C-1:0]  rb_q;
+    wire [RA-1:0] rf_ra;
+    wire [RA-1:0] rf_rb;
+    wire [RA-1:0] rf_wa;
+    wire          rf_we;
+    wire [C-1:0]  rf_wd;
+
+    always @(posedge clk) begin
+        if (rf_we) rf[rf_wa] <= rf_wd;
+        ra_q <= rf[rf_ra];
+        rb_q <= rf[rf_rb];
+    end
+
+    // The chunk a read asks for is the one the next step uses: the read
+    // is a clock ahead of the step, and a pass starts with a prime clock
+    // that only reads. A shift's pass has two.
+    reg  [NB:0] rix;            // the number of reads this pass has issued
+
+
+    // -----------------------------------------------------------------
+    // Shifts. The amount is a whole number of chunks, done by which
+    // chunk is read, plus a remainder, done by a funnel over two chunks.
+    // A right shift walks up the register and a left shift walks down,
+    // so that a register shifted into itself is never read where it has
+    // already been written.
+    // -----------------------------------------------------------------
+    wire          shift_pass = is_shift & ((st_exec & is_opi) | (st_exec2 & is_op));
+    wire          sh_right   = f3[2];
+    wire          sh_arith   = ir[30];
+    wire [4:0]    shamt      = is_op ? sr[4:0] : rs2;
+    wire [NB-1:0] sh_q       = shamt[4:LC];
+    wire [2:0]    rmask      = C - 1;
+    wire [2:0]    sh_r       = shamt[2:0] & rmask;
+    wire [NB+1:0] sh_src     = {1'b0, rix} + {2'b00, sh_q};
+    wire          sh_oor     = sh_src[NB+1] | sh_src[NB];
+    wire [NB-1:0] sh_idx     = sh_src[NB-1:0] ^ {NB{~sh_right}};
+
+    reg  [C-1:0]  prev;
+    reg           oor_q;
+    wire [C-1:0]  sh_fill = {C{sh_right & sh_arith & prev[C-1]}};
+    wire [C-1:0]  sh_cur  = oor_q ? sh_fill : ra_q;
+    always @(posedge clk) begin
+        prev  <= sh_cur;
+        oor_q <= sh_oor;
+    end
+    wire [2*C-1:0] sh_win = sh_right ? {sh_cur, prev} : {prev, sh_cur};
+    wire [3:0]     sh_amt = sh_right ? {1'b0, sh_r} : (C4 - {1'b0, sh_r});
+    wire [2*C-1:0] sh_wsh = sh_win >> sh_amt;
+    wire [C-1:0]   sh_out = sh_wsh[C-1:0];
+
+    // -----------------------------------------------------------------
+    // The immediate, a chunk at a time: bit i of it is one of a handful
+    // of instruction bits, which the format and i choose.
+    // -----------------------------------------------------------------
+    wire f_raw = st_trap1 & illegal;
+    wire f_u   = is_lui | is_auipc;
+    wire f_j   = is_jal;
+    wire f_b   = is_br;
+    wire f_s   = is_st;
+    wire f_z   = is_csr;
+    wire [31:0] imm32;
+    genvar gi;
+    generate
+        for (gi = 0; gi < 32; gi = gi + 1) begin : g_imm
+            if (gi == 0) begin : g0
+                assign imm32[gi] = f_raw ? ir[0] : f_s ? ir[7] : f_z ? ir[15]
+                                 : (f_u | f_j | f_b) ? 1'b0 : ir[20];
+            end else if (gi < 5) begin : g1
+                assign imm32[gi] = f_raw ? ir[gi] : (f_s | f_b) ? ir[7 + gi] : f_z ? ir[15 + gi]
+                                 : f_u ? 1'b0 : ir[20 + gi];
+            end else if (gi < 11) begin : g5
+                assign imm32[gi] = f_raw ? ir[gi] : (f_u | f_z) ? 1'b0 : ir[20 + gi];
+            end else if (gi == 11) begin : g11
+                assign imm32[gi] = f_raw ? ir[gi] : (f_u | f_z) ? 1'b0 : f_b ? ir[7]
+                                 : f_j ? ir[20] : ir[31];
+            end else if (gi < 20) begin : g12
+                assign imm32[gi] = (f_raw | f_u | f_j) ? ir[gi] : f_z ? 1'b0 : ir[31];
+            end else begin : g20
+                assign imm32[gi] = (f_raw | f_u) ? ir[gi] : f_z ? 1'b0 : ir[31];
+            end
+        end
+    endgenerate
+    // Chunk cnt of the immediate and of the constant CSR bits: bit b of
+    // each is a selection, by cnt, from the bits b, C + b, 2C + b, ...
+    wire [C-1:0] imm_nib;
+    wire [C-1:0] cst_nib;
+    wire [31:0]  cst32;
+    // The step, one-hot: most of the constant bits are zero, and an AND
+    // with a zero costs nothing where a multiplexer input does.
+    wire [N-1:0] hot = {{(N - 1){1'b0}}, 1'b1} << cnt;
+    genvar gk;
+    genvar gc;
+    generate
+        for (gc = 0; gc < C; gc = gc + 1) begin : g_pick
+            wire [N-1:0] iv;
+            wire [N-1:0] cv;
+            for (gk = 0; gk < N; gk = gk + 1) begin : g_k
+                assign iv[gk] = imm32[gk * C + gc];
+                assign cv[gk] = cst32[gk * C + gc];
+            end
+            assign imm_nib[gc] = iv[cnt];
+            assign cst_nib[gc] = |(cv & hot);
+        end
+    endgenerate
+
+    // -----------------------------------------------------------------
+    // CSRs that are not in the store, as a chunk at a time.
+    // -----------------------------------------------------------------
+    wire [31:0] mstatus_w = {19'd0, 2'b11, 3'd0, mpie_b, 3'd0, mie_b, 3'd0};
+    wire [31:0] mcause_w  = {mc_int, 27'd0, mc_code};
+    assign cst32 = ({32{c_mstatus}} & mstatus_w)
+                      | ({32{c_misa}}    & 32'h4000_0100)
+                      | ({32{c_mie}}     & {20'd0, meie, 3'd0, mtie, 3'd0, msie, 3'd0})
+                      | ({32{c_mip}}     & {20'd0, irq_external, 3'd0, irq_timer, 3'd0,
+                                            irq_software, 3'd0})
+                      | ({32{c_mcause}}  & mcause_w);
+
+    // -----------------------------------------------------------------
+    // The ALU, a chunk a step.
+    // -----------------------------------------------------------------
+    // What `mtval` is given, in TRAP1.
+    wire t_raw = ~irq_t & illegal;
+    wire t_pc  = ~irq_t & ~illegal & (is_ebreak | is_jal | is_br);
+    wire t_rs1 = ~irq_t & ~illegal & (is_ld | is_st | is_jalr);
+    wire t_imm = ~irq_t & ~illegal & (is_jal | is_br | is_ld | is_st | is_jalr);
+
+    wire pa_ram = (st_exec & (is_alu | is_ld | is_st | is_br | is_jalr | is_mret
+                              | (is_csr & csr_ram)))
+                | (st_exec2 & is_jalr) | (st_trap1 & t_rs1) | st_trap2;
+    wire pa_pc  = (st_exec & (is_auipc | is_jal)) | (st_trap1 & t_pc);
+    wire pa_cst = st_exec & is_csr & ~csr_ram;
+    wire pb_reg = st_exec & (is_op | is_br | (is_csr & ~f3[2]));
+    wire pb_imm = (st_exec & (is_opi | is_lui | is_auipc | is_ld | is_st | is_jalr | is_jal
+                              | (is_csr & f3[2])))
+                | (st_exec2 & is_jalr) | (st_trap1 & (t_raw | t_imm));
+    wire sub_op = is_op & ir[30] & (f3 == 3'b000);
+    wire inv_b  = st_exec & (sub_op | is_slt | is_br | (is_csr & (f3[1:0] == 2'b11)));
+
+    wire [C-1:0] op_a = (ra_q & {C{pa_ram}}) | (pc[C-1:0] & {C{pa_pc}})
+                      | (cst_nib & {C{pa_cst}});
+    wire [C-1:0] op_b = ((rb_q & {C{pb_reg}}) | (imm_nib & {C{pb_imm}})) ^ {C{inv_b}};
+    // One adder with the carry in below its lowest bit.
+    wire [C+1:0] sum_w  = {1'b0, op_a, 1'b1} + {1'b0, op_b, cy_a};
+    wire [C-1:0] sum    = sum_w[C:1];
+    wire         cout_a = sum_w[C+1];
+
+    reg  [C-1:0] lg;
+    always @(*) begin
+        case (f3[1:0])
+            2'b00:   lg = op_a ^ op_b;
+            2'b01:   lg = op_b;
+            2'b10:   lg = op_a | op_b;
+            default: lg = op_a & op_b;
+        endcase
+    end
+
+    wire use_f3 = is_alu & (st_exec | st_exec2 | slt_pend);
+    wire use_lg = (use_f3 & f3[2] & (f3[1:0] != 2'b01)) | (st_exec & is_csr);
+    wire [C-1:0] slt_nib = lt_q & first;
+    wire [C-1:0] res = shift_pass         ? sh_out
+                     : (use_f3 & is_slt)  ? slt_nib
+                     : use_lg             ? lg
+                     :                      sum;
+    // JALR's target has bit 0 cleared.
+    wire [C-1:0] clr0    = is_jalr & first;
+    wire [C-1:0] res_out = res & ~clr0;
+
+    wire signed_cmp = is_br ? ~f3[1] : ~f3[0];
+    wire lt_now  = ~cout_a ^ (signed_cmp & (op_a[C-1] ^ ~op_b[C-1]));
+    wire eq_now  = (sum == {C{1'b0}});
+    wire taken_f = f3[2] ? (f3[0] ^ lt_now) : (f3[0] ^ (eq_q & eq_now));
+    wire taken_q = f3[2] ? (f3[0] ^ lt_q) : (f3[0] ^ eq_q);
+
+    // -----------------------------------------------------------------
+    // The pc adder: pc + 4, pc + a branch offset, or pc unchanged.
+    // -----------------------------------------------------------------
+    wire p_imm  = st_exec2 & is_br & taken_q;
+    wire p_four = ~(st_trap1 | st_trap2) & ~p_imm;
+    wire [C-1:0] four = (p_four & (cnt == FOUR_K)) ? FOUR_B[C-1:0] : {C{1'b0}};
+    wire [C-1:0] p_b  = p_imm ? imm_nib : four;
+    wire [C+1:0] psum_w = {1'b0, pc[C-1:0], 1'b1} + {1'b0, p_b, cy_p};
+    wire [C-1:0] psum   = psum_w[C:1];
+    wire         cout_p = psum_w[C+1];
+
+    wire pc_from_a = (st_exec & (is_jal | is_mret | (is_jalr & ~HAS_CSR)))
+                   | (st_exec2 & is_jalr) | st_trap2;
+    wire [C-1:0] pc_in = pc_from_a ? res_out : psum;
+    wire pc_shift = run & ((st_exec & one_pass) | st_exec2 | st_load | st_trap1 | st_trap2);
+
+    // -----------------------------------------------------------------
+    // Loads and stores.
+    // -----------------------------------------------------------------
+    wire [1:0] ld_off = is_ld ? lo2 : 2'b00;
+    wire [NB-1:0] ld_offn = ld_off * (8 / C);
+    wire [NB-1:0] ld_widx = cnt - ld_offn;
+    wire [1:0]    ld_sz   = is_ld ? f3[1:0] : 2'b10;
+    wire          ld_in   = ld_sz[1] | (ld_sz[0] ? (ld_widx < (16 / C)) : (ld_widx < (8 / C)));
+    wire [C-1:0]  ld_nib  = ld_in ? sr[C-1:0] : {C{sign_q & ~f3[2] & is_ld}};
+
+    wire mis_ls = ((f3[1:0] == 2'b01) & lo2[0]) | ((f3[1:0] == 2'b10) & (lo2 != 2'b00));
+
+    reg [3:0] st_be;
+    always @(*) begin
+        case (f3[1:0])
+            2'b00:   st_be = 4'b0001 << lo2;
+            2'b01:   st_be = lo2[1] ? 4'b1100 : 4'b0011;
+            default: st_be = 4'b1111;
+        endcase
+    end
+    wire byte_sign = lo2[1] ? (lo2[0] ? dmem_rdata[31] : dmem_rdata[23])
+                            : (lo2[0] ? dmem_rdata[15] : dmem_rdata[7]);
+    wire half_sign = lo2[1] ? dmem_rdata[31] : dmem_rdata[15];
+
+    // -----------------------------------------------------------------
+    // Register store ports.
+    // -----------------------------------------------------------------
+    wire       a_slot = st_trap2 | (st_exec & (is_mret | (is_csr & csr_ram)));
+    wire [1:0] slot_a = st_trap2 ? SL_MTVEC : is_mret ? SL_MEPC : csr_slot;
+    wire [NB-1:0] a_idx = shift_pass ? sh_idx : rix[NB-1:0];
+    assign rf_ra = {a_slot, a_slot ? {3'b000, slot_a} : rs1, a_idx};
+
+    wire [NB-1:0] bmask = (st_exec & is_st & ~f3[1]) ? (f3[0] ? BM_HALF : BM_BYTE)
+                                                     : {NB{1'b1}};
+    assign rf_rb = {1'b0, is_csr ? rs1 : rs2, rix[NB-1:0] & bmask};
+
+    wire       w_slot = ~slt_pend & (st_trap1 | st_trap2 | (st_exec & is_csr));
+    wire [1:0] slot_w = st_trap1 ? SL_MTVAL : st_trap2 ? SL_MEPC : csr_slot;
+    wire [NB-1:0] w_idx = st_load ? ld_widx : (shift_pass & ~sh_right) ? ~cnt : cnt;
+    assign rf_wa = {w_slot, w_slot ? {3'b000, slot_w} : rd, w_idx};
+
+    wire sel_p = (st_exec & (is_jal | (is_jalr & ~HAS_CSR))) | (st_exec2 & is_jalr) | st_trap2;
+    // mtvec and mepc keep bits 1:0 zero: a write there is dropped.
+    localparam [C-1:0] LOW2 = (C == 1) ? 1 : 3;
+    wire       low_wr  = st_exec & is_csr & (c_mtvec | c_mepc) & (cnt < ((C == 1) ? 2 : 1));
+    wire [C-1:0] wkeep = ~(LOW2 & {C{low_wr}});
+    assign rf_wd = (sel_p ? psum : st_load ? ld_nib : res_out) & wkeep;
+    assign rf_we = slt_pend | (run & (
+          (st_exec  & ((wr_exec & rd_nz) | (is_csr & csr_ram & csr_wr)))
+        | (st_exec2 & (is_rsh | is_jalr) & rd_nz)
+        | (st_load  & (is_ld | is_csr) & rd_nz)
+        | st_trap1 | st_trap2));
+
+    // -----------------------------------------------------------------
+    // Traps and interrupts.
+    // -----------------------------------------------------------------
+    wire irq_e    = meie & irq_external;
+    wire irq_s    = msie & irq_software;
+    wire irq_m    = mtie & irq_timer;
+    wire irq_pend = irq_e | irq_s | irq_m;
+    wire irq_now  = HAS_CSR & mie_b & irq_pend;
+    wire [3:0] irq_code = irq_e ? 4'd11 : irq_s ? 4'd3 : 4'd7;
+
+    wire jal_mis   = is_jal & ir[21];
+    wire dec_trap  = HAS_CSR & (illegal | is_ecall | is_ebreak | jal_mis);
+    wire wfi_hold  = is_wfi & ~irq_pend;
+    wire dec_now   = st_exec & ~run & dec_trap;
+    wire late_trap = HAS_CSR & last & st_exec & (((is_ld | is_st) & mis_ls)
+                   | (is_jalr & lo2[1]) | (is_br & taken_f & ir[8]));
+    wire end_insn  = last & ((st_exec & one_pass) | st_exec2 | st_load | st_trap2);
+    wire irq_take  = end_insn & irq_now;
+    wire exc_take  = dec_now | late_trap;
+    wire enter     = exc_take | irq_take;
+    // The clock an interrupt is reported on: its TRAP1 prime.
+    wire irq_report = st_trap1 & ~run & irq_t;
+
+    reg [3:0] exc_code;
+    always @(*) begin
+        if (dec_now)
+            exc_code = illegal ? 4'd2 : is_ecall ? 4'd11 : is_ebreak ? 4'd3 : 4'd0;
+        else
+            exc_code = is_ld ? 4'd4 : is_st ? 4'd6 : 4'd0;
+    end
+
+    // -----------------------------------------------------------------
+    // Sequencing.
+    // -----------------------------------------------------------------
+    wire pass_st  = st_exec | st_exec2 | st_load | st_trap1 | st_trap2;
+    wire prime_go = pass_st & ~run & ~(st_exec & (dec_trap | wfi_hold))
+                  & (~shift_pass | p2);
+
+    wire p2_set = pass_st & ~run & shift_pass & ~p2 & ~dec_now;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state    <= S_FETCH;
+            rix      <= {(NB + 1){1'b0}};
+            run      <= 1'b0;
+            p2       <= 1'b0;
+            cnt      <= {NB{1'b0}};
+            pc       <= RESET_VECTOR;
+            slt_pend <= 1'b0;
+            irq_t    <= 1'b0;
+        end else begin
+            cnt      <= run ? cnt + 1'b1 : {NB{1'b0}};
+            rix      <= (run ? ~last : (prime_go | p2_set)) ? rix + 1'b1 : {(NB + 1){1'b0}};
+            run      <= run ? ~last : prime_go;
+            if (p2_set) p2 <= 1'b1;
+            else if (last) p2 <= 1'b0;
+            slt_pend <= st_exec & last & is_slt & rd_nz;
+            if (pc_shift) pc <= {pc_in, pc[31:C]};
+            if (enter) irq_t <= irq_take;
+
+            case (state)
+                S_FETCH: if (imem_ready) state <= S_EXEC;
+                S_EXEC: begin
+                    if (dec_now) state <= S_TRAP1;
+                    else if (last) begin
+                        if (late_trap)          state <= S_TRAP1;
+                        else if (is_ld | is_st) state <= S_MEM;
+                        else if (two_pass)      state <= S_EXEC2;
+                        else if (is_csr)        state <= S_LOAD;
+                    end
+                end
+                S_MEM:   if (dmem_ready) state <= S_LOAD;
+                S_TRAP1: if (last) state <= S_TRAP2;
+                default: ;
+            endcase
+            if (end_insn) state <= irq_now ? S_TRAP1 : S_FETCH;
+        end
+    end
+
+    // The datapath registers.
+    always @(posedge clk) begin
+        if (st_fetch & imem_ready) ir <= imem_rdata;
+        // The instruction's address, and an interrupt's: the address of the
+        // instruction it was taken before, once the trap is under way.
+        if ((st_fetch & imem_ready) | irq_report) pc_q <= pc;
+        if (run) begin
+            cy_a <= cout_a;
+            cy_p <= cout_p;
+        end else begin
+            cy_a <= inv_b;
+            cy_p <= 1'b0;
+        end
+        if (run & st_exec) begin
+            lt_q <= lt_now;
+            eq_q <= (first | eq_q) & eq_now;
+        end
+        // A load's or store's address; a CSR instruction's new value.
+        if (run & st_exec & (is_ld | is_st | is_csr)) addr_q <= {res_out, addr_q[31:C]};
+        if (st_mem & dmem_ready & is_ld) begin
+            sr     <= dmem_rdata;
+            sign_q <= f3[0] ? half_sign : byte_sign;
+        end else if (run & st_load) begin
+            sr <= {sr[C-1:0], sr[31:C]};
+        end else if (run & st_exec & (is_st | is_rsh | is_csr)) begin
+            sr <= {is_csr ? op_a : rb_q, sr[31:C]};
+        end
+    end
+
+    generate
+        if (C == 1) begin : g_lo2_1
+            always @(posedge clk) begin
+                if (run & st_exec & (cnt == 0)) lo2[0] <= res_out[0];
+                if (run & st_exec & (cnt == 1)) lo2[1] <= res_out[0];
+            end
+        end else begin : g_lo2_n
+            always @(posedge clk) begin
+                if (run & st_exec & first) lo2 <= res_out[1:0];
+            end
+        end
+    endgenerate
+
+    // Machine-mode state outside the store.
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            mie_b   <= 1'b0;
+            mpie_b  <= 1'b0;
+            msie    <= 1'b0;
+            mtie    <= 1'b0;
+            meie    <= 1'b0;
+            mc_int  <= 1'b0;
+            mc_code <= 4'd0;
+        end else if (HAS_CSR) begin
+            if (enter) begin
+                mpie_b  <= mie_b;
+                mie_b   <= 1'b0;
+                mc_int  <= irq_take;
+                mc_code <= irq_take ? irq_code : exc_code;
+            end else if (st_exec & ~run & is_mret) begin
+                mie_b  <= mpie_b;
+                mpie_b <= 1'b1;
+            end else if (st_load & ~run & is_csr & csr_wr) begin
+                // The new value was shifted into addr_q by EXEC.
+                if (c_mstatus) begin
+                    mie_b  <= addr_q[3];
+                    mpie_b <= addr_q[7];
+                end
+                if (c_mie) begin
+                    msie <= addr_q[3];
+                    mtie <= addr_q[7];
+                    meie <= addr_q[11];
+                end
+                if (c_mcause) begin
+                    mc_code <= addr_q[3:0];
+                    mc_int  <= addr_q[31];
+                end
+            end
+        end
+    end
+
+    // -----------------------------------------------------------------
+    // Buses.
+    // -----------------------------------------------------------------
+    assign imem_req   = st_fetch;
+    assign imem_addr  = {pc[31:2], 2'b00};
+    assign dmem_req   = st_mem;
+    assign dmem_we    = st_mem & is_st;
+    assign dmem_addr  = {addr_q[31:2], 2'b00};
+    assign dmem_be    = is_st ? st_be : 4'b1111;
+    assign dmem_wdata = sr;
+
+    // -----------------------------------------------------------------
+    // Retirement trace.
+    // -----------------------------------------------------------------
+    wire retire_now = end_insn & ~st_trap2;
+    reg         dbg_retire_q;
+    reg         dbg_trap_q;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            dbg_retire_q <= 1'b0;
+            dbg_trap_q   <= 1'b0;
+        end else begin
+            dbg_retire_q <= retire_now;
+            dbg_trap_q   <= exc_take | irq_report;
+        end
+    end
+    // pc_q still holds the address on the clock after either pulse: the
+    // next fetch cannot have completed by then.
+    assign dbg_pc     = pc_q;
+    assign dbg_retire = dbg_retire_q;
+    assign dbg_trap   = dbg_trap_q;
+
+    generate
+        if (RVFI != 0) begin : g_rvfi
+            // Whole registers, read straight out of the store: x0..x31 by
+            // number, and the two CSRs the trace reports.
+            wire [31:0] v_rs1;
+            wire [31:0] v_rs2;
+            wire [31:0] v_rd;
+            wire [31:0] v_mepc;
+            wire [31:0] v_mtval;
+            reg  [4:0]  r_rd;
+            genvar gj;
+            for (gj = 0; gj < N; gj = gj + 1) begin : g_word
+                assign v_rs1[gj * C +: C]   = rf[{1'b0, rs1} * N + gj];
+                assign v_rs2[gj * C +: C]   = rf[{1'b0, rs2} * N + gj];
+                assign v_rd[gj * C +: C]    = rf[{1'b0, r_rd} * N + gj];
+                assign v_mepc[gj * C +: C]  = rf[(32 + SL_MEPC) * N + gj];
+                assign v_mtval[gj * C +: C] = rf[(32 + SL_MTVAL) * N + gj];
+            end
+
+            wire uses_rs1 = is_jalr | is_br | is_ld | is_st | is_alu | (is_csr & ~f3[2]);
+            wire uses_rs2 = is_br | is_st | is_op;
+            wire writes   = is_lui | is_auipc | is_jal | is_jalr | is_ld | is_alu | is_csr;
+            wire rec_now  = retire_now | (st_trap2 & last & ~irq_t);
+
+            reg         r_valid;
+            reg  [63:0] r_order;
+            reg  [63:0] n_order;
+            reg  [31:0] r_insn;
+            reg         r_trap;
+            reg         r_intr;
+            reg         intr_next;
+            reg  [4:0]  r_rs1;
+            reg  [4:0]  r_rs2;
+            reg  [31:0] c_rs1v;
+            reg  [31:0] c_rs2v;
+            reg  [31:0] r_rs1v;
+            reg  [31:0] r_rs2v;
+            reg         r_slt;
+            reg  [31:0] r_pc;
+            reg  [31:0] r_maddr;
+            reg  [3:0]  r_rmask;
+            reg  [3:0]  r_wmask;
+            reg  [31:0] c_rdata;
+            reg  [31:0] c_wdata;
+            reg  [3:0]  c_be;
+            reg  [31:0] r_rdata;
+            reg  [31:0] r_wdata;
+            reg  [31:0] r_mstatus;
+            reg  [31:0] r_mcause;
+
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    r_valid   <= 1'b0;
+                    r_order   <= 64'd0;
+                    n_order   <= 64'd0;
+                    r_insn    <= 32'd0;
+                    r_trap    <= 1'b0;
+                    r_intr    <= 1'b0;
+                    intr_next <= 1'b0;
+                    r_rs1     <= 5'd0;
+                    r_rs2     <= 5'd0;
+                    c_rs1v    <= 32'd0;
+                    c_rs2v    <= 32'd0;
+                    r_rs1v    <= 32'd0;
+                    r_rs2v    <= 32'd0;
+                    r_rd      <= 5'd0;
+                    r_slt     <= 1'b0;
+                    r_pc      <= 32'd0;
+                    r_maddr   <= 32'd0;
+                    r_rmask   <= 4'd0;
+                    r_wmask   <= 4'd0;
+                    c_rdata   <= 32'd0;
+                    c_wdata   <= 32'd0;
+                    c_be      <= 4'd0;
+                    r_rdata   <= 32'd0;
+                    r_wdata   <= 32'd0;
+                    r_mstatus <= 32'd0;
+                    r_mcause  <= 32'd0;
+                end else begin
+                    r_valid <= rec_now;
+                    // Read before the instruction writes anything.
+                    if (st_exec & ~run) begin
+                        c_rs1v <= v_rs1;
+                        c_rs2v <= v_rs2;
+                    end
+                    if (st_mem & dmem_ready) begin
+                        c_rdata <= dmem_rdata;
+                        c_wdata <= dmem_wdata;
+                        c_be    <= dmem_be;
+                    end
+                    if (rec_now) begin
+                        r_order   <= n_order;
+                        n_order   <= n_order + 64'd1;
+                        r_insn    <= ir;
+                        r_trap    <= st_trap2;
+                        r_intr    <= intr_next;
+                        intr_next <= st_trap2;
+                        r_rs1     <= (enc_ok & uses_rs1) ? rs1 : 5'd0;
+                        r_rs2     <= (enc_ok & uses_rs2) ? rs2 : 5'd0;
+                        r_rs1v    <= (enc_ok & uses_rs1) ? c_rs1v : 32'd0;
+                        r_rs2v    <= (enc_ok & uses_rs2) ? c_rs2v : 32'd0;
+                        r_rd      <= (~st_trap2 & writes) ? rd : 5'd0;
+                        r_slt     <= is_slt;
+                        r_pc      <= pc_q;
+                        r_maddr   <= (~st_trap2 & (is_ld | is_st)) ? {addr_q[31:2], 2'b00} : 32'd0;
+                        r_rmask   <= (~st_trap2 & is_ld) ? 4'b1111 : 4'b0000;
+                        r_wmask   <= (~st_trap2 & is_st) ? c_be : 4'b0000;
+                        r_rdata   <= (~st_trap2 & is_ld) ? c_rdata : 32'd0;
+                        r_wdata   <= (~st_trap2 & is_st) ? c_wdata : 32'd0;
+                        r_mstatus <= mstatus_w;
+                        r_mcause  <= mcause_w;
+                    end
+                    if (irq_take) intr_next <= 1'b1;
+                end
+            end
+
+            assign rvfi_valid     = r_valid;
+            assign rvfi_order     = r_order;
+            assign rvfi_insn      = r_insn;
+            assign rvfi_trap      = r_trap;
+            assign rvfi_halt      = 1'b0;
+            assign rvfi_intr      = r_intr;
+            assign rvfi_mode      = 2'b11;
+            assign rvfi_ixl       = 2'b01;
+            assign rvfi_rs1_addr  = r_rs1;
+            assign rvfi_rs2_addr  = r_rs2;
+            assign rvfi_rs1_rdata = r_rs1v;
+            assign rvfi_rs2_rdata = r_rs2v;
+            assign rvfi_rd_addr   = r_rd;
+            assign rvfi_rd_wdata  = (r_rd == 5'd0) ? 32'd0 : r_slt ? {31'd0, lt_q} : v_rd;
+            assign rvfi_pc_rdata  = r_pc;
+            assign rvfi_pc_wdata  = pc;
+            assign rvfi_mem_addr  = r_maddr;
+            assign rvfi_mem_rmask = r_rmask;
+            assign rvfi_mem_wmask = r_wmask;
+            assign rvfi_mem_rdata = r_rdata;
+            assign rvfi_mem_wdata = r_wdata;
+            assign rvfi_csr_mstatus_wdata = r_mstatus;
+            assign rvfi_csr_mepc_wdata    = v_mepc;
+            assign rvfi_csr_mcause_wdata  = r_mcause;
+            assign rvfi_csr_mtval_wdata   = v_mtval;
+        end else begin : g_no_rvfi
+            assign rvfi_valid     = 1'b0;
+            assign rvfi_order     = 64'd0;
+            assign rvfi_insn      = 32'd0;
+            assign rvfi_trap      = 1'b0;
+            assign rvfi_halt      = 1'b0;
+            assign rvfi_intr      = 1'b0;
+            assign rvfi_mode      = 2'b00;
+            assign rvfi_ixl       = 2'b00;
+            assign rvfi_rs1_addr  = 5'd0;
+            assign rvfi_rs2_addr  = 5'd0;
+            assign rvfi_rs1_rdata = 32'd0;
+            assign rvfi_rs2_rdata = 32'd0;
+            assign rvfi_rd_addr   = 5'd0;
+            assign rvfi_rd_wdata  = 32'd0;
+            assign rvfi_pc_rdata  = 32'd0;
+            assign rvfi_pc_wdata  = 32'd0;
+            assign rvfi_mem_addr  = 32'd0;
+            assign rvfi_mem_rmask = 4'd0;
+            assign rvfi_mem_wmask = 4'd0;
+            assign rvfi_mem_rdata = 32'd0;
+            assign rvfi_mem_wdata = 32'd0;
+            assign rvfi_csr_mstatus_wdata = 32'd0;
+            assign rvfi_csr_mepc_wdata    = 32'd0;
+            assign rvfi_csr_mcause_wdata  = 32'd0;
+            assign rvfi_csr_mtval_wdata   = 32'd0;
+        end
+    endgenerate
+endmodule

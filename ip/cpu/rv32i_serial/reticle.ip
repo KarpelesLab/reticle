@@ -1,0 +1,68 @@
+# rv32i_serial: the RV32I base integer set in a chunk-serial core whose
+# datapath handles CHUNK bits a clock, with its registers and four CSRs
+# in one RAM read a chunk at a time, so that it costs a few hundred
+# lookup tables. The memory ports and the `irq_*` / `dbg_*` ports are
+# `rv32i`'s, so it drops in where that core does. CSR builds the
+# machine-mode CSRs, traps and interrupts; RVFI the retirement trace
+# `rv32imac` has. README.md says what was measured and checked.
+name rv32i_serial
+version 0.1.0
+license MIT
+description "Chunk-serial RV32I core, 1 to 8 bits a clock, registers in RAM, optional machine-mode Zicsr with traps and interrupts, RVFI trace; on rv32i's bus"
+
+top rv32i_serial
+target ice40
+target ecp5
+target xc7
+
+source rtl/rv32i_serial.v
+
+param RESET_VECTOR bits 32'h00000000
+param CHUNK int 4 1..8
+param CSR int 1 0..1
+param RVFI int 0 0..1
+
+port clk in
+port rst_n in
+port imem_addr out 32
+port imem_req out
+port imem_ready in
+port imem_rdata in 32
+port dmem_addr out 32
+port dmem_req out
+port dmem_we out
+port dmem_be out 4
+port dmem_wdata out 32
+port dmem_ready in
+port dmem_rdata in 32
+port irq_timer in
+port irq_software in
+port irq_external in
+port dbg_pc out 32
+port dbg_retire out
+port dbg_trap out
+port rvfi_valid out
+port rvfi_order out 64
+port rvfi_insn out 32
+port rvfi_trap out
+port rvfi_halt out
+port rvfi_intr out
+port rvfi_mode out 2
+port rvfi_ixl out 2
+port rvfi_rs1_addr out 5
+port rvfi_rs2_addr out 5
+port rvfi_rs1_rdata out 32
+port rvfi_rs2_rdata out 32
+port rvfi_rd_addr out 5
+port rvfi_rd_wdata out 32
+port rvfi_pc_rdata out 32
+port rvfi_pc_wdata out 32
+port rvfi_mem_addr out 32
+port rvfi_mem_rmask out 4
+port rvfi_mem_wmask out 4
+port rvfi_mem_rdata out 32
+port rvfi_mem_wdata out 32
+port rvfi_csr_mstatus_wdata out 32
+port rvfi_csr_mepc_wdata out 32
+port rvfi_csr_mcause_wdata out 32
+port rvfi_csr_mtval_wdata out 32
