@@ -1,0 +1,92 @@
+// rv64_soc.dts -- the device tree of examples/rv64_soc, as simulated.
+//
+// Compiled by dtc into the boot ROM after the reset stub (sw/bootrom.S);
+// the stub hands its address to OpenSBI in a1. README.md has a table of
+// every compatible string here and why it is the one chosen.
+//
+// Two figures here describe the simulation rather than a board:
+//
+//   timebase-frequency  mtime counts every clock (TICK_DIV = 1), so this
+//                       says the clock is 10 MHz. Nothing in simulation
+//                       has a rate; it fixes how many clocks a jiffy is
+//                       (HZ = 100: 100 000 clocks).
+//   clock-frequency     of the UART: 1.8432 MHz, the classic crystal, so
+//                       that OpenSBI and Linux both compute a divisor of
+//                       1 for 115200 baud and a bit is 16 clocks. The
+//                       16550's real clock is the SoC clock; a board's
+//                       device tree would give that, and its divisor.
+
+/dts-v1/;
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	compatible = "reticle,rv64-soc";
+	model = "Reticle rv64_soc (simulation)";
+
+	chosen {
+		bootargs = "earlycon=sbi console=ttyS0,115200";
+		stdout-path = "/soc/serial@10000000";
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		timebase-frequency = <10000000>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			reg = <0>;
+			status = "okay";
+			compatible = "riscv";
+			riscv,isa = "rv64imac_zicsr_zifencei_zicntr";
+			riscv,isa-base = "rv64i";
+			riscv,isa-extensions = "i", "m", "a", "c",
+				"zicntr", "zicsr", "zifencei";
+			mmu-type = "riscv,sv39";
+
+			cpu0_intc: interrupt-controller {
+				#interrupt-cells = <1>;
+				interrupt-controller;
+				compatible = "riscv,cpu-intc";
+			};
+		};
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x4000000>;
+	};
+
+	soc {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		compatible = "simple-bus";
+		ranges;
+
+		clint@2000000 {
+			compatible = "sifive,clint0", "riscv,clint0";
+			reg = <0x0 0x2000000 0x0 0x10000>;
+			interrupts-extended = <&cpu0_intc 3>, <&cpu0_intc 7>;
+		};
+
+		plic: interrupt-controller@c000000 {
+			compatible = "sifive,plic-1.0.0", "riscv,plic0";
+			reg = <0x0 0xc000000 0x0 0x4000000>;
+			#address-cells = <0>;
+			#interrupt-cells = <1>;
+			interrupt-controller;
+			interrupts-extended = <&cpu0_intc 11>, <&cpu0_intc 9>;
+			riscv,ndev = <31>;
+		};
+
+		serial@10000000 {
+			compatible = "ns16550a";
+			reg = <0x0 0x10000000 0x0 0x100>;
+			clock-frequency = <1843200>;
+			current-speed = <115200>;
+			interrupt-parent = <&plic>;
+			interrupts = <10>;
+		};
+	};
+};

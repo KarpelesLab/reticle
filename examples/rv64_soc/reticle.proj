@@ -1,0 +1,17 @@
+# A Linux-shaped RISC-V system: an RV64IMAC core with M, S and U modes and
+# Sv39, a CLINT, a PLIC and a 16550 UART, all from the Reticle IP library
+# in this repository's ip/ directory, and a boot ROM holding a reset stub
+# and the device tree. rtl/rv64_soc.v is the only HDL written for the
+# project. Main memory is two ports out of the top, answered by the
+# testbench in simulation. See README.md.
+name rv64_soc
+top rv64_soc
+
+source rtl/rv64_soc.v
+
+library ../../ip
+
+depends rv64imac ^0.1.0
+depends riscv_clint ^1.0.0
+depends riscv_plic ^1.0.0
+depends uart16550 ^1.0.0
