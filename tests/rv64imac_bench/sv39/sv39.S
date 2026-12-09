@@ -1,0 +1,356 @@
+// Sv39: a page table built in memory, code and data reached through it
+// at virtual addresses, every page-fault cause with its tval, SUM, MXR,
+// A and D (Svade: a fault, never a hardware update), SFENCE.VMA after a
+// PTE change, a 1 GiB and a 2 MiB superpage, misaligned superpages, a U
+// page executed from S, an instruction straddling into an unmapped page,
+// non-canonical addresses, MPRV, and the satp WARL.
+//
+// The S code runs at its physical address through an identity gigapage;
+// everything else is reached through the kernel-style addresses below.
+//
+// Every check is numbered; the program halts with the number of the
+// first that fails, or 0.
+#include "rv64sv.h"
+
+// VPN[2] = 0x100: VA 0xFFFFFFC000000000, as a Linux kernel places itself.
+#define KBASE  0xFFFFFFC000000000
+#define PAGE(n) (KBASE + (n) * 0x1000)
+#define MEGA   (KBASE + 0x400000)
+#define BADMEGA (KBASE + 0x600000)
+
+    .section .text.start
+    .globl _start
+_start:
+    la t0, m_handler
+    csrw mtvec, t0
+    la t0, s_handler
+    csrw stvec, t0
+    li s9, -1
+
+    // ---- the tables, built in M ------------------------------------------
+    // root[0]: identity gigapage over PA 0..1 GiB, S, RWX.
+    PTE_RAW(root, 0, PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D)
+    // root[3]: identity gigapage over the devices at 0xC0000000.., RW.
+    PTE_RAW(root, 3, (0xC0000000 >> 2) | PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
+    // root[2]: a gigapage whose PPN is 2 MiB aligned only: misaligned.
+    PTE_RAW(root, 2, (0x200000 >> 2) | PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
+    // root[0x100] -> l1, l1[0] -> l0.
+    PTE(root, 0x100, l1, PTE_V)
+    PTE(l1, 0, l0, PTE_V)
+    // l1[2]: a megapage over PA 0..2 MiB, RWX.
+    PTE_RAW(l1, 2, PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D)
+    // l1[3]: a megapage whose PPN is not 2 MiB aligned.
+    PTE(l1, 3, page_a, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
+    // l0, one 4 KiB page each:
+    PTE(l0, 1, page_a, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
+    //  [2] invalid
+    PTE(l0, 3, page_a, PTE_V | PTE_R | PTE_A)                       // read-only
+    PTE(l0, 4, page_a, PTE_V | PTE_R | PTE_W | PTE_D)               // A clear
+    PTE(l0, 5, page_a, PTE_V | PTE_R | PTE_W | PTE_A)               // D clear
+    PTE(l0, 6, page_a, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)       // to be moved
+    PTE(l0, 7, page_a, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D | PTE_U) // user
+    PTE(l0, 8, page_a, PTE_V | PTE_X | PTE_A)                       // execute only
+    PTE(l0, 9, xpage, PTE_V | PTE_R | PTE_X | PTE_A)                // code
+    //  [10] invalid: the page after the code page
+    PTE(l0, 11, xpage, PTE_V | PTE_R | PTE_X | PTE_A | PTE_U)       // user code
+    PTE(l0, 12, page_a, PTE_V | PTE_W | PTE_A | PTE_D)              // W without R
+    PTE(l0, 13, page_a, PTE_V)                                      // pointer at level 0
+    PTE(l0, 14, page_a, PTE_V | PTE_R | PTE_A)
+    la t1, l0
+    ld t0, 14 * 8(t1)
+    li t2, 1 << 63                                                  // N, reserved
+    or t0, t0, t2
+    sd t0, 14 * 8(t1)
+
+    // 1: satp takes Sv39 and the root.
+    la t0, root
+    srli t0, t0, 12
+    li t1, 8 << 60
+    or s7, t0, t1
+    csrw satp, s7
+    csrr t1, satp
+    CHECK(t1, s7, 1)
+    // 2: a write of Sv48 has no effect at all.
+    li t0, (9 << 60) | 0x123
+    csrw satp, t0
+    csrr t1, satp
+    CHECK(t1, s7, 2)
+    // 3: M is not translated: page_a by its physical address.
+    la t0, page_a
+    ld t1, 0(t0)
+    CHECKI(t1, 0x1111, 3)
+
+    // ---- into S --------------------------------------------------------
+    li t0, MPP_S
+    csrw mstatus, t0
+    la t0, s_1
+    csrw mepc, t0
+    mret
+s_1:
+    // 4: a 4 KiB page through all three levels.
+    li t0, PAGE(1)
+    ld t1, 0(t0)
+    CHECKI(t1, 0x1111, 4)
+    // 5: a store through it lands in page_a.
+    li t2, 0x2222
+    sd t2, 8(t0)
+    la t3, page_a
+    ld t1, 8(t3)
+    CHECKI(t1, 0x2222, 5)
+    // 6: the megapage reaches page_a at its physical offset.
+    la t3, page_a
+    li t0, MEGA
+    add t0, t0, t3
+    ld t1, 8(t0)
+    CHECKI(t1, 0x2222, 6)
+    // 7: and code runs through it.
+    la t0, func
+    li t1, MEGA
+    add t0, t0, t1
+    li a0, 0
+    jalr t0
+    CHECKI(a0, 0x55, 7)
+    // 8: the devices' gigapage: a store to DEV_ARM reads back nothing,
+    // but it must not fault.
+    li s9, -1
+    li t0, DEV_ARM
+    sd zero, 0(t0)
+    NOTRAP(8)
+
+    // ---- each fault, in M (nothing delegated yet) -------------------------
+    // 9, 10: misaligned megapage.
+    li t3, BADMEGA + 0x10
+    TRAP(1, 13, 9, ld t1, 0x10(t3))
+    li t4, BADMEGA + 0x20
+    CHECK(s11, t4, 10)
+    // 11, 12: misaligned gigapage.
+    li t3, 0x80000000
+    TRAP(1, 13, 11, ld t1, 8(t3))
+    li t4, 0x80000008
+    CHECK(s11, t4, 12)
+    // 13, 14: an invalid PTE, with the offset in stval.
+    li t3, PAGE(2)
+    TRAP(1, 13, 13, ld t1, 0x18(t3))
+    li t4, PAGE(2) + 0x18
+    CHECK(s11, t4, 14)
+    // 15, 16: a store to a read-only page; the load is fine.
+    li t3, PAGE(3)
+    TRAP(1, 15, 15, sd zero, 0(t3))
+    CHECK(s11, t3, 16)
+    li s9, -1
+    ld t1, 0(t3)
+    NOTRAP(17)
+    // 18, 19: A clear faults a load and a store.
+    li t3, PAGE(4)
+    TRAP(1, 13, 18, ld t1, 0(t3))
+    TRAP(1, 15, 19, sd zero, 0(t3))
+    // 20, 21: D clear: the load is fine, the store faults.
+    li t3, PAGE(5)
+    li s9, -1
+    ld t1, 0(t3)
+    NOTRAP(20)
+    TRAP(1, 15, 21, sd zero, 0x10(t3))
+    // 22: so is an AMO, which is a store.
+    TRAP(1, 15, 22, amoadd.d t1, zero, (t3))
+    // 23: and LR is a load, which may.
+    li s9, -1
+    lr.d t1, (t3)
+    NOTRAP(23)
+    // 24: software sets D (Svade) and fences; the store now works.
+    la t0, l0
+    ld t1, 5 * 8(t0)
+    ori t1, t1, PTE_D
+    sd t1, 5 * 8(t0)
+    sfence.vma
+    li t3, PAGE(5)
+    li s9, -1
+    li t2, 0x5555
+    sd t2, 0x10(t3)
+    NOTRAP(24)
+    la t0, page_a
+    ld t1, 0x10(t0)
+    CHECKI(t1, 0x5555, 25)
+
+    // ---- SFENCE.VMA after moving a page --------------------------------------
+    li t3, PAGE(6)
+    ld t1, 0(t3)
+    CHECKI(t1, 0x1111, 26)
+    PTE(l0, 6, page_b, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
+    sfence.vma
+    li t3, PAGE(6)
+    ld t1, 0(t3)
+    CHECKI(t1, 0xBBBB, 27)
+
+    // ---- SUM ------------------------------------------------------------
+    li t3, PAGE(7)
+    TRAP(1, 13, 28, ld t1, 0(t3))
+    TRAP(1, 15, 29, sd zero, 0(t3))
+    li t0, SSTATUS_SUM
+    csrs sstatus, t0
+    li s9, -1
+    ld t1, 0(t3)
+    sd t1, 0(t3)
+    NOTRAP(30)
+    // 31, 32, 33: but S never executes a U page, SUM or not; sepc and
+    // stval are the target.
+    li t3, PAGE(11)
+    TRAP(1, 12, 31, jalr t3)
+    CHECK(s11, t3, 32)
+    CHECK(s10, t3, 33)
+    li t0, SSTATUS_SUM
+    csrc sstatus, t0
+
+    // ---- MXR --------------------------------------------------------------
+    li t3, PAGE(8)
+    TRAP(1, 13, 34, ld t1, 0(t3))
+    li t0, SSTATUS_MXR
+    csrs sstatus, t0
+    li s9, -1
+    ld t1, 0(t3)
+    NOTRAP(35)
+    CHECKI(t1, 0x1111, 36)
+    // 37: MXR makes nothing writable.
+    TRAP(1, 15, 37, sd zero, 0(t3))
+    li t0, SSTATUS_MXR
+    csrc sstatus, t0
+
+    // ---- instruction page faults ----------------------------------------
+    // 38, 39: a page without X.
+    li t3, PAGE(1)
+    TRAP(1, 12, 38, jalr t3)
+    CHECK(s11, t3, 39)
+    // 40: code on a 4 KiB page runs.
+    li t3, PAGE(9)
+    li a0, 0
+    jalr t3
+    CHECKI(a0, 0x77, 40)
+    // 41, 42, 43: an instruction whose second half is on the next,
+    // unmapped page: sepc is the instruction, stval the second half.
+    li t3, PAGE(9) + 0xFFE
+    TRAP(1, 12, 41, jalr t3)
+    CHECK(s10, t3, 42)
+    li t4, PAGE(10)
+    CHECK(s11, t4, 43)
+    // 44, 45: a jump straight onto the unmapped page.
+    TRAP(1, 12, 44, jalr t4)
+    CHECK(s11, t4, 45)
+    CHECK(s10, t4, 46)
+
+    // ---- malformed PTEs -------------------------------------------------
+    li t3, PAGE(12)
+    TRAP(1, 13, 47, ld t1, 0(t3))
+    li t3, PAGE(13)
+    TRAP(1, 13, 48, ld t1, 0(t3))
+    li t3, PAGE(14)
+    TRAP(1, 13, 49, ld t1, 0(t3))
+
+    // ---- non-canonical addresses ----------------------------------------
+    li t3, 0x0000008000000000
+    TRAP(1, 13, 50, ld t1, 0(t3))
+    CHECK(s11, t3, 51)
+    TRAP(1, 15, 52, sd t1, 0(t3))
+    TRAP(1, 12, 53, jalr t3)
+    CHECK(s11, t3, 54)
+
+    // ---- page faults delegated to S, and U mode --------------------------
+    TO_M
+    li t0, (1 << 8) | (1 << 12) | (1 << 13) | (1 << 15)
+    csrw medeleg, t0
+    li t0, MPP_S
+    csrw mstatus, t0
+    la t0, s_2
+    csrw mepc, t0
+    mret
+s_2:
+    // 55, 56: taken in S now, with stval.
+    li t3, PAGE(2)
+    TRAP(2, 13, 55, ld t1, 0(t3))
+    CHECK(s11, t3, 56)
+    // 57..60: U runs the code page through its U mapping; the function's
+    // return lands on an S page, which U may not execute: a fault in S
+    // with stval the return address, and a0 says the function ran. a7 =
+    // 83 makes S's handler stay in S rather than return to U.
+    li a0, 0
+    li a7, 83
+    li t0, PAGE(11)
+    csrw sepc, t0
+    li t0, SSTATUS_SPP
+    csrc sstatus, t0
+    la ra, 1f
+    la s8, 2f
+    li s9, -1
+    sret
+1:  FAIL(57)
+2:  CHECKI(s9, 12, 58)
+    la t3, 1b
+    CHECK(s11, t3, 59)
+    CHECKI(a0, 0x77, 60)
+
+    // ---- MPRV ---------------------------------------------------------------
+    TO_M
+    // 61: with MPRV and MPP = S, M's loads are translated as S's.
+    li t0, MSTATUS_MPRV | MPP_S
+    csrw mstatus, t0
+    li t3, PAGE(1)
+    ld t1, 0(t3)
+    CHECKI(t1, 0x1111, 61)
+    // 62: with MPP = U, an S page faults, and the fault is M's.
+    li t0, MSTATUS_MPRV
+    csrw mstatus, t0
+    TRAP(1, 13, 62, ld t1, 0(t3))
+    // 63: and a U page does not.
+    li t0, MSTATUS_MPRV
+    csrw mstatus, t0
+    li t3, PAGE(7)
+    li s9, -1
+    ld t1, 0(t3)
+    NOTRAP(63)
+    csrw mstatus, zero
+
+    // 64: back to Bare: S sees physical addresses again.
+    csrw satp, zero
+    li t0, MPP_S
+    csrw mstatus, t0
+    la t0, s_3
+    csrw mepc, t0
+    mret
+s_3:
+    la t0, page_b
+    ld t1, 0(t0)
+    CHECKI(t1, 0xBBBB, 64)
+    j pass
+
+    // A function reached through the megapage.
+func:
+    li a0, 0x55
+    ret
+
+    HANDLERS
+
+    // The code page: a function at its start, and at its last two bytes
+    // the first half of a four-byte instruction.
+    .balign 4096
+xpage:
+    li a0, 0x77
+    ret
+    .skip 0xFFE - (. - xpage)
+    .option push
+    .option norvc
+    addi a0, a0, 1
+    .option pop
+    .balign 4096
+
+    .data
+    .balign 4096
+root:
+    .zero 4096
+l1:
+    .zero 4096
+l0:
+    .zero 4096
+page_a:
+    .dword 0x1111
+    .zero 4088
+page_b:
+    .dword 0xBBBB
+    .zero 4088

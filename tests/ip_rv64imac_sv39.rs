@@ -1,0 +1,322 @@
+//! `ip/cpu/rv64imac`'s supervisor mode and Sv39 under directed programs
+//! written for this repository (`tests/rv64imac_bench/sv39/*.S`), which
+//! check themselves and halt with the number of the first check that
+//! failed, or 0.
+//!
+//! | Program | What it checks |
+//! |---------|----------------|
+//! | `deleg.S` | `misa`; which bits of `medeleg` and `mideleg` exist; `sstatus` as a view of `mstatus`; MPP's WARL; the mode each trap lands in with and without delegation, a delegated exception from M staying in M; `sepc` / `stval` / SPP; SRET into U; U's illegal SRET, `sstatus`, WFI, SFENCE.VMA and counters; TSR, TW and TVM; `mcounteren` / `scounteren` for `cycle`, `time` and `instret` |
+//! | `irq.S` | `sie` / `sip` as views through `mideleg`; a delegated interrupt not taken in M; SIE in S; SSIP and STIP from software, SEIP from the `irq_s_external` line; a machine interrupt in S going to M with MIE clear; M-level before S-level; vectored `stvec`; WFI in S waking with SIE clear |
+//! | `sv39.S` | a three-level walk to a 4 KiB page; a 2 MiB and a 1 GiB superpage, data and code through them; misaligned superpages; an invalid PTE, a read-only page, A clear, D clear (load, store, AMO, LR), W without R, a level-0 pointer, a reserved bit: each the right cause with the virtual address in `xtval`; SFENCE.VMA after setting D and after moving a page; SUM for loads and stores, and S never executing a U page; MXR; fetch faults with `xepc` and `xtval`, including an instruction straddling into an unmapped page; non-canonical addresses on all three kinds of access; page faults delegated to S; U running code through a U mapping and faulting when it returns to an S page; MPRV with MPP = S and U; back to Bare |
+//!
+//! `programs_pass` runs each on the full build with no wait states and
+//! with up to three on both ports (the bench checks the bus contract each
+//! cycle), and on builds with one-entry TLBs and no branch prediction.
+//!
+//! `planted_faults_are_caught` plants one-line faults in the RTL and
+//! requires some program to notice each, after requiring that the
+//! unmodified core passes the same procedure.
+//!
+//! What this would catch: a misreading of the privileged manual on any
+//! of the points above **that the programs' author did not share**, and
+//! any pipeline or walker defect that changes the outcome of a check. What
+//! it would not: a misreading made the same way in the RTL and in the
+//! program — one person wrote both, from the same manual, so these are a
+//! statement of what was intended and a check that the RTL does it, not
+//! an independent reference. Nor anything no check looks at: the timing
+//! of a walk, a TLB entry filled and never used, two TLB entries for one
+//! page (the fill invalidates overlapping entries; nothing here makes two
+//! fills of one page happen), interrupts at arbitrary cycles.
+
+#![cfg(all(feature = "verilog", feature = "sim"))]
+
+#[path = "rv64imac_bench/mod.rs"]
+mod bench;
+#[path = "jobs/mod.rs"]
+mod jobs;
+
+use std::fs;
+
+use bench::{Bench, Tools};
+
+const PROGRAMS: [&str; 3] = ["deleg", "irq", "sv39"];
+
+/// Doublewords of RAM: 256 KiB, more than any program here.
+const RAM_DWORDS: usize = 1 << 15;
+/// No program comes near this.
+const LIMIT: u64 = 200_000;
+
+/// The programs as flat images, assembled and linked.
+fn images(tools: &Tools) -> Vec<(String, Vec<u8>)> {
+    let dir = bench::root().join("tests/rv64imac_bench/sv39");
+    let scratch = bench::scratch("sv39");
+    let out = PROGRAMS
+        .iter()
+        .map(|name| {
+            let image = bench::build(
+                tools,
+                "rv64imac",
+                &dir.join(format!("{name}.S")),
+                &[],
+                &[dir.clone()],
+                &dir.join("link.ld"),
+                &scratch.join(format!("{name}.elf")),
+            )
+            .unwrap_or_else(|e| panic!("{name}.S: {e}"));
+            ((*name).to_owned(), image.bytes)
+        })
+        .collect();
+    let _ = fs::remove_dir_all(&scratch);
+    out
+}
+
+/// Runs one image: `Ok` with the halt value, or why it did not halt.
+fn run(design: &reticle::ir::Design, image: &[u8], stalls: u64) -> Result<u64, String> {
+    let mut bench = Bench::new(design, RAM_DWORDS, stalls, 0x5EED);
+    bench.check_contract = true;
+    bench.load_bytes(image);
+    bench.run_quiet(LIMIT)?;
+    bench.halted.ok_or_else(|| "no halt value".to_owned())
+}
+
+#[test]
+fn programs_pass() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let images = images(&tools);
+    let builds: Vec<(&str, Vec<(&str, String)>)> = vec![
+        ("full", vec![]),
+        (
+            "one-entry TLBs, no prediction, iterative multiplier",
+            vec![
+                ("TLB_BITS", "0".to_owned()),
+                ("BRANCH_PRED", "0".to_owned()),
+                ("MUL_FAST", "0".to_owned()),
+            ],
+        ),
+    ];
+    for (what, params) in &builds {
+        let design = bench::design(&sources, params);
+        let runs: Vec<(String, u64)> = images
+            .iter()
+            .flat_map(|(name, _)| [0, 3].map(|s| (name.clone(), s)))
+            .collect();
+        let results = jobs::map(&runs, |(name, stalls)| {
+            let image = &images.iter().find(|(n, _)| n == name).expect("built").1;
+            run(&design, image, *stalls)
+        });
+        for ((name, stalls), result) in runs.iter().zip(results) {
+            match result {
+                Ok(0) => {
+                    println!("{name}.S on {what}, up to {stalls} wait states: every check holds")
+                }
+                Ok(n) => panic!("{name}.S on {what}, up to {stalls} wait states: check {n} fails"),
+                Err(why) => panic!("{name}.S on {what}, up to {stalls} wait states: {why}"),
+            }
+        }
+    }
+    println!("toolchain: {}", tools.version);
+}
+
+/// A fault to plant: a name, the file, the text to find, its replacement.
+struct Fault {
+    name: &'static str,
+    file: &'static str,
+    find: &'static str,
+    replace: &'static str,
+}
+
+const FAULTS: &[Fault] = &[
+    Fault {
+        name: "medeleg is ignored",
+        file: "rv64imac.v",
+        find: "(m_irq ? irq_s : medeleg_r[exc_code])",
+        replace: "(m_irq ? irq_s : 1'b0)",
+    },
+    Fault {
+        name: "SRET leaves SIE alone",
+        file: "rv64imac.v",
+        find: "mstatus_sie  <= mstatus_spie;",
+        replace: "mstatus_sie  <= mstatus_sie;",
+    },
+    Fault {
+        name: "TSR is ignored",
+        file: "rv64imac.v",
+        find: "((priv == PRV_S) & mstatus_tsr)",
+        replace: "1'b0",
+    },
+    Fault {
+        name: "U reads counters scounteren forbids",
+        file: "rv64imac.v",
+        find: "(cnt_m & ((priv == PRV_S) | cnt_s))",
+        replace: "cnt_m",
+    },
+    Fault {
+        name: "a delegated interrupt ignores SIE and the mode",
+        file: "rv64imac.v",
+        find: "irq_pend & mideleg_w[11:0] & {12{s_irq_en}}",
+        replace: "irq_pend & mideleg_w[11:0]",
+    },
+    Fault {
+        name: "S-level interrupts before M-level",
+        file: "rv64imac.v",
+        find: "wire        irq_s    = (irq_to_m == 12'd0);",
+        replace: "wire        irq_s    = (irq_to_s != 12'd0);",
+    },
+    Fault {
+        name: "the supervisor external line is not SEIP",
+        file: "rv64imac.v",
+        find: "wire        seip     = mip_se | irq_s_external;",
+        replace: "wire        seip     = mip_se;",
+    },
+    Fault {
+        name: "SUM is ignored",
+        file: "rv64imac.v",
+        find: "(~p[3] | (sum & (acc != ACC_X)))",
+        replace: "(~p[3] | (acc != ACC_X))",
+    },
+    Fault {
+        name: "S executes U pages under SUM",
+        file: "rv64imac.v",
+        find: "(~p[3] | (sum & (acc != ACC_X)))",
+        replace: "(~p[3] | sum)",
+    },
+    Fault {
+        name: "MXR is ignored",
+        file: "rv64imac.v",
+        find: "(p[0] | (mxr & p[2]))",
+        replace: "p[0]",
+    },
+    Fault {
+        name: "A is not checked",
+        file: "rv64imac.v",
+        find: "pte_ok = p[4]",
+        replace: "pte_ok = 1'b1",
+    },
+    Fault {
+        name: "D is not checked for a store",
+        file: "rv64imac.v",
+        find: "(p[1] & p[5])",
+        replace: "p[1]",
+    },
+    Fault {
+        name: "a misaligned superpage is accepted",
+        file: "rv64imac.v",
+        find: "(wk_lvl == 2'd2) ? (pte[27:10] != 18'd0)\n                         : (wk_lvl == 2'd1) ? (pte[18:10] != 9'd0)",
+        replace: "(wk_lvl == 2'd2) ? 1'b0\n                         : (wk_lvl == 2'd1) ? 1'b0",
+    },
+    Fault {
+        name: "SFENCE.VMA flushes nothing",
+        file: "rv64imac.v",
+        find: "assign tlb_flush  = m_done & m_serial;",
+        replace: "assign tlb_flush  = 1'b0;",
+    },
+    Fault {
+        name: "a straddling fetch fault names the first half",
+        file: "rv64imac.v",
+        find: "x_result = {x_pc + {62'd0, x_ipf_hi}, 1'b0};",
+        replace: "x_result = {x_pc, 1'b0};",
+    },
+    Fault {
+        name: "a non-canonical data address is translated",
+        file: "rv64imac.v",
+        find: "wire        m_canon = (&m_result[63:38]) | ~(|m_result[63:38]);",
+        replace: "wire        m_canon = 1'b1;",
+    },
+    Fault {
+        name: "MPRV is ignored",
+        file: "rv64imac.v",
+        find: "wire [1:0]  eff_prv   = mstatus_mprv ? mstatus_mpp : priv;",
+        replace: "wire [1:0]  eff_prv   = priv;",
+    },
+    Fault {
+        name: "satp takes any mode with bit 63 set",
+        file: "rv64imac.v",
+        find: "if (csr_wdata[63:60] == 4'h8) begin",
+        replace: "if (csr_wdata[63]) begin",
+    },
+    Fault {
+        name: "a reserved PTE bit is ignored",
+        file: "rv64imac.v",
+        find: "| (pte[63:54] != 10'd0);",
+        replace: ";",
+    },
+    Fault {
+        name: "the walker reads level 1 with the level-0 index",
+        file: "rv64imac.v",
+        find: "(wk_lvl == 2'd2) ? wk_vpn[17:9] : wk_vpn[8:0];",
+        replace: "wk_vpn[8:0];",
+    },
+];
+
+/// The first program that does not pass on a core built from `sources`.
+fn caught_by(sources: &[(String, String)], images: &[(String, Vec<u8>)]) -> Option<String> {
+    let design = bench::design(sources, &[]);
+    for (name, image) in images {
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&design, image, 2)));
+        match outcome {
+            Ok(Ok(0)) => {}
+            Ok(Ok(n)) => return Some(format!("{name}.S check {n}")),
+            Ok(Err(why)) => return Some(format!("{name}.S: {why}")),
+            Err(payload) => {
+                let why = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("a panic");
+                return Some(format!(
+                    "{name}.S: the bench stops it: {}",
+                    why.lines().next().unwrap_or(why)
+                ));
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn planted_faults_are_caught() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let images = images(&tools);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut items: Vec<Option<&Fault>> = vec![None];
+    items.extend(FAULTS.iter().map(Some));
+    let results = jobs::map(&items, |fault| {
+        let mut planted = sources.clone();
+        if let Some(fault) = fault {
+            let source = planted
+                .iter_mut()
+                .find(|(name, _)| name.ends_with(&format!("/{}", fault.file)))
+                .expect("the file");
+            let count = source.1.matches(fault.find).count();
+            if count != 1 {
+                return Err(format!("the text to replace occurs {count} times"));
+            }
+            source.1 = source.1.replace(fault.find, fault.replace);
+        }
+        Ok(caught_by(&planted, &images))
+    });
+    std::panic::set_hook(hook);
+    let mut missed = Vec::new();
+    for (fault, result) in items.iter().zip(results) {
+        match (fault, result) {
+            (None, Ok(None)) => println!("control: the unmodified core passes"),
+            (None, Ok(Some(by))) => missed.push(format!("the unmodified core fails: {by}")),
+            (Some(f), Ok(Some(by))) => println!("{}: caught by {by}", f.name),
+            (Some(f), Ok(None)) => missed.push(format!("{}: no program noticed", f.name)),
+            (_, Err(why)) => missed.push(why),
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "faults the programs do not catch:\n{}",
+        missed.join("\n")
+    );
+}
