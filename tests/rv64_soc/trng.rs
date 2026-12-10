@@ -509,14 +509,29 @@ fn two_engines(
 
 /// OpenSBI and Linux with `sw/linux/trng`'s driver built in, on
 /// `rv64_soc_sim` (whose TRNG is the stand-in: the kernel's command line
-/// says `allow_standin=1`), to `/init` reading 64 bytes from `/dev/hwrng`.
-/// Needs `tools/rv64_soc_build.sh linux-trng`; about an hour of a release
-/// build. `RETICLE_RV64_SOC_CYCLES` caps it (default 60 million).
+/// says `allow_standin=1`), to `/init` reading 64 bytes from `/dev/hwrng`
+/// and then reading Zkr's `seed` CSR from user mode in a child, which
+/// must die of SIGILL. Needs `tools/rv64_soc_build.sh linux-trng`; about
+/// an hour of a release build. `RETICLE_RV64_SOC_CYCLES` caps it (default
+/// 60 million).
+///
+/// Every access to `seed` that retires is counted at the core's
+/// `seed_rd`, by the mode it ran in and the OPST it returned: the
+/// kernel's must be there (S, some ES16), none may return DEAD, none may
+/// retire in U, and at the end `mseccfg` must have SSEED set and USEED
+/// clear, as OpenSBI v1.9 leaves it on a hart that says `zkr`. The
+/// command line must say `random.trust_cpu=off` (the device tree's
+/// `bootargs`), so that the stand-in is never credited as entropy.
 ///
 /// Would catch: the driver not binding to the node, refusing the device,
 /// the framework not registering it, a read of `/dev/hwrng` that fails or
-/// returns short, or zeros. Would not catch: anything about entropy (the
-/// bytes are the stand-in's), or a quality the kernel credits wrongly.
+/// returns short, or zeros; the kernel not reading `seed` (Zkr not taken
+/// from the tree, or SSEED never set: the read would trap and the boot
+/// die); `seed` readable from U; the tree's `trust_cpu=off` lost. Would
+/// not catch: anything about entropy (the bytes are the stand-in's), a
+/// quality the kernel credits wrongly, or whether the kernel credited
+/// what it read (`trust_cpu` is read from the command line, not traced
+/// into `random.c`).
 #[test]
 #[ignore = "runs for about an hour: Linux to /init reading /dev/hwrng"]
 fn linux_reads_the_trng_through_dev_hwrng() {
@@ -531,19 +546,77 @@ fn linux_reads_the_trng_through_dev_hwrng() {
     let mut soc = Soc::with(&design, &dir, Top::Sim, Pace::Now);
     soc.load(0, &firmware);
     let cap = super::limit("RETICLE_RV64_SOC_CYCLES", 60_000_000);
+    let (seed_rd, seed_r, privilege) = (
+        soc.net("soc.base.cpu.seed_rd"),
+        soc.net("soc.base.cpu.seed_r"),
+        soc.net("soc.base.cpu.priv"),
+    );
+    // reads[mode][OPST]: BIST, WAIT, ES16, DEAD.
+    let mut reads = [[0u64; 4]; 4];
+    let mut first_s_es16: Option<u64> = None;
     let start = Instant::now();
     let mut found = false;
-    while soc.cycles < cap {
-        if soc.run_until("trng init: done", 2_000_000.min(cap - soc.cycles)) {
-            found = true;
-            break;
+    let needle = b"trng init: done";
+    let mut seen = 0;
+    while soc.cycles < cap && !found {
+        soc.step();
+        if soc.get(seed_rd) != 0 {
+            let (mode, opst) = (
+                soc.get(privilege) as usize,
+                (soc.get(seed_r) >> 30) as usize,
+            );
+            reads[mode][opst] += 1;
+            if mode == 1 && opst == 2 && first_s_es16.is_none() {
+                first_s_es16 = Some(soc.cycles);
+            }
         }
-        println!("[pc {:#x}] {}", soc.pc(), soc.rate(start));
+        if soc.console.len() != seen {
+            seen = soc.console.len();
+            found = soc.console.ends_with(needle);
+        }
+        if soc.cycles.is_multiple_of(2_000_000) {
+            println!("[pc {:#x}] {}", soc.pc(), soc.rate(start));
+        }
     }
     let text = soc.console_text();
     println!("{text}");
     println!("{}; {}", soc.rate(start), super::memory_use());
+    for (mode, name) in [(3, "M"), (1, "S"), (0, "U")] {
+        let [bist, wait, es16, dead] = reads[mode];
+        println!(
+            "seed reads retired in {name}: {bist} BIST, {wait} WAIT, {es16} ES16, {dead} DEAD"
+        );
+    }
+    println!("the kernel's first ES16: clock {first_s_es16:?}");
+    let (sseed, useed) = (
+        soc.get(soc.net("soc.base.cpu.mseccfg_sseed")),
+        soc.get(soc.net("soc.base.cpu.mseccfg_useed")),
+    );
+    println!("mseccfg at the end: SSEED {sseed}, USEED {useed}");
     assert!(found, "/init did not finish within {cap} clocks");
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("Kernel command line:") && l.contains("random.trust_cpu=off")),
+        "the command line does not say random.trust_cpu=off:\n{text}"
+    );
+    assert!(
+        reads[1][2] > 0,
+        "the kernel read no ES16 from seed: {reads:?}"
+    );
+    assert!(
+        reads.iter().all(|m| m[3] == 0),
+        "a seed read returned DEAD: {reads:?}"
+    );
+    assert_eq!(reads[0], [0; 4], "seed reads retired in U");
+    assert_eq!((sseed, useed), (1, 0), "mseccfg's SSEED and USEED");
+    assert!(
+        text.contains("trng init: seed from user mode: SIGILL"),
+        "seed from user mode did not trap:\n{text}"
+    );
+    assert!(
+        !text.contains("Oops") && !text.contains("Kernel panic") && !text.contains("WARNING:"),
+        "a kernel fault:\n{text}"
+    );
     assert!(
         text.contains("SIMULATION STAND-IN: NOT ENTROPY"),
         "the driver did not say what it registered:\n{text}"
