@@ -74,11 +74,14 @@ need() {
 # Where OpenSBI copies the device tree for its payload. The generic
 # platform's default is FW_PAYLOAD_FDT_OFFSET, 0x220_0000 past its start:
 # 0x8220_0000, above the target board's 32 MiB. 0x80F0_0000 is inside the
-# 16.25 MiB the device tree leaves Linux (0x8000_0000 to 0x8104_0000),
-# above the kernel as loaded at 0x8020_0000 (image, built-in initramfs and
-# BSS: _end in each kernel's System.map, which README.md in
-# sw/linux/gpu2d gives) and 256 KiB below the next region, for a tree of
-# a few KiB that OpenSBI grows by about one more. Everything else OpenSBI
+# memory the device tree leaves Linux (0x8000_0000 to 0x8125_8000, where
+# the disabled h264-frames region starts; to 0x8104_0000 before the
+# decoders had a layout each), above the kernel as loaded at 0x8020_0000
+# (image, built-in initramfs and BSS: _end in each kernel's System.map is
+# below 0x8060_0000) and well below the first reserved region, for a tree
+# of a few KiB that OpenSBI grows by about one more; Linux keeps the
+# tree's pages reserved from boot (memblock_reserve in
+# arch/riscv/mm/init.c, read in the source). Everything else OpenSBI
 # places by default is its own image below 0x8020_0000 and the payload at
 # 0x8020_0000 (FW_PAYLOAD_OFFSET).
 FDT_ADDR=0x80F00000
