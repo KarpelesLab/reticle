@@ -121,6 +121,8 @@ module mpeg2_dec #(
     wire [4:0]  dct0_len, dct1_len;
     wire [13:0] dct0, dct1;
     wire [5:0]  dct0_skip, dct1_skip, dct0_fskip, dct1_fskip;
+    wire        dct0_neg, dct1_neg;
+    wire [5:0]  dct0_nlev, dct1_nlev;
     mpeg2_vlc u_vlc (
         .w(vw),
         .mba_len(mba_len), .mba(mba),
@@ -134,7 +136,10 @@ module mpeg2_dec #(
         .dct0_len(dct0_len), .dct0(dct0),
         .dct1_len(dct1_len), .dct1(dct1),
         .dct0_skip(dct0_skip), .dct1_skip(dct1_skip),
-        .dct0_fskip(dct0_fskip), .dct1_fskip(dct1_fskip)
+        .dct0_fskip(dct0_fskip), .dct1_fskip(dct1_fskip),
+        .w_next(peek[15]),
+        .dct0_neg(dct0_neg), .dct0_nlev(dct0_nlev),
+        .dct1_neg(dct1_neg), .dct1_nlev(dct1_nlev)
     );
 
     // Table 7-6, q_scale_type 1.
@@ -223,7 +228,8 @@ module mpeg2_dec #(
                      S_ERR   = 7'd31,
                      S_SCHK  = 7'd32,
                      S_PST2  = 7'd33,
-                     S_MVA   = 7'd34;  // a vector from its code and residual
+                     S_MVA   = 7'd34,  // a vector from its code and residual
+                     S_MBB   = 7'd35;  // the increment placed: in S_MBA's waiting cycle
 
     reg [6:0]  st;
     reg [7:0]  code;           // the start code being handled
@@ -280,6 +286,7 @@ module mpeg2_dec #(
     reg [7:0]  mx, my;         // the macroblock being decoded
     reg        sl_first;       // no macroblock of this slice yet
     reg [6:0]  incr;           // macroblock_address_increment, escapes added
+    reg [5:0]  mba_q;          // the increment's code, from S_MBA for S_MBB
     reg [6:0]  nskip;
     reg        m_q, m_f, m_b, m_p, m_i;
     reg        last_f, last_b; // the previous macroblock's directions (B skip)
@@ -518,8 +525,12 @@ module mpeg2_dec #(
     wire        t_esc  = t_val[12];
     wire [5:0]  t_run  = t_val[11:6];
     wire [5:0]  t_lev  = t_val[5:0];
-    wire [31:0] after_t = peek << t_len;
-    wire        t_sign = after_t[31];
+    // The sign after the code, and the level negated, from the table:
+    // as first written the sign was the window shifted by the code's
+    // length and the level negated after it, 10.07 ns of 10 into
+    // `lv_level` in `gpu2d`'s build.
+    wire        t_neg  = use1 ? dct1_neg : dct0_neg;
+    wire [5:0]  t_nlev = use1 ? dct1_nlev : dct0_nlev;
     // B.14's "1 s" for the first coefficient of a non-intra block.
     wire        first1 = first & ~m_i & peek[31];
     wire [6:0]  esc_run = {1'b0, peek[25:20]};
@@ -569,6 +580,10 @@ module mpeg2_dec #(
     // ------------------------------------------------------------------
     reg  [5:0]  wslow;
     reg  [5:0]  skq;
+    // A refusal's bit of `status`, set a cycle after the state that finds
+    // it: as first written every state's finding went straight into
+    // `status`, whose eight bits shared one enable, the OR of them all.
+    reg  [4:0]  sset;
     reg         hold;
     always @(*) begin
         if (hold) wskip = skq;
@@ -643,8 +658,9 @@ module mpeg2_dec #(
             disp_valid <= 1'b0; disp_frame <= 4'd0; disp_poc <= 32'd0;
             disp_w <= 12'd0; disp_h <= 12'd0;
             status <= 8'd0;
+            sset <= 5'd0;
             qsc <= 5'd0; mb_row <= 8'd0; mx <= 8'd0; my <= 8'd0;
-            sl_first <= 1'b0; incr <= 7'd0; nskip <= 7'd0;
+            sl_first <= 1'b0; incr <= 7'd0; mba_q <= 6'd0; nskip <= 7'd0;
             m_q <= 1'b0; m_f <= 1'b0; m_b <= 1'b0; m_p <= 1'b0; m_i <= 1'b0;
             last_f <= 1'b0; last_b <= 1'b0; dctt <= 1'b0;
             pmv00 <= 14'd0; pmv01 <= 14'd0; pmv10 <= 14'd0; pmv11 <= 14'd0;
@@ -662,6 +678,8 @@ module mpeg2_dec #(
         end else begin
             m_we <= 1'b0;
             lv_valid <= 1'b0;
+            sset <= 5'd0;
+            status <= status | {3'd0, sset};
             c_done <= 1'b0;
             if (take & in_last) ended <= 1'b1;
             else if (take) ended <= 1'b0;
@@ -681,7 +699,8 @@ module mpeg2_dec #(
                 skq <= ({1'b0, wslow} > wcount) ? wcount[5:0] : wslow;
             end
 
-            if (!hold) case (st)
+            // S_MBB alone runs in the cycle its state before waits: see S_MBA.
+            if (!hold || st == S_MBB) case (st)
             // ---------------------------------------------------------- start codes
             S_SYNC: if (!aligned) begin
             end else if (wcount >= 7'd32) begin
@@ -800,7 +819,7 @@ module mpeg2_dec #(
                         vsize[13:12] <= peek[14:13];
                         prog_seq <= peek[19];
                         if (peek[18:17] != 2'd1) begin
-                            status[0] <= 1'b1;
+                            sset[0] <= 1'b1;
                             seq_ok <= 1'b0;
                         end else begin
                             seq_ok <= seq_hdr;
@@ -817,7 +836,7 @@ module mpeg2_dec #(
                     4'd5, 4'd9, 4'd10: begin
                         // Sequence scalable, picture spatial or temporal
                         // scalable extension.
-                        status[0] <= 1'b1;
+                        sset[0] <= 1'b1;
                         seq_ok <= 1'b0;
                         pic_ok <= 1'b0;
                         st <= S_SYNC;
@@ -836,7 +855,7 @@ module mpeg2_dec #(
                         altsc <= peek[2];
                         pce <= 1'b1;
                         if (peek[9:8] != 2'd3) begin
-                            status[0] <= 1'b1;
+                            sset[0] <= 1'b1;
                             pic_ok <= 1'b0;
                         end
                         st <= S_SYNC;
@@ -853,11 +872,11 @@ module mpeg2_dec #(
                     // No sequence extension since the sequence header (MPEG-1),
                     // or a sequence refused.
                     pic_ok <= 1'b0;
-                    status[0] <= 1'b1;
+                    sset[0] <= 1'b1;
                 end else if (peek[21:19] == 3'd1 || peek[21:19] == 3'd2 || peek[21:19] == 3'd3) begin
                     pic_ok <= 1'b1;
                 end else begin
-                    status[0] <= 1'b1;
+                    sset[0] <= 1'b1;
                     pic_ok <= 1'b0;
                 end
                 // mb_width and mb_height (6.3.3) for this picture.
@@ -871,11 +890,11 @@ module mpeg2_dec #(
                     st <= pic_bad ? S_SYNC : S_SL0;
                 end else if ({6'd0, mbw} > 2 * TW || {6'd0, mbh} > 2 * TH ||
                              hsize > 14'd2048 || vsize > 14'd2048) begin
-                    status[2] <= 1'b1;
+                    sset[2] <= 1'b1;
                     pic_ok <= 1'b0;
                     st <= S_SYNC;
                 end else if ((ptype == 2'd2 && !bwd_v) || (ptype == 2'd3 && (!fwd_v || !bwd_v))) begin
-                    status[4] <= 1'b1;
+                    sset[4] <= 1'b1;
                     pic_ok <= 1'b0;
                     st <= S_SYNC;
                 end else begin
@@ -924,7 +943,7 @@ module mpeg2_dec #(
                 pmv00 <= 14'd0; pmv01 <= 14'd0; pmv10 <= 14'd0; pmv11 <= 14'd0;
                 dcp0 <= dc_reset; dcp1 <= dc_reset; dcp2 <= dc_reset;
                 if (code - 8'd1 >= mbh || peek[31:27] == 5'd0) begin
-                    status[3] <= 1'b1;
+                    sset[3] <= 1'b1;
                     st <= S_ERR;
                 end else if (peek[26]) begin
                     // slice_extension_flag, intra_slice,
@@ -948,34 +967,44 @@ module mpeg2_dec #(
                 end else if (peek[31:21] == 11'b00000001000) begin
                     incr <= incr + 7'd33;
                 end else if (mba_len == 4'd0 || mba == 6'd34) begin
-                    status[3] <= 1'b1;
+                    sset[3] <= 1'b1;
                     st <= S_ERR;
                 end else begin
-                    incr <= 7'd0;
-                    if (sl_first) begin
-                        sl_first <= 1'b0;
-                        if ({1'b0, incr} + {2'd0, mba} > {1'b0, mbw}) begin
-                            status[3] <= 1'b1;
-                            st <= S_ERR;
-                        end else begin
-                            mx <= {1'b0, incr} + {2'd0, mba} - 8'd1;
-                            my <= mb_row;
-                            st <= S_MBT;
-                        end
+                    // The increment is registered and placed in S_MBB, in
+                    // the cycle this state waits for its code to be
+                    // consumed: as first written the sum with `incr` and
+                    // its comparison with `mbw` came straight from the
+                    // table, 10.61 ns of 10 into `status`'s enable in
+                    // `gpu2d`'s build. No cycle is added.
+                    mba_q <= mba;
+                    st <= S_MBB;
+                end
+            end
+            S_MBB: begin
+                incr <= 7'd0;
+                if (sl_first) begin
+                    sl_first <= 1'b0;
+                    if ({1'b0, incr} + {2'd0, mba_q} > {1'b0, mbw}) begin
+                        sset[3] <= 1'b1;
+                        st <= S_ERR;
                     end else begin
-                        nskip <= incr + {1'b0, mba} - 7'd1;
-                        if (incr + {1'b0, mba} != 7'd1 && ptype == 2'd1) begin
-                            status[3] <= 1'b1;
-                            st <= S_ERR;
-                        end else begin
-                            st <= S_SKIP;
-                        end
+                        mx <= {1'b0, incr} + {2'd0, mba_q} - 8'd1;
+                        my <= mb_row;
+                        st <= S_MBT;
+                    end
+                end else begin
+                    nskip <= incr + {1'b0, mba_q} - 7'd1;
+                    if (incr + {1'b0, mba_q} != 7'd1 && ptype == 2'd1) begin
+                        sset[3] <= 1'b1;
+                        st <= S_ERR;
+                    end else begin
+                        st <= S_SKIP;
                     end
                 end
             end
             S_SKIP: begin
                 if (ny >= mbh) begin
-                    status[3] <= 1'b1;
+                    sset[3] <= 1'b1;
                     st <= S_ERR;
                 end else if (nskip == 7'd0) begin
                     mx <= nx;
@@ -1012,7 +1041,7 @@ module mpeg2_dec #(
             end
             S_MBT: if (full32) begin
                 if (mt_len == 4'd0) begin
-                    status[3] <= 1'b1;
+                    sset[3] <= 1'b1;
                     st <= S_ERR;
                 end else begin
                     {m_q, m_f, m_b, m_p, m_i} <= mt;
@@ -1023,7 +1052,7 @@ module mpeg2_dec #(
                 // frame_motion_type: only frame-based (Table 6-17, '10').
                 if ((m_f || m_b) && !fpfd) begin
                     if (peek[31:30] != 2'b10) begin
-                        status[1] <= 1'b1;
+                        sset[1] <= 1'b1;
                         st <= S_ERR;
                     end else begin
                         st <= S_DCTT;
@@ -1043,7 +1072,7 @@ module mpeg2_dec #(
             S_QS: if (full32) begin
                 if (m_q) begin
                     qsc <= peek[31:27];
-                    if (peek[31:27] == 5'd0) status[3] <= 1'b1;
+                    if (peek[31:27] == 5'd0) sset[3] <= 1'b1;
                 end
                 mv_t <= 1'b0;
                 if (m_f || (m_i && cmv)) begin
@@ -1058,7 +1087,7 @@ module mpeg2_dec #(
             end
             S_MVC: if (full32) begin
                 if (mcode_len == 4'd0 || fc_bad) begin
-                    status[3] <= 1'b1;
+                    sset[3] <= 1'b1;
                     st <= S_ERR;
                 end else begin
                     // `mcode` is five bits, so +16 and -16 are both
@@ -1101,7 +1130,7 @@ module mpeg2_dec #(
                 if (m_p) begin
                     pat <= cbp;
                     if (cbp_len == 4'd0 || cbp == 6'd0) begin
-                        status[3] <= 1'b1;
+                        sset[3] <= 1'b1;
                         st <= S_ERR;
                     end else begin
                         st <= S_DESC;
@@ -1158,7 +1187,7 @@ module mpeg2_dec #(
             end
             S_DC: if (full32) begin
                 if (dc_len == 4'd0) begin
-                    status[3] <= 1'b1;
+                    sset[3] <= 1'b1;
                     drain <= 2'd3;
                     pic_bad <= 1'b1;
                     st <= S_BEND;
@@ -1192,7 +1221,7 @@ module mpeg2_dec #(
                     n <= n + 7'd1;
                     first <= 1'b0;
                 end else if (t_len == 5'd0) begin
-                    status[3] <= 1'b1;
+                    sset[3] <= 1'b1;
                     pic_bad <= 1'b1;
                     drain <= 2'd3;
                     st <= S_BEND;
@@ -1200,7 +1229,7 @@ module mpeg2_dec #(
                     drain <= 2'd3;
                     st <= S_BEND;
                 end else if (t_esc ? esc_far : run_far) begin
-                    status[3] <= 1'b1;
+                    sset[3] <= 1'b1;
                     pic_bad <= 1'b1;
                     drain <= 2'd3;
                     st <= S_BEND;
@@ -1209,7 +1238,7 @@ module mpeg2_dec #(
                     lv_first <= first;
                     lv_k <= t_esc ? k_esc : k_run;
                     lv_level <= t_esc ? esc_lev :
-                                t_sign ? (12'd0 - {6'd0, t_lev}) : {6'd0, t_lev};
+                                t_neg ? {6'h3F, t_nlev} : {6'd0, t_lev};
                     n <= t_esc ? n_esc : n_run;
                     first <= 1'b0;
                 end
