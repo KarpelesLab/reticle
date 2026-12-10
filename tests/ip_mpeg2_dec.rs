@@ -199,6 +199,14 @@ const NONLINEAR: [i32; 32] = [
 struct Decoded {
     frames: Vec<Frame>,
     status: u8,
+    /// Motion codes of +16 read with f > 1 and a residual other than
+    /// f - 1: those whose sign changes the vector after the wrap.
+    plus16: usize,
+}
+
+thread_local! {
+    /// `Decoded::plus16`, counted while `model` runs.
+    static PLUS16: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The picture-level parameters.
@@ -373,7 +381,9 @@ fn model(data: &[u8], idct: &dyn Fn(&[i32; 64]) -> [i32; 64], tw: usize, th: usi
     let mut out = Decoded {
         frames: Vec::new(),
         status: 0,
+        plus16: 0,
     };
+    PLUS16.with(|c| c.set(0));
     let (mut hsize, mut vsize, mut prog) = (0usize, 0usize, true);
     let (mut seq_hdr, mut seq_ok) = (false, false);
     let mut wi = DEFAULT_INTRA;
@@ -574,6 +584,7 @@ fn model(data: &[u8], idct: &dyn Fn(&[i32; 64]) -> [i32; 64], tw: usize, th: usi
     if let Some((f, false)) = bwd {
         out.frames.push(f);
     }
+    out.plus16 = PLUS16.with(std::cell::Cell::get);
     out
 }
 
@@ -709,6 +720,9 @@ fn slice(
                     mc
                 } else {
                     let r = b.get(rsize as usize) as i32;
+                    if mc == 16 && r != (1 << rsize) - 1 {
+                        PLUS16.with(|c| c.set(c.get() + 1));
+                    }
                     let d = ((mc.abs() - 1) << rsize) + r + 1;
                     if mc < 0 { -d } else { d }
                 };
@@ -867,13 +881,14 @@ fn ffmpeg_frames(name: &str, like: &[Frame]) -> Vec<Vec<u8>> {
     raw.chunks(n).map(<[u8]>::to_vec).collect()
 }
 
-const DECODES: [&str; 8] = [
+const DECODES: [&str; 9] = [
     "ip_64x48",
     "ipb_64x48",
     "vlc1_alt_48x32",
     "nlq_dc10_48x32",
     "ildct_64x48",
     "pan_64x48",
+    "pan16_64x48",
     "odd_40x24",
     "matrix_48x32",
 ];
@@ -936,6 +951,12 @@ fn model_is_within_tolerance_of_ffmpeg() {
             worst.0 <= FFMPEG_TOLERANCE && worst.1 >= FFMPEG_PSNR,
             "{name}: {worst:?}"
         );
+        // The one stream made to hold a motion code of +16 whose sign
+        // matters must still hold one, or `fault_plus_16_as_minus_16`
+        // proves nothing.
+        if name == "pan16_64x48" {
+            assert!(m.plus16 > 0, "{name}: no motion code of +16 that matters");
+        }
     }
 }
 
@@ -1315,6 +1336,23 @@ fn fault_field_dct_as_frame() {
             "mpeg2_dec.v",
             "wire [3:0]  p_row   = r_lum ? (d_dct ? {r_r, r_b[1]} : {r_b[1], r_r}) : {1'b0, r_r};",
             "wire [3:0]  p_row   = r_lum ? {r_b[1], r_r} : {1'b0, r_r};",
+        ),
+    );
+}
+
+/// motion_code +16 taken as -16, as the decoder took it until the sign
+/// was read from the code's last bit (`mcode` is five bits, and both are
+/// 5'b10000). Differs after the wrap only with f > 1 and a residual other
+/// than f - 1, which `pan16_64x48` was made to hold.
+#[test]
+fn fault_plus_16_as_minus_16() {
+    fault(
+        "+16 as -16",
+        "pan16_64x48",
+        (
+            "mpeg2_dec.v",
+            "mvneg <= mcode[4] & ~((mcode == 5'b10000) & ~peek[21]);",
+            "mvneg <= mcode[4];",
         ),
     );
 }

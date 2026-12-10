@@ -37,6 +37,10 @@ enc nlq_dc10_48x32 48 32 7  "$NOISE" -g 6 -bf 1 -q:v 12 -qmax 28 -non_linear_qua
 enc ildct_64x48    160 96 7 "$NOISE,crop=64:48:x='min(t*800\,96)':y='min(t*300\,48)',tinterlace=mode=interleave_top,setpts=N/25/TB" -g 6 -bf 2 -q:v 4 -flags +ildct
 # Long vectors: a window panning over a larger picture.
 enc pan_64x48      160 96 8 "$NOISE,crop=64:48:x='min(t*400\,96)':y='min(t*200\,48)'" -g 8 -bf 2 -q:v 4
+# A motion code of +16 read with f > 1 and a residual other than f - 1,
+# where its sign changes the vector after the wrap (the test's model
+# counts them: one here). Found by trying pans of a larger picture.
+enc pan16_64x48    256 160 8 "$NOISE,crop=64:48:x='min(t*300\,192)':y='min(t*150\,112)'" -g 8 -bf 2 -q:v 4
 # Sizes that are not whole macroblocks.
 enc odd_40x24      40 24 6  "$NOISE" -g 5 -bf 1 -q:v 6
 # Downloaded quantiser matrices.
