@@ -70,7 +70,7 @@
 //   from channel 4 down; with no wire the order cannot be seen.
 //
 //   Channels 1 to 4: nothing is there, EEPROM included. Controller
-//   accessories: commands 02 and 03 are not answered. The CIC's
+//   accessories (commands 02 and 03) answer only when CPAK is set. The CIC's
 //   challenge (command bit 02): left set, never answered. The reset
 //   button. SI_PIF_AD_WR4B and SI_PIF_AD_RD4B: writes are dropped. The
 //   address written to the two copy registers: the copy is always the
@@ -97,15 +97,28 @@
 //            clock does NOT advance: there is no time source in a
 //            sans-I/O block, so a block reads back what was last written
 //            to it; README.md says what that leaves out.
+//     CPAK   a Controller Pak (the 32 KiB memory accessory) in the first
+//            controller's slot. The controller's identity then reports an
+//            accessory present (third byte 01, not 02), and it answers 02
+//            (read 32 bytes from an address, plus a data CRC) and 03
+//            (write 32 bytes, answering the data CRC). The 32 KiB live in
+//            an inferred RAM and are not battery-backed; README.md says
+//            what that and the address CRC leave to the console.
 module n64_si #(
     parameter SS_ENABLE = 0,            // 1: wire up the save-state ports
     parameter PAD2      = 0,            // 1: a second controller on channel 1
     parameter EEPROM    = 0,            // 0 none, 1: 4 Kbit, 2: 16 Kbit
     parameter RTC       = 0,            // 1: a joybus RTC on channel 4
-    // The save-state vector's width, derived: the reply counter is one
-    // bit wider when a block device (EEPROM or RTC) is present, so the
-    // scalar concatenation grows by one. Not meant to be overridden.
-    parameter SS_W      = 196 + (((EEPROM != 0) || (RTC != 0)) ? 4 : 3)
+    parameter CPAK      = 0,            // 1: a Controller Pak (32 KiB) in
+                                        //    controller 0's slot
+    // The save-state vector's width, derived: the reply counter (`rk`) is
+    // the only width-variable field in the vector, so the scalar
+    // concatenation is 196 plus its width. The controller alone needs 3
+    // bits; a block device (EEPROM or RTC) answers up to nine bytes and
+    // needs 4; a Controller Pak read answers 33 bytes and needs 6. Not
+    // meant to be overridden.
+    parameter SS_W      = 196 + ((CPAK != 0) ? 6
+                                 : ((EEPROM != 0) || (RTC != 0)) ? 4 : 3)
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -190,10 +203,15 @@ module n64_si #(
 
     // A block device (EEPROM or RTC) answers with up to nine bytes, so
     // the reply counter and the reply-length wires need four bits where
-    // the controller alone needed three. With both off the width is
-    // three and every width below is exactly the one before.
+    // the controller alone needed three. A Controller Pak read answers 33
+    // bytes (32 data plus a CRC) and needs six. With every optional device
+    // off the width is three and every width below is exactly the one
+    // before, so the all-off block is byte-for-byte the original.
     localparam HAS_JDEV = (EEPROM != 0) || (RTC != 0);
-    localparam RW       = HAS_JDEV ? 4 : 3;
+    localparam HAS_CPAK = (CPAK != 0);
+    // An "extended" reply path exists when any optional joybus device does.
+    localparam HAS_EXT  = HAS_JDEV || HAS_CPAK;
+    localparam RW       = HAS_CPAK ? 6 : HAS_JDEV ? 4 : 3;
 
     // The EEPROM: 64 eight-byte blocks at 4 Kbit, 256 at 16 Kbit. The
     // block number indexes the high bits of the byte address.
@@ -220,7 +238,10 @@ module n64_si #(
                      S_RD    = 5'd17,   //   its data
                      S_DONE  = 5'd18,   // a copy has ended
                      S_EBLK  = 5'd19,   // a block device: the block number
-                     S_EWD   = 5'd20;   //   a write's eight data bytes in
+                     S_EWD   = 5'd20,   //   a write's eight data bytes in
+                     S_PKAH  = 5'd21,   // a Controller Pak: the address high
+                     S_PKAL  = 5'd22,   //   the address low byte
+                     S_PKW   = 5'd23;   //   a write's 32 data bytes in
 
     reg [4:0]  state;
     reg [23:0] dram;
@@ -249,6 +270,10 @@ module n64_si #(
     reg [31:0] pad_q;              // the controller's state, as sent
     reg [7:0]  jblk;               // a block device's block number
     reg [2:0]  jwk;                // the byte of a block being written
+    reg [15:0] paddr;              // a Controller Pak address word; the top
+                                   //   11 bits address, the low 5 are a CRC
+    reg [4:0]  pw;                 // the byte of a 32-byte Pak write
+    reg [7:0]  crc8;               // the running Pak data CRC
 
     reg [7:0]  ram [0:63];
     reg [5:0]  ptr;
@@ -300,6 +325,10 @@ module n64_si #(
     wire       dev_rtc = (RTC    != 0) && (ch == 3'd4);
     wire       present = dev_pad || dev_eep || dev_rtc;
 
+    // A Controller Pak lives in the first controller's slot, present
+    // exactly while that controller is. Folds away when `CPAK` is zero.
+    wire       pak_here = HAS_CPAK && dev_pad && (ch == 3'd0);
+
     // The commands. A controller: 00/FF identity, 01 state. The EEPROM:
     // 00/FF status, 04 read, 05 write. The RTC: 06 status, 07 read, 08
     // write.
@@ -310,6 +339,13 @@ module n64_si #(
     wire       rtc_stat = (RTC    != 0) && (cmdb == 8'h06);
     wire       rtc_read = (RTC    != 0) && (cmdb == 8'h07);
     wire       rtc_write = (RTC   != 0) && (cmdb == 8'h08);
+    // The Controller Pak: 02 reads 32 bytes from an address, 03 writes 32.
+    wire       pak_read  = HAS_CPAK && (cmdb == 8'h02);
+    wire       pak_write = HAS_CPAK && (cmdb == 8'h03);
+    // The same two tests on the command byte as it is latched (`cmdb` only
+    // updates next cycle), for the branch out of `S_JCMD`.
+    wire       rq_pak   = HAS_CPAK && pak_here
+                        && ((rq == 8'h02) || (rq == 8'h03));
     // A command that carries a block number (04/05/07/08).
     wire       blk_cmd  = (dev_eep && (ee_read || ee_write))
                         || (dev_rtc && (rtc_read || rtc_write));
@@ -323,19 +359,29 @@ module n64_si #(
     // How many bytes the device answers with. With no block device the
     // expression is the single controller's exactly (and three bits
     // wide), so the reply path is byte-identical.
-    wire [RW-1:0] rlen = !HAS_JDEV
+    // A Controller Pak read (02) answers 33 bytes, a write (03) one; the
+    // controller's own commands are unchanged. The pak branches fold away
+    // when `CPAK` is zero.
+    wire [RW-1:0] rlen = !HAS_EXT
         ? ((!present || tx == 6'd0) ? 0 : is_info ? 3 : is_state ? 4 : 0)
         : ((!present || tx == 6'd0) ? 0
-           : dev_pad ? (is_info ? 3 : is_state ? 4 : 0)
+           : dev_pad ? (is_info ? 3 : is_state ? 4
+                        : (pak_here && pak_read)  ? 6'd33
+                        : (pak_here && pak_write) ? 6'd1 : 0)
            : dev_eep ? (is_info ? 3 : ee_read ? 8 : ee_write ? 1 : 0)
            : dev_rtc ? (rtc_stat ? 3 : rtc_read ? 9 : rtc_write ? 1 : 0)
            : 0);
-    wire       short = !HAS_JDEV ? (present && (rx > {3'd0, rlen}))
-                                 : (present && (rx > {{(6-RW){1'b0}}, rlen}));
-    wire [RW-1:0] give = !HAS_JDEV ? ((rx > {3'd0, rlen}) ? rlen : rx[2:0])
-                       : ((rx > {{(6-RW){1'b0}}, rlen}) ? rlen : rx[RW-1:0]);
+    wire       short = !HAS_EXT ? (present && (rx > {3'd0, rlen}))
+                                : (present && (rx > rlen));
+    wire [RW-1:0] give = !HAS_EXT ? ((rx > {3'd0, rlen}) ? rlen : rx[2:0])
+                       : ((rx > rlen) ? rlen : rx[RW-1:0]);
 
     wire [7:0] info_byte = (rk == 3'd0) ? 8'h05 : (rk == 3'd1) ? 8'h00 : 8'h02;
+    // The controller's identity when a Controller Pak may be in its slot:
+    // the third byte reports an accessory present (0x01) instead of none
+    // (0x02). With `CPAK` zero this is the plain identity above.
+    wire [7:0] pad_info = (rk == 3'd0) ? 8'h05 : (rk == 3'd1) ? 8'h00
+                        : (HAS_CPAK && pak_here) ? 8'h01 : 8'h02;
     wire [7:0] state_byte = (rk == 3'd0) ? pad_q[31:24]
                           : (rk == 3'd1) ? pad_q[23:16]
                           : (rk == 3'd2) ? pad_q[15:8] : pad_q[7:0];
@@ -375,18 +421,78 @@ module n64_si #(
         end
     endgenerate
 
+    // ------------------------------------------------------------------
+    // The Controller Pak: 32 KiB of inferred RAM in the controller's slot.
+    // ------------------------------------------------------------------
+    // The accessory is addressed with a 16-bit word whose top 11 bits are
+    // the address and whose low 5 bits are a CRC the console computes; a
+    // real pak uses the address bits and leaves the CRC to the console, so
+    // this does the same. Each access is a 32-byte sector, so the byte
+    // address is {paddr[14:5], byte-in-sector}; bit 15 (above 32 KiB, the
+    // probe/Rumble region) is not addressed here and wraps.  The contents
+    // live in an inferred RAM and are NOT battery-backed — persistence is a
+    // board's or a save-state's job, as for the EEPROM (README.md).
+    localparam CPAK_BYTES = 32768;
+    localparam CPAK_AW    = 15;
+    wire [7:0] cpak_rdata;
+    generate
+        if (CPAK != 0) begin : g_cpak
+            // `rk` is six bits wide here (`RW` is 6 when a pak is built), so
+            // its low five bits are the byte-in-sector; off a pak the whole
+            // block is absent and these part-selects never exist.
+            reg [7:0] cpak [0:CPAK_BYTES-1];
+            wire [CPAK_AW-1:0] pak_raddr = {paddr[14:5], rk[4:0]};
+            wire [CPAK_AW-1:0] pak_waddr = {paddr[14:5], pw};
+            assign cpak_rdata = cpak[pak_raddr];
+            always @(posedge clk)
+                if (state == S_PKW) cpak[pak_waddr] <= rq;
+        end else begin : g_no_cpak
+            assign cpak_rdata = 8'h00;
+        end
+    endgenerate
+
+    // The 8-bit data CRC a pak returns: poly x^8+x^7+x^2+1 (0x85), MSB
+    // first, over the 32 data bytes and then eight zero bits of flush. The
+    // console checks it; it is the widely-attested Controller Pak data CRC.
+    function [7:0] crc8_byte;
+        input [7:0] crc_in;
+        input [7:0] data;
+        integer j;
+        reg [7:0] c;
+        reg [7:0] tap;
+        begin
+            c = crc_in;
+            for (j = 7; j >= 0; j = j - 1) begin
+                tap = c[7] ? 8'h85 : 8'h00;
+                c   = {c[6:0], data[j]};
+                c   = c ^ tap;
+            end
+            crc8_byte = c;
+        end
+    endfunction
+    // The flush byte: the running CRC folded with one more zero byte, which
+    // is what completes the 33-byte read's CRC and the write's answer.
+    wire [7:0] crc_final = crc8_byte(crc8, 8'h00);
+
     // The byte the answer position `rk` returns, by device and command.
     // With no block device (`HAS_JDEV` false) this is the single
     // controller's byte exactly, so the reply path is byte-identical.
     reg [7:0] rep_byte;
     always @* begin
-        if (!HAS_JDEV) begin
+        if (!HAS_EXT) begin
             rep_byte = is_info ? info_byte : state_byte;
         end else begin
             rep_byte = 8'h00;
-            if (dev_pad)
-                rep_byte = is_info ? info_byte : state_byte;
-            else if (dev_eep) begin
+            if (dev_pad) begin
+                if (HAS_CPAK && pak_here && pak_read)
+                    // 32 data bytes, then the data CRC.
+                    rep_byte = (rk == 6'd32) ? crc_final : cpak_rdata;
+                else if (HAS_CPAK && pak_here && pak_write)
+                    rep_byte = crc_final;    // one CRC byte
+                else
+                    rep_byte = is_info ? (HAS_CPAK ? pad_info : info_byte)
+                                       : state_byte;
+            end else if (dev_eep) begin
                 if (is_info)
                     rep_byte = (rk == 3'd1) ? ee_type : 8'h00;  // 00 type 00
                 else if (ee_read)
@@ -435,7 +541,7 @@ module n64_si #(
             S_JTOP, S_JRX: ptr = ji[5:0];
             S_JCMD:        ptr = rxpos + 6'd1;
             S_JFLAG:       ptr = rxpos;
-            S_JREP:        ptr = rxpos + 6'd1 + tx + {{(6-RW){1'b0}}, rk};
+            S_JREP:        ptr = rxpos + 6'd1 + tx + rk;
             default:       ptr = 6'd63;
         endcase
         // The block device's two address positions, gated so they add no
@@ -443,6 +549,13 @@ module n64_si #(
         if (HAS_JDEV) begin
             if (state == S_EBLK) ptr = rxpos + 6'd2;
             else if (state == S_EWD) ptr = rxpos + 6'd3 + {3'd0, jwk};
+        end
+        // The Controller Pak's address bytes (TX[1], TX[2]) and its write
+        // data bytes (TX[3..34]). Gated so they fold away at `CPAK` zero.
+        if (HAS_CPAK) begin
+            if (state == S_PKAH)     ptr = rxpos + 6'd2;
+            else if (state == S_PKAL) ptr = rxpos + 6'd3;
+            else if (state == S_PKW)  ptr = rxpos + 6'd4 + {1'b0, pw};
         end
     end
 
@@ -474,7 +587,7 @@ module n64_si #(
             end
             S_JREP: begin
                 ram_we = (rk < give);
-                ram_d  = HAS_JDEV ? rep_byte : (is_info ? info_byte : state_byte);
+                ram_d  = HAS_EXT ? rep_byte : (is_info ? info_byte : state_byte);
             end
             default: ;
         endcase
@@ -525,6 +638,7 @@ module n64_si #(
             ji <= 7'd0; ch <= 3'd0; tx <= 6'd0; rx <= 6'd0; skip <= 1'b0;
             rxpos <= 6'd0; cmdb <= 8'd0; rk <= {RW{1'b0}}; pad_q <= 32'd0;
             jblk <= 8'd0; jwk <= 3'd0;
+            paddr <= 16'd0; pw <= 5'd0; crc8 <= 8'd0;
             ack <= 1'b0; rdata <= 32'd0;
         end else if (ss_load) begin
             // A restore loads every scalar flop from `ss_i`, in the
@@ -663,6 +777,13 @@ module n64_si #(
                         // number next, then (for a write) its data.
                         jwk   <= 3'd0;
                         state <= S_EBLK;
+                    end else if (HAS_CPAK && rq_pak) begin
+                        // A Controller Pak read or write: the two address
+                        // bytes next, then (for a write) 32 data bytes. The
+                        // running data CRC starts clear.
+                        pw    <= 5'd0;
+                        crc8  <= 8'd0;
+                        state <= S_PKAH;
                     end else begin
                         state <= S_JFLAG;
                     end
@@ -681,9 +802,32 @@ module n64_si #(
                     if (jwk == 3'd7)
                         state <= S_JFLAG;
                 end
+                // The Controller Pak: latch the two address bytes, then for
+                // a write walk its 32 data bytes into the pak RAM, folding
+                // each into the data CRC. A read falls through to the reply,
+                // which folds the CRC as it reads the bytes back out. Both
+                // arms are gated, so with no pak built the states are dead.
+                S_PKAH: if (HAS_CPAK) begin
+                    paddr[15:8] <= rq;
+                    state       <= S_PKAL;
+                end
+                S_PKAL: if (HAS_CPAK) begin
+                    paddr[7:0] <= rq;
+                    state      <= pak_write ? S_PKW : S_JFLAG;
+                end
+                S_PKW: if (HAS_CPAK) begin
+                    crc8 <= crc8_byte(crc8, rq);  // rq is the data byte
+                    pw   <= pw + 5'd1;
+                    if (pw == 5'd31)
+                        state <= S_JFLAG;
+                end
                 S_JFLAG: state <= S_JREP;
                 S_JREP: begin
                     rk <= rk + 3'd1;
+                    // A pak read folds each of the 32 data bytes it returns
+                    // into the CRC the 33rd byte carries.
+                    if (HAS_CPAK && pak_here && pak_read && (rk < 6'd32))
+                        crc8 <= crc8_byte(crc8, cpak_rdata);
                     if (rk >= give) begin
                         ji    <= hs_next;
                         ch    <= ch + 3'd1;

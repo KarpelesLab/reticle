@@ -652,6 +652,224 @@ fn rtc_status_and_blocks_hold_what_is_written() {
 }
 
 // ---------------------------------------------------------------------------
+// The Controller Pak: the 32 KiB memory accessory in controller 0's slot.
+//
+// With `CPAK` set, the first controller reports an accessory present in its
+// identity (third byte 0x01, not 0x02) and answers two more commands on
+// channel 0: 0x02 reads 32 bytes from an address (plus a trailing data CRC
+// byte), 0x03 writes 32 bytes (answering with that data CRC). The console
+// sends a 16-bit address word whose top 11 bits are the sector and whose
+// low 5 bits are a CRC it computes; the pak uses the top bits and ignores
+// the CRC, which is the console's to get right. See n64brew's Joybus
+// Protocol / Controller Pak documentation.
+// ---------------------------------------------------------------------------
+
+/// The 5-bit Controller Pak address CRC, from libdragon's published
+/// xor-table (polynomial x^5+x^4+x^2+1). A console puts it in the low five
+/// bits of the 16-bit address word. Widely attested; asserted independently
+/// of the RTL — and the RTL does not even use it (it reads the top bits),
+/// so this lives wholly in the test, as it does on a real console.
+fn pak_addr_crc(address: u16) -> u8 {
+    // One entry per address bit 5..=15; bits 0..4 are the CRC's own place.
+    const T: [u16; 16] = [
+        0, 0, 0, 0, 0, 0x15, 0x1F, 0x0B, 0x16, 0x19, 0x07, 0x0E, 0x1C, 0x0D, 0x1A, 0x01,
+    ];
+    let mut crc = 0u16;
+    for i in (5..=15).rev() {
+        if address & (1 << i) != 0 {
+            crc ^= T[i];
+        }
+    }
+    (crc & 0x1F) as u8
+}
+
+/// The same 5-bit CRC computed bit-serially from the polynomial, an
+/// independent shape used only to cross-check [`pak_addr_crc`] over every
+/// address — a table of constants against a shift register.
+fn pak_addr_crc_serial(address: u16) -> u8 {
+    // A straight polynomial remainder of the 16-bit address (bits 4..0
+    // taken as zero — they are the CRC's own place) modulo the degree-5
+    // polynomial, MSB first: every degree 15..0, reducing with 0x15 (the
+    // low five bits of x^5+x^4+x^2+1) whenever a degree-5 term appears.
+    let mut crc = 0u8;
+    for i in (0..=15).rev() {
+        let bit = if i >= 5 {
+            ((address >> i) & 1) as u8
+        } else {
+            0
+        };
+        let msb = (crc >> 4) & 1;
+        crc = ((crc << 1) & 0x1F) | bit;
+        if msb == 1 {
+            crc ^= 0x15;
+        }
+    }
+    crc & 0x1F
+}
+
+/// The 8-bit Controller Pak data CRC (polynomial x^8+x^7+x^2+1 = 0x85),
+/// MSB first over the 32 data bytes and eight zero bits of flush —
+/// libdragon's `__calc_data_crc`. The pak returns it; the console checks
+/// it. CAVEAT: the test and the RTL both transcribe this one published
+/// algorithm, so it is an author-shared oracle, not a second measurement.
+fn pak_data_crc(data: &[u8; 32]) -> u8 {
+    let mut ret = 0u8;
+    // The 32 data bytes, then one zero byte of flush.
+    for &byte in data.iter().chain(std::iter::once(&0u8)) {
+        for j in (0..8).rev() {
+            let tmp = if ret & 0x80 != 0 { 0x85 } else { 0 };
+            ret <<= 1;
+            if byte & (1 << j) != 0 {
+                ret |= 1;
+            }
+            ret ^= tmp;
+        }
+    }
+    ret
+}
+
+/// The 16-bit address word the console transmits for a 32-byte sector: the
+/// sector in bits 15..5, the address CRC in bits 4..0.
+fn pak_addr_word(sector: u16) -> u16 {
+    let base = sector << 5;
+    base | u16::from(pak_addr_crc(base))
+}
+
+/// A software model of a Controller Pak: 32 KiB, read and written 32 bytes
+/// at a time, holding what was written.
+struct ControllerPak {
+    mem: Vec<u8>,
+}
+
+impl ControllerPak {
+    fn new() -> ControllerPak {
+        ControllerPak {
+            mem: vec![0; 32 * 1024],
+        }
+    }
+    fn write(&mut self, sector: u16, data: &[u8; 32]) {
+        let base = usize::from(sector) * 32;
+        self.mem[base..base + 32].copy_from_slice(data);
+    }
+    fn read(&self, sector: u16) -> [u8; 32] {
+        let base = usize::from(sector) * 32;
+        self.mem[base..base + 32].try_into().expect("32 bytes")
+    }
+}
+
+/// A read handshake on channel 0: command 0x02, TX 3 (cmd + two address
+/// bytes), RX 33 (32 data bytes and the data CRC).
+fn pak_read_frame(word: u16) -> Vec<u8> {
+    let mut hs = vec![0x03, 0x21, 0x02, (word >> 8) as u8, (word & 0xFF) as u8];
+    hs.extend_from_slice(&[0xFF; 33]);
+    channel_frame(0, &hs)
+}
+
+/// A write handshake on channel 0: command 0x03, TX 35 (cmd + two address
+/// bytes + 32 data bytes), RX 1 (the data CRC).
+fn pak_write_frame(word: u16, data: &[u8; 32]) -> Vec<u8> {
+    let mut hs = vec![0x23, 0x01, 0x03, (word >> 8) as u8, (word & 0xFF) as u8];
+    hs.extend_from_slice(data);
+    hs.push(0xFF);
+    channel_frame(0, &hs)
+}
+
+#[test]
+fn a_controller_pak_identifies_reads_and_writes() {
+    // The address CRC, two independent ways over every address word: the
+    // libdragon xor-table and a bit-serial shift of the same polynomial
+    // must agree. This is the test's own cross-check; the RTL never uses
+    // the address CRC (it reads the top address bits), which the "ignores
+    // the CRC bits" assertion below proves.
+    for a in 0..=0xFFFFu16 {
+        assert_eq!(
+            pak_addr_crc(a),
+            pak_addr_crc_serial(a),
+            "address CRC of {a:#06x}"
+        );
+    }
+
+    let mut si = Unit::new(with_param("CPAK", "1"), 30);
+    let mut pak = ControllerPak::new();
+    si.set("pad_present", 1);
+    si.set("pad_buttons", 0x8001); // A and C-right
+
+    // Identity: a controller with an accessory present answers 0x05 0x00
+    // 0x01 — the third byte is 0x01 (accessory present), not the empty
+    // slot's 0x02. Asserted as a fixed, documented value independent of
+    // the model, as the empty-slot 0x02 is in the controller test.
+    let info = channel_frame(0, &[0x01, 0x03, 0x00, 0xFF, 0xFF, 0xFF]);
+    let out = exec_frame(&mut si, &info);
+    assert_eq!(&out[3..6], &[0x05, 0x00, 0x01], "pak-present identity");
+
+    // The controller's own state command still answers from its wires: a
+    // pak in the slot does not take the controller away.
+    let state = channel_frame(0, &[0x01, 0x04, 0x01, 0, 0, 0, 0]);
+    let out = exec_frame(&mut si, &state);
+    assert_eq!(
+        &out[3..7],
+        &[0x80, 0x01, 0x00, 0x00],
+        "controller state still works"
+    );
+
+    // An unwritten sector reads zero (the simulator zero-inits its RAM),
+    // and the data CRC of 32 zero bytes is 0x00 (asserted independently).
+    assert_eq!(pak_data_crc(&[0; 32]), 0x00, "CRC of 32 zero bytes");
+    let out = exec_frame(&mut si, &pak_read_frame(pak_addr_word(0)));
+    assert_eq!(&out[5..37], &pak.read(0), "unwritten sector 0 reads zero");
+    assert_eq!(out[37], pak_data_crc(&pak.read(0)), "unwritten sector CRC");
+
+    // Write several sectors, each a pattern that is a function of the
+    // sector so a crossed address shows, then read them all back. The
+    // model is kept in step, and the returned data CRC is checked against
+    // the oracle on both the write and the read. 1023 is the top sector of
+    // the 32 KiB part.
+    let sectors: [u16; 4] = [0, 1, 500, 1023];
+    for &s in &sectors {
+        let data: [u8; 32] = core::array::from_fn(|i| {
+            let i = u8::try_from(i).expect("0..32");
+            s.to_le_bytes()[0]
+                .wrapping_mul(32)
+                .wrapping_add(i)
+                .wrapping_add(1)
+        });
+        let out = exec_frame(&mut si, &pak_write_frame(pak_addr_word(s), &data));
+        pak.write(s, &data);
+        assert_eq!(out[37], pak_data_crc(&data), "write data CRC, sector {s}");
+        assert_eq!(
+            out[1], 0x01,
+            "no error bit on the write's RX byte, sector {s}"
+        );
+    }
+    for &s in &sectors {
+        let out = exec_frame(&mut si, &pak_read_frame(pak_addr_word(s)));
+        let got: [u8; 32] = out[5..37].try_into().expect("32 bytes");
+        assert_eq!(got, pak.read(s), "sector {s} reads back");
+        assert_eq!(
+            out[37],
+            pak_data_crc(&pak.read(s)),
+            "read data CRC, sector {s}"
+        );
+        assert_eq!(out[1], 0x21, "read RX byte, no error bits, sector {s}");
+    }
+
+    // The pak addresses on the top bits and ignores the low 5 CRC bits: a
+    // read whose address word carries a deliberately wrong CRC returns the
+    // same sector's data. This is the RTL's half of the address CRC split.
+    let good = pak_addr_word(500);
+    let bad = (good & 0xFFE0) | ((good ^ 0x1F) & 0x1F);
+    assert_ne!(good & 0x1F, bad & 0x1F, "the CRC bits really differ");
+    let out = exec_frame(&mut si, &pak_read_frame(bad));
+    assert_eq!(
+        &out[5..37],
+        &pak.read(500),
+        "pak ignores the address CRC bits"
+    );
+
+    si.check();
+}
+
+// ---------------------------------------------------------------------------
 // Save-state round-trip
 // ---------------------------------------------------------------------------
 
