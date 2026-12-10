@@ -196,8 +196,14 @@ module h264_intra #(
     // -----------------------------------------------------------------
     // Neighbour registers
     // -----------------------------------------------------------------
-    reg [127:0] colb;          // luma: the row above / bottom of last block, per column
-    reg [63:0]  ar;            // luma p[16..23, -1], from the macroblock above-right
+    // Each of these is bytes or words of registers of their own, each
+    // with its own enable (`g_nb` below, after the sequence's wires).
+    // Until 10 December 2026 each was one vector written in part by the
+    // sequence, which the flow built as one enable for the whole vector
+    // and a choice per bit between the bit and its new value: some 500
+    // lookup tables that hold nothing.
+    wire [127:0] colb;         // luma: the row above / bottom of last block, per column
+    wire [63:0]  ar;           // luma p[16..23, -1], from the macroblock above-right
     // luma: the column left / right of last block, per row. Each row's
     // right sample is written over its left neighbour's as the row's
     // last word is made, which no later word of the macroblock reads
@@ -206,17 +212,16 @@ module h264_intra #(
     // the end it is the next macroblock's left column. Until 10 December
     // 2026 that column went into `rowr*_n` and was copied over at the
     // end, 256 flip-flops and a second source for every `rowr*` bit.
-    reg [127:0] rowr;
-    reg [127:0] cg;            // block corners: byte 4 by + bx is p[4 bx - 1, 4 by - 1]
+    wire [127:0] rowr;
+    wire [127:0] cg;           // block corners: byte 4 by + bx is p[4 bx - 1, 4 by - 1]
     reg [7:0]   dl, dcb, dcr;  // p[-1, -1] of each component
     reg [7:0]   nd_l, nd_cb, nd_cr;   // ... of the next macroblock
-    reg [63:0]  colb_cb, colb_cr;
-    reg [63:0]  rowr_cb, rowr_cr;
+    wire [63:0] colb_cb, colb_cr;
+    wire [63:0] rowr_cb, rowr_cr;
 
     // A byte of a vector by a variable index, as a multiplexer: a
     // part-select at a computed offset (`v[8 * i +: 8]`) is built by this
     // flow as a shifter across the whole vector, many times the size.
-    integer bk;
     function [7:0] byte16;
         input [127:0] v;
         input [3:0]   i;
@@ -797,6 +802,87 @@ module h264_intra #(
     wire [1:0]  colb_wk = colb_ld ? (ld[1:0] - 2'd1) : s2_bx;
     wire [31:0] colb_wd = colb_ld ? lb_q : rec_w;
 
+    // The neighbour registers, each byte or word with its own enable.
+    // The line buffer's words land in the load's steps 1..10: `colb`
+    // (1..4), `ar` (5, 6), `colb_cb` (7, 8), `colb_cr` (9, 10). A
+    // constructed word's right sample goes into its row's `rowr*` byte,
+    // an Intra_4x4 block's bottom-right one into the corner of the block
+    // below and to the right (`cg`, whose bytes 0..4, 8 and 12, the
+    // macroblock's edge, are set at the load's end instead: the two sets
+    // do not meet), and an Intra_4x4 block's bottom row into `colb`.
+    wire        ld_end  = (state == ST_LOAD) && !(ld <= 4'd9);
+    wire        s2_luma = s2_v && (s2_p == 2'd0);
+    wire [127:0] cg_lv  = {24'd0, rowr[95:88], 24'd0, rowr[63:56], 24'd0, rowr[31:24],
+                           colb[95:88], colb[63:56], colb[31:24], dl};
+    localparam [15:0] CG_LD = 16'b0001_0001_0001_1111;
+    genvar gb;
+    generate
+        for (gb = 0; gb < 16; gb = gb + 1) begin : g_nb
+            reg [7:0] r_q, c_q;
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    r_q <= 8'd0;
+                end else if (s2_luma && (s2_i4 || s2_wa == 2'd3) && s2_ya == gb) begin
+                    r_q <= rec_w[31:24];
+                end
+            end
+            if (CG_LD[gb]) begin : g_cl
+                always @(posedge clk or negedge rst_n) begin
+                    if (!rst_n)      c_q <= 8'd0;
+                    else if (ld_end) c_q <= cg_lv[8 * gb +: 8];
+                end
+            end else begin : g_cs
+                always @(posedge clk or negedge rst_n) begin
+                    if (!rst_n) begin
+                        c_q <= 8'd0;
+                    end else if (s2_luma && s2_i4 && s2_r == 2'd3 &&
+                                 {s2_by, s2_bx} == gb - 5) begin
+                        c_q <= rec_w[31:24];
+                    end
+                end
+            end
+            assign rowr[8 * gb +: 8] = r_q;
+            assign cg[8 * gb +: 8]   = c_q;
+        end
+        for (gb = 0; gb < 4; gb = gb + 1) begin : g_nw
+            reg [31:0] b_q;
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n)                        b_q <= 32'd0;
+                else if (colb_we && colb_wk == gb) b_q <= colb_wd;
+            end
+            assign colb[32 * gb +: 32] = b_q;
+        end
+        for (gb = 0; gb < 2; gb = gb + 1) begin : g_nl
+            reg [31:0] a_q, tb_q, tr_q;
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    a_q <= 32'd0; tb_q <= 32'd0; tr_q <= 32'd0;
+                end else if (state == ST_LOAD) begin
+                    if (ld == 4'd5 + gb) a_q  <= lb_q;
+                    if (ld == 4'd7 + gb) tb_q <= lb_q;
+                    if (ld == 4'd9 + gb) tr_q <= lb_q;
+                end
+            end
+            assign ar[32 * gb +: 32]      = a_q;
+            assign colb_cb[32 * gb +: 32] = tb_q;
+            assign colb_cr[32 * gb +: 32] = tr_q;
+        end
+        for (gb = 0; gb < 8; gb = gb + 1) begin : g_nc
+            reg [7:0] cb_q, cr_q;
+            wire      c_we = s2_v && (s2_p != 2'd0) && s2_wa[0] && (s2_ya[2:0] == gb);
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    cb_q <= 8'd0; cr_q <= 8'd0;
+                end else if (c_we) begin
+                    if (s2_p == 2'd1) cb_q <= rec_w[31:24];
+                    else              cr_q <= rec_w[31:24];
+                end
+            end
+            assign rowr_cb[8 * gb +: 8] = cb_q;
+            assign rowr_cr[8 * gb +: 8] = cr_q;
+        end
+    endgenerate
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state <= ST_IDLE;
@@ -814,10 +900,7 @@ module h264_intra #(
             q_b <= 16'sd0; q_b3 <= 16'sd0; q_c <= 16'sd0; pacc <= 16'sd0; prow <= 16'sd0;
             s2_v <= 1'b0; s2_p <= 2'd0; s2_i4 <= 1'b0; s2_r <= 2'd0; s2_ya <= 4'd0;
             s2_wa <= 2'd0; s2_bx <= 2'd0; s2_by <= 2'd0; s2_pred <= 32'd0; s2_res <= 40'd0;
-            colb <= 128'd0; ar <= 64'd0; rowr <= 128'd0; cg <= 128'd0;
             dl <= 8'd0; dcb <= 8'd0; dcr <= 8'd0; nd_l <= 8'd0; nd_cb <= 8'd0; nd_cr <= 8'd0;
-            colb_cb <= 64'd0; colb_cr <= 64'd0;
-            rowr_cb <= 64'd0; rowr_cr <= 64'd0;
             dc4_q <= 8'd0;
             bx_q <= 2'd0; by_q <= 2'd0;
             dc16 <= 8'd0; dcc_cb <= 32'd0; dcc_cr <= 32'd0;
@@ -859,14 +942,6 @@ module h264_intra #(
                         lb_wa <= {mbx10[7:0], s2_wa};
                         lb_wd <= rec_w;
                     end
-                    // Every index constant: see byte16.
-                    for (bk = 0; bk < 16; bk = bk + 1) begin
-                        if ((s2_i4 || s2_wa == 2'd3) && s2_ya == bk)
-                            rowr[8 * bk +: 8] <= rec_w[31:24];
-                        if (s2_i4 && s2_r == 2'd3 && s2_bx != 2'd3 && s2_by != 2'd3 &&
-                            {s2_by + 2'd1, s2_bx + 2'd1} == bk)
-                            cg[8 * bk +: 8] <= rec_w[31:24];
-                    end
                 end else begin
                     if (s2_ya[2:0] == 3'd7) begin
                         lb_we <= 1'b1;
@@ -874,22 +949,8 @@ module h264_intra #(
                                  {mbx10[8:0], s2_wa[0]};
                         lb_wd <= rec_w;
                     end
-                    for (bk = 0; bk < 8; bk = bk + 1) begin
-                        if (s2_wa[0] && s2_ya[2:0] == bk) begin
-                            if (s2_p == 2'd1) rowr_cb[8 * bk +: 8] <= rec_w[31:24];
-                            else              rowr_cr[8 * bk +: 8] <= rec_w[31:24];
-                        end
-                    end
                 end
             end
-
-            // `colb`'s words: the row above's four as the line buffer
-            // gives them, or an Intra_4x4 block's bottom row. One
-            // choice of the word written, shared by the four (it was a
-            // choice per bit, of a word each).
-            if (colb_we)
-                for (bk = 0; bk < 4; bk = bk + 1)
-                    if (colb_wk == bk) colb[32 * bk +: 32] <= colb_wd;
 
             // ---- the gather: a lane a cycle into the line ----
             gq_v   <= gather;
@@ -1037,42 +1098,29 @@ module h264_intra #(
                             lb_ra <= {mbx10[7:0] + 8'd1, 2'd1};
                         end
                         4'd5: begin
-                            ar[31:0] <= lb_q;
                             lb_ra <= LB_CB10 + {mbx10[8:0], 1'b0};
                         end
                         4'd6: begin
-                            ar[63:32] <= lb_q;
                             lb_ra <= LB_CB10 + {mbx10[8:0], 1'b1};
                         end
                         4'd7: begin
-                            colb_cb[31:0] <= lb_q;
                             lb_ra <= LB_CR10 + {mbx10[8:0], 1'b0};
                         end
                         4'd8: begin
-                            colb_cb[63:32] <= lb_q;
                             dcb   <= nd_cb;
                             nd_cb <= lb_q[31:24];
                             lb_ra <= LB_CR10 + {mbx10[8:0], 1'b1};
                         end
-                        4'd9: begin
-                            colb_cr[31:0] <= lb_q;
-                        end
+                        4'd9: ;
                         default: begin
-                            colb_cr[63:32] <= lb_q;
                             dcr   <= nd_cr;
                             nd_cr <= lb_q[31:24];
                             state <= ST_SETUP;
                             su    <= 4'd0;
                             sj    <= (kind == K_I16) ? 2'd0 : ((kind == K_I4) ? 2'd1 : 2'd3);
                             srun  <= (kind == K_I16) || (kind == K_I4);
-                            // The corners the macroblock's edge gives.
-                            cg[7:0]     <= dl;
-                            cg[15:8]    <= colb[31:24];
-                            cg[23:16]   <= colb[63:56];
-                            cg[31:24]   <= colb[95:88];
-                            cg[39:32]   <= rowr[31:24];
-                            cg[71:64]   <= rowr[63:56];
-                            cg[103:96]  <= rowr[95:88];
+                            // The corners the macroblock's edge gives
+                            // are `cg`'s at this step (`ld_end`).
                         end
                     endcase
                 end
