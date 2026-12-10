@@ -58,9 +58,15 @@ The table of what is read, warned of and refused, and what was checked against
 Vivado to say so, is in `docs/fpga-vivado-parity.md`. The difference most likely
 to matter: `reticle fpga` times no path between two clocks unless both are
 outputs of one clock manager (since 2026-12-10, `docs/timing.md`), so a missing
-`set_clock_groups` costs nothing here and an `-asynchronous` one is a note — a
-warning between two outputs of one manager, whose paths are timed — and
-exceptions apply to whole cells, by one end.
+`set_clock_groups` costs nothing here and an `-asynchronous` one is a note.
+Between two outputs of one manager, whose paths are timed, a `set_false_path`
+or a `set_clock_groups` naming the two clocks takes them out of the timing, and
+a `set_multicycle_path` or a `set_max_delay` changes what they are timed
+against; the clocks Vivado derives on a manager's outputs are derived here too,
+so `get_clocks -of_objects [get_pins u_mmcm/CLKOUT3]` and `get_clocks
+-include_generated_clocks clk50` find them (`docs/timing.md`, "Paths between
+clocks in the FPGA flow's own estimate"). Other exceptions apply to whole
+cells, by one end.
 
 How far the flow is from "nothing the vendor can do, Reticle can't" — and which
 of the three kinds each remaining gap is (a missing capability, a quality delta,

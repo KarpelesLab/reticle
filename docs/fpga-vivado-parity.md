@@ -964,12 +964,13 @@ said otherwise:
 | `get_ports` with lists, globs, `-filter`, `all_inputs`, `all_outputs`; a bit by the index it was declared with | applied: `hi[4]` of `[7:4]` is bit 0, `be[0]` of `[0:3]` is bit 3 |
 | `create_clock` on a port or a net | applied; a net nothing drives is **refused**, since in a `.rcf` that asks for a PLL |
 | `create_generated_clock` on a scalar register's `Q` | a clock at the divided period on that net: `-divide_by`, `-multiply_by`, `-edges`, `-invert` are worked out as Vivado worked them out |
-| `create_generated_clock` on a clock manager's output | a note: the flow derives it from the instance's parameters, as Vivado derives it unasked, and the period written is not compared with that |
+| `create_generated_clock` on a clock manager's output | a note: the flow derives it from the instance's parameters, as Vivado derives it unasked, and the period written is not compared with that. Its name stands for that output in an exception between clocks |
+| the clocks Vivado derives unasked on a clock manager's outputs | derived in the reading too since 2026-12-10, with Vivado's names (the net on the output), periods and waveforms, where the file puts a clock on the manager's `CLKIN1`, through clock buffers or not: `get_clocks <name>`, `get_clocks -of_objects [get_pins u_mmcm/CLKOUT3]`, `all_clocks` and `get_clocks -include_generated_clocks <master>` answer with them |
 | `set_false_path`, `set_max_delay [-datapath_only]`, `set_multicycle_path -to` with one end | applied by the timing-driven placement, on a whole cell (a pin stands for its cell only when it is `C` or `D`) |
 | the same with both ends, or `set_multicycle_path -from` alone | kept in `Constraints`, with a warning: the placement cannot tell the paths between two ends apart |
 | `set_input_delay -clock` on an input, against a rising edge | applied |
 | `set_clock_groups`, `set_false_path` between clocks, anything only `-hold` | a note: the placement times no path between two clocks unless both are outputs of one clock manager, and has no hold analysis, so it holds already |
-| the same, or any exception, between two clocks the file puts on one clock manager's `CLKOUTn` pins | a warning since 2026-12-10: the placement times the paths between two outputs of one manager against their edges (below), and an exception naming clocks is not applied |
+| `set_false_path -from <clocks> -to <clocks>`, `set_clock_groups` (its three kinds; one group alone is against every other clock), `set_multicycle_path [-setup] [-start\|-end]` and `set_max_delay [-datapath_only]` between two clocks on one clock manager's `CLKOUTn` pins, derived or made by the file | applied since 2026-12-10, to the pair's relation in the placement's timing ([below](#paths-between-one-managers-clocks)): the first two leave the pair's paths untimed, the others change what they are timed against. For a few hours that day they were a warning that nothing applied them |
 | pblocks of `SLICE_` ranges | a region of the tiles at its corners, from the fabric database, and its fabric is loaded; a pblock's cells by register or by instance. Several ranges become their bounding box, with a warning |
 | `KEEP_HIERARCHY` | applied |
 
@@ -1594,6 +1595,26 @@ model), a clock through a `BUFGMUX` or a `BUFR`, and `CLKFBOUT`. That is a
 **difference from Vivado kept on purpose**: where Vivado would time a crossing
 it cannot prove safe and report it, Reticle reports it and does not time it,
 as before. `docs/timing.md` has the details.
+
+**And the exceptions between them** (the same day). Vivado's way to say that
+such a crossing is not to be timed, or has more than the edges give, is an
+exception naming the two clocks, and those are applied here to the same
+relation: `set_false_path` between the clocks and `set_clock_groups` take it
+out, one way or both, `set_multicycle_path` adds periods of the capturing
+clock (of the launching one with `-start`) and `set_max_delay` replaces it,
+with Vivado's precedence between kinds. The clocks are the ones Vivado
+derives on the manager's outputs, which the reading now derives as well, so a
+file written for Vivado names them as it does there. `docs/timing.md` has the
+table and the ways of naming. **Checked** against Vivado: the derived clocks'
+names, periods and waveforms for the XDC fixtures' manager at the top
+(`tests/fpga_xdc.rs`, which until then left Vivado's derived clocks out of the
+comparison). **Not checked** against Vivado: the name of a derived clock
+inside the hierarchy, `_1` on a name taken twice, that one `-group` alone is
+against every other clock, and the precedence, all quoted from UG903; and no
+`report_clock_interaction` of a design with such an exception was compared.
+**A difference kept**: an exception naming a clock at one end only is not
+applied (a warning), where Vivado applies it to every path the clock launches
+or captures.
 
 **Checked**: the relation on hand-worked cases (12 ↔ 6 ns 6 ns both ways,
 10 ↔ 4 ns 2 ns both ways, phase shifts, an inverted output, thirds of a

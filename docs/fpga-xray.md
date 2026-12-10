@@ -7212,7 +7212,10 @@ between the two builds that gained and the one that did not; three points
 are not a fit, and nothing between 1.12 and 1.84 was measured. A domain
 with no period is not counted, so a design with no constraint is built as
 it was, and so is every design within the ratio: `h264_dpb`'s bitstream
-has the hash it had.
+has the hash it had. Since 2026-12-10 the path is a domain's own: a path
+into it from a related clock, timed against the time between two clocks'
+edges, is left out of the ratio ("Paths between two outputs of one clock
+manager", below).
 
 The decoder, built before and after with the same seed (`b67185f9` and
 this change), instructions retired over the whole build:
@@ -7403,7 +7406,45 @@ their arcs are the router's. On the whole console (`examples/snes/README.md`,
 "The ROM port's two clocks"), its harness on a PLL with the ROM adapter on the
 6 ns clock, one build at seed 2: console to adapter 100 endpoints, latest
 2.39 ns of 6, adapter to console 18, latest 2.43 ns, the console's clock 11.33
-ns of 12. **Not checked**: that a manager's outputs share
+ns of 12.
+
+**And what it broke, the same day.** A design on an XC7A100T board with
+three outputs of one MMCM, 16, 12 and 6 ns, that crosses between the 16 ns
+clock and the other two through synchronisers and held values, and between
+the 12 and the 6 ns clocks synchronously, had built and run while none of it
+was timed. Timed, the 16 ns clock's crossings have 4 and 2 ns between edges
+and were late (4.57 ns of 2.00, 3.68 of 2.00, 5.97 of 4.00); scaled into
+their capturing clocks they made the routed estimate 36.55 ns of 16, 17.92
+of 12 and 11.03 of 6 where the build before read 16.03, 13.02 and 4.93; the
+route's longest path was 2.28 of its period, so `SECOND_ROUTE_WITHIN`
+stopped the cells of every late path being given other bels; and the file
+could not say the crossings were not to be timed, because an exception
+between two outputs of one manager was a warning that nothing applied it.
+Three things were done. An exception naming the two clocks is applied to
+the pair's relation (`xray::timing`'s `except_clocks`, from
+`Constraints::clock_exceptions`): a false path or a clock group takes it
+out, a multicycle path or a maximum delay changes it. The XDC reading
+derives the clocks Vivado derives on a manager's outputs, so a file can name
+them as it would for Vivado (`get_clocks -of_objects [get_pins
+u_mmcm/CLKOUT2]`), and `-include_generated_clocks` puts them in their
+master's group. And the second route's ratio is read from each domain's own
+paths, not from the crossings into it. `docs/timing.md` has the table.
+**Checked** by `tests/fpga_xray_related_clocks.rs` on the shifted `PLLE2_BASE`
+above: with a false path over the 0.5 ns direction the 6 ns clock's estimate
+is inside 6 ns and the pair is listed as not timed by a constraint, with a
+clock group neither direction is timed, with a multicycle path of two the
+crossing is timed against 6.5 ns and makes it, and with nothing said the
+late crossing no longer stops the late cells being given other bels. And on
+that design at the same seed, with one line added to its XDC, a clock group
+between the 16 ns clock and the other two by their pins: the four pairs are
+said as not timed by a constraint before placing and after the route (28,
+126, 111 and 43 endpoints), the cells of late paths are given other bels and
+the second route kept, and the routed estimate is 15.53 ns of 16, 12.53 of
+12 (that clock's paths have multicycle exceptions) and 5.37 of 6, with the
+12 and 6 ns clocks' crossings still timed, 5.34 and 2.43 ns of 6.00. **Not
+checked**: on a part.
+
+**Not checked**: that a manager's outputs share
 an edge at zero phase is UG472's account, quoted; the relation takes the
 parameter's phase, not the eighth of a VCO cycle the bitstream rounds it
 to; there is no hold check; and nothing here has run on a part.

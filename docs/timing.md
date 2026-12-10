@@ -260,6 +260,77 @@ between them: a related pair with its endpoint count, its latest
 arrival, its relation and its slack; any other pair as "not timed",
 with its endpoint count and latest arrival (`fpga::place::clock_crossings`).
 
+**A constraint between two such clocks says otherwise** (since the same
+day, later: the first version timed every such pair and a file had no way to
+take one out). An exception naming clocks at both ends is applied to the
+pair's relation (`fpga::xray::timing`, `except_clocks`), so the placement's
+criticalities, the route's refinement, the estimate and the reports all see
+it, and nothing else of the design is touched:
+
+| The constraint | What it does to the pair |
+|---|---|
+| `set_false_path -from [get_clocks a] -to [get_clocks b]` | the paths from `a` to `b` are not timed; `b` to `a` still is |
+| `set_clock_groups -asynchronous`, `-logically_exclusive` or `-physically_exclusive` | no path between a clock of one group and a clock of another is timed, either way; inside a group nothing changes; one group alone is against every other clock |
+| `set_multicycle_path N [-setup] [-end] -from [get_clocks a] -to [get_clocks b]` | the relation and `N − 1` periods of `b` more; with `-start`, of `a` |
+| `set_max_delay ns [-datapath_only] -from [get_clocks a] -to [get_clocks b]` | `ns` in place of the relation |
+
+A pair taken out is what every crossing was before 2026-12-10: in no path
+group, weighed by nothing, counted in no clock's longest path, and listed
+after the route with its endpoints and latest arrival under "not timed by a
+constraint" rather than among the pairs "not known to be related". By kind, a
+false path or a clock group wins over a maximum delay, which wins over a
+multicycle path, whatever the order written, as in Vivado; of two of one kind
+the later stands. `-hold` alone is a note, there being no hold analysis. An
+exception naming a clock at one end only (`set_false_path -from [get_clocks
+a]`) is still not applied, and warned of: it would take `a`'s own paths out
+too, which are not told apart by clock here. Between two clocks that are not
+related an exception changes nothing, as nothing between them is timed.
+
+**How the clocks are named.** A manager's output clocks are seldom written in
+an XDC, because Vivado derives them, so the reading derives them too: one on
+each connected `CLKOUTn`, `CLKOUTnB`, `CLKFBOUT` and `CLKFBOUTB` of a manager
+whose `CLKIN1` a clock of the file reaches (directly or through `BUFG`,
+`BUFGCE`, `BUFH`, `BUFHCE`, `IBUF`, `IBUFG`, `BUFIO`, or another manager),
+named after the net on the output, with the period, phase and duty cycle the
+manager's parameters give. They are found by each of:
+
+- `get_clocks -of_objects [get_pins u_mmcm/CLKOUT3]`, the form that does not
+  depend on a name;
+- `get_clocks sys_u`, by the net's name, and `all_clocks`, and a glob;
+- `get_clocks -include_generated_clocks clk50`, which is the pad's clock and
+  every clock made from it, so that `set_clock_groups -asynchronous -group
+  [get_clocks -include_generated_clocks clk50] -group [get_clocks other]`
+  keeps one manager's outputs in one group and cuts nothing between them;
+- the name a `create_generated_clock ... [get_pins u_mmcm/CLKOUT3]` gives
+  one, which takes the derived clock's place on that pin.
+
+The derived clocks' names, periods and waveforms at the top of a design are
+**measured**: they are the ones Vivado 2026.1 listed for the fixtures of
+`testdata/fpga/vivado/xdc/` (`clk_mmcm` on `u_mmcm/CLKOUT0`, `feedback` on
+`CLKFBOUT`), which `tests/fpga_xdc.rs` now holds the reading to. For a manager
+inside the hierarchy the name is taken to be the net's own without its path,
+and `_1` is added to a name already taken; both are **quoted** from UG903 and
+not measured, so there name the clock by its pin. A manager whose `CLKIN1` no
+clock of the file reaches has no derived clocks in the file's terms, though
+the flow times its outputs from `CLKIN1_PERIOD`: give the pad a
+`create_clock`.
+
+In a `.rcf` the same three exceptions take `-from_clock` and `-to_clock`,
+each a glob over the names the flow's own reports give the clocks:
+`set_false_path -from_clock u_pll.u_pll.out -to_clock u_pll.u_pll.out1`,
+`set_multicycle_path 2 [-start] -from_clock *.out3 -to_clock *.out4`,
+`set_max_delay 4.5 -from_clock ... -to_clock ...`. An end that names no
+clock anything is timed by draws a warning before placement, with the names
+there are, since such an exception changes nothing.
+
+**A late crossing does not stop the route being refined.** A first route
+whose longest path is more than one and a half periods is not given other
+bels and routed again (`xray::SECOND_ROUTE_WITHIN`). That ratio is read from
+each domain's own paths, not from the crossings into it, which are counted in
+the capturing clock's figure scaled by its period over the relation: a
+crossing 2.57 ns late of 2 ns reads as 2.28 periods of a 16 ns clock. Read
+from those, one such crossing stopped the pass for every domain of a design.
+
 What that rests on, and how sure it is: that a manager's outputs share
 their counters' common edge when every phase is zero is **quoted** from
 UG472's description of the outputs as divisions of one VCO, and is what
