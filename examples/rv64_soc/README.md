@@ -596,13 +596,23 @@ fits the region's 7.3 MiB, but not if `sw/album.c`'s photo surfaces
 (3.75 MiB) were in it at the same time. They are not: the album is a
 bare-metal program, run instead of Linux, so the region was not grown,
 and the memory freed here went to Linux. *Quoted from the driver's
-author, not checked here.* **The driver sizes every decoder's slots from
+author, not checked here.* **That arithmetic was wrong**, and the album
+now runs under Linux too: the pool aligns each allocation to its own
+size, so it is aligned 2 MiB blocks that count, not bytes, and the ring
+(then the pool's first allocation) spoiled the first of them — two
+2 MiB buffers fitted, not three. With the ring moved out of the pool the
+region holds the console and the album's two pictures, and a JPEG of up
+to 1 MiB while it decodes; photographs of a few megabytes need 10 to
+12 MiB of region ([the driver's README](sw/linux/gpu2d/README.md#device-tree)
+has the arithmetic; *read in the kernel's source, not run at the board's
+size*). **The driver sizes every decoder's slots from
 `DEC_LAYOUT`**, which gpu2d 0.3.2 keeps as the largest layout (24 x 40,
 1 440 KiB) for programs written before; on the board MPEG-2's four slots
 at that size do not fit its 2.53 MiB region, so the driver would leave
 MPEG-2 unset with a warning until it reads `DEC_LAYOUT_MPEG2` (`0x90`)
 instead, as `sw/gpu.h` does. *Read in its source; the simulations' regions
-are large enough either way, so no test shows it.*
+are large enough either way, so no test shows it.* (It reads each
+decoder's own word from interface version 5 since: `gpu2d_place_slots`.)
 
 The simulations use the start of each region: two 8 KiB framebuffers,
 then (the album's) two 8 KiB photo surfaces and the ring; 32 KiB of JPEG
@@ -1378,9 +1388,9 @@ lines, the console's text on the display, `EIO` and the driver's line
 naming error 3 at its ring offset, and the four frames A, B, C and D
 equal to the reference's in every pixel, in 33.9 million clocks at 8 140
 a second. Simulation only, at 64 x 48; the driver's README says what was
-and was not tested, and what the photo album would still need to run
-through the planes (its decodes through the ring; not done). It uses the
-device tree as it is.
+and was not tested. It uses the device tree as it is. *(This said
+before: "and what the photo album would still need to run through the
+planes (its decodes through the ring; not done)". Done since: below.)*
 
 **OpenSBI's copy of the tree** is at `0x80F0_0000`:
 `tools/rv64_soc_build.sh` builds every OpenSBI with `FW_PAYLOAD_FDT_ADDR`
@@ -1401,3 +1411,54 @@ MPEG-2 region at 5 760 KiB): OpenSBI the same 7 422 264 clocks; Linux
 26 143 281 clocks, `Memory: 11400K/32768K available`; the GPU test
 30 790 636. Both kernels' `_end` (`System.map`) is below `0x8060_0000` as
 loaded at `0x8020_0000`.
+
+### The photo album under Linux
+
+**The album runs as a Linux program now**:
+[`sw/linux/album/album.c`](sw/linux/album/album.c), `/init` of the
+kernel `tools/rv64_soc_build.sh linux-album` builds, reads two JPEGs
+from its initramfs, decodes each through the driver's SUBMIT
+(DEC_START, DEC_WAIT, YUV_BLIT, DEC_RELEASE) into a dumb buffer of the
+driver's pool at the reduced scale `sw/album.c` would choose (the
+slots' size from the driver's new `GET_PARAM`), and shows them on the
+two overlay planes, one atomic commit and its event a configuration:
+zoomed, panned by sub-pixel steps, **crossfaded by plane alpha**, and
+**scrolled by moving the CRTC rectangles**. Before that it has nine bad
+decoder submissions refused and one stream the decoder itself refuses
+(the 128 x 96 picture whole, larger than the simulation's 64 x 64 slots)
+come back as `EIO`, the GPU reset, and the decodes after it run.
+
+The driver now holds a submission's decoder commands to rules that keep
+the slots its own (the decoder named must be set up; DEC_START a whole
+stream in the display region, every doubleword its DMA reads; DEC_WAIT
+only after a DEC_START in the same submission; no slot named; every
+picture taken given back before the submission ends), recovers from a
+decoder's refusal as from every engine error, and has a watchdog for a
+ring that stops moving. What the rules protect and what they do not —
+one client's decode from another's, video across submissions, a hang
+(the watchdog: written, not run) — is in [its
+README](sw/linux/gpu2d/README.md#what-a-submission-may-do).
+
+**Run on 10 December 2026: passed**, `linux_shows_the_photo_album`
+(`tests/rv64_soc_linux_gpu.rs`): the two pictures the GPU took within 3
+of ffmpeg's averaged, both buffers equal to the reference's YUV_BLIT,
+and **all 21 configurations on the pixel stream in order, each equal to
+the reference renderer's layers in every pixel**; 32.7 million clocks
+in 66 minutes. A commit took 46 200 to 75 431 clocks to its event (55 211
+on average), so each configuration stayed up for 7 to 12 of the
+simulation's 6 384-clock frames, not one. **On the board, by
+arithmetic**: a frame is 1.67 million clocks at 100 MHz, so the worst
+commit is 4.5 % of one and the album would keep up with the panel's 60
+frames a second if the board's core, with no cache and SDRAM behind it,
+is no more than about 22 times slower than the simulated one, whose RAM
+answers in the clock — a factor not measured. The driver's README,
+*The album under Linux*, has the console, the frames and the arithmetic.
+
+**The display region on the board** turned out to be the limit, read in
+the kernel's source while doing this: the DMA pool aligns each
+allocation to its own size, so it holds three 720 x 1280 buffers (the
+console's and the album's two pictures) only since the driver moved the
+ring out of it, and a JPEG of at most 1 MiB beside them while it
+decodes. Photographs of a few megabytes need 10 to 12 MiB of region,
+2.7 to 4.7 MiB that Linux would give up (*arithmetic*; the driver's
+README, *Device tree*).
