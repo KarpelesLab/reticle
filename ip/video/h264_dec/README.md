@@ -770,6 +770,116 @@ next-state choice (`tok_q` some 460, `st_q` 530) and the bit reader's
 64-to-32 rotator (some 500), both on its timing path; `h264_dpb`'s list
 of seventeen registers.
 
+*Later the same day* the filters, the rotator and the list were taken
+on: *The fourth round*, below.
+
+### The fourth round: the interpolation filters, the bit reader, the list
+
+*10 December 2026, last.* Goal: room beside JPEG and MPEG-2 behind
+`gpu2d` with the RV64 core on the XC7A100T. Mapped as the third round
+was, before (`3d31505f`) and after, all by one build of the flow
+(LUT6, flip-flops):
+
+| | Constrained Baseline, before | **now** | full, before | **now** |
+|---|---|---|---|---|
+| `h264_parse` | 5 609, 1 516 | **5 455**, 1 517 | 12 675, 2 847 | **12 414**, 2 847 |
+| `h264_inter` | 5 342, 2 500 | **3 741**, 1 959 | 7 515, 3 358 | **5 144**, 2 597 |
+| `h264_dpb` | 2 986, 825 | **2 687**, 825 | 5 182, 1 438 | **4 768**, 1 438 |
+| `h264_mvpred`, `h264_recon` | unchanged | | | |
+| **`h264_dec`** | 24 662, 9 856 (22 + 6, 4 DSP) | **22 441**, 9 312 (the same) | 39 946, 14 724 | **36 976**, 13 963 |
+
+**The Constrained Baseline decoder is 22 441 lookup tables, 35 % of the
+XC7A100T's 63 400, where it was 24 662 (39 %)**: 2 221 fewer, 9 %, and
+544 flip-flops; block RAM, DSP and distributed RAM unchanged. The full
+build gives back 2 970. (24 662 is the third round's 24 665 by this
+build of the flow.)
+
+**Measuring the shares first.** The candidates the third round named
+were measured before any was cut. A lookup table was counted by the
+signal its output belongs to, in the whole decoder's mapped netlist,
+which is approximate, so the decisions were made on stage mappings with
+and without a piece: `h264_inter`'s filters, clips, averages and segment
+choices some 3 000 of its 5 342 (by names); `h264_dpb`'s list
+modification 625 of its 2 986 (its two states emptied in a copy and the
+copy mapped); the bit reader's rotator 154 (it, written another way: the
+"some 500" of the third round counted the decoders behind the window
+with it); and of `h264_intra`'s neighbour registers, the two Intra_16x16
+readers of `colb` and `rowr` 80 (both replaced in a copy with the
+gather's multiplexer, which also made the stage's depth 9).
+
+| change | | cycles |
+|---|---|---|
+| **`h264_inter`'s filters two outputs a cycle, where they were four** (`ip/video/h264_inter/README.md`, *Two outputs a cycle*): half the 6-tap, bilinear, clip and average logic, a 7-sample segment for a 9-sample one, two lanes of the weighting stages for four | `h264_inter` alone 5 342 → 3 741 (full 7 515 → 5 144) | interpolation twice the cycles; P streams of the corpus 0.6 to 5.5 % more cycles a macroblock, below |
+| the bit reader's window as five bytes chosen round the ring, then a shift of 0 to 7, where it was a 64-bit rotation written as a shift each way, ORed (`ip/video/h264_parse/README.md`, *Resources*) | `h264_parse` 5 609 → 5 455 | none |
+| **`h264_dpb`'s list modification an entry a cycle, through one write port a list**: 8.2.4.3's insertion moved every entry above refIdxLX at once, and the initial list, the insertion and the closing-up each wrote the list through a choice of its own | `h264_dpb` 2 986 → 2 687 (full 5 182 → 4 768) | num_ref_idx_active − refIdxLX more an operation, a few a slice header |
+
+**The cycle budget.** `baseline_build_decodes_every_baseline_stream`,
+before and after (memory answering in 12 cycles, never refusing): every
+intra stream takes exactly the cycles it did; the P streams take more,
+`p_64x48_ref4` 932 → 983 (+5.5 %), `p_64x48_cip` 990 → 1 018,
+`p_64x48_parts` 1 063 → 1 099, `p_48x32_parts` 1 562 → 1 591,
+`p_80x48_pan` 789 → 795, `craft_mmco_poc0` 1 482 → 1 516; and the two
+full-dimension streams **559 and 559 cycles a macroblock where they were
+559 and 557**, against 925. These are small pictures, where the
+per-picture costs weigh; the 720p streams were not run (*Full-size
+pictures*), so the cost at 720x1280 is **not measured**. It should be
+smallest there: the filters stream while the next task's fills are
+fetched, and a 720p inter macroblock waited 255 to 443 cycles on its
+fills (`ip/video/h264_inter/README.md`, *Measured*) — a reading, not a
+measurement.
+
+**Timing.** `fpga/h264_dec_baseline_fpga.v` is `testdata/ip/h264_dec_fpga.v`
+with `h264_dec`'s six tools left out and one PPS id, behind the same
+four pins, 9.0 ns asked:
+
+```sh
+reticle fpga ip/video/h264_dec/fpga/h264_dec_baseline_fpga.v ip/memory/sdram_burst/rtl/frame_addr.v \
+    ip/video/h264_parse/rtl/*.v ip/video/h264_inter/rtl/*.v \
+    ip/video/h264_recon/rtl/*.v ip/video/h264_dec/rtl/*.v \
+    --top h264_dec_baseline_fpga --device xc7a100t-fgg484 --speed-grade 2 --timing-driven \
+    --constraints testdata/ip/h264_dec_fpga_9ns.xdc --place-seed 1 \
+    --place-rounds best --bitstream dec.bit --timing-endpoints dec.endpoints
+```
+
+| | before (`3d31505f`) | now |
+|---|---|---|
+| LUT6, harness included | 24 689 | 22 489 |
+| signals routed | 46 623 of 46 623 | 42 483 of 42 483 |
+| **routed estimate**, seed 1 | **9.77 ns**, 38 endpoints over 9.0, none over 10 | **9.66 ns**, 14 over 9.0, none over 10 |
+| latest endpoint | `h264_inter`'s request queue (`rq_n`), from the tag RAM | the same |
+| set bits decoded | 1 679 389, over 10 339 tiles | 1 518 697, over 8 983 tiles |
+| the build | 1 100 s, 4.1 GB at the most | 770 s, 3.9 GB |
+
+**Both builds: every set bit decoded back, 0 unexplained, no tile
+without a segbits file, no frame with a wrong ECC, and the interconnect
+arcs those bits select exactly the ones the router chose** and the block
+RAM ties added. So the Constrained Baseline build **closes 100 MHz**
+before and after, by the flow's model of Vivado's timer at grade 2 —
+one seed each, so the 0.11 ns between them is two placements, not a
+measurement of the change. The first routed figures of this build: the
+earlier rounds mapped it only.
+
+**What is checked**, on the last commit: every test of
+`tests/ip_h264_dec.rs` (55, the full build's end-to-end, CABAC, 8x8,
+weights, scaling, B-slice, refusal and fault tests and the Baseline
+build's five streams), `ip_h264_dpb.rs`, `ip_h264_parse.rs`,
+`ip_h264_inter.rs`, `ip_h264_recon.rs` and `ip_h264_accel.rs`; the
+11 tests `cargo test --release --test rv64_soc` runs, H.264 through the
+device and through the GPU among them; and
+`baseline_build_decodes_every_baseline_stream`: **30 streams, 166
+frames, every one ffmpeg's, `status` 0**. Two changes were held to a
+planted fault: a chroma group's half taken from the group's own bit
+fails all five of `h264_inter`'s simulation tests, and the list's shift
+reading the entry it writes fails three of `h264_dpb`'s. The rotator was
+not held to one; that a wrong window would fail every parser test at
+its first token is argued, not checked.
+
+What is left, measured above or in the third round and not done:
+`h264_intra`'s neighbour registers, whose readers are each small
+(80 for two); the parser's token and next-state choice; `h264_recon`'s
+residual (1 800) and deblocker (1 700), which earlier rounds took most
+of already. `h264_recon` is 8 927 of the 22 441 and the largest stage.
+
 ## Resources
 
 `reticle fpga <files> --top <top> --device xc7a100t-fgg484 --speed-grade 2

@@ -892,6 +892,19 @@ and for CABAC the mvd magnitudes, coded_block_flags and the significance
 map), the CAVLC block's 16 levels, the active parameter sets and the 256
 PPS valid bits.
 
+**The bit reader's window in two steps** (10 December 2026). `h264_bits`
+took its 32-bit window as one 64-bit rotation, a shift each way ORed,
+of which only the top half was used. It is now the five bytes from the
+read pointer's byte, chosen round the ring, then shifted by the bit
+offset inside the first: eight places where there were 64. Mapped alone
+(`--top h264_parse`, `MAX_W_MBS` 80, by one build of the flow):
+**5 609 → 5 455 LUT6** in the Constrained Baseline build, 12 675 →
+12 414 in the full one; mapped depth 10, as before. A cycle's window is
+the same bits; every test of `tests/ip_h264_parse.rs` passes and every
+stream decodes as it did. The share was smaller than *The third round*
+of `ip/video/h264_dec/README.md` guessed (some 500): the netlist split
+there counted the decoders behind the window with it.
+
 ## Regenerating
 
 ```sh

@@ -581,6 +581,55 @@ with them, 8 (16) `RAM32M` more, mapped depth 6 (9) as before. Every
 mvpred test passes, and fails with a left-column entry written one place
 along or the above-left read from entry 3. Not routed.
 
+### Two outputs a cycle
+
+*10 December 2026, later.* The filters were built four outputs wide:
+four 6-tap horizontal filters, five vertical ones over the integer
+samples, four over the intermediates b1, thirteen `(x + 16) >> 5` clips
+and four `(x + 512) >> 10`, four chroma blends each way, four Table 8-12
+averages, nine 16-way byte choices for the segment, and four lanes of
+the weighting stages behind them. They are two outputs wide now: a
+column group is two outputs, from a 7-sample segment where it was 9; a
+luma partition 4·bw wide is 2·bw groups and a chroma one 2·bw wide is
+bw (a chroma partition two wide was already one group of two); each
+group's two samples go to the low or high half of their word under the
+lanes and shift that the chroma partition two wide already used. The
+check, the cache, the fills and the window are as they were.
+
+`reticle fpga <files> --top h264_inter --device xc7a100t-fgg484
+--speed-grade 2 --report`, before (`3d31505f`) and after, by one build
+of the flow:
+
+| `h264_inter` alone | LUT6 before | after | flip-flops before | after |
+|---|---|---|---|---|
+| Constrained Baseline (`EN_B` 0, `EN_WP` 0) | 5 342 | **3 741** | 2 500 | 1 959 |
+| full build | 7 515 | **5 144** | 3 358 | 2 597 |
+
+Mapped depth 4 and 5, as before; the block RAM and DSP are unchanged.
+
+**What it costs.** Interpolating a window takes twice the cycles it did
+(a 16x16 luma window with a fraction, 21 rows, is 168 cycles where it
+was 84). An inter macroblock waits mostly on its fills, and the check
+of the next task runs while one interpolates, so the decoder sees much
+less than that: through the whole decoder, the Constrained Baseline
+build on the Baseline corpus (`baseline_build_decodes_every_baseline_stream`,
+memory answering in 12 cycles), **the P streams take 0.6 to 5.5 % more
+cycles a macroblock** — `p_64x48_ref4` 932 → 983, `p_64x48_parts` 1 063
+→ 1 099, `p_80x48_pan` 789 → 795 — and the two full-dimension streams
+559 and 559 where they took 559 and 557; intra streams are unchanged.
+These pictures are small and carry the per-picture costs; the 720p
+streams of *Measured* were not run again (they need
+`RETICLE_H264_DUMPS`), so what it does at 720p is **not measured**.
+Where interpolation does become the wait is a macroblock of many small
+partitions whose fills are already in the cache.
+
+**Checked**: every test of `tests/ip_h264_inter.rs` passes, and all
+five simulation tests fail with a planted fault (a chroma group's half
+taken from the group's own bit rather than from bx + g); every stream of
+the Baseline corpus still matches ffmpeg on the Constrained Baseline
+build, and the full build's tests of `tests/ip_h264_dec.rs` pass
+(`ip/video/h264_dec/README.md`, *The fourth round*).
+
 ## Builds without some tools
 
 *10 December 2026.* `h264_inter` takes `EN_B` and `EN_WP`, and
