@@ -832,14 +832,9 @@ fn idct_red_model_is_within_1_of_the_real_reduced_transform() {
         let m = dct8::idct_reduced_constants(sc);
         let n = m.len();
         for r in 0..n {
-            for k in 0..8 {
+            for (k, &here) in m[r].iter().enumerate().take(8) {
                 let sign = if k % 2 == 0 { 1 } else { -1 };
-                assert_eq!(
-                    m[n - 1 - r][k],
-                    sign * m[r][k],
-                    "1/{}: the symmetry",
-                    1 << sc
-                );
+                assert_eq!(m[n - 1 - r][k], sign * here, "1/{}: the symmetry", 1 << sc);
             }
         }
     }
