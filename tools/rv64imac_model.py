@@ -108,10 +108,14 @@ New with RV64, S mode and Sv39:
       N20); the rest reads zero. `senvcfg` is FIOM alone.
   N8. `satp`: MODE takes 0 (Bare) or 8 (Sv39); a write of any other MODE
       changes nothing (as the manual requires). ASID has `asid_bits`
-      writable bits (option, default 0: ASID reads zero). PPN is all 44
-      bits. A write of MODE=Bare with other fields non-zero stores them
-      as written (the manual makes that unspecified; generated programs
-      never do it).
+      writable bits (option, default 0 for a bare comparison; the corpus
+      and the RTL core use 16, the Sv39 maximum — `asid_bits=16` in every
+      generated header). PPN is all 44 bits. A write of MODE=Bare with
+      other fields non-zero stores them as written (the manual makes that
+      unspecified; generated programs never do it). The model caches no
+      translation, so ASIDs affect only the `satp` value in the trace; the
+      RTL core's TLB tagging and ASID-specific SFENCE.VMA are checked by a
+      directed program (`tests/rv64imac_bench/sv39/asid.S`).
   N9. WFI: in U mode it is an illegal instruction, always (the manual's
       bounded time limit is zero when S exists). In S mode with TW=1 it
       is illegal at once; in S with TW=0 it behaves as in M (C2).

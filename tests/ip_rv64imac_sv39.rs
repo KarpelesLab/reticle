@@ -220,8 +220,8 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "SFENCE.VMA flushes nothing",
         file: "rv64imac.v",
-        find: "assign tlb_flush  = m_done & m_serial;",
-        replace: "assign tlb_flush  = 1'b0;",
+        find: "assign tlb_flush     = m_done & (m_sfence | m_satp_remap);",
+        replace: "assign tlb_flush     = 1'b0;",
     },
     Fault {
         name: "a straddling fetch fault names the first half",
@@ -498,6 +498,133 @@ fn svadu_planted_faults_are_caught() {
         }
     }
     assert!(missed.is_empty(), "svadu faults not caught:\n{}", missed.join("\n"));
+}
+
+// ---------------------------------------------------------------------------
+// ASIDs: a TLB behaviour the model has none of, so it is checked here. The
+// program relies on stale TLB entries surviving, so it runs on the full
+// (four-entry) build only.
+// ---------------------------------------------------------------------------
+
+fn asid_image(tools: &Tools) -> Vec<u8> {
+    let dir = bench::root().join("tests/rv64imac_bench/sv39");
+    let scratch = bench::scratch("asid");
+    let image = bench::build(
+        tools,
+        "rv64imac",
+        &dir.join("asid.S"),
+        &[],
+        std::slice::from_ref(&dir),
+        &dir.join("link.ld"),
+        &scratch.join("asid.elf"),
+    )
+    .unwrap_or_else(|e| panic!("asid.S: {e}"));
+    let _ = fs::remove_dir_all(&scratch);
+    image.bytes
+}
+
+#[test]
+fn asid_program_passes() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let image = asid_image(&tools);
+    let design = bench::design(&sources, &[]);
+    for stalls in [0, 3] {
+        match run(&design, &image, stalls) {
+            Ok(0) => println!("asid.S, up to {stalls} wait states: every check holds"),
+            Ok(n) => panic!("asid.S, up to {stalls} wait states: check {n} fails"),
+            Err(why) => panic!("asid.S, up to {stalls} wait states: {why}"),
+        }
+    }
+    println!("toolchain: {}", tools.version);
+}
+
+const ASID_FAULTS: &[Fault] = &[
+    Fault {
+        name: "satp.ASID reads zero",
+        file: "rv64imac.v",
+        find: "{satp_sv39, 3'd0, satp_asid, satp_ppn}",
+        replace: "{satp_sv39, 3'd0, 16'd0, satp_ppn}",
+    },
+    Fault {
+        name: "an ASID-specific flush flushes everything",
+        file: "rv64imac_tlb.v",
+        find: "if (flush_all | e_global | (e_asid == fasid)) v <= 1'b0;",
+        replace: "if (1'b1) v <= 1'b0;",
+    },
+    Fault {
+        name: "an ASID-specific flush flushes nothing of the named ASID",
+        file: "rv64imac_tlb.v",
+        find: "if (flush_all | e_global | (e_asid == fasid)) v <= 1'b0;",
+        replace: "if (flush_all | e_global | (e_asid == {ASIDW{1'b1}})) v <= 1'b0;",
+    },
+    Fault {
+        name: "a satp ASID-only change triggers a full flush",
+        file: "rv64imac.v",
+        find: "| (csr_wdata[43:0] != satp_ppn));",
+        replace: "| 1'b1);",
+    },
+];
+
+fn asid_caught_by(sources: &[(String, String)], image: &[u8]) -> Option<String> {
+    let design = bench::design(sources, &[]);
+    let outcome =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&design, image, 2)));
+    match outcome {
+        Ok(Ok(0)) => None,
+        Ok(Ok(n)) => Some(format!("asid.S check {n}")),
+        Ok(Err(why)) => Some(format!("asid.S: {why}")),
+        Err(payload) => {
+            let why = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("a panic");
+            Some(format!("asid.S: the bench stops it: {}", why.lines().next().unwrap_or(why)))
+        }
+    }
+}
+
+#[test]
+fn asid_planted_faults_are_caught() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let image = asid_image(&tools);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut items: Vec<Option<&Fault>> = vec![None];
+    items.extend(ASID_FAULTS.iter().map(Some));
+    let results = jobs::map(&items, |fault| {
+        let mut planted = sources.clone();
+        if let Some(fault) = fault {
+            let source = planted
+                .iter_mut()
+                .find(|(name, _)| name.ends_with(&format!("/{}", fault.file)))
+                .expect("the file");
+            let count = source.1.matches(fault.find).count();
+            if count != 1 {
+                return Err(format!("{}: the text to replace occurs {count} times", fault.name));
+            }
+            source.1 = source.1.replace(fault.find, fault.replace);
+        }
+        Ok(asid_caught_by(&planted, &image))
+    });
+    std::panic::set_hook(hook);
+    let mut missed = Vec::new();
+    for (fault, result) in items.iter().zip(results) {
+        match (fault, result) {
+            (None, Ok(None)) => println!("control: the unmodified core passes"),
+            (None, Ok(Some(by))) => missed.push(format!("the unmodified core fails: {by}")),
+            (Some(f), Ok(Some(by))) => println!("{}: caught by {by}", f.name),
+            (Some(f), Ok(None)) => missed.push(format!("{}: no program noticed", f.name)),
+            (_, Err(why)) => missed.push(why),
+        }
+    }
+    assert!(missed.is_empty(), "asid faults not caught:\n{}", missed.join("\n"));
 }
 
 #[test]

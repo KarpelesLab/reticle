@@ -1,5 +1,5 @@
 // A program for rv64imac, made by tools/rv64imac_model.py; do not edit.
-// kind=vm seed=113 config=mac size=35 ad=hw asid_bits=0 ram=100000
+// kind=vm seed=113 config=mac size=35 ad=hw asid_bits=16 ram=100000
 2480006f
 00000013
 00000013

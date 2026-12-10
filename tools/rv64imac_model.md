@@ -54,9 +54,12 @@ python3 tools/rv64imac_spike.py fresh --count 200      # fresh programs, against
   `SVADU=1` build matches record for record). `svadu` differs from `hw`
   (N20): a fetch is Svade (its walk may be speculative), hardware update is
   gated by `menvcfg.ADUE`, and an SC sets A/D while translating.
-- **`asid_bits=0`** in every header: `satp.ASID` reads zero (N8). A core
-  that implements ASID bits writes different `satp` values into the
-  trace, and the model takes the field (`Config(asid_bits=...)`).
+- **`asid_bits=16`** in every header (the RTL core's ASIDLEN; it was 0
+  before ASIDs were added): `satp.ASID` keeps sixteen bits (N8). The model
+  caches no translation, so the ASID reaches the trace only through the
+  `satp` value; the core's TLB tagging and ASID-specific SFENCE.VMA are
+  checked by a directed program (`tests/.../sv39/asid.S`), not here. A
+  core with a different ASIDLEN sets `Config(asid_bits=...)` to match.
 - **Memory fields differ from rv32imac's.** There a load showed the whole
   bus word (`rmask` 0xF). Here `r` and `w` show **the access's own byte
   lanes** within the 8-byte doubleword, which is what RVFI's

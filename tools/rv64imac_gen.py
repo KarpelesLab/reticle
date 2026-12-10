@@ -1930,7 +1930,7 @@ def build(kind, seed, letters, size, ad="hw", platform="reticle"):
 def program_text(kind, seed, letters, size, ad="hw"):
     words = build(kind, seed, letters, size, ad)
     lines = ["// A program for rv64imac, made by tools/rv64imac_model.py; do not edit.",
-             "// kind=%s seed=%d config=%s size=%d ad=%s asid_bits=0 ram=%x"
+             "// kind=%s seed=%d config=%s size=%d ad=%s asid_bits=16 ram=%x"
              % (kind, seed, letters or "-", size, ad, RAM)]
     expect = 0
     for index in sorted(words):

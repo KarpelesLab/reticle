@@ -50,7 +50,11 @@
 //   TVM, TW and TSR, and UXL / SXL read 2 (64 bits).
 //
 //   Sv39. `satp` MODE is Bare (0) or Sv39 (8); a write of any other mode
-//   has no effect, as the manual allows. ASIDLEN is zero. Fetches are
+//   has no effect, as the manual allows. ASIDLEN is 16 (the Sv39 maximum):
+//   each TLB entry is tagged with its ASID and its leaf's global bit, an
+//   ASID-specific SFENCE.VMA flushes only the named ASID and global
+//   entries, and a `satp` write that changes only the ASID keeps the TLB.
+//   Fetches are
 //   translated when the hart is in S or U; data accesses when the
 //   effective privilege (MPP under MPRV, else the current mode) is S or
 //   U. A page-table walk borrows the data port. A and D are handled the
@@ -86,7 +90,8 @@
 //   (bits 62:61, PBMT, gated by menvcfg.PBMTE) are implemented; bits 60:54
 //   are reserved, else a page fault. Svadu (hardware A/D update for
 //   committed data accesses, gated by menvcfg.ADUE) is built with SVADU=1;
-//   a fetch walk, which may be speculative, never updates A/D.
+//   a fetch walk, which may be speculative, never updates A/D. ASIDs are
+//   implemented (ASIDLEN 16).
 //   Misaligned loads and stores trap. `x1`..`x31` are undefined until
 //   written. The interrupt inputs and `mtime` must be synchronous to
 //   `clk`.
@@ -259,10 +264,15 @@ module rv64imac #(
     wire        m_free;
     wire        m_flush;
 
+    // ASID width: the Sv39 maximum of 16 bits, so a `satp` write keeps the
+    // whole field and every ASID a kernel might use has its own TLB tag.
+    localparam  ASIDLEN = 16;
+
     // Privilege state the fetch needs.
     reg  [1:0]  priv;
     reg         satp_sv39;
     reg  [43:0] satp_ppn;
+    reg  [ASIDLEN-1:0] satp_asid;
     reg         mstatus_sum;
     reg         mstatus_mxr;
 
@@ -678,6 +688,10 @@ module rv64imac #(
     reg        m_amo_r;
     reg        m_md;       // an M-extension instruction, which waited in X
     reg        m_misp;     // the fetch after it went the wrong way (`x_misp`)
+    // SFENCE.VMA / SINVAL.VMA operands kept for an ASID-specific flush:
+    // the ASID in rs2 and whether rs2 is x0 (all address spaces).
+    reg [ASIDLEN-1:0] m_asid_val;
+    reg        m_asid_all;
 
     wire m_c   = has_c & m_c_r;
     wire m_amo = has_a & m_amo_r;
@@ -977,7 +991,7 @@ module rv64imac #(
     wire [63:0] sepc_w    = {sepc_r[62:1], sepc_r[0] & has_c, 1'b0};
     wire [63:0] mcause_w  = {mcause_int, 59'd0, mcause_code};
     wire [63:0] scause_w  = {scause_int, 59'd0, scause_code};
-    wire [63:0] satp_w    = {satp_sv39, 19'd0, satp_ppn};
+    wire [63:0] satp_w    = {satp_sv39, 3'd0, satp_asid, satp_ppn};
 
     // The privilege data accesses are made with.
     wire [1:0]  eff_prv   = mstatus_mprv ? mstatus_mpp : priv;
@@ -1271,10 +1285,12 @@ module rv64imac #(
     wire [8:0]  wk_next_idx = (wk_lvl == 2'd2) ? wk_vpn[17:9] : wk_vpn[8:0];
 
     // The fields a fill carries: from the PTE just read, or — when a fill
-    // follows an A/D writeback — from the values latched when it began.
-    wire        fill_napot = wk_wb ? wk_fnapot : pte_napot;
-    wire [43:0] fill_wppn  = wk_wb ? wk_wr[53:10] : pte[53:10];
-    wire [5:0]  fill_wperm = wk_wb ? wk_fperm : pte_perm;
+    // follows an A/D writeback — from the values latched when it began. The
+    // G bit is PTE bit 5, unchanged by an A/D update.
+    wire        fill_napot  = wk_wb ? wk_fnapot : pte_napot;
+    wire [43:0] fill_wppn   = wk_wb ? wk_wr[53:10] : pte[53:10];
+    wire [5:0]  fill_wperm  = wk_wb ? wk_fperm : pte_perm;
+    wire        fill_global = wk_wb ? wk_wr[5] : pte[5];
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -1328,37 +1344,48 @@ module rv64imac #(
     end
 
     wire tlb_flush;
+    wire tlb_flush_all;
 
-    rv64imac_tlb #(.BITS(TLB_BITS)) u_itlb (
-        .clk   (clk),
-        .rst_n (rst_n),
-        .flush (tlb_flush),
-        .vpn   (f_vpn),
-        .hit   (it_hit),
-        .ppn   (it_ppn),
-        .perm  (it_perm),
-        .we    (wk_fill & wk_src_i),
-        .wvpn  (wk_vpn),
-        .wlvl  (wk_lvl),
-        .wnapot(fill_napot),
-        .wppn  (fill_wppn),
-        .wperm (fill_wperm)
+    rv64imac_tlb #(.BITS(TLB_BITS), .ASIDW(ASIDLEN)) u_itlb (
+        .clk       (clk),
+        .rst_n     (rst_n),
+        .flush     (tlb_flush),
+        .flush_all (tlb_flush_all),
+        .fasid     (m_asid_val),
+        .vpn       (f_vpn),
+        .asid      (satp_asid),
+        .hit       (it_hit),
+        .ppn       (it_ppn),
+        .perm      (it_perm),
+        .we        (wk_fill & wk_src_i),
+        .wvpn      (wk_vpn),
+        .wlvl      (wk_lvl),
+        .wnapot    (fill_napot),
+        .wasid     (satp_asid),
+        .wglobal   (fill_global),
+        .wppn      (fill_wppn),
+        .wperm     (fill_wperm)
     );
 
-    rv64imac_tlb #(.BITS(TLB_BITS)) u_dtlb (
-        .clk   (clk),
-        .rst_n (rst_n),
-        .flush (tlb_flush),
-        .vpn   (x_sum[38:12]),
-        .hit   (xt_hit),
-        .ppn   (xt_ppn),
-        .perm  (xt_perm),
-        .we    (wk_fill & ~wk_src_i),
-        .wvpn  (wk_vpn),
-        .wlvl  (wk_lvl),
-        .wnapot(fill_napot),
-        .wppn  (fill_wppn),
-        .wperm (fill_wperm)
+    rv64imac_tlb #(.BITS(TLB_BITS), .ASIDW(ASIDLEN)) u_dtlb (
+        .clk       (clk),
+        .rst_n     (rst_n),
+        .flush     (tlb_flush),
+        .flush_all (tlb_flush_all),
+        .fasid     (m_asid_val),
+        .vpn       (x_sum[38:12]),
+        .asid      (satp_asid),
+        .hit       (xt_hit),
+        .ppn       (xt_ppn),
+        .perm      (xt_perm),
+        .we        (wk_fill & ~wk_src_i),
+        .wvpn      (wk_vpn),
+        .wlvl      (wk_lvl),
+        .wnapot    (fill_napot),
+        .wasid     (satp_asid),
+        .wglobal   (fill_global),
+        .wppn      (fill_wppn),
+        .wperm     (fill_wperm)
     );
 
     // ---- the data port: the walker's, or M's ---------------------------------
@@ -1395,8 +1422,19 @@ module rv64imac #(
     // ---- completion -------------------------------------------------------
     wire wfi_wake  = (irq_pend != 12'd0);
     wire m_satp_w  = m_csr & csr_wr & (m_csra == 12'h180);
-    // SFENCE.VMA and a write to satp wait for a walk under way to end,
-    // so that nothing it finds is filled after the flush.
+    // A satp write whose MODE or PPN changes is a remap and flushes both
+    // TLBs; one that changes only the ASID needs no flush, since every
+    // entry is tagged by the ASID it was filled under and a lookup filters
+    // by the current one. (A write of a mode other than Bare or Sv39 has
+    // no effect and so is not a remap.)
+    wire [3:0] satp_new_mode = csr_wdata[63:60];
+    wire       satp_valid_w  = (satp_new_mode == 4'h8) | (satp_new_mode == 4'h0);
+    wire       m_satp_remap  = m_satp_w & satp_valid_w
+                             & (((satp_new_mode == 4'h8) != satp_sv39)
+                              | (csr_wdata[43:0] != satp_ppn));
+    // SFENCE.VMA, SINVAL.VMA and a write to satp wait for a walk under way
+    // to end, so that nothing it finds is filled after a flush, and refetch
+    // the pipeline; the flush itself is below.
     wire m_serial  = m_sfence | m_satp_w;
     wire m_done    = m_valid & ~m_trap
                    & (m_mem ? (m_xok & (~m_sc | sc_chk) & (~m_asks | (m_req & dmem_ready & (~m_rmw | amo_ph))))
@@ -1410,7 +1448,11 @@ module rv64imac #(
     wire m_do_sret   = m_done & m_sret;
     wire m_do_fence  = m_done & (m_fencei | m_serial);
     wire m_do_br     = m_done & m_misp;
-    assign tlb_flush  = m_done & m_serial;
+    // The flush: on SFENCE.VMA / SINVAL.VMA, or a satp remap. It flushes
+    // everything on a satp remap or an SFENCE naming all address spaces
+    // (rs2 = x0); otherwise only the named ASID and every global entry.
+    assign tlb_flush     = m_done & (m_sfence | m_satp_remap);
+    assign tlb_flush_all = m_satp_remap | (m_sfence & m_asid_all);
     assign m_redirect = m_trap | m_do_mret | m_do_sret | m_do_fence | m_do_br;
     assign m_flush    = m_redirect;
     assign m_target   = m_trap    ? {trap_base, 1'b0}
@@ -1462,6 +1504,8 @@ module rv64imac #(
             m_amo_r  <= 1'b0;
             m_md     <= 1'b0;
             m_misp   <= 1'b0;
+            m_asid_val <= {ASIDLEN{1'b0}};
+            m_asid_all <= 1'b0;
             sc_chk   <= 1'b0;
             sc_hit   <= 1'b0;
             dt_hit   <= 1'b0;
@@ -1528,6 +1572,7 @@ module rv64imac #(
             mip_se        <= 1'b0;
             satp_sv39     <= 1'b0;
             satp_ppn      <= 44'd0;
+            satp_asid     <= {ASIDLEN{1'b0}};
             mcycle_r      <= 64'd0;
             minstret_r    <= 64'd0;
             resv_v        <= 1'b0;
@@ -1559,6 +1604,8 @@ module rv64imac #(
                     m_amo_r  <= x_amo;
                     m_md     <= x_md;
                     m_misp   <= x_misp;
+                    m_asid_val <= x_r2[ASIDLEN-1:0];
+                    m_asid_all <= (x_rs2 == 5'd0);
                     dt_hit   <= xt_hit;
                     dt_ppn   <= xt_ppn;
                     dt_perm  <= xt_perm;
@@ -1638,13 +1685,15 @@ module rv64imac #(
                     end
                     12'h180: begin
                         // MODE is Bare or Sv39; a write of another mode
-                        // has no effect at all.
+                        // has no effect at all. ASID is kept in both.
                         if (csr_wdata[63:60] == 4'h8) begin
                             satp_sv39 <= 1'b1;
                             satp_ppn  <= csr_wdata[43:0];
+                            satp_asid <= csr_wdata[44 +: ASIDLEN];
                         end else if (csr_wdata[63:60] == 4'h0) begin
                             satp_sv39 <= 1'b0;
                             satp_ppn  <= csr_wdata[43:0];
+                            satp_asid <= csr_wdata[44 +: ASIDLEN];
                         end
                     end
                     12'h300: begin

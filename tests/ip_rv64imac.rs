@@ -488,8 +488,8 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "SFENCE.VMA and satp writes flush nothing",
         file: CORE,
-        find: "assign tlb_flush  = m_done & m_serial;",
-        replace: "assign tlb_flush  = 1'b0;",
+        find: "assign tlb_flush     = m_done & (m_sfence | m_satp_remap);",
+        replace: "assign tlb_flush     = 1'b0;",
     },
     Fault {
         name: "a TLB fill leaves the entries it overlaps",

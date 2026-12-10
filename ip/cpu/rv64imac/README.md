@@ -112,7 +112,7 @@ M, S and U. The CSRs that exist:
 | `mtvec`, `stvec` | BASE and MODE bit 0, direct or vectored |
 | `mcounteren`, `scounteren` | CY, TM, IR. Below M a counter needs its `mcounteren` bit, and in U its `scounteren` bit too |
 | `mscratch`, `sscratch`, `mepc`, `sepc`, `mcause`, `scause`, `mtval`, `stval` | `xepc` bit 0 is zero; `xcause` keeps the interrupt bit and a four-bit code |
-| `satp` | MODE Bare (0) or Sv39 (8), PPN of 44 bits; ASID reads 0 (ASIDLEN is zero). A write with any other MODE has no effect at all, which the manual allows |
+| `satp` | MODE Bare (0) or Sv39 (8), PPN of 44 bits; ASID is 16 bits (ASIDLEN = 16, the Sv39 maximum), kept across Bare and Sv39. A write with any other MODE has no effect at all, which the manual allows. A write that changes only the ASID does not flush the TLBs |
 | `mcycle`, `minstret` | 64 bits, writable |
 | `cycle`, `time`, `instret` | `time` is the `mtime` input |
 | `menvcfg`, `senvcfg` | FIOM (bit 0) holds what is written and does nothing: every access of this in-order hart is already ordered. `menvcfg` also has PBMTE (bit 62, Svpbmt) and, when `SVADU`, ADUE (bit 61, Svadu); `senvcfg` is FIOM alone. The rest reads zero. *First reading, wrong:* both read zero. The manual lets FIOM be read-only zero only "if S-mode is not supported, or if `satp`.MODE is read-only zero"; neither is so here. Found by the model, which had it writable (its N7) |
@@ -215,13 +215,24 @@ is MEI, MSI, MTI, SEI, SSI, STI.
   change.
 - **The TLBs.** Two, fully associative, `2^TLB_BITS` entries each, filled
   in round robin with leaves the walk accepted (valid, A set, aligned);
-  each holds the page's level, so a superpage is one entry. An entry
+  each holds the page's level, so a superpage is one entry, plus the ASID
+  it was filled under and its leaf's global bit. A lookup hits only a
+  global entry or one whose ASID is the current `satp.ASID`. An entry
   whose permissions do not allow an access is not trusted to say so: the
   access walks again, and the walk decides. A fill invalidates every entry
-  that overlaps the new one, so no address ever has two. SFENCE.VMA
-  flushes both whatever its operands, and so does any write to `satp`;
-  either waits first for a walk under way to end, and then the pipeline
-  is refetched, as after FENCE.I.
+  it overlaps that a lookup could confuse it with (the same ASID, or either
+  global), so no `(ASID, address)` ever has two.
+- **ASIDs and SFENCE.VMA.** `SFENCE.VMA x0, x0` flushes both TLBs entirely;
+  `SFENCE.VMA rs1, x0` (an address, any ASID) does too, over-invalidating
+  the address-specificity the manual allows an implementation to keep;
+  `SFENCE.VMA with rs2 ≠ x0` flushes only entries whose ASID equals the
+  value in rs2, **plus every global entry** (a global mapping belongs to
+  all address spaces, so it is never kept by an ASID-specific fence). A
+  write to `satp` that changes MODE or PPN flushes both; one that changes
+  only the ASID does **not** — every entry is tagged, so the other address
+  spaces' translations survive a context switch. SINVAL.VMA behaves as
+  SFENCE.VMA here. Each flush and `satp` write first waits for a walk under
+  way to end, and then the pipeline is refetched, as after FENCE.I.
   The data TLB is looked up in X, on the address X computes, and the
   answer travels into M with the instruction, where the permissions are
   checked; the fetch TLB is looked up in F. (Until the timing work below
@@ -352,6 +363,7 @@ check that failed, or 0. `tests/ip_rv64imac_sv39.rs`.
 | `deleg.S` | 37 + 3 (and 38–43) | `misa`; the writable bits of `medeleg` and `mideleg`; `sstatus` as a view; MPP's WARL; where each trap lands with and without delegation, a delegated cause raised in M staying in M; `sepc`, `stval`, SPP; SRET into U; in U, SRET, `sstatus`, WFI, SFENCE.VMA and counters illegal; TSR, TW and TVM in S; `mcounteren` and `scounteren` for `cycle`, `time` and `instret`; the three Svinval instructions illegal in U (38–40) and in S under TVM (41–43) |
 | `irq.S` | 26 + 3 | `sie` / `sip` through `mideleg`; a delegated interrupt not taken in M, nor in S with SIE clear; SSIP and STIP from software, STIP not clearable through `sip`; SEIP from `irq_s_external`; a machine interrupt in S taken in M with MIE clear; M-level before S-level, shown by where M's interrupt was taken; vectored `stvec` for interrupts and not exceptions; WFI in S waking with SIE clear |
 | `sv39.S` | 64 + 3 | a page table built in memory: a 4 KiB page through three levels; a 1 GiB identity page the S code runs from; a 2 MiB page with data and code through it; a misaligned 2 MiB and 1 GiB page; an invalid PTE, a read-only page, A clear, D clear for a store, an AMO and (not) for LR; W without R, a level-0 pointer, a reserved bit; SFENCE.VMA after software sets D and after a page is moved; SUM for loads and stores, and S never executing a U page under SUM; MXR; a fetch from a page without X; an instruction straddling into an unmapped page (`xepc` the instruction, `xtval` the second half); non-canonical load, store and fetch; page faults delegated to S; U running code through a U mapping and faulting on its return to an S page; MPRV with MPP = S and with MPP = U; back to Bare; SINVAL.VMA flushing a stale entry and the two ordering fences as no-ops (65, 66); a 64 KiB Svnapot leaf mapping sixteen pages, the TLB entry covering the block, and a wrong NAPOT encoding faulting (67–69); Svpbmt PBMT faulting without PBMTE, NC accepted as PMA once PBMTE is set, and a reserved PBMT (11) faulting (70–73) |
+| `asid.S` | 6 + 3 | **full (four-entry) build** (`asid_program_passes`): `satp.ASID` keeping all sixteen bits; an ASID-specific SFENCE.VMA not dropping another ASID's entry (3) and dropping the named one (4); a satp write that changes only the ASID keeping the TLB (5); and `SFENCE.VMA x0, x0` flushing all (6). It relies on stale entries surviving, so it is the full build only |
 | `svadu.S` | 11 + 3 | **built with `SVADU=1`** (`svadu_program_passes`): `menvcfg.ADUE` writable; a load setting A only, a store setting A and D, a store to an A=1 leaf setting D, LR setting A only (a load), an AMO setting A and D; a fetch from an A=0 executable page still faulting (the walk is speculative, so A is not written); and, with ADUE cleared, an A=0 leaf faulting again (Svade) |
 
 The "+ 3" is the same three narrow loads at the start of each (checks
@@ -405,6 +417,10 @@ each — after requiring the unmodified core to pass the same procedure:
 | Svadu updates A/D on a speculative fetch (`SVADU=1`) | `svadu.S` check 9 |
 | Svadu does not set D on a store (`SVADU=1`) | `svadu.S` check 5 |
 | `menvcfg.ADUE` is ignored (`SVADU=1`) | `svadu.S` check 11 |
+| `satp.ASID` reads zero | `asid.S` check 1 |
+| an ASID-specific flush flushes everything | `asid.S` check 3 |
+| an ASID-specific flush flushes nothing of the named ASID | `asid.S` check 4 |
+| a satp ASID-only change triggers a full flush | `asid.S` check 5 |
 
 One of them was **not** caught by the first version of `irq.S`, and
 that is the useful result: with the priority reversed, S's handler is
@@ -724,10 +740,10 @@ No ECP5 or iCE40 build was made.
   2.7.4 has no `rv64i_m/A`, and the later releases ship no signatures.
 - **PMP**: zero regions; `pmpcfg*` and `pmpaddr*` do not exist, which an
   SBI probing them must tolerate (OpenSBI probes with a trap handler).
-- **No access faults** (there is no bus error input), **no Sstc**, **no
-  **no ASIDs**. Svinval, Svnapot, Svpbmt and Svadu (as the `SVADU`
-  parameter, default off) are implemented (above); hardware A/D update is
-  Svadu's, for committed data accesses only.
+- **No access faults** (there is no bus error input), **no Sstc**, no
+  Sv48, no hypervisor. Svinval, Svnapot, Svpbmt, Svadu (as the `SVADU`
+  parameter, default off) and ASIDs (ASIDLEN 16) are implemented (above);
+  hardware A/D update is Svadu's, for committed data accesses only.
 - **No F or D.**
 - **No debug module, no triggers.**
 - **No caches**, and no instruction buffer in front of a clocked memory.
