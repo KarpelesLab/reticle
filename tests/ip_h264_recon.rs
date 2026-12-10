@@ -801,15 +801,16 @@ fn residual_run(
         assert!(b.cycles - start < 5000, "h264_residual never finished");
     }
     let spent = b.cycles - start;
-    let zf = b.get(if half == 1 { "zf1" } else { "zf0" });
     let mut out = [[0i64; 16]; 24];
     for blk in 0..24u64 {
-        if zf >> blk & 1 == 1 {
-            continue;
-        }
         for row in 0..4u64 {
             b.set("rr_addr", (half << 7) | (blk << 2) | row);
             b.cycle();
+            // A block flagged all zero is not read: its words are
+            // whatever the buffer last held there.
+            if b.get("rr_zero") == 1 {
+                break;
+            }
             let w = b.get("rr_data");
             for col in 0..4u64 {
                 let v = i64::try_from((w >> (10 * col)) & 0x3FF).expect("ten bits");
@@ -865,7 +866,7 @@ fn residual_matches_8_5_for_every_kind() {
             ("qp_cr", 6),
             ("rr_addr", 8),
         ],
-        &["busy", "done", "rr_data", "zf0", "zf1"],
+        &["busy", "done", "rr_data", "rr_zero"],
     );
     let mut rng = Rng(0x5EED_0001);
     let mut worst = 0u64;
@@ -1126,7 +1127,7 @@ fn residual_matches_8_5_13_for_8x8_blocks() {
             ("qp_cr", 6),
             ("rr_addr", 8),
         ],
-        &["busy", "done", "rr_data", "zf0", "zf1"],
+        &["busy", "done", "rr_data", "rr_zero"],
     );
     let mut rng = Rng(0x8A8A_0006);
     let mut worst = 0u64;
@@ -2263,7 +2264,7 @@ fn intra_pictures(with_i8: bool) {
             ("avail_d", 1),
             ("half", 1),
             ("rr_data", 40),
-            ("zf", 24),
+            ("rr_zero", 1),
             ("pred_valid", 1),
             ("pred_data", 32),
         ],
@@ -2347,7 +2348,6 @@ fn intra_pictures(with_i8: bool) {
                 b.set(name, u64::from(av[k]));
             }
             b.set("half", half);
-            b.set("zf", u64::from(flags[addr]));
             let words = pred_words(mb);
             let mut sent = 0usize;
             let mut slot = [0u32; 96];
@@ -2379,6 +2379,10 @@ fn intra_pictures(with_i8: bool) {
                     0
                 };
                 b.set("rr_data", data);
+                b.set(
+                    "rr_zero",
+                    u64::from(blk < 24 && flags[addr] >> blk & 1 == 1),
+                );
                 if took {
                     sent += 1;
                 }

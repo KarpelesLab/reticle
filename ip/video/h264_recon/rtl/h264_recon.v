@@ -177,7 +177,7 @@ module h264_recon #(
     wire        b1_busy, b1_done;
     wire [7:0]  rr_addr;
     wire [39:0] rr_data;
-    wire [23:0] zf0, zf1;
+    wire        rr_zero;
     wire [2:0]  b1_ahead_b2 = b1_cnt - b2_cnt;
     wire        b1_go = !b1_run && !b1_hold && (a_cnt != b1_cnt) && (b1_ahead_b2 <= 3'd1);
 
@@ -190,7 +190,7 @@ module h264_recon #(
         .go(b1_go), .half(b1_cnt[0]), .kind(r1[20:18]), .t8(EN_8X8 != 0 && r1[21]),
         .qp_y(r1[17:12]), .qp_cb(r1[11:6]), .qp_cr(r1[5:0]),
         .busy(b1_busy), .done(b1_done),
-        .rr_addr(rr_addr), .rr_data(rr_data), .zf0(zf0), .zf1(zf1)
+        .rr_addr(rr_addr), .rr_data(rr_data), .rr_zero(rr_zero)
     );
 
     // -----------------------------------------------------------------
@@ -212,7 +212,7 @@ module h264_recon #(
         .t8(EN_8X8 != 0 && r2[18]),
         .avail_a(r2[0]), .avail_b(r2[1]), .avail_c(r2[2]), .avail_d(EN_8X8 != 0 && r2[3]),
         .half(b2_cnt[0]),
-        .rr_addr(rr_addr), .rr_data(rr_data), .zf(b2_cnt[0] ? zf1 : zf0),
+        .rr_addr(rr_addr), .rr_data(rr_data), .rr_zero(rr_zero),
         .pred_valid(pred_valid), .pred_ready(pred_ready), .pred_data(pred_data),
         .ow_en(ow_en), .ow_addr(ow_addr), .ow_data(ow_data)
     );

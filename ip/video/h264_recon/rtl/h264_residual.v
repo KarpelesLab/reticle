@@ -14,8 +14,8 @@
 //
 //   The coefficient memory is never cleared. A position whose mask bit
 //   is clear reads as zero, and a block nobody wrote this macroblock has
-//   its `coded` bit clear, so it is skipped altogether: its flag in
-//   `zf0`/`zf1` says "all zero" and B2 adds nothing. Most blocks of most
+//   no bit in `cnz`, so it is skipped altogether: its flag beside the
+//   residual buffer (`rr_zero`) says "all zero" and B2 adds nothing. Most blocks of most
 //   inter macroblocks are like that, and skipping them is most of why
 //   the average cost per macroblock is far below the worst case.
 //
@@ -147,10 +147,10 @@ module h264_residual #(
     // cycle from address to data.
     input  wire [7:0]  rr_addr,
     output reg  [39:0] rr_data,
-    // Per half: bit `blk` set when that block's residual is all zero and
-    // was not written.
-    output reg  [23:0] zf0,
-    output reg  [23:0] zf1
+    // Beside it, the same cycle: the block at rr_addr's residual is all
+    // zero and was not written. (Until 10 December 2026 these were 48
+    // flip-flops, a 24-bit vector a half, which B2 chose a bit of.)
+    output reg         rr_zero
 );
     localparam [2:0] K_I4  = 3'd0;
     localparam [2:0] K_I16 = 3'd1;
@@ -163,7 +163,6 @@ module h264_residual #(
     reg [15:0] cmem [0:1023];
     reg [15:0] mmem [0:63];
     reg [39:0] rbuf [0:255];
-    reg [26:0] coded0, coded1;
 
     always @(posedge clk) begin
         if (cw_en) cmem[cw_addr] <= cw_data;
@@ -201,24 +200,14 @@ module h264_residual #(
         end
     end
 
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            coded0 <= 27'd0;
-            coded1 <= 27'd0;
-        end else begin
-            if (clr_en && !clr_half) coded0 <= 27'd0;
-            else if (mw_en && !mw_addr[5]) coded0[mw_addr[4:0]] <= 1'b1;
-            if (clr_en && clr_half) coded1 <= 27'd0;
-            else if (mw_en && mw_addr[5]) coded1[mw_addr[4:0]] <= 1'b1;
-        end
-    end
-
-    wire [26:0] coded = half ? coded1 : coded0;
-
     // Per half and block: its mask, as last written, has a bit set. This
     // is what the walk asks of a block (`blk_coded`); it used to read
     // the mask back out of its memory and compare all sixteen bits, in
-    // front of everything the walk decides.
+    // front of everything the walk decides. It is also all a level's
+    // read asks (`r_bit`): a block whose mask was written with no bit
+    // set reads as zero at every position either way. (Until 10
+    // December 2026 a second vector a half, `coded`, said whether the
+    // mask had been written at all, and that was asked instead.)
     reg [26:0] cnz0, cnz1;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -576,7 +565,7 @@ module h264_residual #(
                            (state == S_CDC) ? (pos[2] ? 5'd26 : 5'd25) : blk;
     wire [15:0] rd_mask  = mmem[{half, rd_mblk}];
     wire [3:0]  rd_mpos  = (state == S_CDC) ? {2'b00, pos[1:0]} : pos;
-    wire        rd_coded = coded[rd_mblk];
+    wire        rd_coded = cnz[rd_mblk];
 
     always @(posedge clk) begin
         cq <= cmem[rd_a];
@@ -757,7 +746,6 @@ module h264_residual #(
             r4_dcw <= 1'b0; r4_sl <= 3'd0; r4_sr <= 3'd0; r4_rnd <= 1'b0;
             t_v <= 1'b0; t_v8 <= 1'b0; t_d <= 16'sd0; t_had <= 1'b0; t_tag <= 6'd0;
             pcm_acc <= 30'd0;
-            zf0 <= 24'd0; zf1 <= 24'd0;
             cdc0 <= 16'sd0; cdc1 <= 16'sd0; cdc2 <= 16'sd0; cdc3 <= 16'sd0;
             cdc4 <= 16'sd0; cdc5 <= 16'sd0; cdc6 <= 16'sd0; cdc7 <= 16'sd0;
             dcnz <= 24'd0;
@@ -837,7 +825,7 @@ module h264_residual #(
                     pos <= 4'd0;
                     if (kind == K_PCM) begin
                         state <= S_PCM;
-                    end else if (kind == K_I16 && coded[24]) begin
+                    end else if (kind == K_I16 && cnz[24]) begin
                         state  <= S_LDC;
                     end else begin
                         dcnz[15:0] <= 16'd0;
@@ -881,7 +869,6 @@ module h264_residual #(
                 end
                 S_BLK: begin
                     if (blk_work) begin
-                        if (half) zf1[blk] <= 1'b0; else zf0[blk] <= 1'b0;
                         pos <= pos + 4'd1;
                         if (pos == 4'd15) begin
                             if (blk == 5'd23) begin
@@ -894,16 +881,12 @@ module h264_residual #(
                         end
                     end else if (blk8) begin
                         // An 8x8 block with no level: its four quarters
-                        // are zero, in one cycle.
-                        for (k = 0; k < 4; k = k + 1) begin
-                            if (half) zf1[{blk[3:2], k[1:0]}] <= 1'b1;
-                            else      zf0[{blk[3:2], k[1:0]}] <= 1'b1;
-                        end
+                        // are zero, a cycle each (`zf_we`). Until 10
+                        // December 2026 all four in one cycle.
                         pos <= 4'd0;
-                        blk <= blk + 5'd4;
-                        state <= S_W8;
+                        blk <= blk + 5'd1;
+                        if (blk[1:0] == 2'd3) state <= S_W8;
                     end else begin
-                        if (half) zf1[blk] <= 1'b1; else zf0[blk] <= 1'b1;
                         pos <= 4'd0;
                         if (blk == 5'd23) begin
                             drain <= 4'd11;
@@ -913,7 +896,6 @@ module h264_residual #(
                     end
                 end
                 S_PCM: begin
-                    if (half) zf1[blk] <= 1'b0; else zf0[blk] <= 1'b0;
                     pos <= pos + 4'd1;
                     if (pos == 4'd15) begin
                         if (blk == 5'd23) begin
@@ -959,5 +941,20 @@ module h264_residual #(
     always @(posedge clk) begin
         if (rb_we) rbuf[rb_wa] <= rb_wd;
         rr_data <= rbuf[rr_addr];
+    end
+
+    // Whether each block's residual is all zero, {half, blk}: one write
+    // a cycle, as the walk passes a block (worked: no; skipped: yes;
+    // I_PCM: no), and one read, beside `rr_data`. Every block of a
+    // macroblock is passed, so nothing is left from the one before.
+    reg  zfm [0:63];
+    wire zf_we = (state == S_BLK) || (state == S_PCM);
+    wire zf_wd = (state == S_BLK) && !blk_work;
+    initial begin
+        for (k = 0; k < 64; k = k + 1) zfm[k] = 1'b0;
+    end
+    always @(posedge clk) begin
+        if (zf_we) zfm[{half, blk}] <= zf_wd;
+        rr_zero <= zfm[rr_addr[7:2]];
     end
 endmodule

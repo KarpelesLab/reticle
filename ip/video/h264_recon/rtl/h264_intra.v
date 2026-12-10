@@ -149,7 +149,8 @@ module h264_intra #(
     // The residual buffer.
     output wire [7:0]  rr_addr,
     input  wire [39:0] rr_data,
-    input  wire [23:0] zf,
+    // ... and whether that block is all zero, beside it.
+    input  wire        rr_zero,
 
     // Inter prediction, four samples a word (contract format).
     input  wire        pred_valid,
@@ -284,7 +285,6 @@ module h264_intra #(
     reg [3:0]  s1_y;
     reg [1:0]  s1_w;
     reg [1:0]  s1_p;
-    reg        s1_zero;
     reg [31:0] s1_pred;
     reg        s1_i4;
     reg [1:0]  s1_r;
@@ -808,7 +808,7 @@ module h264_intra #(
             g_v <= 1'b0; g_j <= 5'd0; w_v <= 1'b0; w_j <= 5'd0;
             w_lo <= 8'd0; w_mid <= 8'd0; w_hi <= 8'd0;
             acc_l <= 11'd0; acc_t <= 11'd0; pk <= 96'd0; pk_dc <= 4'd0;
-            s1_v <= 1'b0; s1_y <= 4'd0; s1_w <= 2'd0; s1_p <= 2'd0; s1_zero <= 1'b0;
+            s1_v <= 1'b0; s1_y <= 4'd0; s1_w <= 2'd0; s1_p <= 2'd0;
             s1_pred <= 32'd0; s1_i4 <= 1'b0; s1_r <= 2'd0;
             s1_pacc <= 16'sd0; s1_b <= 16'sd0; s1_b3 <= 16'sd0;
             q_b <= 16'sd0; q_b3 <= 16'sd0; q_c <= 16'sd0; pacc <= 16'sd0; prow <= 16'sd0;
@@ -845,7 +845,7 @@ module h264_intra #(
                 s2_bx   <= bx_q;
                 s2_by   <= by_q;
                 s2_pred <= pred_w;
-                s2_res  <= s1_zero ? 40'd0 : rr_data;
+                s2_res  <= rr_zero ? 40'd0 : rr_data;
             end
 
             // ---- S2: add, write, remember ----
@@ -928,7 +928,6 @@ module h264_intra #(
                 s1_y    <= s0_y;
                 s1_w    <= s0_w;
                 s1_p    <= s0_p;
-                s1_zero <= zf[fetch_blk];
                 s1_pred <= pred_data;
                 s1_i4   <= 1'b0;
                 s1_pacc <= pacc;
@@ -954,7 +953,6 @@ module h264_intra #(
             if (sp_v) begin
                 s1_v    <= 1'b1;
                 s1_p    <= 2'd0;
-                s1_zero <= zf[fetch_blk];
                 s1_i4   <= 1'b1;
                 s1_r    <= sp_r;
                 bx_q    <= sp_bx;
