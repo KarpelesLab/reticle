@@ -1485,6 +1485,8 @@ against the executor of `tests/n64`:
 |---|---|---|
 | `a_small_program_runs_the_same_on_both` | any difference between the RTL console and the executor in what a program's 3 553 steps did (3 369 on the build without caches, which `…_without_caches` runs against the executor with its own switched off; it was 375 and 191 before the program filled 2 KiB for MI's repeat mode to write in) — arithmetic, loads and stores of every size, a multiply and a divide, six stores through the uncached segment that MI's repeat mode makes runs of — a word, a byte at an odd address, a halfword, a doubleword of 128 bytes wrapping in its 2 KiB, a count that ends before its store, and stores to SP memory and above 8 MiB that must leave the mode armed — an exception and its return, halfwords and bytes off the cartridge from both halves of a word, a doubleword stored to the RSP's memory, a PI DMA, IS-Viewer — and in any word of RDRAM afterwards | what both get wrong; and a load returning wrong data *from PI_STATUS*, the one place a different value is let through, since the two take different times |
 | `the_boot_stub_leaves_what_the_executor_starts_from` | the stub leaving another machine than the executor boots into, either way: all 32 general registers, and for the cartridge's way the 4 KiB in DMEM | the control registers the two set differently and no program has read (RI_MODE, PI's timing) |
+| `a_program_runs_the_rsp_vector_unit` | the RSP's vector unit computing another lane-wise sum, difference or product than the vectors worked out by hand for `VADD`, `VSUB` and `VMUDH` of `[1..8]`, `[10..80]` and `[2…]`, loaded with `LQV` and stored with `SQV`; any divergence from the executor over the run | the other vector opcodes, element broadcasts, the other vector loads and stores, the RSP's DMA; a fault both the RTL and the executor share where the hand vectors do not pin it |
+| `a_program_exercises_the_caches` | a data line not holding a store until `Hit_Write_Back` reaches RDRAM; `Hit_Invalidate` not dropping a dirty store; `Index_Load_Tag` not reading the documented tag of a valid line; an instruction-cache loop summing wrong — each pinned to a hand value and held to the executor step for step | the CACHE forms it does not issue, capacity eviction, cache coherence against DMA or self-modifying code, and the TagLo state bits beyond a valid data line's |
 | `n64_systemtest_boots_in_lockstep` (`#[ignore]`) | a divergence in the fetched ROM's boot code and then its tests, for the clocks it is given — 60 million reach 482 of them | a wrong value where the check allows time to differ, which it gives the executor instead: it prints each, and the ROM's text says what failed |
 
 **The liberty the tests take.** `sdram_burst` does not qualify for the
@@ -1516,8 +1518,19 @@ interrupt line cut; the 4 MiB limit removed.
   saw the RSP run and halt, and read back a sum the program checks
   against a hand-computed 36; its 586 retired processor instructions
   agree with the executor. The RSP is still also held alone in
-  `tests/ip_n64_rsp.rs`. Its vector unit, its own DMA of microcode,
-  single-step and interrupts are still not exercised here.)*
+  `tests/ip_n64_rsp.rs`. Its own DMA of microcode, single-step and
+  interrupts are still not exercised here.)*
+* *(The RSP's **vector unit** was listed in the entry above as not
+  exercised in the console. That went stale on 2026-12-11, when
+  `a_program_runs_the_rsp_vector_unit` (`tests/n64_lockstep.rs`) started
+  the RSP on a microcode that loads two vectors and a third of twos with
+  `LQV`, computes their lane-wise sum, difference and product (`VADD`,
+  `VSUB`, `VMUDH`), stores the three with `SQV` and `BREAK`s, and the
+  processor reads the twelve result halfwords back and checks every one
+  against a vector worked out by hand; its 851 events agree with the
+  executor. The other vector opcodes, the element broadcasts, the other
+  kinds of vector load and store, and the RSP's DMA are still not
+  exercised here.)*
 * **The VI's filter**, so the picture is not a console's unless the
   program asked for none.
 * **Anything that reads RDRAM's ninth bits.** They are stored, and the
@@ -1526,9 +1539,18 @@ interrupt line cut; the 4 MiB limit removed.
   they are for, are not built.
 * **The ROM's cache tests on this console.** The caches are the
   processor's own (`CACHE` 1, the default; 0 leaves them out), held to
-  their model in `tests/ip_vr4300.rs`. Here they are held to one
-  program's store and write-back and to the executor over the lockstep
-  program; n64-systemtest's nine cache tests have not run on the RTL.
+  their model in `tests/ip_vr4300.rs`. Here they are held to directed
+  programs — `the_caches_hold_a_store_until_it_is_written_back`
+  (`tests/n64_console.rs`) and, over the lockstep against the executor,
+  `a_program_exercises_the_caches` (`tests/n64_lockstep.rs`), which fills
+  a data line, writes it back with `Hit_Write_Back`, reads its tag with
+  `Index_Load_Tag`, drops a dirty store with `Hit_Invalidate` and runs a
+  loop out of the instruction cache, each pinned to a value worked out by
+  hand. The CACHE forms those do not issue
+  (Index_Write_Back_Invalidate, Index_Store_Tag, Create_Dirty_Exclusive,
+  Hit_Write_Back_Invalidate, the instruction-cache Fill and Store_Tag),
+  capacity eviction, and cache coherence against DMA or self-modifying
+  code are not; n64-systemtest's nine cache tests have not run on the RTL.
 * *(The FPU in the console was listed here as untested — "no program
   here executes a CP1 instruction". That went stale on 2026-12-10, when
   `a_program_exercises_the_fpu` (`tests/n64_lockstep.rs`) loaded two
