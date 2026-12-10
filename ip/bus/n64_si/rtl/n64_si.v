@@ -237,11 +237,12 @@ module n64_si #(
                      S_RC    = 5'd16,   //   its command
                      S_RD    = 5'd17,   //   its data
                      S_DONE  = 5'd18,   // a copy has ended
-                     S_EBLK  = 5'd19,   // a block device: the block number
-                     S_EWD   = 5'd20,   //   a write's eight data bytes in
-                     S_PKAH  = 5'd21,   // a Controller Pak: the address high
-                     S_PKAL  = 5'd22,   //   the address low byte
-                     S_PKW   = 5'd23;   //   a write's 32 data bytes in
+                     S_EBLK  = 5'd19,   // a block device's block number, or
+                                        //   a Controller Pak's two address
+                                        //   bytes (the states are shared so
+                                        //   the pak adds no case label)
+                     S_EWD   = 5'd20;   //   a write's data bytes in: eight
+                                        //   for a block device, 32 for a pak
 
     reg [4:0]  state;
     reg [23:0] dram;
@@ -342,7 +343,8 @@ module n64_si #(
     // The Controller Pak: 02 reads 32 bytes from an address, 03 writes 32.
     wire       pak_read  = HAS_CPAK && (cmdb == 8'h02);
     wire       pak_write = HAS_CPAK && (cmdb == 8'h03);
-    // The same two tests on the command byte as it is latched (`cmdb` only
+    wire       pak_cmd   = pak_read || pak_write;
+    // The same test on the command byte as it is latched (`cmdb` only
     // updates next cycle), for the branch out of `S_JCMD`.
     wire       rq_pak   = HAS_CPAK && pak_here
                         && ((rq == 8'h02) || (rq == 8'h03));
@@ -379,9 +381,10 @@ module n64_si #(
     wire [7:0] info_byte = (rk == 3'd0) ? 8'h05 : (rk == 3'd1) ? 8'h00 : 8'h02;
     // The controller's identity when a Controller Pak may be in its slot:
     // the third byte reports an accessory present (0x01) instead of none
-    // (0x02). With `CPAK` zero this is the plain identity above.
-    wire [7:0] pad_info = (rk == 3'd0) ? 8'h05 : (rk == 3'd1) ? 8'h00
-                        : (HAS_CPAK && pak_here) ? 8'h01 : 8'h02;
+    // (0x02). Built from `info_byte` so that with `CPAK` zero the condition
+    // is a constant and this aliases `info_byte` with no logic of its own.
+    wire [7:0] pad_info = (HAS_CPAK && pak_here && (rk == 3'd2)) ? 8'h01
+                        : info_byte;
     wire [7:0] state_byte = (rk == 3'd0) ? pad_q[31:24]
                           : (rk == 3'd1) ? pad_q[23:16]
                           : (rk == 3'd2) ? pad_q[15:8] : pad_q[7:0];
@@ -432,20 +435,30 @@ module n64_si #(
     // probe/Rumble region) is not addressed here and wraps.  The contents
     // live in an inferred RAM and are NOT battery-backed — persistence is a
     // board's or a save-state's job, as for the EEPROM (README.md).
+    //
+    // The read is registered so the 32 KiB infer as block RAM, not as
+    // distributed LUT RAM. The read address therefore leads the reply by a
+    // cycle: `S_JFLAG` primes sector byte 0, and each `S_JREP` cycle
+    // presents the next, so `cpak_rdata` holds byte `rk` while that byte is
+    // emitted. Writes ride the same port from `S_EWD`.
     localparam CPAK_BYTES = 32768;
     localparam CPAK_AW    = 15;
     wire [7:0] cpak_rdata;
     generate
         if (CPAK != 0) begin : g_cpak
-            // `rk` is six bits wide here (`RW` is 6 when a pak is built), so
-            // its low five bits are the byte-in-sector; off a pak the whole
-            // block is absent and these part-selects never exist.
+            // `rk` and `pw` are the byte-in-sector; `rk` is six bits here
+            // (`RW` is 6 when a pak is built). Off a pak the whole block is
+            // absent and these never exist.
             reg [7:0] cpak [0:CPAK_BYTES-1];
-            wire [CPAK_AW-1:0] pak_raddr = {paddr[14:5], rk[4:0]};
+            reg [7:0] pak_dout;
+            wire [4:0] ridx = (state == S_JREP) ? (rk[4:0] + 5'd1) : 5'd0;
+            wire [CPAK_AW-1:0] pak_raddr = {paddr[14:5], ridx};
             wire [CPAK_AW-1:0] pak_waddr = {paddr[14:5], pw};
-            assign cpak_rdata = cpak[pak_raddr];
-            always @(posedge clk)
-                if (state == S_PKW) cpak[pak_waddr] <= rq;
+            always @(posedge clk) begin
+                if ((state == S_EWD) && pak_write) cpak[pak_waddr] <= rq;
+                pak_dout <= cpak[pak_raddr];
+            end
+            assign cpak_rdata = pak_dout;
         end else begin : g_no_cpak
             assign cpak_rdata = 8'h00;
         end
@@ -541,21 +554,19 @@ module n64_si #(
             S_JTOP, S_JRX: ptr = ji[5:0];
             S_JCMD:        ptr = rxpos + 6'd1;
             S_JFLAG:       ptr = rxpos;
-            S_JREP:        ptr = rxpos + 6'd1 + tx + rk;
+            S_JREP:        ptr = rxpos + 6'd1 + tx + {{(6-RW){1'b0}}, rk};
             default:       ptr = 6'd63;
         endcase
-        // The block device's two address positions, gated so they add no
-        // adder when no block device is built.
-        if (HAS_JDEV) begin
-            if (state == S_EBLK) ptr = rxpos + 6'd2;
-            else if (state == S_EWD) ptr = rxpos + 6'd3 + {3'd0, jwk};
-        end
-        // The Controller Pak's address bytes (TX[1], TX[2]) and its write
-        // data bytes (TX[3..34]). Gated so they fold away at `CPAK` zero.
-        if (HAS_CPAK) begin
-            if (state == S_PKAH)     ptr = rxpos + 6'd2;
-            else if (state == S_PKAL) ptr = rxpos + 6'd3;
-            else if (state == S_PKW)  ptr = rxpos + 6'd4 + {1'b0, pw};
+        // The shared block-device / Controller Pak positions, gated so they
+        // fold away when neither is built. A block device reads one block
+        // byte at `rxpos+2` (its `jwk` is 0 there) then eight data bytes at
+        // `rxpos+3+jwk`; a pak reads two address bytes at `rxpos+2+jwk`
+        // (`jwk` 0,1) then 32 data bytes at `rxpos+4+pw`.
+        if (HAS_EXT) begin
+            if (state == S_EBLK) ptr = rxpos + 6'd2 + {3'd0, jwk};
+            else if (state == S_EWD)
+                ptr = (HAS_CPAK && pak_cmd) ? (rxpos + 6'd4 + {1'b0, pw})
+                                            : (rxpos + 6'd3 + {3'd0, jwk});
         end
     end
 
@@ -779,11 +790,13 @@ module n64_si #(
                         state <= S_EBLK;
                     end else if (HAS_CPAK && rq_pak) begin
                         // A Controller Pak read or write: the two address
-                        // bytes next, then (for a write) 32 data bytes. The
-                        // running data CRC starts clear.
+                        // bytes next (through the shared `S_EBLK`), then for
+                        // a write its 32 data bytes. The counters and the
+                        // running data CRC start clear.
+                        jwk   <= 3'd0;
                         pw    <= 5'd0;
                         crc8  <= 8'd0;
-                        state <= S_PKAH;
+                        state <= S_EBLK;
                     end else begin
                         state <= S_JFLAG;
                     end
@@ -793,33 +806,39 @@ module n64_si #(
                 // memory; a read falls straight through to the answer.
                 // Both arms are gated, so with no block device built the
                 // two states are dead and add nothing.
-                S_EBLK: if (HAS_JDEV) begin
-                    jblk  <= rq;
-                    state <= wr_cmd ? S_EWD : S_JFLAG;
+                // The shared block-device / Controller Pak input states.
+                // A block device latches its block number here; a pak reads
+                // its two address bytes (jwk 0, 1). Then a write walks its
+                // data bytes through `S_EWD` — eight for a block device, 32
+                // for a pak, folding each into the data CRC — and a read
+                // falls through to the reply. Gated, so off both devices
+                // these bodies are dead and the states keep the labels they
+                // already had.
+                S_EBLK: if (HAS_EXT) begin
+                    if (HAS_CPAK && pak_cmd) begin
+                        if (jwk == 3'd0) begin
+                            paddr[15:8] <= rq;
+                            jwk         <= 3'd1;
+                        end else begin
+                            paddr[7:0] <= rq;
+                            state      <= pak_write ? S_EWD : S_JFLAG;
+                        end
+                    end else begin
+                        jblk  <= rq;
+                        state <= wr_cmd ? S_EWD : S_JFLAG;
+                    end
                 end
-                S_EWD: if (HAS_JDEV) begin
-                    jwk <= jwk + 3'd1;
-                    if (jwk == 3'd7)
-                        state <= S_JFLAG;
-                end
-                // The Controller Pak: latch the two address bytes, then for
-                // a write walk its 32 data bytes into the pak RAM, folding
-                // each into the data CRC. A read falls through to the reply,
-                // which folds the CRC as it reads the bytes back out. Both
-                // arms are gated, so with no pak built the states are dead.
-                S_PKAH: if (HAS_CPAK) begin
-                    paddr[15:8] <= rq;
-                    state       <= S_PKAL;
-                end
-                S_PKAL: if (HAS_CPAK) begin
-                    paddr[7:0] <= rq;
-                    state      <= pak_write ? S_PKW : S_JFLAG;
-                end
-                S_PKW: if (HAS_CPAK) begin
-                    crc8 <= crc8_byte(crc8, rq);  // rq is the data byte
-                    pw   <= pw + 5'd1;
-                    if (pw == 5'd31)
-                        state <= S_JFLAG;
+                S_EWD: if (HAS_EXT) begin
+                    if (HAS_CPAK && pak_cmd) begin
+                        crc8 <= crc8_byte(crc8, rq);  // rq is the data byte
+                        pw   <= pw + 5'd1;
+                        if (pw == 5'd31)
+                            state <= S_JFLAG;
+                    end else begin
+                        jwk <= jwk + 3'd1;
+                        if (jwk == 3'd7)
+                            state <= S_JFLAG;
+                    end
                 end
                 S_JFLAG: state <= S_JREP;
                 S_JREP: begin
