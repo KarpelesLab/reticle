@@ -143,7 +143,9 @@ the CPU wrote through the mapping.
 
 **Run once, on 10 December 2026, and it passed** (release build, the
 device tree with the board's 32 MiB and the GPU's three regions,
-OpenSBI's tree at `0x80F0_0000`, load average 17 to 20). The kernel's
+OpenSBI's tree at `0x80F0_0000`, load average 17 to 20; on `master` at
+`f0a62ac9`, before the gpu2d timing stages of `354e5d03` to `da94f079`,
+which it has not been run again since). The kernel's
 lines, decoded from `uart_tx`:
 
 ```text
