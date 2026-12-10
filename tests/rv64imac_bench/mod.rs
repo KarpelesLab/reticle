@@ -885,6 +885,9 @@ pub struct Build {
     pub pmp: u32,
     /// Builds Sstc (the RTL core's EXT_SSTC); the model's `sstc` kind.
     pub sstc: bool,
+    /// The number of hardware triggers (the RTL core's TRIGGERS). 0 is none;
+    /// the model's `trig` kind builds 2.
+    pub triggers: u32,
 }
 
 impl Build {
@@ -899,6 +902,7 @@ impl Build {
             dcache: false,
             pmp: 0,
             sstc: false,
+            triggers: 0,
         }
     }
 
@@ -921,6 +925,7 @@ impl Build {
             ("DCACHE", flag(self.dcache)),
             ("PMP_REGIONS", self.pmp.to_string()),
             ("EXT_SSTC", flag(self.sstc)),
+            ("TRIGGERS", self.triggers.to_string()),
         ]
     }
 
@@ -944,6 +949,8 @@ pub struct Program {
     pub pmp: u32,
     /// Whether the model ran it with Sstc (header `sstc=1`).
     pub sstc: bool,
+    /// Triggers the model ran it with (header `triggers`, 0 when absent).
+    pub triggers: u32,
 }
 
 pub fn parse_program(text: &str) -> Program {
@@ -955,6 +962,7 @@ pub fn parse_program(text: &str) -> Program {
         ram: 1 << 20,
         pmp: 0,
         sstc: false,
+        triggers: 0,
     };
     let mut index = 0;
     for line in text.lines() {
@@ -972,6 +980,9 @@ pub fn parse_program(text: &str) -> Program {
                     }
                     Some(("pmp", v)) => program.pmp = v.parse().expect("a PMP region count"),
                     Some(("sstc", v)) => program.sstc = v == "1",
+                    Some(("triggers", v)) => {
+                        program.triggers = v.parse().expect("a trigger count");
+                    }
                     _ => {}
                 }
             }

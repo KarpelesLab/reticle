@@ -129,8 +129,8 @@ fn core_trace(
 /// The builds a deterministic program is compared on, and the wait
 /// states for each: as built by default without and with wait states,
 /// then under what the model cannot see.
-fn variants(letters: &str, ad: &str, pmp: u32, sstc: bool) -> Vec<(Build, u64)> {
-    let default = build_for(letters, ad, pmp, sstc);
+fn variants(letters: &str, ad: &str, pmp: u32, sstc: bool, triggers: u32) -> Vec<(Build, u64)> {
+    let default = build_for(letters, ad, pmp, sstc, triggers);
     vec![
         (default.clone(), 0),
         (default.clone(), 3),
@@ -184,11 +184,12 @@ fn runnable(name: &str, program: &Program) -> bool {
 
 /// The build for a program: Svadu when its A/D policy asks for it, the PMP
 /// regions its header named, and Sstc when its header asked.
-fn build_for(letters: &str, ad: &str, pmp: u32, sstc: bool) -> Build {
+fn build_for(letters: &str, ad: &str, pmp: u32, sstc: bool, triggers: u32) -> Build {
     Build {
         svadu: ad == "svadu",
         pmp,
         sstc,
+        triggers,
         ..Build::new(letters)
     }
 }
@@ -208,7 +209,7 @@ fn the_corpus_retires_as_the_model_says() {
             // have no bus-error path), so the `af` programs — which raise
             // them — are not compared on the cache build.
             let af = p.kind == "af";
-            variants(&p.config, &p.ad, p.pmp, p.sstc)
+            variants(&p.config, &p.ad, p.pmp, p.sstc, p.triggers)
                 .into_iter()
                 .filter(move |(b, _)| !(af && b.icache))
                 .map(move |(b, s)| (i, b, s))
@@ -239,7 +240,7 @@ fn the_corpus_retires_as_the_model_says() {
     println!(
         "{} programs, {records} records, each compared under {} builds and wait states",
         programs.len(),
-        variants("", "svade", 0, false).len()
+        variants("", "svade", 0, false, 0).len()
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(programs.len() >= 10, "only {} programs ran", programs.len());
@@ -668,6 +669,12 @@ const FAULTS: &[Fault] = &[
         find: "pte | 64'h40 | (wk_store ? 64'h80 : 64'd0)",
         replace: "pte | 64'h40",
     },
+    Fault {
+        name: "a trigger never fires a breakpoint (TRIGGERS=2)",
+        file: CORE,
+        find: "assign trig_bp   = m_valid & ~m_irq & bp_f;",
+        replace: "assign trig_bp   = 1'b0;",
+    },
 ];
 
 /// Whether any program in the corpus tells a core built from `sources`
@@ -685,7 +692,7 @@ fn corpus_catches(
         .collect();
     let builds: Vec<Build> = ordered
         .iter()
-        .map(|(_, p, _)| build_for(&p.config, &p.ad, p.pmp, p.sstc))
+        .map(|(_, p, _)| build_for(&p.config, &p.ad, p.pmp, p.sstc, p.triggers))
         .collect();
     let designs = Designs::new(sources, &builds);
     for (name, program, trace) in ordered {
@@ -694,6 +701,7 @@ fn corpus_catches(
             &program.ad,
             program.pmp,
             program.sstc,
+            program.triggers,
         ));
         let interrupted = program.kind == "async";
         let expected: Vec<String> = if interrupted {

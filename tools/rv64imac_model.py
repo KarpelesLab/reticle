@@ -349,6 +349,10 @@ SSTATUS_VIEW = ST_SIE | ST_SPIE | ST_SPP | ST_SUM | ST_MXR | (3 << 32) | 1 << 63
 
 SATP_BARE, SATP_SV39 = 0, 8
 
+# A disabled type-2 mcontrol tdata1 (type 2 in bits 63:60, every field 0, so
+# it never fires): the reset and readback value of each trigger (N24).
+TRIG_TYPE2 = 2 << 60
+
 # CSR addresses.
 CSR = dict(
     sstatus=0x100, sie=0x104, stvec=0x105, scounteren=0x106, senvcfg=0x10A,
@@ -357,6 +361,7 @@ CSR = dict(
     mstatus=0x300, misa=0x301, medeleg=0x302, mideleg=0x303, mie=0x304, mtvec=0x305,
     mcounteren=0x306, menvcfg=0x30A, mcountinhibit=0x320,
     mscratch=0x340, mepc=0x341, mcause=0x342, mtval=0x343, mip=0x344,
+    tselect=0x7A0, tdata1=0x7A1, tdata2=0x7A2, tinfo=0x7A4,
     mcycle=0xB00, minstret=0xB02, cycle=0xC00, time=0xC01, instret=0xC02,
     mvendorid=0xF11, marchid=0xF12, mimpid=0xF13, mhartid=0xF14, mconfigptr=0xF15,
 )
@@ -381,7 +386,7 @@ class Config:
     """Which optional unprivileged parts the hart has, and its choices."""
 
     def __init__(self, letters="mac", ad="hw", asid_bits=0, lr_exact=False, svadu=False,
-                 pmp_regions=0, sstc=False):
+                 pmp_regions=0, sstc=False, triggers=0):
         self.letters = letters
         # The number of PMP entries (N22), matching the RTL core's
         # PMP_REGIONS: 0 (none, as today, every access allowed) or up to 16.
@@ -389,6 +394,11 @@ class Config:
         # Sstc (N23), matching the RTL core's EXT_SSTC: `stimecmp` and
         # menvcfg.STCE exist and hardware drives STIP. Off is as today.
         self.sstc = sstc
+        # The number of hardware triggers (Sdtrig, N24), matching the RTL
+        # core's TRIGGERS: 0 (none, tselect/tdata* illegal) or more. Each is
+        # a type-2 mcontrol: an exact address match (execute, load, store) or
+        # a 64-bit store-data match, firing a breakpoint exception (action 0).
+        self.triggers = triggers
         # N13's reservation set: the LR's doubleword, or (lr_exact, as
         # Spike has it) only an SC to the LR's own address succeeds.
         self.lr_exact = lr_exact
@@ -792,6 +802,14 @@ class Hart:
         self.pmp_n = config.pmp_regions
         self.pmpcfg = [0] * self.pmp_n
         self.pmpaddr = [0] * self.pmp_n
+        # Triggers (N24): tselect and, per trigger, tdata1 (canonical type-2
+        # mcontrol, disabled at reset) and tdata2. The selectable index is
+        # `tsel_bits` wide (clog2 of the count, at least 1), as the RTL core.
+        self.trig_n = config.triggers
+        self.tsel_bits = max(1, (self.trig_n - 1).bit_length()) if self.trig_n else 1
+        self.tselect = 0
+        self.tdata1 = [TRIG_TYPE2] * self.trig_n
+        self.tdata2 = [0] * self.trig_n
         self.mscratch = 0
         self.sscratch = 0
         self.mepc = 0
@@ -948,6 +966,15 @@ class Hart:
             return pmp
         if addr == CSR["stimecmp"] and self.cfg.sstc:
             return self.stimecmp
+        if self.trig_n:
+            if addr == CSR["tselect"]:
+                return self.tselect
+            if addr == CSR["tdata1"]:
+                return self.tdata1[self.tselect] if self.tselect < self.trig_n else TRIG_TYPE2
+            if addr == CSR["tdata2"]:
+                return self.tdata2[self.tselect] if self.tselect < self.trig_n else 0
+            if addr == CSR["tinfo"]:
+                return 1 << 2                        # type-2 mcontrol supported
         return None
 
     def csr_rmw_base(self, addr, value):
@@ -1036,6 +1063,12 @@ class Hart:
             self.stimecmp = value                        # N23
         elif 0x3A0 <= addr <= 0x3BF:
             self.pmp_write(addr, value)                  # N22
+        elif addr == c["tselect"] and self.trig_n:
+            self.tselect = value & ((1 << self.tsel_bits) - 1)
+        elif addr == c["tdata1"] and self.trig_n and self.tselect < self.trig_n:
+            self.tdata1[self.tselect] = self.trig_canon(value)
+        elif addr == c["tdata2"] and self.trig_n and self.tselect < self.trig_n:
+            self.tdata2[self.tselect] = value
         # Everything else that exists and is writable by its address
         # (misa, mcountinhibit, the hpm registers) holds nothing a write
         # can change.
@@ -1062,6 +1095,57 @@ class Hart:
         if illegal:
             raise Trap(EXC_ILLEGAL, insn)
         return value
+
+    # -- triggers (N24) -----------------------------------------------------
+
+    def trig_canon(self, w):
+        """The WARL readback of a tdata1 write: type 2; dmode and action
+        forced 0 (action 1, enter debug, needs debug mode, which this model
+        does not have); timing, chain, hit and maskmax read 0; the match
+        fields (select, sizelo, match, m/s/u, execute/store/load) take."""
+        return (2 << 60
+                | (w & (1 << 19))          # select
+                | (w & (3 << 16))          # sizelo
+                | (w & (0xF << 7))         # match
+                | (w & (1 << 6))           # m
+                | (w & (1 << 4))           # s
+                | (w & (1 << 3))           # u
+                | (w & 0x7))               # execute, store, load
+
+    def trig_match_priv(self, t1, prv):
+        if prv == PRV_M:
+            return bool(t1 & (1 << 6))
+        if prv == PRV_S:
+            return bool(t1 & (1 << 4))
+        return bool(t1 & (1 << 3))
+
+    def check_triggers_exec(self):
+        """An execute-address trigger fires a breakpoint (cause 3) on the
+        instruction at `pc`, before it executes; xtval is the pc."""
+        for i in range(self.trig_n):
+            t1 = self.tdata1[i]
+            if ((t1 >> 2) & 1) and (t1 >> 19 & 1) == 0 and (t1 >> 7 & 0xF) == 0 \
+                    and self.trig_match_priv(t1, self.prv) and self.tdata2[i] == self.pc:
+                raise Trap(EXC_BREAK, self.pc)
+
+    def check_triggers_mem(self, va, is_store, size, value):
+        """A load/store-address trigger (select 0) or a 64-bit store-data
+        trigger (select 1) fires a breakpoint before the access; xtval is the
+        virtual address."""
+        va &= M64
+        prv = self.data_privilege()
+        for i in range(self.trig_n):
+            t1 = self.tdata1[i]
+            if (t1 >> 7 & 0xF) != 0 or not self.trig_match_priv(t1, prv):
+                continue
+            want = (t1 >> 1 & 1) if is_store else (t1 & 1)
+            if not want:
+                continue
+            if (t1 >> 19 & 1) == 0:
+                if self.tdata2[i] == va:
+                    raise Trap(EXC_BREAK, va)
+            elif is_store and size == 8 and self.tdata2[i] == (value & M64):
+                raise Trap(EXC_BREAK, va)
 
     # -- traps --------------------------------------------------------------
 
@@ -1218,6 +1302,7 @@ class Hart:
 
     def load(self, rec, addr, size, signed, misalign_cause=EXC_LMISALIGN):
         addr &= M64
+        self.check_triggers_mem(addr, False, size, None)   # N24, before the access
         if addr % size:
             raise Trap(misalign_cause, addr)
         prv = self.data_privilege()
@@ -1235,6 +1320,7 @@ class Hart:
 
     def store(self, rec, addr, size, value, pa=None):
         addr &= M64
+        self.check_triggers_mem(addr, True, size, value)   # N24, before the access
         if addr % size:
             raise Trap(EXC_SMISALIGN, addr)
         prv = self.data_privilege()
@@ -1320,6 +1406,9 @@ class Hart:
                     raise
             rec.insn = insn
             self.next_pc = (self.pc + length) & M64
+            # An execute-address trigger fires before the instruction runs,
+            # taking precedence over its own effects (N24).
+            self.check_triggers_exec()
             if compressed:
                 self.exec16(rec, insn)
             else:
@@ -2022,7 +2111,8 @@ def hart_for(words, header, letters=None, ad=None):
     cfg = Config(letters, ad=ad or header.get("ad", "hw"),
                  asid_bits=int(header.get("asid_bits", "0")),
                  pmp_regions=int(header.get("pmp", "0")),
-                 sstc=header.get("sstc", "0") == "1")
+                 sstc=header.get("sstc", "0") == "1",
+                 triggers=int(header.get("triggers", "0")))
     size = int(header.get("ram", "0"), 16) or 1 << 20
     return Hart(cfg, load(words, size))
 

@@ -143,6 +143,22 @@ module rv64imac #(
     // software. 0 (the default) builds neither — `stimecmp` is illegal,
     // menvcfg.STCE reads 0 — and STIP is software as before.
     parameter        EXT_SSTC     = 0,
+    // The number of hardware triggers (Sdtrig). 0 (the default) builds none:
+    // `tselect` / `tdata1` / `tdata2` / `tinfo` are illegal, no trigger state
+    // exists, and the core is bit-identical to before. 1..N builds that many
+    // type-2 `mcontrol` triggers, each an exact address match (execute, load,
+    // store) or a 64-bit store-data match, firing a breakpoint exception
+    // (action 0) or — only when DEBUG is built and the trigger's `dmode` is
+    // set — entry to debug mode (action 1). All the trigger state and its
+    // matcher are inside a generate block, so `TRIGGERS = 0` adds no area.
+    parameter        TRIGGERS     = 0,
+    // 1 builds the hart side of the External Debug Module (debug mode, the
+    // `dcsr` / `dpc` CSRs, the abstract register access and program-buffer
+    // execution the DM asks for over its hart-facing port) and instantiates
+    // the DM itself, exposing the DMI side as top-level ports. 0 (the
+    // default) builds none of it: the DMI ports default so an unconnected DM
+    // is inert, the hart-side logic folds away, and the core is as before.
+    parameter        DEBUG        = 0,
     // Optional caches, off by default. ICACHE / DCACHE = 0 keeps today's
     // direct bus — the netlist is then bit-identical to a core with no cache
     // logic at all — while 1 splices a write-through cache
@@ -1193,6 +1209,22 @@ module rv64imac #(
     // The privilege data accesses are made with.
     wire [1:0]  eff_prv   = mstatus_mprv ? mstatus_mpp : priv;
 
+    // ---- Triggers (Sdtrig) and debug mode, both driven by generate blocks
+    //      below; all read 0 / inert when TRIGGERS = 0 / DEBUG = 0 so the
+    //      core is bit-identical to before.
+    localparam TSELW = (TRIGGERS > 1) ? $clog2(TRIGGERS) : 1;
+    wire [TSELW-1:0] trig_tsel;    // tselect
+    wire [63:0]      trig_t1_rd;   // tdata1 of the selected trigger
+    wire [63:0]      trig_t2_rd;   // tdata2 of the selected trigger
+    wire             trig_bp;      // a trigger fires a breakpoint exception
+    wire             trig_dbg;     // ... or requests entry to debug mode
+    wire [63:0]      trig_tval;    // the xtval it gives
+    // The hart is in debug mode (DEBUG only; 0 otherwise). Drives dcsr/dpc
+    // access rules, the trigger `dmode` write-enable, and the park below.
+    wire             dbg_mode;
+    wire [63:0]      dcsr_rd;      // dcsr readback (DEBUG only)
+    wire [62:0]      dpc_r;        // dpc[63:1] (DEBUG only)
+
     // ---- CSR access -----------------------------------------------------
     wire csr_lo5_hpm = (m_csra[4:0] >= 5'd3);
     wire csr_is_hpm  = csr_lo5_hpm
@@ -1255,6 +1287,35 @@ module rv64imac #(
             csr_rdata = stimecmp_r;
             csr_known = 1'b1;
         end
+        // Trigger CSRs (Sdtrig), when built. tselect, tdata1, tdata2 of the
+        // selected trigger, and tinfo (bit 2 set: type-2 mcontrol supported).
+        if (TRIGGERS > 0) begin
+            if (m_csra == 12'h7A0) begin
+                csr_rdata = {{(64-TSELW){1'b0}}, trig_tsel};
+                csr_known = 1'b1;
+            end else if (m_csra == 12'h7A1) begin
+                csr_rdata = trig_t1_rd;
+                csr_known = 1'b1;
+            end else if (m_csra == 12'h7A2) begin
+                csr_rdata = trig_t2_rd;
+                csr_known = 1'b1;
+            end else if (m_csra == 12'h7A4) begin
+                csr_rdata = 64'h4;
+                csr_known = 1'b1;
+            end
+        end
+        // dcsr / dpc exist only when DEBUG is built, and are legal only in
+        // debug mode (checked by `csr_dbg_bad`); out of debug mode they read
+        // as the debug registers but the access is illegal.
+        if (DEBUG != 0) begin
+            if (m_csra == 12'h7B0) begin
+                csr_rdata = dcsr_rd;
+                csr_known = 1'b1;
+            end else if (m_csra == 12'h7B1) begin
+                csr_rdata = {dpc_r, 1'b0};
+                csr_known = 1'b1;
+            end
+        end
     end
 
     // Bits 9:8 of the address are the lowest privilege that may touch it,
@@ -1275,10 +1336,15 @@ module rv64imac #(
     // stimecmp in S needs menvcfg.STCE and mcounteren.TM (Sstc).
     wire csr_stc_bad = (m_csra == 12'h14D) & (priv == PRV_S)
                      & (~menvcfg_stce | ~mcen[1]);
+    // dcsr (0x7B0) and dpc (0x7B1) are accessible only in debug mode; any
+    // access to them outside it is illegal (DEBUG only — they are unknown,
+    // and so already illegal, when DEBUG = 0).
+    wire csr_dbg_bad = (DEBUG != 0) & ((m_csra == 12'h7B0) | (m_csra == 12'h7B1))
+                     & ~dbg_mode;
     wire csr_wsel    = (m_f3[1:0] == 2'b01);
     wire csr_wr      = csr_wsel | (m_ir[19:15] != 5'd0);
     wire csr_bad     = ~csr_known | (csr_wr & (m_csra[11:10] == 2'b11))
-                     | ~csr_prv_ok | ~csr_cnt_ok | csr_tvm_bad | csr_stc_bad;
+                     | ~csr_prv_ok | ~csr_cnt_ok | csr_tvm_bad | csr_stc_bad | csr_dbg_bad;
 
     wire [63:0] csr_old = (m_csra == 12'h344) ? mip_sw : csr_rdata;
     reg  [63:0] csr_wdata;
@@ -1322,7 +1388,12 @@ module rv64imac #(
     // An access fault from a bus error (`m_af`, registered) or an immediate
     // PMP denial (`m_pmp_bad`, combinational, no bus request made).
     wire m_acc_fault = m_af | m_pmp_bad;
-    wire m_exc_any = m_valid & ~m_irq & (m_exc | m_ill | m_ecall | m_ebreak | m_pf | m_acc_fault);
+    // A trigger that fires a breakpoint exception (action 0). It takes
+    // precedence over the instruction's own effects: it is checked in M
+    // before the access is made (the data request is already suppressed by
+    // `~m_trap`). `trig_bp` is 0 unless TRIGGERS is built.
+    wire m_exc_any = m_valid & ~m_irq
+                   & (trig_bp | m_exc | m_ill | m_ecall | m_ebreak | m_pf | m_acc_fault);
 
     // A store, SC or AMO is a store for translation and faults.
     wire m_is_st = m_store | (m_amo & ~m_lr);
@@ -1330,7 +1401,11 @@ module rv64imac #(
     reg [3:0]  exc_code;
     reg [63:0] exc_tval;
     always @(*) begin
-        if (m_exc) begin
+        if (trig_bp) begin
+            // A trigger breakpoint: cause 3, with the trigger's own xtval.
+            exc_code = 4'd3;
+            exc_tval = trig_tval;
+        end else if (m_exc) begin
             exc_code = m_ecode;
             exc_tval = (m_ecode == 4'd2) ? {32'd0, m_ir} : m_result;
         end else if (m_ill) begin
@@ -2095,6 +2170,154 @@ module rv64imac #(
                         pmpaddr_r[gpr] <= csr_wdata[53:0];
                 end
             end
+        end
+    endgenerate
+
+    // -----------------------------------------------------------------
+    // Triggers (Sdtrig). Each is a type-2 `mcontrol`: an exact match
+    // (maskmax 0) on the execute address, the load/store virtual address,
+    // or — with `select` set — a 64-bit store data value. `tdata1` reads
+    // back canonical (type 2; timing, chain, hit and maskmax read 0); its
+    // `dmode` is writable only from debug mode, and `action` may be 1
+    // (enter debug) only when `dmode` is set, else it is forced to 0 (fire
+    // a breakpoint exception). The matcher runs in M on the committing
+    // instruction, before the access; a hit is taken as cause 3 (or debug
+    // entry). With TRIGGERS = 0 this generate is empty and nothing is
+    // driven but the inert constants, so the core is bit-identical.
+    // -----------------------------------------------------------------
+    generate
+        if (TRIGGERS > 0) begin : g_trig
+            reg [TSELW-1:0] tsel_r;
+            reg [63:0]      tdata1_r [0:TRIGGERS-1];
+            reg [63:0]      tdata2_r [0:TRIGGERS-1];
+
+            assign trig_tsel = tsel_r;
+
+            // tselect, a single register. A write of an index past the last
+            // trigger is held as written (WARL); the readback mux then falls
+            // back to a disabled type-2 word.
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n)
+                    tsel_r <= {TSELW{1'b0}};
+                else if (csr_we & (m_csra == 12'h7A0))
+                    tsel_r <= csr_wdata[TSELW-1:0];
+            end
+
+            // The selected trigger's tdata1 / tdata2, by a constant-index
+            // mux (the loop unrolls), so no variable unpacked-array read.
+            reg [63:0] t1sel, t2sel;
+            integer ri;
+            always @(*) begin
+                t1sel = {4'd2, 60'd0};
+                t2sel = 64'd0;
+                for (ri = 0; ri < TRIGGERS; ri = ri + 1)
+                    if (tsel_r == ri[TSELW-1:0]) begin
+                        t1sel = tdata1_r[ri];
+                        t2sel = tdata2_r[ri];
+                    end
+            end
+            assign trig_t1_rd = t1sel;
+            assign trig_t2_rd = t2sel;
+
+            // Per-trigger state and its WARL write.
+            genvar gt;
+            for (gt = 0; gt < TRIGGERS; gt = gt + 1) begin : g_tdata
+                wire sel  = (tsel_r == gt[TSELW-1:0]);
+                wire wr1  = csr_we & sel & (m_csra == 12'h7A1);
+                wire wr2  = csr_we & sel & (m_csra == 12'h7A2);
+                // dmode is writable only from debug mode (and only with
+                // DEBUG built); action 1 (enter debug) needs dmode set.
+                wire dmode_in = (DEBUG != 0) & dbg_mode & csr_wdata[59];
+                wire [3:0] act_in = (dmode_in & (csr_wdata[15:12] == 4'd1)) ? 4'd1 : 4'd0;
+                wire [63:0] t1_new = {4'd2,              // type (63:60)
+                                      dmode_in,          // dmode (59)
+                                      6'd0,              // maskmax (58:53)
+                                      32'd0,             // reserved (52:21)
+                                      1'b0,              // hit (20)
+                                      csr_wdata[19],     // select (19)
+                                      1'b0,              // timing (18)
+                                      csr_wdata[17:16],  // sizelo (17:16)
+                                      act_in,            // action (15:12)
+                                      1'b0,              // chain (11)
+                                      csr_wdata[10:7],   // match (10:7)
+                                      csr_wdata[6],      // m (6)
+                                      1'b0,              // reserved (5)
+                                      csr_wdata[4],      // s (4)
+                                      csr_wdata[3],      // u (3)
+                                      csr_wdata[2],      // execute (2)
+                                      csr_wdata[1],      // store (1)
+                                      csr_wdata[0]};     // load (0)
+                always @(posedge clk or negedge rst_n) begin
+                    if (!rst_n) begin
+                        tdata1_r[gt] <= {4'd2, 60'd0};
+                        tdata2_r[gt] <= 64'd0;
+                    end else begin
+                        if (wr1) tdata1_r[gt] <= t1_new;
+                        if (wr2) tdata2_r[gt] <= csr_wdata;
+                    end
+                end
+            end
+
+            // The matcher, over the committing instruction in M.
+            wire trg_is_load  = m_load | m_lr;
+            wire trg_is_store = m_is_st;
+            reg bp_f, dbg_f, found;
+            reg [63:0] tvv;
+            reg [63:0] t1;
+            reg pmE, pmD, hit_e, hit_la, hit_sa, hit_sd, any_h, this_dbg;
+            reg [63:0] this_tv;
+            integer mi;
+            always @(*) begin
+                bp_f = 1'b0; dbg_f = 1'b0; found = 1'b0; tvv = 64'd0;
+                for (mi = 0; mi < TRIGGERS; mi = mi + 1) begin
+                    t1  = tdata1_r[mi];
+                    pmE = (priv == PRV_M)    ? t1[6]
+                        : (priv == PRV_S)    ? t1[4]
+                        :                      t1[3];
+                    pmD = (eff_prv == PRV_M) ? t1[6]
+                        : (eff_prv == PRV_S) ? t1[4]
+                        :                      t1[3];
+                    // Only exact match (t1[10:7] == 0) is supported.
+                    hit_e  = t1[2] & (t1[10:7] == 4'd0) & ~t1[19] & pmE
+                           & (tdata2_r[mi] == {m_pc, 1'b0});
+                    hit_la = t1[0] & trg_is_load  & (t1[10:7] == 4'd0) & ~t1[19] & pmD
+                           & (tdata2_r[mi] == m_result);
+                    hit_sa = t1[1] & trg_is_store & (t1[10:7] == 4'd0) & ~t1[19] & pmD
+                           & (tdata2_r[mi] == m_result);
+                    // Data match (select = 1): a 64-bit store only.
+                    hit_sd = t1[1] & trg_is_store & (t1[10:7] == 4'd0) & t1[19] & pmD
+                           & (m_be == 8'hFF) & (tdata2_r[mi] == m_sdata);
+                    any_h    = hit_e | hit_la | hit_sa | hit_sd;
+                    this_tv  = hit_e ? {m_pc, 1'b0} : m_result;
+                    this_dbg = (t1[15:12] == 4'd1);
+                    if (any_h & ~found) begin
+                        found = 1'b1;
+                        tvv   = this_tv;
+                        if (this_dbg) dbg_f = 1'b1; else bp_f = 1'b1;
+                    end
+                end
+            end
+
+            assign trig_bp   = m_valid & ~m_irq & bp_f;
+            assign trig_dbg  = (DEBUG != 0) & m_valid & ~m_irq & dbg_f;
+            assign trig_tval = tvv;
+        end else begin : g_no_trig
+            assign trig_tsel  = {TSELW{1'b0}};
+            assign trig_t1_rd = 64'd0;
+            assign trig_t2_rd = 64'd0;
+            assign trig_bp    = 1'b0;
+            assign trig_dbg   = 1'b0;
+            assign trig_tval  = 64'd0;
+        end
+    endgenerate
+
+    // Debug-mode state lives in the DEBUG generate (added with the DM);
+    // 0 and inert when DEBUG = 0.
+    generate
+        if (DEBUG == 0) begin : g_no_debug
+            assign dbg_mode = 1'b0;
+            assign dcsr_rd  = 64'd0;
+            assign dpc_r    = 63'd0;
         end
     endgenerate
 

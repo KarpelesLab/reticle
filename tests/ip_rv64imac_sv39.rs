@@ -1209,6 +1209,183 @@ fn accessfault_planted_faults_are_caught() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Triggers (Sdtrig), built with TRIGGERS = 2.
+// ---------------------------------------------------------------------------
+
+fn trig_image(tools: &Tools) -> Vec<u8> {
+    let dir = bench::root().join("tests/rv64imac_bench/sv39");
+    let scratch = bench::scratch("trig");
+    let image = bench::build(
+        tools,
+        "rv64imac",
+        &dir.join("trig.S"),
+        &[],
+        std::slice::from_ref(&dir),
+        &dir.join("link.ld"),
+        &scratch.join("trig.elf"),
+    )
+    .unwrap_or_else(|e| panic!("trig.S: {e}"));
+    let _ = fs::remove_dir_all(&scratch);
+    image.bytes
+}
+
+/// The TRIGGERS=2 builds trig.S runs on. A trigger fires before the access,
+/// so it works with the caches on as well.
+fn trig_builds() -> Vec<(&'static str, Vec<(&'static str, String)>)> {
+    vec![
+        ("full, TRIGGERS=2", vec![("TRIGGERS", "2".to_owned())]),
+        (
+            "one-entry TLBs, no prediction, iterative multiplier, TRIGGERS=2",
+            vec![
+                ("TRIGGERS", "2".to_owned()),
+                ("TLB_BITS", "0".to_owned()),
+                ("BRANCH_PRED", "0".to_owned()),
+                ("MUL_FAST", "0".to_owned()),
+            ],
+        ),
+        (
+            "I- and D-caches on, TRIGGERS=2",
+            vec![
+                ("TRIGGERS", "2".to_owned()),
+                ("ICACHE", "1".to_owned()),
+                ("DCACHE", "1".to_owned()),
+                ("DEV_BASE", format!("64'h{:016x}", bench::DEV_HALT)),
+            ],
+        ),
+    ]
+}
+
+#[test]
+fn trigger_program_passes() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let image = trig_image(&tools);
+    for (what, params) in trig_builds() {
+        let design = bench::design(&sources, &params);
+        let narrow = !params.iter().any(|(k, v)| *k == "DCACHE" && v == "1");
+        for stalls in [0, 3] {
+            match run_cfg(&design, &image, stalls, narrow) {
+                Ok(0) => {
+                    println!("trig.S on {what}, up to {stalls} wait states: every check holds");
+                }
+                Ok(n) => panic!("trig.S on {what}, up to {stalls} wait states: check {n} fails"),
+                Err(why) => panic!("trig.S on {what}, up to {stalls} wait states: {why}"),
+            }
+        }
+    }
+    println!("toolchain: {}", tools.version);
+}
+
+const TRIG_FAULTS: &[Fault] = &[
+    Fault {
+        name: "an execute trigger never fires",
+        file: "rv64imac.v",
+        find: "hit_e  = t1[2] & (t1[10:7] == 4'd0) & ~t1[19] & pmE",
+        replace: "hit_e  = 1'b0 & t1[2] & (t1[10:7] == 4'd0) & ~t1[19] & pmE",
+    },
+    Fault {
+        name: "a load-address trigger never fires",
+        file: "rv64imac.v",
+        find: "hit_la = t1[0] & trg_is_load  & (t1[10:7] == 4'd0) & ~t1[19] & pmD",
+        replace: "hit_la = 1'b0 & t1[0] & trg_is_load  & (t1[10:7] == 4'd0) & ~t1[19] & pmD",
+    },
+    Fault {
+        name: "a store-address trigger never fires",
+        file: "rv64imac.v",
+        find: "hit_sa = t1[1] & trg_is_store & (t1[10:7] == 4'd0) & ~t1[19] & pmD",
+        replace: "hit_sa = 1'b0 & t1[1] & trg_is_store & (t1[10:7] == 4'd0) & ~t1[19] & pmD",
+    },
+    Fault {
+        name: "a store-data trigger never fires",
+        file: "rv64imac.v",
+        find: "hit_sd = t1[1] & trg_is_store & (t1[10:7] == 4'd0) & t1[19] & pmD",
+        replace: "hit_sd = 1'b0 & t1[1] & trg_is_store & (t1[10:7] == 4'd0) & t1[19] & pmD",
+    },
+    Fault {
+        name: "a trigger fires regardless of address (match ignored)",
+        file: "rv64imac.v",
+        find: "& (tdata2_r[mi] == {m_pc, 1'b0});",
+        replace: "& 1'b1;",
+    },
+    Fault {
+        name: "action 1 (enter debug) is allowed without dmode",
+        file: "rv64imac.v",
+        find: "wire [3:0] act_in = (dmode_in & (csr_wdata[15:12] == 4'd1)) ? 4'd1 : 4'd0;",
+        replace: "wire [3:0] act_in = (csr_wdata[15:12] == 4'd1) ? 4'd1 : 4'd0;",
+    },
+];
+
+fn trig_caught_by(sources: &[(String, String)], image: &[u8]) -> Option<String> {
+    let design = bench::design(sources, &[("TRIGGERS", "2".to_owned())]);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&design, image, 2)));
+    match outcome {
+        Ok(Ok(0)) => None,
+        Ok(Ok(n)) => Some(format!("trig.S check {n}")),
+        Ok(Err(why)) => Some(format!("trig.S: {why}")),
+        Err(payload) => {
+            let why = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("a panic");
+            Some(format!(
+                "trig.S: the bench stops it: {}",
+                why.lines().next().unwrap_or(why)
+            ))
+        }
+    }
+}
+
+#[test]
+fn trigger_planted_faults_are_caught() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let image = trig_image(&tools);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut items: Vec<Option<&Fault>> = vec![None];
+    items.extend(TRIG_FAULTS.iter().map(Some));
+    let results = jobs::map(&items, |fault| {
+        let mut planted = sources.clone();
+        if let Some(fault) = fault {
+            let source = planted
+                .iter_mut()
+                .find(|(name, _)| name.ends_with(&format!("/{}", fault.file)))
+                .expect("the file");
+            let count = source.1.matches(fault.find).count();
+            if count != 1 {
+                return Err(format!(
+                    "{}: the text to replace occurs {count} times",
+                    fault.name
+                ));
+            }
+            source.1 = source.1.replace(fault.find, fault.replace);
+        }
+        Ok(trig_caught_by(&planted, &image))
+    });
+    std::panic::set_hook(hook);
+    let mut missed = Vec::new();
+    for (fault, result) in items.iter().zip(results) {
+        match (fault, result) {
+            (None, Ok(None)) => println!("control: the unmodified TRIGGERS=2 core passes"),
+            (None, Ok(Some(by))) => missed.push(format!("the unmodified core fails: {by}")),
+            (Some(f), Ok(Some(by))) => println!("{}: caught by {by}", f.name),
+            (Some(f), Ok(None)) => missed.push(format!("{}: no program noticed", f.name)),
+            (_, Err(why)) => missed.push(why),
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "trigger faults not caught:\n{}",
+        missed.join("\n")
+    );
+}
+
 #[test]
 fn planted_faults_are_caught() {
     let Some(sources) = bench::sources() else {

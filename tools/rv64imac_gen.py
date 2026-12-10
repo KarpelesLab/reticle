@@ -121,6 +121,12 @@ ZERO, RA, SP, GP, TP, S0, T6 = 0, 1, 2, 3, 4, 8, 31
 FREE = [1, 5, 6, 7] + list(range(9, 31))
 STRADDLE_RD = 30
 
+# Trigger (type-2 mcontrol) tdata1 fields, for `Gen.i_trig` (N24).
+TRIG_TYPE2 = 2 << 60
+TRIG_LOAD, TRIG_STORE, TRIG_EXEC = 1, 1 << 1, 1 << 2
+TRIG_U, TRIG_S, TRIG_M = 1 << 3, 1 << 4, 1 << 6
+TRIG_SELECT = 1 << 19
+
 # The committed corpus: name, kind, seed, configuration, A/D policy, items.
 CORPUS = [
     ("full_mix_1", "mix", 1, "mac", "svade", 110),
@@ -163,6 +169,10 @@ CORPUS = [
     # stimecmp vs time.
     ("full_sstc_1", "sstc", 27, "mac", "svade", 90),
     ("full_sstc_2", "sstc", 28, "mc", "svade", 90),
+    # Triggers (`Gen.i_trig`): built with TRIGGERS=2, a type-2 mcontrol
+    # breakpoint on an execute / load / store address or 64-bit store data.
+    ("full_trig_1", "trig", 29, "mac", "svade", 90),
+    ("full_trig_2", "trig", 30, "mc", "svade", 90),
     # Interrupted at random by the bench; see `Gen.prologue`.
     ("async_full", "async", 14, "mac", "svade", 160),
     ("async_min", "async", 15, "", "svade", 120),
@@ -170,7 +180,7 @@ CORPUS = [
 
 ITEMS = ("alu", "mem", "branch", "loop", "jump", "csr", "atomic", "illegal", "env", "irq",
          "wfi", "smc", "fence", "md", "far", "wide", "excursion", "mprv", "counter", "status",
-         "prio", "divov", "accessfault", "pmp", "sstc")
+         "prio", "divov", "accessfault", "pmp", "sstc", "trig")
 WEIGHTS = {
     "mix": dict(alu=26, mem=14, branch=8, loop=3, jump=6, csr=6, atomic=6, illegal=4, env=2,
                 irq=3, wfi=2, smc=2, fence=1, md=8, far=2, wide=10, excursion=4, mprv=2,
@@ -231,6 +241,13 @@ WEIGHTS = {
     # never taken — the directed `sstc.S` covers the S timer interrupt.
     "sstc": dict(alu=16, mem=10, branch=4, loop=2, jump=3, csr=4, atomic=4, illegal=2, env=2,
                  smc=1, fence=1, md=3, far=1, wide=4, counter=4, status=2, sstc=24),
+    # Triggers (N24): built with TRIGGERS=2. M mode; `Gen.i_trig` arms a
+    # type-2 mcontrol trigger (execute, load or store address, or 64-bit
+    # store data) and makes the matching access, which fires a breakpoint
+    # (cause 3) the handler steps over, then disarms it. The directed
+    # `trig.S` covers tselect/tinfo WARL and the action-1 gating.
+    "trig": dict(alu=16, mem=12, branch=4, loop=2, jump=3, csr=3, atomic=4, illegal=2, env=2,
+                 smc=1, fence=1, md=3, far=1, wide=4, counter=1, status=1, trig=28),
 }
 # Items an excursion's body may hold, in either mode.
 IN_EXCURSION = ("alu", "mem", "branch", "loop", "jump", "csr", "atomic", "illegal", "env",
@@ -513,7 +530,11 @@ class Gen:
         # kind has neither, so they are invisible.
         self.pmp_regions = 16 if kind == "pmp" else 0
         self.sstc = kind == "sstc"
-        self.cfg = model.Config(letters, ad=ad, pmp_regions=self.pmp_regions, sstc=self.sstc)
+        # The `trig` kind is built with two triggers (the RTL core's
+        # TRIGGERS=2); every other kind has none, so they are invisible.
+        self.triggers = 2 if kind == "trig" else 0
+        self.cfg = model.Config(letters, ad=ad, pmp_regions=self.pmp_regions, sstc=self.sstc,
+                                triggers=self.triggers)
         self.kind = kind
         self.weights = WEIGHTS[kind]
         self.asm = Asm()
@@ -784,7 +805,7 @@ class Gen:
         w.update(self.weights)
         if simple or self.depth > 1:
             for key in ("loop", "smc", "irq", "wfi", "jump", "far", "excursion", "mprv", "prio",
-                        "accessfault", "pmp", "sstc"):
+                        "accessfault", "pmp", "sstc", "trig"):
                 w[key] = 0
         if self.mode != "M":
             for key in ITEMS:
@@ -1524,6 +1545,59 @@ class Gen:
         if rng.random() < 0.4:
             a.csr("csrrs", self.rd(), 0x14D, 0)
 
+    def i_trig(self):
+        """A hardware trigger (N24): arm a type-2 mcontrol trigger and make
+        the matching access, which fires a breakpoint (cause 3) the handler
+        steps over, then disarm it. Covers an execute-address, load-address,
+        store-address and 64-bit store-data match, and a load whose address
+        does not match (no fire). M mode only, so no translation; LR/SC/AMO
+        are left out (the model only sees a store's trigger when the store
+        is actually made, which a failing SC is not). The directed `trig.S`
+        carries tselect/tinfo/action-1 and the stronger guard."""
+        a, rng = self.asm, self.rng
+        if self.mode != "M":
+            self.i_alu()
+            return
+        a.opi("addi", TP, 0, rng.randrange(self.triggers))
+        a.csrw(0x7A0, TP)                                 # tselect
+        # Execute and address triggers only: the trigger stays armed while
+        # the trap handler runs (it is disarmed on return), and the handler
+        # saves registers to the scratch area, never to the GP+off slots the
+        # address triggers watch nor the GP label the execute trigger
+        # watches, so it does not re-fire. A store-DATA trigger (select 1)
+        # would match the handler's own register saves by value and loop, so
+        # it is left to the directed `trig.S`.
+        choice = rng.choice(["exec", "load", "store", "none"])
+        cr = self.reg()
+        if choice == "exec":
+            lbl = a.new_label()
+            a.la(TP, lbl)
+            a.csrw(0x7A2, TP)                             # tdata2 = &lbl
+            a.li(cr, TRIG_TYPE2 | TRIG_EXEC | TRIG_M)
+            a.csrw(0x7A1, cr)
+            a.label(lbl)
+            a.opi("addi", 0, 0, 0)                        # nop: fires, skipped
+            a.csrw(0x7A1, 0)                              # disarm
+            return
+        off = rng.randrange(0, 0x100, 8)
+        a.opi("addi", TP, GP, off)
+        a.csrw(0x7A2, TP)                                 # tdata2 = the address
+        if choice == "load":
+            a.li(cr, TRIG_TYPE2 | TRIG_LOAD | TRIG_M)
+            a.csrw(0x7A1, cr)
+            a.load("ld", self.rd(), TP, 0)                # fires before the load
+        elif choice == "store":
+            a.li(cr, TRIG_TYPE2 | TRIG_STORE | TRIG_M)
+            a.csrw(0x7A1, cr)
+            a.store("sd", self.src(), TP, 0)             # fires before the store
+        else:  # none: a load of a different address does not fire
+            a.li(cr, TRIG_TYPE2 | TRIG_LOAD | TRIG_M)
+            a.csrw(0x7A1, cr)
+            off2 = (off + 8) & 0xF8
+            a.opi("addi", TP, GP, off2)
+            a.load("ld", self.rd(), TP, 0)               # no match: the load happens
+        a.csrw(0x7A1, 0)
+
     def raise_lines(self, lines, base, reg=T6):
         """Lines up (or down, with 0) through the device page at `base`,
         or Spike's CLINT and PLIC there."""
@@ -2093,7 +2167,8 @@ def program_text(kind, seed, letters, size, ad="hw"):
     # The `pmp` kind is built with 16 PMP entries, the `sstc` kind with
     # Sstc; every other kind has neither (the header's absence means off, so
     # other programs are unchanged).
-    extra = " pmp=16" if kind == "pmp" else " sstc=1" if kind == "sstc" else ""
+    extra = (" pmp=16" if kind == "pmp" else " sstc=1" if kind == "sstc"
+             else " triggers=2" if kind == "trig" else "")
     lines = ["// A program for rv64imac, made by tools/rv64imac_model.py; do not edit.",
              "// kind=%s seed=%d config=%s size=%d ad=%s asid_bits=16 ram=%x%s"
              % (kind, seed, letters or "-", size, ad, RAM, extra)]

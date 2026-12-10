@@ -28,6 +28,12 @@ module rv64imac_harness #(
     parameter PMP_REGIONS = 0,
     // Sstc, off by default; `--param EXT_SSTC=1` measures a build with it.
     parameter EXT_SSTC    = 0,
+    // Hardware triggers (Sdtrig), off by default; `--param TRIGGERS=2`
+    // measures a build with two triggers.
+    parameter TRIGGERS    = 0,
+    // The hart-side debug module, off by default; `--param DEBUG=1`
+    // measures a build with debug mode, dcsr/dpc and the DM instantiated.
+    parameter DEBUG       = 0,
     // The optional caches, off by default so the figures are the core's own;
     // `--param ICACHE=1 --param DCACHE=1` measures a cached build.
     parameter ICACHE      = 0,
@@ -64,6 +70,8 @@ module rv64imac_harness #(
         .TLB_BITS     (TLB_BITS),
         .PMP_REGIONS  (PMP_REGIONS),
         .EXT_SSTC     (EXT_SSTC),
+        .TRIGGERS     (TRIGGERS),
+        .DEBUG        (DEBUG),
         .ICACHE       (ICACHE),
         .DCACHE       (DCACHE),
         .RVFI         (0)
