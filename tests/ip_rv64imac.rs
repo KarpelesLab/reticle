@@ -129,8 +129,8 @@ fn core_trace(
 /// The builds a deterministic program is compared on, and the wait
 /// states for each: as built by default without and with wait states,
 /// then under what the model cannot see.
-fn variants(letters: &str, ad: &str) -> Vec<(Build, u64)> {
-    let default = build_for(letters, ad);
+fn variants(letters: &str, ad: &str, pmp: u32) -> Vec<(Build, u64)> {
+    let default = build_for(letters, ad, pmp);
     vec![
         (default.clone(), 0),
         (default.clone(), 3),
@@ -182,10 +182,12 @@ fn runnable(name: &str, program: &Program) -> bool {
     false
 }
 
-/// The build for a program: Svadu when its A/D policy asks for it.
-fn build_for(letters: &str, ad: &str) -> Build {
+/// The build for a program: Svadu when its A/D policy asks for it, and the
+/// PMP regions its header named.
+fn build_for(letters: &str, ad: &str, pmp: u32) -> Build {
     Build {
         svadu: ad == "svadu",
+        pmp,
         ..Build::new(letters)
     }
 }
@@ -205,7 +207,7 @@ fn the_corpus_retires_as_the_model_says() {
             // have no bus-error path), so the `af` programs — which raise
             // them — are not compared on the cache build.
             let af = p.kind == "af";
-            variants(&p.config, &p.ad)
+            variants(&p.config, &p.ad, p.pmp)
                 .into_iter()
                 .filter(move |(b, _)| !(af && b.icache))
                 .map(move |(b, s)| (i, b, s))
@@ -236,7 +238,7 @@ fn the_corpus_retires_as_the_model_says() {
     println!(
         "{} programs, {records} records, each compared under {} builds and wait states",
         programs.len(),
-        variants("", "svade").len()
+        variants("", "svade", 0).len()
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(programs.len() >= 10, "only {} programs ran", programs.len());
@@ -620,6 +622,19 @@ const FAULTS: &[Fault] = &[
         find: "x_ipf     ? (x_iaf ? 4'd1 : 4'd12)",
         replace: "x_ipf     ? 4'd12",
     },
+    // PMP (caught by the `pmp` programs, built with PMP_REGIONS=16).
+    Fault {
+        name: "PMP never denies an access",
+        file: CORE,
+        find: "pmp_ok = allow;",
+        replace: "pmp_ok = 1'b1;",
+    },
+    Fault {
+        name: "a locked PMP region is bypassed in M",
+        file: CORE,
+        find: "((prv == PRV_M) & ~cfg[7])",
+        replace: "(prv == PRV_M)",
+    },
     // Svadu (caught by the ad=svadu program, built with SVADU=1).
     Fault {
         name: "Svadu never updates A/D (always faults)",
@@ -656,11 +671,11 @@ fn corpus_catches(
         .collect();
     let builds: Vec<Build> = ordered
         .iter()
-        .map(|(_, p, _)| build_for(&p.config, &p.ad))
+        .map(|(_, p, _)| build_for(&p.config, &p.ad, p.pmp))
         .collect();
     let designs = Designs::new(sources, &builds);
     for (name, program, trace) in ordered {
-        let design = designs.get(&build_for(&program.config, &program.ad));
+        let design = designs.get(&build_for(&program.config, &program.ad, program.pmp));
         let interrupted = program.kind == "async";
         let expected: Vec<String> = if interrupted {
             outside_handler(trace.lines())

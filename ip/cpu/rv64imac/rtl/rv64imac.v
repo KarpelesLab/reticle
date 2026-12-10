@@ -84,8 +84,10 @@
 //   doubleword address, `rvfi_mem_paddr` the physical one.
 //
 // What it does not do
-//   No F or D, no PMP (zero regions; `pmpcfg*` and `pmpaddr*` do not
-//   exist), no Sstc, no debug module, no hypervisor. Access faults are
+//   No F or D, no Sstc, no debug module, no hypervisor. PMP is built when
+//   PMP_REGIONS > 0 (OFF/TOR/NA4/NAPOT, R/W/X, L, lowest match wins, M
+//   bypass unless locked, checked on fetch/load/store/AMO and PTE reads);
+//   PMP_REGIONS = 0 (the default) builds none, as before. Access faults are
 //   raised from the platform's `imem_err` / `dmem_err` bus-error inputs
 //   (causes 1, 5 and 7, and an access fault on an implicit PTE read);
 //   tie them low and the core is exactly as it was before. Svnapot (bit
@@ -124,6 +126,15 @@ module rv64imac #(
     // Svade walker, and menvcfg.ADUE reads 0 and is read-only. A fetch
     // walk may be speculative and never updates A/D either way.
     parameter        SVADU        = 0,
+    // The number of PMP entries. 0 (the default) builds no PMP at all —
+    // `pmpcfg*` / `pmpaddr*` are illegal and every access is allowed, exactly
+    // as before. 1..16 builds that many entries (`pmpcfg0` / `pmpcfg2` and
+    // `pmpaddr0..15`): matching OFF / TOR / NA4 / NAPOT, R/W/X and the L
+    // (lock) bit, the lowest-numbered match winning, M bypassing an unlocked
+    // match, and an access that matches nothing allowed in M and denied
+    // below M. Checked on every fetch, load, store/AMO and PTE read; a
+    // denial is the access fault of the kind (1/5/7).
+    parameter        PMP_REGIONS  = 0,
     // Optional caches, off by default. ICACHE / DCACHE = 0 keeps today's
     // direct bus — the netlist is then bit-identical to a core with no cache
     // logic at all — while 1 splices a write-through cache
@@ -282,6 +293,88 @@ module rv64imac #(
         end
     endfunction
 
+    // -----------------------------------------------------------------
+    // PMP (physical memory protection). PMP_REGIONS = 0 builds nothing:
+    // `pmp_ok` is the constant one, the arrays are unused and optimized
+    // away, and the netlist is exactly as before. Otherwise the config
+    // bytes and addresses are these arrays (each `pmpaddr` is bits 55:2 of
+    // a physical address), written by `g_pmpw` below with the L-bit locking
+    // rules, and `pmp_ok` is the per-access check.
+    localparam PMPN1 = (PMP_REGIONS > 0) ? PMP_REGIONS : 1;
+    reg  [7:0]  pmpcfg_r  [0:PMPN1-1];
+    reg  [53:0] pmpaddr_r [0:PMPN1-1];
+
+    // Whether PMP allows an access of kind `acc` (ACC_X/R/W) to physical
+    // byte address `addr` at privilege `prv`. The lowest-numbered matching
+    // region decides; M bypasses an unlocked match; no match is allowed in
+    // M and denied below M. Checked on the access's base address — a
+    // documented granularity (README): a PMP region must be at least as
+    // large as, and aligned to, the access, which page-granular PMP is.
+    function pmp_ok;
+        input [55:0] addr;
+        input [1:0]  acc;
+        input [1:0]  prv;
+        integer k;
+        reg [53:0] a4, ai, lower, mask;
+        reg [7:0]  cfg;
+        reg        found, match_k, perm, allow;
+        begin
+            if (PMP_REGIONS == 0) begin
+                pmp_ok = 1'b1;
+            end else begin
+                a4    = addr[55:2];
+                found = 1'b0;
+                allow = 1'b0;
+                for (k = 0; k < PMP_REGIONS; k = k + 1) begin
+                    if (!found) begin
+                        cfg = pmpcfg_r[k];
+                        ai  = pmpaddr_r[k];
+                        if (cfg[4:3] == 2'd0) begin
+                            match_k = 1'b0;                     // OFF
+                        end else if (cfg[4:3] == 2'd1) begin    // TOR
+                            lower = (k == 0) ? 54'd0 : pmpaddr_r[(k == 0) ? 0 : k-1];
+                            match_k = (a4 >= lower) & (a4 < ai);
+                        end else if (cfg[4:3] == 2'd2) begin    // NA4
+                            match_k = (a4 == ai);
+                        end else begin                          // NAPOT
+                            mask = ai ^ (ai + 54'd1);
+                            match_k = ((a4 & ~mask) == (ai & ~mask));
+                        end
+                        if (match_k) begin
+                            found = 1'b1;
+                            perm  = (acc == ACC_X) ? cfg[2]
+                                  : (acc == ACC_R) ? cfg[0]
+                                  :                  cfg[1];
+                            allow = ((prv == PRV_M) & ~cfg[7]) ? 1'b1 : perm;
+                        end
+                    end
+                end
+                if (!found) allow = (prv == PRV_M);
+                pmp_ok = allow;
+            end
+        end
+    endfunction
+
+    // The packed `pmpcfg0` / `pmpcfg2` word (eight region bytes, 0 for any
+    // region beyond PMP_REGIONS) and a `pmpaddr` value, for CSR reads.
+    function [63:0] pmp_cfg_word;
+        input integer base;
+        integer j;
+        begin
+            pmp_cfg_word = 64'd0;
+            for (j = 0; j < 8; j = j + 1)
+                if (base + j < PMP_REGIONS)
+                    pmp_cfg_word[j*8 +: 8] = pmpcfg_r[base + j];
+        end
+    endfunction
+    function [63:0] pmp_addr_word;
+        input [3:0] idx;
+        begin
+            pmp_addr_word = (idx < PMP_REGIONS)
+                          ? {10'd0, pmpaddr_r[(idx < PMP_REGIONS) ? idx : 4'd0]} : 64'd0;
+        end
+    endfunction
+
     // Every instruction address is held without its bit 0.
 
     // -----------------------------------------------------------------
@@ -366,10 +459,14 @@ module rv64imac #(
 
     wire [60:0] f_word = bus_busy ? bus_addr : f_pword;
     wire        f_want = ~bus_busy & (q_cnt <= 4'd4) & ~f_stop;
+    // PMP on the fetch's physical doubleword: deny execute is an instruction
+    // access fault, raised in place of the bus request (nothing is fetched).
+    wire        f_pmp_x = pmp_ok({f_pword[52:0], 3'b000}, ACC_X, priv);
+    wire        f_pmp_fault = f_want & f_iok & ~f_pmp_x;
     // The core's own instruction port. When ICACHE = 0 it is the module's
     // `imem_*` directly; when 1 the I-cache sits between the two (below).
     assign ci_addr = {f_word, 3'b000};
-    assign ci_req  = bus_busy | (f_want & f_iok);
+    assign ci_req  = bus_busy | (f_want & f_iok & f_pmp_x);
 
     wire        f_done = ci_req & ci_ready;
     // The response was a bus error: an instruction access fault on this
@@ -383,7 +480,7 @@ module rv64imac #(
     // fetch walk (`wk_ifault`), or an instruction access fault — from a walk
     // PTE-read bus error (`wk_iafault`) or a direct fetch bus error (`f_aerr`).
     wire        f_fpf  = wk_ifault;
-    wire        f_faf  = wk_iafault | f_aerr;
+    wire        f_faf  = wk_iafault | f_aerr | f_pmp_fault;
     wire        f_fault = f_fpf | f_faf;
     wire        f_push = f_take | f_fault;
     wire [63:0] f_in   = f_fault ? 64'd0 : f_data;
@@ -1123,6 +1220,19 @@ module rv64imac #(
             12'hF11, 12'hF12, 12'hF13, 12'hF14, 12'hF15: csr_rdata = 64'd0;
             default: csr_known = csr_is_hpm;
         endcase
+        // PMP CSRs exist only when built; pmpcfg0 / pmpcfg2 and pmpaddr0..15.
+        if (PMP_REGIONS > 0) begin
+            if (m_csra == 12'h3A0) begin
+                csr_rdata = pmp_cfg_word(0);
+                csr_known = 1'b1;
+            end else if (m_csra == 12'h3A2) begin
+                csr_rdata = pmp_cfg_word(8);
+                csr_known = 1'b1;
+            end else if ((m_csra >= 12'h3B0) && (m_csra <= 12'h3BF)) begin
+                csr_rdata = pmp_addr_word(m_csra[3:0]);
+                csr_known = 1'b1;
+            end
+        end
     end
 
     // Bits 9:8 of the address are the lowest privilege that may touch it,
@@ -1184,7 +1294,10 @@ module rv64imac #(
                | (m_sret & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tsr)))
                | (m_wfi & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tw)))
                | ((m_sfence | m_svfence) & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tvm)));
-    wire m_exc_any = m_valid & ~m_irq & (m_exc | m_ill | m_ecall | m_ebreak | m_pf | m_af);
+    // An access fault from a bus error (`m_af`, registered) or an immediate
+    // PMP denial (`m_pmp_bad`, combinational, no bus request made).
+    wire m_acc_fault = m_af | m_pmp_bad;
+    wire m_exc_any = m_valid & ~m_irq & (m_exc | m_ill | m_ecall | m_ebreak | m_pf | m_acc_fault);
 
     // A store, SC or AMO is a store for translation and faults.
     wire m_is_st = m_store | (m_amo & ~m_lr);
@@ -1198,9 +1311,9 @@ module rv64imac #(
         end else if (m_ill) begin
             exc_code = 4'd2;
             exc_tval = {32'd0, m_ir};
-        end else if (m_af) begin
-            // A load (5) or store/AMO (7) access fault, from the access
-            // itself or from its page-table walk. Mutually exclusive with a
+        end else if (m_acc_fault) begin
+            // A load (5) or store/AMO (7) access fault: a bus error on the
+            // access or its walk, or a PMP denial. Mutually exclusive with a
             // page fault: translation faults before any physical access.
             exc_code = m_is_st ? 4'd7 : 4'd5;
             exc_tval = m_result;
@@ -1248,6 +1361,12 @@ module rv64imac #(
     wire        m_xok   = ~m_tr | (m_canon & dt_hit
                         & pte_ok(dt_perm, m_acc, eff_prv, mstatus_sum, mstatus_mxr));
     wire [63:0] m_pa    = m_tr ? {8'd0, dt_ppn, m_result[11:0]} : m_result;
+    // PMP on the (translated) data access: a denial is a load (5) or
+    // store/AMO (7) access fault, raised before any bus request. Checked
+    // only once translation has a physical address (m_xok); a page fault
+    // comes first (it leaves m_xok low and the access never reaches here).
+    wire        m_pmp     = pmp_ok(m_pa[55:0], m_acc, eff_prv);
+    wire        m_pmp_bad = m_valid & ~m_exc & m_mem & m_xok & ~m_pmp;
 
     // ---- data memory ----------------------------------------------------
     // SC compares its physical address with the reservation, and spends
@@ -1371,9 +1490,13 @@ module rv64imac #(
     // level 0, a misaligned superpage, or a leaf whose permissions (or A/D,
     // without Svadu) forbid the access.
     wire        wk_fault  = (wk_start & ~st_canon) | wk_rfault;
+    // PMP on the implicit PTE read (R) or A/D writeback (W): a denial ends
+    // the walk in an access fault, before that transfer is issued.
+    wire        wk_pmp     = pmp_ok({wk_a[52:0], 3'b000}, wk_wb ? ACC_W : ACC_R, wk_prv);
+    wire        wk_pmp_bad = wk_busy & ~wk_pmp;
     // ... or in an access fault, when an implicit PTE read or A/D write
-    // bus-errored.
-    wire        wk_afault = wk_rerr | wk_werr;
+    // bus-errored, or PMP denies it.
+    wire        wk_afault = wk_rerr | wk_werr | wk_pmp_bad;
     wire        wk_src   = wk_busy ? wk_src_i : wk_start_i;
     assign wk_ifault = wk_fault  & wk_src & ~(wk_busy & wk_stale) & ~redirect;
     assign wk_iafault = wk_afault & wk_src & ~(wk_busy & wk_stale) & ~redirect;
@@ -1414,7 +1537,12 @@ module rv64imac #(
             wk_fnapot <= 1'b0;
         end else if (wk_busy) begin
             if (redirect & wk_src_i) wk_stale <= 1'b1;
-            if (wk_wb) begin
+            if (wk_pmp_bad) begin
+                // PMP denied the PTE read or A/D write; the walk ends now,
+                // with no transfer, and the access fault travels out.
+                wk_busy <= 1'b0;
+                wk_wb   <= 1'b0;
+            end else if (wk_wb) begin
                 // The A/D write is in flight; the walk ends when it lands.
                 if (cd_ready) begin
                     wk_busy <= 1'b0;
@@ -1502,7 +1630,7 @@ module rv64imac #(
     // The core's own data port. When DCACHE = 0 it is the module's `dmem_*`
     // directly; when 1 the D-cache sits between the two (below).
     assign cd_addr  = wk_busy ? {8'd0, wk_a, 3'b000} : {m_pa[63:3], 3'b000};
-    assign cd_req   = wk_busy | m_req;
+    assign cd_req   = (wk_busy & ~wk_pmp_bad) | m_req;
     // The walker writes the updated PTE back during its Svadu A/D phase.
     assign cd_we    = wk_wb | (m_req & m_write);
     // The access's own byte lanes on reads as well as writes: a device
@@ -1903,6 +2031,41 @@ module rv64imac #(
             end
         end
     end
+
+    // -----------------------------------------------------------------
+    // PMP registers. Each region is one flip-flop set, written from a
+    // pmpcfg / pmpaddr CSR write unless locked: a locked region (L=1)
+    // ignores writes to its cfg and its addr, and the entry below a locked
+    // TOR region ignores addr writes too (the TOR bound is shared). cfg's
+    // reserved bits 6:5 are held zero. With PMP_REGIONS = 0 this generate is
+    // empty and the arrays are optimized away, so the core is unchanged.
+    // -----------------------------------------------------------------
+    generate
+        genvar gpr;
+        for (gpr = 0; gpr < PMP_REGIONS; gpr = gpr + 1) begin : g_pmpw
+            // The successor's index, clamped so the last region never reads
+            // past the array (its `has_succ` is then 0 regardless).
+            localparam NEXT = (gpr + 1 < PMP_REGIONS) ? gpr + 1 : gpr;
+            wire has_succ = (gpr + 1 < PMP_REGIONS);
+            wire sel_cfg  = csr_we & ((gpr < 8) ? (m_csra == 12'h3A0)
+                                                : (m_csra == 12'h3A2));
+            wire sel_addr = csr_we & (m_csra == (12'h3B0 + gpr));
+            wire locked   = pmpcfg_r[gpr][7];
+            wire succ_tor = has_succ & pmpcfg_r[NEXT][7]
+                          & (pmpcfg_r[NEXT][4:3] == 2'd1);
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    pmpcfg_r[gpr]  <= 8'd0;
+                    pmpaddr_r[gpr] <= 54'd0;
+                end else begin
+                    if (sel_cfg & ~locked)
+                        pmpcfg_r[gpr] <= csr_wdata[(gpr % 8) * 8 +: 8] & 8'h9F;
+                    if (sel_addr & ~locked & ~succ_tor)
+                        pmpaddr_r[gpr] <= csr_wdata[53:0];
+                end
+            end
+        end
+    endgenerate
 
     // -----------------------------------------------------------------
     // RVFI.

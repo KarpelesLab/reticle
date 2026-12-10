@@ -214,8 +214,22 @@ New with RV64, S mode and Sv39:
       physical access that then faults, which the manual's priority table
       puts after the page fault that denies translation. A fetch access
       fault travels with the parcel and is taken only if the instruction is
-      reached; a data one is taken in M. There is no PMP (C4); the RTL
-      core raises these from its `imem_err` / `dmem_err` bus-error inputs.
+      reached; a data one is taken in M. The RTL core raises these from its
+      `imem_err` / `dmem_err` bus-error inputs.
+  N22. PMP (`pmp_regions`, matching the RTL core's PMP_REGIONS; 0 is none,
+      every access allowed, and `pmpcfg*` / `pmpaddr*` do not exist). Up to
+      16 entries: `pmpcfg0` / `pmpcfg2` pack eight config bytes each,
+      `pmpaddr0..15` hold bits 55:2 of a physical address. A byte's A field
+      is OFF / TOR / NA4 / NAPOT, with R/W/X and the L (lock) bit. Every
+      access — fetch, load, store/AMO and the walker's implicit PTE reads —
+      is checked against the lowest-numbered matching entry on its physical
+      base address: M bypasses an unlocked match, a locked match applies in
+      M too, and an access matching nothing is allowed in M and denied below
+      M. A denial is the access fault of the kind (1/5/7); a PTE read PMP
+      denies is an access fault, not a page fault. A locked entry ignores
+      writes to its cfg and addr, and the entry below a locked TOR entry
+      ignores addr writes (WARL). Checked on the base address only — a
+      documented granularity, exact for page-granular PMP.
 
 THE TRACE
 =========
@@ -364,8 +378,12 @@ def bits(word, hi, lo):
 class Config:
     """Which optional unprivileged parts the hart has, and its choices."""
 
-    def __init__(self, letters="mac", ad="hw", asid_bits=0, lr_exact=False, svadu=False):
+    def __init__(self, letters="mac", ad="hw", asid_bits=0, lr_exact=False, svadu=False,
+                 pmp_regions=0):
         self.letters = letters
+        # The number of PMP entries (N22), matching the RTL core's
+        # PMP_REGIONS: 0 (none, as today, every access allowed) or up to 16.
+        self.pmp_regions = pmp_regions
         # N13's reservation set: the LR's doubleword, or (lr_exact, as
         # Spike has it) only an SC to the LR's own address succeeds.
         self.lr_exact = lr_exact
@@ -763,6 +781,10 @@ class Hart:
         # Svadu's ADUE (61) only when built.
         self.menvcfg_mask = 1 | (1 << 62) | ((1 << 61) if config.svadu else 0)
         self.senvcfg = 0
+        # PMP (N22): pmpcfg bytes and pmpaddr (54-bit addr[55:2]) per region.
+        self.pmp_n = config.pmp_regions
+        self.pmpcfg = [0] * self.pmp_n
+        self.pmpaddr = [0] * self.pmp_n
         self.mscratch = 0
         self.sscratch = 0
         self.mepc = 0
@@ -809,6 +831,73 @@ class Hart:
             return False
         return self.prv == PRV_S or bool(self.scounteren & bit)
 
+    def pmp_read(self, addr):
+        """A PMP CSR's value, or None if PMP is off (then it does not exist).
+        pmpcfg0 / pmpcfg2 pack eight region bytes each; pmpaddr0..15 are one
+        region each. Odd pmpcfg (RV64) and anything above the built regions
+        read 0 but still exist once PMP is built."""
+        if self.pmp_n == 0:
+            return None
+        if addr in (0x3A0, 0x3A2):
+            base = 0 if addr == 0x3A0 else 8
+            value = 0
+            for j in range(8):
+                r = base + j
+                if r < self.pmp_n:
+                    value |= self.pmpcfg[r] << (8 * j)
+            return value
+        if 0x3B0 <= addr <= 0x3BF:
+            r = addr - 0x3B0
+            return self.pmpaddr[r] if r < self.pmp_n else 0
+        return None
+
+    def pmp_write(self, addr, value):
+        """Writes a PMP CSR. A locked region (L=1) ignores writes to its
+        pmpcfg and pmpaddr; a region whose successor is a locked TOR entry
+        also ignores pmpaddr writes. Reserved cfg bits 6:5 are 0 (WARL)."""
+        if addr in (0x3A0, 0x3A2):
+            base = 0 if addr == 0x3A0 else 8
+            for j in range(8):
+                r = base + j
+                if r < self.pmp_n and not self.pmpcfg[r] & 0x80:
+                    self.pmpcfg[r] = (value >> (8 * j)) & 0x9F
+        elif 0x3B0 <= addr <= 0x3BF:
+            r = addr - 0x3B0
+            if r < self.pmp_n and not self.pmpcfg[r] & 0x80 and not (
+                    r + 1 < self.pmp_n and self.pmpcfg[r + 1] & 0x80
+                    and (self.pmpcfg[r + 1] >> 3) & 3 == 1):
+                self.pmpaddr[r] = value & ((1 << 54) - 1)
+
+    def pmp_ok(self, pa, acc, prv):
+        """Whether PMP allows an access of kind `acc` ('x'/'r'/'w') to the
+        physical byte address `pa` at privilege `prv` (N22). The
+        lowest-numbered matching region decides; M bypasses an unlocked
+        match; no match is allowed in M, denied below M (allowed outright
+        when no region is built). Checked on the access's base address, a
+        documented granularity (tools/rv64imac_model.md)."""
+        if self.pmp_n == 0:
+            return True
+        a4 = (pa >> 2) & ((1 << 54) - 1)
+        for k in range(self.pmp_n):
+            cfg = self.pmpcfg[k]
+            mode = (cfg >> 3) & 3
+            if mode == 0:
+                continue
+            ai = self.pmpaddr[k]
+            if mode == 1:                                        # TOR
+                lower = self.pmpaddr[k - 1] if k > 0 else 0
+                match = lower <= a4 < ai
+            elif mode == 2:                                      # NA4
+                match = a4 == ai
+            else:                                                # NAPOT
+                mask = ai ^ (ai + 1)
+                match = a4 & ~mask == ai & ~mask
+            if match:
+                if prv == PRV_M and not cfg & 0x80:
+                    return True
+                return bool(cfg & (1 << {"r": 0, "w": 1, "x": 2}[acc]))
+        return prv == PRV_M
+
     def csr_read(self, addr):
         """The value of a CSR, or None if this hart has no such register."""
         c = CSR
@@ -836,6 +925,9 @@ class Hart:
         for base in (0xB00, 0x320, 0xC00):
             if base + 3 <= addr <= base + 31:
                 return 0
+        pmp = self.pmp_read(addr)
+        if pmp is not None:
+            return pmp
         return None
 
     def csr_rmw_base(self, addr, value):
@@ -917,6 +1009,8 @@ class Hart:
             self.mcycle = value
         elif addr == c["minstret"]:
             self.minstret = value
+        elif 0x3A0 <= addr <= 0x3BF:
+            self.pmp_write(addr, value)                  # N22
         # Everything else that exists and is writable by its address
         # (misa, mcountinhibit, the hpm registers) holds nothing a write
         # can change.
@@ -1018,8 +1112,11 @@ class Hart:
         i = 2
         while True:
             pte_addr = a + vpn[i] * 8                       # step 2
-            # A bus error on an implicit PTE read is an access fault of the
-            # original access kind, not a page fault (N21).
+            # A PMP denial or a bus error on an implicit PTE read is an
+            # access fault of the original access kind, not a page fault
+            # (N21/N22).
+            if not self.pmp_ok(pte_addr, "r", prv):
+                raise Trap(ACCESS_FAULT[kind], va)
             try:
                 pte = self.plat.read(pte_addr, 8)
             except BusError:
@@ -1078,6 +1175,8 @@ class Hart:
                 raise fault
             if update:
                 new = pte | PTE_A | (PTE_D if kind == STORE else 0)
+                if not self.pmp_ok(pte_addr, "w", prv):
+                    raise Trap(ACCESS_FAULT[kind], va)
                 try:
                     self.plat.write(pte_addr, 8, new)
                 except BusError:
@@ -1092,7 +1191,10 @@ class Hart:
         addr &= M64
         if addr % size:
             raise Trap(misalign_cause, addr)
-        pa = self.translate(addr, LOAD, self.data_privilege())
+        prv = self.data_privilege()
+        pa = self.translate(addr, LOAD, prv)
+        if not self.pmp_ok(pa, "r", prv):
+            raise Trap(EXC_LACCESS, addr)
         try:
             value = self.plat.read(pa, size)
         except BusError:
@@ -1106,8 +1208,11 @@ class Hart:
         addr &= M64
         if addr % size:
             raise Trap(EXC_SMISALIGN, addr)
+        prv = self.data_privilege()
         if pa is None:
-            pa = self.translate(addr, STORE, self.data_privilege())
+            pa = self.translate(addr, STORE, prv)
+        if not self.pmp_ok(pa, "w", prv):
+            raise Trap(EXC_SACCESS, addr)
         value &= (1 << (8 * size)) - 1
         try:
             self.plat.write(pa, size, value)
@@ -1121,12 +1226,18 @@ class Hart:
         implements (C1). Looks without side effects: a fetch that would
         fault, or set an A bit, is not made, nor counted as a walk."""
         walks = self.walks
+
+        def peek(addr):
+            pa = self.translate(addr & M64, FETCH, self.prv, update=False)
+            if not self.pmp_ok(pa, "x", self.prv):
+                raise Trap(EXC_IACCESS, addr)
+            return self.plat.read(pa, 2)
+
         try:
-            low = self.plat.read(self.translate(self.pc, FETCH, self.prv, update=False), 2)
+            low = peek(self.pc)
             if low & 3 != 3:
                 return False
-            high = self.plat.read(
-                self.translate((self.pc + 2) & M64, FETCH, self.prv, update=False), 2)
+            high = peek(self.pc + 2)
         except (Trap, BusError):
             return False
         finally:
@@ -1141,6 +1252,8 @@ class Hart:
 
     def fetch16(self, addr):
         pa = self.translate(addr, FETCH, self.prv)
+        if not self.pmp_ok(pa, "x", self.prv):
+            raise Trap(EXC_IACCESS, addr)
         try:
             return self.plat.read(pa, 2)
         except BusError:
@@ -1353,8 +1466,10 @@ class Hart:
             # An AMO is checked as a store, so it never raises a load
             # page fault; one translation serves the read and the write.
             pa = self.translate(a, STORE, self.data_privilege())
-            # A bus error on either half of the AMO is a store/AMO access
-            # fault (cause 7, N21).
+            # An AMO needs store/W permission; a PMP denial or a bus error on
+            # either half is a store/AMO access fault (cause 7, N21/N22).
+            if not self.pmp_ok(pa, "w", self.data_privilege()):
+                raise Trap(EXC_SACCESS, a)
             try:
                 old = self.plat.read(pa, size)
             except BusError:
@@ -1876,7 +1991,8 @@ def hart_for(words, header, letters=None, ad=None):
     if letters is None:
         letters = header.get("config", "mac")
     cfg = Config(letters, ad=ad or header.get("ad", "hw"),
-                 asid_bits=int(header.get("asid_bits", "0")))
+                 asid_bits=int(header.get("asid_bits", "0")),
+                 pmp_regions=int(header.get("pmp", "0")))
     size = int(header.get("ram", "0"), 16) or 1 << 20
     return Hart(cfg, load(words, size))
 

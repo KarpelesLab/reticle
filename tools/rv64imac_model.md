@@ -559,9 +559,28 @@ page-fault-beats-access-fault priority. This reading — that a bus-errored
 PTE read is an access fault, and `xtval` is the virtual address — is worth a
 second opinion; it was written the same way in the model and the core.
 
+## PMP (N22)
+
+PMP is built when `pmp_regions > 0` (the `pmp` corpus kind, and the RTL
+core's PMP_REGIONS, use 16); 0 is none and every access is allowed, so the
+rest of the corpus and the model's other checks are unchanged. Up to 16
+entries — `pmpcfg0` / `pmpcfg2` and `pmpaddr0..15` — match OFF / TOR / NA4 /
+NAPOT with R/W/X and the L bit; the lowest-numbered match decides, M
+bypasses an unlocked match, a locked match applies in M, and an unmatched
+access is allowed in M and denied below M. A denial, and a PMP-denied PTE
+read, is the access fault of the kind (1/5/7). The `pmp` generator kind
+locks three NAPOT regions and faults on them in M; the RTL core agrees
+record for record (`ip_rv64imac.rs`, two planted faults caught), and the
+directed `pmp.S` carries the stronger guard — all four match modes, below-M
+deny, fetch-execute deny, PTE-read deny and `pmpaddr` locking, which the
+generator does not reach. Checked on the access's base address only; this
+granularity, and the reading that a PMP-denied PTE read is an access fault,
+were written the same way in the model and the core and are worth a second
+opinion.
+
 ## What is not done
 
-- No PMP, no debug module, no F or D, no Sv48.
+- No debug module, no F or D, no Sv48.
 - No comparison with Sail. Spike's is done (above), on Spike variants
   of the corpus, not the corpus programs themselves.
 - The corpus covers the A/D policies unevenly: one `hw` program, the

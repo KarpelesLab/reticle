@@ -676,6 +676,196 @@ fn asid_planted_faults_are_caught() {
 }
 
 // ---------------------------------------------------------------------------
+// PMP (PMP_REGIONS=16): the four match modes, R/W/X and L, lowest-match
+// wins, M bypass of an unlocked match, below-M deny, fetch-execute deny,
+// walker PTE-read deny, and pmpaddr/pmpcfg locking. PMP is a pipeline
+// pre-check (it blocks the request before the bus), so it is enforced with
+// the caches on too.
+// ---------------------------------------------------------------------------
+
+fn pmp_image(tools: &Tools) -> Vec<u8> {
+    let dir = bench::root().join("tests/rv64imac_bench/sv39");
+    let scratch = bench::scratch("pmp");
+    let image = bench::build(
+        tools,
+        "rv64imac",
+        &dir.join("pmp.S"),
+        &[],
+        std::slice::from_ref(&dir),
+        &dir.join("link.ld"),
+        &scratch.join("pmp.elf"),
+    )
+    .unwrap_or_else(|e| panic!("pmp.S: {e}"));
+    let _ = fs::remove_dir_all(&scratch);
+    image.bytes
+}
+
+/// The PMP_REGIONS=16 builds pmp.S runs on. PMP is enforced with the caches
+/// on too (it blocks the request before the bus).
+fn pmp_builds() -> Vec<(&'static str, Vec<(&'static str, String)>)> {
+    vec![
+        (
+            "full, PMP_REGIONS=16",
+            vec![("PMP_REGIONS", "16".to_owned())],
+        ),
+        (
+            "one-entry TLBs, no prediction, iterative multiplier, PMP_REGIONS=16",
+            vec![
+                ("PMP_REGIONS", "16".to_owned()),
+                ("TLB_BITS", "0".to_owned()),
+                ("BRANCH_PRED", "0".to_owned()),
+                ("MUL_FAST", "0".to_owned()),
+            ],
+        ),
+        (
+            "I- and D-caches on, PMP_REGIONS=16",
+            vec![
+                ("PMP_REGIONS", "16".to_owned()),
+                ("ICACHE", "1".to_owned()),
+                ("DCACHE", "1".to_owned()),
+                ("DEV_BASE", format!("64'h{:016x}", bench::DEV_HALT)),
+            ],
+        ),
+    ]
+}
+
+#[test]
+fn pmp_program_passes() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let image = pmp_image(&tools);
+    for (what, params) in pmp_builds() {
+        let design = bench::design(&sources, &params);
+        // A D-cache turns a narrow RAM read into a whole-line fill, so the
+        // memory port never sees a narrow read.
+        let narrow = !params.iter().any(|(k, v)| *k == "DCACHE" && v == "1");
+        for stalls in [0, 3] {
+            match run_cfg(&design, &image, stalls, narrow) {
+                Ok(0) => println!("pmp.S on {what}, up to {stalls} wait states: every check holds"),
+                Ok(n) => panic!("pmp.S on {what}, up to {stalls} wait states: check {n} fails"),
+                Err(why) => panic!("pmp.S on {what}, up to {stalls} wait states: {why}"),
+            }
+        }
+    }
+    println!("toolchain: {}", tools.version);
+}
+
+const PMP_FAULTS: &[Fault] = &[
+    Fault {
+        name: "PMP never denies (always allows)",
+        file: "rv64imac.v",
+        find: "pmp_ok = allow;",
+        replace: "pmp_ok = 1'b1;",
+    },
+    Fault {
+        name: "M does not bypass an unlocked match",
+        file: "rv64imac.v",
+        find: "allow = ((prv == PRV_M) & ~cfg[7]) ? 1'b1 : perm;",
+        replace: "allow = perm;",
+    },
+    Fault {
+        name: "a locked region is bypassed in M (L ignored)",
+        file: "rv64imac.v",
+        find: "((prv == PRV_M) & ~cfg[7])",
+        replace: "(prv == PRV_M)",
+    },
+    Fault {
+        name: "the highest-numbered match wins, not the lowest",
+        file: "rv64imac.v",
+        find: "                    if (!found) begin",
+        replace: "                    if (1'b1) begin",
+    },
+    Fault {
+        name: "an unmatched access is denied in M",
+        file: "rv64imac.v",
+        find: "if (!found) allow = (prv == PRV_M);",
+        replace: "if (!found) allow = 1'b0;",
+    },
+    Fault {
+        name: "a PTE read is not PMP-checked",
+        file: "rv64imac.v",
+        find: "wire        wk_pmp_bad = wk_busy & ~wk_pmp;",
+        replace: "wire        wk_pmp_bad = 1'b0;",
+    },
+    Fault {
+        name: "a fetch is not PMP-checked for execute",
+        file: "rv64imac.v",
+        find: "wire        f_pmp_fault = f_want & f_iok & ~f_pmp_x;",
+        replace: "wire        f_pmp_fault = 1'b0;",
+    },
+];
+
+fn pmp_caught_by(sources: &[(String, String)], image: &[u8]) -> Option<String> {
+    let design = bench::design(sources, &[("PMP_REGIONS", "16".to_owned())]);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&design, image, 2)));
+    match outcome {
+        Ok(Ok(0)) => None,
+        Ok(Ok(n)) => Some(format!("pmp.S check {n}")),
+        Ok(Err(why)) => Some(format!("pmp.S: {why}")),
+        Err(payload) => {
+            let why = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("a panic");
+            Some(format!(
+                "pmp.S: the bench stops it: {}",
+                why.lines().next().unwrap_or(why)
+            ))
+        }
+    }
+}
+
+#[test]
+fn pmp_planted_faults_are_caught() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let image = pmp_image(&tools);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut items: Vec<Option<&Fault>> = vec![None];
+    items.extend(PMP_FAULTS.iter().map(Some));
+    let results = jobs::map(&items, |fault| {
+        let mut planted = sources.clone();
+        if let Some(fault) = fault {
+            let source = planted
+                .iter_mut()
+                .find(|(name, _)| name.ends_with(&format!("/{}", fault.file)))
+                .expect("the file");
+            let count = source.1.matches(fault.find).count();
+            if count != 1 {
+                return Err(format!(
+                    "{}: the text to replace occurs {count} times",
+                    fault.name
+                ));
+            }
+            source.1 = source.1.replace(fault.find, fault.replace);
+        }
+        Ok(pmp_caught_by(&planted, &image))
+    });
+    std::panic::set_hook(hook);
+    let mut missed = Vec::new();
+    for (fault, result) in items.iter().zip(results) {
+        match (fault, result) {
+            (None, Ok(None)) => println!("control: the unmodified PMP_REGIONS=16 core passes"),
+            (None, Ok(Some(by))) => missed.push(format!("the unmodified core fails: {by}")),
+            (Some(f), Ok(Some(by))) => println!("{}: caught by {by}", f.name),
+            (Some(f), Ok(None)) => missed.push(format!("{}: no program noticed", f.name)),
+            (_, Err(why)) => missed.push(why),
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "pmp faults not caught:\n{}",
+        missed.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Access faults: a bus error on a fetch, a load/store/AMO, LR/SC and the
 // walker's PTE reads. The program arms the bench's FAULT register and expects
 // causes 1/5/7; it runs on the uncached builds only, because the optional

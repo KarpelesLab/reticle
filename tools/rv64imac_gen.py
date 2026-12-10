@@ -155,6 +155,10 @@ CORPUS = [
     # against the model record-for-record on the uncached builds only.
     ("full_af_1", "af", 23, "mac", "svade", 90),
     ("full_af_2", "af", 24, "mc", "svade", 90),
+    # PMP (`Gen.i_pmp`, `pmp_setup`): built with PMP_REGIONS=16, locked
+    # regions checked in M.
+    ("full_pmp_1", "pmp", 25, "mac", "svade", 90),
+    ("full_pmp_2", "pmp", 26, "mc", "svade", 90),
     # Interrupted at random by the bench; see `Gen.prologue`.
     ("async_full", "async", 14, "mac", "svade", 160),
     ("async_min", "async", 15, "", "svade", 120),
@@ -162,7 +166,7 @@ CORPUS = [
 
 ITEMS = ("alu", "mem", "branch", "loop", "jump", "csr", "atomic", "illegal", "env", "irq",
          "wfi", "smc", "fence", "md", "far", "wide", "excursion", "mprv", "counter", "status",
-         "prio", "divov", "accessfault")
+         "prio", "divov", "accessfault", "pmp")
 WEIGHTS = {
     "mix": dict(alu=26, mem=14, branch=8, loop=3, jump=6, csr=6, atomic=6, illegal=4, env=2,
                 irq=3, wfi=2, smc=2, fence=1, md=8, far=2, wide=10, excursion=4, mprv=2,
@@ -209,6 +213,14 @@ WEIGHTS = {
     "af": dict(alu=14, mem=12, branch=4, loop=2, jump=3, csr=2, atomic=6, illegal=1, env=1,
                irq=2, wfi=1, smc=1, fence=1, md=3, far=1, wide=4, excursion=3, mprv=2,
                counter=1, status=1, accessfault=36),
+    # PMP (N22): locked regions checked in M mode. Built with PMP_REGIONS=16;
+    # the prologue locks three NAPOT regions (a read/execute page, a
+    # no-permission page, and a read/write/execute cover for the rest) and
+    # `Gen.i_pmp` accesses the first two expecting the configured faults.
+    # M mode only — the directed `pmp.S` covers S/U below-M-deny, TOR, NA4
+    # and PTE-read denial, which the generator does not reach.
+    "pmp": dict(alu=16, mem=12, branch=4, loop=2, jump=3, csr=3, atomic=6, illegal=2, env=2,
+                irq=2, wfi=1, smc=1, fence=1, md=3, far=1, wide=4, counter=1, status=1, pmp=28),
 }
 # Items an excursion's body may hold, in either mode.
 IN_EXCURSION = ("alu", "mem", "branch", "loop", "jump", "csr", "atomic", "illegal", "env",
@@ -486,7 +498,10 @@ class Gen:
         self.spike = platform == "spike"
         self.devbase = SPIKE_CLINT if self.spike else DEV
         self.rng = random.Random("rv64/%s/%d/%s/%s" % (kind, seed, letters, ad))
-        self.cfg = model.Config(letters, ad=ad)
+        # The `pmp` kind is built with sixteen PMP entries (the RTL core's
+        # PMP_REGIONS=16); every other kind has none, so PMP is invisible.
+        self.pmp_regions = 16 if kind == "pmp" else 0
+        self.cfg = model.Config(letters, ad=ad, pmp_regions=self.pmp_regions)
         self.kind = kind
         self.weights = WEIGHTS[kind]
         self.asm = Asm()
@@ -718,6 +733,8 @@ class Gen:
                 a.la(TP, level + "_vectors", 1)
             a.csrw(C[tvec], TP)
         self.page_tables()
+        if self.pmp_regions:
+            self.pmp_setup()
         a.li(GP, DATA)
         a.li(S0, DATA_S0)
         a.li(SP, DATA_SP)
@@ -748,7 +765,7 @@ class Gen:
         w.update(self.weights)
         if simple or self.depth > 1:
             for key in ("loop", "smc", "irq", "wfi", "jump", "far", "excursion", "mprv", "prio",
-                        "accessfault"):
+                        "accessfault", "pmp"):
                 w[key] = 0
         if self.mode != "M":
             for key in ITEMS:
@@ -1422,6 +1439,44 @@ class Gen:
             a.li(TP, model.DEV_FAULT)
             a.store("sd", 0, TP, 0)
 
+    def pmp_setup(self):
+        """Lock three NAPOT PMP regions in M (N22): frame 0 read/execute,
+        frame 1 no permission, and a read/write/execute cover of everything
+        else — all locked, so they apply in M and no later write disturbs
+        them. `Gen.i_pmp` then faults on frame 0 stores and frame 1
+        accesses."""
+        a = self.asm
+        napot = lambda base, size: (base >> 2) | ((size >> 3) - 1)   # noqa: E731
+        a.li(T6, napot(FRAMES, 0x1000))
+        a.csrw(0x3B0, T6)                                  # pmpaddr0
+        a.li(T6, napot(FRAMES + 0x1000, 0x1000))
+        a.csrw(0x3B1, T6)                                  # pmpaddr1
+        a.li(T6, (1 << 54) - 1)
+        a.csrw(0x3B2, T6)                                  # pmpaddr2: all
+        # cfg2 L|NAPOT|RWX, cfg1 L|NAPOT, cfg0 L|NAPOT|R|X.
+        a.li(T6, 0x9F << 16 | 0x98 << 8 | 0x9D)
+        a.csrw(0x3A0, T6)                                  # pmpcfg0
+
+    def i_pmp(self):
+        """A data access to a locked PMP region, in M: frame 0 (read/execute)
+        gives a store/AMO a store access fault (7); frame 1 (no permission)
+        gives a load a load access fault (5) and a store/AMO a 7. The
+        handler steps over it (N22)."""
+        a, rng = self.asm, self.rng
+        if self.mode != "M":
+            self.i_alu()
+            return
+        frame = rng.choice([FRAMES, FRAMES + 0x1000])
+        a.li(TP, frame + rng.randrange(0, 0x100, 8))
+        r = rng.random()
+        if r < 0.5:
+            a.load(rng.choice(list(F3_LOAD)), self.rd(), TP, 0)
+        elif r < 0.75 or not self.cfg.a:
+            a.store(rng.choice(list(F3_STORE)), self.src(), TP, 0)
+        else:
+            a.amo(rng.choice(["add", "swap", "or", "maxu"]), self.rd(), TP,
+                  self.src(), 0, rng.choice(["w", "d"]))
+
     def raise_lines(self, lines, base, reg=T6):
         """Lines up (or down, with 0) through the device page at `base`,
         or Spike's CLINT and PLIC there."""
@@ -1988,9 +2043,13 @@ def build(kind, seed, letters, size, ad="hw", platform="reticle"):
 
 def program_text(kind, seed, letters, size, ad="hw"):
     words = build(kind, seed, letters, size, ad)
+    # The `pmp` kind is built with 16 PMP entries; every other kind has none
+    # (the header's absence of `pmp` means 0, so other programs are
+    # unchanged).
+    pmp = " pmp=16" if kind == "pmp" else ""
     lines = ["// A program for rv64imac, made by tools/rv64imac_model.py; do not edit.",
-             "// kind=%s seed=%d config=%s size=%d ad=%s asid_bits=16 ram=%x"
-             % (kind, seed, letters or "-", size, ad, RAM)]
+             "// kind=%s seed=%d config=%s size=%d ad=%s asid_bits=16 ram=%x%s"
+             % (kind, seed, letters or "-", size, ad, RAM, pmp)]
     expect = 0
     for index in sorted(words):
         if index != expect:

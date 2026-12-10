@@ -880,6 +880,9 @@ pub struct Build {
     /// so a cached build must trace the same records as an uncached one.
     pub icache: bool,
     pub dcache: bool,
+    /// The number of PMP regions (the RTL core's PMP_REGIONS). 0 is none,
+    /// bit-identical to before; the model's `pmp` kind builds 16.
+    pub pmp: u32,
 }
 
 impl Build {
@@ -892,6 +895,7 @@ impl Build {
             svadu: false,
             icache: false,
             dcache: false,
+            pmp: 0,
         }
     }
 
@@ -912,6 +916,7 @@ impl Build {
             ("SVADU", flag(self.svadu)),
             ("ICACHE", flag(self.icache)),
             ("DCACHE", flag(self.dcache)),
+            ("PMP_REGIONS", self.pmp.to_string()),
         ]
     }
 
@@ -931,6 +936,8 @@ pub struct Program {
     pub ad: String,
     /// RAM in bytes, from the header (1 MiB when it says nothing).
     pub ram: usize,
+    /// PMP regions the model ran it with (header `pmp`, 0 when absent).
+    pub pmp: u32,
 }
 
 pub fn parse_program(text: &str) -> Program {
@@ -940,6 +947,7 @@ pub fn parse_program(text: &str) -> Program {
         kind: String::new(),
         ad: "hw".to_owned(),
         ram: 1 << 20,
+        pmp: 0,
     };
     let mut index = 0;
     for line in text.lines() {
@@ -955,6 +963,7 @@ pub fn parse_program(text: &str) -> Program {
                             program.ram = bytes;
                         }
                     }
+                    Some(("pmp", v)) => program.pmp = v.parse().expect("a PMP region count"),
                     _ => {}
                 }
             }

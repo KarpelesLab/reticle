@@ -53,6 +53,7 @@ package.
 | `BHT_BITS` | 6 | log2 of the number of counters |
 | `TLB_BITS` | 2 | log2 of the number of entries in each TLB: four each by default, one at 0 |
 | `SVADU` | 0 | 1 builds hardware A/D update (Svadu): the walker updates A, and D on a store/SC/AMO, in a committed data leaf by an atomic PTE read-modify-write when `menvcfg.ADUE` is set. 0 keeps the read-only Svade walker and `menvcfg.ADUE` reads 0. A speculative fetch walk never updates A/D either way |
+| `PMP_REGIONS` | 0 | the number of PMP entries. 0 builds none (`pmpcfg*` / `pmpaddr*` illegal, every access allowed, bit-identical to before); 1..16 builds that many, checked on every fetch, load, store/AMO and PTE read |
 | `ICACHE`, `DCACHE` | 0 | 1 splices a write-through cache (`rtl/rv64imac_cache.v` through `rv64imac_icache.v` / `rv64imac_dcache.v`) between the pipeline's port and the module's `imem_*` / `dmem_*`. **0 is today's direct bus**: no cache is instantiated and the core is functionally the one it always was (the splice shifts synthesis tie-breaking by a few cells, below — not byte-identical, but no cache logic and the same behaviour). The caches are transparent to the RVFI trace: a cached build retires the same records as an uncached one |
 | `ICACHE_SETS`/`_WAYS`/`_LINE`, `DCACHE_*` | 64 / 2 / 4 | each cache's geometry — sets, ways and doublewords per line, powers of two. The default is 4 KiB of data per cache, two-way |
 | `DEV_BASE`, `DEV_MASK` | `0x1000_0000`, `…F000` | the uncacheable (device / MMIO) window, used only when `DCACHE=1`: a data access whose physical address is `DEV_BASE` under `DEV_MASK` bypasses the D-cache, forwarding its byte lanes so a device's reads decode. The default is a 4 KiB page at the platform's MMIO base |
@@ -183,12 +184,29 @@ M, S and U. The CSRs that exist:
 | `cycle`, `time`, `instret` | `time` is the `mtime` input |
 | `menvcfg`, `senvcfg` | FIOM (bit 0) holds what is written and does nothing: every access of this in-order hart is already ordered. `menvcfg` also has PBMTE (bit 62, Svpbmt) and, when `SVADU`, ADUE (bit 61, Svadu); `senvcfg` is FIOM alone. The rest reads zero. *First reading, wrong:* both read zero. The manual lets FIOM be read-only zero only "if S-mode is not supported, or if `satp`.MODE is read-only zero"; neither is so here. Found by the model, which had it writable (its N7) |
 | `mcountinhibit`, `mvendorid`, `marchid`, `mimpid`, `mhartid`, `mconfigptr`, `mhpmcounter3..31`, `mhpmevent3..31`, `hpmcounter3..31` | read zero, ignore writes |
+| `pmpcfg0`, `pmpcfg2`, `pmpaddr0..15` | exist when `PMP_REGIONS > 0`; a region beyond the built count reads 0 and ignores writes, and the odd `pmpcfg` (RV64) are illegal. With `PMP_REGIONS = 0` (the default) they do not exist and touching them is illegal, as before |
 
-Everything else — `pmpcfg*`, `pmpaddr*`, `mstatush` and the other
-RV32-only halves, the hypervisor and debug registers, `stimecmp` — does
-not exist, and touching it is an illegal instruction. A CSR whose address
-says it belongs to a higher privilege than the hart's is illegal, and so
-is `satp` from S under TVM.
+Everything else — `mstatush` and the other RV32-only halves, the
+hypervisor and debug registers, `stimecmp` — does not exist, and touching
+it is an illegal instruction. A CSR whose address says it belongs to a
+higher privilege than the hart's is illegal, and so is `satp` from S under
+TVM.
+
+**PMP.** When `PMP_REGIONS > 0`, each entry's `pmpcfg` byte selects a
+matching mode (OFF, TOR, NA4, NAPOT), its R/W/X permission and the L (lock)
+bit; `pmpaddr` holds bits 55:2 of a physical address. Every fetch, load,
+store/AMO and page-table-walker PTE read is checked on its physical base
+address against the lowest-numbered matching entry: M bypasses an unlocked
+match, a locked match applies in M too, and an access matching nothing is
+allowed in M and denied below M. A denial is the access fault of the kind
+(1/5/7); a PTE read PMP denies is an access fault, not a page fault.
+Writes to a locked entry's `pmpcfg` and `pmpaddr` are ignored (WARL), as is
+a `pmpaddr` write below a locked TOR entry. *Reading, and a documented
+granularity:* PMP is checked on the access's base address only, so a PMP
+region must be at least as large as, and aligned to, the access — which
+page-granular PMP (the realistic use, OpenSBI and Linux) is; a sub-access
+region (an NA4 entry under an 8-byte access) is not fully enforced. The
+default `PMP_REGIONS = 0` builds no PMP and is bit-identical to before.
 
 Exceptions, with the cause and what `xtval` receives:
 
@@ -456,6 +474,7 @@ check that failed, or 0. `tests/ip_rv64imac_sv39.rs`.
 | `asid.S` | 6 + 3 | **full (four-entry) build** (`asid_program_passes`): `satp.ASID` keeping all sixteen bits; an ASID-specific SFENCE.VMA not dropping another ASID's entry (3) and dropping the named one (4); a satp write that changes only the ASID keeping the TLB (5); and `SFENCE.VMA x0, x0` flushing all (6). It relies on stale entries surviving, so it is the full build only |
 | `svadu.S` | 11 + 3 | **built with `SVADU=1`** (`svadu_program_passes`): `menvcfg.ADUE` writable; a load setting A only, a store setting A and D, a store to an A=1 leaf setting D, LR setting A only (a load), an AMO setting A and D; a fetch from an A=0 executable page still faulting (the walk is speculative, so A is not written); and, with ADUE cleared, an A=0 leaf faulting again (Svade) |
 | `accessfault.S` | 12 + 3 | **uncached builds** (`accessfault_program_passes`): the bench's FAULT register armed on a physical doubleword; a load (5), store (7), AMO (7), LR (5) and SC (7) bus-erroring with the address in `mtval`; a fetch bus-erroring (1, `mepc` and `mtval` the address); the same doubleword reading normally once disarmed; a walker PTE read bus-erroring as a load (5) and a store (7) access fault under MPRV MPP = S; a fetch walk's PTE read bus-erroring in S (1); a page fault winning over an armed physical page (a store to a read-only page is cause 15, not the armed 7). Runs uncached only, because the caches have no bus-error path |
+| `pmp.S` | 16 + 3 | **built with `PMP_REGIONS=16`** (`pmp_program_passes`, all three builds including caches): locked NAPOT regions checked in M (RWX, R-only store faulting 7, no-permission load 5 / store 7, no-execute fetch 1 with `mepc` / `mtval`); a TOR region's bound, an NA4 region with a word; the lowest-numbered of two overlapping regions winning; M bypassing an unlocked region; an unmatched access allowed in M and a load access fault (5) in S; a walker PTE read whose page a region denies (5); and a locked region's `pmpaddr` / `pmpcfg` ignoring writes |
 
 The "+ 3" is the same three narrow loads at the start of each (checks
 90 to 92: a word, a half-word and a byte at known offsets), which give
@@ -529,6 +548,13 @@ access fault using the page-fault cause (check 6), a bus-errored PTE read
 that is not an access fault (hang at check 8), and a bus-errored data
 access that still completes (check 1).
 
+`pmp_planted_faults_are_caught` does the same for seven faults against
+`pmp.S` (`PMP_REGIONS=16`): PMP never denying (check 2), M not bypassing an
+unlocked match (check 12), a locked region bypassed in M (check 2), the
+highest match winning instead of the lowest (check 2), an unmatched access
+denied in M (hang before the first instruction), a PTE read not checked
+(check 16), and a fetch not checked for execute (hang).
+
 One of them was **not** caught by the first version of `irq.S`, and
 that is the useful result: with the priority reversed, S's handler is
 entered first and M's interrupt is then taken on its first instruction,
@@ -557,10 +583,12 @@ it); `tools/rv64imac_model.md` is its account. Its generator
 (`tools/rv64imac_gen.py`) writes random programs with
 directed pieces — excursions into S and U with and without Sv39, page
 faults from every mode, delegation, interrupts through a device, MPRV,
-LR/SC and the AMOs, page-table edits in S, and bus errors (access faults)
-on fetches, loads, stores and AMOs through a platform FAULT register (the
-`af` kind, `full_af_1` / `full_af_2`) — and the model writes the trace of
-each: one record per retirement with every field RVFI has.
+LR/SC and the AMOs, page-table edits in S, bus errors (access faults) on
+fetches, loads, stores and AMOs through a platform FAULT register (the `af`
+kind, `full_af_1` / `full_af_2`), and PMP denials on locked regions in M
+(the `pmp` kind, `full_pmp_1` / `full_pmp_2`, built with `PMP_REGIONS=16`)
+— and the model writes the trace of each: one record per retirement with
+every field RVFI has.
 `tests/ip_rv64imac.rs` runs the committed programs
 (`testdata/ip/rv64imac_model/`) on the core and compares the RVFI
 stream with the model's trace **record for record**: pc, instruction
@@ -626,7 +654,7 @@ from one valid translation to another without a fence is not in the
 corpus at all: this core would keep the stale one, the model has none to
 keep, and both are right.
 
-**Is it alive?** `planted_faults_are_caught` plants thirty-four one-line
+**Is it alive?** `planted_faults_are_caught` plants thirty-six one-line
 faults (twenty until 2026-12-10), one at a time, after requiring the unmodified core to pass the
 same procedure, and each makes some corpus program differ from the
 model:
@@ -670,6 +698,8 @@ model:
 | Svadu does not set D on a store (`SVADU=1`) | `full_vm_svadu` |
 | a data access fault is never raised | `full_af_1` |
 | an instruction access fault uses the page-fault cause | `full_af_1` |
+| PMP never denies an access (`PMP_REGIONS=16`) | `full_pmp_1` |
+| a locked PMP region is bypassed in M (`PMP_REGIONS=16`) | `full_pmp_1` |
 
 Four of them were **not** caught by the corpus as the model's author
 left it (regenerated for Svade): M-level before S-level, MPRV across
@@ -917,8 +947,13 @@ No ECP5 or iCE40 build was made.
   (layer 3): nothing here has been compared with Sail or Spike.
 - **The A extension is unchecked against anything but itself**: release
   2.7.4 has no `rv64i_m/A`, and the later releases ship no signatures.
-- **PMP**: zero regions; `pmpcfg*` and `pmpaddr*` do not exist, which an
-  SBI probing them must tolerate (OpenSBI probes with a trap handler).
+- **PMP** is built with `PMP_REGIONS > 0` (up to 16 entries; the matching
+  modes, R/W/X, L, lowest-match-wins, M bypass, below-M deny, PTE-read
+  deny). The default is `PMP_REGIONS = 0` — no PMP, `pmpcfg*` / `pmpaddr*`
+  illegal, bit-identical to before — so this package's tests and the
+  model's corpus run with no PMP except the directed `pmp.S` and the model's
+  `pmp` kind, which build 16. PMP is checked on the access's base address
+  only (a documented granularity; page-granular PMP is exact).
 - **No Sstc**, no Sv48, no hypervisor. Access faults (causes 1, 5, 7) are
   raised from the `imem_err` / `dmem_err` bus-error inputs, including on a
   walker PTE read; they are not reported through the optional caches.
