@@ -178,26 +178,44 @@ gated by its `VI_CTRL` bit, applied in this order:
 The edges of a row's fetched run take the pixel itself for the missing
 neighbour.
 
+**The three taps run in a two-stage pipeline.** Chained in one fetch
+cycle they did not meet the console's 16 ns clock (the anti-alias
+multiplies and the divot median back to back routed at 17.0 ns). They are
+split — stage one de-dither then anti-alias, stage two the divot median,
+carrying the raw neighbours the median needs across the register between —
+so neither path chains all three. The filtered pixel then lags the
+arriving one by **two** pixels where it lagged by one, and the row's last
+**two** pixels are drained through the stages in two flush ticks after the
+row's last word rather than one. Throughput is still one pixel a clock,
+so back-to-back RDRAM words are still accepted, and the colour written
+into the line buffer is byte-for-byte what the one-cycle filter wrote —
+the re-timing moves when each pixel is stored, not what. The routed figure
+is in [Resources](#resources).
+
 **What this is held to.** `tests/ip_n64_vi.rs`'s
 `the_filter_reworks_the_picture_by_coverage`: the block with `FILTER` on,
 against a dedicated RDRAM-port model that supplies the ninth bits (the
 shared bench model does not) and a **self-authored** reference that
 recomputes the same three taps in the same integer widths. So it proves
 the RTL computes *that* filter — and that it reads the ninth bits, lags
-and flushes the row correctly, and gates each tap — **not that the filter
-is a console's.** The de-dither kernel, the anti-alias background and the
-whole horizontal restriction are a reading of the n64brew page and of
-what such a filter does, not a measurement; there is no witness. Two
-deliberate faults were caught checking it sharp: the ninth bits dropped
-from the coverage, and the row's last pixel never flushed.
+and flushes the row correctly through both pipeline stages, and gates each
+tap — **not that the filter is a console's.** The de-dither kernel, the
+anti-alias background and the whole horizontal restriction are a reading
+of the n64brew page and of what such a filter does, not a measurement;
+there is no witness. The reference is timing-agnostic — it is the colour
+each column should hold, read out a line after the fetch — so it holds
+unchanged across the re-timing. Faults caught checking it sharp: the ninth
+bits dropped from the coverage; the row's last pixel never flushed; the
+second flush tick dropped (the last column keeps a stale word); and stage
+one written a column late (every column stale).
 
 **What is not done in the filter:** vertical (two-dimensional) filtering
 — the real console AA and de-dither span a 2D neighbourhood; this is
 horizontal only; bilinear **resampling** — the sample is still the
 nearest pixel; **gamma** and its dither; and the save-state of the
 filter's own in-flight pipeline registers (`FILTER` with `SS_ENABLE`
-saves the registers and the raster but not the two-pixel filter window,
-which rebuilds within a row).
+saves the registers and the raster but not the filter's window or its
+two-stage pipeline registers, which rebuild within a row).
 
 ## What is not done
 
@@ -241,7 +259,7 @@ the right colour.
 | `sync_is_as_long_as_vi_burst_says` | both syncs, counted | whether a display wants these |
 | `the_registers_hold_what_the_wiki_says` | widths, reset values, the mirror, `TYPE` 0 | |
 | `late_says_when_rdram_did_not_keep_up` | `late`, and recovery | |
-| `the_filter_reworks_the_picture_by_coverage` | `FILTER` on: the coverage read from the ninth bits, each of the three taps and its enable, the row edges, the one-pixel lag and its flush — held to a self-authored reference | that the filter is a console's; anything vertical; resample or gamma; the 32-bit coverage path |
+| `the_filter_reworks_the_picture_by_coverage` | `FILTER` on: the coverage read from the ninth bits, each of the three taps and its enable, the row edges, and the two-pixel lag and its two-tick flush (a column written late or a flush tick dropped leaves a stale word) — held to a self-authored, timing-agnostic reference | that the filter is a console's; anything vertical; resample or gamma; the 32-bit coverage path |
 
 Broken on purpose, each caught: green a bit low; `VI_V_INTR`'s bit 0
 not ignored; `Y_SCALE`, `X_OFFSET` and `Y_OFFSET` ignored; the early

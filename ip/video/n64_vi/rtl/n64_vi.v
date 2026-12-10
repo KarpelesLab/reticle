@@ -64,8 +64,12 @@
 //   — and runs a three-tap filter over the pixel and its two row
 //   neighbours before writing the *filtered* colour into the line
 //   buffer. So the scan-out path and its timing are untouched: only the
-//   stored colour changes. The three taps, each gated by its VI_CTRL
-//   bit and applied in this order, are
+//   stored colour changes. The three taps run in a two-stage pipeline
+//   (stage one de-dither and anti-alias, stage two the divot), so the
+//   filtered pixel lags the arriving one by two and the row's last two
+//   pixels are drained in the two flush ticks after its last word; the
+//   colour stored is unchanged, only its clock. The three taps, each
+//   gated by its VI_CTRL bit and applied in this order, are
 //     de-dither  (VI_CTRL[16]): a 1-2-1 horizontal mean, to undo the
 //                RDP's ordered dither;
 //     anti-alias (VI_CTRL[9:8] = AA_MODE 0 or 1): an edge pixel (0 <
@@ -79,8 +83,8 @@
 //   fetched run take the pixel itself for the missing neighbour. What is
 //   still not done: vertical (two-dimensional) filtering, bilinear
 //   resampling — the sample is still the nearest pixel — gamma and its
-//   dither, and the save-state of the filter's own in-flight pipeline
-//   registers (they rebuild within a row).
+//   dither, and the save-state of the filter's own in-flight window and
+//   two-stage pipeline registers (they rebuild within a row).
 //
 // What it does not do
 //   The filter's resample, gamma and vertical extent, as above. Their
@@ -246,12 +250,13 @@ module n64_vi #(
     // ------------------------------------------------------------------
     // Fetching a row
     // ------------------------------------------------------------------
-    localparam [2:0] F_IDLE  = 3'd0,
-                     F_ROW   = 3'd1,   // step to the row wanted
-                     F_SIZE  = 3'd2,   // how many pixels of it
-                     F_CMD   = 3'd3,   // a burst's command
-                     F_DATA  = 3'd4,   // its words
-                     F_FLUSH = 3'd5;   // FILTER: the row's last pixel
+    localparam [2:0] F_IDLE   = 3'd0,
+                     F_ROW    = 3'd1,  // step to the row wanted
+                     F_SIZE   = 3'd2,  // how many pixels of it
+                     F_CMD    = 3'd3,  // a burst's command
+                     F_DATA   = 3'd4,  // its words
+                     F_FLUSH  = 3'd5,  // FILTER: push the row's last pixel in
+                     F_FLUSH2 = 3'd6;  // FILTER: drain the two-stage pipe
 
     reg [2:0]  fs;
     reg        disp_sel;       // the buffer being shown
@@ -320,10 +325,20 @@ module n64_vi #(
     wire        lwe  = (fs == F_DATA) && rd_valid && (!type32 || half);
 
     // ------------------------------------------------------------------
-    // The filter (FILTER != 0). Everything here is behind the literal
-    // parameter, so at FILTER zero `filt` is constant and the whole thing
-    // folds: the registers below are never written and vanish, and the
-    // write mux reduces to exactly the unfiltered one above it.
+    // The filter (FILTER != 0), a two-stage pipeline. Everything here is
+    // behind the literal parameter, so at FILTER zero `filt` is constant
+    // and the whole thing folds: the registers below are never written and
+    // vanish, and the write mux reduces to exactly the unfiltered one above
+    // it.
+    //
+    // The three taps are re-timed across two clocks so that no fetch cycle
+    // chains all three (which did not meet the console's clock): stage one
+    // is de-dither then anti-alias, stage two is the divot median. The
+    // filtered pixel therefore lags the arriving one by two where it lagged
+    // by one, and the row's last two pixels are drained through the stages
+    // in the two F_FLUSH ticks after its last word. Throughput is unchanged
+    // — one pixel a clock — and the colour written into the line buffer is
+    // byte-for-byte what the one-clock filter wrote, only later.
     // ------------------------------------------------------------------
     wire filt = (FILTER != 0);
 
@@ -338,14 +353,23 @@ module n64_vi #(
     wire        f_aa = ~ctrl[9];           // AA_MODE 0 or 1
     wire        f_dv = ctrl[4];           // divot
 
-    // The in-flight three-tap window: `f_l` the left neighbour, `f_c` the
-    // pixel being filtered, with its coverage `f_cv`; `f_have` once the
-    // first pixel of a row has arrived; `fwi` the buffer index the
-    // filtered pixel goes to, a pixel behind `wi`.
+    // Stage zero, the three-tap window: `f_l` the left neighbour, `f_c` the
+    // centre being filtered, with its coverage `f_cv`; `f_have` once the
+    // first pixel of a row has arrived; `fwi` the centre's buffer index.
     reg [23:0] f_l, f_c;
     reg [2:0]  f_cv;
     reg        f_have;
     reg [9:0]  fwi;
+
+    // Stage one's registers: the de-dithered and anti-aliased centre `g_x`,
+    // the raw neighbours `g_l` and `g_r` that the divot still needs, the
+    // centre's coverage `g_cv` and buffer index `g_wi`, and `g_have` when
+    // they hold a centre for stage two to write. Like the window they
+    // rebuild within a row and are not in the save-state.
+    reg [23:0] g_x, g_l, g_r;
+    reg [2:0]  g_cv;
+    reg [9:0]  g_wi;
+    reg        g_have;
 
     // The per-channel median of three bytes.
     function [7:0] med8;
@@ -354,16 +378,14 @@ module n64_vi #(
                        : ((a > c) ? a : (b > c) ? c : b);
     endfunction
 
-    // One channel of the three-tap filter: left `l`, centre `m`, right
-    // `r`, the centre's coverage `cvg`, and the three enables. De-dither
-    // is a 1-2-1 mean; anti-alias blends the (de-dithered) centre toward
-    // the neighbours' mean by the coverage on an edge pixel; divot takes
-    // the median of the three on an edge pixel. A full pixel (coverage 7)
-    // skips the last two.
-    function [7:0] filt_ch;
+    // Stage one of one channel: de-dither (a 1-2-1 mean) then, on an edge
+    // pixel (0 < coverage < 7), the anti-alias blend of the de-dithered
+    // centre toward the neighbours' mean by the coverage. The divot is
+    // stage two.
+    function [7:0] filt_s1_ch;
         input [7:0] l, m, r;
         input [2:0] cvg;
-        input de, aa, dv;
+        input de, aa;
         reg  [7:0]  x, bg;
         reg  [9:0]  ds;
         reg  [8:0]  bs;
@@ -380,29 +402,55 @@ module n64_vi #(
                 ap = x * ({1'b0, cvg} + 4'd1) + bg * (4'd7 - {1'b0, cvg});
                 x  = ap[10:3];
             end
-            if (dv && cvg != 3'd7)
-                x = med8(l, x, r);
-            filt_ch = x;
+            filt_s1_ch = x;
         end
     endfunction
 
-    // The right neighbour: the arriving pixel while words stream, the
-    // pixel itself at the end of the row (an edge takes itself).
+    // Stage two of one channel: the divot replaces an edge pixel (coverage
+    // < 7) with the median of the stage-one centre `x` and its two raw
+    // neighbours `l` and `r`. A full pixel keeps the stage-one value.
+    function [7:0] filt_s2_ch;
+        input [7:0] l, x, r;
+        input [2:0] cvg;
+        input dv;
+        filt_s2_ch = (dv && cvg != 3'd7) ? med8(l, x, r) : x;
+    endfunction
+
+    // The right neighbour of the window's centre: the arriving pixel while
+    // words stream, the centre itself at the first flush (a row's last
+    // pixel takes itself for the missing neighbour).
     wire [23:0] f_r = (fs == F_FLUSH) ? f_c : pcol;
+
+    // A filter tick: a pixel completed in F_DATA, or either flush. On each
+    // tick stage two writes the centre stage one last produced, and stage
+    // one takes a new centre when `s1_fire` — every completed pixel once
+    // the window holds its predecessor, and the row's last pixel at the
+    // first flush.
+    wire tick    = lwe | (fs == F_FLUSH) | (fs == F_FLUSH2);
+    wire s1_fire = (lwe & f_have) | (fs == F_FLUSH);
+
+    // Stage one's output, registered into `g_x`; stage two's output, the
+    // line-buffer write, from stage one's registers.
+    wire [23:0] filt_s1 = {
+        filt_s1_ch(f_l[23:16], f_c[23:16], f_r[23:16], f_cv, f_de, f_aa),
+        filt_s1_ch(f_l[15:8],  f_c[15:8],  f_r[15:8],  f_cv, f_de, f_aa),
+        filt_s1_ch(f_l[7:0],   f_c[7:0],   f_r[7:0],   f_cv, f_de, f_aa)};
     wire [23:0] filt_out = {
-        filt_ch(f_l[23:16], f_c[23:16], f_r[23:16], f_cv, f_de, f_aa, f_dv),
-        filt_ch(f_l[15:8],  f_c[15:8],  f_r[15:8],  f_cv, f_de, f_aa, f_dv),
-        filt_ch(f_l[7:0],   f_c[7:0],   f_r[7:0],   f_cv, f_de, f_aa, f_dv)};
+        filt_s2_ch(g_l[23:16], g_x[23:16], g_r[23:16], g_cv, f_dv),
+        filt_s2_ch(g_l[15:8],  g_x[15:8],  g_r[15:8],  g_cv, f_dv),
+        filt_s2_ch(g_l[7:0],   g_x[7:0],   g_r[7:0],   g_cv, f_dv)};
 
     // The line buffer's one write port is shared with the save port: a
     // single muxed write, the save side behind the literal-parameter gate
     // so it folds away at SS_ENABLE zero and the memory keeps its one
     // clocked write and one clocked read, inferring as block RAM. The core's
     // own write is held off while a restore streams. With FILTER the core
-    // write is the filtered pixel, a pixel behind, plus the row's last on
-    // F_FLUSH; without it, each pixel as it arrives.
-    wire        core_we = filt ? ((lwe && f_have) || (fs == F_FLUSH)) : lwe;
-    wire [10:0] core_aw = filt ? {~disp_sel, fwi} : {~disp_sel, wi};
+    // write is stage two's filtered pixel, two pixels behind, on every tick
+    // the pipeline holds a centre (`g_have`), which includes the two flush
+    // ticks that drain the row's last two pixels; without it, each pixel as
+    // it arrives.
+    wire        core_we = filt ? (g_have & tick) : lwe;
+    wire [10:0] core_aw = filt ? {~disp_sel, g_wi} : {~disp_sel, wi};
     wire [23:0] core_wd = filt ? filt_out : (type32 ? px32 : px16);
     wire        lb_ss_wr = (SS_ENABLE != 0) & ss_lbuf_we;
     wire        lb_we_mx = lb_ss_wr | (core_we & ~ss_load);
@@ -458,6 +506,8 @@ module n64_vi #(
             npix_m1_q <= 10'd0; prod_q <= 23'd0;
             f_l <= 24'd0; f_c <= 24'd0; f_cv <= 3'd0; f_have <= 1'b0;
             fwi <= 10'd0;
+            g_x <= 24'd0; g_l <= 24'd0; g_r <= 24'd0; g_cv <= 3'd0;
+            g_wi <= 10'd0; g_have <= 1'b0;
         end else if (ss_load) begin
             // ---- a save-state restore ----
             // Load every flip-flop but `lq` from `ss_i`, in the order
@@ -541,6 +591,7 @@ module n64_vi #(
                         if (FILTER != 0) begin
                             f_have <= 1'b0;
                             fwi    <= 10'd0;
+                            g_have <= 1'b0;
                         end
                     end
                     F_CMD: begin
@@ -560,7 +611,7 @@ module n64_vi #(
                                 // The three-tap window: buffer the first
                                 // pixel of a row (left neighbour is
                                 // itself), then step it on a pixel at a
-                                // time, writing the one behind.
+                                // time. Stages one and two below consume it.
                                 if (FILTER != 0) begin
                                     if (!f_have) begin
                                         f_have <= 1'b1;
@@ -582,11 +633,34 @@ module n64_vi #(
                         end
                     end
                     F_FLUSH:
-                        // FILTER: the row's last pixel, its right
-                        // neighbour itself, written on the way to idle.
+                        // FILTER: push the row's last pixel into stage one
+                        // (its right neighbour itself), then drain.
+                        fs <= F_FLUSH2;
+                    F_FLUSH2:
+                        // FILTER: stage two writes that last pixel, the
+                        // pipe is empty, on to idle.
                         fs <= F_IDLE;
                     default: ;
                 endcase
+
+                // ------------------------------------------------------
+                // The filter pipeline (FILTER != 0). On every tick stage
+                // two writes the centre stage one produced a tick before
+                // (the write itself is `core_we` above), and stage one
+                // takes a new centre from the window. Reads are of the
+                // pre-edge window, so stage one sees it as the previous
+                // tick left it; the shift above and this run on the same
+                // tick without racing.
+                if (FILTER != 0 && tick) begin
+                    g_have <= s1_fire;
+                    if (s1_fire) begin
+                        g_x  <= filt_s1;
+                        g_l  <= f_l;
+                        g_r  <= f_r;
+                        g_cv <= f_cv;
+                        g_wi <= fwi;
+                    end
+                end
             end
 
             // ----------------------------------------------------------

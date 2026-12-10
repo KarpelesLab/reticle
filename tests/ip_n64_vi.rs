@@ -786,16 +786,28 @@ fn a_saved_state_restores_and_the_vi_retraces_itself() {
 // the horizontal neighbours' mean, and a median-of-three divot, all in
 // the integer widths the RTL uses — so it proves the RTL computes *that*
 // filter, not that the filter is a console's. There is no public capture
-// of the N64 filter this project has found; see README.md. What this
-// catches: the coverage read from the ninth bits (a dropped or swapped
-// ninth bit changes the blend and the median gate), each tap's arithmetic
-// and its enable, the edge pixels taking themselves as the missing
-// neighbour, and the one-pixel lag and its flush (a pixel written to the
-// wrong column, or the last pixel dropped, fails). What it does not: that
-// the filter matches a console, anything vertical (the reference is
-// horizontal, as is the RTL), bilinear resampling or gamma (neither is
-// built), or the 32-bit coverage path (this drives 16-bit, the ninth-bit
-// case).
+// of the N64 filter this project has found; see README.md.
+//
+// **The filter is a two-stage pipeline** (stage one de-dither and
+// anti-alias, stage two the divot median), so the filtered pixel lags the
+// arriving one by two and the row's last two pixels are drained in the two
+// flush ticks after the last word. The reference is *timing-agnostic*: it
+// computes the colour each column should hold, and the scanned-out field
+// reads the line buffer a whole line later, so the same reference holds
+// for the one-stage and the two-stage filter alike — the architectural
+// output is unchanged, only its clock. What this therefore still catches:
+// the coverage read from the ninth bits (a dropped or swapped ninth bit
+// changes the blend and the median gate), each tap's arithmetic and its
+// enable, the edge pixels taking themselves as the missing neighbour, and
+// the lag and its flush — a pixel written to the wrong column (a mis-timed
+// `g_wi`), or a last pixel never drained (a dropped flush tick), leaves a
+// column holding a stale word from an earlier line and fails. Verified
+// sharp by hand, each reverted: dropping the second flush tick (`F_FLUSH`
+// straight to `F_IDLE`) fails the last column; writing stage one at
+// `fwi + 1` fails every column. What it does not: that the filter matches
+// a console, anything vertical (the reference is horizontal, as is the
+// RTL), bilinear resampling or gamma (neither is built), or the 32-bit
+// coverage path (this drives 16-bit, the ninth-bit case).
 
 /// `n64_vi` with `FILTER` on.
 fn design_filter() -> &'static Design {
