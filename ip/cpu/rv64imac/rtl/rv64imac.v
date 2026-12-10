@@ -61,6 +61,8 @@
 //   `xepc` is the instruction and `xtval` the second half's address.
 //   SFENCE.VMA flushes both TLBs whatever its operands, and so does a
 //   write to `satp`; each first waits for a walk in progress to end.
+//   Svinval: SINVAL.VMA is SFENCE.VMA here, and SFENCE.W.INVAL and
+//   SFENCE.INVAL.IR are legal no-ops.
 //
 //   Interrupts: `irq_external`, `irq_software` and `irq_timer` are MEIP,
 //   MSIP and MTIP; `irq_s_external` is ORed into SEIP. SSIP, STIP and
@@ -399,12 +401,22 @@ module rv64imac #(
 
     wire d_is_md     = (d_is_op | d_is_op32) & (d_f7 == 7'b0000001);
     wire d_is_csr    = d_is_system & (d_f3[1:0] != 2'b00);
-    wire d_is_sfence = d_is_system & (d_f3 == 3'b000) & (d_f7 == 7'b0001001)
-                     & (d_ir[11:7] == 5'd0);
+    // SFENCE.VMA (funct7 0001001) and Svinval's SINVAL.VMA (0001011): the
+    // same operands, and the same effect on this hart (both flush the
+    // TLBs — there is no store buffer for SINVAL.VMA to be finer than).
+    wire d_is_sfence = d_is_system & (d_f3 == 3'b000) & (d_ir[11:7] == 5'd0)
+                     & ((d_f7 == 7'b0001001) | (d_f7 == 7'b0001011));
+    // Svinval's ordering fences SFENCE.W.INVAL (rs2 0) and SFENCE.INVAL.IR
+    // (rs2 1), funct7 0001100: legal no-ops here (this in-order hart
+    // reorders nothing), with SFENCE.VMA's privilege rules. Svinval has no
+    // misa bit; the README says how it is advertised.
+    wire d_is_svfence = d_is_system & (d_f3 == 3'b000) & (d_f7 == 7'b0001100)
+                      & (d_ir[11:7] == 5'd0) & (d_ir[19:15] == 5'd0)
+                      & ((d_ir[24:20] == 5'd0) | (d_ir[24:20] == 5'd1));
     // ECALL, EBREAK, MRET, SRET and WFI are five whole words.
     wire d_is_priv   = (d_ir == 32'h0000_0073) | (d_ir == 32'h0010_0073)
                      | (d_ir == 32'h3020_0073) | (d_ir == 32'h1020_0073)
-                     | (d_ir == 32'h1050_0073) | d_is_sfence;
+                     | (d_ir == 32'h1050_0073) | d_is_sfence | d_is_svfence;
     wire d_is_lr     = d_is_amo & (d_f5 == 5'b00010);
     wire d_is_fencei = d_is_fence & (d_f3 == 3'b001);
 
@@ -871,7 +883,10 @@ module rv64imac #(
     wire m_sc     = m_amo & (m_f5 == 5'b00011);
     wire m_rmw    = m_amo & ~m_lr & ~m_sc;
     wire m_amo_w  = ~m_f3[0];
-    wire m_sfence = m_priv & (m_ir[31:25] == 7'b0001001);
+    wire m_sfence = m_priv & ((m_ir[31:25] == 7'b0001001) | (m_ir[31:25] == 7'b0001011));
+    // Svinval's ordering fences (funct7 0001100): a legal no-op here,
+    // privilege-checked like SFENCE.VMA but flushing nothing.
+    wire m_svfence = m_priv & (m_ir[31:25] == 7'b0001100);
     wire m_ecall  = m_priv & ~m_sfence & (m_ir[31:20] == 12'h000);
     wire m_ebreak = m_priv & ~m_sfence & (m_ir[31:20] == 12'h001);
     wire m_mret   = m_priv & ~m_sfence & (m_ir[31:20] == 12'h302);
@@ -1055,7 +1070,7 @@ module rv64imac #(
                | (m_mret & (priv != PRV_M))
                | (m_sret & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tsr)))
                | (m_wfi & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tw)))
-               | (m_sfence & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tvm)));
+               | ((m_sfence | m_svfence) & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tvm)));
     wire m_exc_any = m_valid & ~m_irq & (m_exc | m_ill | m_ecall | m_ebreak | m_pf);
 
     // A store, SC or AMO is a store for translation and faults.

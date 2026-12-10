@@ -143,6 +143,20 @@ SFENCE.VMA is illegal in U, and in S under TVM. WFI is illegal in U
 whatever TW says (the manual lets an implementation with S do that), and
 in S under TW.
 
+**Svinval.** The core decodes the three Svinval instructions. SINVAL.VMA
+(the SFENCE.VMA encoding with funct7 0001011) has SFENCE.VMA's operands,
+permissions and exceptions, and the same effect here: it flushes both
+TLBs. There is no store buffer for it to be finer than, so it is
+SFENCE.VMA. SFENCE.W.INVAL and SFENCE.INVAL.IR (funct7 0001100, rs2 0 and
+1) are legal no-ops with the same privilege rule (illegal in U, and in S
+under TVM) — this in-order hart reorders nothing for them to order.
+Svinval has no `misa` bit and no `menvcfg` gate in the base architecture;
+it is advertised to software by its presence alone, as a `mvendorid` =
+0 part without a discovery device offers no other channel. *Reading:* the
+manual plainly gives SINVAL.VMA SFENCE.VMA's TVM rule; the two ordering
+fences are given it here too (the point is worth a second opinion — a
+hart that exempted them from TVM would also conform).
+
 Interrupts: one for M is taken when the hart is below M or MIE is set;
 one delegated to S when the hart is in U, or in S with SIE set, never in
 M. All interrupts for M come before any for S, and within each the order
@@ -305,9 +319,9 @@ check that failed, or 0. `tests/ip_rv64imac_sv39.rs`.
 
 | Program | Checks | What |
 |---|---|---|
-| `deleg.S` | 37 + 3 | `misa`; the writable bits of `medeleg` and `mideleg`; `sstatus` as a view; MPP's WARL; where each trap lands with and without delegation, a delegated cause raised in M staying in M; `sepc`, `stval`, SPP; SRET into U; in U, SRET, `sstatus`, WFI, SFENCE.VMA and counters illegal; TSR, TW and TVM in S; `mcounteren` and `scounteren` for `cycle`, `time` and `instret` |
+| `deleg.S` | 37 + 3 (and 38–43) | `misa`; the writable bits of `medeleg` and `mideleg`; `sstatus` as a view; MPP's WARL; where each trap lands with and without delegation, a delegated cause raised in M staying in M; `sepc`, `stval`, SPP; SRET into U; in U, SRET, `sstatus`, WFI, SFENCE.VMA and counters illegal; TSR, TW and TVM in S; `mcounteren` and `scounteren` for `cycle`, `time` and `instret`; the three Svinval instructions illegal in U (38–40) and in S under TVM (41–43) |
 | `irq.S` | 26 + 3 | `sie` / `sip` through `mideleg`; a delegated interrupt not taken in M, nor in S with SIE clear; SSIP and STIP from software, STIP not clearable through `sip`; SEIP from `irq_s_external`; a machine interrupt in S taken in M with MIE clear; M-level before S-level, shown by where M's interrupt was taken; vectored `stvec` for interrupts and not exceptions; WFI in S waking with SIE clear |
-| `sv39.S` | 64 + 3 | a page table built in memory: a 4 KiB page through three levels; a 1 GiB identity page the S code runs from; a 2 MiB page with data and code through it; a misaligned 2 MiB and 1 GiB page; an invalid PTE, a read-only page, A clear, D clear for a store, an AMO and (not) for LR; W without R, a level-0 pointer, a reserved bit; SFENCE.VMA after software sets D and after a page is moved; SUM for loads and stores, and S never executing a U page under SUM; MXR; a fetch from a page without X; an instruction straddling into an unmapped page (`xepc` the instruction, `xtval` the second half); non-canonical load, store and fetch; page faults delegated to S; U running code through a U mapping and faulting on its return to an S page; MPRV with MPP = S and with MPP = U; back to Bare |
+| `sv39.S` | 64 + 3 | a page table built in memory: a 4 KiB page through three levels; a 1 GiB identity page the S code runs from; a 2 MiB page with data and code through it; a misaligned 2 MiB and 1 GiB page; an invalid PTE, a read-only page, A clear, D clear for a store, an AMO and (not) for LR; W without R, a level-0 pointer, a reserved bit; SFENCE.VMA after software sets D and after a page is moved; SUM for loads and stores, and S never executing a U page under SUM; MXR; a fetch from a page without X; an instruction straddling into an unmapped page (`xepc` the instruction, `xtval` the second half); non-canonical load, store and fetch; page faults delegated to S; U running code through a U mapping and faulting on its return to an S page; MPRV with MPP = S and with MPP = U; back to Bare; SINVAL.VMA flushing a stale entry and the two ordering fences as no-ops (65, 66) |
 
 The "+ 3" is the same three narrow loads at the start of each (checks
 90 to 92: a word, a half-word and a byte at known offsets), which give
@@ -347,6 +361,9 @@ each — after requiring the unmodified core to pass the same procedure:
 | a reserved PTE bit is ignored | `sv39.S` check 49 |
 | a load asks for every byte lane | `deleg.S`: the bench sees no narrow read |
 | the walker reads level 1 with the level-0 index | `sv39.S` never halts |
+| SINVAL.VMA does not flush (dropped from the SFENCE path) | `deleg.S` check 38 (its privilege goes with the flush; `sv39.S` check 65 checks the flush itself) |
+| a Svinval ordering fence is not a legal instruction | `sv39.S` check 66 |
+| a Svinval ordering fence ignores U and TVM | `deleg.S` check 39 |
 
 One of them was **not** caught by the first version of `irq.S`, and
 that is the useful result: with the priority reversed, S's handler is
@@ -658,7 +675,8 @@ No ECP5 or iCE40 build was made.
 - **PMP**: zero regions; `pmpcfg*` and `pmpaddr*` do not exist, which an
   SBI probing them must tolerate (OpenSBI probes with a trap handler).
 - **No access faults** (there is no bus error input), **no Sstc**, **no
-  Svnapot, Svpbmt or Svinval**, **no ASIDs**, no hardware A/D update.
+  Svnapot or Svpbmt**, **no ASIDs**, no hardware A/D update. Svinval is
+  implemented (above).
 - **No F or D.**
 - **No debug module, no triggers.**
 - **No caches**, and no instruction buffer in front of a clocked memory.

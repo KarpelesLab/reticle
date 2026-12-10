@@ -265,6 +265,25 @@ const FAULTS: &[Fault] = &[
         find: "(wk_lvl == 2'd2) ? wk_vpn[17:9] : wk_vpn[8:0];",
         replace: "wk_vpn[8:0];",
     },
+    // Svinval.
+    Fault {
+        name: "SINVAL.VMA does not flush the TLBs",
+        file: "rv64imac.v",
+        find: "wire m_sfence = m_priv & ((m_ir[31:25] == 7'b0001001) | (m_ir[31:25] == 7'b0001011));",
+        replace: "wire m_sfence = m_priv & (m_ir[31:25] == 7'b0001001);",
+    },
+    Fault {
+        name: "a Svinval ordering fence is not a legal instruction",
+        file: "rv64imac.v",
+        find: "| (d_ir == 32'h1050_0073) | d_is_sfence | d_is_svfence;",
+        replace: "| (d_ir == 32'h1050_0073) | d_is_sfence;",
+    },
+    Fault {
+        name: "a Svinval ordering fence ignores U and TVM",
+        file: "rv64imac.v",
+        find: "| ((m_sfence | m_svfence) & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tvm)));",
+        replace: "| ((m_sfence) & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tvm)));",
+    },
 ];
 
 /// The first program that does not pass on a core built from `sources`.

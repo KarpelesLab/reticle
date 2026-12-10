@@ -126,6 +126,10 @@ u_1:
     TRAP(2, 2, 25, rdcycle t0)
     // 26: and SFENCE.VMA.
     TRAP(2, 2, 26, sfence.vma)
+    // 38, 39, 40: Svinval shares SFENCE.VMA's privilege, illegal in U.
+    TRAP(2, 2, 38, .word 0x16000073)   // sinval.vma
+    TRAP(2, 2, 39, .word 0x18000073)   // sfence.w.inval
+    TRAP(2, 2, 40, .word 0x18100073)   // sfence.inval.ir
     TO_S
     // 27: TO_S landed in S: sstatus reads.
     li s9, -1
@@ -149,6 +153,10 @@ s_3:
     TRAP(1, 2, 29, wfi)
     TRAP(1, 2, 30, csrr t0, satp)
     TRAP(1, 2, 31, sfence.vma)
+    // 41, 42, 43: Svinval is illegal in S under TVM too.
+    TRAP(1, 2, 41, .word 0x16000073)   // sinval.vma
+    TRAP(1, 2, 42, .word 0x18000073)   // sfence.w.inval
+    TRAP(1, 2, 43, .word 0x18100073)   // sfence.inval.ir
 
     // ---- counter enables ----------------------------------------------------
     TO_M

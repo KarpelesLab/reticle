@@ -522,6 +522,7 @@ The readings most worth a second opinion, and where they now stand:
 | N13 | SC is translated and checked as a store even when it will fail; a failing SC sets no A/D bit | the first half agreed (Svade programs fault alike); the second differs, both defensible (above) |
 | N12 | the trace record of an instruction page fault has `insn` 0 | a trace convention; Spike logs no bits either |
 | N9 | WFI in U is always illegal, because S exists | agreed |
+| N17 | Svinval: SINVAL.VMA is SFENCE.VMA; the two ordering fences are no-ops; all three share SFENCE.VMA's privilege (U and TVM). The last point — TVM on the ordering fences — is the reading worth a second opinion | model's reading (the RTL core shares it; the directed programs check it) |
 | N4 | `mip.SEIP` reads the software bit OR the line; CSRRS/CSRRC start from the software bit | agreed, line included, since 2026-12-10 (a planted fault is caught by 3 programs) |
 | N2, N3 | the writable bits of `medeleg` and `mideleg` | agreed but for `medeleg` bit 0 with C (WARL) |
 | C3 | misalignment is checked before translation, so a misaligned access never page-faults | agreed |

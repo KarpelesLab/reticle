@@ -182,6 +182,24 @@ s_1:
     ld t1, 0(t3)
     CHECKI(t1, 0xBBBB, 27)
 
+    // ---- Svinval: SINVAL.VMA flushes, the ordering fences are no-ops ------
+    // PAGE(6)->page_b is cached now. Move it back to page_a and drop the
+    // stale entry with SINVAL.VMA (rs1=rs2=0, a full flush): 0x1111 proves
+    // SINVAL.VMA invalidated like SFENCE.VMA.
+    PTE(l0, 6, page_a, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
+    .word 0x16000073            // sinval.vma
+    li t3, PAGE(6)
+    ld t1, 0(t3)
+    CHECKI(t1, 0x1111, 65)
+    // 66: SFENCE.W.INVAL and SFENCE.INVAL.IR are legal no-ops in S.
+    // s8 set so that, were either illegal, the handler returns here and
+    // the NOTRAP catches it cleanly rather than resuming at a stale s8.
+    la s8, 1f
+    li s9, -1
+    .word 0x18000073            // sfence.w.inval
+    .word 0x18100073            // sfence.inval.ir
+1:  NOTRAP(66)
+
     // ---- SUM ------------------------------------------------------------
     li t3, PAGE(7)
     TRAP(1, 13, 28, ld t1, 0(t3))

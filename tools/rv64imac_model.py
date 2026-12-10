@@ -152,6 +152,15 @@ New with RV64, S mode and Sv39:
       `mtval` / `stval` hold all 64 bits of any address written to them.
   N16. The reset state: pc = reset vector (0), M mode, `mstatus` =
       MPP=M with UXL=SXL=2 (0xa00001800), every other CSR zero.
+  N17. Svinval (always present; no misa bit, no `menvcfg` gate). SINVAL.VMA
+      has SFENCE.VMA's encoding but funct7 0001011, the same operands, the
+      same permissions and exceptions (illegal in U, and in S with TVM=1),
+      and the same effect here as SFENCE.VMA — this model caches no
+      translation, so neither does anything (N14). SFENCE.W.INVAL and
+      SFENCE.INVAL.IR (funct7 0001100, rs2 0 and 1) are legal no-ops with
+      the same privilege rules: this single in-order hart reorders nothing
+      for them to order. Advertised to software by its presence alone, as
+      the base ISA has no discovery mechanism for it.
 
 THE TRACE
 =========
@@ -490,6 +499,10 @@ BASE = [
     ("ecall", (M32, 0x0000_0073)), ("ebreak", (M32, 0x0010_0073)),
     ("sret", (M32, 0x1020_0073)), ("mret", (M32, 0x3020_0073)), ("wfi", (M32, 0x1050_0073)),
     ("sfence.vma", (0xFE007FFF, 0x1200_0073)),
+    # Svinval (no misa bit): SINVAL.VMA is SFENCE.VMA here, and the two
+    # ordering fences are legal no-ops (N17).
+    ("sinval.vma", (0xFE007FFF, 0x1600_0073)),
+    ("sfence.w.inval", (M32, 0x1800_0073)), ("sfence.inval.ir", (M32, 0x1810_0073)),
     ("csrrw", _f3(0x73, 1)), ("csrrs", _f3(0x73, 2)), ("csrrc", _f3(0x73, 3)),
     ("csrrwi", _f3(0x73, 5)), ("csrrsi", _f3(0x73, 6)), ("csrrci", _f3(0x73, 7)),
 ]
@@ -1159,14 +1172,20 @@ class Hart:
             if self.prv == PRV_U or (self.prv == PRV_S and self.mstatus & ST_TW):
                 raise Trap(EXC_ILLEGAL, insn)
             self.do_wfi()
-        elif name == "sfence.vma":
+        elif name in ("sfence.vma", "sinval.vma"):
             # The operands are read, and shown, before the privilege check,
             # as a CSR instruction's source is: an illegal SFENCE.VMA's
             # record names rs1 and rs2 like an illegal CSRRW's names rs1.
             # Nothing architectural depends on it; it is the trace's
             # convention, agreed with the RTL core's RVFI (see
             # tools/rv64imac_model.md, "Compared with the RTL core").
+            # SINVAL.VMA (Svinval) is SFENCE.VMA here (N17).
             self.reads(rec, rs1, rs2)
+            if self.prv == PRV_U or (self.prv == PRV_S and self.mstatus & ST_TVM):
+                raise Trap(EXC_ILLEGAL, insn)
+        elif name in ("sfence.w.inval", "sfence.inval.ir"):
+            # Svinval's ordering fences: legal no-ops, with SFENCE.VMA's
+            # privilege rules (N17). Their rs1 and rs2 are zero.
             if self.prv == PRV_U or (self.prv == PRV_S and self.mstatus & ST_TVM):
                 raise Trap(EXC_ILLEGAL, insn)
         elif name in CSR_OPS:
