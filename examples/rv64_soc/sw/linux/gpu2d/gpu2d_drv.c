@@ -94,6 +94,9 @@
 #define GPU2D_REG_FB_JPEG	0x60
 #define GPU2D_REG_FB_MPEG2	0x64
 #define GPU2D_REG_FB_H264	0x68
+#define GPU2D_REG_DEC_LAYOUT_JPEG	0x8C
+#define GPU2D_REG_DEC_LAYOUT_MPEG2	0x90
+#define GPU2D_REG_DEC_LAYOUT_H264	0x94
 
 #define GPU2D_ID_GP2D		0x47503244
 
@@ -941,16 +944,27 @@ static void gpu2d_place_slots(struct gpu2d *g, struct device *dev)
 	static const u32 fb_reg[3] = {
 		GPU2D_REG_FB_JPEG, GPU2D_REG_FB_MPEG2, GPU2D_REG_FB_H264,
 	};
+	static const u32 layout_reg[3] = {
+		GPU2D_REG_DEC_LAYOUT_JPEG, GPU2D_REG_DEC_LAYOUT_MPEG2,
+		GPU2D_REG_DEC_LAYOUT_H264,
+	};
 	static const char *const name[3] = { "jpeg", "mpeg2", "h264" };
 	u32 decp = rd(g, GPU2D_REG_DEC_PARAMS);
-	u64 slot = (u64)((rd(g, GPU2D_REG_DEC_LAYOUT) >> 16) & 0x1FFF) * 4096;
+	u32 version = rd(g, GPU2D_REG_VERSION) & 0xFFFF;
 	struct resource res;
-	u64 need;
+	u64 need, slot;
 	int d;
 
 	for (d = 0; d < 3; d++) {
 		if (!(decp & BIT(d)))
 			continue;
+		/*
+		 * From version 5 each decoder has its own frame layout;
+		 * DEC_LAYOUT is then the largest of them, and before 5 the
+		 * one layout every decoder shares.
+		 */
+		slot = (u64)((rd(g, version >= 5 ? layout_reg[d] : GPU2D_REG_DEC_LAYOUT)
+			      >> 16) & 0x1FFF) * 4096;
 		need = (u64)((decp >> (8 + 8 * d)) & 0x1F) * slot;
 		if (of_reserved_mem_region_to_resource_byname(dev->of_node, name[d], &res)) {
 			dev_warn(dev, "no \"%s\" memory-region: that decoder is not set up\n",
