@@ -3319,10 +3319,10 @@ exactly what this table is for.
 | `rv32imac` | `rv32imac` | MUL_FAST=0 | LUT6 | 153 x dff, 4481 x lut, 1 x memory 32x32, 2 x memrd, 1 x memwr | 47 |
 | `rv32imac` | `rv32imac` | MUL_FAST=0 | iCE40 HX1K | 399 x SB_CARRY, 966 x SB_DFFER, 2 x SB_DFFES, 203 x SB_DFFR, 1 x SB_GB, 720 x SB_IO, 5198 x SB_LUT4, 4 x SB_RAM40_4K | 43 |
 | `rv32imac` | `rv32imac` | MUL_FAST=0 | ECP5 45F | 213 x CCU2C, 1 x DCCA, 4 x DP16KD, 4981 x LUT4, 1171 x TRELLIS_FF, 720 x TRELLIS_IO | 43 |
-| `rv64imac` | `rv64imac` | MUL_FAST=0 | LUT4 | 303 x dff, 14708 x lut, 1 x memory 32x64, 2 x memrd, 1 x memwr | 72 |
-| `rv64imac` | `rv64imac` | MUL_FAST=0 | LUT6 | 303 x dff, 11513 x lut, 1 x memory 32x64, 2 x memrd, 1 x memwr | 72 |
-| `rv64imac` | `rv64imac` | MUL_FAST=0 | iCE40 HX1K | 953 x SB_CARRY, 2931 x SB_DFFER, 4 x SB_DFFES, 386 x SB_DFFR, 1 x SB_GB, 1774 x SB_IO, 14000 x SB_LUT4, 8 x SB_RAM40_4K | 72 |
-| `rv64imac` | `rv64imac` | MUL_FAST=0 | ECP5 45F | 501 x CCU2C, 1 x DCCA, 8 x DP16KD, 13376 x LUT4, 3321 x TRELLIS_FF, 1774 x TRELLIS_IO | 72 |
+| `rv64imac` | `rv64imac` | MUL_FAST=0 | LUT4 | 303 x dff, 14726 x lut, 1 x memory 32x64, 2 x memrd, 1 x memwr | 72 |
+| `rv64imac` | `rv64imac` | MUL_FAST=0 | LUT6 | 303 x dff, 11570 x lut, 1 x memory 32x64, 2 x memrd, 1 x memwr | 72 |
+| `rv64imac` | `rv64imac` | MUL_FAST=0 | iCE40 HX1K | 953 x SB_CARRY, 2931 x SB_DFFER, 4 x SB_DFFES, 386 x SB_DFFR, 1 x SB_GB, 1807 x SB_IO, 14018 x SB_LUT4, 8 x SB_RAM40_4K | 72 |
+| `rv64imac` | `rv64imac` | MUL_FAST=0 | ECP5 45F | 501 x CCU2C, 1 x DCCA, 8 x DP16KD, 13395 x LUT4, 3321 x TRELLIS_FF, 1807 x TRELLIS_IO | 72 |
 | `mos6502` | `mos6502` | DECIMAL_MODE=1 | LUT4 | 30 x dff, 1886 x lut | 18 |
 | `mos6502` | `mos6502` | DECIMAL_MODE=1 | LUT6 | 30 x dff, 1411 x lut | 17 |
 | `mos6502` | `mos6502` | DECIMAL_MODE=1 | iCE40 HX1K | 179 x SB_CARRY, 138 x SB_DFFER, 3 x SB_DFFES, 2 x SB_DFFR, 1 x SB_GB, 345 x SB_IO, 1921 x SB_LUT4 | 16 |
