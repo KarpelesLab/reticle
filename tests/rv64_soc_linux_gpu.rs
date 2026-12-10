@@ -1681,7 +1681,7 @@ fn linux_shows_the_photo_album() {
          ({merged} merged with the one before), for {shown:?} frames; {} clocks for the {} \
          commits, a commit to its event {} to {} clocks (mean {}), the ioctl alone {} to {} \
          (mean {}); a frame of the raster is {frame} clocks; `{}`",
-        configs as usize - merged,
+        images.len() - merged,
         clocks[0],
         ns[0],
         clocks[1],
