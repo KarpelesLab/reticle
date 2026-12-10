@@ -1718,10 +1718,16 @@ window (`u_win.a`), through the state's skip and its comparison, into
 `status`'s enable, 10.15 ns in this build (10.61, 11.17 and 11.15 in the
 others; under 10 in the decoder placed alone, whose README has its
 latest at 9.28). It is the decoder's, not this package's to change. **No
-GPU endpoint is later than 10 ns in round 3**; how much earlier the
-GPU's own latest is, the flow's endpoint list (only the late ones) does
-not say. A second placement of the same netlist (`--place-seed 3`), tried
-because the margin was not 0.5 ns, came out at 11.39 ns, 16 endpoints
+GPU endpoint is later than 10 ns in round 3**. Asked for 9.5 ns instead
+(the same command with the period changed in a copy of the
+constraints), the flow made what is by every count the same build — the
+same estimate, the same 1 961 760 bits — and its list of endpoints later than 9.5 ns is
+`mpeg2_dec`'s (`status`, `st` 9.83, `my`, `lv_level`) and **one of the
+GPU's: `ld_addr` at 9.58 ns**, `S_T3B`'s row address (`s_base +
+mul_p + qx2`, from the multiplier's product). So the GPU's own latest
+in round 3 is 9.58 ns, a margin of 0.42 ns, within the placer's
+variation; so a second placement of the same netlist was tried
+(`--place-seed 3`). It came out at 11.39 ns, 16 endpoints
 late, again **every one in `mpeg2_dec`** (`status`, `lv_level`, `st`)
 and none in the GPU: the decoder's paths move by more than a nanosecond
 from one placement to the next in this build, and the GPU's stayed
