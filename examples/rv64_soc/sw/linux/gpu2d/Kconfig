@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Copied by tools/rv64_soc_build.sh (linux-gpu2d) into a copy of the
+# kernel tree as drivers/gpu/drm/reticle-gpu2d/Kconfig, and sourced from
+# drivers/gpu/drm/Kconfig there.
+config DRM_RETICLE_GPU2D
+	bool "Reticle gpu2d 2D GPU"
+	depends on DRM=y && OF && HAS_IOMEM && HAS_DMA
+	select DRM_CLIENT_SELECTION
+	select DRM_GEM_DMA_HELPER
+	select DRM_KMS_HELPER
+	help
+	  The 2D GPU of Reticle's IP library (ip/video/gpu2d), as the
+	  examples/rv64_soc system builds it: one fixed RGB565 mode,
+	  scanout and buffers in the device tree's "display" region, and
+	  ioctls to submit command buffers to its ring.
