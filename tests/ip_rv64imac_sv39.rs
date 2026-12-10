@@ -400,7 +400,9 @@ fn svadu_program_passes() {
         let design = bench::design(&sources, &params);
         for stalls in [0, 3] {
             match run(&design, &image, stalls) {
-                Ok(0) => println!("svadu.S on {what}, up to {stalls} wait states: every check holds"),
+                Ok(0) => {
+                    println!("svadu.S on {what}, up to {stalls} wait states: every check holds")
+                }
                 Ok(n) => panic!("svadu.S on {what}, up to {stalls} wait states: check {n} fails"),
                 Err(why) => panic!("svadu.S on {what}, up to {stalls} wait states: {why}"),
             }
@@ -440,8 +442,7 @@ const SVADU_FAULTS: &[Fault] = &[
 /// Whether svadu.S notices a core built from `sources` (SVADU=1).
 fn svadu_caught_by(sources: &[(String, String)], image: &[u8]) -> Option<String> {
     let design = bench::design(sources, &[("SVADU", "1".to_owned())]);
-    let outcome =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&design, image, 2)));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&design, image, 2)));
     match outcome {
         Ok(Ok(0)) => None,
         Ok(Ok(n)) => Some(format!("svadu.S check {n}")),
@@ -480,7 +481,10 @@ fn svadu_planted_faults_are_caught() {
                 .expect("the file");
             let count = source.1.matches(fault.find).count();
             if count != 1 {
-                return Err(format!("{}: the text to replace occurs {count} times", fault.name));
+                return Err(format!(
+                    "{}: the text to replace occurs {count} times",
+                    fault.name
+                ));
             }
             source.1 = source.1.replace(fault.find, fault.replace);
         }
@@ -497,7 +501,11 @@ fn svadu_planted_faults_are_caught() {
             (_, Err(why)) => missed.push(why),
         }
     }
-    assert!(missed.is_empty(), "svadu faults not caught:\n{}", missed.join("\n"));
+    assert!(
+        missed.is_empty(),
+        "svadu faults not caught:\n{}",
+        missed.join("\n")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -570,8 +578,7 @@ const ASID_FAULTS: &[Fault] = &[
 
 fn asid_caught_by(sources: &[(String, String)], image: &[u8]) -> Option<String> {
     let design = bench::design(sources, &[]);
-    let outcome =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&design, image, 2)));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&design, image, 2)));
     match outcome {
         Ok(Ok(0)) => None,
         Ok(Ok(n)) => Some(format!("asid.S check {n}")),
@@ -582,7 +589,10 @@ fn asid_caught_by(sources: &[(String, String)], image: &[u8]) -> Option<String> 
                 .map(String::as_str)
                 .or_else(|| payload.downcast_ref::<&str>().copied())
                 .unwrap_or("a panic");
-            Some(format!("asid.S: the bench stops it: {}", why.lines().next().unwrap_or(why)))
+            Some(format!(
+                "asid.S: the bench stops it: {}",
+                why.lines().next().unwrap_or(why)
+            ))
         }
     }
 }
@@ -607,7 +617,10 @@ fn asid_planted_faults_are_caught() {
                 .expect("the file");
             let count = source.1.matches(fault.find).count();
             if count != 1 {
-                return Err(format!("{}: the text to replace occurs {count} times", fault.name));
+                return Err(format!(
+                    "{}: the text to replace occurs {count} times",
+                    fault.name
+                ));
             }
             source.1 = source.1.replace(fault.find, fault.replace);
         }
@@ -624,7 +637,11 @@ fn asid_planted_faults_are_caught() {
             (_, Err(why)) => missed.push(why),
         }
     }
-    assert!(missed.is_empty(), "asid faults not caught:\n{}", missed.join("\n"));
+    assert!(
+        missed.is_empty(),
+        "asid faults not caught:\n{}",
+        missed.join("\n")
+    );
 }
 
 #[test]
