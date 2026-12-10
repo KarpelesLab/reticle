@@ -1651,6 +1651,53 @@ fn run_dbg_scenarios(sources: &[(String, String)], image: &bench::Image) {
             "dcsr.cause should be 2 (trigger)"
         );
     }
+
+    // E: Zkr's `seed` (0x015) from the debugger. An abstract read is a read
+    // with no write, the one form Zkr forbids, and would show entropy no
+    // access wiped: the DM refuses it (cmderr 3), as it does a write, and
+    // neither consumes. The program buffer's `csrrw x5, seed, x0` is an M
+    // access and consumes one value each time.
+    {
+        let design_z = bench::design(
+            sources,
+            &[("DEBUG", "1".to_owned()), ("EXT_ZKR", "1".to_owned())],
+        );
+        let mut b = Bench::new(&design_z, RAM_DWORDS, 0, 0x5EED);
+        b.load_bytes(&image.bytes);
+        b.idle(60);
+        dm_activate(&mut b);
+        dm_halt(&mut b);
+        for write in [false, true] {
+            b.dmi_write(A_COMMAND, areg_cmd(write, true, false, 3, 0x015));
+            assert_eq!(
+                dm_wait_idle(&mut b),
+                3,
+                "an abstract access of seed (write {write}) should be refused"
+            );
+            b.dmi_write(A_ABSTRACTCS, 7 << 8);
+        }
+        assert_eq!(b.seed_reads, 0, "an abstract access of seed consumed");
+        b.dmi_write(A_PROGBUF0, 0x0150_12F3); // csrrw x5, seed, x0
+        b.dmi_write(A_PROGBUF0 + 1, 0x0010_0073); // ebreak
+        for n in 0..2 {
+            b.dmi_write(A_COMMAND, areg_cmd(false, false, true, 3, 0));
+            assert_eq!(
+                dm_wait_idle(&mut b),
+                0,
+                "the program buffer's seed access should not error"
+            );
+            assert_eq!(
+                dm_read_gpr(&mut b, 5),
+                u64::from(bench::seed_value(n)),
+                "the program buffer's access {n} of seed"
+            );
+            assert_eq!(
+                b.seed_reads,
+                n + 1,
+                "each program-buffer access consumes once"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1700,6 +1747,12 @@ const DBG_FAULTS: &[Fault] = &[
         file: "rv64imac.v",
         find: "dcause_q <= trig_dbg ? 3'd2 : dbg_ebreak_sel ? 3'd1 : 3'd3;",
         replace: "dcause_q <= dbg_ebreak_sel ? 3'd1 : 3'd3;",
+    },
+    Fault {
+        name: "an abstract read reaches seed (EXT_ZKR=1)",
+        file: "rv64imac.v",
+        find: "12'hF14: csr_read = 64'd0;",
+        replace: "12'hF14: csr_read = 64'd0;\n                    12'h015: csr_read = {32'd0, seed_r};",
     },
 ];
 

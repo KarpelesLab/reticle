@@ -36,6 +36,7 @@ param PMP_REGIONS int 0 0..16
 param EXT_SSTC int 0 0..1
 param TRIGGERS int 0 0..16
 param DEBUG int 0 0..1
+param EXT_ZKR int 0 0..1
 param ICACHE int 0 0..1
 param DCACHE int 0 0..1
 param ICACHE_SETS int 64 2..4096
@@ -68,6 +69,8 @@ port irq_software in
 port irq_external in
 port irq_s_external in
 port mtime in 64
+port seed in 32
+port seed_rd out
 port dbg_pc out 64
 port dbg_retire out
 port dbg_trap out

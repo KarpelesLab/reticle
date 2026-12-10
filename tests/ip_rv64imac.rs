@@ -129,8 +129,7 @@ fn core_trace(
 /// The builds a deterministic program is compared on, and the wait
 /// states for each: as built by default without and with wait states,
 /// then under what the model cannot see.
-fn variants(letters: &str, ad: &str, pmp: u32, sstc: bool, triggers: u32) -> Vec<(Build, u64)> {
-    let default = build_for(letters, ad, pmp, sstc, triggers);
+fn variants(default: Build) -> Vec<(Build, u64)> {
     vec![
         (default.clone(), 0),
         (default.clone(), 3),
@@ -183,14 +182,16 @@ fn runnable(name: &str, program: &Program) -> bool {
 }
 
 /// The build for a program: Svadu when its A/D policy asks for it, the PMP
-/// regions its header named, and Sstc when its header asked.
-fn build_for(letters: &str, ad: &str, pmp: u32, sstc: bool, triggers: u32) -> Build {
+/// regions and triggers its header named, and Sstc and Zkr when its header
+/// asked.
+fn build_for(p: &Program) -> Build {
     Build {
-        svadu: ad == "svadu",
-        pmp,
-        sstc,
-        triggers,
-        ..Build::new(letters)
+        svadu: p.ad == "svadu",
+        pmp: p.pmp,
+        sstc: p.sstc,
+        triggers: p.triggers,
+        zkr: p.zkr,
+        ..Build::new(&p.config)
     }
 }
 
@@ -209,7 +210,7 @@ fn the_corpus_retires_as_the_model_says() {
             // have no bus-error path), so the `af` programs — which raise
             // them — are not compared on the cache build.
             let af = p.kind == "af";
-            variants(&p.config, &p.ad, p.pmp, p.sstc, p.triggers)
+            variants(build_for(p))
                 .into_iter()
                 .filter(move |(b, _)| !(af && b.icache))
                 .map(move |(b, s)| (i, b, s))
@@ -240,7 +241,7 @@ fn the_corpus_retires_as_the_model_says() {
     println!(
         "{} programs, {records} records, each compared under {} builds and wait states",
         programs.len(),
-        variants("", "svade", 0, false, 0).len()
+        variants(Build::new("")).len()
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(programs.len() >= 10, "only {} programs ran", programs.len());
@@ -675,6 +676,55 @@ const FAULTS: &[Fault] = &[
         find: "pte | 64'h40 | (wk_store ? 64'h80 : 64'd0)",
         replace: "pte | 64'h40",
     },
+    // Zkr (caught by the `zkr` programs, built with EXT_ZKR=1).
+    Fault {
+        name: "a seed access that traps or is interrupted consumes (EXT_ZKR=1)",
+        file: CORE,
+        find: "assign seed_rd = csr_we & m_csr_seed;",
+        replace: "assign seed_rd = m_valid & m_csr & m_csr_seed;",
+    },
+    Fault {
+        name: "a seed access an interrupt is taken on consumes (EXT_ZKR=1)",
+        file: CORE,
+        find: "assign seed_rd = csr_we & m_csr_seed;",
+        replace: "assign seed_rd = (csr_we | m_irq) & m_csr & m_csr_seed;",
+    },
+    Fault {
+        name: "a seed access consumes from X, flushed or not (EXT_ZKR=1)",
+        file: CORE,
+        find: "assign seed_rd = csr_we & m_csr_seed;",
+        replace: "assign seed_rd = x_go & x_csr & x_csr_seed;",
+    },
+    Fault {
+        name: "a seed access does not refetch (EXT_ZKR=1)",
+        file: CORE,
+        find: "                           | x_csr_seed;",
+        replace: "                           ;",
+    },
+    Fault {
+        name: "the read-only form of seed is legal (EXT_ZKR=1)",
+        file: CORE,
+        find: "                           | (x_csr_seed & ~x_csr_wr);",
+        replace: "                           ;",
+    },
+    Fault {
+        name: "mseccfg.SSEED is ignored (EXT_ZKR=1)",
+        file: CORE,
+        find: "& (((priv == PRV_S) & ~mseccfg_sseed) | ((priv == PRV_U) & ~mseccfg_useed));",
+        replace: "& ((priv == PRV_U) & ~mseccfg_useed);",
+    },
+    Fault {
+        name: "mseccfg.USEED is ignored (EXT_ZKR=1)",
+        file: CORE,
+        find: "& (((priv == PRV_S) & ~mseccfg_sseed) | ((priv == PRV_U) & ~mseccfg_useed));",
+        replace: "& ((priv == PRV_S) & ~mseccfg_sseed);",
+    },
+    Fault {
+        name: "mseccfg's USEED and SSEED are swapped (EXT_ZKR=1)",
+        file: CORE,
+        find: "csr_rdata = {54'd0, mseccfg_sseed, mseccfg_useed, 8'd0};",
+        replace: "csr_rdata = {54'd0, mseccfg_useed, mseccfg_sseed, 8'd0};",
+    },
     Fault {
         name: "a trigger never fires a breakpoint (TRIGGERS=2)",
         file: CORE,
@@ -696,19 +746,10 @@ fn corpus_catches(
         .filter(|(_, p, _)| p.kind != "async" && (p.ad == "svade" || p.ad == "svadu"))
         .chain(all.iter().filter(|(_, p, _)| p.kind == "async"))
         .collect();
-    let builds: Vec<Build> = ordered
-        .iter()
-        .map(|(_, p, _)| build_for(&p.config, &p.ad, p.pmp, p.sstc, p.triggers))
-        .collect();
+    let builds: Vec<Build> = ordered.iter().map(|(_, p, _)| build_for(p)).collect();
     let designs = Designs::new(sources, &builds);
     for (name, program, trace) in ordered {
-        let design = designs.get(&build_for(
-            &program.config,
-            &program.ad,
-            program.pmp,
-            program.sstc,
-            program.triggers,
-        ));
+        let design = designs.get(&build_for(program));
         let interrupted = program.kind == "async";
         let expected: Vec<String> = if interrupted {
             outside_handler(trace.lines())

@@ -90,7 +90,10 @@
 // What it does not do
 //   No F or D, no debug module, no hypervisor. Sstc is built when
 //   EXT_SSTC = 1 (`stimecmp` and menvcfg.STCE; hardware STIP from `time` >=
-//   `stimecmp`); EXT_SSTC = 0 (the default) builds neither, as before. PMP
+//   `stimecmp`); EXT_SSTC = 0 (the default) builds neither, as before. Zkr
+//   is built when EXT_ZKR = 1 (`seed` from the `seed` port, `seed_rd` on
+//   each access that retires, and `mseccfg`'s USEED / SSEED; no other
+//   `mseccfg` field); EXT_ZKR = 0 (the default) builds neither CSR. PMP
 //   is built when
 //   PMP_REGIONS > 0 (OFF/TOR/NA4/NAPOT, R/W/X, L, lowest match wins, M
 //   bypass unless locked, checked on fetch/load/store/AMO and PTE reads);
@@ -163,6 +166,14 @@ module rv64imac #(
     // default) builds none of it: the DMI ports default so an unconnected DM
     // is inert, the hart-side logic folds away, and the core is as before.
     parameter        DEBUG        = 0,
+    // 1 builds Zkr: the `seed` CSR (0x015), read from the `seed` port, and
+    // `mseccfg` (0x747) with USEED (bit 8) and SSEED (bit 9), which let U and
+    // S reach it. `seed` is legal only with a CSR instruction that writes
+    // (CSRRW, or a set or clear with a nonzero source field); the write value
+    // is ignored; each access that retires pulses `seed_rd`, which is what
+    // consumes the value (the source's wipe-on-read). 0 (the default) builds
+    // neither CSR — both illegal, `seed_rd` 0 — and the core is as before.
+    parameter        EXT_ZKR      = 0,
     // Optional caches, off by default. ICACHE / DCACHE = 0 keeps today's
     // direct bus — the netlist is then bit-identical to a core with no cache
     // logic at all — while 1 splices a write-through cache
@@ -229,6 +240,20 @@ module rv64imac #(
 
     // The platform's `mtime`, which the `time` CSR reads.
     input  wire [63:0] mtime,
+
+    // Zkr's entropy source, when EXT_ZKR = 1 (ignored, and `seed_rd` 0,
+    // otherwise). `seed` is the 32-bit value the `seed` CSR reads, {OPST,
+    // reserved, custom, entropy}; the core registers it, so an access
+    // returns the value of the clock before the one it retires in.
+    // `seed_rd` is high for exactly one clock per access that retires — in
+    // the clock it retires, and never for one that traps, is interrupted, is
+    // deferred by debug entry or is flushed before M — and is what consumes
+    // the value the access returned. A consumer must act on it as on the
+    // value of the clock before (`examples/rv64_soc` shows how). Accesses
+    // never retire in consecutive clocks: each refetches, so the registered
+    // value is always the source's state after the previous access's pulse.
+    input  wire [31:0] seed,
+    output wire        seed_rd,
 
     output wire [63:0] dbg_pc,
     output wire        dbg_retire,
@@ -1034,6 +1059,7 @@ module rv64imac #(
     reg        m_csr_irq;
     reg        m_csr_stc;
     reg        m_csr_dbg;
+    reg        m_csr_seed;
     reg        m_canon_r;  // the address is canonical (`x_canon`)
     reg        m_tr_r;     // the access is translated (`m_tr`)
 
@@ -1334,11 +1360,21 @@ module rv64imac #(
             x_csr_known = 1'b1;
         if ((DEBUG != 0) & ((x_csra == 12'h7B0) | (x_csra == 12'h7B1)))
             x_csr_known = 1'b1;
+        // Zkr's `seed` and `mseccfg`.
+        if ((EXT_ZKR != 0) & ((x_csra == 12'h015) | (x_csra == 12'h747)))
+            x_csr_known = 1'b1;
     end
+    // Zkr's `seed` (0x015), when built.
+    wire        x_csr_seed = (EXT_ZKR != 0) & (x_csra == 12'h015);
     // A write (CSRRW/CSRRWI, or a set or clear with a nonzero rs1 field)
-    // to a read-only CSR.
-    wire        x_csr_rowr = ((x_f3[1:0] == 2'b01) | (x_ir[19:15] != 5'd0))
-                           & (x_csra[11:10] == 2'b11);
+    // to a read-only CSR — or an access to `seed` that does not write,
+    // which Zkr makes illegal in every mode ("Attempts to access the seed
+    // CSR using a read-only CSR-access instruction ... raise an
+    // illegal-instruction exception"). Both are a property of the bits
+    // alone, so they share the one registered flag.
+    wire        x_csr_wr   = (x_f3[1:0] == 2'b01) | (x_ir[19:15] != 5'd0);
+    wire        x_csr_rowr = (x_csr_wr & (x_csra[11:10] == 2'b11))
+                           | (x_csr_seed & ~x_csr_wr);
     // A user counter, C00..C1F, and which of the three that exist.
     wire        x_csr_ucnt = (x_csra[11:5] == 7'b1100_000);
     wire [2:0]  x_csr_cnt  = {x_csra[4:0] == 5'd2, x_csra[4:0] == 5'd1, x_csra[4:0] == 5'd0};
@@ -1349,11 +1385,17 @@ module rv64imac #(
     // and so must refetch: which interrupts are taken (`irq_mask_m`: mstatus,
     // sstatus, mie, sie, mideleg), the software-pending bits (`irq_soft`:
     // mip, sip), Sstc's STIP (`stip_r`: menvcfg.STCE, stimecmp), and the
-    // triggers matched in X (tselect, tdata1, tdata2).
+    // triggers matched in X (tselect, tdata1, tdata2) — and Zkr's `seed`,
+    // whose value is registered from the port (`seed_r`): an access's
+    // `seed_rd` changes the source at the end of its clock, `seed_r` holds
+    // the source's new state a clock after that, and the refetch keeps the
+    // next instruction out of M until then, so no access ever returns a
+    // value an earlier one has consumed.
     wire        x_csr_irq  = (x_csra == 12'h300) | (x_csra == 12'h100) | (x_csra == 12'h304)
                            | (x_csra == 12'h104) | (x_csra == 12'h303) | (x_csra == 12'h344)
                            | (x_csra == 12'h144) | (x_csra == 12'h30A) | (x_csra == 12'h14D)
-                           | (x_csra == 12'h7A0) | (x_csra == 12'h7A1) | (x_csra == 12'h7A2);
+                           | (x_csra == 12'h7A0) | (x_csra == 12'h7A1) | (x_csra == 12'h7A2)
+                           | x_csr_seed;
 
     // -----------------------------------------------------------------
     // M: the commit point.
@@ -1408,6 +1450,14 @@ module rv64imac #(
     // built; read-only zero otherwise.
     reg        menvcfg_stce;
     reg [63:0] stimecmp_r;
+    // Zkr: mseccfg.USEED (bit 8) and SSEED (bit 9), the only fields of
+    // `mseccfg` built (Smepmp's MML / MMWP / RLB, Zicfilp's MLPE and the
+    // pointer masking PMM are not); and the `seed` port's value, registered
+    // so that the port feeds a flip-flop and nothing else. All constant 0
+    // when EXT_ZKR = 0.
+    reg        mseccfg_useed;
+    reg        mseccfg_sseed;
+    reg [31:0] seed_r;
     reg        senvcfg_fiom;
     reg [63:0] mscratch_r;
     reg [63:0] sscratch_r;
@@ -1529,6 +1579,12 @@ module rv64imac #(
         end
         // stimecmp exists only when Sstc is built (else it is illegal and
         // the register optimizes away).
+        if ((EXT_ZKR != 0) && (m_csra == 12'h015)) begin
+            csr_rdata = {32'd0, seed_r};
+        end
+        if ((EXT_ZKR != 0) && (m_csra == 12'h747)) begin
+            csr_rdata = {54'd0, mseccfg_sseed, mseccfg_useed, 8'd0};
+        end
         if ((EXT_SSTC != 0) && (m_csra == 12'h14D)) begin
             csr_rdata = stimecmp_r;
         end
@@ -1574,10 +1630,17 @@ module rv64imac #(
     // access to them outside it is illegal (DEBUG only — they are unknown,
     // and so already illegal, when DEBUG = 0).
     wire csr_dbg_bad = (DEBUG != 0) & m_csr_dbg & ~dbg_mode;
+    // `seed` below M needs mseccfg.SSEED in S and USEED in U (Zkr's access
+    // control table). Debug mode runs at M's privilege whatever `priv`
+    // holds (the Debug spec), so a program-buffer access is M's. The
+    // read-only form is illegal in every mode, and is in `m_csr_rowr`.
+    wire csr_seed_bad = m_csr_seed & ~dbg_mode
+                      & (((priv == PRV_S) & ~mseccfg_sseed) | ((priv == PRV_U) & ~mseccfg_useed));
     wire csr_wsel    = (m_f3[1:0] == 2'b01);
     wire csr_wr      = csr_wsel | (m_ir[19:15] != 5'd0);
     wire csr_bad     = ~m_csr_known | m_csr_rowr
-                     | ~csr_prv_ok | ~csr_cnt_ok | csr_tvm_bad | csr_stc_bad | csr_dbg_bad;
+                     | ~csr_prv_ok | ~csr_cnt_ok | csr_tvm_bad | csr_stc_bad | csr_dbg_bad
+                     | csr_seed_bad;
 
     wire [63:0] csr_old = (m_csra == 12'h344) ? mip_sw : csr_rdata;
     reg  [63:0] csr_wdata;
@@ -2239,6 +2302,14 @@ module rv64imac #(
 
     wire csr_we = m_done & m_csr & csr_wr & ~dbg_defer;
     assign satp_we = csr_we & m_csr_satp;
+    // Zkr: the access to `seed` that retires — and only that one — consumes
+    // the value it read. `csr_we` is M's commit of a CSR write: `m_done`
+    // has no trap in it (an illegal access, an interrupt taken on the
+    // instruction, a trigger), and `~dbg_defer` no debug entry; an
+    // instruction flushed behind a redirect never reaches M at all. A legal
+    // `seed` access always writes (`csr_wr`), since the form that does not
+    // is illegal.
+    assign seed_rd = csr_we & m_csr_seed;
 
     // ---- W and the trace --------------------------------------------------
     reg        w_valid;
@@ -2284,6 +2355,7 @@ module rv64imac #(
             m_csr_irq   <= 1'b0;
             m_csr_stc   <= 1'b0;
             m_csr_dbg   <= 1'b0;
+            m_csr_seed  <= 1'b0;
             m_canon_r   <= 1'b0;
             sc_chk   <= 1'b0;
             m_pmp_v  <= 1'b0;
@@ -2335,6 +2407,9 @@ module rv64imac #(
             menvcfg_adue  <= 1'b0;
             menvcfg_stce  <= 1'b0;
             stimecmp_r    <= 64'd0;
+            mseccfg_useed <= 1'b0;
+            mseccfg_sseed <= 1'b0;
+            seed_r        <= 32'd0;
             senvcfg_fiom  <= 1'b0;
             sscratch_r    <= 64'd0;
             mepc_r        <= 63'd0;
@@ -2403,6 +2478,7 @@ module rv64imac #(
                     m_csr_irq   <= x_csr_irq;
                     m_csr_stc   <= x_csr_stc;
                     m_csr_dbg   <= x_csr_dbg;
+                    m_csr_seed  <= x_csr_seed;
                     m_canon_r   <= x_canon;
                     dt_sel   <= xt_sel;
                     dt_okv   <= dt_ok_x;
@@ -2446,6 +2522,7 @@ module rv64imac #(
             // -- counters -- (the cycle counter runs; instret counts only a
             // real retirement, never a deferred one)
             mcycle_r <= (csr_we & (m_csra == 12'hB00)) ? csr_wdata : mcycle_r + 64'd1;
+            seed_r   <= (EXT_ZKR != 0) ? seed : 32'd0;
             if (csr_we & (m_csra == 12'hB02))   minstret_r <= csr_wdata;
             else if (m_done & ~dbg_defer)       minstret_r <= minstret_r + 64'd1;
 
@@ -2544,6 +2621,11 @@ module rv64imac #(
                         menvcfg_stce  <= (EXT_SSTC != 0) & csr_wdata[63];
                     end
                     12'h14D: if (EXT_SSTC != 0) stimecmp_r <= csr_wdata;
+                    12'h747: begin
+                        mseccfg_useed <= (EXT_ZKR != 0) & csr_wdata[8];
+                        mseccfg_sseed <= (EXT_ZKR != 0) & csr_wdata[9];
+                    end
+                    // 12'h015, `seed`: the write value is ignored (Zkr).
                     12'h340: mscratch_r <= csr_wdata;
                     12'h341: mepc_r <= csr_wdata[63:1];
                     12'h342: begin

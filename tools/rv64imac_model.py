@@ -231,6 +231,22 @@ New with RV64, S mode and Sv39:
       writes to its cfg and addr, and the entry below a locked TOR entry
       ignores addr writes (WARL). Checked on the base address only — a
       documented granularity, exact for page-granular PMP.
+  N25. Zkr (`zkr`, matching the RTL core's EXT_ZKR; off is none, and
+      `seed` and `mseccfg` do not exist). `seed` (0x015) reads the
+      platform's entropy source zero-extended to 64 bits; it is legal only
+      with a CSR instruction that writes (CSRRW, or CSRRS / CSRRC with rs1
+      not x0, or the immediate forms with a nonzero field) — a read-only
+      access is illegal in every mode — and below M only with
+      `mseccfg.SSEED` (bit 9) in S or `mseccfg.USEED` (bit 8) in U. The
+      write value is ignored. Each access that completes consumes the value
+      (wipe-on-read): the source moves to its next value; one that traps
+      does not. `mseccfg` (0x747, M only) has those two bits and nothing
+      else. The source is not entropy: the `n`th access (from 0) reads
+      `seed_value(n)` below — two BIST, then WAIT, ES16, ES16, WAIT, ES16,
+      DEAD, ES16, BIST over and over, the custom byte a function of `n`,
+      the entropy a function of `n` in ES16 and 0 otherwise — which the RTL
+      bench (`tests/rv64imac_bench`, `seed_value`) drives from the same
+      definition, so the two read the same sequence.
 
 THE TRACE
 =========
@@ -357,7 +373,7 @@ TRIG_TYPE2 = 2 << 60
 CSR = dict(
     sstatus=0x100, sie=0x104, stvec=0x105, scounteren=0x106, senvcfg=0x10A,
     sscratch=0x140, sepc=0x141, scause=0x142, stval=0x143, sip=0x144,
-    stimecmp=0x14D, satp=0x180,
+    stimecmp=0x14D, satp=0x180, seed=0x015, mseccfg=0x747,
     mstatus=0x300, misa=0x301, medeleg=0x302, mideleg=0x303, mie=0x304, mtvec=0x305,
     mcounteren=0x306, menvcfg=0x30A, mcountinhibit=0x320,
     mscratch=0x340, mepc=0x341, mcause=0x342, mtval=0x343, mip=0x344,
@@ -365,6 +381,17 @@ CSR = dict(
     mcycle=0xB00, minstret=0xB02, cycle=0xC00, time=0xC01, instret=0xC02,
     mvendorid=0xF11, marchid=0xF12, mimpid=0xF13, mhartid=0xF14, mconfigptr=0xF15,
 )
+
+
+def seed_value(n):
+    """What the stand-in entropy source shows to the `n`th access of
+    `seed` (N25). The RTL bench's `seed_value` is the same function."""
+    bist, wait, es16, dead = 0, 1, 2, 3
+    cycle = (wait, es16, es16, wait, es16, dead, es16, bist)
+    opst = bist if n < 2 else cycle[(n - 2) % 8]
+    custom = (n * 37) & 0xFF
+    entropy = ((n * 0x9E37) ^ (n >> 2) ^ 0x5A5A) & 0xFFFF if opst == es16 else 0
+    return opst << 30 | custom << 16 | entropy
 
 
 def sx(value, nbits):
@@ -386,8 +413,10 @@ class Config:
     """Which optional unprivileged parts the hart has, and its choices."""
 
     def __init__(self, letters="mac", ad="hw", asid_bits=0, lr_exact=False, svadu=False,
-                 pmp_regions=0, sstc=False, triggers=0):
+                 pmp_regions=0, sstc=False, triggers=0, zkr=False):
         self.letters = letters
+        # Zkr (N25), matching the RTL core's EXT_ZKR: `seed` and `mseccfg`.
+        self.zkr = zkr
         # The number of PMP entries (N22), matching the RTL core's
         # PMP_REGIONS: 0 (none, as today, every access allowed) or up to 16.
         self.pmp_regions = pmp_regions
@@ -452,6 +481,9 @@ class Platform:
         # The doubleword that bus-errors, or 0 for none (N21). Address 0's
         # doubleword holds the reset code, which no program arms.
         self.fault = 0
+        # Accesses of `seed` completed so far: the stand-in entropy source
+        # shows `seed_value(seed_reads)` next (N25).
+        self.seed_reads = 0
 
     def read(self, pa, size):
         """`size` bytes at a physical address, little-endian. Raises
@@ -798,6 +830,7 @@ class Hart:
                              | ((1 << 63) if config.sstc else 0))
         self.senvcfg = 0
         self.stimecmp = 0         # Sstc (N23); 0 at reset
+        self.mseccfg = 0          # Zkr (N25): USEED (8) and SSEED (9)
         # PMP (N22): pmpcfg bytes and pmpaddr (54-bit addr[55:2]) per region.
         self.pmp_n = config.pmp_regions
         self.pmpcfg = [0] * self.pmp_n
@@ -966,6 +999,11 @@ class Hart:
             return pmp
         if addr == CSR["stimecmp"] and self.cfg.sstc:
             return self.stimecmp
+        if self.cfg.zkr:
+            if addr == CSR["seed"]:
+                return seed_value(self.plat.seed_reads)     # read, not consumed
+            if addr == CSR["mseccfg"]:
+                return self.mseccfg
         if self.trig_n:
             if addr == CSR["tselect"]:
                 return self.tselect
@@ -1061,6 +1099,9 @@ class Hart:
             self.minstret = value
         elif addr == c["stimecmp"]:
             self.stimecmp = value                        # N23
+        elif addr == c["mseccfg"]:
+            self.mseccfg = value & (1 << 8 | 1 << 9)     # N25: USEED, SSEED
+        # `seed`'s write value is ignored (N25).
         elif 0x3A0 <= addr <= 0x3BF:
             self.pmp_write(addr, value)                  # N22
         elif addr == c["tselect"] and self.trig_n:
@@ -1092,8 +1133,19 @@ class Hart:
         if addr == CSR["stimecmp"] and self.prv == PRV_S and not (
                 self.menvcfg & (1 << 63) and self.mcounteren & 2):
             illegal = True
+        # seed (N25): never read-only; below M only with SSEED / USEED.
+        if addr == CSR["seed"] and value is not None:
+            if not writes:
+                illegal = True
+            if self.prv == PRV_S and not self.mseccfg & (1 << 9):
+                illegal = True
+            if self.prv == PRV_U and not self.mseccfg & (1 << 8):
+                illegal = True
         if illegal:
             raise Trap(EXC_ILLEGAL, insn)
+        if addr == CSR["seed"] and self.cfg.zkr:
+            # The access completes: it consumes what it read (wipe-on-read).
+            self.plat.seed_reads += 1
         return value
 
     # -- triggers (N24) -----------------------------------------------------
@@ -2112,7 +2164,8 @@ def hart_for(words, header, letters=None, ad=None):
                  asid_bits=int(header.get("asid_bits", "0")),
                  pmp_regions=int(header.get("pmp", "0")),
                  sstc=header.get("sstc", "0") == "1",
-                 triggers=int(header.get("triggers", "0")))
+                 triggers=int(header.get("triggers", "0")),
+                 zkr=header.get("zkr", "0") == "1")
     size = int(header.get("ram", "0"), 16) or 1 << 20
     return Hart(cfg, load(words, size))
 

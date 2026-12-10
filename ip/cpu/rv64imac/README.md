@@ -57,6 +57,7 @@ package.
 | `EXT_SSTC` | 0 | 1 builds Sstc: `stimecmp` and `menvcfg.STCE`, and STIP driven by hardware from (`time` >= `stimecmp`) when STCE is set. 0 builds neither (`stimecmp` illegal, `menvcfg.STCE` reads 0, STIP software), bit-identical to before |
 | `TRIGGERS` | 0 | the number of hardware triggers (Sdtrig). 0 builds none (`tselect` / `tdata1` / `tdata2` / `tinfo` illegal, no state, bit-identical to before); 1..N builds that many type-2 `mcontrol` triggers — an exact execute / load / store address match, or a 64-bit store-data match, firing a breakpoint exception or (with `DEBUG` and the trigger's `dmode`) debug entry |
 | `DEBUG` | 0 | 1 wires in the standalone Debug Module (`rtl/rv64imac_debug.v`): debug mode, `dcsr` / `dpc`, the abstract register access and the program buffer the DM asks for, with the DMI exposed as top-level ports. 0 builds none of it — the DMI ports default inert, the hart side folds away, and the core is behaviour-identical to before |
+| `EXT_ZKR` | 0 | 1 builds Zkr: the `seed` CSR (0x015), read from the `seed` input port, with `seed_rd` pulsed by each access that retires, and `mseccfg` (0x747) with USEED and SSEED ("Zkr" below). 0 builds neither CSR (both illegal), ignores the port and holds `seed_rd` at 0 |
 | `ICACHE`, `DCACHE` | 0 | 1 splices a write-through cache (`rtl/rv64imac_cache.v` through `rv64imac_icache.v` / `rv64imac_dcache.v`) between the pipeline's port and the module's `imem_*` / `dmem_*`. **0 is today's direct bus**: no cache is instantiated and the core is functionally the one it always was (the splice shifts synthesis tie-breaking by a few cells, below — not byte-identical, but no cache logic and the same behaviour). The caches are transparent to the RVFI trace: a cached build retires the same records as an uncached one |
 | `ICACHE_SETS`/`_WAYS`/`_LINE`, `DCACHE_*` | 64 / 2 / 4 | each cache's geometry — sets, ways and doublewords per line, powers of two. The default is 4 KiB of data per cache, two-way |
 | `DEV_BASE`, `DEV_MASK` | `0x1000_0000`, `…F000` | the uncacheable (device / MMIO) window, used only when `DCACHE=1`: a data access whose physical address is `DEV_BASE` under `DEV_MASK` bypasses the D-cache, forwarding its byte lanes so a device's reads decode. The default is a 4 KiB page at the platform's MMIO base |
@@ -190,6 +191,8 @@ M, S and U. The CSRs that exist:
 | `mcountinhibit`, `mvendorid`, `marchid`, `mimpid`, `mhartid`, `mconfigptr`, `mhpmcounter3..31`, `mhpmevent3..31`, `hpmcounter3..31` | read zero, ignore writes |
 | `pmpcfg0`, `pmpcfg2`, `pmpaddr0..15` | exist when `PMP_REGIONS > 0`; a region beyond the built count reads 0 and ignores writes, and the odd `pmpcfg` (RV64) are illegal. With `PMP_REGIONS = 0` (the default) they do not exist and touching them is illegal, as before |
 | `tselect`, `tdata1`, `tdata2`, `tinfo` | exist when `TRIGGERS > 0`; `tdata1` is a type-2 `mcontrol`, `tinfo` reads 4 (type 2 supported). With `TRIGGERS = 0` they are illegal, as before |
+| `seed` | exists when `EXT_ZKR`; legal only with an instruction that writes, in M always, in S with `mseccfg.SSEED`, in U with `mseccfg.USEED`; each access that retires consumes what it read. Illegal when `EXT_ZKR = 0` ("Zkr" below) |
+| `mseccfg` | exists when `EXT_ZKR`: USEED (bit 8) and SSEED (bit 9), reset 0; every other field (Smepmp's MML / MMWP / RLB, Zicfilp's MLPE, PMM) reads 0. M only. Illegal when `EXT_ZKR = 0`, since no extension that adds a field to it is built then |
 | `dcsr`, `dpc` | exist when `DEBUG = 1`, and are legal only **in debug mode** (illegal from any mode otherwise); `dcsr.version` reads 4. `dscratch0` / `dscratch1` likewise. With `DEBUG = 0` they are illegal |
 
 Everything else — `mstatush` and the other RV32-only halves, the
@@ -239,6 +242,74 @@ bit-identical to before. *Reading, worth a second opinion:* the execute
 trigger fires at the pc regardless of what the instruction is or whether it
 fetched, taking precedence over the instruction's own trap; a load/store
 trigger's `xtval` is the virtual address.
+
+**Zkr (the entropy source's `seed` CSR).** When `EXT_ZKR = 1`, `seed`
+(0x015) reads the 32-bit `seed` input port, zero-extended:
+`{OPST, reserved, custom, entropy}`, whatever the source puts there.
+What the core does with it, against the ratified scalar cryptography
+chapter's rules (QUOTED from it, and each one CHECKED by the model
+comparison below unless it says otherwise):
+
+- "Attempts to access the seed CSR using a read-only CSR-access
+  instruction (CSRRS/CSRRC with rs1=x0 or CSRRSI/CSRRCI with uimm=0) raise
+  an illegal-instruction exception" — in every mode, M included. Decoded
+  in X from the bits alone, into the flag that already marks a write to a
+  read-only CSR (`x_csr_rowr`).
+- "The write value (in rs1 or uimm) must be ignored": CSRRW with any
+  source, and CSRRS / CSRRC / their immediates with a nonzero field, all
+  read the same and write nothing.
+- The access control table (Volume II, `mseccfg`): M always; S only with
+  SSEED; U only with USEED; otherwise illegal. `mseccfg` has those two
+  bits and nothing else (the spec allows them read-only zero; here they
+  are writable). Debug mode runs at M's privilege, so a program-buffer
+  access is legal there as in M.
+- "polling (reading) must also have the side effect of clearing
+  (wipe-on-read) the entropy contents": the core does not wipe anything
+  itself — the source does, on `seed_rd`, which is high for exactly the
+  one clock the access **retires** in.
+
+**How an access is kept from consuming unless it retires.** The core's
+CSR accesses commit in M and nowhere else: a CSR is read in M
+(`csr_rdata`) and written in M by `csr_we = m_done & m_csr & csr_wr &
+~dbg_defer`, where `m_done` is M finishing without a trap. `seed_rd` is
+`csr_we & m_csr_seed` — that commit and nothing earlier. So an access
+that traps (illegal, or a trigger), an access an **interrupt** is taken
+on (an interrupt is `m_trap`, and re-runs the instruction after the
+handler), an access deferred by **debug entry** (`dbg_defer`) and an
+access **flushed** in D or X behind a redirect (a mispredicted branch,
+a trap of the instruction before it, an xRET) never pulse it: the last
+never reaches M, since `x_go` has `~m_flush`. The model comparison
+plants three faults on exactly this and each is caught (below).
+
+**The registered port, and why every access refetches.** The port feeds
+a flip-flop (`seed_r`) and nothing else, so the source's output is not a
+path into M; an access returns `seed_r`, the source's value of the clock
+before. The source updates at the end of the clock `seed_rd` is high, so
+`seed_r` holds its new state a clock after that. A `seed` access is
+therefore serialising, like a write to an interrupt mask (it is in
+`x_csr_irq`, `m_serial`): it refetches, and the next instruction cannot
+reach M in the clock after, so no access ever returns a value an
+earlier one consumed. A core that does not refetch returns the same
+16 bits twice to two accesses in a row: planted, caught (below). The
+contract a source must keep follows: act on `seed_rd` as on the value of
+the clock before. `examples/rv64_soc` shows the one case that needs care
+(a WAIT that became ES16 in between).
+
+**The debug module's abstract access** does not reach `seed`: it is not in
+the DM's list of CSRs an abstract command reads (`csr_read` in the DEBUG
+block), so an abstract read of 0x015 is refused (`cmderr` exception) and
+pulses nothing — which is right, since an abstract read is a read without
+a write, the one form Zkr forbids, and since it would otherwise be a
+read with no wipe. The program buffer's `csrrw` is an ordinary M access
+and consumes like one. CHECKED by `ip_rv64imac_sv39.rs`'s
+`debug_hart_scenarios` (scenario E, `DEBUG=1 EXT_ZKR=1`): an abstract read
+and an abstract write of 0x015 each end in `cmderr` 3 and consume
+nothing; two program-buffer runs of `csrrw x5, seed, x0` return the
+bench source's first two values and consume one each; and a planted
+fault that adds `seed` to the DM's abstract-read list is caught by
+`debug_planted_faults_are_caught`. *Reading:* nothing in the Debug
+specification mentions `seed`; refusing the abstract read is this core's
+choice, made from Zkr's rule against reads without writes.
 
 **Debug (the External Debug Module).** When `DEBUG = 1` the standalone DM
 (`rtl/rv64imac_debug.v`, whose header is the contract) is instantiated and
@@ -681,7 +752,10 @@ fetches, loads, stores and AMOs through a platform FAULT register (the `af`
 kind, `full_af_1` / `full_af_2`), PMP denials on locked regions in M (the
 `pmp` kind, `full_pmp_1` / `full_pmp_2`, built with `PMP_REGIONS=16`), and
 Sstc's hardware STIP from `stimecmp` versus `time` (the `sstc` kind,
-`full_sstc_1` / `full_sstc_2`, built with `EXT_SSTC=1`) — and the model
+`full_sstc_1` / `full_sstc_2`, built with `EXT_SSTC=1`), and Zkr's `seed`
+and `mseccfg` (the `zkr` kind, `full_zkr_1` / `full_zkr_2`, built with
+`EXT_ZKR=1`, the bench's `seed` port driven by the stand-in source both
+sides compute, the model's N25) — and the model
 writes the trace of each: one record per retirement with every field RVFI
 has.
 `tests/ip_rv64imac.rs` runs the committed programs
@@ -699,6 +773,7 @@ each instruction. The bench provides the model's platform (devices at
 | the corpus, each program under the default build with no wait states and with up to three, with one-entry TLBs, no branch prediction and the iterative multiplier, and with static prediction | 15 | 38 788, four times | all agree |
 | the same, with the three `irq` programs added on 2026-12-10 (below) | 18 | 48 400, four times | all agree |
 | the corpus again with both caches on (`ICACHE=1, DCACHE=1`), under up to three random wait states, added 2026-12-10 | 18 | 48 400, a fifth build | all agree — the write-through caches are transparent to the RVFI trace, so a cached core retires record for record what an uncached one does, and what the cacheless model does |
+| the corpus as it is on 2026-12-10 with the `zkr` programs (and the `pmp`, `sstc` and `trig` ones added before them), each under its own build | 29 | 69 785, five times | all agree |
 | the two `async` programs under random interrupts on all four lines, four seeds each, outside the handler against the model's uninterrupted trace | 2 | 1 641 | all agree |
 | `a_long_random_run_agrees_with_the_model` (`#[ignore]`d): fresh programs, every kind and configuration, a third of them with one-entry TLBs | 300 | 2 791 783 | all agree (on the last timing commit, `517a79dc`) |
 
@@ -797,6 +872,14 @@ model:
 | a locked PMP region is bypassed in M (`PMP_REGIONS=16`) | `full_pmp_1` |
 | STIP is not hardware-driven (`EXT_SSTC=1`) | `full_sstc_1` |
 | the Sstc time vs stimecmp comparison is inverted (`EXT_SSTC=1`) | `full_sstc_1` |
+| a `seed` access that traps or is interrupted consumes (`EXT_ZKR=1`) | `full_zkr_1` |
+| a `seed` access an interrupt is taken on consumes (`EXT_ZKR=1`) | `full_zkr_1` |
+| a `seed` access consumes from X, flushed or not (`EXT_ZKR=1`) | `full_zkr_1` |
+| a `seed` access does not refetch, so two in a row return one value (`EXT_ZKR=1`) | `full_zkr_1` |
+| the read-only form of `seed` is legal (`EXT_ZKR=1`) | `full_zkr_1` |
+| `mseccfg.SSEED` is ignored (`EXT_ZKR=1`) | `full_zkr_1` |
+| `mseccfg.USEED` is ignored (`EXT_ZKR=1`) | `full_zkr_2` |
+| `mseccfg`'s USEED and SSEED read swapped (`EXT_ZKR=1`) | `full_zkr_1` |
 
 Four of them were **not** caught by the corpus as the model's author
 left it (regenerated for Svade): M-level before S-level, MPRV across
@@ -1326,6 +1409,11 @@ No ECP5 or iCE40 build was made.
   STIP software, bit-identical to before — so this package's tests and the
   model's corpus run with it off except the directed `sstc.S` and the
   model's `sstc` kind, which build it.
+- **Zkr** is built with `EXT_ZKR = 1` (`seed`, and of `mseccfg` only
+  USEED and SSEED). The core is only the CSR side: whether anything
+  behind the `seed` port is entropy is the source's business
+  (`ip/crypto/trng`, wired in `examples/rv64_soc`). Smepmp's `mseccfg`
+  fields are not built. The default is `EXT_ZKR = 0`, both CSRs illegal.
 - **No Sv48, no hypervisor.** Access faults (causes 1, 5, 7) are
   raised from the `imem_err` / `dmem_err` bus-error inputs, including on a
   walker PTE read; they are not reported through the optional caches.

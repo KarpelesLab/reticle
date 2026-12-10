@@ -16,6 +16,11 @@
 // build keeps the DM — unconnected DMI inputs would let synthesis fold it
 // and the hart-side debug logic away.
 //
+// With `--param EXT_ZKR=1` the 32-bit `seed` port is carried too, at the
+// end of the input shift register (in_q[274:243]), and `seed_rd` at the
+// head of the output register; with EXT_ZKR = 0 the core reads neither, and
+// those bits fold away.
+//
 // The parameters are the core's, passed through, for `--param`.
 module rv64imac_harness #(
     parameter EXT_M       = 1,
@@ -37,6 +42,8 @@ module rv64imac_harness #(
     // The hart-side debug module, off by default; `--param DEBUG=1`
     // measures a build with debug mode, dcsr/dpc and the DM instantiated.
     parameter DEBUG       = 0,
+    // Zkr's `seed` CSR, off by default; `--param EXT_ZKR=1` measures it.
+    parameter EXT_ZKR     = 0,
     // The optional caches, off by default so the figures are the core's own;
     // `--param ICACHE=1 --param DCACHE=1` measures a cached build.
     parameter ICACHE      = 0,
@@ -47,7 +54,7 @@ module rv64imac_harness #(
     input  wire din,
     output reg  dout
 );
-    reg [242:0] in_q;
+    reg [274:0] in_q;
 
     wire [63:0] imem_addr;
     wire        imem_req;
@@ -67,6 +74,7 @@ module rv64imac_harness #(
     wire        dmi_resp_valid;
     wire [31:0] dmi_resp_data;
     wire [1:0]  dmi_resp_op;
+    wire        seed_rd;
 
     rv64imac #(
         .RESET_VECTOR (64'h0),
@@ -82,6 +90,7 @@ module rv64imac_harness #(
         .EXT_SSTC     (EXT_SSTC),
         .TRIGGERS     (TRIGGERS),
         .DEBUG        (DEBUG),
+        .EXT_ZKR      (EXT_ZKR),
         .ICACHE       (ICACHE),
         .DCACHE       (DCACHE),
         .RVFI         (0)
@@ -106,6 +115,8 @@ module rv64imac_harness #(
         .irq_external   (in_q[132]),
         .irq_s_external (in_q[133]),
         .mtime          (in_q[197:134]),
+        .seed           (in_q[274:243]),
+        .seed_rd        (seed_rd),
         .dbg_pc         (dbg_pc),
         .dbg_retire     (dbg_retire),
         .dbg_trap       (dbg_trap),
@@ -121,16 +132,16 @@ module rv64imac_harness #(
         .dmi_resp_op    (dmi_resp_op)
     );
 
-    reg [305:0] out_q;
+    reg [306:0] out_q;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            in_q  <= 243'd0;
-            out_q <= 306'd0;
+            in_q  <= 275'd0;
+            out_q <= 307'd0;
             dout  <= 1'b0;
         end else begin
-            in_q  <= {in_q[241:0], din};
-            out_q <= {dmi_resp_op, dmi_resp_data, dmi_resp_valid, dmi_req_ready,
+            in_q  <= {in_q[273:0], din};
+            out_q <= {seed_rd, dmi_resp_op, dmi_resp_data, dmi_resp_valid, dmi_req_ready,
                       sleep, dbg_trap, dbg_retire, dbg_pc, dmem_wdata, dmem_be, dmem_we,
                       dmem_req, dmem_addr, imem_req, imem_addr};
             dout  <= ^out_q;

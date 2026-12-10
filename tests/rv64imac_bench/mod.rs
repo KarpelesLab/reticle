@@ -31,6 +31,12 @@
 //! of clock edges since reset; on the model's it is the `TIME` register,
 //! because the model counts no clocks.
 //!
+//! The core's Zkr `seed` port (built with EXT_ZKR = 1) is driven from a
+//! deterministic stand-in, [`seed_value`]: the value of the `n`th access,
+//! counting every clock `seed_rd` is high. `tools/rv64imac_model.py` has
+//! the same function (its N25), so the model and the core read the same
+//! sequence. With EXT_ZKR = 0 the port is ignored and `seed_rd` stays low.
+//!
 //! Each port answers after a number of wait states drawn per request
 //! from a seeded generator, between zero and `stalls`; the core's
 //! contract is that this changes how long a program takes and nothing
@@ -75,6 +81,33 @@ const OFF_TIME: u64 = 0x20;
 /// access to that doubleword, on either port; a store of 0 disarms it. The
 /// model's `Platform` has the same register.
 const OFF_FAULT: u64 = 0x28;
+
+/// What the bench's stand-in entropy source shows to the `n`th access of
+/// `seed` (from 0): two BIST, then over and over WAIT, ES16, ES16, WAIT,
+/// ES16, DEAD, ES16, BIST; the custom byte (bits 23:16) a function of `n`
+/// in every state, and sixteen bits of a function of `n` in ES16 (zero
+/// otherwise, as Zkr requires). Not entropy: a sequence both sides of the
+/// comparison can compute. `tools/rv64imac_model.py`'s `seed_value` is
+/// this, and its N25 says so.
+pub fn seed_value(n: u64) -> u32 {
+    const BIST: u32 = 0;
+    const WAIT: u32 = 1;
+    const ES16: u32 = 2;
+    const DEAD: u32 = 3;
+    const CYCLE: [u32; 8] = [WAIT, ES16, ES16, WAIT, ES16, DEAD, ES16, BIST];
+    let opst = if n < 2 {
+        BIST
+    } else {
+        CYCLE[((n - 2) % 8) as usize]
+    };
+    let custom = (n.wrapping_mul(37) & 0xFF) as u32;
+    let entropy = if opst == ES16 {
+        ((n.wrapping_mul(0x9E37) ^ (n >> 2) ^ 0x5A5A) & 0xFFFF) as u32
+    } else {
+        0
+    };
+    opst << 30 | custom << 16 | entropy
+}
 
 pub fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -213,7 +246,7 @@ const RVFI: [&str; 27] = [
     "rvfi_mem_rdata",
 ];
 
-const PORTS: [&str; 20] = [
+const PORTS: [&str; 22] = [
     "imem_addr",
     "imem_req",
     "imem_ready",
@@ -235,6 +268,9 @@ const PORTS: [&str; 20] = [
     // Bus-error inputs, driven by the platform with the transfer.
     "imem_err",
     "dmem_err",
+    // Zkr's entropy source port (EXT_ZKR = 1).
+    "seed",
+    "seed_rd",
 ];
 
 /// The Debug Module Interface nets, driven as a DTM/JTAG would (see
@@ -255,7 +291,7 @@ const DMI: [&str; 9] = [
 /// A running simulation of the core on the platform.
 pub struct Bench<'d> {
     sim: CompiledSim<'d>,
-    p: [NetHandle; 20],
+    p: [NetHandle; 22],
     v: [NetHandle; 27],
     /// The Debug Module Interface nets (see [`DMI`]); driven each step from
     /// the fields below and sampled before the edge. With DEBUG = 0 they are
@@ -288,6 +324,9 @@ pub struct Bench<'d> {
     pub random_irq: Option<u64>,
     /// Interrupts the bench raised by `random_irq`.
     pub raised: u64,
+    /// Accesses of `seed` the core has retired (`seed_rd` pulses): the
+    /// index of the value the stand-in shows next ([`seed_value`]).
+    pub seed_reads: u64,
     stalls: u64,
     rng: Rng,
     i_wait: Option<u64>,
@@ -354,6 +393,7 @@ impl<'d> Bench<'d> {
             time: None,
             random_irq: None,
             raised: 0,
+            seed_reads: 0,
             stalls,
             rng: Rng(seed | 1),
             i_wait: None,
@@ -412,6 +452,7 @@ impl<'d> Bench<'d> {
             self.set(i, width, 0);
         }
         self.set(17, 64, 0);
+        self.set(20, 32, u64::from(seed_value(0)));
         self.sim.step();
         self.sim.step();
         self.set(16, 1, 1);
@@ -523,6 +564,9 @@ impl<'d> Bench<'d> {
         }
         let mtime = self.time.unwrap_or(self.cycles);
         self.set(17, 64, mtime);
+        // The stand-in entropy source: the value the next access will be
+        // given, which the core registers at this edge.
+        self.set(20, 32, u64::from(seed_value(self.seed_reads)));
 
         let requests = self.requests();
         let [i_req, i_addr, d_req, d_addr, d_we, d_be, d_wdata, asleep] = requests;
@@ -627,8 +671,13 @@ impl<'d> Bench<'d> {
         self.dmi_resp_data = self.sim.get(self.dmi[7]).to_u64().expect("two-state");
         self.dmi_resp_op = self.sim.get(self.dmi[8]).to_u64().expect("two-state");
 
+        // An access of `seed` retiring in this clock consumes the value.
+        let seed_rd = self.port(21) != 0;
         self.sim.step();
         self.cycles += 1;
+        if seed_rd {
+            self.seed_reads += 1;
+        }
 
         if self.rvfi(0) == 0 {
             return None;
@@ -1000,6 +1049,9 @@ pub struct Build {
     /// The number of hardware triggers (the RTL core's TRIGGERS). 0 is none;
     /// the model's `trig` kind builds 2.
     pub triggers: u32,
+    /// Builds Zkr (the RTL core's EXT_ZKR): `seed` and `mseccfg`; the
+    /// model's `zkr` kind.
+    pub zkr: bool,
 }
 
 impl Build {
@@ -1015,6 +1067,7 @@ impl Build {
             pmp: 0,
             sstc: false,
             triggers: 0,
+            zkr: false,
         }
     }
 
@@ -1038,6 +1091,7 @@ impl Build {
             ("PMP_REGIONS", self.pmp.to_string()),
             ("EXT_SSTC", flag(self.sstc)),
             ("TRIGGERS", self.triggers.to_string()),
+            ("EXT_ZKR", flag(self.zkr)),
         ]
     }
 
@@ -1063,6 +1117,8 @@ pub struct Program {
     pub sstc: bool,
     /// Triggers the model ran it with (header `triggers`, 0 when absent).
     pub triggers: u32,
+    /// Whether the model ran it with Zkr (header `zkr=1`).
+    pub zkr: bool,
 }
 
 pub fn parse_program(text: &str) -> Program {
@@ -1075,6 +1131,7 @@ pub fn parse_program(text: &str) -> Program {
         pmp: 0,
         sstc: false,
         triggers: 0,
+        zkr: false,
     };
     let mut index = 0;
     for line in text.lines() {
@@ -1092,6 +1149,7 @@ pub fn parse_program(text: &str) -> Program {
                     }
                     Some(("pmp", v)) => program.pmp = v.parse().expect("a PMP region count"),
                     Some(("sstc", v)) => program.sstc = v == "1",
+                    Some(("zkr", v)) => program.zkr = v == "1",
                     Some(("triggers", v)) => {
                         program.triggers = v.parse().expect("a trigger count");
                     }

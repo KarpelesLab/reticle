@@ -615,6 +615,52 @@ the directed `trig.S` carries the stronger guard — `tselect` / `tinfo` WARL,
 the store-data match, a non-matching access not firing, and the `action` 1
 gating.
 
+## Zkr (N25)
+
+Zkr is built when `zkr` is set (the `zkr` corpus kind, header `zkr=1`, and
+the RTL core's EXT_ZKR use it); off is as today, with `seed` (0x015) and
+`mseccfg` (0x747) illegal, so the rest of the corpus is unchanged. Read
+from the ratified scalar cryptography chapter and Volume II's `mseccfg`
+section: `seed` is legal only with an instruction that writes (a read-only
+CSRRS / CSRRC / CSRRSI / CSRRCI is illegal in every mode), the write value
+is ignored, and below M it needs `mseccfg.SSEED` (bit 9) in S or
+`mseccfg.USEED` (bit 8) in U; `mseccfg` has those two bits and no other.
+Every access that completes consumes what it read; one that traps does
+not, and neither does one an interrupt is taken on (the model never
+executes it).
+
+**The source is agreed, not random.** A lock-step comparison cannot
+follow a physical source, so the platform's "entropy source" is a
+function both sides compute: the `n`th access (from 0) reads
+`seed_value(n)` — two BIST, then WAIT, ES16, ES16, WAIT, ES16, DEAD,
+ES16, BIST over and over, the custom byte `(37 n) & 0xFF`, and in ES16
+the sixteen bits `(0x9E37 n ^ n >> 2 ^ 0x5A5A) & 0xFFFF` (0 otherwise, as
+the chapter requires). The RTL bench (`tests/rv64imac_bench`'s
+`seed_value`) drives the core's `seed` port from the same definition and
+advances it on each `seed_rd` pulse, so any access consumed that should
+not have been, or not consumed that should, moves every later value and
+shows in the next record that reads one. DEAD followed by more values is
+not something a source does (DEAD is unrecoverable); it is here so that
+every state is read many times, and the core does not interpret OPST.
+
+The generator's `zkr` kind (`Gen.i_zkr`, `seed_access`) reads `seed` in
+every legal form, one to four times back to back; in the read-only
+forms; writes and reads back `mseccfg`; polls until ES16; puts an access
+where an interrupt is taken on it (MSI raised with MIE clear, then MIE
+set, which refetches, so the access is the next instruction to reach the
+commit point); behind an always-taken branch; and right behind an
+instruction that traps; and, in excursions into S and U with `mseccfg`
+set at random, reads it legally and not. `full_zkr_1` (`mac`) and
+`full_zkr_2` (`mc`), counted from their traces: 103 accesses completed in
+M, 7 in S, 1 in U; 11 trapped in M (the read-only forms), 23 in S and 8
+in U; every OPST read (16 BIST, 27 WAIT, 51 ES16, 13 DEAD); 18 interrupts
+taken on an access. The RTL core agrees record for record
+(`ip_rv64imac.rs`, eight planted faults caught: the README lists them).
+*Reading worth a second opinion:* that an access an interrupt is taken
+on is not an access at all (the chapter speaks of polling, and a
+precise interrupt leaves no trace of the instruction); both sides were
+written so.
+
 The **debug module and debug mode** this model does not have: they are
 driven over the DMI, which an RVFI-only trace cannot reach. The RTL core's
 hart-side debug mode, `dcsr` / `dpc` and program-buffer execution are checked

@@ -173,6 +173,10 @@ CORPUS = [
     # breakpoint on an execute / load / store address or 64-bit store data.
     ("full_trig_1", "trig", 29, "mac", "svade", 90),
     ("full_trig_2", "trig", 30, "mc", "svade", 90),
+    # Zkr (`Gen.i_zkr`): built with EXT_ZKR=1, `seed` and `mseccfg`, read
+    # from the platform's deterministic stand-in source (N25).
+    ("full_zkr_1", "zkr", 31, "mac", "svade", 90),
+    ("full_zkr_2", "zkr", 32, "mc", "svade", 90),
     # Interrupted at random by the bench; see `Gen.prologue`.
     ("async_full", "async", 14, "mac", "svade", 160),
     ("async_min", "async", 15, "", "svade", 120),
@@ -180,7 +184,7 @@ CORPUS = [
 
 ITEMS = ("alu", "mem", "branch", "loop", "jump", "csr", "atomic", "illegal", "env", "irq",
          "wfi", "smc", "fence", "md", "far", "wide", "excursion", "mprv", "counter", "status",
-         "prio", "divov", "accessfault", "pmp", "sstc", "trig")
+         "prio", "divov", "accessfault", "pmp", "sstc", "trig", "zkr")
 WEIGHTS = {
     "mix": dict(alu=26, mem=14, branch=8, loop=3, jump=6, csr=6, atomic=6, illegal=4, env=2,
                 irq=3, wfi=2, smc=2, fence=1, md=8, far=2, wide=10, excursion=4, mprv=2,
@@ -248,10 +252,19 @@ WEIGHTS = {
     # `trig.S` covers tselect/tinfo WARL and the action-1 gating.
     "trig": dict(alu=16, mem=12, branch=4, loop=2, jump=3, csr=3, atomic=4, illegal=2, env=2,
                  smc=1, fence=1, md=3, far=1, wide=4, counter=1, status=1, trig=28),
+    # Zkr (N25): built with EXT_ZKR=1. `Gen.i_zkr` reads `seed` in every
+    # legal form, back to back, and in the read-only forms that are illegal;
+    # writes `mseccfg`; polls until ES16; puts an access where an interrupt
+    # is taken on it, behind a taken branch and behind a trapping
+    # instruction, none of which may consume; and, in the excursions into S
+    # and U, reads `seed` with or without SSEED / USEED.
+    "zkr": dict(alu=12, mem=6, branch=3, loop=2, jump=3, csr=3, atomic=2, illegal=2, env=1,
+                smc=1, fence=1, md=2, far=1, wide=2, excursion=8, counter=1, status=1, zkr=30),
 }
 # Items an excursion's body may hold, in either mode.
 IN_EXCURSION = ("alu", "mem", "branch", "loop", "jump", "csr", "atomic", "illegal", "env",
-                "irq", "wfi", "smc", "fence", "md", "wide", "counter", "status", "divov")
+                "irq", "wfi", "smc", "fence", "md", "wide", "counter", "status", "divov",
+                "zkr")
 
 
 # ---------------------------------------------------------------------------
@@ -533,8 +546,10 @@ class Gen:
         # The `trig` kind is built with two triggers (the RTL core's
         # TRIGGERS=2); every other kind has none, so they are invisible.
         self.triggers = 2 if kind == "trig" else 0
+        # The `zkr` kind is built with Zkr (the RTL core's EXT_ZKR=1).
+        self.zkr = kind == "zkr"
         self.cfg = model.Config(letters, ad=ad, pmp_regions=self.pmp_regions, sstc=self.sstc,
-                                triggers=self.triggers)
+                                triggers=self.triggers, zkr=self.zkr)
         self.kind = kind
         self.weights = WEIGHTS[kind]
         self.asm = Asm()
@@ -1598,6 +1613,101 @@ class Gen:
             a.load("ld", self.rd(), TP, 0)               # no match: the load happens
         a.csrw(0x7A1, 0)
 
+    def seed_access(self, legal=True):
+        """One access of `seed` (N25): in a form that writes (legal in M,
+        and below M with SSEED / USEED), or with `legal` False in a
+        read-only form, which is illegal in every mode."""
+        a, rng = self.asm, self.rng
+        seed = C["seed"]
+        if legal:
+            form = rng.choice(["csrrw0", "csrrw0", "csrrw", "csrrs", "csrrc", "csrrwi",
+                               "csrrsi", "csrrci"])
+            if form == "csrrw0":
+                a.csr("csrrw", self.rd(), seed, 0)        # the usual form
+            elif form == "csrrw":
+                a.csr("csrrw", self.rd(), seed, self.src())
+            elif form in ("csrrs", "csrrc"):
+                a.csr(form, self.rd(), seed, self.reg())
+            elif form == "csrrwi":
+                a.csr(form, self.rd(), seed, rng.randint(0, 31))
+            else:
+                a.csr(form, self.rd(), seed, rng.randint(1, 31))
+        else:
+            a.csr(rng.choice(["csrrs", "csrrc", "csrrsi", "csrrci"]), self.rd(), seed, 0)
+
+    def i_zkr(self):
+        """Zkr's `seed` and `mseccfg` (N25). Below M: one access, legal
+        or not as SSEED / USEED say, or a read-only one, or `mseccfg`, which
+        is M's. In M, one of: accesses back to back (each refetches, so a
+        core that does not would return a consumed value twice); the
+        read-only forms; `mseccfg` written and read back; a poll until
+        ES16; an access an interrupt is taken on, which must not consume and
+        is made again after the handler; an access behind an always-taken
+        branch, which is never executed; and an access right behind one that
+        traps, flushed with it and made again after the handler."""
+        a, rng = self.asm, self.rng
+        if self.mode != "M":
+            r = rng.random()
+            if r < 0.7:
+                self.seed_access()
+            elif r < 0.85:
+                self.seed_access(legal=False)
+            else:
+                a.csr("csrrs", self.rd(), C["mseccfg"], 0)  # M only: illegal
+            return
+        r = rng.random()
+        if r < 0.25:
+            for _ in range(rng.randint(1, 4)):
+                self.seed_access()
+        elif r < 0.35:
+            self.seed_access(legal=False)
+        elif r < 0.5:
+            value = rng.choice([0, 0x100, 0x200, 0x300, M64, rng.getrandbits(64)])
+            reg = self.reg()
+            a.li(reg, value)
+            a.csr(rng.choice(["csrrw", "csrrs", "csrrc"]), self.rd(), C["mseccfg"], reg)
+            a.csr("csrrs", self.rd(), C["mseccfg"], 0)
+        elif r < 0.6:
+            # Poll until ES16, as software reads it: OPST is bits 31:30.
+            reg, top = self.reg(), a.new_label()
+            a.label(top)
+            a.csr("csrrw", reg, C["seed"], 0)
+            a.opi("srli", reg, reg, 30)
+            a.opi("addi", reg, reg, -2)
+            a.branch("bne", reg, 0, top)
+        elif r < 0.75:
+            # An interrupt taken on the access: MSI enabled and raised with
+            # MIE clear, then MIE set, which refetches, so the next
+            # instruction to reach M — the access — is the one interrupted.
+            a.csr("csrrci", 0, C["mstatus"], 8)
+            a.opi("addi", TP, 0, 8)
+            a.csr("csrrs", 0, C["mie"], TP)
+            reg = self.reg()
+            a.li(TP, self.dev)
+            a.opi("addi", reg, 0, model.LINE_MSI)
+            a.store("sd", reg, TP, 0x10)
+            a.csr("csrrsi", 0, C["mstatus"], 8)
+            self.seed_access()
+            a.csr("csrrci", 0, C["mstatus"], 8)
+        elif r < 0.88:
+            # Behind a branch that is always taken: fetched, perhaps, and
+            # flushed when the branch resolves; never executed.
+            over = a.new_label()
+            if rng.random() < 0.5:
+                a.branch("beq", 0, 0, over)
+            else:
+                a.jal(0, over)
+            self.seed_access()
+            a.label(over)
+        else:
+            # Right behind an instruction that traps: in X when the trap is
+            # taken in M, flushed, and made again after the handler.
+            if rng.random() < 0.5:
+                self.seed_access(legal=False)
+            else:
+                a.csr("csrrw", 0, 0x7B0, 0)               # dcsr: absent, illegal
+            self.seed_access()
+
     def raise_lines(self, lines, base, reg=T6):
         """Lines up (or down, with 0) through the device page at `base`,
         or Spike's CLINT and PLIC there."""
@@ -2069,6 +2179,10 @@ class Gen:
         a.csrw(C["mcounteren"], TP)
         a.opi("addi", TP, 0, scounteren)
         a.csrw(C["scounteren"], TP)
+        if self.zkr:
+            # Which of S and U may reach `seed` (N25) for this excursion.
+            a.opi("addi", TP, 0, rng.choice([0, 0x100, 0x200, 0x300]))
+            a.csrw(C["mseccfg"], TP)
         # mstatus: MPP, the S fields, and those bits.
         st = (model.PRV_S if mode == "S" else model.PRV_U) << 11
         st |= rng.choice([0, 0, model.ST_SUM, model.ST_MXR, model.ST_SUM | model.ST_MXR])
@@ -2168,7 +2282,7 @@ def program_text(kind, seed, letters, size, ad="hw"):
     # Sstc; every other kind has neither (the header's absence means off, so
     # other programs are unchanged).
     extra = (" pmp=16" if kind == "pmp" else " sstc=1" if kind == "sstc"
-             else " triggers=2" if kind == "trig" else "")
+             else " triggers=2" if kind == "trig" else " zkr=1" if kind == "zkr" else "")
     lines = ["// A program for rv64imac, made by tools/rv64imac_model.py; do not edit.",
              "// kind=%s seed=%d config=%s size=%d ad=%s asid_bits=16 ram=%x%s"
              % (kind, seed, letters or "-", size, ad, RAM, extra)]
