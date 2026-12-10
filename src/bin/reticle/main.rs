@@ -4983,6 +4983,26 @@ fn write_xc7_bitstream(
                 }
             );
         }
+        // The clocks one clock manager makes, whose paths between each other
+        // are timed against their edges: see `PlaceTiming::related`.
+        if !timing.related.is_empty() {
+            let pairs: Vec<String> = timing
+                .related
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{} to {} {:.3} ns",
+                        names.get(r.launch).map_or("?", String::as_str),
+                        names.get(r.capture).map_or("?", String::as_str),
+                        r.setup
+                    )
+                })
+                .collect();
+            eprintln!(
+                "note: clocks of one clock manager, timed across from edge to next edge: {}",
+                pairs.join(", ")
+            );
+        }
         options.timing = Some(timing);
         names
     } else {
@@ -5615,6 +5635,50 @@ fn write_xc7_bitstream(
             })
             .collect();
         eprintln!("note: routed timing estimate: {}", domains_text.join(", "));
+        // The paths between two clocks: timed, and counted in the line above,
+        // between two outputs of one clock manager; reported and not timed
+        // between any other two. See `place::clock_crossings`.
+        let name_of = |d: usize| domains.get(d).map_or("?", String::as_str);
+        let crossings = reticle::fpga::place::clock_crossings(&netlist, paths, &wire);
+        let timed: Vec<String> = crossings
+            .iter()
+            .filter_map(|c| {
+                let (setup, slack) = (c.setup?, c.slack?);
+                Some(format!(
+                    "{} to {} {} endpoint(s), latest {:.2} ns of {setup:.2} ns between edges, \
+                     slack {slack:.2} ns",
+                    name_of(c.launch),
+                    name_of(c.capture),
+                    c.endpoints,
+                    c.latest
+                ))
+            })
+            .collect();
+        if !timed.is_empty() {
+            eprintln!(
+                "note: routed paths between clocks of one clock manager, timed: {}",
+                timed.join("; ")
+            );
+        }
+        let untimed: Vec<String> = crossings
+            .iter()
+            .filter(|c| c.setup.is_none())
+            .map(|c| {
+                format!(
+                    "{} to {} {} endpoint(s), latest {:.2} ns",
+                    name_of(c.launch),
+                    name_of(c.capture),
+                    c.endpoints,
+                    c.latest
+                )
+            })
+            .collect();
+        if !untimed.is_empty() {
+            eprintln!(
+                "note: routed paths between clocks not known to be related, not timed: {}",
+                untimed.join("; ")
+            );
+        }
         // What a connection costs against how far it goes, for the
         // placement's estimate (`xray::timing::WIRE`) to be checked
         // against: the mean routed delay of the connections in each band
@@ -5806,9 +5870,8 @@ fn write_xc7_bitstream(
             for (domain, name) in domains.iter().enumerate() {
                 let late =
                     reticle::fpga::place::late_paths(&netlist, paths, &wire, domain, usize::MAX);
-                for (rank, path) in late.into_iter().enumerate() {
+                for (rank, (required, path)) in late.into_iter().enumerate() {
                     let Some(end) = path.last() else { continue };
-                    let required = paths.periods.get(domain).copied().unwrap_or(0.0);
                     text.push_str(&format!(
                         "{name} {:.2} ns (of {required:.2}) at {}.{}\n",
                         end.arrival,

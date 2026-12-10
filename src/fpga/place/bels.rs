@@ -779,6 +779,7 @@ mod tests {
             clock_region: Vec::new(),
             region_margin: (0.0, 0.0),
             region: Vec::new(),
+            related: Vec::new(),
         }
     }
 

@@ -103,7 +103,10 @@ use super::{DelayModel, SpeedGrade};
 use crate::fpga::Constraints;
 use crate::fpga::arch::{NodeId, RoutingGraph};
 use crate::fpga::constraints::matches_glob;
-use crate::fpga::place::{Netlist, PathDomain, PinDelays, PinTiming, PlaceTiming, Placement};
+use crate::fpga::place::{
+    ClockRelation, Netlist, PathDomain, PinDelays, PinTiming, PlaceTiming, Placement,
+    setup_relation,
+};
 use crate::ir::{AttrValue, Design, ModuleId};
 use crate::logic::Bit;
 
@@ -1378,17 +1381,34 @@ pub fn place_timing(
     // wrote it at 400 MHz over a path nothing timed, and whether its
     // samples came back whole depended on the seed.
     let clock_of = |signal: usize| through_muxes(netlist, signal, 8, &clock_of);
+    // Which clock manager's output a clock is, and its phase: see
+    // `manager_origin`. Two domains that are outputs of one manager are
+    // related, and a path between them is timed (`PlaceTiming::related`).
+    let clocked = |signal: usize| {
+        (
+            clock_of(signal),
+            manager_origin(design, top, netlist, signal),
+        )
+    };
     let mut names: Vec<String> = Vec::new();
     let mut periods: Vec<f64> = Vec::new();
-    let mut domain_of = |clock: Option<(String, f64)>| -> PathDomain {
+    let mut origins: Vec<Option<(usize, f64)>> = Vec::new();
+    let mut domain_of = |(clock, origin): ClockAt| -> PathDomain {
         let Some((name, period)) = clock else {
             return PathDomain::Untimed;
         };
         if let Some(index) = names.iter().position(|n| *n == name) {
+            // A domain some of whose clock pins reach the manager another
+            // way, or through a buffer choosing between two clocks, is
+            // related to nothing: which clock it is cannot be told.
+            if origins[index] != origin {
+                origins[index] = None;
+            }
             return PathDomain::Clock(index);
         }
         names.push(name);
         periods.push(period);
+        origins.push(origin);
         PathDomain::Clock(names.len() - 1)
     };
 
@@ -1557,7 +1577,7 @@ pub fn place_timing(
                     };
                 }
                 if let Some(c) = clock {
-                    domain[index] = domain_of(clock_of(c));
+                    domain[index] = domain_of(clocked(c));
                 }
             }
             kind if kind == "lutram" || kind.starts_with("lutram_") => {
@@ -1587,7 +1607,7 @@ pub fn place_timing(
                     };
                 }
                 if let Some(c) = clock {
-                    domain[index] = domain_of(clock_of(c));
+                    domain[index] = domain_of(clocked(c));
                 }
             }
             "io" => {
@@ -1607,7 +1627,7 @@ pub fn place_timing(
                     .find(|c| answers(&c.net, index))
                     .map(|c| (c.name.clone(), c.period_ns));
                 domain[index] = match carried {
-                    Some(clock) => domain_of(Some(clock)),
+                    Some(clock) => domain_of((Some(clock), None)),
                     // Under the fitted model a pad no constraint puts in a
                     // clock's domain is not timed, as Vivado's timer does not
                     // time one (see the module docs). The legacy model
@@ -1705,7 +1725,7 @@ pub fn place_timing(
                     }
                 }
                 if let Some(c) = clock {
-                    domain[index] = domain_of(clock_of(c));
+                    domain[index] = domain_of(clocked(c));
                 }
             }
             "iodelay" => {
@@ -1728,7 +1748,7 @@ pub fn place_timing(
                     };
                 }
                 if let Some(c) = clock {
-                    domain[index] = domain_of(clock_of(c));
+                    domain[index] = domain_of(clocked(c));
                 }
             }
             "mmcm" | "pll" | "sysmon" => {
@@ -1763,7 +1783,7 @@ pub fn place_timing(
                 };
                 let dclk = clock_of_role("dclk").or_else(|| clock_of_role("psclk"));
                 if let Some(c) = dclk {
-                    domain[index] = domain_of(clock_of(c));
+                    domain[index] = domain_of(clocked(c));
                 }
             }
             _ => {
@@ -1794,7 +1814,7 @@ pub fn place_timing(
                     };
                 }
                 if let Some(c) = clock {
-                    domain[index] = domain_of(clock_of(c));
+                    domain[index] = domain_of(clocked(c));
                 }
                 // A block RAM's two ports may be on two clocks, each port's
                 // pins in its own: see `PlaceTiming::pin_domain`.
@@ -1809,7 +1829,7 @@ pub fn place_timing(
                         else {
                             continue;
                         };
-                        let port_domain = domain_of(clock_of(c));
+                        let port_domain = domain_of(clocked(c));
                         for pin in &inst.pins {
                             if netlist.pins[*pin].role.starts_with(port) {
                                 pin_domain[*pin] = Some(port_domain);
@@ -1864,6 +1884,7 @@ pub fn place_timing(
             }
         }
     }
+    let related = related_domains(&periods, &origins);
     let mut pin_delays = own_pin_delays(netlist, &pins, f, model);
     if model == DelayModel::Vivado {
         // Every path's capture carries the clock's margin, a pin's own setup
@@ -1910,9 +1931,115 @@ pub fn place_timing(
             clock_region: Vec::new(),
             region_margin: f.region_margin,
             region: Vec::new(),
+            related,
         },
         names,
     )
+}
+
+/// A clock pin's clock, its name and period, and which clock manager's output
+/// it is with its phase (`manager_origin`).
+type ClockAt = (Option<(String, f64)>, Option<(usize, f64)>);
+
+/// Which clock manager's output the clock on `signal` is, and its phase as a
+/// fraction of its period: the manager's instance, and `CLKOUTn_PHASE` over
+/// 360, a half more for an inverted output (`CLKOUTnB`).
+///
+/// Followed back through global buffers (`BUFG`, `BUFGCE`) and horizontal
+/// ones (`BUFHCE`) with one input, which pass the clock's edges as they
+/// are. `None` for anything else on the way: a buffer that chooses between
+/// two clocks (whose output is either), a regional buffer (`BUFR`, which
+/// may divide), or no manager at all. And `None` for the feedback output,
+/// whose phase `CLKFBOUT_PHASE` moves every other output against: its
+/// relation to them is not worked out here.
+///
+/// The outputs of one manager share their counters' common edge when every
+/// phase is zero (UG472, which describes every output as a division of the
+/// one VCO); that is what Vivado assumes of the clocks it derives on them.
+/// Quoted, not measured on a part.
+fn manager_origin(
+    design: &Design,
+    top: ModuleId,
+    netlist: &Netlist,
+    signal: usize,
+) -> Option<(usize, f64)> {
+    let mut signal = signal;
+    for _ in 0..8 {
+        let driver = netlist.signals[signal].driver?;
+        let instance = netlist.pins[driver].instance;
+        let inst = &netlist.instances[instance];
+        match inst.kind.as_str() {
+            "gb" | "bufh" => {
+                let input = |role: &str| {
+                    inst.pins
+                        .iter()
+                        .find(|p| !netlist.pins[**p].output && netlist.pins[**p].role == role)
+                        .and_then(|p| netlist.pins[*p].signal)
+                };
+                if input("i1").is_some() {
+                    return None;
+                }
+                signal = input("i")?;
+            }
+            "mmcm" | "pll" => {
+                let role = netlist.pins[driver].role.as_str();
+                let rest = role.strip_prefix("out")?;
+                let inverted = rest.ends_with('b');
+                let number = rest.trim_end_matches('b');
+                let n: u32 = if number.is_empty() {
+                    0
+                } else {
+                    number.parse().ok()?
+                };
+                let name = format!("CLKOUT{n}_PHASE");
+                let set = design.modules[top]
+                    .cells
+                    .get(inst.cell)
+                    .is_some_and(|c| c.params.get(&name).is_some());
+                let degrees = match real_param(design, top, netlist, instance, &name) {
+                    Some(d) => d,
+                    // Set, but not to a number: no phase is known.
+                    None if set => return None,
+                    None => 0.0,
+                };
+                let half = if inverted { 0.5 } else { 0.0 };
+                return Some((instance, degrees / 360.0 + half));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Every pair of domains related by being outputs of one clock manager
+/// (`origins`, from `manager_origin`), each way, with the setup relation
+/// between their edges (`place::setup_relation`). A pair whose periods have
+/// no common period within its reach is left out, and so untimed.
+fn related_domains(periods: &[f64], origins: &[Option<(usize, f64)>]) -> Vec<ClockRelation> {
+    let mut related = Vec::new();
+    for (a, origin_a) in origins.iter().enumerate() {
+        let Some((manager_a, phase_a)) = origin_a else {
+            continue;
+        };
+        for (b, origin_b) in origins.iter().enumerate() {
+            let Some((manager_b, phase_b)) = origin_b else {
+                continue;
+            };
+            if a == b || manager_a != manager_b {
+                continue;
+            }
+            let launch = (periods[a], phase_a * periods[a]);
+            let capture = (periods[b], phase_b * periods[b]);
+            if let Some(setup) = setup_relation(launch, capture) {
+                related.push(ClockRelation {
+                    launch: a,
+                    capture: b,
+                    setup,
+                });
+            }
+        }
+    }
+    related
 }
 
 /// The delays of single pins that `f` has figures for: a flip-flop's clock
@@ -3103,6 +3230,7 @@ mod tests {
             clock_region: Vec::new(),
             region_margin: (0.0, 0.0),
             region: Vec::new(),
+            related: Vec::new(),
         };
         let setups = |model: DelayModel, ways: &[NodeId]| {
             let mut timing = timing.clone();
@@ -3483,6 +3611,7 @@ mod tests {
             clock_region: Vec::new(),
             region_margin: (0.0, 0.0),
             region: Vec::new(),
+            related: Vec::new(),
         };
         let on = |model: DelayModel| {
             let mut timing = timing.clone();
@@ -4895,6 +5024,184 @@ mod tests {
             };
             close((names[d].clone(), timing.periods[d]), want_name, want);
         }
+    }
+
+    /// **Two outputs of one clock manager are related, and nothing else is.**
+    /// An MMCM `m` on the pad clock `ref` (10 ns), multiplying by 6 and
+    /// dividing `CLKOUT0` by 6 (10 ns, through a global buffer) and `CLKOUT1`
+    /// by 12 (20 ns), a second MMCM `n` on the same pad with the same
+    /// `CLKOUT0`, and a flip-flop on each and on `ref` itself. `m.out0` and
+    /// `m.out1` are related both ways at 10 ns, and no other pair is: not
+    /// `n.out0` and `m.out0`, of one period from one pad but through two
+    /// managers, whose phases against each other nothing here knows, and
+    /// not `ref` and either manager's output, which the manager's
+    /// compensation relates in a way this does not model. With `CLKOUT1`
+    /// shifted 90 degrees (5 ns of its 20) the relation is 5 ns both ways;
+    /// with `CLKOUT0B` in place of `CLKOUT0`, half a period late (5 ns of
+    /// 10), 5 ns both ways too, against 10 for the true output; and through a
+    /// buffer choosing between `CLKOUT0` and `CLKOUT1`, whose output is either,
+    /// no relation is left.
+    ///
+    /// Would catch two managers' outputs related because they share a pad or
+    /// a period, a manager's input related to its outputs, a phase or an
+    /// inversion not read, or a clock multiplexer looked through; would not
+    /// catch UG472's account of the outputs' common edge being wrong about a
+    /// part, which nothing here measured.
+    #[test]
+    fn outputs_of_one_clock_manager_are_related_and_nothing_else_is() {
+        use crate::ir::{Attrs, Cell, CellKind, Name};
+        let pin = |instance: usize, role: &str, output: bool, signal: usize| NetPin {
+            instance,
+            port: role.to_uppercase(),
+            bit: 0,
+            role: role.to_owned(),
+            output,
+            signal: Some(signal),
+            constant: None,
+        };
+        let mut map = crate::source::SourceMap::new();
+        let file = map.add("t.rcf", "").unwrap();
+        let mut design = Design::new();
+        let top = design.add_module(crate::ir::Module::new(
+            "t",
+            crate::source::Span::new(file, 0, 0),
+        ));
+        let mut params = Attrs::new();
+        params.set("CLKFBOUT_MULT_F", "6.0");
+        params.set("CLKOUT0_DIVIDE_F", "6.0");
+        params.set("CLKOUT1_DIVIDE", 12i64);
+        let mut cells = Vec::new();
+        for (name, params) in [("pad", Attrs::new()), ("m", params.clone()), ("n", params)] {
+            cells.push(design.modules[top].cells.push(Cell {
+                name: Name::new(name),
+                kind: CellKind::Blackbox(Name::new("MMCME2_ADV")),
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                params,
+                attrs: Attrs::new(),
+                span: crate::source::Span::new(file, 0, 0),
+            }));
+        }
+        let instance = |cell: CellId, name: &str, kind: &str, pins: Vec<usize>| Instance {
+            cell,
+            name: name.to_owned(),
+            primitive: String::new(),
+            kind: kind.to_owned(),
+            pins,
+            pin: None,
+        };
+        // Signals: 0 `ref`, 1 m.out0, 2 it buffered, 3 m.out1, 4 n.out0,
+        // 5 to 8 the flip-flops' outputs.
+        let pins = vec![
+            pin(0, "din", true, 0),
+            pin(1, "ref", false, 0),
+            pin(1, "out0", true, 1),
+            pin(1, "out1", true, 3),
+            pin(2, "i", false, 1),
+            pin(2, "o", true, 2),
+            pin(3, "ref", false, 0),
+            pin(3, "out0", true, 4),
+            pin(4, "clk", false, 2),
+            pin(4, "q", true, 5),
+            pin(5, "clk", false, 3),
+            pin(5, "q", true, 6),
+            pin(6, "clk", false, 4),
+            pin(6, "q", true, 7),
+            pin(7, "clk", false, 0),
+            pin(7, "q", true, 8),
+        ];
+        let signal = |name: &str, driver: usize, sinks: Vec<usize>| Signal {
+            name: name.to_owned(),
+            driver: Some(driver),
+            sinks,
+        };
+        let netlist = Netlist {
+            instances: vec![
+                instance(cells[0], "ref$io0", "io", vec![0]),
+                instance(cells[1], "m", "mmcm", vec![1, 2, 3]),
+                instance(cells[0], "bufg", "gb", vec![4, 5]),
+                instance(cells[2], "n", "mmcm", vec![6, 7]),
+                instance(cells[0], "on_m0", "ff", vec![8, 9]),
+                instance(cells[0], "on_m1", "ff", vec![10, 11]),
+                instance(cells[0], "on_n0", "ff", vec![12, 13]),
+                instance(cells[0], "on_ref", "ff", vec![14, 15]),
+            ],
+            signals: vec![
+                signal("ref", 0, vec![1, 6, 14]),
+                signal("m_out0", 2, vec![4]),
+                signal("clk0", 5, vec![8]),
+                signal("m_out1", 3, vec![10]),
+                signal("n_out0", 7, vec![12]),
+                signal("a", 9, vec![]),
+                signal("b", 11, vec![]),
+                signal("c", 13, vec![]),
+                signal("d", 15, vec![]),
+            ],
+            pins,
+            off_fabric: Vec::new(),
+            sterilises: Vec::new(),
+            gate_inverted: Vec::new(),
+        };
+        let mut diags = crate::diag::Diagnostics::new();
+        let constraints =
+            Constraints::parse("create_clock -name ref -period 10 ref\n", file, &mut diags);
+        assert!(!diags.has_errors());
+        // Each relation as (launch, capture, ns), by the domains' names.
+        let related = |design: &Design, netlist: &Netlist| -> Vec<(String, String, f64)> {
+            let (timing, names) = place_timing(
+                design,
+                top,
+                netlist,
+                &constraints,
+                DelayModel::Legacy,
+                SpeedGrade::Three,
+            );
+            assert_eq!(names.len(), 4, "{names:?}");
+            let mut out: Vec<(String, String, f64)> = timing
+                .related
+                .iter()
+                .map(|r| (names[r.launch].clone(), names[r.capture].clone(), r.setup))
+                .collect();
+            out.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+            out
+        };
+        let expect = |got: Vec<(String, String, f64)>, want: &[(&str, &str, f64)]| {
+            assert_eq!(got.len(), want.len(), "{got:?}");
+            for (g, w) in got.iter().zip(want) {
+                assert!(
+                    g.0 == w.0 && g.1 == w.1 && (g.2 - w.2).abs() < 1e-9,
+                    "{got:?}, wanted {want:?}"
+                );
+            }
+        };
+        expect(
+            related(&design, &netlist),
+            &[("m.out0", "m.out1", 10.0), ("m.out1", "m.out0", 10.0)],
+        );
+
+        let mut shifted = design.clone();
+        let m = shifted.modules[top].cells.get_mut(cells[1]).unwrap();
+        m.params.set("CLKOUT1_PHASE", "90.0");
+        expect(
+            related(&shifted, &netlist),
+            &[("m.out0", "m.out1", 5.0), ("m.out1", "m.out0", 5.0)],
+        );
+
+        let mut inverted = netlist.clone();
+        inverted.pins[2].role = "out0b".to_owned();
+        expect(
+            related(&design, &inverted),
+            &[("m.out0b", "m.out1", 5.0), ("m.out1", "m.out0b", 5.0)],
+        );
+
+        // A `BUFGMUX` of `CLKOUT0` and `CLKOUT1`: timed as the faster, and
+        // related to nothing.
+        let mut muxed = netlist.clone();
+        let extra = muxed.pins.len();
+        muxed.pins.push(pin(2, "i1", false, 3));
+        muxed.instances[2].pins.push(extra);
+        muxed.signals[3].sinks.push(extra);
+        expect(related(&design, &muxed), &[]);
     }
 
     /// **An input delay's arc is Vivado's timer's**, within 1.5 ps, on every

@@ -9931,9 +9931,11 @@ pub enum PathDomain {
 /// **The delays are an estimate.** A connection's is a straight line in
 /// its tile distance (`wire`), fitted by the caller to what its router
 /// made of a placement; a cell's is a number the caller chose. Paths are
-/// timed within a domain only: one that crosses from one clock to another
-/// is taken to be synchronised, which is what a design's own constraints
-/// usually say of it and what this cannot check.
+/// timed within a domain, and between two domains only where
+/// [`PlaceTiming::related`] says their clocks are related (two outputs of
+/// one clock manager): any other path that crosses from one clock to
+/// another is taken to be synchronised, which is what a design's own
+/// constraints usually say of it and what this cannot check.
 ///
 /// Each of [`PlaceTiming::rounds`] estimates every connection's
 /// criticality — one less its slack over its domain's period, as VPR's
@@ -10067,7 +10069,86 @@ pub struct PlaceTiming {
     /// filled by [`PlaceTiming::skew_from`], and empty, or past its end, or
     /// [`NO_CLOCK_REGION`], for none.
     pub region: Vec<u16>,
+    /// The pairs of domains whose clocks are related, so that a path from a
+    /// register of one to a register of the other is timed, against the
+    /// least time from a launching edge to the next capturing edge
+    /// ([`setup_relation`]). Empty for none: every path between two domains
+    /// is then untimed, as it was before 2026-12-10.
+    ///
+    /// Such a path is timed in its capture domain, as a path given several
+    /// periods is: its arrival is scaled to that domain's period by the
+    /// ratio of the period to its relation, so the domain's longest path,
+    /// and the verdict read from it, includes the crossings into it.
+    pub related: Vec<ClockRelation>,
 }
+
+/// Two domains of [`PlaceTiming::periods`] whose clocks are related, in one
+/// direction: see [`PlaceTiming::related`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClockRelation {
+    /// The domain that launches.
+    pub launch: usize,
+    /// The domain that captures.
+    pub capture: usize,
+    /// The least time from an active edge of the launching clock to the next
+    /// active edge of the capturing one, ns: what a path from one to the
+    /// other has, as [`setup_relation`] works it out.
+    pub setup: f64,
+}
+
+/// The setup relation between two clocks: the least time, in ns, from an
+/// active edge of the launching clock to the next active edge of the
+/// capturing clock strictly after it, over every launching edge of their
+/// common period. Each clock is `(period, phase)`, the phase being when its
+/// first active edge comes, in ns, against an edge the two share at time
+/// zero.
+///
+/// `None` when the two periods have no common period of at most
+/// [`RELATION_EDGES`] edges of either (to a part in a million), or a period
+/// is not a positive number: two clocks with no common period have no
+/// worst case to time against, and a path between them is left untimed.
+///
+/// One clock against itself is its period. 12 ns against 6 ns, edge
+/// aligned, is 6 ns both ways; 10 ns against 4 ns is 2 ns both ways (the
+/// launch at 10 is captured at 12, and the launch at 8 at 10); a clock
+/// against its own inversion is half its period.
+#[must_use]
+pub fn setup_relation(launch: (f64, f64), capture: (f64, f64)) -> Option<f64> {
+    let (ta, pa) = launch;
+    let (tb, pb) = capture;
+    if !(ta.is_finite() && tb.is_finite() && pa.is_finite() && pb.is_finite())
+        || ta <= 0.0
+        || tb <= 0.0
+    {
+        return None;
+    }
+    // The fewest launching edges after which both clocks are where they
+    // started: `q × ta = p × tb`.
+    let q = (1..=RELATION_EDGES).find(|q| {
+        let p = (f64::from(*q) * ta / tb).round();
+        p >= 1.0
+            && p <= f64::from(RELATION_EDGES)
+            && (f64::from(*q) * ta - p * tb).abs() <= 1e-6 * ta.max(tb)
+    })?;
+    let eps = 1e-9 * ta.max(tb);
+    let pb = pb.rem_euclid(tb);
+    let mut least = f64::INFINITY;
+    for k in 0..q {
+        let at = pa.rem_euclid(ta) + f64::from(k) * ta;
+        // The first capturing edge strictly after `at`.
+        let m = ((at - pb) / tb + eps / tb).floor() + 1.0;
+        let mut edge = pb + m * tb;
+        if edge <= at + eps {
+            edge += tb;
+        }
+        least = least.min(edge - at);
+    }
+    least.is_finite().then_some(least)
+}
+
+/// The most edges of either clock [`setup_relation`] looks over for their
+/// common period.
+pub const RELATION_EDGES: u32 = 1000;
 
 /// What [`PlaceTiming::pin_delays`] holds: delays of single pins in place of
 /// their instance's [`PlaceTiming::launch`], [`PlaceTiming::capture`] and
@@ -10648,17 +10729,40 @@ fn analyse_paths_against(
         // lose.
         let cycles_of =
             |index: usize| f64::from(timing.cycles.get(index).copied().unwrap_or(1).max(1));
-        let groups = [false, true].into_iter().flat_map(|multi| {
-            [(false, false), (true, false), (false, true), (true, true)]
-                .map(|(from_pad, to_pad)| (from_pad, to_pad, multi))
-        });
-        for (from_pad, to_pad, multi) in groups {
+        // And the paths into this domain from each domain whose clock is
+        // related to its own (`PlaceTiming::related`), register to register,
+        // each pair a group of its own.
+        let groups = [false, true]
+            .into_iter()
+            .flat_map(|multi| {
+                [(false, false), (true, false), (false, true), (true, true)].map(
+                    |(from_pad, to_pad)| PathGroup {
+                        launch: domain,
+                        from_pad,
+                        to_pad,
+                        multi: Some(multi),
+                        setup: None,
+                    },
+                )
+            })
+            .chain(crossings_into(timing, domain));
+        for group in groups {
+            let PathGroup {
+                launch: launch_domain,
+                from_pad,
+                to_pad,
+                multi,
+                setup,
+            } = group;
             let ends = |index: usize| {
                 here(index)
                     && !flag(&timing.untimed_to, index)
                     && pad(index) == to_pad
-                    && (cycles_of(index) > 1.0) == multi
+                    && multi.is_none_or(|multi| (cycles_of(index) > 1.0) == multi)
             };
+            // What an endpoint's path may take, in periods: its cycles, or
+            // across, its relation and any further cycles of this domain's.
+            let periods_of = |index: usize| group_periods(setup, cycles_of(index), *period);
             if !(0..netlist.instances.len()).any(ends) {
                 continue;
             }
@@ -10675,7 +10779,7 @@ fn analyse_paths_against(
                         timing,
                         order,
                         wires,
-                        domain,
+                        launch_domain,
                         &|instance| pad(instance) == from_pad,
                         *view,
                     )
@@ -10699,7 +10803,7 @@ fn analyse_paths_against(
                     {
                         let at = input_arrival(*pin, arrival) + timing.capture_at(index, *pin);
                         if at.is_finite() {
-                            longest = longest.max(at / cycles_of(index));
+                            longest = longest.max(at / periods_of(index));
                         }
                     }
                 }
@@ -10732,7 +10836,7 @@ fn analyse_paths_against(
                             && timing.pin_in(index, *pin, domain)
                         {
                             required[*pin] =
-                                cycles_of(index) * span - timing.capture_at(index, *pin);
+                                periods_of(index) * span - timing.capture_at(index, *pin);
                         }
                     }
                 }
@@ -10805,6 +10909,44 @@ fn analyse_paths_against(
         },
         round,
     )
+}
+
+/// One path group of [`analyse_paths_against`]: the paths from the domain
+/// `launch`, from pads or not, to pads or not, of one period or of several
+/// (`None` for either), and across from a related domain with its relation.
+#[derive(Clone, Copy, Debug)]
+struct PathGroup {
+    launch: usize,
+    from_pad: bool,
+    to_pad: bool,
+    multi: Option<bool>,
+    setup: Option<f64>,
+}
+
+/// The groups of the paths into `domain` from each domain related to it:
+/// register to register, as a pad's paths are timed in its own domain.
+fn crossings_into(timing: &PlaceTiming, domain: usize) -> impl Iterator<Item = PathGroup> + '_ {
+    timing
+        .related
+        .iter()
+        .filter(move |r| r.capture == domain && r.launch != domain && r.setup > 0.0)
+        .map(|r| PathGroup {
+            launch: r.launch,
+            from_pad: false,
+            to_pad: false,
+            multi: None,
+            setup: Some(r.setup),
+        })
+}
+
+/// How many of its domain's periods (`period`) a path may take: `cycles`
+/// within the domain, and from a related one its relation `setup` and
+/// `cycles - 1` periods more, as a multicycle moves the capturing edge.
+fn group_periods(setup: Option<f64>, cycles: f64, period: f64) -> f64 {
+    match setup {
+        Some(setup) if period > 0.0 => (setup + (cycles - 1.0) * period) / period,
+        _ => cycles,
+    }
 }
 
 /// Every output pin's arrival in one domain, in nanoseconds, over the
@@ -10965,34 +11107,66 @@ pub fn worst_path(
 
 /// The paths to every endpoint of `domain` later than it is allowed, the
 /// latest first, at most `limit` of them, each as [`worst_path`] traces
-/// one: back from the endpoint through the latest input at each cell.
+/// one: back from the endpoint through the latest input at each cell. Each
+/// with the time it is allowed, ns: its period times its cycles, or for a
+/// path from a related domain ([`PlaceTiming::related`]) its relation, and
+/// traced back through that domain's arrivals.
 pub fn late_paths(
     netlist: &Netlist,
     timing: &PlaceTiming,
     wire: &[f64],
     domain: usize,
     limit: usize,
-) -> Vec<Vec<PathStep>> {
+) -> Vec<(f64, Vec<PathStep>)> {
     let order = timing_order(netlist, timing);
+    let pad = |instance: usize| netlist.instances[instance].kind == "io";
     let here = |instance: usize| timing.touches(netlist, instance, domain);
     let ends =
         |index: usize| here(index) && !timing.untimed_to.get(index).copied().unwrap_or(false);
     let views = timing.views(netlist.instances.len(), &ends);
-    let arrivals: Vec<Vec<f64>> = views
-        .iter()
-        .map(|view| domain_arrival(netlist, timing, &order, wire, domain, &|_| true, *view))
-        .collect();
-    let mut late: Vec<(usize, f64, f64)> = endpoint_arrivals(netlist, timing, wire)
+    let mut late: Vec<EndpointCheck> = endpoint_checks(netlist, timing, wire)
         .into_iter()
-        .filter(|(_, d, at, required)| *d == domain && at > required)
-        .map(|(pin, _, at, required)| (pin, at, at - required))
+        .filter(|c| c.capture == domain && c.at > c.required)
         .collect();
-    late.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+    late.sort_by(|a, b| {
+        (b.at - b.required)
+            .total_cmp(&(a.at - a.required))
+            .then(a.pin.cmp(&b.pin))
+            .then(a.launch.cmp(&b.launch))
+    });
     late.truncate(limit);
+    // Each launching domain's arrivals in each view, worked out once.
+    let mut arrivals: BTreeMap<usize, Vec<Vec<f64>>> = BTreeMap::new();
     late.into_iter()
-        .map(|(pin, at, _)| {
-            let view = timing.view_index(&views, netlist.pins[pin].instance);
-            trace_back(netlist, timing, wire, &arrivals[view], views[view], pin, at)
+        .map(|check| {
+            let across = check.launch != domain;
+            let each = arrivals.entry(check.launch).or_insert_with(|| {
+                views
+                    .iter()
+                    .map(|view| {
+                        domain_arrival(
+                            netlist,
+                            timing,
+                            &order,
+                            wire,
+                            check.launch,
+                            &|instance| !across || !pad(instance),
+                            *view,
+                        )
+                    })
+                    .collect()
+            });
+            let view = timing.view_index(&views, netlist.pins[check.pin].instance);
+            let path = trace_back(
+                netlist,
+                timing,
+                wire,
+                &each[view],
+                views[view],
+                check.pin,
+                check.at,
+            );
+            (check.required, path)
         })
         .collect()
 }
@@ -11075,46 +11249,228 @@ fn trace_back(
 /// connection's delay as [`path_criticality`] takes it: `(the endpoint
 /// pin, its domain, its arrival with its capture time, the period times
 /// its cycles)`, an endpoint no path reaches left out. What a summary of
-/// where a design is late is drawn from.
+/// where a design is late is drawn from. An endpoint of a domain that a
+/// related domain's registers reach ([`PlaceTiming::related`]) is there
+/// once more for those paths, against their relation: see
+/// [`endpoint_checks`].
 pub fn endpoint_arrivals(
     netlist: &Netlist,
     timing: &PlaceTiming,
     wire: &[f64],
 ) -> Vec<(usize, usize, f64, f64)> {
+    endpoint_checks(netlist, timing, wire)
+        .into_iter()
+        .map(|c| (c.pin, c.capture, c.at, c.required))
+        .collect()
+}
+
+/// One endpoint's check: see [`endpoint_checks`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndpointCheck {
+    /// The endpoint pin, as an index into [`Netlist::pins`].
+    pub pin: usize,
+    /// The domain whose paths reach it: its own, or a related one's.
+    pub launch: usize,
+    /// Its own domain.
+    pub capture: usize,
+    /// The latest path's arrival, with the capture time, in ns after the
+    /// launching edge.
+    pub at: f64,
+    /// When it has to be there, in ns after the launching edge: the period
+    /// times its cycles, or across, the relation and any further cycles.
+    pub required: f64,
+}
+
+/// [`endpoint_arrivals`] with the domain each check's paths are launched in:
+/// every endpoint against its own domain's paths, and against each related
+/// domain's ([`PlaceTiming::related`]) register-to-register paths as well,
+/// in the order of the domains and then of the relations.
+pub fn endpoint_checks(
+    netlist: &Netlist,
+    timing: &PlaceTiming,
+    wire: &[f64],
+) -> Vec<EndpointCheck> {
     let order = timing_order(netlist, timing);
     let wire_of = |pin: usize| wire.get(pin).copied().unwrap_or(0.0);
     let cycles_of = |index: usize| f64::from(timing.cycles.get(index).copied().unwrap_or(1).max(1));
+    let pad = |instance: usize| netlist.instances[instance].kind == "io";
     let mut out = Vec::new();
     for (domain, period) in timing.periods.iter().enumerate() {
         let here = |instance: usize| timing.touches(netlist, instance, domain);
         let ends =
             |index: usize| here(index) && !timing.untimed_to.get(index).copied().unwrap_or(false);
         let views = timing.views(netlist.instances.len(), &ends);
-        let arrivals: Vec<Vec<f64>> = views
-            .iter()
-            .map(|view| domain_arrival(netlist, timing, &order, wire, domain, &|_| true, *view))
-            .collect();
-        for (index, inst) in netlist.instances.iter().enumerate() {
-            if !ends(index) {
-                continue;
-            }
-            let arrival = &arrivals[timing.view_index(&views, index)];
-            for pin in &inst.pins {
-                if netlist.pins[*pin].output
-                    || !timing.ends_at(*pin)
-                    || !timing.pin_in(index, *pin, domain)
-                {
+        let own = PathGroup {
+            launch: domain,
+            from_pad: false,
+            to_pad: false,
+            multi: None,
+            setup: None,
+        };
+        for group in std::iter::once(own).chain(crossings_into(timing, domain)) {
+            let across = group.setup.is_some();
+            let arrivals: Vec<Vec<f64>> = views
+                .iter()
+                .map(|view| {
+                    domain_arrival(
+                        netlist,
+                        timing,
+                        &order,
+                        wire,
+                        group.launch,
+                        &|instance| !across || !pad(instance),
+                        *view,
+                    )
+                })
+                .collect();
+            for (index, inst) in netlist.instances.iter().enumerate() {
+                if !ends(index) || (across && pad(index)) {
                     continue;
                 }
-                let at = input_arrival(netlist, arrival, &wire_of, *pin)
-                    + timing.capture_at(index, *pin);
-                if at.is_finite() {
-                    out.push((*pin, domain, at, cycles_of(index) * period));
+                let arrival = &arrivals[timing.view_index(&views, index)];
+                for pin in &inst.pins {
+                    if netlist.pins[*pin].output
+                        || !timing.ends_at(*pin)
+                        || !timing.pin_in(index, *pin, domain)
+                    {
+                        continue;
+                    }
+                    let at = input_arrival(netlist, arrival, &wire_of, *pin)
+                        + timing.capture_at(index, *pin);
+                    if at.is_finite() {
+                        out.push(EndpointCheck {
+                            pin: *pin,
+                            launch: group.launch,
+                            capture: domain,
+                            at,
+                            required: group_periods(group.setup, cycles_of(index), *period)
+                                * period,
+                        });
+                    }
                 }
             }
         }
     }
     out
+}
+
+/// The paths between two domains, for each ordered pair of domains that
+/// has any: see [`clock_crossings`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClockCrossing {
+    /// The domain that launches.
+    pub launch: usize,
+    /// The domain that captures.
+    pub capture: usize,
+    /// For two related domains ([`PlaceTiming::related`]), the relation the
+    /// paths are timed against, ns; `None` for two domains not known to be
+    /// related, whose paths are not timed.
+    pub setup: Option<f64>,
+    /// How many endpoints of the capturing domain a register of the
+    /// launching one reaches.
+    pub endpoints: usize,
+    /// The latest of those paths, with the capture time, ns after the
+    /// launching edge.
+    pub latest: f64,
+    /// For related domains, the least slack of those paths, ns: the
+    /// required time less the arrival, negative when one is late.
+    pub slack: Option<f64>,
+}
+
+/// Every pair of domains with a path from a register of one to a register of
+/// the other, timed or not: for a related pair, what [`endpoint_checks`]
+/// times across; for any other, what the paths would take if they were
+/// timed, which nothing asks of them. Sorted by the launching domain and
+/// then the capturing one.
+///
+/// The paths of a pair not related are the launching domain's arrival with
+/// no clock region charged ([`PlaceTiming::region_margin`]), since nothing is
+/// required of them; a related pair's are what the verdict reads.
+pub fn clock_crossings(
+    netlist: &Netlist,
+    timing: &PlaceTiming,
+    wire: &[f64],
+) -> Vec<ClockCrossing> {
+    let order = timing_order(netlist, timing);
+    let wire_of = |pin: usize| wire.get(pin).copied().unwrap_or(0.0);
+    let pad = |instance: usize| netlist.instances[instance].kind == "io";
+    let mut pairs: BTreeMap<(usize, usize), ClockCrossing> = BTreeMap::new();
+    for check in endpoint_checks(netlist, timing, wire) {
+        if check.launch == check.capture {
+            continue;
+        }
+        let setup = timing
+            .related
+            .iter()
+            .find(|r| r.launch == check.launch && r.capture == check.capture)
+            .map(|r| r.setup);
+        let entry = pairs
+            .entry((check.launch, check.capture))
+            .or_insert(ClockCrossing {
+                launch: check.launch,
+                capture: check.capture,
+                setup,
+                endpoints: 0,
+                latest: f64::NEG_INFINITY,
+                slack: Some(f64::INFINITY),
+            });
+        entry.endpoints += 1;
+        entry.latest = entry.latest.max(check.at);
+        entry.slack = entry.slack.map(|s| s.min(check.required - check.at));
+    }
+    let domains = timing.periods.len();
+    let related = |a: usize, b: usize| {
+        timing
+            .related
+            .iter()
+            .any(|r| r.launch == a && r.capture == b && r.setup > 0.0)
+    };
+    for launch in 0..domains {
+        if !(0..domains).any(|b| b != launch && !related(launch, b)) {
+            continue;
+        }
+        let arrival = domain_arrival(
+            netlist,
+            timing,
+            &order,
+            wire,
+            launch,
+            &|instance| !pad(instance),
+            None,
+        );
+        for (index, inst) in netlist.instances.iter().enumerate() {
+            if pad(index) || timing.untimed_to.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            for pin in &inst.pins {
+                if netlist.pins[*pin].output || !timing.ends_at(*pin) {
+                    continue;
+                }
+                let Some(PathDomain::Clock(capture)) = timing.domain_of_pin(index, *pin) else {
+                    continue;
+                };
+                if capture == launch || related(launch, capture) {
+                    continue;
+                }
+                let at = input_arrival(netlist, &arrival, &wire_of, *pin)
+                    + timing.capture_at(index, *pin);
+                if !at.is_finite() {
+                    continue;
+                }
+                let entry = pairs.entry((launch, capture)).or_insert(ClockCrossing {
+                    launch,
+                    capture,
+                    setup: None,
+                    endpoints: 0,
+                    latest: f64::NEG_INFINITY,
+                    slack: None,
+                });
+                entry.endpoints += 1;
+                entry.latest = entry.latest.max(at);
+            }
+        }
+    }
+    pairs.into_values().collect()
 }
 
 /// One pad's latest timed path: see [`pad_paths`].
@@ -11670,6 +12026,7 @@ mod tests {
             clock_region: Vec::new(),
             region_margin: (0.0, 0.0),
             region: Vec::new(),
+            related: Vec::new(),
         };
         (graph, netlist, placement, timing)
     }
@@ -11761,6 +12118,7 @@ mod tests {
             clock_region: Vec::new(),
             region_margin: (0.0, 0.0),
             region: Vec::new(),
+            related: Vec::new(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[end] = 5.6;
@@ -11775,6 +12133,165 @@ mod tests {
             "0.3 + 5.6 + 0.1 ns, in the fast domain"
         );
         assert!(critical[end] > 0.9, "{critical:?}");
+    }
+
+    /// **[`setup_relation`] is the least time from a launching edge to the
+    /// next capturing edge over the two clocks' common period.** Worked by
+    /// hand: one clock against itself is its period; 12 ns and 6 ns, edge
+    /// aligned (`examples/snes`'s console and ROM clocks), 6 ns both ways;
+    /// 10 ns and 4 ns, 2 ns both ways (a launch at 10 is captured at 12, and
+    /// one at 8 at 10); a clock against its own inversion half its period;
+    /// 10 ns against 10 ns shifted 90 degrees (2.5 ns) 2.5 ns one way and 7.5
+    /// the other; 6 ns launching into 12 ns shifted by 3 ns, 3 ns (the
+    /// launch at 0 is captured at 3), and back 3 ns (the launch at 3 at 6);
+    /// a negative phase taken modulo the period; and two periods with no
+    /// common period in reach, or a period that is no positive number, no
+    /// relation at all.
+    ///
+    /// Would catch the next edge taken at or before the launch (a relation
+    /// of zero, or the period, for edge-aligned clocks), only the first
+    /// launching edge looked at (10 ns into 4 would be 4, not 2), or the
+    /// phase applied to the wrong clock; would not catch a manager's phase
+    /// read wrongly off its parameters, which `xray::timing`'s tests are for.
+    #[test]
+    fn the_setup_relation_is_the_least_edge_to_next_edge() {
+        let close = |got: Option<f64>, want: f64| {
+            assert!(
+                got.is_some_and(|g| (g - want).abs() < 1e-9),
+                "{got:?}, wanted {want}"
+            );
+        };
+        close(setup_relation((10.0, 0.0), (10.0, 0.0)), 10.0);
+        close(setup_relation((12.0, 0.0), (6.0, 0.0)), 6.0);
+        close(setup_relation((6.0, 0.0), (12.0, 0.0)), 6.0);
+        close(setup_relation((10.0, 0.0), (4.0, 0.0)), 2.0);
+        close(setup_relation((4.0, 0.0), (10.0, 0.0)), 2.0);
+        close(setup_relation((10.0, 0.0), (10.0, 5.0)), 5.0);
+        close(setup_relation((10.0, 5.0), (10.0, 0.0)), 5.0);
+        close(setup_relation((10.0, 0.0), (10.0, 2.5)), 2.5);
+        close(setup_relation((10.0, 2.5), (10.0, 0.0)), 7.5);
+        close(setup_relation((6.0, 0.0), (12.0, 3.0)), 3.0);
+        close(setup_relation((12.0, 3.0), (6.0, 0.0)), 3.0);
+        close(setup_relation((10.0, 0.0), (10.0, -2.5)), 7.5);
+        // 83.333 MHz and 166.67 MHz as a PLL divides them: 6 × 2 and 6.
+        close(setup_relation((12.0, 0.0), (6.0, 0.0)), 6.0);
+        // Thirds: 7.5 ns and 5 ns, a common period of 15, worst 2.5 ns.
+        close(setup_relation((7.5, 0.0), (5.0, 0.0)), 2.5);
+        close(setup_relation((5.0, 0.0), (7.5, 0.0)), 2.5);
+        assert_eq!(
+            setup_relation((1.0, 0.0), (std::f64::consts::PI, 0.0)),
+            None
+        );
+        assert_eq!(setup_relation((0.0, 0.0), (4.0, 0.0)), None);
+        assert_eq!(setup_relation((f64::NAN, 0.0), (4.0, 0.0)), None);
+    }
+
+    /// **A path between two related domains is timed in the capturing one,
+    /// against their relation, and between two that are not, it is not.**
+    /// The chain of the test before: a register of a 10 ns domain (1)
+    /// reaching one of a 4 ns domain (0), 0.3 + 5.6 + 0.1 = 6.0 ns. Unrelated,
+    /// neither domain has it, and nothing on it is critical. Related from 1
+    /// to 0 at 2 ns (`setup_relation` of 10 into 4), it is the 4 ns domain's
+    /// latest path, scaled by 4 / 2 to 12 ns of 4, its connection critical,
+    /// its endpoint 6.0 ns of 2.0, late, traced back from the 10 ns
+    /// register, and [`clock_crossings`] reports the pair with that slack.
+    /// Related only the other way (0 to 1), still untimed, and reported as
+    /// such. Given two cycles at its end, the path has 2 + 4 ns, and is
+    /// 6.0 × 4 / 6 = 4 ns of the domain's 4.
+    ///
+    /// Would catch a crossing launched from the capturing domain's registers
+    /// (nothing reached), a relation applied in the wrong direction, the
+    /// arrival not scaled into the capturing domain's terms, a crossing
+    /// left out of the criticality the placement weighs, or a multicycle on
+    /// a crossing ignored; would not catch two clocks called related that
+    /// are not, which is `xray::timing::manager_origin`'s to decide.
+    #[test]
+    fn a_path_between_related_domains_is_timed_against_their_relation() {
+        let netlist = chain(2);
+        let start = netlist.signals[0].driver.unwrap();
+        let end = netlist.signals[0].sinks[0];
+        let mut pins = vec![PinTiming::Ignored; netlist.pins.len()];
+        pins[start] = PinTiming::Start;
+        pins[end] = PinTiming::End;
+        let timing = |related: Vec<ClockRelation>, cycles: Vec<u32>| PlaceTiming {
+            pins: pins.clone(),
+            cell: vec![0.0, 0.0],
+            launch: vec![0.3, 0.0],
+            capture: vec![0.0, 0.1],
+            domain: vec![PathDomain::Clock(1), PathDomain::Clock(0)],
+            periods: vec![4.0, 10.0],
+            wire: (0.2, 0.1, 0.0),
+            rounds: 1,
+            weight: 8.0,
+            exponent: 3,
+            reaches: Vec::new(),
+            cycles,
+            untimed_from: Vec::new(),
+            untimed_to: Vec::new(),
+            frozen: vec![false; 2],
+            pin_domain: Vec::new(),
+            pin_delays: PinDelays::default(),
+            local_wire: None,
+            local: Vec::new(),
+            clock: Vec::new(),
+            skew: Vec::new(),
+            bel_launch: Vec::new(),
+            clock_region: Vec::new(),
+            region_margin: (0.0, 0.0),
+            region: Vec::new(),
+            related,
+        };
+        let mut wire = vec![0.0; netlist.pins.len()];
+        wire[end] = 5.6;
+        let relation = |launch: usize, capture: usize| ClockRelation {
+            launch,
+            capture,
+            setup: setup_relation((10.0, 0.0), (4.0, 0.0)).unwrap(),
+        };
+
+        let unrelated = timing(Vec::new(), Vec::new());
+        let (critical, longest) = path_criticality(&netlist, &unrelated, &wire);
+        assert_eq!(longest, vec![0, 0], "the crossing is in neither domain");
+        assert_eq!(critical[end], 0.0);
+        assert!(endpoint_checks(&netlist, &unrelated, &wire).is_empty());
+        let untimed = clock_crossings(&netlist, &unrelated, &wire);
+        assert_eq!(untimed.len(), 1, "{untimed:?}");
+        assert_eq!((untimed[0].launch, untimed[0].capture), (1, 0));
+        assert_eq!((untimed[0].setup, untimed[0].slack), (None, None));
+        assert!((untimed[0].latest - 6.0).abs() < 1e-9, "{untimed:?}");
+
+        let related = timing(vec![relation(1, 0)], Vec::new());
+        let (critical, longest) = path_criticality(&netlist, &related, &wire);
+        assert_eq!(longest, vec![12000, 0], "6 ns of 2, as 12 of 4");
+        assert!(critical[end] > 0.9, "{critical:?}");
+        let checks = endpoint_checks(&netlist, &related, &wire);
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        assert_eq!(
+            (checks[0].pin, checks[0].launch, checks[0].capture),
+            (end, 1, 0)
+        );
+        assert!((checks[0].at - 6.0).abs() < 1e-9 && (checks[0].required - 2.0).abs() < 1e-9);
+        let late = late_paths(&netlist, &related, &wire, 0, 8);
+        assert_eq!(late.len(), 1);
+        assert!((late[0].0 - 2.0).abs() < 1e-9);
+        assert_eq!(
+            late[0].1.iter().map(|s| s.pin).collect::<Vec<_>>(),
+            vec![start, end]
+        );
+        let crossings = clock_crossings(&netlist, &related, &wire);
+        assert_eq!(crossings.len(), 1, "{crossings:?}");
+        assert_eq!(crossings[0].setup, Some(2.0));
+        assert_eq!(crossings[0].endpoints, 1);
+        assert!(crossings[0].slack.is_some_and(|s| (s + 4.0).abs() < 1e-9));
+
+        let backwards = timing(vec![relation(0, 1)], Vec::new());
+        let (_, longest) = path_criticality(&netlist, &backwards, &wire);
+        assert_eq!(longest, vec![0, 0], "related the other way only");
+        assert_eq!(clock_crossings(&netlist, &backwards, &wire)[0].setup, None);
+
+        let two = timing(vec![relation(1, 0)], vec![1, 2]);
+        let (_, longest) = path_criticality(&netlist, &two, &wire);
+        assert_eq!(longest, vec![4000, 0], "6 ns of 2 + 4, as 4 of 4");
     }
 
     /// **A paired table's two halves are timed apart, so a path through both
@@ -11892,6 +12409,7 @@ mod tests {
             clock_region: Vec::new(),
             region_margin: (0.0, 0.0),
             region: Vec::new(),
+            related: Vec::new(),
         };
         let wire = vec![0.0; netlist.pins.len()];
         let (_, cut) = path_criticality(&netlist, &timing, &wire);
@@ -12172,9 +12690,11 @@ mod tests {
         }
         let late = late_paths(&netlist, &timing, &wire, 0, usize::MAX);
         assert_eq!(late.len(), 1);
-        assert_eq!(late[0], worst_path(&netlist, &timing, &wire, 0));
+        assert_eq!(late[0].1, worst_path(&netlist, &timing, &wire, 0));
+        // Allowed its domain's one period of 5 ns.
+        assert!((late[0].0 - 5.0).abs() < 1e-9, "{late:?}");
         assert!(
-            (late[0].last().unwrap().arrival - 9.55).abs() < 1e-9,
+            (late[0].1.last().unwrap().arrival - 9.55).abs() < 1e-9,
             "{late:?}"
         );
         assert!(late_paths(&netlist, &timing, &wire, 0, 0).is_empty());
@@ -12295,6 +12815,7 @@ mod tests {
             clock_region: Vec::new(),
             region_margin: (0.0, 0.0),
             region: Vec::new(),
+            related: Vec::new(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[netlist.signals[0].sinks[0]] = 0.5;
@@ -12417,6 +12938,7 @@ mod tests {
             clock_region: Vec::new(),
             region_margin: (0.0, 0.0),
             region: Vec::new(),
+            related: Vec::new(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[netlist.signals[0].sinks[0]] = 0.5;
@@ -16640,6 +17162,7 @@ mod tests {
             clock_region: Vec::new(),
             region_margin: (0.0, 0.0),
             region: Vec::new(),
+            related: Vec::new(),
         };
         let mut sites_by_kind: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (index, site) in graph.sites.iter().enumerate() {
