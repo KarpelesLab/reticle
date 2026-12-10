@@ -475,8 +475,22 @@ module h264_deblock #(
         end
     endfunction
 
-    wire [10:0] my16 = {mb_y, 4'd0};
-    wire [10:0] my8  = {1'b0, mb_y, 3'd0};
+    // The row's y in its plane, for its header: the rows above (PH_EMITP)
+    // are luma 12..15 and chroma 6..7 of the macroblock row above,
+    // 16 (mb_y - 1) + 12 + r and 8 (mb_y - 1) + 6 + r; this macroblock's
+    // are 16 mb_y + row and 8 mb_y + row. Bits side by side, where they
+    // were additions.
+    wire        e_up   = (ph == PH_EMITP);
+    wire [6:0]  e_my   = e_up ? (mb_y - 7'd1) : mb_y;
+    wire [10:0] e_yrow = e_luma ? {e_my, e_up ? {2'b11, er[1:0]} : e_row}
+                                : {1'b0, e_my, e_up ? {2'b11, er[0]} : e_row[2:0]};
+
+    // What this cycle sends (see the end of the sequence).
+    wire        e_any  = (ph == PH_EMITP) || (ph == PH_EMIT);
+    wire        op_hdr = e_any && (ek == 3'd0) && op_room && !e_tolb;
+    wire        op_wrd = e_any && (ek != 3'd0) && !e_tolb;
+    wire        op_eop = (ph == PH_EOP) && op_room;
+    wire        lb_go  = (ph == PH_EMIT) && (ek != 3'd0) && e_tolb;
 
     // The run cycle 0 starts, and whether its result is written back.
     reg        o_go;          // a copy or a line: down the pipeline
@@ -619,8 +633,6 @@ module h264_deblock #(
             op_valid <= 1'b0; op_data <= 34'd0;
         end else begin
             done     <= 1'b0;
-            lb_we    <= 1'b0;
-            op_valid <= 1'b0;
 
             // ---- the pipeline, every cycle ----
             ra_r      <= o_ra;
@@ -696,16 +708,8 @@ module h264_deblock #(
                 // rows -4..-1 (its rows 12..15), chroma -2..-1 (6..7).
                 PH_EMITP: begin
                     if (ek == 3'd0) begin
-                        if (op_room) begin
-                            op_valid <= 1'b1;
-                            op_data  <= e_luma ?
-                                header(frame, 2'd0, mb_x, my16 - 11'd4 + {9'd0, er[1:0]}) :
-                                header(frame, e_plane, mb_x, my8 - 11'd2 + {10'd0, er[0]});
-                            ek <= 3'd1;
-                        end
+                        if (op_room) ek <= 3'd1;
                     end else begin
-                        op_valid <= 1'b1;
-                        op_data  <= {2'b00, rd_word};
                         if (ek == e_nw) begin
                             ek <= 3'd0;
                             er <= er + 6'd1;
@@ -731,25 +735,9 @@ module h264_deblock #(
                 // its words, or into the line buffer.
                 PH_EMIT: begin
                     if (ek == 3'd0) begin
-                        if (e_tolb || op_room) begin
-                            if (!e_tolb) begin
-                                op_valid <= 1'b1;
-                                op_data  <= header(frame, e_plane, e_mbx,
-                                                   e_luma ? (my16 + {7'd0, e_row})
-                                                          : (my8 + {7'd0, e_row}));
-                            end
-                            ek <= 3'd1;
-                        end
+                        if (e_tolb || op_room) ek <= 3'd1;
                     end else begin
-                        // Word ek - 1 has been read.
-                        if (e_tolb) begin
-                            lb_we <= 1'b1;
-                            lb_wa <= lb_addr(e_plane, e_lbr, e_mbx, ek[1:0] - 2'd1);
-                            lb_wd <= rd_word;
-                        end else begin
-                            op_valid <= 1'b1;
-                            op_data  <= {2'b00, rd_word};
-                        end
+                        // Word ek - 1 has been read (`lb_go`, `op_wrd`).
                         if (ek == e_nw) begin
                             ek <= 3'd0;
                             er <= er + 6'd1;
@@ -769,11 +757,7 @@ module h264_deblock #(
                     end
                 end
 
-                PH_EOP: if (op_room) begin
-                    op_valid <= 1'b1;
-                    op_data  <= {2'b10, 32'd0};
-                    ph       <= PH_DONE;
-                end
+                PH_EOP: if (op_room) ph <= PH_DONE;
 
                 PH_DONE: begin
                     done <= 1'b1;
@@ -782,6 +766,21 @@ module h264_deblock #(
 
                 default: ph <= PH_IDLE;
             endcase
+
+            // What the emission writes, by enables of their own out of
+            // the case: a row's header, a word of it, the picture's end,
+            // or a word into the line buffer. Inside the case each bit of
+            // op_data and of the line buffer's write had a choice
+            // between itself and its values too (until 10 December 2026).
+            op_valid <= op_hdr || op_wrd || op_eop;
+            if (op_hdr || op_wrd || op_eop)
+                op_data <= op_hdr ? header(frame, e_plane, e_mbx, e_yrow) :
+                           op_eop ? {2'b10, 32'd0} : {2'b00, rd_word};
+            lb_we <= lb_go;
+            if (lb_go) begin
+                lb_wa <= lb_addr(e_plane, e_lbr, e_mbx, ek[1:0] - 2'd1);
+                lb_wd <= rd_word;
+            end
         end
     end
 

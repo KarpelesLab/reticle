@@ -934,27 +934,7 @@ module h264_tokin #(
                 S_DESC: begin
                     step <= step + 6'd1;
                     if (step == 6'd0) begin
-                        d_we       <= 1'b1;
-                        d_idx      <= a_cnt;
-                        d_kind     <= kind;
-                        d_qp_y     <= qp;
-                        d_qp_cb    <= qpcb_q;
-                        d_qp_cr    <= qpcr_q;
-                        d_mb_x     <= mb_x;
-                        d_i16_mode <= i16_mode;
-                        d_c_mode   <= c_mode;
-                        d_avail    <= avail_q;
-                        d_mb_y     <= mb_y;
-                        d_last_col <= (mb_x + 7'd1 == w_mbs);
-                        d_last_row <= (mb_y + 7'd1 == h_mbs);
-                        d_frame    <= frame;
-                        d_filt     <= {idc != 2'd1,
-                                       (mb_y != 7'd0) && (idc != 2'd1) && !(idc == 2'd2 && !in_q[1]),
-                                       (mb_x != 7'd0) && (idc != 2'd1) && !(idc == 2'd2 && !in_q[0])};
-                        d_t8x8     <= t8x8;
-                        d_qps      <= {qpc_q, top_qp, l_qp, qp_dbf};
-                        d_off_a    <= off_a;
-                        d_off_b    <= off_b;
+                        // The descriptor: below, after the case.
                         // The row above's entries for this column become
                         // this macroblock's.
                         ul_intra  <= t_info_q[10];
@@ -964,11 +944,7 @@ module h264_tokin #(
                     end
                     // Bottom row (blocks 10, 11, 14, 15) to the line buffer,
                     // right column (5, 7, 13, 15) to the left registers.
-                    if (step < 6'd4) begin
-                        tmv_we <= 1'b1;
-                        tmv_wa <= {mb_x, step[1:0]};
-                        tmv_wd <= {cur_intra, qp_dbf, nz[15], nz[14], nz[11], nz[10], a_m1, a_m0};
-                    end
+                    // (The line buffer's write: below, after the case.)
                     if (step == 6'd3) begin
                         a_cnt <= a_cnt + 3'd1;
                         in_mb <= 1'b0;
@@ -979,6 +955,39 @@ module h264_tokin #(
 
                 default: st <= S_TOK;
             endcase
+
+            // The line buffer's write and the descriptor, in S_DESC, by an
+            // enable of their own: written inside the case, every bit of
+            // them had a choice between itself and its value too (until
+            // 10 December 2026).
+            if (st == S_DESC && step < 6'd4) begin
+                tmv_we <= 1'b1;
+                tmv_wa <= {mb_x, step[1:0]};
+                tmv_wd <= {cur_intra, qp_dbf, nz[15], nz[14], nz[11], nz[10], a_m1, a_m0};
+            end
+            if (st == S_DESC && step == 6'd0) begin
+                d_we       <= 1'b1;
+                d_idx      <= a_cnt;
+                d_kind     <= kind;
+                d_qp_y     <= qp;
+                d_qp_cb    <= qpcb_q;
+                d_qp_cr    <= qpcr_q;
+                d_mb_x     <= mb_x;
+                d_i16_mode <= i16_mode;
+                d_c_mode   <= c_mode;
+                d_avail    <= avail_q;
+                d_mb_y     <= mb_y;
+                d_last_col <= (mb_x + 7'd1 == w_mbs);
+                d_last_row <= (mb_y + 7'd1 == h_mbs);
+                d_frame    <= frame;
+                d_filt     <= {idc != 2'd1,
+                               (mb_y != 7'd0) && (idc != 2'd1) && !(idc == 2'd2 && !in_q[1]),
+                               (mb_x != 7'd0) && (idc != 2'd1) && !(idc == 2'd2 && !in_q[0])};
+                d_t8x8     <= t8x8;
+                d_qps      <= {qpc_q, top_qp, l_qp, qp_dbf};
+                d_off_a    <= off_a;
+                d_off_b    <= off_b;
+            end
         end
     end
 

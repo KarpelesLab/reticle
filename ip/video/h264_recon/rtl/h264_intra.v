@@ -1104,8 +1104,6 @@ module h264_intra #(
                             lb_ra <= lb_at(2'd0, mb_x + 7'd1, 2'd0);
                         end
                         4'd4: begin
-                            dl   <= nd_l;
-                            nd_l <= lb_q[31:24];
                             lb_ra <= lb_at(2'd0, mb_x + 7'd1, 2'd1);
                         end
                         4'd5: begin
@@ -1118,14 +1116,10 @@ module h264_intra #(
                             lb_ra <= lb_at(2'd2, mb_x, 2'd0);
                         end
                         4'd8: begin
-                            dcb   <= nd_cb;
-                            nd_cb <= lb_q[31:24];
                             lb_ra <= lb_at(2'd2, mb_x, 2'd1);
                         end
                         4'd9: ;
                         default: begin
-                            dcr   <= nd_cr;
-                            nd_cr <= lb_q[31:24];
                             state <= ST_SETUP;
                             su    <= 4'd0;
                             sj    <= (kind == K_I16) ? 2'd0 : ((kind == K_I4) ? 2'd1 : 2'd3);
@@ -1196,6 +1190,24 @@ module h264_intra #(
 
                 default: state <= ST_IDLE;
             endcase
+
+            // The corners: the last sample of the word each component's
+            // line buffer read gives at steps 4, 8 and 10 is the next
+            // macroblock's p[-1, -1]. Each by an enable of its own, out of
+            // the case, where the flow gave every bit a choice between
+            // itself and its value too (until 10 December 2026).
+            if (state == ST_LOAD && ld == 4'd4) begin
+                dl   <= nd_l;
+                nd_l <= lb_q[31:24];
+            end
+            if (state == ST_LOAD && ld == 4'd8) begin
+                dcb   <= nd_cb;
+                nd_cb <= lb_q[31:24];
+            end
+            if (ld_end) begin
+                dcr   <= nd_cr;
+                nd_cr <= lb_q[31:24];
+            end
         end
     end
 
