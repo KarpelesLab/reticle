@@ -604,7 +604,8 @@ module rv64_soc_base #(
                         d_h264  ? h264_s_rdata : 64'd0;
 endmodule
 
-// rv64_soc_ram_arbiter — N masters onto one RAM port, round robin.
+// rv64_soc_ram_arbiter — N masters onto one RAM port: one master first,
+// within a bound, and the rest round robin.
 //
 // Every master has the core's data-port handshake: a request is held,
 // unchanged, until the edge that sees its `ready`, and is never
@@ -619,34 +620,57 @@ endmodule
 //     it is (`held`, `held_gnt`): nothing is taken back from a master in
 //     the middle of a request, and the RAM port's request never changes
 //     under a `ready` it has not given.
-//   * Otherwise the grant goes, in the same clock, to the first asking
-//     master after the one that had the last transfer, in the cyclic order
-//     0, 1, ..., N-1, 0: round robin, one transfer a turn. After reset the
-//     order starts at master 0 (the core).
+//   * Otherwise, in the same clock: the priority master PRIO, if it asks
+//     and has had fewer than RUN transfers since another master's last
+//     (`run`), or if nobody else asks.
+//   * And in the clock after a transfer of PRIO's, while its run is under
+//     RUN, nobody else (`park`): a master in gpu2d's shape lowers its
+//     request for a clock after every transfer (gpu2d_arb spends that
+//     clock choosing its next client), and without the park another
+//     master would take the port in that clock and hold it for a whole
+//     access. That clock is idle if PRIO does not ask again.
+//   * Otherwise the first asking master other than PRIO after the one of
+//     them that had the last transfer, in the cyclic order 0, 1, ...,
+//     N-1, 0: round robin among the others, one transfer a turn. After
+//     reset the order starts at master 0 (the core).
 //
-// Why no master starves: once master i asks, every other master can have
-// at most one transfer before i's turn comes (each is passed over until
-// the pointer comes round), so i waits for at most N-1 transfers,
-// whatever the others do. A device's burst of 16 doublewords is
-// interleaved with the core's accesses rather than served ahead of them,
-// and a core in a tight loop of loads cannot shut a device out either.
+//   PRIO = N (no priority master) is plain round robin over all N, which
+//   is what this arbiter was before the GPU came: `run` and `park` then
+//   never act.
 //
-// Why round robin and not the core first: with the core first, a core
-// that keeps the port busy (a copy loop, as de-tiling a frame is) would
-// hold every device off for as long as it ran; the devices' real-time
-// work (a decoder's reference reads) would stall behind the program
-// waiting for that work. Round robin bounds both sides. What it costs
-// the core is at most N-1 transfers a request when every device is
-// busy; the codecs' own ports, not this bus, are what bound them
-// (h264_accel's README).
+// Why no master starves, as transfers of the others a master waits
+// through once it asks:
+//
+//   * PRIO, at most one: if its run is used up, one other master has a
+//     transfer, which starts the run again;
+//   * any other master, at most (N - 2) + RUN * (N - 1): each other
+//     non-priority master can have one transfer before its turn (round
+//     robin), and PRIO at most RUN before each of those and before its
+//     own. With N = 3 and RUN = 16, 33 transfers: the core then gets at
+//     least one transfer in 17 while the GPU is busy, and every other
+//     clock when the RAM answers in the clock (gpu2d asks at most every
+//     other clock).
+//
+// Why the GPU first: its display must have each line fetched before the
+// raster reaches it, and on the board's SDRAM a line takes 56 % of the
+// memory's time at 100 MHz (gpu2d's README, "The display's margin"). With
+// round robin the core takes the port in every clock the GPU leaves, and
+// each of its accesses breaks the GPU's sequential run as well: the
+// display then falls behind (to be measured on this system once the GPU
+// is in it). The cost is the core's: while the GPU
+// blits flat out the core gets one access in RUN + 1.
 //
 // No buffer: a write is in RAM when its `ready` is seen, so a write by
-// any master is visible to every later read by any master, which
-// h264_accel's ordering argument asks of the system. The RAM behind the
-// port must keep that promise too; the testbench's does.
+// any master is visible to every later read by any master, which both
+// h264_accel's and gpu2d's ordering arguments ask of the system. The RAM
+// behind the port must keep that promise too; the testbench's does.
 module rv64_soc_ram_arbiter #(
     parameter integer N     = 2,
-    parameter integer ABITS = 26
+    parameter integer ABITS = 26,
+    // The priority master's index, or N for none.
+    parameter integer PRIO  = N,
+    // Its transfers in a row while another master waits, 1 to 255.
+    parameter integer RUN   = 16
 ) (
     input  wire               clk,
     input  wire               rst_n,
@@ -657,7 +681,7 @@ module rv64_soc_ram_arbiter #(
     input  wire [N*64-1:0]    wdata,
     output wire [N-1:0]       ready,
     // The master the port is given to this clock, one-hot (zero when none
-    // asks): for a testbench to watch the policy.
+    // asks, or in a parked clock): for a testbench to watch the policy.
     output wire [N-1:0]       gnt,
     output wire               ram_req,
     output wire               ram_we,
@@ -668,14 +692,32 @@ module rv64_soc_ram_arbiter #(
 );
     reg         held;       // a granted request waits for its ready
     reg [N-1:0] held_gnt;   // ... and whose it is
-    reg [N-1:0] last;       // who had the last transfer, one-hot
+    reg [N-1:0] last;       // the master other than PRIO that had the
+                            // last of their transfers, one-hot
+    reg [7:0]   run;        // PRIO's transfers since another master's last
+    reg         park;       // the clock after a transfer of PRIO's
 
-    // The masters after `last` in index order, then the lowest asking one
-    // among them if any, else the lowest asking one at all.
+    // PRIO's bit, zero when there is none.
+    wire [N-1:0] pbit;
+    genvar i;
+    generate
+        for (i = 0; i < N; i = i + 1) begin : pb
+            assign pbit[i] = i == PRIO;
+        end
+    endgenerate
+
+    wire         preq  = |(req & pbit);
+    wire [N-1:0] oreq  = req & ~pbit;
+    wire         under = run < RUN;
+
+    // Among the others: the ones after `last` in index order, then the
+    // lowest asking one among them if any, else the lowest asking one.
     wire [N-1:0] after = ~((last << 1) - {{(N-1){1'b0}}, 1'b1});
-    wire [N-1:0] hi    = req & after;
-    wire [N-1:0] pick  = |hi ? hi & (~hi + {{(N-1){1'b0}}, 1'b1})
-                             : req & (~req + {{(N-1){1'b0}}, 1'b1});
+    wire [N-1:0] hi    = oreq & after;
+    wire [N-1:0] rr    = |hi ? hi & (~hi + {{(N-1){1'b0}}, 1'b1})
+                             : oreq & (~oreq + {{(N-1){1'b0}}, 1'b1});
+    wire [N-1:0] pick  = preq & (under | ~|oreq) ? pbit :
+                         park & under            ? {N{1'b0}} : rr;
     assign gnt = held ? held_gnt : pick;
 
     // The granted master's fields: each master's masked by its grant,
@@ -686,7 +728,6 @@ module rv64_soc_ram_arbiter #(
     wire [N*ABITS-1:0] addr_m;
     wire [N*8-1:0]     be_m;
     wire [N*64-1:0]    wdata_m;
-    genvar i;
     generate
         for (i = 0; i < N; i = i + 1) begin : m
             assign we_m[i]                = we[i] & gnt[i];
@@ -704,17 +745,29 @@ module rv64_soc_ram_arbiter #(
     assign ram_req   = |(req & gnt);
     assign ready     = gnt & {N{ram_ready}};
 
+    wire p_xfer = ram_req & ram_ready & |(gnt & pbit);
+    wire o_xfer = ram_req & ram_ready & ~|(gnt & pbit);
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             held     <= 1'b0;
             held_gnt <= {N{1'b0}};
             // As if the last master had the last transfer: master 0 first.
             last     <= {1'b1, {(N-1){1'b0}}};
-        end else if (ram_req) begin
-            held     <= ~ram_ready;
-            held_gnt <= gnt;
-            if (ram_ready)
+            run      <= 8'd0;
+            park     <= 1'b0;
+        end else begin
+            if (ram_req) begin
+                held     <= ~ram_ready;
+                held_gnt <= gnt;
+            end
+            if (o_xfer) begin
                 last <= gnt;
+                run  <= 8'd0;
+            end else if (p_xfer && under) begin
+                run <= run + 8'd1;
+            end
+            park <= p_xfer;
         end
     end
 endmodule

@@ -474,16 +474,31 @@ A master's access outside RAM (the decoder's, here) is answered at once
 and never reaches the RAM port, which carries only the offset into RAM.
 The fetch port stays the core's alone.
 
-**Checked**, two ways: `the_ram_arbiter_is_round_robin_for_any_number_of_masters`
-drives the arbiter alone at three and four masters with random requests
-and a randomly refusing RAM, every clock requiring one asking master
-granted, the grant kept under a refused request, the RAM port carrying
-exactly that master's fields, and no master waiting through more than
-N - 1 transfers — and requiring that bound to be reached by every master,
-so that the test is known to load it. With the rotation removed (a fixed
-priority), it fails at clock 8: master 1 waited through 3 transfers. And
-the decoding test runs the real two masters with the RAM refusing three
-clocks in ten, checking the same rules on the system's RAM port.
+**A priority master, for the GPU** (`PRIO`, `RUN`; not used by this
+system yet, whose arbiter is built with `PRIO` = N, round robin as
+above). Given a `PRIO`, the arbiter grants that master first while it
+has had fewer than `RUN` transfers since another master's last, keeps
+the clock after each of its transfers for it (a master in gpu2d's shape
+lowers its request for a clock between transfers, and another would take
+the port in that clock), and shares the rest round robin among the
+others. Bounds, in transfers of the others waited through: 1 for the
+priority master, (N - 2) + `RUN` (N - 1) for any other. The module's
+comment has the reasoning.
+
+**Checked**, two ways: `the_ram_arbiter_keeps_its_policy_for_any_number_of_masters`
+drives the arbiter alone, round robin at three and four masters and with
+a priority master at (N, PRIO, RUN) = (3, 2, 4) and (4, 1, 3), with
+random requests and a randomly refusing RAM, and requires every clock
+the grant a model of the policy written from its comment gives, the RAM
+port carrying exactly that master's fields, and at every transfer each
+master's bound — and requires the bounds reached (N - 1 round robin; 1
+for the priority master, 9 and 11 for the others), so that the test is
+known to load them. With the rotation removed (a fixed priority) it
+fails at clock 2 ("grant 0b1 for requests 0b101, not the policy's");
+with the clock after a priority transfer not kept, at clock 12 of the
+(3, 2, 4) case. And the decoding test runs the real two masters with the
+RAM refusing three clocks in ten, checking the round-robin bound on the
+system's RAM port.
 
 ### The program on the core
 
@@ -623,7 +638,7 @@ cargo test --features ip,verilog,sim --test rv64_soc
 | Test | Needs | What it shows |
 |---|---|---|
 | `the_project_resolves_and_elaborates` | — | the manifest builds from the five library packages it names, the decoder's own dependencies, and `rtl/rv64_soc.v` |
-| `the_ram_arbiter_is_round_robin_for_any_number_of_masters` | — | [above](#the-arbiter) |
+| `the_ram_arbiter_keeps_its_policy_for_any_number_of_masters` | — | [above](#the-arbiter) |
 | `the_two_engines_agree_on_the_whole_system` | — | `rv64_soc`, decoder inside, on the event-driven and the compiled engine side by side for 121 clocks, every one of its 7 166 nets and every element of its 103 memories compared before every edge (14 million values, a second): the core reads the decoder's `ID` and `PARAMS` at `0x1001_0000`; the decoder, started on 8 bytes in RAM, fetches them through the arbiter (`BS_ADDR` advances by 8); `FETCHED` reaches `mip.MEIP` and a claim through context 0 returns 11; then `CTRL.RESET` resets the decoder through its reset out of logic and PEND reads 0. With the compiled engine's reset polarity planted wrong, it fails at clock 89, in that reset |
 | `the_core_decodes_h264_through_the_device` | a RISC-V GCC, or clang with `ld.lld` | `p_32x32_dump` (I, P, P) decoded under `sw/h264_bare.c`, every frame's MD5 equal to ffmpeg's, status 0, with the RAM refusing three clocks in ten and the arbiter's rules checked every clock; the device's address, interrupt, frame region and registers as the program found and printed them |
 | `the_core_decodes_more_baseline_h264` (`#[ignore]`: twelve minutes, two at a time) | the same | seven more streams, [above](#what-decodes-and-what-it-costs); `RETICLE_RV64_SOC_H264=name,name` plays only those, and `RETICLE_RV64_SOC_CYCLES` caps each (default 20 million) |

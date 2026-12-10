@@ -1020,11 +1020,12 @@ fn the_boot_rom_hands_over_and_every_interrupt_line_is_wired() {
 }
 
 // ---------------------------------------------------------------------------
-// The RAM arbiter, alone, for more masters than the system has yet
+// The RAM arbiter, alone, at more shapes than the system has
 // ---------------------------------------------------------------------------
 
-/// `rv64_soc_ram_arbiter` at `N` masters, out of `rtl/rv64_soc.v` alone.
-fn arbiter_design(dir: &Path, n: u32) -> Design {
+/// `rv64_soc_ram_arbiter` at `N` masters, priority master `PRIO` (`N` for
+/// none) and `RUN`, out of `rtl/rv64_soc.v` alone.
+fn arbiter_design(dir: &Path, n: u32, prio: u32, run: u32) -> Design {
     let text = read(dir, "rtl/rv64_soc.v");
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();
@@ -1038,32 +1039,105 @@ fn arbiter_design(dir: &Path, n: u32) -> Design {
     );
     let options = ElabOptions::new(Dialect::Verilog2005)
         .with_top("rv64_soc_ram_arbiter")
-        .with_param("N", n.to_string());
+        .with_param("N", n.to_string())
+        .with_param("PRIO", prio.to_string())
+        .with_param("RUN", run.to_string());
     let design = elaborate(&[&file], &options, &mut diags);
     assert!(!diags.has_errors(), "{}", diags.render(&map));
     design.expect("the arbiter elaborates")
 }
 
-/// The arbiter at three and four masters (what the system will have with
-/// the JPEG and MPEG-2 devices), on the compiled engine: every master asks
-/// at random and holds each request until its `ready`, the RAM refuses
-/// at random, and every clock the test requires that the grant is one
-/// asking master (or none when none asks), that a refused request keeps
-/// the port, that the RAM port carries exactly the granted master's
-/// fields, that only that master sees `ready`, and that no master waits
-/// through more than N - 1 transfers of the others. It also requires the
-/// bound to be reached, so that a policy stricter than it claims (or a
-/// test too gentle to load it) is noticed.
+/// The arbiter's promise to each master (`rv64_soc_ram_arbiter`), in
+/// transfers of the others a master waits through once it asks: N - 1
+/// round robin; with a priority master first for `run` transfers in a
+/// row, one for it and (N - 2) + `run` * (N - 1) for each other.
+fn arbiter_bound(n: u64, prio: Option<u64>, run: u64, master: u64) -> u64 {
+    match prio {
+        None => n - 1,
+        Some(p) if p == master => 1,
+        Some(_) => (n - 2) + run * (n - 1),
+    }
+}
+
+/// The arbiter's policy written again from its comment, as a model the
+/// test steps beside the RTL: which master it grants this clock.
+struct ArbiterModel {
+    n: usize,
+    prio: Option<usize>,
+    run_max: u64,
+    held: Option<usize>,
+    /// The master other than `prio` that had the last of their transfers.
+    last: usize,
+    run: u64,
+    park: bool,
+}
+
+impl ArbiterModel {
+    fn grant(&self, req: u64) -> Option<usize> {
+        if self.held.is_some() {
+            return self.held;
+        }
+        let asks = |k: usize| req >> k & 1 == 1;
+        let others = (0..self.n).any(|k| Some(k) != self.prio && asks(k));
+        if let Some(p) = self.prio
+            && asks(p)
+            && (self.run < self.run_max || !others)
+        {
+            return Some(p);
+        }
+        if self.park && self.run < self.run_max {
+            return None;
+        }
+        (1..=self.n)
+            .map(|d| (self.last + d) % self.n)
+            .find(|&k| Some(k) != self.prio && asks(k))
+    }
+
+    /// The clock's outcome: `granted` asked and the RAM answered or not.
+    fn edge(&mut self, granted: Option<usize>, answered: bool) {
+        let Some(k) = granted else {
+            self.park = false;
+            return;
+        };
+        self.held = (!answered).then_some(k);
+        let p_xfer = answered && Some(k) == self.prio;
+        if answered && !p_xfer {
+            self.last = k;
+            self.run = 0;
+        } else if p_xfer && self.run < self.run_max {
+            self.run += 1;
+        }
+        self.park = p_xfer;
+    }
+}
+
+/// The arbiter at three and four masters, round robin and with a priority
+/// master, on the compiled engine: every master asks at random and holds
+/// each request until its `ready`, the RAM refuses at random, and every
+/// clock the test requires the grant the model of the policy
+/// (`ArbiterModel`) gives — one asking master, or none when none asks
+/// or the clock is parked for the priority master — that the RAM port
+/// carries exactly the granted master's fields, and that only that master
+/// sees `ready`. At every transfer it requires each master's promise
+/// (`arbiter_bound`): N - 1 transfers of the others at most round robin;
+/// with a priority master, one for it and (N - 2) + RUN * (N - 1) for the
+/// rest. It also requires the round-robin bound to be reached by every
+/// master, the priority master's bound to be reached, and the others to
+/// wait through more than RUN — so that a policy stricter than it claims,
+/// or a test too gentle to load it, is noticed.
 ///
-/// Would catch: a priority arbiter (a master starved), a grant moved
-/// under a waiting request, a field from the wrong master. Would not
-/// catch: anything about the masters this system really has; the
-/// decoding test checks the same rules on the real two.
+/// Would catch: a master starved, the priority master passed over or
+/// given more than its run, the park missing or kept, a grant moved under
+/// a waiting request, a field from the wrong master. Would not catch:
+/// anything about the masters this system really has; the decoding and
+/// GPU tests check the bounds on the real ones, and the margin test the
+/// policy's purpose.
 #[test]
-fn the_ram_arbiter_is_round_robin_for_any_number_of_masters() {
+fn the_ram_arbiter_keeps_its_policy_for_any_number_of_masters() {
     let Some(dir) = example() else { return };
-    for n in [3u32, 4] {
-        let design = arbiter_design(&dir, n);
+    // (N, PRIO, RUN): PRIO = N is round robin.
+    for (n, prio, run) in [(3u32, 3u32, 16u32), (4, 4, 16), (3, 2, 4), (4, 1, 3)] {
+        let design = arbiter_design(&dir, n, prio, run);
         let mut sim = CompiledSim::new(
             &design,
             CompileOptions {
@@ -1088,6 +1162,7 @@ fn the_ram_arbiter_is_round_robin_for_any_number_of_masters() {
         ]
         .map(net);
         let nu = n as usize;
+        let prio = (prio < n).then_some(prio as usize);
         let w = |v: u64, bits: u32| Logic::from_u64(v, bits);
         // A packed bus, master 0 in the low bits.
         let wide = |vals: &[u64], bits: u32| {
@@ -1097,22 +1172,33 @@ fn the_ram_arbiter_is_round_robin_for_any_number_of_masters() {
         sim.set(rst_n, w(0, 1));
         sim.step();
         sim.set(rst_n, w(1, 1));
-        let mut rng = 0x2545_f491_4f6c_dd1d_u64 ^ u64::from(n);
+        let mut rng = 0x2545_f491_4f6c_dd1d_u64 ^ u64::from(n) ^ u64::from(run) << 8;
         let mut next = move || {
             rng ^= rng << 13;
             rng ^= rng >> 7;
             rng ^= rng << 17;
             rng
         };
+        let mut model = ArbiterModel {
+            n: nu,
+            prio,
+            run_max: u64::from(run),
+            held: None,
+            last: nu - 1,
+            run: 0,
+            park: false,
+        };
         // Each master's request, if it has one: (we, addr, be, wdata).
         let mut pending: Vec<Option<(u64, u64, u64, u64)>> = vec![None; nu];
         let mut waited = vec![0u64; nu];
         let mut worst = vec![0u64; nu];
-        let mut held: Option<usize> = None;
         let mut transfers = vec![0u64; nu];
-        for clock in 0..20_000u64 {
+        let mut parked = 0u64;
+        for clock in 0..40_000u64 {
             for (k, p) in pending.iter_mut().enumerate() {
-                if p.is_none() && next() % 4 != 0 {
+                // The priority master asks more, so that it runs.
+                let chance = if Some(k) == prio { 8 } else { 4 };
+                if p.is_none() && next() % chance != 0 {
                     *p = Some((
                         next() & 1,
                         (next() % (1 << 23)) << 3,
@@ -1137,26 +1223,23 @@ fn the_ram_arbiter_is_round_robin_for_any_number_of_masters() {
             sim.set(ram_ready, w(u64::from(answer), 1));
             let get = |sim: &mut CompiledSim<'_>, h| sim.get(h).to_u64().expect("two-state");
             let g = get(&mut sim, gnt);
-            if r == 0 {
+            let want = model.grant(r);
+            assert_eq!(
+                g,
+                want.map_or(0, |k| 1 << k),
+                "clock {clock}: grant {g:#b} for requests {r:#b}, not the policy's"
+            );
+            let Some(k) = want else {
                 assert_eq!(
                     get(&mut sim, ram_req),
                     0,
                     "clock {clock}: a request from nobody"
                 );
+                parked += u64::from(r != 0);
+                model.edge(None, answer);
                 sim.step();
                 continue;
-            }
-            assert!(
-                g.count_ones() == 1 && g & r == g,
-                "clock {clock}: grant {g:#b} for requests {r:#b}"
-            );
-            let k = g.trailing_zeros() as usize;
-            if let Some(h) = held {
-                assert_eq!(
-                    h, k,
-                    "clock {clock}: the port moved under a waiting request"
-                );
-            }
+            };
             let p = pending[k].expect("asking");
             assert_eq!(get(&mut sim, ram_req), 1);
             assert_eq!(
@@ -1175,7 +1258,6 @@ fn the_ram_arbiter_is_round_robin_for_any_number_of_masters() {
                 "clock {clock}: ready"
             );
             if answer {
-                held = None;
                 pending[k] = None;
                 transfers[k] += 1;
                 for j in 0..nu {
@@ -1185,22 +1267,41 @@ fn the_ram_arbiter_is_round_robin_for_any_number_of_masters() {
                         waited[j] + 1
                     };
                     worst[j] = worst[j].max(waited[j]);
+                    let bound = arbiter_bound(
+                        u64::from(n),
+                        prio.map(|p| p as u64),
+                        u64::from(run),
+                        j as u64,
+                    );
                     assert!(
-                        waited[j] < u64::from(n),
-                        "clock {clock}: master {j} waited through {} transfers",
+                        waited[j] <= bound,
+                        "clock {clock}: master {j} waited through {} transfers, more than its \
+                         {bound}",
                         waited[j]
                     );
                 }
-            } else {
-                held = Some(k);
             }
+            model.edge(Some(k), answer);
             sim.step();
         }
-        println!("{n} masters: transfers {transfers:?}, most transfers waited through {worst:?}");
-        assert!(
-            worst.iter().all(|&x| x == u64::from(n) - 1),
-            "the bound N - 1 was not reached by every master: {worst:?}"
+        println!(
+            "{n} masters, priority {prio:?}, run {run}: transfers {transfers:?}, most transfers \
+             waited through {worst:?}, {parked} parked clocks with a request"
         );
+        match prio {
+            None => assert!(
+                worst.iter().all(|&x| x == u64::from(n) - 1),
+                "the bound N - 1 was not reached by every master: {worst:?}"
+            ),
+            Some(p) => {
+                assert_eq!(worst[p], 1, "the priority master's bound was not reached");
+                assert!(parked > 0, "no clock was parked");
+                assert!(
+                    (0..nu).all(|j| j == p || worst[j] > u64::from(run)),
+                    "a master never waited through more than one run: {worst:?}"
+                );
+            }
+        }
     }
 }
 
