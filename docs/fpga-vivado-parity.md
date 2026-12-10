@@ -968,7 +968,8 @@ said otherwise:
 | `set_false_path`, `set_max_delay [-datapath_only]`, `set_multicycle_path -to` with one end | applied by the timing-driven placement, on a whole cell (a pin stands for its cell only when it is `C` or `D`) |
 | the same with both ends, or `set_multicycle_path -from` alone | kept in `Constraints`, with a warning: the placement cannot tell the paths between two ends apart |
 | `set_input_delay -clock` on an input, against a rising edge | applied |
-| `set_clock_groups`, `set_false_path` between clocks, anything only `-hold` | a note: the placement times no path between two clocks, and has no hold analysis, so it holds already |
+| `set_clock_groups`, `set_false_path` between clocks, anything only `-hold` | a note: the placement times no path between two clocks unless both are outputs of one clock manager, and has no hold analysis, so it holds already |
+| the same, or any exception, between two clocks the file puts on one clock manager's `CLKOUTn` pins | a warning since 2026-12-10: the placement times the paths between two outputs of one manager against their edges (below), and an exception naming clocks is not applied |
 | pblocks of `SLICE_` ranges | a region of the tiles at its corners, from the fabric database, and its fabric is loaded; a pblock's cells by register or by instance. Several ranges become their bounding box, with a warning |
 | `KEEP_HIERARCHY` | applied |
 
@@ -1565,6 +1566,44 @@ design and asks Vivado.
 - What a build steered by the fitted model does on a part. Nothing here has been on
   one, and no Husky build with it has been made for one.
 
+## Paths between one manager's clocks
+
+**Asked: does Vivado time a path between two outputs of one MMCM or PLL, and
+against what?** Yes, by its documentation (UG903 and UG906, on timing
+constraints and on timing analysis; **quoted from that prose and not re-read or
+measured for this section**, so a reading to check against Vivado's own
+`report_clock_interaction` when one is next run): the clocks it derives on a manager's outputs
+are generated clocks of the manager's input, so any two of them are related
+and timed across without being asked, with a setup relationship that is the
+smallest positive separation from a launching edge to a capturing edge over
+the two clocks' common period, each output's phase included. Two unrelated
+clocks — two pads, or clocks whose common period it cannot find within its
+limit — it times too, against the same arithmetic, and reports as unsafe or
+"timed (unsafe)" crossings; that is where `set_clock_groups -asynchronous`
+comes in.
+
+**What Reticle does, since 2026-12-10 (issue #20)**: the first half. Two
+domains that are outputs of one manager instance are related, each way, with
+the same smallest separation (`fpga::place::setup_relation`), and the
+placement's estimate times their register-to-register paths in the capturing
+domain against it; the routed log lists each related pair with its endpoints,
+latest arrival, relation and slack. Anything else stays untimed and is listed
+as such: two managers on one pad, a manager's input against its outputs (which
+Vivado relates through the manager's compensation, and Reticle does not
+model), a clock through a `BUFGMUX` or a `BUFR`, and `CLKFBOUT`. That is a
+**difference from Vivado kept on purpose**: where Vivado would time a crossing
+it cannot prove safe and report it, Reticle reports it and does not time it,
+as before. `docs/timing.md` has the details.
+
+**Checked**: the relation on hand-worked cases (12 ↔ 6 ns 6 ns both ways,
+10 ↔ 4 ns 2 ns both ways, phase shifts, an inverted output, thirds of a
+period), which output of which instance is related to which on a netlist
+with two managers on one pad and a `BUFGMUX`, and on the XC7A100T a
+`PLLE2_BASE` with 12 and 6 ns outputs built twice by the command line
+(`tests/fpga_xray_related_clocks.rs`). **Not checked**: any of it against
+Vivado's own report of the same design — no Vivado run was made for this —
+nor on a part.
+
 ## Placement and routing against Vivado's own flow
 
 **Asked: what clock does each tool reach on the same design, by the same timer?**
@@ -1573,7 +1612,9 @@ both judged by Vivado 2026.1's timer at `xc7a100tftg256-3`, on the seventeen
 designs of "The delay model, fitted to Vivado's timer". A clock's figure is its
 period less the worst setup slack of the paths from it to itself: the period it
 achieved, setup and skew included, paths between clocks left out since Reticle
-times none. Run on 2026-11-06. **Everything here is Vivado's timer; nothing has
+timed none then (it times those between two outputs of one clock manager since
+2026-12-10: [Paths between one manager's clocks](#paths-between-one-managers-clocks);
+no design here has a manager, so nothing below moves). Run on 2026-11-06. **Everything here is Vivado's timer; nothing has
 been on a part**, and the Husky is in use elsewhere.
 
 `tools/vivado-parity/achieved.sh` does all of it and `achieved.py table` writes

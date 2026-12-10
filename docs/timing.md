@@ -217,6 +217,59 @@ A timing report that hides its assumptions is worse than none.
   analysis before technology mapping. The report says so when it meets a
   module in that state.
 
+## Paths between clocks in the FPGA flow's own estimate
+
+What `reticle fpga --timing-driven` prints as its placement and routed
+timing estimates is not this module's analysis: it is the placement's
+own block-based estimate (`fpga::place::PlaceTiming`, filled for the
+7-series by `fpga::xray::place_timing`), which times each clock's domain
+against its period. Until 2026-12-10 it timed **no path between two
+clocks at all**. Since then (issue #20) it times one kind:
+
+- **Two outputs of one clock manager are related.** A domain whose clock
+  pin traces back, through global (`BUFG`, `BUFGCE`) or horizontal
+  (`BUFHCE`) buffers with one input, to `CLKOUTn` or `CLKOUTnB` of an
+  `MMCME2` or `PLLE2` instance is that output of that instance, with
+  `CLKOUTn_PHASE` (and half a period more for `CLKOUTnB`) as its phase.
+  Two domains of one instance are related, each way, with a **setup
+  relation**: the least time from a launching edge to the next capturing
+  edge strictly after it, over every launching edge of their common
+  period (`fpga::place::setup_relation`). 12 ns and 6 ns, edge aligned,
+  is 6 ns both ways; 10 ns and 4 ns is 2 ns both ways; a clock against
+  its own inversion is half its period. Two periods with no common period
+  within a thousand edges of either are not related.
+- **A related crossing is timed in its capturing domain**, register to
+  register, as a path group of its own: launched from the other domain's
+  registers, required by the relation (plus any further periods a
+  `set_multicycle_path -to` gives its end), and its arrival scaled into
+  the capturing domain's period as a multicycle path's is. So the
+  domain's figure in the estimate, the placement's criticalities and the
+  route's refinement all see it, and a crossing that cannot make its
+  relation makes its capturing domain late.
+- **Nothing else is related, by decision.** Not two managers on one pad
+  clock, whose phases against each other the flow does not know; not a
+  manager's own input against its outputs, which its feedback
+  compensation relates in a way not modelled here; not a clock through a
+  buffer that chooses between two (`BUFGMUX`), whose output is either; not
+  a regional buffer (`BUFR`, which may divide); and not `CLKFBOUT`, whose
+  `CLKFBOUT_PHASE` moves every other output. Their paths stay untimed,
+  as every crossing was before.
+
+After the route the flow reports every pair of clocks with paths
+between them: a related pair with its endpoint count, its latest
+arrival, its relation and its slack; any other pair as "not timed",
+with its endpoint count and latest arrival (`fpga::place::clock_crossings`).
+
+What that rests on, and how sure it is: that a manager's outputs share
+their counters' common edge when every phase is zero is **quoted** from
+UG472's description of the outputs as divisions of one VCO, and is what
+Vivado assumes of the clocks it derives on them; nothing here measured it
+on a part. The relation uses the phase the parameter says, not the
+eighth of a VCO cycle the bitstream rounds it to. There is **no hold
+analysis**, so a related crossing is checked for setup only, and only
+between rising edges: the relation knows nothing of a register clocked
+on the falling edge.
+
 ## Test data
 
 `testdata/timing/<name>.rtl` (plus an optional `<name>.rcf` and

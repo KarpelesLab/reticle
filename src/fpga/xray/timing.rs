@@ -69,10 +69,13 @@
 //! by grade 3's figures, as every build was before, was put a quarter under
 //! Vivado's figure for it.
 //!
-//! Paths are timed within one clock's domain. A clock is the signal at a
-//! sequential cell's clock pin traced back through the global buffers;
-//! its period is the `create_clock` on it, and a clock no constraint
-//! names is not timed. Under the legacy model a package pin starts and ends
+//! Paths are timed within one clock's domain, and between two domains that
+//! are outputs of one clock manager (`manager_origin`, `related_domains`),
+//! register to register, against the least time from a launching edge to the
+//! next capturing edge (`PlaceTiming::related`); any other crossing is not
+//! timed. A clock is the signal at a sequential cell's clock pin traced back
+//! through the global buffers; its period is the `create_clock` on it, and a
+//! clock no constraint names is not timed. Under the legacy model a package pin starts and ends
 //! paths in every timed domain, which is pessimistic for a pin no clock
 //! drives and is what a design whose bus is synchronous to one clock wants.
 //! Under the fitted model a pin is timed only when a constraint puts it in a

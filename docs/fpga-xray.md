@@ -7349,6 +7349,52 @@ every bit decoding and the arcs the router's, as ever; and the decoder's
 route in instructions and in seconds on a quiet machine, since this is
 the one change here whose point is the seconds.
 
+### Paths between two outputs of one clock manager (2026-12-10)
+
+**Found on a part, by a board (issue #20).** `examples/snes`'s console at
+83.333 MHz and its ROM adapter at 166.67 MHz are two outputs of one PLL,
+edge aligned, and the ROM port crosses between them register to register
+with no synchroniser, 6 ns between edges. The placement's estimate timed
+paths within one domain only, so those paths were not timed at all, and
+on an XC7A100T-2 whether they made 6 ns changed with each placement: the
+best build of a batch by the estimate read bit 4 of every ROM byte as 1;
+two others raised `rom_late`; others ran. Nothing in the log told them
+apart, and a `set_max_delay` with both ends was no help, since the
+placement cannot tell the paths between two ends apart.
+
+**What was done.** Two domains that are outputs of one manager instance
+— traced back through single-input global or horizontal buffers, each
+with its `CLKOUTn_PHASE`, a `CLKOUTnB` half a period later — are related
+(`xray::timing::manager_origin`), and each way they get a setup relation:
+the least time from a launching edge to the next capturing edge over
+their common period (`place::setup_relation`). A related crossing is a
+path group of the capturing domain, launched from the other domain's
+registers, scaled into the capturing domain's period as a multicycle path
+is, so it is in that domain's estimate, in the criticalities the
+placement anneals by and the route refines by, and in the late endpoints.
+The flow says the relations before it places (`clocks of one clock
+manager, timed across from edge to next edge`) and, after the route,
+every pair of clocks with paths between them, timed or not.
+`docs/timing.md` has the rule and what it leaves out by decision: two
+managers on one pad, a manager's input against its outputs, a
+`BUFGMUX` or `BUFR` on the way, and `CLKFBOUT`.
+
+**Checked**, by `tests/fpga_xray_related_clocks.rs` on the XC7A100T at
+grade 2: a `PLLE2_BASE` making 12 and 6 ns from a 20 ns pad, a byte crossing
+12 → 6 → 12 ns and on to the pad's clock. Edge aligned, the relation is
+6 ns both ways and the routed log has each direction's eight endpoints,
+latest 1.17 and 1.06 ns, slack 4.83 and 4.94 ns; the crossing to the pad's
+clock is listed as not timed (eight endpoints, 1.05 ns). With `CLKOUT1`
+shifted 30 degrees (0.5 ns), the relation is 0.5 ns one way and 5.5 the
+other; the placement's first round put the 6 ns clock at 17.22 ns of 6 and
+its second at 11.52 — it sees the crossing and pulls it in — and the route
+left it at 11.80 ns, the 0.98 ns crossing at −0.48 ns of slack: no
+register-to-register path makes 0.5 ns. Both builds' bits all decode and
+their arcs are the router's. **Not checked**: that a manager's outputs share
+an edge at zero phase is UG472's account, quoted; the relation takes the
+parameter's phase, not the eighth of a VCO cycle the bitstream rounds it
+to; there is no hold check; and nothing here has run on a part.
+
 ## What remains before an LED could light
 
 In rough order of how much stands behind each.
