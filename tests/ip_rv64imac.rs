@@ -146,9 +146,23 @@ fn variants(letters: &str, ad: &str) -> Vec<(Build, u64)> {
         (
             Build {
                 branch_pred: 1,
-                ..default
+                ..default.clone()
             },
             2,
+        ),
+        // The write-through I- and D-caches, which the model cannot see: a
+        // cached build must retire exactly the same records. Run under random
+        // wait states, where the cache changes how many cycles each access
+        // takes but nothing about the values. The model's platform puts its
+        // devices at `0x1000_0000`, which is the core's default device
+        // window, so MMIO bypasses the D-cache without any extra parameter.
+        (
+            Build {
+                icache: true,
+                dcache: true,
+                ..default
+            },
+            3,
         ),
     ]
 }
@@ -807,4 +821,111 @@ fn a_long_random_run_agrees_with_the_model() {
         failures.len()
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The compiled-C clocks the caches buy, cached versus uncached, against a
+/// clocked and wait-stated memory (`#[ignore]`d: it prints a table and
+/// asserts nothing about the numbers, only that each run prints the host's
+/// answer and halts with 0, so a wrong cache cannot inflate a win).
+///
+/// The four C programs of `tests/rv32imac_bench/c/` are compiled at -O2 for
+/// RV64IMAC with the model's start-up file and linker script (as
+/// `tests/ip_rv64imac_c.rs` does), and run on the core on the model's
+/// platform under a sweep of random memory wait states, with and without the
+/// I- and D-caches. Clocks, never seconds, are counted: the comparison is
+/// two builds of one program in one process.
+#[test]
+#[ignore = "prints the cache's clocks-per-program payoff; asserts no numbers"]
+fn cache_clocks_per_program() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else {
+        return;
+    };
+    let programs = ["crc", "sort", "divide", "kernels"];
+    let scratch = bench::scratch("cache-clocks");
+    let root = bench::root();
+    let cdir = root.join("tests/rv64imac_model/c");
+    // Compile one program for RV64IMAC: the C object, the start-up file and
+    // the two linked, exactly as `ip_rv64imac_c.rs` builds them.
+    let compile = |name: &str| -> Vec<u8> {
+        let base = |cc: &mut Command| {
+            cc.args(&tools.base)
+                .arg("-march=rv64imac_zicsr_zifencei")
+                .args([
+                    "-mabi=lp64",
+                    "-O2",
+                    "-static",
+                    "-mcmodel=medany",
+                    "-ffreestanding",
+                    "-nostdlib",
+                    "-nostartfiles",
+                    "-w",
+                ]);
+        };
+        let obj = scratch.join(format!("{name}.o"));
+        let crt = scratch.join(format!("crt0.{name}.o"));
+        let elf = scratch.join(format!("{name}.elf"));
+        let mut cc = Command::new(&tools.cc);
+        base(&mut cc);
+        cc.arg("-c")
+            .arg("-include")
+            .arg(cdir.join("bench.h"))
+            .arg("-o")
+            .arg(&obj)
+            .arg(root.join(format!("tests/rv32imac_bench/c/{name}.c")));
+        bench::run(&mut cc).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut cc = Command::new(&tools.cc);
+        base(&mut cc);
+        cc.arg("-c").arg("-o").arg(&crt).arg(cdir.join("crt0.S"));
+        bench::run(&mut cc).unwrap_or_else(|e| panic!("crt0.S: {e}"));
+        let mut cc = Command::new(&tools.cc);
+        base(&mut cc);
+        cc.arg("-T")
+            .arg(cdir.join("link.ld"))
+            .arg("-o")
+            .arg(&elf)
+            .arg(&crt)
+            .arg(&obj);
+        bench::run(&mut cc).unwrap_or_else(|e| panic!("{name}: {e}"));
+        bench::Image::of(&tools, &elf)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .bytes
+    };
+    let images: Vec<(String, Vec<u8>)> = programs
+        .iter()
+        .map(|n| ((*n).to_owned(), compile(n)))
+        .collect();
+
+    let uncached = Build::new("mac").design(&sources);
+    let cached = Build {
+        icache: true,
+        dcache: true,
+        ..Build::new("mac")
+    }
+    .design(&sources);
+
+    // One program on one design under a fixed wait-state cap, as clocks.
+    let clocks = |design: &reticle::ir::Design, image: &[u8], stalls: u64| -> (u64, u64) {
+        let mut bench = Bench::model(design, 1 << 17, stalls, 3);
+        bench.load_bytes(image);
+        let _ = bench.run(20_000_000);
+        assert_eq!(bench.halted, Some(0), "a program did not halt with 0");
+        (bench.retired, bench.cycles)
+    };
+
+    println!("compiled-C clocks, uncached vs I+D cached, per wait-state cap (model platform)");
+    println!("program   stalls   insns    uncached      cached   speedup");
+    for stalls in [0u64, 1, 2, 4] {
+        for (name, image) in &images {
+            let (ri, cu) = clocks(&uncached, image, stalls);
+            let (rc, cc) = clocks(&cached, image, stalls);
+            assert_eq!(ri, rc, "{name}: the two builds retired differently");
+            #[allow(clippy::cast_precision_loss)]
+            let speedup = cu as f64 / cc as f64;
+            println!("{name:<9} {stalls:>5}   {ri:>6} {cu:>11} {cc:>11}   {speedup:.3}x");
+        }
+    }
+    let _ = fs::remove_dir_all(&scratch);
 }

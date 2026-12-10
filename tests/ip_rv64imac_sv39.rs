@@ -77,13 +77,26 @@ fn images(tools: &Tools) -> Vec<(String, Vec<u8>)> {
 
 /// Runs one image: `Ok` with the halt value, or why it did not halt.
 fn run(design: &reticle::ir::Design, image: &[u8], stalls: u64) -> Result<u64, String> {
+    run_cfg(design, image, stalls, true)
+}
+
+/// As [`run`], but `expect_narrow` says whether the memory port should see a
+/// read of fewer than eight lanes. With a D-cache in front of RAM it will
+/// not: a narrow load hits the cache or fills a whole line (all eight lanes),
+/// so the narrowness is on the hart side, which this bench does not see.
+fn run_cfg(
+    design: &reticle::ir::Design,
+    image: &[u8],
+    stalls: u64,
+    expect_narrow: bool,
+) -> Result<u64, String> {
     let mut bench = Bench::new(design, RAM_DWORDS, stalls, 0x5EED);
     bench.check_contract = true;
     bench.load_bytes(image);
     bench.run_quiet(LIMIT)?;
-    // Every program loads words and doublewords: a core asking for all
-    // eight lanes on every read is a failure here.
-    if bench.narrow_reads == 0 {
+    // Every program loads words and doublewords: without a cache, a core
+    // asking for all eight lanes on every read is a failure here.
+    if expect_narrow && bench.narrow_reads == 0 {
         return Err("no read asked for fewer than eight byte lanes".to_owned());
     }
     bench.halted.ok_or_else(|| "no halt value".to_owned())
@@ -106,16 +119,34 @@ fn programs_pass() {
                 ("MUL_FAST", "0".to_owned()),
             ],
         ),
+        // The write-through caches on. These programs drive the page-table
+        // walker (its PTE reads go through the D-cache), SFENCE.VMA / satp
+        // writes (which invalidate it), narrow byte-lane loads, and device
+        // writes to the halt register — so a cached build passing every check
+        // exercises the D-cache's integration end to end. The device window
+        // is at `0xF000_0000`, where this bench puts its registers, so those
+        // accesses bypass the cache.
+        (
+            "I- and D-caches on",
+            vec![
+                ("ICACHE", "1".to_owned()),
+                ("DCACHE", "1".to_owned()),
+                ("DEV_BASE", format!("64'h{:016x}", bench::DEV_HALT)),
+            ],
+        ),
     ];
     for (what, params) in &builds {
         let design = bench::design(&sources, params);
+        // With a D-cache, a narrow load to RAM is served from the cache or a
+        // whole-line fill, so the memory port never sees a narrow read.
+        let expect_narrow = !params.iter().any(|(k, v)| *k == "DCACHE" && v == "1");
         let runs: Vec<(String, u64)> = images
             .iter()
             .flat_map(|(name, _)| [0, 3].map(|s| (name.clone(), s)))
             .collect();
         let results = jobs::map(&runs, |(name, stalls)| {
             let image = &images.iter().find(|(n, _)| n == name).expect("built").1;
-            run(&design, image, *stalls)
+            run_cfg(&design, image, *stalls, expect_narrow)
         });
         for ((name, stalls), result) in runs.iter().zip(results) {
             match result {
@@ -256,8 +287,8 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "a load asks for every byte lane",
         file: "rv64imac.v",
-        find: "assign dmem_be    = wk_busy ? 8'hFF : m_be;",
-        replace: "assign dmem_be    = (~wk_busy & m_write) ? m_be : 8'hFF;",
+        find: "assign cd_be    = wk_busy ? 8'hFF : m_be;",
+        replace: "assign cd_be    = (~wk_busy & m_write) ? m_be : 8'hFF;",
     },
     Fault {
         name: "the walker reads level 1 with the level-0 index",

@@ -365,8 +365,25 @@ fn arch_suite(name: &str, march: &str) {
     let Some(sources) = bench::sources() else {
         return;
     };
-    let Some(suite) = suite() else { return };
-    let Some(tools) = bench::tools() else { return };
+    if let Some(failed) = run_suite(&sources, &[], "", name, march) {
+        assert!(failed.is_empty(), "rv64i_m/{name}:\n{}", failed.join("\n"));
+    }
+}
+
+/// Builds `sources` with `params` and runs the `name` suite, printing its
+/// one-line summary (tagged with `tag`), and returns the failing tests, or
+/// `None` when the suite or a toolchain is absent (the caller then skips).
+/// It does not assert, so a caller can expect either outcome — a cached build
+/// must pass, a deliberately broken one must fail.
+fn run_suite(
+    sources: &[(String, String)],
+    params: &[(&str, String)],
+    tag: &str,
+    name: &str,
+    march: &str,
+) -> Option<Vec<String>> {
+    let suite = suite()?;
+    let tools = bench::tools()?;
     let dir = suite.join("riscv-test-suite/rv64i_m").join(name);
     let mut tests: Vec<PathBuf> = fs::read_dir(dir.join("src"))
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
@@ -376,8 +393,8 @@ fn arch_suite(name: &str, march: &str) {
     tests.sort();
     assert!(!tests.is_empty(), "{} has no tests", dir.display());
 
-    let design = bench::design(&sources, &[]);
-    let scratch = bench::scratch(&format!("arch-{name}"));
+    let design = bench::design(sources, params);
+    let scratch = bench::scratch(&format!("arch-{tag}{name}"));
     let outcomes = jobs::map(&tests, |source| {
         one(&tools, march, &suite, &dir, source, &scratch, &design)
     });
@@ -420,17 +437,104 @@ fn arch_suite(name: &str, march: &str) {
         }
     }
     println!(
-        "riscv-arch-test 2.7.4 ({}) rv64i_m/{name}: {passed} of {} pass word for word, \
+        "riscv-arch-test 2.7.4 ({}) rv64i_m/{name}{}: {passed} of {} pass word for word, \
          {shifted_tests} match but for {shifted_words} code-offset words checked against \
          the binary instead, {} fail, {} not assembled {unbuilt:?}; {words} signature words, \
          {retired} instructions; expected signatures shipped with the suite; toolchain {}",
         &OLD_COMMIT[..8],
+        if tag.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", tag.trim_end_matches('-'))
+        },
         tests.len(),
         failed.len(),
         unbuilt.len(),
         tools.version,
     );
-    assert!(failed.is_empty(), "rv64i_m/{name}:\n{}", failed.join("\n"));
+    Some(failed)
+}
+
+/// The parameters of a cached build on the architecture-test bench: both
+/// caches on, and the device window at `0xF000_0000` where `Bench::new`
+/// puts the halt and console registers, so a store to them bypasses the
+/// D-cache (not that these tests read a device back — they only write halt).
+fn cached_params() -> Vec<(&'static str, String)> {
+    vec![
+        ("ICACHE", "1".to_owned()),
+        ("DCACHE", "1".to_owned()),
+        ("DEV_BASE", format!("64'h{:016x}", bench::DEV_HALT)),
+    ]
+}
+
+/// The whole base-integer suite on a cached core: the caches are
+/// transparent, so every signature must still match the shipped one.
+#[test]
+fn arch_i_cached() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    if let Some(failed) = run_suite(&sources, &cached_params(), "cache-", "I", "rv64i") {
+        assert!(
+            failed.is_empty(),
+            "rv64i_m/I cached:\n{}",
+            failed.join("\n")
+        );
+    }
+}
+
+/// Zifencei on a cached core. This is the I-cache's integration check:
+/// `fence_i` modifies instructions in memory and FENCE.I must drop the
+/// stale lines so the new code runs; the shipped signature is the
+/// independent reference. `a_cache_that_never_invalidates_fails_zifencei`
+/// proves this is not vacuous.
+#[test]
+fn arch_zifencei_cached() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    if let Some(failed) = run_suite(&sources, &cached_params(), "cache-", "Zifencei", "rv64i") {
+        assert!(
+            failed.is_empty(),
+            "rv64i_m/Zifencei cached:\n{}",
+            failed.join("\n")
+        );
+    }
+}
+
+/// A planted-fault check that the cached Zifencei pass means something: with
+/// the I-cache's `inval` tied off (FENCE.I invalidates nothing), the
+/// self-modifying `fence_i` test must fetch stale instructions and fail the
+/// shipped signature. If this ever passes, the cached Zifencei test is not
+/// actually exercising I-cache invalidation.
+#[test]
+fn a_cache_that_never_invalidates_fails_zifencei() {
+    let Some(mut sources) = bench::sources() else {
+        return;
+    };
+    // Break the I-cache's invalidation in the core's splice.
+    let core = sources
+        .iter_mut()
+        .find(|(name, _)| name.ends_with("rv64imac.v"))
+        .expect("the core source");
+    let broken = core
+        .1
+        .replace(".inval      (ic_inval),", ".inval      (1'b0),");
+    assert_ne!(
+        broken, core.1,
+        "the I-cache inval wiring was not found to break"
+    );
+    core.1 = broken;
+
+    match run_suite(&sources, &cached_params(), "noinval-", "Zifencei", "rv64i") {
+        // Suite or toolchain absent: skip (the message was printed).
+        None => {}
+        Some(failed) => assert!(
+            !failed.is_empty(),
+            "a cached core whose I-cache never invalidates still passed Zifencei: FENCE.I is \
+             not being exercised through the cache"
+        ),
+    }
 }
 
 #[test]

@@ -75,11 +75,17 @@ pub fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// The package's sources, in the order its manifest lists them.
-pub const SOURCES: [&str; 4] = [
+/// The package's sources, in the order its manifest lists them. The three
+/// cache modules are parsed with the rest but elaborated into the design only
+/// when `ICACHE` / `DCACHE` are set (the default build does not instantiate
+/// them, so its netlist is unchanged).
+pub const SOURCES: [&str; 7] = [
     "ip/cpu/rv64imac/rtl/rv64imac_expand.v",
     "ip/cpu/rv64imac/rtl/rv64imac_muldiv.v",
     "ip/cpu/rv64imac/rtl/rv64imac_tlb.v",
+    "ip/cpu/rv64imac/rtl/rv64imac_cache.v",
+    "ip/cpu/rv64imac/rtl/rv64imac_icache.v",
+    "ip/cpu/rv64imac/rtl/rv64imac_dcache.v",
     "ip/cpu/rv64imac/rtl/rv64imac.v",
 ];
 
@@ -837,6 +843,11 @@ pub struct Build {
     pub tlb_bits: u32,
     /// Builds Svadu (hardware A/D update); the model's `svadu` A/D policy.
     pub svadu: bool,
+    /// The optional write-through instruction and data caches. Off by
+    /// default; the model cannot see them (they are transparent to RVFI),
+    /// so a cached build must trace the same records as an uncached one.
+    pub icache: bool,
+    pub dcache: bool,
 }
 
 impl Build {
@@ -847,6 +858,8 @@ impl Build {
             mul_fast: true,
             tlb_bits: 2,
             svadu: false,
+            icache: false,
+            dcache: false,
         }
     }
 
@@ -865,6 +878,8 @@ impl Build {
             ("BRANCH_PRED", self.branch_pred.to_string()),
             ("TLB_BITS", self.tlb_bits.to_string()),
             ("SVADU", flag(self.svadu)),
+            ("ICACHE", flag(self.icache)),
+            ("DCACHE", flag(self.dcache)),
         ]
     }
 
