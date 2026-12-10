@@ -1550,11 +1550,29 @@ interrupt line cut; the 4 MiB limit removed.
   repeat mode was in this line too. It is built: armed in `n64_mi`,
   carried out in `n64_rdram_cpu`, held to the executor by the lockstep
   program.)
-* **Two things the processor's bus cannot express**: a 64-bit read of an
-  RCP register, which freezes a console, and a 16-bit read of cartridge
-  space at an address ending in 2, which returns the wrong half on one.
-  Both need the access size and the low address bits, which
-  `vr4300`'s bus does not carry.
+* *(Two things were listed here as things "the processor's bus cannot
+  express": a 64-bit read of an RCP register, which freezes a console, and
+  a 16-bit read of cartridge space at an address ending in 2, which returns
+  the wrong half on one — both wanting an access's size and its low address
+  bits, which the bus was said not to carry. That reading went stale one
+  day after it was written, on 2026-12-03, when `vr4300` grew `bus_size`
+  and `bus_lo` (`ip/cpu/vr4300/README.md`, "The bus"). The low address
+  bits reach the cartridge now, so a halfword or byte read at an odd half
+  of a word gets the half two bytes on, as n64-systemtest's `cart: Read16`
+  and `cart: Read8` measure of a console; both pass, and
+  `the_bus_carries_low_address_bits_and_which_half_of_a_doubleword`
+  (`tests/n64_executor.rs`) holds the same rule on a program built here.
+  The 64-bit RCP read no longer freezes: the doubleword is two word
+  transfers, the second named by `bus_size` 3, and a 32-bit register
+  answers each, so the read returns defined data — the two registers, low
+  word in the second half — rather than stalling the bus. A real console
+  freezes instead; this one is the non-freezing answer on purpose.
+  `a_doubleword_read_of_an_rcp_register_does_not_hang`
+  (`tests/n64_lockstep.rs`) runs it on the RTL console in step with the
+  executor and would fault if the console stalled, and
+  `a_doubleword_read_of_an_rcp_register_is_defined_and_does_not_hang`
+  (`tests/n64_executor.rs`) holds the MI_VERSION half, `0202_0102`, which
+  that second transfer carries, to its known constant.)*
 * **A test ROM through its tests.** n64-systemtest's ROM boots
   through its own boot code and reaches its tests: 60 million clocks
   start 482 of its 3 721, every event agreeing with the executor, and

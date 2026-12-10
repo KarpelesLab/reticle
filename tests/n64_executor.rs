@@ -867,6 +867,55 @@ fn the_bus_carries_low_address_bits_and_which_half_of_a_doubleword() {
     );
 }
 
+/// A 64-bit load of an RCP register — the one access the processor's bus
+/// could not express before it carried the size. A doubleword is two word
+/// transfers; the second is named only by `bus_size` 3 at an address with
+/// bit 2 set, and a 32-bit device register answers it. Here MI is read as
+/// one doubleword: the low word is MI_VERSION, the constant `0202_0102`,
+/// which rides that second transfer, so reading it right is the whole of
+/// the fix. Real consoles freeze on this; this one returns defined data
+/// and does not stall, and `examples/n64/README.md` says why that is the
+/// behaviour chosen.
+///
+/// Catches: the second transfer of a doubleword not reaching a device, or
+/// the device not answering it (the load would then read the wrong half or
+/// the model would mark the address unmapped). Does not catch the high
+/// word's value, which is MI_MODE at reset and not independently known
+/// here — the RTL/executor lockstep (`n64_lockstep`) holds the whole 64
+/// bits, both halves, between the two machines and proves the RTL does not
+/// hang; this is the half that is independent of either reading.
+#[test]
+fn a_doubleword_read_of_an_rcp_register_is_defined_and_does_not_hang() {
+    let ld = |rt, base, off| op_i(55, base, rt, off);
+    let mut p = Program::default();
+    p.li(T0, 0xA430_0000); // MI's registers, uncached
+    p.put(&[ld(T1, T0, 0)]); // {MI_MODE, MI_VERSION}
+    p.label("end");
+    p.branch(4, 0, 0, "end");
+    let code = p.finish();
+
+    let mut rom = vec![0u8; 0x1000 + 4 * code.len()];
+    rom[8..12].copy_from_slice(&0x8000_1000u32.to_be_bytes());
+    for (i, w) in code.iter().enumerate() {
+        rom[0x1000 + 4 * i..0x1004 + 4 * i].copy_from_slice(&w.to_be_bytes());
+    }
+
+    let mut m = Machine::new(&rom);
+    m.boot_direct();
+    for _ in 0..code.len() + 4 {
+        m.step();
+    }
+    assert_eq!(
+        m.cpu.gpr[T1 as usize] & 0xFFFF_FFFF,
+        0x0202_0102,
+        "the low word of the doubleword is MI_VERSION, read off the second transfer"
+    );
+    assert_eq!(
+        m.bus.unmapped, None,
+        "nothing fell off the map: the read did not hang"
+    );
+}
+
 /// `Machine::frame_hash` is what an RTL scan-out will be compared with, so
 /// it must be of the frame the VI registers describe and of nothing else:
 /// 16-bit pixels, 320 wide, the height from `VI_V_START` and

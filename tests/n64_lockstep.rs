@@ -1013,6 +1013,69 @@ fn a_program_exercises_the_fpu() {
     );
 }
 
+/// A 64-bit load of an RCP register, which a memory never sees and which
+/// the processor's bus could not express until it carried the access's
+/// size: the doubleword is two word transfers, and the second is marked
+/// only by `bus_size` 3 at an address with bit 2 set. MI's registers are
+/// read as one doubleword — the high word is MI_MODE, the low word
+/// MI_VERSION, the constant `0202_0102` both `n64_mi` and the executor
+/// report. The low word is that second transfer answered by a non-memory
+/// device, and the program checks it against the constant; a second read,
+/// of MI_INTR and MI_MASK, is not checked for value but must return.
+fn rcp_dword_program() -> Image {
+    let body = "
+main:
+        li    t0, MI_BASE
+        ld    t1, 0(t0)                # {MI_MODE, MI_VERSION}
+        sll   t2, t1, 0                # the low word, sign-extended
+        li    t3, 0x02020102           # MI_VERSION
+        bne   t2, t3, bad
+        nop
+        ld    t4, 8(t0)                # {MI_INTR, MI_MASK}: must return
+        la    a0, ok
+        b     show
+        nop
+bad:    la    a0, no
+show:   li    a1, 7
+        jal   print
+        nop
+done:   b     done
+        nop
+ok:     .ascii \"RCP ok\\n\"
+no:     .ascii \"RCP no\\n\"
+";
+    assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[])
+        .unwrap_or_else(|e| panic!("the RCP doubleword program: {e}"))
+}
+
+/// A 64-bit read of an RCP register returns defined data on the RTL
+/// console in step with the executor, and — the point — **does not hang
+/// it**: reaching the `done` loop and printing its text at all means every
+/// transfer was answered, where a console that could not complete the
+/// doubleword's second transfer would stall and this harness would panic
+/// that the core retired no step. The low word read is held to the
+/// MI_VERSION constant inside the program, which makes that one half
+/// independent of either reading of the console.
+///
+/// Catches: the RTL console stalling on, or disagreeing with the executor
+/// about, a doubleword read of a 32-bit device register. Does not catch
+/// the high word's value being wrong in a way both machines share (they
+/// are compared to each other, not to a console), nor what real hardware
+/// does, which is to freeze — this models the non-freezing answer on
+/// purpose (`examples/n64/README.md`).
+#[test]
+fn a_doubleword_read_of_an_rcp_register_does_not_hang() {
+    if !example() {
+        return;
+    }
+    let program = rcp_dword_program();
+    let (out, clocks) = program_in_lockstep(&program, "RCP ok\n", 200_000);
+    println!(
+        "a 64-bit RCP read ran {} events in {clocks} clocks without hanging",
+        out.agreed
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The fetched ROM
 // ---------------------------------------------------------------------------
