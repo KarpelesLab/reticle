@@ -9,13 +9,14 @@
  * says what it supports and what was tested.
  *
  * The shape: one fixed mode at the size the GPU reports (SIZE), RGB565,
- * through the simple-display-pipe and GEM DMA helpers. Every buffer
- * object comes from the device tree's "display" reserved region, made
- * the device's coherent DMA pool, so scanout and drawing stay in it. A
- * plane update writes the pending scanout registers and COMMIT; the
- * flip's event is sent from the GPU's FLIP interrupt, raised when the
- * commit is taken at vertical blanking. VSYNC is the vblank interrupt.
- * fbdev emulation gives the console.
+ * one CRTC with a primary plane and, when the GPU has display layers,
+ * two overlay planes that scale and blend (*The display* below), with
+ * the GEM DMA helpers. Every buffer object comes from the device tree's
+ * "display" reserved region, made the device's coherent DMA pool, so
+ * scanout and drawing stay in it. A commit writes the pending scanout or
+ * layer registers and COMMIT; its event is sent from the GPU's FLIP
+ * interrupt, raised when the commit is taken at vertical blanking. VSYNC
+ * is the vblank interrupt. fbdev emulation gives the console.
  *
  * User programs submit command buffers (gpu2d_drm.h): the driver checks
  * every command and address, copies them into the ring (also in the
@@ -38,9 +39,13 @@
 #include <linux/wait.h>
 
 #include <drm/clients/drm_client_setup.h>
+#include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_connector.h>
+#include <drm/drm_crtc.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_encoder.h>
 #include <drm/drm_dumb_buffers.h>
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_fbdev_dma.h>
@@ -53,8 +58,11 @@
 #include <drm/drm_ioctl.h>
 #include <drm/drm_managed.h>
 #include <drm/drm_modes.h>
+#include <drm/drm_modeset_helper_vtables.h>
+#include <drm/drm_plane.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_rect.h>
 #include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_vblank.h>
 
@@ -100,6 +108,7 @@
 
 #define GPU2D_SCAN_ENABLE	BIT(0)
 #define GPU2D_SCAN_COMMIT	BIT(1)
+#define GPU2D_SCAN_LAYERS	BIT(2)
 
 /* Opcodes (ip/video/gpu2d/README.md, "Commands"). */
 #define GPU2D_OP_NOP		0x00
@@ -126,7 +135,11 @@
 
 struct gpu2d {
 	struct drm_device drm;
-	struct drm_simple_display_pipe pipe;
+	struct drm_crtc crtc;
+	/* The primary, then the overlays: bottom to top. */
+	struct drm_plane planes[3];
+	int nplanes;
+	struct drm_encoder encoder;
 	struct drm_connector connector;
 	struct drm_display_mode mode;
 	void __iomem *regs;
@@ -187,7 +200,7 @@ static bool seq_ge(u32 a, u32 b)
 static irqreturn_t gpu2d_irq(int irq, void *arg)
 {
 	struct gpu2d *g = arg;
-	struct drm_crtc *crtc = &g->pipe.crtc;
+	struct drm_crtc *crtc = &g->crtc;
 	u32 pend;
 
 	spin_lock(&g->lock);
@@ -234,99 +247,350 @@ static void gpu2d_set_en(struct gpu2d *g, u32 set, u32 clear)
 
 /* ------------------------------------------------------------------------
  * The display
+ *
+ * Three planes on the one CRTC, in a fixed order from the bottom: the
+ * primary (zpos 0) and, when the GPU has display layers, two overlays
+ * (zpos 1 and 2). The GPU shows one of two things:
+ *
+ *   - the framebuffer scanout (SCAN_BASE, SCAN_STRIDE), when the primary
+ *     is the only plane visible: the display as it was before layers;
+ *   - its layer mode (SCAN_CTRL.LAYERS) otherwise: the visible planes,
+ *     from the bottom, become layer 0 and layer 1 over a black
+ *     background. At most two planes can be visible at once.
+ *
+ * A layer is a window onto an RGB565 surface with a 16.16 origin and 1.16
+ * steps, so an overlay takes a source rectangle (16.16) scaled to a CRTC
+ * rectangle of any position, from just over 0.5x up, with the standard
+ * "alpha" and "SCALING_FILTER" properties (bilinear by default, or
+ * nearest). The primary is shown at 1:1 and opaque, as the scanout would.
+ * Everything is pending in the GPU and taken at once at the next frame
+ * event after COMMIT, so a commit never shows half applied.
  */
 
-static enum drm_mode_status gpu2d_mode_valid(struct drm_simple_display_pipe *pipe,
-					     const struct drm_display_mode *mode)
+/* Layer registers (ip/video/gpu2d/README.md, "Display layers"). */
+#define GPU2D_REG_LAYER_BG	0x88
+#define GPU2D_LAYER_REG(n, off)	(0xA0 + 0x20 * (n) + (off))
+#define GPU2D_L_CTRL		0x00
+#define GPU2D_L_BASE		0x04
+#define GPU2D_L_STRIDE		0x08
+#define GPU2D_L_SIZE		0x0C
+#define GPU2D_L_X		0x10
+#define GPU2D_L_Y		0x14
+#define GPU2D_L_DX		0x18
+#define GPU2D_L_DY		0x1C
+
+#define GPU2D_L_ENABLE		BIT(0)
+#define GPU2D_L_BILINEAR	BIT(1)
+/* Ln_DX and Ln_DY are 1.16: a step below 2. */
+#define GPU2D_L_STEP_MAX	0x1FFFF
+/* Ln_SIZE: 15 bits each way. */
+#define GPU2D_L_SIZE_MAX	32767
+
+/* One layer's registers, as gpu2d_layer_fit() works them out. */
+struct gpu2d_layer {
+	u32 ctrl, base, stride, size, dx, dy;
+	s32 x, y;
+};
+
+/* Where layer step `d` from origin `o` samples output pixel i (16.16). */
+static s64 gpu2d_sample(s64 o, u32 d, s64 i)
 {
-	struct gpu2d *g = to_gpu2d(pipe->crtc.dev);
+	return o + (d >> 1) + i * d;
+}
+
+static bool gpu2d_covers(s64 o, u32 d, s64 i, u32 extent)
+{
+	s64 u = gpu2d_sample(o, d, i);
+
+	return u >= 0 && u < (s64)extent << 16;
+}
+
+/*
+ * One axis of a layer: the source span [s, s + sw) (16.16) shown on the
+ * CRTC span [c, c + cw) of a screen `screen` pixels long, from a surface
+ * `limit` pixels long. Works out the window's first pixel `*first`
+ * (a multiple of `align`), its length `*len`, the origin `*o` and the
+ * step `*d`, and refuses what the GPU would show differently: a layer
+ * covers the output pixels whose sample falls inside its window, so on
+ * an edge of the CRTC rectangle that is on the screen, the window must
+ * end where the source rectangle does, to the pixel. On an edge off the
+ * screen, anything the window covers past it is off the screen too.
+ */
+static int gpu2d_axis(u32 s, u32 sw, s32 c, u32 cw, u32 screen, u32 limit,
+		      u32 align, u32 *first, u32 *len, s32 *o, u32 *d)
+{
+	u32 lo, hi;
+	s64 origin;
+
+	if (!sw || !cw)
+		return -EINVAL;
+	*d = sw / cw;
+	if (*d < 1 || *d > GPU2D_L_STEP_MAX)
+		return -ERANGE;
+	lo = (s >> 16) & ~(align - 1);
+	hi = min_t(u64, DIV_ROUND_UP((u64)s + sw, 0x10000), limit);
+	if (hi <= lo || hi - lo > GPU2D_L_SIZE_MAX)
+		return -EINVAL;
+	origin = (s64)s - ((s64)lo << 16) - (s64)c * *d;
+	if (origin < S32_MIN || origin > S32_MAX)
+		return -ERANGE;
+	*first = lo;
+	*len = hi - lo;
+	*o = origin;
+	if (c > 0 && gpu2d_covers(origin, *d, (s64)c - 1, *len))
+		return -EDOM;
+	if ((s64)c + cw < screen && gpu2d_covers(origin, *d, (s64)c + cw, *len))
+		return -EDOM;
+	if (!gpu2d_covers(origin, *d, c, *len) ||
+	    !gpu2d_covers(origin, *d, (s64)c + cw - 1, *len))
+		return -EDOM;
+	return 0;
+}
+
+/*
+ * The layer that shows plane state `s` (visible, with a framebuffer).
+ * The primary is shown at 1:1, at the whole pixel its source starts at,
+ * as the scanout shows it.
+ */
+static int gpu2d_layer_fit(struct gpu2d *g, const struct drm_plane_state *s,
+			   bool primary, struct gpu2d_layer *l)
+{
+	struct drm_framebuffer *fb = s->fb;
+	u32 sx = s->src_x, sy = s->src_y;
+	u32 c0, r0, w, h, pitch = fb->pitches[0];
+	u64 base;
+	u8 alpha;
+	int ret;
+
+	base = drm_fb_dma_get_gem_obj(fb, 0)->dma_addr + fb->offsets[0];
+	/*
+	 * SCAN_STRIDE and Ln_STRIDE are [15:3]; Ln_BASE is doubleword
+	 * aligned, and a pitch of eights keeps every row so.
+	 */
+	if (base & 7 || pitch % 8 || pitch > 0xFFF8)
+		return -EINVAL;
+	if (primary) {
+		sx &= ~0xFFFFu;
+		sy &= ~0xFFFFu;
+	}
+	/* The window's first column on a doubleword: four pixels. */
+	ret = gpu2d_axis(sx, s->src_w, s->crtc_x, s->crtc_w, g->mode.hdisplay,
+			 fb->width, 4, &c0, &w, &l->x, &l->dx);
+	if (ret)
+		return ret;
+	ret = gpu2d_axis(sy, s->src_h, s->crtc_y, s->crtc_h, g->mode.vdisplay,
+			 fb->height, 1, &r0, &h, &l->y, &l->dy);
+	if (ret)
+		return ret;
+	l->base = (u32)(base + (u64)r0 * pitch + 2 * c0);
+	l->stride = pitch;
+	l->size = w | h << 16;
+	alpha = primary ? 255 : s->alpha >> 8;
+	l->ctrl = GPU2D_L_ENABLE | (u32)alpha << 8;
+	if (!primary && s->scaling_filter != DRM_SCALING_FILTER_NEAREST_NEIGHBOR)
+		l->ctrl |= GPU2D_L_BILINEAR;
+	return 0;
+}
+
+static enum drm_mode_status gpu2d_crtc_mode_valid(struct drm_crtc *crtc,
+						  const struct drm_display_mode *mode)
+{
+	struct gpu2d *g = to_gpu2d(crtc->dev);
 
 	if (mode->hdisplay != g->mode.hdisplay || mode->vdisplay != g->mode.vdisplay)
 		return MODE_BAD;
 	return MODE_OK;
 }
 
-static int gpu2d_check(struct drm_simple_display_pipe *pipe,
-		       struct drm_plane_state *plane_state,
-		       struct drm_crtc_state *crtc_state)
+static int gpu2d_plane_atomic_check(struct drm_plane *plane,
+				    struct drm_atomic_commit *state)
 {
-	struct drm_framebuffer *fb = plane_state->fb;
+	struct gpu2d *g = to_gpu2d(plane->dev);
+	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *cs = NULL;
+	bool primary = plane->type == DRM_PLANE_TYPE_PRIMARY;
+	struct gpu2d_layer l;
+	int ret;
 
-	if (!fb)
+	if (ps->crtc)
+		cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
+	if (primary)
+		ret = drm_atomic_helper_check_plane_state(ps, cs, DRM_PLANE_NO_SCALING,
+							  DRM_PLANE_NO_SCALING, false, true);
+	else
+		ret = drm_atomic_helper_check_plane_state(ps, cs, 1, GPU2D_L_STEP_MAX,
+							  true, true);
+	if (ret || !ps->visible)
+		return ret;
+	ret = gpu2d_layer_fit(g, ps, primary, &l);
+	if (ret)
+		drm_dbg_kms(plane->dev, "[PLANE:%d] source " DRM_RECT_FP_FMT
+			    " on CRTC " DRM_RECT_FMT " cannot be a layer: %d\n",
+			    plane->base.id, DRM_RECT_FP_ARG(&ps->src),
+			    DRM_RECT_ARG(&ps->dst), ret);
+	return ret ? -EINVAL : 0;
+}
+
+/* Everything is written at the CRTC's flush, all planes at once. */
+static void gpu2d_plane_atomic_update(struct drm_plane *plane,
+				      struct drm_atomic_commit *state)
+{
+}
+
+static const struct drm_plane_helper_funcs gpu2d_plane_helper_funcs = {
+	.atomic_check = gpu2d_plane_atomic_check,
+	.atomic_update = gpu2d_plane_atomic_update,
+};
+
+static const struct drm_plane_funcs gpu2d_plane_funcs = {
+	.update_plane = drm_atomic_helper_update_plane,
+	.disable_plane = drm_atomic_helper_disable_plane,
+	.destroy = drm_plane_cleanup,
+	.reset = drm_atomic_helper_plane_reset,
+	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
+};
+
+/* At most two planes visible: the GPU has two layers. */
+static int gpu2d_crtc_atomic_check(struct drm_crtc *crtc,
+				   struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+	const struct drm_plane_state *ps;
+	struct drm_plane *plane;
+	int visible = 0;
+
+	if (!cs->active)
 		return 0;
-	/* SCAN_STRIDE is [15:3]: a multiple of 8 below 64 KiB. */
-	if (fb->pitches[0] % 8 || fb->pitches[0] > 0xFFF8)
+	drm_atomic_crtc_state_for_each_plane_state(plane, ps, cs)
+		visible += ps->visible;
+	if (visible > 2) {
+		drm_dbg_kms(crtc->dev, "%d planes visible; the GPU composes two\n", visible);
 		return -EINVAL;
+	}
 	return 0;
 }
 
-static void gpu2d_enable(struct drm_simple_display_pipe *pipe,
-			 struct drm_crtc_state *crtc_state,
-			 struct drm_plane_state *plane_state)
+/*
+ * Writes the pending configuration for the planes as they now are and
+ * returns SCAN_CTRL's value for it (without COMMIT).
+ */
+static u32 gpu2d_program(struct gpu2d *g)
 {
-	/* update() has written ENABLE and COMMIT already (it runs first). */
-	drm_crtc_vblank_on(&pipe->crtc);
+	const struct drm_plane_state *shown[2];
+	struct gpu2d_layer l;
+	int n = 0, i;
+
+	for (i = 0; i < g->nplanes; i++) {
+		const struct drm_plane_state *ps = g->planes[i].state;
+
+		if (ps->crtc != &g->crtc || !ps->visible || !ps->fb)
+			continue;
+		if (WARN_ON(n == 2))
+			break;
+		shown[n++] = ps;
+	}
+	if (n == 1 && shown[0]->plane == &g->planes[0]) {
+		const struct drm_plane_state *ps = shown[0];
+		struct drm_plane_state *mut = g->planes[0].state;
+
+		wr(g, GPU2D_REG_SCAN_BASE, (u32)drm_fb_dma_get_gem_addr(ps->fb, mut, 0));
+		wr(g, GPU2D_REG_SCAN_STRIDE, ps->fb->pitches[0]);
+		wr(g, GPU2D_REG_SCAN_WLO, 0);
+		wr(g, GPU2D_REG_SCAN_WHI, 0);
+		return GPU2D_SCAN_ENABLE;
+	}
+	wr(g, GPU2D_REG_LAYER_BG, 0);
+	for (i = 0; i < 2; i++) {
+		if (i >= n || WARN_ON(gpu2d_layer_fit(g, shown[i],
+						      shown[i]->plane == &g->planes[0], &l))) {
+			wr(g, GPU2D_LAYER_REG(i, GPU2D_L_CTRL), 0);
+			continue;
+		}
+		wr(g, GPU2D_LAYER_REG(i, GPU2D_L_BASE), l.base);
+		wr(g, GPU2D_LAYER_REG(i, GPU2D_L_STRIDE), l.stride);
+		wr(g, GPU2D_LAYER_REG(i, GPU2D_L_SIZE), l.size);
+		wr(g, GPU2D_LAYER_REG(i, GPU2D_L_X), (u32)l.x);
+		wr(g, GPU2D_LAYER_REG(i, GPU2D_L_Y), (u32)l.y);
+		wr(g, GPU2D_LAYER_REG(i, GPU2D_L_DX), l.dx);
+		wr(g, GPU2D_LAYER_REG(i, GPU2D_L_DY), l.dy);
+		wr(g, GPU2D_LAYER_REG(i, GPU2D_L_CTRL), l.ctrl);
+	}
+	return GPU2D_SCAN_ENABLE | GPU2D_SCAN_LAYERS;
 }
 
-static void gpu2d_disable(struct drm_simple_display_pipe *pipe)
+/*
+ * After every plane's update: the whole configuration, then COMMIT; the
+ * GPU takes it at the next frame event and the FLIP interrupt sends the
+ * commit's event. Both under event_lock, so that the interrupt cannot
+ * see the flip before the event is in place.
+ */
+static void gpu2d_crtc_atomic_flush(struct drm_crtc *crtc,
+				    struct drm_atomic_commit *state)
 {
-	struct gpu2d *g = to_gpu2d(pipe->crtc.dev);
-
-	drm_crtc_vblank_off(&pipe->crtc);
-	wr(g, GPU2D_REG_SCAN_CTRL, GPU2D_SCAN_COMMIT);
-}
-
-static void gpu2d_update(struct drm_simple_display_pipe *pipe,
-			 struct drm_plane_state *old_state)
-{
-	struct gpu2d *g = to_gpu2d(pipe->crtc.dev);
-	struct drm_crtc *crtc = &pipe->crtc;
-	struct drm_plane_state *ps = pipe->plane.state;
+	struct gpu2d *g = to_gpu2d(crtc->dev);
 	struct drm_pending_vblank_event *event;
+	u32 ctrl;
 
 	spin_lock_irq(&g->drm.event_lock);
 	event = crtc->state->event;
 	crtc->state->event = NULL;
-	if (crtc->state->active && ps->fb) {
-		/*
-		 * The pending configuration, taken all at once at the next
-		 * frame event; the FLIP interrupt then sends the event. Both
-		 * under event_lock, so that the interrupt cannot see the
-		 * flip before the event is in place.
-		 */
-		wr(g, GPU2D_REG_SCAN_BASE, (u32)drm_fb_dma_get_gem_addr(ps->fb, ps, 0));
-		wr(g, GPU2D_REG_SCAN_STRIDE, ps->fb->pitches[0]);
-		wr(g, GPU2D_REG_SCAN_WLO, 0);
-		wr(g, GPU2D_REG_SCAN_WHI, 0);
+	if (crtc->state->active) {
+		ctrl = gpu2d_program(g);
 		if (event) {
 			WARN_ON(g->event);
 			g->event = event;
 			event = NULL;
 		}
-		wr(g, GPU2D_REG_SCAN_CTRL, GPU2D_SCAN_ENABLE | GPU2D_SCAN_COMMIT);
+		wr(g, GPU2D_REG_SCAN_CTRL, ctrl | GPU2D_SCAN_COMMIT);
 	}
 	if (event)
 		drm_crtc_send_vblank_event(crtc, event);
 	spin_unlock_irq(&g->drm.event_lock);
 }
 
-static int gpu2d_enable_vblank(struct drm_simple_display_pipe *pipe)
+static void gpu2d_crtc_atomic_enable(struct drm_crtc *crtc,
+				     struct drm_atomic_commit *state)
 {
-	gpu2d_set_en(to_gpu2d(pipe->crtc.dev), GPU2D_PEND_VSYNC, 0);
+	/* The flush, which runs first, has written ENABLE and COMMIT. */
+	drm_crtc_vblank_on(crtc);
+}
+
+static void gpu2d_crtc_atomic_disable(struct drm_crtc *crtc,
+				      struct drm_atomic_commit *state)
+{
+	struct gpu2d *g = to_gpu2d(crtc->dev);
+
+	drm_crtc_vblank_off(crtc);
+	wr(g, GPU2D_REG_SCAN_CTRL, GPU2D_SCAN_COMMIT);
+}
+
+static const struct drm_crtc_helper_funcs gpu2d_crtc_helper_funcs = {
+	.mode_valid = gpu2d_crtc_mode_valid,
+	.atomic_check = gpu2d_crtc_atomic_check,
+	.atomic_flush = gpu2d_crtc_atomic_flush,
+	.atomic_enable = gpu2d_crtc_atomic_enable,
+	.atomic_disable = gpu2d_crtc_atomic_disable,
+};
+
+static int gpu2d_enable_vblank(struct drm_crtc *crtc)
+{
+	gpu2d_set_en(to_gpu2d(crtc->dev), GPU2D_PEND_VSYNC, 0);
 	return 0;
 }
 
-static void gpu2d_disable_vblank(struct drm_simple_display_pipe *pipe)
+static void gpu2d_disable_vblank(struct drm_crtc *crtc)
 {
-	gpu2d_set_en(to_gpu2d(pipe->crtc.dev), 0, GPU2D_PEND_VSYNC);
+	gpu2d_set_en(to_gpu2d(crtc->dev), 0, GPU2D_PEND_VSYNC);
 }
 
-static const struct drm_simple_display_pipe_funcs gpu2d_pipe_funcs = {
-	.mode_valid = gpu2d_mode_valid,
-	.check = gpu2d_check,
-	.enable = gpu2d_enable,
-	.disable = gpu2d_disable,
-	.update = gpu2d_update,
+static const struct drm_crtc_funcs gpu2d_crtc_funcs = {
+	.reset = drm_atomic_helper_crtc_reset,
+	.destroy = drm_crtc_cleanup,
+	.set_config = drm_atomic_helper_set_config,
+	.page_flip = drm_atomic_helper_page_flip,
+	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
 	.enable_vblank = gpu2d_enable_vblank,
 	.disable_vblank = gpu2d_disable_vblank,
 };
@@ -374,6 +638,57 @@ static int gpu2d_dumb_create(struct drm_file *file, struct drm_device *drm,
 	if (ret)
 		return ret;
 	return drm_gem_dma_dumb_create_internal(file, drm, args);
+}
+
+/*
+ * The planes, the CRTC, an encoder and the connector. The overlays only
+ * when the GPU has layers (`layers`).
+ */
+static int gpu2d_kms_init(struct gpu2d *g, bool layers)
+{
+	struct drm_device *drm = &g->drm;
+	int ret, i;
+
+	g->nplanes = layers ? 3 : 1;
+	for (i = 0; i < g->nplanes; i++) {
+		struct drm_plane *p = &g->planes[i];
+
+		ret = drm_universal_plane_init(drm, p, 1, &gpu2d_plane_funcs,
+					       gpu2d_formats, ARRAY_SIZE(gpu2d_formats),
+					       NULL, i ? DRM_PLANE_TYPE_OVERLAY :
+					       DRM_PLANE_TYPE_PRIMARY, NULL);
+		if (ret)
+			return ret;
+		drm_plane_helper_add(p, &gpu2d_plane_helper_funcs);
+		ret = drm_plane_create_zpos_immutable_property(p, i);
+		if (ret)
+			return ret;
+		if (!i)
+			continue;
+		ret = drm_plane_create_alpha_property(p);
+		if (ret)
+			return ret;
+		ret = drm_plane_create_scaling_filter_property(p,
+			BIT(DRM_SCALING_FILTER_DEFAULT) |
+			BIT(DRM_SCALING_FILTER_NEAREST_NEIGHBOR));
+		if (ret)
+			return ret;
+	}
+	ret = drm_crtc_init_with_planes(drm, &g->crtc, &g->planes[0], NULL,
+					&gpu2d_crtc_funcs, NULL);
+	if (ret)
+		return ret;
+	drm_crtc_helper_add(&g->crtc, &gpu2d_crtc_helper_funcs);
+	ret = drm_simple_encoder_init(drm, &g->encoder, DRM_MODE_ENCODER_VIRTUAL);
+	if (ret)
+		return ret;
+	g->encoder.possible_crtcs = drm_crtc_mask(&g->crtc);
+	drm_connector_helper_add(&g->connector, &gpu2d_connector_helper_funcs);
+	ret = drm_connector_init(drm, &g->connector, &gpu2d_connector_funcs,
+				 DRM_MODE_CONNECTOR_VIRTUAL);
+	if (ret)
+		return ret;
+	return drm_connector_attach_encoder(&g->connector, &g->encoder);
 }
 
 /* ------------------------------------------------------------------------
@@ -674,6 +989,7 @@ static int gpu2d_probe(struct platform_device *pdev)
 	struct gpu2d *g;
 	struct drm_device *drm;
 	u32 id, version, size, params, v;
+	bool layers = false;
 	int irq, ret;
 
 	g = devm_drm_dev_alloc(dev, &gpu2d_driver, struct gpu2d, drm);
@@ -698,6 +1014,14 @@ static int gpu2d_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	version = rd(g, GPU2D_REG_VERSION) & 0xFFFF;
+	/* Layers: version 4 on, and SCAN_CTRL[2] holds a one (it reads 0 in
+	 * a build without them). Pending only, with the display off: no
+	 * COMMIT, so nothing is shown. */
+	if (version >= 4) {
+		wr(g, GPU2D_REG_SCAN_CTRL, GPU2D_SCAN_LAYERS);
+		layers = rd(g, GPU2D_REG_SCAN_CTRL) & GPU2D_SCAN_LAYERS;
+		wr(g, GPU2D_REG_SCAN_CTRL, 0);
+	}
 	size = rd(g, GPU2D_REG_SIZE);
 	params = rd(g, GPU2D_REG_PARAMS);
 	g->aw_mask = (params & 0xFF) >= 64 ? ~0ULL : (1ULL << (params & 0xFF)) - 1;
@@ -764,19 +1088,20 @@ static int gpu2d_probe(struct platform_device *pdev)
 	 * mode says none, and a clock for 60 frames a second. */
 	mode.clock = DIV_ROUND_UP(mode.htotal * mode.vtotal * 60, 1000);
 	g->mode = mode;
-	drm->mode_config.min_width = drm->mode_config.max_width = mode.hdisplay;
-	drm->mode_config.min_height = drm->mode_config.max_height = mode.vdisplay;
+	/*
+	 * Framebuffers may be larger than the screen: the primary pans over
+	 * one, and a layer shows a window of a surface (the photo album's are
+	 * 768 x 1280 beside a 720-pixel line). 8192 is well inside what the
+	 * registers hold (a stride below 64 KiB, Ln_SIZE 32 767 each way).
+	 */
+	drm->mode_config.min_width = 1;
+	drm->mode_config.min_height = 1;
+	drm->mode_config.max_width = 8192;
+	drm->mode_config.max_height = 8192;
 	drm->mode_config.preferred_depth = 16;
 	drm->mode_config.funcs = &gpu2d_mode_config_funcs;
 
-	drm_connector_helper_add(&g->connector, &gpu2d_connector_helper_funcs);
-	ret = drm_connector_init(drm, &g->connector, &gpu2d_connector_funcs,
-				 DRM_MODE_CONNECTOR_VIRTUAL);
-	if (ret)
-		return ret;
-	ret = drm_simple_display_pipe_init(drm, &g->pipe, &gpu2d_pipe_funcs,
-					   gpu2d_formats, ARRAY_SIZE(gpu2d_formats),
-					   NULL, &g->connector);
+	ret = gpu2d_kms_init(g, layers);
 	if (ret)
 		return ret;
 	/* No hardware counter: let the interrupt go as soon as nobody waits. */
@@ -790,10 +1115,10 @@ static int gpu2d_probe(struct platform_device *pdev)
 	ret = drm_dev_register(drm, 0);
 	if (ret)
 		return ret;
-	dev_info(dev, "gpu2d version %u, %ux%u RGB565, decoders 0x%x, ring at 0x%llx, display region 0x%llx+0x%llx, irq %d\n",
+	dev_info(dev, "gpu2d version %u, %ux%u RGB565, decoders 0x%x, ring at 0x%llx, display region 0x%llx+0x%llx, irq %d, %d overlay planes\n",
 		 version, mode.hdisplay, mode.vdisplay,
 		 rd(g, GPU2D_REG_DEC_PARAMS) & 7, (u64)g->ring_dma,
-		 (u64)g->region, (u64)g->region_size, irq);
+		 (u64)g->region, (u64)g->region_size, irq, g->nplanes - 1);
 
 	drm_client_setup_with_fourcc(drm, DRM_FORMAT_RGB565);
 	return 0;

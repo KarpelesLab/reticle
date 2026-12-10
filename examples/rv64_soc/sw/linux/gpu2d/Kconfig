@@ -11,6 +11,8 @@ config DRM_RETICLE_GPU2D
 	select DRM_KMS_HELPER
 	help
 	  The 2D GPU of Reticle's IP library (ip/video/gpu2d), as the
-	  examples/rv64_soc system builds it: one fixed RGB565 mode,
-	  scanout and buffers in the device tree's "display" region, and
-	  ioctls to submit command buffers to its ring.
+	  examples/rv64_soc system builds it: one fixed RGB565 mode, a
+	  primary plane and, with the GPU's display layers, two overlay
+	  planes that scale and blend; scanout and buffers in the device
+	  tree's "display" region, and ioctls to submit command buffers
+	  to its ring.
