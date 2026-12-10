@@ -883,6 +883,8 @@ pub struct Build {
     /// The number of PMP regions (the RTL core's PMP_REGIONS). 0 is none,
     /// bit-identical to before; the model's `pmp` kind builds 16.
     pub pmp: u32,
+    /// Builds Sstc (the RTL core's EXT_SSTC); the model's `sstc` kind.
+    pub sstc: bool,
 }
 
 impl Build {
@@ -896,6 +898,7 @@ impl Build {
             icache: false,
             dcache: false,
             pmp: 0,
+            sstc: false,
         }
     }
 
@@ -917,6 +920,7 @@ impl Build {
             ("ICACHE", flag(self.icache)),
             ("DCACHE", flag(self.dcache)),
             ("PMP_REGIONS", self.pmp.to_string()),
+            ("EXT_SSTC", flag(self.sstc)),
         ]
     }
 
@@ -938,6 +942,8 @@ pub struct Program {
     pub ram: usize,
     /// PMP regions the model ran it with (header `pmp`, 0 when absent).
     pub pmp: u32,
+    /// Whether the model ran it with Sstc (header `sstc=1`).
+    pub sstc: bool,
 }
 
 pub fn parse_program(text: &str) -> Program {
@@ -948,6 +954,7 @@ pub fn parse_program(text: &str) -> Program {
         ad: "hw".to_owned(),
         ram: 1 << 20,
         pmp: 0,
+        sstc: false,
     };
     let mut index = 0;
     for line in text.lines() {
@@ -964,6 +971,7 @@ pub fn parse_program(text: &str) -> Program {
                         }
                     }
                     Some(("pmp", v)) => program.pmp = v.parse().expect("a PMP region count"),
+                    Some(("sstc", v)) => program.sstc = v == "1",
                     _ => {}
                 }
             }

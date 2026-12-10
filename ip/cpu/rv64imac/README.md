@@ -54,6 +54,7 @@ package.
 | `TLB_BITS` | 2 | log2 of the number of entries in each TLB: four each by default, one at 0 |
 | `SVADU` | 0 | 1 builds hardware A/D update (Svadu): the walker updates A, and D on a store/SC/AMO, in a committed data leaf by an atomic PTE read-modify-write when `menvcfg.ADUE` is set. 0 keeps the read-only Svade walker and `menvcfg.ADUE` reads 0. A speculative fetch walk never updates A/D either way |
 | `PMP_REGIONS` | 0 | the number of PMP entries. 0 builds none (`pmpcfg*` / `pmpaddr*` illegal, every access allowed, bit-identical to before); 1..16 builds that many, checked on every fetch, load, store/AMO and PTE read |
+| `EXT_SSTC` | 0 | 1 builds Sstc: `stimecmp` and `menvcfg.STCE`, and STIP driven by hardware from (`time` >= `stimecmp`) when STCE is set. 0 builds neither (`stimecmp` illegal, `menvcfg.STCE` reads 0, STIP software), bit-identical to before |
 | `ICACHE`, `DCACHE` | 0 | 1 splices a write-through cache (`rtl/rv64imac_cache.v` through `rv64imac_icache.v` / `rv64imac_dcache.v`) between the pipeline's port and the module's `imem_*` / `dmem_*`. **0 is today's direct bus**: no cache is instantiated and the core is functionally the one it always was (the splice shifts synthesis tie-breaking by a few cells, below — not byte-identical, but no cache logic and the same behaviour). The caches are transparent to the RVFI trace: a cached build retires the same records as an uncached one |
 | `ICACHE_SETS`/`_WAYS`/`_LINE`, `DCACHE_*` | 64 / 2 / 4 | each cache's geometry — sets, ways and doublewords per line, powers of two. The default is 4 KiB of data per cache, two-way |
 | `DEV_BASE`, `DEV_MASK` | `0x1000_0000`, `…F000` | the uncacheable (device / MMIO) window, used only when `DCACHE=1`: a data access whose physical address is `DEV_BASE` under `DEV_MASK` bypasses the D-cache, forwarding its byte lanes so a device's reads decode. The default is a 4 KiB page at the platform's MMIO base |
@@ -174,7 +175,8 @@ M, S and U. The CSRs that exist:
 | `misa` | read-only: MXL = 2, I, S, U and the letters built |
 | `medeleg` | bits 0..9, 12, 13, 15 writable (`0xB3FF`); ECALL from M (11) and the reserved 10 and 14 read 0 |
 | `mideleg` | SSI, STI, SEI (`0x222`) writable |
-| `mie`, `mip` | SSI, MSI, STI, MTI, SEI, MEI. MSIP, MTIP, MEIP are the inputs. SSIP, STIP and SEIP have a software bit M writes (there is no Sstc); SEIP reads as that bit ORed with `irq_s_external`, and CSRRS / CSRRC modify the software bit alone, as the manual has it |
+| `mie`, `mip` | SSI, MSI, STI, MTI, SEI, MEI. MSIP, MTIP, MEIP are the inputs. SSIP, STIP and SEIP have a software bit M writes; SEIP reads as that bit ORed with `irq_s_external`, and CSRRS / CSRRC modify the software bit alone, as the manual has it. With Sstc built and `menvcfg.STCE` set, STIP is instead read-only and driven by (`time` >= `stimecmp`); a software write of STIP is then ignored |
+| `stimecmp` | exists when `EXT_SSTC`; a 64-bit compare, read/write in M, and in S with `menvcfg.STCE` and `mcounteren.TM` (else illegal). Illegal, and `menvcfg.STCE` read-only 0, when `EXT_SSTC = 0` |
 | `sie`, `sip` | `mie` / `mip` seen through `mideleg`; through `sip` S writes SSIP and nothing else |
 | `mtvec`, `stvec` | BASE and MODE bit 0, direct or vectored |
 | `mcounteren`, `scounteren` | CY, TM, IR. Below M a counter needs its `mcounteren` bit, and in U its `scounteren` bit too |
@@ -207,6 +209,14 @@ region must be at least as large as, and aligned to, the access — which
 page-granular PMP (the realistic use, OpenSBI and Linux) is; a sub-access
 region (an NA4 entry under an 8-byte access) is not fully enforced. The
 default `PMP_REGIONS = 0` builds no PMP and is bit-identical to before.
+
+**Sstc.** When `EXT_SSTC = 1`, `stimecmp` (one 64-bit CSR on RV64) and
+`menvcfg.STCE` (bit 63) exist. With STCE set, STIP in `mip` is read-only and
+driven by hardware from (`time` >= `stimecmp`); a software write of STIP is
+ignored, and `sip` shows the same through `mideleg`. `stimecmp` is reachable
+from M always, and from S only with STCE and `mcounteren.TM` — otherwise an
+illegal instruction. With `EXT_SSTC = 0` (the default), neither exists,
+`menvcfg.STCE` reads 0, STIP is the software bit, and the core is as before.
 
 Exceptions, with the cause and what `xtval` receives:
 
@@ -475,6 +485,7 @@ check that failed, or 0. `tests/ip_rv64imac_sv39.rs`.
 | `svadu.S` | 11 + 3 | **built with `SVADU=1`** (`svadu_program_passes`): `menvcfg.ADUE` writable; a load setting A only, a store setting A and D, a store to an A=1 leaf setting D, LR setting A only (a load), an AMO setting A and D; a fetch from an A=0 executable page still faulting (the walk is speculative, so A is not written); and, with ADUE cleared, an A=0 leaf faulting again (Svade) |
 | `accessfault.S` | 12 + 3 | **uncached builds** (`accessfault_program_passes`): the bench's FAULT register armed on a physical doubleword; a load (5), store (7), AMO (7), LR (5) and SC (7) bus-erroring with the address in `mtval`; a fetch bus-erroring (1, `mepc` and `mtval` the address); the same doubleword reading normally once disarmed; a walker PTE read bus-erroring as a load (5) and a store (7) access fault under MPRV MPP = S; a fetch walk's PTE read bus-erroring in S (1); a page fault winning over an armed physical page (a store to a read-only page is cause 15, not the armed 7). Runs uncached only, because the caches have no bus-error path |
 | `pmp.S` | 16 + 3 | **built with `PMP_REGIONS=16`** (`pmp_program_passes`, all three builds including caches): locked NAPOT regions checked in M (RWX, R-only store faulting 7, no-permission load 5 / store 7, no-execute fetch 1 with `mepc` / `mtval`); a TOR region's bound, an NA4 region with a word; the lowest-numbered of two overlapping regions winning; M bypassing an unlocked region; an unmatched access allowed in M and a load access fault (5) in S; a walker PTE read whose page a region denies (5); and a locked region's `pmpaddr` / `pmpcfg` ignoring writes |
+| `sstc.S` | 12 + 3 | **built with `EXT_SSTC=1`** (`sstc_program_passes`, all three builds): `menvcfg.STCE` and `stimecmp` writable; STIP in `mip` hardware-driven from (`time` >= `stimecmp`), clear when `stimecmp` is far ahead and set at 0; a software STIP write ignored under Sstc; STIP software again with STCE clear; `stimecmp` in S illegal without STCE or `mcounteren.TM` and legal with both; a delegated supervisor timer interrupt taken in S; and `stimecmp` illegal in U |
 
 The "+ 3" is the same three narrow loads at the start of each (checks
 90 to 92: a word, a half-word and a byte at known offsets), which give
@@ -555,6 +566,12 @@ highest match winning instead of the lowest (check 2), an unmatched access
 denied in M (hang before the first instruction), a PTE read not checked
 (check 16), and a fetch not checked for execute (hang).
 
+`sstc_planted_faults_are_caught` does the same for five faults against
+`sstc.S` (`EXT_SSTC=1`): STIP not hardware-driven (check 4), the time vs
+`stimecmp` comparison inverted (check 3), `menvcfg.STCE` not writable (check
+1), `stimecmp` ignoring writes (check 2), and the S-mode gating ignored
+(check 9).
+
 One of them was **not** caught by the first version of `irq.S`, and
 that is the useful result: with the priority reversed, S's handler is
 entered first and M's interrupt is then taken on its first instruction,
@@ -585,10 +602,12 @@ directed pieces — excursions into S and U with and without Sv39, page
 faults from every mode, delegation, interrupts through a device, MPRV,
 LR/SC and the AMOs, page-table edits in S, bus errors (access faults) on
 fetches, loads, stores and AMOs through a platform FAULT register (the `af`
-kind, `full_af_1` / `full_af_2`), and PMP denials on locked regions in M
-(the `pmp` kind, `full_pmp_1` / `full_pmp_2`, built with `PMP_REGIONS=16`)
-— and the model writes the trace of each: one record per retirement with
-every field RVFI has.
+kind, `full_af_1` / `full_af_2`), PMP denials on locked regions in M (the
+`pmp` kind, `full_pmp_1` / `full_pmp_2`, built with `PMP_REGIONS=16`), and
+Sstc's hardware STIP from `stimecmp` versus `time` (the `sstc` kind,
+`full_sstc_1` / `full_sstc_2`, built with `EXT_SSTC=1`) — and the model
+writes the trace of each: one record per retirement with every field RVFI
+has.
 `tests/ip_rv64imac.rs` runs the committed programs
 (`testdata/ip/rv64imac_model/`) on the core and compares the RVFI
 stream with the model's trace **record for record**: pc, instruction
@@ -654,7 +673,7 @@ from one valid translation to another without a fence is not in the
 corpus at all: this core would keep the stale one, the model has none to
 keep, and both are right.
 
-**Is it alive?** `planted_faults_are_caught` plants thirty-six one-line
+**Is it alive?** `planted_faults_are_caught` plants thirty-eight one-line
 faults (twenty until 2026-12-10), one at a time, after requiring the unmodified core to pass the
 same procedure, and each makes some corpus program differ from the
 model:
@@ -700,6 +719,8 @@ model:
 | an instruction access fault uses the page-fault cause | `full_af_1` |
 | PMP never denies an access (`PMP_REGIONS=16`) | `full_pmp_1` |
 | a locked PMP region is bypassed in M (`PMP_REGIONS=16`) | `full_pmp_1` |
+| STIP is not hardware-driven (`EXT_SSTC=1`) | `full_sstc_1` |
+| the Sstc time vs stimecmp comparison is inverted (`EXT_SSTC=1`) | `full_sstc_1` |
 
 Four of them were **not** caught by the corpus as the model's author
 left it (regenerated for Svade): M-level before S-level, MPRV across
@@ -954,7 +975,13 @@ No ECP5 or iCE40 build was made.
   model's corpus run with no PMP except the directed `pmp.S` and the model's
   `pmp` kind, which build 16. PMP is checked on the access's base address
   only (a documented granularity; page-granular PMP is exact).
-- **No Sstc**, no Sv48, no hypervisor. Access faults (causes 1, 5, 7) are
+- **Sstc** is built with `EXT_SSTC = 1` (`stimecmp`, `menvcfg.STCE`, STIP
+  hardware-driven from `time` versus `stimecmp`, the S-mode gating, and a
+  supervisor timer interrupt). The default is `EXT_SSTC = 0` — neither CSR,
+  STIP software, bit-identical to before — so this package's tests and the
+  model's corpus run with it off except the directed `sstc.S` and the
+  model's `sstc` kind, which build it.
+- **No Sv48, no hypervisor.** Access faults (causes 1, 5, 7) are
   raised from the `imem_err` / `dmem_err` bus-error inputs, including on a
   walker PTE read; they are not reported through the optional caches.
   Svinval, Svnapot, Svpbmt, Svadu (as the `SVADU` parameter, default off)

@@ -26,6 +26,8 @@ module rv64imac_harness #(
     // PMP entries, off (0) by default; `--param PMP_REGIONS=16` measures a
     // build with PMP.
     parameter PMP_REGIONS = 0,
+    // Sstc, off by default; `--param EXT_SSTC=1` measures a build with it.
+    parameter EXT_SSTC    = 0,
     // The optional caches, off by default so the figures are the core's own;
     // `--param ICACHE=1 --param DCACHE=1` measures a cached build.
     parameter ICACHE      = 0,
@@ -61,6 +63,7 @@ module rv64imac_harness #(
         .BHT_BITS     (BHT_BITS),
         .TLB_BITS     (TLB_BITS),
         .PMP_REGIONS  (PMP_REGIONS),
+        .EXT_SSTC     (EXT_SSTC),
         .ICACHE       (ICACHE),
         .DCACHE       (DCACHE),
         .RVFI         (0)

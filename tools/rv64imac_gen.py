@@ -159,6 +159,10 @@ CORPUS = [
     # regions checked in M.
     ("full_pmp_1", "pmp", 25, "mac", "svade", 90),
     ("full_pmp_2", "pmp", 26, "mc", "svade", 90),
+    # Sstc (`Gen.i_sstc`): built with EXT_SSTC=1, hardware STIP from
+    # stimecmp vs time.
+    ("full_sstc_1", "sstc", 27, "mac", "svade", 90),
+    ("full_sstc_2", "sstc", 28, "mc", "svade", 90),
     # Interrupted at random by the bench; see `Gen.prologue`.
     ("async_full", "async", 14, "mac", "svade", 160),
     ("async_min", "async", 15, "", "svade", 120),
@@ -166,7 +170,7 @@ CORPUS = [
 
 ITEMS = ("alu", "mem", "branch", "loop", "jump", "csr", "atomic", "illegal", "env", "irq",
          "wfi", "smc", "fence", "md", "far", "wide", "excursion", "mprv", "counter", "status",
-         "prio", "divov", "accessfault", "pmp")
+         "prio", "divov", "accessfault", "pmp", "sstc")
 WEIGHTS = {
     "mix": dict(alu=26, mem=14, branch=8, loop=3, jump=6, csr=6, atomic=6, illegal=4, env=2,
                 irq=3, wfi=2, smc=2, fence=1, md=8, far=2, wide=10, excursion=4, mprv=2,
@@ -221,6 +225,12 @@ WEIGHTS = {
     # and PTE-read denial, which the generator does not reach.
     "pmp": dict(alu=16, mem=12, branch=4, loop=2, jump=3, csr=3, atomic=6, illegal=2, env=2,
                 irq=2, wfi=1, smc=1, fence=1, md=3, far=1, wide=4, counter=1, status=1, pmp=28),
+    # Sstc (N23): built with EXT_SSTC=1. M mode, menvcfg.STCE set; `Gen.i_sstc`
+    # drives `stimecmp` and TIME and reads the hardware STIP. No interrupt is
+    # enabled (STIE off), so the hardware STIP is observed through mip but
+    # never taken — the directed `sstc.S` covers the S timer interrupt.
+    "sstc": dict(alu=16, mem=10, branch=4, loop=2, jump=3, csr=4, atomic=4, illegal=2, env=2,
+                 smc=1, fence=1, md=3, far=1, wide=4, counter=4, status=2, sstc=24),
 }
 # Items an excursion's body may hold, in either mode.
 IN_EXCURSION = ("alu", "mem", "branch", "loop", "jump", "csr", "atomic", "illegal", "env",
@@ -499,9 +509,11 @@ class Gen:
         self.devbase = SPIKE_CLINT if self.spike else DEV
         self.rng = random.Random("rv64/%s/%d/%s/%s" % (kind, seed, letters, ad))
         # The `pmp` kind is built with sixteen PMP entries (the RTL core's
-        # PMP_REGIONS=16); every other kind has none, so PMP is invisible.
+        # PMP_REGIONS=16); the `sstc` kind with Sstc (EXT_SSTC=1). Every other
+        # kind has neither, so they are invisible.
         self.pmp_regions = 16 if kind == "pmp" else 0
-        self.cfg = model.Config(letters, ad=ad, pmp_regions=self.pmp_regions)
+        self.sstc = kind == "sstc"
+        self.cfg = model.Config(letters, ad=ad, pmp_regions=self.pmp_regions, sstc=self.sstc)
         self.kind = kind
         self.weights = WEIGHTS[kind]
         self.asm = Asm()
@@ -735,6 +747,13 @@ class Gen:
         self.page_tables()
         if self.pmp_regions:
             self.pmp_setup()
+        if self.sstc:
+            # Enable Sstc for S (menvcfg.STCE) and allow stimecmp below M
+            # (mcounteren.TM); `time` stays 0 until i_sstc sets it.
+            a.li(TP, 1 << 63)
+            a.csr("csrrs", 0, C["menvcfg"], TP)
+            a.opi("addi", TP, 0, 2)
+            a.csr("csrrs", 0, C["mcounteren"], TP)
         a.li(GP, DATA)
         a.li(S0, DATA_S0)
         a.li(SP, DATA_SP)
@@ -765,7 +784,7 @@ class Gen:
         w.update(self.weights)
         if simple or self.depth > 1:
             for key in ("loop", "smc", "irq", "wfi", "jump", "far", "excursion", "mprv", "prio",
-                        "accessfault", "pmp"):
+                        "accessfault", "pmp", "sstc"):
                 w[key] = 0
         if self.mode != "M":
             for key in ITEMS:
@@ -1477,6 +1496,34 @@ class Gen:
             a.amo(rng.choice(["add", "swap", "or", "maxu"]), self.rd(), TP,
                   self.src(), 0, rng.choice(["w", "d"]))
 
+    def i_sstc(self):
+        """Sstc (N23): set `stimecmp` and the platform TIME, read the
+        hardware STIP in mip, and confirm a software write cannot set it. No
+        STI interrupt is enabled, so STIP is observed but never taken."""
+        a, rng = self.asm, self.rng
+        if self.mode != "M":
+            self.i_alu()
+            return
+        cmp = rng.choice([0, 1, 100, 1000, rng.getrandbits(40)])
+        tm = rng.choice([0, cmp, max(cmp - 1, 0), cmp + 1, cmp + 1000, rng.getrandbits(40)])
+        # Set stimecmp from a register, then TIME from the device.
+        reg = self.reg()
+        a.li(reg, cmp)
+        a.csrw(0x14D, reg)
+        a.li(TP, self.dev)
+        a.li(reg, tm)
+        a.store("sd", reg, TP, 0x20)
+        # Read mip: STIP reflects time >= stimecmp.
+        a.csr("csrrs", self.rd(), C["mip"], 0)
+        # A software write of STIP is ignored while Sstc drives it.
+        if rng.random() < 0.6:
+            a.li(TP, 0x20)
+            a.csr("csrrs", self.rd(), C["mip"], TP)
+            a.csr("csrrs", self.rd(), C["mip"], 0)
+        # Sometimes read stimecmp back, or move the compare.
+        if rng.random() < 0.4:
+            a.csr("csrrs", self.rd(), 0x14D, 0)
+
     def raise_lines(self, lines, base, reg=T6):
         """Lines up (or down, with 0) through the device page at `base`,
         or Spike's CLINT and PLIC there."""
@@ -2043,13 +2090,13 @@ def build(kind, seed, letters, size, ad="hw", platform="reticle"):
 
 def program_text(kind, seed, letters, size, ad="hw"):
     words = build(kind, seed, letters, size, ad)
-    # The `pmp` kind is built with 16 PMP entries; every other kind has none
-    # (the header's absence of `pmp` means 0, so other programs are
-    # unchanged).
-    pmp = " pmp=16" if kind == "pmp" else ""
+    # The `pmp` kind is built with 16 PMP entries, the `sstc` kind with
+    # Sstc; every other kind has neither (the header's absence means off, so
+    # other programs are unchanged).
+    extra = " pmp=16" if kind == "pmp" else " sstc=1" if kind == "sstc" else ""
     lines = ["// A program for rv64imac, made by tools/rv64imac_model.py; do not edit.",
              "// kind=%s seed=%d config=%s size=%d ad=%s asid_bits=16 ram=%x%s"
-             % (kind, seed, letters or "-", size, ad, RAM, pmp)]
+             % (kind, seed, letters or "-", size, ad, RAM, extra)]
     expect = 0
     for index in sorted(words):
         if index != expect:

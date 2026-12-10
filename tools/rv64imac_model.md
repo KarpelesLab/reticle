@@ -578,6 +578,21 @@ granularity, and the reading that a PMP-denied PTE read is an access fault,
 were written the same way in the model and the core and are worth a second
 opinion.
 
+## Sstc (N23)
+
+Sstc is built when `sstc` is set (the `sstc` corpus kind, and the RTL core's
+EXT_SSTC, use it); off is as today, with STIP a software bit. With `stimecmp`
+(0x14D, a 64-bit compare on RV64) and `menvcfg.STCE` (bit 63) built, setting
+STCE makes STIP in `mip` read-only and hardware-driven from (`time` >=
+`stimecmp`); a software write of STIP is then ignored. `stimecmp` is reached
+from M always and from S only with STCE and `mcounteren.TM`. The `sstc`
+generator kind drives `stimecmp` and the platform TIME and reads the
+hardware STIP in M (no STI enabled, so it is observed but not taken); the RTL
+core agrees record for record (`ip_rv64imac.rs`, two planted faults caught),
+and the directed `sstc.S` carries the stronger guard — the S-mode gating,
+STIP read-only under STCE, and a delegated supervisor timer interrupt taken
+in S, which the generator does not reach.
+
 ## What is not done
 
 - No debug module, no F or D, no Sv48.

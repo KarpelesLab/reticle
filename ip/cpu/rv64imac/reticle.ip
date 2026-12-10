@@ -32,6 +32,7 @@ param BHT_BITS int 6 1..10
 param TLB_BITS int 2 0..5
 param SVADU int 0 0..1
 param PMP_REGIONS int 0 0..16
+param EXT_SSTC int 0 0..1
 param ICACHE int 0 0..1
 param DCACHE int 0 0..1
 param ICACHE_SETS int 64 2..4096

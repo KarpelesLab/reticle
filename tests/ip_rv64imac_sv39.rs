@@ -866,6 +866,178 @@ fn pmp_planted_faults_are_caught() {
 }
 
 // ---------------------------------------------------------------------------
+// Sstc (EXT_SSTC=1): stimecmp and menvcfg.STCE, hardware STIP from
+// (time >= stimecmp), a software STIP write ignored, the S-mode gating, and
+// a delegated supervisor timer interrupt. Sstc is in the CSR file and the
+// mip logic, independent of the caches, so it runs on all three builds.
+// ---------------------------------------------------------------------------
+
+fn sstc_image(tools: &Tools) -> Vec<u8> {
+    let dir = bench::root().join("tests/rv64imac_bench/sv39");
+    let scratch = bench::scratch("sstc");
+    let image = bench::build(
+        tools,
+        "rv64imac",
+        &dir.join("sstc.S"),
+        &[],
+        std::slice::from_ref(&dir),
+        &dir.join("link.ld"),
+        &scratch.join("sstc.elf"),
+    )
+    .unwrap_or_else(|e| panic!("sstc.S: {e}"));
+    let _ = fs::remove_dir_all(&scratch);
+    image.bytes
+}
+
+fn sstc_builds() -> Vec<(&'static str, Vec<(&'static str, String)>)> {
+    vec![
+        ("full, EXT_SSTC=1", vec![("EXT_SSTC", "1".to_owned())]),
+        (
+            "one-entry TLBs, no prediction, iterative multiplier, EXT_SSTC=1",
+            vec![
+                ("EXT_SSTC", "1".to_owned()),
+                ("TLB_BITS", "0".to_owned()),
+                ("BRANCH_PRED", "0".to_owned()),
+                ("MUL_FAST", "0".to_owned()),
+            ],
+        ),
+        (
+            "I- and D-caches on, EXT_SSTC=1",
+            vec![
+                ("EXT_SSTC", "1".to_owned()),
+                ("ICACHE", "1".to_owned()),
+                ("DCACHE", "1".to_owned()),
+                ("DEV_BASE", format!("64'h{:016x}", bench::DEV_HALT)),
+            ],
+        ),
+    ]
+}
+
+#[test]
+fn sstc_program_passes() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let image = sstc_image(&tools);
+    for (what, params) in sstc_builds() {
+        let design = bench::design(&sources, &params);
+        let narrow = !params.iter().any(|(k, v)| *k == "DCACHE" && v == "1");
+        for stalls in [0, 3] {
+            match run_cfg(&design, &image, stalls, narrow) {
+                Ok(0) => {
+                    println!("sstc.S on {what}, up to {stalls} wait states: every check holds")
+                }
+                Ok(n) => panic!("sstc.S on {what}, up to {stalls} wait states: check {n} fails"),
+                Err(why) => panic!("sstc.S on {what}, up to {stalls} wait states: {why}"),
+            }
+        }
+    }
+    println!("toolchain: {}", tools.version);
+}
+
+const SSTC_FAULTS: &[Fault] = &[
+    Fault {
+        name: "STIP is not hardware-driven",
+        file: "rv64imac.v",
+        find: "wire        stip     = sstc_on ? (mtime >= stimecmp_r) : mip_st;",
+        replace: "wire        stip     = mip_st;",
+    },
+    Fault {
+        name: "the time vs stimecmp comparison is inverted",
+        file: "rv64imac.v",
+        find: "sstc_on ? (mtime >= stimecmp_r)",
+        replace: "sstc_on ? (mtime < stimecmp_r)",
+    },
+    Fault {
+        name: "menvcfg.STCE is not writable",
+        file: "rv64imac.v",
+        find: "menvcfg_stce  <= (EXT_SSTC != 0) & csr_wdata[63];",
+        replace: "menvcfg_stce  <= 1'b0;",
+    },
+    Fault {
+        name: "stimecmp ignores writes",
+        file: "rv64imac.v",
+        find: "12'h14D: stimecmp_r <= csr_wdata;",
+        replace: "12'h14D: stimecmp_r <= stimecmp_r;",
+    },
+    Fault {
+        name: "the stimecmp S-mode gating is ignored",
+        file: "rv64imac.v",
+        find: "wire csr_stc_bad = (m_csra == 12'h14D) & (priv == PRV_S)\n                     & (~menvcfg_stce | ~mcen[1]);",
+        replace: "wire csr_stc_bad = 1'b0;",
+    },
+];
+
+fn sstc_caught_by(sources: &[(String, String)], image: &[u8]) -> Option<String> {
+    let design = bench::design(sources, &[("EXT_SSTC", "1".to_owned())]);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&design, image, 2)));
+    match outcome {
+        Ok(Ok(0)) => None,
+        Ok(Ok(n)) => Some(format!("sstc.S check {n}")),
+        Ok(Err(why)) => Some(format!("sstc.S: {why}")),
+        Err(payload) => {
+            let why = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("a panic");
+            Some(format!(
+                "sstc.S: the bench stops it: {}",
+                why.lines().next().unwrap_or(why)
+            ))
+        }
+    }
+}
+
+#[test]
+fn sstc_planted_faults_are_caught() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let image = sstc_image(&tools);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut items: Vec<Option<&Fault>> = vec![None];
+    items.extend(SSTC_FAULTS.iter().map(Some));
+    let results = jobs::map(&items, |fault| {
+        let mut planted = sources.clone();
+        if let Some(fault) = fault {
+            let source = planted
+                .iter_mut()
+                .find(|(name, _)| name.ends_with(&format!("/{}", fault.file)))
+                .expect("the file");
+            let count = source.1.matches(fault.find).count();
+            if count != 1 {
+                return Err(format!(
+                    "{}: the text to replace occurs {count} times",
+                    fault.name
+                ));
+            }
+            source.1 = source.1.replace(fault.find, fault.replace);
+        }
+        Ok(sstc_caught_by(&planted, &image))
+    });
+    std::panic::set_hook(hook);
+    let mut missed = Vec::new();
+    for (fault, result) in items.iter().zip(results) {
+        match (fault, result) {
+            (None, Ok(None)) => println!("control: the unmodified EXT_SSTC=1 core passes"),
+            (None, Ok(Some(by))) => missed.push(format!("the unmodified core fails: {by}")),
+            (Some(f), Ok(Some(by))) => println!("{}: caught by {by}", f.name),
+            (Some(f), Ok(None)) => missed.push(format!("{}: no program noticed", f.name)),
+            (_, Err(why)) => missed.push(why),
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "sstc faults not caught:\n{}",
+        missed.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Access faults: a bus error on a fetch, a load/store/AMO, LR/SC and the
 // walker's PTE reads. The program arms the bench's FAULT register and expects
 // causes 1/5/7; it runs on the uncached builds only, because the optional

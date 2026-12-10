@@ -84,7 +84,10 @@
 //   doubleword address, `rvfi_mem_paddr` the physical one.
 //
 // What it does not do
-//   No F or D, no Sstc, no debug module, no hypervisor. PMP is built when
+//   No F or D, no debug module, no hypervisor. Sstc is built when
+//   EXT_SSTC = 1 (`stimecmp` and menvcfg.STCE; hardware STIP from `time` >=
+//   `stimecmp`); EXT_SSTC = 0 (the default) builds neither, as before. PMP
+//   is built when
 //   PMP_REGIONS > 0 (OFF/TOR/NA4/NAPOT, R/W/X, L, lowest match wins, M
 //   bypass unless locked, checked on fetch/load/store/AMO and PTE reads);
 //   PMP_REGIONS = 0 (the default) builds none, as before. Access faults are
@@ -135,6 +138,11 @@ module rv64imac #(
     // below M. Checked on every fetch, load, store/AMO and PTE read; a
     // denial is the access fault of the kind (1/5/7).
     parameter        PMP_REGIONS  = 0,
+    // 1 builds Sstc: the `stimecmp` CSR and menvcfg.STCE (bit 63), and when
+    // STCE is set hardware drives STIP from (`time` >= `stimecmp`) instead of
+    // software. 0 (the default) builds neither — `stimecmp` is illegal,
+    // menvcfg.STCE reads 0 — and STIP is software as before.
+    parameter        EXT_SSTC     = 0,
     // Optional caches, off by default. ICACHE / DCACHE = 0 keeps today's
     // direct bus — the netlist is then bit-identical to a core with no cache
     // logic at all — while 1 splices a write-through cache
@@ -1126,6 +1134,10 @@ module rv64imac #(
     // menvcfg.ADUE (bit 61) gates Svadu's hardware A/D update. Writable
     // only when SVADU is built; read-only zero otherwise.
     reg        menvcfg_adue;
+    // menvcfg.STCE (bit 63) gates Sstc. Writable only when EXT_SSTC is
+    // built; read-only zero otherwise.
+    reg        menvcfg_stce;
+    reg [63:0] stimecmp_r;
     reg        senvcfg_fiom;
     reg [63:0] mscratch_r;
     reg [63:0] sscratch_r;
@@ -1161,7 +1173,11 @@ module rv64imac #(
     wire [63:0] sstatus_w = mstatus_w & SSTATUS_MASK;
 
     wire        seip     = mip_se | irq_s_external;
-    wire [63:0] mip_w    = {52'd0, irq_external, 1'b0, seip, 1'b0, irq_timer, 1'b0, mip_st,
+    // Sstc: with STCE set, STIP is read-only and hardware-driven from
+    // (`time` >= `stimecmp`); otherwise it is the software bit `mip_st`.
+    wire        sstc_on  = (EXT_SSTC != 0) & menvcfg_stce;
+    wire        stip     = sstc_on ? (mtime >= stimecmp_r) : mip_st;
+    wire [63:0] mip_w    = {52'd0, irq_external, 1'b0, seip, 1'b0, irq_timer, 1'b0, stip,
                             1'b0, irq_software, 1'b0, mip_ss, 1'b0};
     // What CSRRS and CSRRC modify: SEIP is its software bit alone.
     wire [63:0] mip_sw   = {mip_w[63:10], mip_se, mip_w[8:0]};
@@ -1207,7 +1223,8 @@ module rv64imac #(
             12'h304: csr_rdata = mie_w;
             12'h305: csr_rdata = {mtvec_base, 1'b0, mtvec_vec};
             12'h306: csr_rdata = {61'd0, mcen};
-            12'h30A: csr_rdata = {1'b0, menvcfg_pbmte, menvcfg_adue, 60'd0, menvcfg_fiom};
+            12'h30A: csr_rdata = {menvcfg_stce, menvcfg_pbmte, menvcfg_adue, 60'd0, menvcfg_fiom};
+            12'h14D: begin csr_rdata = stimecmp_r; csr_known = (EXT_SSTC != 0); end
             12'h320: csr_rdata = 64'd0;                 // mcountinhibit
             12'h340: csr_rdata = mscratch_r;
             12'h341: csr_rdata = mepc_w;
@@ -1250,10 +1267,13 @@ module rv64imac #(
     wire csr_cnt_ok  = ~csr_is_ucnt | (priv == PRV_M) | (cnt_m & ((priv == PRV_S) | cnt_s));
     wire csr_prv_ok  = (priv >= m_csra[9:8]);
     wire csr_tvm_bad = (m_csra == 12'h180) & (priv == PRV_S) & mstatus_tvm;
+    // stimecmp in S needs menvcfg.STCE and mcounteren.TM (Sstc).
+    wire csr_stc_bad = (m_csra == 12'h14D) & (priv == PRV_S)
+                     & (~menvcfg_stce | ~mcen[1]);
     wire csr_wsel    = (m_f3[1:0] == 2'b01);
     wire csr_wr      = csr_wsel | (m_ir[19:15] != 5'd0);
     wire csr_bad     = ~csr_known | (csr_wr & (m_csra[11:10] == 2'b11))
-                     | ~csr_prv_ok | ~csr_cnt_ok | csr_tvm_bad;
+                     | ~csr_prv_ok | ~csr_cnt_ok | csr_tvm_bad | csr_stc_bad;
 
     wire [63:0] csr_old = (m_csra == 12'h344) ? mip_sw : csr_rdata;
     reg  [63:0] csr_wdata;
@@ -1792,6 +1812,8 @@ module rv64imac #(
             menvcfg_fiom  <= 1'b0;
             menvcfg_pbmte <= 1'b0;
             menvcfg_adue  <= 1'b0;
+            menvcfg_stce  <= 1'b0;
+            stimecmp_r    <= 64'd0;
             senvcfg_fiom  <= 1'b0;
             sscratch_r    <= 64'd0;
             mepc_r        <= 63'd0;
@@ -1979,7 +2001,9 @@ module rv64imac #(
                         menvcfg_fiom  <= csr_wdata[0];
                         menvcfg_pbmte <= csr_wdata[62];
                         menvcfg_adue  <= (SVADU != 0) & csr_wdata[61];
+                        menvcfg_stce  <= (EXT_SSTC != 0) & csr_wdata[63];
                     end
+                    12'h14D: stimecmp_r <= csr_wdata;
                     12'h340: mscratch_r <= csr_wdata;
                     12'h341: mepc_r <= csr_wdata[63:1];
                     12'h342: begin
@@ -1989,7 +2013,9 @@ module rv64imac #(
                     12'h343: mtval_r <= csr_wdata;
                     12'h344: begin
                         mip_ss <= csr_wdata[1];
-                        mip_st <= csr_wdata[5];
+                        // With Sstc driving STIP it is read-only; the write
+                        // does not reach the software bit.
+                        if (~sstc_on) mip_st <= csr_wdata[5];
                         mip_se <= csr_wdata[9];
                     end
                     default: mtval_r <= mtval_r;

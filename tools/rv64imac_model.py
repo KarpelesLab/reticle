@@ -90,7 +90,8 @@ New with RV64, S mode and Sv39:
       else reads zero.
   N4. `mie`: the six standard bits (1, 3, 5, 7, 9, 11) are writable.
       `mip`: SSIP, STIP and the software-writable half of SEIP are
-      writable by M; MSIP, MTIP, MEIP are the platform's lines. A read of
+      writable by M (but STIP is read-only and hardware-driven under Sstc,
+      N23); MSIP, MTIP, MEIP are the platform's lines. A read of
       `mip.SEIP` is the software bit OR the platform's supervisor
       external line; CSRRS / CSRRC compute what they write from the
       software bit alone (the manual's `B || E` commentary). `sip`
@@ -351,7 +352,8 @@ SATP_BARE, SATP_SV39 = 0, 8
 # CSR addresses.
 CSR = dict(
     sstatus=0x100, sie=0x104, stvec=0x105, scounteren=0x106, senvcfg=0x10A,
-    sscratch=0x140, sepc=0x141, scause=0x142, stval=0x143, sip=0x144, satp=0x180,
+    sscratch=0x140, sepc=0x141, scause=0x142, stval=0x143, sip=0x144,
+    stimecmp=0x14D, satp=0x180,
     mstatus=0x300, misa=0x301, medeleg=0x302, mideleg=0x303, mie=0x304, mtvec=0x305,
     mcounteren=0x306, menvcfg=0x30A, mcountinhibit=0x320,
     mscratch=0x340, mepc=0x341, mcause=0x342, mtval=0x343, mip=0x344,
@@ -379,11 +381,14 @@ class Config:
     """Which optional unprivileged parts the hart has, and its choices."""
 
     def __init__(self, letters="mac", ad="hw", asid_bits=0, lr_exact=False, svadu=False,
-                 pmp_regions=0):
+                 pmp_regions=0, sstc=False):
         self.letters = letters
         # The number of PMP entries (N22), matching the RTL core's
         # PMP_REGIONS: 0 (none, as today, every access allowed) or up to 16.
         self.pmp_regions = pmp_regions
+        # Sstc (N23), matching the RTL core's EXT_SSTC: `stimecmp` and
+        # menvcfg.STCE exist and hardware drives STIP. Off is as today.
+        self.sstc = sstc
         # N13's reservation set: the LR's doubleword, or (lr_exact, as
         # Spike has it) only an SC to the LR's own address succeeds.
         self.lr_exact = lr_exact
@@ -777,10 +782,12 @@ class Hart:
         self.mcounteren = 0
         self.scounteren = 0
         self.menvcfg = 0
-        # Writable bits of menvcfg: FIOM (0), Svpbmt's PBMTE (62), and
-        # Svadu's ADUE (61) only when built.
-        self.menvcfg_mask = 1 | (1 << 62) | ((1 << 61) if config.svadu else 0)
+        # Writable bits of menvcfg: FIOM (0), Svpbmt's PBMTE (62), Svadu's
+        # ADUE (61) only when built, and Sstc's STCE (63) only when built.
+        self.menvcfg_mask = (1 | (1 << 62) | ((1 << 61) if config.svadu else 0)
+                             | ((1 << 63) if config.sstc else 0))
         self.senvcfg = 0
+        self.stimecmp = 0         # Sstc (N23); 0 at reset
         # PMP (N22): pmpcfg bytes and pmpaddr (54-bit addr[55:2]) per region.
         self.pmp_n = config.pmp_regions
         self.pmpcfg = [0] * self.pmp_n
@@ -810,9 +817,20 @@ class Hart:
 
     # -- CSRs ---------------------------------------------------------------
 
+    def sstc_on(self):
+        """Whether Sstc drives STIP now: the feature is built and
+        menvcfg.STCE is set (N23)."""
+        return self.cfg.sstc and bool(self.menvcfg & (1 << 63))
+
     def mip(self):
         lines = self.plat.lines
         value = self.mip_sw
+        # With Sstc enabled, STIP is read-only and reflects time >= stimecmp,
+        # not the software bit (N23).
+        if self.sstc_on():
+            value &= ~STIP
+            if self.plat.time >= self.stimecmp:
+                value |= STIP
         if lines & LINE_MSI:
             value |= MSIP
         if lines & LINE_MTI:
@@ -928,6 +946,8 @@ class Hart:
         pmp = self.pmp_read(addr)
         if pmp is not None:
             return pmp
+        if addr == CSR["stimecmp"] and self.cfg.sstc:
+            return self.stimecmp
         return None
 
     def csr_rmw_base(self, addr, value):
@@ -966,7 +986,10 @@ class Hart:
         elif addr == c["sie"]:
             self.mie = self.mie & ~self.mideleg | value & self.mideleg
         elif addr == c["mip"]:
-            self.mip_sw = value & S_INTS
+            # When Sstc drives STIP it is read-only; the write does not reach
+            # the software STIP bit (N23).
+            mask = S_INTS & ~(STIP if self.sstc_on() else 0)
+            self.mip_sw = self.mip_sw & ~mask | value & mask
         elif addr == c["sip"]:
             mask = SSIP & self.mideleg
             self.mip_sw = self.mip_sw & ~mask | value & mask
@@ -1009,6 +1032,8 @@ class Hart:
             self.mcycle = value
         elif addr == c["minstret"]:
             self.minstret = value
+        elif addr == c["stimecmp"]:
+            self.stimecmp = value                        # N23
         elif 0x3A0 <= addr <= 0x3BF:
             self.pmp_write(addr, value)                  # N22
         # Everything else that exists and is writable by its address
@@ -1029,6 +1054,10 @@ class Hart:
         if 0xC00 <= addr <= 0xC1F and not self.counter_allowed(addr):
             illegal = True
         if addr == CSR["satp"] and self.prv == PRV_S and self.mstatus & ST_TVM:
+            illegal = True
+        # stimecmp in S needs menvcfg.STCE and mcounteren.TM (N23).
+        if addr == CSR["stimecmp"] and self.prv == PRV_S and not (
+                self.menvcfg & (1 << 63) and self.mcounteren & 2):
             illegal = True
         if illegal:
             raise Trap(EXC_ILLEGAL, insn)
@@ -1992,7 +2021,8 @@ def hart_for(words, header, letters=None, ad=None):
         letters = header.get("config", "mac")
     cfg = Config(letters, ad=ad or header.get("ad", "hw"),
                  asid_bits=int(header.get("asid_bits", "0")),
-                 pmp_regions=int(header.get("pmp", "0")))
+                 pmp_regions=int(header.get("pmp", "0")),
+                 sstc=header.get("sstc", "0") == "1")
     size = int(header.get("ram", "0"), 16) or 1 << 20
     return Hart(cfg, load(words, size))
 

@@ -129,8 +129,8 @@ fn core_trace(
 /// The builds a deterministic program is compared on, and the wait
 /// states for each: as built by default without and with wait states,
 /// then under what the model cannot see.
-fn variants(letters: &str, ad: &str, pmp: u32) -> Vec<(Build, u64)> {
-    let default = build_for(letters, ad, pmp);
+fn variants(letters: &str, ad: &str, pmp: u32, sstc: bool) -> Vec<(Build, u64)> {
+    let default = build_for(letters, ad, pmp, sstc);
     vec![
         (default.clone(), 0),
         (default.clone(), 3),
@@ -182,12 +182,13 @@ fn runnable(name: &str, program: &Program) -> bool {
     false
 }
 
-/// The build for a program: Svadu when its A/D policy asks for it, and the
-/// PMP regions its header named.
-fn build_for(letters: &str, ad: &str, pmp: u32) -> Build {
+/// The build for a program: Svadu when its A/D policy asks for it, the PMP
+/// regions its header named, and Sstc when its header asked.
+fn build_for(letters: &str, ad: &str, pmp: u32, sstc: bool) -> Build {
     Build {
         svadu: ad == "svadu",
         pmp,
+        sstc,
         ..Build::new(letters)
     }
 }
@@ -207,7 +208,7 @@ fn the_corpus_retires_as_the_model_says() {
             // have no bus-error path), so the `af` programs — which raise
             // them — are not compared on the cache build.
             let af = p.kind == "af";
-            variants(&p.config, &p.ad, p.pmp)
+            variants(&p.config, &p.ad, p.pmp, p.sstc)
                 .into_iter()
                 .filter(move |(b, _)| !(af && b.icache))
                 .map(move |(b, s)| (i, b, s))
@@ -238,7 +239,7 @@ fn the_corpus_retires_as_the_model_says() {
     println!(
         "{} programs, {records} records, each compared under {} builds and wait states",
         programs.len(),
-        variants("", "svade", 0).len()
+        variants("", "svade", 0, false).len()
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(programs.len() >= 10, "only {} programs ran", programs.len());
@@ -635,6 +636,19 @@ const FAULTS: &[Fault] = &[
         find: "((prv == PRV_M) & ~cfg[7])",
         replace: "(prv == PRV_M)",
     },
+    // Sstc (caught by the `sstc` programs, built with EXT_SSTC=1).
+    Fault {
+        name: "STIP is not hardware-driven under Sstc",
+        file: CORE,
+        find: "wire        stip     = sstc_on ? (mtime >= stimecmp_r) : mip_st;",
+        replace: "wire        stip     = mip_st;",
+    },
+    Fault {
+        name: "the Sstc time vs stimecmp comparison is inverted",
+        file: CORE,
+        find: "sstc_on ? (mtime >= stimecmp_r)",
+        replace: "sstc_on ? (mtime < stimecmp_r)",
+    },
     // Svadu (caught by the ad=svadu program, built with SVADU=1).
     Fault {
         name: "Svadu never updates A/D (always faults)",
@@ -671,11 +685,16 @@ fn corpus_catches(
         .collect();
     let builds: Vec<Build> = ordered
         .iter()
-        .map(|(_, p, _)| build_for(&p.config, &p.ad, p.pmp))
+        .map(|(_, p, _)| build_for(&p.config, &p.ad, p.pmp, p.sstc))
         .collect();
     let designs = Designs::new(sources, &builds);
     for (name, program, trace) in ordered {
-        let design = designs.get(&build_for(&program.config, &program.ad, program.pmp));
+        let design = designs.get(&build_for(
+            &program.config,
+            &program.ad,
+            program.pmp,
+            program.sstc,
+        ));
         let interrupted = program.kind == "async";
         let expected: Vec<String> = if interrupted {
             outside_handler(trace.lines())
