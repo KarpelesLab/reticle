@@ -36,7 +36,8 @@ examples/n64/
   reticle.proj          the project: vr4300, sdram_burst, n64_rdram, n64_mi, n64_pi, n64_vi, n64_ai, n64_si
   rtl/n64_core.v        the console without its SDRAM controller: the map, the clock, the reset
   rtl/n64_cart.v        the cartridge bus's devices: a ROM image in SDRAM, and IS-Viewer
-  rtl/n64_cart_sd.v     the same cartridge bus with the ROM streamed off an SD card (ROM_SOURCE = 1)
+  rtl/n64_cart_sd.v     the same cartridge bus with the ROM streamed off an SD card (ROM_SOURCE = 1 or 2)
+  rtl/n64_sd_cache.v    that card's blocks kept in the SDRAM the console does not use (ROM_SOURCE = 2)
   rtl/n64_blkdev.v      a block-device port on the cartridge bus: N64 software reads/writes 512-byte blocks (BLKDEV = 1)
   rtl/n64_boot.v        the reset vector: the stub and a configuration word
   rtl/n64_console.v     the board-neutral top: n64_core and sdram_burst, wired
@@ -225,6 +226,12 @@ its ninth bits and a calibration row leave only `9F_FE00` words of the
   served without the SDRAM cap. Beyond `SD_ROM_BYTES` the bus is open and a
   write to the ROM is dropped, as a real cartridge's is. The SDRAM's ROM
   client port goes idle; RDRAM and the loader keep their two.
+- **`ROM_SOURCE = 2`** is the same cartridge with `rtl/n64_sd_cache.v`
+  in place of `sd_extent_reader`: every block read off the card is kept
+  in **all of the SDRAM the console does not use**, on the SDRAM's ROM
+  client port, so the card is asked for a block once. What a program
+  reads is the same, word for word; only how long it waits changes. "The
+  card cached in the SDRAM", below.
 
 **Where the ROM sits on the card is the board's to say, at run time.**
 `rom_base_lba` is an input the board drives with the file's first 512-byte
@@ -251,6 +258,138 @@ past what the SDRAM path can hold — reads the right block off the card, and
 that the cap and a ROM write behave. No real game ROM is used, and the mode
 has not been run on a part. Save memory (`0800_0000`), the 64DD and a 64 MiB
 ROM with its own mapper are not built.
+
+#### The card cached in the SDRAM
+
+At `ROM_SOURCE = 1` the only cache is `sd_extent_reader`'s sixteen blocks
+of block RAM, so a game goes back to the card for nearly everything it
+loads, one block and one command at a time. Beside RDRAM a 32 MiB SDRAM
+has 20 MiB that nothing uses when no ROM image is loaded into it.
+`ROM_SOURCE = 2` makes all of it a cache of the ROM file
+([`rtl/n64_sd_cache.v`](rtl/n64_sd_cache.v), whose header is the full
+account).
+
+**The area is everything the console leaves**, from parameters and not
+from a number written down twice:
+
+| | RDRAM | its ninth bits | the cache | slots of 512 bytes | of the part |
+|---|---|---|---|---|---|
+| `EXPANSION = 1` | `00_0000`–`3F_FFFF` | `40_0000`–`5F_FFFF` | `60_0000`–`FF_FDFF`, 20 MiB less 1 KiB | 40 958 | 62.5 % |
+| `EXPANSION = 0` | `00_0000`–`1F_FFFF` | `20_0000`–`2F_FFFF` | `30_0000`–`FF_FDFF`, 26 MiB less 1 KiB | 53 246 | 81.2 % |
+
+It ends at `SDRAM_END` (`FF_FE00` by default: a 32 MiB part less the last
+512-word row, in which `sdram_burst`'s calibration writes its pattern), so
+**every word the console and the controller do not use is cache, and the
+1 KiB of that row is the only SDRAM in neither.** Without the Expansion Pak
+the ninth bits would sit at `40_0000` with a hole on either side; at
+`ROM_SOURCE = 2`, and only there, `n64_core` puts them against RDRAM
+(`n64_rdram`'s `NINTH_BASE`) so that the free SDRAM is one piece.
+
+**The number of slots is not rounded to a power of two.** Block *b* of the
+file lives in slot *b* mod SLOTS with tag *b* / SLOTS, and the division is
+a comparison with the few multiples of SLOTS inside `SD_ROM_BYTES` — one
+for a 32 MiB cap over 40 958 slots — and a subtraction, so no slot is left
+out to make the arithmetic easy. A tag is a valid bit and clog2(WAYS) bits
+in a block RAM. **A ROM that fits the area (`SD_ROM_BYTES` at most the
+area's size) has one block to a slot and nothing is ever evicted**: set
+`SD_ROM_BYTES` to the image's size, rounded up, when it is known to. A
+larger one evicts the one block that shares a slot — with the default
+32 MiB cap, block *b* and block *b* + 40 958.
+
+**A read.** The sixteen words around the last word served are held in a
+line buffer; a read inside it is answered in 4 cycles, `cart_req` to
+`cart_ready`, without the SDRAM. A read outside it looks the block up and,
+if it is held, reads a sixteen-word line from the SDRAM into the buffer:
+35 cycles with the test bench's four-cycle PHY and nothing else on the
+SDRAM. A PI DMA is sequential, so fifteen words of sixteen are the 4-cycle
+kind: 256 words took 1 791 cycles in the bench, 7 a word, where `n64_cart`
+pays one SDRAM command a word.
+
+**A miss** reads the block and the blocks behind it, `SD_RUN` (8) in one
+request to the host (CMD18), stopping early at the end of the ROM, at the
+last slot, and at a block already held. The bytes go through a 512-word
+FIFO into the SDRAM in bursts of sixteen words. The run's slots are marked
+empty before the first byte and **held only once the host's `done` has
+said the whole request was good**: the host learns of a bad CRC after the
+bytes and does not say which block it was in, so a failed request leaves
+every slot of the run empty and the read ends in the zero word a failed
+read is at `ROM_SOURCE = 1`. The first word of a miss therefore waits for
+the whole run — eight blocks' worth of card time — and the 2 047 words
+behind it wait for nothing.
+
+**Read-ahead in the background** (`SD_PREFETCH`, on by default). Once the
+cartridge bus has asked for nothing in 4 096 cycles, the cache walks the
+file from where the last miss ended — from block 0 after a reset —
+wrapping at the cap, and reads runs into slots that are **empty**; it
+never evicts. After a pass with nothing left to fill it stops until the
+next miss. So a console left to itself ends with the whole ROM, or as much
+of it as there are slots, in the SDRAM. A read that arrives while a run is
+in flight waits for the run to end — `sd_host`'s port has no way to cut a
+request short — which is at most one run, and is why the read-ahead waits
+for a quiet bus: begun between two words of a DMA it would make every word
+wait. It does not know how long the file is: it reads up to
+`SD_ROM_BYTES`, past the end of a shorter file, into slots nothing else
+would have used.
+
+**The host need not honour `rd_ready`.** A byte is taken in the cycle the
+host shows it. `rd_ready` falls only when the FIFO is full — the SDRAM kept
+from the cache for some hundreds of cycles while bytes arrive — and
+`sd_host` then stops the card clock. A board's own module in `sd_host`'s
+place that hands bytes over as they arrive loses one there; the run is
+then short of its count at `done`, is not kept, and is read again a block
+at a time, which the FIFO holds whole. Nothing but speed depends on
+`rd_ready`.
+
+**Emptying it.** `hold` (the console's reset) marks every slot empty, which
+takes a cycle a slot — 0.66 ms at 62.5 MHz — after `hold` falls, and the
+first read waits for it. So does a change of `rom_base_lba` on its own. A
+board that changes the game raises `hold`, drives the new block number and
+lowers `hold`, exactly as at `ROM_SOURCE = 1`. A burst in flight on the
+SDRAM port is finished whatever `hold` does, so the controller is never
+left waiting for a write's words.
+
+**What it costs**, the cartridge with the cache alone behind a shift
+register, placed and routed for the XC7A100T at grade 2 with the default
+numbers (CHECKED 2026-12-10, the flow's own model, one seed): 1 255
+lookup tables, 765 flip-flops, 95 `CARRY4`, 4 `RAMB36E1` — the tags, two
+bits for each of 40 958 slots — and 2 `RAMB18E1`; `routed timing estimate:
+sys 4.79 ns of 16 ns`, the latest endpoint the cache's own state register.
+The console with it has not been placed and routed here: `n64_timing`
+builds `ROM_SOURCE = 0`.
+
+**Checked in simulation only**, in `tests/n64_cart_sd.rs`, on an
+`sdram_burst` with the SDRAM model that holds the controller to the part's
+datasheet, behind a host that ignores `rd_ready` and, once, behind
+`sd_host` and the pin-level card:
+
+| test | what would fail it |
+|---|---|
+| `the_cache_returns_the_cards_words_when_blocks_share_slots` | a word that is not the card's, over 64 blocks in 23 slots: runs of sequential reads and single ones across blocks, lines and the last slot, with eviction throughout |
+| `a_rom_that_fits_is_read_from_the_card_once` | a block read twice or evicted when the ROM fits; a card access, or a wait of a hundred cycles, on a second read |
+| `a_stream_of_reads_does_not_wait_for_read_ahead` | read-ahead begun between the words of a DMA (it was, at first: every word waited for a run) |
+| `a_miss_reads_a_run_that_stops_at_what_is_held` | a run of the wrong length: past a held block, past the end of the ROM |
+| `a_new_base_block_or_a_reset_empties_the_cache` | a block served from another file's, or from before a reset |
+| `a_reset_in_the_middle_of_a_read_leaves_the_sdram_port_whole` | a burst cut short by `hold`, which leaves the controller waiting for words: nothing answered afterwards, or wrong words. It counts the resets that fell inside a burst and fails if they are few |
+| `a_read_the_card_fails_is_not_kept` | a failed read that is not a zero word, or any block of its run served afterwards |
+| `a_failed_read_does_not_spoil_the_block_it_evicted` | a slot still marked as holding the block a failed run wrote over |
+| `a_host_that_outruns_the_sdram_loses_nothing` | a byte lost to a full FIFO going unnoticed, or the retry not fitting |
+| `the_cache_behind_a_real_host_and_card` | the same against `sd_host` and a card: a run is one CMD18, a bad CRC16 in its second block fails the whole run, nothing of it is kept, and a second read sends no command |
+
+and in `tests/n64_console.rs`, `a_program_boots_from_a_card_cached_in_the_sdram`:
+the console at `ROM_SOURCE = 2` with a stand-in for `sd_host`, with and
+without the Expansion Pak, boots the stub, copies the program by PI DMA and
+prints, and the ROM's words are then in the SDRAM from the first word of
+the area and nowhere outside it. Each of the first nine was seen to fail
+against the fault it names, put into the RTL by hand; the tenth was not
+tried that way, and the console test is where the read-ahead that starved
+a DMA was found.
+
+**What they would not catch**: anything a card does that neither host
+model does; the cache's behaviour while RDRAM traffic competes for the
+SDRAM beyond one stall of the cache's port; a game. No real ROM is used,
+and **the mode has not been run on a part.** A DMA from an odd address or
+of an odd length is the PI's business (`tests/ip_n64_pi.rs`) — the
+cartridge sees the same whole words either way — and is not repeated here.
 
 ### A block device on the cartridge bus
 
@@ -334,7 +473,7 @@ part.
 | `sdram_*`, `dq_rise`, `dq_fall`, `dly_*` | the SDRAM as `sdram_burst` hands it to a PHY — [`sdram_phy_xc7`](../../ip/memory/sdram_burst) on a 7-series part — or instantiate `n64_core` beside `sdram_burst_xc7`, which is the controller with those pins on it |
 | `sdram_ready`, `sdram_cal_ok` | the controller's `init_done` and whether calibration found a window |
 | `ld_valid`, `ld_ready`, `ld_addr[23:0]`, `ld_data[15:0]` | the loader |
-| `rom_base_lba[31:0]`, `sd_clk`, `sd_cmd_o`, `sd_cmd_oe`, `sd_cmd_i`, `sd_dat_i[3:0]` | the SD card, only when `ROM_SOURCE = 1` ("ROM on an SD card", above); the board drives `rom_base_lba` with the ROM file's first block and wraps `sd_cmd_o`/`sd_cmd_oe` into the CMD pad with `sd_dat_i` from the four DAT pads (DAT3 pulled up). Tied off at the default `ROM_SOURCE = 0` |
+| `rom_base_lba[31:0]`, `sd_clk`, `sd_cmd_o`, `sd_cmd_oe`, `sd_cmd_i`, `sd_dat_i[3:0]` | the SD card, only when `ROM_SOURCE` is 1 or 2 ("ROM on an SD card", above); the board drives `rom_base_lba` with the ROM file's first block and wraps `sd_cmd_o`/`sd_cmd_oe` into the CMD pad with `sd_dat_i` from the four DAT pads (DAT3 pulled up). Tied off at the default `ROM_SOURCE = 0` |
 | `blk_req`, `blk_lba[31:0]`, `blk_count[7:0]`, `blk_write`, `blk_ack`, `blk_wdata[7:0]`, `blk_wvalid`, `blk_wready`, `blk_rdata[7:0]`, `blk_rvalid`, `blk_rready`, `blk_done`, `blk_err` | the external block device, only when `BLKDEV = 1` ("A block device on the cartridge bus", above); the board connects storage to it, both directions — an SD card through `sd_block`/`sd_host`, or a RAM or other flash controller. 512-byte blocks by LBA. Tied off at the default `BLKDEV = 0` |
 | `text_valid`, `text_data[7:0]`, `text_ready` | IS-Viewer's text, a byte per handshake; a board puts a UART here |
 | `vid_valid`, `vid_r`, `vid_g`, `vid_b` | **the picture**: one `clk`-cycle strobe with eight bits a channel for each active pixel of the console's own raster |
@@ -1326,6 +1465,7 @@ written there and assembled by `tests/n64_asm`.
 | `a_program_prints_through_the_text_port` | anything between reset and a program's text: the stub, the cartridge, PI DMA, RDRAM on SDRAM, the processor running from it, byte and halfword stores reaching the right bytes once their lines are written back, IS-Viewer; the low-memory words; an exception taken | what a program of some seventy instructions does not do |
 | `the_caches_hold_a_store_until_it_is_written_back` | a console whose data cache writes through, or whose Hit_Write_Back does not reach RDRAM; a console built with `CACHE = 0` that holds a store back; caches that do not make a loop at least three times faster, counted in instructions over the same clocks | what a miss costs; anything about the instruction cache but that a loop runs out of it |
 | `a_console_without_the_expansion_pak_says_four_megabytes` | the 4 MiB build's memory probe, and `RI_ERROR` as the probe leaves it | |
+| `a_program_boots_from_a_card_cached_in_the_sdram` | the same boot and the same text at `ROM_SOURCE = 2`, with and without the Expansion Pak: the image on the card of a host that is not `sd_host`, nothing loaded into the SDRAM, and afterwards the ROM's words in the SDRAM from the first word of the cache's area and nothing written past it | a card that fails; a ROM bigger than the cache; RDRAM's ninth bits where they move to without the Expansion Pak, which the program does not read |
 | `a_program_copies_a_block_by_pi_dma_and_checks_it` | a DMA of 300 bytes landing wrong, by the program's own comparison with direct reads of the ROM *and* by reading RDRAM out of the SDRAM model; the PI's interrupt not reaching `Cause` through MI's mask; its clear; the open bus | the misaligned and odd cases, which are `tests/ip_n64_pi.rs`'s |
 | `a_program_draws_a_framebuffer_and_it_is_scanned_out` | a program's pixels not coming out of `vid_*` where and when the VI's registers say, each compared by cycle with a frame the test computes; the VI's interrupt not reaching `Cause`; the framebuffer not being in RDRAM | a raster of a real size: this one is 100 pixels by 10 lines so that it takes seconds. The filter, which is not built |
 | `the_rdp_fills_a_rectangle_and_it_is_scanned_out` | the RDP not on the processor's register port, not fetching its list from RDRAM, not writing its pixels there, its interrupt not reaching `Cause` through MI or not cleared by MI_MODE; a framebuffer that differs in any of sixty pixels from the one the executor's RDP draws from the same ROM, or a rectangle that is not where the list put it; a pixel out of `vid_*` that is not that framebuffer's | anything but one fill rectangle in a 16-bit image; the RSP's port to the RDP, which no program here uses; the ninth bits, which are not stored |
