@@ -1224,7 +1224,6 @@ module rv64imac #(
             12'h305: csr_rdata = {mtvec_base, 1'b0, mtvec_vec};
             12'h306: csr_rdata = {61'd0, mcen};
             12'h30A: csr_rdata = {menvcfg_stce, menvcfg_pbmte, menvcfg_adue, 60'd0, menvcfg_fiom};
-            12'h14D: begin csr_rdata = stimecmp_r; csr_known = (EXT_SSTC != 0); end
             12'h320: csr_rdata = 64'd0;                 // mcountinhibit
             12'h340: csr_rdata = mscratch_r;
             12'h341: csr_rdata = mepc_w;
@@ -1249,6 +1248,12 @@ module rv64imac #(
                 csr_rdata = pmp_addr_word(m_csra[3:0]);
                 csr_known = 1'b1;
             end
+        end
+        // stimecmp exists only when Sstc is built (else it is illegal and
+        // the register optimizes away).
+        if ((EXT_SSTC != 0) && (m_csra == 12'h14D)) begin
+            csr_rdata = stimecmp_r;
+            csr_known = 1'b1;
         end
     end
 
@@ -2003,7 +2008,7 @@ module rv64imac #(
                         menvcfg_adue  <= (SVADU != 0) & csr_wdata[61];
                         menvcfg_stce  <= (EXT_SSTC != 0) & csr_wdata[63];
                     end
-                    12'h14D: stimecmp_r <= csr_wdata;
+                    12'h14D: if (EXT_SSTC != 0) stimecmp_r <= csr_wdata;
                     12'h340: mscratch_r <= csr_wdata;
                     12'h341: mepc_r <= csr_wdata[63:1];
                     12'h342: begin

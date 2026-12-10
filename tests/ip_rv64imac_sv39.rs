@@ -958,8 +958,8 @@ const SSTC_FAULTS: &[Fault] = &[
     Fault {
         name: "stimecmp ignores writes",
         file: "rv64imac.v",
-        find: "12'h14D: stimecmp_r <= csr_wdata;",
-        replace: "12'h14D: stimecmp_r <= stimecmp_r;",
+        find: "12'h14D: if (EXT_SSTC != 0) stimecmp_r <= csr_wdata;",
+        replace: "12'h14D: if (EXT_SSTC != 0) stimecmp_r <= stimecmp_r;",
     },
     Fault {
         name: "the stimecmp S-mode gating is ignored",
