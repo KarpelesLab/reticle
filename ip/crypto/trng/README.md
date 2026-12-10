@@ -23,8 +23,10 @@ is a Xilinx Artix-7. It has:
   `riscv_clint`, `riscv_plic` and `uart16550`, with a raw-sample tap and
   an interrupt (§6);
 - a **seed port** in the shape of the RISC-V Zkr `seed` CSR, with its
-  BIST / WAIT / ES16 / DEAD states (§7), for a core that has the CSR. The
-  core in this repository does not yet.
+  BIST / WAIT / ES16 / DEAD states (§7), for a core that has the CSR.
+  `rv64imac` has it with `EXT_ZKR=1`, and `rv64_soc` wires this port to
+  it whenever `EN_TRNG` is set (see `examples/rv64_soc/README.md`). It was
+  written when the core had no Zkr; the paragraph said so until then.
 
 It was written from **NIST SP 800-90B** (January 2018, "Recommendation
 for the Entropy Sources Used for Random Bit Generation") and from the
@@ -517,8 +519,11 @@ fabric's.
 
 ## 12. What is not here
 
-- The core's `seed` CSR (0x015): `rv64imac` has no Zkr yet, and
-  `rv64_soc` leaves the seed port unread.
+- ~~The core's `seed` CSR (0x015)~~: done since, as `rv64imac`'s
+  `EXT_ZKR`, with `rv64_soc` reading the port through it. Not run yet: a
+  Linux boot that reads it (Linux credits `seed` as entropy unless booted
+  with `random.trust_cpu=off`, which a simulation on the stand-in should
+  use), and the Spike comparison on the new `zkr` programs.
 - SP 800-90B's IID tests, and any measurement but §8's one part on one day.
 - A second noise source, an AIS-31 online test, or a temperature or
   frequency-injection sensor (the RISC-V appendix discusses all three).
