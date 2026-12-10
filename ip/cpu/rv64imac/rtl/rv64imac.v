@@ -82,10 +82,9 @@
 // What it does not do
 //   No F or D, no PMP (zero regions; `pmpcfg*` and `pmpaddr*` do not
 //   exist), no access faults (there is no bus error input), no Sstc, no
-//   Svpbmt (PTE bits 62:54 must be zero, else a page fault), no hardware
-//   A/D update, no ASIDs, no debug module, no hypervisor. Svnapot (bit
-//   63, N) is implemented: the 64 KiB encoding is a NAPOT leaf; any other
-//   N is a reserved-bit fault.
+//   hardware A/D update, no ASIDs, no debug module, no hypervisor. Svnapot
+//   (bit 63, N) and Svpbmt (bits 62:61, PBMT, gated by menvcfg.PBMTE) are
+//   implemented; bits 60:54 are reserved, else a page fault.
 //   Misaligned loads and stores trap. `x1`..`x31` are undefined until
 //   written. The interrupt inputs and `mtime` must be synchronous to
 //   `clk`.
@@ -919,6 +918,9 @@ module rv64imac #(
     // FIOM, which only orders I/O against memory: on this in-order hart
     // every access is already ordered, so it is held and does nothing.
     reg        menvcfg_fiom;
+    // menvcfg.PBMTE (bit 62) gates Svpbmt: PBMT in a leaf is honoured only
+    // when it is set, else a nonzero PBMT is a reserved-bit page fault.
+    reg        menvcfg_pbmte;
     reg        senvcfg_fiom;
     reg [63:0] mscratch_r;
     reg [63:0] sscratch_r;
@@ -999,7 +1001,7 @@ module rv64imac #(
             12'h304: csr_rdata = mie_w;
             12'h305: csr_rdata = {mtvec_base, 1'b0, mtvec_vec};
             12'h306: csr_rdata = {61'd0, mcen};
-            12'h30A: csr_rdata = {63'd0, menvcfg_fiom};
+            12'h30A: csr_rdata = {1'b0, menvcfg_pbmte, 61'd0, menvcfg_fiom};
             12'h320: csr_rdata = 64'd0;                 // mcountinhibit
             12'h340: csr_rdata = mscratch_r;
             12'h341: csr_rdata = mepc_w;
@@ -1192,10 +1194,16 @@ module rv64imac #(
     // other N (a superpage, a pointer, or a different encoding) is a
     // reserved-bit fault. Svnapot has no `menvcfg` gate; it is always on.
     wire        pte_napot = pte[63] & pte_leaf & (wk_lvl == 2'd0) & (pte[13:10] == 4'b1000);
-    // Reserved: bits 62:54 always (PBMT is handled below), and N when it
-    // is not a valid NAPOT leaf.
-    wire        pte_bad  = ~pte[0] | (~pte[1] & pte[2]) | (pte[62:54] != 9'd0)
-                         | (pte[63] & ~pte_napot);
+    // Svpbmt: PBMT (bits 62:61) is honoured in a leaf only when
+    // menvcfg.PBMTE is set; 00 PMA, 01 NC, 10 IO — NC and IO are accepted
+    // and behave as PMA on this cacheless in-order hart — and 11 is always
+    // reserved. PBMT on a non-leaf, or with PBMTE clear, is reserved.
+    wire        pte_pbmt_ok = (pte[62:61] == 2'b00)
+                            | (menvcfg_pbmte & pte_leaf & (pte[62:61] != 2'b11));
+    // Reserved: bits 60:54 always, PBMT (62:61) unless valid, and N (63)
+    // unless it is a valid NAPOT leaf.
+    wire        pte_bad  = ~pte[0] | (~pte[1] & pte[2]) | (pte[60:54] != 7'd0)
+                         | ~pte_pbmt_ok | (pte[63] & ~pte_napot);
     wire        pte_mis  = (wk_lvl == 2'd2) ? (pte[27:10] != 18'd0)
                          : (wk_lvl == 2'd1) ? (pte[18:10] != 9'd0)
                          :                    1'b0;
@@ -1430,6 +1438,7 @@ module rv64imac #(
             scen          <= 3'd0;
             mscratch_r    <= 64'd0;
             menvcfg_fiom  <= 1'b0;
+            menvcfg_pbmte <= 1'b0;
             senvcfg_fiom  <= 1'b0;
             sscratch_r    <= 64'd0;
             mepc_r        <= 63'd0;
@@ -1603,7 +1612,10 @@ module rv64imac #(
                         mtvec_vec  <= csr_wdata[0];
                     end
                     12'h306: mcen <= csr_wdata[2:0];
-                    12'h30A: menvcfg_fiom <= csr_wdata[0];
+                    12'h30A: begin
+                        menvcfg_fiom  <= csr_wdata[0];
+                        menvcfg_pbmte <= csr_wdata[62];
+                    end
                     12'h340: mscratch_r <= csr_wdata;
                     12'h341: mepc_r <= csr_wdata[63:1];
                     12'h342: begin

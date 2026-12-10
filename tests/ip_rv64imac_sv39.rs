@@ -250,7 +250,7 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "a reserved PTE bit is ignored",
         file: "rv64imac.v",
-        find: " | (pte[62:54] != 9'd0)",
+        find: " | (pte[60:54] != 7'd0)",
         replace: "",
     },
     Fault {
@@ -302,6 +302,25 @@ const FAULTS: &[Fault] = &[
         file: "rv64imac.v",
         find: " & (pte[13:10] == 4'b1000)",
         replace: "",
+    },
+    // Svpbmt.
+    Fault {
+        name: "PBMT is honoured without menvcfg.PBMTE",
+        file: "rv64imac.v",
+        find: "(menvcfg_pbmte & pte_leaf & (pte[62:61] != 2'b11))",
+        replace: "(pte_leaf & (pte[62:61] != 2'b11))",
+    },
+    Fault {
+        name: "a reserved PBMT (11) is accepted",
+        file: "rv64imac.v",
+        find: "(pte[62:61] != 2'b11))",
+        replace: "(1'b1))",
+    },
+    Fault {
+        name: "Svpbmt accepts no nonzero PBMT (never honoured)",
+        file: "rv64imac.v",
+        find: "wire        pte_pbmt_ok = (pte[62:61] == 2'b00)\n                            | (menvcfg_pbmte & pte_leaf & (pte[62:61] != 2'b11));",
+        replace: "wire        pte_pbmt_ok = (pte[62:61] == 2'b00);",
     },
 ];
 

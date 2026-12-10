@@ -103,7 +103,9 @@ New with RV64, S mode and Sv39:
       `mcounteren` bit; in U they need both. `time` reads the platform's
       time register (see "Platform"); it is never written.
   N7. `menvcfg` and `senvcfg` exist; FIOM (bit 0) is writable and does
-      nothing on this single in-order hart; the rest reads zero.
+      nothing on this single in-order hart. `menvcfg` also has PBMTE (bit
+      62, Svpbmt, N19) and — only when Svadu is built — ADUE (bit 61,
+      N20); the rest reads zero. `senvcfg` is FIOM alone.
   N8. `satp`: MODE takes 0 (Bare) or 8 (Sv39); a write of any other MODE
       changes nothing (as the manual requires). ASID has `asid_bits`
       writable bits (option, default 0: ASID reads zero). PPN is all 44
@@ -169,6 +171,14 @@ New with RV64, S mode and Sv39:
       from the virtual address (va bits 15:12), ppn[43:4] from the PTE. N
       on a superpage, a non-leaf, or with any other ppn[3:0] is a
       reserved-bit page fault. Advertised by presence.
+  N19. Svpbmt (always present; gated by menvcfg.PBMTE, bit 62). PTE bits
+      62:61 (PBMT) in a leaf: 00 PMA, 01 NC, 10 IO, 11 reserved. With
+      PBMTE clear, any nonzero PBMT is a reserved-bit fault; with it set,
+      01 and 10 are accepted and behave as PMA (this hart is cacheless and
+      in-order, so NC and IO have no distinct effect), and 11 still faults.
+      PBMT on a non-leaf is reserved. `menvcfg.PBMTE` reads 0 and is
+      read-only only where S mode or Sv39 is absent — neither here — so it
+      is writable.
 
 THE TRACE
 =========
@@ -309,8 +319,12 @@ def bits(word, hi, lo):
 class Config:
     """Which optional unprivileged parts the hart has, and its choices."""
 
-    def __init__(self, letters="mac", ad="hw", asid_bits=0, lr_exact=False):
+    def __init__(self, letters="mac", ad="hw", asid_bits=0, lr_exact=False, svadu=False):
         self.letters = letters
+        # Whether hardware A/D update is built (Svadu, N20). When off,
+        # menvcfg.ADUE reads 0 and is read-only, and the `hw` A/D policy is
+        # not available (the core faults instead, like Svade).
+        self.svadu = svadu
         # N13's reservation set: the LR's doubleword, or (lr_exact, as
         # Spike has it) only an SC to the LR's own address succeeds.
         self.lr_exact = lr_exact
@@ -680,6 +694,9 @@ class Hart:
         self.mcounteren = 0
         self.scounteren = 0
         self.menvcfg = 0
+        # Writable bits of menvcfg: FIOM (0), Svpbmt's PBMTE (62), and
+        # Svadu's ADUE (61) only when built.
+        self.menvcfg_mask = 1 | (1 << 62) | ((1 << 61) if config.svadu else 0)
         self.senvcfg = 0
         self.mscratch = 0
         self.sscratch = 0
@@ -805,7 +822,9 @@ class Hart:
         elif addr == c["scounteren"]:
             self.scounteren = value & 7
         elif addr == c["menvcfg"]:
-            self.menvcfg = value & 1
+            # FIOM (0) and Svpbmt's PBMTE (62). ADUE (61) is added by Svadu
+            # when SVADU is on (N20); it reads 0 and is read-only otherwise.
+            self.menvcfg = value & self.menvcfg_mask
         elif addr == c["senvcfg"]:
             self.senvcfg = value & 1
         elif addr == c["mscratch"]:
@@ -940,8 +959,13 @@ class Hart:
             # a 64 KiB leaf (ppn[3:0]=1000) at the 4 KiB level (N18).
             leaf = bool(pte & (PTE_R | PTE_X))
             napot = bool(pte & PTE_N and leaf and i == 0 and bits(pte, 13, 10) == 0b1000)
+            # Svpbmt (N19): PBMT (62:61) is honoured in a leaf only with
+            # menvcfg.PBMTE; 00 PMA, 01 NC, 10 IO (NC and IO behave as PMA
+            # here), 11 reserved. Otherwise a nonzero PBMT is reserved.
+            pbmt = bits(pte, 62, 61)
+            pbmt_ok = pbmt == 0 or (self.menvcfg & 1 << 62 and leaf and pbmt != 3)
             if (not pte & PTE_V or (not pte & PTE_R and pte & PTE_W)
-                    or bits(pte, 62, 54) or (pte & PTE_N and not napot)):
+                    or bits(pte, 60, 54) or not pbmt_ok or (pte & PTE_N and not napot)):
                 raise fault
             if leaf:
                 break                                       # step 4: a leaf
@@ -1629,6 +1653,25 @@ def selftest():
     plat.write(0x10_0010, 8, pte(0x4_0008, leaf | PTE_N))
     case("napot on a gigapage", lambda: hart.translate(0x8765_4321, LOAD, PRV_S),
          ("fault", 13, 0x8765_4321))
+
+    # 28-30. Svpbmt: PBMT (62:61) in a leaf is honoured only with
+    # menvcfg.PBMTE; 11 is always reserved; NC/IO behave as PMA.
+    def pbmt(value, pbmte):
+        hart, plat = fresh()
+        plat.write(0x10_0008, 8, pte(0x101, PTE_V))
+        plat.write(0x10_1000, 8, pte(0x102, PTE_V))
+        plat.write(0x10_2008, 8, pte(0x333, leaf | value << 61))
+        if pbmte:
+            hart.menvcfg |= 1 << 62
+        return hart
+    hart = pbmt(1, True)                       # NC, PBMTE set
+    case("pbmt NC with PBMTE", lambda: hart.translate(0x4000_1234, LOAD, PRV_S), 0x33_3234)
+    hart = pbmt(2, False)                       # IO, PBMTE clear
+    case("pbmt IO without PBMTE", lambda: hart.translate(0x4000_1234, LOAD, PRV_S),
+         ("fault", 13, 0x4000_1234))
+    hart = pbmt(3, True)                        # reserved
+    case("pbmt reserved", lambda: hart.translate(0x4000_1234, LOAD, PRV_S),
+         ("fault", 13, 0x4000_1234))
 
     return failures
 

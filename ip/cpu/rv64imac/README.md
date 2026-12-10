@@ -114,7 +114,7 @@ M, S and U. The CSRs that exist:
 | `satp` | MODE Bare (0) or Sv39 (8), PPN of 44 bits; ASID reads 0 (ASIDLEN is zero). A write with any other MODE has no effect at all, which the manual allows |
 | `mcycle`, `minstret` | 64 bits, writable |
 | `cycle`, `time`, `instret` | `time` is the `mtime` input |
-| `menvcfg`, `senvcfg` | FIOM (bit 0) holds what is written and does nothing: every access of this in-order hart is already ordered. The rest reads zero. *First reading, wrong:* both read zero. The manual lets FIOM be read-only zero only "if S-mode is not supported, or if `satp`.MODE is read-only zero"; neither is so here. Found by the model, which had it writable (its N7) |
+| `menvcfg`, `senvcfg` | FIOM (bit 0) holds what is written and does nothing: every access of this in-order hart is already ordered. `menvcfg` also has PBMTE (bit 62, Svpbmt) and, when `SVADU`, ADUE (bit 61, Svadu); `senvcfg` is FIOM alone. The rest reads zero. *First reading, wrong:* both read zero. The manual lets FIOM be read-only zero only "if S-mode is not supported, or if `satp`.MODE is read-only zero"; neither is so here. Found by the model, which had it writable (its N7) |
 | `mcountinhibit`, `mvendorid`, `marchid`, `mimpid`, `mhartid`, `mconfigptr`, `mhpmcounter3..31`, `mhpmevent3..31`, `hpmcounter3..31` | read zero, ignore writes |
 
 Everything else — `pmpcfg*`, `pmpaddr*`, `mstatush` and the other
@@ -182,6 +182,14 @@ is MEI, MSI, MTI, SEI, SSI, STI.
   covers all sixteen 4 KiB pages (the entry carries a NAPOT bit and takes
   the low four index bits as don't-cares). N on a superpage, a non-leaf,
   or with any other ppn[3:0] is a reserved-bit fault.
+- **Svpbmt** (PTE bits 62:61, PBMT; gated by `menvcfg.PBMTE`, bit 62). In
+  a leaf: 00 PMA, 01 NC, 10 IO, 11 reserved. With PBMTE clear a nonzero
+  PBMT is a reserved-bit fault; with it set, NC and IO are **accepted and
+  behave as PMA** — this core is cacheless and in-order, so there is no
+  memory type for them to select — and 11 still faults. PBMT on a non-leaf
+  is reserved. When PBMTE is clear (reset), every PTE behaves exactly as
+  before. `menvcfg.PBMTE` is writable (the manual makes it read-only zero
+  only without S mode or Sv39).
 - **Permissions.** R, W and X as the manual has them, MXR making an
   execute-only page readable; a U page is reachable from U, from S for
   loads and stores only with SUM, and **never executed from S**; an S page
@@ -330,7 +338,7 @@ check that failed, or 0. `tests/ip_rv64imac_sv39.rs`.
 |---|---|---|
 | `deleg.S` | 37 + 3 (and 38–43) | `misa`; the writable bits of `medeleg` and `mideleg`; `sstatus` as a view; MPP's WARL; where each trap lands with and without delegation, a delegated cause raised in M staying in M; `sepc`, `stval`, SPP; SRET into U; in U, SRET, `sstatus`, WFI, SFENCE.VMA and counters illegal; TSR, TW and TVM in S; `mcounteren` and `scounteren` for `cycle`, `time` and `instret`; the three Svinval instructions illegal in U (38–40) and in S under TVM (41–43) |
 | `irq.S` | 26 + 3 | `sie` / `sip` through `mideleg`; a delegated interrupt not taken in M, nor in S with SIE clear; SSIP and STIP from software, STIP not clearable through `sip`; SEIP from `irq_s_external`; a machine interrupt in S taken in M with MIE clear; M-level before S-level, shown by where M's interrupt was taken; vectored `stvec` for interrupts and not exceptions; WFI in S waking with SIE clear |
-| `sv39.S` | 64 + 3 | a page table built in memory: a 4 KiB page through three levels; a 1 GiB identity page the S code runs from; a 2 MiB page with data and code through it; a misaligned 2 MiB and 1 GiB page; an invalid PTE, a read-only page, A clear, D clear for a store, an AMO and (not) for LR; W without R, a level-0 pointer, a reserved bit; SFENCE.VMA after software sets D and after a page is moved; SUM for loads and stores, and S never executing a U page under SUM; MXR; a fetch from a page without X; an instruction straddling into an unmapped page (`xepc` the instruction, `xtval` the second half); non-canonical load, store and fetch; page faults delegated to S; U running code through a U mapping and faulting on its return to an S page; MPRV with MPP = S and with MPP = U; back to Bare; SINVAL.VMA flushing a stale entry and the two ordering fences as no-ops (65, 66); a 64 KiB Svnapot leaf mapping sixteen pages, the TLB entry covering the block, and a wrong NAPOT encoding faulting (67–69) |
+| `sv39.S` | 64 + 3 | a page table built in memory: a 4 KiB page through three levels; a 1 GiB identity page the S code runs from; a 2 MiB page with data and code through it; a misaligned 2 MiB and 1 GiB page; an invalid PTE, a read-only page, A clear, D clear for a store, an AMO and (not) for LR; W without R, a level-0 pointer, a reserved bit; SFENCE.VMA after software sets D and after a page is moved; SUM for loads and stores, and S never executing a U page under SUM; MXR; a fetch from a page without X; an instruction straddling into an unmapped page (`xepc` the instruction, `xtval` the second half); non-canonical load, store and fetch; page faults delegated to S; U running code through a U mapping and faulting on its return to an S page; MPRV with MPP = S and with MPP = U; back to Bare; SINVAL.VMA flushing a stale entry and the two ordering fences as no-ops (65, 66); a 64 KiB Svnapot leaf mapping sixteen pages, the TLB entry covering the block, and a wrong NAPOT encoding faulting (67–69); Svpbmt PBMT faulting without PBMTE, NC accepted as PMA once PBMTE is set, and a reserved PBMT (11) faulting (70–73) |
 
 The "+ 3" is the same three narrow loads at the start of each (checks
 90 to 92: a word, a half-word and a byte at known offsets), which give
@@ -376,6 +384,9 @@ each — after requiring the unmodified core to pass the same procedure:
 | a NAPOT leaf is not recognized | `sv39.S` check 66 (the faulting store resumes there) |
 | a NAPOT TLB entry maps every sub-page to the first | `sv39.S` check 68 |
 | a wrong NAPOT encoding is accepted | `sv39.S` check 69 |
+| PBMT is honoured without `menvcfg.PBMTE` | `sv39.S` check 70 |
+| a reserved PBMT (11) is accepted | `sv39.S` check 73 |
+| Svpbmt honours no PBMT at all | `sv39.S` check 71 |
 
 One of them was **not** caught by the first version of `irq.S`, and
 that is the useful result: with the priority reversed, S's handler is
@@ -687,7 +698,7 @@ No ECP5 or iCE40 build was made.
 - **PMP**: zero regions; `pmpcfg*` and `pmpaddr*` do not exist, which an
   SBI probing them must tolerate (OpenSBI probes with a trap handler).
 - **No access faults** (there is no bus error input), **no Sstc**, **no
-  Svpbmt**, **no ASIDs**, no hardware A/D update. Svinval and Svnapot are
+  **no ASIDs**, no hardware A/D update. Svinval, Svnapot and Svpbmt are
   implemented (above).
 - **No F or D.**
 - **No debug module, no triggers.**

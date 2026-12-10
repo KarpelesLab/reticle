@@ -251,6 +251,53 @@ s_1:
     li t3, PAGE(32)
     TRAP(1, 13, 69, ld t1, 0(t3))
 
+    // ---- Svpbmt: PBMT honoured only with menvcfg.PBMTE ------------------
+    // l0[33]: page_a with PBMT = 01 (NC). PBMTE is clear, so it faults.
+    la t0, page_a
+    srli t0, t0, 12
+    slli t0, t0, 10
+    li t1, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D
+    or t0, t0, t1
+    li t2, 1 << 61            // PBMT = 01 (NC)
+    or t0, t0, t2
+    la t1, l0
+    sd t0, 33 * 8(t1)
+    sfence.vma
+    // 70: a nonzero PBMT with PBMTE clear is reserved.
+    li t3, PAGE(33)
+    TRAP(1, 13, 70, ld t1, 0(t3))
+    // Set menvcfg.PBMTE in M, return to S.
+    TO_M
+    li t0, 1 << 62
+    csrs menvcfg, t0
+    li t0, MPP_S
+    csrw mstatus, t0
+    la t0, s_pbmt
+    csrw mepc, t0
+    mret
+s_pbmt:
+    // 71, 72: now NC is accepted and behaves as PMA (page_a holds 0x1111).
+    // s8 set so a (wrong) fault here resumes at the NOTRAP, not a stale s8.
+    li t3, PAGE(33)
+    la s8, 4f
+    li s9, -1
+    ld t1, 0(t3)
+4:  NOTRAP(71)
+    CHECKI(t1, 0x1111, 72)
+    // 73: PBMT = 11 is reserved even with PBMTE set.
+    la t0, page_a
+    srli t0, t0, 12
+    slli t0, t0, 10
+    li t1, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D
+    or t0, t0, t1
+    li t2, 3 << 61           // PBMT = 11
+    or t0, t0, t2
+    la t1, l0
+    sd t0, 34 * 8(t1)
+    sfence.vma
+    li t3, PAGE(34)
+    TRAP(1, 13, 73, ld t1, 0(t3))
+
     // ---- SUM ------------------------------------------------------------
     li t3, PAGE(7)
     TRAP(1, 13, 28, ld t1, 0(t3))
