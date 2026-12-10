@@ -2,7 +2,9 @@
 # processor, multi-cycle, on one request/ready bus. COUNT_ON_STEP makes
 # Count follow instructions instead of `count_tick`, which is what its
 # model and its vectors do. FPU adds CP1, the floating-point unit, and
-# CACHE the two caches, in block RAM.
+# CACHE the two caches, in block RAM. PREFETCH (the default, for the bus
+# core) overlaps the next instruction's fetch with this one, so the common
+# case is one clock an instruction instead of two.
 # README.md says what is done and what it was held to.
 name vr4300
 version 0.1.0
@@ -21,6 +23,7 @@ source rtl/vr4300.v
 param COUNT_ON_STEP int 0 0..1
 param FPU int 0 0..1
 param CACHE int 0 0..1
+param PREFETCH int 1 0..1
 
 port clk in
 port rst_n in

@@ -11,7 +11,10 @@
 // (ip/cpu/vr4300/README.md has the figures and the command). It computes nothing useful and is not a test of the core.
 module vr4300_timing #(
     parameter FPU = 0,
-    parameter CACHE = 0
+    parameter CACHE = 0,
+    // Passed through so the core can be timed with fetch-during-execute off
+    // (0) and on (the core's default, 1) from the same harness.
+    parameter PREFETCH = 1
 ) (
     input  wire clk,
     input  wire sh,
@@ -31,7 +34,7 @@ module vr4300_timing #(
     wire [63:0] dbg_data;
     wire [4:0]  dbg_reg;
 
-    vr4300 #(.FPU(FPU), .CACHE(CACHE)) u_cpu (
+    vr4300 #(.FPU(FPU), .CACHE(CACHE), .PREFETCH(PREFETCH)) u_cpu (
         .clk(clk), .rst_n(in_r[0]),
         // The console ties `ce` high; so does this harness, so that the
         // paths the timer sees are the running core's and not a paused one

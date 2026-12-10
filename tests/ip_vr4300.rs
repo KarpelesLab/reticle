@@ -100,12 +100,27 @@ fn design_from(sources: &[(String, String)], count_on_step: bool, fpu: bool) -> 
     design_with(sources, count_on_step, fpu, false)
 }
 
-/// The same, and with `cache` the core has its two caches.
+/// The same, and with `cache` the core has its two caches. Prefetch
+/// (fetch-during-execute) is on, as it is by default in the RTL.
 fn design_with(
     sources: &[(String, String)],
     count_on_step: bool,
     fpu: bool,
     cache: bool,
+) -> Design {
+    design_full(sources, count_on_step, fpu, cache, true)
+}
+
+/// The fullest form: `prefetch` arms fetch-during-execute (`PREFETCH`).
+/// With it off the core is the plain multi-cycle machine, which is what
+/// the per-instruction clock tables and the bus-access test pin, and the
+/// base the throughput test measures the win against.
+fn design_full(
+    sources: &[(String, String)],
+    count_on_step: bool,
+    fpu: bool,
+    cache: bool,
+    prefetch: bool,
 ) -> Design {
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();
@@ -127,6 +142,7 @@ fn design_with(
         .with_param("COUNT_ON_STEP", if count_on_step { "1" } else { "0" })
         .with_param("FPU", if fpu { "1" } else { "0" })
         .with_param("CACHE", if cache { "1" } else { "0" })
+        .with_param("PREFETCH", if prefetch { "1" } else { "0" })
         // Every vr4300 built here arms the save-state. Simulation does not
         // care about RAM inference — which is the only thing SS_ENABLE = 0
         // buys, and is checked by synthesising the core standalone, not
@@ -154,6 +170,20 @@ fn fpu_design() -> &'static Design {
 fn cache_design() -> &'static Design {
     static DESIGN: OnceLock<Design> = OnceLock::new();
     DESIGN.get_or_init(|| design_with(&sources(), true, false, true))
+}
+
+/// The plain multi-cycle core, prefetch off: the per-instruction clocks
+/// and the bus-access test are about one instruction's own cost and its
+/// own transfer, which fetch-during-execute overlaps away.
+fn no_prefetch_design() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| design_full(&sources(), true, false, false, false))
+}
+
+/// The core with CP1, prefetch off.
+fn fpu_no_prefetch_design() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| design_full(&sources(), true, true, false, false))
 }
 
 // ---------------------------------------------------------------------------
@@ -1034,8 +1064,8 @@ fn a_broken_cache_does_not_pass() {
         ),
         (
             "a fetch does not wait when its segment and its line were another address's",
-            "fs_good   <= ~(take_exc | f_nmi",
-            "fs_good   <= 1'b1 | (take_exc | f_nmi",
+            "fs_good   <= ~fs_redirect;",
+            "fs_good   <= 1'b1;",
             "cache_random_001",
         ),
         (
@@ -1243,7 +1273,11 @@ fn fpu_instructions_take_the_clocks_the_header_says() {
     for (i, (word, _, _)) in program.iter().enumerate() {
         image.insert(0x1FC0_0000 + 4 * u32::try_from(i).expect("fits"), *word);
     }
-    let mut core = Core::new(fpu_design(), &image, Bus::Prompt);
+    // Prefetch off: these are each operation's own cost, which is what the
+    // README's table states; with prefetch on the simple ones' fetches
+    // overlap, as `prefetch_overlaps_the_fetch_of_the_next_instruction`
+    // shows for the integer core.
+    let mut core = Core::new(fpu_no_prefetch_design(), &image, Bus::Prompt);
     let mut wrong = Vec::new();
     for (_, clocks, name) in &program {
         let before = core.clocks;
@@ -1444,8 +1478,8 @@ fn a_broken_core_does_not_pass() {
         ),
         (
             "a fetch does not wait when its segment was judged for another address",
-            "fs_good   <= ~(take_exc | f_nmi",
-            "fs_good   <= 1'b1 | (take_exc | f_nmi",
+            "fs_good   <= ~fs_redirect;",
+            "fs_good   <= 1'b1;",
             "user_supervisor",
         ),
     ];
@@ -1472,7 +1506,12 @@ fn a_broken_core_does_not_pass() {
 }
 
 /// The clocks an instruction takes against a bus that answers at once,
-/// counted. These are the figures in the core's header and README.
+/// counted. These are the figures in the core's header and README — the
+/// cost of one instruction on its own, with fetch-during-execute off
+/// (`PREFETCH = 0`). With it on, a simple instruction's fetch is overlapped
+/// with the one before and so costs nothing of its own; that win, and that
+/// these per-instruction costs are unchanged by prefetch when it cannot
+/// overlap, is `prefetch_overlaps_the_fetch_of_the_next_instruction`.
 #[test]
 fn instructions_take_the_clocks_the_header_says() {
     // A program at the reset vector, which is in kseg1 and so needs no
@@ -1499,7 +1538,7 @@ fn instructions_take_the_clocks_the_header_says() {
     for (i, (word, _, _)) in program.iter().enumerate() {
         image.insert(0x1FC0_0000 + 4 * u32::try_from(i).expect("fits"), *word);
     }
-    let mut core = Core::new(core_design(), &image, Bus::Prompt);
+    let mut core = Core::new(no_prefetch_design(), &image, Bus::Prompt);
     for (_, clocks, name) in &program {
         let before = core.clocks;
         let event = core.step();
@@ -1511,6 +1550,90 @@ fn instructions_take_the_clocks_the_header_says() {
             core.clocks - before
         );
     }
+}
+
+/// Fetch-during-execute, measured: the same programs run with `PREFETCH`
+/// off and on, the clocks each took counted in one process, clocks an
+/// instruction printed for both. It proves the win is real and that the
+/// architecture did not change (both runs agree with the model through the
+/// corpus; this only times them).
+///
+/// It would not catch a prefetch that overlapped *incorrectly* — that is
+/// the corpus's and the lockstep's job, which compare every step's
+/// architectural result against the model with prefetch on. This counts
+/// clocks only.
+#[test]
+fn prefetch_overlaps_the_fetch_of_the_next_instruction() {
+    fn clocks_for(design: &Design, image: &BTreeMap<u32, u32>, steps: u32) -> u64 {
+        let mut core = Core::new(design, image, Bus::Prompt);
+        let before = core.clocks;
+        for _ in 0..steps {
+            assert!(!core.step().trap, "the program trapped");
+        }
+        core.clocks - before
+    }
+
+    // A straight run of register-register ALU ops at the reset vector,
+    // which is kseg1: direct, so no TLB, and every fetch is one the execute
+    // before it can hide. `ORI r1, r1, i`.
+    const N: u32 = 64;
+    let mut image = BTreeMap::new();
+    for i in 0..N {
+        image.insert(0x1FC0_0000 + 4 * i, 0x3421_0000 | i);
+    }
+    let off = clocks_for(no_prefetch_design(), &image, N);
+    let on = clocks_for(core_design(), &image, N);
+    let steps = u64::from(N);
+    println!(
+        "{steps} back-to-back ALU ops, a bus that answers at once: \
+         off {off} clocks ({:.3} an instruction), on {on} ({:.3})",
+        off as f64 / steps as f64,
+        on as f64 / steps as f64,
+    );
+    // Off: the multi-cycle two clocks an instruction, a FETCH and an EXEC.
+    // On: one clock each but the very first, whose fetch has nothing before
+    // it to overlap with — a two-stage pipeline's fill.
+    assert_eq!(off, 2 * steps, "prefetch off is two clocks an instruction");
+    assert_eq!(
+        on,
+        steps + 1,
+        "prefetch on is one clock an instruction after the first"
+    );
+
+    // The mixed directed program of `instructions_take_the_clocks`:
+    // memory, a branch and its delay slot, multiply and divide. Prefetch
+    // overlaps the simple runs inside it and cannot hurt the rest, so it is
+    // strictly fewer clocks.
+    let mixed: [u32; 16] = [
+        0x3C14_A000,
+        0x3694_4000,
+        0x0282_1821,
+        0x8E83_0000,
+        0xAE83_0004,
+        0xDE83_0000,
+        0xFE83_0008,
+        0x6A83_0000,
+        0x1000_0001,
+        0x0000_0000,
+        0x0000_0000,
+        0x0294_0018,
+        0x0294_001C,
+        0x0294_001A,
+        0x0294_001E,
+        0x4200_0008,
+    ];
+    let mut mimage = BTreeMap::new();
+    for (i, word) in mixed.iter().enumerate() {
+        mimage.insert(0x1FC0_0000 + 4 * u32::try_from(i).expect("fits"), *word);
+    }
+    let n = u32::try_from(mixed.len()).expect("fits");
+    let moff = clocks_for(no_prefetch_design(), &mimage, n);
+    let mon = clocks_for(core_design(), &mimage, n);
+    println!("the mixed program of {n} instructions: off {moff} clocks, on {mon}");
+    assert!(
+        mon < moff,
+        "prefetch is strictly faster on the mixed program: {mon} vs {moff}"
+    );
 }
 
 /// What a byte or a halfword store drives on the lanes it does not
@@ -1577,7 +1700,12 @@ fn the_bus_says_what_an_access_is() {
     for (i, (word, ..)) in program.iter().enumerate() {
         image.insert(0x1FC0_0000 + 4 * u32::try_from(i).expect("fits"), *word);
     }
-    for design in [core_design(), cache_design()] {
+    // Prefetch off: with it on, the last transfer after an instruction is
+    // the prefetch of the next one, not this instruction's own access. The
+    // sizes and low bits an access type drives are the same either way;
+    // what moves is which transfer is last, so this reads them off the
+    // plain core. (The cached core has prefetch off already.)
+    for design in [no_prefetch_design(), cache_design()] {
         let mut core = Core::new(design, &image, Bus::Prompt);
         for &(_, addr, size, lo, name) in &program {
             assert!(!core.step().trap, "{name} trapped");

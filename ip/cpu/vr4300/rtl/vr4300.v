@@ -135,7 +135,25 @@ module vr4300 #(
     // the register file and the TLB entry RAM keep inferring exactly as
     // they did before the save-state existed; a consumer that ties `ce`
     // high and leaves the save ports unconnected pays nothing.
-    parameter SS_ENABLE = 0
+    parameter SS_ENABLE = 0,
+    // 1 overlaps the fetch of the next instruction with the execution of
+    // this one: a simple EXEC-class instruction reads the word at `npc`
+    // onto the bus while it runs, and when it retires it enters EXEC on
+    // that word directly instead of spending a FETCH clock — the common
+    // case is one clock an instruction, a two-stage pipeline in effect.
+    // The hazards a FETCH clock stood between are kept: an interrupt or NMI
+    // is checked on entry to EXEC exactly as FETCH checked it, so it is
+    // taken at the same instruction boundary and preempts the instruction;
+    // and the prefetched word is used only when the next fetch really is
+    // `npc` with the mode and segment unchanged — not after an ERET, a
+    // nullified likely branch, a write to Status or Config, or an exception
+    // — which is the same `fs_good` the fetch pre-judges. A delay slot and
+    // a branch target are themselves `npc` in their turn, so a taken branch
+    // overlaps too. It is for the bus; with CACHE it folds away (the caches
+    // have their own lookahead and still spend the FETCH clock). At
+    // PREFETCH = 0 the core is the plain multi-cycle machine, bit for bit.
+    // It adds no flip-flop, so the save-state is unchanged whatever this is.
+    parameter PREFETCH = 1
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -273,6 +291,12 @@ module vr4300 #(
     // compile-time constant zero, so every branch guarded by it is dead
     // code and nothing it would write survives into the netlist.
     wire ss_load = (SS_ENABLE != 0) & ss_we;
+
+    // Fetch-during-execute is armed only for the bus core: with the caches
+    // the fetch is a cache lookup with its own lookahead, which this does
+    // not touch. At 0 everything guarded by it is a compile-time constant
+    // and folds away, leaving the plain multi-cycle machine.
+    localparam DO_PF = (PREFETCH != 0) && (CACHE == 0);
 
     // -----------------------------------------------------------------
     // State.
@@ -994,6 +1018,22 @@ module vr4300 #(
     wire [1:0] e_ce   = d_cpu ? d_cpu_ce : e_ri ? d_ri_ce : 2'd0;
 
     // -----------------------------------------------------------------
+    // The interrupt and NMI gate, when a prefetched instruction enters
+    // EXEC without passing through FETCH. FETCH takes an interrupt or an
+    // NMI between instructions, before the one it would fetch; with the
+    // fetch overlapped, EXEC is that boundary instead, so the same test is
+    // made here and preempts the instruction in hand. An instruction that
+    // came the ordinary way through FETCH already passed that gate, and
+    // nothing an interrupt or an NMI depends on changes between a fetch and
+    // the execute that follows it — `irq` is held across an instruction,
+    // Count and Status move only on a step — so this fires only for one
+    // that did not, which is what the corpus on a bus that makes it wait
+    // holds. Dead (constant 0) when prefetch is off.
+    wire e_nmi = DO_PF & in_exec & (nmi_pend | (nmi & ~nmi_q));
+    wire e_int = DO_PF & in_exec & ~e_nmi & irq_now;
+    wire exec_intr = e_int | e_nmi;
+
+    // -----------------------------------------------------------------
     // MEM: a load or store.
     // -----------------------------------------------------------------
     wire in_mem  = (state == S_MEM);
@@ -1174,8 +1214,10 @@ module vr4300 #(
     wire        md_busy;
     wire [63:0] hi;
     wire [63:0] lo;
-    wire        exec_ok = in_exec & ~e_any;
-    wire        exec_go = in_exec & ~e_early;
+    // `exec_intr` preempts the instruction, so it neither commits nor
+    // starts a unit: the interrupt or NMI is taken in its place.
+    wire        exec_ok = in_exec & ~e_any   & ~exec_intr;
+    wire        exec_go = in_exec & ~e_early & ~exec_intr;
 
     wire [SS_MD_W-1:0] md_ss_o;
 
@@ -1300,7 +1342,8 @@ module vr4300 #(
     // the COP0 and COP2 writes below, none of which is ADD/SUB/DADD/DSUB
     // or a trap — `d_ovf`, `d_ovf64` and `d_trap` are all zero, so
     // `e_any == e_early` and this is bit-identical to `commit_exec`.
-    wire commit_exec_ne = in_exec & ~e_early & ~d_mem & ~d_md & ~d_tlbp & ~d_fp;
+    wire commit_exec_ne = in_exec & ~e_early & ~exec_intr
+                        & ~d_mem & ~d_md & ~d_tlbp & ~d_fp;
     wire commit_fp    = in_fp & fp_done & ~fp_fault;
     wire commit_md    = (state == S_MD) & md_done;
     wire commit_probe = (state == S_TLB) & (tlb_for == T_PROBE);
@@ -1312,7 +1355,36 @@ module vr4300 #(
     wire retire       = commit_exec | commit_md | commit_probe | commit_mem
                       | commit_fp | commit_cop;
 
-    wire take_exc = f_int | f_fault | e_fault | m_fault | pk_take;
+    wire take_exc = f_int | e_int | f_fault | e_fault | m_fault | pk_take;
+
+    // The next fetch really being `npc` with the segment and mode
+    // unchanged: after none of an exception, an NMI, an ERET, a nullified
+    // likely branch, or a write to Status or Config. This is the condition
+    // `fs_good` carries to the fetch a state later (and is bit-identical to
+    // its old right-hand side when prefetch is off, where `e_int` and
+    // `e_nmi` are constant 0); the prefetch reads it now, to use the word
+    // it fetched only when that word is the one the next EXEC wants.
+    wire fs_redirect = take_exc | f_nmi | e_nmi
+                     | (commit_exec & (d_eret | nullify
+                                       | (d_c0wr & ((rd == 5'd12) | (rd == 5'd16)))));
+
+    // Fetch-during-execute. While a simple EXEC-class instruction runs,
+    // read the word at `npc` — its own successor, delay slot or branch
+    // target in its turn — onto the bus, when that address is in a direct
+    // (unmapped, so no TLB) segment, aligned, and nothing is preempting.
+    // `npc` and its segment are what the fetch pre-judges a state early
+    // (`ahead`, the `fs_*_d` wires). All of it is constant 0 with prefetch
+    // off.
+    wire        pf_class = ~d_mem & ~d_md & ~d_tlbp & ~d_fp;
+    wire        pf_seg   = fs_direct_d & ~fs_bad_d & (npc[1:0] == 2'b00);
+    wire        pf_issue = DO_PF & in_exec & pf_class & pf_seg & ~exec_intr;
+    wire [31:0] pf_pa    = fs_k_d ? {3'b000, npc[28:0]} : npc[31:0];
+    wire [31:0] pf_addr  = {pf_pa[31:3], pf_pa[2] ^ m_re, 2'b00};
+    // Enter EXEC on the prefetched word, skipping FETCH, when this
+    // instruction retires in EXEC, the word arrived, and the next fetch is
+    // not redirected: then `npc` becomes the program counter and the word
+    // is the instruction at it.
+    wire        pf_use   = pf_issue & commit_exec & bus_ready & ~fs_redirect;
 
     // `step`, the commit enable, written so the 64-bit adder's exception
     // cone reaches it only as an OR term rather than through the inverted
@@ -1330,10 +1402,10 @@ module vr4300 #(
     wire exec_step = in_exec & (e_any | (~d_mem & ~d_md & ~d_tlbp & ~d_fp));
     wire step = exec_step
               | commit_md | commit_probe | commit_mem | commit_fp | commit_cop
-              | f_int | f_fault | m_fault | pk_take | f_nmi;
+              | f_int | e_int | f_fault | m_fault | pk_take | f_nmi | e_nmi;
 
     wire [4:0]  ex_code = pk_take ? X_FPE
-                        : f_int ? X_INT
+                        : (f_int | e_int) ? X_INT
                         : f_fault ? (f_adr ? X_ADEL : X_TLBL)
                         : e_fault ? e_code : m_code;
     wire [1:0]  ex_ce   = pk_take ? pk_ce : e_fault ? e_ce : 2'd0;
@@ -1357,7 +1429,7 @@ module vr4300 #(
     // exception cone — e_ov | e_tr | e_early, then exec_ok and
     // commit_exec — off the register file's write enable, which was the
     // latest endpoint once the TLB and CP0 enables came off it.
-    wire gpr_commit = in_exec & ~e_early & ~d_mem & ~d_md & ~d_tlbp & ~d_fp
+    wire gpr_commit = in_exec & ~e_early & ~exec_intr & ~d_mem & ~d_md & ~d_tlbp & ~d_fp
                     & (ex_dest != 5'd0);
     assign rf_we = (gpr_commit & ~e_ov)
                  | (commit_mem & mem_writes_reg & (rt != 5'd0));
@@ -1585,10 +1657,14 @@ module vr4300 #(
                               : {c_old, c_idx[7:0], c_cnt[1:0], 2'b00};
     wire [31:0] c_from  = c_i ? {c_pa[31:5], c_cnt, 2'b00}
                               : {c_pa[31:4], c_cnt[1:0], 2'b00};
-    assign bus_req   = seq ? (c_wbw | c_fst) : acc_bus;
-    assign bus_fetch = in_fetch;
+    // `pf_issue` drives a word fetch of `pf_addr` in EXEC, where no other
+    // access is on the bus (and `seq` is low, the caches being off); it is
+    // a read, so `bus_we` and `bus_wdata` need nothing of it.
+    assign bus_req   = seq ? (c_wbw | c_fst) : (acc_bus | pf_issue);
+    assign bus_fetch = in_fetch | pf_issue;
     assign bus_we    = seq ? c_wbw : ((in_mem | in_mem2) & m_store);
     assign bus_addr  = seq ? (c_wbw ? c_home : c_from)
+                     : pf_issue ? pf_addr
                      : in_fetch ? {x_pa[31:3], x_pa[2] ^ m_re, 2'b00}
                      : in_mem2  ? {x_pa[31:3], 3'b100}
                      : m_dword  ? {x_pa[31:3], 3'b000}
@@ -1597,8 +1673,8 @@ module vr4300 #(
     assign bus_wdata = seq ? (c_i ? ic_q : dc_q) : in_mem2 ? st_dw[31:0] : wd_first;
     assign bus_len   = (c_wbw | c_fst) ? (c_last - c_cnt) : 3'd0;
     wire   m_byte    = (op == 6'd32) | (op == 6'd36) | (op == 6'd40);
-    wire   a_small   = ~seq & ~in_fetch & (m_byte | m_half);
-    assign bus_size  = (seq | in_fetch) ? 2'd2
+    wire   a_small   = ~seq & ~in_fetch & ~pf_issue & (m_byte | m_half);
+    assign bus_size  = (seq | in_fetch | pf_issue) ? 2'd2
                      : m_dword ? 2'd3 : m_half ? 2'd1 : m_byte ? 2'd0 : 2'd2;
     assign bus_lo    = a_small ? ea[1:0] : 2'd0;
 
@@ -1606,7 +1682,7 @@ module vr4300 #(
     assign tlb_widx = d_tlbwr ? random[4:0] : index_i[4:0];
 
     assign dbg_step = step;
-    assign dbg_trap = take_exc | f_nmi;
+    assign dbg_trap = take_exc | f_nmi | e_nmi;
     assign dbg_pc   = pc;
     assign dbg_reg  = rf_we ? rf_wa : 5'd0;
     assign dbg_data = rf_we ? rf_wd : 64'd0;
@@ -1849,10 +1925,10 @@ module vr4300 #(
             fs_c      <= fs_c_d;
             fs_k      <= fs_k_d;
             // Not what the fetch will want when the program counter does
-            // not go on to `npc`, or Status or Config.K0 is written.
-            fs_good   <= ~(take_exc | f_nmi
-                           | (commit_exec & (d_eret | nullify
-                                             | (d_c0wr & ((rd == 5'd12) | (rd == 5'd16))))));
+            // not go on to `npc`, or Status or Config.K0 is written. The
+            // prefetch reads the same condition combinationally as
+            // `fs_redirect`.
+            fs_good   <= ~fs_redirect;
             if (in_exec) begin
                 ms_bad    <= ms_bad_d;
                 ms_direct <= ms_direct_d;
@@ -1916,7 +1992,14 @@ module vr4300 #(
 
             // ---- an instruction completes ----
             if (retire) begin
-                state <= S_FETCH;
+                // When the next instruction's word was prefetched during
+                // this EXEC and the fetch is not redirected, enter EXEC on
+                // it and skip the FETCH clock; otherwise go to FETCH. On
+                // `pf_use` the `else` branch below runs (an ERET or a
+                // nullify redirects and so clears `pf_use`), setting `pc`
+                // to `npc` — the address the prefetched word was read from.
+                state <= pf_use ? S_EXEC : S_FETCH;
+                if (pf_use) ir <= bus_rdata;
                 if (commit_exec & d_eret) begin
                     pc    <= eret_tgt;
                     npc   <= eret_tgt + 64'd4;
@@ -2025,7 +2108,7 @@ module vr4300 #(
                 state    <= S_FETCH;
             end
 
-            if (f_nmi) begin
+            if (f_nmi | e_nmi) begin
                 nmi_pend <= 1'b0;
                 errorepc <= bd ? bpc : pc;
                 st_lo[2] <= 1'b1;       // ERL
