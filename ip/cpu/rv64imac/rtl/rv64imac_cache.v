@@ -1,0 +1,338 @@
+// rv64imac_cache — a set-associative, write-through cache engine shared by
+// `rv64imac_icache` and `rv64imac_dcache`. It is a STANDALONE block: it is
+// not yet wired into `rv64imac.v` (that is a later, deliberate step), and
+// this header is the contract that step follows.
+//
+// What it does
+//   It sits between a requester (the hart) and a next-level memory, with
+//   the SAME request/ready handshake on both sides as `rv64imac`'s
+//   `imem_*` and `dmem_*` ports: the requester holds a request and its
+//   address until a rising edge sees `*_ready`, and that edge is the
+//   transfer. Addresses are 64-bit doubleword aligned, data is 64 bits,
+//   and `*_be` has eight lanes.
+//
+//   hart side   `c_req` with `c_addr` (and, when writing, `c_we`, `c_be`,
+//               `c_wdata`) is answered on `c_ready` / `c_rdata`. Reads
+//               return the whole doubleword; the requester takes its own
+//               lanes from it, exactly as the core does off `dmem_rdata`.
+//   memory side `mem_req` with `mem_addr` / `mem_we` / `mem_be` /
+//               `mem_wdata`, answered on `mem_ready` / `mem_rdata`. A line
+//               is filled a doubleword per transfer, reading whole
+//               doublewords (`mem_be` = `8'hFF`), the same way a page-table
+//               read asks for all eight lanes. This port chains straight
+//               to whatever answered the core before.
+//
+// Microarchitecture
+//   `SETS` sets, `WAYS` ways, `LINE_WORDS` doublewords per line, all powers
+//   of two (`SETS` >= 2, `WAYS` >= 1, `LINE_WORDS` >= 2). The address splits
+//   into, from the bottom: 3 byte bits (always zero, doubleword aligned),
+//   `log2(LINE_WORDS)` word-in-line bits, `log2(SETS)` index bits, and the
+//   rest is the tag.
+//
+//   Per way the tag array and the data array are inferred single-write-port
+//   synchronous RAMs (one clocked read into a register, one clocked write),
+//   the `ram_sdp` / register-file idiom, so they map to block or
+//   distributed RAM rather than walls of flip-flops. The valid bits are a
+//   packed `SETS`-wide vector of flip-flops per way, because a line must be
+//   invalidated in one cycle and a RAM cannot be bulk-cleared; they are the
+//   only per-line flip-flops. Replacement is a global round-robin victim,
+//   biased to fill an invalid way first; any policy is correct, this one is
+//   cheap.
+//
+//   The access takes a small fixed walk: IDLE latches the request and
+//   starts the array read; LOOK compares the tags; a read hit answers in
+//   LOOK; a read miss fills the line (FILL) and answers the requested word;
+//   a write goes through to memory (WRTHRU); an uncacheable access bypasses
+//   (BYPASS). DONE presents the answer from a register, so `c_ready` is a
+//   function of registered state only and never combinationally depends on
+//   `mem_ready` — there is no through-path and no loop. The least latency is
+//   one wait state (a hit answers the cycle after the request), which is
+//   exactly the clocked-memory behaviour `rv64imac`'s bus already tolerates.
+//
+// Write policy: write-through, no write-allocate, and why
+//   This is a single-hart system with no DMA and no cache coherency to keep,
+//   and its LR/SC reservation is one physical doubleword that the core
+//   tracks on the bus, not here. Write-through keeps the cache contents
+//   equal to memory at every instant: every store reaches memory in order,
+//   and a cached doubleword always matches memory. So the core's existing
+//   bus-level reservation and AMO logic is unaffected — an LR reads the same
+//   value whether it hits or misses, and an SC's store reaches memory like
+//   any other. A write-back cache would be correct too but would have to
+//   force LR/SC/AMO to memory, or widen the reservation granule to cover a
+//   dirty line, to preserve that model; write-through needs neither and is
+//   the simplest safe choice, so it is the one taken.
+//
+//   On a write hit the cached word is updated (read-modify-merged with
+//   `c_be`, so the data array only ever takes full-doubleword writes and
+//   needs no byte-write-enable) and the store is sent through. On a write
+//   miss nothing is allocated; the store is sent through. A read miss fills
+//   the line read-only — it has no memory side effects, so a speculative
+//   fetch or load whose result is thrown away is safe, which is the
+//   `imem_*` contract (a request cannot be withdrawn, but its answer may be
+//   discarded).
+//
+// Cacheability and invalidation
+//   `c_cacheable` low makes the access bypass the cache entirely: the
+//   request (address, `c_we`, `c_be`, `c_wdata`) is forwarded to memory
+//   unchanged — the byte lanes included, so a device whose reads have side
+//   effects still decodes them — and nothing is looked up or allocated.
+//   Integration drives it from the core's PMA/address decode so that MMIO is
+//   never cached. `c_inval`, sampled while the cache is idle, clears every
+//   valid bit in one cycle: that is what the core must drive for FENCE.I (on
+//   the I-cache) and for SFENCE.VMA and a write to `satp` (on the D-cache).
+//   A fence drains the pipeline, so the cache is idle when it is asserted.
+//
+// Integration contract (the later round)
+//   Rename the core's memory ports and splice a cache into each:
+//     I side  core.imem_* -> icache c-side (imem_*); icache mem-side ->
+//             the net that fed the core's imem_* before.
+//     D side  core.dmem_* -> dcache c-side (dmem_*); dcache mem-side ->
+//             the net that fed the core's dmem_* before.
+//   New core-driven inputs: `icache.inval` from FENCE.I, `dcache.inval`
+//   from SFENCE.VMA / `satp` writes, and `dcache.cacheable` from the
+//   address decode (deassert for the device window). Nothing on the
+//   hart-facing side of the handshake changes, so the splice is a drop-in.
+//   Coherency/reservation caveat: correctness relies on write-through
+//   keeping cache == memory; do not change the policy without revisiting the
+//   LR/SC reservation model above.
+module rv64imac_cache #(
+    // Sets, ways and doublewords per line; powers of two.
+    parameter SETS       = 64,
+    parameter WAYS       = 2,
+    parameter LINE_WORDS = 4
+) (
+    input  wire        clk,
+    input  wire        rst_n,
+
+    // Hart-facing port: the core's `imem_*` / `dmem_*`, directions flipped.
+    input  wire        c_inval,
+    input  wire        c_cacheable,
+    input  wire        c_req,
+    input  wire        c_we,
+    input  wire [7:0]  c_be,
+    input  wire [63:0] c_addr,
+    input  wire [63:0] c_wdata,
+    output wire        c_ready,
+    output wire [63:0] c_rdata,
+
+    // Memory-facing port: the same handshake to the next level.
+    output wire        mem_req,
+    output wire        mem_we,
+    output wire [7:0]  mem_be,
+    output wire [63:0] mem_addr,
+    output wire [63:0] mem_wdata,
+    input  wire        mem_ready,
+    input  wire [63:0] mem_rdata
+);
+    localparam WOFF = $clog2(LINE_WORDS);
+    localparam IDX  = $clog2(SETS);
+    localparam TAG  = 64 - 3 - WOFF - IDX;
+    localparam WB   = (WAYS < 2) ? 1 : $clog2(WAYS);
+    localparam DAW  = IDX + WOFF;
+
+    localparam [2:0] S_IDLE   = 3'd0;
+    localparam [2:0] S_LOOK   = 3'd1;
+    localparam [2:0] S_FILL   = 3'd2;
+    localparam [2:0] S_WRTHRU = 3'd3;
+    localparam [2:0] S_BYPASS = 3'd4;
+    localparam [2:0] S_DONE   = 3'd5;
+
+    reg  [2:0]  state;
+    reg  [63:0] r_addr;
+    reg         r_we;
+    reg  [7:0]  r_be;
+    reg  [63:0] r_wdata;
+    reg         r_cache;
+    reg  [63:0] r_resp;
+    reg  [WOFF-1:0] fill_cnt;
+    reg  [WB-1:0]   r_way;
+    reg  [WB-1:0]   victim;
+
+    // The request's fields, held stable by the requester for the access.
+    wire [IDX-1:0]  index      = r_addr[3+WOFF +: IDX];
+    wire [WOFF-1:0] r_word     = r_addr[3 +: WOFF];
+    wire [TAG-1:0]  r_tag      = r_addr[3+WOFF+IDX +: TAG];
+    wire [IDX-1:0]  live_index = c_addr[3+WOFF +: IDX];
+    wire [WOFF-1:0] live_word  = c_addr[3 +: WOFF];
+
+    // Lanes of `r_be` spread to the 64 data bits they cover.
+    wire [63:0] be_mask = {{8{r_be[7]}}, {8{r_be[6]}}, {8{r_be[5]}}, {8{r_be[4]}},
+                           {8{r_be[3]}}, {8{r_be[2]}}, {8{r_be[1]}}, {8{r_be[0]}}};
+
+    wire [WAYS-1:0]    way_hit;
+    wire [WAYS-1:0]    way_valid;
+    wire [WAYS*64-1:0] way_data;
+
+    // The hitting way's data, ORed together (ways are disjoint, so at most
+    // one bit of `way_hit` is set and no priority is needed). A fixed `[63:0]`
+    // slice of a shifting copy, never a part-select on a loop variable.
+    reg  [63:0]        hit_data;
+    reg  [WAYS*64-1:0] sh_d;
+    reg  [WAYS-1:0]    sh_h;
+    integer            di;
+    always @(*) begin
+        hit_data = 64'd0;
+        sh_d     = way_data;
+        sh_h     = way_hit;
+        for (di = 0; di < WAYS; di = di + 1) begin
+            hit_data = hit_data | (sh_d[63:0] & {64{sh_h[0]}});
+            sh_d     = sh_d >> 64;
+            sh_h     = sh_h >> 1;
+        end
+    end
+
+    // The word written back on a write hit: the old word with the written
+    // lanes replaced. So the data array only ever stores full doublewords.
+    wire [63:0] merged = (hit_data & ~be_mask) | (r_wdata & be_mask);
+    wire        hit    = |way_hit;
+
+    // The way to fill: the first invalid way at this index, else the
+    // round-robin victim.
+    reg  [WB-1:0]   fill_way;
+    reg             fill_found;
+    reg  [WB-1:0]   fill_idx;
+    reg  [WAYS-1:0] sh_v;
+    integer         vi;
+    always @(*) begin
+        fill_way   = victim;
+        fill_found = 1'b0;
+        fill_idx   = {WB{1'b0}};
+        sh_v       = way_valid;
+        for (vi = 0; vi < WAYS; vi = vi + 1) begin
+            if (~sh_v[0] & ~fill_found) begin
+                fill_way   = fill_idx;
+                fill_found = 1'b1;
+            end
+            sh_v     = sh_v >> 1;
+            fill_idx = fill_idx + 1'b1;
+        end
+    end
+
+    // The line is a power of two long, so its last word is all ones.
+    wire fill_last = (fill_cnt == {WOFF{1'b1}});
+
+    // Per-way storage. Tag and data are inferred RAMs; valid bits are the
+    // only per-line flip-flops.
+    genvar gw;
+    generate
+        for (gw = 0; gw < WAYS; gw = gw + 1) begin : g_way
+            reg [SETS-1:0] vld;
+            reg [TAG-1:0]  tag_mem [0:SETS-1];
+            reg [63:0]     data_mem [0:(SETS*LINE_WORDS)-1];
+            reg [TAG-1:0]  tag_q;
+            reg [63:0]     data_q;
+
+            wire sel      = (r_way == gw[WB-1:0]);
+            wire wr_hit   = (state == S_LOOK) & r_cache & r_we & way_hit[gw];
+            wire wr_fill  = (state == S_FILL) & mem_ready & sel;
+            wire arr_we   = wr_hit | wr_fill;
+            wire [DAW-1:0] arr_wa = wr_fill ? {index, fill_cnt} : {index, r_word};
+            wire [63:0]    arr_wd = wr_fill ? mem_rdata : merged;
+            wire [DAW-1:0] arr_ra = {live_index, live_word};
+
+            always @(posedge clk) begin
+                if (arr_we) data_mem[arr_wa] <= arr_wd;
+                data_q <= data_mem[arr_ra];
+            end
+
+            always @(posedge clk) begin
+                if (wr_fill & fill_last) tag_mem[index] <= r_tag;
+                tag_q <= tag_mem[live_index];
+            end
+
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    vld <= {SETS{1'b0}};
+                end else if ((state == S_IDLE) & c_inval) begin
+                    vld <= {SETS{1'b0}};
+                end else if (wr_fill & fill_last) begin
+                    vld[index] <= 1'b1;
+                end
+            end
+
+            assign way_hit[gw]            = vld[index] & (tag_q == r_tag);
+            assign way_valid[gw]          = vld[index];
+            assign way_data[gw*64 +: 64]  = data_q;
+        end
+    endgenerate
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state    <= S_IDLE;
+            r_addr   <= 64'd0;
+            r_we     <= 1'b0;
+            r_be     <= 8'd0;
+            r_wdata  <= 64'd0;
+            r_cache  <= 1'b0;
+            r_resp   <= 64'd0;
+            fill_cnt <= {WOFF{1'b0}};
+            r_way    <= {WB{1'b0}};
+            victim   <= {WB{1'b0}};
+        end else begin
+            case (state)
+                S_IDLE: begin
+                    if (c_inval) begin
+                        // Valids cleared in the per-way blocks; take no request.
+                    end else if (c_req) begin
+                        r_addr  <= c_addr;
+                        r_we    <= c_we;
+                        r_be    <= c_be;
+                        r_wdata <= c_wdata;
+                        r_cache <= c_cacheable;
+                        state   <= S_LOOK;
+                    end
+                end
+                S_LOOK: begin
+                    if (!r_cache) begin
+                        state <= r_we ? S_WRTHRU : S_BYPASS;
+                    end else if (r_we) begin
+                        // A write hit also updates the array, via wr_hit.
+                        state <= S_WRTHRU;
+                    end else if (hit) begin
+                        state <= S_IDLE;
+                    end else begin
+                        r_way    <= fill_way;
+                        fill_cnt <= {WOFF{1'b0}};
+                        state    <= S_FILL;
+                    end
+                end
+                S_FILL: begin
+                    if (mem_ready) begin
+                        if (fill_cnt == r_word) r_resp <= mem_rdata;
+                        if (fill_last) begin
+                            victim <= victim + 1'b1;
+                            state  <= S_DONE;
+                        end else begin
+                            fill_cnt <= fill_cnt + 1'b1;
+                        end
+                    end
+                end
+                S_WRTHRU: begin
+                    if (mem_ready) state <= S_DONE;
+                end
+                S_BYPASS: begin
+                    if (mem_ready) begin
+                        r_resp <= mem_rdata;
+                        state  <= S_DONE;
+                    end
+                end
+                S_DONE: begin
+                    state <= S_IDLE;
+                end
+                default: state <= S_IDLE;
+            endcase
+        end
+    end
+
+    assign c_ready   = (state == S_DONE)
+                     | ((state == S_LOOK) & r_cache & ~r_we & hit);
+    assign c_rdata   = (state == S_LOOK) ? hit_data : r_resp;
+
+    assign mem_req   = (state == S_FILL) | (state == S_WRTHRU) | (state == S_BYPASS);
+    assign mem_we    = (state == S_WRTHRU);
+    assign mem_be    = (state == S_FILL) ? 8'hFF : r_be;
+    assign mem_wdata = r_wdata;
+    assign mem_addr  = (state == S_FILL)
+                     ? {r_addr[63:3+WOFF], fill_cnt, 3'b000}
+                     : {r_addr[63:3], 3'b000};
+endmodule
