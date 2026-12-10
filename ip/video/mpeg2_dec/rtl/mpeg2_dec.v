@@ -120,6 +120,7 @@ module mpeg2_dec #(
     wire [3:0]  dcl, dcc;
     wire [4:0]  dct0_len, dct1_len;
     wire [13:0] dct0, dct1;
+    wire [5:0]  dct0_skip, dct1_skip;
     mpeg2_vlc u_vlc (
         .w(vw),
         .mba_len(mba_len), .mba(mba),
@@ -131,7 +132,8 @@ module mpeg2_dec #(
         .dcl_len(dcl_len), .dcl(dcl),
         .dcc_len(dcc_len), .dcc(dcc),
         .dct0_len(dct0_len), .dct0(dct0),
-        .dct1_len(dct1_len), .dct1(dct1)
+        .dct1_len(dct1_len), .dct1(dct1),
+        .dct0_skip(dct0_skip), .dct1_skip(dct1_skip)
     );
 
     // Table 7-6, q_scale_type 1.
@@ -186,42 +188,43 @@ module mpeg2_dec #(
     // ------------------------------------------------------------------
     // States
     // ------------------------------------------------------------------
-    localparam [5:0] S_SYNC  = 6'd0,   // next_start_code
-                     S_CODE  = 6'd1,   // a start code's value, dispatched
-                     S_PEND  = 6'd2,   // a picture ends before the next code
-                     S_SEQ0  = 6'd3,
-                     S_SEQ1  = 6'd4,
-                     S_MLOAD = 6'd5,   // a load_*_quantiser_matrix flag
-                     S_MREAD = 6'd6,   // its 64 bytes
-                     S_MDFLT = 6'd7,   // or the default
-                     S_EXT   = 6'd8,
-                     S_PIC   = 6'd9,
-                     S_SLICE = 6'd10,  // first slice of a picture: set it up
-                     S_SL0   = 6'd11,
-                     S_SL1   = 6'd12,
-                     S_MBA   = 6'd13,
-                     S_SKIP  = 6'd14,
-                     S_MBT   = 6'd15,
-                     S_MOT   = 6'd16,
-                     S_DCTT  = 6'd17,
-                     S_QS    = 6'd18,
-                     S_MVC   = 6'd19,
-                     S_MVR   = 6'd20,
-                     S_MARK  = 6'd21,
-                     S_CBP   = 6'd22,
-                     S_DESC  = 6'd23,
-                     S_BLK   = 6'd24,
-                     S_DC    = 6'd25,
-                     S_DCD   = 6'd26,
-                     S_AC    = 6'd27,
-                     S_BEND  = 6'd28,
-                     S_EOS   = 6'd29,
-                     S_FLUSH = 6'd30,
-                     S_ERR   = 6'd31,
-                     S_SCHK  = 6'd32,
-                     S_PST2  = 6'd33;
+    localparam [6:0] S_SYNC  = 7'd0,   // next_start_code
+                     S_CODE  = 7'd1,   // a start code's value, dispatched
+                     S_PEND  = 7'd2,   // a picture ends before the next code
+                     S_SEQ0  = 7'd3,
+                     S_SEQ1  = 7'd4,
+                     S_MLOAD = 7'd5,   // a load_*_quantiser_matrix flag
+                     S_MREAD = 7'd6,   // its 64 bytes
+                     S_MDFLT = 7'd7,   // or the default
+                     S_EXT   = 7'd8,
+                     S_PIC   = 7'd9,
+                     S_SLICE = 7'd10,  // first slice of a picture: set it up
+                     S_SL0   = 7'd11,
+                     S_SL1   = 7'd12,
+                     S_MBA   = 7'd13,
+                     S_SKIP  = 7'd14,
+                     S_MBT   = 7'd15,
+                     S_MOT   = 7'd16,
+                     S_DCTT  = 7'd17,
+                     S_QS    = 7'd18,
+                     S_MVC   = 7'd19,
+                     S_MVR   = 7'd20,
+                     S_MARK  = 7'd21,
+                     S_CBP   = 7'd22,
+                     S_DESC  = 7'd23,
+                     S_BLK   = 7'd24,
+                     S_DC    = 7'd25,
+                     S_DCD   = 7'd26,
+                     S_AC    = 7'd64,  // alone with bit 6 set: see wskip
+                     S_BEND  = 7'd28,
+                     S_EOS   = 7'd29,
+                     S_FLUSH = 7'd30,
+                     S_ERR   = 7'd31,
+                     S_SCHK  = 7'd32,
+                     S_PST2  = 7'd33,
+                     S_MVA   = 7'd34;  // a vector from its code and residual
 
-    reg [5:0]  st;
+    reg [6:0]  st;
     reg [7:0]  code;           // the start code being handled
 
     // Sequence.
@@ -282,7 +285,9 @@ module mpeg2_dec #(
     reg        dctt;
     reg [13:0] pmv00, pmv01, pmv10, pmv11;   // PMV[0][s][t], signed
     reg        mv_s, mv_t;     // the component being decoded
-    reg [4:0]  mvcode;
+    reg        mvzero, mvneg;  // motion_code is 0; is negative
+    reg [3:0]  mvm1;           // Abs(motion_code) - 1, 0 to 15
+    reg [7:0]  mvres;          // motion_residual, 0 when there is none
     reg [10:0] dcp0, dcp1, dcp2;             // dct_dc_pred[cc]
     reg [5:0]  pat;
     reg [2:0]  bk;             // block 0..5
@@ -470,22 +475,35 @@ module mpeg2_dec #(
     // ------------------------------------------------------------------
     // Motion vectors (7.6.3.1)
     // ------------------------------------------------------------------
+    // S_MVC takes motion_code, S_MVR the residual, and S_MVA forms the
+    // vector from the two registered, so that no path runs from the
+    // window through the arithmetic into a predictor. 7.6.3.1's
+    //   delta = (Abs(motion_code) - 1) * f + motion_residual + 1, negated
+    //           for a negative code (motion_code itself when f is 1 or the
+    //           code is 0)
+    // is formed without a second adder: the residual has r_size bits, so
+    // (Abs - 1) << r_size plus the residual is their OR, t, and delta is
+    // t + 1, or -(t + 1) = ~t. The wrap into [low, high] adds or subtracts
+    // range, 32 f = 2^(5 + r_size), to a sum in [2 low, 2 high], so it is
+    // the sum sign-extended from bit 4 + r_size: exact for the f_codes 1
+    // to 9 a vector may be read with (6.3.10; others are refused).
     wire [3:0]  fcode  = mv_s ? (mv_t ? fc11 : fc10) : (mv_t ? fc01 : fc00);
     wire [3:0]  rsize  = fcode - 4'd1;
-    wire signed [13:0] pmv_c = mv_s ? (mv_t ? pmv11 : pmv10) : (mv_t ? pmv01 : pmv00);
-    wire signed [4:0]  mcs   = mvcode;
-    wire [4:0]  mabs   = mcs[4] ? (5'd0 - mvcode) : mvcode;
-    wire        has_res = (fcode != 4'd1) & (mvcode != 5'd0);
+    wire        fc_bad = (fcode == 4'd0) | (fcode > 4'd9);
+    wire [13:0] pmv_c  = mv_s ? (mv_t ? pmv11 : pmv10) : (mv_t ? pmv01 : pmv00);
+    wire        has_res = (fcode != 4'd1) & ~mvzero;
     wire [7:0]  resid  = has_res ? top(peek, {2'd0, rsize})[7:0] : 8'd0;
-    wire [13:0] dmag   = has_res ? ((({9'd0, mabs} - 14'd1) << rsize) + {6'd0, resid} + 14'd1)
-                                 : {9'd0, mabs};
-    wire signed [13:0] delta = mcs[4] ? (14'd0 - dmag) : dmag;
-    wire signed [14:0] vsum  = {pmv_c[13], pmv_c} + {delta[13], delta};
-    wire signed [14:0] f16   = 15'sd16 <<< rsize;
-    wire signed [14:0] vlow  = -f16;
-    wire signed [14:0] vhigh = f16 - 15'sd1;
-    wire signed [14:0] vwrap = (vsum < vlow) ? (vsum + (f16 <<< 1)) :
-                               (vsum > vhigh) ? (vsum - (f16 <<< 1)) : vsum;
+    wire [12:0] mvt    = ({9'd0, mvm1} << rsize) | {5'd0, mvres};
+    wire [13:0] delta  = mvzero ? 14'd0 : mvneg ? ~{1'b0, mvt} : ({1'b0, mvt} + 14'd1);
+    wire [13:0] vsum   = pmv_c + delta;
+    // The sign bit, 4 + r_size: 12 at most (r_size 8 at f_code 9).
+    wire [3:0]  vtop   = rsize[3] ? 4'd12 : ({1'b0, rsize[2:0]} + 4'd4);
+    reg  [13:0] vwrap;
+    integer vb;
+    always @(*) begin
+        for (vb = 0; vb < 14; vb = vb + 1)
+            vwrap[vb] = (vb <= vtop) ? vsum[vb] : vsum[vtop];
+    end
 
     // ------------------------------------------------------------------
     // Coefficients
@@ -493,6 +511,7 @@ module mpeg2_dec #(
     wire        use1   = m_i & ivlc;
     wire [4:0]  t_len  = use1 ? dct1_len : dct0_len;
     wire [13:0] t_val  = use1 ? dct1 : dct0;
+    wire [5:0]  t_skip = use1 ? dct1_skip : dct0_skip;
     wire        t_eob  = t_val[13];
     wire        t_esc  = t_val[12];
     wire [5:0]  t_run  = t_val[11:6];
@@ -527,7 +546,12 @@ module mpeg2_dec #(
     // ------------------------------------------------------------------
     always @(*) begin
         wskip = 6'd0;
-        case (st)
+        // S_AC, a coefficient a cycle, decides last: its own bit of `st`
+        // selects it, so the decode of B.14 / B.15 has no state compare
+        // after it on the way back into the window.
+        if (st[6]) begin
+            if (full32) wskip = first1 ? 6'd2 : t_skip;
+        end else case (st)
             S_SYNC: if (!aligned) wskip = {3'd0, wcount[2:0]};
                     else if (wcount >= 7'd32) wskip = sc_here ? 6'd32 : 6'd8;
                     else if (ended) wskip = wcount[5:0];
@@ -550,13 +574,11 @@ module mpeg2_dec #(
             S_CBP:   if (full32 && m_p) wskip = {2'd0, cbp_len};
             S_DC:    if (full32) wskip = {2'd0, dc_len};
             S_DCD:   if (full32) wskip = {2'd0, dcsz};
-            S_AC:    if (full32) wskip = first1 ? 6'd2 : (t_len == 5'd0) ? 6'd0 :
-                                         t_eob ? {1'b0, t_len} : t_esc ? 6'd24 :
-                                         ({1'b0, t_len} + 6'd1);
             default: ;
         endcase
-        // Never more than the window holds (at the end of the stream).
-        if ({1'b0, wskip} > wcount) wskip = wcount[5:0];
+        // At the end of the stream a state may ask for more than the
+        // window holds: `bitwin` then empties it, which is consuming what
+        // is left.
     end
 
     always @(posedge clk or negedge rst_n) begin
@@ -592,7 +614,8 @@ module mpeg2_dec #(
             m_q <= 1'b0; m_f <= 1'b0; m_b <= 1'b0; m_p <= 1'b0; m_i <= 1'b0;
             last_f <= 1'b0; last_b <= 1'b0; dctt <= 1'b0;
             pmv00 <= 14'd0; pmv01 <= 14'd0; pmv10 <= 14'd0; pmv11 <= 14'd0;
-            mv_s <= 1'b0; mv_t <= 1'b0; mvcode <= 5'd0;
+            mv_s <= 1'b0; mv_t <= 1'b0;
+            mvzero <= 1'b1; mvneg <= 1'b0; mvm1 <= 4'd0; mvres <= 8'd0;
             dcp0 <= 11'd0; dcp1 <= 11'd0; dcp2 <= 11'd0;
             pat <= 6'd0; bk <= 3'd0; n <= 7'd0; first <= 1'b0; dcsz <= 4'd0; drain <= 2'd0;
             lv_valid <= 1'b0; lv_first <= 1'b0; lv_k <= 6'd0; lv_level <= 12'd0; lv_ovr <= 1'b0;
@@ -990,21 +1013,31 @@ module mpeg2_dec #(
                 end
             end
             S_MVC: if (full32) begin
-                if (mcode_len == 4'd0) begin
+                if (mcode_len == 4'd0 || fc_bad) begin
                     status[3] <= 1'b1;
                     st <= S_ERR;
                 end else begin
-                    mvcode <= mcode;
+                    // `mcode` is five bits, so +16 and -16 are both
+                    // 5'b10000: the sign is the code's last bit (B.10's
+                    // 0000 0011 00s), peek[21].
+                    mvzero <= (mcode == 5'd0);
+                    mvneg <= mcode[4] & ~((mcode == 5'b10000) & ~peek[21]);
+                    mvm1 <= mcode[4] ? ~mcode[3:0] : (mcode[3:0] - 4'd1);
                     st <= S_MVR;
                 end
             end
             S_MVR: if (full32) begin
-                // The residual, the vector, the predictor (7.6.3.1).
-                                case ({mv_s, mv_t})
-                    2'b00: pmv00 <= vwrap[13:0];
-                    2'b01: pmv01 <= vwrap[13:0];
-                    2'b10: pmv10 <= vwrap[13:0];
-                    default: pmv11 <= vwrap[13:0];
+                // The residual.
+                mvres <= resid;
+                st <= S_MVA;
+            end
+            S_MVA: begin
+                // The vector, the predictor (7.6.3.1).
+                case ({mv_s, mv_t})
+                    2'b00: pmv00 <= vwrap;
+                    2'b01: pmv01 <= vwrap;
+                    2'b10: pmv10 <= vwrap;
+                    default: pmv11 <= vwrap;
                 endcase
                 if (!mv_t) begin
                     mv_t <= 1'b1;
