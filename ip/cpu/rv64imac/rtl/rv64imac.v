@@ -886,16 +886,20 @@ module rv64imac #(
     wire byp_x1 = rf_we & (w_rd == x_rs1);
     wire byp_x2 = rf_we & (w_rd == x_rs2);
 
+    // One write port, shared between the write-back and the debugger's
+    // abstract Access Register write (reached only while halted, so they
+    // never race). Keeping it a single port lets the register file infer as
+    // block RAM; when DEBUG = 0 `dbg_gpr_we` is 0 and this is exactly
+    // `rf_we` / `w_rd` / `w_result`, so the netlist is unchanged.
+    wire        rf_we_any = rf_we | dbg_gpr_we;
+    wire [4:0]  rf_waddr  = dbg_gpr_we ? dbg_gpr_idx : w_rd;
+    wire [63:0] rf_wdata  = dbg_gpr_we ? dbg_gpr_wval : w_result;
     always @(posedge clk) begin
         if (d_go) begin
             rf_q1 <= regs[d_rs1];
             rf_q2 <= regs[d_rs2];
         end
-        if (rf_we) regs[w_rd] <= w_result;
-        // The debugger's abstract Access Register write (DEBUG only; reached
-        // only while halted, so it never races a write-back). `dbg_gpr_we`
-        // is 0 when DEBUG = 0, so this branch folds away.
-        else if (dbg_gpr_we) regs[dbg_gpr_idx] <= dbg_gpr_wval;
+        if (rf_we_any) regs[rf_waddr] <= rf_wdata;
     end
     // The debugger's abstract Access Register read: the selected GPR, 0 for
     // x0. Used only by the DEBUG generate.

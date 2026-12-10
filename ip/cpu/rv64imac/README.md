@@ -55,6 +55,8 @@ package.
 | `SVADU` | 0 | 1 builds hardware A/D update (Svadu): the walker updates A, and D on a store/SC/AMO, in a committed data leaf by an atomic PTE read-modify-write when `menvcfg.ADUE` is set. 0 keeps the read-only Svade walker and `menvcfg.ADUE` reads 0. A speculative fetch walk never updates A/D either way |
 | `PMP_REGIONS` | 0 | the number of PMP entries. 0 builds none (`pmpcfg*` / `pmpaddr*` illegal, every access allowed, bit-identical to before); 1..16 builds that many, checked on every fetch, load, store/AMO and PTE read |
 | `EXT_SSTC` | 0 | 1 builds Sstc: `stimecmp` and `menvcfg.STCE`, and STIP driven by hardware from (`time` >= `stimecmp`) when STCE is set. 0 builds neither (`stimecmp` illegal, `menvcfg.STCE` reads 0, STIP software), bit-identical to before |
+| `TRIGGERS` | 0 | the number of hardware triggers (Sdtrig). 0 builds none (`tselect` / `tdata1` / `tdata2` / `tinfo` illegal, no state, bit-identical to before); 1..N builds that many type-2 `mcontrol` triggers — an exact execute / load / store address match, or a 64-bit store-data match, firing a breakpoint exception or (with `DEBUG` and the trigger's `dmode`) debug entry |
+| `DEBUG` | 0 | 1 wires in the standalone Debug Module (`rtl/rv64imac_debug.v`): debug mode, `dcsr` / `dpc`, the abstract register access and the program buffer the DM asks for, with the DMI exposed as top-level ports. 0 builds none of it — the DMI ports default inert, the hart side folds away, and the core is behaviour-identical to before |
 | `ICACHE`, `DCACHE` | 0 | 1 splices a write-through cache (`rtl/rv64imac_cache.v` through `rv64imac_icache.v` / `rv64imac_dcache.v`) between the pipeline's port and the module's `imem_*` / `dmem_*`. **0 is today's direct bus**: no cache is instantiated and the core is functionally the one it always was (the splice shifts synthesis tie-breaking by a few cells, below — not byte-identical, but no cache logic and the same behaviour). The caches are transparent to the RVFI trace: a cached build retires the same records as an uncached one |
 | `ICACHE_SETS`/`_WAYS`/`_LINE`, `DCACHE_*` | 64 / 2 / 4 | each cache's geometry — sets, ways and doublewords per line, powers of two. The default is 4 KiB of data per cache, two-way |
 | `DEV_BASE`, `DEV_MASK` | `0x1000_0000`, `…F000` | the uncacheable (device / MMIO) window, used only when `DCACHE=1`: a data access whose physical address is `DEV_BASE` under `DEV_MASK` bypasses the D-cache, forwarding its byte lanes so a device's reads decode. The default is a 4 KiB page at the platform's MMIO base |
@@ -187,9 +189,11 @@ M, S and U. The CSRs that exist:
 | `menvcfg`, `senvcfg` | FIOM (bit 0) holds what is written and does nothing: every access of this in-order hart is already ordered. `menvcfg` also has PBMTE (bit 62, Svpbmt) and, when `SVADU`, ADUE (bit 61, Svadu); `senvcfg` is FIOM alone. The rest reads zero. *First reading, wrong:* both read zero. The manual lets FIOM be read-only zero only "if S-mode is not supported, or if `satp`.MODE is read-only zero"; neither is so here. Found by the model, which had it writable (its N7) |
 | `mcountinhibit`, `mvendorid`, `marchid`, `mimpid`, `mhartid`, `mconfigptr`, `mhpmcounter3..31`, `mhpmevent3..31`, `hpmcounter3..31` | read zero, ignore writes |
 | `pmpcfg0`, `pmpcfg2`, `pmpaddr0..15` | exist when `PMP_REGIONS > 0`; a region beyond the built count reads 0 and ignores writes, and the odd `pmpcfg` (RV64) are illegal. With `PMP_REGIONS = 0` (the default) they do not exist and touching them is illegal, as before |
+| `tselect`, `tdata1`, `tdata2`, `tinfo` | exist when `TRIGGERS > 0`; `tdata1` is a type-2 `mcontrol`, `tinfo` reads 4 (type 2 supported). With `TRIGGERS = 0` they are illegal, as before |
+| `dcsr`, `dpc` | exist when `DEBUG = 1`, and are legal only **in debug mode** (illegal from any mode otherwise); `dcsr.version` reads 4. `dscratch0` / `dscratch1` likewise. With `DEBUG = 0` they are illegal |
 
 Everything else — `mstatush` and the other RV32-only halves, the
-hypervisor and debug registers, `stimecmp` — does not exist, and touching
+hypervisor registers — does not exist, and touching
 it is an illegal instruction. A CSR whose address says it belongs to a
 higher privilege than the hart's is illegal, and so is `satp` from S under
 TVM.
@@ -217,6 +221,49 @@ ignored, and `sip` shows the same through `mideleg`. `stimecmp` is reachable
 from M always, and from S only with STCE and `mcounteren.TM` — otherwise an
 illegal instruction. With `EXT_SSTC = 0` (the default), neither exists,
 `menvcfg.STCE` reads 0, STIP is the software bit, and the core is as before.
+
+**Triggers (Sdtrig).** When `TRIGGERS = N > 0`, `N` type-2 `mcontrol`
+triggers exist, selected by `tselect`; `tdata1` / `tdata2` describe the
+selected one and `tinfo` reads 4 (type 2). Each is an exact match
+(`match` = 0, so `tdata1.maskmax` reads 0) on the execute address (compared
+with the pc), the load/store virtual address, or — with `select` set — a
+64-bit store value, per the `m` / `s` / `u` privilege bits. A match fires
+**before** the instruction's own effects: a breakpoint exception (cause 3,
+`action` 0) with `xtval` the pc for an execute trigger and the virtual
+address for a load/store one, or — only with `DEBUG` built and the trigger's
+`dmode` set (`dmode` and `action` 1 are writable only from debug mode) —
+entry to debug mode. The data-match form is a 64-bit store value only
+(`select` = 1, eight lanes); sub-word and load data match are not built. With
+`TRIGGERS = 0` the CSRs are illegal, no trigger state exists, and the core is
+bit-identical to before. *Reading, worth a second opinion:* the execute
+trigger fires at the pc regardless of what the instruction is or whether it
+fetched, taking precedence over the instruction's own trap; a load/store
+trigger's `xtval` is the virtual address.
+
+**Debug (the External Debug Module).** When `DEBUG = 1` the standalone DM
+(`rtl/rv64imac_debug.v`, whose header is the contract) is instantiated and
+its DMI exposed as top-level ports; the hart enters **debug mode** at a clean
+commit boundary on a level halt request (or `dmcontrol.resethaltreq`), on an
+`EBREAK` that `dcsr.ebreakm` / `ebreaks` / `ebreaku` selects for the current
+privilege, and on a trigger whose `action` is 1. Entry defers the
+instruction (it re-runs from `dpc` after resume, as an interrupt's does),
+saving `dpc`, `dcsr.cause` (1 EBREAK, 2 trigger, 3 halt) and `dcsr.prv`;
+interrupts and the normal trap path are suppressed and the pipeline parks
+(`hart_halted`). A resume — the DM's `resumereq`, which models the park
+loop's `dret` — restores the pc from `dpc` and the privilege from `dcsr.prv`.
+While halted the DM's abstract **Access Register** reads and writes the
+selected GPR (through a register-file port) and CSR (the debug CSRs and the
+shared scratch / `xepc` / `xcause` / `xtval` / `xtvec` set directly; other
+CSRs are read-only through abstract access, written with the program buffer,
+a debugger's normal fallback), raising an exception on an illegal access; the
+**program buffer** is fetched (untranslated, as M mode) and run until an
+`EBREAK` (success) or any exception (failure) returns to the park, exchanging
+values through GPRs. `dcsr` / `dpc` are legal only in debug mode. With
+`DEBUG = 0` the DMI ports default inert, the hart side folds away, and the
+core is behaviour-identical to before. *Not done here:* the DM's
+memory-mapped data registers (the program buffer uses GPRs instead), and a
+reset controller for the DM's `ndmreset` / `hartreset` (a SoC would wire
+them); `haltonreset` behaves as a level halt request.
 
 Exceptions, with the cause and what `xtval` receives:
 
@@ -486,6 +533,24 @@ check that failed, or 0. `tests/ip_rv64imac_sv39.rs`.
 | `accessfault.S` | 12 + 3 | **uncached builds** (`accessfault_program_passes`): the bench's FAULT register armed on a physical doubleword; a load (5), store (7), AMO (7), LR (5) and SC (7) bus-erroring with the address in `mtval`; a fetch bus-erroring (1, `mepc` and `mtval` the address); the same doubleword reading normally once disarmed; a walker PTE read bus-erroring as a load (5) and a store (7) access fault under MPRV MPP = S; a fetch walk's PTE read bus-erroring in S (1); a page fault winning over an armed physical page (a store to a read-only page is cause 15, not the armed 7). Runs uncached only, because the caches have no bus-error path |
 | `pmp.S` | 16 + 3 | **built with `PMP_REGIONS=16`** (`pmp_program_passes`, all three builds including caches): locked NAPOT regions checked in M (RWX, R-only store faulting 7, no-permission load 5 / store 7, no-execute fetch 1 with `mepc` / `mtval`); a TOR region's bound, an NA4 region with a word; the lowest-numbered of two overlapping regions winning; M bypassing an unlocked region; an unmatched access allowed in M and a load access fault (5) in S; a walker PTE read whose page a region denies (5); and a locked region's `pmpaddr` / `pmpcfg` ignoring writes |
 | `sstc.S` | 12 + 3 | **built with `EXT_SSTC=1`** (`sstc_program_passes`, all three builds): `menvcfg.STCE` and `stimecmp` writable; STIP in `mip` hardware-driven from (`time` >= `stimecmp`), clear when `stimecmp` is far ahead and set at 0; a software STIP write ignored under Sstc; STIP software again with STCE clear; `stimecmp` in S illegal without STCE or `mcounteren.TM` and legal with both; a delegated supervisor timer interrupt taken in S; and `stimecmp` illegal in U |
+| `trig.S` | 17 + 3 | **built with `TRIGGERS=2`** (`trigger_program_passes`, all three builds including caches): `tinfo` reads type 2; `tselect` WARL; an untouched `tdata1` reads a disabled type-2; `action` cannot become 1 without debug mode; a type-2 `mcontrol` fires a breakpoint (cause 3) on an execute-address, load-address, store-address and 64-bit store-data match, each with the right `xtval`; a non-matching load and a non-matching store value do not fire; an unselected trigger is independent. `trigger_planted_faults_are_caught` plants six RTL faults, each caught |
+
+`trig.S` runs entirely in M mode through the normal trap path, so the model
+and the architecture tests cover nothing it needs. The **debug** scenarios
+are a separate test, `debug_hart_scenarios` (`TRIGGERS` off except case D),
+which is **not** a self-checking HDL program but the bench driving the DMI as
+a DTM would, on `dbgtest.S`: halt via `haltreq` and `dmstatus`; an abstract
+GPR and CSR (`dscratch0`) read/write while halted; `dpc` redirect and resume;
+entry on a `dcsr`-selected `EBREAK` (cause 1); program-buffer execution
+incrementing a GPR; and a trigger with `action` 1 entering debug (cause 2),
+its `tdata*` written from the program buffer where `dmode` is writable.
+`debug_planted_faults_are_caught` plants six RTL faults, each caught. **What
+this layer would catch**: a debug-mode entry, dcsr/dpc, abstract-access or
+program-buffer defect that changes what a debugger observes. **What it would
+not**: anything the scenarios do not drive — the DM's own DMI logic (the
+standalone `ip_rv64imac_debug.rs` covers that), the memory-mapped data
+registers (not implemented), halting a sleeping WFI, and a reset controller
+for `ndmreset` / `hartreset`.
 
 The "+ 3" is the same three narrow loads at the start of each (checks
 90 to 92: a word, a half-word and a byte at known offsets), which give
@@ -1038,7 +1103,19 @@ No ECP5 or iCE40 build was made.
   and ASIDs (ASIDLEN 16) are implemented (above); hardware A/D update is
   Svadu's, for committed data accesses only.
 - **No F or D.**
-- **No debug module, no triggers.**
+- **Hardware triggers** are built with `TRIGGERS > 0` (type-2 `mcontrol`:
+  exact execute / load / store address match, 64-bit store-data match, firing
+  a breakpoint or — with `DEBUG` — debug entry). The default `TRIGGERS = 0`
+  builds none, bit-identical to before.
+- **The External Debug Module** is wired in with `DEBUG = 1` (debug mode,
+  `dcsr` / `dpc`, abstract register access, program-buffer execution, the DMI
+  on top-level ports). The default `DEBUG = 0` builds none of it, and the
+  core is behaviour-identical. Not done within it: the memory-mapped data
+  registers (the program buffer uses GPRs), a reset controller for
+  `ndmreset` / `hartreset`, halting a sleeping WFI, and System Bus / Access
+  Memory abstract commands (the DM reports these unsupported). Abstract CSR
+  writes reach the debug and the common plain-register CSRs; others are
+  written through the program buffer.
 - **Optional write-through I- and D-caches** (`ICACHE` / `DCACHE`, default
   off, so the default build is cacheless and behaves exactly as before — the
   splice shifts synthesis by a few cells but adds no cache logic). They are

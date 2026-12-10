@@ -593,9 +593,39 @@ and the directed `sstc.S` carries the stronger guard — the S-mode gating,
 STIP read-only under STCE, and a delegated supervisor timer interrupt taken
 in S, which the generator does not reach.
 
+## Triggers (N24)
+
+Triggers are built when `triggers` > 0 (the `trig` corpus kind, and the RTL
+core's TRIGGERS, use 2); 0 is none, with `tselect` / `tdata1` / `tdata2` /
+`tinfo` illegal, so the rest of the corpus is unchanged. Each trigger is a
+type-2 `mcontrol`: `tdata1` reads back canonical (type 2 in 63:60; timing,
+chain, hit and maskmax 0), and holds an exact match (`match` = 0) on the
+execute address, the load/store virtual address, or — with `select` set — a
+64-bit store-data value, selected per privilege by its m/s/u bits. A match
+fires a breakpoint exception (cause 3, `action` 0) **before** the
+instruction's own effects, with `xtval` the pc (execute) or the virtual
+address (load/store); `action` 1 (enter debug) is the RTL core's hart-side
+business and the model, which has no debug mode, forces `action` to 0 and
+`dmode` to 0 on a write. The `trig` generator kind arms an execute, load or
+store address trigger in M and makes the matching access, which the trap
+handler steps over (a store-data trigger would re-fire on the handler's own
+register saves, so the generator leaves it to the directed `trig.S`); the RTL
+core agrees record for record (`ip_rv64imac.rs`, a planted fault caught), and
+the directed `trig.S` carries the stronger guard — `tselect` / `tinfo` WARL,
+the store-data match, a non-matching access not firing, and the `action` 1
+gating.
+
+The **debug module and debug mode** this model does not have: they are
+driven over the DMI, which an RVFI-only trace cannot reach. The RTL core's
+hart-side debug mode, `dcsr` / `dpc` and program-buffer execution are checked
+by directed DMI programs on the bench (`ip_rv64imac_sv39.rs`,
+`debug_hart_scenarios`) and the standalone DM by `ip_rv64imac_debug.rs`, not
+here.
+
 ## What is not done
 
-- No debug module, no F or D, no Sv48.
+- No debug module or debug mode (DMI-driven; see "Triggers" above). No F or
+  D, no Sv48.
 - No comparison with Sail. Spike's is done (above), on Spike variants
   of the corpus, not the corpus programs themselves.
 - The corpus covers the A/D policies unevenly: one `hw` program, the
