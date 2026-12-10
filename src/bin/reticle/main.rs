@@ -5568,10 +5568,29 @@ fn write_xc7_bitstream(
             // large design costs as much as the first: see
             // `xray::SECOND_ROUTE_WITHIN`. A domain with no period is not
             // counted, so a design with no constraint is built as it was.
+            //
+            // By each domain's own paths, and not by the paths into it from
+            // a related clock (`PlaceTiming::related`), which `longest`
+            // counts scaled into the capturing clock's period: a crossing
+            // 2.57 ns late of the 2 ns between two outputs' edges read as
+            // 2.28 periods of a 16 ns clock whose own paths met it, and a
+            // design with three such crossings had none of its domains
+            // refined. The ratio was measured on paths inside a domain, where
+            // half a period over is nanoseconds the pass cannot buy; a
+            // crossing with one or two nanoseconds between its edges is half
+            // over by less than one, and says nothing of whether the domains'
+            // own paths are near enough to gain.
+            let own = if timing.related.is_empty() {
+                None
+            } else {
+                let mut inside = timing.clone();
+                inside.related.clear();
+                Some(reticle::fpga::place::path_criticality(&netlist, &inside, &wire).1)
+            };
             let over = timing
                 .periods
                 .iter()
-                .zip(&longest)
+                .zip(own.as_ref().unwrap_or(&longest))
                 .filter(|(period, longest)| **period > 0.0 && **longest > 0)
                 .map(|(period, longest)| *longest as f64 / 1000.0 / *period)
                 .fold(0.0f64, f64::max);

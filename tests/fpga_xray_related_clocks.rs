@@ -300,6 +300,11 @@ fn an_impossible_crossing_fails_its_capturing_clock() {
     let estimate = line(&err, "note: routed timing estimate: ");
     let fast = number_after(estimate, &format!("{FAST} "));
     assert!(fast > 6.0, "{estimate}");
+    // And it does not stop the cells of late paths being given other bels:
+    // the 6 ns clock reads as several periods long by this crossing alone,
+    // and its own paths are well inside it (`xray::SECOND_ROUTE_WITHIN`).
+    assert!(fast > 9.0, "{estimate}");
+    assert!(!err.contains("it is not routed again"), "{err}");
 }
 
 /// What the builds with an exception say of the crossings: the relations

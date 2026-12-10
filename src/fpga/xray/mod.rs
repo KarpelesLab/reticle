@@ -4585,6 +4585,17 @@ pub const CRITICAL_CAP_RUN: u32 = 20;
 /// did not. **Three points are not a fit**, and nothing between 1.12 and
 /// 1.84 was measured. A design with no period is not counted and is built
 /// as it was.
+///
+/// The path is a domain's own, register to register on one clock or to and
+/// from its pads. A path into the domain from a related clock
+/// (`place::PlaceTiming::related`) is not what the ratio is read from: it is
+/// timed against the time between two clocks' edges, which between two
+/// outputs of one manager is often one or two nanoseconds, and half as long
+/// again as that is a miss the three builds above say nothing about. Read
+/// from those too (10 December 2026, the day they began to be timed), one
+/// crossing 2.57 ns late of 2 ns stopped the pass for every domain of a
+/// design on the XC7A100T whose own paths were within a tenth of their
+/// periods.
 pub const SECOND_ROUTE_WITHIN: f64 = 1.5;
 
 /// When this fabric's anneal stops for lack of progress
