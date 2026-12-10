@@ -182,7 +182,34 @@ module h264_bits (
             endcase
         end
     end
-    wire [63:0] rot  = (ring_w << rd_n) | ((rd_n == 6'd0) ? 64'd0 : (ring_w >> (7'd64 - {1'b0, rd_n})));
+    // In two steps: the five bytes from the one `rd_n` is in, round the
+    // ring, then the bit offset inside the first of them. The window
+    // needs 32 bits, so five bytes of eight are ever chosen among and the
+    // second step has only eight places to shift by. Written as one
+    // rotation of 64 bits -- a shift each way, ORed -- it was some 1 000
+    // lookup tables (10 December 2026, `README.md`, *Resources*).
+    function [7:0] byte_at;
+        input [63:0] r;
+        input [2:0]  k;
+        begin
+            case (k)
+                3'd0: byte_at = r[63:56];
+                3'd1: byte_at = r[55:48];
+                3'd2: byte_at = r[47:40];
+                3'd3: byte_at = r[39:32];
+                3'd4: byte_at = r[31:24];
+                3'd5: byte_at = r[23:16];
+                3'd6: byte_at = r[15:8];
+                default: byte_at = r[7:0];
+            endcase
+        end
+    endfunction
+    wire [2:0]  rot_k = rd_n[5:3];
+    wire [39:0] rot_b = {byte_at(ring_w, rot_k), byte_at(ring_w, rot_k + 3'd1),
+                         byte_at(ring_w, rot_k + 3'd2), byte_at(ring_w, rot_k + 3'd3),
+                         byte_at(ring_w, rot_k + 3'd4)};
+    wire [39:0] rot_s = rot_b << rd_n[2:0];
+    wire [63:0] rot   = {rot_s[39:8], 32'd0};
     reg  [31:0] win_q;
     assign win = win_q;
     assign win_ok  = (avail_q >= 7'd32) || end_q;
