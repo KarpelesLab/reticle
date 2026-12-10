@@ -122,6 +122,25 @@ fn design_full(
     cache: bool,
     prefetch: bool,
 ) -> Design {
+    design_mode(
+        sources,
+        count_on_step,
+        fpu,
+        cache,
+        if prefetch { "1" } else { "0" },
+    )
+}
+
+/// As `design_full`, but `prefetch` is the `PREFETCH` value spelled out, so
+/// the pipelined cached front end (`PREFETCH = 2`) can be built alongside
+/// the overlap (`1`) and the plain machine (`0`).
+fn design_mode(
+    sources: &[(String, String)],
+    count_on_step: bool,
+    fpu: bool,
+    cache: bool,
+    prefetch: &str,
+) -> Design {
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();
     let mut files = Vec::new();
@@ -142,7 +161,7 @@ fn design_full(
         .with_param("COUNT_ON_STEP", if count_on_step { "1" } else { "0" })
         .with_param("FPU", if fpu { "1" } else { "0" })
         .with_param("CACHE", if cache { "1" } else { "0" })
-        .with_param("PREFETCH", if prefetch { "1" } else { "0" })
+        .with_param("PREFETCH", prefetch)
         // Every vr4300 built here arms the save-state. Simulation does not
         // care about RAM inference — which is the only thing SS_ENABLE = 0
         // buys, and is checked by synthesising the core standalone, not
@@ -191,6 +210,21 @@ fn fpu_no_prefetch_design() -> &'static Design {
 fn cache_no_prefetch_design() -> &'static Design {
     static DESIGN: OnceLock<Design> = OnceLock::new();
     DESIGN.get_or_init(|| design_full(&sources(), true, false, true, false))
+}
+
+/// The pipelined cached core (`CACHE = 1`, `PREFETCH = 2`): a fetch/decode
+/// register fed two instructions ahead by a predictor. It must compute what
+/// the overlap and the plain machine compute — the predictor is a hint the
+/// guard checks — so the cache corpus runs on it too.
+fn cache_pipe_design() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| design_mode(&sources(), true, false, true, "2"))
+}
+
+/// The pipelined cached core with CP1, the console's own configuration.
+fn fpu_cache_pipe_design() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| design_mode(&sources(), true, true, true, "2"))
 }
 
 // ---------------------------------------------------------------------------
@@ -936,6 +970,47 @@ fn the_cached_core_runs_the_cache_corpus_on_a_bus_that_makes_it_wait() {
     );
 }
 
+/// The pipelined cached core (`PREFETCH = 2`) against the same cache corpus,
+/// record for record, on a prompt bus and on one that makes every fill and
+/// write-back wait. Speculation — the two-ahead fetch and the predictor —
+/// must be architecturally invisible: a correct prediction, a misprediction
+/// and its refill, a branch into or out of an exception, all must leave the
+/// registers, memory and every step's event exactly what the overlap and
+/// the plain machine leave. The guard is what makes that true, and this
+/// holds it to the model across the corpus's branches, loads, stores, TLB
+/// and cache operations.
+///
+/// What it would catch: a wrong word slipping past the guard (a mismatched
+/// (address, word) pair), a misprediction that commits, a flush that loses
+/// or repeats an instruction — any of these moves an event, a register or a
+/// word of memory. What it would not: a defect the overlap and the plain
+/// machine share (they are one decode), and anything about *when* — the CPI
+/// test below holds the speed.
+#[test]
+fn the_pipelined_cached_core_runs_the_cache_corpus_as_the_model_does() {
+    let cases = cache_corpus();
+    assert!(cases.len() >= 20, "only {} cases", cases.len());
+    let (steps, clocks) = run_all_on(cache_pipe_design(), cases, Bus::Prompt);
+    let mut failures = Vec::new();
+    for (i, case) in cases.iter().enumerate() {
+        let seed = 0x9192_0000u64.wrapping_add(u64::try_from(i).expect("fits"));
+        if let Err(why) = run_case(cache_pipe_design(), case, Bus::Waits(3, seed)) {
+            failures.push(why);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "with a bus that waits:\n  {}",
+        failures.join("\n  ")
+    );
+    println!(
+        "{} cache cases, {steps} steps, {clocks} clocks ({:.2} a step): the pipelined core \
+         and the model agree on every one, prompt and waiting",
+        cases.len(),
+        clocks as f64 / steps as f64
+    );
+}
+
 /// Forty more random programs and twelve that work the TLB, from another
 /// seed, with every step listed, so a difference is named at the
 /// instruction it happens on.
@@ -990,6 +1065,46 @@ fn the_fpu_and_the_caches_run_the_cp1_programs_together() {
     let (steps, clocks) = run_all_on(&design, &cases, Bus::Prompt);
     println!(
         "{} CP1 cases out of the caches, {steps} steps, {clocks} clocks, {traps} traps",
+        cases.len()
+    );
+}
+
+/// The same CP1-and-caches programs on the console's exact configuration —
+/// `FPU = 1`, `CACHE = 1`, `PREFETCH = 2` (`fpu_cache_pipe_design`) — on a
+/// prompt bus and a waiting one. The front end speculates through CP1's
+/// branches (`BC1T`/`BC1F` and their delay slots), loads and stores and the
+/// floating-point exception's peek at the next instruction; all of it must
+/// stay invisible, so the pipelined core matches the model record for
+/// record just as the overlap does. This is the mode the lockstep runs by
+/// default.
+#[test]
+fn the_pipelined_console_config_runs_the_cp1_and_cache_programs() {
+    let Some(py) = python() else { return };
+    let fresh = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vr4300_cp1_pipe.txt");
+    let args = ["gen", "--cp1", "--cached", "--seed", "5", "--trace"];
+    let (ok, text) = model(
+        py,
+        &[&args[..], &["--out", fresh.to_str().expect("a path")]].concat(),
+    );
+    assert!(ok, "the model does not generate:\n{text}");
+    let cases = parse_corpus(&fs::read_to_string(&fresh).expect("what the model wrote"));
+    assert!(cases.len() >= 14 && cases.iter().all(|c| c.fpu && c.cache));
+    let design = fpu_cache_pipe_design();
+    let (steps, clocks) = run_all_on(design, &cases, Bus::Prompt);
+    let mut failures = Vec::new();
+    for (i, case) in cases.iter().enumerate() {
+        let seed = 0x9192_F00Du64.wrapping_add(u64::try_from(i).expect("fits"));
+        if let Err(why) = run_case(design, case, Bus::Waits(3, seed)) {
+            failures.push(why);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "with a bus that waits:\n  {}",
+        failures.join("\n  ")
+    );
+    println!(
+        "{} CP1 cases on the pipelined console config, {steps} steps, {clocks} clocks: agree",
         cases.len()
     );
 }
@@ -1077,8 +1192,8 @@ fn a_broken_cache_does_not_pass() {
         ),
         (
             "with Status.RE an instruction is taken from the cache where it lies",
-            ":                     {fpc[13:3], fpc[2] ^ m_re};",
-            ":                     fpc[13:2];",
+            "{fpc[13:3], fpc[2] ^ m_re}",
+            "fpc[13:2]",
             "cache_reverse_endian",
         ),
         (
@@ -1279,6 +1394,81 @@ fn the_cached_overlap_folds_the_fetch_on_the_console_config() {
     assert_eq!(
         on, steps,
         "the overlap on is one clock an instruction on a warm straight-line loop"
+    );
+}
+
+/// The pipelined cached front end (`PREFETCH = 2`) on the console
+/// configuration, its clocks counted against the overlap's. This is the
+/// point of the whole mode: a fetch/decode register that closes the
+/// console's 16 ns on every seed (the timing is in the README), and a
+/// predictor that keeps a taken branch from costing the bubble a bare
+/// register would. The loop is eight ALU ops, a taken `BEQ` and its delay
+/// slot — one taken transfer a round — run warm out of the instruction
+/// cache. A bare two-ahead register mispredicts that `BEQ` every round
+/// (CPI about 1.1); with the branch target buffer the loop is predicted
+/// after its first turn, so it folds to about one clock an instruction, as
+/// the overlap does but at the register's timing.
+///
+/// It counts clocks only; that the pipelined core computes the model's
+/// results is `the_pipelined_cached_core_runs_the_cache_corpus_as_the_model_does`
+/// and the lockstep. No wall-clock is asserted.
+#[test]
+fn the_predictor_folds_the_taken_branch_on_the_console_config() {
+    let boot: [u32; 4] = [
+        0x3C08_8000, // LUI   r8, 0x8000
+        0x3508_1000, // ORI   r8, r8, 0x1000
+        0x0100_0008, // JR    r8
+        0x0000_0000, // NOP (delay slot)
+    ];
+    let mut body: Vec<u32> = (0..8u32).map(|i| 0x2529_0001 + (i << 16)).collect();
+    body.push(0x1000_FFF7); // BEQ r0, r0, the loop top
+    body.push(0x0000_0000); // NOP, the delay slot
+    let body_len = u32::try_from(body.len()).expect("fits");
+
+    let mut image = BTreeMap::new();
+    for (i, word) in boot.iter().enumerate() {
+        image.insert(0x1FC0_0000 + 4 * u32::try_from(i).expect("fits"), *word);
+    }
+    for (i, word) in body.iter().enumerate() {
+        image.insert(0x1000 + 4 * u32::try_from(i).expect("fits"), *word);
+    }
+
+    const ROUNDS: u64 = 60;
+    let steps = ROUNDS * u64::from(body_len);
+    let measure = |design: &Design| {
+        let mut core = Core::new(design, &image, Bus::Prompt);
+        // Boot, then two rounds: one to fill the line, one to teach the
+        // predictor the branch (it learns a taken branch when it retires).
+        let warm = u64::try_from(boot.len()).expect("fits") + 2 * u64::from(body_len);
+        for _ in 0..warm {
+            assert!(!core.step().trap, "the warm-up trapped");
+        }
+        let (clocks, transfers) = (core.clocks, core.transfers);
+        for _ in 0..steps {
+            assert!(!core.step().trap, "the loop trapped");
+        }
+        (core.clocks - clocks, core.transfers - transfers)
+    };
+
+    let (overlap, overlap_t) = measure(cache_design());
+    let (pipe, pipe_t) = measure(cache_pipe_design());
+    println!(
+        "the console-config loop of {body_len} instructions, one taken branch a round: \
+         overlap {overlap} clocks ({:.3} an instruction), pipelined {pipe} ({:.3})",
+        overlap as f64 / steps as f64,
+        pipe as f64 / steps as f64,
+    );
+    assert_eq!(overlap_t, 0, "the loop runs out of the caches");
+    assert_eq!(pipe_t, 0, "the loop runs out of the caches");
+    // The overlap is one clock an instruction on this loop (the branch
+    // target is `npc`, a register, one ahead). The pipelined core, two
+    // ahead, needs the predictor to match it — and does, within a hair: a
+    // taken branch predicted costs no bubble, so the warm, predicted loop is
+    // one clock an instruction too, not the 1.1 a bare register would be.
+    assert_eq!(overlap, steps, "the overlap folds the straight-line loop");
+    assert!(
+        pipe <= steps + steps / 20,
+        "the predicted loop is not within 5% of one clock an instruction: {pipe} for {steps}"
     );
 }
 

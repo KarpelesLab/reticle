@@ -333,11 +333,32 @@ module vr4300 #(
     // guarded by them folds away, leaving the plain multi-cycle machine
     // (cached or not) bit for bit.
     localparam DO_PF  = (PREFETCH != 0) && (CACHE == 0);
-    localparam DO_CPF = (PREFETCH != 0) && (CACHE != 0);
-    // The interrupt/NMI gate on entry to EXEC is shared by both: whenever a
-    // fetch is overlapped, EXEC is the instruction boundary the FETCH clock
-    // used to be.
-    localparam DO_ANYPF = DO_PF || DO_CPF;
+    localparam DO_CPF = (PREFETCH == 1) && (CACHE != 0);
+    //   DO_PIPE the pipelined cached core (PREFETCH = 2): a fetch/decode
+    //           register and a next-address predictor. The instruction word
+    //           is latched out of the cache block RAM into a fabric
+    //           flip-flop (`id_word`) a cycle before EXEC reads it, which
+    //           takes the block RAM's clock-to-out off EXEC's commit cone
+    //           (the cached core's critical path) — the 12-13 ns the escape
+    //           hatch PREFETCH = 0 reaches, not the overlap's 15-17 ns. The
+    //           register has to be fed two instructions ahead of EXEC (one
+    //           cycle for the block RAM's registered read, one for the
+    //           flip-flop), which a single delay slot cannot bridge, so a
+    //           small predictor supplies the two-ahead fetch address: a
+    //           correctly predicted transfer pays no bubble, a mispredict
+    //           one. Speculation touches only which word sits in `id_word`
+    //           and which line the cache reads; a PC-match guard
+    //           (`cf_squash`, below) lets EXEC commit only the instruction
+    //           whose fetched address is the architectural `pc`, so a wrong
+    //           prediction is architecturally invisible — the same squash a
+    //           missed overlap already takes. Needs the caches (the whole
+    //           point is the block RAM); on the bus core PREFETCH = 2 is the
+    //           bus overlap, as PREFETCH = 1 (the register is already there).
+    localparam DO_PIPE = (PREFETCH >= 2) && (CACHE != 0);
+    // The interrupt/NMI gate on entry to EXEC is shared by all three:
+    // whenever a fetch is overlapped, EXEC is the instruction boundary the
+    // FETCH clock used to be.
+    localparam DO_ANYPF = DO_PF || DO_CPF || DO_PIPE;
 
     // -----------------------------------------------------------------
     // State.
@@ -445,6 +466,46 @@ module vr4300 #(
     wire [21:0] dt_q;       // valid, dirty, the frame
 
     // -----------------------------------------------------------------
+    // The pipelined front end (`DO_PIPE`, PREFETCH = 2). All of it folds
+    // to constants when the mode is off; none of it rides the save-state
+    // (it is a performance hint, reconstructed cold after a reset or a
+    // restore, so `ss_o` stays SS_W = 1512 — see the save-state note).
+    //
+    // A free-running fetch stream presents an address to the instruction
+    // cache every instruction the core retires, one cycle latches the word
+    // out of the block RAM into a fabric flip-flop `id_word` with its
+    // address `id_pc` and whether it hit, and EXEC reads `id_word` — a
+    // flip-flop, not the block RAM. The stream leads the committed program
+    // counter by two instructions so the flip-flop is loaded the cycle
+    // before EXEC wants it; a predictor (`btb_*`) supplies that two-ahead
+    // address. `id_v`/`id_pc`/`id_ok` are the register's valid, address and
+    // hit; `ff_pc` the address presented this cycle, `ff_pc_q` the one
+    // presented last cycle (which produced this cycle's `ic_q`); `rp_pend`
+    // and `rp_tgt` hold a predicted branch target back by one fetch so the
+    // delay slot is fetched before the redirect. Word addresses, bits
+    // [31:2]; the overlap is cached-direct (kseg0) only, so the frame is
+    // {3'b000, a[28:12]} and the index a[13:5], as the fetch's own are.
+    reg [31:2] ff_pc, ff_pc_q, rp_tgt;
+    reg        rp_pend;
+    reg [31:0] id_word;
+    reg [31:2] id_pc;
+    reg        id_ok, id_v;
+    // High while the stream is being re-pointed at `pc` after a miss or a
+    // misprediction, so the one-shot resync fires once, not every bubble.
+    reg        pipe_refill;
+    // High when the cache read port carried the stream's address last cycle,
+    // so this cycle's `ic_q` pairs with `ff_pc_q`; the IF/ID register is
+    // loaded as valid only then, which is why a gap (a FETCH, a load) never
+    // leaves a stale word able to pass the guard.
+    reg        str_q;
+    // The branch target buffer (16 entries). The valid bits reset to zero
+    // (a cold predictor); the tag and target are don't-care until valid, so
+    // they infer as small distributed RAM, not reset, as the caches are.
+    reg [15:0]                         btb_v;
+    reg [32-2-4-1:0]                   btb_tag    [0:15];
+    reg [31:2]                         btb_target [0:15];
+
+    // -----------------------------------------------------------------
     // Decode.
     // -----------------------------------------------------------------
     // In the overlapped EXEC (`S_EXEC_FWD`, the cached core's folded fetch)
@@ -452,8 +513,14 @@ module vr4300 #(
     // lookahead output `ic_q`, stable this cycle. `ir_use` selects it there
     // and `ir` everywhere else, so every state but the one overlapped cycle
     // is unchanged. Constant `ir` when the cached overlap is off.
-    wire        cfwd   = DO_CPF && (state == S_EXEC_FWD);
-    wire [31:0] ir_use = cfwd ? ic_q : ir;
+    wire        cfwd   = (DO_CPF || DO_PIPE) && (state == S_EXEC_FWD);
+    // Mode 1 (`DO_CPF`) decodes the overlapped word straight from the cache
+    // block RAM `ic_q`; mode 2 (`DO_PIPE`) from the fabric register
+    // `id_word` the stream loaded the cycle before. Constant `ir` when
+    // neither overlap is on.
+    wire [31:0] ir_use = (DO_PIPE && (state == S_EXEC_FWD)) ? id_word
+                       : cfwd                               ? ic_q
+                       :                                      ir;
     // EXEC is both the plain S_EXEC and the overlapped S_EXEC_FWD; every
     // signal that keyed off S_EXEC keys off `in_exec` instead, so the one
     // extra encoding runs the same decode and commit. `cf_squash` is high
@@ -1613,13 +1680,62 @@ module vr4300 #(
     // core fetches for real; the speculative cache read altered nothing.
     wire [31:0] cf_pa  = fs_k ? {3'b000, pc[28:0]} : pc[31:0];
     wire        cf_hit = ic_vld & ic_tq[20] & (ic_tq[19:0] == cf_pa[31:12]);
-    assign      cf_squash = cfwd & ~cf_hit;
+
+    // -----------------------------------------------------------------
+    // The pipelined front end's guard and predictor (`DO_PIPE`).
+    //
+    // In `S_EXEC_FWD` the word being decoded is the fabric register
+    // `id_word`, loaded two cycles ago from the stream fetch of `id_pc`.
+    // EXEC may commit it only when it is the instruction the program
+    // counter wants and it hit the cache: `pipe_ready`. When it is the
+    // wanted address but missed (`pipe_miss`) the line must be filled, which
+    // the ordinary FETCH does. Any other guard failure is the stream not yet
+    // holding `pc` — a misprediction or the two-cycle refill after one — and
+    // the core bubbles in `S_EXEC_FWD` while the stream, re-pointed at `pc`,
+    // catches up; no architectural effect, the same squash a cache miss
+    // takes. `id_word`/`id_pc` are always a coherent (address, word) pair —
+    // `ff_pc_q` tracks the address the cache actually read — so a matching
+    // `id_pc` can never pass a stale word to EXEC.
+    wire        pipe_pc_ok = (id_pc == pc[31:2]);
+    wire        pipe_ready = DO_PIPE & id_v & id_ok & pipe_pc_ok;
+    wire        pipe_miss  = DO_PIPE & id_v & pipe_pc_ok & ~id_ok;
+    assign      cf_squash  = cfwd & (DO_PIPE ? ~pipe_ready : ~cf_hit);
+    // The stream does not hold `pc` and this is not a cache miss: a
+    // misprediction. Re-point the stream at `pc`, once (`pipe_refill` holds
+    // off a second until the stream arrives), and bubble meanwhile.
+    wire        pipe_resync = DO_PIPE & cfwd & cf_squash & ~pipe_miss
+                            & ~pipe_refill;
+
+    // The next-address predictor: a small direct-mapped branch target
+    // buffer, keyed on the fetched word address, holding the target of a
+    // branch or jump last seen taken there. A hit makes the stream fetch
+    // that target one fetch after the branch — after the delay slot — which
+    // is why a correctly predicted taken transfer costs no bubble. It is a
+    // pure hint: the guard above catches every wrong prediction, so the BTB
+    // need not be saved and may hold anything.
+    localparam BTB_IDX = 4;                 // 16 entries
+    localparam BTB_TAGW = 32 - 2 - BTB_IDX; // the rest of the word address
+    wire [BTB_IDX-1:0]  btb_look_ix = ff_pc[2+BTB_IDX-1 : 2];
+    wire [BTB_TAGW-1:0] btb_look_tag = ff_pc[31 : 2+BTB_IDX];
+    wire                btb_hit = btb_v[btb_look_ix]
+                               & (btb_tag[btb_look_ix] == btb_look_tag);
+    wire [31:2]         btb_tgt = btb_target[btb_look_ix];
+
+    // The hit of the word the stream fetched last cycle (`ff_pc_q`), from
+    // this cycle's tag, which is that line's: a cached-direct (kseg0) frame
+    // is {3'b000, a[28:12]}. Paired with the word on the same edge into the
+    // IF/ID register, so `id_ok` and `id_word` always describe one fetch.
+    wire nid_ok = ic_vld & ic_tq[20] & (ic_tq[19:0] == {3'b000, ff_pc_q[28:12]});
+
     // `fs_c_d` as well: an uncached fetch (kseg1, the boot ROM and the
     // console's I/O) is never in the instruction cache, so overlapping it
     // would only speculate a certain miss and pay for the recovery. Those
-    // take the ordinary FETCH onto the bus, as they did.
-    wire        cf_enter = DO_CPF & commit_exec & fs_direct_d & ~fs_bad_d
-                         & fs_c_d & (npc[1:0] == 2'b00) & ~fs_redirect;
+    // take the ordinary FETCH onto the bus, as they did. Mode 2 enters the
+    // same `S_EXEC_FWD` as mode 1 and lets the guard sort the cycle out, so
+    // it shares this condition.
+    wire        cf_enter = (DO_CPF | DO_PIPE) & commit_exec & fs_direct_d
+                         & ~fs_bad_d & fs_c_d & (npc[1:0] == 2'b00)
+                         & ~fs_redirect;
 
     wire f_hit   = acc_hit & in_fetch & ic_ok & i_hit;
     wire f_cmiss = acc_hit & in_fetch & ic_ok & ~i_hit;
@@ -1706,10 +1822,15 @@ module vr4300 #(
     // else the word wanted.
     // Written back, a line's next word is asked for as this one is taken.
     wire [2:0]  c_nx    = (c_wbw & bus_ready) ? c_cnt + 3'd1 : c_cnt;
-    wire [11:0] ic_ra   = seq               ? {c_idx, c_nx}
-                        : (in_mem & m_cop)  ? {maddr[13:5], 3'd0}
-                        : ahead             ? npc[13:2]
-                        :                     {fpc[13:3], fpc[2] ^ m_re};
+    // Mode 2's fetch stream presents its two-ahead address `ff_pc` during
+    // EXEC (where the cache read port is free), so the word is latched into
+    // `id_word` the cycle before EXEC reads it; everywhere else the address
+    // is as it was.
+    wire [11:0] ic_ra   = seq                 ? {c_idx, c_nx}
+                        : (in_mem & m_cop)    ? {maddr[13:5], 3'd0}
+                        : (DO_PIPE & in_exec) ? ff_pc[13:2]
+                        : ahead               ? npc[13:2]
+                        :                       {fpc[13:3], fpc[2] ^ m_re};
     wire [10:0] dc_ra   = seq     ? {c_idx, c_nx[1:0]}
                         : in_exec ? {sum[12:3], sum[2] ^ re_x[2]} : d_need;
     wire        c_beat  = c_fst & bus_ready;
@@ -1881,6 +2002,18 @@ module vr4300 #(
             ic_vld     <= 1'b0;
             dc_ra_q    <= 11'd0;
             dc_vld     <= 1'b0;
+            // The pipelined front end starts cold (not in the save-state).
+            ff_pc       <= 30'd0;
+            ff_pc_q     <= 30'd0;
+            rp_tgt      <= 30'd0;
+            rp_pend     <= 1'b0;
+            id_word     <= 32'd0;
+            id_pc       <= 30'd0;
+            id_ok       <= 1'b0;
+            id_v        <= 1'b0;
+            pipe_refill <= 1'b0;
+            str_q       <= 1'b0;
+            btb_v       <= 16'd0;
             xl_ok      <= 1'b0;
             xl_hit     <= 1'b0;
             xl_v       <= 1'b0;
@@ -1942,6 +2075,13 @@ module vr4300 #(
              cause_bd, cause_ce, cause_ip7, cause_sw, cause_code, epc,
              cfg_ep, cfg_be, cfg_k0, lladdr, watchlo_hi, watchlo_rw, watchhi,
              perr, taglo, errorepc, latch, cp2} <= ss_i[SS_MAIN +: SS_MAIN_W];
+            // The pipelined front end is a hint, not in `ss_o`; a restore
+            // leaves it cold, so the stream refills from the restored `pc`
+            // before any instruction commits and the result is identical.
+            id_v        <= 1'b0;
+            rp_pend     <= 1'b0;
+            pipe_refill <= 1'b0;
+            str_q       <= 1'b0;
         end else if (ce) begin
             nmi_q <= nmi;
             if (nmi & ~nmi_q) nmi_pend <= 1'b1;
@@ -1981,12 +2121,18 @@ module vr4300 #(
                 end
                 S_EXEC, S_EXEC_FWD: begin
                     if (cf_squash) begin
-                        // The overlapped word was not in the cache: discard
-                        // this speculative cycle and fetch `pc` for real.
-                        // `fs_good` is cleared below so FETCH re-presents the
-                        // address and waits a clock for the right line, the
-                        // same recovery a misprediction takes.
-                        state <= S_FETCH;
+                        // The overlapped word is not the one EXEC wants.
+                        // Mode 1: it missed the cache — fetch `pc` for real
+                        // (`fs_good` is cleared below so FETCH re-presents the
+                        // address and waits for the right line). Mode 2: if
+                        // the wanted line actually missed (`pipe_miss`), the
+                        // ordinary FETCH fills it; otherwise the stream is
+                        // only catching up to `pc` (a misprediction or its
+                        // refill), so bubble here in `S_EXEC_FWD` while it
+                        // does, keeping the cache read port for the stream
+                        // rather than losing it to a FETCH.
+                        if (DO_PIPE & ~pipe_miss) state <= S_EXEC_FWD;
+                        else                      state <= S_FETCH;
                     end else if (~e_any) begin
                         if (d_mem) begin
                             maddr <= sum;
@@ -2003,9 +2149,12 @@ module vr4300 #(
                     // Latch the overlapped word so the states after EXEC —
                     // MEM, MD, FP, TLB — read it from `ir` as usual. Harmless
                     // when the instruction retires in EXEC: the next one
-                    // either overlaps from `ic_q` again or FETCH overwrites
-                    // `ir` first.
-                    if (cfwd & cf_hit) ir <= ic_q;
+                    // either overlaps again or FETCH overwrites `ir` first.
+                    // Mode 1 takes it from the cache block RAM `ic_q`; mode 2
+                    // from the fetch/decode register `id_word`, whenever the
+                    // guard let the cycle through (`pipe_ready`).
+                    if (DO_CPF & cfwd & cf_hit)  ir <= ic_q;
+                    if (DO_PIPE & cfwd & pipe_ready) ir <= id_word;
                 end
                 S_FP: begin
                     if (fp_done & fp_fault) begin
@@ -2116,6 +2265,51 @@ module vr4300 #(
                 end
                 default: cs <= C_IDLE;                      // C_TAG
             endcase
+
+            // ---- the pipelined front end's fetch stream (DO_PIPE) ----
+            // `ff_pc_q` always trails `ff_pc` by one, so this cycle's `ic_q`
+            // (= the word the cache read last cycle) pairs with it; the IF/ID
+            // register is loaded from the two together, and marked valid only
+            // when the stream held the port last cycle (`str_q`) — so a
+            // matching `id_pc` never carries a word from another address.
+            if (DO_PIPE) begin
+                ff_pc_q <= ff_pc;
+                str_q   <= in_exec & c_idle & ~seq;
+                if (pipe_resync) begin
+                    // A miss or misprediction: aim the stream at `pc`.
+                    ff_pc       <= pc[31:2];
+                    rp_pend     <= 1'b0;
+                    id_v        <= 1'b0;
+                    pipe_refill <= 1'b1;
+                end else if (in_exec & c_idle & ~seq) begin
+                    // Advance one fetch. A predicted branch target waits one
+                    // fetch (`rp_pend`), so the delay slot is fetched first.
+                    if (rp_pend) begin
+                        ff_pc   <= rp_tgt;
+                        rp_pend <= 1'b0;
+                    end else begin
+                        ff_pc   <= ff_pc + 30'd1;
+                        rp_pend <= btb_hit;
+                        rp_tgt  <= btb_tgt;
+                    end
+                    // Latch the word the cache produced into the register.
+                    id_word <= ic_q;
+                    id_pc   <= ff_pc_q;
+                    id_ok   <= nid_ok;
+                    id_v    <= str_q;
+                    if (pipe_pc_ok) pipe_refill <= 1'b0;
+                end else begin
+                    id_v <= 1'b0;   // a gap (FETCH, a load): not trustworthy
+                end
+                // Learn a branch or jump: a taken one sets its target, a
+                // not-taken one clears the entry (so a stale target stops
+                // mispredicting). Pure hint — the guard checks every use.
+                if (commit_exec & d_branch) begin
+                    btb_v     [pc[2+BTB_IDX-1:2]] <= taken;
+                    btb_tag   [pc[2+BTB_IDX-1:2]] <= pc[31:2+BTB_IDX];
+                    btb_target[pc[2+BTB_IDX-1:2]] <= br_tgt[31:2];
+                end
+            end
 
             // Keep the prefetched word whenever one arrived, no matter how
             // this instruction ends: if it is used (`pf_use`, below) the
