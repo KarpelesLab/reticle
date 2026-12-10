@@ -238,33 +238,33 @@ module h264_intra #(
     function [7:0] byte16;
         input [127:0] v;
         input [3:0]   i;
-        integer fk;
+        integer k;
         begin
             byte16 = 8'd0;
-            for (fk = 0; fk < 16; fk = fk + 1)
-                if (i == fk) byte16 = v[8 * fk +: 8];
+            for (k = 0; k < 16; k = k + 1)
+                if (i == k) byte16 = v[8 * k +: 8];
         end
     endfunction
 
     function [7:0] byte8;
         input [63:0] v;
         input [2:0]  i;
-        integer fk;
+        integer k;
         begin
             byte8 = 8'd0;
-            for (fk = 0; fk < 8; fk = fk + 1)
-                if (i == fk) byte8 = v[8 * fk +: 8];
+            for (k = 0; k < 8; k = k + 1)
+                if (i == k) byte8 = v[8 * k +: 8];
         end
     endfunction
 
     function [7:0] byte4;
         input [31:0] v;
         input [1:0]  i;
-        integer fk;
+        integer k;
         begin
             byte4 = 8'd0;
-            for (fk = 0; fk < 4; fk = fk + 1)
-                if (i == fk) byte4 = v[8 * fk +: 8];
+            for (k = 0; k < 4; k = k + 1)
+                if (i == k) byte4 = v[8 * k +: 8];
         end
     endfunction
 
