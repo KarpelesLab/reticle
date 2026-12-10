@@ -133,7 +133,8 @@ module jpeg_dec #(
                      E_HMAG  = 5'd17,
                      E_BEND  = 5'd18,
                      E_RST   = 5'd19,
-                     E_END   = 5'd20;
+                     E_END   = 5'd20,
+                     E_HSLOW = 5'd21;  // E_HMAG near a marker, with fewer than 16 bits left
 
     reg [4:0]  st;
     reg [7:0]  mk;          // the marker being handled
@@ -235,7 +236,10 @@ module jpeg_dec #(
     wire fe_push = fe_take & (fe_ff ? (b == 8'h00) : (b != 8'hFF));
     wire [7:0] fe_byte = fe_ff ? 8'hFF : b;
 
-    bitwin u_win (
+    // No skip here is ever past the window (E_HLEN sees the code is there,
+    // E_HMAG has 16 bits or E_HSLOW checks, E_RST asks at most `count`), so
+    // the window need not check.
+    bitwin #(.SAT(0)) u_win (
         .clk(clk), .rst_n(rst_n), .clr(wclr),
         .in_byte(fe_byte), .in_valid(fe_push), .in_ready(w_ready),
         .peek(peek), .count(wcount), .skip(wskip)
@@ -264,20 +268,31 @@ module jpeg_dec #(
     wire [24:0] he   = htab[{ht, hl[3:0] - 4'd1}];
     wire [15:0] code = peek[31:16] >> (5'd16 - hl);
     wire        hit  = he[24] & (code <= he[23:8]);
-    always @(posedge clk) hidx <= code[7:0] + he[7:0];
+    // Held from the cycle the code is found, so that the symbol stays on
+    // hval_q while E_HMAG or E_HSLOW waits, the code already consumed.
+    always @(posedge clk) if (st == E_HLEN) hidx <= code[7:0] + he[7:0];
     reg [7:0] hval_q;
     always @(posedge clk) hval_q <= hval[{ht, hidx}];
     wire [7:0] rs = hval_q;
 
     // The magnitude: S bits after the code (F.2.2.4, EXTEND of F.2.2.1).
+    // E_HVAL consumes the code, so they are at the top of the window in
+    // E_HMAG; E_HVAL waits until 16 bits are left beyond the code (or the
+    // front end has stopped at a marker), so E_HMAG has its S bits with no
+    // comparison after the symbol's read. As first written E_HMAG consumed
+    // code and magnitude together, `hl` + S checked against the window
+    // in the clock the symbol arrived from block RAM: with the aligned
+    // window that was the decoder's latest path, 11.3 ns of 10.
     wire [3:0]  ssss  = rs[3:0];
     wire [3:0]  rrrr  = ac ? rs[7:4] : 4'd0;
-    wire [31:0] after = peek << hl;
-    wire [11:0] vbits = (ssss == 4'd0) ? 12'd0 : (after[31:20] >> (5'd12 - {1'b0, ssss}));
+    wire [11:0] vbits = (ssss == 4'd0) ? 12'd0 : (peek[31:20] >> (5'd12 - {1'b0, ssss}));
     wire [11:0] vmax  = (12'd1 << ssss) - 12'd1;
-    wire [11:0] value = (ssss == 4'd0) ? 12'd0 : (after[31] ? vbits : vbits - vmax);
-    wire [5:0]  need  = {1'b0, hl} + {2'd0, ssss};
-    wire        have  = (wcount >= {1'b0, need});
+    wire [11:0] value = (ssss == 4'd0) ? 12'd0 : (peek[31] ? vbits : vbits - vmax);
+    wire        rich  = (wcount >= 7'd16);
+    wire        sbad  = (ac && ssss > 4'd10) || (!ac && rs > 8'd11);
+    reg         mag_ok;        // E_HSLOW: the window holds the S bits
+    wire        mag_go = ((st == E_HMAG) & rich & ~sbad) | ((st == E_HSLOW) & mag_ok);
+    wire        code_go = (st == E_HVAL) & ((wcount >= {1'b0, hl} + 7'd16) | mk_seen);
 
     wire [11:0] pred_c = (comp == 2'd0) ? pred0 : (comp == 2'd1) ? pred1 : pred2;
     wire [11:0] dc_new = pred_c + value;
@@ -507,8 +522,10 @@ module jpeg_dec #(
     // the front end can reach the marker.
     always @(*) begin
         wskip = 6'd0;
-        if (st == E_HMAG && have && !((ac && ssss > 4'd10) || (!ac && rs > 8'd11)))
-            wskip = need;
+        if (code_go)
+            wskip = {1'b0, hl};
+        else if (mag_go)
+            wskip = {2'd0, ssss};
         else if (st == E_RST && mcu_done && !last_mcu && dri != 16'd0 &&
                  rst_left == 16'd1 && !mk_seen)
             wskip = (wcount > 7'd32) ? 6'd32 : wcount[5:0];
@@ -557,6 +574,7 @@ module jpeg_dec #(
             drain <= 2'd0;
             blk_live <= 1'b0;
             abort <= 1'b0;
+            mag_ok <= 1'b0;
             bx <= {BXW{1'b0}}; by <= {BXW{1'b0}};
             lv_valid <= 1'b0; lv_first <= 1'b0; lv_k <= 6'd0; lv_level <= 12'd0;
             m_we <= 1'b0; m_sel <= 2'd0; m_k <= 6'd0; m_data <= 8'd0;
@@ -931,17 +949,17 @@ module jpeg_dec #(
             end
             // hidx was registered in the cycle the code was found; the
             // symbol is on hval_q one cycle later, in E_HMAG.
-            E_HVAL: st <= E_HMAG;
+            E_HVAL: if (code_go) st <= E_HMAG;
             default: ;
             endcase
 
-            if (st == E_HMAG) begin
-                if ((ac && ssss > 4'd10) || (!ac && rs > 8'd11)) begin
+            if (st == E_HMAG || st == E_HSLOW) begin
+                if (st == E_HMAG && sbad) begin
                     status[4] <= 1'b1;
                     abort <= 1'b1;
                     st <= E_BEND;
                     drain <= 2'd3;
-                end else if (have) begin
+                end else if (mag_go) begin
                     hl <= 5'd1;
                     if (!ac) begin
                         // DC: the difference added to the prediction.
@@ -995,7 +1013,13 @@ module jpeg_dec #(
                             st <= E_HLEN;
                         end
                     end
-                end else if (mk_seen) begin
+                end else if (st == E_HMAG) begin
+                    // Fewer than 16 bits, so the front end has stopped at a
+                    // marker and no more will come: E_HSLOW goes on if the
+                    // S bits are there, from a register.
+                    mag_ok <= ({3'd0, ssss} <= wcount);
+                    st <= E_HSLOW;
+                end else begin
                     status[4] <= 1'b1;
                     abort <= 1'b1;
                     st <= E_BEND;
