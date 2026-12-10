@@ -19,6 +19,7 @@ source rtl/rv64imac_tlb.v
 source rtl/rv64imac_cache.v
 source rtl/rv64imac_icache.v
 source rtl/rv64imac_dcache.v
+source rtl/rv64imac_debug.v
 source rtl/rv64imac.v
 
 param RESET_VECTOR bits 64'h0000000000000000

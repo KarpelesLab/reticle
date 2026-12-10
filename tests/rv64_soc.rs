@@ -212,16 +212,18 @@ fn the_project_resolves_and_elaborates() {
         .map(|(owner, path, _)| (owner.as_str(), path.as_str()))
         .collect();
     assert_eq!(
-        owners[..10],
+        owners[..11],
         [
             ("rv64imac", "rtl/rv64imac_expand.v"),
             ("rv64imac", "rtl/rv64imac_muldiv.v"),
             ("rv64imac", "rtl/rv64imac_tlb.v"),
-            // The three cache modules, listed by the manifest but instantiated
-            // only when ICACHE/DCACHE are set (the SoC leaves them off).
+            // The three cache modules and the Debug Module, listed by the
+            // manifest but instantiated only when ICACHE/DCACHE / DEBUG are
+            // set (the SoC leaves them off).
             ("rv64imac", "rtl/rv64imac_cache.v"),
             ("rv64imac", "rtl/rv64imac_icache.v"),
             ("rv64imac", "rtl/rv64imac_dcache.v"),
+            ("rv64imac", "rtl/rv64imac_debug.v"),
             ("rv64imac", "rtl/rv64imac.v"),
             ("riscv_clint", "rtl/riscv_clint.v"),
             ("riscv_plic", "rtl/riscv_plic.v"),

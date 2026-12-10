@@ -84,13 +84,17 @@ pub fn root() -> PathBuf {
 /// cache modules are parsed with the rest but elaborated into the design only
 /// when `ICACHE` / `DCACHE` are set (the default build does not instantiate
 /// them, so its netlist is unchanged).
-pub const SOURCES: [&str; 7] = [
+pub const SOURCES: [&str; 8] = [
     "ip/cpu/rv64imac/rtl/rv64imac_expand.v",
     "ip/cpu/rv64imac/rtl/rv64imac_muldiv.v",
     "ip/cpu/rv64imac/rtl/rv64imac_tlb.v",
     "ip/cpu/rv64imac/rtl/rv64imac_cache.v",
     "ip/cpu/rv64imac/rtl/rv64imac_icache.v",
     "ip/cpu/rv64imac/rtl/rv64imac_dcache.v",
+    // The standalone Debug Module, instantiated only when DEBUG = 1 (as the
+    // cache modules are instantiated only when ICACHE / DCACHE are set), so
+    // the default build's netlist is unchanged.
+    "ip/cpu/rv64imac/rtl/rv64imac_debug.v",
     "ip/cpu/rv64imac/rtl/rv64imac.v",
 ];
 
@@ -233,11 +237,39 @@ const PORTS: [&str; 20] = [
     "dmem_err",
 ];
 
+/// The Debug Module Interface nets, driven as a DTM/JTAG would (see
+/// `rv64imac_debug`'s header). Present on the core whether or not DEBUG is
+/// built; with DEBUG = 0 the outputs are inert.
+const DMI: [&str; 9] = [
+    "dmi_req_valid",
+    "dmi_req_ready",
+    "dmi_req_addr",
+    "dmi_req_op",
+    "dmi_req_data",
+    "dmi_resp_valid",
+    "dmi_resp_ready",
+    "dmi_resp_data",
+    "dmi_resp_op",
+];
+
 /// A running simulation of the core on the platform.
 pub struct Bench<'d> {
     sim: CompiledSim<'d>,
     p: [NetHandle; 20],
     v: [NetHandle; 27],
+    /// The Debug Module Interface nets (see [`DMI`]); driven each step from
+    /// the fields below and sampled before the edge. With DEBUG = 0 they are
+    /// inert, so a bench that never touches them runs exactly as before.
+    dmi: [NetHandle; 9],
+    dmi_req_valid: bool,
+    dmi_op: u64,
+    dmi_addr: u64,
+    dmi_data: u64,
+    /// The DMI outputs sampled the instant before the last edge.
+    pub dmi_req_ready: bool,
+    pub dmi_resp_valid: bool,
+    pub dmi_resp_data: u64,
+    pub dmi_resp_op: u64,
     pub ram: Vec<u64>,
     pub lines: u64,
     pub arm: u64,
@@ -298,10 +330,20 @@ impl<'d> Bench<'d> {
         };
         let p = PORTS.map(net);
         let v = RVFI.map(net);
+        let dmi = DMI.map(net);
         let mut bench = Bench {
             sim,
             p,
             v,
+            dmi,
+            dmi_req_valid: false,
+            dmi_op: 0,
+            dmi_addr: 0,
+            dmi_data: 0,
+            dmi_req_ready: false,
+            dmi_resp_valid: false,
+            dmi_resp_data: 0,
+            dmi_resp_op: 0,
             ram: vec![0; ram_dwords],
             lines: 0,
             arm: 0,
@@ -562,6 +604,29 @@ impl<'d> Bench<'d> {
             self.arm = 0;
         }
 
+        // Drive the DMI request and sample the DM's response the instant
+        // before the edge, as a DTM would (resp_ready is always high: the
+        // debugger takes a response as soon as it is offered).
+        self.sim.set(
+            self.dmi[0],
+            Logic::from_u64(u64::from(self.dmi_req_valid), 1),
+        );
+        self.sim.set(
+            self.dmi[2],
+            Logic::from_u64(if self.dmi_req_valid { self.dmi_addr } else { 0 }, 7),
+        );
+        self.sim.set(
+            self.dmi[3],
+            Logic::from_u64(if self.dmi_req_valid { self.dmi_op } else { 0 }, 2),
+        );
+        self.sim
+            .set(self.dmi[4], Logic::from_u64(self.dmi_data, 32));
+        self.sim.set(self.dmi[6], Logic::from_u64(1, 1));
+        self.dmi_req_ready = self.sim.get(self.dmi[1]).to_u64().expect("two-state") != 0;
+        self.dmi_resp_valid = self.sim.get(self.dmi[5]).to_u64().expect("two-state") != 0;
+        self.dmi_resp_data = self.sim.get(self.dmi[7]).to_u64().expect("two-state");
+        self.dmi_resp_op = self.sim.get(self.dmi[8]).to_u64().expect("two-state");
+
         self.sim.step();
         self.cycles += 1;
 
@@ -597,6 +662,53 @@ impl<'d> Bench<'d> {
             self.retired += 1;
         }
         Some(r)
+    }
+
+    /// Steps the core `n` cycles, ignoring retirements (the debugger idles
+    /// while the hart runs or is halted).
+    pub fn idle(&mut self, n: u64) {
+        for _ in 0..n {
+            self.step();
+        }
+    }
+
+    /// One complete DMI transaction (op 1 read, 2 write), stepping the core
+    /// each cycle so it keeps running. Returns `(resp_data, resp_op)`.
+    pub fn dmi(&mut self, op: u64, addr: u64, data: u64) -> (u64, u64) {
+        self.dmi_req_valid = true;
+        self.dmi_op = op;
+        self.dmi_addr = addr;
+        self.dmi_data = data;
+        let mut accepted = false;
+        for _ in 0..5000 {
+            self.step();
+            if self.dmi_req_ready {
+                accepted = true;
+                break;
+            }
+        }
+        assert!(accepted, "the DM never accepted a DMI request at {addr:#x}");
+        self.dmi_req_valid = false;
+        for _ in 0..5000 {
+            self.step();
+            if self.dmi_resp_valid {
+                return (self.dmi_resp_data, self.dmi_resp_op);
+            }
+        }
+        panic!("the DM never answered the DMI request at {addr:#x}");
+    }
+
+    /// A DMI write that must succeed (resp op 0).
+    pub fn dmi_write(&mut self, addr: u64, data: u64) {
+        let (_, op) = self.dmi(2, addr, data);
+        assert_eq!(op, 0, "a DMI write to {addr:#x} did not succeed");
+    }
+
+    /// A DMI read that must succeed; returns the data.
+    pub fn dmi_read(&mut self, addr: u64) -> u64 {
+        let (d, op) = self.dmi(1, addr, 0);
+        assert_eq!(op, 0, "a DMI read of {addr:#x} did not succeed");
+        d
     }
 
     /// Runs until the program has written the halt register and the

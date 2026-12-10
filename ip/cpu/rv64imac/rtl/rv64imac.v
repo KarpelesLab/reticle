@@ -231,6 +231,22 @@ module rv64imac #(
     output wire        dbg_trap,
     output wire        sleep,
 
+    // The Debug Module Interface, driven by the platform's DTM/JTAG. Present
+    // always; with DEBUG = 0 no DM is instantiated and these default inert
+    // (`dmi_req_ready` 0, `dmi_resp_valid` 0), so an unconnected DM does
+    // nothing and the core is as before. With DEBUG = 1 they reach the DM
+    // (`rv64imac_debug`) this module instantiates. See its header for the
+    // handshake.
+    input  wire        dmi_req_valid,
+    output wire        dmi_req_ready,
+    input  wire [6:0]  dmi_req_addr,
+    input  wire [1:0]  dmi_req_op,
+    input  wire [31:0] dmi_req_data,
+    output wire        dmi_resp_valid,
+    input  wire        dmi_resp_ready,
+    output wire [31:0] dmi_resp_data,
+    output wire [1:0]  dmi_resp_op,
+
     // RISC-V Formal Interface, when RVFI = 1.
     output wire        rvfi_valid,
     output wire [63:0] rvfi_order,
@@ -411,13 +427,35 @@ module rv64imac #(
     wire [62:0] m_target;
     wire        d_redirect;
     wire [62:0] d_target;
-    wire        redirect    = m_redirect | d_redirect;
-    wire [62:0] redirect_pc = m_redirect ? m_target : d_target;
+    // A debug event (entry, resume, program-buffer start/end) also redirects
+    // the fetch, with top priority. All 0 / inert when DEBUG = 0.
+    wire        dbg_redirect;
+    wire [62:0] dbg_target;
+    wire        redirect    = m_redirect | d_redirect | dbg_redirect;
+    wire [62:0] redirect_pc = dbg_redirect ? dbg_target
+                            : m_redirect    ? m_target
+                            :                 d_target;
 
     wire        d_go;
     wire        x_go;
     wire        m_free;
     wire        m_flush;
+
+    // Debug control, driven by the DEBUG generate below (0 / inert when
+    // DEBUG = 0, so every use folds and the core is bit-identical).
+    wire        dbg_park;      // halted, not executing the program buffer: no fetch
+    wire        dbg_exec;      // executing the program buffer (fetch from progbuf)
+    wire        dbg_defer;     // the M instruction is suppressed (entry / progbuf end)
+    wire        dbg_do_resume; // leaving debug mode this cycle
+    wire [1:0]  dbg_resume_prv;
+    wire [63:0] dbg_pb_rdata;  // the program-buffer doubleword the fetch gets
+    wire        dbg_gpr_we;    // abstract Access Register: write a GPR
+    wire [4:0]  dbg_gpr_idx;
+    wire [63:0] dbg_gpr_wval;
+    wire        dbg_scsr_we;   // abstract Access Register: write a shared CSR
+    wire [11:0] dbg_scsr_addr;
+    wire [63:0] dbg_scsr_wval;
+    wire        dbg_ebreak_sel; // an EBREAK here selects debug entry (dcsr)
 
     // ASID width: the Sv39 maximum of 16 bits, so a `satp` write keeps the
     // whole field and every ASID a kernel might use has its own TLB tag.
@@ -471,8 +509,10 @@ module rv64imac #(
     reg [3:0]   q_cnt;
     reg [62:0]  q_pc;
 
-    // Translation of the fetch address.
-    wire        f_tr    = satp_sv39 & (priv != PRV_M);
+    // Translation of the fetch address. During program-buffer execution the
+    // fetch is untranslated (the debug ROM runs as M mode) and comes from the
+    // program buffer, not memory (`dbg_exec`); 0 when DEBUG = 0.
+    wire        f_tr    = satp_sv39 & (priv != PRV_M) & ~dbg_exec;
     wire [26:0] f_vpn   = f_pc[37:11];
     wire        f_canon = (&f_pc[62:37]) | ~(|f_pc[62:37]);
     wire        it_hit;
@@ -482,24 +522,32 @@ module rv64imac #(
     wire [60:0] f_pword = f_tr ? {8'd0, it_ppn, f_pc[10:2]} : f_pc[62:2];
 
     wire [60:0] f_word = bus_busy ? bus_addr : f_pword;
-    wire        f_want = ~bus_busy & (q_cnt <= 4'd4) & ~f_stop;
+    // No fetch while parked in debug mode; the program-buffer fetch below
+    // supplies words during `dbg_exec`.
+    wire        f_want = ~bus_busy & (q_cnt <= 4'd4) & ~f_stop & ~dbg_park;
     // PMP on the fetch's physical doubleword: deny execute is an instruction
     // access fault, raised in place of the bus request (nothing is fetched).
     wire        f_pmp_x = pmp_ok({f_pword[52:0], 3'b000}, ACC_X, priv);
-    wire        f_pmp_fault = f_want & f_iok & ~f_pmp_x;
+    wire        f_pmp_fault = f_want & f_iok & ~f_pmp_x & ~dbg_exec;
     // The core's own instruction port. When ICACHE = 0 it is the module's
-    // `imem_*` directly; when 1 the I-cache sits between the two (below).
+    // `imem_*` directly; when 1 the I-cache sits between the two (below). No
+    // memory request is made for a program-buffer fetch (`dbg_exec`).
     assign ci_addr = {f_word, 3'b000};
-    assign ci_req  = bus_busy | (f_want & f_iok & f_pmp_x);
+    assign ci_req  = ~dbg_exec & (bus_busy | (f_want & f_iok & f_pmp_x));
 
-    wire        f_done = ci_req & ci_ready;
+    // The fetch completes from memory, or — during program-buffer execution
+    // — from the program buffer, which answers instantly and never errors.
+    wire        f_mem_done = ci_req & ci_ready;
+    wire        f_pb_done  = dbg_exec & f_want & f_iok;
+    wire        f_done = f_mem_done | f_pb_done;
+    wire        f_err  = f_mem_done & ci_err;
     // The response was a bus error: an instruction access fault on this
     // fetch, which travels with the half-words as a page fault does.
-    wire        f_aerr = f_done & ci_err & ~bus_stale & ~redirect;
-    wire        f_take = f_done & ~ci_err & ~bus_stale & ~redirect;
+    wire        f_aerr = f_err & ~bus_stale & ~redirect;
+    wire        f_take = f_done & ~f_err & ~bus_stale & ~redirect;
     // A fetch aimed into a doubleword keeps the half-words from there on.
     wire [2:0]  f_n    = 3'd4 - {1'b0, f_pc[1:0]};
-    wire [63:0] f_data = ci_rdata >> {f_pc[1:0], 4'b0000};
+    wire [63:0] f_data = (dbg_exec ? dbg_pb_rdata : ci_rdata) >> {f_pc[1:0], 4'b0000};
     // A fetch fault marks the half-words from `f_pc` on: a page fault from a
     // fetch walk (`wk_ifault`), or an instruction access fault — from a walk
     // PTE-read bus error (`wk_iafault`) or a direct fetch bus error (`f_aerr`).
@@ -844,7 +892,14 @@ module rv64imac #(
             rf_q2 <= regs[d_rs2];
         end
         if (rf_we) regs[w_rd] <= w_result;
+        // The debugger's abstract Access Register write (DEBUG only; reached
+        // only while halted, so it never races a write-back). `dbg_gpr_we`
+        // is 0 when DEBUG = 0, so this branch folds away.
+        else if (dbg_gpr_we) regs[dbg_gpr_idx] <= dbg_gpr_wval;
     end
+    // The debugger's abstract Access Register read: the selected GPR, 0 for
+    // x0. Used only by the DEBUG generate.
+    wire [63:0] dbg_gpr_rdata = (dbg_gpr_idx == 5'd0) ? 64'd0 : regs[dbg_gpr_idx];
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -1377,7 +1432,9 @@ module rv64imac #(
     // the start, and under interrupts that come faster than a division
     // takes it would never retire. It retires; the interrupt is taken on
     // the next instruction.
-    wire m_irq = m_valid & irq_any & ~m_busy & ~m_md;
+    // Interrupts are masked in debug mode (and during program-buffer
+    // execution); `dbg_mode` is 0 when DEBUG = 0, so this is unchanged then.
+    wire m_irq = m_valid & irq_any & ~m_busy & ~m_md & ~dbg_mode;
 
     wire m_ill = m_exc ? 1'b0
                : (m_csr & csr_bad)
@@ -1392,8 +1449,13 @@ module rv64imac #(
     // precedence over the instruction's own effects: it is checked in M
     // before the access is made (the data request is already suppressed by
     // `~m_trap`). `trig_bp` is 0 unless TRIGGERS is built.
+    // An EBREAK is a normal breakpoint exception unless it selects debug
+    // entry (dcsr), or the hart is in debug mode (where every EBREAK ends
+    // program-buffer execution and returns to the park). Both terms are 0
+    // when DEBUG = 0, so this is the plain `m_ebreak` then.
+    wire m_ebreak_exc = m_ebreak & ~dbg_ebreak_sel & ~dbg_mode;
     wire m_exc_any = m_valid & ~m_irq
-                   & (trig_bp | m_exc | m_ill | m_ecall | m_ebreak | m_pf | m_acc_fault);
+                   & (trig_bp | m_exc | m_ill | m_ecall | m_ebreak_exc | m_pf | m_acc_fault);
 
     // A store, SC or AMO is a store for translation and faults.
     wire m_is_st = m_store | (m_amo & ~m_lr);
@@ -1439,7 +1501,9 @@ module rv64imac #(
 
     // ---- data translation ---------------------------------------------------
     wire        m_mem   = m_load | m_store | m_amo;
-    wire        m_tr    = satp_sv39 & (eff_prv != PRV_M);
+    // Data accesses during program-buffer execution are untranslated (the
+    // debug ROM runs as M mode); 0 effect when DEBUG = 0.
+    wire        m_tr    = satp_sv39 & (eff_prv != PRV_M) & ~dbg_exec;
     wire        m_canon = (&m_result[63:38]) | ~(|m_result[63:38]);
     wire [26:0] m_vpn_w = m_result[38:12];
     wire [1:0]  m_acc   = m_is_st ? ACC_W : ACC_R;
@@ -1477,7 +1541,10 @@ module rv64imac #(
     reg  sc_chk;
     reg  sc_hit;
     wire m_asks  = m_load | m_store | m_lr | (m_sc & sc_chk & sc_hit) | m_rmw;
-    assign m_req_raw = m_valid & ~m_trap & m_asks & m_xok;
+    // A deferred instruction (debug entry / progbuf end) makes no access; it
+    // re-runs from `dpc`, as an interrupt's instruction does. `dbg_defer`
+    // is 0 when DEBUG = 0.
+    assign m_req_raw = m_valid & ~m_trap & ~dbg_defer & m_asks & m_xok;
     wire m_req   = m_req_raw & wk_idle;
     wire m_write = m_store | m_sc | (m_rmw & amo_ph);
     // M's own data transfer responded with a bus error: a load (5) or
@@ -1781,20 +1848,24 @@ module rv64imac #(
                       : m_wfi ? wfi_wake
                       : m_serial ? wk_idle
                       :         1'b1);
-    wire m_leave   = m_done | m_trap;
+    // A debug entry or program-buffer end suppresses the M instruction (it
+    // retires nothing, takes no normal trap, and re-runs from `dpc` after
+    // resume), exactly as an interrupt defers the instruction it is taken on.
+    wire m_leave   = m_done | m_trap | dbg_defer;
     assign m_free  = ~m_valid | m_leave;
 
-    wire m_do_mret   = m_done & m_mret;
-    wire m_do_sret   = m_done & m_sret;
-    wire m_do_fence  = m_done & (m_fencei | m_serial);
-    wire m_do_br     = m_done & m_misp;
+    wire m_do_mret   = m_done & m_mret & ~dbg_defer;
+    wire m_do_sret   = m_done & m_sret & ~dbg_defer;
+    wire m_do_fence  = m_done & (m_fencei | m_serial) & ~dbg_defer;
+    wire m_do_br     = m_done & m_misp & ~dbg_defer;
     // The flush: on SFENCE.VMA / SINVAL.VMA, or a satp remap. It flushes
     // everything on a satp remap or an SFENCE naming all address spaces
     // (rs2 = x0); otherwise only the named ASID and every global entry.
-    assign tlb_flush     = m_done & (m_sfence | m_satp_remap);
+    assign tlb_flush     = m_done & (m_sfence | m_satp_remap) & ~dbg_defer;
     assign tlb_flush_all = m_satp_remap | (m_sfence & m_asid_all);
-    assign m_redirect = m_trap | m_do_mret | m_do_sret | m_do_fence | m_do_br;
-    assign m_flush    = m_redirect;
+    assign m_redirect = ~dbg_defer
+                      & (m_trap | m_do_mret | m_do_sret | m_do_fence | m_do_br);
+    assign m_flush    = m_redirect | dbg_redirect;
     assign m_target   = m_trap    ? {trap_base, 1'b0}
                       : m_do_mret ? mepc_w[63:1]
                       : m_do_sret ? sepc_w[63:1]
@@ -1809,7 +1880,7 @@ module rv64imac #(
         else                     m_wb = m_result;
     end
 
-    wire csr_we = m_done & m_csr & csr_wr;
+    wire csr_we = m_done & m_csr & csr_wr & ~dbg_defer;
 
     // ---- W and the trace --------------------------------------------------
     reg        w_valid;
@@ -1976,23 +2047,28 @@ module rv64imac #(
                 end
             end
 
-            // -- W --
-            w_valid   <= m_done | m_exc_any;
-            w_trap    <= m_exc_any;
-            w_trapped <= m_trap;
+            // -- W -- (a deferred debug instruction retires nothing and
+            // takes no record; `dbg_defer` is 0 when DEBUG = 0.)
+            w_valid   <= (m_done | m_exc_any) & ~dbg_defer;
+            w_trap    <= m_exc_any & ~dbg_defer;
+            w_trapped <= m_trap & ~dbg_defer;
             if (m_leave) w_pc <= m_pc;
-            w_rd      <= m_done ? m_rd : 5'd0;
+            w_rd      <= (m_done & ~dbg_defer) ? m_rd : 5'd0;
             w_result  <= m_wb;
-            if (m_irq)                    intr_next <= 1'b1;
+            if (dbg_defer)                ;
+            else if (m_irq)               intr_next <= 1'b1;
             else if (m_done | m_exc_any)  intr_next <= m_exc_any;
 
-            // -- counters --
+            // -- counters -- (the cycle counter runs; instret counts only a
+            // real retirement, never a deferred one)
             mcycle_r <= (csr_we & (m_csra == 12'hB00)) ? csr_wdata : mcycle_r + 64'd1;
-            if (csr_we & (m_csra == 12'hB02)) minstret_r <= csr_wdata;
-            else if (m_done)                  minstret_r <= minstret_r + 64'd1;
+            if (csr_we & (m_csra == 12'hB02))   minstret_r <= csr_wdata;
+            else if (m_done & ~dbg_defer)       minstret_r <= minstret_r + 64'd1;
 
-            // -- the reservation --
-            if (m_trap | m_do_mret | m_do_sret | (m_done & m_sc)) begin
+            // -- the reservation -- (unchanged by a deferred instruction)
+            if (dbg_defer) begin
+                resv_v <= resv_v;
+            end else if (m_trap | m_do_mret | m_do_sret | (m_done & m_sc)) begin
                 resv_v <= 1'b0;
             end else if (m_done & m_lr) begin
                 resv_v    <= 1'b1;
@@ -2102,7 +2178,35 @@ module rv64imac #(
                 endcase
             end
 
-            if (m_trap) begin
+            // An abstract Access Register write to a shared plain-register
+            // CSR (DEBUG only; the debug-only CSRs are written in the DEBUG
+            // generate). Reached only while halted, so it never races a
+            // committing CSR instruction. 0 / dead when DEBUG = 0.
+            if (dbg_scsr_we) begin
+                case (dbg_scsr_addr)
+                    12'h340: mscratch_r <= dbg_scsr_wval;
+                    12'h140: sscratch_r <= dbg_scsr_wval;
+                    12'h341: mepc_r     <= dbg_scsr_wval[63:1];
+                    12'h141: sepc_r     <= dbg_scsr_wval[63:1];
+                    12'h343: mtval_r    <= dbg_scsr_wval;
+                    12'h143: stval_r    <= dbg_scsr_wval;
+                    12'h342: begin mcause_int  <= dbg_scsr_wval[63]; mcause_code <= dbg_scsr_wval[3:0]; end
+                    12'h142: begin scause_int  <= dbg_scsr_wval[63]; scause_code <= dbg_scsr_wval[3:0]; end
+                    12'h305: begin mtvec_base  <= dbg_scsr_wval[63:2]; mtvec_vec <= dbg_scsr_wval[0]; end
+                    12'h105: begin stvec_base  <= dbg_scsr_wval[63:2]; stvec_vec <= dbg_scsr_wval[0]; end
+                    default: ;
+                endcase
+            end
+
+            // A debug entry leaves the architectural CSRs and privilege
+            // alone (dpc / dcsr are written in the DEBUG generate); a resume
+            // (dret) restores the privilege dcsr.prv saved at entry. Both are
+            // 0 when DEBUG = 0, so the trap / xRET chain below is unchanged.
+            if (dbg_defer) begin
+                priv <= priv;
+            end else if (dbg_do_resume) begin
+                priv <= dbg_resume_prv;
+            end else if (m_trap) begin
                 if (trap_s) begin
                     sepc_r       <= m_pc;
                     scause_int   <= m_irq;
@@ -2311,13 +2415,268 @@ module rv64imac #(
         end
     endgenerate
 
-    // Debug-mode state lives in the DEBUG generate (added with the DM);
-    // 0 and inert when DEBUG = 0.
+    // -----------------------------------------------------------------
+    // The hart side of the External Debug Module, and the DM itself. With
+    // DEBUG = 0 the generate is the else branch: the DMI ports are inert,
+    // every dbg_* control is 0, and the hooks above all fold away, so the
+    // core is bit-identical. With DEBUG = 1 the DM (`rv64imac_debug`) is
+    // instantiated, its DMI side reaches the top ports, and its hart-facing
+    // side drives debug mode, the abstract register access and program-
+    // buffer execution below.
+    // -----------------------------------------------------------------
     generate
-        if (DEBUG == 0) begin : g_no_debug
-            assign dbg_mode = 1'b0;
-            assign dcsr_rd  = 64'd0;
-            assign dpc_r    = 63'd0;
+        if (DEBUG != 0) begin : g_debug
+            localparam [63:0] PB_BASE = 64'h0000_0000_0000_0800;
+
+            // Debug-mode state.
+            reg        dmode_r;      // in debug mode (parked or executing progbuf)
+            reg        dexec_r;      // executing the program buffer
+            reg [62:0] dpc_q;        // dpc[63:1]
+            reg [2:0]  dcause_q;     // dcsr.cause
+            reg        ebreakm_q, ebreaks_q, ebreaku_q, step_q;
+            reg [1:0]  dprv_q;       // dcsr.prv (the privilege at entry)
+            reg [63:0] dscr0_q, dscr1_q;   // dscratch0 / dscratch1
+            reg        areg_phase;   // the ready cycle of an abstract access
+
+            // DM hart-facing wires.
+            wire        dm_halt_req, dm_resume_req, dm_haltonreset, dm_ndmreset, dm_hartreset;
+            wire        dm_areg_valid, dm_areg_write;
+            wire [15:0] dm_areg_regno;
+            wire [2:0]  dm_areg_size;
+            wire [63:0] dm_areg_wdata;
+            wire        dm_exec_valid;
+            wire [255:0] dm_progbuf;
+            wire [63:0]  dm_data_rd;
+
+            // dcsr (32 bits on RV64): xdebugver 4 (0.13.2), the three ebreak
+            // bits, step, cause and prv; timing, chain, hit and the rest read 0.
+            wire [31:0] dcsr_val = {4'd4, 12'd0, ebreakm_q, 1'b0, ebreaks_q, ebreaku_q,
+                                    3'd0, dcause_q, 3'd0, step_q, dprv_q};
+            assign dbg_mode = dmode_r;
+            assign dcsr_rd  = {32'd0, dcsr_val};
+            assign dpc_r    = dpc_q;
+            assign dbg_exec = dexec_r;
+            assign dbg_park = dmode_r & ~dexec_r;
+            assign dbg_resume_prv = dprv_q;
+
+            // An EBREAK here selects debug entry when dcsr enables it for the
+            // current privilege.
+            assign dbg_ebreak_sel = m_ebreak
+                & (((priv == PRV_M) & ebreakm_q) | ((priv == PRV_S) & ebreaks_q)
+                 | ((priv == PRV_U) & ebreaku_q));
+
+            // Entry: a level halt request (or resethaltreq), a selected
+            // EBREAK, or a trigger whose action is 1, taken at a clean commit
+            // boundary (as an interrupt is) so the instruction re-runs from dpc.
+            wire halt_now  = dm_halt_req | dm_haltonreset;
+            wire enter_dbg = m_valid & ~dmode_r & ~m_busy & ~m_md
+                           & (halt_now | dbg_ebreak_sel | trig_dbg);
+
+            // Program-buffer execution ends on an EBREAK (success) or any
+            // exception (failure); both return to the park.
+            wire pb_ebreak = dexec_r & m_valid & m_ebreak & ~m_busy;
+            wire pb_fault  = dexec_r & m_valid & m_exc_any;
+            wire pb_start  = dmode_r & ~dexec_r & dm_exec_valid;
+
+            assign dbg_defer     = enter_dbg | pb_ebreak | pb_fault;
+            assign dbg_do_resume = dmode_r & ~dexec_r & dm_resume_req;
+            assign dbg_redirect  = enter_dbg | pb_ebreak | pb_fault | pb_start | dbg_do_resume;
+            assign dbg_target    = dbg_do_resume ? dpc_q
+                                 : pb_start      ? PB_BASE[63:1]
+                                 :                 dpc_q;   // park (fetch is gated)
+
+            // The program-buffer doubleword for the current fetch address.
+            wire [63:0] pb_off = {f_word, 3'b000} - PB_BASE;
+            wire [255:0] pb_sh = dm_progbuf >> (pb_off[7:0] << 3);
+            assign dbg_pb_rdata = pb_sh[63:0];
+
+            // ---- abstract Access Register servicing ----
+            wire        areg_is_gpr = (dm_areg_regno >= 16'h1000) & (dm_areg_regno <= 16'h101F);
+            wire        areg_is_csr = (dm_areg_regno <= 16'h0FFF);
+            wire [11:0] areg_csr    = dm_areg_regno[11:0];
+            wire [63:0] areg_wval   = (dm_areg_size == 3'd3) ? dm_areg_wdata
+                                                             : {32'd0, dm_areg_wdata[31:0]};
+
+            reg  [63:0] csr_read;
+            reg         csr_rd_known;
+            always @(*) begin
+                csr_rd_known = 1'b1;
+                case (areg_csr)
+                    12'h7B0: csr_read = {32'd0, dcsr_val};
+                    12'h7B1: csr_read = {dpc_q, 1'b0};
+                    12'h7B2: csr_read = dscr0_q;
+                    12'h7B3: csr_read = dscr1_q;
+                    12'h340: csr_read = mscratch_r;
+                    12'h140: csr_read = sscratch_r;
+                    12'h341: csr_read = mepc_w;
+                    12'h141: csr_read = sepc_w;
+                    12'h343: csr_read = mtval_r;
+                    12'h143: csr_read = stval_r;
+                    12'h342: csr_read = mcause_w;
+                    12'h142: csr_read = scause_w;
+                    12'h305: csr_read = {mtvec_base, 1'b0, mtvec_vec};
+                    12'h105: csr_read = {stvec_base, 1'b0, stvec_vec};
+                    12'h300: csr_read = mstatus_w;
+                    12'h301: csr_read = MISA;
+                    12'hF14: csr_read = 64'd0;
+                    default: begin csr_read = 64'd0; csr_rd_known = 1'b0; end
+                endcase
+            end
+            // Which CSRs an abstract write reaches: the debug-only ones here,
+            // and the shared plain-register ones through `dbg_scsr_we`. Others
+            // are read-only via abstract access (a debugger writes them with
+            // the program buffer), and a write to them raises an exception.
+            wire csr_dbg_wr = (areg_csr == 12'h7B0) | (areg_csr == 12'h7B1)
+                            | (areg_csr == 12'h7B2) | (areg_csr == 12'h7B3);
+            wire csr_shr_wr = (areg_csr == 12'h340) | (areg_csr == 12'h140)
+                            | (areg_csr == 12'h341) | (areg_csr == 12'h141)
+                            | (areg_csr == 12'h343) | (areg_csr == 12'h143)
+                            | (areg_csr == 12'h342) | (areg_csr == 12'h142)
+                            | (areg_csr == 12'h305) | (areg_csr == 12'h105);
+            wire areg_illegal = ~areg_is_gpr
+                & (~areg_is_csr
+                 | (dm_areg_write ? ~(csr_dbg_wr | csr_shr_wr) : ~csr_rd_known));
+
+            assign dbg_gpr_idx  = areg_is_gpr ? dm_areg_regno[4:0] : 5'd0;
+            assign dbg_gpr_we   = areg_phase & areg_is_gpr & dm_areg_write;
+            assign dbg_gpr_wval = areg_wval;
+            assign dbg_scsr_we   = areg_phase & areg_is_csr & dm_areg_write
+                                 & csr_shr_wr & ~areg_illegal;
+            assign dbg_scsr_addr = areg_csr;
+            assign dbg_scsr_wval = areg_wval;
+
+            // ---- hart-facing responses to the DM ----
+            wire dm_hart_halted  = dmode_r;
+            wire dm_hart_running = ~dmode_r;
+            wire dm_resume_ack   = dbg_do_resume;
+            wire dm_areg_ready   = areg_phase;
+            wire [63:0] dm_areg_rdata = areg_is_gpr ? dbg_gpr_rdata : csr_read;
+            wire dm_areg_except  = areg_phase & areg_illegal;
+            wire dm_exec_ready   = pb_ebreak;
+            wire dm_exec_except  = pb_fault;
+
+            rv64imac_debug #(
+                .DATACOUNT   (2),
+                .PROGBUFSIZE (8)
+            ) u_dm (
+                .clk            (clk),
+                .rst_n          (rst_n),
+                .dmi_req_valid  (dmi_req_valid),
+                .dmi_req_ready  (dmi_req_ready),
+                .dmi_req_addr   (dmi_req_addr),
+                .dmi_req_op     (dmi_req_op),
+                .dmi_req_data   (dmi_req_data),
+                .dmi_resp_valid (dmi_resp_valid),
+                .dmi_resp_ready (dmi_resp_ready),
+                .dmi_resp_data  (dmi_resp_data),
+                .dmi_resp_op    (dmi_resp_op),
+                .halt_req       (dm_halt_req),
+                .resume_req     (dm_resume_req),
+                .haltonreset    (dm_haltonreset),
+                .ndmreset       (dm_ndmreset),
+                .hartreset      (dm_hartreset),
+                .hart_halted    (dm_hart_halted),
+                .hart_running   (dm_hart_running),
+                .resume_ack     (dm_resume_ack),
+                .hart_havereset (1'b0),
+                .areg_valid     (dm_areg_valid),
+                .areg_write     (dm_areg_write),
+                .areg_regno     (dm_areg_regno),
+                .areg_size      (dm_areg_size),
+                .areg_wdata     (dm_areg_wdata),
+                .areg_ready     (dm_areg_ready),
+                .areg_rdata     (dm_areg_rdata),
+                .areg_except    (dm_areg_except),
+                .exec_valid     (dm_exec_valid),
+                .exec_ready     (dm_exec_ready),
+                .exec_except    (dm_exec_except),
+                .progbuf_flat   (dm_progbuf),
+                .data_rd_flat   (dm_data_rd),
+                .data_we_hart   (2'b0),
+                .data_wr_hart   (64'd0)
+            );
+
+            // ---- debug state updates ----
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    dmode_r    <= 1'b0;
+                    dexec_r    <= 1'b0;
+                    dpc_q      <= 63'd0;
+                    dcause_q   <= 3'd0;
+                    ebreakm_q  <= 1'b0;
+                    ebreaks_q  <= 1'b0;
+                    ebreaku_q  <= 1'b0;
+                    step_q     <= 1'b0;
+                    dprv_q     <= PRV_M;
+                    dscr0_q    <= 64'd0;
+                    dscr1_q    <= 64'd0;
+                    areg_phase <= 1'b0;
+                end else begin
+                    // The abstract-access ready pulse: a cycle after the DM
+                    // asserts areg_valid while halted.
+                    if (dmode_r & dm_areg_valid & ~areg_phase)
+                        areg_phase <= 1'b1;
+                    else if (areg_phase)
+                        areg_phase <= 1'b0;
+
+                    // Debug-only CSR writes through the abstract interface.
+                    if (areg_phase & areg_is_csr & dm_areg_write & csr_dbg_wr) begin
+                        case (areg_csr)
+                            12'h7B0: begin
+                                ebreakm_q <= areg_wval[15];
+                                ebreaks_q <= areg_wval[13];
+                                ebreaku_q <= areg_wval[12];
+                                step_q    <= areg_wval[2];
+                                dprv_q    <= areg_wval[1:0];
+                            end
+                            12'h7B1: dpc_q   <= areg_wval[63:1];
+                            12'h7B2: dscr0_q <= areg_wval;
+                            12'h7B3: dscr1_q <= areg_wval;
+                            default: ;
+                        endcase
+                    end
+
+                    // Program-buffer execution start / end.
+                    if (pb_start)                 dexec_r <= 1'b1;
+                    else if (pb_ebreak | pb_fault) dexec_r <= 1'b0;
+
+                    // Enter / leave debug mode. Entry saves dpc and the
+                    // privilege, and the cause (trigger 2, EBREAK 1, else the
+                    // halt request 3); a resume (dret) leaves it.
+                    if (enter_dbg) begin
+                        dmode_r  <= 1'b1;
+                        dpc_q    <= m_pc;
+                        dprv_q   <= priv;
+                        dcause_q <= trig_dbg ? 3'd2 : dbg_ebreak_sel ? 3'd1 : 3'd3;
+                    end else if (dbg_do_resume) begin
+                        dmode_r <= 1'b0;
+                    end
+                end
+            end
+        end else begin : g_no_debug
+            assign dbg_mode       = 1'b0;
+            assign dcsr_rd        = 64'd0;
+            assign dpc_r          = 63'd0;
+            assign dbg_exec       = 1'b0;
+            assign dbg_park       = 1'b0;
+            assign dbg_defer      = 1'b0;
+            assign dbg_do_resume  = 1'b0;
+            assign dbg_redirect   = 1'b0;
+            assign dbg_target     = 63'd0;
+            assign dbg_resume_prv = 2'b00;
+            assign dbg_pb_rdata   = 64'd0;
+            assign dbg_gpr_we     = 1'b0;
+            assign dbg_gpr_idx    = 5'd0;
+            assign dbg_gpr_wval   = 64'd0;
+            assign dbg_scsr_we    = 1'b0;
+            assign dbg_scsr_addr  = 12'd0;
+            assign dbg_scsr_wval  = 64'd0;
+            assign dbg_ebreak_sel = 1'b0;
+            // The DMI ports: inert, so an unconnected DM does nothing.
+            assign dmi_req_ready  = 1'b0;
+            assign dmi_resp_valid = 1'b0;
+            assign dmi_resp_data  = 32'd0;
+            assign dmi_resp_op    = 2'd0;
         end
     endgenerate
 

@@ -44,7 +44,7 @@ module rv64imac_harness #(
     input  wire din,
     output reg  dout
 );
-    reg [199:0] in_q;
+    reg [242:0] in_q;
 
     wire [63:0] imem_addr;
     wire        imem_req;
@@ -57,6 +57,13 @@ module rv64imac_harness #(
     wire        dbg_retire;
     wire        dbg_trap;
     wire        sleep;
+    // The DMI side, driven from the shift register and registered out, so a
+    // DEBUG=1 build keeps the DM and its hart-side logic (unconnected DMI
+    // inputs would let synthesis fold both away).
+    wire        dmi_req_ready;
+    wire        dmi_resp_valid;
+    wire [31:0] dmi_resp_data;
+    wire [1:0]  dmi_resp_op;
 
     rv64imac #(
         .RESET_VECTOR (64'h0),
@@ -99,19 +106,29 @@ module rv64imac_harness #(
         .dbg_pc         (dbg_pc),
         .dbg_retire     (dbg_retire),
         .dbg_trap       (dbg_trap),
-        .sleep          (sleep)
+        .sleep          (sleep),
+        .dmi_req_valid  (in_q[200]),
+        .dmi_req_ready  (dmi_req_ready),
+        .dmi_req_addr   (in_q[207:201]),
+        .dmi_req_op     (in_q[209:208]),
+        .dmi_req_data   (in_q[241:210]),
+        .dmi_resp_valid (dmi_resp_valid),
+        .dmi_resp_ready (in_q[242]),
+        .dmi_resp_data  (dmi_resp_data),
+        .dmi_resp_op    (dmi_resp_op)
     );
 
-    reg [269:0] out_q;
+    reg [305:0] out_q;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            in_q  <= 200'd0;
-            out_q <= 270'd0;
+            in_q  <= 243'd0;
+            out_q <= 306'd0;
             dout  <= 1'b0;
         end else begin
-            in_q  <= {in_q[198:0], din};
-            out_q <= {sleep, dbg_trap, dbg_retire, dbg_pc, dmem_wdata, dmem_be, dmem_we,
+            in_q  <= {in_q[241:0], din};
+            out_q <= {dmi_resp_op, dmi_resp_data, dmi_resp_valid, dmi_req_ready,
+                      sleep, dbg_trap, dbg_retire, dbg_pc, dmem_wdata, dmem_be, dmem_we,
                       dmem_req, dmem_addr, imem_req, imem_addr};
             dout  <= ^out_q;
         end

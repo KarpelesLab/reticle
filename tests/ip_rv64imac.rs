@@ -511,7 +511,7 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "SFENCE.VMA and satp writes flush nothing",
         file: CORE,
-        find: "assign tlb_flush     = m_done & (m_sfence | m_satp_remap);",
+        find: "assign tlb_flush     = m_done & (m_sfence | m_satp_remap) & ~dbg_defer;",
         replace: "assign tlb_flush     = 1'b0;",
     },
     Fault {
@@ -535,14 +535,14 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "a division waiting in X is interrupted",
         file: CORE,
-        find: "& ~m_busy & ~m_md;",
-        replace: "& ~m_busy;",
+        find: "& ~m_busy & ~m_md & ~dbg_mode;",
+        replace: "& ~m_busy & ~dbg_mode;",
     },
     Fault {
         name: "the instruction behind a mispredicted transfer is kept",
         file: CORE,
-        find: "assign m_flush    = m_redirect;",
-        replace: "assign m_flush    = m_redirect & ~m_do_br;",
+        find: "assign m_flush    = m_redirect | dbg_redirect;",
+        replace: "assign m_flush    = (m_redirect | dbg_redirect) & ~m_do_br;",
     },
     // Added 2026-12-10 with the `irq` programs (`Gen.i_prio`, `i_divov`).
     Fault {

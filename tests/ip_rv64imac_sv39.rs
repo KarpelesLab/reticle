@@ -251,7 +251,7 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "SFENCE.VMA flushes nothing",
         file: "rv64imac.v",
-        find: "assign tlb_flush     = m_done & (m_sfence | m_satp_remap);",
+        find: "assign tlb_flush     = m_done & (m_sfence | m_satp_remap) & ~dbg_defer;",
         replace: "assign tlb_flush     = 1'b0;",
     },
     Fault {
@@ -792,7 +792,7 @@ const PMP_FAULTS: &[Fault] = &[
     Fault {
         name: "a fetch is not PMP-checked for execute",
         file: "rv64imac.v",
-        find: "wire        f_pmp_fault = f_want & f_iok & ~f_pmp_x;",
+        find: "wire        f_pmp_fault = f_want & f_iok & ~f_pmp_x & ~dbg_exec;",
         replace: "wire        f_pmp_fault = 1'b0;",
     },
 ];
@@ -1112,7 +1112,7 @@ const ACCESSFAULT_FAULTS: &[Fault] = &[
     Fault {
         name: "a fetch bus error is ignored (treated as good data)",
         file: "rv64imac.v",
-        find: "wire        f_aerr = f_done & ci_err & ~bus_stale & ~redirect;",
+        find: "wire        f_aerr = f_err & ~bus_stale & ~redirect;",
         replace: "wire        f_aerr = 1'b0;",
     },
     Fault {
@@ -1382,6 +1382,350 @@ fn trigger_planted_faults_are_caught() {
     assert!(
         missed.is_empty(),
         "trigger faults not caught:\n{}",
+        missed.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The hart side of the External Debug Module, built with DEBUG = 1 (and
+// TRIGGERS = 2 for the trigger-into-debug case), driven over the DMI by the
+// bench as a DTM would. Covers: halt via haltreq and dmstatus; an abstract
+// GPR and CSR read/write while halted; dpc redirect and resume; entry via a
+// dcsr-selected EBREAK (cause 1); program-buffer execution modifying a GPR;
+// and a trigger with action 1 entering debug (cause 2). The abstract CSR
+// write of tdata* in the trigger case runs in the program buffer, which also
+// shows an arbitrary CSR reached that way.
+// ---------------------------------------------------------------------------
+
+const A_DATA0: u64 = 0x04;
+const A_DATA1: u64 = 0x05;
+const A_DMCONTROL: u64 = 0x10;
+const A_DMSTATUS: u64 = 0x11;
+const A_ABSTRACTCS: u64 = 0x16;
+const A_COMMAND: u64 = 0x17;
+const A_PROGBUF0: u64 = 0x20;
+const DMACTIVE: u64 = 1;
+const HALTREQ: u64 = 1 << 31;
+const RESUMEREQ: u64 = 1 << 30;
+
+fn areg_cmd(write: bool, transfer: bool, postexec: bool, size: u64, regno: u64) -> u64 {
+    (size << 20)
+        | (u64::from(postexec) << 18)
+        | (u64::from(transfer) << 17)
+        | (u64::from(write) << 16)
+        | (regno & 0xFFFF)
+}
+
+fn gpr(n: u64) -> u64 {
+    0x1000 + n
+}
+
+fn dbg_image(tools: &Tools) -> bench::Image {
+    let dir = bench::root().join("tests/rv64imac_bench/sv39");
+    let scratch = bench::scratch("dbg");
+    let image = bench::build(
+        tools,
+        "rv64imac",
+        &dir.join("dbgtest.S"),
+        &[],
+        std::slice::from_ref(&dir),
+        &dir.join("link.ld"),
+        &scratch.join("dbg.elf"),
+    )
+    .unwrap_or_else(|e| panic!("dbgtest.S: {e}"));
+    let _ = fs::remove_dir_all(&scratch);
+    image
+}
+
+fn halted(b: &mut Bench<'_>) -> bool {
+    (b.dmi_read(A_DMSTATUS) >> 9) & 1 == 1
+}
+
+fn dm_activate(b: &mut Bench<'_>) {
+    b.dmi_write(A_DMCONTROL, DMACTIVE);
+}
+
+fn dm_halt(b: &mut Bench<'_>) {
+    b.dmi_write(A_DMCONTROL, DMACTIVE | HALTREQ);
+    for _ in 0..200 {
+        if halted(b) {
+            return;
+        }
+    }
+    panic!("the hart never halted");
+}
+
+fn dm_resume(b: &mut Bench<'_>) {
+    b.dmi_write(A_DMCONTROL, DMACTIVE | RESUMEREQ);
+}
+
+fn dm_wait_rehalt(b: &mut Bench<'_>) {
+    for _ in 0..400 {
+        if halted(b) {
+            return;
+        }
+    }
+    panic!("the hart never halted again");
+}
+
+fn dm_wait_idle(b: &mut Bench<'_>) -> u64 {
+    for _ in 0..400 {
+        let cs = b.dmi_read(A_ABSTRACTCS);
+        if (cs >> 12) & 1 == 0 {
+            return (cs >> 8) & 7;
+        }
+    }
+    panic!("the abstract command never finished");
+}
+
+fn dm_write_gpr(b: &mut Bench<'_>, n: u64, v: u64) {
+    b.dmi_write(A_DATA0, v & 0xFFFF_FFFF);
+    b.dmi_write(A_DATA1, v >> 32);
+    b.dmi_write(A_COMMAND, areg_cmd(true, true, false, 3, gpr(n)));
+    assert_eq!(dm_wait_idle(b), 0, "a GPR write should not error");
+}
+
+fn dm_read_gpr(b: &mut Bench<'_>, n: u64) -> u64 {
+    b.dmi_write(A_COMMAND, areg_cmd(false, true, false, 3, gpr(n)));
+    assert_eq!(dm_wait_idle(b), 0, "a GPR read should not error");
+    b.dmi_read(A_DATA0) | (b.dmi_read(A_DATA1) << 32)
+}
+
+fn dm_write_csr(b: &mut Bench<'_>, csr: u64, v: u64) {
+    b.dmi_write(A_DATA0, v & 0xFFFF_FFFF);
+    b.dmi_write(A_DATA1, v >> 32);
+    b.dmi_write(A_COMMAND, areg_cmd(true, true, false, 3, csr));
+    assert_eq!(dm_wait_idle(b), 0, "a CSR write should not error");
+}
+
+fn dm_read_csr(b: &mut Bench<'_>, csr: u64) -> u64 {
+    b.dmi_write(A_COMMAND, areg_cmd(false, true, false, 3, csr));
+    assert_eq!(dm_wait_idle(b), 0, "a CSR read should not error");
+    b.dmi_read(A_DATA0) | (b.dmi_read(A_DATA1) << 32)
+}
+
+fn run_dbg_scenarios(sources: &[(String, String)], image: &bench::Image) {
+    let dbg_done = image.symbol("dbg_done").expect("dbg_done");
+    let ebrk_here = image.symbol("ebrk_here").expect("ebrk_here");
+    let trig_here = image.symbol("trig_here").expect("trig_here");
+    let design = bench::design(sources, &[("DEBUG", "1".to_owned())]);
+
+    // A: halt, abstract GPR and CSR access, dpc redirect, resume.
+    {
+        let mut b = Bench::new(&design, RAM_DWORDS, 0, 0x5EED);
+        b.load_bytes(&image.bytes);
+        b.idle(60);
+        dm_activate(&mut b);
+        assert!(
+            !halted(&mut b),
+            "the hart should be running before a haltreq"
+        );
+        dm_halt(&mut b);
+        assert!(halted(&mut b), "the hart should be halted after a haltreq");
+
+        dm_write_gpr(&mut b, 10, 0xDEAD_BEEF_0000_0042);
+        assert_eq!(
+            dm_read_gpr(&mut b, 10),
+            0xDEAD_BEEF_0000_0042,
+            "an abstract GPR write then read should round-trip"
+        );
+        dm_write_csr(&mut b, 0x7b2, 0x0123_4567_89AB_CDEF); // dscratch0
+        assert_eq!(
+            dm_read_csr(&mut b, 0x7b2),
+            0x0123_4567_89AB_CDEF,
+            "an abstract CSR write then read should round-trip"
+        );
+        // dpc -> dbg_done, which halts with a0 (the value just written).
+        dm_write_csr(&mut b, 0x7b1, dbg_done);
+        dm_resume(&mut b);
+        b.run_quiet(LIMIT).expect("the hart halts after resume");
+        assert_eq!(
+            b.halted,
+            Some(0xDEAD_BEEF_0000_0042),
+            "the halt value is the abstract-written a0"
+        );
+    }
+
+    // B: entry on a dcsr-selected EBREAK (cause 1).
+    {
+        let mut b = Bench::new(&design, RAM_DWORDS, 0, 0x5EED);
+        b.load_bytes(&image.bytes);
+        b.idle(60);
+        dm_activate(&mut b);
+        dm_halt(&mut b);
+        let dcsr = dm_read_csr(&mut b, 0x7b0);
+        dm_write_csr(&mut b, 0x7b0, dcsr | (1 << 15)); // ebreakm
+        dm_write_csr(&mut b, 0x7b1, ebrk_here); // dpc -> the ebreak
+        dm_resume(&mut b);
+        dm_wait_rehalt(&mut b);
+        assert_eq!(
+            (dm_read_csr(&mut b, 0x7b0) >> 6) & 7,
+            1,
+            "dcsr.cause should be 1 (ebreak)"
+        );
+        // Advance past the ebreak and finish.
+        dm_write_csr(&mut b, 0x7b1, ebrk_here + 4);
+        dm_resume(&mut b);
+        b.run_quiet(LIMIT)
+            .expect("the hart halts after the ebreak scenario");
+    }
+
+    // C: program-buffer execution (addi x5,x5,1 ; ebreak).
+    {
+        let mut b = Bench::new(&design, RAM_DWORDS, 0, 0x5EED);
+        b.load_bytes(&image.bytes);
+        b.idle(60);
+        dm_activate(&mut b);
+        dm_halt(&mut b);
+        b.dmi_write(A_PROGBUF0, 0x0012_8293); // addi x5, x5, 1
+        b.dmi_write(A_PROGBUF0 + 1, 0x0010_0073); // ebreak
+        // transfer x5 = 0x100, then run the program buffer.
+        b.dmi_write(A_DATA0, 0x100);
+        b.dmi_write(A_DATA1, 0);
+        b.dmi_write(A_COMMAND, areg_cmd(true, true, true, 3, gpr(5)));
+        assert_eq!(
+            dm_wait_idle(&mut b),
+            0,
+            "program-buffer execution should not error"
+        );
+        assert_eq!(
+            dm_read_gpr(&mut b, 5),
+            0x101,
+            "the program buffer should have incremented x5"
+        );
+    }
+
+    // D: a trigger with action 1 enters debug (cause 2). Build with triggers.
+    {
+        let design_t = bench::design(
+            sources,
+            &[("DEBUG", "1".to_owned()), ("TRIGGERS", "2".to_owned())],
+        );
+        let mut b = Bench::new(&design_t, RAM_DWORDS, 0, 0x5EED);
+        b.load_bytes(&image.bytes);
+        b.idle(60);
+        dm_activate(&mut b);
+        dm_halt(&mut b);
+        // Arm trigger 0 for an execute match at trig_here, action 1 (debug),
+        // dmode set — written from the program buffer, where dmode is
+        // writable and tdata* are reachable.
+        dm_write_gpr(&mut b, 6, trig_here);
+        dm_write_gpr(&mut b, 7, 0x2800_0000_0000_1044); // type2|dmode|exec|m|action1
+        b.dmi_write(A_PROGBUF0, 0x7A00_1073); // csrw tselect, x0
+        b.dmi_write(A_PROGBUF0 + 1, 0x7A23_1073); // csrw tdata2, x6
+        b.dmi_write(A_PROGBUF0 + 2, 0x7A13_9073); // csrw tdata1, x7
+        b.dmi_write(A_PROGBUF0 + 3, 0x0010_0073); // ebreak
+        b.dmi_write(A_COMMAND, areg_cmd(false, false, true, 3, 0));
+        assert_eq!(
+            dm_wait_idle(&mut b),
+            0,
+            "the trigger-setup program buffer should not error"
+        );
+        dm_write_csr(&mut b, 0x7b1, trig_here); // dpc -> trig_here
+        dm_resume(&mut b);
+        dm_wait_rehalt(&mut b);
+        assert_eq!(
+            (dm_read_csr(&mut b, 0x7b0) >> 6) & 7,
+            2,
+            "dcsr.cause should be 2 (trigger)"
+        );
+    }
+}
+
+#[test]
+fn debug_hart_scenarios() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let image = dbg_image(&tools);
+    run_dbg_scenarios(&sources, &image);
+    println!("toolchain: {}", tools.version);
+}
+
+const DBG_FAULTS: &[Fault] = &[
+    Fault {
+        name: "a halt request never enters debug mode",
+        file: "rv64imac.v",
+        find: "wire enter_dbg = m_valid & ~dmode_r & ~m_busy & ~m_md",
+        replace: "wire enter_dbg = 1'b0 & m_valid & ~dmode_r & ~m_busy & ~m_md",
+    },
+    Fault {
+        name: "an abstract GPR read returns the wrong value",
+        file: "rv64imac.v",
+        find: "wire [63:0] dm_areg_rdata = areg_is_gpr ? dbg_gpr_rdata : csr_read;",
+        replace: "wire [63:0] dm_areg_rdata = csr_read;",
+    },
+    Fault {
+        name: "resume does not restore the pc from dpc",
+        file: "rv64imac.v",
+        find: "assign dbg_target    = dbg_do_resume ? dpc_q",
+        replace: "assign dbg_target    = dbg_do_resume ? 63'd0",
+    },
+    Fault {
+        name: "a dcsr-selected EBREAK does not enter debug",
+        file: "rv64imac.v",
+        find: "assign dbg_ebreak_sel = m_ebreak",
+        replace: "assign dbg_ebreak_sel = 1'b0 & m_ebreak",
+    },
+    Fault {
+        name: "program-buffer execution never ends (no EBREAK)",
+        file: "rv64imac.v",
+        find: "wire pb_ebreak = dexec_r & m_valid & m_ebreak & ~m_busy;",
+        replace: "wire pb_ebreak = 1'b0;",
+    },
+    Fault {
+        name: "a trigger with action 1 does not enter debug",
+        file: "rv64imac.v",
+        find: "dcause_q <= trig_dbg ? 3'd2 : dbg_ebreak_sel ? 3'd1 : 3'd3;",
+        replace: "dcause_q <= dbg_ebreak_sel ? 3'd1 : 3'd3;",
+    },
+];
+
+#[test]
+fn debug_planted_faults_are_caught() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let image = dbg_image(&tools);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut items: Vec<Option<&Fault>> = vec![None];
+    items.extend(DBG_FAULTS.iter().map(Some));
+    let results = jobs::map(&items, |fault| {
+        let mut planted = sources.clone();
+        if let Some(fault) = fault {
+            let source = planted
+                .iter_mut()
+                .find(|(name, _)| name.ends_with(&format!("/{}", fault.file)))
+                .expect("the file");
+            let count = source.1.matches(fault.find).count();
+            if count != 1 {
+                return Err(format!("{}: the text occurs {count} times", fault.name));
+            }
+            source.1 = source.1.replace(fault.find, fault.replace);
+        }
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_dbg_scenarios(&planted, &image)
+        }))
+        .is_err();
+        Ok(caught)
+    });
+    std::panic::set_hook(hook);
+    let mut missed = Vec::new();
+    for (fault, result) in items.iter().zip(results) {
+        match (fault, result) {
+            (None, Ok(false)) => println!("control: the unmodified DEBUG=1 core passes"),
+            (None, Ok(true)) => missed.push("the unmodified core fails the scenarios".to_owned()),
+            (Some(f), Ok(true)) => println!("{}: caught", f.name),
+            (Some(f), Ok(false)) => missed.push(format!("{}: not caught", f.name)),
+            (_, Err(why)) => missed.push(why),
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "debug faults not caught:\n{}",
         missed.join("\n")
     );
 }
