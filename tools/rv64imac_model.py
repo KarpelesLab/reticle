@@ -53,9 +53,10 @@ architecture"), where they still apply:
       the AMOs; 4 for LR); nothing is emulated. Misalignment is checked
       before translation, so a misaligned access never page-faults (the
       "optionally higher" row of the priority table).
-  C4. No access faults (1, 5, 7) and no PMP: `pmpcfg*` and `pmpaddr*` do
-      not exist. Every physical address can be read and written; what is
-      neither RAM nor a device reads zero and ignores writes.
+  C4. Access faults (1, 5, 7) come from the platform's FAULT register
+      (N21); there is no PMP (`pmpcfg*` and `pmpaddr*` do not exist). A
+      physical address that is not armed to fault, and is neither RAM nor a
+      device, reads zero and ignores writes.
   C5. The LR reservation is lost by SC (whatever its outcome), by any
       trap and by MRET and SRET; a store by the hart itself does not
       lose it.
@@ -201,6 +202,20 @@ New with RV64, S mode and Sv39:
       before the reservation decides, because the walker runs first (so a
       failing SC does set A/D here, unlike `hw`'s N13). With Svadu off,
       menvcfg.ADUE reads 0 and is read-only, and `svadu` behaves as Svade.
+  N21. Access faults (a platform bus error). The `Platform` has a FAULT
+      register (DEV_BASE + 0x28): a store of a physical doubleword arms a
+      bus error on every access to that doubleword, on fetch or data; a
+      store of 0 disarms it. An armed fetch is an instruction access fault
+      (cause 1), an armed load an LR a load access fault (5), an armed
+      store/SC/AMO a store/AMO access fault (7); the faulting virtual
+      address is in `xtval`, as for a page fault. A bus error on an
+      implicit PTE read or A/D write is the access fault of the original
+      access kind (1/5/7), not a page fault — translation reaching a
+      physical access that then faults, which the manual's priority table
+      puts after the page fault that denies translation. A fetch access
+      fault travels with the parcel and is taken only if the instruction is
+      reached; a data one is taken in M. There is no PMP (C4); the RTL
+      core raises these from its `imem_err` / `dmem_err` bus-error inputs.
 
 THE TRACE
 =========
@@ -249,6 +264,7 @@ default), and these 64-bit device registers at 0x1000_0000:
               line (SEI). Read and written by the program.
   +0x18 ARM   lines to raise when the hart next waits in WFI
   +0x20 TIME  the value `time` reads; it changes only when written
+  +0x28 FAULT a physical doubleword to bus-error on (N21), or 0 for none
 
 A store merges its lanes into the register. Anything else reads zero.
 
@@ -278,6 +294,10 @@ DEV_PUTC = DEV_BASE + 0x08
 DEV_IRQ = DEV_BASE + 0x10
 DEV_ARM = DEV_BASE + 0x18
 DEV_TIME = DEV_BASE + 0x20
+# A store of a physical doubleword address arms a bus error (access fault)
+# on every access to that doubleword, on either port; a store of 0 disarms
+# it (N21). The bench's platform has the same register.
+DEV_FAULT = DEV_BASE + 0x28
 
 # Interrupt line bits of the IRQ device.
 LINE_MSI, LINE_MTI, LINE_MEI, LINE_SEI = 1, 2, 4, 8
@@ -296,6 +316,9 @@ EXC_IMISALIGN, EXC_ILLEGAL, EXC_BREAK = 0, 2, 3
 EXC_LMISALIGN, EXC_SMISALIGN = 4, 6
 EXC_ECALL_U, EXC_ECALL_S, EXC_ECALL_M = 8, 9, 11
 EXC_IPAGE, EXC_LPAGE, EXC_SPAGE = 12, 13, 15
+# Access faults (a platform bus error, or a PMP denial, N21/N22): the
+# instruction, load and store/AMO forms.
+EXC_IACCESS, EXC_LACCESS, EXC_SACCESS = 1, 5, 7
 
 MEDELEG_MASK = 0x3FF | 1 << 12 | 1 << 13 | 1 << 15     # N2
 MIDELEG_MASK = S_INTS                                  # N3
@@ -378,6 +401,11 @@ class ModelError(Exception):
     pass
 
 
+class BusError(Exception):
+    """A platform bus error on a physical access: the hart turns it into
+    the access fault of the access kind (N21)."""
+
+
 class Platform:
     """The memory and the device registers (see "THE PLATFORM")."""
 
@@ -388,9 +416,15 @@ class Platform:
         self.time = 0
         self.console = bytearray()
         self.halted = None
+        # The doubleword that bus-errors, or 0 for none (N21). Address 0's
+        # doubleword holds the reset code, which no program arms.
+        self.fault = 0
 
     def read(self, pa, size):
-        """`size` bytes at a physical address, little-endian. Never faults."""
+        """`size` bytes at a physical address, little-endian. Raises
+        BusError when the doubleword is armed to fault (N21)."""
+        if self.fault and pa & ~7 == self.fault & ~7:
+            raise BusError()
         if pa + size <= len(self.ram):
             return int.from_bytes(self.ram[pa:pa + size], "little")
         dword = pa & ~7
@@ -404,7 +438,15 @@ class Platform:
         return (value >> shift) & ((1 << (8 * size)) - 1)
 
     def write(self, pa, size, value):
-        """Writes `size` bytes; an access never crosses a doubleword."""
+        """Writes `size` bytes; an access never crosses a doubleword.
+        Raises BusError when the doubleword is armed to fault (N21), except
+        a write to the FAULT register itself, which arms or disarms it."""
+        if pa & ~7 == DEV_FAULT:
+            self.fault = (self.fault & ~(((1 << (8 * size)) - 1) << (8 * (pa & 7)))
+                          | (value & ((1 << (8 * size)) - 1)) << (8 * (pa & 7))) & M64
+            return
+        if self.fault and pa & ~7 == self.fault & ~7:
+            raise BusError()
         value &= (1 << (8 * size)) - 1
         if pa + size <= len(self.ram):
             self.ram[pa:pa + size] = value.to_bytes(size, "little")
@@ -693,6 +735,7 @@ def amo(op, old, src, width):
 # Access kinds for translation.
 FETCH, LOAD, STORE = "fetch", "load", "store"
 PAGE_FAULT = {FETCH: EXC_IPAGE, LOAD: EXC_LPAGE, STORE: EXC_SPAGE}
+ACCESS_FAULT = {FETCH: EXC_IACCESS, LOAD: EXC_LACCESS, STORE: EXC_SACCESS}
 
 PTE_V, PTE_R, PTE_W, PTE_X, PTE_U, PTE_G, PTE_A, PTE_D = (1 << n for n in range(8))
 PTE_N = 1 << 63                        # Svnapot (N18)
@@ -975,7 +1018,12 @@ class Hart:
         i = 2
         while True:
             pte_addr = a + vpn[i] * 8                       # step 2
-            pte = self.plat.read(pte_addr, 8)
+            # A bus error on an implicit PTE read is an access fault of the
+            # original access kind, not a page fault (N21).
+            try:
+                pte = self.plat.read(pte_addr, 8)
+            except BusError:
+                raise Trap(ACCESS_FAULT[kind], va)
             # step 3. Bits 62:54 are reserved; Svnapot's N (bit 63) is a
             # reserved-bit fault unless it names the only defined encoding:
             # a 64 KiB leaf (ppn[3:0]=1000) at the 4 KiB level (N18).
@@ -1030,7 +1078,10 @@ class Hart:
                 raise fault
             if update:
                 new = pte | PTE_A | (PTE_D if kind == STORE else 0)
-                self.plat.write(pte_addr, 8, new)
+                try:
+                    self.plat.write(pte_addr, 8, new)
+                except BusError:
+                    raise Trap(ACCESS_FAULT[kind], va)
         # step 8.
         low = va & ((1 << (12 + 9 * i)) - 1)
         return (ppn >> (9 * i) << (12 + 9 * i)) | low
@@ -1042,7 +1093,10 @@ class Hart:
         if addr % size:
             raise Trap(misalign_cause, addr)
         pa = self.translate(addr, LOAD, self.data_privilege())
-        value = self.plat.read(pa, size)
+        try:
+            value = self.plat.read(pa, size)
+        except BusError:
+            raise Trap(EXC_LACCESS, addr)
         shift = 8 * (addr & 7)
         rec.maddr, rec.mpaddr = addr & ~7, pa & ~7
         rec.rmask, rec.rdata = ((1 << size) - 1) << (addr & 7), value << shift
@@ -1055,7 +1109,10 @@ class Hart:
         if pa is None:
             pa = self.translate(addr, STORE, self.data_privilege())
         value &= (1 << (8 * size)) - 1
-        self.plat.write(pa, size, value)
+        try:
+            self.plat.write(pa, size, value)
+        except BusError:
+            raise Trap(EXC_SACCESS, addr)
         rec.maddr, rec.mpaddr = addr & ~7, pa & ~7
         rec.wmask, rec.wdata = ((1 << size) - 1) << (addr & 7), value << (8 * (addr & 7))
 
@@ -1070,7 +1127,7 @@ class Hart:
                 return False
             high = self.plat.read(
                 self.translate((self.pc + 2) & M64, FETCH, self.prv, update=False), 2)
-        except Trap:
+        except (Trap, BusError):
             return False
         finally:
             self.walks = walks
@@ -1084,7 +1141,10 @@ class Hart:
 
     def fetch16(self, addr):
         pa = self.translate(addr, FETCH, self.prv)
-        return self.plat.read(pa, 2)
+        try:
+            return self.plat.read(pa, 2)
+        except BusError:
+            raise Trap(EXC_IACCESS, addr)
 
     # -- one instruction ----------------------------------------------------
 
@@ -1293,7 +1353,12 @@ class Hart:
             # An AMO is checked as a store, so it never raises a load
             # page fault; one translation serves the read and the write.
             pa = self.translate(a, STORE, self.data_privilege())
-            old = self.plat.read(pa, size)
+            # A bus error on either half of the AMO is a store/AMO access
+            # fault (cause 7, N21).
+            try:
+                old = self.plat.read(pa, size)
+            except BusError:
+                raise Trap(EXC_SACCESS, a)
             shift = 8 * (a & 7)
             rec.maddr, rec.mpaddr = a & ~7, pa & ~7
             rec.rmask, rec.rdata = ((1 << size) - 1) << (a & 7), old << shift

@@ -49,6 +49,7 @@ port imem_addr out 64
 port imem_req out
 port imem_ready in
 port imem_rdata in 64
+port imem_err in
 port dmem_addr out 64
 port dmem_req out
 port dmem_we out
@@ -56,6 +57,7 @@ port dmem_be out 8
 port dmem_wdata out 64
 port dmem_ready in
 port dmem_rdata in 64
+port dmem_err in
 port irq_timer in
 port irq_software in
 port irq_external in

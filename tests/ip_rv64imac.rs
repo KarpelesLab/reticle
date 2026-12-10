@@ -201,8 +201,13 @@ fn the_corpus_retires_as_the_model_says() {
         .enumerate()
         .filter(|(_, (name, p, _))| p.kind != "async" && runnable(name, p))
         .flat_map(|(i, (_, p, _))| {
+            // An access fault is invisible through the optional caches (they
+            // have no bus-error path), so the `af` programs — which raise
+            // them — are not compared on the cache build.
+            let af = p.kind == "af";
             variants(&p.config, &p.ad)
                 .into_iter()
+                .filter(move |(b, _)| !(af && b.icache))
                 .map(move |(b, s)| (i, b, s))
         })
         .collect();
@@ -520,8 +525,8 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "a stale fetch walk's fault is kept",
         file: CORE,
-        find: "& ~(wk_busy & wk_stale) & ~redirect;",
-        replace: "& ~redirect;",
+        find: "assign wk_ifault = wk_fault  & wk_src & ~(wk_busy & wk_stale) & ~redirect;",
+        replace: "assign wk_ifault = wk_fault  & wk_src & ~redirect;",
     },
     Fault {
         name: "a division waiting in X is interrupted",
@@ -601,6 +606,19 @@ const FAULTS: &[Fault] = &[
         file: "rv64imac_muldiv.v",
         find: "wire [63:0]  quotient  = neg_q ? (64'd0 - lo) : lo;",
         replace: "wire [63:0]  quotient  = neg_q ? (64'd0 - lo) : (~op[0] & word & lo[31]) ? 64'd0 : lo;",
+    },
+    // Access faults (caught by the `af` programs' bus errors).
+    Fault {
+        name: "a data access fault is never raised",
+        file: CORE,
+        find: "if (m_acc_err | wk_dafault) m_af <= 1'b1;",
+        replace: "if (1'b0) m_af <= 1'b1;",
+    },
+    Fault {
+        name: "an instruction access fault uses the page-fault cause",
+        file: CORE,
+        find: "x_ipf     ? (x_iaf ? 4'd1 : 4'd12)",
+        replace: "x_ipf     ? 4'd12",
     },
     // Svadu (caught by the ad=svadu program, built with SVADU=1).
     Fault {

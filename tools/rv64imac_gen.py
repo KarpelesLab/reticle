@@ -151,6 +151,10 @@ CORPUS = [
     ("full_irq_1", "irq", 18, "mac", "svade", 90),
     ("full_irq_2", "irq", 19, "ma", "svade", 90),
     ("min_irq", "irq", 22, "", "svade", 90),
+    # Platform bus errors / access faults (`Gen.i_accessfault`): compared
+    # against the model record-for-record on the uncached builds only.
+    ("full_af_1", "af", 23, "mac", "svade", 90),
+    ("full_af_2", "af", 24, "mc", "svade", 90),
     # Interrupted at random by the bench; see `Gen.prologue`.
     ("async_full", "async", 14, "mac", "svade", 160),
     ("async_min", "async", 15, "", "svade", 120),
@@ -158,7 +162,7 @@ CORPUS = [
 
 ITEMS = ("alu", "mem", "branch", "loop", "jump", "csr", "atomic", "illegal", "env", "irq",
          "wfi", "smc", "fence", "md", "far", "wide", "excursion", "mprv", "counter", "status",
-         "prio", "divov")
+         "prio", "divov", "accessfault")
 WEIGHTS = {
     "mix": dict(alu=26, mem=14, branch=8, loop=3, jump=6, csr=6, atomic=6, illegal=4, env=2,
                 irq=3, wfi=2, smc=2, fence=1, md=8, far=2, wide=10, excursion=4, mprv=2,
@@ -197,6 +201,14 @@ WEIGHTS = {
     "irq": dict(alu=12, mem=4, branch=2, loop=1, jump=2, csr=2, atomic=1, illegal=2, env=1,
                 irq=4, wfi=4, smc=0, fence=0, md=2, far=0, wide=2, excursion=4, mprv=0,
                 counter=4, status=2, prio=24, divov=4),
+    # Platform bus errors (access faults, N21): a fetch, a load, a store,
+    # an AMO and LR/SC bus-erroring, plus the usual work around them. Its
+    # own kind because an access fault is invisible through the optional
+    # caches (they have no bus-error path), so these programs are compared
+    # on the uncached builds only (ip_rv64imac.rs).
+    "af": dict(alu=14, mem=12, branch=4, loop=2, jump=3, csr=2, atomic=6, illegal=1, env=1,
+               irq=2, wfi=1, smc=1, fence=1, md=3, far=1, wide=4, excursion=3, mprv=2,
+               counter=1, status=1, accessfault=36),
 }
 # Items an excursion's body may hold, in either mode.
 IN_EXCURSION = ("alu", "mem", "branch", "loop", "jump", "csr", "atomic", "illegal", "env",
@@ -569,6 +581,11 @@ class Gen:
         a.branch("blt", 6, 0, p + "irq")
         a.opi("addi", 7, 6, -12)
         a.branch("beq", 7, 0, p + "fetch")
+        # An instruction access fault (cause 1) resumes at `ra` like an
+        # instruction page fault: the directed fetch probes jump with
+        # `jalr ra`, and the faulting instruction cannot be read.
+        a.opi("addi", 7, 6, -1)
+        a.branch("beq", 7, 0, p + "fetch")
         a.opi("addi", 7, 6, -8)
         a.branch("beq", 7, 0, p + "ecall")
         if level == "m":
@@ -730,7 +747,8 @@ class Gen:
         w = dict.fromkeys(ITEMS, 0)
         w.update(self.weights)
         if simple or self.depth > 1:
-            for key in ("loop", "smc", "irq", "wfi", "jump", "far", "excursion", "mprv", "prio"):
+            for key in ("loop", "smc", "irq", "wfi", "jump", "far", "excursion", "mprv", "prio",
+                        "accessfault"):
                 w[key] = 0
         if self.mode != "M":
             for key in ITEMS:
@@ -1362,6 +1380,47 @@ class Gen:
         rng.shuffle(names)
         for name in names:
             a.op(name, self.rd(), x, y)
+
+    def i_accessfault(self):
+        """A platform bus error (access fault): the FAULT device register is
+        armed with a physical doubleword, the access is made, and it is
+        disarmed again. A load (5), a store/AMO (7), or a fetch (1, resumed
+        at `ra` like a fetch page fault). M mode (Bare) only, so the physical
+        address is the effective one; Spike has no such register, so there
+        the item is a plain ALU instruction (N21)."""
+        a, rng = self.asm, self.rng
+        if self.spike or self.mode != "M":
+            self.i_alu()
+            return
+        reg = self.reg()
+        if rng.random() < 0.3:
+            # A fetch: arm a doubleword of a test frame (well away from the
+            # disarm code, so fetching that does not fault) and jump to it.
+            # The fetch bus-errors, cause 1, and the handler resumes at `ra`.
+            target = FRAMES + rng.randrange(NFRAMES) * 0x1000 + rng.randrange(0, 0x100, 8)
+            a.li(TP, model.DEV_FAULT)
+            a.li(reg, target)
+            a.store("sd", reg, TP, 0)
+            a.li(reg, target)
+            a.jalr(RA, reg, 0)
+            a.li(TP, model.DEV_FAULT)
+            a.store("sd", 0, TP, 0)
+        else:
+            off = rng.randrange(0, 0x100, 8)
+            a.li(TP, model.DEV_FAULT)
+            a.opi("addi", reg, GP, off)     # a physical doubleword in DATA
+            a.store("sd", reg, TP, 0)
+            a.opi("addi", TP, GP, off)
+            r = rng.random()
+            if r < 0.5:
+                a.load(rng.choice(list(F3_LOAD)), self.rd(), TP, 0)
+            elif r < 0.75 or not self.cfg.a:
+                a.store(rng.choice(list(F3_STORE)), self.src(), TP, 0)
+            else:
+                a.amo(rng.choice(["add", "swap", "or", "maxu"]), self.rd(), TP,
+                      self.src(), 0, rng.choice(["w", "d"]))
+            a.li(TP, model.DEV_FAULT)
+            a.store("sd", 0, TP, 0)
 
     def raise_lines(self, lines, base, reg=T6):
         """Lines up (or down, with 0) through the device page at `base`,

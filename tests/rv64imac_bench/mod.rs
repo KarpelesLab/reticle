@@ -61,6 +61,7 @@ pub const DEV_HALT: u64 = 0xF000_0000;
 pub const DEV_PUTC: u64 = 0xF000_0008;
 pub const DEV_IRQ: u64 = 0xF000_0010;
 pub const DEV_ARM: u64 = 0xF000_0018;
+pub const DEV_FAULT: u64 = 0xF000_0028;
 
 /// Where `tools/rv64imac_model.py` puts the same registers, and its
 /// `TIME` register after them.
@@ -70,6 +71,10 @@ const OFF_PUTC: u64 = 0x08;
 const OFF_IRQ: u64 = 0x10;
 const OFF_ARM: u64 = 0x18;
 const OFF_TIME: u64 = 0x20;
+/// A store of a physical doubleword address here arms a bus error on every
+/// access to that doubleword, on either port; a store of 0 disarms it. The
+/// model's `Platform` has the same register.
+const OFF_FAULT: u64 = 0x28;
 
 pub fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -204,7 +209,7 @@ const RVFI: [&str; 27] = [
     "rvfi_mem_rdata",
 ];
 
-const PORTS: [&str; 18] = [
+const PORTS: [&str; 20] = [
     "imem_addr",
     "imem_req",
     "imem_ready",
@@ -223,16 +228,22 @@ const PORTS: [&str; 18] = [
     "sleep",
     "rst_n",
     "mtime",
+    // Bus-error inputs, driven by the platform with the transfer.
+    "imem_err",
+    "dmem_err",
 ];
 
 /// A running simulation of the core on the platform.
 pub struct Bench<'d> {
     sim: CompiledSim<'d>,
-    p: [NetHandle; 18],
+    p: [NetHandle; 20],
     v: [NetHandle; 27],
     pub ram: Vec<u64>,
     pub lines: u64,
     pub arm: u64,
+    /// The physical doubleword armed to bus-error on either port, or 0 for
+    /// none (the FAULT device register).
+    pub fault: u64,
     pub console: Vec<u8>,
     pub halted: Option<u64>,
     /// Where the device registers are.
@@ -294,6 +305,7 @@ impl<'d> Bench<'d> {
             ram: vec![0; ram_dwords],
             lines: 0,
             arm: 0,
+            fault: 0,
             console: Vec::new(),
             halted: None,
             dev_base: 0xF000_0000,
@@ -344,7 +356,17 @@ impl<'d> Bench<'d> {
     }
 
     fn reset(&mut self) {
-        for (i, width) in [(2, 1), (9, 1), (11, 1), (12, 1), (13, 1), (14, 1), (16, 1)] {
+        for (i, width) in [
+            (2, 1),
+            (9, 1),
+            (11, 1),
+            (12, 1),
+            (13, 1),
+            (14, 1),
+            (16, 1),
+            (18, 1),
+            (19, 1),
+        ] {
             self.set(i, width, 0);
         }
         self.set(17, 64, 0);
@@ -394,6 +416,7 @@ impl<'d> Bench<'d> {
                 OFF_PUTC if be & 1 == 1 => self.console.push((value & 0xFF) as u8),
                 OFF_IRQ => self.lines = merge(self.lines) & 15,
                 OFF_ARM => self.arm = merge(self.arm) & 15,
+                OFF_FAULT => self.fault = merge(self.fault),
                 OFF_TIME => {
                     if let Some(time) = self.time {
                         self.time = Some(merge(time));
@@ -478,6 +501,12 @@ impl<'d> Bench<'d> {
         };
         self.set(3, 64, i_data);
         self.set(2, 1, u64::from(i_ok));
+        // The fetch bus error travels with the transfer: asserted when the
+        // response is given and its doubleword is the armed one.
+        let fault = self.fault;
+        let armed = |addr: u64| fault != 0 && addr & !7 == fault & !7;
+        let i_err = i_ok && armed(i_addr);
+        self.set(18, 1, u64::from(i_err));
 
         let d_ok = Bench::handshake(d_asked, &mut self.d_wait, self.stalls, &mut self.rng);
         let d_shape = [d_addr, d_we, d_be, d_wdata];
@@ -495,6 +524,8 @@ impl<'d> Bench<'d> {
         };
         self.set(10, 64, d_data);
         self.set(9, 1, u64::from(d_ok));
+        let d_err = d_ok && armed(d_addr);
+        self.set(19, 1, u64::from(d_err));
 
         if self.check_contract {
             assert_eq!(
@@ -520,7 +551,8 @@ impl<'d> Bench<'d> {
             if d_we == 0 && d_be != 0xFF {
                 self.narrow_reads += 1;
             }
-            if d_we != 0 {
+            // A bus-errored store writes nothing (the platform rejected it).
+            if d_we != 0 && !d_err {
                 self.write(d_addr, d_wdata, d_be);
             }
         }

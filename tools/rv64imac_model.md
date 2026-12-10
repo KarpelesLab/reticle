@@ -541,9 +541,27 @@ Sail or Spike; Spike is done (above). What remains is Sail, a third
 model that is not a simulator built for speed, and booting an
 unmodified kernel before anything is claimed for the core.
 
+## Access faults (N21)
+
+The platform's FAULT register (`DEV_BASE + 0x28`) arms a bus error on a
+physical doubleword; the hart turns it into the access fault of the access
+kind — 1 (instruction), 5 (load/LR), 7 (store/SC/AMO) — with the faulting
+virtual address in `xtval`, as a page fault has it. A bus error on an
+implicit PTE read (or an Svadu A/D writeback) is the access fault of the
+original kind, not a page fault: translation reached a physical access that
+then failed, which the priority table orders after the page fault that
+would deny translation. The generator's `af` kind (`full_af_1` /
+`full_af_2`) arms the register before fetches, loads, stores and AMOs; the
+RTL core agrees record for record (`ip_rv64imac.rs`, two planted faults
+caught), and the directed `accessfault.S` carries the stronger guard,
+including the walker PTE-read faults the generator does not reach and the
+page-fault-beats-access-fault priority. This reading — that a bus-errored
+PTE read is an access fault, and `xtval` is the virtual address — is worth a
+second opinion; it was written the same way in the model and the core.
+
 ## What is not done
 
-- No PMP, no access faults, no debug module, no F or D, no Sv48.
+- No PMP, no debug module, no F or D, no Sv48.
 - No comparison with Sail. Spike's is done (above), on Spike variants
   of the corpus, not the corpus programs themselves.
 - The corpus covers the A/D policies unevenly: one `hw` program, the

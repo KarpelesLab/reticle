@@ -85,13 +85,15 @@
 //
 // What it does not do
 //   No F or D, no PMP (zero regions; `pmpcfg*` and `pmpaddr*` do not
-//   exist), no access faults (there is no bus error input), no Sstc, no
-//   ASIDs, no debug module, no hypervisor. Svnapot (bit 63, N) and Svpbmt
-//   (bits 62:61, PBMT, gated by menvcfg.PBMTE) are implemented; bits 60:54
-//   are reserved, else a page fault. Svadu (hardware A/D update for
-//   committed data accesses, gated by menvcfg.ADUE) is built with SVADU=1;
-//   a fetch walk, which may be speculative, never updates A/D. ASIDs are
-//   implemented (ASIDLEN 16).
+//   exist), no Sstc, no debug module, no hypervisor. Access faults are
+//   raised from the platform's `imem_err` / `dmem_err` bus-error inputs
+//   (causes 1, 5 and 7, and an access fault on an implicit PTE read);
+//   tie them low and the core is exactly as it was before. Svnapot (bit
+//   63, N) and Svpbmt (bits 62:61, PBMT, gated by menvcfg.PBMTE) are
+//   implemented; bits 60:54 are reserved, else a page fault. Svadu
+//   (hardware A/D update for committed data accesses, gated by
+//   menvcfg.ADUE) is built with SVADU=1; a fetch walk, which may be
+//   speculative, never updates A/D. ASIDs are implemented (ASIDLEN 16).
 //   Misaligned loads and stores trap. `x1`..`x31` are undefined until
 //   written. The interrupt inputs and `mtime` must be synchronous to
 //   `clk`.
@@ -159,6 +161,11 @@ module rv64imac #(
     output wire        imem_req,
     input  wire        imem_ready,
     input  wire [63:0] imem_rdata,
+    // Asserted by the platform with the transfer (valid when `imem_ready`)
+    // when the fetch cannot be served: an instruction access fault (cause
+    // 1). Tie low for a platform that never bus-errors; the core is then
+    // exactly as before. Not seen through the optional I-cache.
+    input  wire        imem_err,
 
     // Data port. `dmem_addr` is doubleword aligned; `dmem_be` selects the
     // byte lanes of a store. Reads are always a whole doubleword.
@@ -169,6 +176,11 @@ module rv64imac #(
     output wire [63:0] dmem_wdata,
     input  wire        dmem_ready,
     input  wire [63:0] dmem_rdata,
+    // As `imem_err`, for the data port and the page-table walker: a load
+    // access fault (cause 5), a store/AMO access fault (cause 7), or — on
+    // an implicit PTE read — an access fault of the walk's kind. Tie low
+    // for a platform that never bus-errors. Not seen through the D-cache.
+    input  wire        dmem_err,
 
     // Interrupts, synchronous to `clk`.
     input  wire        irq_timer,
@@ -305,6 +317,7 @@ module rv64imac #(
     // The walker, as the fetch sees it.
     wire        wk_idle;
     wire        wk_ifault;     // a fetch walk ends in a page fault now
+    wire        wk_iafault;    // ... or in an access fault (a PTE read bus-errored)
     wire        wk_start_d;    // M starts a data walk now
     wire        m_req_raw;     // M wants the data port now
 
@@ -316,6 +329,7 @@ module rv64imac #(
     wire        ci_req;
     wire        ci_ready;
     wire [63:0] ci_rdata;
+    wire        ci_err;      // the fetch response was a bus error (access fault)
     wire [63:0] cd_addr;
     wire        cd_req;
     wire        cd_we;
@@ -323,6 +337,7 @@ module rv64imac #(
     wire [63:0] cd_wdata;
     wire        cd_ready;
     wire [63:0] cd_rdata;
+    wire        cd_err;      // the data/PTE response was a bus error (access fault)
 
     // -----------------------------------------------------------------
     // F: the fetch and its queue.
@@ -334,7 +349,8 @@ module rv64imac #(
     reg [60:0]  bus_addr;    // the physical doubleword asked for
 
     reg [127:0] q_data;      // up to eight half-words, the oldest lowest
-    reg [7:0]   q_flt;       // ... and whether each is a page fault
+    reg [7:0]   q_flt;       // ... and whether each could not be fetched
+    reg [7:0]   q_af;        // ... and, of those, whether it was an access fault
     reg [3:0]   q_cnt;
     reg [62:0]  q_pc;
 
@@ -356,13 +372,23 @@ module rv64imac #(
     assign ci_req  = bus_busy | (f_want & f_iok);
 
     wire        f_done = ci_req & ci_ready;
-    wire        f_take = f_done & ~bus_stale & ~redirect;
+    // The response was a bus error: an instruction access fault on this
+    // fetch, which travels with the half-words as a page fault does.
+    wire        f_aerr = f_done & ci_err & ~bus_stale & ~redirect;
+    wire        f_take = f_done & ~ci_err & ~bus_stale & ~redirect;
     // A fetch aimed into a doubleword keeps the half-words from there on.
     wire [2:0]  f_n    = 3'd4 - {1'b0, f_pc[1:0]};
     wire [63:0] f_data = ci_rdata >> {f_pc[1:0], 4'b0000};
-    wire        f_push = f_take | wk_ifault;
-    wire [63:0] f_in   = wk_ifault ? 64'd0 : f_data;
-    wire [3:0]  f_fl   = wk_ifault ? (4'b1111 >> f_pc[1:0]) : 4'b0000;
+    // A fetch fault marks the half-words from `f_pc` on: a page fault from a
+    // fetch walk (`wk_ifault`), or an instruction access fault — from a walk
+    // PTE-read bus error (`wk_iafault`) or a direct fetch bus error (`f_aerr`).
+    wire        f_fpf  = wk_ifault;
+    wire        f_faf  = wk_iafault | f_aerr;
+    wire        f_fault = f_fpf | f_faf;
+    wire        f_push = f_take | f_fault;
+    wire [63:0] f_in   = f_fault ? 64'd0 : f_data;
+    wire [3:0]  f_fl   = f_fault ? (4'b1111 >> f_pc[1:0]) : 4'b0000;
+    wire [3:0]  f_afl  = f_faf   ? (4'b1111 >> f_pc[1:0]) : 4'b0000;
 
     wire        d_c;
     wire [1:0]  d_n     = d_go ? (d_c ? 2'd1 : 2'd2) : 2'd0;
@@ -373,8 +399,12 @@ module rv64imac #(
     wire [7:0]  qf_shift = (d_n == 2'd2) ? {2'd0, q_flt[7:2]}
                          : (d_n == 2'd1) ? {1'd0, q_flt[7:1]}
                          :                 q_flt;
+    wire [7:0]  qa_shift = (d_n == 2'd2) ? {2'd0, q_af[7:2]}
+                         : (d_n == 2'd1) ? {1'd0, q_af[7:1]}
+                         :                 q_af;
     wire [127:0] q_merge = q_shift | ({64'd0, f_in} << {q_left[2:0], 4'b0000});
     wire [7:0]  qf_merge = qf_shift | ({4'd0, f_fl} << q_left[2:0]);
+    wire [7:0]  qa_merge = qa_shift | ({4'd0, f_afl} << q_left[2:0]);
 
     // The head's address one and two half-words on, added before it is
     // known whether D takes one, two or none: that decision comes late,
@@ -394,6 +424,7 @@ module rv64imac #(
             bus_addr  <= 61'd0;
             q_data    <= 128'd0;
             q_flt     <= 8'd0;
+            q_af      <= 8'd0;
             q_cnt     <= 4'd0;
             q_pc      <= RESET_VECTOR[63:1];
         end else begin
@@ -409,6 +440,7 @@ module rv64imac #(
             if (redirect) begin
                 q_data <= 128'd0;
                 q_flt  <= 8'd0;
+                q_af   <= 8'd0;
                 q_cnt  <= 4'd0;
                 q_pc   <= redirect_pc;
                 f_pc   <= redirect_pc;
@@ -416,10 +448,11 @@ module rv64imac #(
             end else begin
                 q_data <= f_push ? q_merge : q_shift;
                 q_flt  <= f_push ? qf_merge : qf_shift;
+                q_af   <= f_push ? qa_merge : qa_shift;
                 q_cnt  <= q_left + (f_push ? {1'b0, f_n} : 4'd0);
                 q_pc   <= (d_n == 2'd2) ? q_pc_2 : (d_n == 2'd1) ? q_pc_1 : q_pc;
-                if (f_push)    f_pc   <= {f_pc[62:2] + 61'd1, 2'b00};
-                if (wk_ifault) f_stop <= 1'b1;
+                if (f_push)   f_pc   <= {f_pc[62:2] + 61'd1, 2'b00};
+                if (f_fault)  f_stop <= 1'b1;
             end
         end
     end
@@ -441,6 +474,9 @@ module rv64imac #(
     // The instruction's half-words, or one of them, could not be fetched.
     wire        d_fault    = q_flt[0] | (~d_c & q_flt[1]);
     wire        d_fault_hi = ~q_flt[0];
+    // ... and whether that fetch fault was an access fault (cause 1) rather
+    // than a page fault (cause 12).
+    wire        d_afault   = q_af[0] | (~d_c & q_af[1]);
 
     wire [6:0] d_opc = d_ir[6:0];
     wire [2:0] d_f3  = d_ir[14:12];
@@ -568,8 +604,9 @@ module rv64imac #(
     reg [4:0]  x_rs2;
     reg [4:0]  x_rd;
     reg        x_illegal;
-    reg        x_ipf;       // an instruction page fault ...
+    reg        x_ipf;       // an instruction fetch fault ...
     reg        x_ipf_hi;    // ... on the instruction's second half
+    reg        x_iaf;       // ... and it was an access fault (cause 1), not a page fault
     reg        x_pred;
     reg        x_lui;
     reg        x_auipc;
@@ -607,6 +644,7 @@ module rv64imac #(
             x_illegal <= 1'b0;
             x_ipf     <= 1'b0;
             x_ipf_hi  <= 1'b0;
+            x_iaf     <= 1'b0;
             x_pred    <= 1'b0;
             x_lui     <= 1'b0;
             x_auipc   <= 1'b0;
@@ -638,6 +676,7 @@ module rv64imac #(
                 x_illegal <= ~d_legal & ~d_fault;
                 x_ipf     <= d_fault;
                 x_ipf_hi  <= d_fault_hi;
+                x_iaf     <= d_afault;
                 x_pred    <= d_pred;
                 x_lui     <= d_legal & d_is_lui;
                 x_auipc   <= d_legal & d_is_auipc;
@@ -884,7 +923,7 @@ module rv64imac #(
     endgenerate
 
     wire       x_exc   = x_ipf | x_illegal | x_tgt_bad | x_mem_bad;
-    wire [3:0] x_ecode = x_ipf     ? 4'd12
+    wire [3:0] x_ecode = x_ipf     ? (x_iaf ? 4'd1 : 4'd12)
                        : x_illegal ? 4'd2
                        : x_tgt_bad ? 4'd0
                        : (x_load | x_amo_lr) ? 4'd4
@@ -1009,6 +1048,7 @@ module rv64imac #(
     reg [60:0] resv_addr;
     reg        m_busy;
     reg        m_pf;           // a walk for this instruction found a page fault
+    reg        m_af;           // ... or this access / its walk found an access fault
     reg        amo_ph;
     reg [63:0] amo_q;
 
@@ -1144,7 +1184,7 @@ module rv64imac #(
                | (m_sret & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tsr)))
                | (m_wfi & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tw)))
                | ((m_sfence | m_svfence) & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tvm)));
-    wire m_exc_any = m_valid & ~m_irq & (m_exc | m_ill | m_ecall | m_ebreak | m_pf);
+    wire m_exc_any = m_valid & ~m_irq & (m_exc | m_ill | m_ecall | m_ebreak | m_pf | m_af);
 
     // A store, SC or AMO is a store for translation and faults.
     wire m_is_st = m_store | (m_amo & ~m_lr);
@@ -1158,6 +1198,12 @@ module rv64imac #(
         end else if (m_ill) begin
             exc_code = 4'd2;
             exc_tval = {32'd0, m_ir};
+        end else if (m_af) begin
+            // A load (5) or store/AMO (7) access fault, from the access
+            // itself or from its page-table walk. Mutually exclusive with a
+            // page fault: translation faults before any physical access.
+            exc_code = m_is_st ? 4'd7 : 4'd5;
+            exc_tval = m_result;
         end else if (m_pf) begin
             exc_code = m_is_st ? 4'd15 : 4'd13;
             exc_tval = m_result;
@@ -1215,6 +1261,11 @@ module rv64imac #(
     assign m_req_raw = m_valid & ~m_trap & m_asks & m_xok;
     wire m_req   = m_req_raw & wk_idle;
     wire m_write = m_store | m_sc | (m_rmw & amo_ph);
+    // M's own data transfer responded with a bus error: a load (5) or
+    // store/AMO (7) access fault. Latched into `m_af` and taken next clock;
+    // the transfer does not count as done (`m_done`, below), so the access
+    // retires nothing and M does not advance.
+    wire m_acc_err = m_req & cd_ready & cd_err;
 
     // AMO operands: a word is taken sign extended, which orders signed
     // and unsigned 32-bit values the same as their 64-bit extensions.
@@ -1298,25 +1349,36 @@ module rv64imac #(
     wire        wk_ad_miss   = ~pte_perm[4] | (wk_store & ~pte_perm[5]);
     wire        wk_update    = adue & ~wk_src_i & leaf_perm_ok & wk_ad_miss;
 
-    wire        wk_rstep    = wk_busy & ~wk_wb & cd_ready;        // a PTE read responded
+    // A PTE read (or the A/D write) that responded without a bus error is a
+    // step; one that bus-errored ends the walk in an access fault of the
+    // walk's kind (cause 1 for a fetch, 5/7 for data), not a page fault.
+    wire        wk_rstep    = wk_busy & ~wk_wb & cd_ready & ~cd_err;  // a PTE read succeeded
+    wire        wk_rerr     = wk_busy & ~wk_wb & cd_ready & cd_err;   // ... or bus-errored
     wire        wk_goodleaf = ~pte_bad & pte_leaf & leaf_ok;      // a leaf usable as is
     wire        wk_towb     = wk_rstep & ~pte_bad & pte_leaf & wk_update;  // a leaf to update
     // The read stops at a bad PTE, a leaf, or level 0 reached.
     wire        wk_rend     = wk_rstep & (pte_bad | pte_leaf | (wk_lvl == 2'd0));
     // It faults when the stop is neither a usable leaf nor one to update.
     wire        wk_rfault   = wk_rend & ~wk_goodleaf & ~wk_towb;
-    wire        wk_wstep    = wk_wb & cd_ready;                   // the A/D write responded
-    // A TLB fill happens on a usable leaf read, or an A/D write completing.
+    wire        wk_wstep    = wk_wb & cd_ready & ~cd_err;         // the A/D write succeeded
+    wire        wk_werr     = wk_wb & cd_ready & cd_err;          // ... or bus-errored
+    // A TLB fill happens on a usable leaf read, or an A/D write completing;
+    // never on a bus-errored response (the PTE on the bus is then garbage).
     wire        wk_fill     = (wk_rstep & wk_goodleaf) | wk_wstep;
-    // A walk ends in a fault now: an address that is not canonical (at the
-    // start, with no read), or a read that is neither a usable leaf nor a
+    // A walk ends in a page fault now: an address that is not canonical (at
+    // the start, with no read), or a read that is neither a usable leaf nor a
     // leaf the walker may update — an invalid or reserved PTE, a pointer at
     // level 0, a misaligned superpage, or a leaf whose permissions (or A/D,
     // without Svadu) forbid the access.
-    wire        wk_fault = (wk_start & ~st_canon) | wk_rfault;
+    wire        wk_fault  = (wk_start & ~st_canon) | wk_rfault;
+    // ... or in an access fault, when an implicit PTE read or A/D write
+    // bus-errored.
+    wire        wk_afault = wk_rerr | wk_werr;
     wire        wk_src   = wk_busy ? wk_src_i : wk_start_i;
-    assign wk_ifault = wk_fault & wk_src & ~(wk_busy & wk_stale) & ~redirect;
-    wire        wk_dfault = wk_fault & ~wk_src;
+    assign wk_ifault = wk_fault  & wk_src & ~(wk_busy & wk_stale) & ~redirect;
+    assign wk_iafault = wk_afault & wk_src & ~(wk_busy & wk_stale) & ~redirect;
+    wire        wk_dfault  = wk_fault  & ~wk_src;
+    wire        wk_dafault = wk_afault & ~wk_src;
 
     // The leaf a walk fills, as the 4 KiB page of the address walked. A
     // NAPOT leaf takes its low four PPN bits from the address, not from
@@ -1359,7 +1421,11 @@ module rv64imac #(
                     wk_wb   <= 1'b0;
                 end
             end else if (cd_ready) begin
-                if (wk_rend) begin
+                if (cd_err) begin
+                    // A bus error on the PTE read ends the walk; the access
+                    // fault travels as `wk_dafault` / `wk_iafault`.
+                    wk_busy <= 1'b0;
+                end else if (wk_rend) begin
                     if (wk_towb) begin
                         // Set A (and D for a store) and write the PTE back.
                         wk_wb     <= 1'b1;
@@ -1483,7 +1549,7 @@ module rv64imac #(
     // the pipeline; the flush itself is below.
     wire m_serial  = m_sfence | m_satp_w;
     wire m_done    = m_valid & ~m_trap
-                   & (m_mem ? (m_xok & (~m_sc | sc_chk) & (~m_asks | (m_req & cd_ready & (~m_rmw | amo_ph))))
+                   & (m_mem ? (m_xok & (~m_sc | sc_chk) & (~m_asks | (m_req & cd_ready & ~cd_err & (~m_rmw | amo_ph))))
                       : m_wfi ? wfi_wake
                       : m_serial ? wk_idle
                       :         1'b1);
@@ -1559,6 +1625,7 @@ module rv64imac #(
             dt_perm  <= 6'd0;
             m_busy   <= 1'b0;
             m_pf     <= 1'b0;
+            m_af     <= 1'b0;
             amo_ph   <= 1'b0;
             amo_q    <= 64'd0;
 
@@ -1630,6 +1697,7 @@ module rv64imac #(
                 m_busy  <= 1'b0;
                 sc_chk  <= 1'b0;
                 m_pf    <= 1'b0;
+                m_af    <= 1'b0;
                 amo_ph  <= 1'b0;
                 if (x_go) begin
                     m_pc     <= x_pc;
@@ -1660,7 +1728,10 @@ module rv64imac #(
                 m_busy <= 1'b1;
                 sc_chk <= m_xok;
                 sc_hit <= sc_ok;
-                if (wk_dfault) m_pf <= 1'b1;
+                if (wk_dfault)             m_pf <= 1'b1;
+                // An access fault: this access's own bus error, or its
+                // page-table walk's. Taken as cause 5/7 next clock.
+                if (m_acc_err | wk_dafault) m_af <= 1'b1;
                 // A data walk for this instruction filled the TLB: what it
                 // filled is the translation now. After an A/D writeback the
                 // leaf fields come from the values latched when it began.
@@ -1669,7 +1740,7 @@ module rv64imac #(
                     dt_ppn  <= wk_wb ? wk_fdppn : wk_leaf_ppn;
                     dt_perm <= wk_wb ? wk_fperm : pte_perm;
                 end
-                if (m_req & cd_ready & m_rmw & ~amo_ph) begin
+                if (m_req & cd_ready & ~cd_err & m_rmw & ~amo_ph) begin
                     amo_ph <= 1'b1;
                     amo_q  <= ld_data;
                 end
@@ -1901,10 +1972,11 @@ module rv64imac #(
                     if (m_req & cd_ready & m_rmw & ~amo_ph) amo_raw <= cd_rdata;
                     if (w_valid) order <= order + 64'd1;
                     if (m_done | m_exc_any) begin
-                        // An instruction page fault has no instruction to show,
-                        // even when its first half was fetched: 0, as the
-                        // model's trace has it (its choice N12).
-                        r_insn  <= (m_exc & (m_ecode == 4'd12)) ? 32'd0
+                        // An instruction fetch fault — page (12) or access
+                        // (1) — has no instruction to show, even when its
+                        // first half was fetched: 0, as the model's trace has
+                        // it (its choice N12).
+                        r_insn  <= (m_exc & ((m_ecode == 4'd12) | (m_ecode == 4'd1))) ? 32'd0
                                  : m_c ? {16'd0, m_raw} : m_ir;
                         r_intr  <= intr_next;
                         r_mode  <= priv;
@@ -2040,11 +2112,15 @@ module rv64imac #(
                 .mem_ready  (imem_ready),
                 .mem_rdata  (imem_rdata)
             );
+            // The I-cache has no bus-error path; a cached build does not
+            // report instruction access faults.
+            assign ci_err = 1'b0;
         end else begin : g_no_icache
             assign imem_addr = ci_addr;
             assign imem_req  = ci_req;
             assign ci_ready  = imem_ready;
             assign ci_rdata  = imem_rdata;
+            assign ci_err    = imem_err;
         end
 
         if (DCACHE != 0) begin : g_dcache
@@ -2077,6 +2153,9 @@ module rv64imac #(
                 .mem_ready  (dmem_ready),
                 .mem_rdata  (dmem_rdata)
             );
+            // The D-cache has no bus-error path; a cached build does not
+            // report load/store or PTE-read access faults.
+            assign cd_err = 1'b0;
         end else begin : g_no_dcache
             assign dmem_addr  = cd_addr;
             assign dmem_req   = cd_req;
@@ -2085,6 +2164,7 @@ module rv64imac #(
             assign dmem_wdata = cd_wdata;
             assign cd_ready   = dmem_ready;
             assign cd_rdata   = dmem_rdata;
+            assign cd_err     = dmem_err;
         end
     endgenerate
 endmodule

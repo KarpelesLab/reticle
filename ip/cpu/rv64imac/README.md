@@ -87,8 +87,10 @@ both ports alike:
   is an argument from the handshake and was **not measured** here.
 - A translated address is a Sv39 physical address and has bits 63:56
   zero. An untranslated one (M mode, or Bare) is the effective address,
-  all 64 bits of it: nothing truncates it, and there are no access faults
-  to give for one that names nothing.
+  all 64 bits of it: nothing truncates it. An address that names nothing
+  gets whatever the platform answers with; a platform that cannot serve a
+  transfer asserts the bus-error input with it, and the core raises the
+  access fault (below).
 - As on `rv32imac`, both ports are used in the same clock, and a fetch
   may be for nothing and must have no side effects. Now so may a
   page-table read made for a fetch: a walk started down a path that a
@@ -193,12 +195,25 @@ Exceptions, with the cause and what `xtval` receives:
 | Cause | | `xtval` |
 |---|---|---|
 | 0 | instruction address misaligned — only without `EXT_C` | the target |
+| 1 | instruction access fault | the virtual address of the half-word whose fetch bus-errored; like a page fault, it travels with the half-word and is taken only if the instruction is reached |
 | 2 | illegal instruction | the instruction's bits (sixteen of them for a compressed one) |
 | 3 | breakpoint | the instruction's address |
 | 4, 6 | load, store/AMO address misaligned | the address |
+| 5, 7 | load, store/AMO access fault | the virtual address, as for a page fault; taken in M |
 | 8, 9, 11 | ECALL from U, S, M | 0 |
 | 12 | instruction page fault | the virtual address of the half-word that could not be fetched: for an instruction straddling two pages that faults on its second half, `xepc` is the instruction and `xtval` the second half's address |
 | 13, 15 | load, store/AMO page fault | the virtual address. SC and the AMOs are stores; LR is a load |
+
+**Access faults** (causes 1, 5, 7) come from a bus error the platform
+asserts with a transfer on the new `imem_err` / `dmem_err` inputs; tie them
+low and the core is exactly as before. A bus error on the page-table
+walker's own PTE read (or its Svadu A/D writeback) is an access fault of
+the original access's kind, **not a page fault** — translation reaching a
+physical access that then fails, which the priority table orders after the
+page fault that would deny translation itself. The faulting virtual address
+is in `xtval`, as for a page fault. A fetch access fault is not reported
+through the optional I-cache, nor a data one through the D-cache (the caches
+have no bus-error path); a cached build ties the inputs off.
 
 A trap from S or U whose cause has its `medeleg` (or, for an interrupt,
 `mideleg`) bit set is taken in S, which writes `sepc`, `scause`,
@@ -440,6 +455,7 @@ check that failed, or 0. `tests/ip_rv64imac_sv39.rs`.
 | `sv39.S` | 64 + 3 | a page table built in memory: a 4 KiB page through three levels; a 1 GiB identity page the S code runs from; a 2 MiB page with data and code through it; a misaligned 2 MiB and 1 GiB page; an invalid PTE, a read-only page, A clear, D clear for a store, an AMO and (not) for LR; W without R, a level-0 pointer, a reserved bit; SFENCE.VMA after software sets D and after a page is moved; SUM for loads and stores, and S never executing a U page under SUM; MXR; a fetch from a page without X; an instruction straddling into an unmapped page (`xepc` the instruction, `xtval` the second half); non-canonical load, store and fetch; page faults delegated to S; U running code through a U mapping and faulting on its return to an S page; MPRV with MPP = S and with MPP = U; back to Bare; SINVAL.VMA flushing a stale entry and the two ordering fences as no-ops (65, 66); a 64 KiB Svnapot leaf mapping sixteen pages, the TLB entry covering the block, and a wrong NAPOT encoding faulting (67–69); Svpbmt PBMT faulting without PBMTE, NC accepted as PMA once PBMTE is set, and a reserved PBMT (11) faulting (70–73) |
 | `asid.S` | 6 + 3 | **full (four-entry) build** (`asid_program_passes`): `satp.ASID` keeping all sixteen bits; an ASID-specific SFENCE.VMA not dropping another ASID's entry (3) and dropping the named one (4); a satp write that changes only the ASID keeping the TLB (5); and `SFENCE.VMA x0, x0` flushing all (6). It relies on stale entries surviving, so it is the full build only |
 | `svadu.S` | 11 + 3 | **built with `SVADU=1`** (`svadu_program_passes`): `menvcfg.ADUE` writable; a load setting A only, a store setting A and D, a store to an A=1 leaf setting D, LR setting A only (a load), an AMO setting A and D; a fetch from an A=0 executable page still faulting (the walk is speculative, so A is not written); and, with ADUE cleared, an A=0 leaf faulting again (Svade) |
+| `accessfault.S` | 12 + 3 | **uncached builds** (`accessfault_program_passes`): the bench's FAULT register armed on a physical doubleword; a load (5), store (7), AMO (7), LR (5) and SC (7) bus-erroring with the address in `mtval`; a fetch bus-erroring (1, `mepc` and `mtval` the address); the same doubleword reading normally once disarmed; a walker PTE read bus-erroring as a load (5) and a store (7) access fault under MPRV MPP = S; a fetch walk's PTE read bus-erroring in S (1); a page fault winning over an armed physical page (a store to a read-only page is cause 15, not the armed 7). Runs uncached only, because the caches have no bus-error path |
 
 The "+ 3" is the same three narrow loads at the start of each (checks
 90 to 92: a word, a half-word and a byte at known offsets), which give
@@ -505,6 +521,14 @@ each — after requiring the unmodified core to pass the same procedure:
 | an ASID-specific flush flushes nothing of the named ASID | `asid.S` check 4 |
 | a satp ASID-only change triggers a full flush | `asid.S` check 5 |
 
+`accessfault_planted_faults_are_caught` does the same for its own six
+faults against `accessfault.S` (`SVADU=0`, uncached): a data access fault
+never raised (hang at check 1), a fetch bus error ignored (hang at check
+6), a load access fault reported as a store (check 1), an instruction
+access fault using the page-fault cause (check 6), a bus-errored PTE read
+that is not an access fault (hang at check 8), and a bus-errored data
+access that still completes (check 1).
+
 One of them was **not** caught by the first version of `irq.S`, and
 that is the useful result: with the priority reversed, S's handler is
 entered first and M's interrupt is then taken on its first instruction,
@@ -533,8 +557,10 @@ it); `tools/rv64imac_model.md` is its account. Its generator
 (`tools/rv64imac_gen.py`) writes random programs with
 directed pieces — excursions into S and U with and without Sv39, page
 faults from every mode, delegation, interrupts through a device, MPRV,
-LR/SC and the AMOs, page-table edits in S — and the model writes the
-trace of each: one record per retirement with every field RVFI has.
+LR/SC and the AMOs, page-table edits in S, and bus errors (access faults)
+on fetches, loads, stores and AMOs through a platform FAULT register (the
+`af` kind, `full_af_1` / `full_af_2`) — and the model writes the trace of
+each: one record per retirement with every field RVFI has.
 `tests/ip_rv64imac.rs` runs the committed programs
 (`testdata/ip/rv64imac_model/`) on the core and compares the RVFI
 stream with the model's trace **record for record**: pc, instruction
@@ -600,7 +626,7 @@ from one valid translation to another without a fence is not in the
 corpus at all: this core would keep the stale one, the model has none to
 keep, and both are right.
 
-**Is it alive?** `planted_faults_are_caught` plants thirty-two one-line
+**Is it alive?** `planted_faults_are_caught` plants thirty-four one-line
 faults (twenty until 2026-12-10), one at a time, after requiring the unmodified core to pass the
 same procedure, and each makes some corpus program differ from the
 model:
@@ -642,6 +668,8 @@ model:
 | Svadu never updates A/D (`SVADU=1`) | `full_vm_svadu` |
 | Svadu updates A/D on a speculative fetch walk (`SVADU=1`) | `full_vm_svadu` |
 | Svadu does not set D on a store (`SVADU=1`) | `full_vm_svadu` |
+| a data access fault is never raised | `full_af_1` |
+| an instruction access fault uses the page-fault cause | `full_af_1` |
 
 Four of them were **not** caught by the corpus as the model's author
 left it (regenerated for Svade): M-level before S-level, MPRV across
@@ -891,10 +919,12 @@ No ECP5 or iCE40 build was made.
   2.7.4 has no `rv64i_m/A`, and the later releases ship no signatures.
 - **PMP**: zero regions; `pmpcfg*` and `pmpaddr*` do not exist, which an
   SBI probing them must tolerate (OpenSBI probes with a trap handler).
-- **No access faults** (there is no bus error input), **no Sstc**, no
-  Sv48, no hypervisor. Svinval, Svnapot, Svpbmt, Svadu (as the `SVADU`
-  parameter, default off) and ASIDs (ASIDLEN 16) are implemented (above);
-  hardware A/D update is Svadu's, for committed data accesses only.
+- **No Sstc**, no Sv48, no hypervisor. Access faults (causes 1, 5, 7) are
+  raised from the `imem_err` / `dmem_err` bus-error inputs, including on a
+  walker PTE read; they are not reported through the optional caches.
+  Svinval, Svnapot, Svpbmt, Svadu (as the `SVADU` parameter, default off)
+  and ASIDs (ASIDLEN 16) are implemented (above); hardware A/D update is
+  Svadu's, for committed data accesses only.
 - **No F or D.**
 - **No debug module, no triggers.**
 - **Optional write-through I- and D-caches** (`ICACHE` / `DCACHE`, default

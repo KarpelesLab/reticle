@@ -8,10 +8,10 @@
 // core's own register-to-register paths plus the one level of registers
 // a real neighbour would also present.
 //
-// What the harness itself adds to the figures: 198 flip-flops of input
-// shift register (both read buses, both readies, four interrupt lines
-// and `mtime`), 270 of output register and one for `dout`, and the XOR
-// tree.
+// What the harness itself adds to the figures: 200 flip-flops of input
+// shift register (both read buses, both readies, both bus-error lines,
+// four interrupt lines and `mtime`), 270 of output register and one for
+// `dout`, and the XOR tree.
 //
 // The parameters are the core's, passed through, for `--param`.
 module rv64imac_harness #(
@@ -33,7 +33,7 @@ module rv64imac_harness #(
     input  wire din,
     output reg  dout
 );
-    reg [197:0] in_q;
+    reg [199:0] in_q;
 
     wire [63:0] imem_addr;
     wire        imem_req;
@@ -67,6 +67,7 @@ module rv64imac_harness #(
         .imem_req       (imem_req),
         .imem_ready     (in_q[0]),
         .imem_rdata     (in_q[64:1]),
+        .imem_err       (in_q[198]),
         .dmem_addr      (dmem_addr),
         .dmem_req       (dmem_req),
         .dmem_we        (dmem_we),
@@ -74,6 +75,7 @@ module rv64imac_harness #(
         .dmem_wdata     (dmem_wdata),
         .dmem_ready     (in_q[65]),
         .dmem_rdata     (in_q[129:66]),
+        .dmem_err       (in_q[199]),
         .irq_timer      (in_q[130]),
         .irq_software   (in_q[131]),
         .irq_external   (in_q[132]),
@@ -89,11 +91,11 @@ module rv64imac_harness #(
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            in_q  <= 198'd0;
+            in_q  <= 200'd0;
             out_q <= 270'd0;
             dout  <= 1'b0;
         end else begin
-            in_q  <= {in_q[196:0], din};
+            in_q  <= {in_q[198:0], din};
             out_q <= {sleep, dbg_trap, dbg_retire, dbg_pc, dmem_wdata, dmem_be, dmem_we,
                       dmem_req, dmem_addr, imem_req, imem_addr};
             dout  <= ^out_q;

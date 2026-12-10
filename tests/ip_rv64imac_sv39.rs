@@ -675,6 +675,178 @@ fn asid_planted_faults_are_caught() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Access faults: a bus error on a fetch, a load/store/AMO, LR/SC and the
+// walker's PTE reads. The program arms the bench's FAULT register and expects
+// causes 1/5/7; it runs on the uncached builds only, because the optional
+// caches have no bus-error path (a cached build ties the error inputs off).
+// ---------------------------------------------------------------------------
+
+fn accessfault_image(tools: &Tools) -> Vec<u8> {
+    let dir = bench::root().join("tests/rv64imac_bench/sv39");
+    let scratch = bench::scratch("accessfault");
+    let image = bench::build(
+        tools,
+        "rv64imac",
+        &dir.join("accessfault.S"),
+        &[],
+        std::slice::from_ref(&dir),
+        &dir.join("link.ld"),
+        &scratch.join("accessfault.elf"),
+    )
+    .unwrap_or_else(|e| panic!("accessfault.S: {e}"));
+    let _ = fs::remove_dir_all(&scratch);
+    image.bytes
+}
+
+/// The uncached builds accessfault.S runs on.
+fn accessfault_builds() -> Vec<(&'static str, Vec<(&'static str, String)>)> {
+    vec![
+        ("full", vec![]),
+        (
+            "one-entry TLBs, no prediction, iterative multiplier",
+            vec![
+                ("TLB_BITS", "0".to_owned()),
+                ("BRANCH_PRED", "0".to_owned()),
+                ("MUL_FAST", "0".to_owned()),
+            ],
+        ),
+    ]
+}
+
+#[test]
+fn accessfault_program_passes() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let image = accessfault_image(&tools);
+    for (what, params) in accessfault_builds() {
+        let design = bench::design(&sources, &params);
+        for stalls in [0, 3] {
+            match run(&design, &image, stalls) {
+                Ok(0) => {
+                    println!(
+                        "accessfault.S on {what}, up to {stalls} wait states: every check holds"
+                    )
+                }
+                Ok(n) => {
+                    panic!("accessfault.S on {what}, up to {stalls} wait states: check {n} fails")
+                }
+                Err(why) => panic!("accessfault.S on {what}, up to {stalls} wait states: {why}"),
+            }
+        }
+    }
+    println!("toolchain: {}", tools.version);
+}
+
+const ACCESSFAULT_FAULTS: &[Fault] = &[
+    Fault {
+        name: "a data access fault is never raised",
+        file: "rv64imac.v",
+        find: "if (m_acc_err | wk_dafault) m_af <= 1'b1;",
+        replace: "if (1'b0) m_af <= 1'b1;",
+    },
+    Fault {
+        name: "a fetch bus error is ignored (treated as good data)",
+        file: "rv64imac.v",
+        find: "wire        f_aerr = f_done & ci_err & ~bus_stale & ~redirect;",
+        replace: "wire        f_aerr = 1'b0;",
+    },
+    Fault {
+        name: "a load access fault is reported as a store (wrong cause)",
+        file: "rv64imac.v",
+        find: "exc_code = m_is_st ? 4'd7 : 4'd5;",
+        replace: "exc_code = 4'd7;",
+    },
+    Fault {
+        name: "an instruction access fault uses the page-fault cause",
+        file: "rv64imac.v",
+        find: "x_ipf     ? (x_iaf ? 4'd1 : 4'd12)",
+        replace: "x_ipf     ? 4'd12",
+    },
+    Fault {
+        name: "a bus-errored PTE read is not an access fault",
+        file: "rv64imac.v",
+        find: "wire        wk_rerr     = wk_busy & ~wk_wb & cd_ready & cd_err;",
+        replace: "wire        wk_rerr     = 1'b0;",
+    },
+    Fault {
+        name: "a bus-errored data access still completes",
+        file: "rv64imac.v",
+        find: "(m_req & cd_ready & ~cd_err & (~m_rmw | amo_ph))",
+        replace: "(m_req & cd_ready & (~m_rmw | amo_ph))",
+    },
+];
+
+fn accessfault_caught_by(sources: &[(String, String)], image: &[u8]) -> Option<String> {
+    let design = bench::design(sources, &[]);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&design, image, 2)));
+    match outcome {
+        Ok(Ok(0)) => None,
+        Ok(Ok(n)) => Some(format!("accessfault.S check {n}")),
+        Ok(Err(why)) => Some(format!("accessfault.S: {why}")),
+        Err(payload) => {
+            let why = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("a panic");
+            Some(format!(
+                "accessfault.S: the bench stops it: {}",
+                why.lines().next().unwrap_or(why)
+            ))
+        }
+    }
+}
+
+#[test]
+fn accessfault_planted_faults_are_caught() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let image = accessfault_image(&tools);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut items: Vec<Option<&Fault>> = vec![None];
+    items.extend(ACCESSFAULT_FAULTS.iter().map(Some));
+    let results = jobs::map(&items, |fault| {
+        let mut planted = sources.clone();
+        if let Some(fault) = fault {
+            let source = planted
+                .iter_mut()
+                .find(|(name, _)| name.ends_with(&format!("/{}", fault.file)))
+                .expect("the file");
+            let count = source.1.matches(fault.find).count();
+            if count != 1 {
+                return Err(format!(
+                    "{}: the text to replace occurs {count} times",
+                    fault.name
+                ));
+            }
+            source.1 = source.1.replace(fault.find, fault.replace);
+        }
+        Ok(accessfault_caught_by(&planted, &image))
+    });
+    std::panic::set_hook(hook);
+    let mut missed = Vec::new();
+    for (fault, result) in items.iter().zip(results) {
+        match (fault, result) {
+            (None, Ok(None)) => println!("control: the unmodified core passes"),
+            (None, Ok(Some(by))) => missed.push(format!("the unmodified core fails: {by}")),
+            (Some(f), Ok(Some(by))) => println!("{}: caught by {by}", f.name),
+            (Some(f), Ok(None)) => missed.push(format!("{}: no program noticed", f.name)),
+            (_, Err(why)) => missed.push(why),
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "accessfault faults not caught:\n{}",
+        missed.join("\n")
+    );
+}
+
 #[test]
 fn planted_faults_are_caught() {
     let Some(sources) = bench::sources() else {

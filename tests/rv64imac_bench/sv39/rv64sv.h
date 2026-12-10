@@ -22,9 +22,12 @@
 // stays in the handler's mode and jumps to s8 there. After an interrupt
 // it clears the source and returns to the interrupted instruction.
 
-#define HALT     0xF0000000
-#define DEV_IRQ  0xF0000010
-#define DEV_ARM  0xF0000018
+#define HALT      0xF0000000
+#define DEV_IRQ   0xF0000010
+#define DEV_ARM   0xF0000018
+// A store of a physical doubleword address here arms a bus error on every
+// access to that doubleword; a store of 0 disarms it (accessfault.S).
+#define DEV_FAULT 0xF0000028
 
 #define PTE_V 0x01
 #define PTE_R 0x02
