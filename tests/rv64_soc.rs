@@ -2620,7 +2620,7 @@ fn demo(
     let decp = 3 | GPU_SLOTS[0] << 8 | GPU_SLOTS[1] << 16;
     let layout = 2 | 2 << 8 | u64::from(SIM_LAYOUT.frame_rows()) << 16;
     has(&format!(
-        "gpu: id {GPU_ID:#x} version 0x3 size 64x48 params {params:#x} dec {decp:#x} layout \
+        "gpu: id {GPU_ID:#x} version 0x4 size 64x48 params {params:#x} dec {decp:#x} layout \
          {layout:#x}"
     ))?;
     has(&format!(
