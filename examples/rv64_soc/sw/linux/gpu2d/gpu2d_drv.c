@@ -615,39 +615,40 @@ static const struct drm_driver gpu2d_driver = {
  * Probe
  */
 
-/* Each built decoder's slots, one after another in the frames region, as
- * sw/gpu_demo.c places them. */
-static int gpu2d_place_slots(struct gpu2d *g, struct device *dev)
+/*
+ * Each built decoder's slots at the start of its own region, named
+ * "jpeg", "mpeg2" or "h264" in memory-region-names, as sw/gpu_demo.c and
+ * sw/album.c place them. A decoder without a region large enough for its
+ * slots is left unset, with a warning: the display does not need it.
+ */
+static void gpu2d_place_slots(struct gpu2d *g, struct device *dev)
 {
 	static const u32 fb_reg[3] = {
 		GPU2D_REG_FB_JPEG, GPU2D_REG_FB_MPEG2, GPU2D_REG_FB_H264,
 	};
+	static const char *const name[3] = { "jpeg", "mpeg2", "h264" };
 	u32 decp = rd(g, GPU2D_REG_DEC_PARAMS);
 	u64 slot = (u64)((rd(g, GPU2D_REG_DEC_LAYOUT) >> 16) & 0x1FFF) * 4096;
 	struct resource res;
-	u64 at;
-	int d, ret;
+	u64 need;
+	int d;
 
-	if (!(decp & 7))
-		return 0;
-	ret = of_reserved_mem_region_to_resource_byname(dev->of_node, "frames", &res);
-	if (ret) {
-		dev_warn(dev, "no \"frames\" memory-region: the decoders are not set up\n");
-		return 0;
-	}
-	at = res.start;
 	for (d = 0; d < 3; d++) {
 		if (!(decp & BIT(d)))
 			continue;
-		wr(g, fb_reg[d], (u32)at);
-		at += (u64)((decp >> (8 + 8 * d)) & 0x1F) * slot;
+		need = (u64)((decp >> (8 + 8 * d)) & 0x1F) * slot;
+		if (of_reserved_mem_region_to_resource_byname(dev->of_node, name[d], &res)) {
+			dev_warn(dev, "no \"%s\" memory-region: that decoder is not set up\n",
+				 name[d]);
+			continue;
+		}
+		if (resource_size(&res) < need) {
+			dev_warn(dev, "\"%s\" holds %llu bytes, its slots need %llu: not set up\n",
+				 name[d], (u64)resource_size(&res), need);
+			continue;
+		}
+		wr(g, fb_reg[d], (u32)res.start);
 	}
-	if (at > res.end + 1) {
-		dev_err(dev, "the decoders' slots need %llu bytes; \"frames\" has %llu\n",
-			at - res.start, (u64)resource_size(&res));
-		return -ENOMEM;
-	}
-	return 0;
 }
 
 static void gpu2d_quiet(void *arg)
@@ -733,9 +734,7 @@ static int gpu2d_probe(struct platform_device *pdev)
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
-	ret = gpu2d_place_slots(g, dev);
-	if (ret)
-		return ret;
+	gpu2d_place_slots(g, dev);
 
 	g->ring = dmam_alloc_coherent(dev, GPU2D_RING_BYTES, &g->ring_dma, GFP_KERNEL);
 	if (!g->ring)
