@@ -77,10 +77,15 @@
 //   unchanged — the byte lanes included, so a device whose reads have side
 //   effects still decodes them — and nothing is looked up or allocated.
 //   Integration drives it from the core's PMA/address decode so that MMIO is
-//   never cached. `c_inval`, sampled while the cache is idle, clears every
-//   valid bit in one cycle: that is what the core must drive for FENCE.I (on
-//   the I-cache) and for SFENCE.VMA and a write to `satp` (on the D-cache).
-//   A fence drains the pipeline, so the cache is idle when it is asserted.
+//   never cached. `c_inval` clears every valid bit: that is what the core
+//   must drive for FENCE.I (on the I-cache) and for SFENCE.VMA and a write to
+//   `satp` (on the D-cache). It is applied while the cache is idle; a pulse
+//   raised while the cache is mid-access is latched (`inval_pend`) and
+//   applied the moment the cache next returns to idle, and no request is
+//   accepted until it has been — so a one-cycle pulse is enough even when a
+//   speculative fill is in flight (the I-cache fetches ahead, so FENCE.I can
+//   land on it mid-fill), and the freshly filled line is dropped too. A fence
+//   drains the pipeline, so the cache is usually idle already.
 //
 // Integration contract (the later round)
 //   Rename the core's memory ports and splice a cache into each:
@@ -147,6 +152,10 @@ module rv64imac_cache #(
     reg  [WOFF-1:0] fill_cnt;
     reg  [WB-1:0]   r_way;
     reg  [WB-1:0]   victim;
+    // A `c_inval` raised while the cache is busy is remembered here and
+    // applied the moment the cache is next idle. No request is taken while it
+    // is pending, so a line filled after the pulse is still dropped.
+    reg             inval_pend;
 
     // The request's fields, held stable by the requester for the access.
     wire [IDX-1:0]  index      = r_addr[3+WOFF +: IDX];
@@ -211,6 +220,11 @@ module rv64imac_cache #(
     // The line is a power of two long, so its last word is all ones.
     wire fill_last = (fill_cnt == {WOFF{1'b1}});
 
+    // An invalidation is pending (now, or latched from a pulse during an
+    // access) and the cache is idle, so it is applied this cycle and no
+    // request is taken.
+    wire do_inval = (state == S_IDLE) & (c_inval | inval_pend);
+
     // Per-way storage. Tag and data are inferred RAMs; valid bits are the
     // only per-line flip-flops.
     genvar gw;
@@ -243,7 +257,7 @@ module rv64imac_cache #(
             always @(posedge clk or negedge rst_n) begin
                 if (!rst_n) begin
                     vld <= {SETS{1'b0}};
-                end else if ((state == S_IDLE) & c_inval) begin
+                end else if (do_inval) begin
                     vld <= {SETS{1'b0}};
                 end else if (wr_fill & fill_last) begin
                     vld[index] <= 1'b1;
@@ -268,11 +282,18 @@ module rv64imac_cache #(
             fill_cnt <= {WOFF{1'b0}};
             r_way    <= {WB{1'b0}};
             victim   <= {WB{1'b0}};
+            inval_pend <= 1'b0;
         end else begin
+            // Latch an invalidation request until the cache is idle and it is
+            // applied (`do_inval`, in the per-way blocks).
+            if (c_inval)                  inval_pend <= 1'b1;
+            else if (state == S_IDLE)     inval_pend <= 1'b0;
+
             case (state)
                 S_IDLE: begin
-                    if (c_inval) begin
-                        // Valids cleared in the per-way blocks; take no request.
+                    if (c_inval | inval_pend) begin
+                        // Valids cleared by `do_inval`; take no request while
+                        // one is pending, so no line is filled before it lands.
                     end else if (c_req) begin
                         r_addr  <= c_addr;
                         r_we    <= c_we;
