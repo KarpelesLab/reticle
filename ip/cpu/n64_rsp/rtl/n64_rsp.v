@@ -737,14 +737,22 @@ module n64_rsp #(
                          : (mk == 5'd8) ? st_half
                          : (mk == 5'd9) ? st_four
                          :                qb;
-    // One rotator serves both ways. For a store, memory lane k takes byte
-    // k - w_r of that; for a load, in the cycle the window arrives, byte
-    // i is the byte that stands against register byte i; and a word for
-    // the processor or a DMA passes through it unturned.
+    // One rotator serves both of the core's ways. For a store, memory lane
+    // k takes byte k - w_r of that; for a load, in the cycle the window
+    // arrives, byte i is the byte that stands against register byte i. A
+    // word for the processor or a DMA used to pass through it unturned, so
+    // the processor's `reg_wdata` reached `rot_out` and, through `ld_rot`
+    // and `ld_merge`, the vector registers' write data — a path the timer
+    // saw (the console's worst, 15.99 ns on xc7a100t grade 2) though no
+    // instruction sends that word to a vector register: `vw_data` takes
+    // `ld_merge` only in `in_memw`, where the rotator's input is `dl_q`,
+    // not the processor's word. The word is kept off the rotator's vector
+    // side now and selected straight into `dl_wd` below; `rot_out` is
+    // unused when `~dm_rsp`, so its input there does not matter.
     wire [127:0] wd_wide;
     wire         dm_rsp  = in_mem | in_memw;
-    wire [127:0] rot_in  = in_memw ? dl_q : dm_rsp ? st_in : wd_wide;
-    wire [3:0]   rot_n   = in_memw ? w_r  : dm_rsp ? (4'd0 - w_r) : 4'd0;
+    wire [127:0] rot_in  = in_memw ? dl_q : st_in;
+    wire [3:0]   rot_n   = in_memw ? w_r  : (4'd0 - w_r);
     wire [127:0] rot_out = rot16(rot_in, rot_n);
 
     // Which lanes a store writes: by how far each is past the address.
@@ -1238,7 +1246,13 @@ module n64_rsp #(
               : xb_free ? xbus_addr[11:4] : wd_addr[9:2];
             assign dl_we[g] = dm_rsp ? (m_wr & st_en[g])
                                      : (wd_we & (wd_addr[1:0] == k[3:2]));
-            assign dl_wd[127 - 8 * g -: 8] = rot_out[127 - 8 * g -: 8];
+            // The core's store turns its data through the rotator; the
+            // processor's or a DMA's word went through it unturned and is
+            // taken straight from `wd_wide` here, which is what `rot_out`
+            // was in that case (`rot_n` was zero), so this is bit-for-bit
+            // the old write data with `reg_wdata` off the rotator.
+            assign dl_wd[127 - 8 * g -: 8] =
+                dm_rsp ? rot_out[127 - 8 * g -: 8] : wd_wide[127 - 8 * g -: 8];
         end
     endgenerate
 
