@@ -11,7 +11,7 @@ these pieces exist once.
 | `idct8` | the 8x8 inverse DCT, coefficients in by address, rows of eight nine-bit samples out; 128 cycles a block, four multipliers |
 | `coef_iq` | inverse quantisation: a level at a scan position in, the coefficient at its natural address out, saturated to twelve bits; four weighting matrices written in zig-zag order; the parity H.262's mismatch control needs |
 | `scan8` | the zig-zag and alternate scans (T.81 Figure A.6, H.262 Figures 7-2 and 7-3) |
-| `bitwin` | a 64-bit window onto a bitstream: bytes in, the next 32 bits out, up to 32 consumed a cycle |
+| `bitwin` | a 64-bit window onto a bitstream, held aligned so that its next 32 bits are a register: bytes in, up to 32 bits consumed a cycle |
 | `row_add` | prediction plus residual, limited to [0, 255], eight lanes |
 | `blk_wr` | a row of eight samples written as one four-word burst at the place `frame_addr` gives it |
 | `idct_red` | the reduced transforms of a decode at 1/2, 1/4 or 1/8 of the size: a block's coefficients in, its 4x4, 2x2 or single sample out, each the box average of the block's IDCT over the samples it stands for; 49, 41 and 1 cycles a block, four multipliers (`jpeg_dec` only) |
@@ -201,11 +201,29 @@ own natural address.
 
 ## The bitstream window and the writer
 
-`bitwin` keeps the oldest unconsumed bit at `count - 1` of a 64-bit
-register into which bytes enter at the bottom; `peek` is one shift of
-it, consuming only lowers `count`, and `count mod 8` is what remains of
-the current byte. The codecs put their own start-code and byte-stuffing
+`bitwin` keeps the window aligned: the oldest unconsumed bit is bit 63
+of a 64-bit register, `count` bits are valid below it and the rest are
+zero, so `peek` is the register's top 32 bits. A byte goes in just
+below the `count` bits there are; consuming `skip` shifts the register
+left by `skip`, in three four-way steps, and subtracts it from `count`.
+`count mod 8` is what remains of the current byte. With `SAT` = 1 (the
+default, `mpeg2_dec`'s build) a `skip` past `count` empties the window,
+a byte taken in that cycle becoming its first; with `SAT` = 0
+(`jpeg_dec`'s) the consumer never asks for that and the comparison is
+not built. The codecs put their own start-code and byte-stuffing
 handling in front of it.
+
+**Why aligned (10 December 2026).** A decoder's next `skip` is a
+function of `peek`, so the path from the window through the decoder's
+tables back into the window bounds every bit parser's clock. As first
+written the register held the bytes as they came, the oldest unconsumed
+bit at `count - 1`, and `peek` was a shift of it by `count`: that path
+began with a 64-bit shift by a seven-bit amount and ended in `count`'s
+subtraction. Routed on the XC7A100T, `mpeg2_dec` alone, it was the
+decoder's latest path at 14.0 ns of 10, about 3 ns of them that shift
+(`mpeg2_dec`'s README, *Timing*). The same bits come out of either
+form, cycle for cycle; both decoders decode their corpora exactly as
+before, in the same cycles.
 
 `blk_wr` takes a row of eight samples of one plane at (x, y), x a
 multiple of 8, so its four words are consecutive inside one tile line,
@@ -231,7 +249,7 @@ divides 32 never crosses a tile line. `blk_wr` is left as it was, so
 | the RTL itself passes the random-block test | `idct8_runs_the_whole_random_block_test` (ignored: a minute of simulation) | **checked**, run on 10 December 2026: the figures below, measured on the RTL's own outputs, identical to the model's |
 | 128 cycles a block | `idct8_takes_128_cycles_a_block` | **checked**, counted |
 | `coef_iq` is H.262 7.4 and T.81's dequantisation | `coef_iq_is_the_reconstruction_formula`: 20 000 levels against a transcription of 7.4.5, both scans against Figures 7-2 and 7-3 as printed, matrices written in zig-zag order, -2048 and 2047 and small levels, the parity | **checked** against the reading; a misreading the transcription shares would not show (the decoders' comparisons with ffmpeg are the independent check) |
-| `bitwin` returns the bits it was given | `bitwin_gives_back_the_bits_it_was_given` | **checked** |
+| `bitwin` returns the bits it was given, saturating when asked for more than it holds, and `clr` empties it | `bitwin_gives_back_the_bits_it_was_given`: 5 767 windows, random bytes and consumption from 0 to 32 bits, one ask in eight unclamped (531 past the window), `clr` one cycle in a hundred | **checked**; a window that does not saturate fails it (`fault_bitwin_does_not_saturate`) |
 | `blk_wr` writes each row where `frame_addr` says | `blk_wr_puts_each_row_where_frame_addr_says` | **checked** against the layout written again in Rust from `sdram_burst`'s README |
 | the model of `idct_red` is the reduced transform defined above: the real-number IDCT averaged over each square | `idct_red_model_is_within_1_of_the_real_reduced_transform`: the random-block test's 60 000 blocks at each of 1/2, 1/4, 1/8, and every DC alone; the constants against the table and the symmetry | **checked**: within 1 everywhere (1.6 %, 1.0 % and 6.2 % of samples differ by 1; at 1/8 only halves, rounded up here and away from zero in the reference); a DC alone gives a flat block |
 | `idct_red` is its model, bit for bit | `idct_red_is_its_model`: 2 418 blocks, sizes interleaved at random, every non-zero coefficient written in random order, extremes, input and output stalled three cycles in ten; `o_last` and the unused lanes checked | **checked** |
@@ -295,9 +313,9 @@ coefficients two at a time, costs 32 LUT6 and two multipliers more than
 that. `row_wr` maps to 132 LUT6 against `blk_wr`'s 71.
 
 The other pieces are measured inside the decoders: `jpeg_dec` maps to
-3 448 LUT6 (4 756 with its reduced paths; both measured on 10
-December 2026) and `mpeg2_dec` to 6 999 (its README), each with its own
-copy of these.
+3 538 LUT6 (4 625 with its reduced paths) and `mpeg2_dec` to 6 813 (both
+measured on 10 December 2026, after `bitwin`'s window was held aligned;
+their READMEs), each with its own copy of these.
 
 ## What these tests would not catch
 
@@ -307,4 +325,5 @@ copy of these.
   pictures come to a box average of the whole decode and to libjpeg's.
   The decoders' comparisons with ffmpeg's decodes, through ffmpeg's own
   IDCT, are what stands outside it.
-- Anything about timing on a part.
+- Anything about timing on a part. (The decoders' READMEs give their
+  routed estimates, which these pieces are inside.)

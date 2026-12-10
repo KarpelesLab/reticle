@@ -47,8 +47,8 @@
 //   Header bytes are read one at a time from `in_byte`. After an SOS, a
 //   front end removes stuffing and stops at a marker, feeding `bitwin`;
 //   Huffman codes are found a length a cycle against MAXCODE (F.2.2.3),
-//   the symbol read from a block RAM, the magnitude bits taken in the
-//   same cycle as the code (F.2.2.1, F.2.2.2), and each level goes
+//   the symbol read from a block RAM while the code is consumed, the
+//   magnitude bits the cycle after (F.2.2.1, F.2.2.2), and each level goes
 //   through `coef_iq` into `idct8`. Rows come out of `idct8`, get 128
 //   added (`row_add`) and go to `blk_wr`.
 //

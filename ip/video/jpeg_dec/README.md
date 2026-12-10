@@ -196,8 +196,9 @@ the next marker, feeding `bitwin`. A Huffman code is found a length a
 cycle against MAXCODE of F.2.2.3, held for each table as
 `{valid, MAXCODE, VALPTR - MINCODE}` in a 64-entry distributed RAM written
 as DHT's code counts arrive; the symbol is read from a 1 024-byte block
-RAM (four tables of 256); the magnitude bits are taken in the same cycle
-as the code (F.2.2.1, F.2.2.2). Each level goes through `coef_iq` (W =
+RAM (four tables of 256) in the cycle the code is consumed, and the
+magnitude bits are taken the cycle after (F.2.2.1, F.2.2.2; *Timing*
+says why not together). Each level goes through `coef_iq` (W =
 the table's entry, scale 16) into `idct8`; rows come out, 128 is added
 (`row_add`), and `blk_wr` writes each as one four-word burst.
 
@@ -290,25 +291,94 @@ figures, not measured at that size.*
   not tried); a picture wider than the corpus's 64 samples, so the
   widened block places are exercised only to 8 blocks.
 
+## Timing
+
+**Placed and routed alone on the XC7A100T-FGG484, speed grade 2, with
+10 ns asked of `clk`** — the clock `gpu2d` runs its decoders at — behind
+the four-pin harness `fpga/jpeg_dec_harness.v` (inputs shifted in from
+one pin, outputs registered and XORed onto another, as `gpu2d`'s timing
+harness does; the pins in `fpga/harness_fgg484.xdc` are placeholders, no
+board), TW, TH and NSLOT the defaults, both builds:
+
+```sh
+reticle fpga ip/video/jpeg_dec/fpga/jpeg_dec_harness.v \
+    ip/memory/sdram_burst/rtl/frame_addr.v ip/video/dct8_common/rtl/bitwin.v \
+    ip/video/dct8_common/rtl/coef_iq.v ip/video/dct8_common/rtl/scan8.v \
+    ip/video/dct8_common/rtl/idct8.v ip/video/dct8_common/rtl/row_add.v \
+    ip/video/dct8_common/rtl/blk_wr.v ip/video/dct8_common/rtl/idct_red.v \
+    ip/video/dct8_common/rtl/row_wr.v ip/video/jpeg_dec/rtl/jpeg_dec.v \
+    --top jpeg_dec_harness --param REDUCED=1 --device xc7a100t-fgg484 --speed-grade 2 \
+    --timing-driven --constraints ip/video/jpeg_dec/fpga/harness_fgg484.xdc \
+    --bitstream j.bit --timing-endpoints endpoints.txt --report
+```
+
+10 December 2026, a release build of the flow, three to six minutes
+and at most 1.3 GB of memory a build:
+
+| | `REDUCED` = 1, as first written (`80089c0a`) | `REDUCED` = 1, now | `REDUCED` = 0 (`gpu2d`'s), as first written | `REDUCED` = 0, now |
+|---|---|---|---|---|
+| routed estimate, `clk` | 10.35 ns of 10 | **9.41 ns of 10** | 10.69 ns of 10 | **9.03 ns of 10** |
+| endpoints later than 10 ns | 5 | **none** | 17 | **none** |
+| LUT6 (harness included) | 4 698 | 4 817, and 85 `MUXF7`, 31 `MUXF8` | 3 556 | 3 669, and 61 `MUXF7`, 26 `MUXF8` |
+| flip-flops | 3 038 | 3 039 | 2 114 | 2 115 |
+| the bitstream | 310 448 bits set | 318 258 | 230 174 | 232 424 |
+
+In all four **every set bit decodes back through the database, 0
+unexplained, and the arcs they select are exactly the router's**.
+
+**The paths that were late**, in both builds, all the DC predictors
+(`pred0` to `pred2`): `bitwin`'s count, through the 64-bit shift that
+formed its window, `peek << hl` to reach the magnitude bits, their shift
+by 12 - S, EXTEND's subtraction and the addition of the prediction.
+`bitwin` now holds its window aligned (`dct8_common`'s README), which
+took the first shift away — and put the decoder's window loop latest,
+11.26 ns: the symbol out of block RAM, `hl` + S added, compared with the
+window (`have`), the skip into the window's shift. So `E_HVAL`, the
+clock that waits for the symbol, now consumes the code and waits until
+16 bits are left beyond it (or the front end has stopped at a marker),
+and `E_HMAG` takes the S magnitude bits from the top of the window with
+no comparison and no `peek << hl`; fewer than 16 bits near a marker go
+through a state of their own, `E_HSLOW`, which checks from a register.
+The window is built with `SAT` = 0: no skip here is ever past it.
+
+**What is latest now**: a build of `REDUCED` = 1 asked for 8.5 ns put
+above it the window's loop from the restart test (`E_RST`'s last-MCU
+comparison, `mcuy` - 1, into the skip that lets the front end reach the
+RST marker) at 9.41 ns, `bitwin`'s count at 8.77 and `status` at 8.67.
+The margin, 0.59 ns, is of the order the estimate moves from one netlist
+to the next (`mpeg2_dec`'s README, *Timing*); registering the last-MCU
+test would take that path away, not done.
+
+**What it cost**: two cycles on the densest image, nothing on the coarse
+one — `jpeg_dec_cycles_a_block` counts 278 and 136 cycles a block as
+before (20 084 cycles to the offer from 20 082 on the densest), and at
+each reduced scale within 0.1 of the table in *A fraction of the size*.
+
+What the figures are: the flow's delay model, fitted to Vivado's timer,
+not a measurement on a part.
+
 ## Resources
 
 `reticle fpga <frame_addr.v, dct8_common's eight files, jpeg_dec.v> --top
 jpeg_dec --device xc7a100t-fgg484 --speed-grade 2 --report`, with
 `--param REDUCED=1` for the second column, the default memory mapping,
-on the mapped netlist (10 December 2026, release build). **Mapped
-only**: not placed or routed, so no timing figure.
+on the mapped netlist (10 December 2026, release build), after the
+changes of *Timing*, which has the routed figures. (Before them, the
+same day: 3 448 and 4 756 LUT6, 229 and 320 `CARRY4`, depth 10 and 10;
+the flip-flops one fewer.)
 
 | | `jpeg_dec` | with `REDUCED` = 1 | of the XC7A100T (DS180, *quoted*) | `h264_dec` (its README) |
 |---|---|---|---|---|
-| LUT6 | **3 448** (5.4 %) | **4 756** (7.5 %) | 63 400 | ~51 000 (53 563 with B slices, mapped the same way) |
-| flip-flops | 1 885 (1 872 `FDCE`, 5 `FDPE`, 8 `FDRE`) | 2 810 (2 793 `FDCE`, 9 `FDPE`, 8 `FDRE`) | 126 800 | 17 413 |
-| `CARRY4` | 229 | 320 | | 3 645 |
+| LUT6 | **3 538** (5.6 %), and 57 `MUXF7`, 26 `MUXF8` | **4 625** (7.3 %), and 98 `MUXF7`, 34 `MUXF8` | 63 400 | ~51 000 (53 563 with B slices, mapped the same way) |
+| flip-flops | 1 886 (1 873 `FDCE`, 5 `FDPE`, 8 `FDRE`) | 2 812 (2 795 `FDCE`, 9 `FDPE`, 8 `FDRE`) | 126 800 | 17 413 |
+| `CARRY4` | 228 | 320 | | 3 645 |
 | distributed RAM | 34 `RAM64M`, 1 `RAM64X1D` | and 16 `RAM64M`, 6 `RAM32M` | | |
 | block RAM | 1 `RAMB18E1` (the Huffman symbols) | the same | 135 `RAMB36` | 34 `RAMB36E1`, 8 `RAMB18E1` |
 | `DSP48E1` | 6 (four in `idct8`, two in `coef_iq`) | 10 (four in `idct_red`) | 240 | 21 |
-| mapped logic depth | 10 | 10 | | 10 |
+| mapped logic depth | 8 | 9 | | 10 |
 
-**The reduced paths cost 1 308 LUT6 and 925 flip-flops**: `idct_red`
+**The reduced paths cost 1 308 LUT6 and 925 flip-flops** (as measured
+before the changes of *Timing*; 1 087 LUT6 and 926 flip-flops after): `idct_red`
 876 LUT6 and 848 flip-flops on its own, `row_wr` 61 LUT6 more than
 `blk_wr`, the rest the choice between the two transforms' rows, the
 scaled places and sizes, and block places three bits wider (in
