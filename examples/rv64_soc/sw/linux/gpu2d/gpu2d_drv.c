@@ -25,6 +25,7 @@
  * submitter or waiter resets it.
  */
 
+#include <linux/devm-helpers.h>
 #include <linux/dma-map-ops.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
@@ -37,6 +38,7 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic.h>
@@ -94,6 +96,7 @@
 #define GPU2D_REG_FB_JPEG	0x60
 #define GPU2D_REG_FB_MPEG2	0x64
 #define GPU2D_REG_FB_H264	0x68
+#define GPU2D_REG_DEC_ERR	0x7C
 #define GPU2D_REG_DEC_LAYOUT_JPEG	0x8C
 #define GPU2D_REG_DEC_LAYOUT_MPEG2	0x90
 #define GPU2D_REG_DEC_LAYOUT_H264	0x94
@@ -132,6 +135,17 @@
 
 /* SCALE's and YUV_BLIT's FX: two more words. */
 #define GPU2D_W0_FX		BIT_ULL(33)
+/* The decoder commands' fields ("The decoders", "The commands"). */
+#define GPU2D_W0_DEC(w0)	((u32)((w0) >> 8) & 3)
+#define GPU2D_W0_SLOT		BIT_ULL(11)
+#define GPU2D_W0_LAST		BIT_ULL(12)
+
+/*
+ * The watchdog: with work outstanding, a ring whose CMD_HEAD and FENCE
+ * have not moved across two looks this far apart is stuck (a DEC_WAIT
+ * or DEC_START that can never end), and is reset as an engine error is.
+ */
+#define GPU2D_HANG_MS		2000
 
 /* The ring: 4 KiB, a power of two so that offsets wrap with a mask. */
 #define GPU2D_RING_BYTES	4096
@@ -152,6 +166,8 @@ struct gpu2d {
 	resource_size_t region_size;
 	/* Address bits the GPU drives (PARAMS[7:0]). */
 	u64 aw_mask;
+	/* Bit d: decoder d is built and its slots are placed. */
+	u32 decoders;
 
 	/* EN as written; under lock. */
 	spinlock_t lock;
@@ -167,12 +183,18 @@ struct gpu2d {
 	u32 submitted;
 	/* The fences dropped by the last reset: (lost_from, lost_to]. */
 	u32 lost_from, lost_to;
+	/* The watchdog's last look: CMD_HEAD and FENCE, if it has one. */
+	struct delayed_work hang_work;
+	bool hang_seen;
+	u32 hang_head, hang_fence;
 
 	/* Set by the interrupt. */
 	wait_queue_head_t wq;
 	u32 completed;
 	bool halted;
-	u32 err_status, err_at;
+	/* Halted by the watchdog rather than by the GPU. */
+	bool hung;
+	u32 err_status, err_at, dec_err;
 };
 
 static struct gpu2d *to_gpu2d(struct drm_device *drm)
@@ -228,6 +250,7 @@ static irqreturn_t gpu2d_irq(int irq, void *arg)
 		if (pend & GPU2D_PEND_ERROR) {
 			g->err_status = rd(g, GPU2D_REG_STATUS);
 			g->err_at = rd(g, GPU2D_REG_ERR_AT);
+			g->dec_err = rd(g, GPU2D_REG_DEC_ERR);
 			WRITE_ONCE(g->halted, true);
 		}
 		wake_up_all(&g->wq);
@@ -728,19 +751,37 @@ static bool gpu2d_surface_ok(struct gpu2d *g, u64 w0, u64 w1)
  * address it carries inside the display region and off the ring. The
  * engine's surfaces persist between submissions, so this keeps every
  * surface it can hold to the same rule.
+ *
+ * The decoder commands, within the one submission (README.md, "What a
+ * submission may do"):
+ *
+ *   - each names a decoder that is built and whose slots the driver
+ *     placed (`decoders`): never one whose frame base was not set;
+ *   - DEC_START is a whole stream (LAST set), of at least one byte, and
+ *     the doublewords its DMA reads -- every one that holds a byte of
+ *     [at, at + len), whole: gpu2d_dec.v reads a doubleword a request --
+ *     are in the display region and off the ring;
+ *   - DEC_WAIT follows a DEC_START of its decoder in this submission, so
+ *     that it never waits on a decoder with no stream (which lasts until
+ *     a RESET), and takes at most one picture at a time;
+ *   - YUV_BLIT and DEC_RELEASE name the current picture only (SLOT
+ *     clear): the slots are not the client's to name. They come between
+ *     the DEC_WAIT and its DEC_RELEASE;
+ *   - every DEC_WAIT is given back by a DEC_RELEASE before the next
+ *     DEC_WAIT of its decoder and before the submission ends, so that no
+ *     slot is held from one submission to the next.
  */
 static int gpu2d_validate(struct gpu2d *g, const u64 *c, u32 n)
 {
-	u32 i = 0, len;
+	u32 i = 0, len, dec, started = 0, held = 0;
 
 	while (i < n) {
 		u64 w0 = c[i];
 
+		dec = GPU2D_W0_DEC(w0);
 		switch (w0 & 0xFF) {
 		case GPU2D_OP_NOP:
 		case GPU2D_OP_WAIT_VSYNC:
-		case GPU2D_OP_DEC_WAIT:
-		case GPU2D_OP_DEC_RELEASE:
 			len = 1;
 			break;
 		case GPU2D_OP_SET_DST:
@@ -758,17 +799,36 @@ static int gpu2d_validate(struct gpu2d *g, const u64 *c, u32 n)
 			len = 3;
 			break;
 		case GPU2D_OP_SCALE:
-		case GPU2D_OP_YUV_BLIT:
 			len = (w0 & GPU2D_W0_FX) ? 5 : 3;
 			break;
 		case GPU2D_OP_DEC_START:
 			len = 2;
 			if (i + len <= n) {
 				u64 at = (w0 >> 32) & g->aw_mask;
+				u64 bytes = c[i + 1] & 0xFFFFFFFF;
 
-				if (!gpu2d_range_ok(g, at, at + (c[i + 1] & 0xFFFFFFFF)))
+				if (!(g->decoders & BIT(dec)) || !(w0 & GPU2D_W0_LAST) || !bytes ||
+				    !gpu2d_range_ok(g, at & ~7ULL, ALIGN(at + bytes, 8)))
 					return -EINVAL;
+				started |= BIT(dec);
 			}
+			break;
+		case GPU2D_OP_DEC_WAIT:
+			len = 1;
+			if (!(started & BIT(dec)) || (held & BIT(dec)))
+				return -EINVAL;
+			held |= BIT(dec);
+			break;
+		case GPU2D_OP_YUV_BLIT:
+			len = (w0 & GPU2D_W0_FX) ? 5 : 3;
+			if ((w0 & GPU2D_W0_SLOT) || !(held & BIT(dec)))
+				return -EINVAL;
+			break;
+		case GPU2D_OP_DEC_RELEASE:
+			len = 1;
+			if ((w0 & GPU2D_W0_SLOT) || !(held & BIT(dec)))
+				return -EINVAL;
+			held &= ~BIT(dec);
 			break;
 		default:
 			/* FENCE and FLIP are the driver's; the rest unknown. */
@@ -778,7 +838,7 @@ static int gpu2d_validate(struct gpu2d *g, const u64 *c, u32 n)
 			return -EINVAL;
 		i += len;
 	}
-	return 0;
+	return held ? -EINVAL : 0;
 }
 
 static u32 gpu2d_space(struct gpu2d *g)
@@ -789,19 +849,26 @@ static u32 gpu2d_space(struct gpu2d *g)
 }
 
 /*
- * After an ERROR: reset the engine (and the decoders, which RESET
- * resets with it), drop what was queued after the fault, start again
- * at offset 0. Under ring_lock.
+ * After an ERROR, or the watchdog finding the ring stuck: reset the
+ * engine (and the decoders, which RESET resets with it), drop what was
+ * queued after the fault, start again at offset 0. Under ring_lock.
  */
 static void gpu2d_recover(struct gpu2d *g)
 {
-	u32 v;
+	u32 v, code = (g->err_status >> 8) & 7;
 	int ret;
 
 	if (!READ_ONCE(g->halted))
 		return;
-	drm_warn(&g->drm, "engine halted: error %u at ring offset 0x%x; resetting\n",
-		 (g->err_status >> 8) & 7, g->err_at & 0xFFF8);
+	if (g->hung)
+		drm_warn(&g->drm, "engine stuck at ring offset 0x%x for %u ms; resetting\n",
+			 g->err_at & 0xFFF8, 2 * GPU2D_HANG_MS);
+	else if (code == 5)
+		drm_warn(&g->drm, "engine halted: error 5 at ring offset 0x%x, decoder %u refused its stream (status 0x%02x); resetting\n",
+			 g->err_at & 0xFFF8, (g->dec_err >> 8) & 3, g->dec_err & 0xFF);
+	else
+		drm_warn(&g->drm, "engine halted: error %u at ring offset 0x%x; resetting\n",
+			 code, g->err_at & 0xFFF8);
 	wr(g, GPU2D_REG_CTRL, GPU2D_CTRL_RESET | GPU2D_CTRL_RUN);
 	ret = readl_poll_timeout(g->regs + GPU2D_REG_CTRL, v,
 				 !(v & GPU2D_CTRL_RESET), 10, 100000);
@@ -811,8 +878,46 @@ static void gpu2d_recover(struct gpu2d *g)
 	g->lost_from = READ_ONCE(g->completed);
 	g->lost_to = g->submitted;
 	WRITE_ONCE(g->completed, g->submitted);
+	g->hung = false;
+	g->hang_seen = false;
 	WRITE_ONCE(g->halted, false);
 	wake_up_all(&g->wq);
+}
+
+/*
+ * The watchdog, armed by every submission: while a fence is outstanding
+ * it looks at CMD_HEAD and FENCE every GPU2D_HANG_MS, and if neither has
+ * moved since its last look it halts the ring as an ERROR would, for the
+ * next submitter or waiter to reset. The validator keeps a submission
+ * from waiting on a decoder with no stream, but not every way a decoder
+ * can stop taking a stream (README.md, "What a submission may do").
+ */
+static void gpu2d_hang_check(struct work_struct *work)
+{
+	struct gpu2d *g = container_of(to_delayed_work(work), struct gpu2d, hang_work);
+	u32 head, fence;
+
+	mutex_lock(&g->ring_lock);
+	if (READ_ONCE(g->halted) || seq_ge(READ_ONCE(g->completed), g->submitted)) {
+		g->hang_seen = false;
+		goto out;
+	}
+	head = rd(g, GPU2D_REG_CMD_HEAD) & 0xFFF8;
+	fence = rd(g, GPU2D_REG_FENCE);
+	if (g->hang_seen && head == g->hang_head && fence == g->hang_fence) {
+		g->hung = true;
+		g->err_at = head;
+		WRITE_ONCE(g->completed, fence);
+		WRITE_ONCE(g->halted, true);
+		wake_up_all(&g->wq);
+		goto out;
+	}
+	g->hang_seen = true;
+	g->hang_head = head;
+	g->hang_fence = fence;
+	queue_delayed_work(system_dfl_wq, &g->hang_work, msecs_to_jiffies(GPU2D_HANG_MS));
+out:
+	mutex_unlock(&g->ring_lock);
 }
 
 static int gpu2d_submit_ioctl(struct drm_device *drm, void *data,
@@ -856,6 +961,8 @@ static int gpu2d_submit_ioctl(struct drm_device *drm, void *data,
 	/* writel orders the ring's stores before it. */
 	wr(g, GPU2D_REG_CMD_TAIL, g->tail);
 	args->fence = g->submitted;
+	/* Already queued: a no-op, and its next look still sees this work. */
+	queue_delayed_work(system_dfl_wq, &g->hang_work, msecs_to_jiffies(GPU2D_HANG_MS));
 	mutex_unlock(&g->ring_lock);
 out:
 	kfree(cmds);
@@ -908,10 +1015,47 @@ static int gpu2d_gem_info_ioctl(struct drm_device *drm, void *data,
 	return 0;
 }
 
+static int gpu2d_get_param_ioctl(struct drm_device *drm, void *data,
+				 struct drm_file *file)
+{
+	struct gpu2d *g = to_gpu2d(drm);
+	struct drm_gpu2d_get_param *args = data;
+	u32 version = rd(g, GPU2D_REG_VERSION) & 0xFFFF;
+	u32 decp = rd(g, GPU2D_REG_DEC_PARAMS);
+	u32 dec;
+
+	if (args->pad)
+		return -EINVAL;
+	switch (args->param) {
+	case GPU2D_PARAM_VERSION:
+		args->value = version;
+		return 0;
+	case GPU2D_PARAM_DEC_PARAMS:
+		args->value = decp;
+		return 0;
+	case GPU2D_PARAM_DECODERS:
+		args->value = g->decoders;
+		return 0;
+	case GPU2D_PARAM_LAYOUT_JPEG:
+	case GPU2D_PARAM_LAYOUT_MPEG2:
+	case GPU2D_PARAM_LAYOUT_H264:
+		dec = args->param - GPU2D_PARAM_LAYOUT_JPEG;
+		if (!(decp & BIT(dec)))
+			args->value = 0;
+		else if (version >= 5)
+			args->value = rd(g, GPU2D_REG_DEC_LAYOUT_JPEG + 4 * dec);
+		else
+			args->value = rd(g, GPU2D_REG_DEC_LAYOUT);
+		return 0;
+	}
+	return -EINVAL;
+}
+
 static const struct drm_ioctl_desc gpu2d_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(GPU2D_SUBMIT, gpu2d_submit_ioctl, 0),
 	DRM_IOCTL_DEF_DRV(GPU2D_WAIT, gpu2d_wait_ioctl, 0),
 	DRM_IOCTL_DEF_DRV(GPU2D_GEM_INFO, gpu2d_gem_info_ioctl, 0),
+	DRM_IOCTL_DEF_DRV(GPU2D_GET_PARAM, gpu2d_get_param_ioctl, 0),
 };
 
 DEFINE_DRM_GEM_DMA_FOPS(gpu2d_fops);
@@ -977,6 +1121,7 @@ static void gpu2d_place_slots(struct gpu2d *g, struct device *dev)
 			continue;
 		}
 		wr(g, fb_reg[d], (u32)res.start);
+		g->decoders |= BIT(d);
 	}
 }
 
@@ -1088,6 +1233,10 @@ static int gpu2d_probe(struct platform_device *pdev)
 	if (irq < 0)
 		return irq;
 	ret = devm_request_irq(dev, irq, gpu2d_irq, 0, "gpu2d", g);
+	if (ret)
+		return ret;
+	/* Cancelled before the interrupt is freed (devres unwinds in reverse). */
+	ret = devm_delayed_work_autocancel(dev, &g->hang_work, gpu2d_hang_check);
 	if (ret)
 		return ret;
 	gpu2d_set_en(g, GPU2D_PEND_CMD | GPU2D_PEND_FLIP | GPU2D_PEND_ERROR, 0);
