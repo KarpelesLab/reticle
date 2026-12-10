@@ -24,11 +24,23 @@
 //   N + half_flag[0] samples. Each row is the words from x0/2 to
 //   (x0 + N - 1 + half_flag[0])/2, at most 9, fetched as one burst or
 //   two where they cross a tile (`frame_addr`'s `run`). An issuer sends
-//   every burst of all three planes back to back; a receiver, walking
-//   the same rows, collects each row's words and in the cycle its last
-//   word arrives forms the row (with the row before, for a vertical
-//   half sample) and writes it into the buffer. Read data is not
+//   every burst of all three planes back to back, each command from a
+//   register (so a port's consumer sees no logic of this module's on
+//   its inputs); a receiver, walking the same rows, collects each row's
+//   words and in the cycle its last word arrives forms the row (with
+//   the row before, for a vertical half sample), which the next cycle
+//   averages (with `avg`) and writes into the buffer. Read data is not
 //   flow-controlled, and needs none: nothing here ever waits on it.
+//
+//   Timing (XC7A100T, 10 December 2026): as first written the command
+//   was formed combinationally from the issuer's state through
+//   `frame_addr`, and the issuer's next word from the command's length
+//   (four carry chains in one clock, 12.2 ns); the row was interpolated,
+//   averaged and written in the clock its last word arrived (12.4 ns).
+//   Now the command is registered, a row's last word is known without
+//   its length (the next word after a burst that does not end the row is
+//   the next tile's first), and the write is a clock after the row: the
+//   same commands in the same order, each a clock later.
 //
 //   The buffer is read by the reconstruction a half row (eight samples)
 //   at a time: `p_plane`, `p_row` and, for luminance, `p_half` (the
@@ -86,40 +98,45 @@ module mpeg2_mc #(
     // ------------------------------------------------------------------
     // Per plane: where rows start, how many words, how many rows
     // ------------------------------------------------------------------
-    function [10:0] px0;
-        input [1:0] p;
-        input [10:0] a, b;
-        px0 = (p == 2'd0) ? a : b;
-    endfunction
+    // A row of N + hx samples from x0 is the words x0/2 to
+    // (x0 + N - 1 + hx)/2: N/2 of them, one more when x0 is odd or hx is
+    // set, since (x0 mod 2 + N - 1 + hx)/2 is N/2 - 1 or N/2.
 
     // The issuer.
     reg        i_act;
     reg [1:0]  i_p;
     reg [4:0]  i_r;
     reg [9:0]  i_w;          // next word to ask for
+    reg [3:0]  i_left;       // words of this row not yet asked for, 1 to 9
     wire       i_lum  = (i_p == 2'd0);
-    wire [10:0] i_x0  = i_lum ? lx : cx;
     wire [10:0] i_y0  = i_lum ? ly : cy;
-    wire       i_hx   = i_lum ? lhx : chx;
     wire       i_hy   = i_lum ? lhy : chy;
     wire [4:0] i_n    = i_lum ? 5'd16 : 5'd8;
-    wire [10:0] i_xl  = i_x0 + {6'd0, i_n} - 11'd1 + {10'd0, i_hx};
-    wire [9:0] i_w1   = i_xl[10:1];
     wire [4:0] i_rows = i_n + {4'd0, i_hy};
     wire [10:0] i_y   = i_y0 + {6'd0, i_r};
+    wire [3:0] l_nw   = 4'd8 + {3'd0, lx[0] | lhx};
+    wire [3:0] c_nw   = 4'd4 + {3'd0, cx[0] | chx};
 
     wire [23:0] fa_addr;
-    wire [4:0]  fa_run;
+    wire [4:0]  fa_run_unused;
     frame_addr #(.TW(TW), .TH(TH)) u_fa (
         .frame({1'b0, q_slot}), .plane(i_p), .x({i_w, 1'b0}), .y(i_y),
-        .addr(fa_addr), .run(fa_run)
+        .addr(fa_addr), .run(fa_run_unused)
     );
-    wire [9:0] i_left = i_w1 - i_w + 10'd1;
-    wire [4:0] i_len  = (i_left < {5'd0, fa_run}) ? i_left[4:0] : fa_run;
+    // Words to the end of the tile, as `frame_addr`'s `run`; the row ends
+    // in this burst when no more than that are left. A burst that does
+    // not end it ends at the tile's last word, at most eight words in.
+    wire [4:0] i_run  = 5'd16 - {1'b0, i_w[3:0]};
+    wire       i_end  = ({1'b0, i_left} <= i_run);
+    wire [3:0] i_len  = i_end ? i_left : i_run[3:0];
 
-    assign cmd_valid = i_act;
-    assign cmd_addr  = fa_addr;
-    assign cmd_len   = i_len[3:0] - 4'd1;
+    reg        cv_q;
+    reg [23:0] ca_q;
+    reg [3:0]  cl_q;
+    wire       i_fire = i_act & (~cv_q | cmd_ready);
+    assign cmd_valid = cv_q;
+    assign cmd_addr  = ca_q;
+    assign cmd_len   = cl_q;
 
     // The receiver.
     reg        r_act;
@@ -132,12 +149,17 @@ module mpeg2_mc #(
     wire       r_hx   = r_lum ? lhx : chx;
     wire       r_hy   = r_lum ? lhy : chy;
     wire [4:0] r_n    = r_lum ? 5'd16 : 5'd8;
-    wire [10:0] r_xl  = r_x0 + {6'd0, r_n} - 11'd1 + {10'd0, r_hx};
-    wire [3:0] r_nw   = r_xl[10:1] - r_x0[10:1] + 10'd1;
+    wire [3:0] r_nw   = r_lum ? l_nw : c_nw;
     wire [4:0] r_rows = r_n + {4'd0, r_hy};
     wire       r_last = rd_valid & r_act & (r_k == r_nw - 4'd1);
 
-    assign busy = i_act | r_act;
+    // A row formed, written the clock after.
+    reg         w_v;
+    reg [1:0]   w_p;
+    reg [3:0]   w_row;
+    reg [127:0] outrow;
+
+    assign busy = i_act | cv_q | r_act | w_v;
 
     // The completed row: the arriving word in place, then shifted so that
     // sample 0 is x0 (dropping the even sample before an odd x0).
@@ -155,7 +177,7 @@ module mpeg2_mc #(
     wire [135:0] s = r_x0[0] ? row_w[143:8] : row_w[135:0];   // 17 samples
 
     reg  [135:0] prev;       // the row before, 17 samples
-    wire [127:0] outrow;     // 16 samples (8 for chrominance)
+    wire [127:0] frow;       // 16 samples (8 for chrominance)
     generate
         for (j = 0; j < 16; j = j + 1) begin : lane
             wire [9:0] a0 = {2'd0, s[8*j +: 8]};
@@ -166,7 +188,7 @@ module mpeg2_mc #(
                             ( r_hx && !r_hy) ? ((a0 + a1 + 10'd1) >> 1) :
                             (!r_hx &&  r_hy) ? ((b0 + a0 + 10'd1) >> 1) :
                                                ((b0 + b1 + a0 + a1 + 10'd2) >> 2);
-            assign outrow[8*j +: 8] = t[7:0];
+            assign frow[8*j +: 8] = t[7:0];
         end
     endgenerate
 
@@ -177,11 +199,11 @@ module mpeg2_mc #(
     reg [63:0]  pcb [0:7];
     reg [63:0]  pcr [0:7];
 
-    // The row being written, and with `avg` the average with what is there.
+    // The row to write, and with `avg` the average with what is there.
     wire [3:0]   o_row  = r_hy ? (r_r[3:0] - 4'd1) : r_r[3:0];
     wire         o_en   = r_last & (~r_hy | (r_r != 5'd0));
-    wire [127:0] o_old  = (r_p == 2'd0) ? pl[o_row] :
-                          (r_p == 2'd1) ? {64'd0, pcb[o_row[2:0]]} : {64'd0, pcr[o_row[2:0]]};
+    wire [127:0] o_old  = (w_p == 2'd0) ? pl[w_row] :
+                          (w_p == 2'd1) ? {64'd0, pcb[w_row[2:0]]} : {64'd0, pcr[w_row[2:0]]};
     wire [127:0] o_new;
     generate
         for (j = 0; j < 16; j = j + 1) begin : avg_lane
@@ -190,10 +212,11 @@ module mpeg2_mc #(
         end
     endgenerate
     always @(posedge clk) begin
-        if (o_en) begin
-            if (r_p == 2'd0) pl[o_row] <= o_new;
-            else if (r_p == 2'd1) pcb[o_row[2:0]] <= o_new[63:0];
-            else pcr[o_row[2:0]] <= o_new[63:0];
+        if (o_en) outrow <= frow;
+        if (w_v) begin
+            if (w_p == 2'd0) pl[w_row] <= o_new;
+            else if (w_p == 2'd1) pcb[w_row[2:0]] <= o_new[63:0];
+            else pcr[w_row[2:0]] <= o_new[63:0];
         end
     end
 
@@ -211,14 +234,17 @@ module mpeg2_mc #(
             q_slot <= 4'd0;
             lx <= 11'd0; ly <= 11'd0; lhx <= 1'b0; lhy <= 1'b0;
             cx <= 11'd0; cy <= 11'd0; chx <= 1'b0; chy <= 1'b0;
-            i_act <= 1'b0; i_p <= 2'd0; i_r <= 5'd0; i_w <= 10'd0;
+            i_act <= 1'b0; i_p <= 2'd0; i_r <= 5'd0; i_w <= 10'd0; i_left <= 4'd0;
+            cv_q <= 1'b0; ca_q <= 24'd0; cl_q <= 4'd0;
             r_act <= 1'b0; r_p <= 2'd0; r_r <= 5'd0; r_k <= 4'd0;
             r_asm <= 128'd0;
             prev <= 136'd0;
+            w_v <= 1'b0; w_p <= 2'd0; w_row <= 4'd0;
         end else begin
             if (start & ~busy) begin
                 q_avg <= avg;
-                // (lw0 is the first word of the luminance rows.)
+                // (lw0 is the first word of the luminance rows; its bit
+                // 0, lx's, is lix's, the vector's bit 1.)
                 q_slot <= slot;
                 lx <= {mbx, 4'd0} + lix[10:0];
                 ly <= {mby, 4'd0} + liy[10:0];
@@ -232,14 +258,20 @@ module mpeg2_mc #(
                 i_p <= 2'd0;
                 i_r <= 5'd0;
                 i_w <= lw0[10:1];
+                i_left <= 4'd8 + {3'd0, svx[1] | svx[0]};
                 r_act <= 1'b1;
                 r_p <= 2'd0;
                 r_r <= 5'd0;
                 r_k <= 4'd0;
             end
+            // The command register.
+            if (cv_q & cmd_ready) cv_q <= 1'b0;
             // The issuer: a burst per command, rows in order, planes in order.
-            if (i_act & cmd_ready) begin
-                if (i_w + {5'd0, i_len} > i_w1) begin
+            if (i_fire) begin
+                cv_q <= 1'b1;
+                ca_q <= fa_addr;
+                cl_q <= i_len - 4'd1;
+                if (i_end) begin
                     if (i_r == i_rows - 5'd1) begin
                         i_r <= 5'd0;
                         if (i_p == 2'd2) begin
@@ -247,16 +279,24 @@ module mpeg2_mc #(
                         end else begin
                             i_p <= i_p + 2'd1;
                             i_w <= cx[10:1];
+                            i_left <= c_nw;
                         end
                     end else begin
                         i_r <= i_r + 5'd1;
-                        i_w <= i_x0[10:1];
+                        i_w <= i_lum ? lx[10:1] : cx[10:1];
+                        i_left <= i_lum ? l_nw : c_nw;
                     end
                 end else begin
-                    i_w <= i_w + {5'd0, i_len};
+                    i_w <= {i_w[9:4] + 6'd1, 4'd0};
+                    i_left <= i_left - i_run[3:0];
                 end
             end
             // The receiver.
+            w_v <= o_en;
+            if (o_en) begin
+                w_p <= r_p;
+                w_row <= o_row;
+            end
             if (rd_valid & r_act) begin
                 if (r_last) begin
                     r_k <= 4'd0;
@@ -276,4 +316,5 @@ module mpeg2_mc #(
         end
     end
 
+    wire unused = &{1'b0, fa_run_unused};
 endmodule
