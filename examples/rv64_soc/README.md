@@ -151,8 +151,15 @@ clock is the SoC clock; a board's tree would say that and get a larger
 divisor. In simulation the serial line's rate costs clocks, and the
 drivers wait for each character to leave.
 
-`chosen/bootargs` is `earlycon=sbi console=ttyS0,115200`, and
-`stdout-path` names the UART, which is how OpenSBI picks its console.
+`chosen/bootargs` is `earlycon=sbi console=ttyS0,115200
+random.trust_cpu=off`, and `stdout-path` names the UART, which is how
+OpenSBI picks its console. `random.trust_cpu=off` keeps Linux from
+crediting the core's Zkr `seed` CSR as entropy at boot, which on
+`rv64_soc_sim` is the TRNG's stand-in ([The random number
+generator](#the-random-number-generator), *Linux and Zkr*). A kernel
+configuration may append to the tree's line (`CONFIG_CMDLINE_EXTEND`):
+the TRNG kernel adds `reticle_trng.allow_standin=1`, the GPU kernel
+`gpu2d_drv.hang_ms=100`.
 
 ## The software
 
@@ -1307,28 +1314,68 @@ which is all that is known about whether it is random**.
   program on both engines side by side, every net and memory element
   compared every clock (2 440 clocks, 6 328 nets, 32.7 million values),
   with the same checks.
-- **Linux and Zkr.** Read in the sources, not run: OpenSBI v1.9 (the
-  build's pinned commit, `lib/sbi/sbi_hart.c`) sets `mseccfg.SSEED` and
-  clears `USEED` on a hart whose device tree says `zkr`, so the kernel in
-  S may read `seed` and its user space may not. Linux (read in mainline as
-  of 2026-12-10, not in the 7.3.8 tree the build uses;
-  `arch/riscv/include/asm/archrandom.h`) implements
-  `arch_get_random_seed_longs` with Zkr when the hart has it: `csrrw`
-  of `seed` up to 100 times for four ES16 halves a `long`, giving up on
-  DEAD; `drivers/char/random.c` calls it in `random_init_early` for 512
-  bits and **credits them as entropy by default** (`random.trust_cpu`
-  is on unless the command line says otherwise), and again on every
-  reseed in `extract_entropy`. The KASLR seed
-  (`arch/riscv/kernel/pi/archrandom_early.c`) also reads Zkr, but only
-  with `CONFIG_RANDOMIZE_BASE`, which `sw/linux.config` does not set.
-  Two consequences: on `rv64_soc_sim` a kernel would credit the
-  **stand-in** — which the `hw_random` driver refuses unless told — as
-  CPU entropy, since the Zkr path does not look at bit 23, so a
-  simulation that cares should boot with `random.trust_cpu=off`; and on
-  the board the TRNG feeds the kernel from its first instructions, before
-  any driver binds. **No Linux boot was run with this change** (an hour
-  each): the boot tests run `rv64_soc_base`, whose `seed` reads BIST for
-  ever, where the kernel polls 100 times a `long` and falls back.
+- **Linux and Zkr: run** (11 December 2026). What each does, *read in
+  the sources the build uses* — OpenSBI v1.9 at its pinned commit and
+  Linux 7.3.8 as `tools/rv64_soc_build.sh` fetches it:
+  - **OpenSBI** finds `zkr` in the hart's `riscv,isa-extensions`
+    (`lib/utils/fdt/fdt_helper.c`). In `sbi_hart.c`, inside the block it
+    runs only on a hart of privileged spec 1.12 or later (which it
+    detects by `menvcfg` not trapping; the core has `menvcfg`), it sets
+    `mseccfg.SSEED` and clears `USEED`: the kernel in S may read `seed`,
+    its user space may not. `sbi_init.c` also reads `seed` itself in M,
+    on the cold boot, for four ES16 halves to seed `__stack_chk_guard`
+    (up to 1 000 polls that are not ES16, giving up on DEAD); the build
+    compiles with `-fno-stack-protector` (its `Makefile`), so the guard
+    is set and not used.
+  - **Linux 7.3.8** (`arch/riscv/include/asm/archrandom.h`) implements
+    `arch_get_random_seed_longs` with Zkr when the hart has it (the
+    extension is taken from the tree by `cpufeature.c`, and the check is
+    an alternative patched in `setup_arch`, before the first use): one
+    `long` a call, `csrrw` of `seed` up to 100 times for four ES16
+    halves, giving up on DEAD, never looking at the custom bits.
+    `drivers/char/random.c` calls it in `random_init_early` for 512 bits
+    and **credits them as entropy unless `random.trust_cpu=off`**, and on
+    every reseed in `extract_entropy`, uncredited. The KASLR seed
+    (`arch/riscv/kernel/pi/archrandom_early.c`) reads Zkr only with
+    `CONFIG_RANDOMIZE_BASE`, which the build's configuration leaves off.
+    `arch_get_random_longs` is always empty. Nothing else in the tree
+    names `CSR_SEED` but KVM's emulation of it.
+  - **The default command line**, so that the stand-in is never
+    credited: the tree's `bootargs` now say `random.trust_cpu=off`, for
+    every kernel that boots from it. With it the kernel still reads and
+    mixes `seed`; only the credit is gone. On the board it is the
+    conservative choice too — one part's measurement (`ip/crypto/trng`'s
+    README, §8) does not justify crediting 512 bits before anything has
+    run — and the `hw_random` driver credits the TRNG at its own, halved,
+    quality. A board tree that wants the credit drops the option.
+  - **Checked**, `trng::linux_reads_the_trng_through_dev_hwrng`, the TRNG
+    kernel on `rv64_soc_sim` (stand-in, `TRNG_DIV` 1), the test counting
+    every access to `seed` that retires at the core's `seed_rd`: in M,
+    **4 ES16** and nothing else (OpenSBI's guard); in S, **86 WAIT and
+    208 ES16** (52 `long`s: 8 for `random_init_early` and 4 for each of
+    eleven reseeds, *inferred from the counts*), the first ES16 at clock
+    10 904 234; none in U, none DEAD; `mseccfg` SSEED 1, USEED 0 at the
+    end. OpenSBI printed `Boot HART ISA Extensions : zicntr,zkr`, the
+    kernel's command line
+    `earlycon=sbi console=ttyS0,115200 random.trust_cpu=off reticle_trng.allow_standin=1`,
+    no `crng init done` line came out before `/init` finished, nothing
+    faulted, and `/init`'s `seed` read from user mode in a child was
+    killed with SIGILL (`init[19]: unhandled signal 4 code 0x1`). The
+    driver bound and `/dev/hwrng` gave its 64 bytes as before. **28 683 307
+    clocks and 21 618 448 instructions** to `trng init: done`, 3 769 s
+    (7 600 clocks a second at a load of 25 to 32); `VmHWM` 75 MB. What it
+    would not show: that the kernel did not credit what it read
+    (`trust_cpu` was on the command line; its effect is read in
+    `random.c`, not traced), or anything about entropy.
+  - On `rv64_soc_base`, which the plain Linux and OpenSBI tests run with
+    `seed` held at BIST, OpenSBI polls 1 000 times and the kernel 100
+    times a `long` before falling back (*read, not counted*).
+
+  *What this said before*, when nothing had run: "Linux (read in mainline
+  as of 2026-12-10, not in the 7.3.8 tree the build uses)" and "a
+  simulation that cares should boot with `random.trust_cpu=off`". The
+  7.3.8 tree reads the same as that mainline reading in every point
+  above; OpenSBI's own read of `seed` in M was not mentioned then.
 - **`trng::the_core_reads_words_from_the_trng`**: a program assembled in
   the test reads the TRNG's ID and VERSION, sets PLIC source 13 for
   context 0 and `CTRL = EN | IE`, spins on `mip.MEIP`, claims 13, and
@@ -1343,7 +1390,8 @@ which is all that is known about whether it is random**.
   `rv64_soc_sim` and reads `/dev/hwrng` from `/init`. The driver's README
   says what that run showed: the driver bound, registered the stand-in
   only because the command line allowed it, and `/dev/hwrng` gave 64
-  bytes (27.25 million clocks, an hour).
+  bytes (27.25 million clocks, an hour). Run again on 11 December 2026
+  with the Zkr checks above: passed, 28.7 million clocks.
 
 ## Testing
 

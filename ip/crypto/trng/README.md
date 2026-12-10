@@ -520,10 +520,19 @@ fabric's.
 ## 12. What is not here
 
 - ~~The core's `seed` CSR (0x015)~~: done since, as `rv64imac`'s
-  `EXT_ZKR`, with `rv64_soc` reading the port through it. Not run yet: a
-  Linux boot that reads it (Linux credits `seed` as entropy unless booted
-  with `random.trust_cpu=off`, which a simulation on the stand-in should
-  use), and the Spike comparison on the new `zkr` programs.
+  `EXT_ZKR`, with `rv64_soc` reading the port through it. ~~Not run yet:
+  a Linux boot that reads it, and the Spike comparison on the new `zkr`
+  programs~~: both run on 2026-12-11. Linux 7.3.8 on `rv64_soc_sim` read
+  `seed` 294 times from S (208 ES16, 86 WAIT, none DEAD) and OpenSBI v1.9
+  4 times from M, nothing faulted, and user mode was refused
+  (`examples/rv64_soc/README.md`, *Linux and Zkr*). Linux credits `seed`
+  as entropy unless booted with `random.trust_cpu=off`, so the SoC's
+  device tree now says that, for every boot: the stand-in is never
+  credited. `tools/rv64imac_spike.py` now runs the `zkr` programs with
+  Spike's Zkr on, and both agree with the model (1 464 and 3 760
+  records); Spike's entropy source is its own, so what that compares is
+  which accesses trap, the mode, and `mseccfg`, not the values (every
+  value Spike returned there was ES16).
 - SP 800-90B's IID tests, and any measurement but §8's one part on one day.
 - A second noise source, an AIS-31 online test, or a temperature or
   frequency-injection sensor (the RISC-V appendix discusses all three).

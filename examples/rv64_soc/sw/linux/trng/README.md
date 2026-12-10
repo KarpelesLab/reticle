@@ -17,7 +17,7 @@ of the repository.
 | `reticle-trng.c` | the driver |
 | `Kconfig`, `Makefile` | copied into the kernel tree as `drivers/char/hw_random/reticle-trng/` |
 | `trng.config` | the configuration fragment, over `sw/linux.config` |
-| `trng_test.c` | `/init` of that kernel: reads 64 bytes from `/dev/hwrng` and prints them |
+| `trng_test.c` | `/init` of that kernel: reads 64 bytes from `/dev/hwrng` and prints them, then reads `seed` from user mode in a child and says how the child ended |
 
 ## What it does
 
@@ -74,6 +74,16 @@ stand-in and registered it only because the command line said so, the
 `hw_random` framework took it, and a read of `/dev/hwrng` returned 64
 bytes. **Those bytes are the stand-in's, not entropy**: the test shows
 the driver and the framework work, nothing more.
+
+**Booted again, on 2026-12-11**, with the core's Zkr `seed` CSR in the
+system and the device tree's `random.trust_cpu=off`: passed, 28 683 307
+clocks (63 minutes). The command line was
+`earlycon=sbi console=ttyS0,115200 random.trust_cpu=off reticle_trng.allow_standin=1`,
+the driver's two lines the same, `/dev/hwrng` gave 64 bytes, and `/init`
+now also reads `seed` from user mode in a child, which the kernel killed
+with SIGILL (`trng init: seed from user mode: SIGILL`). The test counted
+the kernel's own reads of `seed`; `examples/rv64_soc/README.md`, *Linux
+and Zkr*, has them.
 
 **Not tested**: on a part (the SoC has not been on one); the refusal of
 the stand-in without `allow_standin` (read in the code, not run); the
