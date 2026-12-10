@@ -261,18 +261,14 @@ module h264_recon #(
     // slot once, into a store of its own, and writes nothing back (until
     // 10 December 2026 it filtered in the slots, and wrote the current
     // and the left one). B2's slot is never the deblocker's current one.
-    function [39:0] slot_w;            // {we, addr[6:0], data}
-        input [1:0] s;
-        begin
-            if (s == s_b2 && ow_en) slot_w = {1'b1, ow_addr, ow_data};
-            else                    slot_w = 40'd0;
-        end
-    endfunction
-
-    wire [39:0] w0 = slot_w(2'd0);
-    wire [39:0] w1 = slot_w(2'd1);
-    wire [39:0] w2 = slot_w(2'd2);
-    wire [39:0] w3 = slot_w(2'd3);
+    // Only the write enable says which slot: every slot sees B2's address
+    // and word. (Until 10 December 2026 the address and the word were
+    // gated to zero for the other three, 40 lookup tables a slot for
+    // nothing.)
+    wire w0 = ow_en && (s_b2 == 2'd0);
+    wire w1 = ow_en && (s_b2 == 2'd1);
+    wire w2 = ow_en && (s_b2 == 2'd2);
+    wire w3 = ow_en && (s_b2 == 2'd3);
 
     integer n;
     initial begin
@@ -282,10 +278,10 @@ module h264_recon #(
     end
 
     always @(posedge clk) begin
-        if (w0[39]) slot0[w0[38:32]] <= w0[31:0];
-        if (w1[39]) slot1[w1[38:32]] <= w1[31:0];
-        if (w2[39]) slot2[w2[38:32]] <= w2[31:0];
-        if (w3[39]) slot3[w3[38:32]] <= w3[31:0];
+        if (w0) slot0[ow_addr] <= ow_data;
+        if (w1) slot1[ow_addr] <= ow_data;
+        if (w2) slot2[ow_addr] <= ow_data;
+        if (w3) slot3[ow_addr] <= ow_data;
         sq0 <= slot0[cur_ra];
         sq1 <= slot1[cur_ra];
         sq2 <= slot2[cur_ra];
