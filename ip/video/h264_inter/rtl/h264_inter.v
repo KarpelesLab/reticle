@@ -52,9 +52,13 @@
 //   Check: every 8-sample line of the window is looked up in the reference
 //   cache, and the words it lacks are queued, the lacking words of
 //   consecutive lines of a row as one burst while they are contiguous and
-//   in one tile row. Interpolate: once the task's fills are in, the window is streamed one 9-sample row
-//   segment a cycle through the filters, a column of four outputs at a
-//   time, and the outputs land in a prediction buffer. The check of one
+//   in one tile row. Interpolate: once the task's fills are in, the
+//   window is streamed one 7-sample row segment a cycle through the
+//   filters, a column of two outputs at a time, and the outputs land in
+//   a prediction buffer. (Four outputs a time, from 9-sample segments,
+//   until 10 December 2026: twice the filters, for interpolation that
+//   is seldom what a macroblock waits on. README.md, *Two outputs a
+//   cycle*.) The check of one
 //   task runs while the previous one interpolates; consecutive tasks are
 //   always of different planes and the planes have disjoint parts of the
 //   cache, which is what makes that overlap safe.
@@ -1156,16 +1160,18 @@ module h264_inter #(
     reg  [4:0]  i_r;                // window row
     assign      i_idle = !i_busy;
 
-    // Column groups of four outputs; a chroma partition two wide is one
-    // group of two.
-    wire [2:0]  i_ng = (i_plane == 2'd0) ? i_bw : ((i_bw == 3'd1) ? 3'd1 : {1'b0, i_bw[2:1]});
+    // Column groups of two outputs: a luma partition 4 * bw wide is 2 *
+    // bw of them, a chroma one 2 * bw wide is bw. (They were four
+    // outputs wide until 10 December 2026, and twice the filters: README.md,
+    // *Two outputs a cycle*.)
+    wire [3:0]  i_ng = (i_plane == 2'd0) ? {i_bw, 1'b0} : {1'b0, i_bw};
     wire        i_step = i_busy && !i_wait;
     wire        i_endg = (i_r == i_rows - 5'd1);
-    wire        i_end  = i_endg && (i_g == i_ng - 3'd1);
+    wire        i_end  = i_endg && ({1'b0, i_g} == i_ng - 4'd1);
 
     // Stage 0: the segment's row and columns, clamped (8-239, 8-240,
     // 8-262 .. 8-269), and the two lines that hold it.
-    wire signed [14:0] s_sx = i_sx0 + $signed({10'd0, i_g, 2'b00});
+    wire signed [14:0] s_sx = i_sx0 + $signed({11'd0, i_g, 1'b0});
     wire signed [14:0] s_ry = i_ry0 + $signed({10'd0, i_r});
     wire [10:0] s_y  = clampv(s_ry, i_hmax);
     wire [10:0] s_c0 = clampv(s_sx, i_wmax);
@@ -1173,14 +1179,14 @@ module h264_inter #(
     wire [7:0]  s_k1 = s_k + 8'd1;
     wire [7:0]  s_even = s_k[0] ? s_k1 : s_k;
     wire [7:0]  s_odd  = s_k[0] ? s_k  : s_k1;
-    // Nine byte indices into the sixteen bytes of lines k and k+1: the
+    // Seven byte indices into the sixteen bytes of lines k and k+1: the
     // clamped column less 8k, which is never outside 0..15 because every
     // clamped column of the segment is at least clamp(sx) and at most
-    // clamp(sx) + 8.
-    wire [35:0] s_bi;
+    // clamp(sx) + 6.
+    wire [27:0] s_bi;
     genvar gb;
     generate
-        for (gb = 0; gb < 9; gb = gb + 1) begin : g_bi
+        for (gb = 0; gb < 7; gb = gb + 1) begin : g_bi
             wire [10:0] cl = clampv(s_sx + gb, i_wmax);
             assign s_bi[4*gb +: 4] = cl[3:0] - {s_k[0], 3'b000};
         end
@@ -1191,22 +1197,26 @@ module h264_inter #(
     wire        s_emit = (i_r >= s_skip);
     wire [4:0]  s_orow = i_r - s_skip;
     // Where the outputs go in the 96-word layout.
+    // A group's two outputs are the low or the high half of a word: luma
+    // column 4 bx + 2 g, chroma 2 bx + 2 g, so word bx + g / 2 or
+    // (bx + g) / 2 of the row, the half the low bit.
     reg  [6:0]  s_word;
     reg  [3:0]  s_lanes;
     reg  [1:0]  s_shift;            // lane of the first output
+    reg         s_half;
+    wire [2:0]  s_bg = {1'b0, i_bx} + i_g;
     always @* begin
-        s_lanes = 4'b1111;
-        s_shift = 2'd0;
         if (i_plane == 2'd0) begin
-            s_word = {1'b0, i_by, 4'b0000} + {1'b0, s_orow[3:0], 2'b00} + {5'd0, i_bx} + {4'd0, i_g};
+            s_half = i_g[0];
+            s_word = {1'b0, i_by, 4'b0000} + {1'b0, s_orow[3:0], 2'b00} + {5'd0, i_bx}
+                   + {5'd0, i_g[2:1]};
         end else begin
+            s_half = s_bg[0];
             s_word = (i_plane[1] ? 7'd80 : 7'd64) + {3'd0, i_by, 2'b00} + {2'd0, s_orow[2:0], 1'b0}
-                   + {6'd0, i_bx[1]} + {4'd0, i_g};
-            if (i_bw == 3'd1) begin
-                s_lanes = i_bx[0] ? 4'b1100 : 4'b0011;
-                s_shift = {i_bx[0], 1'b0};
-            end
+                   + {5'd0, s_bg[2:1]};
         end
+        s_lanes = s_half ? 4'b1100 : 4'b0011;
+        s_shift = {s_half, 1'b0};
     end
 
     // The control that travels with a segment: {pass, list, refIdxL1,
@@ -1234,13 +1244,13 @@ module h264_inter #(
     // waiting for it is a cycle of margin, not a need.)
     assign pipe_idle = !g_run && !u_valid && !t_valid && k_idle && i_idle &&
                        !(c1[F_V] || c2[F_V] || c3[F_V] || c4[F_V] || c5[F_V]);
-    reg  [35:0]   bi1, bi2;
-    reg  [71:0]   seg;              // nine samples, the first in bits 7:0
+    reg  [27:0]   bi1, bi2;
+    reg  [55:0]   seg;              // seven samples, the first in bits 7:0
     wire [127:0]  pair = c2[F_KODD] ? {d0_q, d1_q} : {d1_q, d0_q};
-    wire [71:0]   seg_n;
+    wire [55:0]   seg_n;
     genvar gs;
     generate
-        for (gs = 0; gs < 9; gs = gs + 1) begin : g_seg
+        for (gs = 0; gs < 7; gs = gs + 1) begin : g_seg
             wire [127:0] sh = pair >> {bi2[4*gs +: 4], 3'b000};
             assign seg_n[8*gs +: 8] = sh[7:0];
         end
@@ -1249,7 +1259,7 @@ module h264_inter #(
     always @(posedge clk) begin
         if (!rst_n) begin
             c1 <= {CW{1'b0}}; c2 <= {CW{1'b0}}; c3 <= {CW{1'b0}};
-            bi1 <= 36'd0; bi2 <= 36'd0; seg <= 72'd0;
+            bi1 <= 28'd0; bi2 <= 28'd0; seg <= 56'd0;
             d0_ra <= 11'd0; d1_ra <= 11'd0;
         end else begin
             // Stage 1: the data RAM reads its two lines.
@@ -1347,21 +1357,21 @@ module h264_inter #(
     endfunction
 
     // Pushed with each segment (stage 3 -> 4): the integer samples of
-    // columns x .. x+4 (segment bytes 2..6) and b1 for the four outputs.
+    // columns x .. x+2 (segment bytes 2..4) and b1 for the two outputs.
     // Six rows deep, oldest first.
-    reg  [39:0] lr0, lr1, lr2, lr3, lr4, lr5;
-    reg  [63:0] lb0, lb1, lb2, lb3, lb4, lb5;
-    wire [63:0] b1n;
+    reg  [23:0] lr0, lr1, lr2, lr3, lr4, lr5;
+    reg  [31:0] lb0, lb1, lb2, lb3, lb4, lb5;
+    wire [31:0] b1n;
     genvar go;
     generate
-        for (go = 0; go < 4; go = go + 1) begin : g_b1
+        for (go = 0; go < 2; go = go + 1) begin : g_b1
             assign b1n[16*go +: 16] = tap6(seg[8*go +: 8], seg[8*go+8 +: 8], seg[8*go+16 +: 8],
                                            seg[8*go+24 +: 8], seg[8*go+32 +: 8], seg[8*go+40 +: 8]);
         end
     endgenerate
 
     // Chroma, 8.4.2.2.2, pushed the same way: (8 - xF) A + xF B for the
-    // four outputs, each 11 bits, two rows deep.
+    // two outputs, each 11 bits, two rows deep.
     function [13:0] mul3;            // x * f for f in 0..7, as shifts
         input [10:0] x;
         input [2:0]  f;
@@ -1370,12 +1380,12 @@ module h264_inter #(
                  + (f[2] ? {1'd0, x, 2'b00} : 14'd0);
         end
     endfunction
-    reg  [43:0] cr0, cr1;
-    wire [43:0] hcn;
+    reg  [21:0] cr0, cr1;
+    wire [21:0] hcn;
     wire [2:0]  c3_xf = c3[F_XF +: 3];
     genvar gc;
     generate
-        for (gc = 0; gc < 4; gc = gc + 1) begin : g_hc
+        for (gc = 0; gc < 2; gc = gc + 1) begin : g_hc
             wire [7:0]  a  = seg[8*gc +: 8];
             wire [7:0]  b  = seg[8*gc+8 +: 8];
             wire [13:0] wa = mul3({3'd0, a}, 3'd0 - c3_xf);
@@ -1388,7 +1398,7 @@ module h264_inter #(
     always @(posedge clk) begin
         if (c3[F_V]) begin
             lr0 <= lr1; lr1 <= lr2; lr2 <= lr3; lr3 <= lr4; lr4 <= lr5;
-            lr5 <= seg[55:16];
+            lr5 <= seg[39:16];
             lb0 <= lb1; lb1 <= lb2; lb2 <= lb3; lb3 <= lb4; lb4 <= lb5;
             lb5 <= b1n;
             cr0 <= cr1;
@@ -1400,16 +1410,16 @@ module h264_inter #(
     // With yFrac 0 the current row is the newest; otherwise it is the
     // third of the six, and the window's first two rows were y-2, y-1.
     wire        c4_yfn = (c4[F_YF +: 3] != 3'd0);
-    wire [31:0] n_G, n_H, n_M, n_b, n_s, n_h, n_m;
-    wire [87:0] n_j1;               // j1 unrounded; j is clipped a stage later
-    wire [39:0] hv;
+    wire [15:0] n_G, n_H, n_M, n_b, n_s, n_h, n_m;
+    wire [43:0] n_j1;               // j1 unrounded; j is clipped a stage later
+    wire [23:0] hv;
     genvar gh, gq;
     generate
-        for (gh = 0; gh < 5; gh = gh + 1) begin : g_hv
+        for (gh = 0; gh < 3; gh = gh + 1) begin : g_hv
             assign hv[8*gh +: 8] = clip5(tap6(lr0[8*gh +: 8], lr1[8*gh +: 8], lr2[8*gh +: 8],
                                               lr3[8*gh +: 8], lr4[8*gh +: 8], lr5[8*gh +: 8]));
         end
-        for (gq = 0; gq < 4; gq = gq + 1) begin : g_named
+        for (gq = 0; gq < 2; gq = gq + 1) begin : g_named
             assign n_G[8*gq +: 8] = c4_yfn ? lr2[8*gq +: 8]   : lr5[8*gq +: 8];
             assign n_H[8*gq +: 8] = c4_yfn ? lr2[8*gq+8 +: 8] : lr5[8*gq+8 +: 8];
             assign n_M[8*gq +: 8] = lr3[8*gq +: 8];
@@ -1424,10 +1434,10 @@ module h264_inter #(
 
     // Chroma's vertical blend, 8-270: ((8 - yF) top + yF bottom + 32) >> 6.
     wire [2:0]  c4_yf = c4[F_YF +: 3];
-    wire [31:0] n_c;
+    wire [15:0] n_c;
     genvar gv;
     generate
-        for (gv = 0; gv < 4; gv = gv + 1) begin : g_cv
+        for (gv = 0; gv < 2; gv = gv + 1) begin : g_cv
             wire [10:0] top = cr0[11*gv +: 11];
             wire [10:0] bot = cr1[11*gv +: 11];
             wire [13:0] wt  = mul3(top, 3'd0 - c4_yf);
@@ -1438,8 +1448,8 @@ module h264_inter #(
         end
     endgenerate
 
-    reg  [31:0] q_G, q_H, q_M, q_b, q_s, q_h, q_m, q_c;
-    reg  [87:0] q_j1;
+    reg  [15:0] q_G, q_H, q_M, q_b, q_s, q_h, q_m, q_c;
+    reg  [43:0] q_j1;
     always @(posedge clk) begin
         if (!rst_n) begin
             c4 <= {CW{1'b0}}; c5 <= {CW{1'b0}}; c6 <= {CW{1'b0}};
@@ -1456,10 +1466,10 @@ module h264_inter #(
     // the named samples, a pure one being the same sample twice.
     wire [1:0]  c5_xf = c5[F_XF +: 2];
     wire [1:0]  c5_yf = c5[F_YF +: 2];
-    wire [31:0] n_out;
+    wire [15:0] n_out;
     genvar gt;
     generate
-        for (gt = 0; gt < 4; gt = gt + 1) begin : g_out
+        for (gt = 0; gt < 2; gt = gt + 1) begin : g_out
             wire [7:0] G = q_G[8*gt +: 8], H = q_H[8*gt +: 8], M = q_M[8*gt +: 8];
             wire [7:0] b = q_b[8*gt +: 8], s = q_s[8*gt +: 8], h = q_h[8*gt +: 8];
             wire [7:0] m = q_m[8*gt +: 8], j = clip10(q_j1[22*gt +: 22]);
@@ -1489,7 +1499,9 @@ module h264_inter #(
         end
     endgenerate
 
-    reg  [31:0] o_px;
+    // Two samples, in the low half: the lanes and the shift that travel
+    // with them put them in their half of the word.
+    reg  [15:0] o_px;
     always @(posedge clk) begin
         o_px <= c5[F_LUMA] ? n_out : q_c;
     end
@@ -1550,13 +1562,13 @@ module h264_inter #(
     // small for the flow to give a DSP block (as it is for Vivado), and
     // written as one product it was fifteen lookup tables deep in a
     // single stage.
-    reg  [11:0] w7_la0, w7_la1, w7_la2, w7_la3, w7_lb0, w7_lb1, w7_lb2, w7_lb3;
-    reg  signed [11:0] w7_ha0, w7_ha1, w7_ha2, w7_ha3, w7_hb0, w7_hb1, w7_hb2, w7_hb3;
+    reg  [11:0] w7_la0, w7_la1, w7_lb0, w7_lb1;
+    reg  signed [11:0] w7_ha0, w7_ha1, w7_hb0, w7_hb1;
     // Each product is within 17 bits signed (255 * 128, and with the
     // rounding term 2^7 more); their sum within 18.
-    reg  signed [16:0] w8_a0, w8_a1, w8_a2, w8_a3, w8_b0, w8_b1, w8_b2, w8_b3;
-    reg  signed [17:0] w9_s0, w9_s1, w9_s2, w9_s3;
-    reg  [31:0] w10_px;
+    reg  signed [16:0] w8_a0, w8_a1, w8_b0, w8_b1;
+    reg  signed [17:0] w9_s0, w9_s1;
+    reg  [15:0] w10_px;
     wire signed [16:0] w7_rnd = (w7_d == 4'd0) ? 17'sd0 : (17'sd1 <<< (w7_d - 4'd1));
     function [11:0] wmul_lo;         // p * w[3:0], 0 .. 3825
         input [7:0] p;
@@ -1620,7 +1632,7 @@ module h264_inter #(
                             c6[F_BANK], c6[F_WORD +: 7], c6[F_LANES +: 4], c6[F_SHIFT +: 2],
                             c6[F_V] && c6[F_LAST]};
     wire [31:0] sc_rd   = {sc3[c6_word], sc2[c6_word], sc1[c6_word], sc0[c6_word]};
-    wire [31:0] sc_px   = c6[F_SHIFT + 1] ? {16'd0, sc_rd[31:16]} : sc_rd;
+    wire [15:0] sc_px   = c6[F_SHIFT + 1] ? sc_rd[31:16] : sc_rd[15:0];
 
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -1662,39 +1674,24 @@ module h264_inter #(
         end
         w7_la0 <= wmul_lo(sc_px[7:0],   w6_wa[3:0]);
         w7_la1 <= wmul_lo(sc_px[15:8],  w6_wa[3:0]);
-        w7_la2 <= wmul_lo(sc_px[23:16], w6_wa[3:0]);
-        w7_la3 <= wmul_lo(sc_px[31:24], w6_wa[3:0]);
         w7_ha0 <= wmul_hi(sc_px[7:0],   w6_wa[8:4]);
         w7_ha1 <= wmul_hi(sc_px[15:8],  w6_wa[8:4]);
-        w7_ha2 <= wmul_hi(sc_px[23:16], w6_wa[8:4]);
-        w7_ha3 <= wmul_hi(sc_px[31:24], w6_wa[8:4]);
         w7_lb0 <= wmul_lo(o_px[7:0],   w6_wb[3:0]);
         w7_lb1 <= wmul_lo(o_px[15:8],  w6_wb[3:0]);
-        w7_lb2 <= wmul_lo(o_px[23:16], w6_wb[3:0]);
-        w7_lb3 <= wmul_lo(o_px[31:24], w6_wb[3:0]);
         w7_hb0 <= wmul_hi(o_px[7:0],   w6_wb[8:4]);
         w7_hb1 <= wmul_hi(o_px[15:8],  w6_wb[8:4]);
-        w7_hb2 <= wmul_hi(o_px[23:16], w6_wb[8:4]);
-        w7_hb3 <= wmul_hi(o_px[31:24], w6_wb[8:4]);
         w7_o  <= w6_o;
         w7_d  <= w6_d;
         w8_a0 <= wprod(w7_la0, w7_ha0, 17'sd0);
         w8_a1 <= wprod(w7_la1, w7_ha1, 17'sd0);
-        w8_a2 <= wprod(w7_la2, w7_ha2, 17'sd0);
-        w8_a3 <= wprod(w7_la3, w7_ha3, 17'sd0);
         w8_b0 <= wprod(w7_lb0, w7_hb0, w7_rnd);
         w8_b1 <= wprod(w7_lb1, w7_hb1, w7_rnd);
-        w8_b2 <= wprod(w7_lb2, w7_hb2, w7_rnd);
-        w8_b3 <= wprod(w7_lb3, w7_hb3, w7_rnd);
         w8_o  <= w7_o;
         w8_d  <= w7_d;
         w9_s0 <= wsum(w8_a0, w8_b0, w8_d);
         w9_s1 <= wsum(w8_a1, w8_b1, w8_d);
-        w9_s2 <= wsum(w8_a2, w8_b2, w8_d);
-        w9_s3 <= wsum(w8_a3, w8_b3, w8_d);
         w9_o  <= w8_o;
-        w10_px <= {wclip(w9_s3, w9_o), wclip(w9_s2, w9_o), wclip(w9_s1, w9_o),
-                   wclip(w9_s0, w9_o)};
+        w10_px <= {wclip(w9_s1, w9_o), wclip(w9_s0, w9_o)};
     end
 
     // ===============================================================
@@ -1710,13 +1707,13 @@ module h264_inter #(
     // 6, four cycles sooner.
     localparam    PLAIN = (EN_B == 0) && (EN_WP == 0);
     wire [DW-1:0] cw  = PLAIN ? c6_ctl : c10;
-    wire [31:0]   wpx = PLAIN ? o_px : w10_px;
+    wire [15:0]   wpx = PLAIN ? o_px : w10_px;
     wire [7:0]  w_a = {cw[E_BANK], cw[E_WORD +: 7]};
     wire [3:0]  w_l = cw[E_LANES +: 4];
     wire        w_go = cw[E_GO] && !cw[E_SCR];
     wire        w_sc = cw[E_GO] && cw[E_SCR];
-    // Two outputs at lanes 2 and 3 when the first lane is 2.
-    wire [31:0] w_d = cw[E_SHIFT + 1] ? {wpx[15:0], wpx[15:0]} : wpx;
+    // Two outputs, at lanes 0 and 1 or 2 and 3 as the lanes say.
+    wire [31:0] w_d = {wpx, wpx};
     always @(posedge clk) begin
         if (w_go && w_l[0]) pb0[w_a] <= w_d[7:0];
         if (w_go && w_l[1]) pb1[w_a] <= w_d[15:8];
