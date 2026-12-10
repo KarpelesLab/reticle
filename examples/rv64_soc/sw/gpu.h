@@ -1,5 +1,5 @@
 // gpu.h -- what the bare-metal programs that drive the SoC's 2D GPU share
-// (gpu_demo.c): the console, a walk of the device tree that
+// (gpu_demo.c, album.c): the console, a walk of the device tree that
 // finds the GPU and its memory regions by name, the GPU's registers and
 // commands, its command ring and its interrupt.
 //
@@ -188,7 +188,7 @@ SHARED void halt(void) {
     for (;;) __asm__ volatile("wfi");
 }
 
-// The program's name on its lines ("gpu"), set by main.
+// The program's name on its lines ("gpu", "album"), set by main.
 static const char *who = "gpu";
 
 SHARED void fail(const char *why) {

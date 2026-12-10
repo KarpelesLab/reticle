@@ -1,14 +1,17 @@
 //! What `tests/rv64_soc.rs` needs to check the SoC's GPU from outside:
-//! a reference renderer of the commands `sw/gpu_demo.c` puts into the
-//! ring, the decoders' frame layout to copy a decoded picture out of RAM,
-//! the colour conversion, and a decoder of the pixel stream.
+//! a reference renderer of the commands `sw/gpu_demo.c` and `sw/album.c`
+//! put into the ring and of the display's layers, the decoders' frame
+//! layout to copy a decoded picture out of RAM, the colour conversion, a
+//! reduced JPEG's expected picture, and a decoder of the pixel stream.
 //!
 //! Everything here is written from `ip/video/gpu2d/README.md` ("Commands",
-//! "Clipping", "The arithmetic", "The colour conversion", "The pixel
-//! stream") and `ip/memory/sdram_burst/README.md` ("The frame layout"),
-//! after `tests/ip_gpu2d.rs`, which holds the GPU itself to the same
-//! definitions byte for byte; nothing is taken from the RTL. Only the
-//! commands the demo uses are here: FILL, COPY, YUV_BLIT, the surfaces.
+//! "Clipping", "The arithmetic", "The colour conversion", "Display
+//! layers", "Blending", "The pixel stream"), `ip/memory/sdram_burst/README.md`
+//! ("The frame layout") and `ip/video/jpeg_dec/README.md` ("A fraction of
+//! the size"), after `tests/ip_gpu2d.rs`, which holds the GPU itself to
+//! the same definitions byte for byte; nothing is taken from the RTL. Only
+//! what `sw/gpu_demo.c` and `sw/album.c` use is here: FILL, COPY,
+//! YUV_BLIT, the surfaces, and the display's two layers.
 
 /// RAM's first byte: what the GPU's addresses are counted from.
 pub(super) const RAM_BASE: u64 = 0x8000_0000;
@@ -122,6 +125,112 @@ impl Mem {
         for (x, y, c) in resample(d, dst, src, bil, &get) {
             self.put(d, x, y, c);
         }
+    }
+}
+
+/// One display layer (README, "Display layers"): a window onto an RGB565
+/// surface at a 16.16 origin and 1.16 steps, with an alpha.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub(super) struct Layer {
+    pub(super) en: bool,
+    pub(super) bil: bool,
+    pub(super) alpha: u8,
+    pub(super) surface: Option<Surface>,
+    /// The origin, signed 16.16, and the steps, 1.16.
+    pub(super) ox: i32,
+    pub(super) oy: i32,
+    pub(super) sx: u32,
+    pub(super) sy: u32,
+}
+
+/// The layer mode's configuration: the background and the two layers,
+/// 1 over 0.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub(super) struct Layers {
+    pub(super) bg: u16,
+    pub(super) l: [Layer; 2],
+}
+
+/// The blend of a source pixel over another with an 8-bit alpha (README,
+/// "Blending"): the weight `a + (a >> 7)`, each channel at its own width,
+/// rounded once.
+pub(super) fn mix(src: u16, under: u16, a: u8) -> u16 {
+    let w = u32::from(a) + u32::from(a >> 7);
+    let ch = |sh: u32, m: u16| {
+        let (s, o) = (u32::from((src >> sh) & m), u32::from((under >> sh) & m));
+        u16::try_from((w * s + (256 - w) * o + 128) >> 8).expect("a channel") << sh
+    };
+    ch(11, 31) | ch(5, 63) | ch(0, 31)
+}
+
+impl Layer {
+    /// Its sample for output pixel (i, j), or `None` where it does not
+    /// cover it (README, "Display layers", "The arithmetic").
+    fn sample(&self, mem: &Mem, i: i64, j: i64) -> Option<u16> {
+        let s = self.surface?;
+        if !self.en || s.w == 0 || s.h == 0 {
+            return None;
+        }
+        let u = i64::from(self.ox) + i64::from(self.sx >> 1) + i * i64::from(self.sx);
+        let v = i64::from(self.oy) + i64::from(self.sy >> 1) + j * i64::from(self.sy);
+        let (w, h) = (i64::from(s.w), i64::from(s.h));
+        if u < 0 || u >= w << 16 || v < 0 || v >= h << 16 {
+            return None;
+        }
+        // The neighbours and the weight in one direction.
+        let axis = |p: i64, size: i64| -> (i64, i64, u64) {
+            if !self.bil {
+                return (p >> 16, p >> 16, 0);
+            }
+            let q = p - 32768;
+            let f = u64::try_from((q >> 8) & 255).expect("a byte");
+            let k = q >> 16;
+            if q < 0 {
+                (0, 0, f)
+            } else if k >= size - 1 {
+                (size - 1, size - 1, f)
+            } else {
+                (k, k + 1, f)
+            }
+        };
+        let (x0, x1, fx) = axis(u, w);
+        let (y0, y1, fy) = axis(v, h);
+        let n = [
+            mem.px(&s, x0, y0),
+            mem.px(&s, x1, y0),
+            mem.px(&s, x0, y1),
+            mem.px(&s, x1, y1),
+        ];
+        let ch = |sh: u32, m: u16| {
+            let c = n.map(|p| u64::from((p >> sh) & m));
+            u16::try_from(blend(c, fx, fy)).expect("a channel") << sh
+        };
+        Some(ch(11, 31) | ch(5, 63) | ch(0, 31))
+    }
+}
+
+impl Layers {
+    /// Output pixel (i, j): layer 0 over the background, layer 1 over
+    /// that, each with its alpha where it covers the pixel.
+    fn pixel(&self, mem: &Mem, i: i64, j: i64) -> u16 {
+        let mut c = self.bg;
+        for l in &self.l {
+            if let Some(p) = l.sample(mem, i, j) {
+                c = mix(p, c, l.alpha);
+            }
+        }
+        c
+    }
+
+    /// The whole w x h frame the display composes from `mem`.
+    pub(super) fn frame(&self, mem: &Mem, w: u32, h: u32) -> Vec<u16> {
+        let mut out = Vec::with_capacity((w * h) as usize);
+        for j in 0..i64::from(h) {
+            for i in 0..i64::from(w) {
+                out.push(self.pixel(mem, i, j));
+            }
+        }
+        out
     }
 }
 
@@ -364,6 +473,35 @@ impl Pic {
     pub(super) fn planes(&self) -> Vec<u8> {
         self.planes.concat()
     }
+}
+
+/// A plane of `w` x `h` averaged over squares of `s`, rounded to the
+/// nearest: what a reduced decode stands for (jpeg_dec's README, "A
+/// fraction of the size": "a box filter of the whole-size picture").
+/// Sizes here are multiples of `s`.
+fn box_down(plane: &[u8], w: usize, h: usize, s: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(w * h / (s * s));
+    for y in (0..h).step_by(s) {
+        for x in (0..w).step_by(s) {
+            let sum: usize = (0..s)
+                .flat_map(|dy| (0..s).map(move |dx| (dx, dy)))
+                .map(|(dx, dy)| usize::from(plane[(y + dy) * w + x + dx]))
+                .sum();
+            out.push(u8::try_from((sum + s * s / 2) / (s * s)).expect("a sample"));
+        }
+    }
+    out
+}
+
+/// ffmpeg's whole 4:2:0 picture of `w` x `h` (raw planes, as committed
+/// beside each JPEG) averaged to 1/s, plane by plane, as `Pic::planes`
+/// lays them out.
+pub(super) fn ffmpeg_reduced(yuv: &[u8], w: usize, h: usize, s: usize) -> Vec<u8> {
+    let (cw, ch) = (w / 2, h / 2);
+    let mut out = box_down(&yuv[..w * h], w, h, s);
+    out.extend(box_down(&yuv[w * h..w * h + cw * ch], cw, ch, s));
+    out.extend(box_down(&yuv[w * h + cw * ch..], cw, ch, s));
+    out
 }
 
 /// The largest difference between two runs of samples.

@@ -66,7 +66,7 @@
 // or a line starting `gpu: error` and a halt. `clocks` are mcycle from
 // the stage's first command to its FENCE's interrupt.
 //
-// What it shares with other GPU programs (the console, the device tree, the ring,
+// What it shares with album.c (the console, the device tree, the ring,
 // the interrupt) is in gpu.h.
 
 #include "gpu.h"

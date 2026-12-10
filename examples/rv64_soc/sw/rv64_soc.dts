@@ -39,7 +39,7 @@
 // has no H.264 in the GPU; a build with it needs a region of its own (6
 // slots, 8.4 MiB at this layout), which this tree does not have.
 //
-// examples/rv64_soc/sw/gpu_demo.c finds the GPU and the
+// examples/rv64_soc/sw/gpu_demo.c and album.c find the GPU and the
 // regions through the tree, by name, and place the framebuffers, the
 // surfaces, the ring and the slots in them; the simulations' smaller
 // raster and layout use the start of each.

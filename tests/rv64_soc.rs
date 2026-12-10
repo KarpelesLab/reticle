@@ -14,6 +14,8 @@
 //! | `the_two_engines_agree_on_the_whole_system` | every device built, on the event-driven and the compiled engine side by side, every net and memory element compared every clock: the core reads the GPU's ID and the decoder's ID and PARAMS, the decoder fetches from RAM through the arbiter, its interrupt reaches the core as PLIC source 11 | nothing |
 //! | `the_core_draws_and_plays_video_through_the_gpu` | `sw/gpu_demo.c` on the core draws, decodes a JPEG and three MPEG-2 pictures and flips between them through the GPU's ring; every frame of the pixel stream is a picture the reference renderer makes of the script and the decoded pictures, which match ffmpeg's | a RISC-V GCC, or clang with `ld.lld` |
 //! | `the_core_plays_the_whole_mpeg2_stream_through_the_gpu` (ignored) | the same with all ten pictures | the same |
+//! | `the_core_shows_a_photo_album_through_the_gpu` | `sw/album.c` on the core decodes two JPEGs at a reduced scale it chooses, then pans, zooms and crossfades them on the GPU's two display layers, a configuration a frame; every frame of the pixel stream is the next configuration as the reference renders it from the decoded pictures, which match ffmpeg's averaged | the same |
+//! | `the_core_shows_a_longer_photo_album_through_the_gpu` (ignored) | the same with 24 frames a phase rather than 4 | the same |
 //! | `the_board_memory_map_holds_the_board_build` | the device tree's memory and reserved regions hold the board build's framebuffers, photo surfaces, ring and each decoder's slots, apart, inside the board's 32 MiB, and leave Linux what README.md says | nothing |
 //! | `the_core_decodes_h264_through_the_device` | `sw/h264_bare.c` on the core decodes a P stream through `h264_accel`, interrupt-driven, and prints each frame's MD5, which matches ffmpeg's; the RAM stalls and the arbiter is checked every clock | the same |
 //! | `the_core_decodes_more_baseline_h264` (ignored) | the same for seven more streams | the same |
@@ -2390,6 +2392,8 @@ struct DemoRun {
     /// transfers of others it waited through.
     stall: Option<(u64, Vec<u64>)>,
     memory: String,
+    /// The display region's first bytes as RAM held them at the end.
+    display: Vec<u8>,
 }
 
 /// A decoder's slots in the simulations' layout: `[start, end)` as RAM
@@ -2401,15 +2405,17 @@ fn slots(region: (u64, u64), n: u64) -> (u64, u64) {
 }
 
 /// What a GPU program is given: its input at `STREAM_BOX`, its name on
-/// its lines (`gpu`), where the GPU may write and the core may
-/// not (RAM offsets, half-open).
+/// its lines (`gpu`, `album`), where the GPU may write and the core may
+/// not (RAM offsets, half-open), and how many bytes of the display
+/// region to keep at the end.
 struct GpuRun<'a> {
     boxed: &'a [u8],
     who: &'a str,
     gpu_writes: Vec<(u64, u64)>,
+    keep: usize,
 }
 
-/// Runs a GPU program (`sw/gpu_demo.c`) on `rv64_soc_sim`
+/// Runs a GPU program (`sw/gpu_demo.c`, `sw/album.c`) on `rv64_soc_sim`
 /// with its input in RAM, the RAM data port at `pace`, until it says it
 /// is done (or `cap` clocks pass), then two frames more so that the last
 /// picture is shown; decodes the pixel stream at every clock and copies
@@ -2512,6 +2518,8 @@ fn run_gpu(
         return Err(format!("{e}\nconsole:\n{text}"));
     }
     let instret = soc.instret();
+    let at = GPU_DISPLAY.0 - gpu::RAM_BASE;
+    let display = (0..run.keep as u64).map(|k| soc.byte(at + k)).collect();
     Ok(DemoRun {
         lines,
         frames: screen.frames,
@@ -2523,6 +2531,7 @@ fn run_gpu(
         gpu_writes: soc.writes[1],
         stall: soc.stall.as_ref().map(|s| (soc.refused, s.worst.clone())),
         memory: memory_use(),
+        display,
     })
 }
 
@@ -2646,6 +2655,7 @@ fn demo(
             boxed: &boxed,
             who: "gpu",
             gpu_writes,
+            keep: 0,
         },
         pace,
         cap,
@@ -2829,6 +2839,494 @@ fn play_demo(pictures: u64) {
     ];
     let results = jobs::map(&paces, |&(_, pace)| {
         demo(&design, &dir, &program, pictures, pace)
+    });
+    let mut failed = Vec::new();
+    for ((name, _), r) in paces.iter().zip(results) {
+        match r {
+            Ok(report) => println!("{name}: {report}"),
+            Err(e) => {
+                println!("{name}: {e}");
+                failed.push(format!("{name}: {e}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+// ---------------------------------------------------------------------------
+// A photo album on the display's layers, driven by a program on the core
+// ---------------------------------------------------------------------------
+
+/// The photographs `sw/album.c` is given: two of the JPEG corpus's
+/// generated pictures (`testdata/ip/jpeg/make.sh`: the Mandelbrot set,
+/// no photograph of anything), each beside ffmpeg's decode of it.
+const ALBUM_PHOTOS: [&str; 2] = ["jpeg/ff420_128x96_photo", "jpeg/ff420_192x256_portrait"];
+/// The scales the album must choose for them on the 64 x 48 screen with
+/// 64 x 64 slots (1/2^s): 128 x 96 at 1/2 is 64 x 48, the screen; 192 x
+/// 256 at 1/4 is 48 x 64, as tall as the screen and more.
+const ALBUM_SCALES: [u32; 2] = [1, 2];
+/// `sw/album.c`'s background.
+const C_ALBUM_BG: u16 = 0x18E3;
+/// The most a reduced picture's sample may differ from ffmpeg's whole
+/// picture averaged over the same squares: `tests/ip_gpu2d.rs`'s figure
+/// for its album at 1/2, kept for 1/4 too, twice what was measured here
+/// (3 for both pictures, at 1/2 and at 1/4, on 10 December 2026).
+/// jpeg_dec's README holds its reduced decode within 1 of libjpeg's
+/// scaled decode, and its whole decode within 2 of ffmpeg's; a box
+/// average of ffmpeg's picture is a third way of reducing, so the bound
+/// is looser than either.
+const REDUCED_TOLERANCE: u8 = 6;
+
+/// A JPEG's size from its frame header (SOF0, SOF1 or SOF2), as
+/// `sw/gpu.h`'s `jpeg_size` reads it.
+fn jpeg_size(s: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 2;
+    while i + 9 <= s.len() {
+        if s[i] != 0xFF {
+            return None;
+        }
+        let seg = usize::from(s[i + 2]) << 8 | usize::from(s[i + 3]);
+        if matches!(s[i + 1], 0xC0..=0xC2) {
+            let h = u32::from(s[i + 5]) << 8 | u32::from(s[i + 6]);
+            let w = u32::from(s[i + 7]) << 8 | u32::from(s[i + 8]);
+            return Some((w, h));
+        }
+        i += 2 + seg;
+    }
+    None
+}
+
+/// A dimension at scale s, as jpeg_dec writes it: ceil(n / 2^s).
+fn album_scaled(n: u32, s: u32) -> u32 {
+    (n + (1 << s) - 1) >> s
+}
+
+/// `sw/album.c`'s `choose_scale`, written again from its comment: the
+/// smallest picture that still covers the screen across or down, then
+/// smaller still while the slot (`lw` x `lh`) cannot hold it.
+fn album_scale(w: u32, h: u32, screen: (u32, u32), slot: (u32, u32)) -> Option<u32> {
+    let mut s = 0;
+    while s < 3 && (album_scaled(w, s + 1) >= screen.0 || album_scaled(h, s + 1) >= screen.1) {
+        s += 1;
+    }
+    while s <= 3 && (album_scaled(w, s) > slot.0 || album_scaled(h, s) > slot.1) {
+        s += 1;
+    }
+    (s <= 3).then_some(s)
+}
+
+/// A photograph as the album shows it: its decoded size is its surface's.
+#[derive(Clone, Copy)]
+struct AlbumPhoto {
+    surface: gpu::Surface,
+}
+
+/// 1x and 2x as layer steps, 1.16.
+const ONE: i64 = 0x1_0000;
+const HALF: i64 = 0x8000;
+
+/// `sw/album.c`'s `frame_config`, written again: frame f's background and
+/// two layers, P frames a phase, on a w x h screen.
+fn album_frame(f: u32, p: u32, screen: (u32, u32), a: &AlbumPhoto, b: &AlbumPhoto) -> gpu::Layers {
+    let lerp = |x: i64, y: i64, k: i64| x + (y - x) * k / i64::from(p);
+    let frac = |n: u32, num: i64, den: i64| (i64::from(n) << 16) * num / den;
+    let view = |ph: &AlbumPhoto, alpha: i64, step: i64, cx: i64, cy: i64| gpu::Layer {
+        en: true,
+        bil: true,
+        alpha: u8::try_from(alpha).expect("an alpha"),
+        surface: Some(ph.surface),
+        ox: i32::try_from(cx - i64::from(screen.0) * step / 2).expect("16.16"),
+        oy: i32::try_from(cy - i64::from(screen.1) * step / 2).expect("16.16"),
+        sx: u32::try_from(step).expect("1.16"),
+        sy: u32::try_from(step).expect("1.16"),
+    };
+    let (aw, ah) = (a.surface.w, a.surface.h);
+    let (bw, bh) = (b.surface.w, b.surface.h);
+    let (ax0, ay0) = (frac(aw, 1, 2), frac(ah, 1, 2));
+    let (ax1, ay1) = (frac(aw, 5, 8), frac(ah, 3, 8));
+    let (ax2, ay2) = (frac(aw, 3, 8), frac(ah, 5, 8));
+    let (bx0, by0) = (frac(bw, 1, 2), frac(bh, 3, 8));
+    let (bx1, by1) = (frac(bw, 1, 2), frac(bh, 5, 8));
+    let off = gpu::Layer::default();
+    let l = if f == 0 {
+        [view(a, 255, ONE, ax0, ay0), off]
+    } else {
+        let k = i64::from((f - 1) % p + 1);
+        match (f - 1) / p {
+            0 => [
+                view(
+                    a,
+                    255,
+                    lerp(ONE, HALF, k),
+                    lerp(ax0, ax1, k),
+                    lerp(ay0, ay1, k),
+                ),
+                off,
+            ],
+            1 => [
+                view(a, 255, HALF, lerp(ax1, ax2, k), lerp(ay1, ay2, k)),
+                off,
+            ],
+            2 => [
+                view(a, 255, HALF, ax2, ay2),
+                view(b, lerp(0, 255, k), HALF, bx0, by0),
+            ],
+            _ => [
+                off,
+                view(
+                    b,
+                    255,
+                    lerp(HALF, ONE, k),
+                    lerp(bx0, bx1, k),
+                    lerp(by0, by1, k),
+                ),
+            ],
+        }
+    };
+    gpu::Layers { bg: C_ALBUM_BG, l }
+}
+
+/// Holds the frames of the pixel stream to one configuration a frame:
+/// after the border (the display off), frame b + k must be configuration
+/// k's picture for every k, none missed and none shown twice, and every
+/// frame after the last must be the last. Returns how many border frames
+/// came first and how many frames showed the last configuration.
+fn one_configuration_a_frame(
+    frames: &[Vec<u16>],
+    images: &[Vec<u16>],
+    width: usize,
+    border: u16,
+) -> Result<(usize, usize), String> {
+    let b = frames
+        .iter()
+        .position(|f| f.iter().any(|&p| p != border))
+        .ok_or("the display showed nothing but the border")?;
+    let differ = |f: &Vec<u16>, img: &Vec<u16>| {
+        let at = f.iter().zip(img).position(|(x, y)| x != y).unwrap_or(0);
+        format!("({}, {})", at % width, at / width)
+    };
+    for (k, img) in images.iter().enumerate() {
+        let Some(f) = frames.get(b + k) else {
+            return Err(format!(
+                "{} frames after the border for {} configurations",
+                frames.len() - b,
+                images.len()
+            ));
+        };
+        if f != img {
+            let which = images.iter().position(|i| i == f).map_or_else(
+                || "no configuration's picture: a wrong, torn or late frame".to_owned(),
+                |o| format!("configuration {o}'s picture: a frame missed or shown twice"),
+            );
+            return Err(format!(
+                "frame {} is not configuration {k}'s picture (first pixel differing {}); it is {which}",
+                b + k,
+                differ(f, img)
+            ));
+        }
+    }
+    let last = images.last().ok_or("no configuration")?;
+    for (n, f) in frames.iter().enumerate().skip(b + images.len()) {
+        if f != last {
+            return Err(format!(
+                "frame {n}, after the last configuration, is not its picture (first pixel \
+                 differing {})",
+                differ(f, last)
+            ));
+        }
+    }
+    Ok((b, frames.len() - b - images.len()))
+}
+
+/// One run of the album, every check applied; returns the report.
+fn album(
+    design: &Design,
+    dir: &Path,
+    program: &[u8],
+    per_phase: u32,
+    pace: Pace,
+) -> Result<String, String> {
+    let mut photos = Vec::new();
+    for name in ALBUM_PHOTOS {
+        let (Some(jpg), Some(yuv)) = (
+            testdata(&format!("{name}.jpg")),
+            testdata(&format!("{name}.yuv")),
+        ) else {
+            return Ok("skipped: no test pictures".into());
+        };
+        photos.push((name, jpg, yuv));
+    }
+    let configs = 1 + 4 * per_phase;
+    let mut boxed = b"ALBUM001".to_vec();
+    boxed.extend_from_slice(&u64::from(per_phase).to_le_bytes());
+    boxed.extend_from_slice(&(photos.len() as u64).to_le_bytes());
+    for (_, jpg, _) in &photos {
+        boxed.extend_from_slice(&(jpg.len() as u64).to_le_bytes());
+        boxed.extend_from_slice(jpg);
+        boxed.resize(boxed.len().next_multiple_of(8), 0);
+    }
+    // Where the program places things in the display's region: the two
+    // 64 x 48 framebuffers, two photo surfaces as large as a slot holds
+    // (64 x 64), the ring.
+    let screen = (RASTER.h[0] as u32, RASTER.v[0] as u32);
+    let slot_px = (SIM_LAYOUT.tw * 32, SIM_LAYOUT.th * 32);
+    let surf_bytes = (u64::from(slot_px.0) * 2 * u64::from(slot_px.1)).next_multiple_of(4096);
+    let surf = [
+        GPU_DISPLAY.0 + 2 * FB_BYTES,
+        GPU_DISPLAY.0 + 2 * FB_BYTES + surf_bytes,
+    ];
+    let ring = surf[1] + surf_bytes;
+    let off = |a: u64| a - gpu::RAM_BASE;
+    let frame_clocks = RASTER.h.iter().sum::<u64>() * RASTER.v.iter().sum::<u64>();
+    let cap = limit(
+        "RETICLE_RV64_SOC_CYCLES",
+        4_000_000 + 2 * frame_clocks * u64::from(configs),
+    );
+    let run = run_gpu(
+        design,
+        dir,
+        program,
+        GpuRun {
+            boxed: &boxed,
+            who: "album",
+            // The GPU writes the photo surfaces and JPEG's slots, nothing
+            // else; the core never writes them (it writes the ring).
+            gpu_writes: vec![(off(surf[0]), off(ring)), slots(GPU_JPEG, GPU_SLOTS[0])],
+            keep: usize::try_from(ring - GPU_DISPLAY.0).expect("small"),
+        },
+        pace,
+        cap,
+    )?;
+    let text = run.lines.join("\n");
+    let has = |want: &str| -> Result<(), String> {
+        if run.lines.iter().any(|l| l == want) {
+            Ok(())
+        } else {
+            Err(format!("no line `{want}`; console:\n{text}"))
+        }
+    };
+    let find = |prefix: &str| -> Result<&String, String> {
+        run.lines
+            .iter()
+            .find(|l| l.starts_with(prefix))
+            .ok_or_else(|| format!("no line `{prefix}...`; console:\n{text}"))
+    };
+    has(&gpu_found("album"))?;
+    has(&gpu_registers("album"))?;
+    has(&format!(
+        "album: fb {:#x} {:#x} photos {:#x} {:#x} stride {} ring {ring:#x}",
+        GPU_DISPLAY.0,
+        GPU_DISPLAY.0 + FB_BYTES,
+        surf[0],
+        surf[1],
+        2 * slot_px.0
+    ))?;
+    // Each photograph's scale, chosen from its size and the screen's, and
+    // the time its decode and blit took.
+    let mut shown = Vec::new();
+    let mut decoded = Vec::new();
+    for (k, (name, jpg, _)) in photos.iter().enumerate() {
+        let (w, h) = jpeg_size(jpg).ok_or_else(|| format!("{name}: no frame header"))?;
+        let s = album_scale(w, h, screen, slot_px).ok_or("a photograph too large")?;
+        if s != ALBUM_SCALES[k] {
+            return Err(format!(
+                "{name}: scale 1/{} chosen, not 1/{}",
+                1 << s,
+                1 << ALBUM_SCALES[k]
+            ));
+        }
+        let (pw, ph) = (album_scaled(w, s), album_scaled(h, s));
+        has(&format!(
+            "album: photo {k} {w}x{h}, {} bytes, at 1/{}: {pw}x{ph}",
+            jpg.len(),
+            1 << s
+        ))?;
+        decoded.push(
+            word_after(find(&format!("album: photo {k} decoded in "))?, "in")
+                .unwrap_or("?")
+                .to_owned(),
+        );
+        shown.push((
+            AlbumPhoto {
+                surface: gpu::Surface {
+                    base: surf[k],
+                    stride: 2 * slot_px.0,
+                    w: pw,
+                    h: ph,
+                },
+            },
+            (w, h, s),
+        ));
+    }
+    let done = find("album: done")?;
+    let want_done = format!("album: done, {configs} configurations, frames ");
+    if !done.starts_with(&want_done)
+        || !done.ends_with(&format!(", underruns 0, status 0x30, irqs {}", configs + 2))
+    {
+        return Err(format!(
+            "`{done}`: not {configs} configurations, no underrun, STATUS the display on in \
+             layer mode and nothing else, and {} interrupts (two FENCEs, a FLIP each)",
+            configs + 2
+        ));
+    }
+    let cost = find("album: a frame ")?.clone();
+    // The pictures the GPU took, at their scales, against ffmpeg's whole
+    // pictures averaged.
+    if run.pics.len() != 2 || run.pics.iter().any(|p| p.dec != 0) {
+        return Err(format!(
+            "the GPU took {} pictures, not 2 JPEG ones",
+            run.pics.len()
+        ));
+    }
+    let mut within = Vec::new();
+    for ((p, (ph, (w, h, s))), (name, _, yuv)) in run.pics.iter().zip(&shown).zip(&photos) {
+        if (p.w, p.h, p.fmt) != (ph.surface.w, ph.surface.h, 1) {
+            return Err(format!(
+                "{name} at 1/{}: {}x{} format {}, not {}x{} 4:2:0",
+                1 << s,
+                p.w,
+                p.h,
+                p.fmt,
+                ph.surface.w,
+                ph.surface.h
+            ));
+        }
+        let want = gpu::ffmpeg_reduced(yuv, *w as usize, *h as usize, 1 << s);
+        let d = gpu::max_diff(&p.planes(), &want);
+        if d > REDUCED_TOLERANCE {
+            return Err(format!(
+                "{name} at 1/{}: {d} from ffmpeg's picture averaged, more than {REDUCED_TOLERANCE}",
+                1 << s
+            ));
+        }
+        within.push(d);
+    }
+    // The surfaces: each picture blitted 1:1 by the reference, and RAM's
+    // surfaces the same, pixel for pixel.
+    let keep = usize::try_from(ring - GPU_DISPLAY.0).expect("small");
+    let mut mem = gpu::Mem {
+        base: GPU_DISPLAY.0,
+        bytes: vec![0; keep],
+    };
+    let ram = gpu::Mem {
+        base: GPU_DISPLAY.0,
+        bytes: run.display.clone(),
+    };
+    for (k, (p, (ph, _))) in run.pics.iter().zip(&shown).enumerate() {
+        let whole = gpu::Rect {
+            x: 0,
+            y: 0,
+            w: i64::from(p.w),
+            h: i64::from(p.h),
+        };
+        mem.yuv_blit(&ph.surface, p, whole, whole, false, 2);
+        if let Some(at) = mem
+            .image(&ph.surface)
+            .iter()
+            .zip(ram.image(&ph.surface))
+            .position(|(a, b)| *a != b)
+        {
+            return Err(format!(
+                "photo {k}'s surface differs from the reference's blit at pixel ({}, {})",
+                at as u32 % p.w,
+                at as u32 / p.w
+            ));
+        }
+    }
+    // Every frame of the stream: the configuration due, rendered by the
+    // reference from those surfaces.
+    let images: Vec<Vec<u16>> = (0..configs)
+        .map(|f| {
+            album_frame(f, per_phase, screen, &shown[0].0, &shown[1].0)
+                .frame(&mem, screen.0, screen.1)
+        })
+        .collect();
+    let (border, after) = one_configuration_a_frame(&run.frames, &images, screen.0 as usize, 0)?;
+    Ok(format!(
+        "{} frames of the stream: {border} of the border, then the {configs} configurations \
+         one a frame, then the last {after} more; the pictures within {within:?} of ffmpeg's \
+         averaged; decoded and blitted in {} clocks; `{cost}`; `{done}`; {} clocks simulated, \
+         {} instructions, in {:.1} s ({:.0} clocks a second); GPU {} transfers ({} \
+         writes){}; {}",
+        run.frames.len(),
+        decoded.join(" and "),
+        run.simulated,
+        run.instret,
+        run.secs,
+        run.simulated as f64 / run.secs.max(1e-9),
+        run.gpu_transfers,
+        run.gpu_writes,
+        run.stall
+            .as_ref()
+            .map_or(String::new(), |(r, worst)| format!(
+                "; RAM refused {r} clocks; the most transfers of others each master (core, \
+             h264_accel, GPU) waited through: {worst:?}"
+            )),
+        run.memory
+    ))
+}
+
+/// `sw/album.c` on the core, through the GPU's ring and its layer
+/// registers only: two photographs decoded at a scale the program chooses
+/// from each one's size and the screen's (DEC_START's JPEG scale), each
+/// blitted into its own surface; then the display in layer mode, one
+/// configuration a frame, committed at vertical blanking on the FLIP
+/// interrupt — photo A zoomed from 1x to 2x and panned by sub-pixel
+/// steps on layer 0, photo B crossfaded over it on layer 1 by its alpha,
+/// then A taken away and B zoomed back out to 1x and panned. The pixel
+/// stream is decoded at every clock; after the border, frame k must be
+/// configuration k exactly as the reference renders it from the decoded
+/// pictures (`tests/rv64_soc/gpu.rs`, written from gpu2d's README), so
+/// every configuration is shown, whole, for exactly one frame, in order;
+/// the decoded pictures are held to ffmpeg's whole pictures averaged
+/// (`REDUCED_TOLERANCE`), and the surfaces in RAM to the reference's
+/// blits pixel for pixel; the program's lines about the device, the
+/// scales and the end are checked; every write on the RAM data port is
+/// checked for who made it.
+///
+/// Would catch: a scale chosen wrong, or DEC_START's scale field encoded
+/// wrong (the picture's size, the jpeg_dec layout check); a layer
+/// register written wrong or in the wrong field (origin, step, alpha,
+/// size, stride, base: the frame would differ from the reference's); a
+/// commit taken a frame late or early, or the program missing a frame
+/// (a configuration shown twice); the FLIP interrupt not reaching the
+/// core (no end); the device tree's regions and the program disagreeing.
+/// Would not catch: what gpu2d's own tests check and this does not repeat
+/// (every corner of the layers' arithmetic, clamping, steps near 2), a
+/// reduced decode wrong by less than the tolerance, a step or origin
+/// wrong by so little that no sample moves by 1/256 of a pixel over the
+/// 48 lines (planted: DY one 65 536th too large passed; 1/256 too large
+/// failed at configuration 0), the layers' memory bandwidth at the
+/// board's size (the simulations' 64 x 48 raster with RAM answering at
+/// once, or stalling, never runs short), or anything on a part.
+///
+/// Four frames a phase, 17 configurations; twice, at most
+/// `RETICLE_TEST_JOBS` at once: RAM answering at once, for the clocks,
+/// and refusing three clocks in ten, the arbiter's bounds checked.
+#[test]
+fn the_core_shows_a_photo_album_through_the_gpu() {
+    show_album(4);
+}
+
+/// The same with 24 frames a phase: 97 configurations, finer steps.
+#[test]
+#[ignore = "a few minutes: a longer album, twice"]
+fn the_core_shows_a_longer_photo_album_through_the_gpu() {
+    show_album(24);
+}
+
+fn show_album(per_phase: u32) {
+    let Some(dir) = example() else { return };
+    let Some(program) = bare_program(&dir, "album.c") else {
+        return;
+    };
+    let design = design_of(&dir, Some(Top::Sim));
+    let paces = [
+        ("RAM answering at once", Pace::Now),
+        ("RAM stalling", Pace::Stall(7)),
+    ];
+    let results = jobs::map(&paces, |&(_, pace)| {
+        album(&design, &dir, &program, per_phase, pace)
     });
     let mut failed = Vec::new();
     for ((name, _), r) in paces.iter().zip(results) {

@@ -1,4 +1,4 @@
-// bare.S -- the entry of the bare-metal programs (h264_bare.c,
+// bare.S -- the entry of the bare-metal programs (h264_bare.c, album.c,
 // gpu_demo.c), at the start of RAM.
 //
 // The boot ROM's stub jumps here in M mode with a0 = the hart ID and
