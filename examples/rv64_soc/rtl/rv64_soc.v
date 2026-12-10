@@ -1,7 +1,8 @@
 // rv64_soc — a Linux-shaped RISC-V system from the IP library.
 //
 // The processor is `rv64imac` (RV64IMAC, M/S/U, Sv39), the platform
-// devices are `riscv_clint`, `riscv_plic` and `uart16550`, and the 2D GPU
+// devices are `riscv_clint`, `riscv_plic` and `uart16550`, the random
+// number generator is `trng` (EN_TRNG, on by default), and the 2D GPU
 // `gpu2d` owns the display and the video decoders (JPEG and MPEG-2 by
 // default, H.264 Baseline as a build option), all from the Reticle IP
 // library through `reticle.proj`. The CPU never talks to a decoder: it
@@ -27,8 +28,8 @@
 //
 // Modules:
 //
-//   rv64_soc           the system: rv64_soc_base, the GPU and, if built,
-//                      rv64_soc_h264, joined by their register ports,
+//   rv64_soc           the system: rv64_soc_base, the GPU, the TRNG and,
+//                      if built, rv64_soc_h264, joined by their register ports,
 //                      master ports and interrupt lines. Its parameters'
 //                      defaults are the target board's build: the
 //                      720 x 1280 panel's raster, decoder frames laid
@@ -72,6 +73,8 @@
 //   0x1001_0000  H.264      4 KiB window: h264_accel's registers, when
 //                           EN_H264_ACCEL builds it (else reads zero)
 //   0x1002_0000  GPU        4 KiB window: gpu2d's registers
+//   0x1003_0000  TRNG       4 KiB window: trng's registers, when EN_TRNG
+//                           builds it (else reads zero)
 //   0x8000_0000  RAM        2^RAM_ABITS bytes, through the ram_* ports
 //   anything else           answers at once: reads zero, writes dropped
 //
@@ -96,6 +99,7 @@
 //   PLIC source 10  the UART's irq  (QEMU virt's UART0 line is 10 too)
 //   PLIC source 11  h264_accel's irq, a level (0 when it is not built)
 //   PLIC source 12  the GPU's irq, a level
+//   PLIC source 13  the TRNG's irq, a level (0 when it is not built)
 //
 // `mtime` counts the clocks in which the CLINT's `tick` is high; `tick`
 // is high one clock in TICK_DIV. The core's `time` CSR reads the same
@@ -162,7 +166,21 @@ module rv64_soc #(
     parameter GPU_RUN   = 16,
     // h264_accel as a device of the core at 0x1001_0000, PLIC source 11,
     // arbiter master 1: the interim arrangement. 0 builds nothing of it.
-    parameter EN_H264_ACCEL = 0
+    parameter EN_H264_ACCEL = 0,
+    // The random number generator `trng` at 0x1003_0000, PLIC source 13
+    // (README.md, "The random number generator"). On by default: without
+    // it nothing in the system has any entropy, and it costs no master
+    // port and a few per cent of the part. 0 builds nothing of it.
+    parameter EN_TRNG       = 1,
+    // Its raw-sample divider out of reset (trng's SAMPLE_DIV; DIV can be
+    // changed at run time). ip/crypto/trng/README.md has where the
+    // default comes from.
+    parameter TRNG_DIV      = 64,
+    // 1 replaces the ring oscillators with trng's deterministic
+    // simulation stand-in: NO ENTROPY. Only the simulation tops below set
+    // it; the board build (this module's defaults) never does, and
+    // tests/rv64_soc.rs checks that it does not.
+    parameter TRNG_STANDIN_NOT_ENTROPY = 0
 ) (
     input  wire                 clk,
     input  wire                 rst_n,
@@ -223,6 +241,13 @@ module rv64_soc #(
     wire [7:0]  gpu_m_be;
     wire        gpu_irq;
 
+    wire        trng_s_req, trng_s_we;
+    wire [11:0] trng_s_addr;
+    wire [63:0] trng_s_wdata, trng_s_rdata;
+    wire [7:0]  trng_s_be;
+    wire        trng_s_ready;
+    wire        trng_irq;
+
     rv64_soc_base #(
         .ROM_FILE  (ROM_FILE),
         .RAM_ABITS (RAM_ABITS),
@@ -273,7 +298,15 @@ module rv64_soc #(
         .gpu_m_be     (gpu_m_be),
         .gpu_m_rdata  (gpu_m_rdata),
         .gpu_m_ready  (gpu_m_ready),
-        .gpu_irq      (gpu_irq)
+        .gpu_irq      (gpu_irq),
+        .trng_s_req   (trng_s_req),
+        .trng_s_we    (trng_s_we),
+        .trng_s_addr  (trng_s_addr),
+        .trng_s_wdata (trng_s_wdata),
+        .trng_s_be    (trng_s_be),
+        .trng_s_rdata (trng_s_rdata),
+        .trng_s_ready (trng_s_ready),
+        .trng_irq     (trng_irq)
     );
 
     // The GPU: gpu2d with a 64-bit slave port, 32 address bits (RAM is at
@@ -369,6 +402,43 @@ module rv64_soc #(
             assign h264_irq     = 1'b0;
         end
     endgenerate
+
+    // The random number generator, at trng's defaults but the sample
+    // divider: SHA-256 over 512 raw samples a block, the SP 800-90B
+    // cutoffs its README derives. Its Zkr-shaped seed port is not wired
+    // yet: the core has no `seed` CSR (0x015), and a later change gives
+    // it one and connects `seed`/`seed_rd` here. Until then the port
+    // holds the one word it takes and nothing reads it.
+    generate
+        if (EN_TRNG) begin : trng_on
+            wire [31:0] seed;
+            trng #(
+                .SAMPLE_DIV          (TRNG_DIV),
+                .STANDIN_NOT_ENTROPY (TRNG_STANDIN_NOT_ENTROPY)
+            ) rng (
+                .clk       (clk),
+                .rst_n     (rst_n),
+                .req       (trng_s_req),
+                .we        (trng_s_we),
+                .addr      (trng_s_addr),
+                .wdata     (trng_s_wdata),
+                .be        (trng_s_be),
+                .rdata     (trng_s_rdata),
+                .ready     (trng_s_ready),
+                .irq       (trng_irq),
+                .seed      (seed),
+                .seed_rd   (1'b0),
+                .raw       (),
+                .raw_valid ()
+            );
+        end else begin : trng_off
+            // Nothing at 0x1003_0000: an access answered at once, reading
+            // zero; no interrupt.
+            assign trng_s_rdata = 64'd0;
+            assign trng_s_ready = trng_s_req;
+            assign trng_irq     = 1'b0;
+        end
+    endgenerate
 endmodule
 
 // rv64_soc_sim — rv64_soc as the simulations build it.
@@ -391,6 +461,11 @@ endmodule
 //               programs' sizing by each decoder's own rows is exercised;
 //               the board's are 1 440 and 648 KiB. The slots are the
 //               board's: JPEG 2, MPEG-2 4.
+//
+//   trng        its simulation stand-in (TRNG_STANDIN_NOT_ENTROPY): no
+//               ring can be simulated. NOT ENTROPY; the registers say so.
+//               A raw sample every clock (TRNG_DIV 1), so that the
+//               start-up test and a block take a few thousand clocks.
 //
 // Everything else is rv64_soc's default build: JPEG and MPEG-2, LINES 4,
 // GPU_RUN 16, no h264_accel.
@@ -432,7 +507,9 @@ module rv64_soc_sim (
         .MPEG2_TH      (2),
         .H264_TW       (5),
         .H264_TH       (2),
-        .EN_H264_ACCEL (0)
+        .EN_H264_ACCEL (0),
+        .TRNG_DIV      (1),
+        .TRNG_STANDIN_NOT_ENTROPY (1)
     ) soc (
         .clk         (clk),
         .rst_n       (rst_n),
@@ -501,7 +578,9 @@ module rv64_soc_sim_h264 (
         .MPEG2_TH      (2),
         .H264_TW       (5),
         .H264_TH       (2),
-        .EN_H264_ACCEL (1)
+        .EN_H264_ACCEL (1),
+        .TRNG_DIV      (1),
+        .TRNG_STANDIN_NOT_ENTROPY (1)
     ) soc (
         .clk         (clk),
         .rst_n       (rst_n),
@@ -610,7 +689,7 @@ endmodule
 // the core, the boot ROM, the CLINT, the PLIC, the UART, the address
 // decoders, and the arbiter in front of the RAM data port. The h264_*
 // ports are where rv64_soc joins h264_accel (or its absence), the gpu_*
-// ports where it joins the GPU.
+// ports where it joins the GPU, the trng_* ports the TRNG.
 module rv64_soc_base #(
     parameter ROM_FILE  = "sw/bootrom.hex",
     parameter RAM_ABITS = 26,
@@ -673,7 +752,18 @@ module rv64_soc_base #(
     output wire [63:0]          gpu_m_rdata,
     output wire                 gpu_m_ready,
 
-    input  wire                 gpu_irq
+    input  wire                 gpu_irq,
+
+    // The TRNG's register port and interrupt.
+    output wire                 trng_s_req,
+    output wire                 trng_s_we,
+    output wire [11:0]          trng_s_addr,
+    output wire [63:0]          trng_s_wdata,
+    output wire [7:0]           trng_s_be,
+    input  wire [63:0]          trng_s_rdata,
+    input  wire                 trng_s_ready,
+
+    input  wire                 trng_irq
 );
     // -----------------------------------------------------------------
     // The core
@@ -775,6 +865,7 @@ module rv64_soc_base #(
     wire d_uart  = dmem_addr[63:8]  == 56'h10_0000;
     wire d_h264  = dmem_addr[63:12] == 52'h1_0010;
     wire d_gpu   = dmem_addr[63:12] == 52'h1_0020;
+    wire d_trng  = dmem_addr[63:12] == 52'h1_0030;
     wire d_ram   = dmem_addr[63:RAM_ABITS] == RAM_BASE[63:RAM_ABITS];
 
     wire m_ram   = h264_m_addr[63:RAM_ABITS] == RAM_BASE[63:RAM_ABITS];
@@ -909,7 +1000,7 @@ module rv64_soc_base #(
     );
 
     wire        uart_irq;
-    wire [31:1] sources = {18'd0, gpu_irq, h264_irq, uart_irq, 9'd0};
+    wire [31:1] sources = {17'd0, trng_irq, gpu_irq, h264_irq, uart_irq, 9'd0};
 
     wire [63:0] plic_rdata;
     wire        plic_ready;
@@ -971,6 +1062,12 @@ module rv64_soc_base #(
     assign gpu_s_wdata  = dmem_wdata;
     assign gpu_s_be     = dmem_be;
 
+    assign trng_s_req   = dmem_req & d_trng;
+    assign trng_s_we    = dmem_we;
+    assign trng_s_addr  = dmem_addr[11:0];
+    assign trng_s_wdata = dmem_wdata;
+    assign trng_s_be    = dmem_be;
+
     // -----------------------------------------------------------------
     // Answers
     // -----------------------------------------------------------------
@@ -985,14 +1082,16 @@ module rv64_soc_base #(
                         d_plic  ? plic_ready   :
                         d_uart  ? uart_ready   :
                         d_h264  ? h264_s_ready :
-                        d_gpu   ? gpu_s_ready  : 1'b1;
+                        d_gpu   ? gpu_s_ready  :
+                        d_trng  ? trng_s_ready : 1'b1;
     assign dmem_rdata = d_ram   ? ram_d_rdata  :
                         d_rom   ? rom_dq       :
                         d_clint ? clint_rdata  :
                         d_plic  ? plic_rdata   :
                         d_uart  ? uart_rdata   :
                         d_h264  ? h264_s_rdata :
-                        d_gpu   ? gpu_s_rdata  : 64'd0;
+                        d_gpu   ? gpu_s_rdata  :
+                        d_trng  ? trng_s_rdata : 64'd0;
 endmodule
 
 // rv64_soc_ram_arbiter — N masters onto one RAM port: one master first,

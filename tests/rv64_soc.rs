@@ -6,7 +6,8 @@
 //!
 //! | Test | What it shows | Needs |
 //! |------|---------------|-------|
-//! | `the_project_resolves_and_elaborates` | the manifest builds from the six library packages it names (and what they depend on) and `rtl/rv64_soc.v` | nothing |
+//! | `the_project_resolves_and_elaborates` | the manifest builds from the seven library packages it names (and what they depend on) and `rtl/rv64_soc.v`; the board build's TRNG is its eight rings and never the simulation stand-in | nothing |
+//! | `trng::the_core_reads_words_from_the_trng`, `trng::the_two_engines_agree_on_the_system_with_the_trng` | the TRNG at 0x1003_0000 and PLIC source 13 from the core, on the compiled engine and on both side by side (`tests/rv64_soc/trng.rs`; the stand-in, so nothing about entropy) | nothing |
 //! | `the_ram_arbiter_keeps_its_policy_for_any_number_of_masters` | the RAM arbiter alone, round robin and with a priority master, against a model of its policy, every master's bound reached and kept | nothing |
 //! | `the_display_keeps_its_margin_beside_a_busy_core` | with the RAM shaped like the board's SDRAM and the core copying flat out, no display line late with the GPU first, and lines late with round robin | nothing |
 //! | `the_display_margin_measured_longer` (ignored) | the same over more frames and run lengths, for the README's table | nothing |
@@ -83,6 +84,11 @@ mod jobs;
 /// The GPU's reference renderer, frame layout and pixel-stream decoder.
 #[path = "rv64_soc/gpu.rs"]
 mod gpu;
+
+/// The random number generator from the core, and on both engines: its
+/// own tests, listed in that file.
+#[path = "rv64_soc/trng.rs"]
+mod trng;
 
 /// Main memory: 2^26 bytes at 0x8000_0000, as `RAM_ABITS` defaults. The
 /// RAM ports carry the offset into it, so RAM index 0 is 0x8000_0000.
@@ -279,6 +285,8 @@ fn the_project_resolves_and_elaborates() {
             "mpeg2_dec",
             "ram_wrapper",
             "gpu2d",
+            "sha256",
+            "trng",
             "rv64_soc",
         ]
     );
@@ -298,6 +306,22 @@ fn the_project_resolves_and_elaborates() {
         design.top_module().expect("a top").name.as_str(),
         "rv64_soc"
     );
+    // The board build's TRNG is the rings, never the simulation stand-in.
+    // A stand-in reached by mistake would be a module of that name and a
+    // `trng` elaborated with STANDIN_NOT_ENTROPY 1.
+    let names: Vec<&str> = design
+        .modules
+        .iter()
+        .map(|(_, m)| m.name.as_str())
+        .collect();
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("standin") || n.contains("STANDIN_NOT_ENTROPY_1")),
+        "the board build has the stand-in: {names:?}"
+    );
+    let rings = names.iter().filter(|n| n.starts_with("trng_ring$")).count();
+    assert_eq!(rings, 8, "eight rings of eight lengths: {names:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -638,6 +662,9 @@ struct Soc<'d> {
     /// The two device windows outside `rv64_soc_base`.
     h264: Window,
     gpu: Window,
+    /// With `Top::Base`, the TRNG's join (`trng_s_req`, `trng_s_ready`),
+    /// answered as nothing is, as the other two windows are.
+    trng: Option<(NetHandle, NetHandle)>,
     arb_req: NetHandle,
     arb_gnt: NetHandle,
     /// Transfers on each device's master port (h264_accel, the GPU), and
@@ -817,6 +844,7 @@ impl<'d> Soc<'d> {
         };
         let h264 = Window::new(&sim, &format!("{}h264_", top.soc()));
         let gpu = Window::new(&sim, &format!("{}gpu_", top.soc()));
+        let trng = (top == Top::Base).then(|| (net("trng_s_req"), net("trng_s_ready")));
         let arb_req = net(&format!("{base}arb.req"));
         let arb_gnt = net(&format!("{base}arb.gnt"));
         let mut soc = Soc {
@@ -833,6 +861,7 @@ impl<'d> Soc<'d> {
             echo: std::env::var_os("RETICLE_RV64_SOC_ECHO").is_some(),
             h264,
             gpu,
+            trng,
             arb_req,
             arb_gnt,
             transfers: [0; 2],
@@ -860,6 +889,14 @@ impl<'d> Soc<'d> {
         soc.sim.set(soc.io.uart_rx, Logic::from_u64(1, 1));
         if top == Top::Base {
             for (n, w) in soc.h264.outputs().into_iter().chain(soc.gpu.outputs()) {
+                soc.sim.set(n, Logic::from_u64(0, w));
+            }
+            for (name, w) in [("trng_s_rdata", 64), ("trng_s_ready", 1), ("trng_irq", 1)] {
+                let path = format!("{}.{name}", soc.sim.top_name());
+                let n = soc
+                    .sim
+                    .net(&path)
+                    .unwrap_or_else(|| panic!("no net {path}"));
                 soc.sim.set(n, Logic::from_u64(0, w));
             }
         }
@@ -1005,6 +1042,10 @@ impl<'d> Soc<'d> {
             for w in [&self.h264, &self.gpu] {
                 let req = self.sim.get(w.s_req).to_u64().expect("two-state");
                 self.sim.set(w.s_ready, Logic::from_u64(req, 1));
+            }
+            if let Some((req, ready)) = self.trng {
+                let req = self.sim.get(req).to_u64().expect("two-state");
+                self.sim.set(ready, Logic::from_u64(req, 1));
             }
         } else {
             for (k, w) in [self.h264.m_req, self.gpu.m_req].into_iter().enumerate() {

@@ -3,7 +3,8 @@
 # display and the video decoders (JPEG and MPEG-2; H.264 as an option),
 # all from the Reticle IP library in this repository's ip/ directory, and
 # a boot ROM holding a reset stub and the device tree. The H.264 decoder
-# h264_accel as a device of the core is a build option, off by default.
+# h264_accel as a device of the core is a build option, off by default;
+# the random number generator trng is one too, on by default.
 # rtl/rv64_soc.v is the only HDL written for the project. Main memory is
 # two ports out of the top, answered by the testbench in simulation. See
 # README.md.
@@ -20,3 +21,4 @@ depends riscv_plic ^1.0.0
 depends uart16550 ^1.0.0
 depends h264_accel ^0.1.0
 depends gpu2d ^0.3.2
+depends trng ^0.1.0

@@ -55,6 +55,12 @@
 // drivers/of/of_reserved_mem.c, not traced). The build with the option
 // would say "okay"; examples/rv64_soc/sw/h264_bare.c, written for it,
 // finds both whatever their status.
+//
+// The random number generator (trng, rtl/rv64_soc.v's EN_TRNG, on by
+// default) is rng@10030000, "reticle,trng", PLIC source 13; the Linux
+// driver is sw/linux/trng. In the simulations it is trng's stand-in,
+// which is no entropy and says so in its VERSION register; the driver
+// refuses that unless told otherwise (its README).
 
 /dts-v1/;
 
@@ -172,6 +178,13 @@
 			interrupts = <12>;
 			memory-region = <&gpu_display>, <&gpu_jpeg>, <&gpu_mpeg2>;
 			memory-region-names = "display", "jpeg", "mpeg2";
+		};
+
+		rng@10030000 {
+			compatible = "reticle,trng";
+			reg = <0x0 0x10030000 0x0 0x1000>;
+			interrupt-parent = <&plic>;
+			interrupts = <13>;
 		};
 	};
 };
