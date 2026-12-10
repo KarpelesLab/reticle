@@ -375,7 +375,15 @@ module gpu2d_dec #(
 
     // The fetch goes first after a memory burst when it has nothing.
     reg         f_prio;
-    assign cmd_ready[1] = q == Q_IDLE && !rst_req && dec_run && cst != C_FULL
+    // A read command is taken into a register first and served from it
+    // the clock after, ahead of a write collected since: the burst's end
+    // (r_end) is then summed from a register, not from the decoder's
+    // command outputs (README.md, "Routed timing"), and the order is the
+    // one taking it at once gave.
+    reg         k_v;
+    reg  [23:0] k_addr;
+    reg  [3:0]  k_len;
+    assign cmd_ready[1] = q == Q_IDLE && !k_v && !rst_req && dec_run && cst != C_FULL
                           && !(f_want && f_prio);
     wire        r_take = cmd_valid[1] && cmd_ready[1];
 
@@ -426,6 +434,7 @@ module gpu2d_dec #(
             r_left <= 5'd0;    r_lane <= 2'd0;  rbuf <= 64'd0;
             rb_n <= 3'd0;      rp_n <= 3'd0;
             f_prio <= 1'b0;
+            k_v <= 1'b0;       k_addr <= 24'd0; k_len <= 4'd0;
             q <= Q_IDLE;       w_i <= 3'd0;
             c_req <= 1'b0;     c_we <= 1'b0;    c_addr <= {(AW-3){1'b0}};
             c_wdata <= 64'd0;  c_be <= 8'd0;
@@ -474,7 +483,7 @@ module gpu2d_dec #(
             end
 
             // ---------------- the stream's end ----------------
-            if (!ended || go || q != Q_IDLE || cst != C_FREE
+            if (!ended || go || q != Q_IDLE || k_v || cst != C_FREE
                 || cmd_valid != 2'b00 || disp_valid)
                 quiet <= {QW{1'b0}};
             else if (quiet != DONE_WAIT[QW-1:0])
@@ -510,12 +519,26 @@ module gpu2d_dec #(
             end
 
             // ---------------- the sequencer ----------------
+            if (r_take) begin
+                k_v    <= 1'b1;
+                k_addr <= cmd_addr[47:24];
+                k_len  <= cmd_len[7:4];
+            end
             case (q)
                 Q_IDLE: begin
                     if (rst_req) begin
                         q       <= Q_RST;
                         dec_run <= 1'b0;
                         rst_cnt <= 4'd0;
+                    end else if (k_v) begin
+                        q       <= Q_RD;
+                        k_v     <= 1'b0;
+                        r_next  <= k_addr;
+                        r_end   <= k_addr + {20'd0, k_len};
+                        r_asked <= 1'b0;
+                        r_left  <= {1'b0, k_len} + 5'd1;
+                        r_lane  <= k_addr[1:0];
+                        rb_n    <= 3'd0;
                     end else if (cst == C_FULL) begin
                         q       <= Q_WR;
                         w_i     <= 3'd0;
@@ -524,15 +547,7 @@ module gpu2d_dec #(
                         c_addr  <= dw_c0;
                         c_be    <= w_first[71:64];
                         c_wdata <= w_first[63:0];
-                    end else if (r_take) begin
-                        q       <= Q_RD;
-                        r_next  <= cmd_addr[47:24];
-                        r_end   <= cmd_addr[47:24] + {20'd0, cmd_len[7:4]};
-                        r_asked <= 1'b0;
-                        r_left  <= {1'b0, cmd_len[7:4]} + 5'd1;
-                        r_lane  <= cmd_addr[25:24];
-                        rb_n    <= 3'd0;
-                    end else if (f_want) begin
+                    end else if (f_want && !r_take) begin
                         q       <= Q_FETCH;
                         c_req   <= 1'b1;
                         c_we    <= 1'b0;
@@ -594,6 +609,7 @@ module gpu2d_dec #(
                         q       <= Q_IDLE;
                     end
                     cst <= C_FREE;
+                    k_v <= 1'b0;
                     fetching <= 1'b0; f_left <= 32'd0;
                     fb_n <= 4'd0; rb_n <= 3'd0;
                     ended <= 1'b0; done <= 1'b0; done_given <= 1'b0;
