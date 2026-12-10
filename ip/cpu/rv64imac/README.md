@@ -625,8 +625,10 @@ a DTM would, on `dbgtest.S`: halt via `haltreq` and `dmstatus`; an abstract
 GPR and CSR (`dscratch0`) read/write while halted; `dpc` redirect and resume;
 entry on a `dcsr`-selected `EBREAK` (cause 1); program-buffer execution
 incrementing a GPR; and a trigger with `action` 1 entering debug (cause 2),
-its `tdata*` written from the program buffer where `dmode` is writable.
-`debug_planted_faults_are_caught` plants six RTL faults, each caught. **What
+its `tdata*` written from the program buffer where `dmode` is writable; and
+(case E, `EXT_ZKR=1`) Zkr's `seed` refused to abstract access and read by
+the program buffer ("Zkr" above).
+`debug_planted_faults_are_caught` plants seven RTL faults, each caught. **What
 this layer would catch**: a debug-mode entry, dcsr/dpc, abstract-access or
 program-buffer defect that changes what a debugger observes. **What it would
 not**: anything the scenarios do not drive — the DM's own DMI logic (the
@@ -824,8 +826,8 @@ from one valid translation to another without a fence is not in the
 corpus at all: this core would keep the stale one, the model has none to
 keep, and both are right.
 
-**Is it alive?** `planted_faults_are_caught` plants thirty-eight one-line
-faults (twenty until 2026-12-10), one at a time, after requiring the unmodified core to pass the
+**Is it alive?** `planted_faults_are_caught` plants fifty-one one-line
+faults (twenty until 2026-12-10; the last eight are Zkr's), one at a time, after requiring the unmodified core to pass the
 same procedure, and each makes some corpus program differ from the
 model:
 
@@ -1386,6 +1388,29 @@ with PMP built an access spends one clock more in M, which those programs,
 built without PMP, do not show.
 
 No ECP5 or iCE40 build was made.
+
+**With Zkr (`--param EXT_ZKR=1`).** The same harness, command and part,
+with the `seed` port carried in at the end of the input shift register
+(32 more flip-flops of harness) and `seed_rd` out at the head of the
+output register, on the Zkr commit (`cbd27e89`), measured 2026-12-10:
+
+| Build | LUT6 | Flip-flops | RAMB36E1 | DSP48E1 | CARRY4 | MUXF7 / F8 | Routed, seed 2 | Routed, seed 3 | Bits set (all decode) |
+|---|---|---|---|---|---|---|---|---|---|
+| `EXT_ZKR=1` | 11 192 | 5046 (5042 FDCE, 4 FDPE) | 2 | 16 | 699 | 216 / 51 | **9.44 ns** | **9.51 ns** | 799 754 / 799 724 |
+
+Both bitstreams decode back through the database with **0 bits
+unexplained and 0 tiles with no segbits**, and the arcs their bits
+select are exactly the ones the router chose and the block RAM ties
+added. **10 ns holds at both seeds.** The latest endpoints are the ones
+the build without Zkr has (`q_cnt`, then `m_canon_r`, the operand
+bypasses, `wk_stale`); the latest Zkr endpoint is `m_csr_seed`'s enable
+at 7.52 ns, and `mseccfg`'s at 6.04. That these are faster than the 9.68
+and 9.69 above is placement noise between two different netlists, not
+something Zkr bought; the `EXT_ZKR=0` build was not routed again (its
+logic differs from `d8ff0f92`'s only by the extra ports, which fold
+away, and the netlist was not compared). The cell counts are from the
+structural netlist the flow wrote, the rest from its log. **Nothing was
+loaded into a part**; Vivado's timer was not run.
 
 ## What is not done
 
