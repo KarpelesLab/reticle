@@ -209,7 +209,8 @@ module gpu2d_engine #(
                      S_TN    = 6'd36, S_W3    = 6'd37, S_W4    = 6'd38,
                      S_W5    = 6'd39, S_DS    = 6'd40, S_DW    = 6'd41,
                      S_YS    = 6'd42, S_YL    = 6'd43, S_OB0   = 6'd44,
-                     S_OB1   = 6'd45, S_OB2   = 6'd46, S_T3A   = 6'd47;
+                     S_OB1   = 6'd45, S_OB2   = 6'd46, S_T3A   = 6'd47,
+                     S_T3C   = 6'd48;
 
     reg  [5:0]  state;
     reg  [5:0]  ret;        // where LOAD and RUN return to
@@ -256,7 +257,9 @@ module gpu2d_engine #(
     reg  [15:0]   sw, sh;       // the source rectangle's size
     reg  [29:0]   step_x, step_y;
     reg           m_fx;         // the origin and steps are the command's
-    reg  [31:0]   vy0;          // v(0) less j * step_y: step_y / 2 + the origin
+    reg  [31:0]   vy0;          // v(0) less j * step_y: step_y / 2 + the origin,
+                                // less bilinear's half a pixel
+    reg  [31:0]   t_vq;         // a destination row's sample, registered
     reg  [15:0]   r_shm1;       // the source's last row
     reg  [15:0]   i0, i1, j0, j1, jj;
     reg  [31:0]   ux0;
@@ -754,9 +757,11 @@ module gpu2d_engine #(
     wire signed [17:0] k_i1 = (cw < lw_d - cx) ? cw : lw_d - cx;
     wire signed [17:0] k_j1 = (ch < lh_d - cy) ? ch : lh_d - cy;
 
-    // A destination row's vertical sample.
+    // A destination row's vertical sample, half a pixel less for
+    // bilinear (in vy0), taken into t_vq by S_T3 and clamped by S_T3C:
+    // the sum and the clamp are then two clocks, not one.
     wire [31:0]   t_uy  = vy0 + mul_p[31:0];
-    wire signed [31:0] t_v = $signed(t_uy) - (m_bil ? 32'sd32768 : 32'sd0);
+    wire signed [31:0] t_v = t_vq;
     wire          t_neg = t_v[31];
     wire [15:0]   t_y0  = t_v[31:16];
     // Clamped to the rectangle: with FX a position may be anywhere.
@@ -961,6 +966,7 @@ module gpu2d_engine #(
             w4        <= 64'd0;
             m_fx      <= 1'b0;
             vy0       <= 32'd0;
+            t_vq      <= 32'd0;
             r_shm1    <= 16'd0;
             d_pop     <= 3'd0;
             d_rel     <= 3'd0;
@@ -1584,7 +1590,8 @@ module gpu2d_engine #(
                 end
             end
             S_K4: begin
-                vy0 <= {2'b00, step_y[29:1]} + (m_fx ? w3[63:32] : 32'd0);
+                vy0 <= {2'b00, step_y[29:1]} + (m_fx ? w3[63:32] : 32'd0)
+                       - (m_bil ? 32'd32768 : 32'd0);
                 i0 <= k_i0[15:0];
                 j0 <= k_j0[15:0];
                 i1 <= k_i1[15:0];
@@ -1613,6 +1620,10 @@ module gpu2d_engine #(
             end
             S_T2: state <= S_T3;
             S_T3: begin
+                t_vq  <= t_uy;
+                state <= S_T3C;
+            end
+            S_T3C: begin
                 ya    <= t_ya;
                 ysame <= t_same;
                 fy    <= m_bil ? t_v[15:8] : 8'd0;
