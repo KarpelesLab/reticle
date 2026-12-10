@@ -314,6 +314,23 @@ retired 12 649 247 instructions against 12 947 692, so it was already
 behind there, retiring fewer instructions a clock; the cause was not
 traced).
 
+**Not yet run to the end with the GPU's node and regions in the tree.**
+A run was started on 10 December 2026 (release build, `rv64_soc_base`,
+the tree with `gpu@10020000`, its two reserved regions and `h264_accel`'s
+node and region disabled) and stopped from outside after 22 000 000
+clocks and 17 081 192 instructions (1 891 s, 11 600 clocks a second,
+`VmHWM` 72 MB), short of the 25.3 million the run above took to reach
+`/init`. Its samples follow the run above's closely (2 000 000 clocks:
+1 647 154 instructions; 16 000 000: 12 777 962, against 12 649 247 for
+the run above; the core in the kernel from the 8-million sample on; the
+stretch with more groups run a clock, which above came with the console
+handover at about 16 million, appeared here between 18 and 20 million:
+why later was not traced). The test
+prints the console only at its end, so nothing of what the kernel said
+about the new regions was seen. **What this shows is that the boot got
+as far as the kernel's late initcalls with the new tree, not that it
+reaches `/init`**; the run is to be repeated.
+
 **What this section said before:** "Not yet run again with the
 decoder's node and reserved region in the tree. Both runs above are from
 before them" — true then; the run is above.
@@ -424,7 +441,7 @@ The GPU's build, `rv64_soc`'s parameters, gpu2d's passed through:
 
 | parameter | the board (`rv64_soc`'s default) | the simulations (`rv64_soc_sim`) | |
 |---|---|---|---|
-| `GPU_JPEG`, `GPU_MPEG2`, `GPU_H264` | 1, 1, 0 | 1, 1, 0 | JPEG and MPEG-2: the build meant to fit the XC7A100T beside the core. gpu2d's README estimates it at ~32 800 LUT6 of 63 400 with the core (figures mapped apart, never placed together: *quoted*); all three decoders, ~65 000, do not fit; H.264 alone, ~52 100, would. `GPU_H264` = 1 is the option |
+| `GPU_JPEG`, `GPU_MPEG2`, `GPU_H264` | 1, 1, 0 | 1, 1, 0 | JPEG and MPEG-2: the build meant to fit the XC7A100T beside the core. gpu2d's README estimates it at ~32 800 LUT6 of 63 400 with the core (figures mapped apart, never placed together: *quoted*); all three decoders, ~65 000, do not fit; H.264 alone, ~52 100, would. `GPU_H264` = 1 is the option: checked to build and to report itself (`the_gpu_h264_option_builds`), not run decoding in this system |
 | `H_ACTIVE`, `H_FP`, `H_SYNC`, `H_BP` | 720, 24, 16, 40 | 64, 8, 8, 34 | |
 | `V_ACTIVE`, `V_FP`, `V_SYNC`, `V_BP` | 1280, 8, 4, 8 | 48, 2, 2, 4 | the board's 720 x 1280 portrait panel with gpu2d's **assumed** blanking (800 x 1300, 62.4 MHz for 60 frames a second; the panel's real timing is its DSI client's to state); the simulations' 64 x 48 in 114 x 56, 6 384 clocks a frame |
 | `pix_clk`, `pix_ce` | the panel's clock, from the DSI client | the system clock, `pix_ce` high: a pixel a clock | the compiled simulator runs one clock, so the simulations do not exercise gpu2d's clock crossings; gpu2d's own tests run two clocks |
@@ -458,9 +475,11 @@ say (`SIZE`, `DEC_PARAMS`, `DEC_LAYOUT`) and refuses to start if it does
 not fit. The streams themselves are in ordinary RAM (the GPU reads any
 of it); they are the program's, not the tree's.
 
-On the board: the W9825G6KH is 32 MiB, not this system's 64 MiB, and the
-two regions would leave Linux 8 MiB of it with H.264 built, 16.5 MiB
-without (*arithmetic*). The addresses here are the simulation's.
+On the board: the W9825G6KH is 32 MiB, not this system's 64 MiB. The two
+regions as reserved here, 24 MiB, would leave 8 MiB of it to everything
+else; sized to the default build's need (3.5 MiB and 10.9 MiB) they
+would leave about 17.6 MiB (*arithmetic*). A board's tree would size
+them to its build. The addresses here are the simulation's.
 
 ### The arbiter
 
@@ -513,7 +532,8 @@ doubleword at a time, flat out. Every line due is timed as gpu2d's own
 margin tests time it (the clocks between its last doubleword and the
 event it is due at), and the GPU's `UNDERRUNS` must agree. Measured on
 10 December 2026, six frames each (`the_display_margin_measured_longer`;
-the default run does two frames of the first and last rows):
+the default run does two frames of the built policy and of round
+robin):
 
 | policy | lines due | late | slack, least / mean (clocks) | a line's fetch, mean / most (of 114) | core transfers in 38 304 clocks |
 |---|---|---|---|---|---|
@@ -538,11 +558,12 @@ per 64 clocks of data, so a line would take some 930 of its 1 282 clocks
 transfers against round robin's 1 716 in the same clocks, a quarter
 fewer, while the display runs.
 
-**The park was found by this measurement.** As first written, the
-policy had no park: the GPU first whenever it asked. It measured exactly
-as round robin did, line for line (91 of 96 lines late in two frames):
-gpu2d never asks in the clock after a transfer, so "first when it asks"
-never applied. With the park, none late.
+**Why the park, measured.** The park was written in from the start, from
+reading gpu2d's arbiter; planted out (the GPU first whenever it asks,
+nothing kept), the policy measured exactly as round robin did, line for
+line (91 of 96 lines late in two frames): gpu2d never asks in the clock
+after a transfer, so "first when it asks" never applies. With the park,
+none late.
 
 **Checked**, three ways. `the_ram_arbiter_keeps_its_policy_for_any_number_of_masters`
 drives the arbiter alone, round robin at three and four masters and with
@@ -646,8 +667,8 @@ clocks below) and refusing three clocks in ten (the arbiter's bounds
 checked at every transfer).
 
 **Against planted faults** (each made once by hand, the test run, the
-change undone): the window scrolled from four lines down where the
-reference says three (`wy + 3` for `wy + 4` in the C) — "frame 19 is not
+change undone): the window scrolled by three lines in the C (`wy + 3`
+for `wy + 4`) where the reference scrolls four — "frame 19 is not
 picture 1 (first pixel differing 520)", pixel (8, 8), the window's first
 row; the GPU's interrupt wired to PLIC source 13 — the program never
 wakes from its first FENCE, "no end within 400000 clocks".
@@ -679,9 +700,10 @@ picture, so each picture was on screen for four frames of the stream.
 How the 18 900 divide between the blit and the wait for the blanking
 was not measured apart. The first two pictures take longer while the
 decoder fills its slots. Printing is the demo's, not the GPU's: a
-player would queue the next picture before the FENCE of this one. 268 153 clocks
-were simulated for the default test (3 pictures) at 12 800 to 15 200 a
-second; `VmHWM` 111 MB for the two runs in one process.
+player would queue the next picture before the FENCE of this one.
+268 153 clocks were simulated for the default test (3 pictures) at
+12 800 to 15 200 a second; `VmHWM` 111 MB for the two runs in one
+process.
 
 ### What gpu2d would need
 
@@ -922,6 +944,7 @@ cargo test --features ip,verilog,sim --test rv64_soc
 | `the_project_resolves_and_elaborates` | — | the manifest builds from the six library packages it names, the devices' own dependencies, and `rtl/rv64_soc.v`: the board's build |
 | `the_ram_arbiter_keeps_its_policy_for_any_number_of_masters` | — | [The arbiter](#the-arbiter) |
 | `the_display_keeps_its_margin_beside_a_busy_core` | — | [The arbiter](#the-arbiter): no line late with the GPU first, lines late with round robin; two frames each, 2 s. `the_display_margin_measured_longer` (`#[ignore]`, 10 s) is the table |
+| `the_gpu_h264_option_builds` | — | `rv64_soc_sim` with `GPU_H264` = 1: it elaborates, the compiled engine takes it, and `DEC_PARAMS` read by the core says JPEG, MPEG-2 and H.264 with 3, 5 and 6 slots. H.264 through the GPU is not decoded in this system (`tests/ip_gpu2d.rs` decodes it through the GPU alone) |
 | `the_two_engines_agree_on_the_whole_system` | — | `rv64_soc_sim_h264`, every device inside, on the event-driven and the compiled engine side by side for 126 clocks, every one of its 9 348 nets and every element of its 129 memories compared before every edge (15 million values, a second): the core reads the GPU's `ID` at `0x1002_0000` and the decoder's `ID` and `PARAMS` at `0x1001_0000`; the decoder, started on 8 bytes in RAM, fetches them through the arbiter (`BS_ADDR` advances by 8); `FETCHED` reaches `mip.MEIP` and a claim through context 0 returns 11; then `CTRL.RESET` resets the decoder through its reset out of logic and PEND reads 0. With the compiled engine's reset polarity planted wrong, it failed at clock 89, in that reset (before the GPU was added; not planted again) |
 | `the_core_draws_and_plays_video_through_the_gpu` | a RISC-V GCC, or clang with `ld.lld` | [The GPU](#how-every-frame-is-checked): `sw/gpu_demo.c`, three MPEG-2 pictures, twice (RAM at once and stalling), 18 s; `RETICLE_RV64_SOC_PICTURES` for more. `the_core_plays_the_whole_mpeg2_stream_through_the_gpu` (`#[ignore]`, 30 s) shows all ten |
 | `the_core_decodes_h264_through_the_device` | the same | `rv64_soc_sim_h264`: `p_32x32_dump` (I, P, P) decoded under `sw/h264_bare.c`, every frame's MD5 equal to ffmpeg's, status 0, with the RAM refusing three clocks in ten and the arbiter's rules checked every clock; the device's address, interrupt, frame region and registers as the program found and printed them |

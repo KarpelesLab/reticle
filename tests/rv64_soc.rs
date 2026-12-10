@@ -10,6 +10,7 @@
 //! | `the_ram_arbiter_keeps_its_policy_for_any_number_of_masters` | the RAM arbiter alone, round robin and with a priority master, against a model of its policy, every master's bound reached and kept | nothing |
 //! | `the_display_keeps_its_margin_beside_a_busy_core` | with the RAM shaped like the board's SDRAM and the core copying flat out, no display line late with the GPU first, and lines late with round robin | nothing |
 //! | `the_display_margin_measured_longer` (ignored) | the same over more frames and run lengths, for the README's table | nothing |
+//! | `the_gpu_h264_option_builds` | the GPU's H.264 option elaborates, compiles and says so in `DEC_PARAMS` | nothing |
 //! | `the_two_engines_agree_on_the_whole_system` | every device built, on the event-driven and the compiled engine side by side, every net and memory element compared every clock: the core reads the GPU's ID and the decoder's ID and PARAMS, the decoder fetches from RAM through the arbiter, its interrupt reaches the core as PLIC source 11 | nothing |
 //! | `the_core_draws_and_plays_video_through_the_gpu` | `sw/gpu_demo.c` on the core draws, decodes a JPEG and three MPEG-2 pictures and flips between them through the GPU's ring; every frame of the pixel stream is a picture the reference renderer makes of the script and the decoded pictures, which match ffmpeg's | a RISC-V GCC, or clang with `ld.lld` |
 //! | `the_core_plays_the_whole_mpeg2_stream_through_the_gpu` (ignored) | the same with all ten pictures | the same |
@@ -3052,4 +3053,57 @@ fn the_display_margin_measured_longer() {
     for ((name, _), r) in cases.iter().zip(&results) {
         println!("{name}: {r}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// The GPU's H.264 option
+// ---------------------------------------------------------------------------
+
+/// `rv64_soc_sim` with `GPU_H264` = 1, the option the board's part cannot
+/// hold beside JPEG and MPEG-2: it elaborates, the compiled engine takes
+/// it, and the GPU's `DEC_PARAMS`, read by the core, says all three
+/// decoders are built with their slots (JPEG 3, MPEG-2 5, H.264 6).
+///
+/// Would catch: the option not elaborating or not reaching gpu2d, or a
+/// decoder it builds that the compiled engine refuses. Would not catch:
+/// anything about decoding H.264 through the GPU in this system (not run
+/// here; `tests/ip_gpu2d.rs` decodes H.264 through the GPU alone).
+#[test]
+fn the_gpu_h264_option_builds() {
+    let Some(dir) = example() else { return };
+    let design = build_edited(
+        &dir,
+        Some(Top::Sim.module()),
+        &[("parameter GPU_H264  = 0,", "parameter GPU_H264  = 1,")],
+    )
+    .elaboration
+    .design
+    .expect("a design");
+    let mut soc = Soc::with(&design, &dir, Top::Sim, Pace::Now);
+    let program = {
+        use rv::*;
+        vec![
+            auipc(T1, 1),     // t1 = RAM + 0x1000
+            lui(T0, 0x10020), // the GPU's registers
+            lw(T2, T0, 0x58), // DEC_PARAMS
+            sd(T2, T1, 0),
+            addi(T3, 0, 1),
+            sd(T3, T1, 8),
+            SPIN,
+        ]
+    };
+    let bytes: Vec<u8> = program.iter().flat_map(|w| w.to_le_bytes()).collect();
+    soc.load(0, &bytes);
+    for _ in 0..2_000 {
+        if soc.ram[RESULTS / 8 + 1] == 1 {
+            break;
+        }
+        soc.step();
+    }
+    assert_eq!(soc.ram[RESULTS / 8 + 1], 1, "the program did not finish");
+    assert_eq!(
+        soc.ram[RESULTS / 8],
+        7 | 3 << 8 | 5 << 16 | 6 << 24,
+        "DEC_PARAMS: all three decoders and their slots"
+    );
 }
