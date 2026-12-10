@@ -4985,9 +4985,18 @@ fn write_xc7_bitstream(
         }
         // The clocks one clock manager makes, whose paths between each other
         // are timed against their edges: see `PlaceTiming::related`.
-        if !timing.related.is_empty() {
-            let pairs: Vec<String> = timing
-                .related
+        let by_edges: Vec<&reticle::fpga::place::ClockRelation> = timing
+            .related
+            .iter()
+            .filter(|r| {
+                !timing
+                    .excepted
+                    .iter()
+                    .any(|e| e.launch == r.launch && e.capture == r.capture)
+            })
+            .collect();
+        if !by_edges.is_empty() {
+            let pairs: Vec<String> = by_edges
                 .iter()
                 .map(|r| {
                     format!(
@@ -5001,6 +5010,49 @@ fn write_xc7_bitstream(
             eprintln!(
                 "note: clocks of one clock manager, timed across from edge to next edge: {}",
                 pairs.join(", ")
+            );
+        }
+        // An exception between clocks that names no clock of the design is
+        // one that changes nothing, which its writer did not mean.
+        for (written, _) in reticle::fpga::xray::unnamed_clocks(&netlist, constraints, &names) {
+            eprintln!(
+                "warning: an exception between clocks names {written}, and no clock that \
+                 times anything here answers to that: it changes nothing (the clocks are: {})",
+                names.join(", ")
+            );
+        }
+        // And those a constraint between clocks says otherwise of: see
+        // `PlaceTiming::excepted`.
+        let name_of = |d: usize| names.get(d).map_or("?", String::as_str);
+        let cut: Vec<String> = timing
+            .excepted
+            .iter()
+            .filter(|e| e.setup.is_none())
+            .map(|e| format!("{} to {}", name_of(e.launch), name_of(e.capture)))
+            .collect();
+        if !cut.is_empty() {
+            eprintln!(
+                "note: clocks of one clock manager, not timed across by a constraint: {}",
+                cut.join(", ")
+            );
+        }
+        let given: Vec<String> = timing
+            .excepted
+            .iter()
+            .filter_map(|e| {
+                Some(format!(
+                    "{} to {} {:.3} ns",
+                    name_of(e.launch),
+                    name_of(e.capture),
+                    e.setup?
+                ))
+            })
+            .collect();
+        if !given.is_empty() {
+            eprintln!(
+                "note: clocks of one clock manager, timed across against what a constraint \
+                 gives: {}",
+                given.join(", ")
             );
         }
         options.timing = Some(timing);
@@ -5660,24 +5712,41 @@ fn write_xc7_bitstream(
                 timed.join("; ")
             );
         }
-        let untimed: Vec<String> = crossings
-            .iter()
-            .filter(|c| c.setup.is_none())
-            .map(|c| {
-                format!(
-                    "{} to {} {} endpoint(s), latest {:.2} ns",
-                    name_of(c.launch),
-                    name_of(c.capture),
-                    c.endpoints,
-                    c.latest
-                )
-            })
-            .collect();
-        if !untimed.is_empty() {
-            eprintln!(
-                "note: routed paths between clocks not known to be related, not timed: {}",
-                untimed.join("; ")
-            );
+        // A pair a constraint leaves untimed is said apart from the pairs
+        // not known to be related: it is the user's own statement, and the
+        // line is where to see that it took.
+        let by_constraint = |c: &reticle::fpga::place::ClockCrossing| {
+            paths
+                .excepted
+                .iter()
+                .any(|e| e.setup.is_none() && e.launch == c.launch && e.capture == c.capture)
+        };
+        for (excepted, what) in [
+            (
+                true,
+                "routed paths between clocks of one clock manager, not timed by a constraint",
+            ),
+            (
+                false,
+                "routed paths between clocks not known to be related, not timed",
+            ),
+        ] {
+            let untimed: Vec<String> = crossings
+                .iter()
+                .filter(|c| c.setup.is_none() && by_constraint(c) == excepted)
+                .map(|c| {
+                    format!(
+                        "{} to {} {} endpoint(s), latest {:.2} ns",
+                        name_of(c.launch),
+                        name_of(c.capture),
+                        c.endpoints,
+                        c.latest
+                    )
+                })
+                .collect();
+            if !untimed.is_empty() {
+                eprintln!("note: {what}: {}", untimed.join("; "));
+            }
         }
         // What a connection costs against how far it goes, for the
         // placement's estimate (`xray::timing::WIRE`) to be checked

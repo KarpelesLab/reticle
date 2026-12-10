@@ -120,15 +120,15 @@ fn normal(line: &str) -> String {
     words.join(" ")
 }
 
-/// Vivado's reading of `name`, without what it made by itself (the clocks it
-/// derives from a clock manager) and without the lines it refused, which have a
-/// test of their own.
+/// Vivado's reading of `name`, the clocks it derives on a clock manager's
+/// outputs among them (`generated=1 user=0`: until 2026-12-10 the reading
+/// had none and they were left out here), without the lines it refused,
+/// which have a test of their own.
 fn answer(dir: &Path, name: &str) -> Vec<String> {
     let text = std::fs::read_to_string(dir.join(format!("{name}.answer"))).expect("an answer");
     let mut lines: Vec<String> = text
         .lines()
         .filter(|l| !l.starts_with("refused ") && !l.starts_with("tile "))
-        .filter(|l| !(l.starts_with("clock ") && l.contains("generated=1 user=0")))
         .map(normal)
         .collect();
     lines.sort();

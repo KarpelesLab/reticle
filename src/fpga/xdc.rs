@@ -28,9 +28,29 @@
 //! - **[`XDC_NO_EFFECT`], a note,** when the file's statement is true of this
 //!   flow already: `set_clock_groups`, since no path between two clocks is
 //!   timed here unless both are outputs of one clock manager, or `CFGBVS`,
-//!   which changed no byte of Vivado's own bitstream when measured. Between
-//!   two outputs of one manager, whose paths the placement now times against
-//!   their edges, such an exception is [`XDC_NOT_HONOURED`] instead.
+//!   which changed no byte of Vivado's own bitstream when measured.
+//!
+//! # Exceptions between clocks
+//!
+//! The placement times the paths between two outputs of one clock manager
+//! against their edges (`docs/timing.md`), and an exception naming clocks at
+//! both ends is how a file says otherwise. It is applied, with no diagnostic,
+//! as a `Constraints::clock_exceptions` entry: `set_false_path -from
+//! [get_clocks a] -to [get_clocks b]` and `set_clock_groups` (any of its
+//! three kinds) leave the paths untimed, `set_multicycle_path` (`-setup`,
+//! with `-start` or `-end`) and `set_max_delay` change what they are timed
+//! against. Between any other two clocks it stays what it was: a note for a
+//! false path or a clock group, nothing between them being timed, and a
+//! warning for the other two.
+//!
+//! The clocks on a manager's outputs are seldom written in a file, since
+//! Vivado derives them, so the reading derives them too
+//! (`Reader::derive_clocks`): one on each connected output of a manager whose
+//! `CLKIN1` a clock reaches, named after the net on the output. They answer
+//! to `get_clocks <name>`, to `get_clocks -of_objects [get_pins
+//! u_mmcm/CLKOUT3]`, to `all_clocks`, and to `get_clocks
+//! -include_generated_clocks <master>`, as do the clocks a file makes there
+//! with `create_generated_clock`.
 //!
 //! # Whose names
 //!
@@ -49,8 +69,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use super::constraints::{
-    ClockDef, Constraints, InputDelay, IoAttrs, MaxDelay, MulticyclePath, Origin, PathSpec,
-    PinAssignment, RegionAssignment, SiteRegion, matches_glob, written_nets,
+    ClockDef, ClockException, ClockExceptionKind, ClockName, Constraints, InputDelay, IoAttrs,
+    MaxDelay, MulticyclePath, Origin, PathSpec, PinAssignment, RegionAssignment, SiteRegion,
+    matches_glob, written_nets,
 };
 use super::xc7::options::{BitstreamOptions, option_table};
 use crate::diag::{Diagnostic, Diagnostics, Severity};
@@ -210,6 +231,10 @@ pub struct XdcInstance {
     /// Its ports, with the net at each by its name at the top where it can be
     /// followed there. An unconnected pin has `None`.
     pub pins: Vec<(String, Option<String>)>,
+    /// Its parameters that are an integer or text, as text (`12`, `6.0`):
+    /// what the clocks Vivado derives on a clock manager's outputs are worked
+    /// out from.
+    pub params: Vec<(String, String)>,
 }
 
 /// What [`read_xdc`] needs of the design: the names a query can return.
@@ -386,13 +411,42 @@ impl XdcDesign {
                 },
                 |m| m.name.as_str().to_owned(),
             );
+            let library = is_library_cell(&module_name);
             let hierarchical = child.is_some_and(|c| {
                 !c.processes.is_empty() || !c.instances.is_empty() || !c.cells.is_empty()
-            }) && !is_library_cell(&module_name);
+            }) && !library;
+            let module_name = if library {
+                library_name(&module_name).to_owned()
+            } else {
+                module_name
+            };
             if let Some(child) = child {
                 for port in &child.ports {
                     if !pins.iter().any(|(p, _)| p == port.name.as_str()) {
                         pins.push((port.name.as_str().to_owned(), None));
+                    }
+                }
+            }
+            // A black box keeps the parameters it was written with; a module
+            // that was found has been specialised by them, and has them as
+            // its own.
+            let text = |value: &crate::ir::AttrValue| {
+                value
+                    .as_int()
+                    .map(|i| i.to_string())
+                    .or_else(|| value.as_str().map(|t| t.trim().to_owned()))
+            };
+            let mut params: Vec<(String, String)> = instance
+                .params
+                .iter()
+                .filter_map(|(key, value)| Some((key.as_str().to_owned(), text(value)?)))
+                .collect();
+            if let Some(child) = child {
+                for param in &child.params {
+                    if !params.iter().any(|(key, _)| key == param.name.as_str())
+                        && let Some(value) = text(&param.value)
+                    {
+                        params.push((param.name.as_str().to_owned(), value));
                     }
                 }
             }
@@ -401,6 +455,7 @@ impl XdcDesign {
                 module: module_name,
                 hierarchical,
                 pins,
+                params,
             });
             // A recursive instantiation is an elaboration error; the depth
             // limit only keeps a malformed design from running this forever.
@@ -450,7 +505,16 @@ impl XdcDesign {
 
 /// A primitive of the 7-series library arrives as a module of the design, from
 /// `xc7_cells.v`: to Vivado it is a leaf, whatever it is written as here.
+///
+/// One instantiated with parameters arrives specialised, its name followed
+/// by them (`MMCME2_BASE$CLKIN1_PERIOD_20$...`), and is the same leaf. Read
+/// by its whole name it was taken for a module of the design, so an
+/// `MMCME2_BASE` or a `PLLE2_BASE` with parameters, which is written as a
+/// wrapper round the `_ADV` primitive, was a level of hierarchy with a cell
+/// `u_mmcm/u_mmcm` inside that Vivado does not have, and none of the
+/// parameters its clocks are worked out from.
 fn is_library_cell(module: &str) -> bool {
+    let module = library_name(module);
     module
         .chars()
         .next()
@@ -458,6 +522,11 @@ fn is_library_cell(module: &str) -> bool {
         && module
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// A module's name without the parameters it was specialised with.
+fn library_name(module: &str) -> &str {
+    module.split('$').next().unwrap_or(module)
 }
 
 fn parse_range(text: &str) -> Option<(i64, i64)> {
@@ -499,8 +568,14 @@ pub struct ClockRead {
     pub period: f64,
     /// Its rising and falling edge in ns.
     pub waveform: (f64, f64),
-    /// From `create_generated_clock`.
+    /// From `create_generated_clock`, or derived.
     pub generated: bool,
+    /// Not written in the file: the clock Vivado derives by itself on an
+    /// output of a clock manager whose input a clock reaches, named after the
+    /// net on that output. See `Reader::derive_clocks`.
+    pub derived: bool,
+    /// The clock a generated clock is made from, where that is known.
+    pub master: Option<String>,
     /// What it is on; nothing makes it a virtual clock.
     pub sources: Vec<Object>,
     /// Written with `-add`.
@@ -1983,10 +2058,15 @@ impl Reader<'_> {
             let mut found = Vec::new();
             for object in objects {
                 for clock in &self.reading.clocks {
-                    if clock.sources.iter().any(|s| s.name == object.name) {
+                    if clock.sources.iter().any(|s| s.name == object.name)
+                        && !found.iter().any(|o: &Object| o.name == clock.name)
+                    {
                         found.push(Object::new(ObjectClass::Clock, clock.name.clone()));
                     }
                 }
+            }
+            if parsed.flag("include_generated_clocks") {
+                self.with_generated(&mut found);
             }
             return Value::Objects(found);
         }
@@ -2003,7 +2083,33 @@ impl Reader<'_> {
                 }
             }
         }
+        if parsed.flag("include_generated_clocks") {
+            self.with_generated(&mut found);
+        }
         Value::Objects(found)
+    }
+
+    /// `-include_generated_clocks`: every clock made from one of `found`,
+    /// and from those, by the file or derived on a clock manager.
+    fn with_generated(&self, found: &mut Vec<Object>) {
+        loop {
+            let more: Vec<Object> = self
+                .reading
+                .clocks
+                .iter()
+                .filter(|c| {
+                    c.master
+                        .as_ref()
+                        .is_some_and(|m| found.iter().any(|o| o.name == *m))
+                        && !found.iter().any(|o| o.name == c.name)
+                })
+                .map(|c| Object::new(ObjectClass::Clock, c.name.clone()))
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            found.extend(more);
+        }
     }
 
     fn get_pblocks(&mut self, args: &[Value]) -> Value {
@@ -2626,6 +2732,8 @@ impl Reader<'_> {
             period,
             waveform,
             generated: false,
+            derived: false,
+            master: None,
             sources,
             add: parsed.flag("add"),
             span,
@@ -2658,6 +2766,10 @@ impl Reader<'_> {
     /// without `-add` takes that source from every earlier one; each was
     /// measured (`clocks.answer`).
     fn define_clock(&mut self, clock: ClockRead) {
+        // The derived clocks are worked out again from the clocks the file
+        // has made so far, below: none of them is one a file's clock
+        // overrides, or is told of.
+        self.reading.clocks.retain(|c| !c.derived);
         // Vivado says so of each (`Constraints 18-619` and `18-1056`).
         let mut overridden: Vec<(String, Span)> = Vec::new();
         self.reading.clocks.retain(|c| {
@@ -2695,6 +2807,132 @@ impl Reader<'_> {
             );
         }
         self.reading.clocks.push(clock);
+        self.derive_clocks();
+    }
+
+    /// The clock on `net`, if a clock of the reading reaches it: one whose
+    /// source is the net or the port of that name, or the pin driving it, or
+    /// one that reaches the input of a clock buffer driving it.
+    fn clock_reaching(&self, net: &str) -> Option<&ClockRead> {
+        let mut net = net.to_owned();
+        for _ in 0..8 {
+            let on = |name: &str| {
+                self.reading
+                    .clocks
+                    .iter()
+                    .find(|c| c.sources.iter().any(|s| s.name == name))
+            };
+            if let Some(clock) = on(&net) {
+                return Some(clock);
+            }
+            // The cell driving the net, by its output's name: a clock put on
+            // that pin, or a buffer to follow back.
+            let mut next = None;
+            for instance in &self.design.instances {
+                if instance.hierarchical {
+                    continue;
+                }
+                let drives = |pin: &str| {
+                    instance
+                        .pins
+                        .iter()
+                        .any(|(name, on)| name == pin && on.as_deref() == Some(net.as_str()))
+                };
+                let manager = is_clock_manager(&instance.module);
+                for (pin, on) in &instance.pins {
+                    if on.as_deref() == Some(net.as_str())
+                        && (pin == "O" || (manager && pin.starts_with("CLK") && pin != "CLKIN1"))
+                        && let Some(clock) = on_pin(&self.reading.clocks, &instance.path, pin)
+                    {
+                        return Some(clock);
+                    }
+                }
+                let buffer = matches!(
+                    instance.module.as_str(),
+                    "BUFG" | "BUFGCE" | "BUFH" | "BUFHCE" | "IBUF" | "IBUFG" | "BUFIO"
+                );
+                if buffer && drives("O") {
+                    next = instance
+                        .pins
+                        .iter()
+                        .find(|(name, _)| name == "I")
+                        .and_then(|(_, on)| on.clone());
+                }
+            }
+            net = next?;
+        }
+        None
+    }
+
+    /// The clocks Vivado derives without being asked: one on each connected
+    /// output of a clock manager (`CLKOUTn`, `CLKOUTnB`, `CLKFBOUT`,
+    /// `CLKFBOUTB`) whose `CLKIN1` a clock reaches and on which the file has
+    /// put no clock of its own, named after the net on the output and with
+    /// the period and phase the manager's parameters give.
+    ///
+    /// Measured for a manager at the top (`clocks.answer`, `tcl.answer`:
+    /// `clk_mmcm` on `u_mmcm/CLKOUT0`, `feedback` on `u_mmcm/CLKFBOUT`, the
+    /// first gone when the file makes `g_mmcm` there). For a manager inside
+    /// the hierarchy the name is taken to be the net's own, without its path,
+    /// and a name already taken to get `_1`: both as Vivado's documentation
+    /// has them (UG903), neither measured, so a file does better to name such
+    /// a clock by its pin, `get_clocks -of_objects [get_pins ...]`.
+    fn derive_clocks(&mut self) {
+        // A manager fed by another's output has its clocks on the second
+        // round.
+        for _ in 0..4 {
+            let mut made = Vec::new();
+            for instance in &self.design.instances {
+                if instance.hierarchical || !is_clock_manager(&instance.module) {
+                    continue;
+                }
+                let input = instance
+                    .pins
+                    .iter()
+                    .find(|(name, _)| name == "CLKIN1")
+                    .and_then(|(_, on)| on.as_deref());
+                let Some(master) = input.and_then(|net| self.clock_reaching(net)) else {
+                    continue;
+                };
+                for (pin, on) in &instance.pins {
+                    let Some(net) = on else { continue };
+                    let Some((period, rise, high)) = manager_clock(instance, pin, master.period)
+                    else {
+                        continue;
+                    };
+                    if on_pin(&self.reading.clocks, &instance.path, pin).is_some() {
+                        continue;
+                    }
+                    let source = format!("{}/{pin}", instance.path);
+                    let base = net.rsplit(['.', '/']).next().unwrap_or(net).to_owned();
+                    let mut name = base.clone();
+                    let mut suffix = 0;
+                    let taken = |name: &str| {
+                        self.reading.clocks.iter().any(|c| c.name == name)
+                            || made.iter().any(|c: &ClockRead| c.name == name)
+                    };
+                    while taken(&name) {
+                        suffix += 1;
+                        name = format!("{base}_{suffix}");
+                    }
+                    made.push(ClockRead {
+                        name,
+                        period,
+                        waveform: (rise, rise + high),
+                        generated: true,
+                        derived: true,
+                        master: Some(master.name.clone()),
+                        sources: vec![Object::new(ObjectClass::Pin, source)],
+                        add: false,
+                        span: master.span,
+                    });
+                }
+            }
+            if made.is_empty() {
+                break;
+            }
+            self.reading.clocks.extend(made);
+        }
     }
 
     fn create_generated_clock(&mut self, args: &[Value], span: Span) -> Value {
@@ -2745,7 +2983,8 @@ impl Reader<'_> {
             Some(value) => self.implicit(value).unwrap_or_default(),
             None => Vec::new(),
         };
-        let Some(master) = self.master_clock(parsed.option("master_clock"), &source) else {
+        let Some((master_name, master)) = self.master_clock(parsed.option("master_clock"), &source)
+        else {
             self.not_honoured(
                 span,
                 format!(
@@ -2787,6 +3026,8 @@ impl Reader<'_> {
             period,
             waveform,
             generated: true,
+            derived: false,
+            master: Some(master_name),
             sources: targets,
             add: true,
             span,
@@ -2794,8 +3035,8 @@ impl Reader<'_> {
         Value::Objects(vec![Object::new(ObjectClass::Clock, name)])
     }
 
-    /// The period of the clock a generated clock divides.
-    fn master_clock(&self, named: Option<&Value>, source: &[Object]) -> Option<f64> {
+    /// The clock a generated clock divides: its name and its period.
+    fn master_clock(&self, named: Option<&Value>, source: &[Object]) -> Option<(String, f64)> {
         if let Some(value) = named {
             let names = match value {
                 Value::Objects(list) => list.iter().map(|o| o.name.clone()).collect(),
@@ -2807,7 +3048,7 @@ impl Reader<'_> {
                 .clocks
                 .iter()
                 .find(|c| c.name == *name)
-                .map(|c| c.period);
+                .map(|c| (c.name.clone(), c.period));
         }
         let object = source.first()?;
         // The net the source is on, at the top: a port is its own, a register's
@@ -2829,11 +3070,9 @@ impl Reader<'_> {
             }
             _ => return None,
         };
-        self.reading
-            .clocks
-            .iter()
-            .find(|c| c.sources.iter().any(|s| s.name == net))
-            .map(|c| c.period)
+        // The clock on that net, or reaching it through a clock buffer.
+        self.clock_reaching(&net)
+            .map(|c| (c.name.clone(), c.period))
     }
 
     /// A startpoint or an endpoint Vivado takes: not a hierarchical cell, not
@@ -3350,6 +3589,76 @@ impl Reader<'_> {
 /// Whether a Vivado object name answers a pattern. Without `hierarchical`, the
 /// pattern and the name must have as many `/`-separated levels, each answering;
 /// with it, the pattern need only answer the end of the name, on a boundary.
+/// Whether a cell of this name is a clock manager, an `MMCME2` or a `PLLE2`.
+fn is_clock_manager(module: &str) -> bool {
+    module.starts_with("MMCM") || module.starts_with("PLL")
+}
+
+/// The clock whose source is the pin `pin` of the cell `cell`.
+fn on_pin<'a>(clocks: &'a [ClockRead], cell: &str, pin: &str) -> Option<&'a ClockRead> {
+    clocks.iter().find(|c| {
+        c.sources.iter().any(|s| {
+            s.class == ObjectClass::Pin
+                && s.name
+                    .rsplit_once('/')
+                    .is_some_and(|(at, name)| at == cell && name == pin)
+        })
+    })
+}
+
+/// The clock a manager makes on its output `pin` from an input of `input` ns:
+/// its period, when its first rising edge comes and how long it stays high
+/// (`_DUTY_CYCLE`, a half unless set), or `None` for a pin that is no clock
+/// output. `input × DIVCLK_DIVIDE × the output's divider ÷ the
+/// feedback's multiplier`, with the primitive's defaults for what the cell
+/// does not set (UG472: a multiplier of 5, dividers of 1), and the output's
+/// `_PHASE` in degrees of its period, half a period more for an inverted
+/// output. The feedback output has the input's period times `DIVCLK_DIVIDE`.
+fn manager_clock(instance: &XdcInstance, pin: &str, input: f64) -> Option<(f64, f64, f64)> {
+    let param = |name: &str| {
+        instance
+            .params
+            .iter()
+            .find(|(key, _)| key == name)
+            .and_then(|(_, value)| value.parse::<f64>().ok())
+    };
+    let either = |a: &str, b: &str, default: f64| param(a).or_else(|| param(b)).unwrap_or(default);
+    let inverted = pin.ends_with('B');
+    let output = pin.strip_suffix('B').unwrap_or(pin);
+    let divclk = param("DIVCLK_DIVIDE").unwrap_or(1.0);
+    let (period, phase, duty) = if output == "CLKFBOUT" {
+        (input * divclk, param("CLKFBOUT_PHASE").unwrap_or(0.0), 0.5)
+    } else {
+        let n = output.strip_prefix("CLKOUT")?;
+        if n.len() != 1 || !n.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let multiply = either("CLKFBOUT_MULT_F", "CLKFBOUT_MULT", 5.0);
+        let divide = either(
+            &format!("CLKOUT{n}_DIVIDE_F"),
+            &format!("CLKOUT{n}_DIVIDE"),
+            1.0,
+        );
+        if multiply <= 0.0 {
+            return None;
+        }
+        (
+            input * divclk * divide / multiply,
+            param(&format!("CLKOUT{n}_PHASE")).unwrap_or(0.0),
+            param(&format!("CLKOUT{n}_DUTY_CYCLE")).unwrap_or(0.5),
+        )
+    };
+    if !(period.is_finite() && period > 0.0) {
+        return None;
+    }
+    let half = if inverted { 0.5 } else { 0.0 };
+    Some((
+        period,
+        (phase / 360.0 + half).rem_euclid(1.0) * period,
+        duty * period,
+    ))
+}
+
 fn name_matches(pattern: &str, name: &str, hierarchical: bool) -> bool {
     let pattern: Vec<&str> = pattern.split('/').collect();
     let levels: Vec<&str> = name.split('/').collect();
@@ -3844,6 +4153,12 @@ impl Translate<'_> {
                 .push((bank.clone(), *millivolts, *span));
         }
         for clock in &self.reading.clocks {
+            // A clock Vivado would derive on a manager's output is one the
+            // timing here derives too, from the same parameters: there is
+            // nothing to keep, and nothing to say of it.
+            if clock.derived {
+                continue;
+            }
             let name = clock.name.clone();
             if clock.sources.is_empty() {
                 self.warn(
@@ -3961,20 +4276,21 @@ impl Translate<'_> {
         let span = clock.span;
         let name = &clock.name;
         let (cell, pin) = source.name.rsplit_once('/')?;
-        if let Some(instance) = self.design.instance(cell) {
-            let manager = instance.module.starts_with("MMCM") || instance.module.starts_with("PLL");
-            if manager && pin.starts_with("CLK") && clock.generated {
-                self.note(
-                    span,
-                    format!(
-                        "generated clock `{name}` needs nothing done here: Reticle's timing \
-                         works out `{}` from `{}`'s parameters, as Vivado would without being \
-                         asked",
-                        source.name, instance.module
-                    ),
-                );
-                return None;
-            }
+        if let Some(instance) = self.design.instance(cell)
+            && is_clock_manager(&instance.module)
+            && pin.starts_with("CLK")
+            && clock.generated
+        {
+            self.note(
+                span,
+                format!(
+                    "generated clock `{name}` needs nothing done here: Reticle's timing \
+                     works out `{}` from `{}`'s parameters, as Vivado would without being \
+                     asked",
+                    source.name, instance.module
+                ),
+            );
+            return None;
         }
         if pin == "Q"
             && let Some(register) = self.design.register(cell)
@@ -4189,9 +4505,10 @@ impl Translate<'_> {
         }
     }
 
-    /// The clock manager whose output the clock `name` is, when the file puts
-    /// it on a manager's `CLKOUTn` pin: the manager's cell.
-    fn manager_of(&self, name: &str) -> Option<&str> {
+    /// The clock manager whose output the clock `name` is, a clock the file
+    /// puts on a manager's `CLKOUTn` pin or one derived there: the manager's
+    /// cell and the pin.
+    fn manager_of(&self, name: &str) -> Option<(&str, &str)> {
         self.reading
             .clocks
             .iter()
@@ -4200,9 +4517,8 @@ impl Translate<'_> {
             .find_map(|source| {
                 let (cell, pin) = source.name.rsplit_once('/')?;
                 let instance = self.design.instance(cell)?;
-                let manager =
-                    instance.module.starts_with("MMCM") || instance.module.starts_with("PLL");
-                (manager && pin.starts_with("CLKOUT")).then_some(cell)
+                (is_clock_manager(&instance.module) && pin.starts_with("CLKOUT"))
+                    .then_some((cell, pin))
             })
     }
 
@@ -4212,44 +4528,86 @@ impl Translate<'_> {
     fn one_manager(&self, a: &[&Object], b: &[&Object]) -> Option<(String, String, String)> {
         a.iter().find_map(|x| {
             b.iter().find_map(|y| {
-                let manager = self.manager_of(&x.name)?;
-                (x.name != y.name && self.manager_of(&y.name) == Some(manager))
+                let (manager, _) = self.manager_of(&x.name)?;
+                (x.name != y.name && self.manager_of(&y.name).map(|m| m.0) == Some(manager))
                     .then(|| (x.name.clone(), y.name.clone(), manager.to_owned()))
             })
         })
     }
 
-    /// `set_clock_groups`: nothing to do between clocks no path between which
-    /// is timed, and not honoured between two outputs of one manager.
+    /// What the timing calls the clocks of `list`: an output of a clock
+    /// manager by its cell and pin, a clock kept on a net by its name. A
+    /// clock that is neither (a virtual one, one dropped) is in no domain
+    /// here and names nothing.
+    fn clock_names(&self, list: &[&Object]) -> Vec<ClockName> {
+        list.iter()
+            .filter_map(|object| {
+                if let Some((cell, pin)) = self.manager_of(&object.name) {
+                    return Some(ClockName::ManagerOutput {
+                        cell: cell_netlist_name(self.design, cell)?,
+                        pin: pin.to_owned(),
+                    });
+                }
+                self.kept_clocks
+                    .contains(&object.name)
+                    .then(|| ClockName::Named(object.name.clone()))
+            })
+            .collect()
+    }
+
+    /// `set_clock_groups`: no path from a clock of one group to a clock of
+    /// another is timed, either way; inside a group nothing changes. With
+    /// one group, the other is every clock not in it, as Vivado has it.
+    /// Applied between two outputs of one clock manager, the only clocks
+    /// whose paths between them are timed here, and nothing to do between
+    /// any others.
     fn clock_groups(&mut self, read: &TimingRead) {
-        let groups: Vec<Vec<&Object>> = read.groups.iter().map(|g| g.iter().collect()).collect();
-        let pair = groups.iter().enumerate().find_map(|(i, a)| {
-            groups
+        let mut groups: Vec<Vec<&Object>> =
+            read.groups.iter().map(|g| g.iter().collect()).collect();
+        let rest: Vec<Object>;
+        if let [only] = groups.as_slice() {
+            rest = self
+                .reading
+                .clocks
                 .iter()
-                .skip(i + 1)
-                .find_map(|b| self.one_manager(a, b))
-        });
-        match pair {
-            Some((a, b, manager)) => self.warn(
-                read.span,
-                format!(
-                    "`set_clock_groups` is not honoured between `{a}` and `{b}`: both are \
-                     outputs of `{manager}`, whose paths between them Reticle's placement times \
-                     against their edges, and an exception naming clocks is not applied"
-                ),
-            ),
-            None => self.note(
+                .filter(|c| !only.iter().any(|o| o.name == c.name))
+                .map(|c| Object::new(ObjectClass::Clock, c.name.clone()))
+                .collect();
+            groups.push(rest.iter().collect());
+        }
+        let mut timed = false;
+        for (i, a) in groups.iter().enumerate() {
+            for b in groups.iter().skip(i + 1) {
+                if self.one_manager(a, b).is_none() {
+                    continue;
+                }
+                timed = true;
+                let (a, b) = (self.clock_names(a), self.clock_names(b));
+                for (from, to) in [(a.clone(), b.clone()), (b, a)] {
+                    self.out.clock_exceptions.push(ClockException {
+                        from,
+                        to,
+                        kind: ClockExceptionKind::FalsePath,
+                        span: read.span,
+                    });
+                }
+            }
+        }
+        if !timed {
+            self.note(
                 read.span,
                 "`set_clock_groups` needs nothing done here: Reticle's placement times no \
-                 path between two clocks unless both are outputs of one clock manager, \
-                 grouped or not",
-            ),
+                 path between two clocks unless both are outputs of one clock manager, and no \
+                 two clocks of different groups here are",
+            );
         }
     }
 
-    /// An exception naming clocks: between different clocks, there is nothing
-    /// to remove, as nothing is timed across, unless the two are outputs of
-    /// one clock manager. Any other cannot be said here.
+    /// An exception naming clocks at both ends, between different clocks: it
+    /// is applied to the paths between two outputs of one clock manager,
+    /// which are the paths between clocks the placement times, and between
+    /// any other clocks there is nothing to remove. Any other exception
+    /// naming a clock cannot be said here.
     fn clock_exception(&mut self, read: &TimingRead) {
         let command = read.command;
         let span = read.span;
@@ -4268,44 +4626,87 @@ impl Translate<'_> {
             && from.len() == read.from.len()
             && to.len() == read.to.len()
             && !from.iter().any(|a| to.iter().any(|b| a.name == b.name));
-        let related = if across {
-            self.one_manager(&from, &to)
-        } else {
-            None
-        };
-        if let Some((a, b, manager)) = related {
-            self.warn(
-                span,
-                format!(
-                    "`{command}` between `{a}` and `{b}` is not honoured: both are outputs of \
-                     `{manager}`, whose paths between them Reticle's placement times against \
-                     their edges, and an exception naming clocks is not applied"
-                ),
-            );
-        } else if across && command == "set_false_path" {
-            self.note(
-                span,
-                "`set_false_path` between clocks needs nothing done here: Reticle's placement \
-                 times no path between two clocks unless both are outputs of one clock manager",
-            );
-        } else if across {
-            self.warn(
-                span,
-                format!(
-                    "`{command}` between clocks is not honoured: Reticle's placement times no \
-                     path between two clocks unless both are outputs of one clock manager, so \
-                     nothing asks these paths for this"
-                ),
-            );
-        } else {
+        if !across {
             self.warn(
                 span,
                 format!(
                     "`{command}` on a clock's paths is not honoured: Reticle's exceptions name \
-                     cells, not clocks, so those paths are timed as ordinary paths"
+                     cells, or the clocks at both ends of the paths between two clocks, so \
+                     those paths are timed as ordinary paths"
                 ),
             );
+            return;
         }
+        let flag = |name: &str| read.flags.iter().any(|f| f == name);
+        if flag("-hold") && !flag("-setup") && command != "set_max_delay" {
+            self.note(
+                span,
+                format!(
+                    "`{command} -hold` between clocks needs nothing done here: Reticle's \
+                     placement has no hold analysis"
+                ),
+            );
+            return;
+        }
+        if self.one_manager(&from, &to).is_none() {
+            if command == "set_false_path" {
+                self.note(
+                    span,
+                    "`set_false_path` between clocks needs nothing done here: Reticle's \
+                     placement times no path between two clocks unless both are outputs of one \
+                     clock manager",
+                );
+            } else {
+                self.warn(
+                    span,
+                    format!(
+                        "`{command}` between clocks is not honoured: Reticle's placement times \
+                         no path between two clocks unless both are outputs of one clock \
+                         manager, so nothing asks these paths for this"
+                    ),
+                );
+            }
+            return;
+        }
+        let kind = match command {
+            "set_false_path" => ClockExceptionKind::FalsePath,
+            "set_multicycle_path" => {
+                let cycles = read.value.unwrap_or(1.0);
+                if cycles < 1.0 {
+                    self.warn(
+                        span,
+                        "`set_multicycle_path 0` is not honoured: Vivado takes it, and \
+                         Reticle's paths span at least a cycle",
+                    );
+                    return;
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let cycles = cycles as u32;
+                ClockExceptionKind::Multicycle {
+                    cycles,
+                    start: flag("-start"),
+                }
+            }
+            _ => {
+                let ns = read.value.unwrap_or(0.0);
+                if ns <= 0.0 {
+                    self.warn(
+                        span,
+                        "`set_max_delay` of no time is not honoured: Reticle's asks a positive \
+                         delay",
+                    );
+                    return;
+                }
+                ClockExceptionKind::MaxDelay(ns)
+            }
+        };
+        let (from, to) = (self.clock_names(&from), self.clock_names(&to));
+        self.out.clock_exceptions.push(ClockException {
+            from,
+            to,
+            kind,
+            span,
+        });
     }
 
     fn input_delay(&mut self, read: &TimingRead) {
@@ -4531,69 +4932,350 @@ mod tests {
         (reading, diags, map)
     }
 
-    /// **An exception between two outputs of one clock manager is not
-    /// honoured, and between clocks of anything else needs nothing.** Two
-    /// managers, `u_mmcm` and `u_other`, each with clocks the file puts on
-    /// their `CLKOUTn` pins. A false path and a clock group between `g0` and
-    /// `g1`, both of `u_mmcm`, are warnings naming it, as the placement times
-    /// the paths between those two and cannot remove them; between `g0` and
-    /// `h0`, of two managers, or `g0` and the pad's `clk`, they stay notes.
-    ///
-    /// Would catch the old note kept for two clocks of one manager (which
-    /// would say an exception holds that the placement ignores), or every
-    /// exception between clocks made a warning; would not catch a manager's
-    /// clock that the file does not name being missed, which no exception
-    /// could name either.
-    #[test]
-    fn an_exception_between_one_managers_clocks_is_not_honoured() {
+    /// A design with a pad clock `clk` through a `BUFG` into two managers,
+    /// `u_mmcm` (12 ns on `CLKOUT0`, net `sys_u`; 6 ns on `CLKOUT1`, net
+    /// `ram_u`; 16 ns shifted 90 degrees on `CLKOUT2`, net `byte_u`) and
+    /// `u_other` (`CLKOUT0`, net `far_u`), and a second pad clock `clk2`.
+    fn managers() -> XdcDesign {
         let mut design = design();
-        for name in ["u_mmcm", "u_other"] {
-            design.instances.push(XdcInstance {
-                path: name.into(),
-                module: "MMCME2_ADV".into(),
-                hierarchical: false,
-                pins: vec![
-                    ("CLKIN1".into(), Some("clk".into())),
-                    ("CLKOUT0".into(), None),
-                    ("CLKOUT1".into(), None),
-                ],
-            });
-        }
-        let text = "create_clock -period 10 [get_ports clk]\n\
-            create_generated_clock -name g0 -source [get_ports clk] [get_pins u_mmcm/CLKOUT0]\n\
-            create_generated_clock -name g1 -source [get_ports clk] -divide_by 2 [get_pins u_mmcm/CLKOUT1]\n\
-            create_generated_clock -name h0 -source [get_ports clk] [get_pins u_other/CLKOUT0]\n\
-            set_false_path -from [get_clocks g0] -to [get_clocks g1]\n\
-            set_false_path -from [get_clocks g0] -to [get_clocks h0]\n\
-            set_clock_groups -asynchronous -group [get_clocks g0] -group [get_clocks g1]\n\
-            set_clock_groups -asynchronous -group [get_clocks g0] -group [get_clocks clk]\n";
+        design.ports.push(XdcPort {
+            name: "clk2".into(),
+            dir: PortDir::In,
+            width: 1,
+            left: 0,
+            right: 0,
+            vector: false,
+        });
+        let pin = |name: &str, net: &str| (name.to_owned(), Some(net.to_owned()));
+        let param = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        design.instances.push(XdcInstance {
+            path: "gi".into(),
+            module: "BUFG".into(),
+            hierarchical: false,
+            pins: vec![pin("I", "clk"), pin("O", "clkb")],
+            params: Vec::new(),
+        });
+        design.instances.push(XdcInstance {
+            path: "u_mmcm".into(),
+            module: "MMCME2_BASE".into(),
+            hierarchical: false,
+            pins: vec![
+                pin("CLKIN1", "clkb"),
+                pin("CLKFBOUT", "fb"),
+                pin("CLKOUT0", "sys_u"),
+                pin("CLKOUT1", "ram_u"),
+                pin("CLKOUT2", "byte_u"),
+                ("CLKOUT3".into(), None),
+            ],
+            params: vec![
+                param("CLKFBOUT_MULT_F", "20.0"),
+                param("CLKOUT0_DIVIDE_F", "12.0"),
+                param("CLKOUT1_DIVIDE", "6"),
+                param("CLKOUT2_DIVIDE", "16"),
+                param("CLKOUT2_PHASE", "90.0"),
+            ],
+        });
+        design.instances.push(XdcInstance {
+            path: "u_other".into(),
+            module: "PLLE2_BASE".into(),
+            hierarchical: false,
+            pins: vec![pin("CLKIN1", "clkb"), pin("CLKOUT0", "far_u")],
+            params: vec![param("CLKFBOUT_MULT", "20"), param("CLKOUT0_DIVIDE", "10")],
+        });
+        design
+    }
+
+    /// The reading of `text` against [`managers`], its translation, and what
+    /// was said of exceptions and clock groups in translating it.
+    fn translated(text: &str) -> (XdcReading, Constraints, Vec<(Severity, String)>) {
+        let design = managers();
         let mut map = SourceMap::new();
         let file = map.add("t.xdc", text).unwrap();
         let mut diags = Diagnostics::new();
         let reading = read_xdc(text, file, &design, &mut diags);
         assert!(!diags.has_errors(), "{}", diags.render(&map));
         let mut diags = Diagnostics::new();
-        let _ = reading.constraints(&design, &mut diags);
-        let said: Vec<(Severity, String)> = diags
+        let constraints = reading.constraints(&design, &mut diags);
+        let said = diags
             .iter()
-            .filter(|d| d.message.contains("between") || d.message.contains("clock_groups"))
+            .filter(|d| {
+                [
+                    "set_false_path",
+                    "set_clock_groups",
+                    "set_multicycle_path",
+                    "set_max_delay",
+                ]
+                .iter()
+                .any(|c| d.message.contains(c))
+            })
             .map(|d| (d.severity, d.message.clone()))
             .collect();
-        let warned = |what: &str| {
-            said.iter().any(|(severity, message)| {
-                *severity == Severity::Warning
-                    && message.contains(what)
-                    && message.contains("`g0` and `g1`")
-                    && message.contains("outputs of `u_mmcm`")
-            })
+        (reading, constraints, said)
+    }
+
+    fn output(pin: &str) -> ClockName {
+        ClockName::ManagerOutput {
+            cell: "u_mmcm".into(),
+            pin: pin.into(),
+        }
+    }
+
+    /// **The clocks Vivado derives on a clock manager's outputs are derived
+    /// here, with its names, periods and phases.** A 20 ns clock through a
+    /// `BUFG` into `u_mmcm` makes `sys_u` (12 ns), `ram_u` (6 ns), `byte_u`
+    /// (16 ns, rising at 4) and `fb` (20 ns) on its connected outputs and
+    /// nothing on the unconnected `CLKOUT3`; `u_other` makes `far_u`. A clock
+    /// the file puts on `CLKOUT1` takes the derived one's place. No clock on
+    /// the pad, no derived clock.
+    ///
+    /// Would catch a derived clock missing, misnamed or mistimed, one kept
+    /// beside the file's own on the same pin, and the buffer between the pad
+    /// and the manager not followed. Would not catch Vivado naming one
+    /// otherwise inside a hierarchy, which was not measured (the names at the
+    /// top are held to Vivado's by `tests/fpga_xdc.rs`).
+    #[test]
+    fn a_clock_managers_outputs_have_derived_clocks() {
+        let (reading, _, _) = translated("create_clock -period 20 [get_ports clk]\n");
+        let clock = |name: &str| {
+            reading
+                .clocks
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap_or_else(|| panic!("no `{name}` in {:#?}", reading.clocks))
         };
-        assert!(warned("`set_false_path`"), "{said:#?}");
-        assert!(warned("`set_clock_groups`"), "{said:#?}");
-        let notes = said
-            .iter()
-            .filter(|(severity, _)| *severity == Severity::Note)
-            .count();
-        assert_eq!(notes, 2, "{said:#?}");
+        for (name, period, rise, source) in [
+            ("sys_u", 12.0, 0.0, "u_mmcm/CLKOUT0"),
+            ("ram_u", 6.0, 0.0, "u_mmcm/CLKOUT1"),
+            ("byte_u", 16.0, 4.0, "u_mmcm/CLKOUT2"),
+            ("fb", 20.0, 0.0, "u_mmcm/CLKFBOUT"),
+            ("far_u", 10.0, 0.0, "u_other/CLKOUT0"),
+        ] {
+            let c = clock(name);
+            assert!(c.derived && c.generated, "{c:?}");
+            assert!((c.period - period).abs() < 1e-9, "{c:?}");
+            assert!((c.waveform.0 - rise).abs() < 1e-9, "{c:?}");
+            assert_eq!(c.sources[0].name, source);
+            assert_eq!(c.master.as_deref(), Some("clk"));
+        }
+        assert_eq!(reading.clocks.len(), 6, "{:#?}", reading.clocks);
+
+        let (reading, _, _) = translated(
+            "create_clock -period 20 [get_ports clk]\n\
+             create_generated_clock -name ram -source [get_pins u_mmcm/CLKIN1] \
+             -multiply_by 10 -divide_by 3 [get_pins u_mmcm/CLKOUT1]\n",
+        );
+        assert!(reading.clocks.iter().all(|c| c.name != "ram_u"));
+        assert!(reading.clocks.iter().any(|c| c.name == "ram" && !c.derived));
+        assert!(
+            reading
+                .clocks
+                .iter()
+                .any(|c| c.name == "sys_u" && c.derived)
+        );
+
+        let (reading, _, _) = translated("create_clock -period 20 [get_ports clk2]\n");
+        assert_eq!(reading.clocks.len(), 1, "{:#?}", reading.clocks);
+    }
+
+    /// **An exception between two outputs of one clock manager is applied,
+    /// however the file names the two clocks, and between clocks of anything
+    /// else needs nothing.** Each of these is a `ClockException` between
+    /// `u_mmcm`'s `CLKOUT0` and `CLKOUT1` and no diagnostic: a false path
+    /// between the derived clocks by name, by `-of_objects` on the pins, and
+    /// between clocks the file makes on the pins; a clock group, which is
+    /// both ways; a multicycle path and a maximum delay. A false path
+    /// between outputs of two managers, or to the pad's clock, stays a note
+    /// and makes no exception, as nothing times those paths.
+    ///
+    /// Until this was written such an exception was a warning that it was
+    /// not honoured, and before 2026-12-10 a note that nothing was timed
+    /// across: this would catch either coming back, the wrong pin or cell
+    /// handed on, and a clock group applied one way only. It would not catch
+    /// the placement ignoring the exception, which is
+    /// `xray::timing`'s test and `tests/fpga_xray_related_clocks.rs`'s.
+    #[test]
+    fn an_exception_between_one_managers_clocks_is_applied() {
+        let one = |from: &str, to: &str, kind: ClockExceptionKind| {
+            (vec![output(from)], vec![output(to)], kind)
+        };
+        let false_path = ClockExceptionKind::FalsePath;
+        type Said = (Vec<ClockName>, Vec<ClockName>, ClockExceptionKind);
+        let cases: Vec<(&str, Vec<Said>)> = vec![
+            (
+                "set_false_path -from [get_clocks sys_u] -to [get_clocks ram_u]\n",
+                vec![one("CLKOUT0", "CLKOUT1", false_path)],
+            ),
+            (
+                "set_false_path -from [get_clocks -of_objects [get_pins u_mmcm/CLKOUT0]] \
+                 -to [get_clocks -of_objects [get_pins u_mmcm/CLKOUT1]]\n",
+                vec![one("CLKOUT0", "CLKOUT1", false_path)],
+            ),
+            (
+                "create_generated_clock -name g0 -source [get_ports clk] [get_pins u_mmcm/CLKOUT0]\n\
+                 create_generated_clock -name g1 -source [get_ports clk] -divide_by 2 [get_pins u_mmcm/CLKOUT1]\n\
+                 set_false_path -from [get_clocks g0] -to [get_clocks g1]\n",
+                vec![one("CLKOUT0", "CLKOUT1", false_path)],
+            ),
+            (
+                "set_clock_groups -asynchronous -group [get_clocks sys_u] -group [get_clocks ram_u]\n",
+                vec![
+                    one("CLKOUT0", "CLKOUT1", false_path),
+                    one("CLKOUT1", "CLKOUT0", false_path),
+                ],
+            ),
+            (
+                "set_clock_groups -physically_exclusive -group sys_u -group ram_u\n",
+                vec![
+                    one("CLKOUT0", "CLKOUT1", false_path),
+                    one("CLKOUT1", "CLKOUT0", false_path),
+                ],
+            ),
+            (
+                "set_multicycle_path 2 -setup -from [get_clocks sys_u] -to [get_clocks ram_u]\n",
+                vec![one(
+                    "CLKOUT0",
+                    "CLKOUT1",
+                    ClockExceptionKind::Multicycle {
+                        cycles: 2,
+                        start: false,
+                    },
+                )],
+            ),
+            (
+                "set_multicycle_path 3 -setup -start -from [get_clocks ram_u] -to [get_clocks sys_u]\n",
+                vec![one(
+                    "CLKOUT1",
+                    "CLKOUT0",
+                    ClockExceptionKind::Multicycle {
+                        cycles: 3,
+                        start: true,
+                    },
+                )],
+            ),
+            (
+                "set_max_delay 4.5 -datapath_only -from [get_clocks sys_u] -to [get_clocks ram_u]\n",
+                vec![one("CLKOUT0", "CLKOUT1", ClockExceptionKind::MaxDelay(4.5))],
+            ),
+        ];
+        for (text, expected) in cases {
+            let text = format!("create_clock -period 20 [get_ports clk]\n{text}");
+            let (_, constraints, said) = translated(&text);
+            let got: Vec<_> = constraints
+                .clock_exceptions
+                .iter()
+                .map(|e| (e.from.clone(), e.to.clone(), e.kind))
+                .collect();
+            assert_eq!(got, expected, "{text}");
+            assert!(said.is_empty(), "{text}: {said:#?}");
+        }
+        for text in [
+            "set_false_path -from [get_clocks sys_u] -to [get_clocks far_u]\n",
+            "set_false_path -from [get_clocks sys_u] -to [get_clocks clk]\n",
+            "set_clock_groups -asynchronous -group [get_clocks sys_u] -group [get_clocks clk]\n",
+            "set_false_path -hold -from [get_clocks sys_u] -to [get_clocks ram_u]\n",
+        ] {
+            let text = format!("create_clock -period 20 [get_ports clk]\n{text}");
+            let (_, constraints, said) = translated(&text);
+            assert!(constraints.clock_exceptions.is_empty(), "{text}");
+            assert_eq!(said.len(), 1, "{text}: {said:#?}");
+            assert_eq!(said[0].0, Severity::Note, "{text}: {said:#?}");
+        }
+        // A multicycle path between clocks nothing times across is still a
+        // warning, and one naming a clock at one end still cannot be said.
+        for text in [
+            "set_multicycle_path 2 -from [get_clocks sys_u] -to [get_clocks far_u]\n",
+            "set_false_path -from [get_clocks sys_u]\n",
+        ] {
+            let text = format!("create_clock -period 20 [get_ports clk]\n{text}");
+            let (_, constraints, said) = translated(&text);
+            assert!(constraints.clock_exceptions.is_empty(), "{text}");
+            assert_eq!(said.len(), 1, "{text}: {said:#?}");
+            assert_eq!(said[0].0, Severity::Warning, "{text}: {said:#?}");
+        }
+    }
+
+    /// **A clock group cuts between its groups and never inside one, and
+    /// `-include_generated_clocks` puts a manager's outputs in their
+    /// master's group.** The usual line of a board file, the pad clock with
+    /// everything made from it against another pad's clock, leaves `u_mmcm`'s
+    /// outputs timed against each other: no exception, and a note that
+    /// nothing is to be done. One group alone is against every other clock,
+    /// as Vivado has it: `sys_u` alone is cut from `ram_u` and `byte_u` both
+    /// ways. Three groups cut each pair of them.
+    ///
+    /// Would catch `-include_generated_clocks` ignored (the first case would
+    /// then be the same, so it is checked on the reading too), a group cut
+    /// inside, and the lone group read as nothing. Would not catch Vivado
+    /// reading a lone group otherwise: quoted from its documentation, not
+    /// measured here.
+    #[test]
+    fn a_clock_group_cuts_between_groups_and_not_inside_one() {
+        let clocks = "create_clock -period 20 [get_ports clk]\n\
+                      create_clock -period 16 -name c2 [get_ports clk2]\n";
+        let (reading, constraints, said) = translated(&format!(
+            "{clocks}set_clock_groups -asynchronous \
+             -group [get_clocks -include_generated_clocks clk] -group [get_clocks c2]\n"
+        ));
+        let group = &reading.timing[0].groups[0];
+        let mut names: Vec<&str> = group.iter().map(|o| o.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["byte_u", "clk", "far_u", "fb", "ram_u", "sys_u"]);
+        assert!(constraints.clock_exceptions.is_empty());
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert_eq!(said[0].0, Severity::Note);
+
+        let pairs = |constraints: &Constraints| -> Vec<(String, String)> {
+            let pin = |c: &ClockName| match c {
+                ClockName::ManagerOutput { cell, pin } if cell == "u_mmcm" => Some(pin.clone()),
+                _ => None,
+            };
+            let mut out = Vec::new();
+            for e in &constraints.clock_exceptions {
+                assert_eq!(e.kind, ClockExceptionKind::FalsePath);
+                for a in e.from.iter().filter_map(pin) {
+                    for b in e.to.iter().filter_map(pin) {
+                        out.push((a.clone(), b));
+                    }
+                }
+            }
+            out.sort();
+            out.dedup();
+            out
+        };
+        let both = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            let mut out: Vec<(String, String)> = list
+                .iter()
+                .flat_map(|(a, b)| {
+                    [
+                        ((*a).to_owned(), (*b).to_owned()),
+                        ((*b).to_owned(), (*a).to_owned()),
+                    ]
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        let (_, constraints, said) = translated(&format!(
+            "{clocks}set_clock_groups -asynchronous -group [get_clocks sys_u]\n"
+        ));
+        assert!(said.is_empty(), "{said:#?}");
+        assert_eq!(
+            pairs(&constraints),
+            both(&[("CLKOUT0", "CLKOUT1"), ("CLKOUT0", "CLKOUT2")])
+        );
+        let (_, constraints, said) = translated(&format!(
+            "{clocks}set_clock_groups -asynchronous -group [get_clocks sys_u] \
+             -group [get_clocks {{ram_u c2}}] -group [get_clocks byte_u]\n"
+        ));
+        assert!(said.is_empty(), "{said:#?}");
+        assert_eq!(
+            pairs(&constraints),
+            both(&[
+                ("CLKOUT0", "CLKOUT1"),
+                ("CLKOUT0", "CLKOUT2"),
+                ("CLKOUT1", "CLKOUT2")
+            ])
+        );
     }
 
     /// **A declared index reaches the IR's bit by the declaration's direction.**

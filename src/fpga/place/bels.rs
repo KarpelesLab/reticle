@@ -780,6 +780,7 @@ mod tests {
             region_margin: (0.0, 0.0),
             region: Vec::new(),
             related: Vec::new(),
+            excepted: Vec::new(),
         }
     }
 

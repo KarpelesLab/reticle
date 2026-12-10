@@ -203,8 +203,9 @@ pub use arch::{
 };
 pub use bitstream::{Bitstream, BitstreamError, BitstreamFormat, TileFormat};
 pub use constraints::{
-    ClockDef, ClockDomain, Constraints, IoAttrs, MulticyclePath, Origin, PathSpec, PinAssignment,
-    Region, RegionAssignment, Rloc, SiteRegion, matches_glob,
+    ClockDef, ClockDomain, ClockException, ClockExceptionKind, ClockName, Constraints, IoAttrs,
+    MulticyclePath, Origin, PathSpec, PinAssignment, Region, RegionAssignment, Rloc, SiteRegion,
+    matches_glob,
 };
 pub use device::{
     BelKind, BelRole, BramPort, BramPortRole, BramShape, ClockRegion, ClockResources, Device,

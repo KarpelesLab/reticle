@@ -95,6 +95,13 @@
 //! takes an analysis per start point — and neither is a hold multicycle,
 //! since nothing here checks hold.
 //!
+//! An exception between two clocks (`Constraints::clock_exceptions`: an
+//! XDC's `set_false_path`, `set_clock_groups`, `set_multicycle_path` or
+//! `set_max_delay` naming clocks at both ends) is applied whole, to the
+//! relation between two outputs of one manager (`except_clocks`): a false
+//! path or a clock group leaves the pair's paths untimed, as every crossing
+//! was before 2026-12-10, and the others change what they are timed against.
+//!
 //! A `set_input_delay` puts the pads it names in its clock's domain alone,
 //! launched that long after the clock's edge less [`CLOCK_INSERTION`], the
 //! clock's own way from its pad to the register the data races.
@@ -105,10 +112,10 @@ use super::sites::{self, MuxExit};
 use super::{DelayModel, SpeedGrade};
 use crate::fpga::Constraints;
 use crate::fpga::arch::{NodeId, RoutingGraph};
-use crate::fpga::constraints::matches_glob;
+use crate::fpga::constraints::{ClockExceptionKind, ClockName, matches_glob};
 use crate::fpga::place::{
-    ClockRelation, Netlist, PathDomain, PinDelays, PinTiming, PlaceTiming, Placement,
-    setup_relation,
+    ClockExcepted, ClockRelation, Netlist, PathDomain, PinDelays, PinTiming, PlaceTiming,
+    Placement, setup_relation,
 };
 use crate::ir::{AttrValue, Design, ModuleId};
 use crate::logic::Bit;
@@ -1887,7 +1894,8 @@ pub fn place_timing(
             }
         }
     }
-    let related = related_domains(&periods, &origins);
+    let mut related = related_domains(&periods, &origins);
+    let excepted = except_clocks(netlist, constraints, &names, &periods, &mut related);
     let mut pin_delays = own_pin_delays(netlist, &pins, f, model);
     if model == DelayModel::Vivado {
         // Every path's capture carries the clock's margin, a pin's own setup
@@ -1935,9 +1943,194 @@ pub fn place_timing(
             region_margin: f.region_margin,
             region: Vec::new(),
             related,
+            excepted,
         },
         names,
     )
+}
+
+/// A clock manager's output by its netlist role, or by its pin's name: its
+/// number, and whether it is the inverted one. `out` is a PLL's `CLKOUT0`.
+fn manager_output(name: &str) -> Option<(u32, bool)> {
+    let rest = name
+        .strip_prefix("CLKOUT")
+        .or_else(|| name.strip_prefix("out"))?;
+    let inverted = rest.ends_with(['b', 'B']);
+    let number = rest.trim_end_matches(['b', 'B']);
+    let n = if number.is_empty() {
+        0
+    } else {
+        number.parse().ok()?
+    };
+    Some((n, inverted))
+}
+
+/// The domains a constraint's clock names: by a glob over their names, or as
+/// an output of a clock manager, the domain named after that output of the
+/// instance (`clock_of` names it `<instance>.<role>`). A manager the source
+/// instantiates as `u_mmcm` is `u_mmcm` here or a cell inside it
+/// (`u_mmcm.u_mmcm`, a library wrapper's), so either answers.
+fn domains_named(netlist: &Netlist, names: &[String], clock: &ClockName) -> Vec<usize> {
+    match clock {
+        ClockName::Named(glob) => (0..names.len())
+            .filter(|d| matches_glob(glob, &names[*d]))
+            .collect(),
+        ClockName::ManagerOutput { cell, pin } => {
+            let Some(wanted) = manager_output(pin) else {
+                return Vec::new();
+            };
+            let mut found = Vec::new();
+            for inst in &netlist.instances {
+                let inside = inst
+                    .name
+                    .strip_prefix(cell.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+                if !inside || !matches!(inst.kind.as_str(), "mmcm" | "pll") {
+                    continue;
+                }
+                for pin in &inst.pins {
+                    let role = netlist.pins[*pin].role.as_str();
+                    if !netlist.pins[*pin].output || manager_output(role) != Some(wanted) {
+                        continue;
+                    }
+                    let name = format!("{}.{role}", inst.name);
+                    if let Some(d) = names.iter().position(|n| *n == name)
+                        && !found.contains(&d)
+                    {
+                        found.push(d);
+                    }
+                }
+            }
+            found
+        }
+    }
+}
+
+/// The ends of the constraints' exceptions between clocks
+/// (`Constraints::clock_exceptions`) that name no domain of `names`, the
+/// domains [`place_timing`] made of `netlist`: each as the constraint wrote
+/// it and where. Such an exception changes nothing, and a glob mistyped in a
+/// `.rcf` is the likeliest reason, so the flow says it.
+#[must_use]
+pub fn unnamed_clocks(
+    netlist: &Netlist,
+    constraints: &Constraints,
+    names: &[String],
+) -> Vec<(String, crate::source::Span)> {
+    let mut out = Vec::new();
+    for exception in &constraints.clock_exceptions {
+        for end in [&exception.from, &exception.to] {
+            if end
+                .iter()
+                .any(|clock| !domains_named(netlist, names, clock).is_empty())
+            {
+                continue;
+            }
+            let written: Vec<String> = end
+                .iter()
+                .map(|clock| match clock {
+                    ClockName::Named(glob) => format!("`{glob}`"),
+                    ClockName::ManagerOutput { cell, pin } => format!("`{cell}`'s `{pin}`"),
+                })
+                .collect();
+            out.push((written.join(", "), exception.span));
+        }
+    }
+    out
+}
+
+/// Applies the constraints' exceptions between clocks
+/// (`Constraints::clock_exceptions`) to `related`, and says which pairs they
+/// changed ([`PlaceTiming::excepted`]).
+///
+/// An exception is about the paths between two clocks, and what times those
+/// here is the pair's relation, so that is all there is to change: a false
+/// path (or `set_clock_groups`) takes the relation out, and the pair's paths
+/// are then what every crossing was before 2026-12-10, untimed, in no path
+/// group, weighed by nothing in the placement or the route and counted in no
+/// domain's longest path. A multicycle path of `cycles` moves the capturing
+/// edge on from the first one after the launch by one period fewer than
+/// that, periods of the capturing clock or with `-start` of the launching
+/// one; a maximum delay is the relation itself.
+///
+/// Which wins is by kind, as Vivado has it and whatever the order written: a
+/// false path over a maximum delay over a multicycle path. Of two of one kind
+/// on one pair the later stands. An exception between two clocks that are not
+/// related changes nothing, as nothing between them is timed.
+fn except_clocks(
+    netlist: &Netlist,
+    constraints: &Constraints,
+    names: &[String],
+    periods: &[f64],
+    related: &mut Vec<ClockRelation>,
+) -> Vec<ClockExcepted> {
+    let mut excepted: Vec<ClockExcepted> = Vec::new();
+    let rank = |kind: &ClockExceptionKind| match kind {
+        ClockExceptionKind::Multicycle { .. } => 0,
+        ClockExceptionKind::MaxDelay(_) => 1,
+        ClockExceptionKind::FalsePath => 2,
+    };
+    let edges = related.clone();
+    for pass in 0..3 {
+        for exception in &constraints.clock_exceptions {
+            if rank(&exception.kind) != pass {
+                continue;
+            }
+            let all = |list: &[ClockName]| -> Vec<usize> {
+                let mut out = Vec::new();
+                for clock in list {
+                    for d in domains_named(netlist, names, clock) {
+                        if !out.contains(&d) {
+                            out.push(d);
+                        }
+                    }
+                }
+                out
+            };
+            let (from, to) = (all(&exception.from), all(&exception.to));
+            for &launch in &from {
+                for &capture in &to {
+                    if launch == capture {
+                        continue;
+                    }
+                    let Some(at) = related
+                        .iter()
+                        .position(|r| r.launch == launch && r.capture == capture)
+                    else {
+                        continue;
+                    };
+                    // From the edges' own relation, not from what an earlier
+                    // exception made of it.
+                    let base = edges
+                        .iter()
+                        .find(|r| r.launch == launch && r.capture == capture)
+                        .map_or(related[at].setup, |r| r.setup);
+                    let setup = match exception.kind {
+                        ClockExceptionKind::FalsePath => None,
+                        ClockExceptionKind::Multicycle { cycles, start } => {
+                            let period = periods[if start { launch } else { capture }];
+                            Some(base + f64::from(cycles.max(1) - 1) * period)
+                        }
+                        ClockExceptionKind::MaxDelay(ns) => Some(ns),
+                    };
+                    match setup {
+                        Some(setup) => related[at].setup = setup,
+                        None => {
+                            related.remove(at);
+                        }
+                    }
+                    excepted.retain(|e| !(e.launch == launch && e.capture == capture));
+                    excepted.push(ClockExcepted {
+                        launch,
+                        capture,
+                        setup,
+                    });
+                }
+            }
+        }
+    }
+    excepted.sort_by_key(|e| (e.launch, e.capture));
+    excepted
 }
 
 /// A clock pin's clock, its name and period, and which clock manager's output
@@ -3234,6 +3427,7 @@ mod tests {
             region_margin: (0.0, 0.0),
             region: Vec::new(),
             related: Vec::new(),
+            excepted: Vec::new(),
         };
         let setups = |model: DelayModel, ways: &[NodeId]| {
             let mut timing = timing.clone();
@@ -3615,6 +3809,7 @@ mod tests {
             region_margin: (0.0, 0.0),
             region: Vec::new(),
             related: Vec::new(),
+            excepted: Vec::new(),
         };
         let on = |model: DelayModel| {
             let mut timing = timing.clone();
@@ -5205,6 +5400,247 @@ mod tests {
         muxed.instances[2].pins.push(extra);
         muxed.signals[3].sinks.push(extra);
         expect(related(&design, &muxed), &[]);
+    }
+
+    /// The relations and the excepted pairs of the first design of
+    /// `outputs_of_one_clock_manager_are_related_and_nothing_else_is`, a 10
+    /// ns `m.out0` and a 20 ns `m.out1` related at 10 ns both ways, under the
+    /// exceptions `lines` of a `.rcf`, and a false path from `CLKOUT0` to
+    /// `CLKOUT1` of each clock manager cell of `managers`.
+    #[allow(clippy::type_complexity, reason = "two short lists of a test")]
+    fn excepted_relations(
+        lines: &str,
+        managers: &[&str],
+    ) -> (
+        Vec<(String, String, f64)>,
+        Vec<(String, String, Option<f64>)>,
+    ) {
+        use crate::ir::{Attrs, Cell, CellKind, Name};
+        let pin = |instance: usize, role: &str, output: bool, signal: usize| NetPin {
+            instance,
+            port: role.to_uppercase(),
+            bit: 0,
+            role: role.to_owned(),
+            output,
+            signal: Some(signal),
+            constant: None,
+        };
+        let mut map = crate::source::SourceMap::new();
+        let file = map.add("t.rcf", "").unwrap();
+        let span = crate::source::Span::new(file, 0, 0);
+        let mut design = Design::new();
+        let top = design.add_module(crate::ir::Module::new("t", span));
+        let mut params = Attrs::new();
+        params.set("CLKFBOUT_MULT_F", "6.0");
+        params.set("CLKOUT0_DIVIDE_F", "6.0");
+        params.set("CLKOUT1_DIVIDE", 12i64);
+        let mut cells = Vec::new();
+        for (name, params) in [("pad", Attrs::new()), ("m", params)] {
+            cells.push(design.modules[top].cells.push(Cell {
+                name: Name::new(name),
+                kind: CellKind::Blackbox(Name::new("MMCME2_ADV")),
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                params,
+                attrs: Attrs::new(),
+                span,
+            }));
+        }
+        let instance = |cell: CellId, name: &str, kind: &str, pins: Vec<usize>| Instance {
+            cell,
+            name: name.to_owned(),
+            primitive: String::new(),
+            kind: kind.to_owned(),
+            pins,
+            pin: None,
+        };
+        let signal = |name: &str, driver: usize, sinks: Vec<usize>| Signal {
+            name: name.to_owned(),
+            driver: Some(driver),
+            sinks,
+        };
+        // The manager is `u.m`, as a library wrapper instantiated as `u`
+        // leaves it; a register on each of its two outputs and one on `ref`.
+        let netlist = Netlist {
+            instances: vec![
+                instance(cells[0], "ref$io0", "io", vec![0]),
+                instance(cells[1], "u.m", "mmcm", vec![1, 2, 3]),
+                instance(cells[0], "on_m0", "ff", vec![4, 5]),
+                instance(cells[0], "on_m1", "ff", vec![6, 7]),
+                instance(cells[0], "on_ref", "ff", vec![8, 9]),
+            ],
+            signals: vec![
+                signal("ref", 0, vec![1, 8]),
+                signal("m_out0", 2, vec![4]),
+                signal("m_out1", 3, vec![6]),
+                signal("a", 5, vec![]),
+                signal("b", 7, vec![]),
+                signal("c", 9, vec![]),
+            ],
+            pins: vec![
+                pin(0, "din", true, 0),
+                pin(1, "ref", false, 0),
+                pin(1, "out0", true, 1),
+                pin(1, "out1", true, 2),
+                pin(2, "clk", false, 1),
+                pin(2, "q", true, 3),
+                pin(3, "clk", false, 2),
+                pin(3, "q", true, 4),
+                pin(4, "clk", false, 0),
+                pin(4, "q", true, 5),
+            ],
+            off_fabric: Vec::new(),
+            sterilises: Vec::new(),
+            gate_inverted: Vec::new(),
+        };
+        let mut diags = crate::diag::Diagnostics::new();
+        let text = format!("create_clock -name ref -period 10 ref\n{lines}");
+        let mut constraints = Constraints::parse(&text, file, &mut diags);
+        assert!(!diags.has_errors(), "{text}");
+        let output = |cell: &str, pin: &str| ClockName::ManagerOutput {
+            cell: cell.to_owned(),
+            pin: pin.to_owned(),
+        };
+        for cell in managers {
+            constraints
+                .clock_exceptions
+                .push(crate::fpga::constraints::ClockException {
+                    from: vec![output(cell, "CLKOUT0")],
+                    to: vec![output(cell, "CLKOUT1")],
+                    kind: ClockExceptionKind::FalsePath,
+                    span,
+                });
+        }
+        let (timing, names) = place_timing(
+            &design,
+            top,
+            &netlist,
+            &constraints,
+            DelayModel::Legacy,
+            SpeedGrade::Three,
+        );
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(sorted, ["ref", "u.m.out0", "u.m.out1"]);
+        let mut related: Vec<(String, String, f64)> = timing
+            .related
+            .iter()
+            .map(|r| (names[r.launch].clone(), names[r.capture].clone(), r.setup))
+            .collect();
+        related.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        let mut excepted: Vec<(String, String, Option<f64>)> = timing
+            .excepted
+            .iter()
+            .map(|e| (names[e.launch].clone(), names[e.capture].clone(), e.setup))
+            .collect();
+        excepted.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        (related, excepted)
+    }
+
+    /// **An exception between two outputs of one clock manager changes their
+    /// relation, and nothing else.** `u.m.out0` (10 ns) and `u.m.out1` (20
+    /// ns) are related at 10 ns both ways. A false path from one to the
+    /// other takes that direction's relation out and leaves the other; named
+    /// by a glob over the clocks' names, or as the manager's cell and pins,
+    /// which is what an XDC's clocks come to (the cell `u` of a manager the
+    /// netlist calls `u.m`). A multicycle path of two is a period of the
+    /// capturing clock more, 30 ns, or with `-start` of the launching one,
+    /// 20; a maximum delay is the relation. A false path wins over the
+    /// others whichever is written first, and a maximum delay over a
+    /// multicycle path. An exception to or from `ref`, which is related to
+    /// neither, changes nothing, and neither does one naming another
+    /// manager's cell.
+    ///
+    /// The paths of a pair with no relation are in no path group
+    /// (`place::crossings_into`), which
+    /// `place::a_path_between_related_domains_is_timed_against_their_relation`
+    /// holds: so this, with that, is the exception reaching the placement's
+    /// criticalities, the route's and every report. Would catch an exception
+    /// not applied, applied both ways, applied to the wrong pair, the
+    /// multicycle's period taken from the wrong clock, and the precedence by
+    /// order written. Would not catch a design whose manager the netlist
+    /// names in some third way; `tests/fpga_xray_related_clocks.rs` builds a
+    /// real `PLLE2_BASE` from an XDC for that.
+    #[test]
+    fn an_exception_between_a_managers_outputs_changes_their_relation() {
+        let (a, b) = ("u.m.out0", "u.m.out1");
+        let rel = |x: &str, y: &str, ns: f64| (x.to_owned(), y.to_owned(), ns);
+        let exc = |x: &str, y: &str, ns: Option<f64>| (x.to_owned(), y.to_owned(), ns);
+        let both = vec![rel(a, b, 10.0), rel(b, a, 10.0)];
+        assert_eq!(excepted_relations("", &[]), (both.clone(), vec![]));
+
+        let cut = (vec![rel(b, a, 10.0)], vec![exc(a, b, None)]);
+        assert_eq!(
+            excepted_relations(
+                "set_false_path -from_clock u.m.out0 -to_clock u.m.out1\n",
+                &[]
+            ),
+            cut
+        );
+        assert_eq!(excepted_relations("", &["u"]), cut);
+        assert_eq!(excepted_relations("", &["u.m"]), cut);
+        for other in ["u.", "v", "u.mm", "m"] {
+            assert_eq!(
+                excepted_relations("", &[other]),
+                (both.clone(), vec![]),
+                "{other}"
+            );
+        }
+        // Every pair, by a glob.
+        assert_eq!(
+            excepted_relations("set_false_path -from_clock * -to_clock *\n", &[]),
+            (vec![], vec![exc(a, b, None), exc(b, a, None)])
+        );
+        assert_eq!(
+            excepted_relations(
+                "set_multicycle_path 2 -from_clock *.out0 -to_clock *.out1\n",
+                &[]
+            ),
+            (
+                vec![rel(a, b, 30.0), rel(b, a, 10.0)],
+                vec![exc(a, b, Some(30.0))]
+            )
+        );
+        assert_eq!(
+            excepted_relations(
+                "set_multicycle_path 2 -start -from_clock *.out0 -to_clock *.out1\n",
+                &[]
+            ),
+            (
+                vec![rel(a, b, 20.0), rel(b, a, 10.0)],
+                vec![exc(a, b, Some(20.0))]
+            )
+        );
+        assert_eq!(
+            excepted_relations("set_max_delay 7 -from_clock *.out1 -to_clock *.out0\n", &[]),
+            (
+                vec![rel(a, b, 10.0), rel(b, a, 7.0)],
+                vec![exc(b, a, Some(7.0))]
+            )
+        );
+        // By kind, whatever the order written.
+        assert_eq!(
+            excepted_relations(
+                "set_false_path -from_clock *.out0 -to_clock *.out1\n\
+                 set_max_delay 7 -from_clock *.out0 -to_clock *.out1\n\
+                 set_max_delay 7 -from_clock *.out1 -to_clock *.out0\n\
+                 set_multicycle_path 3 -from_clock *.out1 -to_clock *.out0\n",
+                &[]
+            ),
+            (
+                vec![rel(b, a, 7.0)],
+                vec![exc(a, b, None), exc(b, a, Some(7.0))]
+            )
+        );
+        // `ref` is related to neither output.
+        assert_eq!(
+            excepted_relations(
+                "set_false_path -from_clock ref -to_clock *\n\
+                 set_false_path -from_clock * -to_clock ref\n",
+                &[]
+            ),
+            (both, vec![])
+        );
     }
 
     /// **An input delay's arc is Vivado's timer's**, within 1.5 ps, on every

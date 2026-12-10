@@ -32,7 +32,12 @@
 //!    set_multicycle_path 2 -setup -from mul_a -to mul_q
 //!    set_input_delay -clock sys 12.4 bus_rd bus_addr*
 //!    set_max_delay 15 -from bus_addr_q*
+//!    set_false_path -from_clock u_pll.u_pll.out1 -to_clock u_pll.u_pll.out2
+//!    set_multicycle_path 2 -from_clock *.out3 -to_clock *.out4
 //!    ```
+//!
+//!    The last two are exceptions between clocks ([`ClockException`]), each
+//!    end a glob over the names the flow's timing reports give the clocks.
 //!
 //! 2. Attributes on the IR, read by [`Constraints::merge_attrs`]: `(* PIN
 //!    = "A3" *)` (also `LOC`), `io_standard`, `drive`, `slew`, `pullup`,
@@ -375,6 +380,62 @@ pub struct MaxDelay {
     pub path: PathSpec,
 }
 
+/// A clock, as an exception between clocks names it: see [`ClockException`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClockName {
+    /// A glob over the names the timing gives its clocks: a `create_clock`'s
+    /// name, or what the flow's reports call a clock manager's output
+    /// (`u_pll.u_pll.out1`).
+    Named(String),
+    /// An output of a clock manager: the manager's cell as the netlist names
+    /// it (`u_top.u_mmcm`), and the output's pin (`CLKOUT3`, `CLKOUT0B`). What
+    /// an XDC's clock on such a pin is, whether the file made it or Vivado
+    /// would have derived it.
+    ManagerOutput {
+        /// The manager's cell.
+        cell: String,
+        /// The output pin.
+        pin: String,
+    },
+}
+
+/// What a [`ClockException`] does to the paths it names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClockExceptionKind {
+    /// They are not timed: `set_false_path`, `set_clock_groups`.
+    FalsePath,
+    /// Their capturing edge is `cycles - 1` periods later than the first
+    /// after the launching edge, periods of the capturing clock, or of the
+    /// launching one with `start`: `set_multicycle_path -setup`.
+    Multicycle {
+        /// How many cycles the paths may take.
+        cycles: u32,
+        /// `-start`: the cycles are the launching clock's.
+        start: bool,
+    },
+    /// They are given this many ns in place of the time between their
+    /// clocks' edges: `set_max_delay`.
+    MaxDelay(f64),
+}
+
+/// An exception for every path from a register on one clock to a register on
+/// another, where the timing times such paths at all: the 7-series flow does
+/// between two outputs of one clock manager
+/// (`fpga::place::PlaceTiming::related`), and applies this to the relation
+/// between the two clocks, so the placement, the route and the reports all
+/// see it. Between two clocks whose paths are not timed it changes nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClockException {
+    /// The launching clocks.
+    pub from: Vec<ClockName>,
+    /// The capturing clocks.
+    pub to: Vec<ClockName>,
+    /// What the paths are given.
+    pub kind: ClockExceptionKind,
+    /// Where the constraint was written.
+    pub span: Span,
+}
+
 /// When an input port's data arrives, after an edge of the clock that
 /// launched it: SDC's `set_input_delay -max`.
 ///
@@ -435,6 +496,9 @@ pub struct Constraints {
     pub input_delays: Vec<InputDelay>,
     /// Declared clock domains.
     pub clock_domains: Vec<ClockDomain>,
+    /// Exceptions between clocks, in the order they were stated: a later one
+    /// of a pair of clocks is applied after an earlier one.
+    pub clock_exceptions: Vec<ClockException>,
     /// `write_bitstream` options an XDC sets, `set_property <name> <value>
     /// [current_design]` with a name `xc7::options::option_table` knows: the
     /// name and value as written, and where. The 7-series bitstream takes
@@ -463,6 +527,7 @@ impl Constraints {
             && self.multicycle_paths.is_empty()
             && self.max_delays.is_empty()
             && self.clock_domains.is_empty()
+            && self.clock_exceptions.is_empty()
     }
 
     /// The assignment constraining `port`, or one of its bits.
@@ -645,6 +710,7 @@ impl Constraints {
         self.false_paths.extend(other.false_paths);
         self.multicycle_paths.extend(other.multicycle_paths);
         self.max_delays.extend(other.max_delays);
+        self.clock_exceptions.extend(other.clock_exceptions);
         // Missing here until 2026-10-29, which nothing noticed while the
         // only constraints merged were a source's attributes, where no
         // input delay can be written. Once several files were merged
@@ -1631,6 +1697,43 @@ impl Constraints {
                 self.path_options(&delay.path)
             );
         }
+        for exception in &self.clock_exceptions {
+            // A manager's output by its pin, as Vivado finds the clock it
+            // derives there; several clocks as a list, `concat` being one of
+            // the commands Vivado refuses in a constraints file.
+            let clocks = |list: &[ClockName]| -> String {
+                let each: Vec<String> = list
+                    .iter()
+                    .map(|clock| match clock {
+                        ClockName::Named(glob) => format!("[get_clocks {{{glob}}}]"),
+                        ClockName::ManagerOutput { cell, pin } => format!(
+                            "[get_clocks -of_objects [get_pins {{{}/{pin}}}]]",
+                            cell.replace('.', "/")
+                        ),
+                    })
+                    .collect();
+                match each.as_slice() {
+                    [one] => one.clone(),
+                    _ => format!("[list {}]", each.join(" ")),
+                }
+            };
+            let ends = format!(
+                "-from {} -to {}",
+                clocks(&exception.from),
+                clocks(&exception.to)
+            );
+            let _ = match exception.kind {
+                ClockExceptionKind::FalsePath => writeln!(out, "set_false_path {ends}"),
+                ClockExceptionKind::Multicycle { cycles, start } => writeln!(
+                    out,
+                    "set_multicycle_path {cycles} -setup{} {ends}",
+                    if start { " -start" } else { "" }
+                ),
+                ClockExceptionKind::MaxDelay(ns) => {
+                    writeln!(out, "set_max_delay {ns:.3} {ends}")
+                }
+            };
+        }
         for delay in &self.input_delays {
             let _ = writeln!(
                 out,
@@ -1683,6 +1786,12 @@ impl Constraints {
         let paths = self.false_paths.len() + self.multicycle_paths.len() + self.max_delays.len();
         if paths > 0 {
             dropped.push(format!("{paths} path exception(s)"));
+        }
+        if !self.clock_exceptions.is_empty() {
+            dropped.push(format!(
+                "{} exception(s) between clocks",
+                self.clock_exceptions.len()
+            ));
         }
         for item in extra {
             if !self.pins.is_empty() {
@@ -2407,10 +2516,19 @@ impl<'a> LineParser<'a> {
             "keep_hierarchy" => self.keep_hierarchy(out),
             "create_clock" => self.create_clock(out),
             "set_false_path" => {
-                let (options, words) = self.split(&["from", "to"], &[]);
+                let (options, words) = self.split(&["from", "to", "from_clock", "to_clock"], &[]);
                 if self.expect_count(&words, 0, "no arguments besides `-from` and `-to`") {
                     let span = self.line.span;
-                    out.false_paths.push(path_spec(&options, span));
+                    match self.between_clocks(&options) {
+                        Some(Some((from, to))) => out.clock_exceptions.push(ClockException {
+                            from,
+                            to,
+                            kind: ClockExceptionKind::FalsePath,
+                            span,
+                        }),
+                        Some(None) => {}
+                        None => out.false_paths.push(path_spec(&options, span)),
+                    }
                 }
             }
             "set_multicycle_path" => self.set_multicycle_path(out),
@@ -2616,8 +2734,51 @@ impl<'a> LineParser<'a> {
         });
     }
 
+    /// The two ends of an exception between clocks, `-from_clock <glob>
+    /// -to_clock <glob>`: `None` when the line has neither option and names
+    /// cells, `Some(None)` when it has them wrongly, which is said.
+    #[allow(clippy::option_option, reason = "absent, wrong, or the two ends")]
+    fn between_clocks(
+        &mut self,
+        options: &[(String, Token)],
+    ) -> Option<Option<(Vec<ClockName>, Vec<ClockName>)>> {
+        let find = |key: &str| {
+            options
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_str().to_owned())
+        };
+        let (from, to) = (find("from_clock"), find("to_clock"));
+        if from.is_none() && to.is_none() {
+            return None;
+        }
+        let span = self.line.span;
+        if find("from").is_some() || find("to").is_some() {
+            self.error(
+                span,
+                "an exception names clocks (`-from_clock`, `-to_clock`) or cells (`-from`, \
+                 `-to`), not both",
+            );
+            return Some(None);
+        }
+        let (Some(from), Some(to)) = (from, to) else {
+            self.error(
+                span,
+                "an exception between clocks needs both `-from_clock` and `-to_clock`",
+            );
+            return Some(None);
+        };
+        Some(Some((
+            vec![ClockName::Named(from)],
+            vec![ClockName::Named(to)],
+        )))
+    }
+
     fn set_multicycle_path(&mut self, out: &mut Constraints) {
-        let (options, words) = self.split(&["from", "to"], &["setup", "hold"]);
+        let (options, words) = self.split(
+            &["from", "to", "from_clock", "to_clock"],
+            &["setup", "hold", "start"],
+        );
         if !self.expect_count(&words, 1, "`set_multicycle_path <cycles> [options]`") {
             return;
         }
@@ -2625,7 +2786,38 @@ impl<'a> LineParser<'a> {
             return;
         };
         let hold = options.iter().any(|(name, _)| name == "hold");
+        let start = options.iter().any(|(name, _)| name == "start");
         let span = self.line.span;
+        match self.between_clocks(&options) {
+            Some(Some((from, to))) => {
+                if hold {
+                    self.error(
+                        span,
+                        "`set_multicycle_path -hold` between clocks: no hold check is made \
+                         between clocks, so there is nothing for it to move",
+                    );
+                } else if cycles == 0 {
+                    self.error(span, "a multicycle path must span at least one cycle");
+                } else {
+                    out.clock_exceptions.push(ClockException {
+                        from,
+                        to,
+                        kind: ClockExceptionKind::Multicycle { cycles, start },
+                        span,
+                    });
+                }
+                return;
+            }
+            Some(None) => return,
+            None => {}
+        }
+        if start {
+            self.error(
+                span,
+                "`-start` is for a path between clocks, `-from_clock` and `-to_clock`",
+            );
+            return;
+        }
         out.multicycle_paths.push(MulticyclePath {
             cycles,
             hold,
@@ -2634,7 +2826,7 @@ impl<'a> LineParser<'a> {
     }
 
     fn set_max_delay(&mut self, out: &mut Constraints) {
-        let (options, words) = self.split(&["from", "to"], &[]);
+        let (options, words) = self.split(&["from", "to", "from_clock", "to_clock"], &[]);
         if !self.expect_count(&words, 1, "`set_max_delay <ns> -from <glob> | -to <glob>`") {
             return;
         }
@@ -2642,6 +2834,23 @@ impl<'a> LineParser<'a> {
             return;
         };
         let span = self.line.span;
+        match self.between_clocks(&options) {
+            Some(Some((from, to))) => {
+                if delay_ns.is_nan() || delay_ns <= 0.0 {
+                    self.error(span, "a maximum delay must be a positive number of ns");
+                } else {
+                    out.clock_exceptions.push(ClockException {
+                        from,
+                        to,
+                        kind: ClockExceptionKind::MaxDelay(delay_ns),
+                        span,
+                    });
+                }
+                return;
+            }
+            Some(None) => return,
+            None => {}
+        }
         out.max_delays.push(MaxDelay {
             delay_ns,
             path: path_spec(&options, span),
@@ -3309,6 +3518,83 @@ frobnicate
         let text = diags.render(&map);
         assert!(text.contains("overriding pin 21"), "{text}");
         assert_eq!(diags.error_count(), 0);
+    }
+
+    /// **An exception between clocks is parsed, kept apart from the ones
+    /// naming cells, and written for Vivado.** `-from_clock` and `-to_clock`
+    /// on the three path exceptions make a [`ClockException`] each and no
+    /// `PathSpec`; one alone, both kinds of end at once, a hold multicycle
+    /// and a delay of nothing are errors. The SDC has each by `get_clocks`,
+    /// a manager's output by its pin.
+    ///
+    /// Would catch an end lost or swapped, `-start` dropped, the exception
+    /// also filed as a path between cells (which the placement would warn it
+    /// cannot apply), and a malformed one accepted. Would not catch the
+    /// timing ignoring it: `xray::timing`'s tests are for that.
+    #[test]
+    fn an_exception_between_clocks_names_both() {
+        let (mut c, diags, _) = parse(
+            "set_false_path -from_clock a -to_clock b*\n\
+             set_multicycle_path 2 -start -from_clock a -to_clock b\n\
+             set_multicycle_path 3 -setup -from_clock a -to_clock b\n\
+             set_max_delay 4.5 -from_clock b -to_clock a\n",
+        );
+        assert!(!diags.has_errors());
+        assert!(c.false_paths.is_empty() && c.multicycle_paths.is_empty());
+        assert!(c.max_delays.is_empty());
+        let named = |name: &str| vec![ClockName::Named(name.to_owned())];
+        let got: Vec<_> = c
+            .clock_exceptions
+            .iter()
+            .map(|e| (e.from.clone(), e.to.clone(), e.kind))
+            .collect();
+        let multicycle = |cycles, start| ClockExceptionKind::Multicycle { cycles, start };
+        assert_eq!(
+            got,
+            vec![
+                (named("a"), named("b*"), ClockExceptionKind::FalsePath),
+                (named("a"), named("b"), multicycle(2, true)),
+                (named("a"), named("b"), multicycle(3, false)),
+                (named("b"), named("a"), ClockExceptionKind::MaxDelay(4.5)),
+            ]
+        );
+        assert!(!c.is_empty());
+        let span = c.clock_exceptions[0].span;
+        c.clock_exceptions.push(ClockException {
+            from: vec![
+                ClockName::ManagerOutput {
+                    cell: "u_top.u_mmcm".into(),
+                    pin: "CLKOUT2".into(),
+                },
+                ClockName::Named("a".into()),
+            ],
+            to: named("b"),
+            kind: ClockExceptionKind::FalsePath,
+            span,
+        });
+        let sdc = c.write_sdc(target("xc7a35t-cpg236").unwrap());
+        for line in [
+            "set_false_path -from [get_clocks {a}] -to [get_clocks {b*}]",
+            "set_multicycle_path 2 -setup -start -from [get_clocks {a}] -to [get_clocks {b}]",
+            "set_multicycle_path 3 -setup -from [get_clocks {a}] -to [get_clocks {b}]",
+            "set_max_delay 4.500 -from [get_clocks {b}] -to [get_clocks {a}]",
+            "set_false_path -from [list [get_clocks -of_objects [get_pins {u_top/u_mmcm/CLKOUT2}]] \
+             [get_clocks {a}]] -to [get_clocks {b}]",
+        ] {
+            assert!(sdc.lines().any(|l| l == line), "no `{line}` in:\n{sdc}");
+        }
+        for bad in [
+            "set_false_path -from_clock a\n",
+            "set_false_path -from_clock a -to_clock b -to q\n",
+            "set_multicycle_path 2 -hold -from_clock a -to_clock b\n",
+            "set_multicycle_path 0 -from_clock a -to_clock b\n",
+            "set_max_delay 0 -from_clock a -to_clock b\n",
+            "set_multicycle_path 2 -start -to q\n",
+        ] {
+            let (c, diags, _) = parse(bad);
+            assert!(diags.has_errors(), "{bad}");
+            assert!(c.clock_exceptions.is_empty(), "{bad}");
+        }
     }
 
     /// **`set_max_delay` takes a delay and one end.** Both forms parse to

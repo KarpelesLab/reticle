@@ -10080,6 +10080,28 @@ pub struct PlaceTiming {
     /// ratio of the period to its relation, so the domain's longest path,
     /// and the verdict read from it, includes the crossings into it.
     pub related: Vec<ClockRelation>,
+    /// The pairs of related domains a constraint between clocks changed
+    /// (`constraints::ClockException`): taken out of
+    /// [`PlaceTiming::related`], so that their paths are untimed as any two
+    /// unrelated domains' are, or left in it with another time than their
+    /// edges give. Nothing reads it but the reports, which say of such a pair
+    /// why it is not timed or what it is timed against; empty for none.
+    pub excepted: Vec<ClockExcepted>,
+}
+
+/// Two related domains whose relation a constraint changed: see
+/// [`PlaceTiming::excepted`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClockExcepted {
+    /// The domain that launches.
+    pub launch: usize,
+    /// The domain that captures.
+    pub capture: usize,
+    /// What the constraint gives a path from one to the other, ns, which is
+    /// what [`PlaceTiming::related`] now holds for the pair; `None` when the
+    /// constraint leaves the paths untimed, and the pair is in
+    /// [`PlaceTiming::related`] no more.
+    pub setup: Option<f64>,
 }
 
 /// Two domains of [`PlaceTiming::periods`] whose clocks are related, in one
@@ -12027,6 +12049,7 @@ mod tests {
             region_margin: (0.0, 0.0),
             region: Vec::new(),
             related: Vec::new(),
+            excepted: Vec::new(),
         };
         (graph, netlist, placement, timing)
     }
@@ -12119,6 +12142,7 @@ mod tests {
             region_margin: (0.0, 0.0),
             region: Vec::new(),
             related: Vec::new(),
+            excepted: Vec::new(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[end] = 5.6;
@@ -12240,6 +12264,7 @@ mod tests {
             region_margin: (0.0, 0.0),
             region: Vec::new(),
             related,
+            excepted: Vec::new(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[end] = 5.6;
@@ -12410,6 +12435,7 @@ mod tests {
             region_margin: (0.0, 0.0),
             region: Vec::new(),
             related: Vec::new(),
+            excepted: Vec::new(),
         };
         let wire = vec![0.0; netlist.pins.len()];
         let (_, cut) = path_criticality(&netlist, &timing, &wire);
@@ -12816,6 +12842,7 @@ mod tests {
             region_margin: (0.0, 0.0),
             region: Vec::new(),
             related: Vec::new(),
+            excepted: Vec::new(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[netlist.signals[0].sinks[0]] = 0.5;
@@ -12939,6 +12966,7 @@ mod tests {
             region_margin: (0.0, 0.0),
             region: Vec::new(),
             related: Vec::new(),
+            excepted: Vec::new(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[netlist.signals[0].sinks[0]] = 0.5;
@@ -17163,6 +17191,7 @@ mod tests {
             region_margin: (0.0, 0.0),
             region: Vec::new(),
             related: Vec::new(),
+            excepted: Vec::new(),
         };
         let mut sites_by_kind: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (index, site) in graph.sites.iter().enumerate() {

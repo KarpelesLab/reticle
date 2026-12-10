@@ -15,6 +15,12 @@
 //! to the pad's clock — another source, whose phase against the manager's
 //! outputs this does not model — is reported as not timed.
 //!
+//! And a constraint between the two outputs' clocks says otherwise (same day):
+//! a false path or a clock group leaves the crossing untimed, as it was, and
+//! a multicycle path gives it another capturing edge, from an XDC that names
+//! the clocks as Vivado derives them or from a `.rcf` that names them as the
+//! log does.
+//!
 //! # What these would and would not catch
 //!
 //! They would catch the relation lost (no `timed across` line), worked out
@@ -30,6 +36,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod jobs;
 
 /// Where `reticle fetch <name>` puts the pinned copy, if it is there.
 fn fetched(name: &str, version: &str, probe: &str) -> Option<String> {
@@ -126,15 +134,43 @@ fn out_dir(name: &str) -> PathBuf {
     out
 }
 
+/// [`RCF`] as an XDC, with nothing between the manager's clocks.
+fn xdc() -> String {
+    let mut out = String::new();
+    for line in RCF.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["set_io", .., port, pin] => {
+                let drive = if words.contains(&"-drive") {
+                    " DRIVE 8"
+                } else {
+                    ""
+                };
+                out.push_str(&format!(
+                    "set_property -dict {{PACKAGE_PIN {pin} IOSTANDARD LVCMOS33{drive}}} \
+                     [get_ports {{{port}}}]\n"
+                ));
+            }
+            _ => out.push_str("create_clock -name sys -period 20.0 [get_ports clk50]\n"),
+        }
+    }
+    out
+}
+
 /// Builds the design with `CLKOUT1` at `phase` degrees and returns the log,
 /// having checked it routed whole and that every bit decodes to the router's
 /// arcs.
 fn build(root: &str, name: &str, phase: &str) -> String {
+    build_with(root, name, phase, "t.rcf", RCF)
+}
+
+/// [`build`], from the constraints `text` in a file named `file`.
+fn build_with(root: &str, name: &str, phase: &str, file: &str, text: &str) -> String {
     let out = out_dir(name);
     let source = out.join("src.v");
     std::fs::write(&source, design(phase)).unwrap();
-    let rcf = out.join("t.rcf");
-    std::fs::write(&rcf, RCF).unwrap();
+    let rcf = out.join(file);
+    std::fs::write(&rcf, text).unwrap();
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args([
             "fpga",
@@ -264,4 +300,210 @@ fn an_impossible_crossing_fails_its_capturing_clock() {
     let estimate = line(&err, "note: routed timing estimate: ");
     let fast = number_after(estimate, &format!("{FAST} "));
     assert!(fast > 6.0, "{estimate}");
+}
+
+/// What the builds with an exception say of the crossings: the relations
+/// timed from edge to edge, the pairs a constraint leaves untimed, the pairs
+/// it gives a time (each the line's text, or empty for no such line), and
+/// the routed estimate.
+fn said(err: &str) -> (String, String, String, String) {
+    let of = |prefix: &str| {
+        err.lines()
+            .find_map(|l| l.strip_prefix(prefix))
+            .unwrap_or("")
+            .to_owned()
+    };
+    (
+        of("note: clocks of one clock manager, timed across from edge to next edge: "),
+        of("note: clocks of one clock manager, not timed across by a constraint: "),
+        of("note: clocks of one clock manager, timed across against what a constraint gives: "),
+        of("note: routed timing estimate: "),
+    )
+}
+
+/// **A false path between two outputs of one manager leaves that crossing
+/// untimed, and nothing else.** The shifted design, whose 12 ns to 6 ns
+/// crossing has 0.5 ns and cannot be met, built from an XDC that names the two
+/// clocks by the pins Vivado derives them on (`get_clocks -of_objects
+/// [get_pins u_pll/CLKOUT0]`: nothing in the file creates them) and makes
+/// that one direction a false path. The relation is said as cut and the
+/// other, 5.5 ns back, as timed; after the route the cut pair's eight
+/// endpoints are reported as not timed by a constraint, the other pair is
+/// timed with positive slack, the 6 ns clock's estimate is inside its 6 ns
+/// where `an_impossible_crossing_fails_its_capturing_clock`'s is over it,
+/// and the file draws no warning that an exception was not honoured.
+///
+/// Would catch the exception not reaching the placement's timing (the 6 ns
+/// clock would read late, as in the test above), the wrong direction or
+/// both cut, the clocks on the manager's pins not derived or not found by
+/// their pins, and the old warning. Would not catch Vivado reading the file
+/// otherwise; `tests/fpga_xdc.rs` holds the derived clocks' names to
+/// Vivado's.
+#[test]
+fn a_false_path_between_a_managers_outputs_is_not_timed() {
+    let Some(root) = chipdb() else { return };
+    let text = format!(
+        "{}set_false_path -from [get_clocks -of_objects [get_pins u_pll/CLKOUT0]] \
+         -to [get_clocks -of_objects [get_pins u_pll/CLKOUT1]]\n",
+        xdc()
+    );
+    let err = build_with(&root, "related-clocks-false-path", "30.0", "t.xdc", &text);
+    let (edges, cut, given, estimate) = said(&err);
+    assert_eq!(edges, format!("{FAST} to {SLOW} 5.500 ns"));
+    assert_eq!(cut, format!("{SLOW} to {FAST}"));
+    assert_eq!(given, "");
+    assert!(!err.contains("F0113"), "{err}");
+    let untimed = line(
+        &err,
+        "note: routed paths between clocks of one clock manager, not timed by a constraint: ",
+    );
+    assert!(
+        untimed.starts_with(&format!("{SLOW} to {FAST} 8 endpoint(s)")),
+        "{untimed}"
+    );
+    let timed = line(
+        &err,
+        "note: routed paths between clocks of one clock manager, timed: ",
+    );
+    assert!(
+        timed.starts_with(&format!("{FAST} to {SLOW} 8 ")),
+        "{timed}"
+    );
+    assert!(!timed.contains(&format!("{SLOW} to {FAST}")), "{timed}");
+    assert!(number_after(timed, "slack ") > 0.0, "{timed}");
+    assert!(
+        number_after(&estimate, &format!("{FAST} ")) < 6.0,
+        "{estimate}"
+    );
+    assert!(
+        number_after(&estimate, &format!("{SLOW} ")) < 12.0,
+        "{estimate}"
+    );
+}
+
+/// **A clock group between two outputs of one manager leaves both crossings
+/// untimed, and a group that holds both leaves both timed.** The shifted
+/// design again. With `set_clock_groups -asynchronous -group o0 -group o1`,
+/// the clocks named as Vivado names the ones it derives, after the nets on
+/// the outputs, neither direction is timed and both clocks' estimates are
+/// inside their periods. With the usual line of a board file instead, the
+/// pad's clock and everything made from it as one group
+/// (`-include_generated_clocks`) against nothing else, the two outputs are
+/// in one group and stay timed against each other, the impossible crossing
+/// late as it was.
+///
+/// Would catch a group cut one way only, a group cut inside, and
+/// `-include_generated_clocks` not putting the manager's outputs with their
+/// master (the second build would then cut `sys` from both, which changes
+/// nothing, so that is the XDC unit tests' to catch; here it would catch the
+/// outputs cut from each other).
+#[test]
+fn a_clock_group_cuts_between_its_groups_only() {
+    let Some(root) = chipdb() else { return };
+    let builds = [
+        (
+            "related-clocks-groups",
+            "set_clock_groups -asynchronous -group [get_clocks o0] -group [get_clocks o1]\n",
+        ),
+        (
+            "related-clocks-one-group",
+            "set_clock_groups -asynchronous -group [get_clocks -include_generated_clocks sys]\n",
+        ),
+    ];
+    let logs = jobs::map(&builds, |(name, groups)| {
+        build_with(&root, name, "30.0", "t.xdc", &format!("{}{groups}", xdc()))
+    });
+    let (edges, cut, given, estimate) = said(&logs[0]);
+    assert_eq!(edges, "");
+    assert_eq!(cut, format!("{SLOW} to {FAST}, {FAST} to {SLOW}"));
+    assert_eq!(given, "");
+    assert!(
+        number_after(&estimate, &format!("{FAST} ")) < 6.0,
+        "{estimate}"
+    );
+    assert!(
+        number_after(&estimate, &format!("{SLOW} ")) < 12.0,
+        "{estimate}"
+    );
+    assert!(
+        !logs[0].contains("routed paths between clocks of one clock manager, timed: "),
+        "{}",
+        logs[0]
+    );
+    assert!(!logs[0].contains("F0113"), "{}", logs[0]);
+
+    let (edges, cut, _, estimate) = said(&logs[1]);
+    assert_eq!(
+        edges,
+        format!("{SLOW} to {FAST} 0.500 ns, {FAST} to {SLOW} 5.500 ns")
+    );
+    assert_eq!(cut, "");
+    assert!(
+        number_after(&estimate, &format!("{FAST} ")) > 6.0,
+        "{estimate}"
+    );
+}
+
+/// **A multicycle path between two outputs of one manager moves the
+/// capturing edge.** The shifted design from a `.rcf`, which names the
+/// clocks as the log does: `set_multicycle_path 2 -from_clock *.out
+/// -to_clock *.out1` gives the 0.5 ns crossing a period of the 6 ns clock
+/// more, 6.5 ns, which it makes, where with nothing said it is late.
+///
+/// Would catch the multicycle not applied, applied to the other direction,
+/// or counted in periods of the wrong clock (12.5 ns). Would not catch the
+/// figure being wrong about a part: there is no hold analysis here, and a
+/// multicycle between two clocks wants one.
+#[test]
+fn a_multicycle_path_between_a_managers_outputs_is_timed_against_it() {
+    let Some(root) = chipdb() else { return };
+    let text = format!("{RCF}set_multicycle_path 2 -from_clock *.out -to_clock *.out1\n");
+    let err = build_with(&root, "related-clocks-multicycle", "30.0", "t.rcf", &text);
+    let (edges, cut, given, estimate) = said(&err);
+    assert_eq!(edges, format!("{FAST} to {SLOW} 5.500 ns"));
+    assert_eq!(cut, "");
+    assert_eq!(given, format!("{SLOW} to {FAST} 6.500 ns"));
+    let timed = line(
+        &err,
+        "note: routed paths between clocks of one clock manager, timed: ",
+    );
+    let forward = timed
+        .split("; ")
+        .find(|p| p.starts_with(&format!("{SLOW} to {FAST} ")))
+        .unwrap_or_else(|| panic!("no forward pair in `{timed}`"));
+    assert!(forward.contains("of 6.50 ns between edges"), "{forward}");
+    assert!(number_after(forward, "slack ") > 0.0, "{forward}");
+    assert!(
+        number_after(&estimate, &format!("{FAST} ")) < 6.0,
+        "{estimate}"
+    );
+    assert!(
+        !err.contains("warning: an exception between clocks"),
+        "{err}"
+    );
+}
+
+/// **An exception between clocks that names no clock is said.** The
+/// multicycle test's `.rcf` with a false path whose capturing clock is
+/// mistyped (`*.out7`): the build warns that nothing answers to it and lists
+/// the clocks there are, and the crossing is timed against its edges as if
+/// nothing had been written. The multicycle test, whose globs name clocks,
+/// draws no such warning.
+///
+/// Would catch a mistyped glob changing nothing in silence. Would not catch
+/// a glob that matches a clock other than the one meant.
+#[test]
+fn an_exception_naming_no_clock_is_said() {
+    let Some(root) = chipdb() else { return };
+    let text = format!("{RCF}set_false_path -from_clock *.out -to_clock *.out7\n");
+    let err = build_with(&root, "related-clocks-mistyped", "30.0", "t.rcf", &text);
+    let warned = line(&err, "warning: an exception between clocks names ");
+    assert!(warned.starts_with("`*.out7`"), "{warned}");
+    assert!(warned.contains(FAST), "{warned}");
+    let (edges, cut, _, _) = said(&err);
+    assert_eq!(
+        edges,
+        format!("{SLOW} to {FAST} 0.500 ns, {FAST} to {SLOW} 5.500 ns")
+    );
+    assert_eq!(cut, "");
 }
