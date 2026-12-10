@@ -10,9 +10,10 @@ describes it: every screen pixel is the one framebuffer pixel nearest
 below it, which on a console is the picture with `AA_MODE` set to
 `REPLICATE` and the other filters off. With `FILTER` nonzero a
 coverage-reading post-filter is built — anti-aliasing, de-dither and
-divot, reading the ninth (coverage) bits of RDRAM — see [The
-filter](#the-filter). A console also resamples with interpolation and
-gamma-corrects; those are **not** built either way.
+divot, reading the ninth (coverage) bits of RDRAM, then the horizontal
+bilinear resample and the output gamma — see [The filter](#the-filter).
+With `FILTER` zero none of it is built and the picture is the nearest
+framebuffer pixel, ungamma'd.
 
 It was written from the n64brew wiki's *Video Interface* page. **No
 emulator's source and no other core's source was read.** Nothing here
@@ -192,37 +193,61 @@ into the line buffer is byte-for-byte what the one-cycle filter wrote —
 the re-timing moves when each pixel is stored, not what. The routed figure
 is in [Resources](#resources).
 
+**The filtered line is then resampled and gamma-corrected on the way
+out**, the console's two remaining VI stages, both gated by `FILTER` and
+dead when it is zero.
+
+| Stage | `VI_CTRL` | What |
+|---|---|---|
+| resample | `[9:8]` (`AA_MODE` 0, 1 or 2) | horizontal **bilinear**: where the nearest path reads the one filtered pixel at `X_SCALE`'s integer part, this blends it toward its right neighbour by the ten-bit fraction. A whole-pixel `X_SCALE` leaves the fraction zero and the nearest pixel exactly; `AA_MODE` 3 (`REPLICATE`) keeps the nearest pixel always |
+| gamma | `[3]`, dither `[2]` | a per-channel square-root (gamma 2) decode of the output, from a 256-entry table; gamma-dither adds a one-step ordered dither (the pixel-column parity against the line parity) before the curve |
+
+The resample reads the line buffer twice — the pixel and its right
+neighbour — and the neighbour clamps to the last fetched pixel so it
+never reads an unfetched word. The gamma table is a reading of a
+square-root curve: **there is no capture of the part's own table.** These
+add two scan-out stages (bilinear, then gamma), so with `FILTER` the pixel
+reaches the output two clocks later than the nearest one did; where
+neither is asked for — a whole-pixel scale and the gamma bits clear — the
+colour is byte-for-byte the nearest filtered pixel. The routed figure and
+the block-RAM cost of the second read are in [Resources](#resources).
+
 **What this is held to.** `tests/ip_n64_vi.rs`'s
-`the_filter_reworks_the_picture_by_coverage`: the block with `FILTER` on,
+`the_filter_reworks_the_picture_by_coverage` and
+`the_filter_resamples_and_gamma_corrects`: the block with `FILTER` on,
 against a dedicated RDRAM-port model that supplies the ninth bits (the
 shared bench model does not) and a **self-authored** reference that
-recomputes the same three taps in the same integer widths. So it proves
-the RTL computes *that* filter — and that it reads the ninth bits, lags
-and flushes the row correctly through both pipeline stages, and gates each
-tap — **not that the filter is a console's.** The de-dither kernel, the
-anti-alias background and the whole horizontal restriction are a reading
-of the n64brew page and of what such a filter does, not a measurement;
-there is no witness. The reference is timing-agnostic — it is the colour
-each column should hold, read out a line after the fetch — so it holds
+recomputes the same three taps, then the bilinear resample and the gamma,
+in the same integer widths. So it proves the RTL computes *that* filter —
+and that it reads the ninth bits, lags and flushes the row correctly
+through both pipeline stages, gates each tap, interpolates by the right
+weight, clamps the right edge and applies the gamma — **not that the
+filter is a console's.** The de-dither kernel, the anti-alias background,
+the whole horizontal restriction and the gamma curve are a reading of the
+n64brew page and of what such a filter does, not a measurement; there is
+no witness. The reference is timing-agnostic — it is the colour each
+screen pixel should hold, read out a line after the fetch — so it holds
 unchanged across the re-timing. Faults caught checking it sharp: the ninth
 bits dropped from the coverage; the row's last pixel never flushed; the
-second flush tick dropped (the last column keeps a stale word); and stage
-one written a column late (every column stale).
+second flush tick dropped (the last column keeps a stale word); stage one
+written a column late (every column stale); the interpolation weights
+swapped; the right-edge neighbour clamp dropped (a stale word at the line
+end); the gamma skipped; and the gamma-dither bit forced flat.
 
 **What is not done in the filter:** vertical (two-dimensional) filtering
 — the real console AA and de-dither span a 2D neighbourhood; this is
-horizontal only; bilinear **resampling** — the sample is still the
-nearest pixel; **gamma** and its dither; and the save-state of the
-filter's own in-flight pipeline registers (`FILTER` with `SS_ENABLE`
-saves the registers and the raster but not the filter's window or its
-two-stage pipeline registers, which rebuild within a row).
+horizontal only. And the save-state of the filter's own in-flight
+pipeline registers: `FILTER` with `SS_ENABLE` saves the registers and the
+raster but not the filter's window, its two-stage pipeline registers or
+the scan-out resample/gamma pipeline, which all rebuild within a row.
 
 ## What is not done
 
-* **The filter's resample, gamma and vertical extent**, as above, and
-  their remaining `VI_CTRL` bits, which are held and ignored. Asking for
-  the ninth bits costs a second SDRAM command a read:
-  `examples/n64/README.md` has what a row takes.
+* **The filter's vertical (two-dimensional) extent**, as above, and the
+  remaining filter `VI_CTRL` bits (`SERRATE`, the test bits,
+  `PIXEL_ADVANCE`), which are held and ignored. Asking for the ninth bits
+  costs a second SDRAM command a read: `examples/n64/README.md` has what a
+  row takes.
 * **More than 1 024 framebuffer pixels a line.** The line buffers hold
   that many; an `X_SCALE` above 1.6 on a 640-pixel line shows the first
   1 024.
@@ -259,7 +284,8 @@ the right colour.
 | `sync_is_as_long_as_vi_burst_says` | both syncs, counted | whether a display wants these |
 | `the_registers_hold_what_the_wiki_says` | widths, reset values, the mirror, `TYPE` 0 | |
 | `late_says_when_rdram_did_not_keep_up` | `late`, and recovery | |
-| `the_filter_reworks_the_picture_by_coverage` | `FILTER` on: the coverage read from the ninth bits, each of the three taps and its enable, the row edges, and the two-pixel lag and its two-tick flush (a column written late or a flush tick dropped leaves a stale word) — held to a self-authored, timing-agnostic reference | that the filter is a console's; anything vertical; resample or gamma; the 32-bit coverage path |
+| `the_filter_reworks_the_picture_by_coverage` | `FILTER` on: the coverage read from the ninth bits, each of the three taps and its enable, the row edges, and the two-pixel lag and its two-tick flush (a column written late or a flush tick dropped leaves a stale word) — held to a self-authored, timing-agnostic reference | that the filter is a console's; anything vertical; the 32-bit coverage path |
+| `the_filter_resamples_and_gamma_corrects` | `FILTER` on: the horizontal bilinear resample across whole and fractional scales (the interpolation weight, the right-edge clamp, `REPLICATE` ignoring the fraction), and the output gamma and its dither — same reference | that the gamma curve or the dither pattern is a console's; anything vertical; the 32-bit path |
 
 Broken on purpose, each caught: green a bit low; `VI_V_INTR`'s bit 0
 not ignored; `Y_SCALE`, `X_OFFSET` and `Y_OFFSET` ignored; the early
@@ -302,24 +328,28 @@ default placement effort, the VI alone in an empty part. The latest
 endpoints are now the enables of `off` and `yrow`, the row stepping,
 all within a tenth of a nanosecond of each other.
 
-**`FILTER=1`, the two-stage filter: 13.69 ns of 16, from 17.02 before
-it was pipelined.** The same command with the harness's `n64_vi u_vi`
-given `#(.FILTER(1))` (so the coverage path and its three taps are
-built). Chained in one cycle the taps routed at `17.02 ns of 16` and
-missed the clock; split across two clocks (de-dither and anti-alias,
-then the divot median) they route at `13.69 ns of 16`, `0 bit(s)
-unexplained`, the arcs exactly the router's, the mapping proved
-equivalent. It costs 86 flip-flops — exactly the stage-one bank (the
-de-dithered centre, the two raw neighbours the median needs, the
-coverage, the index and a valid bit) — and about fifty lookup tables for
-the rebalanced combinational split; the four DSP48E1, the carry chains
-and the two block RAMs are unchanged. `FILTER=0` maps to the same
-netlist as before the pipeline (1014 LUT6, 674 FF, 99 CARRY4, 1 DSP, the
-two block RAMs — identical cell for cell to the pre-filter VI and to the
-one-stage `FILTER=0`), which is this flow's sense of *byte-identical*:
-the placer spreads dead-net naming into different bits, so even the
-one-stage `FILTER=0` already differs bitstream-wise from the pre-filter
-VI it maps identically to, but the logic the flow builds is the same.
+**`FILTER=1`, the filter with the resample and gamma: 13.61 ns of 16.**
+The same command with the harness's `n64_vi u_vi` given `#(.FILTER(1))`
+(so the coverage path, its three taps, the bilinear resample and the
+gamma are built), and `--verify` for the mapping proof. It routes at
+`13.61 ns of 16`, `0 bit(s) unexplained`, the arcs exactly the router's,
+`mapping: equivalent`. The critical path is still the two-stage filter
+(the divot median behind the anti-alias); the resample's stage routes at
+about 10 ns and the gamma's below it. It maps to **2110 LUT6, 896 FF, 171
+CARRY4, 10 DSP48E1, and four block RAMs (2 RAMB36E1, 2 RAMB18E1)** — up
+from the filter alone because the resample reads the line buffer a second
+time (its pixel and its right neighbour), and a one-write/two-read memory
+the mapper serves by **duplicating** it, so the two block RAMs become
+four; the bilinear multiplies take the added DSP48E1 and the gamma's
+256-entry table and the scan-out pipeline the added lookup tables and
+flip-flops. The gamma is a table, not a chained square root: the square
+root routed at `38.64 ns of 16` and missed the clock by far, the table at
+13.61. `FILTER=0` maps cell for cell to master (**1014 LUT6, 674 FF, 99
+CARRY4, 1 DSP, one RAMB36E1 and one RAMB18E1 — proved identical to the
+pre-resample netlist**: the resample and gamma are behind the literal
+`FILTER == 0`, so they fold to nothing and the only netlist difference is
+dead declarations), which is this flow's sense of *byte-identical*: the
+logic the flow builds is the same, routing at `8.73 ns of 16`.
 
 **It was 12.05 ns by the same command, and all twelve of the latest
 endpoints were one register**: `left`, the count of words to read,
