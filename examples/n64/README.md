@@ -675,8 +675,86 @@ as first built, this paragraph said the console did not fit.)
 
 ## Timing
 
+**On the current tree (commit `8b35caf1`, the RSP's word taken off the
+vector rotator) the console is nowhere near a 62.5 MHz wall. Deployed as
+it ships — the RDP in, the processor's caches in — it meets its 16 ns on
+three placement seeds: 13.09, 13.21 and 14.41 ns** (CHECKED 2026-12-10).
+That is a mean of 13.57 ns, 73.7 MHz, with 1.6 to 2.9 ns of the period to
+spare; **62.5 MHz is a design choice, not a timing wall** — it is the
+clean 3:2 ratio the VI and AI count against (the RCP's 62.5 and the video
+rate, "One clock" below), and the fabric closes it with room. Measured on
+xc7a100t-fgg484 grade 2, placed and routed whole behind
+[`rtl/n64_timing.v`](rtl/n64_timing.v) by the command at the end of this
+section with `ip/video/n64_rdp`'s sources on it and no `--param`: the flow
+grows and loads the whole die itself (no `--region`, no `--max-pips`),
+`--place-effort 1`, on the flow of `8b35caf1`, one run at a time under
+`nice` on a shared machine.
+
+| seed | config | routed estimate | latest endpoint | over 13 / 14 / 16 ns | signals routed | bits set, unexplained |
+|---|---|---|---|---|---|---|
+| 1 | RDP in, caches in | **14.41 ns** | the RSP's vector-register write | 155 / 5 / 0 | 64 020 of 64 020 | 2 901 897, 0 |
+| 2 | RDP in, caches in | **13.21 ns** | the RSP's vector-register write | 15 / 0 / 0 | 64 020 of 64 020 | 2 631 055, 0 |
+| 3 | RDP in, caches in | **13.09 ns** | the AI's `cur` enable | 17 / 0 / 0 | 64 020 of 64 020 | 2 620 255, 0 |
+| 1 | no RDP, caches off | **13.57 ns** | the RSP's vector-register write | 33 / 0 / 0 | 42 423 of 42 423 | 1 821 067, 0 |
+| 2 | no RDP, caches off | **13.14 ns** | the RSP's vector-register write | 3 / 0 / 0 | 42 423 of 42 423 | 1 833 077, 0 |
+
+Every row: every bit set decoded with none unexplained (the deployed
+console's seed 1 into 1 797 559 features over 18 326 tiles), the arcs
+those bits select exactly the router's and the block RAM ties, every clock
+pin on the global network (12 455 of 12 455 deployed, 7 808 of 7 808
+without the RDP and caches), no endpoint late. 56 235 instances placed
+deployed, 37 733 without.
+
+**What binds, and it is not the RDP.** On the deployed console three
+blocks co-limit, within a tenth of a nanosecond of each other on the two
+faster seeds and swapping which is last with the placement: the RSP's
+vector-register write (`g_rsp.rsp.u_vreg.g_lane[5].mem`, latest on seeds 1
+and 2), the processor's CP0 `Status` enables and register-file writes
+(`cpu.st_lo`, `cpu.regs`, the latest group on seed 3), and the AI's `cur`
+and `rem` enables (latest on seed 3). By block, latest first on seed 1:
+the RSP 14.41, the AI 13.74 (`rem`), the processor 13.47 (`regs`),
+`sdram_burst` 13.35, the RDP 13.14 (`pp_r`, then `pp_g` and `pp_b` at
+13.03 and 13.01, then `pipe_busy`), the SI 13.12, the MI 12.55, the PI
+12.33, the VI 11.79, `n64_rdram` 11.79. **The RDP is half a nanosecond to
+a nanosecond and a half under the limit on every seed** — its pixel
+pipeline's RGB registers and `pipe_busy`, nothing the console waits on, so
+shortening it cannot raise the clock. Seed 1's 14.41 is the RSP's vector
+register placed poorly: the same endpoint is 13.21 and ~13.06 on seeds 2
+and 3, which is the 0.7 to 1.4 ns a one-seed whole-die placement of this
+console spreads over — so one seed does not fix the ceiling, and the
+single-seed 14.13 ns reading below (which named the processor's `step`
+enables) is one draw of that spread, not a different answer.
+
+**With the RDP and caches out, the RSP alone binds**: 13.57 and 13.14 ns,
+its vector-register write first on both seeds and the processor a tenth
+behind (`cpu` 12.98 on seed 1), nothing else over 11.9. This is the same
+config the stale reading at the end of this section measured at 15.99 ns;
+on the current tree, after the RSP's timing pass and the rotator fix of
+`8b35caf1`, it is ~2.5 ns earlier. The RSP's vector-register write is the
+package's own worst path (14.60 ns alone, `ip/cpu/n64_rsp`), and the
+console places it to ~13.1 to 13.6 ns; it is not the console's to shorten,
+nor is the processor's (at its ~82.6 MHz floor, "One clock" below) nor the
+AI's a block this work owns. **So the clock is not raised here**: no
+module that may be shortened binds below the next limiter, and raising the
+*declared* 62.5 MHz would break the 3:2 ratio — a design question, not a
+timing one.
+
+**The harness forwards `RDP` now.** [`rtl/n64_timing.v`](rtl/n64_timing.v)
+takes `parameter RDP` (default 1) and passes it to `n64_console` beside
+`CACHE`, so both configs above route through the one harness: the deployed
+one with the RDP's sources on the command line, the historical one with
+`--param RDP=0` and the sources off. Before this it forwarded only
+`CACHE`, so `n64_console` kept its default `RDP=1` whatever the command
+line said, and **the no-RDP config could not be timed at all** — which is
+why the 15.99 ns reading below had gone stale unchecked. That same command
+no longer elaborates either: at the default `RDP=1` the console
+instantiates `n64_rdp`, so without its sources the flow stops with
+`error[I0034]: no module named n64_rdp is defined`, and the build needs
+`--param RDP=0`.
+
 **The console with the RDP's second reading's rules meets its clock:
-14.13 ns of 16 on seed 1** (measured 2026-12-09). That is the console
+14.13 ns of 16 on seed 1** (measured 2026-12-09, before `8b35caf1`; one
+seed, superseded by the three-seed table above). That is the console
 of the size table's last row — `n64_rdp` with the day's texture,
 blender, 2-cycle, alpha compare, depth and shade rules, and a
 rectangle's start registered, which took the RDP alone from 14.12 ns
@@ -1058,6 +1136,21 @@ at 15.31 ns. The processor's latest is its TLB search (`xl_pfn`) at
 14.09 ns, and outside the two processors the latest is the VI's `left`
 counter at 13.82 ns. The RSP alone, in its own README, is 14.60 ns: the
 console costs it 1.4 ns, which is the fuller part.
+
+**This 15.99 ns reading is stale, and kept for the false path it names.**
+CHECKED 2026-12-10: the same no-RDP, caches-off config now routes at 13.14
+to 13.57 ns of 16 on two seeds of the current tree — ~2.5 ns earlier — and
+the three-seed table at the top of this section has it beside the deployed
+console. Two things moved since: the RSP's own timing pass, and commit
+`8b35caf1`, which took the processor's word off the shared vector rotator
+— the exact false path the pin-by-pin list above ends on (`cpu.ir` →
+`bus_wdata` → the rotator → a vector register, a path no instruction
+drives). The vector-register write is still the RSP's worst endpoint,
+because the RSP's own load reaches it too, so removing the false path
+moved the figure without moving which endpoint is last. **And the command
+below no longer elaborates**: the console now always instantiates
+`n64_rdp` (`RDP=1` by default), so the build needs `--param RDP=0` added,
+which [`rtl/n64_timing.v`](rtl/n64_timing.v) now forwards.
 
 **What it was before.** The console of step 3 — no VI, AI, SI, FPU or
 RSP, 12 733 LUT6 — was 14.87 ns by the same command without the RSP's
