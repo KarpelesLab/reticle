@@ -27,9 +27,10 @@
 //   every burst of all three planes back to back, each command from a
 //   register (so a port's consumer sees no logic of this module's on
 //   its inputs); a receiver, walking the same rows, collects each row's
-//   words and in the cycle its last word arrives forms the row (with
-//   the row before, for a vertical half sample), which the next cycle
-//   averages (with `avg`) and writes into the buffer. Read data is not
+//   words and registers the row when its last word arrives; the next
+//   cycle forms it (with the row before, for a vertical half sample), and
+//   the cycle after averages it (with `avg`) and writes it into the
+//   buffer. Read data is not
 //   flow-controlled, and needs none: nothing here ever waits on it.
 //
 //   Timing (XC7A100T, 10 December 2026): as first written the command
@@ -153,13 +154,18 @@ module mpeg2_mc #(
     wire [4:0] r_rows = r_n + {4'd0, r_hy};
     wire       r_last = rd_valid & r_act & (r_k == r_nw - 4'd1);
 
-    // A row formed, written the clock after.
+    // A row received, formed the clock after, written the clock after that.
+    reg         x_v;
+    reg [135:0] x_row;       // its 17 samples, from x0
+    reg         x_hx, x_hy, x_en;
+    reg [1:0]   x_p;
+    reg [3:0]   x_orow;
     reg         w_v;
     reg [1:0]   w_p;
     reg [3:0]   w_row;
     reg [127:0] outrow;
 
-    assign busy = i_act | cv_q | r_act | w_v;
+    assign busy = i_act | cv_q | r_act | x_v | w_v;
 
     // The completed row: the arriving word in place, then shifted so that
     // sample 0 is x0 (dropping the even sample before an odd x0).
@@ -176,17 +182,23 @@ module mpeg2_mc #(
     endgenerate
     wire [135:0] s = r_x0[0] ? row_w[143:8] : row_w[135:0];   // 17 samples
 
+    // The row is registered as it is (`x_row`) and interpolated the clock
+    // after, from registers alone. (As first written it was interpolated
+    // in the clock its last word arrived, from the port's data through
+    // the shift by x0's parity and three adders: 9.79 ns in `gpu2d`'s
+    // build with 9 ns asked, and 10.20 ns once from the bridge's lane
+    // select with 10.)
     reg  [135:0] prev;       // the row before, 17 samples
     wire [127:0] frow;       // 16 samples (8 for chrominance)
     generate
         for (j = 0; j < 16; j = j + 1) begin : lane
-            wire [9:0] a0 = {2'd0, s[8*j +: 8]};
-            wire [9:0] a1 = {2'd0, s[8*j+8 +: 8]};
+            wire [9:0] a0 = {2'd0, x_row[8*j +: 8]};
+            wire [9:0] a1 = {2'd0, x_row[8*j+8 +: 8]};
             wire [9:0] b0 = {2'd0, prev[8*j +: 8]};
             wire [9:0] b1 = {2'd0, prev[8*j+8 +: 8]};
-            wire [9:0] t  = (!r_hx && !r_hy) ? a0 :
-                            ( r_hx && !r_hy) ? ((a0 + a1 + 10'd1) >> 1) :
-                            (!r_hx &&  r_hy) ? ((b0 + a0 + 10'd1) >> 1) :
+            wire [9:0] t  = (!x_hx && !x_hy) ? a0 :
+                            ( x_hx && !x_hy) ? ((a0 + a1 + 10'd1) >> 1) :
+                            (!x_hx &&  x_hy) ? ((b0 + a0 + 10'd1) >> 1) :
                                                ((b0 + b1 + a0 + a1 + 10'd2) >> 2);
             assign frow[8*j +: 8] = t[7:0];
         end
@@ -212,7 +224,8 @@ module mpeg2_mc #(
         end
     endgenerate
     always @(posedge clk) begin
-        if (o_en) outrow <= frow;
+        if (x_v & x_en) outrow <= frow;
+        if (r_last) x_row <= s;
         if (w_v) begin
             if (w_p == 2'd0) pl[w_row] <= o_new;
             else if (w_p == 2'd1) pcb[w_row[2:0]] <= o_new[63:0];
@@ -239,6 +252,8 @@ module mpeg2_mc #(
             r_act <= 1'b0; r_p <= 2'd0; r_r <= 5'd0; r_k <= 4'd0;
             r_asm <= 128'd0;
             prev <= 136'd0;
+            x_v <= 1'b0; x_hx <= 1'b0; x_hy <= 1'b0; x_en <= 1'b0;
+            x_p <= 2'd0; x_orow <= 4'd0;
             w_v <= 1'b0; w_p <= 2'd0; w_row <= 4'd0;
         end else begin
             if (start & ~busy) begin
@@ -292,15 +307,23 @@ module mpeg2_mc #(
                 end
             end
             // The receiver.
-            w_v <= o_en;
-            if (o_en) begin
-                w_p <= r_p;
-                w_row <= o_row;
+            x_v <= r_last;
+            if (r_last) begin
+                x_hx <= r_hx;
+                x_hy <= r_hy;
+                x_en <= o_en;
+                x_p <= r_p;
+                x_orow <= o_row;
+            end
+            if (x_v) prev <= x_row;
+            w_v <= x_v & x_en;
+            if (x_v & x_en) begin
+                w_p <= x_p;
+                w_row <= x_orow;
             end
             if (rd_valid & r_act) begin
                 if (r_last) begin
                     r_k <= 4'd0;
-                    prev <= s;
                     if (r_r == r_rows - 5'd1) begin
                         r_r <= 5'd0;
                         if (r_p == 2'd2) r_act <= 1'b0;
