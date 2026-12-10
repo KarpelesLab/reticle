@@ -26,11 +26,14 @@ the rest of the repository. Nothing here is in the published crate
 
 ## What it is
 
-**DRM, with the simple-display-pipe and GEM DMA helpers**, the shape the
-small fixed-panel drivers in `drivers/gpu/drm/tiny/` have (`arcpgu.c` was
-the model), with fbdev emulation for the console. A plain fbdev driver
-was the fallback if DRM cost too much in simulation; it did not need to
-be taken (*What was tested*).
+**DRM, with the atomic and GEM DMA helpers**: one CRTC, one virtual
+encoder and connector, a primary plane and two overlay planes, and fbdev
+emulation for the console. The first version used the simple display
+pipe, the shape the small fixed-panel drivers in `drivers/gpu/drm/tiny/`
+have (`arcpgu.c` was the model); the pipe has one plane, so the overlays
+(*The planes*, below) took a CRTC of its own, with every register written
+at the CRTC's flush. A plain fbdev driver was the fallback if DRM cost too
+much in simulation; it did not need to be taken (*What was tested*).
 
 - **One mode, fixed**: the size `SIZE` reads, 720 x 1280 on the target
   board's build and 64 x 48 in the simulations, RGB565 only, on a
@@ -46,12 +49,14 @@ be taken (*What was tested*).
   start of the regions named `jpeg`, `mpeg2` (and `h264` for a build with
   it), as `sw/gpu_demo.c` places them; a decoder without its region is
   left unset with a warning.
-- **A flip is a COMMIT.** A plane update writes `SCAN_BASE` and
-  `SCAN_STRIDE` (pending) and `SCAN_CTRL` = ENABLE | COMMIT; the GPU takes
-  them at the next frame event and raises PEND.FLIP, whose interrupt
-  sends the commit's event. Disabling the CRTC commits ENABLE = 0. The
-  event and the COMMIT are written under the DRM event lock, so the
-  interrupt never sees a flip before its event is in place.
+- **A commit is a COMMIT.** The CRTC's flush, after every plane's check
+  has passed, writes the whole configuration — `SCAN_BASE` and
+  `SCAN_STRIDE`, or the layers' registers — and then `SCAN_CTRL` =
+  ENABLE (| LAYERS) | COMMIT; the GPU takes all of it at the next frame
+  event and raises PEND.FLIP, whose interrupt sends the commit's event.
+  Disabling the CRTC commits ENABLE = 0. The event and the COMMIT are
+  written under the DRM event lock, so the interrupt never sees a flip
+  before its event is in place.
 - **Vblank** is PEND.VSYNC, enabled only while DRM wants it
   (`vblank_disable_immediate`: the GPU's `FRAMES` is not used as a
   hardware counter, so the count is the interrupts', and frames with the
@@ -61,12 +66,74 @@ be taken (*What was tested*).
   display; the kernel's messages stay on the serial console, which the
   device tree's `bootargs` name.
 
-Not supported: the **display layers** (`SCAN_CTRL[2]`, `L0_*`, `L1_*`:
-they would be two DRM planes with scaling and an alpha, which is more
-than this driver is), the scanout's pan and wrap registers beyond a
-framebuffer's own pitch, any format but RGB565, the `UNDERRUN`, `PIC`
-and `DECERR` interrupts, runtime power management, and removing the
-device (written, not exercised).
+Not supported: the scanout's wrap registers (`SCAN_WLO`, `SCAN_WHI`),
+the layers' background colour other than black, any format but RGB565,
+the `UNDERRUN`, `PIC` and `DECERR` interrupts, runtime power management,
+and removing the device (written, not exercised).
+
+### The planes
+
+gpu2d's display layers (its README, *Display layers*) are two windows
+onto RGB565 surfaces, each at a 16.16 origin with 1.16 steps, bilinear
+or nearest, with an alpha, layer 1 over layer 0 over a background, all
+pending and taken at a frame event. The driver shows them as planes,
+fixed bottom to top by an immutable `zpos`:
+
+| plane | `zpos` | properties | |
+|---|---|---|---|
+| primary | 0 | the standard ones | no scaling, covers the CRTC (it may pan over a larger framebuffer), opaque |
+| overlay | 1 | and `alpha`, `SCALING_FILTER` (`Default` bilinear, `Nearest Neighbor`) | a source rectangle (16.16) scaled to a CRTC rectangle anywhere, partly off the screen or not |
+| overlay | 2 | the same | |
+
+The overlays exist only when the GPU has layers: interface version 4 or
+later and `SCAN_CTRL[2]` holding a one when written (the probe writes it
+pending, without COMMIT, and clears it; a build without layers reads 0).
+The probe line ends `2 overlay planes` or `0 overlay planes`.
+
+**What the GPU shows.** With the primary the only visible plane, the
+scanout, as before: nothing changes for a client that never touches an
+overlay. Otherwise the layer mode: the visible planes, from the bottom,
+are layer 0 and layer 1, over black. The primary as a layer is at 1:1,
+alpha 255, nearest — the scanout's pixels exactly (gpu2d's README, *At
+1:1, the old scanout exactly*). **A third visible plane is refused**
+(`EINVAL`): the GPU composes two.
+
+**How a plane becomes a layer**, for each axis (`gpu2d_axis`):
+
+- the step is `src_w / crtc_w` in 16.16, rounded down, and must be from
+  1 to `0x1FFFF` (below 2: zoom from just over 0.5x up, the layers'
+  limit; DRM's `max_scale`);
+- the window `Ln_BASE`, `Ln_SIZE` starts at the source's first whole
+  pixel — across, rounded down to a doubleword of the surface, four
+  pixels, since `Ln_BASE` must be doubleword aligned — and ends at the
+  first whole pixel at or past its end (at most 32 767 each way);
+- the origin `Ln_X`, `Ln_Y` is the source's offset in that window less
+  `crtc_x` (`crtc_y`) steps, so output pixel `crtc_x` samples the
+  source's first pixel as DRM defines it.
+
+A layer covers the output pixels whose sample falls inside its window,
+not the CRTC rectangle as such. Where an edge of the CRTC rectangle is
+off the screen, that does not matter. Where it is on the screen, the
+window must end exactly there: **the driver works out the samples of
+the pixels on both sides of every on-screen edge, as the GPU does, and
+refuses a commit (`EINVAL`) in which they would differ from the CRTC
+rectangle.** In practice: a source edge on the screen at a whole pixel
+(and the left one on a column that is a multiple of four of the
+framebuffer). The step's rounding down can also put the pixel past a
+right or bottom edge inside the window once half a step, in 1/65 536
+of a pixel, is less than the rectangle's width in pixels: such a commit
+may be refused from a zoom of about 45x on a 720-pixel-wide rectangle
+(*arithmetic, not run*). A source rectangle covering the screen, as a
+photo panned and zoomed is, has no edge on it and takes any 16.16
+position.
+
+So the photo album's configurations (`sw/album.c`: a photograph's
+surface at a sub-pixel origin and a zoom, a second one crossfading over
+it by its alpha) are commits of one or two overlays with the primary
+off — *not run*: the album under Linux would also need its JPEG decodes
+through the ring and its surfaces from the pool, which nothing here
+does. Its surfaces are 768 pixels wide beside the panel's 720, so
+framebuffers may be up to 8192 x 8192.
 
 ## The interface (`gpu2d_drm.h`)
 
