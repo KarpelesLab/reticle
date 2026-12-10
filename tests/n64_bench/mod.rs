@@ -165,6 +165,116 @@ pub fn core_design_with(expansion: bool, cache: bool) -> Design {
     )
 }
 
+/// A stand-in for `sd_host` with that module's name, parameters and
+/// ports, as a board that reads its card another way supplies one: it
+/// holds a file, `sw/sdrom.hex`, a byte to a line, at block [`SD_LBA`] of
+/// a card that is zeros elsewhere, and hands a byte over every other
+/// cycle **without looking at `rd_ready`**. It never fails.
+pub const SD_HOST_STAND_IN: &str = r#"
+module sd_host #(
+    parameter CLK_HZ     = 50000000,
+    parameter HIGH_SPEED = 0,
+    parameter CNT_W      = 16
+) (
+    input  wire             clk,
+    input  wire             rst_n,
+    input  wire             restart,
+    output wire             ready,
+    output wire             failed,
+    output wire             card_hc,
+    output wire             card_hs,
+    input  wire             cmd_valid,
+    output wire             cmd_ready,
+    input  wire [31:0]      cmd_lba,
+    input  wire [CNT_W-1:0] cmd_count,
+    output reg  [7:0]       rd_data,
+    output reg              rd_valid,
+    output wire             rd_last,
+    input  wire             rd_ready,
+    output reg              done,
+    output wire [3:0]       err_code,
+    output wire [5:0]       err_cmd,
+    output wire [31:0]      err_resp,
+    output wire             sd_clk,
+    output wire             sd_cmd_o,
+    output wire             sd_cmd_oe,
+    input  wire             sd_cmd_i,
+    input  wire [3:0]       sd_dat_i
+);
+    localparam BYTES = 65536;
+    reg  [7:0]       rom [0:BYTES-1];
+    initial $readmemh("sw/sdrom.hex", rom);
+    reg              busy;
+    reg  [31:0]      at;       // a byte of the card
+    reg  [CNT_W+8:0] left;
+    reg              pause;
+    reg  [31:0]      blocks;   // blocks asked for, for a test to read
+    wire [31:0]      off = at - 32'd32768;
+    assign ready     = 1'b1;
+    assign failed    = 1'b0;
+    assign card_hc   = 1'b1;
+    assign card_hs   = 1'b0;
+    assign cmd_ready = !busy;
+    assign rd_last   = 1'b0;
+    assign err_code  = 4'd0;
+    assign err_cmd   = 6'd0;
+    assign err_resp  = 32'd0;
+    assign sd_clk    = 1'b0;
+    assign sd_cmd_o  = 1'b1;
+    assign sd_cmd_oe = 1'b0;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            busy <= 1'b0; at <= 32'd0; left <= 0; pause <= 1'b0;
+            rd_data <= 8'd0; rd_valid <= 1'b0; done <= 1'b0; blocks <= 32'd0;
+        end else begin
+            rd_valid <= 1'b0;
+            done     <= 1'b0;
+            pause    <= !pause;
+            if (!busy) begin
+                if (cmd_valid) begin
+                    busy   <= 1'b1;
+                    at     <= {cmd_lba[22:0], 9'd0};
+                    left   <= {cmd_count, 9'd0};
+                    blocks <= blocks + cmd_count;
+                end
+            end else if (left == 0) begin
+                done <= 1'b1;
+                busy <= 1'b0;
+            end else if (!pause) begin
+                rd_valid <= 1'b1;
+                rd_data  <= (off < BYTES) ? rom[off[15:0]] : 8'd0;
+                at       <= at + 32'd1;
+                left     <= left - 1'b1;
+            end
+        end
+    end
+endmodule
+"#;
+
+/// The block of the stand-in's card its file begins at.
+pub const SD_LBA: u32 = 64;
+
+/// The console whose cartridge is the SD card cached in the SDRAM
+/// (`ROM_SOURCE = 2`), every other parameter [`core_design`]'s, with
+/// [`SD_HOST_STAND_IN`] for its host.
+pub fn sd_cached_design(expansion: bool) -> Design {
+    let mut sources = core_sources();
+    sources.push(file("examples/n64/rtl/n64_cart_sd.v"));
+    sources.push(file("examples/n64/rtl/n64_sd_cache.v"));
+    sources.push(file("ip/memory/sd_host/rtl/sd_extent_reader.v"));
+    sources.push(("sd_host_stand_in.v".to_owned(), SD_HOST_STAND_IN.to_owned()));
+    elaborate_top(
+        &sources,
+        "n64_core",
+        &[
+            ("EXPANSION", u32::from(expansion).to_string()),
+            ("ROM_SOURCE", "2".to_owned()),
+            ("VCLK_NUM", "2".to_owned()),
+            ("VCLK_DEN", "2".to_owned()),
+        ],
+    )
+}
+
 /// The parameters `n64_console.v` gives its controller that the tests
 /// keep: the console's clock and CAS latency.
 pub const SDRAM_KEPT: [(&str, &str); 4] = [
@@ -337,8 +447,26 @@ impl<'d> Console<'d> {
         rom: &[u8],
         setup: Setup,
     ) -> Console<'d> {
+        Console::with_card(design, sdram, stub, rom, setup, None)
+    }
+
+    /// The same, for [`sd_cached_design`]: `card` is the file on the
+    /// stand-in host's card, and `rom` is still what the SDRAM holds from
+    /// `ROM_BASE` before anything runs.
+    pub fn with_card(
+        design: &'d Design,
+        sdram: &'d Design,
+        stub: &Image,
+        rom: &[u8],
+        setup: Setup,
+        card: Option<&[u8]>,
+    ) -> Console<'d> {
         let mut files = MemoryFiles::new();
         files.insert("sw/boot.hex", stub.hex());
+        if let Some(card) = card {
+            let hex: String = card.iter().map(|b| format!("{b:02x}\n")).collect();
+            files.insert("sw/sdrom.hex", hex);
+        }
         let options = CompileOptions {
             zero_init: true,
             files: Some(Box::new(files)),

@@ -439,6 +439,90 @@ fn a_program_prints_through_the_text_port() {
     console.check_sdram();
 }
 
+/// The console of `ROM_SOURCE = 2`, with and without the Expansion Pak.
+fn design_sd_cached(expansion: bool) -> &'static Design {
+    static DESIGNS: [OnceLock<Design>; 2] = [OnceLock::new(), OnceLock::new()];
+    DESIGNS[usize::from(expansion)].get_or_init(|| n64_bench::sd_cached_design(expansion))
+}
+
+#[test]
+fn a_program_boots_from_a_card_cached_in_the_sdram() {
+    if !example() {
+        return;
+    }
+    // The same program and the same text as from a ROM in the SDRAM, but
+    // the SDRAM holds nothing to begin with: the image is a file on the
+    // card of a host that is not `sd_host` and has no use for `rd_ready`.
+    // The stub's PI DMA and the processor's own reads of the header go
+    // through `n64_cart_sd` and `n64_sd_cache`, at `n64_core`'s own
+    // numbers for the cache's area — with the Expansion Pak, and without
+    // it, where the ninth bits move to make the free SDRAM one piece.
+    for expansion in [true, false] {
+        let program = hello();
+        let rom = rom_image(ENTRY, &program);
+        let copy = u32::try_from(program.words.len() * 4).expect("a small program");
+        let stub = boot_stub(copy);
+        let mut console = Console::with_card(
+            design_sd_cached(expansion),
+            sdram(),
+            &stub,
+            &[],
+            Setup::default(),
+            Some(&rom),
+        );
+        console.input("rom_base_lba", u64::from(n64_bench::SD_LBA));
+        // The cache marks its 40958 (or 53246) slots empty before the
+        // first read is answered.
+        console.run_until(200_000, "the program's text", |c| {
+            c.text.len() >= HELLO.len()
+        });
+        assert_eq!(console.text(), HELLO, "expansion {expansion}");
+        console.check_sdram();
+
+        // What the card gave is in the cache's area, block for block
+        // from its first word, and nothing was written past the area,
+        // which stops short of the controller's calibration row.
+        let area: u32 = if expansion { 0x60_0000 } else { 0x30_0000 };
+        for (i, pair) in rom.chunks(2).enumerate() {
+            let want = u16::from(pair[0]) << 8 | u16::from(*pair.get(1).unwrap_or(&0));
+            let at = area + u32::try_from(i).expect("a small image");
+            assert_eq!(
+                console.sdram.mem.get(&at).copied(),
+                Some(want),
+                "expansion {expansion}: SDRAM word {at:#x} is the ROM's word {i}"
+            );
+        }
+        let top = console
+            .sdram
+            .mem
+            .keys()
+            .copied()
+            .max()
+            .expect("the cache wrote");
+        assert!(
+            (area..0xFF_FE00).contains(&top),
+            "expansion {expansion}: word {top:#x} is outside the cache's area"
+        );
+        // Left alone, the read-ahead goes on past what the program asked
+        // for.
+        for _ in 0..12_000 {
+            console.clock();
+        }
+        let asked = console
+            .sim
+            .nets()
+            .into_iter()
+            .find(|(name, _)| name.ends_with(".sdhost.blocks"))
+            .expect("the stand-in's count")
+            .1;
+        let blocks = console.get(asked);
+        assert!(
+            blocks > u64::from(copy / 512) + 9,
+            "expansion {expansion}: {blocks} blocks read"
+        );
+    }
+}
+
 /// A store through the cached segment, the text `1`, a wait until the
 /// test changes the console's `cic_seed` input, the line written back,
 /// the text `2`, and a loop of a load, an add, a store, a count and a

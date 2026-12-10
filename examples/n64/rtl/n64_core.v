@@ -109,8 +109,12 @@ module n64_core #(
     // (`n64_cart`, the default and what every test here builds), 1 an SD
     // card (`n64_cart_sd`), which holds a ROM bigger than the SDRAM can
     // keep beside RDRAM. docs/n64.md, "ROM on an SD card", has the mode.
+    // 2 is the SD card again with every block read off it kept in the
+    // SDRAM the console does not use (`n64_sd_cache` behind
+    // `n64_cart_sd`, on the SDRAM's ROM client port): the card is asked
+    // for a block once. README.md, "ROM on an SD card".
     parameter ROM_SOURCE       = 0,
-    // SD-ROM only (ROM_SOURCE = 1). SD_ROM_BYTES is where "nothing
+    // SD-ROM only (ROM_SOURCE = 1 or 2). SD_ROM_BYTES is where "nothing
     // answers" begins, a byte offset from 1000_0000 (32 MiB by default);
     // SD_CACHE_BITS the extent reader's block cache; SD_CNT_W the host's
     // block-count width; SD_CLK_HZ and SD_HIGH_SPEED the `sd_host` card
@@ -121,6 +125,16 @@ module n64_core #(
     parameter SD_CNT_W         = 24,
     parameter SD_CLK_HZ        = 62500000,
     parameter SD_HIGH_SPEED    = 0,
+    // The cached SD-ROM only (ROM_SOURCE = 2). SDRAM_END is the first
+    // SDRAM word the console may not use: the size of the part in
+    // sixteen-bit words, less the 512-word row `sdram_burst`'s
+    // calibration writes its pattern in (the last one). Everything from
+    // the end of RDRAM's ninth bits up to it is the cache. SD_RUN is the
+    // blocks in one card read, SD_PREFETCH whether the cache reads ahead
+    // in the background (`n64_sd_cache`).
+    parameter [23:0] SDRAM_END = 24'hFFFE00,
+    parameter SD_RUN           = 8,
+    parameter SD_PREFETCH      = 1,
     // 1: build the block-device port (`n64_blkdev`) on the cartridge bus,
     // a device N64 software reads and writes 512-byte blocks through to an
     // external block device the board supplies (below). At the default 0 it
@@ -292,6 +306,21 @@ module n64_core #(
     input  wire [127:0]  ss_mem_wd,
     output wire [127:0]  ss_mem_rd
 );
+    // -----------------------------------------------------------------
+    // The SDRAM's layout
+    // -----------------------------------------------------------------
+    // RDRAM is at word 0: 40_0000h words with the Expansion Pak, 20_0000h
+    // without. Its ninth bits take half as many again and begin at
+    // 40_0000h, so with the Expansion Pak the console ends at 60_0000h,
+    // where a ROM image (ROM_SOURCE = 0) or the SD-ROM's cache
+    // (ROM_SOURCE = 2) begins. Without it the cached console alone moves
+    // the ninth bits down to 20_0000h, against RDRAM, so that what is
+    // free is one piece from 30_0000h and all of it is cache; every
+    // other console keeps them at 40_0000h, where they have always been.
+    localparam [23:0] NINTH_AT = (ROM_SOURCE == 2 && EXPANSION == 0)
+                                 ? 24'h200000 : 24'h400000;
+    localparam [23:0] CACHE_AT = (EXPANSION != 0) ? 24'h600000 : 24'h300000;
+
     // -----------------------------------------------------------------
     // Save-state layout and gates
     // -----------------------------------------------------------------
@@ -698,6 +727,7 @@ module n64_core #(
         // The ninth bits are the RDP's to write and read and the VI's
         // to read; nobody else sees them.
         .NINTH_WR(1 << P_DP), .NINTH_RD((1 << P_DP) | (1 << P_VI)),
+        .NINTH_BASE(NINTH_AT),
         .SS_ENABLE(SS_ENABLE)
     ) rdram (
         .clk(clk), .rst_n(core_rst_n),
@@ -962,7 +992,10 @@ module n64_core #(
     );
 
     wire        k_cmd_valid, k_cmd_ready, k_rd_valid;
+    wire        k_cmd_we, k_wr_valid, k_wr_ready, k_rd_last;
     wire [23:0] k_cmd_addr;
+    wire [3:0]  k_cmd_len;
+    wire [15:0] k_wr_data;
     wire [15:0] k_rd_data;
 
     // The cartridge bus between the block-device mux (if any) and the ROM
@@ -1044,14 +1077,16 @@ module n64_core #(
             .text_valid(text_valid), .text_data(text_data),
             .text_ready(text_ready)
         );
+        assign k_cmd_we   = 1'b0;
+        assign k_cmd_len  = 4'd0;
+        assign k_wr_valid = 1'b0;
+        assign k_wr_data  = 16'd0;
         assign sd_clk    = 1'b0;
         assign sd_cmd_o  = 1'b1;
         assign sd_cmd_oe = 1'b0;
     end else begin : g_rom_sd
-        // The SDRAM's ROM client port is unused: its command never fires.
-        assign k_cmd_valid = 1'b0;
-        assign k_cmd_addr  = 24'd0;
-
+        // At 1 the SDRAM's ROM client port is unused — `n64_cart_sd` ties
+        // it off and its command never fires; at 2 it is the cache's.
         // Between `n64_cart_sd`'s extent reader and `sd_host`.
         wire                hc_valid, hc_ready, hh_ready, hh_valid;
         wire                hh_done, hh_failed;
@@ -1062,9 +1097,12 @@ module n64_core #(
 
         n64_cart_sd #(
             .ROM_BYTES(SD_ROM_BYTES), .CNT_W(SD_CNT_W),
-            .CACHE_BITS(SD_CACHE_BITS)
+            .CACHE_BITS(SD_CACHE_BITS),
+            .SDRAM_CACHE(ROM_SOURCE == 2),
+            .SDRAM_BASE(CACHE_AT), .SDRAM_WORDS(SDRAM_END - CACHE_AT),
+            .SDRAM_RUN(SD_RUN), .SDRAM_PREFETCH(SD_PREFETCH)
         ) cart (
-            .clk(clk), .rst_n(core_rst_n),
+            .clk(clk), .rst_n(core_rst_n), .s_rst_n(rst_n),
             .rom_base_lba(rom_base_lba),
             .cart_req(cc_req), .cart_we(cc_we), .cart_addr(cc_addr),
             .cart_wdata(cc_wdata), .cart_ready(cc_ready),
@@ -1073,6 +1111,13 @@ module n64_core #(
             .h_cmd_lba(hc_lba), .h_cmd_count(hc_count),
             .h_data(hh_data), .h_valid(hh_valid), .h_ready(hh_ready),
             .h_done(hh_done), .h_err_code(hh_err), .h_failed(hh_failed),
+            .s_cmd_valid(k_cmd_valid), .s_cmd_ready(k_cmd_ready),
+            .s_cmd_we(k_cmd_we), .s_cmd_addr(k_cmd_addr),
+            .s_cmd_len(k_cmd_len),
+            .s_wr_valid(k_wr_valid), .s_wr_ready(k_wr_ready),
+            .s_wr_data(k_wr_data),
+            .s_rd_valid(k_rd_valid), .s_rd_data(k_rd_data),
+            .s_rd_last(k_rd_last),
             .text_valid(text_valid), .text_data(text_data),
             .text_ready(text_ready)
         );
@@ -1139,14 +1184,16 @@ module n64_core #(
     assign k_cmd_ready = s_cmd_ready[1];
     assign k_rd_valid  = s_rd_valid[1];
     assign k_rd_data   = s_rd_data[31:16];
+    assign k_rd_last   = s_rd_last[1];
+    assign k_wr_ready  = s_wr_ready[1];
     assign l_cmd_ready = s_cmd_ready[2];
     assign l_wr_ready  = s_wr_ready[2];
 
     assign s_cmd_valid = {ld_state == 2'd1, k_cmd_valid, m_cmd_valid};
-    assign s_cmd_we    = {1'b1, 1'b0, m_cmd_we};
+    assign s_cmd_we    = {1'b1, k_cmd_we, m_cmd_we};
     assign s_cmd_addr  = {ld_addr, k_cmd_addr, m_cmd_addr};
-    assign s_cmd_len   = {4'd0, 4'd0, m_cmd_len};
-    assign s_wr_valid  = {ld_state == 2'd2, 1'b0, m_wr_valid};
-    assign s_wr_data   = {ld_data, 16'd0, m_wr_data};
-    assign s_wr_be     = {2'b11, 2'b00, m_wr_be};
+    assign s_cmd_len   = {4'd0, k_cmd_len, m_cmd_len};
+    assign s_wr_valid  = {ld_state == 2'd2, k_wr_valid, m_wr_valid};
+    assign s_wr_data   = {ld_data, k_wr_data, m_wr_data};
+    assign s_wr_be     = {2'b11, 2'b11, m_wr_be};
 endmodule

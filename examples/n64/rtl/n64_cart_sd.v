@@ -45,6 +45,15 @@
 //   IS-Viewer, at 13FF_0000, and `cart_none` open bus elsewhere are
 //   `n64_cart`'s, kept here unchanged.
 //
+//   With SDRAM_CACHE the ROM is read through `n64_sd_cache` in place of
+//   `sd_extent_reader`: every block read off the card is kept in an area
+//   of the SDRAM (SDRAM_BASE, SDRAM_WORDS) on the client port `s_*`, so
+//   the card is asked for a block once and the SDRAM afterwards. What a
+//   program reads is the same word for word — the ROM, the cap, the zero
+//   word of a failed read — and only how long it waits changes.
+//   `n64_sd_cache`'s header has the cache. At the default 0 that module
+//   is not named, `s_*` is tied off and `s_rst_n` is not looked at.
+//
 // What it does not do
 //   Parse a file system or map a fragmented file (one contiguous extent
 //   only — the caller places it). Save memory (0800_0000), the 64DD, the
@@ -61,10 +70,24 @@ module n64_cart_sd #(
     // which must match the `sd_host` it is wired to; the cache holds
     // 2**CACHE_BITS blocks of 512 bytes.
     parameter        CNT_W      = 24,
-    parameter        CACHE_BITS = 4
+    parameter        CACHE_BITS = 4,
+    // 1: the ROM is cached in the SDRAM by `n64_sd_cache`, whose these
+    // are: the area in sixteen-bit words, the blocks in one card read,
+    // and whether it reads ahead in the background. CACHE_BITS then does
+    // nothing.
+    parameter        SDRAM_CACHE    = 0,
+    parameter [23:0] SDRAM_BASE     = 24'h600000,
+    parameter [23:0] SDRAM_WORDS    = 24'h9FFE00,
+    parameter        SDRAM_RUN      = 8,
+    parameter        SDRAM_PREFETCH = 1
 ) (
     input  wire        clk,
+    // The console's reset. With SDRAM_CACHE it is also read as a level,
+    // so it must be a register of `clk`, as `n64_core`'s is.
     input  wire        rst_n,
+    // The SDRAM controller's reset (SDRAM_CACHE only): a burst on `s_*`
+    // is finished whatever `rst_n` does.
+    input  wire        s_rst_n,
 
     // The ROM file's first block on the card, driven by the caller at run
     // time (see the header). Held while a read is in progress.
@@ -92,6 +115,20 @@ module n64_cart_sd #(
     input  wire [3:0]       h_err_code,
     input  wire             h_failed,
 
+    // One client port of `sdram_burst` (SDRAM_CACHE only; idle
+    // otherwise). Its writes enable both bytes.
+    output wire        s_cmd_valid,
+    input  wire        s_cmd_ready,
+    output wire        s_cmd_we,
+    output wire [23:0] s_cmd_addr,
+    output wire [3:0]  s_cmd_len,
+    output wire        s_wr_valid,
+    input  wire        s_wr_ready,
+    output wire [15:0] s_wr_data,
+    input  wire        s_rd_valid,
+    input  wire [15:0] s_rd_data,
+    input  wire        s_rd_last,
+
     output wire        text_valid,
     output wire [7:0]  text_data,
     input  wire        text_ready
@@ -106,7 +143,8 @@ module n64_cart_sd #(
                      S_LO   = 3'd3,   // its low byte is on the way
                      S_BUF  = 3'd4,   // the buffer's word is being read
                      S_LOAD = 3'd5,   // text: a word of the buffer
-                     S_SEND = 3'd6;   // text: a byte of it
+                     S_SEND = 3'd6,   // text: a byte of it
+                     S_CACHE = 3'd7;  // the word is asked of the cache
 
     reg [2:0]    state;
     reg          done;
@@ -137,24 +175,65 @@ module n64_cart_sd #(
 
     wire [IW-1:0] isv_at = (state == S_IDLE) ? buf_off[IW-1:0] : pos[IW:1];
 
-    // The extent reader, byte-addressed, reading two bytes a PI word.
+    // The ROM's source: the extent reader, byte-addressed, reading two
+    // bytes a PI word; or the SDRAM cache, a word at a time.
     wire        re_ack, re_valid, re_err;
     wire [7:0]  re_data;
     wire        rd_ready = (state == S_HI) || (state == S_LO);
+    wire        c_done, c_err;
+    wire [15:0] c_data;
 
-    sd_extent_reader #(
-        .CNT_W(CNT_W), .CACHE_BITS(CACHE_BITS), .SMALL(16)
-    ) reader (
-        .clk(clk), .rst_n(rst_n),
-        .base_lba(rom_base_lba), .invalidate(1'b0),
-        .rd_req(req), .rd_addr(rom_addr), .rd_len(32'd2),
-        .rd_ack(re_ack), .rd_data(re_data), .rd_valid(re_valid),
-        .rd_ready(rd_ready), .rd_err(re_err),
-        .h_cmd_valid(h_cmd_valid), .h_cmd_ready(h_cmd_ready),
-        .h_cmd_lba(h_cmd_lba), .h_cmd_count(h_cmd_count),
-        .h_data(h_data), .h_valid(h_valid), .h_ready(h_ready),
-        .h_done(h_done), .h_err_code(h_err_code), .h_failed(h_failed)
-    );
+    generate
+    if (SDRAM_CACHE == 0) begin : g_stream
+        sd_extent_reader #(
+            .CNT_W(CNT_W), .CACHE_BITS(CACHE_BITS), .SMALL(16)
+        ) reader (
+            .clk(clk), .rst_n(rst_n),
+            .base_lba(rom_base_lba), .invalidate(1'b0),
+            .rd_req(req), .rd_addr(rom_addr), .rd_len(32'd2),
+            .rd_ack(re_ack), .rd_data(re_data), .rd_valid(re_valid),
+            .rd_ready(rd_ready), .rd_err(re_err),
+            .h_cmd_valid(h_cmd_valid), .h_cmd_ready(h_cmd_ready),
+            .h_cmd_lba(h_cmd_lba), .h_cmd_count(h_cmd_count),
+            .h_data(h_data), .h_valid(h_valid), .h_ready(h_ready),
+            .h_done(h_done), .h_err_code(h_err_code), .h_failed(h_failed)
+        );
+        assign c_done      = 1'b0;
+        assign c_err       = 1'b0;
+        assign c_data      = 16'd0;
+        assign s_cmd_valid = 1'b0;
+        assign s_cmd_we    = 1'b0;
+        assign s_cmd_addr  = 24'd0;
+        assign s_cmd_len   = 4'd0;
+        assign s_wr_valid  = 1'b0;
+        assign s_wr_data   = 16'd0;
+    end else begin : g_cache
+        n64_sd_cache #(
+            .ROM_BYTES(ROM_BYTES), .BASE(SDRAM_BASE), .WORDS(SDRAM_WORDS),
+            .CNT_W(CNT_W), .RUN(SDRAM_RUN), .PREFETCH(SDRAM_PREFETCH)
+        ) cache (
+            .clk(clk), .rst_n(s_rst_n), .clr(!rst_n),
+            .rom_base_lba(rom_base_lba),
+            .rd_req(state == S_CACHE), .rd_addr(cart_addr[27:1]),
+            .rd_done(c_done), .rd_err(c_err), .rd_data(c_data),
+            .h_cmd_valid(h_cmd_valid), .h_cmd_ready(h_cmd_ready),
+            .h_cmd_lba(h_cmd_lba), .h_cmd_count(h_cmd_count),
+            .h_data(h_data), .h_valid(h_valid), .h_ready(h_ready),
+            .h_done(h_done), .h_err_code(h_err_code), .h_failed(h_failed),
+            .s_cmd_valid(s_cmd_valid), .s_cmd_ready(s_cmd_ready),
+            .s_cmd_we(s_cmd_we), .s_cmd_addr(s_cmd_addr),
+            .s_cmd_len(s_cmd_len),
+            .s_wr_valid(s_wr_valid), .s_wr_ready(s_wr_ready),
+            .s_wr_data(s_wr_data),
+            .s_rd_valid(s_rd_valid), .s_rd_data(s_rd_data),
+            .s_rd_last(s_rd_last)
+        );
+        assign re_ack   = 1'b0;
+        assign re_valid = 1'b0;
+        assign re_err   = 1'b0;
+        assign re_data  = 8'd0;
+    end
+    endgenerate
 
     assign cart_ready = done;
     assign cart_none  = none;
@@ -191,6 +270,8 @@ module n64_cart_sd #(
                                 pos   <= {(IW+1){1'b0}};
                                 state <= S_LOAD;
                             end
+                        end else if (rom_ok && SDRAM_CACHE != 0) begin
+                            state <= S_CACHE;
                         end else if (rom_ok) begin
                             req   <= 1'b1;
                             state <= S_REQ;
@@ -229,6 +310,15 @@ module n64_cart_sd #(
                         q[7:0] <= re_data;
                         done   <= 1'b1;
                         state  <= S_IDLE;
+                    end
+                end
+                // The cache answers with the word, or with a zero word
+                // for a read the card failed.
+                S_CACHE: begin
+                    if (c_done) begin
+                        q     <= c_err ? 16'd0 : c_data;
+                        done  <= 1'b1;
+                        state <= S_IDLE;
                     end
                 end
                 S_BUF: begin

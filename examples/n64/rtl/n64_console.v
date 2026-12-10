@@ -56,13 +56,18 @@ module n64_console #(
     // the one without it; `tests/n64_savestate.rs` sets it to 1.
     parameter SS_ENABLE        = 0,
     // The cartridge ROM's source, passed to `n64_core`: 0 the SDRAM image
-    // (the default), 1 an SD card. The SD parameters below do nothing at 0.
+    // (the default), 1 an SD card, 2 an SD card cached in the SDRAM the
+    // console does not use. The SD parameters below do nothing at 0, and
+    // SDRAM_END, SD_RUN and SD_PREFETCH nothing but at 2.
     parameter ROM_SOURCE       = 0,
     parameter [31:0] SD_ROM_BYTES = 32'h0200_0000,
     parameter SD_CACHE_BITS    = 4,
     parameter SD_CNT_W         = 24,
     parameter SD_CLK_HZ        = 62500000,
     parameter SD_HIGH_SPEED    = 0,
+    parameter [23:0] SDRAM_END = 24'hFFFE00,
+    parameter SD_RUN           = 8,
+    parameter SD_PREFETCH      = 1,
     // 1: build the block-device port (`n64_blkdev`) on the cartridge bus,
     // passed to `n64_core`. At the default 0 it is compiled out and the
     // console is byte-for-byte the one without it; the `blk_*` port ties
@@ -208,6 +213,7 @@ module n64_console #(
         .ROM_SOURCE(ROM_SOURCE), .SD_ROM_BYTES(SD_ROM_BYTES),
         .SD_CACHE_BITS(SD_CACHE_BITS), .SD_CNT_W(SD_CNT_W),
         .SD_CLK_HZ(SD_CLK_HZ), .SD_HIGH_SPEED(SD_HIGH_SPEED),
+        .SDRAM_END(SDRAM_END), .SD_RUN(SD_RUN), .SD_PREFETCH(SD_PREFETCH),
         .BLKDEV(BLKDEV), .BLK_BLOCKS(BLK_BLOCKS)
     ) core (
         .clk(clk), .rst_n(rst_n), .hold(hold), .pause(pause),
