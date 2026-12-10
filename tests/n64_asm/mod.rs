@@ -123,6 +123,18 @@ fn fp_register(text: &str) -> Result<u32, String> {
         .ok_or_else(|| format!("`{text}` is not a floating-point register"))
 }
 
+/// A vector register of the RSP: `$v0`..`$v31`, `v0`..`v31`, or a bare
+/// number.
+fn v_register(text: &str) -> Result<u32, String> {
+    let name = text.trim().trim_start_matches('$');
+    let digits = name.strip_prefix('v').unwrap_or(name);
+    digits
+        .parse::<u32>()
+        .ok()
+        .filter(|n| *n < 32)
+        .ok_or_else(|| format!("`{text}` is not a vector register"))
+}
+
 /// The format field of a CP1 arithmetic instruction: single, double,
 /// word or long.
 fn fp_format(name: &str) -> Option<u32> {
@@ -501,6 +513,7 @@ fn encode(line: &Line, symbols: &BTreeMap<String, u64>) -> Result<Vec<u32>, Stri
     };
     let reg = |i: usize| register(&a[i]);
     let fpreg = |i: usize| fp_register(&a[i]);
+    let vreg = |i: usize| v_register(&a[i]);
     let val = |i: usize| eval(&a[i], symbols);
     let branch = |i: usize| -> Result<u64, String> {
         let target = eval(&a[i], symbols)? as i64;
@@ -748,6 +761,100 @@ fn encode(line: &Line, symbols: &BTreeMap<String, u64>) -> Result<Vec<u32>, Stri
                 _ => 3,
             };
             i_type(0x11, 0x08, cc, branch(0)?)
+        }
+        // The RSP's vector unit: COP2 arithmetic, `op vd, vs, vt`, element
+        // zero (a whole-vector operation). COP2's opcode is 0x12; bit 25
+        // of the instruction marks the vector half, and the element field
+        // (bits 24:21) sits in the low four bits of that same five-bit
+        // field, so an element of zero is the constant `0x10` there. The
+        // func codes are the RSP vector unit's (`ip/cpu/n64_rsp`).
+        "vmulf" | "vmulu" | "vmudl" | "vmudm" | "vmudn" | "vmudh" | "vmacf" | "vmacu" | "vmadl"
+        | "vmadm" | "vmadn" | "vmadh" | "vadd" | "vsub" | "vaddc" | "vsubc" | "vand" | "vnand"
+        | "vor" | "vnor" | "vxor" | "vnxor" | "vlt" | "veq" | "vne" | "vge" | "vcl" | "vch"
+        | "vcr" | "vmrg" => {
+            need(3)?;
+            let func = match m {
+                "vmulf" => 0,
+                "vmulu" => 1,
+                "vmudl" => 4,
+                "vmudm" => 5,
+                "vmudn" => 6,
+                "vmudh" => 7,
+                "vmacf" => 8,
+                "vmacu" => 9,
+                "vmadl" => 12,
+                "vmadm" => 13,
+                "vmadn" => 14,
+                "vmadh" => 15,
+                "vadd" => 16,
+                "vsub" => 17,
+                "vaddc" => 20,
+                "vsubc" => 21,
+                "vlt" => 32,
+                "veq" => 33,
+                "vne" => 34,
+                "vge" => 35,
+                "vcl" => 36,
+                "vch" => 37,
+                "vcr" => 38,
+                "vmrg" => 39,
+                "vand" => 40,
+                "vnand" => 41,
+                "vor" => 42,
+                "vnor" => 43,
+                "vxor" => 44,
+                _ => 45,
+            };
+            (0x12 << 26)
+                | (0x10 << 21)
+                | (vreg(2)? << 16)
+                | (vreg(1)? << 11)
+                | (vreg(0)? << 6)
+                | func
+        }
+        // The quadword vector load and store (LQV, SQV): a sixteen-byte
+        // lane window, element zero. `offset` is the element offset the
+        // hardware scales (<<4 for a quadword), and fits seven signed bits.
+        "lqv" | "sqv" => {
+            need(2)?;
+            let op: u32 = if m == "lqv" { 0x32 } else { 0x3A };
+            let (offset, base) = memory(&a[1], symbols)?;
+            // `memory` has already reduced the offset to sixteen
+            // two's-complement bits; read its sign for the range check.
+            let signed = offset as i64;
+            let signed = if signed >= 0x8000 {
+                signed - 0x10000
+            } else {
+                signed
+            };
+            if !(-64..=63).contains(&signed) {
+                return Err(format!("{signed} does not fit the seven-bit vector offset"));
+            }
+            // kind 4 is the quadword form; element 0 sits in bits 10:7.
+            (op << 26) | (base << 21) | (vreg(0)? << 16) | (4 << 11) | (offset & 0x7F) as u32
+        }
+        // Moves between a general register and COP2 (element zero):
+        // `mtc2`/`mfc2` name a vector register, `ctc2`/`cfc2` a control
+        // register (0 VCO, 1 VCC, 2 VCE).
+        "mfc2" | "cfc2" | "mtc2" | "ctc2" => {
+            need(2)?;
+            let rs: u32 = match m {
+                "mfc2" => 0,
+                "cfc2" => 2,
+                "mtc2" => 4,
+                _ => 6,
+            };
+            let other = match m {
+                "mfc2" | "mtc2" => vreg(1)?,
+                _ => {
+                    let n = val(1)?;
+                    if n > 31 {
+                        return Err(format!("COP2 has no control register {n}"));
+                    }
+                    shift_amount(n)
+                }
+            };
+            (0x12 << 26) | (rs << 21) | (reg(0)? << 16) | (other << 11)
         }
         "eret" => {
             need(0)?;

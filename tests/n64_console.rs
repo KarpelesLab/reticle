@@ -275,6 +275,69 @@ tgt:    nop
 }
 
 #[test]
+fn the_assembler_encodes_the_rsp_vector_instructions() {
+    // Each word is worked out by hand from the RSP's COP2 formats
+    // (`ip/cpu/n64_rsp`): op(6)=0x12 for the arithmetic and the moves,
+    // with bit 25 set and the element field (bits 24:21) zero for a
+    // whole-vector operation, then vt(5) vs(5) vd(5) func(6); and
+    // op=0x32/0x3A for the quadword load and store, base(5) vt(5)
+    // kind(5)=4 element(4) offset(7). The loads' offset is the element
+    // offset the hardware scales. That these are also the *right*
+    // encodings is held end to end by `a_program_runs_the_rsp_vector_unit`
+    // in `tests/n64_lockstep.rs`, where real vector instructions compute
+    // vectors checked against values worked out by hand.
+    let source = "
+        vadd  v3, v0, v1
+        vsub  v4, v0, v1
+        vmudh v5, v0, v2
+        vmudl v1, v2, v3
+        vxor  v7, v8, v9
+        lqv   v0, 0(t0)
+        lqv   v2, 1(t1)
+        sqv   v5, 0(t3)
+        sqv   v3, -1(t0)
+        ctc2  zero, 0
+        ctc2  t0, 1
+        cfc2  t1, 0
+        mtc2  a0, v6
+        mfc2  a1, v7
+";
+    let image = assemble(source, 0x8000_0400, &[]).expect("it assembles");
+    let want: [u32; 14] = [
+        0x4A01_00D0, // vadd  v3, v0, v1
+        0x4A01_0111, // vsub  v4, v0, v1
+        0x4A02_0147, // vmudh v5, v0, v2
+        0x4A03_1044, // vmudl v1, v2, v3
+        0x4A09_41EC, // vxor  v7, v8, v9
+        0xC900_2000, // lqv   v0, 0(t0)
+        0xC922_2001, // lqv   v2, 1(t1): element offset 1, scaled to +16
+        0xE965_2000, // sqv   v5, 0(t3)
+        0xE903_207F, // sqv   v3, -1(t0)
+        0x48C0_0000, // ctc2  zero, 0 (VCO)
+        0x48C8_0800, // ctc2  t0, 1   (VCC)
+        0x4849_0000, // cfc2  t1, 0
+        0x4884_3000, // mtc2  a0, v6
+        0x4805_3800, // mfc2  a1, v7
+    ];
+    assert_eq!(image.words.len(), want.len());
+    for (i, (got, want)) in image.words.iter().zip(want.iter()).enumerate() {
+        assert_eq!(got, want, "word {i}: {got:#010x}, by hand {want:#010x}");
+    }
+
+    // What it refuses: a wrong operand count, a general register where a
+    // vector one belongs, and an offset past the seven-bit field.
+    for (bad, why) in [
+        ("vadd v0, v1", "takes 3 operand(s)"),
+        ("vadd v0, v1, t0", "is not a vector register"),
+        ("lqv v0, 64(t0)", "does not fit the seven-bit vector offset"),
+        ("ctc2 t0, 32", "has no control register"),
+    ] {
+        let err = assemble(bad, 0x8000_0400, &[]).expect_err(bad);
+        assert!(err.contains(why), "`{bad}` gave `{err}`");
+    }
+}
+
+#[test]
 fn boot_hex_is_the_assembled_source() {
     if !example() {
         return;
