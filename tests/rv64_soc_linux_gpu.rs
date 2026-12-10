@@ -906,8 +906,8 @@ fn linux_shows_and_draws_through_the_gpu() {
             if soc.console.ends_with(b"\n") {
                 let text = soc.text();
                 let last = text.trim_end().rsplit('\n').next().unwrap_or("");
-                if last.starts_with("gpu2d-test: done")
-                    || last.starts_with("gpu2d-test: error")
+                if last.contains("gpu2d-test: done")
+                    || last.contains("gpu2d-test: error")
                     || last.contains("Kernel panic")
                 {
                     end = Some(soc.cycles + 3 * frame);
@@ -933,7 +933,7 @@ fn linux_shows_and_draws_through_the_gpu() {
     assert!(end.is_some(), "/init did not finish within {cap} clocks");
     assert_eq!(soc.rx.framing_errors, 0, "framing errors on uart_tx");
     let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
-    if let Some(e) = lines.iter().find(|l| l.starts_with("gpu2d-test: error")) {
+    if let Some(e) = lines.iter().find(|l| l.contains("gpu2d-test: error")) {
         panic!("{e}");
     }
     assert!(
@@ -1017,11 +1017,15 @@ fn linux_shows_and_draws_through_the_gpu() {
         "gpu2d-test: showing D, event sequence ",
         "gpu2d-test: done",
     ];
+    // Contained rather than first on its line: the kernel's console and
+    // the program's writes share the serial line, and a kernel line can
+    // land in the middle of one of the program's (the driver's line
+    // about the engine error did, on 10 December 2026, after `reset`).
     let mut at = 0;
     for want in story {
         let k = lines[at..]
             .iter()
-            .position(|l| l.starts_with(want))
+            .position(|l| l.contains(want))
             .unwrap_or_else(|| panic!("no line `{want}...` after the one before"));
         at += k + 1;
     }
