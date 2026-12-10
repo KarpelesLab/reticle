@@ -19,4 +19,4 @@ depends riscv_clint ^1.0.0
 depends riscv_plic ^1.0.0
 depends uart16550 ^1.0.0
 depends h264_accel ^0.1.0
-depends gpu2d ^0.2.0
+depends gpu2d ^0.3.0

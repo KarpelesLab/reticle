@@ -1764,7 +1764,7 @@ fn the_two_engines_agree_on_the_whole_system() {
         event.run_for(1);
         for (name, h) in &nets {
             let want = event.get(*h);
-            if want.width() == 0 || *h == clk {
+            if want.width() == 0 || *h == clk || is_loop_index(name, want.width()) {
                 continue;
             }
             let got = fast.get(*h);
@@ -2620,7 +2620,7 @@ fn demo(
     let decp = 3 | GPU_SLOTS[0] << 8 | GPU_SLOTS[1] << 16;
     let layout = 2 | 2 << 8 | u64::from(SIM_LAYOUT.frame_rows()) << 16;
     has(&format!(
-        "gpu: id {GPU_ID:#x} version 0x2 size 64x48 params {params:#x} dec {decp:#x} layout \
+        "gpu: id {GPU_ID:#x} version 0x3 size 64x48 params {params:#x} dec {decp:#x} layout \
          {layout:#x}"
     ))?;
     has(&format!(
@@ -3106,4 +3106,17 @@ fn the_gpu_h264_option_builds() {
         7 | 3 << 8 | 5 << 16 | 6 << 24,
         "DEC_PARAMS: all three decoders and their slots"
     );
+}
+
+/// A Verilog `integer` used only as a `for` index (`integer i;` in
+/// `h264_tokin`, shared by several processes) is a procedural temporary,
+/// not state: between two runs of a process its value is whatever the
+/// last loop left, and which process ran last is the engines' own
+/// ordering. The two engines legitimately disagree on it (the event-driven
+/// engine still held the forced 0 at clock 0, the compiled one the loop's
+/// final 4), so the whole-system comparison leaves 32-bit nets whose last
+/// name component is `i`, `j` or `k` out. It would miss a real 32-bit
+/// signal so named; there is none in this design.
+fn is_loop_index(name: &str, width: u32) -> bool {
+    width == 32 && matches!(name.rsplit('.').next(), Some("i" | "j" | "k"))
 }
