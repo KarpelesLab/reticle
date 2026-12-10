@@ -668,7 +668,14 @@ pub fn tools() -> Option<Tools> {
     if runs("clang") && runs("ld.lld") {
         candidates.push(Tools {
             cc: "clang".into(),
-            base: vec!["--target=riscv64-unknown-elf".into(), "-fuse-ld=lld".into()],
+            // clang 18 for a bare-metal RISC-V target reports
+            // `-nostartfiles` as an unused argument, which a caller's
+            // `-Werror` turns into a failed compile; GCC uses the flag.
+            base: vec![
+                "--target=riscv64-unknown-elf".into(),
+                "-fuse-ld=lld".into(),
+                "-Wno-unused-command-line-argument".into(),
+            ],
             objcopy: "llvm-objcopy".into(),
             nm: "llvm-nm".into(),
             version: format!("{} with {}", first_line("clang"), first_line("ld.lld")),
