@@ -3275,8 +3275,17 @@ impl XrayDatabase {
                 // `CCIO` wire's joins, below, which charged it to every `BUFMR`
                 // design of `clocks/` under Vivado's routes of this flow's
                 // placement (2026-11-19).
-                let backbone =
-                    to.starts_with("HCLK_CMT_MUX_CLK") || to.starts_with("HCLK_CMT_CK_IN");
+                //
+                // "The managers" includes their own input muxes,
+                // `HCLK_CMT_MUX_PLLE2_*` and `HCLK_CMT_MUX_MMCM_*`, where a pad
+                // reaches a `CLKIN1` with no `BUFG` between. Left out, a PLL fed
+                // straight from `W5` lost `HCLK_CMT_CCIO0_USED` and, on a Basys
+                // 3, never clocked anything (`examples/basys3/iso_display`,
+                // `docs/card-bench.md`, 2026-12-11); with the bit it does.
+                let backbone = to.starts_with("HCLK_CMT_MUX_CLK")
+                    || to.starts_with("HCLK_CMT_CK_IN")
+                    || to.starts_with("HCLK_CMT_MUX_PLLE2_")
+                    || to.starts_with("HCLK_CMT_MUX_MMCM_");
                 if (to.starts_with("HCLK_CMT_BUFMR_INP")
                     || (from.starts_with("HCLK_CMT_CCIO") && !backbone))
                     && let Some(used) = set.feature(&format!("{from}_USED"))
