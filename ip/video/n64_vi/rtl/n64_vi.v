@@ -80,15 +80,36 @@
 //   The filter is *horizontal only* and its anti-alias background and
 //   de-dither are a reading of the n64brew page, not a console's: see
 //   README.md, which says what is and is not held. The edges of the
-//   fetched run take the pixel itself for the missing neighbour. What is
-//   still not done: vertical (two-dimensional) filtering, bilinear
-//   resampling — the sample is still the nearest pixel — gamma and its
-//   dither, and the save-state of the filter's own in-flight window and
-//   two-stage pipeline registers (they rebuild within a row).
+//   fetched run take the pixel itself for the missing neighbour.
+//
+//   The filtered line is then resampled and gamma-corrected as it is
+//   scanned out — the console's two remaining VI stages, also gated by
+//   FILTER and so dead when it is zero.
+//     resample   (VI_CTRL[9:8] = AA_MODE 0, 1 or 2): the horizontal
+//                bilinear sample. Where the nearest path reads the one
+//                framebuffer pixel at X_SCALE's integer part, this blends
+//                it toward its right neighbour by the ten-bit fraction. A
+//                whole-pixel X_SCALE leaves the fraction zero and the
+//                nearest pixel exactly; AA_MODE 3 (REPLICATE) keeps the
+//                nearest pixel always.
+//     gamma      (VI_CTRL[3], and gamma-dither VI_CTRL[2]): a per-channel
+//                square-root (gamma-2) decode of the output, from a 256-
+//                entry table; gamma-dither adds a one-step ordered dither
+//                before the curve. The curve is a reading — there is no
+//                capture of the part's own table.
+//   These add two scan-out stages (bilinear, then gamma), so with FILTER
+//   the pixel reaches the output two clocks later than the nearest one
+//   did; where neither is asked for (a whole-pixel scale, the gamma bits
+//   clear) the colour is byte-for-byte the nearest filtered pixel.
+//
+//   What is still not done: vertical (two-dimensional) filtering, and the
+//   save-state of the filter's own in-flight window, its two-stage
+//   pipeline registers and the scan-out resample/gamma pipeline (they all
+//   rebuild within a row).
 //
 // What it does not do
-//   The filter's resample, gamma and vertical extent, as above. Their
-//   remaining bits of VI_CTRL are held and ignored.
+//   The filter's vertical extent, as above. The remaining filter bits of
+//   VI_CTRL (SERRATE, the test bits, PIXEL_ADVANCE) are held and ignored.
 //
 //   More than 1024 framebuffer pixels in a line: the line buffers hold
 //   that many, and a scale that asks for more shows the first 1024.
@@ -371,6 +392,31 @@ module n64_vi #(
     reg [9:0]  g_wi;
     reg        g_have;
 
+    // The scan-out resample and gamma (FILTER != 0). The console resamples
+    // the filtered line horizontally by the X_SCALE fraction and gamma-
+    // corrects the output; both fold away at FILTER zero. They are a
+    // two-stage read-side pipeline after the line-buffer read `lq`: stage B
+    // the bilinear blend of `lq` and its right neighbour `lq1`, stage G the
+    // gamma. Like `lq` these registers rebuild every clock from the buffer
+    // and are not in the save-state; the filtered colour reaches the output
+    // two clocks later than the nearest one did (byte-for-byte the same
+    // colour where neither resample nor gamma is asked for — an X_SCALE at a
+    // whole pixel and the gamma bits clear).
+    reg [23:0] lq1;          // the resample right neighbour, lbuf[nbr]
+    reg [9:0]  rs_frac;      // the xacc fraction, aligned with lq and lq1
+    reg [23:0] rs_q;         // stage B: the resampled colour
+    reg        rs_vld;       // stage B: the pixel strobe, one behind `show`
+    reg        rs_dth;       // the gamma-dither bit at the read
+    reg        gm_dth;       // it, one stage on, where gamma reads it
+    reg [23:0] gm_q;         // stage G: the gamma-corrected colour
+    reg        gm_vld;       // stage G: the pixel strobe, two behind `show`
+    // The shown and filling buffers' pixel counts, so the right-edge
+    // resample neighbour clamps to the last fetched pixel (an unfetched
+    // index would read a stale word). `fill_n` is set when a row is sized,
+    // `show_n` takes it when that buffer becomes the shown one. Like the
+    // pipeline above they are compile-time dead at FILTER zero.
+    reg [10:0] show_n, fill_n;
+
     // The per-channel median of three bytes.
     function [7:0] med8;
         input [7:0] a, b, c;
@@ -416,6 +462,304 @@ module n64_vi #(
         filt_s2_ch = (dv && cvg != 3'd7) ? med8(l, x, r) : x;
     endfunction
 
+    // One channel of the horizontal bilinear resample: the fraction `f`
+    // (ten bits, 1.0 == 0x400) blends the pixel `a` toward its right
+    // neighbour `b`. With `f` zero the result is `a` exactly, so a whole-
+    // pixel X_SCALE is the nearest sample again.
+    function [7:0] bilin_ch;
+        input [7:0] a, b;
+        input [9:0] f;
+        reg  [19:0] s;
+        begin
+            s         = a * (11'd1024 - {1'b0, f}) + b * f;
+            bilin_ch  = s[17:10];
+        end
+    endfunction
+
+    // floor(sqrt(255 * v)): the gamma decode, eight-bit in and out. This is
+    // a gamma-2 (square-root) curve, a reading of what the VI's gamma does —
+    // there is no capture of the part's own table; see README.md. A 256-entry
+    // ROM, read combinationally in the gamma stage (an integer square root
+    // chained in logic did not meet the clock). The test's reference
+    // recomputes floor(sqrt(255 * v)) and holds this table to it.
+    function [7:0] gamma8;
+        input [7:0] v;
+        case (v)
+            8'd0: gamma8 = 8'd0;
+            8'd1: gamma8 = 8'd15;
+            8'd2: gamma8 = 8'd22;
+            8'd3: gamma8 = 8'd27;
+            8'd4: gamma8 = 8'd31;
+            8'd5: gamma8 = 8'd35;
+            8'd6: gamma8 = 8'd39;
+            8'd7: gamma8 = 8'd42;
+            8'd8: gamma8 = 8'd45;
+            8'd9: gamma8 = 8'd47;
+            8'd10: gamma8 = 8'd50;
+            8'd11: gamma8 = 8'd52;
+            8'd12: gamma8 = 8'd55;
+            8'd13: gamma8 = 8'd57;
+            8'd14: gamma8 = 8'd59;
+            8'd15: gamma8 = 8'd61;
+            8'd16: gamma8 = 8'd63;
+            8'd17: gamma8 = 8'd65;
+            8'd18: gamma8 = 8'd67;
+            8'd19: gamma8 = 8'd69;
+            8'd20: gamma8 = 8'd71;
+            8'd21: gamma8 = 8'd73;
+            8'd22: gamma8 = 8'd74;
+            8'd23: gamma8 = 8'd76;
+            8'd24: gamma8 = 8'd78;
+            8'd25: gamma8 = 8'd79;
+            8'd26: gamma8 = 8'd81;
+            8'd27: gamma8 = 8'd82;
+            8'd28: gamma8 = 8'd84;
+            8'd29: gamma8 = 8'd85;
+            8'd30: gamma8 = 8'd87;
+            8'd31: gamma8 = 8'd88;
+            8'd32: gamma8 = 8'd90;
+            8'd33: gamma8 = 8'd91;
+            8'd34: gamma8 = 8'd93;
+            8'd35: gamma8 = 8'd94;
+            8'd36: gamma8 = 8'd95;
+            8'd37: gamma8 = 8'd97;
+            8'd38: gamma8 = 8'd98;
+            8'd39: gamma8 = 8'd99;
+            8'd40: gamma8 = 8'd100;
+            8'd41: gamma8 = 8'd102;
+            8'd42: gamma8 = 8'd103;
+            8'd43: gamma8 = 8'd104;
+            8'd44: gamma8 = 8'd105;
+            8'd45: gamma8 = 8'd107;
+            8'd46: gamma8 = 8'd108;
+            8'd47: gamma8 = 8'd109;
+            8'd48: gamma8 = 8'd110;
+            8'd49: gamma8 = 8'd111;
+            8'd50: gamma8 = 8'd112;
+            8'd51: gamma8 = 8'd114;
+            8'd52: gamma8 = 8'd115;
+            8'd53: gamma8 = 8'd116;
+            8'd54: gamma8 = 8'd117;
+            8'd55: gamma8 = 8'd118;
+            8'd56: gamma8 = 8'd119;
+            8'd57: gamma8 = 8'd120;
+            8'd58: gamma8 = 8'd121;
+            8'd59: gamma8 = 8'd122;
+            8'd60: gamma8 = 8'd123;
+            8'd61: gamma8 = 8'd124;
+            8'd62: gamma8 = 8'd125;
+            8'd63: gamma8 = 8'd126;
+            8'd64: gamma8 = 8'd127;
+            8'd65: gamma8 = 8'd128;
+            8'd66: gamma8 = 8'd129;
+            8'd67: gamma8 = 8'd130;
+            8'd68: gamma8 = 8'd131;
+            8'd69: gamma8 = 8'd132;
+            8'd70: gamma8 = 8'd133;
+            8'd71: gamma8 = 8'd134;
+            8'd72: gamma8 = 8'd135;
+            8'd73: gamma8 = 8'd136;
+            8'd74: gamma8 = 8'd137;
+            8'd75: gamma8 = 8'd138;
+            8'd76: gamma8 = 8'd139;
+            8'd77: gamma8 = 8'd140;
+            8'd78: gamma8 = 8'd141;
+            8'd79: gamma8 = 8'd141;
+            8'd80: gamma8 = 8'd142;
+            8'd81: gamma8 = 8'd143;
+            8'd82: gamma8 = 8'd144;
+            8'd83: gamma8 = 8'd145;
+            8'd84: gamma8 = 8'd146;
+            8'd85: gamma8 = 8'd147;
+            8'd86: gamma8 = 8'd148;
+            8'd87: gamma8 = 8'd148;
+            8'd88: gamma8 = 8'd149;
+            8'd89: gamma8 = 8'd150;
+            8'd90: gamma8 = 8'd151;
+            8'd91: gamma8 = 8'd152;
+            8'd92: gamma8 = 8'd153;
+            8'd93: gamma8 = 8'd153;
+            8'd94: gamma8 = 8'd154;
+            8'd95: gamma8 = 8'd155;
+            8'd96: gamma8 = 8'd156;
+            8'd97: gamma8 = 8'd157;
+            8'd98: gamma8 = 8'd158;
+            8'd99: gamma8 = 8'd158;
+            8'd100: gamma8 = 8'd159;
+            8'd101: gamma8 = 8'd160;
+            8'd102: gamma8 = 8'd161;
+            8'd103: gamma8 = 8'd162;
+            8'd104: gamma8 = 8'd162;
+            8'd105: gamma8 = 8'd163;
+            8'd106: gamma8 = 8'd164;
+            8'd107: gamma8 = 8'd165;
+            8'd108: gamma8 = 8'd165;
+            8'd109: gamma8 = 8'd166;
+            8'd110: gamma8 = 8'd167;
+            8'd111: gamma8 = 8'd168;
+            8'd112: gamma8 = 8'd168;
+            8'd113: gamma8 = 8'd169;
+            8'd114: gamma8 = 8'd170;
+            8'd115: gamma8 = 8'd171;
+            8'd116: gamma8 = 8'd171;
+            8'd117: gamma8 = 8'd172;
+            8'd118: gamma8 = 8'd173;
+            8'd119: gamma8 = 8'd174;
+            8'd120: gamma8 = 8'd174;
+            8'd121: gamma8 = 8'd175;
+            8'd122: gamma8 = 8'd176;
+            8'd123: gamma8 = 8'd177;
+            8'd124: gamma8 = 8'd177;
+            8'd125: gamma8 = 8'd178;
+            8'd126: gamma8 = 8'd179;
+            8'd127: gamma8 = 8'd179;
+            8'd128: gamma8 = 8'd180;
+            8'd129: gamma8 = 8'd181;
+            8'd130: gamma8 = 8'd182;
+            8'd131: gamma8 = 8'd182;
+            8'd132: gamma8 = 8'd183;
+            8'd133: gamma8 = 8'd184;
+            8'd134: gamma8 = 8'd184;
+            8'd135: gamma8 = 8'd185;
+            8'd136: gamma8 = 8'd186;
+            8'd137: gamma8 = 8'd186;
+            8'd138: gamma8 = 8'd187;
+            8'd139: gamma8 = 8'd188;
+            8'd140: gamma8 = 8'd188;
+            8'd141: gamma8 = 8'd189;
+            8'd142: gamma8 = 8'd190;
+            8'd143: gamma8 = 8'd190;
+            8'd144: gamma8 = 8'd191;
+            8'd145: gamma8 = 8'd192;
+            8'd146: gamma8 = 8'd192;
+            8'd147: gamma8 = 8'd193;
+            8'd148: gamma8 = 8'd194;
+            8'd149: gamma8 = 8'd194;
+            8'd150: gamma8 = 8'd195;
+            8'd151: gamma8 = 8'd196;
+            8'd152: gamma8 = 8'd196;
+            8'd153: gamma8 = 8'd197;
+            8'd154: gamma8 = 8'd198;
+            8'd155: gamma8 = 8'd198;
+            8'd156: gamma8 = 8'd199;
+            8'd157: gamma8 = 8'd200;
+            8'd158: gamma8 = 8'd200;
+            8'd159: gamma8 = 8'd201;
+            8'd160: gamma8 = 8'd201;
+            8'd161: gamma8 = 8'd202;
+            8'd162: gamma8 = 8'd203;
+            8'd163: gamma8 = 8'd203;
+            8'd164: gamma8 = 8'd204;
+            8'd165: gamma8 = 8'd205;
+            8'd166: gamma8 = 8'd205;
+            8'd167: gamma8 = 8'd206;
+            8'd168: gamma8 = 8'd206;
+            8'd169: gamma8 = 8'd207;
+            8'd170: gamma8 = 8'd208;
+            8'd171: gamma8 = 8'd208;
+            8'd172: gamma8 = 8'd209;
+            8'd173: gamma8 = 8'd210;
+            8'd174: gamma8 = 8'd210;
+            8'd175: gamma8 = 8'd211;
+            8'd176: gamma8 = 8'd211;
+            8'd177: gamma8 = 8'd212;
+            8'd178: gamma8 = 8'd213;
+            8'd179: gamma8 = 8'd213;
+            8'd180: gamma8 = 8'd214;
+            8'd181: gamma8 = 8'd214;
+            8'd182: gamma8 = 8'd215;
+            8'd183: gamma8 = 8'd216;
+            8'd184: gamma8 = 8'd216;
+            8'd185: gamma8 = 8'd217;
+            8'd186: gamma8 = 8'd217;
+            8'd187: gamma8 = 8'd218;
+            8'd188: gamma8 = 8'd218;
+            8'd189: gamma8 = 8'd219;
+            8'd190: gamma8 = 8'd220;
+            8'd191: gamma8 = 8'd220;
+            8'd192: gamma8 = 8'd221;
+            8'd193: gamma8 = 8'd221;
+            8'd194: gamma8 = 8'd222;
+            8'd195: gamma8 = 8'd222;
+            8'd196: gamma8 = 8'd223;
+            8'd197: gamma8 = 8'd224;
+            8'd198: gamma8 = 8'd224;
+            8'd199: gamma8 = 8'd225;
+            8'd200: gamma8 = 8'd225;
+            8'd201: gamma8 = 8'd226;
+            8'd202: gamma8 = 8'd226;
+            8'd203: gamma8 = 8'd227;
+            8'd204: gamma8 = 8'd228;
+            8'd205: gamma8 = 8'd228;
+            8'd206: gamma8 = 8'd229;
+            8'd207: gamma8 = 8'd229;
+            8'd208: gamma8 = 8'd230;
+            8'd209: gamma8 = 8'd230;
+            8'd210: gamma8 = 8'd231;
+            8'd211: gamma8 = 8'd231;
+            8'd212: gamma8 = 8'd232;
+            8'd213: gamma8 = 8'd233;
+            8'd214: gamma8 = 8'd233;
+            8'd215: gamma8 = 8'd234;
+            8'd216: gamma8 = 8'd234;
+            8'd217: gamma8 = 8'd235;
+            8'd218: gamma8 = 8'd235;
+            8'd219: gamma8 = 8'd236;
+            8'd220: gamma8 = 8'd236;
+            8'd221: gamma8 = 8'd237;
+            8'd222: gamma8 = 8'd237;
+            8'd223: gamma8 = 8'd238;
+            8'd224: gamma8 = 8'd238;
+            8'd225: gamma8 = 8'd239;
+            8'd226: gamma8 = 8'd240;
+            8'd227: gamma8 = 8'd240;
+            8'd228: gamma8 = 8'd241;
+            8'd229: gamma8 = 8'd241;
+            8'd230: gamma8 = 8'd242;
+            8'd231: gamma8 = 8'd242;
+            8'd232: gamma8 = 8'd243;
+            8'd233: gamma8 = 8'd243;
+            8'd234: gamma8 = 8'd244;
+            8'd235: gamma8 = 8'd244;
+            8'd236: gamma8 = 8'd245;
+            8'd237: gamma8 = 8'd245;
+            8'd238: gamma8 = 8'd246;
+            8'd239: gamma8 = 8'd246;
+            8'd240: gamma8 = 8'd247;
+            8'd241: gamma8 = 8'd247;
+            8'd242: gamma8 = 8'd248;
+            8'd243: gamma8 = 8'd248;
+            8'd244: gamma8 = 8'd249;
+            8'd245: gamma8 = 8'd249;
+            8'd246: gamma8 = 8'd250;
+            8'd247: gamma8 = 8'd250;
+            8'd248: gamma8 = 8'd251;
+            8'd249: gamma8 = 8'd251;
+            8'd250: gamma8 = 8'd252;
+            8'd251: gamma8 = 8'd252;
+            8'd252: gamma8 = 8'd253;
+            8'd253: gamma8 = 8'd253;
+            8'd254: gamma8 = 8'd254;
+            default: gamma8 = 8'd255;
+        endcase
+    endfunction
+
+    // One channel of the output gamma: with gamma off the channel passes
+    // through; with it on the gamma decode is applied, and with the gamma-
+    // dither bit also set a one-step ordered dither `dth` is added first
+    // (saturating), to break the curve's banding.
+    function [7:0] gamma_ch;
+        input [7:0] v;
+        input       dth, ge, gde;
+        reg  [8:0]  pre;
+        begin
+            pre = (ge && gde) ? ({1'b0, v} + {8'd0, dth}) : {1'b0, v};
+            if (pre > 9'd255)
+                pre = 9'd255;
+            gamma_ch = ge ? gamma8(pre[7:0]) : v;
+        end
+    endfunction
+
     // The right neighbour of the window's centre: the arriving pixel while
     // words stream, the centre itself at the first flush (a row's last
     // pixel takes itself for the missing neighbour).
@@ -456,12 +800,49 @@ module n64_vi #(
     wire        lb_we_mx = lb_ss_wr | (core_we & ~ss_load);
     wire [10:0] lb_aw_mx = lb_ss_wr ? ss_lbuf_addr : core_aw;
     wire [23:0] lb_wd_mx = lb_ss_wr ? ss_lbuf_wd : core_wd;
+
+    // Scan-out resample and gamma (FILTER != 0). `rs_idx` is the nearest
+    // framebuffer pixel (as `lq` reads), `rs_nbr` its right neighbour
+    // clamped to the last fetched pixel, so `lq1` never reads an unfetched
+    // word. Resample runs for AA_MODE 0, 1 and 2 and REPLICATE (3) keeps the
+    // nearest pixel. Gamma and its dither are the VI_CTRL bits.
+    wire [9:0]  rs_idx = xacc[19:10];
+    wire [10:0] rs_np1 = {1'b0, rs_idx} + 11'd1;
+    wire [9:0]  rs_nbr = (rs_np1 < show_n) ? rs_np1[9:0] : rs_idx;
+    wire        rs_on  = (ctrl[9:8] != 2'd3);
+    wire        g_en   = ctrl[3];
+    wire        gd_en  = ctrl[2];
+    wire [23:0] rs_out = {
+        bilin_ch(lq[23:16], lq1[23:16], rs_frac),
+        bilin_ch(lq[15:8],  lq1[15:8],  rs_frac),
+        bilin_ch(lq[7:0],   lq1[7:0],   rs_frac)};
+    wire [23:0] gm_out = {
+        gamma_ch(rs_q[23:16], gm_dth, g_en, gd_en),
+        gamma_ch(rs_q[15:8],  gm_dth, g_en, gd_en),
+        gamma_ch(rs_q[7:0],   gm_dth, g_en, gd_en)};
+
     always @(posedge clk) begin
         if (lb_we_mx)
             lbuf[lb_aw_mx] <= lb_wd_mx;
         lq <= lbuf[{disp_sel, xacc[19:10]}];
         // `lq` rides the vector; it is restored here, where it is written.
         if (ss_load) lq <= ss_i[SS_LQ +: SS_LQ_W];
+        // The resample/gamma pipeline. A second clocked read of the buffer
+        // gives the resample neighbour `lq1`; stage B blends it toward `lq`
+        // by the fraction (or keeps `lq` with resample off), stage G gammas
+        // the result. The dither bit — the pixel column parity against the
+        // line parity — rides along to stage G. All compile-time dead at
+        // FILTER zero, where the output stays `lq`/`show` below.
+        if (FILTER != 0) begin
+            lq1     <= lbuf[{disp_sel, rs_nbr}];
+            rs_frac <= xacc[9:0];
+            rs_dth  <= h[2] ^ v[1];
+            rs_q    <= rs_on ? rs_out : lq;
+            rs_vld  <= show;
+            gm_dth  <= rs_dth;
+            gm_q    <= gm_out;
+            gm_vld  <= rs_vld;
+        end
     end
     // The save read is combinational and behind the same gate: with
     // SS_ENABLE zero the `lbuf[...]` read vanishes, so the buffer keeps
@@ -469,10 +850,15 @@ module n64_vi #(
     // flip-flops even unused.
     assign ss_lbuf_rd = (SS_ENABLE != 0) ? lbuf[ss_lbuf_addr] : 24'd0;
 
-    assign vid_valid = show;
-    assign vid_r     = lq[23:16];
-    assign vid_g     = lq[15:8];
-    assign vid_b     = lq[7:0];
+    // The output: at FILTER zero the nearest pixel `lq` on `show`, byte-for-
+    // byte as before; with FILTER the resampled, gamma'd pixel two clocks
+    // behind. The parameter is literal, so one arm folds away.
+    wire [23:0] out_px  = (FILTER != 0) ? gm_q   : lq;
+    wire        out_vld = (FILTER != 0) ? gm_vld : show;
+    assign vid_valid = out_vld;
+    assign vid_r     = out_px[23:16];
+    assign vid_g     = out_px[15:8];
+    assign vid_b     = out_px[7:0];
 
     // Every flip-flop but `lq`, in the order the restore branch loads
     // them. This assign and that branch are the only two places the order
@@ -508,6 +894,7 @@ module n64_vi #(
             fwi <= 10'd0;
             g_x <= 24'd0; g_l <= 24'd0; g_r <= 24'd0; g_cv <= 3'd0;
             g_wi <= 10'd0; g_have <= 1'b0;
+            show_n <= 11'd0; fill_n <= 11'd0;
         end else if (ss_load) begin
             // ---- a save-state restore ----
             // Load every flip-flop but `lq` from `ss_i`, in the order
@@ -557,6 +944,10 @@ module n64_vi #(
                 primed   <= after_on;
                 if (primed && fs != F_IDLE)
                     late_q <= 1'b1;
+                // The buffer now shown is the one just filled; take its
+                // pixel count so the resample neighbour clamps to it.
+                if (FILTER != 0 && primed)
+                    show_n <= fill_n;
                 if (after_on) begin
                     if (after_first) begin
                         yacc <= {12'd0, y_off[9:0]};
@@ -592,6 +983,7 @@ module n64_vi #(
                             f_have <= 1'b0;
                             fwi    <= 10'd0;
                             g_have <= 1'b0;
+                            fill_n <= n_src;
                         end
                     end
                     F_CMD: begin

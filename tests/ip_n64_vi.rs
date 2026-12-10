@@ -770,7 +770,7 @@ fn a_saved_state_restores_and_the_vi_retraces_itself() {
 }
 
 // ---------------------------------------------------------------------------
-// The coverage-reading filter (FILTER != 0)
+// The coverage-reading filter, its resample and gamma (FILTER != 0)
 // ---------------------------------------------------------------------------
 //
 // The block alone with FILTER on, driven here against a dedicated model
@@ -778,36 +778,43 @@ fn a_saved_state_restores_and_the_vi_retraces_itself() {
 // the shared `n64_bench::unit` port model does not, so this test owns its
 // own. The framebuffer is a pure function of the word address
 // ([`fbword`]); both the port model and the reference below read it, so
-// the reference recomputes the three-tap filter the RTL applies and the
+// the reference recomputes the whole filter the RTL applies — the three
+// horizontal taps, then the bilinear resample, then the gamma — and the
 // field is held to it pixel for pixel.
 //
 // **The reference is self-authored.** It is the same reader's reading of
 // the filter as the RTL's — a 1-2-1 de-dither, a coverage blend toward
-// the horizontal neighbours' mean, and a median-of-three divot, all in
-// the integer widths the RTL uses — so it proves the RTL computes *that*
-// filter, not that the filter is a console's. There is no public capture
-// of the N64 filter this project has found; see README.md.
+// the horizontal neighbours' mean, a median-of-three divot, a bilinear
+// blend of two filtered columns by the X_SCALE fraction, and a
+// square-root gamma from the same table — all in the integer widths the
+// RTL uses, so it proves the RTL computes *that* filter, not that the
+// filter is a console's. There is no public capture of the N64 filter
+// this project has found; see README.md.
 //
 // **The filter is a two-stage pipeline** (stage one de-dither and
-// anti-alias, stage two the divot median), so the filtered pixel lags the
-// arriving one by two and the row's last two pixels are drained in the two
-// flush ticks after the last word. The reference is *timing-agnostic*: it
-// computes the colour each column should hold, and the scanned-out field
-// reads the line buffer a whole line later, so the same reference holds
-// for the one-stage and the two-stage filter alike — the architectural
-// output is unchanged, only its clock. What this therefore still catches:
-// the coverage read from the ninth bits (a dropped or swapped ninth bit
-// changes the blend and the median gate), each tap's arithmetic and its
-// enable, the edge pixels taking themselves as the missing neighbour, and
-// the lag and its flush — a pixel written to the wrong column (a mis-timed
-// `g_wi`), or a last pixel never drained (a dropped flush tick), leaves a
-// column holding a stale word from an earlier line and fails. Verified
-// sharp by hand, each reverted: dropping the second flush tick (`F_FLUSH`
-// straight to `F_IDLE`) fails the last column; writing stage one at
-// `fwi + 1` fails every column. What it does not: that the filter matches
-// a console, anything vertical (the reference is horizontal, as is the
-// RTL), bilinear resampling or gamma (neither is built), or the 32-bit
-// coverage path (this drives 16-bit, the ninth-bit case).
+// anti-alias, stage two the divot median), and the resample and gamma add
+// two scan-out stages, so the filtered pixel lags the arriving one by two
+// and the output lags the quarter-pixel by three where the nearest filter
+// lagged by one. The reference is *timing-agnostic*: it computes the
+// colour each screen pixel should hold, and the scanned-out field reads
+// the line buffer a whole line later, so the same reference holds across
+// the re-timing — the architectural output is unchanged, only its clock.
+// What this therefore catches: the coverage read from the ninth bits (a
+// dropped or swapped ninth bit changes the blend and the median gate),
+// each tap's arithmetic and its enable, the edge pixels taking themselves
+// as the missing neighbour, the lag and its flush, the interpolation
+// weight, the right-edge neighbour clamp, REPLICATE keeping the nearest
+// pixel, and the gamma and its dither. A pixel written to the wrong column
+// (a mis-timed `g_wi`), or a last pixel never drained (a dropped flush
+// tick), leaves a column holding a stale word and fails. Verified sharp by
+// hand, each reverted: dropping the second flush tick (`F_FLUSH` straight
+// to `F_IDLE`) fails the last column; writing stage one at `fwi + 1` fails
+// every column; swapping the two interpolation weights, dropping the
+// right-edge clamp, skipping the gamma, and forcing the dither bit flat
+// each fail the affected pixels. What it does not: that the filter, the
+// gamma curve or the dither pattern matches a console, anything vertical
+// (the reference is horizontal, as is the RTL), or the 32-bit coverage
+// path (this drives 16-bit, the ninth-bit case).
 
 /// `n64_vi` with `FILTER` on.
 fn design_filter() -> &'static Design {
@@ -859,6 +866,24 @@ fn ref_ch(l: u32, m: u32, r: u32, cvg: u32, de: bool, aa: bool, dv: bool) -> u32
     x
 }
 
+/// The gamma decode the RTL applies: `floor(sqrt(255 * v))`, eight bits in
+/// and out — a square-root (gamma 2) curve. The same reading as the RTL's
+/// `gamma8`; not a measurement of the part's own table (there is none).
+fn ref_gamma8(v: u32) -> u32 {
+    (255 * v).isqrt()
+}
+
+/// One channel of the output stage: with gamma off the channel passes
+/// through; with it on, an optional one-step dither `dth` is added first
+/// (saturating), then the gamma decode — as the RTL's `gamma_ch`.
+fn ref_gamma_ch(v: u32, dth: u32, g_en: bool, gd_en: bool) -> u32 {
+    if !g_en {
+        return v;
+    }
+    let pre = if gd_en { (v + dth).min(255) } else { v };
+    ref_gamma8(pre)
+}
+
 /// The registers for a filter run: a 1:1 scale so a screen pixel is a
 /// framebuffer pixel, the row wide enough that the fetched run stays
 /// inside one row, and progressive timing.
@@ -873,6 +898,10 @@ struct FMode {
     hsync: u32,
     vsync: u32,
     ctrl: u32,
+    /// VI_X_SCALE's step and offset, 2.10: 0x400 is a whole pixel (nearest),
+    /// below it upsamples and exercises the bilinear fraction.
+    x_scale: u32,
+    x_off: u32,
 }
 
 impl FMode {
@@ -886,7 +915,9 @@ impl FMode {
             v: (6, 30),
             hsync: 4,
             vsync: 3,
-            ctrl: 2, // TYPE 2, every filter bit clear
+            ctrl: 2,        // TYPE 2, every filter bit clear
+            x_scale: 0x400, // a whole pixel a step: the nearest sample
+            x_off: 0,
         }
     }
 
@@ -898,18 +929,33 @@ impl FMode {
         )
     }
 
+    /// Resample runs for AA_MODE 0, 1 and 2; AA_MODE 3 (REPLICATE) keeps the
+    /// nearest pixel.
+    fn resample(&self) -> bool {
+        (self.ctrl >> 8) & 3 != 3
+    }
+
+    /// Gamma and gamma-dither, VI_CTRL[3] and VI_CTRL[2].
+    fn gamma(&self) -> (bool, bool) {
+        (self.ctrl & 1 << 3 != 0, self.ctrl & 1 << 2 != 0)
+    }
+
     /// `n_src`, the framebuffer pixels fetched for a row, as the RTL sizes
     /// it.
     fn n_src(&self) -> u32 {
         let npix = self.h.1 - self.h.0;
-        let want = ((npix - 1) * 0x400) >> 10; // X_SCALE 1.0, X_OFFSET 0
+        let want = ((npix - 1) * self.x_scale + self.x_off) >> 10;
         (want + 1).min(1024)
     }
 
-    /// The expected field: every active pixel filtered from the
-    /// framebuffer, keyed by (line, screen pixel) as the capture is.
+    /// The expected field: every active pixel, the three-tap filter over the
+    /// framebuffer row, then the horizontal bilinear resample by the X_SCALE
+    /// fraction, then the output gamma — in the RTL's integer widths and
+    /// order. Keyed by (line, screen pixel) as the capture is.
     fn expect(&self) -> BTreeMap<(u32, u32), [u32; 3]> {
         let (de, aa, dv) = self.enables();
+        let resample = self.resample();
+        let (g_en, gd_en) = self.gamma();
         let n_src = self.n_src();
         let mut out = BTreeMap::new();
         let mut line = 0u32;
@@ -919,20 +965,49 @@ impl FMode {
             if v >= self.v.0 && v < self.v.1 {
                 let row = shown; // Y_SCALE 1.0, Y_OFFSET 0
                 let base = self.origin / 2 + row * self.width;
+                // The filtered columns 0..n_src, as the RTL writes them into
+                // the line buffer: the three horizontal taps per column, the
+                // edges taking themselves for the missing neighbour.
+                let filt: Vec<[u32; 3]> = (0..n_src)
+                    .map(|col| {
+                        let lcol = col.saturating_sub(1);
+                        let rcol = if col == n_src - 1 { col } else { col + 1 };
+                        let (cc, cvg) = fbword(base + col);
+                        let (lc, _) = fbword(base + lcol);
+                        let (rc, _) = fbword(base + rcol);
+                        let chan = |sh: u32| {
+                            let l = wide5(lc >> sh);
+                            let m = wide5(cc >> sh);
+                            let r = wide5(rc >> sh);
+                            ref_ch(l, m, r, u32::from(cvg), de, aa, dv)
+                        };
+                        [chan(11), chan(6), chan(1)]
+                    })
+                    .collect();
+                // Resample each screen pixel from the filtered columns by the
+                // X_SCALE accumulator, the right neighbour clamped to the
+                // last fetched column, then gamma the output.
                 for x in self.h.0..self.h.1 {
-                    let col = x - self.h.0; // X_SCALE 1.0, X_OFFSET 0
-                    let lcol = col.saturating_sub(1);
-                    let rcol = if col == n_src - 1 { col } else { col + 1 };
-                    let (cc, cvg) = fbword(base + col);
-                    let (lc, _) = fbword(base + lcol);
-                    let (rc, _) = fbword(base + rcol);
-                    let chan = |sh: u32| {
-                        let l = wide5(lc >> sh);
-                        let m = wide5(cc >> sh);
-                        let r = wide5(rc >> sh);
-                        ref_ch(l, m, r, u32::from(cvg), de, aa, dv)
+                    let acc = self.x_off + (x - self.h.0) * self.x_scale;
+                    let idx = (acc >> 10) as usize;
+                    let frac = acc & 0x3FF;
+                    let nbr = if resample && idx + 1 < n_src as usize {
+                        idx + 1
+                    } else {
+                        idx
                     };
-                    out.insert((line, x), [chan(11), chan(6), chan(1)]);
+                    let dth = (x & 1) ^ (line & 1);
+                    let chan = |c: usize| {
+                        let a = filt[idx][c];
+                        let b = filt[nbr][c];
+                        let s = if resample {
+                            (a * (0x400 - frac) + b * frac) >> 10
+                        } else {
+                            a
+                        };
+                        ref_gamma_ch(s, dth, g_en, gd_en)
+                    };
+                    out.insert((line, x), [chan(0), chan(1), chan(2)]);
                 }
                 shown += 1;
             }
@@ -1072,7 +1147,11 @@ impl<'d> Filt<'d> {
             && self.cycle > start
             && self.frames.len() < 3
         {
-            let d = self.cycle - start - 1;
+            // The resample and gamma add two scan-out stages: with FILTER
+            // the pixel reaches the output three clocks after its quarter-
+            // pixel, where the nearest filter wrote one. The frame pulse is
+            // not pipelined, so the per-pixel offset is just the latency.
+            let d = self.cycle - start - 3;
             assert_eq!(d % self.line_cycles % 4, 0, "a pixel off its grid");
             let key = (
                 u32::try_from(d / self.line_cycles).expect("line"),
@@ -1111,21 +1190,17 @@ impl<'d> Filt<'d> {
         self.write_reg(H_TOTAL, m.h_total);
         self.write_reg(H_VIDEO, m.h.0 << 16 | m.h.1);
         self.write_reg(V_VIDEO, m.v.0 << 16 | m.v.1);
-        self.write_reg(X_SCALE, 0x400);
+        self.write_reg(X_SCALE, m.x_off << 16 | m.x_scale);
         self.write_reg(Y_SCALE, 0x400);
         self.write_reg(CTRL, m.ctrl);
     }
 }
 
 /// Runs a filter mode and holds the scanned-out field to the reference.
-fn hold_filter(seed_ctrl: u32, what: &str) {
-    let mode = FMode {
-        ctrl: seed_ctrl,
-        ..FMode::base()
-    };
+fn hold_mode(mode: &FMode, what: &str) {
     let line = u64::from(mode.h_total) + 1;
     let mut f = Filt::new(design_filter(), line);
-    f.program(&mode);
+    f.program(mode);
     // Run until the second field after the mode has fully come out: the
     // first is skipped (its first row was not asked for a line early).
     let limit = f.cycle + line * (u64::from(mode.v_total) / 2 + 2) * 5;
@@ -1147,6 +1222,17 @@ fn hold_filter(seed_ctrl: u32, what: &str) {
     assert!(f.get("late") == 0, "{what}: a row was late");
 }
 
+/// A whole-pixel X_SCALE (the nearest sample) with the given VI_CTRL.
+fn hold_filter(seed_ctrl: u32, what: &str) {
+    hold_mode(
+        &FMode {
+            ctrl: seed_ctrl,
+            ..FMode::base()
+        },
+        what,
+    );
+}
+
 #[test]
 fn the_filter_reworks_the_picture_by_coverage() {
     // De-dither, anti-alias and divot together, then each on its own, so
@@ -1159,4 +1245,57 @@ fn the_filter_reworks_the_picture_by_coverage() {
     // picture again: the reference then does nothing and the field is the
     // nearest framebuffer pixel.
     hold_filter(2 | 3 << 8, "replicate, no tap");
+}
+
+#[test]
+fn the_filter_resamples_and_gamma_corrects() {
+    // --- Bilinear resample. X_SCALE below a whole pixel upsamples, so every
+    // screen pixel carries a non-zero fraction and the blend of two filtered
+    // columns is exercised. A wrong weight, a dropped neighbour or a missed
+    // clamp fails the affected columns against the reference.
+    let aa = 2; // AA_MODE 0: resample on, anti-alias and nothing else
+    hold_mode(
+        &FMode {
+            ctrl: aa,
+            x_scale: 0x200, // 0.5: two screen pixels a framebuffer pixel
+            ..FMode::base()
+        },
+        "resample x2 (X_SCALE 0.5)",
+    );
+    hold_mode(
+        &FMode {
+            ctrl: aa | 1 << 16 | 1 << 4, // all three taps, then resample
+            x_scale: 0x2AB,              // a third-ish, not a power of two
+            ..FMode::base()
+        },
+        "resample odd scale, all taps",
+    );
+    // AA_MODE 3 (REPLICATE) must keep the nearest pixel even at a fractional
+    // scale: resample is off, so the fraction is ignored.
+    hold_mode(
+        &FMode {
+            ctrl: 2 | 3 << 8,
+            x_scale: 0x200,
+            ..FMode::base()
+        },
+        "replicate ignores the fraction",
+    );
+
+    // --- Gamma. The square-root curve on the output; a skipped gamma leaves
+    // the linear value and fails. At a whole-pixel scale so resample is a
+    // no-op and the gamma stands alone.
+    hold_filter(2 | 1 << 3, "gamma alone");
+    // Gamma with its dither: the one-step ordered add before the curve.
+    hold_filter(2 | 1 << 3 | 1 << 2, "gamma and gamma-dither");
+
+    // --- Everything at once: all three taps, a fractional resample, and
+    // gamma with dither.
+    hold_mode(
+        &FMode {
+            ctrl: 2 | 1 << 16 | 1 << 4 | 1 << 3 | 1 << 2,
+            x_scale: 0x2AB,
+            ..FMode::base()
+        },
+        "taps, resample and gamma together",
+    );
 }
