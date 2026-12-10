@@ -23,8 +23,8 @@
 //   reading the picture: the bottom row of every macroblock of the row
 //   above, one luma word per four samples (1280 samples: 320 words) and
 //   one per four chroma samples of each component (2 x 160), in a
-//   640-word memory `lb`; and the right-hand column of the macroblock to
-//   the left in `rowr*`. The sample above and to the left (D, p[-1,-1])
+//   1024-word memory `lb` (its regions powers of two); and the
+//   right-hand column of the macroblock to the left in `rowr*`. The sample above and to the left (D, p[-1,-1])
 //   of a macroblock is the last sample of the word the macroblock to its
 //   left read when it started, which is saved then, because by the time
 //   it is wanted that macroblock has written its own bottom row over it.
@@ -170,11 +170,24 @@ module h264_intra #(
     // -----------------------------------------------------------------
     // The line buffer of bottom rows
     // -----------------------------------------------------------------
-    localparam integer LB_CB = MAX_W_MBS * 4;
-    localparam integer LB_CR = MAX_W_MBS * 6;
-    localparam integer LB_N  = MAX_W_MBS * 8;
-    localparam [9:0] LB_CB10 = LB_CB;
-    localparam [9:0] LB_CR10 = LB_CR;
+    // Three regions, each a power of two of macroblocks wide, so that an
+    // address is bits put side by side: luma {0, x, word[1:0]}, Cb {10,
+    // x, word[0]}, Cr {11, x, word[0]}, x being LW bits of mb_x. (Until
+    // 10 December 2026 the chroma regions began at MAX_W_MBS * 4 and * 6,
+    // and every address was an addition.) 1 024 words for the default
+    // 80 macroblocks, where it was 640: the same one block RAM.
+    localparam integer LW   = (MAX_W_MBS <= 16) ? 4 : (MAX_W_MBS <= 32) ? 5 :
+                              (MAX_W_MBS <= 64) ? 6 : 7;
+    localparam integer LB_N = 8 << LW;
+    function [9:0] lb_at;
+        input [1:0] p;                   // 0 luma, 1 Cb, 2 Cr
+        input [6:0] x;
+        input [1:0] w;
+        begin
+            if (p == 2'd0) lb_at = {1'b0, x[LW-1:0], w};
+            else           lb_at = {1'b1, p[1], x[LW-1:0], w[0]};
+        end
+    endfunction
 
     reg [31:0] lb [0:LB_N-1];
     reg [31:0] lb_q;
@@ -795,7 +808,6 @@ module h264_intra #(
     // -----------------------------------------------------------------
     // The sequence
     // -----------------------------------------------------------------
-    wire [9:0] mbx10 = {3'd0, mb_x};
 
     wire        colb_ld = (state == ST_LOAD) && (ld >= 4'd1) && (ld <= 4'd4);
     wire        colb_we = colb_ld || (s2_v && s2_p == 2'd0 && s2_i4 && s2_r == 2'd3);
@@ -939,14 +951,13 @@ module h264_intra #(
                 if (s2_p == 2'd0) begin
                     if (s2_ya == 4'd15) begin
                         lb_we <= 1'b1;
-                        lb_wa <= {mbx10[7:0], s2_wa};
+                        lb_wa <= lb_at(2'd0, mb_x, s2_wa);
                         lb_wd <= rec_w;
                     end
                 end else begin
                     if (s2_ya[2:0] == 3'd7) begin
                         lb_we <= 1'b1;
-                        lb_wa <= ((s2_p == 2'd1) ? LB_CB10 : LB_CR10) +
-                                 {mbx10[8:0], s2_wa[0]};
+                        lb_wa <= lb_at(s2_p, mb_x, s2_wa);
                         lb_wd <= rec_w;
                     end
                 end
@@ -1074,7 +1085,7 @@ module h264_intra #(
                 ST_IDLE: if (go) begin
                     state <= ST_LOAD;
                     ld    <= 4'd0;
-                    lb_ra <= {mbx10[7:0], 2'd0};
+                    lb_ra <= lb_at(2'd0, mb_x, 2'd0);
                 end
 
                 // Eleven reads of the line buffer, one a cycle; each
@@ -1082,34 +1093,34 @@ module h264_intra #(
                 ST_LOAD: begin
                     ld <= ld + 4'd1;
                     case (ld)
-                        4'd0: lb_ra <= {mbx10[7:0], 2'd1};
+                        4'd0: lb_ra <= lb_at(2'd0, mb_x, 2'd1);
                         4'd1: begin
-                            lb_ra <= {mbx10[7:0], 2'd2};
+                            lb_ra <= lb_at(2'd0, mb_x, 2'd2);
                         end
                         4'd2: begin
-                            lb_ra <= {mbx10[7:0], 2'd3};
+                            lb_ra <= lb_at(2'd0, mb_x, 2'd3);
                         end
                         4'd3: begin
-                            lb_ra <= {mbx10[7:0] + 8'd1, 2'd0};
+                            lb_ra <= lb_at(2'd0, mb_x + 7'd1, 2'd0);
                         end
                         4'd4: begin
                             dl   <= nd_l;
                             nd_l <= lb_q[31:24];
-                            lb_ra <= {mbx10[7:0] + 8'd1, 2'd1};
+                            lb_ra <= lb_at(2'd0, mb_x + 7'd1, 2'd1);
                         end
                         4'd5: begin
-                            lb_ra <= LB_CB10 + {mbx10[8:0], 1'b0};
+                            lb_ra <= lb_at(2'd1, mb_x, 2'd0);
                         end
                         4'd6: begin
-                            lb_ra <= LB_CB10 + {mbx10[8:0], 1'b1};
+                            lb_ra <= lb_at(2'd1, mb_x, 2'd1);
                         end
                         4'd7: begin
-                            lb_ra <= LB_CR10 + {mbx10[8:0], 1'b0};
+                            lb_ra <= lb_at(2'd2, mb_x, 2'd0);
                         end
                         4'd8: begin
                             dcb   <= nd_cb;
                             nd_cb <= lb_q[31:24];
-                            lb_ra <= LB_CR10 + {mbx10[8:0], 1'b1};
+                            lb_ra <= lb_at(2'd2, mb_x, 2'd1);
                         end
                         4'd9: ;
                         default: begin
