@@ -46,7 +46,7 @@ package.
 | `RESET_VECTOR` | `0` | where the core fetches from after reset, in M mode, untranslated |
 | `EXT_M` | 1 | MUL, MULH, MULHSU, MULHU, MULW |
 | `DIVIDER` | 1 | with `EXT_M`: the eight divisions. `EXT_M=1, DIVIDER=0` is Zmmul, and `misa` then does not claim M |
-| `MUL_FAST` | 1 | 1: a 65 x 65 product as four registered 33 x 33 partial products summed a clock later, four clocks in execute (three before the timing work below). 0: shift and add, sixty-six |
+| `MUL_FAST` | 1 | 1: a 65 x 65 product as sixteen registered 18 x 18 partial products (one DSP48E1 each), summed by rows a clock later and the rows a clock after that, five clocks in execute (three, then four, before the timing work below). 0: shift and add, sixty-six |
 | `EXT_A` | 1 | LR, SC and the AMOs, `.W` and `.D` |
 | `EXT_C` | 1 | the compressed instructions |
 | `BRANCH_PRED` | 2 | as `rv32imac`: 0 none, 1 static, 2 a table of two-bit counters. A misprediction, and every JALR, is redirected from M, a clock after X finds it ("Resources and timing") |
@@ -387,10 +387,21 @@ is MEI, MSI, MTI, SEI, SSI, STI.
   spaces' translations survive a context switch. SINVAL.VMA behaves as
   SFENCE.VMA here. Each flush and `satp` write first waits for a walk under
   way to end, and then the pipeline is refetched, as after FENCE.I.
-  The data TLB is looked up in X, on the address X computes, and the
-  answer travels into M with the instruction, where the permissions are
-  checked; the fetch TLB is looked up in F. (Until the timing work below
-  the data lookup was in M.)
+  The data TLB's tags are compared in X, on the address X computes, and
+  the permissions of every entry checked there too; which entry matched,
+  and what its check said, travel into M with the instruction, where the
+  physical page is selected out of that entry. The fetch TLB is looked up
+  on the fetch address a clock before the fetch uses it, and the answer
+  kept while the fetch stays in its page (see "Resources and timing").
+  (Until the timing work below the data lookup was in M; until
+  2026-12-10's, the whole lookup was in X and the fetch's in F.)
+- **A clock late, never wrong.** Each TLB entry's ASID match is
+  registered; on the edge `satp` is written every entry is foreign for a
+  clock, so a lookup then can miss and walk but never hit an entry of the
+  old address space. Writes to `mstatus`, `sstatus`, `mie`, `sie`,
+  `mideleg`, `mip` and `sip` refetch the pipeline, as a `satp` write
+  does, because the interrupt masks and the data permission check made
+  in X are registered from them.
 - **The fetch.** Each half-word in the fetch queue carries a fault bit. A
   fetch walk that ends in a fault queues the half-words it was for, marked,
   and the fetch stops until a redirect. Decode turns an instruction any
@@ -977,7 +988,10 @@ bits unexplained and the arcs exactly the router's.
 | `2182b197` + `39237751`: the data TLB looked up in X and registered into M; SC's comparison registered (SC spends one more clock in M); the queue head's next addresses added early | 15.93 ns | the **single-clock 65 x 65 product**, through four cascaded DSP48E1 and a three-term sum. The pipeline's own latest path was 14.66 ns: register file, forwarding, the branch comparison, the redirect, and the queue head's adder, which synthesis had put back by sharing the two early adders behind a multiplexer |
 | `517a79dc`: the product as four 33 x 33 partial products, registered, summed a clock later (a multiply takes one clock more); the two adders written so they are not shared | 13.74 ns | out of the register file's block RAM, through forwarding, the 64-bit adder / branch comparison in X, the redirect, and into the fetch queue's half-word shift. The multiplier's latest path is now 11.52 ns |
 | branches resolved a stage later: X registers whether the fetch went the wrong way (`x_misp`) into M with the instruction, and M redirects to its next pc a clock later, flushing what D sent into X meanwhile (`m_do_br`) | 11.93 ns | out of the register file's block RAM, through forwarding, the 64-bit adder (the data address), the **data TLB's comparators** in X, and into the registered TLB answer (`dt_ppn`). The redirect is off the path |
-| Svinval, Svnapot, Svpbmt, Svadu and ASIDs added | **12.02 ns** | into the walker's **PTE-address register** (`wk_a`), which both the Svadu A/D writeback (which reuses `wk_a` for the write-back address) and the ASID walk now feed. The data TLB comparators (the prior path) gained the ASID and global comparison but stayed below it |
+| Svinval, Svnapot, Svpbmt, Svadu and ASIDs added | 12.02 ns | into the walker's **PTE-address register** (`wk_a`), which both the Svadu A/D writeback (which reuses `wk_a` for the write-back address) and the ASID walk now feed. The data TLB comparators (the prior path) gained the ASID and global comparison but stayed below it |
+| `9f47fcfb`: the cache splice (both caches off), measured again 2026-12-10 | 11.44 ns | out of `m_ir`, through the **CSR address decode** into `m_trap`, then whether M is free, whether X and D move, and D's prediction into the redirect, which a fetch walk's start waited for: into `wk_a`'s enable, `f_pc` and the fetch queue. The data TLB was at 11.34, the satp remap comparison into the TLB entries' enables at 11.13 |
+| the timing work below ("To 100 MHz"), on `9f47fcfb` | 9.93 ns | into `q_pc` and `f_pc`: the redirect's target. 9.83 ns at the second seed (`--place-seed 3`), into `q_pc` and the data TLB's `dt_sel` |
+| the same, again over access faults, PMP, Sstc, triggers and debug ("To 100 MHz again") | **9.68 ns** | into the fetch queue (`q_cnt`, `q_data`). 9.69 ns at the second seed, into `f_pc`'s enable |
 
 What the TLB move rests on is said where it is made (`rv64imac.v`, at
 `xt_hit`): nothing can change the data TLB between X's lookup and M's
@@ -1020,7 +1034,118 @@ redirect are the next candidates. What the routed estimate is, and is
 not, is as `rv32imac`'s README says: a delay model fitted to Vivado's
 timer, not a measurement. *Before this change this paragraph
 said "13.74 ns ... Breaking it means resolving branches a stage later";
-that is what was done.*
+that is what was done.* *And this paragraph's candidates were a reading,
+not a measurement: routed again at `9f47fcfb` (11.44 ns, the caches-off
+build) the latest path was neither the walker nor the TLB but M's stall
+logic, below.*
+
+**To 100 MHz (2026-12-10).** Asked for 10 ns, the routed estimate was
+measured first, at `9f47fcfb`, with `--timing-endpoints`: 908 endpoints
+were late, and they were not one path but four families within half a
+nanosecond of each other — M's decision that it traps (the CSR address
+decode of `m_ir`, the interrupt masks) feeding whether anything moves,
+and from there the fetch queue, the redirect and the walker's start; the
+data TLB in X; the fetch TLB in front of the request; and the trap
+vector's adder. Each step below was routed and the next latest path read
+from the endpoint report before the next was chosen; the estimate moved
+by up to 2.4 ns either way between steps with placement alone (13.82 ns
+once, when synthesis re-shared the two trap-vector adders), so a single
+figure was never taken as the verdict on one change.
+
+What changed, all in `rtl/` and none of it visible in the RVFI trace:
+
+- **The data TLB**: only the tag comparison is made in X, and only which
+  entry matched is registered (`dt_sel`). The permissions of every entry
+  are checked in X too and registered (`dt_okv`), as is whether the access
+  is translated and canonical; M selects the physical page out of the
+  entry through a read port of `rv64imac_tlb`. The address comes from an
+  adder of its own (`x_addr`), without the rs2/immediate choice.
+- **The fetch TLB** is looked up on `f_pc` a clock before the fetch uses
+  it (`ft_ok`, `ft_ppn`), and the answer kept while the fetch stays in its
+  page, across a redirect into that page too (`ft_same`).
+- **M's trap**: the system-instruction and CSR-address decode is made in
+  X and registered; delegation is looked up per cause before the cause is
+  known; the two trap vectors are added apart; the interrupt masks are
+  registered, and only the four interrupt lines are live in the decision;
+  the trap is the last term of whether X moves.
+- **What refetches**: a write to `mstatus`, `sstatus`, `mie`, `sie`,
+  `mideleg`, `mip` or `sip` now refetches the pipeline, as a `satp` write
+  always has, because the masks and the permission check registered in X
+  read them. On a `satp` write every TLB entry's registered ASID match is
+  cleared for a clock, so a stale lookup can only miss.
+- **The fetch queue**: its next contents for each of D's three takes
+  (none, one half-word, two) are made before D's decision and selected by
+  it. D's predicted offset comes straight from the queue's bits.
+- **X's result**: the sum, SLT, and the other ALU results are each chosen
+  by one register-selected multiplexer, not at the end of a chain.
+- **The multiplier**: sixteen 18 x 18 products, one DSP48E1 each,
+  registered, summed by rows and then rows: one clock more per multiply.
+- **The branch counters** are updated a clock after the branch leaves X.
+
+The same harness and command, XC7A100T-FGG484 grade 2, both caches off,
+at the default seed (2) and at `--place-seed 3`:
+
+| Build | LUT6 | Flip-flops | RAMB36E1 | DSP48E1 | CARRY4 | MUXF7 / F8 | Routed, seed 2 | Routed, seed 3 | Bits set (all decode) |
+|---|---|---|---|---|---|---|---|---|---|
+| `9f47fcfb` (before) | 9851 | 4114 | 2 | 16 | 522 | 387 / 51 | 11.44 ns | 12.02 ns | 704 148 / 701 206 |
+| after | 10 961 | 4880 | 2 | 16 | 699 | 353 / 83 | **9.93 ns** | **9.83 ns** | 804 920 / 778 910 |
+
+Every bitstream above decodes back through the database with **0 bits
+unexplained and 0 tiles with no segbits**, and the arcs its bits select
+are exactly the ones the router chose and the block RAM ties added (the
+flow's own check, on each of the four). The cost is 1110 LUT6 and 766
+flip-flops: sixteen 36-bit products and four 92-bit rows in the
+multiplier, the queue's three next states, the registered decode, masks
+and translations. The latest endpoints are now the redirect's target into
+`q_pc` and `f_pc`. **Nothing was loaded into a part**, and Vivado's own
+timer was not run on it: the estimate is the flow's model, as above.
+The cached build (`ICACHE=DCACHE=1`, 14.16 ns before) was not routed
+again.
+
+**What it costs, in clocks.** The compiled C of layer 4, memories
+answering in the clock they are asked, the default build, before and
+after; in M mode, Bare, and in S mode through one Sv39 gigapage
+(`clocks_per_program_under_sv39`, `tests/ip_rv64imac_c.rs`, whose
+start-up file maps the gigapage and MRETs into S; every fetch, load and
+store is translated, nearly all TLB hits):
+
+| Program | M, Bare | S, Sv39 |
+|---|---|---|
+| crc | 45 351 → 45 351 (0) | 47 184 → 47 192 (+0.02 %) |
+| sort | 51 719 → 51 819 (+0.19 %) | 52 312 → 52 420 (+0.21 %) |
+| divide | 159 620 → 160 216 (+0.37 %) | 159 800 → 160 404 (+0.38 %) |
+| kernels | 55 270 → 55 576 (+0.55 %) | 55 299 → 55 613 (+0.57 %) |
+
+Nearly all of it is the multiplier's extra clock; `BRANCH_PRED=0` and `1`
+move by the same counts. No load latency was added: the data TLB's
+selection moved into M without a clock. The first version of the
+registered fetch translation dropped it on every redirect, and cost 10 to
+16 % under Sv39 (crc 52 423, sort 58 609, divide 176 441, kernels 64 167
+clocks); keeping it across a redirect into the same page brought that
+back to the figures above. What these programs do **not** exercise, and
+so what this table does not price: the refetch after an interrupt-mask
+or `mip` CSR write (a few clocks each; a kernel enabling and disabling
+interrupts pays it every time), a fetch crossing into a new page or a
+jump to another page (a clock each), and TLB misses (the walk is
+unchanged). With the clock 11.44 → 9.93 ns, the C programs take about
+13 % less time.
+
+Checked on the result: the model comparison (layer 3, every planted
+fault, and `a_long_random_run_agrees_with_the_model`: 300 programs,
+2 660 514 records, 0 disagree), the directed programs, the architecture
+tests (shipped signatures, cached builds too), compiled C in M mode and
+now in S mode through Sv39, `rv64imac_model.rs`, `examples/rv64_soc`'s
+tests and its OpenSBI boot to the S-mode payload, and
+`every_block_maps_to_the_logic_it_was_mapped_from` on this block (all
+five mappings equivalent). New checks with it: a directed program in
+`tests/ip_rv64imac_sv39.rs` for a predicted jump into another page,
+which neither `sv39.S` nor the model's corpus noticed when the same-page
+check was planted always true; planted faults for a mispredicted jump
+across pages, a page crossing, and the refetch after an interrupt CSR
+write (caught by the corpus's `full_irq_1`). Not caught by anything, and
+so resting on the argument in `rv64imac_tlb.v` alone: the clearing of
+the registered ASID matches on a `satp` write — `asid.S` passes with it
+removed.
 
 **Access faults, PMP and Sstc, in the fabric.** Measured 2026-12-10 on the
 same harness and command (`--device xc7a100t-fgg484 --speed-grade 2
@@ -1118,6 +1243,64 @@ onto one of the pipeline's two registered read ports while halted would keep
 it in block RAM; this straightforward integration does not, and the cost is
 paid only by a `DEBUG = 1` build. DSP is unchanged — neither feature has a
 multiplier.
+
+**To 100 MHz again, over access faults, PMP, Sstc, triggers and debug.**
+The work above was done on `9f47fcfb`; access faults, PMP, Sstc, triggers
+and the debug module landed beside it, and it was applied again on top of
+them, the features following the same structure rather than undoing it:
+
+- **Access faults**: the fetch's bus error and a fetch walk's access fault
+  join the queue's push without the redirect (`f_faf`, `wk_iafault_nr`),
+  and the access-fault bits (`q_af`) get the same three next states as the
+  rest of the queue. M's readiness keeps the transfer's `~cd_err`.
+- **PMP**: the data check is registered beside the translation's — made
+  on M's physical address in an access's first clock in M (`m_pmp_r`,
+  valid with `m_pmp_v`) and used from the next, so with PMP built every
+  load, store and AMO spends one clock more in M; with `PMP_REGIONS = 0`
+  none of it exists. The fetch's and the walker's checks are as they were:
+  combinational, in front of the fetch request and the PTE read.
+- **Sstc**: STIP from `time` >= `stimecmp` is registered for the interrupt
+  logic (`stip_r`), so the timer is taken a clock after `time` passes it,
+  as a line raised a clock later would be; a write to `stimecmp` or
+  `menvcfg` now refetches, so neither the comparison nor STCE is ever stale
+  when an instruction reaches M. A CSR read of `mip` shows the comparison
+  as it is.
+- **Triggers**: matched in X, on the pc, `x_addr`, the store data and its
+  lanes — what M will hold — and registered into M (`bp_q`, `dbg_q`,
+  `tv_q`), where the trap decision takes them. Writes to `tselect`,
+  `tdata1` and `tdata2` refetch, as do the `mstatus` / `sstatus` writes the
+  matcher's mode bits read.
+- **Debug**: entry and program-buffer end stay in M's decision
+  (`dbg_defer` in `m_leave`, `m_redirect` and the bus request); `dcsr` /
+  `dpc` legality and `stimecmp`'s S-mode gating use decodes registered
+  from X (`m_csr_dbg`, `m_csr_stc`), and the CSRs that exist only when
+  built are in `x_csr_known`.
+
+What the timing harness builds: its defaults, so **only the access faults
+are live** (the two bus-error lines come from its input register); PMP,
+Sstc, triggers and DEBUG are 0 there and fold away. The same harness and
+command, XC7A100T-FGG484 grade 2, caches off, master's RTL (`d6c4b25e`)
+against this branch, at the default seed and `--place-seed 3`:
+
+| Build | LUT6 | Flip-flops | RAMB36E1 | DSP48E1 | CARRY4 | MUXF7 / F8 | Routed, seed 2 | Routed, seed 3 | Bits set (all decode) |
+|---|---|---|---|---|---|---|---|---|---|
+| `d6c4b25e` (before) | 9813 | 4203 | 2 | 16 | 522 | 388 / 51 | 14.94 ns | 15.23 ns | 699 652 / 696 910 |
+| after | 11 250 | 4970 | 2 | 16 | 699 | 269 / 99 | **9.68 ns** | **9.69 ns** | 810 730 / 799 410 |
+
+Every bitstream in the table decodes back through the database with **0
+bits unexplained and 0 tiles with no segbits**, and the arcs its bits
+select are exactly the ones the router chose and the block RAM ties added.
+**10 ns holds at both seeds**, with 0.32 and 0.31 ns to spare. The latest endpoints at the default seed are the fetch queue's
+(`q_cnt`, `q_data`), 9.68 ns. **Nothing was loaded into a part**; Vivado's
+timer was not run. Not routed again here: the builds with the features on
+(`PMP_REGIONS=16 EXT_SSTC=1`, 22.52 ns before, whose latest paths are the
+fetch's and the walker's combinational PMP matchers, which this work does
+not register; `TRIGGERS=2 DEBUG=1`, 15.06 ns before) and the cached build.
+
+The clocks of the compiled C are the same as in the first version, to the
+clock (the table above): the features add none with their inputs idle, and
+with PMP built an access spends one clock more in M, which those programs,
+built without PMP, do not show.
 
 No ECP5 or iCE40 build was made.
 
