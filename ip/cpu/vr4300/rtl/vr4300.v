@@ -1990,6 +1990,14 @@ module vr4300 #(
                 default: cs <= C_IDLE;                      // C_TAG
             endcase
 
+            // Keep the prefetched word whenever one arrived, no matter how
+            // this instruction ends: if it is used (`pf_use`, below) the
+            // next EXEC runs on it; if not, FETCH overwrites `ir` before
+            // any EXEC reads it, so the capture is free of the adder's
+            // exception cone that `pf_use` carries — `ir`'s enable stays
+            // off the critical path.
+            if (pf_issue & bus_ready) ir <= bus_rdata;
+
             // ---- an instruction completes ----
             if (retire) begin
                 // When the next instruction's word was prefetched during
@@ -1999,7 +2007,6 @@ module vr4300 #(
                 // nullify redirects and so clears `pf_use`), setting `pc`
                 // to `npc` — the address the prefetched word was read from.
                 state <= pf_use ? S_EXEC : S_FETCH;
-                if (pf_use) ir <= bus_rdata;
                 if (commit_exec & d_eret) begin
                     pc    <= eret_tgt;
                     npc   <= eret_tgt + 64'd4;
