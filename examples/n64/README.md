@@ -1269,11 +1269,13 @@ interrupt line cut; the 4 MiB limit removed.
 
 ## What is not built
 
-* **The RDP's depth and dither.** What is here is `n64_rdp` as far as
-  its fifth stage: fill and copy modes, shade, textures and both
-  combiner cycles, image read and the blender, but no Z-buffer and no
-  dither — which is nearly every game. (This said the first stage
-  only: fill mode and flat primitives.)
+* *(The RDP's depth and dither were listed here as not built, with
+  `n64_rdp` said to stop at its fifth stage. That went stale on
+  2026-12-04, when the sixth stage — the Z-buffer and dither — went in:
+  the size table above measures the console with it, and
+  `tests/ip_n64_rdp.rs` holds it to the executor in its stage E. Before
+  that, this entry said the first stage only: fill mode and flat
+  primitives. Noticed in issue #21.)*
 * **Any test of the RSP *running* in the console.** It is in the map,
   its memory is written and read, its DMA runs for the boot code; no
   program here starts it. It is held to the executor in
