@@ -1369,10 +1369,15 @@ interrupt line cut; the 4 MiB limit removed.
   `tests/ip_n64_rdp.rs` holds it to the executor in its stage E. Before
   that, this entry said the first stage only: fill mode and flat
   primitives. Noticed in issue #21.)*
-* **Any test of the RSP *running* in the console.** It is in the map,
-  its memory is written and read, its DMA runs for the boot code; no
-  program here starts it. It is held to the executor in
-  `tests/ip_n64_rsp.rs`, alone.
+* *(The RSP *running* in the console was listed here as untested — "no
+  program here starts it". That went stale on 2026-12-10, when
+  `a_program_starts_the_rsp_and_it_runs` (`tests/n64_lockstep.rs`)
+  loaded a scalar microcode into IMEM, cleared SP_STATUS's halt bit,
+  saw the RSP run and halt, and read back a sum the program checks
+  against a hand-computed 36; its 586 retired processor instructions
+  agree with the executor. The RSP is still also held alone in
+  `tests/ip_n64_rsp.rs`. Its vector unit, its own DMA of microcode,
+  single-step and interrupts are still not exercised here.)*
 * **The VI's filter**, so the picture is not a console's unless the
   program asked for none.
 * **Anything that reads RDRAM's ninth bits.** They are stored, and the
@@ -1384,11 +1389,18 @@ interrupt line cut; the 4 MiB limit removed.
   their model in `tests/ip_vr4300.rs`. Here they are held to one
   program's store and write-back and to the executor over the lockstep
   program; n64-systemtest's nine cache tests have not run on the RTL.
-* **Any test of the FPU in the console.** The processor is built with
-  its FPU (`FPU` 1, the default; 0 leaves it out and every CP1
-  instruction is then Coprocessor Unusable). No program here executes a
-  CP1 instruction: the FPU is held to its model in `tests/ip_vr4300.rs`
-  and has not been exercised through this console's memory.
+* *(The FPU in the console was listed here as untested — "no program
+  here executes a CP1 instruction". That went stale on 2026-12-10, when
+  `a_program_exercises_the_fpu` (`tests/n64_lockstep.rs`) loaded two
+  single-precision constants with `LWC1`, ran the four arithmetic ops,
+  a store/load round-trip, a compare-and-branch each way and a
+  float→int `CVT`, every checked value an exact IEEE-754 bit pattern
+  worked out by hand; its 279 CP1-bearing events agree with the
+  executor. The processor is built with its FPU (`FPU` 1, the default;
+  0 leaves it out and every CP1 instruction is then Coprocessor
+  Unusable); it is still also held to its model in `tests/ip_vr4300.rs`.
+  Double precision, rounding modes, exceptions and denormals/NaNs are
+  still not exercised through this console's memory.)*
 * **Most of a PIF**: no second controller, no accessories, no EEPROM
   or real-time clock on the cartridge's channel, no CIC challenge, no
   five-second watchdog, no reset button.
