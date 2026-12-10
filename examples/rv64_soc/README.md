@@ -1268,3 +1268,31 @@ missed, a scale chosen or encoded wrong; not an error too small to move
 a sample by 1/256 of a pixel on the 64 x 48 screen, nor whether the
 layers keep up with the board's memory at its size (gpu2d's own margin
 tests measure that).
+
+## The Linux driver for the GPU
+
+A DRM driver for gpu2d is in [`sw/linux/gpu2d`](sw/linux/gpu2d/README.md),
+**GPL-2.0-only** (it is built into the kernel; its uapi header is
+dual-licensed with MIT, and nothing else here changes licence):
+one fixed RGB565 mode at the size `SIZE` reads, buffers and the ring in
+the `display` region made the device's DMA pool, flips through COMMIT
+completed from the FLIP interrupt, VSYNC as vblank, the fbdev console,
+and three ioctls to submit checked command buffers, wait on a fence and
+find a buffer's GPU address. `tools/rv64_soc_build.sh linux-gpu2d`
+builds a second kernel with it (the fetched tree is never written), and
+`tests/rv64_soc_linux_gpu.rs` boots that kernel on `rv64_soc_sim`, the
+GPU in the simulation, whose `/init` draws through the ring and flips
+through KMS. **Run once, on 10 December 2026, and passed**: the probe,
+DRM and fbdev lines, the console's text on the display, both pictures
+equal to the reference's in every pixel, in 30.8 million clocks at 8 600
+a second. Simulation only, at 64 x 48; the driver's README says what was
+and was not tested. It uses the device tree as it is.
+
+**OpenSBI's copy of the tree** is now at `0x80F0_0000`:
+`tools/rv64_soc_build.sh` builds every OpenSBI with `FW_PAYLOAD_FDT_ADDR`
+(and `FW_JUMP_FDT_ADDR`) there, inside the 32 MiB (*The board's
+memory* above, which says `0x8220_0000`, was written before). Checked:
+the run above printed `Domain0 Next Arg1 : 0x0000000080f00000` and
+booted; both kernels' `_end` (`System.map`) is below `0x8060_0000` as
+loaded at `0x8020_0000`. The other firmware tests were not run again
+with it.
