@@ -247,8 +247,9 @@ module h264_dpb #(
         S_RP_PRE2 = 6'd9,   //   picNumLXNoWrap, modulo MaxPicNum
         S_RP_PRE3 = 6'd24,  //   picNumLX
         S_RP_SCAN = 6'd10,  //   the picture it names
-        S_RP_INS  = 6'd11,  //   insert
+        S_RP_INS  = 6'd11,  //   was it found
         S_RP_COMP = 6'd12,  //   remove the later duplicate
+        S_RP_SHFT = 6'd41,  //   move the entries up, one a cycle, and insert
         S_PE_WAIT = 6'd13,  // PIC_END: until the picture is in memory
         S_PE_IDR  = 6'd14,
         S_MM_NEXT = 6'd15,  // marking: the next operation
@@ -592,6 +593,22 @@ module h264_dpb #(
                                                   : lst[{1'b0, data[16:13]}];
     wire [4:0] lst_ci   = (EN_B != 0 && r_list) ? lst1[ci] : lst[ci];
     wire [4:0] nact_r   = (EN_B != 0 && r_list) ? nact1 : nact;
+
+    // One write port a list, at one index: the initial list's next entry
+    // (`li`), or the entry a modification moves, inserts or closes up
+    // (`ni`), from `lst_ci` or the picture it names. Until 10 December
+    // 2026 a modification moved every entry above refIdxLX up at once
+    // and each of the three writes had its own choice of entry: some 600
+    // lookup tables of h264_dpb's 2 986 in the Constrained Baseline build
+    // were the modification (README.md, *The fourth round*).
+    wire       lw_init = (st == S_LI_NEXT) && (li != l_target) && bv;
+    wire       lw_ins  = (st == S_RP_SHFT) && (ni == ridx);
+    wire       lw_rp   = (st == S_RP_SHFT) ||
+                         ((st == S_RP_COMP) && (lst_ci != {1'b1, tgt}));
+    wire       lw_we   = lw_init || lw_rp;
+    wire       lw_l1   = (EN_B != 0) && (lw_init ? l_list : r_list);
+    wire [4:0] lw_a    = lw_init ? li : ni;
+    wire [4:0] lw_d    = lw_init ? {1'b1, best} : lw_ins ? {1'b1, tgt} : lst_ci;
     wire       mv_vert  = (tag == T_MV) && data[18];
 
     // -----------------------------------------------------------------
@@ -748,6 +765,14 @@ module h264_dpb #(
             if (pic_done) done_seen <= 1'b1;
             if (rel_valid) held[rel_frame] <= 1'b0;
             if (EN_B != 0 && col_miss) status[7] <= 1'b1;
+            // The lists' write port. No state that writes an entry
+            // otherwise (S_POC1's clearing, S_LI_DONE's exchange) writes
+            // through it.
+            for (c = 0; c < 17; c = c + 1)
+                if (lw_we && lw_a == c) begin
+                    if (lw_l1) lst1[c] <= lw_d;
+                    else       lst[c]  <= lw_d;
+                end
 
             case (st)
             // ---------------------------------------------------------
@@ -1057,11 +1082,7 @@ module h264_dpb #(
                 if (li == l_target) begin
                     st <= S_LI_DONE;
                 end else if (bv) begin
-                    for (c = 0; c < 16; c = c + 1)
-                        if (c == li) begin
-                            if (EN_B != 0 && l_list) lst1[c] <= {1'b1, best};
-                            else        lst[c]  <= {1'b1, best};
-                        end
+                    // The entry is written through the list's port.
                     li        <= li + 5'd1;
                     lfirst    <= 1'b0;
                     last_wrap <= bwrap;
@@ -1246,32 +1267,32 @@ module h264_dpb #(
                     status[2] <= 1'b1;
                     st <= S_IDLE;
                 end else begin
-                    // 8-37 / 8-38: everything from refIdxL0 moves up one,
-                    // the picture goes in, and what follows is closed up
-                    // over its other occurrence.
-                    for (c = 0; c < 17; c = c + 1) begin
-                        if (c == ridx) begin
-                            if (EN_B != 0 && r_list) lst1[c] <= {1'b1, tgt};
-                            else        lst[c]  <= {1'b1, tgt};
-                        end else if ((c > ridx) && (c != 0)) begin
-                            if (EN_B != 0 && r_list) lst1[c] <= lst1[(c == 0) ? 0 : c - 1];
-                            else        lst[c]  <= lst[(c == 0) ? 0 : c - 1];
-                        end
-                    end
+                    // 8-37 / 8-38: the entries from refIdxLX to
+                    // num_ref_idx_lX_active_minus1 move up one, from the
+                    // top down, a cycle each (`ni` the entry written,
+                    // `ci` the one below it, read)...
+                    ni <= nact_r;
+                    ci <= nact_r - 5'd1;
+                    st <= S_RP_SHFT;
+                end
+            end
+
+            S_RP_SHFT: begin
+                // ...then the picture goes in at refIdxLX, and what
+                // follows is closed up over its other occurrence.
+                if (ni == ridx) begin
                     ridx <= ridx + 5'd1;
                     ci   <= ridx + 5'd1;
                     ni   <= ridx + 5'd1;
                     st   <= S_RP_COMP;
+                end else begin
+                    ni <= ni - 5'd1;
+                    ci <= ci - 5'd1;
                 end
             end
 
             S_RP_COMP: begin
                 if (lst_ci != {1'b1, tgt}) begin
-                    for (c = 0; c < 17; c = c + 1)
-                        if (c == ni) begin
-                            if (EN_B != 0 && r_list) lst1[c] <= lst_ci;
-                            else        lst[c]  <= lst_ci;
-                        end
                     ni <= ni + 5'd1;
                 end
                 ci <= ci + 5'd1;
