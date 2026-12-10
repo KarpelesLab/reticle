@@ -1497,15 +1497,15 @@ fn linux_shows_the_photo_album() {
             "album: photo 0 128x96, {} bytes, at 1/2: 64x48, stream at 0x",
             photos[0].1.len()
         ),
-        format!(
-            "album: photo 1 192x256, {} bytes, at 1/4: 48x64, stream at 0x",
-            photos[1].1.len()
-        ),
         "album: 9 bad decoder submissions refused".to_owned(),
         "album: photo 0 at 1/1 is 128x96, more than the slots hold: fence 1 lost to the \
          decoder's refusal (EIO)"
             .to_owned(),
         "album: photo 0 decoded and blitted, fence 2, in ".to_owned(),
+        format!(
+            "album: photo 1 192x256, {} bytes, at 1/4: 48x64, stream at 0x",
+            photos[1].1.len()
+        ),
         "album: photo 1 decoded and blitted, fence 3, in ".to_owned(),
         format!("album: 4 frames a phase, {configs} configurations"),
         format!("album: {configs} commits in "),

@@ -17,19 +17,23 @@
 //      (GET_PARAM) for the decoders it set up and the largest picture
 //      JPEG's slots hold; finds the CRTC, the connector, the mode and the
 //      planes (a primary and two overlays, by their properties);
-//   2. reads the photographs /album/0.jpg and /album/1.jpg, finds each
-//      one's size in its frame header and chooses the reduced scale as
-//      sw/album.c does (`choose_scale`); copies each into a buffer of the
-//      driver (a dumb buffer: the GPU reads its bitstream from the
-//      display region) and makes a buffer the decoded size for its
-//      picture, with a framebuffer of it;
-//   3. checks that the driver refuses decoder commands it must refuse
-//      (`refusals`), and that a stream the decoder itself refuses -- photo
-//      0 at 1/1, when that is larger than the slots hold -- comes back as
-//      EIO from WAIT, with the driver resetting the GPU;
-//   4. decodes each photograph at its scale into its buffer, one
-//      submission each: DEC_START, DEC_WAIT, SET_DST, YUV_BLIT (BT.601
-//      full range, as JFIF is), DEC_RELEASE; and waits on its fence;
+//   2. for each of the photographs /album/0.jpg and /album/1.jpg in turn:
+//      finds its size in its frame header and chooses the reduced scale
+//      as sw/album.c does (`choose_scale`); makes a buffer of the
+//      driver's (a dumb buffer) the decoded size for its picture, with a
+//      framebuffer of it, and then one for its stream, since the GPU
+//      reads the bitstream from the display region;
+//   3. before photo 0's decode, checks that the driver refuses decoder
+//      commands it must refuse (`refusals`), and that a stream the
+//      decoder itself refuses -- photo 0 at 1/1, when that is larger than
+//      the slots hold -- comes back as EIO from WAIT, with the driver
+//      resetting the GPU;
+//   4. decodes the photograph at its scale into its buffer in one
+//      submission -- DEC_START, DEC_WAIT, SET_DST, YUV_BLIT (BT.601 full
+//      range, as JFIF is), DEC_RELEASE -- waits on its fence, and gives
+//      the stream's buffer back before the next photograph's are made, so
+//      that the pool can reuse its run of pages (the driver's README,
+//      "Device tree", has the board's arithmetic);
 //   5. shows the album, one configuration a frame (`frame_views` below, P
 //      frames a phase), each an atomic commit with an event, read back
 //      before the next commit:
@@ -74,6 +78,7 @@
 #define SYS_write 64
 #define SYS_ppoll 73
 #define SYS_clock_gettime 113
+#define SYS_munmap 215
 #define SYS_mmap 222
 
 #define AT_FDCWD -100
@@ -317,6 +322,15 @@ static void make_buffer(int fd, u32 w, u32 h, int with_fb, struct buffer *b)
 	if (map < 0 && map > -4096)
 		fail("mmap", map);
 	b->map = (unsigned char *)map;
+}
+
+// Gives a buffer without a framebuffer back to the pool.
+static void free_buffer(int fd, struct buffer *b)
+{
+	must(sys3(SYS_munmap, (long)b->map, (long)b->size, 0), "munmap");
+	struct drm_mode_destroy_dumb d = { .handle = b->handle };
+	must(ioc(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &d), "DESTROY_DUMB");
+	b->map = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -785,8 +799,7 @@ void _start(void)
 	put(" (overlays)");
 	end();
 
-	// The photographs: each one's stream in a buffer of the driver's, and
-	// a buffer for its picture.
+	// The photographs, one at a time (steps 2 to 4 above).
 	static struct photo ph[PHOTOS];
 	static const char *const path[PHOTOS] = { "/album/0.jpg", "/album/1.jpg" };
 	for (int k = 0; k < PHOTOS; k++) {
@@ -796,11 +809,11 @@ void _start(void)
 		p->scale = choose_scale(p->w, p->h, W, H, LW, LH);
 		p->pw = scaled(p->w, p->scale);
 		p->ph = scaled(p->h, p->scale);
+		make_buffer((int)fd, p->pw, p->ph, 1, &p->pic);
 		// 1 KiB rows of RGB565, as many as the stream needs.
 		make_buffer((int)fd, 512, (p->bytes + 1023) / 1024, 0, &p->stream);
 		for (u32 i = 0; i < p->bytes; i++)
 			p->stream.map[i] = file[i];
-		make_buffer((int)fd, p->pw, p->ph, 1, &p->pic);
 		put("album: photo ");
 		putu((u64)k);
 		put(" ");
@@ -822,43 +835,41 @@ void _start(void)
 		put(" pitch ");
 		putu(p->pic.pitch);
 		end();
-	}
 
-	int refused = refusals((int)fd, &ph[0], decoders);
-	put("album: ");
-	putu((u64)refused);
-	put(" bad decoder submissions refused");
-	end();
+		if (k == 0) {
+			int refused = refusals((int)fd, p, decoders);
+			put("album: ");
+			putu((u64)refused);
+			put(" bad decoder submissions refused");
+			end();
+		}
+		// A stream the decoder refuses: photo 0 whole, when the slots
+		// cannot hold it. The GPU halts on the DEC_WAIT (error 5); WAIT
+		// says EIO and the driver resets the GPU, decoders and all.
+		if (k == 0 && (p->w > LW || p->h > LH)) {
+			u32 fence;
+			decode_commands(p, 0, p->pw, p->ph);
+			must(submit((int)fd, &fence), "SUBMIT (photo 0 at 1/1)");
+			long r = wait_fence((int)fd, fence);
+			if (r != -EIO)
+				fail("photo 0 at 1/1, more than the slots hold, did not end in EIO", r);
+			put("album: photo 0 at 1/1 is ");
+			putu(p->w);
+			put("x");
+			putu(p->h);
+			put(", more than the slots hold: fence ");
+			putu(fence);
+			put(" lost to the decoder's refusal (EIO)");
+			end();
+		}
 
-	// A stream the decoder refuses: photo 0 whole, when the slots cannot
-	// hold it. The GPU halts on the DEC_WAIT (error 5); WAIT says EIO and
-	// the driver resets the GPU, decoders and all.
-	if (ph[0].w > LW || ph[0].h > LH) {
-		u32 fence;
-		decode_commands(&ph[0], 0, ph[0].pw, ph[0].ph);
-		must(submit((int)fd, &fence), "SUBMIT (photo 0 at 1/1)");
-		long r = wait_fence((int)fd, fence);
-		if (r != -EIO)
-			fail("photo 0 at 1/1, more than the slots hold, did not end in EIO", r);
-		put("album: photo 0 at 1/1 is ");
-		putu(ph[0].w);
-		put("x");
-		putu(ph[0].h);
-		put(", more than the slots hold: fence ");
-		putu(fence);
-		put(" lost to the decoder's refusal (EIO)");
-		end();
-	}
-
-	// Each photograph at its scale into its buffer.
-	for (int k = 0; k < PHOTOS; k++) {
-		struct photo *p = &ph[k];
 		u32 fence;
 		u64 t = now_ns();
 		decode_commands(p, p->scale, p->pw, p->ph);
 		must(submit((int)fd, &fence), "SUBMIT (a photograph)");
 		must(wait_fence((int)fd, fence), "WAIT (a photograph)");
 		t = now_ns() - t;
+		free_buffer((int)fd, &p->stream);
 		put("album: photo ");
 		putu((u64)k);
 		put(" decoded and blitted, fence ");
