@@ -32,7 +32,7 @@ whose DSI client lives in another repository) and for
 
 **Nothing here has been on a board, nor in the SoC, and no panel has
 shown a picture from it.** The display layers, sub-pixel scaling and
-JPEG's scale (0.4) are, like the rest, simulation only. What is proved is what `tests/ip_gpu2d.rs`
+JPEG's scale (interface version 4) are, like the rest, simulation only. What is proved is what `tests/ip_gpu2d.rs`
 checks in simulation — against a model of the CPU, a model of memory and
 a decoder of the pixel stream, every byte of memory and every pixel
 compared with a reference renderer written from this file, and every
@@ -101,6 +101,7 @@ In the system's clock `clk`:
 | `m_req`, `m_we`, `m_addr[64]`, `m_wdata[64]`, `m_be[8]` | out | the master port: `rv64imac`'s data-port shape, held until an edge sees `m_ready`. Doubleword aligned. A read asks for all eight lanes; a write for the lanes it fills |
 | `m_rdata[64]`, `m_ready` | in | the answer; `m_rdata` is taken on the edge that sees `m_ready` |
 | `irq` | out | a level, registered: `|(PEND & EN)` |
+| `urgent` | out | registered: the display is short of lines — fewer than `LINES / 2` wholly in their buffers beyond the one due, while it is on and the frame has lines left to make (version 4) |
 
 In the panel's clock `pix_clk`:
 
@@ -155,7 +156,7 @@ zero. Nothing has a read side effect.
 | offset | name | access | bits |
 |---|---|---|---|
 | `0x00` | `ID` | R | `0x4750_3244` ("GP2D") |
-| `0x04` | `VERSION` | R | `[15:0]` interface version, `0x0004` (0.4: display layers, sub-pixel scaling, JPEG's scale; 0.3 was blending, 0.2 the decoders) |
+| `0x04` | `VERSION` | R | `[15:0]` interface version, `0x0004` (4: display layers, sub-pixel scaling, JPEG's scale, in package 0.3.1; 3 was blending, 2 the decoders) |
 | `0x08` | `CTRL` | R/W | `[0]` RUN: the engine may fetch commands. Write `[1]` = 1: RESET the engine and the decoders (below); reads 1 until it is over |
 | `0x0C` | `STATUS` | R | `[0]` BUSY: a command is in hand or the ring is not empty; `[1]` HALTED on an error; `[2]` WAITING in FLIP or WAIT_VSYNC; `[3]` COMMIT pending (as `SCAN_CTRL[1]`); `[4]` the frame being shown is on; `[5]` it is in layer mode; `[10:8]` the error code |
 | `0x10` | `PEND` | R / W1C lanes | `[0]` CMD: a FENCE was reached; `[1]` VSYNC: a frame event; `[2]` FLIP: a commit was taken; `[3]` ERROR: the engine halted; `[4]` UNDERRUN: a line was not fetched in time; `[5]` PIC: a DEC_WAIT ended, with a picture or the stream's end; `[6]` DECERR: a decoder refused a picture or stream. Sticky; cleared by writing ones. An event in the clock of the write stays pending |
@@ -402,7 +403,7 @@ Choices, with their reasons:
 
 ## Sub-pixel scaling
 
-**Added in 0.4, in simulation only.** With FX (w0 `[33]`) SCALE and
+**Added in interface version 4, in simulation only.** With FX (w0 `[33]`) SCALE and
 YUV_BLIT take two more words and sample from **an origin and with steps
 the command gives**, in 16.16, instead of an origin of 0 and the steps
 the divider makes from the two rectangles: an off-screen zoom into any
@@ -505,7 +506,7 @@ reads of its destination on top of the drawing: *Throughput*.
 
 ## The display
 
-*The framebuffer scanout*: the display as it was before 0.4, and still
+*The framebuffer scanout*: the display as it was before version 4, and still
 with `SCAN_CTRL[2]` clear. The layer mode is *Display layers*, below.
 
 **Pan and wrap.** Line 0 of a frame starts at `SCAN_BASE`; line n + 1
@@ -571,7 +572,7 @@ between a bus's bits.
 
 ## Display layers
 
-**Added in 0.4, in simulation only.** For a photo album on the panel:
+**Added in interface version 4, in simulation only.** For a photo album on the panel:
 pictures that scroll and zoom smoothly, a frame at a time, and crossfade
 into one another, with no pixel copied per frame. In **layer mode**
 (`SCAN_CTRL[2]`) the display does not scan a framebuffer: it composes
@@ -698,12 +699,12 @@ side are the scanout's, unchanged.
   reading.
 * **The composer** makes line n once its rows are in and its line
   buffer is free (the scanout's rule: `LINES` lines ahead of the
-  raster): both layers sampled side by side, a pixel a clock, four
+  raster): both layers sampled side by side, a pixel a clock, five
   stages of sampling and two of blending, four pixels a doubleword into
-  line buffer n mod `LINES`. A line takes `H_ACTIVE` + 9 clocks
-  whatever the memory does (two to start it, one a pixel, seven to
-  drain; *counted from the RTL, not measured*), 729 of the 1282 a line
-  period has at the panel's timing; so `clk` must make `H_ACTIVE` + 9
+  line buffer n mod `LINES`. A line takes `H_ACTIVE` + 10 clocks
+  whatever the memory does (two to start it, one a pixel, eight to
+  drain; *counted from the RTL, not measured*), 730 of the 1282 a line
+  period has at the panel's timing; so `clk` must make `H_ACTIVE` + 10
   clocks within a line period.
 * **The deadline** is the scanout's: line n must be composed by the
   event before it begins, else it counts in `UNDERRUNS` and shows from
@@ -1113,7 +1114,7 @@ between chunks the decoder waits for bytes. A new stream after a LAST
 one is another DEC_START (each decoder takes a byte after `in_last` as
 the start of a new stream; their READMEs).
 
-**JPEG's scale** (added in 0.4): `jpeg_dec` is built with `REDUCED` = 1,
+**JPEG's scale** (added in version 4): `jpeg_dec` is built with `REDUCED` = 1,
 and DEC_START's `[14:13]` is its `scale` input, **taken with the chunk
 and held until the next DEC_START** — so from before the image's first
 byte to its last, which is what `jpeg_dec` asks (it samples `scale` at
@@ -1299,6 +1300,43 @@ model at full size it was worse (*Throughput*): each read paid the
 memory's full latency, because the loader asked for luma, Cb and Cr in
 turn and never continued a run.
 
+### A row's load beside the run before it: tried, measured, taken out
+
+*Not done* says that a row's load and the run that writes the row
+before it take turns. In this round it was built for the case it is
+simplest in — SCALE and YUV_BLIT with nearest sampling and no alpha,
+where the run reads one row buffer and the next row, of the other
+parity, can go into the other — with a small sequencer beside the run
+starting the plain or the YUV row loader on the next row, and the run's
+writes and the load's reads sharing the engine's port (the write first,
+a request keeping the port to its answer). Every byte stayed right (the
+tests passed, and a pin counted three rows of a 600 x 4 blit loaded
+beside the runs before them).
+
+**It made YUV_BLIT slower**, measured by `full_size_frames_measured`
+(`GPU2D_FULL_PICK=2`) on 10 December 2026, the 720 x 1280 4:2:0 picture
+at 1:1:
+
+| memory | before | the load beside the run | after taking it out (S_T3's wait state and the bridge's register kept) |
+|---|---|---|---|
+| 100 MHz | 8 808 733 | **13 021 721** | 8 816 535 (+7 802: the wait state is a clock a destination row, 1 280, and the display's interleaving moved the rest) |
+| 166.7 MHz | 4 849 246 | **8 507 080** | 4 851 065 (+1 819) |
+
+*Why, by reading the counts*: the load's reads and the run's writes then
+take turns on the one port a doubleword at a time, and in the SDRAM model
+each turn is a new access in the other direction — the CAS latency (and
+at 166.7 MHz the bridge's crossing) paid on nearly every doubleword,
+where before the load and the run were each one run of consecutive
+doublewords. The display's fetch, which interrupts runs too, took more
+lines in the longer time (1 799 970 doublewords against 1 215 690). A
+version that would gain needs the load and the writes in **long turns**
+— a row buffer's worth of reads, then the run's writes from a buffer
+deep enough to hold them meanwhile — or a port with more than one
+request in flight; neither was built. **It was taken out**
+(`42c79d41`); BLEND, which it never touched, measured 11 032 558 and
+4 935 263 clocks before and 10 974 727 and 4 931 178 with it (the
+display's interleaving, not the engine).
+
 ### What the CPU sees
 
 The decoders' registers are the GPU's: the CPU sets the frame bases
@@ -1311,16 +1349,53 @@ to its decoder (`CTRL[1]` reads 1 until all of them are out of reset).
 
 ## Integration
 
-**For a driver written for 0.3**: nothing it does changes. The ports and
+**For a driver written for 0.3**: nothing it does changes. (Which is
+why the package is 0.3.1, not 0.4.0: by the caret rule a project asking
+for `^0.3.0`, as `examples/rv64_soc` does, takes 0.3.1 and would refuse
+0.4.0, and nothing here breaks it. One thing does see a difference:
+`VERSION` reads 4, and `tests/rv64_soc.rs`'s `the_core_draws_and_plays_video_through_the_gpu`
+expects the console line its program prints with `version 0x3` — a
+one-character change on the SoC's side, which this package does not own.)
+The ports and
 every register offset are the same; `VERSION` reads 4; `STATUS[5]`,
 `SCAN_CTRL[2]`, `LAYER_BG` (`0x88`) and the layer registers (`0xA0` to
 `0xDC`) are new, in offsets that read zero before; a program that leaves
 `SCAN_CTRL[2]` clear gets the framebuffer scanout exactly as before (the
 old display tests run unchanged). New command bits: SCALE's and
 YUV_BLIT's w0 `[33]` (FX, two more words) and DEC_START's w0 `[14:13]`
-(JPEG's scale) — 0 in every program before 0.4, which therefore draws
+(JPEG's scale) — 0 in every program before version 4, which therefore draws
 and decodes as before. `jpeg_dec` is built with `REDUCED` = 1, which at
 scale 0 decodes as the plain build (its README).
+
+**Two requests from the SoC's side** (version 4):
+
+* **`urgent`**, a new output: high while the display holds fewer than
+  `LINES / 2` lines beyond the one due (fetched, or in layer mode
+  composed), so that a SoC arbiter may give the GPU priority over the
+  CPU only then, instead of always. It is high too while the display
+  refills its buffers after each frame's restart, in the vertical
+  blanking, where the deadline is many lines away: a rule simple enough
+  to state, conservative rather than exact. *Checked only in that it is
+  built and elaborates; no test reads it* — the SoC's arbiter is not
+  this package's.
+* **The idle clock after each transfer** (the arbiter spends the edge
+  after a transfer choosing the next client, so the master port drops
+  its request for a clock): **not removed**. Choosing ahead at the
+  answering edge is easy between clients, but most of the traffic is one
+  client's run of consecutive doublewords (the display's line, a row
+  load, a run's writes), and that client's next request exists only
+  after the edge that answers the last — its address is moved by that
+  edge. Removing the clock there means every client presenting its next
+  request combinationally from `c_ready`, a path from the `m_ready` pin
+  through each client into the port's registers, in a build whose routed
+  `clk` is already late. *Not done; the SoC's arbiter holding a clock for
+  the GPU stays the remedy.*
+* The SoC's GPU test reads internal nets by name (`u_engine.d_pop`,
+  `pic_*`, `u_scan.fl`, `ev_hit`, `ev_line`, `busy`, `a_en`, `unders`):
+  all are kept, with their meanings, in the framebuffer scanout. In
+  layer mode `u_scan.fl` stands still; `u_scan.fdone` is the lines ready
+  in either mode, and `u_scan.ly_fl`, `u_scan.ly_fbusy` the layers'
+  fetch. No probe port was added.
 
 What a SoC needs to give it, `examples/rv64_soc` first:
 
@@ -1448,21 +1523,23 @@ buffer a second write port; the flow then built them from 1 024
 flip-flops, at 23 031 LUT6 (`2da5ebfd`). Mapping each commit is what
 showed it; the buffers now share one port.*
 
-### What 0.4 costs: the layers, FX, JPEG's scale
+### What version 4 costs: the layers, FX, JPEG's scale
 
 The same mapping, the JPEG + MPEG-2 build, with `gpu2d_layer.v` and
 `gpu2d_lay.v` added to the command, 10 December 2026, one release build
-of the flow for all three rows (0.3's sources taken from `fa6b128e`, the
+of the flow for all three rows (0.3's sources taken from `fd4ed902`, the
 rest of the tree as it is; 12 s and 290 MB of memory at most):
 
 | sources | LUT6 | flip-flops | block RAM (36 + 18) | `DSP48E1` | distributed RAM | depth |
 |---|---|---|---|---|---|---|
-| 0.3 (`fa6b128e`) | 21 712 | 8 906 | 4 + 5 | 30 | 133 `RAM32M`, 60 `RAM64M` | 12 |
-| 0.4, `--param LAYERS=0`: FX, the clamps, JPEG's scale (`jpeg_dec` with `REDUCED` = 1) | 23 253 | 10 013 | 4 + 5 | 34 | 139 `RAM32M`, 76 `RAM64M` | 12 |
-| **0.4, the default (`LAYERS` = 1)** | **29 076** | 12 249 | **12** + 5 | **49** | 139 `RAM32M`, 76 `RAM64M` | 12 |
+| 0.3 (`fd4ed902`) | 21 712 | 8 906 | 4 + 5 | 30 | 133 `RAM32M`, 60 `RAM64M` | 12 |
+| version 4, `--param LAYERS=0`: FX, the clamps, JPEG's scale (`jpeg_dec` with `REDUCED` = 1) | 23 253 | 10 013 | 4 + 5 | 34 | 139 `RAM32M`, 76 `RAM64M` | 12 |
+| version 4, the default (`LAYERS` = 1), before the timing fixes below | 29 076 | 12 249 | 12 + 5 | 49 | 139 `RAM32M`, 76 `RAM64M` | 12 |
+| version 4, `LAYERS=0`, with them | 23 347 | 10 077 | 4 + 5 | 34 | 139 `RAM32M`, 76 `RAM64M` | 12 |
+| **version 4, the default, with them** (`a96c7b3b`: S_T3's wait state, the bridge's command register, the layers' stage between neighbours and products, `urgent`) | **29 496** | 12 475 | **12** + 5 | **49** | 139 `RAM32M`, 76 `RAM64M` | 12 |
 
-So **the two layers cost 5 823 LUT6, 2 236 flip-flops, eight RAMB36 and
-15 DSP blocks**; JPEG's reduced decode, FX and the clamps 1 541 LUT6 and
+So **the two layers cost 6 149 LUT6, 2 398 flip-flops, eight RAMB36 and
+15 DSP blocks** (5 823 and 2 236 before their extra stage); JPEG's reduced decode, FX and the clamps 1 541 LUT6 and
 four DSP blocks, of which `jpeg_dec`'s README gives 1 308 LUT6 to the
 reduced decode itself. The layers' parts, mapped alone (`--top
 gpu2d_layer` and `--top gpu2d_lay`): each `gpu2d_layer` 1 818 LUT6, four
@@ -1483,10 +1560,10 @@ form. *Folding the layer registers' write merge into each register's own
 arm was tried and made the build 200 LUT6 larger; it was put back.*
 
 **On the XC7A100T with the SoC's core** (*With the decoders*' estimate,
-updated): 29 076 + ~12 800 = **~41 900 LUT6, 66 %** of 63 400, before
+updated): 29 496 + ~12 800 = **~42 300 LUT6, 67 %** of 63 400, before
 the memory controller and the boot ROM; block RAM 12 + 5 of 135 RAMB36,
-DSP 49 of 240. A build that wants no layers saves 5 823 with `LAYERS` 0.
-**Mapped only**: 0.4 was not placed or routed.
+DSP 49 of 240. A build that wants no layers saves 6 149 with `LAYERS` 0.
+*Routed timing* below places and routes it.
 
 ### Routed timing
 
@@ -1543,11 +1620,41 @@ sample in `S_T3` — the 16 x 30 product, the 32-bit `t_uy` and `t_v`, and
 state between `S_T3` and the operand's write would split, at a clock a
 destination row; the bridge's `r_end` starts in `mpeg2_dec`'s outputs and
 would want the decoder's command registered first, which changes the
-bridge's handshake. *Neither was done: the brief allowed one fix and one
-re-measurement.* The whole estimate moved the other way (14.04 to 14.76
+bridge's handshake. *Neither was done then: the brief allowed one fix
+and one re-measurement. Both were done in version 4 (the wait state,
+`S_T3A`; the command taken into a register and served the clock after),
+and routed below.* The whole estimate moved the other way (14.04 to 14.76
 ns), within the placer's variation from one netlist to the next on a
 path the changes did not touch; placements under other seeds were not
 tried.
+
+**Version 4, placed and routed** the same way (the harness, the JPEG +
+MPEG-2 build, now with `gpu2d_layer.v` and `gpu2d_lay.v` and the
+default `LAYERS` = 1), 10 December 2026, about 20 and 23 minutes and at
+most 4.4 GB each:
+
+| | the layers as first written, S_T3's wait state and the bridge's register in | **with the layers' extra stage (`a96c7b3b`)** |
+|---|---|---|
+| routed estimate, `clk` | 15.18 ns of 10 | **15.00 ns of 10** |
+| routed estimate, `pix_clk` | 3.86 ns | **3.72 ns** |
+| latest path | inside `mpeg2_dec`, as before | inside `mpeg2_dec`: the motion vector's `dmag`, `delta`, `vsum` and wrap into a predictor |
+| the GPU's own latest, `clk` | **12.86 ns**, the layers' horizontal pass (`h1g`): the row buffers' words, the neighbours chosen, their difference, product and sum in one clock | **11.38 ns**, the layers' blend into the packer (`pk`); the engine's latest **11.11 ns** (SCALE's vertical pass into `s4_px`) |
+| the bridge | — | **no endpoint of `gpu2d_dec`'s own later than 10 ns**: the read-burst end (`r_end`, 11.29 ns at `ede6710f`) is summed from the new command register; the register itself is loaded from `mpeg2_dec`'s outputs at 10.29 ns at most |
+| endpoints later than 10 ns | 1 189 | **948**: 502 in `mpeg2_dec`'s `u_mc`, 125 in the engine, 77 in the layers |
+| LUT6 in the netlist (harness included) | — | 29 489 |
+| `RAMB36E1` + `RAMB18E1`, `DSP48E1` | 12 + 5, 49 | 12 + 5, 49 |
+| the bitstream | every bit decodes, **0 unexplained**, arcs **exactly the router's** | 1 943 914 bits decoded, **0 unexplained**, and the arcs they select **exactly the router's** |
+
+So **the two local fixes did what they were for**: SCALE's row setup
+(`S_T3`, the engine's latest at 10.82 ns before) no longer appears among
+the engine's late paths, whose latest is now the vertical pass at 11.11
+ns, and the bridge has no late path left. The layers' first form put a
+new 12.86 ns path in; split by a register, the layers' latest is 11.38
+ns. **The part still does not close at 100 MHz, because of
+`mpeg2_dec`** (not this package's), whose path is unchanged within the
+placer's variation (15.00 ns; 14.76 at `ede6710f`). *What the GPU's own
+paths would give on their own — about 11.4 ns, 88 MHz — is a reading of
+these endpoint lists, not a build without the decoder.*
 
 What the figures are: the flow's delay model, fitted to Vivado's timer,
 not a measurement on a part. How the estimate treats paths between the
@@ -1673,7 +1780,7 @@ test's seven images on the stalling memory — and that it fails there is
 all this says: *a fault this timing-dependent could pass a run with
 other timing.*
 
-**The layers, FX and JPEG's scale** (0.4), by the same file. The
+**The layers, FX and JPEG's scale** (version 4), by the same file. The
 display client compares every pixel of every frame with the reference's
 frame for the configuration read out of the display at that frame's
 vertical blanking (`Layers::pixel`, *The arithmetic* of *Display layers*
@@ -1732,13 +1839,15 @@ Not proved:
 * the layers over a whole 720 x 1280 frame (24-line frames stand in),
   or on a panel; two layers at 1x at 166.7 MHz hold in those frames
   with 58 clocks a line to spare, which is arithmetic for 1 280 lines;
-* timing at 100 MHz: the JPEG + MPEG-2 build routes at 14.76 ns
+* timing at 100 MHz: the JPEG + MPEG-2 build routes at 15.00 ns
   (*Routed timing*), MPEG-2's decoder its latest path and the GPU's own
-  at 11.29.
+  at 11.38.
 
 ## Not done
 
-* **A row load overlapped with the run before it.** The loader now
+* **A row load overlapped with the run before it.** Tried for nearest
+  and taken out, slower (*A row's load beside the run before it: tried,
+  measured, taken out*); what follows was written before it. The loader now
   overlaps its own reads with its conversion, and keeps 4:2:0's chroma
   row (*How YUV_BLIT runs*), but a row's load and the run that writes
   the row before it still take turns. Overlapping them wants a third row
@@ -1766,8 +1875,8 @@ Not proved:
 * **The display reading the ring of lines past `SCAN_WHI` mid-line**:
   a line must not cross it.
 * **Timing at 100 MHz** for the build with JPEG and MPEG-2: *Routed
-  timing* says where it is and what is late. 0.4 (the layers) was mapped,
-  not routed.
+  timing* says where it is and what is late (15.00 ns, `mpeg2_dec`; the
+  GPU's own latest 11.38 ns).
 * **For the layers**: a step of 2 or more (zoom below 0.5x); horizontal
   or vertical wrap of a layer's surface (a ring, as SCAN_WLO/WHI give the
   scanout); a FLIP that sets a layer's base (FLIP sets SCAN_BASE, which
