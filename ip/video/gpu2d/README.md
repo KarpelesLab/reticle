@@ -930,7 +930,7 @@ YUV_BLIT runs* and *Throughput, measured* have full size.
 
 ### Throughput, measured
 
-`full_size_frames_measured` (ignored; about half an hour, two at a time)
+`full_size_frames_measured` (ignored; about half an hour, two at a time, and an hour on a loaded machine)
 runs each command over a **whole 720 x 1280 frame** with the display
 running the panel's whole raster (800 x 1300 at 62.4 MHz beside a 100
 MHz `clk`, four lines buffered, showing another framebuffer), the memory
@@ -981,26 +981,61 @@ registered (which moves no clock). Measured on 10 December 2026:
 | 166.7 MHz | YUV_BLIT 1:1 with alpha 100 | — | 7 073 206 | **6 253 707** | **16.0** | 0 of 4798, least slack 3 035 |
 | 166.7 MHz | BLEND, 720 x 1280 (a crossfade frame) | — | 4 939 873 | **4 945 102** | **20.2** | 0 of 3797, least slack 3 064 |
 
+**Measured again after the stages of *Routed timing***, the same test
+on the same day: *version 4* is the GPU as it was before them
+(`29eb0682`: the layers, FX and `S_T3A` in, which the table above
+predates), *now* with them (`b07f8918`). Every byte of each command
+compared with the reference in both runs; the engine's doublewords are
+the same in both, command for command:
+
+| memory | command | version 4 | now | the stages' cost | a second, now | display while it ran: late of lines due, least slack (clocks) |
+|---|---|---|---|---|---|---|
+| 100 MHz | FILL, 720 x 1280 | 3 456 185 | **3 456 185** | +0 | **28.9** | 0 of 2 636, least slack 2 744 |
+| 100 MHz | COPY, 720 x 1280, another surface | 7 302 572 | **7 315 373** | +12 801 | **13.7** | 0 of 5 626, least slack 2 732 |
+| 100 MHz | YUV_BLIT 4:2:0, 720 x 1280 at 1:1 | 8 879 677 | **8 888 758** | +9 081 | **11.3** | 0 of 6 833, least slack 2 722 |
+| 100 MHz | YUV_BLIT 4:2:0, 360 x 640 to 720 x 1280, bilinear | 4 951 465 | **4 969 490** | +18 025 | **20.1** | 0 of 3 816, least slack 2 741 |
+| 100 MHz | YUV_BLIT 1:1 with alpha 100 | 12 527 101 | **12 544 837** | +17 736 | **8.0** | 0 of 9 625, least slack 2 723 |
+| 100 MHz | BLEND, 720 x 1280 (a crossfade frame) | 11 018 192 | **11 036 187** | +17 995 | **9.1** | 0 of 8 488, least slack 2 755 |
+| 166.7 MHz | FILL, 720 x 1280 | 1 358 606 | **1 358 606** | +0 | **73.6** | 0 of 1 040, least slack 3 050 |
+| 166.7 MHz | COPY, 720 x 1280, another surface | 3 521 770 | **3 529 370** | +7 600 | **28.3** | 0 of 2 713, least slack 3 013 |
+| 166.7 MHz | YUV_BLIT 4:2:0, 720 x 1280 at 1:1 | 4 848 942 | **4 857 821** | +8 879 | **20.6** | 0 of 3 729, least slack 3 047 |
+| 166.7 MHz | YUV_BLIT 4:2:0, 360 x 640 to 720 x 1280, bilinear | 2 824 440 | **2 831 886** | +7 446 | **35.3** | 0 of 2 169, least slack 3 059 |
+| 166.7 MHz | YUV_BLIT 1:1 with alpha 100 | 6 254 905 | **6 263 457** | +8 552 | **16.0** | 0 of 4 805, least slack 3 035 |
+| 166.7 MHz | BLEND, 720 x 1280 (a crossfade frame) | 4 947 525 | **4 953 870** | +6 345 | **20.2** | 0 of 3 804, least slack 3 064 |
+
+So **the registers cost 0.1 % to 0.4 %** of a frame's clocks: at most
+18 025 clocks (bilinear YUV_BLIT at 100 MHz, 0.36 %), and none
+measurable for FILL, which does not use the pipeline (its one clock a
+command, `S_C3B`, did not show). That is more than the clocks the RTL
+adds — three a run and one a destination row for SCALE's sample,
+5 120 for 1 280 rows of YUV_BLIT. *Why, by reading and not measured
+apart:* a later run moves every later request against the display's
+and the other master's, and a request that misses a burst window waits
+for the next. Rounded to a frame a
+second, YUV_BLIT 1:1 is unchanged (11.3 and 20.6), bilinear YUV_BLIT
+20.1 and 35.3 (from 20.2 and 35.4), COPY at 166.7 MHz 28.3 (from 28.4).
+The figures below are the new ones.
+
 **What fits.** Every run had **no display line late** — the display's
 least slack while the engine ran flat out was 2 712 clocks or more at
-100 MHz and 3 015 or more at 166.7 MHz, more than two line periods,
+100 MHz and 3 013 or more at 166.7 MHz, more than two line periods,
 because the arbiter puts the display first; the engine takes what is
 left. Against a 30-a-second period of 3 333 333 clocks:
 
-* **720 x 1280 video at 1:1 does not fit at either memory clock**: 8.87 M
-  clocks a frame at 100 MHz (11.3 a second) and **4.84 M at 166.7 MHz
+* **720 x 1280 video at 1:1 does not fit at either memory clock**: 8.89 M
+  clocks a frame at 100 MHz (11.3 a second) and **4.86 M at 166.7 MHz
   (20.6 a second)**. It was 18.29 M and 10.78 M before this round: the
   loader's overlap and the kept chroma row halved it.
 * **Video at 360 x 640 scaled to the panel, bilinear, fits at 166.7 MHz**:
-  2.82 M clocks, 35.5 a second, with the display at 60. At 100 MHz it is
-  4.95 M, 20.2 a second.
-* **A full-screen crossfade (BLEND)** is 11.02 M clocks at 100 MHz (9.1
+  2.83 M clocks, 35.3 a second, with the display at 60. At 100 MHz it is
+  4.97 M, 20.1 a second.
+* **A full-screen crossfade (BLEND)** is 11.04 M clocks at 100 MHz (9.1
   frames a second) and **4.95 M at 166.7 MHz (20.2 a second)**: three
   doublewords of traffic a doubleword of picture. A blended YUV_BLIT at
-  1:1 is 12.53 M and 6.25 M.
-* FILL is 3.46 M and **1.36 M**; COPY 7.30 M and 3.52 M, unchanged by this
-  round (its reads already ran at the arbiter's rate; its run is a pixel
-  a clock).
+  1:1 is 12.54 M and 6.26 M.
+* FILL is 3.46 M and **1.36 M**; COPY 7.32 M and 3.53 M. The round of
+  the first table left COPY unchanged (its reads already ran at the
+  arbiter's rate; its run is a pixel a clock).
 
 **Why not 1:1 at 30.** *Arithmetic, from the figures above, not
 measured apart.* At 100 MHz the memory cannot carry it at all: the
