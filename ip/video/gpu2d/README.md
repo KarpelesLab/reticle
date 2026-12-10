@@ -1155,8 +1155,9 @@ What it costs, where it costs: in a build with two layouts, a
 two-input AND-OR on the thirteen row bits between the `frame_addr`s and
 the adder that makes the row's address, and one on the slot offset's
 seventeen bits before `m_sb`; a `frame_addr` more for each layout
-(constant multiplies and adders, no DSP). *Routed timing* has what that
-measured.
+(constant multiplies and adders). *Routed timing* has what that
+measured: no endpoint of the GPU's later than 10 ns, nor than 9.5 in the
+engine, in a build with JPEG at 24 x 40 and MPEG-2 at 23 x 18.
 
 **The offer.** The engine sees a decoder's picture only once every
 write the decoder made before offering it has been answered: if the
@@ -1832,6 +1833,35 @@ runs*), against a line period of 1 282. *Throughput, measured* and
 horizontal pass's one product a channel, in the engine, as the layers
 had) and 671 more flip-flops, 16 more `SRL16E` (the stages' delayed
 copies), the same block RAM and DSP blocks.
+
+**Package 0.3.2, each decoder at its own layout**, placed and routed
+the same way (the command above with `gpu2d_layer.v` and `gpu2d_lay.v`),
+the harness now building JPEG at 24 x 40 and MPEG-2 at 23 x 18, as
+`examples/rv64_soc` does, so the row loader has two `frame_addr`s and
+the choice between them; 10 December 2026, a release build of the flow,
+about 25 minutes, the default seed, once at 10 ns and once at 9.5:
+
+| | 10 ns asked | 9.5 ns asked |
+|---|---|---|
+| routed estimate, `clk` | **10.67 ns** | 10.67 ns |
+| routed estimate, `pix_clk` | 3.70 ns of 16.026 | 3.70 ns |
+| endpoints later than asked | 9, **all `mpeg2_dec`'s** (`status` 8, latest 10.67 ns; `st`) | 31: `mpeg2_dec`'s `status`, `st`, `mx`, `my`, `lv_level`, and 4 of its `u_mc.outrow` (9.74 ns at most) from the bridge's `r_lane` (the path round 1 found, *round 1* above) |
+| the GPU's own endpoints later than asked | **none** | none in the engine, the layers or the display; the four `outrow` paths start in `gpu2d_dec`'s `r_lane` |
+| LUT6, flip-flops (`FDCE` + `FDRE` + `FDPE`) | 28 811; 13 722 (12 523 + 1 170 + 29) | the same netlist |
+| `CARRY4`, `SRL16E`, `RAMB36E1` + `RAMB18E1`, `DSP48E1` | 2 308, 49, 12 + 5, 50 | the same |
+| the bitstream | 1 943 102 bits decoded, **0 unexplained**, the arcs **exactly the router's** | the same bits, **0 unexplained**, arcs **exactly the router's** |
+
+So the loader's choice of layout costs no late path: `ld_addr`, the
+GPU's latest at 9.58 ns in round 3, is not among the endpoints later
+than 9.5 ns here, and neither is anything that reads `m_dsel`, `m_sb` or
+the `frame_addr`s. *That says the choice's paths are under 9.5 ns in this
+placement; their own delay was not read out.* The estimate (10.67 ns
+against round 3's 10.15) is `mpeg2_dec`'s `status`, as in every build
+before, within the placer's variation (10.15 to 11.39 between seeds of
+one netlist). Against round 3: 71 fewer LUT6 (MPEG-2 at 23 tiles across
+instead of 40), 3 more flip-flops (`m_dsel`), one more `DSP48E1` (where
+was not read). Asking 9.5 ns gave the same build bit for bit, as it did
+in round 3.
 
 What the figures are: the flow's delay model, fitted to Vivado's timer,
 not a measurement on a part. How the estimate treats paths between the
