@@ -1725,13 +1725,15 @@ default seed (2) unless the column says otherwise:
 | the arcs those bits select | **exactly the router's** | **exactly the router's** | **exactly the router's** | **exactly the router's** | **exactly the router's** |
 
 Every GPU path that was later than 10 ns, latest first, and what was
-done (each change is one commit on this branch, and the tests of
-*What is checked* pass on each unchanged):
+done (each change is a commit on this branch; every test of *What is
+checked* passed, unchanged, at each round's last commit — `f650abbc`,
+`eff781b5`, `b07f8918` — and the first two commits were run against
+the layer and the scaling tests alone):
 
 | path | latest | the change |
 |---|---|---|
 | the layers' second blend and the packer's merge in one clock, into `pk` and `ob_data` | 10.94 ns | the blended pixel registered before the packer; then each blend in three stages, the difference, the product with the alpha and the sum (as two, the product and sum together, they were still 10.24 and 10.19) |
-| the engine's vertical multiply-add into `s4_px`: the pipeline's advance into the multipliers' clock enable, the two cascaded blocks, the route back | 10.82 ns | the vertical pass's whole sum (22 or 23 bits a channel) is the register, so the flow takes it into the second block's output register (`PREG`); the stage after it reads the block directly |
+| the engine's vertical multiply-add into `s4_px`: the pipeline's advance into the multipliers' clock enable, the two cascaded blocks, the route back | 10.82 ns | the vertical pass's whole sum (22 or 23 bits a channel) is the register, so the flow can take it into the second block's output register (`PREG`), and the stage after reads the block directly. *That it did is a reading of the counts:* the round-1 netlist has 19 fewer `FDRE` than the one before, where these 67 bits in the fabric would have made it 48 more |
 | SCALE's vertical sample into `ya`, `r_p` | 10.51 ns | `S_T3` registers `vy0 + mul_p` (`t_vq`), a new state `S_T3C` clamps it; bilinear's half pixel is taken off `vy0` once a command, so the sum has two operands |
 | the clip's limits into `ch` (`S_C3`) | 10.32 ns | the two minima registered (`S_C3`) and compared a clock later (`S_C3B`) |
 | the layers' first blend into `t_bot`, from the background register | 10.28 ns | as the second blend |
