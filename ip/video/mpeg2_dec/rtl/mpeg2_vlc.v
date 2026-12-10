@@ -58,7 +58,12 @@ module mpeg2_vlc (
     // (6 + 6 + 12), 0 for none. In the table so that no adder follows
     // the decode on the way back into the window.
     output reg  [5:0]  dct0_skip,
-    output reg  [5:0]  dct1_skip
+    output reg  [5:0]  dct1_skip,
+    // The same for a code of at most 8 bits, from w[15:8] alone: 0 for
+    // a longer code, or none. A table of eight inputs is two lookup
+    // tables deep where the whole one is several more.
+    output reg  [5:0]  dct0_fskip,
+    output reg  [5:0]  dct1_fskip
 );
     always @(*) begin
         casez (w)
@@ -277,672 +282,311 @@ module mpeg2_vlc (
     end
     always @(*) begin
         casez (w)
-            16'b10??????????????: begin dct0_len = 5'd2; dct0 = {2'b10, 12'd0}; end
-            16'b11??????????????: begin dct0_len = 5'd2; dct0 = {2'b00, 6'd0, 6'd1}; end
-            16'b011?????????????: begin dct0_len = 5'd3; dct0 = {2'b00, 6'd1, 6'd1}; end
-            16'b0100????????????: begin dct0_len = 5'd4; dct0 = {2'b00, 6'd0, 6'd2}; end
-            16'b0101????????????: begin dct0_len = 5'd4; dct0 = {2'b00, 6'd2, 6'd1}; end
-            16'b00101???????????: begin dct0_len = 5'd5; dct0 = {2'b00, 6'd0, 6'd3}; end
-            16'b00111???????????: begin dct0_len = 5'd5; dct0 = {2'b00, 6'd3, 6'd1}; end
-            16'b00110???????????: begin dct0_len = 5'd5; dct0 = {2'b00, 6'd4, 6'd1}; end
-            16'b000110??????????: begin dct0_len = 5'd6; dct0 = {2'b00, 6'd1, 6'd2}; end
-            16'b000111??????????: begin dct0_len = 5'd6; dct0 = {2'b00, 6'd5, 6'd1}; end
-            16'b000101??????????: begin dct0_len = 5'd6; dct0 = {2'b00, 6'd6, 6'd1}; end
-            16'b000100??????????: begin dct0_len = 5'd6; dct0 = {2'b00, 6'd7, 6'd1}; end
-            16'b0000110?????????: begin dct0_len = 5'd7; dct0 = {2'b00, 6'd0, 6'd4}; end
-            16'b0000100?????????: begin dct0_len = 5'd7; dct0 = {2'b00, 6'd2, 6'd2}; end
-            16'b0000111?????????: begin dct0_len = 5'd7; dct0 = {2'b00, 6'd8, 6'd1}; end
-            16'b0000101?????????: begin dct0_len = 5'd7; dct0 = {2'b00, 6'd9, 6'd1}; end
-            16'b000001??????????: begin dct0_len = 5'd6; dct0 = {2'b01, 12'd0}; end
-            16'b00100110????????: begin dct0_len = 5'd8; dct0 = {2'b00, 6'd0, 6'd5}; end
-            16'b00100001????????: begin dct0_len = 5'd8; dct0 = {2'b00, 6'd0, 6'd6}; end
-            16'b00100101????????: begin dct0_len = 5'd8; dct0 = {2'b00, 6'd1, 6'd3}; end
-            16'b00100100????????: begin dct0_len = 5'd8; dct0 = {2'b00, 6'd3, 6'd2}; end
-            16'b00100111????????: begin dct0_len = 5'd8; dct0 = {2'b00, 6'd10, 6'd1}; end
-            16'b00100011????????: begin dct0_len = 5'd8; dct0 = {2'b00, 6'd11, 6'd1}; end
-            16'b00100010????????: begin dct0_len = 5'd8; dct0 = {2'b00, 6'd12, 6'd1}; end
-            16'b00100000????????: begin dct0_len = 5'd8; dct0 = {2'b00, 6'd13, 6'd1}; end
-            16'b0000001010??????: begin dct0_len = 5'd10; dct0 = {2'b00, 6'd0, 6'd7}; end
-            16'b0000001100??????: begin dct0_len = 5'd10; dct0 = {2'b00, 6'd1, 6'd4}; end
-            16'b0000001011??????: begin dct0_len = 5'd10; dct0 = {2'b00, 6'd2, 6'd3}; end
-            16'b0000001111??????: begin dct0_len = 5'd10; dct0 = {2'b00, 6'd4, 6'd2}; end
-            16'b0000001001??????: begin dct0_len = 5'd10; dct0 = {2'b00, 6'd5, 6'd2}; end
-            16'b0000001110??????: begin dct0_len = 5'd10; dct0 = {2'b00, 6'd14, 6'd1}; end
-            16'b0000001101??????: begin dct0_len = 5'd10; dct0 = {2'b00, 6'd15, 6'd1}; end
-            16'b0000001000??????: begin dct0_len = 5'd10; dct0 = {2'b00, 6'd16, 6'd1}; end
-            16'b000000011101????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd0, 6'd8}; end
-            16'b000000011000????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd0, 6'd9}; end
-            16'b000000010011????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd0, 6'd10}; end
-            16'b000000010000????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd0, 6'd11}; end
-            16'b000000011011????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd1, 6'd5}; end
-            16'b000000010100????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd2, 6'd4}; end
-            16'b000000011100????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd3, 6'd3}; end
-            16'b000000010010????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd4, 6'd3}; end
-            16'b000000011110????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd6, 6'd2}; end
-            16'b000000010101????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd7, 6'd2}; end
-            16'b000000010001????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd8, 6'd2}; end
-            16'b000000011111????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd17, 6'd1}; end
-            16'b000000011010????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd18, 6'd1}; end
-            16'b000000011001????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd19, 6'd1}; end
-            16'b000000010111????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd20, 6'd1}; end
-            16'b000000010110????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd21, 6'd1}; end
-            16'b0000000011010???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd0, 6'd12}; end
-            16'b0000000011001???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd0, 6'd13}; end
-            16'b0000000011000???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd0, 6'd14}; end
-            16'b0000000010111???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd0, 6'd15}; end
-            16'b0000000010110???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd1, 6'd6}; end
-            16'b0000000010101???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd1, 6'd7}; end
-            16'b0000000010100???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd2, 6'd5}; end
-            16'b0000000010011???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd3, 6'd4}; end
-            16'b0000000010010???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd5, 6'd3}; end
-            16'b0000000010001???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd9, 6'd2}; end
-            16'b0000000010000???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd10, 6'd2}; end
-            16'b0000000011111???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd22, 6'd1}; end
-            16'b0000000011110???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd23, 6'd1}; end
-            16'b0000000011101???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd24, 6'd1}; end
-            16'b0000000011100???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd25, 6'd1}; end
-            16'b0000000011011???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd26, 6'd1}; end
-            16'b00000000011111??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd16}; end
-            16'b00000000011110??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd17}; end
-            16'b00000000011101??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd18}; end
-            16'b00000000011100??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd19}; end
-            16'b00000000011011??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd20}; end
-            16'b00000000011010??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd21}; end
-            16'b00000000011001??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd22}; end
-            16'b00000000011000??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd23}; end
-            16'b00000000010111??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd24}; end
-            16'b00000000010110??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd25}; end
-            16'b00000000010101??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd26}; end
-            16'b00000000010100??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd27}; end
-            16'b00000000010011??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd28}; end
-            16'b00000000010010??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd29}; end
-            16'b00000000010001??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd30}; end
-            16'b00000000010000??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd31}; end
-            16'b000000000011000?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd0, 6'd32}; end
-            16'b000000000010111?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd0, 6'd33}; end
-            16'b000000000010110?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd0, 6'd34}; end
-            16'b000000000010101?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd0, 6'd35}; end
-            16'b000000000010100?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd0, 6'd36}; end
-            16'b000000000010011?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd0, 6'd37}; end
-            16'b000000000010010?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd0, 6'd38}; end
-            16'b000000000010001?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd0, 6'd39}; end
-            16'b000000000010000?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd0, 6'd40}; end
-            16'b000000000011111?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd1, 6'd8}; end
-            16'b000000000011110?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd1, 6'd9}; end
-            16'b000000000011101?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd1, 6'd10}; end
-            16'b000000000011100?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd1, 6'd11}; end
-            16'b000000000011011?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd1, 6'd12}; end
-            16'b000000000011010?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd1, 6'd13}; end
-            16'b000000000011001?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd1, 6'd14}; end
-            16'b0000000000010011: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd1, 6'd15}; end
-            16'b0000000000010010: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd1, 6'd16}; end
-            16'b0000000000010001: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd1, 6'd17}; end
-            16'b0000000000010000: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd1, 6'd18}; end
-            16'b0000000000010100: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd6, 6'd3}; end
-            16'b0000000000011010: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd11, 6'd2}; end
-            16'b0000000000011001: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd12, 6'd2}; end
-            16'b0000000000011000: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd13, 6'd2}; end
-            16'b0000000000010111: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd14, 6'd2}; end
-            16'b0000000000010110: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd15, 6'd2}; end
-            16'b0000000000010101: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd16, 6'd2}; end
-            16'b0000000000011111: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd27, 6'd1}; end
-            16'b0000000000011110: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd28, 6'd1}; end
-            16'b0000000000011101: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd29, 6'd1}; end
-            16'b0000000000011100: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd30, 6'd1}; end
-            16'b0000000000011011: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd31, 6'd1}; end
-            default: begin dct0_len = 5'd0; dct0 = 14'd0; end
+            16'b10??????????????: begin dct0_len = 5'd2; dct0 = {2'b10, 12'd0}; dct0_skip = 6'd2; end
+            16'b11??????????????: begin dct0_len = 5'd2; dct0 = {2'b00, 6'd0, 6'd1}; dct0_skip = 6'd3; end
+            16'b011?????????????: begin dct0_len = 5'd3; dct0 = {2'b00, 6'd1, 6'd1}; dct0_skip = 6'd4; end
+            16'b0100????????????: begin dct0_len = 5'd4; dct0 = {2'b00, 6'd0, 6'd2}; dct0_skip = 6'd5; end
+            16'b0101????????????: begin dct0_len = 5'd4; dct0 = {2'b00, 6'd2, 6'd1}; dct0_skip = 6'd5; end
+            16'b00101???????????: begin dct0_len = 5'd5; dct0 = {2'b00, 6'd0, 6'd3}; dct0_skip = 6'd6; end
+            16'b00111???????????: begin dct0_len = 5'd5; dct0 = {2'b00, 6'd3, 6'd1}; dct0_skip = 6'd6; end
+            16'b00110???????????: begin dct0_len = 5'd5; dct0 = {2'b00, 6'd4, 6'd1}; dct0_skip = 6'd6; end
+            16'b000110??????????: begin dct0_len = 5'd6; dct0 = {2'b00, 6'd1, 6'd2}; dct0_skip = 6'd7; end
+            16'b000111??????????: begin dct0_len = 5'd6; dct0 = {2'b00, 6'd5, 6'd1}; dct0_skip = 6'd7; end
+            16'b000101??????????: begin dct0_len = 5'd6; dct0 = {2'b00, 6'd6, 6'd1}; dct0_skip = 6'd7; end
+            16'b000100??????????: begin dct0_len = 5'd6; dct0 = {2'b00, 6'd7, 6'd1}; dct0_skip = 6'd7; end
+            16'b0000110?????????: begin dct0_len = 5'd7; dct0 = {2'b00, 6'd0, 6'd4}; dct0_skip = 6'd8; end
+            16'b0000100?????????: begin dct0_len = 5'd7; dct0 = {2'b00, 6'd2, 6'd2}; dct0_skip = 6'd8; end
+            16'b0000111?????????: begin dct0_len = 5'd7; dct0 = {2'b00, 6'd8, 6'd1}; dct0_skip = 6'd8; end
+            16'b0000101?????????: begin dct0_len = 5'd7; dct0 = {2'b00, 6'd9, 6'd1}; dct0_skip = 6'd8; end
+            16'b000001??????????: begin dct0_len = 5'd6; dct0 = {2'b01, 12'd0}; dct0_skip = 6'd24; end
+            16'b00100110????????: begin dct0_len = 5'd8; dct0 = {2'b00, 6'd0, 6'd5}; dct0_skip = 6'd9; end
+            16'b00100001????????: begin dct0_len = 5'd8; dct0 = {2'b00, 6'd0, 6'd6}; dct0_skip = 6'd9; end
+            16'b00100101????????: begin dct0_len = 5'd8; dct0 = {2'b00, 6'd1, 6'd3}; dct0_skip = 6'd9; end
+            16'b00100100????????: begin dct0_len = 5'd8; dct0 = {2'b00, 6'd3, 6'd2}; dct0_skip = 6'd9; end
+            16'b00100111????????: begin dct0_len = 5'd8; dct0 = {2'b00, 6'd10, 6'd1}; dct0_skip = 6'd9; end
+            16'b00100011????????: begin dct0_len = 5'd8; dct0 = {2'b00, 6'd11, 6'd1}; dct0_skip = 6'd9; end
+            16'b00100010????????: begin dct0_len = 5'd8; dct0 = {2'b00, 6'd12, 6'd1}; dct0_skip = 6'd9; end
+            16'b00100000????????: begin dct0_len = 5'd8; dct0 = {2'b00, 6'd13, 6'd1}; dct0_skip = 6'd9; end
+            16'b0000001010??????: begin dct0_len = 5'd10; dct0 = {2'b00, 6'd0, 6'd7}; dct0_skip = 6'd11; end
+            16'b0000001100??????: begin dct0_len = 5'd10; dct0 = {2'b00, 6'd1, 6'd4}; dct0_skip = 6'd11; end
+            16'b0000001011??????: begin dct0_len = 5'd10; dct0 = {2'b00, 6'd2, 6'd3}; dct0_skip = 6'd11; end
+            16'b0000001111??????: begin dct0_len = 5'd10; dct0 = {2'b00, 6'd4, 6'd2}; dct0_skip = 6'd11; end
+            16'b0000001001??????: begin dct0_len = 5'd10; dct0 = {2'b00, 6'd5, 6'd2}; dct0_skip = 6'd11; end
+            16'b0000001110??????: begin dct0_len = 5'd10; dct0 = {2'b00, 6'd14, 6'd1}; dct0_skip = 6'd11; end
+            16'b0000001101??????: begin dct0_len = 5'd10; dct0 = {2'b00, 6'd15, 6'd1}; dct0_skip = 6'd11; end
+            16'b0000001000??????: begin dct0_len = 5'd10; dct0 = {2'b00, 6'd16, 6'd1}; dct0_skip = 6'd11; end
+            16'b000000011101????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd0, 6'd8}; dct0_skip = 6'd13; end
+            16'b000000011000????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd0, 6'd9}; dct0_skip = 6'd13; end
+            16'b000000010011????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd0, 6'd10}; dct0_skip = 6'd13; end
+            16'b000000010000????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd0, 6'd11}; dct0_skip = 6'd13; end
+            16'b000000011011????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd1, 6'd5}; dct0_skip = 6'd13; end
+            16'b000000010100????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd2, 6'd4}; dct0_skip = 6'd13; end
+            16'b000000011100????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd3, 6'd3}; dct0_skip = 6'd13; end
+            16'b000000010010????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd4, 6'd3}; dct0_skip = 6'd13; end
+            16'b000000011110????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd6, 6'd2}; dct0_skip = 6'd13; end
+            16'b000000010101????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd7, 6'd2}; dct0_skip = 6'd13; end
+            16'b000000010001????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd8, 6'd2}; dct0_skip = 6'd13; end
+            16'b000000011111????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd17, 6'd1}; dct0_skip = 6'd13; end
+            16'b000000011010????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd18, 6'd1}; dct0_skip = 6'd13; end
+            16'b000000011001????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd19, 6'd1}; dct0_skip = 6'd13; end
+            16'b000000010111????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd20, 6'd1}; dct0_skip = 6'd13; end
+            16'b000000010110????: begin dct0_len = 5'd12; dct0 = {2'b00, 6'd21, 6'd1}; dct0_skip = 6'd13; end
+            16'b0000000011010???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd0, 6'd12}; dct0_skip = 6'd14; end
+            16'b0000000011001???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd0, 6'd13}; dct0_skip = 6'd14; end
+            16'b0000000011000???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd0, 6'd14}; dct0_skip = 6'd14; end
+            16'b0000000010111???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd0, 6'd15}; dct0_skip = 6'd14; end
+            16'b0000000010110???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd1, 6'd6}; dct0_skip = 6'd14; end
+            16'b0000000010101???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd1, 6'd7}; dct0_skip = 6'd14; end
+            16'b0000000010100???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd2, 6'd5}; dct0_skip = 6'd14; end
+            16'b0000000010011???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd3, 6'd4}; dct0_skip = 6'd14; end
+            16'b0000000010010???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd5, 6'd3}; dct0_skip = 6'd14; end
+            16'b0000000010001???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd9, 6'd2}; dct0_skip = 6'd14; end
+            16'b0000000010000???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd10, 6'd2}; dct0_skip = 6'd14; end
+            16'b0000000011111???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd22, 6'd1}; dct0_skip = 6'd14; end
+            16'b0000000011110???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd23, 6'd1}; dct0_skip = 6'd14; end
+            16'b0000000011101???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd24, 6'd1}; dct0_skip = 6'd14; end
+            16'b0000000011100???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd25, 6'd1}; dct0_skip = 6'd14; end
+            16'b0000000011011???: begin dct0_len = 5'd13; dct0 = {2'b00, 6'd26, 6'd1}; dct0_skip = 6'd14; end
+            16'b00000000011111??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd16}; dct0_skip = 6'd15; end
+            16'b00000000011110??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd17}; dct0_skip = 6'd15; end
+            16'b00000000011101??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd18}; dct0_skip = 6'd15; end
+            16'b00000000011100??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd19}; dct0_skip = 6'd15; end
+            16'b00000000011011??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd20}; dct0_skip = 6'd15; end
+            16'b00000000011010??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd21}; dct0_skip = 6'd15; end
+            16'b00000000011001??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd22}; dct0_skip = 6'd15; end
+            16'b00000000011000??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd23}; dct0_skip = 6'd15; end
+            16'b00000000010111??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd24}; dct0_skip = 6'd15; end
+            16'b00000000010110??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd25}; dct0_skip = 6'd15; end
+            16'b00000000010101??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd26}; dct0_skip = 6'd15; end
+            16'b00000000010100??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd27}; dct0_skip = 6'd15; end
+            16'b00000000010011??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd28}; dct0_skip = 6'd15; end
+            16'b00000000010010??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd29}; dct0_skip = 6'd15; end
+            16'b00000000010001??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd30}; dct0_skip = 6'd15; end
+            16'b00000000010000??: begin dct0_len = 5'd14; dct0 = {2'b00, 6'd0, 6'd31}; dct0_skip = 6'd15; end
+            16'b000000000011000?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd0, 6'd32}; dct0_skip = 6'd16; end
+            16'b000000000010111?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd0, 6'd33}; dct0_skip = 6'd16; end
+            16'b000000000010110?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd0, 6'd34}; dct0_skip = 6'd16; end
+            16'b000000000010101?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd0, 6'd35}; dct0_skip = 6'd16; end
+            16'b000000000010100?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd0, 6'd36}; dct0_skip = 6'd16; end
+            16'b000000000010011?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd0, 6'd37}; dct0_skip = 6'd16; end
+            16'b000000000010010?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd0, 6'd38}; dct0_skip = 6'd16; end
+            16'b000000000010001?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd0, 6'd39}; dct0_skip = 6'd16; end
+            16'b000000000010000?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd0, 6'd40}; dct0_skip = 6'd16; end
+            16'b000000000011111?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd1, 6'd8}; dct0_skip = 6'd16; end
+            16'b000000000011110?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd1, 6'd9}; dct0_skip = 6'd16; end
+            16'b000000000011101?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd1, 6'd10}; dct0_skip = 6'd16; end
+            16'b000000000011100?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd1, 6'd11}; dct0_skip = 6'd16; end
+            16'b000000000011011?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd1, 6'd12}; dct0_skip = 6'd16; end
+            16'b000000000011010?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd1, 6'd13}; dct0_skip = 6'd16; end
+            16'b000000000011001?: begin dct0_len = 5'd15; dct0 = {2'b00, 6'd1, 6'd14}; dct0_skip = 6'd16; end
+            16'b0000000000010011: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd1, 6'd15}; dct0_skip = 6'd17; end
+            16'b0000000000010010: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd1, 6'd16}; dct0_skip = 6'd17; end
+            16'b0000000000010001: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd1, 6'd17}; dct0_skip = 6'd17; end
+            16'b0000000000010000: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd1, 6'd18}; dct0_skip = 6'd17; end
+            16'b0000000000010100: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd6, 6'd3}; dct0_skip = 6'd17; end
+            16'b0000000000011010: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd11, 6'd2}; dct0_skip = 6'd17; end
+            16'b0000000000011001: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd12, 6'd2}; dct0_skip = 6'd17; end
+            16'b0000000000011000: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd13, 6'd2}; dct0_skip = 6'd17; end
+            16'b0000000000010111: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd14, 6'd2}; dct0_skip = 6'd17; end
+            16'b0000000000010110: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd15, 6'd2}; dct0_skip = 6'd17; end
+            16'b0000000000010101: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd16, 6'd2}; dct0_skip = 6'd17; end
+            16'b0000000000011111: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd27, 6'd1}; dct0_skip = 6'd17; end
+            16'b0000000000011110: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd28, 6'd1}; dct0_skip = 6'd17; end
+            16'b0000000000011101: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd29, 6'd1}; dct0_skip = 6'd17; end
+            16'b0000000000011100: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd30, 6'd1}; dct0_skip = 6'd17; end
+            16'b0000000000011011: begin dct0_len = 5'd16; dct0 = {2'b00, 6'd31, 6'd1}; dct0_skip = 6'd17; end
+            default: begin dct0_len = 5'd0; dct0 = 14'd0; dct0_skip = 6'd0; end
         endcase
     end
     always @(*) begin
         casez (w)
-            16'b0110????????????: begin dct1_len = 5'd4; dct1 = {2'b10, 12'd0}; end
-            16'b10??????????????: begin dct1_len = 5'd2; dct1 = {2'b00, 6'd0, 6'd1}; end
-            16'b010?????????????: begin dct1_len = 5'd3; dct1 = {2'b00, 6'd1, 6'd1}; end
-            16'b110?????????????: begin dct1_len = 5'd3; dct1 = {2'b00, 6'd0, 6'd2}; end
-            16'b00101???????????: begin dct1_len = 5'd5; dct1 = {2'b00, 6'd2, 6'd1}; end
-            16'b0111????????????: begin dct1_len = 5'd4; dct1 = {2'b00, 6'd0, 6'd3}; end
-            16'b00111???????????: begin dct1_len = 5'd5; dct1 = {2'b00, 6'd3, 6'd1}; end
-            16'b000110??????????: begin dct1_len = 5'd6; dct1 = {2'b00, 6'd4, 6'd1}; end
-            16'b00110???????????: begin dct1_len = 5'd5; dct1 = {2'b00, 6'd1, 6'd2}; end
-            16'b000111??????????: begin dct1_len = 5'd6; dct1 = {2'b00, 6'd5, 6'd1}; end
-            16'b0000110?????????: begin dct1_len = 5'd7; dct1 = {2'b00, 6'd6, 6'd1}; end
-            16'b0000100?????????: begin dct1_len = 5'd7; dct1 = {2'b00, 6'd7, 6'd1}; end
-            16'b11100???????????: begin dct1_len = 5'd5; dct1 = {2'b00, 6'd0, 6'd4}; end
-            16'b0000111?????????: begin dct1_len = 5'd7; dct1 = {2'b00, 6'd2, 6'd2}; end
-            16'b0000101?????????: begin dct1_len = 5'd7; dct1 = {2'b00, 6'd8, 6'd1}; end
-            16'b1111000?????????: begin dct1_len = 5'd7; dct1 = {2'b00, 6'd9, 6'd1}; end
-            16'b000001??????????: begin dct1_len = 5'd6; dct1 = {2'b01, 12'd0}; end
-            16'b11101???????????: begin dct1_len = 5'd5; dct1 = {2'b00, 6'd0, 6'd5}; end
-            16'b000101??????????: begin dct1_len = 5'd6; dct1 = {2'b00, 6'd0, 6'd6}; end
-            16'b1111001?????????: begin dct1_len = 5'd7; dct1 = {2'b00, 6'd1, 6'd3}; end
-            16'b00100110????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd3, 6'd2}; end
-            16'b1111010?????????: begin dct1_len = 5'd7; dct1 = {2'b00, 6'd10, 6'd1}; end
-            16'b00100001????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd11, 6'd1}; end
-            16'b00100101????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd12, 6'd1}; end
-            16'b00100100????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd13, 6'd1}; end
-            16'b000100??????????: begin dct1_len = 5'd6; dct1 = {2'b00, 6'd0, 6'd7}; end
-            16'b00100111????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd1, 6'd4}; end
-            16'b11111100????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd2, 6'd3}; end
-            16'b11111101????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd4, 6'd2}; end
-            16'b000000100???????: begin dct1_len = 5'd9; dct1 = {2'b00, 6'd5, 6'd2}; end
-            16'b000000101???????: begin dct1_len = 5'd9; dct1 = {2'b00, 6'd14, 6'd1}; end
-            16'b000000111???????: begin dct1_len = 5'd9; dct1 = {2'b00, 6'd15, 6'd1}; end
-            16'b0000001101??????: begin dct1_len = 5'd10; dct1 = {2'b00, 6'd16, 6'd1}; end
-            16'b1111011?????????: begin dct1_len = 5'd7; dct1 = {2'b00, 6'd0, 6'd8}; end
-            16'b1111100?????????: begin dct1_len = 5'd7; dct1 = {2'b00, 6'd0, 6'd9}; end
-            16'b00100011????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd0, 6'd10}; end
-            16'b00100010????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd0, 6'd11}; end
-            16'b00100000????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd1, 6'd5}; end
-            16'b0000001100??????: begin dct1_len = 5'd10; dct1 = {2'b00, 6'd2, 6'd4}; end
-            16'b000000011100????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd3, 6'd3}; end
-            16'b000000010010????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd4, 6'd3}; end
-            16'b000000011110????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd6, 6'd2}; end
-            16'b000000010101????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd7, 6'd2}; end
-            16'b000000010001????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd8, 6'd2}; end
-            16'b000000011111????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd17, 6'd1}; end
-            16'b000000011010????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd18, 6'd1}; end
-            16'b000000011001????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd19, 6'd1}; end
-            16'b000000010111????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd20, 6'd1}; end
-            16'b000000010110????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd21, 6'd1}; end
-            16'b11111010????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd0, 6'd12}; end
-            16'b11111011????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd0, 6'd13}; end
-            16'b11111110????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd0, 6'd14}; end
-            16'b11111111????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd0, 6'd15}; end
-            16'b0000000010110???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd1, 6'd6}; end
-            16'b0000000010101???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd1, 6'd7}; end
-            16'b0000000010100???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd2, 6'd5}; end
-            16'b0000000010011???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd3, 6'd4}; end
-            16'b0000000010010???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd5, 6'd3}; end
-            16'b0000000010001???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd9, 6'd2}; end
-            16'b0000000010000???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd10, 6'd2}; end
-            16'b0000000011111???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd22, 6'd1}; end
-            16'b0000000011110???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd23, 6'd1}; end
-            16'b0000000011101???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd24, 6'd1}; end
-            16'b0000000011100???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd25, 6'd1}; end
-            16'b0000000011011???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd26, 6'd1}; end
-            16'b00000000011111??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd16}; end
-            16'b00000000011110??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd17}; end
-            16'b00000000011101??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd18}; end
-            16'b00000000011100??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd19}; end
-            16'b00000000011011??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd20}; end
-            16'b00000000011010??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd21}; end
-            16'b00000000011001??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd22}; end
-            16'b00000000011000??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd23}; end
-            16'b00000000010111??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd24}; end
-            16'b00000000010110??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd25}; end
-            16'b00000000010101??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd26}; end
-            16'b00000000010100??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd27}; end
-            16'b00000000010011??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd28}; end
-            16'b00000000010010??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd29}; end
-            16'b00000000010001??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd30}; end
-            16'b00000000010000??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd31}; end
-            16'b000000000011000?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd0, 6'd32}; end
-            16'b000000000010111?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd0, 6'd33}; end
-            16'b000000000010110?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd0, 6'd34}; end
-            16'b000000000010101?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd0, 6'd35}; end
-            16'b000000000010100?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd0, 6'd36}; end
-            16'b000000000010011?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd0, 6'd37}; end
-            16'b000000000010010?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd0, 6'd38}; end
-            16'b000000000010001?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd0, 6'd39}; end
-            16'b000000000010000?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd0, 6'd40}; end
-            16'b000000000011111?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd1, 6'd8}; end
-            16'b000000000011110?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd1, 6'd9}; end
-            16'b000000000011101?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd1, 6'd10}; end
-            16'b000000000011100?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd1, 6'd11}; end
-            16'b000000000011011?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd1, 6'd12}; end
-            16'b000000000011010?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd1, 6'd13}; end
-            16'b000000000011001?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd1, 6'd14}; end
-            16'b0000000000010011: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd1, 6'd15}; end
-            16'b0000000000010010: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd1, 6'd16}; end
-            16'b0000000000010001: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd1, 6'd17}; end
-            16'b0000000000010000: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd1, 6'd18}; end
-            16'b0000000000010100: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd6, 6'd3}; end
-            16'b0000000000011010: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd11, 6'd2}; end
-            16'b0000000000011001: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd12, 6'd2}; end
-            16'b0000000000011000: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd13, 6'd2}; end
-            16'b0000000000010111: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd14, 6'd2}; end
-            16'b0000000000010110: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd15, 6'd2}; end
-            16'b0000000000010101: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd16, 6'd2}; end
-            16'b0000000000011111: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd27, 6'd1}; end
-            16'b0000000000011110: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd28, 6'd1}; end
-            16'b0000000000011101: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd29, 6'd1}; end
-            16'b0000000000011100: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd30, 6'd1}; end
-            16'b0000000000011011: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd31, 6'd1}; end
-            default: begin dct1_len = 5'd0; dct1 = 14'd0; end
-        endcase
-    end
-    // dct0_skip from the leading zeros of the window, then the bits
-    // after its first one: a shallower decode than the 16-bit casez
-    // above, written by a script and checked equal to it on all
-    // 65 536 windows.
-    reg [3:0] dct0_lz;
-    always @(*) begin
-        casez (w)
-            16'b1???????????????: dct0_lz = 4'd0;
-            16'b01??????????????: dct0_lz = 4'd1;
-            16'b001?????????????: dct0_lz = 4'd2;
-            16'b0001????????????: dct0_lz = 4'd3;
-            16'b00001???????????: dct0_lz = 4'd4;
-            16'b000001??????????: dct0_lz = 4'd5;
-            16'b0000001?????????: dct0_lz = 4'd6;
-            16'b00000001????????: dct0_lz = 4'd7;
-            16'b000000001???????: dct0_lz = 4'd8;
-            16'b0000000001??????: dct0_lz = 4'd9;
-            16'b00000000001?????: dct0_lz = 4'd10;
-            16'b000000000001????: dct0_lz = 4'd11;
-            default: dct0_lz = 4'd15;
-        endcase
-    end
-    reg [5:0] dct0_sk0;
-    always @(*) begin
-        casez (w[14:14])
-            1'b0: dct0_sk0 = 6'd2;
-            1'b1: dct0_sk0 = 6'd3;
-            default: dct0_sk0 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct0_sk1;
-    always @(*) begin
-        casez (w[13:12])
-            2'b1?: dct0_sk1 = 6'd4;
-            2'b00: dct0_sk1 = 6'd5;
-            2'b01: dct0_sk1 = 6'd5;
-            default: dct0_sk1 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct0_sk2;
-    always @(*) begin
-        casez (w[12:8])
-            5'b01???: dct0_sk2 = 6'd6;
-            5'b11???: dct0_sk2 = 6'd6;
-            5'b10???: dct0_sk2 = 6'd6;
-            5'b00110: dct0_sk2 = 6'd9;
-            5'b00001: dct0_sk2 = 6'd9;
-            5'b00101: dct0_sk2 = 6'd9;
-            5'b00100: dct0_sk2 = 6'd9;
-            5'b00111: dct0_sk2 = 6'd9;
-            5'b00011: dct0_sk2 = 6'd9;
-            5'b00010: dct0_sk2 = 6'd9;
-            5'b00000: dct0_sk2 = 6'd9;
-            default: dct0_sk2 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct0_sk3;
-    always @(*) begin
-        casez (w[11:10])
-            2'b10: dct0_sk3 = 6'd7;
-            2'b11: dct0_sk3 = 6'd7;
-            2'b01: dct0_sk3 = 6'd7;
-            2'b00: dct0_sk3 = 6'd7;
-            default: dct0_sk3 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct0_sk4;
-    always @(*) begin
-        casez (w[10:9])
-            2'b10: dct0_sk4 = 6'd8;
-            2'b00: dct0_sk4 = 6'd8;
-            2'b11: dct0_sk4 = 6'd8;
-            2'b01: dct0_sk4 = 6'd8;
-            default: dct0_sk4 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct0_sk6;
-    always @(*) begin
-        casez (w[8:6])
-            3'b010: dct0_sk6 = 6'd11;
-            3'b100: dct0_sk6 = 6'd11;
-            3'b011: dct0_sk6 = 6'd11;
-            3'b111: dct0_sk6 = 6'd11;
-            3'b001: dct0_sk6 = 6'd11;
-            3'b110: dct0_sk6 = 6'd11;
-            3'b101: dct0_sk6 = 6'd11;
-            3'b000: dct0_sk6 = 6'd11;
-            default: dct0_sk6 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct0_sk7;
-    always @(*) begin
-        casez (w[7:4])
-            4'b1101: dct0_sk7 = 6'd13;
-            4'b1000: dct0_sk7 = 6'd13;
-            4'b0011: dct0_sk7 = 6'd13;
-            4'b0000: dct0_sk7 = 6'd13;
-            4'b1011: dct0_sk7 = 6'd13;
-            4'b0100: dct0_sk7 = 6'd13;
-            4'b1100: dct0_sk7 = 6'd13;
-            4'b0010: dct0_sk7 = 6'd13;
-            4'b1110: dct0_sk7 = 6'd13;
-            4'b0101: dct0_sk7 = 6'd13;
-            4'b0001: dct0_sk7 = 6'd13;
-            4'b1111: dct0_sk7 = 6'd13;
-            4'b1010: dct0_sk7 = 6'd13;
-            4'b1001: dct0_sk7 = 6'd13;
-            4'b0111: dct0_sk7 = 6'd13;
-            4'b0110: dct0_sk7 = 6'd13;
-            default: dct0_sk7 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct0_sk8;
-    always @(*) begin
-        casez (w[6:3])
-            4'b1010: dct0_sk8 = 6'd14;
-            4'b1001: dct0_sk8 = 6'd14;
-            4'b1000: dct0_sk8 = 6'd14;
-            4'b0111: dct0_sk8 = 6'd14;
-            4'b0110: dct0_sk8 = 6'd14;
-            4'b0101: dct0_sk8 = 6'd14;
-            4'b0100: dct0_sk8 = 6'd14;
-            4'b0011: dct0_sk8 = 6'd14;
-            4'b0010: dct0_sk8 = 6'd14;
-            4'b0001: dct0_sk8 = 6'd14;
-            4'b0000: dct0_sk8 = 6'd14;
-            4'b1111: dct0_sk8 = 6'd14;
-            4'b1110: dct0_sk8 = 6'd14;
-            4'b1101: dct0_sk8 = 6'd14;
-            4'b1100: dct0_sk8 = 6'd14;
-            4'b1011: dct0_sk8 = 6'd14;
-            default: dct0_sk8 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct0_sk9;
-    always @(*) begin
-        casez (w[5:2])
-            4'b1111: dct0_sk9 = 6'd15;
-            4'b1110: dct0_sk9 = 6'd15;
-            4'b1101: dct0_sk9 = 6'd15;
-            4'b1100: dct0_sk9 = 6'd15;
-            4'b1011: dct0_sk9 = 6'd15;
-            4'b1010: dct0_sk9 = 6'd15;
-            4'b1001: dct0_sk9 = 6'd15;
-            4'b1000: dct0_sk9 = 6'd15;
-            4'b0111: dct0_sk9 = 6'd15;
-            4'b0110: dct0_sk9 = 6'd15;
-            4'b0101: dct0_sk9 = 6'd15;
-            4'b0100: dct0_sk9 = 6'd15;
-            4'b0011: dct0_sk9 = 6'd15;
-            4'b0010: dct0_sk9 = 6'd15;
-            4'b0001: dct0_sk9 = 6'd15;
-            4'b0000: dct0_sk9 = 6'd15;
-            default: dct0_sk9 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct0_sk10;
-    always @(*) begin
-        casez (w[4:1])
-            4'b1000: dct0_sk10 = 6'd16;
-            4'b0111: dct0_sk10 = 6'd16;
-            4'b0110: dct0_sk10 = 6'd16;
-            4'b0101: dct0_sk10 = 6'd16;
-            4'b0100: dct0_sk10 = 6'd16;
-            4'b0011: dct0_sk10 = 6'd16;
-            4'b0010: dct0_sk10 = 6'd16;
-            4'b0001: dct0_sk10 = 6'd16;
-            4'b0000: dct0_sk10 = 6'd16;
-            4'b1111: dct0_sk10 = 6'd16;
-            4'b1110: dct0_sk10 = 6'd16;
-            4'b1101: dct0_sk10 = 6'd16;
-            4'b1100: dct0_sk10 = 6'd16;
-            4'b1011: dct0_sk10 = 6'd16;
-            4'b1010: dct0_sk10 = 6'd16;
-            4'b1001: dct0_sk10 = 6'd16;
-            default: dct0_sk10 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct0_sk11;
-    always @(*) begin
-        casez (w[3:0])
-            4'b0011: dct0_sk11 = 6'd17;
-            4'b0010: dct0_sk11 = 6'd17;
-            4'b0001: dct0_sk11 = 6'd17;
-            4'b0000: dct0_sk11 = 6'd17;
-            4'b0100: dct0_sk11 = 6'd17;
-            4'b1010: dct0_sk11 = 6'd17;
-            4'b1001: dct0_sk11 = 6'd17;
-            4'b1000: dct0_sk11 = 6'd17;
-            4'b0111: dct0_sk11 = 6'd17;
-            4'b0110: dct0_sk11 = 6'd17;
-            4'b0101: dct0_sk11 = 6'd17;
-            4'b1111: dct0_sk11 = 6'd17;
-            4'b1110: dct0_sk11 = 6'd17;
-            4'b1101: dct0_sk11 = 6'd17;
-            4'b1100: dct0_sk11 = 6'd17;
-            4'b1011: dct0_sk11 = 6'd17;
-            default: dct0_sk11 = 6'd0;
+            16'b0110????????????: begin dct1_len = 5'd4; dct1 = {2'b10, 12'd0}; dct1_skip = 6'd4; end
+            16'b10??????????????: begin dct1_len = 5'd2; dct1 = {2'b00, 6'd0, 6'd1}; dct1_skip = 6'd3; end
+            16'b010?????????????: begin dct1_len = 5'd3; dct1 = {2'b00, 6'd1, 6'd1}; dct1_skip = 6'd4; end
+            16'b110?????????????: begin dct1_len = 5'd3; dct1 = {2'b00, 6'd0, 6'd2}; dct1_skip = 6'd4; end
+            16'b00101???????????: begin dct1_len = 5'd5; dct1 = {2'b00, 6'd2, 6'd1}; dct1_skip = 6'd6; end
+            16'b0111????????????: begin dct1_len = 5'd4; dct1 = {2'b00, 6'd0, 6'd3}; dct1_skip = 6'd5; end
+            16'b00111???????????: begin dct1_len = 5'd5; dct1 = {2'b00, 6'd3, 6'd1}; dct1_skip = 6'd6; end
+            16'b000110??????????: begin dct1_len = 5'd6; dct1 = {2'b00, 6'd4, 6'd1}; dct1_skip = 6'd7; end
+            16'b00110???????????: begin dct1_len = 5'd5; dct1 = {2'b00, 6'd1, 6'd2}; dct1_skip = 6'd6; end
+            16'b000111??????????: begin dct1_len = 5'd6; dct1 = {2'b00, 6'd5, 6'd1}; dct1_skip = 6'd7; end
+            16'b0000110?????????: begin dct1_len = 5'd7; dct1 = {2'b00, 6'd6, 6'd1}; dct1_skip = 6'd8; end
+            16'b0000100?????????: begin dct1_len = 5'd7; dct1 = {2'b00, 6'd7, 6'd1}; dct1_skip = 6'd8; end
+            16'b11100???????????: begin dct1_len = 5'd5; dct1 = {2'b00, 6'd0, 6'd4}; dct1_skip = 6'd6; end
+            16'b0000111?????????: begin dct1_len = 5'd7; dct1 = {2'b00, 6'd2, 6'd2}; dct1_skip = 6'd8; end
+            16'b0000101?????????: begin dct1_len = 5'd7; dct1 = {2'b00, 6'd8, 6'd1}; dct1_skip = 6'd8; end
+            16'b1111000?????????: begin dct1_len = 5'd7; dct1 = {2'b00, 6'd9, 6'd1}; dct1_skip = 6'd8; end
+            16'b000001??????????: begin dct1_len = 5'd6; dct1 = {2'b01, 12'd0}; dct1_skip = 6'd24; end
+            16'b11101???????????: begin dct1_len = 5'd5; dct1 = {2'b00, 6'd0, 6'd5}; dct1_skip = 6'd6; end
+            16'b000101??????????: begin dct1_len = 5'd6; dct1 = {2'b00, 6'd0, 6'd6}; dct1_skip = 6'd7; end
+            16'b1111001?????????: begin dct1_len = 5'd7; dct1 = {2'b00, 6'd1, 6'd3}; dct1_skip = 6'd8; end
+            16'b00100110????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd3, 6'd2}; dct1_skip = 6'd9; end
+            16'b1111010?????????: begin dct1_len = 5'd7; dct1 = {2'b00, 6'd10, 6'd1}; dct1_skip = 6'd8; end
+            16'b00100001????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd11, 6'd1}; dct1_skip = 6'd9; end
+            16'b00100101????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd12, 6'd1}; dct1_skip = 6'd9; end
+            16'b00100100????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd13, 6'd1}; dct1_skip = 6'd9; end
+            16'b000100??????????: begin dct1_len = 5'd6; dct1 = {2'b00, 6'd0, 6'd7}; dct1_skip = 6'd7; end
+            16'b00100111????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd1, 6'd4}; dct1_skip = 6'd9; end
+            16'b11111100????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd2, 6'd3}; dct1_skip = 6'd9; end
+            16'b11111101????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd4, 6'd2}; dct1_skip = 6'd9; end
+            16'b000000100???????: begin dct1_len = 5'd9; dct1 = {2'b00, 6'd5, 6'd2}; dct1_skip = 6'd10; end
+            16'b000000101???????: begin dct1_len = 5'd9; dct1 = {2'b00, 6'd14, 6'd1}; dct1_skip = 6'd10; end
+            16'b000000111???????: begin dct1_len = 5'd9; dct1 = {2'b00, 6'd15, 6'd1}; dct1_skip = 6'd10; end
+            16'b0000001101??????: begin dct1_len = 5'd10; dct1 = {2'b00, 6'd16, 6'd1}; dct1_skip = 6'd11; end
+            16'b1111011?????????: begin dct1_len = 5'd7; dct1 = {2'b00, 6'd0, 6'd8}; dct1_skip = 6'd8; end
+            16'b1111100?????????: begin dct1_len = 5'd7; dct1 = {2'b00, 6'd0, 6'd9}; dct1_skip = 6'd8; end
+            16'b00100011????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd0, 6'd10}; dct1_skip = 6'd9; end
+            16'b00100010????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd0, 6'd11}; dct1_skip = 6'd9; end
+            16'b00100000????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd1, 6'd5}; dct1_skip = 6'd9; end
+            16'b0000001100??????: begin dct1_len = 5'd10; dct1 = {2'b00, 6'd2, 6'd4}; dct1_skip = 6'd11; end
+            16'b000000011100????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd3, 6'd3}; dct1_skip = 6'd13; end
+            16'b000000010010????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd4, 6'd3}; dct1_skip = 6'd13; end
+            16'b000000011110????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd6, 6'd2}; dct1_skip = 6'd13; end
+            16'b000000010101????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd7, 6'd2}; dct1_skip = 6'd13; end
+            16'b000000010001????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd8, 6'd2}; dct1_skip = 6'd13; end
+            16'b000000011111????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd17, 6'd1}; dct1_skip = 6'd13; end
+            16'b000000011010????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd18, 6'd1}; dct1_skip = 6'd13; end
+            16'b000000011001????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd19, 6'd1}; dct1_skip = 6'd13; end
+            16'b000000010111????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd20, 6'd1}; dct1_skip = 6'd13; end
+            16'b000000010110????: begin dct1_len = 5'd12; dct1 = {2'b00, 6'd21, 6'd1}; dct1_skip = 6'd13; end
+            16'b11111010????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd0, 6'd12}; dct1_skip = 6'd9; end
+            16'b11111011????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd0, 6'd13}; dct1_skip = 6'd9; end
+            16'b11111110????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd0, 6'd14}; dct1_skip = 6'd9; end
+            16'b11111111????????: begin dct1_len = 5'd8; dct1 = {2'b00, 6'd0, 6'd15}; dct1_skip = 6'd9; end
+            16'b0000000010110???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd1, 6'd6}; dct1_skip = 6'd14; end
+            16'b0000000010101???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd1, 6'd7}; dct1_skip = 6'd14; end
+            16'b0000000010100???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd2, 6'd5}; dct1_skip = 6'd14; end
+            16'b0000000010011???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd3, 6'd4}; dct1_skip = 6'd14; end
+            16'b0000000010010???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd5, 6'd3}; dct1_skip = 6'd14; end
+            16'b0000000010001???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd9, 6'd2}; dct1_skip = 6'd14; end
+            16'b0000000010000???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd10, 6'd2}; dct1_skip = 6'd14; end
+            16'b0000000011111???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd22, 6'd1}; dct1_skip = 6'd14; end
+            16'b0000000011110???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd23, 6'd1}; dct1_skip = 6'd14; end
+            16'b0000000011101???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd24, 6'd1}; dct1_skip = 6'd14; end
+            16'b0000000011100???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd25, 6'd1}; dct1_skip = 6'd14; end
+            16'b0000000011011???: begin dct1_len = 5'd13; dct1 = {2'b00, 6'd26, 6'd1}; dct1_skip = 6'd14; end
+            16'b00000000011111??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd16}; dct1_skip = 6'd15; end
+            16'b00000000011110??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd17}; dct1_skip = 6'd15; end
+            16'b00000000011101??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd18}; dct1_skip = 6'd15; end
+            16'b00000000011100??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd19}; dct1_skip = 6'd15; end
+            16'b00000000011011??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd20}; dct1_skip = 6'd15; end
+            16'b00000000011010??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd21}; dct1_skip = 6'd15; end
+            16'b00000000011001??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd22}; dct1_skip = 6'd15; end
+            16'b00000000011000??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd23}; dct1_skip = 6'd15; end
+            16'b00000000010111??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd24}; dct1_skip = 6'd15; end
+            16'b00000000010110??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd25}; dct1_skip = 6'd15; end
+            16'b00000000010101??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd26}; dct1_skip = 6'd15; end
+            16'b00000000010100??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd27}; dct1_skip = 6'd15; end
+            16'b00000000010011??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd28}; dct1_skip = 6'd15; end
+            16'b00000000010010??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd29}; dct1_skip = 6'd15; end
+            16'b00000000010001??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd30}; dct1_skip = 6'd15; end
+            16'b00000000010000??: begin dct1_len = 5'd14; dct1 = {2'b00, 6'd0, 6'd31}; dct1_skip = 6'd15; end
+            16'b000000000011000?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd0, 6'd32}; dct1_skip = 6'd16; end
+            16'b000000000010111?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd0, 6'd33}; dct1_skip = 6'd16; end
+            16'b000000000010110?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd0, 6'd34}; dct1_skip = 6'd16; end
+            16'b000000000010101?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd0, 6'd35}; dct1_skip = 6'd16; end
+            16'b000000000010100?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd0, 6'd36}; dct1_skip = 6'd16; end
+            16'b000000000010011?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd0, 6'd37}; dct1_skip = 6'd16; end
+            16'b000000000010010?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd0, 6'd38}; dct1_skip = 6'd16; end
+            16'b000000000010001?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd0, 6'd39}; dct1_skip = 6'd16; end
+            16'b000000000010000?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd0, 6'd40}; dct1_skip = 6'd16; end
+            16'b000000000011111?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd1, 6'd8}; dct1_skip = 6'd16; end
+            16'b000000000011110?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd1, 6'd9}; dct1_skip = 6'd16; end
+            16'b000000000011101?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd1, 6'd10}; dct1_skip = 6'd16; end
+            16'b000000000011100?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd1, 6'd11}; dct1_skip = 6'd16; end
+            16'b000000000011011?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd1, 6'd12}; dct1_skip = 6'd16; end
+            16'b000000000011010?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd1, 6'd13}; dct1_skip = 6'd16; end
+            16'b000000000011001?: begin dct1_len = 5'd15; dct1 = {2'b00, 6'd1, 6'd14}; dct1_skip = 6'd16; end
+            16'b0000000000010011: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd1, 6'd15}; dct1_skip = 6'd17; end
+            16'b0000000000010010: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd1, 6'd16}; dct1_skip = 6'd17; end
+            16'b0000000000010001: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd1, 6'd17}; dct1_skip = 6'd17; end
+            16'b0000000000010000: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd1, 6'd18}; dct1_skip = 6'd17; end
+            16'b0000000000010100: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd6, 6'd3}; dct1_skip = 6'd17; end
+            16'b0000000000011010: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd11, 6'd2}; dct1_skip = 6'd17; end
+            16'b0000000000011001: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd12, 6'd2}; dct1_skip = 6'd17; end
+            16'b0000000000011000: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd13, 6'd2}; dct1_skip = 6'd17; end
+            16'b0000000000010111: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd14, 6'd2}; dct1_skip = 6'd17; end
+            16'b0000000000010110: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd15, 6'd2}; dct1_skip = 6'd17; end
+            16'b0000000000010101: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd16, 6'd2}; dct1_skip = 6'd17; end
+            16'b0000000000011111: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd27, 6'd1}; dct1_skip = 6'd17; end
+            16'b0000000000011110: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd28, 6'd1}; dct1_skip = 6'd17; end
+            16'b0000000000011101: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd29, 6'd1}; dct1_skip = 6'd17; end
+            16'b0000000000011100: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd30, 6'd1}; dct1_skip = 6'd17; end
+            16'b0000000000011011: begin dct1_len = 5'd16; dct1 = {2'b00, 6'd31, 6'd1}; dct1_skip = 6'd17; end
+            default: begin dct1_len = 5'd0; dct1 = 14'd0; dct1_skip = 6'd0; end
         endcase
     end
     always @(*) begin
-        case (dct0_lz)
-            4'd0: dct0_skip = dct0_sk0;
-            4'd1: dct0_skip = dct0_sk1;
-            4'd2: dct0_skip = dct0_sk2;
-            4'd3: dct0_skip = dct0_sk3;
-            4'd4: dct0_skip = dct0_sk4;
-            4'd5: dct0_skip = 6'd24;
-            4'd6: dct0_skip = dct0_sk6;
-            4'd7: dct0_skip = dct0_sk7;
-            4'd8: dct0_skip = dct0_sk8;
-            4'd9: dct0_skip = dct0_sk9;
-            4'd10: dct0_skip = dct0_sk10;
-            4'd11: dct0_skip = dct0_sk11;
-            default: dct0_skip = 6'd0;
-        endcase
-    end
-    // dct1_skip from the leading zeros of the window, then the bits
-    // after its first one: a shallower decode than the 16-bit casez
-    // above, written by a script and checked equal to it on all
-    // 65 536 windows.
-    reg [3:0] dct1_lz;
-    always @(*) begin
-        casez (w)
-            16'b1???????????????: dct1_lz = 4'd0;
-            16'b01??????????????: dct1_lz = 4'd1;
-            16'b001?????????????: dct1_lz = 4'd2;
-            16'b0001????????????: dct1_lz = 4'd3;
-            16'b00001???????????: dct1_lz = 4'd4;
-            16'b000001??????????: dct1_lz = 4'd5;
-            16'b0000001?????????: dct1_lz = 4'd6;
-            16'b00000001????????: dct1_lz = 4'd7;
-            16'b000000001???????: dct1_lz = 4'd8;
-            16'b0000000001??????: dct1_lz = 4'd9;
-            16'b00000000001?????: dct1_lz = 4'd10;
-            16'b000000000001????: dct1_lz = 4'd11;
-            default: dct1_lz = 4'd15;
-        endcase
-    end
-    reg [5:0] dct1_sk0;
-    always @(*) begin
-        casez (w[14:8])
-            7'b0??????: dct1_sk0 = 6'd3;
-            7'b10?????: dct1_sk0 = 6'd4;
-            7'b1100???: dct1_sk0 = 6'd6;
-            7'b111000?: dct1_sk0 = 6'd8;
-            7'b1101???: dct1_sk0 = 6'd6;
-            7'b111001?: dct1_sk0 = 6'd8;
-            7'b111010?: dct1_sk0 = 6'd8;
-            7'b1111100: dct1_sk0 = 6'd9;
-            7'b1111101: dct1_sk0 = 6'd9;
-            7'b111011?: dct1_sk0 = 6'd8;
-            7'b111100?: dct1_sk0 = 6'd8;
-            7'b1111010: dct1_sk0 = 6'd9;
-            7'b1111011: dct1_sk0 = 6'd9;
-            7'b1111110: dct1_sk0 = 6'd9;
-            7'b1111111: dct1_sk0 = 6'd9;
-            default: dct1_sk0 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct1_sk1;
-    always @(*) begin
-        casez (w[13:12])
-            2'b10: dct1_sk1 = 6'd4;
-            2'b0?: dct1_sk1 = 6'd4;
-            2'b11: dct1_sk1 = 6'd5;
-            default: dct1_sk1 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct1_sk2;
-    always @(*) begin
-        casez (w[12:8])
-            5'b01???: dct1_sk2 = 6'd6;
-            5'b11???: dct1_sk2 = 6'd6;
-            5'b10???: dct1_sk2 = 6'd6;
-            5'b00110: dct1_sk2 = 6'd9;
-            5'b00001: dct1_sk2 = 6'd9;
-            5'b00101: dct1_sk2 = 6'd9;
-            5'b00100: dct1_sk2 = 6'd9;
-            5'b00111: dct1_sk2 = 6'd9;
-            5'b00011: dct1_sk2 = 6'd9;
-            5'b00010: dct1_sk2 = 6'd9;
-            5'b00000: dct1_sk2 = 6'd9;
-            default: dct1_sk2 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct1_sk3;
-    always @(*) begin
-        casez (w[11:10])
-            2'b10: dct1_sk3 = 6'd7;
-            2'b11: dct1_sk3 = 6'd7;
-            2'b01: dct1_sk3 = 6'd7;
-            2'b00: dct1_sk3 = 6'd7;
-            default: dct1_sk3 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct1_sk4;
-    always @(*) begin
-        casez (w[10:9])
-            2'b10: dct1_sk4 = 6'd8;
-            2'b00: dct1_sk4 = 6'd8;
-            2'b11: dct1_sk4 = 6'd8;
-            2'b01: dct1_sk4 = 6'd8;
-            default: dct1_sk4 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct1_sk6;
-    always @(*) begin
-        casez (w[8:6])
-            3'b00?: dct1_sk6 = 6'd10;
-            3'b01?: dct1_sk6 = 6'd10;
-            3'b11?: dct1_sk6 = 6'd10;
-            3'b101: dct1_sk6 = 6'd11;
-            3'b100: dct1_sk6 = 6'd11;
-            default: dct1_sk6 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct1_sk7;
-    always @(*) begin
-        casez (w[7:4])
-            4'b1100: dct1_sk7 = 6'd13;
-            4'b0010: dct1_sk7 = 6'd13;
-            4'b1110: dct1_sk7 = 6'd13;
-            4'b0101: dct1_sk7 = 6'd13;
-            4'b0001: dct1_sk7 = 6'd13;
-            4'b1111: dct1_sk7 = 6'd13;
-            4'b1010: dct1_sk7 = 6'd13;
-            4'b1001: dct1_sk7 = 6'd13;
-            4'b0111: dct1_sk7 = 6'd13;
-            4'b0110: dct1_sk7 = 6'd13;
-            default: dct1_sk7 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct1_sk8;
-    always @(*) begin
-        casez (w[6:3])
-            4'b0110: dct1_sk8 = 6'd14;
-            4'b0101: dct1_sk8 = 6'd14;
-            4'b0100: dct1_sk8 = 6'd14;
-            4'b0011: dct1_sk8 = 6'd14;
-            4'b0010: dct1_sk8 = 6'd14;
-            4'b0001: dct1_sk8 = 6'd14;
-            4'b0000: dct1_sk8 = 6'd14;
-            4'b1111: dct1_sk8 = 6'd14;
-            4'b1110: dct1_sk8 = 6'd14;
-            4'b1101: dct1_sk8 = 6'd14;
-            4'b1100: dct1_sk8 = 6'd14;
-            4'b1011: dct1_sk8 = 6'd14;
-            default: dct1_sk8 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct1_sk9;
-    always @(*) begin
-        casez (w[5:2])
-            4'b1111: dct1_sk9 = 6'd15;
-            4'b1110: dct1_sk9 = 6'd15;
-            4'b1101: dct1_sk9 = 6'd15;
-            4'b1100: dct1_sk9 = 6'd15;
-            4'b1011: dct1_sk9 = 6'd15;
-            4'b1010: dct1_sk9 = 6'd15;
-            4'b1001: dct1_sk9 = 6'd15;
-            4'b1000: dct1_sk9 = 6'd15;
-            4'b0111: dct1_sk9 = 6'd15;
-            4'b0110: dct1_sk9 = 6'd15;
-            4'b0101: dct1_sk9 = 6'd15;
-            4'b0100: dct1_sk9 = 6'd15;
-            4'b0011: dct1_sk9 = 6'd15;
-            4'b0010: dct1_sk9 = 6'd15;
-            4'b0001: dct1_sk9 = 6'd15;
-            4'b0000: dct1_sk9 = 6'd15;
-            default: dct1_sk9 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct1_sk10;
-    always @(*) begin
-        casez (w[4:1])
-            4'b1000: dct1_sk10 = 6'd16;
-            4'b0111: dct1_sk10 = 6'd16;
-            4'b0110: dct1_sk10 = 6'd16;
-            4'b0101: dct1_sk10 = 6'd16;
-            4'b0100: dct1_sk10 = 6'd16;
-            4'b0011: dct1_sk10 = 6'd16;
-            4'b0010: dct1_sk10 = 6'd16;
-            4'b0001: dct1_sk10 = 6'd16;
-            4'b0000: dct1_sk10 = 6'd16;
-            4'b1111: dct1_sk10 = 6'd16;
-            4'b1110: dct1_sk10 = 6'd16;
-            4'b1101: dct1_sk10 = 6'd16;
-            4'b1100: dct1_sk10 = 6'd16;
-            4'b1011: dct1_sk10 = 6'd16;
-            4'b1010: dct1_sk10 = 6'd16;
-            4'b1001: dct1_sk10 = 6'd16;
-            default: dct1_sk10 = 6'd0;
-        endcase
-    end
-    reg [5:0] dct1_sk11;
-    always @(*) begin
-        casez (w[3:0])
-            4'b0011: dct1_sk11 = 6'd17;
-            4'b0010: dct1_sk11 = 6'd17;
-            4'b0001: dct1_sk11 = 6'd17;
-            4'b0000: dct1_sk11 = 6'd17;
-            4'b0100: dct1_sk11 = 6'd17;
-            4'b1010: dct1_sk11 = 6'd17;
-            4'b1001: dct1_sk11 = 6'd17;
-            4'b1000: dct1_sk11 = 6'd17;
-            4'b0111: dct1_sk11 = 6'd17;
-            4'b0110: dct1_sk11 = 6'd17;
-            4'b0101: dct1_sk11 = 6'd17;
-            4'b1111: dct1_sk11 = 6'd17;
-            4'b1110: dct1_sk11 = 6'd17;
-            4'b1101: dct1_sk11 = 6'd17;
-            4'b1100: dct1_sk11 = 6'd17;
-            4'b1011: dct1_sk11 = 6'd17;
-            default: dct1_sk11 = 6'd0;
+        casez (w[15:8])
+            8'b10??????: dct0_fskip = 6'd2;
+            8'b11??????: dct0_fskip = 6'd3;
+            8'b011?????: dct0_fskip = 6'd4;
+            8'b0100????: dct0_fskip = 6'd5;
+            8'b0101????: dct0_fskip = 6'd5;
+            8'b00101???: dct0_fskip = 6'd6;
+            8'b00111???: dct0_fskip = 6'd6;
+            8'b00110???: dct0_fskip = 6'd6;
+            8'b000110??: dct0_fskip = 6'd7;
+            8'b000111??: dct0_fskip = 6'd7;
+            8'b000101??: dct0_fskip = 6'd7;
+            8'b000100??: dct0_fskip = 6'd7;
+            8'b0000110?: dct0_fskip = 6'd8;
+            8'b0000100?: dct0_fskip = 6'd8;
+            8'b0000111?: dct0_fskip = 6'd8;
+            8'b0000101?: dct0_fskip = 6'd8;
+            8'b000001??: dct0_fskip = 6'd24;
+            8'b00100110: dct0_fskip = 6'd9;
+            8'b00100001: dct0_fskip = 6'd9;
+            8'b00100101: dct0_fskip = 6'd9;
+            8'b00100100: dct0_fskip = 6'd9;
+            8'b00100111: dct0_fskip = 6'd9;
+            8'b00100011: dct0_fskip = 6'd9;
+            8'b00100010: dct0_fskip = 6'd9;
+            8'b00100000: dct0_fskip = 6'd9;
+            default: dct0_fskip = 6'd0;
         endcase
     end
     always @(*) begin
-        case (dct1_lz)
-            4'd0: dct1_skip = dct1_sk0;
-            4'd1: dct1_skip = dct1_sk1;
-            4'd2: dct1_skip = dct1_sk2;
-            4'd3: dct1_skip = dct1_sk3;
-            4'd4: dct1_skip = dct1_sk4;
-            4'd5: dct1_skip = 6'd24;
-            4'd6: dct1_skip = dct1_sk6;
-            4'd7: dct1_skip = dct1_sk7;
-            4'd8: dct1_skip = dct1_sk8;
-            4'd9: dct1_skip = dct1_sk9;
-            4'd10: dct1_skip = dct1_sk10;
-            4'd11: dct1_skip = dct1_sk11;
-            default: dct1_skip = 6'd0;
+        casez (w[15:8])
+            8'b0110????: dct1_fskip = 6'd4;
+            8'b10??????: dct1_fskip = 6'd3;
+            8'b010?????: dct1_fskip = 6'd4;
+            8'b110?????: dct1_fskip = 6'd4;
+            8'b00101???: dct1_fskip = 6'd6;
+            8'b0111????: dct1_fskip = 6'd5;
+            8'b00111???: dct1_fskip = 6'd6;
+            8'b000110??: dct1_fskip = 6'd7;
+            8'b00110???: dct1_fskip = 6'd6;
+            8'b000111??: dct1_fskip = 6'd7;
+            8'b0000110?: dct1_fskip = 6'd8;
+            8'b0000100?: dct1_fskip = 6'd8;
+            8'b11100???: dct1_fskip = 6'd6;
+            8'b0000111?: dct1_fskip = 6'd8;
+            8'b0000101?: dct1_fskip = 6'd8;
+            8'b1111000?: dct1_fskip = 6'd8;
+            8'b000001??: dct1_fskip = 6'd24;
+            8'b11101???: dct1_fskip = 6'd6;
+            8'b000101??: dct1_fskip = 6'd7;
+            8'b1111001?: dct1_fskip = 6'd8;
+            8'b00100110: dct1_fskip = 6'd9;
+            8'b1111010?: dct1_fskip = 6'd8;
+            8'b00100001: dct1_fskip = 6'd9;
+            8'b00100101: dct1_fskip = 6'd9;
+            8'b00100100: dct1_fskip = 6'd9;
+            8'b000100??: dct1_fskip = 6'd7;
+            8'b00100111: dct1_fskip = 6'd9;
+            8'b11111100: dct1_fskip = 6'd9;
+            8'b11111101: dct1_fskip = 6'd9;
+            8'b1111011?: dct1_fskip = 6'd8;
+            8'b1111100?: dct1_fskip = 6'd8;
+            8'b00100011: dct1_fskip = 6'd9;
+            8'b00100010: dct1_fskip = 6'd9;
+            8'b00100000: dct1_fskip = 6'd9;
+            8'b11111010: dct1_fskip = 6'd9;
+            8'b11111011: dct1_fskip = 6'd9;
+            8'b11111110: dct1_fskip = 6'd9;
+            8'b11111111: dct1_fskip = 6'd9;
+            default: dct1_fskip = 6'd0;
         endcase
     end
 endmodule

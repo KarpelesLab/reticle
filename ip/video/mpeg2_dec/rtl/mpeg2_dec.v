@@ -92,7 +92,7 @@ module mpeg2_dec #(
     wire        take = in_valid & w_ready;
     assign in_ready = w_ready;
 
-    bitwin u_win (
+    bitwin #(.SAT(0)) u_win (
         .clk(clk), .rst_n(rst_n), .clr(1'b0),
         .in_byte(in_byte), .in_valid(in_valid), .in_ready(w_ready),
         .peek(peek), .count(wcount), .skip(wskip)
@@ -120,7 +120,7 @@ module mpeg2_dec #(
     wire [3:0]  dcl, dcc;
     wire [4:0]  dct0_len, dct1_len;
     wire [13:0] dct0, dct1;
-    wire [5:0]  dct0_skip, dct1_skip;
+    wire [5:0]  dct0_skip, dct1_skip, dct0_fskip, dct1_fskip;
     mpeg2_vlc u_vlc (
         .w(vw),
         .mba_len(mba_len), .mba(mba),
@@ -133,7 +133,8 @@ module mpeg2_dec #(
         .dcc_len(dcc_len), .dcc(dcc),
         .dct0_len(dct0_len), .dct0(dct0),
         .dct1_len(dct1_len), .dct1(dct1),
-        .dct0_skip(dct0_skip), .dct1_skip(dct1_skip)
+        .dct0_skip(dct0_skip), .dct1_skip(dct1_skip),
+        .dct0_fskip(dct0_fskip), .dct1_fskip(dct1_fskip)
     );
 
     // Table 7-6, q_scale_type 1.
@@ -512,6 +513,7 @@ module mpeg2_dec #(
     wire [4:0]  t_len  = use1 ? dct1_len : dct0_len;
     wire [13:0] t_val  = use1 ? dct1 : dct0;
     wire [5:0]  t_skip = use1 ? dct1_skip : dct0_skip;
+    wire [5:0]  t_fskip = use1 ? dct1_fskip : dct0_fskip;   // 0: a code longer than 8 bits
     wire        t_eob  = t_val[13];
     wire        t_esc  = t_val[12];
     wire [5:0]  t_run  = t_val[11:6];
@@ -521,6 +523,19 @@ module mpeg2_dec #(
     // B.14's "1 s" for the first coefficient of a non-intra block.
     wire        first1 = first & ~m_i & peek[31];
     wire [6:0]  esc_run = {1'b0, peek[25:20]};
+    // Where the run lands, and whether past the 64th coefficient: each
+    // way formed beside the other and chosen after, the run compared with
+    // what is left (63 - n, from a register) rather than added first, so
+    // that no adder waits for the table. (As first written one adder took
+    // the chosen run: 9.3 to 9.9 ns from the window into `st` and `n`.)
+    wire [5:0]  n_left  = 6'd63 - n[5:0];          // n is 64 after the last coefficient
+    wire        run_far = n[6] | (t_run > n_left);
+    wire        esc_far = n[6] | (esc_run[5:0] > n_left);
+    wire [5:0]  k_run   = n[5:0] + t_run;
+    wire [5:0]  k_esc   = n[5:0] + esc_run[5:0];
+    wire [6:0]  n1      = n + 7'd1;
+    wire [6:0]  n_run   = n1 + {1'b0, t_run};
+    wire [6:0]  n_esc   = n1 + esc_run;
     wire [11:0] esc_lev = peek[19:8];
     wire [3:0]  dc_len  = (bk < 3'd4) ? dcl_len : dcc_len;
     wire [3:0]  dc_sz   = (bk < 3'd4) ? dcl : dcc;
@@ -541,44 +556,63 @@ module mpeg2_dec #(
     wire [7:0]  ny     = (mx == mbw - 8'd1) ? my + 8'd1 : my;
 
     // ------------------------------------------------------------------
-    // What each state consumes, in the same cycle it reads the window:
-    // a Mealy output, so that the next state reads the bits after.
+    // What each state consumes. S_AC, a coefficient a cycle, consumes in
+    // the cycle it reads the window, a Mealy output, so that the next
+    // state reads the bits after; it decides last, and its own bit of
+    // `st` selects it, so the decode of B.14 / B.15 goes straight into
+    // the window's shift. Every other state's consumption is registered
+    // (`skq`) and made the cycle after (`hold`), when the state machine
+    // waits: a cycle for each header element that consumes, and no path
+    // from the other tables and the state compare into the window. (As
+    // first written every state consumed as S_AC does; with the window
+    // aligned that path was 10.0 to 10.5 ns of 10.)
     // ------------------------------------------------------------------
+    reg  [5:0]  wslow;
+    reg  [5:0]  skq;
+    reg         hold;
     always @(*) begin
-        wskip = 6'd0;
-        // S_AC, a coefficient a cycle, decides last: its own bit of `st`
-        // selects it, so the decode of B.14 / B.15 has no state compare
-        // after it on the way back into the window.
+        if (hold) wskip = skq;
+        else if (st[6] && wcount[6:5] != 2'd0) wskip = first1 ? 6'd2 : t_fskip;
+        else wskip = 6'd0;
+    end
+    always @(*) begin
+        wslow = 6'd0;
         if (st[6]) begin
-            if (full32) wskip = first1 ? 6'd2 : t_skip;
+            // The end of the stream, fewer than 32 bits left: S_AC too
+            // goes through `skq`, clamped there to what the window holds,
+            // so that its own path never asks for more and the window
+            // need not check (SAT = 0).
+            if (ended && wcount < 7'd32) wslow = first1 ? 6'd2 : t_skip;
+            // A code longer than 8 bits (rare: the long codes are the rare
+            // ones) is consumed through `skq` too, a cycle later.
+            else if (wcount >= 7'd32 && !first1 && t_fskip == 6'd0) wslow = t_skip;
         end else case (st)
-            S_SYNC: if (!aligned) wskip = {3'd0, wcount[2:0]};
-                    else if (wcount >= 7'd32) wskip = sc_here ? 6'd32 : 6'd8;
-                    else if (ended) wskip = wcount[5:0];
-            S_SEQ0:  if (full32) wskip = 6'd32;
-            S_SEQ1:  if (full32) wskip = 6'd30;
-            S_MLOAD: if (full32) wskip = 6'd1;
-            S_MREAD: if (full32) wskip = 6'd8;
-            S_EXT:   if (full32 && peek[31:28] == 4'd3) wskip = 6'd4;
-            S_SL0:   if (full32) wskip = peek[26] ? 6'd14 : 6'd6;
-            S_SL1:   if (full32) wskip = peek[31] ? 6'd9 : 6'd1;
+            S_SYNC: if (!aligned) wslow = {3'd0, wcount[2:0]};
+                    else if (wcount >= 7'd32) wslow = sc_here ? 6'd32 : 6'd8;
+                    else if (ended) wslow = wcount[5:0];
+            S_SEQ0:  if (full32) wslow = 6'd32;
+            S_SEQ1:  if (full32) wslow = 6'd30;
+            S_MLOAD: if (full32) wslow = 6'd1;
+            S_MREAD: if (full32) wslow = 6'd8;
+            S_EXT:   if (full32 && peek[31:28] == 4'd3) wslow = 6'd4;
+            S_SL0:   if (full32) wslow = peek[26] ? 6'd14 : 6'd6;
+            S_SL1:   if (full32) wslow = peek[31] ? 6'd9 : 6'd1;
             S_MBA:   if (full32 && peek[31:9] != 23'd0)
-                         wskip = (peek[31:21] == 11'b00000001000) ? 6'd11 : {2'd0, mba_len};
-            S_MBT:   if (full32) wskip = {2'd0, mt_len};
-            S_MOT:   if (full32 && (m_f || m_b) && !fpfd) wskip = 6'd2;
-            S_DCTT:  if (full32 && !fpfd && (m_i || m_p)) wskip = 6'd1;
-            S_QS:    if (full32 && m_q) wskip = 6'd5;
-            S_MVC:   if (full32) wskip = {2'd0, mcode_len};
-            S_MVR:   if (full32 && has_res) wskip = {2'd0, rsize};
-            S_MARK:  if (full32 && m_i && cmv) wskip = 6'd1;
-            S_CBP:   if (full32 && m_p) wskip = {2'd0, cbp_len};
-            S_DC:    if (full32) wskip = {2'd0, dc_len};
-            S_DCD:   if (full32) wskip = {2'd0, dcsz};
+                         wslow = (peek[31:21] == 11'b00000001000) ? 6'd11 : {2'd0, mba_len};
+            S_MBT:   if (full32) wslow = {2'd0, mt_len};
+            S_MOT:   if (full32 && (m_f || m_b) && !fpfd) wslow = 6'd2;
+            S_DCTT:  if (full32 && !fpfd && (m_i || m_p)) wslow = 6'd1;
+            S_QS:    if (full32 && m_q) wslow = 6'd5;
+            S_MVC:   if (full32) wslow = {2'd0, mcode_len};
+            S_MVR:   if (full32 && has_res) wslow = {2'd0, rsize};
+            S_MARK:  if (full32 && m_i && cmv) wslow = 6'd1;
+            S_CBP:   if (full32 && m_p) wslow = {2'd0, cbp_len};
+            S_DC:    if (full32) wslow = {2'd0, dc_len};
+            S_DCD:   if (full32) wslow = {2'd0, dcsz};
             default: ;
         endcase
         // At the end of the stream a state may ask for more than the
-        // window holds: `bitwin` then empties it, which is consuming what
-        // is left.
+        // window holds: `skq` takes what is left, which is consuming it.
     end
 
     always @(posedge clk or negedge rst_n) begin
@@ -620,6 +654,7 @@ module mpeg2_dec #(
             pat <= 6'd0; bk <= 3'd0; n <= 7'd0; first <= 1'b0; dcsz <= 4'd0; drain <= 2'd0;
             lv_valid <= 1'b0; lv_first <= 1'b0; lv_k <= 6'd0; lv_level <= 12'd0; lv_ovr <= 1'b0;
             c_done <= 1'b0; blk_mm <= 1'b0;
+            skq <= 6'd0; hold <= 1'b0;
             d_v <= 1'b0; d_x <= 7'd0; d_y <= 7'd0; d_intra <= 1'b0; d_f <= 1'b0; d_b <= 1'b0;
             d_dct <= 1'b0; d_pat <= 6'd0;
             d_fx <= 14'd0; d_fy <= 14'd0; d_bx <= 14'd0; d_by <= 14'd0;
@@ -636,8 +671,17 @@ module mpeg2_dec #(
             end
             if (rel_valid) held[rel_frame] <= 1'b0;
             if (d_end) d_v <= 1'b0;
+            if (hold) begin
+                hold <= 1'b0;
+                skq <= 6'd0;
+            end else begin
+                hold <= (wslow != 6'd0);
+                // Never more than the window holds now: a byte that comes in
+                // meanwhile (a stream after one that ended short) is kept.
+                skq <= ({1'b0, wslow} > wcount) ? wcount[5:0] : wslow;
+            end
 
-            case (st)
+            if (!hold) case (st)
             // ---------------------------------------------------------- start codes
             S_SYNC: if (!aligned) begin
             end else if (wcount >= 7'd32) begin
@@ -1155,7 +1199,7 @@ module mpeg2_dec #(
                 end else if (t_eob) begin
                     drain <= 2'd3;
                     st <= S_BEND;
-                end else if ((t_esc ? (n + esc_run) : (n + {1'b0, t_run})) > 7'd63) begin
+                end else if (t_esc ? esc_far : run_far) begin
                     status[3] <= 1'b1;
                     pic_bad <= 1'b1;
                     drain <= 2'd3;
@@ -1163,10 +1207,10 @@ module mpeg2_dec #(
                 end else begin
                     lv_valid <= 1'b1;
                     lv_first <= first;
-                    lv_k <= t_esc ? (n[5:0] + esc_run[5:0]) : (n[5:0] + t_run);
+                    lv_k <= t_esc ? k_esc : k_run;
                     lv_level <= t_esc ? esc_lev :
                                 t_sign ? (12'd0 - {6'd0, t_lev}) : {6'd0, t_lev};
-                    n <= (t_esc ? (n + esc_run) : (n + {1'b0, t_run})) + 7'd1;
+                    n <= t_esc ? n_esc : n_run;
                     first <= 1'b0;
                 end
             end
