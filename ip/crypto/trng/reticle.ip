@@ -1,0 +1,48 @@
+# trng: a true random number generator for a RISC-V system. Ring
+# oscillators sampled in the system clock, NIST SP 800-90B's Repetition
+# Count and Adaptive Proportion tests on the raw samples with a start-up
+# test, SHA-256 (or XOR folding) as the conditioner, a register port on the
+# request/ready bus of riscv_clint, and a seed port in the shape of the
+# RISC-V Zkr `seed` CSR. README.md has what was checked, what was only
+# quoted, and how a part's entropy is to be measured. Simulation proves
+# nothing about entropy; STANDIN_NOT_ENTROPY = 1 has none at all.
+name trng
+version 0.1.0
+license MIT
+description "Ring-oscillator TRNG: SP 800-90B health tests, SHA-256 conditioning, a 64-bit request/ready register port and a Zkr-shaped seed port"
+
+top trng
+target xc7
+
+source rtl/trng_noise.v
+source rtl/trng_health.v
+source rtl/trng_cond.v
+source rtl/trng.v
+
+param NRO int 8 2..16
+param SAMPLE_DIV int 64 1..65535
+param COND int 1 0..1
+param MSG_BLOCKS int 1 1..4
+param FOLD int 4 1..255
+param RCT_C int 41 2..65535
+param APT_C int 793 2..1024
+param EN_RESET int 1 0..1
+param STANDIN_NOT_ENTROPY int 0 0..1
+param SIM_FAULT int 0 0..4
+
+port clk in
+port rst_n in
+port req in
+port we in
+port addr in 12
+port wdata in 64
+port be in 8
+port rdata out 64
+port ready out
+port irq out
+port seed out 32
+port seed_rd in
+port raw out
+port raw_valid out
+
+depends sha256 ^1.0.0
