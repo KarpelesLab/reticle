@@ -957,6 +957,56 @@ timer, not a measurement. *Before this change this paragraph
 said "13.74 ns ... Breaking it means resolving branches a stage later";
 that is what was done.*
 
+**Access faults, PMP and Sstc, in the fabric.** Measured 2026-12-10 on the
+same harness and command (`--device xc7a100t-fgg484 --speed-grade 2
+--timing-driven`), the default build (every feature off — access faults'
+bus-error inputs present but the platform never asserts them, `PMP_REGIONS =
+0`, `EXT_SSTC = 0`, caches off) against a build with the three on
+(`--param PMP_REGIONS=16 --param EXT_SSTC=1`):
+
+| Build | LUT6 | Flip-flops | RAMB36E1 | DSP48E1 | CARRY4 | MUXF7 / F8 | Routed estimate | Bits set (all decode) |
+|---|---|---|---|---|---|---|---|---|
+| features off (default) | 9811 | 4125 (4121 FDCE, 4 FDPE) | 2 | 16 | 522 | 388 / 51 | 14.06 ns | 698 836 |
+| **PMP_REGIONS=16, EXT_SSTC=1** | 20 004 | 5178 (4198 FDCE, 4 FDPE, 976 FDRE) | 2 | 16 | 1885 | 437 / 106 | 22.52 ns | 1 597 212 |
+
+Both pass the two sacred checks: every configuration bit decodes back
+through the database (698 836 and 1 597 212 bits, **0 unexplained, 0 tiles
+with no segbits** in each), and the interconnect arcs those bits select are
+exactly the ones the router chose and the block RAM ties added. **Neither
+was loaded into a part.**
+
+The **features-off** build is near-bit-identical to the pre-feature core
+(the "caches off" row above, 9851 LUT6 / 4114 flip-flops): +11 flip-flops —
+the half-word access-fault bits (`q_af`, 8), `x_iaf` and `m_af`, and the two
+harness bus-error inputs — and −40 LUT6 of synthesis tie-breaking, with
+block RAM, DSP, carry and the wide muxes unchanged. The access-fault logic
+reuses the fetch queue's fault path and the trap unit, so it adds almost no
+combinational area with the inputs idle; PMP (`pmp_ok` folds to the constant
+one) and Sstc (STIP folds to the software bit, `stimecmp` optimizes away)
+add nothing when off.
+
+**Features on** cost about 10 000 LUT6 and 1363 CARRY4 and 976 flip-flops.
+The flip-flops are the sixteen PMP entries' `pmpcfg` / `pmpaddr` (62 bits
+each, some folded) and Sstc's 64-bit `stimecmp`. The LUTs and carry are
+PMP's matchers: `pmp_ok` is checked combinationally at **three sites** — the
+fetch, the data access and the walker's PTE read — and each loops over
+sixteen regions doing a 54-bit address comparison (TOR is two compares,
+NAPOT a masked equality), so forty-eight wide magnitude comparators dominate
+the growth. A design that cared about area or timing here would register the
+PMP decision or share one matcher across the sites; this measurement harness
+takes the core's combinational logic as written. DSP and block RAM are
+unchanged — PMP and Sstc have no multiplier and infer no memory.
+
+The routed estimate is placement-sensitive and, as `rv32imac`'s README
+says, a fitted delay model rather than a measurement: the identical
+features-off netlist came out 12.09 ns on one placer run and 14.06 ns on
+another, so the gap over the pre-feature 11.44 ns is mostly that variance.
+The features-off latest path ends at the fetch pc register's enable
+(`u_cpu.f_pc...en`), in the queue/redirect region that was already the
+core's second path — the access-fault logic is off it — with the reset
+net's fanout the tail. The features-on 22.52 ns is the PMP matchers on the
+fetch and data paths; a real part would pipeline them.
+
 No ECP5 or iCE40 build was made.
 
 ## What is not done
