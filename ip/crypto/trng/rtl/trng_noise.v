@@ -32,9 +32,12 @@
 //   second-stage bits are XORed and registered: `sample` is a new raw
 //   bit every clock, three clocks after the rings were sampled. The
 //   timing analysis of `reticle fpga` cuts a combinational loop where it
-//   meets it (src/fpga/route.rs, `analyse`), so the ring-to-flop
-//   connection is not a timed path, which is right for an asynchronous
-//   input.
+//   meets it (src/fpga/route.rs, `analyse`) and times what is left: a
+//   path that starts somewhere in a ring, runs round it to the cut and
+//   ends at the first synchroniser flip-flop. It is no path at all (the
+//   input is asynchronous, which is what the two flops are for), and on
+//   the Basys 3 build it is the one late endpoint the flow reports.
+//   README.md, "Through the flow", has the reading this replaced.
 //
 // The simulation stand-in — NOT ENTROPY
 //   No simulator here can run a ring: a loop of zero-delay inverters

@@ -1,0 +1,26 @@
+# Digilent Basys 3 (Xilinx XC7A35T-1CPG236C): the pins of
+# `trng_measure.v`, the TRNG's measurement design.
+#
+# PROVENANCE: ball names from `examples/basys3/iso_display.rcf`, which has
+# where they come from and which of them were CHECKED on this board: W5 the
+# 100 MHz oscillator, A18/B18 the FPGA's transmit and receive into the
+# USB-UART bridge (CHECKED there), U16 and E19 LD0 and LD1.
+#
+# SAFETY: **N2 (JXADC4) drives the LED of an AQV210 PhotoMOS relay that
+# switches somebody's device's 3.3 V supply** (docs/card-bench.md). It is
+# here only so that this design can hold it LOW: `vcc_en` is the constant
+# zero and nothing in the design can change that. J3, L3 and M2, the same
+# device's contact, clock and reset, are deliberately absent: this design
+# neither drives nor reads them.
+set_io -io_standard LVCMOS33 clk W5
+
+set_io -io_standard LVCMOS33 vcc_en N2
+
+set_io -io_standard LVCMOS33 uart_rx_pin B18
+set_io -io_standard LVCMOS33 uart_tx_pin A18
+
+set_io -io_standard LVCMOS33 led[0] U16
+set_io -io_standard LVCMOS33 led[1] E19
+
+create_clock -name sys -period 10.0 clk
+clock_domain sys clk

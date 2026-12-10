@@ -14,7 +14,7 @@
 //   occurring too often is caught in the window it occurs in; that is
 //   done here, and it makes the test the same as counting both values,
 //   ones and zeros, and failing when either count reaches C = APT_C. It
-//   is what this block does: `n1` and the samples so far give both counts.
+//   is what this block does, with a counter for each.
 //
 // An alternation test, developer-defined (SP 800-90B §4.3 item 8, §4.5)
 //   §4.3 item 8 asks for tests of a source's known failure modes, and
@@ -34,9 +34,15 @@
 // counts the start-up test (§4.3 item 4: the continuous tests over at
 // least 1024 consecutive samples) in windows of it.
 //
+// Every test compares a registered count against a constant, so its path
+// is one comparison long: the first build on an XC7A35T, which subtracted
+// to get the zeros and compared counts with each other in the same clock,
+// timed at 11.06 ns against 10.
+//
 // Telemetry for the measurement of a part, all since `clear`: the longest
 // run (the RCT's B) and the most frequent value's count in any completed
-// window (max of the two APT counts). Both saturate at 16 bits.
+// window (max of the two APT counts). Both are a few clocks behind the
+// samples, and saturate at 16 bits.
 module trng_health #(
     parameter RCT_C = 41,
     parameter APT_C = 793,
@@ -64,13 +70,14 @@ module trng_health #(
     reg [15:0] alt;     // consecutive changes, saturating at RCT_C
     reg [15:0] n;       // samples in this APT window so far
     reg [15:0] n1;      // ones in this APT window so far
+    reg [15:0] n0;      // zeros in this APT window so far
+    // The window maximum's pipeline: a completed window's two counts,
+    // then the larger, then against apt_max.
+    reg [15:0] w1, w0, whi;
+    reg        p1, p2;
 
-    wire [15:0] b_next   = (have && sample == a) ? (b == RCT_C ? b : b + 16'd1) : 16'd1;
-    wire [15:0] alt_next = (have && sample != a) ? (alt == RCT_C ? alt : alt + 16'd1) : 16'd0;
-    wire [15:0] n_next   = n + 16'd1;
-    wire [15:0] n1_next  = n1 + {15'd0, sample};
-    wire [15:0] n0_next  = n_next - n1_next;
-    wire [15:0] hi_next  = n1_next > n0_next ? n1_next : n0_next;
+    wire same = have && sample == a;
+    wire diff = have && sample != a;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -80,6 +87,12 @@ module trng_health #(
             alt         <= 16'd0;
             n           <= 16'd0;
             n1          <= 16'd0;
+            n0          <= 16'd0;
+            w1          <= 16'd0;
+            w0          <= 16'd0;
+            whi         <= 16'd0;
+            p1          <= 1'b0;
+            p2          <= 1'b0;
             rct_fail    <= 1'b0;
             apt_fail    <= 1'b0;
             alt_fail    <= 1'b0;
@@ -93,6 +106,12 @@ module trng_health #(
             alt         <= 16'd0;
             n           <= 16'd0;
             n1          <= 16'd0;
+            n0          <= 16'd0;
+            w1          <= 16'd0;
+            w0          <= 16'd0;
+            whi         <= 16'd0;
+            p1          <= 1'b0;
+            p2          <= 1'b0;
             rct_fail    <= 1'b0;
             apt_fail    <= 1'b0;
             alt_fail    <= 1'b0;
@@ -104,29 +123,38 @@ module trng_health #(
             apt_fail    <= 1'b0;
             alt_fail    <= 1'b0;
             window_done <= 1'b0;
+            // The telemetry, behind the tests.
+            if (b > run_max)
+                run_max <= b;
+            p1  <= 1'b0;
+            p2  <= p1;
+            whi <= w1 > w0 ? w1 : w0;
+            if (p2 && whi > apt_max)
+                apt_max <= whi;
             if (valid) begin
                 have <= 1'b1;
                 a    <= sample;
-                b    <= b_next;
-                alt  <= alt_next;
-                // A run reaching the cutoff fails once, in the sample
-                // that makes it C long.
-                rct_fail <= b_next == RCT_C && b != RCT_C;
-                alt_fail <= alt_next == RCT_C && alt != RCT_C;
-                if (b_next > run_max)
-                    run_max <= b_next;
+                // A run reaching the cutoff fails once, with the sample
+                // that makes it C long: B was C - 1 and this one repeats.
+                // B saturates at C, so a longer run does not fail again.
+                b        <= same ? (b == RCT_C ? b : b + 16'd1) : 16'd1;
+                rct_fail <= same && b == RCT_C - 1;
+                alt      <= diff ? (alt == RCT_C ? alt : alt + 16'd1) : 16'd0;
+                alt_fail <= diff && alt == RCT_C - 1;
                 // Either count reaching C fails, once a window.
-                apt_fail <= (n1_next == APT_C && n1 != APT_C)
-                         || (n0_next == APT_C && (n - n1) != APT_C);
-                if (n_next == APT_W) begin
+                apt_fail <= sample ? n1 == APT_C - 1 : n0 == APT_C - 1;
+                if (n == APT_W - 1) begin
                     window_done <= 1'b1;
+                    w1 <= n1 + {15'd0, sample};
+                    w0 <= n0 + {15'd0, !sample};
+                    p1 <= 1'b1;
                     n  <= 16'd0;
                     n1 <= 16'd0;
-                    if (hi_next > apt_max)
-                        apt_max <= hi_next;
+                    n0 <= 16'd0;
                 end else begin
-                    n  <= n_next;
-                    n1 <= n1_next;
+                    n  <= n + 16'd1;
+                    n1 <= n1 + {15'd0, sample};
+                    n0 <= n0 + {15'd0, !sample};
                 end
             end
         end

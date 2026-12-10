@@ -333,7 +333,11 @@ fn first_failure_matches_the_model(t: &mut Trng) -> [bool; 3] {
     let (at, which) = t.first_failure(3000);
     let model = first_failures(&t.raws);
     let first = model.iter().flatten().min().copied();
-    assert_eq!(Some(at), first, "the block failed at sample {at}, the model at {model:?}");
+    assert_eq!(
+        Some(at),
+        first,
+        "the block failed at sample {at}, the model at {model:?}"
+    );
     let want = model.map(|m| m == Some(at));
     assert_eq!(which, want, "which tests failed at sample {at}");
     which
