@@ -477,6 +477,24 @@ the end; none merged (no two neighbours render alike). **32 703 501
 clocks**, 23 175 338 instructions, in 3 951 s (8 278 clocks a second),
 `VmHWM` 78 MB.
 
+**Second run, the same day: passed**, on `579b7319`: the ring the
+region's last page (`ring at 0x81fff000` on the probe line), and the
+album making each picture's buffer before its stream's and giving the
+stream's back after the decode. The same checks, the same result: both
+pictures within 3, both buffers equal to the reference's blits, all 21
+configurations in order and equal to the reference in every pixel (for
+8, 9, 8, 9, 7, 9, 7, 9, 9, 8, 9, 9, 8, 8, 8, 7, 11, 11, 10 and 9 frames,
+the last for 24). The pool's runs as printed: the console at the
+region's start, photo 0's picture at `0x818b2000` and stream at
+`0x818b4000`, then **photo 1's picture at `0x818b4000`, the run photo
+0's stream gave back**, and its stream at `0x818b8000`. A commit to its
+event 39 836 to 74 264 clocks (mean 53 883), the ioctl alone 37 936 to
+72 135; decodes 53 149 and 127 884 clocks; **32 808 180 clocks**, 23 199 663
+instructions, in 4 295 s (7 639 clocks a second, at a load average of
+about 30). `linux_shows_and_draws_through_the_gpu` was not run again
+after the ring moved: its program is unchanged, and this run drives the
+same ring, fences and engine-error path.
+
 **What a frame costs.** Linux's clock counts the simulation's clocks at
 10 MHz (`mtime` every clock), so a nanosecond here is a hundredth of a
 clock: a commit to its event took **46 200 to 75 431 clocks, 55 211 on

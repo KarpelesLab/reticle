@@ -1439,7 +1439,7 @@ one client's decode from another's, video across submissions, a hang
 (the watchdog: written, not run) — is in [its
 README](sw/linux/gpu2d/README.md#what-a-submission-may-do).
 
-**Run on 10 December 2026: passed**, `linux_shows_the_photo_album`
+**Run twice on 10 December 2026: passed both times**, `linux_shows_the_photo_album`
 (`tests/rv64_soc_linux_gpu.rs`): the two pictures the GPU took within 3
 of ffmpeg's averaged, both buffers equal to the reference's YUV_BLIT,
 and **all 21 configurations on the pixel stream in order, each equal to
