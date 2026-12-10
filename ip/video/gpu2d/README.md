@@ -3,7 +3,9 @@
 A basic 2D GPU for a 32- or 64-bit system: it fills, copies and scales
 rectangles of RGB565 surfaces in system memory, from a command ring it
 fetches itself, and shows a framebuffer on a panel with pan, wrap and a
-flip at vertical blanking, as a pixel stream with timing. Optionally it
+flip at vertical blanking, as a pixel stream with timing — or, in its
+layer mode, two layers, each a picture at any sub-pixel position and
+zoom, blended over each other with an alpha (*Display layers*). Optionally it
 owns the video decoders — JPEG, MPEG-2, H.264, each a parameter — and
 from the same ring feeds one a stream from RAM, waits for its picture,
 and converts and scales it into an RGB565 rectangle (*The decoders*).
@@ -29,7 +31,8 @@ whose DSI client lives in another repository) and for
 ```
 
 **Nothing here has been on a board, nor in the SoC, and no panel has
-shown a picture from it.** What is proved is what `tests/ip_gpu2d.rs`
+shown a picture from it.** The display layers, sub-pixel scaling and
+JPEG's scale (0.4) are, like the rest, simulation only. What is proved is what `tests/ip_gpu2d.rs`
 checks in simulation — against a model of the CPU, a model of memory and
 a decoder of the pixel stream, every byte of memory and every pixel
 compared with a reference renderer written from this file, and every
@@ -41,6 +44,8 @@ the FPGA flow reports. *What is checked* at the end says which is which.
 | `rtl/gpu2d.v` | the device and the package's `top`: register file, interrupt, the three blocks wired together |
 | `rtl/gpu2d_engine.v` | the command processor and the drawing datapath |
 | `rtl/gpu2d_scan.v` | the display: line buffers, their fetch, the timing generator, the two clocks |
+| `rtl/gpu2d_lay.v` | the display's layer mode: the source rows' fetch, the composer, the blend |
+| `rtl/gpu2d_layer.v` | one layer: its constants for a frame, its rows, its row buffers, its sampler |
 | `rtl/gpu2d_arb.v` | the memory arbiter, for any number of clients |
 | `rtl/gpu2d_ycc.v` | YUV_BLIT's colour conversion, a pixel a clock |
 | `rtl/gpu2d_dec.v` | one decoder with its bitstream DMA and the bridge of its ports onto the arbiter |
@@ -65,6 +70,7 @@ enables: `jpeg_dec` and `mpeg2_dec` (both with `dct8_common`), and
 | `LINES` | 4 | display lines buffered ahead: 2, 4 or 8 |
 | `LB_PIX` | 2048 | pixels in each of the engine's two row buffers, a power of two from 64 to 4096; the widest SCALE source is `LB_PIX - 3` |
 | `BORDER` | 0 | the RGB565 shown in the active area while the display is off |
+| `LAYERS` | 1 | 1 builds the display's layer mode (*Display layers*); 0 builds none of it, and its registers read zero |
 | `EN_JPEG`, `EN_MPEG2`, `EN_H264` | 0, 0, 0 | 1 builds the decoder (*The decoders*); 0 builds nothing of it |
 | `DEC_TW`, `DEC_TH` | 40, 23 | the decoders' frame layout: `frame_addr`'s luma tiles across and down, 32 samples each; 40 x 23 holds 1280 x 720, 23 x 40 720 x 1280. One layout for all three |
 | `JPEG_NSLOT`, `MPEG2_NSLOT`, `H264_NSLOT` | 3, 5, 6 | each decoder's frame slots (its README says how many it needs: JPEG 2 or more, MPEG-2 4 or more, H.264 the stream's references + 2) |
@@ -149,9 +155,9 @@ zero. Nothing has a read side effect.
 | offset | name | access | bits |
 |---|---|---|---|
 | `0x00` | `ID` | R | `0x4750_3244` ("GP2D") |
-| `0x04` | `VERSION` | R | `[15:0]` interface version, `0x0003` (0.3: blending; 0.2 was the decoders) |
+| `0x04` | `VERSION` | R | `[15:0]` interface version, `0x0004` (0.4: display layers, sub-pixel scaling, JPEG's scale; 0.3 was blending, 0.2 the decoders) |
 | `0x08` | `CTRL` | R/W | `[0]` RUN: the engine may fetch commands. Write `[1]` = 1: RESET the engine and the decoders (below); reads 1 until it is over |
-| `0x0C` | `STATUS` | R | `[0]` BUSY: a command is in hand or the ring is not empty; `[1]` HALTED on an error; `[2]` WAITING in FLIP or WAIT_VSYNC; `[3]` COMMIT pending (as `SCAN_CTRL[1]`); `[4]` the frame being shown is on; `[10:8]` the error code |
+| `0x0C` | `STATUS` | R | `[0]` BUSY: a command is in hand or the ring is not empty; `[1]` HALTED on an error; `[2]` WAITING in FLIP or WAIT_VSYNC; `[3]` COMMIT pending (as `SCAN_CTRL[1]`); `[4]` the frame being shown is on; `[5]` it is in layer mode; `[10:8]` the error code |
 | `0x10` | `PEND` | R / W1C lanes | `[0]` CMD: a FENCE was reached; `[1]` VSYNC: a frame event; `[2]` FLIP: a commit was taken; `[3]` ERROR: the engine halted; `[4]` UNDERRUN: a line was not fetched in time; `[5]` PIC: a DEC_WAIT ended, with a picture or the stream's end; `[6]` DECERR: a decoder refused a picture or stream. Sticky; cleared by writing ones. An event in the clock of the write stays pending |
 | `0x14` | `EN` | R/W lanes | `[6:0]`: the PEND bits that drive `irq` |
 | `0x18` | `CMD_BASE` | R/W lanes | `[AW-1:3]` the ring's first byte |
@@ -160,7 +166,7 @@ zero. Nothing has a read side effect.
 | `0x24` | `CMD_TAIL` | R/W lanes | `[15:3]` the offset one past the last doubleword the program wrote |
 | `0x28` | `FENCE` | R | `[31:0]` the value of the last FENCE reached |
 | `0x2C` | `ERR_AT` | R | `[15:3]` the offset of the command the engine halted on |
-| `0x30` | `SCAN_CTRL` | R/W | `[0]` ENABLE (pending); write `[1]` = 1: COMMIT the pending display configuration at the next vertical blanking; reads 1 until it is taken (writing 0 does nothing) |
+| `0x30` | `SCAN_CTRL` | R/W | `[0]` ENABLE (pending); write `[1]` = 1: COMMIT the pending display configuration at the next vertical blanking; reads 1 until it is taken (writing 0 does nothing); `[2]` LAYERS (pending): the layer mode (*Display layers*), 0 the framebuffer scanout |
 | `0x34` | `SCAN_BASE` | R/W lanes | `[AW-1:1]` pending: the byte address of the first pixel of line 0. Even: a pixel's worth of horizontal pan |
 | `0x38` | `SCAN_STRIDE` | R/W lanes | `[15:3]` pending: bytes from a line to the next, a multiple of 8 |
 | `0x3C` | `SCAN_WLO` | R/W lanes | `[AW-1:3]` pending: the ring of lines starts here |
@@ -182,6 +188,9 @@ zero. Nothing has a read side effect.
 | `0x7C` | `DEC_ERR` | R | the refusal the engine halted on (error 5): `[7:0]` the status, `[9:8]` the decoder |
 | `0x80` | `DEC_HELD0` | R | the slots the GPU holds: `[15:0]` JPEG's, `[31:16]` MPEG-2's |
 | `0x84` | `DEC_HELD1` | R | `[15:0]` H.264's |
+| `0x88` | `LAYER_BG` | R/W lanes | `[15:0]` pending: the layer mode's background, RGB565 |
+| `0xA0` to `0xBC` | `L0_CTRL` ... `L0_DY` | R/W lanes | layer 0, pending (*Display layers*) |
+| `0xC0` to `0xDC` | `L1_CTRL` ... `L1_DY` | R/W lanes | layer 1, pending |
 
 Every field is as wide as what it holds. Every register a program can
 write reads zero after reset: the display is off and the engine
@@ -233,15 +242,15 @@ y, **signed**, and `[47:32]` width and `[63:48]` height, unsigned.
 | `0x02` | SET_SRC | 2 | the same, for the source surface |
 | `0x03` | FILL | 2 | w0 `[31:16]` colour; w1 the rectangle |
 | `0x04` | COPY | 3 | w0 `[8]` KEY, `[31:16]` key colour; w1 the destination rectangle; w2 `[15:0]` source x, `[31:16]` source y (signed) |
-| `0x05` | SCALE | 3 | w0 `[8]` KEY (nearest only), `[9]` BILINEAR, `[31:16]` key colour; w1 the destination rectangle; w2 the source rectangle |
+| `0x05` | SCALE | 3 (5 with FX) | w0 `[8]` KEY (nearest only), `[9]` BILINEAR, `[31:16]` key colour, `[33]` FX; w1 the destination rectangle; w2 the source rectangle; with FX w3 `[31:0]` and `[63:32]` the first sample's origin x and y, w4 `[29:0]` and `[61:32]` the steps (*Sub-pixel scaling*) |
 | `0x06` | FLIP | 1 | w0 `[8]` WAIT, `[63:33]` the new display base (bit 32 is ignored) |
 | `0x07` | WAIT_VSYNC | 1 | |
 | `0x08` | FENCE | 1 | w0 `[63:32]` a value |
 | `0x09` | BLEND | 3 | w0 `[47:40]` alpha; w1 the destination rectangle; w2 `[15:0]` source x, `[31:16]` source y, `[47:32]` second source x, `[63:48]` second source y (all signed) (*Blending*) |
 | `0x0A` | SET_SRC2 | 2 | as SET_SRC, for BLEND's second source |
-| `0x10` | DEC_START | 2 | w0 `[9:8]` decoder, `[12]` LAST, `[63:32]` the bitstream; w1 `[31:0]` its length (*The decoders*) |
+| `0x10` | DEC_START | 2 | w0 `[9:8]` decoder, `[12]` LAST, `[14:13]` JPEG's scale, `[63:32]` the bitstream; w1 `[31:0]` its length (*The decoders*) |
 | `0x11` | DEC_WAIT | 1 | w0 `[9:8]` decoder |
-| `0x12` | YUV_BLIT | 3 | w0 `[9:8]` decoder, `[10]` BILINEAR, `[11]` SLOT given, `[15:12]` slot, `[17:16]` matrix; w1 the destination rectangle; w2 the source rectangle, in the picture |
+| `0x12` | YUV_BLIT | 3 (5 with FX) | w0 `[9:8]` decoder, `[10]` BILINEAR, `[11]` SLOT given, `[15:12]` slot, `[17:16]` matrix, `[33]` FX; w1 the destination rectangle; w2 the source rectangle, in the picture; with FX w3 and w4 as SCALE's |
 | `0x13` | DEC_RELEASE | 1 | w0 `[9:8]` decoder, `[11]` SLOT given, `[15:12]` slot |
 | others | — | 1 | the engine halts with error 1. `0x14` to `0x1F` stay reserved for the decoders |
 
@@ -391,6 +400,42 @@ Choices, with their reasons:
 * **The step is rounded down**: the last destination pixel's centre
   then maps inside the source, so no sample is past its edge.
 
+## Sub-pixel scaling
+
+**Added in 0.4, in simulation only.** With FX (w0 `[33]`) SCALE and
+YUV_BLIT take two more words and sample from **an origin and with steps
+the command gives**, in 16.16, instead of an origin of 0 and the steps
+the divider makes from the two rectangles: an off-screen zoom into any
+part of a picture, a thumbnail from any sub-pixel position, a picture
+moved by a fraction of a pixel.
+
+```text
+w3 [31:0]  u0, signed 16.16     w3 [63:32] v0, signed 16.16    the first sample's origin, from the source rectangle's corner
+w4 [29:0]  step_x, 14.16        w4 [61:32] step_y, 14.16       ([31:30] and [63:62] ignored)
+
+u(i) = u0 + step_x / 2 + i * step_x        v(j) = v0 + step_y / 2 + j * step_y
+```
+
+and the rest is *The arithmetic*, with one addition: **every sample is
+clamped to the source rectangle** — nearest to columns 0 to sw - 1 (and
+rows likewise), bilinear as before at the left and top and now with
+`x0 >= sw - 1` (not only `==`) giving `x0 = x1 = sw - 1`. So the
+source rectangle is the window FX samples within: nothing outside it is
+read, whatever the origin and steps, and its rows are what the row
+buffers load (so a program zooming into a small part of a picture gives
+a rectangle around that part, not the whole picture, or every row load
+reads the whole width). The checks are SCALE's (the rectangle inside the
+surface or picture, its width, error 2 and 3). Positions must stay
+within ±32 768 pixels (the 32-bit `u` and `v`); past that the result is
+undefined.
+
+**Without FX nothing changes**: `u0 = v0 = 0` and the divided steps, and
+without FX the clamp never acts (nearest's sample is always inside, and
+bilinear's `x0` never passes `sw - 1`). `scales_from_sub_pixel_origins_and_steps`
+draws each SCALE of a set twice, without FX and with FX given its
+integer form, and holds both to the same reference byte for byte (the
+existing SCALE tests run unchanged).
+
 ## Blending
 
 **Added in 0.3, in simulation only.** A program crossfades from one
@@ -460,6 +505,9 @@ reads of its destination on top of the drawing: *Throughput*.
 
 ## The display
 
+*The framebuffer scanout*: the display as it was before 0.4, and still
+with `SCAN_CTRL[2]` clear. The layer mode is *Display layers*, below.
+
 **Pan and wrap.** Line 0 of a frame starts at `SCAN_BASE`; line n + 1
 at line n's address plus `SCAN_STRIDE`, and if that reaches `SCAN_WHI`
 while `SCAN_WHI > SCAN_WLO`, it goes back by `SCAN_WHI - SCAN_WLO`. So
@@ -520,6 +568,222 @@ clocks at 2500 : 3367 and at 10 000 : 16 026, so their edges drift
 through every relative phase, and every pixel is right — for each
 *ordering* of edges met. A simulation has no metastability and no skew
 between a bus's bits.
+
+## Display layers
+
+**Added in 0.4, in simulation only.** For a photo album on the panel:
+pictures that scroll and zoom smoothly, a frame at a time, and crossfade
+into one another, with no pixel copied per frame. In **layer mode**
+(`SCAN_CTRL[2]`) the display does not scan a framebuffer: it composes
+each line from **two layers**, each a window onto an RGB565 surface at
+any sub-pixel position and zoom, layer 1 over layer 0 over a background
+colour, each with its own alpha. Moving or zooming a picture is then a
+few register writes and a COMMIT a frame; the surfaces are written once
+(by YUV_BLIT from a decoded JPEG, say).
+
+```text
+   layer 1: surface, origin, steps, alpha ─┐
+   layer 0: surface, origin, steps, alpha ─┼─► fetch: the source rows a line needs ─► row buffers (per layer, four rows)
+   background ─────────────────────────────┘                                              │
+                     composer, a pixel a clock: sample both, layer 0 over background, layer 1 over that
+                                                                                          ▼
+                                                   the display's line buffers (as before) ─► pixel stream
+```
+
+### The registers
+
+All pending, like the scanout's: written at any time, **taken all at
+once, with SCAN_CTRL, SCAN_BASE and the rest, at the frame event after a
+COMMIT** (`SCAN_CTRL[1]`, or a FLIP). A frame is always composed with
+one configuration; a pan or zoom shows from the next whole frame, and a
+program that writes the set and then COMMIT, a frame at a time (waiting
+for PEND.FLIP before the next), moves a picture without tearing.
+
+| offset | name | bits |
+|---|---|---|
+| `0x30` | `SCAN_CTRL` | `[2]` LAYERS (pending): 1 the layer mode, 0 the framebuffer scanout as before. Reads 0 in a build with `LAYERS` 0 |
+| `0x88` | `LAYER_BG` | `[15:0]` the background, RGB565: where no layer covers a pixel |
+| `0xA0` + `0x20` n | `Ln_CTRL` | `[0]` ENABLE, `[1]` BILINEAR (else nearest), `[15:8]` the layer's alpha |
+| `0xA4` + `0x20` n | `Ln_BASE` | `[AW-1:3]` the surface's first pixel: **doubleword aligned** |
+| `0xA8` + `0x20` n | `Ln_STRIDE` | `[15:3]` bytes from a row to the next, a multiple of 8 |
+| `0xAC` + `0x20` n | `Ln_SIZE` | `[14:0]` width, `[30:16]` height, in pixels (0 to 32 767) |
+| `0xB0` + `0x20` n | `Ln_X` | `[31:0]` the origin's x, **signed 16.16** pixels of the surface |
+| `0xB4` + `0x20` n | `Ln_Y` | `[31:0]` the origin's y, signed 16.16 |
+| `0xB8` + `0x20` n | `Ln_DX` | `[16:0]` the step across an output pixel, **1.16 unsigned**: below 2 |
+| `0xBC` + `0x20` n | `Ln_DY` | `[16:0]` the step down an output line, 1.16 |
+
+n is 0 or 1; every register is written a byte lane at a time and reads
+back what it holds. `STATUS[5]` says the frame being shown is in layer
+mode. `SCAN_CTRL[0]` still turns the display on and off (off: `BORDER`).
+
+**The fixed point.** Positions are 16.16: 16 bits of fraction, the same
+as SCALE's, so a pan moves by 1/65 536 of a pixel and the steps of a
+zoom are as fine. The origin is signed, ±32 768 pixels, so a picture can
+start off any edge. The step is 1.16, **from 0 to 1.99998: zoom from
+just over 0.5x up**, 8x being `0x2000` and any finer allowed. *Why below
+2*: a line's two rows and the next line's then lie within four
+consecutive rows, which is what lets four row buffers a layer, with the
+fetch one line ahead of the composer, never overwrite a row in use; a
+step of 2 or more would need more rows and more bandwidth than the
+memory has anyway (*What fits*). *Why the base is aligned*: a row is
+then whole doublewords; a pan by a pixel is the origin's business.
+
+### The arithmetic
+
+As defined here and held to exactly by the test's reference renderer
+(`Layers::pixel`). For output pixel i of line j, layer n samples its
+surface at
+
+```text
+u(i) = X + (DX >> 1) + i * DX        v(j) = Y + (DY >> 1) + j * DY      (16.16)
+```
+
+— the centre of the output pixel, the origin being where output pixel
+0's top left corner falls, as SCALE's `u(i)` is (*The arithmetic*). The
+layer **covers** the pixel where `0 <= u < width` and `0 <= v < height`
+(in 16.16), and where ENABLE is set; nowhere if the width or height is
+0.
+
+**Nearest** takes surface pixel `(u >> 16, v >> 16)`. **Bilinear** is
+SCALE's: `p = u - 32768`, `x0 = p >> 16`, `fx = (p >> 8) & 255`; if
+`p < 0`, x0 = x1 = 0; if `x0 >= width - 1`, x0 = x1 = width - 1; else
+x1 = x0 + 1; the same down; and each channel at its own width
+
+```text
+c = ( c00 (256 - fx)(256 - fy) + c10 fx (256 - fy) + c01 (256 - fx) fy + c11 fx fy + 32768 ) >> 16
+```
+
+So the edge pixels are repeated half a pixel beyond the centres of the
+outermost ones, and nothing outside the surface is ever read.
+
+**The blend**, each channel at its own width, as the blitter's
+(*Blending*): with `A = a + (a >> 7)` for a layer's alpha a,
+
+```text
+under = background
+if layer 0 covers the pixel:  under = (A0 * layer0 + (256 - A0) * under + 128) >> 8
+if layer 1 covers the pixel:  pixel = (A1 * layer1 + (256 - A1) * under + 128) >> 8   else pixel = under
+```
+
+Alpha 255 is the layer exactly and 0 what is under it exactly. So a
+crossfade is layer 1's alpha going 0 to 255 over layer 0; a fade from
+the background is layer 0's.
+
+**At 1:1, the old scanout exactly.** Layer 0 alone, alpha 255, steps
+`0x10000` and a whole-pixel origin samples `(X + i, Y + j)` — and
+bilinear the same, its fraction then 0 — so it shows what SCAN_BASE =
+base + Y stride + 2X showed. The test compares the two frames pixel for
+pixel.
+
+### How it runs
+
+`gpu2d_lay` and its two `gpu2d_layer`s, in `clk`, started over at each
+frame's restart; the timing generator, the line buffers and the pixel
+side are the scanout's, unchanged.
+
+* **Per frame**, each layer works out once the columns any line will
+  read: from `floor(u(0) - 1/2)` to `floor(u(H-1) - 1/2) + 1`, clamped
+  to the surface, in whole doublewords. Every row it fetches is those
+  doublewords — 181 at 1:1 on the panel, 91 at 2x, 361 at 0.5x.
+* **The fetch** takes lines in order. For line f it works out each
+  layer's rows (the top one, and for bilinear the bottom one unless
+  clamped), and reads each one its row buffers do not already hold, a
+  doubleword a request on the display's client port (first in the
+  arbiter, as before). Row r lives in slot r mod 4 — row buffer r mod 2,
+  half (r / 2) mod 2 — so a line's two rows are read in one clock, and
+  a row is fetched once however many lines use it: once a line at 1:1,
+  once every other line at 2x, twice a line at 0.5x bilinear. **It runs
+  at most one line ahead of the composer**, never more: with steps
+  below 2 that keeps every slot it writes off the rows the composer is
+  reading.
+* **The composer** makes line n once its rows are in and its line
+  buffer is free (the scanout's rule: `LINES` lines ahead of the
+  raster): both layers sampled side by side, a pixel a clock, four
+  stages of sampling and two of blending, four pixels a doubleword into
+  line buffer n mod `LINES`. A line takes `H_ACTIVE` + 9 clocks
+  whatever the memory does (two to start it, one a pixel, seven to
+  drain; *counted from the RTL, not measured*), 729 of the 1282 a line
+  period has at the panel's timing; so `clk` must make `H_ACTIVE` + 9
+  clocks within a line period.
+* **The deadline** is the scanout's: line n must be composed by the
+  event before it begins, else it counts in `UNDERRUNS` and shows from
+  whatever its buffer holds. The fetch is "scheduled ahead of the
+  raster" by those `LINES` lines of buffer.
+
+Row buffers: per layer two block RAMs of 2 × 2 048 pixels (even and odd
+banks of each), a power of two at least `2 H_ACTIVE + 4` pixels a row;
+eight `RAMB36E1` for the two layers at the panel's size (*Resources*).
+
+### What fits
+
+`layers_margin_measured` (ignored; a minute, two at a time) runs the
+display in layer mode at the panel's line — 720 of 800 pixels at 62.4
+MHz, `clk` at 100 MHz, 1 282 clocks a line, four lines buffered, 24
+lines standing for the 1 280 — with the blitter filling, scaling and
+copying flat out beside it and the other master taking a tenth of the
+memory, against the SDRAM model of *The display's margin* at 100 MHz and
+of *Throughput, measured* at 166.7 MHz. Each layer is bilinear, on its
+own surface, from origin (1.25, 0.5), layer 1 at alpha 128; "0.5x" is a
+step of `0x1FFFF`, the smallest zoom there is. Three frames each,
+measured on 10 December 2026:
+
+| memory | layers | zoom | lines due | late | least slack (clocks) | a line's fetch, mean / but for a frame's first line / most (of 1 282) | doublewords: display / engine |
+|---|---|---|---|---|---|---|---|
+| 100 MHz | 1 | 1x | 49 | **0** | 2 522 | 965 / 915 / 1 870 | 13 634 / 8 200 |
+| 100 MHz | 1 | 2x | 49 | **0** | 3 116 | 266 / 226 / 979 | 3 549 / 18 474 |
+| 100 MHz | 1 | 0.5x | 49 | **46** | — | 3 587 / 3 595 / 3 814 | 21 807 / 63 |
+| 100 MHz | 2 | 1x | 49 | **44** | — | 1 966 / 1 824 / 3 776 | 21 462 / 123 |
+| 100 MHz | 2 | 2x | 49 | **0** | 2 471 | 524 / 447 / 1 921 | 7 098 / 14 690 |
+| 100 MHz | 2 | 0.5x | 49 | **49** | — | 7 194 / 7 182 / 7 286 | 21 799 / 61 |
+| 166.7 MHz | 1 | 1x | 49 | **0** | 3 096 | 642 / 607 / 1 296 | 13 575 / 15 418 |
+| 166.7 MHz | 1 | 2x | 49 | **0** | 3 116 | 180 / 152 / 682 | 3 549 / 24 027 |
+| 166.7 MHz | 1 | 0.5x | 49 | **44** | — | 2 387 / 2 387 / 2 638 | 32 828 / 92 |
+| 166.7 MHz | 2 | 1x | 49 | **0**, narrowly | 1 862 | 1 293 / **1 224** / 2 530 | 27 245 / 4 979 |
+| 166.7 MHz | 2 | 2x | 49 | **0** | 3 063 | 358 / 304 / 1 329 | 7 098 / 21 302 |
+| 166.7 MHz | 2 | 0.5x | 49 | **49** | — | 4 762 / 4 783 / 4 955 | 32 920 / 95 |
+
+*A line's fetch* is the layers' fetch's time from starting a line to its
+last row read, waits for the memory included; a frame's first line reads
+two rows a layer, every other line at 1x one, at 2x one every other line,
+at 0.5x two. A late line is shown from whatever its buffer held; the run
+counts its wrong pixels and does not stop.
+
+**What fits.**
+
+* **One layer at 1x or zoomed in fits at both memory clocks**, with more
+  than two line periods to spare: at 1:1 it is the old scanout's traffic
+  (181 doublewords a line; the scanout's mean fetch was 899 clocks, the
+  layer's 915 but for the first line), and zoomed in it reads a row
+  every 1/zoom lines and a narrower one — at 2x a quarter of 1:1's
+  doublewords, so the blitter gets more than twice what it got beside
+  the scanout.
+* **Two layers at 1x do not fit at 100 MHz**: 362 doublewords a line at
+  four clocks each is 1 448 clocks of a 1 282-clock line before the
+  other master or a refresh; the fetch took 1 824 a line, and 44 of 49
+  lines were late. **At 166.7 MHz they fit, narrowly**: no line late and
+  1 862 clocks of slack at least in these 24-line frames, but a line's
+  fetch takes 1 224 of its 1 282 clocks in the steady state — 95 %, 58
+  clocks a line to spare — and the blitter is held to 4 979 doublewords
+  in three frames, a third of what it got beside one layer. *Arithmetic,
+  not measured over 1 280 lines*: at 58 clocks a line the deficit never
+  accumulates, but the margin is inside what the SDRAM model can be
+  wrong by, and a CPU taking more than a tenth would break it.
+* **Two layers both zoomed in 2x fit at both clocks** with the slack of
+  one layer (2 471 and 3 063 clocks at least).
+* **0.5x does not fit anywhere**, one layer or two: a line then reads
+  two rows of 361 doublewords a layer (bilinear at a step near 2), four
+  times 1:1's traffic. Nearest would read one row a line, half that, and
+  still more than 1:1 (*not measured*).
+
+So for the album: **one layer zoomed or panned at any zoom from 1x up,
+and a crossfade between two layers when both are zoomed in or the
+memory runs at 166.7 MHz**. A crossfade between two 1:1 pictures at
+100 MHz is better made the 0.3 way, with BLEND into a framebuffer
+(*Throughput, measured*: 9.1 frames a second at full screen), or between
+pictures zoomed in a little, or by fading through the background (layer
+0's alpha, one layer at a time). A zoom out below 1x is better made off
+the display: decode the JPEG at a reduced scale (*The decoders*), or
+SCALE with FX into a surface once, and show that at 1x or more.
 
 ## Memory
 
@@ -837,7 +1101,7 @@ status is sticky until a RESET.
 
 | op | name | words | fields |
 |---|---|---|---|
-| `0x10` | DEC_START | 2 | w0 `[9:8]` decoder (0 JPEG, 1 MPEG-2, 2 H.264), `[12]` LAST, `[63:32]` the bitstream's first byte (any alignment); w1 `[31:0]` its length in bytes |
+| `0x10` | DEC_START | 2 | w0 `[9:8]` decoder (0 JPEG, 1 MPEG-2, 2 H.264), `[12]` LAST, `[14:13]` JPEG's scale (0 to 3: 1/1, 1/2, 1/4, 1/8; the others ignore it), `[63:32]` the bitstream's first byte (any alignment); w1 `[31:0]` its length in bytes |
 | `0x11` | DEC_WAIT | 1 | w0 `[9:8]` decoder |
 | `0x12` | YUV_BLIT | 3 | w0 `[9:8]` decoder, `[10]` BILINEAR, `[11]` SLOT given, `[15:12]` the slot, `[16]` BT.709 (else BT.601), `[17]` FULL range (else limited); w1 the destination rectangle; w2 the source rectangle, in the picture |
 | `0x13` | DEC_RELEASE | 1 | w0 `[9:8]` decoder, `[11]` SLOT given, `[15:12]` the slot |
@@ -848,6 +1112,20 @@ does nothing. A stream may come in chunks, LAST on the final one only;
 between chunks the decoder waits for bytes. A new stream after a LAST
 one is another DEC_START (each decoder takes a byte after `in_last` as
 the start of a new stream; their READMEs).
+
+**JPEG's scale** (added in 0.4): `jpeg_dec` is built with `REDUCED` = 1,
+and DEC_START's `[14:13]` is its `scale` input, **taken with the chunk
+and held until the next DEC_START** — so from before the image's first
+byte to its last, which is what `jpeg_dec` asks (it samples `scale` at
+each image's SOI; its README, *A fraction of the size*). A program puts
+the same scale on every chunk of an image; a Motion JPEG stream may
+change it between images only at a chunk boundary. The picture is then
+offered at that fraction of its size — `PIC_SIZE` says the scaled size,
+YUV_BLIT reads it as any picture — and the frame layout (`DEC_TW`,
+`DEC_TH`) need only hold the scaled picture: a 12-megapixel photo at 1/8
+fits the panel-sized layout 23 x 40 (jpeg_dec's README's arithmetic,
+*quoted*). The reduced decode costs `jpeg_dec` 1 308 LUT6 (its README)
+and changes nothing at scale 0.
 
 **DEC_WAIT** waits, and ends with the first of:
 
@@ -1033,6 +1311,17 @@ to its decoder (`CTRL[1]` reads 1 until all of them are out of reset).
 
 ## Integration
 
+**For a driver written for 0.3**: nothing it does changes. The ports and
+every register offset are the same; `VERSION` reads 4; `STATUS[5]`,
+`SCAN_CTRL[2]`, `LAYER_BG` (`0x88`) and the layer registers (`0xA0` to
+`0xDC`) are new, in offsets that read zero before; a program that leaves
+`SCAN_CTRL[2]` clear gets the framebuffer scanout exactly as before (the
+old display tests run unchanged). New command bits: SCALE's and
+YUV_BLIT's w0 `[33]` (FX, two more words) and DEC_START's w0 `[14:13]`
+(JPEG's scale) — 0 in every program before 0.4, which therefore draws
+and decodes as before. `jpeg_dec` is built with `REDUCED` = 1, which at
+scale 0 decodes as the plain build (its README).
+
 What a SoC needs to give it, `examples/rv64_soc` first:
 
 * A 4 KiB decode window for the slave port, decoded on every address
@@ -1158,6 +1447,46 @@ buffers in distributed RAM. The kept chroma row is the fourth RAMB36.
 buffer a second write port; the flow then built them from 1 024
 flip-flops, at 23 031 LUT6 (`2da5ebfd`). Mapping each commit is what
 showed it; the buffers now share one port.*
+
+### What 0.4 costs: the layers, FX, JPEG's scale
+
+The same mapping, the JPEG + MPEG-2 build, with `gpu2d_layer.v` and
+`gpu2d_lay.v` added to the command, 10 December 2026, one release build
+of the flow for all three rows (0.3's sources taken from `fa6b128e`, the
+rest of the tree as it is; 12 s and 290 MB of memory at most):
+
+| sources | LUT6 | flip-flops | block RAM (36 + 18) | `DSP48E1` | distributed RAM | depth |
+|---|---|---|---|---|---|---|
+| 0.3 (`fa6b128e`) | 21 712 | 8 906 | 4 + 5 | 30 | 133 `RAM32M`, 60 `RAM64M` | 12 |
+| 0.4, `--param LAYERS=0`: FX, the clamps, JPEG's scale (`jpeg_dec` with `REDUCED` = 1) | 23 253 | 10 013 | 4 + 5 | 34 | 139 `RAM32M`, 76 `RAM64M` | 12 |
+| **0.4, the default (`LAYERS` = 1)** | **29 076** | 12 249 | **12** + 5 | **49** | 139 `RAM32M`, 76 `RAM64M` | 12 |
+
+So **the two layers cost 5 823 LUT6, 2 236 flip-flops, eight RAMB36 and
+15 DSP blocks**; JPEG's reduced decode, FX and the clamps 1 541 LUT6 and
+four DSP blocks, of which `jpeg_dec`'s README gives 1 308 LUT6 to the
+reduced decode itself. The layers' parts, mapped alone (`--top
+gpu2d_layer` and `--top gpu2d_lay`): each `gpu2d_layer` 1 818 LUT6, four
+RAMB36 (its row buffers) and seven DSP blocks (the six vertical products
+and the (H - 1) x step product of its constants); `gpu2d_lay` 4 851 with
+both, so its fetch, composer and blend about 1 200; the 16 registers'
+read and write and the active copies in `gpu2d_scan` the rest, about
+1 000. *Mapped together; the split
+is from separate mappings, not a measurement of each part in place.*
+
+*As first written the layers cost 7 613 LUT6 (30 866 in all, depth 13):*
+the bilinear's horizontal pass and both blends computed `c0 (256 - w) +
+c1 w` with two products a channel, as the engine does. Written as `c0 *
+256 + (c1 - c0) w`, one product a channel and the same integer, the build
+is 1 790 LUT6 smaller and a level shallower; the tests hold both forms to
+the same reference, and the planted weight fault was moved to the new
+form. *Folding the layer registers' write merge into each register's own
+arm was tried and made the build 200 LUT6 larger; it was put back.*
+
+**On the XC7A100T with the SoC's core** (*With the decoders*' estimate,
+updated): 29 076 + ~12 800 = **~41 900 LUT6, 66 %** of 63 400, before
+the memory controller and the boot ROM; block RAM 12 + 5 of 135 RAMB36,
+DSP 49 of 240. A build that wants no layers saves 5 823 with `LAYERS` 0.
+**Mapped only**: 0.4 was not placed or routed.
 
 ### Routed timing
 
@@ -1344,6 +1673,47 @@ test's seven images on the stalling memory — and that it fails there is
 all this says: *a fault this timing-dependent could pass a run with
 other timing.*
 
+**The layers, FX and JPEG's scale** (0.4), by the same file. The
+display client compares every pixel of every frame with the reference's
+frame for the configuration read out of the display at that frame's
+vertical blanking (`Layers::pixel`, *The arithmetic* of *Display layers*
+written again), and the layer tests hold the sequence of configurations
+the frames were shown with to the sequence the CPU committed:
+
+| claim | test | what it would not catch |
+|---|---|---|
+| the layers, 29 configurations a frame or more each on a 32 x 16 raster: 1:1 nearest and bilinear (their frames **equal pixel for pixel to the old scanout's** of the same picture), a quarter and a half pixel of pan, zoom 2x, 8x and 0.5x from fractional origins and past the right and bottom edges, different steps across and down off the left edge, layer 1 over layer 0 at alpha 128, 0 and 255 off its top left, layer 0 at alpha 100 over the background, either layer alone, neither, the display off; a pan by sub-pixel steps and a zoom about a point a frame each; a crossfade by layer 1's alpha; once, a configuration written and not committed; 40 frames, every pixel, each configuration shown in order, none skipped, the uncommitted one never; no line late | `layers_show_every_pixel_frame_by_frame` | surfaces wider than 40 pixels; the panel's size (the margin tests) |
+| SCALE with FX: 40 random, origins from three pixels before the rectangle to three past, steps 1/8 to 3, both filters, keys, alphas, clipped; and six SCALEs each drawn without FX and with FX given its integer form, both filters; every byte, on the quick and the stalling memory | `scales_from_sub_pixel_origins_and_steps` | sources wider than 61 pixels |
+| the album: two JPEG photographs (128 x 96 and 64 x 48) decoded through DEC_START at scale 1, **offered at 64 x 48 and 32 x 24** and within 3 and 1 of ffmpeg's pictures averaged 2 x 2; YUV_BLITs of both and a 20 x 15 thumbnail by YUV_BLIT with FX, every byte; then 17 configurations on the layers a frame each — the first faded in from the background, panned by (3/16, 3/32) of a pixel a frame, zoomed in about the screen's centre to 1.33x, the second crossfaded over it at 1.5x, the first taken away — every pixel of 29 frames, each configuration in order | `a_photo_album_pans_zooms_and_crossfades` | a reduced picture wrong by less than the tolerance (6; `jpeg_dec`'s own tests hold its reduced decode to its model exactly); scales 2 and 3 through the GPU (the decoder's tests cover them; the field is the same two bits) |
+| the margin: one layer at 1x and two at 2x at 100 MHz with the blitter running, no line late, every pixel right; the table of *What fits* | `layers_margin_under_sdram_bandwidth`; `layers_margin_measured` (ignored) | a whole 1 280-line frame |
+| `LAYERS` 0: SCAN_CTRL's LAYERS and every layer register read zero; every layer register as wide as it says, a byte lane at a time | `registers_say_what_they_are` | |
+
+`the_layer_bench_catches_deliberate_faults`, on every run:
+
+| fault | check | what said so |
+|---|---|---|
+| the layers' horizontal fraction truncated | layers (quick) | "frame 5: pixel (0, 0) is 0x8569, not 0x8d09" |
+| the vertical position stepped by the horizontal step | layers | "frame 9: pixel (5, 2) is 0xba95, not 0x8b5a" |
+| layer 0 blended with layer 1's alpha | layers | "frame 4: pixel (0, 0) is 0x5aa5, not 0x3465" |
+| the layers' registers taken at every line, not latched at vsync | layers | "frame 4: pixel (0, 2) is 0xa2d3, not 0x886d": a frame torn at its third line |
+| the bilinear weight off by one (`fx + 1`) | layers | "frame 5: pixel (2, 0) is 0xcced, not 0xccee" |
+| FX's horizontal origin dropped | sub-pixel scales | "3164 bytes of memory differ" |
+| SCALE's nearest sample not clamped to the rectangle | sub-pixel scales | "a write of x in a lane it writes": a sample from past the row buffer's load |
+| DEC_START's scale never reaches the decoder | album | "the GPU halted: STATUS 0x50b, ... DEC_ERR 0x8": the whole 128 x 96 picture refused by the 64 x 64 layout |
+
+*The commit fault was first written as the scanout's is (the
+configuration taken at the first line event after a COMMIT, COMMIT then
+cleared). It was "caught", by the sequence check — but because it never
+set the layer mode, so the layers never showed at all, not because a
+frame tore. Rewritten to take the layer registers at every line event,
+it fails on the pixel of a torn frame.*
+
+What a new test would not catch, besides the table's column: the
+composer's timing at the panel's raster is checked only by the margin
+runs, whose frames have 24 lines; the album's photographs are small;
+nothing here decodes a photograph large enough to need a reduced scale
+to fit the panel-sized layout (the layout is 64 x 64 in the tests).
+
 Quoted, not measured: the W9825G6KH's timings in the SDRAM model (CAS
 latency 3, tRP and tRCD 2 clocks at 100 MHz, a refresh every 7.8 µs);
 that MIPI DSI video mode carries a timed raster as sync events and
@@ -1359,6 +1729,9 @@ Not proved:
   whole frames, but with a stand-in decoder that makes no traffic);
 * the crossings against metastability and bus skew, which are argued
   above and cannot be simulated;
+* the layers over a whole 720 x 1280 frame (24-line frames stand in),
+  or on a panel; two layers at 1x at 166.7 MHz hold in those frames
+  with 58 clocks a line to spare, which is arithmetic for 1 280 lines;
 * timing at 100 MHz: the JPEG + MPEG-2 build routes at 14.76 ns
   (*Routed timing*), MPEG-2's decoder its latest path and the GPU's own
   at 11.29.
@@ -1393,4 +1766,13 @@ Not proved:
 * **The display reading the ring of lines past `SCAN_WHI` mid-line**:
   a line must not cross it.
 * **Timing at 100 MHz** for the build with JPEG and MPEG-2: *Routed
-  timing* says where it is and what is late.
+  timing* says where it is and what is late. 0.4 (the layers) was mapped,
+  not routed.
+* **For the layers**: a step of 2 or more (zoom below 0.5x); horizontal
+  or vertical wrap of a layer's surface (a ring, as SCAN_WLO/WHI give the
+  scanout); a FLIP that sets a layer's base (FLIP sets SCAN_BASE, which
+  the layer mode ignores, though its COMMIT takes the pending layers
+  too); more than two layers; per-pixel alpha; a fetch that skips a
+  bilinear row whose weight is 0 (at 1:1 bilinear reads one row a line
+  as nearest does, so only a frame's first line pays); 0.5x within the
+  memory (*What fits*).
