@@ -38,6 +38,17 @@ writes, no ARM register and no settable `time`, so:
               while the hart sleeps, and the model raises MTI when it
               sleeps (`SpikeChoices.do_wfi`) as its ARM register would
   time        never read where the read succeeds
+  seed        the `zkr` kind runs with `_zkr` in Spike's --isa and the
+              model's Zkr on (N25). Spike's entropy source is its own,
+              the model's the RTL bench's script, so each access that
+              retires in Spike reads, in the model, the value Spike's
+              log gives its destination (`SpikeChoices.csr_read`); what
+              is compared is whether each access traps, the mode, and
+              `mseccfg`. What Spike logs as `seed` written is not
+              compared: its writes are ignored. Added 2026-12-10; before
+              that the `zkr` programs ran with Zkr off on both sides,
+              every `seed` access an illegal instruction on both, and a
+              poll for ES16 never ended (`the model did not halt`)
 
 The model runs each variant on `SpikePlatform` below, which gives it the
 same CLINT registers and `tohost`, and as `SpikeChoices`, the model with
@@ -266,6 +277,7 @@ class SpikeChoices(model.Hart):
         self.hold = False
         self.must_evaluate = False    # the last instruction obliges it
         self.fs = 0
+        self.spike_seed = None
         self.__init_svadu()
 
     ADUE = 1 << 61
@@ -292,7 +304,13 @@ class SpikeChoices(model.Hart):
 
     def csr_read(self, addr):
         value = model.Hart.csr_read(self, addr)
-        if addr == model.CSR["menvcfg"] and value is not None:
+        if addr == model.CSR["seed"] and value is not None and self.spike_seed is not None:
+            # Zkr's entropy source is the platform's: the model's is the
+            # RTL bench's script (N25), Spike's its own. The access reads
+            # what Spike read; whether it may, and what it consumes, stay
+            # the model's.
+            value = self.spike_seed
+        elif addr == model.CSR["menvcfg"] and value is not None:
             value |= self.adue
         elif addr == model.CSR["marchid"]:
             # Spike's marchid; the model's is 0, 'not implemented' (C7).
@@ -480,15 +498,24 @@ def spike_command(spike, elf_path, isa, limit):
             "-l", "--log-commits", "--instructions=%d" % limit, elf_path]
 
 
-def isa_for(letters, ad):
+def isa_for(letters, ad, zkr=False):
     """Spike's --isa for a configuration and an A/D policy. Svade: a leaf
     with A clear, or D clear under a store, faults. Svadu: the hart sets
-    them, once `menvcfg.ADUE` is set (see `Gen.prologue`)."""
+    them, once `menvcfg.ADUE` is set (see `Gen.prologue`). Zkr for the
+    `zkr` kind, as the RTL core's EXT_ZKR."""
     isa = "rv64i" + "".join(x for x in "mac" if x in letters)
     isa += "_zicsr_zifencei_zicntr_zihpm"
     if "z" in letters:
         isa += "_zmmul"
+    if zkr:
+        isa += "_zkr"
     return isa + ("_svade" if ad == "svade" else "_svadu")
+
+
+def seed_access(insn):
+    """Whether `insn` is a CSR instruction naming `seed` (0x015)."""
+    return (insn is not None and insn & 0x7F == 0x73 and (insn >> 12) & 3 != 0
+            and insn >> 20 == model.CSR["seed"])
 
 
 # ---------------------------------------------------------------------------
@@ -537,10 +564,11 @@ def compare(name, words, header, spike, workdir, limit=400_000, keep=False):
     res = Result(name)
     letters = header.get("config", "mac")
     ad = header.get("ad", "svade")
+    zkr = header.get("zkr", False)
     elf_path = os.path.join(workdir, name + ".elf")
     with open(elf_path, "wb") as handle:
         handle.write(program_elf(words))
-    cmd = spike_command(spike, elf_path, isa_for(letters, ad), SPIKE_LIMIT)
+    cmd = spike_command(spike, elf_path, isa_for(letters, ad, zkr), SPIKE_LIMIT)
     # Spike's log is read as it is written and never held: the comparison
     # stops reading at the model's halt (or the first mismatches) and
     # kills Spike, which would otherwise spin in the program's halt loop.
@@ -551,7 +579,7 @@ def compare(name, words, header, spike, workdir, limit=400_000, keep=False):
         if keep:
             lines = kept(lines, os.path.join(workdir, name + ".spike.log"))
         state = {}
-        run_model(res, words, letters, ad, parse_spike(lines, state), state, limit)
+        run_model(res, words, letters, ad, parse_spike(lines, state), state, limit, zkr)
     finally:
         proc.kill()
         proc.wait()
@@ -559,9 +587,9 @@ def compare(name, words, header, spike, workdir, limit=400_000, keep=False):
     return res
 
 
-def run_model(res, words, letters, ad, events, state, limit):
+def run_model(res, words, letters, ad, events, state, limit, zkr=False):
     """Steps the model in step with Spike's `events`, into `res`."""
-    cfg = model.Config(letters, ad=ad, asid_bits=16, lr_exact=True)
+    cfg = model.Config(letters, ad=ad, asid_bits=16, lr_exact=True, zkr=zkr)
     plat = SpikePlatform()
     for index, word in words.items():
         plat.write(4 * index, 4, word)
@@ -601,6 +629,10 @@ def run_model(res, words, letters, ad, events, state, limit):
                 res.never += 1
             waited = 0
         pc = hart.pc
+        # Zkr: the access reads what Spike's entropy source gave it.
+        hart.spike_seed = None
+        if zkr and theirs.kind == "rec" and seed_access(theirs.insn):
+            hart.spike_seed = theirs.regs.get((theirs.insn >> 7) & 31)
         try:
             rec = hart.step()
         except model.ModelError as why:
@@ -646,6 +678,12 @@ def differences(theirs, mine, hart, res):
         if theirs.loads != mine.loads:
             out.append("load")
         for addr, value in sorted(theirs.csrs.items()):
+            if addr == model.CSR["seed"]:
+                # What Spike logs as `seed` written is not a value of the
+                # CSR: its writes are ignored (N25), and a read is the
+                # source's next value, which is Spike's own.
+                res.csrs_unknown[addr] = res.csrs_unknown.get(addr, 0) + 1
+                continue
             ours = hart.csr_read(addr)
             if ours is None:
                 res.csrs_unknown[addr] = res.csrs_unknown.get(addr, 0) + 1
@@ -659,7 +697,7 @@ def differences(theirs, mine, hart, res):
 def corpus_variants():
     for name, kind, seed, letters, ad, size in gen.CORPUS:
         words = gen.build(kind, seed, letters, size, ad, "spike")
-        yield name, words, {"config": letters, "ad": ad}
+        yield name, words, {"config": letters, "ad": ad, "zkr": kind == "zkr"}
 
 
 def fresh_variants(first, count):
@@ -679,7 +717,7 @@ def fresh_variants(first, count):
             # that does not reach): a generator limit, not a comparison.
             yield name, None, str(why)
             continue
-        yield name, words, {"config": letters, "ad": ad}
+        yield name, words, {"config": letters, "ad": ad, "zkr": kind == "zkr"}
 
 
 def report(res):
