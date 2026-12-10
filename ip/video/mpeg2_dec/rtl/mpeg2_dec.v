@@ -329,6 +329,39 @@ module mpeg2_dec #(
     // ------------------------------------------------------------------
     // coef_iq and idct8
     // ------------------------------------------------------------------
+    // The weight of each level is looked up here, from a copy of the two
+    // matrices, and registered with the level a cycle before `coef_iq`
+    // takes it, which is given it directly (`i_wovr`). In `coef_iq` the
+    // scan, the matrix and W x scale are one clock from its inputs:
+    // 10.09 ns of 10 from `lv_k` in `gpu2d`'s build. Here the lookup
+    // and the product are in different clocks. `coef_iq` is unchanged;
+    // its own copy of the matrices is written and no longer read.
+    reg  [7:0]  wq [0:127];
+    wire [5:0]  wq_wnat, lv_nat;
+    scan8 u_wscan (.k(m_k), .alt(1'b0), .nat(wq_wnat));
+    scan8 u_lscan (.k(lv_k), .alt(altsc), .nat(lv_nat));
+    always @(posedge clk) begin
+        if (m_we && !m_sel[1]) wq[{m_sel[0], wq_wnat}] <= m_data;
+    end
+    reg         p_valid, p_first, p_ni;
+    reg  [5:0]  p_k;
+    reg  [11:0] p_level;
+    reg  [7:0]  p_w;
+    reg  [6:0]  p_qs;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            p_valid <= 1'b0; p_first <= 1'b0; p_ni <= 1'b0;
+            p_k <= 6'd0; p_level <= 12'd0; p_w <= 8'd0; p_qs <= 7'd0;
+        end else begin
+            p_valid <= lv_valid;
+            p_first <= lv_first;
+            p_ni <= ~m_i;
+            p_k <= lv_k;
+            p_level <= lv_level;
+            p_w <= lv_ovr ? dc_mult : wq[{~m_i, lv_nat}];
+            p_qs <= lv_ovr ? 7'd16 : quant_scale;
+        end
+    end
     wire        iq_v;
     wire [5:0]  iq_a;
     wire [11:0] iq_c;
@@ -336,9 +369,9 @@ module mpeg2_dec #(
     coef_iq u_iq (
         .clk(clk), .rst_n(rst_n),
         .m_we(m_we), .m_sel(m_sel), .m_k(m_k), .m_data(m_data),
-        .i_valid(lv_valid), .i_first(lv_first), .i_k(lv_k), .i_alt(altsc),
-        .i_level(lv_level), .i_wsel({1'b0, ~m_i}), .i_wovr(lv_ovr), .i_w(dc_mult),
-        .i_qs(lv_ovr ? 7'd16 : quant_scale), .i_nonintra(~m_i),
+        .i_valid(p_valid), .i_first(p_first), .i_k(p_k), .i_alt(altsc),
+        .i_level(p_level), .i_wsel(2'd0), .i_wovr(1'b1), .i_w(p_w),
+        .i_qs(p_qs), .i_nonintra(p_ni),
         .o_valid(iq_v), .o_addr(iq_a), .o_coef(iq_c), .o_par(iq_par)
     );
     wire        c_ready;
@@ -1302,6 +1335,10 @@ module mpeg2_dec #(
                 end
             end
             S_BEND: if (drain != 2'd0) begin
+                // Three cycles, the least there can be: the last level
+                // reaches `idct8` and `o_par` in the third, counting the
+                // weight's stage before `coef_iq` (without it two were
+                // enough and three were used). Two fails the corpus.
                 drain <= drain - 2'd1;
             end else begin
                 // Mismatch control (7.4.4): toggle F[7][7] when the sum is even.
