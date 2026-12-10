@@ -57,9 +57,12 @@ precise because nothing else is in progress. For a first core whose
 purpose is to be *right*, held to a model instruction for instruction,
 that is the trade worth making.
 
-**What it costs is speed, and the cost is not small.** Clocks per
-instruction against a memory that answers at once, counted by
-`instructions_take_the_clocks_the_header_says`:
+**What it costs is speed, and the cost is not small.** Clocks an
+instruction, on its own, against a memory that answers at once, counted by
+`instructions_take_the_clocks_the_header_says` (the cost of one
+instruction in isolation, which is what `PREFETCH = 0` always pays and
+what the default core pays for the first of a run and after a redirect —
+[the next section](#fetch-during-execute-prefetch) overlaps the rest):
 
 | Instruction | Clocks |
 |---|---|
@@ -92,14 +95,90 @@ processor-bound code" is the honest guess.
 
 What makes it faster, in order of what each buys:
 
-1. **Fetch during execute.** Reading the next instruction while the
-   current one executes makes the common case one clock. That is a
-   two-stage pipeline, it needs the bus to accept a fetch every cycle,
-   and it is the first thing to do when speed matters.
-2. **An instruction cache in front of the SDRAM**, which the console
+1. **An instruction cache in front of the SDRAM**, which the console
    needs anyway: the SDRAM answers in several cycles, not one.
-3. **A real pipeline.** The right time is after the FPU, the caches and
+2. **A real pipeline.** The right time is after the FPU, the caches and
    the test ROMs exist, so that it can be held to them.
+
+The first of the three that was listed here — **fetch during execute** —
+is now done, on the bus core, below.
+
+## Fetch during execute (`PREFETCH`)
+
+`PREFETCH`, on by default, makes a simple EXEC-class instruction read the
+word at `npc` onto the bus while it runs, and when it retires it enters
+EXEC on that word directly instead of spending a FETCH clock. The common
+case is one clock an instruction, a two-stage pipeline in effect. A delay
+slot and a branch target are `npc` in their turn, so a taken branch
+overlaps too; a load, a store, a multiply, a divide, TLBP and the CP1
+instructions do not prefetch (their EXEC is not their last state, and the
+bus is theirs the cycle after), and the instruction after one of them pays
+a FETCH. Measured by `prefetch_overlaps_the_fetch_of_the_next_instruction`
+against a bus that answers at once:
+
+| | clocks an instruction |
+|---|---|
+| 64 back-to-back ALU ops, `PREFETCH = 0` | 2.000 |
+| the same, `PREFETCH = 1` | **1.016** (one each but the first) |
+
+So on processor-bound code the bus core is about twice as fast. It needs
+the bus to accept a fetch every cycle: against a memory that makes it
+wait, the prefetched word does not arrive by the retiring edge and the
+core goes to FETCH as before, so the win is the fast-memory one.
+
+**What is kept.** The hazards the FETCH clock stood between are all still
+handled, which is why the corpus — on a prompt bus and on one that makes
+it wait, with its interrupt, NMI, branch and exception cases — agrees with
+the model step for step whether prefetch is on or off:
+
+- **An interrupt or an NMI** is checked on entry to EXEC exactly as FETCH
+  checked it, so it is taken at the same instruction boundary and preempts
+  the instruction (which then neither commits nor starts the multiplier or
+  the FPU). This is sound because nothing an interrupt depends on changes
+  between a fetch and the execute that follows it: `irq` is held across an
+  instruction and Count and Status move only on a step.
+- **The prefetched word is used** only when the next fetch really is `npc`
+  with the mode and segment unchanged — not after an ERET, a nullified
+  likely branch, a write to Status or Config, or an exception — which is
+  the same `fs_good` the fetch pre-judges a state early.
+- **Load-use, CP0 read-after-write** and the rest need nothing new: only
+  the *fetch* is overlapped, not the execute, so an instruction still
+  reads its registers and CP0 in its own EXEC, after the one before it
+  wrote them.
+
+**What it costs in timing, and the honest part.** The overlap is not free:
+checking the interrupt in EXEC and suppressing the preempted instruction's
+commit add fan-in to EXEC's commit cone — the write enables of Status and
+the CP0 registers — which is the core's critical path (and already the
+console core's, [below](#the-consoles-clock-16-ns)). Routed by the harness
+and command of [Resources and timing](#resources-and-timing), `FPU = 0`,
+`CACHE = 0`, three placement seeds each:
+
+| | routed estimate | Fmax | ends at |
+|---|---|---|---|
+| `PREFETCH = 0` | 11.18, 11.43, 11.64 ns | **89 MHz** best | `st_lo` (CP0 out of EXEC) |
+| `PREFETCH = 1` | 12.36, 12.57, 13.36 ns | **81 MHz** best | `st_lo` (the same) |
+
+So about a nanosecond, 9%, on the same path — against a 2× drop in clocks
+an instruction. Net, on processor-bound code, the bus core does about
+**1.8× the work a second** it did (0.91 of the clock, 1.97 of the
+instructions). The cone was already the limit and the prefetch did not
+move it, only widened it; it adds about 94 lookup tables and **no**
+flip-flop, carry chain, DSP or block RAM, and its bitstream decodes whole
+(613 936 bits set, none unexplained, the arcs exactly the router's). The
+`st_lo` end is the one the console core already lives on at 12–13 ns, so
+the overlapped bus core sits inside the same envelope — it is not slower
+than the machine the console already fits in its 16 ns clock.
+
+**What it does not cover.** It is armed only for the bus core
+(`CACHE = 0`). With the caches the fetch is a cache lookup whose data and
+tag land on the clock edge *after* the address is given, which is a cycle
+too late to capture at the retiring edge and use the same cycle; closing
+that is a real fetch/decode pipeline stage, item 2 above, and is left
+alone. So the console, which has the caches, does not yet gain from this;
+the bus core, and anything built `CACHE = 0`, does. It adds no flip-flop,
+so the save-state is unchanged, and `PREFETCH = 0` is the earlier
+multi-cycle core bit for bit.
 
 `Count` is not tied to any of this. It advances on `count_tick`, which
 the console pulses at 46.875 MHz — half the part's clock, as the manual
@@ -379,7 +458,10 @@ executor's own verdict then stands — and not a verdict of its own.
 
 `reticle fpga ip/cpu/vr4300/rtl/*.v --top vr4300 --param FPU=<0|1>
 --device xc7a100t-fgg484 --speed-grade 2 --report`, measured on
-2026-12-02:
+2026-12-02 (before the prefetch, so `PREFETCH = 0`; it adds about 94
+lookup tables and no flip-flop, carry chain, DSP or block RAM, and about a
+nanosecond to the routed estimate — [Fetch during
+execute](#fetch-during-execute-prefetch) has the numbers):
 
 | | without the FPU | with it | the FPU | of the XC7A100T |
 |---|---|---|---|---|
