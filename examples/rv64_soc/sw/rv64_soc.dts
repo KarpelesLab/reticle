@@ -61,6 +61,13 @@
 // driver is sw/linux/trng. In the simulations it is trng's stand-in,
 // which is no entropy and says so in its VERSION register; the driver
 // refuses that unless told otherwise (its README).
+//
+// The same generator is the core's Zkr `seed` CSR (rtl/rv64_soc.v builds
+// the core with EXT_ZKR = EN_TRNG), so the hart says `zkr`. OpenSBI v1.9
+// then sets mseccfg.SSEED, which lets the kernel in S read `seed`, and
+// Linux uses it for arch_get_random_seed_longs (README.md, "The random
+// number generator"). A build with EN_TRNG = 0 has no Zkr and must not say
+// `zkr`: OpenSBI would write an mseccfg that core does not have.
 
 /dts-v1/;
 
@@ -85,10 +92,10 @@
 			reg = <0>;
 			status = "okay";
 			compatible = "riscv";
-			riscv,isa = "rv64imac_zicsr_zifencei_zicntr";
+			riscv,isa = "rv64imac_zicsr_zifencei_zicntr_zkr";
 			riscv,isa-base = "rv64i";
 			riscv,isa-extensions = "i", "m", "a", "c",
-				"zicntr", "zicsr", "zifencei";
+				"zicntr", "zicsr", "zifencei", "zkr";
 			mmu-type = "riscv,sv39";
 
 			cpu0_intc: interrupt-controller {

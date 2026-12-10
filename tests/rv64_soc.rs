@@ -891,7 +891,13 @@ impl<'d> Soc<'d> {
             for (n, w) in soc.h264.outputs().into_iter().chain(soc.gpu.outputs()) {
                 soc.sim.set(n, Logic::from_u64(0, w));
             }
-            for (name, w) in [("trng_s_rdata", 64), ("trng_s_ready", 1), ("trng_irq", 1)] {
+            // The entropy source reads zero: BIST, for ever.
+            for (name, w) in [
+                ("trng_s_rdata", 64),
+                ("trng_s_ready", 1),
+                ("trng_irq", 1),
+                ("trng_seed", 32),
+            ] {
                 let path = format!("{}.{name}", soc.sim.top_name());
                 let n = soc
                     .sim
@@ -1186,6 +1192,10 @@ mod rv {
     pub(super) fn csrr(rd: u32, csr: u32) -> u32 {
         (csr << 20) | (2 << 12) | (rd << 7) | 0x73
     }
+    /// `csrrw rd, csr, rs1`: the form Zkr's `seed` is read with.
+    pub(super) fn csrrw(rd: u32, csr: u32, rs1: u32) -> u32 {
+        (csr << 20) | (rs1 << 15) | (1 << 12) | (rd << 7) | 0x73
+    }
     pub(super) fn andi(rd: u32, rs1: u32, imm: i32) -> u32 {
         i(0x13, rd, 7, rs1, imm)
     }
@@ -1205,6 +1215,10 @@ mod rv {
             | ((o >> 1 & 0xF) << 8)
             | ((o >> 11 & 1) << 7)
             | 0x63
+    }
+    /// `bne rs1, rs2, offset`, the offset in bytes from this instruction.
+    pub(super) fn bne(rs1: u32, rs2: u32, offset: i32) -> u32 {
+        beq(rs1, rs2, offset) | (1 << 12)
     }
     /// `jal x0, 0`: stay here.
     pub(super) const SPIN: u32 = 0x0000_006F;

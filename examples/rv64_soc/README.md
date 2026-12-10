@@ -125,7 +125,7 @@ the committed file to be exactly that; `UPDATE_EXPECT=1` rewrites it.
 | Node | `compatible` | Why |
 |---|---|---|
 | `/` | `"reticle,rv64-soc"` | this machine and no other. Not `"riscv-virtio"`, which would claim to be QEMU's. `reticle` is not a registered vendor prefix; `dtc` does not check, and nothing matches on it |
-| `cpu@0` | `"riscv"` | the generic RISC-V hart binding; no vendor core string, since none is true. `riscv,isa` is `rv64imac_zicsr_zifencei_zicntr`, and `riscv,isa-base` / `riscv,isa-extensions` say the same for the newer parsers. `mmu-type = "riscv,sv39"` |
+| `cpu@0` | `"riscv"` | the generic RISC-V hart binding; no vendor core string, since none is true. `riscv,isa` is `rv64imac_zicsr_zifencei_zicntr_zkr`, and `riscv,isa-base` / `riscv,isa-extensions` say the same for the newer parsers. `zkr` is the TRNG behind the core's `seed` CSR ([The random number generator](#the-random-number-generator)); a build with `EN_TRNG = 0` has no Zkr and would have to drop it, since OpenSBI v1.9 writes `mseccfg` on a hart that says `zkr` `mmu-type = "riscv,sv39"` |
 | `cpu@0/interrupt-controller` | `"riscv,cpu-intc"` | the hart-local interrupt controller every RISC-V binding hangs off: cause 3 MSI, 7 MTI, 9 SEI, 11 MEI |
 | `clint@2000000` | `"sifive,clint0", "riscv,clint0"` | the single-window SiFive layout `riscv_clint` implements. OpenSBI v1.9's `fdt_timer_mtimer` (the timer) and `fdt_ipi_mswi` (the software interrupt) match both strings (read in the source). Linux's `timer-clint` matches both strings but is built only for an M-mode kernel; this kernel runs in S and its timer is the SBI |
 | `interrupt-controller@c000000` | `"sifive,plic-1.0.0", "riscv,plic0"` | the register map `riscv_plic` implements, under the specific name first and the generic one second, as the binding asks. Both strings are in the match tables of OpenSBI v1.9's `fdt_irqchip_plic` and Linux 7.3.8's `irq-sifive-plic` (read in the source). Contexts: `<&cpu0_intc 11>` (M), `<&cpu0_intc 9>` (S) |
@@ -1261,7 +1261,7 @@ cacheable. The driver itself is not written.
 
 `ip/crypto/trng` at `0x1003_0000`, PLIC source 13, built when `EN_TRNG`
 is 1, **which is the default**: without it nothing in the system has any
-entropy (the core has no Zkr), and it costs no master port and about
+entropy, and it costs no master port and about
 3 550 LUT6 of the XC7A100T's 63 400 (its README, §10). Its README is the
 account: ring oscillators, SP 800-90B's health tests, SHA-256
 conditioning, the registers, and **§8, the measurement of one part's
@@ -1274,9 +1274,61 @@ which is all that is known about whether it is random**.
   (`TRNG_DIV` 1). The stand-in says so in `VERSION[31]`;
   `the_project_resolves_and_elaborates` checks the board build has eight
   rings and no stand-in.
-- **The Zkr-shaped seed port is not connected**: `rv64imac` has no `seed`
-  CSR (0x015) yet. When it has, `rv64_soc` wires `seed` and `seed_rd`
-  (the comment at the instance says where).
+- **It is the core's Zkr `seed` CSR (0x015) too.** `rv64_soc` builds the
+  core with `EXT_ZKR = EN_TRNG` and wires the block's Zkr-shaped seed port
+  to the core's (`ip/cpu/rv64imac/README.md`, "Zkr", has the CSR: legal
+  only with a write, `mseccfg.SSEED` / `USEED` below M, consumed only by an
+  access that retires). The core returns the port's value of the clock
+  before the access retires and pulses `seed_rd` in that clock, while
+  `trng` consumes by what it shows now. The one change between the two
+  that would lose entropy is WAIT turning ES16 — the core returns WAIT
+  and `trng` would take sixteen bits nobody saw — so `rv64_soc` passes the
+  pulse on only when the value the core returned was not WAIT
+  (`seed_seen`, beside the instance). The other changes `trng` makes on
+  its own (ES16 to DEAD or BIST on a health failure, a restart, RAW mode)
+  empty the port, so a pulse then takes nothing, and the core has the word
+  the source gave a clock before it failed, as a read a clock earlier
+  would have. `rv64_soc_base` builds the core with Zkr too (its `EXT_ZKR`
+  defaults to 1, because the device tree in its ROM says `zkr`); the tests
+  that run it alone drive its `trng_seed` with zero, which is BIST.
+- **`trng::the_core_reads_the_trng_through_its_seed_csr`**: a program
+  assembled in the test reads `seed` with `csrrw` from reset until it has
+  eight ES16 values. With no padding: 53 reads BIST (the start-up test),
+  64 WAIT, 8 ES16, none DEAD; every value the stand-in's shape (bit 23
+  set, reserved bits zero, zero-extended); and the eight entropy halves
+  exactly the halves `trng` gave up on its port, recorded from inside it,
+  in order, as the low and then the high half of each word its pool
+  loaded: none skipped, none twice. It runs 24 times with 0 to 23 no-ops
+  before the loop, so the read that meets the first word lands at every
+  phase of the loop; in one of them a read returns WAIT in the very clock
+  `trng` turns ES16. **With `seed_seen` removed, that run fails**: `trng`
+  took `8dc8`, which no read returned (planted and run, 2026-12-10).
+  **`trng::the_two_engines_agree_on_the_seed_csr`** runs the unpadded
+  program on both engines side by side, every net and memory element
+  compared every clock (2 440 clocks, 6 328 nets, 32.7 million values),
+  with the same checks.
+- **Linux and Zkr.** Read in the sources, not run: OpenSBI v1.9 (the
+  build's pinned commit, `lib/sbi/sbi_hart.c`) sets `mseccfg.SSEED` and
+  clears `USEED` on a hart whose device tree says `zkr`, so the kernel in
+  S may read `seed` and its user space may not. Linux (read in mainline as
+  of 2026-12-10, not in the 7.3.8 tree the build uses;
+  `arch/riscv/include/asm/archrandom.h`) implements
+  `arch_get_random_seed_longs` with Zkr when the hart has it: `csrrw`
+  of `seed` up to 100 times for four ES16 halves a `long`, giving up on
+  DEAD; `drivers/char/random.c` calls it in `random_init_early` for 512
+  bits and **credits them as entropy by default** (`random.trust_cpu`
+  is on unless the command line says otherwise), and again on every
+  reseed in `extract_entropy`. The KASLR seed
+  (`arch/riscv/kernel/pi/archrandom_early.c`) also reads Zkr, but only
+  with `CONFIG_RANDOMIZE_BASE`, which `sw/linux.config` does not set.
+  Two consequences: on `rv64_soc_sim` a kernel would credit the
+  **stand-in** — which the `hw_random` driver refuses unless told — as
+  CPU entropy, since the Zkr path does not look at bit 23, so a
+  simulation that cares should boot with `random.trust_cpu=off`; and on
+  the board the TRNG feeds the kernel from its first instructions, before
+  any driver binds. **No Linux boot was run with this change** (an hour
+  each): the boot tests run `rv64_soc_base`, whose `seed` reads BIST for
+  ever, where the kernel polls 100 times a `long` and falls back.
 - **`trng::the_core_reads_words_from_the_trng`**: a program assembled in
   the test reads the TRNG's ID and VERSION, sets PLIC source 13 for
   context 0 and `CTRL = EN | IE`, spins on `mip.MEIP`, claims 13, and
@@ -1302,7 +1354,7 @@ cargo test --features ip,verilog,sim --test rv64_soc
 | Test | Needs | What it shows |
 |---|---|---|
 | `the_project_resolves_and_elaborates` | — | the manifest builds from the seven library packages it names, the devices' own dependencies, and `rtl/rv64_soc.v`: the board's build, whose TRNG is its eight rings and not the simulation stand-in |
-| `trng::the_core_reads_words_from_the_trng`, `trng::the_two_engines_agree_on_the_system_with_the_trng` | — | [The random number generator](#the-random-number-generator) |
+| `trng::the_core_reads_words_from_the_trng`, `trng::the_two_engines_agree_on_the_system_with_the_trng`, `trng::the_core_reads_the_trng_through_its_seed_csr`, `trng::the_two_engines_agree_on_the_seed_csr` | — | [The random number generator](#the-random-number-generator) |
 | `trng::linux_reads_the_trng_through_dev_hwrng` (`#[ignore]`, about an hour) | `tools/rv64_soc_build.sh linux-trng` | the same section |
 | `the_ram_arbiter_keeps_its_policy_for_any_number_of_masters` | — | [The arbiter](#the-arbiter) |
 | `the_display_keeps_its_margin_beside_a_busy_core` | — | [The arbiter](#the-arbiter): no line late with the GPU first, lines late with round robin; two frames each, 2 s. `the_display_margin_measured_longer` (`#[ignore]`, 10 s) is the table |

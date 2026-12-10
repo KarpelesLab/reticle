@@ -247,12 +247,15 @@ module rv64_soc #(
     wire [7:0]  trng_s_be;
     wire        trng_s_ready;
     wire        trng_irq;
+    wire [31:0] trng_seed;
+    wire        trng_seed_rd;
 
     rv64_soc_base #(
         .ROM_FILE  (ROM_FILE),
         .RAM_ABITS (RAM_ABITS),
         .TICK_DIV  (TICK_DIV),
-        .GPU_RUN   (GPU_RUN)
+        .GPU_RUN   (GPU_RUN),
+        .EXT_ZKR   (EN_TRNG)
     ) base (
         .clk          (clk),
         .rst_n        (rst_n),
@@ -306,7 +309,9 @@ module rv64_soc #(
         .trng_s_be    (trng_s_be),
         .trng_s_rdata (trng_s_rdata),
         .trng_s_ready (trng_s_ready),
-        .trng_irq     (trng_irq)
+        .trng_irq     (trng_irq),
+        .trng_seed    (trng_seed),
+        .trng_seed_rd (trng_seed_rd)
     );
 
     // The GPU: gpu2d with a 64-bit slave port, 32 address bits (RAM is at
@@ -405,13 +410,32 @@ module rv64_soc #(
 
     // The random number generator, at trng's defaults but the sample
     // divider: SHA-256 over 1 024 raw samples a block, the SP 800-90B
-    // cutoffs its README derives. Its Zkr-shaped seed port is not wired
-    // yet: the core has no `seed` CSR (0x015), and a later change gives
-    // it one and connects `seed`/`seed_rd` here. Until then the port
-    // holds the one word it takes and nothing reads it.
+    // cutoffs its README derives. Its Zkr-shaped seed port is the core's
+    // `seed` CSR (0x015): the core is built with EXT_ZKR = EN_TRNG.
+    //
+    // The core registers `seed` and returns the value of the clock before
+    // the one its access retires in, and pulses `trng_seed_rd` in that
+    // clock; trng consumes on `seed_rd` by what it shows now. The two
+    // differ only where trng changed state by itself in between, and the
+    // one change that would lose entropy is WAIT becoming ES16: the core
+    // returns WAIT and trng would take the 16 bits nobody saw. So the pulse
+    // reaches trng only when the value the core returned was not WAIT
+    // (`seed_seen` is the OPST the core registered, registered the same
+    // way). A WAIT read needs no pulse: it carries nothing to wipe, and
+    // releases no BIST latch. The other changes trng makes by itself —
+    // ES16 to DEAD or BIST on a health failure, a restart, RAW mode — empty
+    // the word, so a pulse then takes nothing, and the core has returned a
+    // word the source produced a clock before it failed, as a read a clock
+    // earlier would have.
     generate
         if (EN_TRNG) begin : trng_on
             wire [31:0] seed;
+            reg  [1:0]  seed_seen;
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n) seed_seen <= 2'b00;
+                else        seed_seen <= seed[31:30];
+            end
+            assign trng_seed = seed;
             trng #(
                 .SAMPLE_DIV          (TRNG_DIV),
                 .STANDIN_NOT_ENTROPY (TRNG_STANDIN_NOT_ENTROPY)
@@ -427,7 +451,7 @@ module rv64_soc #(
                 .ready     (trng_s_ready),
                 .irq       (trng_irq),
                 .seed      (seed),
-                .seed_rd   (1'b0),
+                .seed_rd   (trng_seed_rd & (seed_seen != 2'b01)),
                 .raw       (),
                 .raw_valid ()
             );
@@ -437,6 +461,8 @@ module rv64_soc #(
             assign trng_s_rdata = 64'd0;
             assign trng_s_ready = trng_s_req;
             assign trng_irq     = 1'b0;
+            // No entropy source: the core is built without Zkr.
+            assign trng_seed    = 32'd0;
         end
     endgenerate
 endmodule
@@ -694,7 +720,13 @@ module rv64_soc_base #(
     parameter ROM_FILE  = "sw/bootrom.hex",
     parameter RAM_ABITS = 26,
     parameter TICK_DIV  = 1,
-    parameter GPU_RUN   = 16
+    parameter GPU_RUN   = 16,
+    // Zkr in the core: the `seed` CSR reads `trng_seed` and pulses
+    // `trng_seed_rd`. rv64_soc sets it to EN_TRNG. It is 1 here because the
+    // boot ROM's device tree, which this module holds, says `zkr` (OpenSBI
+    // then writes `mseccfg`, which a core without Zkr does not have); a
+    // test that runs this module alone drives `trng_seed` with zero, BIST.
+    parameter EXT_ZKR   = 1
 ) (
     input  wire                 clk,
     input  wire                 rst_n,
@@ -763,7 +795,11 @@ module rv64_soc_base #(
     input  wire [63:0]          trng_s_rdata,
     input  wire                 trng_s_ready,
 
-    input  wire                 trng_irq
+    input  wire                 trng_irq,
+
+    // The TRNG's Zkr-shaped seed port, read by the core's `seed` CSR.
+    input  wire [31:0]          trng_seed,
+    output wire                 trng_seed_rd
 );
     // -----------------------------------------------------------------
     // The core
@@ -787,7 +823,8 @@ module rv64_soc_base #(
     wire [63:0] mtime;
 
     rv64imac #(
-        .RESET_VECTOR (64'h0000_0000_0000_1000)
+        .RESET_VECTOR (64'h0000_0000_0000_1000),
+        .EXT_ZKR      (EXT_ZKR)
     ) cpu (
         .clk            (clk),
         .rst_n          (rst_n),
@@ -813,6 +850,8 @@ module rv64_soc_base #(
         .irq_external   (eip[0]),
         .irq_s_external (eip[1]),
         .mtime          (mtime),
+        .seed           (trng_seed),
+        .seed_rd        (trng_seed_rd),
         .dbg_pc         (),
         .dbg_retire     (),
         .dbg_trap       (),
