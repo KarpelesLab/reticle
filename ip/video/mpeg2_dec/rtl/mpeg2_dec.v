@@ -584,15 +584,18 @@ module mpeg2_dec #(
     // it: as first written every state's finding went straight into
     // `status`, whose eight bits shared one enable, the OR of them all.
     reg  [4:0]  sset;
+    // S_AC found a run past the 64th coefficient: the block ends the
+    // cycle after, consuming nothing more (see S_AC).
+    reg         ac_far;
     reg         hold;
     always @(*) begin
         if (hold) wskip = skq;
-        else if (st[6] && wcount[6:5] != 2'd0) wskip = first1 ? 6'd2 : t_fskip;
+        else if (st[6] && !ac_far && wcount[6:5] != 2'd0) wskip = first1 ? 6'd2 : t_fskip;
         else wskip = 6'd0;
     end
     always @(*) begin
         wslow = 6'd0;
-        if (st[6]) begin
+        if (st[6] && !ac_far) begin
             // The end of the stream, fewer than 32 bits left: S_AC too
             // goes through `skq`, clamped there to what the window holds,
             // so that its own path never asks for more and the window
@@ -659,6 +662,7 @@ module mpeg2_dec #(
             disp_w <= 12'd0; disp_h <= 12'd0;
             status <= 8'd0;
             sset <= 5'd0;
+            ac_far <= 1'b0;
             qsc <= 5'd0; mb_row <= 8'd0; mx <= 8'd0; my <= 8'd0;
             sl_first <= 1'b0; incr <= 7'd0; mba_q <= 6'd0; nskip <= 7'd0;
             m_q <= 1'b0; m_f <= 1'b0; m_b <= 1'b0; m_p <= 1'b0; m_i <= 1'b0;
@@ -1174,8 +1178,18 @@ module mpeg2_dec #(
             // ---------------------------------------------------------- blocks
             S_BLK: begin
                 if (bk == 3'd6) begin
-                    st <= S_MBA;
+                    st <= pic_bad ? S_ERR : S_MBA;
                 end else if (!pat[3'd5 - bk]) begin
+                    bk <= bk + 3'd1;
+                end else if (c_ready && !c_done && pic_bad) begin
+                    // A block of a macroblock abandoned at an earlier one
+                    // (corrupt data): ended empty, read from nothing, so
+                    // that the reconstruction, which waits for every coded
+                    // block of the descriptor, finishes the macroblock.
+                    // (As first written the parser left for S_ERR at the
+                    // damaged block, and the picture never ended.)
+                    c_done <= 1'b1;
+                    blk_mm <= 1'b0;
                     bk <= bk + 3'd1;
                 end else if (c_ready && !c_done) begin
                     // (Not in the cycle c_done is seen: the bank flips at
@@ -1210,7 +1224,20 @@ module mpeg2_dec #(
                 first <= 1'b0;
                 st <= S_AC;
             end
-            S_AC: if (full32) begin
+            S_AC: if (ac_far) begin
+                // The code before ran past the 64th coefficient. It was
+                // consumed, and its level given to `coef_iq` at a place
+                // wrapped round, in a picture now abandoned; nothing more
+                // is consumed. (As first written the comparison of the
+                // run with what is left decided this in the cycle the code
+                // was read, through the state and `status`: 10.10 ns of 10
+                // into `st` in `gpu2d`'s build.)
+                ac_far <= 1'b0;
+                sset[3] <= 1'b1;
+                pic_bad <= 1'b1;
+                drain <= 2'd3;
+                st <= S_BEND;
+            end else if (full32) begin
                 lv_ovr <= 1'b0;
                 if (first1) begin
                     // run 0, level 1, and the sign.
@@ -1228,12 +1255,8 @@ module mpeg2_dec #(
                 end else if (t_eob) begin
                     drain <= 2'd3;
                     st <= S_BEND;
-                end else if (t_esc ? esc_far : run_far) begin
-                    sset[3] <= 1'b1;
-                    pic_bad <= 1'b1;
-                    drain <= 2'd3;
-                    st <= S_BEND;
                 end else begin
+                    ac_far <= t_esc ? esc_far : run_far;
                     lv_valid <= 1'b1;
                     lv_first <= first;
                     lv_k <= t_esc ? k_esc : k_run;
@@ -1250,7 +1273,7 @@ module mpeg2_dec #(
                 c_done <= 1'b1;
                 blk_mm <= ~iq_par;
                 bk <= bk + 3'd1;
-                st <= pic_bad ? S_ERR : S_BLK;
+                st <= S_BLK;
             end
             S_ERR: begin
                 // The picture is abandoned; an anchor takes the references

@@ -29,6 +29,7 @@
 //! | `mpeg2_dec_decodes_the_corpus` | the RTL on every stream that decodes, all three comparisons, display order, ports and display stalling |
 //! | `mpeg2_dec_cycles_a_macroblock` | prints the rate, counted in cycles |
 //! | `mpeg2_dec_refuses_what_it_does_not_decode` | field prediction, MPEG-1, 4:2:2, a field picture (a stream's picture_structure rewritten): the status bit each raises, nothing of it shown |
+//! | `mpeg2_dec_refuses_a_run_past_the_block` | a bit flipped so that a run passes the 64th coefficient: status bit 3, and what is shown the model's |
 //! | `ffmpeg_decodes_the_corpus_as_committed` | the committed decodes are what the ffmpeg here writes (skips without ffmpeg) |
 //! | `fault_*` | that the comparisons fail when the RTL is wrong |
 
@@ -207,6 +208,9 @@ struct Decoded {
 thread_local! {
     /// `Decoded::plus16`, counted while `model` runs.
     static PLUS16: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Slices abandoned for corrupt data, and of them those abandoned for
+    /// a run past the 64th coefficient, while `model` runs.
+    static CORRUPT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// The picture-level parameters.
@@ -294,6 +298,7 @@ fn block(
         first = false;
         n += run;
         if n > 63 {
+            CORRUPT.with(|c| c.set((c.get().0, c.get().1 + 1)));
             return None;
         }
         let at = scan[n];
@@ -384,6 +389,7 @@ fn model(data: &[u8], idct: &dyn Fn(&[i32; 64]) -> [i32; 64], tw: usize, th: usi
         plus16: 0,
     };
     PLUS16.with(|c| c.set(0));
+    CORRUPT.with(|c| c.set((0, 0)));
     let (mut hsize, mut vsize, mut prog) = (0usize, 0usize, true);
     let (mut seq_hdr, mut seq_ok) = (false, false);
     let mut wi = DEFAULT_INTRA;
@@ -568,6 +574,9 @@ fn model(data: &[u8], idct: &dyn Fn(&[i32; 64]) -> [i32; 64], tw: usize, th: usi
                     (mbw, mbh),
                 );
                 if let Err(bit) = ok {
+                    if bit == 8 {
+                        CORRUPT.with(|c| c.set((c.get().0 + 1, c.get().1)));
+                    }
                     out.status |= bit;
                     cur_bad = true;
                     if cur_anchor {
@@ -1251,6 +1260,72 @@ fn mpeg2_dec_refuses_what_it_does_not_decode() {
     }
 }
 
+/// A run past the 64th coefficient (corrupt data, which 7.2.2.1's
+/// syntax cannot hold), made by flipping one bit of `ip_64x48`'s first
+/// I picture: bits 440 and 443 of the file, two flips after which the
+/// model abandons a slice for that reason and no other (it asserts so).
+/// The RTL must refuse each with status bit 3 and show exactly what the
+/// model shows: the rest of the stream decodes, and the P pictures
+/// after the damaged I picture are refused with bit 4.
+///
+/// Would catch: the run not refused, where the block carrying on changes
+/// what is shown (bit 443 does: found by trying the fault below on each
+/// such flip in turn; at bit 440 the damaged block fails anyway a code
+/// later); a macroblock abandoned at a damaged block left unfinished,
+/// which stops the decoder (both bits); the damaged picture offered.
+/// Would not catch: one code more or less consumed after the run, which
+/// the search for the next start code hides unless that code holds it.
+#[test]
+fn mpeg2_dec_refuses_a_run_past_the_block() {
+    for r in run_past_the_block(&[]) {
+        println!("{}", r.unwrap_or_else(|e| panic!("{e}")));
+    }
+}
+
+/// `mpeg2_dec_refuses_a_run_past_the_block`'s two streams through the
+/// RTL with `patches`.
+fn run_past_the_block(patches: &[Patch<'_>]) -> Vec<Result<String, String>> {
+    let clean = stream("ip_64x48");
+    let d = mpeg2_design(patches);
+    [440usize, 443]
+        .iter()
+        .map(|&bit| {
+            let mut data = clean.clone();
+            data[bit / 8] ^= 0x80 >> (bit % 8);
+            let want = model(&data, &idct_model, LAYOUT.tw as usize, LAYOUT.th as usize);
+            let (slices, far) = CORRUPT.with(std::cell::Cell::get);
+            assert!(
+                far > 0 && far == slices && want.status & 8 != 0,
+                "bit {bit}: the model abandons {slices} slice(s), {far} for a run past the block"
+            );
+            let got = run(d, &data, STALLING).map_err(|e| format!("bit {bit}: {e}"))?;
+            if got.status != u64::from(want.status) {
+                return Err(format!(
+                    "bit {bit}: status {:#04x}, the model {:#04x}",
+                    got.status, want.status
+                ));
+            }
+            if got.shown.len() != want.frames.len() {
+                return Err(format!(
+                    "bit {bit}: {} pictures shown, the model {}",
+                    got.shown.len(),
+                    want.frames.len()
+                ));
+            }
+            for (k, ((_, _, g), w)) in got.shown.iter().zip(&want.frames).enumerate() {
+                if *g != w.i420() {
+                    return Err(format!("bit {bit}: picture {k} differs from the model"));
+                }
+            }
+            Ok(format!(
+                "bit {bit} flipped: status {:#04x}, {} pictures shown (the model agrees)",
+                got.status,
+                got.shown.len()
+            ))
+        })
+        .collect()
+}
+
 /// The committed decodes against what the ffmpeg here writes. Skips
 /// without ffmpeg.
 #[test]
@@ -1354,5 +1429,49 @@ fn fault_plus_16_as_minus_16() {
             "mvneg <= mcode[4] & ~((mcode == 5'b10000) & ~peek[21]);",
             "mvneg <= mcode[4];",
         ),
+    );
+}
+
+/// A run past the 64th coefficient not refused: its level placed where
+/// the run wraps to and the block carried on.
+#[test]
+fn fault_run_past_the_block_taken() {
+    let patch = (
+        "mpeg2_dec.v",
+        "ac_far <= t_esc ? esc_far : run_far;",
+        "ac_far <= 1'b0;",
+    );
+    let errs: Vec<String> = run_past_the_block(&[patch])
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    assert!(
+        !errs.is_empty(),
+        "a run past the block taken: still decodes as the model"
+    );
+    println!("a run past the block taken: {}", errs.join("; "));
+}
+
+/// The blocks after a damaged one left unsent, as the decoder was until
+/// 10 December 2026: the reconstruction waits for them and the picture
+/// never ends.
+#[test]
+fn fault_abandoned_macroblock_left_unfinished() {
+    let patch = (
+        "mpeg2_dec.v",
+        "bk <= bk + 3'd1;\n                st <= S_BLK;",
+        "bk <= bk + 3'd1;\n                st <= pic_bad ? S_ERR : S_BLK;",
+    );
+    let errs: Vec<String> = run_past_the_block(&[patch])
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    assert!(
+        !errs.is_empty(),
+        "an abandoned macroblock left unfinished: still decodes as the model"
+    );
+    println!(
+        "an abandoned macroblock left unfinished: {}",
+        errs.join("; ")
     );
 }
