@@ -63,6 +63,7 @@ Neither the sources nor anything built from them is committed.
 | `0x1000_0000` | 16550 UART | registers a byte apart (`reg-shift` 0) |
 | `0x1001_0000` | H.264 decoder, 4 KiB window | `h264_accel`'s registers when `EN_H264_ACCEL` builds it; otherwise it reads zero ([The H.264 decoder](#the-h264-decoder)) |
 | `0x1002_0000` | GPU, 4 KiB window | `gpu2d`'s registers ([The GPU](#the-gpu)) |
+| `0x1003_0000` | TRNG, 4 KiB window | `trng`'s registers when `EN_TRNG` builds it (the default); otherwise it reads zero ([The random number generator](#the-random-number-generator)) |
 | `0x8000_0000` | RAM: the RTL decodes 64 MiB (`RAM_ABITS` = 26), and the simulations answer all of it; the device tree says the target board's 32 MiB | the `ram_i_*` and `ram_d_*` ports |
 | `0x8125_8000` | of which 1 MiB, `disabled` | `h264_accel`'s frames, reserved only by a build with it |
 | `0x8135_8000` | of which 2.53 MiB reserved | the GPU's MPEG-2 slots (`reserved-memory`, `no-map`) |
@@ -81,7 +82,8 @@ Interrupts: `msip[0]` and `mtip[0]` are the core's `irq_software` and
 `irq_timer`; PLIC context 0 (hart 0 in M) is `irq_external` and context
 1 (hart 0 in S) is `irq_s_external`; the UART's `irq` is PLIC source 10,
 which is UART0's line on `virt` too, `h264_accel`'s is source 11 (held
-low when it is not built), and the GPU's is source 12, a level. The
+low when it is not built), the GPU's is source 12, and the TRNG's is
+source 13 (held low when it is not built), both levels. The
 core's `mtime` input is the CLINT's counter, which counts every clock
 (`TICK_DIV` = 1).
 
@@ -129,6 +131,7 @@ the committed file to be exactly that; `UPDATE_EXPECT=1` rewrites it.
 | `interrupt-controller@c000000` | `"sifive,plic-1.0.0", "riscv,plic0"` | the register map `riscv_plic` implements, under the specific name first and the generic one second, as the binding asks. Both strings are in the match tables of OpenSBI v1.9's `fdt_irqchip_plic` and Linux 7.3.8's `irq-sifive-plic` (read in the source). Contexts: `<&cpu0_intc 11>` (M), `<&cpu0_intc 9>` (S) |
 | `serial@10000000` | `"ns16550a"` | the part `uart16550` imitates: FIFOs that work, which `ns16550` (no `a`) would tell a driver not to trust. In the match tables of OpenSBI v1.9's `uart8250` and Linux 7.3.8's `8250_of`, where it selects `PORT_16550A` (read in the source) |
 | `gpu@10020000` | `"reticle,gpu2d"` | `gpu2d` and nothing else claims to be it (`gpu` is in the Devicetree Specification's list of generic node names: quoted, not checked). `reg` is the 4 KiB window, `interrupts` = `<12>` on the PLIC, `memory-region` the three reserved nodes below with `memory-region-names` `"display"`, `"jpeg"` and `"mpeg2"`. Nothing in OpenSBI or mainline Linux matches it; this repository's DRM driver, [`sw/linux/gpu2d`](sw/linux/gpu2d/README.md) ([The Linux driver for the GPU](#the-linux-driver-for-the-gpu)), does, and finds its regions by name (`"display"`, `"jpeg"`, `"mpeg2"`, `"h264"`). `sw/gpu_demo.c` and `sw/album.c` find the device and its regions, by name, through this node, and the GPU tests check what they found |
+| `rng@10030000` | `"reticle,trng"` | `trng` and nothing else claims to be it (`rng` is the Devicetree Specification's generic name for a random number generator: quoted, not checked). `reg` is the 4 KiB window, `interrupts` = `<13>` on the PLIC. Nothing in OpenSBI or mainline Linux matches it; [`sw/linux/trng`](sw/linux/trng/README.md) does |
 | `reserved-memory/gpu-display@818b0000` | none | 7.3 MiB, `no-map`: two 720 x 1280 RGB565 framebuffers (1 843 200 bytes each), two photo surfaces of 768 x 1280 (1 966 080 bytes each) and the 4 KiB command ring, which the kernel must neither use nor map cacheable (the GPU reads them behind any cache). No `compatible`: it is not a `shared-dma-pool` until a driver wants `dma_alloc_coherent` from it |
 | `reserved-memory/gpu-jpeg@815e0000` | none | 2.8 MiB, `no-map`: JPEG's 2 slots at its layout in the board build, 24 x 40 tiles, 1 440 KiB a slot |
 | `reserved-memory/gpu-mpeg2@81358000` | none | 2.53 MiB, `no-map`: MPEG-2's 4 slots at its own layout, 23 x 18 tiles, 648 KiB a slot. No region for H.264: the board's build has none in the GPU ([The board's memory](#the-boards-memory)) |
@@ -1244,6 +1247,42 @@ node with `reg`, `interrupts` on the PLIC and three named
 each decoder's slots, which the kernel must neither use nor map
 cacheable. The driver itself is not written.
 
+## The random number generator
+
+`ip/crypto/trng` at `0x1003_0000`, PLIC source 13, built when `EN_TRNG`
+is 1, **which is the default**: without it nothing in the system has any
+entropy (the core has no Zkr), and it costs no master port and about
+3 550 LUT6 of the XC7A100T's 63 400 (its README, §10). Its README is the
+account: ring oscillators, SP 800-90B's health tests, SHA-256
+conditioning, the registers, and **§8, the measurement of one part's
+entropy — a Basys 3's XC7A35T on one day, 0.818 bits per raw sample —
+which is all that is known about whether it is random**.
+
+- **`rv64_soc` builds the rings**; `rv64_soc_sim` and
+  `rv64_soc_sim_h264` set `TRNG_STANDIN_NOT_ENTROPY` and build the
+  block's deterministic simulation stand-in instead, a raw sample a clock
+  (`TRNG_DIV` 1). The stand-in says so in `VERSION[31]`;
+  `the_project_resolves_and_elaborates` checks the board build has eight
+  rings and no stand-in.
+- **The Zkr-shaped seed port is not connected**: `rv64imac` has no `seed`
+  CSR (0x015) yet. When it has, `rv64_soc` wires `seed` and `seed_rd`
+  (the comment at the instance says where).
+- **`trng::the_core_reads_words_from_the_trng`**: a program assembled in
+  the test reads the TRNG's ID and VERSION, sets PLIC source 13 for
+  context 0 and `CTRL = EN | IE`, spins on `mip.MEIP`, claims 13, and
+  reads four words from DATA, on the compiled engine (2 316 clocks).
+  **`trng::the_two_engines_agree_on_the_system_with_the_trng`** runs the
+  same program on `rv64_soc_sim` on both engines side by side, every net
+  and memory element compared every clock (2 316 clocks, 5 929 nets, 30
+  million values, under two seconds).
+- **Linux**: [`sw/linux/trng`](sw/linux/trng/README.md) is a `hw_random`
+  driver, built into a kernel by `tools/rv64_soc_build.sh linux-trng`;
+  `trng::linux_reads_the_trng_through_dev_hwrng` boots it on
+  `rv64_soc_sim` and reads `/dev/hwrng` from `/init`. The driver's README
+  says what that run showed: the driver bound, registered the stand-in
+  only because the command line allowed it, and `/dev/hwrng` gave 64
+  bytes (27.25 million clocks, an hour).
+
 ## Testing
 
 ```sh
@@ -1252,7 +1291,9 @@ cargo test --features ip,verilog,sim --test rv64_soc
 
 | Test | Needs | What it shows |
 |---|---|---|
-| `the_project_resolves_and_elaborates` | — | the manifest builds from the six library packages it names, the devices' own dependencies, and `rtl/rv64_soc.v`: the board's build |
+| `the_project_resolves_and_elaborates` | — | the manifest builds from the seven library packages it names, the devices' own dependencies, and `rtl/rv64_soc.v`: the board's build, whose TRNG is its eight rings and not the simulation stand-in |
+| `trng::the_core_reads_words_from_the_trng`, `trng::the_two_engines_agree_on_the_system_with_the_trng` | — | [The random number generator](#the-random-number-generator) |
+| `trng::linux_reads_the_trng_through_dev_hwrng` (`#[ignore]`, about an hour) | `tools/rv64_soc_build.sh linux-trng` | the same section |
 | `the_ram_arbiter_keeps_its_policy_for_any_number_of_masters` | — | [The arbiter](#the-arbiter) |
 | `the_display_keeps_its_margin_beside_a_busy_core` | — | [The arbiter](#the-arbiter): no line late with the GPU first, lines late with round robin; two frames each, 2 s. `the_display_margin_measured_longer` (`#[ignore]`, 10 s) is the table |
 | `the_gpu_h264_option_builds` | — | `rv64_soc_sim` with `GPU_H264` = 1: it elaborates, the compiled engine takes it, and `DEC_PARAMS` read by the core says JPEG, MPEG-2 and H.264 with 3, 5 and 6 slots. H.264 through the GPU is not decoded in this system (`tests/ip_gpu2d.rs` decodes it through the GPU alone) |

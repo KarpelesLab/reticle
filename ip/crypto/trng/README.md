@@ -83,7 +83,7 @@ table reading the last stage and the enable, and each table's truth table
 an inverter (a NAND for stage 0, a constant one with the enable low):
 **3, 5, 7, 11, 13, 17, 19 and 23 stages, 98 tables, every ring a closed
 loop** (CHECKED). The flow's own bitstream check on the same build:
-**220 388 set bits decoded over 1 958 tiles, 0 unexplained, and the
+**211 888 set bits decoded over 1 695 tiles, 0 unexplained, and the
 interconnect arcs they select exactly the router's**, ring arcs included
 (CHECKED). The same holds for the Basys 3 measurement design of §8, whose
 rings `check_rings.py` also found closed.

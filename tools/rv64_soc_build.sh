@@ -19,7 +19,7 @@
 #
 # and none of it is ever committed.
 #
-# Usage: tools/rv64_soc_build.sh [opensbi | init | linux | linux-gpu2d | all]
+# Usage: tools/rv64_soc_build.sh [opensbi | init | linux | linux-gpu2d | linux-trng | all]
 #        (default all, which is opensbi, init and linux)
 #
 # The kernel is the heavy part: it runs `nice make -j$JOBS` (JOBS defaults
@@ -214,11 +214,64 @@ EOF
     echo "built: $out/opensbi_linux_gpu2d.bin"
 }
 
+# linux-trng (not part of `all`): the kernel with the hwrng driver of
+# examples/rv64_soc/sw/linux/trng, built the way linux-gpu2d is, in a
+# hard-linked copy of the tree (drivers/char/hw_random's Kconfig and
+# Makefile replaced by copies with a line appended), and its /init:
+#       trng_init                  its /init (sw/linux/trng/trng_test.c)
+#       opensbi_linux_trng.bin     OpenSBI FW_PAYLOAD with that kernel
+build_linux_trng() {
+    need "$cache/linux/$LINUX"
+    local pristine=$cache/linux/$LINUX
+    local src=$work/linux-trng-src
+    local dir=$work/linux-trng
+    local tsw=$sw/linux/trng
+    if [ ! -f "$src/Makefile" ]; then
+        rm -rf "$src.tmp"
+        cp -al "$pristine" "$src.tmp"
+        mv "$src.tmp" "$src"
+    fi
+    local hw=$src/drivers/char/hw_random
+    rm -f "$hw/Kconfig" "$hw/Makefile"
+    cp "$pristine/drivers/char/hw_random/Kconfig" "$hw/Kconfig"
+    cp "$pristine/drivers/char/hw_random/Makefile" "$hw/Makefile"
+    # After the file's `if HW_RANDOM ... endif`; the option depends on
+    # HW_RANDOM itself.
+    echo 'source "drivers/char/hw_random/reticle-trng/Kconfig"' >> "$hw/Kconfig"
+    echo 'obj-$(CONFIG_HW_RANDOM_RETICLE_TRNG) += reticle-trng/' >> "$hw/Makefile"
+    rm -rf "$hw/reticle-trng"
+    mkdir -p "$hw/reticle-trng"
+    cp "$tsw/Kconfig" "$tsw/Makefile" "$tsw/reticle-trng.c" "$hw/reticle-trng/"
+
+    clang --target=riscv64-unknown-linux-gnu -march=rv64imac -mabi=lp64 \
+        -nostdlib -static -ffreestanding -fno-pic -fuse-ld=lld -O2 \
+        -Wall -Wextra -Werror -o "$out/trng_init" "$tsw/trng_test.c"
+    cat > "$work/initramfs-trng.list" <<EOF
+dir /dev 0755 0 0
+nod /dev/console 0600 0 0 c 5 1
+nod /dev/hwrng 0600 0 0 c 10 183
+file /init $out/trng_init 0755 0 0
+EOF
+    mkdir -p "$dir"
+    cat "$sw/linux.config" "$tsw/trng.config" > "$work/linux-trng.config"
+    echo "CONFIG_INITRAMFS_SOURCE=\"$work/initramfs-trng.list\"" >> "$work/linux-trng.config"
+    local args=(-C "$src" O="$dir" ARCH=riscv LLVM=1)
+    KCONFIG_ALLCONFIG="$work/linux-trng.config" nice make "${args[@]}" allnoconfig
+    taken "$work/linux-trng.config" "$dir/.config"
+    nice make "${args[@]}" W=1 drivers/char/hw_random/reticle-trng/reticle-trng.o
+    nice make "${args[@]}" -j"$JOBS" Image
+    opensbi_make "$work/opensbi-linux-trng" FW_PAYLOAD_PATH="$dir/arch/riscv/boot/Image"
+    cp "$work/opensbi-linux-trng/platform/generic/firmware/fw_payload.bin" \
+        "$out/opensbi_linux_trng.bin"
+    echo "built: $out/opensbi_linux_trng.bin"
+}
+
 case ${1:-all} in
     opensbi) build_opensbi ;;
     init) build_init ;;
     linux) build_linux ;;
     linux-gpu2d) build_linux_gpu2d ;;
+    linux-trng) build_linux_trng ;;
     all) build_opensbi; build_init; build_linux ;;
-    *) echo "usage: $0 [opensbi | init | linux | linux-gpu2d | all]" >&2; exit 2 ;;
+    *) echo "usage: $0 [opensbi | init | linux | linux-gpu2d | linux-trng | all]" >&2; exit 2 ;;
 esac

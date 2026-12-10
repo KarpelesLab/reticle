@@ -303,3 +303,55 @@ fn the_two_engines_agree_on_the_system_with_the_trng() {
     );
     check_results(&|k| ram[RESULTS / 8 + k]);
 }
+
+/// OpenSBI and Linux with `sw/linux/trng`'s driver built in, on
+/// `rv64_soc_sim` (whose TRNG is the stand-in: the kernel's command line
+/// says `allow_standin=1`), to `/init` reading 64 bytes from `/dev/hwrng`.
+/// Needs `tools/rv64_soc_build.sh linux-trng`; about an hour of a release
+/// build. `RETICLE_RV64_SOC_CYCLES` caps it (default 60 million).
+///
+/// Would catch: the driver not binding to the node, refusing the device,
+/// the framework not registering it, a read of `/dev/hwrng` that fails or
+/// returns short, or zeros. Would not catch: anything about entropy (the
+/// bytes are the stand-in's), or a quality the kernel credits wrongly.
+#[test]
+#[ignore = "runs for about an hour: Linux to /init reading /dev/hwrng"]
+fn linux_reads_the_trng_through_dev_hwrng() {
+    let Some(dir) = example() else { return };
+    let Some(firmware) = super::image(
+        "opensbi_linux_trng.bin",
+        "tools/rv64_soc_build.sh linux-trng",
+    ) else {
+        return;
+    };
+    let design = design_of(&dir, Some(Top::Sim));
+    let mut soc = Soc::with(&design, &dir, Top::Sim, Pace::Now);
+    soc.load(0, &firmware);
+    let cap = super::limit("RETICLE_RV64_SOC_CYCLES", 60_000_000);
+    let start = Instant::now();
+    let mut found = false;
+    while soc.cycles < cap {
+        if soc.run_until("trng init: done", 2_000_000.min(cap - soc.cycles)) {
+            found = true;
+            break;
+        }
+        println!("[pc {:#x}] {}", soc.pc(), soc.rate(start));
+    }
+    let text = soc.console_text();
+    println!("{text}");
+    println!("{}; {}", soc.rate(start), super::memory_use());
+    assert!(found, "/init did not finish within {cap} clocks");
+    assert!(
+        text.contains("SIMULATION STAND-IN: NOT ENTROPY"),
+        "the driver did not say what it registered:\n{text}"
+    );
+    let line = text
+        .lines()
+        .find_map(|l| l.trim_end().strip_prefix("trng init: /dev/hwrng "))
+        .unwrap_or_else(|| panic!("no bytes from /dev/hwrng:\n{text}"));
+    assert_eq!(line.len(), 128, "64 bytes in hex: {line}");
+    assert!(
+        line.chars().any(|c| c != '0'),
+        "/dev/hwrng gave zeros: {line}"
+    );
+}

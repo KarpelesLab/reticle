@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only OR MIT
+#
+# Copied by tools/rv64_soc_build.sh (linux-trng) into a copy of the kernel
+# tree as drivers/char/hw_random/reticle-trng/Kconfig, and sourced from
+# drivers/char/hw_random/Kconfig there.
+config HW_RANDOM_RETICLE_TRNG
+	tristate "Reticle ring-oscillator TRNG"
+	depends on HW_RANDOM && OF && HAS_IOMEM
+	help
+	  The true random number generator of Reticle's IP library
+	  (ip/crypto/trng), as the examples/rv64_soc system builds it at
+	  "reticle,trng": ring oscillators, NIST SP 800-90B health tests and
+	  SHA-256 conditioning, read through /dev/hwrng and fed to the
+	  kernel's entropy pool.
