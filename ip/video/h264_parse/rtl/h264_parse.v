@@ -1359,9 +1359,6 @@ module h264_parse #(
     // token that read's state emitted, if any, goes out first, from bits
     // that were not there.
     wire overrun = (short || cab_short) && (st_q != S_ERR) && (st_q != S_DROP) && (st_q != S_NAL);
-    // The state machine's case below is entered on this.
-    wire p_adv = go && !overrun && !cab_err && !(rt == RT_UE && ue_long);
-
     reg        cons_cav_q;
     // Only a reading state's second phase consumes, so `consume` is a
     // function of registers and of the output slot: the bit reader's next
@@ -1681,6 +1678,7 @@ module h264_parse #(
                     // se(v) of it where it finds a short code's
                     // (`p_sel`). Until 10 December 2026 `S_LONG3` worked
                     // both out, a cycle more.
+                    long_p1_q <= long_p1;
                     long_ok_q <= 1'b1;
                     st_q      <= ret_q;
                 end
@@ -1688,6 +1686,8 @@ module h264_parse #(
                 // ---------------------------------------------------------
                 // Sequence parameter set, 7.3.2.1.1
                 S_SPS_PROF: begin
+                    s_prof <= uval[23:16];
+                    s_lvl  <= uval[7:0];
                     s_cf   <= 2'd1; s_bdy <= 3'd0; s_bdc <= 3'd0;
                     s_scal <= 1'b0; s_bad <= 1'b0; s_lmpoc <= 5'd0; s_dpoaz <= 1'b0;
                     s_ncyc <= 8'd0; s_onrp <= 24'sd0; s_ottb <= 24'sd0;
@@ -1695,6 +1695,7 @@ module h264_parse #(
                     st_q <= S_SPS_ID;
                 end
                 S_SPS_ID: begin
+                    s_id <= uev[4:0];
                     if (uev > 32'd31)
                         st_q <= S_DROP;
                     else case (s_prof)
@@ -1747,6 +1748,7 @@ module h264_parse #(
                         st_q <= S_SPS_LMFN;
                 end
                 S_SPS_LMFN: begin
+                    s_lmfn <= uev[4:0] + 5'd4;
                     if (uev > 32'd12) st_q <= S_DROP; else st_q <= S_SPS_POCT;
                 end
                 S_SPS_POCT: begin
@@ -1800,6 +1802,7 @@ module h264_parse #(
                     if (cyc_q == 8'd1) st_q <= S_SPS_MAXR;
                 end
                 S_SPS_MAXR: begin
+                    s_maxref <= uev[4:0];
                     if (uev > 32'd16) st_q <= S_DROP; else st_q <= S_SPS_GAPS;
                 end
                 S_SPS_GAPS: begin
@@ -1807,10 +1810,12 @@ module h264_parse #(
                     st_q <= S_SPS_W;
                 end
                 S_SPS_W: begin
+                    s_w <= uev[11:0] + 12'd1;
                     if (uev >= MAX_W_MBS) s_bad <= 1'b1;
                     st_q <= S_SPS_H;
                 end
                 S_SPS_H: begin
+                    s_h <= uev[11:0] + 12'd1;
                     if (uev > 32'd4094) s_bad <= 1'b1;
                     st_q <= S_SPS_FMO;
                 end
@@ -1885,10 +1890,12 @@ module h264_parse #(
                 // ---------------------------------------------------------
                 // Picture parameter set, 7.3.2.2
                 S_PPS_ID: begin
+                    p_id <= uev[7:0];
                     p_bad <= 1'b0; p_fmo <= 1'b0; p_t8 <= 1'b0; p_scal <= 1'b0;
                     if (uev > PPS_IDS - 1) st_q <= S_DROP; else st_q <= S_PPS_SPS;
                 end
                 S_PPS_SPS: begin
+                    p_sps <= uev[4:0];
                     if (uev > 32'd31) st_q <= S_DROP; else st_q <= S_PPS_ENT;
                 end
                 S_PPS_ENT: begin p_cabac <= uval[0]; st_q <= S_PPS_BFP; end
@@ -1913,12 +1920,14 @@ module h264_parse #(
                 S_PPS_WB: begin p_wb <= uval[1:0]; st_q <= S_PPS_QP; end
                 S_PPS_QP: begin
                     // pic_init_qp_minus26: -26..25 for 8-bit video.
+                    p_qp <= sev[5:0] + 6'd26;
                     if (!fits(sev, 6'd6) || $signed(sev) < -26 || $signed(sev) > 25)
                         p_bad <= 1'b1;
                     st_q <= S_PPS_QS;
                 end
                 S_PPS_QS:  st_q <= S_PPS_CQP;
                 S_PPS_CQP: begin
+                    p_cqp  <= sev[4:0];
                     p_cqp2 <= sev[4:0];
                     if ($signed(sev) < -12 || $signed(sev) > 12) p_bad <= 1'b1;
                     st_q <= S_PPS_DFC;
@@ -1956,6 +1965,7 @@ module h264_parse #(
                 // ---------------------------------------------------------
                 // Slice header, 7.3.3
                 S_SH_FIRST: begin
+                    first_q <= uev[15:0];
                     if (uev > 32'd65535) fail(E_SYNTAX, 16'd0); else st_q <= S_SH_TYPE;
                 end
                 S_SH_TYPE: begin
@@ -1963,6 +1973,7 @@ module h264_parse #(
                     if (uev > 32'd9) fail(E_SYNTAX, 16'd0); else st_q <= S_SH_PPS;
                 end
                 S_SH_PPS: begin
+                    pps_id_q <= uev[7:0];
                     pps_ra_q <= uev[7:0];
                     if (uev > 32'd255) fail(E_SYNTAX, 16'd0);
                     // An id this build keeps no store for: refused, and
@@ -2019,6 +2030,7 @@ module h264_parse #(
                         st_q <= S_SH_FN;
                 end
                 S_SH_FN: begin
+                    fn_q   <= uval[15:0];
                     npoc_q <= 2'd0;
                     cii_q  <= 2'd0;
                     if (idr_q) st_q <= S_SH_IDR;
@@ -2056,6 +2068,7 @@ module h264_parse #(
                 end
                 S_E_DIMS: begin
                     emit(8'h01, {a_w, a_h});
+                    pic_pps_q   <= pps_id_q;
                     pic_pscal_q <= ap_scal;
                     st_q <= S_E_INFO;
                 end
@@ -2271,6 +2284,7 @@ module h264_parse #(
                 end
                 S_SH_QPD: begin
                     // SliceQPY = 26 + pic_init_qp_minus26 + slice_qp_delta.
+                    sqp_q <= ap_qp + sev[5:0];
                     if ($signed(sev) < -$signed({26'd0, ap_qp}) ||
                         $signed(sev) > 51 - $signed({26'd0, ap_qp}))
                         fail(E_SYNTAX, 16'd0);
@@ -2630,28 +2644,6 @@ module h264_parse #(
                     st_q <= S_DROP;
                 endcase
             end
-
-            // Fields of a parameter set or a slice header that one state
-            // writes, each by an enable of its own: written inside the
-            // case, each bit had a choice between itself and its value
-            // too (until 10 December 2026). `p_adv` is the condition the
-            // case is under.
-            if (p_adv && st_q == S_LONG2) long_p1_q <= long_p1;
-            if (p_adv && st_q == S_SPS_PROF) begin s_prof <= uval[23:16]; s_lvl <= uval[7:0]; end
-            if (p_adv && st_q == S_SPS_ID) s_id <= uev[4:0];
-            if (p_adv && st_q == S_SPS_W) s_w <= uev[11:0] + 12'd1;
-            if (p_adv && st_q == S_SPS_H) s_h <= uev[11:0] + 12'd1;
-            if (p_adv && st_q == S_SPS_MAXR) s_maxref <= uev[4:0];
-            if (p_adv && st_q == S_SPS_LMFN) s_lmfn <= uev[4:0] + 5'd4;
-            if (p_adv && st_q == S_SH_FIRST) first_q <= uev[15:0];
-            if (p_adv && st_q == S_SH_PPS) pps_id_q <= uev[7:0];
-            if (p_adv && st_q == S_SH_FN) fn_q <= uval[15:0];
-            if (p_adv && st_q == S_PPS_ID) p_id <= uev[7:0];
-            if (p_adv && st_q == S_PPS_SPS) p_sps <= uev[4:0];
-            if (p_adv && st_q == S_PPS_QP) p_qp <= sev[5:0] + 6'd26;
-            if (p_adv && st_q == S_PPS_CQP) p_cqp <= sev[4:0];
-            if (p_adv && st_q == S_SH_QPD) sqp_q <= ap_qp + sev[5:0];
-            if (p_adv && st_q == S_E_DIMS) pic_pps_q <= pps_id_q;
 
             // The context's one write (above, `cx_*`).
             for (cxk = 0; cxk < 16; cxk = cxk + 1) begin
