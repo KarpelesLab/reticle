@@ -122,6 +122,32 @@ module rv64imac #(
     // Svade walker, and menvcfg.ADUE reads 0 and is read-only. A fetch
     // walk may be speculative and never updates A/D either way.
     parameter        SVADU        = 0,
+    // Optional caches, off by default. ICACHE / DCACHE = 0 keeps today's
+    // direct bus — the netlist is then bit-identical to a core with no cache
+    // logic at all — while 1 splices a write-through cache
+    // (`rv64imac_icache` / `rv64imac_dcache`) between the pipeline's port and
+    // the module's `imem_*` / `dmem_*`, which stay the same handshake, so a
+    // memory or SoC on the far side is unchanged. The caches are transparent
+    // to RVFI: a cached build traces the same records as an uncached one.
+    parameter        ICACHE       = 0,
+    parameter        DCACHE       = 0,
+    // Each cache's geometry: sets, ways and doublewords per line, powers of
+    // two (see `rv64imac_cache`). The defaults are a 2-way, 64-set, 4-word
+    // line each — 4 KiB of data per cache.
+    parameter        ICACHE_SETS  = 64,
+    parameter        ICACHE_WAYS  = 2,
+    parameter        ICACHE_LINE  = 4,
+    parameter        DCACHE_SETS  = 64,
+    parameter        DCACHE_WAYS  = 2,
+    parameter        DCACHE_LINE  = 4,
+    // The uncacheable (device / MMIO) window, used only when DCACHE = 1: a
+    // data access whose physical address lies in it bypasses the D-cache,
+    // forwarding its byte lanes so device read side effects decode. The
+    // window is `DEV_BASE` masked by `DEV_MASK`; the default is a 4 KiB page
+    // at `0x1000_0000`, the platform's MMIO base. The I-cache treats every
+    // fetch as cacheable (code does not run from the device window).
+    parameter [63:0] DEV_BASE     = 64'h0000_0000_1000_0000,
+    parameter [63:0] DEV_MASK     = 64'hFFFF_FFFF_FFFF_F000,
     // 1 drives the `rvfi_*` ports; 0 ties them low.
     parameter        RVFI         = 0
 ) (
@@ -282,6 +308,22 @@ module rv64imac #(
     wire        wk_start_d;    // M starts a data walk now
     wire        m_req_raw;     // M wants the data port now
 
+    // The core's own memory ports. With the caches off these are the
+    // module's `imem_*` / `dmem_*` verbatim; with a cache on, the cache's
+    // hart-facing side. The pipeline drives and reads only these, so the
+    // splice below is the only thing that changes between the two builds.
+    wire [63:0] ci_addr;
+    wire        ci_req;
+    wire        ci_ready;
+    wire [63:0] ci_rdata;
+    wire [63:0] cd_addr;
+    wire        cd_req;
+    wire        cd_we;
+    wire [7:0]  cd_be;
+    wire [63:0] cd_wdata;
+    wire        cd_ready;
+    wire [63:0] cd_rdata;
+
     // -----------------------------------------------------------------
     // F: the fetch and its queue.
     // -----------------------------------------------------------------
@@ -308,14 +350,16 @@ module rv64imac #(
 
     wire [60:0] f_word = bus_busy ? bus_addr : f_pword;
     wire        f_want = ~bus_busy & (q_cnt <= 4'd4) & ~f_stop;
-    assign imem_addr = {f_word, 3'b000};
-    assign imem_req  = bus_busy | (f_want & f_iok);
+    // The core's own instruction port. When ICACHE = 0 it is the module's
+    // `imem_*` directly; when 1 the I-cache sits between the two (below).
+    assign ci_addr = {f_word, 3'b000};
+    assign ci_req  = bus_busy | (f_want & f_iok);
 
-    wire        f_done = imem_req & imem_ready;
+    wire        f_done = ci_req & ci_ready;
     wire        f_take = f_done & ~bus_stale & ~redirect;
     // A fetch aimed into a doubleword keeps the half-words from there on.
     wire [2:0]  f_n    = 3'd4 - {1'b0, f_pc[1:0]};
-    wire [63:0] f_data = imem_rdata >> {f_pc[1:0], 4'b0000};
+    wire [63:0] f_data = ci_rdata >> {f_pc[1:0], 4'b0000};
     wire        f_push = f_take | wk_ifault;
     wire [63:0] f_in   = wk_ifault ? 64'd0 : f_data;
     wire [3:0]  f_fl   = wk_ifault ? (4'b1111 >> f_pc[1:0]) : 4'b0000;
@@ -356,7 +400,7 @@ module rv64imac #(
             if (f_done) begin
                 bus_busy  <= 1'b0;
                 bus_stale <= 1'b0;
-            end else if (imem_req) begin
+            end else if (ci_req) begin
                 bus_busy <= 1'b1;
                 bus_addr <= f_word;
                 if (redirect) bus_stale <= 1'b1;
@@ -1218,7 +1262,7 @@ module rv64imac #(
     wire   st_canon   = wk_start_d ? m_canon : f_canon;
     wire [26:0] st_vpn = wk_start_d ? m_vpn_w : f_vpn;
 
-    wire [63:0] pte      = dmem_rdata;
+    wire [63:0] pte      = cd_rdata;
     wire [5:0]  pte_perm = {pte[7:6], pte[4:1]};
     wire        pte_leaf = pte[1] | pte[3];
     // Svnapot: bit 63 (N) names a NAPOT leaf. The only ratified encoding
@@ -1254,14 +1298,14 @@ module rv64imac #(
     wire        wk_ad_miss   = ~pte_perm[4] | (wk_store & ~pte_perm[5]);
     wire        wk_update    = adue & ~wk_src_i & leaf_perm_ok & wk_ad_miss;
 
-    wire        wk_rstep    = wk_busy & ~wk_wb & dmem_ready;      // a PTE read responded
+    wire        wk_rstep    = wk_busy & ~wk_wb & cd_ready;        // a PTE read responded
     wire        wk_goodleaf = ~pte_bad & pte_leaf & leaf_ok;      // a leaf usable as is
     wire        wk_towb     = wk_rstep & ~pte_bad & pte_leaf & wk_update;  // a leaf to update
     // The read stops at a bad PTE, a leaf, or level 0 reached.
     wire        wk_rend     = wk_rstep & (pte_bad | pte_leaf | (wk_lvl == 2'd0));
     // It faults when the stop is neither a usable leaf nor one to update.
     wire        wk_rfault   = wk_rend & ~wk_goodleaf & ~wk_towb;
-    wire        wk_wstep    = wk_wb & dmem_ready;                 // the A/D write responded
+    wire        wk_wstep    = wk_wb & cd_ready;                   // the A/D write responded
     // A TLB fill happens on a usable leaf read, or an A/D write completing.
     wire        wk_fill     = (wk_rstep & wk_goodleaf) | wk_wstep;
     // A walk ends in a fault now: an address that is not canonical (at the
@@ -1310,11 +1354,11 @@ module rv64imac #(
             if (redirect & wk_src_i) wk_stale <= 1'b1;
             if (wk_wb) begin
                 // The A/D write is in flight; the walk ends when it lands.
-                if (dmem_ready) begin
+                if (cd_ready) begin
                     wk_busy <= 1'b0;
                     wk_wb   <= 1'b0;
                 end
-            end else if (dmem_ready) begin
+            end else if (cd_ready) begin
                 if (wk_rend) begin
                     if (wk_towb) begin
                         // Set A (and D for a store) and write the PTE back.
@@ -1389,23 +1433,25 @@ module rv64imac #(
     );
 
     // ---- the data port: the walker's, or M's ---------------------------------
-    assign dmem_addr  = wk_busy ? {8'd0, wk_a, 3'b000} : {m_pa[63:3], 3'b000};
-    assign dmem_req   = wk_busy | m_req;
+    // The core's own data port. When DCACHE = 0 it is the module's `dmem_*`
+    // directly; when 1 the D-cache sits between the two (below).
+    assign cd_addr  = wk_busy ? {8'd0, wk_a, 3'b000} : {m_pa[63:3], 3'b000};
+    assign cd_req   = wk_busy | m_req;
     // The walker writes the updated PTE back during its Svadu A/D phase.
-    assign dmem_we    = wk_wb | (m_req & m_write);
+    assign cd_we    = wk_wb | (m_req & m_write);
     // The access's own byte lanes on reads as well as writes: a device
     // whose reads have side effects decodes them. A PTE access is all eight.
-    assign dmem_be    = wk_busy ? 8'hFF : m_be;
-    assign dmem_wdata = wk_wb ? wk_wr : (wk_busy ? 64'd0 : m_wdata);
+    assign cd_be    = wk_busy ? 8'hFF : m_be;
+    assign cd_wdata = wk_wb ? wk_wr : (wk_busy ? 64'd0 : m_wdata);
 
     wire [2:0]  m_off   = m_result[2:0];
-    wire [31:0] ld_word = m_off[2] ? dmem_rdata[63:32] : dmem_rdata[31:0];
+    wire [31:0] ld_word = m_off[2] ? cd_rdata[63:32] : cd_rdata[31:0];
     wire [15:0] ld_half = m_off[1] ? ld_word[31:16] : ld_word[15:0];
     wire [7:0]  ld_byte = m_off[0] ? ld_half[15:8]  : ld_half[7:0];
     reg  [63:0] ld_data;
     always @(*) begin
         if (m_amo) begin
-            ld_data = m_amo_w ? {{32{ld_word[31]}}, ld_word} : dmem_rdata;
+            ld_data = m_amo_w ? {{32{ld_word[31]}}, ld_word} : cd_rdata;
         end else begin
             case (m_f3)
                 3'b000:  ld_data = {{56{ld_byte[7]}}, ld_byte};
@@ -1414,7 +1460,7 @@ module rv64imac #(
                 3'b100:  ld_data = {56'd0, ld_byte};
                 3'b101:  ld_data = {48'd0, ld_half};
                 3'b110:  ld_data = {32'd0, ld_word};
-                default: ld_data = dmem_rdata;
+                default: ld_data = cd_rdata;
             endcase
         end
     end
@@ -1437,7 +1483,7 @@ module rv64imac #(
     // the pipeline; the flush itself is below.
     wire m_serial  = m_sfence | m_satp_w;
     wire m_done    = m_valid & ~m_trap
-                   & (m_mem ? (m_xok & (~m_sc | sc_chk) & (~m_asks | (m_req & dmem_ready & (~m_rmw | amo_ph))))
+                   & (m_mem ? (m_xok & (~m_sc | sc_chk) & (~m_asks | (m_req & cd_ready & (~m_rmw | amo_ph))))
                       : m_wfi ? wfi_wake
                       : m_serial ? wk_idle
                       :         1'b1);
@@ -1623,7 +1669,7 @@ module rv64imac #(
                     dt_ppn  <= wk_wb ? wk_fdppn : wk_leaf_ppn;
                     dt_perm <= wk_wb ? wk_fperm : pte_perm;
                 end
-                if (m_req & dmem_ready & m_rmw & ~amo_ph) begin
+                if (m_req & cd_ready & m_rmw & ~amo_ph) begin
                     amo_ph <= 1'b1;
                     amo_q  <= ld_data;
                 end
@@ -1852,7 +1898,7 @@ module rv64imac #(
                         m_r1  <= x_r1;
                         m_r2  <= x_r2;
                     end
-                    if (m_req & dmem_ready & m_rmw & ~amo_ph) amo_raw <= dmem_rdata;
+                    if (m_req & cd_ready & m_rmw & ~amo_ph) amo_raw <= cd_rdata;
                     if (w_valid) order <= order + 64'd1;
                     if (m_done | m_exc_any) begin
                         // An instruction page fault has no instruction to show,
@@ -1870,9 +1916,9 @@ module rv64imac #(
                         r_maddr <= m_result[63:3];
                         r_paddr <= m_pa[63:3];
                         r_rmask <= (m_done & m_reads)  ? m_be : 8'h00;
-                        r_wmask <= (m_done & m_writes) ? dmem_be : 8'h00;
-                        r_rdata <= m_rmw ? amo_raw : dmem_rdata;
-                        r_wdata <= dmem_wdata;
+                        r_wmask <= (m_done & m_writes) ? cd_be : 8'h00;
+                        r_rdata <= m_rmw ? amo_raw : cd_rdata;
+                        r_wdata <= cd_wdata;
                         if (~m_redirect) r_npc <= m_npc;
                     end
                 end
@@ -1941,6 +1987,104 @@ module rv64imac #(
             assign rvfi_csr_scause_wdata  = 64'd0;
             assign rvfi_csr_stval_wdata   = 64'd0;
             assign rvfi_csr_satp_wdata    = 64'd0;
+        end
+    endgenerate
+
+    // -----------------------------------------------------------------
+    // The optional caches, spliced between the pipeline's ports (ci_* / cd_*)
+    // and the module's imem_* / dmem_*. With both off these are plain wire
+    // aliases, so the netlist is bit-identical to a core without the caches;
+    // with one on, its cache sits in the path and the far side is unchanged.
+    //
+    // Invalidation (each a one-cycle pulse as the instruction retires; the
+    // cache latches a pulse raised while it is mid-access and applies it the
+    // moment it is next idle, dropping even a line filled after the pulse):
+    //   I-cache  FENCE.I (Zifencei).
+    //   D-cache  SFENCE.VMA / SINVAL.VMA and any write to satp.
+    // Both caches sit on the core's POST-translation (physical) ports, so
+    // they are physically indexed and tagged. That fixes which flushes they
+    // need, and the choice is deliberate:
+    //   - FENCE.I orders instruction fetch after stores, and self-modified
+    //     code is the only thing that changes the bytes at a physical fetch
+    //     address while leaving its address alone (the store is write-through,
+    //     so memory already holds them, but the I-cache may hold the old
+    //     bytes). So FENCE.I, and nothing else, invalidates the I-cache.
+    //   - SFENCE.VMA orders TRANSLATION — which physical address a virtual one
+    //     maps to. The TLBs are flushed for that; a physically tagged I-cache
+    //     still holds correct bytes per physical address across a remap and
+    //     needs no flush, so SFENCE.VMA does not touch the I-cache. The
+    //     D-cache is invalidated on SFENCE.VMA and satp writes per the
+    //     integration contract. With write-through keeping cache == memory it
+    //     is not strictly required on this single-hart part — a store to a
+    //     PTE already updates or bypasses its cached line — but it is harmless
+    //     and conservative, and it covers the walker, which reads PTEs through
+    //     this port. An ASID-only satp write would not need it (physical data
+    //     is unaffected); invalidating on every satp write is simplest.
+    generate
+        if (ICACHE != 0) begin : g_icache
+            wire ic_inval = m_done & m_fencei;
+            rv64imac_icache #(
+                .SETS       (ICACHE_SETS),
+                .WAYS       (ICACHE_WAYS),
+                .LINE_WORDS (ICACHE_LINE)
+            ) u_icache (
+                .clk        (clk),
+                .rst_n      (rst_n),
+                .inval      (ic_inval),
+                .imem_req   (ci_req),
+                .imem_addr  (ci_addr),
+                .imem_ready (ci_ready),
+                .imem_rdata (ci_rdata),
+                .mem_req    (imem_req),
+                .mem_addr   (imem_addr),
+                .mem_ready  (imem_ready),
+                .mem_rdata  (imem_rdata)
+            );
+        end else begin : g_no_icache
+            assign imem_addr = ci_addr;
+            assign imem_req  = ci_req;
+            assign ci_ready  = imem_ready;
+            assign ci_rdata  = imem_rdata;
+        end
+
+        if (DCACHE != 0) begin : g_dcache
+            wire dc_inval = m_done & (m_sfence | m_satp_w);
+            // The device window bypasses the D-cache; a walker PTE read is
+            // always cacheable (it addresses RAM).
+            wire cd_in_dev    = ((cd_addr & DEV_MASK) == (DEV_BASE & DEV_MASK));
+            wire cd_cacheable = wk_busy | ~cd_in_dev;
+            rv64imac_dcache #(
+                .SETS       (DCACHE_SETS),
+                .WAYS       (DCACHE_WAYS),
+                .LINE_WORDS (DCACHE_LINE)
+            ) u_dcache (
+                .clk        (clk),
+                .rst_n      (rst_n),
+                .inval      (dc_inval),
+                .cacheable  (cd_cacheable),
+                .dmem_req   (cd_req),
+                .dmem_we    (cd_we),
+                .dmem_be    (cd_be),
+                .dmem_addr  (cd_addr),
+                .dmem_wdata (cd_wdata),
+                .dmem_ready (cd_ready),
+                .dmem_rdata (cd_rdata),
+                .mem_req    (dmem_req),
+                .mem_we     (dmem_we),
+                .mem_be     (dmem_be),
+                .mem_addr   (dmem_addr),
+                .mem_wdata  (dmem_wdata),
+                .mem_ready  (dmem_ready),
+                .mem_rdata  (dmem_rdata)
+            );
+        end else begin : g_no_dcache
+            assign dmem_addr  = cd_addr;
+            assign dmem_req   = cd_req;
+            assign dmem_we    = cd_we;
+            assign dmem_be    = cd_be;
+            assign dmem_wdata = cd_wdata;
+            assign cd_ready   = dmem_ready;
+            assign cd_rdata   = dmem_rdata;
         end
     endgenerate
 endmodule

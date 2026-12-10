@@ -16,6 +16,9 @@ target xc7
 source rtl/rv64imac_expand.v
 source rtl/rv64imac_muldiv.v
 source rtl/rv64imac_tlb.v
+source rtl/rv64imac_cache.v
+source rtl/rv64imac_icache.v
+source rtl/rv64imac_dcache.v
 source rtl/rv64imac.v
 
 param RESET_VECTOR bits 64'h0000000000000000
@@ -28,6 +31,16 @@ param BRANCH_PRED int 2 0..2
 param BHT_BITS int 6 1..10
 param TLB_BITS int 2 0..5
 param SVADU int 0 0..1
+param ICACHE int 0 0..1
+param DCACHE int 0 0..1
+param ICACHE_SETS int 64 2..4096
+param ICACHE_WAYS int 2 1..16
+param ICACHE_LINE int 4 2..64
+param DCACHE_SETS int 64 2..4096
+param DCACHE_WAYS int 2 1..16
+param DCACHE_LINE int 4 2..64
+param DEV_BASE bits 64'h0000000010000000
+param DEV_MASK bits 64'hFFFFFFFFFFFFF000
 param RVFI int 0 0..1
 
 port clk in

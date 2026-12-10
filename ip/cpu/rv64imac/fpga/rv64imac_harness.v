@@ -22,7 +22,11 @@ module rv64imac_harness #(
     parameter EXT_C       = 1,
     parameter BRANCH_PRED = 2,
     parameter BHT_BITS    = 6,
-    parameter TLB_BITS    = 2
+    parameter TLB_BITS    = 2,
+    // The optional caches, off by default so the figures are the core's own;
+    // `--param ICACHE=1 --param DCACHE=1` measures a cached build.
+    parameter ICACHE      = 0,
+    parameter DCACHE      = 0
 ) (
     input  wire clk,
     input  wire rst_n,
@@ -53,6 +57,8 @@ module rv64imac_harness #(
         .BRANCH_PRED  (BRANCH_PRED),
         .BHT_BITS     (BHT_BITS),
         .TLB_BITS     (TLB_BITS),
+        .ICACHE       (ICACHE),
+        .DCACHE       (DCACHE),
         .RVFI         (0)
     ) u_cpu (
         .clk            (clk),
