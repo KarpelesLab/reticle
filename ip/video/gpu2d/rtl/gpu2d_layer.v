@@ -30,7 +30,7 @@
 //
 //   The composer's side (`c_*`): `c_set` takes the line's rows and
 //   vertical weight and puts the horizontal position at u(0); each
-//   `c_px` steps it, and five clocks later `c_pix` and `c_cov` are that
+//   `c_px` steps it, and six clocks later `c_pix` and `c_cov` are that
 //   pixel.
 //
 // What it does not do
@@ -79,7 +79,7 @@ module gpu2d_layer #(
     input  wire          c_set,       // the line: its rows, u to u(0)
     input  wire          c_adv,       // to the next line
     input  wire          c_px,        // a pixel
-    output reg  [15:0]   c_pix,       // five clocks after its c_px
+    output reg  [15:0]   c_pix,       // six clocks after its c_px
     output reg           c_cov
 );
     localparam integer HM1 = H_ACTIVE - 1;
@@ -293,8 +293,10 @@ module gpu2d_layer #(
     // c0 (256 - fx) + c1 fx, as c0 * 256 + (c1 - c0) fx: one product
     // a channel, the same integer (it fits its width, so the sum is
     // taken modulo it). The differences are registered (stage C), the
-    // products and sums made the clock after (stage C2): as one stage
-    // it was the GPU's latest routed path, 12.86 ns.
+    // products the clock after (stage C2), the sums the clock after that
+    // (C3): as one stage it was the GPU's latest routed path, 12.86 ns,
+    // and the products with their sums in one clock still a late one
+    // (10.22 ns).
     reg  signed [8:0]  wx1;
     reg  signed [5:0]  d0r, d0b, d1r, d1b;
     reg  signed [6:0]  d0g, d1g;
@@ -306,6 +308,10 @@ module gpu2d_layer #(
     wire signed [14:0] q1r = d1r * wx1;
     wire signed [15:0] q1g = d1g * wx1;
     wire signed [14:0] q1b = d1b * wx1;
+    reg  [12:0] p0r, p1r, p0b, p1b;   // to the sums' widths
+    reg  [13:0] p0g, p1g;
+    reg  [15:0] c00p, c01p;
+    reg         c_cvp;
     reg  [12:0] h0r, h1r, h0b, h1b;
     reg  [13:0] h0g, h1g;
     reg         c_cv;
@@ -344,6 +350,15 @@ module gpu2d_layer #(
             h1b    <= 13'd0;
             c_cv   <= 1'b0;
             c_cv0  <= 1'b0;
+            p0r    <= 13'd0;
+            p1r    <= 13'd0;
+            p0g    <= 14'd0;
+            p1g    <= 14'd0;
+            p0b    <= 13'd0;
+            p1b    <= 13'd0;
+            c00p   <= 16'd0;
+            c01p   <= 16'd0;
+            c_cvp  <= 1'b0;
             wx1    <= 9'sd0;
             d0r    <= 6'sd0;
             d0g    <= 7'sd0;
@@ -393,14 +408,24 @@ module gpu2d_layer #(
             c00   <= n00;
             c01   <= n01;
             c_cv0 <= b_cov;
-            // C2: across
-            h0r  <= {c00[15:11], 8'd0} + q0r[12:0];
-            h0g  <= {c00[10:5],  8'd0} + q0g[13:0];
-            h0b  <= {c00[4:0],   8'd0} + q0b[12:0];
-            h1r  <= {c01[15:11], 8'd0} + q1r[12:0];
-            h1g  <= {c01[10:5],  8'd0} + q1g[13:0];
-            h1b  <= {c01[4:0],   8'd0} + q1b[12:0];
-            c_cv <= c_cv0;
+            // C2: the products across
+            p0r   <= q0r[12:0];
+            p0g   <= q0g[13:0];
+            p0b   <= q0b[12:0];
+            p1r   <= q1r[12:0];
+            p1g   <= q1g[13:0];
+            p1b   <= q1b[12:0];
+            c00p  <= c00;
+            c01p  <= c01;
+            c_cvp <= c_cv0;
+            // C3: the sums
+            h0r  <= {c00p[15:11], 8'd0} + p0r;
+            h0g  <= {c00p[10:5],  8'd0} + p0g;
+            h0b  <= {c00p[4:0],   8'd0} + p0b;
+            h1r  <= {c01p[15:11], 8'd0} + p1r;
+            h1g  <= {c01p[10:5],  8'd0} + p1g;
+            h1b  <= {c01p[4:0],   8'd0} + p1b;
+            c_cv <= c_cvp;
             // D
             c_pix <= {vr[20:16], vg[21:16], vb[20:16]};
             c_cov <= c_cv;

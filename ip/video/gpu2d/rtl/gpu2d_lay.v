@@ -27,7 +27,7 @@
 // What it does not do
 //   Withdraw a request: `start` is given only when none is out, or in
 //   the clock its answer comes (which is then dropped). Wait: a line
-//   takes H_ACTIVE + 13 clocks to compose whatever memory does, so `clk`
+//   takes H_ACTIVE + 16 clocks to compose whatever memory does, so `clk`
 //   must make that within a line period.
 module gpu2d_lay #(
     parameter AW       = 32,
@@ -237,8 +237,8 @@ module gpu2d_lay #(
     localparam [1:0] C_IDLE = 2'd0, C_SET = 2'd1, C_RUN = 2'd2, C_DRAIN = 2'd3;
     reg  [1:0]   cs;
     reg  [15:0]  cn;               // pixels left to start
-    reg  [9:1]   dv;               // a pixel in each stage after the generator
-    reg  [9:1]   dl;               // and it is the line's last
+    reg  [12:1]  dv;               // a pixel in each stage after the generator
+    reg  [12:1]  dl;               // and it is the line's last
     reg  [1:0]   lane;             // the next pixel's lane of its doubleword
     reg  [LBW-1:0] ow;             // the next doubleword of the line
     reg  [63:0]  pk;
@@ -252,41 +252,52 @@ module gpu2d_lay #(
 
     // A * top + (256 - A) * under + 128, as under * 256 + A (top - under)
     // + 128: one product a channel, the same integer (it fits its width,
-    // so the sum is taken modulo it). Each blend is two stages, the
-    // difference registered, then the product and the sum: as one stage
-    // each, and the second with the packer's merge, they were the
-    // layers' late routed paths (10.94 ns into the packer, 10.28 into
-    // t_bot).
+    // so the sum is taken modulo it). Each blend is three stages: the
+    // difference, the product, the sum. As one stage each, the second
+    // with the packer's merge, they were the layers' late routed paths
+    // (10.94 ns into the packer, 10.28 into t_bot), and as two (the
+    // product and the sum in one clock) still late (10.24, 10.19).
+    // The layers' pixels are stage 6's (gpu2d_layer's c_pix).
     wire signed [9:0]  sa0 = {1'b0, k_a0};
     wire signed [9:0]  sa1 = {1'b0, k_a1};
-    // Stage 6: layer 0 less the background.
+    // Stage 7: layer 0 less the background.
     reg  signed [5:0]  d0r, d0b;
     reg  signed [6:0]  d0g;
     reg  [15:0]  u_bg, u_top;
     reg  [1:0]   u_cov;
-    // Stage 7: layer 0 over the background.
+    // Stage 8: times its alpha, to the sum's widths.
     wire signed [15:0] f0r = d0r * sa0;
     wire signed [16:0] f0g = d0g * sa0;
     wire signed [15:0] f0b = d0b * sa0;
-    wire [13:0]  m0r = {1'b0, u_bg[15:11], 8'd0} + f0r[13:0] + 14'd128;
-    wire [14:0]  m0g = {1'b0, u_bg[10:5],  8'd0} + f0g[14:0] + 15'd128;
-    wire [13:0]  m0b = {1'b0, u_bg[4:0],   8'd0} + f0b[13:0] + 14'd128;
+    reg  [13:0]  p0r, p0b;
+    reg  [14:0]  p0g;
+    reg  [15:0]  w_bg, w_top;
+    reg  [1:0]   w_cov;
+    // Stage 9: layer 0 over the background.
+    wire [13:0]  m0r = {1'b0, w_bg[15:11], 8'd0} + p0r + 14'd128;
+    wire [14:0]  m0g = {1'b0, w_bg[10:5],  8'd0} + p0g + 15'd128;
+    wire [13:0]  m0b = {1'b0, w_bg[4:0],   8'd0} + p0b + 14'd128;
     reg  [15:0]  t_bot, t_top;
     reg          t_cov;
-    // Stage 8: layer 1 less that.
+    // Stage 10: layer 1 less that.
     reg  signed [5:0]  d1r, d1b;
     reg  signed [6:0]  d1g;
     reg  [15:0]  v_bot;
     reg          v_cov;
-    // Stage 9: layer 1 over it.
+    // Stage 11: times its alpha.
     wire signed [15:0] f1r = d1r * sa1;
     wire signed [16:0] f1g = d1g * sa1;
     wire signed [15:0] f1b = d1b * sa1;
-    wire [13:0]  m1r = {1'b0, v_bot[15:11], 8'd0} + f1r[13:0] + 14'd128;
-    wire [14:0]  m1g = {1'b0, v_bot[10:5],  8'd0} + f1g[14:0] + 15'd128;
-    wire [13:0]  m1b = {1'b0, v_bot[4:0],   8'd0} + f1b[13:0] + 14'd128;
-    wire [15:0]  t_out = v_cov ? {m1r[12:8], m1g[13:8], m1b[12:8]} : v_bot;
-    // Stage 10 packs what stage 9 made.
+    reg  [13:0]  p1r, p1b;
+    reg  [14:0]  p1g;
+    reg  [15:0]  x_bot;
+    reg          x_cov;
+    // Stage 12: layer 1 over it.
+    wire [13:0]  m1r = {1'b0, x_bot[15:11], 8'd0} + p1r + 14'd128;
+    wire [14:0]  m1g = {1'b0, x_bot[10:5],  8'd0} + p1g + 15'd128;
+    wire [13:0]  m1b = {1'b0, x_bot[4:0],   8'd0} + p1b + 14'd128;
+    wire [15:0]  t_out = x_cov ? {m1r[12:8], m1g[13:8], m1b[12:8]} : x_bot;
+    // Stage 13 packs what stage 12 made.
     reg  [15:0]  t_px;
     wire [63:0]  pk_n  = (pk & ~(64'hFFFF << {lane, 4'b0})) | ({48'd0, t_px} << {lane, 4'b0});
 
@@ -295,8 +306,8 @@ module gpu2d_lay #(
             cs      <= C_IDLE;
             cl      <= {VW{1'b0}};
             cn      <= 16'd0;
-            dv      <= 9'd0;
-            dl      <= 9'd0;
+            dv      <= 12'd0;
+            dl      <= 12'd0;
             lane    <= 2'd0;
             ow      <= {LBW{1'b0}};
             pk      <= 64'd0;
@@ -312,6 +323,12 @@ module gpu2d_lay #(
             u_bg    <= 16'd0;
             u_top   <= 16'd0;
             u_cov   <= 2'd0;
+            p0r     <= 14'd0;
+            p0g     <= 15'd0;
+            p0b     <= 14'd0;
+            w_bg    <= 16'd0;
+            w_top   <= 16'd0;
+            w_cov   <= 2'd0;
             t_bot   <= 16'd0;
             t_top   <= 16'd0;
             t_cov   <= 1'b0;
@@ -320,6 +337,11 @@ module gpu2d_lay #(
             d1b     <= 6'sd0;
             v_bot   <= 16'd0;
             v_cov   <= 1'b0;
+            p1r     <= 14'd0;
+            p1g     <= 15'd0;
+            p1b     <= 14'd0;
+            x_bot   <= 16'd0;
+            x_cov   <= 1'b0;
             t_px    <= 16'd0;
             k_a0    <= 9'd0;
             k_a1    <= 9'd0;
@@ -329,34 +351,47 @@ module gpu2d_lay #(
             c_set <= 1'b0;
             c_adv <= 2'd0;
             ob_we <= 1'b0;
-            dv    <= {dv[8:1], c_px};
-            dl    <= {dl[8:1], c_px && (cn == 16'd1)};
+            dv    <= {dv[11:1], c_px};
+            dl    <= {dl[11:1], c_px && (cn == 16'd1)};
             if (c_px)
                 cn <= cn - 1'b1;
-            // Stage 6 takes the layers' pixels of stage 5.
+            // Stage 7 takes the layers' pixels of stage 6.
             d0r   <= $signed({1'b0, pix[15:11]}) - $signed({1'b0, bg[15:11]});
             d0g   <= $signed({1'b0, pix[10:5]})  - $signed({1'b0, bg[10:5]});
             d0b   <= $signed({1'b0, pix[4:0]})   - $signed({1'b0, bg[4:0]});
             u_bg  <= bg;
             u_top <= pix[31:16];
             u_cov <= cov;
-            // Stage 7: layer 0 over the background.
-            t_bot <= u_cov[0] ? {m0r[12:8], m0g[13:8], m0b[12:8]} : u_bg;
-            t_top <= u_top;
-            t_cov <= u_cov[1];
-            // Stage 8: layer 1 less that.
+            // Stage 8
+            p0r   <= f0r[13:0];
+            p0g   <= f0g[14:0];
+            p0b   <= f0b[13:0];
+            w_bg  <= u_bg;
+            w_top <= u_top;
+            w_cov <= u_cov;
+            // Stage 9: layer 0 over the background.
+            t_bot <= w_cov[0] ? {m0r[12:8], m0g[13:8], m0b[12:8]} : w_bg;
+            t_top <= w_top;
+            t_cov <= w_cov[1];
+            // Stage 10: layer 1 less that.
             d1r   <= $signed({1'b0, t_top[15:11]}) - $signed({1'b0, t_bot[15:11]});
             d1g   <= $signed({1'b0, t_top[10:5]})  - $signed({1'b0, t_bot[10:5]});
             d1b   <= $signed({1'b0, t_top[4:0]})   - $signed({1'b0, t_bot[4:0]});
             v_bot <= t_bot;
             v_cov <= t_cov;
-            // Stage 9: layer 1 over it.
+            // Stage 11
+            p1r   <= f1r[13:0];
+            p1g   <= f1g[14:0];
+            p1b   <= f1b[13:0];
+            x_bot <= v_bot;
+            x_cov <= v_cov;
+            // Stage 12: layer 1 over it.
             t_px  <= t_out;
-            // Stage 10 packs it.
-            if (dv[9]) begin
+            // Stage 13 packs it.
+            if (dv[12]) begin
                 pk   <= pk_n;
                 lane <= lane + 1'b1;
-                if (lane == 2'd3 || dl[9]) begin
+                if (lane == 2'd3 || dl[12]) begin
                     ob_we   <= 1'b1;
                     ob_addr <= {cl[SLW-1:0], ow};
                     ob_data <= pk_n;
@@ -367,7 +402,7 @@ module gpu2d_lay #(
                 cs   <= C_IDLE;
                 cl   <= {VW{1'b0}};
                 c_px <= 1'b0;
-                dv   <= 9'd0;
+                dv   <= 12'd0;
             end else begin
                 case (cs)
                 C_IDLE: begin
@@ -390,7 +425,7 @@ module gpu2d_lay #(
                     end
                 end
                 default: begin   // C_DRAIN: the line's last write made
-                    if (dv == 9'd0 && !c_px && !ob_we) begin
+                    if (dv == 12'd0 && !c_px && !ob_we) begin
                         cl    <= cl + 1'b1;
                         c_adv <= 2'b11;
                         cs    <= C_IDLE;
