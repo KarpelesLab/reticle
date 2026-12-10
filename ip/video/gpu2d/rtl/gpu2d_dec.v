@@ -76,6 +76,10 @@ module gpu2d_dec #(
     input  wire [AW-1:0] go_addr,
     input  wire [31:0]   go_len,
     input  wire          go_last,
+    // JPEG's scale (1/1, 1/2, 1/4, 1/8), taken with the chunk and held
+    // until the next: the decoder samples it at each image's SOI. The
+    // other decoders ignore it.
+    input  wire [1:0]    go_scale,
     output reg           fetching,
 
     input  wire [AW-1:3] fbase,
@@ -156,7 +160,11 @@ module gpu2d_dec #(
 
     generate
         if (KIND == 0) begin : g_jpeg
-            jpeg_dec #(.TW(TW), .TH(TH), .NSLOT(NSLOT)) dec (
+            reg [1:0] scale_q;
+            always @(posedge clk or negedge rst_n)
+                if (!rst_n)  scale_q <= 2'd0;
+                else if (go) scale_q <= go_scale;
+            jpeg_dec #(.TW(TW), .TH(TH), .NSLOT(NSLOT), .REDUCED(1)) dec (
                 .clk(clk), .rst_n(dec_rst_n),
                 .in_byte(in_byte), .in_valid(in_valid), .in_last(in_last), .in_ready(in_ready),
                 .cmd_valid(cmd_valid), .cmd_ready(cmd_ready), .cmd_we(cmd_we),
@@ -167,11 +175,12 @@ module gpu2d_dec #(
                 .disp_frame(disp_frame), .disp_poc(disp_poc),
                 .disp_w(disp_w), .disp_h(disp_h), .disp_fmt(disp_fmt),
                 .rel_valid(rel_q), .rel_frame(rel_s),
-                .status(dstatus)
+                .status(dstatus), .scale(scale_q)
             );
             assign disp_x0 = 7'd0;
             assign disp_y0 = 7'd0;
         end else if (KIND == 1) begin : g_mpeg2
+            wire unused_scale = &{1'b0, go_scale};
             mpeg2_dec #(.TW(TW), .TH(TH), .NSLOT(NSLOT)) dec (
                 .clk(clk), .rst_n(dec_rst_n),
                 .in_byte(in_byte), .in_valid(in_valid), .in_last(in_last), .in_ready(in_ready),
@@ -188,6 +197,7 @@ module gpu2d_dec #(
             assign disp_x0 = 7'd0;
             assign disp_y0 = 7'd0;
         end else begin : g_h264
+            wire unused_scale = &{1'b0, go_scale};
             wire [11:0] w_mbs, h_mbs;
             wire [23:0] crop;
             h264_dec #(

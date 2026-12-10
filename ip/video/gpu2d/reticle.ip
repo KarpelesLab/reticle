@@ -20,7 +20,7 @@
 # colour arithmetic, the pixel stream, the two clocks, and what was
 # checked.
 name gpu2d
-version 0.3.0
+version 0.4.0
 license MIT
 description "Basic 2D GPU: fill, overlap-safe copy with colour key, nearest and bilinear scale into RGB565 surfaces, each optionally alpha-blended, and a two-source BLEND for crossfades, from a command ring in memory; optional JPEG, MPEG-2 and H.264 decoders driven from the ring, their pictures converted and scaled into RGB565 (YUV_BLIT); a display with pan, wrap and vsync flip as a timed pixel stream; 32/64-bit request/ready slave registers, one 64-bit master port, PLIC interrupt"
 
@@ -28,6 +28,8 @@ top gpu2d
 target xc7
 
 source rtl/gpu2d_arb.v
+source rtl/gpu2d_layer.v
+source rtl/gpu2d_lay.v
 source rtl/gpu2d_scan.v
 source rtl/gpu2d_ycc.v
 source rtl/gpu2d_engine.v
@@ -56,6 +58,7 @@ param VS_POL int 0 0..1
 param LINES int 4 2..8
 param LB_PIX int 2048 64..4096
 param BORDER int 0 0..65535
+param LAYERS int 1 0..1
 param EN_JPEG int 0 0..1
 param EN_MPEG2 int 0 0..1
 param EN_H264 int 0 0..1

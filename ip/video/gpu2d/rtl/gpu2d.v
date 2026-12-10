@@ -16,7 +16,8 @@
 //     * the pixel stream, in the panel's clock `pix_clk`.
 //   And `irq`, a level for a PLIC source.
 //
-//   Inside: `gpu2d_scan` (the display), `gpu2d_engine` (command fetch and
+//   Inside: `gpu2d_scan` (the display, with gpu2d_lay's two layers in
+//   its layer mode), `gpu2d_engine` (command fetch and
 //   the drawing datapath), up to three `gpu2d_dec` (a video decoder each,
 //   EN_JPEG, EN_MPEG2, EN_H264) and `gpu2d_arb`, which puts them onto the
 //   master port: the display first, then the decoders, the engine last.
@@ -48,6 +49,8 @@ module gpu2d #(
     parameter LB_PIX   = 2048,
     // RGB565 shown in the active area while the display is off.
     parameter BORDER   = 0,
+    // 1 builds the display's layer mode (README.md, "Display layers").
+    parameter LAYERS   = 1,
     // The decoders: each 1 builds it, 0 builds nothing of it.
     parameter EN_JPEG  = 0,
     parameter EN_MPEG2 = 0,
@@ -123,7 +126,12 @@ module gpu2d #(
                      R_FBJ     = 6'h18, R_FBM     = 6'h19, R_FBH     = 6'h1A,
                      R_DSTATUS = 6'h1B, R_PSIZE   = 6'h1C, R_PINFO   = 6'h1D,
                      R_PPOC    = 6'h1E, R_DERR    = 6'h1F, R_HELD0   = 6'h20,
-                     R_HELD1   = 6'h21;
+                     R_HELD1   = 6'h21, R_LBG     = 6'h22;
+    // The layers' eight registers each: layer n's k-th at word 6'h28 +
+    // 8n + k (bytes 0xA0 and 0xC0 on).
+    localparam [2:0] L_CTRL = 3'd0, L_BASE = 3'd1, L_STRIDE = 3'd2, L_SIZE = 3'd3,
+                     L_X    = 3'd4, L_Y    = 3'd5, L_DX     = 3'd6, L_DY   = 3'd7;
+    localparam       LON = (LAYERS != 0);
 
     // The decoders' layout, as frame_addr derives it.
     localparam integer TWQ         = (DEC_TW + 3) / 4;
@@ -162,6 +170,17 @@ module gpu2d #(
     reg  [AW-1:3] p_whi;
     reg  [15:0]   frames;
     reg  [15:0]   unders;
+    // The layer mode's pending configuration; each per-layer bus is
+    // layer 1's above layer 0's.
+    reg           p_lay;
+    reg  [15:0]   p_bg;
+    reg  [1:0]    p_len, p_lbil;
+    reg  [15:0]   p_lalpha;
+    reg  [2*QW-1:0] p_lbase;
+    reg  [25:0]   p_lstride;
+    reg  [29:0]   p_lw, p_lh;
+    reg  [63:0]   p_lx, p_ly;
+    reg  [33:0]   p_ldx, p_ldy;
 
     // ---- the blocks' outputs ----
     wire          e_rst_busy, e_rst_done, e_busy, e_halted, e_waiting;
@@ -170,7 +189,7 @@ module gpu2d #(
     wire [31:0]   e_fence;
     wire          e_fence_hit, e_err_hit, e_flip;
     wire [AW-1:1] e_flip_base;
-    wire          sc_taken, sc_vsync, sc_late, sc_en;
+    wire          sc_taken, sc_vsync, sc_late, sc_en, sc_lay;
     wire [AW-1:1] sc_base;
 
     // The address registers as 32-bit words, their unkept bits zero.
@@ -199,6 +218,7 @@ module gpu2d #(
     wire [AW-1:0] d_go_addr;
     wire [31:0]   d_go_len;
     wire          d_go_last;
+    wire [1:0]    d_go_scale;
     wire [3:0]    d_rel_slot;
     wire [1:0]    q_dec;
     wire [3:0]    q_slot;
@@ -238,6 +258,27 @@ module gpu2d #(
     // CTRL[1] reads 1 until the engine and every decoder are out of reset.
     wire          rst_busy = e_rst_busy || (|d_rstb);
 
+    // A layer register's value: layer n, register k.
+    function [31:0] lrd;
+        input       n;
+        input [2:0] k;
+        reg   [31:0] b;
+        begin
+            b = 32'd0;
+            b[AW-1:3] = p_lbase[n*QW +: QW];
+            case (k)
+            L_CTRL:   lrd = {16'd0, p_lalpha[n*8 +: 8], 6'd0, p_lbil[n], p_len[n]};
+            L_BASE:   lrd = b;
+            L_STRIDE: lrd = {16'd0, p_lstride[n*13 +: 13], 3'd0};
+            L_SIZE:   lrd = {1'b0, p_lh[n*15 +: 15], 1'b0, p_lw[n*15 +: 15]};
+            L_X:      lrd = p_lx[n*32 +: 32];
+            L_Y:      lrd = p_ly[n*32 +: 32];
+            L_DX:     lrd = {15'd0, p_ldx[n*17 +: 17]};
+            default:  lrd = {15'd0, p_ldy[n*17 +: 17]};
+            endcase
+        end
+    endfunction
+
     // ---- a register's value, by word offset ----
     function [31:0] rd32;
         input [9:0] w;
@@ -246,9 +287,9 @@ module gpu2d #(
             if (w[9:6] == 4'd0) begin
                 case (w[5:0])
                 R_ID:      rd32 = 32'h4750_3244;
-                R_VERSION: rd32 = 32'h0000_0003;
+                R_VERSION: rd32 = 32'h0000_0004;
                 R_CTRL:    rd32 = {30'd0, rst_busy, run};
-                R_STATUS:  rd32 = {21'd0, e_err, 3'd0, sc_en, p_commit,
+                R_STATUS:  rd32 = {21'd0, e_err, 2'd0, sc_lay, sc_en, p_commit,
                                    e_waiting, e_halted, e_busy};
                 R_PEND:    rd32 = {25'd0, pend};
                 R_EN:      rd32 = {25'd0, en};
@@ -258,7 +299,7 @@ module gpu2d #(
                 R_CTAIL:   rd32 = {16'd0, ctail, 3'd0};
                 R_FENCE:   rd32 = e_fence;
                 R_ERRAT:   rd32 = {16'd0, e_errat, 3'd0};
-                R_SCTRL:   rd32 = {30'd0, p_commit, p_en};
+                R_SCTRL:   rd32 = {29'd0, p_lay, p_commit, p_en};
                 R_SBASE:   rd32 = v_sbase;
                 R_SSTRIDE: rd32 = {16'd0, p_stride, 3'd0};
                 R_SWLO:    rd32 = v_swlo;
@@ -282,7 +323,8 @@ module gpu2d #(
                 R_DERR:    rd32 = {22'd0, derr_dec, derr_status};
                 R_HELD0:   rd32 = {ds_held[(1)*16 +: 16], ds_held[(0)*16 +: 16]};
                 R_HELD1:   rd32 = {16'd0, ds_held[(2)*16 +: 16]};
-                default:   rd32 = 32'd0;
+                R_LBG:     rd32 = {16'd0, p_bg};
+                default:   rd32 = (w[5:3] == 3'd5 || w[5:3] == 3'd6) ? lrd(w[4], w[2:0]) : 32'd0;
                 endcase
             end
         end
@@ -341,6 +383,19 @@ module gpu2d #(
             frames   <= 16'd0;
             unders   <= 16'd0;
             srst     <= 1'b0;
+            p_lay    <= 1'b0;
+            p_bg     <= 16'd0;
+            p_len    <= 2'd0;
+            p_lbil   <= 2'd0;
+            p_lalpha <= 16'd0;
+            p_lbase  <= {(2*QW){1'b0}};
+            p_lstride <= 26'd0;
+            p_lw     <= 30'd0;
+            p_lh     <= 30'd0;
+            p_lx     <= 64'd0;
+            p_ly     <= 64'd0;
+            p_ldx    <= 34'd0;
+            p_ldy    <= 34'd0;
             irq      <= 1'b0;
         end else begin
             s_ready <= access;
@@ -410,7 +465,8 @@ module gpu2d #(
                         end
                         R_SCTRL: begin
                             if (wb[0]) begin
-                                p_en <= wd[0];
+                                p_en  <= wd[0];
+                                p_lay <= wd[2] && LON;
                                 if (wd[1])
                                     p_commit <= 1'b1;
                             end
@@ -433,7 +489,32 @@ module gpu2d #(
                             mg = merge(v_swhi, wd, wb);
                             p_whi <= mg[AW-1:3];
                         end
-                        default: ;
+                        R_LBG: begin
+                            mg = merge({16'd0, p_bg}, wd, wb);
+                            if (LON) p_bg <= mg[15:0];
+                        end
+                        default: begin
+                            if (LON && (wi[5:3] == 3'd5 || wi[5:3] == 3'd6)) begin
+                                mg = merge(lrd(wi[4], wi[2:0]), wd, wb);
+                                case (wi[2:0])
+                                L_CTRL: begin
+                                    p_len[wi[4]]  <= mg[0];
+                                    p_lbil[wi[4]] <= mg[1];
+                                    p_lalpha[wi[4]*8 +: 8] <= mg[15:8];
+                                end
+                                L_BASE:   p_lbase[wi[4]*QW +: QW]   <= mg[AW-1:3];
+                                L_STRIDE: p_lstride[wi[4]*13 +: 13] <= mg[15:3];
+                                L_SIZE: begin
+                                    p_lw[wi[4]*15 +: 15] <= mg[14:0];
+                                    p_lh[wi[4]*15 +: 15] <= mg[30:16];
+                                end
+                                L_X:      p_lx[wi[4]*32 +: 32]  <= mg;
+                                L_Y:      p_ly[wi[4]*32 +: 32]  <= mg;
+                                L_DX:     p_ldx[wi[4]*17 +: 17] <= mg[16:0];
+                                default:  p_ldy[wi[4]*17 +: 17] <= mg[16:0];
+                                endcase
+                            end
+                        end
                         endcase
                     end
                 end
@@ -489,7 +570,7 @@ module gpu2d #(
                     .clk (clk), .rst_n (rst_n),
                     .srst (srst), .rst_busy (d_rstb[gd]),
                     .go (d_go[gd]), .go_addr (d_go_addr), .go_len (d_go_len),
-                    .go_last (d_go_last), .fetching (d_fetching[gd]),
+                    .go_last (d_go_last), .go_scale (d_go_scale), .fetching (d_fetching[gd]),
                     .fbase (ds_fb[(gd)*QW +: QW]),
                     .vis (d_vis[gd]), .v_slot (ds_vslot[(gd)*4 +: 4]), .v_poc (ds_vpoc[(gd)*32 +: 32]),
                     .v_w (ds_vw[(gd)*12 +: 12]), .v_h (ds_vh[(gd)*12 +: 12]), .v_fmt (ds_vfmt[(gd)*2 +: 2]),
@@ -559,13 +640,18 @@ module gpu2d #(
         .AW (AW),
         .H_ACTIVE (H_ACTIVE), .H_FP (H_FP), .H_SYNC (H_SYNC), .H_BP (H_BP),
         .V_ACTIVE (V_ACTIVE), .V_FP (V_FP), .V_SYNC (V_SYNC), .V_BP (V_BP),
-        .HS_POL (HS_POL), .VS_POL (VS_POL), .LINES (LINES), .BORDER (BORDER)
+        .HS_POL (HS_POL), .VS_POL (VS_POL), .LINES (LINES), .BORDER (BORDER),
+        .LAYERS (LAYERS)
     ) u_scan (
         .clk (clk), .rst_n (rst_n),
         .p_en (p_en), .p_base (p_base), .p_stride (p_stride),
         .p_wlo (p_wlo), .p_whi (p_whi), .p_commit (p_commit),
+        .p_lay (p_lay), .p_bg (p_bg), .p_len (p_len), .p_lbil (p_lbil),
+        .p_lalpha (p_lalpha), .p_lbase (p_lbase), .p_lstride (p_lstride),
+        .p_lw (p_lw), .p_lh (p_lh), .p_lx (p_lx), .p_ly (p_ly),
+        .p_ldx (p_ldx), .p_ldy (p_ldy),
         .taken (sc_taken), .vsync (sc_vsync), .late (sc_late),
-        .a_en (sc_en), .a_base (sc_base),
+        .a_en (sc_en), .a_base (sc_base), .a_lay (sc_lay),
         .s_req (sc_req), .s_addr (sc_addr), .s_ready (c_ready[0]), .s_rdata (c_rdata),
         .pix_clk (pix_clk), .pix_rst_n (pix_rst_n), .pix_ce (pix_ce),
         .vid_de (vid_de), .vid_hs (vid_hs), .vid_vs (vid_vs),
@@ -589,6 +675,7 @@ module gpu2d #(
         .e_be (e_be), .e_ready (c_ready[4]), .e_rdata (c_rdata),
         .dec_en (DEN),
         .d_go (d_go), .d_go_addr (d_go_addr), .d_go_len (d_go_len), .d_go_last (d_go_last),
+        .d_go_scale (d_go_scale),
         .d_pop (d_pop), .d_rel (d_rel), .d_rel_slot (d_rel_slot),
         .d_fetching (d_fetching), .d_vis (d_vis), .d_done (d_done),
         .d_refused (d_refused), .d_rstb (d_rstb),

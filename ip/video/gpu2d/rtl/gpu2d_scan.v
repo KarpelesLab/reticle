@@ -39,9 +39,17 @@
 //   between `wlo` and `whi`, and moving `base` along it scrolls with no
 //   copying.
 //
+//   Layer mode (`p_lay`, taken with the rest; README.md, "Display
+//   layers"). The fetch above stands still, and gpu2d_lay composes each
+//   line from two layers into the same line buffers instead — on the same
+//   client port, against the same deadline (a line counts as there once
+//   composed), the pixel side unchanged but for the pan phase, which is
+//   0. LAYERS = 0 builds none of it.
+//
 // What it does not do
-//   No scaling and no colour conversion: the framebuffer is the raster's
-//   size in RGB565, and `vid_pixel` is one framebuffer pixel. No
+//   No scaling and no colour conversion in the scanout: the framebuffer
+//   is the raster's size in RGB565, and `vid_pixel` is one framebuffer
+//   pixel (the layer mode scales). No
 //   horizontal wrap: a line's bytes must not cross `whi`. `stride`,
 //   `wlo` and `whi` are multiples of eight bytes (their low bits are not
 //   kept); `base` is even.
@@ -65,7 +73,9 @@ module gpu2d_scan #(
     // Lines buffered: 2, 4 or 8.
     parameter LINES    = 4,
     // RGB565 shown in the active area while the display is off.
-    parameter BORDER   = 0
+    parameter BORDER   = 0,
+    // 1 builds the layer mode (gpu2d_lay); 0 builds none of it.
+    parameter LAYERS   = 1
 ) (
     // ---- the memory's clock ----
     input  wire          clk,
@@ -78,6 +88,22 @@ module gpu2d_scan #(
     input  wire [AW-1:3] p_wlo,
     input  wire [AW-1:3] p_whi,
     input  wire          p_commit,
+    // The layer mode's pending configuration (README.md, "Display
+    // layers"), taken with the rest; each per-layer bus is layer 1's
+    // above layer 0's.
+    input  wire          p_lay,
+    input  wire [15:0]   p_bg,
+    input  wire [1:0]    p_len,
+    input  wire [1:0]    p_lbil,
+    input  wire [15:0]   p_lalpha,
+    input  wire [2*(AW-3)-1:0] p_lbase,
+    input  wire [25:0]   p_lstride,
+    input  wire [29:0]   p_lw,
+    input  wire [29:0]   p_lh,
+    input  wire [63:0]   p_lx,
+    input  wire [63:0]   p_ly,
+    input  wire [33:0]   p_ldx,
+    input  wire [33:0]   p_ldy,
     // One cycle each.
     output reg           taken,
     output reg           vsync,
@@ -85,6 +111,7 @@ module gpu2d_scan #(
     // What the frame being shown was taken with.
     output reg           a_en,
     output reg  [AW-1:1] a_base,
+    output reg           a_lay,
 
     // The arbiter's client port: reads only.
     output wire          s_req,
@@ -210,11 +237,15 @@ module gpu2d_scan #(
     wire [SLW-1:0] lb_wslot;
     reg  [LBW-1:0] widx;
 
+    // Layer mode writes the lines its composer makes instead.
+    wire                 ly_we;
+    wire [SLW+LBW-1:0]   ly_waddr;
+    wire [63:0]          ly_wdata;
     ram_sdp #(.WIDTH(64), .DEPTH(LINES << LBW)) u_lines (
         .wr_clk  (clk),
-        .wr_en   (lb_we),
-        .wr_addr ({lb_wslot, widx}),
-        .wr_data (s_rdata),
+        .wr_en   (a_lay ? ly_we : lb_we),
+        .wr_addr (a_lay ? ly_waddr : {lb_wslot, widx}),
+        .wr_data (a_lay ? ly_wdata : s_rdata),
         .rd_clk  (pix_clk),
         .rd_en   (pix_ce),
         .rd_addr ({vc[SLW-1:0], pidx[LBW+1:2]}),
@@ -254,9 +285,31 @@ module gpu2d_scan #(
     reg  [LBW:0]   nwords;
     reg            go;     // the frame event's restart, not yet made
 
+    // The layer mode's active configuration, and gpu2d_lay's side.
+    reg  [15:0]   a_bg;
+    reg  [1:0]    a_len, a_lbil;
+    reg  [15:0]   a_lalpha;
+    reg  [2*(AW-3)-1:0] a_lbase;
+    reg  [25:0]   a_lstride;
+    reg  [29:0]   a_lw, a_lh;
+    reg  [63:0]   a_lx, a_ly;
+    reg  [33:0]   a_ldx, a_ldy;
+    wire          ly_start;
+    wire          ly_req;
+    wire [AW-1:3] ly_addr;
+    wire [VW-1:0] ly_cl;
+    wire [VW-1:0] ly_fl;       // lines whose rows are fetched
+    wire          ly_fbusy;    // the layers' fetch is at work on a line
+    // Lines wholly in their buffers: fetched, or in layer mode composed.
+    wire [VW-1:0] fdone = a_lay ? ly_cl : fl;
+    wire          got_any = (busy || ly_req) && s_ready;
+    // The restart, once no request is out (gpu2d_lay starts over on the
+    // same edge).
+    assign        ly_start = go && (!(busy || ly_req) || got_any);
+
     localparam [LMW-1:0] LIM0 = LINES;
 
-    wire          want   = a_en && !busy && !go && (fl < V_ACT)
+    wire          want   = a_en && !a_lay && !busy && !go && (fl < V_ACT)
                            && ({{(LMW-VW){1'b0}}, fl} < lim);
     wire          got    = busy && s_ready;
     wire          last_w = ({1'b0, widx} == nwords - 1'b1);
@@ -269,8 +322,8 @@ module gpu2d_scan #(
     // Line ev_line + 1, as wide as a line count.
     wire [VW:0]   e_next = {1'b0, ev_line} + 1'b1;
 
-    assign s_req    = busy;
-    assign s_addr   = wa;
+    assign s_req    = busy || ly_req;
+    assign s_addr   = busy ? wa : ly_addr;
     assign lb_we    = got;
     assign lb_wslot = fl[SLW-1:0];
 
@@ -298,6 +351,19 @@ module gpu2d_scan #(
             widx     <= {LBW{1'b0}};
             nwords   <= {(LBW+1){1'b0}};
             go       <= 1'b0;
+            a_lay    <= 1'b0;
+            a_bg     <= 16'd0;
+            a_len    <= 2'd0;
+            a_lbil   <= 2'd0;
+            a_lalpha <= 16'd0;
+            a_lbase  <= {(2*(AW-3)){1'b0}};
+            a_lstride <= 26'd0;
+            a_lw     <= 30'd0;
+            a_lh     <= 30'd0;
+            a_lx     <= 64'd0;
+            a_ly     <= 64'd0;
+            a_ldx    <= 34'd0;
+            a_ldy    <= 34'd0;
         end else begin
             ev_s_q <= ev_s;
             ev_hit <= ev_s ^ ev_s_q;
@@ -320,12 +386,25 @@ module gpu2d_scan #(
                         a_whi    <= p_whi;
                         a_wsz    <= p_whi - p_wlo;
                         a_wrap   <= p_whi > p_wlo;
+                        a_lay    <= p_lay && (LAYERS != 0);
+                        a_bg     <= p_bg;
+                        a_len    <= p_len;
+                        a_lbil   <= p_lbil;
+                        a_lalpha <= p_lalpha;
+                        a_lbase  <= p_lbase;
+                        a_lstride <= p_lstride;
+                        a_lw     <= p_lw;
+                        a_lh     <= p_lh;
+                        a_lx     <= p_lx;
+                        a_ly     <= p_ly;
+                        a_ldx    <= p_ldx;
+                        a_ldy    <= p_ldy;
                     end
                 end else if (ev_line < V_ALAST) begin
                     lim  <= e_next + LIM0;
-                    late <= a_en && ({1'b0, fl} <= e_next);
+                    late <= a_en && ({1'b0, fdone} <= e_next);
                 end else if (ev_line == V_LAST) begin
-                    late <= a_en && (fl == {VW{1'b0}});
+                    late <= a_en && (fdone == {VW{1'b0}});
                 end
             end
 
@@ -346,16 +425,46 @@ module gpu2d_scan #(
             end
 
             // The restart, once no request is out.
-            if (go && (!busy || got)) begin
+            if (ly_start) begin
                 go     <= 1'b0;
                 busy   <= 1'b0;
                 fl     <= {VW{1'b0}};
                 lim    <= LIM0;
                 la     <= a_base;
                 c_on   <= a_en;
-                c_off  <= a_base[2:1];
+                c_off  <= a_lay ? 2'd0 : a_base[2:1];
                 nwords <= nw_sum[LBW+2:2];
             end
         end
     end
+
+    // =================================================================
+    // The layer mode
+    // =================================================================
+    generate
+        if (LAYERS != 0) begin : g_lay
+            gpu2d_lay #(
+                .AW (AW), .H_ACTIVE (H_ACTIVE), .V_ACTIVE (V_ACTIVE),
+                .VW (VW), .LMW (LMW), .SLW (SLW), .LBW (LBW)
+            ) u_lay (
+                .clk (clk), .rst_n (rst_n),
+                .bg (a_bg), .en (a_len & {2{a_en}}), .bil (a_lbil), .alpha (a_lalpha),
+                .base (a_lbase), .stride (a_lstride), .width (a_lw), .height (a_lh),
+                .ox (a_lx), .oy (a_ly), .sx (a_ldx), .sy (a_ldy),
+                .start (ly_start), .run (a_lay && a_en), .lim (lim),
+                .cl (ly_cl), .fl (ly_fl), .fbusy (ly_fbusy),
+                .s_req (ly_req), .s_addr (ly_addr), .s_ready (s_ready), .s_rdata (s_rdata),
+                .ob_we (ly_we), .ob_addr (ly_waddr), .ob_data (ly_wdata)
+            );
+        end else begin : g_nolay
+            assign ly_cl    = {VW{1'b0}};
+            assign ly_fl    = {VW{1'b0}};
+            assign ly_fbusy = 1'b0;
+            assign ly_req   = 1'b0;
+            assign ly_addr  = {(AW-3){1'b0}};
+            assign ly_we    = 1'b0;
+            assign ly_waddr = {(SLW+LBW){1'b0}};
+            assign ly_wdata = 64'd0;
+        end
+    endgenerate
 endmodule

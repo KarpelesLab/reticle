@@ -54,6 +54,11 @@
 //! | `blends_mix_every_byte_right` | COPY, SCALE and BLEND with alphas at both ends and between, keyed, in place, clipped, every byte |
 //! | `a_crossfade_between_two_jpegs_plays` | two decoded JPEG pictures crossfaded with BLEND and FLIP: every frame shown checked |
 //! | `full_size_frames_measured` (ignored) | clocks a 720 x 1280 frame for each command, the display running, the SDRAM model at 100 and 166.7 MHz |
+//! | `layers_show_every_pixel_frame_by_frame` | the display's two layers: pans and zooms by sub-pixel steps, both filters, alphas, edges and background, every frame against the reference, each configuration committed shown in order and nothing else, 1:1 equal to the old scanout |
+//! | `scales_from_sub_pixel_origins_and_steps` | SCALE with FX's origin and steps, and its integer form equal to SCALE without it |
+//! | `a_photo_album_pans_zooms_and_crossfades` | two JPEGs decoded at half size through DEC_START's scale, a sub-pixel YUV_BLIT, then panned, zoomed and crossfaded on the layers, every frame checked |
+//! | `layers_margin_under_sdram_bandwidth`, `layers_margin_measured` (ignored) | the layers against the SDRAM model at the panel's line |
+//! | `the_layer_bench_catches_deliberate_faults` | the layers', FX's and the scale's checks fail on planted faults |
 //!
 //! Nothing here has run on a part, and no panel has shown a picture.
 
@@ -159,6 +164,8 @@ struct Config {
     stub: Option<StubPic>,
     /// Bytes of RAM.
     ram: usize,
+    /// `LAYERS`: the display's layer mode built.
+    layers: u32,
 }
 
 /// The picture `STUB_JPEG` offers, again and again: slot 0, its size
@@ -193,6 +200,7 @@ const SMALL: Config = Config {
     th: 2,
     stub: None,
     ram: RAM_SIZE,
+    layers: 1,
 };
 
 /// A stand-in for `jpeg_dec` with its ports: it takes every byte and
@@ -200,7 +208,8 @@ const SMALL: Config = Config {
 /// format `@F` whenever the GPU does not hold it. The test plants the
 /// planes; the GPU's bridge, slot table and YUV_BLIT are the real ones.
 const STUB_JPEG: &str = "
-module jpeg_dec #(parameter TW = 40, parameter TH = 23, parameter NSLOT = 4) (
+module jpeg_dec #(parameter TW = 40, parameter TH = 23, parameter NSLOT = 4,
+                  parameter REDUCED = 0) (
     input  wire        clk,
     input  wire        rst_n,
     input  wire [7:0]  in_byte,
@@ -228,7 +237,8 @@ module jpeg_dec #(parameter TW = 40, parameter TH = 23, parameter NSLOT = 4) (
     output reg  [1:0]  disp_fmt,
     input  wire        rel_valid,
     input  wire [3:0]  rel_frame,
-    output reg  [7:0]  status
+    output reg  [7:0]  status,
+    input  wire [1:0]  scale
 );
     assign in_ready  = 1'b1;
     assign cmd_valid = 2'b00;
@@ -308,6 +318,7 @@ fn design(cfg: Config, fault: Option<Fault>) -> Design {
         ("EN_H264", cfg.dec >> 2 & 1),
         ("DEC_TW", cfg.tw),
         ("DEC_TH", cfg.th),
+        ("LAYERS", cfg.layers),
     ];
     let mut options = ElabOptions::new(Dialect::Verilog2005).with_top("gpu2d");
     let values: Vec<(&str, String)> = params.iter().map(|(n, v)| (*n, v.to_string())).collect();
@@ -459,6 +470,21 @@ enum Cmd {
         by: i64,
         alpha: u8,
     },
+    /// SCALE or YUV_BLIT with FX (README.md, "Sub-pixel scaling"): the
+    /// origin of the first sample, relative to the source rectangle, and
+    /// the steps, all in 16.16.
+    Fx(Fx, Box<Cmd>),
+    /// DEC_START with JPEG's scale, 0 to 3 (1/1 to 1/8).
+    Reduced(u32, Box<Cmd>),
+}
+
+/// A sub-pixel origin and steps, 16.16.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fx {
+    u0: i32,
+    v0: i32,
+    sx: u32,
+    sy: u32,
 }
 
 /// The alpha's weight of the source, 0 to 256 (README.md, "Blending").
@@ -565,6 +591,18 @@ impl Cmd {
                 w
             }
             Cmd::Src2(s) => surface_words(0x0A, s),
+            Cmd::Fx(f, c) => {
+                let mut w = c.words();
+                w[0] |= 1 << 33;
+                w.push(u64::from(f.u0.cast_unsigned()) | u64::from(f.v0.cast_unsigned()) << 32);
+                w.push(u64::from(f.sx) | u64::from(f.sy) << 32);
+                w
+            }
+            Cmd::Reduced(k, c) => {
+                let mut w = c.words();
+                w[0] |= u64::from(*k) << 13;
+                w
+            }
             Cmd::Blend {
                 dst,
                 ax,
@@ -678,18 +716,26 @@ fn clip(d: &Surface, s: &Surface, r: Rect, sx: i64, sy: i64) -> Option<(Rect, i6
 /// The four neighbours' weights and positions of one destination
 /// coordinate (README.md, "The arithmetic"): the top-left sample, whether
 /// the next one is the same (clamped), and the 8-bit fraction.
-fn sample(step: u64, i: i64, size: i64, bil: bool) -> (i64, bool, u64) {
-    let u = i64::try_from(step / 2 + u64::try_from(i).expect("non-negative") * step).expect("fits");
+///
+/// `org` is the origin of the first sample (0 but with FX): the sample
+/// is at `org + step / 2 + i * step`, and with FX it may be anywhere, so
+/// both filters clamp to the rectangle (which without FX never matters
+/// to nearest, and to bilinear only at its last column).
+fn sample(org: i64, step: u64, i: i64, size: i64, bil: bool) -> (i64, bool, u64) {
+    let step = i64::try_from(step).expect("fits");
+    let u = org + step / 2 + i * step;
     if !bil {
-        return (u >> 16, true, 0);
+        return ((u >> 16).clamp(0, size - 1), true, 0);
     }
     let v = u - 32768;
     let x0 = v >> 16;
     let f = u64::try_from((v >> 8) & 255).expect("a byte");
     if v < 0 {
         (0, true, f)
+    } else if x0 >= size - 1 {
+        (size - 1, true, f)
     } else {
-        (x0, x0 == size - 1, f)
+        (x0, false, f)
     }
 }
 
@@ -715,16 +761,41 @@ fn resample(
     key: Option<u16>,
     get: &dyn Fn(i64, i64) -> u16,
 ) -> Vec<(i64, i64, u16)> {
-    let step_x = (u64::try_from(src.w).expect("w") << 16) / u64::try_from(dst.w).expect("w");
-    let step_y = (u64::try_from(src.h).expect("h") << 16) / u64::try_from(dst.h).expect("h");
+    resample_fx(d, dst, src, bil, key, None, get)
+}
+
+/// `resample`, with FX's origin and steps where they are given.
+fn resample_fx(
+    d: &Surface,
+    dst: Rect,
+    src: Rect,
+    bil: bool,
+    key: Option<u16>,
+    fx: Option<Fx>,
+    get: &dyn Fn(i64, i64) -> u16,
+) -> Vec<(i64, i64, u16)> {
+    let (u0, v0, step_x, step_y) = match fx {
+        Some(f) => (
+            i64::from(f.u0),
+            i64::from(f.v0),
+            u64::from(f.sx & 0x3FFF_FFFF),
+            u64::from(f.sy & 0x3FFF_FFFF),
+        ),
+        None => (
+            0,
+            0,
+            (u64::try_from(src.w).expect("w") << 16) / u64::try_from(dst.w).expect("w"),
+            (u64::try_from(src.h).expect("h") << 16) / u64::try_from(dst.h).expect("h"),
+        ),
+    };
     let (i0, i1) = (0.max(-dst.x), dst.w.min(i(d.w) - dst.x));
     let (j0, j1) = (0.max(-dst.y), dst.h.min(i(d.h) - dst.y));
     let mut out = Vec::new();
     for j in j0..j1 {
-        let (y0, ys, fy) = sample(step_y, j, src.h, bil);
+        let (y0, ys, fy) = sample(v0, step_y, j, src.h, bil);
         let y1 = if ys { y0 } else { y0 + 1 };
         for ii in i0..i1 {
-            let (x0, xs, fx) = sample(step_x, ii, src.w, bil);
+            let (x0, xs, fx) = sample(u0, step_x, ii, src.w, bil);
             let x1 = if xs { x0 } else { x0 + 1 };
             let n = [get(x0, y0), get(x1, y0), get(x0, y1), get(x1, y1)];
             if !bil && Some(n[0]) == key {
@@ -742,7 +813,7 @@ fn resample(
 
 /// One command on the expected memory. `Err` is the error it halts with.
 fn render(mem: &mut [u8], st: &mut RefState, cmd: &Cmd, lb_pix: u32) -> Result<(), Halt> {
-    render_with(mem, st, cmd, lb_pix, None)
+    render_with(mem, st, cmd, lb_pix, None, None)
 }
 
 /// `render`, blending with `alpha` where it is given (README.md,
@@ -754,12 +825,15 @@ fn render_with(
     cmd: &Cmd,
     lb_pix: u32,
     alpha: Option<u8>,
+    fx: Option<Fx>,
 ) -> Result<(), Halt> {
     // A blended SCALE or YUV_BLIT reads its destination row whole: at
     // most LB_PIX - 4 pixels.
     let wide_dst = |dst: &Rect| alpha.is_some() && dst.w > i(lb_pix) - 4;
     match cmd {
-        Cmd::Alpha(a, c) => return render_with(mem, st, c, lb_pix, Some(*a)),
+        Cmd::Alpha(a, c) => return render_with(mem, st, c, lb_pix, Some(*a), fx),
+        Cmd::Fx(f, c) => return render_with(mem, st, c, lb_pix, alpha, Some(*f)),
+        Cmd::Reduced(_, c) => return render_with(mem, st, c, lb_pix, alpha, fx),
         Cmd::Src2(s) => st.src2 = Some(*s),
         Cmd::Blend {
             dst,
@@ -868,7 +942,7 @@ fn render_with(
             }
             let k = ycc_constants(*mat);
             let get = |x: i64, y: i64| pic.rgb(src.x + x, src.y + y, *mat, &k);
-            for (x, y, c) in resample(&d, *dst, *src, *bil, None, &get) {
+            for (x, y, c) in resample_fx(&d, *dst, *src, *bil, None, fx, &get) {
                 put_mix(mem, &d, x, y, c, alpha);
             }
         }
@@ -915,7 +989,7 @@ fn render_with(
             }
             let out = {
                 let get = |x: i64, y: i64| px(mem, &s, src.x + x, src.y + y);
-                resample(&d, *dst, *src, *bil, *key, &get)
+                resample_fx(&d, *dst, *src, *bil, *key, fx, &get)
             };
             for (x, y, c) in out {
                 put_mix(mem, &d, x, y, c, alpha);
@@ -1177,6 +1251,108 @@ struct Scan {
     whi: u64,
     wsz: u64,
     wrap: bool,
+    /// The layer mode's configuration, if the frame was in it.
+    lay: Option<Layers>,
+}
+
+/// One display layer (README.md, "Display layers").
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+struct Layer {
+    en: bool,
+    bil: bool,
+    alpha: u8,
+    base: u64,
+    stride: u32,
+    w: u32,
+    h: u32,
+    /// The origin, signed 16.16, and the steps, 1.16.
+    ox: i32,
+    oy: i32,
+    sx: u32,
+    sy: u32,
+}
+
+/// The layer mode: the background and the two layers, 1 over 0.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+struct Layers {
+    bg: u16,
+    l: [Layer; 2],
+}
+
+impl Layer {
+    /// A layer showing surface `s` from its pixel (x, y) at 1:1.
+    fn of(s: &Surface, x: i32, y: i32) -> Layer {
+        Layer {
+            en: true,
+            bil: false,
+            alpha: 255,
+            base: s.base,
+            stride: s.stride,
+            w: s.w,
+            h: s.h,
+            ox: x << 16,
+            oy: y << 16,
+            sx: 1 << 16,
+            sy: 1 << 16,
+        }
+    }
+
+    /// Its sample for output pixel (i, j), or `None` where it does not
+    /// cover it: README.md's arithmetic, written again.
+    fn sample(&self, mem: &[u8], i: i64, j: i64) -> Option<u16> {
+        if !self.en || self.w == 0 || self.h == 0 {
+            return None;
+        }
+        let u = i64::from(self.ox) + i64::from(self.sx >> 1) + i * i64::from(self.sx);
+        let v = i64::from(self.oy) + i64::from(self.sy >> 1) + j * i64::from(self.sy);
+        let (w, h) = (i64::from(self.w), i64::from(self.h));
+        if u < 0 || u >= w << 16 || v < 0 || v >= h << 16 {
+            return None;
+        }
+        // The neighbours and the weight in one direction.
+        let axis = |p: i64, size: i64| -> (i64, i64, u64) {
+            if !self.bil {
+                return (p >> 16, p >> 16, 0);
+            }
+            let q = p - 32768;
+            let f = u64::try_from((q >> 8) & 255).expect("a byte");
+            let k = q >> 16;
+            if q < 0 {
+                (0, 0, f)
+            } else if k >= size - 1 {
+                (size - 1, size - 1, f)
+            } else {
+                (k, k + 1, f)
+            }
+        };
+        let (x0, x1, fx) = axis(u, w);
+        let (y0, y1, fy) = axis(v, h);
+        let at = |x: i64, y: i64| {
+            let a = us(self.base - RAM_BASE)
+                + us(u64::try_from(y * i64::from(self.stride) + 2 * x).expect("inside"));
+            u16::from_le_bytes([mem[a], mem[a + 1]])
+        };
+        let n = [at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1)];
+        let ch = |sh: u32, m: u16| {
+            let c = n.map(|p| u64::from((p >> sh) & m));
+            u16::try_from(blend(c, fx, fy)).expect("a channel") << sh
+        };
+        Some(ch(11, 31) | ch(5, 63) | ch(0, 31))
+    }
+}
+
+impl Layers {
+    /// Output pixel (i, j): layer 0 over the background, layer 1 over
+    /// that, each with its alpha where it covers the pixel.
+    fn pixel(&self, mem: &[u8], i: i64, j: i64) -> u16 {
+        let mut c = self.bg;
+        for l in &self.l {
+            if let Some(p) = l.sample(mem, i, j) {
+                c = mix(p, c, l.alpha);
+            }
+        }
+        c
+    }
 }
 
 /// The expected frame for a configuration and a memory.
@@ -1184,6 +1360,15 @@ fn frame_of(cfg: &Config, scan: &Scan, mem: &[u8]) -> Vec<u16> {
     let (w, h) = (us(u64::from(cfg.h[0])), us(u64::from(cfg.v[0])));
     if !scan.en {
         return vec![cfg.border; w * h];
+    }
+    if let Some(lay) = &scan.lay {
+        let mut out = Vec::with_capacity(w * h);
+        for j in 0..cfg.v[0] {
+            for i in 0..cfg.h[0] {
+                out.push(lay.pixel(mem, i64::from(i), i64::from(j)));
+            }
+        }
+        return out;
     }
     let mut out = Vec::with_capacity(w * h);
     let mut la = scan.base;
@@ -1261,6 +1446,12 @@ mod reg {
     pub(super) const DEC_ERR: u32 = 0x7C;
     pub(super) const DEC_HELD0: u32 = 0x80;
     pub(super) const DEC_HELD1: u32 = 0x84;
+    pub(super) const LAYER_BG: u32 = 0x88;
+
+    /// Layer n's k-th register: CTRL, BASE, STRIDE, SIZE, X, Y, DX, DY.
+    pub(super) const fn layer(n: u32, k: u32) -> u32 {
+        0xA0 + 0x20 * n + 4 * k
+    }
 }
 
 /// PEND bits.
@@ -1333,6 +1524,11 @@ struct Margin {
     // The probes.
     busy_net: Option<NetHandle>,
     fl_net: Option<NetHandle>,
+    /// The layer mode: a line is ready once composed, and its fetch is
+    /// timed from the layers' fetch starting it to its rows all read.
+    layers: bool,
+    lf_net: Option<NetHandle>,
+    lf: u64,
     ev_hit: Option<NetHandle>,
     ev_line: Option<NetHandle>,
 }
@@ -1367,7 +1563,7 @@ struct Bench<'d> {
 fn get(sim: &Simulator<'_>, n: NetHandle, what: &str) -> u64 {
     sim.get(n)
         .to_u64()
-        .unwrap_or_else(|| panic!("{what} holds x or z"))
+        .unwrap_or_else(|| panic!("{what} ({}) holds x or z", sim.net_name(n)))
 }
 
 impl<'d> Bench<'d> {
@@ -1487,6 +1683,7 @@ impl<'d> Bench<'d> {
             whi: 0,
             wsz: 0,
             wrap: false,
+            lay: None,
         };
         b.video.queue.push_back((off, frame_of(&cfg, &off, &[])));
         b.mem.allow(RING, RING_SIZE);
@@ -1568,7 +1765,7 @@ impl<'d> Bench<'d> {
             addr: self.g(self.p.m_addr),
             we: self.g(self.p.m_we) != 0,
             wdata: if self.g(self.p.m_we) != 0 {
-                self.g(self.p.m_wdata)
+                self.write_data()
             } else {
                 0
             },
@@ -1599,6 +1796,7 @@ impl<'d> Bench<'d> {
                 whi: self.g(self.p.a_whi) << 3,
                 wsz: self.g(self.p.a_wsz) << 3,
                 wrap: self.g(self.p.a_wrap) != 0,
+                lay: self.active_layers(),
             };
             let frame = frame_of(&self.cfg, &scan, &self.mem.ram);
             self.video.queue.push_back((scan, frame));
@@ -1609,6 +1807,53 @@ impl<'d> Bench<'d> {
         Ok(())
     }
 
+    /// A write's data in the lanes it writes: the others may be unknown
+    /// (a decoder's collector passes on whatever its decoder left in the
+    /// lanes it does not write — jpeg_dec's reduced paths leave x), and
+    /// are taken as zero; a lane written must be known.
+    fn write_data(&self) -> u64 {
+        let be = self.g(self.p.m_be);
+        let mask = (0..8)
+            .filter(|l| be >> l & 1 != 0)
+            .fold(0u64, |m, l| m | 0xFF << (8 * l));
+        let v = self.sim.get(self.p.m_wdata);
+        assert!(
+            v.unknown_words()[0] & mask == 0,
+            "a write of x in a lane it writes: be {be:#x}"
+        );
+        v.value_words()[0] & mask
+    }
+
+    /// The layer mode's active configuration, if the display is in it.
+    fn active_layers(&self) -> Option<Layers> {
+        if self.g(self.n("u_scan.a_lay")) == 0 {
+            return None;
+        }
+        let g = |name: &str| self.g(self.n(&format!("u_scan.{name}")));
+        let (len, lbil, lalpha) = (g("a_len"), g("a_lbil"), g("a_lalpha"));
+        let (lbase, lstride, lw, lh) = (g("a_lbase"), g("a_lstride"), g("a_lw"), g("a_lh"));
+        let (lx, ly, ldx, ldy) = (g("a_lx"), g("a_ly"), g("a_ldx"), g("a_ldy"));
+        let bits = |v: u64, k: u32, w: u32| (v >> (k * w)) & ((1 << w) - 1);
+        let small = |v: u64| u32::try_from(v).expect("small");
+        let l = [0, 1].map(|k| Layer {
+            en: bits(len, k, 1) != 0,
+            bil: bits(lbil, k, 1) != 0,
+            alpha: u8::try_from(bits(lalpha, k, 8)).expect("a byte"),
+            base: bits(lbase, k, 29) << 3,
+            stride: small(bits(lstride, k, 13) << 3),
+            w: small(bits(lw, k, 15)),
+            h: small(bits(lh, k, 15)),
+            ox: small(bits(lx, k, 32)).cast_signed(),
+            oy: small(bits(ly, k, 32)).cast_signed(),
+            sx: small(bits(ldx, k, 17)),
+            sy: small(bits(ldy, k, 17)),
+        });
+        Some(Layers {
+            bg: u16::try_from(g("a_bg")).expect("sixteen bits"),
+            l,
+        })
+    }
+
     fn n_grant(&self) -> NetHandle {
         self.n("u_arb.grant")
     }
@@ -1617,16 +1862,34 @@ impl<'d> Bench<'d> {
     /// before it was due.
     fn probe_margin(&mut self) {
         let mut m = self.margin.take().expect("a probe");
-        let fl_net = *m.fl_net.get_or_insert_with(|| self.n("u_scan.fl"));
+        let fl_net = *m.fl_net.get_or_insert_with(|| self.n("u_scan.fdone"));
         let ev_hit = *m.ev_hit.get_or_insert_with(|| self.n("u_scan.ev_hit"));
         let ev_line = *m.ev_line.get_or_insert_with(|| self.n("u_scan.ev_line"));
-        let busy_net = *m.busy_net.get_or_insert_with(|| self.n("u_scan.busy"));
+        let layers = m.layers;
+        let busy_net = *m.busy_net.get_or_insert_with(|| {
+            self.n(if layers {
+                "u_scan.ly_fbusy"
+            } else {
+                "u_scan.busy"
+            })
+        });
         let busy = self.g(busy_net) != 0;
         if busy && !m.busy {
             m.started = Some(self.cyc);
         }
         m.busy = busy;
         let fl = self.g(fl_net);
+        if layers {
+            let lf_net = *m.lf_net.get_or_insert_with(|| self.n("u_scan.ly_fl"));
+            let lf = self.g(lf_net);
+            if lf == m.lf + 1
+                && m.armed
+                && let Some(t) = m.started.take()
+            {
+                m.fetch.push(self.cyc - t);
+            }
+            m.lf = lf;
+        }
         let va = u64::from(self.cfg.v[0]);
         if m.done_at.len() != us(va) {
             m.done_at = vec![None; us(va)];
@@ -1640,7 +1903,7 @@ impl<'d> Bench<'d> {
         }
         if fl == m.fl + 1 && m.armed {
             m.done_at[us(m.fl)] = Some(self.cyc);
-            if let Some(t) = m.started.take() {
+            if !layers && let Some(t) = m.started.take() {
                 m.fetch.push(self.cyc - t);
             }
         }
@@ -2010,6 +2273,28 @@ fn show(b: &mut Bench<'_>, base: u64, stride: u64, wrap: Option<(u64, u64)>) -> 
     b.wr(reg::SCAN_CTRL, 3)
 }
 
+/// Writes the layer mode's pending registers (README.md, "Display
+/// layers"); a COMMIT is the caller's.
+fn set_layers(b: &mut Bench<'_>, lay: &Layers) -> Result<(), String> {
+    b.wr(reg::LAYER_BG, u64::from(lay.bg))?;
+    for (n, l) in (0u32..).zip(&lay.l) {
+        let words = [
+            u64::from(l.en) | u64::from(l.bil) << 1 | u64::from(l.alpha) << 8,
+            l.base & 0xFFFF_FFFF,
+            u64::from(l.stride),
+            u64::from(l.w) | u64::from(l.h) << 16,
+            u64::from(l.ox.cast_unsigned()),
+            u64::from(l.oy.cast_unsigned()),
+            u64::from(l.sx),
+            u64::from(l.sy),
+        ];
+        for (k, w) in (0u32..).zip(words) {
+            b.wr(reg::layer(n, k), w)?;
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // The drawing tests
 // ---------------------------------------------------------------------------
@@ -2133,7 +2418,7 @@ fn registers(design: &Design, cfg: Config) -> Result<(), String> {
         }
     };
     want("ID", b.rd(reg::ID)?, 0x4750_3244)?;
-    want("VERSION", b.rd(reg::VERSION)?, 3)?;
+    want("VERSION", b.rd(reg::VERSION)?, 4)?;
     want(
         "SIZE",
         b.rd(reg::SIZE)?,
@@ -2163,6 +2448,39 @@ fn registers(design: &Design, cfg: Config) -> Result<(), String> {
         want(name, b.rd(off)?, mask)?;
         b.wr(off, 0)?;
         want(name, b.rd(off)?, 0)?;
+    }
+    // The layers' registers: each as wide as what it holds, or, with the
+    // layer mode not built, nothing at all.
+    let on = |m: u64| if cfg.layers != 0 { m } else { 0 };
+    let mut lregs = vec![("LAYER_BG".to_owned(), reg::LAYER_BG, on(0xFFFF))];
+    for n in 0..2 {
+        for (k, name, mask) in [
+            (0, "CTRL", 0xFF03),
+            (1, "BASE", 0xFFFF_FFF8),
+            (2, "STRIDE", 0xFFF8),
+            (3, "SIZE", 0x7FFF_7FFF),
+            (4, "X", 0xFFFF_FFFF),
+            (5, "Y", 0xFFFF_FFFF),
+            (6, "DX", 0x1_FFFF),
+            (7, "DY", 0x1_FFFF),
+        ] {
+            lregs.push((format!("L{n}_{name}"), reg::layer(n, k), on(mask)));
+        }
+    }
+    for (name, off, mask) in &lregs {
+        b.wr(*off, 0xFFFF_FFFF)?;
+        want(name, b.rd(*off)?, *mask)?;
+    }
+    // Every one apart from the others: zero one, the rest stay.
+    for (k, (name, off, _)) in lregs.iter().enumerate() {
+        b.wr(*off, 0)?;
+        for (name2, off2, mask2) in &lregs[k + 1..] {
+            want(
+                &format!("{name2} after {name} was cleared"),
+                b.rd(*off2)?,
+                *mask2,
+            )?;
+        }
     }
     // A byte lane at a time.
     let dw = cfg.dw;
@@ -2198,7 +2516,10 @@ fn registers(design: &Design, cfg: Config) -> Result<(), String> {
         reg::DEC_ERR,
         reg::DEC_HELD0,
         reg::DEC_HELD1,
-        0x88,
+        0x8C,
+        0x90,
+        0x9C,
+        0xE0,
         0xFC,
         0x100,
         0x800,
@@ -2211,6 +2532,12 @@ fn registers(design: &Design, cfg: Config) -> Result<(), String> {
     b.wr(reg::CTRL, 1)?;
     want("CTRL", b.rd(reg::CTRL)?, 1)?;
     b.wr(reg::CTRL, 0)?;
+    b.wr(reg::SCAN_CTRL, 5)?;
+    want(
+        "SCAN_CTRL",
+        b.rd(reg::SCAN_CTRL)?,
+        if cfg.layers != 0 { 5 } else { 1 },
+    )?;
     b.wr(reg::SCAN_CTRL, 1)?;
     want("SCAN_CTRL", b.rd(reg::SCAN_CTRL)?, 1)?;
     // A 64-bit access reads two registers.
@@ -2218,7 +2545,7 @@ fn registers(design: &Design, cfg: Config) -> Result<(), String> {
         want(
             "ID and VERSION",
             b.access(0, false, 0, 0xFF)?,
-            3 << 32 | 0x4750_3244,
+            4 << 32 | 0x4750_3244,
         )?;
     }
     // VSYNC pends every frame; EN gates irq; a write of ones clears.
@@ -2256,7 +2583,11 @@ fn registers(design: &Design, cfg: Config) -> Result<(), String> {
 
 #[test]
 fn registers_say_what_they_are() {
-    let cfgs = [SMALL, Config { dw: 32, ..SMALL }];
+    let cfgs = [
+        SMALL,
+        Config { dw: 32, ..SMALL },
+        Config { layers: 0, ..SMALL },
+    ];
     let designs: Vec<Design> = cfgs.iter().map(|c| design(*c, None)).collect();
     let items: Vec<usize> = (0..cfgs.len()).collect();
     for r in jobs::map(&items, |&k| registers(&designs[k], cfgs[k])) {
@@ -2703,6 +3034,7 @@ fn committed(base: u64, stride: u64, wrap: Option<(u64, u64)>, en: bool) -> Scan
         whi: hi,
         wsz: hi.wrapping_sub(lo) & 0xFFFF_FFF8,
         wrap: hi > lo,
+        lay: None,
     }
 }
 
@@ -2956,6 +3288,7 @@ fn panel(lines: u32) -> Config {
         th: 2,
         stub: None,
         ram: RAM_SIZE,
+        layers: 1,
     }
 }
 
@@ -2982,6 +3315,19 @@ struct MarginReport {
     /// The decoders' transfers, and the pictures DEC_WAIT took.
     dec_xfers: u64,
     pictures: usize,
+    /// What the display showed, and the memory's clock.
+    disp: Disp,
+    mt: u64,
+}
+
+/// What a margin run's display shows.
+#[derive(Clone, Copy, Debug)]
+enum Disp {
+    /// The framebuffer, by the scanout of before the layers.
+    Scanout,
+    /// `n` layers, bilinear, each its own surface, stepping `step`
+    /// (16.16) both ways from a fractional origin; layer 1 at alpha 128.
+    Layers { n: usize, step: u32 },
 }
 
 /// The display showing a 720-pixel-wide framebuffer while the engine
@@ -3010,11 +3356,37 @@ fn margin_with(
     strict: bool,
     video: bool,
 ) -> Result<MarginReport, String> {
+    margin_run(
+        design,
+        lines,
+        other,
+        frames,
+        strict,
+        video,
+        Disp::Scanout,
+        TICKS,
+    )
+}
+
+/// `margin_with`, the display showing `disp`, the memory's clock `mt`
+/// ticks (`TICKS` 100 MHz, 3 166.7 MHz).
+#[allow(clippy::too_many_arguments)]
+fn margin_run(
+    design: &Design,
+    lines: u32,
+    other: u64,
+    frames: usize,
+    strict: bool,
+    video: bool,
+    disp: Disp,
+    mt: u64,
+) -> Result<MarginReport, String> {
     let cfg = Config {
         dec: if video { 0b011 } else { 0 },
         ..panel(lines)
     };
     let mut b = Bench::with_periods(design, cfg, Pace::Sdram { other }, 81, PANEL_PERIODS);
+    b.mem.mt = mt;
     b.video.tolerate = !strict;
     let fb = surface(&mut b, 0, 1440, 720, 24);
     let a = surface(&mut b, 0x1_0000, 1440, 720, 24);
@@ -3076,7 +3448,40 @@ fn margin_with(
         // The DEC_WAIT that finds the end.
         stream.push(Cmd::DecWait(MPEG2));
     }
-    show(&mut b, fb.base, 1440, None)?;
+    match disp {
+        Disp::Scanout => show(&mut b, fb.base, 1440, None)?,
+        Disp::Layers { n, step } => {
+            // Surfaces big enough for the step: the source a line reads
+            // is 720 steps across, a frame's 24 down, and a little more.
+            let (w, h) = (
+                (720 * u64::from(step) >> 16) + 8,
+                (24 * u64::from(step) >> 16) + 4,
+            );
+            let (w, h) = (
+                u32::try_from(w).expect("small"),
+                u32::try_from(h).expect("small"),
+            );
+            let stride = (2 * w).next_multiple_of(8);
+            let mut lay = Layers {
+                bg: 0x1234,
+                ..Layers::default()
+            };
+            for (k, off) in [0x3_0000, 0x6_0000].into_iter().take(n).enumerate() {
+                let s = surface(&mut b, off, stride, w, h);
+                lay.l[k] = Layer {
+                    bil: true,
+                    alpha: if k == 0 { 255 } else { 128 },
+                    ox: 0x1_4000,
+                    oy: 0x8000,
+                    sx: step,
+                    sy: step,
+                    ..Layer::of(&s, 0, 0)
+                };
+            }
+            set_layers(&mut b, &lay)?;
+            b.wr(reg::SCAN_CTRL, 7)?;
+        }
+    }
     let whole = Rect {
         x: 0,
         y: 0,
@@ -3116,7 +3521,10 @@ fn margin_with(
     while b.video.frames.len() < 2 {
         b.idle(200)?;
     }
-    b.margin = Some(Margin::default());
+    b.margin = Some(Margin {
+        layers: matches!(disp, Disp::Layers { .. }),
+        ..Margin::default()
+    });
     let (s0, e0) = (b.xfers[0], b.xfers[4]);
     let d0 = b.xfers[1] + b.xfers[2];
     let c0 = b.cyc;
@@ -3167,17 +3575,21 @@ fn margin_with(
         clocks,
         dec_xfers,
         pictures: b.vid.as_ref().map_or(0, |v| v.taken.len()),
+        disp,
+        mt,
     })
 }
 
 fn print_margin(r: &MarginReport) {
     eprintln!(
-        "margin, {} lines buffered, other master {}%: {} frames, {} lines due, {} late \
+        "margin, {:?} at {} MHz, {} lines buffered, other master {}%: {} frames, {} lines due, {} late \
          ({} pixels wrong); \
          slack {} clocks at least, {} on average, least lines ahead {}; \
          a line's fetch {} clocks at most, \
          {} on average, of a {}-clock line; transfers: scanout {}, engine {}, decoders {} \
          ({} pictures), in {} clocks",
+        r.disp,
+        if r.mt == TICKS { "100" } else { "166.7" },
         r.lines,
         r.other,
         r.frames,
@@ -3378,8 +3790,8 @@ const FAULTS: &[(&str, Fault, Check)] = &[
     (
         "nearest samples at the left edge, not the centre",
         Fault {
-            from: "ux0 <= {2'b00, step_x[29:1]} + mul_p[31:0];",
-            to: "ux0 <= mul_p[31:0];",
+            from: "ux0 <= {2'b00, step_x[29:1]} + mul_p[31:0] + (m_fx ? w3[31:0] : 32'd0);",
+            to: "ux0 <= mul_p[31:0] + (m_fx ? w3[31:0] : 32'd0);",
         },
         Check::Nearest,
     ),
@@ -3575,6 +3987,7 @@ const VIDEO: Config = Config {
     th: 2,
     stub: None,
     ram: RAM_SIZE,
+    layers: 1,
 };
 
 /// `frame_addr`'s layout, written again from
@@ -4923,6 +5336,7 @@ fn full_cfg() -> Config {
             fmt: 1,
         }),
         ram: 16 << 20,
+        layers: 1,
     }
 }
 
@@ -5635,4 +6049,838 @@ fn a_crossfade_between_two_jpegs_plays() {
     let design = design(VIDEO, None);
     let n = crossfade(&design, 131).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(n, XFADE.len() + 1);
+}
+
+// ---------------------------------------------------------------------------
+// Display layers (README.md, "Display layers")
+// ---------------------------------------------------------------------------
+//
+// Every frame shown is compared pixel by pixel, as every display test's
+// are, against the reference's frame for the configuration the display
+// was taken with at that frame's vertical blanking (`Layers::pixel`:
+// README.md's sampling, bilinear weights, alphas and background, written
+// again). On top of that the tests hold the sequence of configurations
+// the frames were shown with to the sequence the CPU committed: each one,
+// in order, none skipped, none that was written and not committed.
+
+/// A raster for the layer tests: 32 x 16 in 128 x 20, so that a line
+/// period (172 clocks) has room for two layers at the smallest zoom
+/// against a memory that stalls.
+const LAYERED: Config = Config {
+    h: [32, 8, 8, 80],
+    ..SMALL
+};
+
+/// A configuration to commit: SCAN_CTRL's ENABLE and LAYERS, and the
+/// layers (written whether or not LAYERS is set).
+#[derive(Clone, Copy, Debug)]
+struct Shown {
+    en: bool,
+    lay: Option<Layers>,
+}
+
+/// Commits `want` and waits for the vertical blanking that takes it;
+/// with `garbage`, first writes another configuration without COMMIT and
+/// lets two frames pass, which must show nothing of it.
+fn commit_shown(
+    b: &mut Bench<'_>,
+    want: &Shown,
+    garbage: Option<&Layers>,
+    frame: u64,
+) -> Result<(), String> {
+    if let Some(g) = garbage {
+        set_layers(b, g)?;
+        b.wr(reg::SCAN_CTRL, u64::from(want.en) | 4)?;
+        b.idle(2 * frame)?;
+    }
+    if let Some(l) = &want.lay {
+        set_layers(b, l)?;
+    }
+    b.wr(reg::PEND, P_FLIP)?;
+    b.wr(
+        reg::SCAN_CTRL,
+        u64::from(want.en) | 2 | u64::from(want.lay.is_some()) << 2,
+    )?;
+    let from = b.cyc;
+    while b.rd(reg::PEND)? & P_FLIP == 0 {
+        if b.cyc - from > 2 * frame + 200 {
+            return Err("no flip within two frames of a commit".into());
+        }
+    }
+    Ok(())
+}
+
+/// The frames shown from `start` on, as a run of distinct consecutive
+/// configurations, held to `want` (the committed ones, in order), after
+/// whatever was shown before the first commit was taken.
+fn check_sequence(b: &Bench<'_>, start: usize, want: &[Scan]) -> Result<(), String> {
+    let mut runs: Vec<(usize, Scan)> = Vec::new();
+    for (k, (scan, _)) in b.video.frames.iter().enumerate().skip(start) {
+        if runs.last().is_none_or(|(_, s)| s != scan) {
+            runs.push((k, *scan));
+        }
+    }
+    let first = runs
+        .iter()
+        .position(|(_, s)| *s == want[0])
+        .ok_or("the first configuration committed was never shown")?;
+    let got: Vec<Scan> = runs[first..].iter().map(|(_, s)| *s).collect();
+    for (k, w) in want.iter().enumerate() {
+        match got.get(k) {
+            Some(g) if g == w => {}
+            Some(g) => {
+                return Err(format!(
+                    "configuration {k} committed was shown as {g:x?}, not {w:x?} (frame {})",
+                    runs[first + k].0
+                ));
+            }
+            None => return Err(format!("configuration {k} committed was never shown")),
+        }
+    }
+    if got.len() > want.len() {
+        return Err(format!(
+            "{} configurations shown after the last committed",
+            got.len() - want.len()
+        ));
+    }
+    Ok(())
+}
+
+/// The layer test's configurations, and which of them a quick run (the
+/// planted faults') keeps.
+fn layer_plan(sa: &Surface, sb: &Surface) -> Vec<(bool, Shown)> {
+    let bg = 0x5AA5;
+    let l0 = |ox: i32, oy: i32, s: (u32, u32), bil: bool| Layer {
+        bil,
+        ox,
+        oy,
+        sx: s.0,
+        sy: s.1,
+        ..Layer::of(sa, 0, 0)
+    };
+    let one = (1 << 16, 1 << 16);
+    let lays = |a: Layer, c: Layer| Shown {
+        en: true,
+        lay: Some(Layers { bg, l: [a, c] }),
+    };
+    let off = Layer::default();
+    let l1 = |alpha: u8, bil: bool| Layer {
+        bil,
+        alpha,
+        ox: -0x3_B333,
+        oy: -0x2_3333,
+        sx: 0xAAAB,
+        sy: 0xAAAB,
+        ..Layer::of(sb, 0, 0)
+    };
+    let pan = l0(0x3_4000, 0x2_8000, one, true);
+    let mut plan = vec![
+        // 1:1 at a whole pixel, nearest and bilinear: the old scanout's
+        // frame (the test compares them).
+        (false, lays(l0(3 << 16, 2 << 16, one, false), off)),
+        (false, lays(l0(3 << 16, 2 << 16, one, true), off)),
+        // A quarter and a half pixel of pan, each filter.
+        (true, lays(l0(0x3_4000, 0x2_8000, one, false), off)),
+        (true, lays(pan, off)),
+        // Zoom 2x and 8x from fractional origins, and 0.5x past the
+        // surface's right and bottom edges.
+        (
+            true,
+            lays(l0(0x5_4CCD, 0x4_B333, (0x8000, 0x8000), true), off),
+        ),
+        (
+            false,
+            lays(l0(0x11_E666, 0x9_1999, (0x2000, 0x2000), true), off),
+        ),
+        (
+            false,
+            lays(l0(-0x1_8000, -0x4000, (0x1_FFFF, 0x1_FFFF), true), off),
+        ),
+        // Different steps across and down, off the left edge, nearest.
+        (
+            true,
+            lays(l0(-0x6_C000, 0x3_0000, (0x1_4000, 0xC000), false), off),
+        ),
+        // Layer 1 over layer 0 at half, off its top left, zoomed 1.5x.
+        (true, lays(pan, l1(128, true))),
+        (false, lays(pan, l1(0, true))),
+        // Layer 0 itself at 100 over the background, layer 1 opaque.
+        (true, lays(Layer { alpha: 100, ..pan }, l1(255, true))),
+        (false, lays(off, l1(200, false))),
+        (false, lays(off, off)),
+        // The display off in layer mode: the border.
+        (
+            false,
+            Shown {
+                en: false,
+                lay: Some(Layers { bg, l: [pan, off] }),
+            },
+        ),
+    ];
+    // A pan by sub-pixel steps, a frame each, then a zoom about a point.
+    for k in 0..5 {
+        plan.push((
+            false,
+            lays(
+                l0(
+                    0x2_0000 + k * 0x2800,
+                    0x1_0000 + k * 0x1C00,
+                    (0xCCCD, 0xCCCD),
+                    true,
+                ),
+                off,
+            ),
+        ));
+    }
+    for k in 0..4 {
+        let s = 0xCCCD - u32::try_from(k).expect("small") * 0x0800;
+        // Keep source point (20, 12) at output (16, 8): ox = 20 - 16.5 s.
+        let ox = (20 << 16) - i32::try_from((33 * u64::from(s)) >> 1).expect("small");
+        let oy = (12 << 16) - i32::try_from((17 * u64::from(s)) >> 1).expect("small");
+        plan.push((false, lays(l0(ox, oy, (s, s), true), off)));
+    }
+    // A crossfade to layer 1 by its alpha.
+    for a in [0, 64, 128, 192, 255] {
+        plan.push((false, lays(pan, l1(a, true))));
+    }
+    plan
+}
+
+/// The layer mode through the plan above, a configuration at least a
+/// frame each, every frame's every pixel compared; the old scanout first,
+/// whose frames the 1:1 layer's must equal. Returns the frames compared.
+fn layers_seq(design: &Design, seed: u64, quick: bool) -> Result<usize, String> {
+    let cfg = LAYERED;
+    let mut b = Bench::new(design, cfg, Pace::Random { min: 0, stall: 20 }, seed);
+    // Two surfaces, the second of odd sizes; random contents.
+    let sa = surface(&mut b, 0x3_0000, 80, 40, 24);
+    let sb = surface(&mut b, 0x3_8000, 48, 23, 19);
+    let frame = u64::from(cfg.h_total() * cfg.v_total()) * PIX_PERIOD / SYS_PERIOD;
+    let legacy_base = sa.base + 2 * 3 + 80 * 2;
+    show(&mut b, legacy_base, 80, None)?;
+    let legacy = committed(legacy_base, 80, None, true);
+    while b.video.frames.len() < 3 {
+        b.idle(200)?;
+    }
+    let start = b.video.frames.len();
+    let mut want = Vec::new();
+    if !quick {
+        want.push(legacy);
+        b.idle(2 * frame)?;
+    }
+    let plan = layer_plan(&sa, &sb);
+    let garbage = Layers {
+        bg: 0xFFFF,
+        l: [Layer::of(&sb, 1, 1), Layer::default()],
+    };
+    for (k, (q, shown)) in plan.iter().enumerate() {
+        if quick && !q {
+            continue;
+        }
+        // Once, a configuration written and not committed.
+        let g = (k == 7).then_some(&garbage);
+        commit_shown(&mut b, shown, g, frame)?;
+        want.push(Scan {
+            en: shown.en,
+            lay: shown.lay,
+            ..legacy
+        });
+        if k < 2 {
+            b.idle(2 * frame)?;
+        }
+    }
+    b.idle(2 * frame + 100)?;
+    check_sequence(&b, start, &want)?;
+    // The old scanout's frame, and the 1:1 layer's, nearest and bilinear.
+    if !quick {
+        let frame_with = |s: &Scan| {
+            b.video
+                .frames
+                .iter()
+                .find(|(f, _)| f == s)
+                .map(|(_, d)| d.clone())
+                .ok_or("a configuration's frame is missing")
+        };
+        let old = frame_with(&want[0])?;
+        for w in &want[1..3] {
+            if frame_with(w)? != old {
+                return Err("a layer at 1:1 is not the old scanout's frame".into());
+            }
+        }
+    }
+    let unders = b.rd(reg::UNDERRUNS)?;
+    if unders != 0 {
+        return Err(format!("{unders} lines late"));
+    }
+    eprintln!(
+        "layers: {} configurations, {} frames, {} pixels compared",
+        want.len(),
+        b.video.frames.len(),
+        b.video.pixels
+    );
+    Ok(b.video.frames.len())
+}
+
+/// Would catch: any sampling, weight, alpha, coverage or background
+/// wrong anywhere on a frame (the pixel is then not the reference's), a
+/// configuration taken anywhere but at a vertical blanking (a frame
+/// shown torn, or a configuration shown that was not committed), a
+/// commit skipped, a 1:1 layer that differs from the old scanout in any
+/// pixel, a line late. Would not catch: anything at the panel's size and
+/// memory (the margin tests), a surface wider than 40 pixels.
+#[test]
+fn layers_show_every_pixel_frame_by_frame() {
+    let design = design(LAYERED, None);
+    let frames = layers_seq(&design, 91, false).unwrap_or_else(|e| panic!("{e}"));
+    assert!(frames > 30, "{frames} frames");
+}
+
+// ---------------------------------------------------------------------------
+// Sub-pixel SCALE (README.md, "Sub-pixel scaling")
+// ---------------------------------------------------------------------------
+
+/// SCALE with FX: origins anywhere around the source rectangle, steps
+/// from an eighth to three, both filters, the key, an alpha, clipped
+/// destinations; and the integer form given as FX next to the same
+/// SCALE without it. Every byte of memory compared.
+fn fx_scales(design: &Design, pace: Pace, seed: u64) -> Result<u64, String> {
+    let (mut b, mut drv, _, _) = drawing_bench(design, SMALL, pace, seed)?;
+    let mut rng = Rng(seed ^ 0x77);
+    let mut cmds = Vec::new();
+    // The integer form: each SCALE, then the same with FX's origin 0 and
+    // the step SCALE would divide out, one rectangle further down.
+    for &(sw, sh, dw, dh) in &SCALES[..6] {
+        let src = Rect {
+            x: 2,
+            y: 1,
+            w: sw,
+            h: sh,
+        };
+        for (k, bil) in [false, true].into_iter().enumerate() {
+            let dst = |y: i64| Rect {
+                x: 3 + 40 * i64::try_from(k).expect("small"),
+                y,
+                w: dw,
+                h: dh,
+            };
+            let step = |s: i64, d: i64| u32::try_from((s << 16) / d).expect("fits");
+            cmds.push(Cmd::Scale {
+                dst: dst(0),
+                src,
+                bil,
+                key: None,
+            });
+            cmds.push(Cmd::Fx(
+                Fx {
+                    u0: 0,
+                    v0: 0,
+                    sx: step(sw, dw),
+                    sy: step(sh, dh),
+                },
+                Box::new(Cmd::Scale {
+                    dst: dst(20),
+                    src,
+                    bil,
+                    key: None,
+                }),
+            ));
+        }
+        drv.push(&mut b, &cmds)?;
+        cmds.clear();
+        // Each pair compared before the next draws over it.
+        drv.finish(&mut b, 400_000)?;
+    }
+    let mut n = 0;
+    // Random ones.
+    for _ in 0..40 {
+        let sw = rng.range(1, 40);
+        let sh = rng.range(1, 20);
+        let src = Rect {
+            x: rng.range(0, 83 - sw),
+            y: rng.range(0, 37 - sh),
+            w: sw,
+            h: sh,
+        };
+        let dst = Rect {
+            x: rng.range(-10, 90),
+            y: rng.range(-6, 38),
+            w: rng.range(1, 30),
+            h: rng.range(1, 14),
+        };
+        let f = Fx {
+            u0: i32::try_from(rng.range(-3 << 16, (sw + 3) << 16)).expect("fits"),
+            v0: i32::try_from(rng.range(-3 << 16, (sh + 3) << 16)).expect("fits"),
+            sx: u32::try_from(rng.range(0x2000, 0x3_0000)).expect("fits"),
+            sy: u32::try_from(rng.range(0x2000, 0x3_0000)).expect("fits"),
+        };
+        let bil = rng.chance(50);
+        let key = (!bil && rng.chance(30))
+            .then(|| px(&drv.expect, &drv.st.src.expect("a source"), src.x, src.y));
+        let c = Cmd::Fx(f, Box::new(Cmd::Scale { dst, src, bil, key }));
+        cmds.push(if rng.chance(25) {
+            Cmd::Alpha(u8::try_from(rng.below(256)).expect("a byte"), Box::new(c))
+        } else {
+            c
+        });
+        n += 1;
+        if cmds.len() == 10 {
+            drv.push(&mut b, &cmds)?;
+            cmds.clear();
+        }
+    }
+    drv.push(&mut b, &cmds)?;
+    drv.finish(&mut b, 600_000)?;
+    eprintln!("sub-pixel scales {pace:?}: {n} random and 24 integer, every byte right");
+    Ok(n)
+}
+
+/// Would catch: FX's origin or steps dropped, truncated or taken from
+/// the wrong word, a clamp missing (a sample outside the rectangle reads
+/// a pixel it should not, or another row), the integer form changed in
+/// any byte. Would not catch: sources wider than 61 pixels (the row
+/// buffer is 64 in the tests).
+#[test]
+fn scales_from_sub_pixel_origins_and_steps() {
+    let design = design(SMALL, None);
+    let paces = [
+        (Pace::Random { min: 0, stall: 0 }, 401),
+        (Pace::Random { min: 1, stall: 40 }, 402),
+    ];
+    for r in jobs::map(&paces, |(pace, seed)| fx_scales(&design, *pace, *seed)) {
+        r.unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A photo album: JPEG at a reduced scale through the GPU, and the layers
+// ---------------------------------------------------------------------------
+
+/// The album's raster and build: JPEG alone, 48 x 32 in 128 x 36.
+const ALBUM: Config = Config {
+    h: [48, 8, 8, 64],
+    dec: 0b001,
+    ..VIDEO
+};
+
+/// A plane of `w` x `h` averaged over squares of `s`, rounded to the
+/// nearest: what a reduced decode stands for (jpeg_dec's README, "A
+/// fraction of the size"). Sizes here are multiples of `s`.
+fn box_down(plane: &[u8], w: usize, h: usize, s: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(w * h / (s * s));
+    for y in (0..h).step_by(s) {
+        for x in (0..w).step_by(s) {
+            let sum: usize = (0..s)
+                .flat_map(|dy| (0..s).map(move |dx| (dx, dy)))
+                .map(|(dx, dy)| usize::from(plane[(y + dy) * w + x + dx]))
+                .sum();
+            out.push(u8::try_from((sum + s * s / 2) / (s * s)).expect("a sample"));
+        }
+    }
+    out
+}
+
+/// A 4:2:0 picture of ffmpeg's at 1/s, plane by plane, as `Pic::cropped`
+/// lays them out.
+fn ffmpeg_reduced(yuv: &[u8], w: usize, h: usize, s: usize) -> Vec<u8> {
+    let (cw, ch) = (w / 2, h / 2);
+    let mut out = box_down(&yuv[..w * h], w, h, s);
+    out.extend(box_down(&yuv[w * h..w * h + cw * ch], cw, ch, s));
+    out.extend(box_down(&yuv[w * h + cw * ch..], cw, ch, s));
+    out
+}
+
+/// The largest difference jpeg_dec's reduced pictures are allowed from
+/// ffmpeg's whole picture averaged: twice the worse measured here (3 for
+/// the photograph, 1 for the other on 10 December 2026), well inside
+/// jpeg_dec's README's bound against its own whole decode at 1/2 (16 on
+/// its coarsest image) plus its whole decode's against ffmpeg's (2).
+const REDUCED_TOLERANCE: u8 = 6;
+
+/// Two photographs decoded through the GPU at half their size (DEC_START's
+/// scale) into two surfaces, a thumbnail of the first by a sub-pixel
+/// YUV_BLIT, every byte compared; then the display in layer mode: the
+/// first faded in over the background, panned and zoomed by sub-pixel
+/// steps a frame each, the second crossfaded over it on layer 1, the
+/// first taken away. Every frame's every pixel against the reference,
+/// and the configurations shown the ones committed, in order.
+fn album(design: &Design, seed: u64) -> Result<usize, String> {
+    let cfg = ALBUM;
+    let (mut b, mut drv, _) = video_bench(design, cfg, Pace::Random { min: 0, stall: 10 }, seed)?;
+    let sa = surface(&mut b, 0xD_0000, 128, 64, 48);
+    let sb = surface(&mut b, 0xD_8000, 64, 32, 24);
+    let thumb = surface(&mut b, 0xD_C000, 48, 20, 15);
+    let photos = [("ff420_128x96_photo", sa), ("ff420_64x48_q1", sb)];
+    let mut at = BS_JPEG;
+    let mut cmds = Vec::new();
+    for (k, (name, s)) in photos.iter().enumerate() {
+        let bytes = testdata(&format!("jpeg/{name}.jpg"));
+        drv.place(&mut b, at, &bytes);
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            w: i(s.w),
+            h: i(s.h),
+        };
+        cmds.extend([
+            Cmd::Reduced(
+                1,
+                Box::new(Cmd::DecStart {
+                    dec: JPEG,
+                    addr: RAM_BASE + at,
+                    len: u32::try_from(bytes.len()).expect("small"),
+                    last: true,
+                }),
+            ),
+            Cmd::DecWait(JPEG),
+            Cmd::Dst(*s),
+            Cmd::Yuv {
+                dec: JPEG,
+                slot: None,
+                dst: whole,
+                src: whole,
+                bil: false,
+                mat: 2,
+            },
+        ]);
+        if k == 0 {
+            // A thumbnail, 20 x 15, from a fractional origin.
+            cmds.extend([
+                Cmd::Dst(thumb),
+                Cmd::Fx(
+                    Fx {
+                        u0: 0x1_8000,
+                        v0: 0xC000,
+                        sx: 0x3_2666,
+                        sy: 0x3_1999,
+                    },
+                    Box::new(Cmd::Yuv {
+                        dec: JPEG,
+                        slot: None,
+                        dst: Rect {
+                            x: 0,
+                            y: 0,
+                            w: 20,
+                            h: 15,
+                        },
+                        src: whole,
+                        bil: true,
+                        mat: 2,
+                    }),
+                ),
+            ]);
+        }
+        cmds.extend([
+            Cmd::DecRelease {
+                dec: JPEG,
+                slot: None,
+            },
+            Cmd::DecWait(JPEG),
+        ]);
+        at += (bytes.len() as u64).div_ceil(8) * 8;
+    }
+    drv.push(&mut b, &cmds)?;
+    drv.finish(&mut b, 4_000_000)?;
+    // The pictures: half the size, and ffmpeg's averaged.
+    let taken = b.vid.as_ref().expect("a probe").taken.clone();
+    if taken.len() != 2 {
+        return Err(format!("{} pictures taken, 2 expected", taken.len()));
+    }
+    for (p, (name, s)) in taken.iter().zip(&photos) {
+        if (p.w, p.h, p.fmt) != (s.w, s.h, 1) {
+            return Err(format!(
+                "{name} at 1/2 is {}x{} format {}, not {}x{}",
+                p.w, p.h, p.fmt, s.w, s.h
+            ));
+        }
+        let ff = testdata(&format!("jpeg/{name}.yuv"));
+        let want = ffmpeg_reduced(&ff, us(u64::from(2 * s.w)), us(u64::from(2 * s.h)), 2);
+        let d = max_diff(&p.cropped(), &want);
+        eprintln!("album: {name} at 1/2 within {d} of ffmpeg's picture averaged");
+        if d > REDUCED_TOLERANCE {
+            return Err(format!("{name} at 1/2: {d} from ffmpeg's picture averaged"));
+        }
+    }
+
+    // The album.
+    let frame = u64::from(cfg.h_total() * cfg.v_total()) * PIX_PERIOD / SYS_PERIOD;
+    let base = b
+        .video
+        .frames
+        .last()
+        .map(|(s, _)| *s)
+        .ok_or("no frame shown")?;
+    let lay = |l0: Layer, l1: Layer| Shown {
+        en: true,
+        lay: Some(Layers {
+            bg: 0x0841,
+            l: [l0, l1],
+        }),
+    };
+    let a = |alpha: u8, ox: i32, oy: i32, s: u32| Layer {
+        bil: true,
+        alpha,
+        ox,
+        oy,
+        sx: s,
+        sy: s,
+        ..Layer::of(&sa, 0, 0)
+    };
+    let bl = |alpha: u8| Layer {
+        bil: true,
+        alpha,
+        sx: 0xAAAB,
+        sy: 0xAAAB,
+        ..Layer::of(&sb, 0, 0)
+    };
+    let off = Layer::default();
+    let mut plan = Vec::new();
+    for alpha in [0, 128, 255] {
+        plan.push(lay(a(alpha, 8 << 16, 8 << 16, 1 << 16), off));
+    }
+    let (mut ox, mut oy) = (8 << 16, 8 << 16);
+    for _ in 0..4 {
+        ox += 0x3000;
+        oy += 0x1800;
+        plan.push(lay(a(255, ox, oy, 1 << 16), off));
+    }
+    // Zoom in about the picture's point under the screen's centre.
+    let (cx, cy) = (i64::from(ox) + (24 << 16), i64::from(oy) + (16 << 16));
+    let mut last = off;
+    for k in 1..5 {
+        let s = 0x1_0000 - 0x1000 * k;
+        let o = |c: i64, half: i64| i32::try_from(c - half * i64::from(s)).expect("fits");
+        last = a(255, o(cx, 24), o(cy, 16), s);
+        plan.push(lay(last, off));
+    }
+    for alpha in [0, 64, 128, 192, 255] {
+        plan.push(lay(last, bl(alpha)));
+    }
+    plan.push(lay(off, bl(255)));
+    let start = b.video.frames.len();
+    let mut want = Vec::new();
+    for shown in &plan {
+        commit_shown(&mut b, shown, None, frame)?;
+        want.push(Scan {
+            en: true,
+            lay: shown.lay,
+            ..base
+        });
+    }
+    b.idle(2 * frame + 100)?;
+    check_sequence(&b, start, &want)?;
+    let unders = b.rd(reg::UNDERRUNS)?;
+    if unders != 0 {
+        return Err(format!("{unders} lines late"));
+    }
+    eprintln!(
+        "album: {} configurations, {} frames and {} pixels compared",
+        want.len(),
+        b.video.frames.len(),
+        b.video.pixels
+    );
+    Ok(want.len())
+}
+
+/// Would catch: DEC_START's scale not reaching the decoder or not held
+/// (the picture is then whole, 128 x 96, or the wrong size), a reduced
+/// picture written or read wrong (against ffmpeg's, averaged; and the
+/// blits byte for byte), a sub-pixel YUV_BLIT wrong in any byte, and on
+/// the display what `layers_show_every_pixel_frame_by_frame` catches, on
+/// decoded pictures. Would not catch: a reduced decode wrong by less than
+/// the tolerance (jpeg_dec's own tests hold it to its model exactly), a
+/// photograph larger than the tests' 128 x 96.
+#[test]
+fn a_photo_album_pans_zooms_and_crossfades() {
+    let design = design(ALBUM, None);
+    let n = album(&design, 141).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(n, 17, "{n} configurations");
+}
+
+// ---------------------------------------------------------------------------
+// The layers' margin (README.md, "Display layers": "What fits")
+// ---------------------------------------------------------------------------
+
+/// The margin run with the display in layer mode, at the panel's line,
+/// four lines buffered, the blitter flat out and another master taking a
+/// tenth of the memory, at 100 MHz or 166.7 MHz memory.
+fn layer_margin(
+    design: &Design,
+    n: usize,
+    step: u32,
+    mt: u64,
+    frames: usize,
+    strict: bool,
+) -> Result<MarginReport, String> {
+    margin_run(
+        design,
+        4,
+        10,
+        frames,
+        strict,
+        false,
+        Disp::Layers { n, step },
+        mt,
+    )
+}
+
+/// Would catch: the layers' fetch or composer too slow for one layer at
+/// 1:1 at 100 MHz, or two zoomed in 2x — the display's main uses — with
+/// the blitter running (lines late, or a pixel wrong: the run is
+/// strict); the engine starved. Would not catch: the combinations that do
+/// not fit, which `layers_margin_measured` reports (ignored).
+#[test]
+fn layers_margin_under_sdram_bandwidth() {
+    let d = design(panel(4), None);
+    let runs = [(1, 0x1_0000, TICKS), (2, 0x8000, TICKS)];
+    let reports = jobs::map(&runs, |&(n, step, mt)| {
+        layer_margin(&d, n, step, mt, 2, true)
+    });
+    for r in reports {
+        let r = r.unwrap_or_else(|e| panic!("{e}"));
+        print_margin(&r);
+        assert!(r.due >= 24, "{} lines due", r.due);
+        assert_eq!(r.late, 0, "a line was late");
+        assert!(r.engine_xfers > 300, "the engine hardly ran");
+    }
+}
+
+/// Every combination the README's table has: one and two layers, at 1x,
+/// 2x and 0.5x (a step just under two), at 100 and 166.7 MHz memory.
+#[test]
+#[ignore = "the layers' margin table for the README; a few minutes"]
+fn layers_margin_measured() {
+    let d = design(panel(4), None);
+    let mut runs = Vec::new();
+    for mt in [TICKS, 3] {
+        for n in [1, 2] {
+            for step in [0x1_0000, 0x8000, 0x1_FFFF] {
+                runs.push((n, step, mt));
+            }
+        }
+    }
+    let reports = jobs::map(&runs, |&(n, step, mt)| {
+        layer_margin(&d, n, step, mt, 3, false)
+    });
+    for r in reports {
+        print_margin(&r.unwrap_or_else(|e| panic!("{e}")));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The layers' and the new fields' planted faults
+// ---------------------------------------------------------------------------
+
+/// Which check a layer fault is for.
+#[derive(Clone, Copy, Debug)]
+enum LCheck {
+    Layers,
+    FxScale,
+    Album,
+}
+
+const LFAULTS: &[(&str, Fault, LCheck)] = &[
+    (
+        "the layers' horizontal fraction truncated",
+        Fault {
+            from: "a_fx  <= cfg_bil ? gp[15:8] : 8'd0;",
+            to: "a_fx  <= 8'd0;",
+        },
+        LCheck::Layers,
+    ),
+    (
+        "the layers' vertical position stepped by the horizontal step",
+        Fault {
+            from: "if (c_adv) vc <= vc + sy33;",
+            to: "if (c_adv) vc <= vc + sx33;",
+        },
+        LCheck::Layers,
+    ),
+    (
+        "layer 0 blended with layer 1's alpha",
+        Fault {
+            from: "wire [8:0]   a0  = {1'b0, alpha[7:0]}  + {8'd0, alpha[7]};",
+            to: "wire [8:0]   a0  = {1'b0, alpha[15:8]} + {8'd0, alpha[15]};",
+        },
+        LCheck::Layers,
+    ),
+    (
+        "the layers' configuration taken at any line, not at vsync",
+        Fault {
+            from: "                    lim  <= e_next + LIM0;\n",
+            to: "                    lim  <= e_next + LIM0;\n                    if (p_commit) begin taken <= 1'b1; \
+                 a_len <= p_len; a_lbil <= p_lbil; a_lalpha <= p_lalpha; a_lx <= p_lx; \
+                 a_ly <= p_ly; a_ldx <= p_ldx; a_ldy <= p_ldy; a_bg <= p_bg; end\n",
+        },
+        LCheck::Layers,
+    ),
+    (
+        "the layers' bilinear weight off by one",
+        Fault {
+            from: "wire [8:0]  wx0 = 9'd256 - {1'b0, b_fx};",
+            to: "wire [8:0]  wx0 = 9'd255 - {1'b0, b_fx};",
+        },
+        LCheck::Layers,
+    ),
+    (
+        "FX's horizontal origin dropped",
+        Fault {
+            from: "+ mul_p[31:0] + (m_fx ? w3[31:0] : 32'd0);",
+            to: "+ mul_p[31:0];",
+        },
+        LCheck::FxScale,
+    ),
+    (
+        "SCALE's nearest sample not clamped to the rectangle",
+        Fault {
+            from: "wire [15:0] g_xc  = g_ge ? r_swm1 : g_x0;",
+            to: "wire [15:0] g_xc  = g_x0;",
+        },
+        LCheck::FxScale,
+    ),
+    (
+        "DEC_START's scale never reaches the decoder",
+        Fault {
+            from: "d_go_scale <= w0[14:13];",
+            to: "d_go_scale <= 2'd0;",
+        },
+        LCheck::Album,
+    ),
+];
+
+/// Would catch: a check above that passes against its fault. The album's
+/// fault runs the whole album (the slowest of these).
+#[test]
+fn the_layer_bench_catches_deliberate_faults() {
+    let results = jobs::map(LFAULTS, |(name, fault, check)| {
+        let cfg = match check {
+            LCheck::Layers => LAYERED,
+            LCheck::FxScale => SMALL,
+            LCheck::Album => ALBUM,
+        };
+        let d = design(cfg, Some(*fault));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match check {
+            LCheck::Layers => layers_seq(&d, 91, true).map(|_| ()),
+            LCheck::FxScale => fx_scales(&d, Pace::Random { min: 0, stall: 0 }, 401).map(|_| ()),
+            LCheck::Album => album(&d, 141).map(|_| ()),
+        }));
+        let said = match r {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e),
+            Err(p) => Some(
+                p.downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                    .unwrap_or_else(|| "a panic".to_owned()),
+            ),
+        };
+        (*name, *check, said)
+    });
+    let mut missed = Vec::new();
+    for (name, check, said) in results {
+        match said {
+            Some(e) => eprintln!("caught: {name} ({check:?}): {e}"),
+            None => missed.push(name),
+        }
+    }
+    assert!(missed.is_empty(), "faults no check noticed: {missed:?}");
 }

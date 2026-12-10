@@ -47,6 +47,13 @@
 //   Cr, and each pixel goes through `gpu2d_ycc` into RGB565 before it is
 //   written into the row buffer. From the row buffers on, it is SCALE.
 //
+//   SCALE and YUV_BLIT with FX (w0[33]) take two more words: the first
+//   sample's origin and the steps, 16.16, instead of the steps the
+//   divider makes and an origin of 0 (README.md, "Sub-pixel scaling");
+//   every sample is then clamped to the source rectangle, which without
+//   FX changes nothing. DEC_START's w0[14:13] is JPEG's scale, handed to
+//   the decoder with the chunk.
+//
 // What it does not do
 //   One request at a time on its port, as the port is. A source row of
 //   a SCALE must fit a row buffer: at most LB_PIX - 3 pixels (LB_PIX - 7
@@ -109,6 +116,7 @@ module gpu2d_engine #(
     output reg  [AW-1:0] d_go_addr,
     output reg  [31:0]   d_go_len,
     output reg           d_go_last,
+    output reg  [1:0]    d_go_scale,   // JPEG's scale: 1/1, 1/2, 1/4, 1/8
     output reg  [2:0]    d_pop,        // take the picture offered
     output reg  [2:0]    d_rel,        // give d_rel_slot back
     output reg  [3:0]    d_rel_slot,
@@ -208,7 +216,10 @@ module gpu2d_engine #(
 
     // ---- the command ----
     reg  [63:0] w0, w1, w2;
-    reg  [1:0]  fk;         // words of it fetched
+    // SCALE's and YUV_BLIT's fourth and fifth words, with FX (README.md,
+    // "Sub-pixel scaling"): the first sample's origin and the steps.
+    reg  [63:0] w3, w4;
+    reg  [2:0]  fk;         // words of it fetched
     reg  [15:3] cmd_at;     // where it began
     wire [7:0]  op = w0[7:0];
 
@@ -244,6 +255,9 @@ module gpu2d_engine #(
     // SCALE.
     reg  [15:0]   sw, sh;       // the source rectangle's size
     reg  [29:0]   step_x, step_y;
+    reg           m_fx;         // the origin and steps are the command's
+    reg  [31:0]   vy0;          // v(0) less j * step_y: step_y / 2 + the origin
+    reg  [15:0]   r_shm1;       // the source's last row
     reg  [15:0]   i0, i1, j0, j1, jj;
     reg  [31:0]   ux0;
     reg  [15:0]   ya;           // the top source row of the destination row
@@ -534,8 +548,12 @@ module gpu2d_engine #(
     wire signed [31:0] g_v  = $signed(g_ux) - (m_bil ? 32'sd32768 : 32'sd0);
     wire        g_neg = g_v[31];
     wire [15:0] g_x0  = g_v[31:16];
-    wire        g_xs  = !m_bil || g_neg || (g_x0 == r_swm1);
-    wire [LBA-1:0] g_a = g_neg ? {LBA{1'b0}} : g_x0[LBA-1:0];
+    // Clamped to the source's columns: with FX a position may be
+    // anywhere (without it, never past the last).
+    wire        g_ge  = !g_neg && (g_x0 >= r_swm1);
+    wire        g_xs  = !m_bil || g_neg || g_ge;
+    wire [15:0] g_xc  = g_ge ? r_swm1 : g_x0;
+    wire [LBA-1:0] g_a = g_neg ? {LBA{1'b0}} : g_xc[LBA-1:0];
     wire [7:0]  g_fx  = m_bil ? g_v[15:8] : 8'd0;
     // In each row buffer: the pixel, its right-hand neighbour, and which
     // of the two is the even one.
@@ -669,12 +687,15 @@ module gpu2d_engine #(
     // The sequencer
     // =================================================================
     wire [15:3] head_n  = (cmd_head + 1'b1 == cmd_size) ? 13'd0 : cmd_head + 1'b1;
-    wire [7:0]  op_f    = (fk == 2'd0) ? e_rdata[7:0] : op;
-    wire [1:0]  op_len  = (op_f == OP_DST || op_f == OP_SRC || op_f == OP_FILL
-                           || op_f == OP_DSTART) ? 2'd1
+    wire [7:0]  op_f    = (fk == 3'd0) ? e_rdata[7:0] : op;
+    wire        fx_f    = ((fk == 3'd0) ? e_rdata[33] : w0[33])
+                          && (op_f == OP_SCALE || op_f == OP_YUV);
+    wire [2:0]  op_len  = (op_f == OP_DST || op_f == OP_SRC || op_f == OP_FILL
+                           || op_f == OP_DSTART) ? 3'd1
+                        : fx_f ? 3'd4
                         : (op_f == OP_COPY || op_f == OP_SCALE || op_f == OP_YUV
-                           || op_f == OP_BLEND) ? 2'd2
-                        : (op_f == OP_SRC2) ? 2'd1 : 2'd0;
+                           || op_f == OP_BLEND) ? 3'd2
+                        : (op_f == OP_SRC2) ? 3'd1 : 3'd0;
 
     // The decoder a command names, whether it is built, and the slot:
     // the one given ([11] set) or the one taken last and not given back.
@@ -734,12 +755,14 @@ module gpu2d_engine #(
     wire signed [17:0] k_j1 = (ch < lh_d - cy) ? ch : lh_d - cy;
 
     // A destination row's vertical sample.
-    wire [31:0]   t_uy  = {2'b00, step_y[29:1]} + mul_p[31:0];
+    wire [31:0]   t_uy  = vy0 + mul_p[31:0];
     wire signed [31:0] t_v = $signed(t_uy) - (m_bil ? 32'sd32768 : 32'sd0);
     wire          t_neg = t_v[31];
     wire [15:0]   t_y0  = t_v[31:16];
-    wire          t_same = !m_bil || t_neg || (t_y0 == sh - 1'b1);
-    wire [15:0]   t_ya  = t_neg ? 16'd0 : t_y0;
+    // Clamped to the rectangle: with FX a position may be anywhere.
+    wire          t_ge  = !t_neg && (t_y0 >= r_shm1);
+    wire          t_same = !m_bil || t_neg || t_ge;
+    wire [15:0]   t_ya  = t_neg ? 16'd0 : t_ge ? r_shm1 : t_y0;
     wire          t_hit0 = tv0 && (tag0 == ya);
     wire          t_hit1 = tv1 && (tag1 == ya);
     wire [15:0]   ya1   = ya + 1'b1;
@@ -823,7 +846,7 @@ module gpu2d_engine #(
             s1_last   <= 1'b0;
             g_ux      <= 32'd0;
             g_dptr    <= {(AW-1+1){1'b0}};
-            fk        <= 2'd0;
+            fk        <= 3'd0;
             cmd_at    <= 13'd0;
             w0        <= 64'd0;
             w1        <= 64'd0;
@@ -933,6 +956,12 @@ module gpu2d_engine #(
             d_go_addr <= {AW{1'b0}};
             d_go_len  <= 32'd0;
             d_go_last <= 1'b0;
+            d_go_scale <= 2'd0;
+            w3        <= 64'd0;
+            w4        <= 64'd0;
+            m_fx      <= 1'b0;
+            vy0       <= 32'd0;
+            r_shm1    <= 16'd0;
             d_pop     <= 3'd0;
             d_rel     <= 3'd0;
             d_rel_slot <= 4'd0;
@@ -1131,7 +1160,7 @@ module gpu2d_engine #(
             S_IDLE: begin
                 if (run && !rst_pend && cmd_head != cmd_tail) begin
                     state  <= S_FETCH;
-                    fk     <= 2'd0;
+                    fk     <= 3'd0;
                     cmd_at <= cmd_head;
                 end
             end
@@ -1139,9 +1168,11 @@ module gpu2d_engine #(
                 if (in_fetch && e_ready) begin
                     cmd_head <= head_n;
                     case (fk)
-                    2'd0: w0 <= e_rdata;
-                    2'd1: w1 <= e_rdata;
-                    default: w2 <= e_rdata;
+                    3'd0: w0 <= e_rdata;
+                    3'd1: w1 <= e_rdata;
+                    3'd2: w2 <= e_rdata;
+                    3'd3: w3 <= e_rdata;
+                    default: w4 <= e_rdata;
                     endcase
                     if (fk == op_len)
                         state <= S_EXEC;
@@ -1158,6 +1189,7 @@ module gpu2d_engine #(
                 m_blend <= ((op == OP_COPY || op == OP_SCALE || op == OP_YUV) && w0[32])
                            || (op == OP_BLEND);
                 m_two  <= (op == OP_BLEND);
+                m_fx   <= (op == OP_SCALE || op == OP_YUV) && w0[33];
                 m_alpha <= {1'b0, w0[47:40]} + {8'd0, w0[47]};
                 m_beta <= 9'd256 - ({1'b0, w0[47:40]} + {8'd0, w0[47]});
                 m_slot <= q_slot;
@@ -1290,6 +1322,7 @@ module gpu2d_engine #(
                     d_go_addr <= w0[32 +: AW];
                     d_go_len  <= w1[31:0];
                     d_go_last <= w0[12];
+                    d_go_scale <= w0[14:13];
                     state     <= S_IDLE;
                 end
             end
@@ -1504,6 +1537,7 @@ module gpu2d_engine #(
                 qx <= k_sx;
                 qy <= k_sy;
                 r_swm1 <= w2[47:32] - 1'b1;
+                r_shm1 <= w2[63:48] - 1'b1;
                 if (w1[47:32] == 16'd0 || w1[63:48] == 16'd0 ||
                     w2[47:32] == 16'd0 || w2[63:48] == 16'd0) begin
                     state <= S_IDLE;
@@ -1513,6 +1547,10 @@ module gpu2d_engine #(
                 end else if (k_wide) begin
                     err_code <= E_WIDE;
                     state    <= S_ERR;
+                end else if (m_fx) begin
+                    step_x <= w4[29:0];
+                    step_y <= w4[61:32];
+                    state  <= S_K4;
                 end else begin
                     dv_q  <= {w2[47:32], 16'd0};
                     dv_r  <= 16'd0;
@@ -1546,6 +1584,7 @@ module gpu2d_engine #(
                 end
             end
             S_K4: begin
+                vy0 <= {2'b00, step_y[29:1]} + (m_fx ? w3[63:32] : 32'd0);
                 i0 <= k_i0[15:0];
                 j0 <= k_j0[15:0];
                 i1 <= k_i1[15:0];
@@ -1560,7 +1599,7 @@ module gpu2d_engine #(
             end
             S_K5: state <= S_K6;
             S_K6: begin
-                ux0 <= {2'b00, step_x[29:1]} + mul_p[31:0];
+                ux0 <= {2'b00, step_x[29:1]} + mul_p[31:0] + (m_fx ? w3[31:0] : 32'd0);
                 jj  <= j0;
                 tv0 <= 1'b0;
                 tv1 <= 1'b0;
