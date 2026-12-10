@@ -229,7 +229,10 @@ module mpeg2_dec #(
                      S_SCHK  = 7'd32,
                      S_PST2  = 7'd33,
                      S_MVA   = 7'd34,  // a vector from its code and residual
-                     S_MBB   = 7'd35;  // the increment placed: in S_MBA's waiting cycle
+                     // The two states with bits 5 and 4 set run in the
+                     // cycle the state before them waits (see S_MBA).
+                     S_MBB   = 7'd48,  // the increment placed: in S_MBA's waiting cycle
+                     S_DCE   = 7'd49;  // the DC formed: in S_DCD's waiting cycle
 
     reg [6:0]  st;
     reg [7:0]  code;           // the start code being handled
@@ -550,12 +553,20 @@ module mpeg2_dec #(
     wire [11:0] esc_lev = peek[19:8];
     wire [3:0]  dc_len  = (bk < 3'd4) ? dcl_len : dcc_len;
     wire [3:0]  dc_sz   = (bk < 3'd4) ? dcl : dcc;
+    // dct_dc_differential (7.2.1): S_DCD registers the dcsz bits and
+    // whether the first of them is 0, and S_DCE, in the cycle S_DCD waits
+    // for them to be consumed, adds the difference to the predictor. A
+    // difference whose first bit is 0 is bits + 1 - 2^dcsz, which is
+    // (bits | ~mask) + 1 in eleven bits: the 1 is the adder's carry in.
+    // (As first written the comparison with half the range, the two
+    // corrections and the predictor's sum came from the window in one
+    // cycle: 10.06 ns into `lv_level` in `gpu2d`'s build with 9 ns asked.)
     wire [10:0] dc_bits = top(peek, {2'd0, dcsz})[10:0];
-    wire [10:0] dc_half = 11'd1 << (dcsz - 4'd1);
-    wire [10:0] dc_diff = (dcsz == 4'd0) ? 11'd0 :
-                          (dc_bits >= dc_half) ? dc_bits : (dc_bits + 11'd1 - (dc_half << 1));
+    reg  [10:0] dcb_q;
+    reg         dcn_q;
     wire [10:0] dc_pred = (bk < 3'd4) ? dcp0 : (bk == 3'd4) ? dcp1 : dcp2;
-    wire [10:0] dc_val  = dc_pred + dc_diff;
+    wire [10:0] dc_add  = dcn_q ? (dcb_q | ~(11'h7FF >> (4'd11 - dcsz))) : dcb_q;
+    wire [10:0] dc_val  = dc_pred + dc_add + {10'd0, dcn_q};
 
 
     // ------------------------------------------------------------------
@@ -671,6 +682,7 @@ module mpeg2_dec #(
             mv_s <= 1'b0; mv_t <= 1'b0;
             mvzero <= 1'b1; mvneg <= 1'b0; mvm1 <= 4'd0; mvres <= 8'd0;
             dcp0 <= 11'd0; dcp1 <= 11'd0; dcp2 <= 11'd0;
+            dcb_q <= 11'd0; dcn_q <= 1'b0;
             pat <= 6'd0; bk <= 3'd0; n <= 7'd0; first <= 1'b0; dcsz <= 4'd0; drain <= 2'd0;
             lv_valid <= 1'b0; lv_first <= 1'b0; lv_k <= 6'd0; lv_level <= 12'd0; lv_ovr <= 1'b0;
             c_done <= 1'b0; blk_mm <= 1'b0;
@@ -703,8 +715,9 @@ module mpeg2_dec #(
                 skq <= ({1'b0, wslow} > wcount) ? wcount[5:0] : wslow;
             end
 
-            // S_MBB alone runs in the cycle its state before waits: see S_MBA.
-            if (!hold || st == S_MBB) case (st)
+            // S_MBB and S_DCE run in the cycle the state before them
+            // waits: see S_MBA.
+            if (!hold || (st[5] && st[4])) case (st)
             // ---------------------------------------------------------- start codes
             S_SYNC: if (!aligned) begin
             end else if (wcount >= 7'd32) begin
@@ -1211,6 +1224,22 @@ module mpeg2_dec #(
                 end
             end
             S_DCD: if (full32) begin
+                if (dcsz == 4'd0) begin
+                    // No difference: the predictor, and nothing to wait for.
+                    lv_valid <= 1'b1;
+                    lv_first <= 1'b1;
+                    lv_k <= 6'd0;
+                    lv_level <= {1'b0, dc_pred};
+                    lv_ovr <= 1'b1;
+                    first <= 1'b0;
+                    st <= S_AC;
+                end else begin
+                    dcb_q <= dc_bits;
+                    dcn_q <= ~peek[31];
+                    st <= S_DCE;
+                end
+            end
+            S_DCE: begin
                 case (bk)
                     3'd4: dcp1 <= dc_val;
                     3'd5: dcp2 <= dc_val;
