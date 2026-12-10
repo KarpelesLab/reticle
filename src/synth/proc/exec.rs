@@ -29,8 +29,8 @@ use crate::synth::eval::{Env, eval};
 use crate::synth::opt::const_fold::simplify;
 use crate::synth::opt::replace_operands;
 use crate::synth::util::{
-    add_cell, add_wire, mk, mk_and, mk_binary, mk_bit, mk_concat, mk_const, mk_mux, mk_net, mk_not,
-    mk_or, mk_or_tree, mk_slice, mk_unary, mk_undef, same_expr,
+    add_cell, add_wire, coerce, mk, mk_and, mk_binary, mk_bit, mk_concat, mk_const, mk_mux, mk_net,
+    mk_not, mk_or, mk_or_tree, mk_slice, mk_unary, mk_undef, same_expr,
 };
 
 /// Index of a node in the symbolic-value arena.
@@ -460,7 +460,11 @@ impl<'a> Exec<'a> {
         );
         self.created_cells.push(cell);
         self.stats.bump("pmux cells", 1);
-        mk_net(self.m, y, span)
+        // The cell's output is plain bits, and what it stands for is a value
+        // of `net`: one read later in the same process must extend, compare,
+        // shift and multiply by `net`'s sign, as a read of `net` would.
+        let y = mk_net(self.m, y, span);
+        coerce(self.m, y, &ty, span)
     }
 
     // --- assignments ---------------------------------------------------------

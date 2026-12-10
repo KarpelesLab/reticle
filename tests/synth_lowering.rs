@@ -127,6 +127,12 @@ impl<'d> Pair<'d> {
         self.cells.run_for(500);
     }
 
+    /// Lets both settle on inputs just set, with no clock.
+    fn settle(&mut self) {
+        self.proc.run_for(500);
+        self.cells.run_for(500);
+    }
+
     /// Fails if the two disagree on `name`.
     fn agree(&self, name: &str, what: &str) {
         let a = top(&self.proc, name);
@@ -266,6 +272,95 @@ fn an_overlapping_case_keeps_its_priority_through_lowering() {
             p.set("en", bit(en == 1));
             p.cycle("clk");
             p.agree("q", &format!("sel={sel:#06b} en={en}"));
+        }
+    }
+}
+
+/// A signed variable given its value by a parallel case and read again in
+/// the same process, where its sign decides the answer: widened, multiplied,
+/// compared and shifted. `coef` is the same through a function, the usual
+/// way to write a table of signed constants.
+///
+/// The lowering puts a `pmux` cell behind such a variable, and the cell's
+/// output is a net of plain bits. A read of the variable later in the
+/// process was handed that net as it was, unsigned, so every negative value
+/// was widened with zeros: `wide` read 249 for -7, and the product was off
+/// by `b` times 256. A variable read only after its process (the case
+/// drives a net, something else reads the net) was never wrong, and neither
+/// was one given its value by `if` or by a `casez` with overlapping items:
+/// those lower to multiplexers, which keep the type of what they choose
+/// between. `shifted` and `through_if` are here as those controls.
+const SIGNED_CASE: &str = r#"
+module signed_case(
+    input             [1:0]  k,
+    input      signed [7:0]  b,
+    output reg signed [15:0] wide,
+    output reg signed [15:0] product,
+    output reg               less,
+    output reg signed [7:0]  shifted,
+    output reg signed [15:0] through_if,
+    output reg signed [15:0] by_function
+);
+    function signed [7:0] coef;
+        input [1:0] k;
+        begin
+            case (k)
+                2'd0:    coef = 8'sd5;
+                2'd1:    coef = -8'sd7;
+                2'd2:    coef = 8'sd100;
+                default: coef = -8'sd128;
+            endcase
+        end
+    endfunction
+
+    reg signed [7:0] t, u;
+    always @(*) begin
+        case (k)
+            2'd0:    t = 8'sd5;
+            2'd1:    t = -8'sd7;
+            2'd2:    t = b;
+            default: t = -8'sd128;
+        endcase
+        wide = t;
+        product = t * b;
+        less = t < b;
+        shifted = t >>> 2;
+        if (k[0]) u = b; else u = -8'sd3;
+        through_if = u;
+        by_function = coef(k) * b;
+    end
+endmodule
+"#;
+
+/// Every `(k, b)` of [`SIGNED_CASE`], against the process it was lowered
+/// from.
+///
+/// This is the test that would have caught the fault: before the fix
+/// `wide`, `product`, `less`, `shifted` and `by_function` all disagree at
+/// `k = 1`. It is at the lowering and no further, so it says nothing of
+/// what a target's mapper then does with the multiplication: only that the
+/// operand it is given has its sign.
+#[test]
+fn a_signed_variable_keeps_its_sign_when_a_parallel_case_gave_it_its_value() {
+    let a = design("signed_case", SIGNED_CASE, false);
+    let b = design("signed_case", SIGNED_CASE, true);
+    let mut p = Pair::new("signed_case", a, b);
+    for k in 0..4u64 {
+        for v in 0..256u64 {
+            p.set("k", word(2, k));
+            p.set("b", word(8, v));
+            p.settle();
+            let what = format!("k={k} b={v:#04x}");
+            for out in [
+                "wide",
+                "product",
+                "less",
+                "shifted",
+                "through_if",
+                "by_function",
+            ] {
+                p.agree(out, &what);
+            }
         }
     }
 }
