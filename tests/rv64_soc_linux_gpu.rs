@@ -5,6 +5,9 @@
 //! |------|---------------|-------|
 //! | `the_driver_uses_the_registers_and_opcodes_the_gpu_documents` | every register offset, opcode and the `ID` the driver's source names are the ones `ip/video/gpu2d/README.md` gives | nothing |
 //! | `the_driver_and_its_test_program_compile` | the driver compiles in the kernel tree `tools/rv64_soc_build.sh linux-gpu2d` configured, with `W=1` and warnings as errors, and `/init`'s program against that kernel's uapi headers | that build, `make`, clang |
+//! | `the_album_frame_check_refuses_what_it_should` | the album's frame check refuses a configuration skipped, shown again, torn, shown before the first, never reaching the last, and a frame after it | nothing |
+//! | `the_album_script_stays_inside_its_pictures` | `album.c`'s script, written again here, keeps every source rectangle and layer window inside its picture, never zooms below 1x, and changes the picture every frame | nothing |
+//! | `linux_shows_the_photo_album` (ignored: about an hour) | Linux with the driver, `/init` the photo album (`sw/linux/album/album.c`): two JPEGs decoded through the driver's SUBMIT into its buffers, a stream the decoder refuses recovered from, then zoomed, panned, crossfaded and scrolled on the overlay planes, an atomic commit a frame; the decoded pictures against ffmpeg's, the buffers and every frame of the pixel stream against the reference renderer | `tools/rv64_soc_build.sh linux-album` |
 //! | `linux_shows_and_draws_through_the_gpu` (ignored: about an hour) | Linux with the driver boots on `rv64_soc_sim`, the GPU and all; the driver probes, DRM registers it and the fbdev console comes up on the display; `/init` draws two pictures through the ring, halts the engine on purpose and is told EIO, draws again after the driver's reset, flips between the pictures through KMS, then shows two configurations of the overlay planes (scaled, moved, blended), and the pixel stream shows exactly those four frames | `tools/rv64_soc_build.sh linux-gpu2d` |
 //!
 //! The simulation is `tests/rv64_soc.rs`'s, on the compiled engine,
@@ -212,9 +215,10 @@ fn found(program: &str) -> bool {
 
 /// Compiles `gpu2d_drv.c` as it is now in the kernel tree the build
 /// configured (copying it into the build's own copy of the tree first,
-/// as the build does), with `W=1` and `-Werror`; and `gpu2d_test.c`
-/// against the uapi headers that build installed, with `-Wall -Wextra
-/// -Werror`. Skips when that build has not been made.
+/// as the build does), with `W=1` and `-Werror`; and `gpu2d_test.c` and
+/// the album (`sw/linux/album/album.c`) against the uapi headers that
+/// build installed, with `-Wall -Wextra -Werror`. Skips when that build
+/// has not been made.
 #[test]
 fn the_driver_and_its_test_program_compile() {
     let Some(dir) = driver_dir() else { return };
@@ -257,36 +261,42 @@ fn the_driver_and_its_test_program_compile() {
     );
     let scratch = std::env::temp_dir().join(format!("reticle-gpu2d-test-{}", std::process::id()));
     fs::create_dir_all(&scratch).expect("scratch");
-    let exe = scratch.join("gpu2d_init");
-    let out = Command::new("clang")
-        .args([
-            "--target=riscv64-unknown-linux-gnu",
-            "-march=rv64imac",
-            "-mabi=lp64",
-            "-nostdlib",
-            "-static",
-            "-ffreestanding",
-            "-fno-pic",
-            "-fuse-ld=lld",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-        ])
-        .arg(format!("-I{}", headers.display()))
-        .arg(format!("-I{}", dir.display()))
-        .arg("-o")
-        .arg(&exe)
-        .arg(dir.join("gpu2d_test.c"))
-        .output()
-        .expect("clang runs");
+    let programs = [dir.join("gpu2d_test.c"), dir.join("../album/album.c")];
+    let mut failed = Vec::new();
+    for program in &programs {
+        let out = Command::new("clang")
+            .args([
+                "--target=riscv64-unknown-linux-gnu",
+                "-march=rv64imac",
+                "-mabi=lp64",
+                "-nostdlib",
+                "-static",
+                "-ffreestanding",
+                "-fno-pic",
+                "-fuse-ld=lld",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+            ])
+            .arg(format!("-I{}", headers.display()))
+            .arg(format!("-I{}", dir.display()))
+            .arg("-o")
+            .arg(scratch.join("init"))
+            .arg(program)
+            .output()
+            .expect("clang runs");
+        if !out.status.success() {
+            failed.push(format!(
+                "{} does not compile:\n{}",
+                program.display(),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
     let _ = fs::remove_dir_all(&scratch);
-    assert!(
-        out.status.success(),
-        "gpu2d_test.c does not compile:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    println!("the driver and gpu2d_test.c compile without a warning");
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    println!("the driver, gpu2d_test.c and album.c compile without a warning");
 }
 
 // ---------------------------------------------------------------------------
@@ -297,6 +307,18 @@ fn the_driver_and_its_test_program_compile() {
 const RAM_BYTES: usize = 1 << 26;
 /// Clocks per serial bit: sixteen times the divisor of 1.
 const BIT: u64 = 16;
+/// JPEG's frame layout in `rv64_soc_sim` (`JPEG_TW`, `JPEG_TH`: 64 x 64,
+/// the album program's `JPEG's slots hold 64x64`, which the album test
+/// requires).
+const SIM_JPEG_LAYOUT: gpu::Layout = gpu::Layout { tw: 2, th: 2 };
+/// The device tree's `timebase-frequency`: `mtime` counts every clock
+/// (`sw/rv64_soc.dts`), so a nanosecond of Linux's clock is a hundredth
+/// of a clock.
+const TIMEBASE_HZ: u64 = 10_000_000;
+
+/// The long simulations of this file run one at a time, whatever
+/// `--test-threads` says: each is an hour of a core.
+static LONG: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// `rv64_soc_sim`'s raster: 64 x 48 in 114 x 56.
 const RASTER: gpu::Raster = gpu::Raster {
@@ -411,6 +433,12 @@ struct Soc<'d> {
     screen: gpu::Display,
     shown: Shown,
     nets: Nets,
+    /// The engine's outputs that say which picture it took (gpu2d's
+    /// internals, as `tests/rv64_soc.rs` probes them) and where JPEG's
+    /// frame region starts, when the run copies the pictures out.
+    probe: Option<([NetHandle; 7], u64)>,
+    /// The pictures the GPU took, as RAM held them in that clock.
+    pics: Vec<gpu::Pic>,
 }
 
 struct Nets {
@@ -510,6 +538,8 @@ impl<'d> Soc<'d> {
             screen: gpu::Display::new(RASTER),
             shown: Shown::default(),
             nets,
+            probe: None,
+            pics: Vec::new(),
         };
         soc.sim.set(i_ready, Logic::from_u64(1, 1));
         soc.sim.set(d_ready, Logic::from_u64(1, 1));
@@ -531,6 +561,25 @@ impl<'d> Soc<'d> {
 
     fn get(&mut self, net: NetHandle) -> u64 {
         self.sim.get(net).to_u64().expect("two-state")
+    }
+
+    /// The byte at offset `at` of RAM.
+    fn byte(&self, at: u64) -> u8 {
+        (self.ram[(at >> 3) as usize] >> (8 * (at & 7))) as u8
+    }
+
+    /// Copies every picture the GPU takes out of RAM from now on, in the
+    /// clock it takes it; JPEG's frame region starts at `jpeg`.
+    fn watch_pictures(&mut self, jpeg: u64) {
+        let path = |n: &str| format!("{}.soc.gpu.u_engine.{n}", self.sim.top_name());
+        let probe = [
+            "d_pop", "pic_dec", "pic_slot", "pic_w", "pic_h", "pic_fmt", "pic_poc",
+        ]
+        .map(|n| {
+            let p = path(n);
+            self.sim.net(&p).unwrap_or_else(|| panic!("no net {p}"))
+        });
+        self.probe = Some((probe, jpeg));
     }
 
     /// One clock: the RAM ports, the pixel stream, the edge, the serial
@@ -570,6 +619,22 @@ impl<'d> Soc<'d> {
         );
         for f in self.screen.frames.drain(..) {
             self.shown.push(f);
+        }
+        if let Some((probe, jpeg)) = self.probe
+            && self.get(probe[0]) != 0
+        {
+            let v = probe.map(|n| self.get(n) as u32);
+            let t = gpu::Taken {
+                dec: v[1],
+                slot: v[2],
+                w: v[3],
+                h: v[4],
+                fmt: v[5],
+                poc: v[6],
+            };
+            assert_eq!(t.dec, 0, "the GPU took a picture of decoder {}", t.dec);
+            let pic = gpu::Pic::snapshot(&|a| self.byte(a), SIM_JPEG_LAYOUT, jpeg, &t);
+            self.pics.push(pic);
         }
         self.sim.step();
         self.cycles += 1;
@@ -869,6 +934,9 @@ fn frames_tell_the_story(
 #[ignore = "runs for about an hour: Linux to a program that draws through the GPU"]
 fn linux_shows_and_draws_through_the_gpu() {
     let Some(_) = driver_dir() else { return };
+    let _one_at_a_time = LONG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = root().join("examples/rv64_soc");
     let path = software().join("opensbi_linux_gpu2d.bin");
     let Ok(firmware) = fs::read(&path) else {
@@ -1034,6 +1102,723 @@ fn linux_shows_and_draws_through_the_gpu() {
     match frames_tell_the_story(&soc.shown.runs, &pictures) {
         Ok(summary) => println!("frames: {summary}"),
         Err(e) => panic!("{e}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The photo album under Linux (`sw/linux/album/album.c`)
+// ---------------------------------------------------------------------------
+
+/// The photographs the album is given (`tools/rv64_soc_build.sh
+/// linux-album` puts them in its initramfs as `/album/0.jpg` and
+/// `/album/1.jpg`): two of the JPEG corpus's generated pictures, each
+/// beside ffmpeg's decode of it; the scales the album must choose for
+/// them on the 64 x 48 screen with 64 x 64 slots; their decoded sizes.
+const ALBUM_PHOTOS: [(&str, u32, (u32, u32)); 2] = [
+    ("jpeg/ff420_128x96_photo", 1, (64, 48)),
+    ("jpeg/ff420_192x256_portrait", 2, (48, 64)),
+];
+/// The most a reduced picture's sample may differ from ffmpeg's whole
+/// picture averaged over the same squares: `tests/rv64_soc.rs`'s
+/// `REDUCED_TOLERANCE`, for the same two pictures at the same scales.
+const REDUCED_TOLERANCE: u8 = 6;
+
+/// A photograph on an overlay, as `album.c`'s `struct view`: `step`
+/// source pixels an output pixel (16.16), the source point (cx, cy)
+/// (16.16) at the middle of its CRTC rectangle, which is the screen
+/// moved `dx` pixels across.
+#[derive(Clone, Copy, Debug)]
+struct View {
+    alpha: u8,
+    step: i64,
+    cx: i64,
+    cy: i64,
+    dx: i64,
+}
+
+/// `album.c`'s `frame_views`, written again: frame f's views of A (the
+/// lower overlay) and B (the upper), `p` frames a phase, f from 0 to 5p,
+/// on a `screen` of w x h, A and B decoded at `a` and `b`.
+fn album_views(
+    f: i64,
+    p: i64,
+    screen: (u32, u32),
+    a: (u32, u32),
+    b: (u32, u32),
+) -> [Option<View>; 2] {
+    const ONE: i64 = 0x1_0000;
+    let (w, h) = (i64::from(screen.0), i64::from(screen.1));
+    let lerp = |x: i64, y: i64, k: i64| x + (y - x) * k / p;
+    let frac = |n: u32, num: i64, den: i64| (i64::from(n) << 16) * num / den;
+    let fit = |pw: u32, ph: u32| {
+        ONE.min((i64::from(pw) << 16) / w)
+            .min((i64::from(ph) << 16) / h)
+    };
+    let (sa, sb) = (fit(a.0, a.1), fit(b.0, b.1));
+    let (za, zb) = (sa / 2, sb / 2);
+    let (ax0, ay0) = (frac(a.0, 1, 2), frac(a.1, 1, 2));
+    let (ax1, ay1) = (frac(a.0, 5, 8), frac(a.1, 3, 8));
+    let (ax2, ay2) = (frac(a.0, 3, 8), frac(a.1, 5, 8));
+    let (bx0, by0) = (frac(b.0, 1, 2), frac(b.1, 3, 8));
+    let (bx1, by1) = ((i64::from(b.0) << 16) - w * sb / 2, frac(b.1, 5, 8));
+    let v = |alpha: i64, step, cx, cy, dx| {
+        Some(View {
+            alpha: u8::try_from(alpha).expect("an alpha"),
+            step,
+            cx,
+            cy,
+            dx,
+        })
+    };
+    if f == 0 {
+        return [v(255, sa, ax0, ay0, 0), None];
+    }
+    let k = (f - 1) % p + 1;
+    match (f - 1) / p {
+        0 => [
+            v(
+                255,
+                lerp(sa, za, k),
+                lerp(ax0, ax1, k),
+                lerp(ay0, ay1, k),
+                0,
+            ),
+            None,
+        ],
+        1 => [v(255, za, lerp(ax1, ax2, k), lerp(ay1, ay2, k), 0), None],
+        2 => [v(255, za, ax2, ay2, 0), v(lerp(0, 255, k), zb, bx0, by0, 0)],
+        3 => [
+            None,
+            v(
+                255,
+                lerp(zb, sb, k),
+                lerp(bx0, bx1, k),
+                lerp(by0, by1, k),
+                0,
+            ),
+        ],
+        _ => [
+            v(255, sa, w * sa / 2, ay0, w - w * k / p),
+            if k < p {
+                v(255, sb, bx1, by1, -(w * k / p))
+            } else {
+                None
+            },
+        ],
+    }
+}
+
+/// The layer the driver makes of an overlay showing `view` of a picture
+/// in buffer `fb`, worked out from the driver's README ("How a plane
+/// becomes a layer"), not from its code: the source rectangle is the
+/// screen's size times the step, centred on (cx, cy) and moved inside the
+/// picture as `album.c`'s `show` moves it; for each axis the step is the
+/// source's extent over the CRTC's, rounded down; the window starts at
+/// the source's first whole pixel (across, on a doubleword: four pixels)
+/// and ends at the first whole pixel at or past its end, within the
+/// buffer; the origin is the source's offset in the window less the CRTC
+/// position's steps. `None` for a plane whose CRTC rectangle is all off
+/// the screen (DRM clips it to nothing: not visible).
+fn overlay_layer(view: &View, fb: gpu::Surface, screen: (u32, u32)) -> Option<gpu::Layer> {
+    let (w, h) = (i64::from(screen.0), i64::from(screen.1));
+    if view.dx >= w || view.dx + w <= 0 {
+        return None;
+    }
+    let (sw, sh) = (w * view.step, h * view.step);
+    let clamp = |s: i64, extent: u32, span: i64| s.clamp(0, (i64::from(extent) << 16) - span);
+    let sx = clamp(view.cx - sw / 2, fb.w, sw);
+    let sy = clamp(view.cy - sh / 2, fb.h, sh);
+    let axis = |s: i64, span: i64, c: i64, extent: i64, limit: u32, align: i64| {
+        let d = span / extent;
+        let lo = (s >> 16) & !(align - 1);
+        let hi = ((s + span + 0xFFFF) >> 16).min(i64::from(limit));
+        (lo, hi - lo, s - (lo << 16) - c * d, d)
+    };
+    let (c0, ww, ox, dx) = axis(sx, sw, view.dx, w, fb.w, 4);
+    let (r0, wh, oy, dy) = axis(sy, sh, 0, h, fb.h, 1);
+    Some(gpu::Layer {
+        en: true,
+        bil: true,
+        alpha: view.alpha,
+        surface: Some(gpu::Surface {
+            base: fb.base
+                + u64::try_from(r0).expect("inside") * u64::from(fb.stride)
+                + 2 * u64::try_from(c0).expect("inside"),
+            stride: fb.stride,
+            w: u32::try_from(ww).expect("a width"),
+            h: u32::try_from(wh).expect("a height"),
+        }),
+        ox: i32::try_from(ox).expect("16.16"),
+        oy: i32::try_from(oy).expect("16.16"),
+        sx: u32::try_from(dx).expect("1.16"),
+        sy: u32::try_from(dy).expect("1.16"),
+    })
+}
+
+/// Frame f of the album as the display composes it: the visible overlays,
+/// from the bottom, as layers 0 and 1 over black (the primary is off).
+fn album_layers(f: i64, p: i64, screen: (u32, u32), pics: [gpu::Surface; 2]) -> gpu::Layers {
+    let views = album_views(f, p, screen, (pics[0].w, pics[0].h), (pics[1].w, pics[1].h));
+    let mut shown = views
+        .iter()
+        .zip(pics)
+        .filter_map(|(v, fb)| v.as_ref().and_then(|v| overlay_layer(v, fb, screen)));
+    gpu::Layers {
+        bg: 0,
+        l: [
+            shown.next().unwrap_or_default(),
+            shown.next().unwrap_or_default(),
+        ],
+    }
+}
+
+/// Holds the frames shown to the album: from the first frame that is
+/// configuration 0, every frame is the configuration due or the next one
+/// -- each configuration whole, for at least a frame, in order, none
+/// skipped, the last to the end -- and no frame before is any
+/// configuration's. Consecutive configurations that render the same
+/// picture are one (the check cannot tell them apart; their number is
+/// returned). Returns how long each was shown, in frames.
+fn album_frames_check(
+    runs: &[(Vec<u16>, u64)],
+    images: &[Vec<u16>],
+) -> Result<(Vec<u64>, usize), String> {
+    let mut want: Vec<(usize, &Vec<u16>)> = Vec::new();
+    for (k, img) in images.iter().enumerate() {
+        if want.last().is_none_or(|(_, last)| *last != img) {
+            want.push((k, img));
+        }
+    }
+    let merged = images.len() - want.len();
+    let first = runs
+        .iter()
+        .position(|(f, _)| f == want[0].1)
+        .ok_or_else(|| format!("configuration 0 was never shown, in {} frames", runs.len()))?;
+    if let Some(at) = runs[..first].iter().position(|(f, _)| images.contains(f)) {
+        return Err(format!(
+            "distinct frame {at}, before configuration 0, is a configuration's picture"
+        ));
+    }
+    let after = &runs[first..];
+    for (i, (k, img)) in want.iter().enumerate() {
+        let Some((f, _)) = after.get(i) else {
+            return Err(format!(
+                "the frames ended at configuration {k}: {} distinct frames from configuration \
+                 0 for {} configurations",
+                after.len(),
+                want.len()
+            ));
+        };
+        if f != *img {
+            let which = images.iter().position(|x| x == f).map_or_else(
+                || {
+                    let d = f
+                        .iter()
+                        .zip(img.iter())
+                        .position(|(x, y)| x != y)
+                        .unwrap_or(0);
+                    format!(
+                        "no configuration's picture (first pixel differing ({}, {}))",
+                        d % RASTER.h[0] as usize,
+                        d / RASTER.h[0] as usize
+                    )
+                },
+                |o| format!("configuration {o}'s picture"),
+            );
+            return Err(format!(
+                "distinct frame {i} from configuration 0 is not configuration {k}'s picture: it \
+                 is {which}"
+            ));
+        }
+    }
+    if after.len() != want.len() {
+        return Err(format!(
+            "{} distinct frames after the last configuration",
+            after.len() - want.len()
+        ));
+    }
+    Ok((after.iter().map(|(_, n)| *n).collect(), merged))
+}
+
+/// OpenSBI and Linux with the gpu2d driver on `rv64_soc_sim`, `/init`
+/// the photo album (`sw/linux/album/album.c`): two JPEGs from its
+/// initramfs decoded by the GPU through the driver's SUBMIT into buffers
+/// of the driver's pool, then shown on the two overlay planes, one atomic
+/// commit a frame -- zoomed, panned, crossfaded by plane alpha and
+/// scrolled by moving the CRTC rectangles.
+///
+/// Checked: the program's lines in order (the driver's parameters, the
+/// mode and planes, each photograph's size, scale and buffers, nine bad
+/// decoder submissions refused, photo 0 at 1/1 lost to the decoder's
+/// refusal with EIO, both photographs decoded after the reset, the
+/// commits); the driver's line naming error 5, the DEC_WAIT's ring offset
+/// and JPEG's refusal status; no kernel warning; every buffer inside the
+/// display region; the two pictures the GPU took (copied out of RAM in
+/// that clock) at their scales within `REDUCED_TOLERANCE` of ffmpeg's
+/// pictures averaged; the pictures' buffers in RAM at the end equal, in
+/// every pixel, to the reference's YUV_BLIT of those pictures; and every
+/// frame of the pixel stream: from the first that is configuration 0, the
+/// configurations in order, each whole for at least a frame, none
+/// skipped, the last to the end, each equal in every pixel to the
+/// reference's layers (`tests/rv64_soc/gpu.rs`) composed from the layer
+/// registers this test works out from the planes' rectangles.
+///
+/// What it would catch: the driver refusing the album's good decoder
+/// commands or letting one of the nine bad ones through; a refused stream
+/// not ending in EIO or not recovered (the decodes after it would not
+/// run); a wrong scale or matrix, or a blit into the wrong place (the
+/// buffers); a plane's rectangle, alpha or order turned into the wrong
+/// layer registers by enough to move a sample by 1/256 of a pixel; a
+/// commit shown torn or a configuration skipped. What it would not: a
+/// configuration shown for more frames than one -- the simulated core
+/// takes several of the simulation's short frames for each commit, so
+/// one a frame is not what this raster can show (the program's timings
+/// say what a commit costs); the watchdog (a stuck ring takes seconds to
+/// find, tens of millions of clocks); two clients; the board's raster,
+/// memory or speed.
+#[test]
+#[ignore = "runs for about an hour: Linux to the photo album"]
+fn linux_shows_the_photo_album() {
+    let Some(_) = driver_dir() else { return };
+    let _one_at_a_time = LONG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = root().join("examples/rv64_soc");
+    let path = software().join("opensbi_linux_album.bin");
+    let Ok(firmware) = fs::read(&path) else {
+        println!(
+            "skipping: {} is not built (run `tools/rv64_soc_build.sh linux-album`, or set \
+             RETICLE_RV64_SOC_SW)",
+            path.display()
+        );
+        return;
+    };
+    let mut photos = Vec::new();
+    for (name, scale, size) in ALBUM_PHOTOS {
+        let at = root().join("testdata/ip").join(name);
+        let (Ok(jpg), Ok(yuv)) = (
+            fs::read(at.with_extension("jpg")),
+            fs::read(at.with_extension("yuv")),
+        ) else {
+            println!("skipping: {name} is not in this copy");
+            return;
+        };
+        photos.push((name, jpg, yuv, scale, size));
+    }
+    let tree = fs::read_to_string(dir.join("sw/rv64_soc.dts")).expect("sw/rv64_soc.dts");
+    let jpeg_region = tree
+        .split("gpu-jpeg@")
+        .nth(1)
+        .and_then(|t| u64::from_str_radix(&t[..t.find(' ').unwrap_or(0)], 16).ok())
+        .expect("the tree's gpu-jpeg region");
+
+    let design = soc_design(&dir);
+    let mut soc = Soc::new(&design, &dir);
+    soc.load(&firmware);
+    soc.watch_pictures(jpeg_region);
+    let cap = limit("RETICLE_RV64_SOC_CYCLES", 60_000_000);
+    let every = limit("RETICLE_RV64_SOC_EVERY", 2_000_000).max(1);
+    let frame = RASTER.h.iter().sum::<u64>() * RASTER.v.iter().sum::<u64>();
+    let start = Instant::now();
+    let mut seen = 0;
+    let mut end: Option<u64> = None;
+    while soc.cycles < end.unwrap_or(cap) {
+        soc.step();
+        if soc.cycles.is_multiple_of(every) {
+            let (pc, instret) = (soc.get(soc.nets.pc), soc.get(soc.nets.instret));
+            println!(
+                "[{} clocks, pc {pc:#x}, {instret} instructions, {:.0} clocks/s, {} distinct \
+                 frames] {}",
+                soc.cycles,
+                soc.cycles as f64 / start.elapsed().as_secs_f64().max(1e-9),
+                soc.shown.runs.len(),
+                memory_use()
+            );
+        }
+        if end.is_none() && soc.console.len() != seen {
+            seen = soc.console.len();
+            if soc.console.ends_with(b"\n") {
+                let text = soc.text();
+                let last = text.trim_end().rsplit('\n').next().unwrap_or("");
+                if last.contains("album: done")
+                    || last.contains("album: error")
+                    || last.contains("Kernel panic")
+                {
+                    end = Some(soc.cycles + 3 * frame);
+                }
+            }
+        }
+        if let Some(e) = soc.screen.error.take() {
+            panic!("the pixel stream at clock {}: {e}", soc.cycles);
+        }
+    }
+    let secs = start.elapsed().as_secs_f64();
+    let text = soc.text();
+    println!("{text}");
+    let instret = soc.get(soc.nets.instret);
+    println!(
+        "{} clocks, {instret} instructions, in {secs:.0} s: {:.0} clocks a second; {} distinct \
+         frames; {}",
+        soc.cycles,
+        soc.cycles as f64 / secs.max(1e-9),
+        soc.shown.runs.len(),
+        memory_use()
+    );
+    assert!(end.is_some(), "/init did not finish within {cap} clocks");
+    assert_eq!(soc.rx.framing_errors, 0, "framing errors on uart_tx");
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    if let Some(e) = lines.iter().find(|l| l.contains("album: error")) {
+        panic!("{e}");
+    }
+    assert!(
+        !text.contains("cut here") && !text.contains("WARNING:"),
+        "a kernel warning"
+    );
+    let find = |want: &str| -> &str {
+        lines
+            .iter()
+            .find(|l| l.contains(want))
+            .unwrap_or_else(|| panic!("no line containing `{want}`"))
+    };
+    find("gpu2d 10020000.gpu: gpu2d version 5, 64x48 RGB565, decoders 0x3, ring at 0x");
+    // The refused stream: the first submission to reach the ring is photo
+    // 0 at 1/1, its DEC_START at offset 0 and its DEC_WAIT at 0x10; JPEG's
+    // status bit 3, a picture the frame layout cannot hold.
+    find(
+        "gpu2d 10020000.gpu: [drm] engine halted: error 5 at ring offset 0x10, decoder 0 \
+         refused its stream (status 0x08); resetting",
+    );
+    let configs = 1 + 5 * 4;
+    let story = [
+        "album: card0 is gpu2d 1.0, GPU version 5, decoders set up 0x3, JPEG's slots hold 64x64"
+            .to_owned(),
+        "album: mode 64x48, crtc ".to_owned(),
+        format!(
+            "album: photo 0 128x96, {} bytes, at 1/2: 64x48, stream at 0x",
+            photos[0].1.len()
+        ),
+        format!(
+            "album: photo 1 192x256, {} bytes, at 1/4: 48x64, stream at 0x",
+            photos[1].1.len()
+        ),
+        "album: 9 bad decoder submissions refused".to_owned(),
+        "album: photo 0 at 1/1 is 128x96, more than the slots hold: fence 1 lost to the \
+         decoder's refusal (EIO)"
+            .to_owned(),
+        "album: photo 0 decoded and blitted, fence 2, in ".to_owned(),
+        "album: photo 1 decoded and blitted, fence 3, in ".to_owned(),
+        format!("album: 4 frames a phase, {configs} configurations"),
+        format!("album: {configs} commits in "),
+        "album: event sequences ".to_owned(),
+        "album: done".to_owned(),
+    ];
+    // Contained rather than first on its line: the kernel's lines share
+    // the serial line with the program's.
+    let mut at = 0;
+    for want in &story {
+        let k = lines[at..]
+            .iter()
+            .position(|l| l.contains(want.as_str()))
+            .unwrap_or_else(|| panic!("no line `{want}...` after the one before"));
+        at += k + 1;
+    }
+    let hex = |line: &str, key: &str| -> u64 {
+        let at = line
+            .find(key)
+            .unwrap_or_else(|| panic!("no `{key}` in `{line}`"))
+            + key.len();
+        let digits: String = line[at..]
+            .chars()
+            .take_while(char::is_ascii_hexdigit)
+            .collect();
+        u64::from_str_radix(&digits, 16).unwrap_or_else(|_| panic!("`{key}` in `{line}`"))
+    };
+    let number = |line: &str, key: &str| -> u64 {
+        let at = line
+            .find(key)
+            .unwrap_or_else(|| panic!("no `{key}` in `{line}`"))
+            + key.len();
+        let digits: String = line[at..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits
+            .parse()
+            .unwrap_or_else(|_| panic!("`{key}` in `{line}`"))
+    };
+    let probe = find("gpu2d version");
+    let (region, size) = (hex(probe, "display region 0x"), hex(probe, "+0x"));
+
+    // The pictures' buffers: inside the display region, and the pitch the
+    // driver's dumb buffers give (8-byte aligned rows of RGB565).
+    let mut surfaces = Vec::new();
+    for (k, (_, _, _, _, (pw, ph))) in photos.iter().enumerate() {
+        let line = lines
+            .iter()
+            .find(|l| l.contains(&format!("album: photo {k} ")) && l.contains("stream at"))
+            .unwrap_or_else(|| panic!("no line about photo {k}'s buffers"));
+        let (stream, pic, pitch) = (
+            hex(line, "stream at 0x"),
+            hex(line, "picture at 0x"),
+            number(line, " pitch "),
+        );
+        assert_eq!(
+            pitch,
+            u64::from(2 * pw).next_multiple_of(8),
+            "photo {k}'s pitch"
+        );
+        for (what, a, n) in [
+            ("stream", stream, photos[k].1.len() as u64),
+            ("picture", pic, pitch * u64::from(*ph)),
+        ] {
+            assert!(
+                a >= region && a + n <= region + size,
+                "photo {k}'s {what} at {a:#x} is outside the display region"
+            );
+        }
+        surfaces.push(gpu::Surface {
+            base: pic,
+            stride: u32::try_from(pitch).expect("a pitch"),
+            w: *pw,
+            h: *ph,
+        });
+    }
+
+    // The pictures the GPU took: two, JPEG's, at their scales, against
+    // ffmpeg's whole pictures averaged.
+    assert_eq!(
+        soc.pics.len(),
+        2,
+        "the GPU took {} pictures, not 2 (the refused one takes none)",
+        soc.pics.len()
+    );
+    let mut within = Vec::new();
+    for (p, (name, jpg, yuv, scale, (pw, ph))) in soc.pics.iter().zip(&photos) {
+        assert_eq!(
+            (p.w, p.h, p.fmt),
+            (*pw, *ph, 1),
+            "{name}: the picture taken is not {pw}x{ph} 4:2:0"
+        );
+        let (w, h) = jpeg_size(jpg);
+        let want = gpu::ffmpeg_reduced(yuv, w, h, 1 << scale);
+        let d = gpu::max_diff(&p.planes(), &want);
+        assert!(
+            d <= REDUCED_TOLERANCE,
+            "{name} at 1/{}: {d} from ffmpeg's picture averaged",
+            1 << scale
+        );
+        within.push(d);
+    }
+
+    // The buffers: each picture blitted 1:1 by the reference, and RAM's
+    // the same, pixel for pixel.
+    let lo = surfaces.iter().map(|s| s.base).min().expect("two");
+    let hi = surfaces
+        .iter()
+        .map(|s| s.base + u64::from(s.stride) * u64::from(s.h))
+        .max()
+        .expect("two");
+    let mut mem = gpu::Mem {
+        base: lo,
+        bytes: vec![0; usize::try_from(hi - lo).expect("small")],
+    };
+    for (k, (s, p)) in surfaces.iter().zip(&soc.pics).enumerate() {
+        let whole = gpu::Rect {
+            x: 0,
+            y: 0,
+            w: i64::from(p.w),
+            h: i64::from(p.h),
+        };
+        mem.yuv_blit(s, p, whole, whole, false, 2);
+        let ram = gpu::Mem {
+            base: lo,
+            bytes: (0..hi - lo)
+                .map(|i| soc.byte(lo + i - gpu::RAM_BASE))
+                .collect(),
+        };
+        if let Some(at) = mem
+            .image(s)
+            .iter()
+            .zip(ram.image(s))
+            .position(|(a, b)| *a != b)
+        {
+            panic!(
+                "photo {k}'s buffer differs from the reference's blit at pixel ({}, {})",
+                at as u32 % p.w,
+                at as u32 / p.w
+            );
+        }
+    }
+
+    // Every frame: the configurations, rendered by the reference.
+    let screen = (RASTER.h[0] as u32, RASTER.v[0] as u32);
+    let images: Vec<Vec<u16>> = (0..configs)
+        .map(|f| {
+            album_layers(f, 4, screen, [surfaces[0], surfaces[1]]).frame(&mem, screen.0, screen.1)
+        })
+        .collect();
+    let (shown, merged) = match album_frames_check(&soc.shown.runs, &images) {
+        Ok(r) => r,
+        Err(e) => panic!("{e}"),
+    };
+
+    // What a commit cost, in clocks: the line's numbers are the commits,
+    // their time, a commit to its event (least, most, mean) and the ioctl
+    // alone (the same), in nanoseconds of Linux's clock, TIMEBASE_HZ / 1e9
+    // clocks each.
+    let commits = find(&format!("album: {configs} commits in "));
+    let ns: Vec<u64> = commits
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|w| w.parse().ok())
+        .collect();
+    assert_eq!(ns.len(), 8, "the commits' line: `{commits}`");
+    let clocks: Vec<u64> = ns[1..]
+        .iter()
+        .map(|t| t * TIMEBASE_HZ / 1_000_000_000)
+        .collect();
+    println!(
+        "album: the pictures within {within:?} of ffmpeg's averaged; {} configurations shown \
+         ({merged} merged with the one before), for {shown:?} frames; {} clocks for the {} \
+         commits, a commit to its event {} to {} clocks (mean {}), the ioctl alone {} to {} \
+         (mean {}); a frame of the raster is {frame} clocks; `{}`",
+        configs as usize - merged,
+        clocks[0],
+        ns[0],
+        clocks[1],
+        clocks[2],
+        clocks[3],
+        clocks[4],
+        clocks[5],
+        clocks[6],
+        find("album: event sequences ")
+    );
+}
+
+/// A JPEG's width and height from its frame header (SOF0, 1 or 2), as
+/// `album.c`'s `jpeg_size` finds them.
+fn jpeg_size(s: &[u8]) -> (usize, usize) {
+    let mut i = 2;
+    while i + 9 <= s.len() {
+        assert_eq!(s[i], 0xFF, "the JPEG's markers");
+        let seg = usize::from(s[i + 2]) << 8 | usize::from(s[i + 3]);
+        if matches!(s[i + 1], 0xC0..=0xC2) {
+            let h = usize::from(s[i + 5]) << 8 | usize::from(s[i + 6]);
+            let w = usize::from(s[i + 7]) << 8 | usize::from(s[i + 8]);
+            return (w, h);
+        }
+        i += 2 + seg;
+    }
+    panic!("no frame header");
+}
+
+/// What the album's frame check would let through, on made-up frames:
+/// a configuration skipped, one shown again after the next, a torn
+/// frame, a configuration's picture before the first, the last never
+/// reached, and frames after the last.
+#[test]
+fn the_album_frame_check_refuses_what_it_should() {
+    let n = (RASTER.h[0] * RASTER.v[0]) as usize;
+    let img = |c: u16| vec![c; n];
+    let images: Vec<Vec<u16>> = [1, 2, 2, 3, 4].map(img).to_vec();
+    let console = img(0x0841);
+    let good = vec![
+        (console.clone(), 7),
+        (img(1), 3),
+        (img(2), 5),
+        (img(3), 1),
+        (img(4), 9),
+    ];
+    let (shown, merged) = album_frames_check(&good, &images).expect("the album as it should be");
+    assert_eq!((shown, merged), (vec![3, 5, 1, 9], 1));
+    let mut torn = img(2);
+    torn[..n / 2].copy_from_slice(&img(3)[..n / 2]);
+    let bad = [
+        vec![(console.clone(), 1), (img(1), 1), (img(3), 1), (img(4), 1)],
+        vec![
+            (console.clone(), 1),
+            (img(1), 1),
+            (img(2), 1),
+            (img(3), 1),
+            (img(2), 1),
+            (img(4), 1),
+        ],
+        vec![
+            (console.clone(), 1),
+            (img(1), 1),
+            (img(2), 1),
+            (torn, 1),
+            (img(3), 1),
+            (img(4), 1),
+        ],
+        vec![
+            (img(3), 1),
+            (img(1), 1),
+            (img(2), 1),
+            (img(3), 1),
+            (img(4), 1),
+        ],
+        vec![(console.clone(), 1), (img(1), 1), (img(2), 1), (img(3), 1)],
+        vec![
+            (console, 1),
+            (img(1), 1),
+            (img(2), 1),
+            (img(3), 1),
+            (img(4), 1),
+            (img(5), 1),
+        ],
+    ];
+    for (k, runs) in bad.iter().enumerate() {
+        assert!(
+            album_frames_check(runs, &images).is_err(),
+            "case {k} passed"
+        );
+    }
+}
+
+/// The album's script and the layers the test makes of it hold to what
+/// the driver allows and to the pictures' bounds: every source rectangle
+/// inside its picture, every window inside its buffer, every step at
+/// most 1 (never below 1x, all the board's memory allows: gpu2d's README,
+/// "What fits"), and the
+/// configurations' layers each different from the one before -- so that
+/// the frame check, which merges equal neighbours, sees every one. It
+/// does not run the driver: a rectangle the driver would refuse is the
+/// simulation's to find.
+#[test]
+fn the_album_script_stays_inside_its_pictures() {
+    let screen = (RASTER.h[0] as u32, RASTER.v[0] as u32);
+    let pics = ALBUM_PHOTOS.map(|(_, _, (w, h))| gpu::Surface {
+        base: gpu::RAM_BASE,
+        stride: (2 * w).next_multiple_of(8),
+        w,
+        h,
+    });
+    let p = 4;
+    let mut last: Option<gpu::Layers> = None;
+    for f in 0..=5 * p {
+        let views = album_views(f, p, screen, (pics[0].w, pics[0].h), (pics[1].w, pics[1].h));
+        for (v, fb) in views.iter().zip(pics) {
+            let Some(v) = v else { continue };
+            assert!(
+                (1..=0x1_0000).contains(&v.step),
+                "frame {f}: step {:#x}",
+                v.step
+            );
+            let l = overlay_layer(v, fb, screen);
+            if let Some(l) = l {
+                let s = l.surface.expect("a window");
+                let end = s.base - fb.base
+                    + u64::from(s.stride) * u64::from(s.h - 1)
+                    + 2 * u64::from(s.w);
+                assert!(
+                    end <= u64::from(fb.stride) * u64::from(fb.h),
+                    "frame {f}: a window past its buffer"
+                );
+            }
+        }
+        let layers = album_layers(f, p, screen, pics);
+        assert_ne!(Some(layers), last, "frame {f} is the frame before again");
+        last = Some(layers);
     }
 }
 
