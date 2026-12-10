@@ -18,7 +18,7 @@ whose DSI client lives in another repository) and for
              slave port ──► registers ──► CTRL, CMD_*, SCAN_*, PEND/EN ──► irq
                                │
      ┌─────────────────────────┴───────────────────────────────────────┐
-     │  gpu2d_engine: command fetch ─► clip ─► row loads ─► 5-stage run │
+     │  gpu2d_engine: command fetch ─► clip ─► row loads ─► 8-stage run │
      │     (FILL, COPY, SCALE, FLIP, WAIT_VSYNC, FENCE,       │ writes  │
      │      DEC_START, DEC_WAIT, YUV_BLIT, DEC_RELEASE)        ▼         │
      │  gpu2d_dec x0..3: DMA, decoder, bridge ───────────────►│         │
@@ -498,8 +498,8 @@ the destination is undefined. SCALE and YUV_BLIT keep their rule
 **How it runs.** A third row buffer, the *operand row*, holds the pixels
 blended under: before a blended run the destination's pixels it will
 write (or BLEND's second source's) are read into it, a doubleword a
-request, and the run reads it a pixel a clock beside the other two; a
-stage after the vertical pass mixes. So a blended SCALE or YUV_BLIT
+request, and the run reads it a pixel a clock beside the other two;
+two stages after the vertical pass mix (the products, then their sum). So a blended SCALE or YUV_BLIT
 reads its destination row whole, which is why its destination may be at
 most `LB_PIX - 4` pixels wide (error 2), and a blended row costs the
 reads of its destination on top of the drawing: *Throughput*.
@@ -699,13 +699,16 @@ side are the scanout's, unchanged.
   reading.
 * **The composer** makes line n once its rows are in and its line
   buffer is free (the scanout's rule: `LINES` lines ahead of the
-  raster): both layers sampled side by side, a pixel a clock, five
-  stages of sampling and two of blending, four pixels a doubleword into
-  line buffer n mod `LINES`. A line takes `H_ACTIVE` + 10 clocks
-  whatever the memory does (two to start it, one a pixel, eight to
-  drain; *counted from the RTL, not measured*), 730 of the 1282 a line
-  period has at the panel's timing; so `clk` must make `H_ACTIVE` + 10
-  clocks within a line period.
+  raster): both layers sampled side by side, a pixel a clock, six
+  stages of sampling, six of blending (each blend's difference, its
+  product, its sum) and one of packing, four pixels a doubleword into
+  line buffer n mod `LINES`. A line takes `H_ACTIVE` + 16 clocks
+  whatever the memory does (two to start it, one a pixel, fourteen to
+  drain; *counted from the RTL, not measured*), 736 of the 1282 a line
+  period has at the panel's timing; so `clk` must make `H_ACTIVE` + 16
+  clocks within a line period. *It was `H_ACTIVE` + 10, with five
+  stages of sampling and two of blending, until the stages were split
+  for timing (*Routed timing*).*
 * **The deadline** is the scanout's: line n must be composed by the
   event before it begins, else it counts in `UNDERRUNS` and shows from
   whatever its buffer holds. The fetch is "scheduled ahead of the
@@ -730,18 +733,26 @@ measured on 10 December 2026:
 
 | memory | layers | zoom | lines due | late | least slack (clocks) | a line's fetch, mean / but for a frame's first line / most (of 1 282) | doublewords: display / engine |
 |---|---|---|---|---|---|---|---|
-| 100 MHz | 1 | 1x | 49 | **0** | 2 522 | 965 / 915 / 1 870 | 13 634 / 8 200 |
-| 100 MHz | 1 | 2x | 49 | **0** | 3 116 | 266 / 226 / 979 | 3 549 / 18 474 |
+| 100 MHz | 1 | 1x | 49 | **0** | 2 515 | 965 / 916 / 1 870 | 13 635 / 8 184 |
+| 100 MHz | 1 | 2x | 49 | **0** | 3 109 | 267 / 227 / 979 | 3 549 / 18 439 |
 | 100 MHz | 1 | 0.5x | 49 | **46** | — | 3 587 / 3 595 / 3 814 | 21 807 / 63 |
 | 100 MHz | 2 | 1x | 49 | **44** | — | 1 966 / 1 824 / 3 776 | 21 462 / 123 |
-| 100 MHz | 2 | 2x | 49 | **0** | 2 471 | 524 / 447 / 1 921 | 7 098 / 14 690 |
+| 100 MHz | 2 | 2x | 49 | **0** | 2 490 | 524 / 448 / 1 895 | 7 098 / 14 689 |
 | 100 MHz | 2 | 0.5x | 49 | **49** | — | 7 194 / 7 182 / 7 286 | 21 799 / 61 |
-| 166.7 MHz | 1 | 1x | 49 | **0** | 3 096 | 642 / 607 / 1 296 | 13 575 / 15 418 |
-| 166.7 MHz | 1 | 2x | 49 | **0** | 3 116 | 180 / 152 / 682 | 3 549 / 24 027 |
+| 166.7 MHz | 1 | 1x | 49 | **0** | 3 109 | 641 / 607 / 1 267 | 13 575 / 15 352 |
+| 166.7 MHz | 1 | 2x | 49 | **0** | 3 109 | 181 / 152 / 670 | 3 549 / 24 027 |
 | 166.7 MHz | 1 | 0.5x | 49 | **44** | — | 2 387 / 2 387 / 2 638 | 32 828 / 92 |
-| 166.7 MHz | 2 | 1x | 49 | **0**, narrowly | 1 862 | 1 293 / **1 224** / 2 530 | 27 245 / 4 979 |
-| 166.7 MHz | 2 | 2x | 49 | **0** | 3 063 | 358 / 304 / 1 329 | 7 098 / 21 302 |
+| 166.7 MHz | 2 | 1x | 49 | **0**, narrowly | 1 855 | 1 293 / **1 224** / 2 530 | 27 245 / 4 982 |
+| 166.7 MHz | 2 | 2x | 49 | **0** | 3 061 | 360 / 306 / 1 324 | 7 098 / 21 284 |
 | 166.7 MHz | 2 | 0.5x | 49 | **49** | — | 4 762 / 4 783 / 4 955 | 32 920 / 95 |
+
+*Measured again the same day after the stages of *Routed timing*
+(`b07f8918`; a line composed in `H_ACTIVE` + 16 clocks, from + 10); the
+table above is that run. Against the first measurement every figure is
+within a few clocks — the least slack 2 to 7 clocks less in five rows
+and 13 and 19 more in two (3 096 and 2 471 before), the engine's
+doublewords at most 66 fewer (15 418 before) — and no line's late or on
+time changed.*
 
 *A line's fetch* is the layers' fetch's time from starting a line to its
 last row read, waits for the memory included; a frame's first line reads
@@ -754,7 +765,7 @@ counts its wrong pixels and does not stop.
 * **One layer at 1x or zoomed in fits at both memory clocks**, with more
   than two line periods to spare: at 1:1 it is the old scanout's traffic
   (181 doublewords a line; the scanout's mean fetch was 899 clocks, the
-  layer's 915 but for the first line), and zoomed in it reads a row
+  layer's 916 but for the first line), and zoomed in it reads a row
   every 1/zoom lines and a narrower one — at 2x a quarter of 1:1's
   doublewords, so the blitter gets more than twice what it got beside
   the scanout.
@@ -762,15 +773,15 @@ counts its wrong pixels and does not stop.
   four clocks each is 1 448 clocks of a 1 282-clock line before the
   other master or a refresh; the fetch took 1 824 a line, and 44 of 49
   lines were late. **At 166.7 MHz they fit, narrowly**: no line late and
-  1 862 clocks of slack at least in these 24-line frames, but a line's
+  1 855 clocks of slack at least in these 24-line frames, but a line's
   fetch takes 1 224 of its 1 282 clocks in the steady state — 95 %, 58
-  clocks a line to spare — and the blitter is held to 4 979 doublewords
+  clocks a line to spare — and the blitter is held to 4 982 doublewords
   in three frames, a third of what it got beside one layer. *Arithmetic,
   not measured over 1 280 lines*: at 58 clocks a line the deficit never
   accumulates, but the margin is inside what the SDRAM model can be
   wrong by, and a CPU taking more than a tenth would break it.
 * **Two layers both zoomed in 2x fit at both clocks** with the slack of
-  one layer (2 471 and 3 063 clocks at least).
+  one layer (2 490 and 3 061 clocks at least).
 * **0.5x does not fit anywhere**, one layer or two: a line then reads
   two rows of 361 doublewords a layer (bilinear at a step near 2), four
   times 1:1's traffic. Nearest would read one row a line, half that, and
@@ -1655,6 +1666,78 @@ ns. **The part still does not close at 100 MHz, because of
 placer's variation (15.00 ns; 14.76 at `ede6710f`). *What the GPU's own
 paths would give on their own — about 11.4 ns, 88 MHz — is a reading of
 these endpoint lists, not a build without the decoder.*
+
+**After the decoders' own timing fixes** (`mpeg2_dec`'s and `jpeg_dec`'s
+READMEs: 9.28 and 9.03 ns placed alone), placed and routed the same
+way, the command above with `gpu2d_layer.v` and `gpu2d_lay.v` added (the
+default `LAYERS` = 1), each round's late endpoints read in full and
+every GPU path among them changed, then routed again; 10 December 2026,
+a release build of the flow, about twenty minutes a build, the placer's
+default seed (2) unless the column says otherwise:
+
+| | `29eb0682` (version 4 as it was) | round 1 (`f650abbc`) | round 2 (`eff781b5`) | **round 3 (`b07f8918`)** | round 3, seed 3 |
+|---|---|---|---|---|---|
+| routed estimate, `clk` | 11.15 ns of 10 | 11.17 | 10.61 | **10.15** | 11.39 |
+| routed estimate, `pix_clk` | 3.72 ns of 16.026 | 3.62 | 3.68 | **3.76** | 3.99 |
+| endpoints later than 10 ns | 126 | 101 | 26 | **8** | 16 |
+| of them the GPU's own | 94: the layers' packer (`pk`, 10.94 ns) and line write (`ob_data`), the engine's `s4_px` (10.82), `ya` (10.51), `ch` (10.32), `r_p`, the layers' `t_bot`, two vertical-pass multiplier inputs | 62: the engine's packer (`wb_d` 10.98, `pk_d` 10.31) and horizontal pass into the multipliers (10.75), the layers' blends (10.24, 10.19), a layer's horizontal sums (10.22), `mul_a` (10.02) | 18: the engine's row buffer read addresses (10.47), `state` from SCALE's clip (10.25) | **none** | **none** |
+| the rest | `mpeg2_dec`: `status` (11.15 ns), `st`, `mx`, `my`, `lv_level` | `mpeg2_dec`: `status` (11.17), `a_wq`, `st`, `lv_level`, `u_mc.outrow` (11 endpoints, 10.20, from the bridge's `r_lane`); `jpeg_dec`'s `pred0`, `pred2` (10.05) | `mpeg2_dec`'s `status` (10.61) | **`mpeg2_dec`'s `status`, 8 endpoints, 10.15 ns** | `mpeg2_dec`: `status` (8, 11.39 ns), `lv_level` (7, 10.39), `st` (10.10) |
+| LUT6 in the netlist (harness included) | 29 382 | 28 883 | 28 923 | **28 882** | |
+| flip-flops (`FDCE` + `FDRE` + `FDPE`) | 13 048 | 13 180 | 13 720 | **13 719** (12 520 + 1 170 + 29) | |
+| `SRL16E`, `CARRY4` | 33, 2 307 | 33, 2 305 | 49, 2 302 | **49, 2 307** | |
+| `RAMB36E1` + `RAMB18E1`, `DSP48E1` | 12 + 5, 49 | the same | the same | **12 + 5, 49** | |
+| the bitstream: bits decoded, unexplained | 1 950 228, **0** | 1 913 090, **0** | 1 955 644, **0** | **1 961 760, 0** | 2 054 300, **0** |
+| the arcs those bits select | **exactly the router's** | **exactly the router's** | **exactly the router's** | **exactly the router's** | **exactly the router's** |
+
+Every GPU path that was later than 10 ns, latest first, and what was
+done (each change is one commit on this branch, and the tests of
+*What is checked* pass on each unchanged):
+
+| path | latest | the change |
+|---|---|---|
+| the layers' second blend and the packer's merge in one clock, into `pk` and `ob_data` | 10.94 ns | the blended pixel registered before the packer; then each blend in three stages, the difference, the product with the alpha and the sum (as two, the product and sum together, they were still 10.24 and 10.19) |
+| the engine's vertical multiply-add into `s4_px`: the pipeline's advance into the multipliers' clock enable, the two cascaded blocks, the route back | 10.82 ns | the vertical pass's whole sum (22 or 23 bits a channel) is the register, so the flow takes it into the second block's output register (`PREG`); the stage after it reads the block directly |
+| SCALE's vertical sample into `ya`, `r_p` | 10.51 ns | `S_T3` registers `vy0 + mul_p` (`t_vq`), a new state `S_T3C` clamps it; bilinear's half pixel is taken off `vy0` once a command, so the sum has two operands |
+| the clip's limits into `ch` (`S_C3`) | 10.32 ns | the two minima registered (`S_C3`) and compared a clock later (`S_C3B`) |
+| the layers' first blend into `t_bot`, from the background register | 10.28 ns | as the second blend |
+| the engine's horizontal pass into the vertical multipliers' inputs: two products a channel and their sum | 10.10 ns | one product a channel, `c0 * 256 + (c1 - c0) fx` (the layers' form, the same integer), the differences in stage 1; still 10.75 ns as one stage, so the products are registered (stage 2m) and summed the clock after |
+| *round 1:* the blend's products from the vertical pass's output, their sum, and the packer, into `wb_d`, `pk_d` | 10.98 ns | the pixel's products with the alpha registered (stage 3a), beside the operand's; their sum the blended pixel's register (stage 4), which the packer reads |
+| *round 1:* a layer's horizontal products and sums (`gpu2d_layer`'s `h0b`, `h1g`) | 10.22 ns | the products registered (stage C2), summed the clock after (C3) |
+| *round 1:* `mul_a` from `cy` | 10.02 ns | none: not late in rounds 2 and 3, within the placer's variation |
+| *round 2:* the generator's sample into the row buffers' read addresses: half a pixel subtracted, the clamp, the neighbour's index after the pixel's | 10.47 ns | half a pixel taken off `g_ux` when a row's run starts, so the sample is the register; the neighbour's index summed beside the pixel's, not from it |
+| *round 2:* SCALE's clip (`k_i1`, `k_j1`) through `S_K4`'s decision into `state` | 10.25 ns | the two limits registered in a new state, `S_K3`, and compared in `S_K4` from the registers |
+
+The bridge's `r_lane` into `mpeg2_dec`'s `u_mc.outrow` (10.20 ns, round 1
+only) starts in this package: `rd_data` is a lane of `rbuf` chosen by
+`r_lane`, and `mpeg2_mc` interpolates it in the same clock. It was not
+late in rounds 2 and 3 and was not changed; registering `rd_data` would
+move the bridge's word a clock against `rd_valid`.
+
+**What is left: 8 endpoints, all `mpeg2_dec`'s `status`** — the aligned
+window (`u_win.a`), through the state's skip and its comparison, into
+`status`'s enable, 10.15 ns in this build (10.61, 11.17 and 11.15 in the
+others; under 10 in the decoder placed alone, whose README has its
+latest at 9.28). It is the decoder's, not this package's to change. **No
+GPU endpoint is later than 10 ns in round 3**; how much earlier the
+GPU's own latest is, the flow's endpoint list (only the late ones) does
+not say. A second placement of the same netlist (`--place-seed 3`), tried
+because the margin was not 0.5 ns, came out at 11.39 ns, 16 endpoints
+late, again **every one in `mpeg2_dec`** (`status`, `lv_level`, `st`)
+and none in the GPU: the decoder's paths move by more than a nanosecond
+from one placement to the next in this build, and the GPU's stayed
+under 10 ns in both.
+
+**What the registers cost.** In the engine, three clocks a run (the
+pipeline is seven stages from four), so three a row of COPY, SCALE,
+YUV_BLIT and BLEND (a row of a segmented COPY or BLEND each segment);
+one a destination row of SCALE and YUV_BLIT (`S_T3C`); one a FILL,
+COPY or BLEND command (`S_C3B`) and one a SCALE or YUV_BLIT (`S_K3`).
+In the layers, six clocks a line (`H_ACTIVE` + 16, from + 10: *How it
+runs*), against a line period of 1 282. *Throughput, measured* and
+*What fits* give the measured effect. In resources, 500 fewer LUT6 (the
+horizontal pass's one product a channel, in the engine, as the layers
+had) and 671 more flip-flops, 16 more `SRL16E` (the stages' delayed
+copies), the same block RAM and DSP blocks.
 
 What the figures are: the flow's delay model, fitted to Vivado's timer,
 not a measurement on a part. How the estimate treats paths between the
