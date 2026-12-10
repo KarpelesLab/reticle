@@ -11,9 +11,16 @@
 #       Image                      the kernel, the initramfs built in
 #       opensbi_linux.bin          OpenSBI FW_PAYLOAD with Image as payload
 #
+# and, with `linux-gpu2d` (not part of `all`), what tests/rv64_soc_linux_gpu.rs
+# loads:
+#       gpu2d_init                 its /init (sw/linux/gpu2d/gpu2d_test.c)
+#       Image-gpu2d                the kernel with the gpu2d DRM driver
+#       opensbi_linux_gpu2d.bin    OpenSBI FW_PAYLOAD with Image-gpu2d
+#
 # and none of it is ever committed.
 #
-# Usage: tools/rv64_soc_build.sh [opensbi | init | linux | all]   (default all)
+# Usage: tools/rv64_soc_build.sh [opensbi | init | linux | linux-gpu2d | all]
+#        (default all, which is opensbi, init and linux)
 #
 # The kernel is the heavy part: it runs `nice make -j$JOBS` (JOBS defaults
 # to 4). RETICLE_LLVM_BIN, if set, is put first on PATH; otherwise, when
@@ -23,6 +30,13 @@
 # -Wsometimes-uninitialized in lib/sbi/sbi_trap_ldst.c (a store's data
 # read only under `#ifdef __riscv_flen`, on a path that cannot be taken
 # without F); the build turns that one warning back into a warning.
+#
+# linux-gpu2d builds the driver in examples/rv64_soc/sw/linux/gpu2d into
+# the kernel. The fetched tree is never written: the build works in a
+# copy of it made of hard links ($work/linux-gpu2d-src), where the two
+# files that name the driver (drivers/gpu/drm/Kconfig and Makefile) are
+# replaced by fresh copies with a line appended, and the driver's files
+# are copied into drivers/gpu/drm/reticle-gpu2d/ at every build.
 
 set -euo pipefail
 
@@ -86,6 +100,27 @@ EOF
     echo "built: $out/init"
 }
 
+# Every line of the fragment $1 must have survived into the .config $2:
+# an option Kconfig refused (a dependency missing) would otherwise vanish
+# in silence.
+taken() {
+    local missing=0
+    while read -r line; do
+        case $line in
+            CONFIG_*=*)
+                grep -qxF "$line" "$2" || { echo "not taken: $line" >&2; missing=1; } ;;
+            "# CONFIG_"*" is not set")
+                local name=${line#\# }
+                name=${name%% *}
+                if grep -q "^$name=" "$2"; then
+                    echo "not taken: $line" >&2
+                    missing=1
+                fi ;;
+        esac
+    done < "$1"
+    [ "$missing" = 0 ] || exit 1
+}
+
 build_linux() {
     need "$cache/linux/$LINUX"
     [ -f "$out/init" ] || build_init
@@ -95,23 +130,7 @@ build_linux() {
     echo "CONFIG_INITRAMFS_SOURCE=\"$work/initramfs.list\"" >> "$work/linux.config"
     local args=(-C "$cache/linux/$LINUX" O="$dir" ARCH=riscv LLVM=1)
     KCONFIG_ALLCONFIG="$work/linux.config" nice make "${args[@]}" allnoconfig
-    # Every line of the fragment must have survived: an option Kconfig
-    # refused (a dependency missing) would otherwise vanish in silence.
-    local missing=0
-    while read -r line; do
-        case $line in
-            CONFIG_*=*)
-                grep -qxF "$line" "$dir/.config" || { echo "not taken: $line" >&2; missing=1; } ;;
-            "# CONFIG_"*" is not set")
-                local name=${line#\# }
-                name=${name%% *}
-                if grep -q "^$name=" "$dir/.config"; then
-                    echo "not taken: $line" >&2
-                    missing=1
-                fi ;;
-        esac
-    done < "$work/linux.config"
-    [ "$missing" = 0 ] || exit 1
+    taken "$work/linux.config" "$dir/.config"
     nice make "${args[@]}" -j"$JOBS" Image
     cp "$dir/arch/riscv/boot/Image" "$out/Image"
     echo "built: $out/Image"
@@ -120,10 +139,67 @@ build_linux() {
     echo "built: $out/opensbi_linux.bin"
 }
 
+build_linux_gpu2d() {
+    need "$cache/linux/$LINUX"
+    local pristine=$cache/linux/$LINUX
+    local src=$work/linux-gpu2d-src
+    local dir=$work/linux-gpu2d
+    local gsw=$sw/linux/gpu2d
+    local headers=$work/linux-gpu2d-headers
+    if [ ! -f "$src/Makefile" ]; then
+        rm -rf "$src.tmp"
+        cp -al "$pristine" "$src.tmp"
+        mv "$src.tmp" "$src"
+    fi
+    local drm=$src/drivers/gpu/drm
+    # Replaced, not edited: in place they are the fetched tree's own files.
+    rm -f "$drm/Kconfig" "$drm/Makefile"
+    cp "$pristine/drivers/gpu/drm/Kconfig" "$drm/Kconfig"
+    cp "$pristine/drivers/gpu/drm/Makefile" "$drm/Makefile"
+    echo 'source "drivers/gpu/drm/reticle-gpu2d/Kconfig"' >> "$drm/Kconfig"
+    echo 'obj-$(CONFIG_DRM_RETICLE_GPU2D) += reticle-gpu2d/' >> "$drm/Makefile"
+    rm -rf "$drm/reticle-gpu2d"
+    mkdir -p "$drm/reticle-gpu2d"
+    cp "$gsw/Kconfig" "$gsw/Makefile" "$gsw/gpu2d_drv.c" "$gsw/gpu2d_drm.h" "$drm/reticle-gpu2d/"
+
+    mkdir -p "$dir"
+    cat "$sw/linux.config" "$gsw/gpu2d.config" > "$work/linux-gpu2d.config"
+    echo "CONFIG_INITRAMFS_SOURCE=\"$work/initramfs-gpu2d.list\"" >> "$work/linux-gpu2d.config"
+    local args=(-C "$src" O="$dir" ARCH=riscv LLVM=1)
+    KCONFIG_ALLCONFIG="$work/linux-gpu2d.config" nice make "${args[@]}" allnoconfig
+    taken "$work/linux-gpu2d.config" "$dir/.config"
+
+    # /init, against this kernel's own uapi headers.
+    rm -rf "$headers"
+    nice make "${args[@]}" headers_install INSTALL_HDR_PATH="$headers"
+    clang --target=riscv64-unknown-linux-gnu -march=rv64imac -mabi=lp64 \
+        -nostdlib -static -ffreestanding -fno-pic -fuse-ld=lld -O2 \
+        -Wall -Wextra -Werror -I"$headers/include" -I"$gsw" \
+        -o "$out/gpu2d_init" "$gsw/gpu2d_test.c"
+    echo "built: $out/gpu2d_init"
+    cat > "$work/initramfs-gpu2d.list" <<EOF
+dir /dev 0755 0 0
+nod /dev/console 0600 0 0 c 5 1
+nod /dev/tty1 0600 0 0 c 4 1
+dir /dev/dri 0755 0 0
+nod /dev/dri/card0 0600 0 0 c 226 0
+file /init $out/gpu2d_init 0755 0 0
+EOF
+
+    nice make "${args[@]}" -j"$JOBS" Image
+    cp "$dir/arch/riscv/boot/Image" "$out/Image-gpu2d"
+    echo "built: $out/Image-gpu2d"
+    opensbi_make "$work/opensbi-linux-gpu2d" FW_PAYLOAD_PATH="$out/Image-gpu2d"
+    cp "$work/opensbi-linux-gpu2d/platform/generic/firmware/fw_payload.bin" \
+        "$out/opensbi_linux_gpu2d.bin"
+    echo "built: $out/opensbi_linux_gpu2d.bin"
+}
+
 case ${1:-all} in
     opensbi) build_opensbi ;;
     init) build_init ;;
     linux) build_linux ;;
+    linux-gpu2d) build_linux_gpu2d ;;
     all) build_opensbi; build_init; build_linux ;;
-    *) echo "usage: $0 [opensbi | init | linux | all]" >&2; exit 2 ;;
+    *) echo "usage: $0 [opensbi | init | linux | linux-gpu2d | all]" >&2; exit 2 ;;
 esac
