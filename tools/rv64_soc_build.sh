@@ -71,14 +71,30 @@ need() {
     [ -f "$1/Makefile" ] || { echo "not fetched: $1 (run tools/rv64_soc_fetch.sh)" >&2; exit 1; }
 }
 
+# Where OpenSBI copies the device tree for its payload. The generic
+# platform's default is FW_PAYLOAD_FDT_OFFSET, 0x220_0000 past its start:
+# 0x8220_0000, above the target board's 32 MiB. 0x80F0_0000 is inside the
+# 16.25 MiB the device tree leaves Linux (0x8000_0000 to 0x8104_0000),
+# above the kernel as loaded at 0x8020_0000 (image, built-in initramfs and
+# BSS: _end in each kernel's System.map, which README.md in
+# sw/linux/gpu2d gives) and 256 KiB below the next region, for a tree of
+# a few KiB that OpenSBI grows by about one more. Everything else OpenSBI
+# places by default is its own image below 0x8020_0000 and the payload at
+# 0x8020_0000 (FW_PAYLOAD_OFFSET).
+FDT_ADDR=0x80F00000
+
 opensbi_make() {
     # $1: build directory, then extra make arguments.
     local dir=$1
     shift
     need "$cache/opensbi/$OPENSBI"
+    # OpenSBI does not rebuild an object whose flags changed, and the
+    # firmware's carry the addresses above: those are always rebuilt.
+    rm -rf "$dir/platform/generic/firmware"
     nice make -C "$cache/opensbi/$OPENSBI" -j"$JOBS" O="$dir" \
         LLVM=1 PLATFORM=generic PLATFORM_RISCV_XLEN=64 \
         PLATFORM_RISCV_ISA=rv64imac_zicsr_zifencei PLATFORM_RISCV_ABI=lp64 \
+        FW_PAYLOAD_FDT_ADDR=$FDT_ADDR FW_JUMP_FDT_ADDR=$FDT_ADDR \
         platform-cflags-y=-Wno-error=sometimes-uninitialized "$@"
 }
 
