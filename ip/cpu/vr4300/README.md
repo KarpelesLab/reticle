@@ -101,30 +101,49 @@ What makes it faster, in order of what each buys:
    the test ROMs exist, so that it can be held to them.
 
 The first of the three that was listed here — **fetch during execute** —
-is now done, on the bus core, below.
+is now done, on the bus core and the cached one alike, below.
 
 ## Fetch during execute (`PREFETCH`)
 
-`PREFETCH`, on by default, makes a simple EXEC-class instruction read the
-word at `npc` onto the bus while it runs, and when it retires it enters
-EXEC on that word directly instead of spending a FETCH clock. The common
-case is one clock an instruction, a two-stage pipeline in effect. A delay
-slot and a branch target are `npc` in their turn, so a taken branch
+`PREFETCH`, on by default, overlaps a simple EXEC-class instruction's
+fetch with the execute of the one before it, so the common case is one
+clock an instruction instead of two — a two-stage pipeline in effect. A
+delay slot and a branch target are `npc` in their turn, so a taken branch
 overlaps too; a load, a store, a multiply, a divide, TLBP and the CP1
-instructions do not prefetch (their EXEC is not their last state, and the
-bus is theirs the cycle after), and the instruction after one of them pays
-a FETCH. Measured by `prefetch_overlaps_the_fetch_of_the_next_instruction`
-against a bus that answers at once:
+instructions do not begin an overlap (their EXEC is not their last state),
+and the instruction after one of them pays a FETCH. How the next word is
+obtained differs with the caches:
+
+- **Without the caches (the bus core)** the word at `npc` is read onto the
+  bus while this instruction runs; when it retires the core enters EXEC on
+  that word directly. The bus must accept a fetch every cycle: against a
+  memory that makes it wait the word does not arrive by the retiring edge
+  and the core goes to FETCH as before, so the win is the fast-memory one.
+- **With the caches (the cached core, what the console builds)** the
+  instruction cache already reads `npc`'s line during EXEC, but its data
+  and tag land the clock edge *after* the address. So rather than latch
+  them in a FETCH clock the core enters an overlapped EXEC (`S_EXEC_FWD`)
+  and decodes straight from the cache output the next cycle, skipping the
+  FETCH a hit would have cost. The lookup is speculative — the tag is not
+  out until that cycle — so a miss discards the cycle and fetches for real,
+  altering nothing. The overlap is taken only in a cached, direct (so no
+  TLB) segment; an uncached fetch (kseg1, the boot ROM) takes an ordinary
+  FETCH.
+
+Measured against a bus that answers at once by
+`prefetch_overlaps_the_fetch_of_the_next_instruction` (the bus core) and
+`the_cached_overlap_folds_the_fetch_on_the_console_config` (the cached
+core, a warm loop in kseg0):
 
 | | clocks an instruction |
 |---|---|
-| 64 back-to-back ALU ops, `PREFETCH = 0` | 2.000 |
+| 64 back-to-back ALU ops, bus core, `PREFETCH = 0` | 2.000 |
 | the same, `PREFETCH = 1` | **1.016** (one each but the first) |
+| a warm straight-line loop, cached core, `PREFETCH = 0` | 2.000 |
+| the same, `PREFETCH = 1` | **1.000** |
 
-So on processor-bound code the bus core is about twice as fast. It needs
-the bus to accept a fetch every cycle: against a memory that makes it
-wait, the prefetched word does not arrive by the retiring edge and the
-core goes to FETCH as before, so the win is the fast-memory one.
+So on processor-bound code either core is about twice as fast, and the
+win now lands on the console's own configuration.
 
 **What is kept.** The hazards the FETCH clock stood between are all still
 handled, which is why the corpus — on a prompt bus and on one that makes
@@ -137,14 +156,21 @@ the model step for step whether prefetch is on or off:
   the FPU). This is sound because nothing an interrupt depends on changes
   between a fetch and the execute that follows it: `irq` is held across an
   instruction and Count and Status move only on a step.
-- **The prefetched word is used** only when the next fetch really is `npc`
-  with the mode and segment unchanged — not after an ERET, a nullified
-  likely branch, a write to Status or Config, or an exception — which is
-  the same `fs_good` the fetch pre-judges a state early.
+- **The overlap is taken** only when the next fetch really is `npc` with
+  the mode and segment unchanged — not after an ERET, a nullified likely
+  branch, a write to Status or Config, or an exception — which is the same
+  `fs_good` the fetch pre-judges a state early. The cached core adds that
+  the segment be cached (an uncached fetch is never in the cache) and that
+  the line be a hit: the hit is not known until the overlapped cycle, so a
+  miss (`cf_squash`) discards it, clears `fs_good` and refetches, the one-
+  clock recovery a misprediction takes.
 - **Load-use, CP0 read-after-write** and the rest need nothing new: only
   the *fetch* is overlapped, not the execute, so an instruction still
   reads its registers and CP0 in its own EXEC, after the one before it
-  wrote them.
+  wrote them. The cached overlap begins only after an EXEC-class retire,
+  never after a load's or store's, so the instruction after a load — the
+  load-use case — always takes a FETCH and the register is written before
+  it runs.
 
 **What it costs in timing, and the honest part.** The overlap is not free:
 checking the interrupt in EXEC and suppressing the preempted instruction's
@@ -170,15 +196,42 @@ flip-flop, carry chain, DSP or block RAM, and its bitstream decodes whole
 the overlapped bus core sits inside the same envelope — it is not slower
 than the machine the console already fits in its 16 ns clock.
 
-**What it does not cover.** It is armed only for the bus core
-(`CACHE = 0`). With the caches the fetch is a cache lookup whose data and
-tag land on the clock edge *after* the address is given, which is a cycle
-too late to capture at the retiring edge and use the same cycle; closing
-that is a real fetch/decode pipeline stage, item 2 above, and is left
-alone. So the console, which has the caches, does not yet gain from this;
-the bus core, and anything built `CACHE = 0`, does. It adds no flip-flop,
-so the save-state is unchanged, and `PREFETCH = 0` is the earlier
-multi-cycle core bit for bit.
+**The cached overlap costs more, and this is the honest part.** Decoding
+straight from the cache output means the instruction-cache block RAM's
+read is now in series with the whole execute — the decode, the 64-bit
+adder and the `st_lo`/CP0 commit cone that was already the limit — where
+before a FETCH clock latched the word into `ir` first. The block RAM's
+~2.2 ns clock-to-out and the longer route it starts add up. Routed by the
+harness and command of [the console clock](#the-consoles-clock-16-ns),
+`FPU = 1`, `CACHE = 1`, place-effort 1, three placement seeds:
+
+| | routed estimate | ends at |
+|---|---|---|
+| `PREFETCH = 0` (cached, no overlap) | 11.89 ns (one seed; 12.17, 12.95, 12.31 before) | `ir` → EXEC's commit |
+| `PREFETCH = 1` (cached overlap) | 15.36, 15.80, **16.71** ns | the I-cache block RAM → the adder → `st_lo` |
+
+So about **3.5–4.8 ns, a third**, on the console's critical path — far
+more than the bus core's nanosecond, because the path now starts at a
+block RAM, not a flip-flop. The win is real (half the clocks, proved
+above and in lockstep below) and the bitstreams decode whole (0 bits
+unexplained, the arcs exactly the router's, at 915k–921k bits set); it
+adds **no** flip-flop (the overlapped EXEC reuses a spare `state`
+encoding, so the save-state is unchanged, still `SS_W = 1512`), carry
+chain, DSP or block RAM, and about the same lookup tables.
+
+But three seeds come out 15.36, 15.80 and 16.71 ns, and **one of them
+is over the console's 16 ns clock.** So on processor-bound code the
+overlap is close to twice the work a second at the console's fixed clock
+*when the build closes* — but it spends the cached core's timing headroom
+(which [the console clock](#the-consoles-clock-16-ns) notes was never
+confirmed to begin with) and tightens an already-uncertain margin to the
+point a placement can miss it. It is on by default (`PREFETCH = 1`, which
+the console sets), because that is where the win must land and where the
+lockstep validates it; **`PREFETCH = 0` is the escape hatch** — the
+earlier multi-cycle cached core, bit for bit, at 12–13 ns — for a build
+that will not close 16 ns with the overlap. Closing the overlap's path
+without that cost is a real fetch/decode pipeline register (item 2 above),
+left for when the pipeline is built.
 
 `Count` is not tied to any of this. It advances on `count_tick`, which
 the console pulses at 46.875 MHz — half the part's clock, as the manual
@@ -797,10 +850,21 @@ reticle fpga testdata/ip/vr4300_timing.v ip/cpu/vr4300/rtl/*.v \
 | yes | yes | as it was (`c2d46caa`) | 15.95 ns | 15.68 ns | | `bpc`, `pc`, `npc`: a cache hit to `retire` |
 | yes | yes | the segment judged early, the TLB's match registered | 13.12 ns | 13.45 ns | | `u_md.hi_r`: the multiplier |
 | yes | yes | and Status.RE | 14.39 ns | 14.08 ns | | the floating-point registers' write data, by way of the adder; `u_md.hi_r` |
-| yes | yes | **and the two below: as it is** | **12.17 ns** | **12.95 ns** | **12.31 ns** | the TLB entries' write enables: EXEC's commit |
+| yes | yes | **and the two below: `PREFETCH = 0`** | **12.17 ns** | **12.95 ns** | **12.31 ns** | the TLB entries' write enables: EXEC's commit |
+| yes | yes | **and the cached fetch overlap: `PREFETCH = 1`, the default** | **15.80 ns** | **16.71 ns** | **15.36 ns** | the I-cache block RAM → the adder → `st_lo` |
 | yes | no | as it is | 12.08 ns | | | the same |
 | no | yes | as it is | 13.60 ns | 13.03 ns | | the register file's write enable: EXEC's commit |
 | no | no | as it is | 11.97 ns | | | the TLB's registered match; `st_lo` |
+
+The second row is the cached fetch overlap of [Fetch during
+execute](#fetch-during-execute-prefetch), on by default
+(`PREFETCH = 1`), measured 2026-12-10 with the same command and `--param
+PREFETCH=<0|1>`: it halves the clocks an instruction but puts the
+instruction cache's block-RAM read in series with EXEC's commit, so the
+estimate rises from 12–13 ns to 15.4–16.7 ns and **one of three seeds is
+over the console's 16 ns.** `PREFETCH = 0` (the row above it) is the escape
+hatch, the multi-cycle cached core at 12–13 ns. Both bitstreams decode
+whole, 0 unexplained.
 
 **With its FPU and its caches the core is 12.2, 12.3 and 13.0 ns on three placement
 seeds, against the console's 16 and the 14 that was asked for.** The
