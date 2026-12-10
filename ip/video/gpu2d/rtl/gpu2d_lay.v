@@ -27,7 +27,7 @@
 // What it does not do
 //   Withdraw a request: `start` is given only when none is out, or in
 //   the clock its answer comes (which is then dropped). Wait: a line
-//   takes H_ACTIVE + 9 clocks to compose whatever memory does, so `clk`
+//   takes H_ACTIVE + 10 clocks to compose whatever memory does, so `clk`
 //   must make that within a line period.
 module gpu2d_lay #(
     parameter AW       = 32,
@@ -237,8 +237,8 @@ module gpu2d_lay #(
     localparam [1:0] C_IDLE = 2'd0, C_SET = 2'd1, C_RUN = 2'd2, C_DRAIN = 2'd3;
     reg  [1:0]   cs;
     reg  [15:0]  cn;               // pixels left to start
-    reg  [5:1]   dv;               // a pixel in each stage after the generator
-    reg  [5:1]   dl;               // and it is the line's last
+    reg  [6:1]   dv;               // a pixel in each stage after the generator
+    reg  [6:1]   dl;               // and it is the line's last
     reg  [1:0]   lane;             // the next pixel's lane of its doubleword
     reg  [LBW-1:0] ow;             // the next doubleword of the line
     reg  [63:0]  pk;
@@ -253,7 +253,7 @@ module gpu2d_lay #(
     // A * top + (256 - A) * under + 128, as under * 256 + A (top - under)
     // + 128: one product a channel, the same integer (it fits its width,
     // so the sum is taken modulo it).
-    // Stage 5: layer 0 over the background.
+    // Stage 6: layer 0 over the background.
     wire signed [9:0]  sa0 = {1'b0, k_a0};
     wire signed [9:0]  sa1 = {1'b0, k_a1};
     wire signed [5:0]  e0r = {1'b0, pix[15:11]} - {1'b0, bg[15:11]};
@@ -267,7 +267,7 @@ module gpu2d_lay #(
     wire [13:0]  m0b = {1'b0, bg[4:0],   8'd0} + f0b[13:0] + 14'd128;
     reg  [15:0]  t_bot, t_top;
     reg          t_cov;
-    // Stage 6: layer 1 over that.
+    // Stage 7: layer 1 over that.
     wire signed [5:0]  e1r = {1'b0, t_top[15:11]} - {1'b0, t_bot[15:11]};
     wire signed [6:0]  e1g = {1'b0, t_top[10:5]}  - {1'b0, t_bot[10:5]};
     wire signed [5:0]  e1b = {1'b0, t_top[4:0]}   - {1'b0, t_bot[4:0]};
@@ -285,8 +285,8 @@ module gpu2d_lay #(
             cs      <= C_IDLE;
             cl      <= {VW{1'b0}};
             cn      <= 16'd0;
-            dv      <= 5'd0;
-            dl      <= 5'd0;
+            dv      <= 6'd0;
+            dl      <= 6'd0;
             lane    <= 2'd0;
             ow      <= {LBW{1'b0}};
             pk      <= 64'd0;
@@ -307,19 +307,19 @@ module gpu2d_lay #(
             c_set <= 1'b0;
             c_adv <= 2'd0;
             ob_we <= 1'b0;
-            dv    <= {dv[4:1], c_px};
-            dl    <= {dl[4:1], c_px && (cn == 16'd1)};
+            dv    <= {dv[5:1], c_px};
+            dl    <= {dl[5:1], c_px && (cn == 16'd1)};
             if (c_px)
                 cn <= cn - 1'b1;
-            // Stage 5 takes the layers' pixels of stage 4.
+            // Stage 6 takes the layers' pixels of stage 5.
             t_bot <= cov[0] ? {m0r[12:8], m0g[13:8], m0b[12:8]} : bg;
             t_top <= pix[31:16];
             t_cov <= cov[1];
-            // Stage 6 packs what stage 5 holds.
-            if (dv[5]) begin
+            // Stage 7 packs what stage 6 holds.
+            if (dv[6]) begin
                 pk   <= pk_n;
                 lane <= lane + 1'b1;
-                if (lane == 2'd3 || dl[5]) begin
+                if (lane == 2'd3 || dl[6]) begin
                     ob_we   <= 1'b1;
                     ob_addr <= {cl[SLW-1:0], ow};
                     ob_data <= pk_n;
@@ -330,7 +330,7 @@ module gpu2d_lay #(
                 cs   <= C_IDLE;
                 cl   <= {VW{1'b0}};
                 c_px <= 1'b0;
-                dv   <= 5'd0;
+                dv   <= 6'd0;
             end else begin
                 case (cs)
                 C_IDLE: begin
@@ -353,7 +353,7 @@ module gpu2d_lay #(
                     end
                 end
                 default: begin   // C_DRAIN: the line's last write made
-                    if (dv == 5'd0 && !c_px && !ob_we) begin
+                    if (dv == 6'd0 && !c_px && !ob_we) begin
                         cl    <= cl + 1'b1;
                         c_adv <= 2'b11;
                         cs    <= C_IDLE;

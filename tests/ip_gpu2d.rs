@@ -6848,8 +6848,8 @@ const LFAULTS: &[(&str, Fault, LCheck)] = &[
     (
         "the layers' bilinear weight off by one",
         Fault {
-            from: "wire signed [8:0]  wx1 = {1'b0, b_fx};",
-            to: "wire signed [8:0]  wx1 = {1'b0, b_fx} + 9'sd1;",
+            from: "wx1   <= {1'b0, b_fx};",
+            to: "wx1   <= {1'b0, b_fx} + 9'sd1;",
         },
         LCheck::Layers,
     ),
