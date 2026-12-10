@@ -5,7 +5,7 @@
 //! |------|---------------|-------|
 //! | `the_driver_uses_the_registers_and_opcodes_the_gpu_documents` | every register offset, opcode and the `ID` the driver's source names are the ones `ip/video/gpu2d/README.md` gives | nothing |
 //! | `the_driver_and_its_test_program_compile` | the driver compiles in the kernel tree `tools/rv64_soc_build.sh linux-gpu2d` configured, with `W=1` and warnings as errors, and `/init`'s program against that kernel's uapi headers | that build, `make`, clang |
-//! | `linux_shows_and_draws_through_the_gpu` (ignored: about forty minutes) | Linux with the driver boots on `rv64_soc_sim`, the GPU and all; the driver probes, DRM registers it and the fbdev console comes up on the display; `/init` draws two pictures through the ring, flips between them through KMS, and the pixel stream shows exactly those pictures | `tools/rv64_soc_build.sh linux-gpu2d` |
+//! | `linux_shows_and_draws_through_the_gpu` (ignored: about an hour) | Linux with the driver boots on `rv64_soc_sim`, the GPU and all; the driver probes, DRM registers it and the fbdev console comes up on the display; `/init` draws two pictures through the ring, flips between them through KMS, and the pixel stream shows exactly those pictures | `tools/rv64_soc_build.sh linux-gpu2d` |
 //!
 //! The simulation is `tests/rv64_soc.rs`'s, on the compiled engine,
 //! written again here in the part this needs (RAM answered in the clock
@@ -749,7 +749,7 @@ fn frames_tell_the_story(runs: &[(Vec<u16>, u64)], a: &[u16], b: &[u16]) -> Resu
 /// error and the reset after it, more than one client, or anything about
 /// timing beyond the order of frames.
 #[test]
-#[ignore = "runs for about forty minutes: Linux to a program that draws through the GPU"]
+#[ignore = "runs for about an hour: Linux to a program that draws through the GPU"]
 fn linux_shows_and_draws_through_the_gpu() {
     let Some(_) = driver_dir() else { return };
     let dir = root().join("examples/rv64_soc");
