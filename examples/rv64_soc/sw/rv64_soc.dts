@@ -68,6 +68,17 @@
 // Linux uses it for arch_get_random_seed_longs (README.md, "The random
 // number generator"). A build with EN_TRNG = 0 has no Zkr and must not say
 // `zkr`: OpenSBI would write an mseccfg that core does not have.
+//
+// bootargs say random.trust_cpu=off. Linux 7.3.8 credits what
+// arch_get_random_seed_longs gives it -- here the `seed` CSR -- as 512
+// bits of entropy at boot unless told not to, and the Zkr path never
+// looks at the stand-in's mark (seed[23]), so a simulation would boot
+// believing it had entropy. With it off the kernel still reads `seed`
+// and mixes what it gets in, without crediting it. On the board it is
+// the conservative choice as well: one part's measurement (ip/crypto/trng
+// README, section 8) is not enough to credit 512 bits before anything
+// else has run, and the hwrng driver credits the TRNG at its own,
+// halved, quality.
 
 /dts-v1/;
 
@@ -78,7 +89,7 @@
 	model = "Reticle rv64_soc (simulation)";
 
 	chosen {
-		bootargs = "earlycon=sbi console=ttyS0,115200";
+		bootargs = "earlycon=sbi console=ttyS0,115200 random.trust_cpu=off";
 		stdout-path = "/soc/serial@10000000";
 	};
 
