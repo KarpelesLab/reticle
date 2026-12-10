@@ -2288,6 +2288,113 @@ fn a_saved_state_restores_and_the_core_retraces_itself() {
     round_trip(core_design()).unwrap_or_else(|why| panic!("{why}"));
 }
 
+/// The pipelined cached core's front end — the fetch pointer, the IF/ID
+/// register, the predictor — is a performance hint and is deliberately NOT
+/// in `ss_o` (which stays SS_W = 1512, so the console's wiring is
+/// unchanged). The rule for leaving a flip-flop out is that a cold one
+/// after a restore must still produce identical architectural results; this
+/// proves it, from a point where the front end is warm (mid-loop, in a
+/// folded-fetch chain) so the restored cold front end really does have to
+/// refill and catch up.
+///
+/// It compares what software can see — every committed instruction's event
+/// (its address, the register it writes, the value) and the registers, TLB
+/// and memory at the end — not the cycle-by-cycle `ss_o` trace, which a cold
+/// front end legitimately changes (the `state` sequence differs by the
+/// refill). That difference is exactly the microarchitecture the hint is
+/// allowed to perturb; the architectural results must not move, and do not.
+///
+/// What it would catch: a front-end flip-flop that, left cold, changed a
+/// committed result — a lost or repeated instruction, a wrong word slipping
+/// through after restore, a flush that did not happen. What it would not: a
+/// difference only in timing (clocks), which is the point.
+#[test]
+fn the_pipelined_core_restores_to_identical_architectural_results() {
+    // A loop in kseg0 (cached, direct), reached from the reset vector, so
+    // the front end is in a folded-fetch chain when the state is taken.
+    let boot: [u32; 4] = [
+        0x3C08_8000, // LUI  r8, 0x8000
+        0x3508_1000, // ORI  r8, r8, 0x1000
+        0x0100_0008, // JR   r8
+        0x0000_0000, // NOP
+    ];
+    // A pure-register loop: no load or store, because the data cache is not
+    // in the save-state (vr4300.v says so, and that predates this mode), so
+    // a dirty cached word would differ across a restore for a reason that
+    // has nothing to do with the front end. This isolates the front end: a
+    // straight-line chain of EXEC-class instructions and a taken branch, all
+    // folded, so the restored cold stream really must refill and catch up.
+    let body: [u32; 8] = [
+        0x2529_0001, // ADDIU r9, r9, 1
+        0x254A_0002, // ADDIU r10, r10, 2
+        0x012A_6021, // ADDU  r12, r9, r10
+        0x0189_6826, // XOR   r13, r12, r9
+        0x01AA_7021, // ADDU  r14, r13, r10
+        0x01CC_7825, // OR    r15, r14, r12
+        0x1000_FFF9, // BEQ   r0, r0, the loop top
+        0x0000_0000, // NOP, the delay slot
+    ];
+    let mut image = BTreeMap::new();
+    for (i, word) in boot.iter().enumerate() {
+        image.insert(0x1FC0_0000 + 4 * u32::try_from(i).expect("fits"), *word);
+    }
+    for (i, word) in body.iter().enumerate() {
+        image.insert(0x1000 + 4 * u32::try_from(i).expect("fits"), *word);
+    }
+    let design = cache_pipe_design();
+    let mut core = Core::new(design, &image, Bus::Prompt);
+    core.sim.set_mem(core.regs, 9, Logic::from_u64(0, 64));
+    core.sim.set_mem(core.regs, 10, Logic::from_u64(0, 64));
+
+    // Run into the warm loop: boot, then a couple of rounds so the line is
+    // in and the predictor has learnt the branch.
+    for _ in 0..(boot.len() + body.len() * 3) {
+        assert!(!core.step().trap, "the warm-up trapped");
+    }
+    let saved_ss = core.ss();
+    let saved_gprs = core.save_gprs();
+    let saved_tlb = core.save_tlb();
+    let saved_mem = core.mem.clone();
+    let reset_ss = Core::new(design, &image, Bus::Prompt).ss();
+    assert_ne!(saved_ss, reset_ss, "the save was vacuously at reset");
+
+    // The ground run from the save point: the committed events and the end
+    // state, with a warm front end.
+    const RUN: usize = 120;
+    let mut ground = Vec::with_capacity(RUN);
+    for _ in 0..RUN {
+        let e = core.step();
+        assert!(!e.trap, "the ground run trapped");
+        ground.push(e);
+    }
+    let ground_gprs = core.save_gprs();
+    let ground_mem = core.mem.clone();
+
+    // Restore into a clobbered core. The front end is left cold by the
+    // restore, so it must refill from the restored `pc`.
+    core.clobber();
+    core.mem = saved_mem.clone();
+    core.restore(&saved_ss, &saved_gprs, &saved_tlb);
+    assert_eq!(core.ss(), saved_ss, "the scalar vector did not come back");
+    assert_eq!(core.save_gprs(), saved_gprs, "the registers did not come back");
+    assert_eq!(core.save_tlb(), saved_tlb, "the TLB did not come back");
+
+    // Replay: the committed events and the end state must be identical,
+    // though the clocks (not compared) differ by the cold refill.
+    let mut replay = Vec::with_capacity(RUN);
+    for _ in 0..RUN {
+        let e = core.step();
+        assert!(!e.trap, "the replay trapped");
+        replay.push(e);
+    }
+    assert_eq!(
+        replay, ground,
+        "a cold front end committed different instructions after restore"
+    );
+    assert_eq!(core.save_gprs(), ground_gprs, "the registers end elsewhere");
+    assert_eq!(core.mem, ground_mem, "memory ends elsewhere");
+}
+
 /// A round-trip that cannot fail would prove nothing, so each restore path
 /// is broken once and the round-trip has to notice. Every mutation leaves
 /// the *capture* intact and corrupts only the reload, so a working capture
