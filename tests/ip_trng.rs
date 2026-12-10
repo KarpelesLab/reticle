@@ -278,6 +278,67 @@ impl Trng {
     }
 }
 
+impl Trng {
+    /// Clocks until a health test signals a failure, at most `limit`:
+    /// how many samples had been tested then (the failing one included),
+    /// and which of the RCT, the APT and the alternation test signalled.
+    fn first_failure(&mut self, limit: u64) -> (usize, [bool; 3]) {
+        for _ in 0..limit {
+            self.clock();
+            let which = [
+                self.get("u_health.rct_fail") == 1,
+                self.get("u_health.apt_fail") == 1,
+                self.get("u_health.alt_fail") == 1,
+            ];
+            if which.iter().any(|&f| f) {
+                return (self.raws.len(), which);
+            }
+        }
+        panic!("no health test failed in {limit} clocks");
+    }
+}
+
+/// The three tests run on `samples` as SP 800-90B §4.4 writes them (and
+/// the alternation test as `trng_health.v` defines it): the first sample
+/// count, from 1, at which each fails.
+fn first_failures(samples: &[u8]) -> [Option<usize>; 3] {
+    let mut out = [None; 3];
+    let (mut run, mut changes, mut n, mut n1) = (0usize, 0usize, 0usize, 0usize);
+    for (k, &x) in samples.iter().enumerate() {
+        let repeat = k > 0 && x == samples[k - 1];
+        run = if repeat { run + 1 } else { 1 };
+        changes = if k > 0 && !repeat { changes + 1 } else { 0 };
+        n += 1;
+        n1 += usize::from(x);
+        if run == RCT_C && out[0].is_none() {
+            out[0] = Some(k + 1);
+        }
+        if (n1 == APT_C || n - n1 == APT_C) && out[1].is_none() {
+            out[1] = Some(k + 1);
+        }
+        if changes == RCT_C && out[2].is_none() {
+            out[2] = Some(k + 1);
+        }
+        if n == 1024 {
+            n = 0;
+            n1 = 0;
+        }
+    }
+    out
+}
+
+/// The block's first failure agrees with the model's on the samples it
+/// was given: the same sample, the same tests.
+fn first_failure_matches_the_model(t: &mut Trng) -> [bool; 3] {
+    let (at, which) = t.first_failure(3000);
+    let model = first_failures(&t.raws);
+    let first = model.iter().flatten().min().copied();
+    assert_eq!(Some(at), first, "the block failed at sample {at}, the model at {model:?}");
+    let want = model.map(|m| m == Some(at));
+    assert_eq!(which, want, "which tests failed at sample {at}");
+    which
+}
+
 fn opst(seed: u32) -> u32 {
     seed >> 30
 }
@@ -629,6 +690,9 @@ fn two_block_messages_and_the_fold_condition_too() {
 #[test]
 fn a_stuck_source_fails_the_repetition_count_test() {
     let mut t = Trng::new(&[("SAMPLE_DIV", 1), ("SIM_FAULT", 1)]);
+    let which = first_failure_matches_the_model(&mut t);
+    assert_eq!(t.raws.len(), RCT_C, "the 41st identical sample");
+    assert_eq!(which, [true, false, false]);
     let s = t.until_status(ERROR, ERROR, 200);
     assert_ne!(s & F_RCT, 0, "the RCT failed: {s:#x}");
     assert_eq!(s & (RUNNING | READY), 0);
@@ -655,6 +719,8 @@ fn a_stuck_source_fails_the_repetition_count_test() {
 #[test]
 fn a_biased_source_fails_the_adaptive_proportion_test() {
     let mut t = Trng::new(&[("SAMPLE_DIV", 1), ("SIM_FAULT", 2)]);
+    let which = first_failure_matches_the_model(&mut t);
+    assert!(which[1], "the APT: {which:?}");
     let s = t.until_status(ERROR, ERROR, 1200);
     assert_ne!(s & F_APT, 0, "the APT failed: {s:#x}");
     let ones = t.raws.iter().filter(|&&b| b == 1).count();
@@ -669,6 +735,8 @@ fn a_biased_source_fails_the_adaptive_proportion_test() {
 #[test]
 fn an_alternating_source_fails_the_alternation_test() {
     let mut t = Trng::new(&[("SAMPLE_DIV", 1), ("SIM_FAULT", 3)]);
+    let which = first_failure_matches_the_model(&mut t);
+    assert_eq!(which, [false, false, true]);
     let s = t.until_status(ERROR, ERROR, 200);
     assert_eq!(
         s & (F_ALT | F_RCT | F_APT),
