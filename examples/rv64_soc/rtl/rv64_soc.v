@@ -137,13 +137,19 @@ module rv64_soc #(
     // margin measurement found holds with another master taking a
     // quarter of the memory.
     parameter LINES     = 4,
-    // The decoders' frame layout, frame_addr's luma tiles across and
-    // down, one layout for every decoder (gpu2d has one): 24 x 40 holds
-    // 768 x 1280, a photo at about the panel's size once JPEG's reduced
-    // decode has chosen its scale, and MPEG-2's Main Level 720 x 576.
-    // 1 440 KiB a slot; 24 across costs what 23 does (six tile quads).
-    parameter DEC_TW    = 24,
-    parameter DEC_TH    = 40,
+    // Each decoder's frame layout, frame_addr's luma tiles across and
+    // down (gpu2d's JPEG_TW ... H264_TH; README.md, "The board's
+    // memory"). JPEG 24 x 40 holds 768 x 1280, a photo at about the
+    // panel's size once its reduced decode has chosen the scale: 1 440
+    // KiB a slot; 24 across costs what 23 does (six tile quads). MPEG-2
+    // 23 x 18 holds Main Level's 720 x 576: 648 KiB a slot. H.264, built
+    // only as the option, the same video size as MPEG-2.
+    parameter JPEG_TW   = 24,
+    parameter JPEG_TH   = 40,
+    parameter MPEG2_TW  = 23,
+    parameter MPEG2_TH  = 18,
+    parameter H264_TW   = 23,
+    parameter H264_TH   = 18,
     // Each decoder's slots (gpu2d's JPEG_NSLOT, MPEG2_NSLOT): the fewest
     // each decoder's README allows. JPEG has no references, and the GPU
     // gives a picture back once it is blitted; MPEG-2 needs two
@@ -289,8 +295,12 @@ module rv64_soc #(
         .EN_JPEG  (GPU_JPEG),
         .EN_MPEG2 (GPU_MPEG2),
         .EN_H264  (GPU_H264),
-        .DEC_TW   (DEC_TW),
-        .DEC_TH   (DEC_TH),
+        .JPEG_TW  (JPEG_TW),
+        .JPEG_TH  (JPEG_TH),
+        .MPEG2_TW (MPEG2_TW),
+        .MPEG2_TH (MPEG2_TH),
+        .H264_TW  (H264_TW),
+        .H264_TH  (H264_TH),
         .JPEG_NSLOT  (GPU_JPEG_NSLOT),
         .MPEG2_NSLOT (GPU_MPEG2_NSLOT)
     ) gpu (
@@ -375,8 +385,11 @@ endmodule
 //               simulator runs one clock. gpu2d's crossings then cross
 //               nothing, so this build does not exercise them; gpu2d's
 //               own tests run two clocks.
-//   frames      DEC_TW x DEC_TH = 2 x 2, pictures up to 64 x 64: 16 KiB a
-//               slot; the board's 24 x 40 is 1 440 KiB. The slots are the
+//   frames      a layout for each decoder, as the board has, small: JPEG
+//               2 x 2 (pictures up to 64 x 64, 16 KiB a slot), MPEG-2 and
+//               H.264 5 x 2 (160 x 64, 24 KiB a slot), so that the
+//               programs' sizing by each decoder's own rows is exercised;
+//               the board's are 1 440 and 648 KiB. The slots are the
 //               board's: JPEG 2, MPEG-2 4.
 //
 // Everything else is rv64_soc's default build: JPEG and MPEG-2, LINES 4,
@@ -413,8 +426,12 @@ module rv64_soc_sim (
         .V_FP          (2),
         .V_SYNC        (2),
         .V_BP          (4),
-        .DEC_TW        (2),
-        .DEC_TH        (2),
+        .JPEG_TW       (2),
+        .JPEG_TH       (2),
+        .MPEG2_TW      (5),
+        .MPEG2_TH      (2),
+        .H264_TW       (5),
+        .H264_TH       (2),
         .EN_H264_ACCEL (0)
     ) soc (
         .clk         (clk),
@@ -478,8 +495,12 @@ module rv64_soc_sim_h264 (
         .V_FP          (2),
         .V_SYNC        (2),
         .V_BP          (4),
-        .DEC_TW        (2),
-        .DEC_TH        (2),
+        .JPEG_TW       (2),
+        .JPEG_TH       (2),
+        .MPEG2_TW      (5),
+        .MPEG2_TH      (2),
+        .H264_TW       (5),
+        .H264_TH       (2),
         .EN_H264_ACCEL (1)
     ) soc (
         .clk         (clk),

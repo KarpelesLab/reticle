@@ -2151,7 +2151,7 @@ fn play(
     }
     // The device, found through the device tree, and its registers.
     let expect = [
-        "h264: regs 0x10010000 irq 11 frames 0x80f40000+0x100000".to_owned(),
+        "h264: regs 0x10010000 irq 11 frames 0x81258000+0x100000".to_owned(),
         format!(
             "h264: id {SOC_ID:#x} params {SOC_PARAMS:#x} layout {SOC_LAYOUT:#x} region \
              {SOC_REGION:#x}"
@@ -2346,13 +2346,19 @@ const RASTER: gpu::Raster = gpu::Raster {
     h: [64, 8, 8, 34],
     v: [48, 2, 2, 4],
 };
-/// Its decoders' frame layout: 2 x 2 tiles, pictures up to 64 x 64.
-const SIM_LAYOUT: gpu::Layout = gpu::Layout { tw: 2, th: 2 };
+/// Its decoders' frame layouts, each its own as on the board: JPEG 2 x 2
+/// tiles (pictures up to 64 x 64, 4 rows a slot), MPEG-2 and H.264 5 x 2
+/// (160 x 64, two tile quads across, 6 rows a slot).
+const SIM_LAYOUTS: [gpu::Layout; 3] = [
+    gpu::Layout { tw: 2, th: 2 },
+    gpu::Layout { tw: 5, th: 2 },
+    gpu::Layout { tw: 5, th: 2 },
+];
 /// The device tree's regions for the GPU (`sw/rv64_soc.dts`): base and
 /// size. README.md, "The board's memory", has the arithmetic.
 const GPU_DISPLAY: (u64, u64) = (0x818B_0000, 0x75_0000);
 const GPU_JPEG: (u64, u64) = (0x815E_0000, 0x2D_0000);
-const GPU_MPEG2: (u64, u64) = (0x8104_0000, 0x5A_0000);
+const GPU_MPEG2: (u64, u64) = (0x8135_8000, 0x28_8000);
 /// gpu2d's ID ("GP2D"), and the slots `rv64_soc` builds its decoders with
 /// (`GPU_JPEG_NSLOT` 2, `GPU_MPEG2_NSLOT` 4).
 const GPU_ID: u64 = 0x4750_3244;
@@ -2401,10 +2407,10 @@ struct DemoRun {
     display: Vec<u8>,
 }
 
-/// A decoder's slots in the simulations' layout: `[start, end)` as RAM
-/// offsets, from the start of its region.
-fn slots(region: (u64, u64), n: u64) -> (u64, u64) {
-    let slot = u64::from(SIM_LAYOUT.frame_rows()) * 4096;
+/// Decoder `dec`'s slots in the simulations' layout for it: `[start,
+/// end)` as RAM offsets, from the start of its region.
+fn slots(region: (u64, u64), dec: usize, n: u64) -> (u64, u64) {
+    let slot = u64::from(SIM_LAYOUTS[dec].frame_rows()) * 4096;
     let at = region.0 - gpu::RAM_BASE;
     (at, at + n * slot)
 }
@@ -2485,7 +2491,8 @@ fn run_gpu(
                     soc.cycles, t.dec
                 )
             })?;
-            pics.push(gpu::Pic::snapshot(&|a| soc.byte(a), SIM_LAYOUT, at, &t));
+            let layout = SIM_LAYOUTS[t.dec as usize];
+            pics.push(gpu::Pic::snapshot(&|a| soc.byte(a), layout, at, &t));
         }
         soc.step();
         if let Some(e) = screen.error.take() {
@@ -2600,15 +2607,24 @@ fn gpu_found(who: &str) -> String {
 }
 
 /// And its registers: PARAMS (AW 32, log2 LB_PIX 11, log2 LINES 2, DW
-/// 64), DEC_PARAMS (JPEG and MPEG-2 built, their slots), DEC_LAYOUT (2 x
-/// 2 tiles and the rows of a slot).
+/// 64), DEC_PARAMS (JPEG and MPEG-2 built, their slots), DEC_LAYOUT (the
+/// largest layout of the two built) and each decoder's own layout word
+/// (H.264's zero: not built).
 fn gpu_registers(who: &str) -> String {
     let params = 32 | 11 << 8 | 2 << 12 | 64 << 16;
     let decp = 3 | GPU_SLOTS[0] << 8 | GPU_SLOTS[1] << 16;
-    let layout = 2 | 2 << 8 | u64::from(SIM_LAYOUT.frame_rows()) << 16;
+    let word =
+        |l: gpu::Layout| u64::from(l.tw) | u64::from(l.th) << 8 | u64::from(l.frame_rows()) << 16;
+    // DEC_LAYOUT: the most tiles across and down of the two built.
+    let (j, m) = (SIM_LAYOUTS[0], SIM_LAYOUTS[1]);
+    let largest = word(gpu::Layout {
+        tw: j.tw.max(m.tw),
+        th: j.th.max(m.th),
+    });
+    let (lj, lm) = (word(j), word(m));
     format!(
-        "{who}: id {GPU_ID:#x} version 0x4 size 64x48 params {params:#x} dec {decp:#x} layout \
-         {layout:#x}"
+        "{who}: id {GPU_ID:#x} version 0x5 size 64x48 params {params:#x} dec {decp:#x} layout \
+         {largest:#x} {lj:#x} {lm:#x} 0x0"
     )
 }
 
@@ -2649,8 +2665,8 @@ fn demo(
     let display = GPU_DISPLAY.0 - gpu::RAM_BASE;
     let gpu_writes = vec![
         (display, display + 2 * FB_BYTES),
-        slots(GPU_JPEG, GPU_SLOTS[0]),
-        slots(GPU_MPEG2, GPU_SLOTS[1]),
+        slots(GPU_JPEG, 0, GPU_SLOTS[0]),
+        slots(GPU_MPEG2, 1, GPU_SLOTS[1]),
     ];
     let run = run_gpu(
         design,
@@ -2683,8 +2699,8 @@ fn demo(
     // registers.
     has(&gpu_found("gpu"))?;
     // PARAMS: AW 32, log2 LB_PIX 11, log2 LINES 2, DW 64. DEC_PARAMS:
-    // JPEG and MPEG-2 built, their slots. DEC_LAYOUT: 2 x 2 tiles and
-    // the rows of a slot.
+    // JPEG and MPEG-2 built, their slots. The layouts: the largest, then
+    // each decoder's.
     has(&gpu_registers("gpu"))?;
     has(&format!(
         "gpu: fb {:#x} {:#x} ring {:#x} jpeg {:#x} mpeg2 {:#x}",
@@ -3074,7 +3090,7 @@ fn album(
     // 64 x 48 framebuffers, two photo surfaces as large as a slot holds
     // (64 x 64), the ring.
     let screen = (RASTER.h[0] as u32, RASTER.v[0] as u32);
-    let slot_px = (SIM_LAYOUT.tw * 32, SIM_LAYOUT.th * 32);
+    let slot_px = (SIM_LAYOUTS[0].tw * 32, SIM_LAYOUTS[0].th * 32);
     let surf_bytes = (u64::from(slot_px.0) * 2 * u64::from(slot_px.1)).next_multiple_of(4096);
     let surf = [
         GPU_DISPLAY.0 + 2 * FB_BYTES,
@@ -3096,7 +3112,7 @@ fn album(
             who: "album",
             // The GPU writes the photo surfaces and JPEG's slots, nothing
             // else; the core never writes them (it writes the ring).
-            gpu_writes: vec![(off(surf[0]), off(ring)), slots(GPU_JPEG, GPU_SLOTS[0])],
+            gpu_writes: vec![(off(surf[0]), off(ring)), slots(GPU_JPEG, 0, GPU_SLOTS[0])],
             keep: usize::try_from(ring - GPU_DISPLAY.0).expect("small"),
         },
         pace,
@@ -3352,7 +3368,7 @@ fn show_album(per_phase: u32) {
 
 /// The memory Linux is left on the board, in bytes: 32 MiB less the
 /// GPU's three regions (README.md, "The board's memory").
-const LINUX_BYTES: u64 = 0x104_0000;
+const LINUX_BYTES: u64 = 0x135_8000;
 
 /// A node's `reg` (one address and size of two cells each) in the device
 /// tree's source, found by the node's name and unit address.
@@ -3407,25 +3423,27 @@ fn the_board_memory_map_holds_the_board_build() {
     let reg = |node: &str| dts_reg(&dts, node).unwrap_or_else(|| panic!("no reg for {node}"));
     let memory = reg("memory@80000000");
     assert_eq!(memory, (0x8000_0000, 32 << 20), "the board's 32 MiB");
-    let layout = gpu::Layout {
-        tw: p("DEC_TW") as u32,
-        th: p("DEC_TH") as u32,
+    let layout = |d: &str| gpu::Layout {
+        tw: p(&format!("{d}_TW")) as u32,
+        th: p(&format!("{d}_TH")) as u32,
     };
-    let slot = u64::from(layout.frame_rows()) * 4096;
-    assert_eq!(slot, 1440 << 10, "README.md's slot of 1 440 KiB");
+    let (jl, ml) = (layout("JPEG"), layout("MPEG2"));
+    let slot = |l: gpu::Layout| u64::from(l.frame_rows()) * 4096;
+    assert_eq!(slot(jl), 1440 << 10, "README.md's JPEG slot of 1 440 KiB");
+    assert_eq!(slot(ml), 648 << 10, "README.md's MPEG-2 slot of 648 KiB");
     let fb = (2 * p("H_ACTIVE") * p("V_ACTIVE")).next_multiple_of(4096);
-    let surface =
-        (2 * u64::from(layout.tw * 32) * u64::from(layout.th * 32)).next_multiple_of(4096);
+    // The photo surfaces hold what a JPEG slot holds.
+    let surface = (2 * u64::from(jl.tw * 32) * u64::from(jl.th * 32)).next_multiple_of(4096);
     let display = reg("gpu-display@818b0000");
     let jpeg = reg("gpu-jpeg@815e0000");
-    let mpeg2 = reg("gpu-mpeg2@81040000");
-    let h264 = reg("h264-frames@80f40000");
+    let mpeg2 = reg("gpu-mpeg2@81358000");
+    let h264 = reg("h264-frames@81258000");
     assert!(
         display.1 >= 2 * fb + 2 * surface + 4096,
         "the display region holds two framebuffers, two photo surfaces and the ring"
     );
-    assert!(jpeg.1 >= p("GPU_JPEG_NSLOT") * slot, "JPEG's slots");
-    assert!(mpeg2.1 >= p("GPU_MPEG2_NSLOT") * slot, "MPEG-2's slots");
+    assert!(jpeg.1 >= p("GPU_JPEG_NSLOT") * slot(jl), "JPEG's slots");
+    assert!(mpeg2.1 >= p("GPU_MPEG2_NSLOT") * slot(ml), "MPEG-2's slots");
     assert_eq!(
         p("GPU_H264"),
         0,
@@ -3455,8 +3473,10 @@ fn the_board_memory_map_holds_the_board_build() {
         "Linux's is the memory below the GPU's regions"
     );
     println!(
-        "board: a slot {} KiB; display {} KiB, JPEG {} KiB, MPEG-2 {} KiB; Linux {} KiB",
-        slot >> 10,
+        "board: a slot {} KiB (JPEG), {} KiB (MPEG-2); display {} KiB, JPEG {} KiB, MPEG-2 {} \
+         KiB; Linux {} KiB",
+        slot(jl) >> 10,
+        slot(ml) >> 10,
         display.1 >> 10,
         jpeg.1 >> 10,
         mpeg2.1 >> 10,

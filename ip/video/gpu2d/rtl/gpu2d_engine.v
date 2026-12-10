@@ -63,9 +63,16 @@ module gpu2d_engine #(
     parameter AW     = 32,
     // Pixels a row buffer holds: a power of two, 64 to 4096.
     parameter LB_PIX = 2048,
-    // The decoders' frame layout (frame_addr's TW and TH).
-    parameter DEC_TW = 40,
-    parameter DEC_TH = 23,
+    // Each decoder's frame layout (frame_addr's TW and TH), and the
+    // decoders built (bit 0 JPEG, 1 MPEG-2, 2 H.264): a layout only a
+    // decoder not built has is not built either.
+    parameter JPEG_TW  = 40,
+    parameter JPEG_TH  = 23,
+    parameter MPEG2_TW = 40,
+    parameter MPEG2_TH = 23,
+    parameter H264_TW  = 40,
+    parameter H264_TH  = 23,
+    parameter DEC_ON   = 7,
     // 0: no decoder is built, and neither is YUV_BLIT's row loader.
     parameter YUV    = 1
 ) (
@@ -352,15 +359,69 @@ module gpu2d_engine #(
     wire [23:0]   fa_addr;
     wire [4:0]    fa_run;
     localparam ON = (YUV != 0);
+    // The layouts (README.md, "Each decoder's layout"). ONE: every built
+    // decoder has the same one, and the loader is what it was with a
+    // single layout. Otherwise each built decoder's frame_addr, the row
+    // chosen by the command's decoder (m_dsel, one-hot, registered once a
+    // command): only the row depends on the layout, never the bank or
+    // the column.
+    localparam integer ON_J = (DEC_ON % 2) != 0;
+    localparam integer ON_M = ((DEC_ON / 2) % 2) != 0;
+    localparam integer ON_H = ((DEC_ON / 4) % 2) != 0;
+    localparam integer SAME_JM = !(ON_J && ON_M) || (JPEG_TW == MPEG2_TW && JPEG_TH == MPEG2_TH);
+    localparam integer SAME_JH = !(ON_J && ON_H) || (JPEG_TW == H264_TW && JPEG_TH == H264_TH);
+    localparam integer SAME_MH = !(ON_M && ON_H) || (MPEG2_TW == H264_TW && MPEG2_TH == H264_TH);
+    localparam integer ONE  = SAME_JM && SAME_JH && SAME_MH;
+    localparam integer L_TW = ON_J ? JPEG_TW : ON_M ? MPEG2_TW : H264_TW;
+    localparam integer L_TH = ON_J ? JPEG_TH : ON_M ? MPEG2_TH : H264_TH;
+    reg  [2:0]    m_dsel;       // the command's decoder, one-hot
     reg           f_v, y_v1, y_v2, y_v3;
     reg  [7:0]    f_y, f_cb, f_cr;
     wire [15:0]   y_rgb;
     generate
-        if (ON) begin : g_yuv
-            frame_addr #(.TW(DEC_TW), .TH(DEC_TH)) u_fa (
+        if (ON && ONE) begin : g_yuv1
+            frame_addr #(.TW(L_TW), .TH(L_TH)) u_fa (
                 .frame (5'd0), .plane (fa_plane), .x (fa_x), .y (fa_y),
                 .addr (fa_addr), .run (fa_run)
             );
+        end else if (ON) begin : g_yuvn
+            wire [23:0] a_j, a_m, a_h;
+            wire [4:0]  r_j, r_m, r_h;
+            if (ON_J) begin : g_j
+                frame_addr #(.TW(JPEG_TW), .TH(JPEG_TH)) u_fa (
+                    .frame (5'd0), .plane (fa_plane), .x (fa_x), .y (fa_y),
+                    .addr (a_j), .run (r_j)
+                );
+            end else begin : g_nj
+                assign a_j = 24'd0;
+                assign r_j = 5'd0;
+            end
+            if (ON_M) begin : g_m
+                frame_addr #(.TW(MPEG2_TW), .TH(MPEG2_TH)) u_fa (
+                    .frame (5'd0), .plane (fa_plane), .x (fa_x), .y (fa_y),
+                    .addr (a_m), .run (r_m)
+                );
+            end else begin : g_nm
+                assign a_m = 24'd0;
+                assign r_m = 5'd0;
+            end
+            if (ON_H) begin : g_h
+                frame_addr #(.TW(H264_TW), .TH(H264_TH)) u_fa (
+                    .frame (5'd0), .plane (fa_plane), .x (fa_x), .y (fa_y),
+                    .addr (a_h), .run (r_h)
+                );
+            end else begin : g_nh
+                assign a_h = 24'd0;
+                assign r_h = 5'd0;
+            end
+            // The bank and column are every layout's: the first built's.
+            assign fa_addr[10:0]  = ON_J ? a_j[10:0] : ON_M ? a_m[10:0] : a_h[10:0];
+            assign fa_addr[23:11] = ({13{m_dsel[0]}} & a_j[23:11])
+                                  | ({13{m_dsel[1]}} & a_m[23:11])
+                                  | ({13{m_dsel[2]}} & a_h[23:11]);
+            assign fa_run = r_j | r_m | r_h;
+        end
+        if (ON) begin : g_yuv
             gpu2d_ycc u_ycc (
                 .clk (clk), .en (1'b1), .mat (m_mat),
                 .y (f_y), .cb (f_cb), .cr (f_cr), .rgb (y_rgb)
@@ -377,12 +438,24 @@ module gpu2d_engine #(
     // a command (m_sb): the slot's product is then off the address path.
     // The same address as frame_addr's own frame input while the row
     // stays within the part, which frame_addr's header requires anyway.
-    localparam integer F_TWQ  = (DEC_TW + 3) / 4;
-    localparam integer F_CTWQ = ((DEC_TW + 1) / 2 + 3) / 4;
-    localparam integer F_ROWS = DEC_TH * F_TWQ + 2 * ((DEC_TH + 1) / 2) * F_CTWQ;
+    // Each decoder's FRAME_ROWS; with several layouts, the slot's
+    // product by each, chosen by m_dsel.
+    localparam integer F_RJ = JPEG_TH * ((JPEG_TW + 3) / 4)
+                            + 2 * ((JPEG_TH + 1) / 2) * (((JPEG_TW + 1) / 2 + 3) / 4);
+    localparam integer F_RM = MPEG2_TH * ((MPEG2_TW + 3) / 4)
+                            + 2 * ((MPEG2_TH + 1) / 2) * (((MPEG2_TW + 1) / 2 + 3) / 4);
+    localparam integer F_RH = H264_TH * ((H264_TW + 3) / 4)
+                            + 2 * ((H264_TH + 1) / 2) * (((H264_TW + 1) / 2 + 3) / 4);
+    localparam integer F_ROWS = ON_J ? F_RJ : ON_M ? F_RM : F_RH;
     localparam [12:0]  F_FR   = F_ROWS;
+    localparam [12:0]  F_FJ   = ON_J ? F_RJ : 0;
+    localparam [12:0]  F_FM   = ON_M ? F_RM : 0;
+    localparam [12:0]  F_FH   = ON_H ? F_RH : 0;
     reg  [AW-1:3] m_sb;
-    wire [16:0]   sb_rows = {13'd0, m_slot} * {4'd0, F_FR};
+    wire [16:0]   sb_rows = ONE ? {13'd0, m_slot} * {4'd0, F_FR}
+                          : ({17{m_dsel[0]}} & ({13'd0, m_slot} * {4'd0, F_FJ}))
+                          | ({17{m_dsel[1]}} & ({13'd0, m_slot} * {4'd0, F_FM}))
+                          | ({17{m_dsel[2]}} & ({13'd0, m_slot} * {4'd0, F_FH}));
     wire [31:0]   sb_off  = {6'd0, sb_rows[16:0], 9'd0};
     wire [AW-1:3] fa_dw = m_sb + {{(AW-25){1'b0}}, fa_addr[23:2]};
 
@@ -996,6 +1069,7 @@ module gpu2d_engine #(
             tag0      <= 16'd0;
             m_yuv     <= 1'b0;
             m_slot    <= 4'd0;
+            m_dsel    <= 3'd0;
             m_fmt     <= 2'd0;
             m_mat     <= 2'd0;
             p_w       <= 12'd0;
@@ -1286,6 +1360,7 @@ module gpu2d_engine #(
                 m_alpha <= {1'b0, w0[47:40]} + {8'd0, w0[47]};
                 m_beta <= 9'd256 - ({1'b0, w0[47:40]} + {8'd0, w0[47]});
                 m_slot <= q_slot;
+                m_dsel <= d_one;
                 m_fmt  <= q_fmt;
                 m_mat  <= w0[17:16];
                 p_w    <= q_w;

@@ -16,9 +16,10 @@
 //      (memory-region and memory-region-names: "display", for the
 //      framebuffers and the ring, and one for each decoder's slots,
 //      "jpeg" and "mpeg2");
-//   2. reads ID, VERSION, SIZE, PARAMS, DEC_PARAMS and DEC_LAYOUT, checks
+//   2. reads ID, VERSION, SIZE, PARAMS, DEC_PARAMS and the layouts, checks
 //      that JPEG and MPEG-2 are built and that two framebuffers, the ring
-//      and every built decoder's slots fit the regions, and places them;
+//      and every built decoder's slots (each at its own layout) fit the
+//      regions, and places them;
 //   3. reads the picture sizes from the streams' own headers (a JPEG's
 //      SOF, an MPEG-2 sequence header), since the commands that blit a
 //      picture are queued before it is decoded;
@@ -53,7 +54,7 @@
 // What it prints, a line each, every line through the 16550:
 //
 //   gpu: regs 0x10020000 irq 12 display 0x...+0x... jpeg 0x...+0x... mpeg2 0x...+0x...
-//   gpu: id 0x47503244 version 0x4 size 64x48 params 0x... dec 0x... layout 0x...
+//   gpu: id 0x47503244 version 0x5 size 64x48 params 0x... dec 0x... layout 0x... 0x... 0x... 0x...
 //   gpu: fb 0x... 0x... ring 0x... jpeg 0x... mpeg2 0x...
 //   gpu: jpeg WxH, N bytes; mpeg2 WxH, N bytes, P pictures
 //   stage 1 clear, jpeg, rect: clocks C

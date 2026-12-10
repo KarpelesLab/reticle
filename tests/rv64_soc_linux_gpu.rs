@@ -830,7 +830,7 @@ fn linux_shows_and_draws_through_the_gpu() {
             "no line containing `{want}`"
         );
     };
-    has("gpu2d 10020000.gpu: gpu2d version 4, 64x48 RGB565, decoders 0x3, ring at 0x");
+    has("gpu2d 10020000.gpu: gpu2d version 5, 64x48 RGB565, decoders 0x3, ring at 0x");
     has("Initialized gpu2d 1.0.0 for 10020000.gpu on minor 0");
     // The ring and both buffers inside the display region the driver
     // found in the tree (sw/rv64_soc.dts's gpu-display), and apart.

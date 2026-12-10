@@ -11,8 +11,11 @@
 // its timing is its own register-to-register paths in each clock.
 //
 // The build is the one meant to sit beside the RV64 core on the
-// XC7A100T: JPEG and MPEG-2 (README.md, "Resources and timing"), the
-// defaults otherwise.
+// XC7A100T: JPEG and MPEG-2 (README.md, "Resources and timing"), each
+// at the layout examples/rv64_soc gives it (JPEG 24 x 40, MPEG-2 23 x
+// 18: two layouts, so the row loader's choice between them is built),
+// the defaults otherwise. Before 0.3.2 it was the one default layout,
+// 40 x 23.
 //
 // What the harness adds: 150 flip-flops of input shift register in `clk`
 // and 1 in `pix_clk`, 170 of output register in `clk` (the 32 of
@@ -21,7 +24,11 @@
 module gpu2d_harness #(
     parameter EN_JPEG  = 1,
     parameter EN_MPEG2 = 1,
-    parameter EN_H264  = 0
+    parameter EN_H264  = 0,
+    parameter JPEG_TW  = 24,
+    parameter JPEG_TH  = 40,
+    parameter MPEG2_TW = 23,
+    parameter MPEG2_TH = 18
 ) (
     input  wire clk,
     input  wire pix_clk,
@@ -48,7 +55,9 @@ module gpu2d_harness #(
     wire [7:0]  r, g, b;
 
     gpu2d #(
-        .EN_JPEG (EN_JPEG), .EN_MPEG2 (EN_MPEG2), .EN_H264 (EN_H264)
+        .EN_JPEG (EN_JPEG), .EN_MPEG2 (EN_MPEG2), .EN_H264 (EN_H264),
+        .JPEG_TW (JPEG_TW), .JPEG_TH (JPEG_TH),
+        .MPEG2_TW (MPEG2_TW), .MPEG2_TH (MPEG2_TH)
     ) u_gpu (
         .clk       (clk),
         .rst_n     (rst_n),

@@ -31,13 +31,15 @@
 //   display  7.3 MiB at 0x818B_0000: two 720 x 1280 RGB565 framebuffers
 //            (1 843 200 bytes each), two photo surfaces of 768 x 1280
 //            (1 966 080 bytes each) and the 4 KiB command ring;
-//   jpeg     2.8 MiB at 0x815E_0000: JPEG's 2 slots at the board build's
-//            24 x 40 layout, 1 440 KiB a slot;
-//   mpeg2    5.6 MiB at 0x8104_0000: MPEG-2's 4 slots at that layout.
+//   jpeg     2.8 MiB at 0x815E_0000: JPEG's 2 slots at its layout in the
+//            board build, 24 x 40 tiles, 1 440 KiB a slot;
+//   mpeg2    2.53 MiB at 0x8135_8000: MPEG-2's 4 slots at its own
+//            layout, 23 x 18 tiles (Main Level's 720 x 576), 648 KiB a
+//            slot.
 //
-// That leaves Linux the 16.25 MiB below 0x8104_0000. The default build
+// That leaves Linux the 19.34 MiB below 0x8135_8000. The default build
 // has no H.264 in the GPU; a build with it needs a region of its own (6
-// slots, 8.4 MiB at this layout), which this tree does not have.
+// slots at its 23 x 18 layout, 3.8 MiB), which this tree does not have.
 //
 // examples/rv64_soc/sw/gpu_demo.c and album.c find the GPU and the
 // regions through the tree, by name, and place the framebuffers, the
@@ -101,14 +103,14 @@
 		#size-cells = <2>;
 		ranges;
 
-		h264_frames: h264-frames@80f40000 {
-			reg = <0x0 0x80f40000 0x0 0x100000>;
+		h264_frames: h264-frames@81258000 {
+			reg = <0x0 0x81258000 0x0 0x100000>;
 			no-map;
 			status = "disabled";
 		};
 
-		gpu_mpeg2: gpu-mpeg2@81040000 {
-			reg = <0x0 0x81040000 0x0 0x5a0000>;
+		gpu_mpeg2: gpu-mpeg2@81358000 {
+			reg = <0x0 0x81358000 0x0 0x288000>;
 			no-map;
 		};
 

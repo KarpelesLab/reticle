@@ -59,6 +59,15 @@ module gpu2d #(
     // 23 holds 1280 x 720) and their slots.
     parameter DEC_TW      = 40,
     parameter DEC_TH      = 23,
+    // Each decoder's own layout (README.md, "Each decoder's layout"):
+    // DEC_TW x DEC_TH unless set, so that a build setting only those has
+    // one layout for all three, as before.
+    parameter JPEG_TW     = DEC_TW,
+    parameter JPEG_TH     = DEC_TH,
+    parameter MPEG2_TW    = DEC_TW,
+    parameter MPEG2_TH    = DEC_TH,
+    parameter H264_TW     = DEC_TW,
+    parameter H264_TH     = DEC_TH,
     parameter JPEG_NSLOT  = 3,
     parameter MPEG2_NSLOT = 5,
     parameter H264_NSLOT  = 6,
@@ -129,22 +138,57 @@ module gpu2d #(
                      R_FBJ     = 6'h18, R_FBM     = 6'h19, R_FBH     = 6'h1A,
                      R_DSTATUS = 6'h1B, R_PSIZE   = 6'h1C, R_PINFO   = 6'h1D,
                      R_PPOC    = 6'h1E, R_DERR    = 6'h1F, R_HELD0   = 6'h20,
-                     R_HELD1   = 6'h21, R_LBG     = 6'h22;
+                     R_HELD1   = 6'h21, R_LBG     = 6'h22, R_LAYJ    = 6'h23,
+                     R_LAYM    = 6'h24, R_LAYH    = 6'h25;
     // The layers' eight registers each: layer n's k-th at word 6'h28 +
     // 8n + k (bytes 0xA0 and 0xC0 on).
     localparam [2:0] L_CTRL = 3'd0, L_BASE = 3'd1, L_STRIDE = 3'd2, L_SIZE = 3'd3,
                      L_X    = 3'd4, L_Y    = 3'd5, L_DX     = 3'd6, L_DY   = 3'd7;
     localparam       LON = (LAYERS != 0);
 
-    // The decoders' layout, as frame_addr derives it.
-    localparam integer TWQ         = (DEC_TW + 3) / 4;
-    localparam integer CTW         = (DEC_TW + 1) / 2;
-    localparam integer CTH         = (DEC_TH + 1) / 2;
-    localparam integer CTWQ        = (CTW + 3) / 4;
-    localparam integer FRAME_ROWS  = DEC_TH * TWQ + 2 * CTH * CTWQ;
-    localparam [12:0] FROWS_V = FRAME_ROWS;
-    localparam [6:0]  TW_V    = DEC_TW;
-    localparam [6:0]  TH_V    = DEC_TH;
+    // The decoders' layouts, and each one's FRAME_ROWS as frame_addr
+    // derives it. DEC_LAYOUT says the largest: the most tiles across and
+    // the most down of any decoder built (DEC_TW x DEC_TH if none is), a
+    // layout that holds every built decoder's pictures and whose slot is
+    // at least each one's, so that a program written before the
+    // decoders had layouts of their own sizes every region large enough.
+    localparam integer B_J  = (EN_JPEG != 0);
+    localparam integer B_M  = (EN_MPEG2 != 0);
+    localparam integer B_H  = (EN_H264 != 0);
+    localparam integer MW_J = B_J ? JPEG_TW : 0;
+    localparam integer MW_M = B_M ? MPEG2_TW : 0;
+    localparam integer MW_H = B_H ? H264_TW : 0;
+    localparam integer MH_J = B_J ? JPEG_TH : 0;
+    localparam integer MH_M = B_M ? MPEG2_TH : 0;
+    localparam integer MH_H = B_H ? H264_TH : 0;
+    localparam integer MW_JM = (MW_J > MW_M) ? MW_J : MW_M;
+    localparam integer MH_JM = (MH_J > MH_M) ? MH_J : MH_M;
+    localparam integer MX_TW = !(B_J || B_M || B_H) ? DEC_TW : (MW_JM > MW_H) ? MW_JM : MW_H;
+    localparam integer MX_TH = !(B_J || B_M || B_H) ? DEC_TH : (MH_JM > MH_H) ? MH_JM : MH_H;
+    localparam integer FR_L = MX_TH * ((MX_TW + 3) / 4)
+                            + 2 * ((MX_TH + 1) / 2) * (((MX_TW + 1) / 2 + 3) / 4);
+    localparam integer FR_J = JPEG_TH * ((JPEG_TW + 3) / 4)
+                            + 2 * ((JPEG_TH + 1) / 2) * (((JPEG_TW + 1) / 2 + 3) / 4);
+    localparam integer FR_M = MPEG2_TH * ((MPEG2_TW + 3) / 4)
+                            + 2 * ((MPEG2_TH + 1) / 2) * (((MPEG2_TW + 1) / 2 + 3) / 4);
+    localparam integer FR_H = H264_TH * ((H264_TW + 3) / 4)
+                            + 2 * ((H264_TH + 1) / 2) * (((H264_TW + 1) / 2 + 3) / 4);
+    localparam [12:0] FROWS_V = FR_L;
+    localparam [6:0]  TW_V    = MX_TW;
+    localparam [6:0]  TH_V    = MX_TH;
+    localparam [12:0] FRJ_V   = FR_J;
+    localparam [12:0] FRM_V   = FR_M;
+    localparam [12:0] FRH_V   = FR_H;
+    localparam [6:0]  TWJ_V   = JPEG_TW;
+    localparam [6:0]  THJ_V   = JPEG_TH;
+    localparam [6:0]  TWM_V   = MPEG2_TW;
+    localparam [6:0]  THM_V   = MPEG2_TH;
+    localparam [6:0]  TWH_V   = H264_TW;
+    localparam [6:0]  THH_V   = H264_TH;
+    // Each decoder's own word, zero for one not built (as its NSLOT is).
+    localparam [31:0] LAYJ_V  = B_J ? {3'd0, FRJ_V, 1'b0, THJ_V, 1'b0, TWJ_V} : 32'd0;
+    localparam [31:0] LAYM_V  = B_M ? {3'd0, FRM_V, 1'b0, THM_V, 1'b0, TWM_V} : 32'd0;
+    localparam [31:0] LAYH_V  = B_H ? {3'd0, FRH_V, 1'b0, THH_V, 1'b0, TWH_V} : 32'd0;
     localparam [2:0]  DEN     = {EN_H264 != 0, EN_MPEG2 != 0, EN_JPEG != 0};
     localparam [4:0]  NSJ_V   = (EN_JPEG != 0) ? JPEG_NSLOT : 0;
     localparam [4:0]  NSM_V   = (EN_MPEG2 != 0) ? MPEG2_NSLOT : 0;
@@ -290,7 +334,7 @@ module gpu2d #(
             if (w[9:6] == 4'd0) begin
                 case (w[5:0])
                 R_ID:      rd32 = 32'h4750_3244;
-                R_VERSION: rd32 = 32'h0000_0004;
+                R_VERSION: rd32 = 32'h0000_0005;
                 R_CTRL:    rd32 = {30'd0, rst_busy, run};
                 R_STATUS:  rd32 = {21'd0, e_err, 2'd0, sc_lay, sc_en, p_commit,
                                    e_waiting, e_halted, e_busy};
@@ -327,6 +371,9 @@ module gpu2d #(
                 R_HELD0:   rd32 = {ds_held[(1)*16 +: 16], ds_held[(0)*16 +: 16]};
                 R_HELD1:   rd32 = {16'd0, ds_held[(2)*16 +: 16]};
                 R_LBG:     rd32 = {16'd0, p_bg};
+                R_LAYJ:    rd32 = LAYJ_V;
+                R_LAYM:    rd32 = LAYM_V;
+                R_LAYH:    rd32 = LAYH_V;
                 default:   rd32 = (w[5:3] == 3'd5 || w[5:3] == 3'd6) ? lrd(w[4], w[2:0]) : 32'd0;
                 endcase
             end
@@ -561,9 +608,11 @@ module gpu2d #(
         for (gd = 0; gd < 3; gd = gd + 1) begin : g_dec
             localparam integer ON = (gd == 0) ? EN_JPEG : (gd == 1) ? EN_MPEG2 : EN_H264;
             localparam integer NS = (gd == 0) ? JPEG_NSLOT : (gd == 1) ? MPEG2_NSLOT : H264_NSLOT;
+            localparam integer LTW = (gd == 0) ? JPEG_TW : (gd == 1) ? MPEG2_TW : H264_TW;
+            localparam integer LTH = (gd == 0) ? JPEG_TH : (gd == 1) ? MPEG2_TH : H264_TH;
             if (ON != 0) begin : on
                 gpu2d_dec #(
-                    .KIND (gd), .AW (AW), .TW (DEC_TW), .TH (DEC_TH), .NSLOT (NS),
+                    .KIND (gd), .AW (AW), .TW (LTW), .TH (LTH), .NSLOT (NS),
                     .MAX_W_MBS (H264_MAX_W_MBS), .REORDER (H264_REORDER),
                     .EOS_WAIT (H264_EOS_WAIT), .EN_CABAC (H264_EN_CABAC),
                     .EN_B (H264_EN_B), .EN_8X8 (H264_EN_8X8), .EN_WP (H264_EN_WP),
@@ -662,7 +711,10 @@ module gpu2d #(
     );
 
     gpu2d_engine #(
-        .AW (AW), .LB_PIX (LB_PIX), .DEC_TW (DEC_TW), .DEC_TH (DEC_TH),
+        .AW (AW), .LB_PIX (LB_PIX),
+        .JPEG_TW (JPEG_TW), .JPEG_TH (JPEG_TH), .MPEG2_TW (MPEG2_TW),
+        .MPEG2_TH (MPEG2_TH), .H264_TW (H264_TW), .H264_TH (H264_TH),
+        .DEC_ON (B_J + 2 * B_M + 4 * B_H),
         .YUV (DEN != 3'd0)
     ) u_engine (
         .clk (clk), .rst_n (rst_n),

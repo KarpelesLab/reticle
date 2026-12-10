@@ -156,9 +156,13 @@ struct Config {
     border: u16,
     /// The decoders built: bit 0 JPEG, 1 MPEG-2, 2 H.264.
     dec: u32,
-    /// Their frame layout, `frame_addr`'s luma tiles across and down.
+    /// Their frame layout, `frame_addr`'s luma tiles across and down
+    /// (`DEC_TW`, `DEC_TH`).
     tw: u32,
     th: u32,
+    /// Each decoder's own (`JPEG_TW` ... `H264_TH`), or `None` to leave
+    /// those parameters out of the build, so that they follow `tw`, `th`.
+    dec_lay: Option<[(u32, u32); 3]>,
     /// JPEG's decoder replaced by `STUB_JPEG`, which decodes nothing and
     /// offers the picture the test planted: the full-size measurements.
     stub: Option<StubPic>,
@@ -198,6 +202,7 @@ const SMALL: Config = Config {
     dec: 0,
     tw: 2,
     th: 2,
+    dec_lay: None,
     stub: None,
     ram: RAM_SIZE,
     layers: 1,
@@ -320,8 +325,26 @@ fn design(cfg: Config, fault: Option<Fault>) -> Design {
         ("DEC_TH", cfg.th),
         ("LAYERS", cfg.layers),
     ];
+    let lay_names = [
+        ("JPEG_TW", "JPEG_TH"),
+        ("MPEG2_TW", "MPEG2_TH"),
+        ("H264_TW", "H264_TH"),
+    ];
+    let lays: Vec<(&str, u32)> = cfg
+        .dec_lay
+        .iter()
+        .flat_map(|l| {
+            l.iter()
+                .zip(lay_names)
+                .flat_map(|(&(tw, th), (nw, nh))| [(nw, tw), (nh, th)])
+        })
+        .collect();
     let mut options = ElabOptions::new(Dialect::Verilog2005).with_top("gpu2d");
-    let values: Vec<(&str, String)> = params.iter().map(|(n, v)| (*n, v.to_string())).collect();
+    let values: Vec<(&str, String)> = params
+        .iter()
+        .chain(&lays)
+        .map(|(n, v)| (*n, v.to_string()))
+        .collect();
     for (name, value) in &values {
         options = options.with_param(*name, value.as_str());
     }
@@ -1447,6 +1470,9 @@ mod reg {
     pub(super) const DEC_HELD0: u32 = 0x80;
     pub(super) const DEC_HELD1: u32 = 0x84;
     pub(super) const LAYER_BG: u32 = 0x88;
+    pub(super) const DEC_LAYOUT_JPEG: u32 = 0x8C;
+    pub(super) const DEC_LAYOUT_MPEG2: u32 = 0x90;
+    pub(super) const DEC_LAYOUT_H264: u32 = 0x94;
 
     /// Layer n's k-th register: CTRL, BASE, STRIDE, SIZE, X, Y, DX, DY.
     pub(super) const fn layer(n: u32, k: u32) -> u32 {
@@ -2434,7 +2460,7 @@ fn registers(design: &Design, cfg: Config) -> Result<(), String> {
         }
     };
     want("ID", b.rd(reg::ID)?, 0x4750_3244)?;
-    want("VERSION", b.rd(reg::VERSION)?, 4)?;
+    want("VERSION", b.rd(reg::VERSION)?, 5)?;
     want(
         "SIZE",
         b.rd(reg::SIZE)?,
@@ -2517,6 +2543,9 @@ fn registers(design: &Design, cfg: Config) -> Result<(), String> {
         reg::ERR_AT,
         reg::SIZE,
         reg::DEC_LAYOUT,
+        reg::DEC_LAYOUT_JPEG,
+        reg::DEC_LAYOUT_MPEG2,
+        reg::DEC_LAYOUT_H264,
     ] {
         let before = b.rd(off)?;
         b.wr(off, 0xFFFF_FFFF)?;
@@ -2532,8 +2561,10 @@ fn registers(design: &Design, cfg: Config) -> Result<(), String> {
         reg::DEC_ERR,
         reg::DEC_HELD0,
         reg::DEC_HELD1,
-        0x8C,
-        0x90,
+        reg::DEC_LAYOUT_JPEG,
+        reg::DEC_LAYOUT_MPEG2,
+        reg::DEC_LAYOUT_H264,
+        0x98,
         0x9C,
         0xE0,
         0xFC,
@@ -2561,7 +2592,7 @@ fn registers(design: &Design, cfg: Config) -> Result<(), String> {
         want(
             "ID and VERSION",
             b.access(0, false, 0, 0xFF)?,
-            4 << 32 | 0x4750_3244,
+            5 << 32 | 0x4750_3244,
         )?;
     }
     // VSYNC pends every frame; EN gates irq; a write of ones clears.
@@ -3302,6 +3333,7 @@ fn panel(lines: u32) -> Config {
         dec: 0,
         tw: 2,
         th: 2,
+        dec_lay: None,
         stub: None,
         ram: RAM_SIZE,
         layers: 1,
@@ -3412,7 +3444,7 @@ fn margin_run(
     let mut stream = Vec::new();
     if video {
         b.vid = Some(VidProbe {
-            layout: Layout::of(&cfg),
+            layouts: Layout::each(&cfg),
             pics: Default::default(),
             taken: Vec::new(),
             nets: None,
@@ -4004,6 +4036,7 @@ const VIDEO: Config = Config {
     dec: 0b011,
     tw: 2,
     th: 2,
+    dec_lay: None,
     stub: None,
     ram: RAM_SIZE,
     layers: 1,
@@ -4018,11 +4051,19 @@ struct Layout {
 }
 
 impl Layout {
+    /// `DEC_TW` x `DEC_TH`.
     fn of(cfg: &Config) -> Layout {
         Layout {
             tw: cfg.tw,
             th: cfg.th,
         }
+    }
+
+    /// Each decoder's: its own if the build sets it, else `of`'s.
+    fn each(cfg: &Config) -> [Layout; 3] {
+        cfg.dec_lay.map_or([Layout::of(cfg); 3], |l| {
+            l.map(|(tw, th)| Layout { tw, th })
+        })
     }
 
     /// (rows of luma, rows of a chroma plane, tiles across over four for
@@ -4226,7 +4267,8 @@ fn ycc(y: u8, cb: u8, cr: u8, mat: u32, k: &[i64; 5]) -> u16 {
 
 /// What the decoders' probe keeps.
 struct VidProbe {
-    layout: Layout,
+    /// Each decoder's frame layout.
+    layouts: [Layout; 3],
     /// Pictures taken, by decoder, not yet handed to the reference.
     pics: [VecDeque<Pic>; 3],
     /// Every picture taken, in order.
@@ -4239,7 +4281,10 @@ struct VidProbe {
 impl VidProbe {
     fn region(&self, dec: usize) -> (u64, u64) {
         let lo = RAM_BASE + self.fb[dec];
-        (lo, lo + u64::from(NSLOTS[dec]) * self.layout.slot_bytes())
+        (
+            lo,
+            lo + u64::from(NSLOTS[dec]) * self.layouts[dec].slot_bytes(),
+        )
     }
 }
 
@@ -4286,7 +4331,7 @@ impl Bench<'_> {
             assert_eq!(g(8), dec, "the picture's decoder");
             let pic = Pic::snapshot(
                 &self.mem.ram,
-                v.layout,
+                v.layouts[us(u64::from(dec))],
                 RAM_BASE + v.fb[us(u64::from(dec))],
                 dec,
                 g(1),
@@ -4311,9 +4356,8 @@ fn video_bench(
     seed: u64,
 ) -> Result<(Bench<'_>, Driver, Surface), String> {
     let mut b = Bench::new(design, cfg, pace, seed);
-    let layout = Layout::of(&cfg);
     b.vid = Some(VidProbe {
-        layout,
+        layouts: Layout::each(&cfg),
         pics: Default::default(),
         taken: Vec::new(),
         nets: None,
@@ -4562,14 +4606,16 @@ fn jpeg_images_decode_through_the_gpu() {
 
 /// MPEG-2 streams and a Motion JPEG stream decoded at once, their
 /// pictures waited for in turn and blitted: two decoders on the arbiter
-/// together. Returns the pictures taken.
+/// together; then the layout registers read back against `cfg`. Returns
+/// the pictures taken.
 fn mpeg2_and_jpeg(
     design: &Design,
+    cfg: Config,
     pace: Pace,
     seed: u64,
     stream: &str,
 ) -> Result<Vec<Pic>, String> {
-    let (mut b, mut drv, _) = video_bench(design, VIDEO, pace, seed)?;
+    let (mut b, mut drv, _) = video_bench(design, cfg, pace, seed)?;
     let m2v = testdata(&format!("mpeg2/{stream}.m2v"));
     let mj = testdata("jpeg/ffmjpeg_48x32_4f.mjpeg");
     let (w, h) = size_in_name(stream);
@@ -4661,7 +4707,129 @@ fn mpeg2_and_jpeg(
             return Err(format!("Motion JPEG picture {k}: {d} from ffmpeg's decode"));
         }
     }
+    layout_registers(&mut b, &cfg)?;
     Ok(taken)
+}
+
+/// The layout registers (README.md, "Registers"): each built decoder's
+/// own word, `[6:0]` TW, `[14:8]` TH, `[28:16]` FRAME_ROWS, zero for one
+/// not built; DEC_LAYOUT the largest layout, the most tiles across and
+/// the most down of any built decoder, and that layout's FRAME_ROWS.
+fn layout_registers(b: &mut Bench<'_>, cfg: &Config) -> Result<(), String> {
+    let word = |l: Layout| u64::from(l.tw) | u64::from(l.th) << 8 | u64::from(l.frame_rows()) << 16;
+    let each = Layout::each(cfg);
+    let built: Vec<Layout> = (0..3)
+        .filter(|d| cfg.dec >> d & 1 != 0)
+        .map(|d| each[d])
+        .collect();
+    let largest = Layout {
+        tw: built.iter().map(|l| l.tw).max().unwrap_or(cfg.tw),
+        th: built.iter().map(|l| l.th).max().unwrap_or(cfg.th),
+    };
+    let mut want = vec![("DEC_LAYOUT", reg::DEC_LAYOUT, word(largest))];
+    for (d, (name, off)) in [
+        ("DEC_LAYOUT_JPEG", reg::DEC_LAYOUT_JPEG),
+        ("DEC_LAYOUT_MPEG2", reg::DEC_LAYOUT_MPEG2),
+        ("DEC_LAYOUT_H264", reg::DEC_LAYOUT_H264),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let w = if cfg.dec >> d & 1 != 0 {
+            word(each[d])
+        } else {
+            0
+        };
+        want.push((name, off, w));
+    }
+    for (name, off, w) in want {
+        let got = b.rd(off)?;
+        if got != w {
+            return Err(format!("{name} reads {got:#x}, not {w:#x}"));
+        }
+    }
+    Ok(())
+}
+
+/// `VIDEO` with a frame layout for each decoder, every one different from
+/// the others and from `DEC_TW` x `DEC_TH` (2 x 2, 4 rows a slot): JPEG
+/// 2 x 3 (7 rows), MPEG-2 5 x 2 (6 rows, two tile quads across), H.264
+/// (not built) 1 x 1. DEC_LAYOUT is then 5 x 3, 10 rows: the most across
+/// from MPEG-2's, the most down from JPEG's.
+const TWO_LAYOUTS: Config = Config {
+    dec_lay: Some([(2, 3), (5, 2), (1, 1)]),
+    ..VIDEO
+};
+
+/// JPEG and MPEG-2 each at its own layout at once: `ipb_64x48`, whose
+/// pictures span two tile rows and two columns, beside the four-picture
+/// Motion JPEG, their DEC_WAITs and YUV_BLITs interleaved; every picture
+/// against ffmpeg's decode as read from its slot at its decoder's
+/// layout, every blit byte for byte, each decoder's writes inside its
+/// own region (the slots at its own size); then the four layout
+/// registers.
+///
+/// Would catch: a decoder built at another layout than its own (its
+/// pictures, read at its own, then differ from ffmpeg's); the loader
+/// reading a picture at another decoder's layout or placing its slot at
+/// another's FRAME_ROWS, or keeping the layout of the command before
+/// (the blits differ; `the_video_bench_catches_deliberate_faults` plants
+/// each); a register reporting the wrong layout. Would not catch: H.264's
+/// layout in the loader (not built here: the third leg of the selection
+/// is exercised only in elaboration, `three_layouts_elaborate_and_say_so`), a layout
+/// whose tiles across or down exceed what these 64 x 48 and 48 x 32
+/// pictures reach (rows beyond the second, quads beyond the second are
+/// never addressed), and anything about timing.
+#[test]
+fn two_decoders_each_at_its_own_layout() {
+    let design = design(TWO_LAYOUTS, None);
+    let taken = mpeg2_and_jpeg(
+        &design,
+        TWO_LAYOUTS,
+        Pace::Random { min: 0, stall: 20 },
+        113,
+        "ipb_64x48",
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let slots = |d: u32| {
+        let mut s: Vec<u32> = taken
+            .iter()
+            .filter(|p| p.dec == d)
+            .map(|p| p.slot)
+            .collect();
+        s.sort_unstable();
+        s.dedup();
+        s
+    };
+    // Slots past the first are what tell FRAME_ROWS apart.
+    assert!(
+        slots(MPEG2).len() > 1,
+        "MPEG-2 used slots {:?}",
+        slots(MPEG2)
+    );
+    assert!(slots(JPEG).len() > 1, "JPEG used slots {:?}", slots(JPEG));
+}
+
+/// All three decoders built, each at its own layout, read back without
+/// decoding anything: it elaborates, and each register says its
+/// decoder's layout, DEC_LAYOUT the largest.
+///
+/// Would catch: the third layout not reaching its register, a build of
+/// three layouts that does not elaborate. Would not catch: anything
+/// about H.264 decoding at its layout (`h264_streams_decode_through_the_gpu`
+/// is ignored for its time, and runs one layout).
+#[test]
+fn three_layouts_elaborate_and_say_so() {
+    let cfg = Config {
+        dec: 0b111,
+        dec_lay: Some([(3, 2), (2, 4), (6, 1)]),
+        ..VIDEO
+    };
+    let design = design(cfg, None);
+    let mut b = Bench::new(&design, cfg, Pace::Random { min: 0, stall: 0 }, 5);
+    layout_registers(&mut b, &cfg).unwrap_or_else(|e| panic!("{e}"));
+    let decp = b.rd(reg::DEC_PARAMS).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(decp & 7, 7, "DEC_PARAMS: all three built");
 }
 
 /// `ipb_64x48` (I, P and B pictures, shown out of decoding order) with
@@ -4679,7 +4847,7 @@ fn mpeg2_streams_decode_through_the_gpu() {
     let design = design(VIDEO, None);
     let cases = [("ipb_64x48", 111u64), ("odd_40x24", 112)];
     for r in jobs::map(&cases, |(s, seed)| {
-        mpeg2_and_jpeg(&design, Pace::Random { min: 0, stall: 20 }, *seed, s)
+        mpeg2_and_jpeg(&design, VIDEO, Pace::Random { min: 0, stall: 20 }, *seed, s)
     }) {
         r.unwrap_or_else(|e| panic!("{e}"));
     }
@@ -5202,6 +5370,9 @@ enum VCheck {
     /// `jpeg_images_decode_through_the_gpu` exactly: its images, its
     /// stalling memory and seed.
     JpegStalling,
+    /// MPEG-2 beside Motion JPEG, each decoder at its own layout
+    /// (`TWO_LAYOUTS`, the build this check runs on).
+    TwoLayouts,
 }
 
 fn run_vcheck(design: &Design, check: VCheck) -> Result<(), String> {
@@ -5215,7 +5386,10 @@ fn run_vcheck(design: &Design, check: VCheck) -> Result<(), String> {
         )
         .map(|_| ()),
         VCheck::Mjpeg => jpegs(design, quick, 202, &["ffmjpeg_48x32_4f"]).map(|_| ()),
-        VCheck::Mpeg2 => mpeg2_and_jpeg(design, quick, 203, "ipb_64x48").map(|_| ()),
+        VCheck::Mpeg2 => mpeg2_and_jpeg(design, VIDEO, quick, 203, "ipb_64x48").map(|_| ()),
+        VCheck::TwoLayouts => {
+            mpeg2_and_jpeg(design, TWO_LAYOUTS, quick, 204, "ipb_64x48").map(|_| ())
+        }
         VCheck::JpegStalling => jpegs(
             design,
             Pace::Random { min: 0, stall: 30 },
@@ -5227,6 +5401,46 @@ fn run_vcheck(design: &Design, check: VCheck) -> Result<(), String> {
 }
 
 const VFAULTS: &[(&str, Fault, VCheck)] = &[
+    (
+        "MPEG-2's rows read at JPEG's layout",
+        Fault {
+            from: "| ({13{m_dsel[1]}} & a_m[23:11])",
+            to: "| ({13{m_dsel[1]}} & a_j[23:11])",
+        },
+        VCheck::TwoLayouts,
+    ),
+    (
+        "MPEG-2's slot placed at JPEG's FRAME_ROWS",
+        Fault {
+            from: "| ({17{m_dsel[1]}} & ({13'd0, m_slot} * {4'd0, F_FM}))",
+            to: "| ({17{m_dsel[1]}} & ({13'd0, m_slot} * {4'd0, F_FJ}))",
+        },
+        VCheck::TwoLayouts,
+    ),
+    (
+        "the layout chosen by the decoder of the command before",
+        Fault {
+            from: "m_dsel <= d_one;",
+            to: "m_dsel <= (m_dsel == 3'd0) ? d_one : m_dsel;",
+        },
+        VCheck::TwoLayouts,
+    ),
+    (
+        "every decoder built at DEC_TW x DEC_TH",
+        Fault {
+            from: ".TW (LTW), .TH (LTH)",
+            to: ".TW (DEC_TW), .TH (DEC_TH)",
+        },
+        VCheck::TwoLayouts,
+    ),
+    (
+        "DEC_LAYOUT_MPEG2 reads JPEG's word",
+        Fault {
+            from: "R_LAYM:    rd32 = LAYM_V;",
+            to: "R_LAYM:    rd32 = LAYJ_V;",
+        },
+        VCheck::TwoLayouts,
+    ),
     (
         "4:2:0's kept chroma row taken for any luma row",
         Fault {
@@ -5305,7 +5519,12 @@ const VFAULTS: &[(&str, Fault, VCheck)] = &[
 #[test]
 fn the_video_bench_catches_deliberate_faults() {
     let results = jobs::map(VFAULTS, |(name, fault, check)| {
-        let d = design(VIDEO, Some(*fault));
+        let cfg = if matches!(check, VCheck::TwoLayouts) {
+            TWO_LAYOUTS
+        } else {
+            VIDEO
+        };
+        let d = design(cfg, Some(*fault));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_vcheck(&d, *check)));
         let said = match r {
             Ok(Ok(())) => None,
@@ -5349,6 +5568,7 @@ fn full_cfg() -> Config {
         dec: 1,
         tw: 23,
         th: 40,
+        dec_lay: None,
         stub: Some(StubPic {
             w: 720,
             h: 1280,
@@ -5398,9 +5618,8 @@ fn full_size(
         armed: true,
         ..Margin::default()
     });
-    let layout = Layout::of(&cfg);
     b.vid = Some(VidProbe {
-        layout,
+        layouts: Layout::each(&cfg),
         pics: Default::default(),
         taken: Vec::new(),
         nets: None,
@@ -5583,7 +5802,7 @@ fn overlap_rows(design: &Design, fmt: u32) -> Result<Vec<(u64, u64)>, String> {
     let cfg = overlap_cfg(fmt);
     let mut b = Bench::new(design, cfg, Pace::Random { min: 0, stall: 0 }, 77);
     b.vid = Some(VidProbe {
-        layout: Layout::of(&cfg),
+        layouts: Layout::each(&cfg),
         pics: Default::default(),
         taken: Vec::new(),
         nets: None,

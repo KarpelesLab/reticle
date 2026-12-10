@@ -21,7 +21,7 @@
 # colour arithmetic, the pixel stream, the two clocks, and what was
 # checked.
 name gpu2d
-version 0.3.1
+version 0.3.2
 license MIT
 description "Basic 2D GPU: fill, overlap-safe copy with colour key, nearest and bilinear scale (integer or 16.16 sub-pixel) into RGB565 surfaces, each optionally alpha-blended, and a two-source BLEND for crossfades, from a command ring in memory; optional JPEG, MPEG-2 and H.264 decoders driven from the ring, their pictures converted and scaled into RGB565 (YUV_BLIT); a display with pan, wrap and vsync flip, or two layers with sub-pixel pan, zoom and alpha, as a timed pixel stream; 32/64-bit request/ready slave registers, one 64-bit master port, PLIC interrupt"
 
@@ -65,6 +65,14 @@ param EN_MPEG2 int 0 0..1
 param EN_H264 int 0 0..1
 param DEC_TW int 40 1..64
 param DEC_TH int 23 1..64
+# Each decoder's own layout: no default here, because the RTL's is
+# DEC_TW or DEC_TH, whatever those are set to.
+param JPEG_TW int 1..64
+param JPEG_TH int 1..64
+param MPEG2_TW int 1..64
+param MPEG2_TH int 1..64
+param H264_TW int 1..64
+param H264_TH int 1..64
 param JPEG_NSLOT int 3 2..16
 param MPEG2_NSLOT int 5 4..16
 param H264_NSLOT int 6 3..16

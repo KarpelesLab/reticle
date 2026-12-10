@@ -12,7 +12,7 @@
 //   2. places in the display's region two framebuffers (the scanout's;
 //      this program does not draw in them, but the region is sized for
 //      them beside the photographs), two photo surfaces as large as a
-//      decoder slot holds (DEC_LAYOUT's tiles, 32 samples each), and the
+//      JPEG slot holds (DEC_LAYOUT_JPEG's tiles, 32 samples each), and the
 //      ring; JPEG's slots in its own region;
 //   3. for each photograph, reads its size from its frame header and
 //      chooses the reduced scale (DEC_START's [14:13], gpu2d's README,
@@ -50,7 +50,7 @@
 // What it prints, a line each:
 //
 //   album: regs 0x10020000 irq 12 display 0x...+0x... jpeg 0x...+0x... mpeg2 0x...+0x...
-//   album: id 0x47503244 version 0x4 size WxH params 0x... dec 0x... layout 0x...
+//   album: id 0x47503244 version 0x5 size WxH params 0x... dec 0x... layout 0x... 0x... 0x... 0x...
 //   album: fb 0x... 0x... photos 0x... 0x... stride S ring 0x...
 //   album: photo K WxH, N bytes, at 1/D: WxH
 //   album: photo K decoded in C clocks
@@ -216,7 +216,7 @@ int main(u64 hartid, const u8 *dtb) {
 
     // The display's region: two framebuffers, two photo surfaces as large
     // as a slot holds, the ring.
-    u32 LW = (g.layout & 0x7F) * 32, LH = (g.layout >> 8 & 0x7F) * 32;
+    u32 LW = (g.lay[0] & 0x7F) * 32, LH = (g.lay[0] >> 8 & 0x7F) * 32;
     u64 fb_bytes = align_up((u64)W * 2 * H, 4096);
     u64 ph_bytes = align_up((u64)LW * 2 * LH, 4096);
     u64 base = g.display.addr;

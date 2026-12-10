@@ -64,6 +64,10 @@ typedef int i32;
 #define R_PIC_INFO 0x74
 #define R_PIC_POC 0x78
 #define R_LAYER_BG 0x88
+// Each decoder's frame layout, DEC_LAYOUT's format (interface version 5).
+#define R_DEC_LAYOUT_JPEG 0x8C
+#define R_DEC_LAYOUT_MPEG2 0x90
+#define R_DEC_LAYOUT_H264 0x94
 // Layer n's registers (its README, "Display layers"): 0xA0 + 0x20 n.
 #define R_L_CTRL(n) (0xA0 + 0x20 * (n))
 #define R_L_BASE(n) (0xA4 + 0x20 * (n))
@@ -527,7 +531,8 @@ SHARED u64 fence_and_wait(u64 from) {
 struct gpu {
     u32 W, H;            // the display
     u32 params, decp, layout;
-    u64 slot;            // a decoder slot's bytes
+    u32 lay[3];          // each decoder's layout word (0 if not built)
+    u64 slot[3];         // each decoder's slot, in bytes
     struct found display; // the display's region
     struct found frames[3]; // each decoder's region (ok = 0 if none)
 };
@@ -537,8 +542,9 @@ __attribute__((unused)) static const char *const dec_names[3] = {"jpeg", "mpeg2"
 // Finds the GPU through the device tree, prints where it and its regions
 // are (`<who>: regs ... irq ... display A+S jpeg A+S ...`) and what its
 // registers say (`<who>: id ... version ... size WxH params ... dec ...
-// layout ...`), and checks that every decoder built has a region its
-// slots fit in. Leaves `regs` and `irq_source` set.
+// layout L J M H`: DEC_LAYOUT, then each decoder's), and checks that
+// every decoder built has a region its slots, at its own layout, fit
+// in. Leaves `regs` and `irq_source` set.
 SHARED struct gpu gpu_find(const u8 *dtb) {
     struct gpu g;
     memset(&g, 0, sizeof g);
@@ -573,6 +579,9 @@ SHARED struct gpu gpu_find(const u8 *dtb) {
     g.params = rd(R_PARAMS);
     g.decp = rd(R_DEC_PARAMS);
     g.layout = rd(R_DEC_LAYOUT);
+    g.lay[0] = rd(R_DEC_LAYOUT_JPEG);
+    g.lay[1] = rd(R_DEC_LAYOUT_MPEG2);
+    g.lay[2] = rd(R_DEC_LAYOUT_H264);
     g.W = size & 0xFFFF;
     g.H = size >> 16;
     puts_(who);
@@ -590,15 +599,22 @@ SHARED struct gpu gpu_find(const u8 *dtb) {
     put_hex(g.decp);
     puts_(" layout ");
     put_hex(g.layout);
+    for (int d = 0; d < 3; d++) {
+        puts_(" ");
+        put_hex(g.lay[d]);
+    }
     puts_("\n");
     if (id != GPU_ID) fail("the device is not a gpu2d");
 
-    // Each built decoder's slots, at the start of its own region.
-    g.slot = (u64)(g.layout >> 16 & 0x1FFF) * 4096;
+    // Each built decoder's slots, at the start of its own region, as
+    // large as its own layout's FRAME_ROWS say. A GPU before interface
+    // version 5 has one layout, DEC_LAYOUT, for all of them.
     for (int d = 0; d < 3; d++) {
+        if ((version & 0xFFFF) < 5) g.lay[d] = (g.decp >> d & 1) ? g.layout : 0;
+        g.slot[d] = (u64)(g.lay[d] >> 16 & 0x1FFF) * 4096;
         if (!(g.decp >> d & 1)) continue;
         if (!g.frames[d].ok) fail("a decoder is built and the tree has no region for it");
-        u64 need = (u64)(g.decp >> (8 + 8 * d) & 0x1F) * g.slot;
+        u64 need = (u64)(g.decp >> (8 + 8 * d) & 0x1F) * g.slot[d];
         if (need > g.frames[d].size) fail("a decoder's slots do not fit its region");
     }
     return g;
