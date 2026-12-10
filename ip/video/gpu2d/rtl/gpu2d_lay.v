@@ -27,7 +27,7 @@
 // What it does not do
 //   Withdraw a request: `start` is given only when none is out, or in
 //   the clock its answer comes (which is then dropped). Wait: a line
-//   takes H_ACTIVE + 12 clocks to compose whatever memory does, so `clk`
+//   takes H_ACTIVE + 9 clocks to compose whatever memory does, so `clk`
 //   must make that within a line period.
 module gpu2d_lay #(
     parameter AW       = 32,
@@ -245,21 +245,38 @@ module gpu2d_lay #(
     wire         c_go = live && (setup == 3'd0) && (cl < V_ACT) && (fl > cl)
                         && ({1'b0, cl} < lim);
 
-    // The weights, a frame's constants: A = a + (a >> 7) and 256 - A.
+    // The weights, a frame's constants: A = a + (a >> 7).
     wire [8:0]   a0  = {1'b0, alpha[7:0]}  + {8'd0, alpha[7]};
     wire [8:0]   a1  = {1'b0, alpha[15:8]} + {8'd0, alpha[15]};
-    reg  [8:0]   k_a0, k_b0, k_a1, k_b1;
+    reg  [8:0]   k_a0, k_a1;
 
+    // A * top + (256 - A) * under + 128, as under * 256 + A (top - under)
+    // + 128: one product a channel, the same integer (it fits its width,
+    // so the sum is taken modulo it).
     // Stage 5: layer 0 over the background.
-    wire [13:0]  m0r = pix[15:11] * k_a0 + bg[15:11] * k_b0 + 14'd128;
-    wire [14:0]  m0g = pix[10:5]  * k_a0 + bg[10:5]  * k_b0 + 15'd128;
-    wire [13:0]  m0b = pix[4:0]   * k_a0 + bg[4:0]   * k_b0 + 14'd128;
+    wire signed [9:0]  sa0 = {1'b0, k_a0};
+    wire signed [9:0]  sa1 = {1'b0, k_a1};
+    wire signed [5:0]  e0r = {1'b0, pix[15:11]} - {1'b0, bg[15:11]};
+    wire signed [6:0]  e0g = {1'b0, pix[10:5]}  - {1'b0, bg[10:5]};
+    wire signed [5:0]  e0b = {1'b0, pix[4:0]}   - {1'b0, bg[4:0]};
+    wire signed [15:0] f0r = e0r * sa0;
+    wire signed [16:0] f0g = e0g * sa0;
+    wire signed [15:0] f0b = e0b * sa0;
+    wire [13:0]  m0r = {1'b0, bg[15:11], 8'd0} + f0r[13:0] + 14'd128;
+    wire [14:0]  m0g = {1'b0, bg[10:5],  8'd0} + f0g[14:0] + 15'd128;
+    wire [13:0]  m0b = {1'b0, bg[4:0],   8'd0} + f0b[13:0] + 14'd128;
     reg  [15:0]  t_bot, t_top;
     reg          t_cov;
     // Stage 6: layer 1 over that.
-    wire [13:0]  m1r = t_top[15:11] * k_a1 + t_bot[15:11] * k_b1 + 14'd128;
-    wire [14:0]  m1g = t_top[10:5]  * k_a1 + t_bot[10:5]  * k_b1 + 15'd128;
-    wire [13:0]  m1b = t_top[4:0]   * k_a1 + t_bot[4:0]   * k_b1 + 14'd128;
+    wire signed [5:0]  e1r = {1'b0, t_top[15:11]} - {1'b0, t_bot[15:11]};
+    wire signed [6:0]  e1g = {1'b0, t_top[10:5]}  - {1'b0, t_bot[10:5]};
+    wire signed [5:0]  e1b = {1'b0, t_top[4:0]}   - {1'b0, t_bot[4:0]};
+    wire signed [15:0] f1r = e1r * sa1;
+    wire signed [16:0] f1g = e1g * sa1;
+    wire signed [15:0] f1b = e1b * sa1;
+    wire [13:0]  m1r = {1'b0, t_bot[15:11], 8'd0} + f1r[13:0] + 14'd128;
+    wire [14:0]  m1g = {1'b0, t_bot[10:5],  8'd0} + f1g[14:0] + 15'd128;
+    wire [13:0]  m1b = {1'b0, t_bot[4:0],   8'd0} + f1b[13:0] + 14'd128;
     wire [15:0]  t_out = t_cov ? {m1r[12:8], m1g[13:8], m1b[12:8]} : t_bot;
     wire [63:0]  pk_n  = (pk & ~(64'hFFFF << {lane, 4'b0})) | ({48'd0, t_out} << {lane, 4'b0});
 
@@ -283,14 +300,10 @@ module gpu2d_lay #(
             t_top   <= 16'd0;
             t_cov   <= 1'b0;
             k_a0    <= 9'd0;
-            k_b0    <= 9'd256;
             k_a1    <= 9'd0;
-            k_b1    <= 9'd256;
         end else begin
             k_a0  <= a0;
-            k_b0  <= 9'd256 - a0;
             k_a1  <= a1;
-            k_b1  <= 9'd256 - a1;
             c_set <= 1'b0;
             c_adv <= 2'd0;
             ob_we <= 1'b0;

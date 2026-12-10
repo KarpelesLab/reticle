@@ -290,8 +290,22 @@ module gpu2d_layer #(
     wire [15:0] n10 = b_xs ? paT : pbT;
     wire [15:0] n01 = l_same ? n00 : paB;
     wire [15:0] n11 = l_same ? n10 : (b_xs ? paB : pbB);
-    wire [8:0]  wx1 = {1'b0, b_fx};
-    wire [8:0]  wx0 = 9'd256 - {1'b0, b_fx};
+    // c0 (256 - fx) + c1 fx, as c0 * 256 + (c1 - c0) fx: one product
+    // a channel, the same integer (it fits its width, so the sum is
+    // taken modulo it).
+    wire signed [8:0]  wx1 = {1'b0, b_fx};
+    wire signed [5:0]  d0r = {1'b0, n10[15:11]} - {1'b0, n00[15:11]};
+    wire signed [6:0]  d0g = {1'b0, n10[10:5]}  - {1'b0, n00[10:5]};
+    wire signed [5:0]  d0b = {1'b0, n10[4:0]}   - {1'b0, n00[4:0]};
+    wire signed [5:0]  d1r = {1'b0, n11[15:11]} - {1'b0, n01[15:11]};
+    wire signed [6:0]  d1g = {1'b0, n11[10:5]}  - {1'b0, n01[10:5]};
+    wire signed [5:0]  d1b = {1'b0, n11[4:0]}   - {1'b0, n01[4:0]};
+    wire signed [14:0] q0r = d0r * wx1;
+    wire signed [15:0] q0g = d0g * wx1;
+    wire signed [14:0] q0b = d0b * wx1;
+    wire signed [14:0] q1r = d1r * wx1;
+    wire signed [15:0] q1g = d1g * wx1;
+    wire signed [14:0] q1b = d1b * wx1;
     reg  [12:0] h0r, h1r, h0b, h1b;
     reg  [13:0] h0g, h1g;
     reg         c_cv;
@@ -359,12 +373,12 @@ module gpu2d_layer #(
             b_fx  <= a_fx;
             b_cov <= a_cov;
             // C
-            h0r  <= n00[15:11] * wx0 + n10[15:11] * wx1;
-            h0g  <= n00[10:5]  * wx0 + n10[10:5]  * wx1;
-            h0b  <= n00[4:0]   * wx0 + n10[4:0]   * wx1;
-            h1r  <= n01[15:11] * wx0 + n11[15:11] * wx1;
-            h1g  <= n01[10:5]  * wx0 + n11[10:5]  * wx1;
-            h1b  <= n01[4:0]   * wx0 + n11[4:0]   * wx1;
+            h0r  <= {n00[15:11], 8'd0} + q0r[12:0];
+            h0g  <= {n00[10:5],  8'd0} + q0g[13:0];
+            h0b  <= {n00[4:0],   8'd0} + q0b[12:0];
+            h1r  <= {n01[15:11], 8'd0} + q1r[12:0];
+            h1g  <= {n01[10:5],  8'd0} + q1g[13:0];
+            h1b  <= {n01[4:0],   8'd0} + q1b[12:0];
             c_cv <= b_cov;
             // D
             c_pix <= {vr[20:16], vg[21:16], vb[20:16]};

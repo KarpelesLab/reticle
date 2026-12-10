@@ -1515,6 +1515,9 @@ struct Margin {
     /// Clocks each line's fetch took, from the scanout's first request
     /// for it to its last word.
     fetch: Vec<u64>,
+    /// The same for every line but a frame's first (which may read two
+    /// rows a layer where the others read one): the steady state.
+    fetch_rest: Vec<u64>,
     started: Option<u64>,
     busy: bool,
     /// A frame's restart has been seen: every line from here is timed.
@@ -1887,6 +1890,9 @@ impl<'d> Bench<'d> {
                 && let Some(t) = m.started.take()
             {
                 m.fetch.push(self.cyc - t);
+                if m.lf > 0 {
+                    m.fetch_rest.push(self.cyc - t);
+                }
             }
             m.lf = lf;
         }
@@ -1905,6 +1911,9 @@ impl<'d> Bench<'d> {
             m.done_at[us(m.fl)] = Some(self.cyc);
             if !layers && let Some(t) = m.started.take() {
                 m.fetch.push(self.cyc - t);
+                if m.fl > 0 {
+                    m.fetch_rest.push(self.cyc - t);
+                }
             }
         }
         m.fl = fl;
@@ -1953,7 +1962,13 @@ impl<'d> Bench<'d> {
         let vs = self.g(self.p.vs) != 0;
         let sof = self.g(self.p.sof) != 0;
         let sol = self.g(self.p.sol) != 0;
-        let pixel = u16::try_from(self.g(self.p.pixel)).expect("sixteen bits");
+        // A line buffer word never written reads x: a pixel of a line
+        // that was late before anything was ever written there.
+        let pixel = self
+            .sim
+            .get(self.p.pixel)
+            .to_u64()
+            .map(|v| u16::try_from(v).expect("sixteen bits"));
         let cfg = self.cfg;
         let v = &mut self.video;
         if v.error.is_some() {
@@ -2005,11 +2020,12 @@ impl<'d> Bench<'d> {
         if de {
             let (_, frame) = v.current.as_ref().expect("a frame");
             let want = frame[us(vp * ha + hp)];
-            if pixel != want && v.tolerate {
+            if pixel != Some(want) && v.tolerate {
                 v.wrong += 1;
-            } else if pixel != want {
+            } else if pixel != Some(want) {
+                let got = pixel.map_or("x".to_owned(), |p| format!("{p:#06x}"));
                 v.error = Some(format!(
-                    "frame {}: pixel ({hp}, {vp}) is {pixel:#06x}, not {want:#06x}",
+                    "frame {}: pixel ({hp}, {vp}) is {got}, not {want:#06x}",
                     v.frames.len()
                 ));
                 return;
@@ -3308,6 +3324,7 @@ struct MarginReport {
     min_ahead: i64,
     fetch_max: u64,
     fetch_avg: u64,
+    fetch_rest_avg: u64,
     line_period: u64,
     scan_xfers: u64,
     engine_xfers: u64,
@@ -3569,6 +3586,7 @@ fn margin_run(
         min_ahead: m.ahead.iter().copied().min().unwrap_or(0),
         fetch_max: m.fetch.iter().copied().max().unwrap_or(0),
         fetch_avg: m.fetch.iter().sum::<u64>() / n,
+        fetch_rest_avg: m.fetch_rest.iter().sum::<u64>() / m.fetch_rest.len().max(1) as u64,
         line_period: line,
         scan_xfers,
         engine_xfers,
@@ -3586,7 +3604,7 @@ fn print_margin(r: &MarginReport) {
          ({} pixels wrong); \
          slack {} clocks at least, {} on average, least lines ahead {}; \
          a line's fetch {} clocks at most, \
-         {} on average, of a {}-clock line; transfers: scanout {}, engine {}, decoders {} \
+         {} on average ({} but for a frame's first line), of a {}-clock line; transfers: scanout {}, engine {}, decoders {} \
          ({} pictures), in {} clocks",
         r.disp,
         if r.mt == TICKS { "100" } else { "166.7" },
@@ -3601,6 +3619,7 @@ fn print_margin(r: &MarginReport) {
         r.min_ahead,
         r.fetch_max,
         r.fetch_avg,
+        r.fetch_rest_avg,
         r.line_period,
         r.scan_xfers,
         r.engine_xfers,
@@ -6804,10 +6823,10 @@ const LFAULTS: &[(&str, Fault, LCheck)] = &[
         LCheck::Layers,
     ),
     (
-        "the layers' configuration taken at any line, not at vsync",
+        "the layers' registers taken at every line, not latched at vsync",
         Fault {
             from: "                    lim  <= e_next + LIM0;\n",
-            to: "                    lim  <= e_next + LIM0;\n                    if (p_commit) begin taken <= 1'b1; \
+            to: "                    lim  <= e_next + LIM0;\n                    if (a_lay) begin \
                  a_len <= p_len; a_lbil <= p_lbil; a_lalpha <= p_lalpha; a_lx <= p_lx; \
                  a_ly <= p_ly; a_ldx <= p_ldx; a_ldy <= p_ldy; a_bg <= p_bg; end\n",
         },
@@ -6816,8 +6835,8 @@ const LFAULTS: &[(&str, Fault, LCheck)] = &[
     (
         "the layers' bilinear weight off by one",
         Fault {
-            from: "wire [8:0]  wx0 = 9'd256 - {1'b0, b_fx};",
-            to: "wire [8:0]  wx0 = 9'd255 - {1'b0, b_fx};",
+            from: "wire signed [8:0]  wx1 = {1'b0, b_fx};",
+            to: "wire signed [8:0]  wx1 = {1'b0, b_fx} + 9'sd1;",
         },
         LCheck::Layers,
     ),
