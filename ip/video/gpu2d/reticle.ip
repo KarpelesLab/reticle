@@ -1,6 +1,7 @@
 # gpu2d -- a basic 2D GPU for a 32- or 64-bit system: fill, overlapping
 # copy with a colour key, and nearest or bilinear scaling into RGB565
-# surfaces in system memory, from a command ring the GPU fetches itself;
+# surfaces in system memory, each optionally blended with an alpha, and a
+# two-source BLEND for crossfades, from a command ring the GPU fetches itself;
 # and a display that reads an RGB565 framebuffer a few lines ahead of its
 # own raster, with pan, vertical wrap and a flip at vertical blanking,
 # out as a pixel stream with timing (DE, HSYNC, VSYNC, start of frame and
@@ -19,9 +20,9 @@
 # colour arithmetic, the pixel stream, the two clocks, and what was
 # checked.
 name gpu2d
-version 0.2.0
+version 0.3.0
 license MIT
-description "Basic 2D GPU: fill, overlap-safe copy with colour key, nearest and bilinear scale into RGB565 surfaces from a command ring in memory; optional JPEG, MPEG-2 and H.264 decoders driven from the ring, their pictures converted and scaled into RGB565 (YUV_BLIT); a display with pan, wrap and vsync flip as a timed pixel stream; 32/64-bit request/ready slave registers, one 64-bit master port, PLIC interrupt"
+description "Basic 2D GPU: fill, overlap-safe copy with colour key, nearest and bilinear scale into RGB565 surfaces, each optionally alpha-blended, and a two-source BLEND for crossfades, from a command ring in memory; optional JPEG, MPEG-2 and H.264 decoders driven from the ring, their pictures converted and scaled into RGB565 (YUV_BLIT); a display with pan, wrap and vsync flip as a timed pixel stream; 32/64-bit request/ready slave registers, one 64-bit master port, PLIC interrupt"
 
 top gpu2d
 target xc7

@@ -44,6 +44,7 @@ the FPGA flow reports. *What is checked* at the end says which is which.
 | `rtl/gpu2d_arb.v` | the memory arbiter, for any number of clients |
 | `rtl/gpu2d_ycc.v` | YUV_BLIT's colour conversion, a pixel a clock |
 | `rtl/gpu2d_dec.v` | one decoder with its bitstream DMA and the bridge of its ports onto the arbiter |
+| `fpga/gpu2d_harness.v`, `fpga/harness_fgg484.xdc` | a seven-pin harness for placing and routing it through `reticle fpga` (*Routed timing*); not sources of the package |
 
 It depends on `ram_wrapper` (`ram_sdp`, for the line and row buffers),
 `cdc_sync` (its one synchroniser), `sdram_burst` (`frame_addr`, which
@@ -148,7 +149,7 @@ zero. Nothing has a read side effect.
 | offset | name | access | bits |
 |---|---|---|---|
 | `0x00` | `ID` | R | `0x4750_3244` ("GP2D") |
-| `0x04` | `VERSION` | R | `[15:0]` interface version, `0x0002` (0.2: the decoders) |
+| `0x04` | `VERSION` | R | `[15:0]` interface version, `0x0003` (0.3: blending; 0.2 was the decoders) |
 | `0x08` | `CTRL` | R/W | `[0]` RUN: the engine may fetch commands. Write `[1]` = 1: RESET the engine and the decoders (below); reads 1 until it is over |
 | `0x0C` | `STATUS` | R | `[0]` BUSY: a command is in hand or the ring is not empty; `[1]` HALTED on an error; `[2]` WAITING in FLIP or WAIT_VSYNC; `[3]` COMMIT pending (as `SCAN_CTRL[1]`); `[4]` the frame being shown is on; `[10:8]` the error code |
 | `0x10` | `PEND` | R / W1C lanes | `[0]` CMD: a FENCE was reached; `[1]` VSYNC: a frame event; `[2]` FLIP: a commit was taken; `[3]` ERROR: the engine halted; `[4]` UNDERRUN: a line was not fetched in time; `[5]` PIC: a DEC_WAIT ended, with a picture or the stream's end; `[6]` DECERR: a decoder refused a picture or stream. Sticky; cleared by writing ones. An event in the clock of the write stays pending |
@@ -236,11 +237,18 @@ y, **signed**, and `[47:32]` width and `[63:48]` height, unsigned.
 | `0x06` | FLIP | 1 | w0 `[8]` WAIT, `[63:33]` the new display base (bit 32 is ignored) |
 | `0x07` | WAIT_VSYNC | 1 | |
 | `0x08` | FENCE | 1 | w0 `[63:32]` a value |
+| `0x09` | BLEND | 3 | w0 `[47:40]` alpha; w1 the destination rectangle; w2 `[15:0]` source x, `[31:16]` source y, `[47:32]` second source x, `[63:48]` second source y (all signed) (*Blending*) |
+| `0x0A` | SET_SRC2 | 2 | as SET_SRC, for BLEND's second source |
 | `0x10` | DEC_START | 2 | w0 `[9:8]` decoder, `[12]` LAST, `[63:32]` the bitstream; w1 `[31:0]` its length (*The decoders*) |
 | `0x11` | DEC_WAIT | 1 | w0 `[9:8]` decoder |
 | `0x12` | YUV_BLIT | 3 | w0 `[9:8]` decoder, `[10]` BILINEAR, `[11]` SLOT given, `[15:12]` slot, `[17:16]` matrix; w1 the destination rectangle; w2 the source rectangle, in the picture |
 | `0x13` | DEC_RELEASE | 1 | w0 `[9:8]` decoder, `[11]` SLOT given, `[15:12]` slot |
 | others | — | 1 | the engine halts with error 1. `0x14` to `0x1F` stay reserved for the decoders |
+
+COPY, SCALE and YUV_BLIT also take **w0 `[32]` ALPHA and `[47:40]` the
+alpha**: with ALPHA set each pixel they write is blended onto the
+destination's (*Blending*). A program that leaves w0 `[63:32]` zero, as
+every program before 0.3 did, draws as before.
 
 A **surface** is {base, stride, width, height}: pixel (x, y) is the
 two bytes at `base + y * stride + 2 * x`, little-endian. Base and
@@ -323,7 +331,7 @@ RESET.
 | code | |
 |---|---|
 | 1 | an opcode not in the table |
-| 2 | SCALE: the source is wider than `LB_PIX - 3` or higher than 16 383; YUV_BLIT: wider than `LB_PIX - 7` |
+| 2 | SCALE: the source is wider than `LB_PIX - 3` or higher than 16 383; YUV_BLIT: wider than `LB_PIX - 7`; either with ALPHA: a destination rectangle wider than `LB_PIX - 4` |
 | 3 | SCALE: the source rectangle is not inside the source surface; YUV_BLIT: not inside the picture |
 | 4 | a decoder command naming a decoder not built |
 | 5 | DEC_WAIT: the decoder refused the stream (`DEC_ERR`) |
@@ -382,6 +390,73 @@ Choices, with their reasons:
   video frames and windows wants.
 * **The step is rounded down**: the last destination pixel's centre
   then maps inside the source, so no sample is past its edge.
+
+## Blending
+
+**Added in 0.3, in simulation only.** A program crossfades from one
+picture to another with BLEND, a frame a command, and puts a picture
+over another with an alpha on COPY, SCALE or YUV_BLIT.
+
+**The arithmetic**, as defined here and held to exactly by the test's
+reference renderer. The command's 8-bit alpha `a` becomes the source's
+weight
+
+```text
+A = a + (a >> 7)            0 to 256: 0 -> 0, 127 -> 127, 128 -> 129, 255 -> 256
+```
+
+and each channel of RGB565, **at its own width** (red and blue 5 bits,
+green 6), is
+
+```text
+c = (A * src + (256 - A) * under + 128) >> 8
+```
+
+where `under` is the destination's own pixel (COPY, SCALE, YUV_BLIT with
+ALPHA) or the second source's (BLEND). So alpha 0 leaves `under` exactly
+(`(256 under + 128) >> 8`), alpha 255 gives the source exactly, the
+weights always sum to 256, the result never exceeds the channel's
+maximum, and the rounding is to the nearest, ties up, once. *Why the
+weight is stretched*: with `A = a` alpha 255 would leave a 255/256 of the
+source and never reach it; with a 9-bit field 256 would need a bit the
+command has room for but a program would have to know to set. The
+stretch puts the one missing step at 128, where a step of 1/256 is least
+visible.
+
+**What `src` is**: COPY's source pixel; SCALE's sample, nearest or after
+the bilinear filter (*The arithmetic*: the blend is applied to the
+filtered RGB565 pixel, so it rounds a second time); YUV_BLIT's converted
+and scaled pixel. **The key** still wins: with KEY (COPY, SCALE nearest)
+a destination pixel whose source pixel is the key colour is left as it
+was, blended or not.
+
+**BLEND** mixes the source surface (SET_SRC) at (source x, source y) with
+the second source (SET_SRC2) at (second x, second y) into the
+destination rectangle, 1:1: `dst = (A * src + (256 - A) * src2 + 128) >>
+8` a channel. It is clipped as COPY is, against all three surfaces
+(`ox = max(0, -dx, -sx, -bx)`, and the width the least that fits all
+three). A crossfade frame is then one pass — two reads and a write a
+doubleword — rather than COPY then a blended COPY.
+
+**Overlap.** A blended COPY is still as if every source pixel *and every
+destination pixel* were read before anything is written, for any two
+rectangles of one surface, by COPY's own rule (the destination row a
+segment blends with is read just before the segment is written, and no
+other segment writes those pixels). BLEND follows COPY's rule for its
+first source; its second source may be the destination exactly — the
+same surface and rectangle, which is how a program fades into a buffer
+in place — or apart from it; any other overlap of the second source and
+the destination is undefined. SCALE and YUV_BLIT keep their rule
+(overlap undefined).
+
+**How it runs.** A third row buffer, the *operand row*, holds the pixels
+blended under: before a blended run the destination's pixels it will
+write (or BLEND's second source's) are read into it, a doubleword a
+request, and the run reads it a pixel a clock beside the other two; a
+stage after the vertical pass mixes. So a blended SCALE or YUV_BLIT
+reads its destination row whole, which is why its destination may be at
+most `LB_PIX - 4` pixels wide (error 2), and a blended row costs the
+reads of its destination on top of the drawing: *Throughput*.
 
 ## The display
 
@@ -508,7 +583,11 @@ simulation for nothing more. Measured on 10 December 2026:
 Six frames each, from the first frame-start after the display came on
 (`scanout_margin_measured_longer`, ignored: 13 s here, two at a time);
 the 10 % rows are also run for two frames on every run of the tests, and
-must have none late.
+must have none late. *These are the engine before 0.3. With FILL now a
+doubleword a write and the YUV loader overlapped, the two-frame runs of
+the tests give least / mean slack 2 743 / 3 289 at four lines and
+193 / 860 at two (197 / 857 before): the engine takes a little more of
+the memory, and none is late. The six-frame rows were not re-run.*
 
 So: **the default, four lines, holds with another master taking up to
 a quarter of the memory, with more than 1.8 line periods to spare**;
@@ -525,13 +604,15 @@ the memory well under 40 % while the display runs at 100 MHz.
 
 The engine's figures are what it got while the display ran: 17 648
 doublewords in 2.16 ms is **65 MB/s of drawing** beside the display's
-86 MB/s and the CPU's tenth.
+113 MB/s and the CPU's tenth.
 
 *Slack* is the clocks between a line's last word and the event it was
 due at; *ahead* the lines wholly fetched beyond the one due, at that
 moment. The display alone takes 181 doublewords a line — **at 4 clocks
-each, 724 of the 1282, 56 % of the memory's time at 100 MHz: 86 MB/s**
-of the part's 200. What is left goes to the engine and the CPU.
+each, 724 of the 1282, 56 % of the memory's time at 100 MHz: 113 MB/s**
+of the part's 200. *This read "86 MB/s" until 10 December 2026, twice; it
+was a slip of the arithmetic — 181 doublewords of 8 bytes every 12.82 µs
+is 113 MB/s, which is also 56 % of 200 — and is corrected here.* What is left goes to the engine and the CPU.
 
 What these figures are not: the SDRAM model is this file's reading of
 the part and of a bridge that does not exist yet; the real controller
@@ -569,7 +650,105 @@ through its bridge, each read paying the SDRAM model's latency — sets
 it: 4 551 doublewords in 2.16 ms, 17 MB/s. *A reading of the figures;
 the decoder's pace against this memory was not measured apart.* What
 the decoders took is small also because the pictures are 64 x 48; *How
-YUV_BLIT runs* has the arithmetic for full size.
+YUV_BLIT runs* and *Throughput, measured* have full size.
+
+### Throughput, measured
+
+`full_size_frames_measured` (ignored; about half an hour, two at a time)
+runs each command over a **whole 720 x 1280 frame** with the display
+running the panel's whole raster (800 x 1300 at 62.4 MHz beside a 100
+MHz `clk`, four lines buffered, showing another framebuffer), the memory
+the SDRAM model above with the other master at a tenth, and every byte
+compared with the reference afterwards. It counts clocks from the tail's
+write to the FENCE after the command. The pictures YUV_BLIT reads come
+from a stand-in for `jpeg_dec` that offers a 720 x 1280 4:2:0 picture
+planted in a 720 x 1280 frame layout (23 x 40 tiles): the GPU's bridge,
+slot table and loader are the real ones, and no full-size picture has
+to be decoded in simulation.
+
+Two memory clocks, the GPU's at 100 MHz in both:
+
+* **100 MHz**, the model as above;
+* **166.7 MHz** (the W9825G6KH's -6 grade, *quoted*): the same figures
+  counted in the memory's clocks — a doubleword 2.4 of the GPU's clocks,
+  a fresh read 7.2 more — behind a bridge between the two clocks that
+  costs **4 GPU clocks** (two each way, *assumed*) on every access that
+  does not continue a run. A run continues if the next request comes
+  within four clocks of the memory or of the GPU, whichever is longer,
+  and its next doubleword is ready four memory clocks after the last
+  was (the bridge one ahead of the port). *As first written the window
+  was four memory clocks only, and FILL measured slower at 166.7 MHz
+  than at 100 (4 798 551 clocks against 3 524 044): its writes, every
+  four GPU clocks, all missed a window of 2.4. A bridge on the GPU's side
+  of the crossing would not drop a burst over that, so the model was
+  changed and every 166.7 MHz figure here is on the changed model.*
+
+Clocks for one frame; a frame period at 30 a second is **3 333 333**
+clocks of 100 MHz. *Before* is the engine before this round (its source
+put back for the run), *overlapped* the loader overlapped and blending
+added (`226e0d36`), *now* this commit: 4:2:0's chroma row kept, FILL a
+doubleword a write, and the three constants of *Routed timing*
+registered (which moves no clock). Measured on 10 December 2026:
+
+| memory | command | before | overlapped | now | a second, now | display while it ran: late of lines due, least slack (clocks) |
+|---|---|---|---|---|---|---|
+| 100 MHz | FILL, 720 x 1280 | 3 524 044 | 3 524 040 | **3 456 185** | **28.9** | 0 of 2636, least slack 2 744 |
+| 100 MHz | COPY, 720 x 1280, another surface | 7 297 655 | 7 297 655 | **7 302 572** | **13.7** | 0 of 5616, least slack 2 732 |
+| 100 MHz | YUV_BLIT 4:2:0, 720 x 1280 at 1:1 | 18 292 578 | 10 609 101 | **8 873 377** | **11.3** | 0 of 6821, least slack 2 712 |
+| 100 MHz | YUV_BLIT 4:2:0, 360 x 640 to 720 x 1280, bilinear | 7 338 826 | 5 346 154 | **4 952 869** | **20.2** | 0 of 3804, least slack 2 737 |
+| 100 MHz | YUV_BLIT 1:1 with alpha 100 | — | 14 321 105 | **12 527 071** | **8.0** | 0 of 9610, least slack 2 719 |
+| 100 MHz | BLEND, 720 x 1280 (a crossfade frame) | — | 10 961 741 | **11 023 118** | **9.1** | 0 of 8478, least slack 2 755 |
+| 166.7 MHz | FILL, 720 x 1280 | 2 100 710 | 2 100 706 | **1 358 606** | **73.6** | 0 of 1040, least slack 3 050 |
+| 166.7 MHz | COPY, 720 x 1280, another surface | 3 516 560 | 3 516 560 | **3 521 770** | **28.4** | 0 of 2707, least slack 3 015 |
+| 166.7 MHz | YUV_BLIT 4:2:0, 720 x 1280 at 1:1 | 10 778 511 | 5 659 741 | **4 844 844** | **20.6** | 0 of 3719, least slack 3 045 |
+| 166.7 MHz | YUV_BLIT 4:2:0, 360 x 640 to 720 x 1280, bilinear | 4 306 568 | 3 025 210 | **2 820 717** | **35.5** | 0 of 2160, least slack 3 054 |
+| 166.7 MHz | YUV_BLIT 1:1 with alpha 100 | — | 7 073 206 | **6 253 707** | **16.0** | 0 of 4798, least slack 3 035 |
+| 166.7 MHz | BLEND, 720 x 1280 (a crossfade frame) | — | 4 939 873 | **4 945 102** | **20.2** | 0 of 3797, least slack 3 064 |
+
+**What fits.** Every run had **no display line late** — the display's
+least slack while the engine ran flat out was 2 712 clocks or more at
+100 MHz and 3 015 or more at 166.7 MHz, more than two line periods,
+because the arbiter puts the display first; the engine takes what is
+left. Against a 30-a-second period of 3 333 333 clocks:
+
+* **720 x 1280 video at 1:1 does not fit at either memory clock**: 8.87 M
+  clocks a frame at 100 MHz (11.3 a second) and **4.84 M at 166.7 MHz
+  (20.6 a second)**. It was 18.29 M and 10.78 M before this round: the
+  loader's overlap and the kept chroma row halved it.
+* **Video at 360 x 640 scaled to the panel, bilinear, fits at 166.7 MHz**:
+  2.82 M clocks, 35.5 a second, with the display at 60. At 100 MHz it is
+  4.95 M, 20.2 a second.
+* **A full-screen crossfade (BLEND)** is 11.02 M clocks at 100 MHz (9.1
+  frames a second) and **4.95 M at 166.7 MHz (20.2 a second)**: three
+  doublewords of traffic a doubleword of picture. A blended YUV_BLIT at
+  1:1 is 12.53 M and 6.25 M.
+* FILL is 3.46 M and **1.36 M**; COPY 7.30 M and 3.52 M, unchanged by this
+  round (its reads already ran at the arbiter's rate; its run is a pixel
+  a clock).
+
+**Why not 1:1 at 30.** *Arithmetic, from the figures above, not
+measured apart.* At 100 MHz the memory cannot carry it at all: the
+display alone is 56 % of its time, and a 4:2:0 frame's blit is 230 400
+doublewords written and 172 800 read (luma once, chroma once with the
+row kept) — at 30 a second 12.1 M doublewords a second, 48 % of the
+memory's 25 M. Together that is over 100 % before the decoder writes a
+sample. At 166.7 MHz the memory has room (the display 33 %, the blit
+29 %) but the engine does not use it: a row's load and the run that
+writes the row before it take turns (*Not done*), and every clock the
+display spends on the port the engine waits, its loads and writes
+included. *Engine doublewords*, from the run's own counts: 403 204 for
+the 1:1 blit (230 400 written, 172 804 read), 691 204 for BLEND.
+
+**What these figures leave out.** The decoder's own traffic: the
+stand-in decodes nothing, while MPEG-2 or H.264 at 720 x 1280 and 30 a
+second writes 5.2 M doublewords a second of picture and reads one or two
+references besides — another 12 % to 36 % of the memory at 166.7 MHz,
+by the same arithmetic. So even the scaled case leaves little for the
+decoder at 166.7 MHz, and *a decoder and the display beside a full-size
+blit* is the measurement this table does not make. The model is this
+file's reading of the part and of a bridge that does not exist; the CDC
+cost and the window are assumptions.
+
 
 ## The decoders
 
@@ -778,28 +957,69 @@ pixels, as SCALE does.
 
 ### How YUV_BLIT runs
 
-A different row loader, and the rest of the datapath SCALE's. For a
-source row it reads, per eight luma samples, one doubleword of luma
-(a tile line is four doublewords, so a doubleword never crosses a tile)
-and, when the format needs a new one, one doubleword of Cb and one of
-Cr (every luma doubleword at 4:4:4, every other at 4:2:x, none for
-grey); each address is `frame_addr`'s, instantiated in the engine. It
-feeds the eight pixels a clock each into `gpu2d_ycc` (three clocked
-steps), gathers four converted pixels into each row buffer bank's word
-and writes them. The row buffers' first pixel may now be anywhere in a
-doubleword (0 to 7), which is why the source may be `LB_PIX - 7` wide.
-The row buffers' tags hold the source row as for SCALE; they are
-invalidated at every SCALE and YUV_BLIT.
+A different row loader, and the rest of the datapath SCALE's. It works
+in **chunks**: a chunk is the row's luma doublewords within one tile line
+(a tile line is four doublewords, 32 samples, consecutive addresses; the
+first and last chunk of a row may be shorter) and the chroma doublewords
+those pixels need — as many again at 4:4:4, the one or two covering half
+the columns at 4:2:x (always inside one chroma tile line), none for grey.
+Each address is `frame_addr`'s, instantiated in the engine. The loader
+has two halves that overlap:
 
-The loader does not overlap its reads with its conversion: eight pixels
-cost their one to three reads (each two clocks or more on the arbiter)
-and eight clocks, so a source row of 4:2:0 costs about two clocks a
-pixel at best (two set-up clocks and a two-clock read for each doubleword, eight clocks to convert) before the scaler's own clock a pixel. *Arithmetic, not
-measured.* At 720 x 1280 and 30 pictures a second that is some 55 M
-clocks a second of row loading, 55 % of 100 MHz, plus the writes — the
-same conclusion the cost paragraph in the earlier plan reached: a blit
-of full-size video at full rate wants the loader overlapped, or the
-picture scanned out directly (*Not done*).
+* the **fetch** reads a chunk as three runs of consecutive doublewords —
+  Cb's, Cr's, then luma's — into one of two chunk buffers (distributed
+  RAM), a request on the clock after each answer, and starts the next
+  chunk as soon as the other buffer is free;
+* the **conversion** feeds the full buffer's pixels into `gpu2d_ycc`
+  (three clocked steps) a clock each, each with the chroma sample that
+  covers it, gathers four converted pixels into each row buffer bank's
+  word and writes them, and frees the buffer at its last pixel.
+
+At 4:2:0 two luma rows share a chroma row, so the loader **keeps the
+chroma doublewords** a row read (a block RAM of `LB_PIX / 4`
+doublewords, Cb's and Cr's), tagged with their chroma row; the next row
+load of the same command whose chroma row is that one takes them from
+there, a doubleword a clock, instead of memory, and its chunks are one
+run of reads, luma's. The tag is cleared at every SCALE and YUV_BLIT.
+
+So with memory that keeps up, a row loads at a clock a pixel: the
+fetch of a chunk takes at most a clock to start and two clocks a
+doubleword on the arbiter, 25 clocks for the twelve doublewords of a
+4:4:4 chunk and 17 for the eight of a 4:2:0 one, against the 32 its
+conversion takes. **The bound** that `yuv_rows_overlap_fetch_with_conversion`
+holds a row load of `n` luma doublewords to, with the memory answering at
+the arbiter's quickest, is
+
+```text
+8 n + 2 (1 + 2 x 12) + 8  =  8 n + 58 clocks
+```
+
+— a clock a pixel, two chunk fetches before the conversion runs steadily
+(a short first chunk converts in less time than the next chunk takes to
+fetch), and the conversion's pipeline. Measured on 10 December 2026, in
+that test: a 600-pixel row (75 doublewords) loads in **623 clocks** at
+4:2:0 and 631 at 4:4:4 (bound 658); a 580-pixel row from x = 13, 74
+doublewords with partial chunks at both ends, in 613 and 618 (bound
+650). The loader as it was before, measured the same way by putting its
+source back for one run, took **1 134** clocks for the 600-pixel 4:2:0
+row: 15.1 a doubleword. The test plants the loader serial (the fetch
+waiting for both buffers to be empty, which is the old loader's order
+kept in the new one) and requires the bound to fail: 927 clocks.
+
+The row buffers' first pixel may be anywhere in a doubleword (0 to 7),
+which is why the source may be `LB_PIX - 7` wide. The row buffers' tags
+hold the source row as for SCALE; they are invalidated at every SCALE
+and YUV_BLIT. A row load and the run that reads it do not overlap with
+each other (*Throughput* says what that costs).
+
+*As first written* the loader did not overlap its reads with its
+conversion: eight pixels cost their one to three reads and eight clocks,
+and this section estimated "about two clocks a pixel at best ... some
+55 M clocks a second of row loading, 55 % of 100 MHz" for 720 x 1280 at
+30 pictures a second. *That was arithmetic; measured* against the SDRAM
+model at full size it was worse (*Throughput*): each read paid the
+memory's full latency, because the loader asked for luma, Cb and Cr in
+turn and never continued a run.
 
 ### What the CPU sees
 
@@ -858,10 +1078,10 @@ half a minute:
 | block RAM | 2 `RAMB36E1` (four display lines of 256 doublewords) + 4 `RAMB18E1` (the even and odd banks of the two row buffers) | 135 RAMB36: 3 % |
 | `DSP48E1` | 8: six for the bilinear vertical pass, two for the 16 x 30 multiplier of addresses and positions; the twelve small horizontal products stay in logic | 240: 3.3 % |
 
-**Mapped only: not placed, not routed, no timing figure.** The top has
-405 signal pins and the FGG484 285 user I/O, so placing it needs a
-harness of a few pins, as `frame_scanout`'s and `h264_accel`'s have; it
-was not written this round. A mapped depth of ten levels says nothing
+**Mapped only: not placed, not routed, no timing figure** — as first
+written. The top has 405 signal pins and the FGG484 285 user I/O, so
+placing it needs a harness of a few pins; *Routed timing*, below, has
+one and what it measured. A mapped depth of ten levels says nothing
 certain about 100 MHz either way. The likely late paths, by reading:
 the generator's sample (a 32-bit subtraction, a comparison, an addition
 and a multiplexer into a row buffer's address in one clock) and
@@ -910,7 +1130,101 @@ So on the 100T the system can have JPEG and MPEG-2, or H.264 (Constrained
 Baseline) alone, but not all three; all three want the XC7A200T or a
 smaller H.264. Block RAM and DSP blocks are not the limit (41 of 135
 RAMB36 and 39 of 240 DSP for all three). **Mapped only**: none of these
-was placed or routed; the GPU's 405 pins need a harness first.
+was placed or routed; *Routed timing* places and routes the JPEG +
+MPEG-2 build.
+
+### What this round's changes cost
+
+The JPEG + MPEG-2 build, mapped as above (`--top gpu2d --param EN_JPEG=1
+--param EN_MPEG2=1`, the GPU's sources at each commit, the rest of the
+tree as it is), 10 December 2026:
+
+| sources | LUT6 | flip-flops | block RAM (36 + 18) | `DSP48E1` | distributed RAM |
+|---|---|---|---|---|---|
+| before this round (`31322238`) | 20 033 | 8 803 | 2 + 5 | 30 | 100 `RAM32M`, 60 `RAM64M` |
+| the loader overlapped (`93324bd1`) | 20 045 | 8 606 | 2 + 5 | 30 | 133 `RAM32M`: the two chunk buffers |
+| blending (`226e0d36`) | 21 304 | 8 763 | **3** + 5 | 30 | 133 `RAM32M` |
+| 4:2:0's chroma row kept, FILL a doubleword a write, the three late constants registered, the chunk buffers one write port each (`ede6710f`) | **21 712** | 8 906 | **4** + 5 | 30 | 133 `RAM32M` |
+
+So **blending adds 1 259 LUT6 and no DSP block**: the six small
+products of the mix (9 x 5 and 9 x 6 bits) stay in logic, as the flow
+keeps products that small; BLEND's second surface, its clipping against
+a third rectangle, the operand row's addressing and the stage-4 adders
+are the rest, and the operand row is the third RAMB36 (`LB_PIX / 4`
+doublewords). The overlapped loader costs 12 LUT6 and 197 fewer
+flip-flops: the three doubleword registers it had became two chunk
+buffers in distributed RAM. The kept chroma row is the fourth RAMB36.
+*The first version of keeping the chroma row gave each chroma chunk
+buffer a second write port; the flow then built them from 1 024
+flip-flops, at 23 031 LUT6 (`2da5ebfd`). Mapping each commit is what
+showed it; the buffers now share one port.*
+
+### Routed timing
+
+**Placed and routed**, the JPEG + MPEG-2 build — the one meant to sit
+beside the RV64 core on this part — behind the seven-pin harness
+`fpga/gpu2d_harness.v` (each clock's inputs shifted in from a pin of its
+own, its registered outputs XORed onto another, as `frame_scanout`'s
+timing harness does; the pins in `fpga/harness_fgg484.xdc` are
+placeholders, no board), with 10 ns asked of `clk` and 16.026 ns
+(62.4 MHz) of `pix_clk`:
+
+```sh
+reticle fpga ip/video/gpu2d/fpga/gpu2d_harness.v \
+    ip/memory/ram_wrapper/rtl/ram_sdp.v ip/util/cdc_sync/rtl/cdc_sync.v \
+    ip/memory/sdram_burst/rtl/frame_addr.v ip/video/dct8_common/rtl/*.v \
+    ip/video/jpeg_dec/rtl/jpeg_dec.v ip/video/mpeg2_dec/rtl/mpeg2_vlc.v \
+    ip/video/mpeg2_dec/rtl/mpeg2_mc.v ip/video/mpeg2_dec/rtl/mpeg2_dec.v \
+    ip/video/gpu2d/rtl/gpu2d_arb.v ip/video/gpu2d/rtl/gpu2d_scan.v \
+    ip/video/gpu2d/rtl/gpu2d_ycc.v ip/video/gpu2d/rtl/gpu2d_engine.v \
+    ip/video/gpu2d/rtl/gpu2d_dec.v ip/video/gpu2d/rtl/gpu2d.v \
+    --top gpu2d_harness --device xc7a100t-fgg484 --speed-grade 2 --timing-driven \
+    --constraints ip/video/gpu2d/fpga/harness_fgg484.xdc \
+    --bitstream gpu2d.bit --timing-endpoints endpoints.txt --report
+```
+
+10 December 2026, a release build of the flow, twenty minutes and at
+most 3.7 GB of memory each:
+
+| | first build (`226e0d36`) | after the fixes below (`ede6710f`) |
+|---|---|---|
+| routed estimate, `clk` | 14.04 ns of 10 | **14.76 ns of 10** |
+| routed estimate, `pix_clk` | 3.99 ns of 16.026 | **3.71 ns of 16.026** |
+| latest path | inside `mpeg2_dec`: its bit window's count, through the skip computation, back into the count | inside `mpeg2_dec`: the bit window's count, through the motion vector's `dmag`, `delta`, `vsum` and wrap, into a predictor |
+| the GPU's own latest, `clk` | **11.70 ns**, the engine: the blend's `256 - A` subtracted, multiplied and added into the packer | **11.29 ns**, `gpu2d_dec`'s read-burst end (`r_end`), from `mpeg2_dec`'s motion-compensation command outputs through the bridge's adder; the engine's latest **10.82 ns** |
+| endpoints later than 10 ns | 1 210, 789 of them in `mpeg2_dec`'s `u_mc` | 790, 495 in `u_mc`, 51 in the engine |
+| LUT6 (harness included) | 21 432 in the netlist | **21 856** in the netlist |
+| flip-flops | 9 143 | **9 286** (8 379 `FDCE`, 893 `FDRE`, 14 `FDPE`), 368 of them the harness |
+| block RAM | 3 `RAMB36E1` + 5 `RAMB18E1` | **4 + 5** |
+| `DSP48E1` | 30 | **30** |
+| distributed RAM | 133 `RAM32M`, 60 `RAM64M`, 4 `RAM32X1D`, 1 `RAM64X1D`, 49 `SRL16E` | the same, 33 `SRL16E` |
+| the bitstream | 1 491 204 bits set; **every one decodes** back through the database, **0 unexplained**, and the arcs they select are **exactly the router's** | 1 457 564 bits set; **every one decodes, 0 unexplained, the arcs exactly the router's** |
+
+**The part does not close at 100 MHz, and the reason is the MPEG-2
+decoder, not the GPU.** Its own paths are the latest in both builds (and
+not this package's to change). Between the builds the GPU's own latest
+went from 11.70 to 11.29 ns, the engine's from 11.70 to 10.82: the
+first build's three engine paths — the blend's `256 - A` in stage 4,
+the horizontal pass's `256 - fx` in stage 2 (11.47 ns), and the frame
+slot's product inside `frame_addr` on the way to every YUV row read
+(11.33 ns) — are constants for a run or a command, now registered once
+(`c3ab545d`; no clock moves). The engine's latest now is SCALE's vertical
+sample in `S_T3` — the 16 x 30 product, the 32-bit `t_uy` and `t_v`, and
+`qy + t_ya` into the multiplier's operand in one clock — which a wait
+state between `S_T3` and the operand's write would split, at a clock a
+destination row; the bridge's `r_end` starts in `mpeg2_dec`'s outputs and
+would want the decoder's command registered first, which changes the
+bridge's handshake. *Neither was done: the brief allowed one fix and one
+re-measurement.* The whole estimate moved the other way (14.04 to 14.76
+ns), within the placer's variation from one netlist to the next on a
+path the changes did not touch; placements under other seeds were not
+tried.
+
+What the figures are: the flow's delay model, fitted to Vivado's timer,
+not a measurement on a part. How the estimate treats paths between the
+two clocks was not examined, and the harness gives the flow no exception
+for the crossings *The two clocks* argues are safe.
+
 
 ## What is checked
 
@@ -938,7 +1252,11 @@ was taken at.
 | RESET while a write is out: nothing withdrawn, nothing written after, what was written is the fill's, the next commands right | `soft_reset_mid_blit_keeps_the_bus` | **it passed against the real reset bug described below the faults** — the stale commands that bug re-ran happened to set the same surfaces again; the previous row is what caught it |
 | the display: every pixel of 30 frames each run, aligned, panned by one to three pixels, down by lines with a stride wider than the line, a wrapping ring, off; each frame shown with the configuration committed; at a pixel a clock and one in two | `display_shows_every_pixel` | |
 | double buffering by FLIP with WAIT: every frame shown is a whole finished picture, in order, all of them shown; WAIT_VSYNC waits; the CPU committing at random instants shows from the next frame and stays | `flips_only_at_vsync` | |
-| the margin above, no line late at 4 and at 2 lines buffered with the other master at 10 %, UNDERRUNS and PEND agreeing with the test's own timing of every line | `scanout_margin_under_sdram_bandwidth` | a whole 1280-line frame; the real controller |
+| the margin above, no line late at 4 and at 2 lines buffered with the other master at 10 %, UNDERRUNS and PEND agreeing with the test's own timing of every line | `scanout_margin_under_sdram_bandwidth` | a whole 1280-line frame (`full_size_frames_measured` runs those); the real controller |
+| blending (*Blending*): COPY in place in all eight directions and across segments, COPY from another surface clipped anywhere, SCALE nearest with a key and bilinear, up and down, clipped; BLEND apart, into its own second source, from a first source overlapping the destination, three wider than a segment; alphas 0, 1, 2, 127, 128, 254, 255 and random; every byte; the memory answering at once and stalling 40 % | `blends_mix_every_byte_right` | BLEND from a second source overlapping the destination other than exactly, which is not supported; a blended YUV_BLIT (the crossfade test has one) |
+| a crossfade: two JPEG pictures decoded through the GPU, converted into two surfaces, nine BLENDs (alpha 0 to 255) into the back buffer each with FLIP and WAIT, and a last frame by COPY and a YUV_BLIT with alpha 100; every frame shown one of the ten as the reference makes them, whole, in order, none skipped | `a_crossfade_between_two_jpegs_plays` | keys, clipping and overlap, which the test above covers |
+| YUV_BLIT's row loader overlaps its reads with its conversion: a row load within `8 n + 58` clocks at 4:2:0 and 4:4:4, partial chunks at both ends, and the loader planted serial breaking it | `yuv_rows_overlap_fetch_with_conversion` | a loss of overlap only on slow memory, where the reads bound a row anyway |
+| the full-size figures of *Throughput*, every byte of each command compared | `full_size_frames_measured` (ignored: about half an hour, two at a time) | a decoder's own traffic beside the blit (the stand-in decoder makes none) |
 
 The decoders, by the same file (*The decoders*). A **probe** copies
 each picture's planes out of the memory model in the clock the engine
@@ -973,7 +1291,8 @@ requires the check named to fail, on every run of the tests:
 | COPY never goes backwards | copies | "1499 bytes of memory differ" |
 | COPY clipped a pixel past the destination's right edge | copies | "24 bytes of memory differ" |
 | FILL's left clip a pixel short | fills | "454 bytes of memory differ" |
-| a run's last doubleword never written | fills | "675 bytes of memory differ" |
+| a run's last doubleword never written | copies (fills until FILL stopped using the pipeline, below) | "881 bytes of memory differ" (fills said "675 ..." before) |
+| FILL's last doubleword of a line written whole | fills | "387 bytes of memory differ" |
 | the key compared with the right-hand neighbour | copy key | "14 bytes of memory differ" |
 | nearest samples at the left edge, not the centre | nearest scales | "1364 bytes of memory differ" |
 | bilinear green not rounded | bilinear scales | "1535 bytes of memory differ" |
@@ -984,6 +1303,11 @@ requires the check named to fail, on every run of the tests:
 | FLIP's wait does not wait | flips | a frame's pixel wrong: the engine drew into the buffer being shown |
 | a reset leaves the ring's tail | bad command | "after the reset STATUS 0x9, CMD_HEAD 0x10, CMD_TAIL 0x50" |
 | the arbiter serves the engine first | margin, 2 lines, other master 10 % | "frame 2: pixel (440, 2) is 0xaea4, not 0xac70": a line shown before it was fetched |
+| the blend's weight a step short (alpha 255 is not the source) | blends | "370 bytes of memory differ" |
+| the blend's green not rounded | blends | "2431 bytes of memory differ" |
+| the key ignored when blending | blends | "69 bytes of memory differ" |
+| the operand pixel from the next lane | blends | "6609 bytes of memory differ" |
+| BLEND's next segment read from the second source's line | blends | "477 bytes of memory differ": only BLENDs wider than a segment reach it, which is why the test has three |
 
 *The commit fault was first written to take only the base at a line
 event. It was "caught" — but because the display, whose enable it did
@@ -1002,6 +1326,7 @@ decoders' part, on every run:
 
 | fault | check | what said so |
 |---|---|---|
+| 4:2:0's kept chroma row taken for any luma row | JPEG | "4019 bytes of memory differ" |
 | 4:2:x chroma always from the first half of its doubleword | JPEG | "2200 bytes of memory differ" |
 | the 4:2:0 chroma row not halved | JPEG | "4499 bytes of memory differ" |
 | full range converted with limited range's luma offset | JPEG | "3845 bytes of memory differ" |
@@ -1029,33 +1354,43 @@ Not proved:
 * anything on a part, or with a DSI client, or in the SoC;
 * the master port against the SoC's arbiter, the real SDRAM controller
   or a bridge to it — the SDRAM model is a model;
-* a whole 720 x 1280 frame in simulation (24-line frames stand in);
+* the display's margin over a whole 720 x 1280 frame with the decoders
+  running (24-line frames stand in; `full_size_frames_measured` runs
+  whole frames, but with a stand-in decoder that makes no traffic);
 * the crossings against metastability and bus skew, which are argued
   above and cannot be simulated;
-* the routed timing at 100 MHz (*Resources and timing* says what was
-  run).
+* timing at 100 MHz: the JPEG + MPEG-2 build routes at 14.76 ns
+  (*Routed timing*), MPEG-2's decoder its latest path and the GPU's own
+  at 11.29.
 
 ## Not done
 
-* **Faster YUV_BLIT**: the row loader does not overlap its reads with
-  its conversion, and reads each chroma doubleword once per luma row
-  (twice per chroma row at 4:2:0). Overlapping, and keeping a chroma
-  row for the second luma row, are the changes if blits of full-size
-  video are too slow.
+* **A row load overlapped with the run before it.** The loader now
+  overlaps its own reads with its conversion, and keeps 4:2:0's chroma
+  row (*How YUV_BLIT runs*), but a row's load and the run that writes
+  the row before it still take turns. Overlapping them wants a third row
+  buffer for bilinear (both are read by a run), the engine's port shared
+  between the loader's reads and the run's writes, and at 100 MHz it
+  would buy little: the memory, not the engine, is the bound there
+  (*Throughput*). At 166.7 MHz it is the next change if full-size video
+  needs more than *Throughput* measures.
 * **Interpolated chroma** (and siting told apart): replication only,
   above.
 * **Scanning a decoded picture directly** without a blit (what
-  `frame_scanout` does), the cheaper path for full-screen video at 1:1.
+  `frame_scanout` does), the cheaper path for full-screen video at 1:1:
+  it would save the blit's every write and read.
 * **The colour description from the stream** (MPEG-2's
   sequence_display_extension, H.264's VUI): the matrix is the
   program's choice.
 * **A decoder's frame region below its decode window**: the CPU can
   read the slots, but nothing stops it writing them.
 * **A valid/ready output** for a command-mode DSI client.
-* **Horizontal wrap**, rotation, alpha blending, lines and text: none
-  were asked for; the datapath has room for blending (a fifth stage
-  reading the destination) when they are.
+* **Horizontal wrap**, rotation, per-pixel alpha, lines and text: none
+  were asked for. A global alpha is done (*Blending*); a per-pixel one
+  would want a surface format with alpha, which RGB565 has not.
 * **More than one request in flight** on the master port: the port's
   shape forbids it, and the SDRAM bridge has to make up for it.
 * **The display reading the ring of lines past `SCAN_WHI` mid-line**:
   a line must not cross it.
+* **Timing at 100 MHz** for the build with JPEG and MPEG-2: *Routed
+  timing* says where it is and what is late.
