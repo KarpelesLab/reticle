@@ -229,9 +229,13 @@ point a placement can miss it. It is on by default (`PREFETCH = 1`, which
 the console sets), because that is where the win must land and where the
 lockstep validates it; **`PREFETCH = 0` is the escape hatch** — the
 earlier multi-cycle cached core, bit for bit, at 12–13 ns — for a build
-that will not close 16 ns with the overlap. Closing the overlap's path
-without that cost is a real fetch/decode pipeline register (item 2 above),
-left for when the pipeline is built.
+that will not close 16 ns with the overlap. A fetch/decode pipeline
+register would take the block RAM off this path but not for free: it
+trades the overlap's CPI 1.000 for a bubble on every taken branch, so it
+is a slower point at the console's fixed clock — the reasoning and the
+numbers are under [The console's clock](#the-consoles-clock-16-ns).
+Closing the path at full CPI is the real pipeline of item 2, not a single
+register, and is left for when it is built.
 
 `Count` is not tied to any of this. It advances on `count_tick`, which
 the console pulses at 46.875 MHz — half the part's clock, as the manual
@@ -865,6 +869,61 @@ estimate rises from 12–13 ns to 15.4–16.7 ns and **one of three seeds is
 over the console's 16 ns.** `PREFETCH = 0` (the row above it) is the escape
 hatch, the multi-cycle cached core at 12–13 ns. Both bitstreams decode
 whole, 0 unexplained.
+
+**A fetch/decode pipeline register was investigated to close that path at
+full speed, and it cannot do both** (2026-12-10; this is a reasoned
+result anchored on two measurements, not itself built). The idea item 2
+of [the costs section](#a-multi-cycle-machine-and-what-that-costs) names —
+capture the instruction word coming out of the I-cache block RAM into a
+fabric flip-flop at the end of the fetch, and start EXEC from that
+register the next cycle — would take the block RAM's clock-to-out off
+EXEC's commit cone: a register-fed EXEC is the `PREFETCH = 0` row above,
+12.2–13.0 ns, closing 16 ns on every seed. But it cannot also keep the
+overlap's CPI 1.000, for the same reason the *bus* overlap is cheap and
+the *cached* one dear.
+
+The bus overlap (`CACHE = 0`) already has this register. The bus answers
+in the cycle it is asked, so the prefetched word is latched into `ir`
+(`if (pf_issue & bus_ready) ir <= bus_rdata`) at the retiring edge and the
+next EXEC reads `ir`, a flip-flop — which is why it costs a nanosecond,
+not four. The instruction cache answers the *edge after* the address, so
+its word is not there to latch at the retiring edge: the overlap reads it
+straight from the block-RAM output register the next cycle (`S_EXEC_FWD`),
+the block RAM in series with EXEC.
+
+To latch that word into a flip-flop a cycle *before* EXEC wants it — so
+EXEC reads the register, not the block RAM — the fetch must present its
+address two instructions ahead of EXEC: one cycle for the block RAM's
+registered read, one for the register. The present overlap presents only
+the *resolved* next address `npc` (a register, one instruction ahead),
+which is why it has no branch bubble: `npc` after a taken branch is the
+target, known in time, fed from a register, so the word lands exactly when
+the next EXEC reads it. Two ahead, the second address is past the branch,
+and a MIPS branch resolves in its own EXEC with a *single* delay slot
+behind it — one cycle of slack where the register scheme needs two. So
+every taken branch, jump and redirect costs exactly one bubble: the target
+cannot reach the register until the cycle after the delay slot, unless the
+block-RAM address is steered combinationally from the branch's adder in
+EXEC, which is the kind of late-signal-into-the-read-address path
+[The caches](#the-caches) measured at 17.10 ns and took out.
+
+The bubble is counted against the console-config loop of
+`the_cached_overlap_folds_the_fetch_on_the_console_config` — eight ALU
+ops, a taken `BEQ` and its delay slot, all in the instruction cache, which
+is 400 clocks for 400 instructions today, CPI 1.000 (measured). With the
+register and its one bubble a round it would be 440, CPI 1.100. At the
+console's *fixed* 16 ns that is 56.8 against 62.5 million instructions a
+second: the pipeline register would spend about a tenth of the throughput
+the overlap won, to buy a timing margin that choosing a placement seed
+already buys — two of the three seeds close 16 ns at CPI 1.000. It is a
+third point on the curve, CPI ≈ 1.1 at ≈ 13 ns, between `PREFETCH = 1`
+(CPI 1.000, 15.4–16.7 ns) and `PREFETCH = 0` (CPI 2.000, 12–13 ns), and
+strictly better than the latter — not the free win "left for when the
+pipeline is built" read as. Closing the path at CPI 1.000 needs the fetch
+to run two instructions ahead with the right next address *before* the
+branch resolves: branch or next-line prediction, a real pipeline front
+end — the pipeline of item 2, not a single register — still left for when
+the FPU, the caches and the ROM the core is held to are all in place.
 
 **With its FPU and its caches the core is 12.2, 12.3 and 13.0 ns on three placement
 seeds, against the console's 16 and the 14 that was asked for.** The
