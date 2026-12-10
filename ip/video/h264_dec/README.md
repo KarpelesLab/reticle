@@ -879,6 +879,165 @@ What is left, measured above or in the third round and not done:
 (80 for two); the parser's token and next-state choice; `h264_recon`'s
 residual (1 800) and deblocker (1 700), which earlier rounds took most
 of already. `h264_recon` is 8 927 of the 22 441 and the largest stage.
+(*The fifth round*, below, took 2 194 of them, and the residual stage's
+and the deblocker's shares among them.)
+
+### The fifth round: registers the flow gave a choice they did not need
+
+*10 December 2026, last.* Goal as the fourth round's: room beside JPEG
+and MPEG-2 behind `gpu2d` with the RV64 core on the XC7A100T. Mapped as
+the third and fourth rounds were, before (`d8ff0f92`, the fourth
+round's sources) and after, all by one build of the flow (LUT6,
+flip-flops):
+
+| | Constrained Baseline, before | **now** | full, before | **now** |
+|---|---|---|---|---|
+| `h264_recon` | 8 927, 4 245 | **6 733**, 4 060 | 11 157 | **8 904** |
+| `h264_parse` | 5 455, 1 517 | **5 279**, 1 517 | 12 394 | **12 188** |
+| `h264_mvpred`, `h264_dpb`, `h264_inter` | not touched | | | |
+| **`h264_dec`** | 22 441, 9 312 (22 + 6, 4 DSP) | **20 110**, 9 126 (the same) | 36 976 | **34 528** |
+
+**The Constrained Baseline decoder is 20 110 lookup tables, 31.7 % of
+the XC7A100T's 63 400, where it was 22 441 (35.4 %)**: 2 331 fewer,
+10 %; 186 flip-flops fewer; block RAM, DSP and distributed RAM as they
+were, mapped depth 10. The full build gives back 2 448. (With the
+reverted parser change below it mapped at 19 978.)
+
+**Measuring the shares first.** `h264_recon`'s parts were mapped alone
+(`ip/video/h264_recon/README.md`, *Resources*, has the table):
+`h264_intra` 3 375, the largest, not the residual stage (2 108, of it
+`h264_itrans4` 947) nor the deblocker (1 851, of it the filter's two
+halves 723); then `h264_tokin` 1 289 and `h264_frame_wr` 181, and in
+`h264_recon` itself 160 lookup tables gating the slots' writes. Then
+each part's mapped netlist was read for what its tables feed, which
+found the round's main point: **a register written in part, or written
+inside a `case` branch, is built by this flow as one enable for the
+whole register and a choice per bit between the bit and its value** —
+a lookup table a bit that holds nothing. `h264_intra`'s neighbour
+registers (1 088 flip-flops, a byte of `rowr` written as its row's last
+word is made, a word of `colb` from the line buffer, ...) were most of
+its tables. Written as registers of their own a byte or a word, or by a
+plain `if` on an enable outside the `case`, the same registers are an
+enable and the value on their input: the same values on the same
+cycles.
+
+| change | | cycles |
+|---|---|---|
+| `h264_itrans4` and the residual stage's DC paths **sixteen bits**, where they were twenty: 8.5.10, 8.5.11.1 and 8.5.12 bound every d, e, f, g and h of a conforming stream to sixteen signed bits, and the Hadamard and the chroma 2x2 transform, additions only, give exactly that f modulo 2^16 | `h264_itrans4` 947 → 787; `h264_residual` 2 108 → 1 945 | none |
+| the residual stage's zero flags a 64 x 1 distributed RAM read beside the residual buffer (`rr_zero`), where they were 48 flip-flops read through a 24-way choice; its `coded` vectors gone (`coded && mask[pos]` is `cnz && mask[pos]`) | `h264_residual` 1 945 → 1 749 | an empty 8x8 block marks its quarters a cycle each: 3 cycles, full build only |
+| the four slots' writes gated by their enable alone, where address and word were gated too | `h264_recon` −160 (by the netlist split) | none |
+| **`h264_intra`'s neighbour registers a byte or a word each**, each with its own enable | `h264_intra` 3 364 → 2 558 | none |
+| `h264_intra`'s line buffer regions powers of two (1 024 words for 640: the same `RAMB36E1`), its addresses bits side by side | 2 558 → 2 524 | none |
+| `h264_itrans4`'s row registers and the residual stage's chroma DC levels written out of their cases | `h264_itrans4` 787 → 547; `h264_residual` 1 749 → 1 397 | none |
+| `h264_tokin`'s descriptor, `h264_intra`'s corners and `h264_deblock`'s output records written out of their cases; the header's y bits side by side | `h264_tokin` 1 289 → 1 179; `h264_intra` 2 524 → 2 474; `h264_deblock` 1 851 → 1 670 | none |
+| `h264_tokin`'s token fields (picture size, slice header fields, position, QP, ...) by enables of their own | `h264_tokin` 1 179 → 1 062 | none |
+| `h264_parse`'s macroblock context an array element a block, not reset | `h264_parse` 5 455 → 5 279 | none |
+| *reverted:* `h264_parse`'s fields that one state writes, after the case | 5 279 → 5 145 | none; routed at 10.43 ns (*Timing*, below) |
+
+*Corrected:* the commit message of the out-of-case change (`22f8d927`)
+gives `h264_tokin`'s depth as 5 → 6 and `h264_deblock`'s as 4 → 5; those
+were readings against mappings of other variants. Mapped the same way
+before and after, the depths are 6 and 5 both times, and `h264_recon`'s
+and the decoder's 7 and 10.
+
+Tried and not kept, each measured on a copy: `h264_tokin`'s eight
+chroma QP registers as eight registers (they were written in a case
+already the flow handled: 1 289 → 1 292); the setup engine's four
+chroma DC units as one (37 lookup tables, which was not worth the
+extra steps); the raster prediction two samples a cycle (a copy with
+lanes 2 and 3 of the raster modes copied from 0 and 1 was 116 smaller,
+for twice the cycles of every inter and Intra_16x16 macroblock) and the
+whole prediction stage two samples a cycle (377 smaller in a copy, for
+an Intra_4x4 macroblock at some 480 cycles by reckoning, the deblocker's own rate; not built).
+
+**The cycle budget.** No change made a cycle anywhere in the Constrained
+Baseline build. `h264_recon`'s own throughput tests, before and after:
+487 cycles a macroblock in steady state (dense I, P, P_Skip, and both
+8x8 pictures), 556 with every port stalling, the residual stage's
+worst 453 (450 with the 8x8 transform), the prediction stage's 384,
+123, 112, 112, the deblocker's 633 with back-pressure.
+`baseline_build_decodes_every_baseline_stream` on the last commit: **30
+streams, 166 frames, every one ffmpeg's, `status` 0**, and every
+stream's cycles a macroblock exactly the fourth round's (`p_64x48_ref4`
+983, `p_64x48_cip` 1 018, `p_64x48_parts` 1 099, `p_48x32_parts` 1 591,
+`p_80x48_pan` 795, `craft_mmco_poc0` 1 516, `tall_32x1280` and
+`wide_720x32` 559 and 559, against 925).
+
+**Timing.** The command of *The fourth round*, 9.0 ns asked, seed 1,
+before and after:
+
+| | before (`d8ff0f92`) | **now** | with the parser's fields change (reverted) |
+|---|---|---|---|
+| LUT6, harness included | 22 489 | **20 142** | 20 010 |
+| signals routed | 42 483 of 42 483 | 39 610 of 39 610 | 39 479 of 39 479 |
+| **routed estimate**, seed 1 | **9.66 ns**, 14 endpoints over 9.0 | **9.60 ns**, 7 over 9.0 | 10.43 ns, 20 over 9.0 |
+| latest endpoint | `h264_inter`'s request queue (`rq_n`) | `h264_parse`'s bit reader window (`u_bits.win_q`) | the same |
+| set bits decoded | 1 518 697, over 8 983 tiles | 1 398 581, over 8 166 tiles | 1 408 449, over 8 172 tiles |
+
+**All three: every set bit decoded back, 0 unexplained, no tile without
+a segbits file, no frame with a wrong ECC, and the interconnect arcs
+those bits select exactly the ones the router chose** and the block RAM
+ties added. The before column is the fourth round's figures again, to
+the endpoint, by this build of the flow. The middle column's sources
+are the last commit's (`h264_intra`'s renamed loop index, which maps to
+the same netlist, aside): **it closes 100 MHz** by the flow's model of
+Vivado's timer at grade 2, one seed, the 0.06 ns between it and before
+being two placements and not a measurement. The parser's sixteen fields
+written after its case routed at 10.43 ns, the bit reader's window at
+the top by 0.8 ns, and were reverted (`ip/video/h264_parse/README.md`,
+*Resources*); whether their enables, which take that path's `go` and
+`overrun`, or the placement made the difference was not separated. A
+build between (`2ecbb1de`, the residual, slot, intra and parser-context
+changes only) routed at 9.31 ns, 12 over 9.0, `rq_n` latest, every bit
+decoded, 0 unexplained. With the decoder smaller, the parser's window is
+now within 0.06 ns of the latest endpoint, the next thing timing will
+meet.
+
+**What is checked**, on the last commit: every test of
+`tests/ip_h264_recon.rs` (12), `ip_h264_parse.rs` (15),
+`ip_h264_inter.rs` (9), `ip_h264_dpb.rs` (6), `ip_h264_accel.rs` (13)
+and `ip_h264_dec.rs` (55: the full build's end-to-end, CABAC, 8x8,
+weights, scaling, B-slice, refusal and fault tests and the Baseline
+build's), the Baseline corpus above, the 12 tests `cargo test --release
+--test rv64_soc` runs and `h264_streams_decode_through_the_gpu` of
+`tests/ip_gpu2d.rs`, all passing. One of `rv64_soc`'s,
+`the_two_engines_agree_on_the_whole_system`, failed after the neighbour
+registers' change: it compares every net on both simulation engines
+except a loop index named i, j or k, and `h264_intra`'s byte choices
+counted with `fk`, which read 8 on one engine and 0 on the other at
+clock 0. It is `k` now (`be56f8c6`); the design does not read it and the
+netlist is the same. Each change was held
+to a planted fault, one at a time, and every one failed a test:
+
+| change | fault | caught by | would not catch |
+|---|---|---|---|
+| sixteen bits | the column pass's results at fifteen bits | `residual_matches_8_5_for_every_kind`, `…_8_5_13_…` | a fifteen-bit Hadamard result passes both residual tests and the dumps, and must: with flat weights 8-322 makes dcY 2.5 f at qP 0, so a conforming f is under 13 107 and never needs the sixteenth bit. Only a scaling matrix with a (0, 0) weight under 16 reaches it, and no test draws one. A stream that breaks the constraints decodes differently from the twenty-bit design, which the standard leaves open |
+| zero flags | I_PCM blocks not marked (stale flags) | the residual test, the dumps, `recon_decodes_pictures_through_the_sdram_port` | |
+| no `coded` | a level read whatever its block's mask | all four of those | |
+| empty 8x8 quarters | the old one-cycle step without the four writes | `residual_matches_8_5_13_…`, the dumps | |
+| slot enables | slot 1 written with slot 0's enable | the dumps, the SDRAM test | |
+| neighbour bytes | `cg`'s inner corner one byte off | `intra_constructs_pictures_as_8_3_says`, the dumps, the SDRAM test | a reset value: every byte is written before it is read |
+| | `colb_cr`'s two words swapped | the intra test, the dumps | |
+| line buffer regions | Cb's and Cr's regions one | the intra test, the dumps | Cb and Cr swapped consistently, which is not a fault |
+| `h264_itrans4` registers | row 2 written at row 1 | both residual tests, the dumps | |
+| chroma DC levels | Cr's second level written at the first's position | both residual tests, the dumps | |
+| descriptor | last_row against the width | the four end-to-end recon tests | |
+| corners | Cb's corner a word early | the intra test alone: the dumps pass (only chroma plane prediction, 8-144, reads p[-1, -1]; a reading) | |
+| emission | the rows above's y as 8..11 | `deblock_filters_pictures_as_8_7_says`, the dumps, the SDRAM test | |
+| token fields | FilterOffsetA and B swapped | `recon_keeps_within_the_720p30_budget`, the SDRAM test; the dumps pass (whether their streams have offsets was not looked at) | |
+| parser context | a chroma block's TotalCoeff stored as the fill value | four parser tests | the elements before the first `clear_mb`, which nothing reads |
+| parser fields (reverted) | frame_num one more | four parser tests | |
+
+What is left, measured above and not done: `h264_intra`'s prediction
+choice (some 600 lookup tables by the netlist split) and its plane
+setup (some 600), the gather's choice (some 280); the deblocker's
+filter (723) and its two rotations (some 270); `h264_parse`'s CAVLC
+block (1 196), its token register and next state (some 550 and 390,
+written by every state, which this round's change does not fit), and
+the parser's other fields written in more than one place;
+`h264_inter` 3 741, `h264_dpb` 2 687 and `h264_mvpred` 1 712, which
+this round did not look at, and which may hold registers written the
+same way.
 
 ## Resources
 

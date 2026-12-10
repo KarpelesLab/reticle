@@ -427,6 +427,56 @@ multiplier, later that day; still under 487.)
 
 ## Resources
 
+**The fifth round** (10 December 2026, last; `ip/video/h264_dec/README.md`,
+*The fifth round*, has the decoder's side). Each part mapped alone with
+`reticle fpga <its files> --top <it> --device xc7a100t-fgg484
+--speed-grade 2 --report`, the Constrained Baseline build's parameters
+(`h264_intra` and `h264_deblock` with `t8`, `avail_d` and `t8x8` tied
+to 0 in a copy, as `h264_recon` ties them), before (`d8ff0f92`) and
+after, by one build of the flow. LUT6, then flip-flops:
+
+| | before | after | what |
+|---|---|---|---|
+| **`h264_recon`** | **8 927**, 4 245 | **6 733**, 4 060 | the whole stage, 25 % fewer; same block RAM, DSP, mapped depth 7 |
+| `h264_tokin` | 1 289, 697 | 1 062, 697 | descriptor and token fields by enables of their own |
+| `h264_residual` | 2 108, 1 069 | 1 397, 886 | sixteen bits; zero flags in a RAM; `coded` gone; registers out of their cases |
+| of it `h264_itrans4` | 947, 487 | 547, 403 | sixteen bits; its row registers out of their cases |
+| `h264_intra` | 3 375, 1 571 | 2 474, 1 570 | the neighbour registers a byte or a word each; the line buffer's regions powers of two |
+| `h264_deblock` | 1 851, 673 | 1 670, 673 | the emission's writes out of their case; the header's y without additions |
+| of it the filter, `_a` and `_b` | 534 and 189 | the same | not touched |
+| `h264_frame_wr` | 181, 123 | the same | |
+
+What the 8 927 was besides the residual stage and the deblocker, by
+the same mappings: `h264_intra` 3 375, the largest part, `h264_tokin`
+1 289, `h264_frame_wr` 181, and in `h264_recon` itself (a netlist split
+by the register each table feeds, which is approximate) 160 lookup
+tables gating the four slots' write address and data, which block RAM
+did not need, and some 75 more.
+
+**Most of the 2 194 was one thing**: a register written in part (a byte
+of `rowr` as its row's last word is made, a word of `colb`, an
+element's field of a vector) or written inside a `case` branch was
+built by the flow as one enable for the whole register and a choice
+per bit between the bit and its new value, a lookup table a bit that
+holds nothing. Written as a register of its own a byte or a word, or by
+a plain `if` on an enable after the `case`, the same register is an
+enable and its value straight on its input. Nothing else changes: the
+same values on the same cycles. `h264_intra`'s neighbour registers
+alone were 806 of it. The narrowings are 8.5's constraints: every d, e,
+f, g and h of 8.5.12 and the f of 8.5.10 and 8.5.11.1 of a conforming
+stream fit sixteen signed bits, and the Hadamard and the chroma 2x2
+transform, which are additions only, give exactly that f modulo 2^16;
+`h264_itrans4` had been twenty bits wide.
+
+**Cycles: none changed** in the stage's own tests — 487 a macroblock in
+steady state for the dense I, P and P_Skip pictures and both 8x8
+pictures, 556 with every port stalling, the residual stage's worst 453
+(450 with the 8x8 transform), the prediction stage's 384, 123, 112 and
+112, the deblocker's 633 with back-pressure — except an 8x8 block with
+no level, which marks its four quarters zero a cycle each where it took
+one cycle for all four: three cycles an empty 8x8 block, in the full
+build only.
+
 **Since 10 December 2026**, the deblocker in lookup-table memory and the
 prediction stage's planes set up with one set of adders, mapped with
 `reticle fpga ip/video/h264_recon/rtl/*.v ip/memory/sdram_burst/rtl/frame_addr.v

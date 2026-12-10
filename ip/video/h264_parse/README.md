@@ -905,6 +905,44 @@ stream decodes as it did. The share was smaller than *The third round*
 of `ip/video/h264_dec/README.md` guessed (some 500): the netlist split
 there counted the decoders behind the window with it.
 
+**Registers written in part or inside the state machine's case** (10
+December 2026, later; `ip/video/h264_dec/README.md`, *The fifth
+round*). The flow builds a register written in part, or written inside
+a `case` branch, as one enable for the whole register and a choice per
+bit between the bit and its new value. Two such places were changed,
+each measured alone as above, and one kept:
+
+- the macroblock's context (each 4x4 block's TotalCoeff and
+  Intra4x4PredMode, four vectors a block's field of which its condition
+  wrote) is now arrays, an element a block, written in the same loop
+  on the same conditions: **5 455 → 5 279 LUT6**. The elements are not
+  reset — every macroblock, skipped and I_PCM ones too, starts (I_PCM:
+  ends) with `clear_mb`, which writes all of them before anything reads
+  one, and an initial block gives them reset's values. *With the reset
+  kept, the flow mapped the elements onto a synchronous reset* (`FDRE`
+  and `FDSE` with `rst_n` on R or S) where the RTL says an asynchronous
+  one: observed in the mapped netlist, not looked into further, and
+  avoided rather than relied on;
+- *tried and reverted:* sixteen fields that one state writes whole
+  (the SPS's profile, level, id, size, max_num_ref_frames and
+  log2_max_frame_num; the PPS's id, SPS id, initial QP and chroma
+  offset; first_mb_in_slice, the PPS id, frame_num and SliceQPY of a
+  slice; the picture's PPS id; a long Exp-Golomb code's value) written
+  after the case by a plain `if` on that state and on the case's own
+  condition: 5 279 → 5 145, every parser test passing — and the
+  decoder routed at 10.43 ns with it, this block's window
+  (`u_bits.win_q`) at the top, where without it the same sources route
+  at 9.60 ns (seed 1 each; `ip/video/h264_dec/README.md`, *The fifth
+  round*). The enables take `go` and `overrun`, which are on that
+  path's nets; whether that or the placement made the difference was
+  not separated.
+
+Mapped depth 10 throughout. Every test of `tests/ip_h264_parse.rs`
+passes, the model's token dumps among them. More of the parser is
+written this way (the fields its states write besides others, the
+token register that every state emits into) and was not looked at;
+the reverted change says to route anything done to it.
+
 ## Regenerating
 
 ```sh
