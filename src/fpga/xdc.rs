@@ -27,8 +27,10 @@
 //!   logic and only its timing or placement may differ from what was asked.
 //! - **[`XDC_NO_EFFECT`], a note,** when the file's statement is true of this
 //!   flow already: `set_clock_groups`, since no path between two clocks is
-//!   timed here at all, or `CFGBVS`, which changed no byte of Vivado's own
-//!   bitstream when measured.
+//!   timed here unless both are outputs of one clock manager, or `CFGBVS`,
+//!   which changed no byte of Vivado's own bitstream when measured. Between
+//!   two outputs of one manager, whose paths the placement now times against
+//!   their edges, such an exception is [`XDC_NOT_HONOURED`] instead.
 //!
 //! # Whose names
 //!
@@ -3778,11 +3780,7 @@ impl Translate<'_> {
                     "`set_output_delay` is not honoured: Reticle's timing has no output delays, \
                      so this pad is timed from its buffer alone",
                 ),
-                _ => self.note(
-                    read.span,
-                    "`set_clock_groups` needs nothing done here: Reticle's placement times no \
-                     path between two clocks at all, grouped or not",
-                ),
+                _ => self.clock_groups(read),
             }
         }
         self.placement();
@@ -4191,8 +4189,67 @@ impl Translate<'_> {
         }
     }
 
+    /// The clock manager whose output the clock `name` is, when the file puts
+    /// it on a manager's `CLKOUTn` pin: the manager's cell.
+    fn manager_of(&self, name: &str) -> Option<&str> {
+        self.reading
+            .clocks
+            .iter()
+            .filter(|c| c.name == name)
+            .flat_map(|c| c.sources.iter())
+            .find_map(|source| {
+                let (cell, pin) = source.name.rsplit_once('/')?;
+                let instance = self.design.instance(cell)?;
+                let manager =
+                    instance.module.starts_with("MMCM") || instance.module.starts_with("PLL");
+                (manager && pin.starts_with("CLKOUT")).then_some(cell)
+            })
+    }
+
+    /// Two clocks of `a` and `b`, different, that are outputs of one clock
+    /// manager, whose paths between them the placement times: their names
+    /// and the manager's.
+    fn one_manager(&self, a: &[&Object], b: &[&Object]) -> Option<(String, String, String)> {
+        a.iter().find_map(|x| {
+            b.iter().find_map(|y| {
+                let manager = self.manager_of(&x.name)?;
+                (x.name != y.name && self.manager_of(&y.name) == Some(manager))
+                    .then(|| (x.name.clone(), y.name.clone(), manager.to_owned()))
+            })
+        })
+    }
+
+    /// `set_clock_groups`: nothing to do between clocks no path between which
+    /// is timed, and not honoured between two outputs of one manager.
+    fn clock_groups(&mut self, read: &TimingRead) {
+        let groups: Vec<Vec<&Object>> = read.groups.iter().map(|g| g.iter().collect()).collect();
+        let pair = groups.iter().enumerate().find_map(|(i, a)| {
+            groups
+                .iter()
+                .skip(i + 1)
+                .find_map(|b| self.one_manager(a, b))
+        });
+        match pair {
+            Some((a, b, manager)) => self.warn(
+                read.span,
+                format!(
+                    "`set_clock_groups` is not honoured between `{a}` and `{b}`: both are \
+                     outputs of `{manager}`, whose paths between them Reticle's placement times \
+                     against their edges, and an exception naming clocks is not applied"
+                ),
+            ),
+            None => self.note(
+                read.span,
+                "`set_clock_groups` needs nothing done here: Reticle's placement times no \
+                 path between two clocks unless both are outputs of one clock manager, \
+                 grouped or not",
+            ),
+        }
+    }
+
     /// An exception naming clocks: between different clocks, there is nothing
-    /// to remove, as nothing is timed across. Any other cannot be said here.
+    /// to remove, as nothing is timed across, unless the two are outputs of
+    /// one clock manager. Any other cannot be said here.
     fn clock_exception(&mut self, read: &TimingRead) {
         let command = read.command;
         let span = read.span;
@@ -4211,18 +4268,33 @@ impl Translate<'_> {
             && from.len() == read.from.len()
             && to.len() == read.to.len()
             && !from.iter().any(|a| to.iter().any(|b| a.name == b.name));
-        if across && command == "set_false_path" {
+        let related = if across {
+            self.one_manager(&from, &to)
+        } else {
+            None
+        };
+        if let Some((a, b, manager)) = related {
+            self.warn(
+                span,
+                format!(
+                    "`{command}` between `{a}` and `{b}` is not honoured: both are outputs of \
+                     `{manager}`, whose paths between them Reticle's placement times against \
+                     their edges, and an exception naming clocks is not applied"
+                ),
+            );
+        } else if across && command == "set_false_path" {
             self.note(
                 span,
                 "`set_false_path` between clocks needs nothing done here: Reticle's placement \
-                 times no path between two clocks at all",
+                 times no path between two clocks unless both are outputs of one clock manager",
             );
         } else if across {
             self.warn(
                 span,
                 format!(
                     "`{command}` between clocks is not honoured: Reticle's placement times no \
-                     path between two clocks at all, so nothing asks these paths for this"
+                     path between two clocks unless both are outputs of one clock manager, so \
+                     nothing asks these paths for this"
                 ),
             );
         } else {
@@ -4457,6 +4529,71 @@ mod tests {
         let mut diags = Diagnostics::new();
         let reading = read_xdc(text, file, &design(), &mut diags);
         (reading, diags, map)
+    }
+
+    /// **An exception between two outputs of one clock manager is not
+    /// honoured, and between clocks of anything else needs nothing.** Two
+    /// managers, `u_mmcm` and `u_other`, each with clocks the file puts on
+    /// their `CLKOUTn` pins. A false path and a clock group between `g0` and
+    /// `g1`, both of `u_mmcm`, are warnings naming it, as the placement times
+    /// the paths between those two and cannot remove them; between `g0` and
+    /// `h0`, of two managers, or `g0` and the pad's `clk`, they stay notes.
+    ///
+    /// Would catch the old note kept for two clocks of one manager (which
+    /// would say an exception holds that the placement ignores), or every
+    /// exception between clocks made a warning; would not catch a manager's
+    /// clock that the file does not name being missed, which no exception
+    /// could name either.
+    #[test]
+    fn an_exception_between_one_managers_clocks_is_not_honoured() {
+        let mut design = design();
+        for name in ["u_mmcm", "u_other"] {
+            design.instances.push(XdcInstance {
+                path: name.into(),
+                module: "MMCME2_ADV".into(),
+                hierarchical: false,
+                pins: vec![
+                    ("CLKIN1".into(), Some("clk".into())),
+                    ("CLKOUT0".into(), None),
+                    ("CLKOUT1".into(), None),
+                ],
+            });
+        }
+        let text = "create_clock -period 10 [get_ports clk]\n\
+            create_generated_clock -name g0 -source [get_ports clk] [get_pins u_mmcm/CLKOUT0]\n\
+            create_generated_clock -name g1 -source [get_ports clk] -divide_by 2 [get_pins u_mmcm/CLKOUT1]\n\
+            create_generated_clock -name h0 -source [get_ports clk] [get_pins u_other/CLKOUT0]\n\
+            set_false_path -from [get_clocks g0] -to [get_clocks g1]\n\
+            set_false_path -from [get_clocks g0] -to [get_clocks h0]\n\
+            set_clock_groups -asynchronous -group [get_clocks g0] -group [get_clocks g1]\n\
+            set_clock_groups -asynchronous -group [get_clocks g0] -group [get_clocks clk]\n";
+        let mut map = SourceMap::new();
+        let file = map.add("t.xdc", text).unwrap();
+        let mut diags = Diagnostics::new();
+        let reading = read_xdc(text, file, &design, &mut diags);
+        assert!(!diags.has_errors(), "{}", diags.render(&map));
+        let mut diags = Diagnostics::new();
+        let _ = reading.constraints(&design, &mut diags);
+        let said: Vec<(Severity, String)> = diags
+            .iter()
+            .filter(|d| d.message.contains("between") || d.message.contains("clock_groups"))
+            .map(|d| (d.severity, d.message.clone()))
+            .collect();
+        let warned = |what: &str| {
+            said.iter().any(|(severity, message)| {
+                *severity == Severity::Warning
+                    && message.contains(what)
+                    && message.contains("`g0` and `g1`")
+                    && message.contains("outputs of `u_mmcm`")
+            })
+        };
+        assert!(warned("`set_false_path`"), "{said:#?}");
+        assert!(warned("`set_clock_groups`"), "{said:#?}");
+        let notes = said
+            .iter()
+            .filter(|(severity, _)| *severity == Severity::Note)
+            .count();
+        assert_eq!(notes, 2, "{said:#?}");
     }
 
     /// **A declared index reaches the IR's bit by the declaration's direction.**

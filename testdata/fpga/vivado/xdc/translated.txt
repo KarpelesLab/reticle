@@ -49,7 +49,7 @@ input_delay clk 1.000 ["be$io3"]
 input_delay clk 2.500 ["hi"]
 == exceptions
 6: warning F0113 `set_false_path` with both `-from` and `-to` is kept and not applied by the timing-driven placement, which cannot tell the paths between two ends apart
-8: note F0114 `set_false_path` between clocks needs nothing done here: Reticle's placement times no path between two clocks at all
+8: note F0114 `set_false_path` between clocks needs nothing done here: Reticle's placement times no path between two clocks unless both are outputs of one clock manager
 9: warning F0113 `set_false_path -through` is not honoured: Reticle names a path by its two ends alone, so those paths are timed as ordinary paths
 10: warning F0113 `set_false_path -through` is not honoured: Reticle names a path by its two ends alone, so those paths are timed as ordinary paths
 11: warning F0113 `set_false_path` with both `-from` and `-to` is kept and not applied by the timing-driven placement, which cannot tell the paths between two ends apart
@@ -58,16 +58,16 @@ input_delay clk 2.500 ["hi"]
 20: warning F0113 `set_multicycle_path` with both `-from` and `-to` is kept and not applied by the timing-driven placement, which cannot tell the paths between two ends apart
 22: note F0114 `set_multicycle_path -hold` is kept and needs nothing done by the placement, which has no hold analysis
 23: warning F0113 `set_multicycle_path -from` alone is kept and not applied by the timing-driven placement, which applies a multicycle path by where it ends
-24: warning F0113 `set_multicycle_path` between clocks is not honoured: Reticle's placement times no path between two clocks at all, so nothing asks these paths for this
-25: warning F0113 `set_multicycle_path` between clocks is not honoured: Reticle's placement times no path between two clocks at all, so nothing asks these paths for this
+24: warning F0113 `set_multicycle_path` between clocks is not honoured: Reticle's placement times no path between two clocks unless both are outputs of one clock manager, so nothing asks these paths for this
+25: warning F0113 `set_multicycle_path` between clocks is not honoured: Reticle's placement times no path between two clocks unless both are outputs of one clock manager, so nothing asks these paths for this
 28: warning F0113 `set_max_delay` with both `-from` and `-to` is kept and not applied by the timing-driven placement, which cannot tell the paths between two ends apart
-30: warning F0113 `set_max_delay` between clocks is not honoured: Reticle's placement times no path between two clocks at all, so nothing asks these paths for this
+30: warning F0113 `set_max_delay` between clocks is not honoured: Reticle's placement times no path between two clocks unless both are outputs of one clock manager, so nothing asks these paths for this
 31: warning F0113 `set_max_delay -through` is not honoured: Reticle names a path by its two ends alone, so that delay is not asked of those paths
 32: warning F0113 `set_min_delay` is not honoured: Reticle's placement has no hold analysis, so this is dropped
-33: note F0114 `set_clock_groups` needs nothing done here: Reticle's placement times no path between two clocks at all, grouped or not
-34: note F0114 `set_clock_groups` needs nothing done here: Reticle's placement times no path between two clocks at all, grouped or not
-35: note F0114 `set_clock_groups` needs nothing done here: Reticle's placement times no path between two clocks at all, grouped or not
-36: note F0114 `set_clock_groups` needs nothing done here: Reticle's placement times no path between two clocks at all, grouped or not
+33: note F0114 `set_clock_groups` needs nothing done here: Reticle's placement times no path between two clocks unless both are outputs of one clock manager, grouped or not
+34: note F0114 `set_clock_groups` needs nothing done here: Reticle's placement times no path between two clocks unless both are outputs of one clock manager, grouped or not
+35: note F0114 `set_clock_groups` needs nothing done here: Reticle's placement times no path between two clocks unless both are outputs of one clock manager, grouped or not
+36: note F0114 `set_clock_groups` needs nothing done here: Reticle's placement times no path between two clocks unless both are outputs of one clock manager, grouped or not
 clock clk on clk period 10.000
 clock c2 on clk2 period 7.000
 false_path Some("rst") None
