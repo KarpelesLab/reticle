@@ -4,6 +4,14 @@
 // the stub hands its address to OpenSBI in a1. README.md has a table of
 // every compatible string here and why it is the one chosen.
 //
+// The memory is the target board's: 32 MiB of SDRAM. The simulations
+// have 64 MiB behind the RAM ports, of which this says half; nothing uses
+// the rest but OpenSBI, whose generic platform copies the tree to
+// 0x8220_0000 (FW_PAYLOAD_FDT_OFFSET), above the board's memory, where
+// Linux reads it through its fixmap. A board's OpenSBI is to be built
+// with FW_PAYLOAD_FDT_ADDR inside the 32 MiB (README.md, "The board's
+// memory").
+//
 // Two figures here describe the simulation rather than a board:
 //
 //   timebase-frequency  mtime counts every clock (TICK_DIV = 1), so this
@@ -17,23 +25,29 @@
 //                       device tree would give that, and its divisor.
 //
 // The 2D GPU (gpu2d) keeps everything it shows and decodes in system RAM,
-// in two regions reserved below, out of the kernel's way (no-map), which
-// its node names with memory-region:
+// in three regions reserved at the top of the 32 MiB, out of the kernel's
+// way (no-map), which its node names with memory-region:
 //
-//   display  4 MiB at 0x83B0_0000: two 720 x 1280 RGB565 framebuffers
-//            (1 843 200 bytes each) and the command ring after them;
-//   frames   20 MiB at 0x8270_0000: the decoders' slots, at the board
-//            build's 40 x 23 layout 1 400 KiB a slot: JPEG's 3 and
-//            MPEG-2's 5 (10.9 MiB), and H.264's 6 (8.2 MiB more) when
-//            that option is built, so that one tree serves every build.
+//   display  7.3 MiB at 0x818B_0000: two 720 x 1280 RGB565 framebuffers
+//            (1 843 200 bytes each), two photo surfaces of 768 x 1280
+//            (1 966 080 bytes each) and the 4 KiB command ring;
+//   jpeg     2.8 MiB at 0x815E_0000: JPEG's 2 slots at the board build's
+//            24 x 40 layout, 1 440 KiB a slot;
+//   mpeg2    5.6 MiB at 0x8104_0000: MPEG-2's 4 slots at that layout.
 //
-// examples/rv64_soc/sw/gpu_demo.c finds the GPU and both regions through
-// the tree and places the framebuffers, the ring and the slots in them;
-// the simulations' smaller raster and layout use the start of each.
+// That leaves Linux the 16.25 MiB below 0x8104_0000. The default build
+// has no H.264 in the GPU; a build with it needs a region of its own (6
+// slots, 8.4 MiB at this layout), which this tree does not have.
+//
+// examples/rv64_soc/sw/gpu_demo.c finds the GPU and the
+// regions through the tree, by name, and place the framebuffers, the
+// surfaces, the ring and the slots in them; the simulations' smaller
+// raster and layout use the start of each.
 //
 // The H.264 decoder as a device of the core (h264_accel, rtl/rv64_soc.v's
 // rv64_soc_h264) is a build option that the default build leaves out, so
-// its node and its 1 MiB of frames are here but `status = "disabled"`:
+// its node and its 1 MiB of frames (just below the GPU's) are here but
+// `status = "disabled"`:
 // Linux 7.3.8 then neither binds the node nor reserves the region (it
 // skips an unavailable reserved-memory child: read in
 // drivers/of/of_reserved_mem.c, not traced). The build with the option
@@ -79,7 +93,7 @@
 
 	memory@80000000 {
 		device_type = "memory";
-		reg = <0x0 0x80000000 0x0 0x4000000>;
+		reg = <0x0 0x80000000 0x0 0x2000000>;
 	};
 
 	reserved-memory {
@@ -87,20 +101,25 @@
 		#size-cells = <2>;
 		ranges;
 
-		gpu_frames: gpu-frames@82700000 {
-			reg = <0x0 0x82700000 0x0 0x1400000>;
-			no-map;
-		};
-
-		gpu_display: gpu-display@83b00000 {
-			reg = <0x0 0x83b00000 0x0 0x400000>;
-			no-map;
-		};
-
-		h264_frames: h264-frames@83f00000 {
-			reg = <0x0 0x83f00000 0x0 0x100000>;
+		h264_frames: h264-frames@80f40000 {
+			reg = <0x0 0x80f40000 0x0 0x100000>;
 			no-map;
 			status = "disabled";
+		};
+
+		gpu_mpeg2: gpu-mpeg2@81040000 {
+			reg = <0x0 0x81040000 0x0 0x5a0000>;
+			no-map;
+		};
+
+		gpu_jpeg: gpu-jpeg@815e0000 {
+			reg = <0x0 0x815e0000 0x0 0x2d0000>;
+			no-map;
+		};
+
+		gpu_display: gpu-display@818b0000 {
+			reg = <0x0 0x818b0000 0x0 0x750000>;
+			no-map;
 		};
 	};
 
@@ -149,8 +168,8 @@
 			reg = <0x0 0x10020000 0x0 0x1000>;
 			interrupt-parent = <&plic>;
 			interrupts = <12>;
-			memory-region = <&gpu_display>, <&gpu_frames>;
-			memory-region-names = "display", "frames";
+			memory-region = <&gpu_display>, <&gpu_jpeg>, <&gpu_mpeg2>;
+			memory-region-names = "display", "jpeg", "mpeg2";
 		};
 	};
 };

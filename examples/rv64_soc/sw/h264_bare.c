@@ -34,7 +34,7 @@
 //
 // What it prints, a line each, every line through the 16550:
 //
-//   h264: regs 0x10010000 irq 11 frames 0x83f00000+0x100000
+//   h264: regs 0x10010000 irq 11 frames 0x80f40000+0x100000
 //   h264: id 0x... params 0x... layout 0x... region 0x...
 //   h264: stream N bytes, WxH coded, crop l r t b, refs R
 //   frame K slot S poc P md5 <32 hex digits> clock C read R
@@ -66,7 +66,7 @@ typedef int i32;
 
 // Where the test puts the stream: a doubleword "H264STRM", a doubleword
 // length in bytes, then the bytes.
-#define STREAM_BOX 0x81000000UL
+#define STREAM_BOX 0x80800000UL
 #define STREAM_MAGIC 0x4d52545334363248UL /* "H264STRM", little-endian */
 
 // h264_accel's registers (its README, "Registers").
@@ -730,7 +730,7 @@ int main(u64 hartid, const u8 *dtb) {
     u64 max_w_mbs = params & 0xFF, tw = params >> 8 & 0x7F, th = params >> 16 & 0x7F,
         nslot = params >> 24 & 0x1F;
 
-    if (r64(STREAM_BOX) != STREAM_MAGIC) fail("no stream at 0x81000000");
+    if (r64(STREAM_BOX) != STREAM_MAGIC) fail("no stream at 0x80800000");
     u64 len = r64(STREAM_BOX + 8);
     const u8 *stream = (const u8 *)(STREAM_BOX + 16);
     struct picture pic = picture_of(stream, (u32)len);

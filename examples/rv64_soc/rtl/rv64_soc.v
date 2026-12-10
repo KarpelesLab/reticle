@@ -32,7 +32,9 @@
 //                      master ports and interrupt lines. Its parameters'
 //                      defaults are the target board's build: the
 //                      720 x 1280 panel's raster, decoder frames laid
-//                      out for 1280 x 720.
+//                      out for 768 x 1280 (a photo decoded at a reduced
+//                      scale, or Main Level MPEG-2), two JPEG slots and
+//                      four MPEG-2 ones: README.md, "The board's memory".
 //   rv64_soc_sim       rv64_soc as the simulations build it: a 64 x 48
 //                      raster, a pixel a clock in the system's clock,
 //                      frames laid out for 64 x 64. One clock, because
@@ -136,9 +138,18 @@ module rv64_soc #(
     // quarter of the memory.
     parameter LINES     = 4,
     // The decoders' frame layout, frame_addr's luma tiles across and
-    // down: 40 x 23 holds 1280 x 720.
-    parameter DEC_TW    = 40,
-    parameter DEC_TH    = 23,
+    // down, one layout for every decoder (gpu2d has one): 24 x 40 holds
+    // 768 x 1280, a photo at about the panel's size once JPEG's reduced
+    // decode has chosen its scale, and MPEG-2's Main Level 720 x 576.
+    // 1 440 KiB a slot; 24 across costs what 23 does (six tile quads).
+    parameter DEC_TW    = 24,
+    parameter DEC_TH    = 40,
+    // Each decoder's slots (gpu2d's JPEG_NSLOT, MPEG2_NSLOT): the fewest
+    // each decoder's README allows. JPEG has no references, and the GPU
+    // gives a picture back once it is blitted; MPEG-2 needs two
+    // references, one to decode into and the one being blitted.
+    parameter GPU_JPEG_NSLOT  = 2,
+    parameter GPU_MPEG2_NSLOT = 4,
     // The RAM arbiter: transfers the GPU may have in a row while another
     // master waits, before that master gets one (rv64_soc_ram_arbiter's
     // RUN). README.md, "The arbiter", has the measurement behind 16.
@@ -260,9 +271,9 @@ module rv64_soc #(
     );
 
     // The GPU: gpu2d with a 64-bit slave port, 32 address bits (RAM is at
-    // 0x8000_0000), the decoders and raster above, and gpu2d's defaults
-    // otherwise (row buffers of 2048 pixels, slots 3, 5 and 6, H.264
-    // Constrained Baseline).
+    // 0x8000_0000), the decoders, their slots and the raster above, and
+    // gpu2d's defaults otherwise (row buffers of 2048 pixels, the display
+    // layers, H.264's 6 slots, H.264 Constrained Baseline).
     gpu2d #(
         .DW       (64),
         .AW       (32),
@@ -279,7 +290,9 @@ module rv64_soc #(
         .EN_MPEG2 (GPU_MPEG2),
         .EN_H264  (GPU_H264),
         .DEC_TW   (DEC_TW),
-        .DEC_TH   (DEC_TH)
+        .DEC_TH   (DEC_TH),
+        .JPEG_NSLOT  (GPU_JPEG_NSLOT),
+        .MPEG2_NSLOT (GPU_MPEG2_NSLOT)
     ) gpu (
         .clk       (clk),
         .rst_n     (rst_n),
@@ -363,7 +376,8 @@ endmodule
 //               nothing, so this build does not exercise them; gpu2d's
 //               own tests run two clocks.
 //   frames      DEC_TW x DEC_TH = 2 x 2, pictures up to 64 x 64: 16 KiB a
-//               slot; the board's 40 x 23 is 1 400 KiB.
+//               slot; the board's 24 x 40 is 1 440 KiB. The slots are the
+//               board's: JPEG 2, MPEG-2 4.
 //
 // Everything else is rv64_soc's default build: JPEG and MPEG-2, LINES 4,
 // GPU_RUN 16, no h264_accel.

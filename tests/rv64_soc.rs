@@ -14,6 +14,7 @@
 //! | `the_two_engines_agree_on_the_whole_system` | every device built, on the event-driven and the compiled engine side by side, every net and memory element compared every clock: the core reads the GPU's ID and the decoder's ID and PARAMS, the decoder fetches from RAM through the arbiter, its interrupt reaches the core as PLIC source 11 | nothing |
 //! | `the_core_draws_and_plays_video_through_the_gpu` | `sw/gpu_demo.c` on the core draws, decodes a JPEG and three MPEG-2 pictures and flips between them through the GPU's ring; every frame of the pixel stream is a picture the reference renderer makes of the script and the decoded pictures, which match ffmpeg's | a RISC-V GCC, or clang with `ld.lld` |
 //! | `the_core_plays_the_whole_mpeg2_stream_through_the_gpu` (ignored) | the same with all ten pictures | the same |
+//! | `the_board_memory_map_holds_the_board_build` | the device tree's memory and reserved regions hold the board build's framebuffers, photo surfaces, ring and each decoder's slots, apart, inside the board's 32 MiB, and leave Linux what README.md says | nothing |
 //! | `the_core_decodes_h264_through_the_device` | `sw/h264_bare.c` on the core decodes a P stream through `h264_accel`, interrupt-driven, and prints each frame's MD5, which matches ffmpeg's; the RAM stalls and the arbiter is checked every clock | the same |
 //! | `the_core_decodes_more_baseline_h264` (ignored) | the same for seven more streams | the same |
 //! | `bootrom_hex_is_the_stub_and_the_device_tree` | `sw/bootrom.hex` is `sw/bootrom.S` assembled with `sw/rv64_soc.dts` compiled into it | clang with the RISC-V back end, `ld.lld`, `llvm-objcopy`, `dtc` |
@@ -1978,9 +1979,11 @@ fn linux_boots_to_init() {
 // The decoder, driven by a program on the core
 // ---------------------------------------------------------------------------
 
-/// Where `sw/h264_bare.c` looks for the stream (`STREAM_BOX`): RAM +
-/// 16 MiB, a doubleword "H264STRM", a doubleword length, the bytes.
-const STREAM_BOX: usize = 0x0100_0000;
+/// Where the bare-metal programs look for their input (`STREAM_BOX` in
+/// `sw/h264_bare.c` and `sw/gpu.h`): RAM + 8 MiB, below the reserved
+/// regions of the device tree. For `sw/h264_bare.c` a doubleword
+/// "H264STRM", a doubleword length, the bytes.
+const STREAM_BOX: usize = 0x0080_0000;
 
 /// `h264_accel`'s ID: "H264", interface 0.1.
 const SOC_ID: u64 = 0x0001_4832_3634;
@@ -2141,7 +2144,7 @@ fn play(
     }
     // The device, found through the device tree, and its registers.
     let expect = [
-        "h264: regs 0x10010000 irq 11 frames 0x83f00000+0x100000".to_owned(),
+        "h264: regs 0x10010000 irq 11 frames 0x80f40000+0x100000".to_owned(),
         format!(
             "h264: id {SOC_ID:#x} params {SOC_PARAMS:#x} layout {SOC_LAYOUT:#x} region \
              {SOC_REGION:#x}"
@@ -2339,13 +2342,14 @@ const RASTER: gpu::Raster = gpu::Raster {
 /// Its decoders' frame layout: 2 x 2 tiles, pictures up to 64 x 64.
 const SIM_LAYOUT: gpu::Layout = gpu::Layout { tw: 2, th: 2 };
 /// The device tree's regions for the GPU (`sw/rv64_soc.dts`): base and
-/// size.
-const GPU_DISPLAY: (u64, u64) = (0x83B0_0000, 0x40_0000);
-const GPU_FRAMES: (u64, u64) = (0x8270_0000, 0x140_0000);
-/// gpu2d's ID ("GP2D"), and the slots of the decoders it builds at its
-/// defaults (JPEG 3, MPEG-2 5).
+/// size. README.md, "The board's memory", has the arithmetic.
+const GPU_DISPLAY: (u64, u64) = (0x818B_0000, 0x75_0000);
+const GPU_JPEG: (u64, u64) = (0x815E_0000, 0x2D_0000);
+const GPU_MPEG2: (u64, u64) = (0x8104_0000, 0x5A_0000);
+/// gpu2d's ID ("GP2D"), and the slots `rv64_soc` builds its decoders with
+/// (`GPU_JPEG_NSLOT` 2, `GPU_MPEG2_NSLOT` 4).
 const GPU_ID: u64 = 0x4750_3244;
-const GPU_SLOTS: [u64; 2] = [3, 5];
+const GPU_SLOTS: [u64; 2] = [2, 4];
 /// A 64 x 48 framebuffer, rounded up to 4 KiB as the program places them.
 const FB_BYTES: u64 = 0x2000;
 /// `sw/gpu_demo.c`'s colours.
@@ -2370,7 +2374,7 @@ fn testdata(rel: &str) -> Option<Vec<u8>> {
     bytes
 }
 
-/// What one run of the demo did.
+/// What one run of a GPU program did.
 struct DemoRun {
     lines: Vec<String>,
     /// Every whole frame the pixel stream showed.
@@ -2388,39 +2392,40 @@ struct DemoRun {
     memory: String,
 }
 
-/// Runs `sw/gpu_demo.c` on `rv64_soc_sim` with the streams in RAM, the
-/// RAM data port at `pace`, until it says it is done (or `cap` clocks
-/// pass), then two frames more so that the last picture is shown; decodes
-/// the pixel stream at every clock and copies each decoded picture out of
-/// RAM in the clock the GPU takes it.
-fn run_demo(
+/// A decoder's slots in the simulations' layout: `[start, end)` as RAM
+/// offsets, from the start of its region.
+fn slots(region: (u64, u64), n: u64) -> (u64, u64) {
+    let slot = u64::from(SIM_LAYOUT.frame_rows()) * 4096;
+    let at = region.0 - gpu::RAM_BASE;
+    (at, at + n * slot)
+}
+
+/// What a GPU program is given: its input at `STREAM_BOX`, its name on
+/// its lines (`gpu`), where the GPU may write and the core may
+/// not (RAM offsets, half-open).
+struct GpuRun<'a> {
+    boxed: &'a [u8],
+    who: &'a str,
+    gpu_writes: Vec<(u64, u64)>,
+}
+
+/// Runs a GPU program (`sw/gpu_demo.c`) on `rv64_soc_sim`
+/// with its input in RAM, the RAM data port at `pace`, until it says it
+/// is done (or `cap` clocks pass), then two frames more so that the last
+/// picture is shown; decodes the pixel stream at every clock and copies
+/// each decoded picture out of RAM in the clock the GPU takes it.
+fn run_gpu(
     design: &Design,
     dir: &Path,
     program: &[u8],
-    streams: (&[u8], &[u8]),
-    pictures: u64,
+    run: GpuRun<'_>,
     pace: Pace,
     cap: u64,
 ) -> Result<DemoRun, String> {
     let mut soc = Soc::with(design, dir, Top::Sim, pace);
-    // The framebuffers and the slots: where the GPU may write and the
-    // core may not.
-    let slot = u64::from(SIM_LAYOUT.frame_rows()) * 4096;
-    let display = GPU_DISPLAY.0 - gpu::RAM_BASE;
-    let frames = GPU_FRAMES.0 - gpu::RAM_BASE;
-    soc.gpu_writes = vec![
-        (display, display + 2 * FB_BYTES),
-        (frames, frames + (GPU_SLOTS[0] + GPU_SLOTS[1]) * slot),
-    ];
+    soc.gpu_writes = run.gpu_writes;
     soc.load(0, program);
-    let mut boxed = b"GPUDEMO1".to_vec();
-    boxed.extend_from_slice(&pictures.to_le_bytes());
-    for s in [streams.0, streams.1] {
-        boxed.extend_from_slice(&(s.len() as u64).to_le_bytes());
-        boxed.extend_from_slice(s);
-        boxed.resize(boxed.len().next_multiple_of(8), 0);
-    }
-    soc.load(STREAM_BOX, &boxed);
+    soc.load(STREAM_BOX, run.boxed);
     let pins = [
         "vid_de",
         "vid_hs",
@@ -2436,7 +2441,7 @@ fn run_demo(
         "d_pop", "pic_dec", "pic_slot", "pic_w", "pic_h", "pic_fmt", "pic_poc",
     ]
     .map(|n| soc.net(&format!("soc.gpu.u_engine.{n}")));
-    let fbase = [GPU_FRAMES.0, GPU_FRAMES.0 + GPU_SLOTS[0] * slot];
+    let fbase = [GPU_JPEG.0, GPU_MPEG2.0];
     let mut screen = gpu::Display::new(RASTER);
     let mut pics = Vec::new();
     let start = Instant::now();
@@ -2480,7 +2485,9 @@ fn run_demo(
             let text = soc.console_text();
             if text.ends_with('\n') {
                 let last = text.trim_end().rsplit('\n').next().unwrap_or("");
-                if last.starts_with("gpu: done") || last.starts_with("gpu: error") {
+                if last.starts_with(&format!("{}: done", run.who))
+                    || last.starts_with(&format!("{}: error", run.who))
+                {
                     end = Some(soc.cycles + 2 * frame_clocks + 200);
                 }
             }
@@ -2498,7 +2505,10 @@ fn run_demo(
         return Err(format!("framing errors on uart_tx:\n{text}"));
     }
     let lines: Vec<String> = text.lines().map(|l| l.trim_end().to_owned()).collect();
-    if let Some(e) = lines.iter().find(|l| l.starts_with("gpu: error")) {
+    if let Some(e) = lines
+        .iter()
+        .find(|l| l.starts_with(&format!("{}: error", run.who)))
+    {
         return Err(format!("{e}\nconsole:\n{text}"));
     }
     let instret = soc.instret();
@@ -2566,6 +2576,28 @@ fn demo_images(jpeg: &gpu::Pic, mpeg2: &[gpu::Pic]) -> Vec<Vec<u16>> {
     images
 }
 
+/// The line a GPU program prints about the device as it found it through
+/// the tree: its window, its interrupt and its regions by name.
+fn gpu_found(who: &str) -> String {
+    format!(
+        "{who}: regs 0x10020000 irq 12 display {:#x}+{:#x} jpeg {:#x}+{:#x} mpeg2 {:#x}+{:#x}",
+        GPU_DISPLAY.0, GPU_DISPLAY.1, GPU_JPEG.0, GPU_JPEG.1, GPU_MPEG2.0, GPU_MPEG2.1
+    )
+}
+
+/// And its registers: PARAMS (AW 32, log2 LB_PIX 11, log2 LINES 2, DW
+/// 64), DEC_PARAMS (JPEG and MPEG-2 built, their slots), DEC_LAYOUT (2 x
+/// 2 tiles and the rows of a slot).
+fn gpu_registers(who: &str) -> String {
+    let params = 32 | 11 << 8 | 2 << 12 | 64 << 16;
+    let decp = 3 | GPU_SLOTS[0] << 8 | GPU_SLOTS[1] << 16;
+    let layout = 2 | 2 << 8 | u64::from(SIM_LAYOUT.frame_rows()) << 16;
+    format!(
+        "{who}: id {GPU_ID:#x} version 0x4 size 64x48 params {params:#x} dec {decp:#x} layout \
+         {layout:#x}"
+    )
+}
+
 /// One run of the demo, every check applied: the program's lines about
 /// the device; the decoded pictures against ffmpeg's decodes; every frame
 /// of the pixel stream against the reference's pictures. Returns the
@@ -2591,7 +2623,33 @@ fn demo(
         "more pictures than the stream has"
     );
     let cap = limit("RETICLE_RV64_SOC_CYCLES", 3_000_000 + 400_000 * pictures);
-    let run = run_demo(design, dir, program, (&jpeg, &m2v), pictures, pace, cap)?;
+    let mut boxed = b"GPUDEMO1".to_vec();
+    boxed.extend_from_slice(&pictures.to_le_bytes());
+    for s in [&jpeg, &m2v] {
+        boxed.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        boxed.extend_from_slice(s);
+        boxed.resize(boxed.len().next_multiple_of(8), 0);
+    }
+    // The framebuffers and the slots: where the GPU may write and the
+    // core may not.
+    let display = GPU_DISPLAY.0 - gpu::RAM_BASE;
+    let gpu_writes = vec![
+        (display, display + 2 * FB_BYTES),
+        slots(GPU_JPEG, GPU_SLOTS[0]),
+        slots(GPU_MPEG2, GPU_SLOTS[1]),
+    ];
+    let run = run_gpu(
+        design,
+        dir,
+        program,
+        GpuRun {
+            boxed: &boxed,
+            who: "gpu",
+            gpu_writes,
+        },
+        pace,
+        cap,
+    )?;
     let text = run.lines.join("\n");
     let has = |want: &str| -> Result<(), String> {
         if run.lines.iter().any(|l| l == want) {
@@ -2608,28 +2666,18 @@ fn demo(
     };
     // The device as the program found it through the tree, and its
     // registers.
-    let slot = u64::from(SIM_LAYOUT.frame_rows()) * 4096;
-    has(&format!(
-        "gpu: regs 0x10020000 irq 12 display {:#x}+{:#x} frames {:#x}+{:#x}",
-        GPU_DISPLAY.0, GPU_DISPLAY.1, GPU_FRAMES.0, GPU_FRAMES.1
-    ))?;
+    has(&gpu_found("gpu"))?;
     // PARAMS: AW 32, log2 LB_PIX 11, log2 LINES 2, DW 64. DEC_PARAMS:
     // JPEG and MPEG-2 built, their slots. DEC_LAYOUT: 2 x 2 tiles and
     // the rows of a slot.
-    let params = 32 | 11 << 8 | 2 << 12 | 64 << 16;
-    let decp = 3 | GPU_SLOTS[0] << 8 | GPU_SLOTS[1] << 16;
-    let layout = 2 | 2 << 8 | u64::from(SIM_LAYOUT.frame_rows()) << 16;
-    has(&format!(
-        "gpu: id {GPU_ID:#x} version 0x4 size 64x48 params {params:#x} dec {decp:#x} layout \
-         {layout:#x}"
-    ))?;
+    has(&gpu_registers("gpu"))?;
     has(&format!(
         "gpu: fb {:#x} {:#x} ring {:#x} jpeg {:#x} mpeg2 {:#x}",
         GPU_DISPLAY.0,
         GPU_DISPLAY.0 + FB_BYTES,
         GPU_DISPLAY.0 + 2 * FB_BYTES,
-        GPU_FRAMES.0,
-        GPU_FRAMES.0 + GPU_SLOTS[0] * slot
+        GPU_JPEG.0,
+        GPU_MPEG2.0
     ))?;
     has(&format!(
         "gpu: jpeg 48x32, {} bytes; mpeg2 64x48, {} bytes, {pictures} pictures",
@@ -2796,6 +2844,124 @@ fn play_demo(pictures: u64) {
 }
 
 // ---------------------------------------------------------------------------
+// The board's memory map
+// ---------------------------------------------------------------------------
+
+/// The memory Linux is left on the board, in bytes: 32 MiB less the
+/// GPU's three regions (README.md, "The board's memory").
+const LINUX_BYTES: u64 = 0x104_0000;
+
+/// A node's `reg` (one address and size of two cells each) in the device
+/// tree's source, found by the node's name and unit address.
+fn dts_reg(dts: &str, node: &str) -> Option<(u64, u64)> {
+    let at = dts.find(&format!("{node} {{"))?;
+    let rest = &dts[at..dts[at..].find("};")? + at];
+    let reg = rest.split("reg = <").nth(1)?.split('>').next()?;
+    let cells: Vec<u64> = reg
+        .split_whitespace()
+        .map(|c| u64::from_str_radix(c.trim_start_matches("0x"), 16))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    match cells[..] {
+        [ah, al, sh, sl] => Some((ah << 32 | al, sh << 32 | sl)),
+        _ => None,
+    }
+}
+
+/// A parameter's default in `rtl/rv64_soc.v`'s `rv64_soc`: the board's
+/// build.
+fn board_parameter(rtl: &str, name: &str) -> Option<u64> {
+    let at = rtl.find("module rv64_soc #(")?;
+    let header = &rtl[at..at + rtl[at..].find(") (")?];
+    header.lines().find_map(|l| {
+        let l = l.trim().strip_prefix("parameter ")?;
+        let (n, v) = l.split_once('=')?;
+        (n.trim() == name).then(|| v.trim().trim_end_matches(',').parse().ok())?
+    })
+}
+
+/// The device tree's memory and reserved regions against the board's
+/// build in `rtl/rv64_soc.v`: the memory is the board's 32 MiB; the
+/// display region holds two framebuffers of the panel's size, two photo
+/// surfaces as large as a decoder slot holds and the ring; each decoder's
+/// region holds its slots at the board's layout; every reserved region
+/// is inside the memory and apart from every other; the GPU's node names
+/// them; and what is left is `LINUX_BYTES`, the figure README.md states.
+///
+/// Would catch: the tree, the RTL's board parameters and README.md's
+/// figures drifting apart (a layout, a slot count or a region resized in
+/// one and not the others), two regions overlapping. Would not catch: a
+/// region larger than it needs to be (only "at least" is asked, and the
+/// Linux figure), or whether the board build fits its part.
+#[test]
+fn the_board_memory_map_holds_the_board_build() {
+    let Some(dir) = example() else { return };
+    let dts = read(&dir, "sw/rv64_soc.dts");
+    let rtl = read(&dir, "rtl/rv64_soc.v");
+    let p = |name: &str| {
+        board_parameter(&rtl, name).unwrap_or_else(|| panic!("no parameter {name} in rv64_soc"))
+    };
+    let reg = |node: &str| dts_reg(&dts, node).unwrap_or_else(|| panic!("no reg for {node}"));
+    let memory = reg("memory@80000000");
+    assert_eq!(memory, (0x8000_0000, 32 << 20), "the board's 32 MiB");
+    let layout = gpu::Layout {
+        tw: p("DEC_TW") as u32,
+        th: p("DEC_TH") as u32,
+    };
+    let slot = u64::from(layout.frame_rows()) * 4096;
+    assert_eq!(slot, 1440 << 10, "README.md's slot of 1 440 KiB");
+    let fb = (2 * p("H_ACTIVE") * p("V_ACTIVE")).next_multiple_of(4096);
+    let surface =
+        (2 * u64::from(layout.tw * 32) * u64::from(layout.th * 32)).next_multiple_of(4096);
+    let display = reg("gpu-display@818b0000");
+    let jpeg = reg("gpu-jpeg@815e0000");
+    let mpeg2 = reg("gpu-mpeg2@81040000");
+    let h264 = reg("h264-frames@80f40000");
+    assert!(
+        display.1 >= 2 * fb + 2 * surface + 4096,
+        "the display region holds two framebuffers, two photo surfaces and the ring"
+    );
+    assert!(jpeg.1 >= p("GPU_JPEG_NSLOT") * slot, "JPEG's slots");
+    assert!(mpeg2.1 >= p("GPU_MPEG2_NSLOT") * slot, "MPEG-2's slots");
+    assert_eq!(
+        p("GPU_H264"),
+        0,
+        "the board's build has no H.264 in the GPU"
+    );
+    let regions = [display, jpeg, mpeg2, h264];
+    for (k, a) in regions.iter().enumerate() {
+        assert!(
+            a.0 >= memory.0 && a.0 + a.1 <= memory.0 + memory.1 && a.0 % 4096 == 0,
+            "region {k} is not inside the memory, page aligned"
+        );
+        for b in &regions[k + 1..] {
+            assert!(a.0 + a.1 <= b.0 || b.0 + b.1 <= a.0, "regions overlap");
+        }
+    }
+    assert!(
+        dts.contains("memory-region = <&gpu_display>, <&gpu_jpeg>, <&gpu_mpeg2>;")
+            && dts.contains("memory-region-names = \"display\", \"jpeg\", \"mpeg2\";"),
+        "the GPU's node names its three regions"
+    );
+    // h264-frames is `disabled`: Linux keeps it. The rest is Linux's.
+    let reserved = display.1 + jpeg.1 + mpeg2.1;
+    assert_eq!(memory.1 - reserved, LINUX_BYTES, "what Linux is left");
+    assert_eq!(
+        mpeg2.0 - memory.0,
+        LINUX_BYTES,
+        "Linux's is the memory below the GPU's regions"
+    );
+    println!(
+        "board: a slot {} KiB; display {} KiB, JPEG {} KiB, MPEG-2 {} KiB; Linux {} KiB",
+        slot >> 10,
+        display.1 >> 10,
+        jpeg.1 >> 10,
+        mpeg2.1 >> 10,
+        LINUX_BYTES >> 10
+    );
+}
+
+// ---------------------------------------------------------------------------
 // The display's margin in the system, with the core taking the memory
 // ---------------------------------------------------------------------------
 
@@ -2811,7 +2977,7 @@ fn copy_loop_program() -> Vec<u32> {
         lui(T0, 0x10020), // the GPU's registers
         addi(T1, 0, 128), // SCAN_STRIDE: a 64-pixel line
         sw(T1, T0, 0x38),
-        lui(T1, 0x83B00), // SCAN_BASE (the low 32 bits of the sign-extended value)
+        lui(T1, 0x818B0), // SCAN_BASE (the low 32 bits of the sign-extended value)
         sw(T1, T0, 0x34),
         addi(T1, 0, 3), // SCAN_CTRL: ENABLE and COMMIT
         sw(T1, T0, 0x30),
@@ -3062,7 +3228,7 @@ fn the_display_margin_measured_longer() {
 /// `rv64_soc_sim` with `GPU_H264` = 1, the option the board's part cannot
 /// hold beside JPEG and MPEG-2: it elaborates, the compiled engine takes
 /// it, and the GPU's `DEC_PARAMS`, read by the core, says all three
-/// decoders are built with their slots (JPEG 3, MPEG-2 5, H.264 6).
+/// decoders are built with their slots (JPEG 2, MPEG-2 4, H.264 6).
 ///
 /// Would catch: the option not elaborating or not reaching gpu2d, or a
 /// decoder it builds that the compiled engine refuses. Would not catch:
@@ -3103,7 +3269,7 @@ fn the_gpu_h264_option_builds() {
     assert_eq!(soc.ram[RESULTS / 8 + 1], 1, "the program did not finish");
     assert_eq!(
         soc.ram[RESULTS / 8],
-        7 | 3 << 8 | 5 << 16 | 6 << 24,
+        7 | 2 << 8 | 4 << 16 | 6 << 24,
         "DEC_PARAMS: all three decoders and their slots"
     );
 }
