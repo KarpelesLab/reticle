@@ -101,3 +101,12 @@ $FF -f lavfi -i "mandelbrot=size=512x384:rate=25:start_scale=1.5:end_scale=1.5:s
     -vf "scale=128:96:flags=area,noise=alls=3:allf=u,format=rgb24" -frames:v 1 -update 1 "$T/photo.ppm"
 $FF -i "$T/photo.ppm" $BX -c:v mjpeg -pix_fmt yuvj420p -qmin 1 -q:v 3 ff420_128x96_photo.jpg
 ref ff420_128x96_photo.jpg
+
+# A larger, upright one for the RV64 system's photo album
+# (examples/rv64_soc/sw/album.c), which decodes it at a quarter of its
+# size: the same source closer in, on the set's edge, rendered at four
+# times the size and reduced the same way. Generated; no photograph.
+$FF -f lavfi -i "mandelbrot=size=768x1024:rate=25:start_scale=0.06:end_scale=0.06:start_x=-0.7453:start_y=0.1127:outer=normalized_iteration_count:inner=convergence" \
+    -vf "scale=192:256:flags=area,noise=alls=3:allf=u,format=rgb24" -frames:v 1 -update 1 "$T/portrait.ppm"
+$FF -i "$T/portrait.ppm" $BX -c:v mjpeg -pix_fmt yuvj420p -qmin 1 -q:v 3 ff420_192x256_portrait.jpg
+ref ff420_192x256_portrait.jpg
